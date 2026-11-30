@@ -200,21 +200,23 @@ func runSim(reportPath string) int {
 // ---------------------------------------------------------------- emu
 
 type emuCase struct {
-	Name     string
-	Frames   int
-	Tool     string
-	Payload  string          // expected mailbox payload (non-bench)
-	Screen   []string        // substrings expected on the 40-col text page
-	Switches map[string]bool // expected display soft-switch state
-	Bench    bool
-	Profile  string
-	RomPath  string
-	Disk     string                       // default build/disks/<Name>.po; else a repo-relative or absolute path
-	Env      []string                     // harness variables (A2_CAPS=off, A2_KEY_DELAY=...)
-	Keys     string                       // typed after A2_KEY_DELAY frames
-	Post     func(r *emu.Result) []string // extra checks (replace the mailbox checks)
-	Monitor  bool                         // run `a2mon selftest` against the live serial socket
-	MonArgs  []string                     // extra a2mon flags (e.g. -resident)
+	Name      string
+	Frames    int
+	Tool      string
+	Payload   string          // expected mailbox payload (non-bench)
+	Screen    []string        // substrings expected on the 40-col text page
+	Switches  map[string]bool // expected display soft-switch state
+	Bench     bool
+	Profile   string
+	RomPath   string
+	Disk      string                       // default build/disks/<Name>.po; else a repo-relative or absolute path
+	Env       []string                     // harness variables (A2_CAPS=off, A2_KEY_DELAY=...)
+	Keys      string                       // typed after A2_KEY_DELAY frames
+	Post      func(r *emu.Result) []string // extra checks (replace the mailbox checks)
+	Monitor   bool                         // run `a2mon selftest` against the live serial socket
+	MonArgs   []string                     // extra a2mon flags (e.g. -resident)
+	MonExpect []string                     // substrings the selftest output must contain
+	MonReject []string                     // ...and must not contain
 }
 
 var emuCases = []emuCase{
@@ -313,6 +315,11 @@ var emuCases = []emuCase{
 	// Applesoft program runs (counter moves; host flag ends the loop).
 	{Name: "a2monr", Frames: 3600, Profile: "live", RomPath: "roms/mame;build/romtest", Monitor: true,
 		MonArgs: []string{"-resident"}, Env: []string{"A2_SSC_IRQ=on"}},
+	X
+	// HIMEM, GETBUFR answers a lower page, and the loader relocates A2MONR.
+	{Name: "a2monr-reloc", Frames: 3600, Profile: "live", RomPath: "roms/mame;build/romtest", Monitor: true,
+		MonArgs: []string{"-resident"}, Env: []string{"A2_SSC_IRQ=on"},
+		MonExpect: []string{"monitor $9300"}, MonReject: []string{"monitor $94"}},
 	{Name: "romdump", Frames: 7200, Profile: "romdump-test", RomPath: "roms/mame;build/romtest", Post: checkRomdump},
 }
 
@@ -781,6 +788,16 @@ func runMonitorCase(ctx context.Context, c emuCase, opts emu.Options, res emuCas
 	}
 	if er.err != nil {
 		return fail(er.err.Error())
+	}
+	for _, w := range c.MonExpect {
+		if !strings.Contains(out.String(), w) {
+			return fail(fmt.Sprintf("selftest output lacks %q", w))
+		}
+	}
+	for _, w := range c.MonReject {
+		if strings.Contains(out.String(), w) {
+			return fail(fmt.Sprintf("selftest output contains %q", w))
+		}
 	}
 	res.Status, res.Pass = "pass", true
 	res.Detail = fmt.Sprintf("%d selftest steps", strings.Count(out.String(), "PASS"))

@@ -65,7 +65,7 @@ doctor: tools ## Check every prerequisite; JSON report in build/reports/doctor.j
 .PHONY: build tools asm cc65 llvm host sims
 build: asm cc65 llvm host sims firmware tools ## Build all programs (Apple II + simulator + host oracle)
 
-tools: $(TOOLS)/a2rom $(TOOLS)/a2disk $(TOOLS)/a2test $(TOOLS)/a2romdump $(TOOLS)/a2mon $(TOOLS)/a2screen $(TOOLS)/a2prof
+tools: $(TOOLS)/a2reloc $(TOOLS)/a2rom $(TOOLS)/a2disk $(TOOLS)/a2test $(TOOLS)/a2romdump $(TOOLS)/a2mon $(TOOLS)/a2screen $(TOOLS)/a2prof
 
 $(TOOLS)/%: $(shell find cmd internal -name '*.go') go.mod
 	@mkdir -p $(TOOLS)
@@ -170,9 +170,16 @@ $(BIN)/firmware/romdump.sys: firmware/romdump/romdump.s apps/common/sys.cfg
 $(BIN)/firmware/a2mon.sys: firmware/a2mon/a2mon.s apps/common/sys.cfg
 	@mkdir -p $(@D)
 	$(CL65) -t none --cpu 65SC02 -C apps/common/sys.cfg -o $@ -m $(@:.sys=.map) -Ln $(@:.sys=.lbl) -Wl --dbgfile,$(@:.sys=.dbg) $<
-$(BIN)/firmware/a2monr.bin: firmware/a2mon/a2mon.s firmware/a2mon/res.cfg
+# A2MONR is relocated by whole pages at install: link at $9400 and $9500,
+# derive the table (cmd/a2reloc), then link the final image with it.
+A2MONR_CL = $(CL65) -t none --cpu 65SC02 --asm-define RESIDENT -C firmware/a2mon/res.cfg --asm-include-dir $(BIN)/firmware
+$(BIN)/firmware/a2monr.bin: firmware/a2mon/a2mon.s firmware/a2mon/res.cfg $(TOOLS)/a2reloc
 	@mkdir -p $(@D)
-	$(CL65) -t none --cpu 65SC02 --asm-define RESIDENT -C firmware/a2mon/res.cfg -o $@ -m $(@:.bin=.map) $<
+	$(TOOLS)/a2reloc -max 256 -empty -o $(BIN)/firmware/a2monr-reloc.inc
+	$(A2MONR_CL) -o $(@:.bin=-94.bin) $<
+	$(A2MONR_CL) -Wl -D,__RESBASE__=0x9500 -o $(@:.bin=-95.bin) $<
+	$(TOOLS)/a2reloc -max 256 -a $(@:.bin=-94.bin) -b $(@:.bin=-95.bin) -o $(BIN)/firmware/a2monr-reloc.inc
+	$(A2MONR_CL) -o $@ -m $(@:.bin=.map) $<
 $(BIN)/firmware/romdump-0800.bin: firmware/romdump/romdump.s firmware/romdump/mon.cfg
 	@mkdir -p $(@D)
 	$(CL65) -t none --cpu 65SC02 -C firmware/romdump/mon.cfg -o $@ -m $(@:.bin=.map) $<
@@ -196,7 +203,7 @@ $(DISKS)/dhrview.po: $(BIN)/asm/dhrview.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n
 
 ##@ Disk images
 .PHONY: disk disks
-TEST_DISKS := hello-asm hello-cc65 hello-llvm bench-cc65 bench-llvm text80 hgr dhgr romdump a2mon a2monr bankprobe proftest
+TEST_DISKS := hello-asm hello-cc65 hello-llvm bench-cc65 bench-llvm text80 hgr dhgr romdump a2mon a2monr a2monr-reloc bankprobe proftest
 disk: disks ## Build bootable ProDOS test images (one autostart program each) + DEV image
 disks: $(foreach d,$(TEST_DISKS),$(DISKS)/$(d).po) $(DISKS)/dev.po $(DISKS)/a2osx.po
 MKDISK := scripts/mkdisk.sh
@@ -211,6 +218,8 @@ $(DISKS)/a2mon.po: $(BIN)/firmware/a2mon.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -
 # then loops; the host inspects and steers it over the serial link.
 $(DISKS)/a2monr.po: $(BIN)/firmware/a2monr.bin apps/a2mon/startup.bas $(TOOLS)/a2disk
 	$(MKDISK) -o $@ -n A2MONR -s 140K --basic bin:$<:A2MONR:0x4000 bas:apps/a2mon/startup.bas:STARTUP
+$(DISKS)/a2monr-reloc.po: $(BIN)/firmware/a2monr.bin apps/a2mon/startup-reloc.bas $(TOOLS)/a2disk
+	$(MKDISK) -o $@ -n A2MONR -s 140K --basic bin:$<:A2MONR:0x4000 bas:apps/a2mon/startup-reloc.bas:STARTUP
 $(DISKS)/romdump.po: $(BIN)/firmware/romdump.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n ROMDUMP -s 140K sys:$<:ROMDUMP.SYSTEM
 $(DISKS)/hello-cc65.po: $(BIN)/cc65/hello.as $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n HELLO.CC65 -s 140K as:$<:HELLO.SYSTEM
 $(DISKS)/bench-cc65.po: $(BIN)/cc65/bench.as $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n BENCH.CC65 -s 140K as:$<:BENCH.SYSTEM

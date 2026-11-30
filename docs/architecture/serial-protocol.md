@@ -29,8 +29,11 @@ Two builds:
   `make disks` -> `build/disks/a2mon.po`.
 * **A2MONR** (resident): `BRUN A2MONR` from BASIC.SYSTEM. A loader at $4000
   (clear of the BRUN file buffer below HIMEM) reserves 6 pages with
-  GETBUFR -- **$9400** on ProDOS 2.4.3, measured; any other answer is
-  refused because the code is position-dependent -- copies itself there,
+  GETBUFR (**$9400** on ProDOS 2.4.3 with nothing else resident; open
+  files do not move it, BASIC.SYSTEM slides file buffers instead), applies
+  a page-relocation table for whatever page it got (148 entries, derived
+  at build time by linking at $9400 and $9500, `cmd/a2reloc`), copies
+  itself there,
   registers a ProDOS interrupt handler (ALLOC_INTERRUPT) and enables the
   6551 receive IRQ. The per-byte IRQ path touches no zero page; only a
   complete frame swaps $06-$1F with the monitor's saved image. Caveats:
@@ -48,7 +51,8 @@ short.
 Verification: `a2test emu` cases `a2mon` (12 steps, including a BRK fault
 with the exact register record, CALL after a fault, MLI GET_PREFIX, and
 BOOT 7 followed by a fresh HELLO from the restarted monitor) and `a2monr`
-(10 steps, including the MLI refusal,
+(10 steps, including the MLI refusal, and again as `a2monr-reloc` with
+another GETBUFR client installed first so the monitor relocates to $9300,
 including live PEEK of a running Applesoft program's counter and a host
 POKE that ends its loop), both through MAME's SSC + null modem on a TCP
 socket. Host client unit tests run against a Go fake with identical

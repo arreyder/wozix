@@ -5,7 +5,8 @@
 ;   foreground (default): A2MON.SYSTEM at $2000, owns the machine, polls the
 ;     6551 directly (the SSC firmware is never used).
 ;   resident (-D RESIDENT): A2MONR, BRUN from BASIC.SYSTEM. A loader at $4000
-;     reserves pages below HIMEM with GETBUFR, copies the monitor to RES_ADDR,
+;     reserves pages below HIMEM with GETBUFR, relocates the monitor to that
+;     page (table from cmd/a2reloc, see res.cfg), copies it there,
 ;     registers a ProDOS interrupt handler (MLI ALLOC_INTERRUPT) and returns.
 ;     The 6551 receive IRQ then feeds bytes to the monitor while BASIC or a
 ;     BRUN program keeps running. The handler SWAPS zero page $06-$1F with
@@ -85,17 +86,57 @@ install:
         lda #<RES_PAGES
         jsr GETBUFR
         bcs @nobuf
-        sta got                 ; page GETBUFR handed out (for the message)
-        cmp #>__RES_RUN__
-        bne @where
-        ldx #0                  ; copy RES_PAGES pages load -> run
+        sta got                 ; page GETBUFR handed out
+        sec                     ; delta = got - link page (8-bit wrap)
+        sbc #>__RES_RUN__
+        sta delta
+        beq @copy
+        ; relocate: add delta to every high byte the table lists, in this
+        ; file as loaded at $4000 (loader references to RES and the RES
+        ; image itself). The loop below references no RES symbols.
+        lda #<reloc_tab
+        sta crc
+        lda #>reloc_tab
+        sta crc+1
+        lda #<RELOC_COUNT
+        sta rcnt
+        lda #>RELOC_COUNT
+        sta rcnt+1
+@rl:    lda rcnt
+        ora rcnt+1
+        beq @copy
+        ldy #0
+        lda (crc),y             ; file offset -> address $4000 + offset
+        sta ptr
+        iny
+        lda (crc),y
+        clc
+        adc #$40
+        sta ptr+1
+        ldy #0
+        lda (ptr),y
+        clc
+        adc delta
+        sta (ptr),y
+        lda crc
+        clc
+        adc #2
+        sta crc
+        bcc :+
+        inc crc+1
+:       lda rcnt
+        bne :+
+        dec rcnt+1
+:       dec rcnt
+        bra @rl
+@copy:  ldx #0                  ; copy RES_PAGES pages load -> run
         lda #<__RES_LOAD__
         sta ptr
         lda #>__RES_LOAD__
         sta ptr+1
         lda #<__RES_RUN__       ; dest pointer in crc: the loader runs under
         sta crc                 ; Applesoft, so it touches only $06-$09
-        lda #>__RES_RUN__
+        lda #>__RES_RUN__       ; (relocated above, like everything in RES)
         sta crc+1
         ldy #0
 @cp:    lda (ptr),y
@@ -107,15 +148,9 @@ install:
         inx
         cpx #<RES_PAGES
         bne @cp
-        jmp res_init            ; in resident memory now
+        jmp res_init            ; in resident memory now (relocated)
 @nobuf: ldx #msg_nobuf - msgs
-        bra @err
-@where: ldx #msg_where - msgs
         jsr @pr
-        lda got
-        jsr PRBYTE
-        jmp CROUT
-@err:   jsr @pr
         rts
 @pr:    lda msgs,x
         beq @e2
@@ -125,9 +160,13 @@ install:
         bra @pr
 @e2:    rts
 got:    .byte 0
+delta:  .byte 0
+rcnt:   .word 0
 msgs:
 msg_nobuf: .byte "A2MONR: GETBUFR FAILED", $0D, 0
-msg_where: .byte "A2MONR: NOT INSTALLED, GETBUFR GAVE $", 0
+
+        .segment "RELOC"
+        .include "a2monr-reloc.inc"     ; build/bin/firmware (cmd/a2reloc)
 
 ; ------------------------------------------------------------- resident
         .segment "RES"
