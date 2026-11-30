@@ -325,8 +325,9 @@ A2_FRAME_SUB = emu.add_machine_frame_notifier(function()
   local target = frames
   if keys then
     if chunk_i < #chunks or machine.natkeyboard.is_posting then return end
-    idle_since = idle_since or frame
-    target = math.max(frames, key_delay + post, idle_since + post)
+    -- post frames count from when the last chunk started typing (for
+    -- single-chunk input: from A2_KEY_DELAY, as emu-run budgets it)
+    target = math.max(frames, key_delay + post, typed_at + post)
   end
   if frame >= target then
     done = true
