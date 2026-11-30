@@ -164,7 +164,14 @@ int bm_copy(bm_handle dst, unsigned long doff, bm_handle src, unsigned long soff
     unsigned da, sa, dl, sl, n;
     if (!valid(dst) || !valid(src))
         return -1;
-    if (doff + len > bm_size(dst) || soff + len > bm_size(src)) {
+    if (doff + len < doff || soff + len < soff ||
+        doff + len > bm_size(dst) || soff + len > bm_size(src)) {
+        errno = EINVAL;
+        return -1;
+    }
+    /* memcpy semantics: chunks go forward, so an overlapping copy
+     * within one allocation would read bytes it already overwrote */
+    if (dst == src && len && doff < soff + len && soff < doff + len) {
         errno = EINVAL;
         return -1;
     }

@@ -20,7 +20,7 @@
 #define MAUX_BANKMEM_H
 
 #define BM_BANK_BYTES 48640UL       /* 190 pages: $0200-$BFFF */
-#define BM_CHUNK 1024
+#define BM_CHUNK 1024               /* = the kernel's per-call cap (POOL_XMAX) */
 #define BM_MAX_HANDLES 16
 
 typedef int bm_handle;

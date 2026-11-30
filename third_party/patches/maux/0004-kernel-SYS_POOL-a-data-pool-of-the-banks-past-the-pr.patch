@@ -1,4 +1,4 @@
-From ed5c21df562032fec3ea3d867fc530a5967f8926 Mon Sep 17 00:00:00 2001
+From 9b8efcc75661f0d19ed1dc8cf76cac5568516324 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Mon, 30 Nov 2026 11:42:15 -0600
 Subject: [PATCH 4/4] kernel: SYS_POOL, a data pool of the banks past the
@@ -13,7 +13,7 @@ PRC_FREE_BANK returns a dead pid's pool banks. apple2-lab local change,
 not upstream.
 ---
  Makefile                |   1 +
- docs/KLEDGER-TABLE.md   |  73 +++++++----
+ docs/KLEDGER-TABLE.md   |  73 ++++++----
  inc/kdisp.equ           |   3 +-
  inc/sc.proc.equ         |  19 +++
  scripts/check_kbss.py   |   7 +
@@ -21,13 +21,13 @@ not upstream.
  src/kernel/kdisp.s      |   2 +
  src/kernel/process.s    |  19 ++-
  src/kernel/procfile4.s  |   1 +
- src/kernel/procpool.s   | 274 ++++++++++++++++++++++++++++++++++++++++
+ src/kernel/procpool.s   | 286 ++++++++++++++++++++++++++++++++++++++++
  src/kernel/procspawn.s  |   1 +
  src/test/argvtest.s     |   3 +-
  src/test/argvtestb.s    |   6 +-
  src/test/playtest.s     |   1 +
  src/test/playtestb.s    |   1 +
- 15 files changed, 385 insertions(+), 27 deletions(-)
+ 15 files changed, 397 insertions(+), 27 deletions(-)
  create mode 100644 src/kernel/procpool.s
 
 diff --git a/Makefile b/Makefile
@@ -358,10 +358,10 @@ index 277fe1d..6388346 100644
 +
 diff --git a/src/kernel/procpool.s b/src/kernel/procpool.s
 new file mode 100644
-index 0000000..ae12218
+index 0000000..5a92261
 --- /dev/null
 +++ b/src/kernel/procpool.s
-@@ -0,0 +1,274 @@
+@@ -0,0 +1,286 @@
 +*---------------------------------------------------------------
 +* procpool.s -- the DATA POOL (apple2-lab local patch 0004, not
 +* upstream). An OPTIONAL module: only images that put it (the
@@ -497,13 +497,25 @@ index 0000000..ae12218
 +:bad        sec
 +            rts
 +
-+* both ranges of a READ/WRITE/COPY: pool side at +2, other at +4
-+POOL_RANGES ldx   #2
++* both ranges of a READ/WRITE/COPY: pool side at +2, other at +4.
++* Also caps the length at POOL_XMAX: BankCopy runs with I set
++* (~39 cycles/byte bank to bank), so an uncapped 48 KB request
++* would hold off every tick and device poll for ~1.9 s.
++POOL_XMAX   equ   $0400
++POOL_RANGES lda   PRC_PARM+7
++            cmp   #>POOL_XMAX
++            bcc   :lenok
++            bne   :big
++            lda   PRC_PARM+6
++            bne   :big
++:lenok      ldx   #2
 +            jsr   POOL_RANGE
 +            bcs   :r
 +            ldx   #4
 +            jsr   POOL_RANGE
 +:r          rts
++:big        sec
++            rts
 +
 +* (ranges first: POOL_RANGES clobbers X, POOL_CHK returns the
 +* handle in X for the POOL_BANK lookup that follows)

@@ -87,6 +87,23 @@ int main(int argc, char *argv[])
     CHECK(maux_pool(2, 0, 0xBFF8, back, 16, 0) < 0 && errno == EINVAL, "range past $BFFF refused");
     CHECK(maux_pool(2, 200, 0x0200, back, 16, 0) < 0 && errno == EINVAL, "bad handle refused");
     CHECK(bm_read(99, 0, back, 1) < 0 && errno == EINVAL, "bad library handle");
+    CHECK(bm_read(h1, 0, back, 0) == 0, "zero-length read");
+    CHECK(bm_copy(h1, 1, h1, 0, 0xFFFFFFFFUL) < 0 && errno == EINVAL, "copy length that wraps refused");
+    CHECK(bm_copy(h1, 100, h1, 0, 200) < 0 && errno == EINVAL, "overlapping copy refused");
+    if (n == 2) {
+        CHECK(bm_copy(h1, 30000, h1, boundary, sizeof buf) == 0, "copy within one allocation");
+        memset(back, 0, sizeof back);
+        CHECK(bm_read(h1, 30000, back, sizeof back) == 0 && !memcmp(buf, back, sizeof buf), "copy within: contents");
+    }
+    if (want > n) {
+        /* raw kernel handles: the per-call cap and a stale handle */
+        int k = maux_pool(0, 0, 0, 0, 0, 0);
+        CHECK(k >= 0, "raw alloc");
+        CHECK(maux_pool(2, k, 0x0200, back, BM_CHUNK, 0) == 0, "transfer at the cap");
+        CHECK(maux_pool(2, k, 0x0200, back, BM_CHUNK + 1, 0) < 0 && errno == EINVAL, "transfer over the cap refused");
+        CHECK(maux_pool(1, k, 0, 0, 0, 0) == 0, "raw free");
+        CHECK(maux_pool(2, k, 0x0200, back, 16, 0) < 0 && errno == EINVAL, "stale (freed) handle refused");
+    }
 
     /* ownership: a forked child does not own the parent's banks */
     pid = fork();
@@ -94,6 +111,43 @@ int main(int argc, char *argv[])
         _exit(bm_read(h1, 0, back, 16) < 0 && errno == EINVAL ? 0 : 1);
     CHECK(pid > 0 && waitpid(pid, &status, 0) == pid && WEXITSTATUS(status) == 0,
           "child refused the parent's handle");
+
+    /* two processes using the pool at once: each writes and verifies its
+     * own pattern while the scheduler interleaves them */
+    if (want > n) {
+        unsigned char r, ok = 1;
+        unsigned k;
+        pid = fork();
+        if (pid == 0) {
+            bm_handle hc = bm_alloc(BM_BANK_BYTES);
+            if (hc < 0)
+                _exit(2);
+            for (r = 0; r < 20 && ok; ++r)
+                for (k = 0; k < 8; ++k) {
+                    fill(buf, 512, (unsigned char)(r + k + 100));
+                    if (bm_write(hc, (unsigned long)k * 4000 + r, buf, 512) ||
+                        bm_read(hc, (unsigned long)k * 4000 + r, back, 512) || memcmp(buf, back, 512)) {
+                        ok = 0;
+                        break;
+                    }
+                }
+            _exit(ok ? 0 : 1);
+        }
+        for (r = 0; r < 20 && ok; ++r)
+            for (k = 0; k < 8; ++k) {
+                fill(buf, 512, (unsigned char)(r + k));
+                if (bm_write(h1, (unsigned long)k * 4000 + r, buf, 512) ||
+                    bm_read(h1, (unsigned long)k * 4000 + r, back, 512) || memcmp(buf, back, 512)) {
+                    ok = 0;
+                    break;
+                }
+            }
+        CHECK(ok, "parent's data intact while a child uses the pool");
+        CHECK(pid > 0 && waitpid(pid, &status, 0) == pid && WEXITSTATUS(status) == 0,
+              "child's data intact while the parent uses the pool");
+        CHECK(bm_stat(&st) == 0 && st.free == want - n, "concurrent child's bank reclaimed");
+        fill(buf, sizeof buf, 3);
+    }
 
     /* throughput: 32 KiB each way, timed by the 60 Hz tick */
     {
@@ -131,6 +185,14 @@ int main(int argc, char *argv[])
         if (hs[i] >= 0)
             bm_free(hs[i]);
     CHECK(bm_stat(&st) == 0 && st.free == want, "all banks back");
+
+    /* churn: allocate and release the whole pool repeatedly */
+    for (i = 0; i < 20; ++i) {
+        h2 = bm_alloc(want * BM_BANK_BYTES);
+        if (h2 < 0 || bm_free(h2))
+            break;
+    }
+    CHECK(i == 20 && bm_stat(&st) == 0 && st.free == want, "20 whole-pool alloc/free cycles");
 
     /* a process that exits holding banks gets them reclaimed */
     {
