@@ -23,6 +23,9 @@
 #define FRAME_OVERHEAD (FRAME_HEADER + 2)
 #define MAX_PAYLOAD 192
 #define MAX_READ 128
+#define CONTENDED_READ 48
+#define SLOW_HANDOFF 240u         /* four seconds at nominal tick cadence */
+#define MAX_REPLY_WINDOW 8
 #define FRAME_TIMEOUT 1800u      /* paced frame under scheduler contention */
 #define FRAME_GAP 180u           /* no reply progress for three seconds */
 #define FRAME_ATTEMPTS 2
@@ -40,6 +43,8 @@ static unsigned char pid, conn, lasterr;
 static unsigned seq;
 static unsigned char epoch[4];   /* little-endian, all zero before HELLO */
 static unsigned char synced;
+static unsigned char reply_window = 1;
+static unsigned char read_limit = MAX_READ;
 static unsigned stream_timeout = STREAM_TIMEOUT;
 static unsigned char tx[FRAME_OVERHEAD + MAX_PAYLOAD];
 static unsigned char rx[FRAME_OVERHEAD + MAX_PAYLOAD];
@@ -72,13 +77,14 @@ static int pause_until(unsigned start, unsigned ticks)
 
 static int lock_line(void)
 {
-    int saved;
+    int saved, contended = 0;
     clock_t now = clock();
     if (now == (clock_t)-1)
         return -1;
     while (serial_call(NET_LOCK, 0) < 0) {
         if (OSERROR != MAUX_ERR_AGAIN)
             return -1;
+        contended = 1;
         if (pause_until((unsigned)now, LOCK_TIMEOUT) < 0) {
             saved = errno;
             serial_call(NET_UNWAIT, 0);
@@ -86,6 +92,10 @@ static int lock_line(void)
             return -1;
         }
     }
+    /* Long paced replies otherwise hold the SSC while all the other
+     * clients wait. Keep normal frames for idle and lightly loaded lines. */
+    if (contended && read_limit > CONTENDED_READ && (unsigned)((unsigned)clock() - (unsigned)now) >= SLOW_HANDOFF)
+        read_limit = CONTENDED_READ;
     return 0;
 }
 
@@ -157,13 +167,22 @@ static int send_frame(unsigned char len)
     return putb(FRAME_FLAG);
 }
 
-static int receive_frame(unsigned char cmd, unsigned char id)
+static int send_credits(unsigned char count)
+{
+    while (count--)
+        if (putb(FRAME_CREDIT) < 0)
+            return -1;
+    return 0;
+}
+
+static int receive_frame(unsigned char cmd, unsigned char id, unsigned char window)
 {
     unsigned char in = 0, esc = 0, count = 0, b, i;
+    unsigned char outstanding = window;
     unsigned start = (unsigned)clock(), progress = start, now, crc;
     int avail, n;
-    static unsigned char chunk[8]; /* limit work in each interrupt-masked read */
-    if (putb(FRAME_CREDIT) < 0)
+    static unsigned char chunk[MAX_REPLY_WINDOW]; /* bounded interrupt-masked read */
+    if (send_credits(window) < 0)
         return -1;
     for (;;) {
         avail = serial_call(NET_AVAIL, 0);
@@ -212,8 +231,13 @@ static int receive_frame(unsigned char cmd, unsigned char id)
                     rx[count++] = b;
             }
         }
-        if (putb(FRAME_CREDIT) < 0)
-            return -1;
+        if (n >= outstanding) {
+            if (send_credits(window) < 0)
+                return -1;
+            outstanding = window;
+        } else {
+            outstanding -= n;
+        }
     }
 }
 
@@ -241,7 +265,7 @@ static int exchange(unsigned char cmd, unsigned char id, const void *p, unsigned
         ++nframes;
         if (send_frame(end + 2) < 0)
             return -1;
-        if (receive_frame(cmd, id) == 0) {
+        if (receive_frame(cmd, id, cmd == 'C' ? 1 : reply_window) == 0) {
             if (cmd == 'H' && lasterr == ST_OK && rlen == 7 && rx[FRAME_HEADER + 1] == 3) {
                 memcpy(epoch, rx + 6, sizeof epoch);
                 synced = 1;
@@ -252,6 +276,8 @@ static int exchange(unsigned char cmd, unsigned char id, const void *p, unsigned
         }
         if (lasterr != ST_TIMEOUT)
             return -1;
+        if (cmd != 'C')
+            reply_window = 1;
     }
     return -1;
 }
@@ -297,6 +323,16 @@ static int xact(unsigned char cmd, unsigned char id, const void *p, unsigned cha
 void net_set_timeout(unsigned ticks)
 {
     stream_timeout = ticks ? ticks : STREAM_TIMEOUT;
+}
+
+int net_set_reply_window(unsigned char credits)
+{
+    if (!credits || credits > MAX_REPLY_WINDOW) {
+        errno = EINVAL;
+        return -1;
+    }
+    reply_window = credits;
+    return 0;
 }
 
 int net_cancel(void)
@@ -393,6 +429,7 @@ int net_open(const char *spec)
     }
     if (pid == BANK_ID && conn && net_close() < 0)
         return -1;
+    read_limit = MAX_READ;
     p[0] = 4;                   /* read (HTTP GET) */
     memcpy(p + 1, spec, n);
     if (xact('O', 0, p, (unsigned char)(n + 1)) < 0)
@@ -420,7 +457,7 @@ int net_open(const char *spec)
 
 int net_read(void *buf, unsigned n)
 {
-    unsigned char want = n > MAX_READ ? MAX_READ : (unsigned char)n;
+    unsigned char want = n > read_limit ? read_limit : (unsigned char)n;
     unsigned start = (unsigned)clock();
     if (!n)
         return 0;

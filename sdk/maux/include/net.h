@@ -36,6 +36,9 @@ int net_poll(void);                         /* readiness bits, or -1 */
 #define NET_POLL_FIN 0x10                          /* queued transmit drained and FIN sent */
 #define NET_POLL_NVAL 0x80
 void net_set_timeout(unsigned ticks);       /* connect/read progress, 0 restores default */
+/* Experimental serial reply credits. 1 is the default. A timed-out
+ * frame falls back to 1 for retries and subsequent frames. */
+int net_set_reply_window(unsigned char credits); /* 1 to 8 wire bytes */
 int net_cancel(void);                       /* release connection and resync on next open */
 int net_close(void);
 unsigned char net_error(void);
