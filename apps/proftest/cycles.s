@@ -20,6 +20,8 @@
 ;             crosses (5+1=6) + RTS (6)                             =  14
 ;   t_outer   JSR t_leaf (6) + RTS (6) = 12 exclusive; t_leaf NOP (2)
 ;             + RTS (6) = 8; t_outer inclusive = 20
+;   t_shift   LDX #0 (2) + LSR/ROL/ROR $2400,X, no page cross (6 each per
+;             the datasheet) + RTS (6)                              =  26
 ;   t_aux     context check: with 80STORE+PAGE2, $0400-$07FF is aux
 ;             memory; a routine copied to $0600 in RAMWorks bank 3 must
 ;             profile as aux.b03:$0600 with LDA # (2) + RTS (6) = 8 flat
@@ -55,11 +57,19 @@ main:   lda #1                  ; timing mark: profile window opens here
         jsr t_brx
         jsr t_zpy
         jsr t_outer
+        jsr t_shift
         jsr t_aux
         jsr t_irq
         lda #2                  ; timing mark: window closes
         sta MBOX_MARK
         jmp finish
+
+; ---- shift/rotate abs,X without a page crossing -------------------------
+t_shift: ldx #0
+        lsr $2400,x
+        rol $2400,x
+        ror $2400,x
+        rts
 
 ; ---- code in an aux bank ------------------------------------------------
 RWBANK   = $C073

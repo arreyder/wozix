@@ -19,6 +19,11 @@ type Insn struct {
 	P      byte
 	PC     uint16
 	Disasm string
+	// Operand is the word after the opcode and Ptr the word at the zero-page
+	// address in the operand's low byte (both from the debugger, before the
+	// instruction). Valid when HasOperand (9-field traces).
+	Operand, Ptr uint16
+	HasOperand   bool
 }
 
 // Event is a watchpoint hit (memory access) in trace order.
@@ -107,15 +112,15 @@ func parseInsn(l string) (*Insn, error) {
 	f := strings.Split(l[:sp], "|")
 	rest := l[sp+1:]
 	colon := strings.Index(rest, ": ")
-	if len(f) != 7 || colon < 0 {
+	if (len(f) != 7 && len(f) != 9) || colon < 0 {
 		return nil, fmt.Errorf("bad instruction line %q (is A2_PROFILE's tracelog format current?)", l)
 	}
-	var v [7]uint64
+	var v [9]uint64
 	var err error
 	if v[0], err = strconv.ParseUint(f[0], 10, 64); err != nil {
 		return nil, err
 	}
-	for i := 1; i < 7; i++ {
+	for i := 1; i < len(f); i++ {
 		if v[i], err = strconv.ParseUint(f[i], 16, 32); err != nil {
 			return nil, fmt.Errorf("field %d of %q: %w", i, l, err)
 		}
@@ -125,5 +130,6 @@ func parseInsn(l string) (*Insn, error) {
 		return nil, fmt.Errorf("pc in %q: %w", l, err)
 	}
 	return &Insn{Cycles: v[0], Op: byte(v[1]), A: byte(v[2]), X: byte(v[3]), Y: byte(v[4]),
-		SP: uint16(v[5]), P: byte(v[6]), PC: uint16(pc), Disasm: rest[colon+2:]}, nil
+		SP: uint16(v[5]), P: byte(v[6]), PC: uint16(pc), Disasm: rest[colon+2:],
+		Operand: uint16(v[7]), Ptr: uint16(v[8]), HasOperand: len(f) == 9}, nil
 }

@@ -30,8 +30,8 @@ them on error). Options: `START=boot|entry|mark|mark:N`,
 | sim65 / mos-sim | cycle-exact simulators of the toolchains' own targets | kept as cross-checks (`make test-sim`; `sim65 --trace` for per-instruction comparison, see section 6) |
 
 Measured cost (MAME 0.285 in the container, this host): the cc65 benchmark
-(2.5 M cycles traced, 730 k instructions) runs in 15 s and writes a 29 MB
-trace; analysis takes 0.6 s. Tracing from boot through a long maux session
+(2.5 M cycles traced, 730 k instructions) runs in 15 s and writes a 35 MB
+trace; analysis takes under a second. Tracing from boot through a long maux session
 would produce gigabytes, so use `START=entry|mark` and `STOP=done|mark:N`.
 
 ## 2. Capture (emulator/mame/harness.lua, `A2_PROFILE*`)
@@ -41,7 +41,8 @@ The trace interleaves three kinds of lines:
 
 ```
 @S lcbank2=1 lcram=0 ramrd=0 ... rwbank=0      soft-switch snapshot at trace start
-2084051|BD|42|4|0|1FD|30 2014: lda $206e, x   totalcycles|opcode|A|X|Y|SP|P  PC: MAME disassembly
+2084051|BD|42|4|0|1FD|30|206E|1F 2014: lda $206e, x
+                     totalcycles|opcode|A|X|Y|SP|P|operand word|word at zp operand  PC: MAME disassembly
 @W 2084055 C073 3                              watchpoint: cycle, address, data
    (interrupted at 204B, IRQ 0)                MAME: the previous line was fetched but not executed
 ```
@@ -112,6 +113,13 @@ Stop modes:
   (2k+2) closes it. Each window reports cycles, instructions, hardware stack
   depth below the opening S, interrupts and top functions. A window includes
   its opening mark store and excludes the closing one.
+- **Timing audit** (`timing_audit` in summary.json): every executed
+  instruction is compared with a W65C02S datasheet model
+  (`prof.Expected`). The model covers base cycles, a page crossing on
+  indexed reads (checked using the traced operand and zero-page pointer),
+  taken branches and branches to another page, decimal ADC/SBC, and the
+  65C02's fixed-cost stores, INC/DEC abs,X and 1-cycle reserved NOPs. Each
+  disagreement is listed with an example.
 - **Coverage**: a linear sweep over each main-context symbol in the image.
   Without a symbol size, the sweep stops at an unconditional terminator that
   no in-function branch jumps past.
@@ -184,6 +192,7 @@ Arguments are validated against fixed patterns before being passed to
 | t_absx | abs,X page cross +1 | 19 | 19 |
 | t_rmw | INC abs,X (7); ASL abs,X without / with page cross | 30 | **31** (see below) |
 | t_dec | decimal-mode ADC +1 | 17 | 17 |
+| t_shift | LSR/ROL/ROR abs,X without page cross | 26 | **29** (see below) |
 | t_brx | taken branch crossing a page (+2) | 12 | 12 |
 | t_zpy | (zp),Y page cross +1 | 14 | 14 |
 | t_outer / t_leaf | exclusive 12 / inclusive 20; leaf 8 | 12/20, 8 | 12/20, 8 |
@@ -202,12 +211,28 @@ The interrupt path through the enhanced IIe ROM is modelled correctly:
    jumps in the test.
 
 **Found: MAME timing deviation.** MAME 0.285 charges 7 cycles for
-`ASL abs,X` without a page crossing. The W65C02S datasheet gives 6 (+1 on a
+`ASL/LSR/ROL/ROR abs,X` ($1E/$5E/$3E/$7E) without a page crossing. All four
+were measured (t_rmw, t_shift). The W65C02S datasheet gives 6 (+1 on a
 crossing), and sim65's 65C02 core agrees (`OPC_65C02_1E`: `MEM_OP(ABSX)`
-then `--Cycles`). This probably applies to the whole shift/rotate abs,X
-group (ASL/LSR/ROL/ROR), but only ASL was measured. MAME therefore
-over-counts by 1 per non-crossing shift/rotate abs,X. It is unverified on a
-real NCR/GTE/Rockwell 65C02 (backlog H4).
+then `--Cycles`). MAME therefore over-counts by 1 per non-crossing
+shift/rotate abs,X. This is unverified on a real NCR/GTE/Rockwell 65C02
+(backlog H4).
+
+**Timing audit across workloads**: the datasheet model and MAME agree on
+every executed instruction outside that group. No other difference was
+found in about 1.3 M instructions:
+
+| program | instructions checked | instructions not modelled |
+|---|---:|---:|
+| bench-cc65 | 729,894 | 0 |
+| bench-llvm | 243,079 | 0 |
+| dhgr | 290,718 | 0 |
+| text80 | 35,176 | 0 |
+| hello-cc65 / hello-llvm | 1,837 / 2,545 | 0 |
+| proftest | 4 differences (the shift group), the rest agree | 0 |
+
+This covers ROM firmware, ProDOS, both compilers' runtimes and the asm
+kernels, including page-crossing indexed reads.
 
 **E8 answered: MAME vs simulator benchmark differences.** For sieve/asm,
 `sim65 --trace` and the MAME profile were compared instruction by
@@ -226,7 +251,10 @@ data alignment. Page-align benchmark buffers if exact parity is wanted.
 ## 7. Limitations
 
 - **Timing model**: the cycles are MAME's W65C02 timing, not real silicon:
-  - Shift/rotate abs,X is over-counted by 1 (section 6).
+  - Shift/rotate abs,X is over-counted by 1 (section 6); `timing_audit`
+    lists every occurrence.
+  - The audit does not model BBR/BBS, WAI/STP, or branches with offset 0;
+    these are counted as `not_modelled`.
   - Accelerators and the IIe's stretched 65th cycle are not modelled in the
     cycle counts.
   - Converting cycles to time uses the average 1,021,800 Hz.
@@ -263,5 +291,5 @@ data alignment. Page-align benchmark buffers if exact parity is wanted.
 - **Annotation**: the annotated disassembly is the first one MAME printed
   for an address, which can be stale for self-modifying code. The opcode
   statistics are exact.
-- **Trace size**: about 40 bytes per instruction, so bound captures with
+- **Trace size**: about 49 bytes per instruction, so bound captures with
   marks or done/entry.

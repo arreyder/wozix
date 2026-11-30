@@ -50,6 +50,8 @@ func TestAnalyticCycles(t *testing.T) {
 		// what MAME executed.
 		{"t_rmw", 31, 31, 1, "65C02 RMW abs,X (MAME timing)"},
 		{"t_dec", 17, 17, 1, "decimal-mode ADC +1"},
+		// datasheet 26; MAME charges LSR/ROL/ROR abs,X 7 without a crossing
+		{"t_shift", 29, 29, 1, "shift/rotate abs,X (MAME timing)"},
 		{"t_brx", 12, 12, 1, "taken branch crossing a page +2"},
 		{"t_zpy", 14, 14, 1, "(zp),Y page-cross +1"},
 		{"t_outer", 12, 20, 1, "exclusive vs inclusive"},
@@ -240,5 +242,58 @@ func TestMemState(t *testing.T) {
 	m.Apply(&Event{Write: true, Addr: 0xC006})
 	if m.Context(0xC600) != "slot6" || m.Context(0xC900) != "c8.slot6" {
 		t.Error(m.Context(0xC600), m.Context(0xC900))
+	}
+}
+
+// The datasheet model must agree with MAME on everything in the capture
+// except the known shift/rotate abs,X deviation (one each of ASL/LSR/ROL/ROR).
+func TestTimingAudit(t *testing.T) {
+	r := loadProftest(t)
+	a := r.Timing
+	if a.Checked == 0 || a.Unknown != 0 {
+		t.Fatalf("audit checked %d, unknown %d", a.Checked, a.Unknown)
+	}
+	got := map[string]bool{}
+	for _, d := range a.Diffs {
+		if d.Expected != 6 || d.Observed != 7 || d.Count != 1 {
+			t.Errorf("unexpected difference %+v", d)
+		}
+		got[d.Op] = true
+	}
+	for _, op := range []string{"1E asl", "5E lsr", "3E rol", "7E ror"} {
+		if !got[op] {
+			t.Errorf("missing known deviation %s (have %v)", op, got)
+		}
+	}
+	if len(a.Diffs) != 4 {
+		t.Errorf("%d differences, want 4", len(a.Diffs))
+	}
+}
+
+func TestExpectedModel(t *testing.T) {
+	cases := []struct {
+		in   Insn
+		next uint16
+		want int
+	}{
+		{Insn{Op: 0xBD, X: 0x10, Operand: 0x21F8, HasOperand: true}, 0, 5},       // lda abs,X cross
+		{Insn{Op: 0xBD, X: 0x01, Operand: 0x2300, HasOperand: true}, 0, 4},       // no cross
+		{Insn{Op: 0x9D, X: 0x10, Operand: 0x21F8, HasOperand: true}, 0, 5},       // sta abs,X always 5
+		{Insn{Op: 0xB1, Y: 0xFF, Ptr: 0x2380, HasOperand: true}, 0, 6},           // lda (zp),Y cross
+		{Insn{Op: 0x91, Y: 0xFF, Ptr: 0x2380, HasOperand: true}, 0, 6},           // sta (zp),Y always 6
+		{Insn{Op: 0x69, P: 0x08}, 0, 3},                                          // decimal adc #
+		{Insn{Op: 0xF0, PC: 0x22FC, Operand: 0x04, HasOperand: true}, 0x2302, 4}, // beq taken, crosses
+		{Insn{Op: 0xF0, PC: 0x22FC, Operand: 0x04, HasOperand: true}, 0x22FE, 2}, // not taken
+		{Insn{Op: 0xD0, PC: 0x2105, Operand: 0xFD, HasOperand: true}, 0x2104, 3}, // bne back, same page
+		{Insn{Op: 0xFE, X: 0, Operand: 0x2400, HasOperand: true}, 0, 7},          // inc abs,X always 7
+		{Insn{Op: 0x1E, X: 0, Operand: 0x2400, HasOperand: true}, 0, 6},          // asl abs,X datasheet 6
+		{Insn{Op: 0x1E, X: 0xFF, Operand: 0x2401, HasOperand: true}, 0, 7},       // crossing 7
+		{Insn{Op: 0x03}, 0, 1}, // reserved 1-byte NOP
+	}
+	for _, c := range cases {
+		got, ok := Expected(&c.in, c.next)
+		if !ok || got != c.want {
+			t.Errorf("%02X %s: got %d ok=%v, want %d", c.in.Op, Ops[c.in.Op].Mnem, got, ok, c.want)
+		}
 	}
 }

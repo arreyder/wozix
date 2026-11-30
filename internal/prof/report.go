@@ -66,6 +66,7 @@ type Summary struct {
 	HotMemory    map[string]*RW `json:"hot_memory,omitempty"` // top addresses outside I/O
 	Coverage     []FuncCoverage `json:"coverage,omitempty"`
 	Windows      []*Window      `json:"mark_windows,omitempty"`
+	Timing       *TimingAudit   `json:"timing_audit,omitempty"` // MAME vs W65C02S datasheet model
 	TailExcluded bool           `json:"tail_instruction_excluded"`
 	Notes        []string       `json:"notes"`
 }
@@ -130,7 +131,7 @@ type Image struct {
 func (r *Result) Summarize(img *Image, zpWatched, memWatched bool) *Summary {
 	s := &Summary{Cycles: r.Cycles, Insns: r.Insns, ByClass: r.ByClass, Functions: r.Functions(),
 		IRQs: r.IRQs, IRQEntryCycles: r.IRQEntryCycles, BRKs: r.BRKs, UnmatchedReturns: r.UnmatchedReturns, StackJumps: r.StackJumps,
-		Discontinuities: r.Discontinuities, BankSwitches: r.BankSwitches, TailExcluded: r.TailExcluded, Windows: r.Windows,
+		Discontinuities: r.Discontinuities, BankSwitches: r.BankSwitches, TailExcluded: r.TailExcluded, Windows: r.Windows, Timing: r.Timing,
 		MemWatched: memWatched}
 	s.Window.FirstCycle, s.Window.LastCycle = r.FirstCycle, r.LastCycle
 	s.MinSP = fmt.Sprintf("$%04X", r.MinSP)

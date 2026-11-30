@@ -95,6 +95,7 @@ type Result struct {
 	Mem                   map[uint16]*RW
 	Snapshot              bool
 	Windows               []*Window
+	Timing                *TimingAudit
 	TailExcluded          bool
 	Syms                  *Symtab
 }
@@ -159,6 +160,7 @@ type profiler struct {
 	cur         *Insn
 	curCtx      string
 	interrupted bool
+	audit       timingAudit
 	win         *Window
 	nameTok     *regexp.Regexp
 }
@@ -174,7 +176,7 @@ func Run(rd io.Reader, o Options) (*Result, error) {
 	if o.MarkAddr == 0 {
 		o.MarkAddr = 0x037C
 	}
-	p := &profiler{o: o, st: PowerOn(), nameTok: regexp.MustCompile(`([A-Za-z0-9_]+:[A-Za-z_][A-Za-z0-9_]*)`),
+	p := &profiler{o: o, st: PowerOn(), audit: timingAudit{diffs: map[timingKey]*TimingDiff{}}, nameTok: regexp.MustCompile(`([A-Za-z0-9_]+:[A-Za-z_][A-Za-z0-9_]*)`),
 		r: &Result{Locs: map[Loc]*LocStat{}, Stacks: map[string]*StackStat{}, Calls: map[string]uint64{},
 			ByClass: map[string]*Counter{}, MaxDepth: map[string]int{}, Mem: map[uint16]*RW{}, MinSP: 0x1FF, Syms: o.Syms}}
 	tr := NewReader(rd)
@@ -209,6 +211,7 @@ func Run(rd io.Reader, o Options) (*Result, error) {
 		p.r.TailExcluded = true // last instruction: no successor, cost unknown
 		p.r.LastCycle = p.cur.Cycles
 	}
+	p.r.Timing = p.audit.result()
 	for f := p.frames; f != nil; f = f.parent { // still-open frames
 		p.closeFrame(f)
 	}
@@ -393,6 +396,7 @@ func (p *profiler) step(next *Insn) {
 	if p.inIRQ() {
 		class = "irq"
 	}
+	p.audit.add(cur, next.PC, cyc)
 	ls := p.r.Locs[loc]
 	if ls == nil {
 		ls = &LocStat{Op: cur.Op, Disasm: cur.Disasm, MinCyc: cyc, Class: class}

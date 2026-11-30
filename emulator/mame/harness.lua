@@ -98,7 +98,9 @@ local prof_stop_mark = markval(prof_stop)
 local dbg = manager.machine.debugger
 
 local rwbank = 0
-local TRACE_FMT = '{tracelog "%d|%X|%X|%X|%X|%X|%X ",totalcycles,b@pc,a,x,y,sp,p}'
+-- fields: totalcycles|opcode|A|X|Y|SP|P|operand word|word at zp operand
+-- (the last two let the profiler audit page-crossing timing)
+local TRACE_FMT = '{tracelog "%d|%X|%X|%X|%X|%X|%X|%X|%X ",totalcycles,b@pc,a,x,y,sp,p,w@(pc+1),w@(b@(pc+1))}'
 local SNAP_FMT = '@S lcbank2=%X lcram=%X ramrd=%X ramwrt=%X intcx=%X altzp=%X slotc3=%X store80=%X page2=%X hires=%X'
 
 local function prof_watch()
@@ -157,7 +159,7 @@ local function prof_arm_entry(spec)
     "(b@c011>>7),(b@c012>>7),(b@c013>>7),(b@c014>>7),(b@c015>>7),(b@c016>>7),(b@c017>>7),(b@c018>>7),(b@c01c>>7),(b@c01d>>7)")
   -- the breakpoint fires after the entry instruction's trace hook: log
   -- that instruction ourselves (same format, MAME's disassembly unavailable)
-  local first = 'tracelog "%d|%X|%X|%X|%X|%X|%X %X: (entry)\\n",totalcycles,b@pc,a,x,y,sp,p,pc'
+  local first = 'tracelog "%d|%X|%X|%X|%X|%X|%X|%X|%X %X: (entry)\\n",totalcycles,b@pc,a,x,y,sp,p,w@(pc+1),w@(b@(pc+1)),pc'
   dbg:command(string.format('bpset %x,%s,{trace %s,maincpu,noloop,%s;%s;%s;bpclear;g}',
     a, table.concat(cond, " && "), prof_path, TRACE_FMT, snap, first))
   dbg:command('go')
