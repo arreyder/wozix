@@ -16,7 +16,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 img="" out="" profile="target" frames=600 keys="" secs=120 memdumps=""
 extra_env=()
-network=none port="" cname="" speed=""
+network=none port="" cname="" speed="" gdbport=""
 while (($#)); do
   case "$1" in
     -i) img=$2; shift 2 ;;
@@ -31,6 +31,7 @@ while (($#)); do
     -P) port=$2; shift 2 ;;                 # substituted for @PORT@ in the profile
     -n) cname=$2; shift 2 ;;                # docker container name
     -T) speed=$2; shift 2 ;;                # throttle at N x real time (live sessions)
+    -G) gdbport=$2; shift 2 ;;              # MAME gdbstub on 127.0.0.1:PORT (needs -N host); CPU halts at reset
     *) echo "emu-run: unknown arg $1" >&2; exit 2 ;;
   esac
 done
@@ -72,6 +73,10 @@ fi
 timing=(-nothrottle)
 debugargs=()
 [[ " ${extra_env[*]} " == *" A2_PROFILE="* ]] && debugargs=(-debug -debugger none)
+if [[ -n ${gdbport:-} ]]; then
+  [[ $network == host ]] || { echo "emu-run: -G needs -N host" >&2; exit 2; }
+  debugargs=(-debug -debugger gdbstub -debugger_host 127.0.0.1 -debugger_port "$gdbport")
+fi
 [[ -n $speed ]] && timing=(-throttle -speed "$speed")
 
 MAME_IMAGE="${MAME_IMAGE:-apple2-lab:dev}"

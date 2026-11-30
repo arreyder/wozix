@@ -95,3 +95,15 @@ pprof offline. A fork would need rebasing on every MAME release, and
 rmsk2/6502profiler lacks the Apple II machine (firmware, ProDOS, interrupts,
 banking). Cost: ~40 bytes of trace per instruction and slower emulation, so
 captures are bounded by marks, entry, or done. See docs/profiling.md.
+
+## ADR-0013 Interactive debugging through MAME's gdbstub
+
+MAME 0.285's `-debugger gdbstub` speaks GDB RSP for the 6502 family (a x y
+p sp pc), with Z0 breakpoints, Z2-Z4 watchpoints, step, continue and ^C
+halt. `internal/gdbrsp` is a small client; `target.Debug`
+(`emulator-debug`) adds byte-conditioned breakpoints (the ProDOS loader
+and the program both run at $2000) and the shared I/O write policy. The
+Lua harness cannot do this: while the CPU is halted no frame callbacks
+run. Quirks: register reads return E01 until the target description has
+been fetched; the stub serves one connection per MAME run, so reset
+restarts the session and re-arms breakpoints.

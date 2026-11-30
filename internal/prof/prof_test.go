@@ -297,3 +297,27 @@ func TestExpectedModel(t *testing.T) {
 		}
 	}
 }
+
+func TestDisasm(t *testing.T) {
+	cases := []struct {
+		b    []byte
+		pc   uint16
+		want string
+		n    int
+	}{
+		{[]byte{0x20, 0x58, 0xFC}, 0x2000, "jsr $FC58", 3},
+		{[]byte{0xBD, 0x6E, 0x20}, 0, "lda $206E,x", 3},
+		{[]byte{0xB1, 0x88}, 0, "lda ($88),y", 2},
+		{[]byte{0xD0, 0xFB}, 0x2B96, "bne $2B93", 2},
+		{[]byte{0x7C, 0x00, 0x30}, 0, "jmp ($3000,x)", 3},
+		{[]byte{0x0A}, 0, "asl a", 1},
+		{[]byte{0x00, 0x01}, 0, "brk", 1},
+		{[]byte{0x20, 0x58}, 0, ".byte $20", 1},
+	}
+	for _, c := range cases {
+		got, n := Disasm(c.b, c.pc)
+		if got != c.want || n != c.n {
+			t.Errorf("% X: %q/%d, want %q/%d", c.b, got, n, c.want, c.n)
+		}
+	}
+}

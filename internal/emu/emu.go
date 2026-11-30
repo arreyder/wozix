@@ -38,6 +38,7 @@ type Options struct {
 	Port    int      // substituted for @PORT@ in the profile
 	Name    string   // docker container name (for later cleanup)
 	Speed   int      // >0: throttle at N x real time instead of -nothrottle
+	GDBPort int      // >0: MAME gdbstub on 127.0.0.1:GDBPort (Network must be "host"); CPU halts at reset
 
 	allowPartial bool // live sessions capture on demand, never "complete"
 }
@@ -144,6 +145,9 @@ func BuildArgs(o *Options) []string {
 	}
 	if o.Name != "" {
 		args = append(args, "-n", o.Name)
+	}
+	if o.GDBPort > 0 {
+		args = append(args, "-G", strconv.Itoa(o.GDBPort))
 	}
 	if o.Speed > 0 {
 		args = append(args, "-T", strconv.Itoa(o.Speed))
