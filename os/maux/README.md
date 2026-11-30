@@ -14,7 +14,7 @@ the maux tree) or our measurements; where they are maux's claims we say so.
 | boot on our target profile | **boots to `sh`** under MAME 0.285 `apple2ee -aux rw3 -sl4 mockingboard -sl7 a2sd`, built-in 80-column console, **no UltraTerm** (maux's own `check-mame` always used an UltraTerm). `uname -a` -> `maux apple2e 1.0 1.0 65c02`; `ps` shows one bank per process (init 1, idle 2, sh 3); pipes work (`ls /bin \| wc -l` = 92). Automated as `a2test emu` case `maux` |
 | build from source | `os/maux/build.sh`: maux "build tier" (no ROMs, no emulator) with merlin32 v1.1.10 and ACME 0.97 (SVN r266) built repo-locally, PLASMA and a2til as locked by maux. Builds `maux.po`, `play.po`, `full.po` in ~2.5 min |
 | reproducibility | **`build/full.po` is byte-identical to the released `maux-1.0.po`** (first 65,535 blocks; the release's extra pad block is zeros) |
-| host gate sweep | `make check-all-host`: 26 PASS, 4 FAIL - see below |
+| host gate sweep | `make check-all-host`: 25 PASS, 4 FAIL - see below |
 
 ### `check-all-host` failures (v1.0 public tree, this host)
 

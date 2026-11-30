@@ -87,7 +87,7 @@ build() {
 
 check() {
   # maux's own ROM-free gate sweep. Known v1.0 results on this host:
-  # 26 PASS, 4 FAIL (see os/maux/README.md "Gate results").
+  # 25 PASS, 4 FAIL (see os/maux/README.md "Gate results").
   mk -k check-all-host || true
 }
 
