@@ -9,10 +9,9 @@
 ; as the line end. read/write translate there ("\n" <-> $8D, bit 7), like
 ; a text-mode stream; other fds pass bytes verbatim.
 
-        .export         exit, _read, _write, _open, _close
-        .export         __sysremove, ___osmaperrno
+        .export         exit, _read, _write
         .export         _maux_syscall
-        .import         popax, popa, addysp, ___directerrno
+        .import         popax, popa, ___directerrno
         .importzp       ptr1, ptr2, ptr3, tmp1, tmp2, tmp3
 
 SYSCALL   = $FF00
@@ -244,19 +243,4 @@ _read:  sta     ptr3            ; count
         jmp     @copy
 @done:  lda     total
         ldx     total+1
-        rts
-
-; Not provided yet: files by name (maux OPEN needs a 7-bit length-prefixed
-; pathname and an io buffer; see sdk/maux/README.md).
-_open:  jsr     addysp          ; open() is variadic: Y = argument bytes
-        lda     #1              ; reported as an OS error: not implemented
-        jmp     ___directerrno
-_close: lda     #0              ; nothing to close for fds 0-2
-        tax
-        rts
-__sysremove:
-        lda     #1
-        rts
-___osmaperrno:
-        ldx     #0
         rts

@@ -251,14 +251,14 @@ var emuCases = []emuCase{
 	// cc65 C program built with the maux SDK (sdk/maux): argv with case,
 	// stdout, a stdin line (exercises the maux 1.0 tty READ overrun
 	// workaround), and the exit status reaching sh.
-	{Name: "maux-sdk", Frames: 3000, Disk: "build/disks/maux-sdk.po",
+	{Name: "maux-sdk", Frames: 3600, Disk: "build/disks/maux-sdk.po",
 		Env:  []string{"A2_CAPS=off", "A2_KEY_DELAY=1200", "A2_POST_FRAMES=900"},
-		Keys: "chello One two\r{w:300}chello -r\r{w:300}Hello Maux 123\r{w:300}echo status $?\r",
+		Keys: "chello One two\r{w:300}chello -r\r{w:300}Hello Maux 123\r{w:300}echo status $?\r{w:120}cfile\r",
 		Post: func(r *emu.Result) []string {
 			var bad []string
 			txt := r.ScreenText()
 			for _, w := range []string{"HELLO FROM CC65 ON MAUX", "ARGV[1]=One", "ARGV[2]=two", "TYPE A LINE: Hello Maux 123",
-				"GOT 15 BYTES: Hello Maux 123", "SUM 1..100 = 5050", "status 2"} {
+				"GOT 15 BYTES: Hello Maux 123", "SUM 1..100 = 5050", "status 2", "CFILE OK"} {
 				if !strings.Contains(txt, w) {
 					bad = append(bad, fmt.Sprintf("screen lacks %q", w))
 				}

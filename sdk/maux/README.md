@@ -23,10 +23,20 @@ docs/MEMMAP.md section 3):
 - fds 0-2 are treated as text: `\n` maps to and from `$8D`, and bit 7 is
   set on output and cleared on input. Other fds pass raw bytes.
 
-**Provided**: stdio on fds 0-2 (printf, fgets, ...), argv, exit status,
-and a raw `maux_syscall(call, parm)` (returns 0 or the error code).
-**Not yet**: `open()` by name (it fails), lseek, the environment, and
-an LLVM-MOS target.
+**Provided**:
+- stdio on fds 0-2 (printf, fgets, ...), argv and the exit status;
+- files: `open`/`fopen` with `O_CREAT`, `O_EXCL`, `O_TRUNC` and
+  `O_APPEND`; `close`; `lseek`/`fseek`; `remove`; and errno mapping from
+  MLI and maux codes (`sdk/maux/cc65/fileio.c`);
+- a raw `maux_syscall(call, parm)`, which returns 0 or the error code.
+
+How opens map to maux: a read-only open uses read intent (`$83`) and an
+append uses `$23`. Created files are TXT with access `$C3`. Paths are
+maux paths: `/tmp/x`, relative to the cwd, or `/mnt/VOL/...`. ProDOS
+volume names such as `/MAUX/TMP` fail with `$46`.
+
+**Not yet**: the environment, directories (readdir), spawn/wait wrappers
+and an LLVM-MOS target.
 
 **maux 1.0 bug found (worked around, not reported upstream):** a
 cooked-tty READ ignores `request_count`. It copies the whole committed
@@ -34,5 +44,5 @@ line into the caller's buffer and reports its length, so a 1-byte read
 overruns the buffer. The SDK reads tty fds through a 256-byte line buffer;
 the console's input buffer is 128 bytes (`VC_INBUF`).
 
-Test: `a2test emu -only maux-sdk` covers argv case, stdout, a stdin line
-and `$?`.
+Test: `a2test emu -only maux-sdk` covers argv case, stdout, a stdin line,
+`$?`, and CFILE (create, read, seek, append, remove, ENOENT).
