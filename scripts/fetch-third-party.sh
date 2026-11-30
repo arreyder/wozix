@@ -8,6 +8,10 @@ mkdir -p "$CACHE"
 
 # name|url|sha256
 PINS=(
+  # maux v1.0 release disk (MIT). 65,536 blocks: the 65,535-block volume
+  # plus one zero pad block that MAME's AppleIISd requires. Reproduced
+  # bit-for-bit from the public v1.0 tag by os/maux/build.sh (2026-11-29).
+  "maux-1.0.po|https://github.com/maux-os/maux/releases/download/v1.0/maux-1.0.po|2fa8e7fb49b4c5d6a9c689ac92842e2e64c6c358325703e5a471d262b3a7a75c"
   # ProDOS 8 v2.4.3 (John Brooks, 2023-12-30 build of PRODOS/BASIC.SYSTEM).
   # Served from AppleWin's repository at a pinned commit over HTTPS; the
   # canonical https://releases.prodos8.com host presents a certificate for

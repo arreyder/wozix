@@ -9,6 +9,8 @@
 --   A2_POST_FRAMES  frames to run after typing finishes (default 300)
 --   A2_MAILBOX      hex address of the test mailbox (default 0300)
 --   A2_MEMDUMPS     comma list of start:len hex ranges to dump (e.g. 0300:100)
+--   A2_CAPS         "off": release the IIe Caps Lock (a TOGGLE field that
+--                   MAME powers up engaged) with a simulated key press
 --   A2_MARK         hex address of the timing-mark byte (default 037C). Every
 --                   non-zero write is timestamped with emulated time, giving
 --                   exact per-region timings without on-target timers.
@@ -35,6 +37,12 @@ local mark_addr = tonumber(os.getenv("A2_MARK") or "037C", 16)
 -- The Lua API exposes no device clock; MAME 0.285 `-listxml apple2ee`
 -- reports maincpu clock="1021800" (the IIe's average rate, including the
 -- stretched 65th cycle of each scanline).
+local caps = os.getenv("A2_CAPS") or ""
+local caps_field = nil
+if caps == "off" then
+  local port = manager.machine.ioport.ports[":keyb_special"]
+  caps_field = port and port.fields["Caps Lock"]
+end
 local cpu_clock = tonumber(os.getenv("A2_CPU_CLOCK") or "1021800")
 
 local machine = manager.machine
@@ -101,6 +109,11 @@ local function capture()
     sw[#sw + 1] = string.format('"%s":%s', n, (mem:read_u8(0xc000 + a) & 0x80) ~= 0 and "true" or "false")
   end
 
+  local capsv = "null"
+  local kp = manager.machine.ioport.ports[":keyb_special"]
+  if kp then capsv = ((kp:read() & 1) ~= 0) and "true" or "false" end
+  sw[#sw + 1] = '"capslock":' .. capsv
+
   local jl = {}
   for _, l in ipairs(lines) do jl[#jl + 1] = json_str(l) end
   local f2 = io.open(out .. "/result.json", "w")
@@ -117,6 +130,11 @@ end
 A2_FRAME_SUB = emu.add_machine_frame_notifier(function()
   if done then return end
   frame = frame + 1
+  if caps_field then
+    -- Toggle fields flip on a press transition: press on frame 3, release on 6.
+    if frame == 3 then caps_field:set_value(1) end
+    if frame == 6 then caps_field:clear_value() end
+  end
   if keys and frame == key_delay then
     machine.natkeyboard:post(keys)
     typed_at = frame

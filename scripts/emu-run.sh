@@ -2,6 +2,7 @@
 # Run one headless MAME session against a disk image and collect results.
 #
 #   emu-run.sh -i IMAGE.po -o OUTDIR [-p PROFILE] [-f FRAMES] [-k KEYS] [-t SECONDS]
+#              [-m START:LEN,...] [-e A2_VAR=VALUE]...
 #
 # PROFILE names a file in emulator/mame/profiles/ (default: target), which
 # holds the MAME slot arguments. Outputs (see emulator/mame/harness.lua):
@@ -12,6 +13,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 img="" out="" profile="target" frames=600 keys="" secs=120 memdumps=""
+extra_env=()
 while (($#)); do
   case "$1" in
     -i) img=$2; shift 2 ;;
@@ -21,6 +23,7 @@ while (($#)); do
     -k) keys=$2; shift 2 ;;
     -t) secs=$2; shift 2 ;;
     -m) memdumps=$2; shift 2 ;;
+    -e) extra_env+=(-e "$2"); shift 2 ;;   # harness env, e.g. -e A2_CAPS=off -e A2_KEY_DELAY=900
     *) echo "emu-run: unknown arg $1" >&2; exit 2 ;;
   esac
 done
@@ -46,7 +49,7 @@ MAME_IMAGE="${MAME_IMAGE:-apple2-lab:dev}"
 set +e
 timeout $((secs + 30)) docker run --rm --network none -u "$(id -u):$(id -g)" -e HOME=/tmp \
   -e A2_OUT="/work/$(rel "$out")" -e A2_FRAMES="$frames" -e A2_KEYS="$keys" \
-  -e A2_MEMDUMPS="$memdumps" \
+  -e A2_MEMDUMPS="$memdumps" "${extra_env[@]}" \
   -v "$ROOT:/work" -w /work "$MAME_IMAGE" \
   mame apple2ee -rompath "$ROMPATH" "${slots[@]}" -hard "$(rel "$hdv")" \
     -video none -sound none -nothrottle -skip_gameinfo -nomouse \

@@ -181,8 +181,10 @@ type emuCase struct {
 	Bench    bool
 	Profile  string
 	RomPath  string
-	Disk     string                       // default: Name
-	Post     func(r *emu.Result) []string // extra checks
+	Disk     string                       // default build/disks/<Name>.po; else a repo-relative or absolute path
+	Env      []string                     // harness variables (A2_CAPS=off, A2_KEY_DELAY=...)
+	Keys     string                       // typed after A2_KEY_DELAY frames
+	Post     func(r *emu.Result) []string // extra checks (replace the mailbox checks)
 }
 
 var emuCases = []emuCase{
@@ -197,6 +199,23 @@ var emuCases = []emuCase{
 	// ROM dumper end-to-end: ROMDUMP.SYSTEM streams over an emulated SSC
 	// (placeholder card ROM) to a null-modem file; the stitched CD/EF images
 	// must hash-match MAME's system ROMs exactly.
+	// maux v1.0 release image on the target profile (built-in 80-col, no
+	// UltraTerm): boots to sh, runs uname. Image from make third-party.
+	{Name: "maux", Frames: 1500, Disk: "third_party/cache/maux-1.0.po",
+		Env: []string{"A2_CAPS=off", "A2_KEY_DELAY=1200", "A2_POST_FRAMES=300"}, Keys: "uname -a\r",
+		Post: func(r *emu.Result) []string {
+			var bad []string
+			txt := r.ScreenText()
+			for _, w := range []string{"maux 1.0 (apple2e)", "maux apple2e 1.0 1.0 65c02"} {
+				if !strings.Contains(txt, w) {
+					bad = append(bad, fmt.Sprintf("screen lacks %q", w))
+				}
+			}
+			if !r.Switches["80col"] {
+				bad = append(bad, "expected 80-column console")
+			}
+			return bad
+		}},
 	{Name: "romdump", Frames: 7200, Profile: "romdump-test", RomPath: "roms/mame;build/romtest", Post: checkRomdump},
 }
 
@@ -264,8 +283,10 @@ func runEmu(reportPath string, jobs int) int {
 	}
 	wg.Wait()
 	for _, r := range results {
-		fmt.Printf("%-5s %-12s %s\n", strings.ToUpper(r.Status), r.Name, r.Detail)
-		rep.Pass = rep.Pass && r.Pass
+		fmt.Printf("%-7s %-12s %s\n", strings.ToUpper(r.Status), r.Name, r.Detail)
+		if r.Status != "blocked" {
+			rep.Pass = rep.Pass && r.Pass
+		}
 	}
 	if !rep.Pass {
 		rep.Status = "fail"
@@ -282,17 +303,24 @@ func runCase(c emuCase, want map[string]uint16) emuCaseResult {
 	res := emuCaseResult{check: check{Name: c.Name}}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	disk := c.Disk
-	if disk == "" {
-		disk = c.Name
+	img := p("build", "disks", c.Name+".po")
+	if c.Disk != "" {
+		img = c.Disk
+		if !filepath.IsAbs(img) {
+			img = p(img)
+		}
+	}
+	if _, err := os.Stat(img); err != nil {
+		res.Status, res.Detail = "blocked", "image not present: "+img+" (make disks / make third-party)"
+		return res
 	}
 	if c.RomPath != "" {
 		// Test-only zero placeholder for the not-yet-dumped SSC ROM.
 		os.MkdirAll(p("build", "romtest", "a2ssc"), 0o755)
 		os.WriteFile(p("build", "romtest", "a2ssc", "341-0065-a.bin"), make([]byte, 2048), 0o644)
 	}
-	r, err := emu.Run(ctx, emu.Options{Root: root, Image: p("build", "disks", disk+".po"),
-		OutDir: p("build", "emu", c.Name), Frames: c.Frames, Profile: c.Profile, RomPath: c.RomPath})
+	r, err := emu.Run(ctx, emu.Options{Root: root, Image: img, OutDir: p("build", "emu", c.Name),
+		Frames: c.Frames, Profile: c.Profile, RomPath: c.RomPath, Env: c.Env, Keys: c.Keys})
 	if err != nil {
 		res.Status, res.Detail = "fail", err.Error()
 		if errors.Is(err, emu.ErrNoROMs) {
@@ -300,7 +328,10 @@ func runCase(c emuCase, want map[string]uint16) emuCaseResult {
 		}
 		return res
 	}
-	res.Screenshot, res.Screen, res.Mailbox, res.Switches = r.Screenshot, r.Text40, r.Mailbox, r.Switches
+	res.Screenshot, res.Screen, res.Mailbox, res.Switches = r.Screenshot, r.Screen, r.Mailbox, r.Switches
+	if len(res.Screen) == 0 {
+		res.Screen = r.Text40
+	}
 	var bad []string
 	if c.Post != nil {
 		bad = append(bad, c.Post(r)...)

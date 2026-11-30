@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"apple2-lab/internal/bench"
+	"apple2-lab/internal/screen"
 )
 
 // ErrNoROMs means the MAME romset has not been installed (make roms).
@@ -25,12 +26,13 @@ type Options struct {
 	Root    string // repository root
 	Image   string // ProDOS image to boot (copied; never modified)
 	OutDir  string
-	Profile string // emulator/mame/profiles/<name>, default "target"
-	Frames  int    // frames before capture (60 per emulated second)
-	Keys    string // typed after boot (natural keyboard)
-	Seconds int    // hard emulated-time limit
-	MemDump string // "start:len,..." hex ranges
-	RomPath string // MAME rompath override (';'-separated, repo-relative)
+	Profile string   // emulator/mame/profiles/<name>, default "target"
+	Frames  int      // frames before capture (60 per emulated second)
+	Keys    string   // typed after boot (natural keyboard)
+	Seconds int      // hard emulated-time limit
+	MemDump string   // "start:len,..." hex ranges
+	RomPath string   // MAME rompath override (';'-separated, repo-relative)
+	Env     []string // extra harness variables, e.g. "A2_CAPS=off"
 }
 
 // Result mirrors harness.lua's result.json plus derived fields.
@@ -43,6 +45,7 @@ type Result struct {
 	MarksRaw   [][2]float64    `json:"marks"`
 	Switches   map[string]bool `json:"switches"`
 	Text40     []string        `json:"text40"`
+	Screen     []string        `json:"-"` // decoded from snap.png (40/80 col per switch)
 	Mailbox    *bench.Mailbox  `json:"-"`
 	Screenshot string          `json:"-"`
 	OutDir     string          `json:"-"`
@@ -57,8 +60,14 @@ func (r *Result) Marks() []bench.Mark {
 	return out
 }
 
-// ScreenText returns the 40-column text page joined by newlines.
-func (r *Result) ScreenText() string { return strings.Join(r.Text40, "\n") }
+// ScreenText returns the screen text: decoded from the snapshot when
+// available (exact for 40 and 80 columns), else the 40-column text page.
+func (r *Result) ScreenText() string {
+	if len(r.Screen) > 0 {
+		return strings.Join(r.Screen, "\n")
+	}
+	return strings.Join(r.Text40, "\n")
+}
 
 // ROMsInstalled reports whether the apple2ee set is present.
 func ROMsInstalled(root string) bool {
@@ -88,6 +97,9 @@ func Run(ctx context.Context, o Options) (*Result, error) {
 	if o.MemDump != "" {
 		args = append(args, "-m", o.MemDump)
 	}
+	for _, e := range o.Env {
+		args = append(args, "-e", e)
+	}
 	cmd := exec.CommandContext(ctx, filepath.Join(o.Root, "scripts", "emu-run.sh"), args...)
 	cmd.Dir = o.Root
 	if o.RomPath != "" {
@@ -107,6 +119,16 @@ func Run(ctx context.Context, o Options) (*Result, error) {
 	r.OutDir = o.OutDir
 	if _, err := os.Stat(filepath.Join(o.OutDir, "snap.png")); err == nil {
 		r.Screenshot = filepath.Join(o.OutDir, "snap.png")
+		if f, err := screen.LoadFont(filepath.Join(o.Root, "roms", "mame", "apple2ee", "342-0265-a.chr")); err == nil {
+			cols := 40
+			if r.Switches["80col"] {
+				cols = 80
+			}
+			if lines, err := f.DecodeFile(r.Screenshot, cols); err == nil {
+				r.Screen = lines
+				os.WriteFile(filepath.Join(o.OutDir, "screen-decoded.txt"), []byte(strings.Join(lines, "\n")+"\n"), 0o644)
+			}
+		}
 	}
 	if r.Mailbox, err = bench.DecodeMailbox(r.MailboxHex); err != nil {
 		return nil, err

@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# Reproduce the maux v1.0 release disk from public source (maux "build tier":
+# no ROMs, no emulator) and compare it byte-for-byte with the published image.
+#
+#   os/maux/build.sh [tools|clone|build|check|compare|all]   (default: all)
+#
+# Everything lands under toolchains/.install/maux-tools and third_party/src/maux
+# (both git-ignored). Nothing is installed system-wide. See os/maux/README.md.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+TOOLS="$ROOT/toolchains/.install/maux-tools"
+SRC="$ROOT/toolchains/.src"
+MAUX="$ROOT/third_party/src/maux"
+
+MAUX_REPO=https://github.com/maux-os/maux.git
+MAUX_TAG=v1.0
+MAUX_COMMIT=599db109a251b7e774198aaeadbb632b77592975   # public tag; MANIFEST.json names
+                                                       # 497b85b (not in the public history)
+MERLIN_URL=https://github.com/lscharen/merlin32/archive/refs/tags/v1.1.10.tar.gz
+MERLIN_SHA256=79e184ff8123cb406c09cef9ea04a5d9ea3a81dad324040e4b8a8eb04bac0b9a
+# ACME 0.97 "Zem" = SourceForge SVN r266 (no git mirror carries it).
+ACME_SVN='https://svn.code.sf.net/p/acme-crossass/code-0/!svn/bc/266/trunk/src'
+ACME_SRC_SHA256=bbfcf087ea9196637d70e0c3085abc5150880c038f3271213ce8c703bdccea5e  # cat *.c *.h Makefile
+RELEASE_IMG="$ROOT/third_party/cache/maux-1.0.po"
+
+log() { printf '[maux] %s\n' "$*" >&2; }
+
+tools() {
+  mkdir -p "$TOOLS/bin" "$SRC"
+  if ! { "$TOOLS/bin/merlin32" 2>&1 || true; } | grep -q v1.1.10; then
+    log "building merlin32 v1.1.10"
+    curl -fsSL -o "$SRC/merlin32-1.1.10.tar.gz" "$MERLIN_URL"
+    echo "$MERLIN_SHA256  $SRC/merlin32-1.1.10.tar.gz" | sha256sum -c --status
+    rm -rf "$SRC/merlin32-1.1.10" && tar -C "$SRC" -xzf "$SRC/merlin32-1.1.10.tar.gz"
+    make -C "$SRC/merlin32-1.1.10/Source" >/dev/null 2>&1
+    install -m 0755 "$SRC/merlin32-1.1.10/Source/merlin32" "$TOOLS/bin/"
+  fi
+  if ! "$TOOLS/bin/acme" --version 2>/dev/null | grep -q 'release 0.97'; then
+    log "building ACME 0.97 (svn r266)"
+    rm -rf "$SRC/acme-0.97" && mkdir -p "$SRC/acme-0.97"
+    (cd "$SRC/acme-0.97"
+     for f in $(curl -fsS "$ACME_SVN/" | grep -o 'href="[^"]*"' | sed 's/href="//;s/"$//' | grep -v '/$'); do
+       curl -fsS -o "$f" "$ACME_SVN/$f"
+     done
+     [[ $(cat ./*.c ./*.h Makefile | sha256sum | cut -d' ' -f1) == "$ACME_SRC_SHA256" ]] || { echo "ACME source hash mismatch" >&2; exit 1; }
+     make >/dev/null 2>&1)
+    install -m 0755 "$SRC/acme-0.97/acme" "$TOOLS/bin/"
+  fi
+}
+
+clone() {
+  if [[ ! -d $MAUX/.git ]]; then git clone -q "$MAUX_REPO" "$MAUX"; fi
+  git -C "$MAUX" fetch -q --tags origin
+  git -C "$MAUX" checkout -q "$MAUX_COMMIT"
+}
+
+mk() { PATH="$TOOLS/bin:$PATH" make -C "$MAUX" "$@"; }
+
+build() {
+  [[ -f $MAUX/.deps/dependencies.mk ]] || mk bootstrap-deps TIER=build
+  mk check-deps
+  mk vendor-prodos vendor-merlin
+  mk image play-image full-image
+}
+
+check() {
+  # maux's own ROM-free gate sweep. Known v1.0 results on this host:
+  # 26 PASS, 4 FAIL (see os/maux/README.md "Gate results").
+  mk -k check-all-host || true
+}
+
+compare() {
+  [[ -f $RELEASE_IMG ]] || "$ROOT/scripts/fetch-third-party.sh"
+  local built="$MAUX/build/full.po" n
+  n=$(stat -c %s "$built")
+  if cmp -s "$built" <(head -c "$n" "$RELEASE_IMG") && [[ -z $(tail -c +$((n + 1)) "$RELEASE_IMG" | tr -d '\0') ]]; then
+    log "REPRODUCED: build/full.po == maux-1.0.po (first $n bytes; release pad block is zeros)"
+  else
+    log "MISMATCH between source build and release image"; return 1
+  fi
+}
+
+case "${1:-all}" in
+  tools) tools ;; clone) clone ;; build) build ;; check) check ;; compare) compare ;;
+  all) tools; clone; build; compare ;;
+  *) echo "usage: $0 [tools|clone|build|check|compare|all]" >&2; exit 2 ;;
+esac
