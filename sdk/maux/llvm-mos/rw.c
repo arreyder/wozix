@@ -42,23 +42,25 @@ static unsigned char call(unsigned char c, int fd, void *buf, unsigned n)
 int write(int fd, const void *buf, unsigned count)
 {
     const unsigned char *p = buf;
-    unsigned done = 0;
-    unsigned char e;
-    unsigned n;                         /* up to sizeof tbuf (256): not a char */
+    unsigned left = count;
+    unsigned char e, k, i, c;
     if (fd >= 3) {
         if ((e = call(SYS_WRITE, fd, (void *)buf, count)) != 0)
             return fail(e);
         return rw.trans;
     }
-    while (done < count) {
-        for (n = 0; n < sizeof tbuf && done < count; ++n, ++done) {
-            unsigned char c = *p++;
-            tbuf[n] = (c == '\n' ? 0x0D : c) | 0x80;
+    while (left) {              /* 255-byte chunks: an 8-bit loop index */
+        k = left > 255 ? 255 : (unsigned char)left;
+        for (i = 0; i != k; ++i) {
+            c = p[i];
+            tbuf[i] = (c == '\n' ? 0x0D : c) | 0x80;
         }
-        if ((e = call(SYS_WRITE, fd, tbuf, n)) != 0)
+        if ((e = call(SYS_WRITE, fd, tbuf, k)) != 0)
             return fail(e);
+        p += k;
+        left -= k;
     }
-    return done;
+    return count;
 }
 
 int read(int fd, void *buf, unsigned count)

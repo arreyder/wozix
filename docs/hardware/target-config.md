@@ -3,22 +3,28 @@
 Everything here is **planned, not verified**. Hardware had not arrived on
 2026-11-29.
 
-## Proposed slot map
+## Slot map (owner's plan, 2026-11-30) -- `machines/owner-iie.json`
 
-| slot | card | why this slot | verify on arrival |
-|---|---|---|---|
-| aux | RAMWorks IIII, 4 MiB | only place it fits | bank count via probe (64 banks of 64K expected), no aliasing; maux runs with banks 0-15 |
-| 1 | (free) | maux's interactive runner uses slot 1 for an SSC; keep free for flexibility | |
-| 2 | Apple Super Serial Card | conventional serial slot; ROMDUMP, A2MON and maux default; Pascal-signature scan finds it anywhere | DIP switches (baud), jumper block orientation (terminal for null modem), **interrupt enable** (needed by resident A2MONR; MAME models it as an "Interrupts" jumper, default Off) |
-| 3 | (empty) | internal 80-column firmware ($C300) stays active | |
-| 4 | (empty: A2FPGA's virtual Mockingboard answers here) | Mockingboard software and maux's timer probe expect $C400 | that the VIA really answers at $C4xx with the card in slot 7 (below) |
-| 5 | A2Pico + SoftSP (FujiNet) | SmartPort in a lower-priority slot than the boot device | SmartPort unit numbering with two SmartPort cards |
-| 6 | Disk II controller, 2 drives | conventional; ProDOS/DOS expect slot 6 | P5/P6 PROM dump |
-| 7 | A2FPGA Multicard (Mockingboard firmware for slot 4) | owner's plan: physically in slot 7, virtual Mockingboard at $C4xx | see "A2FPGA in slot 7" below; HDMI capture compatibility |
-| (5 or 1) | A2Pico + A2retroNET (local SmartPort) | was planned for 7; moves if A2FPGA takes slot 7 -- autostart scans slots 7 down, so the boot device should be the highest SmartPort | 32 MB (65,535-block) volume acceptance; boot order with A2FPGA in 7 |
-| CD/EF sockets | ROMXe | system ROM + RTC | which image is active; ProDOS clock driver (JD Micro v0.96) |
-| video ROM | enhanced character ROM | | compare against `342-0265-a` with a chip reader |
-| CPU | 65C02 | | **identify the part**: NCR/GTE-class (no Rockwell bit ops) vs. WDC W65C02S (bit ops + WAI/STP). Our code assumes the 65SC02 baseline either way |
+| slot | card | notes (from each card's own docs; none verified here) |
+|---|---|---|
+| aux | RamWorks IIII, 4 MiB | 64 banks expected: 47 processes + a 16-bank data pool (ADR-0016/0017) |
+| 1 | A2Pico softSP (FujiNet) | softSP's README: SmartPort devices through the **Disk II controller in slot 6**; recommends slot 7 for autostart; slot 1 untested |
+| 2 | Super Serial Card | A2MON, maux serial, the network gateway |
+| 3 | internal 80-column firmware | |
+| 4 | physically EMPTY: A2FPGA's virtual Mockingboard | A2FPGA wiki: "no other card may be physically present in Slot 4" |
+| 5 | A2Pico A2retroNET (primary storage) | SmartPort; boots by `PR#5`; its boot delay's `N` continues the slot search |
+| 6 | Disk II controller | required by softSP |
+| 7 | A2FPGA (HDMI, Mockingboard emulation) | any slot on a IIe, 7 recommended; does not pass INT/DMA daisy chains |
+
+`internal/machine` checks a profile against these rules (`go test
+./internal/machine` checks both profiles). For this plan it reports no
+rule violations and three warnings: softSP outside slot 7 is untested;
+A2FPGA breaks the daisy chains; and **autostart reaches the Disk II
+(slot 6) first, which with no floppy waits forever, so A2retroNET (5) and
+softSP (1) boot only by `PR#n`** (or a ROMXe boot selection, not
+investigated: no ROMXe source). Owner decision needed: accept PR#5
+booting, keep a boot floppy in drive 1, or move storage.
+`machines/mame-target.json` describes what the emulator cases run.
 
 ## Rev A vs Rev B motherboard
 

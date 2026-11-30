@@ -39,6 +39,20 @@ What the first measurements exposed (each fixed and re-measured):
 | SDK `rw.c` tty translation counted in an `unsigned char`: with a 256-byte chunk it wrapped and dropped data | output truncated at 17 KB; fixed (a latent bug the old 64-byte chunk hid) |
 | LLVM-MOS programs got the minimal stdio unless they used `fopen`: `stderr` went to fd 1 | statistics appeared inside redirected output; the driver now always links the full stdio (+1.6 KB) |
 
+## Profile-driven optimisation (31 KB input, LLVM-MOS, `make profile PROG=maux-bsort`)
+
+The profile showed per-byte overhead, not merge logic or pool I/O:
+`getb` ~289 cycles per byte, the SDK's tty `write` ~193 cycles per byte,
+`readfd` ~110. Two changes, each re-checked against a byte-order sort:
+
+| change | merge phase (ticks) |
+|---|---|
+| before | 1,525 |
+| merge copies a record out of the run buffer with memcpy, not getb per byte | 1,095 (-28%) |
+| SDK `write`: 255-byte chunks with an 8-bit index instead of 16-bit counters | 827 (-24%; -46% total) |
+
+The SDK change speeds up stdout for every LLVM-MOS program.
+
 ## Limits
 
 One merge pass (28 runs, about 360 KB of input); lines up to 255 bytes;

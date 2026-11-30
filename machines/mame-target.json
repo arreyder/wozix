@@ -1,0 +1,11 @@
+{
+  "name": "mame-target",
+  "description": "MAME 0.285 'target' and 'live' emulator profiles (emulator/mame/profiles): what the emulator cases run.",
+  "aux": "rw3",
+  "slots": {
+    "2": "ssc",
+    "3": "internal-80col",
+    "4": "mockingboard",
+    "7": "a2sd"
+  }
+}

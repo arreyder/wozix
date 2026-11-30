@@ -227,15 +227,21 @@ static unsigned char getb(struct run *r)
 
 static void next(struct run *r)
 {
-    unsigned char n, i;
+    unsigned char n, got = 0, k;
     if (r->pos == r->end && r->at == r->have) {
         r->live = 0;
         return;
     }
     n = getb(r);
     r->rec[0] = n;
-    for (i = 0; i < n; ++i)
-        r->rec[1 + i] = getb(r);
+    while (got < n) {           /* bulk copy out of the run buffer */
+        if (r->at == r->have)
+            getb(r), --r->at;   /* refill (getb consumes one byte: put it back) */
+        k = (unsigned char)(r->have - r->at < (unsigned)(n - got) ? r->have - r->at : n - got);
+        memcpy(r->rec + 1 + got, r->b + r->at, k);
+        r->at += k;
+        got += k;
+    }
 }
 
 static void merge(void)
@@ -285,9 +291,15 @@ int main(int argc, char *argv[])
             fprintf(stderr, "usage: bsort [-r] [-T] [-v] [file...]\n");
             return 2;
         }
-    for (bufbytes = BUFMAX; bufbytes >= 4096 && (buf = malloc(bufbytes)) == 0; bufbytes -= 1024)
+    /* the biggest run buffer the heap allows, minus 1 KiB of headroom for
+     * what is allocated later (bank handle tables, stdio) */
+    for (bufbytes = BUFMAX + 1024; bufbytes >= 5120 && (buf = malloc(bufbytes)) == 0; bufbytes -= 512)
         ;
     if (!buf)
+        die("buffer");
+    free(buf);
+    bufbytes -= 1024;
+    if ((buf = malloc(bufbytes)) == 0)
         die("buffer");
     if (optind == argc)
         readfd(0);
