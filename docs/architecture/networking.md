@@ -1,30 +1,54 @@
 # Networking for native maux programs: design notes (N9)
 
-Status (2026-11-30): **a serial-gateway prototype works in MAME**;
-nothing is verified on hardware, and no FujiNet has been used.
+The Apple runs the shell and applications. The Linux host handles TCP,
+HTTP and TLS. The local maux play kernel (patch 0005) detects the SSC and
+adds `SYS_NET` (28) and interrupt-driven receive into `/dev/ttya0`.
+The SDK takes the kernel's line lock for each serial exchange, sends in
+user mode and sleeps while waiting for input. Remote work runs on the
+host asynchronously, and each SDK process can hold one connection. The
+kernel releases a dead process's line lock. The gateway closes its old
+connections when the PID next sends HELLO, when they go idle, or when
+the whole serial session disconnects. The SSC interrupt switch must be on.
+Reserve the serial card for the gateway while using this transport.
 
-Implemented: `internal/netgw` + `cmd/a2netgw` (host gateway speaking the
-FujiNet network-device command set and status codes, HTTP/HTTPS GET via
-Go's net/http; unit-tested), `sdk/maux` `net.h` (net_open/status/read/
-write/close over A2MON framing on a polled 6551), `nget` (native HTTP
-client). Emu case `maux-net`: maux in MAME fetches a text page, saves a
-3,000-byte binary byte-exact (16 frames) and reports a 404 as FujiNet
-status 170, through MAME's SSC socket to the gateway. Protocol source:
-fujinet-firmware 6912b45 (`lib/device/NDevice`, `iwmNetwork.cpp`,
-`status_error_codes.h`) and fujinet-lib 7c2d960 (`bus/apple2`: SmartPort
-CONTROL carries the aux bytes then the devicespec; STATUS 'S' returns
-{avail lo, avail hi, connected, error}; READ/WRITE carry byte counts).
+## Serial protocol v2
 
-Prototype limits: the 6551 is polled with interrupts masked per
-request/reply (scheduler stalls up to ~0.3 s), maux's own serial driver is
-bypassed (on real hardware it would claim the SSC), one channel, GET only.
-A SmartPort transport to a real FujiNet needs a maux SmartPort driver and
-the hardware.
+A frame is `$7E`, escaped body, `$7E`. The body starts with bytes
+`version<<4 | service, pid, sequence, command, connection, epoch`, then
+up to 192 payload bytes and CRC-16/CCITT-FALSE (high byte first). Version
+2 uses network service 1. Replies set bit 7 of the command and start the
+payload with a FujiNet status code. An epoch change invalidates open
+connections. A retransmission of the last request for a given PID
+replays its saved reply. It does not repeat a remote read or write.
 
-Earlier evaluation follows. What exists today: maux has no network stack
-(its KNOWN-LIMITATIONS); A2osX networking runs in MAME over an emulated
-Uthernet (E6/E16/E17); `internal/fujinet` drives a FujiNet's *web* API
-(host slots, mounts) against a firmware-faithful fake, never a real unit.
+Escape `$7E`, `$7D`, `$11`, `$13`, and `$16` by sending `$7D` followed by
+the original byte XOR `$20`. Unescaped `$11` and `$13` are XON and XOFF.
+The Apple grants each reply byte by sending a raw `$16`, beginning after
+the request and continuing as it drains the receive ring. This keeps at
+most one byte in flight even while a maux kernel operation delays IRQ
+service. New requests discard any unsent part of the preceding reply.
+Each native exchange has a tick deadline and bounded retries.
+
+`HELLO` negotiates the version and gateway capabilities. `OPEN`,
+`STATUS`, `READ`, `WRITE`, `CLOSE`, `POLL` and `SHUTDOWN` use per-process
+connection IDs. The SDK currently exposes one connection per process
+through `net.h`, with ordinary maux file descriptors reserved for local
+files and devices. The host supports HTTP(S) GET and allowlisted TCP
+streams. `nget -o FILE` writes byte-exact output, and `-v` reports frame
+counts and the kernel's cumulative SSC interrupt, overrun and drop counts.
+
+`a2netgw` listens on loopback by default and requires destination allow
+rules (`-allow` or `-config`). Hostname rules require a public resolved
+address, and private destinations need an explicit CIDR rule. The gateway
+checks the exact address that it dials and verifies TLS certificates
+against system or explicitly provided roots (`-ca`). The serial listener
+has no authentication. Keep the listener local and dedicate it to one
+Apple session. Protocol-level tests use local HTTP/TLS and TCP fixtures.
+
+The command semantics follow FujiNet's network device (fujinet-firmware
+6912b45, `lib/device/NDevice`, `iwmNetwork.cpp`, `status_error_codes.h`).
+A SmartPort implementation can map the SDK operations onto that device.
+It still needs a maux SmartPort driver and physical FujiNet validation.
 
 ## Principle
 
@@ -39,7 +63,7 @@ API, so they are the same code whichever transport is present.
 | transport | what offloads | how maux would reach it | needs |
 |---|---|---|---|
 | FujiNet "N:" network device (SmartPort, via A2Pico SoftSP) | TCP/UDP/HTTP(S)/TNFS/FTP/SSH in the ESP32 firmware, addressed by URL (`N:HTTPS://host/path`) | a maux kernel SmartPort driver exposing an N: unit as a device fd (`/dev/n1`), plus control calls for open/status/close | the FujiNet + SoftSP; reading the firmware's network protocol spec at a pinned commit before designing the wire format; a test double mirroring that spec |
-| Linux host over the SSC (serial gateway) | everything (the host is the coprocessor) | a framed protocol like A2MON's on the SSC: `CONNECT url`, `SEND`, `RECV`, `CLOSE` | maux's SSC driver (emulator-qualified only), the A2MON framing already exists |
+| Linux host over the SSC (serial gateway) | everything (the host is the coprocessor) | a framed protocol like A2MON's on the SSC: `CONNECT url`, `SEND`, `RECV`, `CLOSE` | maux patch 0005 and the serial gateway protocol above |
 | Uthernet (CS8900A) / Uthernet II (W5100) with an on-6502 IP stack (IP65) | nothing beyond Ethernet framing (Uthernet II: TCP in silicon) | IP65 as a maux library | hardware we do not have; TLS impossible on the 6502 in practice |
 
 ## The SDK API (proposal)

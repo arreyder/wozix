@@ -1,0 +1,423 @@
+package netgw
+
+import (
+	"bytes"
+	"crypto/x509"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"os"
+	"strings"
+	"testing"
+	"time"
+)
+
+var local = Policy{Allow: []Rule{{CIDR: "127.0.0.1/32"}}}
+
+// client drives a Gateway directly, the way the Apple library does.
+type client struct {
+	t     *testing.T
+	g     *Gateway
+	pid   byte
+	seq   byte
+	epoch byte
+}
+
+func (c *client) do(cmd, conn byte, p ...byte) Frame {
+	c.t.Helper()
+	c.seq++
+	r, ok := c.g.Handle(&Frame{Svc: SvcNet, Pid: c.pid, Seq: c.seq, Cmd: cmd, Conn: conn, Epoch: c.epoch, Payload: p})
+	if !ok {
+		c.t.Fatalf("no reply to %c", cmd)
+	}
+	if r.Cmd != cmd|0x80 || r.Pid != c.pid || r.Seq != c.seq || r.Conn != conn {
+		c.t.Fatalf("reply header %+v for %c", r, cmd)
+	}
+	return r
+}
+
+func (c *client) hello() {
+	r := c.do(CmdHello, 0)
+	if r.Payload[0] != StSuccess || r.Payload[1] != Version {
+		c.t.Fatalf("hello: %v", r.Payload)
+	}
+	c.epoch = r.Epoch
+}
+
+func (c *client) open(u string) (byte, byte) {
+	r := c.do(CmdOpen, 0, append([]byte{'r'}, u...)...)
+	return r.Payload[0], r.Payload[1]
+}
+
+// readAll polls READ until EOF or an error status; it returns the data and
+// the final status.
+func (c *client) readAll(id byte) ([]byte, byte) {
+	var out []byte
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		r := c.do(CmdRead, id, MaxRead)
+		st, fl := r.Payload[0], r.Payload[1]
+		out = append(out, r.Payload[2:]...)
+		if st != StSuccess || fl&RdEOF != 0 {
+			return out, st
+		}
+		if fl&RdMore == 0 && len(r.Payload) == 2 {
+			time.Sleep(2 * time.Millisecond)
+		}
+	}
+	c.t.Fatal("readAll timed out")
+	return nil, 0
+}
+
+func newGW(t *testing.T, cfg Config) *Gateway {
+	g := New(cfg)
+	t.Cleanup(g.Close)
+	return g
+}
+
+func TestFrameRoundTripAndEscapes(t *testing.T) {
+	f := Frame{Svc: SvcNet, Pid: 7, Seq: 0x7E, Cmd: 'R', Conn: 0x11, Epoch: 0x13, Payload: []byte{0x7D, 0x7E, 0x11, 0x13, Credit, 0, 255}}
+	wire := Encode(f)
+	for _, b := range wire[1 : len(wire)-1] {
+		if b == FlagByte || b == XON || b == XOFF || b == Credit {
+			t.Fatalf("unescaped %02x in %x", b, wire)
+		}
+	}
+	var flows []bool
+	d := &Decoder{Flow: func(x bool) { flows = append(flows, x) }}
+	var got *Frame
+	for _, b := range append(append([]byte{XOFF, 'j', 'u', 'n', 'k'}, wire...), XON) {
+		if g, err := d.Feed(b); err != nil {
+			t.Fatal(err)
+		} else if g != nil {
+			got = g
+		}
+	}
+	if got == nil || got.Pid != 7 || got.Seq != 0x7E || got.Conn != 0x11 || got.Epoch != 0x13 || !bytes.Equal(got.Payload, f.Payload) {
+		t.Fatalf("got %+v", got)
+	}
+	if len(flows) != 2 || flows[0] || !flows[1] {
+		t.Fatalf("flow events %v", flows)
+	}
+	bad := Encode(f)
+	bad[3] ^= 1
+	d = &Decoder{}
+	var err error
+	for _, b := range bad {
+		if _, e := d.Feed(b); e != nil {
+			err = e
+		}
+	}
+	if err != ErrBadFrame {
+		t.Fatalf("corrupted frame: %v", err)
+	}
+}
+
+func TestPolicy(t *testing.T) {
+	p := Policy{Allow: []Rule{{Host: "*.example.org", Ports: []int{443}}, {CIDR: "172.16.0.0/16", Ports: []int{22}}}}
+	if err := p.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	pub, lo, priv := netip.MustParseAddr("93.184.215.14"), netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("172.16.0.3")
+	cases := []struct {
+		host string
+		a    netip.Addr
+		port int
+		want bool
+	}{
+		{"www.example.org", pub, 443, true},
+		{"www.example.org", pub, 80, false},                     // port
+		{"example.org", pub, 443, false},                        // *. needs a subdomain
+		{"www.example.org", lo, 443, false},                     // name rebound onto loopback
+		{"www.example.org", priv, 443, false},                   // ... or a private range
+		{"evil.test", pub, 443, false},                          // not listed
+		{"172.16.0.3", priv, 22, true},                            // explicit CIDR
+		{"172.16.0.3", priv, 23, false},                           // CIDR port
+		{"x", netip.MustParseAddr("::ffff:172.16.0.9"), 22, true}, // v4-mapped
+		{"x", netip.MustParseAddr("169.254.169.254"), 22, false},
+	}
+	for _, c := range cases {
+		if got := p.AllowAddr(c.host, c.a, c.port); got != c.want {
+			t.Errorf("AllowAddr(%s, %s, %d) = %v", c.host, c.a, c.port, got)
+		}
+	}
+	if (&Policy{}).MayAllow("example.org", 80) {
+		t.Error("empty policy allowed something")
+	}
+	if err := (&Policy{Allow: []Rule{{}}}).Validate(); err == nil {
+		t.Error("empty rule validated")
+	}
+}
+
+func TestHTTPFetchStatusAndErrors(t *testing.T) {
+	body := bytes.Repeat([]byte{0, 1, 2, 0x7E, 0x7D, 0x11, 0x13, 255}, 5000)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/big":
+			w.Write(body)
+		case "/boom":
+			w.WriteHeader(500)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	g := newGW(t, Config{Policy: local})
+	c := &client{t: t, g: g, pid: 5}
+	c.hello()
+	st, id := c.open(srv.URL + "/big")
+	if st != StSuccess || id == 0 {
+		t.Fatalf("open: %d %d", st, id)
+	}
+	got, st := c.readAll(id)
+	if st != StSuccess && st != StEOF || !bytes.Equal(got, body) {
+		t.Fatalf("big: status %d, %d bytes (want %d)", st, len(got), len(body))
+	}
+	if r := c.do(CmdStatus, id); r.Payload[3] != StateEOF || r.Payload[5] != 200 {
+		t.Fatalf("status after EOF: %v", r.Payload)
+	}
+	c.do(CmdClose, id)
+	for path, want := range map[string]byte{"/nope": StFileNotFound, "/boom": StServerGeneral} {
+		_, id := c.open(srv.URL + path)
+		if _, st := c.readAll(id); st != want {
+			t.Errorf("%s: status %d want %d", path, st, want)
+		}
+		c.do(CmdClose, id)
+	}
+	if st, _ := c.open("https://203.0.113.9/"); st != StAccessDenied {
+		t.Errorf("unlisted destination: %d", st)
+	}
+	if st, _ := c.open("ftp://127.0.0.1/"); st != StInvalidDevspec {
+		t.Errorf("ftp scheme: %d", st)
+	}
+	if r := c.do(CmdRead, 99, 10); r.Payload[0] != StNotConnected {
+		t.Errorf("read of unknown conn: %v", r.Payload)
+	}
+}
+
+func TestTLSIsVerified(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "secure") }))
+	defer srv.Close()
+	// no trust anchor for the test CA: verification must fail
+	g := newGW(t, Config{Policy: local})
+	c := &client{t: t, g: g, pid: 1}
+	c.hello()
+	_, id := c.open(srv.URL)
+	if _, st := c.readAll(id); st != StClientGeneral {
+		t.Fatalf("untrusted certificate: status %d", st)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+	g2 := newGW(t, Config{Policy: local, RootCAs: pool})
+	c2 := &client{t: t, g: g2, pid: 1}
+	c2.hello()
+	_, id = c2.open(srv.URL)
+	if got, _ := c2.readAll(id); string(got) != "secure" {
+		t.Fatalf("trusted: %q", got)
+	}
+}
+
+func TestTCPEchoHalfCloseAndBackpressure(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	go func() {
+		c, err := l.Accept()
+		if err != nil {
+			return
+		}
+		io.Copy(c, c) // echo until the client half-closes
+		c.Close()
+	}()
+	g := newGW(t, Config{Policy: local, BufSize: 300, OutSize: 200})
+	c := &client{t: t, g: g, pid: 9}
+	c.hello()
+	st, id := c.open("tcp://" + l.Addr().String())
+	if st != StSuccess {
+		t.Fatal(st)
+	}
+	for c.do(CmdPoll, 0, id).Payload[1]&PollOut == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	msg := bytes.Repeat([]byte("0123456789"), 100)
+	sent := 0
+	for sent < len(msg) {
+		n := int(c.do(CmdWrite, id, msg[sent:min(sent+120, len(msg))]...).Payload[1])
+		sent += n
+		if n == 0 {
+			time.Sleep(time.Millisecond) // queue full: backpressure
+		}
+		c.g.mu.Lock()
+		cn := c.g.conns[id]
+		c.g.mu.Unlock()
+		cn.mu.Lock()
+		if len(cn.in) > 300 || len(cn.out) > 200 {
+			t.Fatalf("buffers past their bounds: in %d out %d", len(cn.in), len(cn.out))
+		}
+		cn.mu.Unlock()
+		c.do(CmdRead, id, MaxRead) // drain the echo, as the Apple would
+	}
+	c.do(CmdShutdown, id)
+	_, st = c.readAll(id)
+	if st != StSuccess && st != StEOF {
+		t.Fatalf("after shutdown: %d", st)
+	}
+	if p := c.do(CmdPoll, 0, id).Payload[1]; p&PollHup == 0 {
+		t.Fatalf("poll after remote close: %02x", p)
+	}
+	if w := c.do(CmdWrite, id, 'x').Payload; w[0] == StSuccess && w[1] != 0 {
+		t.Fatal("write accepted after shutdown")
+	}
+}
+
+func TestEchoBytesExact(t *testing.T) {
+	l, _ := net.Listen("tcp", "127.0.0.1:0")
+	defer l.Close()
+	go func() {
+		c, err := l.Accept()
+		if err == nil {
+			io.Copy(c, c)
+			c.Close()
+		}
+	}()
+	g := newGW(t, Config{Policy: local})
+	c := &client{t: t, g: g, pid: 2}
+	c.hello()
+	_, id := c.open("tcp://" + l.Addr().String())
+	msg := []byte{}
+	for i := 0; i < 600; i++ {
+		msg = append(msg, byte(i*7))
+	}
+	for c.do(CmdPoll, 0, id).Payload[1]&PollOut == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	for s := 0; s < len(msg); {
+		s += int(c.do(CmdWrite, id, msg[s:min(s+100, len(msg))]...).Payload[1])
+	}
+	c.do(CmdShutdown, id)
+	got, _ := c.readAll(id)
+	if !bytes.Equal(got, msg) {
+		t.Fatalf("echo: %d bytes, want %d", len(got), len(msg))
+	}
+}
+
+func TestReplayEpochLimitsIdle(t *testing.T) {
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+		}
+	}))
+	defer slow.Close()
+	g := newGW(t, Config{Policy: local, MaxPerPid: 2, MaxConns: 3, IdleTimeout: 700 * time.Millisecond})
+	c := &client{t: t, g: g, pid: 3}
+	c.hello()
+	_, a := c.open(slow.URL)
+	_, b := c.open(slow.URL)
+	if st, _ := c.open(slow.URL); st != StNoBuffers {
+		t.Fatalf("third conn for one pid: %d", st)
+	}
+	// a repeated sequence number replays the cached reply, not a new OPEN
+	before := g.Stats().Opens
+	r1, _ := g.Handle(&Frame{Svc: SvcNet, Pid: 3, Seq: c.seq, Cmd: CmdOpen, Epoch: c.epoch, Payload: []byte("r" + slow.URL)})
+	if g.Stats().Opens != before || g.Stats().Replays != 1 || r1.Payload[0] != StNoBuffers {
+		t.Fatalf("replay re-executed: %+v", g.Stats())
+	}
+	// another pid shares the total limit
+	d := &client{t: t, g: g, pid: 4}
+	d.hello()
+	d.open(slow.URL)
+	if st, _ := d.open(slow.URL); st != StNoBuffers {
+		t.Fatalf("total limit: %d", st)
+	}
+	// HELLO from pid 3 again: its process is gone, its conns are closed
+	c.hello()
+	if r := c.do(CmdStatus, a); r.Payload[0] != StNotConnected {
+		t.Fatalf("orphan conn survived hello: %v", r.Payload)
+	}
+	_ = b
+	// restart: old epoch refused with conn-reset
+	g.Restart()
+	if r := c.do(CmdStatus, 1); r.Payload[0] != StConnReset {
+		t.Fatalf("stale epoch: %v", r.Payload)
+	}
+	if g.Stats().Active != 0 {
+		t.Fatal("restart left connections")
+	}
+	// idle reaping
+	c.hello()
+	c.open(slow.URL)
+	time.Sleep(1500 * time.Millisecond)
+	if s := g.Stats(); s.Active != 0 || s.IdleClosed == 0 {
+		t.Fatalf("idle conn not reaped: %+v", s)
+	}
+	// down: no replies, then a new epoch
+	old := c.epoch
+	g.Down(200 * time.Millisecond)
+	if _, ok := g.Handle(&Frame{Svc: SvcNet, Pid: 3, Seq: 99, Cmd: CmdStatus, Epoch: old}); ok {
+		t.Fatal("down gateway replied")
+	}
+	time.Sleep(400 * time.Millisecond)
+	c.hello()
+	if c.epoch == old {
+		t.Fatal("epoch unchanged after restart")
+	}
+}
+
+// TestServeOverAStream runs the wire path: frames through a pipe, with a
+// single-byte reply credits and a raw XOFF/XON from the Apple in between.
+func TestServeOverAStream(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, strings.Repeat("x", 300)) }))
+	defer srv.Close()
+	g := newGW(t, Config{Policy: local})
+	a, b := net.Pipe()
+	go g.Serve(b)
+	defer a.Close()
+	send := func(wire []byte) {
+		t.Helper()
+		if _, err := a.Write(wire); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rd := func(dec *Decoder, granted bool) *Frame {
+		t.Helper()
+		var buf [1]byte
+		a.SetReadDeadline(time.Now().Add(3 * time.Second))
+		for {
+			if !granted {
+				send([]byte{Credit})
+			}
+			granted = false
+			if _, err := a.Read(buf[:]); err != nil {
+				t.Fatal(err)
+			}
+			if f, _ := dec.Feed(buf[0]); f != nil {
+				return f
+			}
+		}
+	}
+	dec := &Decoder{}
+	send(Encode(Frame{Svc: SvcNet, Pid: 1, Seq: 1, Cmd: CmdHello}))
+	var probe [1]byte
+	assertPaused := func() {
+		t.Helper()
+		a.SetReadDeadline(time.Now().Add(30 * time.Millisecond))
+		if _, err := a.Read(probe[:]); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("received byte %02x without permission: %v", probe[0], err)
+		}
+	}
+	assertPaused()
+	h := rd(dec, false)
+	send(Encode(Frame{Svc: SvcNet, Pid: 1, Seq: 2, Cmd: CmdOpen, Epoch: h.Epoch, Payload: []byte("r" + srv.URL)}))
+	send([]byte{XOFF, Credit})
+	assertPaused()
+	send([]byte{XON})
+	if f := rd(dec, true); f.Payload[0] != StSuccess {
+		t.Fatalf("open over the wire: %v", f.Payload)
+	}
+}

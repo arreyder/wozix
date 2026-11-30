@@ -11,11 +11,10 @@
 package main
 
 import (
-	"apple2-lab/internal/netgw"
-	"apple2-lab/internal/prodos"
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -37,6 +36,8 @@ import (
 
 	"apple2-lab/internal/bench"
 	"apple2-lab/internal/emu"
+	"apple2-lab/internal/netgw"
+	"apple2-lab/internal/prodos"
 	"apple2-lab/internal/publish"
 	"apple2-lab/internal/tnfs"
 )
@@ -353,11 +354,17 @@ var emuCases = []emuCase{
 		Keys: "lbsort -v /tmp/w1 > /tmp/w1s\r",
 		Post: checkBsort},
 	// Network through the serial gateway (sdk/maux net.h, internal/netgw):
-	// nget prints a text page, saves a 3000-byte binary, reports a 404.
-	{Name: "maux-net", Frames: 7200, Disk: "build/disks/maux-pool.po", NetGW: true,
-		Env:  []string{"A2_CAPS=off", "A2_KEY_DELAY=1200", "A2_POST_FRAMES=2400"},
-		Keys: "nget -v N:@HTTP@/hello\r{w:600}lnget -v -o /tmp/big @HTTP@/big\r{w:1200}nget @HTTP@/nope\r",
-		Post: checkNet},
+	// nget prints a page, saves a 3000-byte binary over HTTPS, reports a 404.
+	{Name: "maux-net", Frames: 9000, Disk: "build/disks/maux-pool.po", NetGW: true,
+		Env:   []string{"A2_CAPS=off", "A2_KEY_DELAY=1200", "A2_POST_FRAMES=2400", "A2_SSC_IRQ=on"},
+		Keys:  "nget -v N:@HTTP@/hello\r{w:600}lnget -v -o /tmp/big @HTTPS@/big\r{w:3600}nget @HTTP@/nope\r",
+		Speed: 4,
+		Post:  checkNet},
+	{Name: "maux-net-concurrent", Frames: 6600, Disk: "build/disks/maux-pool.po", NetGW: true,
+		Env:   []string{"A2_CAPS=off", "A2_KEY_DELAY=1200", "A2_POST_FRAMES=3000", "A2_SSC_IRQ=on"},
+		Keys:  "nget -o /tmp/slow @HTTP@/slow >/tmp/slowlog &\r{w:120}expr 17 \"*\" 19 >/tmp/count\r{w:60}lnget -o /tmp/fast @HTTP@/fast\r",
+		Speed: 4,
+		Post:  checkNetConcurrent},
 	mauxPoolCase(8), mauxPoolCase(16), mauxPoolCase(32), mauxPoolCase(64), mauxPoolCase(128),
 	// A2osX 0.95 stable image (padded): boots to its shell as ROOT.
 	{Name: "a2osx", Frames: 2400, Post: func(r *emu.Result) []string {
@@ -971,37 +978,98 @@ var netgwBig = func() []byte {
 	return b
 }()
 
-// startNetGW: a test HTTP server and the serial gateway (internal/netgw)
-// listening where MAME's live-profile SSC connects; @HTTP@ in the keys
-// becomes the server's URL.
+var prepareNetROM = sync.OnceValue(func() error {
+	// maux detects the card by these four Pascal signature bytes. The
+	// synthetic ROM contains no firmware and is never called by the driver.
+	romdir := p("build", "romtest-net", "a2ssc")
+	if err := os.MkdirAll(romdir, 0o755); err != nil {
+		return err
+	}
+	rom := make([]byte, 2048)
+	rom[0x705], rom[0x707], rom[0x70b], rom[0x70c] = 0x38, 0x18, 0x01, 0x31
+	return os.WriteFile(filepath.Join(romdir, "341-0065-a.bin"), rom, 0o644)
+})
+
+// startNetGW starts HTTP and TLS fixtures and an allowlisted serial gateway
+// listening where MAME's live-profile SSC connects.
 func startNetGW(o *emu.Options) (func(), error) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	if err := prepareNetROM(); err != nil {
+		return nil, err
+	}
+	slowStarted, slowDone, fastServed := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var slowOnce, doneOnce, fastOnce sync.Once
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/hello":
 			io.WriteString(w, "hello from the gateway\n")
 		case "/big":
 			w.Write(netgwBig)
+		case "/slow":
+			slowOnce.Do(func() { close(slowStarted) })
+			defer doneOnce.Do(func() { close(slowDone) })
+			select {
+			case <-fastServed:
+				io.WriteString(w, "slow request completed\n")
+			case <-r.Context().Done():
+			case <-time.After(12 * time.Second):
+				http.Error(w, "fast request never reached gateway", http.StatusGatewayTimeout)
+			}
+		case "/fast":
+			select {
+			case <-slowDone:
+				http.Error(w, "slow request already ended", http.StatusConflict)
+				return
+			default:
+			}
+			select {
+			case <-slowStarted:
+				io.WriteString(w, "fast request reached gateway\n")
+				fastOnce.Do(func() { close(fastServed) })
+			default:
+				http.Error(w, "slow request never started", http.StatusConflict)
+			}
 		default:
 			http.NotFound(w, r)
 		}
-	}))
+	})
+	srv := httptest.NewServer(handler)
+	tlsSrv := httptest.NewTLSServer(handler)
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		srv.Close()
+		tlsSrv.Close()
 		return nil, err
 	}
+	var rules []netgw.Rule
+	for _, s := range []*httptest.Server{srv, tlsSrv} {
+		a := s.Listener.Addr().(*net.TCPAddr)
+		bits := 128
+		if a.IP.To4() != nil {
+			bits = 32
+		}
+		rules = append(rules, netgw.Rule{CIDR: fmt.Sprintf("%s/%d", a.IP, bits), Ports: []int{a.Port}})
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(tlsSrv.Certificate())
 	go func() {
 		for {
 			c, err := l.Accept()
 			if err != nil {
 				return
 			}
-			go func() { defer c.Close(); (&netgw.Device{}).Serve(c) }()
+			go func() {
+				g := netgw.New(netgw.Config{Policy: netgw.Policy{Allow: rules}, RootCAs: roots})
+				defer g.Close()
+				g.Serve(c)
+				if os.Getenv("A2_NET_TRACE") != "" {
+					fmt.Fprintf(os.Stderr, "gateway: %+v\n", g.Stats())
+				}
+			}()
 		}
 	}()
-	o.Network, o.Port, o.Profile, o.RomPath = "host", l.Addr().(*net.TCPAddr).Port, "live", "roms/mame;build/romtest"
-	o.Keys = strings.ReplaceAll(o.Keys, "@HTTP@", srv.URL)
-	return func() { l.Close(); srv.Close() }, nil
+	o.Network, o.Port, o.Profile, o.RomPath = "host", l.Addr().(*net.TCPAddr).Port, "live", "roms/mame;build/romtest-net"
+	o.Keys = strings.NewReplacer("@HTTP@", srv.URL, "@HTTPS@", tlsSrv.URL).Replace(o.Keys)
+	return func() { l.Close(); srv.Close(); tlsSrv.Close() }, nil
 }
 
 func checkNet(r *emu.Result) []string {
@@ -1013,22 +1081,49 @@ func checkNet(r *emu.Result) []string {
 	if !strings.Contains(txt, "FujiNet status 170") {
 		bad = append(bad, "404 not reported as FujiNet status 170")
 	}
+	return append(bad, checkNetFiles(r, map[string][]byte{"TMP/BIG": netgwBig})...)
+}
+
+func checkNetConcurrent(r *emu.Result) []string {
+	return checkNetFiles(r, map[string][]byte{
+		"TMP/SLOW":  []byte("slow request completed\n"),
+		"TMP/FAST":  []byte("fast request reached gateway\n"),
+		"TMP/COUNT": []byte("323"),
+	})
+}
+
+func checkNetFiles(r *emu.Result, want map[string][]byte) []string {
 	d, err := os.ReadFile(filepath.Join(r.OutDir, "disk.hdv"))
 	if err != nil {
-		return append(bad, err.Error())
+		return []string{err.Error()}
 	}
 	im := &prodos.Image{Data: d}
-	ents, _ := im.Walk()
+	ents, err := im.Walk()
+	if err != nil {
+		return []string{err.Error()}
+	}
+	var bad []string
 	for _, e := range ents {
-		if e.Path == "TMP/BIG" {
-			b, err := im.ReadFile(e)
-			if err != nil || !bytes.Equal(b, netgwBig) {
-				bad = append(bad, fmt.Sprintf("downloaded file differs (%d bytes, want %d)", len(b), len(netgwBig)))
+		expected, ok := want[e.Path]
+		if !ok {
+			continue
+		}
+		delete(want, e.Path)
+		b, err := im.ReadFile(e)
+		if e.Path == "TMP/COUNT" {
+			for i := range b {
+				b[i] &= 0x7f
 			}
-			return bad
+			b = bytes.TrimSpace(b)
+		}
+		if err != nil || !bytes.Equal(b, expected) {
+			bad = append(bad, fmt.Sprintf("%s differs (%d bytes, want %d)", e.Path, len(b), len(expected)))
 		}
 	}
-	return append(bad, "no /tmp/big written")
+	for path := range want {
+		bad = append(bad, path+" was not written")
+	}
+	return bad
 }
 
 func freePort() (int, error) {

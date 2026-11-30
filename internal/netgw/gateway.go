@@ -1,0 +1,798 @@
+// Package netgw is the host side of apple2-lab's network gateway: Apple II
+// programs send small framed requests over a serial line and the host does
+// the network work (TCP, HTTP, TLS: everything the 65C02 should not do).
+//
+// The gateway is the security boundary. It connects only to destinations
+// its Policy allows, verifies TLS certificates, and bounds every resource
+// (connections in total and per process, buffered bytes per connection,
+// idle time).
+//
+// It never blocks a request on the network: OPEN starts the connection and
+// returns an id at once, READ returns whatever is buffered (possibly
+// nothing), WRITE queues what fits. The Apple side therefore never waits on
+// a slow server while holding the serial line; it sleeps and asks again.
+//
+// Command set and status codes follow the FujiNet network device
+// (fujinet-firmware 6912b45, lib/device/NDevice, status_error_codes.h) so a
+// later SmartPort FujiNet transport maps onto the same client API:
+// connection ids play the role of FujiNet's N1:-N8: units.
+package netgw
+
+import (
+	"bufio"
+	"context"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+)
+
+// Status codes (FujiNet status_error_codes.h values).
+const (
+	StSuccess        = 1
+	StInvalidCommand = 132
+	StEOF            = 136
+	StTimeout        = 138
+	StGeneral        = 144
+	StNotImplemented = 146
+	StInvalidDevspec = 165
+	StAccessDenied   = 167
+	StFileNotFound   = 170
+	StConnRefused    = 200
+	StUnreachable    = 201
+	StSocketTimeout  = 202
+	StConnReset      = 204
+	StNotConnected   = 207
+	StClientGeneral  = 214
+	StServerGeneral  = 215
+	StNoBuffers      = 255
+)
+
+// Commands.
+const (
+	CmdHello    = 'H'
+	CmdOpen     = 'O'
+	CmdStatus   = 'S'
+	CmdRead     = 'R'
+	CmdWrite    = 'W'
+	CmdClose    = 'C'
+	CmdShutdown = 'D'
+	CmdPoll     = 'P'
+	CmdStats    = 'T'
+)
+
+// Capability bits reported by HELLO (and by the Apple-side library).
+const (
+	CapTCP   = 1 << 0
+	CapHTTP  = 1 << 1
+	CapHTTPS = 1 << 2 // TLS terminated and verified by the gateway
+	CapPoll  = 1 << 3
+	CapHalf  = 1 << 4 // shutdown(SHUT_WR)
+)
+
+// MaxRead is the most data one READ reply carries (2 bytes of status+flags
+// precede it; the frame stays below maux's 192-byte receive high water).
+const MaxRead = 128
+
+// READ reply flags.
+const (
+	RdMore = 1 << 0 // more bytes are buffered now: ask again without waiting
+	RdEOF  = 1 << 1 // the stream has ended and nothing more is buffered
+)
+
+// POLL flags per connection.
+const (
+	PollIn   = 1 << 0
+	PollOut  = 1 << 1
+	PollHup  = 1 << 2
+	PollErr  = 1 << 3
+	PollNval = 1 << 7
+)
+
+// Connection states reported by STATUS.
+const (
+	StateConnecting = 0
+	StateOpen       = 1
+	StateEOF        = 2
+	StateClosed     = 3
+)
+
+// Config bounds the gateway. Zero values take the defaults.
+type Config struct {
+	Policy      Policy
+	MaxConns    int           // total open connections (8)
+	MaxPerPid   int           // per Apple process (4)
+	BufSize     int           // bytes buffered from the remote per connection (16384)
+	OutSize     int           // bytes queued toward the remote per connection (4096)
+	IdleTimeout time.Duration // close a connection nobody asked about for this long (120s)
+	DialTimeout time.Duration // (10s)
+	RootCAs     *x509.CertPool
+	Log         func(string, ...any)
+}
+
+func (c *Config) defaults() {
+	if c.MaxConns == 0 {
+		c.MaxConns = 8
+	}
+	if c.MaxPerPid == 0 {
+		c.MaxPerPid = 4
+	}
+	if c.BufSize == 0 {
+		c.BufSize = 16384
+	}
+	if c.OutSize == 0 {
+		c.OutSize = 4096
+	}
+	if c.IdleTimeout == 0 {
+		c.IdleTimeout = 120 * time.Second
+	}
+	if c.DialTimeout == 0 {
+		c.DialTimeout = 10 * time.Second
+	}
+}
+
+// Stats are cumulative counters plus the current connection count.
+type Stats struct {
+	Requests, Replays, BadFrames, Opens, Denied, IdleClosed, Resets uint64
+	BytesToApple, BytesFromApple                                    uint64
+	Active                                                          int
+	MaxActive                                                       int
+}
+
+type session struct {
+	seq     int // last sequence number, -1 = none
+	cmd     byte
+	reply   Frame
+	created time.Time
+}
+
+type conn struct {
+	id, pid    byte
+	tcp        bool
+	mu         sync.Mutex
+	cond       *sync.Cond
+	in         []byte
+	out        []byte
+	eof        bool
+	shutWr     bool
+	errCode    byte
+	state      byte
+	httpStatus int
+	remote     net.Conn
+	cancel     context.CancelFunc
+	last       time.Time
+	closed     bool
+}
+
+// Gateway serves protocol v2.
+type Gateway struct {
+	cfg      Config
+	client   *http.Client
+	dial     func(ctx context.Context, network, addr string) (net.Conn, error)
+	mu       sync.Mutex
+	epoch    byte
+	sessions map[byte]*session
+	conns    map[byte]*conn
+	next     byte
+	stats    Stats
+	downTill time.Time
+	stop     chan struct{}
+	toApple  atomic.Uint64
+	fromApp  atomic.Uint64
+}
+
+// New starts a gateway (and its idle reaper; Close stops it).
+func New(cfg Config) *Gateway {
+	cfg.defaults()
+	g := &Gateway{cfg: cfg, sessions: map[byte]*session{}, conns: map[byte]*conn{}, stop: make(chan struct{})}
+	g.dial = cfg.Policy.Dialer(cfg.DialTimeout, nil)
+	tr := &http.Transport{
+		DialContext:     g.dial,
+		Proxy:           nil, // never route through an environment proxy
+		TLSClientConfig: &tls.Config{RootCAs: cfg.RootCAs, MinVersion: tls.VersionTLS12},
+	}
+	g.client = &http.Client{Transport: tr, CheckRedirect: func(r *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return errors.New("too many redirects")
+		}
+		if r.URL.Scheme != "http" && r.URL.Scheme != "https" {
+			return fmt.Errorf("redirect to %s: %w", r.URL.Scheme, ErrDenied)
+		}
+		return nil
+	}}
+	g.newEpoch()
+	go g.reaper()
+	return g
+}
+
+func (g *Gateway) logf(f string, a ...any) {
+	if g.cfg.Log != nil {
+		g.cfg.Log(f, a...)
+	}
+}
+
+func (g *Gateway) newEpoch() {
+	var b [1]byte
+	for b[0] == 0 || b[0] == g.epoch {
+		rand.Read(b[:])
+	}
+	g.epoch = b[0]
+}
+
+// Close stops the reaper and every connection.
+func (g *Gateway) Close() {
+	close(g.stop)
+	g.Restart()
+}
+
+// Restart forgets every session and connection and picks a new epoch, as a
+// restarted gateway process would. Clients see StConnReset and say HELLO.
+func (g *Gateway) Restart() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, c := range g.conns {
+		g.closeLocked(c)
+	}
+	g.sessions = map[byte]*session{}
+	g.stats.Resets++
+	g.newEpoch()
+}
+
+// Down makes the gateway ignore every request for d, then restart: a
+// gateway that died and came back. A test hook.
+func (g *Gateway) Down(d time.Duration) {
+	g.mu.Lock()
+	g.downTill = time.Now().Add(d)
+	g.mu.Unlock()
+	time.AfterFunc(d, g.Restart)
+}
+
+// Stats returns a snapshot.
+func (g *Gateway) Stats() Stats {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	s := g.stats
+	s.Active = len(g.conns)
+	s.BytesToApple, s.BytesFromApple = g.toApple.Load(), g.fromApp.Load()
+	return s
+}
+
+func (g *Gateway) reaper() {
+	t := time.NewTicker(500 * time.Millisecond)
+	defer t.Stop()
+	for {
+		select {
+		case <-g.stop:
+			return
+		case <-t.C:
+		}
+		g.mu.Lock()
+		for _, c := range g.conns {
+			c.mu.Lock()
+			idle := time.Since(c.last) > g.cfg.IdleTimeout
+			c.mu.Unlock()
+			if idle {
+				g.logf("conn %d (pid %d) idle: closed", c.id, c.pid)
+				g.closeLocked(c)
+				g.stats.IdleClosed++
+			}
+		}
+		g.mu.Unlock()
+	}
+}
+
+func (g *Gateway) closeLocked(c *conn) {
+	delete(g.conns, c.id)
+	c.mu.Lock()
+	c.closed = true
+	c.state = StateClosed
+	c.cond.Broadcast()
+	c.mu.Unlock()
+	if c.cancel != nil {
+		c.cancel()
+	}
+	if c.remote != nil {
+		c.remote.Close()
+	}
+}
+
+func reply(req *Frame, payload ...byte) Frame {
+	return Frame{Svc: req.Svc, Pid: req.Pid, Seq: req.Seq, Cmd: req.Cmd | 0x80, Conn: req.Conn, Payload: payload}
+}
+
+// Handle executes one request and returns its reply. ok is false when the
+// gateway is down and sends nothing.
+func (g *Gateway) Handle(req *Frame) (Frame, bool) {
+	g.mu.Lock()
+	if time.Now().Before(g.downTill) {
+		g.mu.Unlock()
+		return Frame{}, false
+	}
+	g.stats.Requests++
+	epoch := g.epoch
+	g.mu.Unlock()
+	r := g.handle(req)
+	r.Epoch = epoch
+	return r, true
+}
+
+func (g *Gateway) handle(req *Frame) Frame {
+	if req.Svc != SvcNet {
+		return reply(req, StNotImplemented)
+	}
+	g.mu.Lock()
+	if req.Cmd == CmdHello {
+		// A HELLO from a pid means any earlier process with that pid is
+		// gone (maux reuses a pid only after its owner was reaped), so its
+		// connections are orphans: close them.
+		for _, c := range g.conns {
+			if c.pid == req.Pid {
+				g.closeLocked(c)
+			}
+		}
+		g.sessions[req.Pid] = &session{seq: -1, created: time.Now()}
+		g.mu.Unlock()
+		caps := CapTCP | CapHTTP | CapHTTPS | CapPoll | CapHalf
+		return reply(req, StSuccess, Version, MaxRead, byte(g.cfg.MaxConns), byte(g.cfg.MaxPerPid), byte(caps), byte(caps>>8))
+	}
+	s := g.sessions[req.Pid]
+	if s == nil || req.Epoch != g.epoch {
+		g.mu.Unlock()
+		return reply(req, StConnReset)
+	}
+	if int(req.Seq) == s.seq && req.Cmd == s.cmd {
+		g.stats.Replays++
+		r := s.reply
+		g.mu.Unlock()
+		return r
+	}
+	g.mu.Unlock()
+	r := g.exec(req)
+	g.mu.Lock()
+	if s := g.sessions[req.Pid]; s != nil {
+		s.seq, s.cmd, s.reply = int(req.Seq), req.Cmd, r
+	}
+	g.mu.Unlock()
+	return r
+}
+
+func (g *Gateway) owned(req *Frame) *conn {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	c := g.conns[req.Conn]
+	if c == nil || c.pid != req.Pid {
+		return nil
+	}
+	c.mu.Lock()
+	c.last = time.Now()
+	c.mu.Unlock()
+	return c
+}
+
+func (g *Gateway) exec(req *Frame) Frame {
+	p := req.Payload
+	switch req.Cmd {
+	case CmdOpen:
+		if len(p) < 2 {
+			return reply(req, StInvalidDevspec)
+		}
+		st, id := g.open(req.Pid, string(p[1:]))
+		return reply(req, st, id)
+	case CmdStats:
+		s := g.Stats()
+		return reply(req, StSuccess, byte(s.Active), byte(s.Opens), byte(s.Opens>>8), byte(s.Replays), byte(s.Replays>>8), byte(s.Denied), byte(s.IdleClosed))
+	case CmdPoll:
+		out := []byte{StSuccess}
+		for _, id := range p {
+			out = append(out, g.pollOne(req.Pid, id))
+		}
+		return reply(req, out...)
+	}
+	c := g.owned(req)
+	if c == nil {
+		return reply(req, StNotConnected)
+	}
+	switch req.Cmd {
+	case CmdClose:
+		g.mu.Lock()
+		g.closeLocked(c)
+		g.mu.Unlock()
+		return reply(req, StSuccess)
+	case CmdStatus:
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		n := len(c.in)
+		if n > 0xFFFF {
+			n = 0xFFFF
+		}
+		st := byte(StSuccess)
+		if c.errCode != 0 {
+			st = c.errCode
+		}
+		return reply(req, st, byte(n), byte(n>>8), c.state, c.errCode, byte(c.httpStatus), byte(c.httpStatus>>8))
+	case CmdRead:
+		max := MaxRead
+		if len(p) > 0 && int(p[0]) < max {
+			max = int(p[0])
+		}
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		n := min(max, len(c.in))
+		data := c.in[:n]
+		c.in = c.in[n:]
+		c.cond.Broadcast() // room for the reader
+		var fl byte
+		if len(c.in) > 0 {
+			fl |= RdMore
+		}
+		st := byte(StSuccess)
+		switch {
+		case len(c.in) > 0:
+		case c.errCode != 0 && n == 0:
+			st = c.errCode
+		case c.eof:
+			fl |= RdEOF
+			if n == 0 {
+				st = StEOF
+			}
+		}
+		g.toApple.Add(uint64(n))
+		return reply(req, append([]byte{st, fl}, data...)...)
+	case CmdWrite:
+		if !c.tcp {
+			return reply(req, StNotImplemented, 0)
+		}
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.errCode != 0 {
+			return reply(req, c.errCode, 0)
+		}
+		if c.shutWr {
+			return reply(req, StNotConnected, 0)
+		}
+		n := min(len(p), g.cfg.OutSize-len(c.out))
+		c.out = append(c.out, p[:n]...)
+		c.cond.Broadcast()
+		g.fromApp.Add(uint64(n))
+		return reply(req, StSuccess, byte(n))
+	case CmdShutdown:
+		if !c.tcp {
+			return reply(req, StNotImplemented)
+		}
+		c.mu.Lock()
+		c.shutWr = true
+		c.cond.Broadcast()
+		c.mu.Unlock()
+		return reply(req, StSuccess)
+	}
+	return reply(req, StInvalidCommand)
+}
+
+func (g *Gateway) pollOne(pid, id byte) byte {
+	g.mu.Lock()
+	c := g.conns[id]
+	g.mu.Unlock()
+	if c == nil || c.pid != pid {
+		return PollNval
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.last = time.Now()
+	var f byte
+	if len(c.in) > 0 || c.eof || c.errCode != 0 {
+		f |= PollIn
+	}
+	if c.tcp && c.state == StateOpen && !c.shutWr && len(c.out) < g.cfg.OutSize {
+		f |= PollOut
+	}
+	if c.eof && len(c.in) == 0 {
+		f |= PollHup
+	}
+	if c.errCode != 0 {
+		f |= PollErr
+	}
+	return f
+}
+
+// open validates and registers a connection, then connects in the
+// background. It returns a status and the new connection id.
+func (g *Gateway) open(pid byte, spec string) (byte, byte) {
+	if len(spec) > 200 {
+		return StInvalidDevspec, 0
+	}
+	u, err := url.Parse(spec)
+	if err != nil || u.Host == "" {
+		return StInvalidDevspec, 0
+	}
+	scheme := strings.ToLower(u.Scheme)
+	port := u.Port()
+	switch scheme {
+	case "http":
+		if port == "" {
+			port = "80"
+		}
+	case "https":
+		if port == "" {
+			port = "443"
+		}
+	case "tcp":
+		if port == "" {
+			return StInvalidDevspec, 0
+		}
+	default:
+		return StInvalidDevspec, 0
+	}
+	pn, err := strconv.Atoi(port)
+	if err != nil || pn <= 0 || pn > 65535 {
+		return StInvalidDevspec, 0
+	}
+	if !g.cfg.Policy.MayAllow(u.Hostname(), pn) {
+		g.mu.Lock()
+		g.stats.Denied++
+		g.mu.Unlock()
+		g.logf("pid %d: %s denied by policy", pid, spec)
+		return StAccessDenied, 0
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	mine := 0
+	for _, c := range g.conns {
+		if c.pid == pid {
+			mine++
+		}
+	}
+	if len(g.conns) >= g.cfg.MaxConns || mine >= g.cfg.MaxPerPid {
+		return StNoBuffers, 0
+	}
+	id := g.next
+	for {
+		id++
+		if id == 0 {
+			id = 1
+		}
+		if g.conns[id] == nil {
+			break
+		}
+	}
+	g.next = id
+	ctx, cancel := context.WithCancel(context.Background())
+	c := &conn{id: id, pid: pid, tcp: scheme == "tcp", cancel: cancel, last: time.Now()}
+	c.cond = sync.NewCond(&c.mu)
+	g.conns[id] = c
+	g.stats.Opens++
+	if len(g.conns) > g.stats.MaxActive {
+		g.stats.MaxActive = len(g.conns)
+	}
+	g.logf("pid %d: conn %d %s", pid, id, spec)
+	if c.tcp {
+		go g.runTCP(ctx, c, net.JoinHostPort(u.Hostname(), port))
+	} else {
+		go g.runHTTP(ctx, c, u.String())
+	}
+	return StSuccess, id
+}
+
+// errCode maps a Go network error onto a FujiNet status.
+func errCode(err error) byte {
+	var dnsErr *net.DNSError
+	var certErr *tls.CertificateVerificationError
+	var uerr x509.UnknownAuthorityError
+	var herr x509.HostnameError
+	switch {
+	case errors.Is(err, ErrDenied):
+		return StAccessDenied
+	case errors.As(err, &certErr), errors.As(err, &uerr), errors.As(err, &herr):
+		return StClientGeneral
+	case errors.As(err, &dnsErr):
+		return StUnreachable
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return StConnRefused
+	case errors.Is(err, syscall.ECONNRESET):
+		return StConnReset
+	case errors.Is(err, os.ErrDeadlineExceeded), errors.Is(err, context.DeadlineExceeded):
+		return StSocketTimeout
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return StSocketTimeout
+	}
+	return StGeneral
+}
+
+func httpCode(code int) byte {
+	switch {
+	case code == 404 || code == 410:
+		return StFileNotFound
+	case code == 401 || code == 403:
+		return StAccessDenied
+	case code >= 500:
+		return StServerGeneral
+	}
+	return StClientGeneral
+}
+
+func (c *conn) fail(code byte) {
+	c.mu.Lock()
+	if c.errCode == 0 {
+		c.errCode = code
+	}
+	c.state = StateClosed
+	c.cond.Broadcast()
+	c.mu.Unlock()
+}
+
+// push appends data, waiting while the buffer is full (backpressure: the
+// remote is not read until the Apple drains it).
+func (c *conn) push(data []byte, max int) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for len(data) > 0 {
+		for len(c.in) >= max && !c.closed {
+			c.cond.Wait()
+		}
+		if c.closed {
+			return false
+		}
+		n := min(len(data), max-len(c.in))
+		c.in = append(c.in, data[:n]...)
+		data = data[n:]
+	}
+	return true
+}
+
+func (g *Gateway) pump(c *conn, r io.Reader) {
+	buf := make([]byte, 4096)
+	for {
+		n, err := r.Read(buf)
+		if n > 0 && !c.push(buf[:n], g.cfg.BufSize) {
+			return
+		}
+		if err == io.EOF {
+			c.mu.Lock()
+			c.eof = true
+			if c.state != StateClosed {
+				c.state = StateEOF
+			}
+			c.cond.Broadcast()
+			c.mu.Unlock()
+			return
+		}
+		if err != nil {
+			c.mu.Lock()
+			closed := c.closed
+			c.mu.Unlock()
+			if !closed {
+				c.fail(errCode(err))
+			}
+			return
+		}
+	}
+}
+
+func (g *Gateway) runHTTP(ctx context.Context, c *conn, u string) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		c.fail(StInvalidDevspec)
+		return
+	}
+	req.Header.Set("User-Agent", "apple2-lab-netgw/2")
+	resp, err := g.client.Do(req)
+	if err != nil {
+		if errors.Is(err, ErrDenied) {
+			g.mu.Lock()
+			g.stats.Denied++
+			g.mu.Unlock()
+		}
+		g.logf("conn %d: %v", c.id, err)
+		c.fail(errCode(err))
+		return
+	}
+	defer resp.Body.Close()
+	c.mu.Lock()
+	c.httpStatus = resp.StatusCode
+	c.mu.Unlock()
+	if resp.StatusCode >= 400 {
+		c.fail(httpCode(resp.StatusCode))
+		return
+	}
+	c.mu.Lock()
+	c.state = StateOpen
+	c.mu.Unlock()
+	g.pump(c, resp.Body)
+}
+
+func (g *Gateway) runTCP(ctx context.Context, c *conn, addr string) {
+	rc, err := g.dial(ctx, "tcp", addr)
+	if err != nil {
+		if errors.Is(err, ErrDenied) {
+			g.mu.Lock()
+			g.stats.Denied++
+			g.mu.Unlock()
+		}
+		c.fail(errCode(err))
+		return
+	}
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		rc.Close()
+		return
+	}
+	c.remote, c.state = rc, StateOpen
+	c.mu.Unlock()
+	go g.pump(c, rc)
+	// writer: drain c.out to the remote; half-close after shutdown
+	for {
+		c.mu.Lock()
+		for len(c.out) == 0 && !c.shutWr && !c.closed {
+			c.cond.Wait()
+		}
+		if c.closed {
+			c.mu.Unlock()
+			return
+		}
+		if len(c.out) == 0 && c.shutWr {
+			c.mu.Unlock()
+			if tc, ok := rc.(*net.TCPConn); ok {
+				tc.CloseWrite()
+			}
+			return
+		}
+		data := append([]byte(nil), c.out...)
+		c.out = c.out[:0]
+		c.cond.Broadcast()
+		c.mu.Unlock()
+		if _, err := rc.Write(data); err != nil {
+			c.fail(errCode(err))
+			return
+		}
+	}
+}
+
+// Serve runs the protocol over a serial byte stream. The client grants one
+// reply byte at a time so scheduler or disk work cannot overrun the 6551's
+// single-byte receive register. A new request supersedes any unsent reply.
+func (g *Gateway) Serve(rw io.ReadWriteCloser) error {
+	defer rw.Close()
+	reader := bufio.NewReader(rw)
+	var pending []byte
+	var paused, credit bool
+	dec := &Decoder{Flow: func(xon bool) { paused = !xon }}
+	for {
+		b, err := reader.ReadByte()
+		if err != nil {
+			return err
+		}
+		if b == Credit {
+			credit = true
+		} else if f, err := dec.Feed(b); err != nil {
+			g.mu.Lock()
+			g.stats.BadFrames++
+			g.mu.Unlock()
+		} else if f != nil {
+			pending, paused, credit = nil, false, false
+			if r, ok := g.Handle(f); ok {
+				pending = Encode(r)
+			}
+		}
+		if credit && !paused && len(pending) > 0 {
+			if _, err := rw.Write(pending[:1]); err != nil {
+				return err
+			}
+			pending = pending[1:]
+			credit = false
+		}
+	}
+}

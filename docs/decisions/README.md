@@ -158,3 +158,15 @@ wrong place), a power-of-two 32 KiB window (wastes a third of each bank),
 mapping pool banks into the caller's address space (no MMU; $C073 switches
 the whole 48 KiB, code and stack included). The ownership check is a
 software convention: native code can write $C073 itself.
+
+## ADR-0018 Serialize SSC frames and let the receiver pace replies (2026-11-30)
+
+Patch 0005 reuses the maux serial ring and adds optional interrupt-driven
+receive in the play kernel. A process holds the line only during a frame
+exchange and sleeps while waiting. The gateway holds remote connections
+and performs their I/O independently. Keep the gateway allowlisted and
+verify TLS on Linux. Give each reply byte one explicit credit from the
+Apple. A 6551 can retain one byte while maux has interrupts masked. The
+paced-byte protocol also works when MAME runs faster than wall time or
+pauses between host writes. Pinning a larger wall-time gap still caused
+receive overruns. See `docs/architecture/networking.md`.

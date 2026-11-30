@@ -21,9 +21,10 @@ Everything here is **planned, not verified**. Hardware had not arrived on
 rule violations and three warnings: softSP outside slot 7 is untested;
 A2FPGA breaks the daisy chains; and **autostart reaches the Disk II
 (slot 6) first, which with no floppy waits forever, so A2retroNET (5) and
-softSP (1) boot only by `PR#n`** (or a ROMXe boot selection, not
-investigated: no ROMXe source). Owner decision needed: accept PR#5
-booting, keep a boot floppy in drive 1, or move storage.
+softSP (1) boot only by `PR#n`**. The owner accepted
+`PR#5` for initial commissioning and wants unattended boot from slot 5
+as the long-term configuration. ROMXe boot-slot behavior still needs
+verification.
 `machines/mame-target.json` describes what the emulator cases run.
 
 ## Rev A vs Rev B motherboard
