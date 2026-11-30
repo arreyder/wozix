@@ -109,11 +109,14 @@ spawn (BC_ZPAGE, kernel bankcopy.s), so the save area sits past that (end
 of BSS, or image end + 256). Cost: RAM equal to the `.data` size, ~80 B of
 startup code, and a copy of `.data` per start (sha256sum: 92 bytes).
 
-**maux 1.0 bug found (worked around, not reported upstream):** a
-cooked-tty READ ignores `request_count`. It copies the whole committed
-line into the caller's buffer and reports its length, so a 1-byte read
-overruns the buffer. The SDK reads tty fds through a 256-byte line buffer;
-the console's input buffer is 128 bytes (`VC_INBUF`).
+**tty reads go through a 256-byte line buffer** (one READ per committed
+line instead of one per byte; the console's own buffer is 128 bytes,
+`VC_INBUF`). This was first written as a workaround for a supposed maux
+bug -- "a cooked-tty READ ignores `request_count`" -- inferred from a
+hang in cc65's `fgets`. **That diagnosis was wrong** (re-tested
+2026-11-30, docs/upstream/E13-maux-tty-read-request-count): maux 1.0
+returns at most `request_count` bytes and keeps the rest of the line for
+the next READ. The line buffer stays because it is cheaper.
 
 Tests: `a2test emu -only maux-sdk,maux-sdk-llvm` (one per toolchain) cover argv case, stdout, a stdin line,
 `$?`, and CFILE (create, read, seek, append, remove, ENOENT). `maux-sdk-proc`

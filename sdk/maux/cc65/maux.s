@@ -167,10 +167,10 @@ _write: sta     ptr3            ; count
 
 ; int __fastcall__ read (int fd, void* buf, unsigned count)
 ;
-; maux 1.0 bug worked around here: a cooked-tty READ ignores request_count
-; and copies the whole committed line (up to the console's 128-byte input
-; buffer) into the caller's buffer, so a 1-byte read overruns it. tty reads
-; therefore go through linebuf (256 bytes) and are served from there.
+; tty reads go through linebuf (256 bytes): one maux READ per committed
+; line instead of one per byte (cc65's fgets reads 1 byte at a time). maux
+; honours request_count (re-tested 2026-11-30, docs/upstream/E13-*; an
+; earlier note here wrongly said it did not).
 _read:  sta     ptr3            ; count
         stx     ptr3+1
         jsr     popax           ; buf

@@ -1,9 +1,9 @@
 /* read/write/_Exit for LLVM-MOS programs on maux. The common libc's stdio
  * (printf, fgets, fopen, ...) sits on these. fds 0-2 are the tty: '\n' is
  * maux's $8D and text is high-bit; other fds pass bytes verbatim.
- * maux 1.0's cooked-tty READ ignores request_count and copies a whole
- * committed line (up to the console's 128-byte buffer), so tty reads go
- * through a 256-byte line buffer. */
+ * tty reads go through a 256-byte line buffer: one maux READ per committed
+ * line instead of one per byte. (maux honours request_count -- re-tested
+ * 2026-11-30, docs/upstream/E13-*; an earlier note said otherwise.) */
 #include <errno.h>
 #include <unistd.h>
 
