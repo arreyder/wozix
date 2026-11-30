@@ -129,7 +129,10 @@ func runSim(reportPath string) int {
 		return 1
 	}
 	rep.Oracle = want
-	sims := []struct{ name string; argv []string }{
+	sims := []struct {
+		name string
+		argv []string
+	}{
 		{"cc65/sim65", []string{p("toolchains", ".install", "cc65", "bin", "sim65"), p("build", "bin", "sim", "bench-cc65.sim")}},
 		{"llvm-mos/mos-sim", []string{p("toolchains", ".install", "llvm-mos", "bin", "mos-sim"), "--cmos", p("build", "bin", "sim", "bench-llvm.sim")}},
 	}
@@ -176,6 +179,10 @@ type emuCase struct {
 	Screen   []string        // substrings expected on the 40-col text page
 	Switches map[string]bool // expected display soft-switch state
 	Bench    bool
+	Profile  string
+	RomPath  string
+	Disk     string                       // default: Name
+	Post     func(r *emu.Result) []string // extra checks
 }
 
 var emuCases = []emuCase{
@@ -187,14 +194,38 @@ var emuCases = []emuCase{
 	{Name: "dhgr", Frames: 300, Tool: "asm", Payload: "DHGR", Switches: map[string]bool{"text": false, "hires": true, "page2": true, "80col": true}},
 	{Name: "bench-cc65", Frames: 1500, Tool: "cc65", Bench: true, Screen: []string{"END 0"}},
 	{Name: "bench-llvm", Frames: 1500, Tool: "llvm-mos", Bench: true, Screen: []string{"END 0"}},
+	// ROM dumper end-to-end: ROMDUMP.SYSTEM streams over an emulated SSC
+	// (placeholder card ROM) to a null-modem file; the stitched CD/EF images
+	// must hash-match MAME's system ROMs exactly.
+	{Name: "romdump", Frames: 7200, Profile: "romdump-test", RomPath: "roms/mame;build/romtest", Post: checkRomdump},
+}
+
+func checkRomdump(r *emu.Result) []string {
+	cmd := exec.Command(p("build", "tools", "a2romdump"), "assemble", "-out", filepath.Join(r.OutDir, "dumps"),
+		filepath.Join(r.OutDir, "serial.txt"))
+	cmd.Dir = root
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return []string{fmt.Sprintf("a2romdump assemble: %v: %s", err, out)}
+	}
+	var bad []string
+	for _, want := range []string{"verified 342-0304-a.e10", "verified 342-0303-a.e8"} {
+		if !strings.Contains(string(out), want) {
+			bad = append(bad, "dump did not reproduce "+strings.TrimPrefix(want, "verified "))
+		}
+	}
+	if strings.Contains(string(out), "warning:") {
+		bad = append(bad, "assemble warnings: "+strings.TrimSpace(string(out)))
+	}
+	return bad
 }
 
 type emuCaseResult struct {
 	check
-	Screenshot   string          `json:"screenshot,omitempty"`
-	Screen       []string        `json:"screen,omitempty"`
-	Mailbox      *bench.Mailbox  `json:"mailbox,omitempty"`
-	Switches     map[string]bool `json:"switches,omitempty"`
+	Screenshot   string            `json:"screenshot,omitempty"`
+	Screen       []string          `json:"screen,omitempty"`
+	Mailbox      *bench.Mailbox    `json:"mailbox,omitempty"`
+	Switches     map[string]bool   `json:"switches,omitempty"`
 	RegionCycles map[string]uint64 `json:"region_cycles,omitempty"`
 }
 
@@ -251,8 +282,17 @@ func runCase(c emuCase, want map[string]uint16) emuCaseResult {
 	res := emuCaseResult{check: check{Name: c.Name}}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	r, err := emu.Run(ctx, emu.Options{Root: root, Image: p("build", "disks", c.Name+".po"),
-		OutDir: p("build", "emu", c.Name), Frames: c.Frames})
+	disk := c.Disk
+	if disk == "" {
+		disk = c.Name
+	}
+	if c.RomPath != "" {
+		// Test-only zero placeholder for the not-yet-dumped SSC ROM.
+		os.MkdirAll(p("build", "romtest", "a2ssc"), 0o755)
+		os.WriteFile(p("build", "romtest", "a2ssc", "341-0065-a.bin"), make([]byte, 2048), 0o644)
+	}
+	r, err := emu.Run(ctx, emu.Options{Root: root, Image: p("build", "disks", disk+".po"),
+		OutDir: p("build", "emu", c.Name), Frames: c.Frames, Profile: c.Profile, RomPath: c.RomPath})
 	if err != nil {
 		res.Status, res.Detail = "fail", err.Error()
 		if errors.Is(err, emu.ErrNoROMs) {
@@ -262,6 +302,13 @@ func runCase(c emuCase, want map[string]uint16) emuCaseResult {
 	}
 	res.Screenshot, res.Screen, res.Mailbox, res.Switches = r.Screenshot, r.Text40, r.Mailbox, r.Switches
 	var bad []string
+	if c.Post != nil {
+		bad = append(bad, c.Post(r)...)
+		res.Pass = len(bad) == 0
+		res.Status = map[bool]string{true: "pass", false: "fail"}[res.Pass]
+		res.Detail = strings.Join(bad, "; ")
+		return res
+	}
 	mb := r.Mailbox
 	switch {
 	case !mb.Valid:
@@ -336,7 +383,10 @@ func runReport(out string) int {
 	fmt.Fprintf(&sb, "| bench (C + asm kernels) | - | %s | - |\n", sz("build/bin/cc65/bench.as", 58))
 	fmt.Fprintf(&sb, "| text80 / hgr / dhgr | %s / %s / %s | - | - |\n\n", sz("build/bin/asm/text80.sys", 0), sz("build/bin/asm/hgr.sys", 0), sz("build/bin/asm/dhgr.sys", 0))
 
-	type cell struct{ sim, via, marks string; hw, sw string }
+	type cell struct {
+		sim, via, marks string
+		hw, sw          string
+	}
 	table := map[string]map[string]*cell{} // key -> toolchain -> cell
 	get := func(k, t string) *cell {
 		if table[k] == nil {

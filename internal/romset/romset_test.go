@@ -23,7 +23,7 @@ func identity(name string, data []byte) ROM {
 
 func TestInstallFromZipOffsetAndPlaceholder(t *testing.T) {
 	rom := bytes.Repeat([]byte{0xA9, 0x00, 0x60, 0xEA}, 64) // 256 bytes
-	rmx := append(make([]byte, 512), rom...)                 // ROM at offset 512
+	rmx := append(make([]byte, 512), rom...)                // ROM at offset 512
 	var zb bytes.Buffer
 	zw := zip.NewWriter(&zb)
 	w, _ := zw.Create("IMAGE1.RMX")

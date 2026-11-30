@@ -1,0 +1,11 @@
+# Test-only profile: target machine plus a Super Serial Card whose RS-232
+# port is a null modem written to <outdir>/serial.txt. The SSC ROM is a
+# zero placeholder from build/romtest (the real 341-0065-a is not yet
+# dumped); ROMDUMP drives the 6551 directly, so the card firmware is unused.
+-aux rw3
+-sl2 ssc
+-sl2:ssc:rs232 null_modem
+-bitb @OUT@/serial.txt
+-sl4 mockingboard
+-sl6 ""
+-sl7 a2sd

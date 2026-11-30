@@ -6,6 +6,8 @@
 # PROFILE names a file in emulator/mame/profiles/ (default: target), which
 # holds the MAME slot arguments. Outputs (see emulator/mame/harness.lua):
 #   OUTDIR/result.json  OUTDIR/screen.txt  OUTDIR/snap.png  OUTDIR/mame.log
+# Profiles may use @OUT@ for per-run paths. MAME_ROMPATH overrides the
+# rompath (';'-separated, relative to the repo root).
 # Exit status: 0 if MAME ran and the harness wrote result.json.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -34,7 +36,11 @@ hdv="$out/disk.hdv"
 cp "$img" "$hdv"
 
 mapfile -t slots < <(grep -v '^\s*#' "$ROOT/emulator/mame/profiles/$profile" | tr -s ' \n' '\n' | sed '/^$/d')
-for i in "${!slots[@]}"; do [[ ${slots[$i]} == '""' ]] && slots[$i]=""; done
+for i in "${!slots[@]}"; do
+  [[ ${slots[$i]} == '""' ]] && slots[$i]=""
+  slots[$i]=${slots[$i]//@OUT@/$(rel "$out")}   # per-run paths (e.g. serial capture)
+done
+ROMPATH="${MAME_ROMPATH:-roms/mame}"
 
 MAME_IMAGE="${MAME_IMAGE:-apple2-lab:dev}"
 set +e
@@ -42,7 +48,7 @@ timeout $((secs + 30)) docker run --rm --network none -u "$(id -u):$(id -g)" -e 
   -e A2_OUT="/work/$(rel "$out")" -e A2_FRAMES="$frames" -e A2_KEYS="$keys" \
   -e A2_MEMDUMPS="$memdumps" \
   -v "$ROOT:/work" -w /work "$MAME_IMAGE" \
-  mame apple2ee -rompath roms/mame "${slots[@]}" -hard "$(rel "$hdv")" \
+  mame apple2ee -rompath "$ROMPATH" "${slots[@]}" -hard "$(rel "$hdv")" \
     -video none -sound none -nothrottle -skip_gameinfo -nomouse \
     -seconds_to_run "$secs" -snapshot_directory "$(rel "$out")" -snapname snap \
     -autoboot_script emulator/mame/harness.lua >"$out/mame.log" 2>&1

@@ -30,21 +30,22 @@ type Options struct {
 	Keys    string // typed after boot (natural keyboard)
 	Seconds int    // hard emulated-time limit
 	MemDump string // "start:len,..." hex ranges
+	RomPath string // MAME rompath override (';'-separated, repo-relative)
 }
 
 // Result mirrors harness.lua's result.json plus derived fields.
 type Result struct {
-	Frames      int             `json:"frames"`
-	EmuTime     float64         `json:"emu_time"`
-	CPUClock    float64         `json:"cpu_clock"`
-	PC          int             `json:"pc"`
-	MailboxHex  string          `json:"mailbox"`
-	MarksRaw    [][2]float64    `json:"marks"`
-	Switches    map[string]bool `json:"switches"`
-	Text40      []string        `json:"text40"`
-	Mailbox     *bench.Mailbox  `json:"-"`
-	Screenshot  string          `json:"-"`
-	OutDir      string          `json:"-"`
+	Frames     int             `json:"frames"`
+	EmuTime    float64         `json:"emu_time"`
+	CPUClock   float64         `json:"cpu_clock"`
+	PC         int             `json:"pc"`
+	MailboxHex string          `json:"mailbox"`
+	MarksRaw   [][2]float64    `json:"marks"`
+	Switches   map[string]bool `json:"switches"`
+	Text40     []string        `json:"text40"`
+	Mailbox    *bench.Mailbox  `json:"-"`
+	Screenshot string          `json:"-"`
+	OutDir     string          `json:"-"`
 }
 
 // Marks converts raw marks.
@@ -89,6 +90,9 @@ func Run(ctx context.Context, o Options) (*Result, error) {
 	}
 	cmd := exec.CommandContext(ctx, filepath.Join(o.Root, "scripts", "emu-run.sh"), args...)
 	cmd.Dir = o.Root
+	if o.RomPath != "" {
+		cmd.Env = append(os.Environ(), "MAME_ROMPATH="+o.RomPath)
+	}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("emu-run: %v: %s", err, strings.TrimSpace(string(out)))
 	}
