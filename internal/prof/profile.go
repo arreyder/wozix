@@ -88,8 +88,10 @@ type Result struct {
 	MaxDepth              map[string]int // bytes of hardware stack, by function
 	IRQs, BRKs            uint64
 	IRQEntryCycles        uint64
-	UnmatchedReturns      uint64 // RTS/RTI with no open frame (returned above the window)
-	StackJumps            uint64 // RTS/RTI that closed no frame
+	UnmatchedReturns      uint64              // RTS/RTI with no open frame (returned above the window)
+	StackJumps            uint64              // RTS/RTI that closed no frame
+	StackSwitches         uint64              // instructions that changed the stack page (ALTZP/bank)
+	ByContext             map[string]*Counter // memory context -> cycles (per maux process: aux.bNN)
 	Discontinuities       uint64
 	BankSwitches          []BankSwitch
 	Mem                   map[uint16]*RW
@@ -160,6 +162,9 @@ type profiler struct {
 	cur         *Insn
 	curCtx      string
 	interrupted bool
+	curStack    string
+	stacks      map[string]*frame // frame list per physical stack page
+	suspect     map[string]bool   // page just switched to: S may still be the old page's
 	audit       timingAudit
 	win         *Window
 	nameTok     *regexp.Regexp
@@ -176,9 +181,9 @@ func Run(rd io.Reader, o Options) (*Result, error) {
 	if o.MarkAddr == 0 {
 		o.MarkAddr = 0x037C
 	}
-	p := &profiler{o: o, st: PowerOn(), audit: timingAudit{diffs: map[timingKey]*TimingDiff{}}, nameTok: regexp.MustCompile(`([A-Za-z0-9_]+:[A-Za-z_][A-Za-z0-9_]*)`),
+	p := &profiler{o: o, st: PowerOn(), audit: timingAudit{diffs: map[timingKey]*TimingDiff{}}, stacks: map[string]*frame{}, suspect: map[string]bool{}, nameTok: regexp.MustCompile(`([A-Za-z0-9_]+:[A-Za-z_][A-Za-z0-9_]*)`),
 		r: &Result{Locs: map[Loc]*LocStat{}, Stacks: map[string]*StackStat{}, Calls: map[string]uint64{},
-			ByClass: map[string]*Counter{}, MaxDepth: map[string]int{}, Mem: map[uint16]*RW{}, MinSP: 0x1FF, Syms: o.Syms}}
+			ByClass: map[string]*Counter{}, ByContext: map[string]*Counter{}, MaxDepth: map[string]int{}, Mem: map[uint16]*RW{}, MinSP: 0x1FF, Syms: o.Syms}}
 	tr := NewReader(rd)
 	for {
 		rec, err := tr.Next()
@@ -204,7 +209,7 @@ func Run(rd io.Reader, o Options) (*Result, error) {
 			} else {
 				p.r.FirstCycle = rec.Insn.Cycles
 			}
-			p.cur, p.curCtx = rec.Insn, p.st.Context(rec.Insn.PC)
+			p.cur, p.curCtx, p.curStack = rec.Insn, p.st.Context(rec.Insn.PC), p.st.StackKey()
 		}
 	}
 	if p.cur != nil {
@@ -212,8 +217,13 @@ func Run(rd io.Reader, o Options) (*Result, error) {
 		p.r.LastCycle = p.cur.Cycles
 	}
 	p.r.Timing = p.audit.result()
-	for f := p.frames; f != nil; f = f.parent { // still-open frames
-		p.closeFrame(f)
+	if p.cur != nil {
+		p.stacks[p.curStack] = p.frames
+	}
+	for _, top := range p.stacks { // still-open frames
+		for f := top; f != nil; f = f.parent {
+			p.closeFrame(f)
+		}
 	}
 	return p.r, nil
 }
@@ -360,6 +370,14 @@ func (p *profiler) charge(class string, cyc, insns uint64) {
 }
 
 func (p *profiler) step(next *Insn) {
+	// frames live on the stack page cur executed with; save them back for
+	// whichever page runs next (a maux task switch flips ALTZP/bank)
+	p.frames = p.stacks[p.curStack]
+	defer func(k string) { p.stacks[k] = p.frames }(p.curStack)
+	p.stepFrames(next)
+}
+
+func (p *profiler) stepFrames(next *Insn) {
 	cur, ctx := p.cur, p.curCtx
 	op := Ops[cur.Op]
 	cyc := next.Cycles - cur.Cycles
@@ -414,6 +432,13 @@ func (p *profiler) step(next *Insn) {
 	os.Cycles += cyc
 	os.MinCyc, os.MaxCyc = min(os.MinCyc, cyc), max(os.MaxCyc, cyc)
 	p.charge(class, cyc, 1)
+	bc := p.r.ByContext[ctx]
+	if bc == nil {
+		bc = &Counter{}
+		p.r.ByContext[ctx] = bc
+	}
+	bc.Cycles += cyc
+	bc.Insns++
 	p.sample(loc, class, cyc, 1)
 	if w := p.win; w != nil {
 		w.Cycles += cyc
@@ -436,6 +461,27 @@ func (p *profiler) step(next *Insn) {
 
 	// unwind: S at or above a frame's return S means it has returned
 	popped := false
+	if nk := p.st.StackKey(); nk != p.curStack {
+		// cur switched stack pages: next.SP belongs to another stack, so
+		// it says nothing about this one's frames. On the new page S may
+		// still hold the old page's value (maux flips ALTZP, then TXS), so
+		// don't unwind there until S is established (TXS or a stack op).
+		p.r.StackSwitches++
+		p.suspect[nk] = true
+		return
+	}
+	if p.suspect[p.curStack] {
+		if !op.TXS && op.Stack == 0 && op.Flow != FlowCall && op.Flow != FlowReturn &&
+			op.Flow != FlowRTI && op.Flow != FlowBRK {
+			return
+		}
+		delete(p.suspect, p.curStack)
+		if !op.TXS {
+			// a stack op with S already valid: fall through and unwind
+		} else {
+			return // TXS establishes S for the next instruction
+		}
+	}
 	for p.frames != nil && next.SP >= p.frames.retSP {
 		f := p.frames
 		p.frames = f.parent

@@ -154,8 +154,8 @@ end
 -- program's first bytes being in memory (the ProDOS loader also runs at
 -- $2000), opens the trace before the entry instruction executes. The
 -- snapshot is read by the debugger (side-effect-free status bytes); the
--- RAMWorks bank register is write-only and is NOT in it (rwbank omitted =
--- profiler keeps its power-on 0).
+-- write-only RAMWorks bank comes from debugger variable temp0, which the
+-- $C073 write tap keeps current.
 local function prof_arm_entry(spec)
   prof_need_dbg()
   local addr, bytes = spec:match("^entry:(%x+):(%x+)$")
@@ -167,8 +167,9 @@ local function prof_arm_entry(spec)
   end
   prof_state = "on"
   prof_watch()
-  local snap = string.format('tracelog "%s\\n",%s', SNAP_FMT,
-    "(b@c011>>7),(b@c012>>7),(b@c013>>7),(b@c014>>7),(b@c015>>7),(b@c016>>7),(b@c017>>7),(b@c018>>7),(b@c01c>>7),(b@c01d>>7)")
+  dbg:command(string.format("temp0=%x", rwbank))
+  local snap = string.format('tracelog "%s rwbank=%%X\\n",%s', SNAP_FMT,
+    "(b@c011>>7),(b@c012>>7),(b@c013>>7),(b@c014>>7),(b@c015>>7),(b@c016>>7),(b@c017>>7),(b@c018>>7),(b@c01c>>7),(b@c01d>>7),temp0")
   -- the breakpoint fires after the entry instruction's trace hook: log
   -- that instruction ourselves (same format, MAME's disassembly unavailable)
   local first = 'tracelog "%d|%X|%X|%X|%X|%X|%X|%X|%X %X: (entry)\\n",totalcycles,b@pc,a,x,y,sp,p,w@(pc+1),w@(b@(pc+1)),pc'
@@ -186,8 +187,17 @@ local function prof_off()
 end
 
 if prof_path then
+  -- the RAMWorks bank register is write-only: track it from boot, and
+  -- mirror it into debugger variable temp0 so an entry breakpoint's
+  -- snapshot (which runs in the debugger, not Lua) can log it
+  local entry_mode = prof_start:match("^entry:") ~= nil
   A2_RW_TAP = mem:install_write_tap(0xc073, 0xc073, "a2lab_rwbank",
-    function(offset, data, mask) rwbank = data & 0xff end)
+    function(offset, data, mask)
+      rwbank = data & 0xff
+      if entry_mode and prof_state == "on" and dbg then
+        dbg:command(string.format("temp0=%x", rwbank))
+      end
+    end)
   if prof_start == "boot" then prof_on() end
   if prof_start:match("^entry:") then prof_arm_entry(prof_start) end
   if prof_stop == "done" then

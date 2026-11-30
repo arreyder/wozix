@@ -133,6 +133,35 @@ Outputs:
 - `annotated.txt`: per function, hottest first. Each line gives address,
   count, total cycles, average cycles, [min-max] and the disassembly.
 
+### Profiling a maux process (backlog E12)
+
+`make profile PROG=maux-chello` boots the maux SDK image, types
+`chello One two`, and starts tracing when CHELLO's first 16 bytes execute
+at `$0800`.
+
+**How maux processes are told apart:**
+
+- Each maux process runs in its own RamWorks bank, so its code appears
+  as `aux.bNN` (CHELLO ran in bank 4, the idle process in bank 2).
+- `by_context` in summary.json totals cycles per context, which under
+  maux is accounting per process plus kernel (`main`, `lc.*`).
+- Symbols loaded under `aux.b*` apply in whichever bank the process gets.
+
+**How call stacks survive task switches:**
+
+- Each maux process also has its own stack page (ALTZP per bank).
+- The profiler keeps one frame list per physical stack page, keyed by
+  `main` or `aux.bNN`, so task switches and syscalls don't mix stacks.
+- maux's kernel exit flips ALTZP before restoring S with TXS. After a
+  page switch, unwinding on the new page is therefore suspended until a
+  TXS or a stack operation re-establishes S. Without this, 306 of
+  CHELLO's returns lost their frames.
+- `stack_page_switches` counts the switches.
+
+**Bank register at an entry start:** `$C073` is write-only. The harness
+tracks it with a write tap and mirrors it into the debugger variable
+`temp0`, so an entry start's snapshot carries the real bank.
+
 ## 4. Benchmarks (`make benchmark`)
 
 `apps/bench` runs each kernel between marks `2k+1` and `2k+2`. One trace
@@ -278,16 +307,18 @@ which changes branch page crossings.
   - The target's flat time is still attributed by symbol.
   - The stack shows the jumper's caller as the parent.
   - The jump target gets no call count.
-- **Stack switching** (maux and A2osX tasks setting S with TXS): a frame is
-  unwound when S rises past its return S, so after a task switch stacks may
-  mix tasks. Profiles are per CPU, not per process.
+- **Stack switching**: switches between stack pages (ALTZP/bank, i.e.
+  maux processes) are handled per page. Switching S *within* one page,
+  as A2osX tasks or coroutines on a shared page do, still mixes frames:
+  a frame is unwound when S rises past its return S.
 - **Memory map**:
   - $CFFF is not watched, so the $C800 owner is inferred from the last $Cn
     page executed.
   - The language card write-enable latch is approximated (only writes depend
     on it).
-  - An `entry` start cannot read the write-only RAMWorks register, so it
-    assumes bank 0. `boot` and `mark` starts track it with a write tap.
+  - The RAMWorks bank (write-only) comes from a write tap tracked since
+    boot; for `entry` starts it is passed through debugger variable
+    `temp0`.
 - **Symbols**:
   - ld65 `-Ln` labels are unsized: a label extends to the next symbol, up to
     4 KiB.

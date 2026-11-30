@@ -45,6 +45,7 @@ type Summary struct {
 	Cycles           uint64              `json:"cycles"`
 	Insns            uint64              `json:"instructions"`
 	ByClass          map[string]*Counter `json:"by_class"`
+	ByContext        map[string]*Counter `json:"by_context"` // memory context (main, aux.bNN, lc.*, rom, slotN ...)
 	Functions        []FuncStat          `json:"functions"`
 	Opcodes          []OpSummary         `json:"opcodes"`
 	MinSP            string              `json:"min_sp"`
@@ -54,6 +55,7 @@ type Summary struct {
 	BRKs             uint64              `json:"brk"`
 	UnmatchedReturns uint64              `json:"returns_above_window"`
 	StackJumps       uint64              `json:"stack_jump_returns"`
+	StackSwitches    uint64              `json:"stack_page_switches"`
 	Discontinuities  uint64              `json:"discontinuities"`
 	BankSwitches     []BankSwitch        `json:"ramworks_bank_switches"`
 	IOAccesses       map[string]*RW      `json:"io_accesses"`
@@ -129,8 +131,8 @@ type Image struct {
 
 // Summarize builds the JSON report. img may be nil (no coverage).
 func (r *Result) Summarize(img *Image, zpWatched, memWatched bool) *Summary {
-	s := &Summary{Cycles: r.Cycles, Insns: r.Insns, ByClass: r.ByClass, Functions: r.Functions(),
-		IRQs: r.IRQs, IRQEntryCycles: r.IRQEntryCycles, BRKs: r.BRKs, UnmatchedReturns: r.UnmatchedReturns, StackJumps: r.StackJumps,
+	s := &Summary{Cycles: r.Cycles, Insns: r.Insns, ByClass: r.ByClass, ByContext: r.ByContext, Functions: r.Functions(),
+		IRQs: r.IRQs, IRQEntryCycles: r.IRQEntryCycles, BRKs: r.BRKs, UnmatchedReturns: r.UnmatchedReturns, StackJumps: r.StackJumps, StackSwitches: r.StackSwitches,
 		Discontinuities: r.Discontinuities, BankSwitches: r.BankSwitches, TailExcluded: r.TailExcluded, Windows: r.Windows, Timing: r.Timing,
 		MemWatched: memWatched}
 	s.Window.FirstCycle, s.Window.LastCycle = r.FirstCycle, r.LastCycle

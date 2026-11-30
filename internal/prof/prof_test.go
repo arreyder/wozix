@@ -321,3 +321,39 @@ func TestDisasm(t *testing.T) {
 		}
 	}
 }
+
+// maux-style kernel round trip: the process (aux stack page, bank 4) calls
+// a function; inside it the "kernel" flips ALTZP to main, runs on its own
+// stack, flips back and only then restores S with TXS. The stale S between
+// the flip and the TXS must not unwind the process's frame.
+func TestStackPagesAndStaleS(t *testing.T) {
+	tr := `@S lcbank2=0 lcram=1 ramrd=1 ramwrt=1 intcx=0 altzp=1 slotc3=0 store80=0 page2=0 hires=0 rwbank=4
+100|20|0|0|0|1F0|30 0800: jsr $0900
+106|8D|0|0|0|1EE|30 0900: sta $c008
+@W 108 C008 0
+110|A2|0|0|0|1EE|30 0903: ldx #$ff
+112|9A|0|FF|0|1EE|30 0905: txs
+114|48|0|FF|0|1FF|30 0906: pha
+117|68|0|FF|0|1FE|30 0907: pla
+121|8D|0|FF|0|1FF|30 0908: sta $c009
+@W 123 C009 0
+125|A2|0|FF|0|1FF|30 090B: ldx #$ee
+127|9A|0|EE|0|1FF|30 090D: txs
+129|60|0|EE|0|1EE|30 090E: rts
+135|EA|0|EE|0|1F0|30 0803: nop
+137|EA|0|EE|0|1F0|30 0804: nop
+`
+	r, err := Run(strings.NewReader(tr), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.UnmatchedReturns != 0 || r.StackJumps != 0 {
+		t.Errorf("the RTS should close the process frame: above-window %d, stack jumps %d", r.UnmatchedReturns, r.StackJumps)
+	}
+	if r.StackSwitches != 2 {
+		t.Errorf("stack page switches %d, want 2", r.StackSwitches)
+	}
+	if c := r.ByContext["aux.b04"]; c == nil || c.Insns == 0 {
+		t.Errorf("by_context lacks aux.b04: %+v", r.ByContext)
+	}
+}

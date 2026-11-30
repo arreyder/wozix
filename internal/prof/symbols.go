@@ -211,8 +211,25 @@ func (t *Symtab) list(ctx string) []Sym {
 	return l
 }
 
-// Lookup returns the symbol containing pc in ctx.
+// Lookup returns the symbol containing pc in ctx. Symbols loaded under a
+// context ending in "*" (e.g. "aux.b*": a maux process in whichever
+// RAMWorks bank it got) apply to every context with that prefix that has
+// no symbol of its own there.
 func (t *Symtab) Lookup(ctx string, pc uint16) (Sym, bool) {
+	if s, ok := t.lookup(ctx, pc); ok {
+		return s, true
+	}
+	for c := range t.byCtx {
+		if strings.HasSuffix(c, "*") && strings.HasPrefix(ctx, c[:len(c)-1]) {
+			if s, ok := t.lookup(c, pc); ok {
+				return s, true
+			}
+		}
+	}
+	return Sym{}, false
+}
+
+func (t *Symtab) lookup(ctx string, pc uint16) (Sym, bool) {
 	l := t.list(ctx)
 	i := sort.Search(len(l), func(i int) bool { return l[i].Addr > pc }) - 1
 	if i < 0 {
@@ -235,7 +252,7 @@ func (t *Symtab) Lookup(ctx string, pc uint16) (Sym, bool) {
 // Name returns a display name for (ctx, pc): the symbol, or ctx:$XX00 page.
 func (t *Symtab) Name(ctx string, pc uint16) (string, bool) {
 	if s, ok := t.Lookup(ctx, pc); ok {
-		if ctx == "main" {
+		if ctx == "main" || ctx == "app" {
 			return s.Name, true
 		}
 		return ctx + ":" + s.Name, true

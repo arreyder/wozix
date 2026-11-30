@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -15,10 +16,15 @@ import (
 
 // Symbols and image for profiling an emu case (repo-relative paths).
 type profTarget struct {
-	Syms  string
-	Image string // for coverage; AppleSingle or raw SYS at $2000
-	Start string // default A2_PROFILE_START
-	Stop  string // default A2_PROFILE_STOP
+	Syms   string
+	SymCtx string // memory context for Syms (default "main"; "aux.b*" for maux processes)
+	Base   string // emu case providing disk/env (default: the target's own name)
+	Keys   string // override the case's typed keys
+	Post   int    // override A2_POST_FRAMES
+	Frames int    // override the case's frame count
+	Image  string // for coverage; AppleSingle or raw SYS at $2000
+	Start  string // default A2_PROFILE_START
+	Stop   string // default A2_PROFILE_STOP
 }
 
 var profTargets = map[string]profTarget{
@@ -32,16 +38,26 @@ var profTargets = map[string]profTarget{
 	"bench-cc65": {Syms: "build/bin/cc65/bench.dbg", Image: "build/bin/cc65/bench.as", Start: "mark"},
 	"bench-llvm": {Syms: "build/bin/llvm/bench.sys.elf", Image: "build/bin/llvm/bench.sys", Start: "mark"},
 	"proftest":   {Syms: "build/bin/asm/proftest.dbg", Image: "build/bin/asm/proftest.sys", Start: "mark", Stop: "mark:2"},
+	// a maux process: CHELLO (cc65) from the SDK image, in whatever bank it
+	// gets; the trace includes the maux kernel and every other process
+	"maux-chello": {Base: "maux-sdk", Syms: "build/bin/maux/chello.dbg", SymCtx: "aux.b*",
+		Image: "build/bin/maux/chello.bin@0800", Keys: "chello One two\r", Post: 300, Frames: 1, Stop: "end"},
 }
 
 // Programs without symbols (maux, a2osx, ...) still profile: functions are
 // then named by memory context and page (main:$2D00, lc.main:$E600, ...).
 
 func runProfile(name, start, stop, mem string, coverage bool) int {
+	t := profTargets[name]
+	caseName := name
+	if t.Base != "" {
+		caseName = t.Base
+	}
 	var c *emuCase
 	for i := range emuCases {
-		if emuCases[i].Name == name {
-			c = &emuCases[i]
+		if emuCases[i].Name == caseName {
+			cc := emuCases[i]
+			c = &cc
 		}
 	}
 	if c == nil || c.Monitor {
@@ -58,17 +74,31 @@ func runProfile(name, start, stop, mem string, coverage bool) int {
 		fmt.Println("BLOCKED profile:", emu.ErrNoROMs)
 		return 3
 	}
-	t := profTargets[name]
+	if c != nil && t.Keys != "" {
+		c.Keys = t.Keys
+	}
+	if c != nil && t.Frames > 0 {
+		c.Frames = t.Frames
+	}
+	if c != nil && t.Post > 0 {
+		var env []string
+		for _, e := range c.Env {
+			if !strings.HasPrefix(e, "A2_POST_FRAMES=") {
+				env = append(env, e)
+			}
+		}
+		c.Env = append(env, fmt.Sprintf("A2_POST_FRAMES=%d", t.Post))
+	}
 	if start == "" {
 		start = t.Start
 	}
 	if (start == "" || start == "entry") && t.Image != "" {
-		im, err := prof.LoadImage(p(t.Image), 0x2000)
+		im, err := loadProfImage(t.Image)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "profile:", err)
 			return 1
 		}
-		start = fmt.Sprintf("entry:%04X:%X", im.Base, im.Data[:min(4, len(im.Data))])
+		start = fmt.Sprintf("entry:%04X:%X", im.Base, im.Data[:min(16, len(im.Data))])
 	}
 	if start == "" || start == "entry" {
 		start = "boot"
@@ -85,7 +115,7 @@ func runProfile(name, start, stop, mem string, coverage bool) int {
 	os.Remove(p(traceRel))
 	img := c.Disk
 	if img == "" {
-		img = filepath.Join("build", "disks", name+".po")
+		img = filepath.Join("build", "disks", caseName+".po")
 	}
 	if !filepath.IsAbs(img) {
 		img = p(img)
@@ -103,7 +133,11 @@ func runProfile(name, start, stop, mem string, coverage bool) int {
 	}
 	st := prof.NewSymtab()
 	if t.Syms != "" {
-		if _, err := st.Load("main", p(t.Syms)); err != nil {
+		ctx := t.SymCtx
+		if ctx == "" {
+			ctx = "main"
+		}
+		if _, err := st.Load(ctx, p(t.Syms)); err != nil {
 			fmt.Fprintln(os.Stderr, "profile: symbols:", err)
 			return 1
 		}
@@ -133,7 +167,7 @@ func runProfile(name, start, stop, mem string, coverage bool) int {
 			fmt.Fprintln(os.Stderr, "profile: no image registered for coverage of", name)
 			return 1
 		}
-		if image, err = prof.LoadImage(p(t.Image), 0x2000); err != nil {
+		if image, err = loadProfImage(t.Image); err != nil {
 			fmt.Fprintln(os.Stderr, "profile:", err)
 			return 1
 		}
@@ -167,4 +201,17 @@ func runProfile(name, start, stop, mem string, coverage bool) int {
 	fmt.Printf("outputs: %s/{profile.pb.gz,summary.json,annotated.txt}\n", outRel)
 	fmt.Printf("view: go tool pprof -top %s/profile.pb.gz   (or -http=: for a flame graph)\n", outRel)
 	return 0
+}
+
+// loadProfImage reads "path" (SYS at $2000 / AppleSingle) or "path@HEX".
+func loadProfImage(spec string) (*prof.Image, error) {
+	path, at, ok := strings.Cut(spec, "@")
+	base := uint64(0x2000)
+	if ok {
+		var err error
+		if base, err = strconv.ParseUint(at, 16, 16); err != nil {
+			return nil, fmt.Errorf("image %q: %w", spec, err)
+		}
+	}
+	return prof.LoadImage(p(path), uint16(base))
 }

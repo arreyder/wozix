@@ -113,6 +113,16 @@ func (m *MemState) Apply(e *Event) (bankChanged bool) {
 	return false
 }
 
+// StackKey names the physical stack page ($0100-$01FF): ALTZP selects the
+// aux copy, in the current RAMWorks bank. maux gives each process its own
+// bank and so its own stack.
+func (m *MemState) StackKey() string {
+	if m.AltZP {
+		return m.auxBank()
+	}
+	return "main"
+}
+
 func (m *MemState) auxBank() string { return fmt.Sprintf("aux.b%02X", m.RWBank) }
 
 // Context names the memory an instruction at pc is fetched from.
