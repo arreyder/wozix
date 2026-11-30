@@ -2,7 +2,7 @@
 ; Colour depends on byte parity (even/odd column) and the high (palette)
 ; bit, so each bar stores an even/odd byte pair.
 
-        .setcpu "65C02"
+        .setcpu "65SC02"   ; base CMOS: no Rockwell bit ops, no WAI/STP (NCR/GTE enhancement-kit 65C02s lack them)
         .include "../common/a2.inc"
 
         .zeropage

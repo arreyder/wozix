@@ -225,6 +225,16 @@ var emuCases = []emuCase{
 			}
 			return bad
 		}},
+	// A2osX 0.95 stable image (padded): boots to its shell as ROOT.
+	{Name: "a2osx", Frames: 2400, Post: func(r *emu.Result) []string {
+		var bad []string
+		for _, w := range []string{"A2osX-SH 0.95", "/FULL32/root/$"} {
+			if !strings.Contains(r.ScreenText(), w) {
+				bad = append(bad, fmt.Sprintf("screen lacks %q", w))
+			}
+		}
+		return bad
+	}},
 	{Name: "romdump", Frames: 7200, Profile: "romdump-test", RomPath: "roms/mame;build/romtest", Post: checkRomdump},
 }
 

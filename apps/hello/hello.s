@@ -2,7 +2,7 @@
 ; Prints a banner via the monitor COUT hook, fills the test mailbox, waits
 ; for a key, then quits to ProDOS through the MLI.
 
-        .setcpu "65C02"
+        .setcpu "65SC02"   ; base CMOS: no Rockwell bit ops, no WAI/STP (NCR/GTE enhancement-kit 65C02s lack them)
         .include "../common/a2.inc"
 
         .segment "CODE"

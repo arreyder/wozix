@@ -66,7 +66,7 @@ $(TOOLS)/%: $(shell find cmd internal -name '*.go') go.mod
 asm: $(foreach p,$(ASM_PROGS),$(BIN)/asm/$(p).sys)
 $(BIN)/asm/%.sys: $(ASM_INC) apps/hello/hello.s apps/video/*.s
 	@mkdir -p $(@D)
-	$(CL65) -t none --cpu 65C02 -C apps/common/sys.cfg -o $@ -m $(@:.sys=.map) -Ln $(@:.sys=.lbl) $(ASM_SRC_$*)
+	$(CL65) -t none --cpu 65SC02 -C apps/common/sys.cfg -o $@ -m $(@:.sys=.map) -Ln $(@:.sys=.lbl) $(ASM_SRC_$*)
 
 cc65: $(BIN)/cc65/hello.as $(BIN)/cc65/bench.as $(BIN)/cc65/bench-c.as
 $(BIN)/cc65/hello.as: apps/hello/hello.c
@@ -113,10 +113,10 @@ $(BIN)/host/bench: $(BENCH_DEPS)
 firmware: $(BIN)/firmware/romdump.sys $(BIN)/firmware/romdump-0800.bin ## ROM dumper (ProDOS SYS + monitor-typable $0800 build)
 $(BIN)/firmware/romdump.sys: firmware/romdump/romdump.s apps/common/sys.cfg
 	@mkdir -p $(@D)
-	$(CL65) -t none --cpu 65C02 -C apps/common/sys.cfg -o $@ -m $(@:.sys=.map) $<
+	$(CL65) -t none --cpu 65SC02 -C apps/common/sys.cfg -o $@ -m $(@:.sys=.map) $<
 $(BIN)/firmware/romdump-0800.bin: firmware/romdump/romdump.s firmware/romdump/mon.cfg
 	@mkdir -p $(@D)
-	$(CL65) -t none --cpu 65C02 -C firmware/romdump/mon.cfg -o $@ -m $(@:.bin=.map) $<
+	$(CL65) -t none --cpu 65SC02 -C firmware/romdump/mon.cfg -o $@ -m $(@:.bin=.map) $<
 
 ##@ Graphics (ii-pix)
 .PHONY: iipix-demo
@@ -132,14 +132,14 @@ $(BUILD)/iipix/IMAGE.DHR: $(BUILD)/iipix/gradient.png
 	cp $(@D)/gradient.dhr $@
 $(BIN)/asm/dhrview.sys: apps/video/dhrview.s $(BUILD)/iipix/IMAGE.DHR $(ASM_INC)
 	@mkdir -p $(@D)
-	$(CL65) -t none --cpu 65C02 -C apps/common/sys.cfg --bin-include-dir $(BUILD)/iipix -o $@ -m $(@:.sys=.map) $<
+	$(CL65) -t none --cpu 65SC02 -C apps/common/sys.cfg --bin-include-dir $(BUILD)/iipix -o $@ -m $(@:.sys=.map) $<
 $(DISKS)/dhrview.po: $(BIN)/asm/dhrview.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n DHRVIEW -s 140K sys:$<:DHRVIEW.SYSTEM
 
 ##@ Disk images
 .PHONY: disk disks
 TEST_DISKS := hello-asm hello-cc65 hello-llvm bench-cc65 bench-llvm text80 hgr dhgr romdump
 disk: disks ## Build bootable ProDOS test images (one autostart program each) + DEV image
-disks: $(foreach d,$(TEST_DISKS),$(DISKS)/$(d).po) $(DISKS)/dev.po
+disks: $(foreach d,$(TEST_DISKS),$(DISKS)/$(d).po) $(DISKS)/dev.po $(DISKS)/a2osx.po
 MKDISK := scripts/mkdisk.sh
 $(DISKS)/hello-asm.po: $(BIN)/asm/hello.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n HELLO.ASM -s 140K sys:$<:HELLO.SYSTEM
 $(DISKS)/text80.po: $(BIN)/asm/text80.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n TEXT80 -s 140K sys:$<:TEXT80.SYSTEM
@@ -150,6 +150,10 @@ $(DISKS)/hello-cc65.po: $(BIN)/cc65/hello.as $(TOOLS)/a2disk ; $(MKDISK) -o $@ -
 $(DISKS)/bench-cc65.po: $(BIN)/cc65/bench.as $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n BENCH.CC65 -s 140K as:$<:BENCH.SYSTEM
 $(DISKS)/hello-llvm.po: $(BIN)/llvm/hello.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n HELLO.LLVM -s 140K sys:$<:HELLO.SYSTEM
 $(DISKS)/bench-llvm.po: $(BIN)/llvm/bench.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n BENCH.LLVM -s 140K sys:$<:BENCH.SYSTEM
+# Third-party OS images padded from 65,535 to 65,536 blocks (MAME a2sd rejects 65,535).
+$(DISKS)/a2osx.po: third_party/cache/A2osX-STABLE.32MB.po
+	@mkdir -p $(@D)
+	cp $< $@ && head -c 512 /dev/zero >> $@
 # DEV: 4 MiB volume with every program, BASIC.SYSTEM first so it boots to
 # the Applesoft prompt (run with -NAME).
 $(DISKS)/dev.po: asm cc65 llvm $(TOOLS)/a2disk

@@ -7,7 +7,7 @@
 ; regsave). No runtime calls, so nothing here relies on cc65 internals
 ; beyond zeropage.inc.
 
-        .setcpu "65C02"
+        .setcpu "65SC02"   ; base CMOS: no Rockwell bit ops, no WAI/STP (NCR/GTE enhancement-kit 65C02s lack them)
         .include "zeropage.inc"
 
         .import _bench_src, _bench_dst, _bench_str, _bench_seed

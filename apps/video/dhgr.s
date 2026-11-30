@@ -7,7 +7,7 @@
 ; aux[2g+1], main[2g+1]. While RAMWRT selects aux ($C005), every write
 ; outside zero page/stack goes to aux, so loop state lives in zero page.
 
-        .setcpu "65C02"
+        .setcpu "65SC02"   ; base CMOS: no Rockwell bit ops, no WAI/STP (NCR/GTE enhancement-kit 65C02s lack them)
         .include "../common/a2.inc"
 
 RAMWRTOFF = $C004

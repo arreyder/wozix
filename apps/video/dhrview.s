@@ -8,7 +8,7 @@
 ; but it overwrites main $4000-$407F, which step 1 reads as aux source -- hence
 ; aux first. Assemble with: --bin-include-dir <dir containing IMAGE.DHR>
 
-        .setcpu "65C02"
+        .setcpu "65SC02"   ; base CMOS: no Rockwell bit ops, no WAI/STP (NCR/GTE enhancement-kit 65C02s lack them)
         .include "../common/a2.inc"
 
 RAMWRTOFF = $C004

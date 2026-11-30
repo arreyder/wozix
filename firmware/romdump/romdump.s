@@ -23,7 +23,7 @@
 ;     left with INTCXROM off, the $C800 window released and the language
 ;     card reading ROM, then enters the monitor. Reboot before using DOS.
 
-        .setcpu "65C02"
+        .setcpu "65SC02"   ; base CMOS: no Rockwell bit ops, no WAI/STP (NCR/GTE enhancement-kit 65C02s lack them)
 
 .ifndef SLOT
 SLOT = 2                        ; SSC slot (planned configuration)
