@@ -319,10 +319,13 @@ var emuCases = []emuCase{
 			if !strings.Contains(r.ScreenText(), "bytes from 203.0.113.1") {
 				bad = append(bad, "guest ping got no reply")
 			}
-			for f, w := range map[string]string{"ping.txt": "bytes from 203.0.113.2", "tcp.txt": "connected"} {
-				b, _ := os.ReadFile(filepath.Join(r.OutDir, f))
-				if !strings.Contains(string(b), w) {
-					bad = append(bad, fmt.Sprintf("%s lacks %q", f, w))
+			// http.txt: the container's GET / and A2osX httpd's reply (needs
+			// the TxLength-order patch to uthernet.drv, os/a2osx/README.md)
+			for _, fw := range [][2]string{{"ping.txt", "bytes from 203.0.113.2"}, {"tcp.txt", "connected"},
+				{"http.txt", "HTTP/1.1 200 OK"}, {"http.txt", "<title>A2osX HTTPD Demo</title>"}} {
+				b, _ := os.ReadFile(filepath.Join(r.OutDir, fw[0]))
+				if !strings.Contains(string(b), fw[1]) {
+					bad = append(bad, fmt.Sprintf("%s lacks %q", fw[0], fw[1]))
 				}
 			}
 			return bad

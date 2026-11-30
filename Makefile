@@ -65,8 +65,12 @@ doctor: tools ## Check every prerequisite; JSON report in build/reports/doctor.j
 .PHONY: build tools asm cc65 llvm host sims
 build: asm cc65 llvm host sims firmware tools ## Build all programs (Apple II + simulator + host oracle)
 
-tools: $(TOOLS)/a2reloc $(TOOLS)/a2rom $(TOOLS)/a2disk $(TOOLS)/a2test $(TOOLS)/a2romdump $(TOOLS)/a2mon $(TOOLS)/a2screen $(TOOLS)/a2prof
+tools: $(TOOLS)/a2reloc $(TOOLS)/a2rom $(TOOLS)/a2disk $(TOOLS)/a2test $(TOOLS)/a2romdump $(TOOLS)/a2mon $(TOOLS)/a2screen $(TOOLS)/a2prof $(TOOLS)/a2pcap
 
+# a2pcap runs inside the container (emu-run -U): static, whatever its glibc
+$(TOOLS)/a2pcap: cmd/a2pcap/main.go
+	@mkdir -p $(TOOLS)
+	CGO_ENABLED=0 $(GO) build -o $@ ./cmd/a2pcap
 $(TOOLS)/%: $(shell find cmd internal -name '*.go') go.mod
 	@mkdir -p $(TOOLS)
 	$(GO) build -o $@ ./cmd/$*
@@ -251,7 +255,7 @@ emulator: disks ## Boot the DEV image in MAME headless; screenshot in build/emu/
 	scripts/emu-run.sh -i $(DISKS)/dev.po -o $(BUILD)/emu/dev -f 240
 	@sed '/^ *$$/d' $(BUILD)/emu/dev/screen.txt
 
-emulator-test: disks $(TOOLS)/a2test $(TOOLS)/a2romdump ## Boot every test image in MAME, check mailbox/screen (needs ROMs)
+emulator-test: disks $(TOOLS)/a2test $(TOOLS)/a2romdump $(TOOLS)/a2mon $(TOOLS)/a2pcap ## Boot every test image in MAME, check mailbox/screen (needs ROMs)
 	$(TOOLS)/a2test emu -report $(REPORTS)/emulator.json
 
 bench-report: test-sim emulator-test ## Combined size/cycles/stack report -> build/reports/bench.md

@@ -10,8 +10,10 @@
 # 203.0.113.2): the container starts as root only to create its own TAP
 # (CAP_NET_ADMIN in its own network namespace, nothing on the host), then
 # runs MAME as the calling user. While MAME runs the container probes the
-# guest: OUTDIR/ping.txt (ICMP), OUTDIR/tcp.txt (TCP connect to port 80,
-# retried until it succeeds), OUTDIR/tap.txt (TAP counters). Run throttled
+# guest (scripts/net-probe.sh): OUTDIR/ping.txt (ICMP), OUTDIR/tcp.txt
+# (TCP connect to port 80, retried until it succeeds), OUTDIR/http.txt (a
+# GET / over that connection and the reply), OUTDIR/tap.pcap (every frame, via build/tools/a2pcap), OUTDIR/tap.txt (TAP
+# counters). Run throttled
 # (-T): unthrottled, the guest's minutes pass in seconds of real time and
 # the probes never get a chance.
 #
@@ -125,13 +127,11 @@ ip tuntap add dev $tap mode tap user $uid group $gid
 ip addr add 203.0.113.1/24 dev $tap
 ip link set $tap up
 ip neigh replace 203.0.113.2 lladdr 00:0e:3a:12:34:56 dev $tap nud permanent
-( stdbuf -oL ping -c 3 -w ${secs} 203.0.113.2 >> /work/$(rel "$out")/ping.txt 2>&1 ) &
-( while sleep 2; do ip -s link show $tap; done >> /work/$(rel "$out")/tap.txt 2>&1 ) &
-( for i in \$(seq 1 ${secs}); do timeout 10 bash -c 'exec 3<>/dev/tcp/203.0.113.2/80' && { echo tcp 203.0.113.2:80 connected; break; }; sleep 1; done >> /work/$(rel "$out")/tcp.txt 2>/dev/null ) &
+bash /work/scripts/net-probe.sh /work/$(rel "$out") $tap ${secs}
 exec setpriv --reuid $uid --regid $gid --clear-groups env HOME=/tmp $quoted"
   mamecmd=(sh -c "$wrapper")
   printf '%s\n' "$wrapper" >"$out/wrapper.sh"   # what ran, for debugging
-  : >"$out/ping.txt"; : >"$out/tap.txt"; : >"$out/tcp.txt"   # created as the user, appended by root
+  : >"$out/ping.txt"; : >"$out/tap.txt"; : >"$out/tcp.txt"; : >"$out/http.txt"   # created as the user, appended by root
 fi
 timeout $((secs + 30)) docker run --rm "${name_args[@]}" --network "$network" "${userargs[@]}" "${netargs[@]}" -e HOME=/tmp \
   -e A2_OUT="/work/$(rel "$out")" -e A2_FRAMES="$frames" -e A2_KEYS="$keys" \
