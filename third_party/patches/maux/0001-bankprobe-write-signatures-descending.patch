@@ -1,0 +1,53 @@
+From b2e7f18b968bbe72306b3bd430d14c9316ba8221 Mon Sep 17 00:00:00 2001
+From: wozix-maintainer <maintainer@wozix.invalid>
+Date: Sun, 29 Nov 2026 20:29:37 -0600
+Subject: [PATCH] bankprobe: write signatures descending so no alias of bank 0
+ is free-listed
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/kernel/bankprobe.s | 20 +++++++++++++-------
+ 1 file changed, 13 insertions(+), 7 deletions(-)
+
+diff --git a/src/kernel/bankprobe.s b/src/kernel/bankprobe.s
+index da5cbd4..47aac5d 100644
+--- a/src/kernel/bankprobe.s
++++ b/src/kernel/bankprobe.s
+@@ -99,8 +99,15 @@ BankProbe   ldy   #RDAUX_LEN-1
+ 
+             ;-- PHASE 1: write every signature, ascending N, no
+             ;reads. --
+-            ldx   #0              ;X = bank number under test,
+-                                  ;0..127
++            ldx   #PROBEMAX-1     ;X = bank number, DESCENDING
++                                  ;127..0: each physical bank
++                                  ;ends up holding its LOWEST
++                                  ;alias number, so physical
++                                  ;bank 0 keeps signature 0 and
++                                  ;no alias of it can reach the
++                                  ;free list (ascending order
++                                  ;free-listed $7F on a 1-bank
++                                  ;card: apple2-lab, MAME ext80)
+ :write      txa
+             sta   BANKSEL         ;select bank X -- I/O write,
+                                   ;safe from anywhere; per learn
+@@ -112,12 +119,11 @@ BankProbe   ldy   #RDAUX_LEN-1
+             sta   PROBEADDR       ;write the bank number as its
+                                   ;own signature
+             sta   RAMWRTMAIN
+-            inx
+-            cpx   #PROBEMAX
+-            bne   :write          ;phase 1 complete: every live
++            dex
++            bpl   :write          ;phase 1 complete: every live
+                                   ;bank's PROBEADDR now holds
+-                                  ;its highest alias member's
+-                                  ;number (see header)
++                                  ;its LOWEST alias member's
++                                  ;number
+ 
+             ;-- PHASE 2: read every signature back, ascending N,
+             ;no writes.
+-- 
+2.53.0
+

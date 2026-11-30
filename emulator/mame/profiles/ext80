@@ -1,0 +1,15 @@
+# Variant of profiles/target with the 64K Extended 80-Column Card (one aux bank,
+# bank register ignored): every RAMWorks bank number aliases physical bank 0.
+# Used to test bank-probe alias handling. Otherwise identical to target.
+# See docs/architecture/emulator-fidelity.md for every known difference.
+#
+#   aux  rw3           RAMWorks III          (target: RAMWorks IIII, 4 MiB)
+#   sl2  ssc           Super Serial Card     (DISABLED until 341-0065-a is dumped)
+#   sl4  mockingboard  Mockingboard          (target: A2FPGA Mockingboard firmware)
+#   sl6  ""            Disk II               (DISABLED until P5/P6 PROMs are dumped)
+#   sl7  a2sd          AppleIISd SmartPort   (target: A2retroNET in an A2Pico)
+-aux ext80
+-sl2 ""
+-sl4 mockingboard
+-sl6 ""
+-sl7 a2sd

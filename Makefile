@@ -58,7 +58,7 @@ doctor: tools ## Check every prerequisite; JSON report in build/reports/doctor.j
 .PHONY: build tools asm cc65 llvm host sims
 build: asm cc65 llvm host sims firmware tools ## Build all programs (Apple II + simulator + host oracle)
 
-tools: $(TOOLS)/a2rom $(TOOLS)/a2disk $(TOOLS)/a2test $(TOOLS)/a2romdump $(TOOLS)/a2mon
+tools: $(TOOLS)/a2rom $(TOOLS)/a2disk $(TOOLS)/a2test $(TOOLS)/a2romdump $(TOOLS)/a2mon $(TOOLS)/a2screen
 
 $(TOOLS)/%: $(shell find cmd internal -name '*.go') go.mod
 	@mkdir -p $(TOOLS)

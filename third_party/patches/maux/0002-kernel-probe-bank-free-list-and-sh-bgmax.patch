@@ -1,0 +1,485 @@
+From 6fb0734dc91bd38bce3d6e41b8be7c42b94e2780 Mon Sep 17 00:00:00 2001
+From: wozix-maintainer <maintainer@wozix.invalid>
+Date: Sun, 29 Nov 2026 20:33:41 -0600
+Subject: [PATCH] kernel: size the process-bank free list from a boot-time
+ probe; sh BGMAX 40
+
+PRC_BANKPROBE (process.s) probes bank numbers 0..127 through BankCopy,
+non-destructively (save, descending signatures, verify, restore), lists
+up to 46 distinct banks (PCB_COUNT-2) excluding 0 and 1, in the old
+allocation order. sh's job table (BGMAX) was sized to the old 14-bank
+ceiling. MAME 0.285 rw3: 35 concurrent processes (stock: ~12).
+Not validated against maux's verilogapple test tier.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ docs/ARCHITECTURE.md      |  31 ++++-----
+ docs/KLEDGER-TABLE.md     |  31 +++++----
+ docs/SUPPORT.md           |   2 +-
+ scripts/check_doctruth.py |  67 +++++++++----------
+ scripts/check_kbss.py     |   5 ++
+ src/bin/sh.s              |   4 +-
+ src/kernel/process.s      | 136 +++++++++++++++++++++++++++++++++++---
+ 7 files changed, 200 insertions(+), 76 deletions(-)
+
+diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+index 00c58f7..5f51b42 100644
+--- a/docs/ARCHITECTURE.md
++++ b/docs/ARCHITECTURE.md
+@@ -67,7 +67,7 @@ become (what reset can trust, who it kills, when it panics instead).
+ |---|---|
+ | main 64K | kernel: code, main ZP/stack, LC RAM, disk buffers, and the main video apertures. Text page 1 plus both hires pages are display-reserved for the console/graphics roadmap (`docs/CONSOLE.md`, `docs/MEMMAP.md`) |
+ | aux bank 0 | kernel annex + console/video companions: 80-col text aux half, DHR pages, PCB array, pipe rings, per-process kernel structures. Video scanner reads ONLY bank 0 (`learning:01KW1GTYHGXMBZNR6DMQB2F712`) |
+-| aux banks != 0 | one process each, allocated from a FIXED free list, banks 2-15 (`PRC_INIT`, `src/kernel/process.s`; the shell is bank 1). The shipped kernel does not probe: it needs a RamWorks of at least 1 MB (banks 0-15 present) and runs at most 15 processes. A probed free list is the unshipped design (see Bank management). No physical display holes -- $0400-$07FF / $2000-$5FFF are ordinary RAM in banks 1+, but Apple-software display pokes there are not visible; hosted graphics goes through the tty/graphics APIs or an explicit display-owner mode |
++| aux banks != 0 | one process each, taken from a probed free list built at boot by `PRC_BANKPROBE` (`PRC_INIT`, `src/kernel/process.s`; the shell is bank 1). Bank numbers 0-127 are probed; every distinct physical bank except 0 (annex) and 1 (shell) is listed, up to 46 (`PCB_COUNT`-2), so maux runs at most 47 processes. Aliased numbers are deduplicated to their lowest member, so no alias of bank 0 is ever handed out. No physical display holes -- $0400-$07FF / $2000-$5FFF are ordinary RAM in banks 1+, but Apple-software display pokes there are not visible; hosted graphics goes through the tty/graphics APIs or an explicit display-owner mode |
+ 
+ Optional build-time: `CONFIG_INIT_IN_BANK0` coresides init in bank 0's
+ non-hard-video free regions ($0800-$1FFF, $6000-$BFFF) -- worth it on 256K
+@@ -237,19 +237,20 @@ the soft page-2 reserve.
+ 
+ ## Bank management
+ 
+-- **Shipped today: a FIXED bank list.** `PRC_INIT` fills `PRC_FREE_LIST`
+-  with banks 15 down to 2 (14 entries); the shell is bank 1 and bank 0 is
+-  the annex. maux touches banks 0-15 and no others, so it needs a
+-  RamWorks of at least 1 MB with all of banks 0-15 present, and runs at
+-  most 15 processes (bank 1 plus the 14 on the list) although
+-  `PCB_COUNT` is 48. A 512K card fails silently: nothing at boot detects
+-  the missing banks (`learning:01M5BZT24FCGW28BWFR02TAJ12`).
+-- **Designed, NOT shipped: a probed list.** Bank numbers are sparse and
+-  card-dependent on period cards, so the intended design is to probe at
+-  boot (FindBanks pattern, `src/kernel/bankprobe.s`, linked only by
+-  `src/test/probetest.s`), build a free list of physical bank numbers
+-  and map pid->bank via table, never assuming contiguity
+-  (`learning:01KYYJ98T5R0M9K1AW2550M132`). Nothing in the boot calls it.
++- **Shipped (apple2-lab local change): a probed free list.**
++  `PRC_INIT` calls `PRC_BANKPROBE`, which probes bank numbers 0-127 at
++  `PBP_ADDR` through BankCopy: it saves bank 0's cell (only the annex
++  holds live data at boot), writes each number's signature in
++  DESCENDING order, reads them back ascending, and restores bank 0.
++  Descending order leaves each physical bank holding its LOWEST alias
++  number, so aliases (and in particular aliases of the annex, bank 0)
++  never reach the list. Banks 0 and 1 are never free; at most 46
++  (`PCB_COUNT`-2) are listed, so maux runs at most 47 processes. The
++  list is reversed so the first allocation is still bank 2. A card
++  with fewer than three distinct banks yields an empty list.
++- The standalone `src/kernel/bankprobe.s` (linked only by
++  `src/test/probetest.s`) remains the test-image probe; it is not the
++  kernel's.
+ - $C073: write-only; NOT cleared by reset on real hardware; zeroed only at
+   power-up. **Coding discipline (operator ruling): the selection is UNKNOWN
+   at every entry** -- boot, reset, any return from firmware -- and is always
+@@ -490,7 +491,7 @@ Programmer's Guide, which carry the full SmartPort command set.
+ Operator ruling: v1 honors the Bill Joy ethos -- the kernel and core utils
+ are a summer project, and every feature must defend its place in one.
+ 
+-**V1 kernel:** boot + fixed-list bank allocator (banks 2-15; the probe is unshipped) - $FFxx page + JSR $FF00 syscalls
++**V1 kernel:** boot + probed bank allocator (`PRC_BANKPROBE`, up to 46 free banks) - $FFxx page + JSR $FF00 syscalls
+ - spawn/exit/wait - file calls delegated to resident ProDOS MLI (locked,
+ serialized; MLI numbers + verbatim parmlists) - pipes (256-byte rings in
+ the bank-0 annex -- small, and Unix without pipes isn't Unix) - fd-backed tty
+diff --git a/docs/KLEDGER-TABLE.md b/docs/KLEDGER-TABLE.md
+index 4951ee6..a7e1dc9 100644
+--- a/docs/KLEDGER-TABLE.md
++++ b/docs/KLEDGER-TABLE.md
+@@ -3,36 +3,36 @@
+ GENERATED by `make kledger` (scripts/kledger.py).  Do not edit: `make check-kledger` regenerates it and fails on any difference.
+ A kernel change regenerates it with one command and the diff rides in the commit.
+ 
+-Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 31642 listing rows.  Every emitted byte is attributed; the sums below equal the files on disk (scripts/kledger.py header: the exhaustiveness contract).
++Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 31756 listing rows.  Every emitted byte is attributed; the sums below equal the files on disk (scripts/kledger.py header: the exhaustiveness contract).
+ 
+ ## Sections
+ 
+ | section | bytes | on disk |
+ |---|---:|---|
+-| flat | 31215 | MAUXPLAY.SYSTEM |
++| flat | 31431 | MAUXPLAY.SYSTEM |
+ | kseg | 3049 | MAUXPLAY_KSEG (3072 B, 256-padded) |
+ | lseg | 2045 | MAUXPLAY_LSEG (2048 B, 256-padded) |
+-| total | 36309 | |
++| total | 36525 | |
+ 
+-## Section flat: 31215 B
++## Section flat: 31431 B
+ 
+ ### by kind
+ 
+ | kind | bytes | share |
+ |---|---:|---:|
+-| code | 28640 | 91.8% |
++| code | 28823 | 91.7% |
+ | data | 980 | 3.1% |
+-| storage | 1402 | 4.5% |
++| storage | 1435 | 4.6% |
+ | pad | 193 | 0.6% |
+ 
+ ### by family (docs/ARCH-REVIEW-MEMORY.md sec 1.3)
+ 
+ | family | members | bytes | share |
+ |---|---|---:|---:|
+-| console | tty*.s, ultraterm*.s | 10401 | 33.3% |
+-| files | procfile*, procfd*, procmli*, vroot, procdev | 9210 | 29.5% |
+-| process | process*, procspawn*, spawn*, sched*, lazyfree, procfork | 6837 | 21.9% |
+-| entry | entry*, bankcopy, timer, ser, procsig*, procbye | 2683 | 8.6% |
++| console | tty*.s, ultraterm*.s | 10401 | 33.1% |
++| files | procfile*, procfd*, procmli*, vroot, procdev | 9210 | 29.3% |
++| process | process*, procspawn*, spawn*, sched*, lazyfree, procfork | 7053 | 22.4% |
++| entry | entry*, bankcopy, timer, ser, procsig*, procbye | 2683 | 8.5% |
+ | harness | src/test/* | 1689 | 5.4% |
+ | small | ffpage, kdisp, mouse | 395 | 1.3% |
+ 
+@@ -54,12 +54,12 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 31642 listing rows.  Ev
+ | src/kernel/process2.s | 1120 | 1113 | 0 | 7 | 0 |
+ | src/kernel/procfd.s | 1117 | 1117 | 0 | 0 | 0 |
+ | src/kernel/tty6.s | 1025 | 1009 | 8 | 8 | 0 |
++| src/kernel/process.s | 972 | 508 | 71 | 393 | 0 |
+ | src/kernel/tty3.s | 934 | 929 | 0 | 5 | 0 |
+ | src/kernel/sched.s | 878 | 747 | 0 | 131 | 0 |
+ | src/kernel/procmli.s | 847 | 776 | 67 | 4 | 0 |
+ | src/kernel/ultraterm2.s | 813 | 753 | 60 | 0 | 0 |
+ | src/kernel/tty5.s | 777 | 769 | 0 | 8 | 0 |
+-| src/kernel/process.s | 756 | 325 | 71 | 360 | 0 |
+ | src/kernel/procfile2.s | 675 | 675 | 0 | 0 | 0 |
+ | src/kernel/procspawn3.s | 657 | 657 | 0 | 0 | 0 |
+ | src/kernel/procfile.s | 613 | 613 | 0 | 0 | 0 |
+@@ -225,7 +225,7 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 31642 listing rows.  Ev
+ | 30 | src/kernel/bankcopy.s | BC_ZFILL | code |
+ | 14 | src/kernel/bankcopy.s | BC_RESTORE | code |
+ | 1 | src/kernel/process.s | PRC_FREE_CNT | storage |
+-| 16 | src/kernel/process.s | PRC_FREE_LIST | storage |
++| 46 | src/kernel/process.s | PRC_FREE_LIST | storage |
+ | 16 | src/kernel/process.s | OFT_TYPE | storage |
+ | 16 | src/kernel/process.s | OFT_PIPE | storage |
+ | 16 | src/kernel/process.s | OFT_REFCNT | storage |
+@@ -296,10 +296,15 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 31642 listing rows.  Ev
+ | 5 | src/kernel/process.s | PML_GMARK_PRM | data |
+ | 5 | src/kernel/process.s | PML_SEOF_PARM | data |
+ | 18 | src/kernel/process.s | PML_GFI_PARMS | data |
+-| 185 | src/kernel/process.s | PRC_INIT | code |
++| 168 | src/kernel/process.s | PRC_INIT | code |
+ | 90 | src/kernel/process.s | PRC_BRK | code |
+ | 22 | src/kernel/process.s | PBRK_GET | code |
+ | 28 | src/kernel/process.s | PBRK_SET | code |
++| 1 | src/kernel/process.s | PBP_N | storage |
++| 1 | src/kernel/process.s | PBP_BYTE | storage |
++| 1 | src/kernel/process.s | PBP_SAV0 | storage |
++| 124 | src/kernel/process.s | PRC_BANKPROBE | code |
++| 76 | src/kernel/process.s | PBP_XFER | code |
+ | 186 | src/kernel/process2.s | PRC_SPAWN | code |
+ | 66 | src/kernel/process2.s | PRC_EXIT | code |
+ | 39 | src/kernel/process2.s | PRC_ZOMB | code |
+diff --git a/docs/SUPPORT.md b/docs/SUPPORT.md
+index 78a8ba5..9d0b888 100644
+--- a/docs/SUPPORT.md
++++ b/docs/SUPPORT.md
+@@ -15,7 +15,7 @@ resembles that configuration.
+ | Enhanced Apple IIe with the original (pre-update) Videx UltraTerm | emulator-qualified; not verified on physical hardware | maux programs the card's CRTC from the 80x24 high-quality format entry in the card's own firmware, so the original card's interlaced 16-line rows and tall character set are set up the way the card's own firmware sets them up. `make check-mame` boots maux on MAME's model of this card and requires the CRTC registers R0-R11 to equal that firmware entry, a 384-line screen and the roughly 30 Hz interlaced frame rate it implies (MAME 0.286). Not tested: a real monitor holding that interlaced frame, and one open interrupt defect (`docs/CONSOLE.md` section 13): a card without Videx's 1985 field update has no `$C3FA` interrupt stub, so an interrupt taken while the card's ROM is mapped runs whatever bytes are there. maux keeps that window short, but the configuration is not claimed for real hardware until it has been measured. |
+ | Enhanced Apple IIe with UltraTerm v3 and dense RamWorks | not release-verified on physical hardware | The emulator configuration models this machine, but the current release evidence contains no end-to-end physical run. |
+ | Stock 40-column or built-in 80-column display on physical hardware | not release-verified | Emulator gates cover these terminal backends. Physical long-session evidence is still required. |
+-| Sparse, aliased or under-1 MB RamWorks/MultiRam-compatible population | **not supported** | The release kernel does not probe banks. `PRC_INIT` (`src/kernel/process.s`) uses a FIXED free list, banks 2-15, with the shell in bank 1: maux needs a RamWorks of at least 1 MB with all of banks 0-15 present, and runs at most 15 processes. A 512K card fails silently (no boot-time detection). A sparse map (period cards skip bank numbers) is not handled: a probed allocator exists as `src/kernel/bankprobe.s` but only `src/test/probetest.s` links it (`learning:01M5BZT24FCGW28BWFR02TAJ12`). |
++| Sparse, aliased or under-1 MB RamWorks/MultiRam-compatible population | probed (apple2-lab local change), emulator-qualified only | `PRC_INIT` builds a probed free list (`PRC_BANKPROBE`, `src/kernel/process.s`): bank numbers 0-127, aliases deduplicated to their lowest member, banks 0 and 1 reserved, at most 46 listed, so maux runs at most 47 processes. Measured on MAME 0.285 `rw3` (128 banks): 35 concurrent processes started from sh. Not yet run on a physical card, and not checked against the verilogapple test tier. |
+ | Release medium: one 32 MB / 65,535-block SmartPort volume (`full.po`) | supported on the emulated rig only | The release payload (docs/FULLDISK.md, SITE.md D2) is a BLOCK-DEVICE image at ProDOS's largest size, not a floppy image, and `make release` refuses one whose size or ProDOS volume-header block count disagrees with the builder. `check-release-image` covers determinism; `check-full` boots it (verilogapple fast backend) and reaches the shell prompt in the same 4,050,000 cycles as the 8,192-block play image (3,525,000 before the KFIX11 merge, 69265bdd, made every boot clear the annex; measured 2026-10-20), so the 16-block bitmap costs the boot nothing measurable. **MAME 0.286's emulated AppleIISd refuses the 65,535-block FILE as built** (`SD Card image size 65535 blocks of 512 bytes is not supported by SD or SDHC` / `Device Hard disk load failed: Invalid image`), but boots the same bytes padded with one zero block to 65,536 blocks (33,554,432 B -- the size the GEM CD's 32 MB volumes are shipped at, with a 65,535 in the ProDOS header) and passes `check-mame`'s `bye` phase on it, both round trips; **`make release` therefore ships the padded file** (docs/RELEASE.md), and `check-release-image` boots it in MAME and requires MAME to refuse the unpadded one [fact, MAME 0.286, a2sd, 2026-10-19; `check_mame.py --bye-only --play`]. **Which physical controllers accept a volume this size: untested, and nothing here is evidence for any of them.** What the sources say, with their grades: the AppleIISd's own README says its storage is "up to 128MB storage space (4x 65535 blocks)" [fact about the card's stated design, from its README on GitHub, 2026-10-19; never run with this disk]; the CFFA3000 is described, by a CiderPress source comment and forum posts, as exposing fixed 32 MB volumes [reported; its manual was not read]. A card whose driver executes a bare CLI mid-call (the AppleIISd firmware does) is a hazard class of its own: `learning:01M096X5CNKFNNJW8XND8BA89R`. No physical run is in the release evidence. |
+ | Release medium: a single 800K UniDisk 3.5 floppy | **not supported** | Stated here because the 800K era is over and the omission would otherwise read as an oversight. The system's own layout is period-authentic for two daisy-chained 800K drives and the boot path is the ordinary SmartPort block-zero contract, so a floppy-sized volume is not architecturally excluded -- but the current payload does not fit one, nothing builds or gates a split across two, and `make release` rejects an 800K image outright. Anyone wanting real floppies needs a smaller staged tree first; that is unbuilt work, not a documented configuration. |
+ 
+diff --git a/scripts/check_doctruth.py b/scripts/check_doctruth.py
+index 6ac1b01..f27b1e3 100644
+--- a/scripts/check_doctruth.py
++++ b/scripts/check_doctruth.py
+@@ -10,8 +10,9 @@ WHY. Four claims were found contradicting the code on 2026-10-26 (DOC-TRUTH):
+      2026-11-02: the doc that carried the original stale claim is not
+      published, and a gate must read what a reader can read.
+   3. docs/ARCHITECTURE.md and docs/SUPPORT.md described a PROBED aux-bank
+-     free list; the release kernel fills a FIXED list (PRC_INIT), so maux
+-     needs >= 1 MB of aux RAM and runs at most 15 processes.
++     free list while the v1.0 kernel filled a FIXED one. (apple2-lab local
++     change: the kernel now probes -- PRC_BANKPROBE -- and this check holds
++     the prose to the probe's cap instead.)
+   4. src/kernel/timer.s called the Mockingboard tier "presence-only, no
+      timer programmed"; TMR_INT_MB programs the 6522 T1.
+ 
+@@ -81,42 +82,37 @@ def code_lines(text):
+     return [l for l in text.splitlines() if not l.startswith('*')]
+ 
+ 
+-# ---- 3: the fixed bank list -------------------------------------------
++# ---- 3: the bank free list (probed since the apple2-lab change) -------
+ def bank_facts(proc):
+-    m = re.search(
+-        r'^PRC_INIT\b.*?lda\s+#(\d+)\s*\n\s*sta\s+PRC_FREE_CNT.*?'
+-        r'lda\s+#(\d+)\s*\n:freelp.*?cpx\s+#(\d+)', proc, re.S | re.M)
+-    if not m:
++    """PRC_INIT must call PRC_BANKPROBE; the cap is PBP_FLCAP."""
++    init = re.search(r'^PRC_INIT\b(.*?)^\*-{20,}', proc, re.S | re.M)
++    cap = re.search(r'^PBP_FLCAP\s+equ\s+(\d+)', proc, re.M)
++    if not init or not cap or not re.search(
++            r'^\s+jsr\s+PRC_BANKPROBE\b', init.group(1), re.M):
+         return None
+-    cnt, top, cpx = int(m.group(1)), int(m.group(2)), int(m.group(3))
+-    return dict(cnt=cnt, top=top, cpx=cpx, low=top - cnt + 1,
+-                procs=cnt + 1, mb=(top + 1) * 64 // 1024)
++    n = int(cap.group(1))
++    return dict(cap=n, procs=n + 1)
+ 
+ 
+ def check_banks(t):
+     p = []
+     f = bank_facts(t['proc'])
+     if f is None:
+-        return ['process.s: PRC_INIT free-list shape not recognised '
+-                '(update check_doctruth.bank_facts)']
+-    if f['cpx'] != f['cnt']:
+-        p.append('process.s: PRC_FREE_CNT %d != loop bound %d'
+-                 % (f['cnt'], f['cpx']))
+-    want = ['banks %d-%d' % (f['low'], f['top']),
+-            'at most %d processes' % f['procs'],
+-            '%d MB' % f['mb']]
++        return ['process.s: PRC_INIT no longer calls PRC_BANKPROBE or '
++                'PBP_FLCAP is gone (update check_doctruth.bank_facts)']
++    want = ['probed free list', 'at most %d processes' % f['procs'],
++            'at most %d' % f['cap']]
+     for doc in ('arch', 'supp'):
+         for w in want:
+             if w not in t[doc]:
+-                p.append('%s: missing "%s" (PRC_INIT fills banks %d-%d)'
+-                         % (FILES[doc], w, f['low'], f['top']))
+-    if 'allocated from a probed free-list' in t['arch']:
+-        p.append('ARCHITECTURE.md: still says banks are "allocated from '
+-                 'a probed free-list"')
++                p.append('%s: missing "%s" (PBP_FLCAP is %d)'
++                         % (FILES[doc], w, f['cap']))
++    if 'allocated from a FIXED free list' in t['arch']:
++        p.append('ARCHITECTURE.md: still describes the FIXED free list')
+     if t['src_nontest']:
+-        p.append('BankProbe is now CALLED outside src/test (%s): the '
+-                 '"probe is unshipped" prose in ARCHITECTURE/SUPPORT is '
+-                 'stale' % ', '.join(t['src_nontest']))
++        p.append('BankProbe (the test-image probe) is CALLED outside '
++                 'src/test (%s): the kernel uses PRC_BANKPROBE'
++                 % ', '.join(t['src_nontest']))
+     return p
+ 
+ 
+@@ -219,19 +215,20 @@ def selftest(t):
+         u[key] = t[key].replace(old, new, 1)
+         return u
+     cases = []
+-    cases.append(('bank list grows to 15 entries (docs say 14)',
+-                  mut('proc', 'lda   #14\n            sta   PRC_FREE_CNT',
+-                      'lda   #15\n            sta   PRC_FREE_CNT')))
+-    cases.append(('bank list top moves to 7 (docs say 2-15)',
+-                  mut('proc', 'lda   #15\n:freelp', 'lda   #7\n:freelp')))
+-    cases.append(('arch reverts to probed free-list prose',
+-                  mut('arch', 'allocated from a FIXED free list',
+-                      'allocated from a probed free-list')))
++    cases.append(('free-list cap changes (docs say 46)',
++                  mut('proc', 'PBP_FLCAP   equ   46',
++                      'PBP_FLCAP   equ   40')))
++    cases.append(('PRC_INIT stops calling the probe',
++                  mut('proc', '            jsr   PRC_BANKPROBE\n',
++                      '            nop\n')))
++    cases.append(('arch reverts to the fixed free-list prose',
++                  mut('arch', 'taken from a probed free list',
++                      'allocated from a FIXED free list')))
+     u = dict(t)
+     u['src_nontest'] = ['src/kernel/boot.s']
+     cases.append(('BankProbe called from the boot', u))
+     cases.append(('support loses its process cap',
+-                  mut('supp', 'at most 15 processes', 'many processes')))
++                  mut('supp', 'at most 47 processes', 'many processes')))
+     cases.append(('set gains -u in the usage string',
+                   mut('shblt', 'set -x|+x|-e|+e"',
+                       'set -x|+x|-e|+e|-u|+u"')))
+diff --git a/scripts/check_kbss.py b/scripts/check_kbss.py
+index 5d22cbf..ab10e95 100644
+--- a/scripts/check_kbss.py
++++ b/scripts/check_kbss.py
+@@ -157,6 +157,11 @@ BANKCOPY_SITES = {
+     ('procfile3.s', 'PRC_VCSCAN'),
+     ('procspawn.s', 'PRC_ZERO_PG'),
+     ('tty8.s', 'VCS_N8RCP'),
++    # apple2-lab local: PRC_BANKPROBE's one-byte transfer. Kinds come
++    # from ldx/ldy literals (MAIN on one side on both paths), so it is
++    # main<->bank and never touches K_BOUNCEBUF; it runs once, from
++    # PRC_INIT at boot, before any process exists.
++    ('process.s', 'PBP_XFER'),
+ }
+ 
+ 
+diff --git a/src/bin/sh.s b/src/bin/sh.s
+index 8a09570..a381bbf 100644
+--- a/src/bin/sh.s
++++ b/src/bin/sh.s
+@@ -227,7 +227,9 @@ VARVALLEN   equ   31         ;max value length (excl. NUL)
+ *--
+ *-- Costs nothing: the table lives in the `dum LIBA_BSSEND`
+ *-- arena below, so this moves an address, not a byte of sh.bin.
+-BGMAX       equ   14
++BGMAX       equ   40         ;apple2-lab: was 14, the old
++                                 ;fixed bank ceiling; banks now
++                                 ;come from a boot-time probe
+ *-- JOB_PID's size, zeroed with the rest of the table at entry
+ *-- (RULINGS-1: a respawn that lands in a dead shell's slot
+ *-- adopts its children, and a stale pid here made JOB_REAP
+diff --git a/src/kernel/process.s b/src/kernel/process.s
+index 59db892..9124a87 100644
+--- a/src/kernel/process.s
++++ b/src/kernel/process.s
+@@ -119,8 +119,13 @@ MLI_SFI_LEN   equ 11  ;bytes from MLI_GFI_ACC..MLI_SFI_MTIME+1,
+ *---------------------------------------------------------------
+ * Kernel-owned process state.
+ *---------------------------------------------------------------
++*-- PRC_BANKPROBE equates, hoisted above first use (EQU
++*-- forward references miscompile; HACKING.md).
++PBP_ADDR    equ   $9000     ;probe cell, clear of video holes
++PBP_MAX     equ   128       ;bank numbers probed
++PBP_FLCAP   equ   46        ;PCB_COUNT-2
+ PRC_FREE_CNT ds 1
+-PRC_FREE_LIST  ds 16
++PRC_FREE_LIST  ds PBP_FLCAP
+ 
+ OFT_TYPE     ds OFT_COUNT
+ OFT_PIPE     ds OFT_COUNT
+@@ -414,16 +419,11 @@ PRC_INIT
+             dex
+             bpl   :basepglp
+ 
+-            lda   #14
+-            sta   PRC_FREE_CNT
+-            ldx   #0
+-            lda   #15
+-:freelp     sta   PRC_FREE_LIST,x
+-            sec
+-            sbc   #1
+-            inx
+-            cpx   #14
+-            bne   :freelp
++*-- apple2-lab local: the free list comes from a boot-time,
++*-- non-destructive probe of every bank number instead of the
++*-- fixed 15..2 list (PRC_BANKPROBE below). Allocation order
++*-- is unchanged: bank 2 is still handed out first.
++            jsr   PRC_BANKPROBE
+ 
+             ldx   #0
+             lda   #0
+@@ -647,3 +647,117 @@ PBRK_SET    sta   PRC_BRKPG
+ * -- "NAME=VALUE" strings in the PARENT's memory, exactly argv's
+ * -- shape; a NULL envp pointer means "no environment", which is
+ * -- what every caller that predates the environment passes.
++
++*---------------------------------------------------------------
++* PRC_BANKPROBE -- size the process-bank free list from the
++* card (apple2-lab local change, not upstream).
++*
++* Bank numbers 0..127 are probed at PBP_ADDR through BankCopy
++* (main<->bank only: no RAMRD flip, no bounce buffer):
++*   1. save bank 0's probe byte -- at PRC_INIT only the annex
++*      (bank 0) holds live data; process banks are empty
++*   2. write signature N to number N, DESCENDING: each physical
++*      bank ends up holding its LOWEST alias number, so no alias
++*      of bank 0 can reach the free list
++*   3. read back ascending; N with its own signature is a
++*      distinct physical bank. 0 (annex) and 1 (shell) are not
++*      free; at most PBP_FLCAP (PCB_COUNT-2) are listed
++*   4. restore bank 0's byte (repairs any alias write too)
++*   5. reverse the list: PRC_ALLOC pops from the END, and the
++*      old fixed list handed out bank 2 first
++*---------------------------------------------------------------
++PBP_N       ds    1
++PBP_BYTE    ds    1
++PBP_SAV0    ds    1
++
++PRC_BANKPROBE
++            stz   PBP_N
++            clc
++            jsr   PBP_XFER          ;read bank 0's cell
++            lda   PBP_BYTE
++            sta   PBP_SAV0
++            ldx   #PBP_MAX-1
++:sig        stx   PBP_N
++            stx   PBP_BYTE
++            sec
++            jsr   PBP_XFER
++            ldx   PBP_N
++            dex
++            bpl   :sig
++            stz   PRC_FREE_CNT
++            ldx   #0
++:chk        stx   PBP_N
++            clc
++            jsr   PBP_XFER
++            ldx   PBP_N
++            cpx   PBP_BYTE
++            bne   :next
++            cpx   #2
++            bcc   :next
++            ldy   PRC_FREE_CNT
++            cpy   #PBP_FLCAP
++            bcs   :next
++            txa
++            sta   PRC_FREE_LIST,y
++            inc   PRC_FREE_CNT
++:next       inx
++            cpx   #PBP_MAX
++            bne   :chk
++            stz   PBP_N
++            lda   PBP_SAV0
++            sta   PBP_BYTE
++            sec
++            jsr   PBP_XFER          ;restore bank 0's cell
++            ldx   #0                ;reverse PRC_FREE_LIST
++            ldy   PRC_FREE_CNT
++            beq   :done
++            dey
++:rev        stx   PBP_N
++            cpy   PBP_N
++            bcc   :done
++            beq   :done
++            lda   PRC_FREE_LIST,x
++            pha
++            lda   PRC_FREE_LIST,y
++            sta   PRC_FREE_LIST,x
++            pla
++            sta   PRC_FREE_LIST,y
++            inx
++            dey
++            bra   :rev
++:done       rts
++
++* PBP_XFER: one byte between PBP_BYTE (main) and PBP_ADDR in
++* bank PBP_N. C clear = bank->main (read), C set = write.
++* The unused BANK field of the main side is harmless
++* (meaningful only for BC_KIND_BANK).
++PBP_XFER    ldx   #BC_KIND_BANK
++            ldy   #BC_KIND_MAIN
++            lda   #<PBP_ADDR
++            sta   K_BC_SRCADDR
++            lda   #>PBP_ADDR
++            sta   K_BC_SRCADDR+1
++            lda   #<PBP_BYTE
++            sta   K_BC_DSTADDR
++            lda   #>PBP_BYTE
++            sta   K_BC_DSTADDR+1
++            bcc   :dir
++            ldx   #BC_KIND_MAIN
++            ldy   #BC_KIND_BANK
++            lda   #<PBP_BYTE
++            sta   K_BC_SRCADDR
++            lda   #>PBP_BYTE
++            sta   K_BC_SRCADDR+1
++            lda   #<PBP_ADDR
++            sta   K_BC_DSTADDR
++            lda   #>PBP_ADDR
++            sta   K_BC_DSTADDR+1
++:dir        stx   K_BC_SRCKIND
++            sty   K_BC_DSTKIND
++            lda   PBP_N
++            sta   K_BC_SRCBANK
++            sta   K_BC_DSTBANK
++            lda   #1
++            sta   K_BC_LEN
++            stz   K_BC_LEN+1
++            jmp   BankCopy
+-- 
+2.53.0
+

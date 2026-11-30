@@ -99,3 +99,19 @@ os/maux/build.sh            # tools + clone + build + compare to release
 os/maux/build.sh check      # maux check-all-host (expect the 4 failures above)
 build/tools/a2test emu      # includes the `maux` boot case
 ```
+
+## Local experiments (2026-11-29, not upstreamed -- owner asked to keep all work local)
+
+Patches in `third_party/patches/maux/`, applied on local branch
+`local/bankprobe-descending` in `third_party/src/maux`:
+
+1. `0001` -- `src/kernel/bankprobe.s` wrote signatures ascending, so on any
+   aliasing card an alias of bank 0 (the annex) was free-listed. Reproduced
+   with maux's own `probetest.po` under MAME `-aux ext80` (FREE=001, FIRST:7F);
+   fixed by descending writes (FREE=000; rw3 unchanged at 127).
+2. `0002` -- kernel `PRC_BANKPROBE` (process.s): non-destructive probe via
+   BankCopy builds the free list (cap 46 = PCB_COUNT-2); sh `BGMAX` 14 -> 40;
+   ARCHITECTURE/SUPPORT/check_doctruth/check_kbss/KLEDGER updated.
+   MAME 0.285 rw3: **35 concurrent processes** (stock v1.0: ~12, "no more
+   processes"). `check-all-host`: same 4 pre-existing failures, nothing new.
+   Not validated on verilogapple or real hardware.
