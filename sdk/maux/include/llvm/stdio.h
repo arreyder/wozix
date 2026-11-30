@@ -7,4 +7,5 @@ ssize_t getline(char **line, size_t *size, FILE *fp);
 ssize_t getdelim(char **line, size_t *size, int delim, FILE *fp);
 FILE *fdopen(int fd, const char *mode);
 int fileno(FILE *fp);
+FILE *fmemopen(void *buf, size_t size, const char *mode);
 #endif

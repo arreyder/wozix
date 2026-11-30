@@ -133,7 +133,7 @@ $(BIN)/host/bench: $(BENCH_DEPS)
 MAUX_SDK := $(BUILD)/sdk/maux
 MAUX_HDRS := $(shell find sdk/maux/include -name '*.h')
 MAUX_SDK_SRC := $(wildcard sdk/maux/cc65/*.s sdk/maux/common/*.c sdk/maux/common/*.h) sdk/maux/cc65/maux.cfg $(MAUX_HDRS)
-MAUX_SDK_C := fileio env proc dir stat fs posixproc ptime tty getopt str getline bankmem net
+MAUX_SDK_C := fileio env proc dir stat fs posixproc ptime tty getopt str getline bankmem net regex fmemopen
 MAUX_CC65_INC := -I sdk/maux/include
 MAUX_LLVM_INC := -I sdk/maux/include/llvm -I sdk/maux/include
 $(MAUX_SDK)/maux.lib: $(MAUX_SDK_SRC)
@@ -169,7 +169,7 @@ $(BIN)/maux-llvm/%.bin: apps/maux/%.c $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o s
 
 MAUX_APPS := chello cfile cproc cposix
 # programs needing the locally patched kernel (SYS_POOL): maux-pool.po
-MAUX_POOL_APPS := cbank bsort nget
+MAUX_POOL_APPS := cbank bsort nget rgrep
 maux-apps: $(foreach a,$(MAUX_APPS),$(BIN)/maux/$(a).bin $(BIN)/maux-llvm/$(a).bin) $(DISKS)/maux-sdk.po
 # maux 1.0 release image + cc65-built programs in /BIN (needs make third-party)
 $(DISKS)/maux-sdk.po: third_party/cache/maux-1.0.po $(foreach a,$(MAUX_APPS),$(BIN)/maux/$(a).bin $(BIN)/maux-llvm/$(a).bin) $(TOOLS)/a2disk

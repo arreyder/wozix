@@ -1,7 +1,5 @@
-/* maux SDK: POSIX <regex.h> INTERFACE ONLY. The types and prototypes are
- * here so ported sources that include it compile; no regcomp/regexec is
- * linked yet, so a program that calls them fails at link time (see
- * sdk/maux/POSIX.md, "Not provided"). */
+/* maux SDK: POSIX <regex.h>, implemented by common/regex.c (Pike VM:
+ * linear time, no recursion; no back-references; see sdk/maux/POSIX.md). */
 #ifndef _MAUX_REGEX_H
 #define _MAUX_REGEX_H
 #include <sys/types.h>
@@ -16,7 +14,17 @@ typedef struct { regoff_t rm_so, rm_eo; } regmatch_t;
 #define REG_NOTEOL   2
 #define REG_NOMATCH  1
 #define REG_BADPAT   2
+#define REG_ECOLLATE 3
+#define REG_ECTYPE   4
+#define REG_EESCAPE  5
+#define REG_ESUBREG  6
+#define REG_EBRACK   7
+#define REG_EPAREN   8
+#define REG_EBRACE   9
+#define REG_BADBR    10
+#define REG_ERANGE   11
 #define REG_ESPACE   12
+#define REG_BADRPT   13
 int regcomp(regex_t *re, const char *pattern, int cflags);
 int regexec(const regex_t *re, const char *s, size_t nmatch, regmatch_t m[], int eflags);
 size_t regerror(int err, const regex_t *re, char *buf, size_t size);

@@ -141,10 +141,32 @@ reloaded; the SDK restores `.data` itself (README, "Warm respawn"). Code
 that writes into its own text or read-only data would still see the
 previous run's changes; neither compiler emits that.
 
+**regex** (`<regex.h>`, common/regex.c): a Thompson NFA run as a Pike
+VM, chosen over backtracking engines (Spencer's, most small ones) because
+it uses no recursion (the 6502 stack is one page) and matches in time
+linear in the subject -- no exponential blow-ups on hostile patterns.
+BRE and ERE, bracket expressions with ranges and `[:class:]`, anchors,
+`*` `+` `?` `{m,n}` (intervals are expanded at compile time, capped at
+255 instructions: REG_ESPACE beyond), alternation (`\|` in BRE as GNU),
+groups with submatch offsets, REG_ICASE / REG_NOSUB / REG_NEWLINE.
+**Not supported:** back-references (REG_ESUBREG), `[= =]`/`[. .]`
+(REG_ECOLLATE), locales. **Semantics:** the overall match is POSIX
+leftmost-longest; submatch offsets follow the VM's thread priority and can
+differ from POSIX in ambiguous patterns (e.g. `(a*)*` on an empty match:
+glibc reports group 1 as 0-0, this engine as unset). A lone ERE `{` is a
+literal (glibc rejects it; POSIX leaves it undefined). Verified against
+glibc on the host: 21,178 comparisons (handwritten BRE/ERE cases and
+20,000 seeded random ERE patterns), 0 differences in match/no-match or
+match span; 25 of 2,872 submatch offsets differ, all of the kind above.
+On maux, `rgrep` (apps/maux/rgrep.c) matches GNU grep 3.12 in 36/36
+difftest cases (tests/diff/rgrep.json). Cost: ~12.5 KB of code (LLVM-MOS
+-Oz), a compiled program up to ~2 KB, ~3.3 KB of temporary memory while
+compiling, and per regexec about 4 bytes x program size x (2 x submatches
++ 2). sbase's full `grep` does not fit with it in one 64 KiB process
+under LLVM-MOS's stdio (1.2 KB of heap left).
+
 ## Not provided
 
-`regcomp`/`regexec` (the `<regex.h>` interface is declared so sources
-compile; nothing implements it yet, so using it fails at link time),
 `mmap`, sockets, `select`/`poll`, `pthread`, users/groups (`getuid`...),
 links, `setjmp` across processes, locale, wide characters, `long long` on
 cc65 (cc65 has no 64-bit integer type; LLVM-MOS does), floating point on
