@@ -90,6 +90,9 @@ func configureNetProfile(o *emu.Options) error {
 		start, stop := "frame:"+first, "frame:"+last
 		if window == "transfer" {
 			start, stop = "mark:201", "mark:202"
+			// MAME's debugger may run much slower than real time while
+			// logging every instruction and serial access in the transfer.
+			o.Seconds = 420
 		} else if !ok || errA != nil || errB != nil || a < 1 || b <= a || b > o.Frames {
 			return fmt.Errorf("A2_NET_PROFILE needs START:END in emulated frames")
 		}

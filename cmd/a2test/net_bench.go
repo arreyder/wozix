@@ -346,7 +346,8 @@ func captureNetBench(w netWorkload, dir string, speed, window int, disk string) 
 		var mu sync.Mutex
 		var accepted int
 		peer, err := tcpListen(func(c *net.TCPConn) {
-			c.SetDeadline(time.Now().Add(5 * time.Minute))
+			deadline, _ := ctx.Deadline()
+			c.SetDeadline(deadline)
 			mu.Lock()
 			accepted++
 			if accepted == w.clients {
