@@ -44,7 +44,7 @@ help: ## Show targets ([HW] needs hardware, [FUTURE] not yet implemented)
 
 
 .PHONY: third-party
-third-party: ## Fetch pinned third-party disk images (ProDOS 2.4.3)
+third-party: ## Fetch pinned third-party disk images (ProDOS 2.4.3, maux 1.0, A2osX 0.95)
 	scripts/fetch-third-party.sh
 
 roms: $(TOOLS)/a2rom ## Fetch + verify MAME ROMs into roms/ (git-ignored)
