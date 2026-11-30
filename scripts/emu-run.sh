@@ -70,6 +70,8 @@ if [[ " ${extra_env[*]} " == *" A2_SSC_IRQ=on "* ]]; then
 CFG
 fi
 timing=(-nothrottle)
+debugargs=()
+[[ " ${extra_env[*]} " == *" A2_PROFILE="* ]] && debugargs=(-debug -debugger none)
 [[ -n $speed ]] && timing=(-throttle -speed "$speed")
 
 MAME_IMAGE="${MAME_IMAGE:-apple2-lab:dev}"
@@ -81,7 +83,7 @@ timeout $((secs + 30)) docker run --rm "${name_args[@]}" --network "$network" -u
   -e A2_OUT="/work/$(rel "$out")" -e A2_FRAMES="$frames" -e A2_KEYS="$keys" \
   -e A2_MEMDUMPS="$memdumps" "${extra_env[@]}" \
   -v "$ROOT:/work" -w /work "$MAME_IMAGE" \
-  mame apple2ee -rompath "$ROMPATH" "${slots[@]}" -hard "$(rel "$hdv")" \
+  mame apple2ee -rompath "$ROMPATH" "${debugargs[@]}" "${slots[@]}" -hard "$(rel "$hdv")" \
     -video none -sound none "${timing[@]}" -skip_gameinfo -nomouse -cfg_directory "$(rel "$cfgdir")" -snapview native -snapsize 560x192 \
     -seconds_to_run "$secs" -snapshot_directory "$(rel "$out")" -snapname snap \
     -autoboot_script emulator/mame/harness.lua >"$out/mame.log" 2>&1

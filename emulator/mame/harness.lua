@@ -12,6 +12,23 @@
 --   A2_LIVE         "1": never exit on A2_FRAMES; instead poll A2_OUT/ctl/ every
 --                   15 frames: "snap" -> capture (result.json, snap.png) then
 --                   write ctl/snap.done; "exit" -> quit MAME.
+--   A2_PROFILE      path of a MAME debugger trace to write (requires emu-run
+--                   to pass -debug -debugger none, which it does when this is
+--                   set). Line format, one per executed instruction:
+--                     CYCLES|OP|A|X|Y|SP|P PC: disassembly
+--                   CYCLES is MAME's totalcycles before the instruction.
+--                   Watchpoint events in the same stream, in order:
+--                     @R CYCLES ADDR DATA / @W CYCLES ADDR DATA
+--   A2_PROFILE_START "boot" (default); "mark" = "mark:1"; "mark:N": start at
+--                   the first write of N (decimal) to the timing-mark byte
+--                   (A2_MARK, default $037C). Kernel k writes 2k+1 / 2k+2.
+--                   "entry:ADDR:HEXBYTES": start when execution reaches ADDR
+--                   while memory there holds HEXBYTES (the program's first
+--                   bytes; the ProDOS loader also runs at $2000)
+--   A2_PROFILE_STOP  "done" (default): stop when the mailbox state ($0304)
+--                   becomes 2; "end": stop when the run ends; "mark:N"
+--   A2_PROFILE_MEM  "io" (default): watch $C000-$C0FF; "zp": also $0000-$01FF;
+--                   "all": also $0000-$BFFF (slow, large traces)
 --   A2_SSC_IRQ      "on": emu-run.sh sets the Super Serial Card's Interrupts
 --                   jumper via a MAME cfg file; the harness verifies it.
 --   A2_CAPS         "off": release the IIe Caps Lock (a TOGGLE field that
@@ -64,10 +81,116 @@ local mem = cpu.spaces["program"]
 local frame = 0
 local marks = {}
 
+-- ---------------------------------------------------------------- profiling
+local prof_path = os.getenv("A2_PROFILE")
+if prof_path == "" then prof_path = nil end
+local prof_start = os.getenv("A2_PROFILE_START") or "boot"
+local prof_stop = os.getenv("A2_PROFILE_STOP") or "done"
+local prof_mem = os.getenv("A2_PROFILE_MEM") or "io"
+local prof_state = "off"            -- off -> on -> stopped
+local function markval(spec)
+  if spec == "mark" then return 1 end
+  local n = spec:match("^mark:(%d+)$")
+  return n and tonumber(n) or nil
+end
+local prof_start_mark = markval(prof_start)
+local prof_stop_mark = markval(prof_stop)
+local dbg = manager.machine.debugger
+
+local rwbank = 0
+local TRACE_FMT = '{tracelog "%d|%X|%X|%X|%X|%X|%X ",totalcycles,b@pc,a,x,y,sp,p}'
+local SNAP_FMT = '@S lcbank2=%X lcram=%X ramrd=%X ramwrt=%X intcx=%X altzp=%X slotc3=%X store80=%X page2=%X hires=%X'
+
+local function prof_watch()
+  local function watch(lo, len)
+    dbg:command(string.format('wpset %x,%x,r,1,{tracelog "@R %%d %%X %%X\\n",totalcycles,wpaddr,wpdata;g}', lo, len))
+    dbg:command(string.format('wpset %x,%x,w,1,{tracelog "@W %%d %%X %%X\\n",totalcycles,wpaddr,wpdata;g}', lo, len))
+  end
+  watch(0xc000, 0x100)
+  if prof_mem ~= "all" then -- timing marks split the profile into windows
+    dbg:command(string.format('wpset %x,1,w,1,{tracelog "@W %%d %%X %%X\\n",totalcycles,wpaddr,wpdata;g}', mark_addr))
+  end
+  if prof_mem == "zp" then watch(0x0000, 0x200) end
+  if prof_mem == "all" then watch(0x0000, 0xc000) end
+end
+
+local function prof_need_dbg()
+  if not dbg then error("A2_PROFILE set but MAME has no debugger (-debug missing)") end
+end
+
+local function prof_on(mark)
+  if prof_state ~= "off" then return end
+  prof_need_dbg()
+  prof_state = "on"
+  dbg:command('trace ' .. prof_path .. ',maincpu,noloop,' .. TRACE_FMT)
+  -- Soft-switch snapshot for traces that start mid-run: the status reads
+  -- $C011-$C01D have no side effects; RWBank comes from a write tap.
+  local function sw(a) return (mem:read_u8(a) & 0x80) ~= 0 and 1 or 0 end
+  dbg:command(string.format('tracelog "' .. SNAP_FMT .. ' rwbank=%X\\n"',
+    sw(0xc011), sw(0xc012), sw(0xc013), sw(0xc014), sw(0xc015), sw(0xc016), sw(0xc017), sw(0xc018), sw(0xc01c), sw(0xc01d), rwbank))
+  -- started by a mark write: that write happened before tracing, log it
+  if mark then
+    dbg:command(string.format('tracelog "@W %%d %X %X\\n",totalcycles', mark_addr, mark))
+  end
+  prof_watch()
+  dbg:command('go')
+end
+
+-- "entry:ADDR:HEXBYTES": a debugger breakpoint at ADDR, conditioned on the
+-- program's first bytes being in memory (the ProDOS loader also runs at
+-- $2000), opens the trace before the entry instruction executes. The
+-- snapshot is read by the debugger (side-effect-free status bytes); the
+-- RAMWorks bank register is write-only and is NOT in it (rwbank omitted =
+-- profiler keeps its power-on 0).
+local function prof_arm_entry(spec)
+  prof_need_dbg()
+  local addr, bytes = spec:match("^entry:(%x+):(%x+)$")
+  if not addr then error("A2_PROFILE_START: want entry:ADDR:HEXBYTES, got " .. spec) end
+  local a = tonumber(addr, 16)
+  local cond = {}
+  for i = 0, #bytes / 2 - 1 do
+    cond[#cond + 1] = string.format("(b@%x == %s)", a + i, bytes:sub(2 * i + 1, 2 * i + 2))
+  end
+  prof_state = "on"
+  prof_watch()
+  local snap = string.format('tracelog "%s\\n",%s', SNAP_FMT,
+    "(b@c011>>7),(b@c012>>7),(b@c013>>7),(b@c014>>7),(b@c015>>7),(b@c016>>7),(b@c017>>7),(b@c018>>7),(b@c01c>>7),(b@c01d>>7)")
+  -- the breakpoint fires after the entry instruction's trace hook: log
+  -- that instruction ourselves (same format, MAME's disassembly unavailable)
+  local first = 'tracelog "%d|%X|%X|%X|%X|%X|%X %X: (entry)\\n",totalcycles,b@pc,a,x,y,sp,p,pc'
+  dbg:command(string.format('bpset %x,%s,{trace %s,maincpu,noloop,%s;%s;%s;bpclear;g}',
+    a, table.concat(cond, " && "), prof_path, TRACE_FMT, snap, first))
+  dbg:command('go')
+end
+
+local function prof_off()
+  if prof_state ~= "on" then return end
+  prof_state = "stopped"
+  dbg:command('trace off')
+  dbg:command('wpclear')
+  dbg:command('go')
+end
+
+if prof_path then
+  A2_RW_TAP = mem:install_write_tap(0xc073, 0xc073, "a2lab_rwbank",
+    function(offset, data, mask) rwbank = data & 0xff end)
+  if prof_start == "boot" then prof_on() end
+  if prof_start:match("^entry:") then prof_arm_entry(prof_start) end
+  if prof_stop == "done" then
+    -- global: a collected tap removes itself
+    A2_PROF_STOP_TAP = mem:install_write_tap(mailbox + 4, mailbox + 4, "a2lab_prof_stop",
+      function(offset, data, mask)
+        if (data & 0xff) == 2 and string.char(mem:read_u8(mailbox)) == "A" then prof_off() end
+      end)
+  end
+end
+
 -- Must be global: a collected tap/subscription handle removes itself.
 A2_MARK_TAP = mem:install_write_tap(mark_addr, mark_addr, "a2lab_marks",
   function(offset, data, mask)
     local v = data & 0xff
+    if prof_path and v == prof_start_mark then prof_on(v) end
+    if prof_path and v == prof_stop_mark then prof_off() end
     if v ~= 0 then
       marks[#marks + 1] = string.format("[%d,%.9f]", v, machine.time:as_double())
     end
@@ -94,6 +217,7 @@ end
 local complete = false
 
 local function capture()
+  if prof_path then pcall(prof_off) end
   local lines = {}
   for r = 0, 23 do
     local t = {}

@@ -46,7 +46,7 @@ func p(parts ...string) string { return filepath.Join(append([]string{root}, par
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: a2test sim|emu|report|publish [flags]")
+		fmt.Fprintln(os.Stderr, "usage: a2test sim|emu|report|publish|tnfs-check|benchmark|bench-diff [flags]")
 		os.Exit(2)
 	}
 	cmd := os.Args[1]
@@ -57,6 +57,14 @@ func main() {
 	jobs := fs.Int("j", 4, "parallel emulator runs")
 	addr := fs.String("addr", "127.0.0.1:16384", "TNFS server (tnfs-check)")
 	only := fs.String("only", "", "emu: comma-separated case names to run")
+	benchJSON := fs.String("json", p("build", "reports", "benchmark.json"), "benchmark: JSON results")
+	base := fs.String("base", p("benchmarks", "baseline.json"), "bench-diff: baseline results")
+	newer := fs.String("new", p("build", "reports", "benchmark.json"), "bench-diff: new results")
+	pstart := fs.String("start", "", "profile: boot | mark | mark:N (default per program)")
+	pstop := fs.String("stop", "", "profile: done | end | mark:N")
+	pmem := fs.String("mem", "io", "profile: io | zp | all (memory watched)")
+	pcov := fs.Bool("coverage", false, "profile: print code coverage")
+	th := fs.String("thresholds", p("benchmarks", "thresholds.json"), "bench-diff: thresholds")
 	fs.Parse(os.Args[2:])
 
 	var code int
@@ -69,6 +77,16 @@ func main() {
 		code = runReport(*out)
 	case "publish":
 		code = runPublish(*pubRoot, fs.Args())
+	case "benchmark":
+		md := *out
+		if md == p("build", "reports", "bench.md") {
+			md = p("build", "reports", "benchmark.md")
+		}
+		code = runBenchmark(*benchJSON, md)
+	case "profile":
+		code = runProfile(*only, *pstart, *pstop, *pmem, *pcov)
+	case "bench-diff":
+		code = runBenchDiff(*base, *newer, *th)
 	case "tnfs-check":
 		code = runTnfsCheck(*addr, *pubRoot)
 	default:
@@ -267,6 +285,7 @@ var emuCases = []emuCase{
 	// RAMWorks bank probe. MAME 0.285's rw3 models 128 banks (8 MiB) with
 	// bank numbers $80-$FF aliasing $00-$7F; the physical RAMWorks IIII
 	// (4 MiB) is expected to report 64. The case pins the emulator's model.
+	{Name: "proftest", Frames: 300, Tool: "asm", Payload: "PROFTEST"},
 	{Name: "bankprobe", Frames: 300, Post: func(r *emu.Result) []string {
 		m, err := hex.DecodeString(r.MailboxHex)
 		if err != nil || len(m) < 43 || string(m[:4]) != "A2LB" || m[4] != 2 {

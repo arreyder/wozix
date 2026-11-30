@@ -3,6 +3,7 @@ module apple2-lab
 go 1.27.0
 
 require (
+	github.com/google/pprof v0.0.0-20261118010117-084b33a85f63
 	github.com/modelcontextprotocol/go-sdk v1.8.0
 	go.bug.st/serial v1.8.0
 )

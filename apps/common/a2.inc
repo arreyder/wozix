@@ -44,3 +44,4 @@ MBOX_STATE = MBOX+4     ; 1 = running, 2 = done
 MBOX_FAILS = MBOX+5
 MBOX_TOOL  = MBOX+7     ; 1 = asm, 2 = cc65, 3 = llvm-mos
 MBOX_PROG  = MBOX+8     ; program-specific payload
+MBOX_MARK  = MBOX+$7C   ; timing mark: harness timestamps every non-zero write

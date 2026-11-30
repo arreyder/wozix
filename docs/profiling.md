@@ -1,0 +1,267 @@
+# Profiling and benchmarks
+
+Emulated-cycle profiling of 65C02 code running on the emulated enhanced IIe,
+built entirely on MAME's existing debugger interfaces (no MAME fork).
+
+```
+make profile PROG=bench-llvm          # build/prof/bench-llvm/{trace,profile.pb.gz,summary.json,annotated.txt}
+make coverage PROG=hello-cc65         # + per-function coverage of the program image
+make benchmark                        # asm vs cc65 vs LLVM-MOS -> build/reports/benchmark.{json,md}
+make benchmark-check                  # CI gate vs benchmarks/baseline.json + thresholds.json
+make profile-diff BASE=a/summary.json NEW=b/summary.json
+go tool pprof -http=: build/prof/bench-llvm/profile.pb.gz   # flame graph, call graph, -diff_base
+```
+
+`PROG` is any non-monitor emulator test case (`a2test profile -only x` lists
+them on error). Options: `START=boot|entry|mark|mark:N`,
+`STOP=done|end|mark:N`, `MEM=io|zp|all`. MCP: `apple2_profile`,
+`apple2_benchmark`, `apple2_profile_diff`.
+
+## 1. Investigation: where the data comes from (P1)
+
+| source | what it gives | verdict |
+|---|---|---|
+| MAME `trace` debugger command | one line per executed instruction, with MAME's own disassembly; a `{tracelog ...}` action adds any debugger expression | **used**: `totalcycles` before each instruction gives exact per-instruction cycles as MAME executed them (page crossing, taken branches, decimal mode, 65C02 RMW timing, interrupt entry) |
+| MAME `wpset` watchpoints | every CPU read/write in a range, with address and data, in program order | **used**: $C000-$C0FF (soft switches, RAMWorks $C073, LC $C08x) to track the memory map; optional zero page / all RAM for access statistics |
+| `bpset` with condition + action | start tracing exactly when execution reaches the program entry *and* the program's bytes are in memory | **used** for `START=entry` (the ProDOS loader also runs at $2000) |
+| MAME Lua (`manager.machine.debugger`, memory taps) | drives the debugger headless (`-debug -debugger none`); write taps for marks and the mailbox | **used** to start/stop capture; Lua has no per-instruction hook, so it is the controller, not the data path |
+| Forking MAME (custom per-instruction hooks) | anything | rejected: the stock interfaces cover the requirements; a fork would have to be rebased on every MAME release |
+| rmsk2/6502profiler (Go, MIT, e21e1ed) | logical 6502/65C02 machine: total cycles, per-byte access counts | not integrated: no Apple II hardware, firmware, ProDOS, interrupts, banking, call stacks or pprof. Usable only as an independent cycle oracle for isolated routines |
+| sim65 / mos-sim | cycle-exact simulators of the toolchains' own targets | kept as cross-checks (`make test-sim`; `sim65 --trace` for per-instruction comparison, see section 6) |
+
+Measured cost (MAME 0.285 in the container, this host): the cc65 benchmark
+(2.5 M cycles traced, 730 k instructions) runs in 15 s and writes a 29 MB
+trace; analysis takes 0.6 s. Tracing from boot through a long maux session
+would produce gigabytes, so use `START=entry|mark` and `STOP=done|mark:N`.
+
+## 2. Capture (emulator/mame/harness.lua, `A2_PROFILE*`)
+
+`scripts/emu-run.sh` adds `-debug -debugger none` when `A2_PROFILE` is set.
+The trace interleaves three kinds of lines:
+
+```
+@S lcbank2=1 lcram=0 ramrd=0 ... rwbank=0      soft-switch snapshot at trace start
+2084051|BD|42|4|0|1FD|30 2014: lda $206e, x   totalcycles|opcode|A|X|Y|SP|P  PC: MAME disassembly
+@W 2084055 C073 3                              watchpoint: cycle, address, data
+   (interrupted at 204B, IRQ 0)                MAME: the previous line was fetched but not executed
+```
+
+Start modes:
+
+- `boot`: tracing starts at power on.
+- `mark` / `mark:N`: tracing starts on a write of N (default 1) to the
+  timing-mark byte ($037C), and a synthetic `@W` logs that write.
+- `entry:ADDR:BYTES`: a conditional breakpoint, which logs the entry
+  instruction itself. `a2test profile` derives it from the program image.
+
+Stop modes:
+
+- `done`: stops when the mailbox state becomes 2.
+- `mark:N`: stops on a write of N to the mark byte.
+- `end`: tracing runs until the run ends.
+
+## 3. Analysis (internal/prof, cmd/a2prof)
+
+- **Cycles**: an instruction's cost is the next instruction's `totalcycles`
+  minus its own. The last instruction has no successor and is excluded
+  (`tail_instruction_excluded`). Interrupt entry (7 cycles) is charged to
+  `[irq entry]`, not to the interrupted instruction.
+- **Opcode table**: covers all 256 W65C02 opcodes. It supplies instruction
+  length, control flow (branch, jump, JSR, RTS, RTI, BRK, STP/WAI) and stack
+  effects. Per-opcode count, cycles and min/max cycles come from what
+  executed, so self-modifying code is counted by the opcode actually run.
+- **Call stacks** follow the hardware stack:
+  - JSR pushes a frame (return S = S before the JSR); BRK pushes too.
+  - An interrupt marker pushes an interrupt frame, whose handler code is
+    classed `irq`. pprof shows it as `... <- [interrupt] <- interrupted code`.
+  - A frame closes when S rises to its return S. This handles RTS, RTI, and
+    code that drops its return address (PLA PLA) or pops several frames.
+  - An RTS/RTI that closes no frame is counted in `stack_jump_returns` (RTS
+    dispatch, the IIe ROM's IRQ trampoline). One with no open frame at all
+    is counted in `returns_above_window`.
+  - Flat (exclusive) cycles go to the leaf. Cumulative (inclusive) cycles go
+    to every distinct function on the stack. A call count is incremented
+    when a JSR's target executes. The deepest stack below each function's
+    return S is reported as `max_stack_bytes`.
+- **Memory contexts**: `MemState` replays the watched soft-switch accesses
+  (80STORE, RAMRD/RAMWRT, ALTZP, INTCXROM, SLOTC3ROM, PAGE2, HIRES, the
+  language card state machine, and RAMWorks `$C073`). Each instruction fetch
+  is placed in one of these contexts: `main`, `aux.bNN`, `lc.b1.main`,
+  `lc.b2.aux.b03`, `lc.main`, `rom`, `intcx`, `slotN` or `c8.slotN`.
+  Locations are (context, address), so the same address in different
+  RAMWorks banks or language-card banks is profiled separately. Every bank
+  register change is listed in `ramworks_bank_switches`.
+- **Classes** (configurable with `a2prof -rules`; checked in order, first
+  match wins):
+  - `app`: symbolized main RAM, unsymbolized main RAM from $0800 to $BEFF,
+    and any aux bank.
+  - `kernel`: the ProDOS global page ($BF00-$BFFF) and LC RAM.
+  - `firmware`: ROM and internal $Cn ROM.
+  - `peripheral`: slot ROMs.
+  - `irq`: anything under an interrupt frame.
+- **Symbols**:
+  - ld65 `--dbgfile` (`.dbg`): `.proc` scopes and C functions get exact
+    sizes; other top-level labels are added unsized.
+  - ld65 `-Ln` labels: unsized.
+  - LLVM-MOS ELF: `STT_FUNC` symbols with sizes, including `__mulhi3` and
+    the other libcalls.
+  - Firmware names: names MAME prints as the target of a JSR or JMP
+    (`F8ROM:COUT`) are learned for that target.
+  - Anything else is named by context and page, e.g. `lc.main:$E600`.
+- **Mark windows**: an odd mark (2k+1) opens window k and the next even mark
+  (2k+2) closes it. Each window reports cycles, instructions, hardware stack
+  depth below the opening S, interrupts and top functions. A window includes
+  its opening mark store and excludes the closing one.
+- **Coverage**: a linear sweep over each main-context symbol in the image.
+  Without a symbol size, the sweep stops at an unconditional terminator that
+  no in-function branch jumps past.
+
+Outputs:
+
+- `profile.pb.gz`: pprof. Sample types are cycles (the default) and
+  instructions; each sample has a `class` label. The location "file" is the
+  memory context and the "line" is the address.
+- `summary.json`: the machine-readable report described above.
+- `annotated.txt`: per function, hottest first. Each line gives address,
+  count, total cycles, average cycles, [min-max] and the disassembly.
+
+## 4. Benchmarks (`make benchmark`)
+
+`apps/bench` runs each kernel between marks `2k+1` and `2k+2`. One trace
+per build (cc65 with ca65 asm kernels, and LLVM-MOS) is split into windows
+and joined with the program's own mailbox rows. Each kernel reports:
+
+- cycles (the primary metric)
+- net cycles: cycles minus the same build's `null` window
+- instructions and cycles per instruction
+- hardware stack, from the profiler
+- soft stack, from the program's paint
+- `fn_bytes`: the kernel function's code size
+- `exec_fn_bytes`: the sized code it executed beyond the null kernel. For
+  cc65 this is a lower bound, because runtime labels have no sizes.
+- correctness: checksum against the host gcc oracle, and the program's own
+  fail count
+
+Results are deterministic: repeated runs give identical cycles. The window
+cycles equal the mark-timestamp cycles in `bench.md` exactly. The `null`
+kernel reads 612 cycles against 616 from the tap timestamps; the difference
+is the boundary of the mark store.
+
+**CI**: `benchmarks/thresholds.json` sets these limits:
+
+- `cycles_pct` with a `min_cycles` floor: a cycle regression must exceed both
+- `instructions_pct`: 0 means not checked
+- `stack_bytes`: allowed hardware stack growth
+- `fn_bytes`: allowed kernel size growth
+
+`make benchmark-check` exits 1 on any regression or incorrect kernel; an
+injected +1.07% on sieve/asm was caught. Accept intended changes with
+`make benchmark-baseline`. `a2prof diff` applies the same idea to any two
+profile summaries.
+
+## 5. MCP
+
+- `apple2_profile {program, start?, stop?, mem?, coverage?, top?}` runs the
+  capture in its own MAME instance, so it needs no lease. It returns the
+  summary trimmed to the top functions and opcodes, plus output paths.
+- `apple2_benchmark {check?}` returns the results, and with `check` the
+  regression verdict.
+- `apple2_profile_diff {base, new}` compares two summaries. Its paths are
+  confined to the repository.
+
+Arguments are validated against fixed patterns before being passed to
+`make`; this is tested in `internal/mcpserver`.
+
+## 6. Validation
+
+`apps/proftest/cycles.s` routines have analytic W65C02 cycle counts.
+`internal/prof/prof_test.go` checks them against a frozen MAME capture
+(`internal/prof/testdata/`):
+
+| routine | exercises | expected | MAME / profiler |
+|---|---|---:|---:|
+| t_loop | taken / not-taken branches | 57 | 57 |
+| t_absx | abs,X page cross +1 | 19 | 19 |
+| t_rmw | INC abs,X (7); ASL abs,X without / with page cross | 30 | **31** (see below) |
+| t_dec | decimal-mode ADC +1 | 17 | 17 |
+| t_brx | taken branch crossing a page (+2) | 12 | 12 |
+| t_zpy | (zp),Y page cross +1 | 14 | 14 |
+| t_outer / t_leaf | exclusive 12 / inclusive 20; leaf 8 | 12/20, 8 | 12/20, 8 |
+| t_aux | code run from RAMWorks bank 3 (80STORE+PAGE2) | 8, context `aux.b03` | 8, `aux.b03` |
+| t_irq / handler | VIA T1 interrupt: one interrupt, 7-cycle entry, handler 16 classed `irq` | yes | yes |
+
+The interrupt path through the enhanced IIe ROM is modelled correctly:
+
+1. The ROM at $C3FA switches in INTCXROM and saves state.
+2. It reaches the user handler through `JMP ($03FE)`.
+3. The handler's RTI returns into the ROM.
+4. The ROM's `RTS` at $C4C0 jumps to a `STA SETSLOTCXROM; RTI` trampoline
+   that it built on the stack at $01F1.
+5. That trampoline's RTI returns to the interrupted loop. This is the only
+   return that closes the interrupt frame; the other two are the 2 stack
+   jumps in the test.
+
+**Found: MAME timing deviation.** MAME 0.285 charges 7 cycles for
+`ASL abs,X` without a page crossing. The W65C02S datasheet gives 6 (+1 on a
+crossing), and sim65's 65C02 core agrees (`OPC_65C02_1E`: `MEM_OP(ABSX)`
+then `--Cycles`). This probably applies to the whole shift/rotate abs,X
+group (ASL/LSR/ROL/ROR), but only ASL was measured. MAME therefore
+over-counts by 1 per non-crossing shift/rotate abs,X. It is unverified on a
+real NCR/GTE/Rockwell 65C02 (backlog H4).
+
+**E8 answered: MAME vs simulator benchmark differences.** For sieve/asm,
+`sim65 --trace` and the MAME profile were compared instruction by
+instruction at the same offsets in the two builds. Every instruction's
+timing agrees. The 1037-cycle difference comes entirely from layout:
+
+- The sieve buffer is at $3891 on the Apple and $1848 in sim65, so
+  `lda (ptr),Y` crosses a page 290 times against 144.
+- The 16-bit end-pointer compare takes its high-byte-equal path 218 times
+  against 115.
+- A `bra` crosses a page only in the sim65 layout.
+
+Cross-toolchain cycle comparisons are therefore only meaningful at equal
+data alignment. Page-align benchmark buffers if exact parity is wanted.
+
+## 7. Limitations
+
+- **Timing model**: the cycles are MAME's W65C02 timing, not real silicon:
+  - Shift/rotate abs,X is over-counted by 1 (section 6).
+  - Accelerators and the IIe's stretched 65th cycle are not modelled in the
+    cycle counts.
+  - Converting cycles to time uses the average 1,021,800 Hz.
+- **Dummy reads**: MAME performs the CPU's dummy bus reads, so watchpoints
+  (and soft switches) see them, as on hardware. Access counts include them.
+- **Tail calls** (`JMP func`) and other indirect jumps (`JMP (abs)`,
+  `JMP (abs,X)`, RTS dispatch) create no frame:
+  - The target's flat time is still attributed by symbol.
+  - The stack shows the jumper's caller as the parent.
+  - The jump target gets no call count.
+- **Stack switching** (maux and A2osX tasks setting S with TXS): a frame is
+  unwound when S rises past its return S, so after a task switch stacks may
+  mix tasks. Profiles are per CPU, not per process.
+- **Memory map**:
+  - $CFFF is not watched, so the $C800 owner is inferred from the last $Cn
+    page executed.
+  - The language card write-enable latch is approximated (only writes depend
+    on it).
+  - An `entry` start cannot read the write-only RAMWorks register, so it
+    assumes bank 0. `boot` and `mark` starts track it with a write tap.
+- **Symbols**:
+  - ld65 `-Ln` labels are unsized: a label extends to the next symbol, up to
+    4 KiB.
+  - cc65 runtime labels are unsized, so cc65 `exec_fn_bytes` is a lower
+    bound.
+  - Data labels inside code ranges can capture time.
+  - Firmware names come only from JSR/JMP targets that MAME names.
+- **Coverage**:
+  - Data embedded in code is decoded as instructions.
+  - Only main-context symbols inside the given image are covered.
+- **Memory statistics**: zero-page and RAM access statistics need `MEM=zp`
+  or `MEM=all`, which are slower and give larger traces. The default
+  watches I/O and the mark byte only.
+- **Annotation**: the annotated disassembly is the first one MAME printed
+  for an address, which can be stale for self-modifying code. The opcode
+  statistics are exact.
+- **Trace size**: about 40 bytes per instruction, so bound captures with
+  marks or done/entry.

@@ -83,3 +83,15 @@ extensions). Output was byte-identical after the switch.
 Execute, write, reset require an exclusive TTL lease (max 30 min) and are
 written to `build/run/audit.jsonl`. Writes to $C000-$CFFF need
 `allow_io=true`. Firmware flashing is not a capability on any target.
+
+## ADR-0012 Profile from MAME's debugger trace, not a MAME fork
+
+Per-instruction cycles come from the stock debugger: `trace` with a
+`tracelog` action logging `totalcycles` and registers, `wpset` watchpoints
+on $C000-$C0FF for the memory map, and a conditional `bpset` to start at the
+program entry, all driven headless (`-debug -debugger none`) from the Lua
+harness. Go (`internal/prof`) reconstructs stacks, contexts, symbols and
+pprof offline. A fork would need rebasing on every MAME release, and
+rmsk2/6502profiler lacks the Apple II machine (firmware, ProDOS, interrupts,
+banking). Cost: ~40 bytes of trace per instruction and slower emulation, so
+captures are bounded by marks, entry, or done. See docs/profiling.md.

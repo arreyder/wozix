@@ -58,7 +58,7 @@ doctor: tools ## Check every prerequisite; JSON report in build/reports/doctor.j
 .PHONY: build tools asm cc65 llvm host sims
 build: asm cc65 llvm host sims firmware tools ## Build all programs (Apple II + simulator + host oracle)
 
-tools: $(TOOLS)/a2rom $(TOOLS)/a2disk $(TOOLS)/a2test $(TOOLS)/a2romdump $(TOOLS)/a2mon $(TOOLS)/a2screen
+tools: $(TOOLS)/a2rom $(TOOLS)/a2disk $(TOOLS)/a2test $(TOOLS)/a2romdump $(TOOLS)/a2mon $(TOOLS)/a2screen $(TOOLS)/a2prof
 
 $(TOOLS)/%: $(shell find cmd internal -name '*.go') go.mod
 	@mkdir -p $(TOOLS)
@@ -67,16 +67,22 @@ $(TOOLS)/%: $(shell find cmd internal -name '*.go') go.mod
 asm: $(foreach p,$(ASM_PROGS),$(BIN)/asm/$(p).sys)
 $(BIN)/asm/%.sys: $(ASM_INC) apps/hello/hello.s apps/video/*.s apps/ramworks/*.s
 	@mkdir -p $(@D)
-	$(CL65) -t none --cpu 65SC02 -C apps/common/sys.cfg -o $@ -m $(@:.sys=.map) -Ln $(@:.sys=.lbl) $(ASM_SRC_$*)
+	$(CL65) -t none --cpu 65SC02 -g -C apps/common/sys.cfg -o $@ -m $(@:.sys=.map) -Ln $(@:.sys=.lbl) -Wl --dbgfile,$(@:.sys=.dbg) $(ASM_SRC_$*)
+
+# profiler validation program: fixed placement (see apps/proftest/cycles.s)
+asm: $(BIN)/asm/proftest.sys
+$(BIN)/asm/proftest.sys: apps/proftest/cycles.s apps/proftest/proftest.cfg $(ASM_INC)
+	@mkdir -p $(@D)
+	$(CL65) -t none --cpu 65SC02 -g -C apps/proftest/proftest.cfg -o $@ -m $(@:.sys=.map) -Ln $(@:.sys=.lbl) -Wl --dbgfile,$(@:.sys=.dbg) $<
 
 cc65: $(BIN)/cc65/hello.as $(BIN)/cc65/bench.as $(BIN)/cc65/bench-c.as
 $(BIN)/cc65/hello.as: apps/hello/hello.c
 	@mkdir -p $(@D) $(BUILD)/asm/cc65
-	$(CL65) -t apple2enh -C apple2enh-system.cfg $(CC65_OPT) -o $@ -m $(@:.as=.map) -Ln $(@:.as=.lbl) $<
+	$(CL65) -t apple2enh -C apple2enh-system.cfg $(CC65_OPT) -g -o $@ -m $(@:.as=.map) -Ln $(@:.as=.lbl) -Wl --dbgfile,$(@:.as=.dbg) $<
 	$(TC)/cc65/bin/cc65 -t apple2enh $(CC65_OPT) -o $(BUILD)/asm/cc65/hello.s $<
 $(BIN)/cc65/bench.as: $(BENCH_DEPS)
 	@mkdir -p $(@D) $(BUILD)/asm/cc65
-	$(CL65) -t apple2enh -C apple2enh-system.cfg $(CC65_OPT) -DHAVE_ASM_KERNELS $(BENCH_INC) -o $@ -m $(@:.as=.map) -Ln $(@:.as=.lbl) \
+	$(CL65) -t apple2enh -C apple2enh-system.cfg $(CC65_OPT) -g -DHAVE_ASM_KERNELS $(BENCH_INC) -o $@ -m $(@:.as=.map) -Ln $(@:.as=.lbl) -Wl --dbgfile,$(@:.as=.dbg) \
 	  $(BENCH_SRC) apps/bench/platform/platform_apple2.c apps/bench/platform/cpu_probe.c apps/bench/asm/kernels65.s
 	$(TC)/cc65/bin/cc65 -t apple2enh $(CC65_OPT) $(BENCH_INC) -o $(BUILD)/asm/cc65/kernels.s apps/bench/kernels.c
 $(BIN)/cc65/bench-c.as: $(BENCH_DEPS)   # C-only build, for size comparison with LLVM-MOS
@@ -117,7 +123,7 @@ $(BIN)/firmware/romdump.sys: firmware/romdump/romdump.s apps/common/sys.cfg
 	$(CL65) -t none --cpu 65SC02 -C apps/common/sys.cfg -o $@ -m $(@:.sys=.map) $<
 $(BIN)/firmware/a2mon.sys: firmware/a2mon/a2mon.s apps/common/sys.cfg
 	@mkdir -p $(@D)
-	$(CL65) -t none --cpu 65SC02 -C apps/common/sys.cfg -o $@ -m $(@:.sys=.map) -Ln $(@:.sys=.lbl) $<
+	$(CL65) -t none --cpu 65SC02 -C apps/common/sys.cfg -o $@ -m $(@:.sys=.map) -Ln $(@:.sys=.lbl) -Wl --dbgfile,$(@:.sys=.dbg) $<
 $(BIN)/firmware/a2monr.bin: firmware/a2mon/a2mon.s firmware/a2mon/res.cfg
 	@mkdir -p $(@D)
 	$(CL65) -t none --cpu 65SC02 --asm-define RESIDENT -C firmware/a2mon/res.cfg -o $@ -m $(@:.bin=.map) $<
@@ -144,7 +150,7 @@ $(DISKS)/dhrview.po: $(BIN)/asm/dhrview.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n
 
 ##@ Disk images
 .PHONY: disk disks
-TEST_DISKS := hello-asm hello-cc65 hello-llvm bench-cc65 bench-llvm text80 hgr dhgr romdump a2mon a2monr bankprobe
+TEST_DISKS := hello-asm hello-cc65 hello-llvm bench-cc65 bench-llvm text80 hgr dhgr romdump a2mon a2monr bankprobe proftest
 disk: disks ## Build bootable ProDOS test images (one autostart program each) + DEV image
 disks: $(foreach d,$(TEST_DISKS),$(DISKS)/$(d).po) $(DISKS)/dev.po $(DISKS)/a2osx.po
 MKDISK := scripts/mkdisk.sh
@@ -152,6 +158,7 @@ $(DISKS)/hello-asm.po: $(BIN)/asm/hello.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n
 $(DISKS)/text80.po: $(BIN)/asm/text80.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n TEXT80 -s 140K sys:$<:TEXT80.SYSTEM
 $(DISKS)/hgr.po: $(BIN)/asm/hgr.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n HGR -s 140K sys:$<:HGR.SYSTEM
 $(DISKS)/bankprobe.po: $(BIN)/asm/bankprobe.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n BANKPROBE -s 140K sys:$<:PROBE.SYSTEM
+$(DISKS)/proftest.po: $(BIN)/asm/proftest.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n PROFTEST -s 140K sys:$<:PROFTEST.SYSTEM
 $(DISKS)/dhgr.po: $(BIN)/asm/dhgr.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n DHGR -s 140K sys:$<:DHGR.SYSTEM
 $(DISKS)/a2mon.po: $(BIN)/firmware/a2mon.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n A2MON -s 140K sys:$<:A2MON.SYSTEM
 # Resident monitor demo: BASIC.SYSTEM boots STARTUP, which BRUNs A2MONR and
@@ -193,6 +200,28 @@ emulator-test: disks $(TOOLS)/a2test $(TOOLS)/a2romdump ## Boot every test image
 
 bench-report: test-sim emulator-test ## Combined size/cycles/stack report -> build/reports/bench.md
 	$(TOOLS)/a2test report -out $(REPORTS)/bench.md
+
+##@ Profiling (MAME debugger trace -> emulated-cycle profiles; docs/profiling.md)
+.PHONY: profile coverage benchmark benchmark-check benchmark-baseline profile-diff
+PROG ?= proftest
+PROFILE_FLAGS = -only $(PROG) $(if $(START),-start $(START)) $(if $(STOP),-stop $(STOP)) $(if $(MEM),-mem $(MEM))
+profile: disks $(TOOLS)/a2test ## Profile one program: PROG=name [START=boot|entry|mark|mark:N] [STOP=done|end|mark:N] [MEM=io|zp|all]
+	$(TOOLS)/a2test profile $(PROFILE_FLAGS)
+
+coverage: disks $(TOOLS)/a2test ## Code coverage of one program (PROG=name), from its profile
+	$(TOOLS)/a2test profile -coverage $(PROFILE_FLAGS)
+
+benchmark: disks host $(TOOLS)/a2test ## asm vs cc65 vs LLVM-MOS: cycles/insns/stack/size/correctness -> build/reports/benchmark.{json,md}
+	$(TOOLS)/a2test benchmark
+
+benchmark-check: benchmark ## CI gate: compare with benchmarks/baseline.json under benchmarks/thresholds.json
+	$(TOOLS)/a2test bench-diff
+
+benchmark-baseline: benchmark ## Accept the current results as benchmarks/baseline.json
+	cp $(REPORTS)/benchmark.json benchmarks/baseline.json
+
+profile-diff: $(TOOLS)/a2prof ## Compare two profile summaries: BASE=a/summary.json NEW=b/summary.json [THRESHOLDS=t.json]
+	$(TOOLS)/a2prof diff -base $(BASE) -new $(NEW) $(if $(THRESHOLDS),-thresholds $(THRESHOLDS))
 
 ##@ Network storage
 .PHONY: tnfs-start tnfs-stop tnfs-test publish
