@@ -5,12 +5,15 @@
 //	a2test emu  [-report FILE]   boot every test image in MAME, check results
 //	a2test report [-out FILE]    combine reports into a Markdown table
 //	a2test publish -root DIR IMAGE...   immutable, checksummed image publish
+//	a2test tnfs-check -addr H:P -root DIR   fetch every latest image over TNFS, verify sha256
 //
 // Exit status: 0 pass, 1 fail, 3 blocked (prerequisite missing, e.g. ROMs).
 package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -26,6 +29,7 @@ import (
 	"apple2-lab/internal/bench"
 	"apple2-lab/internal/emu"
 	"apple2-lab/internal/publish"
+	"apple2-lab/internal/tnfs"
 )
 
 var root = func() string {
@@ -49,6 +53,7 @@ func main() {
 	out := fs.String("out", p("build", "reports", "bench.md"), "markdown output (report)")
 	pubRoot := fs.String("root", p("build", "tnfs-root"), "publish root (publish)")
 	jobs := fs.Int("j", 4, "parallel emulator runs")
+	addr := fs.String("addr", "127.0.0.1:16384", "TNFS server (tnfs-check)")
 	fs.Parse(os.Args[2:])
 
 	var code int
@@ -61,6 +66,8 @@ func main() {
 		code = runReport(*out)
 	case "publish":
 		code = runPublish(*pubRoot, fs.Args())
+	case "tnfs-check":
+		code = runTnfsCheck(*addr, *pubRoot)
 	default:
 		fmt.Fprintln(os.Stderr, "unknown command", cmd)
 		code = 2
@@ -532,4 +539,52 @@ func runPublish(dir string, images []string) int {
 		fmt.Printf("%s -> %s (sha256 %s)\n", img, e.Path, e.SHA256[:16])
 	}
 	return 0
+}
+
+// ---------------------------------------------------------------- tnfs
+
+func runTnfsCheck(addr, dir string) int {
+	es, err := publish.List(dir)
+	if err != nil || len(es) == 0 {
+		fmt.Fprintln(os.Stderr, "tnfs-check: nothing published", err)
+		return 1
+	}
+	latest := map[string]publish.Entry{}
+	for _, e := range es {
+		latest[e.Name] = e // List is oldest-first per name
+	}
+	c, err := tnfs.Mount(addr, "/")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "tnfs-check: mount:", err)
+		return 1
+	}
+	defer c.Close()
+	fail := 0
+	names := make([]string, 0, len(latest))
+	for n := range latest {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		e := latest[n]
+		data, err := c.ReadFile("/" + e.Path)
+		sum := sha256.Sum256(data)
+		ok := err == nil && hex.EncodeToString(sum[:]) == e.SHA256
+		status := "PASS"
+		if !ok {
+			status, fail = "FAIL", fail+1
+		}
+		fmt.Printf("%-5s tnfs://%s/%s (%d bytes) %v\n", status, addr, e.Path, len(data), errOrEmpty(err))
+	}
+	if fail > 0 {
+		return 1
+	}
+	return 0
+}
+
+func errOrEmpty(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
 }
