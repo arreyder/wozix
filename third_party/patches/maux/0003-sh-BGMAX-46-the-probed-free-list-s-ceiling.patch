@@ -1,0 +1,41 @@
+From bc7f1625b9644463ef78055dcd6d144cc319510a Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Mon, 30 Nov 2026 08:55:01 -0600
+Subject: [PATCH] sh: BGMAX 46, the probed free list's ceiling
+
+The probed kernel lists up to 46 banks (PBP_FLCAP = PCB_COUNT-2), so a
+40-row job table fills before the machine does, which the BGMAX
+comment's own rule ("the table genuinely cannot fill before the machine
+does") exists to prevent. Observed with apple2-lab's bank-count matrix
+(MAME rw3 masked to 64 banks): after 40 background jobs every further
+command line -- including a foreground `ps | wc -l` -- is refused with
+"sh: too many jobs" while free banks remain. 4*46+4 = 188 < 256 keeps
+shlex2's 8-bit arena clear loop valid.
+---
+ src/bin/sh.s | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/src/bin/sh.s b/src/bin/sh.s
+index a381bbf..c2fcc7b 100644
+--- a/src/bin/sh.s
++++ b/src/bin/sh.s
+@@ -227,9 +227,14 @@ VARVALLEN   equ   31         ;max value length (excl. NUL)
+ *--
+ *-- Costs nothing: the table lives in the `dum LIBA_BSSEND`
+ *-- arena below, so this moves an address, not a byte of sh.bin.
+-BGMAX       equ   40         ;apple2-lab: was 14, the old
++BGMAX       equ   46         ;apple2-lab: was 14, the old
+                                  ;fixed bank ceiling; banks now
+-                                 ;come from a boot-time probe
++                                 ;come from a boot-time probe and
++                                 ;its free list holds at most 46
++                                 ;(PBP_FLCAP, process.s) -- the
++                                 ;same ceiling this table tracks.
++                                 ;4*BGMAX+4 must stay < 256 (shlex2
++                                 ;zeroes the arena with an 8-bit X)
+ *-- JOB_PID's size, zeroed with the rest of the table at entry
+ *-- (RULINGS-1: a respawn that lands in a dead shell's slot
+ *-- adopts its children, and a stale pid here made JOB_REAP
+-- 
+2.53.0
+

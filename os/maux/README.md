@@ -116,3 +116,13 @@ Patches in `third_party/patches/maux/`, applied on local branch
    MAME 0.285 rw3: **35 concurrent processes** (stock v1.0: ~12, "no more
    processes"). `check-all-host`: same 4 pre-existing failures, nothing new.
    Not validated on verilogapple or real hardware.
+3. `0003` -- sh `BGMAX` 40 -> 46, the free list's own ceiling. With 64
+   banks, after 40 background jobs sh refused every further command line,
+   even a foreground `ps | wc -l` ("sh: too many jobs"), with banks free.
+
+Bank-count matrix (2026-11-30): the harness's `A2_RW_BANKS=N` masks MAME
+rw3's bank register to N banks (a model of a card decoding fewer bank
+bits; not a claim about the RamWorks IIII). Emu cases `maux-banks-N`: the
+patched kernel allows exactly min(N-1, 47) processes -- 7, 15, 31, 47, 47
+for N = 8, 16, 32, 64, 128 -- and the next spawn fails with "sh: no more
+processes", never "too many jobs".

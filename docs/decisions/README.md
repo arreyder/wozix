@@ -107,3 +107,38 @@ Lua harness cannot do this: while the CPU is halted no frame callbacks
 run. Quirks: register reads return E01 until the target description has
 been fetched; the stub serves one connection per MAME run, so reset
 restarts the session and re-arms breakpoints.
+
+## ADR-0014 The maux C SDK supplies POSIX headers, and is honest about them
+
+`sdk/maux/include` overrides each libc's `unistd.h`, `errno.h`,
+`sys/stat.h`, `signal.h` and friends (both compilers honour `-I` first;
+two LLVM-only wrappers use `#include_next`). One header set and one C
+implementation serve cc65 and LLVM-MOS. Where maux lacks a mechanism the
+SDK builds the nearest equivalent from maux calls and documents the
+difference call by call (sdk/maux/POSIX.md): `exec*` is spawn + wait +
+exit (new pid), signal handlers run when a call returns EINTR (maux holds
+caught signals), `.`/`..` are resolved in the SDK. Rejected: a full
+POSIX shim library claiming conformance, and per-libc header sets.
+
+## ADR-0015 Differential tests compare against GNU, normalise only maux text
+
+`a2test difftest` runs a command on maux in MAME and on the host and
+compares stdout, stderr, status and files. The reference is GNU coreutils
+(`gnu*` names on Ubuntu 26.04, whose plain names are uutils). The single
+normalisation is maux's own text convention (all bytes high-bit, `$8D`
+line ends); mixed output is a mismatch. Known differences are recorded
+per case and reported as KNOWN, never counted as passes. docs/difftest.md.
+
+## ADR-0016 maux keeps 47 processes; banks past the free list become a data pool
+
+On a 4 MiB RamWorks IIII (64 banks) the probed kernel (local patches
+0001-0003) runs at most 47 processes (`PCB_COUNT` 48, free list capped at
+46). Raising `PCB_COUNT` to 64 is possible (PSTAT's mode bits cap it at
+64) but grows the annex by ~1.4 KB (the per-pid cwd table alone +1 KiB)
+and every per-pid array in the kernel's tight main-memory image, for a
+47th-to-63rd process on a 1 MHz machine. The banks the free list does not
+take (16 on a 64-bank card, 80 on MAME's 128) are worth more as data
+memory: a kernel-managed pool that processes borrow through a syscall,
+which the bank-aware memory library (BACKLOG N7) builds on. Card size and
+aliasing are probed, never assumed; tests cover 8-128 banks with a MAME
+model (`A2_RW_BANKS`) that is explicitly not a model of the IIII.

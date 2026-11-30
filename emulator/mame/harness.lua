@@ -31,6 +31,7 @@
 --                   "all": also $0000-$BFFF (slow, large traces)
 --   A2_SSC_IRQ      "on": emu-run.sh sets the Super Serial Card's Interrupts
 --                   jumper via a MAME cfg file; the harness verifies it.
+--   A2_RW_BANKS     N: mask RamWorks bank numbers to N banks (test model)
 --   A2_CAPS         "off": release the IIe Caps Lock (a TOGGLE field that
 --                   MAME powers up engaged) with a simulated key press
 --   A2_MARK         hex address of the timing-mark byte (default 037C). Every
@@ -207,6 +208,22 @@ if prof_path then
         if (data & 0xff) == 2 and string.char(mem:read_u8(mailbox)) == "A" then prof_off() end
       end)
   end
+end
+
+-- A2_RW_BANKS=N (a power of two, 1-128): make MAME's RamWorks III (rw3,
+-- 128 banks) behave like a card that decodes only log2(N) bank-number
+-- bits, by masking every $C073 write. Bank number b then selects b mod N,
+-- the aliasing a smaller card with fewer decoded lines would show. This is
+-- a TEST MODEL for bank-count handling, not a claim about how any real
+-- card (the RamWorks IIII in particular) aliases.
+local rw_banks = tonumber(os.getenv("A2_RW_BANKS") or "")
+if rw_banks then
+  if rw_banks < 1 or rw_banks > 128 or (rw_banks & (rw_banks - 1)) ~= 0 then
+    error("A2_RW_BANKS: want a power of two 1-128, got " .. tostring(rw_banks))
+  end
+  local m = rw_banks - 1
+  A2_RW_MASK_TAP = mem:install_write_tap(0xc073, 0xc073, "a2lab_rwmask",
+    function(offset, data, mask) return data & m end)
 end
 
 -- Must be global: a collected tap/subscription handle removes itself.

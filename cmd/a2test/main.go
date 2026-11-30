@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -334,6 +335,7 @@ var emuCases = []emuCase{
 			}
 			return []string{"ps | wc -l line not found on screen"}
 		}},
+	mauxBanksCase(8), mauxBanksCase(16), mauxBanksCase(32), mauxBanksCase(64), mauxBanksCase(128),
 	// A2osX 0.95 stable image (padded): boots to its shell as ROOT.
 	{Name: "a2osx", Frames: 2400, Post: func(r *emu.Result) []string {
 		var bad []string
@@ -425,6 +427,48 @@ var mauxProcEnv = []string{"A2_CAPS=off", "A2_KEY_DELAY=1200", "A2_POST_FRAMES=3
 
 func mauxProcKeys() string {
 	return strings.Repeat("sleep 300 &\r", 30) + "ps | wc -l\r"
+}
+
+// mauxBanksCase: the locally patched maux (third_party/patches/maux) on a
+// RamWorks with n banks (MAME rw3 masked by the harness's A2_RW_BANKS: a
+// test model of a card decoding fewer bank bits, not of any real card;
+// n=128 is rw3 unmasked). The kernel's probe should allow min(n-1, 47)
+// processes: fill all but the two `ps | wc -l` needs with background
+// sleeps, check the row count (processes + header), then start three more
+// sleeps: two fit, the third must hit the bank limit, never sh's job table.
+func mauxBanksCase(n int) emuCase {
+	c := min(n-1, 47)
+	k := c - 5 // init, idle, sh, ps, wc
+	env := []string{"A2_CAPS=off", "A2_KEY_DELAY=1200", "A2_POST_FRAMES=3600"}
+	if n < 128 {
+		env = append(env, fmt.Sprintf("A2_RW_BANKS=%d", n))
+	}
+	return emuCase{Name: fmt.Sprintf("maux-banks-%d", n), Frames: 900 + 300*k, Disk: "build/disks/maux-patched.po",
+		Env:  env,
+		Keys: strings.Repeat("sleep 300 &\r", k) + "ps | wc -l\r{w:900}" + strings.Repeat("sleep 300 &\r", 3) + "echo BANKS-DONE\r",
+		Post: func(r *emu.Result) []string {
+			txt := r.ScreenText()
+			var bad []string
+			if !strings.Contains(txt, "BANKS-DONE") {
+				return []string{"run did not finish"}
+			}
+			rows := ""
+			for i, l := range r.Screen {
+				if strings.HasSuffix(l, "$ ps | wc -l") && i+1 < len(r.Screen) {
+					rows = strings.TrimSpace(r.Screen[i+1])
+				}
+			}
+			if rows != strconv.Itoa(c+1) {
+				bad = append(bad, fmt.Sprintf("ps | wc -l = %q, want %d (%d processes)", rows, c+1, c))
+			}
+			if n := strings.Count(txt, "sh: no more processes"); n != 1 {
+				bad = append(bad, fmt.Sprintf("\"no more processes\" %d times, want 1 (the third extra sleep)", n))
+			}
+			if strings.Contains(txt, "too many jobs") {
+				bad = append(bad, "sh's job table filled before the banks did")
+			}
+			return bad
+		}}
 }
 
 func checkRomdump(r *emu.Result) []string {
