@@ -169,7 +169,7 @@ $(BIN)/maux-llvm/%.bin: apps/maux/%.c $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o s
 
 MAUX_APPS := chello cfile cproc cposix
 # programs needing the locally patched kernel (SYS_POOL): maux-pool.po
-MAUX_POOL_APPS := cbank bsort nget rgrep
+MAUX_POOL_APPS := cbank bsort nget rgrep anc ctcp
 maux-apps: $(foreach a,$(MAUX_APPS),$(BIN)/maux/$(a).bin $(BIN)/maux-llvm/$(a).bin) $(DISKS)/maux-sdk.po
 # maux 1.0 release image + cc65-built programs in /BIN (needs make third-party)
 $(DISKS)/maux-sdk.po: third_party/cache/maux-1.0.po $(foreach a,$(MAUX_APPS),$(BIN)/maux/$(a).bin $(BIN)/maux-llvm/$(a).bin) $(TOOLS)/a2disk
@@ -181,9 +181,12 @@ $(DISKS)/maux-sdk.po: third_party/cache/maux-1.0.po $(foreach a,$(MAUX_APPS),$(B
 	$(TOOLS)/a2disk normalize $@.tmp
 	mv $@.tmp $@
 # locally patched maux (third_party/patches/maux, incl. SYS_POOL) + pool programs
-$(DISKS)/maux-pool.po: $(DISKS)/maux-patched.po $(foreach a,$(MAUX_POOL_APPS),$(BIN)/maux/$(a).bin $(BIN)/maux-llvm/$(a).bin) benchmarks/fixtures/words1k.txt $(TOOLS)/a2disk
+$(DISKS)/maux-pool.po: $(DISKS)/maux-patched.po $(foreach a,$(MAUX_POOL_APPS),$(BIN)/maux/$(a).bin $(BIN)/maux-llvm/$(a).bin) benchmarks/fixtures/words1k.txt benchmarks/fixtures/rand4k.bin $(TOOLS)/a2disk
 	cp $< $@.tmp
 	$(TC)/bin/acx import -d $@.tmp --raw -t TXT --dir=TMP -n W1 benchmarks/fixtures/words1k.txt >/dev/null
+	head -c 768 benchmarks/fixtures/rand4k.bin > $@.netin
+	$(TC)/bin/acx import -d $@.tmp --raw -t BIN --dir=TMP -n NETIN $@.netin >/dev/null
+	rm -f $@.netin
 	for a in $(MAUX_POOL_APPS); do \
 	  $(TC)/bin/acx import -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n $$a $(BIN)/maux/$$a.bin >/dev/null || exit 1; \
 	  $(TC)/bin/acx import -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n l$$a $(BIN)/maux-llvm/$$a.bin >/dev/null || exit 1; done
@@ -320,7 +323,7 @@ emulator: disks ## Boot the DEV image in MAME headless; screenshot in build/emu/
 	scripts/emu-run.sh -i $(DISKS)/dev.po -o $(BUILD)/emu/dev -f 240
 	@sed '/^ *$$/d' $(BUILD)/emu/dev/screen.txt
 
-emulator-test: disks $(TOOLS)/a2test $(TOOLS)/a2romdump $(TOOLS)/a2mon $(TOOLS)/a2pcap ## Boot every test image in MAME, check mailbox/screen (needs ROMs)
+emulator-test: disks $(TOOLS)/a2test $(TOOLS)/a2romdump $(TOOLS)/a2mon $(TOOLS)/a2pcap $(TOOLS)/a2netgw ## Boot every test image in MAME, check mailbox/screen (needs ROMs)
 	$(TOOLS)/a2test emu -report $(REPORTS)/emulator.json
 
 bench-report: test-sim emulator-test ## Combined size/cycles/stack report -> build/reports/bench.md

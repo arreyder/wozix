@@ -125,11 +125,15 @@ local. [Patch directory](../../third_party/patches/maux/)
    pool lent whole to processes (ALLOC/FREE/READ/WRITE/COPY/STAT,
    range- and owner-checked, reclaimed at exit). [ADR-0017](../../docs/decisions/README.md)
 5. `0005` adds `SYS_NET` (28) and SSC interrupt-driven receive for the
-   local play image. `a2netgw` v2 and the SDK use it for byte-exact HTTPS
+   local play image. `a2netgw` and the SDK use it for byte-exact HTTPS
    and concurrent requests in MAME. [Networking design](../../docs/architecture/networking.md)
+6. `0006` reserves the SSC lock for a waiting process at release.
+   Cancellation and process reap remove waiters and release held locks.
+   A peer can skip an unclaimed handoff after 16 ticks. The play kernel's
+   flat image grows by 164 bytes, to 32,720 bytes.
 
 `check-all-host` returned 25 passes and the same four failures listed
-above for stock, patches 0001–0004, and patches 0001–0005. NAS self-build
+above for stock, patches 0001–0004, 0001–0005 and 0001–0006. NAS self-build
 and KLEDGER passed with the full patch set. The physical SSC and RAMWorks
 IIII still need qualification. [Regression results](../../docs/HANDOFF.md#regression-results)
 

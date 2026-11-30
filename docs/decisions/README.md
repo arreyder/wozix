@@ -170,3 +170,15 @@ Apple. A 6551 can retain one byte while maux has interrupts masked. The
 paced-byte protocol also works when MAME runs faster than wall time or
 pauses between host writes. Pinning a larger wall-time gap still caused
 receive overruns. See `docs/architecture/networking.md`.
+
+## ADR-0019 Separate TCP connection lifetime from serial exchanges (2026-11-30)
+
+Each frame owns the SSC until its paced reply completes or expires. Give
+contending processes a round-robin kernel handoff. Keep TCP connection
+state on the allowlisted gateway, with bounded queues and replay scoped to
+an exact request and epoch. V3 widens the generation and sequence checks.
+The native SDK owns one handle per process for now. Preserve existing
+file-descriptor semantics until the kernel can track network reference
+counts across duplication and fork. Keep A2MON and native serial shells
+in exclusive SSC modes, and design SSH behind host-owned credentials
+only after the TCP lifecycle is established.

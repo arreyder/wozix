@@ -1,5 +1,5 @@
 // a2netgw: the serial network gateway for Apple II programs (internal/netgw,
-// protocol v2). It listens for the emulator's SSC socket (or a serial
+// protocol v3). It listens for the emulator's SSC socket (or a serial
 // adapter bridged to TCP) and carries out network requests under an
 // explicit destination policy.
 //
@@ -16,6 +16,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"flag"
+	"io"
 	"log"
 	"net"
 	"os"
@@ -23,8 +24,17 @@ import (
 	"strings"
 	"time"
 
+	"go.bug.st/serial"
+
 	"apple2-lab/internal/netgw"
 )
+
+type stdioLink struct {
+	io.Reader
+	io.Writer
+}
+
+func (stdioLink) Close() error { return nil }
 
 type allowFlag []netgw.Rule
 
@@ -54,6 +64,8 @@ func (a *allowFlag) Set(v string) error {
 
 func main() {
 	addr := flag.String("listen", "127.0.0.1:6502", "TCP address to listen on")
+	stdio := flag.Bool("stdio", false, "serve a serial bridge over stdin and stdout")
+	device := flag.String("serial", "", "exclusively open a local serial device at 9600 8N1")
 	cfgPath := flag.String("config", "", "JSON policy file: {\"allow\":[{\"host\":...,\"cidr\":...,\"ports\":[...]}]}")
 	caPath := flag.String("ca", "", "PEM file of extra trusted root certificates")
 	idle := flag.Duration("idle", 120*time.Second, "close connections idle this long")
@@ -61,6 +73,9 @@ func main() {
 	var allow allowFlag
 	flag.Var(&allow, "allow", "allowed destination HOST[:PORTS] or CIDR[:PORTS] (repeatable)")
 	flag.Parse()
+	if *stdio && *device != "" {
+		log.Fatal("choose one of -stdio or -serial")
+	}
 
 	cfg := netgw.Config{IdleTimeout: *idle}
 	if *cfgPath != "" {
@@ -92,6 +107,23 @@ func main() {
 	}
 	if *verbose {
 		cfg.Log = log.Printf
+	}
+	if *stdio || *device != "" {
+		var link io.ReadWriteCloser = stdioLink{os.Stdin, os.Stdout}
+		if *device != "" {
+			port, err := serial.Open(*device, &serial.Mode{BaudRate: 9600, DataBits: 8})
+			if err != nil {
+				log.Fatal(err)
+			}
+			link = port
+		}
+		g := netgw.New(cfg)
+		err := g.Serve(link)
+		g.Close()
+		if err != nil && err != io.EOF {
+			log.Fatal(err)
+		}
+		return
 	}
 	l, err := net.Listen("tcp", *addr)
 	if err != nil {

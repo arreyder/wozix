@@ -108,6 +108,8 @@ local function markval(spec)
 end
 local prof_start_mark = markval(prof_start)
 local prof_stop_mark = markval(prof_stop)
+local prof_start_frame = tonumber(prof_start:match("^frame:(%d+)$"))
+local prof_stop_frame = tonumber(prof_stop:match("^frame:(%d+)$"))
 local dbg = manager.machine.debugger
 
 local rwbank = 0
@@ -310,6 +312,8 @@ end
 A2_FRAME_SUB = emu.add_machine_frame_notifier(function()
   if done then return end
   frame = frame + 1
+  if prof_path and frame == prof_start_frame then prof_on() end
+  if prof_path and frame == prof_stop_frame then prof_off() end
   if caps_field then
     -- Toggle fields flip on a press transition: press on frame 3, release on 6.
     if frame == 3 then caps_field:set_value(1) end

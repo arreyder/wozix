@@ -13,7 +13,7 @@ a pinned revision into git-ignored directories (`toolchains/.src`,
 | ii-pix | github.com/KrisKennaway/ii-pix | BSD-2-Clause | f55e878b8eb2643d040c683110e263074f0c8ab6 | toolchains/.src/ii-pix + iipix-venv | `patches/ii-pix/0001-lazy-import-pygame.patch` |
 | MAME | mamedev.org (Ubuntu package) | GPL-2.0+ (mostly BSD-3) | 0.285+dfsg1-1 | container apple2-lab:dev | - |
 | ProDOS 8 2.4.3 | prodos8.com (via AppleWin@d3c98ba) | freely distributed by its maintainer; Apple copyright | sha256 398d333c... | third_party/cache | - |
-| maux | github.com/maux-os/maux | MIT | v1.0 (599db10); release image sha256 2fa8e7fb... | third_party/src/maux, third_party/cache | [0001–0005](patches/maux/) in the patched play image |
+| maux | github.com/maux-os/maux | MIT | v1.0 (599db10); release image sha256 2fa8e7fb... | third_party/src/maux, third_party/cache | [0001–0006](patches/maux/) in the patched play image |
 | A2osX | github.com/A2osX/A2osX | see repo | f3fe66f; STABLE.32MB.po sha256 552694ee... | third_party/cache | - |
 | merlin32 | github.com/lscharen/merlin32 | see repo | v1.1.10 tarball sha256 79e184ff... | toolchains/.install/maux-tools | - |
 | ACME | sourceforge acme-crossass | GPL-2.0 | svn r266 (0.97 "Zem"), source hash in os/maux/build.sh | toolchains/.install/maux-tools | - |

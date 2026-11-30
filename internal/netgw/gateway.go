@@ -20,10 +20,12 @@ package netgw
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -31,6 +33,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -98,6 +101,7 @@ const (
 	PollOut  = 1 << 1
 	PollHup  = 1 << 2
 	PollErr  = 1 << 3
+	PollFin  = 1 << 4 // upstream write side has sent FIN
 	PollNval = 1 << 7
 )
 
@@ -111,15 +115,16 @@ const (
 
 // Config bounds the gateway. Zero values take the defaults.
 type Config struct {
-	Policy      Policy
-	MaxConns    int           // total open connections (8)
-	MaxPerPid   int           // per Apple process (4)
-	BufSize     int           // bytes buffered from the remote per connection (16384)
-	OutSize     int           // bytes queued toward the remote per connection (4096)
-	IdleTimeout time.Duration // close a connection nobody asked about for this long (120s)
-	DialTimeout time.Duration // (10s)
-	RootCAs     *x509.CertPool
-	Log         func(string, ...any)
+	Policy       Policy
+	MaxConns     int           // total open connections (8)
+	MaxPerPid    int           // per Apple process (4)
+	BufSize      int           // bytes buffered from the remote per connection (16384)
+	OutSize      int           // bytes queued toward the remote per connection (4096)
+	IdleTimeout  time.Duration // close a connection nobody asked about for this long (120s)
+	DialTimeout  time.Duration // (10s)
+	WriteTimeout time.Duration // bound a stalled remote TCP write (30s)
+	RootCAs      *x509.CertPool
+	Log          func(string, ...any)
 }
 
 func (c *Config) defaults() {
@@ -141,6 +146,9 @@ func (c *Config) defaults() {
 	if c.DialTimeout == 0 {
 		c.DialTimeout = 10 * time.Second
 	}
+	if c.WriteTimeout == 0 {
+		c.WriteTimeout = 30 * time.Second
+	}
 }
 
 // Stats are cumulative counters plus the current connection count.
@@ -149,13 +157,13 @@ type Stats struct {
 	BytesToApple, BytesFromApple                                    uint64
 	Active                                                          int
 	MaxActive                                                       int
+	MaxRxBuffered, MaxTxBuffered                                    uint64
+	NoBuffers                                                       uint64
 }
 
 type session struct {
-	seq     int // last sequence number, -1 = none
-	cmd     byte
-	reply   Frame
-	created time.Time
+	last  *Frame
+	reply Frame
 }
 
 type conn struct {
@@ -167,6 +175,7 @@ type conn struct {
 	out        []byte
 	eof        bool
 	shutWr     bool
+	fin        bool
 	errCode    byte
 	state      byte
 	httpStatus int
@@ -176,32 +185,45 @@ type conn struct {
 	closed     bool
 }
 
-// Gateway serves protocol v2.
+// Gateway serves the serial network protocol.
 type Gateway struct {
-	cfg      Config
-	client   *http.Client
-	dial     func(ctx context.Context, network, addr string) (net.Conn, error)
-	mu       sync.Mutex
-	epoch    byte
-	sessions map[byte]*session
-	conns    map[byte]*conn
-	next     byte
-	stats    Stats
-	downTill time.Time
-	stop     chan struct{}
-	toApple  atomic.Uint64
-	fromApp  atomic.Uint64
+	requestMu sync.Mutex // serialize transactions with restart and shutdown
+	cfg       Config
+	client    *http.Client
+	dial      func(ctx context.Context, network, addr string) (net.Conn, error)
+	mu        sync.Mutex
+	epoch     uint32
+	sessions  map[byte]*session
+	conns     map[byte]*conn
+	next      byte
+	stats     Stats
+	downTill  time.Time
+	stop      chan struct{}
+	closed    bool
+	toApple   atomic.Uint64
+	fromApp   atomic.Uint64
+	maxRx     atomic.Uint64
+	maxTx     atomic.Uint64
 }
 
 // New starts a gateway (and its idle reaper; Close stops it).
 func New(cfg Config) *Gateway {
 	cfg.defaults()
+	cfg.Policy.Allow = slices.Clone(cfg.Policy.Allow)
+	for i := range cfg.Policy.Allow {
+		cfg.Policy.Allow[i].Ports = slices.Clone(cfg.Policy.Allow[i].Ports)
+	}
 	g := &Gateway{cfg: cfg, sessions: map[byte]*session{}, conns: map[byte]*conn{}, stop: make(chan struct{})}
 	g.dial = cfg.Policy.Dialer(cfg.DialTimeout, nil)
 	tr := &http.Transport{
-		DialContext:     g.dial,
-		Proxy:           nil, // never route through an environment proxy
-		TLSClientConfig: &tls.Config{RootCAs: cfg.RootCAs, MinVersion: tls.VersionTLS12},
+		DialContext:            g.dial,
+		Proxy:                  nil, // never route through an environment proxy
+		TLSClientConfig:        &tls.Config{RootCAs: cfg.RootCAs, MinVersion: tls.VersionTLS12},
+		TLSHandshakeTimeout:    cfg.DialTimeout,
+		ResponseHeaderTimeout:  cfg.DialTimeout,
+		MaxResponseHeaderBytes: 64 * 1024,
+		MaxIdleConns:           cfg.MaxConns,
+		IdleConnTimeout:        cfg.IdleTimeout,
 	}
 	g.client = &http.Client{Transport: tr, CheckRedirect: func(r *http.Request, via []*http.Request) error {
 		if len(via) >= 5 {
@@ -209,6 +231,12 @@ func New(cfg Config) *Gateway {
 		}
 		if r.URL.Scheme != "http" && r.URL.Scheme != "https" {
 			return fmt.Errorf("redirect to %s: %w", r.URL.Scheme, ErrDenied)
+		}
+		if via[len(via)-1].URL.Scheme == "https" && r.URL.Scheme == "http" {
+			return fmt.Errorf("redirect would downgrade TLS: %w", ErrDenied)
+		}
+		if !g.cfg.Policy.MayAllow(r.URL.Hostname(), httpPort(r.URL)) {
+			return ErrDenied
 		}
 		return nil
 	}}
@@ -224,22 +252,39 @@ func (g *Gateway) logf(f string, a ...any) {
 }
 
 func (g *Gateway) newEpoch() {
-	var b [1]byte
-	for b[0] == 0 || b[0] == g.epoch {
+	var b [4]byte
+	var epoch uint32
+	for epoch == 0 || epoch == g.epoch {
 		rand.Read(b[:])
+		epoch = binary.LittleEndian.Uint32(b[:])
 	}
-	g.epoch = b[0]
+	g.epoch = epoch
 }
 
 // Close stops the reaper and every connection.
 func (g *Gateway) Close() {
+	g.requestMu.Lock()
+	defer g.requestMu.Unlock()
+	if g.closed {
+		return
+	}
+	g.closed = true
 	close(g.stop)
-	g.Restart()
+	g.restart()
+	g.client.CloseIdleConnections()
 }
 
 // Restart forgets every session and connection and picks a new epoch, as a
 // restarted gateway process would. Clients see StConnReset and say HELLO.
 func (g *Gateway) Restart() {
+	g.requestMu.Lock()
+	defer g.requestMu.Unlock()
+	if !g.closed {
+		g.restart()
+	}
+}
+
+func (g *Gateway) restart() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	for _, c := range g.conns {
@@ -253,10 +298,12 @@ func (g *Gateway) Restart() {
 // Down makes the gateway ignore every request for d, then restart: a
 // gateway that died and came back. A test hook.
 func (g *Gateway) Down(d time.Duration) {
-	g.mu.Lock()
-	g.downTill = time.Now().Add(d)
-	g.mu.Unlock()
-	time.AfterFunc(d, g.Restart)
+	g.requestMu.Lock()
+	defer g.requestMu.Unlock()
+	if !g.closed {
+		g.restart()
+		g.downTill = time.Now().Add(d)
+	}
 }
 
 // Stats returns a snapshot.
@@ -266,6 +313,7 @@ func (g *Gateway) Stats() Stats {
 	s := g.stats
 	s.Active = len(g.conns)
 	s.BytesToApple, s.BytesFromApple = g.toApple.Load(), g.fromApp.Load()
+	s.MaxRxBuffered, s.MaxTxBuffered = g.maxRx.Load(), g.maxTx.Load()
 	return s
 }
 
@@ -298,13 +346,14 @@ func (g *Gateway) closeLocked(c *conn) {
 	c.mu.Lock()
 	c.closed = true
 	c.state = StateClosed
+	rc := c.remote
 	c.cond.Broadcast()
 	c.mu.Unlock()
 	if c.cancel != nil {
 		c.cancel()
 	}
-	if c.remote != nil {
-		c.remote.Close()
+	if rc != nil {
+		rc.Close()
 	}
 }
 
@@ -315,11 +364,12 @@ func reply(req *Frame, payload ...byte) Frame {
 // Handle executes one request and returns its reply. ok is false when the
 // gateway is down and sends nothing.
 func (g *Gateway) Handle(req *Frame) (Frame, bool) {
-	g.mu.Lock()
-	if time.Now().Before(g.downTill) {
-		g.mu.Unlock()
+	g.requestMu.Lock()
+	defer g.requestMu.Unlock()
+	if g.closed || time.Now().Before(g.downTill) {
 		return Frame{}, false
 	}
+	g.mu.Lock()
 	g.stats.Requests++
 	epoch := g.epoch
 	g.mu.Unlock()
@@ -342,7 +392,7 @@ func (g *Gateway) handle(req *Frame) Frame {
 				g.closeLocked(c)
 			}
 		}
-		g.sessions[req.Pid] = &session{seq: -1, created: time.Now()}
+		g.sessions[req.Pid] = &session{}
 		g.mu.Unlock()
 		caps := CapTCP | CapHTTP | CapHTTPS | CapPoll | CapHalf
 		return reply(req, StSuccess, Version, MaxRead, byte(g.cfg.MaxConns), byte(g.cfg.MaxPerPid), byte(caps), byte(caps>>8))
@@ -352,7 +402,11 @@ func (g *Gateway) handle(req *Frame) Frame {
 		g.mu.Unlock()
 		return reply(req, StConnReset)
 	}
-	if int(req.Seq) == s.seq && req.Cmd == s.cmd {
+	if prev := s.last; prev != nil && req.Seq == prev.Seq {
+		if req.Cmd != prev.Cmd || req.Conn != prev.Conn || !bytes.Equal(req.Payload, prev.Payload) {
+			g.mu.Unlock()
+			return reply(req, StInvalidCommand)
+		}
 		g.stats.Replays++
 		r := s.reply
 		g.mu.Unlock()
@@ -361,9 +415,9 @@ func (g *Gateway) handle(req *Frame) Frame {
 	g.mu.Unlock()
 	r := g.exec(req)
 	g.mu.Lock()
-	if s := g.sessions[req.Pid]; s != nil {
-		s.seq, s.cmd, s.reply = int(req.Seq), req.Cmd, r
-	}
+	last := *req
+	last.Payload = bytes.Clone(req.Payload)
+	s.last, s.reply = &last, r
 	g.mu.Unlock()
 	return r
 }
@@ -394,6 +448,9 @@ func (g *Gateway) exec(req *Frame) Frame {
 		s := g.Stats()
 		return reply(req, StSuccess, byte(s.Active), byte(s.Opens), byte(s.Opens>>8), byte(s.Replays), byte(s.Replays>>8), byte(s.Denied), byte(s.IdleClosed))
 	case CmdPoll:
+		if len(p) >= MaxPayload {
+			return reply(req, StInvalidCommand)
+		}
 		out := []byte{StSuccess}
 		for _, id := range p {
 			out = append(out, g.pollOne(req.Pid, id))
@@ -464,6 +521,7 @@ func (g *Gateway) exec(req *Frame) Frame {
 		}
 		n := min(len(p), g.cfg.OutSize-len(c.out))
 		c.out = append(c.out, p[:n]...)
+		recordPeak(&g.maxTx, len(c.out))
 		c.cond.Broadcast()
 		g.fromApp.Add(uint64(n))
 		return reply(req, StSuccess, byte(n))
@@ -472,9 +530,12 @@ func (g *Gateway) exec(req *Frame) Frame {
 			return reply(req, StNotImplemented)
 		}
 		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.errCode != 0 {
+			return reply(req, c.errCode)
+		}
 		c.shutWr = true
 		c.cond.Broadcast()
-		c.mu.Unlock()
 		return reply(req, StSuccess)
 	}
 	return reply(req, StInvalidCommand)
@@ -494,7 +555,7 @@ func (g *Gateway) pollOne(pid, id byte) byte {
 	if len(c.in) > 0 || c.eof || c.errCode != 0 {
 		f |= PollIn
 	}
-	if c.tcp && c.state == StateOpen && !c.shutWr && len(c.out) < g.cfg.OutSize {
+	if c.tcp && (c.state == StateOpen || c.state == StateEOF) && !c.shutWr && len(c.out) < g.cfg.OutSize {
 		f |= PollOut
 	}
 	if c.eof && len(c.in) == 0 {
@@ -503,7 +564,21 @@ func (g *Gateway) pollOne(pid, id byte) byte {
 	if c.errCode != 0 {
 		f |= PollErr
 	}
+	if c.fin {
+		f |= PollFin
+	}
 	return f
+}
+
+func httpPort(u *url.URL) int {
+	if port := u.Port(); port != "" {
+		n, _ := strconv.Atoi(port)
+		return n
+	}
+	if u.Scheme == "https" {
+		return 443
+	}
+	return 80
 }
 
 // open validates and registers a connection, then connects in the
@@ -542,7 +617,7 @@ func (g *Gateway) open(pid byte, spec string) (byte, byte) {
 		g.mu.Lock()
 		g.stats.Denied++
 		g.mu.Unlock()
-		g.logf("pid %d: %s denied by policy", pid, spec)
+		g.logf("pid %d: %s denied by policy", pid, u.Host)
 		return StAccessDenied, 0
 	}
 	g.mu.Lock()
@@ -554,6 +629,7 @@ func (g *Gateway) open(pid byte, spec string) (byte, byte) {
 		}
 	}
 	if len(g.conns) >= g.cfg.MaxConns || mine >= g.cfg.MaxPerPid {
+		g.stats.NoBuffers++
 		return StNoBuffers, 0
 	}
 	id := g.next
@@ -575,7 +651,7 @@ func (g *Gateway) open(pid byte, spec string) (byte, byte) {
 	if len(g.conns) > g.stats.MaxActive {
 		g.stats.MaxActive = len(g.conns)
 	}
-	g.logf("pid %d: conn %d %s", pid, id, spec)
+	g.logf("pid %d: conn %d %s://%s", pid, id, scheme, u.Host)
 	if c.tcp {
 		go g.runTCP(ctx, c, net.JoinHostPort(u.Hostname(), port))
 	} else {
@@ -601,6 +677,8 @@ func errCode(err error) byte {
 		return StConnRefused
 	case errors.Is(err, syscall.ECONNRESET):
 		return StConnReset
+	case errors.Is(err, syscall.EPIPE), errors.Is(err, io.ErrClosedPipe):
+		return StNotConnected
 	case errors.Is(err, os.ErrDeadlineExceeded), errors.Is(err, context.DeadlineExceeded):
 		return StSocketTimeout
 	}
@@ -625,38 +703,54 @@ func httpCode(code int) byte {
 
 func (c *conn) fail(code byte) {
 	c.mu.Lock()
-	if c.errCode == 0 {
-		c.errCode = code
+	if c.closed || c.errCode != 0 {
+		c.mu.Unlock()
+		return
 	}
+	c.errCode = code
 	c.state = StateClosed
+	rc := c.remote
 	c.cond.Broadcast()
 	c.mu.Unlock()
+	c.cancel()
+	if rc != nil {
+		rc.Close()
+	}
+}
+
+func recordPeak(dst *atomic.Uint64, n int) {
+	for old := dst.Load(); uint64(n) > old; old = dst.Load() {
+		if dst.CompareAndSwap(old, uint64(n)) {
+			return
+		}
+	}
 }
 
 // push appends data, waiting while the buffer is full (backpressure: the
 // remote is not read until the Apple drains it).
-func (c *conn) push(data []byte, max int) bool {
+func (g *Gateway) push(c *conn, data []byte) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for len(data) > 0 {
-		for len(c.in) >= max && !c.closed {
+		for len(c.in) >= g.cfg.BufSize && !c.closed && c.errCode == 0 {
 			c.cond.Wait()
 		}
-		if c.closed {
+		if c.closed || c.errCode != 0 {
 			return false
 		}
-		n := min(len(data), max-len(c.in))
+		n := min(len(data), g.cfg.BufSize-len(c.in))
 		c.in = append(c.in, data[:n]...)
+		recordPeak(&g.maxRx, len(c.in))
 		data = data[n:]
 	}
 	return true
 }
 
 func (g *Gateway) pump(c *conn, r io.Reader) {
-	buf := make([]byte, 4096)
+	buf := make([]byte, min(4096, g.cfg.BufSize))
 	for {
 		n, err := r.Read(buf)
-		if n > 0 && !c.push(buf[:n], g.cfg.BufSize) {
+		if n > 0 && !g.push(c, buf[:n]) {
 			return
 		}
 		if err == io.EOF {
@@ -670,12 +764,7 @@ func (g *Gateway) pump(c *conn, r io.Reader) {
 			return
 		}
 		if err != nil {
-			c.mu.Lock()
-			closed := c.closed
-			c.mu.Unlock()
-			if !closed {
-				c.fail(errCode(err))
-			}
+			c.fail(errCode(err))
 			return
 		}
 	}
@@ -687,7 +776,7 @@ func (g *Gateway) runHTTP(ctx context.Context, c *conn, u string) {
 		c.fail(StInvalidDevspec)
 		return
 	}
-	req.Header.Set("User-Agent", "apple2-lab-netgw/2")
+	req.Header.Set("User-Agent", "apple2-lab-netgw/"+strconv.Itoa(Version))
 	resp, err := g.client.Do(req)
 	if err != nil {
 		if errors.Is(err, ErrDenied) {
@@ -736,28 +825,46 @@ func (g *Gateway) runTCP(ctx context.Context, c *conn, addr string) {
 	// writer: drain c.out to the remote; half-close after shutdown
 	for {
 		c.mu.Lock()
-		for len(c.out) == 0 && !c.shutWr && !c.closed {
+		for len(c.out) == 0 && !c.shutWr && !c.closed && c.errCode == 0 {
 			c.cond.Wait()
 		}
-		if c.closed {
+		if c.closed || c.errCode != 0 {
 			c.mu.Unlock()
 			return
 		}
 		if len(c.out) == 0 && c.shutWr {
 			c.mu.Unlock()
-			if tc, ok := rc.(*net.TCPConn); ok {
-				tc.CloseWrite()
+			if tcp, ok := rc.(interface{ CloseWrite() error }); ok {
+				if err := tcp.CloseWrite(); err != nil {
+					c.fail(errCode(err))
+					return
+				}
+			} else {
+				c.fail(StNotImplemented)
+				return
 			}
+			c.mu.Lock()
+			c.fin = true
+			c.mu.Unlock()
 			return
 		}
-		data := append([]byte(nil), c.out...)
-		c.out = c.out[:0]
-		c.cond.Broadcast()
+		// Keep in-flight bytes in the queue until the socket accepts
+		// them so a blocked writer still counts toward the limit.
+		data := c.out
 		c.mu.Unlock()
-		if _, err := rc.Write(data); err != nil {
+		rc.SetWriteDeadline(time.Now().Add(g.cfg.WriteTimeout))
+		n, err := rc.Write(data)
+		if err != nil {
 			c.fail(errCode(err))
 			return
 		}
+		if n == 0 {
+			c.fail(StGeneral)
+			return
+		}
+		c.mu.Lock()
+		c.out = c.out[n:]
+		c.mu.Unlock()
 	}
 }
 
@@ -768,6 +875,7 @@ func (g *Gateway) Serve(rw io.ReadWriteCloser) error {
 	defer rw.Close()
 	reader := bufio.NewReader(rw)
 	var pending []byte
+	var generation uint32
 	var paused, credit bool
 	dec := &Decoder{Flow: func(xon bool) { paused = !xon }}
 	for {
@@ -785,9 +893,17 @@ func (g *Gateway) Serve(rw io.ReadWriteCloser) error {
 			pending, paused, credit = nil, false, false
 			if r, ok := g.Handle(f); ok {
 				pending = Encode(r)
+				generation = r.Epoch
 			}
 		}
 		if credit && !paused && len(pending) > 0 {
+			g.mu.Lock()
+			stale := generation != g.epoch
+			g.mu.Unlock()
+			if stale {
+				pending = nil
+				continue
+			}
 			if _, err := rw.Write(pending[:1]); err != nil {
 				return err
 			}

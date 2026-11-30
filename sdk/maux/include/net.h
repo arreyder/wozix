@@ -4,7 +4,7 @@
  * connected, error), READ, WRITE, CLOSE -- so the 6502 never does TCP,
  * TLS or HTTP itself.
  *
- * Transport: a2netgw v2 over a Super Serial Card detected at boot by
+ * Transport: a2netgw v3 over a Super Serial Card detected at boot by
  * maux. The patched play kernel receives via IRQ into /dev/ttya0, and
  * the SDK sleeps while waiting for replies or data. A short line lock
  * serializes individual exchanges, so processes may overlap remote I/O.
@@ -26,7 +26,17 @@ struct net_status {
 int net_open(const char *devicespec);       /* "N:HTTP://..." or a bare URL */
 int net_status(struct net_status *st);
 int net_read(void *buf, unsigned n);        /* bytes read, 0 at end, -1 on error */
-int net_write(const void *buf, unsigned n);  /* TCP, possibly a short write */
+int net_write(const void *buf, unsigned n);  /* TCP bytes queued, 0 if full */
+int net_shutdown_write(void);               /* TCP FIN after queued bytes */
+int net_poll(void);                         /* readiness bits, or -1 */
+#define NET_POLL_IN  0x01
+#define NET_POLL_OUT 0x02
+#define NET_POLL_HUP 0x04
+#define NET_POLL_ERR 0x08
+#define NET_POLL_FIN 0x10                          /* queued transmit drained and FIN sent */
+#define NET_POLL_NVAL 0x80
+void net_set_timeout(unsigned ticks);       /* connect/read progress, 0 restores default */
+int net_cancel(void);                       /* release connection and resync on next open */
 int net_close(void);
 unsigned char net_error(void);
 unsigned long net_frames(void);             /* request frames sent (incl. retries) */

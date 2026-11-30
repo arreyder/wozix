@@ -1,11 +1,14 @@
 package netgw
 
-import "errors"
+import (
+	"encoding/binary"
+	"errors"
+)
 
-// Wire format, protocol version 2 (docs/architecture/networking.md).
+// Wire format, protocol version 3 (docs/architecture/networking.md).
 //
 //	$7E  escaped(body)  $7E
-//	body = ver<<4|svc, pid, seq, cmd, conn, epoch, payload..., crc hi, crc lo
+//	body = ver<<4|svc, pid, seq (LE16), cmd, conn, epoch (LE32), payload..., crc hi, crc lo
 //
 // Escape $7E, $7D, $11 (XON), $13 (XOFF), and $16 (one-byte reply credit)
 // as $7D, b^$20. Raw $11/$13/$16 are out-of-band controls.
@@ -13,9 +16,9 @@ import "errors"
 // body before the CRC. A reply carries cmd|$80, the request's pid, seq and
 // conn, and the gateway's epoch; its payload starts with a status byte.
 const (
-	Version    = 2
+	Version    = 3
 	SvcNet     = 1
-	HdrLen     = 6
+	HdrLen     = 10
 	MaxPayload = 192 // bytes of payload in one frame
 	FlagByte   = 0x7E
 	EscByte    = 0x7D
@@ -28,10 +31,10 @@ const (
 type Frame struct {
 	Svc     byte
 	Pid     byte
-	Seq     byte
+	Seq     uint16
 	Cmd     byte
 	Conn    byte
-	Epoch   byte
+	Epoch   uint32
 	Payload []byte
 }
 
@@ -57,7 +60,12 @@ func needsEsc(b byte) bool {
 
 // Encode returns the framed, escaped bytes for f.
 func Encode(f Frame) []byte {
-	body := append([]byte{Version<<4 | f.Svc&0x0F, f.Pid, f.Seq, f.Cmd, f.Conn, f.Epoch}, f.Payload...)
+	body := make([]byte, HdrLen, HdrLen+len(f.Payload)+2)
+	body[0], body[1] = Version<<4|f.Svc&0x0F, f.Pid
+	binary.LittleEndian.PutUint16(body[2:4], f.Seq)
+	body[4], body[5] = f.Cmd, f.Conn
+	binary.LittleEndian.PutUint32(body[6:10], f.Epoch)
+	body = append(body, f.Payload...)
 	c := CRC16(body)
 	body = append(body, byte(c>>8), byte(c))
 	out := make([]byte, 0, len(body)*2+2)
@@ -133,7 +141,8 @@ func parse(body []byte) (*Frame, error) {
 		return nil, ErrBadFrame
 	}
 	return &Frame{
-		Svc: body[0] & 0x0F, Pid: body[1], Seq: body[2], Cmd: body[3], Conn: body[4], Epoch: body[5],
+		Svc: body[0] & 0x0F, Pid: body[1], Seq: binary.LittleEndian.Uint16(body[2:4]),
+		Cmd: body[4], Conn: body[5], Epoch: binary.LittleEndian.Uint32(body[6:10]),
 		Payload: append([]byte(nil), body[HdrLen:n]...),
 	}, nil
 }

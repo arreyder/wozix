@@ -1,4 +1,4 @@
-/* Protocol v2 over the kernel's interrupt-driven SSC receive ring. */
+/* Protocol v3 over the kernel's interrupt-driven SSC receive ring. */
 #include <errno.h>
 #include <fcntl.h>
 #include <string.h>
@@ -14,25 +14,33 @@
 #define NET_UNLOCK 3
 #define NET_FLUSH 4
 #define NET_STATS 5
+#define NET_UNWAIT 6
 
 #define FRAME_FLAG 0x7E
 #define FRAME_ESC 0x7D
 #define FRAME_CREDIT 0x16
-#define FRAME_HEADER 6
+#define FRAME_HEADER 10
 #define FRAME_OVERHEAD (FRAME_HEADER + 2)
 #define MAX_PAYLOAD 192
 #define MAX_READ 128
-#define FRAME_TIMEOUT 480u       /* 60 Hz ticks for one paced serial exchange */
-#define FRAME_ATTEMPTS 4
+#define FRAME_TIMEOUT 1800u      /* paced frame under scheduler contention */
+#define FRAME_GAP 180u           /* no reply progress for three seconds */
+#define FRAME_ATTEMPTS 2
+#define LOCK_TIMEOUT 3600u       /* wait for a per-frame lock handoff */
 #define STREAM_TIMEOUT 1800u     /* maximum wait for remote progress */
 #define ST_OK 1
 #define ST_EOF 136
 #define ST_TIMEOUT 138
 #define ST_RESET 204
+#define ST_NOT_CONNECTED 207
 
 static volatile unsigned char *acia;
 static int rxfd = -1;
-static unsigned char pid, seq, epoch, conn, lasterr;
+static unsigned char pid, conn, lasterr;
+static unsigned seq;
+static unsigned char epoch[4];   /* little-endian, all zero before HELLO */
+static unsigned char synced;
+static unsigned stream_timeout = STREAM_TIMEOUT;
 static unsigned char tx[FRAME_OVERHEAD + MAX_PAYLOAD];
 static unsigned char rx[FRAME_OVERHEAD + MAX_PAYLOAD];
 static unsigned char rlen;
@@ -51,7 +59,7 @@ static int serial_call(unsigned char op, unsigned char arg)
 static int timeout(void)
 {
     lasterr = ST_TIMEOUT;
-    errno = EIO;
+    errno = ETIMEDOUT;
     return -1;
 }
 
@@ -64,12 +72,19 @@ static int pause_until(unsigned start, unsigned ticks)
 
 static int lock_line(void)
 {
+    int saved;
     clock_t now = clock();
     if (now == (clock_t)-1)
         return -1;
     while (serial_call(NET_LOCK, 0) < 0) {
-        if (OSERROR != MAUX_ERR_AGAIN || pause_until((unsigned)now, FRAME_TIMEOUT) < 0)
+        if (OSERROR != MAUX_ERR_AGAIN)
             return -1;
+        if (pause_until((unsigned)now, LOCK_TIMEOUT) < 0) {
+            saved = errno;
+            serial_call(NET_UNWAIT, 0);
+            errno = saved;
+            return -1;
+        }
     }
     return 0;
 }
@@ -103,12 +118,19 @@ static unsigned crc16(const unsigned char *p, unsigned char n)
 
 static int putb(unsigned char b)
 {
-    unsigned polls = 0;
+    unsigned char polls = 128;
+    unsigned start;
+    /* Wait up to a character time in user mode. A stuck transmitter
+     * yields and remains interruptible instead of spinning. */
     while (!(acia[1] & 0x10)) {
-        /* At 9600 baud a healthy transmitter is ready within 1042 cycles.
-         * The CPU can be preempted while waiting. Bound a stuck card. */
-        if (++polls == 4096)
-            return timeout();
+        if (!--polls) {
+            start = (unsigned)clock();
+            do {
+                if (pause_until(start, FRAME_GAP) < 0)
+                    return -1;
+            } while (!(acia[1] & 0x10));
+            break;
+        }
     }
     acia[0] = b;
     return 0;
@@ -120,6 +142,9 @@ static int send_frame(unsigned char len)
     if (putb(FRAME_FLAG) < 0)
         return -1;
     for (i = 0; i < len; ++i) {
+        /* Give caught signals a delivery point during a long send. */
+        if (maux_intr_hook && !(i & 31) && usleep(1) < 0)
+            return -1;
         b = tx[i];
         if (b == FRAME_FLAG || b == FRAME_ESC || b == 0x11 || b == 0x13 || b == FRAME_CREDIT) {
             if (putb(FRAME_ESC) < 0)
@@ -135,8 +160,7 @@ static int send_frame(unsigned char len)
 static int receive_frame(unsigned char cmd, unsigned char id)
 {
     unsigned char in = 0, esc = 0, count = 0, b, i;
-    unsigned start = (unsigned)clock();
-    unsigned crc;
+    unsigned start = (unsigned)clock(), progress = start, now, crc;
     int avail, n;
     static unsigned char chunk[8]; /* limit work in each interrupt-masked read */
     if (putb(FRAME_CREDIT) < 0)
@@ -145,13 +169,15 @@ static int receive_frame(unsigned char cmd, unsigned char id)
         avail = serial_call(NET_AVAIL, 0);
         if (avail < 0)
             return -1;
+        now = (unsigned)clock();
+        if ((unsigned)(now - start) >= FRAME_TIMEOUT || (unsigned)(now - progress) >= FRAME_GAP)
+            return timeout();
         if (!avail) {
-            if (pause_until(start, FRAME_TIMEOUT) < 0)
+            if (usleep(16000UL) < 0)
                 return -1;
             continue;
         }
-        if ((unsigned)((unsigned)clock() - start) >= FRAME_TIMEOUT)
-            return timeout();
+        progress = now;
         n = read(rxfd, chunk, sizeof chunk);
         if (n < 0)
             return -1;
@@ -160,10 +186,13 @@ static int receive_frame(unsigned char cmd, unsigned char id)
             if (b == 0x11 || b == 0x13)
                 continue;
             if (b == FRAME_FLAG) {
-                if (in && !esc && count > FRAME_OVERHEAD && rx[0] == 0x21 && rx[1] == pid
-                    && rx[2] == seq && rx[3] == (cmd | 0x80) && rx[4] == id) {
+                if (in && !esc && count > FRAME_OVERHEAD && rx[0] == 0x31 && rx[1] == pid
+                    && rx[2] == (unsigned char)seq && rx[3] == seq >> 8
+                    && rx[4] == (cmd | 0x80) && rx[5] == id) {
                     crc = crc16(rx, count - 2);
-                    if (crc == ((unsigned)rx[count - 2] << 8 | rx[count - 1])) {
+                    if (crc == ((unsigned)rx[count - 2] << 8 | rx[count - 1])
+                        && (cmd == 'H' || !memcmp(rx + 6, epoch, sizeof epoch)
+                            || (count == FRAME_OVERHEAD + 1 && rx[FRAME_HEADER] == ST_RESET))) {
                         rlen = count - FRAME_OVERHEAD;
                         lasterr = rx[FRAME_HEADER];
                         return 0;
@@ -192,18 +221,20 @@ static int exchange(unsigned char cmd, unsigned char id, const void *p, unsigned
 {
     unsigned crc;
     unsigned char attempt, end = FRAME_HEADER + n;
-    tx[0] = 0x21;               /* version 2, network service 1 */
+    tx[0] = 0x31;               /* version 3, network service 1 */
     tx[1] = pid;
-    tx[2] = ++seq;
-    tx[3] = cmd;
-    tx[4] = id;
-    tx[5] = epoch;
+    ++seq;
+    tx[2] = (unsigned char)seq;
+    tx[3] = seq >> 8;
+    tx[4] = cmd;
+    tx[5] = id;
+    memcpy(tx + 6, epoch, sizeof epoch);
     if (n)
         memcpy(tx + FRAME_HEADER, p, n);
     crc = crc16(tx, end);
     tx[end] = crc >> 8;
     tx[end + 1] = (unsigned char)crc;
-    for (attempt = 0; attempt < FRAME_ATTEMPTS; ++attempt) {
+    for (attempt = 0; attempt < (cmd == 'C' ? 1 : FRAME_ATTEMPTS); ++attempt) {
         lasterr = 0;
         if (serial_call(NET_FLUSH, 0) < 0)
             return -1;
@@ -211,11 +242,11 @@ static int exchange(unsigned char cmd, unsigned char id, const void *p, unsigned
         if (send_frame(end + 2) < 0)
             return -1;
         if (receive_frame(cmd, id) == 0) {
-            if (cmd == 'H')
-                epoch = rx[5];
-            else if (rx[5] != epoch) {
-                lasterr = ST_RESET;
-                epoch = conn = 0;
+            if (cmd == 'H' && lasterr == ST_OK && rlen == 7 && rx[FRAME_HEADER + 1] == 3) {
+                memcpy(epoch, rx + 6, sizeof epoch);
+                synced = 1;
+            } else if (lasterr == ST_RESET && rlen == 1) {
+                synced = conn = 0;
             }
             return 0;
         }
@@ -228,6 +259,11 @@ static int exchange(unsigned char cmd, unsigned char id, const void *p, unsigned
 static int status_error(void)
 {
     switch (lasterr) {
+    case ST_TIMEOUT: case 202: errno = ETIMEDOUT; break;
+    case ST_RESET: errno = ECONNRESET; break;
+    case ST_NOT_CONNECTED: errno = ENOTCONN; break;
+    case 200: errno = ECONNREFUSED; break;
+    case 201: errno = EHOSTUNREACH; break;
     case 170: errno = ENOENT; break;
     case 167: errno = EACCES; break;
     case 165: errno = EINVAL; break;
@@ -244,11 +280,11 @@ static int xact(unsigned char cmd, unsigned char id, const void *p, unsigned cha
     lasterr = 0;
     if (current != pid) {
         pid = current;
-        epoch = conn = 0;
+        synced = conn = 0;
     }
     if (lock_line() < 0)
         return -1;
-    if (init_line() == 0 && (epoch || (exchange('H', 0, 0, 0) == 0 && lasterr == ST_OK)))
+    if (init_line() == 0 && (synced || (exchange('H', 0, 0, 0) == 0 && synced)))
         r = exchange(cmd, id, p, n);
     else if (lasterr && lasterr != ST_TIMEOUT)
         status_error();
@@ -256,6 +292,32 @@ static int xact(unsigned char cmd, unsigned char id, const void *p, unsigned cha
     serial_call(NET_UNLOCK, 0);
     errno = saved;
     return r;
+}
+
+void net_set_timeout(unsigned ticks)
+{
+    stream_timeout = ticks ? ticks : STREAM_TIMEOUT;
+}
+
+int net_cancel(void)
+{
+    int r = net_close();
+    synced = 0;  /* next HELLO also reaps an unacknowledged OPEN or CLOSE */
+    return r;
+}
+
+static int operation_failed(void)
+{
+    int saved = errno;
+    unsigned char status = lasterr;
+    if (saved == EINTR || saved == ETIMEDOUT) {
+        net_cancel();
+        if (saved == EINTR && maux_intr_hook)
+            maux_intr_hook();
+        lasterr = status;
+        errno = saved;
+    }
+    return -1;
 }
 
 unsigned char net_error(void)
@@ -291,17 +353,27 @@ static int invalid_reply(void)
     return -1;
 }
 
+static int require_connection(void)
+{
+    if (conn && pid == BANK_ID)
+        return 0;
+    lasterr = ST_NOT_CONNECTED;
+    return status_error();
+}
+
 int net_status(struct net_status *st)
 {
-    if (xact('S', conn, 0, 0) < 0)
+    if (require_connection() < 0)
         return -1;
+    if (xact('S', conn, 0, 0) < 0)
+        return operation_failed();
     if (lasterr != ST_OK)
         return status_error();
     if (rlen != 7)
         return invalid_reply();
-    st->avail = rx[7] | (unsigned)rx[8] << 8;
-    st->connected = rx[9] == 1;
-    st->error = rx[10];
+    st->avail = rx[FRAME_HEADER + 1] | (unsigned)rx[FRAME_HEADER + 2] << 8;
+    st->connected = rx[FRAME_HEADER + 3] == 1;
+    st->error = rx[FRAME_HEADER + 4];
     return 0;
 }
 
@@ -324,26 +396,26 @@ int net_open(const char *spec)
     p[0] = 4;                   /* read (HTTP GET) */
     memcpy(p + 1, spec, n);
     if (xact('O', 0, p, (unsigned char)(n + 1)) < 0)
-        return -1;
+        return operation_failed();
     if (lasterr != ST_OK)
         return status_error();
-    if (rlen != 2 || !rx[7])
+    if (rlen != 2 || !rx[FRAME_HEADER + 1])
         return invalid_reply();
-    conn = rx[7];
+    conn = rx[FRAME_HEADER + 1];
     start = (unsigned)clock();
     do {
         if (net_status(&st) < 0)
             break;
-        if (rx[9] != 0)          /* beyond the connecting state, even an empty body */
+        if (rx[FRAME_HEADER + 3] != 0) /* beyond the connecting state */
             return 0;
-    } while (pause_until(start, STREAM_TIMEOUT) == 0);
+    } while (pause_until(start, stream_timeout) == 0);
     saved = errno;
     error = lasterr;
     if (conn)
         net_close();
     lasterr = error;
     errno = saved;
-    return -1;
+    return operation_failed();
 }
 
 int net_read(void *buf, unsigned n)
@@ -352,9 +424,11 @@ int net_read(void *buf, unsigned n)
     unsigned start = (unsigned)clock();
     if (!n)
         return 0;
+    if (require_connection() < 0)
+        return -1;
     do {
         if (xact('R', conn, &want, 1) < 0)
-            return -1;
+            return operation_failed();
         if (lasterr == ST_EOF)
             return 0;
         if (lasterr != ST_OK)
@@ -365,8 +439,8 @@ int net_read(void *buf, unsigned n)
             memcpy(buf, rx + FRAME_HEADER + 2, rlen - 2u);
             return rlen - 2;
         }
-    } while (pause_until(start, STREAM_TIMEOUT) == 0);
-    return -1;
+    } while (pause_until(start, stream_timeout) == 0);
+    return operation_failed();
 }
 
 int net_write(const void *buf, unsigned n)
@@ -374,24 +448,49 @@ int net_write(const void *buf, unsigned n)
     unsigned char count = n > MAX_PAYLOAD ? MAX_PAYLOAD : (unsigned char)n;
     if (!n)
         return 0;
-    if (xact('W', conn, buf, count) < 0)
+    if (require_connection() < 0)
         return -1;
+    if (xact('W', conn, buf, count) < 0)
+        return operation_failed();
     if (lasterr != ST_OK)
         return status_error();
-    if (rlen != 2 || rx[7] > count)
+    if (rlen != 2 || rx[FRAME_HEADER + 1] > count)
         return invalid_reply();
-    return rx[7];
+    return rx[FRAME_HEADER + 1];
+}
+
+int net_poll(void)
+{
+    unsigned char id = conn;
+    if (require_connection() < 0)
+        return -1;
+    if (xact('P', 0, &id, 1) < 0)
+        return operation_failed();
+    if (lasterr != ST_OK)
+        return status_error();
+    if (rlen != 2)
+        return invalid_reply();
+    return rx[FRAME_HEADER + 1];
+}
+
+int net_shutdown_write(void)
+{
+    if (require_connection() < 0)
+        return -1;
+    if (xact('D', conn, 0, 0) < 0)
+        return operation_failed();
+    return lasterr == ST_OK ? 0 : status_error();
 }
 
 int net_close(void)
 {
-    int r;
+    unsigned char id = conn;
     if (!conn || pid != BANK_ID)
         return 0;
-    r = xact('C', conn, 0, 0);
-    if (r < 0)
+    conn = 0;
+    if (xact('C', id, 0, 0) < 0) {
+        synced = 0;
         return -1;
-    if (lasterr == ST_OK || lasterr == ST_RESET || lasterr == 207)
-        conn = 0;
-    return lasterr == ST_OK ? 0 : status_error();
+    }
+    return lasterr == ST_OK || lasterr == ST_NOT_CONNECTED ? 0 : status_error();
 }

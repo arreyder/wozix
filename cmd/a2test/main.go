@@ -32,6 +32,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"apple2-lab/internal/bench"
@@ -75,6 +76,14 @@ func main() {
 	th := fs.String("thresholds", p("benchmarks", "thresholds.json"), "bench-diff: thresholds")
 	spec := fs.String("spec", "", "difftest: suite spec (tests/diff/*.json)")
 	fs.Parse(os.Args[2:])
+	if slices.Contains([]string{"emu", "profile", "coverage", "benchmark"}, cmd) {
+		lock, err := lockEmulatorReports()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+		defer lock.Close()
+	}
 
 	var code int
 	switch cmd {
@@ -107,6 +116,24 @@ func main() {
 		code = 2
 	}
 	os.Exit(code)
+}
+
+// These commands recreate fixed capture directories and update the
+// canonical reports. Reserve them per checkout, across processes.
+func lockEmulatorReports() (*os.File, error) {
+	dir := p("build", "run")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(filepath.Join(dir, "a2test-mame.lock"), os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("a2test MAME capture lease: %w (another capture command may be running in this checkout)", err)
+	}
+	return f, nil
 }
 
 func writeJSON(path string, v any) {
@@ -228,6 +255,7 @@ type emuCase struct {
 	Post      func(r *emu.Result) []string // extra checks (replace the mailbox checks)
 	Monitor   bool                         // run `a2mon selftest` against the live serial socket
 	NetGW     bool                         // serve internal/netgw + a test HTTP server on the serial socket; @HTTP@ in Keys = its URL
+	TCPGW     string                       // native TCP fixture, with URLs substituted into Keys
 	MonArgs   []string                     // extra a2mon flags (e.g. -resident)
 	Uthernet  bool                         // emu-run -U: Uthernet + private TAP network
 	Speed     int                          // throttle (x real time); networked cases need real time
@@ -365,6 +393,26 @@ var emuCases = []emuCase{
 		Keys:  "nget -o /tmp/slow @HTTP@/slow >/tmp/slowlog &\r{w:120}expr 17 \"*\" 19 >/tmp/count\r{w:60}lnget -o /tmp/fast @HTTP@/fast\r",
 		Speed: 4,
 		Post:  checkNetConcurrent},
+	{Name: "maux-tcp", Frames: 13500, Disk: "build/disks/maux-pool.po", TCPGW: "echo",
+		Env:   []string{"A2_CAPS=off", "A2_KEY_DELAY=1200", "A2_POST_FRAMES=6000", "A2_SSC_IRQ=on"},
+		Keys:  "lctcp ticks > /tmp/base\r{w:480}anc -v @ECHO@ /tmp/netin /tmp/one > /tmp/log1 &\r{w:60}lanc -v @ECHO@ /tmp/netin /tmp/two > /tmp/log2 &\r{w:60}lctcp ticks > /tmp/ticks &\r{w:0}lbsort -v /tmp/w1 > /tmp/w1s\r",
+		Speed: 4,
+		Post:  checkTCPEcho},
+	{Name: "maux-tcp-lifecycle", Frames: 4800, Disk: "build/disks/maux-pool.po", TCPGW: "life",
+		Env:   []string{"A2_CAPS=off", "A2_KEY_DELAY=1200", "A2_POST_FRAMES=3000", "A2_SSC_IRQ=on"},
+		Keys:  "lctcp life @HOLD@ @RESET@ @REFUSE@\r",
+		Speed: 4,
+		Post:  checkTCPMessage("TCP LIFECYCLE PASS")},
+	{Name: "maux-tcp-restart", Frames: 4200, Disk: "build/disks/maux-pool.po", TCPGW: "restart",
+		Env:   []string{"A2_CAPS=off", "A2_KEY_DELAY=1200", "A2_POST_FRAMES=2600", "A2_SSC_IRQ=on"},
+		Keys:  "lctcp restart @CRASH@ @AFTER@\r",
+		Speed: 4,
+		Post:  checkTCPMessage("TCP RESTART PASS")},
+	{Name: "maux-tcp-scale", Frames: 11500, Disk: "build/disks/maux-pool.po", TCPGW: "scale",
+		Env:   []string{"A2_CAPS=off", "A2_KEY_DELAY=1200", "A2_POST_FRAMES=5000", "A2_SSC_IRQ=on"},
+		Keys:  "lctcp scale @SCALE@\r",
+		Speed: 4,
+		Post:  checkTCPMessage("TCP SCALE PASS")},
 	mauxPoolCase(8), mauxPoolCase(16), mauxPoolCase(32), mauxPoolCase(64), mauxPoolCase(128),
 	// A2osX 0.95 stable image (padded): boots to its shell as ROOT.
 	{Name: "a2osx", Frames: 2400, Post: func(r *emu.Result) []string {
@@ -606,11 +654,13 @@ func checkRomdump(r *emu.Result) []string {
 
 type emuCaseResult struct {
 	check
-	Screenshot   string            `json:"screenshot,omitempty"`
-	Screen       []string          `json:"screen,omitempty"`
-	Mailbox      *bench.Mailbox    `json:"mailbox,omitempty"`
-	Switches     map[string]bool   `json:"switches,omitempty"`
-	RegionCycles map[string]uint64 `json:"region_cycles,omitempty"`
+	Screenshot   string               `json:"screenshot,omitempty"`
+	Screen       []string             `json:"screen,omitempty"`
+	Mailbox      *bench.Mailbox       `json:"mailbox,omitempty"`
+	Switches     map[string]bool      `json:"switches,omitempty"`
+	RegionCycles map[string]uint64    `json:"region_cycles,omitempty"`
+	Gateway      *netgw.Stats         `json:"gateway,omitempty"`
+	Scheduler    map[string]tickProbe `json:"scheduler,omitempty"`
 }
 
 type emuReport struct {
@@ -707,6 +757,16 @@ func runCase(c emuCase, want map[string]uint16) emuCaseResult {
 		}
 		defer stop()
 	}
+	var tcp *tcpFixture
+	if c.TCPGW != "" {
+		var err error
+		tcp, err = startTCPFixture(ctx, &opts, c.TCPGW)
+		if err != nil {
+			res.Status, res.Detail = "fail", err.Error()
+			return res
+		}
+		defer tcp.stop()
+	}
 	r, err := emu.Run(ctx, opts)
 	if err != nil {
 		res.Status, res.Detail = "fail", err.Error()
@@ -722,6 +782,21 @@ func runCase(c emuCase, want map[string]uint16) emuCaseResult {
 	var bad []string
 	if c.Post != nil {
 		bad = append(bad, c.Post(r)...)
+		if tcp != nil {
+			var stats netgw.Stats
+			if tcp.stats != nil {
+				stats = tcp.stats()
+				res.Gateway = &stats
+			}
+			bad = append(bad, tcp.check(stats)...)
+			if c.TCPGW == "echo" {
+				var err error
+				res.Scheduler, err = readTickProbes(r)
+				if err != nil {
+					bad = append(bad, err.Error())
+				}
+			}
+		}
 		res.Pass = len(bad) == 0
 		res.Status = map[bool]string{true: "pass", false: "fail"}[res.Pass]
 		res.Detail = strings.Join(bad, "; ")

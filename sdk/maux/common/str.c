@@ -88,6 +88,11 @@ const char *strerror(int e)         /* the LLVM-MOS libc declares it const */
     case ESPIPE: return "Illegal seek";
     case EROFS: return "Read-only file system";
     case EPIPE: return "Broken pipe";
+    case ETIMEDOUT: return "Connection timed out";
+    case ECONNREFUSED: return "Connection refused";
+    case ECONNRESET: return "Connection reset";
+    case ENOTCONN: return "Not connected";
+    case EHOSTUNREACH: return "Host unreachable";
     case EDOM: return "Numerical argument out of domain";
     case ERANGE: return "Numerical result out of range";
     case ENAMETOOLONG: return "File name too long";

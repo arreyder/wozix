@@ -98,8 +98,10 @@ After the POSIX layer (2026-11-30): CHELLO 3,911 / 10,471 B; CPROC 12,061 /
 
 **Network** (`#include "sdk/maux/include/net.h"`): `net_open("N:HTTPS://...")`,
 `net_status`, `net_read`, `net_write`, `net_close`: FujiNet network-device
-commands over `a2netgw` v2. The locally patched maux play kernel detects
+commands over `a2netgw` v3. The locally patched maux play kernel detects
 the SSC at boot and receives with the card's interrupt switch enabled.
+`net_poll`, `net_shutdown_write`, `net_set_timeout` and `net_cancel` support
+the native `anc` file-to-TCP utility. Each process owns one connection.
 See `docs/architecture/networking.md` for setup and transport limits.
 
 **LLVM-MOS specifics** fixed 2026-11-30: the heap may grow to 2 KiB below

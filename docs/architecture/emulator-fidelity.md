@@ -22,3 +22,16 @@ documented difference, not an assumption of equivalence.
 
 Headless execution: `-video none -sound none -nothrottle`, ~35-40x real
 time on this host; snapshots still render via the core renderer.
+## Test isolation
+
+MCP batch, live and debugger sessions use per-run directories under
+`build/mcp/`. Live sessions have their own SSC fixture, loopback listener
+and named container. The live end-to-end test checks only its own
+container on shutdown. The MCP audit log appends one record per write.
+The debugger uses an ephemeral loopback port that MAME binds at startup.
+
+`a2test emu`, `profile`, `coverage` and `benchmark` reserve the shared
+capture tree with `build/run/a2test-mame.lock`. Run these commands one at
+a time per checkout. The emulator suite still runs distinct cases in
+parallel. MCP tests can run alongside each other or alongside a capture
+command. Finish rebuilding shared tools and images before testing.

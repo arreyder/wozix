@@ -2,6 +2,7 @@ package netgw
 
 import (
 	"bytes"
+	"context"
 	"crypto/x509"
 	"errors"
 	"io"
@@ -22,8 +23,8 @@ type client struct {
 	t     *testing.T
 	g     *Gateway
 	pid   byte
-	seq   byte
-	epoch byte
+	seq   uint16
+	epoch uint32
 }
 
 func (c *client) do(cmd, conn byte, p ...byte) Frame {
@@ -79,7 +80,7 @@ func newGW(t *testing.T, cfg Config) *Gateway {
 }
 
 func TestFrameRoundTripAndEscapes(t *testing.T) {
-	f := Frame{Svc: SvcNet, Pid: 7, Seq: 0x7E, Cmd: 'R', Conn: 0x11, Epoch: 0x13, Payload: []byte{0x7D, 0x7E, 0x11, 0x13, Credit, 0, 255}}
+	f := Frame{Svc: SvcNet, Pid: 7, Seq: 0x7E16, Cmd: 'R', Conn: 0x11, Epoch: 0x13f34522, Payload: []byte{0x7D, 0x7E, 0x11, 0x13, Credit, 0, 255}}
 	wire := Encode(f)
 	for _, b := range wire[1 : len(wire)-1] {
 		if b == FlagByte || b == XON || b == XOFF || b == Credit {
@@ -96,7 +97,7 @@ func TestFrameRoundTripAndEscapes(t *testing.T) {
 			got = g
 		}
 	}
-	if got == nil || got.Pid != 7 || got.Seq != 0x7E || got.Conn != 0x11 || got.Epoch != 0x13 || !bytes.Equal(got.Payload, f.Payload) {
+	if got == nil || got.Pid != f.Pid || got.Seq != f.Seq || got.Conn != f.Conn || got.Epoch != f.Epoch || !bytes.Equal(got.Payload, f.Payload) {
 		t.Fatalf("got %+v", got)
 	}
 	if len(flows) != 2 || flows[0] || !flows[1] {
@@ -328,6 +329,10 @@ func TestReplayEpochLimitsIdle(t *testing.T) {
 	if g.Stats().Opens != before || g.Stats().Replays != 1 || r1.Payload[0] != StNoBuffers {
 		t.Fatalf("replay re-executed: %+v", g.Stats())
 	}
+	changed, _ := g.Handle(&Frame{Svc: SvcNet, Pid: 3, Seq: c.seq, Cmd: CmdOpen, Epoch: c.epoch, Payload: []byte("r" + slow.URL + "/changed")})
+	if changed.Payload[0] != StInvalidCommand || g.Stats().Opens != before {
+		t.Fatalf("sequence reuse with different data was accepted: %v", changed.Payload)
+	}
 	// another pid shares the total limit
 	d := &client{t: t, g: g, pid: 4}
 	d.hello()
@@ -419,5 +424,145 @@ func TestServeOverAStream(t *testing.T) {
 	send([]byte{XON})
 	if f := rd(dec, true); f.Payload[0] != StSuccess {
 		t.Fatalf("open over the wire: %v", f.Payload)
+	}
+	// A generation change discards unsent response bytes. The next
+	// request carrying the previous epoch gets a reset response.
+	send(Encode(Frame{Svc: SvcNet, Pid: 1, Seq: 3, Cmd: CmdStats, Epoch: h.Epoch}))
+	send([]byte{Credit})
+	if _, err := a.Read(probe[:]); err != nil || probe[0] != FlagByte {
+		t.Fatalf("partial reply: %x (%v)", probe, err)
+	}
+	g.Restart()
+	send([]byte{Credit})
+	assertPaused()
+	send(Encode(Frame{Svc: SvcNet, Pid: 1, Seq: 4, Cmd: CmdStats, Epoch: h.Epoch}))
+	if f := rd(dec, false); f.Payload[0] != StConnReset || f.Epoch == h.Epoch || f.Seq != 4 {
+		t.Fatalf("reset after cutting an old reply: %+v", f)
+	}
+}
+
+func TestRedirectKeepsPolicyAndTLS(t *testing.T) {
+	called := make(chan struct{}, 2)
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called <- struct{}{}
+		io.WriteString(w, "unexpected redirected request")
+	}))
+	defer target.Close()
+	redirect := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusFound)
+	})
+	plain := httptest.NewServer(redirect)
+	defer plain.Close()
+	secure := httptest.NewTLSServer(redirect)
+	defer secure.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(secure.Certificate())
+	var cases = []struct {
+		url   string
+		ports []int
+	}{
+		{plain.URL, []int{plain.Listener.Addr().(*net.TCPAddr).Port}},
+		{secure.URL, []int{secure.Listener.Addr().(*net.TCPAddr).Port, target.Listener.Addr().(*net.TCPAddr).Port}},
+	}
+	for _, tt := range cases {
+		g := newGW(t, Config{Policy: Policy{Allow: []Rule{{CIDR: "127.0.0.1/32", Ports: tt.ports}}}, RootCAs: roots})
+		c := &client{t: t, g: g, pid: 1}
+		c.hello()
+		st, id := c.open(tt.url)
+		if st != StSuccess {
+			t.Fatalf("opening permitted original URL: %d", st)
+		}
+		if _, status := c.readAll(id); status != StAccessDenied {
+			t.Fatalf("redirect from %s: status %d", tt.url, status)
+		}
+	}
+	select {
+	case <-called:
+		t.Fatal("a forbidden redirect reached its target")
+	default:
+	}
+}
+
+func TestHostRuleChecksResolvedAddress(t *testing.T) {
+	policy := Policy{Allow: []Rule{{Host: "localhost", Ports: []int{80}}}}
+	conn, err := policy.Dialer(time.Second, nil)(t.Context(), "tcp", "localhost:80")
+	if conn != nil {
+		conn.Close()
+	}
+	if !errors.Is(err, ErrDenied) {
+		t.Fatalf("hostname rule must reject resolved loopback: %v", err)
+	}
+}
+
+func TestTCPStalledWriteAndDialTimeout(t *testing.T) {
+	g := newGW(t, Config{Policy: local, OutSize: 16, WriteTimeout: 100 * time.Millisecond})
+	upstream, peer := net.Pipe()
+	defer peer.Close()
+	g.dial = func(context.Context, string, string) (net.Conn, error) { return upstream, nil }
+	c := &client{t: t, g: g, pid: 1}
+	c.hello()
+	_, id := c.open("tcp://127.0.0.1:12345")
+	if got := c.do(CmdWrite, id, bytes.Repeat([]byte{0xAB}, 32)...).Payload; !bytes.Equal(got, []byte{StSuccess, 16}) {
+		t.Fatalf("write did not short-queue: %v", got)
+	}
+	if got := c.do(CmdWrite, id, 42).Payload; !bytes.Equal(got, []byte{StSuccess, 0}) {
+		t.Fatalf("in-flight bytes should fill the queue: %v", got)
+	}
+	if _, status := c.readAll(id); status != StSocketTimeout {
+		t.Fatalf("stalled TCP write returned status %d", status)
+	}
+	if s := g.Stats(); s.MaxTxBuffered != 16 || s.BytesFromApple != 16 {
+		t.Fatalf("stalled writer stats: %+v", s)
+	}
+	peer.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := peer.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("terminal write error did not close TCP: %v", err)
+	}
+	c.do(CmdClose, id)
+	g.dial = func(context.Context, string, string) (net.Conn, error) { return nil, context.DeadlineExceeded }
+	_, id = c.open("tcp://127.0.0.1:12345")
+	if _, status := c.readAll(id); status != StSocketTimeout {
+		t.Fatalf("dial deadline returned status %d", status)
+	}
+}
+
+func TestReadEOFStillAllowsTCPWrite(t *testing.T) {
+	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	got := make(chan []byte, 1)
+	go func() {
+		conn, err := listener.AcceptTCP()
+		if err == nil {
+			defer conn.Close()
+			conn.SetDeadline(time.Now().Add(2 * time.Second))
+			conn.CloseWrite()
+			b, _ := io.ReadAll(conn)
+			got <- b
+		}
+	}()
+	g := newGW(t, Config{Policy: local})
+	c := &client{t: t, g: g, pid: 2}
+	c.hello()
+	_, id := c.open("tcp://" + listener.Addr().String())
+	if _, status := c.readAll(id); status != StEOF {
+		t.Fatalf("reading remote FIN: %d", status)
+	}
+	if events := c.do(CmdPoll, 0, id).Payload[1]; events&(PollHup|PollOut) != PollHup|PollOut {
+		t.Fatalf("remote FIN events: %02x", events)
+	}
+	if r := c.do(CmdWrite, id, 'x'); r.Payload[1] != 1 {
+		t.Fatalf("post-FIN write: %v", r.Payload)
+	}
+	c.do(CmdShutdown, id)
+	select {
+	case b := <-got:
+		if string(b) != "x" {
+			t.Fatalf("write before local FIN: %q", b)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("peer did not see local FIN")
 	}
 }

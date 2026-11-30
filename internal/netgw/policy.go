@@ -73,6 +73,9 @@ func Public(a netip.Addr) bool {
 // AllowAddr reports whether host (as named by the client) may be reached at
 // the resolved address a on port.
 func (p *Policy) AllowAddr(host string, a netip.Addr, port int) bool {
+	if port < 1 || port > 65535 {
+		return false
+	}
 	a = a.Unmap()
 	for _, r := range p.Allow {
 		if r.CIDR != "" && portOK(r, port) {
@@ -95,6 +98,9 @@ func (p *Policy) AllowAddr(host string, a netip.Addr, port int) bool {
 // MayAllow is the cheap check before resolution: false when no rule could
 // ever admit host:port, so OPEN can fail at once.
 func (p *Policy) MayAllow(host string, port int) bool {
+	if host == "" || port < 1 || port > 65535 {
+		return false
+	}
 	if a, err := netip.ParseAddr(host); err == nil {
 		return p.AllowAddr(host, a, port)
 	}
@@ -120,6 +126,11 @@ func (p *Policy) Validate() error {
 				return fmt.Errorf("rule %d: %v", i, err)
 			}
 		}
+		for _, port := range r.Ports {
+			if port < 1 || port > 65535 {
+				return fmt.Errorf("rule %d: invalid port %d", i, port)
+			}
+		}
 	}
 	return nil
 }
@@ -132,13 +143,15 @@ func (p *Policy) Dialer(timeout time.Duration, resolver *net.Resolver) func(ctx 
 	}
 	d := &net.Dialer{Timeout: timeout}
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		ctx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
 		host, ps, err := net.SplitHostPort(addr)
 		if err != nil {
 			return nil, err
 		}
 		port, err := strconv.Atoi(ps)
-		if err != nil {
-			return nil, err
+		if err != nil || port < 1 || port > 65535 {
+			return nil, fmt.Errorf("invalid port in %q", addr)
 		}
 		var addrs []netip.Addr
 		if a, err := netip.ParseAddr(host); err == nil {
@@ -150,10 +163,18 @@ func (p *Policy) Dialer(timeout time.Duration, resolver *net.Resolver) func(ctx 
 			}
 			addrs = ips
 		}
+		var dialErr error
 		for _, a := range addrs {
 			if p.AllowAddr(host, a, port) {
-				return d.DialContext(ctx, network, netip.AddrPortFrom(a.Unmap(), uint16(port)).String())
+				var conn net.Conn
+				conn, dialErr = d.DialContext(ctx, network, netip.AddrPortFrom(a.Unmap(), uint16(port)).String())
+				if dialErr == nil {
+					return conn, nil
+				}
 			}
+		}
+		if dialErr != nil {
+			return nil, dialErr
 		}
 		return nil, fmt.Errorf("%s: %w", addr, ErrDenied)
 	}
