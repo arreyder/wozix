@@ -9,7 +9,8 @@ import (
 // protection, length limits) so the client can be tested without MAME.
 type Fake struct {
 	Mem        [65536]byte
-	FaultOnBRK bool // CALL to a $00 byte reports a fault (else: immediate RTS)
+	Aux        map[byte]*[65536]byte // RamWorks banks, created on first use
+	FaultOnBRK bool                  // CALL to a $00 byte reports a fault (else: immediate RTS)
 	MonStart   uint16
 	MonEnd     uint16 // exclusive
 	Executions int    // commands actually executed (not replayed)
@@ -128,6 +129,27 @@ func (f *Fake) exec(fr *Frame) []byte {
 		return []byte{StOK, byte(f.ok), byte(f.ok >> 8), byte(f.bad), byte(f.bad >> 8), 0xF0, f.lastSeq}
 	case CmdEcho:
 		return append([]byte{StOK}, p...)
+	case CmdAux: // op bank addr(2) len [data]
+		if len(p) < 5 || p[4] == 0 || int(p[4]) >= MaxPayload || p[0] > 1 {
+			return []byte{StBadLen}
+		}
+		addr, n := int(p[2])|int(p[3])<<8, int(p[4])
+		if (p[0] == 0 && len(p) != 5) || (p[0] == 1 && len(p) != 5+n) || addr < AuxLo || addr+n-1 > AuxHi {
+			return []byte{StBadLen}
+		}
+		if f.Aux == nil {
+			f.Aux = map[byte]*[65536]byte{}
+		}
+		b := f.Aux[p[1]]
+		if b == nil {
+			b = new([65536]byte)
+			f.Aux[p[1]] = b
+		}
+		if p[0] == 1 {
+			copy(b[addr:], p[5:])
+			return []byte{StOK}
+		}
+		return append([]byte{StOK}, b[addr:addr+n]...)
 	}
 	return []byte{StBadCmd}
 }

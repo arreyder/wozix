@@ -164,6 +164,8 @@ delta:  .byte 0
 rcnt:   .word 0
 msgs:
 msg_nobuf: .byte "A2MONR: GETBUFR FAILED", $0D, 0
+; printed by res_init during install, while the loader is still in memory
+banner: .byte "A2MONR 1 RESIDENT (SSC SLOT ", '0'+SLOT, ", IRQ)", $0D, 0
 
         .segment "RELOC"
         .include "a2monr-reloc.inc"     ; build/bin/firmware (cmd/a2reloc)
@@ -572,6 +574,8 @@ dispatch:
         beq cmd_status_j
         cmp #6
         beq cmd_echo_j
+        cmp #7
+        beq cmd_aux_j
         cmp #8
         beq cmd_mli_j
         cmp #9
@@ -588,12 +592,14 @@ cmd_status_j: jmp cmd_status
 cmd_echo_j:   jmp cmd_echo
 .ifdef RESIDENT
 cmd_mli_j:                      ; MLI from interrupt context is unsafe, and
-cmd_boot_j:                     ; BOOT would pull the rug from the program
+cmd_boot_j:                     ; BOOT would pull the rug from the program;
+cmd_aux_j:                      ; AUX would cost the resident a 7th page
         lda #ST_UNAVAIL
         jmp reply
 .else
 cmd_mli_j:    jmp cmd_mli
 cmd_boot_j:   jmp cmd_boot
+cmd_aux_j:    jmp cmd_aux
 .endif
 
 ; HELLO -> status, proto, machine id ($FBB3, $FBC0), slot, load lo/hi,
@@ -817,6 +823,114 @@ cmd_status:
         lda #ST_OK
         jmp reply
 
+.ifndef RESIDENT
+; AUX op(1) bank(1) addr(2) len(1) [data[len]] -> status [data]
+; RamWorks auxiliary memory: op 0 reads len bytes, op 1 writes data. The
+; range must lie in $0200-$BFFF, which is what the IIe firmware's AUXMOVE
+; ($C311) reaches; it copies from ROM, so the monitor never has RAMRD set
+; under its own code. The bank register ($C073) is write-only: the monitor
+; selects BANK and afterwards always selects bank 0 (ProDOS's /RAM bank).
+; Monitor ZP $3C-$43 (AUXMOVE's A1/A2/A4) is saved and restored.
+AUXMOVE = $C311
+cmd_aux:
+        bra @chk
+@bad0:  jmp @bad
+@chk:
+        lda rxbuf+2
+        cmp #5
+        bcc @bad0
+        lda rxbuf+7             ; len
+        beq @bad0
+        cmp #MAXLEN             ; read reply: status + len <= MAXLEN
+        bcs @bad0
+        sta cnt
+        lda rxbuf+3             ; op
+        beq @rdlen
+        cmp #1
+        bne @bad0
+        lda rxbuf+2             ; write: payload = 5 + len
+        sec
+        sbc #5
+        cmp cnt
+        bne @bad0
+        bra @range
+@rdlen: lda rxbuf+2
+        cmp #5
+        bne @bad0
+@range: lda rxbuf+6             ; start >= $0200
+        cmp #2
+        bcc @bad0
+        lda rxbuf+5             ; end = start + len - 1 <= $BFFF
+        clc
+        adc cnt
+        sta endlo
+        lda rxbuf+6
+        adc #0
+        sta endhi
+        lda endlo
+        bne :+
+        dec endhi
+:       dec endlo
+        lda endhi
+        cmp #$C0
+        bcs @bad0
+        ldx #7
+@sv:    lda $3C,x
+        sta auxzp,x
+        dex
+        bpl @sv
+        lda rxbuf+4
+        sta $C073               ; RamWorks bank
+        sta $C00A               ; internal $C3 ROM (AUXMOVE lives there)
+        lda rxbuf+3
+        bne @wr
+        lda rxbuf+5             ; read: aux start..end -> txbuf+4
+        sta $3C
+        lda rxbuf+6
+        sta $3D
+        lda endlo
+        sta $3E
+        lda endhi
+        sta $3F
+        lda #<(txbuf+4)
+        sta $42
+        lda #>(txbuf+4)
+        sta $43
+        clc                     ; aux -> main
+        jsr AUXMOVE
+        lda cnt
+        inc a
+        sta tlen
+        bra @done
+@wr:    lda #<(rxbuf+8)         ; write: rxbuf+8.. -> aux start
+        sta $3C
+        lda #>(rxbuf+8)
+        sta $3D
+        lda #<(rxbuf+7)
+        clc
+        adc cnt
+        sta $3E
+        lda #>(rxbuf+7)
+        adc #0
+        sta $3F
+        lda rxbuf+5
+        sta $42
+        lda rxbuf+6
+        sta $43
+        sec                     ; main -> aux
+        jsr AUXMOVE
+@done:  stz $C073               ; back to bank 0
+        ldx #7
+@rs:    lda auxzp,x
+        sta $3C,x
+        dex
+        bpl @rs
+        lda #ST_OK
+        jmp reply
+@bad:   lda #ST_BADLEN
+        jmp reply
+.endif
+
 ; ECHO payload -> status, payload
 cmd_echo:
         ldx #0
@@ -833,7 +947,6 @@ cmd_echo:
 
 .ifdef RESIDENT
         .segment "RES"
-banner: .byte "A2MONR 1 RESIDENT (SSC SLOT ", '0'+SLOT, ", IRQ)", $0D, 0
 nirq:   .res 2
 rstate: .byte 0                 ; 0 = hunting for $7E, 1 = in a frame
 resc:   .byte 0                 ; nonzero: previous byte was $7D
@@ -863,6 +976,7 @@ mbdata_len = * - mbdata
 callsp: .byte 0                 ; S at CALL (BRK hook unwinds to it)
 bootpage: .byte 0               ; nonzero: BOOT this $Cn page after replying
 mliparm: .res 64
+auxzp:  .res 8
 rstate: .byte 0
 resc:   .byte 0
 ridx:   .byte 0

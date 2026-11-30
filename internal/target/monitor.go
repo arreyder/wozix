@@ -67,6 +67,10 @@ func (m monitorOps) call(addr uint16, in Regs) (Regs, error) {
 type Monitor interface {
 	MLI(ctx context.Context, call byte, parm []byte) (mliErr byte, out []byte, err error)
 	Boot(ctx context.Context, slot int) error
+	// AuxRead/AuxWrite access auxiliary memory ($0200-$BFFF) in a RamWorks
+	// bank; bank 0 is selected afterwards.
+	AuxRead(ctx context.Context, bank byte, addr uint16, n int) ([]byte, error)
+	AuxWrite(ctx context.Context, bank byte, addr uint16, data []byte) error
 }
 
 func (m monitorOps) mli(call byte, parm []byte) (byte, []byte, error) {
@@ -117,4 +121,44 @@ func (p *Physical) Boot(_ context.Context, slot int) error {
 		return err
 	}
 	return m.boot(slot)
+}
+
+func (l *Live) AuxRead(ctx context.Context, bank byte, addr uint16, n int) ([]byte, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	m, err := l.ops(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return m.c.AuxRead(bank, addr, n)
+}
+
+func (l *Live) AuxWrite(ctx context.Context, bank byte, addr uint16, data []byte) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	m, err := l.ops(ctx)
+	if err != nil {
+		return err
+	}
+	return m.c.AuxWrite(bank, addr, data)
+}
+
+func (p *Physical) AuxRead(_ context.Context, bank byte, addr uint16, n int) ([]byte, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	m, err := p.connect()
+	if err != nil {
+		return nil, err
+	}
+	return m.c.AuxRead(bank, addr, n)
+}
+
+func (p *Physical) AuxWrite(_ context.Context, bank byte, addr uint16, data []byte) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	m, err := p.connect()
+	if err != nil {
+		return err
+	}
+	return m.c.AuxWrite(bank, addr, data)
 }

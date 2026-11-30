@@ -167,3 +167,36 @@ func TestFaultMLIBoot(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestAux(t *testing.T) {
+	c := pair(t, NewFake())
+	data := make([]byte, 600) // chunked both ways
+	for i := range data {
+		data[i] = byte(i * 7)
+	}
+	if err := c.AuxWrite(5, 0x4000, data); err != nil {
+		t.Fatal(err)
+	}
+	got, err := c.AuxRead(5, 0x4000, len(data))
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("aux readback: %v", err)
+	}
+	other, err := c.AuxRead(6, 0x4000, 16)
+	if err != nil || bytes.Equal(other, data[:16]) {
+		t.Fatalf("bank 6 should not hold bank 5's data: %v", err)
+	}
+	main, _ := c.Peek(0x4000, 16, false)
+	if bytes.Equal(main, data[:16]) {
+		t.Fatal("aux write reached main memory")
+	}
+	if _, err := c.AuxRead(0, 0x01F0, 4); err == nil {
+		t.Fatal("aux read below $0200 accepted")
+	}
+	if err := c.AuxWrite(0, 0xBFFE, []byte{1, 2, 3}); err == nil {
+		t.Fatal("aux write past $BFFF accepted")
+	}
+	var se *StatusError // the firmware's own range check
+	if _, err := c.Do(CmdAux, []byte{0, 0, 0xF0, 0xBF, 32}); !errors.As(err, &se) || se.Status != StBadLen {
+		t.Fatalf("fake accepted an out-of-range AUX: %v", err)
+	}
+}

@@ -21,6 +21,7 @@ const (
 	CmdCall   = 0x04
 	CmdStatus = 0x05
 	CmdEcho   = 0x06
+	CmdAux    = 0x07 // foreground build only
 	CmdMLI    = 0x08 // foreground build only
 	CmdBoot   = 0x09 // foreground build only
 )
@@ -386,4 +387,61 @@ func (c *Client) Boot(slot int) error {
 	}
 	_, err := c.Do(CmdBoot, []byte{byte(slot)})
 	return err
+}
+
+// Aux memory reachable by CmdAux (the IIe firmware's AUXMOVE).
+const (
+	AuxLo = 0x0200
+	AuxHi = 0xBFFF
+)
+
+func auxRange(addr uint16, n int) error {
+	if n < 0 || int(addr) < AuxLo || int(addr)+n-1 > AuxHi {
+		return fmt.Errorf("a2mon: aux range $%04X+%d outside $%04X-$%04X", addr, n, AuxLo, AuxHi)
+	}
+	return nil
+}
+
+// AuxRead reads n bytes of auxiliary memory in RamWorks bank `bank`
+// ($0200-$BFFF; chunked). The monitor selects the bank, copies with the
+// IIe firmware's AUXMOVE and then selects bank 0: the bank register is
+// write-only, so whatever bank was selected before is not restored.
+// Foreground build only.
+func (c *Client) AuxRead(bank byte, addr uint16, n int) ([]byte, error) {
+	if err := auxRange(addr, n); err != nil {
+		return nil, err
+	}
+	var out []byte
+	for n > 0 {
+		k := min(n, MaxPeek)
+		p, err := c.Do(CmdAux, []byte{0, bank, byte(addr), byte(addr >> 8), byte(k)})
+		if err != nil {
+			return nil, err
+		}
+		if len(p) != k {
+			return nil, fmt.Errorf("a2mon: AUX read returned %d bytes, want %d", len(p), k)
+		}
+		out = append(out, p...)
+		addr += uint16(k)
+		n -= k
+	}
+	return out, nil
+}
+
+// AuxWrite writes data to auxiliary memory in RamWorks bank `bank`
+// ($0200-$BFFF; chunked; bank 0 is selected afterwards, as for AuxRead).
+// Foreground build only.
+func (c *Client) AuxWrite(bank byte, addr uint16, data []byte) error {
+	if err := auxRange(addr, len(data)); err != nil {
+		return err
+	}
+	for len(data) > 0 {
+		k := min(len(data), MaxPayload-5)
+		if _, err := c.Do(CmdAux, append([]byte{1, bank, byte(addr), byte(addr >> 8), byte(k)}, data[:k]...)); err != nil {
+			return err
+		}
+		addr += uint16(k)
+		data = data[k:]
+	}
+	return nil
 }

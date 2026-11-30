@@ -303,7 +303,46 @@ func selftest(c *a2mon.Client, h *a2mon.Hello, resident bool) report {
 			}
 			return string(b), err
 		})
+		run("aux: RamWorks bank 5 write/read", func() (string, error) {
+			pat := make([]byte, 300) // two AUX frames each way
+			for i := range pat {
+				pat[i] = byte(i*7 + 1)
+			}
+			if err := c.AuxWrite(5, 0x6000, pat); err != nil {
+				return "", err
+			}
+			got, err := c.AuxRead(5, 0x6000, len(pat))
+			if err != nil {
+				return "", err
+			}
+			if !bytes.Equal(got, pat) {
+				return "", errors.New("bank 5 read back differs from what was written")
+			}
+			other, err := c.AuxRead(6, 0x6000, 32)
+			if err != nil {
+				return "", err
+			}
+			if bytes.Equal(other, pat[:32]) {
+				return "", errors.New("bank 6 shows bank 5's data: bank select not working")
+			}
+			main, err := c.Peek(0x6000, 32, false)
+			if err != nil {
+				return "", err
+			}
+			if bytes.Equal(main, pat[:32]) {
+				return "", errors.New("aux write landed in main memory")
+			}
+			return "300 bytes round-trip in bank 5; bank 6 and main memory untouched", nil
+		})
 	} else {
+		run("aux refused (resident)", func() (string, error) {
+			_, err := c.AuxRead(5, 0x6000, 1)
+			var se *a2mon.StatusError
+			if errors.As(err, &se) && se.Status == a2mon.StUnavail {
+				return "refused as expected", nil
+			}
+			return "", fmt.Errorf("expected 'not available', got %v", err)
+		})
 		run("mli refused (resident)", func() (string, error) {
 			_, _, err := c.MLI(0xC7, []byte{1, 0x00, 0x0A})
 			var se *a2mon.StatusError
