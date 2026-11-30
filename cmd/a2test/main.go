@@ -275,6 +275,21 @@ var emuCases = []emuCase{
 			}
 			return bad
 		}},
+	// POSIX layer (sdk/maux/POSIX.md): CPOSIX / LCPOSIX, same source.
+	{Name: "maux-sdk-posix", Frames: 4200, Disk: "build/disks/maux-sdk.po",
+		Env:  []string{"A2_CAPS=off", "A2_KEY_DELAY=1200", "A2_POST_FRAMES=2400"},
+		Keys: "cposix -a -b val -cxyz rest\r{w:1500}lcposix -a -b val -cxyz rest\r",
+		Post: func(r *emu.Result) []string {
+			txt := r.ScreenText()
+			var bad []string
+			if n := strings.Count(txt, "CPOSIX OK"); n != 2 {
+				bad = append(bad, fmt.Sprintf("CPOSIX OK seen %d times, want 2 (cc65, LLVM-MOS)", n))
+			}
+			if strings.Contains(txt, "FAIL") {
+				bad = append(bad, "a check failed (see screen)")
+			}
+			return bad
+		}},
 	// Process capacity: 30 background sleeps + `ps | wc -l`. Stock v1.0
 	// runs out of banks (fixed 14-bank list); the locally patched kernel
 	// (third_party/patches/maux, os/maux/build.sh patched) probes banks and

@@ -1,0 +1,20 @@
+#!/bin/sh
+# cc65 compiler driver for maux programs (sdk/maux/README.md):
+#   maux-cl65 -Oirs -o grep.bin grep.c
+# Adds the maux headers, linker config and maux.lib to cl65. With -c or -S
+# it only compiles. Needs `make maux-sdk` first. Override the toolchain
+# with CC65_HOME=dir.
+here=$(cd "$(dirname "$0")" && pwd)
+sdk=${here%/bin}
+root=${sdk%/sdk/maux}
+cc65=${CC65_HOME:-$root/toolchains/.install/cc65}
+lib=${MAUX_SDK_LIB:-$root/build/sdk/maux}
+link=1
+for a in "$@"; do
+  case $a in -c|-S) link=0 ;; esac
+done
+if [ $link = 1 ]; then
+  [ -f "$lib/maux.lib" ] || { echo "maux-cl65: $lib/maux.lib missing (make maux-sdk)" >&2; exit 1; }
+  exec "$cc65/bin/cl65" -t none --cpu 65SC02 -C "$sdk/cc65/maux.cfg" -I "$sdk/include" "$@" "$lib/maux.lib"
+fi
+exec "$cc65/bin/cl65" -t none --cpu 65SC02 -I "$sdk/include" "$@"

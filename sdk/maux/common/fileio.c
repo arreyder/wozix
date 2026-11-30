@@ -34,28 +34,92 @@ unsigned char __fastcall__ maux_syscall(unsigned char call, void *parm);
 #define OPEN_APPEND 0x23
 #define MLI_DUPLICATE 0x47
 
-static unsigned char path[65];          /* length-prefixed, 7-bit */
+unsigned char maux_path[65];            /* length-prefixed, 7-bit */
+#define path maux_path
 static unsigned char parm[12];
 
-static int fail(unsigned char code)
+void (*maux_intr_hook)(void);           /* set by signal(): run handlers on EINTR */
+
+int maux_fail(unsigned char code)
 {
     OSERROR = code;
     errno = __osmaperrno(code);
+    if (code == 0xE8 && maux_intr_hook) /* ERR_INTR: a held signal */
+        maux_intr_hook();
     return -1;
 }
+#define fail maux_fail
 
-static unsigned char mkpath(const char *name)
+static unsigned char isdot(const char *c)  /* "." or ".." component: 1 or 2 */
 {
-    unsigned char n = 0;
-    while (name[n]) {
-        if (n == 64)
-            return 0x40;                /* MLI: invalid pathname */
-        path[n + 1] = name[n] & 0x7F;
-        ++n;
-    }
-    path[0] = n;
-    return n ? 0 : 0x40;
+    if (c[0] != '.')
+        return 0;
+    if (!c[1] || c[1] == '/')
+        return 1;
+    return (c[1] == '.' && (!c[2] || c[2] == '/')) ? 2 : 0;
 }
+
+/* Copy a C path into a length-prefixed MLI path; 0 or an MLI error.
+ * ProDOS (and so maux) has no "." or ".." entries: a path using them is
+ * made absolute against the prefix and resolved here. */
+unsigned char maux_mkpath(unsigned char *dst, const char *name)
+{
+    static unsigned char pfx[65];
+    const char *c;
+    unsigned char n = 0, dots = 0, k;
+    for (c = name; *c; ++c)
+        if ((c == name || c[-1] == '/') && isdot(c))
+            dots = 1;
+    if (!dots) {
+        while (name[n]) {
+            if (n == 64)
+                return 0x40;            /* MLI: invalid pathname */
+            dst[n + 1] = name[n] & 0x7F;
+            ++n;
+        }
+        dst[0] = n;
+        return n ? 0 : 0x40;
+    }
+    if (name[0] != '/') {               /* start from the prefix */
+        unsigned char p[3];
+        p[0] = 1;
+        p[1] = (unsigned char)(unsigned)pfx;
+        p[2] = (unsigned)pfx >> 8;
+        if ((k = maux_syscall(0xC7, p)) != 0)
+            return k;
+        for (k = 0; k < pfx[0]; ++k)
+            dst[1 + k] = pfx[1 + k] & 0x7F;
+        n = pfx[0];
+        if (n && dst[n] == '/')
+            --n;
+    }
+    for (c = name; *c;) {
+        while (*c == '/')
+            ++c;
+        if (!*c)
+            break;
+        if ((k = isdot(c)) != 0) {
+            if (k == 2)                 /* drop the last component */
+                while (n && dst[n--] != '/')
+                    ;
+            c += k;
+            continue;
+        }
+        if (n == 64)
+            return 0x40;
+        dst[++n] = '/';
+        while (*c && *c != '/') {
+            if (n == 64)
+                return 0x40;
+            dst[++n] = *c++ & 0x7F;
+        }
+    }
+    if (!n)
+        dst[++n] = '/';
+    dst[0] = n;
+    return 0;
+}
+#define mkpath(name) maux_mkpath(path, name)
 
 static unsigned char markcall(unsigned char call, int fd, unsigned long *v)
 {
@@ -179,8 +243,18 @@ int __fastcall__ __osmaperrno(unsigned char oserror)
     case 0x47: return EEXIST;
     case 0x48: case 0x49: return ENOSPC;
     case 0x4D: return EINVAL;              /* position out of range */
-    case 0x42: case 0x50: case 0xE9: return EMFILE;
+    case 0x42: case 0xE9: return EMFILE;
+    case 0x50: return EBUSY;                /* file is open */
     case 0x43: return EBADF;
+    case 0x4A: case 0x4B: case 0x52: return EINVAL; /* version, storage type, not ProDOS */
+    case 0x2F: return ENODEV;               /* device offline */
+    case 0x51: case 0x5A: return EIO;       /* directory/bitmap damaged */
+    case 0x53: return EINVAL;
+    case 0xE3: return ECHILD;
+    case 0xE5: return EPIPE;
+    case 0xE7: return E2BIG;
+    case 0xE8: return EINTR;
+    case 0xEB: return ENOEXEC;
     case 0xE0: return ENOMEM;
     case 0xE1: return EINVAL;
     case 0xE2: return ENOSYS;

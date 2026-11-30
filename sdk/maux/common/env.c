@@ -15,6 +15,7 @@
 
 static char *envtab[MAUX_ENV_MAX];
 char **maux_environ = envtab;
+char **environ = envtab;           /* POSIX name; cc65 putenv may move _environ later */
 
 #ifdef __CC65__
 /* cc65's getenv/putenv work on these (libsrc/common/_environ.s). */

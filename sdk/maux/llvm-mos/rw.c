@@ -26,12 +26,8 @@ static unsigned char tbuf[64];
 static unsigned char line[256];
 static unsigned char llen, lpos;
 
-static int fail(unsigned char e)
-{
-    __oserror = e;
-    errno = __osmaperrno(e);
-    return -1;
-}
+int maux_fail(unsigned char code);
+#define fail maux_fail
 
 static unsigned char call(unsigned char c, int fd, void *buf, unsigned n)
 {

@@ -75,7 +75,7 @@ int maux_dup2(int oldfd, int newfd);
  * A ProDOS directory read through maux (OPEN + READ of 512-byte blocks,
  * docs/SYSCALL.md item 7). Deleted entries and the header are skipped;
  * names come back case-decoded (ProDOS 2.5 / GS/OS case bits) and plain
- * ASCII. One directory may be open at a time. The synthetic directories
+ * ASCII. Each open directory holds one fd and a malloc'd 512-byte block. The synthetic directories
  * "/", "/dev" and "/mnt" have no ProDOS directory and are not supported
  * (maux's own liba walks them in user space). */
 struct maux_dirent {

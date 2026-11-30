@@ -1,0 +1,24 @@
+#!/bin/sh
+# LLVM-MOS compiler driver for maux programs (sdk/maux/README.md):
+#   mos-maux-clang -Os -o grep.bin grep.c
+# Adds the maux headers, link script, crt0 and libmaux.a to
+# mos-common-clang. With -c, -S or -E it only compiles. Needs
+# `make maux-sdk` first. Override the toolchain with LLVM_MOS=dir.
+here=$(cd "$(dirname "$0")" && pwd)
+sdk=${here%/bin}
+root=${sdk%/sdk/maux}
+llvm=${LLVM_MOS:-$root/toolchains/.install/llvm-mos/bin}
+lib=${MAUX_SDK_LIB:-$root/build/sdk/maux}
+link=1
+for a in "$@"; do
+  case $a in -c|-S|-E|-M|-MM) link=0 ;; esac
+done
+set -- -mcpu=mos65c02 -I "$sdk/include/llvm" -I "$sdk/include" "$@"
+if [ $link = 1 ]; then
+  [ -f "$lib/libmaux.a" ] || { echo "mos-maux-clang: $lib/libmaux.a missing (make maux-sdk)" >&2; exit 1; }
+  exec "$llvm/mos-common-clang" -T "$sdk/llvm-mos/link.ld" \
+    -Wl,--undefined=__do_init_stack,--undefined=__do_zero_bss,--undefined=__do_copy_zp_data \
+    -Wl,--gc-sections "$lib/crt0.o" "$@" "$lib/libmaux.a" \
+    -linit-stack -lzero-bss -lcopy-zp-data -lexit-custom
+fi
+exec "$llvm/mos-common-clang" "$@"

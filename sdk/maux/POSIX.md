@@ -1,0 +1,136 @@
+# maux SDK: POSIX interfaces and how they differ
+
+The SDK gives C programs familiar POSIX names on maux 1.0. **This is not
+POSIX conformance.** Each call below states what it actually does on maux.
+Where maux lacks the mechanism, the SDK either builds the nearest
+equivalent from maux calls (and says so) or fails loudly.
+
+Verified in MAME (`a2test emu -only maux-sdk-posix`; CPOSIX/LCPOSIX, the
+same `apps/maux/cposix.c` built with cc65 and LLVM-MOS, 56 checks each),
+plus `maux-sdk`, `maux-sdk-llvm` and `maux-sdk-proc` for the earlier layer.
+Nothing here has run on real hardware.
+
+## Build
+
+```sh
+make maux-sdk                                   # build/sdk/maux/{maux.lib,libmaux.a,crt0.o}
+sdk/maux/bin/mos-maux-clang -Os -o grep.bin grep.c     # LLVM-MOS
+sdk/maux/bin/maux-cl65 -Oirs -o grep.bin grep.c        # cc65
+```
+
+Both drivers add `sdk/maux/include` (and, for clang, `include/llvm`) ahead
+of the libc headers, so `<unistd.h>`, `<errno.h>`, `<signal.h>`,
+`<dirent.h>`, `<sys/stat.h>` and friends are the SDK's. `-c`/`-S`/`-E`
+compile only. The LLVM driver links with `--gc-sections`.
+
+## Headers the SDK supplies
+
+| header | contents |
+|---|---|
+| `unistd.h` | read/write/lseek/close, dup/dup2/pipe/isatty, unlink/rmdir/chdir/getcwd/access, getpid/fork/exec*/\_exit, sleep/usleep, getopt, `environ` |
+| `errno.h` | each libc's own numbers, plus ENOTDIR EISDIR EPIPE ECHILD E2BIG ESRCH EPERM ENOTEMPTY ENAMETOOLONG EXDEV EROFS ENOTTY (cc65: 19-32; LLVM-MOS: Linux values). `strerror` knows all of them |
+| `sys/types.h` | `pid_t` `ssize_t` (int), `off_t` (long), `mode_t` (unsigned) ... |
+| `sys/stat.h` | `struct stat` + ProDOS extras (`st_ptype`, `st_auxtype`, `st_access`, `st_storage`); stat/lstat/fstat/mkdir/chmod/umask |
+| `sys/wait.h` | wait/waitpid, `WIFEXITED` & co. (Linux status layout) |
+| `dirent.h` | opendir/readdir/closedir/rewinddir; `d_type` DT_DIR/DT_REG |
+| `signal.h` | signal/raise/kill, `maux_sigpending`, `maux_sigdispatch` |
+| `termios.h` | tcgetattr/tcsetattr for ICANON, ECHO, OPOST |
+| `strings.h` | strcasecmp/strncasecmp |
+| `llvm/time.h`, `llvm/string.h` | LLVM-MOS only: `clock_t`, `CLOCKS_PER_SEC` (60), `clock_gettime`; strdup/strndup/strnlen |
+
+## Semantics, call by call
+
+**Paths.** maux paths (`/tmp/x`, `/mnt/VOL/...`, relative to the cwd).
+ProDOS has no `.`/`..` entries; the SDK resolves `.` and `..` components
+itself, against the prefix, before every path call. Names are
+case-insensitive and at most 15 characters per component, 64 per path
+(ENAMETOOLONG is not reported: maux answers MLI `$40`, mapped to ENOENT).
+
+**getcwd** returns the prefix as ProDOS stores it, upper case
+(`/tmp/PD` after `mkdir("/tmp/pd")`), exactly what maux's `pwd` prints.
+`getcwd(NULL, n)` allocates (the glibc extension).
+
+**stat/lstat** = GET_FILE_INFO, plus OPEN + GET_EOF + CLOSE for the byte
+size (GET_FILE_INFO has none), so stat briefly uses one of the process's
+8 fds. `st_mode`: S_IFDIR for directories (and 0111), S_IFREG otherwise;
+read/write bits from the ProDOS access byte (0444 / 0222, no owner/group
+distinction); 0111 for BIN and SYS files (maux's `test -x` rule).
+`st_mtime` from the ProDOS date (minute resolution, local time, no zone,
+years 40-99 = 19xx); `st_atime` = `st_mtime`; `st_ctime` = creation time.
+`st_uid`/`st_gid` 0, `st_nlink` 1, `st_ino` 0. lstat = stat (no links).
+
+**fstat** uses maux's FDSTAT: tty/device S_IFCHR, pipe S_IFIFO, block
+device S_IFBLK, file S_IFREG with the size from GET_EOF. No times or type.
+
+**mkdir** creates a ProDOS subdirectory (the mode is ignored). **rmdir**
+checks that the path is a directory (ENOTDIR) and maps ProDOS's refusal to
+destroy a non-empty directory to ENOTEMPTY. **unlink** = DESTROY (it also
+removes an empty directory; POSIX would refuse). **rename** = RENAME (same
+directory only in ProDOS). **chmod** maps 0400 to read and 0200 to
+write/rename/destroy in the access byte. **umask** does nothing (returns
+022). **access** derives from the stat mode.
+
+**open** (from the earlier layer): `O_CREAT` makes a TXT file; ProDOS
+files have no permissions to set. Up to 8 fds per process (maux).
+
+**dup** finds the lowest closed fd with FDSTAT and DUP2s into it.
+**isatty** is FDSTAT's device bit (ENOTTY otherwise).
+
+**fork** is maux's: the whole 64 KiB bank is copied into a new bank. It
+fails with EAGAIN when no bank is free (14 processes on stock maux).
+
+**exec family.** maux has no exec. `execve` **spawns** the program as a
+child (fds 3-7 passed by DUP, 0-2 inherited, the given environment),
+closes its own copies, waits, and `_exit`s with the child's status
+(`0x80|signo` if it was killed, which is maux's own signalled status). So:
+the program runs under a **new pid**; the caller's bank stays allocated
+until the program ends; a signal sent to the old pid kills only the
+waiting stub (the program is adopted by init and keeps running); stdio
+buffers of the caller are discarded, as with a real exec. `execvp`
+searches `$PATH` (colon-separated, default `/bin`). Errors return -1 with
+errno (ENOENT, ENOEXEC, E2BIG, EAGAIN) as POSIX does.
+
+**wait/waitpid** use maux's WAITJOB: `WNOHANG` and `WUNTRACED` work.
+waitpid for a specific pid keeps the statuses of other children it reaps
+on the way (up to 8) for later calls. Status layout is Linux's.
+
+**kill** is maux's: every signal except 0 **terminates** the target,
+unless the target set SIG_IGN or caught it; the victim's status is
+`0x80|signo`. Signal 0 probes. Unknown pid -> ESRCH.
+
+**signal/raise.** maux 1.0 never runs a handler asynchronously. Setting a
+handler registers maux's CATCH disposition: a signal from another process
+is then *held* and makes the target's current or next blocking call fail
+with `ERR_INTR`. The SDK turns that into POSIX behaviour at the syscall
+boundary: when any SDK call fails with EINTR, it first runs the handlers
+for all held signals (`maux_sigdispatch`), then returns -1/EINTR. A program
+that never blocks in a system call never sees its handler run unless it
+calls `maux_sigdispatch()` itself. `raise()` runs the handler
+synchronously (ISO C). SIGKILL cannot be caught. Signal numbers are
+Linux's except **SIGTSTP = 14** (maux's ^Z), and there is no SIGCHLD,
+SIGALRM or SIGCONT (maux continues stopped jobs with its own call).
+cc65's own read/write (asm) do not run the hook; tty reads interrupted
+by ^C still kill the program, as on maux.
+
+**time.** `time`/`clock_gettime` read ProDOS's clock (SYS_CLOCK); with no
+clock driver they fail with ENOSYS (`time()` returns -1). ProDOS refreshes
+the clock only on file calls, so two reads may repeat a minute.
+`clock()` counts maux's 60 Hz tick (`CLOCKS_PER_SEC` 60; cc65 reads it
+through `__clocks_per_sec()`); it is -1/ENOSYS when the kernel found no
+tick source (cooperative mode). `sleep`/`usleep` use SLPUNTIL on that tick
+(usleep rounds up to 1/60 s); measured: `sleep(1)` = 60-61 ticks in MAME.
+
+**termios.** Only ICANON, ECHO and OPOST exist (maux's TTYMODE); ISIG is
+always on (^C is always a signal). tcgetattr sets and restores the mode
+(maux's call returns the old flags), as maux's own `stty` does. Other
+flags and `c_cc` are accepted and ignored.
+
+**getopt** is the SDK's on both toolchains (POSIX, no GNU permutation:
+options stop at the first operand).
+
+## Not provided
+
+`mmap`, sockets, `select`/`poll`, `pthread`, users/groups (`getuid`...),
+links, `setjmp` across processes, locale, wide characters, `long long` on
+cc65 (cc65 has no 64-bit integer type; LLVM-MOS does), floating point on
+cc65 (LLVM-MOS has soft float).

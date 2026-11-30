@@ -3,19 +3,18 @@
 Build C programs for maux 1.0 on the host with cc65 or LLVM-MOS.
 
 ```
-make maux-apps        # SDK lib, build/bin/maux{,-llvm}/*.bin, build/disks/maux-sdk.po
+make maux-sdk         # build/sdk/maux: maux.lib (cc65), libmaux.a + crt0.o (LLVM-MOS)
+make maux-apps        # build/bin/maux{,-llvm}/*.bin, build/disks/maux-sdk.po
 
-# cc65
-cl65 -t none --cpu 65SC02 -C sdk/maux/cc65/maux.cfg -Oirs -o prog.bin prog.c build/sdk/maux/maux.lib
-
-# LLVM-MOS (common platform + sdk/maux/llvm-mos)
-mos-common-clang -mcpu=mos65c02 -Os -T sdk/maux/llvm-mos/link.ld \
-  -Wl,--undefined=__do_init_stack,--undefined=__do_zero_bss,--undefined=__do_copy_zp_data \
-  -o prog.bin sdk/maux/llvm-mos/crt0.S sdk/maux/llvm-mos/rw.c sdk/maux/common/fileio.c prog.c \
-  -linit-stack -lzero-bss -lcopy-zp-data -lexit-custom
+sdk/maux/bin/mos-maux-clang -Os -o prog.bin prog.c     # LLVM-MOS
+sdk/maux/bin/maux-cl65 -Oirs -o prog.bin prog.c        # cc65
 
 acx import -d IMG --raw -t BIN -a 0x0800 --dir=BIN -n PROG prog.bin
 ```
+
+The drivers put the SDK's POSIX headers (`sdk/maux/include`) ahead of the
+libc's and link the runtime. **POSIX interfaces and exactly how each
+differs on maux: [POSIX.md](POSIX.md).**
 
 Layout:
 
@@ -24,8 +23,13 @@ Layout:
 - `sdk/maux/llvm-mos/` holds the link script (RAM `$0800`-`$BEFF`, zero
   page `$60`-`$FE`), the crt0 (entry, argv, `main(argc, argv)` then
   `exit`, `maux_syscall`) and the C read/write/`_Exit`.
-- `sdk/maux/common/fileio.c` (open/close/lseek/remove/errno) is shared by
-  both. Each libc's own stdio sits on top.
+- `sdk/maux/common/` is shared by both: fileio (open/close/lseek/remove,
+  errno, path resolution), env, proc (maux_spawn & co.), dir, stat, fs,
+  posixproc (fork/exec/wait/kill/signal), ptime, tty, getopt, str. Each
+  libc's own stdio sits on top. cc65's `maux.lib` is `none.lib` with the
+  modules the SDK replaces deleted, plus the SDK's.
+- `sdk/maux/include/` holds `maux.h` and the POSIX overlay headers;
+  `include/llvm/` wraps two LLVM-MOS libc headers with `#include_next`.
 
 Sizes: CHELLO is 3,532 B (cc65) vs 10,176 B (LLVM-MOS); CFILE is 6,469 vs
 13,617 B. The LLVM-MOS common libc brings a full buffered stdio and
@@ -74,9 +78,9 @@ volume names such as `/MAUX/TMP` fail with `$46`.
   NULL for none.
 - **Directories:** `maux_opendir`, `maux_readdir` and `maux_closedir` walk
   a ProDOS directory over OPEN/READ, like maux's liba `readdir.s`. Names
-  come back case-decoded, with type, aux type, size and blocks. One
-  directory can be open at a time. The synthetic `/`, `/dev` and `/mnt`
-  are not supported.
+  come back case-decoded, with type, aux type, size and blocks. Each open
+  directory holds one fd and a malloc'd block (the POSIX `opendir` is the
+  same code). The synthetic `/`, `/dev` and `/mnt` are not supported.
 - `maux_syscall_a(call, parm)` returns A, with bit 8 set when the call
   fails. `maux_oserror()` gives the last raw maux/MLI code.
 
@@ -88,6 +92,9 @@ Caveats:
 Sizes after the extras: CHELLO is 3,909 B (cc65), up from 3,532 because
 of environment setup, and 10,390 B (LLVM-MOS). CPROC, which uses
 everything, is 10,979 B (cc65) and 15,036 B (LLVM-MOS).
+After the POSIX layer (2026-11-30): CHELLO 3,911 / 10,471 B; CPROC 12,061 /
+15,244 B (multi-directory `dir.c` mallocs its block); CPOSIX 26,070 /
+32,984 B.
 
 **maux 1.0 bug found (worked around, not reported upstream):** a
 cooked-tty READ ignores `request_count`. It copies the whole committed

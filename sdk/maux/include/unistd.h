@@ -1,0 +1,75 @@
+/* maux SDK: <unistd.h> for cc65 and LLVM-MOS. Replaces each libc's own
+ * (which describe a bare machine, not maux). What each call really does
+ * on maux, and where it differs from POSIX, is in sdk/maux/POSIX.md. */
+#ifndef _MAUX_UNISTD_H
+#define _MAUX_UNISTD_H
+#ifndef _UNISTD_H
+#define _UNISTD_H
+#endif
+#include <sys/types.h>
+
+#ifndef __CC65__
+#ifndef __fastcall__
+#define __fastcall__
+#endif
+#endif
+
+#define STDIN_FILENO  0
+#define STDOUT_FILENO 1
+#define STDERR_FILENO 2
+
+#ifndef SEEK_SET               /* each libc's own values (cc65's differ) */
+#ifdef __CC65__
+#define SEEK_CUR        0
+#define SEEK_END        1
+#define SEEK_SET        2
+#else
+#define SEEK_SET 0
+#define SEEK_CUR 1
+#define SEEK_END 2
+#endif
+#endif
+
+#define F_OK 0
+#define X_OK 1
+#define W_OK 2
+#define R_OK 4
+
+/* I/O (sdk/maux/{cc65,llvm-mos} + common/fileio.c) */
+int __fastcall__ read(int fd, void *buf, unsigned count);
+int __fastcall__ write(int fd, const void *buf, unsigned count);
+off_t __fastcall__ lseek(int fd, off_t offset, int whence);
+int __fastcall__ close(int fd);
+int dup(int fd);
+int dup2(int oldfd, int newfd);
+int pipe(int fds[2]);
+int isatty(int fd);
+
+/* files and directories (common/fs.c) */
+int unlink(const char *name);
+int rmdir(const char *name);
+int chdir(const char *name);
+char *getcwd(char *buf, size_t size);
+int access(const char *name, int mode);
+
+/* processes (common/posixproc.c) */
+pid_t getpid(void);
+pid_t fork(void);
+int execv(const char *path, char *const argv[]);
+int execve(const char *path, char *const argv[], char *const envp[]);
+int execvp(const char *file, char *const argv[]);
+int execl(const char *path, const char *arg0, ...);
+int execlp(const char *file, const char *arg0, ...);
+void _exit(int status);
+extern char **environ;
+
+/* time (common/time.c) */
+unsigned sleep(unsigned seconds);
+int usleep(unsigned long usec);
+
+/* options (common/getopt.c) */
+extern char *optarg;
+extern int optind, opterr, optopt;
+int getopt(int argc, char *const argv[], const char *optstring);
+
+#endif

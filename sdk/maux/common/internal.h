@@ -1,0 +1,57 @@
+/* Internal helpers shared by the maux SDK's C files (not for programs). */
+#ifndef MAUX_INTERNAL_H
+#define MAUX_INTERNAL_H
+#include "../include/maux.h"
+
+#ifdef __CC65__
+#define OSERROR _oserror
+#else
+extern unsigned char __oserror;
+#define OSERROR __oserror
+int __osmaperrno(unsigned char oserror);
+#endif
+
+/* fileio.c */
+extern unsigned char maux_path[65];
+unsigned char maux_mkpath(unsigned char *dst, const char *name);
+int maux_fail(unsigned char code);                /* sets errno, returns -1 */
+extern void (*maux_intr_hook)(void);              /* posixproc.c sets it */
+
+/* MLI call numbers maux forwards (inc/sc.file.equ) */
+#define MLI_CREATE  0xC0
+#define MLI_DESTROY 0xC1
+#define MLI_RENAME  0xC2
+#define MLI_SETINFO 0xC3
+#define MLI_GETINFO 0xC4
+#define MLI_SETPFX  0xC6
+#define MLI_GETPFX  0xC7
+#define MLI_OPEN    0xC8
+#define MLI_CLOSE   0xCC
+#define MLI_GETEOF  0xD1
+
+/* maux process calls (inc/sc.proc.equ) */
+#define SYS_CLOCK   7
+#define SYS_FORK    8
+#define SYS_TICK    10
+#define SYS_FDSTAT  11
+#define SYS_KILL    13
+#define SYS_SIGNAL  14
+#define SYS_SIGPEND 15
+#define SYS_TTYMODE 16
+#define SYS_WAITJOB 19
+#define SYS_SLPUNTIL 26
+
+#define FDST_PIPE_R 1
+#define FDST_PIPE_W 2
+#define FDST_FILE   3
+#define FDST_BLK    4
+#define FD_DEV_BASE 0x80
+
+#define BANK_ID (*(volatile unsigned char *)0xFF2E)   /* this process's bank = pid */
+
+/* time.c: ProDOS date/time words -> seconds since 1970 (UTC; ProDOS has no
+ * zone). 0 when the date word is 0 (no clock). */
+unsigned long maux_prodos_time(unsigned date, unsigned time);
+/* tty.c / fs.c: SYS_FDSTAT; -1 = closed or invalid fd */
+int maux_fdstat(int fd);
+#endif
