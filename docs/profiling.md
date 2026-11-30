@@ -246,7 +246,20 @@ timing agrees. The 1037-cycle difference comes entirely from layout:
 - A `bra` crosses a page only in the sim65 layout.
 
 Cross-toolchain cycle comparisons are therefore only meaningful at equal
-data alignment. Page-align benchmark buffers if exact parity is wanted.
+data alignment. Since E10, `bench_src`/`bench_dst` are page-aligned on
+every target:
+
+- LLVM-MOS and host gcc use `aligned(256)`.
+- cc65 uses `apps/bench/asm/benchbuf.s` with linker configs derived from
+  the pinned stock ones with `align = $100` on BSS
+  (`build/cfg/*-a256.cfg`).
+
+With the layouts matched, MAME net cycles are 0.02-1.1% below the
+simulators for every kernel except str/asm (-2.4% of a 4 k-cycle kernel);
+sieve/asm, previously +3%, is now -0.34%. The residual comes from two
+sources: MAME's `null` window subtracts more probe floor than the
+simulators' `cyc_start`/`cyc_stop` base, and code placement still differs,
+which changes branch page crossings.
 
 ## 7. Limitations
 

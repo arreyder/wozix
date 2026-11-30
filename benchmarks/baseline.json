@@ -1,5 +1,5 @@
 {
-  "time": "2026-11-30T04:16:33.262368516Z",
+  "time": "2026-11-30T04:32:41.615174256Z",
   "cycle_source": "MAME 0.285 apple2ee debugger trace (totalcycles), apps/bench marks 2k+1..2k+2; see docs/profiling.md",
   "kernels": [
     {
@@ -102,9 +102,9 @@
       "kernel": "arith",
       "impl": "c",
       "toolchain": "llvm-mos",
-      "cycles": 113883,
-      "net_cycles": 113730,
-      "instructions": 36165,
+      "cycles": 113921,
+      "net_cycles": 113768,
+      "instructions": 36171,
       "hw_stack_bytes": 4,
       "sw_stack_bytes": 0,
       "fn_bytes": 131,
@@ -114,7 +114,7 @@
       "top_functions": [
         {
           "name": "__udivmodhi4",
-          "cycles": 65869
+          "cycles": 65886
         },
         {
           "name": "__mulhi3",
@@ -126,7 +126,7 @@
         },
         {
           "name": "main",
-          "cycles": 143
+          "cycles": 164
         },
         {
           "name": "main:$2000",
@@ -138,8 +138,8 @@
       "kernel": "copy",
       "impl": "c",
       "toolchain": "cc65",
-      "cycles": 510161,
-      "net_cycles": 509549,
+      "cycles": 509581,
+      "net_cycles": 508969,
       "instructions": 146253,
       "hw_stack_bytes": 6,
       "sw_stack_bytes": 10,
@@ -174,7 +174,7 @@
         },
         {
           "name": "L1",
-          "cycles": 15483
+          "cycles": 14903
         },
         {
           "name": "addeq0sp",
@@ -186,8 +186,8 @@
       "kernel": "copy",
       "impl": "asm",
       "toolchain": "ca65",
-      "cycles": 77536,
-      "net_cycles": 76924,
+      "cycles": 76376,
+      "net_cycles": 75764,
       "instructions": 24241,
       "hw_stack_bytes": 2,
       "sw_stack_bytes": 4,
@@ -198,7 +198,7 @@
       "top_functions": [
         {
           "name": "_k_copy_asm",
-          "cycles": 77130
+          "cycles": 75970
         },
         {
           "name": "_cyc_stop",
@@ -234,8 +234,8 @@
       "kernel": "copy",
       "impl": "c",
       "toolchain": "llvm-mos",
-      "cycles": 170072,
-      "net_cycles": 169919,
+      "cycles": 169049,
+      "net_cycles": 168896,
       "instructions": 56441,
       "hw_stack_bytes": 4,
       "sw_stack_bytes": 0,
@@ -246,7 +246,7 @@
       "top_functions": [
         {
           "name": "k_copy_c",
-          "cycles": 129927
+          "cycles": 128904
         },
         {
           "name": "memcpy",
@@ -314,9 +314,9 @@
       "kernel": "sieve",
       "impl": "asm",
       "toolchain": "ca65",
-      "cycles": 37328,
-      "net_cycles": 36716,
-      "instructions": 11996,
+      "cycles": 35109,
+      "net_cycles": 34497,
+      "instructions": 11146,
       "hw_stack_bytes": 5,
       "sw_stack_bytes": 8,
       "fn_bytes": 160,
@@ -326,11 +326,11 @@
       "top_functions": [
         {
           "name": "_k_sieve_asm",
-          "cycles": 36669
+          "cycles": 34503
         },
         {
           "name": "_cyc_stop",
-          "cycles": 179
+          "cycles": 126
         },
         {
           "name": "_main",
@@ -357,29 +357,29 @@
           "cycles": 36
         }
       ],
-      "via_cycles": 36846
+      "via_cycles": 34625
     },
     {
       "kernel": "sieve",
       "impl": "c",
       "toolchain": "llvm-mos",
-      "cycles": 99207,
-      "net_cycles": 99054,
-      "instructions": 35165,
+      "cycles": 99335,
+      "net_cycles": 99182,
+      "instructions": 35212,
       "hw_stack_bytes": 4,
       "sw_stack_bytes": 0,
-      "fn_bytes": 218,
-      "exec_fn_bytes": 300,
+      "fn_bytes": 225,
+      "exec_fn_bytes": 307,
       "cksum": "0061",
       "correct": true,
       "top_functions": [
         {
           "name": "k_sieve_c",
-          "cycles": 80468
+          "cycles": 80519
         },
         {
           "name": "__memset",
-          "cycles": 14307
+          "cycles": 14363
         },
         {
           "name": "__mulhi3",
@@ -387,7 +387,7 @@
         },
         {
           "name": "main",
-          "cycles": 143
+          "cycles": 164
         },
         {
           "name": "main:$2000",

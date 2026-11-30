@@ -1,8 +1,12 @@
 #include <string.h>
 #include "kernels.h"
 
-uint8_t bench_src[BENCH_BUF_LEN];
-uint8_t bench_dst[BENCH_BUF_LEN];
+#ifndef __CC65__
+/* Page-aligned on every target so indexed accesses cross pages identically
+ * (cc65 builds get them from asm/benchbuf.s: cc65 C cannot align). */
+__attribute__((aligned(256))) uint8_t bench_src[BENCH_BUF_LEN];
+__attribute__((aligned(256))) uint8_t bench_dst[BENCH_BUF_LEN];
+#endif
 volatile uint16_t bench_seed = 1;
 const char bench_str[] = "Hello, Apple IIe! 65C02 at 1.023 MHz";
 

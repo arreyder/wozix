@@ -27,7 +27,14 @@ CC65_OPT := -Oirs
 LLVM_OPT := -Os -mcpu=mos65c02
 BENCH_SRC := apps/bench/main.c apps/bench/kernels.c
 BENCH_INC := -Iapps/bench -Iapps/bench/platform
-BENCH_DEPS := $(wildcard apps/bench/*.[ch] apps/bench/platform/*.[ch] apps/bench/asm/*.s)
+BENCH_DEPS := $(wildcard apps/bench/*.[ch] apps/bench/platform/*.[ch] apps/bench/asm/*.s) $(BUILD)/cfg/apple2enh-system-a256.cfg $(BUILD)/cfg/sim65c02-a256.cfg
+
+# Stock cc65 configs with BSS page-aligned (benchmark buffers, backlog E10);
+# derived from the pinned cc65 so they track it. Fails if the edit misses.
+$(BUILD)/cfg/%-a256.cfg: $(TC)/cc65/share/cc65/cfg/%.cfg
+	@mkdir -p $(@D)
+	sed -E 's/^([[:space:]]*BSS:[[:space:]]+load = [A-Z]+,[[:space:]]+type = bss,[[:space:]]+define[[:space:]]+= yes);/\1, align = $$100;/' $< > $@
+	grep -q 'align = $$100' $@
 
 ASM_PROGS := hello text80 hgr dhgr bankprobe
 ASM_SRC_hello := apps/hello/hello.s
@@ -82,13 +89,13 @@ $(BIN)/cc65/hello.as: apps/hello/hello.c
 	$(TC)/cc65/bin/cc65 -t apple2enh $(CC65_OPT) -o $(BUILD)/asm/cc65/hello.s $<
 $(BIN)/cc65/bench.as: $(BENCH_DEPS)
 	@mkdir -p $(@D) $(BUILD)/asm/cc65
-	$(CL65) -t apple2enh -C apple2enh-system.cfg $(CC65_OPT) -g -DHAVE_ASM_KERNELS $(BENCH_INC) -o $@ -m $(@:.as=.map) -Ln $(@:.as=.lbl) -Wl --dbgfile,$(@:.as=.dbg) \
-	  $(BENCH_SRC) apps/bench/platform/platform_apple2.c apps/bench/platform/cpu_probe.c apps/bench/asm/kernels65.s
+	$(CL65) -t apple2enh -C $(BUILD)/cfg/apple2enh-system-a256.cfg $(CC65_OPT) -g -DHAVE_ASM_KERNELS $(BENCH_INC) -o $@ -m $(@:.as=.map) -Ln $(@:.as=.lbl) -Wl --dbgfile,$(@:.as=.dbg) \
+	  $(BENCH_SRC) apps/bench/platform/platform_apple2.c apps/bench/platform/cpu_probe.c apps/bench/asm/kernels65.s apps/bench/asm/benchbuf.s
 	$(TC)/cc65/bin/cc65 -t apple2enh $(CC65_OPT) $(BENCH_INC) -o $(BUILD)/asm/cc65/kernels.s apps/bench/kernels.c
 $(BIN)/cc65/bench-c.as: $(BENCH_DEPS)   # C-only build, for size comparison with LLVM-MOS
 	@mkdir -p $(@D)
-	$(CL65) -t apple2enh -C apple2enh-system.cfg $(CC65_OPT) $(BENCH_INC) -o $@ -m $(@:.as=.map) \
-	  $(BENCH_SRC) apps/bench/platform/platform_apple2.c apps/bench/platform/cpu_probe.c
+	$(CL65) -t apple2enh -C $(BUILD)/cfg/apple2enh-system-a256.cfg $(CC65_OPT) $(BENCH_INC) -o $@ -m $(@:.as=.map) \
+	  $(BENCH_SRC) apps/bench/platform/platform_apple2.c apps/bench/platform/cpu_probe.c apps/bench/asm/benchbuf.s
 
 llvm: $(BIN)/llvm/hello.sys $(BIN)/llvm/bench.sys
 $(BIN)/llvm/hello.sys: apps/hello/hello.c
@@ -104,8 +111,8 @@ $(BIN)/llvm/bench.sys: $(BENCH_DEPS)
 sims: $(BIN)/sim/bench-cc65.sim $(BIN)/sim/bench-llvm.sim
 $(BIN)/sim/bench-cc65.sim: $(BENCH_DEPS)
 	@mkdir -p $(@D)
-	$(CL65) -t sim65c02 $(CC65_OPT) -DHAVE_ASM_KERNELS $(BENCH_INC) -o $@ -m $(@:.sim=.map) \
-	  $(BENCH_SRC) apps/bench/platform/platform_sim65.c apps/bench/platform/cpu_probe.c apps/bench/asm/kernels65.s
+	$(CL65) -t sim65c02 -C $(BUILD)/cfg/sim65c02-a256.cfg $(CC65_OPT) -DHAVE_ASM_KERNELS $(BENCH_INC) -o $@ -m $(@:.sim=.map) \
+	  $(BENCH_SRC) apps/bench/platform/platform_sim65.c apps/bench/platform/cpu_probe.c apps/bench/asm/kernels65.s apps/bench/asm/benchbuf.s
 $(BIN)/sim/bench-llvm.sim: $(BENCH_DEPS)
 	@mkdir -p $(@D)
 	$(LLVM)/mos-sim-clang $(LLVM_OPT) $(BENCH_INC) -o $@ $(BENCH_SRC) apps/bench/platform/platform_mossim.c apps/bench/platform/cpu_probe.c
