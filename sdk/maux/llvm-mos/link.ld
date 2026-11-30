@@ -41,4 +41,9 @@ ASSERT(__maux_datasave >= __maux_image_end + 256, "maux .data save area inside t
 ASSERT(ADDR(.maux_entry) == 0x0800, "maux entry must be $0800")
 
 __stack = 0xbf00;
+/* The common libc's heap limit defaults to 4 KiB (weak __heap_default_limit).
+ * A maux process owns its bank: let the heap use everything from the end of
+ * .noinit up to a 2 KiB soft stack below __stack (cc65's SDK uses the same
+ * 2 KiB). */
+__heap_default_limit = __stack - 0x800 - __heap_start;
 OUTPUT_FORMAT { TRIM(ram) }

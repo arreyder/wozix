@@ -18,7 +18,7 @@ SYSCALL   = $FF00
 SYS_EXIT  = 2
 SYS_READ  = $CA
 SYS_WRITE = $CB
-CHUNK     = 64                  ; tty translation buffer
+CHUNK     = 255                 ; tty translation buffer (one WRITE per chunk)
 
         .bss
 parm:   .res    8               ; param_count, ref, buf(2), req(2), trans(2)

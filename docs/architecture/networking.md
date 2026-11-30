@@ -1,7 +1,27 @@
 # Networking for native maux programs: design notes (N9)
 
-Status: **design and evaluation only; nothing here is implemented or
-verified on hardware.** What exists today: maux has no network stack
+Status (2026-11-30): **a serial-gateway prototype works in MAME**;
+nothing is verified on hardware, and no FujiNet has been used.
+
+Implemented: `internal/netgw` + `cmd/a2netgw` (host gateway speaking the
+FujiNet network-device command set and status codes, HTTP/HTTPS GET via
+Go's net/http; unit-tested), `sdk/maux` `net.h` (net_open/status/read/
+write/close over A2MON framing on a polled 6551), `nget` (native HTTP
+client). Emu case `maux-net`: maux in MAME fetches a text page, saves a
+3,000-byte binary byte-exact (16 frames) and reports a 404 as FujiNet
+status 170, through MAME's SSC socket to the gateway. Protocol source:
+fujinet-firmware 6912b45 (`lib/device/NDevice`, `iwmNetwork.cpp`,
+`status_error_codes.h`) and fujinet-lib 7c2d960 (`bus/apple2`: SmartPort
+CONTROL carries the aux bytes then the devicespec; STATUS 'S' returns
+{avail lo, avail hi, connected, error}; READ/WRITE carry byte counts).
+
+Prototype limits: the 6551 is polled with interrupts masked per
+request/reply (scheduler stalls up to ~0.3 s), maux's own serial driver is
+bypassed (on real hardware it would claim the SSC), one channel, GET only.
+A SmartPort transport to a real FujiNet needs a maux SmartPort driver and
+the hardware.
+
+Earlier evaluation follows. What exists today: maux has no network stack
 (its KNOWN-LIMITATIONS); A2osX networking runs in MAME over an emulated
 Uthernet (E6/E16/E17); `internal/fujinet` drives a FujiNet's *web* API
 (host slots, mounts) against a firmware-faithful fake, never a real unit.

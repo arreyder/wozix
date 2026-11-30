@@ -33,6 +33,7 @@ type dtContent struct {
 	Seed   int64   `json:"seed,omitempty"`
 	Repeat *string `json:"repeat,omitempty"` // Text repeated Count times
 	Count  int     `json:"count,omitempty"`
+	File   string  `json:"file,omitempty"` // repository-relative fixture file
 }
 
 func (c dtContent) bytes() ([]byte, error) {
@@ -43,6 +44,8 @@ func (c dtContent) bytes() ([]byte, error) {
 		return hex.DecodeString(*c.Hex)
 	case c.Repeat != nil:
 		return bytes.Repeat([]byte(*c.Repeat), c.Count), nil
+	case c.File != "":
+		return os.ReadFile(p(c.File))
 	case c.Random > 0:
 		b := make([]byte, c.Random)
 		rand.New(rand.NewSource(c.Seed)).Read(b)

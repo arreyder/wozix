@@ -11,6 +11,9 @@
 package main
 
 import (
+	"apple2-lab/internal/netgw"
+	"apple2-lab/internal/prodos"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -18,7 +21,10 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -220,6 +226,7 @@ type emuCase struct {
 	Keys      string                       // typed after A2_KEY_DELAY frames
 	Post      func(r *emu.Result) []string // extra checks (replace the mailbox checks)
 	Monitor   bool                         // run `a2mon selftest` against the live serial socket
+	NetGW     bool                         // serve internal/netgw + a test HTTP server on the serial socket; @HTTP@ in Keys = its URL
 	MonArgs   []string                     // extra a2mon flags (e.g. -resident)
 	Uthernet  bool                         // emu-run -U: Uthernet + private TAP network
 	Speed     int                          // throttle (x real time); networked cases need real time
@@ -338,6 +345,19 @@ var emuCases = []emuCase{
 			return []string{"ps | wc -l line not found on screen"}
 		}},
 	mauxBanksCase(8), mauxBanksCase(16), mauxBanksCase(32), mauxBanksCase(64), mauxBanksCase(128),
+	// bsort (apps/maux/bsort.c): 1200 lines (~31 KB, 3 runs) through the
+	// data pool, output read back from the disk image and checked against
+	// a byte-order sort here. Also the profile base for maux-bsort.
+	{Name: "maux-bsort", Frames: 9000, Disk: "build/disks/maux-pool.po",
+		Env:  []string{"A2_CAPS=off", "A2_KEY_DELAY=1200", "A2_POST_FRAMES=6000"},
+		Keys: "lbsort -v /tmp/w1 > /tmp/w1s\r",
+		Post: checkBsort},
+	// Network through the serial gateway (sdk/maux net.h, internal/netgw):
+	// nget prints a text page, saves a 3000-byte binary, reports a 404.
+	{Name: "maux-net", Frames: 7200, Disk: "build/disks/maux-pool.po", NetGW: true,
+		Env:  []string{"A2_CAPS=off", "A2_KEY_DELAY=1200", "A2_POST_FRAMES=2400"},
+		Keys: "nget -v N:@HTTP@/hello\r{w:600}lnget -v -o /tmp/big @HTTP@/big\r{w:1200}nget @HTTP@/nope\r",
+		Post: checkNet},
 	mauxPoolCase(8), mauxPoolCase(16), mauxPoolCase(32), mauxPoolCase(64), mauxPoolCase(128),
 	// A2osX 0.95 stable image (padded): boots to its shell as ROOT.
 	{Name: "a2osx", Frames: 2400, Post: func(r *emu.Result) []string {
@@ -521,6 +541,42 @@ func mauxPoolCase(n int) emuCase {
 		}}
 }
 
+func checkBsort(r *emu.Result) []string {
+	in, err := os.ReadFile(p("benchmarks", "fixtures", "words1k.txt"))
+	if err != nil {
+		return []string{err.Error()}
+	}
+	lines := strings.Split(strings.TrimSuffix(string(in), "\n"), "\n")
+	sort.Strings(lines) // byte order, as LC_ALL=C sort
+	want := strings.Join(lines, "\n") + "\n"
+	d, err := os.ReadFile(filepath.Join(r.OutDir, "disk.hdv"))
+	if err != nil {
+		return []string{err.Error()}
+	}
+	im := &prodos.Image{Data: d}
+	ents, err := im.Walk()
+	if err != nil {
+		return []string{err.Error()}
+	}
+	for _, e := range ents {
+		if e.Path == "TMP/W1S" {
+			b, err := im.ReadFile(e)
+			if err != nil {
+				return []string{err.Error()}
+			}
+			got, enc := mauxText(b)
+			if enc != "maux-text" || got != want {
+				return []string{fmt.Sprintf("sorted output differs (%d bytes, %s; want %d bytes)", len(got), enc, len(want))}
+			}
+			if !strings.Contains(r.ScreenText(), "3 runs in the data pool") {
+				return []string{"bsort did not report 3 runs in the data pool"}
+			}
+			return nil
+		}
+	}
+	return []string{"no /tmp/w1s written"}
+}
+
 func checkRomdump(r *emu.Result) []string {
 	cmd := exec.Command(p("build", "tools", "a2romdump"), "assemble", "-out", filepath.Join(r.OutDir, "dumps"),
 		filepath.Join(r.OutDir, "serial.txt"))
@@ -635,6 +691,14 @@ func runCase(c emuCase, want map[string]uint16) emuCaseResult {
 		Uthernet: c.Uthernet, Speed: c.Speed}
 	if c.Monitor {
 		return runMonitorCase(ctx, c, opts, res)
+	}
+	if c.NetGW {
+		stop, err := startNetGW(&opts)
+		if err != nil {
+			res.Status, res.Detail = "fail", err.Error()
+			return res
+		}
+		defer stop()
 	}
 	r, err := emu.Run(ctx, opts)
 	if err != nil {
@@ -896,6 +960,75 @@ func errOrEmpty(err error) string {
 		return ""
 	}
 	return err.Error()
+}
+
+// netgwBig is the binary resource the maux-net case downloads.
+var netgwBig = func() []byte {
+	b := make([]byte, 3000)
+	for i := range b {
+		b[i] = byte(i*13 + i>>8)
+	}
+	return b
+}()
+
+// startNetGW: a test HTTP server and the serial gateway (internal/netgw)
+// listening where MAME's live-profile SSC connects; @HTTP@ in the keys
+// becomes the server's URL.
+func startNetGW(o *emu.Options) (func(), error) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/hello":
+			io.WriteString(w, "hello from the gateway\n")
+		case "/big":
+			w.Write(netgwBig)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		srv.Close()
+		return nil, err
+	}
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() { defer c.Close(); (&netgw.Device{}).Serve(c) }()
+		}
+	}()
+	o.Network, o.Port, o.Profile, o.RomPath = "host", l.Addr().(*net.TCPAddr).Port, "live", "roms/mame;build/romtest"
+	o.Keys = strings.ReplaceAll(o.Keys, "@HTTP@", srv.URL)
+	return func() { l.Close(); srv.Close() }, nil
+}
+
+func checkNet(r *emu.Result) []string {
+	var bad []string
+	txt := r.ScreenText()
+	if !strings.Contains(txt, "hello from the gateway") {
+		bad = append(bad, "text body not on screen")
+	}
+	if !strings.Contains(txt, "FujiNet status 170") {
+		bad = append(bad, "404 not reported as FujiNet status 170")
+	}
+	d, err := os.ReadFile(filepath.Join(r.OutDir, "disk.hdv"))
+	if err != nil {
+		return append(bad, err.Error())
+	}
+	im := &prodos.Image{Data: d}
+	ents, _ := im.Walk()
+	for _, e := range ents {
+		if e.Path == "TMP/BIG" {
+			b, err := im.ReadFile(e)
+			if err != nil || !bytes.Equal(b, netgwBig) {
+				bad = append(bad, fmt.Sprintf("downloaded file differs (%d bytes, want %d)", len(b), len(netgwBig)))
+			}
+			return bad
+		}
+	}
+	return append(bad, "no /tmp/big written")
 }
 
 func freePort() (int, error) {

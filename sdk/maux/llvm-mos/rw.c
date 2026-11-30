@@ -22,7 +22,7 @@ static struct {
     unsigned req, trans;
 } rw;
 
-static unsigned char tbuf[64];
+static unsigned char tbuf[256];   /* one maux WRITE per 256 bytes of tty text */
 static unsigned char line[256];
 static unsigned char llen, lpos;
 
@@ -43,7 +43,8 @@ int write(int fd, const void *buf, unsigned count)
 {
     const unsigned char *p = buf;
     unsigned done = 0;
-    unsigned char e, n;
+    unsigned char e;
+    unsigned n;                         /* up to sizeof tbuf (256): not a char */
     if (fd >= 3) {
         if ((e = call(SYS_WRITE, fd, (void *)buf, count)) != 0)
             return fail(e);

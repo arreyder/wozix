@@ -96,6 +96,16 @@ After the POSIX layer (2026-11-30): CHELLO 3,911 / 10,471 B; CPROC 12,061 /
 15,244 B (multi-directory `dir.c` mallocs its block); CPOSIX 26,070 /
 32,984 B.
 
+**Network** (`#include "sdk/maux/include/net.h"`): `net_open("N:HTTPS://...")`,
+`net_status`, `net_read`, `net_write`, `net_close`: FujiNet network-device
+commands, today over the serial gateway (`a2netgw` on the host; SSC slot
+from `$NETSSC`). Prototype; see docs/architecture/networking.md.
+
+**LLVM-MOS specifics** fixed 2026-11-30: the heap may grow to 2 KiB below
+the stack (the libc default limit was 4 KiB), and the driver links the
+full stdio so `stderr` is fd 2 (the minimal stdio sent every stream to
+fd 1).
+
 **Bank-aware memory** (`#include "sdk/maux/include/bankmem.h"`, needs the
 locally patched kernel: `build/disks/maux-pool.po`): `bm_alloc(size)` lends
 whole pool banks (48,640 bytes each), `bm_read/bm_write/bm_copy` move bytes
