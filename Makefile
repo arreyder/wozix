@@ -118,6 +118,23 @@ $(BIN)/firmware/romdump-0800.bin: firmware/romdump/romdump.s firmware/romdump/mo
 	@mkdir -p $(@D)
 	$(CL65) -t none --cpu 65C02 -C firmware/romdump/mon.cfg -o $@ -m $(@:.bin=.map) $<
 
+##@ Graphics (ii-pix)
+.PHONY: iipix-demo
+IIPIX_PY := $(TC)/iipix-venv/bin/python
+IIPIX_SRC := $(ROOT)/toolchains/.src/ii-pix
+iipix-demo: $(DISKS)/dhrview.po ## Convert a generated test image with ii-pix and package a DHGR viewer
+$(BUILD)/iipix/gradient.png:
+	@mkdir -p $(@D)
+	$(IIPIX_PY) -I scripts/gen-test-image.py $@
+$(BUILD)/iipix/IMAGE.DHR: $(BUILD)/iipix/gradient.png
+	@test -f $(IIPIX_SRC)/data/rgb24_to_cam16ucs.npy || (cd $(IIPIX_SRC) && $(IIPIX_PY) precompute_conversion.py)
+	cd $(IIPIX_SRC) && $(IIPIX_PY) convert.py dhr --no-show-output $< $(@D)/gradient.dhr
+	cp $(@D)/gradient.dhr $@
+$(BIN)/asm/dhrview.sys: apps/video/dhrview.s $(BUILD)/iipix/IMAGE.DHR $(ASM_INC)
+	@mkdir -p $(@D)
+	$(CL65) -t none --cpu 65C02 -C apps/common/sys.cfg --bin-include-dir $(BUILD)/iipix -o $@ -m $(@:.sys=.map) $<
+$(DISKS)/dhrview.po: $(BIN)/asm/dhrview.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n DHRVIEW -s 140K sys:$<:DHRVIEW.SYSTEM
+
 ##@ Disk images
 .PHONY: disk disks
 TEST_DISKS := hello-asm hello-cc65 hello-llvm bench-cc65 bench-llvm text80 hgr dhgr romdump

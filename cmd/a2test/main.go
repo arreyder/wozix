@@ -201,6 +201,8 @@ var emuCases = []emuCase{
 	{Name: "text80", Frames: 300, Tool: "asm", Payload: "TEXT80", Switches: map[string]bool{"80col": true, "text": true}},
 	{Name: "hgr", Frames: 300, Tool: "asm", Payload: "HGR", Switches: map[string]bool{"text": false, "hires": true, "page2": true, "80col": false}},
 	{Name: "dhgr", Frames: 300, Tool: "asm", Payload: "DHGR", Switches: map[string]bool{"text": false, "hires": true, "page2": true, "80col": true}},
+	// Built only by `make iipix-demo` (ii-pix toolchain); BLOCKED otherwise.
+	{Name: "dhrview", Frames: 300, Tool: "asm", Payload: "DHRVIEW", Switches: map[string]bool{"text": false, "hires": true, "page2": true, "80col": true}},
 	{Name: "bench-cc65", Frames: 1500, Tool: "cc65", Bench: true, Screen: []string{"END 0"}},
 	{Name: "bench-llvm", Frames: 1500, Tool: "llvm-mos", Bench: true, Screen: []string{"END 0"}},
 	// ROM dumper end-to-end: ROMDUMP.SYSTEM streams over an emulated SSC

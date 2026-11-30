@@ -81,9 +81,14 @@ do_iipix() {
   stamp_ok iipix "$IIPIX_COMMIT" && { log "ii-pix up to date"; return; }
   git_at "$IIPIX_REPO" "$IIPIX_COMMIT" "$SRC/ii-pix"
   log "creating ii-pix venv"
+  rm -rf "$PREFIX/iipix-venv"
   python3 -m venv "$PREFIX/iipix-venv"
   "$PREFIX/iipix-venv/bin/pip" install -q -r "$ROOT/toolchains/iipix-requirements.txt" >"$CACHE/iipix-build.log" 2>&1 || { tail -30 "$CACHE/iipix-build.log"; exit 1; }
-  (cd "$SRC/ii-pix" && "$PREFIX/iipix-venv/bin/python" setup.py build_ext --inplace >>"$CACHE/iipix-build.log" 2>&1) || { tail -30 "$CACHE/iipix-build.log"; exit 1; }
+  (cd "$SRC/ii-pix" && CC="${CC:-gcc}" LDSHARED="${CC:-gcc} -shared" "$PREFIX/iipix-venv/bin/python" setup.py build_ext --inplace >>"$CACHE/iipix-build.log" 2>&1) || { tail -30 "$CACHE/iipix-build.log"; exit 1; }
+  git -C "$SRC/ii-pix" checkout -q -- .
+  for p in "$ROOT"/third_party/patches/ii-pix/*.patch; do git -C "$SRC/ii-pix" apply "$p"; done
+  # One-time 192 MB RGB24 -> CAM16-UCS table (~40 s).
+  [[ -f $SRC/ii-pix/data/rgb24_to_cam16ucs.npy ]] || (cd "$SRC/ii-pix" && "$PREFIX/iipix-venv/bin/python" precompute_conversion.py >>"$CACHE/iipix-build.log" 2>&1)
   stamp_set iipix "$IIPIX_COMMIT"
 }
 
