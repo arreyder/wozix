@@ -1,4 +1,8 @@
 ; DHGR -- 16-colour double hi-res bars on page 2 (main+aux $4000-$5FFF).
+; Colour numbers follow the canonical DHGR order (Apple IIe Technical
+; Reference; same as tohgr/bmp2dhr): the 4-bit colour's MSB is the LEFTMOST
+; pixel of each aligned 4-pixel group. Verified against ii-pix's
+; hardware-derived palette by a2test (backlog E7).
 ; Requires 80-column aux memory (RAMWorks / Extended 80-Column card) and an
 ; enhanced IIe (Rev B motherboard or later: Rev A boards cannot display
 ; DHGR).
@@ -96,21 +100,21 @@ start:  sta CLR80STORE          ; PAGE2 must select page 2, not aux
         .include "../common/progutil.inc"
 
         .segment "RODATA"
-pat:    .byte $00,$00,$00,$00   ; color  0 (aux0 main0 aux1 main1)
-        .byte $11,$22,$44,$08   ; color  1
-        .byte $22,$44,$08,$11   ; color  2
-        .byte $33,$66,$4C,$19   ; color  3
-        .byte $44,$08,$11,$22   ; color  4
-        .byte $55,$2A,$55,$2A   ; color  5
-        .byte $66,$4C,$19,$33   ; color  6
-        .byte $77,$6E,$5D,$3B   ; color  7
-        .byte $08,$11,$22,$44   ; color  8
-        .byte $19,$33,$66,$4C   ; color  9
-        .byte $2A,$55,$2A,$55   ; color 10
-        .byte $3B,$77,$6E,$5D   ; color 11
-        .byte $4C,$19,$33,$66   ; color 12
-        .byte $5D,$3B,$77,$6E   ; color 13
-        .byte $6E,$5D,$3B,$77   ; color 14
-        .byte $7F,$7F,$7F,$7F   ; color 15
+pat:    .byte $00,$00,$00,$00   ; color  0 black (aux0 main0 aux1 main1)
+        .byte $08,$11,$22,$44   ; color  1 magenta
+        .byte $44,$08,$11,$22   ; color  2 brown
+        .byte $4C,$19,$33,$66   ; color  3 orange
+        .byte $22,$44,$08,$11   ; color  4 dark green
+        .byte $2A,$55,$2A,$55   ; color  5 grey 1
+        .byte $66,$4C,$19,$33   ; color  6 green
+        .byte $6E,$5D,$3B,$77   ; color  7 yellow
+        .byte $11,$22,$44,$08   ; color  8 dark blue
+        .byte $19,$33,$66,$4C   ; color  9 purple
+        .byte $55,$2A,$55,$2A   ; color 10 grey 2
+        .byte $5D,$3B,$77,$6E   ; color 11 pink
+        .byte $33,$66,$4C,$19   ; color 12 medium blue
+        .byte $3B,$77,$6E,$5D   ; color 13 light blue
+        .byte $77,$6E,$5D,$3B   ; color 14 aqua
+        .byte $7F,$7F,$7F,$7F   ; color 15 white
 mbdata: .byte "A2LB", 2, 0, 0, 1, "DHGR"
 mbdata_len = * - mbdata
