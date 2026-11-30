@@ -61,3 +61,60 @@ func (m monitorOps) call(addr uint16, in Regs) (Regs, error) {
 	}
 	return m.c.Call(addr, in)
 }
+
+// Monitor is implemented by targets driven through A2MON (foreground
+// build): ProDOS MLI pass-through and booting a slot.
+type Monitor interface {
+	MLI(ctx context.Context, call byte, parm []byte) (mliErr byte, out []byte, err error)
+	Boot(ctx context.Context, slot int) error
+}
+
+func (m monitorOps) mli(call byte, parm []byte) (byte, []byte, error) {
+	return m.c.MLI(call, parm)
+}
+
+func (m monitorOps) boot(slot int) error { return m.c.Boot(slot) }
+
+func (l *Live) MLI(ctx context.Context, call byte, parm []byte) (byte, []byte, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	m, err := l.ops(ctx)
+	if err != nil {
+		return 0, nil, err
+	}
+	return m.mli(call, parm)
+}
+
+// Boot reboots the session's machine from slot; the a2mon image autostarts
+// the monitor again, so the session stays usable.
+func (l *Live) Boot(ctx context.Context, slot int) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	m, err := l.ops(ctx)
+	if err != nil {
+		return err
+	}
+	return m.boot(slot)
+}
+
+func (p *Physical) MLI(_ context.Context, call byte, parm []byte) (byte, []byte, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	m, err := p.connect()
+	if err != nil {
+		return 0, nil, err
+	}
+	return m.mli(call, parm)
+}
+
+// Boot hands the real machine to a slot's boot ROM. The monitor link is
+// gone until whatever boots starts A2MON again.
+func (p *Physical) Boot(_ context.Context, slot int) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	m, err := p.connect()
+	if err != nil {
+		return err
+	}
+	return m.boot(slot)
+}
