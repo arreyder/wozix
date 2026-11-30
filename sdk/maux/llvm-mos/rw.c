@@ -106,3 +106,9 @@ void _Exit(int status)
     for (;;)
         ;
 }
+
+/* The common libc's putchar/puts end here. */
+void __putchar(char c)
+{
+    write(1, &c, 1);
+}

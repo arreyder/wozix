@@ -26,7 +26,7 @@
 3:      inx
         inx
         bne     1b
-4:
+4:      jsr     maux_envinit    ; environment table, argv[argc] = NULL
 
 ; main(int argc, char **argv): argc in A/X, argv in __rc2/__rc3.
 .section .call_main,"ax",@progbits
@@ -50,4 +50,18 @@ maux_syscall:
         jsr     $ff00
         bcs     1f
         lda     #0
+1:      rts
+
+; unsigned maux_syscall_a(unsigned char call, void *parm)
+; returns A in the low byte, carry in bit 8.
+.section .text.maux_syscall_a,"ax",@progbits
+.globl maux_syscall_a
+maux_syscall_a:
+        tay
+        lda     __rc2
+        ldx     __rc3
+        jsr     $ff00
+        ldx     #0
+        bcc     1f
+        inx
 1:      rts

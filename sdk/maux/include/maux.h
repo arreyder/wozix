@@ -1,0 +1,94 @@
+/* maux 1.0 extras for C programs: environment, processes, directories.
+ * Shared by the cc65 and LLVM-MOS SDKs (sdk/maux/README.md). The ABI comes
+ * from the maux tree: docs/SYSCALL.md items 7, 9, 10 and 13c, and
+ * inc/sc.proc.equ. */
+#ifndef MAUX_H
+#define MAUX_H
+
+#ifndef __CC65__
+#ifndef __fastcall__
+#define __fastcall__
+#endif
+#endif
+
+/* Raw system call: Y = call, A/X = parm. Returns 0 or the maux/MLI error
+ * code. */
+unsigned char __fastcall__ maux_syscall(unsigned char call, void *parm);
+/* Same, keeping the kernel's result: low byte = A, bit 8 set = error (A is
+ * then the code). spawn, wait and dup2 return their result in A. */
+unsigned __fastcall__ maux_syscall_a(unsigned char call, void *parm);
+
+/* The last maux/MLI error code (the libc's _oserror / __oserror). errno
+ * holds the nearest C errno; maux-only codes such as MAUX_ERR_CHILD
+ * have no exact errno, so check this for them. */
+unsigned char maux_oserror(void);
+
+#define MAUX_ERR_NOMEM  0xE0
+#define MAUX_ERR_INVAL  0xE1
+#define MAUX_ERR_NOSYS  0xE2
+#define MAUX_ERR_CHILD  0xE3    /* wait(): no children */
+#define MAUX_ERR_AGAIN  0xE4    /* no free RamWorks bank */
+#define MAUX_ERR_PIPE   0xE5    /* write to a pipe with no reader */
+#define MAUX_ERR_2BIG   0xE7    /* spawn(): argv + environment > ARG_MAX */
+#define MAUX_ERR_INTR   0xE8
+#define MAUX_ERR_NFILE  0xE9
+#define MAUX_ERR_NOEXEC 0xEB    /* spawn(): not an executable */
+
+/* ---- environment -------------------------------------------------------
+ * The kernel stages the environment after argv ($0200: argc, argv[],
+ * envc, envp[]; strings at $0300+). Startup copies the envp pointers into
+ * a NULL-terminated table (at most MAUX_ENV_MAX - 1 entries, cc65's own
+ * putenv cap), clears bit 7 of each string, and NUL-terminates argv. Each
+ * entry is "NAME=value". getenv() works with both toolchains; cc65's
+ * putenv() works too. */
+#define MAUX_ENV_MAX 64
+extern char **maux_environ;
+
+/* ---- processes ---------------------------------------------------------
+ * maux_spawn: run PATH (a maux path, e.g. "/bin/echo") in a new process.
+ * argv and envp are NULL-terminated; envp NULL means "no environment"
+ * (pass maux_environ to inherit). fdact is NULL or a list of 3-byte
+ * records ending in MAUX_FDACT_END: DUP(target, source) makes the child's
+ * fd target a copy of the parent's fd source; CLOSE(target, 0) closes the
+ * child's fd. Without actions the child gets copies of fds 0-2 only.
+ * Strings are converted to maux text (bit 7 set) for the child.
+ * Returns the child's pid, or -1 with errno and maux_oserror() set. */
+#define MAUX_FDACT_END   0
+#define MAUX_FDACT_DUP   1
+#define MAUX_FDACT_CLOSE 2
+int maux_spawn(const char *path, char *const argv[], const unsigned char *fdact,
+               char *const envp[]);
+
+/* maux_wait: wait for any child of this process to exit. Stores its exit
+ * status byte (0x80|signo if it was killed) and returns its pid; -1 with
+ * maux_oserror() == MAUX_ERR_CHILD if there are no children. */
+int maux_wait(unsigned char *status);
+
+/* maux_pipe: fds[0] = read end, fds[1] = write end. Pipe fds are >= 3, so
+ * the SDK passes their bytes through untranslated. */
+int maux_pipe(int fds[2]);
+
+/* maux_dup2: make newfd refer to what oldfd refers to; returns newfd. */
+int maux_dup2(int oldfd, int newfd);
+
+/* ---- directories -------------------------------------------------------
+ * A ProDOS directory read through maux (OPEN + READ of 512-byte blocks,
+ * docs/SYSCALL.md item 7). Deleted entries and the header are skipped;
+ * names come back case-decoded (ProDOS 2.5 / GS/OS case bits) and plain
+ * ASCII. One directory may be open at a time. The synthetic directories
+ * "/", "/dev" and "/mnt" have no ProDOS directory and are not supported
+ * (maux's own liba walks them in user space). */
+struct maux_dirent {
+    char d_name[16];            /* NUL-terminated */
+    unsigned char d_type;       /* ProDOS file type ($0F = directory) */
+    unsigned char d_storage;    /* storage type ($D = subdirectory) */
+    unsigned d_aux;             /* aux type */
+    unsigned long d_size;       /* EOF in bytes */
+    unsigned d_blocks;          /* blocks used */
+};
+typedef struct maux_dir MAUX_DIR;
+MAUX_DIR *maux_opendir(const char *path);
+struct maux_dirent *maux_readdir(MAUX_DIR *dir);  /* NULL at the end or on error */
+int maux_closedir(MAUX_DIR *dir);
+
+#endif

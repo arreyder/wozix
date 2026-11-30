@@ -4,6 +4,8 @@
 
         .constructor    initmainargs, 24
         .import         __argc, __argv
+        .import         _maux_envinit
+        .export         initenv
         .include        "zeropage.inc"
 
 MAUX_ARGC = $0200
@@ -39,4 +41,8 @@ initmainargs:
 @next:  inx
         inx
         bne     @arg
-@done:  rts
+@done:  jmp     _maux_envinit   ; environment table, argv[argc] = NULL
+
+; _environ.o's constructor; maux_envinit has already set it up.
+initenv:
+        rts

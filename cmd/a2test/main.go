@@ -258,6 +258,23 @@ var emuCases = []emuCase{
 	// workaround), and the exit status reaching sh.
 	mauxSDKCase("maux-sdk", "", "CC65"),
 	mauxSDKCase("maux-sdk-llvm", "l", "LLVM-MOS"),
+	// SDK extras (apps/maux/cproc.c, both toolchains): getenv on an
+	// exported sh variable, argv[argc] == NULL, spawn/wait with exit
+	// status, pipes from a C child and from maux's /bin/echo, dup2, readdir.
+	{Name: "maux-sdk-proc", Frames: 3600, Disk: "build/disks/maux-sdk.po",
+		Env:  []string{"A2_CAPS=off", "A2_KEY_DELAY=1200", "A2_POST_FRAMES=1800"},
+		Keys: "FOO=hello\rexport FOO\rcproc\r{w:900}lcproc\r",
+		Post: func(r *emu.Result) []string {
+			txt := r.ScreenText()
+			var bad []string
+			if n := strings.Count(txt, "CPROC OK"); n != 2 {
+				bad = append(bad, fmt.Sprintf("CPROC OK seen %d times, want 2 (cc65, LLVM-MOS)", n))
+			}
+			if strings.Contains(txt, "FAIL") {
+				bad = append(bad, "a check failed (see screen)")
+			}
+			return bad
+		}},
 	// Process capacity: 30 background sleeps + `ps | wc -l`. Stock v1.0
 	// runs out of banks (fixed 14-bank list); the locally patched kernel
 	// (third_party/patches/maux, os/maux/build.sh patched) probes banks and

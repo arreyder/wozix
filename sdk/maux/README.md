@@ -58,8 +58,36 @@ append uses `$23`. Created files are TXT with access `$C3`. Paths are
 maux paths: `/tmp/x`, relative to the cwd, or `/mnt/VOL/...`. ProDOS
 volume names such as `/MAUX/TMP` fail with `$46`.
 
-**Not yet**: the environment, directories (readdir) and spawn/wait
-wrappers.
+**Extras** (`#include "sdk/maux/include/maux.h"`):
+- **Environment:** startup copies the kernel-staged envp into a
+  NULL-terminated `maux_environ` (up to 63 entries, cc65's putenv cap) and
+  clears bit 7. `getenv` works with both toolchains, and `putenv` with
+  cc65. Startup also NUL-terminates argv: maux's layout puts envc where
+  `argv[argc]` would be.
+- **Processes:** `maux_spawn(path, argv, fdactions, envp)` returns the pid.
+  `maux_wait(&status)` waits for any child (`MAUX_ERR_CHILD` when there are
+  none). Also `maux_pipe(fds)` and `maux_dup2(old, new)`. The child gets
+  its strings as maux text (bit 7 set), so native maux programs such as
+  `/bin/echo` read them correctly. fdactions are maux's 3-byte records:
+  `MAUX_FDACT_DUP` target, source; `MAUX_FDACT_CLOSE` target, 0;
+  `MAUX_FDACT_END`. Pass `maux_environ` to inherit the environment, or
+  NULL for none.
+- **Directories:** `maux_opendir`, `maux_readdir` and `maux_closedir` walk
+  a ProDOS directory over OPEN/READ, like maux's liba `readdir.s`. Names
+  come back case-decoded, with type, aux type, size and blocks. One
+  directory can be open at a time. The synthetic `/`, `/dev` and `/mnt`
+  are not supported.
+- `maux_syscall_a(call, parm)` returns A, with bit 8 set when the call
+  fails. `maux_oserror()` gives the last raw maux/MLI code.
+
+Caveats:
+- A pipe end at fd 3 or above passes raw bytes, so what another maux
+  program writes arrives as high-bit text with `$8D` line ends.
+- `close()` on fds 0-2 does nothing.
+
+Sizes after the extras: CHELLO is 3,909 B (cc65), up from 3,532 because
+of environment setup, and 10,390 B (LLVM-MOS). CPROC, which uses
+everything, is 10,979 B (cc65) and 15,036 B (LLVM-MOS).
 
 **maux 1.0 bug found (worked around, not reported upstream):** a
 cooked-tty READ ignores `request_count`. It copies the whole committed
@@ -68,4 +96,7 @@ overruns the buffer. The SDK reads tty fds through a 256-byte line buffer;
 the console's input buffer is 128 bytes (`VC_INBUF`).
 
 Tests: `a2test emu -only maux-sdk,maux-sdk-llvm` (one per toolchain) cover argv case, stdout, a stdin line,
-`$?`, and CFILE (create, read, seek, append, remove, ENOENT).
+`$?`, and CFILE (create, read, seek, append, remove, ENOENT). `maux-sdk-proc`
+runs CPROC and LCPROC (apps/maux/cproc.c). It checks an exported `FOO`, `argv[argc]`, spawn/wait
+with a status of 7, ECHILD, spawning a missing program, pipes from a C child and from `/bin/echo`,
+dup2 and readdir of `/bin`.

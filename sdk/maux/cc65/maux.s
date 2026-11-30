@@ -10,7 +10,7 @@
 ; a text-mode stream; other fds pass bytes verbatim.
 
         .export         exit, _read, _write
-        .export         _maux_syscall
+        .export         _maux_syscall, _maux_syscall_a
         .import         popax, popa, ___directerrno
         .importzp       ptr1, ptr2, ptr3, tmp1, tmp2, tmp3
 
@@ -53,6 +53,21 @@ _maux_syscall:
         lda     #0
 @err:   ldx     #0
         rts
+
+; unsigned __fastcall__ maux_syscall_a (unsigned char call, void* parm)
+; returns A in the low byte, carry in bit 8.
+_maux_syscall_a:
+        sta     ptr1
+        stx     ptr1+1
+        jsr     popa
+        tay
+        lda     ptr1
+        ldx     ptr1+1
+        jsr     SYSCALL
+        ldx     #0
+        bcc     @ok
+        inx
+@ok:    rts
 
 ; set up parm for fd (tmp3), buffer ptr2, length A/X; Y = call; do it.
 ; Returns carry/A as the kernel did; transferred count in parm+6.

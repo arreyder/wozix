@@ -1,0 +1,134 @@
+/* Process calls for maux programs: spawn, wait, pipe, dup2 (maux
+ * inc/sc.proc.equ; docs/SYSCALL.md items 9, 10, 13 and 13c). Their
+ * parameter blocks are maux's own fixed shapes, with no param_count. */
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+#include "../include/maux.h"
+
+#ifdef __CC65__
+#define OSERROR _oserror
+#else
+extern unsigned char __oserror;
+#define OSERROR __oserror
+#endif
+int __fastcall__ __osmaperrno(unsigned char oserror);
+
+#define SYS_SPAWN 1
+#define SYS_WAIT  3
+#define SYS_PIPE  4
+#define SYS_DUP2  9
+
+static int fail(unsigned char code)
+{
+    OSERROR = code;
+    errno = __osmaperrno(code);
+    return -1;
+}
+
+/* maux_syscall_a: low byte = A after the call, bit 8 = carry (error). */
+static int result(unsigned r)
+{
+    if (r & 0x100)
+        return fail((unsigned char)r);
+    return r & 0xFF;
+}
+
+unsigned char maux_oserror(void)
+{
+    return OSERROR;
+}
+
+/* Bytes needed for a NULL-terminated vector's strings and pointers. */
+static unsigned vecsize(char *const v[], unsigned char *count)
+{
+    unsigned n = 0;
+    unsigned char c = 0;
+    if (v)
+        for (; v[c]; ++c)
+            n += strlen(v[c]) + 1;
+    *count = c;
+    return n + 2 * (c + 1);
+}
+
+/* Copy s as maux text (bit 7 set, NUL kept); returns the next free byte. */
+static char *hicopy(char *dst, const char *s)
+{
+    do
+        *dst++ = *s ? (char)(*s | 0x80) : 0;
+    while (*s++);
+    return dst;
+}
+
+/* Lay out a vector at p: pointer array, then strings. */
+static char *putvec(char *p, char *const v[], unsigned char count, char ***out)
+{
+    char **ptrs = (char **)p;
+    unsigned char i;
+    p += 2 * (count + 1);
+    for (i = 0; i < count; ++i) {
+        ptrs[i] = p;
+        p = hicopy(p, v[i]);
+    }
+    ptrs[count] = 0;
+    *out = ptrs;
+    return p;
+}
+
+int maux_spawn(const char *path, char *const argv[], const unsigned char *fdact,
+               char *const envp[])
+{
+    unsigned char argc, envc;
+    unsigned r;
+    unsigned need;
+    char *buf, *p;
+    char **av, **ev = 0;
+    void *parm[4];
+
+    need = strlen(path) + 1 + vecsize(argv, &argc) + vecsize(envp, &envc);
+    if ((buf = malloc(need)) == 0)
+        return fail(MAUX_ERR_NOMEM);
+    p = hicopy(buf, path);
+    p = putvec(p, argv, argc, &av);
+    if (envp)
+        putvec(p, envp, envc, &ev);
+    parm[0] = buf;
+    parm[1] = av;
+    parm[2] = (void *)fdact;
+    parm[3] = ev;
+    r = maux_syscall_a(SYS_SPAWN, parm);
+    free(buf);
+    return result(r);
+}
+
+int maux_wait(unsigned char *status)
+{
+    unsigned char st = 0;
+    void *parm[1];
+    int pid;
+    parm[0] = &st;
+    pid = result(maux_syscall_a(SYS_WAIT, parm));
+    if (pid >= 0 && status)
+        *status = st;
+    return pid;
+}
+
+int maux_pipe(int fds[2])
+{
+    unsigned char out[2];
+    void *parm[1];
+    parm[0] = out;
+    if (result(maux_syscall_a(SYS_PIPE, parm)) < 0)
+        return -1;
+    fds[0] = out[0];
+    fds[1] = out[1];
+    return 0;
+}
+
+int maux_dup2(int oldfd, int newfd)
+{
+    unsigned char parm[2];
+    parm[0] = (unsigned char)oldfd;
+    parm[1] = (unsigned char)newfd;
+    return result(maux_syscall_a(SYS_DUP2, parm));
+}
