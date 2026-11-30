@@ -47,7 +47,29 @@ rebuilding unchanged sources republishes the same id.
 * TNFS has no authentication or encryption. Keep it on a trusted segment;
   never port-forward it.
 
-## Mount coordination (designed, needs FujiNet hardware)
+## Deploy (host side implemented, not yet run against a FujiNet)
+
+`make deploy FUJINET_URL=http://<fujinet> TNFS_BIND=<lan ip>` (after
+`TNFS_BIND=<lan ip> make tnfs-start`) runs `cmd/a2deploy`:
+
+1. publish the image (content-addressed path);
+2. **pre-flight**: fetch it back over TNFS from the address the FujiNet
+   will use and compare SHA-256 -- a mount can only reference bytes we
+   have just proven are served;
+3. `POST /hosts` -- point a FujiNet host slot (default 7) at our server;
+4. `GET /unmount` the device slot, then `GET /mount ... mode=1` (read-only
+   unless `-write`) with the versioned path.
+
+FujiNet web API facts come from the firmware source (fujinet-firmware
+6912b45: `mgHttpService.cpp`, `httpServiceBrowse.cpp`, `fnConfig.h`):
+8 host slots, 10 mount slots on `BUILD_APPLE`, mode 1 read / 2 write,
+errors returned as HTTP 200 + an error page of `<li>` items, mounts
+persisted to the FujiNet's config. Tests: `internal/fujinet` (fake that
+mirrors the firmware's validation) and `cmd/a2deploy` e2e (real tnfsd on
+loopback + fake FujiNet). `make deploy-dry` does steps 1-2 only.
+Booting is still manual (no remote reset line).
+
+## Mount coordination (rules; partly enforced by a2deploy)
 
 Rules the coordinator will enforce:
 

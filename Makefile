@@ -206,9 +206,13 @@ publish: disks $(TOOLS)/a2test ## Publish immutable, checksummed images into bui
 	$(TOOLS)/a2test publish -root $(BUILD)/tnfs-root $(DISKS)/*.po
 
 ##@ Hardware / future
-.PHONY: deploy hardware-test
-deploy: ## [HW][FUTURE] Mount published image on FujiNet and boot it
-	@echo "deploy: requires FujiNet hardware; see docs/architecture/storage.md" >&2; exit 2
+.PHONY: deploy deploy-dry hardware-test
+DEPLOY_IMAGE ?= $(DISKS)/dev.po
+deploy: disks $(TOOLS)/a2deploy ## [HW] Publish + TNFS pre-flight + mount on a FujiNet (FUJINET_URL, TNFS_BIND required)
+	@test -n "$(FUJINET_URL)" -a -n "$(TNFS_BIND)" || { echo "deploy: set FUJINET_URL=http://<fujinet> and TNFS_BIND=<this host's LAN ip>, then make tnfs-start" >&2; exit 2; }
+	$(TOOLS)/a2deploy -fujinet $(FUJINET_URL) -tnfs $(TNFS_BIND):$${TNFS_PORT:-16384} -root $(BUILD)/tnfs-root $(DEPLOY_IMAGE)
+deploy-dry: disks $(TOOLS)/a2deploy ## Publish + TNFS pre-flight against the local tnfsd (no FujiNet contacted)
+	$(TOOLS)/a2deploy -dry-run -tnfs $${TNFS_BIND:-127.0.0.1}:$${TNFS_PORT:-16384} -root $(BUILD)/tnfs-root $(DEPLOY_IMAGE)
 hardware-test: ## [HW][FUTURE] Run the test images on the physical IIe
 	@echo "hardware-test: requires the physical IIe + SSC/FujiNet; see docs/hardware/" >&2; exit 2
 
