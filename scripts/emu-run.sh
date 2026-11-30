@@ -82,7 +82,7 @@ timeout $((secs + 30)) docker run --rm "${name_args[@]}" --network "$network" -u
   -e A2_MEMDUMPS="$memdumps" "${extra_env[@]}" \
   -v "$ROOT:/work" -w /work "$MAME_IMAGE" \
   mame apple2ee -rompath "$ROMPATH" "${slots[@]}" -hard "$(rel "$hdv")" \
-    -video none -sound none "${timing[@]}" -skip_gameinfo -nomouse -cfg_directory "$(rel "$cfgdir")" \
+    -video none -sound none "${timing[@]}" -skip_gameinfo -nomouse -cfg_directory "$(rel "$cfgdir")" -snapview native -snapsize 560x192 \
     -seconds_to_run "$secs" -snapshot_directory "$(rel "$out")" -snapname snap \
     -autoboot_script emulator/mame/harness.lua >"$out/mame.log" 2>&1
 rc=$?
