@@ -1,4 +1,4 @@
-/* CHELLO -- cc65 C program for maux (sdk/maux): prints its arguments,
+/* CHELLO -- C program for maux (sdk/maux, cc65 or LLVM-MOS): prints its arguments,
  * reads one line from stdin when given -r, exits with argc as status. */
 #include <stdio.h>
 #include <string.h>
@@ -9,7 +9,11 @@ int main(int argc, char *argv[])
     int i;
     char line[40];
 
+#ifdef __CC65__
     printf("HELLO FROM CC65 ON MAUX\n");
+#else
+    printf("HELLO FROM LLVM-MOS ON MAUX\n");
+#endif
     printf("ARGC=%d\n", argc);
     for (i = 0; i < argc; i++)
         printf("ARGV[%d]=%s\n", i, argv[i]);

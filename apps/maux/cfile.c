@@ -3,6 +3,10 @@
 #include <stdio.h>
 #include <string.h>
 #include <errno.h>
+#ifndef __CC65__
+extern unsigned char __oserror;
+#define _oserror __oserror
+#endif
 
 static int fails;
 

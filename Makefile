@@ -124,26 +124,37 @@ $(BIN)/host/bench: $(BENCH_DEPS)
 
 # maux cross SDK (cc65): stock none.lib + maux crt0/argv/syscalls (sdk/maux)
 MAUX_SDK := $(BUILD)/sdk/maux
-MAUX_SDK_SRC := $(wildcard sdk/maux/cc65/*.s sdk/maux/cc65/*.c) sdk/maux/cc65/maux.cfg
+MAUX_SDK_SRC := $(wildcard sdk/maux/cc65/*.s sdk/maux/common/*.c) sdk/maux/cc65/maux.cfg
 $(MAUX_SDK)/maux.lib: $(MAUX_SDK_SRC)
 	@mkdir -p $(MAUX_SDK)/obj
 	cp $(TC)/cc65/share/cc65/lib/none.lib $@.tmp
 	for s in crt0 mainargs maux; do \
 	  $(TC)/cc65/bin/ca65 --cpu 65SC02 -I $(TC)/cc65/share/cc65/asminc -o $(MAUX_SDK)/obj/$$s.o sdk/maux/cc65/$$s.s || exit 1; done
-	$(TC)/cc65/bin/cc65 -t none --cpu 65SC02 -Oirs -o $(MAUX_SDK)/obj/fileio.s sdk/maux/cc65/fileio.c
+	$(TC)/cc65/bin/cc65 -t none --cpu 65SC02 -Oirs -o $(MAUX_SDK)/obj/fileio.s sdk/maux/common/fileio.c
 	$(TC)/cc65/bin/ca65 --cpu 65SC02 -o $(MAUX_SDK)/obj/fileio.o $(MAUX_SDK)/obj/fileio.s
 	cd $(MAUX_SDK)/obj && $(TC)/cc65/bin/ar65 r $@.tmp crt0.o mainargs.o maux.o fileio.o
 	mv $@.tmp $@
 
 .PHONY: maux-sdk maux-apps
 maux-sdk: $(MAUX_SDK)/maux.lib ## cc65 runtime library for maux programs
-maux-apps: $(BIN)/maux/chello.bin $(BIN)/maux/cfile.bin $(DISKS)/maux-sdk.po
+MAUX_LLVM_SRC := sdk/maux/llvm-mos/crt0.S sdk/maux/llvm-mos/rw.c sdk/maux/common/fileio.c
+MAUX_LLVM_FLAGS := -mcpu=mos65c02 -Os -T sdk/maux/llvm-mos/link.ld \
+  -Wl,--undefined=__do_init_stack,--undefined=__do_zero_bss,--undefined=__do_copy_zp_data
+$(BIN)/maux-llvm/%.bin: apps/maux/%.c $(MAUX_LLVM_SRC) sdk/maux/llvm-mos/link.ld
+	@mkdir -p $(@D)
+	$(LLVM)/mos-common-clang $(MAUX_LLVM_FLAGS) -Wl,-Map=$(@:.bin=.map) -o $@ $(MAUX_LLVM_SRC) $< \
+	  -linit-stack -lzero-bss -lcopy-zp-data -lexit-custom
+
+MAUX_APPS := chello cfile
+maux-apps: $(foreach a,$(MAUX_APPS),$(BIN)/maux/$(a).bin $(BIN)/maux-llvm/$(a).bin) $(DISKS)/maux-sdk.po
 # maux 1.0 release image + cc65-built programs in /BIN (needs make third-party)
-$(DISKS)/maux-sdk.po: third_party/cache/maux-1.0.po $(BIN)/maux/chello.bin $(BIN)/maux/cfile.bin $(TOOLS)/a2disk
+$(DISKS)/maux-sdk.po: third_party/cache/maux-1.0.po $(foreach a,$(MAUX_APPS),$(BIN)/maux/$(a).bin $(BIN)/maux-llvm/$(a).bin) $(TOOLS)/a2disk
 	@mkdir -p $(@D)
 	cp $< $@.tmp
 	$(TC)/bin/acx import -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n CHELLO $(BIN)/maux/chello.bin >/dev/null
 	$(TC)/bin/acx import -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n CFILE $(BIN)/maux/cfile.bin >/dev/null
+	$(TC)/bin/acx import -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n LCHELLO $(BIN)/maux-llvm/chello.bin >/dev/null
+	$(TC)/bin/acx import -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n LCFILE $(BIN)/maux-llvm/cfile.bin >/dev/null
 	$(TOOLS)/a2disk normalize $@.tmp
 	mv $@.tmp $@
 $(BIN)/maux/%.bin: apps/maux/%.c $(MAUX_SDK)/maux.lib

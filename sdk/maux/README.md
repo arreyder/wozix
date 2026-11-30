@@ -1,12 +1,35 @@
-# maux cross SDK (cc65)
+# maux cross SDK (cc65 and LLVM-MOS)
 
-Build C programs for maux 1.0 on the host with cc65.
+Build C programs for maux 1.0 on the host with cc65 or LLVM-MOS.
 
 ```
-make maux-apps        # build/sdk/maux/maux.lib, build/bin/maux/chello.bin, build/disks/maux-sdk.po
+make maux-apps        # SDK lib, build/bin/maux{,-llvm}/*.bin, build/disks/maux-sdk.po
+
+# cc65
 cl65 -t none --cpu 65SC02 -C sdk/maux/cc65/maux.cfg -Oirs -o prog.bin prog.c build/sdk/maux/maux.lib
+
+# LLVM-MOS (common platform + sdk/maux/llvm-mos)
+mos-common-clang -mcpu=mos65c02 -Os -T sdk/maux/llvm-mos/link.ld \
+  -Wl,--undefined=__do_init_stack,--undefined=__do_zero_bss,--undefined=__do_copy_zp_data \
+  -o prog.bin sdk/maux/llvm-mos/crt0.S sdk/maux/llvm-mos/rw.c sdk/maux/common/fileio.c prog.c \
+  -linit-stack -lzero-bss -lcopy-zp-data -lexit-custom
+
 acx import -d IMG --raw -t BIN -a 0x0800 --dir=BIN -n PROG prog.bin
 ```
+
+Layout:
+
+- `sdk/maux/cc65/` holds the cc65 linker config, crt0, argv handling and
+  the asm read/write/exit.
+- `sdk/maux/llvm-mos/` holds the link script (RAM `$0800`-`$BEFF`, zero
+  page `$60`-`$FE`), the crt0 (entry, argv, `main(argc, argv)` then
+  `exit`, `maux_syscall`) and the C read/write/`_Exit`.
+- `sdk/maux/common/fileio.c` (open/close/lseek/remove/errno) is shared by
+  both. Each libc's own stdio sits on top.
+
+Sizes: CHELLO is 3,532 B (cc65) vs 10,176 B (LLVM-MOS); CFILE is 6,469 vs
+13,617 B. The LLVM-MOS common libc brings a full buffered stdio and
+printf; the gap is library, not code generation.
 
 The ABI comes from the maux tree (docs/SYSCALL.md items 1-4, 11 and 13;
 docs/MEMMAP.md section 3):
@@ -35,8 +58,8 @@ append uses `$23`. Created files are TXT with access `$C3`. Paths are
 maux paths: `/tmp/x`, relative to the cwd, or `/mnt/VOL/...`. ProDOS
 volume names such as `/MAUX/TMP` fail with `$46`.
 
-**Not yet**: the environment, directories (readdir), spawn/wait wrappers
-and an LLVM-MOS target.
+**Not yet**: the environment, directories (readdir) and spawn/wait
+wrappers.
 
 **maux 1.0 bug found (worked around, not reported upstream):** a
 cooked-tty READ ignores `request_count`. It copies the whole committed
@@ -44,5 +67,5 @@ line into the caller's buffer and reports its length, so a 1-byte read
 overruns the buffer. The SDK reads tty fds through a 256-byte line buffer;
 the console's input buffer is 128 bytes (`VC_INBUF`).
 
-Test: `a2test emu -only maux-sdk` covers argv case, stdout, a stdin line,
+Tests: `a2test emu -only maux-sdk,maux-sdk-llvm` (one per toolchain) cover argv case, stdout, a stdin line,
 `$?`, and CFILE (create, read, seek, append, remove, ENOENT).

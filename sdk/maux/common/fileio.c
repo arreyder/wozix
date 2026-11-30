@@ -7,6 +7,19 @@
 #include <unistd.h>
 #include <stdio.h>
 
+/* Shared by the cc65 and LLVM-MOS SDKs; the libcs spell a few names
+ * differently. */
+#ifdef __CC65__
+#define OSERROR _oserror
+#define SYSREMOVE _sysremove
+#else
+#define __fastcall__
+extern unsigned char __oserror;
+#define OSERROR __oserror
+#define SYSREMOVE __sysremove
+int __osmaperrno(unsigned char oserror);
+#endif
+
 unsigned char __fastcall__ maux_syscall(unsigned char call, void *parm);
 
 #define SYS_CREAT   0xC0
@@ -26,7 +39,7 @@ static unsigned char parm[12];
 
 static int fail(unsigned char code)
 {
-    _oserror = code;
+    OSERROR = code;
     errno = __osmaperrno(code);
     return -1;
 }
@@ -65,7 +78,7 @@ int open(const char *name, int flags, ...)
         return fail(e);
     if (flags & O_CREAT) {
         parm[0] = 7;                    /* CREATE */
-        parm[1] = (unsigned char)path;
+        parm[1] = (unsigned char)(unsigned)path;
         parm[2] = (unsigned)path >> 8;
         parm[3] = 0xC3;                 /* access: destroy/rename/write/read */
         parm[4] = 0x04;                 /* TXT */
@@ -80,7 +93,7 @@ int open(const char *name, int flags, ...)
             return fail(e);
     }
     parm[0] = (flags & O_APPEND) ? OPEN_APPEND : ((flags & O_RDWR) == O_RDONLY ? OPEN_RO : 3);
-    parm[1] = (unsigned char)path;
+    parm[1] = (unsigned char)(unsigned)path;
     parm[2] = (unsigned)path >> 8;
     parm[3] = parm[4] = 0;              /* io_buffer: kernel-owned */
     parm[5] = 0;
@@ -145,13 +158,13 @@ off_t __fastcall__ lseek(int fd, off_t offset, int whence)
 }
 
 /* remove() calls this; returns the OS error code (0 = ok). */
-unsigned char __fastcall__ _sysremove(const char *name)
+unsigned char __fastcall__ SYSREMOVE(const char *name)
 {
     unsigned char e;
     if ((e = mkpath(name)) != 0)
         return e;
     parm[0] = 1;
-    parm[1] = (unsigned char)path;
+    parm[1] = (unsigned char)(unsigned)path;
     parm[2] = (unsigned)path >> 8;
     return maux_syscall(SYS_UNLINK, parm);
 }
