@@ -1,0 +1,830 @@
+{
+ "suite": "coreutils",
+ "image": "build/disks/maux-ports.po",
+ "reference_prefix": "gnu",
+ "reference_versions": [
+  "sort",
+  "grep",
+  "sed"
+ ],
+ "cases": [
+  {
+   "name": "cat-two-files",
+   "args": [
+    "cat",
+    "a",
+    "b"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "1\n2\n"
+    },
+    "b": {
+     "text": "3\n"
+    }
+   }
+  },
+  {
+   "name": "cat-stdin",
+   "args": [
+    "cat"
+   ],
+   "input": "hicr",
+   "stdin": {
+    "text": "the quick brown fox\njumps over\nthe lazy dog\n"
+   }
+  },
+  {
+   "name": "cat-no-final-newline",
+   "args": [
+    "cat",
+    "a"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "no newline"
+    }
+   }
+  },
+  {
+   "name": "cat-missing",
+   "args": [
+    "cat",
+    "nope"
+   ],
+   "input": "hicr"
+  },
+  {
+   "name": "head-n2",
+   "args": [
+    "head",
+    "-n",
+    "2",
+    "a"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "the quick brown fox\njumps over\nthe lazy dog\n"
+    }
+   }
+  },
+  {
+   "name": "head-default",
+   "args": [
+    "head",
+    "a"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n"
+    }
+   }
+  },
+  {
+   "name": "tail-n2",
+   "args": [
+    "tail",
+    "-n",
+    "2",
+    "a"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "the quick brown fox\njumps over\nthe lazy dog\n"
+    }
+   }
+  },
+  {
+   "name": "tail-c5",
+   "args": [
+    "tail",
+    "-c",
+    "5",
+    "a"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "the quick brown fox\njumps over\nthe lazy dog\n"
+    }
+   }
+  },
+  {
+   "name": "wc",
+   "args": [
+    "wc",
+    "a"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "the quick brown fox\njumps over\nthe lazy dog\n"
+    }
+   },
+   "stdout": "fields"
+  },
+  {
+   "name": "wc-l",
+   "args": [
+    "wc",
+    "-l",
+    "a"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "the quick brown fox\njumps over\nthe lazy dog\n"
+    }
+   },
+   "stdout": "fields"
+  },
+  {
+   "name": "wc-empty",
+   "args": [
+    "wc",
+    "a"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": ""
+    }
+   },
+   "stdout": "fields"
+  },
+  {
+   "name": "wc-two-files",
+   "args": [
+    "wc",
+    "a",
+    "b"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "the quick brown fox\njumps over\nthe lazy dog\n"
+    },
+    "b": {
+     "text": "x\n"
+    }
+   },
+   "stdout": "fields"
+  },
+  {
+   "name": "sort",
+   "args": [
+    "sort",
+    "a"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "the quick brown fox\njumps over\nthe lazy dog\n"
+    }
+   }
+  },
+  {
+   "name": "sort-r",
+   "args": [
+    "sort",
+    "-r",
+    "a"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "the quick brown fox\njumps over\nthe lazy dog\n"
+    }
+   }
+  },
+  {
+   "name": "sort-n",
+   "args": [
+    "sort",
+    "-n",
+    "a"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "10\n9\n100\n-3\n2\n"
+    }
+   }
+  },
+  {
+   "name": "sort-u",
+   "args": [
+    "sort",
+    "-u",
+    "a"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "a\na\nb\nc\nc\nc\na\n"
+    }
+   }
+  },
+  {
+   "name": "sort-t-k",
+   "args": [
+    "sort",
+    "-t",
+    ":",
+    "-k",
+    "2",
+    "-n",
+    "a"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "name:age:city\nann:31:oslo\nbob:4:rome\ncy:27:lima\n"
+    }
+   }
+  },
+  {
+   "name": "sort-o",
+   "args": [
+    "sort",
+    "-o",
+    "out",
+    "a"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "the quick brown fox\njumps over\nthe lazy dog\n"
+    }
+   }
+  },
+  {
+   "name": "uniq",
+   "args": [
+    "uniq",
+    "a"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "a\na\nb\nc\nc\nc\na\n"
+    }
+   }
+  },
+  {
+   "name": "uniq-c",
+   "args": [
+    "uniq",
+    "-c",
+    "a"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "a\na\nb\nc\nc\nc\na\n"
+    }
+   },
+   "stdout": "fields"
+  },
+  {
+   "name": "uniq-d",
+   "args": [
+    "uniq",
+    "-d",
+    "a"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "a\na\nb\nc\nc\nc\na\n"
+    }
+   }
+  },
+  {
+   "name": "tr-upper",
+   "args": [
+    "tr",
+    "a-z",
+    "A-Z"
+   ],
+   "input": "hicr",
+   "stdin": {
+    "text": "the quick brown fox\njumps over\nthe lazy dog\n"
+   }
+  },
+  {
+   "name": "tr-d",
+   "args": [
+    "tr",
+    "-d",
+    "aeiou"
+   ],
+   "input": "hicr",
+   "stdin": {
+    "text": "the quick brown fox\njumps over\nthe lazy dog\n"
+   }
+  },
+  {
+   "name": "tr-s",
+   "args": [
+    "tr",
+    "-s",
+    " "
+   ],
+   "input": "hicr",
+   "stdin": {
+    "text": "a   b  c\n"
+   }
+  },
+  {
+   "name": "cut-f",
+   "args": [
+    "cut",
+    "-d",
+    ":",
+    "-f",
+    "1,3",
+    "a"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "name:age:city\nann:31:oslo\nbob:4:rome\ncy:27:lima\n"
+    }
+   }
+  },
+  {
+   "name": "cut-c",
+   "args": [
+    "cut",
+    "-c",
+    "1-3",
+    "a"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "the quick brown fox\njumps over\nthe lazy dog\n"
+    }
+   }
+  },
+  {
+   "name": "grep",
+   "args": [
+    "grep",
+    "the",
+    "a"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "the quick brown fox\njumps over\nthe lazy dog\n"
+    }
+   },
+   "ref_args": [
+    "grep",
+    "the",
+    "a"
+   ]
+  },
+  {
+   "name": "grep-c",
+   "args": [
+    "grep",
+    "-c",
+    "o",
+    "a"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "the quick brown fox\njumps over\nthe lazy dog\n"
+    }
+   },
+   "ref_args": [
+    "grep",
+    "-c",
+    "o",
+    "a"
+   ]
+  },
+  {
+   "name": "grep-v",
+   "args": [
+    "grep",
+    "-v",
+    "the",
+    "a"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "the quick brown fox\njumps over\nthe lazy dog\n"
+    }
+   },
+   "ref_args": [
+    "grep",
+    "-v",
+    "the",
+    "a"
+   ]
+  },
+  {
+   "name": "grep-i-n",
+   "args": [
+    "grep",
+    "-i",
+    "-n",
+    "THE",
+    "a"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "the quick brown fox\njumps over\nthe lazy dog\n"
+    }
+   },
+   "ref_args": [
+    "grep",
+    "-i",
+    "-n",
+    "THE",
+    "a"
+   ]
+  },
+  {
+   "name": "grep-nomatch",
+   "args": [
+    "grep",
+    "zzz",
+    "a"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "the quick brown fox\njumps over\nthe lazy dog\n"
+    }
+   },
+   "ref_args": [
+    "grep",
+    "zzz",
+    "a"
+   ]
+  },
+  {
+   "name": "grep-bre",
+   "args": [
+    "grep",
+    "^j.*r$",
+    "a"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "the quick brown fox\njumps over\nthe lazy dog\n"
+    }
+   },
+   "ref_args": [
+    "grep",
+    "^j.*r$",
+    "a"
+   ]
+  },
+  {
+   "name": "sed-s",
+   "args": [
+    "sed",
+    "s/the/THE/",
+    "a"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "the quick brown fox\njumps over\nthe lazy dog\n"
+    }
+   },
+   "ref_args": [
+    "sed",
+    "s/the/THE/",
+    "a"
+   ]
+  },
+  {
+   "name": "sed-g",
+   "args": [
+    "sed",
+    "s/o/0/g",
+    "a"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "the quick brown fox\njumps over\nthe lazy dog\n"
+    }
+   },
+   "ref_args": [
+    "sed",
+    "s/o/0/g",
+    "a"
+   ]
+  },
+  {
+   "name": "sed-n-p",
+   "args": [
+    "sed",
+    "-n",
+    "2p",
+    "a"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "the quick brown fox\njumps over\nthe lazy dog\n"
+    }
+   },
+   "ref_args": [
+    "sed",
+    "-n",
+    "2p",
+    "a"
+   ]
+  },
+  {
+   "name": "sed-d",
+   "args": [
+    "sed",
+    "/lazy/d",
+    "a"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "the quick brown fox\njumps over\nthe lazy dog\n"
+    }
+   },
+   "ref_args": [
+    "sed",
+    "/lazy/d",
+    "a"
+   ]
+  },
+  {
+   "name": "nl",
+   "args": [
+    "nl",
+    "a"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "the quick brown fox\njumps over\nthe lazy dog\n"
+    }
+   }
+  },
+  {
+   "name": "fold-w",
+   "args": [
+    "fold",
+    "-w",
+    "5",
+    "a"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "the quick brown fox\njumps over\nthe lazy dog\n"
+    }
+   }
+  },
+  {
+   "name": "expand",
+   "args": [
+    "expand",
+    "a"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "a\tb\n\tc\n"
+    }
+   }
+  },
+  {
+   "name": "paste",
+   "args": [
+    "paste",
+    "a",
+    "b"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "1\n2\n"
+    },
+    "b": {
+     "text": "x\ny\n"
+    }
+   }
+  },
+  {
+   "name": "comm",
+   "args": [
+    "comm",
+    "a",
+    "b"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "a\nb\nd\n"
+    },
+    "b": {
+     "text": "b\nc\nd\n"
+    }
+   }
+  },
+  {
+   "name": "join",
+   "args": [
+    "join",
+    "a",
+    "b"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "1 ann\n2 bob\n"
+    },
+    "b": {
+     "text": "1 oslo\n2 rome\n"
+    }
+   }
+  },
+  {
+   "name": "tsort",
+   "args": [
+    "tsort",
+    "a"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "a b\nb c\n"
+    }
+   }
+  },
+  {
+   "name": "basename",
+   "args": [
+    "basename",
+    "/usr/lib/libx.a",
+    ".a"
+   ],
+   "input": "hicr"
+  },
+  {
+   "name": "dirname",
+   "args": [
+    "dirname",
+    "/usr/lib/libx.a"
+   ],
+   "input": "hicr"
+  },
+  {
+   "name": "expr-add",
+   "args": [
+    "expr",
+    "3",
+    "+",
+    "4"
+   ],
+   "input": "hicr"
+  },
+  {
+   "name": "expr-false",
+   "args": [
+    "expr",
+    "0",
+    "+",
+    "0"
+   ],
+   "input": "hicr"
+  },
+  {
+   "name": "printf",
+   "args": [
+    "printf",
+    "%s-%d\\n",
+    "ab",
+    "42"
+   ],
+   "input": "hicr"
+  },
+  {
+   "name": "true",
+   "args": [
+    "true"
+   ],
+   "input": "hicr"
+  },
+  {
+   "name": "false",
+   "args": [
+    "false"
+   ],
+   "input": "hicr"
+  },
+  {
+   "name": "od-c",
+   "args": [
+    "od",
+    "-c",
+    "a"
+   ],
+   "input": "raw",
+   "files": {
+    "a": {
+     "text": "ab\n"
+    }
+   },
+   "stdout": "fields",
+   "known": "maux keeps its legacy od -c layout on purpose (4-digit offsets, '.' for non-printing bytes); POSIX formatting is od -t c (maux docs/POSIX-GAPS.md, od row)"
+  },
+  {
+   "name": "cksum",
+   "args": [
+    "cksum",
+    "a"
+   ],
+   "input": "raw",
+   "files": {
+    "a": {
+     "text": "hello\n"
+    }
+   }
+  },
+  {
+   "name": "od-tc",
+   "args": [
+    "od",
+    "-t",
+    "c",
+    "a"
+   ],
+   "input": "raw",
+   "stdout": "fields",
+   "files": {
+    "a": {
+     "text": "ab\n"
+    }
+   },
+   "known": "maux od defaults to a 4-digit hexadecimal offset column (POSIX: octal) and upper-case hex digits; offsets are 16-bit (maux docs/man/od.1: '-A ... x (4, the default)', 'do not use values above 65535')"
+  },
+  {
+   "name": "od-tx1",
+   "args": [
+    "od",
+    "-A",
+    "x",
+    "-t",
+    "x1",
+    "a"
+   ],
+   "input": "raw",
+   "stdout": "fields",
+   "files": {
+    "a": {
+     "hex": "00ff7f80"
+    }
+   },
+   "known": "maux od defaults to a 4-digit hexadecimal offset column (POSIX: octal) and upper-case hex digits; offsets are 16-bit (maux docs/man/od.1: '-A ... x (4, the default)', 'do not use values above 65535')"
+  },
+  {
+   "name": "od-offsets-past-4k",
+   "args": [
+    "od",
+    "-t",
+    "c",
+    "-N",
+    "4112",
+    "-j",
+    "4080",
+    "a"
+   ],
+   "input": "raw",
+   "stdout": "fields",
+   "files": {
+    "a": {
+     "repeat": "abcdefgh",
+     "count": 625
+    }
+   },
+   "known": "maux od defaults to a 4-digit hexadecimal offset column (POSIX: octal) and upper-case hex digits; offsets are 16-bit (maux docs/man/od.1: '-A ... x (4, the default)', 'do not use values above 65535')"
+  }
+ ]
+}

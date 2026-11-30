@@ -42,6 +42,15 @@ mismatch). Exit status 1 if any case FAILs or ERRORs.
    "known": "why this differs"}]}               // optional, see verdicts
 ```
 
+`input` encodes the case's text fixtures and stdin **on the maux side
+only**: `raw` (default), `cr`, or `hicr` = maux's own text convention
+(bit 7 set, `$8D` line ends), which maux's native text tools expect -- fed
+LF text they see one long line (measured: `wc` counted 0 lines). With
+`hicr`, files maux leaves behind are decoded like stdout. `stdout:
+"fields"` compares whitespace-separated fields line by line, for output
+whose padding POSIX leaves open (`wc`, `uniq -c`, `od`); it is declared
+per case, never a default. Byte-oriented tools (`od`, `cksum`) get `raw`.
+
 Fixture names must be legal ProDOS names (letter first, letters, digits
 and `.`, at most 15) and must not start with `ZZ`; the runner refuses
 anything else rather than renaming it. Arguments must be printable and
@@ -84,6 +93,7 @@ what it was given), messages, exit codes, trailing whitespace.
 
 | suite | image | cases | status |
 |---|---|---|---|
+| `tests/diff/coreutils.json` | maux-ports | 55 cases, 25 of maux's native commands (cat head tail wc sort uniq tr cut grep sed nl fold expand paste comm join tsort basename dirname expr printf true false od cksum), `"input": "hicr"` (maux text) except byte tools | 51 PASS, 4 KNOWN (od's documented hex offsets) |
 | `tests/diff/checksums.json` | maux-ports | vs GNU coreutils 9.7; 19: sha256sum (NIST vectors, padding boundaries 55/56/64/119, seeded random 3000 B, two files, missing file, stdin, `-c` ok/bad), sha1sum, md5sum | 19 PASS (2026-11-30) |
 
 What difftest has found so far:

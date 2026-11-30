@@ -158,7 +158,7 @@ $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o: $(MAUX_SDK_SRC) sdk/maux/llvm-mos/crt0
 	$(LLVM)/llvm-ar rcs $(MAUX_SDK)/libmaux.a.tmp $(MAUX_SDK)/llvm/rw.o $(addprefix $(MAUX_SDK)/llvm/,$(addsuffix .o,$(MAUX_SDK_C)))
 	mv $(MAUX_SDK)/libmaux.a.tmp $(MAUX_SDK)/libmaux.a
 
-.PHONY: maux-sdk maux-apps shabench difftest
+.PHONY: maux-sdk maux-apps shabench difftest compat
 maux-sdk: $(MAUX_SDK)/maux.lib $(MAUX_SDK)/libmaux.a ## maux SDK runtime libraries (cc65 + LLVM-MOS)
 MAUX_LLVM := sdk/maux/bin/mos-maux-clang
 MAUX_CL65 := sdk/maux/bin/maux-cl65
@@ -326,6 +326,8 @@ coverage: disks $(TOOLS)/a2test ## Code coverage of one program (PROG=name), fro
 benchmark: disks host $(TOOLS)/a2test ## asm vs cc65 vs LLVM-MOS: cycles/insns/stack/size/correctness -> build/reports/benchmark.{json,md}
 	$(TOOLS)/a2test benchmark
 
+compat: ports $(TOOLS)/a2test ## Regenerate docs/compat-matrix.md from the maux image and the difftest reports
+	$(TOOLS)/a2test compat
 difftest: ports $(TOOLS)/a2test ## Native maux commands vs Linux, every tests/diff/*.json suite (docs/difftest.md)
 	@rc=0; for s in tests/diff/*.json; do $(TOOLS)/a2test difftest -spec $$s || rc=1; done; exit $$rc
 shabench: ## SHA-256 compression: cycles/block for each variant x compiler (apps/bench/sha)

@@ -47,7 +47,7 @@ func p(parts ...string) string { return filepath.Join(append([]string{root}, par
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: a2test sim|emu|difftest|report|publish|tnfs-check|benchmark|bench-diff [flags]")
+		fmt.Fprintln(os.Stderr, "usage: a2test sim|emu|difftest|compat|report|publish|tnfs-check|benchmark|bench-diff [flags]")
 		os.Exit(2)
 	}
 	cmd := os.Args[1]
@@ -73,6 +73,8 @@ func main() {
 	switch cmd {
 	case "difftest":
 		code = runDifftest(*spec, *report)
+	case "compat":
+		code = runCompat(p("build", "disks", "maux-ports.po"), p("docs", "compat-matrix.md"))
 	case "sim":
 		code = runSim(*report)
 	case "emu":

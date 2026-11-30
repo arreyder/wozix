@@ -61,6 +61,15 @@ type dtCase struct {
 	// or "ignore". Messages differ in wording between implementations;
 	// the default still catches one side failing silently.
 	Stderr string `json:"stderr,omitempty"`
+	// Input: how text fixtures (files and stdin) are encoded on the maux
+	// side only: "raw" (default, byte-identical), "cr" (LF -> $0D) or
+	// "hicr" (LF -> $0D, bit 7 set on every byte: maux's own text
+	// convention). The Linux side always gets the bytes as written.
+	Input string `json:"input,omitempty"`
+	// Stdout: "exact" (default) or "fields": compare whitespace-separated
+	// fields line by line, for output whose padding POSIX leaves open
+	// (wc). Declared per case, never applied by default.
+	Stdout string `json:"stdout,omitempty"`
 	// Known: a documented, understood difference. A mismatch is reported
 	// as KNOWN (not hidden, not counted as a pass); a match as FIXED.
 	Known string `json:"known,omitempty"`
@@ -74,8 +83,8 @@ type dtSpec struct {
 	// RefPrefix is prepended to argv[0] for the Linux side when a case has
 	// no ref_args: "gnu" selects GNU coreutils on hosts (Ubuntu 26.04+)
 	// whose plain names are uutils.
-	RefPrefix string `json:"reference_prefix,omitempty"`
-	Cases  []dtCase `json:"cases"`
+	RefPrefix string   `json:"reference_prefix,omitempty"`
+	Cases     []dtCase `json:"cases"`
 }
 
 type dtSide struct {
@@ -146,8 +155,12 @@ func runDifftest(specPath, reportPath string) int {
 	rep := dtReport{Suite: spec.Suite, Image: spec.Image, When: time.Now().UTC().Format(time.RFC3339),
 		Reference: map[string]string{}, Counts: map[string]int{}}
 	for _, c := range spec.Ref {
-		out, _ := exec.Command(spec.RefPrefix+c, "--version").Output()
-		rep.Reference[spec.RefPrefix+c] = strings.SplitN(string(out), "\n", 2)[0]
+		name := spec.RefPrefix + c
+		if _, err := exec.LookPath(name); err != nil {
+			name = c // not under the prefix (grep, sed: not coreutils)
+		}
+		out, _ := exec.Command(name, "--version").Output()
+		rep.Reference[name] = strings.SplitN(string(out), "\n", 2)[0]
 	}
 
 	work := p("build", "difftest", spec.Suite)
@@ -297,6 +310,10 @@ func dtPrepare(c dtCase, i int, img, work string, acx func(...string) error, scr
 		if err != nil {
 			return err
 		}
+		b, err = mauxEncode(b, c.Input)
+		if err != nil {
+			return err
+		}
 		f := filepath.Join(local, name)
 		if err := os.WriteFile(f, b, 0o644); err != nil {
 			return err
@@ -376,6 +393,47 @@ func dtLinux(c dtCase, dir string) (*dtSide, error) {
 	}
 	s.Files = summarize(s.filesBytes)
 	return s, nil
+}
+
+func mauxEncode(b []byte, mode string) ([]byte, error) {
+	switch mode {
+	case "", "raw":
+		return b, nil
+	case "cr", "hicr":
+		o := make([]byte, len(b))
+		for i, c := range b {
+			if c == '\n' {
+				c = '\r'
+			}
+			if mode == "hicr" {
+				c |= 0x80
+			}
+			o[i] = c
+		}
+		return o, nil
+	}
+	return nil, fmt.Errorf("input encoding %q", mode)
+}
+
+// mauxFileDiffers: with maux-text input declared, a file maux left behind
+// is compared after the same all-high-bit decode as stdout (mixed bytes
+// count as a difference).
+func mauxFileDiffers(m, l []byte) bool {
+	t, enc := mauxText(m)
+	return enc == "mixed" || t != string(l)
+}
+
+func fieldsEqual(a, b string) bool {
+	al, bl := strings.Split(strings.TrimRight(a, "\n"), "\n"), strings.Split(strings.TrimRight(b, "\n"), "\n")
+	if len(al) != len(bl) {
+		return false
+	}
+	for i := range al {
+		if strings.Join(strings.Fields(al[i]), " ") != strings.Join(strings.Fields(bl[i]), " ") {
+			return false
+		}
+	}
+	return true
 }
 
 // mauxText decodes what a maux program wrote through the SDK's text
@@ -461,7 +519,7 @@ func dtCompare(c dtCase, m, l *dtSide) []string {
 	if m.StdoutEnc == "mixed" {
 		bad = append(bad, "maux stdout mixes maux text and raw bytes")
 	}
-	if m.Stdout != l.Stdout {
+	if same := m.Stdout == l.Stdout || (c.Stdout == "fields" && fieldsEqual(m.Stdout, l.Stdout)); !same {
 		bad = append(bad, fmt.Sprintf("stdout: maux %q, linux %q", clip(m.Stdout), clip(l.Stdout)))
 	}
 	if m.Status != l.Status {
@@ -493,7 +551,9 @@ func dtCompare(c dtCase, m, l *dtSide) []string {
 			bad = append(bad, "file "+n+": missing on maux")
 		case !lok:
 			bad = append(bad, "file "+n+": only on maux")
-		case !bytes.Equal(mb, lb):
+		case c.Input == "hicr" && mauxFileDiffers(mb, lb):
+			bad = append(bad, fmt.Sprintf("file %s: contents differ (maux text decoded)", n))
+		case c.Input != "hicr" && !bytes.Equal(mb, lb):
 			bad = append(bad, fmt.Sprintf("file %s: contents differ (maux %d bytes, linux %d)", n, len(mb), len(lb)))
 		}
 	}
