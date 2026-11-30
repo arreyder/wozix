@@ -5,6 +5,15 @@
 #              [-m START:LEN,...] [-e A2_VAR=VALUE]... [-N none|host] [-P PORT]
 # -N host is only for profiles whose bitbanger connects to a 127.0.0.1
 # listener on the host (MAME opens no listening sockets itself).
+# -U adds a Uthernet (CS8900A) in slot 3 on a private TAP network inside
+# the container (container side 203.0.113.1/24; the guest is expected at
+# 203.0.113.2): the container starts as root only to create its own TAP
+# (CAP_NET_ADMIN in its own network namespace, nothing on the host), then
+# runs MAME as the calling user. While MAME runs the container probes the
+# guest: OUTDIR/ping.txt (ICMP), OUTDIR/tcp.txt (TCP connect to port 80,
+# retried until it succeeds), OUTDIR/tap.txt (TAP counters). Run throttled
+# (-T): unthrottled, the guest's minutes pass in seconds of real time and
+# the probes never get a chance.
 #
 # PROFILE names a file in emulator/mame/profiles/ (default: target), which
 # holds the MAME slot arguments. Outputs (see emulator/mame/harness.lua):
@@ -16,7 +25,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 img="" out="" profile="target" frames=600 keys="" secs=120 memdumps=""
 extra_env=()
-network=none port="" cname="" speed="" gdbport=""
+network=none port="" cname="" speed="" gdbport="" uthernet=0
 while (($#)); do
   case "$1" in
     -i) img=$2; shift 2 ;;
@@ -31,6 +40,7 @@ while (($#)); do
     -P) port=$2; shift 2 ;;                 # substituted for @PORT@ in the profile
     -n) cname=$2; shift 2 ;;                # docker container name
     -T) speed=$2; shift 2 ;;                # throttle at N x real time (live sessions)
+    -U) uthernet=1; shift ;;                # Uthernet in slot 3 on a container-private TAP network
     -G) gdbport=$2; shift 2 ;;              # MAME gdbstub on 127.0.0.1:PORT (needs -N host); CPU halts at reset
     *) echo "emu-run: unknown arg $1" >&2; exit 2 ;;
   esac
@@ -58,14 +68,26 @@ ROMPATH="${MAME_ROMPATH:-roms/mame}"
 # reset, so changing it later from Lua has no effect.
 cfgdir="$out/cfg"
 mkdir -p "$cfgdir"
+# -U: MAME leaves network cards unattached (interface -1) unless the
+# machine cfg selects an adapter; 0 is the TUN/TAP provider's only one.
+cfg_input="" cfg_net=""
 if [[ " ${extra_env[*]} " == *" A2_SSC_IRQ=on "* ]]; then
-  cat >"$cfgdir/apple2ee.cfg" <<'CFG'
+  cfg_input='        <input>
+            <port tag=":sl2:ssc:DSWX" type="DIPSWITCH" mask="4" defvalue="4" value="0" />
+        </input>'
+fi
+if ((uthernet)); then
+  cfg_net='        <network>
+            <device tag=":sl3:uthernet:cs8900a" interface="0" mac="00:0e:3a:12:34:56" />
+        </network>'
+fi
+if [[ -n $cfg_input$cfg_net ]]; then
+  cat >"$cfgdir/apple2ee.cfg" <<CFG
 <?xml version="1.0"?>
 <mameconfig version="10">
     <system name="apple2ee">
-        <input>
-            <port tag=":sl2:ssc:DSWX" type="DIPSWITCH" mask="4" defvalue="4" value="0" />
-        </input>
+$cfg_input
+$cfg_net
     </system>
 </mameconfig>
 CFG
@@ -84,14 +106,38 @@ set +e
 [[ $network == none || $network == host ]] || { echo "emu-run: network must be none or host" >&2; exit 2; }
 name_args=()
 [[ -n $cname ]] && name_args=(--name "$cname")
-timeout $((secs + 30)) docker run --rm "${name_args[@]}" --network "$network" -u "$(id -u):$(id -g)" -e HOME=/tmp \
+mamecmd=(mame apple2ee -rompath "$ROMPATH" "${debugargs[@]}" "${slots[@]}" -hard "$(rel "$hdv")"
+  -video none -sound none "${timing[@]}" -skip_gameinfo -nomouse -cfg_directory "$(rel "$cfgdir")" -snapview native -snapsize 560x192
+  -seconds_to_run "$secs" -snapshot_directory "$(rel "$out")" -snapname snap
+  -autoboot_script emulator/mame/harness.lua)
+userargs=(-u "$(id -u):$(id -g)")
+netargs=()
+if ((uthernet)); then
+  [[ $network == none ]] || { echo "emu-run: -U needs -N none" >&2; exit 2; }
+  uid=$(id -u) gid=$(id -g)
+  tap="tap-mess-$uid-0"         # the name MAME's taptun provider opens
+  mamecmd+=(-sl3 uthernet -networkprovider taptun)
+  userargs=()
+  netargs=(--cap-add NET_ADMIN --device /dev/net/tun)
+  printf -v quoted '%q ' "${mamecmd[@]}"
+  wrapper="set -e
+ip tuntap add dev $tap mode tap user $uid group $gid
+ip addr add 203.0.113.1/24 dev $tap
+ip link set $tap up
+ip neigh replace 203.0.113.2 lladdr 00:0e:3a:12:34:56 dev $tap nud permanent
+( stdbuf -oL ping -c 3 -w ${secs} 203.0.113.2 >> /work/$(rel "$out")/ping.txt 2>&1 ) &
+( while sleep 2; do ip -s link show $tap; done >> /work/$(rel "$out")/tap.txt 2>&1 ) &
+( for i in \$(seq 1 ${secs}); do timeout 10 bash -c 'exec 3<>/dev/tcp/203.0.113.2/80' && { echo tcp 203.0.113.2:80 connected; break; }; sleep 1; done >> /work/$(rel "$out")/tcp.txt 2>/dev/null ) &
+exec setpriv --reuid $uid --regid $gid --clear-groups env HOME=/tmp $quoted"
+  mamecmd=(sh -c "$wrapper")
+  printf '%s\n' "$wrapper" >"$out/wrapper.sh"   # what ran, for debugging
+  : >"$out/ping.txt"; : >"$out/tap.txt"; : >"$out/tcp.txt"   # created as the user, appended by root
+fi
+timeout $((secs + 30)) docker run --rm "${name_args[@]}" --network "$network" "${userargs[@]}" "${netargs[@]}" -e HOME=/tmp \
   -e A2_OUT="/work/$(rel "$out")" -e A2_FRAMES="$frames" -e A2_KEYS="$keys" \
   -e A2_MEMDUMPS="$memdumps" "${extra_env[@]}" \
   -v "$ROOT:/work" -w /work "$MAME_IMAGE" \
-  mame apple2ee -rompath "$ROMPATH" "${debugargs[@]}" "${slots[@]}" -hard "$(rel "$hdv")" \
-    -video none -sound none "${timing[@]}" -skip_gameinfo -nomouse -cfg_directory "$(rel "$cfgdir")" -snapview native -snapsize 560x192 \
-    -seconds_to_run "$secs" -snapshot_directory "$(rel "$out")" -snapname snap \
-    -autoboot_script emulator/mame/harness.lua >"$out/mame.log" 2>&1
+  "${mamecmd[@]}" >"$out/mame.log" 2>&1
 rc=$?
 set -e
 png=$(find "$out" -name '*.png' | head -1)

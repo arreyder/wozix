@@ -24,21 +24,22 @@ var ErrNoROMs = errors.New("MAME ROMs not installed: run `make roms` (see docs/r
 
 // Options for one run.
 type Options struct {
-	Root    string // repository root
-	Image   string // ProDOS image to boot (copied; never modified)
-	OutDir  string
-	Profile string   // emulator/mame/profiles/<name>, default "target"
-	Frames  int      // frames before capture (60 per emulated second)
-	Keys    string   // typed after boot (natural keyboard)
-	Seconds int      // hard emulated-time limit
-	MemDump string   // "start:len,..." hex ranges
-	RomPath string   // MAME rompath override (';'-separated, repo-relative)
-	Env     []string // extra harness variables, e.g. "A2_CAPS=off"
-	Network string   // docker network: "" / "none" or "host" (live serial socket)
-	Port    int      // substituted for @PORT@ in the profile
-	Name    string   // docker container name (for later cleanup)
-	Speed   int      // >0: throttle at N x real time instead of -nothrottle
-	GDBPort int      // >0: MAME gdbstub on 127.0.0.1:GDBPort (Network must be "host"); CPU halts at reset
+	Root     string // repository root
+	Image    string // ProDOS image to boot (copied; never modified)
+	OutDir   string
+	Profile  string   // emulator/mame/profiles/<name>, default "target"
+	Frames   int      // frames before capture (60 per emulated second)
+	Keys     string   // typed after boot (natural keyboard)
+	Seconds  int      // hard emulated-time limit
+	MemDump  string   // "start:len,..." hex ranges
+	RomPath  string   // MAME rompath override (';'-separated, repo-relative)
+	Env      []string // extra harness variables, e.g. "A2_CAPS=off"
+	Network  string   // docker network: "" / "none" or "host" (live serial socket)
+	Port     int      // substituted for @PORT@ in the profile
+	Name     string   // docker container name (for later cleanup)
+	Speed    int      // >0: throttle at N x real time instead of -nothrottle
+	GDBPort  int      // >0: MAME gdbstub on 127.0.0.1:GDBPort (Network must be "host"); CPU halts at reset
+	Uthernet bool     // Uthernet in slot 3 on a container-private TAP network (emu-run -U)
 
 	allowPartial bool // live sessions capture on demand, never "complete"
 }
@@ -148,6 +149,9 @@ func BuildArgs(o *Options) []string {
 	}
 	if o.GDBPort > 0 {
 		args = append(args, "-G", strconv.Itoa(o.GDBPort))
+	}
+	if o.Uthernet {
+		args = append(args, "-U")
 	}
 	if o.Speed > 0 {
 		args = append(args, "-T", strconv.Itoa(o.Speed))

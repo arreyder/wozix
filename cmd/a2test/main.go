@@ -215,6 +215,8 @@ type emuCase struct {
 	Post      func(r *emu.Result) []string // extra checks (replace the mailbox checks)
 	Monitor   bool                         // run `a2mon selftest` against the live serial socket
 	MonArgs   []string                     // extra a2mon flags (e.g. -resident)
+	Uthernet  bool                         // emu-run -U: Uthernet + private TAP network
+	Speed     int                          // throttle (x real time); networked cases need real time
 	MonExpect []string                     // substrings the selftest output must contain
 	MonReject []string                     // ...and must not contain
 }
@@ -290,6 +292,24 @@ var emuCases = []emuCase{
 		}
 		return bad
 	}},
+	// A2osX with networking: Uthernet (CS8900A) in slot 3 on a TAP network
+	// private to the container. The guest pings the container; the
+	// container pings the guest and opens a TCP connection to its httpd.
+	{Name: "a2osx-net", Frames: 2400, Uthernet: true, Speed: 2,
+		Env: []string{"A2_CAPS=off", "A2_KEY_DELAY=2400", "A2_POST_FRAMES=1800"}, Keys: "ping 203.0.113.1\r",
+		Post: func(r *emu.Result) []string {
+			var bad []string
+			if !strings.Contains(r.ScreenText(), "bytes from 203.0.113.1") {
+				bad = append(bad, "guest ping got no reply")
+			}
+			for f, w := range map[string]string{"ping.txt": "bytes from 203.0.113.2", "tcp.txt": "connected"} {
+				b, _ := os.ReadFile(filepath.Join(r.OutDir, f))
+				if !strings.Contains(string(b), w) {
+					bad = append(bad, fmt.Sprintf("%s lacks %q", f, w))
+				}
+			}
+			return bad
+		}},
 	// RAMWorks bank probe. MAME 0.285's rw3 models 128 banks (8 MiB) with
 	// bank numbers $80-$FF aliasing $00-$7F; the physical RAMWorks IIII
 	// (4 MiB) is expected to report 64. The case pins the emulator's model.
@@ -315,8 +335,10 @@ var emuCases = []emuCase{
 	// Applesoft program runs (counter moves; host flag ends the loop).
 	{Name: "a2monr", Frames: 3600, Profile: "live", RomPath: "roms/mame;build/romtest", Monitor: true,
 		MonArgs: []string{"-resident"}, Env: []string{"A2_SSC_IRQ=on"}},
-	X
-	// HIMEM, GETBUFR answers a lower page, and the loader relocates A2MONR.
+	// Same, but STARTUP first takes one GETBUFR page itself (as another
+	// resident utility would): GETBUFR then answers $93 and the loader must
+	// relocate A2MONR. (Open files do not move GETBUFR: BASIC.SYSTEM slides
+	// file buffers down instead.)
 	{Name: "a2monr-reloc", Frames: 3600, Profile: "live", RomPath: "roms/mame;build/romtest", Monitor: true,
 		MonArgs: []string{"-resident"}, Env: []string{"A2_SSC_IRQ=on"},
 		MonExpect: []string{"monitor $9300"}, MonReject: []string{"monitor $94"}},
@@ -460,7 +482,8 @@ func runCase(c emuCase, want map[string]uint16) emuCaseResult {
 		os.WriteFile(p("build", "romtest", "a2ssc", "341-0065-a.bin"), make([]byte, 2048), 0o644)
 	}
 	opts := emu.Options{Root: root, Image: img, OutDir: p("build", "emu", c.Name),
-		Frames: c.Frames, Profile: c.Profile, RomPath: c.RomPath, Env: c.Env, Keys: c.Keys}
+		Frames: c.Frames, Profile: c.Profile, RomPath: c.RomPath, Env: c.Env, Keys: c.Keys,
+		Uthernet: c.Uthernet, Speed: c.Speed}
 	if c.Monitor {
 		return runMonitorCase(ctx, c, opts, res)
 	}
