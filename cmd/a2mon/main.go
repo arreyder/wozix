@@ -44,6 +44,7 @@ func main() {
 	y := fs.Int("y", 0, "Y register (call)")
 	out := fs.String("o", "", "JSON report (selftest)")
 	verbose := fs.Bool("v", false, "log retries")
+	resident := fs.Bool("resident", false, "selftest: also check live access while the BASIC demo (apps/a2mon/startup.bas) runs")
 	if len(os.Args) < 2 {
 		fs.Usage()
 		os.Exit(2)
@@ -97,7 +98,7 @@ func main() {
 		check(err)
 		printJSON(r)
 	case "selftest":
-		rep := selftest(c, h)
+		rep := selftest(c, h, *resident)
 		if *out != "" {
 			b, _ := json.MarshalIndent(rep, "", "  ")
 			os.WriteFile(*out, b, 0o644)
@@ -132,7 +133,7 @@ type report struct {
 }
 
 // selftest exercises every command and both protection rules.
-func selftest(c *a2mon.Client, h *a2mon.Hello) report {
+func selftest(c *a2mon.Client, h *a2mon.Hello, resident bool) report {
 	rep := report{Hello: h, Machine: h.Machine(), Pass: true}
 	run := func(name string, fn func() (string, error)) {
 		t0 := time.Now()
@@ -148,12 +149,24 @@ func selftest(c *a2mon.Client, h *a2mon.Hello) report {
 		if h.Proto != 1 {
 			return "", fmt.Errorf("proto %d", h.Proto)
 		}
+		if h.Machine() != "Apple IIe (enhanced)" {
+			return "", fmt.Errorf("machine id %v (%s)", h.MachineID, h.Machine())
+		}
+		if h.Resident != resident {
+			return "", fmt.Errorf("resident flag %v, expected %v", h.Resident, resident)
+		}
 		return fmt.Sprintf("%s, monitor $%04X-$%04X, slot %d", h.Machine(), h.Load, h.End, h.Slot), nil
 	})
-	run("peek monitor ROM $F800", func() (string, error) {
-		b, err := c.Peek(0xF800, 16, false)
-		return fmt.Sprintf("% X", b), err
-	})
+	if !resident { // in IRQ context ProDOS has the language card RAM mapped
+		run("peek monitor ROM $F800", func() (string, error) {
+			b, err := c.Peek(0xF800, 4, false)
+			// $F800: PLOT entry of the enhanced IIe monitor (LSR A; PHP; JSR GBASCALC)
+			if err == nil && !bytes.Equal(b, []byte{0x4A, 0x08, 0x20, 0x47}) {
+				err = fmt.Errorf("$F800 = % X, not the monitor ROM", b)
+			}
+			return fmt.Sprintf("% X", b), err
+		})
+	}
 	pattern := make([]byte, 600)
 	for i := range pattern {
 		pattern[i] = byte(i*7 + 3)
@@ -168,12 +181,13 @@ func selftest(c *a2mon.Client, h *a2mon.Hello) report {
 		}
 		return "", err
 	})
-	run("call LDA/LDX/INY/RTS @ $0900", func() (string, error) {
-		// LDA #$42 ; LDX #$07 ; INY ; RTS
-		if err := c.Poke(0x0900, []byte{0xA9, 0x42, 0xA2, 0x07, 0xC8, 0x60}, false); err != nil {
+	run("call LDA/LDX/INY/RTS @ $0380", func() (string, error) {
+		// LDA #$42 ; LDX #$07 ; INY ; RTS -- page 3 is free under ProDOS
+		// and BASIC, so the same step is safe in the resident build
+		if err := c.Poke(0x0380, []byte{0xA9, 0x42, 0xA2, 0x07, 0xC8, 0x60}, false); err != nil {
 			return "", err
 		}
-		r, err := c.Call(0x0900, a2mon.Regs{Y: 0x10})
+		r, err := c.Call(0x0380, a2mon.Regs{Y: 0x10})
 		if err == nil && (r.A != 0x42 || r.X != 0x07 || r.Y != 0x11) {
 			err = fmt.Errorf("registers %+v", r)
 		}
@@ -203,6 +217,37 @@ func selftest(c *a2mon.Client, h *a2mon.Hello) report {
 		}
 		return "", err
 	})
+	if resident {
+		run("live: BASIC counter moves", func() (string, error) {
+			a, err := c.Peek(0x0300, 1, false)
+			if err != nil {
+				return "", err
+			}
+			time.Sleep(300 * time.Millisecond)
+			b, err := c.Peek(0x0300, 1, false)
+			if err == nil && a[0] == b[0] {
+				err = fmt.Errorf("counter at $0300 did not change (%02X)", a[0])
+			}
+			return fmt.Sprintf("$0300: %02X -> %02X", a[0], b[0]), err
+		})
+		run("live: host flag ends BASIC loop", func() (string, error) {
+			if err := c.Poke(0x0301, []byte{1}, false); err != nil {
+				return "", err
+			}
+			deadline := time.Now().Add(20 * time.Second)
+			for time.Now().Before(deadline) {
+				b, err := c.Peek(0x0302, 1, false)
+				if err != nil {
+					return "", err
+				}
+				if b[0] == 42 {
+					return "BASIC wrote 42 to $0302", nil
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+			return "", errors.New("BASIC never saw the flag")
+		})
+	}
 	run("status counters", func() (string, error) {
 		s, err := c.Status()
 		if err == nil && s.FramesOK < 8 {

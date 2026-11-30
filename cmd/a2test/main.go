@@ -22,6 +22,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -55,6 +56,7 @@ func main() {
 	pubRoot := fs.String("root", p("build", "tnfs-root"), "publish root (publish)")
 	jobs := fs.Int("j", 4, "parallel emulator runs")
 	addr := fs.String("addr", "127.0.0.1:16384", "TNFS server (tnfs-check)")
+	only := fs.String("only", "", "emu: comma-separated case names to run")
 	fs.Parse(os.Args[2:])
 
 	var code int
@@ -62,7 +64,7 @@ func main() {
 	case "sim":
 		code = runSim(*report)
 	case "emu":
-		code = runEmu(*report, *jobs)
+		code = runEmu(*report, *jobs, *only)
 	case "report":
 		code = runReport(*out)
 	case "publish":
@@ -194,6 +196,7 @@ type emuCase struct {
 	Keys     string                       // typed after A2_KEY_DELAY frames
 	Post     func(r *emu.Result) []string // extra checks (replace the mailbox checks)
 	Monitor  bool                         // run `a2mon selftest` against the live serial socket
+	MonArgs  []string                     // extra a2mon flags (e.g. -resident)
 }
 
 var emuCases = []emuCase{
@@ -281,6 +284,10 @@ var emuCases = []emuCase{
 	// A2MON resident monitor over an emulated SSC on a TCP socket, driven by
 	// the same host client used for the physical machine.
 	{Name: "a2mon", Frames: 3600, Profile: "live", RomPath: "roms/mame;build/romtest", Monitor: true},
+	// Resident A2MON under BASIC.SYSTEM: IRQ-driven, live access while an
+	// Applesoft program runs (counter moves; host flag ends the loop).
+	{Name: "a2monr", Frames: 3600, Profile: "live", RomPath: "roms/mame;build/romtest", Monitor: true,
+		MonArgs: []string{"-resident"}, Env: []string{"A2_SSC_IRQ=on"}},
 	{Name: "romdump", Frames: 7200, Profile: "romdump-test", RomPath: "roms/mame;build/romtest", Post: checkRomdump},
 }
 
@@ -327,7 +334,16 @@ type emuReport struct {
 	Status string          `json:"status"`
 }
 
-func runEmu(reportPath string, jobs int) int {
+func runEmu(reportPath string, jobs int, only string) int {
+	cases := emuCases
+	if only != "" {
+		cases = nil
+		for _, c := range emuCases {
+			if slices.Contains(strings.Split(only, ","), c.Name) {
+				cases = append(cases, c)
+			}
+		}
+	}
 	rep := emuReport{Time: time.Now().UTC(), Image: "apple2-lab:dev", Pass: true, Status: "pass"}
 	if !emu.ROMsInstalled(root) {
 		rep.Pass, rep.Status = false, "blocked"
@@ -340,10 +356,10 @@ func runEmu(reportPath string, jobs int) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	results := make([]emuCaseResult, len(emuCases))
+	results := make([]emuCaseResult, len(cases))
 	sem := make(chan struct{}, jobs)
 	var wg sync.WaitGroup
-	for i, c := range emuCases {
+	for i, c := range cases {
 		wg.Add(1)
 		go func(i int, c emuCase) {
 			defer wg.Done()
@@ -392,39 +408,10 @@ func runCase(c emuCase, want map[string]uint16) emuCaseResult {
 	}
 	opts := emu.Options{Root: root, Image: img, OutDir: p("build", "emu", c.Name),
 		Frames: c.Frames, Profile: c.Profile, RomPath: c.RomPath, Env: c.Env, Keys: c.Keys}
-	var mon *exec.Cmd
-	var monOut strings.Builder
 	if c.Monitor {
-		port, err := freePort()
-		if err != nil {
-			res.Status, res.Detail = "fail", err.Error()
-			return res
-		}
-		opts.Network, opts.Port = "host", port
-		os.MkdirAll(opts.OutDir, 0o755)
-		mon = exec.Command(p("build", "tools", "a2mon"), "-listen", fmt.Sprintf("127.0.0.1:%d", port),
-			"-wait", "90s", "-o", p("build", "reports", "a2mon-selftest.json"), "selftest")
-		mon.Stdout, mon.Stderr = &monOut, &monOut
-		if err := mon.Start(); err != nil {
-			res.Status, res.Detail = "fail", err.Error()
-			return res
-		}
-		time.Sleep(200 * time.Millisecond)
+		return runMonitorCase(ctx, c, opts, res)
 	}
 	r, err := emu.Run(ctx, opts)
-	if mon != nil {
-		merr := mon.Wait()
-		os.WriteFile(filepath.Join(opts.OutDir, "a2mon-selftest.txt"), []byte(monOut.String()), 0o644)
-		if merr != nil {
-			res.Status, res.Detail = "fail", "a2mon selftest: "+strings.ReplaceAll(strings.TrimSpace(monOut.String()), "\n", " | ")
-			return res
-		}
-		if err == nil {
-			res.Status, res.Pass, res.Detail = "pass", true, fmt.Sprintf("%d selftest steps", strings.Count(monOut.String(), "PASS"))
-			res.Screenshot, res.Screen, res.Switches = r.Screenshot, r.Screen, r.Switches
-			return res
-		}
-	}
 	if err != nil {
 		res.Status, res.Detail = "fail", err.Error()
 		if errors.Is(err, emu.ErrNoROMs) {
@@ -693,4 +680,64 @@ func freePort() (int, error) {
 	}
 	defer l.Close()
 	return l.Addr().(*net.TCPAddr).Port, nil
+}
+
+// runMonitorCase runs MAME as a throttled live session (8x real time, so the
+// selftest's real-time waits mean something) while `a2mon selftest` drives
+// it over the serial socket; when the selftest ends, the ctl/exit file stops
+// MAME and the final screen is captured.
+func runMonitorCase(ctx context.Context, c emuCase, opts emu.Options, res emuCaseResult) emuCaseResult {
+	fail := func(d string) emuCaseResult { res.Status, res.Detail = "fail", d; return res }
+	port, err := freePort()
+	if err != nil {
+		return fail(err.Error())
+	}
+	opts.Network, opts.Port, opts.Speed = "host", port, 8
+	opts.Frames, opts.Seconds = 1<<30, 900
+	opts.Env = append(opts.Env, "A2_LIVE=1")
+	os.MkdirAll(opts.OutDir, 0o755)
+	var out strings.Builder
+	args := append([]string{"-listen", fmt.Sprintf("127.0.0.1:%d", port), "-wait", "120s",
+		"-o", p("build", "reports", c.Name+"-selftest.json")}, c.MonArgs...)
+	mon := exec.CommandContext(ctx, p("build", "tools", "a2mon"), append(args, "selftest")...)
+	mon.Stdout, mon.Stderr = &out, &out
+	if err := mon.Start(); err != nil {
+		return fail(err.Error())
+	}
+	type emuRes struct {
+		r   *emu.Result
+		err error
+	}
+	done := make(chan emuRes, 1)
+	go func() { r, err := emu.Run(ctx, opts.Live()); done <- emuRes{r, err} }()
+	merr := mon.Wait()
+	// Stop the live session: the harness polls ctl/ every 15 frames. Keep
+	// re-writing the request -- if a2mon failed fast, emu-run.sh may still
+	// be recreating the output directory and would delete a single write.
+	var er emuRes
+	deadline := time.After(60 * time.Second)
+	tick := time.NewTicker(2 * time.Second)
+	defer tick.Stop()
+	for stopped := false; !stopped; {
+		os.MkdirAll(filepath.Join(opts.OutDir, "ctl"), 0o755)
+		os.WriteFile(filepath.Join(opts.OutDir, "ctl", "exit"), nil, 0o644)
+		select {
+		case er = <-done:
+			stopped = true
+		case <-tick.C:
+		case <-deadline:
+			return fail("live MAME session did not exit after the selftest")
+		}
+	}
+	os.WriteFile(filepath.Join(opts.OutDir, "a2mon-selftest.txt"), []byte(out.String()), 0o644)
+	if merr != nil {
+		return fail("a2mon selftest: " + strings.ReplaceAll(strings.TrimSpace(out.String()), "\n", " | "))
+	}
+	if er.err != nil {
+		return fail(er.err.Error())
+	}
+	res.Status, res.Pass = "pass", true
+	res.Detail = fmt.Sprintf("%d selftest steps", strings.Count(out.String(), "PASS"))
+	res.Screenshot, res.Screen, res.Switches = er.r.Screenshot, er.r.Screen, er.r.Switches
+	return res
 }

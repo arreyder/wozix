@@ -12,6 +12,8 @@
 --   A2_LIVE         "1": never exit on A2_FRAMES; instead poll A2_OUT/ctl/ every
 --                   15 frames: "snap" -> capture (result.json, snap.png) then
 --                   write ctl/snap.done; "exit" -> quit MAME.
+--   A2_SSC_IRQ      "on": emu-run.sh sets the Super Serial Card's Interrupts
+--                   jumper via a MAME cfg file; the harness verifies it.
 --   A2_CAPS         "off": release the IIe Caps Lock (a TOGGLE field that
 --                   MAME powers up engaged) with a simulated key press
 --   A2_MARK         hex address of the timing-mark byte (default 037C). Every
@@ -41,6 +43,13 @@ local mark_addr = tonumber(os.getenv("A2_MARK") or "037C", 16)
 -- reports maincpu clock="1021800" (the IIe's average rate, including the
 -- stretched 65th cycle of each scanline).
 local live = os.getenv("A2_LIVE") == "1"
+-- A2_SSC_IRQ=on is applied by emu-run.sh as a MAME cfg file (the card
+-- latches the jumper at reset); here we only verify it took effect.
+if os.getenv("A2_SSC_IRQ") == "on" then
+  local port = manager.machine.ioport.ports[":sl2:ssc:DSWX"]
+  if not port then error("A2_SSC_IRQ=on but no SSC in slot 2") end
+  if (port:read() & 4) ~= 0 then error("A2_SSC_IRQ=on but the SSC Interrupts jumper is still Off") end
+end
 local caps = os.getenv("A2_CAPS") or ""
 local caps_field = nil
 if caps == "off" then
@@ -161,8 +170,7 @@ A2_FRAME_SUB = emu.add_machine_frame_notifier(function()
       if f then
         f:close()
         os.remove(ctl .. "exit")
-        done = true
-        machine:exit()
+        machine:exit()          -- the stop notifier captures (complete=false)
       end
     end
     return

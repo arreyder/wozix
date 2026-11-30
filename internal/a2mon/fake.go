@@ -73,7 +73,7 @@ func (f *Fake) exec(fr *Frame) []byte {
 	switch fr.Cmd {
 	case CmdHello:
 		return []byte{StOK, 1, f.Mem[0xFBB3], f.Mem[0xFBC0], 2, byte(f.MonStart), byte(f.MonStart >> 8),
-			byte(f.MonEnd), byte(f.MonEnd >> 8), MaxPayload}
+			byte(f.MonEnd), byte(f.MonEnd >> 8), MaxPayload, 0}
 	case CmdPeek:
 		if len(p) != 4 || p[2] == 0 || int(p[2]) >= MaxPayload {
 			return []byte{StBadLen}

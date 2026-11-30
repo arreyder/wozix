@@ -111,13 +111,16 @@ $(BIN)/host/bench: $(BENCH_DEPS)
 
 ##@ Firmware
 .PHONY: firmware
-firmware: $(BIN)/firmware/romdump.sys $(BIN)/firmware/romdump-0800.bin $(BIN)/firmware/a2mon.sys ## ROM dumper (ProDOS SYS + monitor-typable $0800 build)
+firmware: $(BIN)/firmware/romdump.sys $(BIN)/firmware/romdump-0800.bin $(BIN)/firmware/a2mon.sys $(BIN)/firmware/a2monr.bin ## ROM dumper (ProDOS SYS + monitor-typable $0800 build)
 $(BIN)/firmware/romdump.sys: firmware/romdump/romdump.s apps/common/sys.cfg
 	@mkdir -p $(@D)
 	$(CL65) -t none --cpu 65SC02 -C apps/common/sys.cfg -o $@ -m $(@:.sys=.map) $<
 $(BIN)/firmware/a2mon.sys: firmware/a2mon/a2mon.s apps/common/sys.cfg
 	@mkdir -p $(@D)
 	$(CL65) -t none --cpu 65SC02 -C apps/common/sys.cfg -o $@ -m $(@:.sys=.map) -Ln $(@:.sys=.lbl) $<
+$(BIN)/firmware/a2monr.bin: firmware/a2mon/a2mon.s firmware/a2mon/res.cfg
+	@mkdir -p $(@D)
+	$(CL65) -t none --cpu 65SC02 --asm-define RESIDENT -C firmware/a2mon/res.cfg -o $@ -m $(@:.bin=.map) $<
 $(BIN)/firmware/romdump-0800.bin: firmware/romdump/romdump.s firmware/romdump/mon.cfg
 	@mkdir -p $(@D)
 	$(CL65) -t none --cpu 65SC02 -C firmware/romdump/mon.cfg -o $@ -m $(@:.bin=.map) $<
@@ -141,7 +144,7 @@ $(DISKS)/dhrview.po: $(BIN)/asm/dhrview.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n
 
 ##@ Disk images
 .PHONY: disk disks
-TEST_DISKS := hello-asm hello-cc65 hello-llvm bench-cc65 bench-llvm text80 hgr dhgr romdump a2mon bankprobe
+TEST_DISKS := hello-asm hello-cc65 hello-llvm bench-cc65 bench-llvm text80 hgr dhgr romdump a2mon a2monr bankprobe
 disk: disks ## Build bootable ProDOS test images (one autostart program each) + DEV image
 disks: $(foreach d,$(TEST_DISKS),$(DISKS)/$(d).po) $(DISKS)/dev.po $(DISKS)/a2osx.po
 MKDISK := scripts/mkdisk.sh
@@ -151,6 +154,10 @@ $(DISKS)/hgr.po: $(BIN)/asm/hgr.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n HGR -s 
 $(DISKS)/bankprobe.po: $(BIN)/asm/bankprobe.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n BANKPROBE -s 140K sys:$<:PROBE.SYSTEM
 $(DISKS)/dhgr.po: $(BIN)/asm/dhgr.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n DHGR -s 140K sys:$<:DHGR.SYSTEM
 $(DISKS)/a2mon.po: $(BIN)/firmware/a2mon.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n A2MON -s 140K sys:$<:A2MON.SYSTEM
+# Resident monitor demo: BASIC.SYSTEM boots STARTUP, which BRUNs A2MONR and
+# then loops; the host inspects and steers it over the serial link.
+$(DISKS)/a2monr.po: $(BIN)/firmware/a2monr.bin apps/a2mon/startup.bas $(TOOLS)/a2disk
+	$(MKDISK) -o $@ -n A2MONR -s 140K --basic bin:$<:A2MONR:0x4000 bas:apps/a2mon/startup.bas:STARTUP
 $(DISKS)/romdump.po: $(BIN)/firmware/romdump.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n ROMDUMP -s 140K sys:$<:ROMDUMP.SYSTEM
 $(DISKS)/hello-cc65.po: $(BIN)/cc65/hello.as $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n HELLO.CC65 -s 140K as:$<:HELLO.SYSTEM
 $(DISKS)/bench-cc65.po: $(BIN)/cc65/bench.as $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n BENCH.CC65 -s 140K as:$<:BENCH.SYSTEM

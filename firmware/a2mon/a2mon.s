@@ -1,8 +1,16 @@
 ; A2MON v1 -- management monitor for the Apple IIe over a Super Serial Card.
 ; Protocol: docs/architecture/serial-protocol.md (section "v1 as built").
 ;
-; Runs as a foreground ProDOS SYS program (A2MON.SYSTEM at $2000) and polls
-; the 6551 directly; the SSC firmware is never used.
+; Two builds from this source:
+;   foreground (default): A2MON.SYSTEM at $2000, owns the machine, polls the
+;     6551 directly (the SSC firmware is never used).
+;   resident (-D RESIDENT): A2MONR, BRUN from BASIC.SYSTEM. A loader at $4000
+;     reserves pages below HIMEM with GETBUFR, copies the monitor to RES_ADDR,
+;     registers a ProDOS interrupt handler (MLI ALLOC_INTERRUPT) and returns.
+;     The 6551 receive IRQ then feeds bytes to the monitor while BASIC or a
+;     BRUN program keeps running. The handler SWAPS zero page $06-$1F with
+;     its own saved image on entry and exit, so the interrupted program's
+;     zero page is untouched and the monitor's state persists.
 ;
 ; Frame:  $7E, then escaped body: SEQ CMD LEN PAYLOAD[LEN] CRCLO CRCHI
 ;         escape: $7E -> $7D $5E, $7D -> $7D $5D. A raw $7E always restarts.
@@ -28,6 +36,9 @@ ACIA_CTRL = $C08B + SLOT * 16
 
 MAXLEN  = 250                   ; max payload either direction
 PROTO   = 1
+.ifdef RESIDENT
+        .export irq, nirq, nrx, nbad, zpsave   ; debug symbols in the .lbl file
+.endif
 
 ST_OK     = 0
 ST_BADLEN = 1
@@ -36,8 +47,15 @@ ST_SELF   = 3                   ; write would hit the monitor itself
 ST_BADCMD = 4
 
 HOME    = $FC58
+PRBYTE  = $FDDA
+CROUT   = $FD8E
 COUT    = $FDED
 MBOX    = $0300
+MLI     = $BF00
+GETBUFR = $BEF5                 ; BASIC.SYSTEM: A = pages -> A = buffer page
+
+ZPBASE  = $06                   ; monitor zero page: $06-$1F (see linker cfg)
+ZPLEN   = $1A
 
         .zeropage
 crc:    .res 2
@@ -46,13 +64,137 @@ cnt:    .res 1
 tmp:    .res 1
 lastseq: .res 1
 havelast: .res 1
-rlen:   .res 1                  ; received frame length (bytes in rxbuf)
 tlen:   .res 1                  ; reply payload length
 jmpvec: .res 2
 regp:   .res 1
 endlo:  .res 1
 endhi:  .res 1
 
+.ifdef RESIDENT
+; ------------------------------------------------------------- loader ($4000)
+        .segment "LOADER"
+RES_PAGES = (__RES_SIZE__ + __RESBSS_SIZE__ + 255) / 256
+        .import __RES_LOAD__, __RES_RUN__, __RES_SIZE__, __RESBSS_SIZE__
+
+install:
+        lda #<RES_PAGES
+        jsr GETBUFR
+        bcs @nobuf
+        sta got                 ; page GETBUFR handed out (for the message)
+        cmp #>__RES_RUN__
+        bne @where
+        ldx #0                  ; copy RES_PAGES pages load -> run
+        lda #<__RES_LOAD__
+        sta ptr
+        lda #>__RES_LOAD__
+        sta ptr+1
+        lda #<__RES_RUN__       ; dest pointer in crc: the loader runs under
+        sta crc                 ; Applesoft, so it touches only $06-$09
+        lda #>__RES_RUN__
+        sta crc+1
+        ldy #0
+@cp:    lda (ptr),y
+        sta (crc),y
+        iny
+        bne @cp
+        inc ptr+1
+        inc crc+1
+        inx
+        cpx #<RES_PAGES
+        bne @cp
+        jmp res_init            ; in resident memory now
+@nobuf: ldx #msg_nobuf - msgs
+        bra @err
+@where: ldx #msg_where - msgs
+        jsr @pr
+        lda got
+        jsr PRBYTE
+        jmp CROUT
+@err:   jsr @pr
+        rts
+@pr:    lda msgs,x
+        beq @e2
+        ora #$80
+        jsr COUT
+        inx
+        bra @pr
+@e2:    rts
+got:    .byte 0
+msgs:
+msg_nobuf: .byte "A2MONR: GETBUFR FAILED", $0D, 0
+msg_where: .byte "A2MONR: NOT INSTALLED, GETBUFR GAVE $", 0
+
+; ------------------------------------------------------------- resident
+        .segment "RES"
+start:
+res_init:
+        lda $FBB3               ; ROM is mapped here (called from BASIC);
+        sta mid1                ; inside the IRQ, ProDOS has LC RAM mapped
+        lda $FBC0
+        sta mid2
+        stz rstate
+        jsr zpswap              ; ZP <- monitor image (junk at first)
+        stz havelast
+        stz nrx
+        stz nrx+1
+        stz nbad
+        stz nbad+1
+        jsr zpswap              ; back to the caller's ZP
+        jsr MLI
+        .byte $40               ; ALLOC_INTERRUPT
+        .addr allocp
+        bcs @fail
+        lda #$09                ; DTR on, RX IRQ on, TX IRQ off, no parity
+        sta ACIA_CMD
+        lda #RATE
+        sta ACIA_CTRL
+        lda ACIA_DATA           ; drop any stale byte
+        ldx #0
+@b:     lda banner,x
+        beq @ok
+        ora #$80
+        jsr COUT
+        inx
+        bra @b
+@ok:    rts
+@fail:  rts
+allocp: .byte 2, 0
+        .addr irq
+
+; ProDOS interrupt handler: C clear = serviced, C set = not ours.
+irq:    cld
+        inc nirq                ; diagnostics: every handler entry
+        bne :+
+        inc nirq+1
+:       lda ACIA_STAT           ; reading clears the 6551 IRQ flag
+        bmi @ours
+        sec
+        rts
+@ours:  and #$08                ; RDRF
+        beq @done
+        lda ACIA_DATA           ; per-byte path touches no zero page and
+        jsr feed                ; must stay well under one byte time
+        bcc @done               ; (~1040 cycles at 9600 baud)
+        jsr zpswap              ; complete frame: monitor ZP in,
+        jsr frame               ; verify + execute + reply,
+        jsr zpswap              ; caller's ZP back
+@done:  clc
+        rts
+
+; zpswap: exchange $06-$1F with zpsave (entry and exit both call it).
+zpswap: ldx #ZPLEN-1
+@l:     lda ZPBASE,x
+        tay
+        lda zpsave,x
+        sta ZPBASE,x
+        tya
+        sta zpsave,x
+        dex
+        bpl @l
+        rts
+
+.else
+; ------------------------------------------------------------- foreground
         .segment "CODE"
 start:  sei                     ; polled design: keep IRQs off
         cld
@@ -61,6 +203,7 @@ start:  sei                     ; polled design: keep IRQs off
         lda #RATE
         sta ACIA_CTRL
         stz havelast
+        stz rstate
         stz nrx
         stz nrx+1
         stz nbad
@@ -79,11 +222,22 @@ start:  sei                     ; polled design: keep IRQs off
         inx
         cpx #mbdata_len
         bne @m
+serve:  jsr getb
+        jsr feed
+        bcc serve
+        jsr frame
+        bra serve
 
-; ---------------------------------------------------------------- main loop
-serve:  jsr rxframe
-        bcs serve               ; bad frame: drop
-        inc nrx
+getb:   lda ACIA_STAT
+        and #$08                ; RDRF
+        beq getb
+        lda ACIA_DATA
+        rts
+.endif
+
+; ---------------------------------------------------------------- handle
+; A complete, CRC-valid request is in rxbuf: execute (or replay) and reply.
+handle: inc nrx
         bne :+
         inc nrx+1
 :       lda havelast
@@ -91,45 +245,63 @@ serve:  jsr rxframe
         lda rxbuf
         cmp lastseq
         bne @new
-        jsr txframe             ; duplicate: replay cached reply
-        bra serve
+        jmp txframe             ; duplicate: replay cached reply
 @new:   lda rxbuf
         sta lastseq
         lda #1
         sta havelast
         jsr dispatch
-        jsr txframe
-        bra serve
+        jmp txframe
 
 ; ---------------------------------------------------------------- receive
-; rxframe: read one frame into rxbuf; C clear = valid (rlen = bytes).
-rxframe:
-@sync:  jsr getb
-        cmp #$7E
-        bne @sync
-@start: ldx #0
-@next:  jsr getb
-        cmp #$7E
-        beq @start              ; resync
+; feed: one received byte in A. Uses only absolute memory and X (no zero
+; page), so the resident IRQ can run it without swapping. C set = a complete
+; frame (unverified) is in rxbuf, rlen bytes; C clear = nothing yet.
+feed:   cmp #$7E
+        bne @body
+        stz ridx                ; a raw $7E always (re)starts a frame
+        stz resc
+        lda #1
+        sta rstate
+        clc
+        rts
+@body:  ldx rstate
+        beq @no                 ; hunting: ignore
         cmp #$7D
-        bne @store
-        jsr getb
+        bne @plain
+        sta resc
+        clc
+        rts
+@plain: ldx resc
+        beq @st
+        stz resc
         eor #$20
-@store: sta rxbuf,x
+@st:    ldx ridx
+        sta rxbuf,x
         inx
+        stx ridx
         cpx #3
-        bcc @next
+        bcc @no
         lda rxbuf+2             ; LEN
         cmp #MAXLEN+1
         bcs @bad
-        clc
-        adc #5                  ; SEQ CMD LEN + CRC(2)
-        sta tmp
-        cpx tmp
-        bcc @next
+        adc #5                  ; C clear: SEQ CMD LEN + CRC(2)
+        sta ftmp
+        cpx ftmp
+        bcc @no
+        stz rstate              ; frame complete
         stx rlen
-        ; verify CRC over rlen-2 bytes
-        lda rlen
+        sec
+        rts
+@bad:   stz rstate
+        inc nbad
+        bne @no
+        inc nbad+1
+@no:    clc
+        rts
+
+; frame: verify the CRC of the frame feed completed, then execute/reply.
+frame:  lda rlen
         sec
         sbc #2
         jsr crcbuf_rx
@@ -140,19 +312,11 @@ rxframe:
         lda crc+1
         cmp rxbuf-1,x
         bne @bad
-        clc
-        rts
+        jmp handle
 @bad:   inc nbad
         bne :+
         inc nbad+1
-:       sec
-        rts
-
-getb:   lda ACIA_STAT
-        and #$08                ; RDRF
-        beq getb
-        lda ACIA_DATA
-        rts
+:       rts
 
 ; crcbuf_rx: crc = CRC16(rxbuf[0..A-1])
 crcbuf_rx:
@@ -266,14 +430,21 @@ cmd_status_j: jmp cmd_status
 cmd_echo_j:   jmp cmd_echo
 
 ; HELLO -> status, proto, machine id ($FBB3, $FBC0), slot, load lo/hi,
-;          end lo/hi, maxlen
+;          end lo/hi, maxlen, flags (bit 0 = resident/IRQ context)
 cmd_hello:
         lda #PROTO
         sta txbuf+4
+.ifdef RESIDENT
+        lda mid1                ; captured at install (see res_init)
+        sta txbuf+5
+        lda mid2
+        sta txbuf+6
+.else
         lda $FBB3
         sta txbuf+5
         lda $FBC0
         sta txbuf+6
+.endif
         lda #SLOT
         sta txbuf+7
         lda #<start
@@ -286,7 +457,13 @@ cmd_hello:
         sta txbuf+11
         lda #MAXLEN
         sta txbuf+12
-        lda #10
+.ifdef RESIDENT
+        lda #1                  ; flags bit 0: resident (IRQ context; under
+.else                           ; ProDOS $D000-$FFFF reads see LC RAM, not ROM)
+        lda #0
+.endif
+        sta txbuf+13
+        lda #11
         sta tlen
         lda #ST_OK
         jmp reply
@@ -482,14 +659,43 @@ cmd_echo:
         lda #ST_OK
         jmp reply
 
+.ifdef RESIDENT
+        .segment "RES"
+banner: .byte "A2MONR 1 RESIDENT (SSC SLOT ", '0'+SLOT, ", IRQ)", $0D, 0
+nirq:   .res 2
+rstate: .byte 0                 ; 0 = hunting for $7E, 1 = in a frame
+resc:   .byte 0                 ; nonzero: previous byte was $7D
+ridx:   .byte 0                 ; bytes stored in rxbuf
+rlen:   .byte 0                 ; length of the completed frame
+ftmp:   .byte 0
+mid1:   .byte 0                 ; machine id bytes captured at install
+mid2:   .byte 0
+.ifdef DEBUGRX
+nbyt:   .byte 0
+ring:   .res 16
+.endif
+nrx:    .res 2
+nbad:   .res 2
+        .segment "RESBSS"
+zpsave: .res ZPLEN
+rxbuf:  .res MAXLEN + 6
+txbuf:  .res MAXLEN + 6
+mon_end:
+.else
         .segment "RODATA"
 banner: .byte "A2MON 1 READY (SSC SLOT ", '0'+SLOT, ", 9600 8N1)", $0D, 0
 mbdata: .byte "A2LB", 2, 0, 0, 1, "A2MON"
 mbdata_len = * - mbdata
 
         .segment "DATA"
+rstate: .byte 0
+resc:   .byte 0
+ridx:   .byte 0
+rlen:   .byte 0
+ftmp:   .byte 0
 nrx:    .res 2
 nbad:   .res 2
 rxbuf:  .res MAXLEN + 6
 txbuf:  .res MAXLEN + 6
 mon_end:
+.endif

@@ -116,3 +116,22 @@ func TestRetryReplaysWithoutReexecuting(t *testing.T) {
 		t.Fatalf("POKE executed %d times, want 1", f.Executions)
 	}
 }
+
+func TestClosedLinkFailsEveryCallFast(t *testing.T) {
+	a, b := net.Pipe()
+	c := NewClient(a)
+	c.Timeout = 100 * time.Millisecond
+	b.Close() // peer goes away (e.g. MAME exits)
+	for i := 0; i < 3; i++ {
+		done := make(chan error, 1)
+		go func() { _, err := c.Echo([]byte{1}); done <- err }()
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatal("expected an error on a closed link")
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("call %d hung on a closed link", i)
+		}
+	}
+}

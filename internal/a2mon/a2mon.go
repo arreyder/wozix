@@ -139,7 +139,7 @@ func (d *Decoder) Feed(b byte) *Frame {
 type Client struct {
 	w       io.Writer
 	frames  chan *Frame
-	readErr chan error
+	readErr error // set before frames is closed
 	mu      sync.Mutex
 	seq     byte
 	Timeout time.Duration
@@ -149,7 +149,7 @@ type Client struct {
 
 // NewClient starts a reader goroutine on rw.
 func NewClient(rw io.ReadWriter) *Client {
-	c := &Client{w: rw, frames: make(chan *Frame, 16), readErr: make(chan error, 1),
+	c := &Client{w: rw, frames: make(chan *Frame, 16),
 		Timeout: 2 * time.Second, Retries: 4, Log: func(string, ...any) {}}
 	go func() {
 		var d Decoder
@@ -162,7 +162,7 @@ func NewClient(rw io.ReadWriter) *Client {
 				}
 			}
 			if err != nil && !isTimeout(err) {
-				c.readErr <- err
+				c.readErr = err // happens-before close: safe to read after !ok
 				close(c.frames)
 				return
 			}
@@ -202,7 +202,7 @@ func (c *Client) Do(cmd byte, payload []byte) ([]byte, error) {
 			select {
 			case f, ok := <-c.frames:
 				if !ok {
-					return nil, <-c.readErr
+					return nil, fmt.Errorf("a2mon: link closed: %w", c.readErr)
 				}
 				if f.Seq != c.seq || f.Cmd != cmd|0x80 {
 					continue // stale reply from an earlier retry
@@ -230,6 +230,7 @@ type Hello struct {
 	Load      uint16 `json:"load"`
 	End       uint16 `json:"end"`
 	MaxLen    int    `json:"max_payload"`
+	Resident  bool   `json:"resident"` // IRQ-context monitor: $D000-$FFFF reads see ProDOS LC RAM
 }
 
 // Machine names the model from the ID bytes (Apple II Misc. Tech Note #7).
@@ -254,7 +255,8 @@ func (c *Client) Hello() (*Hello, error) {
 		return nil, fmt.Errorf("a2mon: short HELLO (%d bytes)", len(p))
 	}
 	return &Hello{Proto: int(p[0]), MachineID: [2]int{int(p[1]), int(p[2])}, Slot: int(p[3]),
-		Load: uint16(p[4]) | uint16(p[5])<<8, End: uint16(p[6]) | uint16(p[7])<<8, MaxLen: int(p[8])}, nil
+		Load: uint16(p[4]) | uint16(p[5])<<8, End: uint16(p[6]) | uint16(p[7])<<8, MaxLen: int(p[8]),
+		Resident: len(p) > 9 && p[9]&1 != 0}, nil
 }
 
 // Peek reads n bytes (chunked).

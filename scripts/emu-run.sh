@@ -52,6 +52,23 @@ for i in "${!slots[@]}"; do
   slots[$i]=${slots[$i]//@PORT@/$port}
 done
 ROMPATH="${MAME_ROMPATH:-roms/mame}"
+# Per-run MAME config dir. A2_SSC_IRQ=on sets the Super Serial Card's
+# Interrupts jumper (default Off) BEFORE power-on: the card latches it at
+# reset, so changing it later from Lua has no effect.
+cfgdir="$out/cfg"
+mkdir -p "$cfgdir"
+if [[ " ${extra_env[*]} " == *" A2_SSC_IRQ=on "* ]]; then
+  cat >"$cfgdir/apple2ee.cfg" <<'CFG'
+<?xml version="1.0"?>
+<mameconfig version="10">
+    <system name="apple2ee">
+        <input>
+            <port tag=":sl2:ssc:DSWX" type="DIPSWITCH" mask="4" defvalue="4" value="0" />
+        </input>
+    </system>
+</mameconfig>
+CFG
+fi
 timing=(-nothrottle)
 [[ -n $speed ]] && timing=(-throttle -speed "$speed")
 
@@ -65,7 +82,7 @@ timeout $((secs + 30)) docker run --rm "${name_args[@]}" --network "$network" -u
   -e A2_MEMDUMPS="$memdumps" "${extra_env[@]}" \
   -v "$ROOT:/work" -w /work "$MAME_IMAGE" \
   mame apple2ee -rompath "$ROMPATH" "${slots[@]}" -hard "$(rel "$hdv")" \
-    -video none -sound none "${timing[@]}" -skip_gameinfo -nomouse \
+    -video none -sound none "${timing[@]}" -skip_gameinfo -nomouse -cfg_directory "$(rel "$cfgdir")" \
     -seconds_to_run "$secs" -snapshot_directory "$(rel "$out")" -snapname snap \
     -autoboot_script emulator/mame/harness.lua >"$out/mame.log" 2>&1
 rc=$?
