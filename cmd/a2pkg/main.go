@@ -1,0 +1,130 @@
+// a2pkg: host-side package manifests for native maux programs.
+//
+//	a2pkg build [-o build/pkg]    manifests + index from packages.json and the built binaries
+//	a2pkg list | info NAME        read the index
+//
+// packages.json holds what cannot be measured (provenance, license,
+// requirements); everything else (SHA-256, size, load address, memory
+// left, compiler version) is taken from the built files. Installing on
+// maux (a native `pkg`) is future work; docs/packages.md.
+package main
+
+import (
+	"bufio"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+)
+
+type spec struct {
+	ABI      string `json:"abi"`
+	Packages []struct {
+		Name, Version, Summary, Source, License, Binary, Compiler string
+		Requires                                                  map[string][]string `json:"requires"`
+	} `json:"packages"`
+}
+
+type Manifest struct {
+	Name         string              `json:"name"`
+	Version      string              `json:"version"`
+	Summary      string              `json:"summary"`
+	Source       string              `json:"source"`
+	License      string              `json:"license"`
+	ABI          string              `json:"abi"`
+	Compiler     string              `json:"compiler"`
+	CompilerVer  string              `json:"compiler_version"`
+	Requires     map[string][]string `json:"requires"`
+	Files        []File              `json:"files"`
+	MinBankBytes int                 `json:"min_process_bytes"` // image + 2 KiB stack, of the 46,848 a process has ($0800-$BEFF)
+}
+
+type File struct {
+	Path   string `json:"path"` // on the maux volume
+	Type   string `json:"prodos_type"`
+	Aux    string `json:"aux"`
+	Size   int    `json:"size"`
+	SHA256 string `json:"sha256"`
+}
+
+func versions(root string) map[string]string {
+	v := map[string]string{}
+	f, err := os.Open(filepath.Join(root, "toolchains", "versions.lock"))
+	if err != nil {
+		return v
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		k, val, ok := strings.Cut(sc.Text(), "=")
+		if ok && strings.HasSuffix(k, "_VERSION") {
+			v[strings.ToLower(strings.TrimSuffix(k, "_VERSION"))] = val
+		}
+	}
+	return v
+}
+
+func main() {
+	if len(os.Args) < 2 {
+		fmt.Fprintln(os.Stderr, "usage: a2pkg build|list|info NAME")
+		os.Exit(2)
+	}
+	root, _ := os.Getwd()
+	out := filepath.Join(root, "build", "pkg")
+	switch os.Args[1] {
+	case "build":
+		b, err := os.ReadFile(filepath.Join(root, "packages.json"))
+		check(err)
+		var s spec
+		check(json.Unmarshal(b, &s))
+		vers := versions(root)
+		check(os.MkdirAll(out, 0o755))
+		var index []Manifest
+		for _, p := range s.Packages {
+			bin, err := os.ReadFile(filepath.Join(root, p.Binary))
+			check(err)
+			cv := vers[strings.ReplaceAll(p.Compiler, "-", "_")]
+			m := Manifest{Name: p.Name, Version: p.Version, Summary: p.Summary, Source: p.Source, License: p.License,
+				ABI: s.ABI, Compiler: p.Compiler, CompilerVer: cv, Requires: p.Requires,
+				Files:        []File{{Path: "/bin/" + p.Name, Type: "BIN", Aux: "$0800", Size: len(bin), SHA256: fmt.Sprintf("%x", sha256.Sum256(bin))}},
+				MinBankBytes: len(bin) + 2048}
+			if m.MinBankBytes > 46848 {
+				fmt.Fprintf(os.Stderr, "a2pkg: %s: image too large for a maux process\n", p.Name)
+				os.Exit(1)
+			}
+			j, _ := json.MarshalIndent(m, "", "  ")
+			check(os.WriteFile(filepath.Join(out, p.Name+"-"+p.Version+".json"), append(j, '\n'), 0o644))
+			index = append(index, m)
+		}
+		sort.Slice(index, func(i, j int) bool { return index[i].Name < index[j].Name })
+		j, _ := json.MarshalIndent(index, "", "  ")
+		check(os.WriteFile(filepath.Join(out, "index.json"), append(j, '\n'), 0o644))
+		fmt.Printf("%d packages -> %s\n", len(index), out)
+	case "list", "info":
+		b, err := os.ReadFile(filepath.Join(out, "index.json"))
+		check(err)
+		var idx []Manifest
+		check(json.Unmarshal(b, &idx))
+		for _, m := range idx {
+			if os.Args[1] == "list" {
+				fmt.Printf("%-10s %-7s %6d B  %s\n", m.Name, m.Version, m.Files[0].Size, m.Summary)
+			} else if len(os.Args) > 2 && m.Name == os.Args[2] {
+				j, _ := json.MarshalIndent(m, "", "  ")
+				fmt.Println(string(j))
+			}
+		}
+	default:
+		fmt.Fprintln(os.Stderr, "usage: a2pkg build|list|info NAME")
+		os.Exit(2)
+	}
+}
+
+func check(err error) {
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "a2pkg:", err)
+		os.Exit(1)
+	}
+}

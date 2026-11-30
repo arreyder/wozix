@@ -66,7 +66,7 @@ doctor: tools ## Check every prerequisite; JSON report in build/reports/doctor.j
 .PHONY: build tools asm cc65 llvm host sims
 build: asm cc65 llvm host sims firmware tools ## Build all programs (Apple II + simulator + host oracle)
 
-tools: $(TOOLS)/a2reloc $(TOOLS)/a2rom $(TOOLS)/a2disk $(TOOLS)/a2test $(TOOLS)/a2romdump $(TOOLS)/a2mon $(TOOLS)/a2screen $(TOOLS)/a2prof $(TOOLS)/a2pcap
+tools: $(TOOLS)/a2reloc $(TOOLS)/a2rom $(TOOLS)/a2disk $(TOOLS)/a2test $(TOOLS)/a2romdump $(TOOLS)/a2mon $(TOOLS)/a2screen $(TOOLS)/a2prof $(TOOLS)/a2pcap $(TOOLS)/a2netgw $(TOOLS)/a2pkg
 
 # a2pcap runs inside the container (emu-run -U): static, whatever its glibc
 $(TOOLS)/a2pcap: cmd/a2pcap/main.go
@@ -159,7 +159,7 @@ $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o: $(MAUX_SDK_SRC) sdk/maux/llvm-mos/crt0
 	$(LLVM)/llvm-ar rcs $(MAUX_SDK)/libmaux.a.tmp $(MAUX_SDK)/llvm/rw.o $(addprefix $(MAUX_SDK)/llvm/,$(addsuffix .o,$(MAUX_SDK_C)))
 	mv $(MAUX_SDK)/libmaux.a.tmp $(MAUX_SDK)/libmaux.a
 
-.PHONY: maux-sdk maux-apps shabench difftest compat
+.PHONY: maux-sdk maux-apps shabench difftest compat packages
 maux-sdk: $(MAUX_SDK)/maux.lib $(MAUX_SDK)/libmaux.a ## maux SDK runtime libraries (cc65 + LLVM-MOS)
 MAUX_LLVM := sdk/maux/bin/mos-maux-clang
 MAUX_CL65 := sdk/maux/bin/maux-cl65
@@ -339,6 +339,8 @@ coverage: disks $(TOOLS)/a2test ## Code coverage of one program (PROG=name), fro
 benchmark: disks host $(TOOLS)/a2test ## asm vs cc65 vs LLVM-MOS: cycles/insns/stack/size/correctness -> build/reports/benchmark.{json,md}
 	$(TOOLS)/a2test benchmark
 
+packages: ports $(DISKS)/maux-pool.po $(TOOLS)/a2pkg ## Package manifests + index for native programs (packages.json -> build/pkg)
+	$(TOOLS)/a2pkg build
 compat: ports $(TOOLS)/a2test ## Regenerate docs/compat-matrix.md from the maux image and the difftest reports
 	$(TOOLS)/a2test compat
 difftest: ports $(TOOLS)/a2test ## Native maux commands vs Linux, every tests/diff/*.json suite (docs/difftest.md)
