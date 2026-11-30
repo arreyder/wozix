@@ -33,7 +33,7 @@ type Debug struct {
 	name    string
 	out     string
 	image   string
-	speed   int
+	opts    DebugOptions
 	bps     map[uint16]*Breakpoint
 	watches map[string]Watch
 }
@@ -124,16 +124,25 @@ func (d *Debug) watchList() []Watch {
 	return out
 }
 
+// DebugOptions are optional session settings.
+type DebugOptions struct {
+	Speed    int    // run at N x real time while continuing (default 1)
+	Keys     string // typed by the harness once KeyDelay frames have run
+	KeyDelay int    // frames (default 120)
+	CapsOff  bool   // release Caps Lock first (maux, A2osX)
+}
+
 // Start boots image (repository path) halted at reset, replacing any session.
-func (d *Debug) Start(ctx context.Context, image string, speed int) (*StopInfo, error) {
+func (d *Debug) Start(ctx context.Context, image string, o DebugOptions) (*StopInfo, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.stopLocked()
 	d.bps, d.watches = map[uint16]*Breakpoint{}, map[string]Watch{}
-	return d.startLocked(ctx, image, speed)
+	return d.startLocked(ctx, image, o)
 }
 
-func (d *Debug) startLocked(ctx context.Context, image string, speed int) (*StopInfo, error) {
+func (d *Debug) startLocked(ctx context.Context, image string, do DebugOptions) (*StopInfo, error) {
+	speed := do.Speed
 	if !emu.ROMsInstalled(d.Root) {
 		return nil, emu.ErrNoROMs
 	}
@@ -149,11 +158,22 @@ func (d *Debug) startLocked(ctx context.Context, image string, speed int) (*Stop
 	if speed <= 0 {
 		speed = 1
 	}
-	d.image, d.speed = image, speed
+	d.image, d.opts = image, do
 	d.name = fmt.Sprintf("a2lab-debug-%d", port)
 	d.out = filepath.Join(d.Root, "build", "mcp", "debug", time.Now().UTC().Format("20060102T150405"))
+	env := []string{"A2_LIVE=1"}
+	if do.Keys != "" {
+		kd := do.KeyDelay
+		if kd <= 0 {
+			kd = 120
+		}
+		env = append(env, fmt.Sprintf("A2_KEY_DELAY=%d", kd))
+	}
+	if do.CapsOff {
+		env = append(env, "A2_CAPS=off")
+	}
 	o := emu.Options{Root: d.Root, Image: image, OutDir: d.out, Frames: 1 << 30, Seconds: 7 * 24 * 3600,
-		Network: "host", Name: d.name, Speed: speed, GDBPort: port, Env: []string{"A2_LIVE=1"}}
+		Network: "host", Name: d.name, Speed: speed, GDBPort: port, Env: env, Keys: do.Keys}
 	d.cmd = emu.Command(context.Background(), o, emu.BuildArgs(&o))
 	if err := d.cmd.Start(); err != nil {
 		return nil, err
@@ -477,7 +497,7 @@ func (d *Debug) Reset(ctx context.Context) error {
 	}
 	bps, ws := d.bps, d.watches
 	d.stopLocked()
-	if _, err := d.startLocked(ctx, d.image, d.speed); err != nil {
+	if _, err := d.startLocked(ctx, d.image, d.opts); err != nil {
 		return err
 	}
 	for a := range bps {

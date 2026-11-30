@@ -18,7 +18,7 @@ func TestDebugE2E(t *testing.T) {
 	d := &Debug{Root: root}
 	defer d.Stop()
 	ctx := context.Background()
-	si, err := d.Start(ctx, filepath.Join(root, "build", "disks", "proftest.po"), 0)
+	si, err := d.Start(ctx, filepath.Join(root, "build", "disks", "proftest.po"), DebugOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}

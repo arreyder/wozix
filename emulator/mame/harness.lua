@@ -4,7 +4,7 @@
 -- stay generic:
 --   A2_OUT          output directory (required)
 --   A2_FRAMES       frames to run before the first capture (default 300)
---   A2_KEYS         text to type after A2_KEY_DELAY frames ("\n" = Return)
+--   A2_KEYS         text to type after A2_KEY_DELAY frames ("\n" = Return); "{w:N}" = wait N frames after the previous chunk finished typing
 --   A2_KEY_DELAY    frame at which to start typing (default 120)
 --   A2_POST_FRAMES  frames to run after typing finishes (default 300)
 --   A2_MAILBOX      hex address of the test mailbox (default 0300)
@@ -51,6 +51,18 @@ local out = os.getenv("A2_OUT") or error("A2_OUT not set")
 local frames = tonumber(os.getenv("A2_FRAMES") or "300")
 local keys = os.getenv("A2_KEYS")
 if keys == "" then keys = nil end
+-- "{w:N}" inside A2_KEYS: type the next chunk N frames after the previous
+-- chunk has finished typing (lets a program finish before more input).
+local chunks = {}
+if keys then
+  local wait, pos = 0, 1
+  for pre, n, nxt in keys:gmatch("()%{w:(%d+)%}()") do
+    chunks[#chunks + 1] = { text = keys:sub(pos, pre - 1), wait = wait }
+    wait, pos = tonumber(n), nxt
+  end
+  chunks[#chunks + 1] = { text = keys:sub(pos), wait = wait }
+end
+local chunk_i, idle_since = 0, nil
 local key_delay = tonumber(os.getenv("A2_KEY_DELAY") or "120")
 local post = tonumber(os.getenv("A2_POST_FRAMES") or "300")
 local mailbox = tonumber(os.getenv("A2_MAILBOX") or "0300", 16)
@@ -276,9 +288,18 @@ A2_FRAME_SUB = emu.add_machine_frame_notifier(function()
     if frame == 3 then caps_field:set_value(1) end
     if frame == 6 then caps_field:clear_value() end
   end
-  if keys and frame == key_delay then
-    machine.natkeyboard:post(keys)
-    typed_at = frame
+  if keys and frame >= key_delay and chunk_i < #chunks then
+    if machine.natkeyboard.is_posting then
+      idle_since = nil
+    else
+      idle_since = idle_since or frame
+      local c = chunks[chunk_i + 1]
+      if chunk_i == 0 or frame - idle_since >= c.wait then
+        chunk_i = chunk_i + 1
+        if c.text ~= "" then machine.natkeyboard:post(c.text) end
+        typed_at, idle_since = frame, nil
+      end
+    end
   end
   if live then
     if frame % 15 == 0 then
@@ -303,8 +324,9 @@ A2_FRAME_SUB = emu.add_machine_frame_notifier(function()
   end
   local target = frames
   if keys then
-    target = math.max(frames, key_delay + post)
-    if machine.natkeyboard.is_posting then return end
+    if chunk_i < #chunks or machine.natkeyboard.is_posting then return end
+    idle_since = idle_since or frame
+    target = math.max(frames, key_delay + post, idle_since + post)
   end
   if frame >= target then
     done = true

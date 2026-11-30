@@ -122,6 +122,31 @@ $(BIN)/host/bench: $(BENCH_DEPS)
 	@mkdir -p $(@D)
 	$(CC) -O2 -Wall -Wextra -Wno-int-to-pointer-cast $(BENCH_INC) -o $@ $(BENCH_SRC) apps/bench/platform/platform_host.c
 
+# maux cross SDK (cc65): stock none.lib + maux crt0/argv/syscalls (sdk/maux)
+MAUX_SDK := $(BUILD)/sdk/maux
+MAUX_SDK_SRC := $(wildcard sdk/maux/cc65/*.s) sdk/maux/cc65/maux.cfg
+$(MAUX_SDK)/maux.lib: $(MAUX_SDK_SRC)
+	@mkdir -p $(MAUX_SDK)/obj
+	cp $(TC)/cc65/share/cc65/lib/none.lib $@.tmp
+	for s in crt0 mainargs maux; do \
+	  $(TC)/cc65/bin/ca65 --cpu 65SC02 -I $(TC)/cc65/share/cc65/asminc -o $(MAUX_SDK)/obj/$$s.o sdk/maux/cc65/$$s.s || exit 1; done
+	cd $(MAUX_SDK)/obj && $(TC)/cc65/bin/ar65 r $@.tmp crt0.o mainargs.o maux.o
+	mv $@.tmp $@
+
+.PHONY: maux-sdk maux-apps
+maux-sdk: $(MAUX_SDK)/maux.lib ## cc65 runtime library for maux programs
+maux-apps: $(BIN)/maux/chello.bin $(DISKS)/maux-sdk.po
+# maux 1.0 release image + cc65-built programs in /BIN (needs make third-party)
+$(DISKS)/maux-sdk.po: third_party/cache/maux-1.0.po $(BIN)/maux/chello.bin $(TOOLS)/a2disk
+	@mkdir -p $(@D)
+	cp $< $@.tmp
+	$(TC)/bin/acx import -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n CHELLO $(BIN)/maux/chello.bin >/dev/null
+	$(TOOLS)/a2disk normalize $@.tmp
+	mv $@.tmp $@
+$(BIN)/maux/%.bin: apps/maux/%.c $(MAUX_SDK)/maux.lib
+	@mkdir -p $(@D)
+	$(CL65) -t none --cpu 65SC02 -C sdk/maux/cc65/maux.cfg $(CC65_OPT) -g -o $@ -m $(@:.bin=.map) -Wl --dbgfile,$(@:.bin=.dbg) $< $(MAUX_SDK)/maux.lib
+
 ##@ Firmware
 .PHONY: firmware
 firmware: $(BIN)/firmware/romdump.sys $(BIN)/firmware/romdump-0800.bin $(BIN)/firmware/a2mon.sys $(BIN)/firmware/a2monr.bin ## ROM dumper (ProDOS SYS + monitor-typable $0800 build)
