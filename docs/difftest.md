@@ -1,0 +1,96 @@
+# Differential testing: native maux commands vs Linux
+
+`a2test difftest -spec tests/diff/SUITE.json` (or `make difftest` for every
+suite) runs each case's command line on maux 1.0 in MAME and on the Linux
+host, then compares what both did. Results: a table on stdout and
+`build/reports/difftest-SUITE.json` (machine-readable, one object per case
+with both sides' stdout, stderr, status and files, the verdict and every
+mismatch). Exit status 1 if any case FAILs or ERRORs.
+
+## How a run works
+
+1. The suite's image (e.g. `build/disks/maux-ports.po`) is copied to
+   `build/difftest/SUITE/in.po`. Each case gets a directory `/tmp/dt/cN`
+   (ProDOS `TMP/DT/CN`) holding its fixture files, imported byte-exact
+   with `acx --raw`; stdin, if any, is the file `ZZIN`.
+2. One maux shell script runs every case:
+   `cd /tmp/dt/cN; ARGS < ZZIN > ZZOUT 2> ZZERR; echo $? > ZZRC`
+   (stdin is `/dev/null` when the case has none), then prints
+   `DIFFTEST-DONE`. A run without that marker is an error, not a result.
+3. After MAME exits, the scratch disk is read with `internal/prodos`
+   (`ReadFile`): ZZOUT/ZZERR/ZZRC and every other file left in the case's
+   directory.
+4. The same fixtures go into a fresh host directory and the reference
+   command runs there with `LC_ALL=C`: `ref_args`, else the same argv with
+   `reference_prefix` prepended to the command name. **The reference is
+   GNU coreutils**: on this host (Ubuntu 26.04) the plain names are uutils
+   0.10 (Rust) and GNU coreutils 9.7 is installed as `gnu*`, so suites set
+   `"reference_prefix": "gnu"`. The versions used are in the report.
+
+## Spec
+
+```json
+{"suite": "checksums", "image": "build/disks/maux-ports.po",
+ "reference_versions": ["sha256sum"],          // first --version line, recorded
+ "reference_prefix": "gnu",                     // Linux side runs gnusha256sum ...
+ "frames": 0,                                   // 0: 900 + 240 per case
+ "cases": [
+  {"name": "sha256-hello", "args": ["sha256sum", "a.txt"],
+   "files": {"a.txt": {"text": "hello\n"}},
+   "stdin": {"random": 3000, "seed": 1},        // text | hex | random+seed | repeat+count
+   "stderr": "present",                         // exact | present (default) | ignore
+   "known": "why this differs"}]}               // optional, see verdicts
+```
+
+Fixture names must be legal ProDOS names (letter first, letters, digits
+and `.`, at most 15) and must not start with `ZZ`; the runner refuses
+anything else rather than renaming it. Arguments must be printable and
+single-quote-free (maux `sh` quoting); the runner refuses otherwise.
+Random fixtures use Go's `math/rand` with the given seed, so they are the
+same on every run and on both sides.
+
+## What is compared, and what may be normalised
+
+| field | rule |
+|---|---|
+| exit status | exact |
+| stdout | exact, after decoding maux text (below) |
+| stderr | `present` (default): both empty or both non-empty -- message wording legitimately differs between implementations, but one side failing silently is caught. `exact` when wording matters. |
+| files | every file left in the case directory, by name (case-insensitive: ProDOS) and exact bytes |
+
+**The only normalisation is maux's text convention.** maux programs write
+text to the terminal and to redirected fds 0-2 with bit 7 set and `$8D`
+line ends; the SDK does this for C programs too. Output whose bytes *all*
+have bit 7 set is decoded (clear bit 7, CR -> LF). Output with *no* high
+bytes is compared raw. Output that mixes both is reported as a mismatch,
+never repaired. This decoding cannot distinguish a program writing `\r`
+from one writing `\n` (both become `$8D`), which is a real limit of the
+maux text convention, documented in sdk/maux/POSIX.md.
+
+Not normalised, on purpose: filename case in output (the program prints
+what it was given), messages, exit codes, trailing whitespace.
+
+## Verdicts
+
+| verdict | meaning |
+|---|---|
+| PASS | identical under the rules above |
+| FAIL | a difference with no explanation recorded: a defect until shown otherwise |
+| KNOWN | the case carries `known` (a documented, understood difference) and still differs. Reported, never counted as a pass |
+| FIXED | the case carries `known` but now matches: delete the `known` |
+| ERROR | the case could not be run (bad fixture name, maux run incomplete) |
+
+## Suites
+
+| suite | image | cases | status |
+|---|---|---|---|
+| `tests/diff/checksums.json` | maux-ports | vs GNU coreutils 9.7; 19: sha256sum (NIST vectors, padding boundaries 55/56/64/119, seeded random 3000 B, two files, missing file, stdin, `-c` ok/bad), sha1sum, md5sum | 19 PASS (2026-11-30) |
+
+What difftest has found so far:
+- **SDK defect, fixed:** C programs crashed on maux's warm respawn (a second
+  run of the same program reuses its bank without reloading the image,
+  so initialized `.data` kept the previous run's values). Every second
+  case failed with status 133 (killed by BRK). Fixed in both crt0s
+  (sdk/maux/README.md, "Warm respawn").
+- **GNU compatibility, fixed by a port patch:** sbase names stdin
+  `<stdin>`, GNU `-` (ports/sbase/patches/0001).

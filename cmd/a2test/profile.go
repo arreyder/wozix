@@ -42,6 +42,9 @@ var profTargets = map[string]profTarget{
 	// gets; the trace includes the maux kernel and every other process
 	"maux-chello": {Base: "maux-sdk", Syms: "build/bin/maux/chello.dbg", SymCtx: "aux.b*",
 		Image: "build/bin/maux/chello.bin@0800", Keys: "chello One two\r", Post: 300, Frames: 1, Stop: "end"},
+	// sbase sha256sum (LLVM-MOS port) hashing a 4 KiB file
+	"maux-sha256sum": {Base: "maux-ports", Syms: "build/bin/ports/sha256sum.bin.elf", SymCtx: "aux.b*",
+		Image: "build/bin/ports/sha256sum.bin@0800", Stop: "end"},
 }
 
 // Programs without symbols (maux, a2osx, ...) still profile: functions are

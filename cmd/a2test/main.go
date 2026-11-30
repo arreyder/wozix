@@ -46,7 +46,7 @@ func p(parts ...string) string { return filepath.Join(append([]string{root}, par
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: a2test sim|emu|report|publish|tnfs-check|benchmark|bench-diff [flags]")
+		fmt.Fprintln(os.Stderr, "usage: a2test sim|emu|difftest|report|publish|tnfs-check|benchmark|bench-diff [flags]")
 		os.Exit(2)
 	}
 	cmd := os.Args[1]
@@ -65,10 +65,13 @@ func main() {
 	pmem := fs.String("mem", "io", "profile: io | zp | all (memory watched)")
 	pcov := fs.Bool("coverage", false, "profile: print code coverage")
 	th := fs.String("thresholds", p("benchmarks", "thresholds.json"), "bench-diff: thresholds")
+	spec := fs.String("spec", "", "difftest: suite spec (tests/diff/*.json)")
 	fs.Parse(os.Args[2:])
 
 	var code int
 	switch cmd {
+	case "difftest":
+		code = runDifftest(*spec, *report)
 	case "sim":
 		code = runSim(*report)
 	case "emu":
@@ -289,6 +292,23 @@ var emuCases = []emuCase{
 				bad = append(bad, "a check failed (see screen)")
 			}
 			return bad
+		}},
+	// Ports (ports/): sbase sha256sum on a 4 KiB fixture, checked against
+	// the host's own hash of the same file. Also the profile base for
+	// `make profile PROG=maux-sha256sum`.
+	{Name: "maux-ports", Frames: 2400, Disk: "build/disks/maux-ports.po",
+		Env:  []string{"A2_CAPS=off", "A2_KEY_DELAY=1200", "A2_POST_FRAMES=1500"},
+		Keys: "sha256sum /tmp/rand4k\r",
+		Post: func(r *emu.Result) []string {
+			b, err := os.ReadFile(p("benchmarks", "fixtures", "rand4k.bin"))
+			if err != nil {
+				return []string{err.Error()}
+			}
+			want := fmt.Sprintf("%x  /tmp/rand4k", sha256.Sum256(b))
+			if !strings.Contains(r.ScreenText(), want) {
+				return []string{"screen lacks " + want}
+			}
+			return nil
 		}},
 	// Process capacity: 30 background sleeps + `ps | wc -l`. Stock v1.0
 	// runs out of banks (fixed 14-bank list); the locally patched kernel

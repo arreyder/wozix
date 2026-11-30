@@ -106,3 +106,49 @@ func TestDateRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+func TestReadFileAndCase(t *testing.T) {
+	d := make([]byte, 16*BlockSize)
+	vd := d[2*BlockSize:]
+	hdr := vd[4:]
+	hdr[0] = StorageVolHdr<<4 | 1
+	copy(hdr[1:], "V")
+	hdr[0x1F], hdr[0x20] = 0x27, 0x0D
+	binary.LittleEndian.PutUint16(hdr[0x25:], 16)
+	// seedling "a.TXT" (case bits: lower 'a'), 5 bytes in block 7
+	f := vd[4+0x27:]
+	f[0] = StorageSeedling<<4 | 5
+	copy(f[1:], "A.TXT")
+	binary.LittleEndian.PutUint16(f[0x1C:], 0x8000|0x4000)
+	binary.LittleEndian.PutUint16(f[0x11:], 7)
+	f[0x15] = 5
+	copy(d[7*BlockSize:], "hello")
+	// sapling "BIG": 1200 bytes, index block 8 -> blocks 9, (hole), 10
+	g := vd[4+2*0x27:]
+	g[0] = StorageSapling<<4 | 3
+	copy(g[1:], "BIG")
+	binary.LittleEndian.PutUint16(g[0x11:], 8)
+	binary.LittleEndian.PutUint16(g[0x15:], 1200)
+	d[8*BlockSize+0], d[8*BlockSize+256] = 9, 0
+	d[8*BlockSize+2], d[8*BlockSize+256+2] = 10, 0
+	for i := 0; i < BlockSize; i++ {
+		d[9*BlockSize+i] = 'x'
+		d[10*BlockSize+i] = 'z'
+	}
+	im := &Image{Data: d}
+	es, err := im.Walk()
+	if err != nil || len(es) != 2 {
+		t.Fatalf("walk %v %v", es, err)
+	}
+	if es[0].CaseName != "a.TXT" {
+		t.Errorf("case name %q", es[0].CaseName)
+	}
+	b, err := im.ReadFile(es[0])
+	if err != nil || string(b) != "hello" {
+		t.Errorf("seedling %q %v", b, err)
+	}
+	b, err = im.ReadFile(es[1])
+	if err != nil || len(b) != 1200 || b[0] != 'x' || b[600] != 0 || b[1100] != 'z' {
+		t.Errorf("sapling len %d %v", len(b), err)
+	}
+}

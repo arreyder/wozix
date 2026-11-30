@@ -1,8 +1,9 @@
 // Package prodos reads and minimally edits ProDOS 8 block images (.po/.hdv,
 // blocks in ProDOS order). It deliberately supports only what apple2-lab
 // needs natively: directory walking (for inspection and tests) and
-// timestamp normalization (for reproducible images). File creation and
-// import are delegated to AppleCommander.
+// timestamp normalization (for reproducible images), and reading file
+// contents back out (ReadFile, for tests that inspect what a program
+// wrote). File creation and import are delegated to AppleCommander.
 //
 // Reference: ProDOS 8 Technical Reference Manual, chapter B.2 (directory
 // file format) and B.4.2.2 (date/time format).
@@ -35,6 +36,7 @@ const (
 type Entry struct {
 	Path        string    `json:"path"`
 	Name        string    `json:"name"`
+	CaseName    string    `json:"case_name"` // Name with GS/OS lower-case bits applied
 	StorageType int       `json:"storage_type"`
 	FileType    byte      `json:"file_type"`
 	AuxType     uint16    `json:"aux_type"`
@@ -141,6 +143,7 @@ func (im *Image) Walk() ([]Entry, error) {
 				AuxType:     binary.LittleEndian.Uint16(e[0x1F:]),
 				Modified:    DecodeDateTime(e[0x21:0x25]),
 			}
+			ent.CaseName = caseName(ent.Name, binary.LittleEndian.Uint16(e[0x1C:]))
 			ent.Path = prefix + ent.Name
 			out = append(out, ent)
 			if st == StorageSubdir {
@@ -162,6 +165,83 @@ func (im *Image) Walk() ([]Entry, error) {
 		return nil, err
 	}
 	return out, walk(2, "", 0)
+}
+
+// caseName applies the GS/OS case bits (version/min_version word, bit 15
+// set: bits 14..0 mark lower-case letters from the first character).
+func caseName(name string, flags uint16) string {
+	if flags&0x8000 == 0 {
+		return name
+	}
+	b := []byte(name)
+	for i := range b {
+		if flags&(0x4000>>i) != 0 && b[i] >= 'A' && b[i] <= 'Z' {
+			b[i] |= 0x20
+		}
+	}
+	return string(b)
+}
+
+// ReadFile returns the data fork of a seedling, sapling or tree file,
+// EOF bytes long; sparse (zero) index pointers read as zero blocks.
+func (im *Image) ReadFile(e Entry) ([]byte, error) {
+	out := make([]byte, 0, e.EOF)
+	var leaf func(blk uint16) error
+	leaf = func(blk uint16) error {
+		if blk == 0 {
+			out = append(out, make([]byte, BlockSize)...)
+			return nil
+		}
+		b, err := im.block(int(blk))
+		if err != nil {
+			return err
+		}
+		out = append(out, b...)
+		return nil
+	}
+	index := func(blk uint16, each func(uint16) error) error {
+		if blk == 0 {
+			for i := 0; i < 256; i++ {
+				if err := each(0); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		b, err := im.block(int(blk))
+		if err != nil {
+			return err
+		}
+		for i := 0; i < 256 && uint32(len(out)) < e.EOF; i++ {
+			if err := each(uint16(b[i]) | uint16(b[256+i])<<8); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	var err error
+	switch e.StorageType {
+	case StorageSeedling:
+		err = leaf(e.KeyBlock)
+	case StorageSapling:
+		err = index(e.KeyBlock, leaf)
+	case StorageTree:
+		err = index(e.KeyBlock, func(sub uint16) error {
+			if uint32(len(out)) >= e.EOF {
+				return nil
+			}
+			return index(sub, leaf)
+		})
+	default:
+		return nil, fmt.Errorf("%s: storage type %d is not a plain file", e.Path, e.StorageType)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if uint32(len(out)) < e.EOF {
+		return nil, fmt.Errorf("%s: %d bytes readable, EOF is %d", e.Path, len(out), e.EOF)
+	}
+	return out[:e.EOF], nil
 }
 
 // Normalize sets every creation/modification timestamp in the volume

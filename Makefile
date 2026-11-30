@@ -132,7 +132,7 @@ $(BIN)/host/bench: $(BENCH_DEPS)
 MAUX_SDK := $(BUILD)/sdk/maux
 MAUX_HDRS := $(shell find sdk/maux/include -name '*.h')
 MAUX_SDK_SRC := $(wildcard sdk/maux/cc65/*.s sdk/maux/common/*.c sdk/maux/common/*.h) sdk/maux/cc65/maux.cfg $(MAUX_HDRS)
-MAUX_SDK_C := fileio env proc dir stat fs posixproc ptime tty getopt str
+MAUX_SDK_C := fileio env proc dir stat fs posixproc ptime tty getopt str getline
 MAUX_CC65_INC := -I sdk/maux/include
 MAUX_LLVM_INC := -I sdk/maux/include/llvm -I sdk/maux/include
 $(MAUX_SDK)/maux.lib: $(MAUX_SDK_SRC)
@@ -158,7 +158,7 @@ $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o: $(MAUX_SDK_SRC) sdk/maux/llvm-mos/crt0
 	$(LLVM)/llvm-ar rcs $(MAUX_SDK)/libmaux.a.tmp $(MAUX_SDK)/llvm/rw.o $(addprefix $(MAUX_SDK)/llvm/,$(addsuffix .o,$(MAUX_SDK_C)))
 	mv $(MAUX_SDK)/libmaux.a.tmp $(MAUX_SDK)/libmaux.a
 
-.PHONY: maux-sdk maux-apps
+.PHONY: maux-sdk maux-apps shabench difftest
 maux-sdk: $(MAUX_SDK)/maux.lib $(MAUX_SDK)/libmaux.a ## maux SDK runtime libraries (cc65 + LLVM-MOS)
 MAUX_LLVM := sdk/maux/bin/mos-maux-clang
 MAUX_CL65 := sdk/maux/bin/maux-cl65
@@ -180,6 +180,43 @@ $(DISKS)/maux-sdk.po: third_party/cache/maux-1.0.po $(foreach a,$(MAUX_APPS),$(B
 $(BIN)/maux/%.bin: apps/maux/%.c $(MAUX_SDK)/maux.lib $(MAUX_CL65)
 	@mkdir -p $(@D)
 	$(MAUX_CL65) $(CC65_OPT) -g -o $@ -m $(@:.bin=.map) -Wl --dbgfile,$(@:.bin=.dbg) $<
+
+# Ports: upstream C utilities built unmodified as native maux commands
+# (ports/*/README.md has provenance). Sources: scripts/fetch-ports.sh.
+SBASE := third_party/src/sbase
+PORTS_SBASE := sha256sum sha1sum md5sum
+SBASE_LIBUTIL := crypt eprintf fshut md5 sha1 sha256 ealloc strlcpy strlcat reallocarray
+PORTS := $(BUILD)/ports
+SBASE_PATCHES := $(sort $(wildcard ports/sbase/patches/*.patch))
+SBASE_SRC := $(PORTS)/sbase/src
+$(PORTS)/sbase.pinned: scripts/fetch-ports.sh
+	@mkdir -p $(@D)
+	scripts/fetch-ports.sh
+	touch $@
+# pristine upstream + ports/sbase/patches, in a build copy
+$(SBASE_SRC)/.patched: $(PORTS)/sbase.pinned $(SBASE_PATCHES)
+	rm -rf $(SBASE_SRC) && mkdir -p $(SBASE_SRC)
+	cd $(SBASE) && git archive HEAD | tar -x -C $(SBASE_SRC)
+	for p in $(SBASE_PATCHES); do patch -s -p1 -d $(SBASE_SRC) < $$p || exit 1; done
+	touch $@
+$(PORTS)/sbase/libutil.a: $(SBASE_SRC)/.patched $(MAUX_SDK)/libmaux.a
+	@mkdir -p $(@D)/obj
+	for f in $(SBASE_LIBUTIL); do \
+	  $(MAUX_LLVM) -Os -ffunction-sections -fdata-sections -c -o $(@D)/obj/$$f.o $(SBASE_SRC)/libutil/$$f.c || exit 1; done
+	rm -f $@ && $(LLVM)/llvm-ar rcs $@ $(addprefix $(@D)/obj/,$(addsuffix .o,$(SBASE_LIBUTIL)))
+$(BIN)/ports/%.bin: $(SBASE_SRC)/.patched $(PORTS)/sbase/libutil.a $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o
+	@mkdir -p $(@D)
+	$(MAUX_LLVM) -Os -ffunction-sections -fdata-sections -Wl,-Map=$(@:.bin=.map) -o $@ $(SBASE_SRC)/$*.c $(PORTS)/sbase/libutil.a
+PORT_BINS := $(foreach a,$(PORTS_SBASE),$(BIN)/ports/$(a).bin)
+.PHONY: ports
+ports: $(DISKS)/maux-ports.po ## Native maux commands ported from upstream C (ports/), on a maux image
+$(DISKS)/maux-ports.po: $(DISKS)/maux-sdk.po $(PORT_BINS) benchmarks/fixtures/rand4k.bin $(TOOLS)/a2disk
+	cp $< $@.tmp
+	for a in $(PORTS_SBASE); do \
+	  $(TC)/bin/acx import -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n $$a $(BIN)/ports/$$a.bin >/dev/null || exit 1; done
+	$(TC)/bin/acx import -d $@.tmp --raw -t BIN --dir=TMP -n RAND4K benchmarks/fixtures/rand4k.bin >/dev/null
+	$(TOOLS)/a2disk normalize $@.tmp
+	mv $@.tmp $@
 
 ##@ Firmware
 .PHONY: firmware
@@ -225,7 +262,7 @@ $(DISKS)/dhrview.po: $(BIN)/asm/dhrview.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n
 .PHONY: disk disks
 TEST_DISKS := hello-asm hello-cc65 hello-llvm bench-cc65 bench-llvm text80 hgr dhgr romdump a2mon a2monr a2monr-reloc bankprobe proftest
 disk: disks ## Build bootable ProDOS test images (one autostart program each) + DEV image
-disks: $(foreach d,$(TEST_DISKS),$(DISKS)/$(d).po) $(DISKS)/dev.po $(DISKS)/a2osx.po
+disks: $(foreach d,$(TEST_DISKS),$(DISKS)/$(d).po) $(DISKS)/dev.po $(DISKS)/a2osx.po $(DISKS)/maux-ports.po
 MKDISK := scripts/mkdisk.sh
 $(DISKS)/hello-asm.po: $(BIN)/asm/hello.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n HELLO.ASM -s 140K sys:$<:HELLO.SYSTEM
 $(DISKS)/text80.po: $(BIN)/asm/text80.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n TEXT80 -s 140K sys:$<:TEXT80.SYSTEM
@@ -289,8 +326,13 @@ coverage: disks $(TOOLS)/a2test ## Code coverage of one program (PROG=name), fro
 benchmark: disks host $(TOOLS)/a2test ## asm vs cc65 vs LLVM-MOS: cycles/insns/stack/size/correctness -> build/reports/benchmark.{json,md}
 	$(TOOLS)/a2test benchmark
 
-benchmark-check: benchmark ## CI gate: compare with benchmarks/baseline.json under benchmarks/thresholds.json
+difftest: ports $(TOOLS)/a2test ## Native maux commands vs Linux, every tests/diff/*.json suite (docs/difftest.md)
+	@rc=0; for s in tests/diff/*.json; do $(TOOLS)/a2test difftest -spec $$s || rc=1; done; exit $$rc
+shabench: ## SHA-256 compression: cycles/block for each variant x compiler (apps/bench/sha)
+	scripts/shabench.sh
+benchmark-check: benchmark ## CI gate: compare with benchmarks/baseline.json under benchmarks/thresholds.json (+ shabench)
 	$(TOOLS)/a2test bench-diff
+	scripts/shabench.sh --check
 
 benchmark-baseline: benchmark ## Accept the current results as benchmarks/baseline.json
 	cp $(REPORTS)/benchmark.json benchmarks/baseline.json

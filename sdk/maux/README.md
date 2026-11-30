@@ -96,6 +96,19 @@ After the POSIX layer (2026-11-30): CHELLO 3,911 / 10,471 B; CPROC 12,061 /
 15,244 B (multi-directory `dir.c` mallocs its block); CPOSIX 26,070 /
 32,984 B.
 
+**Warm respawn (maux ABI, handled by the SDK since 2026-11-30).** maux keeps
+a dead process's bank tagged with its program and starts the next run of
+the same program in it *without reloading the image*
+(src/kernel/lazyfree.s). maux's own programs have no initialized writable
+data by convention; C programs do (`.data`: stdio state, `optind`, library
+statics), so before this fix a second run inherited the first run's
+values (found by difftest: every second run died of a BRK). Both crt0s now
+copy `.data` to a save area on a cold start and back on a warm one, before
+any C code. Also: maux zeroes the **256 bytes after the image** on every
+spawn (BC_ZPAGE, kernel bankcopy.s), so the save area sits past that (end
+of BSS, or image end + 256). Cost: RAM equal to the `.data` size, ~80 B of
+startup code, and a copy of `.data` per start (sha256sum: 92 bytes).
+
 **maux 1.0 bug found (worked around, not reported upstream):** a
 cooked-tty READ ignores `request_count`. It copies the whole committed
 line into the caller's buffer and reports its length, so a 1-byte read

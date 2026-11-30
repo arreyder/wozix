@@ -128,8 +128,23 @@ flags and `c_cc` are accepted and ignored.
 **getopt** is the SDK's on both toolchains (POSIX, no GNU permutation:
 options stop at the first operand).
 
+**Text convention on fds 0-2.** As for maux's own programs, fds 0-2 carry
+maux text: bit 7 set and `$8D` line ends. `write` maps `\n` to `$8D` and
+sets bit 7; `read` clears bit 7 and maps `$8D` to `\n`. So `\r` and `\n`
+written to stdout are indistinguishable afterwards, and binary data piped
+through stdin/stdout is not byte-exact (bit 7 is lost on input). Files and
+pipes opened as fds 3+ are raw. Programs that must hash or copy stdin
+exactly cannot do so yet (a per-fd binary mode is planned).
+
+**Warm respawn.** A program may be restarted in its old bank without being
+reloaded; the SDK restores `.data` itself (README, "Warm respawn"). Code
+that writes into its own text or read-only data would still see the
+previous run's changes; neither compiler emits that.
+
 ## Not provided
 
+`regcomp`/`regexec` (the `<regex.h>` interface is declared so sources
+compile; nothing implements it yet, so using it fails at link time),
 `mmap`, sockets, `select`/`poll`, `pthread`, users/groups (`getuid`...),
 links, `setjmp` across processes, locale, wide characters, `long long` on
 cc65 (cc65 has no 64-bit integer type; LLVM-MOS does), floating point on

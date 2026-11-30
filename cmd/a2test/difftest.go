@@ -1,0 +1,517 @@
+package main
+
+// a2test difftest: run the same command lines on maux (in MAME) and on the
+// Linux host, then compare stdout, stderr, exit status and the files each
+// left behind. docs/difftest.md describes the spec format and the rules
+// for what may and may not be normalised.
+
+import (
+	"bytes"
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/rand"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"apple2-lab/internal/emu"
+	"apple2-lab/internal/prodos"
+)
+
+type dtContent struct {
+	Text   *string `json:"text,omitempty"`
+	Hex    *string `json:"hex,omitempty"`
+	Random int     `json:"random,omitempty"` // bytes of seeded pseudo-random data
+	Seed   int64   `json:"seed,omitempty"`
+	Repeat *string `json:"repeat,omitempty"` // Text repeated Count times
+	Count  int     `json:"count,omitempty"`
+}
+
+func (c dtContent) bytes() ([]byte, error) {
+	switch {
+	case c.Text != nil:
+		return []byte(*c.Text), nil
+	case c.Hex != nil:
+		return hex.DecodeString(*c.Hex)
+	case c.Repeat != nil:
+		return bytes.Repeat([]byte(*c.Repeat), c.Count), nil
+	case c.Random > 0:
+		b := make([]byte, c.Random)
+		rand.New(rand.NewSource(c.Seed)).Read(b)
+		return b, nil
+	}
+	return []byte{}, nil
+}
+
+type dtCase struct {
+	Name    string               `json:"name"`
+	Args    []string             `json:"args"`
+	RefArgs []string             `json:"ref_args,omitempty"` // Linux command line, default Args
+	Stdin   *dtContent           `json:"stdin,omitempty"`
+	Files   map[string]dtContent `json:"files,omitempty"`
+	// Stderr: "exact", "present" (default: both empty or both non-empty),
+	// or "ignore". Messages differ in wording between implementations;
+	// the default still catches one side failing silently.
+	Stderr string `json:"stderr,omitempty"`
+	// Known: a documented, understood difference. A mismatch is reported
+	// as KNOWN (not hidden, not counted as a pass); a match as FIXED.
+	Known string `json:"known,omitempty"`
+}
+
+type dtSpec struct {
+	Suite  string   `json:"suite"`
+	Image  string   `json:"image"`
+	Frames int      `json:"frames"`
+	Ref    []string `json:"reference_versions"` // commands whose first --version line is recorded
+	// RefPrefix is prepended to argv[0] for the Linux side when a case has
+	// no ref_args: "gnu" selects GNU coreutils on hosts (Ubuntu 26.04+)
+	// whose plain names are uutils.
+	RefPrefix string `json:"reference_prefix,omitempty"`
+	Cases  []dtCase `json:"cases"`
+}
+
+type dtSide struct {
+	Stdout     string            `json:"stdout"`
+	StdoutEnc  string            `json:"stdout_encoding,omitempty"` // maux: maux-text | raw | empty | mixed
+	Stderr     string            `json:"stderr"`
+	Status     int               `json:"status"`
+	Files      map[string]string `json:"files"` // name (lower case) -> sha-ish summary
+	filesBytes map[string][]byte
+}
+
+type dtResult struct {
+	Name       string   `json:"name"`
+	Args       []string `json:"args"`
+	Verdict    string   `json:"verdict"` // PASS FAIL KNOWN FIXED ERROR
+	Mismatches []string `json:"mismatches,omitempty"`
+	Known      string   `json:"known,omitempty"`
+	Maux       *dtSide  `json:"maux,omitempty"`
+	Linux      *dtSide  `json:"linux,omitempty"`
+	Error      string   `json:"error,omitempty"`
+}
+
+type dtReport struct {
+	Suite     string            `json:"suite"`
+	Image     string            `json:"image"`
+	When      string            `json:"when"`
+	Reference map[string]string `json:"reference_versions"`
+	Counts    map[string]int    `json:"counts"`
+	Results   []dtResult        `json:"results"`
+}
+
+// ProDOS names: a letter, then letters, digits or '.', 15 at most. "ZZ"
+// names are the harness's own (ZZIN, ZZOUT, ZZERR, ZZRC).
+var prodosName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9.]{0,14}$`)
+
+// What maux's sh is given: plain printable words, single-quoted when
+// needed. Anything else is rejected rather than escaped imperfectly.
+var shSafe = regexp.MustCompile(`^[A-Za-z0-9_./=:,+%@-]+$`)
+
+func shWord(a string) (string, error) {
+	if shSafe.MatchString(a) {
+		return a, nil
+	}
+	if strings.ContainsAny(a, "'\n\r") || strings.IndexFunc(a, func(r rune) bool { return r < 0x20 || r > 0x7e }) >= 0 {
+		return "", fmt.Errorf("argument %q cannot be passed to maux sh", a)
+	}
+	return "'" + a + "'", nil
+}
+
+const dtDir = "TMP/DT" // maux /tmp/dt
+
+func runDifftest(specPath, reportPath string) int {
+	raw, err := os.ReadFile(specPath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	var spec dtSpec
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&spec); err != nil {
+		fmt.Fprintf(os.Stderr, "%s: %v\n", specPath, err)
+		return 2
+	}
+	if reportPath == "" {
+		reportPath = p("build", "reports", "difftest-"+spec.Suite+".json")
+	}
+	rep := dtReport{Suite: spec.Suite, Image: spec.Image, When: time.Now().UTC().Format(time.RFC3339),
+		Reference: map[string]string{}, Counts: map[string]int{}}
+	for _, c := range spec.Ref {
+		out, _ := exec.Command(spec.RefPrefix+c, "--version").Output()
+		rep.Reference[spec.RefPrefix+c] = strings.SplitN(string(out), "\n", 2)[0]
+	}
+
+	work := p("build", "difftest", spec.Suite)
+	os.RemoveAll(work)
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	img := filepath.Join(work, "in.po")
+	if err := copyFile(p(spec.Image), img); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+
+	// Fixtures, script and Linux reference runs.
+	var script strings.Builder
+	results := make([]dtResult, len(spec.Cases))
+	acx := func(args ...string) error {
+		out, err := exec.Command(p("toolchains", ".install", "bin", "acx"), args...).CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("acx %s: %v: %s", strings.Join(args, " "), err, out)
+		}
+		return nil
+	}
+	if err := acx("mkdir", "-d", img, dtDir); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	for i, c := range spec.Cases {
+		r := &results[i]
+		r.Name, r.Args, r.Known = c.Name, c.Args, c.Known
+		if err := dtPrepare(c, i, img, work, acx, &script); err != nil {
+			r.Verdict, r.Error = "ERROR", err.Error()
+			continue
+		}
+		if c.RefArgs == nil && spec.RefPrefix != "" {
+			c.RefArgs = append([]string{spec.RefPrefix + c.Args[0]}, c.Args[1:]...)
+		}
+		r.Linux, err = dtLinux(c, filepath.Join(work, "linux", fmt.Sprintf("c%d", i)))
+		if err != nil {
+			r.Verdict, r.Error = "ERROR", err.Error()
+		}
+	}
+	script.WriteString("cd /tmp\necho DIFFTEST-DONE\n")
+	sp := filepath.Join(work, "run.sh")
+	os.WriteFile(sp, []byte(script.String()), 0o644)
+	if err := acx("import", "-d", img, "--text", "-t", "TXT", "--dir="+dtDir, "-n", "RUN", sp); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+
+	frames := spec.Frames
+	if frames == 0 {
+		frames = 900 + 240*len(spec.Cases)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(frames/60+300)*time.Second)
+	defer cancel()
+	out := filepath.Join(work, "emu")
+	res, err := emu.Run(ctx, emu.Options{Root: root, Image: img, OutDir: out, Frames: frames,
+		Keys: "sh /tmp/dt/run\r", Env: []string{"A2_CAPS=off", "A2_KEY_DELAY=1200"}})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "emulator:", err)
+		return 2
+	}
+	if !strings.Contains(res.ScreenText(), "DIFFTEST-DONE") {
+		fmt.Fprintf(os.Stderr, "maux run did not finish in %d frames (screen in %s)\n", frames, out)
+		return 2
+	}
+	disk, err := os.ReadFile(filepath.Join(out, "disk.hdv"))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	pim := &prodos.Image{Data: disk}
+	ents, err := pim.Walk()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "reading maux results:", err)
+		return 2
+	}
+
+	for i, c := range spec.Cases {
+		r := &results[i]
+		if r.Verdict == "ERROR" {
+			rep.Counts["ERROR"]++
+			continue
+		}
+		r.Maux, err = dtMaux(pim, ents, i)
+		if err != nil {
+			r.Verdict, r.Error = "ERROR", err.Error()
+			rep.Counts["ERROR"]++
+			continue
+		}
+		r.Mismatches = dtCompare(c, r.Maux, r.Linux)
+		switch {
+		case len(r.Mismatches) == 0 && c.Known != "":
+			r.Verdict = "FIXED"
+		case len(r.Mismatches) == 0:
+			r.Verdict = "PASS"
+		case c.Known != "":
+			r.Verdict = "KNOWN"
+		default:
+			r.Verdict = "FAIL"
+		}
+		rep.Counts[r.Verdict]++
+	}
+	rep.Results = results
+
+	for _, r := range results {
+		fmt.Printf("%-6s %-24s %s\n", r.Verdict, r.Name, strings.Join(append(r.Mismatches, r.Error), "; "))
+	}
+	keys := make([]string, 0, len(rep.Counts))
+	for k := range rep.Counts {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var sum []string
+	for _, k := range keys {
+		sum = append(sum, fmt.Sprintf("%s %d", k, rep.Counts[k]))
+	}
+	fmt.Printf("%s: %s (report %s)\n", spec.Suite, strings.Join(sum, ", "), reportPath)
+	b, _ := json.MarshalIndent(rep, "", "  ")
+	os.MkdirAll(filepath.Dir(reportPath), 0o755)
+	os.WriteFile(reportPath, append(b, '\n'), 0o644)
+	if rep.Counts["FAIL"] > 0 || rep.Counts["ERROR"] > 0 {
+		return 1
+	}
+	return 0
+}
+
+func dtPrepare(c dtCase, i int, img, work string, acx func(...string) error, script *strings.Builder) error {
+	if len(c.Args) == 0 {
+		return errors.New("no args")
+	}
+	dir := fmt.Sprintf("%s/C%d", dtDir, i)
+	if err := acx("mkdir", "-d", img, dir); err != nil {
+		return err
+	}
+	local := filepath.Join(work, "fixtures", fmt.Sprintf("c%d", i))
+	os.MkdirAll(local, 0o755)
+	names := make([]string, 0, len(c.Files))
+	for n := range c.Files {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	put := func(name string, ct dtContent) error {
+		b, err := ct.bytes()
+		if err != nil {
+			return err
+		}
+		f := filepath.Join(local, name)
+		if err := os.WriteFile(f, b, 0o644); err != nil {
+			return err
+		}
+		return acx("import", "-d", img, "--raw", "-t", "TXT", "--dir="+dir, "-n", name, f)
+	}
+	for _, n := range names {
+		if !prodosName.MatchString(n) || strings.HasPrefix(strings.ToUpper(n), "ZZ") {
+			return fmt.Errorf("fixture name %q is not a legal ProDOS name (or uses the harness's ZZ prefix)", n)
+		}
+		if err := put(n, c.Files[n]); err != nil {
+			return err
+		}
+	}
+	stdin := "/dev/null"
+	if c.Stdin != nil {
+		if err := put("ZZIN", *c.Stdin); err != nil {
+			return err
+		}
+		stdin = "ZZIN"
+	}
+	words := make([]string, len(c.Args))
+	for k, a := range c.Args {
+		w, err := shWord(a)
+		if err != nil {
+			return err
+		}
+		words[k] = w
+	}
+	fmt.Fprintf(script, "cd /tmp/dt/c%d\n%s < %s > ZZOUT 2> ZZERR\necho $? > ZZRC\n", i, strings.Join(words, " "), stdin)
+	return nil
+}
+
+func dtLinux(c dtCase, dir string) (*dtSide, error) {
+	os.RemoveAll(dir)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	for n, ct := range c.Files {
+		b, err := ct.bytes()
+		if err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(filepath.Join(dir, n), b, 0o644); err != nil {
+			return nil, err
+		}
+	}
+	args := c.RefArgs
+	if args == nil {
+		args = c.Args
+	}
+	cmd := exec.Command(args[0], args[1:]...)
+	cmd.Dir = dir
+	cmd.Env = []string{"LC_ALL=C", "PATH=/usr/bin:/bin"}
+	var so, se bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &so, &se
+	if c.Stdin != nil {
+		b, _ := c.Stdin.bytes()
+		cmd.Stdin = bytes.NewReader(b)
+	}
+	s := &dtSide{}
+	if err := cmd.Run(); err != nil {
+		var ee *exec.ExitError
+		if !errors.As(err, &ee) {
+			return nil, fmt.Errorf("reference %s: %v", args[0], err)
+		}
+		s.Status = ee.ExitCode()
+	}
+	s.Stdout, s.Stderr = so.String(), se.String()
+	s.filesBytes = map[string][]byte{}
+	ds, _ := os.ReadDir(dir)
+	for _, d := range ds {
+		if d.Type().IsRegular() {
+			b, _ := os.ReadFile(filepath.Join(dir, d.Name()))
+			s.filesBytes[strings.ToLower(d.Name())] = b
+		}
+	}
+	s.Files = summarize(s.filesBytes)
+	return s, nil
+}
+
+// mauxText decodes what a maux program wrote through the SDK's text
+// convention (bit 7 set, $8D line ends). Bytes without bit 7 mean the
+// output was not text; a mixture is reported, never repaired.
+func mauxText(b []byte) (string, string) {
+	if len(b) == 0 {
+		return "", "empty"
+	}
+	hi := 0
+	for _, c := range b {
+		if c >= 0x80 {
+			hi++
+		}
+	}
+	switch hi {
+	case len(b):
+		o := make([]byte, len(b))
+		for i, c := range b {
+			c &= 0x7F
+			if c == '\r' {
+				c = '\n'
+			}
+			o[i] = c
+		}
+		return string(o), "maux-text"
+	case 0:
+		return string(b), "raw"
+	}
+	return string(b), "mixed"
+}
+
+func dtMaux(im *prodos.Image, ents []prodos.Entry, i int) (*dtSide, error) {
+	prefix := fmt.Sprintf("%s/C%d/", dtDir, i)
+	s := &dtSide{filesBytes: map[string][]byte{}}
+	var sawRC bool
+	for _, e := range ents {
+		if !strings.HasPrefix(e.Path, prefix) || strings.Contains(e.Path[len(prefix):], "/") {
+			continue
+		}
+		b, err := im.ReadFile(e)
+		if err != nil {
+			return nil, err
+		}
+		switch e.Name {
+		case "ZZIN":
+		case "ZZOUT":
+			s.Stdout, s.StdoutEnc = mauxText(b)
+		case "ZZERR":
+			s.Stderr, _ = mauxText(b)
+		case "ZZRC":
+			t, _ := mauxText(b)
+			n, err := strconv.Atoi(strings.TrimSpace(t))
+			if err != nil {
+				return nil, fmt.Errorf("exit status file %q", t)
+			}
+			s.Status, sawRC = n, true
+		default:
+			s.filesBytes[strings.ToLower(e.CaseName)] = b
+		}
+	}
+	if !sawRC {
+		return nil, errors.New("no exit status: the command did not run")
+	}
+	s.Files = summarize(s.filesBytes)
+	return s, nil
+}
+
+func summarize(m map[string][]byte) map[string]string {
+	o := map[string]string{}
+	for n, b := range m {
+		if len(b) <= 64 {
+			o[n] = fmt.Sprintf("%d bytes %q", len(b), b)
+		} else {
+			o[n] = fmt.Sprintf("%d bytes", len(b))
+		}
+	}
+	return o
+}
+
+func dtCompare(c dtCase, m, l *dtSide) []string {
+	var bad []string
+	if m.StdoutEnc == "mixed" {
+		bad = append(bad, "maux stdout mixes maux text and raw bytes")
+	}
+	if m.Stdout != l.Stdout {
+		bad = append(bad, fmt.Sprintf("stdout: maux %q, linux %q", clip(m.Stdout), clip(l.Stdout)))
+	}
+	if m.Status != l.Status {
+		bad = append(bad, fmt.Sprintf("status: maux %d, linux %d", m.Status, l.Status))
+	}
+	switch c.Stderr {
+	case "exact":
+		if m.Stderr != l.Stderr {
+			bad = append(bad, fmt.Sprintf("stderr: maux %q, linux %q", clip(m.Stderr), clip(l.Stderr)))
+		}
+	case "ignore":
+	default:
+		if (m.Stderr == "") != (l.Stderr == "") {
+			bad = append(bad, fmt.Sprintf("stderr presence: maux %q, linux %q", clip(m.Stderr), clip(l.Stderr)))
+		}
+	}
+	names := map[string]bool{}
+	for n := range m.filesBytes {
+		names[n] = true
+	}
+	for n := range l.filesBytes {
+		names[n] = true
+	}
+	for n := range names {
+		mb, mok := m.filesBytes[n]
+		lb, lok := l.filesBytes[n]
+		switch {
+		case !mok:
+			bad = append(bad, "file "+n+": missing on maux")
+		case !lok:
+			bad = append(bad, "file "+n+": only on maux")
+		case !bytes.Equal(mb, lb):
+			bad = append(bad, fmt.Sprintf("file %s: contents differ (maux %d bytes, linux %d)", n, len(mb), len(lb)))
+		}
+	}
+	sort.Strings(bad)
+	return bad
+}
+
+func clip(s string) string {
+	if len(s) > 160 {
+		return s[:160] + "..."
+	}
+	return s
+}
+
+func copyFile(src, dst string) error {
+	b, err := os.ReadFile(src)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(dst, b, 0o644)
+}

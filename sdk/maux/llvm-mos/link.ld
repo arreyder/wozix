@@ -14,10 +14,30 @@ MEMORY {
 REGION_ALIAS("c_readonly", ram)
 REGION_ALIAS("c_writeable", ram)
 
+/* c.ld, split to add a save area for .data. maux restarts a program in its
+ * old bank without reloading the image (warm respawn, maux
+ * src/kernel/lazyfree.s), so crt0 saves .data on a cold start and restores
+ * it on a warm one. The save area must survive between runs: maux zeroes
+ * the 256 bytes after the image on every spawn (BC_ZPAGE, kernel
+ * bankcopy.s), so it starts at least that far past the image end, and
+ * before .noinit, whose end is where the heap starts. */
 SECTIONS {
     .maux_entry : { KEEP(*(.maux_entry)) } >ram
-    INCLUDE c.ld
+    INCLUDE zp.ld
+    INCLUDE text.ld
+    INCLUDE rodata.ld
+    INCLUDE data.ld
+    INCLUDE bss.ld
+    .maux_datasave (NOLOAD) : {
+        . = MAX(ABSOLUTE(.), ADDR(.data) + SIZEOF(.data) + 256);
+        __maux_datasave = ABSOLUTE(.);
+        . += SIZEOF(.data);
+    } >ram
+    INCLUDE noinit.ld
 }
+__maux_data = ADDR(.data);
+__maux_image_end = ADDR(.data) + SIZEOF(.data);
+ASSERT(__maux_datasave >= __maux_image_end + 256, "maux .data save area inside the spawn-zeroed page")
 ASSERT(ADDR(.maux_entry) == 0x0800, "maux entry must be $0800")
 
 __stack = 0xbf00;
