@@ -182,3 +182,15 @@ file-descriptor semantics until the kernel can track network reference
 counts across duplication and fork. Keep A2MON and native serial shells
 in exclusive SSC modes, and design SSH behind host-owned credentials
 only after the TCP lifecycle is established.
+
+## ADR-0020 Account hosted timer ticks at syscall boundaries (2026-11-30)
+
+Hosted IRQs continue to service timers and the serial receiver while
+ProDOS is active. Charge hosted ticks to the running quantum and defer
+dispatch until the complete syscall returns. Use the existing FIFO and
+trap-frame switching machinery at that boundary. The scheduler retains
+the existing ProDOS reentrancy and bank-copy constraints. Maintain one
+serial reply credit for deployed applications while evaluating other
+credit windows through the native benchmark. The measured limits and
+the effects of the switched-return fix are recorded in the
+[performance investigation](../research/native-net-performance.md).

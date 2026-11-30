@@ -27,6 +27,32 @@ as the long-term configuration. ROMXe boot-slot behavior still needs
 verification.
 `machines/mame-target.json` describes what the emulator cases run.
 
+## Serial performance commissioning matrix
+
+Use `PR#5` to boot the patched maux play image from A2retroNET. Start with
+the SSC IRQ switch enabled, a single reply credit and the SDK and gateway's
+fixed 9600 baud, 8N1. Record board revision, 65C02 marking, SSC revision,
+VIA implementation, adapter, cable and storage firmware for every run.
+Reserve the SSC for the gateway. Use video capture or the local console
+for shell and diagnostics during the transfers.
+
+| Run | Record |
+| --- | --- |
+| Idle timer and serial loopback at 9600, one credit | Tick count over host elapsed time, binary payload checksum, byte goodput in each direction, overruns and drops |
+| Sustained duplex, slow peer, then eight clients | Checksum per stream, goodput and fairness, elapsed time, cumulative SSC counters and gateway queue high-water marks |
+| Sequential read/write and RAM/disk sorting on a scratch A2retroNET volume | Workload overlap, sleep-to-return and echo round-trip distributions, file checksums and timer progress |
+| Kill and restart the gateway, then reconnect USB serial | Pending operation's error, time to first successful subsequent transfer, final active connection count, whether USB reconnect changes the device identity |
+| Baud sweep after 9600 qualification | Use matched terminal/card settings and a diagnostic pair. Repeat idle, stress and mixed-I/O runs at each supported rate. The current native SDK and `a2netgw -serial` expose only 9600 baud |
+
+`anc -v` reports transferred bytes, maux ticks, request frames and
+cumulative SSC counters. `lntperf probe` produces 300 one-tick sleep
+samples, and `lntperf MODE PORT BYTES CLIENTS 1 ROUNDS [LOAD]` drives the
+local TCP fixture through an allowlisted gateway. Mode 0 uploads, 1
+downloads, 2 echoes a binary stream and 3 sends one-byte echo requests.
+Use a scratch volume for the workload files. Record host stopwatch times
+alongside guest ticks because the tick counter can miss masked events.
+Physical oscillator measurements and bus/IRQ capture are still open.
+
 ## Rev A vs Rev B motherboard
 
 The original 820-0064-A (Rev A) board cannot display double hi-res (widely

@@ -167,6 +167,12 @@ the PTY, window-change, EOF, signal and exit-status messages.
 
 ## Verification and remaining work
 
+- The SDK uses one reply credit by default, including under contention.
+  It bounds later reads once an SSC lock wait reaches four seconds, so
+  long paced replies leave more frequent scheduling opportunities for
+  other owners. Wider reply bursts are experimental. The benchmark's
+  four-credit run recorded overruns in MAME.
+  [Performance investigation](../research/native-net-performance.md)
 - Go tests cover framing, flow control, replay, destination policy, HTTP,
   TLS verification, generic TCP and gateway restart. [Gateway tests](../../internal/netgw/gateway_test.go)
 - MAME 0.285 cases exercise HTTP, HTTPS, two-way binary TCP, cancellation
