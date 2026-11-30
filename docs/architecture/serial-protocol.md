@@ -1,8 +1,55 @@
-# Resident management monitor over the SSC (design)
+# A2MON: management monitor over the SSC
 
-Status: **design**. The first CPU-side serial program (ROMDUMP) exists and is
-verified in emulation; this document defines the general monitor that will
-back the MCP `physical` target. Nothing here is implemented yet.
+Status: **v1 implemented and emulator-verified** (`firmware/a2mon/a2mon.s`,
+host `internal/a2mon`, CLI `cmd/a2mon`). The section "v1 as built" is
+normative; the rest of this page records the fuller design, parts of which
+(STATUS uptime, RAMWORKS, MLI pass-through, BOOT, fault reporting) are
+still future work. Nothing has run on a real 6551 yet.
+
+## v1 as built
+
+| item | v1 |
+|---|---|
+| frame | `$7E` + escaped `SEQ CMD LEN PAYLOAD[LEN] CRC16LE`; `$7E`->`$7D $5E`, `$7D`->`$7D $5D`; raw `$7E` always restarts |
+| CRC | CRC-16/CCITT-FALSE (poly $1021, init $FFFF) over SEQ..PAYLOAD |
+| length | 1 byte, payload <= 250 (PEEK <= 249 bytes per request; the client chunks) |
+| reply | same SEQ, `CMD|$80`, payload = status byte + data |
+| retries | same SEQ -> cached reply replayed, never re-executed (POKE/CALL idempotent) |
+| link | 9600 8N1, no flow control, 6551 driven directly (SSC firmware unused) |
+| commands | `$01` HELLO, `$02` PEEK addr len flags, `$03` POKE addr flags data, `$04` CALL addr A X Y P, `$05` STATUS, `$06` ECHO |
+| status | 0 ok, 1 bad length, 2 range touches $C000-$CFFF without flag bit 0, 3 write over the monitor (image or ZP $06-$1F), 4 unknown command |
+| HELLO | proto, machine id ($FBB3, $FBC0), slot, monitor start/end, max payload, flags (bit 0 = resident) |
+| CALL | P forced to I set, D clear; returns A X Y P S |
+
+Two builds:
+
+* **A2MON.SYSTEM** (foreground, $2000): owns the machine, polls the 6551.
+  `make disks` -> `build/disks/a2mon.po`.
+* **A2MONR** (resident): `BRUN A2MONR` from BASIC.SYSTEM. A loader at $4000
+  (clear of the BRUN file buffer below HIMEM) reserves 6 pages with
+  GETBUFR -- **$9400** on ProDOS 2.4.3, measured; any other answer is
+  refused because the code is position-dependent -- copies itself there,
+  registers a ProDOS interrupt handler (ALLOC_INTERRUPT) and enables the
+  6551 receive IRQ. The per-byte IRQ path touches no zero page; only a
+  complete frame swaps $06-$1F with the monitor's saved image. Caveats:
+  commands execute in interrupt context (CALL'd code runs with IRQs off
+  and the monitor's zero page swapped in); under ProDOS the language card
+  RAM is mapped during the IRQ, so $D000-$FFFF reads show ProDOS, not ROM
+  (HELLO's machine id is captured at install time for that reason).
+  **Requires the SSC's interrupt jumper/switch to be enabled.**
+
+Measured lesson: the first resident build swapped zero page on every byte
+(~1100 cycles) and overran the 6551 at 9600 baud (~1040 cycles per byte);
+an RX capture ring showed 6 of 10 bytes surviving. Keep the per-byte path
+short.
+
+Verification: `a2test emu` cases `a2mon` (8 steps) and `a2monr` (9 steps,
+including live PEEK of a running Applesoft program's counter and a host
+POKE that ends its loop), both through MAME's SSC + null modem on a TCP
+socket. Host client unit tests run against a Go fake with identical
+semantics, including dropped replies (no double execution) and a closed
+link (every call fails fast).
+
 
 ## Why not just IN#2/PR#2
 

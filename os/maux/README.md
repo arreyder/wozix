@@ -97,6 +97,7 @@ public tag `v1.0` (`599db10`) nevertheless reproduces the release bytes.
 make third-party            # release image (pinned)
 os/maux/build.sh            # tools + clone + build + compare to release
 os/maux/build.sh check      # maux check-all-host (expect the 4 failures above)
+os/maux/build.sh patched    # git am third_party/patches/maux in a worktree -> build/disks/maux-patched.po
 build/tools/a2test emu      # includes the `maux` boot case
 ```
 
