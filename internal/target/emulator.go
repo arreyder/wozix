@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"time"
 
 	"apple2-lab/internal/emu"
 )
@@ -25,7 +24,14 @@ type Emulator struct {
 	mu   sync.Mutex
 	last *ExecResult
 	mem  map[uint16][]byte
-	seq  int
+}
+
+func emulatorSessionDir(root, mode string) (string, error) {
+	base := filepath.Join(root, "build", "mcp", mode)
+	if err := os.MkdirAll(base, 0o755); err != nil {
+		return "", err
+	}
+	return os.MkdirTemp(base, "run-")
 }
 
 func (e *Emulator) Name() string { return "emulator" }
@@ -98,10 +104,10 @@ func (e *Emulator) Execute(ctx context.Context, req ExecRequest) (*ExecResult, e
 		}
 		dumps = append(dumps, fmt.Sprintf("%04x:%x", r.Addr, r.Len))
 	}
-	e.mu.Lock()
-	e.seq++
-	out := filepath.Join(e.Root, "build", "mcp", "emulator", fmt.Sprintf("%s-%03d", time.Now().UTC().Format("20060102T150405"), e.seq))
-	e.mu.Unlock()
+	out, err := emulatorSessionDir(e.Root, "emulator")
+	if err != nil {
+		return nil, err
+	}
 
 	var env []string
 	if req.CapsOff {

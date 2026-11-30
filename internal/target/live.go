@@ -75,6 +75,7 @@ func (l *Live) Status(context.Context) Status {
 		s.Facts["machine"] = l.hello.Machine()
 		s.Facts["monitor"] = fmt.Sprintf("$%04X-$%04X", l.hello.Load, l.hello.End)
 		s.Facts["out_dir"] = l.out
+		s.Facts["container"] = l.name
 	}
 	return s
 }
@@ -107,22 +108,32 @@ func (l *Live) ensure(ctx context.Context) error {
 	if _, err := os.Stat(img); err != nil {
 		return fmt.Errorf("live image missing (%v): run make disks", err)
 	}
-	// Test-only zero placeholder for the not-yet-dumped SSC ROM.
-	os.MkdirAll(filepath.Join(l.Root, "build", "romtest", "a2ssc"), 0o755)
-	ph := filepath.Join(l.Root, "build", "romtest", "a2ssc", "341-0065-a.bin")
-	if _, err := os.Stat(ph); err != nil {
-		os.WriteFile(ph, make([]byte, 2048), 0o644)
-	}
-
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return err
 	}
 	defer ln.Close()
 	port := ln.Addr().(*net.TCPAddr).Port
-	l.name = fmt.Sprintf("a2lab-live-%d", port)
-	l.out = filepath.Join(l.Root, "build", "mcp", "live", time.Now().UTC().Format("20060102T150405"))
-	o := emu.Options{Root: l.Root, Image: img, OutDir: l.out, Profile: "live", RomPath: "roms/mame;build/romtest",
+	session, err := emulatorSessionDir(l.Root, "live")
+	if err != nil {
+		return err
+	}
+	// The script recreates the capture directory, so put the synthetic
+	// SSC fixture beside it inside the same session directory.
+	romDir := filepath.Join(session, "romtest")
+	if err := os.MkdirAll(filepath.Join(romDir, "a2ssc"), 0o755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(romDir, "a2ssc", "341-0065-a.bin"), make([]byte, 2048), 0o644); err != nil {
+		return err
+	}
+	romPath, err := filepath.Rel(l.Root, romDir)
+	if err != nil {
+		return err
+	}
+	l.name = "a2lab-live-" + filepath.Base(session)
+	l.out = filepath.Join(session, "capture")
+	o := emu.Options{Root: l.Root, Image: img, OutDir: l.out, Profile: "live", RomPath: "roms/mame;" + romPath,
 		Frames: 1 << 30, Seconds: 7 * 24 * 3600, Network: "host", Port: port, Name: l.name, Speed: l.speed(),
 		Env: []string{"A2_LIVE=1"}}
 	l.cmd = emu.Command(context.Background(), o, emu.BuildArgs(&o))

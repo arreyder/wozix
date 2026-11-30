@@ -158,9 +158,13 @@ func (d *Debug) startLocked(ctx context.Context, image string, do DebugOptions) 
 	if speed <= 0 {
 		speed = 1
 	}
+	out, err := emulatorSessionDir(d.Root, "debug")
+	if err != nil {
+		return nil, err
+	}
 	d.image, d.opts = image, do
-	d.name = fmt.Sprintf("a2lab-debug-%d", port)
-	d.out = filepath.Join(d.Root, "build", "mcp", "debug", time.Now().UTC().Format("20060102T150405"))
+	d.name = "a2lab-debug-" + filepath.Base(out)
+	d.out = out
 	env := []string{"A2_LIVE=1"}
 	if do.Keys != "" {
 		kd := do.KeyDelay
