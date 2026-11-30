@@ -96,6 +96,15 @@ After the POSIX layer (2026-11-30): CHELLO 3,911 / 10,471 B; CPROC 12,061 /
 15,244 B (multi-directory `dir.c` mallocs its block); CPOSIX 26,070 /
 32,984 B.
 
+**Bank-aware memory** (`#include "sdk/maux/include/bankmem.h"`, needs the
+locally patched kernel: `build/disks/maux-pool.po`): `bm_alloc(size)` lends
+whole pool banks (48,640 bytes each), `bm_read/bm_write/bm_copy` move bytes
+by 32-bit offset, `bm_free`, `bm_stat`. The pool is the banks past the
+kernel's process free list: none below 49 banks, 16 (760 KiB) on a 4 MiB
+RamWorks, 80 on MAME's 128-bank model. Measured in MAME: 32 KiB each way
+in 37-44 ticks of 60 Hz (~45-53 KB/s, ~20 cycles/byte with SDK and syscall
+overhead), 1 KiB per system call. Emu cases `maux-pool-{8,16,32,64,128}`.
+
 **Warm respawn (maux ABI, handled by the SDK since 2026-11-30).** maux keeps
 a dead process's bank tagged with its program and starts the next run of
 the same program in it *without reloading the image*

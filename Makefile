@@ -133,7 +133,7 @@ $(BIN)/host/bench: $(BENCH_DEPS)
 MAUX_SDK := $(BUILD)/sdk/maux
 MAUX_HDRS := $(shell find sdk/maux/include -name '*.h')
 MAUX_SDK_SRC := $(wildcard sdk/maux/cc65/*.s sdk/maux/common/*.c sdk/maux/common/*.h) sdk/maux/cc65/maux.cfg $(MAUX_HDRS)
-MAUX_SDK_C := fileio env proc dir stat fs posixproc ptime tty getopt str getline
+MAUX_SDK_C := fileio env proc dir stat fs posixproc ptime tty getopt str getline bankmem
 MAUX_CC65_INC := -I sdk/maux/include
 MAUX_LLVM_INC := -I sdk/maux/include/llvm -I sdk/maux/include
 $(MAUX_SDK)/maux.lib: $(MAUX_SDK_SRC)
@@ -168,6 +168,8 @@ $(BIN)/maux-llvm/%.bin: apps/maux/%.c $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o s
 	$(MAUX_LLVM) -Os -Wl,-Map=$(@:.bin=.map) -o $@ $<
 
 MAUX_APPS := chello cfile cproc cposix
+# programs needing the locally patched kernel (SYS_POOL): maux-pool.po
+MAUX_POOL_APPS := cbank
 maux-apps: $(foreach a,$(MAUX_APPS),$(BIN)/maux/$(a).bin $(BIN)/maux-llvm/$(a).bin) $(DISKS)/maux-sdk.po
 # maux 1.0 release image + cc65-built programs in /BIN (needs make third-party)
 $(DISKS)/maux-sdk.po: third_party/cache/maux-1.0.po $(foreach a,$(MAUX_APPS),$(BIN)/maux/$(a).bin $(BIN)/maux-llvm/$(a).bin) $(TOOLS)/a2disk
@@ -176,6 +178,14 @@ $(DISKS)/maux-sdk.po: third_party/cache/maux-1.0.po $(foreach a,$(MAUX_APPS),$(B
 	for a in $(MAUX_APPS); do A=$$(echo $$a | tr a-z A-Z); \
 	  $(TC)/bin/acx import -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n $$A $(BIN)/maux/$$a.bin >/dev/null || exit 1; \
 	  $(TC)/bin/acx import -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n L$$A $(BIN)/maux-llvm/$$a.bin >/dev/null || exit 1; done
+	$(TOOLS)/a2disk normalize $@.tmp
+	mv $@.tmp $@
+# locally patched maux (third_party/patches/maux, incl. SYS_POOL) + pool programs
+$(DISKS)/maux-pool.po: $(DISKS)/maux-patched.po $(foreach a,$(MAUX_POOL_APPS),$(BIN)/maux/$(a).bin $(BIN)/maux-llvm/$(a).bin) $(TOOLS)/a2disk
+	cp $< $@.tmp
+	for a in $(MAUX_POOL_APPS); do \
+	  $(TC)/bin/acx import -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n $$a $(BIN)/maux/$$a.bin >/dev/null || exit 1; \
+	  $(TC)/bin/acx import -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n l$$a $(BIN)/maux-llvm/$$a.bin >/dev/null || exit 1; done
 	$(TOOLS)/a2disk normalize $@.tmp
 	mv $@.tmp $@
 $(BIN)/maux/%.bin: apps/maux/%.c $(MAUX_SDK)/maux.lib $(MAUX_CL65)
@@ -263,7 +273,7 @@ $(DISKS)/dhrview.po: $(BIN)/asm/dhrview.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n
 .PHONY: disk disks
 TEST_DISKS := hello-asm hello-cc65 hello-llvm bench-cc65 bench-llvm text80 hgr dhgr romdump a2mon a2monr a2monr-reloc bankprobe ramtest proftest
 disk: disks ## Build bootable ProDOS test images (one autostart program each) + DEV image
-disks: $(foreach d,$(TEST_DISKS),$(DISKS)/$(d).po) $(DISKS)/dev.po $(DISKS)/a2osx.po $(DISKS)/maux-ports.po
+disks: $(foreach d,$(TEST_DISKS),$(DISKS)/$(d).po) $(DISKS)/dev.po $(DISKS)/a2osx.po $(DISKS)/maux-ports.po $(DISKS)/maux-pool.po
 MKDISK := scripts/mkdisk.sh
 $(DISKS)/hello-asm.po: $(BIN)/asm/hello.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n HELLO.ASM -s 140K sys:$<:HELLO.SYSTEM
 $(DISKS)/text80.po: $(BIN)/asm/text80.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n TEXT80 -s 140K sys:$<:TEXT80.SYSTEM

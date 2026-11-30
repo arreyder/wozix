@@ -338,6 +338,7 @@ var emuCases = []emuCase{
 			return []string{"ps | wc -l line not found on screen"}
 		}},
 	mauxBanksCase(8), mauxBanksCase(16), mauxBanksCase(32), mauxBanksCase(64), mauxBanksCase(128),
+	mauxPoolCase(8), mauxPoolCase(16), mauxPoolCase(32), mauxPoolCase(64), mauxPoolCase(128),
 	// A2osX 0.95 stable image (padded): boots to its shell as ROOT.
 	{Name: "a2osx", Frames: 2400, Post: func(r *emu.Result) []string {
 		var bad []string
@@ -490,6 +491,31 @@ func mauxBanksCase(n int) emuCase {
 			}
 			if strings.Contains(txt, "too many jobs") {
 				bad = append(bad, "sh's job table filled before the banks did")
+			}
+			return bad
+		}}
+}
+
+// mauxPoolCase: the data pool (local maux patch 0004, SYS_POOL) on n
+// banks (A2_RW_BANKS model; 128 = rw3 unmasked): CBANK and LCBANK expect
+// max(0, n-48) pool banks -- the probe gives processes up to 47 banks
+// (bank 0 is the annex) and lends the rest.
+func mauxPoolCase(n int) emuCase {
+	want := max(0, min(n-48, 80))
+	env := []string{"A2_CAPS=off", "A2_KEY_DELAY=1200", "A2_POST_FRAMES=3000"}
+	if n < 128 {
+		env = append(env, fmt.Sprintf("A2_RW_BANKS=%d", n))
+	}
+	return emuCase{Name: fmt.Sprintf("maux-pool-%d", n), Frames: 9000, Disk: "build/disks/maux-pool.po", Env: env,
+		Keys: fmt.Sprintf("cbank %d\r{w:2400}lcbank %d\r", want, want),
+		Post: func(r *emu.Result) []string {
+			txt := r.ScreenText()
+			var bad []string
+			if k := strings.Count(txt, "CBANK OK"); k != 2 {
+				bad = append(bad, fmt.Sprintf("CBANK OK %d times, want 2 (cc65, LLVM-MOS)", k))
+			}
+			if strings.Contains(txt, "FAIL") {
+				bad = append(bad, "a check failed (see screen)")
 			}
 			return bad
 		}}

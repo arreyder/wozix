@@ -1,0 +1,387 @@
+From 089fa763f17e16f7b0b673190f38823c86256b08 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Mon, 30 Nov 2026 11:42:15 -0600
+Subject: [PATCH] kernel: SYS_POOL, a data pool of the banks past the process
+ free list
+
+The boot probe already finds every distinct bank; past PBP_FLCAP (46)
+they were ignored. They now form a pool lent whole to processes:
+SYS_POOL (27) ops ALLOC, FREE, READ, WRITE, COPY (pool to pool) and STAT,
+range-checked to $0200-$BFFF on both sides and owner-checked against
+K_CURPID (a software convention: maux has no memory protection).
+PRC_FREE_BANK returns a dead pid's pool banks. apple2-lab local change,
+not upstream.
+---
+ inc/kdisp.equ          |   3 +-
+ inc/sc.proc.equ        |  19 ++++
+ src/kernel/kdisp.s     |   2 +
+ src/kernel/process.s   |  21 +++-
+ src/kernel/procfile4.s | 234 +++++++++++++++++++++++++++++++++++++++++
+ src/kernel/procspawn.s |   1 +
+ 6 files changed, 278 insertions(+), 2 deletions(-)
+
+diff --git a/inc/kdisp.equ b/inc/kdisp.equ
+index 324ead0..444864a 100644
+--- a/inc/kdisp.equ
++++ b/inc/kdisp.equ
+@@ -14,6 +14,7 @@
+ * silent and indistinguishable from a handler that ran and
+ * declined (2026-09-21: SYS_HALT's first run printed its own
+ * "kernel refused" line and returned to the prompt).
+-K_DISP_COUNT equ 26     ;26: SYS_SLPUNTIL (docs/SLEEP-1.md);
++K_DISP_COUNT equ 27     ;27: SYS_POOL (apple2-lab patch 0004)
++                        ;26: SYS_SLPUNTIL (docs/SLEEP-1.md);
+                         ;25 was SYS_VROOT (docs/VROOT.md),
+                         ;appended after SYS_DEVLIST
+diff --git a/inc/sc.proc.equ b/inc/sc.proc.equ
+index 161b4d3..7a9e37f 100644
+--- a/inc/sc.proc.equ
++++ b/inc/sc.proc.equ
+@@ -366,5 +366,24 @@ SYS_VROOT   equ   25
+ * -- until the tick counter reaches it (procfile3.s, SLEEP-1).
+ SYS_SLPUNTIL equ 26
+ 
++* -- SYS_POOL (apple2-lab local, patch 0004): the data pool --
++* -- whole banks past the process free list, borrowed by a
++* -- process and returned at its death. parm = 9 bytes:
++* -- {op, h, addr(2), buf(2), len(2), h2}. op 0 ALLOC -> A =
++* -- handle; 1 FREE h; 2 READ pool(h,addr) -> caller buf; 3
++* -- WRITE caller buf -> pool(h,addr); 4 COPY pool(h,addr) ->
++* -- pool(h2,buf); 5 STAT -> 4 bytes at buf {banks, free,
++* -- owned by caller, pages per bank}. Pool addresses and
++* -- caller buffers must lie in $0200-$BFFF. A handle is only
++* -- usable by the pid that allocated it (a software check, not
++* -- protection: maux has none).
++SYS_POOL    equ   27
++POOL_ALLOC  equ   0
++POOL_FREE   equ   1
++POOL_READ   equ   2
++POOL_WRITE  equ   3
++POOL_COPY   equ   4
++POOL_STAT   equ   5
++
+ * -- $1B-$64 deliberately unassigned -- room to grow without
+ * renegotiating -- MLI_RANGE_LO (src/kernel/entry.s).
+diff --git a/src/kernel/kdisp.s b/src/kernel/kdisp.s
+index 7255652..2def90a 100644
+--- a/src/kernel/kdisp.s
++++ b/src/kernel/kdisp.s
+@@ -92,6 +92,7 @@ K_DISP_LO
+             dfb   <PRC_DEVLIST
+             dfb   <PRC_VROOT
+             dfb   <PRC_SLPUNTIL
++            dfb   <PRC_POOL
+ K_DISP_HI
+             dfb   >PRC_SPAWN
+             dfb   >PRC_EXIT
+@@ -119,3 +120,4 @@ K_DISP_HI
+             dfb   >PRC_DEVLIST
+             dfb   >PRC_VROOT
+             dfb   >PRC_SLPUNTIL
++            dfb   >PRC_POOL
+diff --git a/src/kernel/process.s b/src/kernel/process.s
+index 9124a87..5f58854 100644
+--- a/src/kernel/process.s
++++ b/src/kernel/process.s
+@@ -126,6 +126,15 @@ PBP_MAX     equ   128       ;bank numbers probed
+ PBP_FLCAP   equ   46        ;PCB_COUNT-2
+ PRC_FREE_CNT ds 1
+ PRC_FREE_LIST  ds PBP_FLCAP
++*-- apple2-lab local (patch 0004): the DATA POOL. Distinct banks
++*-- the probe finds beyond the free list's PBP_FLCAP go here
++*-- instead of being ignored; processes borrow them whole through
++*-- SYS_POOL (procfile4.s). POOL_OWNER is 0 (free) or the
++*-- borrowing pid; PRC_FREE_BANK returns a dead pid's banks.
++POOL_MAX    equ   80        ;PBP_MAX - 2 - PBP_FLCAP
++POOL_N      ds    1
++POOL_BANK   ds    POOL_MAX
++POOL_OWNER  ds    POOL_MAX
+ 
+ OFT_TYPE     ds OFT_COUNT
+ OFT_PIPE     ds OFT_COUNT
+@@ -685,6 +694,7 @@ PRC_BANKPROBE
+             dex
+             bpl   :sig
+             stz   PRC_FREE_CNT
++            stz   POOL_N
+             ldx   #0
+ :chk        stx   PBP_N
+             clc
+@@ -696,10 +706,19 @@ PRC_BANKPROBE
+             bcc   :next
+             ldy   PRC_FREE_CNT
+             cpy   #PBP_FLCAP
+-            bcs   :next
++            bcs   :pool
+             txa
+             sta   PRC_FREE_LIST,y
+             inc   PRC_FREE_CNT
++            bra   :next
++:pool       ldy   POOL_N            ;past the cap: data pool
++            cpy   #POOL_MAX
++            bcs   :next
++            txa
++            sta   POOL_BANK,y
++            lda   #0
++            sta   POOL_OWNER,y
++            inc   POOL_N
+ :next       inx
+             cpx   #PBP_MAX
+             bne   :chk
+diff --git a/src/kernel/procfile4.s b/src/kernel/procfile4.s
+index 277fe1d..de04814 100644
+--- a/src/kernel/procfile4.s
++++ b/src/kernel/procfile4.s
+@@ -284,3 +284,237 @@ PRC_ADMIT
+             ora   PRC_LENDX
+ :tst        cmp   #1               ;carry set = refuse
+             rts
++
++*---------------------------------------------------------------
++* PRC_POOL -- SYS_POOL (27), apple2-lab local (patch 0004): the
++* data pool. Banks the boot probe found beyond the process free
++* list (process.s POOL_*), lent WHOLE to processes. The usable
++* window of a pool bank is $0200-$BFFF (what BankCopy's RAMRD/
++* RAMWRT path reaches; BankCopy checks only each chunk's start
++* page, so the WHOLE range is checked here). Copies run inside
++* the syscall, interrupt-masked like every BankCopy caller's
++* (~39 cyc/B bank to bank): callers keep requests small (the
++* SDK uses 1 KiB) to bound tick latency.
++*
++* Ownership is a software check (POOL_OWNER == K_CURPID), not
++* protection: any native code can write $C073 itself.
++*---------------------------------------------------------------
++POOL_T      ds    1
++POOL_ST     ds    4
++
++PRC_POOL
++            lda   #9
++            jsr   PCPI_CALLPARM
++            bcc   :parmok
++            rts
++:parmok     lda   PRC_PARM
++            beq   :alloc
++            cmp   #POOL_FREE
++            beq   :free
++            cmp   #POOL_READ
++            bne   :n2
++            jmp   POOL_RD
++:n2         cmp   #POOL_WRITE
++            bne   :n3
++            jmp   POOL_WR
++:n3         cmp   #POOL_COPY
++            bne   :n4
++            jmp   POOL_CP
++:n4         cmp   #POOL_STAT
++            bne   :inval
++            jmp   POOL_STATOP
++:inval      lda   #ERR_INVAL
++            jmp   PRC_FAIL_A
++:alloc      ldx   #0
++:al         cpx   POOL_N
++            bcs   :nomem
++            lda   POOL_OWNER,x
++            beq   :take
++            inx
++            bra   :al
++:take       lda   K_CURPID
++            sta   POOL_OWNER,x
++            txa
++            jmp   PRC_RET_OK_A
++:nomem      lda   #ERR_NOMEM
++            jmp   PRC_FAIL_A
++:free       lda   PRC_PARM+1
++            jsr   POOL_CHK
++            bcs   :inval
++            stz   POOL_OWNER,x
++            jmp   PRC_RET_OK0
++
++* POOL_CHK: A = handle -> X = handle, carry clear if the caller
++* owns it.
++POOL_CHK    cmp   POOL_N
++            bcs   :bad
++            tax
++            lda   POOL_OWNER,x
++            cmp   K_CURPID
++            bne   :bad
++            clc
++            rts
++:bad        sec
++            rts
++
++* POOL_RANGE: X = PRC_PARM offset of a 16-bit address; carry
++* clear if addr >= $0200 and addr + len (PRC_PARM+6) <= $C000.
++POOL_RANGE  lda   PRC_PARM+1,x
++            cmp   #$02
++            bcc   :bad
++            clc
++            lda   PRC_PARM,x
++            adc   PRC_PARM+6
++            sta   POOL_T
++            lda   PRC_PARM+1,x
++            adc   PRC_PARM+7
++            bcs   :bad
++            cmp   #$C0
++            bcc   :ok
++            bne   :bad
++            lda   POOL_T
++            bne   :bad
++:ok         clc
++            rts
++:bad        sec
++            rts
++
++* both ranges of a READ/WRITE/COPY: pool side at +2, other at +4
++POOL_RANGES ldx   #2
++            jsr   POOL_RANGE
++            bcs   :r
++            ldx   #4
++            jsr   POOL_RANGE
++:r          rts
++
++* (ranges first: POOL_RANGES clobbers X, POOL_CHK returns the
++* handle in X for the POOL_BANK lookup that follows)
++POOL_RD     jsr   POOL_RANGES
++            bcs   POOL_INV
++            lda   PRC_PARM+1
++            jsr   POOL_CHK
++            bcs   POOL_INV
++            lda   POOL_BANK,x
++            sta   K_BC_SRCBANK
++            lda   K_CURBANK
++            sta   K_BC_DSTBANK
++            bra   POOL_GO
++
++POOL_WR     jsr   POOL_RANGES
++            bcs   POOL_INV
++            lda   PRC_PARM+1
++            jsr   POOL_CHK
++            bcs   POOL_INV
++            lda   POOL_BANK,x
++            sta   K_BC_DSTBANK
++            lda   K_CURBANK
++            sta   K_BC_SRCBANK
++            ldx   #4                ;caller buf is the SOURCE
++            ldy   #2
++            bra   POOL_GO2
++
++POOL_CP     jsr   POOL_RANGES
++            bcs   POOL_INV
++            lda   PRC_PARM+8
++            jsr   POOL_CHK
++            bcs   POOL_INV
++            lda   POOL_BANK,x
++            sta   K_BC_DSTBANK
++            lda   PRC_PARM+1
++            jsr   POOL_CHK
++            bcs   POOL_INV
++            lda   POOL_BANK,x
++            sta   K_BC_SRCBANK
++            bra   POOL_GO
++
++POOL_INV    lda   #ERR_INVAL
++            jmp   PRC_FAIL_A
++
++* bank to bank: source address at PRC_PARM+X, dest at +Y
++POOL_GO     ldx   #2
++            ldy   #4
++POOL_GO2    lda   PRC_PARM,x
++            sta   K_BC_SRCADDR
++            lda   PRC_PARM+1,x
++            sta   K_BC_SRCADDR+1
++            lda   PRC_PARM,y
++            sta   K_BC_DSTADDR
++            lda   PRC_PARM+1,y
++            sta   K_BC_DSTADDR+1
++            lda   #BC_KIND_BANK
++            sta   K_BC_SRCKIND
++            sta   K_BC_DSTKIND
++            lda   PRC_PARM+6
++            sta   K_BC_LEN
++            lda   PRC_PARM+7
++            sta   K_BC_LEN+1
++            jsr   BankCopy
++            lda   K_BC_ERR
++            beq   :bcok
++            jmp   POOL_INV
++:bcok       jmp   PRC_RET_OK0
++
++POOL_STATOP lda   #4
++            sta   PRC_PARM+6
++            stz   PRC_PARM+7
++            ldx   #4
++            jsr   POOL_RANGE
++            bcc   :rok
++            jmp   POOL_INV
++:rok        lda   POOL_N
++            sta   POOL_ST
++            stz   POOL_ST+1
++            stz   POOL_ST+2
++            lda   #$BE              ;pages per bank: $02-$BF
++            sta   POOL_ST+3
++            ldx   POOL_N
++            beq   :out
++:lp         dex
++            lda   POOL_OWNER,x
++            bne   :used
++            inc   POOL_ST+1
++            bra   :nx
++:used       cmp   K_CURPID
++            bne   :nx
++            inc   POOL_ST+2
++:nx         cpx   #0
++            bne   :lp
++:out        lda   #BC_KIND_MAIN
++            sta   K_BC_SRCKIND
++            lda   #<POOL_ST
++            sta   K_BC_SRCADDR
++            lda   #>POOL_ST
++            sta   K_BC_SRCADDR+1
++            lda   #BC_KIND_BANK
++            sta   K_BC_DSTKIND
++            lda   K_CURBANK
++            sta   K_BC_DSTBANK
++            lda   PRC_PARM+4
++            sta   K_BC_DSTADDR
++            lda   PRC_PARM+5
++            sta   K_BC_DSTADDR+1
++            lda   #4
++            sta   K_BC_LEN
++            stz   K_BC_LEN+1
++            jsr   BankCopy
++            lda   K_BC_ERR
++            beq   :bcok
++            jmp   POOL_INV
++:bcok       jmp   PRC_RET_OK0
++
++* POOL_RELEASE: A = a dead pid (= its bank, from PRC_FREE_BANK):
++* return every pool bank it holds. Preserves A.
++POOL_RELEASE
++            pha
++            sta   POOL_T
++            ldx   POOL_N
++            beq   :done
++:lp         dex
++            lda   POOL_OWNER,x
++            cmp   POOL_T
++            bne   :nx
++            stz   POOL_OWNER,x
++:nx         cpx   #0
++            bne   :lp
++:done       pla
++            rts
+diff --git a/src/kernel/procspawn.s b/src/kernel/procspawn.s
+index 7c7e205..251bc16 100644
+--- a/src/kernel/procspawn.s
++++ b/src/kernel/procspawn.s
+@@ -230,6 +230,7 @@ PRC_ALLC_BANK
+ * -- before it was ever tagged -- falls through to the plain
+ * -- push this routine has always been.
+ PRC_FREE_BANK
++            jsr   POOL_RELEASE      ;the dead pid's data-pool banks
+             jsr   LZ_RETAIN
+             bcs   PRC_PUSH_BANK
+             rts
+-- 
+2.53.0
+

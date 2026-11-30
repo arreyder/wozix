@@ -120,6 +120,11 @@ Patches in `third_party/patches/maux/`, applied on local branch
    banks, after 40 background jobs sh refused every further command line,
    even a foreground `ps | wc -l` ("sh: too many jobs"), with banks free.
 
+4. `0004` -- `SYS_POOL` (27): banks past the free list's cap become a data
+   pool lent whole to processes (ALLOC/FREE/READ/WRITE/COPY/STAT,
+   range- and owner-checked, reclaimed at exit). ADR-0017. maux's own
+   `check-all-host` was not re-run for 0004.
+
 Bank-count matrix (2026-11-30): the harness's `A2_RW_BANKS=N` masks MAME
 rw3's bank register to N banks (a model of a card decoding fewer bank
 bits; not a claim about the RamWorks IIII). Emu cases `maux-banks-N`: the

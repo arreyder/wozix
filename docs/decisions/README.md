@@ -142,3 +142,19 @@ memory: a kernel-managed pool that processes borrow through a syscall,
 which the bank-aware memory library (BACKLOG N7) builds on. Card size and
 aliasing are probed, never assumed; tests cover 8-128 banks with a MAME
 model (`A2_RW_BANKS`) that is explicitly not a model of the IIII.
+
+## ADR-0017 Data pool: whole banks in the kernel, bytes in the SDK
+
+The kernel (local maux patch 0004, `SYS_POOL` = 27, one dispatch entry
+with an op byte) lends WHOLE pool banks: ALLOC/FREE/READ/WRITE/COPY/STAT,
+both address ranges checked against $0200-$BFFF (BankCopy only checks each
+chunk's start page), handle checked against the caller's pid, a dead pid's
+banks returned in `PRC_FREE_BANK`. Tables cost 161 bytes of kernel main
+memory (80-entry cap = 128 probed numbers - 2 - 46). Byte offsets, multi-
+bank allocations and chunking live in the SDK (`bankmem.h`): page = off>>8,
+bank = page/190, so no 32-bit division per access. Rejected: sub-bank
+allocation in the kernel (main-memory budget, fragmentation policy in the
+wrong place), a power-of-two 32 KiB window (wastes a third of each bank),
+mapping pool banks into the caller's address space (no MMU; $C073 switches
+the whole 48 KiB, code and stack included). The ownership check is a
+software convention: native code can write $C073 itself.
