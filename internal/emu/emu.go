@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"apple2-lab/internal/bench"
 	"apple2-lab/internal/screen"
@@ -33,6 +34,10 @@ type Options struct {
 	MemDump string   // "start:len,..." hex ranges
 	RomPath string   // MAME rompath override (';'-separated, repo-relative)
 	Env     []string // extra harness variables, e.g. "A2_CAPS=off"
+	Network string   // docker network: "" / "none" or "host" (live serial socket)
+	Port    int      // substituted for @PORT@ in the profile
+	Name    string   // docker container name (for later cleanup)
+	Speed   int      // >0: throttle at N x real time instead of -nothrottle
 }
 
 // Result mirrors harness.lua's result.json plus derived fields.
@@ -80,6 +85,15 @@ func Run(ctx context.Context, o Options) (*Result, error) {
 	if !ROMsInstalled(o.Root) {
 		return nil, ErrNoROMs
 	}
+	cmd := Command(ctx, o, BuildArgs(&o))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return nil, fmt.Errorf("emu-run: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	return Collect(o)
+}
+
+// BuildArgs fills defaults in o and returns the emu-run.sh arguments.
+func BuildArgs(o *Options) []string {
 	if o.Profile == "" {
 		o.Profile = "target"
 	}
@@ -100,14 +114,23 @@ func Run(ctx context.Context, o Options) (*Result, error) {
 	for _, e := range o.Env {
 		args = append(args, "-e", e)
 	}
-	cmd := exec.CommandContext(ctx, filepath.Join(o.Root, "scripts", "emu-run.sh"), args...)
-	cmd.Dir = o.Root
-	if o.RomPath != "" {
-		cmd.Env = append(os.Environ(), "MAME_ROMPATH="+o.RomPath)
+	if o.Network != "" {
+		args = append(args, "-N", o.Network)
 	}
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return nil, fmt.Errorf("emu-run: %v: %s", err, strings.TrimSpace(string(out)))
+	if o.Port != 0 {
+		args = append(args, "-P", strconv.Itoa(o.Port))
 	}
+	if o.Name != "" {
+		args = append(args, "-n", o.Name)
+	}
+	if o.Speed > 0 {
+		args = append(args, "-T", strconv.Itoa(o.Speed))
+	}
+	return args
+}
+
+// Collect reads the harness outputs in o.OutDir (result.json, snap.png).
+func Collect(o Options) (*Result, error) {
 	b, err := os.ReadFile(filepath.Join(o.OutDir, "result.json"))
 	if err != nil {
 		return nil, err
@@ -117,8 +140,8 @@ func Run(ctx context.Context, o Options) (*Result, error) {
 		return nil, fmt.Errorf("parse result.json: %w", err)
 	}
 	r.OutDir = o.OutDir
-	if _, err := os.Stat(filepath.Join(o.OutDir, "snap.png")); err == nil {
-		r.Screenshot = filepath.Join(o.OutDir, "snap.png")
+	if snap := FindSnapshot(o.OutDir); snap != "" {
+		r.Screenshot = snap
 		if f, err := screen.LoadFont(filepath.Join(o.Root, "roms", "mame", "apple2ee", "342-0265-a.chr")); err == nil {
 			cols := 40
 			if r.Switches["80col"] {
@@ -134,4 +157,31 @@ func Run(ctx context.Context, o Options) (*Result, error) {
 		return nil, err
 	}
 	return &r, nil
+}
+
+// Command builds the emu-run.sh invocation for o (args from BuildArgs).
+func Command(ctx context.Context, o Options, args []string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, filepath.Join(o.Root, "scripts", "emu-run.sh"), args...)
+	cmd.Dir = o.Root
+	if o.RomPath != "" {
+		cmd.Env = append(os.Environ(), "MAME_ROMPATH="+o.RomPath)
+	}
+	return cmd
+}
+
+// FindSnapshot returns the newest PNG MAME wrote under dir ("" if none).
+// Batch runs get it renamed to dir/snap.png by emu-run.sh; live sessions
+// leave it wherever MAME's -snapname put it.
+func FindSnapshot(dir string) string {
+	var best string
+	var bt time.Time
+	for _, pat := range []string{"*.png", "*/*.png"} {
+		m, _ := filepath.Glob(filepath.Join(dir, pat))
+		for _, f := range m {
+			if st, err := os.Stat(f); err == nil && st.ModTime().After(bt) {
+				best, bt = f, st.ModTime()
+			}
+		}
+	}
+	return best
 }

@@ -1,0 +1,265 @@
+// Command a2mon talks to the A2MON management monitor.
+//
+// Transport (one of):
+//
+//	-port /dev/ttyUSB0 [-baud 9600]   physical IIe via the Super Serial Card
+//	-listen 127.0.0.1:6502            accept MAME's bitbanger (-bitb socket.127.0.0.1:6502)
+//	-dial host:port                   any TCP endpoint speaking the raw stream
+//
+// Commands:
+//
+//	hello | status | peek ADDR LEN [-io] | poke ADDR HEX [-io] | call ADDR [-a N -x N -y N]
+//	selftest [-o FILE]    end-to-end protocol test; JSON report
+package main
+
+import (
+	"bytes"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"go.bug.st/serial"
+
+	"apple2-lab/internal/a2mon"
+)
+
+func main() {
+	fs := flag.NewFlagSet("a2mon", flag.ExitOnError)
+	port := fs.String("port", "", "serial device")
+	baud := fs.Int("baud", 9600, "baud rate")
+	listen := fs.String("listen", "", "accept one TCP connection (MAME bitbanger)")
+	dial := fs.String("dial", "", "connect to TCP host:port")
+	wait := fs.Duration("wait", 2*time.Minute, "how long to wait for the connection / first HELLO")
+	allowIO := fs.Bool("io", false, "allow $C000-$CFFF")
+	a := fs.Int("a", 0, "A register (call)")
+	x := fs.Int("x", 0, "X register (call)")
+	y := fs.Int("y", 0, "Y register (call)")
+	out := fs.String("o", "", "JSON report (selftest)")
+	verbose := fs.Bool("v", false, "log retries")
+	if len(os.Args) < 2 {
+		fs.Usage()
+		os.Exit(2)
+	}
+	fs.Parse(os.Args[1:])
+	args := fs.Args()
+	if len(args) == 0 {
+		fatal(errors.New("command required: hello|status|peek|poke|call|selftest"))
+	}
+
+	rw, err := open(*port, *baud, *listen, *dial, *wait)
+	check(err)
+	c := a2mon.NewClient(rw)
+	if *verbose {
+		c.Log = func(f string, a ...any) { fmt.Fprintf(os.Stderr, f+"\n", a...) }
+	}
+	// First contact: the machine may still be booting; retry HELLO.
+	var h *a2mon.Hello
+	deadline := time.Now().Add(*wait)
+	for {
+		c.Retries = 0
+		h, err = c.Hello()
+		if err == nil || time.Now().After(deadline) {
+			break
+		}
+	}
+	check(err)
+	c.Retries = 4
+
+	switch args[0] {
+	case "hello":
+		printJSON(map[string]any{"hello": h, "machine": h.Machine()})
+	case "status":
+		s, err := c.Status()
+		check(err)
+		printJSON(s)
+	case "peek":
+		need(args, 3)
+		n, _ := strconv.Atoi(args[2])
+		b, err := c.Peek(addr(args[1]), n, *allowIO)
+		check(err)
+		fmt.Println(hex.Dump(b))
+	case "poke":
+		need(args, 3)
+		b, err := hex.DecodeString(args[2])
+		check(err)
+		check(c.Poke(addr(args[1]), b, *allowIO))
+	case "call":
+		need(args, 2)
+		r, err := c.Call(addr(args[1]), a2mon.Regs{A: byte(*a), X: byte(*x), Y: byte(*y)})
+		check(err)
+		printJSON(r)
+	case "selftest":
+		rep := selftest(c, h)
+		if *out != "" {
+			b, _ := json.MarshalIndent(rep, "", "  ")
+			os.WriteFile(*out, b, 0o644)
+		}
+		for _, s := range rep.Steps {
+			st := "PASS"
+			if !s.Pass {
+				st = "FAIL"
+			}
+			fmt.Printf("%s %-28s %s\n", st, s.Name, s.Detail)
+		}
+		if !rep.Pass {
+			os.Exit(1)
+		}
+	default:
+		fatal(fmt.Errorf("unknown command %q", args[0]))
+	}
+}
+
+type step struct {
+	Name   string `json:"name"`
+	Pass   bool   `json:"pass"`
+	Detail string `json:"detail,omitempty"`
+	Millis int64  `json:"ms"`
+}
+
+type report struct {
+	Hello   *a2mon.Hello `json:"hello"`
+	Machine string       `json:"machine"`
+	Steps   []step       `json:"steps"`
+	Pass    bool         `json:"pass"`
+}
+
+// selftest exercises every command and both protection rules.
+func selftest(c *a2mon.Client, h *a2mon.Hello) report {
+	rep := report{Hello: h, Machine: h.Machine(), Pass: true}
+	run := func(name string, fn func() (string, error)) {
+		t0 := time.Now()
+		d, err := fn()
+		s := step{Name: name, Pass: err == nil, Detail: d, Millis: time.Since(t0).Milliseconds()}
+		if err != nil {
+			s.Detail = err.Error()
+		}
+		rep.Pass = rep.Pass && s.Pass
+		rep.Steps = append(rep.Steps, s)
+	}
+	run("hello machine id", func() (string, error) {
+		if h.Proto != 1 {
+			return "", fmt.Errorf("proto %d", h.Proto)
+		}
+		return fmt.Sprintf("%s, monitor $%04X-$%04X, slot %d", h.Machine(), h.Load, h.End, h.Slot), nil
+	})
+	run("peek monitor ROM $F800", func() (string, error) {
+		b, err := c.Peek(0xF800, 16, false)
+		return fmt.Sprintf("% X", b), err
+	})
+	pattern := make([]byte, 600)
+	for i := range pattern {
+		pattern[i] = byte(i*7 + 3)
+	}
+	run("poke+peek 600 bytes @ $4000", func() (string, error) {
+		if err := c.Poke(0x4000, pattern, false); err != nil {
+			return "", err
+		}
+		b, err := c.Peek(0x4000, len(pattern), false)
+		if err == nil && !bytes.Equal(b, pattern) {
+			err = errors.New("read-back mismatch")
+		}
+		return "", err
+	})
+	run("call LDA/LDX/INY/RTS @ $0900", func() (string, error) {
+		// LDA #$42 ; LDX #$07 ; INY ; RTS
+		if err := c.Poke(0x0900, []byte{0xA9, 0x42, 0xA2, 0x07, 0xC8, 0x60}, false); err != nil {
+			return "", err
+		}
+		r, err := c.Call(0x0900, a2mon.Regs{Y: 0x10})
+		if err == nil && (r.A != 0x42 || r.X != 0x07 || r.Y != 0x11) {
+			err = fmt.Errorf("registers %+v", r)
+		}
+		return fmt.Sprintf("%+v", r), err
+	})
+	run("refuse peek $C000 (no -io)", func() (string, error) {
+		_, err := c.Peek(0xC000, 1, false)
+		var se *a2mon.StatusError
+		if errors.As(err, &se) && se.Status == a2mon.StIOProt {
+			return "refused as expected", nil
+		}
+		return "", fmt.Errorf("expected I/O refusal, got %v", err)
+	})
+	run("refuse poke over monitor", func() (string, error) {
+		err := c.Poke(h.Load+0x10, []byte{0xEA}, false)
+		var se *a2mon.StatusError
+		if errors.As(err, &se) && se.Status == a2mon.StSelf {
+			return "refused as expected", nil
+		}
+		return "", fmt.Errorf("expected self-protection, got %v", err)
+	})
+	run("echo 240 bytes with $7E/$7D", func() (string, error) {
+		e := bytes.Repeat([]byte{0x7E, 0x7D, 0x00, 0xFF}, 60)
+		b, err := c.Echo(e)
+		if err == nil && !bytes.Equal(b, e) {
+			err = errors.New("echo mismatch")
+		}
+		return "", err
+	})
+	run("status counters", func() (string, error) {
+		s, err := c.Status()
+		if err == nil && s.FramesOK < 8 {
+			err = fmt.Errorf("frames_ok %d", s.FramesOK)
+		}
+		if s != nil {
+			return fmt.Sprintf("%+v", *s), err
+		}
+		return "", err
+	})
+	return rep
+}
+
+func open(port string, baud int, listen, dial string, wait time.Duration) (io.ReadWriter, error) {
+	switch {
+	case port != "":
+		p, err := serial.Open(port, &serial.Mode{BaudRate: baud, DataBits: 8, Parity: serial.NoParity, StopBits: serial.OneStopBit})
+		if err != nil {
+			return nil, err
+		}
+		p.SetReadTimeout(100 * time.Millisecond)
+		return p, nil
+	case listen != "":
+		l, err := net.Listen("tcp", listen)
+		if err != nil {
+			return nil, err
+		}
+		defer l.Close()
+		l.(*net.TCPListener).SetDeadline(time.Now().Add(wait))
+		return l.Accept()
+	case dial != "":
+		return net.DialTimeout("tcp", dial, wait)
+	}
+	return nil, errors.New("one of -port, -listen, -dial is required")
+}
+
+func addr(s string) uint16 {
+	n, err := strconv.ParseUint(strings.TrimPrefix(strings.TrimPrefix(s, "$"), "0x"), 16, 16)
+	check(err)
+	return uint16(n)
+}
+
+func need(a []string, n int) {
+	if len(a) < n {
+		fatal(fmt.Errorf("%s: missing arguments", a[0]))
+	}
+}
+
+func printJSON(v any) {
+	b, _ := json.MarshalIndent(v, "", "  ")
+	fmt.Println(string(b))
+}
+
+func check(err error) {
+	if err != nil {
+		fatal(err)
+	}
+}
+
+func fatal(err error) { fmt.Fprintln(os.Stderr, "a2mon:", err); os.Exit(1) }

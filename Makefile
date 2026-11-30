@@ -57,7 +57,7 @@ doctor: tools ## Check every prerequisite; JSON report in build/reports/doctor.j
 .PHONY: build tools asm cc65 llvm host sims
 build: asm cc65 llvm host sims firmware tools ## Build all programs (Apple II + simulator + host oracle)
 
-tools: $(TOOLS)/a2rom $(TOOLS)/a2disk $(TOOLS)/a2test $(TOOLS)/a2romdump
+tools: $(TOOLS)/a2rom $(TOOLS)/a2disk $(TOOLS)/a2test $(TOOLS)/a2romdump $(TOOLS)/a2mon
 
 $(TOOLS)/%: $(shell find cmd internal -name '*.go') go.mod
 	@mkdir -p $(TOOLS)
@@ -110,10 +110,13 @@ $(BIN)/host/bench: $(BENCH_DEPS)
 
 ##@ Firmware
 .PHONY: firmware
-firmware: $(BIN)/firmware/romdump.sys $(BIN)/firmware/romdump-0800.bin ## ROM dumper (ProDOS SYS + monitor-typable $0800 build)
+firmware: $(BIN)/firmware/romdump.sys $(BIN)/firmware/romdump-0800.bin $(BIN)/firmware/a2mon.sys ## ROM dumper (ProDOS SYS + monitor-typable $0800 build)
 $(BIN)/firmware/romdump.sys: firmware/romdump/romdump.s apps/common/sys.cfg
 	@mkdir -p $(@D)
 	$(CL65) -t none --cpu 65SC02 -C apps/common/sys.cfg -o $@ -m $(@:.sys=.map) $<
+$(BIN)/firmware/a2mon.sys: firmware/a2mon/a2mon.s apps/common/sys.cfg
+	@mkdir -p $(@D)
+	$(CL65) -t none --cpu 65SC02 -C apps/common/sys.cfg -o $@ -m $(@:.sys=.map) -Ln $(@:.sys=.lbl) $<
 $(BIN)/firmware/romdump-0800.bin: firmware/romdump/romdump.s firmware/romdump/mon.cfg
 	@mkdir -p $(@D)
 	$(CL65) -t none --cpu 65SC02 -C firmware/romdump/mon.cfg -o $@ -m $(@:.bin=.map) $<
@@ -137,7 +140,7 @@ $(DISKS)/dhrview.po: $(BIN)/asm/dhrview.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n
 
 ##@ Disk images
 .PHONY: disk disks
-TEST_DISKS := hello-asm hello-cc65 hello-llvm bench-cc65 bench-llvm text80 hgr dhgr romdump
+TEST_DISKS := hello-asm hello-cc65 hello-llvm bench-cc65 bench-llvm text80 hgr dhgr romdump a2mon
 disk: disks ## Build bootable ProDOS test images (one autostart program each) + DEV image
 disks: $(foreach d,$(TEST_DISKS),$(DISKS)/$(d).po) $(DISKS)/dev.po $(DISKS)/a2osx.po
 MKDISK := scripts/mkdisk.sh
@@ -145,6 +148,7 @@ $(DISKS)/hello-asm.po: $(BIN)/asm/hello.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n
 $(DISKS)/text80.po: $(BIN)/asm/text80.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n TEXT80 -s 140K sys:$<:TEXT80.SYSTEM
 $(DISKS)/hgr.po: $(BIN)/asm/hgr.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n HGR -s 140K sys:$<:HGR.SYSTEM
 $(DISKS)/dhgr.po: $(BIN)/asm/dhgr.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n DHGR -s 140K sys:$<:DHGR.SYSTEM
+$(DISKS)/a2mon.po: $(BIN)/firmware/a2mon.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n A2MON -s 140K sys:$<:A2MON.SYSTEM
 $(DISKS)/romdump.po: $(BIN)/firmware/romdump.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n ROMDUMP -s 140K sys:$<:ROMDUMP.SYSTEM
 $(DISKS)/hello-cc65.po: $(BIN)/cc65/hello.as $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n HELLO.CC65 -s 140K as:$<:HELLO.SYSTEM
 $(DISKS)/bench-cc65.po: $(BIN)/cc65/bench.as $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n BENCH.CC65 -s 140K as:$<:BENCH.SYSTEM

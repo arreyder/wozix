@@ -1,0 +1,112 @@
+package a2mon
+
+import (
+	"io"
+)
+
+// Fake implements the monitor's protocol semantics against a 64K array.
+// It mirrors firmware/a2mon/a2mon.s (replay cache, I/O and self
+// protection, length limits) so the client can be tested without MAME.
+type Fake struct {
+	Mem        [65536]byte
+	MonStart   uint16
+	MonEnd     uint16 // exclusive
+	Executions int    // commands actually executed (not replayed)
+	DropReply  func(seq byte) bool
+	lastSeq    byte
+	haveLast   bool
+	cached     []byte
+	ok, bad    int
+}
+
+// NewFake returns a fake enhanced IIe with the monitor at $2000-$2400.
+func NewFake() *Fake {
+	f := &Fake{MonStart: 0x2000, MonEnd: 0x2400}
+	f.Mem[0xFBB3], f.Mem[0xFBC0] = 0x06, 0xE0
+	return f
+}
+
+// Serve processes requests from rw until it fails.
+func (f *Fake) Serve(rw io.ReadWriter) error {
+	var d Decoder
+	buf := make([]byte, 256)
+	for {
+		n, err := rw.Read(buf)
+		for _, b := range buf[:n] {
+			fr := d.Feed(b)
+			if fr == nil {
+				continue
+			}
+			f.ok++
+			if !(f.haveLast && fr.Seq == f.lastSeq) {
+				f.lastSeq, f.haveLast = fr.Seq, true
+				f.Executions++
+				f.cached = Encode(fr.Seq, fr.Cmd|0x80, f.exec(fr))
+			}
+			if f.DropReply != nil && f.DropReply(fr.Seq) {
+				continue
+			}
+			if _, err := rw.Write(f.cached); err != nil {
+				return err
+			}
+		}
+		f.bad = d.Bad
+		if err != nil {
+			return err
+		}
+	}
+}
+
+func (f *Fake) ioBlocked(start uint16, n int, flags byte) (byte, bool) {
+	end := int(start) + n - 1
+	if end > 0xFFFF {
+		return StBadLen, true
+	}
+	if flags&1 == 0 && int(start) <= 0xCFFF && end >= 0xC000 {
+		return StIOProt, true
+	}
+	return 0, false
+}
+
+func (f *Fake) exec(fr *Frame) []byte {
+	p := fr.Payload
+	switch fr.Cmd {
+	case CmdHello:
+		return []byte{StOK, 1, f.Mem[0xFBB3], f.Mem[0xFBC0], 2, byte(f.MonStart), byte(f.MonStart >> 8),
+			byte(f.MonEnd), byte(f.MonEnd >> 8), MaxPayload}
+	case CmdPeek:
+		if len(p) != 4 || p[2] == 0 || int(p[2]) >= MaxPayload {
+			return []byte{StBadLen}
+		}
+		a := uint16(p[0]) | uint16(p[1])<<8
+		if st, bad := f.ioBlocked(a, int(p[2]), p[3]); bad {
+			return []byte{st}
+		}
+		return append([]byte{StOK}, f.Mem[a:int(a)+int(p[2])]...)
+	case CmdPoke:
+		if len(p) < 4 {
+			return []byte{StBadLen}
+		}
+		a := uint16(p[0]) | uint16(p[1])<<8
+		data := p[3:]
+		if st, bad := f.ioBlocked(a, len(data), p[2]); bad {
+			return []byte{st}
+		}
+		end := int(a) + len(data) - 1
+		if (int(a) < int(f.MonEnd) && end >= int(f.MonStart)) || (int(a) < 0x20 && end >= 0x06) {
+			return []byte{StSelf}
+		}
+		copy(f.Mem[a:], data)
+		return []byte{StOK}
+	case CmdCall:
+		if len(p) != 6 {
+			return []byte{StBadLen}
+		}
+		return []byte{StOK, p[2], p[3], p[4], (p[5] &^ 0x08) | 0x04, 0xF0}
+	case CmdStatus:
+		return []byte{StOK, byte(f.ok), byte(f.ok >> 8), byte(f.bad), byte(f.bad >> 8), 0xF0, f.lastSeq}
+	case CmdEcho:
+		return append([]byte{StOK}, p...)
+	}
+	return []byte{StBadCmd}
+}

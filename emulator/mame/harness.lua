@@ -9,6 +9,9 @@
 --   A2_POST_FRAMES  frames to run after typing finishes (default 300)
 --   A2_MAILBOX      hex address of the test mailbox (default 0300)
 --   A2_MEMDUMPS     comma list of start:len hex ranges to dump (e.g. 0300:100)
+--   A2_LIVE         "1": never exit on A2_FRAMES; instead poll A2_OUT/ctl/ every
+--                   15 frames: "snap" -> capture (result.json, snap.png) then
+--                   write ctl/snap.done; "exit" -> quit MAME.
 --   A2_CAPS         "off": release the IIe Caps Lock (a TOGGLE field that
 --                   MAME powers up engaged) with a simulated key press
 --   A2_MARK         hex address of the timing-mark byte (default 037C). Every
@@ -37,6 +40,7 @@ local mark_addr = tonumber(os.getenv("A2_MARK") or "037C", 16)
 -- The Lua API exposes no device clock; MAME 0.285 `-listxml apple2ee`
 -- reports maincpu clock="1021800" (the IIe's average rate, including the
 -- stretched 65th cycle of each scanline).
+local live = os.getenv("A2_LIVE") == "1"
 local caps = os.getenv("A2_CAPS") or ""
 local caps_field = nil
 if caps == "off" then
@@ -138,6 +142,28 @@ A2_FRAME_SUB = emu.add_machine_frame_notifier(function()
   if keys and frame == key_delay then
     machine.natkeyboard:post(keys)
     typed_at = frame
+  end
+  if live then
+    if frame % 15 == 0 then
+      local ctl = out .. "/ctl/"
+      local f = io.open(ctl .. "snap", "r")
+      if f then
+        f:close()
+        os.remove(ctl .. "snap")
+        capture()
+        local d = io.open(ctl .. "snap.done", "w")
+        d:write(tostring(frame))
+        d:close()
+      end
+      f = io.open(ctl .. "exit", "r")
+      if f then
+        f:close()
+        os.remove(ctl .. "exit")
+        done = true
+        machine:exit()
+      end
+    end
+    return
   end
   local target = frames
   if keys then

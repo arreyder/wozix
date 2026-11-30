@@ -1,0 +1,336 @@
+// Package a2mon is the host side of the A2MON v1 serial management protocol
+// (firmware/a2mon/a2mon.s, docs/architecture/serial-protocol.md).
+//
+// The same client drives the physical IIe (serial port) and a live MAME
+// session (TCP bitbanger), so emulator tests exercise the hardware path.
+package a2mon
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"sync"
+	"time"
+)
+
+// Commands.
+const (
+	CmdHello  = 0x01
+	CmdPeek   = 0x02
+	CmdPoke   = 0x03
+	CmdCall   = 0x04
+	CmdStatus = 0x05
+	CmdEcho   = 0x06
+)
+
+// Status codes.
+const (
+	StOK     = 0
+	StBadLen = 1
+	StIOProt = 2
+	StSelf   = 3
+	StBadCmd = 4
+)
+
+// MaxPayload is the largest payload in either direction.
+const MaxPayload = 250
+
+// MaxPeek is the largest single PEEK (status + data <= MaxPayload).
+const MaxPeek = MaxPayload - 1
+
+// StatusError is a non-OK reply.
+type StatusError struct {
+	Cmd    byte
+	Status byte
+}
+
+var statusNames = map[byte]string{StBadLen: "bad length", StIOProt: "range touches $C000-$CFFF (set allow_io)",
+	StSelf: "write would overwrite the monitor", StBadCmd: "unknown command"}
+
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("a2mon cmd %#02x: status %d (%s)", e.Cmd, e.Status, statusNames[e.Status])
+}
+
+// CRC16 is CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF).
+func CRC16(b []byte) uint16 {
+	crc := uint16(0xFFFF)
+	for _, c := range b {
+		crc ^= uint16(c) << 8
+		for i := 0; i < 8; i++ {
+			if crc&0x8000 != 0 {
+				crc = crc<<1 ^ 0x1021
+			} else {
+				crc <<= 1
+			}
+		}
+	}
+	return crc
+}
+
+// Encode builds a complete wire frame.
+func Encode(seq, cmd byte, payload []byte) []byte {
+	body := append([]byte{seq, cmd, byte(len(payload))}, payload...)
+	c := CRC16(body)
+	body = append(body, byte(c), byte(c>>8))
+	out := []byte{0x7E}
+	for _, b := range body {
+		if b == 0x7E || b == 0x7D {
+			out = append(out, 0x7D, b^0x20)
+		} else {
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
+// Frame is a decoded frame.
+type Frame struct {
+	Seq, Cmd byte
+	Payload  []byte
+}
+
+// Decoder turns a byte stream into frames, resynchronising on $7E and
+// dropping frames with bad CRC (as the firmware does).
+type Decoder struct {
+	buf     []byte
+	inFrame bool
+	esc     bool
+	Bad     int
+}
+
+// Feed consumes one byte and returns a frame when one completes.
+func (d *Decoder) Feed(b byte) *Frame {
+	if b == 0x7E {
+		d.buf, d.inFrame, d.esc = d.buf[:0], true, false
+		return nil
+	}
+	if !d.inFrame {
+		return nil
+	}
+	if b == 0x7D {
+		d.esc = true
+		return nil
+	}
+	if d.esc {
+		b ^= 0x20
+		d.esc = false
+	}
+	d.buf = append(d.buf, b)
+	if len(d.buf) >= 3 {
+		n := int(d.buf[2])
+		if n > MaxPayload+1 { // replies may carry status + MaxPayload-1... allow one extra
+			d.inFrame, d.Bad = false, d.Bad+1
+			return nil
+		}
+		if len(d.buf) == n+5 {
+			d.inFrame = false
+			body := d.buf[:n+3]
+			if CRC16(body) != uint16(d.buf[n+3])|uint16(d.buf[n+4])<<8 {
+				d.Bad++
+				return nil
+			}
+			return &Frame{Seq: body[0], Cmd: body[1], Payload: append([]byte(nil), body[3:]...)}
+		}
+	}
+	return nil
+}
+
+// Client talks to one monitor.
+type Client struct {
+	w       io.Writer
+	frames  chan *Frame
+	readErr chan error
+	mu      sync.Mutex
+	seq     byte
+	Timeout time.Duration
+	Retries int
+	Log     func(format string, a ...any)
+}
+
+// NewClient starts a reader goroutine on rw.
+func NewClient(rw io.ReadWriter) *Client {
+	c := &Client{w: rw, frames: make(chan *Frame, 16), readErr: make(chan error, 1),
+		Timeout: 2 * time.Second, Retries: 4, Log: func(string, ...any) {}}
+	go func() {
+		var d Decoder
+		buf := make([]byte, 512)
+		for {
+			n, err := rw.Read(buf)
+			for _, b := range buf[:n] {
+				if f := d.Feed(b); f != nil {
+					c.frames <- f
+				}
+			}
+			if err != nil && !isTimeout(err) {
+				c.readErr <- err
+				close(c.frames)
+				return
+			}
+		}
+	}()
+	return c
+}
+
+func isTimeout(err error) bool {
+	var t interface{ Timeout() bool }
+	return errors.As(err, &t) && t.Timeout()
+}
+
+// Do sends one request and waits for its reply, retrying with the same
+// sequence number (the monitor replays, never re-executes).
+func (c *Client) Do(cmd byte, payload []byte) ([]byte, error) {
+	if len(payload) > MaxPayload {
+		return nil, fmt.Errorf("payload %d > %d", len(payload), MaxPayload)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.seq++
+	if c.seq == 0 {
+		c.seq = 1
+	}
+	pkt := Encode(c.seq, cmd, payload)
+	for attempt := 0; attempt <= c.Retries; attempt++ {
+		if attempt > 0 {
+			c.Log("a2mon: retry %d seq %d cmd %#02x", attempt, c.seq, cmd)
+		}
+		if _, err := c.w.Write(pkt); err != nil {
+			return nil, err
+		}
+		deadline := time.After(c.Timeout)
+	wait:
+		for {
+			select {
+			case f, ok := <-c.frames:
+				if !ok {
+					return nil, <-c.readErr
+				}
+				if f.Seq != c.seq || f.Cmd != cmd|0x80 {
+					continue // stale reply from an earlier retry
+				}
+				if len(f.Payload) == 0 {
+					return nil, errors.New("a2mon: empty reply")
+				}
+				if f.Payload[0] != StOK {
+					return nil, &StatusError{Cmd: cmd, Status: f.Payload[0]}
+				}
+				return f.Payload[1:], nil
+			case <-deadline:
+				break wait
+			}
+		}
+	}
+	return nil, fmt.Errorf("a2mon: no reply to cmd %#02x after %d attempts", cmd, c.Retries+1)
+}
+
+// Hello describes the monitor.
+type Hello struct {
+	Proto     int    `json:"proto"`
+	MachineID [2]int `json:"machine_id"` // $FBB3, $FBC0 (enhanced IIe: $06, $E0)
+	Slot      int    `json:"slot"`
+	Load      uint16 `json:"load"`
+	End       uint16 `json:"end"`
+	MaxLen    int    `json:"max_payload"`
+}
+
+// Machine names the model from the ID bytes (Apple II Misc. Tech Note #7).
+func (h *Hello) Machine() string {
+	switch {
+	case h.MachineID[0] == 0x06 && h.MachineID[1] == 0xE0:
+		return "Apple IIe (enhanced)"
+	case h.MachineID[0] == 0x06 && h.MachineID[1] == 0xEA:
+		return "Apple IIe (unenhanced)"
+	case h.MachineID[0] == 0x06 && h.MachineID[1] == 0x00:
+		return "Apple IIc"
+	}
+	return fmt.Sprintf("unknown ($FBB3=%02X $FBC0=%02X)", h.MachineID[0], h.MachineID[1])
+}
+
+func (c *Client) Hello() (*Hello, error) {
+	p, err := c.Do(CmdHello, nil)
+	if err != nil {
+		return nil, err
+	}
+	if len(p) < 9 {
+		return nil, fmt.Errorf("a2mon: short HELLO (%d bytes)", len(p))
+	}
+	return &Hello{Proto: int(p[0]), MachineID: [2]int{int(p[1]), int(p[2])}, Slot: int(p[3]),
+		Load: uint16(p[4]) | uint16(p[5])<<8, End: uint16(p[6]) | uint16(p[7])<<8, MaxLen: int(p[8])}, nil
+}
+
+// Peek reads n bytes (chunked).
+func (c *Client) Peek(addr uint16, n int, allowIO bool) ([]byte, error) {
+	var out []byte
+	for n > 0 {
+		k := min(n, MaxPeek)
+		var fl byte
+		if allowIO {
+			fl = 1
+		}
+		p, err := c.Do(CmdPeek, []byte{byte(addr), byte(addr >> 8), byte(k), fl})
+		if err != nil {
+			return nil, err
+		}
+		if len(p) != k {
+			return nil, fmt.Errorf("a2mon: PEEK returned %d bytes, want %d", len(p), k)
+		}
+		out = append(out, p...)
+		addr += uint16(k)
+		n -= k
+	}
+	return out, nil
+}
+
+// Poke writes data (chunked).
+func (c *Client) Poke(addr uint16, data []byte, allowIO bool) error {
+	for len(data) > 0 {
+		k := min(len(data), MaxPayload-3)
+		var fl byte
+		if allowIO {
+			fl = 1
+		}
+		if _, err := c.Do(CmdPoke, append([]byte{byte(addr), byte(addr >> 8), fl}, data[:k]...)); err != nil {
+			return err
+		}
+		addr += uint16(k)
+		data = data[k:]
+	}
+	return nil
+}
+
+// Regs are 6502 registers.
+type Regs struct {
+	A, X, Y, P, S byte
+}
+
+// Call JSRs to addr with the given registers and returns them after RTS.
+func (c *Client) Call(addr uint16, in Regs) (Regs, error) {
+	p, err := c.Do(CmdCall, []byte{byte(addr), byte(addr >> 8), in.A, in.X, in.Y, in.P})
+	if err != nil {
+		return Regs{}, err
+	}
+	if len(p) < 5 {
+		return Regs{}, errors.New("a2mon: short CALL reply")
+	}
+	return Regs{A: p[0], X: p[1], Y: p[2], P: p[3], S: p[4]}, nil
+}
+
+// Stats are link counters kept by the monitor.
+type Stats struct {
+	FramesOK  int `json:"frames_ok"`
+	FramesBad int `json:"frames_bad"`
+	SP        int `json:"sp"`
+	LastSeq   int `json:"last_seq"`
+}
+
+func (c *Client) Status() (*Stats, error) {
+	p, err := c.Do(CmdStatus, nil)
+	if err != nil {
+		return nil, err
+	}
+	if len(p) < 6 {
+		return nil, errors.New("a2mon: short STATUS reply")
+	}
+	return &Stats{FramesOK: int(p[0]) | int(p[1])<<8, FramesBad: int(p[2]) | int(p[3])<<8, SP: int(p[4]), LastSeq: int(p[5])}, nil
+}
+
+func (c *Client) Echo(b []byte) ([]byte, error) { return c.Do(CmdEcho, b) }

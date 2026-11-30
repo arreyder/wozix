@@ -1,0 +1,118 @@
+package a2mon
+
+import (
+	"bytes"
+	"errors"
+	"net"
+	"testing"
+	"time"
+)
+
+func pair(t *testing.T, f *Fake) *Client {
+	t.Helper()
+	a, b := net.Pipe()
+	go f.Serve(b)
+	c := NewClient(a)
+	c.Timeout = 200 * time.Millisecond
+	t.Cleanup(func() { a.Close(); b.Close() })
+	return c
+}
+
+func TestCRCKnownVector(t *testing.T) {
+	// CRC-16/CCITT-FALSE check value for "123456789".
+	if got := CRC16([]byte("123456789")); got != 0x29B1 {
+		t.Fatalf("crc %04X want 29B1", got)
+	}
+}
+
+func TestEncodeEscapesAndDecodeResyncs(t *testing.T) {
+	payload := []byte{0x7E, 0x7D, 0x00, 0xFF}
+	fr := Encode(0x7E, 0x06, payload) // seq itself needs escaping
+	if bytes.Count(fr, []byte{0x7E}) != 1 {
+		t.Fatalf("unescaped $7E inside frame: % X", fr)
+	}
+	var d Decoder
+	// leading garbage + a truncated frame, then the real one
+	stream := append([]byte{0x11, 0x7E, 0x01, 0x02}, fr...)
+	var got *Frame
+	for _, b := range stream {
+		if f := d.Feed(b); f != nil {
+			got = f
+		}
+	}
+	if got == nil || got.Seq != 0x7E || !bytes.Equal(got.Payload, payload) {
+		t.Fatalf("decode: %+v", got)
+	}
+	// corrupt one byte -> dropped and counted
+	bad := append([]byte(nil), fr...)
+	bad[len(bad)-3] ^= 0x01
+	d = Decoder{}
+	for _, b := range bad {
+		if f := d.Feed(b); f != nil {
+			t.Fatal("corrupt frame accepted")
+		}
+	}
+	if d.Bad != 1 {
+		t.Fatalf("bad count %d", d.Bad)
+	}
+}
+
+func TestCommands(t *testing.T) {
+	f := NewFake()
+	c := pair(t, f)
+	h, err := c.Hello()
+	if err != nil || h.Machine() != "Apple IIe (enhanced)" || h.Load != 0x2000 {
+		t.Fatalf("hello %+v %v", h, err)
+	}
+	data := make([]byte, 700) // forces chunking both ways
+	for i := range data {
+		data[i] = byte(i * 13)
+	}
+	if err := c.Poke(0x4000, data, false); err != nil {
+		t.Fatal(err)
+	}
+	got, err := c.Peek(0x4000, len(data), false)
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("peek mismatch %v", err)
+	}
+	var se *StatusError
+	if _, err := c.Peek(0xBFF0, 32, false); !errors.As(err, &se) || se.Status != StIOProt {
+		t.Fatalf("I/O read not refused: %v", err)
+	}
+	if _, err := c.Peek(0xC000, 1, true); err != nil {
+		t.Fatalf("allow_io read refused: %v", err)
+	}
+	if err := c.Poke(0x23F0, []byte{1, 2, 3}, false); !errors.As(err, &se) || se.Status != StSelf {
+		t.Fatalf("self-overwrite not refused: %v", err)
+	}
+	if err := c.Poke(0x0010, []byte{1}, false); !errors.As(err, &se) || se.Status != StSelf {
+		t.Fatalf("monitor ZP overwrite not refused: %v", err)
+	}
+	r, err := c.Call(0x0900, Regs{A: 1, X: 2, Y: 3, P: 0x08})
+	if err != nil || r.A != 1 || r.P&0x08 != 0 || r.P&0x04 == 0 {
+		t.Fatalf("call %+v %v", r, err)
+	}
+	echo := bytes.Repeat([]byte{0x7E, 0x7D, 0x55}, 80)
+	if e, err := c.Echo(echo); err != nil || !bytes.Equal(e, echo) {
+		t.Fatalf("echo %v", err)
+	}
+}
+
+func TestRetryReplaysWithoutReexecuting(t *testing.T) {
+	f := NewFake()
+	dropped := map[byte]bool{}
+	f.DropReply = func(seq byte) bool { // lose the first reply of every request
+		if !dropped[seq] {
+			dropped[seq] = true
+			return true
+		}
+		return false
+	}
+	c := pair(t, f)
+	if err := c.Poke(0x0300, []byte{0xAA}, false); err != nil {
+		t.Fatal(err)
+	}
+	if f.Executions != 1 {
+		t.Fatalf("POKE executed %d times, want 1", f.Executions)
+	}
+}

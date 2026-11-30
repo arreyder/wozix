@@ -18,6 +18,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -192,6 +193,7 @@ type emuCase struct {
 	Env      []string                     // harness variables (A2_CAPS=off, A2_KEY_DELAY=...)
 	Keys     string                       // typed after A2_KEY_DELAY frames
 	Post     func(r *emu.Result) []string // extra checks (replace the mailbox checks)
+	Monitor  bool                         // run `a2mon selftest` against the live serial socket
 }
 
 var emuCases = []emuCase{
@@ -235,6 +237,9 @@ var emuCases = []emuCase{
 		}
 		return bad
 	}},
+	// A2MON resident monitor over an emulated SSC on a TCP socket, driven by
+	// the same host client used for the physical machine.
+	{Name: "a2mon", Frames: 3600, Profile: "live", RomPath: "roms/mame;build/romtest", Monitor: true},
 	{Name: "romdump", Frames: 7200, Profile: "romdump-test", RomPath: "roms/mame;build/romtest", Post: checkRomdump},
 }
 
@@ -338,8 +343,41 @@ func runCase(c emuCase, want map[string]uint16) emuCaseResult {
 		os.MkdirAll(p("build", "romtest", "a2ssc"), 0o755)
 		os.WriteFile(p("build", "romtest", "a2ssc", "341-0065-a.bin"), make([]byte, 2048), 0o644)
 	}
-	r, err := emu.Run(ctx, emu.Options{Root: root, Image: img, OutDir: p("build", "emu", c.Name),
-		Frames: c.Frames, Profile: c.Profile, RomPath: c.RomPath, Env: c.Env, Keys: c.Keys})
+	opts := emu.Options{Root: root, Image: img, OutDir: p("build", "emu", c.Name),
+		Frames: c.Frames, Profile: c.Profile, RomPath: c.RomPath, Env: c.Env, Keys: c.Keys}
+	var mon *exec.Cmd
+	var monOut strings.Builder
+	if c.Monitor {
+		port, err := freePort()
+		if err != nil {
+			res.Status, res.Detail = "fail", err.Error()
+			return res
+		}
+		opts.Network, opts.Port = "host", port
+		os.MkdirAll(opts.OutDir, 0o755)
+		mon = exec.Command(p("build", "tools", "a2mon"), "-listen", fmt.Sprintf("127.0.0.1:%d", port),
+			"-wait", "90s", "-o", p("build", "reports", "a2mon-selftest.json"), "selftest")
+		mon.Stdout, mon.Stderr = &monOut, &monOut
+		if err := mon.Start(); err != nil {
+			res.Status, res.Detail = "fail", err.Error()
+			return res
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	r, err := emu.Run(ctx, opts)
+	if mon != nil {
+		merr := mon.Wait()
+		os.WriteFile(filepath.Join(opts.OutDir, "a2mon-selftest.txt"), []byte(monOut.String()), 0o644)
+		if merr != nil {
+			res.Status, res.Detail = "fail", "a2mon selftest: "+strings.ReplaceAll(strings.TrimSpace(monOut.String()), "\n", " | ")
+			return res
+		}
+		if err == nil {
+			res.Status, res.Pass, res.Detail = "pass", true, fmt.Sprintf("%d selftest steps", strings.Count(monOut.String(), "PASS"))
+			res.Screenshot, res.Screen, res.Switches = r.Screenshot, r.Screen, r.Switches
+			return res
+		}
+	}
 	if err != nil {
 		res.Status, res.Detail = "fail", err.Error()
 		if errors.Is(err, emu.ErrNoROMs) {
@@ -599,4 +637,13 @@ func errOrEmpty(err error) string {
 		return ""
 	}
 	return err.Error()
+}
+
+func freePort() (int, error) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	defer l.Close()
+	return l.Addr().(*net.TCPAddr).Port, nil
 }

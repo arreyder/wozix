@@ -1,0 +1,495 @@
+; A2MON v1 -- management monitor for the Apple IIe over a Super Serial Card.
+; Protocol: docs/architecture/serial-protocol.md (section "v1 as built").
+;
+; Runs as a foreground ProDOS SYS program (A2MON.SYSTEM at $2000) and polls
+; the 6551 directly; the SSC firmware is never used.
+;
+; Frame:  $7E, then escaped body: SEQ CMD LEN PAYLOAD[LEN] CRCLO CRCHI
+;         escape: $7E -> $7D $5E, $7D -> $7D $5D. A raw $7E always restarts.
+;         CRC-16/CCITT-FALSE (poly $1021, init $FFFF) over SEQ..PAYLOAD.
+; Reply:  same SEQ, CMD|$80, payload starts with a status byte.
+; Retry:  a request whose SEQ equals the last executed one is answered
+;         from the cached reply without re-executing (POKE/CALL idempotent).
+; Bad CRC or overlong frames are counted and dropped (host times out, retries).
+
+        .setcpu "65SC02"   ; base CMOS only
+
+.ifndef SLOT
+SLOT = 2
+.endif
+.ifndef RATE
+RATE = $1E                      ; 1 stop, 8 data, internal clock, 9600 baud
+.endif
+
+ACIA_DATA = $C088 + SLOT * 16
+ACIA_STAT = $C089 + SLOT * 16
+ACIA_CMD  = $C08A + SLOT * 16
+ACIA_CTRL = $C08B + SLOT * 16
+
+MAXLEN  = 250                   ; max payload either direction
+PROTO   = 1
+
+ST_OK     = 0
+ST_BADLEN = 1
+ST_IOPROT = 2                   ; range touches $C000-$CFFF without flag
+ST_SELF   = 3                   ; write would hit the monitor itself
+ST_BADCMD = 4
+
+HOME    = $FC58
+COUT    = $FDED
+MBOX    = $0300
+
+        .zeropage
+crc:    .res 2
+ptr:    .res 2
+cnt:    .res 1
+tmp:    .res 1
+lastseq: .res 1
+havelast: .res 1
+rlen:   .res 1                  ; received frame length (bytes in rxbuf)
+tlen:   .res 1                  ; reply payload length
+jmpvec: .res 2
+regp:   .res 1
+endlo:  .res 1
+endhi:  .res 1
+
+        .segment "CODE"
+start:  sei                     ; polled design: keep IRQs off
+        cld
+        lda #$0B                ; no parity, no echo, IRQs off, DTR on
+        sta ACIA_CMD
+        lda #RATE
+        sta ACIA_CTRL
+        stz havelast
+        stz nrx
+        stz nrx+1
+        stz nbad
+        stz nbad+1
+        jsr HOME
+        ldx #0
+@b:     lda banner,x
+        beq @bd
+        ora #$80
+        jsr COUT
+        inx
+        bra @b
+@bd:    ldx #0                  ; mailbox: A2LB / done / tool asm / "A2MON"
+@m:     lda mbdata,x
+        sta MBOX,x
+        inx
+        cpx #mbdata_len
+        bne @m
+
+; ---------------------------------------------------------------- main loop
+serve:  jsr rxframe
+        bcs serve               ; bad frame: drop
+        inc nrx
+        bne :+
+        inc nrx+1
+:       lda havelast
+        beq @new
+        lda rxbuf
+        cmp lastseq
+        bne @new
+        jsr txframe             ; duplicate: replay cached reply
+        bra serve
+@new:   lda rxbuf
+        sta lastseq
+        lda #1
+        sta havelast
+        jsr dispatch
+        jsr txframe
+        bra serve
+
+; ---------------------------------------------------------------- receive
+; rxframe: read one frame into rxbuf; C clear = valid (rlen = bytes).
+rxframe:
+@sync:  jsr getb
+        cmp #$7E
+        bne @sync
+@start: ldx #0
+@next:  jsr getb
+        cmp #$7E
+        beq @start              ; resync
+        cmp #$7D
+        bne @store
+        jsr getb
+        eor #$20
+@store: sta rxbuf,x
+        inx
+        cpx #3
+        bcc @next
+        lda rxbuf+2             ; LEN
+        cmp #MAXLEN+1
+        bcs @bad
+        clc
+        adc #5                  ; SEQ CMD LEN + CRC(2)
+        sta tmp
+        cpx tmp
+        bcc @next
+        stx rlen
+        ; verify CRC over rlen-2 bytes
+        lda rlen
+        sec
+        sbc #2
+        jsr crcbuf_rx
+        ldx rlen
+        lda crc
+        cmp rxbuf-2,x
+        bne @bad
+        lda crc+1
+        cmp rxbuf-1,x
+        bne @bad
+        clc
+        rts
+@bad:   inc nbad
+        bne :+
+        inc nbad+1
+:       sec
+        rts
+
+getb:   lda ACIA_STAT
+        and #$08                ; RDRF
+        beq getb
+        lda ACIA_DATA
+        rts
+
+; crcbuf_rx: crc = CRC16(rxbuf[0..A-1])
+crcbuf_rx:
+        sta cnt
+        jsr crcinit
+        ldx #0
+@l:     cpx cnt
+        beq @d
+        lda rxbuf,x
+        jsr crcbyte
+        inx
+        bra @l
+@d:     rts
+
+crcinit:
+        lda #$FF
+        sta crc
+        sta crc+1
+        rts
+
+; crcbyte: CRC-16/CCITT-FALSE update with A. Preserves X.
+crcbyte:
+        eor crc+1
+        sta crc+1
+        ldy #8
+@l:     asl crc
+        rol crc+1
+        bcc @n
+        lda crc+1
+        eor #$10
+        sta crc+1
+        lda crc
+        eor #$21
+        sta crc
+@n:     dey
+        bne @l
+        rts
+
+; ---------------------------------------------------------------- transmit
+; txframe: send txbuf as SEQ CMD LEN PAYLOAD (txbuf[2] = len) + CRC.
+txframe:
+        lda #$7E
+        jsr putraw
+        lda txbuf+2
+        clc
+        adc #3
+        sta cnt
+        jsr crcinit
+        ldx #0
+@l:     lda txbuf,x
+        jsr crcbyte
+        lda txbuf,x
+        jsr putesc
+        inx
+        cpx cnt
+        bne @l
+        lda crc
+        jsr putesc
+        lda crc+1
+        jmp putesc
+
+putesc: cmp #$7E
+        beq @e
+        cmp #$7D
+        bne putraw
+@e:     pha
+        lda #$7D
+        jsr putraw
+        pla
+        eor #$20
+putraw: pha
+@w:     lda ACIA_STAT
+        and #$10                ; TDRE
+        beq @w
+        pla
+        sta ACIA_DATA
+        rts
+
+; ---------------------------------------------------------------- dispatch
+; Request payload starts at rxbuf+3; reply payload is built at txbuf+3.
+dispatch:
+        lda rxbuf
+        sta txbuf
+        lda rxbuf+1
+        ora #$80
+        sta txbuf+1
+        lda #1
+        sta tlen                ; status byte only, by default
+        lda rxbuf+1
+        cmp #1
+        beq cmd_hello
+        cmp #2
+        beq cmd_peek_j
+        cmp #3
+        beq cmd_poke_j
+        cmp #4
+        beq cmd_call_j
+        cmp #5
+        beq cmd_status_j
+        cmp #6
+        beq cmd_echo_j
+        lda #ST_BADCMD
+reply:  sta txbuf+3
+        lda tlen
+        sta txbuf+2
+        rts
+cmd_peek_j:   jmp cmd_peek
+cmd_poke_j:   jmp cmd_poke
+cmd_call_j:   jmp cmd_call
+cmd_status_j: jmp cmd_status
+cmd_echo_j:   jmp cmd_echo
+
+; HELLO -> status, proto, machine id ($FBB3, $FBC0), slot, load lo/hi,
+;          end lo/hi, maxlen
+cmd_hello:
+        lda #PROTO
+        sta txbuf+4
+        lda $FBB3
+        sta txbuf+5
+        lda $FBC0
+        sta txbuf+6
+        lda #SLOT
+        sta txbuf+7
+        lda #<start
+        sta txbuf+8
+        lda #>start
+        sta txbuf+9
+        lda #<mon_end
+        sta txbuf+10
+        lda #>mon_end
+        sta txbuf+11
+        lda #MAXLEN
+        sta txbuf+12
+        lda #10
+        sta tlen
+        lda #ST_OK
+        jmp reply
+
+; range check helpers. In: ptr = start, A = length (>=1), rxbuf+5 = flags.
+; Sets endlo/endhi = start+len-1. C set = refused (A = status).
+chkrange:
+        clc
+        adc ptr
+        sta endlo
+        lda ptr+1
+        adc #0
+        sta endhi
+        lda endlo               ; end = start + len - 1
+        bne :+
+        dec endhi
+:       dec endlo
+        lda endhi
+        cmp ptr+1
+        bcc @wrap               ; wrapped past $FFFF
+        lda rxbuf+5
+        and #1
+        bne @ok                 ; allow_io
+        ; overlap with $C000-$CFFF: start <= $CFFF && end >= $C000
+        lda ptr+1
+        cmp #$D0
+        bcs @ok
+        lda endhi
+        cmp #$C0
+        bcc @ok
+        lda #ST_IOPROT
+        sec
+        rts
+@wrap:  lda #ST_BADLEN
+        sec
+        rts
+@ok:    clc
+        rts
+
+; PEEK addr(2) len(1) flags(1)
+cmd_peek:
+        lda rxbuf+2
+        cmp #4
+        bne @badlen
+        lda rxbuf+3
+        sta ptr
+        lda rxbuf+4
+        sta ptr+1
+        lda rxbuf+5             ; len field sits before flags: re-map
+        pha
+        lda rxbuf+6             ; flags
+        sta rxbuf+5
+        pla
+        beq @badlen
+        cmp #MAXLEN
+        bcs @badlen
+        sta cnt
+        jsr chkrange
+        bcs @rep
+        ldy #0
+@c:     lda (ptr),y
+        sta txbuf+4,y
+        iny
+        cpy cnt
+        bne @c
+        lda cnt
+        inc a
+        sta tlen
+        lda #ST_OK
+@rep:   jmp reply
+@badlen: lda #ST_BADLEN
+        jmp reply
+
+; POKE addr(2) flags(1) data[n]
+cmd_poke:
+        lda rxbuf+2
+        sec
+        sbc #3
+        beq @badlen
+        bcc @badlen
+        sta cnt
+        lda rxbuf+3
+        sta ptr
+        lda rxbuf+4
+        sta ptr+1
+        lda cnt
+        jsr chkrange            ; flags already at rxbuf+5
+        bcs @rep
+        ; refuse overlap with the monitor image start..mon_end-1 and its ZP
+        lda ptr+1               ; start <= mon_end-1 ?
+        cmp #>mon_end
+        bcc @s1
+        bne @zp
+        lda ptr
+        cmp #<mon_end
+        bcs @zp
+@s1:    lda endhi               ; end >= start_of_monitor ?
+        cmp #>start
+        bcc @zp
+        bne @self
+        lda endlo
+        cmp #<start
+        bcs @self
+@zp:    lda ptr+1               ; zero page $06-$1F used by the monitor
+        bne @go
+        lda ptr
+        cmp #$20
+        bcs @go
+        lda endhi
+        bne @self
+        lda endlo
+        cmp #$06
+        bcs @self
+@go:    ldy #0
+@c:     lda rxbuf+6,y
+        sta (ptr),y
+        iny
+        cpy cnt
+        bne @c
+        lda #ST_OK
+@rep:   jmp reply
+@self:  lda #ST_SELF
+        jmp reply
+@badlen: lda #ST_BADLEN
+        jmp reply
+
+; CALL addr(2) A X Y P -> status A X Y P S
+cmd_call:
+        lda rxbuf+2
+        cmp #6
+        bne @badlen
+        lda rxbuf+3
+        sta jmpvec
+        lda rxbuf+4
+        sta jmpvec+1
+        lda rxbuf+8
+        and #$F7                ; never enter with decimal mode set by mistake?
+        ora #$04                ; keep I set (polled monitor)
+        pha
+        lda rxbuf+5
+        ldx rxbuf+6
+        ldy rxbuf+7
+        plp
+        jsr @go
+        php
+        sta txbuf+4
+        stx txbuf+5
+        sty txbuf+6
+        pla
+        sta txbuf+7
+        tsx
+        stx txbuf+8
+        cld
+        sei
+        lda #6
+        sta tlen
+        lda #ST_OK
+        jmp reply
+@go:    jmp (jmpvec)
+@badlen: lda #ST_BADLEN
+        jmp reply
+
+; STATUS -> status, frames ok (2), frames bad (2), S, last seq
+cmd_status:
+        lda nrx
+        sta txbuf+4
+        lda nrx+1
+        sta txbuf+5
+        lda nbad
+        sta txbuf+6
+        lda nbad+1
+        sta txbuf+7
+        tsx
+        stx txbuf+8
+        lda lastseq
+        sta txbuf+9
+        lda #7
+        sta tlen
+        lda #ST_OK
+        jmp reply
+
+; ECHO payload -> status, payload
+cmd_echo:
+        ldx #0
+@c:     cpx rxbuf+2
+        beq @d
+        lda rxbuf+3,x
+        sta txbuf+4,x
+        inx
+        bra @c
+@d:     inx
+        stx tlen
+        lda #ST_OK
+        jmp reply
+
+        .segment "RODATA"
+banner: .byte "A2MON 1 READY (SSC SLOT ", '0'+SLOT, ", 9600 8N1)", $0D, 0
+mbdata: .byte "A2LB", 2, 0, 0, 1, "A2MON"
+mbdata_len = * - mbdata
+
+        .segment "DATA"
+nrx:    .res 2
+nbad:   .res 2
+rxbuf:  .res MAXLEN + 6
+txbuf:  .res MAXLEN + 6
+mon_end:

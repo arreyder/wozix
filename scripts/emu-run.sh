@@ -2,7 +2,9 @@
 # Run one headless MAME session against a disk image and collect results.
 #
 #   emu-run.sh -i IMAGE.po -o OUTDIR [-p PROFILE] [-f FRAMES] [-k KEYS] [-t SECONDS]
-#              [-m START:LEN,...] [-e A2_VAR=VALUE]...
+#              [-m START:LEN,...] [-e A2_VAR=VALUE]... [-N none|host] [-P PORT]
+# -N host is only for profiles whose bitbanger connects to a 127.0.0.1
+# listener on the host (MAME opens no listening sockets itself).
 #
 # PROFILE names a file in emulator/mame/profiles/ (default: target), which
 # holds the MAME slot arguments. Outputs (see emulator/mame/harness.lua):
@@ -14,6 +16,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 img="" out="" profile="target" frames=600 keys="" secs=120 memdumps=""
 extra_env=()
+network=none port="" cname="" speed=""
 while (($#)); do
   case "$1" in
     -i) img=$2; shift 2 ;;
@@ -24,6 +27,10 @@ while (($#)); do
     -t) secs=$2; shift 2 ;;
     -m) memdumps=$2; shift 2 ;;
     -e) extra_env+=(-e "$2"); shift 2 ;;   # harness env, e.g. -e A2_CAPS=off -e A2_KEY_DELAY=900
+    -N) network=$2; shift 2 ;;              # docker network: none (default) or host (live serial socket)
+    -P) port=$2; shift 2 ;;                 # substituted for @PORT@ in the profile
+    -n) cname=$2; shift 2 ;;                # docker container name
+    -T) speed=$2; shift 2 ;;                # throttle at N x real time (live sessions)
     *) echo "emu-run: unknown arg $1" >&2; exit 2 ;;
   esac
 done
@@ -42,17 +49,23 @@ mapfile -t slots < <(grep -v '^\s*#' "$ROOT/emulator/mame/profiles/$profile" | t
 for i in "${!slots[@]}"; do
   [[ ${slots[$i]} == '""' ]] && slots[$i]=""
   slots[$i]=${slots[$i]//@OUT@/$(rel "$out")}   # per-run paths (e.g. serial capture)
+  slots[$i]=${slots[$i]//@PORT@/$port}
 done
 ROMPATH="${MAME_ROMPATH:-roms/mame}"
+timing=(-nothrottle)
+[[ -n $speed ]] && timing=(-throttle -speed "$speed")
 
 MAME_IMAGE="${MAME_IMAGE:-apple2-lab:dev}"
 set +e
-timeout $((secs + 30)) docker run --rm --network none -u "$(id -u):$(id -g)" -e HOME=/tmp \
+[[ $network == none || $network == host ]] || { echo "emu-run: network must be none or host" >&2; exit 2; }
+name_args=()
+[[ -n $cname ]] && name_args=(--name "$cname")
+timeout $((secs + 30)) docker run --rm "${name_args[@]}" --network "$network" -u "$(id -u):$(id -g)" -e HOME=/tmp \
   -e A2_OUT="/work/$(rel "$out")" -e A2_FRAMES="$frames" -e A2_KEYS="$keys" \
   -e A2_MEMDUMPS="$memdumps" "${extra_env[@]}" \
   -v "$ROOT:/work" -w /work "$MAME_IMAGE" \
   mame apple2ee -rompath "$ROMPATH" "${slots[@]}" -hard "$(rel "$hdv")" \
-    -video none -sound none -nothrottle -skip_gameinfo -nomouse \
+    -video none -sound none "${timing[@]}" -skip_gameinfo -nomouse \
     -seconds_to_run "$secs" -snapshot_directory "$(rel "$out")" -snapname snap \
     -autoboot_script emulator/mame/harness.lua >"$out/mame.log" 2>&1
 rc=$?
