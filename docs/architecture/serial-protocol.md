@@ -3,8 +3,7 @@
 Status: **v1 implemented and emulator-verified** (`firmware/a2mon/a2mon.s`,
 host `internal/a2mon`, CLI `cmd/a2mon`). The section "v1 as built" is
 normative; the rest of this page records the fuller design, parts of which
-(STATUS uptime, RAMWORKS, MLI pass-through, BOOT, fault reporting) are
-still future work. Nothing has run on a real 6551 yet.
+(STATUS uptime, RAMWORKS, resident fault reporting) are still future work. Nothing has run on a real 6551 yet.
 
 ## v1 as built
 
@@ -16,8 +15,11 @@ still future work. Nothing has run on a real 6551 yet.
 | reply | same SEQ, `CMD|$80`, payload = status byte + data |
 | retries | same SEQ -> cached reply replayed, never re-executed (POKE/CALL idempotent) |
 | link | 9600 8N1, no flow control, 6551 driven directly (SSC firmware unused) |
-| commands | `$01` HELLO, `$02` PEEK addr len flags, `$03` POKE addr flags data, `$04` CALL addr A X Y P, `$05` STATUS, `$06` ECHO |
-| status | 0 ok, 1 bad length, 2 range touches $C000-$CFFF without flag bit 0, 3 write over the monitor (image or ZP $06-$1F), 4 unknown command |
+| commands | `$01` HELLO, `$02` PEEK addr len flags, `$03` POKE addr flags data, `$04` CALL addr A X Y P, `$05` STATUS, `$06` ECHO, `$08` MLI call parmlist, `$09` BOOT slot (MLI and BOOT: foreground build only) |
+| status | 0 ok, 1 bad length, 2 range touches $C000-$CFFF without flag bit 0, 3 write over the monitor (image or ZP $06-$1F), 4 unknown command, 5 FAULT (BRK in CALLed code), 6 not available in this build |
+| FAULT | foreground: the monitor hooks BRKV ($03F0); the ROM's BREAK routine saves the registers, the hook unwinds to the CALL and replies status 5 + PC lo, PC hi, A, X, Y, P, S (PC = the BRK's address + 2, as the Monitor reports it). The monitor stays usable. The resident build does not hook BRK |
+| MLI | `call(1) parmlist(1-64)`: the list is copied into the monitor, `JSR $BF00` runs, reply = status, MLI error (0 = ok), parmlist as the MLI left it. Pointers inside it address target memory (POKE buffers first, PEEK results after). Refused (6) by the resident build: MLI from interrupt context is unsafe |
+| BOOT | `slot(1-7)`: reply first, then ROM + slot ROMs mapped and `JMP $Cn00`; the monitor is gone afterwards |
 | HELLO | proto, machine id ($FBB3, $FBC0), slot, monitor start/end, max payload, flags (bit 0 = resident) |
 | CALL | P forced to I set, D clear; returns A X Y P S |
 
@@ -43,7 +45,10 @@ Measured lesson: the first resident build swapped zero page on every byte
 an RX capture ring showed 6 of 10 bytes surviving. Keep the per-byte path
 short.
 
-Verification: `a2test emu` cases `a2mon` (8 steps) and `a2monr` (9 steps,
+Verification: `a2test emu` cases `a2mon` (12 steps, including a BRK fault
+with the exact register record, CALL after a fault, MLI GET_PREFIX, and
+BOOT 7 followed by a fresh HELLO from the restarted monitor) and `a2monr`
+(10 steps, including the MLI refusal,
 including live PEEK of a running Applesoft program's counter and a host
 POKE that ends its loop), both through MAME's SSC + null modem on a TCP
 socket. Host client unit tests run against a Go fake with identical

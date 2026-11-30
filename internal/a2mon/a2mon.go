@@ -21,15 +21,19 @@ const (
 	CmdCall   = 0x04
 	CmdStatus = 0x05
 	CmdEcho   = 0x06
+	CmdMLI    = 0x08 // foreground build only
+	CmdBoot   = 0x09 // foreground build only
 )
 
 // Status codes.
 const (
-	StOK     = 0
-	StBadLen = 1
-	StIOProt = 2
-	StSelf   = 3
-	StBadCmd = 4
+	StOK      = 0
+	StBadLen  = 1
+	StIOProt  = 2
+	StSelf    = 3
+	StBadCmd  = 4
+	StFault   = 5 // CALLed code hit BRK; data = fault record
+	StUnavail = 6 // command not available in this build (resident)
 )
 
 // MaxPayload is the largest payload in either direction.
@@ -42,10 +46,24 @@ const MaxPeek = MaxPayload - 1
 type StatusError struct {
 	Cmd    byte
 	Status byte
+	Data   []byte // reply bytes after the status
 }
 
 var statusNames = map[byte]string{StBadLen: "bad length", StIOProt: "range touches $C000-$CFFF (set allow_io)",
-	StSelf: "write would overwrite the monitor", StBadCmd: "unknown command"}
+	StSelf: "write would overwrite the monitor", StBadCmd: "unknown command",
+	StFault: "BRK in called code", StUnavail: "not available in this build (resident monitor)"}
+
+// Fault is a BRK reported by CALL: registers as the ROM's BREAK routine
+// saved them. PC is the Monitor's PCL/PCH (the BRK's address + 2).
+type Fault struct {
+	PC            uint16
+	A, X, Y, P, S byte
+}
+
+func (f *Fault) Error() string {
+	return fmt.Sprintf("a2mon: BRK in called code: PC=$%04X A=$%02X X=$%02X Y=$%02X P=$%02X S=$%02X",
+		f.PC, f.A, f.X, f.Y, f.P, f.S)
+}
 
 func (e *StatusError) Error() string {
 	return fmt.Sprintf("a2mon cmd %#02x: status %d (%s)", e.Cmd, e.Status, statusNames[e.Status])
@@ -211,7 +229,7 @@ func (c *Client) Do(cmd byte, payload []byte) ([]byte, error) {
 					return nil, errors.New("a2mon: empty reply")
 				}
 				if f.Payload[0] != StOK {
-					return nil, &StatusError{Cmd: cmd, Status: f.Payload[0]}
+					return nil, &StatusError{Cmd: cmd, Status: f.Payload[0], Data: f.Payload[1:]}
 				}
 				return f.Payload[1:], nil
 			case <-deadline:
@@ -307,6 +325,11 @@ type Regs struct {
 // Call JSRs to addr with the given registers and returns them after RTS.
 func (c *Client) Call(addr uint16, in Regs) (Regs, error) {
 	p, err := c.Do(CmdCall, []byte{byte(addr), byte(addr >> 8), in.A, in.X, in.Y, in.P})
+	var se *StatusError
+	if errors.As(err, &se) && se.Status == StFault && len(se.Data) >= 7 {
+		d := se.Data
+		return Regs{}, &Fault{PC: uint16(d[0]) | uint16(d[1])<<8, A: d[2], X: d[3], Y: d[4], P: d[5], S: d[6]}
+	}
 	if err != nil {
 		return Regs{}, err
 	}
@@ -336,3 +359,31 @@ func (c *Client) Status() (*Stats, error) {
 }
 
 func (c *Client) Echo(b []byte) ([]byte, error) { return c.Do(CmdEcho, b) }
+
+// MLI runs a ProDOS MLI call with the given parameter list (1-64 bytes) on
+// the target and returns the MLI error code (0 = success) and the
+// parameter list as the MLI left it. Pointers inside parm address target
+// memory: Poke buffers first, Peek results after. Foreground build only.
+func (c *Client) MLI(call byte, parm []byte) (byte, []byte, error) {
+	if len(parm) < 1 || len(parm) > 64 {
+		return 0, nil, errors.New("a2mon: MLI parameter list must be 1-64 bytes")
+	}
+	p, err := c.Do(CmdMLI, append([]byte{call}, parm...))
+	if err != nil {
+		return 0, nil, err
+	}
+	if len(p) != len(parm)+1 {
+		return 0, nil, fmt.Errorf("a2mon: MLI reply has %d bytes, want %d", len(p), len(parm)+1)
+	}
+	return p[0], p[1:], nil
+}
+
+// Boot hands the machine to slot's boot ROM ($Cn00) after acknowledging.
+// The monitor is gone afterwards. Foreground build only.
+func (c *Client) Boot(slot int) error {
+	if slot < 1 || slot > 7 {
+		return errors.New("a2mon: slot must be 1-7")
+	}
+	_, err := c.Do(CmdBoot, []byte{byte(slot)})
+	return err
+}

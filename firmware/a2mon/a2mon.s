@@ -45,6 +45,11 @@ ST_BADLEN = 1
 ST_IOPROT = 2                   ; range touches $C000-$CFFF without flag
 ST_SELF   = 3                   ; write would hit the monitor itself
 ST_BADCMD = 4
+ST_FAULT  = 5                   ; CALLed code hit BRK; payload = fault record
+ST_UNAVAIL = 6                  ; command not available in this build
+BRKV      = $03F0               ; ROM BREAK jumps through here (regs saved)
+MON_PCL   = $3A                 ; ...where the Monitor's BREAK routine left them
+MON_A     = $45                 ; A5H, XREG, YREG, STATUS, SPNT follow
 
 HOME    = $FC58
 PRBYTE  = $FDDA
@@ -198,6 +203,10 @@ zpswap: ldx #ZPLEN-1
         .segment "CODE"
 start:  sei                     ; polled design: keep IRQs off
         cld
+        lda #<brkhook           ; BRK in CALLed code reports a fault
+        sta BRKV
+        lda #>brkhook
+        sta BRKV+1
         lda #$0B                ; no parity, no echo, IRQs off, DTR on
         sta ACIA_CMD
         lda #RATE
@@ -233,6 +242,102 @@ getb:   lda ACIA_STAT
         beq getb
         lda ACIA_DATA
         rts
+
+; BRK inside CALLed code: the ROM's BREAK routine saved PC ($3A/$3B) and
+; A X Y P S ($45-$49) and jumped through BRKV. Unwind to the CALL and reply
+; FAULT: status, PC lo, PC hi, A, X, Y, P, S.
+brkhook:
+        cld
+        sei
+        sta $C006               ; SETSLOTCXROM (the ROM IRQ path set INTCXROM)
+        ldx callsp
+        txs
+        ldx #0
+@f:     lda MON_PCL,x           ; $3A $3B
+        sta txbuf+4,x
+        inx
+        cpx #2
+        bne @f
+        ldx #0
+@r:     lda MON_A,x             ; $45-$49
+        sta txbuf+6,x
+        inx
+        cpx #5
+        bne @r
+        lda #8                  ; status + PCL PCH A X Y P S
+        sta tlen
+        lda #ST_FAULT
+        jmp reply
+
+; MLI call(1) parmlist[1..MLIMAX]: copy the parameter list, run the call,
+; reply status, MLI error (0 = ok), parmlist as the MLI left it. Pointers
+; inside the list address the target's memory: POKE buffers first.
+MLIMAX = 64
+cmd_mli:
+        lda rxbuf+2
+        sec
+        sbc #1
+        beq @bad
+        cmp #MLIMAX+1
+        bcs @bad
+        sta cnt
+        lda rxbuf+3
+        sta @call
+        ldx #0
+@c:     lda rxbuf+4,x
+        sta mliparm,x
+        inx
+        cpx cnt
+        bne @c
+        jsr MLI
+@call:  .byte 0                 ; patched above
+        .word mliparm
+        sta txbuf+4             ; A = error code (0 on success)
+        cld
+        sei
+        ldx #0
+@o:     lda mliparm,x
+        sta txbuf+5,x
+        inx
+        cpx cnt
+        bne @o
+        inx                     ; + error byte + status byte
+        inx
+        stx tlen
+        lda #ST_OK
+        jmp reply
+@bad:   lda #ST_BADLEN
+        jmp reply
+
+; BOOT slot(1-7): reply first (handle sends it), then jump to $Cn00 with
+; ROM/slot ROMs mapped. The monitor is gone afterwards.
+cmd_boot:
+        lda rxbuf+2
+        cmp #1
+        bne @bad
+        lda rxbuf+3
+        beq @bad
+        cmp #8
+        bcs @bad
+        ora #$C0
+        sta bootpage
+        lda #ST_OK
+        jmp reply
+@bad:   lda #ST_BADLEN
+        jmp reply
+
+; after the BOOT reply is on the wire
+doboot: ldx #0                  ; let the last byte leave the 6551
+@w:     dex
+        bne @w
+        lda $C082               ; ROM read, no LC write
+        sta $C006               ; slot ROMs
+        sta $C00A               ; internal $C3 ROM (80-col firmware)
+        lda #0
+        sta jmpvec
+        lda bootpage
+        sta jmpvec+1
+        jmp (jmpvec)
 .endif
 
 ; ---------------------------------------------------------------- handle
@@ -250,8 +355,18 @@ handle: inc nrx
         sta lastseq
         lda #1
         sta havelast
+.ifndef RESIDENT
+        stz bootpage
+        jsr dispatch
+        jsr txframe
+        lda bootpage
+        beq @r
+        jmp doboot
+@r:     rts
+.else
         jsr dispatch
         jmp txframe
+.endif
 
 ; ---------------------------------------------------------------- receive
 ; feed: one received byte in A. Uses only absolute memory and X (no zero
@@ -418,6 +533,10 @@ dispatch:
         beq cmd_status_j
         cmp #6
         beq cmd_echo_j
+        cmp #8
+        beq cmd_mli_j
+        cmp #9
+        beq cmd_boot_j
         lda #ST_BADCMD
 reply:  sta txbuf+3
         lda tlen
@@ -428,6 +547,15 @@ cmd_poke_j:   jmp cmd_poke
 cmd_call_j:   jmp cmd_call
 cmd_status_j: jmp cmd_status
 cmd_echo_j:   jmp cmd_echo
+.ifdef RESIDENT
+cmd_mli_j:                      ; MLI from interrupt context is unsafe, and
+cmd_boot_j:                     ; BOOT would pull the rug from the program
+        lda #ST_UNAVAIL
+        jmp reply
+.else
+cmd_mli_j:    jmp cmd_mli
+cmd_boot_j:   jmp cmd_boot
+.endif
 
 ; HELLO -> status, proto, machine id ($FBB3, $FBC0), slot, load lo/hi,
 ;          end lo/hi, maxlen, flags (bit 0 = resident/IRQ context)
@@ -603,6 +731,11 @@ cmd_call:
         and #$F7                ; never enter with decimal mode set by mistake?
         ora #$04                ; keep I set (polled monitor)
         pha
+.ifndef RESIDENT
+        tsx                     ; S before the JSR: the BRK hook unwinds to
+        inx                     ; here (+1: the P byte pushed above)
+        stx callsp
+.endif
         lda rxbuf+5
         ldx rxbuf+6
         ldy rxbuf+7
@@ -688,6 +821,9 @@ mbdata: .byte "A2LB", 2, 0, 0, 1, "A2MON"
 mbdata_len = * - mbdata
 
         .segment "DATA"
+callsp: .byte 0                 ; S at CALL (BRK hook unwinds to it)
+bootpage: .byte 0               ; nonzero: BOOT this $Cn page after replying
+mliparm: .res 64
 rstate: .byte 0
 resc:   .byte 0
 ridx:   .byte 0

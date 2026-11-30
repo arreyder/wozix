@@ -258,6 +258,86 @@ func selftest(c *a2mon.Client, h *a2mon.Hello, resident bool) report {
 		}
 		return "", err
 	})
+	if !resident {
+		run("fault: BRK in called code", func() (string, error) {
+			// LDA #$5A ; LDX #$A5 ; BRK ; signature byte
+			if err := c.Poke(0x0390, []byte{0xA9, 0x5A, 0xA2, 0xA5, 0x00, 0x00}, false); err != nil {
+				return "", err
+			}
+			_, err := c.Call(0x0390, a2mon.Regs{Y: 0x33})
+			var f *a2mon.Fault
+			if !errors.As(err, &f) {
+				return "", fmt.Errorf("expected a fault, got %v", err)
+			}
+			if f.A != 0x5A || f.X != 0xA5 || f.Y != 0x33 || f.PC != 0x0396 {
+				return "", fmt.Errorf("fault record %+v (want A=5A X=A5 Y=33 PC=$0396)", *f)
+			}
+			return f.Error(), nil
+		})
+		run("call after a fault", func() (string, error) {
+			r, err := c.Call(0x0380, a2mon.Regs{Y: 0x20})
+			if err == nil && (r.A != 0x42 || r.Y != 0x21) {
+				err = fmt.Errorf("registers %+v", r)
+			}
+			return fmt.Sprintf("%+v", r), err
+		})
+		run("mli GET_PREFIX", func() (string, error) {
+			e, _, err := c.MLI(0xC7, []byte{1, 0x00, 0x0A}) // buffer $0A00
+			if err != nil {
+				return "", err
+			}
+			if e != 0 {
+				return "", fmt.Errorf("MLI error $%02X", e)
+			}
+			b, err := c.Peek(0x0A00, 1, false)
+			if err != nil {
+				return "", err
+			}
+			n := int(b[0])
+			if n == 0 || n > 64 {
+				return "", fmt.Errorf("prefix length %d", n)
+			}
+			b, err = c.Peek(0x0A01, n, false)
+			if err == nil && b[0] != '/' {
+				err = fmt.Errorf("prefix %q", b)
+			}
+			return string(b), err
+		})
+	} else {
+		run("mli refused (resident)", func() (string, error) {
+			_, _, err := c.MLI(0xC7, []byte{1, 0x00, 0x0A})
+			var se *a2mon.StatusError
+			if errors.As(err, &se) && se.Status == a2mon.StUnavail {
+				return "refused as expected", nil
+			}
+			return "", fmt.Errorf("expected 'not available', got %v", err)
+		})
+	}
+	if !resident {
+		// last: the monitor is gone after BOOT; the a2mon disk autostarts
+		// A2MON.SYSTEM again, so a fresh HELLO proves the boot happened
+		run("boot slot 7, monitor comes back", func() (string, error) {
+			if err := c.Boot(7); err != nil {
+				return "", err
+			}
+			c.Retries = 0
+			deadline := time.Now().Add(60 * time.Second)
+			for time.Now().Before(deadline) {
+				h2, err := c.Hello()
+				if err == nil {
+					st, err := c.Status()
+					if err != nil {
+						return "", err
+					}
+					if st.FramesOK > 3 {
+						return "", fmt.Errorf("frame counter %d: the monitor did not restart", st.FramesOK)
+					}
+					return fmt.Sprintf("back after reboot (%s, frames since boot %d)", h2.Machine(), st.FramesOK), nil
+				}
+			}
+			return "", errors.New("no HELLO within 60 s of BOOT")
+		})
+	}
 	return rep
 }
 

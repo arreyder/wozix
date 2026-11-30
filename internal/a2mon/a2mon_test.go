@@ -135,3 +135,35 @@ func TestClosedLinkFailsEveryCallFast(t *testing.T) {
 		}
 	}
 }
+
+func TestFaultMLIBoot(t *testing.T) {
+	fk := NewFake()
+	fk.FaultOnBRK = true
+	c := pair(t, fk)
+	// $0900 holds 0 (BRK) in a fresh fake: CALL reports the fault
+	_, err := c.Call(0x0900, Regs{A: 0x12, X: 0x34, Y: 0x56})
+	var f *Fault
+	if !errors.As(err, &f) || f.PC != 0x0902 || f.A != 0x12 || f.X != 0x34 || f.Y != 0x56 {
+		t.Fatalf("fault: %v", err)
+	}
+	if err := c.Poke(0x0900, []byte{0x60}, false); err != nil { // RTS
+		t.Fatal(err)
+	}
+	if _, err := c.Call(0x0900, Regs{}); err != nil {
+		t.Fatalf("call after poking RTS: %v", err)
+	}
+	e, parm, err := c.MLI(0xC7, []byte{1, 0x00, 0x0A})
+	if err != nil || e != 0 || len(parm) != 3 {
+		t.Fatalf("mli: %d %v %v", e, parm, err)
+	}
+	b, err := c.Peek(0x0A00, 7, false)
+	if err != nil || string(b[1:]) != "/FAKE/" {
+		t.Fatalf("prefix %q %v", b, err)
+	}
+	if err := c.Boot(0); err == nil {
+		t.Fatal("slot 0 accepted")
+	}
+	if err := c.Boot(7); err != nil {
+		t.Fatal(err)
+	}
+}

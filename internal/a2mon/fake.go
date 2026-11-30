@@ -9,6 +9,7 @@ import (
 // protection, length limits) so the client can be tested without MAME.
 type Fake struct {
 	Mem        [65536]byte
+	FaultOnBRK bool // CALL to a $00 byte reports a fault (else: immediate RTS)
 	MonStart   uint16
 	MonEnd     uint16 // exclusive
 	Executions int    // commands actually executed (not replayed)
@@ -98,11 +99,31 @@ func (f *Fake) exec(fr *Frame) []byte {
 		}
 		copy(f.Mem[a:], data)
 		return []byte{StOK}
-	case CmdCall:
+	case CmdCall: // BRK at the target faults; otherwise RTS at once
 		if len(p) != 6 {
 			return []byte{StBadLen}
 		}
+		if addr := uint16(p[0]) | uint16(p[1])<<8; f.FaultOnBRK && f.Mem[addr] == 0x00 {
+			pc := addr + 2 // the ROM's BREAK reports BRK + 2
+			return []byte{StFault, byte(pc), byte(pc >> 8), p[2], p[3], p[4], p[5] | 0x10, 0xF5}
+		}
 		return []byte{StOK, p[2], p[3], p[4], (p[5] &^ 0x08) | 0x04, 0xF0}
+	case CmdMLI: // GET_PREFIX ($C7) writes "/FAKE/"; everything else: MLI error $01
+		if len(p) < 2 || len(p) > 65 {
+			return []byte{StBadLen}
+		}
+		parm := append([]byte(nil), p[1:]...)
+		if p[0] == 0xC7 && len(parm) >= 3 && parm[0] == 1 {
+			buf := uint16(parm[1]) | uint16(parm[2])<<8
+			copy(f.Mem[buf:], append([]byte{6}, "/FAKE/"...))
+			return append([]byte{StOK, 0}, parm...)
+		}
+		return append([]byte{StOK, 0x01}, parm...)
+	case CmdBoot:
+		if len(p) != 1 || p[0] < 1 || p[0] > 7 {
+			return []byte{StBadLen}
+		}
+		return []byte{StOK}
 	case CmdStatus:
 		return []byte{StOK, byte(f.ok), byte(f.ok >> 8), byte(f.bad), byte(f.bad >> 8), 0xF0, f.lastSeq}
 	case CmdEcho:
