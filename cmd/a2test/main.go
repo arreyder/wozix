@@ -227,6 +227,30 @@ var emuCases = []emuCase{
 			}
 			return bad
 		}},
+	// Process capacity: 30 background sleeps + `ps | wc -l`. Stock v1.0
+	// runs out of banks (fixed 14-bank list); the locally patched kernel
+	// (third_party/patches/maux, os/maux/build.sh patched) probes banks and
+	// must run all of them: 30 sleeps + init, idle, sh, ps, wc = 35 rows.
+	{Name: "maux-procs-stock", Frames: 1200, Disk: "third_party/cache/maux-1.0.po",
+		Env: mauxProcEnv, Keys: mauxProcKeys(), Post: func(r *emu.Result) []string {
+			if !strings.Contains(r.ScreenText(), "sh: no more processes") {
+				return []string{"expected stock maux to run out of banks"}
+			}
+			return nil
+		}},
+	{Name: "maux-procs-patched", Frames: 1200, Disk: "build/disks/maux-patched.po",
+		Env: mauxProcEnv, Keys: mauxProcKeys(), Post: func(r *emu.Result) []string {
+			lines := r.Screen
+			for i, l := range lines {
+				if strings.HasSuffix(l, "$ ps | wc -l") && i+1 < len(lines) {
+					if strings.TrimSpace(lines[i+1]) == "36" {
+						return nil
+					}
+					return []string{fmt.Sprintf("ps | wc -l printed %q, want 36", lines[i+1])}
+				}
+			}
+			return []string{"ps | wc -l line not found on screen"}
+		}},
 	// A2osX 0.95 stable image (padded): boots to its shell as ROOT.
 	{Name: "a2osx", Frames: 2400, Post: func(r *emu.Result) []string {
 		var bad []string
@@ -258,6 +282,12 @@ var emuCases = []emuCase{
 	// the same host client used for the physical machine.
 	{Name: "a2mon", Frames: 3600, Profile: "live", RomPath: "roms/mame;build/romtest", Monitor: true},
 	{Name: "romdump", Frames: 7200, Profile: "romdump-test", RomPath: "roms/mame;build/romtest", Post: checkRomdump},
+}
+
+var mauxProcEnv = []string{"A2_CAPS=off", "A2_KEY_DELAY=1200", "A2_POST_FRAMES=3600"}
+
+func mauxProcKeys() string {
+	return strings.Repeat("sleep 300 &\r", 30) + "ps | wc -l\r"
 }
 
 func checkRomdump(r *emu.Result) []string {

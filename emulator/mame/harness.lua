@@ -82,6 +82,8 @@ local function screen_char(b)
   return string.char(c)
 end
 
+local complete = false
+
 local function capture()
   local lines = {}
   for r = 0, 23 do
@@ -122,8 +124,8 @@ local function capture()
   for _, l in ipairs(lines) do jl[#jl + 1] = json_str(l) end
   local f2 = io.open(out .. "/result.json", "w")
   f2:write(string.format(
-    '{"frames":%d,"emu_time":%.6f,"cpu_clock":%d,"pc":%d,"mailbox_addr":%d,"mailbox":"%s","marks":[%s],"switches":{%s},"text40":[%s]}\n',
-    frame, machine.time:as_double(), cpu_clock, cpu.state["PC"].value, mailbox,
+    '{"complete":%s,"frames":%d,"emu_time":%.6f,"cpu_clock":%d,"pc":%d,"mailbox_addr":%d,"mailbox":"%s","marks":[%s],"switches":{%s},"text40":[%s]}\n',
+    complete and "true" or "false", frame, machine.time:as_double(), cpu_clock, cpu.state["PC"].value, mailbox,
     table.concat(mb), table.concat(marks, ","), table.concat(sw, ","), table.concat(jl, ",")))
   f2:close()
 
@@ -172,7 +174,18 @@ A2_FRAME_SUB = emu.add_machine_frame_notifier(function()
   end
   if frame >= target then
     done = true
+    complete = true
     capture()
     machine:exit()
+  end
+end)
+
+-- If MAME stops for any other reason (-seconds_to_run, error, exit file in
+-- live mode) before the target frame, still leave a result behind, marked
+-- "complete": false, so a short time budget is visible instead of silent.
+A2_STOP_SUB = emu.add_machine_stop_notifier(function()
+  if not done then
+    done = true
+    capture()
   end
 end)

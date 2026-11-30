@@ -2,7 +2,8 @@
 # Reproduce the maux v1.0 release disk from public source (maux "build tier":
 # no ROMs, no emulator) and compare it byte-for-byte with the published image.
 #
-#   os/maux/build.sh [tools|clone|build|check|compare|all]   (default: all)
+#   os/maux/build.sh [tools|clone|build|check|compare|all|patched]   (default: all)
+#   patched: apply third_party/patches/maux/*.patch in a worktree, build play.po
 #
 # Everything lands under toolchains/.install/maux-tools and third_party/src/maux
 # (both git-ignored). Nothing is installed system-wide. See os/maux/README.md.
@@ -56,6 +57,27 @@ clone() {
 
 mk() { PATH="$TOOLS/bin:$PATH" make -C "$MAUX" "$@"; }
 
+# Local (not upstreamed) patches: third_party/patches/maux/*.patch, applied
+# with `git am` in a separate worktree so the pristine clone keeps
+# reproducing the release. Output: build/disks/maux-patched.po (play image).
+PATCHED="$ROOT/third_party/src/maux-patched"
+patched() {
+  clone
+  if [[ ! -d $PATCHED ]]; then
+    git -C "$MAUX" worktree add -q --detach "$PATCHED" "$MAUX_COMMIT"
+  fi
+  git -C "$PATCHED" am --abort >/dev/null 2>&1 || true
+  git -C "$PATCHED" checkout -q --detach "$MAUX_COMMIT"
+  git -C "$PATCHED" -c user.name=apple2-lab -c user.email=apple2-lab@wozix.invalid \
+    am -q "$ROOT"/third_party/patches/maux/*.patch
+  local m=(make -C "$PATCHED")
+  [[ -f $PATCHED/.deps/dependencies.mk ]] || PATH="$TOOLS/bin:$PATH" "${m[@]}" bootstrap-deps TIER=build
+  PATH="$TOOLS/bin:$PATH" "${m[@]}" vendor-prodos vendor-merlin image play-image
+  mkdir -p "$ROOT/build/disks"
+  cp "$PATCHED/build/play.po" "$ROOT/build/disks/maux-patched.po"
+  log "patched play image: build/disks/maux-patched.po ($(git -C "$PATCHED" log --oneline "$MAUX_COMMIT"..HEAD | wc -l) local patches)"
+}
+
 build() {
   [[ -f $MAUX/.deps/dependencies.mk ]] || mk bootstrap-deps TIER=build
   mk check-deps
@@ -82,6 +104,7 @@ compare() {
 
 case "${1:-all}" in
   tools) tools ;; clone) clone ;; build) build ;; check) check ;; compare) compare ;;
+  patched) tools; patched ;;
   all) tools; clone; build; compare ;;
   *) echo "usage: $0 [tools|clone|build|check|compare|all]" >&2; exit 2 ;;
 esac

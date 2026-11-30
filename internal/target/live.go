@@ -259,7 +259,7 @@ func (l *Live) Capture(ctx context.Context) ([]byte, []string, error) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	time.Sleep(100 * time.Millisecond) // let MAME finish writing the PNG
-	r, err := emu.Collect(emu.Options{Root: l.Root, OutDir: l.out})
+	r, err := emu.Collect(emu.Options{Root: l.Root, OutDir: l.out}.Live())
 	if err != nil {
 		return nil, nil, err
 	}

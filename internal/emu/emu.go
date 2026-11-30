@@ -38,10 +38,16 @@ type Options struct {
 	Port    int      // substituted for @PORT@ in the profile
 	Name    string   // docker container name (for later cleanup)
 	Speed   int      // >0: throttle at N x real time instead of -nothrottle
+
+	allowPartial bool // live sessions capture on demand, never "complete"
 }
+
+// Live returns a copy of o that accepts on-demand (incomplete) captures.
+func (o Options) Live() Options { o.allowPartial = true; return o }
 
 // Result mirrors harness.lua's result.json plus derived fields.
 type Result struct {
+	Complete   bool            `json:"complete"`
 	Frames     int             `json:"frames"`
 	EmuTime    float64         `json:"emu_time"`
 	CPUClock   float64         `json:"cpu_clock"`
@@ -101,7 +107,23 @@ func BuildArgs(o *Options) []string {
 		o.Frames = 300
 	}
 	if o.Seconds == 0 {
-		o.Seconds = o.Frames/60 + 30
+		// Budget for the harness's real target: with typed keys it waits
+		// A2_KEY_DELAY + A2_POST_FRAMES (defaults 120 + 300) beyond Frames.
+		target := o.Frames
+		if o.Keys != "" {
+			delay, post := 120, 300
+			for _, e := range o.Env {
+				if v, ok := strings.CutPrefix(e, "A2_KEY_DELAY="); ok {
+					delay, _ = strconv.Atoi(v)
+				}
+				if v, ok := strings.CutPrefix(e, "A2_POST_FRAMES="); ok {
+					post, _ = strconv.Atoi(v)
+				}
+			}
+			// typing itself: natural keyboard posts a few chars per frame
+			target = max(target, delay+post+2*len(o.Keys))
+		}
+		o.Seconds = target/60 + 30
 	}
 	args := []string{"-i", o.Image, "-o", o.OutDir, "-p", o.Profile,
 		"-f", strconv.Itoa(o.Frames), "-t", strconv.Itoa(o.Seconds)}
@@ -140,6 +162,9 @@ func Collect(o Options) (*Result, error) {
 		return nil, fmt.Errorf("parse result.json: %w", err)
 	}
 	r.OutDir = o.OutDir
+	if !r.Complete && !o.allowPartial {
+		return &r, fmt.Errorf("MAME stopped at frame %d before the harness target (time budget %ds too short?)", r.Frames, o.Seconds)
+	}
 	if snap := FindSnapshot(o.OutDir); snap != "" {
 		r.Screenshot = snap
 		if f, err := screen.LoadFont(filepath.Join(o.Root, "roms", "mame", "apple2ee", "342-0265-a.chr")); err == nil {
