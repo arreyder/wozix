@@ -63,22 +63,27 @@ API, so they are the same code whichever transport is present.
 | transport | what offloads | how maux would reach it | needs |
 |---|---|---|---|
 | FujiNet "N:" network device (SmartPort, via A2Pico SoftSP) | TCP/UDP/HTTP(S)/TNFS/FTP/SSH in the ESP32 firmware, addressed by URL (`N:HTTPS://host/path`) | a maux kernel SmartPort driver exposing an N: unit as a device fd (`/dev/n1`), plus control calls for open/status/close | the FujiNet + SoftSP; reading the firmware's network protocol spec at a pinned commit before designing the wire format; a test double mirroring that spec |
-| Linux host over the SSC (serial gateway) | everything (the host is the coprocessor) | a framed protocol like A2MON's on the SSC: `CONNECT url`, `SEND`, `RECV`, `CLOSE` | maux patch 0005 and the serial gateway protocol above |
+| Linux host over the SSC (serial gateway) | TCP, HTTP and TLS | `net.h` sends v2 frames over the SSC | maux patch 0005 and a local `a2netgw` listener |
 | Uthernet (CS8900A) / Uthernet II (W5100) with an on-6502 IP stack (IP65) | nothing beyond Ethernet framing (Uthernet II: TCP in silicon) | IP65 as a maux library | hardware we do not have; TLS impossible on the 6502 in practice |
 
-## The SDK API (proposal)
+## Current SDK API
 
 ```c
-int net_open(const char *url, int mode);   /* fd; mode: NET_READ | NET_WRITE */
-int net_status(int fd, struct net_status *); /* bytes waiting, connected, error */
-/* read/write/close are the ordinary SDK calls on the fd */
+int net_open(const char *devicespec);
+int net_status(struct net_status *status);
+int net_read(void *buf, unsigned n);
+int net_write(const void *buf, unsigned n);
+int net_close(void);
 ```
 
-Blocking by default; `net_status` gives the bytes waiting so a program can
-poll instead of blocking. Errors map onto the SDK's errno (ECONNREFUSED,
-ETIMEDOUT would be new codes). This matches what both the FujiNet N:
-device and a serial gateway can provide, and it is a socket-*like* API,
-not BSD sockets: no `select`, no listening sockets in the first version.
+The calls act on the process's current connection. `net_open` returns 0
+on success and waits for the gateway to report a connection or HTTP
+result. `net_status` reports buffered bytes, connection state and error
+status. `net_read` can wait and returns 0 at EOF. TCP writes can accept
+fewer bytes than requested. A failed call returns −1 and sets `errno`.
+`net_error()` reports an available FujiNet status code. A future SDK
+revision can introduce multiple connections per process and integrate them
+with maux file descriptors. [Header](../../sdk/maux/include/net.h)
 
 ## Inbound SSH
 
@@ -89,13 +94,16 @@ shell and every command; Linux only terminates SSH. maux already has a
 serial driver (`/dev/ttya0`) and `tip`; a serial login process is the
 missing piece.
 
-## Verification plan
+## Verification and remaining work
 
-1. Protocol-level tests first: Go test doubles for the FujiNet N: device
-   and the serial gateway, written from the firmware source / our own
-   spec, driven by the same SDK code under MAME (the serial gateway works
-   in MAME today over the emulated SSC's TCP socket).
-2. Hardware: FujiNet + SoftSP (H7), SSC (H2).
+- Go tests cover framing, flow control, replay, destination policy, HTTP,
+  TLS verification, generic TCP and gateway restart. [Gateway tests](../../internal/netgw/gateway_test.go)
+- MAME 0.285 verifies HTTP, HTTPS with a trusted test certificate, 404
+  mapping and two simultaneous requests from native processes. The SSC
+  test fixture supplies a discovery signature. [Current results](../HANDOFF.md#regression-results)
+- Native generic TCP, cancellation and gateway outage recovery still
+  need MAME coverage. The real 6551 (H2) and FujiNet over SoftSP (H7)
+  still need hardware verification. [Backlog](../BACKLOG.md)
 
 Open questions: which FujiNet firmware revision the owner's unit runs;
 whether SoftSP's SmartPort timing coexists with A2retroNET; maux

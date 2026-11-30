@@ -101,10 +101,11 @@ os/maux/build.sh patched    # git am third_party/patches/maux in a worktree -> b
 build/tools/a2test emu      # includes the `maux` boot case
 ```
 
-## Local experiments (2026-11-29, not upstreamed -- owner asked to keep all work local)
+## Local patches (2026-11-30)
 
-Patches in `third_party/patches/maux/`, applied on local branch
-`local/bankprobe-descending` in `third_party/src/maux`:
+`os/maux/build.sh patched` applies the patches to the `maux-patched`
+worktree and builds a play image. The owner asked us to keep the patches
+local. [Patch directory](../../third_party/patches/maux/)
 
 1. `0001` -- `src/kernel/bankprobe.s` wrote signatures ascending, so on any
    aliasing card an alias of bank 0 (the annex) was free-listed. Reproduced
@@ -122,8 +123,15 @@ Patches in `third_party/patches/maux/`, applied on local branch
 
 4. `0004` -- `SYS_POOL` (27): banks past the free list's cap become a data
    pool lent whole to processes (ALLOC/FREE/READ/WRITE/COPY/STAT,
-   range- and owner-checked, reclaimed at exit). ADR-0017. maux's own
-   `check-all-host` was not re-run for 0004.
+   range- and owner-checked, reclaimed at exit). [ADR-0017](../../docs/decisions/README.md)
+5. `0005` adds `SYS_NET` (28) and SSC interrupt-driven receive for the
+   local play image. `a2netgw` v2 and the SDK use it for byte-exact HTTPS
+   and concurrent requests in MAME. [Networking design](../../docs/architecture/networking.md)
+
+`check-all-host` returned 25 passes and the same four failures listed
+above for stock, patches 0001–0004, and patches 0001–0005. NAS self-build
+and KLEDGER passed with the full patch set. The physical SSC and RAMWorks
+IIII still need qualification. [Regression results](../../docs/HANDOFF.md#regression-results)
 
 Bank-count matrix (2026-11-30): the harness's `A2_RW_BANKS=N` masks MAME
 rw3's bank register to N banks (a model of a card decoding fewer bank
