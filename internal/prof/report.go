@@ -52,6 +52,8 @@ type Summary struct {
 	StackBytesUsed   int                 `json:"stack_bytes_used_from_ff"`
 	IRQs             uint64              `json:"interrupts"`
 	IRQEntryCycles   uint64              `json:"interrupt_entry_cycles"`
+	IRQMaskedCycles  uint64              `json:"interrupt_masked_cycles"`
+	MaxIRQMasked     uint64              `json:"max_interrupt_masked_run_cycles"`
 	BRKs             uint64              `json:"brk"`
 	UnmatchedReturns uint64              `json:"returns_above_window"`
 	StackJumps       uint64              `json:"stack_jump_returns"`
@@ -133,6 +135,7 @@ type Image struct {
 func (r *Result) Summarize(img *Image, zpWatched, memWatched bool) *Summary {
 	s := &Summary{Cycles: r.Cycles, Insns: r.Insns, ByClass: r.ByClass, ByContext: r.ByContext, Functions: r.Functions(),
 		IRQs: r.IRQs, IRQEntryCycles: r.IRQEntryCycles, BRKs: r.BRKs, UnmatchedReturns: r.UnmatchedReturns, StackJumps: r.StackJumps, StackSwitches: r.StackSwitches,
+		IRQMaskedCycles: r.IRQMaskedCycles, MaxIRQMasked: r.MaxIRQMaskedCycles,
 		Discontinuities: r.Discontinuities, BankSwitches: r.BankSwitches, TailExcluded: r.TailExcluded, Windows: r.Windows, Timing: r.Timing,
 		MemWatched: memWatched}
 	s.Window.FirstCycle, s.Window.LastCycle = r.FirstCycle, r.LastCycle

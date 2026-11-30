@@ -79,20 +79,36 @@ func startTCPFixture(ctx context.Context, o *emu.Options, mode string) (*tcpFixt
 	}
 }
 
-func startTCPEcho(ctx context.Context, o *emu.Options) (*tcpFixture, error) {
+func configureNetProfile(o *emu.Options) error {
+	if spec := os.Getenv("A2_TIMELINE"); spec != "" {
+		o.Env = append(o.Env, "A2_TIMELINE="+spec)
+	}
 	if window := os.Getenv("A2_NET_PROFILE"); window != "" {
 		first, last, ok := strings.Cut(window, ":")
 		a, errA := strconv.Atoi(first)
 		b, errB := strconv.Atoi(last)
-		if !ok || errA != nil || errB != nil || a < 1 || b <= a || b > o.Frames {
-			return nil, fmt.Errorf("A2_NET_PROFILE needs START:END in emulated frames")
+		start, stop := "frame:"+first, "frame:"+last
+		if window == "transfer" {
+			start, stop = "mark:201", "mark:202"
+		} else if !ok || errA != nil || errB != nil || a < 1 || b <= a || b > o.Frames {
+			return fmt.Errorf("A2_NET_PROFILE needs START:END in emulated frames")
 		}
 		dir, err := filepath.Rel(root, o.OutDir)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		o.Env = append(o.Env, "A2_PROFILE=/work/"+filepath.ToSlash(filepath.Join(dir, "network.trace")),
-			"A2_PROFILE_START=frame:"+first, "A2_PROFILE_STOP=frame:"+last)
+			"A2_PROFILE_START="+start, "A2_PROFILE_STOP="+stop)
+		if io := os.Getenv("A2_PROFILE_IO"); io != "" {
+			o.Env = append(o.Env, "A2_PROFILE_IO="+io)
+		}
+	}
+	return nil
+}
+
+func startTCPEcho(ctx context.Context, o *emu.Options) (*tcpFixture, error) {
+	if err := configureNetProfile(o); err != nil {
+		return nil, err
 	}
 	both := make(chan struct{})
 	var mu sync.Mutex
@@ -470,7 +486,7 @@ func startTCPScale(ctx context.Context, o *emu.Options) (*tcpFixture, error) {
 	return &tcpFixture{
 		stats: g.Stats, stop: func() { l.Close(); g.Close(); echo.Close() },
 		check: func(s netgw.Stats) []string {
-			if s.MaxActive != 8 || s.NoBuffers != 1 || s.Active != 0 || s.BytesToApple != 8 || s.BytesFromApple != 8 {
+			if s.MaxActive != 8 || s.NoBuffers != 1 || s.Active != 0 || s.Opens != 9 || s.BytesToApple != 9 || s.BytesFromApple != 9 {
 				return []string{fmt.Sprintf("TCP scale counters differ: %+v", s)}
 			}
 			return nil

@@ -122,6 +122,25 @@ func TestStackDepth(t *testing.T) {
 	}
 }
 
+func TestInterruptMaskAccounting(t *testing.T) {
+	trace := `100|78|0|0|0|FF|20 2000: SEI
+102|EA|0|0|0|FF|24 2001: NOP
+104|EA|0|0|0|FF|24 2002: NOP
+106|58|0|0|0|FF|24 2003: CLI
+108|EA|0|0|0|FF|20 2004: NOP
+110|78|0|0|0|FF|20 2005: SEI
+112|EA|0|0|0|FF|24 2006: NOP
+114|EA|0|0|0|FF|24 2007: NOP
+`
+	r, err := Run(strings.NewReader(trace), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.IRQMaskedCycles != 8 || r.MaxIRQMaskedCycles != 6 {
+		t.Fatalf("masked cycles %d, max run %d, want 8 and 6", r.IRQMaskedCycles, r.MaxIRQMaskedCycles)
+	}
+}
+
 func TestPprofRoundTrip(t *testing.T) {
 	r := loadProftest(t)
 	var b bytes.Buffer

@@ -55,7 +55,7 @@ func p(parts ...string) string { return filepath.Join(append([]string{root}, par
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: a2test sim|emu|difftest|compat|report|publish|tnfs-check|benchmark|bench-diff [flags]")
+		fmt.Fprintln(os.Stderr, "usage: a2test sim|emu|difftest|compat|report|publish|tnfs-check|benchmark|bench-diff|netbench|netbench-check [flags]")
 		os.Exit(2)
 	}
 	cmd := os.Args[1]
@@ -66,6 +66,10 @@ func main() {
 	jobs := fs.Int("j", 4, "parallel emulator runs")
 	addr := fs.String("addr", "127.0.0.1:16384", "TNFS server (tnfs-check)")
 	only := fs.String("only", "", "emu: comma-separated case names to run")
+	repeat := fs.Int("repeat", 1, "netbench: captures per workload")
+	soak := fs.Bool("soak", false, "netbench: include extended transfers and lifecycle cases")
+	window := fs.Int("window", 1, "netbench: serial reply credit window (1 to 8)")
+	netDisk := fs.String("disk", p("build", "disks", "maux-pool.po"), "netbench: play image to copy for each capture")
 	benchJSON := fs.String("json", p("build", "reports", "benchmark.json"), "benchmark: JSON results")
 	base := fs.String("base", p("benchmarks", "baseline.json"), "bench-diff: baseline results")
 	newer := fs.String("new", p("build", "reports", "benchmark.json"), "bench-diff: new results")
@@ -76,7 +80,7 @@ func main() {
 	th := fs.String("thresholds", p("benchmarks", "thresholds.json"), "bench-diff: thresholds")
 	spec := fs.String("spec", "", "difftest: suite spec (tests/diff/*.json)")
 	fs.Parse(os.Args[2:])
-	if slices.Contains([]string{"emu", "profile", "coverage", "benchmark"}, cmd) {
+	if slices.Contains([]string{"emu", "profile", "coverage", "benchmark", "netbench"}, cmd) {
 		lock, err := lockEmulatorReports()
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -95,6 +99,18 @@ func main() {
 		code = runSim(*report)
 	case "emu":
 		code = runEmu(*report, *jobs, *only)
+	case "netbench":
+		code = runNetBench(*report, *jobs, *repeat, *only, *soak, *window, *netDisk)
+	case "netbench-check":
+		limits := *th
+		if limits == p("benchmarks", "thresholds.json") {
+			limits = p("benchmarks", "netbench-thresholds.json")
+		}
+		capture := *benchJSON
+		if capture == p("build", "reports", "benchmark.json") {
+			capture = p("build", "reports", "netbench.json")
+		}
+		code = checkNetBench(capture, limits)
 	case "report":
 		code = runReport(*out)
 	case "publish":
@@ -597,6 +613,10 @@ func mauxPoolCase(n int) emuCase {
 }
 
 func checkBsort(r *emu.Result) []string {
+	return checkSortStorage(r, "the data pool")
+}
+
+func checkSortStorage(r *emu.Result, storage string) []string {
 	in, err := os.ReadFile(p("benchmarks", "fixtures", "words1k.txt"))
 	if err != nil {
 		return []string{err.Error()}
@@ -623,8 +643,8 @@ func checkBsort(r *emu.Result) []string {
 			if enc != "maux-text" || got != want {
 				return []string{fmt.Sprintf("sorted output differs (%d bytes, %s; want %d bytes)", len(got), enc, len(want))}
 			}
-			if !strings.Contains(r.ScreenText(), "3 runs in the data pool") {
-				return []string{"bsort did not report 3 runs in the data pool"}
+			if !strings.Contains(r.ScreenText(), "3 runs in "+storage) {
+				return []string{"bsort did not report 3 runs in " + storage}
 			}
 			return nil
 		}
@@ -724,6 +744,10 @@ func runEmu(reportPath string, jobs int, only string) int {
 }
 
 func runCase(c emuCase, want map[string]uint16) emuCaseResult {
+	return runCaseAt(c, want, p("build", "emu", c.Name))
+}
+
+func runCaseAt(c emuCase, want map[string]uint16, outDir string) emuCaseResult {
 	res := emuCaseResult{check: check{Name: c.Name}}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
@@ -743,7 +767,7 @@ func runCase(c emuCase, want map[string]uint16) emuCaseResult {
 		os.MkdirAll(p("build", "romtest", "a2ssc"), 0o755)
 		os.WriteFile(p("build", "romtest", "a2ssc", "341-0065-a.bin"), make([]byte, 2048), 0o644)
 	}
-	opts := emu.Options{Root: root, Image: img, OutDir: p("build", "emu", c.Name),
+	opts := emu.Options{Root: root, Image: img, OutDir: outDir,
 		Frames: c.Frames, Profile: c.Profile, RomPath: c.RomPath, Env: c.Env, Keys: c.Keys,
 		Uthernet: c.Uthernet, Speed: c.Speed}
 	if c.Monitor {

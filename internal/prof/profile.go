@@ -88,6 +88,8 @@ type Result struct {
 	MaxDepth              map[string]int // bytes of hardware stack, by function
 	IRQs, BRKs            uint64
 	IRQEntryCycles        uint64
+	IRQMaskedCycles       uint64              // executed instructions beginning with I set
+	MaxIRQMaskedCycles    uint64              // longest observed run of such instructions
 	UnmatchedReturns      uint64              // RTS/RTI with no open frame (returned above the window)
 	StackJumps            uint64              // RTS/RTI that closed no frame
 	StackSwitches         uint64              // instructions that changed the stack page (ALTZP/bank)
@@ -158,6 +160,7 @@ type profiler struct {
 	o           Options
 	r           *Result
 	st          MemState
+	maskedRun   uint64
 	frames      *frame
 	cur         *Insn
 	curCtx      string
@@ -398,6 +401,13 @@ func (p *profiler) stepFrames(next *Insn) {
 			w.IRQs++
 		}
 		return
+	}
+	if cur.P&0x04 != 0 {
+		p.maskedRun += cyc
+		p.r.IRQMaskedCycles += cyc
+		p.r.MaxIRQMaskedCycles = max(p.r.MaxIRQMaskedCycles, p.maskedRun)
+	} else {
+		p.maskedRun = 0
 	}
 
 	// lazily bind the callee entry of the innermost frame

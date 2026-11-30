@@ -111,6 +111,8 @@ local prof_stop_mark = markval(prof_stop)
 local prof_start_frame = tonumber(prof_start:match("^frame:(%d+)$"))
 local prof_stop_frame = tonumber(prof_stop:match("^frame:(%d+)$"))
 local dbg = manager.machine.debugger
+local timeline_spec = os.getenv("A2_TIMELINE") -- NAME:HEXADDR:HEXLEN[, ...]
+local timeline, timeline_active
 
 local rwbank = 0
 -- fields: totalcycles|opcode|A|X|Y|SP|P|operand word|word at zp operand
@@ -124,6 +126,9 @@ local function prof_watch()
     dbg:command(string.format('wpset %x,%x,w,1,{tracelog "@W %%d %%X %%X\\n",totalcycles,wpaddr,wpdata;g}', lo, len))
   end
   watch(0xc000, 0x100)
+  for lo, len in (os.getenv("A2_PROFILE_IO") or ""):gmatch("(%x+):(%x+)") do
+    watch(tonumber(lo, 16), tonumber(len, 16))
+  end
   if prof_mem ~= "all" then -- timing marks split the profile into windows
     dbg:command(string.format('wpset %x,1,w,1,{tracelog "@W %%d %%X %%X\\n",totalcycles,wpaddr,wpdata;g}', mark_addr))
   end
@@ -189,11 +194,11 @@ local function prof_off()
   dbg:command('go')
 end
 
-if prof_path then
+if prof_path or timeline_spec then
   -- the RAMWorks bank register is write-only: track it from boot, and
   -- mirror it into debugger variable temp0 so an entry breakpoint's
   -- snapshot (which runs in the debugger, not Lua) can log it
-  local entry_mode = prof_start:match("^entry:") ~= nil
+  local entry_mode = prof_path and prof_start:match("^entry:") ~= nil
   A2_RW_TAP = mem:install_write_tap(0xc073, 0xc073, "a2lab_rwbank",
     function(offset, data, mask)
       rwbank = data & 0xff
@@ -201,6 +206,8 @@ if prof_path then
         dbg:command(string.format("temp0=%x", rwbank))
       end
     end)
+end
+if prof_path then
   if prof_start == "boot" then prof_on() end
   if prof_start:match("^entry:") then prof_arm_entry(prof_start) end
   if prof_stop == "done" then
@@ -208,6 +215,33 @@ if prof_path then
     A2_PROF_STOP_TAP = mem:install_write_tap(mailbox + 4, mailbox + 4, "a2lab_prof_stop",
       function(offset, data, mask)
         if (data & 0xff) == 2 and string.char(mem:read_u8(mailbox)) == "A" then prof_off() end
+      end)
+  end
+end
+
+-- Sparse, non-invasive kernel state transitions alongside debugger profiles.
+-- Every range is a write tap. The address and bank disambiguate arrays and
+-- per-process marks. Buffer the file so the host does not flush on each tick.
+local function timeline_event(name, addr, data)
+  timeline:write(string.format("%.9f\t%s\t%04x\t%02x\t%02x\t%04x\n",
+    machine.time:as_double(), name, addr, data & 0xff, rwbank, cpu.state["PC"].value))
+end
+if timeline_spec then
+  timeline = assert(io.open(out .. "/timeline.tsv", "w"))
+  timeline:write("emulated_seconds\tevent\taddress\tvalue\tbank\tpc\n")
+  A2_TIMELINE_TAPS = {}
+  for field in timeline_spec:gmatch("[^,]+") do
+    local name, lo, len = field:match("^([%w_]+):(%x+):(%x+)$")
+    if not name then error("A2_TIMELINE wants NAME:HEXADDR:HEXLEN: " .. field) end
+    local first, size = tonumber(lo, 16), tonumber(len, 16)
+    if size < 1 or first + size > 0x10000 then error("invalid A2_TIMELINE range: " .. field) end
+    A2_TIMELINE_TAPS[#A2_TIMELINE_TAPS + 1] = mem:install_write_tap(first, first + size - 1, name,
+      function(offset, data, mask)
+        -- A user process can write the same address in its aux bank.
+        local bank_status = first < 0x200 and 0xc016 or 0xc014
+        if timeline_active and (first >= 0xc000 or (mem:read_u8(bank_status) & 0x80) == 0) then
+          timeline_event(name, offset, data)
+        end
       end)
   end
 end
@@ -232,6 +266,8 @@ end
 A2_MARK_TAP = mem:install_write_tap(mark_addr, mark_addr, "a2lab_marks",
   function(offset, data, mask)
     local v = data & 0xff
+    if timeline and (v == 201 or v == 205) then timeline_active = true end
+    if timeline_active and v >= 201 and v <= 210 then timeline_event("mark", offset, v) end
     if prof_path and v == prof_start_mark then prof_on(v) end
     if prof_path and v == prof_stop_mark then prof_off() end
     if v ~= 0 then
@@ -261,6 +297,7 @@ local complete = false
 
 local function capture()
   if prof_path then pcall(prof_off) end
+  if timeline then timeline:flush() end
   local lines = {}
   for r = 0, 23 do
     local t = {}

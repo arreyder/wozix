@@ -13,6 +13,7 @@ static volatile sig_atomic_t caught;
 static unsigned failures;
 static unsigned char data[192];
 static volatile unsigned char *const mailbox = (volatile unsigned char *)0x0300;
+static volatile unsigned char *const mark = (volatile unsigned char *)0x037c;
 
 static void publish(unsigned char state)
 {
@@ -182,6 +183,11 @@ static void scale(const char *port)
     for (i = 0; i < opened; ++i)
         check(waitpid(clients[i], &status, 0) == clients[i] && WIFEXITED(status) && WEXITSTATUS(status) == 0,
               "scale client echo and EOF");
+    if (check(connect_port(port) == 0, "capacity returns after close")) {
+        check(net_write("Y", 1) == 1 && net_shutdown_write() == 0, "capacity recovery write");
+        check(net_read(data, 1) == 1 && data[0] == 'Y' && net_read(data, 1) == 0, "capacity recovery echo");
+        check(net_close() == 0, "capacity recovery close");
+    }
     printf("TCP SCALE %s\n", failures ? "FAIL" : "PASS");
 }
 
@@ -191,8 +197,10 @@ static void tick_probe(void)
     unsigned long total = 0;
     before = (unsigned)clock();
     for (i = 0; i < 300; ++i) {
+        *mark = 205;
         if (!check(usleep(16000UL) == 0, "scheduler sleep"))
             break;
+        *mark = 206;
         now = (unsigned)clock();
         gap = now - before;
         total += gap;

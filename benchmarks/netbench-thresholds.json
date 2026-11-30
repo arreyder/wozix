@@ -1,0 +1,49 @@
+{
+  "emulator": "MAME 0.285 apple2ee",
+  "cpu": "MAME W65C02",
+  "cpu_hz": 1021800,
+  "emulator_speed": 4,
+  "serial_reply_credit_window": 1,
+  "max_native_benchmark_binary_bytes": 27000,
+  "workloads": {
+    "idle": {"scheduler_max_ms": {"max": 25}},
+    "upload": {"payload_bytes_per_second": {"min": 45}},
+    "download": {"payload_bytes_per_second": {"min": 23}},
+    "duplex": {
+      "payload_bytes_per_second": {"min": 42},
+      "cycles_per_payload_byte": {"max": 24500},
+      "pool_free_banks": {"min": 80},
+      "gateway_rx_high_water": {"max": 256},
+      "gateway_tx_high_water": {"max": 128}
+    },
+    "parallel": {
+      "payload_bytes_per_second": {"min": 28},
+      "scheduler_p99_ms": {"max": 45},
+      "fairness": {"min": 0.95}
+    },
+    "cpu": {
+      "payload_bytes_per_second": {"min": 20},
+      "scheduler_p99_ms": {"max": 120}
+    },
+    "disk-read": {
+      "payload_bytes_per_second": {"min": 25},
+      "scheduler_p99_ms": {"max": 135},
+      "scheduler_max_ms": {"max": 250}
+    },
+    "disk-write": {
+      "payload_bytes_per_second": {"min": 23},
+      "scheduler_p99_ms": {"max": 145},
+      "scheduler_max_ms": {"max": 250}
+    },
+    "ram-sort": {
+      "payload_bytes_per_second": {"min": 17},
+      "scheduler_p99_ms": {"max": 150}
+    },
+    "disk-sort": {
+      "payload_bytes_per_second": {"min": 17},
+      "scheduler_p99_ms": {"max": 165},
+      "scheduler_max_ms": {"max": 400}
+    },
+    "interactive": {"interactive_p95_ms": {"max": 1200}}
+  }
+}
