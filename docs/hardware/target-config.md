@@ -42,7 +42,17 @@ Verify on the Rev B board: DHGR (`build/disks/dhgr.po`) and 80-column text
    real-6551 run of this code (and enables the MCP `physical` target).
 4. `bankprobe.po`: count the RAMWorks IIII's banks (expected 64) and see
    how bank numbers alias -- this decides whether the maux probe patch's
-   alias reasoning holds on the real card.
+   alias reasoning holds on the real card. Then `ramtest.po`: every byte
+   of $0200-$BFFF in every distinct bank but 0, two complementary
+   patterns, all banks written before any is read (catches stuck bits,
+   address faults and cross-bank decode faults). Expect roughly 15-20
+   minutes for 64 banks (estimated from MAME: 7 banks finish within 240 s
+   emulated). Screen: `RAMTEST $0040 BANKS, $000000 ERRORS` on a good
+   4 MiB card; the mailbox at $0308 holds the first failure (bank,
+   address, expected, got, pass). Emulator-verified, including a
+   fault-injection build (`--asm-define FAULTCHECK`, which claims 15 banks
+   on an 8-bank model and must report the aliases: it did, first error
+   bank 1 $0200 expected $03 got $0B = bank 9's pattern).
 5. `bench-cc65.po` / `bench-llvm.po` on real hardware: compare VIA cycle
    counts with the emulator report (expected to agree to ~0.1%).
 6. A2FPGA HDMI -> UVC capture: `v4l2-ctl --list-formats-ext`, then a

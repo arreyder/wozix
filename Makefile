@@ -36,12 +36,13 @@ $(BUILD)/cfg/%-a256.cfg: $(TC)/cc65/share/cc65/cfg/%.cfg
 	sed -E 's/^([[:space:]]*BSS:[[:space:]]+load = [A-Z]+,[[:space:]]+type = bss,[[:space:]]+define[[:space:]]+= yes);/\1, align = $$100;/' $< > $@
 	grep -q 'align = $$100' $@
 
-ASM_PROGS := hello text80 hgr dhgr bankprobe
+ASM_PROGS := hello text80 hgr dhgr bankprobe ramtest
 ASM_SRC_hello := apps/hello/hello.s
 ASM_SRC_text80 := apps/video/text80.s
 ASM_SRC_hgr := apps/video/hgr.s
 ASM_SRC_dhgr := apps/video/dhgr.s
 ASM_SRC_bankprobe := apps/ramworks/bankprobe.s
+ASM_SRC_ramtest := apps/ramworks/ramtest.s
 ASM_INC := $(wildcard apps/common/*.inc apps/common/*.cfg)
 
 ##@ Setup
@@ -260,7 +261,7 @@ $(DISKS)/dhrview.po: $(BIN)/asm/dhrview.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n
 
 ##@ Disk images
 .PHONY: disk disks
-TEST_DISKS := hello-asm hello-cc65 hello-llvm bench-cc65 bench-llvm text80 hgr dhgr romdump a2mon a2monr a2monr-reloc bankprobe proftest
+TEST_DISKS := hello-asm hello-cc65 hello-llvm bench-cc65 bench-llvm text80 hgr dhgr romdump a2mon a2monr a2monr-reloc bankprobe ramtest proftest
 disk: disks ## Build bootable ProDOS test images (one autostart program each) + DEV image
 disks: $(foreach d,$(TEST_DISKS),$(DISKS)/$(d).po) $(DISKS)/dev.po $(DISKS)/a2osx.po $(DISKS)/maux-ports.po
 MKDISK := scripts/mkdisk.sh
@@ -268,6 +269,7 @@ $(DISKS)/hello-asm.po: $(BIN)/asm/hello.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n
 $(DISKS)/text80.po: $(BIN)/asm/text80.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n TEXT80 -s 140K sys:$<:TEXT80.SYSTEM
 $(DISKS)/hgr.po: $(BIN)/asm/hgr.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n HGR -s 140K sys:$<:HGR.SYSTEM
 $(DISKS)/bankprobe.po: $(BIN)/asm/bankprobe.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n BANKPROBE -s 140K sys:$<:PROBE.SYSTEM
+$(DISKS)/ramtest.po: $(BIN)/asm/ramtest.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n RAMTEST -s 140K sys:$<:RAMTEST.SYSTEM
 $(DISKS)/proftest.po: $(BIN)/asm/proftest.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n PROFTEST -s 140K sys:$<:PROFTEST.SYSTEM
 $(DISKS)/dhgr.po: $(BIN)/asm/dhgr.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n DHGR -s 140K sys:$<:DHGR.SYSTEM
 $(DISKS)/a2mon.po: $(BIN)/firmware/a2mon.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n A2MON -s 140K sys:$<:A2MON.SYSTEM

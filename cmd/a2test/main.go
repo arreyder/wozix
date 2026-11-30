@@ -373,6 +373,25 @@ var emuCases = []emuCase{
 	// bank numbers $80-$FF aliasing $00-$7F; the physical RAMWorks IIII
 	// (4 MiB) is expected to report 64. The case pins the emulator's model.
 	{Name: "proftest", Frames: 300, Tool: "asm", Payload: "PROFTEST"},
+	// RAMTEST (apps/ramworks/ramtest.s): every byte of $0200-$BFFF in every
+	// distinct bank but 0, two complementary passes. ~8.6 s per bank, so
+	// rw3 is masked to 8 banks here (7 tested); a 64-bank card takes ~9 min.
+	{Name: "ramtest", Frames: 14400, Env: []string{"A2_RW_BANKS=8"}, Post: func(r *emu.Result) []string {
+		m, err := hex.DecodeString(r.MailboxHex)
+		if err != nil || len(m) < 19 || string(m[:4]) != "A2LB" || m[4] != 2 {
+			return []string{"mailbox missing or incomplete (did the test finish?)"}
+		}
+		banks, errs := int(m[8])|int(m[9])<<8, int(m[10])|int(m[11])<<8|int(m[12])<<16
+		var bad []string
+		if banks != 7 {
+			bad = append(bad, fmt.Sprintf("tested %d banks, want 7 (8 masked banks minus bank 0)", banks))
+		}
+		if errs != 0 {
+			bad = append(bad, fmt.Sprintf("%d errors; first: bank $%02X addr $%02X%02X expected $%02X got $%02X pass %d",
+				errs, m[13], m[15], m[14], m[16], m[17], m[18]))
+		}
+		return bad
+	}},
 	{Name: "bankprobe", Frames: 300, Post: func(r *emu.Result) []string {
 		m, err := hex.DecodeString(r.MailboxHex)
 		if err != nil || len(m) < 43 || string(m[:4]) != "A2LB" || m[4] != 2 {
