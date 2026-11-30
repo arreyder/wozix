@@ -1,0 +1,180 @@
+# apple2-lab -- cross-development environment for an enhanced Apple IIe.
+#
+# `make help` lists targets and marks which work today vs. which need
+# physical hardware or are future work. Everything writes under build/.
+
+SHELL := /bin/bash
+.DEFAULT_GOAL := help
+ROOT := $(abspath .)
+TC := $(ROOT)/toolchains/.install
+BUILD := $(ROOT)/build
+# 2026-01-01T00:00:00Z: fixed timestamps (disk images, clang __DATE__)
+export SOURCE_DATE_EPOCH ?= 1767225600
+
+CL65 := $(TC)/cc65/bin/cl65
+SIM65 := $(TC)/cc65/bin/sim65
+LLVM := $(TC)/llvm-mos/bin
+MOSSIM := $(LLVM)/mos-sim
+ACX := $(TC)/bin/acx
+GO ?= go
+
+BIN := $(BUILD)/bin
+DISKS := $(BUILD)/disks
+REPORTS := $(BUILD)/reports
+TOOLS := $(BUILD)/tools
+
+CC65_OPT := -Oirs
+LLVM_OPT := -Os -mcpu=mos65c02
+BENCH_SRC := apps/bench/main.c apps/bench/kernels.c
+BENCH_INC := -Iapps/bench -Iapps/bench/platform
+BENCH_DEPS := $(wildcard apps/bench/*.[ch] apps/bench/platform/*.[ch] apps/bench/asm/*.s)
+
+ASM_PROGS := hello text80 hgr dhgr
+ASM_SRC_hello := apps/hello/hello.s
+ASM_SRC_text80 := apps/video/text80.s
+ASM_SRC_hgr := apps/video/hgr.s
+ASM_SRC_dhgr := apps/video/dhgr.s
+ASM_INC := $(wildcard apps/common/*.inc apps/common/*.cfg)
+
+##@ Setup
+.PHONY: help roms doctor
+help: ## Show targets ([HW] needs hardware, [FUTURE] not yet implemented)
+	@awk 'BEGIN{FS=":.*## "} /^##@/{printf "\n%s\n", substr($$0,5)} /^[a-z][a-zA-Z0-9_-]*:.*## /{printf "  %-16s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
+
+
+
+.PHONY: third-party
+third-party: ## Fetch pinned third-party disk images (ProDOS 2.4.3)
+	scripts/fetch-third-party.sh
+
+roms: $(TOOLS)/a2rom ## Fetch + verify MAME ROMs into roms/ (git-ignored)
+	$(TOOLS)/a2rom install
+
+doctor: tools ## Check every prerequisite; JSON report in build/reports/doctor.json
+	scripts/doctor.sh
+
+##@ Build
+.PHONY: build tools asm cc65 llvm host sims
+build: asm cc65 llvm host sims tools ## Build all programs (Apple II + simulator + host oracle)
+
+tools: $(TOOLS)/a2rom $(TOOLS)/a2disk $(TOOLS)/a2test
+
+$(TOOLS)/%: $(shell find cmd internal -name '*.go') go.mod
+	@mkdir -p $(TOOLS)
+	$(GO) build -o $@ ./cmd/$*
+
+asm: $(foreach p,$(ASM_PROGS),$(BIN)/asm/$(p).sys)
+$(BIN)/asm/%.sys: $(ASM_INC) apps/hello/hello.s apps/video/*.s
+	@mkdir -p $(@D)
+	$(CL65) -t none --cpu 65C02 -C apps/common/sys.cfg -o $@ -m $(@:.sys=.map) -Ln $(@:.sys=.lbl) $(ASM_SRC_$*)
+
+cc65: $(BIN)/cc65/hello.as $(BIN)/cc65/bench.as $(BIN)/cc65/bench-c.as
+$(BIN)/cc65/hello.as: apps/hello/hello.c
+	@mkdir -p $(@D) $(BUILD)/asm/cc65
+	$(CL65) -t apple2enh -C apple2enh-system.cfg $(CC65_OPT) -o $@ -m $(@:.as=.map) -Ln $(@:.as=.lbl) $<
+	$(TC)/cc65/bin/cc65 -t apple2enh $(CC65_OPT) -o $(BUILD)/asm/cc65/hello.s $<
+$(BIN)/cc65/bench.as: $(BENCH_DEPS)
+	@mkdir -p $(@D) $(BUILD)/asm/cc65
+	$(CL65) -t apple2enh -C apple2enh-system.cfg $(CC65_OPT) -DHAVE_ASM_KERNELS $(BENCH_INC) -o $@ -m $(@:.as=.map) -Ln $(@:.as=.lbl) \
+	  $(BENCH_SRC) apps/bench/platform/platform_apple2.c apps/bench/platform/cpu_probe.c apps/bench/asm/kernels65.s
+	$(TC)/cc65/bin/cc65 -t apple2enh $(CC65_OPT) $(BENCH_INC) -o $(BUILD)/asm/cc65/kernels.s apps/bench/kernels.c
+$(BIN)/cc65/bench-c.as: $(BENCH_DEPS)   # C-only build, for size comparison with LLVM-MOS
+	@mkdir -p $(@D)
+	$(CL65) -t apple2enh -C apple2enh-system.cfg $(CC65_OPT) $(BENCH_INC) -o $@ -m $(@:.as=.map) \
+	  $(BENCH_SRC) apps/bench/platform/platform_apple2.c apps/bench/platform/cpu_probe.c
+
+llvm: $(BIN)/llvm/hello.sys $(BIN)/llvm/bench.sys
+$(BIN)/llvm/hello.sys: apps/hello/hello.c
+	@mkdir -p $(@D) $(BUILD)/asm/llvm
+	$(LLVM)/mos-apple2-clang $(LLVM_OPT) -o $@ -Wl,-Map=$(@:.sys=.map) $<
+	$(LLVM)/llvm-objdump -d --no-show-raw-insn $@.elf > $(BUILD)/asm/llvm/hello.dis
+$(BIN)/llvm/bench.sys: $(BENCH_DEPS)
+	@mkdir -p $(@D) $(BUILD)/asm/llvm
+	$(LLVM)/mos-apple2-clang $(LLVM_OPT) $(BENCH_INC) -o $@ -Wl,-Map=$(@:.sys=.map) \
+	  $(BENCH_SRC) apps/bench/platform/platform_apple2.c apps/bench/platform/cpu_probe.c
+	$(LLVM)/llvm-objdump -d --no-show-raw-insn $@.elf > $(BUILD)/asm/llvm/bench.dis
+
+sims: $(BIN)/sim/bench-cc65.sim $(BIN)/sim/bench-llvm.sim
+$(BIN)/sim/bench-cc65.sim: $(BENCH_DEPS)
+	@mkdir -p $(@D)
+	$(CL65) -t sim65c02 $(CC65_OPT) -DHAVE_ASM_KERNELS $(BENCH_INC) -o $@ -m $(@:.sim=.map) \
+	  $(BENCH_SRC) apps/bench/platform/platform_sim65.c apps/bench/platform/cpu_probe.c apps/bench/asm/kernels65.s
+$(BIN)/sim/bench-llvm.sim: $(BENCH_DEPS)
+	@mkdir -p $(@D)
+	$(LLVM)/mos-sim-clang $(LLVM_OPT) $(BENCH_INC) -o $@ $(BENCH_SRC) apps/bench/platform/platform_mossim.c apps/bench/platform/cpu_probe.c
+
+host: $(BIN)/host/bench
+$(BIN)/host/bench: $(BENCH_DEPS)
+	@mkdir -p $(@D)
+	$(CC) -O2 -Wall -Wextra -Wno-int-to-pointer-cast $(BENCH_INC) -o $@ $(BENCH_SRC) apps/bench/platform/platform_host.c
+
+##@ Disk images
+.PHONY: disk disks
+TEST_DISKS := hello-asm hello-cc65 hello-llvm bench-cc65 bench-llvm text80 hgr dhgr
+disk: disks ## Build bootable ProDOS test images (one autostart program each) + DEV image
+disks: $(foreach d,$(TEST_DISKS),$(DISKS)/$(d).po) $(DISKS)/dev.po
+MKDISK := scripts/mkdisk.sh
+$(DISKS)/hello-asm.po: $(BIN)/asm/hello.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n HELLO.ASM -s 140K sys:$<:HELLO.SYSTEM
+$(DISKS)/text80.po: $(BIN)/asm/text80.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n TEXT80 -s 140K sys:$<:TEXT80.SYSTEM
+$(DISKS)/hgr.po: $(BIN)/asm/hgr.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n HGR -s 140K sys:$<:HGR.SYSTEM
+$(DISKS)/dhgr.po: $(BIN)/asm/dhgr.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n DHGR -s 140K sys:$<:DHGR.SYSTEM
+$(DISKS)/hello-cc65.po: $(BIN)/cc65/hello.as $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n HELLO.CC65 -s 140K as:$<:HELLO.SYSTEM
+$(DISKS)/bench-cc65.po: $(BIN)/cc65/bench.as $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n BENCH.CC65 -s 140K as:$<:BENCH.SYSTEM
+$(DISKS)/hello-llvm.po: $(BIN)/llvm/hello.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n HELLO.LLVM -s 140K sys:$<:HELLO.SYSTEM
+$(DISKS)/bench-llvm.po: $(BIN)/llvm/bench.sys $(TOOLS)/a2disk ; $(MKDISK) -o $@ -n BENCH.LLVM -s 140K sys:$<:BENCH.SYSTEM
+# DEV: 4 MiB volume with every program, BASIC.SYSTEM first so it boots to
+# the Applesoft prompt (run with -NAME).
+$(DISKS)/dev.po: asm cc65 llvm $(TOOLS)/a2disk
+	$(MKDISK) -o $@ -n A2LAB.DEV -s 4M --basic \
+	  sys:$(BIN)/asm/hello.sys:HELLO.ASM sys:$(BIN)/asm/text80.sys:TEXT80 \
+	  sys:$(BIN)/asm/hgr.sys:HGR sys:$(BIN)/asm/dhgr.sys:DHGR \
+	  as:$(BIN)/cc65/hello.as:HELLO.CC65 as:$(BIN)/cc65/bench.as:BENCH.CC65 \
+	  sys:$(BIN)/llvm/hello.sys:HELLO.LLVM sys:$(BIN)/llvm/bench.sys:BENCH.LLVM
+
+##@ Test
+.PHONY: test test-go test-sim emulator emulator-test bench-report
+test: test-go test-sim ## Unit + simulator tests (no ROMs, no hardware)
+test-go: ## Go unit tests
+	$(GO) test ./...
+test-sim: sims host $(TOOLS)/a2test ## Run benchmarks in sim65/mos-sim, check vs host oracle
+	$(TOOLS)/a2test sim -report $(REPORTS)/sim.json
+
+emulator: disks ## Boot the DEV image in MAME headless; screenshot in build/emu/dev/
+	scripts/emu-run.sh -i $(DISKS)/dev.po -o $(BUILD)/emu/dev -f 240
+	@sed '/^ *$$/d' $(BUILD)/emu/dev/screen.txt
+
+emulator-test: disks $(TOOLS)/a2test ## Boot every test image in MAME, check mailbox/screen (needs ROMs)
+	$(TOOLS)/a2test emu -report $(REPORTS)/emulator.json
+
+bench-report: test-sim emulator-test ## Combined size/cycles/stack report -> build/reports/bench.md
+	$(TOOLS)/a2test report -out $(REPORTS)/bench.md
+
+##@ Network storage
+.PHONY: tnfs-start tnfs-stop tnfs-test publish
+tnfs-start: ## Start tnfsd (read-only, 127.0.0.1:16384 by default) serving build/tnfs-root
+	scripts/tnfs.sh start
+tnfs-stop: ## Stop tnfsd
+	scripts/tnfs.sh stop
+tnfs-test: $(TOOLS)/a2test ## Serve a test image over TNFS and fetch it back with a Go TNFS client
+	scripts/tnfs.sh test
+publish: disks $(TOOLS)/a2test ## Publish immutable, checksummed images into build/tnfs-root
+	$(TOOLS)/a2test publish -root $(BUILD)/tnfs-root $(DISKS)/*.po
+
+##@ Hardware / future
+.PHONY: deploy hardware-test
+deploy: ## [HW][FUTURE] Mount published image on FujiNet and boot it
+	@echo "deploy: requires FujiNet hardware; see docs/architecture/storage.md" >&2; exit 2
+hardware-test: ## [HW][FUTURE] Run the test images on the physical IIe
+	@echo "hardware-test: requires the physical IIe + SSC/FujiNet; see docs/hardware/" >&2; exit 2
+
+##@ MCP
+.PHONY: mcp
+mcp: $(TOOLS)/apple2-mcp ## Build the apple2-mcp server (stdio)
+	@echo "built $(TOOLS)/apple2-mcp -- see mcp/README.md for client configuration"
+
+##@ Housekeeping
+.PHONY: clean distclean
+clean: ## Remove build outputs
+	rm -rf $(BUILD)
+distclean: clean ## Also remove installed toolchains and caches (not roms/)
+	rm -rf toolchains/.install toolchains/.cache toolchains/.src third_party/cache

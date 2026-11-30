@@ -1,0 +1,454 @@
+// Command a2test runs apple2-lab's automated checks and writes
+// machine-readable reports.
+//
+//	a2test sim  [-report FILE]   sim65 + mos-sim benchmarks vs host oracle
+//	a2test emu  [-report FILE]   boot every test image in MAME, check results
+//	a2test report [-out FILE]    combine reports into a Markdown table
+//	a2test publish -root DIR IMAGE...   immutable, checksummed image publish
+//
+// Exit status: 0 pass, 1 fail, 3 blocked (prerequisite missing, e.g. ROMs).
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"apple2-lab/internal/bench"
+	"apple2-lab/internal/emu"
+	"apple2-lab/internal/publish"
+)
+
+var root = func() string {
+	if r := os.Getenv("A2LAB_ROOT"); r != "" {
+		return r
+	}
+	wd, _ := os.Getwd()
+	return wd
+}()
+
+func p(parts ...string) string { return filepath.Join(append([]string{root}, parts...)...) }
+
+func main() {
+	if len(os.Args) < 2 {
+		fmt.Fprintln(os.Stderr, "usage: a2test sim|emu|report|publish [flags]")
+		os.Exit(2)
+	}
+	cmd := os.Args[1]
+	fs := flag.NewFlagSet(cmd, flag.ExitOnError)
+	report := fs.String("report", "", "write JSON report here")
+	out := fs.String("out", p("build", "reports", "bench.md"), "markdown output (report)")
+	pubRoot := fs.String("root", p("build", "tnfs-root"), "publish root (publish)")
+	jobs := fs.Int("j", 4, "parallel emulator runs")
+	fs.Parse(os.Args[2:])
+
+	var code int
+	switch cmd {
+	case "sim":
+		code = runSim(*report)
+	case "emu":
+		code = runEmu(*report, *jobs)
+	case "report":
+		code = runReport(*out)
+	case "publish":
+		code = runPublish(*pubRoot, fs.Args())
+	default:
+		fmt.Fprintln(os.Stderr, "unknown command", cmd)
+		code = 2
+	}
+	os.Exit(code)
+}
+
+func writeJSON(path string, v any) {
+	if path == "" {
+		return
+	}
+	os.MkdirAll(filepath.Dir(path), 0o755)
+	b, _ := json.MarshalIndent(v, "", "  ")
+	os.WriteFile(path, append(b, '\n'), 0o644)
+	fmt.Fprintf(os.Stderr, "report: %s\n", path)
+}
+
+// ---------------------------------------------------------------- sim
+
+type check struct {
+	Name   string `json:"name"`
+	Pass   bool   `json:"pass"`
+	Status string `json:"status"` // pass | fail | blocked
+	Detail string `json:"detail,omitempty"`
+}
+
+func oracle() (map[string]uint16, error) {
+	out, err := exec.Command(p("build", "bin", "host", "bench")).Output()
+	if err != nil {
+		return nil, fmt.Errorf("host oracle: %w (run make host)", err)
+	}
+	r, err := bench.ParseOutput(string(out))
+	if err != nil {
+		return nil, err
+	}
+	m := map[string]uint16{}
+	for _, row := range r.Rows {
+		m[row.Kernel] = row.Cksum
+	}
+	return m, nil
+}
+
+func verifyRows(rows []bench.Row, want map[string]uint16) []string {
+	var bad []string
+	for _, r := range rows {
+		if w, ok := want[r.Kernel]; !ok || w != r.Cksum {
+			bad = append(bad, fmt.Sprintf("%s: cksum %04X, oracle %04X", r.Key(), r.Cksum, w))
+		}
+	}
+	return bad
+}
+
+type simReport struct {
+	Time   time.Time             `json:"time"`
+	Oracle map[string]uint16     `json:"oracle"`
+	Runs   map[string]*bench.Run `json:"runs"`
+	Checks []check               `json:"checks"`
+	Pass   bool                  `json:"pass"`
+}
+
+func runSim(reportPath string) int {
+	rep := simReport{Time: time.Now().UTC(), Runs: map[string]*bench.Run{}, Pass: true}
+	want, err := oracle()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	rep.Oracle = want
+	sims := []struct{ name string; argv []string }{
+		{"cc65/sim65", []string{p("toolchains", ".install", "cc65", "bin", "sim65"), p("build", "bin", "sim", "bench-cc65.sim")}},
+		{"llvm-mos/mos-sim", []string{p("toolchains", ".install", "llvm-mos", "bin", "mos-sim"), "--cmos", p("build", "bin", "sim", "bench-llvm.sim")}},
+	}
+	for _, s := range sims {
+		c := check{Name: s.name}
+		out, err := exec.Command(s.argv[0], s.argv[1:]...).Output()
+		run, perr := bench.ParseOutput(string(out))
+		switch {
+		case err != nil:
+			c.Detail = fmt.Sprintf("simulator exit: %v", err)
+		case perr != nil:
+			c.Detail = perr.Error()
+		case !run.Complete || run.Fails != 0:
+			c.Detail = fmt.Sprintf("complete=%v on-target fails=%d", run.Complete, run.Fails)
+		default:
+			if bad := verifyRows(run.Rows, want); len(bad) > 0 {
+				c.Detail = strings.Join(bad, "; ")
+			} else {
+				c.Pass = true
+			}
+		}
+		if run != nil {
+			rep.Runs[s.name] = run
+		}
+		c.Status = map[bool]string{true: "pass", false: "fail"}[c.Pass]
+		rep.Pass = rep.Pass && c.Pass
+		rep.Checks = append(rep.Checks, c)
+		fmt.Printf("%-5s %-18s %s\n", strings.ToUpper(c.Status), c.Name, c.Detail)
+	}
+	writeJSON(reportPath, rep)
+	if !rep.Pass {
+		return 1
+	}
+	return 0
+}
+
+// ---------------------------------------------------------------- emu
+
+type emuCase struct {
+	Name     string
+	Frames   int
+	Tool     string
+	Payload  string          // expected mailbox payload (non-bench)
+	Screen   []string        // substrings expected on the 40-col text page
+	Switches map[string]bool // expected display soft-switch state
+	Bench    bool
+}
+
+var emuCases = []emuCase{
+	{Name: "hello-asm", Frames: 300, Tool: "asm", Payload: "HELLO", Screen: []string{"HELLO FROM HANDWRITTEN 65C02"}},
+	{Name: "hello-cc65", Frames: 300, Tool: "cc65", Payload: "HELLO", Screen: []string{"HELLO FROM C", "TOOLCHAIN: CC65"}},
+	{Name: "hello-llvm", Frames: 300, Tool: "llvm-mos", Payload: "HELLO", Screen: []string{"HELLO FROM C", "TOOLCHAIN: LLVM-MOS"}},
+	{Name: "text80", Frames: 300, Tool: "asm", Payload: "TEXT80", Switches: map[string]bool{"80col": true, "text": true}},
+	{Name: "hgr", Frames: 300, Tool: "asm", Payload: "HGR", Switches: map[string]bool{"text": false, "hires": true, "page2": true, "80col": false}},
+	{Name: "dhgr", Frames: 300, Tool: "asm", Payload: "DHGR", Switches: map[string]bool{"text": false, "hires": true, "page2": true, "80col": true}},
+	{Name: "bench-cc65", Frames: 1500, Tool: "cc65", Bench: true, Screen: []string{"END 0"}},
+	{Name: "bench-llvm", Frames: 1500, Tool: "llvm-mos", Bench: true, Screen: []string{"END 0"}},
+}
+
+type emuCaseResult struct {
+	check
+	Screenshot   string          `json:"screenshot,omitempty"`
+	Screen       []string        `json:"screen,omitempty"`
+	Mailbox      *bench.Mailbox  `json:"mailbox,omitempty"`
+	Switches     map[string]bool `json:"switches,omitempty"`
+	RegionCycles map[string]uint64 `json:"region_cycles,omitempty"`
+}
+
+type emuReport struct {
+	Time   time.Time       `json:"time"`
+	Image  string          `json:"mame_image"`
+	Cases  []emuCaseResult `json:"cases"`
+	Pass   bool            `json:"pass"`
+	Status string          `json:"status"`
+}
+
+func runEmu(reportPath string, jobs int) int {
+	rep := emuReport{Time: time.Now().UTC(), Image: "apple2-lab:dev", Pass: true, Status: "pass"}
+	if !emu.ROMsInstalled(root) {
+		rep.Pass, rep.Status = false, "blocked"
+		fmt.Println("BLOCKED emulator tests:", emu.ErrNoROMs)
+		writeJSON(reportPath, rep)
+		return 3
+	}
+	want, err := oracle()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	results := make([]emuCaseResult, len(emuCases))
+	sem := make(chan struct{}, jobs)
+	var wg sync.WaitGroup
+	for i, c := range emuCases {
+		wg.Add(1)
+		go func(i int, c emuCase) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			results[i] = runCase(c, want)
+		}(i, c)
+	}
+	wg.Wait()
+	for _, r := range results {
+		fmt.Printf("%-5s %-12s %s\n", strings.ToUpper(r.Status), r.Name, r.Detail)
+		rep.Pass = rep.Pass && r.Pass
+	}
+	if !rep.Pass {
+		rep.Status = "fail"
+	}
+	rep.Cases = results
+	writeJSON(reportPath, rep)
+	if !rep.Pass {
+		return 1
+	}
+	return 0
+}
+
+func runCase(c emuCase, want map[string]uint16) emuCaseResult {
+	res := emuCaseResult{check: check{Name: c.Name}}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	r, err := emu.Run(ctx, emu.Options{Root: root, Image: p("build", "disks", c.Name+".po"),
+		OutDir: p("build", "emu", c.Name), Frames: c.Frames})
+	if err != nil {
+		res.Status, res.Detail = "fail", err.Error()
+		if errors.Is(err, emu.ErrNoROMs) {
+			res.Status = "blocked"
+		}
+		return res
+	}
+	res.Screenshot, res.Screen, res.Mailbox, res.Switches = r.Screenshot, r.Text40, r.Mailbox, r.Switches
+	var bad []string
+	mb := r.Mailbox
+	switch {
+	case !mb.Valid:
+		bad = append(bad, "mailbox missing (program did not run to completion)")
+	case mb.State != 2:
+		bad = append(bad, fmt.Sprintf("mailbox state %d, want 2 (done)", mb.State))
+	}
+	if mb.Valid && mb.Tool != c.Tool {
+		bad = append(bad, fmt.Sprintf("tool %q, want %q", mb.Tool, c.Tool))
+	}
+	if c.Payload != "" && mb.Payload != c.Payload {
+		bad = append(bad, fmt.Sprintf("payload %q, want %q", mb.Payload, c.Payload))
+	}
+	screen := r.ScreenText()
+	for _, s := range c.Screen {
+		if !strings.Contains(screen, s) {
+			bad = append(bad, fmt.Sprintf("screen lacks %q", s))
+		}
+	}
+	for k, v := range c.Switches {
+		if r.Switches[k] != v {
+			bad = append(bad, fmt.Sprintf("switch %s=%v, want %v", k, r.Switches[k], v))
+		}
+	}
+	if c.Bench {
+		if mb.Fails != 0 {
+			bad = append(bad, fmt.Sprintf("on-target fails=%d", mb.Fails))
+		}
+		if len(mb.Rows) == 0 {
+			bad = append(bad, "no bench rows in mailbox")
+		}
+		bad = append(bad, verifyRows(mb.Rows, want)...)
+		rc := bench.RegionCycles(r.Marks(), r.CPUClock)
+		res.RegionCycles = map[string]uint64{}
+		for i, row := range mb.Rows {
+			if v, ok := rc[i]; ok {
+				res.RegionCycles[row.Key()] = v
+			}
+		}
+	}
+	res.Pass = len(bad) == 0
+	res.Status = map[bool]string{true: "pass", false: "fail"}[res.Pass]
+	res.Detail = strings.Join(bad, "; ")
+	return res
+}
+
+// ---------------------------------------------------------------- report
+
+func runReport(out string) int {
+	var sim simReport
+	var em emuReport
+	haveSim := readJSON(p("build", "reports", "sim.json"), &sim) == nil
+	haveEmu := readJSON(p("build", "reports", "emulator.json"), &em) == nil
+	var sb strings.Builder
+	sb.WriteString("# apple2-lab benchmark report\n\n")
+	fmt.Fprintf(&sb, "Generated %s. Cycle sources: **sim** = cycle-exact simulator counter (sim65 / mos-sim);"+
+		" **VIA** = Mockingboard 6522 T2 on the emulated IIe (16-bit; `ovf` beyond 65535);"+
+		" **marks** = MAME write-tap timestamps x 1,021,800 Hz, region includes timer-probe overhead (compare with the `null` row).\n\n",
+		time.Now().UTC().Format(time.RFC3339))
+
+	sb.WriteString("## Executable sizes (bytes, as loaded by ProDOS)\n\n| program | asm (ca65) | cc65 | LLVM-MOS |\n|---|---:|---:|---:|\n")
+	sz := func(path string, hdr int64) string {
+		st, err := os.Stat(p(path))
+		if err != nil {
+			return "-"
+		}
+		return fmt.Sprint(st.Size() - hdr)
+	}
+	// cc65 .as files carry a 58-byte AppleSingle header that is not loaded.
+	fmt.Fprintf(&sb, "| hello | %s | %s | %s |\n", sz("build/bin/asm/hello.sys", 0), sz("build/bin/cc65/hello.as", 58), sz("build/bin/llvm/hello.sys", 0))
+	fmt.Fprintf(&sb, "| bench (C kernels only) | - | %s | %s |\n", sz("build/bin/cc65/bench-c.as", 58), sz("build/bin/llvm/bench.sys", 0))
+	fmt.Fprintf(&sb, "| bench (C + asm kernels) | - | %s | - |\n", sz("build/bin/cc65/bench.as", 58))
+	fmt.Fprintf(&sb, "| text80 / hgr / dhgr | %s / %s / %s | - | - |\n\n", sz("build/bin/asm/text80.sys", 0), sz("build/bin/asm/hgr.sys", 0), sz("build/bin/asm/dhgr.sys", 0))
+
+	type cell struct{ sim, via, marks string; hw, sw string }
+	table := map[string]map[string]*cell{} // key -> toolchain -> cell
+	get := func(k, t string) *cell {
+		if table[k] == nil {
+			table[k] = map[string]*cell{}
+		}
+		if table[k][t] == nil {
+			table[k][t] = &cell{"-", "-", "-", "-", "-"}
+		}
+		return table[k][t]
+	}
+	cyc := func(r bench.Row) string {
+		if r.Ovf {
+			return "ovf"
+		}
+		if r.Cycles == nil {
+			return "-"
+		}
+		return fmt.Sprint(*r.Cycles)
+	}
+	if haveSim {
+		for name, run := range sim.Runs {
+			t := strings.Split(name, "/")[0]
+			for _, r := range run.Rows {
+				c := get(r.Key(), t)
+				c.sim, c.hw, c.sw = cyc(r), fmt.Sprint(r.HW), fmt.Sprint(r.SW)
+			}
+		}
+	}
+	if haveEmu {
+		for _, ec := range em.Cases {
+			if ec.Mailbox == nil || len(ec.Mailbox.Rows) == 0 {
+				continue
+			}
+			t := ec.Mailbox.Tool
+			for _, r := range ec.Mailbox.Rows {
+				c := get(r.Key(), t)
+				c.via = cyc(r)
+				if v, ok := ec.RegionCycles[r.Key()]; ok {
+					c.marks = fmt.Sprint(v)
+				}
+			}
+		}
+	}
+	keys := make([]string, 0, len(table))
+	for k := range table {
+		keys = append(keys, k)
+	}
+	order := map[string]int{"null": 0, "arith": 1, "sieve": 2, "str": 3, "copy": 4}
+	sort.Slice(keys, func(i, j int) bool {
+		a, b := strings.Split(keys[i], "/"), strings.Split(keys[j], "/")
+		if order[a[0]] != order[b[0]] {
+			return order[a[0]] < order[b[0]]
+		}
+		return a[1] < b[1]
+	})
+	sb.WriteString("## Kernel cycles and stack (hw = 6502 page-1 bytes, sw = compiler soft-stack bytes; both include probe floor)\n\n")
+	sb.WriteString("| kernel | impl | toolchain | sim cycles | VIA cycles | marks cycles | hw | sw |\n|---|---|---|---:|---:|---:|---:|---:|\n")
+	for _, k := range keys {
+		ks := strings.Split(k, "/")
+		for _, t := range []string{"cc65", "llvm-mos"} {
+			if c := table[k][t]; c != nil {
+				fmt.Fprintf(&sb, "| %s | %s | %s | %s | %s | %s | %s | %s |\n", ks[0], ks[1], t, c.sim, c.via, c.marks, c.hw, c.sw)
+			}
+		}
+	}
+	if haveSim {
+		sb.WriteString("\n## Correctness\n\nHost oracle (gcc) checksums: ")
+		var parts []string
+		for _, k := range []string{"arith", "sieve", "str", "copy"} {
+			parts = append(parts, fmt.Sprintf("%s=%04X", k, sim.Oracle[k]))
+		}
+		sb.WriteString(strings.Join(parts, ", ") + ".\n\n")
+		for _, c := range sim.Checks {
+			fmt.Fprintf(&sb, "- sim %s: **%s** %s\n", c.Name, c.Status, c.Detail)
+		}
+	}
+	if haveEmu {
+		for _, c := range em.Cases {
+			fmt.Fprintf(&sb, "- emulator %s: **%s** %s\n", c.Name, c.Status, c.Detail)
+		}
+	}
+	os.MkdirAll(filepath.Dir(out), 0o755)
+	if err := os.WriteFile(out, []byte(sb.String()), 0o644); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	fmt.Print(sb.String())
+	return 0
+}
+
+func readJSON(path string, v any) error {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(b, v)
+}
+
+// ---------------------------------------------------------------- publish
+
+func runPublish(dir string, images []string) int {
+	if len(images) == 0 {
+		fmt.Fprintln(os.Stderr, "publish: no images")
+		return 2
+	}
+	for _, img := range images {
+		e, err := publish.Publish(dir, img)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "publish:", err)
+			return 1
+		}
+		fmt.Printf("%s -> %s (sha256 %s)\n", img, e.Path, e.SHA256[:16])
+	}
+	return 0
+}

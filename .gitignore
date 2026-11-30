@@ -1,0 +1,29 @@
+# Build outputs (binaries, disk images, reports, emulator captures)
+/build/
+
+# Repo-local toolchains, download caches, third-party source checkouts
+/toolchains/.install/
+/toolchains/.cache/
+/toolchains/.src/
+/third_party/cache/
+/third_party/src/
+
+# ROM images are copyrighted: never commit. roms/.gitignore allows only
+# the manifest and README.
+# (see roms/.gitignore)
+
+# Disk images anywhere (built or downloaded) -- publish via build/tnfs-root
+*.po
+*.dsk
+*.do
+*.hdv
+*.2mg
+*.woz
+*.nib
+
+# Local/machine state
+/.env
+/.env.*
+*.local.json
+/state/
+*.log

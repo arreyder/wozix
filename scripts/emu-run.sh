@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Run one headless MAME session against a disk image and collect results.
+#
+#   emu-run.sh -i IMAGE.po -o OUTDIR [-p PROFILE] [-f FRAMES] [-k KEYS] [-t SECONDS]
+#
+# PROFILE names a file in emulator/mame/profiles/ (default: target), which
+# holds the MAME slot arguments. Outputs (see emulator/mame/harness.lua):
+#   OUTDIR/result.json  OUTDIR/screen.txt  OUTDIR/snap.png  OUTDIR/mame.log
+# Exit status: 0 if MAME ran and the harness wrote result.json.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+img="" out="" profile="target" frames=600 keys="" secs=120 memdumps=""
+while (($#)); do
+  case "$1" in
+    -i) img=$2; shift 2 ;;
+    -o) out=$2; shift 2 ;;
+    -p) profile=$2; shift 2 ;;
+    -f) frames=$2; shift 2 ;;
+    -k) keys=$2; shift 2 ;;
+    -t) secs=$2; shift 2 ;;
+    -m) memdumps=$2; shift 2 ;;
+    *) echo "emu-run: unknown arg $1" >&2; exit 2 ;;
+  esac
+done
+[[ -n $img && -n $out ]] || { echo "usage: emu-run.sh -i IMAGE -o OUTDIR" >&2; exit 2; }
+[[ -f $ROOT/emulator/mame/profiles/$profile ]] || { echo "emu-run: no profile $profile" >&2; exit 2; }
+
+rm -rf "$out"
+mkdir -p "$out"
+rel() { realpath --relative-to="$ROOT" "$1"; }
+# MAME writes to hard-disk images in place; run on a scratch copy so the
+# published/built image is never modified (and is never mounted twice).
+hdv="$out/disk.hdv"
+cp "$img" "$hdv"
+
+mapfile -t slots < <(grep -v '^\s*#' "$ROOT/emulator/mame/profiles/$profile" | tr -s ' \n' '\n' | sed '/^$/d')
+for i in "${!slots[@]}"; do [[ ${slots[$i]} == '""' ]] && slots[$i]=""; done
+
+MAME_IMAGE="${MAME_IMAGE:-apple2-lab:dev}"
+set +e
+timeout $((secs + 30)) docker run --rm --network none -u "$(id -u):$(id -g)" -e HOME=/tmp \
+  -e A2_OUT="/work/$(rel "$out")" -e A2_FRAMES="$frames" -e A2_KEYS="$keys" \
+  -e A2_MEMDUMPS="$memdumps" \
+  -v "$ROOT:/work" -w /work "$MAME_IMAGE" \
+  mame apple2ee -rompath roms/mame "${slots[@]}" -hard "$(rel "$hdv")" \
+    -video none -sound none -nothrottle -skip_gameinfo -nomouse \
+    -seconds_to_run "$secs" -snapshot_directory "$(rel "$out")" -snapname snap \
+    -autoboot_script emulator/mame/harness.lua >"$out/mame.log" 2>&1
+rc=$?
+set -e
+png=$(find "$out" -name '*.png' | head -1)
+[[ -n $png && $png != "$out/snap.png" ]] && mv "$png" "$out/snap.png"
+find "$out" -mindepth 1 -type d -empty -delete
+if [[ ! -f $out/result.json ]]; then
+  echo "emu-run: harness produced no result (mame rc=$rc); see $out/mame.log" >&2
+  exit 1
+fi
