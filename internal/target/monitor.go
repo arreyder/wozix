@@ -71,6 +71,11 @@ type Monitor interface {
 	// bank; bank 0 is selected afterwards.
 	AuxRead(ctx context.Context, bank byte, addr uint16, n int) ([]byte, error)
 	AuxWrite(ctx context.Context, bank byte, addr uint16, data []byte) error
+	// Fault reads the resident monitor's last fault record; Resume
+	// releases a machine parked after a fault (a2mon.ResumeWarm or
+	// a2mon.ResumeJump to addr). Resident monitor (A2MONR) only.
+	Fault(ctx context.Context) (*a2mon.FaultRecord, error)
+	Resume(ctx context.Context, mode int, addr uint16) error
 }
 
 func (m monitorOps) mli(call byte, parm []byte) (byte, []byte, error) {
@@ -161,4 +166,44 @@ func (p *Physical) AuxWrite(_ context.Context, bank byte, addr uint16, data []by
 		return err
 	}
 	return m.c.AuxWrite(bank, addr, data)
+}
+
+func (l *Live) Fault(ctx context.Context) (*a2mon.FaultRecord, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	m, err := l.ops(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return m.c.Fault()
+}
+
+func (l *Live) Resume(ctx context.Context, mode int, addr uint16) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	m, err := l.ops(ctx)
+	if err != nil {
+		return err
+	}
+	return m.c.Resume(mode, addr)
+}
+
+func (p *Physical) Fault(_ context.Context) (*a2mon.FaultRecord, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	m, err := p.connect()
+	if err != nil {
+		return nil, err
+	}
+	return m.c.Fault()
+}
+
+func (p *Physical) Resume(_ context.Context, mode int, addr uint16) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	m, err := p.connect()
+	if err != nil {
+		return err
+	}
+	return m.c.Resume(mode, addr)
 }

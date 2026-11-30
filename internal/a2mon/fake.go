@@ -15,10 +15,24 @@ type Fake struct {
 	MonEnd     uint16 // exclusive
 	Executions int    // commands actually executed (not replayed)
 	DropReply  func(seq byte) bool
+	// Resident fault model: Park records a BRK as the resident monitor's
+	// hook does; RESUME (mode, addr) is kept in Resumed.
+	FaultCount byte
+	Parked     bool
+	FaultRec   [16]byte
+	Resumed    []byte
 	lastSeq    byte
 	haveLast   bool
 	cached     []byte
 	ok, bad    int
+}
+
+// Park records a fault at pc (BRK address + 2) with registers a, x, y and
+// parks, as the resident monitor's BRK hook does.
+func (f *Fake) Park(pc uint16, a, x, y byte) {
+	f.FaultCount++
+	f.Parked = true
+	f.FaultRec = [16]byte{byte(pc), byte(pc >> 8), a, x, y, 0x34, 0xF2, 0x48}
 }
 
 // NewFake returns a fake enhanced IIe with the monitor at $2000-$2400.
@@ -129,6 +143,22 @@ func (f *Fake) exec(fr *Frame) []byte {
 		return []byte{StOK, byte(f.ok), byte(f.ok >> 8), byte(f.bad), byte(f.bad >> 8), 0xF0, f.lastSeq}
 	case CmdEcho:
 		return append([]byte{StOK}, p...)
+	case CmdFault:
+		r := []byte{StOK, f.FaultCount, 0}
+		if f.Parked {
+			r[2] = 1
+		}
+		return append(r, f.FaultRec[:]...)
+	case CmdResume:
+		if !f.Parked {
+			return []byte{StUnavail}
+		}
+		if len(p) < 1 || (p[0] == ResumeWarm && len(p) != 1) || (p[0] == ResumeJump && len(p) != 3) || p[0] < 1 || p[0] > 2 {
+			return []byte{StBadLen}
+		}
+		f.Parked = false
+		f.Resumed = append([]byte(nil), p...)
+		return []byte{StOK}
 	case CmdAux: // op bank addr(2) len [data]
 		if len(p) < 5 || p[4] == 0 || int(p[4]) >= MaxPayload || p[0] > 1 {
 			return []byte{StBadLen}

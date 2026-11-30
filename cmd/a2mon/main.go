@@ -230,7 +230,27 @@ func selftest(c *a2mon.Client, h *a2mon.Hello, resident bool) report {
 			}
 			return fmt.Sprintf("$0300: %02X -> %02X", a[0], b[0]), err
 		})
+		run("call BRK (resident): FAULT reply, monitor intact", func() (string, error) {
+			// a BRK inside CALLed code runs in the monitor's IRQ context:
+			// the hook must unwind to the CALL, not park
+			if err := c.Poke(0x0390, []byte{0xA9, 0x5A, 0xA2, 0xA5, 0x00, 0x00}, false); err != nil {
+				return "", err
+			}
+			_, err := c.Call(0x0390, a2mon.Regs{Y: 0x33})
+			var f *a2mon.Fault
+			if !errors.As(err, &f) || f.A != 0x5A || f.X != 0xA5 || f.PC != 0x0396 {
+				return "", fmt.Errorf("expected fault A=5A X=A5 PC=$0396, got %v", err)
+			}
+			if r, err := c.Fault(); err != nil || r.Parked || r.Count != 0 {
+				return "", fmt.Errorf("a CALL fault must not park or count: %+v %v", r, err)
+			}
+			return f.Error(), nil
+		})
 		run("live: host flag ends BASIC loop", func() (string, error) {
+			// STARTUP then CALLs $0310: a BRK there crashes BASIC itself
+			if err := c.Poke(0x0310, []byte{0xA9, 0x5A, 0xA2, 0xA5, 0x00, 0x00}, false); err != nil {
+				return "", err
+			}
 			if err := c.Poke(0x0301, []byte{1}, false); err != nil {
 				return "", err
 			}
@@ -246,6 +266,61 @@ func selftest(c *a2mon.Client, h *a2mon.Hello, resident bool) report {
 				time.Sleep(100 * time.Millisecond)
 			}
 			return "", errors.New("BASIC never saw the flag")
+		})
+		var rec *a2mon.FaultRecord
+		run("fault: BRK in BASIC parks the machine", func() (string, error) {
+			deadline := time.Now().Add(20 * time.Second)
+			for time.Now().Before(deadline) {
+				r, err := c.Fault()
+				if err != nil {
+					return "", err
+				}
+				if r.Parked {
+					rec = r
+					if r.PC != 0x0316 || r.A != 0x5A || r.X != 0xA5 || r.Count != 1 {
+						return "", fmt.Errorf("fault record %+v (want PC=$0316 A=5A X=A5, 1 fault)", *r)
+					}
+					return fmt.Sprintf("PC=$%04X A=$%02X X=$%02X S=$%02X switches=%08b stack % X",
+						r.PC, r.A, r.X, r.S, r.Switches, r.Stack), nil
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+			return "", errors.New("no parked fault within 20 s")
+		})
+		run("parked: monitor still answers", func() (string, error) {
+			if rec == nil {
+				return "", errors.New("not parked")
+			}
+			st, err := c.Status()
+			if err != nil {
+				return "", err
+			}
+			b, err := c.Peek(0x0310, 6, false)
+			if err == nil && b[4] != 0x00 {
+				err = fmt.Errorf("$0314 = %02X, not the BRK", b[4])
+			}
+			return fmt.Sprintf("frames ok %d; code at $0310: % X", st.FramesOK, b), err
+		})
+		run("resume: BASIC warm start, monitor survives", func() (string, error) {
+			if rec == nil {
+				return "", errors.New("not parked")
+			}
+			if err := c.Resume(a2mon.ResumeWarm, 0); err != nil {
+				return "", err
+			}
+			time.Sleep(1500 * time.Millisecond)
+			r, err := c.Fault()
+			if err != nil {
+				return "", fmt.Errorf("monitor gone after resume: %v", err)
+			}
+			if r.Parked || r.Count != 1 {
+				return "", fmt.Errorf("after resume %+v", *r)
+			}
+			var se *a2mon.StatusError
+			if err := c.Resume(a2mon.ResumeWarm, 0); !errors.As(err, &se) || se.Status != a2mon.StUnavail {
+				return "", fmt.Errorf("a second resume must be refused, got %v", err)
+			}
+			return "not parked, 1 fault recorded; RESUME now refused", nil
 		})
 	}
 	run("status counters", func() (string, error) {

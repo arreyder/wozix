@@ -3,7 +3,7 @@
 Status: **v1 implemented and emulator-verified** (`firmware/a2mon/a2mon.s`,
 host `internal/a2mon`, CLI `cmd/a2mon`). The section "v1 as built" is
 normative; the rest of this page records the fuller design, parts of which
-(resident fault reporting; STATUS uptime was dropped) are still future work. RAMWORKS is built as `$07` AUX. Nothing has run on a real 6551 yet.
+(STATUS uptime was dropped) are still future work; resident fault reporting is built (FAULT/RESUME, 2026-11-30). RAMWORKS is built as `$07` AUX. Nothing has run on a real 6551 yet.
 
 ## v1 as built
 
@@ -15,9 +15,11 @@ normative; the rest of this page records the fuller design, parts of which
 | reply | same SEQ, `CMD|$80`, payload = status byte + data |
 | retries | same SEQ -> cached reply replayed, never re-executed (POKE/CALL idempotent) |
 | link | 9600 8N1, no flow control, 6551 driven directly (SSC firmware unused) |
-| commands | `$01` HELLO, `$02` PEEK addr len flags, `$03` POKE addr flags data, `$04` CALL addr A X Y P, `$05` STATUS, `$06` ECHO, `$07` AUX op bank addr len [data], `$08` MLI call parmlist, `$09` BOOT slot (AUX, MLI and BOOT: foreground build only) |
+| commands | `$01` HELLO, `$02` PEEK addr len flags, `$03` POKE addr flags data, `$04` CALL addr A X Y P, `$05` STATUS, `$06` ECHO, `$07` AUX op bank addr len [data], `$08` MLI call parmlist, `$09` BOOT slot, `$0A` FAULT, `$0B` RESUME mode [addr] (AUX, MLI and BOOT: foreground build only; FAULT and RESUME: resident build only) |
 | status | 0 ok, 1 bad length, 2 range touches $C000-$CFFF without flag bit 0, 3 write over the monitor (image or ZP $06-$1F), 4 unknown command, 5 FAULT (BRK in CALLed code), 6 not available in this build |
-| FAULT | foreground: the monitor hooks BRKV ($03F0); the ROM's BREAK routine saves the registers, the hook unwinds to the CALL and replies status 5 + PC lo, PC hi, A, X, Y, P, S (PC = the BRK's address + 2, as the Monitor reports it). The monitor stays usable. The resident build does not hook BRK |
+| BRK in a CALL | both builds hook BRKV ($03F0); the ROM's BREAK routine saves the registers, the hook unwinds to the CALL and replies status 5 + PC lo, PC hi, A, X, Y, P, S (PC = the BRK's address + 2, as the Monitor reports it). The monitor stays usable. Resident: the ROM's BRK path maps ROM over $D000-$FFFF, so the hook first restores the language-card mapping ProDOS had when it dispatched the IRQ (recorded at IRQ entry) -- without that, returning into ProDOS's handler executed ROM bytes |
+| `$0A` FAULT | resident: reply = status, faults since install (8-bit), parked (0/1), record[16] = PC lo hi, A X Y P S, soft switches (bit 7..0 LCBNK2 LCRAM RAMRD RAMWRT INTCXROM ALTZP SLOTC3ROM 80STORE), 8 bytes from $0101+S. A BRK *outside* a monitor CALL (the foreground program crashed) is recorded and the machine PARKS in the hook with interrupts on, so the monitor keeps answering. A key pressed at the machine instead runs the previous BRKV handler (the Monitor) |
+| `$0B` RESUME | resident, only while parked (else status 6): `mode(1) [addr(2)]`; 1 = BASIC.SYSTEM warm start ($03D0, IRQs on so the monitor stays live), 2 = jump to addr with the 6551 RX IRQ off (e.g. $C700 to boot slot 7). Both: fresh stack, 80STORE/RAMRD/RAMWRT/ALTZP off, slot ROMs, ROM read |
 | MLI | `call(1) parmlist(1-64)`: the list is copied into the monitor, `JSR $BF00` runs, reply = status, MLI error (0 = ok), parmlist as the MLI left it. Pointers inside it address target memory (POKE buffers first, PEEK results after). Refused (6) by the resident build: MLI from interrupt context is unsafe |
 | AUX | `op(1) bank(1) addr(2) len(1) [data]`: RamWorks auxiliary memory. op 0 reads len bytes (reply = status + data), op 1 writes `data` (len = its length). The range must lie in $0200-$BFFF; otherwise status 1. The monitor writes the bank to $C073, copies with the IIe firmware's AUXMOVE ($C311, which runs from ROM, so RAMRD never switches under the monitor's own code), then selects bank 0. The bank register is write-only, so the previous bank cannot be restored. $3C-$43 are saved and restored. Refused (6) by the resident build, which would need a 7th page |
 | BOOT | `slot(1-7)`: reply first, then ROM + slot ROMs mapped and `JMP $Cn00`; the monitor is gone afterwards |
@@ -29,12 +31,14 @@ Two builds:
 * **A2MON.SYSTEM** (foreground, $2000): owns the machine, polls the 6551.
   `make disks` -> `build/disks/a2mon.po`.
 * **A2MONR** (resident): `BRUN A2MONR` from BASIC.SYSTEM. A loader at $4000
-  (clear of the BRUN file buffer below HIMEM) reserves 6 pages with
-  GETBUFR (**$9400** on ProDOS 2.4.3 with nothing else resident; open
-  files do not move it, BASIC.SYSTEM slides file buffers instead), applies
-  a page-relocation table for whatever page it got (148 entries, derived
-  at build time by linking at $9400 and $9500, `cmd/a2reloc`), copies
-  itself there,
+  (clear of the BRUN file buffer below HIMEM) reserves 7 pages with
+  GETBUFR (**$9300** on ProDOS 2.4.3 with nothing else resident; $9400
+  with 6 pages before the fault hook; open files do not move it,
+  BASIC.SYSTEM slides file buffers instead), applies a page-relocation
+  table for whatever page it got (202 entries, derived at build time by
+  linking at $9300 and $9400, `cmd/a2reloc`), copies itself there, runs
+  its one-time setup from the loader (so it costs no resident memory),
+  hooks BRKV,
   registers a ProDOS interrupt handler (ALLOC_INTERRUPT) and enables the
   6551 receive IRQ. The per-byte IRQ path touches no zero page; only a
   complete frame swaps $06-$1F with the monitor's saved image. Caveats:
@@ -49,7 +53,12 @@ Measured lesson: the first resident build swapped zero page on every byte
 an RX capture ring showed 6 of 10 bytes surviving. Keep the per-byte path
 short.
 
-Verification: `a2test emu` cases `a2mon` (12 steps, including a BRK fault
+Verification (2026-11-30): `a2mon` 13 steps, `a2monr` and `a2monr-reloc`
+15 steps each: the resident ones add a BRK inside a CALL (FAULT reply,
+monitor intact, nothing parked), a BRK in the running BASIC program
+(parked; FAULT record PC=$0316 A=$5A X=$A5), PEEK/STATUS while parked,
+RESUME warm (BASIC prompt back, monitor alive, a second RESUME refused).
+Resident size: 1,775 of 1,792 bytes. Earlier: `a2test emu` cases `a2mon` (12 steps, including a BRK fault
 with the exact register record, CALL after a fault, MLI GET_PREFIX, and
 BOOT 7 followed by a fresh HELLO from the restarted monitor) and `a2monr`
 (10 steps, including the MLI refusal, and again as `a2monr-reloc` with

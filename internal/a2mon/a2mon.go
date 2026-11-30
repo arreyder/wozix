@@ -24,6 +24,8 @@ const (
 	CmdAux    = 0x07 // foreground build only
 	CmdMLI    = 0x08 // foreground build only
 	CmdBoot   = 0x09 // foreground build only
+	CmdFault  = 0x0A // resident build only
+	CmdResume = 0x0B // resident build only, while parked
 )
 
 // Status codes.
@@ -52,7 +54,7 @@ type StatusError struct {
 
 var statusNames = map[byte]string{StBadLen: "bad length", StIOProt: "range touches $C000-$CFFF (set allow_io)",
 	StSelf: "write would overwrite the monitor", StBadCmd: "unknown command",
-	StFault: "BRK in called code", StUnavail: "not available in this build (resident monitor)"}
+	StFault: "BRK in called code", StUnavail: "not available in this build or state"}
 
 // Fault is a BRK reported by CALL: registers as the ROM's BREAK routine
 // saved them. PC is the Monitor's PCL/PCH (the BRK's address + 2).
@@ -386,6 +388,58 @@ func (c *Client) Boot(slot int) error {
 		return errors.New("a2mon: slot must be 1-7")
 	}
 	_, err := c.Do(CmdBoot, []byte{byte(slot)})
+	return err
+}
+
+// FaultRecord is what the resident monitor recorded at the last BRK
+// outside a CALL (CmdFault). While Parked, the machine waits in the
+// monitor's BRK hook with interrupts on, so the monitor still answers.
+type FaultRecord struct {
+	Count    int    `json:"count"` // faults since install (8-bit)
+	Parked   bool   `json:"parked"`
+	PC       uint16 `json:"pc"` // the BRK's address + 2, as the ROM's BREAK saved it
+	A        byte   `json:"a"`
+	X        byte   `json:"x"`
+	Y        byte   `json:"y"`
+	P        byte   `json:"p"`
+	S        byte   `json:"s"`
+	Switches byte   `json:"switches"` // bit 7..0: LCBNK2 LCRAM RAMRD RAMWRT INTCXROM ALTZP SLOTC3ROM 80STORE
+	Stack    []byte `json:"stack"`    // 8 bytes from $0101+S
+}
+
+// Fault reads the resident monitor's fault record.
+func (c *Client) Fault() (*FaultRecord, error) {
+	p, err := c.Do(CmdFault, nil)
+	if err != nil {
+		return nil, err
+	}
+	if len(p) < 18 {
+		return nil, fmt.Errorf("a2mon: short FAULT reply (%d bytes)", len(p))
+	}
+	return &FaultRecord{Count: int(p[0]), Parked: p[1] != 0, PC: uint16(p[2]) | uint16(p[3])<<8,
+		A: p[4], X: p[5], Y: p[6], P: p[7], S: p[8], Switches: p[9], Stack: append([]byte(nil), p[10:18]...)}, nil
+}
+
+// Resume modes for a parked machine (CmdResume).
+const (
+	ResumeWarm = 1 // BASIC.SYSTEM warm start ($03D0)
+	ResumeJump = 2 // jump to an address (e.g. $C700 to boot slot 7)
+)
+
+// Resume releases a machine parked after a fault: both modes start on a
+// fresh stack with main memory, ROM and slot ROMs mapped. Status
+// StUnavail if nothing is parked.
+func (c *Client) Resume(mode int, addr uint16) error {
+	var p []byte
+	switch mode {
+	case ResumeWarm:
+		p = []byte{ResumeWarm}
+	case ResumeJump:
+		p = []byte{ResumeJump, byte(addr), byte(addr >> 8)}
+	default:
+		return fmt.Errorf("a2mon: resume mode %d", mode)
+	}
+	_, err := c.Do(CmdResume, p)
 	return err
 }
 

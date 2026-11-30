@@ -227,15 +227,15 @@ $(BIN)/firmware/romdump.sys: firmware/romdump/romdump.s apps/common/sys.cfg
 $(BIN)/firmware/a2mon.sys: firmware/a2mon/a2mon.s apps/common/sys.cfg
 	@mkdir -p $(@D)
 	$(CL65) -t none --cpu 65SC02 -C apps/common/sys.cfg -o $@ -m $(@:.sys=.map) -Ln $(@:.sys=.lbl) -Wl --dbgfile,$(@:.sys=.dbg) $<
-# A2MONR is relocated by whole pages at install: link at $9400 and $9500,
+# A2MONR is relocated by whole pages at install: link at $9300 and $9400,
 # derive the table (cmd/a2reloc), then link the final image with it.
 A2MONR_CL = $(CL65) -t none --cpu 65SC02 --asm-define RESIDENT -C firmware/a2mon/res.cfg --asm-include-dir $(BIN)/firmware
 $(BIN)/firmware/a2monr.bin: firmware/a2mon/a2mon.s firmware/a2mon/res.cfg $(TOOLS)/a2reloc
 	@mkdir -p $(@D)
 	$(TOOLS)/a2reloc -max 256 -empty -o $(BIN)/firmware/a2monr-reloc.inc
-	$(A2MONR_CL) -o $(@:.bin=-94.bin) $<
-	$(A2MONR_CL) -Wl -D,__RESBASE__=0x9500 -o $(@:.bin=-95.bin) $<
-	$(TOOLS)/a2reloc -max 256 -a $(@:.bin=-94.bin) -b $(@:.bin=-95.bin) -o $(BIN)/firmware/a2monr-reloc.inc
+	$(A2MONR_CL) -o $(@:.bin=-a.bin) $<
+	$(A2MONR_CL) -Wl -D,__RESBASE__=0x9400 -o $(@:.bin=-b.bin) $<
+	$(TOOLS)/a2reloc -max 256 -a $(@:.bin=-a.bin) -b $(@:.bin=-b.bin) -o $(BIN)/firmware/a2monr-reloc.inc
 	$(A2MONR_CL) -o $@ -m $(@:.bin=.map) $<
 $(BIN)/firmware/romdump-0800.bin: firmware/romdump/romdump.s firmware/romdump/mon.cfg
 	@mkdir -p $(@D)

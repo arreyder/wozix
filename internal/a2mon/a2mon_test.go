@@ -200,3 +200,26 @@ func TestAux(t *testing.T) {
 		t.Fatalf("fake accepted an out-of-range AUX: %v", err)
 	}
 }
+
+func TestFaultResume(t *testing.T) {
+	f := NewFake()
+	c := pair(t, f)
+	var se *StatusError
+	if err := c.Resume(ResumeWarm, 0); !errors.As(err, &se) || se.Status != StUnavail {
+		t.Fatalf("resume with nothing parked: %v", err)
+	}
+	f.Park(0x0312, 1, 2, 3)
+	r, err := c.Fault()
+	if err != nil || !r.Parked || r.Count != 1 || r.PC != 0x0312 || r.A != 1 || r.Y != 3 || r.Switches != 0x48 || len(r.Stack) != 8 {
+		t.Fatalf("fault record %+v %v", r, err)
+	}
+	if err := c.Resume(ResumeJump, 0xC700); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(f.Resumed, []byte{ResumeJump, 0x00, 0xC7}) || f.Parked {
+		t.Fatalf("resume sent %x, parked %v", f.Resumed, f.Parked)
+	}
+	if err := c.Resume(3, 0); err == nil {
+		t.Fatal("bad resume mode accepted")
+	}
+}

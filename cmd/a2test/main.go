@@ -390,15 +390,18 @@ var emuCases = []emuCase{
 	{Name: "a2mon", Frames: 3600, Profile: "live", RomPath: "roms/mame;build/romtest", Monitor: true},
 	// Resident A2MON under BASIC.SYSTEM: IRQ-driven, live access while an
 	// Applesoft program runs (counter moves; host flag ends the loop).
+	// A2MONR is 7 pages since the fault hook (2026-11-30): GETBUFR answers
+	// $93 for it with no other resident (6 pages answered $94).
 	{Name: "a2monr", Frames: 3600, Profile: "live", RomPath: "roms/mame;build/romtest", Monitor: true,
-		MonArgs: []string{"-resident"}, Env: []string{"A2_SSC_IRQ=on"}},
+		MonArgs: []string{"-resident"}, Env: []string{"A2_SSC_IRQ=on"},
+		MonExpect: []string{"monitor $9300"}, MonReject: []string{"monitor $92"}},
 	// Same, but STARTUP first takes one GETBUFR page itself (as another
-	// resident utility would): GETBUFR then answers $93 and the loader must
+	// resident utility would): GETBUFR then answers $92 and the loader must
 	// relocate A2MONR. (Open files do not move GETBUFR: BASIC.SYSTEM slides
 	// file buffers down instead.)
 	{Name: "a2monr-reloc", Frames: 3600, Profile: "live", RomPath: "roms/mame;build/romtest", Monitor: true,
 		MonArgs: []string{"-resident"}, Env: []string{"A2_SSC_IRQ=on"},
-		MonExpect: []string{"monitor $9300"}, MonReject: []string{"monitor $94"}},
+		MonExpect: []string{"monitor $9200"}, MonReject: []string{"monitor $93"}},
 	{Name: "romdump", Frames: 7200, Profile: "romdump-test", RomPath: "roms/mame;build/romtest", Post: checkRomdump},
 }
 

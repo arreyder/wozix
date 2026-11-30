@@ -47,7 +47,7 @@ ST_IOPROT = 2                   ; range touches $C000-$CFFF without flag
 ST_SELF   = 3                   ; write would hit the monitor itself
 ST_BADCMD = 4
 ST_FAULT  = 5                   ; CALLed code hit BRK; payload = fault record
-ST_UNAVAIL = 6                  ; command not available in this build
+ST_UNAVAIL = 6                  ; command not available in this build (or state)
 BRKV      = $03F0               ; ROM BREAK jumps through here (regs saved)
 MON_PCL   = $3A                 ; ...where the Monitor's BREAK routine left them
 MON_A     = $45                 ; A5H, XREG, YREG, STATUS, SPNT follow
@@ -85,7 +85,9 @@ RES_PAGES = (__RES_SIZE__ + __RESBSS_SIZE__ + 255) / 256
 install:
         lda #<RES_PAGES
         jsr GETBUFR
-        bcs @nobuf
+        bcc @gotbuf
+        jmp @nobuf
+@gotbuf:
         sta got                 ; page GETBUFR handed out
         sec                     ; delta = got - link page (8-bit wrap)
         sbc #>__RES_RUN__
@@ -148,7 +150,49 @@ install:
         inx
         cpx #<RES_PAGES
         bne @cp
-        jmp res_init            ; in resident memory now (relocated)
+        ; One-time setup, run here in the loader (still at $4000) so it
+        ; costs no resident memory; every RES address below is relocated.
+        lda $FBB3               ; ROM is mapped here (called from BASIC);
+        sta mid1                ; inside the IRQ, ProDOS has LC RAM mapped
+        lda $FBC0
+        sta mid2
+        stz rstate
+        stz incall
+        stz parked
+        stz nfault
+        jsr zpswap              ; ZP <- monitor image (junk at first)
+        stz havelast
+        stz nrx
+        stz nrx+1
+        stz nbad
+        stz nbad+1
+        jsr zpswap              ; back to the caller's ZP
+        lda BRKV                ; BRK anywhere now parks (reshook)
+        sta oldbrk
+        lda BRKV+1
+        sta oldbrk+1
+        lda #<reshook
+        sta BRKV
+        lda #>reshook
+        sta BRKV+1
+        jsr MLI
+        .byte $40               ; ALLOC_INTERRUPT
+        .addr @allocp
+        bcs @fail
+        lda #$09                ; DTR on, RX IRQ on, TX IRQ off, no parity
+        sta ACIA_CMD
+        lda #RATE
+        sta ACIA_CTRL
+        lda ACIA_DATA           ; drop any stale byte
+        ldx #banner - msgs
+        jmp @pr
+@fail:  lda oldbrk              ; no interrupt slot: leave BRK as it was
+        sta BRKV
+        lda oldbrk+1
+        sta BRKV+1
+        rts
+@allocp: .byte 2, 0
+        .addr irq
 @nobuf: ldx #msg_nobuf - msgs
         jsr @pr
         rts
@@ -164,7 +208,7 @@ delta:  .byte 0
 rcnt:   .word 0
 msgs:
 msg_nobuf: .byte "A2MONR: GETBUFR FAILED", $0D, 0
-; printed by res_init during install, while the loader is still in memory
+; printed by the loader during install
 banner: .byte "A2MONR 1 RESIDENT (SSC SLOT ", '0'+SLOT, ", IRQ)", $0D, 0
 
         .segment "RELOC"
@@ -173,42 +217,12 @@ banner: .byte "A2MONR 1 RESIDENT (SSC SLOT ", '0'+SLOT, ", IRQ)", $0D, 0
 ; ------------------------------------------------------------- resident
         .segment "RES"
 start:
-res_init:
-        lda $FBB3               ; ROM is mapped here (called from BASIC);
-        sta mid1                ; inside the IRQ, ProDOS has LC RAM mapped
-        lda $FBC0
-        sta mid2
-        stz rstate
-        jsr zpswap              ; ZP <- monitor image (junk at first)
-        stz havelast
-        stz nrx
-        stz nrx+1
-        stz nbad
-        stz nbad+1
-        jsr zpswap              ; back to the caller's ZP
-        jsr MLI
-        .byte $40               ; ALLOC_INTERRUPT
-        .addr allocp
-        bcs @fail
-        lda #$09                ; DTR on, RX IRQ on, TX IRQ off, no parity
-        sta ACIA_CMD
-        lda #RATE
-        sta ACIA_CTRL
-        lda ACIA_DATA           ; drop any stale byte
-        ldx #0
-@b:     lda banner,x
-        beq @ok
-        ora #$80
-        jsr COUT
-        inx
-        bra @b
-@ok:    rts
-@fail:  rts
-allocp: .byte 2, 0
-        .addr irq
-
 ; ProDOS interrupt handler: C clear = serviced, C set = not ours.
 irq:    cld
+        lda $C011               ; LC mapping as ProDOS dispatched us: a BRK
+        sta irqlc               ; in CALLed code goes through the ROM, which
+        lda $C012               ; maps ROM over $D000-$FFFF; callfault puts
+        sta irqlc+1             ; this back before returning into ProDOS
         inc nirq                ; diagnostics: every handler entry
         bne :+
         inc nirq+1
@@ -226,6 +240,76 @@ irq:    cld
         jsr zpswap              ; caller's ZP back
 @done:  clc
         rts
+
+; BRK anywhere while A2MONR is installed. The ROM's BREAK routine saved PC
+; ($3A/$3B) and A X Y P S ($45-$49) and jumped through BRKV with I set.
+; - inside a monitor CALL (IRQ context): unwind and reply FAULT, as the
+;   foreground build does (callfault);
+; - anywhere else: record the fault and PARK with interrupts on, so the
+;   host can still PEEK/POKE/STATUS, read the record (FAULT) and choose how
+;   to recover (RESUME). A key pressed at the machine instead runs the old
+;   BRKV handler (the Monitor), the stock behaviour.
+reshook:
+        cld
+        ldy #0                  ; frec+7: soft switches as the BRK left them,
+@sw:    lda $C011,y             ; bit 7..0 = LCBNK2 LCRAM RAMRD RAMWRT
+        asl a                   ;   INTCXROM ALTZP SLOTC3ROM 80STORE
+        rol frec+7              ; (INTCXROM: the ROM's IRQ path sets it).
+        iny                     ; abs,y within one page: no extra bus read
+        cpy #8
+        bne @sw
+        sta $C006               ; SETSLOTCXROM
+        lda incall
+        beq @rec
+        jmp callfault
+@rec:   inc nfault
+        lda MON_PCL             ; frec+0/1 = PC as BREAK saved it
+        sta frec
+        lda MON_PCL+1
+        sta frec+1
+        ldx #4                  ; frec+2..6 = A X Y P S ($45-$49)
+@cp:    lda MON_A,x
+        sta frec+2,x
+        dex
+        bpl @cp
+        ldx MON_A+4             ; frec+8..15: the 8 bytes above S
+        ldy #0
+@st:    lda $0101,x
+        sta frec+8,y
+        inx
+        iny
+        cpy #8
+        bne @st
+        stz resume
+        lda #1
+        sta parked
+        cli
+@wait:  lda $C000               ; a key: hand over to the old handler
+        bmi @key
+        lda resume
+        beq @wait
+        sei
+        stz parked
+        ldx #$FF                ; a fresh stack, main memory, ROM, slot ROMs
+        txs
+        sta $C000               ; 80STOREOFF
+        sta $C002               ; RAMRDOFF
+        sta $C004               ; RAMWRTOFF
+        sta $C008               ; ALTZPOFF
+        sta $C006               ; SETSLOTCXROM
+        sta $C00A               ; SETINTC3ROM (80-col firmware)
+        lda $C082               ; ROM read, no LC write
+        lda resume
+        cmp #1
+        bne @jmp
+        cli                     ; BASIC runs with IRQs on: the monitor stays
+        jmp $03D0               ; live after a BASIC.SYSTEM warm start
+@jmp:   lda #$0B                ; jump (e.g. a boot ROM): the new code owns
+        sta ACIA_CMD            ; the machine; 6551 RX IRQ off, I left set
+        jmp (rsaddr)
+@key:   sei
+        stz parked
+        jmp (oldbrk)
 
 ; zpswap: exchange $06-$1F with zpsave (entry and exit both call it).
 zpswap: ldx #ZPLEN-1
@@ -289,26 +373,8 @@ getb:   lda ACIA_STAT
 ; FAULT: status, PC lo, PC hi, A, X, Y, P, S.
 brkhook:
         cld
-        sei
         sta $C006               ; SETSLOTCXROM (the ROM IRQ path set INTCXROM)
-        ldx callsp
-        txs
-        ldx #0
-@f:     lda MON_PCL,x           ; $3A $3B
-        sta txbuf+4,x
-        inx
-        cpx #2
-        bne @f
-        ldx #0
-@r:     lda MON_A,x             ; $45-$49
-        sta txbuf+6,x
-        inx
-        cpx #5
-        bne @r
-        lda #8                  ; status + PCL PCH A X Y P S
-        sta tlen
-        lda #ST_FAULT
-        jmp reply
+        jmp callfault
 
 ; MLI call(1) parmlist[1..MLIMAX]: copy the parameter list, run the call,
 ; reply status, MLI error (0 = ok), parmlist as the MLI left it. Pointers
@@ -580,6 +646,10 @@ dispatch:
         beq cmd_mli_j
         cmp #9
         beq cmd_boot_j
+        cmp #10
+        beq cmd_fault_j
+        cmp #11
+        beq cmd_resume_j
         lda #ST_BADCMD
 reply:  sta txbuf+3
         lda tlen
@@ -591,6 +661,8 @@ cmd_call_j:   jmp cmd_call
 cmd_status_j: jmp cmd_status
 cmd_echo_j:   jmp cmd_echo
 .ifdef RESIDENT
+cmd_fault_j:  jmp cmd_fault
+cmd_resume_j: jmp cmd_resume
 cmd_mli_j:                      ; MLI from interrupt context is unsafe, and
 cmd_boot_j:                     ; BOOT would pull the rug from the program;
 cmd_aux_j:                      ; AUX would cost the resident a 7th page
@@ -600,6 +672,10 @@ cmd_aux_j:                      ; AUX would cost the resident a 7th page
 cmd_mli_j:    jmp cmd_mli
 cmd_boot_j:   jmp cmd_boot
 cmd_aux_j:    jmp cmd_aux
+cmd_fault_j:                    ; resident only: the foreground build
+cmd_resume_j:                   ; reports a CALL's BRK in the CALL reply
+        lda #ST_UNAVAIL
+        jmp reply
 .endif
 
 ; HELLO -> status, proto, machine id ($FBB3, $FBC0), slot, load lo/hi,
@@ -608,7 +684,7 @@ cmd_hello:
         lda #PROTO
         sta txbuf+4
 .ifdef RESIDENT
-        lda mid1                ; captured at install (see res_init)
+        lda mid1                ; captured at install (loader)
         sta txbuf+5
         lda mid2
         sta txbuf+6
@@ -776,10 +852,12 @@ cmd_call:
         and #$F7                ; never enter with decimal mode set by mistake?
         ora #$04                ; keep I set (polled monitor)
         pha
-.ifndef RESIDENT
         tsx                     ; S before the JSR: the BRK hook unwinds to
         inx                     ; here (+1: the P byte pushed above)
         stx callsp
+.ifdef RESIDENT
+        lda #1
+        sta incall
 .endif
         lda rxbuf+5
         ldx rxbuf+6
@@ -787,6 +865,9 @@ cmd_call:
         plp
         jsr @go
         php
+.ifdef RESIDENT
+        stz incall
+.endif
         sta txbuf+4
         stx txbuf+5
         sty txbuf+6
@@ -931,6 +1012,87 @@ cmd_aux:
         jmp reply
 .endif
 
+; A BRK inside CALLed code (both builds). The ROM's BREAK routine saved PC
+; ($3A/$3B) and A X Y P S ($45-$49). Unwind to the CALL and reply FAULT:
+; status, PC lo, PC hi, A, X, Y, P, S.
+callfault:
+        sei
+        ldx callsp
+        txs
+.ifdef RESIDENT
+        stz incall
+        bit irqlc+1             ; LC RAM was mapped (RDLCRAM bit 7)?
+        bpl @lcdone
+        bit irqlc               ; bank 2 (RDLCBNK2 bit 7)?
+        bpl @b1
+        lda $C083               ; read RAM bank 2, write enabled
+        lda $C083
+        bra @lcdone
+@b1:    lda $C08B               ; read RAM bank 1, write enabled
+        lda $C08B
+@lcdone:
+.endif
+        lda MON_PCL
+        sta txbuf+4
+        lda MON_PCL+1
+        sta txbuf+5
+        ldx #4
+@r:     lda MON_A,x             ; $45-$49
+        sta txbuf+6,x
+        dex
+        bpl @r
+        lda #8                  ; status + PCL PCH A X Y P S
+        sta tlen
+        lda #ST_FAULT
+        jmp reply
+
+.ifdef RESIDENT
+; FAULT -> status, faults (count, 8-bit), parked (0/1), record[16]:
+; PC lo hi, A X Y P S, switches, 8 stack bytes above S (see reshook)
+cmd_fault:
+        lda nfault
+        sta txbuf+4
+        lda parked
+        sta txbuf+5
+        ldx #15
+@c:     lda frec,x
+        sta txbuf+6,x
+        dex
+        bpl @c
+        lda #19
+        sta tlen
+        lda #ST_OK
+        jmp reply
+
+; RESUME mode(1) [addr lo hi] -> status. Only while parked after a fault:
+; mode 1 = BASIC.SYSTEM warm start ($3D0); mode 2 = jump to addr (e.g. a
+; slot's $Cn00 boot ROM). Both start on a fresh stack with main memory,
+; ROM and slot ROMs mapped. The park loop acts once this reply is sent.
+cmd_resume:
+        lda parked
+        beq @no
+        lda rxbuf+3
+        cmp #1
+        beq @ok
+        cmp #2
+        bne @bad
+        lda rxbuf+2
+        cmp #3
+        bne @bad
+        lda rxbuf+4
+        sta rsaddr
+        lda rxbuf+5
+        sta rsaddr+1
+        lda #2
+@ok:    sta resume
+        lda #ST_OK
+        jmp reply
+@no:    lda #ST_UNAVAIL
+        jmp reply
+@bad:   lda #ST_BADLEN
+        jmp reply
+.endif
+
 ; ECHO payload -> status, payload
 cmd_echo:
         ldx #0
@@ -961,6 +1123,15 @@ ring:   .res 16
 .endif
 nrx:    .res 2
 nbad:   .res 2
+callsp: .byte 0                 ; S at CALL (callfault unwinds to it)
+incall: .byte 0                 ; nonzero while CALLed code runs
+irqlc:  .res 2                  ; RDLCBNK2, RDLCRAM at IRQ entry
+oldbrk: .res 2                  ; BRKV before install (the Monitor)
+nfault: .byte 0                 ; faults recorded since install
+parked: .byte 0                 ; 1 while reshook waits for RESUME
+resume: .byte 0                 ; RESUME mode (1 warm, 2 jump)
+rsaddr: .res 2
+frec:   .res 16                 ; last fault record (cmd_fault)
         .segment "RESBSS"
 zpsave: .res ZPLEN
 rxbuf:  .res MAXLEN + 6
