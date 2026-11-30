@@ -237,6 +237,23 @@ var emuCases = []emuCase{
 		}
 		return bad
 	}},
+	// RAMWorks bank probe. MAME 0.285's rw3 models 128 banks (8 MiB) with
+	// bank numbers $80-$FF aliasing $00-$7F; the physical RAMWorks IIII
+	// (4 MiB) is expected to report 64. The case pins the emulator's model.
+	{Name: "bankprobe", Frames: 300, Post: func(r *emu.Result) []string {
+		m, err := hex.DecodeString(r.MailboxHex)
+		if err != nil || len(m) < 43 || string(m[:4]) != "A2LB" || m[4] != 2 {
+			return []string{"mailbox missing or incomplete"}
+		}
+		count, hi := int(m[8])|int(m[9])<<8, m[42]
+		if count != 128 || hi != 0x7F {
+			return []string{fmt.Sprintf("MAME rw3 model changed: %d banks, highest $%02X (expected 128, $7F)", count, hi)}
+		}
+		if !strings.Contains(r.ScreenText(), "RAMWORKS BANKS PRESENT: $0080") {
+			return []string{"screen report missing"}
+		}
+		return nil
+	}},
 	// A2MON resident monitor over an emulated SSC on a TCP socket, driven by
 	// the same host client used for the physical machine.
 	{Name: "a2mon", Frames: 3600, Profile: "live", RomPath: "roms/mame;build/romtest", Monitor: true},

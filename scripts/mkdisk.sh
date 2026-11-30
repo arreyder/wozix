@@ -34,6 +34,7 @@ while (($#)); do
   esac
 done
 [[ -n $out && -n $vol ]] || { echo "mkdisk: -o and -n are required" >&2; exit 2; }
+[[ $vol =~ ^[A-Za-z][A-Za-z0-9.]{0,14}$ ]] || { echo "mkdisk: invalid ProDOS volume name '$vol'" >&2; exit 2; }
 [[ -f $PRODOS_IMG ]] || { echo "mkdisk: missing $PRODOS_IMG (run make bootstrap)" >&2; exit 1; }
 
 tmp="$out.tmp"
@@ -47,6 +48,9 @@ acx delete -d "$tmp" BASIC.SYSTEM >/dev/null
 
 for it in "${items[@]}"; do
   IFS=: read -r kind path name addr <<<"$it"
+  # ProDOS names: 1-15 chars, letter first, letters/digits/period. acx would
+  # silently truncate, which breaks .SYSTEM autostart.
+  [[ $name =~ ^[A-Za-z][A-Za-z0-9.]{0,14}$ ]] || { echo "mkdisk: invalid ProDOS name '$name' (max 15 chars)" >&2; exit 2; }
   case "$kind" in
     sys) acx import -d "$tmp" --raw -t SYS -a 0x2000 -n "$name" "$path" ;;
     as)  acx import -d "$tmp" --as -n "$name" "$path" ;;
