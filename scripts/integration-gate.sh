@@ -48,7 +48,7 @@ emu_core=maux,maux-procs-patched,maux-sdk,maux-sdk-proc,maux-sdk-posix,maux-sdk-
 stage third-party    1 make third-party
 stage maux-image     1 os/maux/build.sh patched
 stage syscalls       1 python3 -I scripts/check-syscall-registry.py
-stage build          1 make tools host firmware maux-unix ports maux-system
+stage build          1 make tools host firmware maux-unix ports maux-system iipix-demo build/bin/firmware/a2mon-ssc-streams-s3.bin
 stage go-test        1 go test -count=1 ./...
 stage go-vet         1 go vet ./...
 stage sim-test       1 make test
