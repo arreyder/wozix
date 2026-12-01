@@ -151,6 +151,21 @@ rewinds to `JSR $FF00` rather than re-entering `dosys` with corrupted `req`,
 and maps kernel errors through `___mappederrno` so `errno` reflects POSIX
 codes (`EPIPE`, `EBADF`, etc.).
 
+**Readiness polling (`maux_poll`, `<maux.h>`, syscall 30 / patch 0010).**
+`int maux_poll(unsigned char mask, unsigned long deadline)` wraps kernel
+`SYS_POLL` (call 30) on both cc65 and LLVM-MOS without altering syscall 30
+semantics. `mask` selects descriptors 0–7 (`MAUX_POLL_FD(fd)`); `deadline`
+is an absolute 32-bit 60 Hz `K_VBL_TICKS` timestamp (`0` blocks with no
+timeout; passing the current tick count from `maux_tick()` performs a
+non-blocking check). Ready conditions: pipe read end with buffered bytes or
+no remaining writer (EOF), `/dev/ttya0` with buffered RX bytes, and always
+ready for `/dev/null`, regular files, block devices, and pipe write ends.
+Closed descriptors and console ttys fail atomically with `-1` / `EINVAL`
+(`MAUX_ERR_INVAL`, no partial result); kernels without patch 0010 (or
+cooperative timer mode with a nonzero deadline) fail with `-1` / `ENOSYS`
+(`MAUX_ERR_NOSYS`); held signals dispatch registered handlers via
+`maux_fail()` and return `-1` / `EINTR` (`MAUX_ERR_INTR`).
+
 **Text and binary modes on fds 0-2.** By default, fds 0-2 carry maux text
 (bit 7 set and `$8D` line ends: `write` maps `\n` to `$8D` and sets bit 7;
 `read` clears bit 7 and maps `$8D` to `\n`) for seamless interoperability

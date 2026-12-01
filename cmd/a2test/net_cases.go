@@ -75,6 +75,8 @@ func startTCPFixture(ctx context.Context, o *emu.Options, mode string) (*tcpFixt
 		return startTCPRestart(ctx, o)
 	case "scale", "scale-audit":
 		return startTCPScale(ctx, o, mode == "scale-audit")
+	case "a2cc":
+		return startA2CCFixture(ctx, o)
 	default:
 		return nil, fmt.Errorf("unknown TCP fixture mode %q", mode)
 	}

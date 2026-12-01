@@ -82,8 +82,10 @@ func main() {
 	spec := fs.String("spec", "", "difftest/unix-accept: suite spec")
 	uaShell := fs.String("shell", "", "unix-accept: override shell binary (e.g. sh or msh)")
 	uaImage := fs.String("image", "", "unix-accept: override disk image path")
+	pbSrc := fs.String("src", "benchmarks/workloads/prime_cc.c", "profile-build: C source file to compile & profile")
+	pbOpt := fs.String("opt", "-O2", "profile-build: optimization flag")
 	fs.Parse(os.Args[2:])
-	if slices.Contains([]string{"emu", "profile", "coverage", "benchmark", "netbench", "scale-audit"}, cmd) {
+	if slices.Contains([]string{"emu", "profile", "profile-build", "coverage", "benchmark", "netbench", "scale-audit"}, cmd) {
 		lock, err := lockEmulatorReports()
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -98,6 +100,8 @@ func main() {
 		code = runDifftest(*spec, *report)
 	case "unix-accept":
 		code = runUnixAccept(*spec, *report, *uaShell, *uaImage)
+	case "profile-build":
+		code = runProfileBuild(*pbSrc, *pbOpt)
 	case "compat":
 		code = runCompat(p("build", "disks", "maux-ports.po"), p("docs", "compat-matrix.md"))
 	case "sim":
@@ -413,6 +417,26 @@ var emuCases = []emuCase{
 			}
 			return bad
 		}},
+	// End-to-end native maux workstation + remote compilation workflow:
+	// msh + vi + evi + cc (real TCP over SSC/a2netgw -> Linux a2cc) +
+	// ZX02-4K + CRC-32 + cc65 & llvm-mos + cache hit + edit/recompile +
+	// diagnostics + native /bin/make orchestration.
+	{Name: "maux-dev-e2e", Frames: 45000, Disk: "build/disks/maux-unix.po", TCPGW: "a2cc",
+		Env: []string{"A2_CAPS=off", "A2_KEY_DELAY=1200", "A2_POST_FRAMES=18000", "A2_SSC_IRQ=on"},
+		Keys: "msh\r{w:180}" +
+			"export CC_SERVER=@A2CC@\r{w:30}" +
+			"vi /tmp/v.c\r{w:180}i/* vi ok */\x1b:wq\r{w:180}" +
+			"evi /tmp/h.c\r{w:180}i#include <stdio.h>\rint main(void){\r  printf(\"Hello, world!\\n\");\rreturn 0;\r}\x1b:wq\r{w:180}" +
+			"printf 'int main(){return nope;}\\n' >/tmp/b.c\r{w:60}" +
+			"printf 'all: /tmp/hm\\n\\n/tmp/hm: /tmp/h.c\\n\\tcc --compiler=cc65 -O2 --window=8 /tmp/h.c -o /tmp/hm\\n' >/tmp/mk\r{w:60}" +
+			"printf 'cc --compiler=cc65 -O2 --window=8 /tmp/h.c -o /tmp/h1 >/tmp/l1 && /tmp/h1 >/tmp/o1\\n' >/tmp/d.sh\r{w:60}" +
+			"printf 'cc --compiler=llvm-mos -O2 --window=8 /tmp/h.c -o /tmp/h2 >/tmp/l2 && /tmp/h2 >/tmp/o2\\n' >>/tmp/d.sh\r{w:60}" +
+			"printf 'cc --compiler=cc65 -O2 --window=8 /tmp/h.c -o /tmp/h3 >/tmp/l3\\nevi +3 /tmp/h.c\\n' >>/tmp/d.sh\r{w:60}" +
+			"printf 'cc --compiler=cc65 -O2 --window=8 /tmp/h.c -o /tmp/h1 >/tmp/l4 && /tmp/h1 >/tmp/o3\\n' >>/tmp/d.sh\r{w:60}" +
+			"printf 'cc --window=8 /tmp/b.c -o /tmp/b 2>/tmp/be; echo $? >/tmp/br\\nmake -f /tmp/mk && /tmp/hm >/tmp/mo\\n' >>/tmp/d.sh\r{w:60}" +
+			"msh /tmp/d.sh\r{w:18500}:%s/world/Apple IIe/g\r:wq\r",
+		Speed: 4,
+		Post:  checkDevE2E},
 	// Ports (ports/): sbase sha256sum on a 4 KiB fixture, checked against
 	// the host's own hash of the same file. Also the profile base for
 	// `make profile PROG=maux-sha256sum`.
