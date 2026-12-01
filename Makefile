@@ -175,6 +175,40 @@ $(BIN)/maux-llvm/awk.bin: apps/maux/awk.c $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0
 $(BIN)/maux-llvm/rgrep.bin: apps/maux/rgrep.c $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Os -Wl,-Map=$(@:.bin=.map) -o $@ $<
+NETD_SRC := apps/maux/netd
+NETD_BUILD := $(BUILD)/netd
+NETD_CORE := firmware/net/packet-adapter.s firmware/net/ipv4.inc firmware/net/tcp.inc firmware/net/tcp-replay.inc
+$(NETD_BUILD)/core-service.o: $(NETD_CORE) firmware/net/service-client.inc
+	@mkdir -p $(@D)
+	$(TC)/cc65/bin/ca65 -D NET_SERVICE=1 -o $@ $<
+$(NETD_BUILD)/core-peer.o: $(NETD_CORE) firmware/net/stream-bench.inc
+	@mkdir -p $(@D)
+	$(TC)/cc65/bin/ca65 -o $@ $<
+$(NETD_BUILD)/protocol.o: $(NETD_SRC)/protocol.c $(NETD_SRC)/protocol.h $(MAUX_CL65) $(MAUX_HDRS)
+	@mkdir -p $(@D)
+	$(MAUX_CL65) -Oirs -c -o $@ $<
+$(NETD_BUILD)/packet-cc65.o: $(NETD_SRC)/packet-cc65.s
+	@mkdir -p $(@D)
+	$(TC)/cc65/bin/ca65 -o $@ $<
+$(NETD_BUILD)/netd.bin: $(NETD_SRC)/service.c $(NETD_SRC)/device-pipe.c $(NETD_SRC)/device.h $(NETD_SRC)/protocol.h $(NETD_BUILD)/core-service.o $(NETD_BUILD)/protocol.o $(NETD_BUILD)/packet-cc65.o $(MAUX_SDK)/maux.lib
+	$(MAUX_CL65) -Oirs --obj-path $(@D) -m $(@:.bin=.map) -Ln $(@:.bin=.lbl) -o $@ $(filter %.c %.o,$^)
+$(NETD_BUILD)/netpeer.bin: $(NETD_SRC)/peer.c $(NETD_SRC)/protocol.h $(NETD_BUILD)/core-peer.o $(NETD_BUILD)/protocol.o $(NETD_BUILD)/packet-cc65.o $(MAUX_SDK)/maux.lib
+	$(MAUX_CL65) -Oirs --obj-path $(@D) -m $(@:.bin=.map) -o $@ $(filter %.c %.o,$^)
+$(NETD_BUILD)/netprobe.bin: $(NETD_SRC)/probe.c $(NETD_SRC)/protocol.h $(NETD_BUILD)/protocol.o $(MAUX_SDK)/maux.lib
+	$(MAUX_CL65) -Oirs --obj-path $(@D) -m $(@:.bin=.map) -Ln $(@:.bin=.lbl) -o $@ $(filter %.c %.o,$^)
+
+NETD_APPS := netd netpeer netprobe
+$(DISKS)/maux-netd.po: $(DISKS)/maux-patched.po $(addprefix $(NETD_BUILD)/,$(addsuffix .bin,$(NETD_APPS))) $(TOOLS)/a2disk
+	cp $< $@.tmp
+	for a in $(NETD_APPS); do \
+	  $(TC)/bin/acx import -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n $$a $(NETD_BUILD)/$$a.bin >/dev/null || exit 1; done
+	$(TOOLS)/a2disk normalize $@.tmp
+	mv $@.tmp $@
+.PHONY: maux-netd-test
+maux-netd-test: $(DISKS)/maux-netd.po $(TOOLS)/a2test ## maux SDK client, TCP service and packet peer in MAME
+	$(TOOLS)/a2test emu -only maux-netd,maux-netd-mixed -report $(REPORTS)/maux-netd.json
+emulator-test: $(DISKS)/maux-netd.po
+
 $(BIN)/maux-llvm/%.bin: apps/maux/%.c $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Os -Wl,-Map=$(@:.bin=.map) -o $@ $<

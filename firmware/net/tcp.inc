@@ -194,7 +194,7 @@ TCP_RX_WINDOW = TCP_MSS
         bne @listen_ignore
         ldy #22
         lda (ip_ptr),y
-.ifdef TCP_STREAM
+.if .defined(TCP_STREAM) .and (.not .defined(NET_SERVICE))
         cmp #$1F
         bne :+
         iny
@@ -300,6 +300,10 @@ TCP_RX_WINDOW = TCP_MSS
         jmp @quiet
 :
         tcp_read 24, tcp_rcv, 4
+.ifdef NET_SERVICE
+        ; The initial peer credit is needed before the client can write.
+        tcp_read 34, tcp_window, 2
+.endif
         lda #1
         jsr tcp_advance_rx
         jsr tcp_acknowledge
