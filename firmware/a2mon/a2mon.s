@@ -29,6 +29,12 @@
         .setcpu "65SC02"   ; base CMOS only
 .endif
 
+.ifdef STREAMCRC
+.if (.not .defined(DISKLESS)) .or (.not .defined(DASHBOARD))
+        .error "STREAMCRC requires the diskless dashboard build"
+.endif
+.endif
+
 ; Preserve the CMOS encodings in the existing builds.
 .macro branch target
 .ifdef DISKLESS
@@ -751,13 +757,17 @@ handle: inc nrx
 .endif
 
 ; ---------------------------------------------------------------- receive
-; feed: one received byte in A. Uses only absolute memory and X (no zero
-; page), so the resident IRQ can run it without swapping. C set = a complete
-; frame (unverified) is in rxbuf, rlen bytes; C clear = nothing yet.
+; feed: one received byte in A. The resident build uses only absolute
+; memory and X, so it can feed without swapping zero page. The optional
+; diskless streaming build folds body bytes into CRC as they arrive.
+; C set = complete frame in rxbuf, rlen bytes; C clear = nothing yet.
 feed:   cmp #$7E
         bne @body
         clear ridx              ; a raw $7E always (re)starts a frame
         clear resc
+.ifdef STREAMCRC
+        jsr crcinit
+.endif
         lda #1
         sta rstate
         clc
@@ -780,15 +790,36 @@ feed:   cmp #$7E
         eor #$20
 @st:    ldx ridx
         sta rxbuf,x
+.ifdef STREAMCRC
+        cpx #3
+        bcc @hash               ; SEQ, CMD and LEN always belong to the CRC
+        cpx bodyend
+        bcs @advance            ; the two trailing checksum bytes
+@hash:  jsr crcbyte             ; preserves X
+@advance:
+.endif
         inx
         stx ridx
         cpx #3
         bcc @no
+.ifdef STREAMCRC
+        bne @check
+.endif
         lda rxbuf+2             ; LEN
         cmp #MAXLEN+1
         bcs @bad
+.ifdef STREAMCRC
+        adc #3                  ; C clear: SEQ CMD LEN, without checksum
+        sta bodyend
+        clc
+        adc #2
+.else
         adc #5                  ; C clear: SEQ CMD LEN + CRC(2)
+.endif
         sta ftmp
+.ifdef STREAMCRC
+@check:
+.endif
         cpx ftmp
         bcc @no
         clear rstate            ; frame complete
@@ -803,10 +834,13 @@ feed:   cmp #$7E
         rts
 
 ; frame: verify the CRC of the frame feed completed, then execute/reply.
-frame:  lda rlen
+frame:
+.ifndef STREAMCRC
+        lda rlen
         sec
         sbc #2
         jsr crcbuf_rx
+.endif
         ldx rlen
         lda crc
         cmp rxbuf-2,x
@@ -1024,7 +1058,11 @@ cmd_hello:
         lda #1                  ; flags bit 0: resident (IRQ context; under
 .elseif .defined(DISKLESS)
 .ifdef DASHBOARD
+.ifdef STREAMCRC
+        lda #14
+.else
         lda #6
+.endif
 .else
         lda #2
 .endif
@@ -1521,6 +1559,9 @@ resc:   .byte 0
 ridx:   .byte 0
 rlen:   .byte 0
 ftmp:   .byte 0
+.ifdef STREAMCRC
+bodyend: .res 1
+.endif
 nrx:    .res 2
 nbad:   .res 2
 rxbuf:  .res MAXLEN + 6

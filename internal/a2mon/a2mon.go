@@ -368,6 +368,7 @@ type Hello struct {
 	Load      uint16 `json:"load"`
 	End       uint16 `json:"end"`
 	MaxLen    int    `json:"max_payload"`
+	StreamCRC bool   `json:"stream_crc,omitempty"`
 	Dashboard bool   `json:"dashboard,omitempty"`
 	Diskless  bool   `json:"diskless,omitempty"`
 	Resident  bool   `json:"resident"` // IRQ-context monitor: $D000-$FFFF reads see ProDOS LC RAM
@@ -396,7 +397,7 @@ func (c *Client) Hello() (*Hello, error) {
 	}
 	return &Hello{Proto: int(p[0]), MachineID: [2]int{int(p[1]), int(p[2])}, Slot: int(p[3]),
 		Load: uint16(p[4]) | uint16(p[5])<<8, End: uint16(p[6]) | uint16(p[7])<<8, MaxLen: int(p[8]),
-		Resident: len(p) > 9 && p[9]&1 != 0, Diskless: len(p) > 9 && p[9]&2 != 0, Dashboard: len(p) > 9 && p[9]&4 != 0}, nil
+		Resident: len(p) > 9 && p[9]&1 != 0, Diskless: len(p) > 9 && p[9]&2 != 0, Dashboard: len(p) > 9 && p[9]&4 != 0, StreamCRC: len(p) > 9 && p[9]&8 != 0}, nil
 }
 
 // Peek reads n bytes (chunked).

@@ -28,6 +28,9 @@ func disklessSelftest(c *a2mon.Client, h *a2mon.Hello, exit func() error, wire i
 		if h.Dashboard {
 			load = 0x7000
 		}
+		if h.StreamCRC {
+			load = 0x9000
+		}
 		if h.Proto != 1 || h.Machine() != "Apple IIe (unenhanced)" || h.Load != load || h.End <= h.Load || h.Resident {
 			return fmt.Errorf("unexpected diskless HELLO: %+v", h)
 		}

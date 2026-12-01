@@ -509,6 +509,10 @@ var emuCases = []emuCase{
 		Env:    []string{"A2_NMOS_MONITOR=build/bin/firmware/a2mon-top-s3.bin", "A2_NMOS_ADDRESS=7000", "A2_POST_FRAMES=60"},
 		Keys:   "CALL 28672\n{w:900}PRINT 2+2\n{w:120}CALL 28672\n{w:2150}PRINT 6*7\n",
 		Screen: []string{"PRINT 2+2\n4", "PRINT 6*7\n42"}, MonExpect: []string{"A2TOP screen and restoration", "EXIT acknowledged"}},
+	{Name: "a2mon-top-stream", Frames: 3950, Profile: "live-nmos", Monitor: true, NMOS: true,
+		Env:    []string{"A2_NMOS_MONITOR=build/bin/firmware/a2mon-top-stream-s3.bin", "A2_NMOS_ADDRESS=9000", "A2_POST_FRAMES=60"},
+		Keys:   "CALL 36864\n{w:900}PRINT 2+2\n{w:120}CALL 36864\n{w:2150}PRINT 6*7\n",
+		Screen: []string{"PRINT 2+2\n4", "PRINT 6*7\n42"}, MonExpect: []string{"A2TOP screen and restoration", "A2TOP invalid frame recovery", "EXIT acknowledged"}},
 	{Name: "a2mon", Frames: 3600, Profile: "live", RomPath: "roms/mame;build/romtest", Monitor: true},
 	// Resident A2MON under BASIC.SYSTEM: IRQ-driven, live access while an
 	// Applesoft program runs (counter moves; host flag ends the loop).
