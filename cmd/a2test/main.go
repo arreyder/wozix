@@ -383,6 +383,24 @@ var emuCases = []emuCase{
 			}
 			return bad
 		}},
+	// Native sysadmin tools backed by SYS_KSTAT (patch 0008): uptime, free,
+	// ups, top -b, vmstat, iostat, and read-only netstat.
+	{Name: "maux-sysadmin", Frames: 6000, Disk: "build/disks/maux-unix.po",
+		Env:  []string{"A2_CAPS=off", "A2_KEY_DELAY=1200", "A2_POST_FRAMES=2400"},
+		Keys: "uptime; free; ups -e; top -b -n 2 -d 1; vmstat 1 2; iostat; netstat; echo SYSADMIN-OK\r",
+		Post: func(r *emu.Result) []string {
+			txt := r.ScreenText()
+			var bad []string
+			for _, want := range []string{"prodos-mli", "ipc-pipe", "Network transport", "SYSADMIN-OK"} {
+				if !strings.Contains(txt, want) {
+					bad = append(bad, "screen lacks "+want)
+				}
+			}
+			if strings.Contains(txt, "SYS_KSTAT unavailable") {
+				bad = append(bad, "SYS_KSTAT unavailable on patched kernel")
+			}
+			return bad
+		}},
 	// Ports (ports/): sbase sha256sum on a 4 KiB fixture, checked against
 	// the host's own hash of the same file. Also the profile base for
 	// `make profile PROG=maux-sha256sum`.

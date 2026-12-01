@@ -2,7 +2,7 @@
   "suite": "core",
   "image": "build/disks/maux-ports.po",
   "shell": "sh",
-  "frames": 18000,
+  "frames": 24000,
   "cases": [
     {
       "name": "pipe-printf-sort-uniq",
@@ -180,6 +180,14 @@
       "category": "utilities",
       "script": "seq 1 4 | tac | rev | less\nprintf 'hello\\n' | base64 | base64 -d\nprintf 'alpha\\nbeta\\n' > sp.txt\ntac sp.txt | sponge sp.txt\ncat sp.txt\n",
       "compare_linux": true
+    },
+    {
+      "name": "sysadmin-tools-kstat",
+      "category": "sysadmin",
+      "script": "uptime\nfree\nups -e\ntop -b -n 2 -d 1\nvmstat 1 2\niostat\nnetstat\n",
+      "compare_linux": false,
+      "expect_status": 0,
+      "expect_contains": ["cpu(meas):", "ProcBanks:", "DataPool:", "COMMAND", "top - up", "prodos-mli", "ipc-pipe", "Network transport"]
     }
   ]
 }
