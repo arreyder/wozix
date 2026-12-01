@@ -264,6 +264,22 @@ $(DISKS)/maux-sdk.po: third_party/cache/maux-1.0.po $(foreach a,$(MAUX_APPS),$(B
 	  $(TC)/bin/acx import -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n L$$A $(BIN)/maux-llvm/$$a.bin >/dev/null || exit 1; done
 	$(TOOLS)/a2disk normalize $@.tmp
 	mv $@.tmp $@
+# Use the same poll probes on an unmodified release kernel and patch 0010.
+MAUX_POLL_APPS := $(BIN)/maux/cpoll.bin $(BIN)/maux-llvm/cpoll.bin
+$(DISKS)/maux-poll-stock.po: POLL_BASE := third_party/cache/maux-1.0.po
+$(DISKS)/maux-poll-stock.po: third_party/cache/maux-1.0.po
+$(DISKS)/maux-poll-patched.po: POLL_BASE := $(DISKS)/maux-patched.po
+$(DISKS)/maux-poll-patched.po: $(DISKS)/maux-patched.po
+$(DISKS)/maux-poll-stock.po $(DISKS)/maux-poll-patched.po: $(MAUX_POLL_APPS) $(TOOLS)/a2disk
+	@mkdir -p $(@D)
+	cp $(POLL_BASE) $@.tmp
+	$(ACX) import -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n CPOLL $(BIN)/maux/cpoll.bin >/dev/null
+	$(ACX) import -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n LCPOLL $(BIN)/maux-llvm/cpoll.bin >/dev/null
+	$(TOOLS)/a2disk normalize $@.tmp
+	mv $@.tmp $@
+.PHONY: maux-poll-images
+maux-poll-images: $(DISKS)/maux-poll-stock.po $(DISKS)/maux-poll-patched.po
+emulator-test: maux-poll-images
 # locally patched maux (third_party/patches/maux, incl. SYS_POOL) + pool programs
 $(DISKS)/maux-pool.po: $(DISKS)/maux-patched.po $(foreach a,$(MAUX_POOL_APPS),$(BIN)/maux/$(a).bin $(BIN)/maux-llvm/$(a).bin) benchmarks/fixtures/words1k.txt benchmarks/fixtures/rand4k.bin $(TOOLS)/a2disk
 	cp $< $@.tmp

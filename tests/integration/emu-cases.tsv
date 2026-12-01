@@ -39,6 +39,7 @@ maux-banks-32	required
 maux-banks-64	required	
 maux-banks-8	required	
 maux-bsort	required	
+maux-dev-e2e	required
 maux-msh	required	
 maux-net	required	
 maux-net-concurrent	required	
@@ -54,6 +55,8 @@ maux-procs-patched	required
 maux-procs-stock	required	
 maux-sdk	required	
 maux-sdk-llvm	required	
+maux-sdk-poll-patched	required
+maux-sdk-poll-stock	required
 maux-sdk-posix	required	
 maux-sdk-posix2	required	
 maux-sdk-proc	required	
