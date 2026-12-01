@@ -158,7 +158,7 @@ $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o $(MAUX_SDK)/crt0-lc.o &: $(MAUX_SDK_SRC
 	for c in $(MAUX_SDK_C); do \
 	  opt=""; [ "$$c" = regex ] && opt="-Oz"; \
 	  $(LLVM)/mos-common-clang $(MAUX_LLVM_CFLAGS) $$opt -ffunction-sections -fdata-sections -c -o $(MAUX_SDK)/llvm/$$c.o sdk/maux/common/$$c.c || exit 1; done
-	$(LLVM)/mos-common-clang $(MAUX_LLVM_CFLAGS) -ffunction-sections -fdata-sections -c -o $(MAUX_SDK)/llvm/rw.o sdk/maux/llvm-mos/rw.c
+	$(LLVM)/mos-common-clang $(MAUX_LLVM_CFLAGS) -Oz -ffunction-sections -fdata-sections -c -o $(MAUX_SDK)/llvm/rw.o sdk/maux/llvm-mos/rw.c
 	$(LLVM)/llvm-ar rcs $(MAUX_SDK)/libmaux.a.tmp $(MAUX_SDK)/llvm/rw.o $(addprefix $(MAUX_SDK)/llvm/,$(addsuffix .o,$(MAUX_SDK_C)))
 	mv $(MAUX_SDK)/libmaux.a.tmp $(MAUX_SDK)/libmaux.a
 

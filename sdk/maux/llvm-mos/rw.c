@@ -79,27 +79,33 @@ int write(int fd, const void *buf, unsigned count)
 {
     const unsigned char *p = buf;
     unsigned left = count, done = 0;
-    unsigned char e, k, i, c;
-    if (!count)
-        return 0;
-    if (fd >= 3 || (fd >= 0 && (binmask & (1u << fd)))) {
-        if ((e = call(SYS_WRITE, fd, (void *)buf, count)) != 0)
-            return fail(e);
-        return rw.trans;
-    }
-    while (left) {              /* 255-byte chunks: an 8-bit loop index */
-        k = left > 255 ? 255 : (unsigned char)left;
-        for (i = 0; i != k; ++i) {
-            c = p[i];
-            tbuf[i] = (c == '\n' ? 0x0D : c) | 0x80;
+    unsigned char e, raw = (fd >= 3 || (fd >= 0 && (binmask & (1u << fd))));
+    while (left) {
+        const unsigned char *src;
+        unsigned n;
+        if (raw) {
+            src = p;
+            n = left;
+        } else {
+            unsigned char k = left > 255 ? 255 : (unsigned char)left, i;
+            for (i = 0; i != k; ++i) {
+                unsigned char c = p[i];
+                tbuf[i] = (c == '\n' ? 0x0D : c) | 0x80;
+            }
+            src = tbuf;
+            n = k;
         }
-        if ((e = call(SYS_WRITE, fd, tbuf, k)) != 0)
-            return done ? (int)done : fail(e);
-        done += rw.trans;
-        if (rw.trans < k)
-            break;
-        p += k;
-        left -= k;
+        while (n) {
+            if ((e = call(SYS_WRITE, fd, (void *)src, n)) != 0)
+                return done ? (int)done : fail(e);
+            if (!rw.trans)
+                return (int)done;
+            done += rw.trans;
+            src += rw.trans;
+            n -= rw.trans;
+            p += rw.trans;
+            left -= rw.trans;
+        }
     }
     return (int)done;
 }

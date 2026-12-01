@@ -12,7 +12,7 @@
         .export         exit, _read, _write
         .export         _maux_syscall, _maux_syscall_a
         .export         _maux_set_binary, _maux_get_binary, _maux_rw_reset
-        .import         popax, popa, ___directerrno
+        .import         popax, popa, ___mappederrno
         .importzp       ptr1, ptr2, ptr3, tmp1, tmp2, tmp3
 
 SYSCALL   = $FF00
@@ -70,7 +70,7 @@ _maux_get_binary:
 @zero:  ldx     #0
         rts
 @bad:   lda     #$43            ; EBADF
-        jmp     ___directerrno
+        jmp     ___mappederrno
 
 ; int __fastcall__ maux_set_binary (int fd, int on)  (on in A/X, fd on stack)
 _maux_set_binary:
@@ -112,7 +112,7 @@ _maux_set_binary:
         ldx     #0
         rts
 @bad:   lda     #$43            ; EBADF
-        jmp     ___directerrno
+        jmp     ___mappederrno
 
 bitmask: .byte  1, 2, 4
 
@@ -163,7 +163,8 @@ dosys:  sta     parm+4
         sta     parm+7
         lda     #<parm
         ldx     #>parm
-        jmp     SYSCALL
+        jsr     SYSCALL         ; MUST be JSR (not JMP): PRC_BLCK_RTRY rewinds PC-3!
+        rts
 
 ; int __fastcall__ write (int fd, const void* buf, unsigned count)
 _write: sta     ptr3            ; count
@@ -184,8 +185,12 @@ _write: sta     ptr3            ; count
         and     binmask
         bne     @raw
         jmp     @tty
-@raw:   ; raw: one call
-        lda     ptr1
+@raw:   ; raw: loop until all bytes written or error (blocking fds/pipes)
+        lda     ptr3
+        ora     ptr3+1
+        bne     :+
+        jmp     @done
+:       lda     ptr1
         sta     ptr2
         lda     ptr1+1
         sta     ptr2+1
@@ -194,15 +199,39 @@ _write: sta     ptr3            ; count
         ldy     #SYS_WRITE
         jsr     dosys
         bcc     :+
-        jmp     @fail
+        jmp     @werr
 :       lda     parm+6
-        ldx     parm+7
-        rts
+        ora     parm+7
+        bne     :+
+        jmp     @done           ; zero progress: avoid infinite loop
+:       clc
+        lda     total
+        adc     parm+6
+        sta     total
+        lda     total+1
+        adc     parm+7
+        sta     total+1
+        clc
+        lda     ptr1
+        adc     parm+6
+        sta     ptr1
+        lda     ptr1+1
+        adc     parm+7
+        sta     ptr1+1
+        sec
+        lda     ptr3
+        sbc     parm+6
+        sta     ptr3
+        lda     ptr3+1
+        sbc     parm+7
+        sta     ptr3+1
+        jmp     @raw
 @tty:   ; translate CHUNK bytes at a time into tbuf
 @more:  lda     ptr3
         ora     ptr3+1
-        beq     @done
-        ldy     #0
+        bne     :+
+        jmp     @done
+:       ldy     #0
 @fill:  lda     ptr3
         ora     ptr3+1
         beq     @flush
@@ -232,21 +261,32 @@ _write: sta     ptr3            ; count
         sta     ptr2
         lda     #>tbuf
         sta     ptr2+1
-        lda     tmp2
+@floop: lda     tmp2
         ldx     #0
         ldy     #SYS_WRITE
         jsr     dosys
         bcs     @werr
+        lda     parm+6
+        beq     @done           ; zero progress: avoid infinite loop
         clc
         lda     total
         adc     parm+6
         sta     total
         lda     total+1
-        adc     parm+7
+        adc     #0
         sta     total+1
-        lda     parm+6
-        cmp     tmp2
-        bcc     @done           ; short write
+        clc
+        lda     ptr2
+        adc     parm+6
+        sta     ptr2
+        lda     ptr2+1
+        adc     #0
+        sta     ptr2+1
+        sec
+        lda     tmp2
+        sbc     parm+6
+        sta     tmp2
+        bne     @floop
         jmp     @more
 @werr:  ldx     total
         bne     @done
@@ -256,7 +296,7 @@ _write: sta     ptr3            ; count
 @done:  lda     total
         ldx     total+1
         rts
-@fail:  jmp     ___directerrno  ; A = error -> _oserror/errno, return -1
+@fail:  jmp     ___mappederrno  ; A = error -> _oserror/errno, return -1
 
 ; int __fastcall__ read (int fd, void* buf, unsigned count)
 ;
@@ -293,7 +333,7 @@ _read:  sta     ptr3            ; count
 @rawok: lda     parm+6
         ldx     parm+7
         rts
-@fail:  jmp     ___directerrno
+@fail:  jmp     ___mappederrno
 
 @tty:   lda     ptr3            ; read(fd, buf, 0) -> 0
         ora     ptr3+1

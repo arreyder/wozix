@@ -132,6 +132,25 @@ flags and `c_cc` are accepted and ignored.
 **getopt** is the SDK's on both toolchains (POSIX, no GNU permutation:
 options stop at the first operand).
 
+**Pipes, `write()` and `PIPE_BUF`.** maux's kernel pipe ring holds at most
+255 bytes (`PIPE_BYTES` in `0..255`), and `PRC_WRITE` transfers
+`min(req, 255 - PIPE_BYTES)` per syscall (blocking only when `PIPE_BYTES == 255`).
+Both SDK toolchains (`sdk/maux/llvm-mos/rw.c` and `sdk/maux/cc65/maux.s`)
+loop in `write()` on blocking descriptors (both raw fds 3+/binary fds and
+translated text fds 0–2) until all `count` bytes are written or an error
+occurs; on error after partial progress, `write()` returns the byte count
+already transferred and reports `-1`/`errno` (e.g. `EPIPE`) on the next call.
+maux has no kernel `O_NONBLOCK` support (`O_NONBLOCK` in `fcntl.h` is a
+compile-time flag only). Because `PRC_WRITE` writes partial room without
+waiting for `room >= req`, concurrent writers with `len > 1` can interleave
+(empirically verified in MAME for 64-byte and 200-byte records); `PIPE_BUF`
+is therefore defined as `1` (single-writer empty-pipe transfer cap is 255 B;
+raising true concurrent-writer atomicity requires a kernel change). In cc65,
+`maux.s` `dosys` invokes `$FF00` via `JSR` (not `JMP`) so kernel `PRC_BLCK_RTRY`
+rewinds to `JSR $FF00` rather than re-entering `dosys` with corrupted `req`,
+and maps kernel errors through `___mappederrno` so `errno` reflects POSIX
+codes (`EPIPE`, `EBADF`, etc.).
+
 **Text and binary modes on fds 0-2.** By default, fds 0-2 carry maux text
 (bit 7 set and `$8D` line ends: `write` maps `\n` to `$8D` and sets bit 7;
 `read` clears bit 7 and maps `$8D` to `\n`) for seamless interoperability
