@@ -91,20 +91,23 @@ local cpu_clock = tonumber(os.getenv("A2_CPU_CLOCK") or "1021800")
 local machine = manager.machine
 local cpu = machine.devices[":maincpu"]
 local mem = cpu.spaces["program"]
-local function stage_nmos(path, address)
+local function stage_nmos(path, address, limit)
   assert(machine.system.name == "apple2e", "NMOS fixture requires the apple2e driver")
   local f = assert(io.open(path, "rb"))
   local image = f:read("a")
   f:close()
-  assert(#image > 0 and #image <= 0x2000 and address + #image <= 0xc000)
+  assert(limit and limit <= 0x3000 and #image > 0 and #image <= limit and
+    address >= 0x0800 and address + #image <= 0xc000,
+    string.format("NMOS image size $%X is outside its allowed RAM range at $%X", #image, address))
   for i = 1, #image do mem:write_u8(address - 1 + i, image:byte(i)) end
 end
 local nmos_image = os.getenv("A2_NMOS_MONITOR")
 if nmos_image then
-  stage_nmos(nmos_image, tonumber(os.getenv("A2_NMOS_ADDRESS") or "6000", 16))
+  stage_nmos(nmos_image, tonumber(os.getenv("A2_NMOS_ADDRESS") or "6000", 16),
+    tonumber(os.getenv("A2_NMOS_MAX") or "2000", 16))
 end
 local nmos_fixture = os.getenv("A2_NMOS_FIXTURE")
-if nmos_fixture then stage_nmos(nmos_fixture, 0x1000) end
+if nmos_fixture then stage_nmos(nmos_fixture, 0x1000, 0x2000) end
 local frame = 0
 local marks = {}
 

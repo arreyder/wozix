@@ -26,10 +26,12 @@ const (
 	IPKind
 	IPBodyChecksum
 	IPFragment
+	IPQuiet
+	IPBusy
 )
 
 func (s IPDisposition) String() string {
-	names := [...]string{"reply", "length", "IPv4 header", "destination", "IPv4 checksum", "protocol", "transport type/port", "transport checksum", "fragment"}
+	names := [...]string{"reply", "length", "IPv4 header", "destination", "IPv4 checksum", "protocol", "transport type/port", "transport checksum", "fragment", "no packet", "TCP slots full"}
 	if int(s) >= len(names) {
 		return fmt.Sprintf("unknown disposition %d", s)
 	}
@@ -47,14 +49,15 @@ func (c *Client) IPv4(packet []byte) ([]byte, IPDisposition, error) {
 		return nil, 0, fmt.Errorf("missing IPv4 disposition")
 	}
 	result := IPDisposition(data[0])
-	if result > IPFragment || (result == IPReply && (len(packet) < 28 || len(packet) > IPv4MTU || len(data)-1 != len(packet))) || (result != IPReply && len(data) != 1) {
+	tcp := len(packet) >= 20 && packet[9] == 6
+	if result > IPBusy || (result == IPReply && (!validIPReply(data[1:]) || (!tcp && len(data)-1 != len(packet)))) || (result != IPReply && len(data) != 1) {
 		return nil, result, fmt.Errorf("invalid IPv4 reply length %d or disposition %s", len(data)-1, result)
 	}
 	event := serialtrace.Event{Kind: "network", Mode: "a2mon", Operation: "Native IPv4", N: len(packet), Result: result.String()}
 	if result == IPReply {
 		event.Text = "Apple sent IPv4 reply"
 		event.Total = len(data) - 1
-	} else {
+	} else if result != IPQuiet {
 		event.Text = "Apple rejected IPv4 packet"
 	}
 	c.trace.Emit(event)

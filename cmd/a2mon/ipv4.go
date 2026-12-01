@@ -81,7 +81,8 @@ func checkEcho(request, reply []byte) error {
 
 func setUDPChecksum(p []byte) {
 	p[26], p[27] = 0, 0
-	pseudo := append(bytes.Clone(p[12:20]), 0, 17, 0, byte(len(p)-20))
+	pseudo := append(bytes.Clone(p[12:20]), 0, 17)
+	pseudo = binary.BigEndian.AppendUint16(pseudo, uint16(len(p)-20))
 	sum := internetSum(append(pseudo, p[20:]...))
 	if sum == 0 {
 		sum = 0xffff
@@ -283,7 +284,7 @@ func runIPTest(c *a2mon.Client, wire io.Writer, enabled bool, baud, count int, c
 		{"IPv4 checksum", a2mon.IPHeaderChecksum, func(p []byte) []byte { p[10]++; return p }},
 		{"ICMP checksum", a2mon.IPBodyChecksum, func(p []byte) []byte { p[22]++; return p }},
 		{"ICMP type", a2mon.IPKind, func(p []byte) []byte { p[20] = 0; setSum(p[20:], 2); return p }},
-		{"unsupported protocol", a2mon.IPProtocol, func(p []byte) []byte { p[9] = 6; setSum(p[:20], 10); return p }},
+		{"unsupported protocol", a2mon.IPProtocol, func(p []byte) []byte { p[9] = 99; setSum(p[:20], 10); return p }},
 		{"fragment", a2mon.IPFragment, func(p []byte) []byte { p[6] = 0x20; setSum(p[:20], 10); return p }},
 	}
 	for _, n := range negative {

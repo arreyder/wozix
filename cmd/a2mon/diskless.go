@@ -26,7 +26,7 @@ func disklessSelftest(c *a2mon.Client, h *a2mon.Hello, exit func() error, wire i
 	run("NMOS HELLO", func() error {
 		loadOK := h.Load == 0x6000
 		if h.Dashboard {
-			loadOK = h.Load == 0x7000 || h.Load == 0x9000
+			loadOK = h.Load == 0x7000 || h.Load == 0x9000 || (h.NativeTCP && h.Load == 0x8400)
 		}
 		if h.Proto != 1 || h.Machine() != "Apple IIe (unenhanced)" || !loadOK || h.End <= h.Load || h.Resident {
 			return fmt.Errorf("unexpected diskless HELLO: %+v", h)
@@ -113,6 +113,9 @@ func disklessSelftest(c *a2mon.Client, h *a2mon.Hello, exit func() error, wire i
 	})
 	if h.Dashboard {
 		run("A2TOP screen and restoration", func() error {
+			if _, err := c.Dashboard(a2mon.TopOff); err != nil {
+				return err
+			}
 			page, err := c.Peek(0x0400, 1024, false)
 			if err != nil {
 				return err
@@ -167,6 +170,13 @@ func disklessSelftest(c *a2mon.Client, h *a2mon.Hello, exit func() error, wire i
 				_, err := runIPTest(c, wire, true, 9600, 1, "")
 				return err
 			})
+		}
+		if h.NativeTCP {
+			run("native TCP loss, zero window, HTTP, active open and reset", func() error { return nativeTCPTest(c) })
+			run("two concurrent native TCP peers and fair retry", func() error { return nativeTCPConcurrentTest(c) })
+		}
+		if h.LargeIPv4 {
+			run("bounded IPv4 datagram staging and management turns", func() error { return nativeDatagramTest(c, wire) })
 		}
 		run("A2TOP invalid frame recovery", func() error { return faultCheck(c, wire, false) })
 	}

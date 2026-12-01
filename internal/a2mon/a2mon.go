@@ -170,6 +170,8 @@ type Client struct {
 	basicPrompt chan struct{}
 	watchPrompt atomic.Bool
 	mu          sync.Mutex
+	netMu       sync.Mutex
+	netSequence byte
 	seq         byte
 	Timeout     time.Duration
 	Retries     int
@@ -353,6 +355,8 @@ var operationNames = map[byte]string{
 	CmdAux: "Access auxiliary memory", CmdMLI: "ProDOS call", CmdBoot: "Boot slot",
 	CmdFault: "Read fault", CmdResume: "Resume", CmdExit: "Return to Applesoft", CmdTop: "Dashboard", CmdBaud: "Baud negotiation",
 	CmdIPv4: "Exchange IPv4 packet", CmdNetStats: "Read IPv4 counters",
+	CmdTCPPoll: "Poll native TCP", CmdTCPStats: "Read TCP state",
+	CmdDatagramPut: "Upload IP datagram chunk", CmdDatagramGet: "Read IP datagram chunk",
 }
 
 func describeRequest(cmd byte, p []byte) serialtrace.Event {
@@ -389,6 +393,8 @@ type Hello struct {
 	MaxLen     int    `json:"max_payload"`
 	BaudSwitch bool   `json:"baud_switch,omitempty"`
 	NativeIPv4 bool   `json:"native_ipv4,omitempty"`
+	NativeTCP  bool   `json:"native_tcp,omitempty"`
+	LargeIPv4  bool   `json:"large_ipv4,omitempty"`
 	StreamCRC  bool   `json:"stream_crc,omitempty"`
 	Dashboard  bool   `json:"dashboard,omitempty"`
 	Diskless   bool   `json:"diskless,omitempty"`
@@ -419,6 +425,8 @@ func (c *Client) Hello() (*Hello, error) {
 	return &Hello{Proto: int(p[0]), MachineID: [2]int{int(p[1]), int(p[2])}, Slot: int(p[3]),
 		Load: uint16(p[4]) | uint16(p[5])<<8, End: uint16(p[6]) | uint16(p[7])<<8, MaxLen: int(p[8]),
 		NativeIPv4: len(p) > 9 && p[9]&32 != 0,
+		NativeTCP:  len(p) > 10 && p[10]&1 != 0,
+		LargeIPv4:  len(p) > 10 && p[10]&2 != 0,
 		Resident:   len(p) > 9 && p[9]&1 != 0, Diskless: len(p) > 9 && p[9]&2 != 0, Dashboard: len(p) > 9 && p[9]&4 != 0, StreamCRC: len(p) > 9 && p[9]&8 != 0, BaudSwitch: len(p) > 9 && p[9]&16 != 0}, nil
 }
 

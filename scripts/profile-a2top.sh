@@ -19,6 +19,12 @@ if [[ ${1:-} == ipv4 ]]; then
   address=9000
   fields=24
 fi
+if [[ ${1:-} == tcp ]]; then
+  out=build/prof/a2top-tcp
+  image=build/bin/firmware/a2mon-tcp-s3
+  address=8400
+  fields=32
+fi
 mkdir -p "$out/roms/apple2e"
 # Fallback character ROM. Screen evidence comes from text memory.
 truncate -s 4096 "$out/roms/apple2e/342-0133-a.chr"
@@ -32,7 +38,7 @@ done
 toolchains/.install/cc65/bin/cl65 -t none --cpu 6502 -C firmware/a2mon/diskless.cfg \
   "${defs[@]}" --asm-define PROFILE_FIELDS="$fields" -Wl -D,__MONBASE__=0x1000 -o "$out/fixture.bin" firmware/a2mon/profile.s
 MAME_ROMPATH="roms/mame;$out/roms" scripts/emu-run.sh -d apple2e -p stock-nmos -o "$out/emu" -f 210 -k $'CALL 4096\n' \
-  -e A2_POST_FRAMES=60 -e "A2_NMOS_MONITOR=$image.bin" -e "A2_NMOS_ADDRESS=$address" \
+  -e A2_POST_FRAMES=60 -e "A2_NMOS_MONITOR=$image.bin" -e "A2_NMOS_ADDRESS=$address" -e A2_NMOS_MAX=3000 \
   -e "A2_NMOS_FIXTURE=$out/fixture.bin" -e "A2_PROFILE=$out/trace" \
   -e A2_PROFILE_START=mark:1 -e A2_PROFILE_STOP=mark:8 -e A2_PROFILE_MEM=none
 python3 - "$out/emu/result.json" "$fields" <<'PY'

@@ -9,6 +9,6 @@ import (
 	"apple2-lab/internal/a2mon"
 )
 
-func bridgeTUN(*a2mon.Client, string, string, bool, time.Duration) (any, error) {
+func bridgeTUN(*a2mon.Client, string, string, bool, time.Duration, bool, uint16, int) (any, error) {
 	return nil, errors.New("TUN mode requires Linux")
 }

@@ -239,7 +239,7 @@ $(DISKS)/maux-ports.po: $(DISKS)/maux-sdk.po $(PORT_BINS) benchmarks/fixtures/ra
 ##@ Firmware
 .PHONY: firmware
 SSC_SLOT ?= 3
-firmware: $(BIN)/firmware/a2mon-ipv4-s$(SSC_SLOT).bin $(BIN)/firmware/a2mon-top-buffered-s$(SSC_SLOT).bin $(BIN)/firmware/romcopy-stock-s$(SSC_SLOT).bin $(BIN)/firmware/a2mon-top-baud-s$(SSC_SLOT).bin $(BIN)/firmware/a2mon-top-stream-s$(SSC_SLOT).bin $(BIN)/firmware/a2mon-top-s$(SSC_SLOT).bin $(BIN)/firmware/a2mon-nmos-s$(SSC_SLOT).bin $(BIN)/firmware/romdump.sys $(BIN)/firmware/romdump-0800.bin $(BIN)/firmware/a2mon.sys $(BIN)/firmware/a2monr.bin ## Build ROM dumpers and diskless, ProDOS and resident A2MON
+firmware: $(BIN)/firmware/a2mon-tcp-s$(SSC_SLOT).bin $(BIN)/firmware/a2mon-ipv4-s$(SSC_SLOT).bin $(BIN)/firmware/a2mon-top-buffered-s$(SSC_SLOT).bin $(BIN)/firmware/romcopy-stock-s$(SSC_SLOT).bin $(BIN)/firmware/a2mon-top-baud-s$(SSC_SLOT).bin $(BIN)/firmware/a2mon-top-stream-s$(SSC_SLOT).bin $(BIN)/firmware/a2mon-top-s$(SSC_SLOT).bin $(BIN)/firmware/a2mon-nmos-s$(SSC_SLOT).bin $(BIN)/firmware/romdump.sys $(BIN)/firmware/romdump-0800.bin $(BIN)/firmware/a2mon.sys $(BIN)/firmware/a2monr.bin ## Build ROM dumpers and diskless, ProDOS and resident A2MON
 $(BIN)/firmware/romdump.sys: firmware/romdump/romdump.s apps/common/sys.cfg
 	@mkdir -p $(@D)
 	$(CL65) -t none --cpu 65SC02 -C apps/common/sys.cfg -o $@ -m $(@:.sys=.map) $<
@@ -264,6 +264,14 @@ $(BIN)/firmware/a2mon-top-baud-s%.bin: firmware/a2mon/a2mon.s firmware/a2mon/a2t
 $(BIN)/firmware/a2mon-ipv4-s%.bin: firmware/a2mon/a2mon.s firmware/a2mon/a2top.inc firmware/a2mon/baud.inc firmware/a2mon/net.inc firmware/net/ipv4.inc firmware/a2mon/diskless.cfg
 	@mkdir -p $(@D)
 	$(CL65) -t none --cpu 6502 --asm-define DISKLESS --asm-define DASHBOARD --asm-define STREAMCRC --asm-define BAUD_SWITCH --asm-define NATIVE_IPV4 --asm-define SLOT=$* -C firmware/a2mon/diskless.cfg -Wl -D,__MONBASE__=0x9000 -o $@ -m $(@:.bin=.map) -Ln $(@:.bin=.lbl) $<
+TCP_SOURCES = firmware/a2mon/a2mon.s firmware/a2mon/a2top.inc firmware/a2mon/baud.inc firmware/a2mon/net.inc firmware/a2mon/http.inc firmware/a2mon/datagram.inc firmware/net/ipv4.inc firmware/net/tcp.inc firmware/a2mon/diskless.cfg
+TCP_FLAGS = -t none --cpu 6502 --asm-define DISKLESS --asm-define DASHBOARD --asm-define STREAMCRC --asm-define BAUD_SWITCH --asm-define NATIVE_IPV4 --asm-define NATIVE_TCP --asm-define SLOT=$* -C firmware/a2mon/diskless.cfg -Wl -D,__MONBASE__=0x8400,-D,__MONSIZE__=0x3000
+$(BIN)/firmware/a2mon-tcp-s%.bin: $(TCP_SOURCES) Makefile
+	@mkdir -p $(@D)
+	$(CL65) $(TCP_FLAGS) --asm-define FAST_INET_SUM -o $@ -m $(@:.bin=.map) -Ln $(@:.bin=.lbl) $<
+$(BIN)/firmware/a2mon-tcp-reference-s%.bin: $(TCP_SOURCES) Makefile
+	@mkdir -p $(@D)
+	$(CL65) $(TCP_FLAGS) -o $@ -m $(@:.bin=.map) -Ln $(@:.bin=.lbl) $<
 # A2MONR is relocated by whole pages at install: link at $9300 and $9400,
 # derive the table (cmd/a2reloc), then link the final image with it.
 A2MONR_CL = $(CL65) -t none --cpu 65SC02 --asm-define RESIDENT -C firmware/a2mon/res.cfg --asm-include-dir $(BIN)/firmware
@@ -362,7 +370,18 @@ ipv4-profile: $(BIN)/firmware/a2mon-ipv4-s3.bin $(TOOLS)/a2prof ## Profile nativ
 	scripts/profile-ipv4.sh
 	scripts/profile-a2top.sh ipv4
 
-emulator-test: disks $(BIN)/firmware/a2mon-ipv4-s3.bin $(BIN)/firmware/romcopy-stock-s3.bin $(BIN)/firmware/a2mon-top-baud-s3.bin $(BIN)/firmware/a2mon-top-stream-s3.bin $(BIN)/firmware/a2mon-top-s3.bin $(BIN)/firmware/a2mon-nmos-s3.bin $(TOOLS)/a2test $(TOOLS)/a2romdump $(TOOLS)/a2mon $(TOOLS)/a2pcap $(TOOLS)/a2netgw ## Boot every test image in MAME, check mailbox/screen (needs ROMs)
+.PHONY: native-wire-profile
+native-wire-profile: $(BIN)/firmware/a2mon-ipv4-s3.bin $(BIN)/firmware/a2mon-tcp-s3.bin $(BIN)/firmware/a2mon-tcp-reference-s3.bin $(TOOLS)/a2prof ## Measure native packet and serial paths in NMOS MAME
+	scripts/profile-native-wire.sh ipv4
+	scripts/profile-native-wire.sh tcp-reference
+	scripts/profile-native-wire.sh tcp
+	scripts/profile-ipv4.sh tcp-reference
+	scripts/profile-ipv4.sh tcp
+	scripts/profile-tcp-core.sh tcp-reference
+	scripts/profile-tcp-core.sh tcp
+	scripts/profile-a2top.sh tcp
+
+emulator-test: disks $(BIN)/firmware/a2mon-tcp-s3.bin $(BIN)/firmware/a2mon-ipv4-s3.bin $(BIN)/firmware/romcopy-stock-s3.bin $(BIN)/firmware/a2mon-top-baud-s3.bin $(BIN)/firmware/a2mon-top-stream-s3.bin $(BIN)/firmware/a2mon-top-s3.bin $(BIN)/firmware/a2mon-nmos-s3.bin $(TOOLS)/a2test $(TOOLS)/a2romdump $(TOOLS)/a2mon $(TOOLS)/a2pcap $(TOOLS)/a2netgw ## Boot every test image in MAME, check mailbox/screen (needs ROMs)
 	$(TOOLS)/a2test emu -report $(REPORTS)/emulator.json
 
 .PHONY: netbench-check

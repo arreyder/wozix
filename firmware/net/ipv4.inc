@@ -15,17 +15,35 @@ IP_FRAGMENT = 8
 
         .segment "CODE"
 .proc ipv4_packet
+.ifdef NATIVE_TCP
+        cmp #IP_MTU+1
+        bcc :+
+        lda #IP_LENGTH
+        rts
+:       ldx #0
+ipv4_datagram = *
+        stx ip_length_hi
+        sta ip_length
+        cpx #0
+        bne @header_start        ; adapter checked the 16-bit buffer limit
+.endif
         sta ip_length
         cmp #28
         bcc @length
+.ifndef NATIVE_TCP
         cmp #IP_MTU+1
         bcs @length
+.endif
+@header_start:
         ldy #0
         lda (ip_ptr),y
         cmp #$45
         bne @header
         ldy #2
         lda (ip_ptr),y
+.ifdef NATIVE_TCP
+        cmp ip_length_hi
+.endif
         bne @length
         iny
         lda (ip_ptr),y
@@ -60,8 +78,16 @@ IP_FRAGMENT = 8
         jmp ip_icmp
 @next_protocol:
         cmp #17
+.ifdef NATIVE_TCP
+        bne :+
+        jmp ip_udp
+:       cmp #6
+        bne @protocol
+        jmp ip_tcp
+.else
         bne @protocol
         jmp ip_udp
+.endif
 @length:
         lda #IP_LENGTH
         rts
@@ -91,8 +117,12 @@ IP_FRAGMENT = 8
         lda (ip_ptr),y
         bne @kind
         dey
+.ifdef NATIVE_TCP
+        jsr ip_payload_sum
+.else
         lda ip_length
         jsr ip_checksum
+.endif
         bne @sum
         lda #0
         ldy #20
@@ -102,8 +132,12 @@ IP_FRAGMENT = 8
         iny
         sta (ip_ptr),y
         ldy #20
+.ifdef NATIVE_TCP
+        jsr ip_payload_sum
+.else
         lda ip_length
         jsr ip_checksum
+.endif
         ldy #22
         jsr ip_store_sum
         jmp ip_reply_header
@@ -126,6 +160,19 @@ IP_FRAGMENT = 8
         lda (ip_ptr),y
         cmp #7                  ; standalone echo service
         bne @port
+.ifdef NATIVE_TCP
+        lda ip_length
+        sec
+        sbc #20
+        sta udp_length
+        lda ip_length_hi
+        sbc #0
+        sta udp_length_hi
+        iny
+        cmp (ip_ptr),y
+        bne @length
+        lda udp_length
+.else
         iny
         lda (ip_ptr),y
         bne @length
@@ -133,6 +180,7 @@ IP_FRAGMENT = 8
         sec
         sbc #20
         sta udp_length
+.endif
         iny
         cmp (ip_ptr),y
         bne @length
@@ -184,6 +232,74 @@ IP_FRAGMENT = 8
         rts
 .endproc
 
+.ifdef NATIVE_TCP
+; Long payload checksum, with the same seed and end-around carry as the
+; short path. Y starts at an even offset. Wrap the pointer at each page
+; and restore it before returning to the protocol handler.
+.proc ip_payload_sum
+        ldx ip_length_hi
+        beq @short
+        lda #0
+        sta ip_sumlo
+        sta ip_sumhi
+        lda ip_length
+        jmp ip_add_pages
+@short: lda ip_length
+        jmp ip_checksum
+.endproc
+
+.proc ip_add_pages
+        stx ip_pages
+        tax
+        and #$FE
+        sta ip_limit
+        txa
+        and #1
+        sta ip_odd
+        lda ip_ptr+1
+        sta ip_base_hi
+@pair:  lda (ip_ptr),y
+        tax
+        iny
+        lda (ip_ptr),y
+        clc
+        adc ip_sumlo
+        sta ip_sumlo
+        txa
+        adc ip_sumhi
+        sta ip_sumhi
+        bcc :+
+        inc ip_sumlo
+        bne :+
+        inc ip_sumhi
+:       iny
+        bne @remaining
+        inc ip_ptr+1
+        dec ip_pages
+@remaining:
+        lda ip_pages
+        bne @pair
+        cpy ip_limit
+        bne @pair
+        lda ip_odd
+        beq @end
+        lda (ip_ptr),y
+        clc
+        adc ip_sumhi
+        sta ip_sumhi
+        bcc @end
+        inc ip_sumlo
+        bne @end
+        inc ip_sumhi
+@end:   lda ip_base_hi
+        sta ip_ptr+1
+        lda ip_sumlo
+        and ip_sumhi
+        cmp #$FF
+        rts
+.endproc
+.endif
+
 ; IPv4 UDP pseudo-header is both addresses, then protocol and UDP length.
 ; Address exchange leaves this sum unchanged.
 .proc udp_checksum
@@ -206,6 +322,21 @@ IP_FRAGMENT = 8
 :       sta ip_sumlo
         lda ip_length
         ldy #20
+.ifdef NATIVE_TCP
+        lda udp_length_hi
+        clc
+        adc ip_sumhi
+        sta ip_sumhi
+        bcc :+
+        inc ip_sumlo
+        bne :+
+        inc ip_sumhi
+:       lda ip_length
+        ldx ip_length_hi
+        beq :+
+        jmp ip_add_pages
+:
+.endif
         jmp ip_add_words
 .endproc
 
@@ -256,6 +387,47 @@ ip_checksum:
 ip_add_words:
 .proc ip_sum_words
         sta ip_limit
+.ifdef FAST_INET_SUM
+        ; All protocol regions start at even offsets. Hoist the odd-tail
+        ; test out of the word loop.
+        and #1
+        beq @even
+        dec ip_limit
+        jsr @pairs
+        lda (ip_ptr),y
+        clc
+        adc ip_sumhi
+        sta ip_sumhi
+        bcc @valid
+        inc ip_sumlo
+        bne @valid
+        inc ip_sumhi
+        jmp @valid
+@even:  jsr @pairs
+@valid:
+        lda ip_sumlo
+        and ip_sumhi
+        cmp #$FF
+        rts
+@pairs: lda (ip_ptr),y
+        tax
+        iny
+        clc
+        lda (ip_ptr),y
+        adc ip_sumlo
+        sta ip_sumlo
+        txa
+        adc ip_sumhi
+        sta ip_sumhi
+        bcc @next
+        inc ip_sumlo
+        bne @next
+        inc ip_sumhi
+@next:  iny
+        cpy ip_limit
+        bcc @pairs
+        rts
+.else
 @word:  lda (ip_ptr),y
         tax
         iny
@@ -279,6 +451,7 @@ ip_add_words:
         and ip_sumhi
         cmp #$FF
         rts
+.endif
 .endproc
 
 .proc ip_store_sum
@@ -298,4 +471,13 @@ ip_sumhi: .res 1
 ip_limit: .res 1
         .segment "DATA"
 ip_length: .res 1
+.ifdef NATIVE_TCP
+ip_length_hi: .res 1
+.endif
 udp_length: .res 1
+.ifdef NATIVE_TCP
+udp_length_hi: .res 1
+ip_pages: .res 1
+ip_odd: .res 1
+ip_base_hi: .res 1
+.endif

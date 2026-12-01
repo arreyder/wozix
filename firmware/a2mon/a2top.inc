@@ -411,6 +411,14 @@ net_last:     .res 1
 net_udp:      .res 2
 net_end:
 .endif
+.ifdef NATIVE_TCP
+packet_phase: .byte 0
+packet_id:    .res 1
+packet_count: .res 1
+packet_total: .res 2
+packet_next:  .res 2
+packet_end:   .res 2
+.endif
 top_state_end:
 top_store:    .res 1
 top_text:     .res 1
@@ -436,7 +444,11 @@ top_rows:
         .endrepeat
 top_labels:
 .ifdef NATIVE_IPV4
+.ifdef NATIVE_TCP
+        .word label0,label1,net_label2,label3,label4,label5,tcp_label6,label7
+.else
         .word label0,label1,net_label2,label3,label4,label5,empty,label7
+.endif
         .word label8,net_label9,net_label10,label11,label12,label13,label14,label15
         .word label16,net_label17,net_label18,net_label19,net_label20,net_label21,net_label22,label23
 .else
@@ -476,12 +488,25 @@ label23: .asciiz "IMAGE BYTES          "
 net_label2:  .asciiz "                     IP 10.77.0.2"
 net_label9:  .asciiz "IP RX / TX PACKETS"
 net_label10: .asciiz "IP DROP / BAD SUM"
+.ifdef NATIVE_TCP
+tcp_label6:  .asciiz "TCP CONNECTION SLOTS"
+net_label17: .asciiz "TCP STATE / RETRIES"
+net_label18: .asciiz "TCP LOCAL / REMOTE"
+net_label19: .asciiz "TCP WINDOW / BUFFER"
+net_label20: .asciiz "TCP RX / TX SEGMENTS"
+net_label21: .asciiz "IP LAST RESULT"
+.else
 net_label17: .asciiz "ICMP ECHO REQ/REPLY"
 net_label18: .asciiz "IP RX BYTES"
 net_label19: .asciiz "IP TX BYTES"
 net_label20: .asciiz "IP LAST RESULT"
 net_label21: .asciiz "UDP ECHOES PORT 7"
+.endif
+.ifdef NATIVE_TCP
+net_label22: .asciiz "MTU 576  STAGE / USED"
+.else
 net_label22: .asciiz "MTU 240   IP QUEUE 0   ONE CREDIT"
+.endif
 .endif
 top_fields:
 .macro topfield row, counter, bytes, offset
@@ -525,12 +550,31 @@ top_fields:
         topfield 9, net_tx, 2, 6
         topfield 10, net_drop, 2
         topfield 10, net_crc, 2, 6
+.ifdef NATIVE_TCP
+        topfield 6, tcp_slots, 1
+        topfield 6, tcp_slots+TCP_FLOW, 1, 6
+        topfield 17, tcp_state, 1
+        topfield 17, tcp_retx, 1, 6
+        topfield 18, tcp_local, 1
+        topfield 18, tcp_local+1, 1, 2
+        topfield 18, tcp_remote, 1, 6
+        topfield 18, tcp_remote+1, 1, 8
+        topfield 19, tcp_window, 1
+        topfield 19, tcp_window+1, 1, 2
+        topfield 19, tcp_pending_len, 1, 6
+        topfield 20, tcp_rx, 1
+        topfield 20, tcp_tx, 1, 6
+        topfield 21, net_last, 1
+        topfield 22, packet_phase, 1
+        topfield 22, packet_next, 2, 6
+.else
         topfield 17, net_icmp, 2
         topfield 17, net_icmp, 2, 6
         topwide 18, net_rx_bytes
         topwide 19, net_tx_bytes
         topfield 20, net_last, 1
         topfield 21, net_udp, 2
+.endif
 .else
         topfield 17, top_call, 2
         topfield 18, top_dest, 2

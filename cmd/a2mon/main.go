@@ -53,6 +53,8 @@ func main() {
 	out := fs.String("o", "", "JSON report (selftest)")
 	capture := fs.String("pcap", "", "native IPv4: write packets to a new raw-IP pcap file")
 	duration := fs.Duration("duration", 0, "TUN bridge duration (zero waits for a signal)")
+	activeTCP := fs.Uint("tcp-connect", 0, "TUN: ask the Apple to open TCP to this port on the isolated peer")
+	tunMTU := fs.Int("mtu", a2mon.IPv4MTU, "TUN datagram MTU (TCP variant supports up to 576)")
 	pace := fs.Duration("pace", 0, "optional delay between raw request bytes")
 	count := fs.Int("count", 1, "exchange repetitions")
 	bulk := fs.Int("bulk", 0, "bench: substitute a bulk write/read of this many bytes")
@@ -181,11 +183,12 @@ func main() {
 	switch args[0] {
 	case "tun":
 		*returnBasic = true
-		if !h.NativeIPv4 || len(args) != 2 || *duration < 0 {
+		if !h.NativeIPv4 || len(args) != 2 || *duration < 0 || *activeTCP > 65535 || (*activeTCP != 0 && !h.NativeTCP) ||
+			*tunMTU < a2mon.IPv4MTU || *tunMTU > a2mon.LargeIPv4MTU || (*tunMTU > a2mon.IPv4MTU && !h.LargeIPv4) {
 			completed(errors.New("expected tun IFACE with the native IPv4 monitor"))
 			return
 		}
-		result, err := bridgeTUN(c, args[1], *capture, *topEnabled, *duration)
+		result, err := bridgeTUN(c, args[1], *capture, *topEnabled, *duration, h.NativeTCP, uint16(*activeTCP), *tunMTU)
 		completed(errors.Join(err, writeResult(*out, result)))
 	case "iptest":
 		if !h.NativeIPv4 {

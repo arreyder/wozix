@@ -48,7 +48,7 @@ while (($#)); do
     *) echo "emu-run: unknown arg $1" >&2; exit 2 ;;
   esac
 done
-[[ -n $out && ( -n $img || $profile == live-nmos || $profile == stock-nmos ) ]] || { echo "usage: emu-run.sh -i IMAGE -o OUTDIR" >&2; exit 2; }
+[[ -n $out && ( -n $img || $profile == live-nmos || $profile == stock-nmos || $profile == wire-nmos ) ]] || { echo "usage: emu-run.sh -i IMAGE -o OUTDIR" >&2; exit 2; }
 [[ $driver == apple2e || $driver == apple2ee ]] || { echo "emu-run: unsupported driver $driver" >&2; exit 2; }
 [[ -f $ROOT/emulator/mame/profiles/$profile ]] || { echo "emu-run: no profile $profile" >&2; exit 2; }
 

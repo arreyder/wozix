@@ -132,6 +132,13 @@ func render(e serialtrace.Event, raw bool) {
 	case "apple":
 		fmt.Printf("%s  APPLE  %s\n", stamp, clean(e.Text))
 	case "target_counters":
+		if e.Operation == "TCP counters" {
+			fmt.Printf("%s  APPLE TCP  slots=%d/%d state=%d ports=%d/%d window=%d pending=%d retransmits=%d\n", stamp,
+				e.Counters["tcp_slot_0_state"], e.Counters["tcp_slot_1_state"], e.Counters["tcp_state"],
+				e.Counters["tcp_local_port"], e.Counters["tcp_remote_port"],
+				e.Counters["tcp_peer_window"], e.Counters["tcp_buffered_bytes"], e.Counters["tcp_retransmissions"])
+			return
+		}
 		if e.Operation == "IPv4 bridge counters" {
 			return
 		}

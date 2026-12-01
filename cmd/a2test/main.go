@@ -522,6 +522,10 @@ var emuCases = []emuCase{
 		Env:    []string{"A2_NMOS_MONITOR=build/bin/firmware/a2mon-ipv4-s3.bin", "A2_NMOS_ADDRESS=9000", "A2_POST_FRAMES=60"},
 		Keys:   "POKE 49338,11:POKE 49339,30:CALL 36864\n{w:1800}PRINT 2+2\n{w:120}CALL 36864\n{w:2150}PRINT 6*7\n",
 		Screen: []string{"PRINT 2+2\n4", "PRINT 6*7\n42"}, MonExpect: []string{"native IPv4 exact echo, rejection and guards", "EXIT acknowledged"}},
+	{Name: "a2mon-tcp", Frames: 6600, Profile: "live-nmos", Monitor: true, NMOS: true,
+		Env:    []string{"A2_NMOS_MONITOR=build/bin/firmware/a2mon-tcp-s3.bin", "A2_NMOS_ADDRESS=8400", "A2_NMOS_MAX=3000", "A2_POST_FRAMES=60"},
+		Keys:   "POKE 49338,11:POKE 49339,30:CALL 33792\n{w:3100}PRINT 2+2\n{w:120}CALL 33792\n{w:2150}PRINT 6*7\n",
+		Screen: []string{"PRINT 2+2\n4", "PRINT 6*7\n42"}, MonExpect: []string{"native TCP loss, zero window, HTTP, active open and reset", "two concurrent native TCP peers", "bounded IPv4 datagram staging", "EXIT acknowledged"}},
 	{Name: "a2mon", Frames: 3600, Profile: "live", RomPath: "roms/mame;build/romtest", Monitor: true},
 	// Resident A2MON under BASIC.SYSTEM: IRQ-driven, live access while an
 	// Applesoft program runs (counter moves; host flag ends the loop).

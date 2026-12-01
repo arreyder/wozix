@@ -452,6 +452,10 @@ start:  php
 .ifdef DASHBOARD
         jsr top_init
 .endif
+.ifdef NATIVE_TCP
+        jsr tcp_init
+        clear packet_phase
+.endif
 .ifdef BAUD_SWITCH
         jsr rate_init
 .endif
@@ -993,12 +997,18 @@ dispatch:
 .ifdef BAUD_SWITCH
         lda rate_state
         cmp #1
-        bne :+
+        bne @normal_rate
         lda rxbuf+1
         cmp #RATE_CMD
-        beq cmd_rate_j
-        jmp rate_refuse
+.ifdef NATIVE_TCP
+        bne :+
+        jmp cmd_rate
 :
+.else
+        beq cmd_rate_j
+.endif
+        jmp rate_refuse
+@normal_rate:
 .endif
 .ifdef NATIVE_IPV4
         lda rxbuf+1
@@ -1009,6 +1019,22 @@ dispatch:
         bne :+
         jmp cmd_netstats
 :
+.ifdef NATIVE_TCP
+        cmp #$18
+        bne :+
+        jmp cmd_tcppoll
+:       cmp #$19
+        bne :+
+        jmp cmd_tcpstats
+:
+        cmp #$1A
+        bne :+
+        jmp cmd_packet_put
+:       cmp #$1B
+        bne :+
+        jmp cmd_packet_get
+:
+.endif
 .endif
         lda rxbuf+1
         cmp #1
@@ -1140,7 +1166,13 @@ cmd_hello:
         lda #0
 .endif
         sta txbuf+13
+.ifdef NATIVE_TCP
+        lda #3                  ; extension byte: native TCP and staged IPv4
+        sta txbuf+14
+        lda #12
+.else
         lda #11
+.endif
         sta tlen
         lda #ST_OK
         jmp reply

@@ -17,27 +17,28 @@ import (
 )
 
 type tunReport struct {
-	Network        a2mon.NetStats `json:"network"`
-	Monitor        a2mon.TopStats `json:"monitor"`
-	Management     ipTiming       `json:"management"`
-	ActiveMgmt     ipTiming       `json:"management_queued_during_ip"`
-	Exchanges      uint64         `json:"exchanges"`
-	Rejected       uint64         `json:"rejected_by_target"`
-	HostDrops      uint64         `json:"input_oversized"`
-	InjectionDrops uint64         `json:"host_receive_backpressure_drops"`
-	MaxPacketWork  time.Duration  `json:"max_link_exchange_ns"`
-	MaxCreditInUse uint64         `json:"max_link_credits_in_use"`
+	Network        a2mon.NetStats  `json:"network"`
+	TCP            *a2mon.TCPStats `json:"tcp,omitempty"`
+	Monitor        a2mon.TopStats  `json:"monitor"`
+	Management     ipTiming        `json:"management"`
+	ActiveMgmt     ipTiming        `json:"management_queued_during_ip"`
+	Exchanges      uint64          `json:"exchanges"`
+	Rejected       uint64          `json:"rejected_by_target"`
+	HostDrops      uint64          `json:"input_oversized"`
+	InjectionDrops uint64          `json:"host_receive_backpressure_drops"`
+	MaxPacketWork  time.Duration   `json:"max_link_exchange_ns"`
+	MaxCreditInUse uint64          `json:"max_link_credits_in_use"`
 }
 
 // Existing TUN device. The namespace creator sets its addresses, ownership,
 // MTU, and queue length. This process can run without network capabilities.
-func attachTUN(name string) (int, error) {
+func attachTUN(name string, mtu int) (int, error) {
 	iface, err := net.InterfaceByName(name)
 	if err != nil {
 		return -1, err
 	}
-	if iface.MTU != a2mon.IPv4MTU || iface.Flags&net.FlagPointToPoint == 0 || iface.Flags&net.FlagUp == 0 {
-		return -1, fmt.Errorf("%s must be an up point-to-point interface with MTU %d", name, a2mon.IPv4MTU)
+	if iface.MTU != mtu || iface.Flags&net.FlagPointToPoint == 0 || iface.Flags&net.FlagUp == 0 {
+		return -1, fmt.Errorf("%s must be an up point-to-point interface with MTU %d", name, mtu)
 	}
 	req, err := unix.NewIfreq(name)
 	if err != nil {
@@ -55,7 +56,7 @@ func attachTUN(name string) (int, error) {
 	return fd, nil
 }
 
-func bridgeTUN(c *a2mon.Client, name, capture string, top bool, duration time.Duration) (rep tunReport, failure error) {
+func bridgeTUN(c *a2mon.Client, name, capture string, top bool, duration time.Duration, nativeTCP bool, activePort uint16, mtu int) (rep tunReport, failure error) {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if duration > 0 {
@@ -63,7 +64,7 @@ func bridgeTUN(c *a2mon.Client, name, capture string, top bool, duration time.Du
 		defer cancel()
 		ctx = timed
 	}
-	fd, err := attachTUN(name)
+	fd, err := attachTUN(name, mtu)
 	if err != nil {
 		return rep, err
 	}
@@ -84,8 +85,47 @@ func bridgeTUN(c *a2mon.Client, name, capture string, top bool, duration time.Du
 	}
 	transcript.Emit(serialtrace.Event{Kind: "session", Operation: "Native IPv4 TUN online", Address: stats.Address.String(),
 		Text: name + " carries complete IPv4 datagrams to the NMOS 6502"})
-	fmt.Printf("TUN ready: %s peer %s MTU %d\n", name, stats.Address, a2mon.IPv4MTU)
+	fmt.Printf("TUN ready: %s peer %s MTU %d\n", name, stats.Address, mtu)
 
+	inject := func(reply []byte) error {
+		if len(reply) == 0 {
+			return nil
+		}
+		if err := cap.packet(reply); err != nil {
+			return err
+		}
+		n, err := unix.Write(fd, reply)
+		if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.ENOBUFS) {
+			rep.InjectionDrops++
+			return nil
+		}
+		if err == nil && n != len(reply) {
+			return fmt.Errorf("short TUN write: %d of %d", n, len(reply))
+		}
+		return err
+	}
+	if activePort != 0 {
+		packet, err := c.TCPConnect(49201, activePort)
+		if err != nil {
+			return rep, err
+		}
+		if err := inject(packet); err != nil {
+			return rep, err
+		}
+	}
+	lastClock := time.Now()
+	advanceClock := func() error {
+		ticks := min(time.Since(lastClock)/(100*time.Millisecond), 255)
+		if !nativeTCP || ticks < 3 {
+			return nil
+		}
+		lastClock = lastClock.Add(ticks * 100 * time.Millisecond)
+		packet, err := c.TCPPoll(byte(ticks))
+		if err != nil {
+			return err
+		}
+		return inject(packet)
+	}
 	var (
 		management, activeManagement []time.Duration
 		lastMgmt                     time.Time
@@ -98,6 +138,13 @@ func bridgeTUN(c *a2mon.Client, name, capture string, top bool, duration time.Du
 		rep.Network, err = c.NetStats()
 		if err != nil {
 			return err
+		}
+		if nativeTCP {
+			stats, err := c.TCPStats()
+			if err != nil {
+				return err
+			}
+			rep.TCP = &stats
 		}
 		if len(management) < 4096 {
 			management = append(management, time.Since(start))
@@ -122,9 +169,12 @@ func bridgeTUN(c *a2mon.Client, name, capture string, top bool, duration time.Du
 	}()
 	// One synchronous transaction. The Linux TUN queue provides bounded
 	// backpressure. After at most four IP packets, grant management a turn.
-	buf := make([]byte, a2mon.IPv4MTU+1)
+	buf := make([]byte, mtu+1)
 	poll := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
 	for ctx.Err() == nil {
+		if err := advanceClock(); err != nil {
+			return rep, err
+		}
 		if time.Since(lastMgmt) >= 5*time.Second {
 			if err := pollManagement(false); err != nil {
 				return rep, err
@@ -150,7 +200,7 @@ func bridgeTUN(c *a2mon.Client, name, capture string, top bool, duration time.Du
 		if err != nil {
 			return rep, err
 		}
-		if n > a2mon.IPv4MTU {
+		if n > mtu {
 			rep.HostDrops++
 			continue
 		}
@@ -159,28 +209,33 @@ func bridgeTUN(c *a2mon.Client, name, capture string, top bool, duration time.Du
 			return rep, err
 		}
 		activeStart = time.Now()
-		reply, result, err := c.IPv4(packet)
-		rep.MaxPacketWork = max(rep.MaxPacketWork, time.Since(activeStart))
+		packetStart := activeStart
+		reply, result, err := c.IPv4Datagram(packet, func() error {
+			if err := advanceClock(); err != nil {
+				return err
+			}
+			if time.Since(lastMgmt) >= 250*time.Millisecond {
+				if err := pollManagement(true); err != nil {
+					return err
+				}
+			}
+			activeStart = time.Now()
+			return ctx.Err()
+		})
+		rep.MaxPacketWork = max(rep.MaxPacketWork, time.Since(packetStart))
 		if err != nil {
+			if ctx.Err() != nil {
+				break
+			}
 			return rep, err
 		}
 		rep.MaxCreditInUse = 1
 		rep.Exchanges++
 		sinceMgmt++
-		if result != a2mon.IPReply {
+		if result != a2mon.IPReply && result != a2mon.IPQuiet {
 			rep.Rejected++
-		} else {
-			if err := cap.packet(reply); err != nil {
-				return rep, err
-			}
-			n, err := unix.Write(fd, reply)
-			if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.ENOBUFS) {
-				rep.InjectionDrops++
-			} else if err != nil {
-				return rep, err
-			} else if n != len(reply) {
-				return rep, fmt.Errorf("short TUN write: %d of %d", n, len(reply))
-			}
+		} else if err := inject(reply); err != nil {
+			return rep, err
 		}
 		if sinceMgmt == 4 {
 			if err := pollManagement(true); err != nil {
