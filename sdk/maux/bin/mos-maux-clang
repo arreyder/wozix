@@ -7,7 +7,7 @@
 here=$(cd "$(dirname "$0")" && pwd)
 sdk=${here%/bin}
 root=${sdk%/sdk/maux}
-llvm=${LLVM_MOS:-$root/toolchains/.install/llvm-mos/bin}
+llvm=${LLVM_MOS:-$root/toolchains/.install/llvm-mos-repaired/bin}
 lib=${MAUX_SDK_LIB:-$root/build/sdk/maux}
 link=1
 for a in "$@"; do

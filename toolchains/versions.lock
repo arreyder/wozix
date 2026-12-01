@@ -28,3 +28,10 @@ IIPIX_COMMIT=f55e878b8eb2643d040c683110e263074f0c8ab6
 
 # MAME -- optional user-supplied emulator package (Ubuntu 26.04); not required to build Wozix.
 MAME_APT_VERSION=0.285+dfsg1-1
+# LLVM-MOS compiler repair (integration-qualified 2026-12-01): the SDK's
+# compiler revision + third_party/patches/llvm-mos/0001 (CmpZero fold).
+# Built by scripts/build-llvm-mos-repaired.sh into .install/llvm-mos-repaired.
+LLVM_MOS_REPAIR_SRC=https://github.com/llvm-mos/llvm-mos.git
+LLVM_MOS_REPAIR_BASE=a40207a371b60ff787ece46817d9c0f62eada719
+LLVM_MOS_REPAIR_PATCH_SHA256=d61634d9bd20fd8a164a8b2b933d8ecdf27505ad9c2b8738b23283bc0700afa3
+LLVM_MOS_REPAIR_NINJA=1.13.0
