@@ -1,8 +1,8 @@
-From 9261b52ca62158994b0b6590d2a6b1e0f1b8d569 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Tue, 1 Dec 2026 12:28:46 -0600
-Subject: [PATCH] kernel: four resident MLI I/O buffers, 1 KiB of flat headroom
- (apple2-lab local)
+Subject: [PATCH 2/3] kernel: four resident MLI I/O buffers, 1 KiB of flat
+ headroom (apple2-lab local)
 
 MLI_IOBUF_CNT 5 -> 4, PMLI_IBF_BASE $A400 -> $A800 (buffers still end
 at $B800). The play-test harness cell block (PT_HOLD family, 15 cells)
@@ -18,53 +18,53 @@ lending. Flat kernel headroom below PT_HOLD: 42 -> 1,067 bytes.
  5 files changed, 28 insertions(+), 28 deletions(-)
 
 diff --git a/docs/KLEDGER-TABLE.md b/docs/KLEDGER-TABLE.md
-index 92b26b4..95a7c6e 100644
+index c94135b..c7e4182 100644
 --- a/docs/KLEDGER-TABLE.md
 +++ b/docs/KLEDGER-TABLE.md
-@@ -9,12 +9,12 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 32767 listing rows.  Ev
+@@ -9,12 +9,12 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 32805 listing rows.  Ev
  
  | section | bytes | on disk |
  |---|---:|---|
--| flat | 33726 | MAUXPLAY.SYSTEM |
-+| flat | 33725 | MAUXPLAY.SYSTEM |
+-| flat | 33759 | MAUXPLAY.SYSTEM |
++| flat | 33758 | MAUXPLAY.SYSTEM |
  | kseg | 3049 | MAUXPLAY_KSEG (3072 B, 256-padded) |
  | lseg | 2045 | MAUXPLAY_LSEG (2048 B, 256-padded) |
--| total | 38820 | |
-+| total | 38819 | |
+-| total | 38853 | |
++| total | 38852 | |
  
--## Section flat: 33726 B
-+## Section flat: 33725 B
+-## Section flat: 33759 B
++## Section flat: 33758 B
  
  ### by kind
  
-@@ -22,7 +22,7 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 32767 listing rows.  Ev
+@@ -22,7 +22,7 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 32805 listing rows.  Ev
  |---|---:|---:|
- | code | 30577 | 90.7% |
- | data | 1002 | 3.0% |
--| storage | 1954 | 5.8% |
-+| storage | 1953 | 5.8% |
+ | code | 30669 | 90.8% |
+ | data | 1004 | 3.0% |
+-| storage | 1893 | 5.6% |
++| storage | 1892 | 5.6% |
  | pad | 193 | 0.6% |
  
  ### by family (docs/ARCH-REVIEW-MEMORY.md sec 1.3)
-@@ -31,7 +31,7 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 32767 listing rows.  Ev
+@@ -31,7 +31,7 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 32805 listing rows.  Ev
  |---|---|---:|---:|
  | console | tty*.s, ultraterm*.s | 10401 | 30.8% |
- | files | procfile*, procfd*, procmli*, vroot, procdev | 9230 | 27.4% |
--| process | process*, procspawn*, spawn*, sched*, lazyfree, procfork | 7150 | 21.2% |
-+| process | process*, procspawn*, spawn*, sched*, lazyfree, procfork | 7149 | 21.2% |
- | entry | entry*, bankcopy, timer, ser, procsig*, procbye | 2737 | 8.1% |
+ | files | procfile*, procfd*, procmli*, vroot, procdev | 9230 | 27.3% |
+-| process | process*, procspawn*, spawn*, sched*, lazyfree, procfork | 7160 | 21.2% |
++| process | process*, procspawn*, spawn*, sched*, lazyfree, procfork | 7159 | 21.2% |
+ | entry | entry*, bankcopy, timer, ser, procsig*, procbye | 2749 | 8.1% |
  | harness | src/test/* | 1701 | 5.0% |
  | small | ffpage, kdisp, mouse | 401 | 1.2% |
-@@ -55,7 +55,7 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 32767 listing rows.  Ev
+@@ -55,7 +55,7 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 32805 listing rows.  Ev
  | src/kernel/process2.s | 1128 | 1121 | 0 | 7 | 0 |
  | src/kernel/procfd.s | 1117 | 1117 | 0 | 0 | 0 |
  | src/kernel/tty6.s | 1025 | 1009 | 8 | 8 | 0 |
--| src/kernel/process.s | 1016 | 541 | 83 | 392 | 0 |
-+| src/kernel/process.s | 1015 | 541 | 83 | 391 | 0 |
+-| src/kernel/process.s | 1021 | 544 | 85 | 392 | 0 |
++| src/kernel/process.s | 1020 | 544 | 85 | 391 | 0 |
  | src/kernel/tty3.s | 934 | 929 | 0 | 5 | 0 |
- | src/kernel/sched.s | 893 | 762 | 0 | 131 | 0 |
- | src/kernel/prockstat.s | 892 | 601 | 0 | 291 | 0 |
-@@ -258,7 +258,7 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 32767 listing rows.  Ev
+ | src/kernel/prockstat.s | 903 | 677 | 0 | 226 | 0 |
+ | src/kernel/sched.s | 900 | 767 | 0 | 133 | 0 |
+@@ -262,7 +262,7 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 32805 listing rows.  Ev
  | 16 | src/kernel/process.s | OFT_REFNUM | storage |
  | 16 | src/kernel/process.s | OFT_IOBUF | storage |
  | 16 | src/kernel/process.s | OFT_LRU | storage |
@@ -98,17 +98,17 @@ index 44a2798..2dd5378 100644
  * -- PBY_P1BUF: procbye.s's page-1 stage buffer, aliased onto
  * -- PMLI_XFER_BUF's first 128 bytes -- docs/KSEG.md "Cells and
 diff --git a/scripts/check_play.py b/scripts/check_play.py
-index cdbed0b..ef289c8 100644
+index d220b67..ef289c8 100644
 --- a/scripts/check_play.py
 +++ b/scripts/check_play.py
 @@ -109,10 +109,10 @@ VT_ROW23 = 0x0750
  # addresses specifically. Replacing the new code with `ds N` of the
  # same size reproduced it identically, which is that learning's own
  # one-run diagnostic and is what proved the code innocent here.
--PT_HOLD_ADDR = 0x9FE8
--PT_READY_ADDR = 0x9FE9
--PT_GO_ADDR = 0x9FEA
--PT_HOLD2_ADDR = 0x9FEB
+-PT_HOLD_ADDR = 0xA3E8
+-PT_READY_ADDR = 0xA3E9
+-PT_GO_ADDR = 0xA3EA
+-PT_HOLD2_ADDR = 0xA3EB
 +PT_HOLD_ADDR = 0xA7E8
 +PT_READY_ADDR = 0xA7E9
 +PT_GO_ADDR = 0xA7EA
@@ -182,6 +182,3 @@ index c531e3b..2fe1578 100644
  
  SH_PATH         equ $1000
  SH_ARG0         equ SH_PATH+5  ;the "sh",0 tail of the path
--- 
-2.53.0
-

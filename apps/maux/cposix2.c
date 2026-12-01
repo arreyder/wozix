@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <fnmatch.h>
 #include <libgen.h>
+#include <limits.h>
 #include <maux.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,7 +33,20 @@ static unsigned char bad, checks;
         }                                                          \
     } while (0)
 
-static unsigned char b300[300];
+static unsigned char b300[512];
+static unsigned char r256[256];
+
+static int read_all(int fd, unsigned char *dst, unsigned n)
+{
+    unsigned got = 0;
+    while (got < n) {
+        int r = read(fd, dst + got, n - got);
+        if (r <= 0)
+            return -1;
+        got += (unsigned)r;
+    }
+    return (int)got;
+}
 
 int main(void)
 {
@@ -192,6 +206,118 @@ int main(void)
         CHECK(read(fds[0], raw, 1) == 0, "pipe EOF after child close(1)");
         close(fds[0]);
         waitpid(pid, 0, 0);
+    }
+
+    /* Problem C regressions (minimal forks so both cc65 + LLVM-MOS stay fast):
+     * 1) 8 KiB through a pipe in 32 x 256-byte non-looping write() calls;
+     * 2) split header(2B)+body(len) reads across ring wrap on fd>=3 and binary fd 0;
+     * 3) text-mode fd 1 (>255 B) redirected to pipe completes without short write;
+     * 4) partial-write return then EPIPE when reader closes mid-write. */
+#ifdef PIPE_BUF
+    CHECK(PIPE_BUF >= 1 && PIPE_BUF <= 255, "PIPE_BUF <= 255");
+#endif
+    if (pipe(fds) == 0) {
+        static const unsigned char lens[12] = {
+            1, 13, 10, 127, 128, 160, 200, 13, 240, 7, 129, 64
+        };
+        pid_t pid = fork();
+        int i, st = 0, ok8k = 1, oksp0 = 1, oksp1 = 1, oktxt = 1;
+        if (pid == 0) {
+            close(fds[0]);
+            /* Phase 1: 8 KiB in 32 x 256-byte non-looping writes */
+            for (i = 0; i < 32; ++i) {
+                for (k = 0; k < 256; ++k)
+                    b300[k] = (unsigned char)((i * 37 + k) & 0xFF);
+                if (write(fds[1], b300, 256) != 256)
+                    _exit(1);
+            }
+            /* Phase 2 & 3: 12 header+body records x 2 (read on fd>=3 then binary fd 0) */
+            for (k = 0; k < 2; ++k) {
+                for (i = 0; i < 12; ++i) {
+                    unsigned char len = lens[i];
+                    int j;
+                    b300[0] = (unsigned char)(0x80 | i);
+                    b300[1] = len;
+                    for (j = 0; j < len; ++j)
+                        b300[2 + j] = (unsigned char)((i * 19 + j) & 0xFF);
+                    if (write(fds[1], b300, (unsigned)len + 2) != (int)len + 2)
+                        _exit(2);
+                }
+            }
+            /* Phase 4: 300-byte text-mode write on fd 1 redirected to pipe */
+            dup2(fds[1], 1);
+            close(fds[1]);
+            for (k = 0; k < 300; ++k)
+                b300[k] = (unsigned char)('a' + (k % 26));
+            if (write(1, b300, 300) != 300)
+                _exit(3);
+            close(1);
+            _exit(0);
+        }
+        close(fds[1]);
+        for (i = 0; i < 32; ++i) {
+            if (read_all(fds[0], r256, 256) != 256) { ok8k = 0; break; }
+            for (k = 0; k < 256; ++k)
+                if (r256[k] != (unsigned char)((i * 37 + k) & 0xFF)) { ok8k = 0; break; }
+            if (!ok8k) break;
+        }
+        for (i = 0; ok8k && i < 12; ++i) {
+            unsigned char hdr[2];
+            if (read_all(fds[0], hdr, 2) != 2 ||
+                hdr[0] != (unsigned char)(0x80 | i) || hdr[1] != lens[i] ||
+                read_all(fds[0], r256, hdr[1]) != hdr[1]) { oksp0 = 0; break; }
+            for (k = 0; k < hdr[1]; ++k)
+                if (r256[k] != (unsigned char)((i * 19 + k) & 0xFF)) { oksp0 = 0; break; }
+            if (!oksp0) break;
+        }
+        saved0 = dup(0);
+        dup2(fds[0], 0);
+        close(fds[0]);
+        maux_set_binary(0, 1);
+        for (i = 0; ok8k && oksp0 && i < 12; ++i) {
+            unsigned char hdr[2];
+            if (read_all(0, hdr, 2) != 2 ||
+                hdr[0] != (unsigned char)(0x80 | i) || hdr[1] != lens[i] ||
+                read_all(0, r256, hdr[1]) != hdr[1]) { oksp1 = 0; break; }
+            for (k = 0; k < hdr[1]; ++k)
+                if (r256[k] != (unsigned char)((i * 19 + k) & 0xFF)) { oksp1 = 0; break; }
+            if (!oksp1) break;
+        }
+        if (ok8k && oksp0 && oksp1) {
+            if (read_all(0, b300, 300) != 300) oktxt = 0;
+            for (k = 0; oktxt && k < 300; ++k)
+                if (b300[k] != (unsigned char)(('a' + (k % 26)) | 0x80)) oktxt = 0;
+            if (oktxt && read(0, r256, 1) != 0) oktxt = 0;
+        } else {
+            oktxt = 0;
+        }
+        maux_set_binary(0, 0);
+        dup2(saved0, 0);
+        close(saved0);
+        waitpid(pid, &st, 0);
+        CHECK(ok8k && WIFEXITED(st) && WEXITSTATUS(st) == 0, "pipe 8KiB 256B write");
+        CHECK(oksp0, "pipe split hdr+body fd>=3");
+        CHECK(oksp1, "pipe split hdr+body fd0 bin");
+        CHECK(oktxt, "pipe text stdout 300B write");
+    }
+    if (pipe(fds) == 0) {
+        pid_t pid = fork();
+        int n1, n2, e2, st = 0;
+        if (pid == 0) {
+            close(fds[1]);
+            read_all(fds[0], r256, 64);
+            close(fds[0]);
+            _exit(0);
+        }
+        close(fds[0]);
+        memset(b300, 'Z', 512);
+        n1 = write(fds[1], b300, 512);
+        waitpid(pid, &st, 0);
+        errno = 0;
+        n2 = write(fds[1], b300, 16);
+        e2 = errno;
+        close(fds[1]);
+        CHECK(n1 > 0 && n1 < 512 && n2 == -1 && e2 == EPIPE, "pipe partial write then EPIPE");
     }
 
     /* string extras */

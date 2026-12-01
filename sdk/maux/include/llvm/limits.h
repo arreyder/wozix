@@ -11,8 +11,11 @@
 #ifndef LINE_MAX
 #define LINE_MAX 256
 #endif
+/* maux pipe rings hold at most 255 bytes and PRC_WRITE writes min(req, room)
+ * whenever room > 0 rather than blocking until room >= req; concurrent writers
+ * with len > 1 can interleave, so only 1-byte writes are strictly atomic. */
 #ifndef PIPE_BUF
-#define PIPE_BUF 256
+#define PIPE_BUF 1
 #endif
 #ifndef OPEN_MAX
 #define OPEN_MAX 8
