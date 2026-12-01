@@ -29,15 +29,15 @@ On cold load from ProDOS, the flat `BIN` file packs `.lc` at the tail (`__maux_l
 
 | Metric | `msh.bin` (`apps/maux/msh.c`) | `awk.bin` (`apps/maux/awk.c`) |
 |---|---:|---:|
-| Flat `BIN` file size on disk | `46,448 B` (`$0800..$BD70`, `656 B` below `$BE00`) | `44,688 B` (`$0800..$B690`, `2,416 B` below `$BE00`) |
-| Flat resident `.maux_entry` + `.text` + `.rodata` + `.data` | `34,725 B` (`$0800..$8FA5`) | `33,851 B` (`$0800..$8C3B`) |
-| `.lc` overlay (`$D000+`, `12,032 B` max) | `11,723 B` (`$D000..$FDCB`, **97.4%** full, `309 B` free) | `10,837 B` (`$D000..$FA55`, **90.1%** full, `1,195 B` free) |
-| `.bss` + `.maux_datasave` + `.noinit` (overlaid at `__maux_lc_lma`) | `2,020 B` (`$8FA5..$9789`) | `5,490 B` (`$8C3B..$A1AD`) |
+| Flat `BIN` file size on disk | `46,491 B` (`$0800..$BD9B`, `101 B` below `$BE00`) | `44,667 B` (`$0800..$B67B`, `1,925 B` below `$BE00`) |
+| Flat resident `.maux_entry` + `.text` + `.rodata` + `.data` | `34,760 B` (`$0800..$8FC8`) | `33,822 B` (`$0800..$8C1E`) |
+| `.lc` overlay (`$D000+`, `12,032 B` max; `$D000..$D007` build signature) | `11,731 B` (`$D000..$FDD3`, **97.5%** full, `301 B` free) | `10,845 B` (`$D000..$FA5D`, **90.1%** full, `1,187 B` free) |
+| `.bss` + `.maux_datasave` + `.noinit` (overlaid at `__maux_lc_lma`) | `2,020 B` (`$8FC8..$97AC`) | `5,490 B` (`$8C1E..$A190`) |
 | LLVM-MOS soft stack (`$B700..$BEFF`) | `2,048 B` (`__stack = $BF00`, `2 KiB` reserve) | `2,048 B` (`__stack = $BF00`, `2 KiB` reserve) |
-| **Runtime free heap (`__heap_start .. $B700`)** | **`8,055 B` (~7.9 KiB)** | **`5,459 B` (~5.3 KiB)** |
+| **Runtime free heap (`__heap_start .. $B700`)** | **`~8.0 KiB`** | **`~5.4 KiB`** |
 | Peak hardware stack observed (MAME 0.285 profile) | `60 B` (`maux-pipe-msh`) | `152 B` (`maux-awk`) |
 | Cold LC copy cost in `crt0-lc.S` | ~200K cycles (~0.20 s) once per cold bank | ~185K cycles (~0.18 s) once per cold bank |
-| Warm respawn LC copy cost (`lazyfree.s` hit) | **0 cycles** (`__maux_lc_done == $5A` skips copy) | **0 cycles** (`__maux_lc_done == $5A` skips copy) |
+| Warm respawn LC copy cost (`lazyfree.s` hit) | **0 cycles** (`$D000` 8-byte signature match skips copy) | **0 cycles** (`$D000` 8-byte signature match skips copy) |
 
 ### What Lives in `.lc` vs Low RAM
 
@@ -70,19 +70,20 @@ By settled `maux` kernel ABI (`src/kernel/procfork.s`), `fork()` copies `$0000â€
 - **`awk`:** Never calls `fork()` on `maux`; `system()` and piped `print | "cmd"` use direct `maux_spawn("/bin/msh", ...)` (falling back to `/bin/sh`). Zero `fork()` LC hazard.
 - **`msh`:** Every external command and external pipeline uses direct `maux_spawn()` (zero `fork()`). For shell subshells `( ... )`, compound pipelines (`cmd | while read ...`), command substitutions `$(...)`, and background shell lists, `msh` calls `msh_fork()` (`apps/maux/msh.c:349`, located in **low RAM**):
   1. Immediately after `fork() == 0`, before calling any `LC_CODE` function, the child runs `maux_lc_reload()` (also in low RAM).
-  2. `maux_lc_reload()` opens `self_path` (`/bin/msh`), seeks to `__maux_lc_lma - 0x0800`, and reads the `11,723 B` `.lc` slice in 128-byte chunks into `$D000..$FDCB`, re-latching `(void)*lc; (void)*lc;` (`$C08B`) before each `memcpy()` so even if ProDOS MLI or a future driver touched LC switches during `read()`, writes always land.
+  2. `maux_lc_reload()` opens `self_path` (`/bin/msh`), seeks to `__maux_lc_lma - 0x0800` (failing with `_exit(126)` if `open` or `lseek` fails), and reads the full `.lc` slice in 128-byte chunks into `$D000+`, re-latching `(void)*lc; (void)*lc;` (`$C08B`) before each `memcpy()`. After closing, it verifies `rem == 0` AND compares the 8-byte build signature at `$D000..$D007` against `__maux_lc_sig_ref` in low `.rodata` (L3); any truncation or build mismatch calls `_exit(126)` instead of jumping into mismatched LC code.
   3. **Operational constraints for integrators:**
-     - `/bin/msh` must remain readable at `self_path` while forked `msh` subshells run (if `msh` is renamed or unlinked while running, `msh_fork()` exits `126`).
+     - `/bin/msh` must remain readable and match the running build at `self_path` while forked `msh` subshells run (if `/bin/msh` is missing, truncated, or replaced by a different build, `maux_lc_reload()` exits `126` cleanly).
      - Each forked `msh` subshell incurs ~92 `read(128)` calls (~11.7 KiB ProDOS/SmartPort read) to populate its private LC bank â€” keep subshell forks out of tight loops where external `maux_spawn` or in-process builtins suffice.
      - `msh_fork()` and `maux_lc_reload()` MUST remain in flat low RAM (never annotated `LC_CODE`).
 
-### D. `lazyfree.s` Warm Bank Reuse (`__maux_lc_done`)
+### D. `lazyfree.s` Warm Bank Reuse (`$D000` Signature Verification, L5)
 
 - `maux`'s lazy-free cache (`src/kernel/lazyfree.s`) retains recently exited banks tagged with their executable path and skips ProDOS cold-reload when the same binary is spawned again.
-- `crt0-lc.S` places `__maux_lc_done` (initial value `0`) in `.rodata` (not `.data` or `.bss`), and stamps it `$5A` after copying `.lc` to `$D000+`:
-  - **Cold spawn:** ProDOS loads the flat BIN from disk -> `__maux_lc_done == 0` -> `.init.020` copies `.lc` to `$D000+` -> sets `__maux_lc_done = $5A` -> `.init.050` snapshots `.data` -> `.init.200` zeroes `.bss` (reclaiming the low `.lc` copy).
-  - **Warm respawn:** `lazyfree.s` reuses the bank without disk reload -> `__maux_lc_done == $5A` -> `.init.020` skips the LC copy (avoiding overwriting `$D000+` with stale `.bss`/heap bytes that now sit at `__maux_lc_lma`!) -> `.init.050` restores `.data` from `.maux_datasave` -> `.init.200` zeroes `.bss` -> `$D000+` remains intact and ready!
-- **Critical invariant:** Because `.bss` and heap overwrite `__maux_lc_lma` during execution, `__maux_lc_done` MUST never be cleared on warm respawn, and `link-lc.ld`'s assertion guarantees `.maux_datasave` never overlaps the 256-byte `BC_ZPAGE` at `__maux_file_end`.
+- `crt0-lc.S` + `link-lc.ld` place an 8-byte build signature (`"MLC1"` + 32-bit deterministic SHA-256 `__maux_lc_build_id`) both at `$D000` (`.lc.sig`, kept first in `.lc`) and in low `.rodata` (`__maux_lc_sig_ref`), replacing the earlier RAM-only `__maux_lc_done` flag (L5):
+  - **Cold spawn:** `.init.020` enables LC (`$C08B`) and compares `$D000..$D007` directly against `__maux_lc_sig_ref`. On mismatch, it verifies that the low cold-load image at `__maux_lc_lma` still carries the matching 8-byte signature, then copies `.lc` to `$D000+`, snapshots `.data` (`.init.050`), and zeroes `.bss` (`.init.200`, reclaiming the low `.lc` copy).
+  - **Warm respawn:** `lazyfree.s` reuses the bank without disk reload -> `$D000..$D007` already matches `__maux_lc_sig_ref` -> `.init.020` skips the LC copy (avoiding overwriting `$D000+` with stale `.bss`/heap bytes that now sit at `__maux_lc_lma`!) -> `.init.050` restores `.data` from `.maux_datasave` -> `.init.200` zeroes `.bss` -> `$D000+` remains intact and ready.
+  - **Corrupt / mismatched warm-respawn guard:** If a hypothetical cached-image path ever started a process whose `.bss` had already overwritten `__maux_lc_lma` into a bank lacking the matching LC overlay, BOTH `$D000` and `__maux_lc_lma` fail the signature check and `.init.020` exits loudly via `SYS_EXIT(126)`.
+- **Critical invariant:** `link-lc.ld`'s assertion guarantees `.maux_datasave` never overlaps the 256-byte `BC_ZPAGE` at `__maux_file_end`.
 
 ### E. Impact on Multi-Process Concurrency & Bank Count
 
