@@ -13,6 +13,11 @@ TCP_RST = $04
 TCP_PSH = $08
 IP_QUIET = 9
 IP_BUSY = 10
+TCP_MSS = 200
+.ifndef TCP_RX_WINDOW
+TCP_RX_WINDOW = TCP_MSS
+.endif
+.assert TCP_RX_WINDOW >= TCP_MSS && TCP_RX_WINDOW <= 255, error, "unsupported receive window"
 
 .macro tcp_read offset, dest, count
         .repeat count, i
@@ -189,12 +194,28 @@ IP_BUSY = 10
         bne @listen_ignore
         ldy #22
         lda (ip_ptr),y
+.ifdef TCP_STREAM
+        cmp #$1F
+        bne :+
+        iny
+        lda (ip_ptr),y
+        sec
+        sbc #$40
+        cmp #3
+        bcs @listen_ignore
+        jmp tcp_listen
+:       cmp #0
+.endif
+.ifdef NET_STANDALONE
+        jmp @listen_ignore
+.else
         bne @listen_ignore
         iny
         lda (ip_ptr),y
         cmp #80
         bne @listen_ignore
         jmp tcp_listen
+.endif
 @listen_ignore:
         lda #IP_QUIET
         rts
@@ -237,6 +258,9 @@ IP_BUSY = 10
         tcp_read 12, tcp_peer, 4
         tcp_read 20, tcp_remote, 2
         tcp_read 22, tcp_local, 2
+.ifdef TCP_STREAM
+        jsr tcp_bench_open
+.endif
         tcp_read 24, tcp_rcv, 4
         lda #1
         jsr tcp_advance_rx
@@ -320,7 +344,14 @@ IP_BUSY = 10
         tcp_read 34, tcp_window, 2
         lda tcp_rxlen
         beq @fin
+.ifdef TCP_STREAM
+        jsr tcp_bench_receive
+        bcc @advance
+        jmp tcp_send_ack
+@advance:
+.else
         jsr tcp_http_input
+.endif
         lda tcp_rxlen
         jsr tcp_advance_rx
 @fin:   lda tcp_flags
@@ -341,6 +372,19 @@ IP_BUSY = 10
         jmp tcp_send_ack
 @app:   cmp #TCP_OPEN
         bne @maybe_ack
+.ifdef TCP_STREAM
+        jsr tcp_bench_send
+        bcc @http
+        cmp #0
+        beq @return
+        cmp #IP_QUIET
+        beq @maybe_ack
+        jmp @maybe_fin
+@return:
+        rts
+@http:
+.endif
+.ifndef NET_STANDALONE
         lda tcp_http_done
         beq @maybe_fin
         lda tcp_window
@@ -355,7 +399,12 @@ IP_BUSY = 10
         lda #TCP_FIN|TCP_PSH|TCP_ACK
         ldx #http_size
         jmp tcp_queue
+.endif
 @maybe_fin:
+.ifdef TCP_STREAM
+        lda tcp_pending
+        bne @maybe_ack
+.endif
         lda tcp_peer_fin
         beq @maybe_ack
         lda #TCP_CLOSING
@@ -428,6 +477,7 @@ IP_BUSY = 10
 
 ; Find a complete header terminator across received segments. Bound the
 ; experimental request to 1024 bytes. Only a GET prefix selects the app.
+.ifndef NET_STANDALONE
 .proc tcp_http_input
         ldy tcp_data_at
 @byte:  lda tcp_http_seen+1
@@ -469,6 +519,7 @@ IP_BUSY = 10
         sta tcp_http_seen+1
         rts
 .endproc
+.endif
 
 .proc tcp_send_ack
         lda #TCP_ACK
@@ -676,7 +727,7 @@ IP_BUSY = 10
         sta (ip_ptr),y
         iny
         iny
-        lda #200
+        lda #TCP_RX_WINDOW
         sta (ip_ptr),y
         lda tcp_header
         cmp #44
@@ -688,13 +739,13 @@ IP_BUSY = 10
         lda #4
         sta (ip_ptr),y
         ldy #43
-        lda #200
+        lda #TCP_MSS
         sta (ip_ptr),y
 @body:  ldx #0
         ldy tcp_header
 @copy:  cpx tcp_emit_len
         bcs @sums
-        jsr http_payload_byte
+        jsr tcp_replay_byte
         sta (ip_ptr),y
         inx
         iny
@@ -731,8 +782,10 @@ IP_BUSY = 10
 .endproc
 
 .segment "RODATA"
+.ifndef NET_STANDALONE
 http_get: .byte "GET "
 http_crlf: .byte 13,10,13,10
+.endif
 
 .segment "DATA"
 tcp_epoch:         .byte 0

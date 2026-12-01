@@ -838,11 +838,13 @@ func profileWorkload(c *a2mon.Client) error {
 	if err := c.Poke(mark, []byte{1}, false); err != nil {
 		return err
 	}
-	random := make([]byte, a2mon.MaxPeek)
-	rand.Read(random)
+	payload := make([]byte, a2mon.MaxPeek)
+	for i := range payload {
+		payload[i] = byte(i*73 + 17)
+	}
 	escapes := bytes.Repeat([]byte{0x7E, 0x7D}, a2mon.MaxPeek/2)
 	for i := 0; i < 8; i++ {
-		if err := echoOnce(c, random); err != nil {
+		if err := echoOnce(c, payload); err != nil {
 			return err
 		}
 	}
@@ -852,7 +854,7 @@ func profileWorkload(c *a2mon.Client) error {
 		}
 	}
 	for i := 0; i < 4; i++ {
-		if err := c.Poke(scratchBase, random[:247], false); err != nil {
+		if err := c.Poke(scratchBase, payload[:247], false); err != nil {
 			return err
 		}
 		if _, err := c.Peek(scratchBase, 249, false); err != nil {

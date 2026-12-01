@@ -466,10 +466,12 @@ ip_add_words:
 .endproc
 
 .ifndef HIGHSPEED
+.ifndef NET_STANDALONE
         .zeropage
 ip_sumlo: .res 1
 ip_sumhi: .res 1
 ip_limit: .res 1
+.endif
 .endif
         .segment "DATA"
 ip_length: .res 1

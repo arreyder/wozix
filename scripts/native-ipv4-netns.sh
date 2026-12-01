@@ -6,8 +6,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 port=${1:?expected SSC serial device}
 mode=${2:-serve}
-if [[ ! $mode =~ ^(serve|verify|serve-tcp|verify-tcp)$ ]]; then
-  echo "expected serve, verify, serve-tcp or verify-tcp" >&2
+if [[ ! $mode =~ ^(serve|verify|serve-tcp|verify-tcp|bench-tcp)$ ]]; then
+  echo "expected serve, verify, serve-tcp, verify-tcp or bench-tcp" >&2
   exit 2
 fi
 if [[ $EUID != 0 || ${SUDO_UID:-0} == 0 || $(readlink /proc/self/ns/net) == "$(readlink /proc/1/ns/net)" ]] ||
@@ -39,9 +39,14 @@ printf 'After TUN ready, run sudo nsenter -t %s -n -- ping -c 4 10.77.0.2\n' "$$
 action=ipv4-tun
 active=0
 if [[ $mode == *-tcp ]]; then
-  case ${A2_IP_VARIANT:-tcp} in
+  variant=${A2_IP_VARIANT:-tcp}
+  if [[ $mode == bench-tcp ]]; then
+    variant=ssc-streams
+  fi
+  case $variant in
     tcp) action=tcp-tun ;;
     ssc-net) action=ssc-net-tun ;;
+    ssc-streams) action=ssc-streams-tun ;;
     *) echo "invalid TCP firmware variant" >&2; exit 2 ;;
   esac
   printf 'After TUN ready, run sudo nsenter -t %s -n -- curl --noproxy "*" http://10.77.0.2/\n' "$$"
@@ -76,6 +81,8 @@ PY
 fi
 bridge=("${run_user[@]}" env "A2_IP_REPORT=$report" A2_IP_IFACE=a2iie "A2_IP_DURATION=${A2_IP_DURATION:-2m}"
   "A2_ACTIVE_PORT=$active" "A2_IP_MTU=$mtu" "A2_IP_TOP=${A2_IP_TOP:-true}" "A2_IP_ENGINE=${A2_IP_ENGINE:-false}"
+  "A2_IP_RATE=${A2_IP_RATE:-19200}"
+  "A2_IP_FTDI=${A2_IP_FTDI:-keep}"
   "A2_SERIAL_LOCK=${A2_SERIAL_LOCK:-$ROOT/build/run/physical-ttyUSB0.lock}" "A2_TRACE=${A2_TRACE:-$ROOT/build/run/apple2-spectator.jsonl}"
   scripts/physical-observability.sh "$action" "$port")
 if [[ $mode == serve* ]]; then
@@ -94,6 +101,15 @@ until grep -q '^TUN ready:' "$report/bridge.txt"; do
   sleep .25
 done
 ip -4 route show > "$report/routes.txt"
+
+if [[ $mode == bench-tcp ]]; then
+  "${run_user[@]}" python3 scripts/native-tcp-streams.py "$report" "$mtu"
+  ip -s link show a2iie > "$report/link.txt"
+  wait "$runner"
+  runner=
+  tcpdump -nn -r "$report/tun-ipv4.pcap" > "$report/capture.txt"
+  exit 0
+fi
 
 if [[ $mode == verify-tcp ]]; then
   wait "$listener"

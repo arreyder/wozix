@@ -40,11 +40,26 @@
         txa
         bne @restore
         lda http+33
+.ifdef STREAM_FIXTURE
+        cmp #$18
+        bne @restore
+        lda http+3
+        cmp #240
+        bne @restore
+        ldx #0
+@check: txa
+        cmp http+40,x
+        bne @restore
+        inx
+        cpx #200
+        bne @check
+.else
         cmp #$19
         bne @restore
         lda http+40
         cmp #'H'
         bne @restore
+.endif
         ldx #oklen-1
 @report:
         lda ok,x

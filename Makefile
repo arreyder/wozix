@@ -264,7 +264,7 @@ $(BIN)/firmware/a2mon-top-baud-s%.bin: firmware/a2mon/a2mon.s firmware/a2mon/a2t
 $(BIN)/firmware/a2mon-ipv4-s%.bin: firmware/a2mon/a2mon.s firmware/a2mon/a2top.inc firmware/a2mon/baud.inc firmware/a2mon/net.inc firmware/net/ipv4.inc firmware/a2mon/diskless.cfg
 	@mkdir -p $(@D)
 	$(CL65) -t none --cpu 6502 --asm-define DISKLESS --asm-define DASHBOARD --asm-define STREAMCRC --asm-define BAUD_SWITCH --asm-define NATIVE_IPV4 --asm-define SLOT=$* -C firmware/a2mon/diskless.cfg -Wl -D,__MONBASE__=0x9000 -o $@ -m $(@:.bin=.map) -Ln $(@:.bin=.lbl) $<
-TCP_SOURCES = firmware/a2mon/a2mon.s firmware/a2mon/a2top.inc firmware/a2mon/baud.inc firmware/a2mon/net.inc firmware/a2mon/http.inc firmware/a2mon/datagram.inc firmware/net/ipv4.inc firmware/net/tcp.inc firmware/a2mon/diskless.cfg
+TCP_SOURCES = firmware/a2mon/a2mon.s firmware/a2mon/a2top.inc firmware/a2mon/baud.inc firmware/a2mon/net.inc firmware/a2mon/http.inc firmware/a2mon/datagram.inc firmware/net/ipv4.inc firmware/net/tcp.inc firmware/net/tcp-replay.inc firmware/a2mon/diskless.cfg
 TCP_FLAGS = -t none --cpu 6502 --asm-define DISKLESS --asm-define DASHBOARD --asm-define STREAMCRC --asm-define BAUD_SWITCH --asm-define NATIVE_IPV4 --asm-define NATIVE_TCP --asm-define SLOT=$* -C firmware/a2mon/diskless.cfg
 TCP_LAYOUT = -Wl -D,__MONBASE__=0x8400,-D,__MONSIZE__=0x3000
 $(BIN)/firmware/a2mon-tcp-s%.bin: $(TCP_SOURCES) Makefile
@@ -278,6 +278,19 @@ $(BIN)/firmware/a2mon-ssc-net-s%.bin: $(TCP_SOURCES) firmware/a2mon/hs.inc firmw
 	@mkdir -p $(@D)
 	$(CL65) $(TCP_FLAGS) -Wl -D,__MONBASE__=0x8100,-D,__MONSIZE__=0x3E00 --asm-define FAST_INET_SUM --asm-define HIGHSPEED -o $@ -m $(@:.bin=.map) -Ln $(@:.bin=.lbl) $<
 firmware: $(SSC_NET_IMAGE)
+SSC_STREAM_IMAGE := $(BIN)/firmware/a2mon-ssc-streams-s$(SSC_SLOT).bin
+$(BIN)/firmware/a2mon-ssc-streams-s%.bin: $(TCP_SOURCES) firmware/a2mon/hs.inc firmware/net/stream-bench.inc Makefile
+	@mkdir -p $(@D)
+	$(CL65) $(TCP_FLAGS) -Wl -D,__MONBASE__=0x8100,-D,__MONSIZE__=0x3E00 --asm-define FAST_INET_SUM --asm-define HIGHSPEED --asm-define TCP_STREAM -o $@ -m $(@:.bin=.map) -Ln $(@:.bin=.lbl) $<
+.PHONY: stream-firmware packet-adapter-test
+stream-firmware: $(SSC_STREAM_IMAGE) ## Build and check the isolated native TCP stream benchmark monitor
+	python3 scripts/check-ssc-native-layout.py $(SSC_STREAM_IMAGE)
+emulator-test: $(BIN)/firmware/a2mon-ssc-streams-s3.bin
+$(BIN)/firmware/packet-adapter-test: firmware/net/packet-adapter-test.s firmware/net/packet-adapter.s firmware/net/ipv4.inc firmware/net/tcp.inc firmware/net/tcp-replay.inc firmware/net/stream-bench.inc
+	@mkdir -p $(@D)
+	$(CL65) --obj-path $(@D) -t sim6502 --cpu 6502 -o $@ -m $@.map $(word 1,$^) $(word 2,$^)
+packet-adapter-test: $(BIN)/firmware/packet-adapter-test ## Verify the standalone raw IP and TCP adapter in sim65
+	$(SIM65) $<
 .PHONY: ssc-net-layout
 ssc-net-layout: $(SSC_NET_IMAGE) ## Verify the combined physical RAM and zero-page ownership map
 	python3 scripts/check-ssc-native-layout.py $(SSC_NET_IMAGE)
@@ -370,7 +383,7 @@ $(DISKS)/dev.po: asm cc65 llvm $(TOOLS)/a2disk
 
 ##@ Test
 .PHONY: test test-go test-sim emulator emulator-test bench-report
-test: test-go test-sim ## Unit + simulator tests (no ROMs, no hardware)
+test: test-go test-sim packet-adapter-test ## Unit + simulator tests (no ROMs, no hardware)
 test-go: ## Go unit tests
 	$(GO) test ./...
 test-sim: sims host $(TOOLS)/a2test ## Run benchmarks in sim65/mos-sim, check vs host oracle

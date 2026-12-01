@@ -795,15 +795,19 @@ cmd_hs:
         beq @we
         cmp #6
         beq @vf
+.ifndef TCP_STREAM
         cmp #HS_DECOMP
         beq @dc
+.endif
 @bad:   lda #ST_BADLEN
         jmp reply
 @wb:    jmp hs_wbegin
 @wa:    jmp hs_wack
 @we:    jmp hs_wend
 @vf:    jmp hs_verify
+.ifndef TCP_STREAM
 @dc:    jmp hs_decomp
+.endif
 hs_read_j:
         jmp hs_read
 
@@ -1244,6 +1248,7 @@ zb_src   = hs_src
 zb_dst   = ptr
 zb_pntr  = endlo                ; endlo, endhi are adjacent
 
+.ifndef TCP_STREAM
 HS_DECOMP = 7
 hs_decomp:
         lda hs_active           ; staged by streamed WRITE: same engine rule
@@ -1372,6 +1377,7 @@ hs_dvalid:
         rts
 
         .include "../zcodec/zx02b.s"
+.endif
 
         .segment "RODATA"
 hs_115200: .byte "115200", " 9600 "
@@ -1433,9 +1439,11 @@ hs_wgood:   .res 2              ; good frames since WBEGIN
 hs_wbadt:   .res 2              ; bad frames since WBEGIN
 hs_novrh:   .res 2
 hs_hsum:    .res 1              ; data-frame header sum (LEN + offset + $5A)
+.ifndef TCP_STREAM
 hs_dargs:   .res 8              ; DECOMP src, slen, dst, dlen
 zb_dlim:    .res 1              ; bounded ZX02: first output page past the end
 zb_slim:    .res 1              ;   first input page past the end
 zb_base:    .res 2              ;   output start
 zb_t:       .res 2              ;   scratch
 zb_atlim:   .res 1              ;   output reached its limit page              ; benign overruns between frames (flag lost to a flag)
+.endif

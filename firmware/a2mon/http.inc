@@ -4,7 +4,7 @@
 .proc http_snapshot
         ldx #http_size-1
 @copy:  lda http_template,x
-        jsr http_put
+        jsr tcp_replay_store
         dex
         cpx #$FF
         bne @copy
@@ -18,7 +18,7 @@
         bne @fields
         ldx #http_baud-http_template+5
 @fast:  lda hs_115200-(http_baud-http_template),x
-        jsr http_put
+        jsr tcp_replay_store
         dex
         cpx #http_baud-http_template-1
         bne @fast
@@ -31,7 +31,7 @@
         ldx #http_baud-http_template+4
 .endif
 @baud:  lda http_slow-(http_baud-http_template),x
-        jsr http_put
+        jsr tcp_replay_store
         dex
         cpx #http_baud-http_template-1
         bne @baud
@@ -80,30 +80,12 @@
         cmp #$3A
         bcc :+
         adc #6
-:       jsr http_put
+:       jsr tcp_replay_store
         inx
         rts
 .endproc
 
-.proc http_put
-        ldy tcp_slot
-        bne @second
-        sta http_data,x
-        rts
-@second:
-        sta http_data_second,x
-        rts
-.endproc
-
-.proc http_payload_byte
-        lda tcp_slot
-        bne @second
-        lda http_data,x
-        rts
-@second:
-        lda http_data_second,x
-        rts
-.endproc
+        .include "../net/tcp-replay.inc"
 
 .segment "RODATA"
 .ifdef HIGHSPEED
@@ -126,5 +108,12 @@ http_entry: .byte "0000",13,10
 http_size = *-http_template
 .assert http_size <= 200, error, "HTTP response exceeds one TCP segment"
 .segment "DATA"
-http_data: .res http_size
-http_data_second: .res http_size
+.ifdef TCP_STREAM
+TCP_REPLAY_SIZE = TCP_MSS
+.else
+TCP_REPLAY_SIZE = http_size
+.endif
+tcp_replay_first: .res TCP_REPLAY_SIZE
+tcp_replay_second: .res TCP_REPLAY_SIZE
+http_data = tcp_replay_first
+http_data_second = tcp_replay_second

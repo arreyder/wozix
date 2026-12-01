@@ -21,6 +21,11 @@ func init() {
 	}
 	withEnv := func(extra ...string) []string { return append(append([]string(nil), image...), extra...) }
 	emuCases = append(emuCases,
+		emuCase{Name: "a2mon-native-streams", Frames: 6200, Profile: "live-nmos", Monitor: true, NMOS: true,
+			MonCommand: "stream-test", Keys: "POKE 49338,11:POKE 49339,30:CALL 33024\n{w:4800}PRINT 2+2\n",
+			Env:       []string{"A2_NMOS_MONITOR=build/bin/firmware/a2mon-ssc-streams-s3.bin", "A2_NMOS_ADDRESS=8100", "A2_NMOS_MAX=3700", "A2_POST_FRAMES=60"},
+			Screen:    []string{"PRINT 2+2\n4"},
+			MonExpect: []string{"PASS native TCP streams, windows and bounded replay"}},
 		// Negotiate 115200, exercise the engine (every byte value, back-to-
 		// back escapes, CALL, stream READ, a damaged frame), EXIT at 115200,
 		// BASIC at 9600; then a second entry with no host must time out.

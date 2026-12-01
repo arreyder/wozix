@@ -43,6 +43,7 @@ func main() {
 	port := fs.String("port", "", "serial device")
 	baud := fs.Int("baud", 9600, "initial baud rate")
 	fast := fs.Bool("19200", false, "negotiate 19200 with the optional monitor, return at 9600")
+	faster := fs.Bool("115200", false, "negotiate 115200 with the high-speed monitor, return at 9600")
 	hsEngine := fs.Bool("hs-engine", false, "use the optional high-speed frame engine at 19200")
 	listen := fs.String("listen", "", "accept one TCP connection (MAME bitbanger)")
 	dial := fs.String("dial", "", "connect to TCP host:port")
@@ -74,9 +75,16 @@ func main() {
 		os.Exit(2)
 	}
 	fs.Parse(os.Args[1:])
+	if *fast && *faster {
+		fatal(errors.New("choose one negotiated rate"))
+	}
+	fastRate := 19200
+	if *faster {
+		fastRate, *fast, *hsEngine = 115200, true, true
+	}
 	args := fs.Args()
 	if len(args) == 0 {
-		fatal(errors.New("command required: hello|status|peek|poke|call|echo|exit|selftest|top|bench|load|soak|vbl|faultcheck|baudtest|iptest|tun"))
+		fatal(errors.New("command required: hello|status|peek|poke|call|echo|exit|selftest|top|bench|load|soak|vbl|faultcheck|baudtest|iptest|tun|stream-test|stream-window"))
 	}
 
 	if *bulk < 0 || *bulk > 8192 || (*bulk > 0 && args[0] != "bench") || *pace < 0 || *count < 1 || *retries < 0 || *basicPace < 0 || (*boot != "" && (*port == "" || *entry < 0x200 || *entry > 0xbfe0)) {
@@ -92,7 +100,7 @@ func main() {
 		}
 	}
 	if *fast && (*port == "" || *baud != 9600 || *boot == "" || args[0] == "exit") {
-		fatal(errors.New("19200 negotiation needs a physical port and an installed monitor booted from 9600 Applesoft"))
+		fatal(errors.New("baud negotiation needs a physical port and an installed monitor booted from 9600 Applesoft"))
 	}
 	if *hsEngine && !*fast {
 		fatal(errors.New("-hs-engine requires -19200"))
@@ -163,12 +171,12 @@ func main() {
 			_, err := c.Dashboard(a2mon.TopOn)
 			check(err)
 		}
-		confirmed, err := negotiate(c, port, baudFault, *hsEngine)
+		confirmed, err := negotiate(c, port, baudFault, fastRate, *hsEngine)
 		check(err)
 		if !confirmed {
 			return
 		}
-		wireBaud = 19200
+		wireBaud = fastRate
 		*returnBasic = true
 		exit = func() error {
 			err := c.ExitAndRestore(func() error { return changeBaud(port, 9600) })
@@ -185,6 +193,14 @@ func main() {
 		check(err)
 	}
 	switch args[0] {
+	case "stream-window":
+		completed(nativeTCPWindowBench(c))
+	case "stream-test":
+		err := nativeTCPStreamTest(c)
+		if err == nil {
+			fmt.Println("PASS native TCP streams, windows and bounded replay")
+		}
+		completed(err)
 	case "tun":
 		*returnBasic = true
 		if !h.NativeIPv4 || len(args) != 2 || *duration < 0 || *activeTCP > 65535 || (*activeTCP != 0 && !h.NativeTCP) ||
@@ -192,7 +208,7 @@ func main() {
 			completed(errors.New("expected tun IFACE with the native IPv4 monitor"))
 			return
 		}
-		result, err := bridgeTUN(c, args[1], *capture, *topEnabled, *duration, h.NativeTCP, uint16(*activeTCP), *tunMTU)
+		result, err := bridgeTUN(c, args[1], *capture, *topEnabled, *duration, h.NativeTCP, uint16(*activeTCP), *tunMTU, wireBaud)
 		completed(errors.Join(err, writeResult(*out, result)))
 	case "iptest":
 		if !h.NativeIPv4 {
