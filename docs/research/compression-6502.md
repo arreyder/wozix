@@ -126,7 +126,41 @@ useful throughput.
 
 ## Physical compressed transfers
 
-(Filled in from the physical sessions; see below.)
+Physical, 2026-11-30, 1 ms latency, byte-time engine at every rate
+(`build/reports/hs-z2-1ms.log`). Each row is a 16 KiB item (the network
+capture is 3,301 B), streamed in 4 KiB blocks, with a final VERIFY of the
+whole range. Rates are useful (uncompressed) bytes per second, end to
+end, and every transfer was verified byte-exact.
+
+| Item | ZX02 on wire | 9600 raw | 9600 ZX02 | 19200 raw | 19200 ZX02 | 115200 raw | 115200 ZX02 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| maux kernel | 59.5% | 881 | 1,210 | 1,713 | 2,042 | 8,048 | 4,796 |
+| maux shell | 67.9% | 882 | 1,079 | 1,716 | 1,841 | 8,058 | 4,455 |
+| assembly source | 42.9% | 882 | 1,552 | 1,717 | 2,519 | 8,061 | 5,242 |
+| filesystem blocks | 57.7% | 882 | 1,246 | 1,716 | 2,105 | 8,049 | 4,948 |
+| hi-res memory | 4.0% | 883 | 5,540 | 1,716 | 6,800 | 8,046 | 8,431 |
+| network capture | 31.4% | 869 | 1,965 | 1,687 | 3,141 | 7,869 | 6,227 |
+| random | 100% (raw fallback) | 877 | 854 | 1,707 | 1,638 | 8,012 | 6,894 |
+
+Findings:
+- **At 9600 and 19200, compression wins on everything compressible:**
+  1.2–1.8 times for code and text, 6–4 times for sparse memory.
+- **At 115200, compression loses on everything except near-empty
+  memory.** The physical DECOMP takes about 1.6 s per 16 KiB, which is
+  ~100 cycles per output byte. That is sim65's 59 cycles plus the 32
+  cycles per byte of the output CRC that DECOMP returns, plus per-block
+  overhead. The wire time saved is smaller than that.
+- **Incompressible data falls back to raw** blocks automatically. The
+  cost is the wasted compression attempt on the host and a slightly
+  lower rate (3–14%), because the fallback block is staged and then
+  copied.
+- The strategy A model above was about 10–20% optimistic, mostly
+  because it left out the output CRC.
+
+**Recommendation:** compress per block only when the link is 19200 or
+slower, or when the block compresses below about 15% (sparse memory).
+At 115200, send raw. The host can choose per block, because it knows
+both the ratio and the link rate.
 
 ## Delta transfers (`benchmarks/zbench/delta-builds.sh`, `a2zbench delta`)
 
