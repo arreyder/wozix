@@ -55,7 +55,7 @@ func p(parts ...string) string { return filepath.Join(append([]string{root}, par
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: a2test sim|emu|difftest|compat|report|publish|tnfs-check|benchmark|bench-diff|netbench|netbench-check [flags]")
+		fmt.Fprintln(os.Stderr, "usage: a2test sim|emu|difftest|compat|report|publish|tnfs-check|benchmark|bench-diff|netbench|netbench-check|scale-audit [flags]")
 		os.Exit(2)
 	}
 	cmd := os.Args[1]
@@ -69,7 +69,8 @@ func main() {
 	repeat := fs.Int("repeat", 1, "netbench: captures per workload")
 	soak := fs.Bool("soak", false, "netbench: include extended transfers and lifecycle cases")
 	window := fs.Int("window", 1, "netbench: serial reply credit window (1 to 8)")
-	netDisk := fs.String("disk", p("build", "disks", "maux-pool.po"), "netbench: play image to copy for each capture")
+	netDisk := fs.String("disk", p("build", "disks", "maux-pool.po"), "netbench/scale-audit: play image to copy for each capture")
+	scaleFrames := fs.Int("frames", 0, "scale-audit: extended diagnostic frame budget")
 	benchJSON := fs.String("json", p("build", "reports", "benchmark.json"), "benchmark: JSON results")
 	base := fs.String("base", p("benchmarks", "baseline.json"), "bench-diff: baseline results")
 	newer := fs.String("new", p("build", "reports", "benchmark.json"), "bench-diff: new results")
@@ -82,7 +83,7 @@ func main() {
 	uaShell := fs.String("shell", "", "unix-accept: override shell binary (e.g. sh or msh)")
 	uaImage := fs.String("image", "", "unix-accept: override disk image path")
 	fs.Parse(os.Args[2:])
-	if slices.Contains([]string{"emu", "profile", "coverage", "benchmark", "netbench"}, cmd) {
+	if slices.Contains([]string{"emu", "profile", "coverage", "benchmark", "netbench", "scale-audit"}, cmd) {
 		lock, err := lockEmulatorReports()
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -110,6 +111,8 @@ func main() {
 		return
 	case "emu":
 		code = runEmu(*report, *jobs, *only)
+	case "scale-audit":
+		code = runScaleAudit(*report, *netDisk, *scaleFrames)
 	case "netbench":
 		code = runNetBench(*report, *jobs, *repeat, *only, *soak, *window, *netDisk)
 	case "netbench-check":
@@ -778,6 +781,7 @@ type emuCaseResult struct {
 	RegionCycles map[string]uint64    `json:"region_cycles,omitempty"`
 	Gateway      *netgw.Stats         `json:"gateway,omitempty"`
 	Scheduler    map[string]tickProbe `json:"scheduler,omitempty"`
+	ScaleAudit   *scaleEvidence       `json:"scale_audit,omitempty"`
 }
 
 type emuReport struct {
@@ -792,14 +796,19 @@ func runEmu(reportPath string, jobs int, only string) int {
 	cases := emuCases
 	if only != "" {
 		cases = nil
-		for _, c := range emuCases {
-			if slices.Contains(strings.Split(only, ","), c.Name) {
+		// Supplemental probes are available by explicit name without
+		// becoming a workload in the existing gate or case manifest.
+		available := append(slices.Clone(emuCases), netdTransportSmoke())
+		available = append(available, conditionCases()...)
+		names := strings.Split(only, ",")
+		for _, c := range available {
+			if slices.Contains(names, c.Name) {
 				cases = append(cases, c)
 			}
 		}
 		// An unknown name must not silently select nothing and pass.
-		for _, n := range strings.Split(only, ",") {
-			if !slices.ContainsFunc(emuCases, func(c emuCase) bool { return c.Name == n }) {
+		for _, n := range names {
+			if !slices.ContainsFunc(available, func(c emuCase) bool { return c.Name == n }) {
 				fmt.Fprintf(os.Stderr, "a2test emu: unknown case %q\n", n)
 				return 2
 			}
@@ -933,6 +942,10 @@ func runCaseAt(c emuCase, want map[string]uint16, outDir string) emuCaseResult {
 		defer tcp.stop()
 	}
 	r, err := emu.Run(ctx, opts)
+	if tcp != nil && tcp.scale != nil {
+		evidence := tcp.scale.snapshot()
+		res.ScaleAudit = &evidence
+	}
 	if err != nil {
 		res.Status, res.Detail = "fail", err.Error()
 		if errors.Is(err, emu.ErrNoROMs) {

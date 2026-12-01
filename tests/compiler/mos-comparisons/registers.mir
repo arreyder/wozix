@@ -1,0 +1,58 @@
+# RUN: llc -mtriple=mos -mcpu=mos65c02 -run-pass=mos-late-opt -verify-machineinstrs -o - %s | FileCheck %s
+
+---
+name: store_a
+body: |
+  bb.0:
+    liveins: $a, $rc21
+    ; CHECK-LABEL: name: store_a
+    ; CHECK: dead $y = LDImag8 $rc21
+    ; CHECK-NEXT: $rc21 = STImag8 $a
+    ; CHECK-NEXT: dead $x = LDImag8 $rc21, implicit-def $nz
+    dead $y = LDImag8 $rc21
+    $rc21 = STImag8 $a
+    CmpZero $rc21, implicit-def dead $c, implicit-def $z
+    RTS implicit $a, implicit $z
+...
+---
+name: store_y
+body: |
+  bb.0:
+    liveins: $y, $rc21
+    ; CHECK-LABEL: name: store_y
+    ; CHECK: dead $x = LDImag8 $rc21
+    ; CHECK-NEXT: $rc21 = STImag8 $y
+    ; CHECK-NEXT: dead $a = LDImag8 $rc21, implicit-def $nz
+    dead $x = LDImag8 $rc21
+    $rc21 = STImag8 $y
+    CmpZero $rc21, implicit-def dead $c, implicit-def $z
+    RTS implicit $y, implicit $z
+...
+---
+name: store_x_no_scratch
+body: |
+  bb.0:
+    liveins: $a, $x, $rc21
+    ; CHECK-LABEL: name: store_x_no_scratch
+    ; CHECK: $y = LDImag8 $rc21
+    ; CHECK-NEXT: $rc21 = STImag8 $x
+    ; CHECK-NEXT: dead $c = CMPImm $x, 0, implicit-def $nz
+    $y = LDImag8 $rc21
+    $rc21 = STImag8 $x
+    CmpZero $rc21, implicit-def dead $c, implicit-def $z
+    RTS implicit $a, implicit $x, implicit $y, implicit $z
+...
+---
+name: unrelated_store
+body: |
+  bb.0:
+    liveins: $x, $rc21
+    ; CHECK-LABEL: name: unrelated_store
+    ; CHECK: dead $y = LDImag8 $rc21, implicit-def $nz
+    ; CHECK-NEXT: $rc20 = STImag8 $x
+    ; CHECK-NEXT: RTS implicit $z
+    dead $y = LDImag8 $rc21
+    $rc20 = STImag8 $x
+    CmpZero $rc21, implicit-def dead $c, implicit-def $z
+    RTS implicit $z
+...

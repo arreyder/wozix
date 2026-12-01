@@ -136,6 +136,7 @@ local prof_stop_frame = tonumber(prof_stop:match("^frame:(%d+)$"))
 local dbg = manager.machine.debugger
 local timeline_spec = os.getenv("A2_TIMELINE") -- NAME:HEXADDR:HEXLEN[, ...]
 local timeline, timeline_active
+local timeline_all_banks = os.getenv("A2_TIMELINE_ALL_BANKS") == "1"
 
 local rwbank = 0
 -- fields: totalcycles|opcode|A|X|Y|SP|P|operand word|word at zp operand
@@ -245,24 +246,35 @@ end
 -- Sparse, non-invasive kernel state transitions alongside debugger profiles.
 -- Every range is a write tap. The address and bank disambiguate arrays and
 -- per-process marks. Buffer the file so the host does not flush on each tick.
+local timeline_registers = os.getenv("A2_TIMELINE_REGISTERS") == "1"
 local function timeline_event(name, addr, data)
-  timeline:write(string.format("%.9f\t%s\t%04x\t%02x\t%02x\t%04x\n",
+  timeline:write(string.format("%.9f\t%s\t%04x\t%02x\t%02x\t%04x",
     machine.time:as_double(), name, addr, data & 0xff, rwbank, cpu.state["PC"].value))
+  if timeline_registers then
+    timeline:write(string.format("\t%02x\t%02x\t%02x\t%02x",
+      cpu.state["A"].value, cpu.state["X"].value, cpu.state["Y"].value, cpu.state["P"].value))
+  end
+  timeline:write("\n")
 end
 if timeline_spec then
+  timeline_active = os.getenv("A2_TIMELINE_BOOT") == "1"
   timeline = assert(io.open(out .. "/timeline.tsv", "w"))
-  timeline:write("emulated_seconds\tevent\taddress\tvalue\tbank\tpc\n")
+  timeline:write("emulated_seconds\tevent\taddress\tvalue\tbank\tpc")
+  if timeline_registers then timeline:write("\ta\tx\ty\tp") end
+  timeline:write("\n")
   A2_TIMELINE_TAPS = {}
   for field in timeline_spec:gmatch("[^,]+") do
-    local name, lo, len = field:match("^([%w_]+):(%x+):(%x+)$")
-    if not name then error("A2_TIMELINE wants NAME:HEXADDR:HEXLEN: " .. field) end
-    local first, size = tonumber(lo, 16), tonumber(len, 16)
+    local name, lo, len, pc = field:match("^([%w_]+):(%x+):(%x+)@(%x+)$")
+    if not name then name, lo, len = field:match("^([%w_]+):(%x+):(%x+)$") end
+    if not name then error("A2_TIMELINE wants NAME:HEXADDR:HEXLEN[@HEXPC]: " .. field) end
+    local first, size, pc_filter = tonumber(lo, 16), tonumber(len, 16), pc and tonumber(pc, 16)
     if size < 1 or first + size > 0x10000 then error("invalid A2_TIMELINE range: " .. field) end
     A2_TIMELINE_TAPS[#A2_TIMELINE_TAPS + 1] = mem:install_write_tap(first, first + size - 1, name,
       function(offset, data, mask)
         -- A user process can write the same address in its aux bank.
         local bank_status = first < 0x200 and 0xc016 or 0xc014
-        if timeline_active and (first >= 0xc000 or (mem:read_u8(bank_status) & 0x80) == 0) then
+        if timeline_active and (not pc_filter or cpu.state["PC"].value == pc_filter)
+          and (timeline_all_banks or first >= 0xc000 or (mem:read_u8(bank_status) & 0x80) == 0) then
           timeline_event(name, offset, data)
         end
       end)

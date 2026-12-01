@@ -1,0 +1,50 @@
+From 7e528a1e9315e38a0fc2c5435ab5814d3910759d Mon Sep 17 00:00:00 2001
+From: wozix-maintainer <maintainer@wozix.invalid>
+Date: Tue, 1 Dec 2026 14:43:36 -0600
+Subject: [PATCH] [MOS] Stop folding zero compares across compared-value writes
+
+---
+ llvm/lib/Target/MOS/MOSLateOptimization.cpp    |  4 +++-
+ .../CodeGen/MOS/late-opt-cmpzero-store.mir     | 18 ++++++++++++++++++
+ 2 files changed, 21 insertions(+), 1 deletion(-)
+ create mode 100644 llvm/test/CodeGen/MOS/late-opt-cmpzero-store.mir
+
+diff --git a/llvm/lib/Target/MOS/MOSLateOptimization.cpp b/llvm/lib/Target/MOS/MOSLateOptimization.cpp
+index 3c665ce94..ea839dd84 100644
+--- a/llvm/lib/Target/MOS/MOSLateOptimization.cpp
++++ b/llvm/lib/Target/MOS/MOSLateOptimization.cpp
+@@ -113,7 +113,9 @@ bool MOSLateOptimization::lowerCmpZeros(MachineBasicBlock &MBB) const {
+         MI.eraseFromParent();
+         break;
+       }
+-      if (J.modifiesRegister(MOS::NZ, TRI))
++      // A flag-preserving write to Val still invalidates the value tested
++      // by earlier flag setters.
++      if (J.modifiesRegister(Val, TRI) || J.modifiesRegister(MOS::NZ, TRI))
+         break;
+       bool ClobbersNZ = true;
+       if (J.isBranch() || (J.mayStore() && !J.mayLoad()))
+diff --git a/llvm/test/CodeGen/MOS/late-opt-cmpzero-store.mir b/llvm/test/CodeGen/MOS/late-opt-cmpzero-store.mir
+new file mode 100644
+index 000000000..e3a0824b3
+--- /dev/null
++++ b/llvm/test/CodeGen/MOS/late-opt-cmpzero-store.mir
+@@ -0,0 +1,18 @@
++# RUN: llc -mtriple=mos -mcpu=mos65c02 -run-pass=mos-late-opt -verify-machineinstrs -o - %s | FileCheck %s
++
++# STImag8 preserves the flags and changes the value tested by CmpZero.
++---
++name: cmpzero_after_store
++body: |
++  bb.0.entry:
++    liveins: $x, $rc21
++    ; CHECK-LABEL: name: cmpzero_after_store
++    ; CHECK: dead $y = LDImag8 $rc21
++    ; CHECK-NEXT: $rc21 = STImag8 $x
++    ; CHECK-NEXT: dead $a = LDImag8 $rc21, implicit-def $nz
++    ; CHECK-NEXT: RTS implicit $z
++    dead $y = LDImag8 $rc21
++    $rc21 = STImag8 $x
++    CmpZero $rc21, implicit-def dead $c, implicit-def $z
++    RTS implicit $z
++...

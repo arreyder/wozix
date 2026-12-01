@@ -192,9 +192,9 @@ $(NETD_BUILD)/protocol.o: $(NETD_SRC)/protocol.c $(NETD_SRC)/protocol.h $(MAUX_C
 $(NETD_BUILD)/packet-cc65.o: $(NETD_SRC)/packet-cc65.s
 	@mkdir -p $(@D)
 	$(TC)/cc65/bin/ca65 -o $@ $<
-$(NETD_BUILD)/netd.bin: $(NETD_SRC)/service.c $(NETD_SRC)/device-pipe.c $(NETD_SRC)/device.h $(NETD_SRC)/protocol.h $(NETD_BUILD)/core-service.o $(NETD_BUILD)/protocol.o $(NETD_BUILD)/packet-cc65.o $(MAUX_SDK)/maux.lib
+$(NETD_BUILD)/netd.bin: $(NETD_SRC)/service.c $(NETD_SRC)/device-pipe.c $(NETD_SRC)/device.h $(NETD_SRC)/protocol.h $(NETD_SRC)/bench-mark.h $(NETD_BUILD)/core-service.o $(NETD_BUILD)/protocol.o $(NETD_BUILD)/packet-cc65.o $(MAUX_SDK)/maux.lib
 	$(MAUX_CL65) -Oirs --obj-path $(@D) -m $(@:.bin=.map) -Ln $(@:.bin=.lbl) -o $@ $(filter %.c %.o,$^)
-$(NETD_BUILD)/netpeer.bin: $(NETD_SRC)/peer.c $(NETD_SRC)/protocol.h $(NETD_BUILD)/core-peer.o $(NETD_BUILD)/protocol.o $(NETD_BUILD)/packet-cc65.o $(MAUX_SDK)/maux.lib
+$(NETD_BUILD)/netpeer.bin: $(NETD_SRC)/peer.c $(NETD_SRC)/protocol.h $(NETD_SRC)/bench-mark.h $(NETD_BUILD)/core-peer.o $(NETD_BUILD)/protocol.o $(NETD_BUILD)/packet-cc65.o $(MAUX_SDK)/maux.lib
 	$(MAUX_CL65) -Oirs --obj-path $(@D) -m $(@:.bin=.map) -o $@ $(filter %.c %.o,$^)
 $(NETD_BUILD)/netprobe.bin: $(NETD_SRC)/probe.c $(NETD_SRC)/protocol.h $(NETD_BUILD)/protocol.o $(MAUX_SDK)/maux.lib
 	$(MAUX_CL65) -Oirs --obj-path $(@D) -m $(@:.bin=.map) -Ln $(@:.bin=.lbl) -o $@ $(filter %.c %.o,$^)
@@ -210,6 +210,36 @@ $(DISKS)/maux-netd.po: $(DISKS)/maux-patched.po $(addprefix $(NETD_BUILD)/,$(add
 maux-netd-test: $(DISKS)/maux-netd.po $(TOOLS)/a2test ## maux SDK client, TCP service and packet peer in MAME
 	$(TOOLS)/a2test emu -only maux-netd,maux-netd-mixed -report $(REPORTS)/maux-netd.json
 emulator-test: $(DISKS)/maux-netd.po
+
+NETD_BENCH := $(BUILD)/netd-transport
+NETD_BENCH_DISKS := $(DISKS)/maux-netd-transport.po $(DISKS)/maux-netd-transport-poll.po
+NETD_PROFILE_MAUX ?= $(DISKS)/maux-patched.po
+
+$(NETD_BENCH)/netd-poll.bin: POLL_FLAG := -DNETD_BENCH_POLL
+$(NETD_BENCH)/netd.bin $(NETD_BENCH)/netd-poll.bin: $(NETD_SRC)/service.c $(NETD_SRC)/device-pipe.c $(NETD_SRC)/device.h $(NETD_SRC)/protocol.h $(NETD_SRC)/bench-mark.h $(NETD_BUILD)/core-service.o $(NETD_BUILD)/protocol.o $(NETD_BUILD)/packet-cc65.o $(MAUX_SDK)/maux.lib
+	@mkdir -p $@.obj
+	$(MAUX_CL65) -Oirs -g -DNETD_BENCH_TRACE $(POLL_FLAG) --obj-path $@.obj -Ln $(@:.bin=.lbl) -Wl --dbgfile,$(@:.bin=.dbg) -o $@ $(filter %.c %.o,$^)
+
+$(NETD_BENCH)/netpeer.bin: $(NETD_SRC)/peer.c $(NETD_SRC)/protocol.h $(NETD_SRC)/bench-mark.h $(NETD_BUILD)/core-peer.o $(NETD_BUILD)/protocol.o $(NETD_BUILD)/packet-cc65.o $(MAUX_SDK)/maux.lib
+	@mkdir -p $@.obj
+	$(MAUX_CL65) -Oirs -g -DNETD_BENCH_TRACE --obj-path $@.obj -Wl --dbgfile,$(@:.bin=.dbg) -o $@ $(filter %.c %.o,$^)
+
+$(NETD_BENCH)/netmeasure.bin: $(NETD_SRC)/measure.c $(NETD_SRC)/protocol.h $(NETD_SRC)/bench-mark.h $(NETD_BUILD)/protocol.o $(MAUX_SDK)/maux.lib
+	@mkdir -p $@.obj
+	$(MAUX_CL65) -Oirs -g -DNETD_BENCH_TRACE --obj-path $@.obj -Wl --dbgfile,$(@:.bin=.dbg) -o $@ $(filter %.c %.o,$^)
+
+$(DISKS)/maux-netd-transport.po: BENCH_NETD := netd
+$(DISKS)/maux-netd-transport-poll.po: BENCH_NETD := netd-poll
+$(NETD_BENCH_DISKS): $(NETD_PROFILE_MAUX) $(addprefix $(NETD_BENCH)/,netd.bin netd-poll.bin netpeer.bin netmeasure.bin) $(TOOLS)/a2disk
+	cp $< $@.tmp
+	$(TC)/bin/acx import -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n netd $(NETD_BENCH)/$(BENCH_NETD).bin >/dev/null
+	for a in netpeer netmeasure; do \
+	  $(TC)/bin/acx import -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n $$a $(NETD_BENCH)/$$a.bin >/dev/null || exit 1; done
+	$(TOOLS)/a2disk normalize $@.tmp
+	mv $@.tmp $@
+
+.PHONY: netd-transport-images
+netd-transport-images: $(NETD_BENCH_DISKS) $(TOOLS)/a2prof ## Build opt-in netd timing and SYS_POLL probe images
 
 $(BIN)/maux-llvm/%.bin: apps/maux/%.c $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
