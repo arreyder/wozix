@@ -518,6 +518,10 @@ var emuCases = []emuCase{
 		Env:    []string{"A2_NMOS_MONITOR=build/bin/firmware/a2mon-top-baud-s3.bin", "A2_NMOS_ADDRESS=9000", "A2_POST_FRAMES=60"},
 		Keys:   "POKE 49338,11:POKE 49339,30:CALL 36864\n{w:900}PRINT 2+2\n{w:120}CALL 36864\n{w:2150}PRINT 6*7\n",
 		Screen: []string{"PRINT 2+2\n4", "PRINT 6*7\n42"}, MonExpect: []string{"9600 UART entry readback", "EXIT acknowledged"}},
+	{Name: "a2mon-ipv4", Frames: 5200, Profile: "live-nmos", Monitor: true, NMOS: true,
+		Env:    []string{"A2_NMOS_MONITOR=build/bin/firmware/a2mon-ipv4-s3.bin", "A2_NMOS_ADDRESS=9000", "A2_POST_FRAMES=60"},
+		Keys:   "POKE 49338,11:POKE 49339,30:CALL 36864\n{w:1800}PRINT 2+2\n{w:120}CALL 36864\n{w:2150}PRINT 6*7\n",
+		Screen: []string{"PRINT 2+2\n4", "PRINT 6*7\n42"}, MonExpect: []string{"native IPv4 exact echo, rejection and guards", "EXIT acknowledged"}},
 	{Name: "a2mon", Frames: 3600, Profile: "live", RomPath: "roms/mame;build/romtest", Monitor: true},
 	// Resident A2MON under BASIC.SYSTEM: IRQ-driven, live access while an
 	// Applesoft program runs (counter moves; host flag ends the loop).

@@ -130,6 +130,9 @@ ZPLEN   = $1A
         .zeropage
 crc:    .res 2
 ptr:    .res 2
+.ifdef NATIVE_IPV4
+ip_ptr = ptr
+.endif
 cnt:    .res 1
 tmp:    .res 1
 lastseq: .res 1
@@ -753,6 +756,10 @@ handle: inc nrx
         cmp #4
         beq :+
         cmp #6
+.ifdef NATIVE_IPV4
+        beq :+
+        cmp #$0F
+.endif
         bne :++
 :       sta top_cmd
 :
@@ -993,6 +1000,16 @@ dispatch:
         jmp rate_refuse
 :
 .endif
+.ifdef NATIVE_IPV4
+        lda rxbuf+1
+        cmp #$0F
+        bne :+
+        jmp cmd_ipv4
+:       cmp #$10
+        bne :+
+        jmp cmd_netstats
+:
+.endif
         lda rxbuf+1
         cmp #1
         beq cmd_hello
@@ -1105,7 +1122,11 @@ cmd_hello:
 .ifdef DASHBOARD
 .ifdef STREAMCRC
 .ifdef BAUD_SWITCH
+.ifdef NATIVE_IPV4
+        lda #62
+.else
         lda #30
+.endif
 .else
         lda #14
 .endif
@@ -1619,6 +1640,9 @@ txbuf:  .res MAXLEN + 6
         .include "a2top.inc"
 .ifdef BAUD_SWITCH
         .include "baud.inc"
+.endif
+.ifdef NATIVE_IPV4
+        .include "net.inc"
 .endif
         .segment "SCREEN"
 .endif

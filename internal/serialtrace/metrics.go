@@ -20,6 +20,7 @@ type Metrics struct {
 	results    map[[2]string]uint64
 	durations  map[string]*histogram
 	target     map[string]uint64
+	network    map[string]uint64
 	invalid    map[string]uint64
 	retries    uint64
 	dropped    uint64
@@ -39,7 +40,7 @@ var buckets = [...]float64{0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 10}
 
 func NewMetrics() *Metrics {
 	return &Metrics{frames: map[string]uint64{}, wire: map[string]uint64{}, payload: map[string]uint64{}, requests: map[string]uint64{},
-		results: map[[2]string]uint64{}, durations: map[string]*histogram{}, target: map[string]uint64{}, invalid: map[string]uint64{}}
+		results: map[[2]string]uint64{}, durations: map[string]*histogram{}, target: map[string]uint64{}, invalid: map[string]uint64{}, network: map[string]uint64{}}
 }
 
 func (m *Metrics) Observe(e Event) {
@@ -95,6 +96,8 @@ func (m *Metrics) Observe(e Event) {
 		for name, n := range e.Counters {
 			m.target[name] = n
 		}
+	case "network":
+		m.network[e.Result]++
 	case "recovery":
 		if e.Result == "ok" {
 			m.recoveries++
@@ -165,6 +168,10 @@ func (m *Metrics) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	body = append(body, "# TYPE apple2_monitor_snapshot gauge\n"...)
 	for _, key := range sortedKeys(m.target) {
 		body = fmt.Appendf(body, "apple2_monitor_snapshot{counter=%q} %d\n", key, m.target[key])
+	}
+	body = append(body, "# TYPE apple2_native_ipv4_packets_total counter\n"...)
+	for _, key := range sortedKeys(m.network) {
+		body = fmt.Appendf(body, "apple2_native_ipv4_packets_total{result=%q} %d\n", key, m.network[key])
 	}
 	body = append(body, "# TYPE apple2_serial_operation_seconds histogram\n"...)
 	for _, key := range sortedKeys(m.durations) {

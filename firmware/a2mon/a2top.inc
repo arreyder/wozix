@@ -223,7 +223,11 @@ top_tick:
         rts
 @command:
         lda top_state,y
+.ifdef NATIVE_IPV4
+        cmp #17
+.else
         cmp #14
+.endif
         bcc :+
         lda #0
 :       asl a
@@ -276,7 +280,11 @@ top_calling:
         sta $0580+21,x          ; row 3
         inx
         bne @text
-@addr:  lda #<$04D0             ; row 17
+@addr:
+.ifdef NATIVE_IPV4
+        rts                     ; network layout uses row 17 for counters
+.else
+        lda #<$04D0             ; row 17
         sta top_ptr
         lda #>$04D0
         sta top_ptr+1
@@ -285,6 +293,7 @@ top_calling:
         jsr top_hex
         lda top_call
         jmp top_hex
+.endif
 @done:  rts
 
 top_polling:
@@ -390,6 +399,18 @@ top_vstate:   .res 1
 top_index:    .res 1
 top_digits:   .res 1
 top_y:        .res 1
+.ifdef NATIVE_IPV4
+net_rx:       .res 2
+net_tx:       .res 2
+net_icmp:     .res 2
+net_drop:     .res 2
+net_crc:      .res 2
+net_rx_bytes: .res 4
+net_tx_bytes: .res 4
+net_last:     .res 1
+net_udp:      .res 2
+net_end:
+.endif
 top_state_end:
 top_store:    .res 1
 top_text:     .res 1
@@ -414,9 +435,15 @@ top_rows:
         .word $0400 + (row & 7)*$80 + (row / 8)*$28
         .endrepeat
 top_labels:
+.ifdef NATIVE_IPV4
+        .word label0,label1,net_label2,label3,label4,label5,empty,label7
+        .word label8,net_label9,net_label10,label11,label12,label13,label14,label15
+        .word label16,net_label17,net_label18,net_label19,net_label20,net_label21,net_label22,label23
+.else
         .word label0,label1,empty,label3,label4,label5,empty,label7
         .word label8,label9,label10,label11,label12,label13,label14,label15
         .word label16,label17,label18,label19,label20,label21,label22,label23
+.endif
 top_labels_end:
 empty:   .byte 0
 label0:  .asciiz "A2TOP   APPLE IIE   NMOS 6502"
@@ -445,9 +472,24 @@ label20: .asciiz "UPLOAD BYTES TOTAL"
 label21: .asciiz "HOST UP BYTES/S"
 label22: .asciiz "HOST DOWN BYTES/S"
 label23: .asciiz "IMAGE BYTES          "
+.ifdef NATIVE_IPV4
+net_label2:  .asciiz "                     IP 10.77.0.2"
+net_label9:  .asciiz "IP RX / TX PACKETS"
+net_label10: .asciiz "IP DROP / BAD SUM"
+net_label17: .asciiz "ICMP ECHO REQ/REPLY"
+net_label18: .asciiz "IP RX BYTES"
+net_label19: .asciiz "IP TX BYTES"
+net_label20: .asciiz "IP LAST RESULT"
+net_label21: .asciiz "UDP ECHOES PORT 7"
+net_label22: .asciiz "MTU 240   IP QUEUE 0   ONE CREDIT"
+.endif
 top_fields:
-.macro topfield row, counter, bytes
+.macro topfield row, counter, bytes, offset
+        .ifblank offset
         .word $0400 + (row & 7)*$80 + (row / 8)*$28
+        .else
+        .word $0400 + (row & 7)*$80 + (row / 8)*$28 + offset
+        .endif
         .byte counter + bytes - 1 - top_state, bytes
 .endmacro
         .word $0600
@@ -462,8 +504,10 @@ top_fields:
 .endmacro
         topwide 7, top_rx
         topwide 8, top_tx
+.ifndef NATIVE_IPV4
         topwide 9, top_reads
         topwide 10, top_writes
+.endif
 .else
         topfield 7, top_rx, 4
         topfield 8, top_tx, 4
@@ -476,16 +520,35 @@ top_fields:
         topfield 14, top_retry, 2
         topfield 15, top_vbl, 2
         topfield 16, top_updates, 2
+.ifdef NATIVE_IPV4
+        topfield 9, net_rx, 2
+        topfield 9, net_tx, 2, 6
+        topfield 10, net_drop, 2
+        topfield 10, net_crc, 2, 6
+        topfield 17, net_icmp, 2
+        topfield 17, net_icmp, 2, 6
+        topwide 18, net_rx_bytes
+        topwide 19, net_tx_bytes
+        topfield 20, net_last, 1
+        topfield 21, net_udp, 2
+.else
         topfield 17, top_call, 2
         topfield 18, top_dest, 2
         topfield 19, top_done, 2
         topfield 20, top_total, 2
         topfield 21, top_up, 2
         topfield 22, top_down, 2
+.endif
 top_fields_end:
 top_ops:
         .word op_other,op_hello,op_read,op_write,op_call,op_status,op_echo
         .word op_other,op_other,op_other,op_other,op_other,op_exit,op_top
+.ifdef NATIVE_IPV4
+        .word op_baud,op_ipv4,op_netstats
+op_baud:     .byte "BAUD SYNC    "
+op_ipv4:     .byte "NATIVE IPV4  "
+op_netstats: .byte "IP COUNTERS  "
+.endif
 op_other:  .byte "WAITING      "
 op_hello:  .byte "HELLO        "
 op_read:   .byte "READ MEMORY  "

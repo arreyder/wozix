@@ -352,6 +352,7 @@ var operationNames = map[byte]string{
 	CmdCall: "Execute native code", CmdStatus: "Read monitor counters", CmdEcho: "Binary echo",
 	CmdAux: "Access auxiliary memory", CmdMLI: "ProDOS call", CmdBoot: "Boot slot",
 	CmdFault: "Read fault", CmdResume: "Resume", CmdExit: "Return to Applesoft", CmdTop: "Dashboard", CmdBaud: "Baud negotiation",
+	CmdIPv4: "Exchange IPv4 packet", CmdNetStats: "Read IPv4 counters",
 }
 
 func describeRequest(cmd byte, p []byte) serialtrace.Event {
@@ -372,7 +373,7 @@ func describeRequest(cmd byte, p []byte) serialtrace.Event {
 				e.N = len(p) - 3
 			}
 		}
-	case CmdEcho:
+	case CmdEcho, CmdIPv4:
 		e.N = len(p)
 	}
 	return e
@@ -387,6 +388,7 @@ type Hello struct {
 	End        uint16 `json:"end"`
 	MaxLen     int    `json:"max_payload"`
 	BaudSwitch bool   `json:"baud_switch,omitempty"`
+	NativeIPv4 bool   `json:"native_ipv4,omitempty"`
 	StreamCRC  bool   `json:"stream_crc,omitempty"`
 	Dashboard  bool   `json:"dashboard,omitempty"`
 	Diskless   bool   `json:"diskless,omitempty"`
@@ -416,7 +418,8 @@ func (c *Client) Hello() (*Hello, error) {
 	}
 	return &Hello{Proto: int(p[0]), MachineID: [2]int{int(p[1]), int(p[2])}, Slot: int(p[3]),
 		Load: uint16(p[4]) | uint16(p[5])<<8, End: uint16(p[6]) | uint16(p[7])<<8, MaxLen: int(p[8]),
-		Resident: len(p) > 9 && p[9]&1 != 0, Diskless: len(p) > 9 && p[9]&2 != 0, Dashboard: len(p) > 9 && p[9]&4 != 0, StreamCRC: len(p) > 9 && p[9]&8 != 0, BaudSwitch: len(p) > 9 && p[9]&16 != 0}, nil
+		NativeIPv4: len(p) > 9 && p[9]&32 != 0,
+		Resident:   len(p) > 9 && p[9]&1 != 0, Diskless: len(p) > 9 && p[9]&2 != 0, Dashboard: len(p) > 9 && p[9]&4 != 0, StreamCRC: len(p) > 9 && p[9]&8 != 0, BaudSwitch: len(p) > 9 && p[9]&16 != 0}, nil
 }
 
 // Peek reads n bytes (chunked).

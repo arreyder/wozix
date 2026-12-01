@@ -89,6 +89,20 @@ Three builds:
   passively for Applesoft. EXIT ACK is sent at the active rate
   and followed by a guard before restoring the saved registers.
 
+* **Native IPv4** advertises HELLO flag bit 5 in the optional
+  `$9000` image. Command `$0F` carries one raw IPv4 datagram.
+  The reply is status, disposition and, for disposition 0, the
+  raw response of the same length. Nonzero dispositions 1–8 are
+  length, header, destination, IPv4 checksum, protocol, transport
+  type/port, transport checksum and fragmentation. Invalid packets
+  inside a valid A2MON frame are counted and acknowledged as drops.
+  Command `$10` takes an empty request. Its reply data has five
+  little-endian 16-bit counters (RX, TX, ICMP pairs, drops, bad
+  checksums), two 32-bit byte counts (RX, TX), one last disposition,
+  one 16-bit UDP echo counter and the four address bytes in wire
+  order. The existing replay cache prevents duplicate execution.
+  [Limits, bridge and physical tests](../hardware/native-ipv4.md)
+
 Measured lesson: the first resident build swapped zero page on every byte
 (~1100 cycles) and overran the 6551 at 9600 baud (~1040 cycles per byte);
 an RX capture ring showed 6 of 10 bytes surviving. Keep the per-byte path

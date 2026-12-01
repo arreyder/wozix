@@ -12,6 +12,7 @@
 //	echo HEX | exit | selftest [-o FILE]   echo, diskless return and smoke test
 //	top on|off|stats|screen | bench ADDR | load ADDR FILE | soak [ADDR]
 //	vbl | faultcheck [timeout]          idle VBL sample and framing recovery
+//	iptest | tun IFACE                  native IPv4 qualification and TUN relay
 package main
 
 import (
@@ -50,6 +51,8 @@ func main() {
 	x := fs.Int("x", 0, "X register (call)")
 	y := fs.Int("y", 0, "Y register (call)")
 	out := fs.String("o", "", "JSON report (selftest)")
+	capture := fs.String("pcap", "", "native IPv4: write packets to a new raw-IP pcap file")
+	duration := fs.Duration("duration", 0, "TUN bridge duration (zero waits for a signal)")
 	pace := fs.Duration("pace", 0, "optional delay between raw request bytes")
 	count := fs.Int("count", 1, "exchange repetitions")
 	bulk := fs.Int("bulk", 0, "bench: substitute a bulk write/read of this many bytes")
@@ -70,7 +73,7 @@ func main() {
 	fs.Parse(os.Args[1:])
 	args := fs.Args()
 	if len(args) == 0 {
-		fatal(errors.New("command required: hello|status|peek|poke|call|echo|exit|selftest|top|bench|load|soak|vbl|faultcheck|baudtest"))
+		fatal(errors.New("command required: hello|status|peek|poke|call|echo|exit|selftest|top|bench|load|soak|vbl|faultcheck|baudtest|iptest|tun"))
 	}
 
 	if *bulk < 0 || *bulk > 8192 || (*bulk > 0 && args[0] != "bench") || *pace < 0 || *count < 1 || *retries < 0 || *basicPace < 0 || (*boot != "" && (*port == "" || *entry < 0x200 || *entry > 0xbfe0)) {
@@ -176,6 +179,24 @@ func main() {
 		check(err)
 	}
 	switch args[0] {
+	case "tun":
+		*returnBasic = true
+		if !h.NativeIPv4 || len(args) != 2 || *duration < 0 {
+			completed(errors.New("expected tun IFACE with the native IPv4 monitor"))
+			return
+		}
+		result, err := bridgeTUN(c, args[1], *capture, *topEnabled, *duration)
+		completed(errors.Join(err, writeResult(*out, result)))
+	case "iptest":
+		if !h.NativeIPv4 {
+			completed(errors.New("iptest requires the native IPv4 image"))
+			return
+		}
+		result, err := runIPTest(c, wire, *topEnabled, wireBaud, *count, *capture)
+		if err == nil {
+			err = writeResult(*out, result)
+		}
+		completed(err)
 	case "baudtest":
 		if baudFault == "disconnect" {
 			check(faultCheck(c, wire, true))

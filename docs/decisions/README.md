@@ -224,3 +224,16 @@ Use the optional `$7000` NMOS image for A2TOP and retain the verified
 page while the dashboard is enabled. Advance rendering by one field
 while the UART waits for input. The host supplies measured throughput.
 [Runbook and measurements](../hardware/physical-observability.md)
+
+## ADR-0023 Carry native IPv4 in bounded A2MON transactions (2026-11-30)
+
+Add one capability bit and two commands to the optional NMOS image
+at `$9000`. The packet core edits one datagram in place and has
+no link-specific I/O. A2MON keeps a single request outstanding,
+reuses its existing framing and restores ROM Applesoft on exit.
+Use a 240-byte MTU and a private Linux peer interface. The bridge
+copies packets and schedules management reads between packets.
+Keep console and MCP exclusive while the serial bridge owns the
+port. Retain the `$6000` and `$7000` firmware images and the
+existing maux socket gateway.
+[Native IPv4 runbook](../hardware/native-ipv4.md)

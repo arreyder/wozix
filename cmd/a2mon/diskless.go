@@ -162,6 +162,12 @@ func disklessSelftest(c *a2mon.Client, h *a2mon.Hello, exit func() error, wire i
 			}
 			return verifyBytes(c, 0x0400, page)
 		})
+		if h.NativeIPv4 {
+			run("native IPv4 exact echo, rejection and guards", func() error {
+				_, err := runIPTest(c, wire, true, 9600, 1, "")
+				return err
+			})
+		}
 		run("A2TOP invalid frame recovery", func() error { return faultCheck(c, wire, false) })
 	}
 	run("EXIT acknowledged", exit)

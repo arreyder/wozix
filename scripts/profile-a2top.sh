@@ -13,6 +13,12 @@ if [[ ${1:-} == baud ]]; then
   address=9000
   fields=22
 fi
+if [[ ${1:-} == ipv4 ]]; then
+  out=build/prof/a2top-ipv4
+  image=build/bin/firmware/a2mon-ipv4-s3
+  address=9000
+  fields=24
+fi
 mkdir -p "$out/roms/apple2e"
 # Fallback character ROM. Screen evidence comes from text memory.
 truncate -s 4096 "$out/roms/apple2e/342-0133-a.chr"

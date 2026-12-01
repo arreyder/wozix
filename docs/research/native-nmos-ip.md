@@ -2,9 +2,10 @@
 
 The original IIe runs the packet handler in main RAM. Linux supplies
 a point-to-point interface and carries complete IP packets over the
-exclusive SSC connection. The experiment starts with ICMP Echo.
+exclusive SSC connection. The core handles ICMP Echo and UDP port 7.
 The existing maux gateway remains the reference for host-offloaded
-TCP and TLS. This document specifies the experiment and its tests.
+TCP and TLS. The [stock IIe runbook](../hardware/native-ipv4.md)
+records the implementation, results and test commands.
 
 ## Candidates and references
 
@@ -14,47 +15,67 @@ TCP and TLS. This document specifies the experiment and its tests.
 | uIP 1.0 | Small C stack with an event loop and shared packet buffer | Reference for bounded state and later interoperability. Build with the NMOS compiler targets and measure state, zero page and per-packet cycles before choosing it. [Author's source](https://github.com/adamdunkels/uip), [design paper](https://www.usenix.org/legacy/event/mobisys03/tech/full_papers/dunkels/dunkels.pdf) |
 | GeckOS | André Fachat's TCP over SLIP supplies a working architecture reference on 6502 systems | Study the serial delivery and small daemon. Its OS and device assumptions need adaptation for diskless ROM Applesoft entry. [SLIP documentation](https://github.com/fachat/GeckOS-V2/blob/master/doc/slip.7.adoc), [source](https://github.com/fachat/GeckOS-V2) |
 
-## First vertical slice
+## Datagram and link boundary
 
-1. Load a standalone, NMOS assembly packet handler into free main RAM
-   through A2MON. Host-side framing sends one complete IPv4 packet as
-   a request and reads back one packet or a rejection. Keep the initial
-   MTU at 240 bytes. The A2MON status byte and payload fit one reply.
-2. Validate the IPv4 version, header bounds, total length, destination,
-   checksum, protocol and fragmentation fields on the 6502. Accept
-   IHL 5 and unfragmented ICMP Echo Requests addressed to the Apple.
-   Validate the ICMP checksum, build a reply with swapped addresses
-   and recomputed checksums, and preserve identifier, sequence and
-   payload. Test odd lengths and every payload byte value.
-   [IPv4 specification](https://www.rfc-editor.org/rfc/rfc791.html),
-   [ICMP specification](https://www.rfc-editor.org/rfc/rfc792.html)
-3. Attach Linux TUN in a private local network namespace. Route a
-   single test /32 to the Apple address using the 240-byte interface
-   MTU. Disable forwarding and keep the host and Apple addresses
-   within the local test scope. Pass packets verbatim and capture
-   both directions locally. Test positive and negative checksum
-   cases directly on the application protocol first. Then verify
-   Linux `ping` from the namespace.
-4. Compare with MAME using the same handlers and packet fixtures.
-   Check the serial wire bytes, exact echo replies, assembler
-   instruction counts, clocks, A2TOP-on/off behavior, throughput
-   and recovery after a truncated request. Capture a native CALL
-   returning the expected registers as an independent indication
-   that the 6502 handled the packet.
+The core takes a mutable packet pointer and an 8-bit byte count and
+returns a disposition. The same byte count describes an in-place
+reply. A2MON handles framing, replay, UART and the dashboard. An
+A2Pico serial adapter can use the same frames. An A2Pico FIFO or
+FPGA DMA can present buffer and length descriptors. Uthernet II
+needs an Ethernet and ARP adapter for native IP. Its socket offload
+mode can remain a separate maux provider. A FujiNet backend may
+supply offloaded sockets or a packet interface if firmware supports
+it. Hardware registers live outside the IP core.
+
+The 240-byte MTU leaves room for status and disposition in one
+A2MON reply. Fragments and IP options return a disposition. Larger
+datagrams will need larger buffers or bounded link segmentation
+with total length, offsets, ownership and expiry. A serial reset
+must invalidate any partial buffer. IPv4 fragmentation has its own
+rules and is outside the present link framing.
 
 ## Serial ownership and channels
 
-Keep one POSIX serial owner. Reuse the A2MON CRC, escaping, replay
-and bounded request/response framing for the first tests. Reserve a
-packet command range after reviewing assigned management IDs. The
-management client can use its existing command path between IP
-transactions. The host already records telemetry outside the wire.
+One serial owner shares one link credit between A2MON management and
+IPv4. Existing management IDs are preserved. The bridge polls
+counters in-band after at most four IP exchanges. Trace observers
+and Prometheus follow the host recording independently of the wire.
+Native CALL and physical MCP retain exclusive serial sessions.
 
-For later multiplexing, negotiate a capability and define separate
-logical queues for MCP, IP, console and telemetry. Use one link
-credit initially and bound each queue. Give management one turn
-between IP packets under load. Carry console output and telemetry
-only in replies to host polls. Measure latency before adding
-independent outstanding transactions or fragmentation. Preserve
-the watchdog and explicit EXIT to ROM Applesoft. Move to larger
-packets and TCP after the small ICMP path passes on physical hardware.
+For later multiplexing, negotiate a capability and give MCP, IP,
+console and telemetry separate bounded queues. Start with one
+link credit and reserve management turns. Carry console output
+and telemetry in responses to host polls. Measure latency before
+adding independently outstanding transactions. Preserve the
+watchdog and explicit EXIT to ROM Applesoft.
+
+## Minimal TCP and maux follow-up
+
+IP65 has a ca65 stack, separate Ethernet buffers, Apple II drivers
+and an HTTP server. Its normal input path expects Ethernet. Test
+injecting an IP datagram before adapting its TCP state machine and
+preserve applicable MPL terms if importing a pinned version.
+uIP's BSD-style headers and shared-buffer event model provide a
+comparison candidate. GeckOS shows SLIP and delivery scheduling
+around its own OS interfaces. The current handler uses the RFCs
+and A2MON. It imports no candidate stack source.
+[IP65 source and license](https://github.com/cc65/ip65),
+[uIP API and license](https://github.com/adamdunkels/uip/blob/master/uip/uip.h),
+[GeckOS SLIP](https://github.com/fachat/GeckOS-V2/blob/master/doc/slip.7.adoc)
+
+Start TCP with one listening socket, one outstanding segment and
+a timer for retransmission and TIME-WAIT. The 240-byte MTU
+allows at most 200 TCP data bytes before TCP options. An initial
+allocation model reserves 64 bytes of state and one 200-byte
+transmit and receive buffer per active connection. This is 464
+bytes per connection or 1,856 bytes for four. These are proposed
+allowances. TCP state transitions, copies and timers need their
+own profile. Exercise retransmission, lost ACKs, flow control and
+close before adding an HTTP server on the isolated link.
+[TCP specification](https://www.rfc-editor.org/rfc/rfc9293.html)
+
+Keep the [maux gateway backend](../architecture/networking.md)
+and add a kernel packet adapter for native ingress and egress.
+The eventual socket interface should share descriptor and readiness
+semantics across providers. The foreground experiment has no
+kernel scheduler or descriptor table.

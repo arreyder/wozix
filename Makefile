@@ -239,7 +239,7 @@ $(DISKS)/maux-ports.po: $(DISKS)/maux-sdk.po $(PORT_BINS) benchmarks/fixtures/ra
 ##@ Firmware
 .PHONY: firmware
 SSC_SLOT ?= 3
-firmware: $(BIN)/firmware/a2mon-top-buffered-s$(SSC_SLOT).bin $(BIN)/firmware/romcopy-stock-s$(SSC_SLOT).bin $(BIN)/firmware/a2mon-top-baud-s$(SSC_SLOT).bin $(BIN)/firmware/a2mon-top-stream-s$(SSC_SLOT).bin $(BIN)/firmware/a2mon-top-s$(SSC_SLOT).bin $(BIN)/firmware/a2mon-nmos-s$(SSC_SLOT).bin $(BIN)/firmware/romdump.sys $(BIN)/firmware/romdump-0800.bin $(BIN)/firmware/a2mon.sys $(BIN)/firmware/a2monr.bin ## Build ROM dumpers and diskless, ProDOS and resident A2MON
+firmware: $(BIN)/firmware/a2mon-ipv4-s$(SSC_SLOT).bin $(BIN)/firmware/a2mon-top-buffered-s$(SSC_SLOT).bin $(BIN)/firmware/romcopy-stock-s$(SSC_SLOT).bin $(BIN)/firmware/a2mon-top-baud-s$(SSC_SLOT).bin $(BIN)/firmware/a2mon-top-stream-s$(SSC_SLOT).bin $(BIN)/firmware/a2mon-top-s$(SSC_SLOT).bin $(BIN)/firmware/a2mon-nmos-s$(SSC_SLOT).bin $(BIN)/firmware/romdump.sys $(BIN)/firmware/romdump-0800.bin $(BIN)/firmware/a2mon.sys $(BIN)/firmware/a2monr.bin ## Build ROM dumpers and diskless, ProDOS and resident A2MON
 $(BIN)/firmware/romdump.sys: firmware/romdump/romdump.s apps/common/sys.cfg
 	@mkdir -p $(@D)
 	$(CL65) -t none --cpu 65SC02 -C apps/common/sys.cfg -o $@ -m $(@:.sys=.map) $<
@@ -261,6 +261,9 @@ $(BIN)/firmware/a2mon-top-stream-s%.bin: firmware/a2mon/a2mon.s firmware/a2mon/a
 $(BIN)/firmware/a2mon-top-baud-s%.bin: firmware/a2mon/a2mon.s firmware/a2mon/a2top.inc firmware/a2mon/baud.inc firmware/a2mon/diskless.cfg
 	@mkdir -p $(@D)
 	$(CL65) -t none --cpu 6502 --asm-define DISKLESS --asm-define DASHBOARD --asm-define STREAMCRC --asm-define BAUD_SWITCH --asm-define SLOT=$* -C firmware/a2mon/diskless.cfg -Wl -D,__MONBASE__=0x9000 -o $@ -m $(@:.bin=.map) -Ln $(@:.bin=.lbl) $<
+$(BIN)/firmware/a2mon-ipv4-s%.bin: firmware/a2mon/a2mon.s firmware/a2mon/a2top.inc firmware/a2mon/baud.inc firmware/a2mon/net.inc firmware/net/ipv4.inc firmware/a2mon/diskless.cfg
+	@mkdir -p $(@D)
+	$(CL65) -t none --cpu 6502 --asm-define DISKLESS --asm-define DASHBOARD --asm-define STREAMCRC --asm-define BAUD_SWITCH --asm-define NATIVE_IPV4 --asm-define SLOT=$* -C firmware/a2mon/diskless.cfg -Wl -D,__MONBASE__=0x9000 -o $@ -m $(@:.bin=.map) -Ln $(@:.bin=.lbl) $<
 # A2MONR is relocated by whole pages at install: link at $9300 and $9400,
 # derive the table (cmd/a2reloc), then link the final image with it.
 A2MONR_CL = $(CL65) -t none --cpu 65SC02 --asm-define RESIDENT -C firmware/a2mon/res.cfg --asm-include-dir $(BIN)/firmware
@@ -354,7 +357,12 @@ a2top-profile: $(BIN)/firmware/a2mon-top-s3.bin $(TOOLS)/a2prof ## Profile the s
 a2top-profile-baud: $(BIN)/firmware/a2mon-top-baud-s3.bin $(TOOLS)/a2prof ## Profile the optional 19200-capable screen renderer in NMOS MAME
 	scripts/profile-a2top.sh baud
 
-emulator-test: disks $(BIN)/firmware/romcopy-stock-s3.bin $(BIN)/firmware/a2mon-top-baud-s3.bin $(BIN)/firmware/a2mon-top-stream-s3.bin $(BIN)/firmware/a2mon-top-s3.bin $(BIN)/firmware/a2mon-nmos-s3.bin $(TOOLS)/a2test $(TOOLS)/a2romdump $(TOOLS)/a2mon $(TOOLS)/a2pcap $(TOOLS)/a2netgw ## Boot every test image in MAME, check mailbox/screen (needs ROMs)
+.PHONY: ipv4-profile
+ipv4-profile: $(BIN)/firmware/a2mon-ipv4-s3.bin $(TOOLS)/a2prof ## Profile native IPv4 processing and dashboard in NMOS MAME
+	scripts/profile-ipv4.sh
+	scripts/profile-a2top.sh ipv4
+
+emulator-test: disks $(BIN)/firmware/a2mon-ipv4-s3.bin $(BIN)/firmware/romcopy-stock-s3.bin $(BIN)/firmware/a2mon-top-baud-s3.bin $(BIN)/firmware/a2mon-top-stream-s3.bin $(BIN)/firmware/a2mon-top-s3.bin $(BIN)/firmware/a2mon-nmos-s3.bin $(TOOLS)/a2test $(TOOLS)/a2romdump $(TOOLS)/a2mon $(TOOLS)/a2pcap $(TOOLS)/a2netgw ## Boot every test image in MAME, check mailbox/screen (needs ROMs)
 	$(TOOLS)/a2test emu -report $(REPORTS)/emulator.json
 
 .PHONY: netbench-check

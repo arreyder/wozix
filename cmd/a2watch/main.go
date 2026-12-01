@@ -132,6 +132,15 @@ func render(e serialtrace.Event, raw bool) {
 	case "apple":
 		fmt.Printf("%s  APPLE  %s\n", stamp, clean(e.Text))
 	case "target_counters":
+		if e.Operation == "IPv4 bridge counters" {
+			return
+		}
+		if e.Operation == "IPv4 counters" {
+			fmt.Printf("%s  APPLE IPv4 %s  RX=%d TX=%d ICMP=%d UDP=%d drops=%d bad sums=%d\n", stamp, clean(e.Address),
+				e.Counters["ip_rx_packets"], e.Counters["ip_tx_packets"], e.Counters["ip_icmp_replies"],
+				e.Counters["ip_udp_echoes"], e.Counters["ip_drops"], e.Counters["ip_checksum_failures"])
+			return
+		}
 		fmt.Printf("%s  HOST   A2TOP counters  RX=%d TX=%d UART errors=%d overruns=%d CRC=%d replays=%d\n", stamp,
 			e.Counters["uart_rx_bytes"], e.Counters["uart_tx_bytes"], e.Counters["uart_errors"], e.Counters["uart_overruns"], e.Counters["request_crc_errors"], e.Counters["reply_replays"])
 	case "dropped":
