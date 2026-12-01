@@ -23,6 +23,7 @@ import (
 const tcpFixtureBytes = 768
 
 type tcpFixture struct {
+	scale *scaleRecorder
 	stats func() netgw.Stats
 	check func(netgw.Stats) []string
 	stop  func()
@@ -72,8 +73,8 @@ func startTCPFixture(ctx context.Context, o *emu.Options, mode string) (*tcpFixt
 		return startTCPLifecycle(ctx, o)
 	case "restart":
 		return startTCPRestart(ctx, o)
-	case "scale":
-		return startTCPScale(ctx, o)
+	case "scale", "scale-audit":
+		return startTCPScale(ctx, o, mode == "scale-audit")
 	default:
 		return nil, fmt.Errorf("unknown TCP fixture mode %q", mode)
 	}
@@ -443,12 +444,28 @@ func startGatewayProcess(ctx context.Context, wire io.Writer, peers ...net.Liste
 	return &gatewayProcess{proc: cmd, input: in, done: done}, nil
 }
 
-func startTCPScale(ctx context.Context, o *emu.Options) (*tcpFixture, error) {
+func startTCPScale(ctx context.Context, o *emu.Options, record bool) (*tcpFixture, error) {
+	var audit *scaleRecorder
+	if record {
+		audit = &scaleRecorder{}
+		if spec := os.Getenv("A2_TIMELINE"); spec != "" {
+			o.Env = append(o.Env, "A2_TIMELINE="+spec, "A2_TIMELINE_BOOT=1", "A2_TIMELINE_ALL_BANKS=1", "A2_TIMELINE_REGISTERS=1")
+		}
+	}
 	release := make(chan struct{})
 	echo, err := tcpListen(func(c *net.TCPConn) {
+		if audit != nil {
+			audit.mu.Lock()
+			audit.PeerAccepted++
+			audit.mu.Unlock()
+		}
 		select {
 		case <-release:
-			io.Copy(c, c)
+			if audit != nil {
+				audit.echo(c)
+			} else {
+				io.Copy(c, c)
+			}
 		case <-ctx.Done():
 		}
 	})
@@ -465,7 +482,11 @@ func startTCPScale(ctx context.Context, o *emu.Options) (*tcpFixture, error) {
 		c, err := l.Accept()
 		if err == nil {
 			stop := context.AfterFunc(ctx, func() { c.Close() })
-			g.Serve(c)
+			if audit != nil {
+				g.Serve(&scaleSerial{ReadWriteCloser: c, audit: audit})
+			} else {
+				g.Serve(c)
+			}
 			stop()
 		}
 	}()
@@ -487,7 +508,7 @@ func startTCPScale(ctx context.Context, o *emu.Options) (*tcpFixture, error) {
 	useSerialFixture(o, l)
 	o.Keys = strings.ReplaceAll(o.Keys, "@SCALE@", strconv.Itoa(tcpRule(echo).Ports[0]))
 	return &tcpFixture{
-		stats: g.Stats, stop: func() { l.Close(); g.Close(); echo.Close() },
+		scale: audit, stats: g.Stats, stop: func() { l.Close(); g.Close(); echo.Close() },
 		check: func(s netgw.Stats) []string {
 			if s.MaxActive != 8 || s.NoBuffers != 1 || s.Active != 0 || s.Opens != 9 || s.BytesToApple != 9 || s.BytesFromApple != 9 {
 				return []string{fmt.Sprintf("TCP scale counters differ: %+v", s)}

@@ -64,3 +64,12 @@ func netdCase(name, keys, pipeline string) emuCase {
 		},
 	}
 }
+
+// Explicit smoke case for the supplemental benchmark's guest application.
+func netdTransportSmoke() emuCase {
+	return emuCase{
+		Name: "maux-netd-transport-smoke", Frames: 3200, Disk: "build/disks/maux-netd-transport.po",
+		Env: []string{"A2_CAPS=off", "A2_KEY_DELAY=1200"}, Keys: "netmeasure tcp split 8\r",
+		Post: checkTCPMessage("NETMEASURE OK split"),
+	}
+}

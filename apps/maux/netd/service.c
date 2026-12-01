@@ -1,7 +1,12 @@
 #include "device.h"
+#include "bench-mark.h"
 
 #include <string.h>
 #include <time.h>
+
+#ifdef NETD_BENCH_POLL
+#include <maux.h>
+#endif
 
 struct message packet;
 unsigned char send_bytes[APP_MTU], recv_bytes[200];
@@ -134,6 +139,37 @@ failed:
     return LINK_DOWN;
 }
 
+#ifdef NETD_BENCH_POLL
+/* The candidate kernel's existing SYS_POLL (30) ABI. This probe only
+ * requests a deadline when a retransmission is outstanding. The pipe
+ * peer has no unsolicited packets or device readiness to subscribe to. */
+static int read_request(void)
+{
+    unsigned long deadline;
+    unsigned result;
+    unsigned char args[5];
+    while (socket_pending()) {
+        deadline = last_tick + 6UL;
+        args[0] = 1; /* fd 0 */
+        args[1] = (unsigned char)deadline;
+        args[2] = (unsigned char)(deadline >> 8);
+        args[3] = (unsigned char)(deadline >> 16);
+        args[4] = (unsigned char)(deadline >> 24);
+        result = maux_syscall_a(30, args);
+        if (result & 0x100)
+            return -1;
+        if (result)
+            break;
+        BENCH_MARK(TIMER_WAKE);
+        if (update_time() < 0)
+            return -1;
+    }
+    return receive(0, &rpc);
+}
+#else
+#define read_request() receive(0, &rpc)
+#endif
+
 int main(void)
 {
     int result, failed = 0;
@@ -142,9 +178,11 @@ int main(void)
     last_tick = clock();
     if (last_tick == (clock_t)-1 || device_open(&device) < 0)
         return 1;
-    while ((result = receive(0, &rpc)) > 0) {
+    while ((result = read_request()) > 0) {
+        BENCH_MARK(CALL_RECEIVED);
         stop = rpc.op == STOP && !rpc.length;
         rpc.op = stop ? OK : handle(rpc.op, rpc.length);
+        BENCH_MARK(REPLY_START);
         if (transmit(4, &rpc) < 0) {
             failed = 1;
             break;
