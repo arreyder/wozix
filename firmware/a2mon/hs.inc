@@ -30,7 +30,10 @@ HS_ENGINE  = $01                ; flag: use the byte-time engine
 HS_RTSGATE = $02                ; flag: deassert RTS around idle dashboard draws
 HS_CMD_RTSOFF = $03             ; DTR on, RX IRQ off, TIC=00: RTS high
 HS_GATE_QUIET = 28              ; 28 * 13 = 364 cycles = 4.1 characters at 115200
-HS_CHUNK   = 247                ; data bytes per streamed READ frame
+HS_CHUNK   = 247                ; data bytes per streamed READ/WRITE frame
+HS_WDATA   = $12                ; streamed WRITE data frame (no reply)
+HS_CREDITS = 16                 ; data frames the receiver accepts per burst
+HS_CTRL_9600 = $1E              ; engine at the base rate (prepare v2)
 ; Receive deadline: the 6551 holds one received byte. It must be read
 ; before the next character completes, 88.6 cycles after RDRF when the
 ; sender runs back to back (MAME starts copying the next byte into the
@@ -79,6 +82,8 @@ hs_prepare:
         beq @set
         cmp #HS_CTRL_115200
         beq @set
+        cmp #HS_CTRL_9600       ; engine without a rate change
+        beq @set
         sec
         rts
 @set:   sta rate_target
@@ -91,8 +96,8 @@ hs_switched:
         lda #0
         sta hs_active
         lda rate_target
-        cmp #HS_CTRL_19200
-        beq :+
+        cmp #HS_CTRL_115200
+        bne :+
         lda #HS_ENGINE          ; 115200 is only usable with the engine
         ora hs_flags
         sta hs_flags
@@ -113,15 +118,21 @@ hs_label:
         beq @done
         lda rate_state
         beq @done
+        ldx #0                  ; "115200"
         lda rate_target
         cmp #HS_CTRL_115200
+        beq @go
+        ldx #6                  ; " 9600 " (engine at the base rate)
+        cmp #HS_CTRL_9600
         bne @done
-        ldx #5
+@go:    ldy #0
 @l:     lda hs_115200,x
         ora #$80
-        sta $048C,x
-        dex
-        bpl @l
+        sta $048C,y
+        inx
+        iny
+        cpy #6
+        bne @l
 @done:  rts
 
 ; --------------------------------------------------------------- serve
@@ -153,6 +164,13 @@ hs_serve:
 ; card did (a truncated frame sent partly at the wrong rate spun the
 ; first version of this loop forever).
 hs_recv:
+        jmp @hunt               ; 3   (once per frame; keeps stubs in range)
+@hnot:  bcs @herr               ; 2   RDRF with PE/FE/OVRN
+        dec hs_tick             ; 5   no byte (maybe a stale error flag)
+        bne @hunt               ; 3
+        jsr hs_idle
+        jmp @hunt
+@herr:  jsr hs_uarterr
 @hunt:  lda ACIA_STAT           ; 4
         and #$0F                ; 2   RDRF + OVRN/FE/PE
         cmp #$08                ; 2
@@ -166,6 +184,7 @@ hs_recv:
         sty hs_body             ; 4   hash everything until LEN is known
         iny                     ; 2   Y = 0
         sty hs_esc              ; 4
+        sty hs_isdata           ; 4
         lda #3                  ; 2
         sta hs_end              ; 4   first stop: after SEQ CMD LEN [46 from $7E]
 @poll:  lda ACIA_STAT           ; 4
@@ -190,19 +209,31 @@ hs_recv:
 @trail: iny                     ; 2
         cpy hs_end              ; 4
         bne @poll               ; 3   [64] per body byte, then <=21 waiting
-        cpy #3                  ; 2   reached a stop: header or frame end
+        cpy #3                  ; 2   reached a stop: LEN, data header or end
         beq @len                ; 2/3
-        jmp hs_rxdone
+        cpy #5                  ; 2
+        bne @fend               ; 2
+        lda rxbuf+2             ; 4   a stop at 5 with LEN >= 4 can only be
+        cmp #4                  ; 2   the data-frame header stop set by @len
+        bcc @fend               ; 2
+        jmp @hdr                ; 3
+@fend:  jmp hs_rxdone
+@esc:   inc hs_esc              ; 6   [30]
+@e1:    lda ACIA_STAT           ; 4
+        and #$0F                ; 2
+        cmp #$08                ; 2
+        bne @enot               ; 2/3
+        lda ACIA_DATA           ; 4   [14]
+        cmp #$7E                ; 2   even after $7D, a raw $7E restarts
+        bne @unesc              ; 3
+        jmp @start
+@unesc: eor #$20                ; 2
+        jmp @store              ; 3   [24], then 64-22 more = 66 total
 ; Idle iterations cost 4+2+2+3+2+5+3 = 21 cycles (+1 per page-crossing
 ; branch), so a byte that arrives just after a status read is seen at
 ; most ~22 cycles late. Every 256 idle iterations (~5,400 cycles) the
 ; slow bookkeeping runs (~20 cycles, or a gated dashboard field while
 ; hunting). Stubs sit mid-routine so every branch stays in range.
-@hnot:  bcs @herr               ; 2   RDRF with PE/FE/OVRN
-        dec hs_tick             ; 5   no byte (maybe a stale error flag)
-        bne @hunt               ; 3
-        jsr hs_idle
-        jmp @hunt
 @bnot:  bcs @berr
         dec hs_tick
         bne @poll
@@ -213,8 +244,6 @@ hs_recv:
         bne @e1
         jsr hs_watch
         jmp @e1
-@herr:  jsr hs_uarterr
-        jmp @hunt
 @berr:  jsr hs_uarterr          ; overrun/framing: the frame is lost
         jmp @hunt
 ; LEN byte stored: [64] + 28 = 92 cycles for this one byte. The overshoot
@@ -227,25 +256,164 @@ hs_recv:
         sta hs_body             ; 4
         adc #2                  ; 2
         sta hs_end              ; 4
-        jmp @poll               ; 3
-@esc:   inc hs_esc              ; 6   [30]
-@e1:    lda ACIA_STAT           ; 4
-        and #$0F                ; 2
-        cmp #$08                ; 2
-        bne @enot               ; 2/3
-        lda ACIA_DATA           ; 4   [14]
-        cmp #$7E                ; 2   even after $7D, a raw $7E restarts
-        bne @unesc              ; 3
-        jmp @start
-@unesc: eor #$20                ; 2
-        jmp @store              ; 3   [24], then 64-22 more = 66 total
+        lda hs_wactive          ; 4   streamed WRITE accepting data frames?
+        beq @lgo                ; 2/3 (+7 cycles per frame otherwise)
+        lda rxbuf+1             ; 4
+        cmp #HS_WDATA           ; 2
+        bne @lgo                ; 2
+        lda rxbuf+2             ; 4
+        cmp #4                  ; 2   offset(2) pad(1) data(>= 1)
+        bcc @lgo                ; 2
+        lda #5                  ; 2
+        sta hs_end              ; 4   stop after the offset bytes
+        jmp @hpoll              ; 3
+@lgo:   jmp @poll               ; 3
 @badlen:
         jmp hs_rxbad
+
+; ---- streamed WRITE data frame: SEQ $12 LEN offlo offhi pad data[LEN-3]
+; @hpoll receives the two offset bytes (Y = 3, 4) like @poll and falls
+; straight into @hdr at Y = 5. @hdr first takes the pad byte (neither
+; stored nor hashed; the host leaves it out of the CRC), then validates
+; offset + (LEN-3) <= hs_wlen BEFORE any data byte is stored. Reading the
+; pad first leaves the bounds work one whole character of slack: from the
+; pad's read to the first data read is 70 cycles on the fast path (offset
+; high < hs_lim = high byte of wlen - 247) and ~115 on the exact path
+; (about two frames per transfer), against 88.6 + ~80.
+@hpoll: lda ACIA_STAT           ; 4
+        and #$0F                ; 2
+        cmp #$08                ; 2
+        bne @hnot2              ; 2/3
+        lda ACIA_DATA           ; 4   [14]
+        cmp #$7E                ; 2
+        beq @hrst               ; 2
+        cmp #$7D                ; 2
+        beq @hesc               ; 2   [22]
+        sta rxbuf,y             ; 5
+        eor crc+1               ; 3
+        tax                     ; 2
+        lda crc                 ; 3
+        eor hs_crchi,x          ; 4
+        sta crc+1               ; 3
+        lda hs_crclo,x          ; 4
+        sta crc                 ; 3   [49]
+        iny                     ; 2
+        cpy #5                  ; 2
+        bne @hpoll              ; 3   [56]
+@hdr:   lda ACIA_STAT           ; 4   the pad byte
+        and #$0F                ; 2
+        cmp #$08                ; 2
+        bne @pnot               ; 2
+        lda ACIA_DATA           ; 4   [14]
+        cmp #$7E                ; 2   a raw $7E still restarts
+        beq @hrst               ; 2
+        lda rxbuf+4             ; 4
+        cmp hs_lim              ; 4
+        bcs @hslow              ; 2   [30]
+@hok:   lda hs_wb6              ; 4   ptr = base - 6 + offset, so data at
+        clc                     ; 2   index Y = 6.. lands at base + offset
+        adc rxbuf+3             ; 4
+        sta ptr                 ; 3
+        lda hs_wb6+1            ; 4
+        adc rxbuf+4             ; 4
+        sta ptr+1               ; 3
+        lda hs_body             ; 4   next stop: first CRC trailer byte
+        sta hs_end              ; 4
+        inc hs_isdata           ; 6
+        ldy #6                  ; 2
+        jmp @dpoll              ; 3   [73]
+@hrst:  jmp @start
+@hesc:  jmp @esc                ; escaped offset byte: the generic loop
+@hnot2: bcs @perr               ; stops at Y = 5 and comes to @hdr
+        dec hs_tick
+        bne @hpoll
+        jsr hs_watch
+        jmp @hpoll
+@pnot:  bcs @perr
+        dec hs_tick
+        bne @hdr
+        jsr hs_watch
+        jmp @hdr
+@perr:  jsr hs_uarterr
+        jmp @hunt
+; Exact check near the end of the range.
+@hslow: lda rxbuf+2
+        sec
+        sbc #3                  ; data length
+        clc
+        adc rxbuf+3
+        tax
+        lda rxbuf+4
+        adc #0
+        bcs @hbad               ; past $FFFF
+        cmp hs_wlen+1
+        bcc @hok
+        bne @hbad
+        cpx hs_wlen
+        bcc @hok
+        beq @hok
+@hbad:  inc hs_wbound           ; nothing was written: count and hunt
+        jmp @hunt
+
+; Direct loop: like @poll, but data goes to (ptr),y. 14 + 8 + 6 + 22 + 9
+; = 59 cycles per byte.
+@dpoll: lda ACIA_STAT           ; 4
+        and #$0F                ; 2
+        cmp #$08                ; 2
+        bne @dnot               ; 2/3
+        lda ACIA_DATA           ; 4   [14]
+        cmp #$7E                ; 2
+        beq @drst               ; 2
+        cmp #$7D                ; 2
+        beq @desc               ; 2   [22]
+@dstore: sta (ptr),y            ; 6   [28]
+        eor crc+1               ; 3
+        tax                     ; 2
+        lda crc                 ; 3
+        eor hs_crchi,x          ; 4
+        sta crc+1               ; 3
+        lda hs_crclo,x          ; 4
+        sta crc                 ; 3   [50]
+        iny                     ; 2
+        cpy hs_end              ; 4
+        bne @dpoll              ; 3   [59]
+        lda hs_body             ; 4   the CRC trailer goes to rxbuf
+        clc                     ; 2   (generic loop, stop at the frame end)
+        adc #2                  ; 2
+        sta hs_end              ; 4
+        jmp @poll               ; 3
+@drst:  jmp @start
+@dnot:  bcs @derr
+        dec hs_tick
+        bne @dpoll
+        jsr hs_watch
+        jmp @dpoll
+@derr:  jsr hs_uarterr          ; the frame is lost; memory in its range
+        jmp @hunt               ; may hold partial data (host resends)
+@desc:  inc hs_esc
+@de1:   lda ACIA_STAT
+        and #$0F
+        cmp #$08
+        bne @denot
+        lda ACIA_DATA
+        cmp #$7E
+        beq @drst
+        eor #$20
+        jmp @dstore
+@denot: bcs @derr
+        dec hs_tick
+        bne @de1
+        jsr hs_watch
+        jmp @de1
 
 ; Frame end (Y = LEN+5): check the trailer, count raw bytes, return to
 ; hs_serve. A bad trailer counts and hunts again.
 hs_rxdone:
         sty rlen
+        lda hs_isdata
+        beq :+
+        jmp hs_wdone
+:
         lda crc
         cmp rxbuf-2,y
         bne hs_rxbad
@@ -273,6 +441,34 @@ hs_rxbad:
         bne :+
         inc nbad+1
 :       jmp hs_recv
+
+; Data frame end (~45 cycles; the next frame's $7E arrives 88.6 cycles
+; after the last trailer byte): record a CRC-good offset for WACK, count
+; a bad one. No reply. Bytes are added to A2TOP at WACK time.
+hs_wdone:
+        lda crc
+        cmp rxbuf-2,y
+        bne @bad
+        lda crc+1
+        cmp rxbuf-1,y
+        bne @bad
+        ldx hs_ngood
+        cpx #HS_CREDITS
+        bcs @full               ; beyond the credit: written, not reported
+        lda rxbuf+3
+        sta hs_goodlo,x
+        lda rxbuf+4
+        sta hs_goodhi,x
+        inc hs_ngood
+@full:  lda rlen
+        clc
+        adc hs_wrx
+        sta hs_wrx
+        bcc :+
+        inc hs_wrx+1
+:       jmp hs_recv
+@bad:   inc hs_wbad
+        jmp hs_recv
 
 ; A UART error status: read the data register to clear RDRF and count.
 hs_uarterr:
@@ -458,6 +654,57 @@ hs_txwatch:
 :       rts
 
 ; ---------------------------------------------------------------- $11
+; READ/VERIFY range: rxbuf+4 addr(2) len(2, >= 1) flags(1), LEN 6.
+; Out: ptr = addr, hs_left = len, endlo/hi = last address; C set and
+; A = status when refused (wrap, zero length, I/O without flag bit 0).
+hs_range:
+        lda rxbuf+2
+        cmp #6
+        bne @badlen
+        lda rxbuf+4
+        sta ptr
+        lda rxbuf+5
+        sta ptr+1
+        lda rxbuf+6
+        sta hs_left
+        lda rxbuf+7
+        sta hs_left+1
+        ora hs_left
+        beq @badlen
+        lda hs_left
+        sec
+        sbc #1
+        sta endlo
+        lda hs_left+1
+        sbc #0
+        sta endhi
+        lda endlo
+        clc
+        adc ptr
+        sta endlo
+        lda endhi
+        adc ptr+1
+        sta endhi
+        bcs @badlen
+        lda rxbuf+8
+        and #1
+        bne @ok                 ; allow_io
+        lda ptr+1               ; overlap with $C000-$CFFF?
+        cmp #$D0
+        bcs @ok
+        lda endhi
+        cmp #$C0
+        bcc @ok
+        lda #ST_IOPROT
+        sec
+        rts
+@badlen:
+        lda #ST_BADLEN
+        sec
+        rts
+@ok:    clc
+        rts
+
 cmd_hs:
         lda rxbuf+2
         beq @bad
@@ -467,8 +714,20 @@ cmd_hs:
         beq hs_read_j
         cmp #2
         beq hs_redraw
+        cmp #3
+        beq @wb
+        cmp #4
+        beq @wa
+        cmp #5
+        beq @we
+        cmp #6
+        beq @vf
 @bad:   lda #ST_BADLEN
         jmp reply
+@wb:    jmp hs_wbegin
+@wa:    jmp hs_wack
+@we:    jmp hs_wend
+@vf:    jmp hs_verify
 hs_read_j:
         jmp hs_read
 
@@ -536,48 +795,8 @@ hs_redraw:
 ; retried request with the same SEQ replays only that frame; the host
 ; asks again with a new SEQ for any missing offsets instead.
 hs_read:
-        lda rxbuf+2
-        cmp #6
-        bne @badlen
-        lda rxbuf+4
-        sta ptr
-        lda rxbuf+5
-        sta ptr+1
-        lda rxbuf+6
-        sta hs_left
-        lda rxbuf+7
-        sta hs_left+1
-        ora hs_left
-        beq @badlen
-        ; end = ptr + len - 1, no wrap past $FFFF
-        lda hs_left
-        sec
-        sbc #1
-        sta endlo
-        lda hs_left+1
-        sbc #0
-        sta endhi
-        lda endlo
-        clc
-        adc ptr
-        sta endlo
-        lda endhi
-        adc ptr+1
-        sta endhi
-        bcs @badlen
-        lda rxbuf+8
-        and #1
-        bne @range              ; allow_io
-        lda ptr+1               ; overlap with $C000-$CFFF?
-        cmp #$D0
-        bcs @range
-        lda endhi
-        cmp #$C0
+        jsr hs_range
         bcc @range
-        lda #ST_IOPROT
-        jmp reply
-@badlen:
-        lda #ST_BADLEN
         jmp reply
 @range: lda #0
         sta hs_off
@@ -674,8 +893,240 @@ hs_read:
         dec hs_left+1
 :       jmp @frame
 
+; WBEGIN addr(2) len(2): open a streamed WRITE into [addr, addr+len).
+; The range must lie in $0200-$BFFF and miss the monitor image (code,
+; data, buffers and dashboard backup); no I/O. Reply: credits (data
+; frames per burst), chunk (data bytes per frame), guard flags (extra
+; raw $7E bytes the host sends after each data frame). Data frames: SEQ
+; $12 LEN offlo offhi pad data. The guard covers the end-of-frame work
+; (CRC compare, offset record, back to hunting: ~110 cycles after the
+; last CRC byte): without it the next frame's $7E must be read within
+; ~170 cycles, and MAME showed it overwritten at ~180, silently (the data
+; read clears OVRN). With one guard, losing that flag is harmless.
+HS_GUARD = 1
+hs_wbegin:
+        lda rxbuf+2
+        cmp #5
+        bne @badlen
+        lda rxbuf+4
+        sta ptr
+        lda rxbuf+5
+        sta ptr+1
+        lda rxbuf+6
+        sta hs_wlen
+        lda rxbuf+7
+        sta hs_wlen+1
+        ora hs_wlen
+        beq @badlen
+        lda hs_wlen             ; end = addr + len - 1
+        sec
+        sbc #1
+        sta endlo
+        lda hs_wlen+1
+        sbc #0
+        sta endhi
+        lda endlo
+        clc
+        adc ptr
+        sta endlo
+        lda endhi
+        adc ptr+1
+        sta endhi
+        bcs @badlen
+        lda ptr+1
+        cmp #2
+        bcc @self               ; zero page and stack
+        lda endhi
+        cmp #$C0
+        bcs @io                 ; I/O, ROM, language card
+        lda ptr                 ; addr >= mon_end: clear of the monitor
+        cmp #<mon_end
+        lda ptr+1
+        sbc #>mon_end
+        bcs @ok
+        lda endlo               ; end < start: clear of the monitor
+        cmp #<start
+        lda endhi
+        sbc #>start
+        bcc @ok
+@self:  lda #ST_SELF
+        jmp reply
+@io:    lda #ST_IOPROT
+        jmp reply
+@badlen:
+        lda #ST_BADLEN
+        jmp reply
+@ok:    lda ptr                 ; hs_wb6 = addr - 6
+        sec
+        sbc #6
+        sta hs_wb6
+        lda ptr+1
+        sbc #0
+        sta hs_wb6+1
+        lda hs_wlen             ; hs_lim = high byte of len - 247, or 0
+        sec
+        sbc #HS_CHUNK
+        lda hs_wlen+1
+        sbc #0
+        bcs :+
+        lda #0
+:       sta hs_lim
+        lda #0
+        sta hs_ngood
+        sta hs_wbad
+        sta hs_wbound
+        sta hs_wrx
+        sta hs_wrx+1
+        sta hs_wgood
+        sta hs_wgood+1
+        sta hs_wbadt
+        sta hs_wbadt+1
+        lda #1
+        sta hs_wactive
+        lda #HS_CREDITS
+        sta txbuf+4
+        lda #HS_CHUNK
+        sta txbuf+5
+        lda #HS_GUARD
+        sta txbuf+6
+        lda #4
+        sta tlen
+        lda #ST_OK
+        jmp reply
+
+; WACK: report and clear the CRC-good data frames since the last WACK.
+; Reply: ngood, bad frames, range refusals, then ngood offsets (lo, hi).
+; A lost reply is replayed from the cache by a same-SEQ retry.
+hs_wack:
+        lda rxbuf+2
+        cmp #1
+        beq :+
+        jmp @badlen
+:       lda hs_wactive
+        bne :+
+        jmp @off
+:
+        lda hs_ngood
+        sta txbuf+4
+        lda hs_wbad
+        sta txbuf+5
+        lda hs_wbound
+        sta txbuf+6
+        ldx #0
+        ldy #0
+@c:     cpx hs_ngood
+        beq @done
+        lda hs_goodlo,x
+        sta txbuf+7,y
+        lda hs_goodhi,x
+        sta txbuf+8,y
+        iny
+        iny
+        inx
+        bne @c
+@done:  tya
+        clc
+        adc #4
+        sta tlen
+        lda hs_ngood            ; totals
+        clc
+        adc hs_wgood
+        sta hs_wgood
+        bcc :+
+        inc hs_wgood+1
+:       lda hs_wbad
+        clc
+        adc hs_wbadt
+        sta hs_wbadt
+        bcc :+
+        inc hs_wbadt+1
+:       lda hs_wrx              ; A2TOP RX bytes, added per burst
+        sta cnt
+        topadd top_rx
+        lda hs_wrx+1
+        beq @clr
+        clc
+        adc top_rx+1
+        sta top_rx+1
+        bcc @clr
+        topinc top_rx+2, 2
+@clr:   lda #0
+        sta hs_ngood
+        sta hs_wbad
+        sta hs_wbound
+        sta hs_wrx
+        sta hs_wrx+1
+        lda #ST_OK
+        jmp reply
+@off:   lda #ST_UNAVAIL
+        jmp reply
+@badlen:
+        lda #ST_BADLEN
+        jmp reply
+
+; WEND: close the stream. Reply: good frames (16), bad frames (16).
+hs_wend:
+        lda rxbuf+2
+        cmp #1
+        bne @badlen
+        lda #0
+        sta hs_wactive
+        lda hs_wgood
+        sta txbuf+4
+        lda hs_wgood+1
+        sta txbuf+5
+        lda hs_wbadt
+        sta txbuf+6
+        lda hs_wbadt+1
+        sta txbuf+7
+        lda #5
+        sta tlen
+        lda #ST_OK
+        jmp reply
+@badlen:
+        lda #ST_BADLEN
+        jmp reply
+
+; VERIFY addr(2) len(2) flags(1): CRC-16/CCITT-FALSE of the range, ~30
+; cycles per byte (16 KiB in ~0.5 s), for byte-exact final checks
+; without reading the data back.
+hs_verify:
+        jsr hs_range
+        bcc :+
+        jmp reply
+:       lda #$FF
+        sta crc
+        sta crc+1
+        ldy #0
+@l:     lda (ptr),y
+        eor crc+1
+        tax
+        lda crc
+        eor hs_crchi,x
+        sta crc+1
+        lda hs_crclo,x
+        sta crc
+        iny
+        bne :+
+        inc ptr+1
+:       lda hs_left
+        bne :+
+        dec hs_left+1
+:       dec hs_left
+        lda hs_left
+        ora hs_left+1
+        bne @l
+        lda crc
+        sta txbuf+4
+        lda crc+1
+        sta txbuf+5
+        lda #3
+        sta tlen
+        lda #ST_OK
+        jmp reply
+
         .segment "RODATA"
-hs_115200: .byte "115200"
+hs_115200: .byte "115200", " 9600 "
 
 ; CRC-16/CCITT-FALSE byte table, computed by the assembler:
 ; T[i] = 8 shift/xor steps of (i << 8), poly $1021. Page aligned (HSTAB in
@@ -719,3 +1170,16 @@ hs_off:     .res 2
 hs_n:       .res 1
 hs_nframes: .res 2
 hs_nerr:    .res 2
+hs_isdata:  .res 1              ; current frame is a WRITE data frame
+hs_wactive: .res 1              ; streamed WRITE accepting data frames
+hs_wb6:     .res 2              ; destination base - 6
+hs_wlen:    .res 2              ; destination length
+hs_lim:     .res 1              ; high byte of wlen - 247 (0: always exact)
+hs_ngood:   .res 1              ; CRC-good data frames since the last WACK
+hs_goodlo:  .res HS_CREDITS     ; their offsets
+hs_goodhi:  .res HS_CREDITS
+hs_wbad:    .res 1              ; CRC-bad data frames since the last WACK
+hs_wbound:  .res 1              ; data frames refused by the range check
+hs_wrx:     .res 2              ; data frame bytes since the last WACK
+hs_wgood:   .res 2              ; good frames since WBEGIN
+hs_wbadt:   .res 2              ; bad frames since WBEGIN

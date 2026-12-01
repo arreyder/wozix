@@ -336,6 +336,11 @@ if os.getenv("A2_DEBUG_SSC") == "1" then
   A2_DBG_R = mem:install_read_tap(0xC0B9, 0xC0B9, "dbg_stat", function(o, d, m)
     if (d & 0x04) ~= 0 then print(string.format("OVRN stat=%02X @%d pc=%04X", d & 0xff, cyc(), cpu.state["PC"].value)) end end)
 end
+if os.getenv("A2_DEBUG_SSC") == "2" then -- every received byte the program reads
+  local cyc = function() return math.floor(machine.time:as_double() * 1021800) end
+  A2_DBG_D = mem:install_read_tap(0xC0B8, 0xC0B8, "dbg_data", function(o, d, m)
+    print(string.format("RD %02X @%d pc=%04X", d & 0xff, cyc(), cpu.state["PC"].value)) end)
+end
 -- Must be global: a collected tap/subscription handle removes itself.
 A2_MARK_TAP = mem:install_write_tap(mark_addr, mark_addr, "a2lab_marks",
   function(offset, data, mask)

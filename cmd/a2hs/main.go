@@ -98,17 +98,69 @@ func main() {
 	out := fs.String("o", "", "JSON report")
 	timeout := fs.Duration("timeout", 2*time.Second, "per-request timeout")
 	verbose := fs.Bool("v", false, "log retries")
+	latency := fs.String("latency", "keep", "FTDI receive latency for this session: keep, 1 (ms, ASYNC_LOW_LATENCY) or default; restored on exit")
+	lockPath := fs.String("lock", defaultLock(), "flock held while this process owns the serial device (none: caller holds it)")
+	duration := fs.Duration("duration", 10*time.Second, "usbidle: measurement window")
 	fs.Parse(os.Args[1:])
 	args := fs.Args()
 	if len(args) == 0 {
 		fatal(errors.New("command required: selftest|watchdog|abandon|bad-token|bench|soak|read|info"))
 	}
+	if *port != "" {
+		// Exclusive ownership comes first: no adapter setting changes,
+		// not even flag-only ones, without the device lock.
+		unlock, err := acquireLock(*lockPath)
+		check(err)
+		atExit(unlock)
+	}
 	if args[0] == "latency" {
-		// FTDI receive latency timer A/B (no monitor session).
+		// Manual control and crash recovery (no monitor session).
 		if *port == "" || len(args) != 2 {
-			fatal(errors.New("latency on|off|show needs -port"))
+			fatal(errors.New("latency on|off|show|hold|restore needs -port"))
 		}
-		check(ftdiLatency(*port, args[1]))
+		if args[1] == "hold" {
+			// For a scripted session: record the original and set 1 ms
+			// without restoring on exit; the script's trap runs restore.
+			_, err := applyLatency(*port, "1")
+			check(err)
+		} else {
+			check(ftdiLatency(*port, args[1]))
+		}
+		runCleanups()
+		return
+	}
+	if *port != "" {
+		restore, err := applyLatency(*port, *latency)
+		check(err)
+		atExit(func() {
+			if err := restore(); err != nil {
+				fmt.Fprintf(os.Stderr, "a2hs: ADAPTER LATENCY NOT RESTORED: %v (run: a2hs -port %s latency restore)\n", err, *port)
+			}
+		})
+		onSignal = runCleanups
+	}
+	defer runCleanups()
+	if args[0] == "usbidle" {
+		// Host cost of the adapter setting with the port open and no traffic.
+		if *port == "" {
+			fatal(errors.New("usbidle needs -port"))
+		}
+		p, err := serial.Open(*port, &serial.Mode{BaudRate: 9600, DataBits: 8, Parity: serial.NoParity, StopBits: serial.OneStopBit})
+		check(err)
+		atExit(func() { p.Close() }) // the port opens exclusively: close before any restore
+		p.SetReadTimeout(100 * time.Millisecond)
+		pci := usbIRQName(*port)
+		reads, buf := 0, make([]byte, 64)
+		a := sampleHost(pci)
+		for end := time.Now().Add(*duration); time.Now().Before(end); {
+			if n, _ := p.Read(buf); n > 0 {
+				reads++
+			}
+		}
+		cost := a.to(sampleHost(pci))
+		p.Close()
+		out, _ := json.Marshal(map[string]any{"latency": *latency, "controller": pci, "data_reads": reads, "cost": cost})
+		fmt.Println(string(out))
 		return
 	}
 	ctrl := byte(a2mon.Ctrl115200)
@@ -121,8 +173,10 @@ func main() {
 		if *engine {
 			flags = a2mon.HSEngine
 		}
+	case 9600: // the engine without a rate change (comparisons)
+		ctrl, flags = a2mon.Ctrl9600, a2mon.HSEngine
 	default:
-		fatal(errors.New("-rate must be 115200 or 19200"))
+		fatal(errors.New("-rate must be 115200, 19200 or 9600"))
 	}
 	if *rtsGate {
 		flags |= a2mon.HSRTSGate
@@ -130,7 +184,13 @@ func main() {
 	if (*port == "") == (*listen == "") {
 		fatal(errors.New("exactly one of -port or -listen"))
 	}
-	if *port != "" && *boot == "" {
+	if *port != "" {
+		benchIRQ = usbIRQName(*port)
+	}
+	if *out != "" {
+		scratchSaveDir = filepath.Dir(*out)
+	}
+	if *port != "" && *boot == "" && args[0] != "latency" && args[0] != "usbidle" {
 		fatal(errors.New("physical use needs -boot IMAGE: every session starts from a verified 9600 Applesoft prompt"))
 	}
 
@@ -144,6 +204,7 @@ func main() {
 		check(err)
 		p.SetReadTimeout(100 * time.Millisecond)
 		l = link{rw: p, serial: p}
+		atExit(func() { p.Close() }) // before the latency restore (cleanups run newest first)
 	} else {
 		ln, err := net.Listen("tcp", *listen)
 		check(err)
@@ -222,6 +283,7 @@ func main() {
 			check(os.WriteFile(*out, b, 0o644))
 		}
 		if !rep.Pass {
+			runCleanups()
 			os.Exit(1)
 		}
 	}
@@ -251,6 +313,10 @@ func main() {
 	}) {
 		finish()
 		return
+	}
+	wireRate = 9600
+	if r, ok := a2mon.RateForControl(ctrl); ok {
+		wireRate = r
 	}
 	exit := func() error {
 		if err := c.ExitAndRestore(func() error { return l.setRate(9600) }); err != nil {
@@ -337,7 +403,8 @@ func main() {
 			run("9600 watchdog return", func() error { return passiveRecovery(c, l) })
 		}
 	case "bench":
-		rows, err := bench(c, *count)
+		var rows []benchRow
+		err := withScratch(c, scratchSaveDir, func() (e error) { rows, e = bench(c, *count); return })
 		rep.Bench = rows
 		run("bench", func() error { return err })
 		run("A2TOP UART counters", func() error { return topClean(c) })
@@ -393,6 +460,20 @@ func main() {
 		// A fixed workload between timing marks 1 and 2 ($037C): MAME's
 		// A2_PROFILE_START=mark:1 / STOP=mark:2 trace exactly this window.
 		run("profiled workload", func() error { return profileWorkload(c) })
+		run("EXIT acknowledged at the fast rate", exit)
+	case "wtest":
+		// One 16 KiB streamed write (diagnostics), no backup.
+		run("stream WRITE 16 KiB", func() error {
+			data := make([]byte, scratchLen)
+			for i := range data {
+				data[i] = byte(i*7 + i>>8)
+			}
+			r, err := c.WriteStream(scratchBase, data, wireRate, 0)
+			if r != nil {
+				fmt.Printf("%+v\n", *r)
+			}
+			return err
+		})
 		run("EXIT acknowledged at the fast rate", exit)
 	case "info":
 		run("info", func() error {
@@ -589,6 +670,31 @@ func selftest(c *a2mon.Client, run func(string, func() error) bool, count int) {
 		}
 		return echoOnce(c, []byte{0x7E, 0x7D, 0x11})
 	})
+	run("stream WRITE 16 KiB + VERIFY", func() error {
+		return withScratch(c, scratchSaveDir, func() error {
+			data := make([]byte, scratchLen)
+			rand.Read(data)
+			copy(data[100:], bytes.Repeat([]byte{0x7E, 0x7D}, 300))
+			r, err := c.WriteStream(scratchBase, data, wireRate, 0)
+			if err != nil {
+				return err
+			}
+			got, err := c.ReadStream(scratchBase, scratchLen, false)
+			if err != nil {
+				return err
+			}
+			if !bytes.Equal(got, data) {
+				return errors.New("read-back differs")
+			}
+			if r.Resent != 0 || r.BadFrames != 0 {
+				return fmt.Errorf("clean link resent %d: %+v", r.Resent, *r)
+			}
+			return nil
+		})
+	})
+	run("stream WRITE faults and ranges", func() error {
+		return withScratch(c, scratchSaveDir, func() error { return writeFaults(c) })
+	})
 	run(fmt.Sprintf("echo soak %d", count), func() error { return soak(c, count) })
 	// Requests after random pauses start at arbitrary points of the idle
 	// tick, the deferred watchdog path and (with -rtsgate) the gated draw.
@@ -625,10 +731,10 @@ func profileWorkload(c *a2mon.Client) error {
 		}
 	}
 	for i := 0; i < 4; i++ {
-		if err := c.Poke(0x4000, random[:247], false); err != nil {
+		if err := c.Poke(scratchBase, random[:247], false); err != nil {
 			return err
 		}
-		if _, err := c.Peek(0x4000, 249, false); err != nil {
+		if _, err := c.Peek(scratchBase, 249, false); err != nil {
 			return err
 		}
 	}
@@ -791,6 +897,62 @@ func rtsProbe(c *a2mon.Client, l link, probe byte) (err error) {
 	}
 }
 
+// writeFaults: a good frame, a frame with a bad CRC (stored, then
+// rejected), a frame past the declared range (refused before any store)
+// and protected destinations. The bad frame's range must be reported as
+// possibly modified, never as verified.
+func writeFaults(c *a2mon.Client) error {
+	const n = 600
+	b, err := c.Do(a2mon.CmdHS, []byte{a2mon.HSWBegin, scratchBase & 0xFF, scratchBase >> 8, n & 0xFF, n >> 8})
+	if err != nil {
+		return err
+	}
+	if len(b) != 3 {
+		return fmt.Errorf("WBEGIN % X", b)
+	}
+	good := bytes.Repeat([]byte{0xA5}, 247)
+	for _, f := range [][]byte{
+		a2mon.EncodeData(1, 0, good),
+		a2mon.EncodeDataBadCRC(2, 247, good),
+		a2mon.EncodeData(3, 500, good), // 500+247 > 600: refused
+		{0x7E, 0x7E},
+	} {
+		if _, err := c.RawWrite(f); err != nil {
+			return err
+		}
+	}
+	a, err := c.Do(a2mon.CmdHS, []byte{a2mon.HSWAck})
+	if err != nil {
+		return err
+	}
+	if len(a) != 5 || a[0] != 1 || a[1] != 1 || a[2] != 1 || a[3] != 0 || a[4] != 0 {
+		return fmt.Errorf("WACK % X, want 1 good (offset 0), 1 bad, 1 refused", a)
+	}
+	if _, err := c.Do(a2mon.CmdHS, []byte{a2mon.HSWEnd}); err != nil {
+		return err
+	}
+	// A data frame outside a stream is an unknown command, not a write.
+	if _, err := c.Do(a2mon.CmdHSData, []byte{0, 0, 0, 1}); !isStatus(err, a2mon.StBadCmd) {
+		return fmt.Errorf("data frame outside a stream answered %v", err)
+	}
+	for _, p := range []struct {
+		addr uint16
+		n    int
+		st   byte
+	}{{0x01F0, 32, a2mon.StSelf}, {0x8FF0, 32, a2mon.StSelf}, {0xBFF0, 32, a2mon.StIOProt}, {0xFFF0, 32, a2mon.StBadLen}} {
+		_, err := c.Do(a2mon.CmdHS, []byte{a2mon.HSWBegin, byte(p.addr), byte(p.addr >> 8), byte(p.n), byte(p.n >> 8)})
+		if !isStatus(err, p.st) {
+			return fmt.Errorf("WBEGIN $%04X+%d answered %v, want status %d", p.addr, p.n, err, p.st)
+		}
+	}
+	return nil
+}
+
+func isStatus(err error, st byte) bool {
+	var se *a2mon.StatusError
+	return errors.As(err, &se) && se.Status == st
+}
+
 func echoOnce(c *a2mon.Client, data []byte) error {
 	got, err := c.Do(a2mon.CmdEcho, data)
 	if err != nil {
@@ -825,15 +987,55 @@ func soak(c *a2mon.Client, count int) error {
 }
 
 type benchRow struct {
-	Name    string  `json:"name"`
-	Bytes   int     `json:"bytes"`
-	Seconds float64 `json:"seconds"`
-	Rate    float64 `json:"bytes_per_second"`
+	Host    hostCost `json:"host"`
+	Name    string   `json:"name"`
+	Bytes   int      `json:"bytes"`
+	Seconds float64  `json:"seconds"`
+	Rate    float64  `json:"bytes_per_second"`
+}
+
+// Write tests use only [scratchBase, scratchBase+scratchLen): the hi-res
+// pages, free while the monitor runs from Applesoft. withScratch saves
+// the original bytes (also to a file) and restores them afterwards with a
+// streamed write and a VERIFY CRC.
+const (
+	scratchBase = 0x2000
+	scratchLen  = 0x4000
+)
+
+var wireRate = 9600 // set after negotiation; sizes WACK deadlines
+var benchIRQ string // the adapter's USB controller, for host-cost rows
+var scratchSaveDir string // every scratch backup is also written here (-o directory)
+
+func withScratch(c *a2mon.Client, saveDir string, fn func() error) (failure error) {
+	orig, err := c.ReadStream(scratchBase, scratchLen, false)
+	if err != nil {
+		return fmt.Errorf("scratch backup: %w", err)
+	}
+	if saveDir != "" {
+		name := filepath.Join(saveDir, fmt.Sprintf("scratch-%04X-%s.bin", scratchBase, time.Now().Format("150405")))
+		if err := os.WriteFile(name, orig, 0o644); err != nil {
+			return err
+		}
+	}
+	defer func() {
+		r, err := c.WriteStream(scratchBase, orig, wireRate, 0)
+		if err == nil && r.CRC != a2mon.CRC16(orig) {
+			err = errors.New("restore CRC differs")
+		}
+		if err != nil {
+			failure = errors.Join(failure, fmt.Errorf("SCRATCH RESTORE FAILED at $%04X (+%d): %w", scratchBase, scratchLen, err))
+			return
+		}
+		fmt.Printf("scratch $%04X-$%04X restored and verified (CRC %04X)\n", scratchBase, scratchBase+scratchLen-1, r.CRC)
+	}()
+	return fn()
 }
 
 func bench(c *a2mon.Client, count int) ([]benchRow, error) {
 	var rows []benchRow
 	measure := func(name string, bytesPer int, fn func() error) error {
+		h0 := sampleHost(benchIRQ)
 		start := time.Now()
 		for i := 0; i < count; i++ {
 			if err := fn(); err != nil {
@@ -841,9 +1043,9 @@ func bench(c *a2mon.Client, count int) ([]benchRow, error) {
 			}
 		}
 		s := time.Since(start).Seconds()
-		r := benchRow{Name: name, Bytes: bytesPer * count, Seconds: s, Rate: float64(bytesPer*count) / s}
+		r := benchRow{Name: name, Bytes: bytesPer * count, Seconds: s, Rate: float64(bytesPer*count) / s, Host: h0.to(sampleHost(benchIRQ))}
 		rows = append(rows, r)
-		fmt.Printf("%-24s %8d B %8.3f s %9.1f B/s\n", name, r.Bytes, s, r.Rate)
+		fmt.Printf("%-24s %8d B %8.3f s %9.1f B/s  host %5.1f%% CPU %6.0f usb irq/s\n", name, r.Bytes, s, r.Rate, r.Host.CPUPercent, r.Host.IRQPerSec)
 		return nil
 	}
 	one := []byte{0x55}
@@ -851,7 +1053,19 @@ func bench(c *a2mon.Client, count int) ([]benchRow, error) {
 	for i := range big {
 		big[i] = byte(i)
 	}
-	const scratch = 0x4000
+	pattern := func(n, seed int) []byte {
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = byte(i*29 + seed + i>>8)
+		}
+		return b
+	}
+	streamWrite := func(n int) func() error {
+		return func() error {
+			_, err := c.WriteStream(scratchBase, pattern(n, n), wireRate, 0)
+			return err
+		}
+	}
 	steps := []struct {
 		name string
 		n    int
@@ -859,8 +1073,12 @@ func bench(c *a2mon.Client, count int) ([]benchRow, error) {
 	}{
 		{"echo 1 byte", 1, func() error { return echoOnce(c, one) }},
 		{"echo 249 per direction", len(big), func() error { return echoOnce(c, big) }},
-		{"write 247", 247, func() error { return c.Poke(scratch, big[:247], false) }},
-		{"read 249 (PEEK)", 249, func() error { _, err := c.Peek(scratch, 249, false); return err }},
+		{"write 247 (POKE)", 247, func() error { return c.Poke(scratchBase, big[:247], false) }},
+		{"read 249 (PEEK)", 249, func() error { _, err := c.Peek(scratchBase, 249, false); return err }},
+		{"stream write 247", 247, streamWrite(247)},
+		{"stream write 1024", 1024, streamWrite(1024)},
+		{"stream write 4096", 4096, streamWrite(4096)},
+		{"stream write 16384", 16384, streamWrite(16384)},
 		{"stream read 4096", 4096, func() error { _, err := c.ReadStream(0x0800, 4096, false); return err }},
 		{"stream read 16384", 16384, func() error { _, err := c.ReadStream(0x0800, 16384, false); return err }},
 	}
@@ -878,6 +1096,26 @@ func hexArg(s string) uint16 {
 	return uint16(n)
 }
 
+var cleanups []func()
+
+func atExit(f func()) { cleanups = append(cleanups, f) }
+
+// runCleanups restores adapter settings and releases the lock, newest
+// first; fatal and failing reports call it before os.Exit.
+func runCleanups() {
+	for i := len(cleanups) - 1; i >= 0; i-- {
+		cleanups[i]()
+	}
+	cleanups = nil
+}
+
+func defaultLock() string {
+	if p := os.Getenv("A2_SERIAL_LOCK"); p != "" {
+		return p
+	}
+	return "build/run/physical-serial.lock"
+}
+
 func check(err error) {
 	if err != nil {
 		fatal(err)
@@ -886,6 +1124,7 @@ func check(err error) {
 
 func fatal(err error) {
 	fmt.Fprintln(os.Stderr, "a2hs:", err)
+	runCleanups()
 	os.Exit(1)
 }
 
