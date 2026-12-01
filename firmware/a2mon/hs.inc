@@ -1,0 +1,712 @@
+; hs.inc -- EXPERIMENTAL high-speed SSC transport for the diskless A2MON
+; (HIGHSPEED builds only; requires DISKLESS, DASHBOARD, STREAMCRC and
+; BAUD_SWITCH). Research, budgets and the physical qualification plan:
+; docs/research/ssc-115200.md.
+;
+; What it adds, and only this:
+;  - A byte-time engine for receive and transmit. At 115200 8N1 a
+;    character lasts 10 / 115200 s = 86.8 us = 88.6 cycles of the IIe's
+;    1.0205 MHz average clock. The 6551 holds one received byte, so every
+;    byte must be taken before the next one completes. The loops below
+;    decode escapes and fold a table-driven CRC-16/CCITT-FALSE into each
+;    byte as it arrives (no per-frame CRC pass) and transmit with the CRC
+;    inline. Dashboard counters are added per frame, not per byte.
+;  - Baud prepare v2: cmd $0E subcommand 1 with nonce(4), control(1),
+;    engine flags(1). Control $1F (19200) or $10 (baud select 0000,
+;    "16x external clock": XTAL1/16 = 115200 on the SSC's 1.8432 MHz
+;    crystal). The 5-byte v1 prepare still means 19200 on the old engine.
+;  - Command $11: INFO (0), streamed READ (1) and dashboard REDRAW (2).
+;
+; Cycle counts are NMOS 6502 datasheet values. Absolute,Y and (zp),Y loads
+; add one cycle on a page crossing; the CRC tables are page aligned so
+; their indexed loads never cross. Counts in [brackets] are cumulative
+; from the cycle the status read returns RDRF.
+
+HS_CMD     = $11
+HS_V       = 1                  ; HS command version (INFO byte)
+HS_CTRL_19200  = $1F            ; 1 stop, 8 data, RCS=1, SBR=1111
+HS_CTRL_115200 = $10            ; 1 stop, 8 data, RCS=1, SBR=0000
+HS_ENGINE  = $01                ; flag: use the byte-time engine
+HS_RTSGATE = $02                ; flag: deassert RTS around idle dashboard draws
+HS_CMD_RTSOFF = $03             ; DTR on, RX IRQ off, TIC=00: RTS high
+HS_GATE_QUIET = 28              ; 28 * 13 = 364 cycles = 4.1 characters at 115200
+HS_CHUNK   = 247                ; data bytes per streamed READ frame
+; Receive deadline: the 6551 holds one received byte. It must be read
+; before the next character completes, 88.6 cycles after RDRF when the
+; sender runs back to back (MAME starts copying the next byte into the
+; data register ~86 cycles after RDRF). Every path that can run while a
+; byte waits is kept under ~80 cycles from RDRF to the data read.
+;
+; Idle tick: every 256 idle polls (256 * 17 = 4,352 cycles) the hunting
+; loop calls hs_idle. Its fast path is 20 cycles. Every 256th tick
+; (~1.12 M cycles = 1.09 s) the slow path checks Escape and the watchdog
+; (~40 cycles), and is deferred whenever a byte is already waiting.
+HS_WD      = 25                 ; idle watchdog: ~29 s in MAME (26 ticks measured 30.2 s; base: 28.4-28.7 s)
+HS_PEND    = 6                  ; pending-confirm budget: 6.6-7.8 s by tick phase (base: 6.7-6.8 s measured)
+HS_TXWD    = 600                ; transmit stall bound per frame: 600 * ~4,352 cycles = ~2.6 s
+
+        .export hs_recv, hs_rxdone, hs_serve, hs_txframe, hs_txrun, hs_txend
+        .export hs_putraw, hs_read, hs_watch, hs_idle, hs_crchi, hs_crclo
+        .export hs_active, hs_flags, rate_target, rxbuf, txbuf, served, leave
+
+        .segment "CODE"
+
+hs_init:
+        lda #0
+        sta hs_active
+        sta hs_flags
+        sta hs_nframes
+        sta hs_nframes+1
+        sta hs_nerr
+        sta hs_nerr+1
+        lda #HS_CTRL_19200
+        sta rate_target
+        rts
+
+; Prepare v1 (LEN 5) means 19200 on the old engine. Prepare v2 (LEN 7)
+; carries control and engine flags after the nonce. C set = refused.
+hs_prepare:
+        lda #HS_CTRL_19200
+        ldx #0
+        ldy rxbuf+2
+        cpy #7
+        bne @set
+        lda rxbuf+9
+        and #HS_ENGINE|HS_RTSGATE
+        tax
+        lda rxbuf+8
+        cmp #HS_CTRL_19200
+        beq @set
+        cmp #HS_CTRL_115200
+        beq @set
+        sec
+        rts
+@set:   sta rate_target
+        stx hs_flags
+        clc
+        rts
+
+; Called by rate_start after the control register changed.
+hs_switched:
+        lda #0
+        sta hs_active
+        lda rate_target
+        cmp #HS_CTRL_19200
+        beq :+
+        lda #HS_ENGINE          ; 115200 is only usable with the engine
+        ora hs_flags
+        sta hs_flags
+:       lda hs_flags
+        and #HS_ENGINE
+        sta hs_active
+        lda #HS_PEND            ; persistent budget while confirmation pends
+        sta hs_pend
+        rts
+
+; Row 1 baud label (A2TOP) for the active rate.
+rate_show:
+        jsr top_baud
+; Row 1 baud field: top_baud prints " 9600 " or "19200 "; overwrite the
+; same six cells when the active rate is 115200.
+hs_label:
+        lda top_enabled
+        beq @done
+        lda rate_state
+        beq @done
+        lda rate_target
+        cmp #HS_CTRL_115200
+        bne @done
+        ldx #5
+@l:     lda hs_115200,x
+        ora #$80
+        sta $048C,x
+        dex
+        bpl @l
+@done:  rts
+
+; --------------------------------------------------------------- serve
+; Replaces serve's per-byte path while hs_active. Receives one complete,
+; CRC-valid request, executes or replays it and returns to served.
+hs_serve:
+        lda #HS_WD
+        sta hs_wd
+        lda #0                  ; first idle tick only after 256 polls: the
+        sta hs_tick             ; reply's last two characters have drained
+        jsr hs_recv
+        inc hs_nframes
+        bne :+
+        inc hs_nframes+1
+:       jsr handle
+        jmp served
+
+; hs_recv: hunt for $7E, then receive SEQ CMD LEN PAYLOAD CRCLO CRCHI.
+; Exit: frame in rxbuf, rlen = LEN+5, crc = CRC16(SEQ..PAYLOAD) and equal
+; to the trailer. Bad length, bad CRC and UART errors are counted and the
+; receiver hunts again. Watchdog expiry and Escape leave to Applesoft.
+hs_recv:
+@hunt:  lda ACIA_STAT           ; 4
+        and #$0F                ; 2   RDRF + OVRN/FE/PE
+        beq @hidle              ; 2/3
+        cmp #$08                ; 2
+        bne @herr               ; 2
+        lda ACIA_DATA           ; 4   [16]
+        cmp #$7E                ; 2
+        bne @hunt               ; 2/3 noise between frames is ignored
+@start: ldy #$FF                ; 2   a raw $7E always (re)starts a frame
+        sty crc                 ; 3   CRC init $FFFF
+        sty crc+1               ; 3
+        sty hs_body             ; 4   hash everything until LEN is known
+        iny                     ; 2   Y = 0
+        sty hs_esc              ; 4
+        lda #3                  ; 2
+        sta hs_end              ; 4   first stop: after SEQ CMD LEN [46 from $7E]
+@poll:  lda ACIA_STAT           ; 4
+        and #$0F                ; 2
+        beq @bidle              ; 2/3
+        cmp #$08                ; 2
+        bne @berr               ; 2
+        lda ACIA_DATA           ; 4   [16]
+        cmp #$7E                ; 2
+        beq @start              ; 2
+        cmp #$7D                ; 2
+        beq @esc                ; 2   [24]
+@store: sta rxbuf,y             ; 5   [29]
+        cpy hs_body             ; 4
+        bcs @trail              ; 2   [35] CRC trailer bytes are not hashed
+        eor crc+1               ; 3   table CRC-16/CCITT-FALSE, MSB first:
+        tax                     ; 2     i = hi ^ b
+        lda crc                 ; 3     hi = lo ^ T_hi[i]
+        eor hs_crchi,x          ; 4
+        sta crc+1               ; 3
+        lda hs_crclo,x          ; 4     lo = T_lo[i]
+        sta crc                 ; 3   [57]
+@trail: iny                     ; 2
+        cpy hs_end              ; 4
+        bne @poll               ; 3   [66] per body byte, then <=17 waiting
+        cpy #3                  ; 2   reached a stop: header or frame end
+        beq @len                ; 2/3
+        jmp hs_rxdone
+; Idle iterations cost 4+2+3+5+3 = 17 cycles, so a byte that arrives just
+; after a status read is seen at most 17 cycles late. Every 256 idle
+; iterations (~4,350 cycles) the slow bookkeeping runs (~40 cycles, or a
+; gated dashboard field while hunting). Stubs sit mid-routine so every
+; branch stays in range.
+@hidle: dec hs_tick             ; 5
+        bne @hunt               ; 3
+        jsr hs_idle
+        jmp @hunt
+@bidle: dec hs_tick
+        bne @poll
+        jsr hs_watch
+        jmp @poll
+@eidle: dec hs_tick
+        bne @e1
+        jsr hs_watch
+        jmp @e1
+@herr:  jsr hs_uarterr
+        jmp @hunt
+@berr:  jsr hs_uarterr          ; overrun/framing: the frame is lost
+        jmp @hunt
+; LEN byte stored: [66] + 28 = 94 cycles for this one byte. The overshoot
+; of ~6 cycles is absorbed by the next byte's slack (deadline ~80 cycles
+; after its RDRF; every later body byte takes 66 of 88.6).
+@len:   lda rxbuf+2             ; 4
+        cmp #MAXLEN+1           ; 2
+        bcs @badlen             ; 2
+        adc #3                  ; 2   C clear: SEQ CMD LEN, no trailer
+        sta hs_body             ; 4
+        adc #2                  ; 2
+        sta hs_end              ; 4
+        jmp @poll               ; 3
+@esc:   inc hs_esc              ; 6   [30]
+@e1:    lda ACIA_STAT           ; 4
+        and #$0F                ; 2
+        beq @eidle              ; 2/3
+        cmp #$08                ; 2
+        bne @berr               ; 2
+        lda ACIA_DATA           ; 4   [16]
+        cmp #$7E                ; 2   even after $7D, a raw $7E restarts
+        bne @unesc              ; 3
+        jmp @start
+@unesc: eor #$20                ; 2
+        jmp @store              ; 3   [26], then 66-24 more = 68 total
+@badlen:
+        jmp hs_rxbad
+
+; Frame end (Y = LEN+5): check the trailer, count raw bytes, return to
+; hs_serve. A bad trailer counts and hunts again.
+hs_rxdone:
+        sty rlen
+        lda crc
+        cmp rxbuf-2,y
+        bne hs_rxbad
+        lda crc+1
+        cmp rxbuf-1,y
+        bne hs_rxbad
+        lda hs_esc              ; raw bytes = $7E + rlen + escapes (<= 511)
+        clc
+        adc rlen
+        bcc @c1
+        topinc top_rx+1, 3
+@c1:    clc
+        adc #1
+        bcc @c2
+        topinc top_rx+1, 3
+@c2:    sta cnt
+        topadd top_rx
+        rts
+hs_rxbad:
+        topinc top_crc, 2
+        inc hs_nerr
+        bne :+
+        inc hs_nerr+1
+:       inc nbad
+        bne :+
+        inc nbad+1
+:       jmp hs_recv
+
+; A UART error status: read the data register to clear RDRF and count.
+hs_uarterr:
+        tax
+        lda ACIA_DATA
+        topinc top_uart, 2
+        txa
+        and #$04
+        beq @n
+        topinc top_overrun, 2
+@n:     inc nbad
+        bne :+
+        inc nbad+1
+:       rts
+
+; Between frames: (opt-in) one RTS-gated field, then the watchdog tick.
+; A waiting byte always wins: return to hs_recv at once.
+hs_idle:
+        lda hs_flags            ; 4
+        and #HS_RTSGATE         ; 2
+        beq hs_watch            ; 3
+        lda top_enabled
+        beq hs_watch
+        lda ACIA_STAT           ; a frame is starting: no draw now
+        and #$08
+        bne @done
+        lda #HS_CMD_RTSOFF      ; host CTS off: a correctly configured
+        sta ACIA_CMD            ; sender stops at a character boundary
+; A character may already be on the wire, and a USB adapter may send a
+; few more after CTS drops. Draw only after the line has been quiet for
+; HS_GATE_QUIET polls of 13 cycles; any arrival cancels this draw and
+; returns at once (RDRF to data read: <= 13 + 6 + 6 + 3 + 16 = 44 cycles).
+        ldx #HS_GATE_QUIET
+@quiet: lda ACIA_STAT           ; 4
+        and #$08                ; 2
+        bne @abort              ; 2
+        dex                     ; 2
+        bne @quiet              ; 3
+        jsr top_tick            ; one field, 338-651 cycles, line held
+        lda #$0B                ; RTS low: the next character needs a full
+        sta ACIA_CMD            ; character time (88 cycles) to arrive
+        jmp hs_watch
+@abort: lda #$0B
+        sta ACIA_CMD
+@done:  rts
+
+; Watchdog tick: 6 + 2 + 6 = 14 cycles (+6 JSR) on 255 of 256 calls.
+hs_watch:
+        dec hs_wdlo             ; 6
+        beq @slow               ; 2
+        rts                     ; 6
+@slow:  lda ACIA_STAT           ; a byte is waiting: try again next tick
+        and #$08
+        beq @go
+        inc hs_wdlo
+        rts
+@go:    lda $C000               ; local Escape
+        cmp #$9B
+        bne @dog
+        bit $C010
+        jmp leave
+; While confirmation is pending the budget is persistent (like rate_rx);
+; otherwise it restarts with each complete frame (hs_serve).
+@dog:   lda rate_state
+        cmp #1
+        beq @pend
+        dec hs_wd
+        beq @out
+        rts
+@pend:  dec hs_pend
+        beq @out
+        rts
+@out:   jmp leave
+
+; -------------------------------------------------------------- transmit
+; hs_txframe: send txbuf (txbuf[2] = len) as one v1 frame.
+hs_txframe:
+        lda #<txbuf
+        sta hs_src
+        lda #>txbuf
+        sta hs_src+1
+        lda txbuf+2
+        clc
+        adc #3
+        sta cnt
+        jsr hs_txbegin
+        jsr hs_txrun
+        jmp hs_txend
+
+; Frame start: $7E, CRC init, counters.
+hs_txbegin:
+        lda #0
+        sta hs_esc
+        lda #<HS_TXWD
+        sta hs_txwd
+        lda #>HS_TXWD
+        sta hs_txwd+1
+        lda #$FF
+        sta crc
+        sta crc+1
+        lda #$7E
+        jmp hs_putraw
+
+; Send cnt bytes from (hs_src),y starting at Y = 0, hashing each.
+; Per byte: 32 (load + CRC) + 6 (JSR) + 9 (escape test) + 26 (TDRE,
+; store, RTS) + 8 (loop) = 81 cycles < 88.6, so the transmitter never
+; idles between characters. The TDRE wait absorbs the remainder.
+hs_txrun:
+        ldy #0
+@l:     lda (hs_src),y          ; 5
+        eor crc+1               ; 3
+        tax                     ; 2
+        lda crc                 ; 3
+        eor hs_crchi,x          ; 4
+        sta crc+1               ; 3
+        lda hs_crclo,x          ; 4
+        sta crc                 ; 3
+        lda (hs_src),y          ; 5   [32]
+        jsr hs_putesc           ; 6+9+26
+        iny                     ; 2
+        cpy cnt                 ; 3
+        bne @l                  ; 3
+        rts
+
+; Frame end: CRC low, CRC high, then add raw bytes to the TX counter.
+hs_txend:
+        lda crc
+        jsr hs_putesc
+        lda crc+1
+        jsr hs_putesc
+        lda cnt
+        clc
+        adc #3                  ; $7E + two CRC bytes
+        bcc @c1
+        topinc top_tx+1, 3
+@c1:    clc
+        adc hs_esc
+        bcc @c2
+        topinc top_tx+1, 3
+@c2:    sta cnt
+        topadd top_tx
+        rts
+
+hs_putesc:
+        cmp #$7E                ; 2
+        beq @e                  ; 2
+        cmp #$7D                ; 2
+        bne hs_putraw           ; 3
+@e:     inc hs_esc
+        pha
+        lda #$7D
+        jsr hs_putraw
+        pla
+        eor #$20
+hs_putraw:
+        sta hs_txb              ; 4
+@w:     lda ACIA_STAT           ; 4
+        and #$10                ; 2   TDRE (SY6551: reliable; see research)
+        beq @wait               ; 2
+        lda hs_txb              ; 4
+        sta ACIA_DATA           ; 4
+        rts                     ; 6
+; The peer may hold CTS (the 6551 then stops transmitting). Bound the wait
+; per frame and return to Applesoft like the base build's TX_BLOCKS.
+@wait:  dec hs_tick
+        bne @w
+        jsr hs_txwatch
+        jmp @w
+hs_txwatch:
+        lda $C000
+        cmp #$9B
+        bne :+
+        bit $C010
+        jmp leave
+:       lda hs_txwd
+        bne :+
+        dec hs_txwd+1
+:       dec hs_txwd
+        lda hs_txwd
+        ora hs_txwd+1
+        bne :+
+        jmp leave
+:       rts
+
+; ---------------------------------------------------------------- $11
+cmd_hs:
+        lda rxbuf+2
+        beq @bad
+        lda rxbuf+3
+        beq hs_info
+        cmp #1
+        beq hs_read_j
+        cmp #2
+        beq hs_redraw
+@bad:   lda #ST_BADLEN
+        jmp reply
+hs_read_j:
+        jmp hs_read
+
+; INFO -> version, engine active, flags, target control, active control,
+;         frames (16), CRC/length errors (16), image size (16)
+hs_info:
+        lda rxbuf+2
+        cmp #1
+        bne @bad
+        lda #HS_V
+        sta txbuf+4
+        lda hs_active
+        sta txbuf+5
+        lda hs_flags
+        sta txbuf+6
+        lda rate_target
+        sta txbuf+7
+        lda ACIA_CTRL
+        sta txbuf+8
+        lda hs_nframes
+        sta txbuf+9
+        lda hs_nframes+1
+        sta txbuf+10
+        lda hs_nerr
+        sta txbuf+11
+        lda hs_nerr+1
+        sta txbuf+12
+        lda #<(mon_end-start)
+        sta txbuf+13
+        lda #>(mon_end-start)
+        sta txbuf+14
+        lda #12
+        sta tlen
+        lda #ST_OK
+        jmp reply
+@bad:   lda #ST_BADLEN
+        jmp reply
+
+; REDRAW: paint every dashboard field now. The host is waiting for this
+; reply, so the line is quiet while the 338-651 cycle field draws run.
+hs_redraw:
+        lda rxbuf+2
+        cmp #1
+        bne @bad
+        lda top_enabled
+        beq @off
+        lda #0
+        sta top_index
+@f:     jsr top_tick
+        lda top_index
+        cmp #top_fields_end-top_fields
+        bcc @f
+        jsr top_baud
+        jsr hs_label
+        lda #ST_OK
+        jmp reply
+@off:   lda #ST_UNAVAIL
+        jmp reply
+@bad:   lda #ST_BADLEN
+        jmp reply
+
+; READ addr(2) len(2, 1-65535 or 0 = 65536 refused) flags(1): reply with
+; consecutive frames [status 0][offset lo hi][data <= 247] for the whole
+; range, back to back. The final frame is the normal cached reply, so a
+; retried request with the same SEQ replays only that frame; the host
+; asks again with a new SEQ for any missing offsets instead.
+hs_read:
+        lda rxbuf+2
+        cmp #6
+        bne @badlen
+        lda rxbuf+4
+        sta ptr
+        lda rxbuf+5
+        sta ptr+1
+        lda rxbuf+6
+        sta hs_left
+        lda rxbuf+7
+        sta hs_left+1
+        ora hs_left
+        beq @badlen
+        ; end = ptr + len - 1, no wrap past $FFFF
+        lda hs_left
+        sec
+        sbc #1
+        sta endlo
+        lda hs_left+1
+        sbc #0
+        sta endhi
+        lda endlo
+        clc
+        adc ptr
+        sta endlo
+        lda endhi
+        adc ptr+1
+        sta endhi
+        bcs @badlen
+        lda rxbuf+8
+        and #1
+        bne @range              ; allow_io
+        lda ptr+1               ; overlap with $C000-$CFFF?
+        cmp #$D0
+        bcs @range
+        lda endhi
+        cmp #$C0
+        bcc @range
+        lda #ST_IOPROT
+        jmp reply
+@badlen:
+        lda #ST_BADLEN
+        jmp reply
+@range: lda #0
+        sta hs_off
+        sta hs_off+1
+@frame: lda hs_left+1           ; chunk = min(left, HS_CHUNK)
+        bne @full
+        lda hs_left
+        cmp #HS_CHUNK+1
+        bcc @part
+@full:  lda #HS_CHUNK
+@part:  sta hs_n
+        clc
+        adc #3                  ; status + offset
+        sta txbuf+2
+        lda #ST_OK
+        sta txbuf+3
+        lda hs_off
+        sta txbuf+4
+        lda hs_off+1
+        sta txbuf+5
+        lda #<txbuf
+        sta hs_src
+        lda #>txbuf
+        sta hs_src+1
+        lda hs_n
+        cmp hs_left
+        bne @mid
+        lda hs_left+1
+        bne @mid
+; Last frame: copy the chunk into txbuf BEFORE sending, so it is also the
+; cached reply for a same-SEQ retry. Copying after the final byte would
+; keep the CPU away from the UART just as the host's next request can
+; arrive (3,200 cycles = 36 characters at 115200).
+        ldy #0
+@c:     lda (ptr),y
+        sta txbuf+6,y
+        iny
+        cpy hs_n
+        bne @c
+        lda hs_n
+        clc
+        adc #6
+        sta cnt
+        jsr hs_txbegin
+        jsr hs_txrun            ; header and data from txbuf
+        jsr hs_txend            ; counts cnt + 3 + escapes
+        lda hs_n
+        sta cnt
+        topadd top_reads
+        lda hs_n
+        clc
+        adc #3
+        sta tlen
+        pla                     ; drop handle's return: the frame is out
+        pla
+        rts                     ; back to served (via hs_serve/serve)
+; Middle frames: header from txbuf, data straight from memory.
+@mid:   lda #6
+        sta cnt
+        jsr hs_txbegin
+        jsr hs_txrun
+        lda ptr
+        sta hs_src
+        lda ptr+1
+        sta hs_src+1
+        lda hs_n
+        sta cnt
+        jsr hs_txrun
+        lda hs_n                ; hs_txend counts cnt + 3 + escapes
+        clc
+        adc #6
+        sta cnt
+        jsr hs_txend
+        lda hs_n
+        sta cnt
+        topadd top_reads
+        lda ptr
+        clc
+        adc hs_n
+        sta ptr
+        bcc :+
+        inc ptr+1
+:       lda hs_off
+        clc
+        adc hs_n
+        sta hs_off
+        bcc :+
+        inc hs_off+1
+:       lda hs_left
+        sec
+        sbc hs_n
+        sta hs_left
+        bcs :+
+        dec hs_left+1
+:       jmp @frame
+
+        .segment "RODATA"
+hs_115200: .byte "115200"
+
+; CRC-16/CCITT-FALSE byte table, computed by the assembler:
+; T[i] = 8 shift/xor steps of (i << 8), poly $1021. Page aligned (HSTAB in
+; diskless.cfg) so indexed loads never take the page-crossing cycle.
+        .segment "HSTAB"
+hs_crchi:
+.repeat 256, I
+        .scope
+        c .set I << 8
+        .repeat 8
+        c .set ((c << 1) .bitxor (((c & $8000) <> 0) * $1021)) & $FFFF
+        .endrepeat
+        .byte >c
+        .endscope
+.endrepeat
+hs_crclo:
+.repeat 256, I
+        .scope
+        c .set I << 8
+        .repeat 8
+        c .set ((c << 1) .bitxor (((c & $8000) <> 0) * $1021)) & $FFFF
+        .endrepeat
+        .byte <c
+        .endscope
+.endrepeat
+
+        .segment "DATA"
+hs_active:  .res 1              ; nonzero: serve and txframe use this engine
+hs_flags:   .res 1              ; HS_ENGINE | HS_RTSGATE from prepare v2
+rate_target: .res 1             ; control value for rate_start
+hs_end:     .res 1
+hs_body:    .res 1
+hs_esc:     .res 1
+hs_txb:     .res 1
+hs_wd:      .res 1              ; idle watchdog, slow ticks
+hs_wdlo:    .res 1              ; fast ticks per slow tick
+hs_pend:    .res 1              ; pending-confirm budget, slow ticks
+hs_txwd:    .res 2              ; transmit stall bound, fast units
+hs_left:    .res 2
+hs_off:     .res 2
+hs_n:       .res 1
+hs_nframes: .res 2
+hs_nerr:    .res 2

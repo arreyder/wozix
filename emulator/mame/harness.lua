@@ -33,6 +33,12 @@
 --                   jumper via a MAME cfg file; the harness verifies it.
 --   A2_RW_BANKS     N: mask RamWorks bank numbers to N banks (test model)
 --   A2_NMOS_MONITOR raw file staged at $6000 for NMOS foreground tests
+--   A2_SSC_FOLLOW_BAUD N: retune slot N's null modem to the rate written
+--                   to the 6551 control register (baud negotiation tests);
+--                   result.json "baud_changes" lists [rate, emu_time]
+--   A2_SSC_FLOW     "N:rts": slot N's null modem honours the 6551 RTS line
+--   A2_DEBUG_SSC    "1": print slot 3 6551 command writes and status reads
+--                   showing OVRN (emulated cycle, PC) to the MAME log
 --   A2_CAPS         "off": release the IIe Caps Lock (a TOGGLE field that
 --                   MAME powers up engaged) with a simulated key press
 --   A2_MARK         hex address of the timing-mark byte (default 037C). Every
@@ -276,6 +282,60 @@ if rw_banks then
     function(offset, data, mask) return data & m end)
 end
 
+-- A2_SSC_FOLLOW_BAUD=N (slot N): retune MAME's null modem whenever the
+-- program writes the slot N 6551 control register. This stands in for the
+-- host changing its FTDI rate during A2MON baud negotiation; over the TCP
+-- bitbanger the host side has no rate of its own. Control bits 0-3 select
+-- the rate; 0000 ("16x external clock") is XTAL1/16 = 115200 in MAME's
+-- model (an assumption MAME's mos6551.cpp itself labels unknown for a
+-- crystal, see docs/research/ssc-115200.md). Every applied change is logged.
+local follow_slot = tonumber(os.getenv("A2_SSC_FOLLOW_BAUD") or "")
+local baud_log = {}
+if follow_slot then
+  local tag = string.format(":sl%d:ssc:rs232:null_modem:", follow_slot)
+  local tx = machine.ioport.ports[tag .. "RS232_TXBAUD"]
+  local rx = machine.ioport.ports[tag .. "RS232_RXBAUD"]
+  if not (tx and rx) then error("A2_SSC_FOLLOW_BAUD: no null modem on slot " .. follow_slot) end
+  local function field(port)
+    for _, f in pairs(port.fields) do return f end
+  end
+  local txf, rxf = field(tx), field(rx)
+  local by_rate = {}
+  for value, name in pairs(txf.settings) do by_rate[tonumber(name)] = value end
+  local rates = { [0x0] = 115200, [0xE] = 9600, [0xF] = 19200 }
+  local ctrl = 0xC08B + follow_slot * 16
+  A2_FOLLOW_TAP = mem:install_write_tap(ctrl, ctrl, "a2lab_follow_baud",
+    function(offset, data, mask)
+      local rate = rates[data & 0x0F]
+      local v = rate and by_rate[rate]
+      if v and txf.user_value ~= v then
+        txf.user_value, rxf.user_value = v, v
+        baud_log[#baud_log + 1] = string.format("[%d,%.9f]", rate, machine.time:as_double())
+      end
+    end)
+end
+
+-- A2_SSC_FLOW=N:rts: MAME's null modem on slot N stops sending while the
+-- 6551 holds RTS high (it stops at a character boundary; a physical FTDI
+-- may send a few more characters, see docs/research/ssc-115200.md).
+local flow = os.getenv("A2_SSC_FLOW")
+if flow and flow ~= "" then
+  local slot, mode = flow:match("^(%d):(%a+)$")
+  local values = { off = 0, rts = 1, dtr = 2 }
+  local port = slot and machine.ioport.ports[string.format(":sl%s:ssc:rs232:null_modem:FLOW_CONTROL", slot)]
+  local field = port and port.fields["Flow Control"]
+  if not (field and values[mode]) then error("A2_SSC_FLOW: want N:off|rts|dtr with a null modem, got " .. flow) end
+  field.user_value = values[mode]
+  print(string.format("a2lab: flow control %s -> user_value %d, port %d", flow, field.user_value, port:read()))
+end
+
+if os.getenv("A2_DEBUG_SSC") == "1" then
+  local cyc = function() return math.floor(machine.time:as_double() * 1021800) end
+  A2_DBG_W = mem:install_write_tap(0xC0BA, 0xC0BA, "dbg_cmd", function(o, d, m)
+    print(string.format("CMD %02X @%d pc=%04X", d & 0xff, cyc(), cpu.state["PC"].value)) end)
+  A2_DBG_R = mem:install_read_tap(0xC0B9, 0xC0B9, "dbg_stat", function(o, d, m)
+    if (d & 0x04) ~= 0 then print(string.format("OVRN stat=%02X @%d pc=%04X", d & 0xff, cyc(), cpu.state["PC"].value)) end end)
+end
 -- Must be global: a collected tap/subscription handle removes itself.
 A2_MARK_TAP = mem:install_write_tap(mark_addr, mark_addr, "a2lab_marks",
   function(offset, data, mask)
@@ -351,9 +411,9 @@ local function capture()
   for _, l in ipairs(lines) do jl[#jl + 1] = json_str(l) end
   local f2 = io.open(out .. "/result.json", "w")
   f2:write(string.format(
-    '{"complete":%s,"frames":%d,"emu_time":%.6f,"cpu_clock":%d,"pc":%d,"mailbox_addr":%d,"mailbox":"%s","marks":[%s],"switches":{%s},"text40":[%s]}\n',
+    '{"complete":%s,"frames":%d,"emu_time":%.6f,"cpu_clock":%d,"pc":%d,"mailbox_addr":%d,"mailbox":"%s","marks":[%s],"baud_changes":[%s],"switches":{%s},"text40":[%s]}\n',
     complete and "true" or "false", frame, machine.time:as_double(), cpu_clock, cpu.state["PC"].value, mailbox,
-    table.concat(mb), table.concat(marks, ","), table.concat(sw, ","), table.concat(jl, ",")))
+    table.concat(mb), table.concat(marks, ","), table.concat(baud_log, ","), table.concat(sw, ","), table.concat(jl, ",")))
   f2:close()
 
   machine.video:snapshot()

@@ -34,6 +34,11 @@
         .error "STREAMCRC requires the diskless dashboard build"
 .endif
 .endif
+.ifdef HIGHSPEED
+.if (.not .defined(STREAMCRC)) .or (.not .defined(BAUD_SWITCH))
+        .error "HIGHSPEED requires the streaming, baud-capable dashboard build"
+.endif
+.endif
 
 ; Preserve the CMOS encodings in the existing builds.
 .macro branch target
@@ -148,6 +153,10 @@ waitstat: .res 1
 .ifdef DASHBOARD
 top_ptr: .res 2
 top_backup: .res 2
+.endif
+.ifdef HIGHSPEED
+hs_src: .res 2                  ; hs.inc transmit source pointer
+hs_tick: .res 1                 ; hs.inc poll divider
 .endif
 .endif
 
@@ -452,7 +461,17 @@ start:  php
 .ifdef BAUD_SWITCH
         jsr rate_init
 .endif
-serve:  lda #$08
+.ifdef HIGHSPEED
+        jsr hs_init
+.endif
+serve:
+.ifdef HIGHSPEED
+        lda hs_active
+        beq :+
+        jmp hs_serve            ; byte-time engine (hs.inc)
+:
+.endif
+        lda #$08
         sta waitmask
         lda #IDLE_BLOCKS
         jsr ready
@@ -482,6 +501,7 @@ serve:  lda #$08
         jsr feed
         bcc serve
         jsr frame
+served:
 .ifdef BAUD_SWITCH
         lda rate_change
         beq :+
@@ -926,6 +946,12 @@ crcbyte:
 ; ---------------------------------------------------------------- transmit
 ; txframe: send txbuf as SEQ CMD LEN PAYLOAD (txbuf[2] = len) + CRC.
 txframe:
+.ifdef HIGHSPEED
+        lda hs_active
+        beq :+
+        jmp hs_txframe
+:
+.endif
         lda #$7E
         jsr putraw
         lda txbuf+2
@@ -1027,6 +1053,12 @@ dispatch:
         cmp #RATE_CMD
         beq cmd_rate_j
 .endif
+.ifdef HIGHSPEED
+        cmp #HS_CMD
+        bne :+
+        jmp cmd_hs
+:
+.endif
 .endif
         lda #ST_BADCMD
 reply:  sta txbuf+3
@@ -1105,7 +1137,11 @@ cmd_hello:
 .ifdef DASHBOARD
 .ifdef STREAMCRC
 .ifdef BAUD_SWITCH
+.ifdef HIGHSPEED
+        lda #30 | $40           ; bit 6: $11 HS command, prepare v2 (115200)
+.else
         lda #30
+.endif
 .else
         lda #14
 .endif
@@ -1619,6 +1655,9 @@ txbuf:  .res MAXLEN + 6
         .include "a2top.inc"
 .ifdef BAUD_SWITCH
         .include "baud.inc"
+.endif
+.ifdef HIGHSPEED
+        .include "hs.inc"
 .endif
         .segment "SCREEN"
 .endif

@@ -279,6 +279,7 @@ type emuCase struct {
 	Speed     int                          // throttle (x real time); networked cases need real time
 	MonExpect []string                     // substrings the selftest output must contain
 	MonReject []string                     // ...and must not contain
+	MonTool   string                       // host tool for Monitor cases (default a2mon)
 }
 
 var emuCases = []emuCase{
@@ -1324,7 +1325,11 @@ func runMonitorCase(ctx context.Context, c emuCase, opts emu.Options, res emuCas
 		"-o", p("build", "reports", c.Name+"-selftest.json")}, c.MonArgs...)
 	monCtx, stopMonitor := context.WithCancel(ctx)
 	defer stopMonitor()
-	mon := exec.CommandContext(monCtx, p("build", "tools", "a2mon"), append(args, "selftest")...)
+	tool := "a2mon"
+	if c.MonTool != "" {
+		tool = c.MonTool
+	}
+	mon := exec.CommandContext(monCtx, p("build", "tools", tool), append(args, "selftest")...)
 	mon.Stdout, mon.Stderr = &out, &out
 	if err := mon.Start(); err != nil {
 		return fail(err.Error())

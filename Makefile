@@ -277,6 +277,20 @@ $(BIN)/firmware/romcopy-stock-s%.bin: firmware/romdump/stock.s firmware/a2mon/di
 $(BIN)/firmware/romdump-0800.bin: firmware/romdump/romdump.s firmware/romdump/mon.cfg
 	@mkdir -p $(@D)
 	$(CL65) -t none --cpu 65SC02 -C firmware/romdump/mon.cfg -o $@ -m $(@:.bin=.map) $<
+# EXPERIMENTAL high-speed SSC monitor (docs/research/ssc-115200.md): the
+# baud-capable $9000 build plus hs.inc. Separate prerequisite lines keep
+# the shared firmware and emulator-test rules untouched.
+HS_IMAGE := $(BIN)/firmware/a2mon-top-hs-s$(SSC_SLOT).bin
+$(BIN)/firmware/a2mon-top-hs-s%.bin: firmware/a2mon/a2mon.s firmware/a2mon/a2top.inc firmware/a2mon/baud.inc firmware/a2mon/hs.inc firmware/a2mon/diskless.cfg
+	@mkdir -p $(@D)
+	$(CL65) -t none --cpu 6502 --asm-define DISKLESS --asm-define DASHBOARD --asm-define STREAMCRC --asm-define BAUD_SWITCH --asm-define HIGHSPEED --asm-define SLOT=$* -C firmware/a2mon/diskless.cfg -Wl -D,__MONBASE__=0x9000 -o $@ -m $(@:.bin=.map) -Ln $(@:.bin=.lbl) $<
+firmware: $(HS_IMAGE)
+emulator-test: $(BIN)/firmware/a2mon-top-hs-s3.bin
+.PHONY: hs-guard hs-profile
+hs-guard: $(BIN)/firmware/a2mon-nmos-s3.bin $(BIN)/firmware/a2mon-top-s3.bin $(BIN)/firmware/a2mon-top-baud-s3.bin ## Check the recovery, dashboard and 19200 images are byte-identical to their qualified builds
+	cd $(BIN)/firmware && sha256sum -c $(ROOT)/firmware/a2mon/qualified-s3.sha256
+hs-profile: $(BIN)/firmware/a2mon-top-hs-s3.bin $(TOOLS)/a2prof ## Cycle-profile the experimental high-speed engine in NMOS MAME
+	scripts/profile-hs.sh
 
 ##@ Graphics (ii-pix)
 .PHONY: iipix-demo
