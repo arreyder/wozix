@@ -18,6 +18,7 @@ zb_dlim:  .res 1
 zb_slim:  .res 1
 zb_base:  .res 2
 zb_t:     .res 2
+zb_atlim: .res 1
         .code
 _dec_run:
         lda _dec_src

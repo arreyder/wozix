@@ -31,8 +31,10 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	mrand "math/rand"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -101,6 +103,10 @@ func main() {
 	latency := fs.String("latency", "keep", "FTDI receive latency for this session: keep, 1 (ms, ASYNC_LOW_LATENCY) or default; restored on exit")
 	lockPath := fs.String("lock", defaultLock(), "flock held while this process owns the serial device (none: caller holds it)")
 	duration := fs.Duration("duration", 10*time.Second, "usbidle: measurement window")
+	zx02Path := fs.String("zx02", "", "zbench: ZX02 compressor (host)")
+	corpusDir := fs.String("corpus", "build/zbench/corpus", "zbench: corpus directory")
+	zitems := fs.String("items", "maux-kernel,maux-sh,src-asm,fs-blocks,mem-hires,net-pcap,random", "zbench: corpus items")
+	zblock := fs.Int("block", 4096, "zbench: uncompressed bytes per compressed block")
 	fs.Parse(os.Args[1:])
 	args := fs.Args()
 	if len(args) == 0 {
@@ -336,6 +342,13 @@ func main() {
 	switch args[0] {
 	case "selftest":
 		selftest(c, run, *count)
+		if *zx02Path != "" {
+			run("DECOMP 16 KiB, malformed and ranges", func() error {
+				return withStaging(c, func() error {
+					return withScratch(c, scratchSaveDir, func() error { return decompChecks(c, *zx02Path, *corpusDir) })
+				})
+			})
+		}
 		run("engine counters", func() error {
 			info, err := c.HSInfo()
 			rep.Info = info
@@ -483,6 +496,25 @@ func main() {
 			}
 			return nil
 		})
+		run("EXIT acknowledged at the fast rate", exit)
+	case "zbench":
+		// Raw vs ZX02-compressed streamed writes of real artifacts into
+		// scratch, staging at $8100-$8FFF (both restored afterwards).
+		var rows []zrow
+		run("compressed transfer bench", func() error {
+			return withStaging(c, func() error {
+				return withScratch(c, scratchSaveDir, func() (e error) {
+					rows, e = zbench(c, *zx02Path, *corpusDir, strings.Split(*zitems, ","), *zblock)
+					return
+				})
+			})
+		})
+		if *out != "" {
+			b, _ := json.MarshalIndent(rows, "", "  ")
+			os.WriteFile(strings.TrimSuffix(*out, ".json")+"-rows.json", b, 0o644)
+		}
+		run("A2TOP UART counters", func() error { return topClean(c) })
+		run("no host retries", func() error { return noRetries(retries) })
 		run("EXIT acknowledged at the fast rate", exit)
 	case "profile":
 		// A fixed workload between timing marks 1 and 2 ($037C): MAME's
@@ -1061,6 +1093,177 @@ func withScratch(c *a2mon.Client, saveDir string, fn func() error) (failure erro
 		fmt.Printf("scratch $%04X-$%04X restored and verified (CRC %04X)\n", scratchBase, scratchBase+scratchLen-1, r.CRC)
 	}()
 	return fn()
+}
+
+const (
+	stagingBase = 0x8100 // between A2TOP ($7000-$80FF) and this monitor ($9000)
+	stagingLen  = 0x0F00
+)
+
+// withStaging saves and restores the staging buffer like withScratch.
+func withStaging(c *a2mon.Client, fn func() error) (failure error) {
+	orig, err := c.ReadStream(stagingBase, stagingLen, false)
+	if err != nil {
+		return fmt.Errorf("staging backup: %w", err)
+	}
+	if scratchSaveDir != "" {
+		os.WriteFile(filepath.Join(scratchSaveDir, fmt.Sprintf("staging-%04X-%s.bin", stagingBase, time.Now().Format("150405"))), orig, 0o644)
+	}
+	defer func() {
+		if _, err := c.WriteStream(stagingBase, orig, wireRate, 0); err != nil {
+			failure = errors.Join(failure, fmt.Errorf("STAGING RESTORE FAILED at $%04X: %w", stagingBase, err))
+			return
+		}
+		fmt.Printf("staging $%04X-$%04X restored and verified\n", stagingBase, stagingBase+stagingLen-1)
+	}()
+	return fn()
+}
+
+type zrow struct {
+	Item          string  `json:"item"`
+	Bytes         int     `json:"bytes"`
+	RawSeconds    float64 `json:"raw_seconds"`
+	RawRate       float64 `json:"raw_bytes_per_second"`
+	ZSeconds      float64 `json:"zx02_seconds"`
+	ZRate         float64 `json:"zx02_bytes_per_second"`
+	WireBytes     int     `json:"zx02_wire_payload_bytes"`
+	RawBlocks     int     `json:"raw_fallback_blocks"`
+	Blocks        int     `json:"blocks"`
+	DecodeSeconds float64 `json:"decode_seconds"`
+	SendSeconds   float64 `json:"send_seconds"`
+	VerifySeconds float64 `json:"final_verify_seconds"`
+	DecodeRetries int     `json:"decode_retries"`
+}
+
+func zx02Compressor(zx02 string) (a2mon.Compressor, func(), error) {
+	tmp, err := os.MkdirTemp("", "a2hs-zx02-")
+	if err != nil {
+		return nil, nil, err
+	}
+	return func(b []byte) ([]byte, error) {
+		in, out := filepath.Join(tmp, "in"), filepath.Join(tmp, "out")
+		os.WriteFile(in, b, 0o644)
+		os.Remove(out)
+		if o, err := exec.Command(zx02, "-f", in, out).CombinedOutput(); err != nil {
+			return nil, fmt.Errorf("zx02: %v %s", err, o)
+		}
+		return os.ReadFile(out)
+	}, func() { os.RemoveAll(tmp) }, nil
+}
+
+// decompChecks: a compressed 16 KiB write of real source text; corrupted
+// streams must be refused or fail the block CRC, never land wrong; and
+// protected or overlapping ranges must be refused.
+func decompChecks(c *a2mon.Client, zx02, dir string) error {
+	comp, done, err := zx02Compressor(zx02)
+	if err != nil {
+		return err
+	}
+	defer done()
+	data, err := os.ReadFile(filepath.Join(dir, "src-asm.bin"))
+	if err != nil {
+		return err
+	}
+	data = data[:min(len(data), scratchLen)]
+	r, err := c.CompressedWrite(scratchBase, data, wireRate, 4096, stagingBase, stagingLen, comp)
+	if err != nil {
+		return err
+	}
+	if r.RawBlocks != 0 {
+		return fmt.Errorf("text should compress: %+v", r)
+	}
+	z, err := comp(data[:4096])
+	if err != nil {
+		return err
+	}
+	rng := mrand.New(mrand.NewSource(7))
+	refused, caught := 0, 0
+	for i := 0; i < 8; i++ {
+		m := append([]byte(nil), z...)
+		m[rng.Intn(len(m))] ^= byte(1 << rng.Intn(8))
+		if _, err := c.WriteStream(stagingBase, m, wireRate, 0); err != nil {
+			return err
+		}
+		n, crc, err := c.Decomp(stagingBase, len(m), scratchBase, 4096)
+		switch {
+		case isStatus(err, a2mon.StBadLen):
+			refused++
+		case err != nil:
+			return err
+		case n != 4096 || crc != a2mon.CRC16(data[:4096]):
+			caught++
+		}
+	}
+	fmt.Printf("malformed streams: %d refused by the decoder, %d caught by length/CRC, %d identical\n", refused, caught, 8-refused-caught)
+	dec := func(src uint16, sl int, dst uint16, dl int) error {
+		_, _, err := c.Decomp(src, sl, dst, dl)
+		return err
+	}
+	for _, t := range []struct {
+		name string
+		src  uint16
+		sl   int
+		dst  uint16
+		dl   int
+		st   byte
+	}{
+		{"output over the monitor", stagingBase, len(z), 0x8F00, 0x200, a2mon.StSelf},
+		{"output into I/O", stagingBase, len(z), 0xBF00, 0x200, a2mon.StIOProt},
+		{"output into zero page", stagingBase, len(z), 0x0100, 0x80, a2mon.StSelf},
+		{"input overlaps output", stagingBase, len(z), stagingBase - 0x200, 0x400, a2mon.StSelf},
+	} {
+		if err := dec(t.src, t.sl, t.dst, t.dl); !isStatus(err, t.st) {
+			return fmt.Errorf("%s answered %v", t.name, err)
+		}
+	}
+	return nil
+}
+
+func zbench(c *a2mon.Client, zx02, dir string, items []string, block int) ([]zrow, error) {
+	if zx02 == "" {
+		return nil, errors.New("zbench needs -zx02")
+	}
+	comp, done, err := zx02Compressor(zx02)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	var rows []zrow
+	for _, it := range items {
+		data, err := os.ReadFile(filepath.Join(dir, it+".bin"))
+		if err != nil {
+			return rows, err
+		}
+		if len(data) > scratchLen {
+			data = data[:scratchLen]
+		}
+		row := zrow{Item: it, Bytes: len(data)}
+		t0 := time.Now()
+		if _, err := c.WriteStream(scratchBase, data, wireRate, 0); err != nil {
+			return rows, fmt.Errorf("%s raw: %w", it, err)
+		}
+		row.RawSeconds = time.Since(t0).Seconds()
+		// Clear the destination so the compressed run proves itself.
+		if _, err := c.WriteStream(scratchBase, make([]byte, len(data)), wireRate, 0); err != nil {
+			return rows, err
+		}
+		t0 = time.Now()
+		r, err := c.CompressedWrite(scratchBase, data, wireRate, block, stagingBase, stagingLen, comp)
+		if err != nil {
+			return rows, fmt.Errorf("%s zx02: %w", it, err)
+		}
+		row.ZSeconds = time.Since(t0).Seconds()
+		row.RawRate, row.ZRate = float64(len(data))/row.RawSeconds, float64(len(data))/row.ZSeconds
+		row.WireBytes, row.RawBlocks, row.Blocks = r.WireBytes, r.RawBlocks, r.Blocks
+		row.DecodeSeconds, row.SendSeconds = r.DecodeTime.Seconds(), r.SendTime.Seconds()
+		row.VerifySeconds = (r.Elapsed - r.DecodeTime - r.SendTime).Seconds()
+		row.DecodeRetries = r.Retries
+		fmt.Printf("%-12s %6d B  raw %7.1f B/s  zx02 %7.1f B/s (%5.1f%% on the wire, %d/%d raw blocks; send %.2fs decode %.2fs verify %.2fs)\n",
+			it, len(data), row.RawRate, row.ZRate, 100*float64(r.WireBytes)/float64(len(data)), r.RawBlocks, r.Blocks,
+			row.SendSeconds, row.DecodeSeconds, row.VerifySeconds)
+		rows = append(rows, row)
+	}
+	return rows, nil
 }
 
 func bench(c *a2mon.Client, count int) ([]benchRow, error) {

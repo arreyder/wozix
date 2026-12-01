@@ -286,6 +286,12 @@ type WriteResult struct {
 // range at the wrong place: whenever any frame was rejected, Possibly is
 // the whole declared range. wire is the bit rate (reply deadlines only).
 func (c *Client) WriteStream(addr uint16, data []byte, wire int, burst int) (*WriteResult, error) {
+	return c.writeStream(addr, data, wire, burst, true)
+}
+
+// writeStream with verify=false skips the final VERIFY (the caller checks
+// the result another way, e.g. a decoded block's CRC).
+func (c *Client) writeStream(addr uint16, data []byte, wire int, burst int, verify bool) (*WriteResult, error) {
 	n := len(data)
 	if n < 1 || n > 0xFFFF || int(addr)+n > 0x10000 {
 		return nil, fmt.Errorf("write stream %d bytes at $%04X out of range", n, addr)
@@ -334,7 +340,7 @@ func (c *Client) WriteStream(addr uint16, data []byte, wire int, burst int) (*Wr
 			}
 			r.Bursts++
 			// The WACK reply follows the whole burst on the wire.
-			c.Timeout = saved + time.Duration(wireBytes*10*1500/max(wire, 1))*time.Millisecond/1000
+			c.Timeout = saved + time.Duration(wireBytes*10*1500/max(wire, 1))*time.Millisecond // 1.5x the wire time, in ms
 			a, err := c.Do(CmdHS, []byte{HSWAck})
 			c.Timeout = saved
 			r.BurstTime += time.Since(t0)
@@ -376,7 +382,7 @@ func (c *Client) WriteStream(addr uint16, data []byte, wire int, burst int) (*Wr
 		return r, err
 	}
 	want := CRC16(data)
-	for round := 0; ; round++ {
+	for round := 0; verify; round++ {
 		t0 := time.Now()
 		crc, err := c.Verify(addr, n)
 		r.VerifyTime += time.Since(t0)
@@ -472,4 +478,101 @@ func mergeRanges(rs []Range) []Range {
 		}
 	}
 	return out
+}
+
+// HSDecomp is the DECOMP subcommand (bounded ZX02, firmware/zcodec/zx02b.s).
+const HSDecomp = 7
+
+// Compressor turns a block into a ZX02 stream (host side).
+type Compressor func([]byte) ([]byte, error)
+
+// CompressedResult reports a CompressedWrite.
+type CompressedResult struct {
+	Blocks, RawBlocks, Retries int
+	WireBytes, PayloadBytes    int // data bytes sent (compressed or raw) vs written
+	DecodeTime, SendTime       time.Duration
+	Elapsed                    time.Duration
+	CRC                        uint16
+}
+
+// Decomp asks the monitor to decode slen bytes at src into dst (dlen
+// expected) and returns the output length and its CRC-16.
+func (c *Client) Decomp(src uint16, slen int, dst uint16, dlen int) (int, uint16, error) {
+	saved := c.Timeout
+	c.Timeout += time.Duration(dlen) * 100 * time.Microsecond // ~92 cycles per byte with the CRC
+	defer func() { c.Timeout = saved }()
+	b, err := c.Do(CmdHS, []byte{HSDecomp, byte(src), byte(src >> 8), byte(slen), byte(slen >> 8),
+		byte(dst), byte(dst >> 8), byte(dlen), byte(dlen >> 8)})
+	var se *StatusError
+	if errors.As(err, &se) && se.Status == StBadLen && len(se.Data) == 2 && se.Data[1] == 1 {
+		reason := map[byte]string{1: "output bound", 2: "input bound", 3: "bad back-reference"}[se.Data[0]]
+		return 0, 0, fmt.Errorf("%w: decoder refused the stream (%s)", err, reason)
+	}
+	if err != nil {
+		return 0, 0, err
+	}
+	if len(b) != 4 {
+		return 0, 0, fmt.Errorf("DECOMP reply % X", b)
+	}
+	return int(b[0]) | int(b[1])<<8, uint16(b[2]) | uint16(b[3])<<8, nil
+}
+
+// CompressedWrite writes data at addr block by block: a block that
+// compresses (and fits the staging buffer) is streamed to staging and
+// decoded in place by DECOMP, whose output length and CRC must match;
+// otherwise, or after repeated failures, the block is sent raw. The
+// whole range is verified at the end. Blocks are sequential: the monitor
+// decodes while the host waits (no hardware flow control on this link).
+func (c *Client) CompressedWrite(addr uint16, data []byte, wire, block int, staging uint16, stagingLen int, comp Compressor) (*CompressedResult, error) {
+	r := &CompressedResult{}
+	start := time.Now()
+	for off := 0; off < len(data); off += block {
+		blk := data[off:min(off+block, len(data))]
+		dst := addr + uint16(off)
+		r.Blocks++
+		r.PayloadBytes += len(blk)
+		z, err := comp(blk)
+		if err != nil {
+			return r, err
+		}
+		done := false
+		if len(z) < len(blk) && len(z) <= stagingLen {
+			for attempt := 0; attempt <= c.Retries && !done; attempt++ {
+				t0 := time.Now()
+				if _, err := c.writeStream(staging, z, wire, 0, false); err != nil {
+					return r, fmt.Errorf("block %d to staging: %w", r.Blocks, err)
+				}
+				r.SendTime += time.Since(t0)
+				r.WireBytes += len(z)
+				t1 := time.Now()
+				n, crc, err := c.Decomp(staging, len(z), dst, len(blk))
+				r.DecodeTime += time.Since(t1)
+				if err == nil && n == len(blk) && crc == CRC16(blk) {
+					done = true
+					break
+				}
+				r.Retries++
+				c.Log("a2mon: block %d decode: n=%d crc=%04X want %d/%04X err=%v", r.Blocks, n, crc, len(blk), CRC16(blk), err)
+			}
+		}
+		if !done {
+			t0 := time.Now()
+			if _, err := c.writeStream(dst, blk, wire, 0, false); err != nil {
+				return r, fmt.Errorf("block %d raw: %w", r.Blocks, err)
+			}
+			r.SendTime += time.Since(t0)
+			r.RawBlocks++
+			r.WireBytes += len(blk)
+		}
+	}
+	crc, err := c.Verify(addr, len(data))
+	if err != nil {
+		return r, err
+	}
+	r.CRC = crc
+	r.Elapsed = time.Since(start)
+	if crc != CRC16(data) {
+		return r, fmt.Errorf("compressed write VERIFY CRC %04X, expected %04X", crc, CRC16(data))
+	}
+	return r, nil
 }

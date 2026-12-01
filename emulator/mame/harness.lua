@@ -102,7 +102,7 @@ local function stage_nmos(path, address)
   local f = assert(io.open(path, "rb"))
   local image = f:read("a")
   f:close()
-  assert(#image > 0 and #image <= 0x2000 and address + #image <= 0xc000)
+  assert(#image > 0 and #image <= 0x2400 and address + #image <= 0xc000)
   for i = 1, #image do mem:write_u8(address - 1 + i, image:byte(i)) end
 end
 local nmos_image = os.getenv("A2_NMOS_MONITOR")

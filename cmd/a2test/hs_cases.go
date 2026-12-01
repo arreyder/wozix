@@ -12,13 +12,20 @@ import "os"
 func init() {
 	const entry = "POKE 49338,11:POKE 49339,30:CALL 36864\n"
 	image := []string{"A2_NMOS_MONITOR=build/bin/firmware/a2mon-top-hs-s3.bin", "A2_NMOS_ADDRESS=9000", "A2_POST_FRAMES=60", "A2_SSC_FOLLOW_BAUD=3"}
+	// A2_ZX02=PATH (the host ZX02 compressor) adds the DECOMP checks.
+	zx02 := func(args ...string) []string {
+		if p := os.Getenv("A2_ZX02"); p != "" {
+			return append([]string{"-zx02", p}, args...)
+		}
+		return args
+	}
 	withEnv := func(extra ...string) []string { return append(append([]string(nil), image...), extra...) }
 	emuCases = append(emuCases,
 		// Negotiate 115200, exercise the engine (every byte value, back-to-
 		// back escapes, CALL, stream READ, a damaged frame), EXIT at 115200,
 		// BASIC at 9600; then a second entry with no host must time out.
 		emuCase{Name: "a2mon-hs-115200", Frames: 6000, Profile: "live-nmos", Monitor: true, NMOS: true, MonTool: "a2hs",
-			MonArgs: []string{"-rate", "115200", "-count", "64"},
+			MonArgs: zx02("-rate", "115200", "-count", "64"),
 			Env:     withEnv(),
 			Keys:    entry + "{w:2200}PRINT 2+2\n{w:120}CALL 36864\n{w:2150}PRINT 6*7\n",
 			Screen:  []string{"PRINT 2+2\n4", "PRINT 6*7\n42"},
@@ -27,7 +34,7 @@ func init() {
 		// The same engine at the physically qualified 19200 rate: the first
 		// physical stage changes software only, not the line rate.
 		emuCase{Name: "a2mon-hs-19200-engine", Frames: 12000, Profile: "live-nmos", Monitor: true, NMOS: true, MonTool: "a2hs",
-			MonArgs: []string{"-rate", "19200", "-engine", "-count", "32"},
+			MonArgs: zx02("-rate", "19200", "-engine", "-count", "32"),
 			Env:     withEnv(),
 			Keys:    entry + "{w:7500}PRINT 2+2\n{w:120}CALL 36864\n{w:2150}PRINT 6*7\n",
 			Screen:  []string{"PRINT 2+2\n4", "PRINT 6*7\n42"},

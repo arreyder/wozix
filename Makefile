@@ -283,7 +283,7 @@ $(BIN)/firmware/romdump-0800.bin: firmware/romdump/romdump.s firmware/romdump/mo
 HS_IMAGE := $(BIN)/firmware/a2mon-top-hs-s$(SSC_SLOT).bin
 $(BIN)/firmware/a2mon-top-hs-s%.bin: firmware/a2mon/a2mon.s firmware/a2mon/a2top.inc firmware/a2mon/baud.inc firmware/a2mon/hs.inc firmware/a2mon/diskless.cfg
 	@mkdir -p $(@D)
-	$(CL65) -t none --cpu 6502 --asm-define DISKLESS --asm-define DASHBOARD --asm-define STREAMCRC --asm-define BAUD_SWITCH --asm-define HIGHSPEED --asm-define SLOT=$* -C firmware/a2mon/diskless.cfg -Wl -D,__MONBASE__=0x9000 -o $@ -m $(@:.bin=.map) -Ln $(@:.bin=.lbl) $<
+	$(CL65) -t none --cpu 6502 --asm-define DISKLESS --asm-define DASHBOARD --asm-define STREAMCRC --asm-define BAUD_SWITCH --asm-define HIGHSPEED --asm-define SLOT=$* -C firmware/a2mon/diskless.cfg -Wl -D,__MONBASE__=0x9000 -Wl -D,__MONSIZE__=0x2200 -o $@ -m $(@:.bin=.map) -Ln $(@:.bin=.lbl) $<
 firmware: $(HS_IMAGE)
 emulator-test: $(BIN)/firmware/a2mon-top-hs-s3.bin
 .PHONY: hs-guard hs-profile

@@ -767,12 +767,15 @@ cmd_hs:
         beq @we
         cmp #6
         beq @vf
+        cmp #HS_DECOMP
+        beq @dc
 @bad:   lda #ST_BADLEN
         jmp reply
 @wb:    jmp hs_wbegin
 @wa:    jmp hs_wack
 @we:    jmp hs_wend
 @vf:    jmp hs_verify
+@dc:    jmp hs_decomp
 hs_read_j:
         jmp hs_read
 
@@ -1144,28 +1147,7 @@ hs_verify:
         jsr hs_range
         bcc :+
         jmp reply
-:       lda #$FF
-        sta crc
-        sta crc+1
-        ldy #0
-@l:     lda (ptr),y
-        eor crc+1
-        tax
-        lda crc
-        eor hs_crchi,x
-        sta crc+1
-        lda hs_crclo,x
-        sta crc
-        iny
-        bne :+
-        inc ptr+1
-:       lda hs_left
-        bne :+
-        dec hs_left+1
-:       dec hs_left
-        lda hs_left
-        ora hs_left+1
-        bne @l
+:       jsr hs_crcmem
         lda crc
         sta txbuf+4
         lda crc+1
@@ -1174,6 +1156,186 @@ hs_verify:
         sta tlen
         lda #ST_OK
         jmp reply
+
+; crc = CRC-16 of hs_left bytes at (ptr): 32 cycles per byte (whole
+; pages, then the remainder; the 16-bit count is not touched per byte).
+hs_crcmem:
+        lda #$FF
+        sta crc
+        sta crc+1
+        ldy #0
+        lda hs_left+1           ; whole pages
+        sta hs_n
+        beq @tail
+@l:     lda (ptr),y             ; 5
+        eor crc+1               ; 3
+        tax                     ; 2
+        lda crc                 ; 3
+        eor hs_crchi,x          ; 4
+        sta crc+1               ; 3
+        lda hs_crclo,x          ; 4
+        sta crc                 ; 3
+        iny                     ; 2
+        bne @l                  ; 3   [32]
+        inc ptr+1
+        dec hs_n
+        bne @l
+@tail:  ldy #0
+        cpy hs_left
+        beq @done
+@t:     lda (ptr),y
+        eor crc+1
+        tax
+        lda crc
+        eor hs_crchi,x
+        sta crc+1
+        lda hs_crclo,x
+        sta crc
+        iny
+        cpy hs_left
+        bne @t
+@done:  rts
+
+; DECOMP src(2) slen(2) dst(2) dlen(2): decode a ZX02 stream from
+; [src, src+slen) into [dst, dst+dlen) with the bounded decoder, then
+; reply status, output length (16) and the output's CRC-16. The output is
+; validated in WHOLE PAGES ($0200-$BFFF, clear of the monitor, not
+; overlapping the input), because the decoder bounds writes by page; the
+; input must lie in $0200-$BFFF. A malformed stream ends with status 1
+; plus the decoder's reason (1 output, 2 input, 3 back-reference) and
+; can only have written inside the validated output pages.
+; Bounded ZX02 decoder: zero page aliases are monitor locations that are
+; idle while a command executes (transmit pointer, range temporaries).
+zb_offhi = cnt
+zb_bitr  = tmp
+zb_src   = hs_src
+zb_dst   = ptr
+zb_pntr  = endlo                ; endlo, endhi are adjacent
+
+HS_DECOMP = 7
+hs_decomp:
+        jsr hs_dvalid           ; C set: refused, A = status
+        bcc @go
+        jmp reply
+@go:    lda hs_dargs
+        sta zb_src
+        lda hs_dargs+1
+        sta zb_src+1
+        lda hs_dargs+4
+        sta zb_dst
+        sta zb_base
+        lda hs_dargs+5
+        sta zb_dst+1
+        sta zb_base+1
+        jsr zx02b_decode
+        bcc @ok
+        sta txbuf+4             ; reason
+        lda #1
+        sta txbuf+5
+        lda #3
+        sta tlen
+        lda #ST_BADLEN
+        jmp reply
+@ok:    lda zb_dst              ; output length = end - dst
+        sec
+        sbc hs_dargs+4
+        sta hs_left
+        sta txbuf+4
+        lda zb_dst+1
+        sbc hs_dargs+5
+        sta hs_left+1
+        sta txbuf+5
+        lda hs_dargs+4          ; CRC of the output (block checksum)
+        sta ptr
+        lda hs_dargs+5
+        sta ptr+1
+        jsr hs_crcmem
+        lda crc
+        sta txbuf+6
+        lda crc+1
+        sta txbuf+7
+        lda #5
+        sta tlen
+        lda #ST_OK
+        jmp reply
+
+; DECOMP argument checks; sets zb_dlim and zb_slim. C clear = accepted.
+hs_dvalid:
+        lda rxbuf+2
+        cmp #9                  ; subcommand + four 16-bit arguments
+        beq :+
+        lda #ST_BADLEN
+        sec
+        rts
+:       ldx #7                  ; copy the 8 argument bytes
+@cp:    lda rxbuf+4,x
+        sta hs_dargs,x
+        dex
+        bpl @cp
+        lda hs_dargs+2          ; slen >= 1, dlen >= 1
+        ora hs_dargs+3
+        beq @badlen
+        lda hs_dargs+6
+        ora hs_dargs+7
+        beq @badlen
+        ; output pages: first = dst_hi, limit = ceil((dst + dlen) / 256)
+        lda hs_dargs+4
+        clc
+        adc hs_dargs+6
+        tax
+        lda hs_dargs+5
+        adc hs_dargs+7
+        bcs @badlen             ; past $FFFF
+        cpx #1                  ; round up a partial last page
+        adc #0
+        sta zb_dlim
+        cmp #$C1                ; last output page must be <= $BF
+        bcs @io
+        lda hs_dargs+5
+        cmp #2
+        bcc @self               ; zero page or stack
+        ; monitor pages [>start, >(mon_end-1)] must not meet the output
+        cmp #>(mon_end-1)+1
+        bcs @in                 ; first page above the monitor: ok
+        lda zb_dlim
+        cmp #>start+1
+        bcs @self               ; reaches the monitor's first page
+@in:    ; input [src, src+slen): $0200-$BFFF, and outside the output pages
+        lda hs_dargs
+        clc
+        adc hs_dargs+2
+        tax
+        lda hs_dargs+1
+        adc hs_dargs+3
+        bcs @badlen
+        cpx #1
+        adc #0
+        sta zb_slim             ; first page past the input
+        cmp #$C1
+        bcs @io
+        lda hs_dargs+1
+        cmp #2
+        bcc @self
+        cmp zb_dlim             ; input starts at or above the output end
+        bcs @ok
+        lda zb_slim             ; or ends at or below the output start
+        cmp hs_dargs+5
+        beq @ok
+        bcc @ok
+@self:  lda #ST_SELF
+        sec
+        rts
+@io:    lda #ST_IOPROT
+        sec
+        rts
+@badlen:
+        lda #ST_BADLEN
+        sec
+        rts
+@ok:    clc
+        rts
+
+        .include "../zcodec/zx02b.s"
 
         .segment "RODATA"
 hs_115200: .byte "115200", " 9600 "
@@ -1234,4 +1396,10 @@ hs_wrx:     .res 2              ; data frame bytes since the last WACK
 hs_wgood:   .res 2              ; good frames since WBEGIN
 hs_wbadt:   .res 2              ; bad frames since WBEGIN
 hs_novrh:   .res 2
-hs_hsum:    .res 1              ; data-frame header sum (LEN + offset + $5A)              ; benign overruns between frames (flag lost to a flag)
+hs_hsum:    .res 1              ; data-frame header sum (LEN + offset + $5A)
+hs_dargs:   .res 8              ; DECOMP src, slen, dst, dlen
+zb_dlim:    .res 1              ; bounded ZX02: first output page past the end
+zb_slim:    .res 1              ;   first input page past the end
+zb_base:    .res 2              ;   output start
+zb_t:       .res 2              ;   scratch
+zb_atlim:   .res 1              ;   output reached its limit page              ; benign overruns between frames (flag lost to a flag)

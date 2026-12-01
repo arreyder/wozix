@@ -17,7 +17,7 @@
 ;
 ; The includer defines, in zero page: zb_offhi, zb_src (2), zb_dst (2),
 ; zb_bitr, zb_pntr (2); absolute: zb_dlim, zb_slim (pages), zb_base (2,
-; the output start) and zb_t (2, scratch).
+; the output start), zb_t (2, scratch) and zb_atlim (1).
 ; Call zx02b_decode with zb_src/zb_dst set. Return: C clear = done,
 ; zb_dst = end (one past the last byte); C set = refused (A = 1 output
 ; bound, 2 input bound, 3 bad back-reference), output partial.
@@ -25,6 +25,7 @@
 zx02b_decode:
         lda #$00                ; initial offset 1 (offset - 1 = 0, low byte EOR $FF)
         sta zb_offhi
+        sta zb_atlim
         lda #$FF
         sta zb_pntr
         lda #$80
@@ -37,6 +38,8 @@ zx02b_decode:
 @decode_literal:
         inx
         jsr @get_elias
+        lda zb_atlim            ; output already filled to the limit page
+        bne @full
 @cop0:  lda (zb_src),y
         inc zb_src
         bne :+
@@ -50,6 +53,9 @@ zx02b_decode:
         asl zb_bitr
         bcc @repeat
         jmp @new_offset
+@full:  lda #1                  ; a copy would start past the output
+        sec
+        rts
 @badref:                        ; bad back-reference (kept in branch range)
         lda #3
         sec
@@ -63,7 +69,9 @@ zx02b_decode:
 @repeat:
         inx
         jsr @get_elias
-@copy:  lda zb_dst+1
+@copy:  lda zb_atlim            ; (LDA keeps the carry)
+        bne @full
+        lda zb_dst+1
         sbc zb_offhi            ; C=0 from get_elias
         sta zb_pntr+1
 @cop1:  ldy zb_dst
@@ -155,14 +163,22 @@ zx02b_decode:
         pla
         plp
         rts
+; Entering the limit page is allowed only right after the last byte of a
+; run (X = 1 before the loop's DEX): the output may end exactly at a page
+; boundary. Any later copy is refused at its start (zb_atlim).
 @dst_page:
         inc zb_dst+1
         php
         pha
         lda zb_dst+1
         cmp zb_dlim
-        bcs @baddst
-        pla
+        bcc @dok2
+        bne @baddst             ; past the limit page
+        cpx #2
+        bcs @baddst             ; more bytes of this run would land there
+        lda #1
+        sta zb_atlim
+@dok2:  pla
         plp
         rts
 @baddst:
