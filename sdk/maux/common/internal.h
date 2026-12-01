@@ -17,6 +17,7 @@ unsigned char maux_mkpath(unsigned char *dst, const char *name);
 int maux_fail(unsigned char code);                /* sets errno, returns -1 */
 extern void (*maux_intr_hook)(void);              /* posixproc.c sets it */
 void __fastcall__ maux_rw_reset(int fd);          /* rw.c / maux.s */
+extern signed char maux_fdopen_fd;                /* fileio.c: one-shot open() hijack for fdopen */
 
 /* MLI call numbers maux forwards (inc/sc.file.equ) */
 #define MLI_CREATE  0xC0

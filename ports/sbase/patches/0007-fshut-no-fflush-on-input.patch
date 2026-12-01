@@ -1,0 +1,21 @@
+From: apple2-lab (local port patch, not upstream)
+Subject: [PATCH] fshut: do not call fflush() on input streams (ISO C UB / PDCLib EACCES)
+
+LLVM-MOS libc (PDCLib) invokes flush_buffer() -> write() unconditionally
+from fflush(fp), even on read-only FILE* streams, returning EACCES and
+setting ferror(fp). fclose(fp) already flushes write-mode streams and
+reports write errors via its return value. Only call fflush() on stdout
+and stderr before ferror()/fclose().
+---
+--- a/libutil/fshut.c
++++ b/libutil/fshut.c
+@@ -14,7 +14,8 @@ fshut(FILE *fp, const char *fname)
+ 	 * Leave it unchecked and rely on the following
+ 	 * functions to detect errors.
+ 	 */
+-	fflush(fp);
++	if (fp == stdout || fp == stderr)
++		fflush(fp);
+ 
+ 	if (ferror(fp) && !ret) {
+ 		weprintf("ferror %s:", fname);

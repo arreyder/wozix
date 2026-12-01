@@ -226,6 +226,38 @@ int system(const char *cmd)
 }
 
 #ifndef __CC65__
+FILE *fdopen(int fd, const char *mode)
+{
+    FILE *fp;
+    if (fd < 0 || fd > 7 || maux_fdstat(fd) < 0) {
+        errno = EBADF;
+        return 0;
+    }
+    if (!mode || !*mode) {
+        errno = EINVAL;
+        return 0;
+    }
+    maux_fdopen_fd = (signed char)fd;
+    fp = fopen("/dev/fd", mode);
+    maux_fdopen_fd = -1;
+    return fp;
+}
+
+int fileno(FILE *fp)
+{
+    int fd;
+    if (!fp) {
+        errno = EBADF;
+        return -1;
+    }
+    fd = *(const signed char *)fp;
+    if (fd < 0 || fd > 7) {
+        errno = EBADF;
+        return -1;
+    }
+    return fd;
+}
+
 #define POPEN_MAX 4
 static struct {
     FILE *fp;

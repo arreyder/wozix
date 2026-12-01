@@ -17,7 +17,7 @@ Built with LLVM-MOS (`sdk/maux/bin/mos-maux-clang`).
 | md5sum | md5sum.c, libutil (crypt, md5, ...) | 0001, 0003 |
 | sha512sum | sha512sum.c, libutil (crypt, sha512, ...) | 0001, 0003 |
 | yes | yes.c, libutil (eprintf, fshut) | none |
-| rev | rev.c, libutil (eprintf, fshut) | none |
+| rev | rev.c, libutil (eprintf, fshut) | 0006, 0007 |
 | sponge | sponge.c, libutil (concat, writeall, eprintf, fshut) | none |
 | printenv | printenv.c, libutil (eprintf, fshut) | none |
 | which | which.c, libutil (ealloc, eprintf, fshut) | 0004 |
@@ -37,6 +37,10 @@ Patches:
   `access()` instead of dirfd `fstatat()`/`faccessat()` (unsupported on ProDOS).
 - `0005-utf-int32-rune.patch`: use `int32_t` for `Rune` in `utf.h` so
   `Runeerror` (`0xFFFD`) fits on 16-bit `int` targets (65C02).
+- `0006-rev-fix-utf8-point.patch`: fix inverted `UTF8_POINT` check in `rev.c`
+  (upstream sbase commit `3de61ef` regression).
+- `0007-fshut-no-fflush-on-input.patch`: avoid ISO-C-UB `fflush()` on input
+  streams in `fshut.c` (PDCLib attempts `write()` -> `EACCES`).
 
 Build: `make ports` puts `build/bin/ports/*.bin` into `build/disks/maux-ports.po`
 and `make maux-unix` installs them into `build/disks/maux-unix.po`.

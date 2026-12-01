@@ -159,6 +159,27 @@
       "compare_linux": false,
       "expect_status": 0,
       "expect_contains": ["recovered-ok"]
+    },
+    {
+      "name": "tar-roundtrip-ustar",
+      "category": "utilities",
+      "script": "mkdir tdir\nmkdir tdir/sub\nprintf 'hello tar\\n' > tdir/a.txt\nprintf 'nested file\\n' > tdir/sub/b.txt\ntar -cf arch.tar tdir\ntar -tf arch.tar | sort\nmkdir out\ntar -xf arch.tar -C out\nrm arch.tar\ncat out/tdir/a.txt out/tdir/sub/b.txt\n",
+      "compare_linux": true
+    },
+    {
+      "name": "awk-pipeline-histogram",
+      "category": "utilities",
+      "files": {
+        "sales.txt": {"text": "apple:3\npear:5\napple:7\norange:2\npear:4\n"}
+      },
+      "script": "cat sales.txt | awk -F: '{sum[$1]+=$2} END {for (k in sum) print k, sum[k]}' | sort\n",
+      "compare_linux": true
+    },
+    {
+      "name": "unix-tools-compose",
+      "category": "utilities",
+      "script": "seq 1 4 | tac | rev | less\nprintf 'hello\\n' | base64 | base64 -d\nprintf 'alpha\\nbeta\\n' > sp.txt\ntac sp.txt | sponge sp.txt\ncat sp.txt\n",
+      "compare_linux": true
     }
   ]
 }

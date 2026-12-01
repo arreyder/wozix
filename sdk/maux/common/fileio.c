@@ -35,6 +35,7 @@ unsigned char maux_path[65];            /* length-prefixed, 7-bit */
 static unsigned char parm[12];
 
 void (*maux_intr_hook)(void);           /* set by signal(): run handlers on EINTR */
+signed char maux_fdopen_fd = -1;        /* one-shot hijack for fdopen() */
 
 int maux_fail(unsigned char code)
 {
@@ -140,6 +141,11 @@ int open(const char *name, int flags, ...)
 {
     unsigned char e;
     unsigned long zero = 0;
+    if (maux_fdopen_fd >= 0) {
+        int fd = maux_fdopen_fd;
+        maux_fdopen_fd = -1;
+        return fd;
+    }
     if ((e = mkpath(name)) != 0)
         return fail(e);
     if (flags & O_CREAT) {
