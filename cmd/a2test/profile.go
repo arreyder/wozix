@@ -48,6 +48,17 @@ var profTargets = map[string]profTarget{
 	// sbase sha256sum (LLVM-MOS port) hashing a 4 KiB file
 	"maux-sha256sum": {Base: "maux-ports", Syms: "build/bin/ports/sha256sum.bin.elf", SymCtx: "aux.b*",
 		Image: "build/bin/ports/sha256sum.bin@0800", Stop: "end"},
+	// rgrep ERE matching 120 lines (LLVM-MOS vs cc65)
+	"maux-rgrep-llvm": {Base: "maux-bsort", Syms: "build/bin/maux-llvm/rgrep.bin.elf", SymCtx: "aux.b*",
+		Image: "build/bin/maux-llvm/rgrep.bin@0800", Keys: "head -n 120 /tmp/w1 > /tmp/w2; lrgrep -E '^[a-f].*e$' /tmp/w2 > /tmp/rgout\r", Post: 900, Frames: 3600, Stop: "end"},
+	"maux-rgrep-cc65": {Base: "maux-bsort", Syms: "build/bin/maux/rgrep.dbg", SymCtx: "aux.b*",
+		Image: "build/bin/maux/rgrep.bin@0800", Keys: "head -n 120 /tmp/w1 > /tmp/w2; rgrep -E '^[a-f].*e$' /tmp/w2 > /tmp/rgout\r", Post: 900, Frames: 3600, Stop: "end"},
+	// awk bytecode VM + associative array aggregation over piped input
+	"maux-awk": {Base: "maux-msh", Syms: "build/bin/maux-llvm/awk.bin.elf", SymCtx: "aux.b*",
+		Image: "build/bin/maux-llvm/awk.bin@0800", Keys: "seq 1 60 | awk '{s+=$1; c[$1%7]++} END{print s, c[0]}'\r", Post: 480, Frames: 2600, Stop: "end"},
+	// msh spawning a 4-stage concurrent pipeline (seq | tac | rev | wc -l)
+	"maux-pipe-msh": {Base: "maux-msh", Syms: "build/bin/maux-llvm/msh.bin.elf", SymCtx: "aux.b*",
+		Image: "build/bin/maux-llvm/msh.bin@0800", Keys: "msh -c \"seq 1 80 | tac | rev | wc -l\"\r", Post: 480, Frames: 2600, Stop: "end"},
 }
 
 // Programs without symbols (maux, a2osx, ...) still profile: functions are

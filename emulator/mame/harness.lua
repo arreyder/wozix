@@ -185,7 +185,7 @@ local function prof_arm_entry(spec)
   local a = tonumber(addr, 16)
   local cond = {}
   for i = 0, #bytes / 2 - 1 do
-    cond[#cond + 1] = string.format("(b@%x == %s)", a + i, bytes:sub(2 * i + 1, 2 * i + 2))
+    cond[#cond + 1] = string.format("(b@%x == 0x%s)", a + i, bytes:sub(2 * i + 1, 2 * i + 2))
   end
   prof_state = "on"
   prof_watch()

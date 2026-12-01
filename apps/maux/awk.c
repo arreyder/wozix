@@ -130,10 +130,12 @@ static char *xstrndup(const char *s, unsigned n)
 
 static char *xstrdup(const char *s) { return xstrndup(s, strlen(s)); }
 
-static void vfree(Val *v)
+static inline void vfree(Val *v)
 {
-    free(v->s);
-    v->s = 0;
+    if (v->s) {
+        free(v->s);
+        v->s = 0;
+    }
 }
 
 /* integer prefix of a string, as awk's string->number conversion */
