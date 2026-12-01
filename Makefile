@@ -392,6 +392,9 @@ compat: ports $(TOOLS)/a2test ## Regenerate docs/compat-matrix.md from the maux 
 	$(TOOLS)/a2test compat
 difftest: ports $(TOOLS)/a2test ## Native maux commands vs Linux, every tests/diff/*.json suite (docs/difftest.md)
 	@rc=0; for s in tests/diff/*.json; do $(TOOLS)/a2test difftest -spec $$s || rc=1; done; exit $$rc
+.PHONY: unix-accept
+unix-accept: ports $(TOOLS)/a2test ## End-to-end native Unix acceptance suite in MAME (tests/unix/acceptance.json)
+	$(TOOLS)/a2test unix-accept -spec tests/unix/acceptance.json
 shabench: ## SHA-256 compression: cycles/block for each variant x compiler (apps/bench/sha)
 	scripts/shabench.sh
 benchmark-check: benchmark ## CI gate: compare with benchmarks/baseline.json under benchmarks/thresholds.json (+ shabench)

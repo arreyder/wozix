@@ -78,7 +78,9 @@ func main() {
 	pmem := fs.String("mem", "io", "profile: io | zp | all (memory watched)")
 	pcov := fs.Bool("coverage", false, "profile: print code coverage")
 	th := fs.String("thresholds", p("benchmarks", "thresholds.json"), "bench-diff: thresholds")
-	spec := fs.String("spec", "", "difftest: suite spec (tests/diff/*.json)")
+	spec := fs.String("spec", "", "difftest/unix-accept: suite spec")
+	uaShell := fs.String("shell", "", "unix-accept: override shell binary (e.g. sh or msh)")
+	uaImage := fs.String("image", "", "unix-accept: override disk image path")
 	fs.Parse(os.Args[2:])
 	if slices.Contains([]string{"emu", "profile", "coverage", "benchmark", "netbench"}, cmd) {
 		lock, err := lockEmulatorReports()
@@ -93,6 +95,8 @@ func main() {
 	switch cmd {
 	case "difftest":
 		code = runDifftest(*spec, *report)
+	case "unix-accept":
+		code = runUnixAccept(*spec, *report, *uaShell, *uaImage)
 	case "compat":
 		code = runCompat(p("build", "disks", "maux-ports.po"), p("docs", "compat-matrix.md"))
 	case "sim":
