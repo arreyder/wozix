@@ -2,6 +2,7 @@ package target
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -10,6 +11,7 @@ import (
 	"go.bug.st/serial"
 
 	"apple2-lab/internal/a2mon"
+	"apple2-lab/internal/applesoft"
 )
 
 // Physical is the real Apple IIe. Memory and call operations go through
@@ -21,6 +23,11 @@ type Physical struct {
 	SerialDev string // e.g. /dev/ttyUSB0 (FTDI -> Super Serial Card)
 	VideoDev  string // e.g. /dev/video0 (UVC capture of A2FPGA HDMI)
 	Baud      int    // default 9600
+
+	// With a pre-uploaded diskless image, enter and exit for each operation.
+	// Verify the immutable executable prefix before issuing Applesoft CALL.
+	DisklessHead  []byte
+	ApplesoftPace time.Duration
 
 	mu     sync.Mutex
 	port   serial.Port
@@ -46,27 +53,35 @@ func (p *Physical) Status(context.Context) Status {
 	s := Status{Target: "physical", Kind: "physical", Facts: map[string]any{
 		"serial_device": p.SerialDev, "serial_present": exists(p.SerialDev),
 		"video_device": p.VideoDev, "video_present": exists(p.VideoDev),
-		"machine": "Apple IIe Rev B (planned), 65C02, RAMWorks IIII 4 MiB, ROMXe"}}
+		"diskless_bootstrap": len(p.DisklessHead) > 0}}
 	switch {
+	case p.err != nil:
+		s.Detail = "last physical A2MON operation failed: " + p.err.Error()
 	case p.client != nil:
 		s.Available, s.Detail = true, "A2MON connected"
-		s.Facts["monitor"] = p.hello
-		s.Facts["machine_id"] = p.hello.Machine()
-	case p.err != nil:
-		s.Detail = "last A2MON connect failed: " + p.err.Error()
+	case len(p.DisklessHead) > 0 && p.hello != nil && exists(p.SerialDev):
+		s.Available, s.Detail = true, "diskless A2MON verified; enters via Applesoft per operation"
 	case exists(p.SerialDev):
 		s.Detail = "serial device present; A2MON not contacted yet (memory/call operations will try)"
 	default:
 		s.Detail = "not connected: no serial device"
+	}
+	if p.hello != nil {
+		s.Facts["monitor"] = p.hello
+		s.Facts["machine_id"] = p.hello.Machine()
 	}
 	return s
 }
 
 func (p *Physical) Capabilities() map[Capability]CapInfo {
 	p.mu.Lock()
-	connected := p.client != nil
+	diskless := len(p.DisklessHead) > 0
+	connected := p.client != nil || (diskless && p.hello != nil && p.err == nil && exists(p.SerialDev))
 	p.mu.Unlock()
-	mon := CapInfo{Note: "needs A2MON running on the IIe (boot A2MON.SYSTEM) with the SSC on " + p.SerialDev}
+	mon := CapInfo{Note: "needs A2MON running on the IIe with the SSC on " + p.SerialDev}
+	if diskless {
+		mon.Note = "needs the pre-uploaded A2MON image and a routed Applesoft prompt on " + p.SerialDev
+	}
 	if connected {
 		mon = CapInfo{Supported: true, Note: "via A2MON over the Super Serial Card"}
 	}
@@ -75,6 +90,9 @@ func (p *Physical) Capabilities() map[Capability]CapInfo {
 		c[k] = CapInfo{Note: "not implemented for the physical machine"}
 	}
 	c[CapReadMemory], c[CapWriteMemory], c[CapCall], c[CapSerialConsole] = mon, mon, mon, mon
+	if diskless {
+		c[CapSerialConsole] = CapInfo{Note: "use a2upload on the serial device when MCP has returned to Applesoft"}
+	}
 	c[CapExecute] = CapInfo{Note: "booting images needs FujiNet/A2retroNET mount control (designed, not implemented)"}
 	c[CapScreenshot] = CapInfo{Note: "requires the V4L2/UVC capture pipeline for A2FPGA HDMI (not yet written)"}
 	c[CapScreenText] = CapInfo{Note: "requires capture + scaling calibration (not yet written)"}
@@ -103,17 +121,71 @@ func (p *Physical) connect() (monitorOps, error) {
 		p.err = err
 		return monitorOps{}, err
 	}
-	port.SetReadTimeout(100 * time.Millisecond)
+	fail := func(err error) (monitorOps, error) {
+		port.Close()
+		p.err = err
+		return monitorOps{}, err
+	}
+	if err := port.SetReadTimeout(100 * time.Millisecond); err != nil {
+		return fail(err)
+	}
+	const disklessLoad = 0x6000
+	diskless := len(p.DisklessHead) != 0
+	if diskless {
+		basic := applesoft.New(port, p.ApplesoftPace)
+		if err := basic.Verify(disklessLoad, p.DisklessHead); err != nil {
+			return fail(fmt.Errorf("diskless bootstrap needs a routed Applesoft prompt and the matching uploaded image: %w", err))
+		}
+		if err := basic.Enter(disklessLoad); err != nil {
+			return fail(err)
+		}
+		// The CR/LF is BASIC's input echo. CALL still has to enter the
+		// monitor and switch the UART from firmware to polled mode.
+		time.Sleep(50 * time.Millisecond)
+	}
 	c := a2mon.NewClient(port)
-	c.Timeout = 2 * time.Second
+	if diskless {
+		c.Retries = 1
+	}
 	h, err := c.Hello()
 	if err != nil {
-		port.Close()
-		p.err = fmt.Errorf("no A2MON answer on %s: %w", p.SerialDev, err)
-		return monitorOps{}, p.err
+		return fail(fmt.Errorf("no A2MON answer on %s: %w", p.SerialDev, err))
+	}
+	if diskless && (!h.Diskless || h.Load != disklessLoad) {
+		return fail(fmt.Errorf("unexpected diskless monitor HELLO: %+v", h))
+	}
+	if diskless {
+		c.Retries = 4
 	}
 	p.port, p.client, p.hello, p.err = port, c, h, nil
 	return monitorOps{c: c}, nil
+}
+
+// finish returns the diskless port to ROM BASIC, even when a tool command
+// received an error. The user can retry from the verified Applesoft prompt.
+func (p *Physical) finish(opErr error) error {
+	if len(p.DisklessHead) == 0 {
+		return opErr
+	}
+	err := p.client.ExitToApplesoft()
+	p.close()
+	if err != nil {
+		p.err = fmt.Errorf("diskless return to Applesoft unconfirmed: %w", err)
+	}
+	return errors.Join(opErr, p.err)
+}
+
+func (p *Physical) close() {
+	if p.port != nil {
+		p.port.Close()
+	}
+	p.port, p.client = nil, nil
+}
+
+func (p *Physical) Close() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.close()
 }
 
 func (p *Physical) Execute(context.Context, ExecRequest) (*ExecResult, error) {
@@ -127,7 +199,8 @@ func (p *Physical) ReadMemory(_ context.Context, addr uint16, n int) ([]byte, er
 	if err != nil {
 		return nil, err
 	}
-	return m.read(addr, n)
+	data, err := m.read(addr, n)
+	return data, p.finish(err)
 }
 
 func (p *Physical) WriteMemory(_ context.Context, addr uint16, data []byte, allowIO bool) error {
@@ -137,7 +210,7 @@ func (p *Physical) WriteMemory(_ context.Context, addr uint16, data []byte, allo
 	if err != nil {
 		return err
 	}
-	return m.write(addr, data, allowIO)
+	return p.finish(m.write(addr, data, allowIO))
 }
 
 func (p *Physical) Call(_ context.Context, addr uint16, in Regs) (Regs, error) {
@@ -147,7 +220,8 @@ func (p *Physical) Call(_ context.Context, addr uint16, in Regs) (Regs, error) {
 	if err != nil {
 		return Regs{}, err
 	}
-	return m.call(addr, in)
+	regs, err := m.call(addr, in)
+	return regs, p.finish(err)
 }
 
 func (p *Physical) Reset(context.Context) error { return Unsupported(p, CapReset) }

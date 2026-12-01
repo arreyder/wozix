@@ -1,9 +1,11 @@
 ; A2MON v1 -- management monitor for the Apple IIe over a Super Serial Card.
 ; Protocol: docs/architecture/serial-protocol.md (section "v1 as built").
 ;
-; Two builds from this source:
+; Three builds from this source:
 ;   foreground (default): A2MON.SYSTEM at $2000, owns the machine, polls the
 ;     6551 directly (the SSC firmware is never used).
+;   diskless (-D DISKLESS): NMOS foreground monitor at $6000, called
+;     from Applesoft, with bounded UART waits and return to the caller.
 ;   resident (-D RESIDENT): A2MONR, BRUN from BASIC.SYSTEM. A loader at $4000
 ;     reserves pages below HIMEM with GETBUFR, relocates the monitor to that
 ;     page (table from cmd/a2reloc, see res.cfg), copies it there,
@@ -21,11 +23,43 @@
 ;         from the cached reply without re-executing (POKE/CALL idempotent).
 ; Bad CRC or overlong frames are counted and dropped (host times out, retries).
 
+.ifdef DISKLESS
+        .setcpu "6502"
+.else
         .setcpu "65SC02"   ; base CMOS only
+.endif
+
+; Preserve the CMOS encodings in the existing builds.
+.macro branch target
+.ifdef DISKLESS
+        jmp target
+.else
+        bra target
+.endif
+.endmacro
+
+.macro clear dest
+.ifdef DISKLESS
+        lda #0
+        sta dest
+.else
+        stz dest
+.endif
+.endmacro
+
+.macro addone
+.ifdef DISKLESS
+        clc
+        adc #1
+.else
+        inc a
+.endif
+.endmacro
 
 .ifndef SLOT
 SLOT = 2
 .endif
+        .assert SLOT >= 1 .and SLOT <= 7, error, "SSC slot must be 1-7"
 .ifndef RATE
 RATE = $1E                      ; 1 stop, 8 data, internal clock, 9600 baud
 .endif
@@ -75,6 +109,13 @@ jmpvec: .res 2
 regp:   .res 1
 endlo:  .res 1
 endhi:  .res 1
+.ifdef DISKLESS
+waitlo: .res 1
+waitmid: .res 1
+waithi: .res 1
+waitmask: .res 1
+waitstat: .res 1
+.endif
 
 .ifdef RESIDENT
 ; ------------------------------------------------------------- loader ($4000)
@@ -326,6 +367,121 @@ zpswap: ldx #ZPLEN-1
 .else
 ; ------------------------------------------------------------- foreground
         .segment "CODE"
+.ifdef DISKLESS
+; Applesoft CALL owns the caller's stack. Keep one saved stack position so
+; a stalled receive or transmit can return even from inside a frame reply.
+; BASIC's I/O vectors and slot-selection switches are never changed here.
+.ifndef IDLE_BLOCKS
+IDLE_BLOCKS = 22                ; 22 * 65536 * ~20 cycles at 1.02 MHz
+.endif
+TX_BLOCKS = 2                   ; bounded wait if the peer holds CTS
+
+start:  php
+        sei
+        cld
+        tsx
+        stx entrysp
+        ldx #ZPLEN-1
+@save:  lda ZPBASE,x
+        sta zpsave,x
+        dex
+        bpl @save
+        lda ACIA_CMD
+        sta oldcmd
+        lda ACIA_CTRL
+        sta oldctrl
+        lda #$0B                ; 8N1, no UART echo or IRQs
+        sta ACIA_CMD
+        lda #RATE
+        sta ACIA_CTRL
+        lda ACIA_DATA           ; discard a stale byte from before CALL
+        clear havelast
+        clear rstate
+        clear nrx
+        clear nrx+1
+        clear nbad
+        clear nbad+1
+        clear exiting
+serve:  lda #$08
+        sta waitmask
+        lda #IDLE_BLOCKS
+        jsr ready
+        lda ACIA_DATA
+        ldx waitstat
+        pha
+        txa
+        and #$07                ; overrun, framing or parity error
+        beq @good
+        pla
+        clear rstate
+        inc nbad
+        bne serve
+        inc nbad+1
+        jmp serve
+@good:  pla
+        jsr feed
+        bcc serve
+        jsr frame
+        lda exiting
+        beq serve
+
+; TDRE means the holding register drained. Allow one additional character
+; time for the shift register before returning to firmware.
+        lda #$10
+        sta waitmask
+        lda #TX_BLOCKS
+        jsr ready
+        ldx #0
+@drain: dex
+        nop
+        bne @drain
+leave:  lda oldctrl
+        sta ACIA_CTRL
+        lda oldcmd
+        sta ACIA_CMD
+        ldx #ZPLEN-1
+@load:  lda zpsave,x
+        sta ZPBASE,x
+        dex
+        bpl @load
+        ldx entrysp
+        txs
+        plp
+        rts
+
+; Return with the requested 6551 status bit set. Preserves X/Y. A local
+; Escape or a finite UART stall unwinds to Applesoft via leave.
+ready:  sta waithi
+        clear waitlo
+        clear waitmid
+@poll:  lda ACIA_STAT
+        sta waitstat
+        and waitmask
+        bne @ready
+        dec waitlo
+        bne @poll
+        lda $C000
+        cmp #$9B
+        bne @tick
+        bit $C010
+        jmp leave
+@tick:  dec waitmid
+        bne @poll
+        dec waithi
+        bne @poll
+        jmp leave
+@ready: rts
+
+cmd_exit:
+        lda rxbuf+2
+        beq @ok
+        lda #ST_BADLEN
+        jmp reply
+@ok:    lda #1
+        sta exiting
+        lda #ST_OK
+        jmp reply
+.else
 start:  sei                     ; polled design: keep IRQs off
         cld
         lda #<brkhook           ; BRK in CALLed code reports a fault
@@ -445,7 +601,8 @@ doboot: ldx #0                  ; let the last byte leave the 6551
         lda bootpage
         sta jmpvec+1
         jmp (jmpvec)
-.endif
+.endif ; DISKLESS
+.endif ; RESIDENT
 
 ; ---------------------------------------------------------------- handle
 ; A complete, CRC-valid request is in rxbuf: execute (or replay) and reply.
@@ -457,12 +614,27 @@ handle: inc nrx
         lda rxbuf
         cmp lastseq
         bne @new
+.ifdef DISKLESS
+        ; A new host may reuse the previous host's sequence number.
+        lda crc
+        cmp reqcrc
+        bne @new
+        lda crc+1
+        cmp reqcrc+1
+        bne @new
+.endif
         jmp txframe             ; duplicate: replay cached reply
 @new:   lda rxbuf
         sta lastseq
+.ifdef DISKLESS
+        lda crc
+        sta reqcrc
+        lda crc+1
+        sta reqcrc+1
+.endif
         lda #1
         sta havelast
-.ifndef RESIDENT
+.if (.not .defined(RESIDENT)) .and (.not .defined(DISKLESS))
         stz bootpage
         jsr dispatch
         jsr txframe
@@ -481,8 +653,8 @@ handle: inc nrx
 ; frame (unverified) is in rxbuf, rlen bytes; C clear = nothing yet.
 feed:   cmp #$7E
         bne @body
-        stz ridx                ; a raw $7E always (re)starts a frame
-        stz resc
+        clear ridx              ; a raw $7E always (re)starts a frame
+        clear resc
         lda #1
         sta rstate
         clc
@@ -496,7 +668,12 @@ feed:   cmp #$7E
         rts
 @plain: ldx resc
         beq @st
+.ifdef DISKLESS
+        ldx #0
+        stx resc                ; keep A, the escaped byte
+.else
         stz resc
+.endif
         eor #$20
 @st:    ldx ridx
         sta rxbuf,x
@@ -511,11 +688,11 @@ feed:   cmp #$7E
         sta ftmp
         cpx ftmp
         bcc @no
-        stz rstate              ; frame complete
+        clear rstate            ; frame complete
         stx rlen
         sec
         rts
-@bad:   stz rstate
+@bad:   clear rstate
         inc nbad
         bne @no
         inc nbad+1
@@ -550,7 +727,7 @@ crcbuf_rx:
         lda rxbuf,x
         jsr crcbyte
         inx
-        bra @l
+        branch @l
 @d:     rts
 
 crcinit:
@@ -610,9 +787,16 @@ putesc: cmp #$7E
         pla
         eor #$20
 putraw: pha
+.ifdef DISKLESS
+        lda #$10
+        sta waitmask
+        lda #TX_BLOCKS
+        jsr ready
+.else
 @w:     lda ACIA_STAT
         and #$10                ; TDRE
         beq @w
+.endif
         pla
         sta ACIA_DATA
         rts
@@ -650,6 +834,10 @@ dispatch:
         beq cmd_fault_j
         cmp #11
         beq cmd_resume_j
+.ifdef DISKLESS
+        cmp #12
+        beq cmd_exit_j
+.endif
         lda #ST_BADCMD
 reply:  sta txbuf+3
         lda tlen
@@ -660,7 +848,16 @@ cmd_poke_j:   jmp cmd_poke
 cmd_call_j:   jmp cmd_call
 cmd_status_j: jmp cmd_status
 cmd_echo_j:   jmp cmd_echo
-.ifdef RESIDENT
+.ifdef DISKLESS
+cmd_exit_j:   jmp cmd_exit
+cmd_mli_j:
+cmd_boot_j:
+cmd_aux_j:
+cmd_fault_j:
+cmd_resume_j:
+        lda #ST_UNAVAIL
+        jmp reply
+.elseif .defined(RESIDENT)
 cmd_fault_j:  jmp cmd_fault
 cmd_resume_j: jmp cmd_resume
 cmd_mli_j:                      ; MLI from interrupt context is unsafe, and
@@ -679,7 +876,7 @@ cmd_resume_j:                   ; reports a CALL's BRK in the CALL reply
 .endif
 
 ; HELLO -> status, proto, machine id ($FBB3, $FBC0), slot, load lo/hi,
-;          end lo/hi, maxlen, flags (bit 0 = resident/IRQ context)
+;          end lo/hi, maxlen, flags (bit 0 = resident, bit 1 = diskless)
 cmd_hello:
         lda #PROTO
         sta txbuf+4
@@ -708,6 +905,8 @@ cmd_hello:
         sta txbuf+12
 .ifdef RESIDENT
         lda #1                  ; flags bit 0: resident (IRQ context; under
+.elseif .defined(DISKLESS)
+        lda #2
 .else                           ; ProDOS $D000-$FFFF reads see LC RAM, not ROM)
         lda #0
 .endif
@@ -779,7 +978,7 @@ cmd_peek:
         cpy cnt
         bne @c
         lda cnt
-        inc a
+        addone
         sta tlen
         lda #ST_OK
 @rep:   jmp reply
@@ -816,7 +1015,17 @@ cmd_poke:
         lda endlo
         cmp #<start
         bcs @self
-@zp:    lda ptr+1               ; zero page $06-$1F used by the monitor
+@zp:
+.ifdef DISKLESS
+        ; Avoid overwriting the CPU stack and the saved Applesoft return
+        ; address. Existing I/O protection and the monitor range still apply.
+        lda ptr+1
+        cmp #2
+        bcs @go
+        lda endhi
+        bne @self
+.endif
+        lda ptr+1               ; zero page $06-$1F used by the monitor
         bne @go
         lda ptr
         cmp #$20
@@ -852,9 +1061,11 @@ cmd_call:
         and #$F7                ; never enter with decimal mode set by mistake?
         ora #$04                ; keep I set (polled monitor)
         pha
+.ifndef DISKLESS
         tsx                     ; S before the JSR: the BRK hook unwinds to
         inx                     ; here (+1: the P byte pushed above)
         stx callsp
+.endif
 .ifdef RESIDENT
         lda #1
         sta incall
@@ -904,7 +1115,7 @@ cmd_status:
         lda #ST_OK
         jmp reply
 
-.ifndef RESIDENT
+.if (.not .defined(RESIDENT)) .and (.not .defined(DISKLESS))
 ; AUX op(1) bank(1) addr(2) len(1) [data[len]] -> status [data]
 ; RamWorks auxiliary memory: op 0 reads len bytes, op 1 writes data. The
 ; range must lie in $0200-$BFFF, which is what the IIe firmware's AUXMOVE
@@ -1012,6 +1223,7 @@ cmd_aux:
         jmp reply
 .endif
 
+.ifndef DISKLESS
 ; A BRK inside CALLed code (both builds). The ROM's BREAK routine saved PC
 ; ($3A/$3B) and A X Y P S ($45-$49). Unwind to the CALL and reply FAULT:
 ; status, PC lo, PC hi, A, X, Y, P, S.
@@ -1045,6 +1257,7 @@ callfault:
         sta tlen
         lda #ST_FAULT
         jmp reply
+.endif
 
 .ifdef RESIDENT
 ; FAULT -> status, faults (count, 8-bit), parked (0/1), record[16]:
@@ -1095,13 +1308,21 @@ cmd_resume:
 
 ; ECHO payload -> status, payload
 cmd_echo:
+.ifdef DISKLESS
+        lda rxbuf+2
+        cmp #MAXLEN
+        bcc :+
+        lda #ST_BADLEN
+        jmp reply
+:
+.endif
         ldx #0
 @c:     cpx rxbuf+2
         beq @d
         lda rxbuf+3,x
         sta txbuf+4,x
         inx
-        bra @c
+        branch @c
 @d:     inx
         stx tlen
         lda #ST_OK
@@ -1139,15 +1360,26 @@ txbuf:  .res MAXLEN + 6
 mon_end:
 .else
         .segment "RODATA"
+.ifndef DISKLESS
 banner: .byte "A2MON 1 READY (SSC SLOT ", '0'+SLOT, ", 9600 8N1)", $0D, 0
 mbdata: .byte "A2LB", 2, 0, 0, 1, "A2MON"
 mbdata_len = * - mbdata
 
+.endif
         .segment "DATA"
+.ifdef DISKLESS
+entrysp: .res 1
+oldcmd: .res 1
+oldctrl: .res 1
+exiting: .res 1
+zpsave: .res ZPLEN
+reqcrc: .res 2
+.else
 callsp: .byte 0                 ; S at CALL (BRK hook unwinds to it)
 bootpage: .byte 0               ; nonzero: BOOT this $Cn page after replying
 mliparm: .res 64
 auxzp:  .res 8
+.endif
 rstate: .byte 0
 resc:   .byte 0
 ridx:   .byte 0

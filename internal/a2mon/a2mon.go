@@ -26,6 +26,7 @@ const (
 	CmdBoot   = 0x09 // foreground build only
 	CmdFault  = 0x0A // resident build only
 	CmdResume = 0x0B // resident build only, while parked
+	CmdExit   = 0x0C // diskless build only, return to caller
 )
 
 // Status codes.
@@ -158,33 +159,46 @@ func (d *Decoder) Feed(b byte) *Frame {
 
 // Client talks to one monitor.
 type Client struct {
-	w       io.Writer
-	frames  chan *Frame
-	readErr error // set before frames is closed
-	mu      sync.Mutex
-	seq     byte
-	Timeout time.Duration
-	Retries int
-	Log     func(format string, a ...any)
+	w           io.Writer
+	frames      chan *Frame
+	readErr     error // set before frames is closed
+	basicPrompt chan struct{}
+	mu          sync.Mutex
+	seq         byte
+	Timeout     time.Duration
+	Retries     int
+	Log         func(format string, a ...any)
 }
 
 // NewClient starts a reader goroutine on rw.
 func NewClient(rw io.ReadWriter) *Client {
-	c := &Client{w: rw, frames: make(chan *Frame, 16),
+	c := &Client{w: rw, frames: make(chan *Frame, 16), basicPrompt: make(chan struct{}),
 		Timeout: 2 * time.Second, Retries: 4, Log: func(string, ...any) {}}
 	go func() {
+		defer close(c.frames)
 		var d Decoder
+		var afterExit bool
+		var promptTail uint32
 		buf := make([]byte, 512)
 		for {
 			n, err := rw.Read(buf)
 			for _, b := range buf[:n] {
+				if afterExit {
+					promptTail = (promptTail<<8 | uint32(b&0x7f)) & 0xffffff
+					if promptTail == 0x0d0a5d { // CR LF ] through the SSC firmware
+						close(c.basicPrompt)
+						c.readErr = io.EOF
+						return
+					}
+					continue
+				}
 				if f := d.Feed(b); f != nil {
+					afterExit = f.Cmd == CmdExit|0x80 && len(f.Payload) == 1 && f.Payload[0] == StOK
 					c.frames <- f
 				}
 			}
 			if err != nil && !isTimeout(err) {
 				c.readErr = err // happens-before close: safe to read after !ok
-				close(c.frames)
 				return
 			}
 		}
@@ -200,6 +214,31 @@ func isTimeout(err error) bool {
 // Do sends one request and waits for its reply, retrying with the same
 // sequence number (the monitor replays, never re-executes).
 func (c *Client) Do(cmd byte, payload []byte) ([]byte, error) {
+	return c.do(cmd, payload, c.Retries)
+}
+
+// Exit returns a diskless monitor to its caller. Send it once because a
+// missing ACK may mean the serial stream has already returned to BASIC.
+func (c *Client) Exit() error {
+	_, err := c.do(CmdExit, nil, 0)
+	return err
+}
+
+// ExitToApplesoft waits for the firmware console prompt before the host
+// closes the UART. The CALL must have come from a serial Applesoft console.
+func (c *Client) ExitToApplesoft() error {
+	if err := c.Exit(); err != nil {
+		return err
+	}
+	select {
+	case <-c.basicPrompt:
+		return nil
+	case <-time.After(c.Timeout):
+		return errors.New("a2mon: EXIT acknowledged, Applesoft prompt missing")
+	}
+}
+
+func (c *Client) do(cmd byte, payload []byte, retries int) ([]byte, error) {
 	if len(payload) > MaxPayload {
 		return nil, fmt.Errorf("payload %d > %d", len(payload), MaxPayload)
 	}
@@ -210,12 +249,14 @@ func (c *Client) Do(cmd byte, payload []byte) ([]byte, error) {
 		c.seq = 1
 	}
 	pkt := Encode(c.seq, cmd, payload)
-	for attempt := 0; attempt <= c.Retries; attempt++ {
+	for attempt := 0; attempt <= retries; attempt++ {
 		if attempt > 0 {
 			c.Log("a2mon: retry %d seq %d cmd %#02x", attempt, c.seq, cmd)
 		}
-		if _, err := c.w.Write(pkt); err != nil {
+		if n, err := c.w.Write(pkt); err != nil {
 			return nil, err
+		} else if n != len(pkt) {
+			return nil, io.ErrShortWrite
 		}
 		deadline := time.After(c.Timeout)
 	wait:
@@ -240,7 +281,7 @@ func (c *Client) Do(cmd byte, payload []byte) ([]byte, error) {
 			}
 		}
 	}
-	return nil, fmt.Errorf("a2mon: no reply to cmd %#02x after %d attempts", cmd, c.Retries+1)
+	return nil, fmt.Errorf("a2mon: no reply to cmd %#02x after %d attempts", cmd, retries+1)
 }
 
 // Hello describes the monitor.
@@ -251,6 +292,7 @@ type Hello struct {
 	Load      uint16 `json:"load"`
 	End       uint16 `json:"end"`
 	MaxLen    int    `json:"max_payload"`
+	Diskless  bool   `json:"diskless,omitempty"`
 	Resident  bool   `json:"resident"` // IRQ-context monitor: $D000-$FFFF reads see ProDOS LC RAM
 }
 
@@ -277,7 +319,7 @@ func (c *Client) Hello() (*Hello, error) {
 	}
 	return &Hello{Proto: int(p[0]), MachineID: [2]int{int(p[1]), int(p[2])}, Slot: int(p[3]),
 		Load: uint16(p[4]) | uint16(p[5])<<8, End: uint16(p[6]) | uint16(p[7])<<8, MaxLen: int(p[8]),
-		Resident: len(p) > 9 && p[9]&1 != 0}, nil
+		Resident: len(p) > 9 && p[9]&1 != 0, Diskless: len(p) > 9 && p[9]&2 != 0}, nil
 }
 
 // Peek reads n bytes (chunked).

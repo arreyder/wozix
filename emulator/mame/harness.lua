@@ -32,6 +32,7 @@
 --   A2_SSC_IRQ      "on": emu-run.sh sets the Super Serial Card's Interrupts
 --                   jumper via a MAME cfg file; the harness verifies it.
 --   A2_RW_BANKS     N: mask RamWorks bank numbers to N banks (test model)
+--   A2_NMOS_MONITOR raw file staged at $6000 for NMOS foreground tests
 --   A2_CAPS         "off": release the IIe Caps Lock (a TOGGLE field that
 --                   MAME powers up engaged) with a simulated key press
 --   A2_MARK         hex address of the timing-mark byte (default 037C). Every
@@ -44,9 +45,8 @@
 --   mem_<start>.bin  raw memory dumps
 --   snap.png      screen snapshot (MAME core renderer)
 --
--- The harness only READS memory through the CPU address space. Reads of
--- $C0xx status switches are side-effect free on the IIe; nothing here
--- touches switches that change state.
+-- Normal captures only read memory and status switches. The opt-in NMOS
+-- fixture stages the same raw RAM image as the physical Applesoft uploader.
 
 local out = os.getenv("A2_OUT") or error("A2_OUT not set")
 local frames = tonumber(os.getenv("A2_FRAMES") or "300")
@@ -91,6 +91,15 @@ local cpu_clock = tonumber(os.getenv("A2_CPU_CLOCK") or "1021800")
 local machine = manager.machine
 local cpu = machine.devices[":maincpu"]
 local mem = cpu.spaces["program"]
+local nmos_image = os.getenv("A2_NMOS_MONITOR")
+if nmos_image then
+  assert(machine.system.name == "apple2e", "NMOS fixture requires the apple2e driver")
+  local f = assert(io.open(nmos_image, "rb"))
+  local image = f:read("a")
+  f:close()
+  assert(#image > 0 and #image <= 0x2000)
+  for i = 1, #image do mem:write_u8(0x5fff + i, image:byte(i)) end
+end
 local frame = 0
 local marks = {}
 

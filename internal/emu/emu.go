@@ -25,6 +25,7 @@ var ErrNoROMs = errors.New("MAME ROMs not installed: run `make roms` (see docs/r
 // Options for one run.
 type Options struct {
 	Root     string // repository root
+	Driver   string // optional "apple2e" for NMOS, default "apple2ee"
 	Image    string // ProDOS image to boot (copied; never modified)
 	OutDir   string
 	Profile  string   // emulator/mame/profiles/<name>, default "target"
@@ -129,6 +130,9 @@ func BuildArgs(o *Options) []string {
 	}
 	args := []string{"-i", o.Image, "-o", o.OutDir, "-p", o.Profile,
 		"-f", strconv.Itoa(o.Frames), "-t", strconv.Itoa(o.Seconds)}
+	if o.Driver != "" {
+		args = append(args, "-d", o.Driver)
+	}
 	if o.Keys != "" {
 		args = append(args, "-k", o.Keys)
 	}

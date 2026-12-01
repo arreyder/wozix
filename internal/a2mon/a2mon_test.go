@@ -223,3 +223,41 @@ func TestFaultResume(t *testing.T) {
 		t.Fatal("bad resume mode accepted")
 	}
 }
+
+func TestExitToApplesoft(t *testing.T) {
+	host, apple := net.Pipe()
+	t.Cleanup(func() { host.Close(); apple.Close() })
+	c := NewClient(host)
+	c.Timeout = time.Second
+	result := make(chan error, 1)
+	go func() {
+		var decoder Decoder
+		var b [1]byte
+		for {
+			if _, err := apple.Read(b[:]); err != nil {
+				result <- err
+				return
+			}
+			if f := decoder.Feed(b[0]); f != nil {
+				if f.Cmd != CmdExit || len(f.Payload) != 0 {
+					result <- errors.New("expected EXIT")
+					return
+				}
+				packet := append(Encode(f.Seq, f.Cmd|0x80, []byte{StOK}), 0x8d)
+				if _, err := apple.Write(packet); err != nil {
+					result <- err
+					return
+				}
+				_, err := apple.Write([]byte{0x8a, 0xdd})
+				result <- err
+				return
+			}
+		}
+	}()
+	if err := c.ExitToApplesoft(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+}

@@ -9,7 +9,7 @@
 // Commands:
 //
 //	hello | status | peek ADDR LEN [-io] | poke ADDR HEX [-io] | call ADDR [-a N -x N -y N]
-//	selftest [-o FILE]    end-to-end protocol test; JSON report
+//	echo HEX | exit | selftest [-o FILE]    binary echo, diskless return, or end-to-end test
 package main
 
 import (
@@ -43,6 +43,9 @@ func main() {
 	x := fs.Int("x", 0, "X register (call)")
 	y := fs.Int("y", 0, "Y register (call)")
 	out := fs.String("o", "", "JSON report (selftest)")
+	pace := fs.Duration("pace", 0, "optional delay between raw request bytes")
+	count := fs.Int("count", 1, "echo repetitions")
+	retries := fs.Int("retries", 4, "retries per request after HELLO")
 	verbose := fs.Bool("v", false, "log retries")
 	resident := fs.Bool("resident", false, "selftest: also check live access while the BASIC demo (apps/a2mon/startup.bas) runs")
 	if len(os.Args) < 2 {
@@ -52,12 +55,20 @@ func main() {
 	fs.Parse(os.Args[1:])
 	args := fs.Args()
 	if len(args) == 0 {
-		fatal(errors.New("command required: hello|status|peek|poke|call|selftest"))
+		fatal(errors.New("command required: hello|status|peek|poke|call|echo|exit|selftest"))
 	}
 
+	if *pace < 0 || *count < 1 || *retries < 0 {
+		fatal(errors.New("invalid pacing, count or retry limit"))
+	}
 	rw, err := open(*port, *baud, *listen, *dial, *wait)
 	check(err)
-	c := a2mon.NewClient(rw)
+	defer rw.Close()
+	var wire io.ReadWriter = rw
+	if *pace > 0 {
+		wire = pacedLink{ReadWriter: rw, pace: *pace}
+	}
+	c := a2mon.NewClient(wire)
 	if *verbose {
 		c.Log = func(f string, a ...any) { fmt.Fprintf(os.Stderr, f+"\n", a...) }
 	}
@@ -72,7 +83,11 @@ func main() {
 		}
 	}
 	check(err)
-	c.Retries = 4
+	c.Retries = *retries
+	exit := c.Exit
+	if *port != "" {
+		exit = c.ExitToApplesoft
+	}
 
 	switch args[0] {
 	case "hello":
@@ -97,8 +112,36 @@ func main() {
 		r, err := c.Call(addr(args[1]), a2mon.Regs{A: byte(*a), X: byte(*x), Y: byte(*y)})
 		check(err)
 		printJSON(r)
+	case "exit":
+		if !h.Diskless {
+			fatal(errors.New("EXIT requires the diskless monitor"))
+		}
+		check(exit())
+	case "echo":
+		need(args, 2)
+		data, err := hex.DecodeString(args[1])
+		check(err)
+		if len(data) == 0 || len(data) > a2mon.MaxPeek {
+			fatal(fmt.Errorf("echo payload must be 1-%d bytes", a2mon.MaxPeek))
+		}
+		start := time.Now()
+		for i := 0; i < *count; i++ {
+			reply, err := c.Do(a2mon.CmdEcho, data)
+			check(err)
+			if !bytes.Equal(reply, data) {
+				fatal(fmt.Errorf("echo %d: mismatched payload", i+1))
+			}
+		}
+		elapsed := time.Since(start)
+		fmt.Printf("%d byte-exact echoes, %d bytes per direction in %s (%.1f B/s/direction)\n",
+			*count, len(data)*(*count), elapsed.Round(time.Millisecond), float64(len(data)*(*count))/elapsed.Seconds())
 	case "selftest":
-		rep := selftest(c, h, *resident)
+		var rep report
+		if h.Diskless {
+			rep = disklessSelftest(c, h, exit)
+		} else {
+			rep = selftest(c, h, *resident)
+		}
 		if *out != "" {
 			b, _ := json.MarshalIndent(rep, "", "  ")
 			os.WriteFile(*out, b, 0o644)
@@ -455,7 +498,28 @@ func selftest(c *a2mon.Client, h *a2mon.Hello, resident bool) report {
 	return rep
 }
 
-func open(port string, baud int, listen, dial string, wait time.Duration) (io.ReadWriter, error) {
+type pacedLink struct {
+	io.ReadWriter
+	pace time.Duration
+}
+
+func (p pacedLink) Write(data []byte) (int, error) {
+	for i := range data {
+		if i != 0 {
+			time.Sleep(p.pace)
+		}
+		n, err := p.ReadWriter.Write(data[i : i+1])
+		if err != nil {
+			return i, err
+		}
+		if n != 1 {
+			return i, io.ErrShortWrite
+		}
+	}
+	return len(data), nil
+}
+
+func open(port string, baud int, listen, dial string, wait time.Duration) (io.ReadWriteCloser, error) {
 	switch {
 	case port != "":
 		p, err := serial.Open(port, &serial.Mode{BaudRate: baud, DataBits: 8, Parity: serial.NoParity, StopBits: serial.OneStopBit})

@@ -1,9 +1,9 @@
 # A2MON: management monitor over the SSC
 
-Status: **v1 implemented and emulator-verified** (`firmware/a2mon/a2mon.s`,
+Status: **v1 implemented and emulator-verified, with the diskless build verified on a stock IIe** (`firmware/a2mon/a2mon.s`,
 host `internal/a2mon`, CLI `cmd/a2mon`). The section "v1 as built" is
 normative; the rest of this page records the fuller design, parts of which
-(STATUS uptime was dropped) are still future work; resident fault reporting is built (FAULT/RESUME, 2026-11-30). RAMWORKS is built as `$07` AUX. Nothing has run on a real 6551 yet.
+(STATUS uptime was dropped) are still future work; resident fault reporting is built (FAULT/RESUME, 2026-11-30). RAMWORKS is built as `$07` AUX.
 
 ## v1 as built
 
@@ -13,20 +13,20 @@ normative; the rest of this page records the fuller design, parts of which
 | CRC | CRC-16/CCITT-FALSE (poly $1021, init $FFFF) over SEQ..PAYLOAD |
 | length | 1 byte, payload <= 250 (PEEK <= 249 bytes per request; the client chunks) |
 | reply | same SEQ, `CMD|$80`, payload = status byte + data |
-| retries | same SEQ -> cached reply replayed, never re-executed (POKE/CALL idempotent) |
+| retries | same SEQ replays the cached reply without re-execution. Diskless also checks the request CRC so a new host may reuse a sequence number for a different request |
 | link | 9600 8N1, no flow control, 6551 driven directly (SSC firmware unused) |
-| commands | `$01` HELLO, `$02` PEEK addr len flags, `$03` POKE addr flags data, `$04` CALL addr A X Y P, `$05` STATUS, `$06` ECHO, `$07` AUX op bank addr len [data], `$08` MLI call parmlist, `$09` BOOT slot, `$0A` FAULT, `$0B` RESUME mode [addr] (AUX, MLI and BOOT: foreground build only; FAULT and RESUME: resident build only) |
+| commands | `$01` HELLO, `$02` PEEK addr len flags, `$03` POKE addr flags data, `$04` CALL addr A X Y P, `$05` STATUS, `$06` ECHO, `$07` AUX op bank addr len [data], `$08` MLI call parmlist, `$09` BOOT slot, `$0A` FAULT, `$0B` RESUME mode [addr] and `$0C` EXIT (AUX, MLI and BOOT: ProDOS foreground only. FAULT and RESUME: resident only. EXIT: diskless only) |
 | status | 0 ok, 1 bad length, 2 range touches $C000-$CFFF without flag bit 0, 3 write over the monitor (image or ZP $06-$1F), 4 unknown command, 5 FAULT (BRK in CALLed code), 6 not available in this build |
-| BRK in a CALL | both builds hook BRKV ($03F0); the ROM's BREAK routine saves the registers, the hook unwinds to the CALL and replies status 5 + PC lo, PC hi, A, X, Y, P, S (PC = the BRK's address + 2, as the Monitor reports it). The monitor stays usable. Resident: the ROM's BRK path maps ROM over $D000-$FFFF, so the hook first restores the language-card mapping ProDOS had when it dispatched the IRQ (recorded at IRQ entry) -- without that, returning into ProDOS's handler executed ROM bytes |
+| BRK in a CALL | ProDOS foreground and resident builds hook BRKV ($03F0); the ROM's BREAK routine saves the registers, the hook unwinds to the CALL and replies status 5 + PC lo, PC hi, A, X, Y, P, S (PC = the BRK's address + 2, as the Monitor reports it). The monitor stays usable. Resident: the ROM's BRK path maps ROM over $D000-$FFFF, so the hook first restores the language-card mapping ProDOS had when it dispatched the IRQ (recorded at IRQ entry) -- without that, returning into ProDOS's handler executed ROM bytes |
 | `$0A` FAULT | resident: reply = status, faults since install (8-bit), parked (0/1), record[16] = PC lo hi, A X Y P S, soft switches (bit 7..0 LCBNK2 LCRAM RAMRD RAMWRT INTCXROM ALTZP SLOTC3ROM 80STORE), 8 bytes from $0101+S. A BRK *outside* a monitor CALL (the foreground program crashed) is recorded and the machine PARKS in the hook with interrupts on, so the monitor keeps answering. A key pressed at the machine instead runs the previous BRKV handler (the Monitor) |
 | `$0B` RESUME | resident, only while parked (else status 6): `mode(1) [addr(2)]`; 1 = BASIC.SYSTEM warm start ($03D0, IRQs on so the monitor stays live), 2 = jump to addr with the 6551 RX IRQ off (e.g. $C700 to boot slot 7). Both: fresh stack, 80STORE/RAMRD/RAMWRT/ALTZP off, slot ROMs, ROM read |
 | MLI | `call(1) parmlist(1-64)`: the list is copied into the monitor, `JSR $BF00` runs, reply = status, MLI error (0 = ok), parmlist as the MLI left it. Pointers inside it address target memory (POKE buffers first, PEEK results after). Refused (6) by the resident build: MLI from interrupt context is unsafe |
 | AUX | `op(1) bank(1) addr(2) len(1) [data]`: RamWorks auxiliary memory. op 0 reads len bytes (reply = status + data), op 1 writes `data` (len = its length). The range must lie in $0200-$BFFF; otherwise status 1. The monitor writes the bank to $C073, copies with the IIe firmware's AUXMOVE ($C311, which runs from ROM, so RAMRD never switches under the monitor's own code), then selects bank 0. The bank register is write-only, so the previous bank cannot be restored. $3C-$43 are saved and restored. Refused (6) by the resident build, which would need a 7th page |
 | BOOT | `slot(1-7)`: reply first, then ROM + slot ROMs mapped and `JMP $Cn00`; the monitor is gone afterwards |
-| HELLO | proto, machine id ($FBB3, $FBC0), slot, monitor start/end, max payload, flags (bit 0 = resident) |
+| HELLO | proto, machine id ($FBB3, $FBC0), slot, monitor start/end, max payload, flags (bit 0 = resident, bit 1 = diskless) |
 | CALL | P forced to I set, D clear; returns A X Y P S |
 
-Two builds:
+Three builds:
 
 * **A2MON.SYSTEM** (foreground, $2000): owns the machine, polls the 6551.
   `make disks` -> `build/disks/a2mon.po`.
@@ -47,6 +47,15 @@ Two builds:
   RAM is mapped during the IRQ, so $D000-$FFFF reads show ProDOS, not ROM
   (HELLO's machine id is captured at install time for that reason).
   **Requires the SSC's interrupt jumper/switch to be enabled.**
+* **A2MON NMOS** (diskless foreground, `$6000`) starts with an Applesoft
+  `CALL 24576` and polls the 6551. It shares v1 framing, memory access,
+  CALL, STATUS and ECHO. ECHO returns at most 249 payload bytes plus a
+  status byte. AUX, MLI, BOOT, FAULT and RESUME return status 6.
+  POKE also protects the CPU stack. EXIT takes no payload and returns
+  status 0 before handing back the serial stream. Host tools send EXIT
+  once because its acknowledgement may be lost during the mode change.
+  See the [physical commissioning runbook](../hardware/stock-iie-serial.md#diskless-a2mon-workflow)
+  for entry, timeout, slot selection and recovery.
 
 Measured lesson: the first resident build swapped zero page on every byte
 (~1100 cycles) and overran the 6551 at 9600 baud (~1040 cycles per byte);

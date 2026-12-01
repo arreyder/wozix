@@ -269,6 +269,7 @@ type emuCase struct {
 	Env       []string                     // harness variables (A2_CAPS=off, A2_KEY_DELAY=...)
 	Keys      string                       // typed after A2_KEY_DELAY frames
 	Post      func(r *emu.Result) []string // extra checks (replace the mailbox checks)
+	NMOS      bool                         // diskless A2MON on the stock apple2e driver
 	Monitor   bool                         // run `a2mon selftest` against the live serial socket
 	NetGW     bool                         // serve internal/netgw + a test HTTP server on the serial socket; @HTTP@ in Keys = its URL
 	TCPGW     string                       // native TCP fixture, with URLs substituted into Keys
@@ -500,6 +501,10 @@ var emuCases = []emuCase{
 	}},
 	// A2MON resident monitor over an emulated SSC on a TCP socket, driven by
 	// the same host client used for the physical machine.
+	{Name: "a2mon-nmos", Frames: 3950, Profile: "live-nmos", Monitor: true, NMOS: true,
+		Env:    []string{"A2_NMOS_MONITOR=build/bin/firmware/a2mon-nmos-s3.bin", "A2_POST_FRAMES=60"},
+		Keys:   "CALL 24576\n{w:900}PRINT 2+2\n{w:120}CALL 24576\n{w:2150}PRINT 6*7\n",
+		Screen: []string{"PRINT 2+2\n4", "PRINT 6*7\n42"}, MonExpect: []string{"NMOS HELLO", "EXIT acknowledged"}},
 	{Name: "a2mon", Frames: 3600, Profile: "live", RomPath: "roms/mame;build/romtest", Monitor: true},
 	// Resident A2MON under BASIC.SYSTEM: IRQ-driven, live access while an
 	// Applesoft program runs (counter moves; host flag ends the loop).
@@ -758,7 +763,13 @@ func runCaseAt(c emuCase, want map[string]uint16, outDir string) emuCaseResult {
 			img = p(img)
 		}
 	}
-	if _, err := os.Stat(img); err != nil {
+	if c.NMOS {
+		img = ""
+		if _, err := os.Stat(p("build", "bin", "firmware", "a2mon-nmos-s3.bin")); err != nil {
+			res.Status, res.Detail = "blocked", "NMOS monitor missing (make emulator-test or make firmware SSC_SLOT=3)"
+			return res
+		}
+	} else if _, err := os.Stat(img); err != nil {
 		res.Status, res.Detail = "blocked", "image not present: "+img+" (make disks / make third-party)"
 		return res
 	}
@@ -770,6 +781,33 @@ func runCaseAt(c emuCase, want map[string]uint16, outDir string) emuCaseResult {
 	opts := emu.Options{Root: root, Image: img, OutDir: outDir,
 		Frames: c.Frames, Profile: c.Profile, RomPath: c.RomPath, Env: c.Env, Keys: c.Keys,
 		Uthernet: c.Uthernet, Speed: c.Speed}
+	if c.NMOS {
+		opts.Driver = "apple2e"
+		dir, err := os.MkdirTemp(p("build"), "romtest-nmos-")
+		if err != nil {
+			res.Status, res.Detail = "fail", err.Error()
+			return res
+		}
+		defer os.RemoveAll(dir)
+		for _, f := range []struct {
+			path string
+			n    int
+		}{{"a2ssc/341-0065-a.bin", 2048}, {"apple2e/342-0133-a.chr", 4096}} {
+			path := filepath.Join(dir, f.path)
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				res.Status, res.Detail = "fail", err.Error()
+				return res
+			}
+			// No card firmware or glyphs are used. The keyboard boots
+			// ROM BASIC and the harness checks text directly in RAM.
+			if err := os.WriteFile(path, make([]byte, f.n), 0o644); err != nil {
+				res.Status, res.Detail = "fail", err.Error()
+				return res
+			}
+		}
+		fixture, _ := filepath.Rel(root, dir)
+		opts.RomPath = "roms/mame;" + fixture
+	}
 	if c.Monitor {
 		return runMonitorCase(ctx, c, opts, res)
 	}
@@ -1245,13 +1283,20 @@ func runMonitorCase(ctx context.Context, c emuCase, opts emu.Options, res emuCas
 		return fail(err.Error())
 	}
 	opts.Network, opts.Port, opts.Speed = "host", port, 8
-	opts.Frames, opts.Seconds = 1<<30, 900
-	opts.Env = append(opts.Env, "A2_LIVE=1")
+	if c.NMOS {
+		opts.Speed = 3
+	} else {
+		opts.Frames, opts.Seconds = 1<<30, 900
+		opts.Env = append(opts.Env, "A2_LIVE=1")
+		opts = opts.Live()
+	}
 	os.MkdirAll(opts.OutDir, 0o755)
 	var out strings.Builder
 	args := append([]string{"-listen", fmt.Sprintf("127.0.0.1:%d", port), "-wait", "120s",
 		"-o", p("build", "reports", c.Name+"-selftest.json")}, c.MonArgs...)
-	mon := exec.CommandContext(ctx, p("build", "tools", "a2mon"), append(args, "selftest")...)
+	monCtx, stopMonitor := context.WithCancel(ctx)
+	defer stopMonitor()
+	mon := exec.CommandContext(monCtx, p("build", "tools", "a2mon"), append(args, "selftest")...)
 	mon.Stdout, mon.Stderr = &out, &out
 	if err := mon.Start(); err != nil {
 		return fail(err.Error())
@@ -1261,18 +1306,32 @@ func runMonitorCase(ctx context.Context, c emuCase, opts emu.Options, res emuCas
 		err error
 	}
 	done := make(chan emuRes, 1)
-	go func() { r, err := emu.Run(ctx, opts.Live()); done <- emuRes{r, err} }()
-	merr := mon.Wait()
+	go func() { r, err := emu.Run(ctx, opts); done <- emuRes{r, err} }()
+	monDone := make(chan error, 1)
+	go func() { monDone <- mon.Wait() }()
+	var merr error
+	var er emuRes
+	select {
+	case merr = <-monDone:
+	case er = <-done:
+		if er.err != nil {
+			stopMonitor()
+			<-monDone
+			return fail(er.err.Error())
+		}
+		merr = <-monDone
+	}
 	// Stop the live session: the harness polls ctl/ every 15 frames. Keep
 	// re-writing the request -- if a2mon failed fast, emu-run.sh may still
 	// be recreating the output directory and would delete a single write.
-	var er emuRes
 	deadline := time.After(60 * time.Second)
 	tick := time.NewTicker(2 * time.Second)
 	defer tick.Stop()
-	for stopped := false; !stopped; {
-		os.MkdirAll(filepath.Join(opts.OutDir, "ctl"), 0o755)
-		os.WriteFile(filepath.Join(opts.OutDir, "ctl", "exit"), nil, 0o644)
+	for stopped := er.r != nil; !stopped; {
+		if !c.NMOS {
+			os.MkdirAll(filepath.Join(opts.OutDir, "ctl"), 0o755)
+			os.WriteFile(filepath.Join(opts.OutDir, "ctl", "exit"), nil, 0o644)
+		}
 		select {
 		case er = <-done:
 			stopped = true
@@ -1298,8 +1357,23 @@ func runMonitorCase(ctx context.Context, c emuCase, opts emu.Options, res emuCas
 			return fail(fmt.Sprintf("selftest output contains %q", w))
 		}
 	}
+	if c.NMOS {
+		var lines []string
+		for _, line := range er.r.Text40 {
+			lines = append(lines, strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "]")))
+		}
+		screen := strings.Join(lines, "\n")
+		for _, want := range c.Screen {
+			if !strings.Contains(screen, want) {
+				return fail(fmt.Sprintf("stock Applesoft screen lacks %q after monitor return", want))
+			}
+		}
+	}
 	res.Status, res.Pass = "pass", true
 	res.Detail = fmt.Sprintf("%d selftest steps", strings.Count(out.String(), "PASS"))
 	res.Screenshot, res.Screen, res.Switches = er.r.Screenshot, er.r.Screen, er.r.Switches
+	if c.NMOS {
+		res.Screen = er.r.Text40
+	}
 	return res
 }

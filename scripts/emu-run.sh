@@ -27,10 +27,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 img="" out="" profile="target" frames=600 keys="" secs=120 memdumps=""
 extra_env=()
-network=none port="" cname="" speed="" gdbport="" uthernet=0
+network=none port="" cname="" speed="" gdbport="" uthernet=0 driver=apple2ee
 while (($#)); do
   case "$1" in
     -i) img=$2; shift 2 ;;
+    -d) driver=$2; shift 2 ;;              # apple2e (NMOS) or apple2ee (CMOS)
     -o) out=$2; shift 2 ;;
     -p) profile=$2; shift 2 ;;
     -f) frames=$2; shift 2 ;;
@@ -47,7 +48,8 @@ while (($#)); do
     *) echo "emu-run: unknown arg $1" >&2; exit 2 ;;
   esac
 done
-[[ -n $img && -n $out ]] || { echo "usage: emu-run.sh -i IMAGE -o OUTDIR" >&2; exit 2; }
+[[ -n $out && ( -n $img || $profile == live-nmos ) ]] || { echo "usage: emu-run.sh -i IMAGE -o OUTDIR" >&2; exit 2; }
+[[ $driver == apple2e || $driver == apple2ee ]] || { echo "emu-run: unsupported driver $driver" >&2; exit 2; }
 [[ -f $ROOT/emulator/mame/profiles/$profile ]] || { echo "emu-run: no profile $profile" >&2; exit 2; }
 
 rm -rf "$out"
@@ -55,8 +57,12 @@ mkdir -p "$out"
 rel() { realpath --relative-to="$ROOT" "$1"; }
 # MAME writes to hard-disk images in place; run on a scratch copy so the
 # published/built image is never modified (and is never mounted twice).
-hdv="$out/disk.hdv"
-cp "$img" "$hdv"
+media=()
+if [[ -n $img ]]; then
+  hdv="$out/disk.hdv"
+  cp "$img" "$hdv"
+  media=(-hard "$(rel "$hdv")")
+fi
 
 mapfile -t slots < <(grep -v '^\s*#' "$ROOT/emulator/mame/profiles/$profile" | tr -s ' \n' '\n' | sed '/^$/d')
 for i in "${!slots[@]}"; do
@@ -84,10 +90,10 @@ if ((uthernet)); then
         </network>'
 fi
 if [[ -n $cfg_input$cfg_net ]]; then
-  cat >"$cfgdir/apple2ee.cfg" <<CFG
+  cat >"$cfgdir/$driver.cfg" <<CFG
 <?xml version="1.0"?>
 <mameconfig version="10">
-    <system name="apple2ee">
+    <system name="$driver">
 $cfg_input
 $cfg_net
     </system>
@@ -108,7 +114,7 @@ set +e
 [[ $network == none || $network == host ]] || { echo "emu-run: network must be none or host" >&2; exit 2; }
 name_args=()
 [[ -n $cname ]] && name_args=(--name "$cname")
-mamecmd=(mame apple2ee -rompath "$ROMPATH" "${debugargs[@]}" "${slots[@]}" -hard "$(rel "$hdv")"
+mamecmd=(mame "$driver" -rompath "$ROMPATH" "${debugargs[@]}" "${slots[@]}" "${media[@]}"
   -video none -sound none "${timing[@]}" -skip_gameinfo -nomouse -cfg_directory "$(rel "$cfgdir")" -snapview native -snapsize 560x192
   -seconds_to_run "$secs" -snapshot_directory "$(rel "$out")" -snapname snap
   -autoboot_script emulator/mame/harness.lua)

@@ -66,7 +66,7 @@ doctor: tools ## Check every prerequisite; JSON report in build/reports/doctor.j
 .PHONY: build tools asm cc65 llvm host sims
 build: asm cc65 llvm host sims firmware tools ## Build all programs (Apple II + simulator + host oracle)
 
-tools: $(TOOLS)/a2reloc $(TOOLS)/a2rom $(TOOLS)/a2disk $(TOOLS)/a2test $(TOOLS)/a2romdump $(TOOLS)/a2mon $(TOOLS)/a2screen $(TOOLS)/a2prof $(TOOLS)/a2pcap $(TOOLS)/a2netgw $(TOOLS)/a2pkg
+tools: $(TOOLS)/a2reloc $(TOOLS)/a2rom $(TOOLS)/a2disk $(TOOLS)/a2test $(TOOLS)/a2romdump $(TOOLS)/a2mon $(TOOLS)/a2upload $(TOOLS)/a2screen $(TOOLS)/a2prof $(TOOLS)/a2pcap $(TOOLS)/a2netgw $(TOOLS)/a2pkg
 
 # a2pcap runs inside the container (emu-run -U): static, whatever its glibc
 $(TOOLS)/a2pcap: cmd/a2pcap/main.go
@@ -238,13 +238,17 @@ $(DISKS)/maux-ports.po: $(DISKS)/maux-sdk.po $(PORT_BINS) benchmarks/fixtures/ra
 
 ##@ Firmware
 .PHONY: firmware
-firmware: $(BIN)/firmware/romdump.sys $(BIN)/firmware/romdump-0800.bin $(BIN)/firmware/a2mon.sys $(BIN)/firmware/a2monr.bin ## ROM dumper (ProDOS SYS + monitor-typable $0800 build)
+SSC_SLOT ?= 3
+firmware: $(BIN)/firmware/a2mon-nmos-s$(SSC_SLOT).bin $(BIN)/firmware/romdump.sys $(BIN)/firmware/romdump-0800.bin $(BIN)/firmware/a2mon.sys $(BIN)/firmware/a2monr.bin ## Build ROM dumpers and diskless, ProDOS and resident A2MON
 $(BIN)/firmware/romdump.sys: firmware/romdump/romdump.s apps/common/sys.cfg
 	@mkdir -p $(@D)
 	$(CL65) -t none --cpu 65SC02 -C apps/common/sys.cfg -o $@ -m $(@:.sys=.map) $<
 $(BIN)/firmware/a2mon.sys: firmware/a2mon/a2mon.s apps/common/sys.cfg
 	@mkdir -p $(@D)
 	$(CL65) -t none --cpu 65SC02 -C apps/common/sys.cfg -o $@ -m $(@:.sys=.map) -Ln $(@:.sys=.lbl) -Wl --dbgfile,$(@:.sys=.dbg) $<
+$(BIN)/firmware/a2mon-nmos-s%.bin: firmware/a2mon/a2mon.s firmware/a2mon/diskless.cfg
+	@mkdir -p $(@D)
+	$(CL65) -t none --cpu 6502 --asm-define DISKLESS --asm-define SLOT=$* -C firmware/a2mon/diskless.cfg -o $@ -m $(@:.bin=.map) $<
 # A2MONR is relocated by whole pages at install: link at $9300 and $9400,
 # derive the table (cmd/a2reloc), then link the final image with it.
 A2MONR_CL = $(CL65) -t none --cpu 65SC02 --asm-define RESIDENT -C firmware/a2mon/res.cfg --asm-include-dir $(BIN)/firmware
@@ -326,7 +330,7 @@ emulator: disks ## Boot the DEV image in MAME headless; screenshot in build/emu/
 	scripts/emu-run.sh -i $(DISKS)/dev.po -o $(BUILD)/emu/dev -f 240
 	@sed '/^ *$$/d' $(BUILD)/emu/dev/screen.txt
 
-emulator-test: disks $(TOOLS)/a2test $(TOOLS)/a2romdump $(TOOLS)/a2mon $(TOOLS)/a2pcap $(TOOLS)/a2netgw ## Boot every test image in MAME, check mailbox/screen (needs ROMs)
+emulator-test: disks $(BIN)/firmware/a2mon-nmos-s3.bin $(TOOLS)/a2test $(TOOLS)/a2romdump $(TOOLS)/a2mon $(TOOLS)/a2pcap $(TOOLS)/a2netgw ## Boot every test image in MAME, check mailbox/screen (needs ROMs)
 	$(TOOLS)/a2test emu -report $(REPORTS)/emulator.json
 
 .PHONY: netbench-check

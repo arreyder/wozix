@@ -194,3 +194,21 @@ serial reply credit for deployed applications while evaluating other
 credit windows through the native benchmark. The measured limits and
 the effects of the switched-return fix are recorded in the
 [performance investigation](../research/native-net-performance.md).
+
+## ADR-0021 Call a diskless NMOS A2MON from ROM Applesoft (2026-11-30)
+
+Keep the stock IIe on its working slot 3 SSC firmware console. Upload
+a raw, byte-verified RAM image through Applesoft. The NMOS foreground
+build shares A2MON v1 framing and command handlers with the ProDOS
+builds. It polls the slot-selected 6551, bounds stalled transfers and
+restores the caller on EXIT or idle return. It leaves the BASIC I/O
+vectors and the scratch page in place. The MAME test checks returning
+to ROM BASIC and reads its results from the text page.
+
+The physical MCP backend checks the installed entry bytes and opens
+a foreground monitor session per memory operation or CALL. The BASIC
+echo and prompt mark the console side of each transition. This adds
+entry overhead and leaves the console immediately available between
+operations. Use a single native session for bulk traffic. The
+[stock IIe runbook](../hardware/stock-iie-serial.md) records the physical
+measurements and recovery procedure.

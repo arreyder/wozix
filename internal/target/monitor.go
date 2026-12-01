@@ -106,10 +106,17 @@ func (l *Live) Boot(ctx context.Context, slot int) error {
 	return m.boot(slot)
 }
 
+func (p *Physical) connectFull() (monitorOps, error) {
+	if len(p.DisklessHead) != 0 {
+		return monitorOps{}, fmt.Errorf("%w: this command needs a ProDOS A2MON build", ErrUnsupported)
+	}
+	return p.connect()
+}
+
 func (p *Physical) MLI(_ context.Context, call byte, parm []byte) (byte, []byte, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	m, err := p.connect()
+	m, err := p.connectFull()
 	if err != nil {
 		return 0, nil, err
 	}
@@ -121,7 +128,7 @@ func (p *Physical) MLI(_ context.Context, call byte, parm []byte) (byte, []byte,
 func (p *Physical) Boot(_ context.Context, slot int) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	m, err := p.connect()
+	m, err := p.connectFull()
 	if err != nil {
 		return err
 	}
@@ -151,7 +158,7 @@ func (l *Live) AuxWrite(ctx context.Context, bank byte, addr uint16, data []byte
 func (p *Physical) AuxRead(_ context.Context, bank byte, addr uint16, n int) ([]byte, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	m, err := p.connect()
+	m, err := p.connectFull()
 	if err != nil {
 		return nil, err
 	}
@@ -161,7 +168,7 @@ func (p *Physical) AuxRead(_ context.Context, bank byte, addr uint16, n int) ([]
 func (p *Physical) AuxWrite(_ context.Context, bank byte, addr uint16, data []byte) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	m, err := p.connect()
+	m, err := p.connectFull()
 	if err != nil {
 		return err
 	}
@@ -191,7 +198,7 @@ func (l *Live) Resume(ctx context.Context, mode int, addr uint16) error {
 func (p *Physical) Fault(_ context.Context) (*a2mon.FaultRecord, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	m, err := p.connect()
+	m, err := p.connectFull()
 	if err != nil {
 		return nil, err
 	}
@@ -201,7 +208,7 @@ func (p *Physical) Fault(_ context.Context) (*a2mon.FaultRecord, error) {
 func (p *Physical) Resume(_ context.Context, mode int, addr uint16) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	m, err := p.connect()
+	m, err := p.connectFull()
 	if err != nil {
 		return err
 	}
