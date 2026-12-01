@@ -1,6 +1,7 @@
 # maux Concurrent-Writer Pipe Atomicity: Requirements & Proposed Kernel Design
 
-**Status:** Proposed design only (not implemented; requires Agent 2 kernel coordination).  
+**Status:** Proposed design. Implementation requires kernel coordination.
+
 **Current guarantee:** `PIPE_BUF = 1` in [limits.h](../../sdk/maux/include/llvm/limits.h) and [POSIX.md](../../sdk/maux/POSIX.md). Keep `PIPE_BUF = 1` until a stronger kernel guarantee is implemented and empirically verified.
 
 ---
@@ -89,7 +90,7 @@ PIPE_ATOMIC equ   128           ;max atomic write size (<= 255)
   - **Code:** **+16 bytes** net in `src/kernel/procmli3.s` (replaces 8 bytes of the old `cmp #$FF` check with 24 bytes; well within Merlin's 64-char line limit).
   - **RAM / KBSS:** **0 bytes**.
   - **Hot-path overhead:** ~12 cycles per pipe `SYS_WRITE` (zero impact on `SCH_TICK`, `SCH_SWITCH`, or non-pipe syscalls).
-- **Fairness limitation:** Because `SCH_WAKEUP` wakes all writers on `PIPE_WR_CHAN` in FIFO run-queue order, if `room` grows from `0` to `40` bytes, a queued 100-byte writer re-blocks while a 20-byte writer queued behind it succeeds and consumes 20 of the 40 bytes. Under sustained small-writer traffic, a large atomic writer (`req` near `K`) can be delayed or starved until small writers pause or the reader drains faster than small writers arrive.
+- **Fairness limitation:** `SCH_WAKEUP` scans blocked processes in ascending PID order. If a read frees 40 bytes, a 100-byte writer must wait while an eligible 20-byte writer can consume half the available room. A sustained small-writer workload can starve a writer near the 128-byte threshold. Measure mixed record sizes and PID orderings before deciding whether to add a reservation.
 
 ### Option 2: Head-of-Line Writer Reservation (Required if `K = 255` or Strict Fairness Needed)
 
@@ -115,7 +116,14 @@ To prevent small writers from barging ahead of a blocked atomic writer, add an 8
 ## 5. Blocking & `SYS_POLL` Interaction
 
 - `SYS_POLL` (call 30, patch `0010`) currently treats pipe write ends (`OFT_PIPE_W`) as always ready in v1. This design preserves `SYS_POLL` unchanged; if write-readiness polling is ever added in a future v2, a pipe write end would report ready when `255 - PIPE_BYTES >= PIPE_ATOMIC` (mirroring Linux/POSIX `POLLOUT` readiness for `PIPE_BUF`).
-- In the SDK (`sdk/maux/llvm-mos/rw.c` and `sdk/maux/cc65/maux.s`), `write()` already loops on `SYS_WRITE` for `count > 255` and passes `left` directly on raw fds. For any `count <= K`, `write()` issues a single `SYS_WRITE` with `req = count`, which the kernel either commits atomically or blocks on—so **zero SDK code changes** are needed beyond updating `#define PIPE_BUF <K>` once the kernel patch lands.
+- The SDK (`sdk/maux/llvm-mos/rw.c` and `sdk/maux/cc65/maux.s`) loops on `SYS_WRITE` for `count > 255` and passes `left` directly on raw descriptors. A raw write of `count <= K` can be covered by one atomic kernel call.
+
+Qualify the one-call assumption separately on text and binary standard
+descriptors. The SDK translates output on text descriptors and may segment a
+user write before it reaches the kernel. Test wrapped records, budget the
+assembled code by segment, and keep the SDK guarantee at one byte until the
+full user-facing path passes. A 128-byte threshold still leaves the existing
+242-byte netd frame outside any pipe atomicity guarantee.
 
 ---
 
