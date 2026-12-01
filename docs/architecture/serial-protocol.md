@@ -191,7 +191,7 @@ Research, cycle budgets and physical results:
 | `$11` READ | subcommand 1, `addr(2) len(2) flags(1)` → back-to-back frames `[status][offset lo hi][data ≤ 247]` covering the range. Status 1 for a zero length or a wrap, 2 for I/O without the flag. Missing data is requested again with a new SEQ |
 | `$11` REDRAW | subcommand 2 → repaints every A2TOP field while the host waits (status 6 with the dashboard off) |
 | `$11` WBEGIN | subcommand 3, `addr(2) len(2)` → opens a streamed WRITE into `[addr, addr+len)`. The range must lie in `$0200–$BFFF` and clear of the monitor (status 3 or 2 otherwise). The reply carries credits (data frames per burst, 16), chunk size (247) and guard flags (1) |
-| `$12` data frame | `SEQ $12 LEN offlo offhi chk data[LEN-3]`. `chk` = `LEN + offlo + offhi + $5A` and is outside the CRC. Each frame is bounds-checked and then stored directly; no reply. The host sends the requested number of extra raw `$7E` flags after each frame |
+| `$12` data frame | `SEQ $12 LEN offlo offhi chk data[LEN-3]`. `chk` = `LEN + offlo + offhi + $5A` and is outside the CRC; like every byte it is escaped when it equals `$7D`/`$7E`. Each frame is bounds-checked and then stored directly; no reply. The host sends the requested number of extra raw `$7E` flags after each frame |
 | `$11` WACK | subcommand 4 → the number of CRC-good frames since the last WACK, bad frames, refused frames, and the good offsets (2 bytes each); then clears. A same-SEQ retry replays the reply |
 | `$11` WEND | subcommand 5 → closes the stream; totals of good and bad frames |
 | `$11` VERIFY | subcommand 6, `addr(2) len(2) flags(1)` → CRC-16/CCITT-FALSE of the range (32 cycles per byte). Same range rules as READ |

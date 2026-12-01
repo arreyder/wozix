@@ -244,3 +244,70 @@ data.
 | maux networking (Telnet-style) | 19200 with interrupts (9600 fallback) | serial frames | RFC 1144 headers; payload compression rarely useful for keystrokes | header bytes dominate small packets |
 | maux bulk loading (executables) | 115200 polled bursts, or 19200 with interrupts and ZX02 | per-block CRC plus a final check | ZX02; dictionary ZX02 against the previous build for rebuilds | 2–5x smaller deltas; decode is cheap next to wire time below 115200 |
 | Multitasking while transferring | 9600–19200 with interrupts | — | ZX02 between bytes (B) | the CPU stays available; 115200 bursts block the scheduler |
+
+## Delta updates: identifying the exact base image (requirement)
+
+**Today there is no delta-update path on the Apple.** The delta work is
+a host-side study (`a2zbench delta`) between build files the host
+already has. DECOMP can't apply a dictionary delta either: the bounded
+decoder refuses any back-reference that reaches before the start of its
+own output (`zb_base`), and a dictionary delta depends on exactly such
+references. So no current code path can apply a delta to the wrong
+base. A future implementation must keep that property explicitly:
+
+1. **Identify the base by content, not by name or version.** The host
+   records the SHA-256 of the exact image it believes is installed, plus
+   its address and length. A delta is built against those bytes only.
+2. **Confirm the base on the Apple before applying anything.** The
+   Apple-side check must cover the whole base range. VERIFY's CRC-16 is
+   not enough as the only check: random mismatches pass 1 time in 65,536,
+   and it has no strength against crafted input. Use a CRC-32 or a
+   read-back hash for the confirmation, or read the base back.
+3. **Bind the delta to the base.** The delta header carries the base
+   digest, and the decoder's dictionary window (`zb_base` lowered to the
+   base start) is opened only when the confirmed digest matches.
+4. **Decode into a new location, then switch atomically.** Never decode
+   over the base in place: the base is the dictionary. Verify the output
+   (final VERIFY or a stronger hash), then switch. If anything fails, the
+   old image stays intact. A full compressed transfer is the fallback.
+5. **Treat a cached "installed" record as a hint.** Any change outside
+   the tool (a POKE, a crash, another agent) invalidates it, so step 2
+   runs on every delta.
+
+## Remaining limitations (compression and streamed writes)
+
+- **Physical coverage of the last firmware changes.** The escaped
+  header-check and write-state fixes (`fbeb950`) are MAME-verified only.
+  The physical runs used the previous firmware. None of their frames had
+  a `$7D`/`$7E` check byte, which is why they were unaffected. Requalify
+  on the machine before relying on it.
+- **The header check is a one-byte sum.** A random header corruption
+  passes it 1 time in 256, and some two-byte compensating errors (for
+  example LEN+1 with offlo−1) always pass. Such a frame is stored inside
+  the declared range before its CRC fails. VERIFY and the repair loop
+  correct it, and the write then reports the whole range as possibly
+  modified. Writes outside the declared range are impossible: bounds
+  are checked before any store.
+- **Stored before trusted.** Data bytes reach destination memory before
+  the frame CRC is known, by design, for speed. A failed frame leaves
+  damaged bytes in its own range until it is resent. Callers must treat
+  `Possibly` as modified even if the write later fails.
+- **DECOMP is strategy A only.** It holds the whole compressed block in
+  the staging buffer (`$8100–$8FFF`, 3,840 bytes) and decodes in one
+  call. Blocks are 4 KiB uncompressed. Decoding while bytes arrive
+  (strategy B) is not implemented.
+- **At 115200, compression is slower than raw** except for near-empty
+  memory. The host does not yet choose per block from the link rate; it
+  falls back to raw only for incompressible blocks.
+- **Decoder speed:** 59 cycles per output byte (sim65), about 100
+  including the output CRC (physical). The faster unbounded decoders are
+  unsafe on untrusted input (the fuzz run caught 11 writes outside the
+  destination).
+- **Corpus.** The corpus is project-specific and stays out of git (it
+  includes a ProDOS disk image and RAM captures). Results may differ on
+  other workloads. The manifest records each item's source and SHA-256.
+- **CPU-availability figures for maux** are estimates and models, not
+  measurements under a competing workload.
+- **Unexercised path:** a second negotiated session after an abandoned
+  write is covered by inspection only. No MAME case runs two
+  negotiations in one emulator session.
