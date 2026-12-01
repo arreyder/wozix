@@ -348,3 +348,11 @@ screen restoration separately. Use the pprof, assembly and JSON in
 `build/prof/a2top`. These instruction measurements describe the
 emulator. The [physical link report](hardware/physical-observability.md)
 uses host wire captures and a separate hardware benchmark.
+
+`make a2top-profile-baud` uses the same NMOS MAME fixture with the
+optional baud-capable monitor. It measured 7,905 cycles across
+22 display fields, with individual slices of 338–392 cycles.
+At 19200 8N1 the ideal wire interval is about 532 emulated cycles
+per byte. This profiles the renderer and checksum routines as
+isolated pieces. The physical soak supplies the UART reliability
+evidence. [Profile](../build/prof/a2top-baud/summary.json)

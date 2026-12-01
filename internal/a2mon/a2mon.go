@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"apple2-lab/internal/serialtrace"
@@ -167,6 +168,7 @@ type Client struct {
 	frames      chan *Frame
 	readErr     error // set before frames is closed
 	basicPrompt chan struct{}
+	watchPrompt atomic.Bool
 	mu          sync.Mutex
 	seq         byte
 	Timeout     time.Duration
@@ -192,9 +194,9 @@ func NewObservedClient(rw io.ReadWriter, trace *serialtrace.Trace) *Client {
 		for {
 			n, err := rw.Read(buf)
 			for _, b := range buf[:n] {
-				if afterExit {
-					promptTail = (promptTail<<8 | uint32(b&0x7f)) & 0xffffff
-					if promptTail == 0x0d0a5d { // CR LF ] through the SSC firmware
+				if afterExit || c.watchPrompt.Load() {
+					promptTail = (promptTail<<8 | uint32(b)) & 0xffffff
+					if promptTail == 0x8d8add || (afterExit && promptTail&0x7f7f7f == 0x0d0a5d) { // CR LF ] through the SSC firmware
 						trace.Emit(serialtrace.Event{Kind: "apple", Mode: "basic", Text: "]"})
 						close(c.basicPrompt)
 						c.readErr = io.EOF
@@ -245,7 +247,10 @@ func (c *Client) Exit() error {
 
 // ExitToApplesoft waits for the firmware console prompt before the host
 // closes the UART. The CALL must have come from a serial Applesoft console.
-func (c *Client) ExitToApplesoft() (failure error) {
+func (c *Client) ExitToApplesoft() error { return c.ExitAndRestore(nil) }
+
+// ExitAndRestore applies the host's original baud after the terminal ACK.
+func (c *Client) ExitAndRestore(restore func() error) (failure error) {
 	if c.trace != nil {
 		start := time.Now()
 		defer func() {
@@ -259,11 +264,24 @@ func (c *Client) ExitToApplesoft() (failure error) {
 	if err := c.Exit(); err != nil {
 		return err
 	}
+	if restore != nil {
+		if err := restore(); err != nil {
+			return err
+		}
+	}
+	return c.WaitForApplesoft(c.Timeout)
+}
+
+// ExpectApplesoft switches the reader to passive recovery. All outstanding
+// framed requests must have returned before it is called.
+func (c *Client) ExpectApplesoft() { c.watchPrompt.Store(true) }
+
+func (c *Client) WaitForApplesoft(timeout time.Duration) error {
 	select {
 	case <-c.basicPrompt:
 		return nil
-	case <-time.After(c.Timeout):
-		return errors.New("a2mon: EXIT acknowledged, Applesoft prompt missing")
+	case <-time.After(timeout):
+		return errors.New("a2mon: Applesoft prompt missing")
 	}
 }
 
@@ -333,7 +351,7 @@ var operationNames = map[byte]string{
 	CmdHello: "Enter monitor", CmdPeek: "Read memory", CmdPoke: "Write memory",
 	CmdCall: "Execute native code", CmdStatus: "Read monitor counters", CmdEcho: "Binary echo",
 	CmdAux: "Access auxiliary memory", CmdMLI: "ProDOS call", CmdBoot: "Boot slot",
-	CmdFault: "Read fault", CmdResume: "Resume", CmdExit: "Return to Applesoft", CmdTop: "Dashboard",
+	CmdFault: "Read fault", CmdResume: "Resume", CmdExit: "Return to Applesoft", CmdTop: "Dashboard", CmdBaud: "Baud negotiation",
 }
 
 func describeRequest(cmd byte, p []byte) serialtrace.Event {
@@ -362,16 +380,17 @@ func describeRequest(cmd byte, p []byte) serialtrace.Event {
 
 // Hello describes the monitor.
 type Hello struct {
-	Proto     int    `json:"proto"`
-	MachineID [2]int `json:"machine_id"` // $FBB3, $FBC0 (enhanced IIe: $06, $E0)
-	Slot      int    `json:"slot"`
-	Load      uint16 `json:"load"`
-	End       uint16 `json:"end"`
-	MaxLen    int    `json:"max_payload"`
-	StreamCRC bool   `json:"stream_crc,omitempty"`
-	Dashboard bool   `json:"dashboard,omitempty"`
-	Diskless  bool   `json:"diskless,omitempty"`
-	Resident  bool   `json:"resident"` // IRQ-context monitor: $D000-$FFFF reads see ProDOS LC RAM
+	Proto      int    `json:"proto"`
+	MachineID  [2]int `json:"machine_id"` // $FBB3, $FBC0 (enhanced IIe: $06, $E0)
+	Slot       int    `json:"slot"`
+	Load       uint16 `json:"load"`
+	End        uint16 `json:"end"`
+	MaxLen     int    `json:"max_payload"`
+	BaudSwitch bool   `json:"baud_switch,omitempty"`
+	StreamCRC  bool   `json:"stream_crc,omitempty"`
+	Dashboard  bool   `json:"dashboard,omitempty"`
+	Diskless   bool   `json:"diskless,omitempty"`
+	Resident   bool   `json:"resident"` // IRQ-context monitor: $D000-$FFFF reads see ProDOS LC RAM
 }
 
 // Machine names the model from the ID bytes (Apple II Misc. Tech Note #7).
@@ -397,7 +416,7 @@ func (c *Client) Hello() (*Hello, error) {
 	}
 	return &Hello{Proto: int(p[0]), MachineID: [2]int{int(p[1]), int(p[2])}, Slot: int(p[3]),
 		Load: uint16(p[4]) | uint16(p[5])<<8, End: uint16(p[6]) | uint16(p[7])<<8, MaxLen: int(p[8]),
-		Resident: len(p) > 9 && p[9]&1 != 0, Diskless: len(p) > 9 && p[9]&2 != 0, Dashboard: len(p) > 9 && p[9]&4 != 0, StreamCRC: len(p) > 9 && p[9]&8 != 0}, nil
+		Resident: len(p) > 9 && p[9]&1 != 0, Diskless: len(p) > 9 && p[9]&2 != 0, Dashboard: len(p) > 9 && p[9]&4 != 0, StreamCRC: len(p) > 9 && p[9]&8 != 0, BaudSwitch: len(p) > 9 && p[9]&16 != 0}, nil
 }
 
 // Peek reads n bytes (chunked).

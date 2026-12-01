@@ -24,18 +24,27 @@ func disklessSelftest(c *a2mon.Client, h *a2mon.Hello, exit func() error, wire i
 		rep.Steps = append(rep.Steps, s)
 	}
 	run("NMOS HELLO", func() error {
-		load := uint16(0x6000)
+		loadOK := h.Load == 0x6000
 		if h.Dashboard {
-			load = 0x7000
+			loadOK = h.Load == 0x7000 || h.Load == 0x9000
 		}
-		if h.StreamCRC {
-			load = 0x9000
-		}
-		if h.Proto != 1 || h.Machine() != "Apple IIe (unenhanced)" || h.Load != load || h.End <= h.Load || h.Resident {
+		if h.Proto != 1 || h.Machine() != "Apple IIe (unenhanced)" || !loadOK || h.End <= h.Load || h.Resident {
 			return fmt.Errorf("unexpected diskless HELLO: %+v", h)
 		}
 		return nil
 	})
+	if h.BaudSwitch {
+		run("9600 UART entry readback", func() error {
+			b, err := c.Baud(a2mon.BaudQuery, [4]byte{})
+			if err != nil {
+				return err
+			}
+			if b.Command != 0x0b || b.EntryControl != 0x1e || !((b.Control == 0x1e && b.State == 0) || (b.Control == 0x1f && b.State == 2)) {
+				return fmt.Errorf("entry UART state %+v", b)
+			}
+			return nil
+		})
+	}
 	run("escaped binary ECHO", func() error {
 		data := make([]byte, a2mon.MaxPeek)
 		for i := range data {

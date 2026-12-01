@@ -449,6 +449,9 @@ start:  php
 .ifdef DASHBOARD
         jsr top_init
 .endif
+.ifdef BAUD_SWITCH
+        jsr rate_init
+.endif
 serve:  lda #$08
         sta waitmask
         lda #IDLE_BLOCKS
@@ -479,6 +482,12 @@ serve:  lda #$08
         jsr feed
         bcc serve
         jsr frame
+.ifdef BAUD_SWITCH
+        lda rate_change
+        beq :+
+        jsr rate_start
+:
+.endif
         lda exiting
         beq serve
 
@@ -492,6 +501,12 @@ serve:  lda #$08
 @drain: dex
         nop
         bne @drain
+.ifdef BAUD_SWITCH
+        lda rate_state
+        beq leave
+        ldy #164               ; ~206 ms to deliver EXIT ACK at 19200
+        jsr rate_guard
+.endif
 leave:
 .ifdef DASHBOARD
         jsr top_off
@@ -512,7 +527,20 @@ leave:
 
 ; Return with the requested 6551 status bit set. Preserves X/Y. A local
 ; Escape or a finite UART stall unwinds to Applesoft via leave.
-ready:  sta waithi
+ready:
+.ifdef BAUD_SWITCH
+        pha
+        lda rate_state
+        cmp #1
+        bne :+
+        lda waitmask
+        cmp #8
+        bne :+
+        pla
+        jmp rate_rx
+:       pla
+.endif
+        sta waithi
 .ifdef DASHBOARD
         lda #WAIT_INNER
         sta waitlo
@@ -955,6 +983,16 @@ dispatch:
         sta txbuf+1
         lda #1
         sta tlen                ; status byte only, by default
+.ifdef BAUD_SWITCH
+        lda rate_state
+        cmp #1
+        bne :+
+        lda rxbuf+1
+        cmp #RATE_CMD
+        beq cmd_rate_j
+        jmp rate_refuse
+:
+.endif
         lda rxbuf+1
         cmp #1
         beq cmd_hello
@@ -985,6 +1023,10 @@ dispatch:
         cmp #13
         beq cmd_top_j
 .endif
+.ifdef BAUD_SWITCH
+        cmp #RATE_CMD
+        beq cmd_rate_j
+.endif
 .endif
         lda #ST_BADCMD
 reply:  sta txbuf+3
@@ -1000,6 +1042,9 @@ cmd_echo_j:   jmp cmd_echo
 cmd_exit_j:   jmp cmd_exit
 .ifdef DASHBOARD
 cmd_top_j:    jmp top_command
+.endif
+.ifdef BAUD_SWITCH
+cmd_rate_j:   jmp cmd_rate
 .endif
 cmd_mli_j:
 cmd_boot_j:
@@ -1059,7 +1104,11 @@ cmd_hello:
 .elseif .defined(DISKLESS)
 .ifdef DASHBOARD
 .ifdef STREAMCRC
+.ifdef BAUD_SWITCH
+        lda #30
+.else
         lda #14
+.endif
 .else
         lda #6
 .endif
@@ -1568,6 +1617,9 @@ rxbuf:  .res MAXLEN + 6
 txbuf:  .res MAXLEN + 6
 .ifdef DASHBOARD
         .include "a2top.inc"
+.ifdef BAUD_SWITCH
+        .include "baud.inc"
+.endif
         .segment "SCREEN"
 .endif
 mon_end:

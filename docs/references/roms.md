@@ -101,3 +101,9 @@ Until then the emulator profile omits the SSC (`-sl2 ""`) and Disk II
   emulated IIe, streams over an emulated SSC to a file, and
   `a2romdump assemble` reproduces `342-0304-a.e10` and `342-0303-a.e8`
   bit-exactly from the CPU-visible bytes.
+
+
+The stock physical IIe archive identifies the motherboard CD/EF
+ROMs, the slot 3 SSC and slot 6 Disk II P5. Keep the capture files
+in the ignored ROM tree. The [physical report](../hardware/rom-dump.md#physical-archive-result)
+records their identities, checksums and decode boundaries.

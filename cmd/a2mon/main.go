@@ -40,7 +40,8 @@ var transcript *serialtrace.Trace
 func main() {
 	fs := flag.NewFlagSet("a2mon", flag.ExitOnError)
 	port := fs.String("port", "", "serial device")
-	baud := fs.Int("baud", 9600, "baud rate")
+	baud := fs.Int("baud", 9600, "initial baud rate")
+	fast := fs.Bool("19200", false, "negotiate 19200 with the optional monitor, return at 9600")
 	listen := fs.String("listen", "", "accept one TCP connection (MAME bitbanger)")
 	dial := fs.String("dial", "", "connect to TCP host:port")
 	wait := fs.Duration("wait", 2*time.Minute, "how long to wait for the connection / first HELLO")
@@ -50,7 +51,9 @@ func main() {
 	y := fs.Int("y", 0, "Y register (call)")
 	out := fs.String("o", "", "JSON report (selftest)")
 	pace := fs.Duration("pace", 0, "optional delay between raw request bytes")
-	count := fs.Int("count", 1, "echo repetitions")
+	count := fs.Int("count", 1, "exchange repetitions")
+	bulk := fs.Int("bulk", 0, "bench: substitute a bulk write/read of this many bytes")
+	vary := fs.Bool("vary", false, "soak: rotate through short and full-sized echo requests")
 	retries := fs.Int("retries", 4, "retries per request after HELLO")
 	boot := fs.String("boot", "", "physical: verify and CALL an installed diskless image before using the binary protocol")
 	entry := fs.Uint("entry", 0x7000, "Applesoft address for -boot")
@@ -67,11 +70,26 @@ func main() {
 	fs.Parse(os.Args[1:])
 	args := fs.Args()
 	if len(args) == 0 {
-		fatal(errors.New("command required: hello|status|peek|poke|call|echo|exit|selftest|top|bench|load|soak|vbl|faultcheck"))
+		fatal(errors.New("command required: hello|status|peek|poke|call|echo|exit|selftest|top|bench|load|soak|vbl|faultcheck|baudtest"))
 	}
 
-	if *pace < 0 || *count < 1 || *retries < 0 || *basicPace < 0 || (*boot != "" && (*port == "" || *entry < 0x200 || *entry > 0xbfe0)) {
+	if *bulk < 0 || *bulk > 8192 || (*bulk > 0 && args[0] != "bench") || *pace < 0 || *count < 1 || *retries < 0 || *basicPace < 0 || (*boot != "" && (*port == "" || *entry < 0x200 || *entry > 0xbfe0)) {
 		fatal(errors.New("invalid pacing, count or retry limit"))
+	}
+	var baudFault string
+	if args[0] == "baudtest" {
+		if len(args) > 1 {
+			baudFault = args[1]
+		}
+		if baudFault != "" && baudFault != "abandon" && baudFault != "bad-token" && baudFault != "disconnect" {
+			fatal(errors.New("baudtest expects abandon, bad-token or disconnect"))
+		}
+	}
+	if *fast && (*port == "" || *baud != 9600 || *boot == "" || args[0] == "exit") {
+		fatal(errors.New("19200 negotiation needs a physical port and an installed monitor booted from 9600 Applesoft"))
+	}
+	if args[0] == "baudtest" && !*fast {
+		fatal(errors.New("baudtest needs -19200"))
 	}
 	var err error
 	if *port != "" {
@@ -95,7 +113,10 @@ func main() {
 		check(basic.Enter(uint16(*entry)))
 		time.Sleep(50 * time.Millisecond)
 	}
-	wire := transcript.Wrap(rw, "a2mon")
+	var wire io.ReadWriter = rw
+	if args[0] != "roms" {
+		wire = transcript.Wrap(rw, "a2mon")
+	}
 	if *pace > 0 {
 		wire = pacedLink{ReadWriter: wire, pace: *pace}
 	}
@@ -123,6 +144,31 @@ func main() {
 		exit = c.ExitToApplesoft
 	}
 
+	wireBaud := *baud
+	if *fast {
+		if !h.BaudSwitch {
+			fatal(errors.New("monitor does not advertise baud negotiation"))
+		}
+		port := rw.(serialMode)
+		if *topEnabled {
+			_, err := c.Dashboard(a2mon.TopOn)
+			check(err)
+		}
+		confirmed, err := negotiate(c, port, baudFault)
+		check(err)
+		if !confirmed {
+			return
+		}
+		wireBaud = 19200
+		*returnBasic = true
+		exit = func() error {
+			err := c.ExitAndRestore(func() error { return changeBaud(port, 9600) })
+			if err != nil {
+				return errors.Join(err, passiveRecovery(c, port))
+			}
+			return nil
+		}
+	}
 	completed := func(err error) {
 		if *returnBasic && h.Diskless {
 			err = errors.Join(err, exit())
@@ -130,6 +176,16 @@ func main() {
 		check(err)
 	}
 	switch args[0] {
+	case "baudtest":
+		if baudFault == "disconnect" {
+			check(faultCheck(c, wire, true))
+			return
+		}
+		state, err := c.Baud(a2mon.BaudQuery, [4]byte{})
+		if err == nil {
+			printJSON(state)
+		}
+		completed(err)
 	case "top":
 		need(args, 2)
 		if !h.Dashboard {
@@ -160,11 +216,25 @@ func main() {
 		completed(err)
 	case "bench":
 		need(args, 2)
-		report, err := characterize(c, h, addr(args[1]), *count, *topEnabled)
+		report, err := characterize(c, h, addr(args[1]), *count, *topEnabled, *bulk)
 		if err == nil {
-			err = writeResult(*out, map[string]any{"hello": h, "dashboard": *topEnabled, "measurements": report})
+			err = writeResult(*out, map[string]any{"hello": h, "dashboard": *topEnabled, "baud": wireBaud, "measurements": report})
 		}
 		completed(err)
+	case "roms":
+		need(args, 3)
+		if *topEnabled && h.Dashboard {
+			_, err := c.Dashboard(a2mon.TopOn)
+			check(err)
+		}
+		completed(captureROMs(c, h, args[1], args[2]))
+	case "save":
+		need(args, 4)
+		n, err := strconv.Atoi(args[2])
+		if err != nil {
+			completed(err)
+		}
+		completed(saveMemory(c, addr(args[1]), n, args[3]))
 	case "load":
 		need(args, 3)
 		completed(nativeLoad(c, h, addr(args[1]), args[2], *backup))
@@ -173,7 +243,18 @@ func main() {
 		if len(args) > 1 {
 			scratch = addr(args[1])
 		}
-		completed(echoSoak(c, h, *count, scratch))
+		err := echoSoak(c, h, *count, scratch, *vary)
+		if *out != "" && h.Dashboard {
+			stats, statErr := c.Dashboard(a2mon.TopSnapshot)
+			err = errors.Join(err, statErr)
+			if statErr == nil {
+				err = errors.Join(err, writeResult(*out, stats))
+				if stats.UART != 0 || stats.Overruns != 0 || stats.CRC != 0 || stats.Replays != 0 {
+					err = errors.Join(err, fmt.Errorf("nonzero soak error counters: %+v", stats))
+				}
+			}
+		}
+		completed(err)
 	case "vbl":
 		completed(inspectVBL(c, *topEnabled))
 	case "faultcheck":

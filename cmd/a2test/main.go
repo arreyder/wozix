@@ -265,8 +265,9 @@ type emuCase struct {
 	Bench     bool
 	Profile   string
 	RomPath   string
-	Disk      string                       // default build/disks/<Name>.po; else a repo-relative or absolute path
-	Env       []string                     // harness variables (A2_CAPS=off, A2_KEY_DELAY=...)
+	Disk      string   // default build/disks/<Name>.po; else a repo-relative or absolute path
+	Env       []string // harness variables (A2_CAPS=off, A2_KEY_DELAY=...)
+	MemDump   string
 	Keys      string                       // typed after A2_KEY_DELAY frames
 	Post      func(r *emu.Result) []string // extra checks (replace the mailbox checks)
 	NMOS      bool                         // diskless A2MON on the stock apple2e driver
@@ -513,6 +514,10 @@ var emuCases = []emuCase{
 		Env:    []string{"A2_NMOS_MONITOR=build/bin/firmware/a2mon-top-stream-s3.bin", "A2_NMOS_ADDRESS=9000", "A2_POST_FRAMES=60"},
 		Keys:   "CALL 36864\n{w:900}PRINT 2+2\n{w:120}CALL 36864\n{w:2150}PRINT 6*7\n",
 		Screen: []string{"PRINT 2+2\n4", "PRINT 6*7\n42"}, MonExpect: []string{"A2TOP screen and restoration", "A2TOP invalid frame recovery", "EXIT acknowledged"}},
+	{Name: "a2mon-top-baud", Frames: 4100, Profile: "live-nmos", Monitor: true, NMOS: true,
+		Env:    []string{"A2_NMOS_MONITOR=build/bin/firmware/a2mon-top-baud-s3.bin", "A2_NMOS_ADDRESS=9000", "A2_POST_FRAMES=60"},
+		Keys:   "POKE 49338,11:POKE 49339,30:CALL 36864\n{w:900}PRINT 2+2\n{w:120}CALL 36864\n{w:2150}PRINT 6*7\n",
+		Screen: []string{"PRINT 2+2\n4", "PRINT 6*7\n42"}, MonExpect: []string{"9600 UART entry readback", "EXIT acknowledged"}},
 	{Name: "a2mon", Frames: 3600, Profile: "live", RomPath: "roms/mame;build/romtest", Monitor: true},
 	// Resident A2MON under BASIC.SYSTEM: IRQ-driven, live access while an
 	// Applesoft program runs (counter moves; host flag ends the loop).
@@ -528,6 +533,17 @@ var emuCases = []emuCase{
 	{Name: "a2monr-reloc", Frames: 3600, Profile: "live", RomPath: "roms/mame;build/romtest", Monitor: true,
 		MonArgs: []string{"-resident"}, Env: []string{"A2_SSC_IRQ=on"},
 		MonExpect: []string{"monitor $9200"}, MonReject: []string{"monitor $93"}},
+	{Name: "romcopy-stock", Frames: 470, Profile: "stock-nmos", NMOS: true,
+		Env:     []string{"A2_NMOS_MONITOR=build/bin/firmware/romcopy-stock-s3.bin", "A2_NMOS_ADDRESS=5A00"},
+		Keys:    "POKE 4096,169:POKE 4097,0:POKE 4098,76:POKE 4099,0:POKE 4100,90:CALL 4096\n",
+		MemDump: "a800:f00", Post: func(r *emu.Result) []string {
+			got, err := os.ReadFile(filepath.Join(r.OutDir, "mem_a800.bin"))
+			want, refErr := os.ReadFile(p("roms", "mame", "apple2e", "342-0135-b.64"))
+			if err != nil || refErr != nil || len(want) != 8192 || !bytes.Equal(got, want[0x100:0x1000]) {
+				return []string{fmt.Sprintf("stock internal ROM copy: %v, reference %v, %d bytes", err, refErr, len(got))}
+			}
+			return nil
+		}},
 	{Name: "romdump", Frames: 7200, Profile: "romdump-test", RomPath: "roms/mame;build/romtest", Post: checkRomdump},
 }
 
@@ -792,7 +808,7 @@ func runCaseAt(c emuCase, want map[string]uint16, outDir string) emuCaseResult {
 	}
 	opts := emu.Options{Root: root, Image: img, OutDir: outDir,
 		Frames: c.Frames, Profile: c.Profile, RomPath: c.RomPath, Env: c.Env, Keys: c.Keys,
-		Uthernet: c.Uthernet, Speed: c.Speed}
+		Uthernet: c.Uthernet, Speed: c.Speed, MemDump: c.MemDump}
 	if c.NMOS {
 		opts.Driver = "apple2e"
 		dir, err := os.MkdirTemp(p("build"), "romtest-nmos-")

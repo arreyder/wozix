@@ -23,7 +23,7 @@ normative; the rest of this page records the fuller design, parts of which
 | MLI | `call(1) parmlist(1-64)`: the list is copied into the monitor, `JSR $BF00` runs, reply = status, MLI error (0 = ok), parmlist as the MLI left it. Pointers inside it address target memory (POKE buffers first, PEEK results after). Refused (6) by the resident build: MLI from interrupt context is unsafe |
 | AUX | `op(1) bank(1) addr(2) len(1) [data]`: RamWorks auxiliary memory. op 0 reads len bytes (reply = status + data), op 1 writes `data` (len = its length). The range must lie in $0200-$BFFF; otherwise status 1. The monitor writes the bank to $C073, copies with the IIe firmware's AUXMOVE ($C311, which runs from ROM, so RAMRD never switches under the monitor's own code), then selects bank 0. The bank register is write-only, so the previous bank cannot be restored. $3C-$43 are saved and restored. Refused (6) by the resident build, which would need a 7th page |
 | BOOT | `slot(1-7)`: reply first, then ROM + slot ROMs mapped and `JMP $Cn00`; the monitor is gone afterwards |
-| HELLO | proto, machine id ($FBB3, $FBC0), slot, monitor start/end, max payload, flags (bit 0 = resident, bit 1 = diskless, bit 2 = A2TOP, bit 3 = streaming receive CRC) |
+| HELLO | proto, machine id ($FBB3, $FBC0), slot, monitor start/end, max payload, flags (bit 0 = resident, bit 1 = diskless, bit 2 = A2TOP, bit 3 = streaming receive CRC, bit 4 = baud negotiation) |
 | CALL | P forced to I set, D clear; returns A X Y P S |
 
 Three builds:
@@ -76,6 +76,18 @@ Three builds:
   The CRC trailer is compared before dispatch. The host framing,
   retries, reply format, limits and commands stay compatible.
   A raw start also discards the CRC from an incomplete request.
+
+* **Baud handover** uses command `$0E` in the optional `$9000`
+  build. Query carries subcommand 0 alone. Prepare and Confirm
+  carry subcommands 1 and 2 followed by a four-byte nonce. A
+  successful reply has five bytes after status: active command,
+  active control, saved command, saved control and state
+  (0 base rate, 1 pending, 2 confirmed). Prepare replies at 9600
+  before the UART switches. Confirm is accepted at 19200 only
+  for the same nonce. The host sends both phases once. On lost
+  or rejected confirmation it switches back to 9600 and waits
+  passively for Applesoft. EXIT ACK is sent at the active rate
+  and followed by a guard before restoring the saved registers.
 
 Measured lesson: the first resident build swapped zero page on every byte
 (~1100 cycles) and overran the 6551 at 9600 baud (~1040 cycles per byte);

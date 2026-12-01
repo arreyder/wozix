@@ -17,20 +17,26 @@ def timestamp(event):
 
 def measure(lines, count, baud):
     active = {}
+    rates = {}
     requests = {}
     samples = defaultdict(list)
     for line in lines:
         event = json.loads(line)
         pid, kind = event["pid"], event["kind"]
         op = event.get("operation", "")
+        if kind == "session" and op == "19200 baud confirmed":
+            rates[pid] = 19200
         if kind == "operation" and op.startswith("Benchmark "):
             mode = op.split()[1]
-            active[pid] = (pid, mode, event["n"])
+            size = event["n"]
+            # Logical bulk cases span multiple wire requests and are
+            # measured separately by the application benchmark.
+            active[pid] = (pid, rates.get(pid, baud), mode, size) if size <= 249 else None
         key = active.get(pid)
         if key is None or len(samples[key]) == count:
             continue
         if kind == "request":
-            requests[pid] = {"rx": [], "tx": []} if op == OPS[key[1]] and event.get("n") == key[2] else None
+            requests[pid] = {"rx": [], "tx": []} if op == OPS[key[2]] and event.get("n") == key[3] else None
         current = requests.get(pid)
         if current is None:
             continue
@@ -43,13 +49,14 @@ def measure(lines, count, baud):
                 raise ValueError(f"incomplete trace for {key}")
             tx, rx = current["tx"], current["rx"]
             ntx, nrx = sum(x[1] for x in tx), sum(x[1] for x in rx)
-            wire = 1e4 * (ntx + nrx) / baud  # 8N1 has ten bits per byte
+            rate = key[1]
+            wire = 1e4 * (ntx + nrx) / rate  # 8N1 has ten bits per byte
             elapsed = event["duration_ns"] / 1e6
             samples[key].append({
                 "tx_wire_bytes": ntx,
                 "rx_wire_bytes": nrx,
-                "request_wire_ms": 1e4 * ntx / baud,
-                "response_wire_ms": 1e4 * nrx / baud,
+                "request_wire_ms": 1e4 * ntx / rate,
+                "response_wire_ms": 1e4 * nrx / rate,
                 "wire_ms": wire,
                 "end_to_end_ms": elapsed,
                 "residual_ms": elapsed - wire,
@@ -58,13 +65,13 @@ def measure(lines, count, baud):
                 "receive_chunk_gaps_ms": [1e3 * (b[0] - a[0]) for a, b in zip(rx, rx[1:])],
             })
     results = []
-    for (pid, operation, size), rows in samples.items():
+    for (pid, rate, operation, size), rows in samples.items():
         if len(rows) != count:
             raise ValueError(f"{pid} {operation} {size}: expected {count} exchanges, got {len(rows)}")
         gaps = [gap for sample in rows for gap in sample["receive_chunk_gaps_ms"]]
         scalars = rows[0].keys() - {"receive_chunk_gaps_ms"}
         results.append({
-            "pid": pid, "operation": operation, "payload_bytes": size, "samples": len(rows),
+            "pid": pid, "baud": rate, "operation": operation, "payload_bytes": size, "samples": len(rows),
             **{f"median_{name}": round(statistics.median(row[name] for row in rows), 3)
                for name in sorted(scalars)},
             "median_receive_chunk_gap_ms": round(statistics.median(gaps), 3) if gaps else None,

@@ -1,7 +1,7 @@
 # Dumping the Apple IIe's ROMs over the Super Serial Card
 
-Status: procedure verified end to end **in MAME** (emulated SSC, null modem
-to a file). Not yet run on the physical machine.
+The legacy serial dumper is verified in MAME. The stock NMOS
+archive procedure below is verified on the physical machine.
 
 Tools: `firmware/romdump/romdump.s` (65C02, ~415 bytes),
 `build/tools/a2romdump` (host). Build with `make firmware tools`.
@@ -88,3 +88,75 @@ For the ProDOS route (once A2retroNET/FujiNet storage works), boot
   state where a ROMXe menu is active.
 * If the line shows garbage, stop: wrong baud or jumper orientation. Nothing
   on the Apple side needs recovering beyond Ctrl-Reset.
+
+## Stock NMOS IIe archival workflow
+
+Use the routed slot 3 ROM Applesoft prompt and the diskless A2TOP
+image at `$7000`. The archive command uses no ProDOS calls and
+returns to the original 9600 console. Run the capture under the
+physical serial lease through the stock hardware script.
+
+```sh
+make firmware tools SSC_SLOT=3
+port=/dev/serial/by-id/usb-SERIAL-if00-port0
+scripts/physical-observability.sh roms "$port"
+```
+
+The script checks free RAM. A small NMOS helper at `$5A00` copies
+the selected ROM address range into main RAM starting at `$A800`.
+It refuses active auxiliary or language-card RAM mappings. The host
+saves and restores both scratch ranges. Interrupts stay disabled
+inside the monitor, and the copy routine does not access UART data
+while changing ROM visibility.
+
+- The internal read enables INTCXROM with `$C007` and copies
+  `$C100–$CFFF`. It reads `$D000–$FFFF` through the already visible
+  ROM mapping. The CPU cannot see CD-chip offsets corresponding to
+  `$C000–$C0FF`. The stitched CD comparison image zero-fills only
+  those offsets.
+- The slot read releases the expansion selection at `$CFFF`,
+  selects external slot ROMs with `$C006` and selects slot 3 with
+  `$C00B`. It reads `$Cn00–$CnFF` and copies the corresponding
+  `$C800–$CFFE` window to RAM. The helper skips `$CFFF` during
+  each expansion copy. It then restores the saved switches and
+  reselects the SSC firmware for the routed console.
+- The host reads every region twice. Unstable slot or expansion
+  reads remain raw observations. The existing stitcher combines
+  the SSC's seven expansion pages and slot page. The physical
+  archive records `$CF00–$CFFE` as a separate diagnostic region.
+- The archive writes SHA-256, CRC32, repeatability and manifest
+  matches to its report. ROM binaries and raw readback stay in
+  the Git-ignored archive directory. The live spectator receives
+  region names, progress and match results.
+
+The stock MAME fixture compared the full internal 3,840-byte
+region with its installed unenhanced CD image. The physical
+mask and slot-page results are documented independently below.
+
+
+### Physical archive result
+
+The accepted archive is
+`roms/dumps/stock-20261201-015257-PWulHu/`.
+The two reads of the CPU-visible system ROMs, slot 3 ROM and
+its `$C800–$CEFF` decode, and slot 6 boot PROM matched byte for
+byte. The manifest matched these parts:
+
+| Image | Identified ROM | CRC32 | SHA-256 |
+| --- | --- | --- | --- |
+| CD | `342-0135-b.64` | `e248835e` | `f119063639c04770ea4a8e6515304560c348ca9bd10da4055623efbbdc198c65` |
+| EF | `342-0134-a.64` | `fc3d59d8` | `ca06c6e6921d5709538fb1a60d3ecbb4623f13c69fca828985963753c95b6285` |
+| SSC, slot 3 | `341-0065-a.bin` | `b7539d4c` | `4fa1323ba31f4bd562486838397b7744257c126806766e360876720daca6e2aa` |
+| Disk II P5, slot 6 | `341-0027-a.p5` | `ce7144f6` | `de1e3e035878bab43d0af8fe38f5839c527e9548647036598ee6fe7ec74d2a7d` |
+
+Slot 1's page repeated with CRC32 `2813909e` and no manifest
+identity. Other slot or expansion observations listed in the
+report varied. In particular, the physical SSC's `$CF00–$CFFE`
+tail varied and did not mirror the slot page. The archive preserves
+both diagnostic reads, and the accepted 2 KiB SSC image uses
+`$C800–$CEFF` followed by `$C300–$C3FF`. Video, keyboard and
+the Disk II timing PROM are outside CPU-readable archival scope.
+
+The host restored and verified the helper and scratch memory after
+the capture, and received `4` from `PRINT 2+2`.
+[Local checksum and repeatability report](../../roms/dumps/stock-20261201-015257-PWulHu/report.json)

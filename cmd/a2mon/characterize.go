@@ -10,6 +10,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"path/filepath"
 	"slices"
 	"time"
 
@@ -58,13 +59,13 @@ func summarize(op string, size int, samples []time.Duration, elapsed time.Durati
 	return m
 }
 
-func characterize(c *a2mon.Client, h *a2mon.Hello, scratch uint16, count int, enabled bool) (_ []measurement, failure error) {
-	const reserve = 256
+func characterize(c *a2mon.Client, h *a2mon.Hello, scratch uint16, count int, enabled bool, bulk int) (_ []measurement, failure error) {
+	reserve := max(256, bulk)
 	if !h.Dashboard {
 		return nil, errors.New("benchmark needs the A2TOP image")
 	}
 	if scratch < 0x0200 || int(scratch)+reserve > 0xc000 || (int(scratch)+reserve > int(h.Load) && scratch < h.End) {
-		return nil, errors.New("scratch must be a free 256-byte RAM range outside the monitor")
+		return nil, fmt.Errorf("scratch must be a free %d-byte RAM range outside the monitor", reserve)
 	}
 	old, err := c.Peek(scratch, reserve, false)
 	if err != nil {
@@ -85,8 +86,13 @@ func characterize(c *a2mon.Client, h *a2mon.Hello, scratch uint16, count int, en
 		return nil, err
 	}
 	var results []measurement
-	for _, size := range []int{1, 16, 64, 247} {
-		for _, op := range []string{"write", "read", "echo"} {
+	sizes := []int{1, 16, 64, 247}
+	ops := []string{"write", "read", "echo"}
+	if bulk != 0 {
+		sizes, ops = []int{bulk}, []string{"write", "read"}
+	}
+	for _, size := range sizes {
+		for _, op := range ops {
 			data := binaryPattern(size, 0)
 			if op == "read" {
 				if err := c.Poke(scratch, data, false); err != nil {
@@ -185,6 +191,43 @@ func nativeLoad(c *a2mon.Client, h *a2mon.Hello, addr uint16, path, backup strin
 	return nil
 }
 
+// saveMemory keeps one frame of target bytes in memory. A successful
+// snapshot is published without overwriting an earlier snapshot.
+func saveMemory(c *a2mon.Client, addr uint16, n int, path string) error {
+	end := int(addr) + n
+	if n < 1 || n > 0x10000-int(addr) || (addr < 0xd000 && end > 0xc000) {
+		return errors.New("snapshot range must fit in memory and exclude $C000-$CFFF")
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), ".a2snapshot-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+	digest := sha256.New()
+	w := io.MultiWriter(f, digest)
+	for offset := 0; offset < n; {
+		size := min(a2mon.MaxPeek, n-offset)
+		data, err := c.Peek(addr+uint16(offset), size, false)
+		if err != nil {
+			return err
+		}
+		if _, err = w.Write(data); err != nil {
+			return err
+		}
+		offset += size
+		transcript.Emit(serialtrace.Event{Kind: "progress", Operation: "Snapshot memory", Address: fmt.Sprintf("$%04X", addr), N: offset, Total: n})
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Link(f.Name(), path); err != nil {
+		return err
+	}
+	fmt.Printf("Saved %d bytes from $%04X, SHA-256 %x\n", n, addr, digest.Sum(nil))
+	return nil
+}
+
 func writeResult(path string, v any) error {
 	if path == "" {
 		return nil
@@ -216,7 +259,7 @@ func readTextPage(c *a2mon.Client) (string, error) {
 	return out.String(), nil
 }
 
-func echoSoak(c *a2mon.Client, h *a2mon.Hello, count int, scratch uint16) (failure error) {
+func echoSoak(c *a2mon.Client, h *a2mon.Hello, count int, scratch uint16, vary bool) (failure error) {
 	if scratch != 0 {
 		if scratch < 0x0200 || int(scratch)+256 > 0xc000 || (int(scratch)+256 > int(h.Load) && scratch < h.End) {
 			return errors.New("soak scratch must be a free 256-byte RAM range outside the monitor")
@@ -235,8 +278,18 @@ func echoSoak(c *a2mon.Client, h *a2mon.Hello, count int, scratch uint16) (failu
 	}
 	start := time.Now()
 	tx, rx := sha256.New(), sha256.New()
+	sizes := []int{249}
+	if vary {
+		sizes = []int{1, 7, 16, 32, 64, 127, 193, 247, 249}
+	}
+	var coverage [256]bool
+	total := 0
 	for i := range count {
-		p := binaryPattern(249, i*31)
+		p := binaryPattern(sizes[i%len(sizes)], i*31)
+		for _, b := range p {
+			coverage[b] = true
+		}
+		total += len(p)
 		r, err := c.Echo(p)
 		if err != nil || !bytes.Equal(r, p) {
 			return fmt.Errorf("echo %d: %v, sample %s", i+1, err, hex.EncodeToString(r[:min(8, len(r))]))
@@ -267,7 +320,14 @@ func echoSoak(c *a2mon.Client, h *a2mon.Hello, count int, scratch uint16) (failu
 	if !bytes.Equal(tx.Sum(nil), rx.Sum(nil)) {
 		return errors.New("soak checksums differ")
 	}
-	fmt.Printf("%d exact echoes, %d bytes per direction, %s, SHA-256 %x\n", count, count*249, time.Since(start).Round(time.Millisecond), tx.Sum(nil))
+	distinct := 0
+	for _, seen := range coverage {
+		if seen {
+			distinct++
+		}
+	}
+	fmt.Printf("%d exact echoes, %d bytes per direction, %d distinct byte values, %s, SHA-256 %x\n",
+		count, total, distinct, time.Since(start).Round(time.Millisecond), tx.Sum(nil))
 	return nil
 }
 

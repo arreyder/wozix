@@ -2,6 +2,9 @@
 ; The symbols resolve to the actual production monitor routines.
         .setcpu "6502"
 
+.ifndef PROFILE_FIELDS
+PROFILE_FIELDS = 18
+.endif
 MARK = $037C
 MBOX = $0300
         .segment "CODE"
@@ -40,7 +43,7 @@ MBOX = $0300
         bcs @failed
         lda #4
         sta MARK
-        lda #18
+        lda #PROFILE_FIELDS
         sta fields
         lda #5
         sta MARK

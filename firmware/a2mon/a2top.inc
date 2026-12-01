@@ -128,6 +128,9 @@ top_on:
         jsr top_hex
         lda #1
         sta top_enabled
+.ifdef BAUD_SWITCH
+        jsr top_baud
+.endif
         lda #0
         sta top_index
 @first: jsr top_tick
@@ -229,9 +232,22 @@ top_tick:
         sta top_backup
         lda top_ops+1,x
         sta top_backup+1
+.ifdef BAUD_SWITCH
+        lda top_ptr
+        clc
+        adc #21
+        sta top_ptr
+        bcc :+
+        inc top_ptr+1
+:
+.endif
         ldy #0
 @name:  lda (top_backup),y
         ora #$80
+.ifdef BAUD_SWITCH
+        sta (top_ptr),y
+        iny
+.else
         pha
         tya
         clc
@@ -243,6 +259,7 @@ top_tick:
         sec
         sbc #20
         tay
+.endif
         cpy #13
         bne @name
         rts
@@ -307,6 +324,45 @@ top_nybble:
         ldy top_y
         rts
 
+.ifdef BAUD_SWITCH
+; Row 1 baud field and row 2 link state. Called at request boundaries.
+top_baud:
+        lda top_enabled
+        bne :+
+        rts
+:       ldx #0
+        lda rate_state
+        bne @fast
+@slow:  lda top_9600,x
+        ora #$80
+        sta $048C,x
+        inx
+        cpx #6
+        bne @slow
+        jmp @state
+@fast:  lda top_19200,x
+        ora #$80
+        sta $048C,x
+        inx
+        cpx #6
+        bne @fast
+@state: lda rate_state
+        asl a
+        tax
+        lda top_link,x
+        sta top_backup
+        lda top_link+1,x
+        sta top_backup+1
+        ldy #0
+@text:  lda (top_backup),y
+        ora #$80
+        sta $0500,y
+        iny
+        cpy #20
+        bne @text
+        rts
+.endif
+
         .segment "DATA"
 top_state:
 top_enabled:  .res 1
@@ -345,6 +401,14 @@ top_saved:    .res $400
         .segment "RODATA"
 top_native: .asciiz "NATIVE CALL"
 top_polled: .asciiz "POLLING    "
+.ifdef BAUD_SWITCH
+top_9600:  .byte " 9600 "
+top_19200: .byte "19200 "
+top_link: .word top_link_base,top_link_wait,top_link_fast
+top_link_base: .byte "LINK  BASE RATE     "
+top_link_wait: .byte "LINK  SYNC PENDING  "
+top_link_fast: .byte "LINK  CONFIRMED     "
+.endif
 top_rows:
         .repeat 24, row
         .word $0400 + (row & 7)*$80 + (row / 8)*$28
@@ -356,7 +420,11 @@ top_labels:
 top_labels_end:
 empty:   .byte 0
 label0:  .asciiz "A2TOP   APPLE IIE   NMOS 6502"
+.ifdef BAUD_SWITCH
+label1:  .byte "SSC SLOT ", '0'+SLOT, "  9600  8N1   HEX COUNTERS", 0
+.else
 label1:  .byte "SSC SLOT ", '0'+SLOT, "  9600 8N1    HEX COUNTERS", 0
+.endif
 label3:  .asciiz "MONITOR STATE        POLLING"
 label4:  .asciiz "MOST RECENT CMD"
 label5:  .asciiz "LAST COMPLETE"
@@ -386,10 +454,22 @@ top_fields:
         .byte top_cmd-top_state, 0
         .word $0680
         .byte top_last-top_state, 0
+.ifdef BAUD_SWITCH
+.macro topwide row, counter
+        topfield row, counter+2, 2
+        .word $0404 + (row & 7)*$80 + (row / 8)*$28
+        .byte counter + 1 - top_state, 2
+.endmacro
+        topwide 7, top_rx
+        topwide 8, top_tx
+        topwide 9, top_reads
+        topwide 10, top_writes
+.else
         topfield 7, top_rx, 4
         topfield 8, top_tx, 4
         topfield 9, top_reads, 4
         topfield 10, top_writes, 4
+.endif
         topfield 11, top_uart, 2
         topfield 12, top_overrun, 2
         topfield 13, top_crc, 2
