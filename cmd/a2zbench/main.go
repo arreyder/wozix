@@ -52,6 +52,8 @@ func main() {
 		check(summary(os.Args[2:]))
 	case "fuzz":
 		check(fuzz(os.Args[2:]))
+	case "delta":
+		check(delta(os.Args[2:]))
 	default:
 		check(fmt.Errorf("unknown command %q", os.Args[1]))
 	}
@@ -723,4 +725,124 @@ func fuzz(args []string) error {
 		return errors.New("bounded decoder wrote outside its destination")
 	}
 	return nil
+}
+
+// ---------------------------------------------------------------- delta
+
+// delta compares ways to update a program image already on the target
+// with its next build (benchmarks/zbench/delta-builds.sh). Times use the
+// measured link payload rates, the bounded ZX02 decoder (59 cycles per
+// output byte), block CRCs on the Apple at 32 cycles per byte, and one
+// final VERIFY of the whole image (32 cycles per byte) for every method.
+func delta(args []string) error {
+	fs := flag.NewFlagSet("delta", flag.ExitOnError)
+	dir := fs.String("dir", "build/zbench/delta", "ordered builds (NN-name.sys/.bin)")
+	zx02 := fs.String("zx02", "", "zx02 compressor")
+	out := fs.String("o", "build/zbench/delta.md", "markdown")
+	fs.Parse(args)
+	ents, err := os.ReadDir(*dir)
+	if err != nil {
+		return err
+	}
+	var names []string
+	for _, e := range ents {
+		names = append(names, e.Name())
+	}
+	sort.Strings(names)
+	work := "build/zbench/work"
+	os.MkdirAll(work, 0o755)
+	zsize := func(b []byte, pre []byte) (int, error) {
+		in := filepath.Join(work, "d.in")
+		o := filepath.Join(work, "d.zx02")
+		os.WriteFile(in, append(append([]byte(nil), pre...), b...), 0o644)
+		os.Remove(o)
+		args := []string{"-f"}
+		if len(pre) > 0 {
+			args = append(args, "-p", strconv.Itoa(len(pre)))
+		}
+		if o2, err := exec.Command(*zx02, append(args, in, o)...).CombinedOutput(); err != nil {
+			return 0, fmt.Errorf("%v %s", err, o2)
+		}
+		st, err := os.Stat(o)
+		if err != nil {
+			return 0, err
+		}
+		return int(st.Size()), nil
+	}
+	const block = 256
+	var w strings.Builder
+	fmt.Fprintf(&w, "| old -> new | bytes | changed bytes | changed blocks | full zx02 | changed blocks zx02 | dictionary zx02 |")
+	for _, l := range links {
+		fmt.Fprintf(&w, " %s full raw | full zx02 | cached delta | discovered delta |", l.Name)
+	}
+	fmt.Fprintf(&w, "\n|---|---:|---:|---:|---:|---:|---:|%s\n", strings.Repeat("---:|---:|---:|---:|", len(links)))
+	for i := 1; i < len(names); i++ {
+		if names[i][0] != names[i-1][0] {
+			continue // series: h (A2MON.SYSTEM history), s (high-speed image), m (micro edits)
+		}
+		old, err := os.ReadFile(filepath.Join(*dir, names[i-1]))
+		if err != nil {
+			return err
+		}
+		nw, err := os.ReadFile(filepath.Join(*dir, names[i]))
+		if err != nil {
+			return err
+		}
+		changed := 0
+		var blocks []int
+		for b := 0; b < len(nw); b += block {
+			e := min(b+block, len(nw))
+			diff := false
+			for k := b; k < e; k++ {
+				if k >= len(old) || old[k] != nw[k] {
+					changed++
+					diff = true
+				}
+			}
+			if diff {
+				blocks = append(blocks, b)
+			}
+		}
+		full, err := zsize(nw, nil)
+		if err != nil {
+			return err
+		}
+		zch := 0
+		chBytes := 0
+		for _, b := range blocks { // contiguous runs of changed blocks compress together
+			e := min(b+block, len(nw))
+			chBytes += e - b
+		}
+		for j := 0; j < len(blocks); {
+			k := j
+			for k+1 < len(blocks) && blocks[k+1] == blocks[k]+block {
+				k++
+			}
+			s, e := blocks[j], min(blocks[k]+block, len(nw))
+			z, err := zsize(nw[s:e], nil)
+			if err != nil {
+				return err
+			}
+			zch += min(z, e-s) + 8 // + per-run command overhead
+			j = k + 1
+		}
+		dict, err := zsize(nw, old)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(&w, "| %s -> %s | %d | %d | %d | %d | %d | %d |", strings.TrimSuffix(names[i-1], filepath.Ext(names[i-1])),
+			strings.TrimSuffix(names[i], filepath.Ext(names[i])), len(nw), changed, len(blocks), full, zch, dict)
+		verify := 32 * float64(len(nw)) / cpuHz
+		for _, l := range links {
+			raw := float64(len(nw))/l.PayloadB + verify
+			fz := float64(full)/l.PayloadB + 59*float64(len(nw))/cpuHz + verify
+			cached := float64(zch)/l.PayloadB + 59*float64(chBytes)/cpuHz + verify
+			nblk := (len(old) + block - 1) / block
+			disc := 32*float64(len(old))/cpuHz + float64(2*nblk+16)/l.PayloadB + cached
+			fmt.Fprintf(&w, " %.2fs | %.2fs | %.2fs | %.2fs |", raw, fz, cached, disc)
+		}
+		fmt.Fprintln(&w)
+	}
+	fmt.Print(w.String())
+	return os.WriteFile(*out, []byte(w.String()), 0o644)
 }
