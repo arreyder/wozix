@@ -73,7 +73,7 @@ doctor: tools ## Check every prerequisite; JSON report in build/reports/doctor.j
 .PHONY: build tools asm cc65 llvm host sims
 build: asm cc65 llvm host sims firmware tools ## Build all programs (Apple II + simulator + host oracle)
 
-tools: $(TOOLS)/a2reloc $(TOOLS)/a2rom $(TOOLS)/a2disk $(TOOLS)/a2test $(TOOLS)/a2romdump $(TOOLS)/a2mon $(TOOLS)/a2upload $(TOOLS)/a2watch $(TOOLS)/a2screen $(TOOLS)/a2prof $(TOOLS)/a2pcap $(TOOLS)/a2netgw $(TOOLS)/a2pkg $(TOOLS)/a2hs $(TOOLS)/a2zbench
+tools: $(TOOLS)/a2reloc $(TOOLS)/a2rom $(TOOLS)/a2disk $(TOOLS)/a2test $(TOOLS)/a2romdump $(TOOLS)/a2mon $(TOOLS)/a2upload $(TOOLS)/a2watch $(TOOLS)/a2screen $(TOOLS)/a2prof $(TOOLS)/a2pcap $(TOOLS)/a2netgw $(TOOLS)/a2pkg $(TOOLS)/a2hs $(TOOLS)/a2zbench $(TOOLS)/a2cc
 
 # a2pcap runs inside the container (emu-run -U): static, whatever its glibc
 $(TOOLS)/a2pcap: cmd/a2pcap/main.go
@@ -248,6 +248,12 @@ $(NETD_BENCH_DISKS): $(NETD_PROFILE_MAUX) $(addprefix $(NETD_BENCH)/,netd.bin ne
 .PHONY: netd-transport-images
 netd-transport-images: $(NETD_BENCH_DISKS) $(TOOLS)/a2prof ## Build opt-in netd timing and SYS_POLL probe images
 
+$(BIN)/maux-llvm/cc.bin: apps/maux/cc.c $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
+$(BIN)/maux-llvm/evi.bin: apps/maux/evi.c $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
 $(BIN)/maux-llvm/%.bin: apps/maux/%.c $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Os -Wl,-Map=$(@:.bin=.map) -o $@ $<
@@ -325,7 +331,7 @@ $(DISKS)/maux-ports.po: $(DISKS)/maux-sdk.po $(PORT_BINS) benchmarks/fixtures/ra
 	mv $@.tmp $@
 
 # Unified Unix usability image: patched maux kernel + sbase ports + msh + native Unix utilities
-MAUX_UNIX_APPS := msh bsort rgrep awk tar seq hexdump base64 tac stat less uptime free ups top vmstat iostat netstat
+MAUX_UNIX_APPS := msh bsort rgrep awk tar seq hexdump base64 tac stat less uptime free ups top vmstat iostat netstat cc evi
 MAUX_UNIX_BINS := $(foreach a,$(MAUX_UNIX_APPS),$(BIN)/maux-llvm/$(a).bin)
 maux-unix: $(DISKS)/maux-unix.po ## Unified maux Unix image (patched kernel + msh + ports + native utilities)
 $(DISKS)/maux-unix.po: $(DISKS)/maux-patched.po $(PORT_BINS) $(MAUX_UNIX_BINS) $(TOOLS)/a2disk
