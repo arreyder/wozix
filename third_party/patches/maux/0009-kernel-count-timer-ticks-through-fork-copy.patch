@@ -1,4 +1,4 @@
-From 322a6fb83f51f410c4f23fbc2eeb348d8ac29b75 Mon Sep 17 00:00:00 2001
+From 653ae33cda5996b7a389636b98f9a408a7f62900 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Tue, 1 Dec 2026 10:56:38 -0600
 Subject: [PATCH] kernel: count timer ticks through fork's bank copy
@@ -24,7 +24,7 @@ of flat kernel image (33,737 B; 31 B below PT_HOLD).
  2 files changed, 24 insertions(+), 9 deletions(-)
 
 diff --git a/docs/KLEDGER-TABLE.md b/docs/KLEDGER-TABLE.md
-index 92b26b4..b00063d 100644
+index 92b26b4..e377d4a 100644
 --- a/docs/KLEDGER-TABLE.md
 +++ b/docs/KLEDGER-TABLE.md
 @@ -3,24 +3,24 @@
@@ -32,7 +32,7 @@ index 92b26b4..b00063d 100644
  A kernel change regenerates it with one command and the diff rides in the commit.
  
 -Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 32767 listing rows.  Every emitted byte is attributed; the sums below equal the files on disk (scripts/kledger.py header: the exhaustiveness contract).
-+Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 32778 listing rows.  Every emitted byte is attributed; the sums below equal the files on disk (scripts/kledger.py header: the exhaustiveness contract).
++Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 32782 listing rows.  Every emitted byte is attributed; the sums below equal the files on disk (scripts/kledger.py header: the exhaustiveness contract).
  
  ## Sections
  

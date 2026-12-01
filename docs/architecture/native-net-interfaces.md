@@ -139,3 +139,48 @@ See [netd-evaluation.md](../integration/netd-evaluation.md):
   TCP timers and `top` see compressed time.
 - **Copy rates:** about 50 µs/byte for pool copies, 110–120 µs/byte
   for pipes, against 12–15 cycles/byte for a FIFO device read.
+
+## 6. Review against Agent 1's `f3bb442` and the minimum kernel additions
+
+2026-12-01. `f3bb442` runs the packet core in a `netd` process.
+- **Clients:** each client spawns a **private** `netd` instance and
+  talks to it over two pipes, with a one-record-per-direction protocol
+  of at most 242 bytes.
+- **Footprint:** a 12,784-byte executable, 2,175 B BSS, 31 ZP bytes and
+  a 2 KB C stack, in one bank.
+- **Timers:** advance only when a client calls, because an idle `netd`
+  blocks in a pipe read.
+
+The process-service direction is confirmed. The resident kernel has
+**2 free bytes** after 0010 (scheduler.md §4), so the question is the
+minimum kernel support and where its bytes come from.
+
+| Need | Exists today | Minimum addition | Resident size [E] |
+|---|---|---|---:|
+| timed wakeup | `SYS_SLPUNTIL` (absolute deadline, one sleeper) | combined with readiness in `SYS_POLL` | — |
+| client request readiness | none: `SYS_FDSTAT` returns only the object kind; blocking `read` covers one fd | `SYS_POLL` (33): a bitmap of the caller's fds plus a deadline; returns the readable or EOF set. Sleeps on one "any I/O" channel woken by pipe writes and closes, then rechecks | ~180 |
+| device completion readiness | `SYS_NET` AVAIL (0005), not waitable | one `SYS_POLL` bit for the SSC receive ring (`SER_NEW`) | ~20 |
+| cancellation | pipe close gives EOF/EPIPE to the peer | none for the private-instance model | 0 |
+| socket lifecycle, **shared** `netd` | none: maux can't pass descriptors between processes, so clients can't reach a shared service | `SYS_SVC` (34): `REGISTER` (service id), `CONNECT` (kernel creates a pipe pair and queues the far ends), `ACCEPT` (the service takes them); the generation changes when the service restarts | ~250 |
+| service restart | private instances: client sees EOF, respawns | shared: `REGISTER` again bumps the generation; old connections see EOF | in `SYS_SVC` |
+| process cleanup | final close at exit (exists) | none | 0 |
+| bounded buffering | 255-byte pipe rings; `netd`'s own bank | none (fix SDK short writes, S1) | 0 |
+
+**Plan:**
+1. **Now, no kernel change:** keep the private-instance model. It
+   gives multiple sessions (one `netd` each, about 46 KB per session
+   bank) at the price of one link owner per instance. That's fine for
+   the emulator acceptance with the pipe device, **not** for a single
+   physical link.
+2. **Next:** reclaim 1 KiB (ProDOS I/O buffers 5 → 4, measured
+   against file-heavy workloads), then add `SYS_POLL` (~200 B) so a
+   service can wait on clients, a device and timers in one call.
+3. **Then** `SYS_SVC` for one shared `netd` that owns the physical
+   link; about 450 B resident in total.
+4. **Defer** `SYS_DEVQ` and a kernel socket file kind (§2, §4): the
+   pipe-based service covers their function at no resident cost until
+   a buffered device exists.
+
+Syscall numbers stay within the registered networking range (32–39);
+`SYS_POLL` and `SYS_SVC` are proposals, not allocations, until a patch
+merges.
