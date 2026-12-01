@@ -264,6 +264,31 @@ $(DISKS)/maux-unix.po: $(DISKS)/maux-patched.po $(PORT_BINS) $(MAUX_UNIX_BINS) $
 	$(TOOLS)/a2disk normalize $@.tmp
 	mv $@.tmp $@
 
+# Integrated system image (docs/integration/status.md): Agent 3's Unix image
+# plus the networking programs and fixtures from maux-pool.po and the
+# integration benchmarks. cc65 builds keep their plain names where the Unix
+# image has none; LLVM-MOS builds use the l prefix, as on maux-pool.po.
+MAUX_SYSTEM_EXTRA := ipcbench
+.PHONY: maux-system
+maux-system: $(DISKS)/maux-system.po ## Integrated maux image (Unix userland + networking + integration benchmarks)
+$(DISKS)/maux-system.po: $(DISKS)/maux-unix.po $(foreach a,$(MAUX_POOL_APPS),$(BIN)/maux/$(a).bin $(BIN)/maux-llvm/$(a).bin) $(foreach a,$(MAUX_SYSTEM_EXTRA),$(BIN)/maux-llvm/$(a).bin) benchmarks/fixtures/words1k.txt benchmarks/fixtures/rand4k.bin $(TOOLS)/a2disk
+	cp $< $@.tmp
+	$(TC)/bin/acx import -d $@.tmp --raw -t TXT --dir=TMP -n W1 benchmarks/fixtures/words1k.txt >/dev/null
+	head -c 768 benchmarks/fixtures/rand4k.bin > $@.netin
+	$(TC)/bin/acx import -d $@.tmp --raw -t BIN --dir=TMP -n NETIN $@.netin >/dev/null
+	rm -f $@.netin
+	dd if=/dev/zero bs=1024 count=128 status=none | tr '\000' 'X' > $@.perfin
+	$(TC)/bin/acx import -d $@.tmp --raw -t BIN --dir=TMP -n PERFIN $@.perfin >/dev/null
+	rm -f $@.perfin
+	for a in $(MAUX_POOL_APPS); do \
+	  case " $(MAUX_UNIX_APPS) " in *" $$a "*) ;; *) \
+	    $(TC)/bin/acx import -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n $$a $(BIN)/maux/$$a.bin >/dev/null || exit 1;; esac; \
+	  $(TC)/bin/acx import -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n l$$a $(BIN)/maux-llvm/$$a.bin >/dev/null || exit 1; done
+	for a in $(MAUX_SYSTEM_EXTRA); do \
+	  $(TC)/bin/acx import -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n $$a $(BIN)/maux-llvm/$$a.bin >/dev/null || exit 1; done
+	$(TOOLS)/a2disk normalize $@.tmp
+	mv $@.tmp $@
+
 ##@ Firmware
 .PHONY: firmware
 SSC_SLOT ?= 3
