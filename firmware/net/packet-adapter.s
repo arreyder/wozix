@@ -19,7 +19,11 @@ ip_limit: .res 1
         .include "ipv4.inc"
         .include "tcp.inc"
         .include "tcp-replay.inc"
+.ifdef NET_SERVICE
+        .include "service-client.inc"
+.else
         .include "stream-bench.inc"
+.endif
 
 .segment "DATA"
 net_address: .byte 10,77,0,2
