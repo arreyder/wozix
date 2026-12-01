@@ -53,6 +53,7 @@ extern signed char maux_fdopen_fd;                /* fileio.c: one-shot open() h
 #define SYS_VROOT   25
 #define SYS_SLPUNTIL 26
 #define SYS_KSTAT   29
+#define SYS_POLL    30
 
 #define FDST_PIPE_R 1
 #define FDST_PIPE_W 2
