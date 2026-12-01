@@ -149,3 +149,43 @@ the diskless tool.
 - Uthernet driver design (chip unknown);
 - the VirtIO-65 V2 card;
 - the 32 MiB release volume.
+
+## 6. Physical acceptance ladder (integration, 2026-12-01)
+
+The ten acceptance steps for native maux on the physical IIe. Each step
+requires the previous ones and an exclusive hardware lease. **Not
+required for any step:** VirtIO-65, A2Pico accelerators, the logic
+analyzer, high-speed SSC.
+
+| Step | Proves | Cards needed (beyond a working IIe, 80-column card, Disk II) | Test |
+|---|---|---|---|
+| 1 | known-good inventory and recovery | none new | photograph slots and switches; boot the **recovery image** (stock ProDOS 2.4.3 + A2MON standalone, on a separate SD card and a floppy) and record checksums |
+| 2 | memory bank discovery and validation | **65C02 + enhanced ROMs**, **RAMWorks IIII** | `bankprobe.po`, `ramtest.po`: bank count, aliasing, a clean pass |
+| 3 | reliable maux boot | + **A2retroNET** (slot 5) | 10 cold boots of the play image; `uname -a`; no hangs |
+| 4 | native shell | same | `msh`, `ls /bin \| wc -l`, `ps` on the CRT |
+| 5 | file read/write integrity | same | `filestress 5 4` and three concurrent `filestress 4 2` (the `integ-files` case); `cmp` against host copies |
+| 6 | process creation, exec, exit | same | `ipcbench` fork/spawn; 100× `sh -c true` loop; `ps` shows no leaks |
+| 7 | pipes and timers | + **A2FPGA** Mockingboard tick (slot 4 empty) for preemption | `polltest`, `pollstress`, `ipcbench pingpong`; 59.9 Hz tick against wall time. Without a tick source: cooperative mode only, so pass the pipe half and defer the timer half |
+| 8 | native networking | + **SSC** (slot 2, IRQ on) for 9600 gateway; **or** Uthernet II for native TCP | `nget`, `anc`, `netprobe`; byte-exact; overrun counters |
+| 9 | interactive editing | same as 7 | `vi` and `evi` sessions from `maux-dev-e2e` steps 2 and 7 |
+| 10 | remote compile and native run | same as 8, plus a2cc host on an **isolated network** | `maux-dev-e2e` steps 3–9 |
+
+**Minimum hardware for a native maux system (steps 1–7):** 65C02 +
+enhanced ROMs, RAMWorks IIII and A2retroNET. Add the A2FPGA for
+preemptive scheduling. Steps 8–10 add networking.
+
+**Recovery:**
+- keep the recovery image unchanged and versioned with checksums in
+  `docs/hardware/`;
+- every step's image is a separate SD card file;
+- if a stage fails, return to the recovery image before any change.
+
+**Current blockers:** the 65C02, the RAMWorks IIII and the enhanced
+motherboard configuration haven't been commissioned. Steps 2–10 can't
+start until they are.
+
+**Instrumented runs (optional):** a `TRACE_MARKS` build
+([agent1-virtio65-and-markers.md](../integration/agent1-virtio65-and-markers.md))
+measures fork masking, IRQ latency and wakeup-to-run on steps 6–7. It
+needs the known-signal and trigger-placement qualification that Agent 1
+still has pending. Production images never contain markers.
