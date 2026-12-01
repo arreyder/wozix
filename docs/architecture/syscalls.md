@@ -19,7 +19,8 @@ and are not allocated here.
 | 27 | `SYS_POOL` | apple2-lab memory (architecture) | 0004 | emulator qualified |
 | 28 | `SYS_NET` | networking (Agent 1) | 0005–0006 | emulator qualified |
 | 29 | `SYS_KSTAT` | observability (Agent 3) | 0008 | implemented; 4 upstream checks fail (fix pending) |
-| 30–31 | reserved | apple2-lab core | — | spare |
+| 30 | `SYS_POLL` | apple2-lab core (integration) | 0010 | emulator qualified (candidate) |
+| 31 | reserved | apple2-lab core | — | spare |
 | 32–39 | networking: sockets, readiness, link control | Agent 1 | — | **reserved** |
 | 40–47 | devices and drivers: `SYS_DEVCTL`, buffered devices, timers | integration/architecture | — | **reserved** |
 | 48–55 | userland support (environment, terminal, process info beyond KSTAT) | Agent 3 | — | **reserved** |

@@ -106,6 +106,17 @@ func init() {
 				}
 				return nil
 			}},
+		// SYS_POLL (maux 0010): timeout, readiness, wake, selective mask,
+		// EOF, error cases and a byte-exact ping-pong through poll.
+		emuCase{Name: "integ-poll", Frames: 4200, Disk: "build/disks/maux-system.po",
+			Env:  []string{"A2_CAPS=off", "A2_KEY_DELAY=1200", "A2_POST_FRAMES=300"},
+			Keys: "polltest\r",
+			Post: func(r *emu.Result) []string {
+				if !strings.Contains(r.ScreenText(), "POLLTEST OK") {
+					return []string{"screen lacks POLLTEST OK"}
+				}
+				return nil
+			}},
 		// Interprocess and cross-bank costs that decide where native
 		// networking can live (docs/integration/netd-evaluation.md).
 		// Second half repeats the pipe tests with a CPU-bound process.
