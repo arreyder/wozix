@@ -64,3 +64,7 @@ measurements](docs/integration/llvm-mos-flag-repair.md). Patched CTCP
 passes the exact 0001–0008 peer gate and reports failure on 0001–0010
 in the extended diagnostic. The verified cc65 CTCP build passes both
 peer gates. [Network investigation](docs/integration/llvm-mos-cmpzero.md)
+
+Agent 2's later integration stack with the repaired kernel and rebuilt
+compiler passed three independent nine-peer scale audits.
+[Integration results](benchmarks/results/integ/qual-compiler/scale-peers-summary.txt)
