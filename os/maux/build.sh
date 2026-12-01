@@ -2,8 +2,9 @@
 # Reproduce the maux v1.0 release disk from public source (maux "build tier":
 # no ROMs, no emulator) and compare it byte-for-byte with the published image.
 #
-#   os/maux/build.sh [tools|clone|build|check|compare|all|patched]   (default: all)
+#   os/maux/build.sh [tools|clone|build|check|check-patched|compare|all|patched]   (default: all)
 #   patched: apply third_party/patches/maux/*.patch in a worktree, build play.po
+#   check-patched: run maux's check-all-host sweep on third_party/src/maux-patched
 #
 # Everything lands under toolchains/.install/maux-tools and third_party/src/maux
 # (both git-ignored). Nothing is installed system-wide. See os/maux/README.md.
@@ -86,9 +87,17 @@ build() {
 }
 
 check() {
-  # maux's own ROM-free gate sweep. Known v1.0 results on this host:
-  # 25 PASS, 4 FAIL (see os/maux/README.md "Gate results").
+  # maux's own ROM-free gate sweep against pristine v1.0 ($MAUX).
+  # Known v1.0 results on this host: 25 PASS, 4 FAIL (see os/maux/README.md).
   mk -k check-all-host || true
+}
+
+check_patched() {
+  # Run maux's ROM-free gate sweep against the patched worktree ($PATCHED,
+  # patches 0001..NNNN). Must match pristine v1.0's 25 PASS / 4 pre-existing
+  # test-tier/host FAIL with zero additional failures.
+  [[ -d $PATCHED/.git || -f $PATCHED/.git ]] || patched
+  PATH="$TOOLS/bin:$PATH" make -C "$PATCHED" -k check-all-host || true
 }
 
 compare() {
@@ -103,8 +112,9 @@ compare() {
 }
 
 case "${1:-all}" in
-  tools) tools ;; clone) clone ;; build) build ;; check) check ;; compare) compare ;;
+  tools) tools ;; clone) clone ;; build) build ;; check) check ;;
+  check-patched) tools; check_patched ;; compare) compare ;;
   patched) tools; patched ;;
   all) tools; clone; build; compare ;;
-  *) echo "usage: $0 [tools|clone|build|check|compare|all]" >&2; exit 2 ;;
+  *) echo "usage: $0 [tools|clone|build|check|check-patched|compare|all|patched]" >&2; exit 2 ;;
 esac

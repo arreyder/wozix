@@ -335,12 +335,13 @@ static NOINLINE void maux_lc_reload(void)
     u16 rem = (u16)__maux_lc_size, off = 0;
     u8 *dst = (u8 *)__maux_lc_vma;
     volatile u8 *lc = (volatile u8 *)0xC08B;
-    (void)*lc; (void)*lc;
     if (fd < 0) _exit(126);
     lseek(fd, (off_t)((u16)__maux_lc_lma - 0x0800), SEEK_SET);
     while (rem) {
         int n = read(fd, fbuf, rem > 128 ? 128 : rem);
         if (n <= 0) break;
+        /* Re-latch LC bank 2 write-enable after read() syscall/ProDOS MLI */
+        (void)*lc; (void)*lc;
         memcpy(dst + off, fbuf, (u16)n);
         off = (u16)(off + (u16)n); rem = (u16)(rem - (u16)n);
     }

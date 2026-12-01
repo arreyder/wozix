@@ -5,8 +5,8 @@
 ## Architecture & Memory Budget
 
 - **Binary size:** ~46.4 KiB flat ProDOS `BIN` (`$0800-$BD9C`, keeping `$BE00-$BEFF` clear for `maux`'s spawn-zeroed `BC_ZPAGE`).
-- **Language Card overlay (`MAUX_LC=1`, `sdk/maux/llvm-mos/link-lc.ld`, `crt0-lc.S`):** ~12.0 KiB of cold shell code (`$D000-$FED8` in `LCBANK2_RAM` `$C08B`) is copied once per bank on cold load and overlaid in `$0800-$BEFF` by `.bss` + heap, reclaiming ~12 KiB and leaving **~8.3 KiB of free heap** + 2 KiB soft stack.
-- **`fork()` LC reload (`msh_fork()`):** Because `maux`'s `fork()` ABI (`procfork.s`) copies `$0000-$BEFF` and leaves the child's `$D000-$FEFF` blank, `msh_fork()` reloads the `.lc` slice into `$D000+` from `self_path` (`/bin/msh`) immediately in the child (using low-RAM code only). Normal external commands and external pipelines use direct `maux_spawn()` with zero `fork()` overhead.
+- **Language Card overlay (`MAUX_LC=1`, `sdk/maux/llvm-mos/link-lc.ld`, `crt0-lc.S`):** `11,723 B` of cold shell code (`$D000-$FDCB` in `LCBANK2_RAM` `$C08B`) is copied once per bank on cold load and overlaid in `$0800-$BEFF` by `.bss` + heap, leaving **`8,055 B` (~7.9 KiB) of free heap** + 2 KiB soft stack. See [docs/lc-overlays.md](lc-overlays.md) for the full memory map and bank-switching specification.
+- **`fork()` LC reload (`msh_fork()`):** Because `maux`'s `fork()` ABI (`procfork.s`) copies `$0000-$BEFF` and leaves the child's `$D000-$FEFF` blank, `msh_fork()` reloads the `.lc` slice into `$D000+` from `self_path` (`/bin/msh`) immediately in the child (using low-RAM code only, re-latching `$C08B` per chunk). Normal external commands and external pipelines use direct `maux_spawn()` with zero `fork()` overhead.
 - **Zero-stdio / zero-bloat build (`MAUX_NOSTDIO=1`):** Direct `read()`/`write()`, in-place pointer-sliced execution (no AST heap bloat), single `"NAME=VAL"` variable store (zero-copy `envp`), raw ProDOS directory walking, zero-fd `MLI_GETINFO` `PATH` lookup, and direct `SYS_TTYMODE` raw terminal control.
 - **9-stage pipelines inside scripts:** Script files are slurped and closed before execution, and pipes are created stage-by-stage (closing spent fds immediately), staying within `maux`'s 8 fds/process limit and supporting up to 9 concurrent stages (`PIPE_COUNT = 8`).
 
@@ -36,5 +36,5 @@
 ## Verification
 
 - **Host differential check:** `gcc -O2 -DMSH_HOST -o build/host/msh apps/maux/msh.c` verified against `/bin/sh` (`dash`).
-- **Emulated 65C02 acceptance suite:** `make unix-accept` (`a2test unix-accept -spec tests/unix/acceptance.json -shell msh -image build/disks/maux-unix.po`) — **18/18 PASS** on `maux apple2e 1.0 1.0 65c02` in MAME 0.285.
+- **Emulated 65C02 acceptance suite:** `make unix-accept` (`a2test unix-accept -spec tests/unix/acceptance.json -shell msh -image build/disks/maux-unix.po`) — **22/22 PASS** on `maux apple2e 1.0 1.0 65c02` in MAME 0.285.
 - **Interactive MAME smoke test:** `build/tools/a2test emu -only maux-msh`.
