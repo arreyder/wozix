@@ -1031,8 +1031,8 @@ const (
 	scratchLen  = 0x4000
 )
 
-var wireRate = 9600 // set after negotiation; sizes WACK deadlines
-var benchIRQ string // the adapter's USB controller, for host-cost rows
+var wireRate = 9600       // set after negotiation; sizes WACK deadlines
+var benchIRQ string       // the adapter's USB controller, for host-cost rows
 var scratchSaveDir string // every scratch backup is also written here (-o directory)
 
 func withScratch(c *a2mon.Client, saveDir string, fn func() error) (failure error) {
