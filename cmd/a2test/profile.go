@@ -59,6 +59,13 @@ var profTargets = map[string]profTarget{
 	// msh spawning a 4-stage concurrent pipeline (seq | tac | rev | wc -l)
 	"maux-pipe-msh": {Base: "maux-msh", Syms: "build/bin/maux-llvm/msh.bin.elf", SymCtx: "aux.b*",
 		Image: "build/bin/maux-llvm/msh.bin@0800", Keys: "msh -c \"seq 1 80 | tac | rev | wc -l\"\r", Post: 480, Frames: 2600, Stop: "end"},
+	// Native editors head-to-head: stock 65C02 assembly vi vs C evi creating/editing/saving hello.c
+	"maux-vi-edit": {Base: "maux-msh", SymCtx: "aux.b*",
+		Image: "third_party/src/maux-patched/build/vi.bin@0800",
+		Keys:  "vi /tmp/edprof.c\r{w:180}i#include <stdio.h>\rint main(void){\r  printf(\"Hi\\n\");\r  return 0;\r}\x1b:%s/Hi/OK/g\r:wq\r", Post: 480, Frames: 2600, Stop: "end"},
+	"maux-evi-edit": {Base: "maux-msh", Syms: "build/bin/maux-llvm/evi.bin.elf", SymCtx: "aux.b*",
+		Image: "build/bin/maux-llvm/evi.bin@0800",
+		Keys:  "evi /tmp/edprof.c\r{w:180}i#include <stdio.h>\rint main(void){\r  printf(\"Hi\\n\");\r  return 0;\r}\x1b:%s/Hi/OK/g\r:wq\r", Post: 480, Frames: 2600, Stop: "end"},
 }
 
 // Programs without symbols (maux, a2osx, ...) still profile: functions are
