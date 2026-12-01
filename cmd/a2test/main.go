@@ -256,29 +256,31 @@ func runSim(reportPath string) int {
 // ---------------------------------------------------------------- emu
 
 type emuCase struct {
-	Name      string
-	Frames    int
-	Tool      string
-	Payload   string          // expected mailbox payload (non-bench)
-	Screen    []string        // substrings expected on the 40-col text page
-	Switches  map[string]bool // expected display soft-switch state
-	Bench     bool
-	Profile   string
-	RomPath   string
-	Disk      string   // default build/disks/<Name>.po; else a repo-relative or absolute path
-	Env       []string // harness variables (A2_CAPS=off, A2_KEY_DELAY=...)
-	MemDump   string
-	Keys      string                       // typed after A2_KEY_DELAY frames
-	Post      func(r *emu.Result) []string // extra checks (replace the mailbox checks)
-	NMOS      bool                         // diskless A2MON on the stock apple2e driver
-	Monitor   bool                         // run `a2mon selftest` against the live serial socket
-	NetGW     bool                         // serve internal/netgw + a test HTTP server on the serial socket; @HTTP@ in Keys = its URL
-	TCPGW     string                       // native TCP fixture, with URLs substituted into Keys
-	MonArgs   []string                     // extra a2mon flags (e.g. -resident)
-	Uthernet  bool                         // emu-run -U: Uthernet + private TAP network
-	Speed     int                          // throttle (x real time); networked cases need real time
-	MonExpect []string                     // substrings the selftest output must contain
-	MonReject []string                     // ...and must not contain
+	Name       string
+	Frames     int
+	Tool       string
+	Payload    string          // expected mailbox payload (non-bench)
+	Screen     []string        // substrings expected on the 40-col text page
+	Switches   map[string]bool // expected display soft-switch state
+	Bench      bool
+	Profile    string
+	RomPath    string
+	Disk       string   // default build/disks/<Name>.po; else a repo-relative or absolute path
+	Env        []string // harness variables (A2_CAPS=off, A2_KEY_DELAY=...)
+	MemDump    string
+	Keys       string                       // typed after A2_KEY_DELAY frames
+	Post       func(r *emu.Result) []string // extra checks (replace the mailbox checks)
+	NMOS       bool                         // diskless A2MON on the stock apple2e driver
+	Monitor    bool                         // run `a2mon selftest` against the live serial socket
+	NetGW      bool                         // serve internal/netgw + a test HTTP server on the serial socket; @HTTP@ in Keys = its URL
+	TCPGW      string                       // native TCP fixture, with URLs substituted into Keys
+	MonArgs    []string                     // extra a2mon flags (e.g. -resident)
+	Uthernet   bool                         // emu-run -U: Uthernet + private TAP network
+	Speed      int                          // throttle (x real time); networked cases need real time
+	MonExpect  []string                     // substrings the selftest output must contain
+	MonReject  []string                     // ...and must not contain
+	MonTool    string                       // host tool for Monitor cases (default a2mon)
+	MonCommand string                       // monitor subcommand; default selftest
 }
 
 var emuCases = []emuCase{
@@ -1332,7 +1334,15 @@ func runMonitorCase(ctx context.Context, c emuCase, opts emu.Options, res emuCas
 		"-o", p("build", "reports", c.Name+"-selftest.json")}, c.MonArgs...)
 	monCtx, stopMonitor := context.WithCancel(ctx)
 	defer stopMonitor()
-	mon := exec.CommandContext(monCtx, p("build", "tools", "a2mon"), append(args, "selftest")...)
+	tool := "a2mon"
+	if c.MonTool != "" {
+		tool = c.MonTool
+	}
+	command := c.MonCommand
+	if command == "" {
+		command = "selftest"
+	}
+	mon := exec.CommandContext(monCtx, p("build", "tools", tool), append(args, command)...)
 	mon.Stdout, mon.Stderr = &out, &out
 	if err := mon.Start(); err != nil {
 		return fail(err.Error())

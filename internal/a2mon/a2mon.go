@@ -392,6 +392,7 @@ type Hello struct {
 	End        uint16 `json:"end"`
 	MaxLen     int    `json:"max_payload"`
 	BaudSwitch bool   `json:"baud_switch,omitempty"`
+	HighSpeed  bool   `json:"high_speed,omitempty"`
 	NativeIPv4 bool   `json:"native_ipv4,omitempty"`
 	NativeTCP  bool   `json:"native_tcp,omitempty"`
 	LargeIPv4  bool   `json:"large_ipv4,omitempty"`
@@ -424,6 +425,7 @@ func (c *Client) Hello() (*Hello, error) {
 	}
 	return &Hello{Proto: int(p[0]), MachineID: [2]int{int(p[1]), int(p[2])}, Slot: int(p[3]),
 		Load: uint16(p[4]) | uint16(p[5])<<8, End: uint16(p[6]) | uint16(p[7])<<8, MaxLen: int(p[8]),
+		HighSpeed:  len(p) > 9 && p[9]&64 != 0,
 		NativeIPv4: len(p) > 9 && p[9]&32 != 0,
 		NativeTCP:  len(p) > 10 && p[10]&1 != 0,
 		LargeIPv4:  len(p) > 10 && p[10]&2 != 0,

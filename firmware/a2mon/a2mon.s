@@ -34,6 +34,11 @@
         .error "STREAMCRC requires the diskless dashboard build"
 .endif
 .endif
+.ifdef HIGHSPEED
+.if (.not .defined(STREAMCRC)) .or (.not .defined(BAUD_SWITCH))
+        .error "HIGHSPEED requires the streaming, baud-capable dashboard build"
+.endif
+.endif
 
 ; Preserve the CMOS encodings in the existing builds.
 .macro branch target
@@ -99,6 +104,16 @@ ACIA_CTRL = $C08B + SLOT * 16
 
 .endif
 
+.ifdef NATIVE_IPV4
+HELLO_IPV4 = $20
+.else
+HELLO_IPV4 = 0
+.endif
+.ifdef HIGHSPEED
+HELLO_HS = $40
+.else
+HELLO_HS = 0
+.endif
 MAXLEN  = 250                   ; max payload either direction
 PROTO   = 1
 .ifdef RESIDENT
@@ -151,6 +166,17 @@ waitstat: .res 1
 .ifdef DASHBOARD
 top_ptr: .res 2
 top_backup: .res 2
+.endif
+.ifdef HIGHSPEED
+hs_src: .res 2                  ; hs.inc transmit source pointer
+hs_tick: .res 1                 ; hs.inc poll divider
+.ifdef NATIVE_IPV4
+; Frame reception, packet dispatch, and transmission are synchronous.
+; The high-speed transmitter reinitializes both fields after dispatch.
+ip_sumlo = hs_src
+ip_sumhi = hs_src+1
+ip_limit = hs_tick
+.endif
 .endif
 .endif
 
@@ -459,7 +485,17 @@ start:  php
 .ifdef BAUD_SWITCH
         jsr rate_init
 .endif
-serve:  lda #$08
+.ifdef HIGHSPEED
+        jsr hs_init
+.endif
+serve:
+.ifdef HIGHSPEED
+        lda hs_active
+        beq :+
+        jmp hs_serve            ; byte-time engine (hs.inc)
+:
+.endif
+        lda #$08
         sta waitmask
         lda #IDLE_BLOCKS
         jsr ready
@@ -489,6 +525,7 @@ serve:  lda #$08
         jsr feed
         bcc serve
         jsr frame
+served:
 .ifdef BAUD_SWITCH
         lda rate_change
         beq :+
@@ -937,6 +974,12 @@ crcbyte:
 ; ---------------------------------------------------------------- transmit
 ; txframe: send txbuf as SEQ CMD LEN PAYLOAD (txbuf[2] = len) + CRC.
 txframe:
+.ifdef HIGHSPEED
+        lda hs_active
+        beq :+
+        jmp hs_txframe
+:
+.endif
         lda #$7E
         jsr putraw
         lda txbuf+2
@@ -1070,6 +1113,12 @@ dispatch:
         cmp #RATE_CMD
         beq cmd_rate_j
 .endif
+.ifdef HIGHSPEED
+        cmp #HS_CMD
+        bne :+
+        jmp cmd_hs
+:
+.endif
 .endif
         lda #ST_BADCMD
 reply:  sta txbuf+3
@@ -1148,11 +1197,7 @@ cmd_hello:
 .ifdef DASHBOARD
 .ifdef STREAMCRC
 .ifdef BAUD_SWITCH
-.ifdef NATIVE_IPV4
-        lda #62
-.else
-        lda #30
-.endif
+        lda #(30 | HELLO_IPV4 | HELLO_HS)
 .else
         lda #14
 .endif
@@ -1676,7 +1721,15 @@ txbuf:  .res MAXLEN + 6
 .ifdef NATIVE_IPV4
         .include "net.inc"
 .endif
+.ifdef HIGHSPEED
+        .include "hs.inc"
+.endif
         .segment "SCREEN"
 .endif
 mon_end:
+.if .defined(HIGHSPEED) .and .defined(NATIVE_TCP)
+        .export start, mon_end, top_saved, packet_buffer, tcp_slots, tcp_state, http_data, http_data_second
+        .exportzp hs_src, hs_tick, ptr, ip_sumlo, ip_sumhi, ip_limit, zb_dst
+        .assert mon_end <= $B800, lderror, "combined monitor reaches BASIC reserved high RAM"
+.endif
 .endif

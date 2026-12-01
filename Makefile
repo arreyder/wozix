@@ -66,7 +66,7 @@ doctor: tools ## Check every prerequisite; JSON report in build/reports/doctor.j
 .PHONY: build tools asm cc65 llvm host sims
 build: asm cc65 llvm host sims firmware tools ## Build all programs (Apple II + simulator + host oracle)
 
-tools: $(TOOLS)/a2reloc $(TOOLS)/a2rom $(TOOLS)/a2disk $(TOOLS)/a2test $(TOOLS)/a2romdump $(TOOLS)/a2mon $(TOOLS)/a2upload $(TOOLS)/a2watch $(TOOLS)/a2screen $(TOOLS)/a2prof $(TOOLS)/a2pcap $(TOOLS)/a2netgw $(TOOLS)/a2pkg
+tools: $(TOOLS)/a2reloc $(TOOLS)/a2rom $(TOOLS)/a2disk $(TOOLS)/a2test $(TOOLS)/a2romdump $(TOOLS)/a2mon $(TOOLS)/a2upload $(TOOLS)/a2watch $(TOOLS)/a2screen $(TOOLS)/a2prof $(TOOLS)/a2pcap $(TOOLS)/a2netgw $(TOOLS)/a2pkg $(TOOLS)/a2hs $(TOOLS)/a2zbench
 
 # a2pcap runs inside the container (emu-run -U): static, whatever its glibc
 $(TOOLS)/a2pcap: cmd/a2pcap/main.go
@@ -265,13 +265,23 @@ $(BIN)/firmware/a2mon-ipv4-s%.bin: firmware/a2mon/a2mon.s firmware/a2mon/a2top.i
 	@mkdir -p $(@D)
 	$(CL65) -t none --cpu 6502 --asm-define DISKLESS --asm-define DASHBOARD --asm-define STREAMCRC --asm-define BAUD_SWITCH --asm-define NATIVE_IPV4 --asm-define SLOT=$* -C firmware/a2mon/diskless.cfg -Wl -D,__MONBASE__=0x9000 -o $@ -m $(@:.bin=.map) -Ln $(@:.bin=.lbl) $<
 TCP_SOURCES = firmware/a2mon/a2mon.s firmware/a2mon/a2top.inc firmware/a2mon/baud.inc firmware/a2mon/net.inc firmware/a2mon/http.inc firmware/a2mon/datagram.inc firmware/net/ipv4.inc firmware/net/tcp.inc firmware/a2mon/diskless.cfg
-TCP_FLAGS = -t none --cpu 6502 --asm-define DISKLESS --asm-define DASHBOARD --asm-define STREAMCRC --asm-define BAUD_SWITCH --asm-define NATIVE_IPV4 --asm-define NATIVE_TCP --asm-define SLOT=$* -C firmware/a2mon/diskless.cfg -Wl -D,__MONBASE__=0x8400,-D,__MONSIZE__=0x3000
+TCP_FLAGS = -t none --cpu 6502 --asm-define DISKLESS --asm-define DASHBOARD --asm-define STREAMCRC --asm-define BAUD_SWITCH --asm-define NATIVE_IPV4 --asm-define NATIVE_TCP --asm-define SLOT=$* -C firmware/a2mon/diskless.cfg
+TCP_LAYOUT = -Wl -D,__MONBASE__=0x8400,-D,__MONSIZE__=0x3000
 $(BIN)/firmware/a2mon-tcp-s%.bin: $(TCP_SOURCES) Makefile
 	@mkdir -p $(@D)
-	$(CL65) $(TCP_FLAGS) --asm-define FAST_INET_SUM -o $@ -m $(@:.bin=.map) -Ln $(@:.bin=.lbl) $<
+	$(CL65) $(TCP_FLAGS) $(TCP_LAYOUT) --asm-define FAST_INET_SUM -o $@ -m $(@:.bin=.map) -Ln $(@:.bin=.lbl) $<
 $(BIN)/firmware/a2mon-tcp-reference-s%.bin: $(TCP_SOURCES) Makefile
 	@mkdir -p $(@D)
-	$(CL65) $(TCP_FLAGS) -o $@ -m $(@:.bin=.map) -Ln $(@:.bin=.lbl) $<
+	$(CL65) $(TCP_FLAGS) $(TCP_LAYOUT) -o $@ -m $(@:.bin=.map) -Ln $(@:.bin=.lbl) $<
+SSC_NET_IMAGE := $(BIN)/firmware/a2mon-ssc-net-s$(SSC_SLOT).bin
+$(BIN)/firmware/a2mon-ssc-net-s%.bin: $(TCP_SOURCES) firmware/a2mon/hs.inc firmware/zcodec/zx02b.s Makefile
+	@mkdir -p $(@D)
+	$(CL65) $(TCP_FLAGS) -Wl -D,__MONBASE__=0x8100,-D,__MONSIZE__=0x3E00 --asm-define FAST_INET_SUM --asm-define HIGHSPEED -o $@ -m $(@:.bin=.map) -Ln $(@:.bin=.lbl) $<
+firmware: $(SSC_NET_IMAGE)
+.PHONY: ssc-net-layout
+ssc-net-layout: $(SSC_NET_IMAGE) ## Verify the combined physical RAM and zero-page ownership map
+	python3 scripts/check-ssc-native-layout.py $(SSC_NET_IMAGE)
+emulator-test: ssc-net-layout
 # A2MONR is relocated by whole pages at install: link at $9300 and $9400,
 # derive the table (cmd/a2reloc), then link the final image with it.
 A2MONR_CL = $(CL65) -t none --cpu 65SC02 --asm-define RESIDENT -C firmware/a2mon/res.cfg --asm-include-dir $(BIN)/firmware
@@ -288,6 +298,20 @@ $(BIN)/firmware/romcopy-stock-s%.bin: firmware/romdump/stock.s firmware/a2mon/di
 $(BIN)/firmware/romdump-0800.bin: firmware/romdump/romdump.s firmware/romdump/mon.cfg
 	@mkdir -p $(@D)
 	$(CL65) -t none --cpu 65SC02 -C firmware/romdump/mon.cfg -o $@ -m $(@:.bin=.map) $<
+# EXPERIMENTAL high-speed SSC monitor (docs/research/ssc-115200.md): the
+# baud-capable $9000 build plus hs.inc. Separate prerequisite lines keep
+# the shared firmware and emulator-test rules untouched.
+HS_IMAGE := $(BIN)/firmware/a2mon-top-hs-s$(SSC_SLOT).bin
+$(BIN)/firmware/a2mon-top-hs-s%.bin: firmware/a2mon/a2mon.s firmware/a2mon/a2top.inc firmware/a2mon/baud.inc firmware/a2mon/hs.inc firmware/a2mon/diskless.cfg
+	@mkdir -p $(@D)
+	$(CL65) -t none --cpu 6502 --asm-define DISKLESS --asm-define DASHBOARD --asm-define STREAMCRC --asm-define BAUD_SWITCH --asm-define HIGHSPEED --asm-define SLOT=$* -C firmware/a2mon/diskless.cfg -Wl -D,__MONBASE__=0x9000 -Wl -D,__MONSIZE__=0x2200 -o $@ -m $(@:.bin=.map) -Ln $(@:.bin=.lbl) $<
+firmware: $(HS_IMAGE)
+emulator-test: $(BIN)/firmware/a2mon-top-hs-s3.bin $(TOOLS)/a2hs
+.PHONY: hs-guard hs-profile
+hs-guard: $(BIN)/firmware/a2mon-nmos-s3.bin $(BIN)/firmware/a2mon-top-s3.bin $(BIN)/firmware/a2mon-top-baud-s3.bin ## Check the recovery, dashboard and 19200 images are byte-identical to their qualified builds
+	cd $(BIN)/firmware && sha256sum -c $(ROOT)/firmware/a2mon/qualified-s3.sha256
+hs-profile: $(BIN)/firmware/a2mon-top-hs-s3.bin $(TOOLS)/a2prof ## Cycle-profile the experimental high-speed engine in NMOS MAME
+	scripts/profile-hs.sh
 
 ##@ Graphics (ii-pix)
 .PHONY: iipix-demo

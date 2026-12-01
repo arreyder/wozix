@@ -465,10 +465,12 @@ ip_add_words:
         rts
 .endproc
 
+.ifndef HIGHSPEED
         .zeropage
 ip_sumlo: .res 1
 ip_sumhi: .res 1
 ip_limit: .res 1
+.endif
         .segment "DATA"
 ip_length: .res 1
 .ifdef NATIVE_TCP

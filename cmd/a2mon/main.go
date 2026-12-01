@@ -43,6 +43,7 @@ func main() {
 	port := fs.String("port", "", "serial device")
 	baud := fs.Int("baud", 9600, "initial baud rate")
 	fast := fs.Bool("19200", false, "negotiate 19200 with the optional monitor, return at 9600")
+	hsEngine := fs.Bool("hs-engine", false, "use the optional high-speed frame engine at 19200")
 	listen := fs.String("listen", "", "accept one TCP connection (MAME bitbanger)")
 	dial := fs.String("dial", "", "connect to TCP host:port")
 	wait := fs.Duration("wait", 2*time.Minute, "how long to wait for the connection / first HELLO")
@@ -92,6 +93,9 @@ func main() {
 	}
 	if *fast && (*port == "" || *baud != 9600 || *boot == "" || args[0] == "exit") {
 		fatal(errors.New("19200 negotiation needs a physical port and an installed monitor booted from 9600 Applesoft"))
+	}
+	if *hsEngine && !*fast {
+		fatal(errors.New("-hs-engine requires -19200"))
 	}
 	if args[0] == "baudtest" && !*fast {
 		fatal(errors.New("baudtest needs -19200"))
@@ -151,7 +155,7 @@ func main() {
 
 	wireBaud := *baud
 	if *fast {
-		if !h.BaudSwitch {
+		if !h.BaudSwitch || (*hsEngine && !h.HighSpeed) {
 			fatal(errors.New("monitor does not advertise baud negotiation"))
 		}
 		port := rw.(serialMode)
@@ -159,7 +163,7 @@ func main() {
 			_, err := c.Dashboard(a2mon.TopOn)
 			check(err)
 		}
-		confirmed, err := negotiate(c, port, baudFault)
+		confirmed, err := negotiate(c, port, baudFault, *hsEngine)
 		check(err)
 		if !confirmed {
 			return

@@ -26,7 +26,8 @@ func disklessSelftest(c *a2mon.Client, h *a2mon.Hello, exit func() error, wire i
 	run("NMOS HELLO", func() error {
 		loadOK := h.Load == 0x6000
 		if h.Dashboard {
-			loadOK = h.Load == 0x7000 || h.Load == 0x9000 || (h.NativeTCP && h.Load == 0x8400)
+			loadOK = h.Load == 0x7000 || h.Load == 0x9000 || (h.NativeTCP && h.Load == 0x8400) ||
+				(h.NativeTCP && h.HighSpeed && h.Load == 0x8100)
 		}
 		if h.Proto != 1 || h.Machine() != "Apple IIe (unenhanced)" || !loadOK || h.End <= h.Load || h.Resident {
 			return fmt.Errorf("unexpected diskless HELLO: %+v", h)

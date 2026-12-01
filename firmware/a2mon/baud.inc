@@ -24,7 +24,11 @@ rate_start:
         jsr ready
         ldy #48                ; ~60 ms
         jsr rate_guard
+.ifdef HIGHSPEED
+        lda rate_target        ; $1F or $10 (hs.inc, prepare v2)
+.else
         lda #RATE_19200
+.endif
         sta ACIA_CTRL
         lda ACIA_DATA
         lda #0
@@ -36,7 +40,12 @@ rate_start:
         sta ratehi
         lda #1
         sta rate_state
+.ifdef HIGHSPEED
+        jsr hs_switched
+        jmp rate_show
+.else
         jmp top_baud
+.endif
 
 ; Fixed work while switching. No unsolicited output is sent at either baud.
 rate_guard:
@@ -78,6 +87,13 @@ cmd_rate:
         lda rxbuf+3
         beq @query
         ldx rxbuf+2
+.ifdef HIGHSPEED
+        cpx #7                  ; prepare v2: control and flags follow
+        bne :+
+        cmp #1
+        beq @prepare
+:
+.endif
         cpx #5
         bne @bad
         cmp #1
@@ -95,7 +111,11 @@ cmd_rate:
         bpl @match
         lda #2
         sta rate_state
+.ifdef HIGHSPEED
+        jsr rate_show
+.else
         jsr top_baud
+.endif
         jmp rate_report
 @prepare:
         lda rate_state
@@ -106,6 +126,10 @@ cmd_rate:
         lda ACIA_CTRL
         cmp #RATE
         bne rate_refuse
+.ifdef HIGHSPEED
+        jsr hs_prepare
+        bcs rate_refuse
+.endif
         ldx #3
 @save:  lda rxbuf+4,x
         sta rate_nonce,x

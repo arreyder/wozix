@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"syscall"
 	"time"
 
 	"go.bug.st/serial"
@@ -12,9 +13,22 @@ import (
 	"apple2-lab/internal/serialtrace"
 )
 
-type serialMode interface{ SetMode(*serial.Mode) error }
+type serialMode interface {
+	SetMode(*serial.Mode) error
+	Drain() error
+}
 
 func changeBaud(port serialMode, rate int) error {
+	for {
+		err := port.Drain()
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("drain before setting %d baud: %w", rate, err)
+		}
+		break
+	}
 	return port.SetMode(&serial.Mode{BaudRate: rate, DataBits: 8, Parity: serial.NoParity, StopBits: serial.OneStopBit})
 }
 
@@ -36,7 +50,7 @@ func passiveRecovery(c *a2mon.Client, port serialMode) error {
 	return err
 }
 
-func negotiate(c *a2mon.Client, port serialMode, fault string) (bool, error) {
+func negotiate(c *a2mon.Client, port serialMode, fault string, engine bool) (bool, error) {
 	var nonce [4]byte
 	before, err := c.Baud(a2mon.BaudQuery, nonce)
 	if err != nil {
@@ -50,7 +64,12 @@ func negotiate(c *a2mon.Client, port serialMode, fault string) (bool, error) {
 	}
 	transcript.Emit(serialtrace.Event{Kind: "operation", Operation: "19200 baud", Text: "Prepare at 9600, synchronize and confirm"})
 	start := time.Now()
-	prepared, err := c.Baud(a2mon.BaudPrepare, nonce)
+	var prepared a2mon.BaudState
+	if engine {
+		prepared, err = c.BaudPrepareV2(nonce, a2mon.Ctrl19200, a2mon.HSEngine)
+	} else {
+		prepared, err = c.Baud(a2mon.BaudPrepare, nonce)
+	}
 	if err != nil {
 		return false, errors.Join(err, passiveRecovery(c, port))
 	}

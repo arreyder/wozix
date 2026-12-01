@@ -39,23 +39,44 @@ printf 'After TUN ready, run sudo nsenter -t %s -n -- ping -c 4 10.77.0.2\n' "$$
 action=ipv4-tun
 active=0
 if [[ $mode == *-tcp ]]; then
-  action=tcp-tun
+  case ${A2_IP_VARIANT:-tcp} in
+    tcp) action=tcp-tun ;;
+    ssc-net) action=ssc-net-tun ;;
+    *) echo "invalid TCP firmware variant" >&2; exit 2 ;;
+  esac
   printf 'After TUN ready, run sudo nsenter -t %s -n -- curl --noproxy "*" http://10.77.0.2/\n' "$$"
 fi
+startup_timeout=90
+listener=
+runner=
+cleanup() {
+  if [[ -n $listener ]]; then
+    kill "$listener" 2>/dev/null || true
+    wait "$listener" || true
+  fi
+  if [[ -n $runner ]]; then
+    wait "$runner" || true
+  fi
+}
+trap cleanup EXIT
 if [[ $mode == verify-tcp ]]; then
   active=8021
-  python3 - <<'PY' > "$report/active.txt" 2>&1 &
+  # The listener starts before the bridge backs up and uploads the firmware.
+  python3 - "$((startup_timeout + 15))" <<'PY' > "$report/active.txt" 2>&1 &
 import socket
+import sys
 with socket.socket() as listener:
     listener.bind(("10.77.0.1", 8021))
     listener.listen(1)
-    listener.settimeout(50)
+    listener.settimeout(int(sys.argv[1]))
     with listener.accept()[0] as peer:
         print("Accepted native active open from", peer.getpeername(), flush=True)
 PY
   listener=$!
 fi
-bridge=("${run_user[@]}" env "A2_IP_REPORT=$report" A2_IP_IFACE=a2iie "A2_IP_DURATION=${A2_IP_DURATION:-2m}" "A2_ACTIVE_PORT=$active" "A2_IP_MTU=$mtu" "A2_IP_TOP=${A2_IP_TOP:-true}"
+bridge=("${run_user[@]}" env "A2_IP_REPORT=$report" A2_IP_IFACE=a2iie "A2_IP_DURATION=${A2_IP_DURATION:-2m}"
+  "A2_ACTIVE_PORT=$active" "A2_IP_MTU=$mtu" "A2_IP_TOP=${A2_IP_TOP:-true}" "A2_IP_ENGINE=${A2_IP_ENGINE:-false}"
+  "A2_SERIAL_LOCK=${A2_SERIAL_LOCK:-$ROOT/build/run/physical-ttyUSB0.lock}" "A2_TRACE=${A2_TRACE:-$ROOT/build/run/apple2-spectator.jsonl}"
   scripts/physical-observability.sh "$action" "$port")
 if [[ $mode == serve* ]]; then
   exec "${bridge[@]}"
@@ -64,7 +85,7 @@ fi
 "${bridge[@]}" > "$report/bridge.txt" 2>&1 &
 runner=$!
 # The bridge has a deadline and restores the backed-up RAM on errors.
-deadline=$((SECONDS + 90))
+deadline=$((SECONDS + startup_timeout))
 until grep -q '^TUN ready:' "$report/bridge.txt"; do
   if ! kill -0 "$runner" 2>/dev/null || (( SECONDS >= deadline )); then
     cat "$report/bridge.txt" >&2
@@ -76,6 +97,7 @@ ip -4 route show > "$report/routes.txt"
 
 if [[ $mode == verify-tcp ]]; then
   wait "$listener"
+  listener=
   sleep 3
   ping -4 -n -q -c 4 -i .9 -W 2 -M do -s "$((mtu - 28))" 10.77.0.2 | tee "$report/ping-max.txt"
   for n in 1 2 3 4; do
@@ -92,6 +114,7 @@ if [[ $mode == verify-tcp ]]; then
   grep -q 'Apple IIe NMOS 6502' "$report/concurrent-1.txt"
   grep -q 'Apple IIe NMOS 6502' "$report/concurrent-2.txt"
   wait "$runner"
+  runner=
   tcpdump -nn -r "$report/tun-ipv4.pcap" > "$report/capture.txt"
   exit 0
 fi
@@ -119,4 +142,5 @@ ip -s link show a2iie > "$report/link.txt"
 sleep 2
 ping -4 -n -q -c 4 -i .35 -W 2 10.77.0.2 | tee "$report/recovered.txt"
 wait "$runner"
+runner=
 tcpdump -nn -r "$report/tun-ipv4.pcap" > "$report/capture.txt"
