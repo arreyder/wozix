@@ -1,0 +1,187 @@
+From 9261b52ca62158994b0b6590d2a6b1e0f1b8d569 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Tue, 1 Dec 2026 12:28:46 -0600
+Subject: [PATCH] kernel: four resident MLI I/O buffers, 1 KiB of flat headroom
+ (apple2-lab local)
+
+MLI_IOBUF_CNT 5 -> 4, PMLI_IBF_BASE $A400 -> $A800 (buffers still end
+at $B800). The play-test harness cell block (PT_HOLD family, 15 cells)
+moves $A3Ex -> $A7Ex with scripts/check_play.py's constants, which 0008
+had left at $9FEx. Files beyond four open use the existing LRU buffer
+lending. Flat kernel headroom below PT_HOLD: 42 -> 1,067 bytes.
+---
+ docs/KLEDGER-TABLE.md | 14 +++++++-------
+ inc/mm.mlibuf.equ     |  2 +-
+ inc/proc.const.equ    |  2 +-
+ scripts/check_play.py |  8 ++++----
+ src/test/playtestb.s  | 30 +++++++++++++++---------------
+ 5 files changed, 28 insertions(+), 28 deletions(-)
+
+diff --git a/docs/KLEDGER-TABLE.md b/docs/KLEDGER-TABLE.md
+index 92b26b4..95a7c6e 100644
+--- a/docs/KLEDGER-TABLE.md
++++ b/docs/KLEDGER-TABLE.md
+@@ -9,12 +9,12 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 32767 listing rows.  Ev
+ 
+ | section | bytes | on disk |
+ |---|---:|---|
+-| flat | 33726 | MAUXPLAY.SYSTEM |
++| flat | 33725 | MAUXPLAY.SYSTEM |
+ | kseg | 3049 | MAUXPLAY_KSEG (3072 B, 256-padded) |
+ | lseg | 2045 | MAUXPLAY_LSEG (2048 B, 256-padded) |
+-| total | 38820 | |
++| total | 38819 | |
+ 
+-## Section flat: 33726 B
++## Section flat: 33725 B
+ 
+ ### by kind
+ 
+@@ -22,7 +22,7 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 32767 listing rows.  Ev
+ |---|---:|---:|
+ | code | 30577 | 90.7% |
+ | data | 1002 | 3.0% |
+-| storage | 1954 | 5.8% |
++| storage | 1953 | 5.8% |
+ | pad | 193 | 0.6% |
+ 
+ ### by family (docs/ARCH-REVIEW-MEMORY.md sec 1.3)
+@@ -31,7 +31,7 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 32767 listing rows.  Ev
+ |---|---|---:|---:|
+ | console | tty*.s, ultraterm*.s | 10401 | 30.8% |
+ | files | procfile*, procfd*, procmli*, vroot, procdev | 9230 | 27.4% |
+-| process | process*, procspawn*, spawn*, sched*, lazyfree, procfork | 7150 | 21.2% |
++| process | process*, procspawn*, spawn*, sched*, lazyfree, procfork | 7149 | 21.2% |
+ | entry | entry*, bankcopy, timer, ser, procsig*, procbye | 2737 | 8.1% |
+ | harness | src/test/* | 1701 | 5.0% |
+ | small | ffpage, kdisp, mouse | 401 | 1.2% |
+@@ -55,7 +55,7 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 32767 listing rows.  Ev
+ | src/kernel/process2.s | 1128 | 1121 | 0 | 7 | 0 |
+ | src/kernel/procfd.s | 1117 | 1117 | 0 | 0 | 0 |
+ | src/kernel/tty6.s | 1025 | 1009 | 8 | 8 | 0 |
+-| src/kernel/process.s | 1016 | 541 | 83 | 392 | 0 |
++| src/kernel/process.s | 1015 | 541 | 83 | 391 | 0 |
+ | src/kernel/tty3.s | 934 | 929 | 0 | 5 | 0 |
+ | src/kernel/sched.s | 893 | 762 | 0 | 131 | 0 |
+ | src/kernel/prockstat.s | 892 | 601 | 0 | 291 | 0 |
+@@ -258,7 +258,7 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 32767 listing rows.  Ev
+ | 16 | src/kernel/process.s | OFT_REFNUM | storage |
+ | 16 | src/kernel/process.s | OFT_IOBUF | storage |
+ | 16 | src/kernel/process.s | OFT_LRU | storage |
+-| 5 | src/kernel/process.s | MLI_BUF_USED | storage |
++| 4 | src/kernel/process.s | MLI_BUF_USED | storage |
+ | 1 | src/kernel/process.s | K_FTICK | storage |
+ | 1 | src/kernel/process.s | K_IBF_INUSE | storage |
+ | 1 | src/kernel/process.s | K_IBF_HIWAT | storage |
+diff --git a/inc/mm.mlibuf.equ b/inc/mm.mlibuf.equ
+index b4e592b..7f527aa 100644
+--- a/inc/mm.mlibuf.equ
++++ b/inc/mm.mlibuf.equ
+@@ -74,5 +74,5 @@ MLI_IBF_SIZE  equ   1024        ;FACT -- TRM 4.5.1, page-
+ * LOWERED 8 -> 6, 2026-10-21 (B1): lending covers the two
+ * given back, and the 2 KB is flat-image ceiling. Measured
+ * park rates in docs/B1-NOTES.md.
+-MLI_IOBUF_CNT equ   5           ;0008: was 6 (lending covers >5)
++MLI_IOBUF_CNT equ   4           ;apple2-lab: was 5 (lending)
+ MLI_IBF_TOTAL equ   MLI_IBF_SIZE*MLI_IOBUF_CNT   ;6144B
+diff --git a/inc/proc.const.equ b/inc/proc.const.equ
+index 44a2798..2dd5378 100644
+--- a/inc/proc.const.equ
++++ b/inc/proc.const.equ
+@@ -52,7 +52,7 @@ PMLI_XFR_SIZE  equ $200
+ *-- above both. docs/IOBUF-LENDING.md has the design.
+ *-- B1, 2026-10-21: SIX buffers $A000-$B7FF, which hands the
+ *-- flat image $9800-$9FFF; docs/B1-NOTES.md.
+-PMLI_IBF_BASE equ $A400
++PMLI_IBF_BASE equ $A800
+ PMLI_XFER_BUF   equ $B800
+ * -- PBY_P1BUF: procbye.s's page-1 stage buffer, aliased onto
+ * -- PMLI_XFER_BUF's first 128 bytes -- docs/KSEG.md "Cells and
+diff --git a/scripts/check_play.py b/scripts/check_play.py
+index cdbed0b..ef289c8 100644
+--- a/scripts/check_play.py
++++ b/scripts/check_play.py
+@@ -109,10 +109,10 @@ VT_ROW23 = 0x0750
+ # addresses specifically. Replacing the new code with `ds N` of the
+ # same size reproduced it identically, which is that learning's own
+ # one-run diagnostic and is what proved the code innocent here.
+-PT_HOLD_ADDR = 0x9FE8
+-PT_READY_ADDR = 0x9FE9
+-PT_GO_ADDR = 0x9FEA
+-PT_HOLD2_ADDR = 0x9FEB
++PT_HOLD_ADDR = 0xA7E8
++PT_READY_ADDR = 0xA7E9
++PT_GO_ADDR = 0xA7EA
++PT_HOLD2_ADDR = 0xA7EB
+ PT_HOLD_MAG1 = 0xC5
+ PT_HOLD_MAG2 = 0xAA
+ 
+diff --git a/src/test/playtestb.s b/src/test/playtestb.s
+index c531e3b..2fe1578 100644
+--- a/src/test/playtestb.s
++++ b/src/test/playtestb.s
+@@ -68,8 +68,8 @@ INIT_POLLH      equ 200        ;poll ceiling: x 256 syscalls
+ * first, by name. The two limits are now the same limit.
+ * MOVED $97E8-$97FF -> $9FE8-$9FFF, 2026-10-21 (B1): the pool
+ * went to $A000, so the block is again the last bytes below it.
+-PT_HOLD         equ $A3E8      ;gate pokes the TWO-BYTE magic
+-PT_HOLD2        equ $A3EB      ;$C5/$AA (HOLD and HOLD2) before
++PT_HOLD         equ $A7E8      ;gate pokes the TWO-BYTE magic
++PT_HOLD2        equ $A7EB      ;$C5/$AA (HOLD and HOLD2) before
+                                ;the first step to pause after
+                                ;TTY_VT_SUITE; anything else
+                                ;(default -- real play, MAME,
+@@ -82,9 +82,9 @@ PT_HOLD2        equ $A3EB      ;$C5/$AA (HOLD and HOLD2) before
+                                ;bit pattern)
+ PT_HOLD_MAG1    equ $C5
+ PT_HOLD_MAG2    equ $AA
+-PT_READY        equ $A3E9      ;boot writes $55 here once paused
++PT_READY        equ $A7E9      ;boot writes $55 here once paused
+                                ;and waiting for GO
+-PT_GO           equ $A3EA      ;gate pokes $5A here, after
++PT_GO           equ $A7EA      ;gate pokes $5A here, after
+                                ;running its battery asserts, to
+                                ;release the boot into the clear
+                                ;+ sh spawn
+@@ -100,27 +100,27 @@ PT_GO           equ $A3EA      ;gate pokes $5A here, after
+ * -- the per-console state roundtrip -- right after
+ * -- TTY_VT_SUITE, parking its verdict at R_VC_DONE for the
+ * -- gate to peek.
+-PT_N80          equ $A3EC
+-PT_N80B         equ $A3ED
++PT_N80          equ $A7EC
++PT_N80B         equ $A7ED
+ PT_N80_MAG1     equ $E8
+ PT_N80_MAG2     equ $1C
+-PT_VC           equ $A3EE
+-PT_VC2          equ $A3EF
++PT_VC           equ $A7EE
++PT_VC2          equ $A7EF
+ PT_VC_MAG1      equ $7A
+ PT_VC_MAG2      equ $B3
+-R_VC_DONE       equ $A3F8      ;$66 = suite passed, $99 = failed
++R_VC_DONE       equ $A7F8      ;$66 = suite passed, $99 = failed
+ * -- F40: check_play.py / check_vc.py poke $F4/$0A before the
+ * -- first step; ENTRY then FORCES 40 columns (TTY_BKND_REQ=1).
+ * -- Auto boots the best surface present since 2026-09-03 (the
+ * -- card, else built-in 80), and those gates assert 40 cols.
+-PT_F40          equ $A3F0
+-PT_F40B         equ $A3F1
++PT_F40          equ $A7F0
++PT_F40B         equ $A7F1
+ PT_F40_MAG1     equ $F4
+ PT_F40_MAG2     equ $0A
+-R_VC_ERR        equ $A3F9      ;failing step number on $99
+-R_VC_STEP       equ $A3FA      ;progress marker
+-R_VC_CK         equ $A3FC      ;live checksum lo/hi
+-R_VC_CKA        equ $A3FE      ;expected checksum lo/hi
++R_VC_ERR        equ $A7F9      ;failing step number on $99
++R_VC_STEP       equ $A7FA      ;progress marker
++R_VC_CK         equ $A7FC      ;live checksum lo/hi
++R_VC_CKA        equ $A7FE      ;expected checksum lo/hi
+ 
+ SH_PATH         equ $1000
+ SH_ARG0         equ SH_PATH+5  ;the "sh",0 tail of the path
+-- 
+2.53.0
+

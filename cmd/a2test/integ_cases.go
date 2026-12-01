@@ -90,6 +90,22 @@ func init() {
 				}
 				return append(bad, checkNetFiles(r, map[string][]byte{"TMP/BIG": netgwBig})...)
 			}},
+		// Concurrent open files beyond the resident MLI I/O buffers:
+		// one process with 5 files, then three at once with 4 each (15 open incl. redirections, of
+		// OFT_COUNT 16), every byte verified (docs/integration/kernel-memory.md).
+		emuCase{Name: "integ-files", Frames: 24000, Disk: "build/disks/maux-system.po",
+			Env: []string{"A2_CAPS=off", "A2_KEY_DELAY=1200", "A2_POST_FRAMES=600"},
+			Keys: "filestress 5 4\r{w:3000}filestress 4 2 >/tmp/s1 &\r{w:120}filestress 4 2 >/tmp/s2 &\r{w:120}" +
+				"filestress 4 2 >/tmp/s3 &\r{w:600}wait\r{w:200}cat /tmp/s1 /tmp/s2 /tmp/s3\r",
+			Post: func(r *emu.Result) []string {
+				if n := strings.Count(r.ScreenText(), "FILESTRESS OK"); n != 4 {
+					return []string{fmt.Sprintf("FILESTRESS OK %d times, want 4", n)}
+				}
+				if strings.Contains(r.ScreenText(), "FILESTRESS FAIL") {
+					return []string{"FILESTRESS FAIL on screen"}
+				}
+				return nil
+			}},
 		// Interprocess and cross-bank costs that decide where native
 		// networking can live (docs/integration/netd-evaluation.md).
 		// Second half repeats the pipe tests with a CPU-bound process.
