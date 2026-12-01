@@ -32,7 +32,16 @@ stage() { # name required(1|0) command...
 # FAIL and any requested case absent from the output as a failure.
 emu() { # comma-separated cases, or "all"
   local out rc
-  if [[ $1 == all ]]; then out=$(build/tools/a2test emu -j 4 2>&1); rc=$?
+  if [[ $1 == all ]]; then
+    local reg=build/reports/integration-gate/registered-cases.txt
+    build/tools/a2test cases >"$reg"
+    local only; only=$(awk -F'\t' '$2=="required"{print $1}' tests/integration/emu-cases.tsv | paste -sd,)
+    out=$(build/tools/a2test emu -j 4 -only "$only" 2>&1); rc=$?
+    echo "$out" >build/reports/integration-gate/emu-all-run.txt
+    echo "$out"
+    python3 -I scripts/check-emu-manifest.py build/reports/integration-gate/emu-all-run.txt "$reg" || return 1
+    ((rc == 0)) || return 1
+    return 0
   else out=$(build/tools/a2test emu -j 4 -only "$1" 2>&1); rc=$?; fi
   echo "$out"
   ((rc == 0)) || return 1
@@ -48,7 +57,7 @@ emu_core=maux,maux-procs-patched,maux-sdk,maux-sdk-proc,maux-sdk-posix,maux-sdk-
 stage third-party    1 make third-party
 stage maux-image     1 os/maux/build.sh patched
 stage syscalls       1 python3 -I scripts/check-syscall-registry.py
-stage build          1 make tools host firmware maux-unix ports maux-system iipix-demo build/bin/firmware/a2mon-ssc-streams-s3.bin
+stage build          1 make tools host firmware maux-unix ports maux-system iipix-demo build/bin/firmware/a2mon-ssc-streams-s3.bin build/disks/maux-netd.po
 stage go-test        1 go test -count=1 ./...
 stage go-vet         1 go vet ./...
 stage sim-test       1 make test

@@ -101,6 +101,13 @@ func main() {
 		code = runCompat(p("build", "disks", "maux-ports.po"), p("docs", "compat-matrix.md"))
 	case "sim":
 		code = runSim(*report)
+	case "cases":
+		// The registered emulator case names, one per line (integration
+		// gate manifest check, docs/integration/gate.md).
+		for _, c := range emuCases {
+			fmt.Println(c.Name)
+		}
+		return
 	case "emu":
 		code = runEmu(*report, *jobs, *only)
 	case "netbench":
@@ -788,6 +795,13 @@ func runEmu(reportPath string, jobs int, only string) int {
 		for _, c := range emuCases {
 			if slices.Contains(strings.Split(only, ","), c.Name) {
 				cases = append(cases, c)
+			}
+		}
+		// An unknown name must not silently select nothing and pass.
+		for _, n := range strings.Split(only, ",") {
+			if !slices.ContainsFunc(emuCases, func(c emuCase) bool { return c.Name == n }) {
+				fmt.Fprintf(os.Stderr, "a2test emu: unknown case %q\n", n)
+				return 2
 			}
 		}
 	}
