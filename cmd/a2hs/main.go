@@ -755,6 +755,27 @@ func selftest(c *a2mon.Client, run func(string, func() error) bool, count int) {
 			return nil
 		})
 	})
+	// Single-frame writes of 32 and 33 bytes carry the header check bytes
+	// $7D and $7E, which go escaped on the wire.
+	run("stream WRITE with escaped header checks", func() error {
+		return withScratch(c, scratchSaveDir, func() error {
+			for _, n := range []int{32, 33} {
+				data := make([]byte, n)
+				rand.Read(data)
+				if _, err := c.WriteStream(scratchBase, data, wireRate, 0); err != nil {
+					return fmt.Errorf("%d bytes: %w", n, err)
+				}
+				got, err := c.ReadStream(scratchBase, n, false)
+				if err != nil {
+					return err
+				}
+				if !bytes.Equal(got, data) {
+					return fmt.Errorf("%d bytes: read-back differs", n)
+				}
+			}
+			return nil
+		})
+	})
 	run("stream WRITE faults and ranges", func() error {
 		return withScratch(c, scratchSaveDir, func() error { return writeFaults(c) })
 	})

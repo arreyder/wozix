@@ -57,6 +57,7 @@ HS_TXWD    = 600                ; transmit stall bound per frame: 600 * ~4,352 c
 hs_init:
         lda #0
         sta hs_active
+        sta hs_wactive          ; no data frame is stored without a WBEGIN
         sta hs_flags
         sta hs_nframes
         sta hs_nframes+1
@@ -95,6 +96,7 @@ hs_prepare:
 hs_switched:
         lda #0
         sta hs_active
+        sta hs_wactive          ; a rate change ends any streamed WRITE
         lda rate_target
         cmp #HS_CTRL_115200
         bne :+
@@ -342,14 +344,16 @@ hs_recv:
         lda ACIA_DATA           ; 4   [14]
         cmp #$7E                ; 2   a raw $7E still restarts
         beq @hrst               ; 2
+        cmp #$7D                ; 2   the pad is escaped when it equals
+        beq @hpesc              ; 2   $7D/$7E (one frame in 128)
 ; Header check: the pad byte must equal LEN + offlo + offhi + $5A. The
 ; CRC is only known after the data is stored, so a header damaged on the
 ; line (a bit error, or a lost byte that shifts the header) would scatter
 ; its data inside the validated range before being rejected. Physical
 ; trials hit exactly that once; this drops such frames before any store
 ; (a random header passes with probability 1/256; VERIFY catches the rest).
-        cmp hs_hsum             ; 4   running sum from @len and @hpoll
-        bne @hchk               ; 2   [24]
+@hcmp:  cmp hs_hsum             ; 4   running sum from @len and @hpoll
+        bne @hchk               ; 2   [28]
         lda rxbuf+4             ; 4
         cmp hs_lim              ; 4
         bcs @hslow              ; 2   [34]
@@ -394,6 +398,27 @@ hs_recv:
         beq @hok
 @hbad:  inc hs_wbound           ; nothing was written: count and hunt
         jmp @hunt
+; Escaped pad: the escape bought a whole character, so the bounds work
+; that follows keeps its slack.
+@hpesc: inc hs_esc
+@hpe1:  lda ACIA_STAT
+        and #$0F
+        cmp #$08
+        bne @hpenot
+        lda ACIA_DATA
+        cmp #$7E                ; even after $7D, a raw $7E restarts
+        bne :+
+        jmp @start
+:       eor #$20
+        jmp @hcmp
+@hpenot: bcc :+
+        jsr hs_uarterr
+        jmp @hunt
+:
+        dec hs_tick
+        bne @hpe1
+        jsr hs_watch
+        jmp @hpe1
 
 ; Direct loop: like @poll, but data goes to (ptr),y. 14 + 8 + 6 + 22 + 9
 ; = 59 cycles per byte.
