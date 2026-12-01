@@ -368,6 +368,21 @@ var emuCases = []emuCase{
 			}
 			return bad
 		}},
+	// Interactive msh (apps/maux/msh.c): launches msh interactively, tests
+	// prompt, arithmetic, pipeline, and clean exit back to stock sh.
+	{Name: "maux-msh", Frames: 3600, Disk: "build/disks/maux-unix.po",
+		Env:  []string{"A2_CAPS=off", "A2_KEY_DELAY=1200", "A2_POST_FRAMES=1800"},
+		Keys: "msh\r{w:400}echo MSH-OK $((6*7))\r{w:400}printf 'b\\na\\n' | sort\r{w:400}exit\r{w:300}echo BACK-OK\r",
+		Post: func(r *emu.Result) []string {
+			txt := r.ScreenText()
+			var bad []string
+			for _, want := range []string{"msh$", "MSH-OK 42", "BACK-OK"} {
+				if !strings.Contains(txt, want) {
+					bad = append(bad, "screen lacks "+want)
+				}
+			}
+			return bad
+		}},
 	// Ports (ports/): sbase sha256sum on a 4 KiB fixture, checked against
 	// the host's own hash of the same file. Also the profile base for
 	// `make profile PROG=maux-sha256sum`.

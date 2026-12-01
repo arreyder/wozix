@@ -150,9 +150,10 @@ $(MAUX_SDK)/maux.lib: $(MAUX_SDK_SRC)
 	cd $(MAUX_SDK)/obj && $(TC)/cc65/bin/ar65 r $@.tmp crt0.o mainargs.o maux.o $(addsuffix .o,$(MAUX_SDK_C))
 	mv $@.tmp $@
 MAUX_LLVM_CFLAGS := -mcpu=mos65c02 -Os $(MAUX_LLVM_INC)
-$(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o &: $(MAUX_SDK_SRC) sdk/maux/llvm-mos/crt0.S sdk/maux/llvm-mos/rw.c
+$(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o $(MAUX_SDK)/crt0-lc.o &: $(MAUX_SDK_SRC) sdk/maux/llvm-mos/crt0.S sdk/maux/llvm-mos/crt0-lc.S sdk/maux/llvm-mos/rw.c
 	@mkdir -p $(MAUX_SDK)/llvm
 	$(LLVM)/mos-common-clang $(MAUX_LLVM_CFLAGS) -c -o $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/crt0.S
+	$(LLVM)/mos-common-clang $(MAUX_LLVM_CFLAGS) -c -o $(MAUX_SDK)/crt0-lc.o sdk/maux/llvm-mos/crt0-lc.S
 	rm -f $(MAUX_SDK)/libmaux.a.tmp
 	for c in $(MAUX_SDK_C); do \
 	  $(LLVM)/mos-common-clang $(MAUX_LLVM_CFLAGS) -ffunction-sections -fdata-sections -c -o $(MAUX_SDK)/llvm/$$c.o sdk/maux/common/$$c.c || exit 1; done
@@ -160,10 +161,13 @@ $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o &: $(MAUX_SDK_SRC) sdk/maux/llvm-mos/cr
 	$(LLVM)/llvm-ar rcs $(MAUX_SDK)/libmaux.a.tmp $(MAUX_SDK)/llvm/rw.o $(addprefix $(MAUX_SDK)/llvm/,$(addsuffix .o,$(MAUX_SDK_C)))
 	mv $(MAUX_SDK)/libmaux.a.tmp $(MAUX_SDK)/libmaux.a
 
-.PHONY: maux-sdk maux-apps shabench difftest compat packages
-maux-sdk: $(MAUX_SDK)/maux.lib $(MAUX_SDK)/libmaux.a ## maux SDK runtime libraries (cc65 + LLVM-MOS)
+.PHONY: maux-sdk maux-apps maux-unix shabench difftest compat packages
+maux-sdk: $(MAUX_SDK)/maux.lib $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0-lc.o ## maux SDK runtime libraries (cc65 + LLVM-MOS)
 MAUX_LLVM := sdk/maux/bin/mos-maux-clang
 MAUX_CL65 := sdk/maux/bin/maux-cl65
+$(BIN)/maux-llvm/msh.bin: apps/maux/msh.c $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0-lc.o sdk/maux/llvm-mos/link-lc.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	MAUX_NOSTDIO=1 MAUX_LC=1 $(MAUX_LLVM) -Oz -DMSH_USE_LC -Wl,-Map=$(@:.bin=.map) -o $@ $<
 $(BIN)/maux-llvm/%.bin: apps/maux/%.c $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Os -Wl,-Map=$(@:.bin=.map) -o $@ $<
@@ -234,6 +238,19 @@ $(DISKS)/maux-ports.po: $(DISKS)/maux-sdk.po $(PORT_BINS) benchmarks/fixtures/ra
 	for a in $(PORTS_SBASE); do \
 	  $(TC)/bin/acx import -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n $$a $(BIN)/ports/$$a.bin >/dev/null || exit 1; done
 	$(TC)/bin/acx import -d $@.tmp --raw -t BIN --dir=TMP -n RAND4K benchmarks/fixtures/rand4k.bin >/dev/null
+	$(TOOLS)/a2disk normalize $@.tmp
+	mv $@.tmp $@
+
+# Unified Unix usability image: patched maux kernel + sbase ports + msh + native Unix utilities
+MAUX_UNIX_APPS := msh bsort rgrep
+MAUX_UNIX_BINS := $(foreach a,$(MAUX_UNIX_APPS),$(BIN)/maux-llvm/$(a).bin)
+maux-unix: $(DISKS)/maux-unix.po ## Unified maux Unix image (patched kernel + msh + ports + native utilities)
+$(DISKS)/maux-unix.po: $(DISKS)/maux-patched.po $(PORT_BINS) $(MAUX_UNIX_BINS) $(TOOLS)/a2disk
+	cp $< $@.tmp
+	for a in $(PORTS_SBASE); do \
+	  $(TC)/bin/acx import -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n $$a $(BIN)/ports/$$a.bin >/dev/null || exit 1; done
+	for a in $(MAUX_UNIX_APPS); do \
+	  $(TC)/bin/acx import -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n $$a $(BIN)/maux-llvm/$$a.bin >/dev/null || exit 1; done
 	$(TOOLS)/a2disk normalize $@.tmp
 	mv $@.tmp $@
 
@@ -394,8 +411,8 @@ compat: ports $(TOOLS)/a2test ## Regenerate docs/compat-matrix.md from the maux 
 difftest: ports $(TOOLS)/a2test ## Native maux commands vs Linux, every tests/diff/*.json suite (docs/difftest.md)
 	@rc=0; for s in tests/diff/*.json; do $(TOOLS)/a2test difftest -spec $$s || rc=1; done; exit $$rc
 .PHONY: unix-accept
-unix-accept: ports $(TOOLS)/a2test ## End-to-end native Unix acceptance suite in MAME (tests/unix/acceptance.json)
-	$(TOOLS)/a2test unix-accept -spec tests/unix/acceptance.json
+unix-accept: maux-unix $(TOOLS)/a2test ## End-to-end native Unix acceptance suite in MAME (tests/unix/acceptance.json)
+	$(TOOLS)/a2test unix-accept -spec tests/unix/acceptance.json -shell msh -image build/disks/maux-unix.po
 shabench: ## SHA-256 compression: cycles/block for each variant x compiler (apps/bench/sha)
 	scripts/shabench.sh
 benchmark-check: benchmark ## CI gate: compare with benchmarks/baseline.json under benchmarks/thresholds.json (+ shabench)
