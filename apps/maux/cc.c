@@ -574,7 +574,7 @@ static void scan_includes(const char *path)
 #endif
     while ((n = (int)read(fd, io_buf, sizeof io_buf)) > 0) {
         for (i = 0; i < n; ++i) {
-            char c = (char)io_buf[i];
+            char c = (char)(io_buf[i] & 0x7F);
             if (c == '\r' || c == '\n') {
                 lbuf[llen] = 0;
                 /* Check for "#include \"...\"" */
@@ -641,10 +641,12 @@ static int send_file(const char *path)
     maux_set_binary(fd, 1);
 #endif
     while ((n = (int)read(fd, io_buf, sizeof io_buf)) > 0) {
-        /* Normalize CR-only ProDOS text lines to LF on upload. */
+        /* Normalize Apple II high-bit ASCII and CR-only ProDOS text lines. */
         int i;
-        for (i = 0; i < n; ++i)
-            if (io_buf[i] == '\r') io_buf[i] = '\n';
+        for (i = 0; i < n; ++i) {
+            u8 b = (u8)(io_buf[i] & 0x7F);
+            io_buf[i] = (b == '\r') ? '\n' : b;
+        }
         if (tr_write(io_buf, (u16)n) < 0) { close(fd); return -1; }
     }
     close(fd);
