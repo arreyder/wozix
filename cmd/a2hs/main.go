@@ -230,6 +230,9 @@ func main() {
 	c.Log = func(f string, a ...any) {
 		if strings.HasPrefix(f, "a2mon: retry") {
 			retries++
+			if retries <= 3 {
+				fmt.Fprintf(os.Stderr, f+"\n", a...)
+			}
 		}
 		if *verbose {
 			fmt.Fprintf(os.Stderr, f+"\n", a...)
@@ -339,6 +342,7 @@ func main() {
 			if err != nil {
 				return err
 			}
+			fmt.Printf("engine: %d frames, %d rejected, %d benign flag overruns\n", info.Frames, info.Errors, info.FlagOverruns)
 			// Exactly one rejected frame: the deliberately damaged one.
 			wantErrors := uint16(0)
 			if info.Engine {
@@ -367,6 +371,30 @@ func main() {
 			return nil
 		})
 		run("EXIT acknowledged at the fast rate", exit)
+	case "wabort":
+		// A streamed WRITE abandoned mid-burst (host gone): the monitor
+		// must return to 9600 BASIC; the frames sent are the possibly
+		// modified range, which the session's restore stage rewrites.
+		run("WBEGIN then 24 of 67 frames", func() error {
+			if _, err := c.Do(a2mon.CmdHS, []byte{a2mon.HSWBegin, scratchBase & 0xFF, scratchBase >> 8, 0, scratchLen >> 8}); err != nil {
+				return err
+			}
+			data := bytes.Repeat([]byte{0x5A}, a2mon.HSChunk)
+			for k := 0; k < 24; k++ {
+				f := a2mon.EncodeData(byte(k), uint16(k*a2mon.HSChunk), data)
+				if _, err := c.RawWrite(append(f, 0x7E)); err != nil {
+					return err
+				}
+			}
+			fmt.Printf("possibly modified: $%04X-$%04X\n", scratchBase, scratchBase+24*a2mon.HSChunk-1)
+			return nil
+		})
+		if l.serial != nil {
+			run("9600 watchdog return", func() error {
+				l.serial.Drain()
+				return passiveRecovery(c, l)
+			})
+		}
 	case "wrongrate":
 		// Bytes at 9600 into the 115200 receiver: framing errors, then a
 		// stale FE flag with nothing to read. The receiver must treat that
@@ -1020,6 +1048,9 @@ func withScratch(c *a2mon.Client, saveDir string, fn func() error) (failure erro
 	}
 	defer func() {
 		r, err := c.WriteStream(scratchBase, orig, wireRate, 0)
+		if r != nil {
+			fmt.Printf("scratch restore: %d frames, %d resent, %d bad, %d refused, %d bursts\n", r.Frames, r.Resent, r.BadFrames, r.Refused, r.Bursts)
+		}
 		if err == nil && r.CRC != a2mon.CRC16(orig) {
 			err = errors.New("restore CRC differs")
 		}
@@ -1061,8 +1092,14 @@ func bench(c *a2mon.Client, count int) ([]benchRow, error) {
 		return b
 	}
 	streamWrite := func(n int) func() error {
+		reps := 0
 		return func() error {
-			_, err := c.WriteStream(scratchBase, pattern(n, n), wireRate, 0)
+			r, err := c.WriteStream(scratchBase, pattern(n, n), wireRate, 0)
+			if reps++; r != nil && (reps == count || err != nil) {
+				fmt.Printf("  stream write %d: %s total, %s in %d bursts, %s VERIFY, %d resent, %d bad, %d refused, %d repaired\n",
+					n, r.Elapsed.Round(time.Millisecond), r.BurstTime.Round(time.Millisecond), r.Bursts, r.VerifyTime.Round(time.Millisecond),
+					r.Resent, r.BadFrames, r.Refused, r.Repaired)
+			}
 			return err
 		}
 	}

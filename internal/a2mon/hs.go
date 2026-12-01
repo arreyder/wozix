@@ -95,6 +95,9 @@ type HSStatus struct {
 	Frames    uint16 `json:"engine_frames"`
 	Errors    uint16 `json:"engine_errors"`
 	ImageSize uint16 `json:"image_size"`
+	// FlagOverruns counts overruns between frames where a flag was lost to
+	// a flag (the guard after a data frame doing its job).
+	FlagOverruns uint16 `json:"flag_overruns"`
 }
 
 // HSInfo reads the engine state and counters.
@@ -103,10 +106,14 @@ func (c *Client) HSInfo() (*HSStatus, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(d) != 11 {
+	if len(d) != 11 && len(d) != 13 {
 		return nil, fmt.Errorf("hs info length %d", len(d))
 	}
-	return &HSStatus{Version: d[0], Engine: d[1] != 0, Flags: d[2], Target: d[3], Control: d[4],
+	var flagOvr uint16
+	if len(d) == 13 {
+		flagOvr = uint16(d[11]) | uint16(d[12])<<8
+	}
+	return &HSStatus{FlagOverruns: flagOvr, Version: d[0], Engine: d[1] != 0, Flags: d[2], Target: d[3], Control: d[4],
 		Frames: uint16(d[5]) | uint16(d[6])<<8, Errors: uint16(d[7]) | uint16(d[8])<<8,
 		ImageSize: uint16(d[9]) | uint16(d[10])<<8}, nil
 }
@@ -237,7 +244,9 @@ func EncodeDataBadCRC(seq byte, off uint16, data []byte) []byte {
 }
 
 func encodeData(seq byte, off uint16, data []byte, damage uint16) []byte {
-	body := []byte{seq, CmdHSData, byte(len(data) + 3), byte(off), byte(off >> 8), 0}
+	n := byte(len(data) + 3)
+	// The pad (payload index 2) is a header check: LEN + offlo + offhi + $5A.
+	body := []byte{seq, CmdHSData, n, byte(off), byte(off >> 8), n + byte(off) + byte(off>>8) + 0x5A}
 	body = append(body, data...)
 	hashed := append(append([]byte(nil), body[:5]...), body[6:]...)
 	crc := CRC16(hashed) ^ damage
@@ -255,26 +264,34 @@ func encodeData(seq byte, off uint16, data []byte, damage uint16) []byte {
 // Range is a half-open address range [Start, End).
 type Range struct{ Start, End int }
 
-// WriteResult reports a streamed WRITE. Possibly lists every frame range
-// that went on the wire (a frame with a bad CRC may have stored part of
-// its data); Verified lists the frames the monitor acknowledged.
+// WriteResult reports a streamed WRITE. Verified is the range the final
+// VERIFY CRC matched. Possibly is what may have changed: the frames sent,
+// or the whole range if any frame was rejected (see WriteStream).
 type WriteResult struct {
 	Bursts, Frames, Resent, Acked int
-	BadFrames, Refused             int
-	Possibly, Verified             []Range
-	CRC                            uint16
+	BadFrames, Refused, Repaired  int
+	Possibly, Verified            []Range
+	DiffRanges                    []Range // frames found wrong after VERIFY (repaired)
+	CRC                           uint16
+	BurstTime, VerifyTime         time.Duration
+	Elapsed                       time.Duration
 }
 
 // WriteStream writes data at addr with receiver-sized bursts of data
 // frames, one WACK round trip per burst, and selective resend of frames
-// the monitor did not acknowledge, then checks the whole range with
-// VERIFY. wire is the bit rate, used only to size reply deadlines.
+// the monitor did not acknowledge. VERIFY then checks the whole range;
+// on a mismatch the range is read back and the differing frames are
+// resent (up to Retries rounds). Frames are stored before their CRC is
+// known, so a frame damaged on the line can write inside the declared
+// range at the wrong place: whenever any frame was rejected, Possibly is
+// the whole declared range. wire is the bit rate (reply deadlines only).
 func (c *Client) WriteStream(addr uint16, data []byte, wire int, burst int) (*WriteResult, error) {
 	n := len(data)
 	if n < 1 || n > 0xFFFF || int(addr)+n > 0x10000 {
 		return nil, fmt.Errorf("write stream %d bytes at $%04X out of range", n, addr)
 	}
 	r := &WriteResult{}
+	start := time.Now()
 	b, err := c.Do(CmdHS, []byte{HSWBegin, byte(addr), byte(addr >> 8), byte(n), byte(n >> 8)})
 	if err != nil {
 		return r, err
@@ -286,102 +303,128 @@ func (c *Client) WriteStream(addr uint16, data []byte, wire int, burst int) (*Wr
 	if burst <= 0 || burst > credits {
 		burst = credits
 	}
-	pending := []int{}
-	for off := 0; off < n; off += chunk {
-		pending = append(pending, off)
-	}
-	sent := map[int]bool{}
-	acked := map[int]bool{}
 	saved := c.Timeout
 	defer func() { c.Timeout = saved }()
-	stall := 0
-	for len(pending) > 0 {
-		k := min(burst, len(pending))
-		var wireBytes int
-		for _, off := range pending[:k] {
-			end := min(off+chunk, n)
-			f := EncodeData(byte(off), uint16(off), data[off:end])
-			f = append(f, bytes.Repeat([]byte{0x7E}, guard)...) // receiver-requested guard flags
-			if _, err := c.RawWrite(f); err != nil {
-				return r, err
-			}
-			wireBytes += len(f)
-			if sent[off] {
-				r.Resent++
-			}
-			sent[off] = true
-			r.Frames++
-			if !containsRange(r.Possibly, int(addr)+off) {
-				r.Possibly = append(r.Possibly, Range{int(addr) + off, int(addr) + end})
-			}
-		}
-		r.Bursts++
-		// The WACK reply follows the whole burst on the wire.
-		c.Timeout = saved + time.Duration(wireBytes*10*1500/max(wire, 1))*time.Millisecond/1000
-		a, err := c.Do(CmdHS, []byte{HSWAck})
-		if err != nil {
-			return r, fmt.Errorf("WACK after burst %d: %w", r.Bursts, err)
-		}
-		if len(a) < 3 || len(a) != 3+2*int(a[0]) {
-			return r, fmt.Errorf("WACK reply % X", a)
-		}
-		r.BadFrames += int(a[1])
-		r.Refused += int(a[2])
-		progress := 0
-		for i := 0; i < int(a[0]); i++ {
-			off := int(a[3+2*i]) | int(a[4+2*i])<<8
-			if sent[off] && !acked[off] {
-				acked[off] = true
-				progress++
-			}
-		}
-		var next []int
-		for _, off := range pending {
-			if !acked[off] {
-				next = append(next, off)
-			}
-		}
-		pending = next
-		if progress == 0 {
-			if stall++; stall > c.Retries {
-				return r, fmt.Errorf("streamed write made no progress for %d bursts (%d frames left)", stall, len(pending))
-			}
-		} else {
-			stall = 0
-		}
-	}
-	r.Acked = len(acked)
+	sent := map[int]bool{}
+	var all []int
 	for off := 0; off < n; off += chunk {
-		r.Verified = append(r.Verified, Range{int(addr) + off, int(addr) + min(off+chunk, n)})
+		all = append(all, off)
 	}
-	r.Verified = mergeRanges(r.Verified)
-	r.Possibly = mergeRanges(r.Possibly)
-	c.Timeout = saved
+	// send transmits the frames at the given offsets until each is acked.
+	send := func(pending []int) error {
+		acked := map[int]bool{}
+		stall := 0
+		for len(pending) > 0 {
+			k := min(burst, len(pending))
+			var wireBytes int
+			t0 := time.Now()
+			for _, off := range pending[:k] {
+				end := min(off+chunk, n)
+				f := EncodeData(byte(off), uint16(off), data[off:end])
+				f = append(f, bytes.Repeat([]byte{0x7E}, guard)...) // receiver-requested guard flags
+				if _, err := c.RawWrite(f); err != nil {
+					return err
+				}
+				wireBytes += len(f)
+				if sent[off] {
+					r.Resent++
+				}
+				sent[off] = true
+				r.Frames++
+			}
+			r.Bursts++
+			// The WACK reply follows the whole burst on the wire.
+			c.Timeout = saved + time.Duration(wireBytes*10*1500/max(wire, 1))*time.Millisecond/1000
+			a, err := c.Do(CmdHS, []byte{HSWAck})
+			c.Timeout = saved
+			r.BurstTime += time.Since(t0)
+			if err != nil {
+				return fmt.Errorf("WACK after burst %d: %w", r.Bursts, err)
+			}
+			if len(a) < 3 || len(a) != 3+2*int(a[0]) {
+				return fmt.Errorf("WACK reply % X", a)
+			}
+			r.BadFrames += int(a[1])
+			r.Refused += int(a[2])
+			progress := 0
+			for i := 0; i < int(a[0]); i++ {
+				off := int(a[3+2*i]) | int(a[4+2*i])<<8
+				if sent[off] && !acked[off] {
+					acked[off] = true
+					progress++
+					r.Acked++
+				}
+			}
+			var next []int
+			for _, off := range pending {
+				if !acked[off] {
+					next = append(next, off)
+				}
+			}
+			pending = next
+			if progress == 0 {
+				if stall++; stall > c.Retries {
+					return fmt.Errorf("streamed write made no progress for %d bursts (%d frames left)", stall, len(pending))
+				}
+			} else {
+				stall = 0
+			}
+		}
+		return nil
+	}
+	if err := send(all); err != nil {
+		return r, err
+	}
+	want := CRC16(data)
+	for round := 0; ; round++ {
+		t0 := time.Now()
+		crc, err := c.Verify(addr, n)
+		r.VerifyTime += time.Since(t0)
+		if err != nil {
+			return r, err
+		}
+		r.CRC = crc
+		if crc == want {
+			break
+		}
+		if round >= c.Retries {
+			return r, fmt.Errorf("VERIFY CRC %04X, expected %04X after %d repair rounds", crc, want, round)
+		}
+		// Find and resend the frames whose bytes differ.
+		got, err := c.ReadStream(addr, n, false)
+		if err != nil {
+			return r, fmt.Errorf("VERIFY CRC %04X, expected %04X; read-back for repair: %w", crc, want, err)
+		}
+		var bad []int
+		for _, off := range all {
+			end := min(off+chunk, n)
+			if !bytes.Equal(got[off:end], data[off:end]) {
+				bad = append(bad, off)
+				r.DiffRanges = append(r.DiffRanges, Range{int(addr) + off, int(addr) + end})
+			}
+		}
+		if len(bad) == 0 {
+			return r, fmt.Errorf("VERIFY CRC %04X, expected %04X, but the read-back matches", crc, want)
+		}
+		r.Repaired += len(bad)
+		if err := send(bad); err != nil {
+			return r, err
+		}
+	}
 	if _, err := c.Do(CmdHS, []byte{HSWEnd}); err != nil {
 		return r, err
 	}
-	crc, err := c.Verify(addr, n)
-	if err != nil {
-		return r, err
-	}
-	r.CRC = crc
-	if want := CRC16(data); crc != want {
-		err := fmt.Errorf("VERIFY CRC %04X, expected %04X", crc, want)
-		if got, rerr := c.ReadStream(addr, n, false); rerr == nil {
-			var diff []Range
-			for i := 0; i < n; i++ {
-				if got[i] != data[i] {
-					if len(diff) > 0 && diff[len(diff)-1].End == int(addr)+i {
-						diff[len(diff)-1].End++
-					} else {
-						diff = append(diff, Range{int(addr) + i, int(addr) + i + 1})
-					}
-				}
-			}
-			err = fmt.Errorf("%w; differing ranges %v (first: got % X want % X)", err, diff, got[diff[0].Start-int(addr):min(diff[0].Start-int(addr)+8, n)], data[diff[0].Start-int(addr):min(diff[0].Start-int(addr)+8, n)])
+	whole := []Range{{int(addr), int(addr) + n}}
+	r.Verified = whole
+	if r.BadFrames > 0 || r.Refused > 0 || r.Repaired > 0 {
+		r.Possibly = whole // a damaged frame may have stored anywhere in range
+	} else {
+		for _, off := range all {
+			r.Possibly = append(r.Possibly, Range{int(addr) + off, int(addr) + min(off+chunk, n)})
 		}
-		return r, err
+		r.Possibly = mergeRanges(r.Possibly)
 	}
+	r.Elapsed = time.Since(start)
 	return r, nil
 }
 

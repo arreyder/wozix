@@ -20,6 +20,7 @@ type wFake struct {
 	bad, refused int
 	corrupt      func(k int) bool // damage the k-th data frame on the wire
 	dataFrames   int
+	afterAck     func() // called after each WACK reply is built
 	lastSeq      byte
 	cached       []byte
 	have         bool
@@ -70,6 +71,10 @@ func (f *wFake) frame(fr []byte) []byte {
 		}
 		off := int(fr[3]) | int(fr[4])<<8
 		data := fr[6:n]
+		if fr[5] != fr[2]+fr[3]+fr[4]+0x5A { // header check
+			f.refused++
+			return nil
+		}
 		if off+len(data) > f.n {
 			f.refused++
 			return nil
@@ -99,6 +104,16 @@ func (f *wFake) frame(fr []byte) []byte {
 		return f.cached
 	}
 	f.lastSeq, f.have = fr[0], true
+	if p := fr[3:n]; fr[1] == CmdHS && len(p) == 6 && p[0] == HSRead {
+		a, k := int(p[1])|int(p[2])<<8, int(p[3])|int(p[4])<<8
+		var out []byte
+		for off := 0; off < k; off += HSChunk {
+			e := min(off+HSChunk, k)
+			out = append(out, Encode(fr[0], CmdHS|0x80, append([]byte{StOK, byte(off), byte(off >> 8)}, f.mem[a+off:a+e]...))...)
+		}
+		f.cached = out
+		return out
+	}
 	f.cached = Encode(fr[0], fr[1]|0x80, f.exec(fr[1], fr[3:n]))
 	return f.cached
 }
@@ -127,6 +142,9 @@ func (f *wFake) exec(cmd byte, p []byte) []byte {
 			r = append(r, byte(off), byte(off>>8))
 		}
 		f.good, f.bad, f.refused = nil, 0, 0
+		if f.afterAck != nil {
+			f.afterAck()
+		}
 		return r
 	case HSWEnd:
 		f.active = false
@@ -166,7 +184,7 @@ func TestWriteStreamSelectiveResend(t *testing.T) {
 	if r.Resent != 2 || r.BadFrames != 2 || r.Acked != 67 || r.Bursts != 5 {
 		t.Fatalf("unexpected result %+v", r)
 	}
-	if len(r.Possibly) != 1 || r.Possibly[0] != (Range{0x2000, 0x6000}) || len(r.Verified) != 1 {
+	if len(r.Possibly) != 1 || r.Possibly[0] != (Range{0x2000, 0x6000}) || len(r.Verified) != 1 || r.Repaired != 0 {
 		t.Fatalf("ranges %+v %+v", r.Possibly, r.Verified)
 	}
 }
@@ -196,11 +214,46 @@ func TestEncodeDataPadOutsideCRC(t *testing.T) {
 		}
 		d = append(d, a[i])
 	}
-	if d[1] != CmdHSData || d[2] != 6 || d[5] != 0 {
+	if d[1] != CmdHSData || d[2] != 6 || d[5] != 6+0x34+0x12+0x5A {
 		t.Fatalf("header % X", d)
 	}
 	hashed := append(append([]byte(nil), d[:5]...), d[6:len(d)-2]...)
 	if CRC16(hashed) != uint16(d[len(d)-2])|uint16(d[len(d)-1])<<8 {
 		t.Fatal("CRC must exclude the pad byte")
+	}
+}
+
+// A frame whose header is damaged so that it stores at another offset
+// (header check bypassed in the model) must be found by VERIFY and the
+// overwritten frame repaired.
+func TestWriteStreamRepairsScatteredFrame(t *testing.T) {
+	f := &wFake{monLo: 0x9000, monHi: 0xAF00}
+	scattered := false
+	f.corrupt = func(k int) bool { return false }
+	c := wPair(t, f)
+	data := make([]byte, 4096)
+	for i := range data {
+		data[i] = byte(i * 7)
+	}
+	// After frame 5 is acked, scribble over it the way a misdirected
+	// frame would (inside the declared range, before VERIFY).
+	orig := f.exec
+	_ = orig
+	go func() {}()
+	f.afterAck = func() {
+		if !scattered {
+			scattered = true
+			copy(f.mem[0x2000+5*HSChunk:], bytes.Repeat([]byte{0xEE}, HSChunk))
+		}
+	}
+	r, err := c.WriteStream(0x2000, data, 115200, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(f.mem[0x2000:0x2000+4096], data) || r.Repaired != 1 || len(r.DiffRanges) != 1 {
+		t.Fatalf("not repaired: %+v", r)
+	}
+	if r.Possibly[0] != (Range{0x2000, 0x3000}) {
+		t.Fatalf("possibly modified must be the whole range: %+v", r.Possibly)
 	}
 }

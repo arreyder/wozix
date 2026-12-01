@@ -170,7 +170,23 @@ hs_recv:
         bne @hunt               ; 3
         jsr hs_idle
         jmp @hunt
-@herr:  jsr hs_uarterr
+; Between frames an overrun only means an earlier byte was lost; the byte
+; read now is valid. If it is a flag, start the frame. This is the
+; designed fate of the guard flag after a data frame: on the physical
+; SY6551 a late guard read reports OVRN (MAME clears it silently), and
+; discarding the following start flag used to lose the frame.
+@herr:  tax
+        lda ACIA_DATA
+        cpx #$0C                ; RDRF + OVRN only: data valid
+        bne @hbadb
+        cmp #$7E
+        bne @hbadb
+        inc hs_novrh            ; benign: a flag was overrun by a flag
+        bne :+
+        inc hs_novrh+1
+:       jmp @start
+@hbadb: txa
+        jsr hs_uarterr2         ; count a real error (byte already read)
 @hunt:  lda ACIA_STAT           ; 4
         and #$0F                ; 2   RDRF + OVRN/FE/PE
         cmp #$08                ; 2
@@ -214,9 +230,16 @@ hs_recv:
         cpy #5                  ; 2
         bne @fend               ; 2
         lda rxbuf+2             ; 4   a stop at 5 with LEN >= 4 can only be
-        cmp #4                  ; 2   the data-frame header stop set by @len
-        bcc @fend               ; 2
-        jmp @hdr                ; 3
+        cmp #4                  ; 2   the data-frame header stop set by @len,
+        bcc @fend               ; 2   reached through the generic loop after
+        clc                     ;     an escaped offset byte: the running
+        adc rxbuf+3             ;     header sum was not kept, recompute it
+        clc                     ;     (an escape gave a character of slack)
+        adc rxbuf+4
+        clc
+        adc #$5A
+        sta hs_hsum
+        jmp @hdr
 @fend:  jmp hs_rxdone
 @esc:   inc hs_esc              ; 6   [30]
 @e1:    lda ACIA_STAT           ; 4
@@ -256,17 +279,18 @@ hs_recv:
         sta hs_body             ; 4
         adc #2                  ; 2
         sta hs_end              ; 4
-        lda hs_wactive          ; 4   streamed WRITE accepting data frames?
+        ldx hs_wactive          ; 4   streamed WRITE accepting data frames?
         beq @lgo                ; 2/3 (+7 cycles per frame otherwise)
-        lda rxbuf+1             ; 4
-        cmp #HS_WDATA           ; 2
+        ldx rxbuf+1             ; 4
+        cpx #HS_WDATA           ; 2
         bne @lgo                ; 2
-        lda rxbuf+2             ; 4
-        cmp #4                  ; 2   offset(2) pad(1) data(>= 1)
+        cmp #4+5                ; 2   A = LEN+5: offset(2) pad(1) data(>= 1)
         bcc @lgo                ; 2
+        adc #$5A-5-1            ; 2   C set: header sum seed = LEN + $5A
+        sta hs_hsum             ; 4
         lda #5                  ; 2
         sta hs_end              ; 4   stop after the offset bytes
-        jmp @hpoll              ; 3
+        jmp @hpoll              ; 3   [53 after the LEN byte's 64]
 @lgo:   jmp @poll               ; 3
 @badlen:
         jmp hs_rxbad
@@ -280,6 +304,12 @@ hs_recv:
 ; pad's read to the first data read is 70 cycles on the fast path (offset
 ; high < hs_lim = high byte of wlen - 247) and ~115 on the exact path
 ; (about two frames per transfer), against 88.6 + ~80.
+@hnot2: bcs @perrj              ; stops at Y = 5 and comes to @hdr
+        dec hs_tick
+        bne @hpoll
+        jsr hs_watch
+        jmp @hpoll
+@perrj: jmp @perr
 @hpoll: lda ACIA_STAT           ; 4
         and #$0F                ; 2
         cmp #$08                ; 2
@@ -290,16 +320,21 @@ hs_recv:
         cmp #$7D                ; 2
         beq @hesc               ; 2   [22]
         sta rxbuf,y             ; 5
+        tax                     ; 2   header sum (checked against the pad)
+        clc                     ; 2
+        adc hs_hsum             ; 4
+        sta hs_hsum             ; 4
+        txa                     ; 2
         eor crc+1               ; 3
         tax                     ; 2
         lda crc                 ; 3
         eor hs_crchi,x          ; 4
         sta crc+1               ; 3
         lda hs_crclo,x          ; 4
-        sta crc                 ; 3   [49]
+        sta crc                 ; 3   [63]
         iny                     ; 2
         cpy #5                  ; 2
-        bne @hpoll              ; 3   [56]
+        bne @hpoll              ; 3   [70]
 @hdr:   lda ACIA_STAT           ; 4   the pad byte
         and #$0F                ; 2
         cmp #$08                ; 2
@@ -307,9 +342,17 @@ hs_recv:
         lda ACIA_DATA           ; 4   [14]
         cmp #$7E                ; 2   a raw $7E still restarts
         beq @hrst               ; 2
+; Header check: the pad byte must equal LEN + offlo + offhi + $5A. The
+; CRC is only known after the data is stored, so a header damaged on the
+; line (a bit error, or a lost byte that shifts the header) would scatter
+; its data inside the validated range before being rejected. Physical
+; trials hit exactly that once; this drops such frames before any store
+; (a random header passes with probability 1/256; VERIFY catches the rest).
+        cmp hs_hsum             ; 4   running sum from @len and @hpoll
+        bne @hchk               ; 2   [24]
         lda rxbuf+4             ; 4
         cmp hs_lim              ; 4
-        bcs @hslow              ; 2   [30]
+        bcs @hslow              ; 2   [34]
 @hok:   lda hs_wb6              ; 4   ptr = base - 6 + offset, so data at
         clc                     ; 2   index Y = 6.. lands at base + offset
         adc rxbuf+3             ; 4
@@ -321,14 +364,11 @@ hs_recv:
         sta hs_end              ; 4
         inc hs_isdata           ; 6
         ldy #6                  ; 2
-        jmp @dpoll              ; 3   [73]
+        jmp @dpoll              ; 3   [79]
 @hrst:  jmp @start
+@hchk:  inc hs_wbound           ; refused before any store
+        jmp @hunt
 @hesc:  jmp @esc                ; escaped offset byte: the generic loop
-@hnot2: bcs @perr               ; stops at Y = 5 and comes to @hdr
-        dec hs_tick
-        bne @hpoll
-        jsr hs_watch
-        jmp @hpoll
 @pnot:  bcs @perr
         dec hs_tick
         bne @hdr
@@ -460,8 +500,8 @@ hs_wdone:
         lda rxbuf+4
         sta hs_goodhi,x
         inc hs_ngood
-@full:  lda rlen
-        clc
+@full:  lda rlen                ; A2TOP RX bytes (escapes not counted);
+        clc                     ; the guard flag covers these cycles
         adc hs_wrx
         sta hs_wrx
         bcc :+
@@ -474,6 +514,9 @@ hs_wdone:
 hs_uarterr:
         tax
         lda ACIA_DATA
+        txa
+hs_uarterr2:                    ; A = status, data already read
+        tax
         topinc top_uart, 2
         txa
         and #$04
@@ -709,12 +752,14 @@ cmd_hs:
         lda rxbuf+2
         beq @bad
         lda rxbuf+3
-        beq hs_info
-        cmp #1
+        bne :+
+        jmp hs_info
+:       cmp #1
         beq hs_read_j
         cmp #2
-        beq hs_redraw
-        cmp #3
+        bne :+
+        jmp hs_redraw
+:       cmp #3
         beq @wb
         cmp #4
         beq @wa
@@ -732,7 +777,8 @@ hs_read_j:
         jmp hs_read
 
 ; INFO -> version, engine active, flags, target control, active control,
-;         frames (16), CRC/length errors (16), image size (16)
+;         frames (16), CRC/length errors (16), image size (16),
+;         benign between-frame overruns (16)
 hs_info:
         lda rxbuf+2
         cmp #1
@@ -759,7 +805,11 @@ hs_info:
         sta txbuf+13
         lda #>(mon_end-start)
         sta txbuf+14
-        lda #12
+        lda hs_novrh            ; benign between-frame overruns (v1: absent)
+        sta txbuf+15
+        lda hs_novrh+1
+        sta txbuf+16
+        lda #14
         sta tlen
         lda #ST_OK
         jmp reply
@@ -1183,3 +1233,5 @@ hs_wbound:  .res 1              ; data frames refused by the range check
 hs_wrx:     .res 2              ; data frame bytes since the last WACK
 hs_wgood:   .res 2              ; good frames since WBEGIN
 hs_wbadt:   .res 2              ; bad frames since WBEGIN
+hs_novrh:   .res 2
+hs_hsum:    .res 1              ; data-frame header sum (LEN + offset + $5A)              ; benign overruns between frames (flag lost to a flag)
