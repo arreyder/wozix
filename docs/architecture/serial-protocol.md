@@ -175,3 +175,21 @@ SOF $7E | seq u8 | cmd u8 | len u16le | payload[len] | crc16-ccitt (seq..payload
   ALTZP, LC state, INTCXROM, RAMWorks bank).
 * All host access goes through `apple2-mcp` leases; the serial device is
   opened exclusively.
+
+## High-speed extension (experimental, `HIGHSPEED` builds only)
+
+The optional `$9000` image `a2mon-top-hs-s3.bin` adds this on top of
+v1. Nothing changes for hosts that do not use it.
+Research, cycle budgets and physical results:
+[115200 on the SSC](../research/ssc-115200.md).
+
+| item | extension |
+|---|---|
+| HELLO | flag bit 6 = high-speed extension |
+| `$0E` prepare v2 | subcommand 1, `nonce(4) control(1) flags(1)`. Control is `$1F` (19200) or `$10` (115200: divisor select `0000`, XTAL1/16). Flags: bit 0 = byte-time engine (forced on at 115200), bit 1 = RTS-gated idle drawing. Control outside those values gets status 6. The 5-byte prepare keeps its v1 meaning (19200, old engine) |
+| `$11` INFO | subcommand 0 → version, engine on, flags, target control, active control, engine frames (16), engine CRC/length rejections (16), image size (16) |
+| `$11` READ | subcommand 1, `addr(2) len(2) flags(1)` → back-to-back frames `[status][offset lo hi][data ≤ 247]` covering the range. Status 1 for a zero length or a wrap, 2 for I/O without the flag. Missing data is requested again with a new SEQ |
+| `$11` REDRAW | subcommand 2 → repaints every A2TOP field while the host waits (status 6 with the dashboard off) |
+| watchdogs | idle ~28.5 s after the last complete frame; 6–8 s while confirmation is pending; transmit stall ~2.6 s. Each returns to Applesoft with the entry registers restored |
+
+Command codes `$0F` and `$10` are left for the native IPv4 work.

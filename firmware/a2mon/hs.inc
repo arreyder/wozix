@@ -37,12 +37,12 @@ HS_CHUNK   = 247                ; data bytes per streamed READ frame
 ; data register ~86 cycles after RDRF). Every path that can run while a
 ; byte waits is kept under ~80 cycles from RDRF to the data read.
 ;
-; Idle tick: every 256 idle polls (256 * 17 = 4,352 cycles) the hunting
-; loop calls hs_idle. Its fast path is 20 cycles. Every 256th tick
-; (~1.12 M cycles = 1.09 s) the slow path checks Escape and the watchdog
+; Idle tick: every 256 idle polls (256 * ~21.5 = ~5,500 cycles) the
+; hunting loop calls hs_idle. Its fast path is 20 cycles. Every 256th tick
+; (~1.41 M cycles = ~1.38 s) the slow path checks Escape and the watchdog
 ; (~40 cycles), and is deferred whenever a byte is already waiting.
-HS_WD      = 25                 ; idle watchdog: ~29 s in MAME (26 ticks measured 30.2 s; base: 28.4-28.7 s)
-HS_PEND    = 6                  ; pending-confirm budget: 6.6-7.8 s by tick phase (base: 6.7-6.8 s measured)
+HS_WD      = 20                 ; idle watchdog: 20 slow ticks of ~1.4 s = ~28-29 s (base: 28.4-28.7 s)
+HS_PEND    = 5                  ; pending-confirm budget: ~7-8 s by tick phase (base: 6.7-6.8 s)
 HS_TXWD    = 600                ; transmit stall bound per frame: 600 * ~4,352 cycles = ~2.6 s
 
         .export hs_recv, hs_rxdone, hs_serve, hs_txframe, hs_txrun, hs_txend
@@ -143,13 +143,21 @@ hs_serve:
 ; Exit: frame in rxbuf, rlen = LEN+5, crc = CRC16(SEQ..PAYLOAD) and equal
 ; to the trailer. Bad length, bad CRC and UART errors are counted and the
 ; receiver hunts again. Watchdog expiry and Escape leave to Applesoft.
+; Status test: SY6551 error bits (PE, FE, OVRN) are "cleared automatically
+; after a read of RDR and the next error-free receipt of data" (Synertek
+; data book, status register). After a framing error with no further
+; byte, FE stays set while RDRF is clear, so only RDRF means "a byte is
+; waiting": status & $0F = $08 is a clean byte, $09-$0F a byte with
+; errors, $01-$07 a stale error flag with nothing to read (idle). MAME
+; clears the flags on every data read and cannot show this; the physical
+; card did (a truncated frame sent partly at the wrong rate spun the
+; first version of this loop forever).
 hs_recv:
 @hunt:  lda ACIA_STAT           ; 4
         and #$0F                ; 2   RDRF + OVRN/FE/PE
-        beq @hidle              ; 2/3
         cmp #$08                ; 2
-        bne @herr               ; 2
-        lda ACIA_DATA           ; 4   [16]
+        bne @hnot               ; 2/3
+        lda ACIA_DATA           ; 4   [14]
         cmp #$7E                ; 2
         bne @hunt               ; 2/3 noise between frames is ignored
 @start: ldy #$FF                ; 2   a raw $7E always (re)starts a frame
@@ -162,44 +170,46 @@ hs_recv:
         sta hs_end              ; 4   first stop: after SEQ CMD LEN [46 from $7E]
 @poll:  lda ACIA_STAT           ; 4
         and #$0F                ; 2
-        beq @bidle              ; 2/3
         cmp #$08                ; 2
-        bne @berr               ; 2
-        lda ACIA_DATA           ; 4   [16]
+        bne @bnot               ; 2/3
+        lda ACIA_DATA           ; 4   [14]
         cmp #$7E                ; 2
         beq @start              ; 2
         cmp #$7D                ; 2
-        beq @esc                ; 2   [24]
-@store: sta rxbuf,y             ; 5   [29]
+        beq @esc                ; 2   [22]
+@store: sta rxbuf,y             ; 5   [27]
         cpy hs_body             ; 4
-        bcs @trail              ; 2   [35] CRC trailer bytes are not hashed
+        bcs @trail              ; 2   [33] CRC trailer bytes are not hashed
         eor crc+1               ; 3   table CRC-16/CCITT-FALSE, MSB first:
         tax                     ; 2     i = hi ^ b
         lda crc                 ; 3     hi = lo ^ T_hi[i]
         eor hs_crchi,x          ; 4
         sta crc+1               ; 3
         lda hs_crclo,x          ; 4     lo = T_lo[i]
-        sta crc                 ; 3   [57]
+        sta crc                 ; 3   [55]
 @trail: iny                     ; 2
         cpy hs_end              ; 4
-        bne @poll               ; 3   [66] per body byte, then <=17 waiting
+        bne @poll               ; 3   [64] per body byte, then <=21 waiting
         cpy #3                  ; 2   reached a stop: header or frame end
         beq @len                ; 2/3
         jmp hs_rxdone
-; Idle iterations cost 4+2+3+5+3 = 17 cycles, so a byte that arrives just
-; after a status read is seen at most 17 cycles late. Every 256 idle
-; iterations (~4,350 cycles) the slow bookkeeping runs (~40 cycles, or a
-; gated dashboard field while hunting). Stubs sit mid-routine so every
-; branch stays in range.
-@hidle: dec hs_tick             ; 5
+; Idle iterations cost 4+2+2+3+2+5+3 = 21 cycles (+1 per page-crossing
+; branch), so a byte that arrives just after a status read is seen at
+; most ~22 cycles late. Every 256 idle iterations (~5,400 cycles) the
+; slow bookkeeping runs (~20 cycles, or a gated dashboard field while
+; hunting). Stubs sit mid-routine so every branch stays in range.
+@hnot:  bcs @herr               ; 2   RDRF with PE/FE/OVRN
+        dec hs_tick             ; 5   no byte (maybe a stale error flag)
         bne @hunt               ; 3
         jsr hs_idle
         jmp @hunt
-@bidle: dec hs_tick
+@bnot:  bcs @berr
+        dec hs_tick
         bne @poll
         jsr hs_watch
         jmp @poll
-@eidle: dec hs_tick
+@enot:  bcs @berr
+        dec hs_tick
         bne @e1
         jsr hs_watch
         jmp @e1
@@ -207,9 +217,9 @@ hs_recv:
         jmp @hunt
 @berr:  jsr hs_uarterr          ; overrun/framing: the frame is lost
         jmp @hunt
-; LEN byte stored: [66] + 28 = 94 cycles for this one byte. The overshoot
-; of ~6 cycles is absorbed by the next byte's slack (deadline ~80 cycles
-; after its RDRF; every later body byte takes 66 of 88.6).
+; LEN byte stored: [64] + 28 = 92 cycles for this one byte. The overshoot
+; of ~4 cycles is absorbed by the next byte's slack (deadline ~80 cycles
+; after its RDRF; every later body byte takes 64 of 88.6).
 @len:   lda rxbuf+2             ; 4
         cmp #MAXLEN+1           ; 2
         bcs @badlen             ; 2
@@ -221,15 +231,14 @@ hs_recv:
 @esc:   inc hs_esc              ; 6   [30]
 @e1:    lda ACIA_STAT           ; 4
         and #$0F                ; 2
-        beq @eidle              ; 2/3
         cmp #$08                ; 2
-        bne @berr               ; 2
-        lda ACIA_DATA           ; 4   [16]
+        bne @enot               ; 2/3
+        lda ACIA_DATA           ; 4   [14]
         cmp #$7E                ; 2   even after $7D, a raw $7E restarts
         bne @unesc              ; 3
         jmp @start
 @unesc: eor #$20                ; 2
-        jmp @store              ; 3   [26], then 66-24 more = 68 total
+        jmp @store              ; 3   [24], then 64-22 more = 66 total
 @badlen:
         jmp hs_rxbad
 

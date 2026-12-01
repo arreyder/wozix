@@ -56,6 +56,11 @@ func (l link) setRate(rate int) error {
 	if l.serial == nil {
 		return nil
 	}
+	// Bytes still queued in the adapter would otherwise leave at the new
+	// rate and arrive as framing errors (found during physical trials).
+	if err := l.serial.Drain(); err != nil {
+		return err
+	}
 	return l.serial.SetMode(&serial.Mode{BaudRate: rate, DataBits: 8, Parity: serial.NoParity, StopBits: serial.OneStopBit})
 }
 
@@ -214,6 +219,20 @@ func main() {
 	}
 
 	switch args[0] {
+	case "lines", "rtsprobe", "dtrprobe":
+		// Base-rate diagnostics: no negotiation, return to BASIC after.
+		if args[0] == "lines" {
+			run("host modem lines", func() error { return printLines(l) })
+		} else if args[0] == "rtsprobe" {
+			run("6551 RTS -> host CTS", func() error { return rtsProbe(c, l, 0x03) })
+		} else {
+			run("6551 DTR -> host lines", func() error { return rtsProbe(c, l, 0x0A) })
+		}
+		if l.serial != nil {
+			run("EXIT to 9600 BASIC", c.ExitToApplesoft)
+		}
+		finish()
+		return
 	case "abandon", "bad-token":
 		run("rollback: "+args[0], func() error { return rollbackTrial(c, l, ctrl, flags, args[0], *settle) })
 		finish()
@@ -274,6 +293,34 @@ func main() {
 			return nil
 		})
 		run("EXIT acknowledged at the fast rate", exit)
+	case "wrongrate":
+		// Bytes at 9600 into the 115200 receiver: framing errors, then a
+		// stale FE flag with nothing to read. The receiver must treat that
+		// as idle and the watchdog must still return to 9600 BASIC.
+		run("64 bytes sent at 9600", func() error {
+			if l.serial == nil {
+				return errors.New("needs a serial port")
+			}
+			if err := l.serial.SetMode(&serial.Mode{BaudRate: 9600, DataBits: 8, Parity: serial.NoParity, StopBits: serial.OneStopBit}); err != nil {
+				return err
+			}
+			if _, err := c.RawWrite(bytes.Repeat([]byte{0x33}, 64)); err != nil {
+				return err
+			}
+			return l.serial.Drain()
+		})
+		run("9600 watchdog return", func() error { return passiveRecovery(c, l) })
+	case "truncate":
+		// A frame cut off mid-body at the fast rate, then a host disconnect:
+		// the in-frame watchdog must still return to 9600 BASIC.
+		run("truncated frame sent", func() error {
+			f := a2mon.Encode(0x5A, a2mon.CmdEcho, bytes.Repeat([]byte{0x33}, 100))
+			_, err := c.RawWrite(f[:40])
+			return err
+		})
+		if l.serial != nil {
+			run("9600 watchdog return", func() error { return passiveRecovery(c, l) })
+		}
 	case "watchdog":
 		// Leave the monitor waiting at the fast rate with no traffic.
 		// It must restore 9600 and return to BASIC on its own (~28.6 s).
@@ -285,9 +332,27 @@ func main() {
 		rows, err := bench(c, *count)
 		rep.Bench = rows
 		run("bench", func() error { return err })
+		run("A2TOP UART counters", func() error { return topClean(c) })
+		run("no host retries", func() error { return noRetries(retries) })
 		run("EXIT acknowledged at the fast rate", exit)
 	case "soak":
 		run(fmt.Sprintf("soak %d exchanges", *count), func() error { return soak(c, *count) })
+		run("A2TOP UART counters", func() error { return topClean(c) })
+		run("no host retries", func() error { return noRetries(retries) })
+		run("EXIT acknowledged at the fast rate", exit)
+	case "redraw":
+		// Dashboard cost at the fast rate: the host-driven full repaint.
+		run("REDRAW x16", func() error {
+			start := time.Now()
+			for i := 0; i < 16; i++ {
+				if err := c.HSRedraw(); err != nil {
+					return err
+				}
+			}
+			fmt.Printf("REDRAW mean round trip %s\n", (time.Since(start) / 16).Round(10*time.Microsecond))
+			return nil
+		})
+		run("A2TOP UART counters", func() error { return topClean(c) })
 		run("EXIT acknowledged at the fast rate", exit)
 	case "read":
 		if len(args) != 4 {
@@ -302,6 +367,18 @@ func main() {
 			sum := sha256.Sum256(data)
 			fmt.Printf("%d bytes from $%04X, SHA-256 %x\n", len(data), a, sum)
 			return os.WriteFile(args[3], data, 0o644)
+		})
+		run("EXIT acknowledged at the fast rate", exit)
+	case "ladder":
+		// Progressive physical first contact: single bytes first, then
+		// larger frames and streams; stop at the first failure.
+		ladder(c, run)
+		run("A2TOP UART counters", func() error { return topClean(c) })
+		run("no host retries", func() error {
+			if retries != 0 {
+				return fmt.Errorf("%d retries", retries)
+			}
+			return nil
 		})
 		run("EXIT acknowledged at the fast rate", exit)
 	case "profile":
@@ -551,6 +628,159 @@ func profileWorkload(c *a2mon.Client) error {
 		return err
 	}
 	return c.Poke(mark, []byte{2}, false)
+}
+
+func noRetries(n int) error {
+	if n != 0 {
+		return fmt.Errorf("%d retries", n)
+	}
+	return nil
+}
+
+func topClean(c *a2mon.Client) error {
+	st, err := c.Dashboard(a2mon.TopSnapshot)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("A2TOP rx %d tx %d uart %d overruns %d crc %d replays %d\n", st.RX, st.TX, st.UART, st.Overruns, st.CRC, st.Replays)
+	if st.UART != 0 || st.Overruns != 0 || st.CRC != 0 {
+		return fmt.Errorf("%d UART errors, %d overruns, %d CRC failures", st.UART, st.Overruns, st.CRC)
+	}
+	return nil
+}
+
+func ladder(c *a2mon.Client, run func(string, func() error) bool) {
+	for _, n := range []int{1, 2, 4, 8, 16, 32, 64, 128, 200, a2mon.MaxPeek} {
+		if !run(fmt.Sprintf("echo %d bytes x8", n), func() error {
+			for k := 0; k < 8; k++ {
+				data := make([]byte, n)
+				for i := range data {
+					data[i] = byte(i*37 + k*11 + n)
+				}
+				if err := echoOnce(c, data); err != nil {
+					return err
+				}
+			}
+			return nil
+		}) {
+			return
+		}
+	}
+	if !run("echo all-escape 249 bytes x4", func() error {
+		for k := 0; k < 4; k++ {
+			if err := echoOnce(c, bytes.Repeat([]byte{0x7E, 0x7D}, 124)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}) {
+		return
+	}
+	for _, n := range []int{247, 1024, 4096, 16384} {
+		if !run(fmt.Sprintf("stream READ %d = PEEK", n), func() error {
+			got, err := c.ReadStream(0x0800, n, false)
+			if err != nil {
+				return err
+			}
+			for off := 0; off < n; off += a2mon.MaxPeek {
+				k := min(a2mon.MaxPeek, n-off)
+				ref, err := c.Peek(uint16(0x0800+off), k, false)
+				if err != nil {
+					return err
+				}
+				if !bytes.Equal(ref, got[off:off+k]) {
+					return fmt.Errorf("differs near $%04X", 0x0800+off)
+				}
+			}
+			return nil
+		}) {
+			return
+		}
+	}
+}
+
+func printLines(l link) error {
+	if l.serial == nil {
+		return errors.New("modem lines need a serial port")
+	}
+	b, err := l.serial.GetModemStatusBits()
+	if err != nil {
+		return err
+	}
+	fmt.Printf("host inputs: CTS=%v DSR=%v DCD=%v RI=%v\n", b.CTS, b.DSR, b.DCD, b.RI)
+	return nil
+}
+
+// rtsProbe CALLs a 21-byte routine at $0300 that writes 6551 command $03
+// (TIC=00: RTS high), waits ~0.32 s, then restores $0B. The host samples
+// CTS throughout. Scratch bytes are restored afterwards.
+func rtsProbe(c *a2mon.Client, l link, probe byte) (err error) {
+	if l.serial == nil {
+		return errors.New("rtsprobe needs a serial port")
+	}
+	const scratch = 0x0300
+	cmd := byte(0xBA) // $C0BA: slot 3 command register
+	code := []byte{0xA9, probe, 0x8D, cmd, 0xC0, 0xA2, 0x00, 0xA0, 0x00, 0x88, 0xD0, 0xFD, 0xCA, 0xD0, 0xFA,
+		0xA9, 0x0B, 0x8D, cmd, 0xC0, 0x60}
+	old, err := c.Peek(scratch, len(code), false)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if r := c.Poke(scratch, old, false); r != nil && err == nil {
+			err = r
+		}
+	}()
+	if err := c.Poke(scratch, code, false); err != nil {
+		return err
+	}
+	before, err := l.serial.GetModemStatusBits()
+	if err != nil {
+		return err
+	}
+	type sample struct {
+		at            time.Duration
+		cts, dsr, dcd bool
+	}
+	var samples []sample
+	done := make(chan error, 1)
+	start := time.Now()
+	go func() { _, err := c.Call(scratch, a2mon.Regs{}); done <- err }()
+	for {
+		select {
+		case err := <-done:
+			after, _ := l.serial.GetModemStatusBits()
+			low, dsrLow, dcdLow := 0, 0, 0
+			for _, s := range samples {
+				if !s.cts {
+					low++
+				}
+				if !s.dsr {
+					dsrLow++
+				}
+				if !s.dcd {
+					dcdLow++
+				}
+			}
+			fmt.Printf("command $%02X: before CTS/DSR/DCD %v/%v/%v, after %v/%v/%v; off during CALL: CTS %d DSR %d DCD %d of %d samples\n",
+				probe, before.CTS, before.DSR, before.DCD, after.CTS, after.DSR, after.DCD, low, dsrLow, dcdLow, len(samples))
+			if err != nil {
+				return err
+			}
+			if probe == 0x0A {
+				return nil // informational: which host inputs follow DTR
+			}
+			if low == 0 {
+				return errors.New("host CTS never dropped: 6551 RTS does not reach host CTS (RTS gating unavailable)")
+			}
+			return nil
+		case <-time.After(5 * time.Millisecond):
+			b, err := l.serial.GetModemStatusBits()
+			if err == nil {
+				samples = append(samples, sample{time.Since(start), b.CTS, b.DSR, b.DCD})
+			}
+		}
+	}
 }
 
 func echoOnce(c *a2mon.Client, data []byte) error {

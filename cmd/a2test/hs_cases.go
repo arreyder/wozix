@@ -40,6 +40,14 @@ func init() {
 			Env:     withEnv(),
 			Keys:    entry + "{w:2300}PRINT 2+2\n",
 			Screen:  []string{"PRINT 2+2\n4"}, MonExpect: []string{"PASS negotiate 115200", "PASS silent after confirmation"}},
+		// A request cut off mid-body at 115200, then nothing: the in-frame
+		// watchdog must restore 9600 and return to BASIC. (Found on the
+		// physical machine: an unbounded watchdog deferral kept it waiting.)
+		emuCase{Name: "a2mon-hs-truncate", Frames: 2900, Profile: "live-nmos", Monitor: true, NMOS: true, MonTool: "a2hs",
+			MonArgs: []string{"-rate", "115200", "truncate"},
+			Env:     withEnv(),
+			Keys:    entry + "{w:2300}PRINT 2+2\n",
+			Screen:  []string{"PRINT 2+2\n4"}, MonExpect: []string{"PASS negotiate 115200", "PASS truncated frame sent"}},
 		// Prepare v2 acknowledged, host never switches: the persistent
 		// pending budget (6.6-7.8 s) must roll back to 9600 BASIC.
 		emuCase{Name: "a2mon-hs-abandon", Frames: 2000, Profile: "live-nmos", Monitor: true, NMOS: true, MonTool: "a2hs",
