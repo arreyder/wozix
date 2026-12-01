@@ -13,7 +13,14 @@ export SOURCE_DATE_EPOCH ?= 1767225600
 
 CL65 := $(TC)/cc65/bin/cl65
 SIM65 := $(TC)/cc65/bin/sim65
-LLVM := $(TC)/llvm-mos/bin
+# LLVM-MOS: the pinned SDK's compiler with the integration-qualified
+# CmpZero repair (docs/integration/llvm-mos-flag-repair.md). Build it with
+# scripts/build-llvm-mos-repaired.sh; the original stays in $(TC)/llvm-mos
+# as the negative control for tests/compiler.
+LLVM := $(TC)/llvm-mos-repaired/bin
+ifeq ($(wildcard $(LLVM)/clang),)
+$(warning $(LLVM)/clang missing: run scripts/build-llvm-mos-repaired.sh (LLVM-MOS builds will fail))
+endif
 MOSSIM := $(LLVM)/mos-sim
 ACX := $(TC)/bin/acx
 GO ?= go

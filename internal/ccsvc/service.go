@@ -215,7 +215,7 @@ func (s *Service) compilerVersion(compiler string) string {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		llvmSpec := sandboxSpec{
-			ToolchainDir: filepath.Join(s.cfg.Root, "toolchains", ".install", "llvm-mos"),
+			ToolchainDir: filepath.Join(s.cfg.Root, "toolchains", ".install", "llvm-mos-repaired"),
 		}
 		if out, code := s.sandbox.Run(ctx, llvmSpec, "/toolchain/bin/mos-common-clang", []string{"--version"}); code == 0 {
 			s.llvmVer = strings.TrimSpace(strings.Split(out, "\n")[0])
@@ -554,7 +554,7 @@ func (s *Service) compile(ctx context.Context, req *Request, buildID string, src
 
 	if req.Compiler == "llvm-mos" {
 		spec = sandboxSpec{
-			ToolchainDir: filepath.Join(s.cfg.Root, "toolchains", ".install", "llvm-mos"),
+			ToolchainDir: filepath.Join(s.cfg.Root, "toolchains", ".install", "llvm-mos-repaired"),
 			SDKInclude:   filepath.Join(sdkDir, "include"),
 			SDKTarget:    filepath.Join(sdkDir, "llvm-mos"),
 			SDKLib:       libDir,
