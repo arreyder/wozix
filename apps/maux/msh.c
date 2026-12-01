@@ -1,0 +1,1474 @@
+/* msh -- compact POSIX-subset shell for maux (Apple IIe 65C02) and Linux host.
+ *
+ * 6502-engineered single-bank design ($0800-$BEFF + $D000-$FEFF LC RAM):
+ * - Zero stdio, zero realloc/fnmatch/mkstemp/stat/setenv/getcwd/termios/dir bloat.
+ * - Single "NAME=VAL" variable store (zero-copy envp for spawn).
+ * - Pointer-scanning in-place NUL-sliced execution.
+ * - Streaming pipe creation + direct maux_spawn(): up to 9 concurrent stages
+ *   within 8 fds/process, even inside scripts (slurped & closed before exec).
+ */
+#include <errno.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/wait.h>
+#ifdef MSH_HOST
+#include <dirent.h>
+#include <signal.h>
+#include <termios.h>
+#include <sys/stat.h>
+#else
+#include <maux.h>
+extern unsigned char maux_mkpath(unsigned char *dst, const char *src);
+extern unsigned char maux_path[];
+#endif
+
+extern char **environ;
+
+#ifdef __clang__
+#define NOINLINE __attribute__((noinline))
+#ifdef MSH_USE_LC
+#define LC_CODE  __attribute__((noinline, section(".lc.text")))
+#else
+#define LC_CODE  NOINLINE
+#endif
+#else
+#define NOINLINE
+#define LC_CODE
+#endif
+
+typedef unsigned char u8;
+typedef signed char   i8;
+typedef unsigned int  u16;
+
+#define QM 0x01
+#define QE 0x02
+
+#define MAX_PIPE  9
+#define MAX_ARGS  40
+#define MAX_JOBS  16
+#define MAX_HIST  8
+#define MAX_LINE  255
+
+typedef struct { char *d; u16 n, c; } SB;
+
+static NOINLINE void *xmalloc(u16 n)
+{
+    void *p = malloc(n ? n : 1);
+    if (!p) { if (write(2, "msh: oom\n", 9)) {} _exit(1); }
+    return p;
+}
+static NOINLINE char *xstrndup(const char *s, u16 n)
+{
+    char *r = xmalloc((u16)(n + 1));
+    if (n) memcpy(r, s, n);
+    r[n] = 0; return r;
+}
+static NOINLINE char *xstrdup(const char *s) { return xstrndup(s, (u16)strlen(s)); }
+static NOINLINE u8 streq(const char *a, const char *b) { return (u8)(strcmp(a, b) == 0); }
+
+static void sb_init(SB *b) { b->d = 0; b->n = b->c = 0; }
+static NOINLINE void sb_n(SB *b, const char *s, u16 n)
+{
+    if (!n) return;
+    if (b->n + n + 1 > b->c) {
+        u16 nc = (u16)(b->n + n + 33);
+        char *nd = xmalloc(nc);
+        if (b->d) { memcpy(nd, b->d, b->n); free(b->d); }
+        b->d = nd; b->c = nc;
+    }
+    memcpy(b->d + b->n, s, n);
+    b->n = (u16)(b->n + n); b->d[b->n] = 0;
+}
+static NOINLINE void sb_c(SB *b, char ch) { sb_n(b, &ch, 1); }
+static NOINLINE void sb_s(SB *b, const char *s) { sb_n(b, s, (u16)strlen(s)); }
+static NOINLINE char *sb_take(SB *b) { return b->d ? b->d : xstrdup(""); }
+
+static NOINLINE void outn(int fd, const char *s, u16 n)
+{
+    while (n) { int w = write(fd, s, n); if (w <= 0) break; s += w; n = (u16)(n - (u16)w); }
+}
+static NOINLINE void outs(int fd, const char *s) { outn(fd, s, (u16)strlen(s)); }
+static NOINLINE void err2(const char *a, const char *b) { outs(2, "msh: "); outs(2, a); outs(2, b); outn(2, "\n", 1); }
+
+static NOINLINE u8 is_id(char c)
+{
+    return (u8)((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_');
+}
+static u8 is_ws(char c) { return (u8)(c == ' ' || c == '\t'); }
+static NOINLINE u8 is_sep(char c) { return (u8)(!c || strchr(" \t\n;&|()", c) != 0); }
+
+static NOINLINE int parse_int(const char *s)
+{
+    int v = 0; u8 neg = 0;
+    while (is_ws(*s)) ++s;
+    if (*s == '-') { neg = 1; ++s; } else if (*s == '+') ++s;
+    while (*s >= '0' && *s <= '9') v = v * 10 + (*s++ - '0');
+    return neg ? -v : v;
+}
+static NOINLINE void int_str(int v, char *buf)
+{
+    char t[8]; u8 n = 0, p = 0; u16 u;
+    if (v < 0) { buf[p++] = '-'; u = (u16)(-(v + 1)) + 1; } else u = (u16)v;
+    do { t[n++] = (char)('0' + (u % 10)); u /= 10; } while (u);
+    while (n) buf[p++] = t[--n];
+    buf[p] = 0;
+}
+
+static NOINLINE u8 pmatch(const char *p, const char *s)
+{
+    while (*p) {
+        if (*p == '*') {
+            while (*p == '*') ++p;
+            if (!*p) return 1;
+            do { if (pmatch(p, s)) return 1; } while (*s++);
+            return 0;
+        }
+        if (!*s) return 0;
+        if (*p == '?') { ++p; ++s; continue; }
+        if (*p == '[') {
+            u8 neg = 0, ok = 0; const char *q = p + 1;
+            if (*q == '!' || *q == '^') { neg = 1; ++q; }
+            while (*q && *q != ']') {
+                if (q[1] == '-' && q[2] && q[2] != ']') {
+                    if ((u8)*s >= (u8)q[0] && (u8)*s <= (u8)q[2]) ok = 1;
+                    q += 3;
+                } else { if (*s == *q) ok = 1; ++q; }
+            }
+            if (!*q) { if (*s != '[') return 0; ++p; ++s; continue; }
+            if (ok == neg) return 0;
+            p = q + 1; ++s; continue;
+        }
+        if (*p == '\\' && p[1]) ++p;
+        if (*p != *s) return 0;
+        ++p; ++s;
+    }
+    return (u8)(*s == 0);
+}
+
+/* ---- Raw directory walker ---- */
+static NOINLINE void dir_walk(const char *dir, void (*cb)(const char *name))
+{
+#ifdef MSH_HOST
+    DIR *dp = opendir(dir); struct dirent *de;
+    if (!dp) return;
+    while ((de = readdir(dp)) != 0) cb(de->d_name);
+    closedir(dp);
+#else
+    int fd = open(dir, O_RDONLY);
+    u8 *blk, entlen, epb, slot; u16 fcnt, seen = 0;
+    if (fd < 0) return;
+    blk = xmalloc(512);
+    if (read(fd, blk, 512) != 512 || (blk[4] & 0xF0) < 0xE0) { free(blk); close(fd); return; }
+    entlen = blk[0x23]; epb = blk[0x24]; fcnt = (u16)(blk[0x25] | ((u16)blk[0x26] << 8)); slot = 1;
+    while (seen < fcnt) {
+        static char dnm[16]; u8 *e, n, i;
+        if (slot >= epb) { if (read(fd, blk, 512) != 512) break; slot = 0; }
+        e = blk + 4 + (u16)slot * entlen; ++slot;
+        if (!(e[0] & 0xF0)) continue;
+        ++seen; n = (u8)(e[0] & 0x0F);
+        for (i = 0; i < n; ++i) { char c = (char)(e[1 + i] & 0x7F); dnm[i] = (c >= 'A' && c <= 'Z') ? (char)(c | 0x20) : c; }
+        dnm[n] = 0; cb(dnm);
+    }
+    free(blk); close(fd);
+#endif
+}
+
+/* ---- Shell state ---- */
+typedef struct Var { char *kv; u8 exp; struct Var *next; } Var;
+typedef struct Fn  { char *name, *body; struct Fn *next; } Fn;
+
+static Var *vars;
+static Fn  *funcs;
+static pid_t jpids[MAX_JOBS];
+static char *hist[MAX_HIST];
+static u8 hcnt;
+
+static char *arg0 = "msh";
+static char **pos_av;
+static int pos_ac, last_rc, exit_code, ret_code;
+static pid_t last_bg;
+static u8 opt_e, is_tty, in_cond;
+static u8 exiting, returning, brk_n, cont_n, loop_dep, func_dep, hd_seq;
+static char cmd_path[65];
+static char id_buf[32];
+static char line_buf[MAX_LINE + 2];
+static char fbuf[256];
+static char *env_tab[64];
+
+static NOINLINE const char *copy_id(const char *s, const char *lim)
+{
+    u8 n = 0;
+    while (s < lim && is_id(*s) && n < 31) id_buf[n++] = *s++;
+    id_buf[n] = 0; return s;
+}
+static u8 valid_name(const char *s, const char *e)
+{
+    if (s >= e || (*s >= '0' && *s <= '9') || !is_id(*s)) return 0;
+    while (++s < e) if (!is_id(*s)) return 0;
+    return 1;
+}
+static NOINLINE Var *vfind_n(const char *nm, u16 nl)
+{
+    Var *v = vars;
+    while (v) { if (!strncmp(v->kv, nm, nl) && v->kv[nl] == '=') return v; v = v->next; }
+    return 0;
+}
+static NOINLINE const char *vget(const char *nm)
+{
+    u16 nl = (u16)strlen(nm); Var *v = vfind_n(nm, nl);
+    return v ? v->kv + nl + 1 : 0;
+}
+static NOINLINE void vset_kv(const char *kv, u16 nl, i8 exp)
+{
+    Var *v = vfind_n(kv, nl);
+    if (v) { free(v->kv); v->kv = xstrdup(kv); if (exp) v->exp = (u8)(exp > 0); }
+    else { v = xmalloc(sizeof(Var)); v->kv = xstrdup(kv); v->exp = (u8)(exp > 0); v->next = vars; vars = v; }
+}
+static NOINLINE void vset(const char *nm, const char *val, i8 exp)
+{
+    u16 nl = (u16)strlen(nm), vl;
+    if (!val) { Var *v = vfind_n(nm, nl); if (v) { if (exp) v->exp = (u8)(exp > 0); return; } val = ""; }
+    vl = (u16)strlen(val);
+    {
+        char *kv = xmalloc((u16)(nl + vl + 2));
+        memcpy(kv, nm, nl); kv[nl] = '='; memcpy(kv + nl + 1, val, vl + 1);
+        vset_kv(kv, nl, exp); free(kv);
+    }
+}
+static NOINLINE void vunset(const char *nm)
+{
+    u16 nl = (u16)strlen(nm); Var **pp = &vars;
+    while (*pp) {
+        if (!strncmp((*pp)->kv, nm, nl) && (*pp)->kv[nl] == '=') { Var *v = *pp; *pp = v->next; free(v->kv); free(v); return; }
+        pp = &(*pp)->next;
+    }
+}
+static NOINLINE u8 build_envp(void)
+{
+    u8 i = 0; Var *v;
+    for (v = vars; v && i < 55; v = v->next) if (v->exp) env_tab[i++] = v->kv;
+    env_tab[i] = 0; return i;
+}
+static NOINLINE void free_elems(char **v, int n) { while (n > 0) free(v[--n]); }
+
+static NOINLINE Fn *ffind(const char *nm)
+{
+    Fn *f = funcs;
+    while (f) { if (streq(f->name, nm)) return f; f = f->next; }
+    return 0;
+}
+static NOINLINE void fset(const char *nm, const char *body)
+{
+    Fn *f = ffind(nm);
+    if (f) { free(f->body); f->body = xstrdup(body); return; }
+    f = xmalloc(sizeof(Fn)); f->name = xstrdup(nm); f->body = xstrdup(body);
+    f->next = funcs; funcs = f;
+}
+
+static NOINLINE i8 file_kind(const char *path, u8 *nonempty)
+{
+#ifdef MSH_HOST
+    struct stat st;
+    if (stat(path, &st) != 0) return 0;
+    if (nonempty) *nonempty = (u8)(st.st_size > 0);
+    return S_ISDIR(st.st_mode) ? 2 : 1;
+#else
+    u8 gfi[18];
+    if (maux_mkpath(maux_path, path) != 0) return 0;
+    gfi[0] = 10; gfi[1] = (u8)(u16)maux_path; gfi[2] = (u8)((u16)maux_path >> 8);
+    if (maux_syscall(0xC4, gfi) != 0) return 0;
+    if (gfi[4] == 0x0F || gfi[7] == 0x0D || gfi[7] == 0x0F) { if (nonempty) *nonempty = 1; return 2; }
+    if (nonempty) {
+        int fd = open(path, O_RDONLY); *nonempty = 0;
+        if (fd >= 0) { if (lseek(fd, 0, SEEK_END) > 0) *nonempty = 1; close(fd); }
+    }
+    return 1;
+#endif
+}
+
+static NOINLINE u8 find_cmd(const char *cmd, char *out)
+{
+    const char *p;
+    if (!cmd || !*cmd) return 0;
+    if (strchr(cmd, '/')) { strcpy(out, cmd); return (u8)(file_kind(out, 0) == 1); }
+    p = vget("PATH"); if (!p || !*p) p = "/bin";
+    while (*p) {
+        u8 k = 0;
+        while (*p && *p != ':' && k < 48) out[k++] = *p++;
+        if (k && out[k - 1] != '/') out[k++] = '/';
+        strcpy(out + k, cmd);
+        if (file_kind(out, 0) == 1) return 1;
+        if (*p == ':') ++p;
+    }
+    return 0;
+}
+
+static NOINLINE char *slurp_fd(int fd)
+{
+    SB b; int n; sb_init(&b);
+    while ((n = read(fd, fbuf, 128)) > 0) {
+#ifndef MSH_HOST
+        if (fd >= 3) {
+            u8 i;
+            for (i = 0; i < (u8)n; ++i) {
+                char c = (char)(fbuf[i] & 0x7F);
+                fbuf[i] = (c == '\r') ? '\n' : c;
+            }
+        }
+#endif
+        sb_n(&b, fbuf, (u16)n);
+    }
+    return sb_take(&b);
+}
+
+static int eval_str(char *s);
+static char *expand_nosplit(const char *w, u8 hd);
+
+#ifdef MSH_USE_LC
+extern char __maux_lc_lma[], __maux_lc_vma[], __maux_lc_size[];
+static const char *self_path = "/bin/msh";
+static NOINLINE void maux_lc_reload(void)
+{
+    int fd = open(self_path, O_RDONLY);
+    u16 rem = (u16)__maux_lc_size, off = 0;
+    u8 *dst = (u8 *)__maux_lc_vma;
+    volatile u8 *lc = (volatile u8 *)0xC08B;
+    (void)*lc; (void)*lc;
+    if (fd < 0) _exit(126);
+    lseek(fd, (off_t)((u16)__maux_lc_lma - 0x0800), SEEK_SET);
+    while (rem) {
+        int n = read(fd, fbuf, rem > 128 ? 128 : rem);
+        if (n <= 0) break;
+        memcpy(dst + off, fbuf, (u16)n);
+        off = (u16)(off + (u16)n); rem = (u16)(rem - (u16)n);
+    }
+    close(fd);
+}
+static NOINLINE pid_t msh_fork(void)
+{
+    pid_t p = fork();
+    if (p == 0) maux_lc_reload();
+    return p;
+}
+#else
+#define msh_fork() fork()
+#endif
+
+/* ---- Arithmetic $(( ... )) (LC) ---- */
+static const char *ap;
+static int a_prec(u8 minp);
+static LC_CODE int a_atom(void)
+{
+    int v; while (*ap == ' ' || *ap == '\t' || *ap == '\n') ++ap;
+    if (*ap == '(') { ++ap; v = a_prec(1); while (*ap == ' ' || *ap == '\t') ++ap; if (*ap == ')') ++ap; return v; }
+    if (*ap == '+' || *ap == '-' || *ap == '!') {
+        char op = *ap++; v = a_atom();
+        return op == '-' ? -v : op == '!' ? !v : v;
+    }
+    if (*ap >= '0' && *ap <= '9') { v = 0; while (*ap >= '0' && *ap <= '9') v = v * 10 + (*ap++ - '0'); return v; }
+    if (is_id(*ap)) { const char *s; ap = copy_id(ap, ap + 31); s = vget(id_buf); return s ? parse_int(s) : 0; }
+    return 0;
+}
+static LC_CODE int a_prec(u8 minp)
+{
+    static const char ops[] = "==\1!=\2<=\3>=\4<\0\5>\0\6+\0\7-\0\10*\0\11/\0\12%\0\13";
+    static const u8 prs[] = { 0, 1, 1, 2, 2, 2, 2, 3, 3, 4, 4, 4 };
+    int l = a_atom();
+    for (;;) {
+        const char *q; u8 op = 0, adv = 1; int r;
+        while (*ap == ' ' || *ap == '\t' || *ap == '\n') ++ap;
+        for (q = ops; *q; q += 3)
+            if (ap[0] == q[0] && (!q[1] || ap[1] == q[1])) { op = (u8)q[2]; adv = (u8)(q[1] ? 2 : 1); break; }
+        if (!op || prs[op] < minp) break;
+        ap += adv; r = a_prec((u8)(prs[op] + 1));
+        if (op == 1) l = (l == r); else if (op == 2) l = (l != r);
+        else if (op == 3) l = (l <= r); else if (op == 4) l = (l >= r);
+        else if (op == 5) l = (l < r);  else if (op == 6) l = (l > r);
+        else if (op == 7) l += r;       else if (op == 8) l -= r;
+        else if (op == 9) l *= r;
+        else if (op == 10) l = r ? l / r : 0;
+        else l = r ? l % r : 0;
+    }
+    return l;
+}
+
+/* ---- Command substitution ---- */
+static NOINLINE char *run_cmdsubst(const char *cmd, u16 len)
+{
+    int pfd[2]; pid_t pid; char *res; u16 n; int st = 0;
+    if (pipe(pfd) < 0) return xstrdup("");
+    pid = msh_fork();
+    if (pid < 0) { close(pfd[0]); close(pfd[1]); return xstrdup(""); }
+    if (pid == 0) {
+        char *cp = xstrndup(cmd, len);
+        close(pfd[0]); dup2(pfd[1], 1); close(pfd[1]);
+        is_tty = 0; _exit(eval_str(cp));
+    }
+    close(pfd[1]); res = slurp_fd(pfd[0]); close(pfd[0]);
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    last_rc = WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+    n = (u16)strlen(res); while (n > 0 && res[n - 1] == '\n') res[--n] = 0;
+    return res;
+}
+
+/* ---- Atom scanner & expansion ---- */
+static NOINLINE const char *skip_atom(const char *p)
+{
+    if (*p == '\\' && p[1]) return p + 2;
+    if (*p == '\'') { ++p; while (*p && *p != '\'') ++p; return *p ? p + 1 : p; }
+    if (*p == '"') {
+        ++p;
+        while (*p && *p != '"') {
+            if (*p == '\\' && p[1]) p += 2;
+            else if (*p == '$' && p[1] == '(') p = skip_atom(p);
+            else ++p;
+        }
+        return *p ? p + 1 : p;
+    }
+    if (*p == '$' && (p[1] == '(' || p[1] == '{')) {
+        char op = p[1], cl = (char)(op == '(' ? ')' : '}'); u8 d = 1; p += 2;
+        while (*p && d) {
+            if (*p == '\'' || *p == '"' || *p == '\\') { p = skip_atom(p); continue; }
+            if (*p == op) ++d; else if (*p == cl) --d;
+            ++p;
+        }
+        return p;
+    }
+    return *p ? p + 1 : p;
+}
+
+static NOINLINE void sb_q(SB *b, const char *s, u8 q)
+{
+    if (!q) { sb_s(b, s); return; }
+    while (*s) { sb_c(b, QM); sb_c(b, *s++); }
+}
+
+static NOINLINE const char *get_spec(char c, char *nb, char **al)
+{
+    int i; SB b; *al = 0;
+    if (c == '?') { int_str(last_rc, nb); return nb; }
+    if (c == '$') { int_str((int)getpid(), nb); return nb; }
+    if (c == '!') { if (!last_bg) return ""; int_str((int)last_bg, nb); return nb; }
+    if (c == '#') { int_str(pos_ac, nb); return nb; }
+    if (c == '0') return arg0;
+    if (c >= '1' && c <= '9') { i = c - '1'; return (i < pos_ac) ? pos_av[i] : ""; }
+    if (c == '*' || c == '@') {
+        sb_init(&b);
+        for (i = 0; i < pos_ac; ++i) { if (i) sb_c(&b, ' '); sb_s(&b, pos_av[i]); }
+        *al = sb_take(&b); return *al;
+    }
+    return 0;
+}
+
+static LC_CODE const char *exp_dollar(SB *b, const char *s, u8 dq, u8 mark)
+{
+    char nb[12], *al = 0; const char *v; u8 q = (u8)(dq && mark);
+    if (s[1] == '(' && s[2] == '(') {
+        const char *p = s + 3; u8 d = 2; char *sub, *ex;
+        while (*p && d) { if (*p == '(') ++d; else if (*p == ')') { --d; if (!d) break; } ++p; }
+        sub = xstrndup(s + 3, (u16)(p > s + 3 ? (u16)(p - s - 4) : 0));
+        ex = expand_nosplit(sub, 1); free(sub);
+        ap = ex; int_str(a_prec(1), nb); free(ex);
+        sb_q(b, nb, q); return *p ? p + 1 : p;
+    }
+    if (s[1] == '(') {
+        const char *end = skip_atom(s);
+        char *res = run_cmdsubst(s + 2, (u16)(end > s + 3 ? (u16)(end - s - 3) : 0));
+        sb_q(b, res, q); free(res); return end;
+    }
+    if (s[1] == '{') {
+        const char *end = skip_atom(s), *lim = (end > s && end[-1] == '}') ? end - 1 : end, *p = s + 2;
+        u8 getlen = 0, colon = 0; char op = 0, *nm = 0; const char *out = 0; char *own = 0;
+        if (p < lim && *p == '#' && p + 1 < lim) { getlen = 1; ++p; }
+        if (p < lim && !is_id(*p)) { id_buf[0] = *p++; id_buf[1] = 0; }
+        else p = copy_id(p, lim);
+        v = !id_buf[1] ? get_spec(id_buf[0], nb, &al) : 0;
+        if (!v) v = vget(id_buf);
+        if (getlen) { int_str(v ? (int)strlen(v) : 0, nb); out = nb; }
+        else if (p < lim) {
+            u8 empty; char *w;
+            if (*p == ':') { colon = 1; ++p; }
+            if (p < lim) op = *p++;
+            empty = (u8)(!v || (colon && !*v));
+            w = xstrndup(p, (u16)(lim - p));
+            if (op == '=' && empty) nm = xstrdup(id_buf);
+            if (op == '+' ? !empty : empty) own = expand_nosplit(w, 0);
+            free(w);
+            if (op == '+') out = empty ? 0 : own;
+            else { if (nm) { vset(nm, own, 0); free(nm); } out = empty ? own : v; }
+        } else out = v;
+        if (out) sb_q(b, out, q);
+        free(own); free(al); return end;
+    }
+    if ((v = get_spec(s[1], nb, &al)) != 0) { sb_q(b, v, q); free(al); return s + 2; }
+    if (is_id(s[1]) && !(s[1] >= '0' && s[1] <= '9')) {
+        const char *p = copy_id(s + 1, s + 32);
+        v = vget(id_buf); if (v) sb_q(b, v, q);
+        return p;
+    }
+    if (q) sb_c(b, QM);
+    sb_c(b, '$'); return s + 1;
+}
+
+static NOINLINE void expand_into(SB *b, const char *p, u8 hd)
+{
+    u8 sq = 0, dq = 0, mark = (u8)!hd;
+    while (*p) {
+        char c = *p;
+        if (!hd && !dq && c == '\'') { sq = (u8)!sq; ++p; if (!sq && !b->n) sb_c(b, QE); continue; }
+        if (sq) { if (mark) sb_c(b, QM); sb_c(b, c); ++p; continue; }
+        if (!hd && c == '"') { dq = (u8)!dq; ++p; if (!dq && !b->n) sb_c(b, QE); continue; }
+        if (c == '\\' && p[1]) {
+            char nx = p[1];
+            if ((!dq && !hd) || nx == '$' || nx == '"' || nx == '\\') {
+                if (mark) sb_c(b, QM);
+                sb_c(b, nx); p += 2; continue;
+            }
+        }
+        if (c == '$') { p = exp_dollar(b, p, (u8)(dq || hd), mark); continue; }
+        if (dq && mark) sb_c(b, QM);
+        sb_c(b, c); ++p;
+    }
+}
+
+static NOINLINE char *unmark_ip(char *s)
+{
+    char *r = s, *w = s;
+    while (*r) { if (*r == QE) { ++r; continue; } if (*r == QM && r[1]) ++r; *w++ = *r++; }
+    *w = 0; return s;
+}
+static NOINLINE char *expand_nosplit(const char *w, u8 hd)
+{
+    SB b; char *raw; sb_init(&b); expand_into(&b, w, hd);
+    raw = sb_take(&b); return hd ? raw : unmark_ip(raw);
+}
+
+static void add_arg(char **av, int *ac, char *v) { if (*ac < MAX_ARGS) av[(*ac)++] = v; else free(v); }
+
+static struct { const char *base, *dir; char **av; int *ac; u8 has_sl; } gctx;
+static NOINLINE void glob_cb(const char *nm)
+{
+    if ((nm[0] == '.' && gctx.base[0] != '.') || !pmatch(gctx.base, nm)) return;
+    if (gctx.has_sl) {
+        u16 dl = (u16)strlen(gctx.dir), nl = (u16)strlen(nm);
+        char *r = xmalloc((u16)(dl + nl + 2));
+        strcpy(r, gctx.dir); if (r[dl - 1] != '/') r[dl++] = '/';
+        strcpy(r + dl, nm); add_arg(gctx.av, gctx.ac, r);
+    } else add_arg(gctx.av, gctx.ac, xstrdup(nm));
+}
+
+static char gpat[128];
+static NOINLINE void glob_field(const char *m, char **av, int *ac)
+{
+    u8 has_glob = 0, pn = 0; const char *p; char *sl;
+    int s0 = *ac, i, j;
+    for (p = m; *p && pn < 125; ++p) {
+        if (*p == QE) continue;
+        if (*p == QM && p[1]) { gpat[pn++] = '\\'; gpat[pn++] = p[1]; ++p; continue; }
+        if (*p == '*' || *p == '?' || *p == '[') has_glob = 1;
+        gpat[pn++] = *p;
+    }
+    gpat[pn] = 0;
+    if (has_glob) {
+        sl = strrchr(gpat, '/');
+        if (sl) { *sl = 0; gctx.dir = (sl == gpat) ? "/" : gpat; gctx.base = sl + 1; gctx.has_sl = 1; }
+        else { gctx.dir = "."; gctx.base = gpat; gctx.has_sl = 0; }
+        gctx.av = av; gctx.ac = ac;
+        dir_walk(gctx.dir, glob_cb);
+    }
+    if (*ac == s0) { add_arg(av, ac, unmark_ip(xstrdup(m))); return; }
+    for (i = s0; i < *ac; ++i)
+        for (j = i + 1; j < *ac; ++j)
+            if (strcmp(av[i], av[j]) > 0) { char *t = av[i]; av[i] = av[j]; av[j] = t; }
+}
+
+static NOINLINE void expand_words(char **words, u8 nw, char **av, int *ac)
+{
+    const char *ifs = vget("IFS"); u8 w;
+    if (!ifs) ifs = " \t\n";
+    for (w = 0; w < nw; ++w) {
+        SB b; char *m; const char *p; u8 fn = 0, has = 0;
+        sb_init(&b); expand_into(&b, words[w], 0); m = sb_take(&b);
+        if (!*ifs) { if (*m) glob_field(m, av, ac); free(m); continue; }
+        for (p = m; *p; ++p) {
+            if (*p == QE) { has = 1; continue; }
+            if (*p == QM && p[1]) { if (fn < 253) { fbuf[fn++] = QM; fbuf[fn++] = p[1]; } has = 1; ++p; continue; }
+            if (strchr(ifs, *p)) { if (has) { fbuf[fn] = 0; glob_field(fbuf, av, ac); fn = has = 0; } continue; }
+            if (fn < 254) fbuf[fn++] = *p;
+            has = 1;
+        }
+        if (has) { fbuf[fn] = 0; glob_field(fbuf, av, ac); }
+        free(m);
+    }
+    av[*ac] = 0;
+}
+
+/* ---- Redirections & Spawn ---- */
+typedef struct { u8 kind, fd, hexp; char *word; } Redir;
+typedef struct { i8 fd, sav; } SvFd;
+typedef struct { char *words[MAX_ARGS]; u8 nw; char *assigns[8]; u8 na; Redir redirs[6]; u8 nr; } SCmd;
+
+#ifndef MSH_HOST
+static char hd_tmps[4][16];
+static u8 hd_ntmp;
+static void clean_tmps(void) { while (hd_ntmp) unlink(hd_tmps[--hd_ntmp]); }
+#else
+static void clean_tmps(void) {}
+#endif
+
+static NOINLINE int open_hd(const Redir *r)
+{
+    static const char hx[] = "0123456789ABCDEF";
+    char tmpl[12]; u8 k = (u8)(((u8)getpid() << 4) | (hd_seq++ & 15));
+    char *body = r->hexp ? expand_nosplit(r->word ? r->word : "", 1) : xstrdup(r->word ? r->word : "");
+    int fd;
+    strcpy(tmpl, "/tmp/HD00"); tmpl[7] = hx[k >> 4]; tmpl[8] = hx[k & 15];
+    fd = open(tmpl, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) { free(body); return -1; }
+#ifndef MSH_HOST
+    {
+        char *p = body;
+        while (*p) { *p = (char)((*p == '\n' ? '\r' : *p) | 0x80); ++p; }
+        outn(fd, body, (u16)(p - body));
+        if (hd_ntmp < 4) strcpy(hd_tmps[hd_ntmp++], tmpl);
+    }
+#else
+    outs(fd, body); unlink(tmpl);
+#endif
+    free(body); lseek(fd, 0, SEEK_SET); return fd;
+}
+
+static NOINLINE void restore_sv(SvFd *sv, u8 n)
+{
+    while (n--) { if (sv[n].sav >= 0) { dup2(sv[n].sav, sv[n].fd); close(sv[n].sav); } else close(sv[n].fd); }
+    clean_tmps();
+}
+
+static NOINLINE int open_redir(const Redir *r, i8 *dup_src)
+{
+    char *t; int fd;
+    if (r->kind == 5) return open_hd(r);
+    t = expand_nosplit(r->word, 0);
+    if (r->kind == 3 || r->kind == 4) {
+        if (streq(t, "-")) { free(t); return -2; }
+        *dup_src = (i8)parse_int(t); free(t); return -3;
+    }
+    fd = open(t, r->kind == 0 ? O_RDONLY : (O_WRONLY | O_CREAT | (r->kind == 2 ? O_APPEND : O_TRUNC)), 0666);
+    if (fd < 0) err2(t, ": cannot open");
+    free(t); return fd;
+}
+
+static NOINLINE i8 apply_redirs(Redir *rs, u8 nr, SvFd *sv, u8 *nsv)
+{
+    u8 i;
+    for (i = 0; i < nr; ++i) {
+        Redir *r = &rs[i]; i8 ds = 0; int fd;
+        if (sv && *nsv < 8) {
+            u8 k, seen = 0;
+            for (k = 0; k < *nsv; ++k) if (sv[k].fd == (i8)r->fd) seen = 1;
+            if (!seen) { sv[*nsv].fd = (i8)r->fd; sv[*nsv].sav = (i8)dup(r->fd); ++(*nsv); }
+        }
+        fd = open_redir(r, &ds);
+        if (fd == -1) return -1;
+        if (fd == -2) { close(r->fd); continue; }
+        if (fd == -3) { fd = dup(ds); if (fd < 0) { err2("bad fd", ""); return -1; } }
+        if (fd != r->fd) { dup2(fd, r->fd); close(fd); }
+    }
+    return 0;
+}
+
+static struct { i8 in_fd, out_fd, c1; Redir *rs; u8 nr; } sp_ctx;
+#ifndef MSH_HOST
+static u8 fd_acts[37], fd_na;
+static NOINLINE void add_act(u8 op, u8 dst, u8 src)
+{
+    if (fd_na <= 33) { fd_acts[fd_na++] = op; fd_acts[fd_na++] = dst; fd_acts[fd_na++] = src; }
+}
+static NOINLINE void add_dupclose(u8 dst, u8 src) { add_act(MAUX_FDACT_DUP, dst, src); add_act(MAUX_FDACT_CLOSE, src, 0); }
+#endif
+
+static NOINLINE pid_t spawn_ext(const char *path, char **argv, char **envp)
+{
+#ifndef MSH_HOST
+    int opened[6]; u8 no = 0, i; pid_t pid; fd_na = 0;
+    if (sp_ctx.c1 >= 0) add_act(MAUX_FDACT_CLOSE, (u8)sp_ctx.c1, 0);
+    if (sp_ctx.in_fd >= 0 && sp_ctx.in_fd != 0) add_dupclose(0, (u8)sp_ctx.in_fd);
+    if (sp_ctx.out_fd >= 0 && sp_ctx.out_fd != 1) add_dupclose(1, (u8)sp_ctx.out_fd);
+    for (i = 0; i < sp_ctx.nr; ++i) {
+        Redir *r = &sp_ctx.rs[i]; i8 ds = 0; int fd = open_redir(r, &ds);
+        if (fd == -1) goto fail;
+        if (fd == -2) { add_act(MAUX_FDACT_CLOSE, r->fd, 0); continue; }
+        if (fd == -3) { add_act(MAUX_FDACT_DUP, r->fd, (u8)ds); continue; }
+        opened[no++] = fd;
+        if (fd != r->fd) add_dupclose(r->fd, (u8)fd);
+    }
+    fd_acts[fd_na] = MAUX_FDACT_END;
+    pid = maux_spawn(path, argv, fd_na ? fd_acts : 0, envp);
+    while (no) close(opened[--no]);
+    return pid;
+fail:
+    while (no) close(opened[--no]);
+    return -1;
+#else
+    pid_t pid = fork();
+    if (pid <= 0) {
+        if (pid < 0) return -1;
+        if (sp_ctx.c1 >= 0) close(sp_ctx.c1);
+        if (sp_ctx.in_fd >= 0 && sp_ctx.in_fd != 0) { dup2(sp_ctx.in_fd, 0); close(sp_ctx.in_fd); }
+        if (sp_ctx.out_fd >= 0 && sp_ctx.out_fd != 1) { dup2(sp_ctx.out_fd, 1); close(sp_ctx.out_fd); }
+        if (apply_redirs(sp_ctx.rs, sp_ctx.nr, 0, 0) < 0) _exit(1);
+        execve(path, argv, envp); _exit(126);
+    }
+    return pid;
+#endif
+}
+
+static NOINLINE int wait_one(pid_t pid)
+{
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0) if (errno != EINTR) return 127;
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 128;
+}
+static NOINLINE void add_job(pid_t pid)
+{
+    u8 i; last_bg = pid;
+    for (i = 0; i < MAX_JOBS; ++i) if (!jpids[i]) { jpids[i] = pid; return; }
+}
+static NOINLINE void reap_jobs(void)
+{
+    u8 i; int st;
+    for (i = 0; i < MAX_JOBS; ++i)
+        if (jpids[i] && waitpid(jpids[i], &st, WNOHANG) > 0) jpids[i] = 0;
+}
+
+/* ---- Builtins (LC) ---- */
+enum {
+    BI_COLON, BI_TRUE, BI_FALSE, BI_CD, BI_EXPORT, BI_UNSET,
+    BI_SET, BI_SHIFT, BI_EXIT, BI_RET, BI_BRK, BI_CONT, BI_EVAL, BI_DOT,
+    BI_READ, BI_TEST, BI_WAIT, BI_EXEC
+};
+static const char bi_names[] =
+    ":\0true\0false\0cd\0export\0unset\0set\0shift\0exit\0return\0"
+    "break\0continue\0eval\0.\0read\0test\0wait\0exec\0";
+
+static NOINLINE i8 find_builtin(const char *s)
+{
+    const char *p = bi_names; i8 id = 0;
+    if (s[0] == '[' && !s[1]) return BI_TEST;
+    while (*p) { if (streq(s, p)) return id; p += strlen(p) + 1; ++id; }
+    return -1;
+}
+
+static LC_CODE int bi_test(int ac, char **av)
+{
+    int n = ac - 1; u8 neg = 0, r = 0, ne = 0; const char *a, *op, *b; i8 fk;
+    if (av[0][0] == '[') { if (n < 1 || !streq(av[n], "]")) return 2; --n; }
+    ++av;
+    while (n > 0 && av[0][0] == '!' && !av[0][1]) { neg = (u8)!neg; ++av; --n; }
+    if (n == 1) r = (u8)(*av[0] != 0);
+    else if (n == 2 && av[0][0] == '-') {
+        char c = av[0][1]; b = av[1];
+        if (c == 'z') r = (u8)(*b == 0);
+        else if (c == 'n') r = (u8)(*b != 0);
+        else { fk = file_kind(b, &ne); r = (u8)(c == 'f' ? fk == 1 : c == 'd' ? fk == 2 : c == 's' ? (fk > 0 && ne) : fk > 0); }
+    } else if (n >= 3) {
+        a = av[0]; op = av[1]; b = av[2];
+        if (op[0] == '=') r = streq(a, b);
+        else if (op[0] == '!') r = (u8)!streq(a, b);
+        else if (op[0] == '-') {
+            int x = parse_int(a), y = parse_int(b); char c1 = op[1], c2 = op[2];
+            r = (u8)(c1 == 'e' ? x == y : c1 == 'n' ? x != y :
+                     c1 == 'l' ? (c2 == 't' ? x < y : x <= y) :
+                     c1 == 'g' ? (c2 == 't' ? x > y : x >= y) : 0);
+        }
+    }
+    return (r ^ neg) ? 0 : 1;
+}
+
+static LC_CODE int bi_read(int ac, char **av)
+{
+    u8 n = 0; int i = 1; char ch, *p;
+    if (i < ac && streq(av[i], "-r")) ++i;
+    for (;;) {
+        if (read(0, &ch, 1) <= 0) { if (!n) return 1; break; }
+        if (ch == '\r') continue;
+        if (ch == '\n') break;
+        if (n < 254) fbuf[n++] = ch;
+    }
+    fbuf[n] = 0; p = fbuf;
+    if (i >= ac) vset("REPLY", p, 0);
+    else for (; i < ac; ++i) {
+        while (is_ws(*p)) ++p;
+        if (i == ac - 1) { u8 l = (u8)strlen(p); while (l && is_ws(p[l - 1])) p[--l] = 0; vset(av[i], p, 0); }
+        else { char *st = p; while (*p && !is_ws(*p)) ++p; if (*p) *p++ = 0; vset(av[i], st, 0); }
+    }
+    return 0;
+}
+
+static LC_CODE int run_builtin(i8 id, int ac, char **av)
+{
+    int i;
+    switch (id) {
+    case BI_COLON: case BI_TRUE: return 0;
+    case BI_FALSE: return 1;
+    case BI_CD: {
+        const char *d = ac > 1 ? av[1] : vget("HOME");
+        if (!d || !*d) d = "/";
+        if (chdir(d) < 0) { err2("cd: ", d); return 1; }
+        return 0;
+    }
+    case BI_EXPORT:
+        if (ac == 1) { Var *v; for (v = vars; v; v = v->next) if (v->exp) { outs(1, v->kv); outn(1, "\n", 1); } return 0; }
+        for (i = 1; i < ac; ++i) { char *eq = strchr(av[i], '='); if (eq) vset_kv(av[i], (u16)(eq - av[i]), 1); else vset(av[i], 0, 1); }
+        return 0;
+    case BI_UNSET: for (i = 1; i < ac; ++i) vunset(av[i]); return 0;
+    case BI_SET:
+        if (ac > 1 && (av[1][0] == '-' || av[1][0] == '+') && av[1][1] == 'e') opt_e = (u8)(av[1][0] == '-');
+        return 0;
+    case BI_SHIFT: { int n = ac > 1 ? parse_int(av[1]) : 1; if (n < 0 || n > pos_ac) return 1; pos_av += n; pos_ac -= n; return 0; }
+    case BI_EXIT: case BI_RET: {
+        int c = ac > 1 ? parse_int(av[1]) : last_rc;
+        if (id == BI_RET && func_dep) { returning = 1; ret_code = c; } else { exiting = 1; exit_code = c; }
+        return c;
+    }
+    case BI_BRK: case BI_CONT:
+        if (loop_dep) { u8 n = (u8)(ac > 1 ? parse_int(av[1]) : 1); if (id == BI_BRK) brk_n = n; else cont_n = n; }
+        return 0;
+    case BI_EVAL: {
+        SB b; int r; if (ac < 2) return 0;
+        sb_init(&b); for (i = 1; i < ac; ++i) { if (i > 1) sb_c(&b, ' '); sb_s(&b, av[i]); }
+        r = eval_str(b.d); free(b.d); return r;
+    }
+    case BI_DOT: {
+        int fd, r; char *src; if (ac < 2) return 1;
+        fd = open(av[1], O_RDONLY); if (fd < 0) { err2(".: ", av[1]); return 1; }
+        src = slurp_fd(fd); close(fd); r = eval_str(src); free(src); return r;
+    }
+    case BI_READ: return bi_read(ac, av);
+    case BI_TEST: return bi_test(ac, av);
+    case BI_WAIT: {
+        int rc = 0; u8 j;
+        if (ac == 1) {
+            for (j = 0; j < MAX_JOBS; ++j) if (jpids[j]) { wait_one(jpids[j]); jpids[j] = 0; }
+            while (waitpid(-1, 0, 0) > 0) {}
+            return 0;
+        }
+        for (i = 1; i < ac; ++i) {
+            pid_t p = (pid_t)parse_int(av[i]);
+            rc = p > 0 ? wait_one(p) : 127;
+            for (j = 0; j < MAX_JOBS; ++j) if (jpids[j] == p) jpids[j] = 0;
+        }
+        return rc;
+    }
+    default: return 0;
+    }
+}
+
+/* ---- Syntax scanner ---- */
+static NOINLINE u8 kw_at(const char *base, const char *p, const char *kw)
+{
+    u16 kl = (u16)strlen(kw);
+    return (u8)((p == base || is_sep(p[-1])) && !strncmp(p, kw, kl) && is_sep(p[kl]));
+}
+
+static NOINLINE u8 compound_kind(const char *base, const char *p)
+{
+    if (*p == '(') return 1;
+    if (*p == '{' && is_sep(p[1])) return 2;
+    if (kw_at(base, p, "if"))    return 3;
+    if (kw_at(base, p, "while")) return 4;
+    if (kw_at(base, p, "until")) return 5;
+    if (kw_at(base, p, "for"))   return 6;
+    if (kw_at(base, p, "case"))  return 7;
+    return 0;
+}
+
+static NOINLINE char *skip_qcmt(char *base, char *p)
+{
+    if (*p == '\'' || *p == '"' || *p == '\\' || *p == '`' || (*p == '$' && (p[1] == '(' || p[1] == '{'))) return (char *)skip_atom(p);
+    if (*p == '#' && (p == base || is_sep(p[-1]))) { while (*p && *p != '\n') ++p; return p; }
+    return 0;
+}
+
+static NOINLINE char *skip_compound(char *base, char *p)
+{
+    u8 k = compound_kind(base, p), d = 1;
+    if (!k) return p;
+    p += (k <= 2 ? 1 : k == 3 ? 2 : k == 6 ? 3 : k == 7 ? 4 : 5);
+    while (*p && d) {
+        char *nx = skip_qcmt(base, p); if (nx) { p = nx; continue; }
+        if (k == 1) { if (*p == '(') ++d; else if (*p == ')') --d; ++p; continue; }
+        if (k == 2) {
+            if (*p == '{' && (p == base || is_sep(p[-1])) && is_sep(p[1])) ++d;
+            else if (*p == '}' && (p == base || is_sep(p[-1])) && is_sep(p[1])) --d;
+            ++p; continue;
+        }
+        if (k == 3) {
+            if (kw_at(base, p, "if")) { ++d; p += 2; continue; }
+            if (kw_at(base, p, "fi")) { --d; p += 2; continue; }
+        } else if (k == 7) {
+            if (kw_at(base, p, "case")) { ++d; p += 4; continue; }
+            if (kw_at(base, p, "esac")) { --d; p += 4; continue; }
+        } else {
+            if (kw_at(base, p, "while") || kw_at(base, p, "until")) { ++d; p += 5; continue; }
+            if (kw_at(base, p, "for")) { ++d; p += 3; continue; }
+            if (kw_at(base, p, "done")) { --d; p += 4; continue; }
+        }
+        ++p;
+    }
+    return p;
+}
+
+static NOINLINE char *scan_skip(char *base, char *p)
+{
+    char *nx = skip_qcmt(base, p);
+    return nx ? nx : (compound_kind(base, p) ? skip_compound(base, p) : 0);
+}
+
+static NOINLINE char *find_kw(char *base, char *p, const char *kw)
+{
+    while (*p) {
+        if (kw_at(base, p, kw)) return p;
+        { char *nx = scan_skip(base, p); if (nx) { p = nx; continue; } }
+        ++p;
+    }
+    return p;
+}
+
+static NOINLINE char *trim_str(char *s, char **out_end)
+{
+    char *e;
+    while (*s && (is_ws(*s) || *s == '\n' || *s == ';')) ++s;
+    e = s + strlen(s);
+    while (e > s && (is_ws(e[-1]) || e[-1] == '\n')) --e;
+    if (out_end) *out_end = e;
+    return s;
+}
+
+static NOINLINE void free_scmd(SCmd *sc)
+{
+    u8 i;
+    for (i = 0; i < sc->nw; ++i) free(sc->words[i]);
+    for (i = 0; i < sc->na; ++i) free(sc->assigns[i]);
+    for (i = 0; i < sc->nr; ++i) free(sc->redirs[i].word);
+}
+
+static NOINLINE char *read_word(const char **pp)
+{
+    const char *p = *pp, *st;
+    while (is_ws(*p)) ++p;
+    st = p;
+    while (*p && !strchr(" \t\n<>#;&|", *p))
+        p = skip_atom(p);
+    *pp = p;
+    return p > st ? xstrndup(st, (u16)(p - st)) : 0;
+}
+
+static NOINLINE const char *read_hd_body(const char *q, const char *dl, SB *out)
+{
+    u16 dlen = (u16)strlen(dl);
+    while (*q) {
+        const char *ls = q, *le;
+        while (*q && *q != '\n') ++q;
+        le = q; if (*q) ++q;
+        if ((u16)(le - ls) == dlen && !memcmp(ls, dl, dlen)) break;
+        if (out) { sb_n(out, ls, (u16)(le - ls)); sb_c(out, '\n'); }
+    }
+    return q;
+}
+
+static NOINLINE i8 parse_scmd(char *s, SCmd *sc)
+{
+    const char *p = s, *nl; char sv, *hdd = 0; u8 hdi = 0;
+    memset(sc, 0, sizeof(SCmd));
+    while (*p && *p != '\n' && !(*p == '#' && (p == s || is_ws(p[-1])))) p = skip_atom(p);
+    nl = p; sv = *nl; *(char *)nl = 0;
+    p = s;
+    while (*p) {
+        i8 fd = -1;
+        while (is_ws(*p)) ++p;
+        if (!*p || *p == '#') break;
+        if (*p >= '0' && *p <= '7' && (p[1] == '<' || p[1] == '>')) fd = (i8)(*p++ - '0');
+        if (*p == '<' || *p == '>') {
+            Redir *r = &sc->redirs[sc->nr < 6 ? sc->nr++ : 5];
+            char c = *p++, *w;
+            memset(r, 0, sizeof(Redir));
+            r->fd = (u8)(fd >= 0 ? fd : (c == '<' ? 0 : 1));
+            if (*p == c) { ++p; r->kind = (u8)(c == '<' ? 5 : 2); }
+            else if (*p == '&') { ++p; r->kind = (u8)(c == '<' ? 3 : 4); }
+            else r->kind = (u8)(c == '>' ? 1 : 0);
+            if (!(w = read_word(&p))) { *(char *)nl = sv; free(hdd); err2("syntax", ": redir"); return -1; }
+            if (r->kind == 5) {
+                r->hexp = (u8)!(strchr(w, '\'') || strchr(w, '"') || strchr(w, '\\'));
+                free(hdd); hdi = (u8)(sc->nr - 1); hdd = expand_nosplit(w, 0); free(w);
+            } else r->word = w;
+            continue;
+        }
+        {
+            char *w = read_word(&p);
+            if (!w) { ++p; continue; }
+            if (!sc->nw) {
+                char *eq = strchr(w, '=');
+                if (eq && valid_name(w, eq)) { if (sc->na < 8) sc->assigns[sc->na++] = w; else free(w); continue; }
+            }
+            if (sc->nw < MAX_ARGS) sc->words[sc->nw++] = w; else free(w);
+        }
+    }
+    *(char *)nl = sv;
+    if (hdd && *nl) {
+        const char *q = nl; SB body; Redir *r = &sc->redirs[hdi];
+        while (*q && *q != '\n') ++q;
+        if (*q) ++q;
+        sb_init(&body); read_hd_body(q, hdd, &body);
+        r->word = sb_take(&body);
+    }
+    free(hdd);
+    return 0;
+}
+
+static NOINLINE int exec_simple(char *s, i8 in_pipe, pid_t *pipe_pid)
+{
+    SCmd *sc = xmalloc(sizeof(SCmd));
+    char **av = xmalloc((MAX_ARGS + 1) * sizeof(char *));
+    int ac = 0, i, rc = 0; i8 bi;
+    SvFd sv[8]; u8 nsv = 0; Fn *fn;
+
+    if (pipe_pid) *pipe_pid = -1;
+    if (parse_scmd(s, sc) < 0) { rc = 2; goto done; }
+    if (pipe_pid && (sc->na || !sc->nw)) goto done;
+    expand_words(sc->words, sc->nw, av, &ac);
+    if (pipe_pid) {
+        if (ac > 0 && find_builtin(av[0]) < 0 && !ffind(av[0])) {
+            if (!find_cmd(av[0], cmd_path)) { err2(av[0], ": not found"); *pipe_pid = -2; }
+            else {
+                sp_ctx.rs = sc->redirs; sp_ctx.nr = sc->nr; build_envp();
+                *pipe_pid = spawn_ext(cmd_path, av, env_tab);
+                if (*pipe_pid < 0) *pipe_pid = -3;
+            }
+        }
+        goto done;
+    }
+    if (ac == 0) {
+        for (i = 0; i < sc->na; ++i) {
+            char *eq = strchr(sc->assigns[i], '='), *val = expand_nosplit(eq + 1, 0);
+            *eq = 0; vset(sc->assigns[i], val, 0); *eq = '='; free(val);
+        }
+        if (sc->nr) { if (apply_redirs(sc->redirs, sc->nr, sv, &nsv) < 0) rc = 1; restore_sv(sv, nsv); }
+        goto done;
+    }
+    bi = find_builtin(av[0]);
+    if (bi == BI_EXEC && !in_pipe) {
+        if (apply_redirs(sc->redirs, sc->nr, 0, 0) < 0) rc = 1;
+        else if (ac > 1) {
+            if (!find_cmd(av[1], cmd_path)) { err2(av[1], ": not found"); rc = 127; }
+            else { build_envp(); execve(cmd_path, av + 1, env_tab); rc = 126; }
+        }
+        goto done;
+    }
+    fn = ffind(av[0]);
+    if (fn || bi >= 0) {
+        if (sc->nr && apply_redirs(sc->redirs, sc->nr, sv, &nsv) < 0) rc = 1;
+        else if (fn) {
+            char **oav = pos_av; int oac = pos_ac;
+            pos_av = ac > 1 ? av + 1 : 0; pos_ac = ac > 1 ? ac - 1 : 0;
+            ++func_dep; rc = eval_str(fn->body); --func_dep;
+            if (returning) { returning = 0; rc = ret_code; }
+            pos_av = oav; pos_ac = oac;
+        } else rc = run_builtin(bi, ac, av);
+        restore_sv(sv, nsv);
+    } else if (!find_cmd(av[0], cmd_path)) {
+        err2(av[0], ": not found"); rc = 127;
+    } else {
+        pid_t p; build_envp();
+        sp_ctx.in_fd = sp_ctx.out_fd = sp_ctx.c1 = -1; sp_ctx.rs = sc->redirs; sp_ctx.nr = sc->nr;
+        p = spawn_ext(cmd_path, av, env_tab);
+        rc = p < 0 ? (err2("spawn: ", av[0]), 126) : wait_one(p);
+        clean_tmps();
+    }
+done:
+    free_elems(av, ac); free(av); free_scmd(sc); free(sc);
+    return rc;
+}
+
+static NOINLINE int eval_sub(char *s, char *e)
+{
+    char sv = *e; int rc; *e = 0; rc = eval_str(s); *e = sv; return rc;
+}
+
+static LC_CODE int exec_case(char *s, char *end)
+{
+    char *lim = end - 4, svl = *lim, *p, *rw, *val; const char *cp = s + 4; int rc = 0;
+    *lim = 0; rw = read_word(&cp); val = rw ? expand_nosplit(rw, 0) : xstrdup(""); free(rw);
+    p = find_kw(s, (char *)cp, "in"); if (*p) p += 2;
+    while (*p) {
+        char *ps, *pe, *bs, *be, *q; u8 matched = 0;
+        while (*p && (is_ws(*p) || *p == '\n' || *p == '(')) ++p;
+        if (!*p) break;
+        ps = p; while (*p && *p != ')') ++p;
+        pe = p; if (*p) ++p;
+        bs = p;
+        while (*p && !(p[0] == ';' && p[1] == ';')) { char *nx = scan_skip(s, p); p = nx ? nx : p + 1; }
+        be = p; if (p[0] == ';' && p[1] == ';') p += 2;
+        for (q = ps; q <= pe; ) {
+            char *t0 = q; char svq, *te, *ts, *pat;
+            while (q < pe && *q != '|') ++q;
+            svq = *q; *q = 0; ts = trim_str(t0, &te); *te = 0;
+            pat = expand_nosplit(ts, 0); *q = svq;
+            if (pmatch(pat, val)) matched = 1;
+            free(pat); ++q;
+        }
+        if (matched) { rc = eval_sub(bs, be); break; }
+    }
+    free(val); *lim = svl; return rc;
+}
+
+static LC_CODE int exec_cmd(char *s, i8 in_pipe)
+{
+    char *en, *end; u8 k, nsv = 0; int rc = 0;
+    SvFd sv[8]; SCmd *rsc = 0; char sv_en;
+
+    s = trim_str(s, &en); if (s >= en) return 0;
+    sv_en = *en; *en = 0;
+    {
+        char *p = s; while (is_id(*p)) ++p;
+        if (valid_name(s, p)) {
+            char *q = p; while (is_ws(*q)) ++q;
+            if (q[0] == '(' && q[1] == ')') {
+                char *nm = xstrndup(s, (u16)(p - s));
+                q += 2; while (is_ws(*q) || *q == '\n') ++q;
+                fset(nm, q); free(nm); *en = sv_en; return 0;
+            }
+        }
+    }
+    k = compound_kind(s, s);
+    if (!k) { rc = exec_simple(s, in_pipe, 0); *en = sv_en; return rc; }
+
+    end = skip_compound(s, s);
+    if (*end) {
+        char *re, *rs = trim_str(end, &re);
+        if (rs < re) {
+            rsc = xmalloc(sizeof(SCmd));
+            if (parse_scmd(rs, rsc) < 0 || apply_redirs(rsc->redirs, rsc->nr, sv, &nsv) < 0) {
+                restore_sv(sv, nsv); free_scmd(rsc); free(rsc); *en = sv_en; return 1;
+            }
+        }
+    }
+    if (k == 1) {
+        pid_t p = msh_fork();
+        if (p < 0) rc = 1;
+        else if (p == 0) { is_tty = 0; _exit(eval_sub(s + 1, end - 1)); }
+        else rc = wait_one(p);
+    } else if (k == 2) {
+        rc = eval_sub(s + 1, end - 1);
+    } else if (k == 7) {
+        rc = exec_case(s, end);
+    } else {
+        char *lim = end - (k == 3 ? 2 : 4), svl = *lim; *lim = 0;
+        if (k == 3) {
+            char *p = s + 2;
+            while (*p) {
+                char *th = find_kw(s, p, "then"), *el, *es, *br; if (!*th) break;
+                { u8 oc = in_cond; in_cond = 1; rc = eval_sub(p, th); in_cond = oc; }
+                p = th + 4; el = find_kw(s, p, "elif"); es = find_kw(s, p, "else"); br = el < es ? el : es;
+                if (rc == 0) { rc = eval_sub(p, br); break; }
+                rc = 0;
+                if (el < es && *el) { p = el + 4; continue; }
+                if (*es) rc = eval_str(es + 4);
+                break;
+            }
+        } else if (k == 4 || k == 5) {
+            char *dp = find_kw(s, s + 5, "do");
+            if (*dp) {
+                ++loop_dep;
+                while (!exiting && !returning) {
+                    u8 oc = in_cond; int cr;
+                    in_cond = 1; cr = eval_sub(s + 5, dp); in_cond = oc;
+                    if (k == 4 ? cr != 0 : cr == 0) break;
+                    rc = eval_str(dp + 2);
+                    if (brk_n) { --brk_n; break; }
+                    if (cont_n) { if (--cont_n) break; }
+                }
+                --loop_dep;
+            }
+        } else {
+            const char *cp = s + 3; char *vn = read_word(&cp), *dp = find_kw(s, (char *)cp, "do");
+            if (vn && *dp) {
+                char **av = xmalloc((MAX_ARGS + 1) * sizeof(char *)); int ac = 0, i; char *p = (char *)cp;
+                while (p < dp && (is_ws(*p) || *p == '\n' || *p == ';')) ++p;
+                if (kw_at(s, p, "in")) {
+                    char **ws = xmalloc(MAX_ARGS * sizeof(char *)); u8 nw = 0; const char *wp = p + 2; char *we = p + 2, svw;
+                    while (we < dp && *we != ';' && *we != '\n') we = (char *)skip_atom(we);
+                    svw = *we; *we = 0;
+                    while (*wp && nw < MAX_ARGS) { char *w = read_word(&wp); if (!w) break; ws[nw++] = w; }
+                    *we = svw; expand_words(ws, nw, av, &ac); free_elems(ws, nw); free(ws);
+                } else for (i = 0; i < pos_ac && ac < MAX_ARGS; ++i) av[ac++] = xstrdup(pos_av[i]);
+                ++loop_dep;
+                for (i = 0; i < ac && !exiting && !returning; ++i) {
+                    vset(vn, av[i], 0); rc = eval_str(dp + 2);
+                    if (brk_n) { --brk_n; break; }
+                    if (cont_n) { if (--cont_n) break; }
+                }
+                --loop_dep; free_elems(av, ac); free(av);
+            }
+            free(vn);
+        }
+        *lim = svl;
+    }
+    if (rsc) { restore_sv(sv, nsv); free_scmd(rsc); free(rsc); }
+    *en = sv_en; return rc;
+}
+
+static char *p_st[MAX_PIPE], *p_se[MAX_PIPE];
+static pid_t p_pids[MAX_PIPE];
+
+static NOINLINE int exec_pipe(char *s)
+{
+    char *en, *p; u8 neg = 0, nst = 0, nsp = 0, i; i8 prev_r = -1;
+    int rc = 0; char sv_en;
+
+    s = trim_str(s, &en); if (s >= en) return 0;
+    sv_en = *en; *en = 0;
+    if (kw_at(s, s, "!")) { neg = 1; s = trim_str(s + 1, &en); }
+    p = s; p_st[0] = s;
+    while (*p) {
+        char *nx = scan_skip(s, p); if (nx) { p = nx; continue; }
+        if (*p == '|' && p[1] != '|' && nst < MAX_PIPE - 1) { p_se[nst++] = p; p_st[nst] = ++p; continue; }
+        ++p;
+    }
+    p_se[nst++] = p;
+    if (nst == 1) {
+        u8 oc = in_cond; if (neg) in_cond = 1;
+        rc = exec_cmd(s, 0); in_cond = oc;
+    } else {
+        for (i = 0; i < nst; ++i) {
+            int pfd[2]; u8 last = (u8)(i == nst - 1); pid_t dp = -1;
+            char sv = *p_se[i], *ce, *cs; *p_se[i] = 0;
+            pfd[0] = pfd[1] = -1;
+            if (!last && pipe(pfd) < 0) { *p_se[i] = sv; err2("pipe", ": fail"); rc = 1; break; }
+            cs = trim_str(p_st[i], &ce);
+            if (cs < ce && !compound_kind(cs, cs)) {
+                sp_ctx.in_fd = prev_r; sp_ctx.out_fd = (i8)(last ? -1 : pfd[1]); sp_ctx.c1 = (i8)(last ? -1 : pfd[0]);
+                exec_simple(cs, 1, &dp);
+            }
+            if (dp == -1) {
+                dp = msh_fork();
+                if (dp < 0) { *p_se[i] = sv; if (pfd[0] >= 0) close(pfd[0]); if (pfd[1] >= 0) close(pfd[1]); rc = 1; break; }
+                if (dp == 0) {
+                    if (prev_r >= 0) { dup2(prev_r, 0); close(prev_r); }
+                    if (!last) { close(pfd[0]); dup2(pfd[1], 1); close(pfd[1]); }
+                    is_tty = 0; _exit(exec_cmd(p_st[i], 1));
+                }
+            }
+            p_pids[nsp++] = dp; *p_se[i] = sv;
+            if (prev_r >= 0) close(prev_r);
+            if (!last) { close(pfd[1]); prev_r = (i8)pfd[0]; } else prev_r = -1;
+        }
+        if (prev_r >= 0) close(prev_r);
+        for (i = 0; i < nsp; ++i) {
+            int r = p_pids[i] > 0 ? wait_one(p_pids[i]) : (p_pids[i] == -2 ? 127 : 126);
+            if (i == nst - 1) rc = r;
+        }
+        clean_tmps();
+    }
+    if (neg) rc = !rc;
+    last_rc = rc;
+    if (opt_e && rc && !in_cond && !neg) { exiting = 1; exit_code = rc; }
+    *en = sv_en; return rc;
+}
+
+static NOINLINE int exec_andor(char *s)
+{
+    char *p = s, *seg = s; u8 prev = 0; int rc = 0;
+    while (!exiting && !returning && !brk_n && !cont_n) {
+        u8 op = 0;
+        if (*p) {
+            char *nx = scan_skip(s, p); if (nx) { p = nx; continue; }
+            if (p[0] == '&' && p[1] == '&') op = 1;
+            else if (p[0] == '|' && p[1] == '|') op = 2;
+        }
+        if (!*p || op) {
+            if (!prev || (prev == 1 && rc == 0) || (prev == 2 && rc != 0)) {
+                char sv = *p; u8 oc = in_cond; *p = 0; if (op) in_cond = 1;
+                rc = exec_pipe(seg); in_cond = oc; *p = sv;
+            }
+            if (!*p) break;
+            prev = op; p += 2; seg = p; continue;
+        }
+        ++p;
+    }
+    return rc;
+}
+
+static NOINLINE int eval_str(char *s)
+{
+    char *p = s, *seg = s; int rc = 0;
+    while (!exiting && !returning && !brk_n && !cont_n) {
+        u8 bg = 0, sep = 0;
+        if (*p) {
+            char *nx = scan_skip(s, p); if (nx) { p = nx; continue; }
+            if (*p == ';') sep = 1;
+            else if (*p == '\n') {
+                char *q = seg;
+                while (q + 1 < p) {
+                    if (*q == '\'' || *q == '"' || *q == '\\') { q = (char *)skip_atom(q); continue; }
+                    if (q[0] == '<' && q[1] == '<') {
+                        const char *dp = q + 2; char *dw, *dl, svp = *p;
+                        if (*dp == '-') ++dp;
+                        *p = 0; dw = read_word(&dp); *p = svp;
+                        dl = dw ? expand_nosplit(dw, 0) : xstrdup(""); free(dw);
+                        p = (char *)read_hd_body(p + 1, dl, 0); free(dl);
+                        break;
+                    }
+                    ++q;
+                }
+                sep = 1;
+            } else if (*p == '&') {
+                if (p[1] == '&') { p += 2; continue; }
+                if (p > s && (p[-1] == '>' || p[-1] == '<')) { ++p; continue; }
+                bg = sep = 1;
+            }
+        }
+        if (!*p || sep) {
+            char sv = *p, *ce, *cs; *p = 0; cs = trim_str(seg, &ce);
+            if (cs < ce) {
+                if (bg) {
+                    pid_t pid = msh_fork();
+                    if (pid == 0) { is_tty = 0; _exit(exec_andor(cs)); }
+                    else if (pid > 0) { add_job(pid); rc = last_rc = 0; }
+                    else rc = 1;
+                } else rc = exec_andor(cs);
+            }
+            *p = sv;
+            if (!*p) break;
+            if (*p == ';' || *p == '\n' || *p == '&') ++p;
+            seg = p; continue;
+        }
+        ++p;
+    }
+    return rc;
+}
+
+/* ---- Interactive line editor + history + Tab completion (LC) ---- */
+static u8 ed_len;
+
+static LC_CODE void hist_add(const char *ln)
+{
+    u8 i; if (!*ln || (hcnt && streq(hist[hcnt - 1], ln))) return;
+    if (hcnt == MAX_HIST) { free(hist[0]); for (i = 1; i < MAX_HIST; ++i) hist[i - 1] = hist[i]; --hcnt; }
+    hist[hcnt++] = xstrdup(ln);
+}
+
+static struct { const char *pfx; u8 pl, nm; char m[20]; } tctx;
+static NOINLINE void tab_cb(const char *nm)
+{
+    if (!strncmp(nm, tctx.pfx, tctx.pl)) {
+        if (!tctx.nm) { u16 l = (u16)strlen(nm); if (l > 19) l = 19; memcpy(tctx.m, nm, l); tctx.m[l] = 0; }
+        ++tctx.nm;
+    }
+}
+
+#ifdef MSH_HOST
+static struct termios saved_t;
+static i8 tty_raw(u8 on)
+{
+    if (on) { struct termios r; if (tcgetattr(0, &saved_t) < 0) return -1; r = saved_t; r.c_lflag &= (tcflag_t)~(ICANON | ECHO); tcsetattr(0, TCSANOW, &r); return 0; }
+    tcsetattr(0, TCSANOW, &saved_t); return 0;
+}
+#else
+static u8 saved_tm = 7;
+static i8 tty_raw(u8 on)
+{
+    u8 p[2]; u16 r; p[0] = 0; p[1] = on ? 4 : saved_tm;
+    r = maux_syscall_a(16, p); if (r & 0x100) return -1;
+    if (on) saved_tm = (u8)(r & 0xFF);
+    return 0;
+}
+#endif
+
+static LC_CODE void ed_erase(u8 n)
+{
+    while (n--) outs(1, "\b \b");
+}
+
+static LC_CODE int read_line_ed(const char *pr)
+{
+    u8 hi = hcnt; char c;
+    ed_len = 0; line_buf[0] = 0;
+    outs(1, pr);
+    if (tty_raw(1) < 0) return -1;
+    for (;;) {
+        if (read(0, &c, 1) <= 0) { tty_raw(0); return -1; }
+        if (c == '\r' || c == '\n') { outn(1, "\n", 1); break; }
+        if (c == 4 && !ed_len) { tty_raw(0); return -1; }
+        if (c == 3) { outn(1, "^C\n", 3); ed_len = 0; line_buf[0] = 0; break; }
+        if (c == '\t') {
+            u8 st = ed_len;
+            while (st > 0 && line_buf[st - 1] != ' ' && line_buf[st - 1] != '/') --st;
+            tctx.pfx = line_buf + st; tctx.pl = (u8)(ed_len - st); tctx.nm = 0;
+            dir_walk(".", tab_cb);
+            if (tctx.nm == 1) {
+                u8 ins = (u8)(strlen(tctx.m) - tctx.pl);
+                if (ins && (u16)ed_len + ins < MAX_LINE - 1) {
+                    memcpy(line_buf + ed_len, tctx.m + tctx.pl, ins);
+                    outn(1, tctx.m + tctx.pl, ins);
+                    ed_len = (u8)(ed_len + ins); line_buf[ed_len] = 0;
+                }
+            }
+        } else if (c == 8 || c == 127) {
+            if (ed_len) { line_buf[--ed_len] = 0; ed_erase(1); }
+        } else if (c == 21) { ed_erase(ed_len); ed_len = 0; line_buf[0] = 0; }
+        else if (c == 27) {
+            char s1, s2;
+            if (read(0, &s1, 1) <= 0 || s1 != '[' || read(0, &s2, 1) <= 0) continue;
+            if (s2 == 'A' && hi > 0) { ed_erase(ed_len); strcpy(line_buf, hist[--hi]); ed_len = (u8)strlen(line_buf); outn(1, line_buf, ed_len); }
+            else if (s2 == 'B' && hi < hcnt) { ed_erase(ed_len); strcpy(line_buf, ++hi < hcnt ? hist[hi] : ""); ed_len = (u8)strlen(line_buf); outn(1, line_buf, ed_len); }
+        } else if ((u8)c >= 32 && ed_len < MAX_LINE - 1) {
+            line_buf[ed_len++] = c; line_buf[ed_len] = 0; outn(1, &c, 1);
+        }
+    }
+    tty_raw(0); line_buf[ed_len] = 0; return ed_len;
+}
+
+int main(int argc, char **argv)
+{
+    int i = 1; char *src = 0, **ep;
+#ifdef MSH_HOST
+    signal(SIGPIPE, SIG_IGN);
+#endif
+    if (argc > 0 && argv[0]) arg0 = argv[0];
+    if (environ) for (ep = environ; *ep; ++ep) { char *eq = strchr(*ep, '='); if (eq) vset_kv(*ep, (u16)(eq - *ep), 1); }
+    if (!vget("PATH")) vset("PATH", "/bin", 1);
+    if (!vget("PS1"))  vset("PS1", "msh$ ", 0);
+    if (!vget("IFS"))  vset("IFS", " \t\n", 0);
+#ifdef MSH_USE_LC
+    if (argc > 0 && argv[0] && argv[0][0] == '/') self_path = argv[0];
+#endif
+
+    while (i < argc && argv[i][0] == '-' && argv[i][1]) {
+        if (streq(argv[i], "-c") && i + 1 < argc) { src = xstrdup(argv[++i]); ++i; break; }
+        if (streq(argv[i], "-e")) opt_e = 1;
+        else if (streq(argv[i], "--")) { ++i; break; }
+        ++i;
+    }
+    if (!src && i < argc) {
+        int fd = open(argv[i], O_RDONLY);
+        if (fd < 0) { err2(argv[i], ": cannot open"); return 127; }
+        src = slurp_fd(fd); close(fd);
+    }
+    if (src) {
+        if (i < argc) { arg0 = argv[i++]; pos_av = argv + i; pos_ac = argc - i; }
+        eval_str(src); free(src);
+    } else if (tty_raw(1) < 0) {
+        src = slurp_fd(0); eval_str(src); free(src);
+    } else {
+        tty_raw(0); is_tty = 1;
+        while (!exiting) {
+            const char *pr = vget("PS1"); reap_jobs();
+            if (read_line_ed(pr ? pr : "msh$ ") < 0) break;
+            hist_add(line_buf); eval_str(line_buf);
+        }
+    }
+    return exiting ? exit_code : last_rc;
+}

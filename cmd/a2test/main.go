@@ -78,7 +78,9 @@ func main() {
 	pmem := fs.String("mem", "io", "profile: io | zp | all (memory watched)")
 	pcov := fs.Bool("coverage", false, "profile: print code coverage")
 	th := fs.String("thresholds", p("benchmarks", "thresholds.json"), "bench-diff: thresholds")
-	spec := fs.String("spec", "", "difftest: suite spec (tests/diff/*.json)")
+	spec := fs.String("spec", "", "difftest/unix-accept: suite spec")
+	uaShell := fs.String("shell", "", "unix-accept: override shell binary (e.g. sh or msh)")
+	uaImage := fs.String("image", "", "unix-accept: override disk image path")
 	fs.Parse(os.Args[2:])
 	if slices.Contains([]string{"emu", "profile", "coverage", "benchmark", "netbench"}, cmd) {
 		lock, err := lockEmulatorReports()
@@ -93,6 +95,8 @@ func main() {
 	switch cmd {
 	case "difftest":
 		code = runDifftest(*spec, *report)
+	case "unix-accept":
+		code = runUnixAccept(*spec, *report, *uaShell, *uaImage)
 	case "compat":
 		code = runCompat(p("build", "disks", "maux-ports.po"), p("docs", "compat-matrix.md"))
 	case "sim":
@@ -349,6 +353,53 @@ var emuCases = []emuCase{
 			}
 			if strings.Contains(txt, "FAIL") {
 				bad = append(bad, "a check failed (see screen)")
+			}
+			return bad
+		}},
+	{Name: "maux-sdk-posix2", Frames: 3600, Disk: "build/disks/maux-sdk.po",
+		Env:  []string{"A2_CAPS=off", "A2_KEY_DELAY=1200", "A2_POST_FRAMES=1800"},
+		Keys: "cposix2\r{w:1200}lcposix2\r",
+		Post: func(r *emu.Result) []string {
+			txt := r.ScreenText()
+			var bad []string
+			if n := strings.Count(txt, "CPOSIX2 OK"); n != 2 {
+				bad = append(bad, fmt.Sprintf("CPOSIX2 OK seen %d times, want 2 (cc65, LLVM-MOS)", n))
+			}
+			if strings.Contains(txt, "FAIL") {
+				bad = append(bad, "a check failed (see screen)")
+			}
+			return bad
+		}},
+	// Interactive msh (apps/maux/msh.c): launches msh interactively, tests
+	// prompt, arithmetic, pipeline, and clean exit back to stock sh.
+	{Name: "maux-msh", Frames: 3600, Disk: "build/disks/maux-unix.po",
+		Env:  []string{"A2_CAPS=off", "A2_KEY_DELAY=1200", "A2_POST_FRAMES=1800"},
+		Keys: "msh\r{w:400}echo MSH-OK $((6*7))\r{w:400}printf 'b\\na\\n' | sort\r{w:400}exit\r{w:300}echo BACK-OK\r",
+		Post: func(r *emu.Result) []string {
+			txt := r.ScreenText()
+			var bad []string
+			for _, want := range []string{"msh$", "MSH-OK 42", "BACK-OK"} {
+				if !strings.Contains(txt, want) {
+					bad = append(bad, "screen lacks "+want)
+				}
+			}
+			return bad
+		}},
+	// Native sysadmin tools backed by SYS_KSTAT (patch 0008): uptime, free,
+	// ups, top -b, vmstat, iostat, and read-only netstat.
+	{Name: "maux-sysadmin", Frames: 6000, Disk: "build/disks/maux-unix.po",
+		Env:  []string{"A2_CAPS=off", "A2_KEY_DELAY=1200", "A2_POST_FRAMES=2400"},
+		Keys: "uptime; free; ups -e; top -b -n 2 -d 1; vmstat 1 2; iostat; netstat; echo SYSADMIN-OK\r",
+		Post: func(r *emu.Result) []string {
+			txt := r.ScreenText()
+			var bad []string
+			for _, want := range []string{"prodos-mli", "ipc-pipe", "Network transport", "SYSADMIN-OK"} {
+				if !strings.Contains(txt, want) {
+					bad = append(bad, "screen lacks "+want)
+				}
+			}
+			if strings.Contains(txt, "SYS_KSTAT unavailable") {
+				bad = append(bad, "SYS_KSTAT unavailable on patched kernel")
 			}
 			return bad
 		}},

@@ -4,7 +4,7 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
-#include "../include/maux.h"
+#include "internal.h"
 
 #ifdef __CC65__
 #define OSERROR _oserror
@@ -128,7 +128,11 @@ int maux_pipe(int fds[2])
 int maux_dup2(int oldfd, int newfd)
 {
     unsigned char parm[2];
+    int r;
     parm[0] = (unsigned char)oldfd;
     parm[1] = (unsigned char)newfd;
-    return result(maux_syscall_a(SYS_DUP2, parm));
+    r = result(maux_syscall_a(SYS_DUP2, parm));
+    if (r >= 0)
+        maux_rw_reset(newfd);
+    return r;
 }

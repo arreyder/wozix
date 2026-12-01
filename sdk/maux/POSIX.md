@@ -27,16 +27,20 @@ compile only. The LLVM driver links with `--gc-sections`.
 
 | header | contents |
 |---|---|
-| `unistd.h` | read/write/lseek/close, dup/dup2/pipe/isatty, unlink/rmdir/chdir/getcwd/access, getpid/fork/exec*/\_exit, sleep/usleep, getopt, `environ` |
+| `unistd.h` | read/write/lseek/close, ftruncate/truncate/fsync, dup/dup2/pipe/isatty/fcntl, unlink/rmdir/chdir/getcwd/access, getpid/getppid/getuid/geteuid/getgid/getegid/fork/exec*/\_exit, setenv/unsetenv/mkstemp/realpath, sleep/usleep, getopt, `environ` |
 | `errno.h` | each libc's own numbers, plus ENOTDIR EISDIR EPIPE ECHILD E2BIG ESRCH EPERM ENOTEMPTY ENAMETOOLONG EXDEV EROFS ENOTTY (cc65: 19-32; LLVM-MOS: Linux values). `strerror` knows all of them |
 | `sys/types.h` | `pid_t` `ssize_t` (int), `off_t` (long), `mode_t` (unsigned) ... |
 | `sys/stat.h` | `struct stat` + ProDOS extras (`st_ptype`, `st_auxtype`, `st_access`, `st_storage`); stat/lstat/fstat/mkdir/chmod/umask |
 | `sys/wait.h` | wait/waitpid, `WIFEXITED` & co. (Linux status layout) |
-| `dirent.h` | opendir/readdir/closedir/rewinddir; `d_type` DT_DIR/DT_REG |
+| `sys/ioctl.h` | `struct winsize`, `TIOCGWINSZ`, `ioctl()` over `SYS_TTYGEO` |
+| `dirent.h` | opendir/readdir/closedir/rewinddir (incl. synthetic `/`, `/dev`, `/mnt`); `d_type` DT_DIR/DT_REG/DT_CHR/DT_BLK |
+| `fnmatch.h` | `fnmatch()` (iterative, no recursion) |
+| `libgen.h` | `basename()`, `dirname()` |
 | `signal.h` | signal/raise/kill, `maux_sigpending`, `maux_sigdispatch` |
 | `termios.h` | tcgetattr/tcsetattr for ICANON, ECHO, OPOST |
-| `strings.h` | strcasecmp/strncasecmp |
-| `llvm/time.h`, `llvm/string.h` | LLVM-MOS only: `clock_t`, `CLOCKS_PER_SEC` (60), `clock_gettime`; strdup/strndup/strnlen |
+| `strings.h` | strcasecmp/strncasecmp/strlcpy/strlcat/strsep/memmem |
+| `kstat.h` | `maux_pstat`, `maux_pstat_cmd`, `maux_tick`, `maux_ttygeo`, `maux_devlist`, `maux_kstat_sys`, `maux_kstat_proc` |
+| `llvm/*.h` | LLVM-MOS overlays: `time.h` (`CLOCK_MONOTONIC`, `clock_gettime`), `string.h` (`strdup`/`strndup`/`strnlen`/`strlcpy`/`strlcat`/`strsep`/`memmem`), `stdio.h` (`getline`/`getdelim`/`fdopen`/`fileno`/`fmemopen`/`popen`/`pclose`), `limits.h` (`PATH_MAX`/`NAME_MAX`/`PIPE_BUF`/`OPEN_MAX`), `fcntl.h` (`F_DUPFD`/`fcntl`), `stdlib.h` (`putenv`/`setenv`/`unsetenv`/`mkstemp`/`realpath`) |
 
 ## Semantics, call by call
 
@@ -128,13 +132,17 @@ flags and `c_cc` are accepted and ignored.
 **getopt** is the SDK's on both toolchains (POSIX, no GNU permutation:
 options stop at the first operand).
 
-**Text convention on fds 0-2.** As for maux's own programs, fds 0-2 carry
-maux text: bit 7 set and `$8D` line ends. `write` maps `\n` to `$8D` and
-sets bit 7; `read` clears bit 7 and maps `$8D` to `\n`. So `\r` and `\n`
-written to stdout are indistinguishable afterwards, and binary data piped
-through stdin/stdout is not byte-exact (bit 7 is lost on input). Files and
-pipes opened as fds 3+ are raw. Programs that must hash or copy stdin
-exactly cannot do so yet (a per-fd binary mode is planned).
+**Text and binary modes on fds 0-2.** By default, fds 0-2 carry maux text
+(bit 7 set and `$8D` line ends: `write` maps `\n` to `$8D` and sets bit 7;
+`read` clears bit 7 and maps `$8D` to `\n`) for seamless interoperability
+with maux's native assembly utilities. Programs that read or write raw binary
+streams on stdin/stdout (`tar`, `hexdump`, `base64`, `sha256sum`) call
+`maux_set_binary(fd, 1)` (declared in `<maux.h>`) to switch any of fds 0-2
+into untranslated byte-exact pass-through mode (`maux_get_binary(fd)` queries
+the mode). Files and pipes opened as fds 3+ are always raw. `close()` now
+forwards all fds 0-7 to `SYS_CLOSE` (allowing pipe EOF signaling on redirected
+fds 0-2), and `lseek()` succeeds on fds 0-2 when redirected to a regular file
+(`FDST_FILE`). Consecutive slashes (`//`) are collapsed before MLI calls.
 
 **Warm respawn.** A program may be restarted in its old bank without being
 reloaded; the SDK restores `.data` itself (README, "Warm respawn"). Code

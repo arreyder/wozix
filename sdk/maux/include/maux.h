@@ -71,6 +71,12 @@ int maux_pipe(int fds[2]);
 /* maux_dup2: make newfd refer to what oldfd refers to; returns newfd. */
 int maux_dup2(int oldfd, int newfd);
 
+/* Per-fd binary mode for fds 0-2 (default 0 = maux text translation).
+ * Returns previous mode (0 or 1), or -1/EBADF on invalid fd. fds 3+ are
+ * always binary (returns 1). */
+int __fastcall__ maux_set_binary(int fd, int on);
+int __fastcall__ maux_get_binary(int fd);
+
 /* ---- directories -------------------------------------------------------
  * A ProDOS directory read through maux (OPEN + READ of 512-byte blocks,
  * docs/SYSCALL.md item 7). Deleted entries and the header are skipped;

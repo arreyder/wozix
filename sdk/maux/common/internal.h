@@ -16,6 +16,8 @@ extern unsigned char maux_path[65];
 unsigned char maux_mkpath(unsigned char *dst, const char *name);
 int maux_fail(unsigned char code);                /* sets errno, returns -1 */
 extern void (*maux_intr_hook)(void);              /* posixproc.c sets it */
+void __fastcall__ maux_rw_reset(int fd);          /* rw.c / maux.s */
+extern signed char maux_fdopen_fd;                /* fileio.c: one-shot open() hijack for fdopen */
 
 /* MLI call numbers maux forwards (inc/sc.file.equ) */
 #define MLI_CREATE  0xC0
@@ -23,23 +25,34 @@ extern void (*maux_intr_hook)(void);              /* posixproc.c sets it */
 #define MLI_RENAME  0xC2
 #define MLI_SETINFO 0xC3
 #define MLI_GETINFO 0xC4
+#define MLI_ONLINE  0xC5
 #define MLI_SETPFX  0xC6
 #define MLI_GETPFX  0xC7
 #define MLI_OPEN    0xC8
 #define MLI_CLOSE   0xCC
+#define MLI_FLUSH   0xCD
+#define MLI_SETEOF  0xD0
 #define MLI_GETEOF  0xD1
 
 /* maux process calls (inc/sc.proc.equ) */
+#define SYS_PSTAT   6
 #define SYS_CLOCK   7
 #define SYS_FORK    8
 #define SYS_TICK    10
 #define SYS_FDSTAT  11
+#define SYS_TTYGEO  12
 #define SYS_KILL    13
 #define SYS_SIGNAL  14
 #define SYS_SIGPEND 15
 #define SYS_TTYMODE 16
+#define SYS_TCSETFG 17
+#define SYS_CONT    18
 #define SYS_WAITJOB 19
+#define SYS_STOP    20
+#define SYS_DEVLIST 24
+#define SYS_VROOT   25
 #define SYS_SLPUNTIL 26
+#define SYS_KSTAT   29
 
 #define FDST_PIPE_R 1
 #define FDST_PIPE_W 2

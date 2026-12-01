@@ -5,12 +5,13 @@
 ; with the code in A. File calls take real ProDOS MLI parameter lists with
 ; ref_num = the maux file descriptor.
 ;
-; fds 0-2 are the tty, whose text convention is high-bit ASCII with $8D
-; as the line end. read/write translate there ("\n" <-> $8D, bit 7), like
-; a text-mode stream; other fds pass bytes verbatim.
+; fds 0-2 default to maux text (high-bit ASCII with $8D line ends).
+; maux_set_binary(fd, 1) enables raw pass-through for binary stdin/stdout.
+; fds 3+ always pass bytes verbatim.
 
         .export         exit, _read, _write
         .export         _maux_syscall, _maux_syscall_a
+        .export         _maux_set_binary, _maux_get_binary, _maux_rw_reset
         .import         popax, popa, ___directerrno
         .importzp       ptr1, ptr2, ptr3, tmp1, tmp2, tmp3
 
@@ -25,9 +26,10 @@ parm:   .res    8               ; param_count, ref, buf(2), req(2), trans(2)
 tbuf:   .res    CHUNK
 total:  .res    2
 exitp:  .res    1
-linebuf: .res   256             ; tty line (see _read)
+linebuf: .res   255             ; <= 255 so linelen never overflows 8 bits
 linelen: .res   1
 linepos: .res   1
+binmask: .res   1               ; bit 0..2: binary mode for fd 0..2
 
         .code
 
@@ -38,6 +40,81 @@ exit:   sta     exitp
         ldy     #SYS_EXIT
         jsr     SYSCALL
 @hang:  jmp     @hang           ; not reached
+
+; void __fastcall__ maux_rw_reset (int fd)
+_maux_rw_reset:
+        ora     #0
+        bne     @done
+        cpx     #0
+        bne     @done
+        sta     linelen
+        sta     linepos
+@done:  rts
+
+; int maux_get_binary (int fd)  (cdecl / fastcall-safe: arg in A/X)
+_maux_get_binary:
+        cpx     #0
+        bne     @bad
+        cmp     #8
+        bcs     @bad
+        cmp     #3
+        bcc     @chk
+        lda     #1
+        ldx     #0
+        rts
+@chk:   tax
+        lda     bitmask,x
+        and     binmask
+        beq     @zero
+        lda     #1
+@zero:  ldx     #0
+        rts
+@bad:   lda     #$43            ; EBADF
+        jmp     ___directerrno
+
+; int __fastcall__ maux_set_binary (int fd, int on)  (on in A/X, fd on stack)
+_maux_set_binary:
+        sta     tmp2
+        stx     tmp3
+        jsr     popax           ; fd
+        cpx     #0
+        bne     @bad
+        cmp     #8
+        bcs     @bad
+        cmp     #3
+        bcc     @do
+        lda     #1
+        ldx     #0
+        rts
+@do:    sta     tmp1            ; save fd
+        tax
+        lda     bitmask,x
+        and     binmask
+        beq     @prev0
+        lda     #1
+@prev0: pha                     ; save prev (0 or 1)
+        lda     tmp2
+        ora     tmp3
+        beq     @clr
+        lda     bitmask,x
+        ora     binmask
+        sta     binmask
+        jmp     @rst
+@clr:   lda     bitmask,x
+        eor     #$FF
+        and     binmask
+        sta     binmask
+@rst:   lda     tmp1
+        bne     @ret
+        sta     linelen
+        sta     linepos
+@ret:   pla
+        ldx     #0
+        rts
+@bad:   lda     #$43            ; EBADF
+        jmp     ___directerrno
+
+bitmask: .byte  1, 2, 4
 
 ; unsigned char __fastcall__ maux_syscall (unsigned char call, void* parm)
 ; returns 0 on success, else the maux/MLI error code.
@@ -54,7 +131,7 @@ _maux_syscall:
 @err:   ldx     #0
         rts
 
-; unsigned __fastcall__ maux_syscall_a (unsigned char call, void* parm)
+; unsigned char __fastcall__ maux_syscall_a (unsigned char call, void* parm)
 ; returns A in the low byte, carry in bit 8.
 _maux_syscall_a:
         sta     ptr1
@@ -101,8 +178,13 @@ _write: sta     ptr3            ; count
         sta     total+1
         lda     tmp3
         cmp     #3
-        bcc     @tty
-        ; raw: one call
+        bcs     @raw
+        tax
+        lda     bitmask,x
+        and     binmask
+        bne     @raw
+        jmp     @tty
+@raw:   ; raw: one call
         lda     ptr1
         sta     ptr2
         lda     ptr1+1
@@ -111,8 +193,9 @@ _write: sta     ptr3            ; count
         ldx     ptr3+1
         ldy     #SYS_WRITE
         jsr     dosys
-        bcs     @fail
-        lda     parm+6
+        bcc     :+
+        jmp     @fail
+:       lda     parm+6
         ldx     parm+7
         rts
 @tty:   ; translate CHUNK bytes at a time into tbuf
@@ -145,12 +228,7 @@ _write: sta     ptr3            ; count
 @flush: tya
         beq     @done
         sta     tmp2
-        clc
-        adc     total
-        sta     total
-        bcc     :+
-        inc     total+1
-:       lda     #<tbuf
+        lda     #<tbuf
         sta     ptr2
         lda     #>tbuf
         sta     ptr2+1
@@ -158,8 +236,23 @@ _write: sta     ptr3            ; count
         ldx     #0
         ldy     #SYS_WRITE
         jsr     dosys
-        bcs     @fail
+        bcs     @werr
+        clc
+        lda     total
+        adc     parm+6
+        sta     total
+        lda     total+1
+        adc     parm+7
+        sta     total+1
+        lda     parm+6
+        cmp     tmp2
+        bcc     @done           ; short write
         jmp     @more
+@werr:  ldx     total
+        bne     @done
+        ldx     total+1
+        bne     @done
+        jmp     @fail
 @done:  lda     total
         ldx     total+1
         rts
@@ -167,10 +260,8 @@ _write: sta     ptr3            ; count
 
 ; int __fastcall__ read (int fd, void* buf, unsigned count)
 ;
-; tty reads go through linebuf (256 bytes): one maux READ per committed
-; line instead of one per byte (cc65's fgets reads 1 byte at a time). maux
-; honours request_count (re-tested 2026-11-30, docs/upstream/E13-*; an
-; earlier note here wrongly said it did not).
+; tty reads go through linebuf (255 bytes max request so linelen never wraps
+; 256 -> 0 when reading from a redirected file or pipe).
 _read:  sta     ptr3            ; count
         stx     ptr3+1
         jsr     popax           ; buf
@@ -179,8 +270,13 @@ _read:  sta     ptr3            ; count
         jsr     popax           ; fd
         sta     tmp3
         cmp     #3
-        bcc     @tty
-        lda     ptr1            ; raw fd: straight through
+        bcs     @raw
+        tax
+        lda     bitmask,x
+        and     binmask
+        bne     @raw
+        jmp     @tty
+@raw:   lda     ptr1            ; raw fd: straight through
         sta     ptr2
         lda     ptr1+1
         sta     ptr2+1
@@ -207,12 +303,12 @@ _read:  sta     ptr3            ; count
 @want:  lda     linepos
         cmp     linelen
         bcc     @serve          ; buffered bytes left
-        lda     #<linebuf       ; refill: one committed line
+        lda     #<linebuf       ; refill: up to 255 bytes (no 8-bit wrap!)
         sta     ptr2
         lda     #>linebuf
         sta     ptr2+1
-        lda     #<256
-        ldx     #>256
+        lda     #255
+        ldx     #0
         ldy     #SYS_READ
         jsr     dosys
         bcc     @got
@@ -220,13 +316,13 @@ _read:  sta     ptr3            ; count
         bne     @fail
         lda     #0
         sta     parm+6
-@got:   lda     parm+6          ; <= 128 by the console's buffer size
+@got:   lda     parm+6
         sta     linelen
         lda     #0
         sta     linepos
         lda     linelen
         bne     @serve
-        tax                     ; ^D on an empty line: EOF -> 0
+        tax                     ; ^D or EOF -> 0
         rts
 @serve: lda     #0
         sta     total

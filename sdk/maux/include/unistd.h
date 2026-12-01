@@ -40,10 +40,20 @@ int __fastcall__ read(int fd, void *buf, unsigned count);
 int __fastcall__ write(int fd, const void *buf, unsigned count);
 off_t __fastcall__ lseek(int fd, off_t offset, int whence);
 int __fastcall__ close(int fd);
+int ftruncate(int fd, off_t length);
+int truncate(const char *name, off_t length);
+int fsync(int fd);
 int dup(int fd);
 int dup2(int oldfd, int newfd);
 int pipe(int fds[2]);
 int isatty(int fd);
+
+#ifndef AT_FDCWD
+#define AT_FDCWD   (-100)
+#endif
+#ifndef AT_EACCESS
+#define AT_EACCESS 0x0200
+#endif
 
 /* files and directories (common/fs.c) */
 int unlink(const char *name);
@@ -51,9 +61,15 @@ int rmdir(const char *name);
 int chdir(const char *name);
 char *getcwd(char *buf, size_t size);
 int access(const char *name, int mode);
+int faccessat(int dirfd, const char *name, int mode, int flags);
 
-/* processes (common/posixproc.c) */
+/* processes (common/posixproc.c, common/posixextra.c) */
 pid_t getpid(void);
+pid_t getppid(void);
+uid_t getuid(void);
+uid_t geteuid(void);
+gid_t getgid(void);
+gid_t getegid(void);
 pid_t fork(void);
 int execv(const char *path, char *const argv[]);
 int execve(const char *path, char *const argv[], char *const envp[]);
@@ -62,6 +78,20 @@ int execl(const char *path, const char *arg0, ...);
 int execlp(const char *file, const char *arg0, ...);
 void _exit(int status);
 extern char **environ;
+int setenv(const char *name, const char *val, int overwrite);
+int unsetenv(const char *name);
+int mkstemp(char *tmpl);
+char *mkdtemp(char *tmpl);
+char *realpath(const char *path, char *resolved);
+
+#ifndef F_DUPFD
+#define F_DUPFD 0
+#define F_GETFD 1
+#define F_SETFD 2
+#define F_GETFL 3
+#define F_SETFL 4
+#endif
+int fcntl(int fd, int cmd, ...);
 
 /* time (common/time.c) */
 unsigned sleep(unsigned seconds);

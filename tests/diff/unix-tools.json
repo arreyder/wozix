@@ -1,0 +1,198 @@
+{
+  "suite": "unix-tools",
+  "image": "build/disks/maux-unix.po",
+  "reference_versions": ["awk", "seq", "tac", "base64", "hexdump", "grep", "rev", "sha512sum", "stat"],
+  "cases": [
+    {
+      "name": "awk-field1",
+      "args": ["awk", "{print $1}", "in"],
+      "files": {"in": {"text": "pear 3\napple 5\npear 2\norange 1\n"}}
+    },
+    {
+      "name": "awk-fs-colon",
+      "args": ["awk", "-F:", "$3 > 0 {print NR \": \" $1}", "pw"],
+      "files": {"pw": {"text": "root:x:0:0\nbin:x:1:1\ndaemon:x:2:2\n"}}
+    },
+    {
+      "name": "awk-regex-count",
+      "args": ["awk", "/pear/ {n++} END {print n}", "in"],
+      "files": {"in": {"text": "pear 3\napple 5\npear 2\norange 1\n"}}
+    },
+    {
+      "name": "awk-assoc-sum",
+      "args": ["awk", "{s[$1]+=$2} END {print s[\"pear\"], s[\"apple\"], s[\"orange\"]}", "in"],
+      "files": {"in": {"text": "pear 3\napple 5\npear 2\norange 1\n"}}
+    },
+    {
+      "name": "awk-split-loop",
+      "args": ["awk", "BEGIN{x=\"a-b-c\"; n=split(x,p,\"-\"); for(i=n;i>=1;i--) printf \"%s%s\", p[i], (i>1?\":\":\"\\n\")}"],
+      "files": {}
+    },
+    {
+      "name": "awk-gsub",
+      "args": ["awk", "{gsub(/p/,\"P\"); print}", "in"],
+      "files": {"in": {"text": "pear 3\napple 5\norange 1\n"}}
+    },
+    {
+      "name": "awk-rebuild-field",
+      "args": ["awk", "{$2=$2*10; print}", "in"],
+      "files": {"in": {"text": "pear 3\napple 5\n"}}
+    },
+    {
+      "name": "awk-range",
+      "args": ["awk", "NR==2,NR==3", "in"],
+      "files": {"in": {"text": "one\ntwo\nthree\nfour\n"}}
+    },
+    {
+      "name": "awk-strings",
+      "args": ["awk", "{print length($1), toupper(substr($1,1,2)), index($1,\"an\")}", "in"],
+      "files": {"in": {"text": "pear\norange\n"}}
+    },
+    {
+      "name": "awk-dedup",
+      "args": ["awk", "!seen[$1]++", "in"],
+      "files": {"in": {"text": "pear\napple\npear\norange\napple\n"}}
+    },
+    {
+      "name": "awk-printf",
+      "args": ["awk", "BEGIN{printf \"%5d|%-5s|%04x|%#x|%o\\n\", 42, \"ab\", 255, 10, 64}"],
+      "files": {}
+    },
+    {
+      "name": "awk-var-exit-end",
+      "args": ["awk", "-v", "n=2", "NR==n{print; exit} END{print \"end\"}", "in"],
+      "files": {"in": {"text": "first\nsecond\nthird\n"}}
+    },
+    {
+      "name": "awk-ere-alt-class",
+      "args": ["awk", "/^(apple|orange) [0-9]+$/ {print $1}", "in"],
+      "files": {"in": {"text": "pear 3\napple 5\norange 12\nbanana 9\n"}}
+    },
+    {
+      "name": "awk-match",
+      "args": ["awk", "BEGIN{print match(\"foobar\", /ba/), RSTART, RLENGTH}"],
+      "files": {}
+    },
+    {
+      "name": "seq-last",
+      "args": ["seq", "5"]
+    },
+    {
+      "name": "seq-incr",
+      "args": ["seq", "3", "2", "11"]
+    },
+    {
+      "name": "seq-width",
+      "args": ["seq", "-w", "8", "11"]
+    },
+    {
+      "name": "seq-sep",
+      "args": ["seq", "-s", ",", "1", "4"]
+    },
+    {
+      "name": "seq-neg-incr",
+      "args": ["seq", "5", "-1", "1"]
+    },
+    {
+      "name": "seq-empty",
+      "args": ["seq", "5", "1"]
+    },
+    {
+      "name": "tac-file",
+      "args": ["tac", "in"],
+      "files": {"in": {"text": "alpha\nbeta\ngamma\n"}}
+    },
+    {
+      "name": "tac-stdin-nonl",
+      "args": ["tac"],
+      "stdin": {"text": "one\ntwo\nthree"}
+    },
+    {
+      "name": "base64-encode-file",
+      "args": ["base64", "b"],
+      "files": {"b": {"random": 100, "seed": 7}}
+    },
+    {
+      "name": "base64-encode-nowrap",
+      "args": ["base64", "-w", "0", "a"],
+      "files": {"a": {"text": "hello world"}}
+    },
+    {
+      "name": "base64-decode-file",
+      "args": ["base64", "-d", "b64"],
+      "files": {"b64": {"text": "aGVsbG8gd29ybGQK\n"}}
+    },
+    {
+      "name": "hexdump-C",
+      "args": ["hexdump", "-C", "b"],
+      "files": {"b": {"random": 40, "seed": 11}}
+    },
+    {
+      "name": "hexdump-x",
+      "args": ["hexdump", "-x", "b"],
+      "files": {"b": {"random": 19, "seed": 12}}
+    },
+    {
+      "name": "hexdump-skip-len",
+      "args": ["hexdump", "-C", "-n", "12", "-s", "4", "b"],
+      "files": {"b": {"random": 32, "seed": 13}}
+    },
+    {
+      "name": "hexdump-star",
+      "args": ["hexdump", "-C", "z"],
+      "files": {"z": {"repeat": "A", "count": 64}}
+    },
+    {
+      "name": "stat-fmt",
+      "args": ["stat", "-c", "%n %s", "a"],
+      "files": {"a": {"text": "hello world\n"}}
+    },
+    {
+      "name": "rev-file",
+      "args": ["rev", "in"],
+      "files": {"in": {"text": "hello\nworld\n12345\n"}}
+    },
+    {
+      "name": "sha512-abc",
+      "args": ["sha512sum", "a"],
+      "files": {"a": {"text": "abc"}}
+    },
+    {
+      "name": "rgrep-fixed",
+      "args": ["rgrep", "-F", "x.y", "t"],
+      "ref_args": ["grep", "-F", "x.y", "t"],
+      "files": {"t": {"text": "xay\nx.y\nxby\n"}}
+    },
+    {
+      "name": "rgrep-multi-e",
+      "args": ["rgrep", "-e", "apple", "-e", "orange", "t"],
+      "ref_args": ["grep", "-e", "apple", "-e", "orange", "t"],
+      "files": {"t": {"text": "pear\napple\nbanana\norange\n"}}
+    },
+    {
+      "name": "rgrep-list-files",
+      "args": ["rgrep", "-l", "pear", "a", "b"],
+      "ref_args": ["grep", "-l", "pear", "a", "b"],
+      "files": {"a": {"text": "pear\n"}, "b": {"text": "apple\n"}}
+    },
+    {
+      "name": "rgrep-patfile",
+      "args": ["rgrep", "-f", "p", "t"],
+      "ref_args": ["grep", "-f", "p", "t"],
+      "files": {"p": {"text": "apple\norange\n"}, "t": {"text": "pear\napple\nbanana\norange\n"}}
+    },
+    {
+      "name": "test-str-eq",
+      "args": ["test", "abc", "=", "abc"]
+    },
+    {
+      "name": "test-num-lt",
+      "args": ["test", "5", "-lt", "3"]
+    },
+    {
+      "name": "test-file-exists",
+      "args": ["test", "-f", "a"],
+      "files": {"a": {"text": "hi\n"}}
+    }
+  ]
+}

@@ -1,0 +1,493 @@
+/* tar -- POSIX ustar tape archiver for maux
+ *   tar -c [-v] [-f archive] [-C dir] file...
+ *   tar -x [-v] [-f archive] [-C dir] [member...]
+ *   tar -t [-v] [-f archive] [member...]
+ * Also accepts historical leading-dashless option cluster (e.g. "tar cf a.tar f").
+ * Uses maux_set_binary() when reading/writing archives via stdin/stdout. */
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#ifdef __mos__
+#include <maux.h>
+#elif defined(__CC65__)
+#include <maux.h>
+#else
+static int maux_set_binary(int fd, int on) { (void)fd; (void)on; return 0; }
+#endif
+
+static int opt_verbose = 0;
+
+static int write_full(int fd, const void *buf, size_t n)
+{
+    const unsigned char *p = (const unsigned char *)buf;
+    while (n > 0) {
+        unsigned chunk = n > 512 ? 512U : (unsigned)n;
+        int w = write(fd, p, chunk);
+        if (w <= 0)
+            return -1;
+        p += w;
+        n -= (size_t)w;
+    }
+    return 0;
+}
+
+static int read_full(int fd, void *buf, size_t n)
+{
+    unsigned char *p = (unsigned char *)buf;
+    size_t got = 0;
+    while (got < n) {
+        unsigned chunk = (n - got) > 512 ? 512U : (unsigned)(n - got);
+        int r = read(fd, p + got, chunk);
+        if (r < 0)
+            return -1;
+        if (r == 0)
+            return (int)got;
+        got += (size_t)r;
+    }
+    return (int)got;
+}
+
+static void put_oct(char *dst, int width, unsigned long val)
+{
+    int i;
+    dst[width - 1] = '\0';
+    for (i = width - 2; i >= 0; --i) {
+        dst[i] = (char)('0' + (val & 7));
+        val >>= 3;
+    }
+}
+
+static unsigned long parse_oct(const char *src, int width)
+{
+    unsigned long v = 0;
+    int i = 0;
+    while (i < width && (src[i] == ' ' || src[i] == '\0'))
+        ++i;
+    while (i < width && src[i] >= '0' && src[i] <= '7') {
+        v = (v << 3) | (unsigned long)(src[i] - '0');
+        ++i;
+    }
+    return v;
+}
+
+static int is_zero_block(const unsigned char *blk)
+{
+    int i;
+    for (i = 0; i < 512; ++i)
+        if (blk[i] != 0)
+            return 0;
+    return 1;
+}
+
+static unsigned long header_checksum(const unsigned char *hdr)
+{
+    unsigned long sum = 0;
+    int i;
+    for (i = 0; i < 512; ++i) {
+        if (i >= 148 && i < 156)
+            sum += ' ';
+        else
+            sum += hdr[i];
+    }
+    return sum;
+}
+
+static int fill_header(unsigned char *hdr, const char *name, int isdir,
+                       unsigned long size, unsigned mode)
+{
+    unsigned long sum;
+    size_t nlen = strlen(name);
+    memset(hdr, 0, 512);
+    if (nlen >= 100) {
+        fprintf(stderr, "tar: path too long: %s\n", name);
+        return -1;
+    }
+    memcpy(hdr, name, nlen);
+    put_oct((char *)hdr + 100, 8, mode & 0777);
+    put_oct((char *)hdr + 108, 8, 0);
+    put_oct((char *)hdr + 116, 8, 0);
+    put_oct((char *)hdr + 124, 12, isdir ? 0UL : size);
+    put_oct((char *)hdr + 136, 12, 0);
+    memset(hdr + 148, ' ', 8);
+    hdr[156] = isdir ? '5' : '0';
+    memcpy(hdr + 257, "ustar", 6);
+    hdr[263] = '0';
+    hdr[264] = '0';
+    memcpy(hdr + 265, "root", 4);
+    memcpy(hdr + 297, "root", 4);
+    sum = header_checksum(hdr);
+    put_oct((char *)hdr + 148, 7, sum);
+    hdr[155] = ' ';
+    return 0;
+}
+
+static int archive_path(int outfd, const char *path)
+{
+    struct stat st;
+    unsigned char blk[512];
+    char clean[100];
+    size_t nlen;
+    const char *p = path;
+
+    while (*p == '/')
+        ++p;
+    if (!*p)
+        return 0;
+    nlen = strlen(p);
+    if (nlen >= sizeof clean - 2) {
+        fprintf(stderr, "tar: path too long: %s\n", path);
+        return 1;
+    }
+    memcpy(clean, p, nlen + 1);
+    while (nlen > 1 && clean[nlen - 1] == '/')
+        clean[--nlen] = '\0';
+
+    if (stat(path, &st) < 0) {
+        fprintf(stderr, "tar: %s: %s\n", path, strerror(errno));
+        return 1;
+    }
+
+    if (S_ISDIR(st.st_mode)) {
+        DIR *d;
+        struct dirent *de;
+        int ret = 0;
+        if (nlen + 1 >= sizeof clean)
+            return 1;
+        clean[nlen] = '/';
+        clean[nlen + 1] = '\0';
+        if (fill_header(blk, clean, 1, 0, (unsigned)st.st_mode) < 0)
+            return 1;
+        if (write_full(outfd, blk, 512) < 0) {
+            fprintf(stderr, "tar: write error\n");
+            return 1;
+        }
+        if (opt_verbose)
+            fprintf(stderr, "%s\n", clean);
+        d = opendir(path);
+        if (!d) {
+            fprintf(stderr, "tar: %s: %s\n", path, strerror(errno));
+            return 1;
+        }
+        while ((de = readdir(d)) != NULL) {
+            char child[128];
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+                continue;
+            if (strlen(path) + 1 + strlen(de->d_name) >= sizeof child)
+                continue;
+            strcpy(child, path);
+            if (child[strlen(child) - 1] != '/')
+                strcat(child, "/");
+            strcat(child, de->d_name);
+            ret |= archive_path(outfd, child);
+        }
+        closedir(d);
+        return ret;
+    } else {
+        int fd;
+        unsigned long rem = (unsigned long)st.st_size;
+        if (fill_header(blk, clean, 0, rem, (unsigned)st.st_mode) < 0)
+            return 1;
+        if (write_full(outfd, blk, 512) < 0) {
+            fprintf(stderr, "tar: write error\n");
+            return 1;
+        }
+        if (opt_verbose)
+            fprintf(stderr, "%s\n", clean);
+        fd = open(path, O_RDONLY);
+        if (fd < 0) {
+            fprintf(stderr, "tar: %s: %s\n", path, strerror(errno));
+            return 1;
+        }
+        while (rem > 0) {
+            unsigned want = rem > 512 ? 512U : (unsigned)rem;
+            int got;
+            memset(blk, 0, 512);
+            got = read_full(fd, blk, want);
+            if (got < 0) {
+                fprintf(stderr, "tar: read %s: %s\n", path, strerror(errno));
+                close(fd);
+                return 1;
+            }
+            if (write_full(outfd, blk, 512) < 0) {
+                fprintf(stderr, "tar: write error\n");
+                close(fd);
+                return 1;
+            }
+            if ((unsigned)got < want)
+                break;
+            rem -= want;
+        }
+        close(fd);
+        return 0;
+    }
+}
+
+static void mkdir_parents(const char *path)
+{
+    char tmp[128];
+    char *p;
+    if (strlen(path) >= sizeof tmp)
+        return;
+    strcpy(tmp, path);
+    for (p = tmp + 1; *p; ++p) {
+        if (*p == '/') {
+            *p = '\0';
+            mkdir(tmp, 0755);
+            *p = '/';
+        }
+    }
+}
+
+static int member_wanted(const char *name, char **want, int nwant)
+{
+    int i;
+    if (nwant == 0)
+        return 1;
+    for (i = 0; i < nwant; ++i) {
+        size_t l = strlen(want[i]);
+        if (strcmp(name, want[i]) == 0)
+            return 1;
+        if (strncmp(name, want[i], l) == 0 && name[l] == '/')
+            return 1;
+    }
+    return 0;
+}
+
+static int read_archive(int infd, int extract, char **want, int nwant)
+{
+    unsigned char hdr[512], blk[512];
+    int ret = 0;
+
+    for (;;) {
+        char name[256];
+        unsigned long size, want_sum, got_sum, rem;
+        unsigned mode;
+        char type;
+        int n, ok, outfd = -1;
+
+        n = read_full(infd, hdr, 512);
+        if (n < 0) {
+            fprintf(stderr, "tar: read error: %s\n", strerror(errno));
+            return 1;
+        }
+        if (n == 0)
+            break;
+        if (n < 512) {
+            fprintf(stderr, "tar: short read\n");
+            return 1;
+        }
+        if (is_zero_block(hdr))
+            break;
+
+        want_sum = parse_oct((const char *)hdr + 148, 8);
+        got_sum = header_checksum(hdr);
+        if (want_sum != got_sum) {
+            fprintf(stderr, "tar: bad header checksum\n");
+            return 1;
+        }
+
+        if (hdr[345] != '\0') {
+            int plen = 0, nlen = 0;
+            while (plen < 155 && hdr[345 + plen]) ++plen;
+            while (nlen < 100 && hdr[nlen]) ++nlen;
+            memcpy(name, hdr + 345, (size_t)plen);
+            name[plen] = '/';
+            memcpy(name + plen + 1, hdr, (size_t)nlen);
+            name[plen + 1 + nlen] = '\0';
+        } else {
+            int nlen = 0;
+            while (nlen < 100 && hdr[nlen]) ++nlen;
+            memcpy(name, hdr, (size_t)nlen);
+            name[nlen] = '\0';
+        }
+
+        size = parse_oct((const char *)hdr + 124, 12);
+        mode = (unsigned)parse_oct((const char *)hdr + 100, 8);
+        type = (char)hdr[156];
+        if (type == '\0')
+            type = '0';
+
+        ok = member_wanted(name, want, nwant);
+        if (!extract) {
+            if (ok) {
+                if (opt_verbose)
+                    printf("%c%04o %8lu %s\n",
+                           type == '5' ? 'd' : '-', mode & 0777, size, name);
+                else
+                    puts(name);
+            }
+        } else if (ok) {
+            const char *dest = name;
+            while (*dest == '/')
+                ++dest;
+            if (opt_verbose)
+                fprintf(stderr, "%s\n", dest);
+            if (type == '5' || (dest[0] && dest[strlen(dest) - 1] == '/')) {
+                char dtmp[128];
+                size_t dl = strlen(dest);
+                if (dl < sizeof dtmp) {
+                    memcpy(dtmp, dest, dl + 1);
+                    while (dl > 1 && dtmp[dl - 1] == '/')
+                        dtmp[--dl] = '\0';
+                    mkdir_parents(dtmp);
+                    mkdir(dtmp, 0755);
+                }
+            } else if (type == '0') {
+                mkdir_parents(dest);
+                outfd = open(dest, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                if (outfd < 0) {
+                    fprintf(stderr, "tar: %s: %s\n", dest, strerror(errno));
+                    ret = 1;
+                }
+            }
+        }
+
+        rem = size;
+        while (rem > 0) {
+            unsigned take = rem > 512 ? 512U : (unsigned)rem;
+            n = read_full(infd, blk, 512);
+            if (n < 512) {
+                fprintf(stderr, "tar: unexpected EOF\n");
+                if (outfd >= 0) close(outfd);
+                return 1;
+            }
+            if (outfd >= 0) {
+                if (write_full(outfd, blk, take) < 0) {
+                    fprintf(stderr, "tar: write %s: %s\n", name, strerror(errno));
+                    ret = 1;
+                    close(outfd);
+                    outfd = -1;
+                }
+            }
+            rem -= take;
+        }
+        if (outfd >= 0)
+            close(outfd);
+    }
+    return ret;
+}
+
+int main(int argc, char *argv[])
+{
+    char op = 0;
+    const char *arch = NULL;
+    const char *chdir_to = NULL;
+    int i = 1, fd, ret = 0;
+    unsigned char zeros[512];
+
+    if (argc < 2) {
+        fprintf(stderr, "usage: tar -c|-x|-t [-v] [-f file] [-C dir] [path...]\n");
+        return 1;
+    }
+
+    /* Support traditional dashless first arg like "tar cf out.tar a b" */
+    if (argv[1][0] != '-') {
+        const char *p = argv[1];
+        i = 2;
+        while (*p) {
+            switch (*p++) {
+            case 'c': case 'x': case 't': op = p[-1]; break;
+            case 'v': opt_verbose = 1; break;
+            case 'f':
+                if (*p) { arch = p; p += strlen(p); }
+                else if (i < argc) { arch = argv[i++]; }
+                else { fprintf(stderr, "tar: -f requires argument\n"); return 1; }
+                break;
+            case 'C':
+                if (*p) { chdir_to = p; p += strlen(p); }
+                else if (i < argc) { chdir_to = argv[i++]; }
+                else { fprintf(stderr, "tar: -C requires argument\n"); return 1; }
+                break;
+            default:
+                fprintf(stderr, "tar: unknown option -%c\n", p[-1]);
+                return 1;
+            }
+        }
+    }
+
+    while (i < argc && argv[i][0] == '-' && argv[i][1] != '\0') {
+        const char *p;
+        if (strcmp(argv[i], "--") == 0) { ++i; break; }
+        p = argv[i++] + 1;
+        while (*p) {
+            switch (*p++) {
+            case 'c': case 'x': case 't': op = p[-1]; break;
+            case 'v': opt_verbose = 1; break;
+            case 'f':
+                if (*p) { arch = p; p += strlen(p); }
+                else if (i < argc) { arch = argv[i++]; }
+                else { fprintf(stderr, "tar: -f requires argument\n"); return 1; }
+                break;
+            case 'C':
+                if (*p) { chdir_to = p; p += strlen(p); }
+                else if (i < argc) { chdir_to = argv[i++]; }
+                else { fprintf(stderr, "tar: -C requires argument\n"); return 1; }
+                break;
+            default:
+                fprintf(stderr, "tar: unknown option -%c\n", p[-1]);
+                return 1;
+            }
+        }
+    }
+
+    if (!op) {
+        fprintf(stderr, "tar: must specify one of -c, -x, -t\n");
+        return 1;
+    }
+
+    if (op == 'c') {
+        if (!arch || strcmp(arch, "-") == 0) {
+            maux_set_binary(1, 1);
+            fd = 1;
+        } else {
+            fd = open(arch, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (fd < 0) {
+                fprintf(stderr, "tar: %s: %s\n", arch, strerror(errno));
+                return 1;
+            }
+        }
+        if (chdir_to && chdir(chdir_to) < 0) {
+            fprintf(stderr, "tar: %s: %s\n", chdir_to, strerror(errno));
+            if (fd != 1) close(fd);
+            return 1;
+        }
+        if (i >= argc) {
+            fprintf(stderr, "tar: refusing to create empty archive\n");
+            if (fd != 1) close(fd);
+            return 1;
+        }
+        for (; i < argc; ++i)
+            ret |= archive_path(fd, argv[i]);
+        memset(zeros, 0, sizeof zeros);
+        write_full(fd, zeros, 512);
+        write_full(fd, zeros, 512);
+        if (fd != 1)
+            close(fd);
+        return ret;
+    } else {
+        if (!arch || strcmp(arch, "-") == 0) {
+            maux_set_binary(0, 1);
+            fd = 0;
+        } else {
+            fd = open(arch, O_RDONLY);
+            if (fd < 0) {
+                fprintf(stderr, "tar: %s: %s\n", arch, strerror(errno));
+                return 1;
+            }
+        }
+        if (chdir_to && chdir(chdir_to) < 0) {
+            fprintf(stderr, "tar: %s: %s\n", chdir_to, strerror(errno));
+            if (fd != 0) close(fd);
+            return 1;
+        }
+        ret = read_archive(fd, op == 'x', argv + i, argc - i);
+        if (fd != 0)
+            close(fd);
+        return ret;
+    }
+}

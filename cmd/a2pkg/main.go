@@ -24,6 +24,7 @@ type spec struct {
 	ABI      string `json:"abi"`
 	Packages []struct {
 		Name, Version, Summary, Source, License, Binary, Compiler string
+		LCOverlay                                                 bool                `json:"lc_overlay"`
 		Requires                                                  map[string][]string `json:"requires"`
 	} `json:"packages"`
 }
@@ -87,14 +88,23 @@ func main() {
 			bin, err := os.ReadFile(filepath.Join(root, p.Binary))
 			check(err)
 			cv := vers[strings.ReplaceAll(p.Compiler, "-", "_")]
-			m := Manifest{Name: p.Name, Version: p.Version, Summary: p.Summary, Source: p.Source, License: p.License,
-				ABI: s.ABI, Compiler: p.Compiler, CompilerVer: cv, Requires: p.Requires,
-				Files:        []File{{Path: "/bin/" + p.Name, Type: "BIN", Aux: "$0800", Size: len(bin), SHA256: fmt.Sprintf("%x", sha256.Sum256(bin))}},
-				MinBankBytes: len(bin) + 2048}
-			if m.MinBankBytes > 46848 {
+			minBytes := len(bin) + 2048
+			if p.LCOverlay {
+				// Language Card overlay binaries relocate .lc ($D000-$FEFF) out of
+				// main RAM at crt0-lc startup, so the flat load limit is $B600 (46,592 B).
+				if len(bin) > 46592 {
+					fmt.Fprintf(os.Stderr, "a2pkg: %s: LC overlay image exceeds $B600 (%d B)\n", p.Name, len(bin))
+					os.Exit(1)
+				}
+				minBytes = len(bin)
+			} else if minBytes > 46848 {
 				fmt.Fprintf(os.Stderr, "a2pkg: %s: image too large for a maux process\n", p.Name)
 				os.Exit(1)
 			}
+			m := Manifest{Name: p.Name, Version: p.Version, Summary: p.Summary, Source: p.Source, License: p.License,
+				ABI: s.ABI, Compiler: p.Compiler, CompilerVer: cv, Requires: p.Requires,
+				Files:        []File{{Path: "/bin/" + p.Name, Type: "BIN", Aux: "$0800", Size: len(bin), SHA256: fmt.Sprintf("%x", sha256.Sum256(bin))}},
+				MinBankBytes: minBytes}
 			j, _ := json.MarshalIndent(m, "", "  ")
 			check(os.WriteFile(filepath.Join(out, p.Name+"-"+p.Version+".json"), append(j, '\n'), 0o644))
 			index = append(index, m)

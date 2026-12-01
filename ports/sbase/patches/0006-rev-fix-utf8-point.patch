@@ -1,0 +1,19 @@
+From: apple2-lab (local port patch, not upstream)
+Subject: [PATCH] rev: invert UTF8_POINT check so ASCII and UTF-8 runes reverse properly
+
+Upstream sbase commit 3de61ef replaced `(line[i] & 0xC0) == 0x80` with
+`UTF8_POINT(line[i])`, which is defined as `(((c) & 0xc0) != 0x80)` in
+util.h (inverted sense), causing rev to emit lines forward instead of
+reversed. Caught by tests/diff/unix-tools.json (case rev-file).
+---
+--- a/rev.c
++++ b/rev.c
+@@ -25,7 +25,7 @@ rev(FILE *fp)
+ 		lf = n && line[n - 1] == '\n';
+ 		i = n -= lf;
+ 		for (n = 0; i--;) {
+-			if (UTF8_POINT(line[i])) {
++			if (!UTF8_POINT(line[i])) {
+ 				n++;
+ 			} else {
+ 				fwrite(line + i, 1, n + 1, stdout);

@@ -133,14 +133,15 @@ $(BIN)/host/bench: $(BENCH_DEPS)
 MAUX_SDK := $(BUILD)/sdk/maux
 MAUX_HDRS := $(shell find sdk/maux/include -name '*.h')
 MAUX_SDK_SRC := $(wildcard sdk/maux/cc65/*.s sdk/maux/common/*.c sdk/maux/common/*.h) sdk/maux/cc65/maux.cfg $(MAUX_HDRS)
-MAUX_SDK_C := fileio env proc dir stat fs posixproc ptime tty getopt str getline bankmem net regex fmemopen
+MAUX_SDK_C := fileio env proc dir stat fs posixproc ptime tty getopt str getline bankmem net regex fmemopen fnmatch libgen kstat posixextra
 MAUX_CC65_INC := -I sdk/maux/include
 MAUX_LLVM_INC := -I sdk/maux/include/llvm -I sdk/maux/include
 $(MAUX_SDK)/maux.lib: $(MAUX_SDK_SRC)
 	@mkdir -p $(MAUX_SDK)/obj
+	# clean rebuild of maux.lib if headers changed
 	cp $(TC)/cc65/share/cc65/lib/none.lib $@.tmp
-	# modules the SDK replaces (fs.c, posixproc.c, str.c); one exporter each
-	$(TC)/cc65/bin/ar65 d $@.tmp chdir.o getcwd.o mkdir.o rmdir.o rename.o unlink.o signal.o raise.o strerror.o
+	# modules the SDK replaces (fs.c, posixproc.c, str.c, posixextra.c); one exporter each
+	$(TC)/cc65/bin/ar65 d $@.tmp chdir.o getcwd.o mkdir.o rmdir.o rename.o unlink.o signal.o raise.o strerror.o system.o creat.o
 	for s in crt0 mainargs maux; do \
 	  $(TC)/cc65/bin/ca65 --cpu 65SC02 -I $(TC)/cc65/share/cc65/asminc -o $(MAUX_SDK)/obj/$$s.o sdk/maux/cc65/$$s.s || exit 1; done
 	for c in $(MAUX_SDK_C); do \
@@ -149,25 +150,36 @@ $(MAUX_SDK)/maux.lib: $(MAUX_SDK_SRC)
 	cd $(MAUX_SDK)/obj && $(TC)/cc65/bin/ar65 r $@.tmp crt0.o mainargs.o maux.o $(addsuffix .o,$(MAUX_SDK_C))
 	mv $@.tmp $@
 MAUX_LLVM_CFLAGS := -mcpu=mos65c02 -Os $(MAUX_LLVM_INC)
-$(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o &: $(MAUX_SDK_SRC) sdk/maux/llvm-mos/crt0.S sdk/maux/llvm-mos/rw.c
+$(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o $(MAUX_SDK)/crt0-lc.o &: $(MAUX_SDK_SRC) sdk/maux/llvm-mos/crt0.S sdk/maux/llvm-mos/crt0-lc.S sdk/maux/llvm-mos/rw.c
 	@mkdir -p $(MAUX_SDK)/llvm
 	$(LLVM)/mos-common-clang $(MAUX_LLVM_CFLAGS) -c -o $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/crt0.S
+	$(LLVM)/mos-common-clang $(MAUX_LLVM_CFLAGS) -c -o $(MAUX_SDK)/crt0-lc.o sdk/maux/llvm-mos/crt0-lc.S
 	rm -f $(MAUX_SDK)/libmaux.a.tmp
 	for c in $(MAUX_SDK_C); do \
-	  $(LLVM)/mos-common-clang $(MAUX_LLVM_CFLAGS) -ffunction-sections -fdata-sections -c -o $(MAUX_SDK)/llvm/$$c.o sdk/maux/common/$$c.c || exit 1; done
+	  opt=""; [ "$$c" = regex ] && opt="-Oz"; \
+	  $(LLVM)/mos-common-clang $(MAUX_LLVM_CFLAGS) $$opt -ffunction-sections -fdata-sections -c -o $(MAUX_SDK)/llvm/$$c.o sdk/maux/common/$$c.c || exit 1; done
 	$(LLVM)/mos-common-clang $(MAUX_LLVM_CFLAGS) -ffunction-sections -fdata-sections -c -o $(MAUX_SDK)/llvm/rw.o sdk/maux/llvm-mos/rw.c
 	$(LLVM)/llvm-ar rcs $(MAUX_SDK)/libmaux.a.tmp $(MAUX_SDK)/llvm/rw.o $(addprefix $(MAUX_SDK)/llvm/,$(addsuffix .o,$(MAUX_SDK_C)))
 	mv $(MAUX_SDK)/libmaux.a.tmp $(MAUX_SDK)/libmaux.a
 
-.PHONY: maux-sdk maux-apps shabench difftest compat packages
-maux-sdk: $(MAUX_SDK)/maux.lib $(MAUX_SDK)/libmaux.a ## maux SDK runtime libraries (cc65 + LLVM-MOS)
+.PHONY: maux-sdk maux-apps maux-unix shabench difftest compat packages
+maux-sdk: $(MAUX_SDK)/maux.lib $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0-lc.o ## maux SDK runtime libraries (cc65 + LLVM-MOS)
 MAUX_LLVM := sdk/maux/bin/mos-maux-clang
 MAUX_CL65 := sdk/maux/bin/maux-cl65
+$(BIN)/maux-llvm/msh.bin: apps/maux/msh.c $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0-lc.o sdk/maux/llvm-mos/link-lc.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	MAUX_NOSTDIO=1 MAUX_LC=1 $(MAUX_LLVM) -Oz -DMSH_USE_LC -Wl,-Map=$(@:.bin=.map) -o $@ $<
+$(BIN)/maux-llvm/awk.bin: apps/maux/awk.c $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0-lc.o sdk/maux/llvm-mos/link-lc.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	MAUX_NOSTDIO=1 MAUX_LC=1 $(MAUX_LLVM) -Oz -DAWK_USE_LC -Wl,-Map=$(@:.bin=.map) -o $@ $<
+$(BIN)/maux-llvm/rgrep.bin: apps/maux/rgrep.c $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Os -Wl,-Map=$(@:.bin=.map) -o $@ $<
 $(BIN)/maux-llvm/%.bin: apps/maux/%.c $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Os -Wl,-Map=$(@:.bin=.map) -o $@ $<
 
-MAUX_APPS := chello cfile cproc cposix
+MAUX_APPS := chello cfile cproc cposix cposix2
 # programs needing the locally patched kernel (SYS_POOL): maux-pool.po
 MAUX_POOL_APPS := cbank bsort nget rgrep anc ctcp ntperf
 maux-apps: $(foreach a,$(MAUX_APPS),$(BIN)/maux/$(a).bin $(BIN)/maux-llvm/$(a).bin) $(DISKS)/maux-sdk.po
@@ -202,8 +214,9 @@ $(BIN)/maux/%.bin: apps/maux/%.c $(MAUX_SDK)/maux.lib $(MAUX_CL65)
 # Ports: upstream C utilities built unmodified as native maux commands
 # (ports/*/README.md has provenance). Sources: scripts/fetch-ports.sh.
 SBASE := third_party/src/sbase
-PORTS_SBASE := sha256sum sha1sum md5sum
-SBASE_LIBUTIL := crypt eprintf fshut md5 sha1 sha256 ealloc strlcpy strlcat reallocarray
+PORTS_SBASE := sha256sum sha1sum md5sum sha512sum yes rev sponge printenv which mktemp cols test unlink
+SBASE_LIBUTIL := crypt eprintf fshut md5 sha1 sha256 sha512 ealloc strlcpy strlcat reallocarray concat getlines linecmp parseoffset strsep strtonum unescape writeall
+SBASE_LIBUTF := fgetrune fputrune rune utf utftorunestr runetype
 PORTS := $(BUILD)/ports
 SBASE_PATCHES := $(sort $(wildcard ports/sbase/patches/*.patch))
 SBASE_SRC := $(PORTS)/sbase/src
@@ -221,7 +234,9 @@ $(PORTS)/sbase/libutil.a: $(SBASE_SRC)/.patched $(MAUX_SDK)/libmaux.a
 	@mkdir -p $(@D)/obj
 	for f in $(SBASE_LIBUTIL); do \
 	  $(MAUX_LLVM) -Os -ffunction-sections -fdata-sections -c -o $(@D)/obj/$$f.o $(SBASE_SRC)/libutil/$$f.c || exit 1; done
-	rm -f $@ && $(LLVM)/llvm-ar rcs $@ $(addprefix $(@D)/obj/,$(addsuffix .o,$(SBASE_LIBUTIL)))
+	for f in $(SBASE_LIBUTF); do \
+	  $(MAUX_LLVM) -Os -ffunction-sections -fdata-sections -c -o $(@D)/obj/utf_$$f.o $(SBASE_SRC)/libutf/$$f.c || exit 1; done
+	rm -f $@ && $(LLVM)/llvm-ar rcs $@ $(addprefix $(@D)/obj/,$(addsuffix .o,$(SBASE_LIBUTIL))) $(addprefix $(@D)/obj/utf_,$(addsuffix .o,$(SBASE_LIBUTF)))
 $(BIN)/ports/%.bin: $(SBASE_SRC)/.patched $(PORTS)/sbase/libutil.a $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Os -ffunction-sections -fdata-sections -Wl,-Map=$(@:.bin=.map) -o $@ $(SBASE_SRC)/$*.c $(PORTS)/sbase/libutil.a
@@ -233,6 +248,19 @@ $(DISKS)/maux-ports.po: $(DISKS)/maux-sdk.po $(PORT_BINS) benchmarks/fixtures/ra
 	for a in $(PORTS_SBASE); do \
 	  $(TC)/bin/acx import -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n $$a $(BIN)/ports/$$a.bin >/dev/null || exit 1; done
 	$(TC)/bin/acx import -d $@.tmp --raw -t BIN --dir=TMP -n RAND4K benchmarks/fixtures/rand4k.bin >/dev/null
+	$(TOOLS)/a2disk normalize $@.tmp
+	mv $@.tmp $@
+
+# Unified Unix usability image: patched maux kernel + sbase ports + msh + native Unix utilities
+MAUX_UNIX_APPS := msh bsort rgrep awk tar seq hexdump base64 tac stat less uptime free ups top vmstat iostat netstat
+MAUX_UNIX_BINS := $(foreach a,$(MAUX_UNIX_APPS),$(BIN)/maux-llvm/$(a).bin)
+maux-unix: $(DISKS)/maux-unix.po ## Unified maux Unix image (patched kernel + msh + ports + native utilities)
+$(DISKS)/maux-unix.po: $(DISKS)/maux-patched.po $(PORT_BINS) $(MAUX_UNIX_BINS) $(TOOLS)/a2disk
+	cp $< $@.tmp
+	for a in $(PORTS_SBASE); do \
+	  $(TC)/bin/acx import -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n $$a $(BIN)/ports/$$a.bin >/dev/null || exit 1; done
+	for a in $(MAUX_UNIX_APPS); do \
+	  $(TC)/bin/acx import -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n $$a $(BIN)/maux-llvm/$$a.bin >/dev/null || exit 1; done
 	$(TOOLS)/a2disk normalize $@.tmp
 	mv $@.tmp $@
 
@@ -442,12 +470,15 @@ coverage: disks $(TOOLS)/a2test ## Code coverage of one program (PROG=name), fro
 benchmark: disks host $(TOOLS)/a2test ## asm vs cc65 vs LLVM-MOS: cycles/insns/stack/size/correctness -> build/reports/benchmark.{json,md}
 	$(TOOLS)/a2test benchmark
 
-packages: ports $(DISKS)/maux-pool.po $(TOOLS)/a2pkg ## Package manifests + index for native programs (packages.json -> build/pkg)
+packages: ports maux-unix $(DISKS)/maux-pool.po $(TOOLS)/a2pkg ## Package manifests + index for native programs (packages.json -> build/pkg)
 	$(TOOLS)/a2pkg build
-compat: ports $(TOOLS)/a2test ## Regenerate docs/compat-matrix.md from the maux image and the difftest reports
+compat: ports maux-unix $(TOOLS)/a2test ## Regenerate docs/compat-matrix.md from the maux image and the difftest reports
 	$(TOOLS)/a2test compat
-difftest: ports $(TOOLS)/a2test ## Native maux commands vs Linux, every tests/diff/*.json suite (docs/difftest.md)
+difftest: ports maux-unix $(TOOLS)/a2test ## Native maux commands vs Linux, every tests/diff/*.json suite (docs/difftest.md)
 	@rc=0; for s in tests/diff/*.json; do $(TOOLS)/a2test difftest -spec $$s || rc=1; done; exit $$rc
+.PHONY: unix-accept
+unix-accept: maux-unix $(TOOLS)/a2test ## End-to-end native Unix acceptance suite in MAME (tests/unix/acceptance.json)
+	$(TOOLS)/a2test unix-accept -spec tests/unix/acceptance.json -shell msh -image build/disks/maux-unix.po
 shabench: ## SHA-256 compression: cycles/block for each variant x compiler (apps/bench/sha)
 	scripts/shabench.sh
 benchmark-check: benchmark ## CI gate: compare with benchmarks/baseline.json under benchmarks/thresholds.json (+ shabench)
