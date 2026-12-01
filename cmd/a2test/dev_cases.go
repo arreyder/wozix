@@ -195,25 +195,25 @@ func checkDevE2E(r *emu.Result) []string {
 
 // profileLinkRecord associates a deterministic MAME profile with an a2cc BuildID.
 type profileLinkRecord struct {
-	BuildID         string            `json:"build_id"`
-	Compiler        string            `json:"compiler"`
-	CompilerVersion string            `json:"compiler_version"`
-	Opt             string            `json:"opt"`
-	SDKHash         string            `json:"sdk_hash"`
+	BuildID         string             `json:"build_id"`
+	Compiler        string             `json:"compiler"`
+	CompilerVersion string             `json:"compiler_version"`
+	Opt             string             `json:"opt"`
+	SDKHash         string             `json:"sdk_hash"`
 	Sources         []ccsvc.SourceFile `json:"sources"`
-	BinarySHA256    string            `json:"binary_sha256"`
-	RawSize         int               `json:"raw_size"`
-	ZX02Size        int               `json:"zx02_size"`
-	CompileMS       int64             `json:"compile_ms"`
-	SymbolFile      string            `json:"symbol_file"`
-	TotalCycles     uint64            `json:"total_cycles"`
-	ActiveCycles    uint64            `json:"active_cycles"`
-	ActiveSeconds   float64           `json:"active_seconds"`
-	TotalInsns      uint64            `json:"total_insns"`
-	CPI             float64           `json:"cpi"`
-	MaxStackBytes   int               `json:"max_stack_bytes"`
-	OutputLine      string            `json:"output_line"`
-	TopFunctions    []prof.FuncStat   `json:"top_functions"`
+	BinarySHA256    string             `json:"binary_sha256"`
+	RawSize         int                `json:"raw_size"`
+	ZX02Size        int                `json:"zx02_size"`
+	CompileMS       int64              `json:"compile_ms"`
+	SymbolFile      string             `json:"symbol_file"`
+	TotalCycles     uint64             `json:"total_cycles"`
+	ActiveCycles    uint64             `json:"active_cycles"`
+	ActiveSeconds   float64            `json:"active_seconds"`
+	TotalInsns      uint64             `json:"total_insns"`
+	CPI             float64            `json:"cpi"`
+	MaxStackBytes   int                `json:"max_stack_bytes"`
+	OutputLine      string             `json:"output_line"`
+	TopFunctions    []prof.FuncStat    `json:"top_functions"`
 }
 
 // runProfileBuild compiles srcPath with BOTH cc65 and llvm-mos via ccsvc,
@@ -408,4 +408,48 @@ func runProfileBuild(srcPath, opt string) int {
 		return 1
 	}
 	return 0
+}
+
+// maux-dev-e2e-files: the same ten-step workstation demo, with the script
+// shell holding three extra ProDOS files open (exec 5< 6< 7<) for its whole
+// run. Each cc/evi/make child inherits them, so five or more files are open
+// at once and patch 0009's four resident MLI I/O buffers must be lent
+// (docs/integration/kernel-memory.md). Same checks and frame budget.
+func init() {
+	for _, c := range emuCases {
+		if c.Name != "maux-dev-e2e" {
+			continue
+		}
+		const run = "msh /tmp/d.sh\r"
+		if !strings.Contains(c.Keys, run) {
+			panic("maux-dev-e2e-files: maux-dev-e2e keys changed")
+		}
+		v := c
+		v.Name = "maux-dev-e2e-files"
+		v.Keys = strings.Replace(c.Keys, run,
+			"printf x >/tmp/f5\r{w:30}printf x >/tmp/f6\r{w:30}printf x >/tmp/f7\r{w:30}"+
+				"printf 'exec 5</tmp/f5 6</tmp/f6 7</tmp/f7\\n' >/tmp/d2.sh\r{w:60}"+
+				"printf 'cat <&5 >/tmp/fdchk\\n' >>/tmp/d2.sh\r{w:60}"+
+				"cat /tmp/d.sh >>/tmp/d2.sh\r{w:60}msh /tmp/d2.sh\r", 1)
+		v.Post = func(r *emu.Result) []string {
+			bad := checkDevE2E(r)
+			// The held descriptors must really be open: fd 5 reads /tmp/f5.
+			data, err := os.ReadFile(filepath.Join(r.OutDir, "disk.hdv"))
+			if err != nil {
+				return append(bad, err.Error())
+			}
+			disk := &prodos.Image{Data: data}
+			files, err := disk.Walk()
+			if err != nil {
+				return append(bad, err.Error())
+			}
+			if got, ok := readDiskText(disk, files, "TMP/FDCHK"); !ok || !strings.HasPrefix(got, "x") {
+				bad = append(bad, fmt.Sprintf("held fd 5 not readable: /tmp/fdchk %q", got))
+			}
+			return bad
+		}
+		emuCases = append(emuCases, v)
+		return
+	}
+	panic("maux-dev-e2e-files: maux-dev-e2e missing")
 }
