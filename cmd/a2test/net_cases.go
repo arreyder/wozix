@@ -238,6 +238,7 @@ func checkTCPMessage(message string) func(*emu.Result) []string {
 // a peer that sends a binary prefix then resets, and a closed TCP port.
 func startTCPLifecycle(ctx context.Context, o *emu.Options) (*tcpFixture, error) {
 	var holdClosed atomic.Int32
+	var resetTrigger, resetSent atomic.Int32
 	hold, err := tcpListen(func(c *net.TCPConn) {
 		if _, err := io.Copy(io.Discard, c); err == nil {
 			holdClosed.Add(1)
@@ -249,7 +250,10 @@ func startTCPLifecycle(ctx context.Context, o *emu.Options) (*tcpFixture, error)
 	reset, err := tcpListen(func(c *net.TCPConn) {
 		var trigger [1]byte
 		if _, err := io.ReadFull(c, trigger[:]); err == nil {
-			c.Write([]byte{0, 0x7E, 0xFF, 0x16, 0x13})
+			resetTrigger.Store(int32(trigger[0]))
+			if n, err := c.Write([]byte{0, 0x7E, 0xFF, 0x16, 0x13}); err == nil {
+				resetSent.Store(int32(n))
+			}
 			time.Sleep(250 * time.Millisecond)
 			c.SetLinger(0)
 		}
@@ -290,10 +294,14 @@ func startTCPLifecycle(ctx context.Context, o *emu.Options) (*tcpFixture, error)
 	return &tcpFixture{
 		stats: g.Stats, stop: func() { l.Close(); g.Close(); reset.Close(); hold.Close() },
 		check: func(s netgw.Stats) []string {
+			var bad []string
 			if s.Active != 0 || s.IdleClosed != 1 || s.BytesToApple != 5 || s.BytesFromApple != 1 || holdClosed.Load() != 5 {
-				return []string{fmt.Sprintf("lifecycle counters differ (hold sockets closed %d): %+v", holdClosed.Load(), s)}
+				bad = append(bad, fmt.Sprintf("lifecycle counters differ (hold sockets closed %d): %+v", holdClosed.Load(), s))
 			}
-			return nil
+			if trigger, sent := resetTrigger.Load(), resetSent.Load(); trigger != '!' || sent != 5 {
+				bad = append(bad, fmt.Sprintf("reset peer saw trigger %#02x and sent %d bytes, want '!' and 5 bytes", trigger, sent))
+			}
+			return bad
 		},
 	}, nil
 }
@@ -304,18 +312,20 @@ func startTCPRestart(ctx context.Context, o *emu.Options) (*tcpFixture, error) {
 	if _, err := os.Stat(p("build", "tools", "a2netgw")); err != nil {
 		return nil, fmt.Errorf("build a2netgw before the restart test: %w", err)
 	}
-	var triggered atomic.Bool
+	var triggerByte atomic.Int32
 	crash, err := tcpListen(func(c *net.TCPConn) {
 		var trigger [1]byte
 		if _, err := io.ReadFull(c, trigger[:]); err == nil {
-			triggered.Store(true)
+			// Encode presence independently of the byte's value.
+			triggerByte.Store(int32(trigger[0]) + 1)
 			io.Copy(io.Discard, c)
 		}
 	})
 	if err != nil {
 		return nil, err
 	}
-	echo, err := tcpListen(func(c *net.TCPConn) { io.Copy(c, c) })
+	var replacementPeer scaleRecorder
+	echo, err := tcpListen(replacementPeer.echo)
 	if err != nil {
 		crash.Close()
 		return nil, err
@@ -383,7 +393,7 @@ func startTCPRestart(ctx context.Context, o *emu.Options) (*tcpFixture, error) {
 				// first read. Cut the worker before the credit-paced reply.
 				if worker == first {
 					for _, b := range buf[:n] {
-						if f, _ := decoder.Feed(b); f != nil && f.Cmd == netgw.CmdRead && triggered.Load() {
+						if f, _ := decoder.Feed(b); f != nil && f.Cmd == netgw.CmdRead && triggerByte.Load() != 0 {
 							killOnce.Do(func() { close(cut) })
 						}
 					}
@@ -400,10 +410,14 @@ func startTCPRestart(ctx context.Context, o *emu.Options) (*tcpFixture, error) {
 	return &tcpFixture{
 		stop: func() { cancel(); l.Close(); crash.Close(); echo.Close() },
 		check: func(netgw.Stats) []string {
+			var bad []string
 			if !killed.Load() || !restarted.Load() {
-				return []string{"the gateway worker was not killed and replaced"}
+				bad = append(bad, "the gateway worker was not killed and replaced")
 			}
-			return nil
+			if trigger := triggerByte.Load() - 1; trigger != '!' {
+				bad = append(bad, fmt.Sprintf("pre-restart peer saw trigger %d, want %d ('!')", trigger, '!'))
+			}
+			return append(bad, checkReplacementEcho(replacementPeer.snapshot().Peers)...)
 		},
 	}, nil
 }
@@ -516,4 +530,16 @@ func startTCPScale(ctx context.Context, o *emu.Options, record bool) (*tcpFixtur
 			return nil
 		},
 	}, nil
+}
+
+// An echo successfully written to the replacement peer socket establishes the
+// peer-side exchange and FIN. It cannot attest to the guest's final read.
+func checkReplacementEcho(peers []scalePeer) []string {
+	if len(peers) == 1 {
+		r := peers[0]
+		if r.Prefix == "52" && r.ReceivedBytes == 1 && r.EchoedBytes == 1 && r.EOF && r.Error == "" {
+			return nil
+		}
+	}
+	return []string{fmt.Sprintf("post-restart peer must receive and echo exactly 'R' and see EOF: %+v", peers)}
 }
