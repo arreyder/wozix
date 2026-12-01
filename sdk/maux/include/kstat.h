@@ -34,7 +34,7 @@ struct maux_ttygeo {
     unsigned char extra;
 };
 
-/* SYS_KSTAT op 0: measured system-wide kernel counters (48 bytes). */
+/* SYS_KSTAT op 0: measured system-wide kernel counters (50 bytes). */
 struct maux_kstat_sys {
     unsigned long ticks;        /* 60 Hz total serviced ticks */
     unsigned long idle_ticks;   /* ticks with K_CURPID == K_IDLE_PID */
