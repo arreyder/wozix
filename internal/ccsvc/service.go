@@ -12,7 +12,6 @@ import (
 	"io"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -20,7 +19,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"apple2-lab/internal/zx02"
@@ -31,8 +29,10 @@ type Config struct {
 	Root       string        // apple2-lab worktree root (contains sdk/maux, toolchains/.install, build/sdk/maux)
 	CacheDir   string        // persistent content-addressed build cache directory
 	SharedRoot string        // optional root directory for shared-filesystem direct publish
+	TempDir    string        // optional parent dir for ephemeral per-job workspaces (default os.TempDir)
 	Timeout    time.Duration // per-job compile timeout (default 30s)
 	MaxJobs    int           // max concurrent compilations (default 4)
+	Sandbox    SandboxLimits // Linux namespace + rlimit sandbox settings (fail-closed)
 }
 
 // BuildMeta is the persistent provenance record stored at <cache>/<build_id>/meta.json.
@@ -73,9 +73,11 @@ type Stats struct {
 }
 
 // Service executes validated cross-compilations using pinned cc65 and LLVM-MOS
-// toolchains and caches artifacts by content hash.
+// toolchains inside an OS sandbox (bubblewrap + prlimit) and caches artifacts
+// by content hash.
 type Service struct {
 	cfg      Config
+	sandbox  *sandboxRunner
 	sem      chan struct{}
 	sdkHash  string
 	verOnce  sync.Once
@@ -129,12 +131,28 @@ func New(cfg Config) (*Service, error) {
 	if cfg.MaxJobs <= 0 {
 		cfg.MaxJobs = 4
 	}
+	if cfg.TempDir != "" {
+		absTmp, err := filepath.Abs(cfg.TempDir)
+		if err != nil {
+			return nil, err
+		}
+		if err := os.MkdirAll(absTmp, 0o700); err != nil {
+			return nil, err
+		}
+		cfg.TempDir = absTmp
+	}
+	cfg.Sandbox = normalizeSandboxLimits(cfg.Sandbox, cfg.Timeout)
+	sandbox, err := newSandboxRunner(cfg.Sandbox)
+	if err != nil {
+		return nil, err
+	}
 	sdkHash, err := computeSDKHash(cfg.Root)
 	if err != nil {
 		return nil, err
 	}
 	return &Service{
 		cfg:     cfg,
+		sandbox: sandbox,
 		sem:     make(chan struct{}, cfg.MaxJobs),
 		sdkHash: sdkHash,
 	}, nil
@@ -194,13 +212,20 @@ func computeSDKHash(root string) (string, error) {
 
 func (s *Service) compilerVersion(compiler string) string {
 	s.verOnce.Do(func() {
-		llvmBin := filepath.Join(s.cfg.Root, "toolchains", ".install", "llvm-mos", "bin", "mos-common-clang")
-		if out, err := exec.Command(llvmBin, "--version").CombinedOutput(); err == nil {
-			s.llvmVer = strings.TrimSpace(strings.Split(string(out), "\n")[0])
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		llvmSpec := sandboxSpec{
+			ToolchainDir: filepath.Join(s.cfg.Root, "toolchains", ".install", "llvm-mos"),
 		}
-		cc65Bin := filepath.Join(s.cfg.Root, "toolchains", ".install", "cc65", "bin", "cl65")
-		if out, err := exec.Command(cc65Bin, "--version").CombinedOutput(); err == nil {
-			s.cc65Ver = strings.TrimSpace(strings.Split(string(out), "\n")[0])
+		if out, code := s.sandbox.Run(ctx, llvmSpec, "/toolchain/bin/mos-common-clang", []string{"--version"}); code == 0 {
+			s.llvmVer = strings.TrimSpace(strings.Split(out, "\n")[0])
+		}
+		cc65Spec := sandboxSpec{
+			ToolchainDir: filepath.Join(s.cfg.Root, "toolchains", ".install", "cc65"),
+			Env:          map[string]string{"CC65_HOME": "/toolchain/share/cc65"},
+		}
+		if out, code := s.sandbox.Run(ctx, cc65Spec, "/toolchain/bin/cl65", []string{"--version"}); code == 0 {
+			s.cc65Ver = strings.TrimSpace(strings.Split(out, "\n")[0])
 		}
 	})
 	if compiler == "cc65" {
@@ -490,16 +515,17 @@ func (s *Service) loadFromCache(entryDir string, req *Request) (*Response, bool)
 }
 
 func (s *Service) compile(ctx context.Context, req *Request, buildID string, srcSummary []SourceFile, cacheEntry string) *Response {
-	jobDir, err := os.MkdirTemp("", "a2cc-job-*")
+	jobDir, err := os.MkdirTemp(s.cfg.TempDir, "a2cc-job-*")
 	if err != nil {
 		return &Response{ExitCode: 1, BuildID: buildID, Diagnostics: "a2cc: mktemp failed\n", Meta: map[string]string{}}
 	}
 	defer os.RemoveAll(jobDir)
+	_ = os.Chmod(jobDir, 0o700)
 
 	var compileUnits []string
 	for _, f := range req.Files {
 		dst := filepath.Join(jobDir, filepath.FromSlash(f.Name))
-		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 			return &Response{ExitCode: 1, BuildID: buildID, Diagnostics: "a2cc: mkdir failed\n", Meta: map[string]string{}}
 		}
 		if err := os.WriteFile(dst, f.Content, 0o600); err != nil {
@@ -518,32 +544,37 @@ func (s *Service) compile(ctx context.Context, req *Request, buildID string, src
 
 	outBin := filepath.Join(jobDir, "output.bin")
 	outMap := filepath.Join(jobDir, "output.map")
-	outDbg := filepath.Join(jobDir, "output.dbg")
 	outAsm := filepath.Join(jobDir, "output.s")
 	sdkDir := filepath.Join(s.cfg.Root, "sdk", "maux")
 	libDir := filepath.Join(s.cfg.Root, "build", "sdk", "maux")
 
-	var cmdPath string
+	var spec sandboxSpec
+	var toolBin string
 	var args []string
-	var env []string
 
 	if req.Compiler == "llvm-mos" {
-		llvmBinDir := filepath.Join(s.cfg.Root, "toolchains", ".install", "llvm-mos", "bin")
-		cmdPath = filepath.Join(llvmBinDir, "mos-common-clang")
-		undef := "--undefined=__do_init_stack,--undefined=__do_zero_bss,--undefined=__do_copy_zp_data,--undefined=fopen"
+		spec = sandboxSpec{
+			ToolchainDir: filepath.Join(s.cfg.Root, "toolchains", ".install", "llvm-mos"),
+			SDKInclude:   filepath.Join(sdkDir, "include"),
+			SDKTarget:    filepath.Join(sdkDir, "llvm-mos"),
+			SDKLib:       libDir,
+			WorkDir:      jobDir,
+		}
+		toolBin = "/toolchain/bin/mos-common-clang"
+		undef := "--threads=1,--undefined=__do_init_stack,--undefined=__do_zero_bss,--undefined=__do_copy_zp_data,--undefined=fopen"
 		if req.NoStdio {
-			undef = "--undefined=__do_init_stack,--undefined=__do_zero_bss,--undefined=__do_copy_zp_data"
+			undef = "--threads=1,--undefined=__do_init_stack,--undefined=__do_zero_bss,--undefined=__do_copy_zp_data"
 		}
 		args = append(args,
-			"-T", filepath.Join(sdkDir, "llvm-mos", "link.ld"),
+			"-T", "/sdk/target/link.ld",
 			"-Wl,"+undef,
 			"-Wl,--gc-sections",
-			"-Wl,-Map="+outMap,
-			filepath.Join(libDir, "crt0.o"),
+			"-Wl,-Map=/work/output.map",
+			"/sdk/lib/crt0.o",
 			"-mcpu=mos65c02",
-			"-I", filepath.Join(sdkDir, "include", "llvm"),
-			"-I", filepath.Join(sdkDir, "include"),
-			"-I", jobDir,
+			"-I", "/sdk/include/llvm",
+			"-I", "/sdk/include",
+			"-I", "/work",
 			req.Opt,
 		)
 		if req.Std != "" {
@@ -555,21 +586,22 @@ func (s *Service) compile(ctx context.Context, req *Request, buildID string, src
 		for _, d := range req.Defines {
 			args = append(args, "-D"+d)
 		}
-		args = append(args, "-o", outBin)
+		args = append(args, "-o", "/work/output.bin")
 		args = append(args, compileUnits...)
 		args = append(args,
-			filepath.Join(libDir, "libmaux.a"),
+			"/sdk/lib/libmaux.a",
 			"-linit-stack", "-lzero-bss", "-lcopy-zp-data", "-lexit-custom",
 		)
-		env = []string{
-			"PATH=" + llvmBinDir + ":/usr/bin:/bin",
-			"HOME=" + jobDir,
-			"TMPDIR=" + jobDir,
-		}
 	} else {
-		cc65Root := filepath.Join(s.cfg.Root, "toolchains", ".install", "cc65")
-		cc65BinDir := filepath.Join(cc65Root, "bin")
-		cmdPath = filepath.Join(cc65BinDir, "cl65")
+		spec = sandboxSpec{
+			ToolchainDir: filepath.Join(s.cfg.Root, "toolchains", ".install", "cc65"),
+			SDKInclude:   filepath.Join(sdkDir, "include"),
+			SDKTarget:    filepath.Join(sdkDir, "cc65"),
+			SDKLib:       libDir,
+			WorkDir:      jobDir,
+			Env:          map[string]string{"CC65_HOME": "/toolchain/share/cc65"},
+		}
+		toolBin = "/toolchain/bin/cl65"
 		cc65Opt := "-Oirs"
 		switch req.Opt {
 		case "-O0":
@@ -580,12 +612,12 @@ func (s *Service) compile(ctx context.Context, req *Request, buildID string, src
 		args = append(args,
 			"-t", "none",
 			"--cpu", "65SC02",
-			"-C", filepath.Join(sdkDir, "cc65", "maux.cfg"),
-			"-I", filepath.Join(sdkDir, "include"),
-			"-I", jobDir,
+			"-C", "/sdk/target/maux.cfg",
+			"-I", "/sdk/include",
+			"-I", "/work",
 			"-g",
-			"-Wl", "--dbgfile,"+outDbg,
-			"-m", outMap,
+			"-Wl", "--dbgfile,/work/output.dbg",
+			"-m", "/work/output.map",
 		)
 		if cc65Opt != "" {
 			args = append(args, cc65Opt)
@@ -596,19 +628,14 @@ func (s *Service) compile(ctx context.Context, req *Request, buildID string, src
 		for _, d := range req.Defines {
 			args = append(args, "-D", d)
 		}
-		args = append(args, "-o", outBin)
+		args = append(args, "-o", "/work/output.bin")
 		args = append(args, compileUnits...)
-		args = append(args, filepath.Join(libDir, "maux.lib"))
-		env = []string{
-			"PATH=" + cc65BinDir + ":/usr/bin:/bin",
-			"CC65_HOME=" + cc65Root,
-			"HOME=" + jobDir,
-			"TMPDIR=" + jobDir,
-		}
+		args = append(args, "/sdk/lib/maux.lib")
 	}
 
-	diagOut, exitCode := runBounded(tctx, jobDir, env, cmdPath, args)
-	// Sanitize ephemeral jobDir paths from compiler diagnostics.
+	diagOut, exitCode := s.sandbox.Run(tctx, spec, toolBin, args)
+	// Sanitize sandbox and ephemeral paths from compiler diagnostics.
+	diagOut = strings.ReplaceAll(diagOut, "/work/", "")
 	diagOut = strings.ReplaceAll(diagOut, jobDir+"/", "")
 	diagOut = strings.ReplaceAll(diagOut, jobDir, ".")
 	compileMS := time.Since(t0).Milliseconds()
@@ -624,17 +651,19 @@ func (s *Service) compile(ctx context.Context, req *Request, buildID string, src
 			"sdk_hash":     s.sdkHash,
 			"compile_ms":   strconv.FormatInt(compileMS, 10),
 			"cache":        "miss",
+			"sandbox":      "bwrap+prlimit",
 		},
 	}
 
+	const maxAuxArtifact = 4 << 20
 	var binBytes []byte
 	var zxSize int
 	if exitCode == 0 {
 		var err error
-		binBytes, err = os.ReadFile(outBin)
+		binBytes, err = readRegularFile(outBin, MaxBinBytes)
 		if err != nil {
 			resp.ExitCode = 1
-			resp.Diagnostics += "a2cc: compiler exited 0 but output binary is missing\n"
+			resp.Diagnostics += fmt.Sprintf("a2cc: output binary unreadable: %v\n", err)
 			return resp
 		}
 		if len(binBytes) == 0 || len(binBytes) > MaxBinBytes {
@@ -655,75 +684,43 @@ func (s *Service) compile(ctx context.Context, req *Request, buildID string, src
 			zxSize += len(zx02.MarshalBlock(blk))
 		}
 		if req.WantAsm {
-			s.emitAsm(tctx, jobDir, env, req, compileUnits[0], outAsm)
-			if b, err := os.ReadFile(outAsm); err == nil {
+			s.emitAsm(tctx, spec, req, compileUnits[0])
+			if b, err := readRegularFile(outAsm, maxAuxArtifact); err == nil {
 				resp.AsmText = string(b)
 			}
 		}
 		if req.WantMap {
-			if b, err := os.ReadFile(outMap); err == nil {
+			if b, err := readRegularFile(outMap, maxAuxArtifact); err == nil {
 				resp.MapText = string(b)
 			}
 		}
 	}
 
-	// Persist build provenance & artifacts into content-addressed cache atomically.
-	s.storeCache(cacheEntry, jobDir, req, buildID, srcSummary, resp, zxSize, compileMS)
+	// Never cache timeouts (124) or sandbox infrastructure failures (125/127).
+	if exitCode != 124 && exitCode != 125 && exitCode != 127 {
+		s.storeCache(cacheEntry, jobDir, req, buildID, srcSummary, resp, zxSize, compileMS)
+	}
 	return resp
 }
 
-func (s *Service) emitAsm(ctx context.Context, jobDir string, env []string, req *Request, firstUnit, outAsm string) {
-	sdkDir := filepath.Join(s.cfg.Root, "sdk", "maux")
+func (s *Service) emitAsm(ctx context.Context, spec sandboxSpec, req *Request, firstUnit string) {
 	if req.Compiler == "llvm-mos" {
-		bin := filepath.Join(s.cfg.Root, "toolchains", ".install", "llvm-mos", "bin", "mos-common-clang")
-		args := []string{"-S", "-mcpu=mos65c02", "-I", filepath.Join(sdkDir, "include", "llvm"), "-I", filepath.Join(sdkDir, "include"), "-I", jobDir, req.Opt}
+		args := []string{"-S", "-mcpu=mos65c02", "-I", "/sdk/include/llvm", "-I", "/sdk/include", "-I", "/work", req.Opt}
 		for _, d := range req.Defines {
 			args = append(args, "-D"+d)
 		}
-		args = append(args, "-o", outAsm, firstUnit)
-		runBounded(ctx, jobDir, env, bin, args)
+		args = append(args, "-o", "/work/output.s", firstUnit)
+		s.sandbox.Run(ctx, spec, "/toolchain/bin/mos-common-clang", args)
 	} else {
-		bin := filepath.Join(s.cfg.Root, "toolchains", ".install", "cc65", "bin", "cc65")
-		args := []string{"-t", "none", "--cpu", "65SC02", "-I", filepath.Join(sdkDir, "include"), "-I", jobDir}
+		args := []string{"-t", "none", "--cpu", "65SC02", "-I", "/sdk/include", "-I", "/work"}
 		if req.Opt != "-O0" {
 			args = append(args, "-Oirs")
 		}
 		for _, d := range req.Defines {
 			args = append(args, "-D", d)
 		}
-		args = append(args, "-o", outAsm, firstUnit)
-		runBounded(ctx, jobDir, env, bin, args)
-	}
-}
-
-func runBounded(ctx context.Context, dir string, env []string, bin string, args []string) (string, int) {
-	cmd := exec.CommandContext(ctx, bin, args...)
-	cmd.Dir = dir
-	cmd.Env = env
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	var out limitedBuffer
-	out.max = MaxDiagBytes * 2
-	cmd.Stdout = &out
-	cmd.Stderr = &out
-	if err := cmd.Start(); err != nil {
-		return fmt.Sprintf("a2cc: exec %s: %v\n", filepath.Base(bin), err), 127
-	}
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	select {
-	case err := <-done:
-		if err == nil {
-			return out.String(), 0
-		}
-		var ee *exec.ExitError
-		if errors.As(err, &ee) {
-			return out.String(), ee.ExitCode()
-		}
-		return out.String() + "\n" + err.Error() + "\n", 1
-	case <-ctx.Done():
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		<-done
-		return out.String() + "\na2cc: compile timed out\n", 124
+		args = append(args, "-o", "/work/output.s", firstUnit)
+		s.sandbox.Run(ctx, spec, "/toolchain/bin/cc65", args)
 	}
 }
 
@@ -796,7 +793,7 @@ func (s *Service) storeCache(cacheEntry, jobDir string, req *Request, buildID st
 			{"output.s", "asm"},
 		} {
 			src := filepath.Join(jobDir, pair[0])
-			if b, err := os.ReadFile(src); err == nil {
+			if b, err := readRegularFile(src, 4<<20); err == nil {
 				_ = os.WriteFile(filepath.Join(tmpDir, pair[0]), b, 0o644)
 				switch pair[1] {
 				case "symbol":
