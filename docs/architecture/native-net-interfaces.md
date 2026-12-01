@@ -152,7 +152,7 @@ See [netd-evaluation.md](../integration/netd-evaluation.md):
   blocks in a pipe read.
 
 The process-service direction is confirmed. The resident kernel has
-**2 free bytes** after 0010 (scheduler.md §4), so the question is the
+**42 free bytes** on 0001–0008 (scheduler.md §4), so the question is the
 minimum kernel support and where its bytes come from.
 
 | Need | Exists today | Minimum addition | Resident size [E] |
