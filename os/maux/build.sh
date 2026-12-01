@@ -2,7 +2,8 @@
 # Reproduce the maux v1.0 release disk from public source (maux "build tier":
 # no ROMs, no emulator) and compare it byte-for-byte with the published image.
 #
-#   os/maux/build.sh [tools|clone|build|check|compare|all|patched]   (default: all)
+#   os/maux/build.sh [tools|clone|build|check|compare|all|patched|check-patched]   (default: all)
+#   check: upstream gates on the PRISTINE clone; check-patched: on the patched stack
 #   patched: apply third_party/patches/maux/*.patch in a worktree, build play.po
 #
 # Everything lands under toolchains/.install/maux-tools and third_party/src/maux
@@ -102,9 +103,31 @@ compare() {
   fi
 }
 
+# check-all-host on the PATCHED tree (the exact third_party/patches/maux
+# stack), not the pristine clone that `check` uses. Fails on any gate
+# outside the four documented stock failures. Report: build/reports/
+# maux-check-patched.txt (one "gate PASS|FAIL" line per gate).
+KNOWN_FAIL="check-host-sweep check-dialect check-stagebin check-e2e-host"
+check_patched() {
+  patched
+  local report="$ROOT/build/reports/maux-check-patched.txt" log="$ROOT/build/reports/maux-check-patched.log"
+  mkdir -p "$ROOT/build/reports"
+  PATH="$TOOLS/bin:$PATH" make -C "$PATCHED" -k check-all-host >"$log" 2>&1 || true
+  grep -E '^check-[^ ]+ +(PASS|FAIL|SKIP)' "$log" | sort -u | awk '{print $1, $2}' >"$report"
+  local unexpected
+  unexpected=$(awk '$2 == "FAIL" {print $1}' "$report" | while read -r g; do
+    [[ " $KNOWN_FAIL " == *" $g "* ]] || echo "$g"; done)
+  log "patched check-all-host: $(grep -c ' PASS' "$report") pass, $(grep -c ' FAIL' "$report") fail ($(echo $KNOWN_FAIL | wc -w) known)"
+  if [[ -n $unexpected ]]; then
+    log "UNEXPECTED failures on the patched stack: $(echo $unexpected)"
+    return 1
+  fi
+}
+
 case "${1:-all}" in
   tools) tools ;; clone) clone ;; build) build ;; check) check ;; compare) compare ;;
   patched) tools; patched ;;
+  check-patched) tools; check_patched ;;
   all) tools; clone; build; compare ;;
-  *) echo "usage: $0 [tools|clone|build|check|compare|all]" >&2; exit 2 ;;
+  *) echo "usage: $0 [tools|clone|build|check|compare|all|patched|check-patched]" >&2; exit 2 ;;
 esac

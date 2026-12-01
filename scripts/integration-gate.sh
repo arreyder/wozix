@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# Integration regression gate (docs/integration/gate.md). Runs every
+# repository-level and upstream-maux check that applies without hardware
+# and writes one verdict per stage to build/reports/integration-gate.tsv.
+# Exit status is nonzero if any required stage fails.
+#
+#   scripts/integration-gate.sh [quick|full]     (default full)
+#     quick: build, unit/simulator tests, guards, upstream maux checks,
+#            core emulator cases
+#     full:  quick + every emulator case, difftests, Unix acceptance,
+#            benchmark regression
+set -uo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+mode=${1:-full}
+out=build/reports/integration-gate
+mkdir -p "$out"
+tsv=build/reports/integration-gate.tsv
+printf 'stage\tresult\tseconds\tlog\n' >"$tsv"
+fails=0
+stage() { # name required(1|0) command...
+  local name=$1 req=$2; shift 2
+  local log="$out/$name.log" t0=$SECONDS rc
+  echo "== $name" >&2
+  "$@" >"$log" 2>&1; rc=$?
+  local res=PASS
+  if ((rc != 0)); then res=FAIL; ((req)) && fails=$((fails + 1)); ((req)) || res=WARN; fi
+  printf '%s\t%s\t%d\t%s\n' "$name" "$res" $((SECONDS - t0)) "$log" >>"$tsv"
+  echo "   $res ($((SECONDS - t0)) s)" >&2
+}
+# a2test exits 0 when a case is BLOCKED (missing image): treat BLOCKED,
+# FAIL and any requested case absent from the output as a failure.
+emu() { # comma-separated cases, or "all"
+  local out rc
+  if [[ $1 == all ]]; then out=$(build/tools/a2test emu -j 4 2>&1); rc=$?
+  else out=$(build/tools/a2test emu -j 4 -only "$1" 2>&1); rc=$?; fi
+  echo "$out"
+  ((rc == 0)) || return 1
+  if grep -qE '^(BLOCKED|FAIL)' <<<"$out"; then echo "gate: BLOCKED or FAIL cases above"; return 1; fi
+  if [[ $1 != all ]]; then
+    local c; for c in ${1//,/ }; do
+      grep -qE "^PASS +$c( |$)" <<<"$out" || { echo "gate: case $c did not pass"; return 1; }
+    done
+  fi
+}
+emu_core=maux,maux-procs-patched,maux-sdk,maux-sdk-proc,maux-sdk-posix,maux-sdk-posix2,maux-msh,maux-sysadmin,maux-ports,maux-bsort,maux-net,maux-tcp,a2mon,a2mon-nmos,a2mon-top,a2mon-hs-115200,a2mon-hs-19200-engine
+
+stage third-party    1 make third-party
+stage maux-image     1 os/maux/build.sh patched
+stage syscalls       1 python3 -I scripts/check-syscall-registry.py
+stage build          1 make tools host firmware maux-unix ports maux-system
+stage go-test        1 go test -count=1 ./...
+stage go-vet         1 go vet ./...
+stage sim-test       1 make test
+stage hs-guard       1 make hs-guard
+stage maux-upstream  1 os/maux/build.sh check-patched
+stage disks          1 make disks
+if [[ $mode == quick ]]; then
+  stage emu-core     1 emu "$emu_core"
+  stage emu-integ    1 emu integ-ipc,integ-demo
+else
+  stage net-layout   1 make ssc-net-layout
+  stage emu-all      1 emu all
+  stage difftest     1 make difftest
+  stage unix-accept  1 make unix-accept
+  stage benchmark    1 make benchmark-check
+  stage netbench     0 make netbench-check
+fi
+column -t -s $'\t' "$tsv" >&2
+echo "integration gate ($mode): $fails required stage(s) failed" >&2
+((fails == 0))
