@@ -328,24 +328,30 @@ static char *expand_nosplit(const char *w, u8 hd);
 
 #ifdef MSH_USE_LC
 extern char __maux_lc_lma[], __maux_lc_vma[], __maux_lc_size[];
+extern const u8 __maux_lc_sig_ref[8];
 static const char *self_path = "/bin/msh";
 static NOINLINE void maux_lc_reload(void)
 {
     int fd = open(self_path, O_RDONLY);
     u16 rem = (u16)__maux_lc_size, off = 0;
-    u8 *dst = (u8 *)__maux_lc_vma;
+    u8 *dst = (u8 *)__maux_lc_vma, i;
     volatile u8 *lc = (volatile u8 *)0xC08B;
-    if (fd < 0) _exit(126);
-    lseek(fd, (off_t)((u16)__maux_lc_lma - 0x0800), SEEK_SET);
+    if (fd < 0 || lseek(fd, (off_t)((u16)__maux_lc_lma - 0x0800), SEEK_SET) < 0)
+        _exit(126);
     while (rem) {
         int n = read(fd, fbuf, rem > 128 ? 128 : rem);
         if (n <= 0) break;
-        /* Re-latch LC bank 2 write-enable after read() syscall/ProDOS MLI */
+        /* Re-latch LC bank write-enable after read() syscall/ProDOS MLI */
         (void)*lc; (void)*lc;
         memcpy(dst + off, fbuf, (u16)n);
         off = (u16)(off + (u16)n); rem = (u16)(rem - (u16)n);
     }
     close(fd);
+    if (rem) _exit(126);
+    /* Verify the reloaded $D000 overlay matches this exact running build (L3). */
+    (void)*lc; (void)*lc;
+    for (i = 0; i < 8; ++i)
+        if (dst[i] != __maux_lc_sig_ref[i]) _exit(126);
 }
 static NOINLINE pid_t msh_fork(void)
 {

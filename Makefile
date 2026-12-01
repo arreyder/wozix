@@ -168,10 +168,12 @@ MAUX_LLVM := sdk/maux/bin/mos-maux-clang
 MAUX_CL65 := sdk/maux/bin/maux-cl65
 $(BIN)/maux-llvm/msh.bin: apps/maux/msh.c $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0-lc.o sdk/maux/llvm-mos/link-lc.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
-	MAUX_NOSTDIO=1 MAUX_LC=1 $(MAUX_LLVM) -Oz -DMSH_USE_LC -Wl,-Map=$(@:.bin=.map) -o $@ $<
+	bid=$$(sha256sum $< sdk/maux/llvm-mos/crt0-lc.S sdk/maux/llvm-mos/link-lc.ld | sha256sum | cut -c1-8); \
+	MAUX_NOSTDIO=1 MAUX_LC=1 $(MAUX_LLVM) -Oz -DMSH_USE_LC -Wl,--defsym=__maux_lc_build_id=0x$$bid -Wl,-Map=$(@:.bin=.map) -o $@ $<
 $(BIN)/maux-llvm/awk.bin: apps/maux/awk.c $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0-lc.o sdk/maux/llvm-mos/link-lc.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
-	MAUX_NOSTDIO=1 MAUX_LC=1 $(MAUX_LLVM) -Oz -DAWK_USE_LC -Wl,-Map=$(@:.bin=.map) -o $@ $<
+	bid=$$(sha256sum $< sdk/maux/llvm-mos/crt0-lc.S sdk/maux/llvm-mos/link-lc.ld | sha256sum | cut -c1-8); \
+	MAUX_NOSTDIO=1 MAUX_LC=1 $(MAUX_LLVM) -Oz -DAWK_USE_LC -Wl,--defsym=__maux_lc_build_id=0x$$bid -Wl,-Map=$(@:.bin=.map) -o $@ $<
 $(BIN)/maux-llvm/rgrep.bin: apps/maux/rgrep.c $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Os -Wl,-Map=$(@:.bin=.map) -o $@ $<

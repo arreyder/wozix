@@ -30,9 +30,11 @@ SECTIONS {
     /* Cold-load image of LC section is appended immediately after .data by
      * OUTPUT_FORMAT { TRIM(ram) TRIM(lc) }, so its ProDOS load address in
      * `ram` is __maux_lc_lma = ADDR(.data) + SIZEOF(.data). */
+    PROVIDE(__maux_lc_build_id = 0);
     __maux_lc_lma = ABSOLUTE(.);
     .lc 0xd000 : {
         __maux_lc_vma = ABSOLUTE(.);
+        KEEP(*(.lc.sig))
         *(.lc .lc.*)
         __maux_lc_vma_end = ABSOLUTE(.);
     } >lc

@@ -5,22 +5,45 @@
 .section .maux_entry,"ax",@progbits
         jmp     _start
 
-; Cold-load stamp in .rodata (NOT .data or .bss): ProDOS cold spawn reloads the
-; flat BIN file (so __maux_lc_done starts at 0); warm respawn skips reload (so
-; __maux_lc_done remains $5A and the process bank's LC RAM is already intact).
-.section .rodata.maux_lc_done,"a",@progbits
-__maux_lc_done:
-        .byte   0
+; 8-byte overlay build signature placed BOTH at $D000 (.lc.sig, start of .lc)
+; and in low .rodata (__maux_lc_sig_ref). Startup verifies LC contents directly
+; against __maux_lc_sig_ref instead of trusting a RAM flag (L5), and msh's
+; fork-time reload checks the same signature after reading from disk (L3).
+.section .lc.sig,"a",@progbits
+.global __maux_lc_sig_lc
+__maux_lc_sig_lc:
+        .byte   0x4d, 0x4c, 0x43, 0x31  ; "MLC1"
+        .long   __maux_lc_build_id
+
+.section .rodata.maux_lc_sig,"a",@progbits
+.global __maux_lc_sig_ref
+__maux_lc_sig_ref:
+        .byte   0x4d, 0x4c, 0x43, 0x31  ; "MLC1"
+        .long   __maux_lc_build_id
+__maux_lc_fail_st:
+        .byte   126
 
 ; Copy .lc from its cold-load LMA (__maux_lc_lma in $0800-$BDFF) into process
-; Language Card RAM ($D000-$FEFF, LCBANK2_RAM $C08B) BEFORE .data save (.init.050)
-; and BEFORE .bss zeroing (.init.200) overlay the low copy.
+; Language Card RAM ($D000-$FEFF, $C08B) whenever LC does not already carry
+; this binary's signature, BEFORE .data save (.init.050) and .bss zeroing
+; (.init.200) overlay the low copy. If LC lacks the signature AND the low
+; cold-load copy no longer holds the signature (corrupt warm respawn), exit 126.
 .section .init.020,"ax",@progbits
-        lda     __maux_lc_done
-        cmp     #$5a
-        beq     5f
-        lda     $c08b                   ; LCBANK2_RAM write-enable (double read)
+        lda     $c08b                   ; LC bank read+write enable (double read)
         lda     $c08b
+        ldy     #7
+1:      lda     __maux_lc_vma,y
+        cmp     __maux_lc_sig_ref,y
+        bne     6f
+        dey
+        bpl     1b
+        bmi     5f                      ; LC already holds this exact overlay
+6:      ldy     #7
+7:      lda     __maux_lc_lma,y
+        cmp     __maux_lc_sig_ref,y
+        bne     8f                      ; low copy overwritten -> refuse to jump
+        dey
+        bpl     7b
         lda     #<__maux_lc_lma
         sta     __rc2
         lda     #>__maux_lc_lma
@@ -42,13 +65,17 @@ __maux_lc_done:
         dex
         bne     2b
 3:      cpy     #<__maux_lc_size
-        beq     4f
+        beq     5f
         lda     (__rc2),y
         sta     (__rc4),y
         iny
         bne     3b
-4:      lda     #$5a
-        sta     __maux_lc_done
+        beq     5f
+8:      lda     #<__maux_lc_fail_st
+        ldx     #>__maux_lc_fail_st
+        ldy     #2                      ; SYS_EXIT(126)
+        jsr     $ff00
+9:      jmp     9b
 5:
 
 ; Warm respawn: save .data to .maux_datasave on cold start, restore on warm.
