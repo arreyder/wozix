@@ -39,7 +39,7 @@ func (r *ramBlock) Handle(d Descriptor, data []byte) (Completion, bool) {
 	}
 	return Completion{Status: StBadOp}, false
 }
-func (r *ramBlock) Poll() []Completion  { return nil }
+func (r *ramBlock) Poll() []Completion   { return nil }
 func (r *ramBlock) Cancel(tag byte) bool { return false }
 func (r *ramBlock) Reset()               {}
 
@@ -106,7 +106,7 @@ func (e *entropy) Handle(d Descriptor, _ []byte) (Completion, bool) {
 	e.r.Read(b)
 	return Completion{Status: StOK, Data: b}, false
 }
-func (e *entropy) Poll() []Completion  { return nil }
+func (e *entropy) Poll() []Completion   { return nil }
 func (e *entropy) Cancel(tag byte) bool { return false }
 func (e *entropy) Reset()               {}
 

@@ -11,15 +11,15 @@ import (
 //	measured  docs/research/ssc-115200.md (physical SY6551, polled engine)
 //	estimate  derived from a source count; labelled in the docs
 const (
-	cycSubmitFIFO   = 175  // measured: 8-byte descriptor to the SQ register
-	cycReapFIFO     = 121  // measured: 6-byte completion from the CQ register
-	cycPerDataByte  = 15   // measured: data port, 7,715 cycles / 512 bytes
-	cycPerWinByte   = 12   // measured: $C800 window, unrolled, 6,129 / 512
-	cycStatusPoll   = 12   // estimate: BIT $C080,X + branch + loop
-	cycIRQEntryExit = 482  // measured: maux timer IRQ median (benchmarks/arch/irq-trace.sh)
-	cycSerialPolled = 64   // measured: received byte, 115200 polled engine
-	cycSerialIRQ    = 200  // estimate: interrupt per received byte under maux (150-250)
-	cycFrameFixed   = 400  // estimate: frame start/end, CRC check, dispatch
+	cycSubmitFIFO   = 175 // measured: 8-byte descriptor to the SQ register
+	cycReapFIFO     = 121 // measured: 6-byte completion from the CQ register
+	cycPerDataByte  = 15  // measured: data port, 7,715 cycles / 512 bytes
+	cycPerWinByte   = 12  // measured: $C800 window, unrolled, 6,129 / 512
+	cycStatusPoll   = 12  // estimate: BIT $C080,X + branch + loop
+	cycIRQEntryExit = 482 // measured: maux timer IRQ median (benchmarks/arch/irq-trace.sh)
+	cycSerialPolled = 64  // measured: received byte, 115200 polled engine
+	cycSerialIRQ    = 200 // estimate: interrupt per received byte under maux (150-250)
+	cycFrameFixed   = 400 // estimate: frame start/end, CRC check, dispatch
 )
 
 // ---- V2: memory-mapped FIFO -------------------------------------------
