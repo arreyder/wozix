@@ -958,7 +958,11 @@ hs_read:
 ; read clears OVRN). With one guard, losing that flag is harmless.
 HS_GUARD = 1
 hs_wbegin:
-        lda rxbuf+2
+        lda hs_active           ; data frames need the byte-time engine
+        bne :+                  ; (physical lesson: a 19200 session on the
+        lda #ST_UNAVAIL         ; old engine turned every frame into a CRC
+        jmp reply               ; failure)
+:       lda rxbuf+2
         cmp #5
         bne @badlen
         lda rxbuf+4
@@ -1214,7 +1218,11 @@ zb_pntr  = endlo                ; endlo, endhi are adjacent
 
 HS_DECOMP = 7
 hs_decomp:
-        jsr hs_dvalid           ; C set: refused, A = status
+        lda hs_active           ; staged by streamed WRITE: same engine rule
+        bne :+
+        lda #ST_UNAVAIL
+        jmp reply
+:       jsr hs_dvalid           ; C set: refused, A = status
         bcc @go
         jmp reply
 @go:    lda hs_dargs

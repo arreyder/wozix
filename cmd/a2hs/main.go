@@ -498,6 +498,9 @@ func main() {
 		})
 		run("EXIT acknowledged at the fast rate", exit)
 	case "zbench":
+		if flags&a2mon.HSEngine == 0 {
+			fatal(errors.New("zbench needs the byte-time engine (-engine at 19200)"))
+		}
 		// Raw vs ZX02-compressed streamed writes of real artifacts into
 		// scratch, staging at $8100-$8FFF (both restored afterwards).
 		var rows []zrow
