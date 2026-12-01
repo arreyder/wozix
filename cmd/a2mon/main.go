@@ -9,7 +9,9 @@
 // Commands:
 //
 //	hello | status | peek ADDR LEN [-io] | poke ADDR HEX [-io] | call ADDR [-a N -x N -y N]
-//	echo HEX | exit | selftest [-o FILE]    binary echo, diskless return, or end-to-end test
+//	echo HEX | exit | selftest [-o FILE]   echo, diskless return and smoke test
+//	top on|off|stats|screen | bench ADDR | load ADDR FILE | soak [ADDR]
+//	vbl | faultcheck [timeout]          idle VBL sample and framing recovery
 package main
 
 import (
@@ -29,7 +31,11 @@ import (
 	"go.bug.st/serial"
 
 	"apple2-lab/internal/a2mon"
+	"apple2-lab/internal/applesoft"
+	"apple2-lab/internal/serialtrace"
 )
+
+var transcript *serialtrace.Trace
 
 func main() {
 	fs := flag.NewFlagSet("a2mon", flag.ExitOnError)
@@ -46,6 +52,12 @@ func main() {
 	pace := fs.Duration("pace", 0, "optional delay between raw request bytes")
 	count := fs.Int("count", 1, "echo repetitions")
 	retries := fs.Int("retries", 4, "retries per request after HELLO")
+	boot := fs.String("boot", "", "physical: verify and CALL an installed diskless image before using the binary protocol")
+	entry := fs.Uint("entry", 0x7000, "Applesoft address for -boot")
+	basicPace := fs.Duration("basic-pace", 2*time.Millisecond, "Applesoft pacing for -boot")
+	returnBasic := fs.Bool("return", false, "return to Applesoft after this command")
+	topEnabled := fs.Bool("top", false, "enable the dashboard during bench")
+	backup := fs.String("backup", "", "load: save original target RAM to a new file")
 	verbose := fs.Bool("v", false, "log retries")
 	resident := fs.Bool("resident", false, "selftest: also check live access while the BASIC demo (apps/a2mon/startup.bas) runs")
 	if len(os.Args) < 2 {
@@ -55,20 +67,39 @@ func main() {
 	fs.Parse(os.Args[1:])
 	args := fs.Args()
 	if len(args) == 0 {
-		fatal(errors.New("command required: hello|status|peek|poke|call|echo|exit|selftest"))
+		fatal(errors.New("command required: hello|status|peek|poke|call|echo|exit|selftest|top|bench|load|soak|vbl|faultcheck"))
 	}
 
-	if *pace < 0 || *count < 1 || *retries < 0 {
+	if *pace < 0 || *count < 1 || *retries < 0 || *basicPace < 0 || (*boot != "" && (*port == "" || *entry < 0x200 || *entry > 0xbfe0)) {
 		fatal(errors.New("invalid pacing, count or retry limit"))
+	}
+	var err error
+	if *port != "" {
+		transcript, err = serialtrace.OpenEnv()
+		check(err)
+		defer closeTrace()
 	}
 	rw, err := open(*port, *baud, *listen, *dial, *wait)
 	check(err)
 	defer rw.Close()
-	var wire io.ReadWriter = rw
-	if *pace > 0 {
-		wire = pacedLink{ReadWriter: rw, pace: *pace}
+	entryStart := time.Now()
+	if *boot != "" {
+		image, err := os.ReadFile(*boot)
+		check(err)
+		if len(image) < applesoft.EntryBytes {
+			fatal(errors.New("boot image is too short"))
+		}
+		basic := applesoft.New(transcript.Wrap(rw, "basic"), *basicPace)
+		basic.Trace = transcript
+		check(basic.Verify(uint16(*entry), image[:applesoft.EntryBytes]))
+		check(basic.Enter(uint16(*entry)))
+		time.Sleep(50 * time.Millisecond)
 	}
-	c := a2mon.NewClient(wire)
+	wire := transcript.Wrap(rw, "a2mon")
+	if *pace > 0 {
+		wire = pacedLink{ReadWriter: wire, pace: *pace}
+	}
+	c := a2mon.NewObservedClient(wire, transcript)
 	if *verbose {
 		c.Log = func(f string, a ...any) { fmt.Fprintf(os.Stderr, f+"\n", a...) }
 	}
@@ -83,35 +114,103 @@ func main() {
 		}
 	}
 	check(err)
+	if *boot != "" {
+		transcript.Emit(serialtrace.Event{Kind: "session", Mode: "basic", Operation: "Monitor entry", Result: "ok", Duration: time.Since(entryStart)})
+	}
 	c.Retries = *retries
 	exit := c.Exit
 	if *port != "" {
 		exit = c.ExitToApplesoft
 	}
 
+	completed := func(err error) {
+		if *returnBasic && h.Diskless {
+			err = errors.Join(err, exit())
+		}
+		check(err)
+	}
 	switch args[0] {
+	case "top":
+		need(args, 2)
+		if !h.Dashboard {
+			fatal(errors.New("TOP requires the A2TOP image"))
+		}
+		var command byte
+		switch args[1] {
+		case "on":
+			command = a2mon.TopOn
+		case "off":
+			command = a2mon.TopOff
+		case "stats":
+			command = a2mon.TopSnapshot
+		case "screen":
+			screen, err := readTextPage(c)
+			if err == nil {
+				fmt.Print(screen)
+			}
+			completed(err)
+			return
+		default:
+			fatal(errors.New("top expects on|off|stats|screen"))
+		}
+		result, err := c.Dashboard(command)
+		if err == nil {
+			printJSON(result)
+		}
+		completed(err)
+	case "bench":
+		need(args, 2)
+		report, err := characterize(c, h, addr(args[1]), *count, *topEnabled)
+		if err == nil {
+			err = writeResult(*out, map[string]any{"hello": h, "dashboard": *topEnabled, "measurements": report})
+		}
+		completed(err)
+	case "load":
+		need(args, 3)
+		completed(nativeLoad(c, h, addr(args[1]), args[2], *backup))
+	case "soak":
+		var scratch uint16
+		if len(args) > 1 {
+			scratch = addr(args[1])
+		}
+		completed(echoSoak(c, h, *count, scratch))
+	case "vbl":
+		completed(inspectVBL(c, *topEnabled))
+	case "faultcheck":
+		leavePartial := len(args) > 1 && args[1] == "timeout"
+		if leavePartial && *returnBasic {
+			fatal(errors.New("faultcheck timeout leaves the monitor to expire"))
+		}
+		completed(faultCheck(c, wire, leavePartial))
 	case "hello":
 		printJSON(map[string]any{"hello": h, "machine": h.Machine()})
+		completed(nil)
 	case "status":
 		s, err := c.Status()
-		check(err)
-		printJSON(s)
+		if err == nil {
+			printJSON(s)
+		}
+		completed(err)
 	case "peek":
 		need(args, 3)
 		n, _ := strconv.Atoi(args[2])
 		b, err := c.Peek(addr(args[1]), n, *allowIO)
-		check(err)
-		fmt.Println(hex.Dump(b))
+		if err == nil {
+			fmt.Print(hex.Dump(b))
+		}
+		completed(err)
 	case "poke":
 		need(args, 3)
 		b, err := hex.DecodeString(args[2])
 		check(err)
-		check(c.Poke(addr(args[1]), b, *allowIO))
+		completed(c.Poke(addr(args[1]), b, *allowIO))
 	case "call":
 		need(args, 2)
 		r, err := c.Call(addr(args[1]), a2mon.Regs{A: byte(*a), X: byte(*x), Y: byte(*y)})
-		check(err)
-		printJSON(r)
+		if err == nil {
+			printJSON(r)
+		}
+		completed(err)
 	case "exit":
 		if !h.Diskless {
 			fatal(errors.New("EXIT requires the diskless monitor"))
@@ -127,18 +226,21 @@ func main() {
 		start := time.Now()
 		for i := 0; i < *count; i++ {
 			reply, err := c.Do(a2mon.CmdEcho, data)
-			check(err)
+			if err != nil {
+				completed(err)
+			}
 			if !bytes.Equal(reply, data) {
-				fatal(fmt.Errorf("echo %d: mismatched payload", i+1))
+				completed(fmt.Errorf("echo %d: mismatched payload", i+1))
 			}
 		}
 		elapsed := time.Since(start)
 		fmt.Printf("%d byte-exact echoes, %d bytes per direction in %s (%.1f B/s/direction)\n",
 			*count, len(data)*(*count), elapsed.Round(time.Millisecond), float64(len(data)*(*count))/elapsed.Seconds())
+		completed(nil)
 	case "selftest":
 		var rep report
 		if h.Diskless {
-			rep = disklessSelftest(c, h, exit)
+			rep = disklessSelftest(c, h, exit, wire)
 		} else {
 			rep = selftest(c, h, *resident)
 		}
@@ -154,6 +256,7 @@ func main() {
 			fmt.Printf("%s %-28s %s\n", st, s.Name, s.Detail)
 		}
 		if !rep.Pass {
+			closeTrace()
 			os.Exit(1)
 		}
 	default:
@@ -565,4 +668,15 @@ func check(err error) {
 	}
 }
 
-func fatal(err error) { fmt.Fprintln(os.Stderr, "a2mon:", err); os.Exit(1) }
+func closeTrace() {
+	if err := transcript.Close(); err != nil {
+		fmt.Fprintln(os.Stderr, "a2mon: recording:", err)
+	}
+}
+
+func fatal(err error) {
+	transcript.Emit(serialtrace.Event{Kind: "failure", Operation: "Monitor", Result: "error", Text: err.Error()})
+	closeTrace()
+	fmt.Fprintln(os.Stderr, "a2mon:", err)
+	os.Exit(1)
+}

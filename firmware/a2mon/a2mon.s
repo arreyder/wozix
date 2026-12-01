@@ -69,6 +69,30 @@ ACIA_STAT = $C089 + SLOT * 16
 ACIA_CMD  = $C08A + SLOT * 16
 ACIA_CTRL = $C08B + SLOT * 16
 
+.ifdef DASHBOARD
+        .export ready, crcinit, crcbyte, crcbuf_rx, frame, feed, txframe, putraw
+        .export top_init, top_tick, top_hex, top_nybble, top_on, top_off, top_command
+.macro topinc counter, bytes
+        .repeat bytes, i
+        inc counter+i
+        .if i < bytes-1
+        bne :+
+        .endif
+        .endrepeat
+:
+.endmacro
+
+.macro topadd counter
+        lda cnt
+        clc
+        adc counter
+        sta counter
+        bcc :+
+        topinc counter+1, 3
+.endmacro
+
+.endif
+
 MAXLEN  = 250                   ; max payload either direction
 PROTO   = 1
 .ifdef RESIDENT
@@ -115,6 +139,10 @@ waitmid: .res 1
 waithi: .res 1
 waitmask: .res 1
 waitstat: .res 1
+.ifdef DASHBOARD
+top_ptr: .res 2
+top_backup: .res 2
+.endif
 .endif
 
 .ifdef RESIDENT
@@ -372,9 +400,19 @@ zpswap: ldx #ZPLEN-1
 ; a stalled receive or transmit can return even from inside a frame reply.
 ; BASIC's I/O vectors and slot-selection switches are never changed here.
 .ifndef IDLE_BLOCKS
-IDLE_BLOCKS = 22                ; 22 * 65536 * ~20 cycles at 1.02 MHz
+.ifdef DASHBOARD
+IDLE_BLOCKS = 44                ; 44 * 256 * 128 * ~20 cycles at 1.02 MHz
+.else
+IDLE_BLOCKS = 22                ; 22 * 256 * 256 * ~20 cycles at 1.02 MHz
 .endif
+.endif
+.ifdef DASHBOARD
+WAIT_INNER = 128                ; sample a short VBL pulse at ~2.5 ms
+TX_BLOCKS = 4
+.else
+WAIT_INNER = 0
 TX_BLOCKS = 2                   ; bounded wait if the peer holds CTS
+.endif
 
 start:  php
         sei
@@ -402,16 +440,29 @@ start:  php
         clear nbad
         clear nbad+1
         clear exiting
+.ifdef DASHBOARD
+        jsr top_init
+.endif
 serve:  lda #$08
         sta waitmask
         lda #IDLE_BLOCKS
         jsr ready
+.ifdef DASHBOARD
+        topinc top_rx, 4
+.endif
         lda ACIA_DATA
         ldx waitstat
         pha
         txa
         and #$07                ; overrun, framing or parity error
         beq @good
+.ifdef DASHBOARD
+        topinc top_uart, 2
+        txa
+        and #$04
+        beq :+
+        topinc top_overrun, 2
+.endif
         pla
         clear rstate
         inc nbad
@@ -435,7 +486,11 @@ serve:  lda #$08
 @drain: dex
         nop
         bne @drain
-leave:  lda oldctrl
+leave:
+.ifdef DASHBOARD
+        jsr top_off
+.endif
+        lda oldctrl
         sta ACIA_CTRL
         lda oldcmd
         sta ACIA_CMD
@@ -452,7 +507,12 @@ leave:  lda oldctrl
 ; Return with the requested 6551 status bit set. Preserves X/Y. A local
 ; Escape or a finite UART stall unwinds to Applesoft via leave.
 ready:  sta waithi
+.ifdef DASHBOARD
+        lda #WAIT_INNER
+        sta waitlo
+.else
         clear waitlo
+.endif
         clear waitmid
 @poll:  lda ACIA_STAT
         sta waitstat
@@ -460,12 +520,34 @@ ready:  sta waithi
         bne @ready
         dec waitlo
         bne @poll
+.ifdef DASHBOARD
+        lda #WAIT_INNER
+        sta waitlo
+.endif
         lda $C000
         cmp #$9B
         bne @tick
         bit $C010
         jmp leave
-@tick:  dec waitmid
+@tick:
+.ifdef DASHBOARD
+        lda waitmask
+        cmp #$08
+        bne :+
+        lda rstate
+        bne :+
+        txa
+        pha
+        tya
+        pha
+        jsr top_tick
+        pla
+        tay
+        pla
+        tax
+:
+.endif
+        dec waitmid
         bne @poll
         dec waithi
         bne @poll
@@ -623,8 +705,25 @@ handle: inc nrx
         cmp reqcrc+1
         bne @new
 .endif
+.ifdef DASHBOARD
+        topinc top_retry, 2
+.endif
         jmp txframe             ; duplicate: replay cached reply
-@new:   lda rxbuf
+@new:
+.ifdef DASHBOARD
+        lda rxbuf+1
+        cmp #2
+        beq :+
+        cmp #3
+        beq :+
+        cmp #4
+        beq :+
+        cmp #6
+        bne :++
+:       sta top_cmd
+:
+.endif
+        lda rxbuf
         sta lastseq
 .ifdef DISKLESS
         lda crc
@@ -644,6 +743,10 @@ handle: inc nrx
 @r:     rts
 .else
         jsr dispatch
+.ifdef DASHBOARD
+        lda top_cmd
+        sta top_last
+.endif
         jmp txframe
 .endif
 
@@ -712,7 +815,11 @@ frame:  lda rlen
         cmp rxbuf-1,x
         bne @bad
         jmp handle
-@bad:   inc nbad
+@bad:
+.ifdef DASHBOARD
+        topinc top_crc, 2
+.endif
+        inc nbad
         bne :+
         inc nbad+1
 :       rts
@@ -799,6 +906,9 @@ putraw: pha
 .endif
         pla
         sta ACIA_DATA
+.ifdef DASHBOARD
+        topinc top_tx, 4
+.endif
         rts
 
 ; ---------------------------------------------------------------- dispatch
@@ -837,6 +947,10 @@ dispatch:
 .ifdef DISKLESS
         cmp #12
         beq cmd_exit_j
+.ifdef DASHBOARD
+        cmp #13
+        beq cmd_top_j
+.endif
 .endif
         lda #ST_BADCMD
 reply:  sta txbuf+3
@@ -850,6 +964,9 @@ cmd_status_j: jmp cmd_status
 cmd_echo_j:   jmp cmd_echo
 .ifdef DISKLESS
 cmd_exit_j:   jmp cmd_exit
+.ifdef DASHBOARD
+cmd_top_j:    jmp top_command
+.endif
 cmd_mli_j:
 cmd_boot_j:
 cmd_aux_j:
@@ -906,7 +1023,11 @@ cmd_hello:
 .ifdef RESIDENT
         lda #1                  ; flags bit 0: resident (IRQ context; under
 .elseif .defined(DISKLESS)
+.ifdef DASHBOARD
+        lda #6
+.else
         lda #2
+.endif
 .else                           ; ProDOS $D000-$FFFF reads see LC RAM, not ROM)
         lda #0
 .endif
@@ -977,6 +1098,9 @@ cmd_peek:
         iny
         cpy cnt
         bne @c
+.ifdef DASHBOARD
+        topadd top_reads
+.endif
         lda cnt
         addone
         sta tlen
@@ -1041,6 +1165,9 @@ cmd_poke:
         iny
         cpy cnt
         bne @c
+.ifdef DASHBOARD
+        topadd top_writes
+.endif
         lda #ST_OK
 @rep:   jmp reply
 @self:  lda #ST_SELF
@@ -1057,6 +1184,12 @@ cmd_call:
         sta jmpvec
         lda rxbuf+4
         sta jmpvec+1
+.ifdef DASHBOARD
+        sta top_call+1
+        lda jmpvec
+        sta top_call
+        jsr top_calling
+.endif
         lda rxbuf+8
         and #$F7                ; never enter with decimal mode set by mistake?
         ora #$04                ; keep I set (polled monitor)
@@ -1088,6 +1221,9 @@ cmd_call:
         stx txbuf+8
         cld
         sei
+.ifdef DASHBOARD
+        jsr top_polling
+.endif
         lda #6
         sta tlen
         lda #ST_OK
@@ -1389,5 +1525,9 @@ nrx:    .res 2
 nbad:   .res 2
 rxbuf:  .res MAXLEN + 6
 txbuf:  .res MAXLEN + 6
+.ifdef DASHBOARD
+        .include "a2top.inc"
+        .segment "SCREEN"
+.endif
 mon_end:
 .endif

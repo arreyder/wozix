@@ -11,6 +11,8 @@ import (
 	"io"
 	"sync"
 	"time"
+
+	"apple2-lab/internal/serialtrace"
 )
 
 // Commands.
@@ -118,6 +120,7 @@ type Decoder struct {
 	inFrame bool
 	esc     bool
 	Bad     int
+	BadCRC  int
 }
 
 // Feed consumes one byte and returns a frame when one completes.
@@ -149,6 +152,7 @@ func (d *Decoder) Feed(b byte) *Frame {
 			body := d.buf[:n+3]
 			if CRC16(body) != uint16(d.buf[n+3])|uint16(d.buf[n+4])<<8 {
 				d.Bad++
+				d.BadCRC++
 				return nil
 			}
 			return &Frame{Seq: body[0], Cmd: body[1], Payload: append([]byte(nil), body[3:]...)}
@@ -168,11 +172,16 @@ type Client struct {
 	Timeout     time.Duration
 	Retries     int
 	Log         func(format string, a ...any)
+	trace       *serialtrace.Trace
 }
 
 // NewClient starts a reader goroutine on rw.
-func NewClient(rw io.ReadWriter) *Client {
-	c := &Client{w: rw, frames: make(chan *Frame, 16), basicPrompt: make(chan struct{}),
+func NewClient(rw io.ReadWriter) *Client { return NewObservedClient(rw, nil) }
+
+// NewObservedClient records protocol operations. The owner may wrap rw
+// to record raw bytes at the physical read/write boundary.
+func NewObservedClient(rw io.ReadWriter, trace *serialtrace.Trace) *Client {
+	c := &Client{trace: trace, w: rw, frames: make(chan *Frame, 16), basicPrompt: make(chan struct{}),
 		Timeout: 2 * time.Second, Retries: 4, Log: func(string, ...any) {}}
 	go func() {
 		defer close(c.frames)
@@ -186,15 +195,25 @@ func NewClient(rw io.ReadWriter) *Client {
 				if afterExit {
 					promptTail = (promptTail<<8 | uint32(b&0x7f)) & 0xffffff
 					if promptTail == 0x0d0a5d { // CR LF ] through the SSC firmware
+						trace.Emit(serialtrace.Event{Kind: "apple", Mode: "basic", Text: "]"})
 						close(c.basicPrompt)
 						c.readErr = io.EOF
 						return
 					}
 					continue
 				}
+				bad, badCRC := d.Bad, d.BadCRC
 				if f := d.Feed(b); f != nil {
+					trace.Emit(serialtrace.Event{Kind: "frame", Mode: "a2mon", Direction: "rx"})
 					afterExit = f.Cmd == CmdExit|0x80 && len(f.Payload) == 1 && f.Payload[0] == StOK
 					c.frames <- f
+				}
+				if bad != d.Bad {
+					reason := "length"
+					if d.BadCRC != badCRC {
+						reason = "crc"
+					}
+					trace.Emit(serialtrace.Event{Kind: "failure", Mode: "a2mon", Operation: "Invalid reply frame", Result: reason})
 				}
 			}
 			if err != nil && !isTimeout(err) {
@@ -226,7 +245,17 @@ func (c *Client) Exit() error {
 
 // ExitToApplesoft waits for the firmware console prompt before the host
 // closes the UART. The CALL must have come from a serial Applesoft console.
-func (c *Client) ExitToApplesoft() error {
+func (c *Client) ExitToApplesoft() (failure error) {
+	if c.trace != nil {
+		start := time.Now()
+		defer func() {
+			result := "ok"
+			if failure != nil {
+				result = "error"
+			}
+			c.trace.Emit(serialtrace.Event{Kind: "session", Mode: "basic", Operation: "Monitor exit", Result: result, Duration: time.Since(start)})
+		}()
+	}
 	if err := c.Exit(); err != nil {
 		return err
 	}
@@ -238,7 +267,7 @@ func (c *Client) ExitToApplesoft() error {
 	}
 }
 
-func (c *Client) do(cmd byte, payload []byte, retries int) ([]byte, error) {
+func (c *Client) do(cmd byte, payload []byte, retries int) (response []byte, failure error) {
 	if len(payload) > MaxPayload {
 		return nil, fmt.Errorf("payload %d > %d", len(payload), MaxPayload)
 	}
@@ -249,8 +278,23 @@ func (c *Client) do(cmd byte, payload []byte, retries int) ([]byte, error) {
 		c.seq = 1
 	}
 	pkt := Encode(c.seq, cmd, payload)
+	var event serialtrace.Event
+	if c.trace != nil {
+		event = describeRequest(cmd, payload)
+		c.trace.Emit(event)
+		start := time.Now()
+		defer func() {
+			event.Kind, event.Duration, event.Result = "reply", time.Since(start), "ok"
+			if failure != nil {
+				event.Result, event.Text = "error", failure.Error()
+			}
+			c.trace.Emit(event)
+		}()
+	}
 	for attempt := 0; attempt <= retries; attempt++ {
 		if attempt > 0 {
+			event.Kind, event.Result = "retry", "retry"
+			c.trace.Emit(event)
 			c.Log("a2mon: retry %d seq %d cmd %#02x", attempt, c.seq, cmd)
 		}
 		if n, err := c.w.Write(pkt); err != nil {
@@ -258,6 +302,7 @@ func (c *Client) do(cmd byte, payload []byte, retries int) ([]byte, error) {
 		} else if n != len(pkt) {
 			return nil, io.ErrShortWrite
 		}
+		c.trace.Emit(serialtrace.Event{Kind: "frame", Mode: "a2mon", Direction: "tx"})
 		deadline := time.After(c.Timeout)
 	wait:
 		for {
@@ -284,6 +329,37 @@ func (c *Client) do(cmd byte, payload []byte, retries int) ([]byte, error) {
 	return nil, fmt.Errorf("a2mon: no reply to cmd %#02x after %d attempts", cmd, retries+1)
 }
 
+var operationNames = map[byte]string{
+	CmdHello: "Enter monitor", CmdPeek: "Read memory", CmdPoke: "Write memory",
+	CmdCall: "Execute native code", CmdStatus: "Read monitor counters", CmdEcho: "Binary echo",
+	CmdAux: "Access auxiliary memory", CmdMLI: "ProDOS call", CmdBoot: "Boot slot",
+	CmdFault: "Read fault", CmdResume: "Resume", CmdExit: "Return to Applesoft", CmdTop: "Dashboard",
+}
+
+func describeRequest(cmd byte, p []byte) serialtrace.Event {
+	e := serialtrace.Event{Kind: "request", Mode: "a2mon", Operation: operationNames[cmd]}
+	if e.Operation == "" {
+		e.Operation = fmt.Sprintf("Command $%02X", cmd)
+	}
+	switch cmd {
+	case CmdPeek, CmdPoke, CmdCall:
+		if len(p) >= 2 {
+			e.Address = fmt.Sprintf("$%04X", uint16(p[0])|uint16(p[1])<<8)
+		}
+		if len(p) >= 3 {
+			if cmd == CmdPeek {
+				e.N = int(p[2])
+			}
+			if cmd == CmdPoke {
+				e.N = len(p) - 3
+			}
+		}
+	case CmdEcho:
+		e.N = len(p)
+	}
+	return e
+}
+
 // Hello describes the monitor.
 type Hello struct {
 	Proto     int    `json:"proto"`
@@ -292,6 +368,7 @@ type Hello struct {
 	Load      uint16 `json:"load"`
 	End       uint16 `json:"end"`
 	MaxLen    int    `json:"max_payload"`
+	Dashboard bool   `json:"dashboard,omitempty"`
 	Diskless  bool   `json:"diskless,omitempty"`
 	Resident  bool   `json:"resident"` // IRQ-context monitor: $D000-$FFFF reads see ProDOS LC RAM
 }
@@ -319,7 +396,7 @@ func (c *Client) Hello() (*Hello, error) {
 	}
 	return &Hello{Proto: int(p[0]), MachineID: [2]int{int(p[1]), int(p[2])}, Slot: int(p[3]),
 		Load: uint16(p[4]) | uint16(p[5])<<8, End: uint16(p[6]) | uint16(p[7])<<8, MaxLen: int(p[8]),
-		Resident: len(p) > 9 && p[9]&1 != 0, Diskless: len(p) > 9 && p[9]&2 != 0}, nil
+		Resident: len(p) > 9 && p[9]&1 != 0, Diskless: len(p) > 9 && p[9]&2 != 0, Dashboard: len(p) > 9 && p[9]&4 != 0}, nil
 }
 
 // Peek reads n bytes (chunked).

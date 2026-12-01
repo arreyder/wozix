@@ -212,3 +212,15 @@ entry overhead and leaves the console immediately available between
 operations. Use a single native session for bulk traffic. The
 [stock IIe runbook](../hardware/stock-iie-serial.md) records the physical
 measurements and recovery procedure.
+
+
+## ADR-0022 Keep physical observers outside the SSC owner (2026-11-30)
+
+The uploader, monitor client and physical MCP backend copy bytes and
+events to a bounded asynchronous recorder. Live spectators, playback
+and the loopback metrics exporter follow the file independently.
+Use the optional `$7000` NMOS image for A2TOP and retain the verified
+`$6000` recovery monitor. Borrow and restore the visible main text
+page while the dashboard is enabled. Advance rendering by one field
+while the UART waits for input. The host supplies measured throughput.
+[Runbook and measurements](../hardware/physical-observability.md)

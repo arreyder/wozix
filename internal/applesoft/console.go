@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"apple2-lab/internal/serialtrace"
 )
 
 const (
@@ -22,9 +24,10 @@ const (
 )
 
 type Console struct {
-	port io.Writer
-	r    *bufio.Reader
-	Pace time.Duration
+	port  io.Writer
+	r     *bufio.Reader
+	Pace  time.Duration
+	Trace *serialtrace.Trace
 }
 
 func New(rw io.ReadWriter, pace time.Duration) *Console {
@@ -57,7 +60,17 @@ func (c *Console) send(line string) error {
 
 // exchange bounds each response. The underlying serial reader must have
 // a finite read timeout, including when no bytes arrive.
-func (c *Console) exchange(line, terminator string) (string, error) {
+func (c *Console) exchange(line, terminator string) (out string, failure error) {
+	if c.Trace != nil {
+		c.Trace.Emit(serialtrace.Event{Kind: "operation", Mode: "basic", Operation: "BASIC >", Text: line})
+		defer func() {
+			if failure != nil {
+				c.Trace.Emit(serialtrace.Event{Kind: "operation", Mode: "basic", Operation: "BASIC", Result: "error", Text: failure.Error()})
+			} else if out != "" {
+				c.Trace.Emit(serialtrace.Event{Kind: "apple", Mode: "basic", Text: out})
+			}
+		}()
+	}
 	if err := c.send(line); err != nil {
 		return "", err
 	}
@@ -96,6 +109,35 @@ func (c *Console) exchange(line, terminator string) (string, error) {
 		return output, nil
 	}
 	return "", fmt.Errorf("Applesoft response incomplete for %q: received %q", line, received)
+}
+
+// AwaitPrompt observes the serial stream without sending bytes. Use it
+// after disconnecting a foreground monitor and waiting for its watchdog.
+func (c *Console) AwaitPrompt(timeout time.Duration) (failure error) {
+	start := time.Now()
+	defer func() {
+		result := "ok"
+		if failure != nil {
+			result = "error"
+		}
+		c.Trace.Emit(serialtrace.Event{Kind: "recovery", Mode: "basic", Operation: "Watchdog return", Result: result, Duration: time.Since(start)})
+	}()
+	var tail uint32
+	for time.Since(start) < timeout {
+		b, err := c.r.ReadByte()
+		if errors.Is(err, io.ErrNoProgress) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		tail = (tail<<8 | uint32(b&0x7f)) & 0xffffff
+		if tail == 0x0d0a5d {
+			c.Trace.Emit(serialtrace.Event{Kind: "apple", Mode: "basic", Text: "]"})
+			return nil
+		}
+	}
+	return errors.New("Applesoft prompt timed out")
 }
 
 // Line sends an immediate command and requires its exact echo and next prompt.
@@ -168,6 +210,7 @@ func (c *Console) Upload(addr uint16, data []byte) error {
 	if addr < 0x0200 || len(data) == 0 || len(data) > 0xc000-int(addr) {
 		return errors.New("upload must fit in $0200-$BFFF main RAM")
 	}
+	c.Trace.Emit(serialtrace.Event{Kind: "operation", Mode: "basic", Operation: "Upload", Address: fmt.Sprintf("$%04X", addr), N: len(data)})
 	for offset := 0; offset < len(data); offset += batchSize {
 		var commands []string
 		for i, b := range data[offset:min(offset+batchSize, len(data))] {
@@ -181,12 +224,24 @@ func (c *Console) Upload(addr uint16, data []byte) error {
 		if out != "" {
 			return fmt.Errorf("upload at $%04X: unexpected response %q", int(addr)+offset, out)
 		}
+		c.Trace.Emit(serialtrace.Event{Kind: "progress", Mode: "basic", Operation: "Upload", Address: fmt.Sprintf("$%04X", addr), N: min(offset+batchSize, len(data)), Total: len(data)})
 	}
 	return c.Verify(addr, data)
 }
 
 // Verify compares bytes in RAM against the supplied image or its prefix.
-func (c *Console) Verify(addr uint16, data []byte) error {
+func (c *Console) Verify(addr uint16, data []byte) (failure error) {
+	if c.Trace != nil {
+		event := serialtrace.Event{Kind: "operation", Mode: "basic", Operation: "Verify RAM", Address: fmt.Sprintf("$%04X", addr), N: len(data)}
+		c.Trace.Emit(event)
+		defer func() {
+			event.Result = "ok"
+			if failure != nil {
+				event.Result, event.Text = "error", failure.Error()
+			}
+			c.Trace.Emit(event)
+		}()
+	}
 	readback, err := c.Peek(addr, len(data))
 	if err != nil {
 		return fmt.Errorf("read back RAM: %w", err)

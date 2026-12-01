@@ -23,7 +23,7 @@ normative; the rest of this page records the fuller design, parts of which
 | MLI | `call(1) parmlist(1-64)`: the list is copied into the monitor, `JSR $BF00` runs, reply = status, MLI error (0 = ok), parmlist as the MLI left it. Pointers inside it address target memory (POKE buffers first, PEEK results after). Refused (6) by the resident build: MLI from interrupt context is unsafe |
 | AUX | `op(1) bank(1) addr(2) len(1) [data]`: RamWorks auxiliary memory. op 0 reads len bytes (reply = status + data), op 1 writes `data` (len = its length). The range must lie in $0200-$BFFF; otherwise status 1. The monitor writes the bank to $C073, copies with the IIe firmware's AUXMOVE ($C311, which runs from ROM, so RAMRD never switches under the monitor's own code), then selects bank 0. The bank register is write-only, so the previous bank cannot be restored. $3C-$43 are saved and restored. Refused (6) by the resident build, which would need a 7th page |
 | BOOT | `slot(1-7)`: reply first, then ROM + slot ROMs mapped and `JMP $Cn00`; the monitor is gone afterwards |
-| HELLO | proto, machine id ($FBB3, $FBC0), slot, monitor start/end, max payload, flags (bit 0 = resident, bit 1 = diskless) |
+| HELLO | proto, machine id ($FBB3, $FBC0), slot, monitor start/end, max payload, flags (bit 0 = resident, bit 1 = diskless, bit 2 = A2TOP) |
 | CALL | P forced to I set, D clear; returns A X Y P S |
 
 Three builds:
@@ -56,6 +56,19 @@ Three builds:
   once because its acknowledgement may be lost during the mode change.
   See the [physical commissioning runbook](../hardware/stock-iie-serial.md#diskless-a2mon-workflow)
   for entry, timeout, slot selection and recovery.
+
+* **A2TOP** adds `$0D` to the optional stock monitor at `$7000`.
+  Payload subcommands 0, 1 and 2 disable, enable and query the CRT.
+  Subcommand 3 takes five little-endian 16-bit values for destination,
+  bytes done, total bytes, and host-measured upload/download B/s.
+  After the status byte, all TOP replies return 43 bytes. The layout is
+  one enabled byte, four 32-bit counters (RX, TX, memory read and memory
+  write bytes), six 16-bit counters (UART errors, overruns, request CRC
+  errors, cached replies, VBL edges and field writes), current and last
+  operation bytes, the 16-bit CALL address and the five progress values.
+  Counters describe the current monitor entry and progress is supplied
+  by the host. The [observability runbook](../hardware/physical-observability.md)
+  covers the physical and MAME test procedures.
 
 Measured lesson: the first resident build swapped zero page on every byte
 (~1100 cycles) and overran the 6551 at 9600 baud (~1040 cycles per byte);

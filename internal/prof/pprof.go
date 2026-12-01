@@ -19,7 +19,7 @@ func (r *Result) WritePprof(w io.Writer) error {
 		PeriodType:        &profile.ValueType{Type: "cycles", Unit: "count"},
 		Period:            1,
 		DefaultSampleType: "cycles",
-		Comments:          []string{"apple2-lab: MAME 65C02 trace; cycles = MAME totalcycles deltas"},
+		Comments:          []string{fmt.Sprintf("apple2-lab: MAME %s trace; cycles = MAME totalcycles deltas", r.CPU)},
 	}
 	m := &profile.Mapping{ID: 1, Start: 0, Limit: 0x10000, File: "apple2", HasFunctions: true, HasFilenames: true, HasLineNumbers: true}
 	p.Mapping = []*profile.Mapping{m}

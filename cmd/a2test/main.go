@@ -505,6 +505,10 @@ var emuCases = []emuCase{
 		Env:    []string{"A2_NMOS_MONITOR=build/bin/firmware/a2mon-nmos-s3.bin", "A2_POST_FRAMES=60"},
 		Keys:   "CALL 24576\n{w:900}PRINT 2+2\n{w:120}CALL 24576\n{w:2150}PRINT 6*7\n",
 		Screen: []string{"PRINT 2+2\n4", "PRINT 6*7\n42"}, MonExpect: []string{"NMOS HELLO", "EXIT acknowledged"}},
+	{Name: "a2mon-top", Frames: 3950, Profile: "live-nmos", Monitor: true, NMOS: true,
+		Env:    []string{"A2_NMOS_MONITOR=build/bin/firmware/a2mon-top-s3.bin", "A2_NMOS_ADDRESS=7000", "A2_POST_FRAMES=60"},
+		Keys:   "CALL 28672\n{w:900}PRINT 2+2\n{w:120}CALL 28672\n{w:2150}PRINT 6*7\n",
+		Screen: []string{"PRINT 2+2\n4", "PRINT 6*7\n42"}, MonExpect: []string{"A2TOP screen and restoration", "EXIT acknowledged"}},
 	{Name: "a2mon", Frames: 3600, Profile: "live", RomPath: "roms/mame;build/romtest", Monitor: true},
 	// Resident A2MON under BASIC.SYSTEM: IRQ-driven, live access while an
 	// Applesoft program runs (counter moves; host flag ends the loop).
@@ -765,9 +769,13 @@ func runCaseAt(c emuCase, want map[string]uint16, outDir string) emuCaseResult {
 	}
 	if c.NMOS {
 		img = ""
-		if _, err := os.Stat(p("build", "bin", "firmware", "a2mon-nmos-s3.bin")); err != nil {
-			res.Status, res.Detail = "blocked", "NMOS monitor missing (make emulator-test or make firmware SSC_SLOT=3)"
-			return res
+		for _, entry := range c.Env {
+			if image, ok := strings.CutPrefix(entry, "A2_NMOS_MONITOR="); ok {
+				if _, err := os.Stat(p(image)); err != nil {
+					res.Status, res.Detail = "blocked", "NMOS monitor missing (make emulator-test or make firmware SSC_SLOT=3)"
+					return res
+				}
+			}
 		}
 	} else if _, err := os.Stat(img); err != nil {
 		res.Status, res.Detail = "blocked", "image not present: "+img+" (make disks / make third-party)"

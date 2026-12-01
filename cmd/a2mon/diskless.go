@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
+	"strings"
 	"time"
 
 	"apple2-lab/internal/a2mon"
 )
 
-func disklessSelftest(c *a2mon.Client, h *a2mon.Hello, exit func() error) report {
+func disklessSelftest(c *a2mon.Client, h *a2mon.Hello, exit func() error, wire io.Writer) report {
 	rep := report{Hello: h, Machine: h.Machine(), Pass: true}
 	run := func(name string, fn func() error) {
 		start := time.Now()
@@ -22,7 +24,11 @@ func disklessSelftest(c *a2mon.Client, h *a2mon.Hello, exit func() error) report
 		rep.Steps = append(rep.Steps, s)
 	}
 	run("NMOS HELLO", func() error {
-		if h.Proto != 1 || h.Machine() != "Apple IIe (unenhanced)" || h.Load != 0x6000 || h.End <= h.Load || h.Resident {
+		load := uint16(0x6000)
+		if h.Dashboard {
+			load = 0x7000
+		}
+		if h.Proto != 1 || h.Machine() != "Apple IIe (unenhanced)" || h.Load != load || h.End <= h.Load || h.Resident {
 			return fmt.Errorf("unexpected diskless HELLO: %+v", h)
 		}
 		return nil
@@ -93,6 +99,59 @@ func disklessSelftest(c *a2mon.Client, h *a2mon.Hello, exit func() error) report
 		}
 		return err
 	})
+	if h.Dashboard {
+		run("A2TOP screen and restoration", func() error {
+			page, err := c.Peek(0x0400, 1024, false)
+			if err != nil {
+				return err
+			}
+			before, err := c.Dashboard(a2mon.TopOn)
+			if err != nil {
+				return err
+			}
+			if !before.Enabled {
+				return errors.New("A2TOP stayed disabled")
+			}
+			screen, err := readTextPage(c)
+			if err != nil {
+				return err
+			}
+			for _, label := range []string{"A2TOP   APPLE IIE", "UART RX BYTES", "VBL EDGES OBSERVED", "IMAGE BYTES"} {
+				if !strings.Contains(screen, label) {
+					return fmt.Errorf("A2TOP text missing %q", label)
+				}
+			}
+			data := binaryPattern(249, 25)
+			for range 3 {
+				got, err := c.Echo(data)
+				if err != nil {
+					return err
+				}
+				if !bytes.Equal(data, got) {
+					return errors.New("A2TOP echo mismatch")
+				}
+			}
+			idleStart, err := c.Dashboard(a2mon.TopSnapshot)
+			if err != nil {
+				return err
+			}
+			time.Sleep(120 * time.Millisecond)
+			after, err := c.Dashboard(a2mon.TopOff)
+			if err != nil {
+				return err
+			}
+			// Physical runs at wall time and this MAME fixture is
+			// throttled at 3x. A one-edge-per-frame count fits below 35.
+			if idle := after.VBL - idleStart.VBL; idle == 0 || idle > 35 {
+				return fmt.Errorf("unexpected VBL count during idle sample: %d", idle)
+			}
+			if after.Enabled || after.Draws == 0 || after.VBL == 0 || after.UART != 0 || after.Overruns != 0 || after.CRC != 0 || after.RX <= before.RX || after.TX <= before.TX {
+				return fmt.Errorf("unexpected A2TOP counters: %+v", after)
+			}
+			return verifyBytes(c, 0x0400, page)
+		})
+		run("A2TOP invalid frame recovery", func() error { return faultCheck(c, wire, false) })
+	}
 	run("EXIT acknowledged", exit)
 	return rep
 }

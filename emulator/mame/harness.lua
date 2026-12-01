@@ -91,15 +91,20 @@ local cpu_clock = tonumber(os.getenv("A2_CPU_CLOCK") or "1021800")
 local machine = manager.machine
 local cpu = machine.devices[":maincpu"]
 local mem = cpu.spaces["program"]
-local nmos_image = os.getenv("A2_NMOS_MONITOR")
-if nmos_image then
+local function stage_nmos(path, address)
   assert(machine.system.name == "apple2e", "NMOS fixture requires the apple2e driver")
-  local f = assert(io.open(nmos_image, "rb"))
+  local f = assert(io.open(path, "rb"))
   local image = f:read("a")
   f:close()
-  assert(#image > 0 and #image <= 0x2000)
-  for i = 1, #image do mem:write_u8(0x5fff + i, image:byte(i)) end
+  assert(#image > 0 and #image <= 0x2000 and address + #image <= 0xc000)
+  for i = 1, #image do mem:write_u8(address - 1 + i, image:byte(i)) end
 end
+local nmos_image = os.getenv("A2_NMOS_MONITOR")
+if nmos_image then
+  stage_nmos(nmos_image, tonumber(os.getenv("A2_NMOS_ADDRESS") or "6000", 16))
+end
+local nmos_fixture = os.getenv("A2_NMOS_FIXTURE")
+if nmos_fixture then stage_nmos(nmos_fixture, 0x1000) end
 local frame = 0
 local marks = {}
 
@@ -134,7 +139,7 @@ local function prof_watch()
     dbg:command(string.format('wpset %x,%x,r,1,{tracelog "@R %%d %%X %%X\\n",totalcycles,wpaddr,wpdata;g}', lo, len))
     dbg:command(string.format('wpset %x,%x,w,1,{tracelog "@W %%d %%X %%X\\n",totalcycles,wpaddr,wpdata;g}', lo, len))
   end
-  watch(0xc000, 0x100)
+  if prof_mem ~= "none" then watch(0xc000, 0x100) end
   for lo, len in (os.getenv("A2_PROFILE_IO") or ""):gmatch("(%x+):(%x+)") do
     watch(tonumber(lo, 16), tonumber(len, 16))
   end

@@ -38,6 +38,7 @@ type FuncCoverage struct {
 
 // Summary is the machine-readable report.
 type Summary struct {
+	CPU    string `json:"cpu_model"`
 	Window struct {
 		FirstCycle uint64 `json:"first_cycle"`
 		LastCycle  uint64 `json:"last_cycle"`
@@ -133,7 +134,7 @@ type Image struct {
 
 // Summarize builds the JSON report. img may be nil (no coverage).
 func (r *Result) Summarize(img *Image, zpWatched, memWatched bool) *Summary {
-	s := &Summary{Cycles: r.Cycles, Insns: r.Insns, ByClass: r.ByClass, ByContext: r.ByContext, Functions: r.Functions(),
+	s := &Summary{CPU: r.CPU, Cycles: r.Cycles, Insns: r.Insns, ByClass: r.ByClass, ByContext: r.ByContext, Functions: r.Functions(),
 		IRQs: r.IRQs, IRQEntryCycles: r.IRQEntryCycles, BRKs: r.BRKs, UnmatchedReturns: r.UnmatchedReturns, StackJumps: r.StackJumps, StackSwitches: r.StackSwitches,
 		IRQMaskedCycles: r.IRQMaskedCycles, MaxIRQMasked: r.MaxIRQMaskedCycles,
 		Discontinuities: r.Discontinuities, BankSwitches: r.BankSwitches, TailExcluded: r.TailExcluded, Windows: r.Windows, Timing: r.Timing,

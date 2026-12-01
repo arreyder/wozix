@@ -12,6 +12,7 @@ import (
 
 	"apple2-lab/internal/a2mon"
 	"apple2-lab/internal/applesoft"
+	"apple2-lab/internal/serialtrace"
 )
 
 // Physical is the real Apple IIe. Memory and call operations go through
@@ -28,6 +29,7 @@ type Physical struct {
 	// Verify the immutable executable prefix before issuing Applesoft CALL.
 	DisklessHead  []byte
 	ApplesoftPace time.Duration
+	Trace         *serialtrace.Trace
 
 	mu     sync.Mutex
 	port   serial.Port
@@ -122,6 +124,7 @@ func (p *Physical) connect() (monitorOps, error) {
 		return monitorOps{}, err
 	}
 	fail := func(err error) (monitorOps, error) {
+		p.Trace.Emit(serialtrace.Event{Kind: "failure", Operation: "Physical connection", Result: "error", Text: err.Error()})
 		port.Close()
 		p.err = err
 		return monitorOps{}, err
@@ -131,8 +134,10 @@ func (p *Physical) connect() (monitorOps, error) {
 	}
 	const disklessLoad = 0x6000
 	diskless := len(p.DisklessHead) != 0
+	entryStart := time.Now()
 	if diskless {
-		basic := applesoft.New(port, p.ApplesoftPace)
+		basic := applesoft.New(p.Trace.Wrap(port, "basic"), p.ApplesoftPace)
+		basic.Trace = p.Trace
 		if err := basic.Verify(disklessLoad, p.DisklessHead); err != nil {
 			return fail(fmt.Errorf("diskless bootstrap needs a routed Applesoft prompt and the matching uploaded image: %w", err))
 		}
@@ -143,7 +148,7 @@ func (p *Physical) connect() (monitorOps, error) {
 		// monitor and switch the UART from firmware to polled mode.
 		time.Sleep(50 * time.Millisecond)
 	}
-	c := a2mon.NewClient(port)
+	c := a2mon.NewObservedClient(p.Trace.Wrap(port, "a2mon"), p.Trace)
 	if diskless {
 		c.Retries = 1
 	}
@@ -156,6 +161,7 @@ func (p *Physical) connect() (monitorOps, error) {
 	}
 	if diskless {
 		c.Retries = 4
+		p.Trace.Emit(serialtrace.Event{Kind: "session", Mode: "basic", Operation: "Monitor entry", Result: "ok", Duration: time.Since(entryStart)})
 	}
 	p.port, p.client, p.hello, p.err = port, c, h, nil
 	return monitorOps{c: c}, nil
@@ -171,6 +177,7 @@ func (p *Physical) finish(opErr error) error {
 	p.close()
 	if err != nil {
 		p.err = fmt.Errorf("diskless return to Applesoft unconfirmed: %w", err)
+		p.Trace.Emit(serialtrace.Event{Kind: "failure", Operation: "Return to Applesoft", Result: "error", Text: p.err.Error()})
 	}
 	return errors.Join(opErr, p.err)
 }

@@ -77,6 +77,7 @@ type frame struct {
 
 // Result is a finished profile.
 type Result struct {
+	CPU                   string
 	FirstCycle, LastCycle uint64
 	Insns, Cycles         uint64
 	Locs                  map[Loc]*LocStat
@@ -129,6 +130,7 @@ var DefaultRules = []Rule{
 
 // Options configure a run.
 type Options struct {
+	CPU      string // 65C02 (default) or NMOS 6502
 	Syms     *Symtab
 	Rules    []Rule
 	MarkAddr uint16 // timing-mark byte (default $037C); odd writes open, even close a window
@@ -181,11 +183,14 @@ func Run(rd io.Reader, o Options) (*Result, error) {
 	if o.Rules == nil {
 		o.Rules = DefaultRules
 	}
+	if o.CPU == "" {
+		o.CPU = "65C02"
+	}
 	if o.MarkAddr == 0 {
 		o.MarkAddr = 0x037C
 	}
 	p := &profiler{o: o, st: PowerOn(), audit: timingAudit{diffs: map[timingKey]*TimingDiff{}}, stacks: map[string]*frame{}, suspect: map[string]bool{}, nameTok: regexp.MustCompile(`([A-Za-z0-9_]+:[A-Za-z_][A-Za-z0-9_]*)`),
-		r: &Result{Locs: map[Loc]*LocStat{}, Stacks: map[string]*StackStat{}, Calls: map[string]uint64{},
+		r: &Result{CPU: o.CPU, Locs: map[Loc]*LocStat{}, Stacks: map[string]*StackStat{}, Calls: map[string]uint64{},
 			ByClass: map[string]*Counter{}, ByContext: map[string]*Counter{}, MaxDepth: map[string]int{}, Mem: map[uint16]*RW{}, MinSP: 0x1FF, Syms: o.Syms}}
 	tr := NewReader(rd)
 	for {
@@ -219,7 +224,9 @@ func Run(rd io.Reader, o Options) (*Result, error) {
 		p.r.TailExcluded = true // last instruction: no successor, cost unknown
 		p.r.LastCycle = p.cur.Cycles
 	}
-	p.r.Timing = p.audit.result()
+	if o.CPU == "65C02" {
+		p.r.Timing = p.audit.result()
+	}
 	if p.cur != nil {
 		p.stacks[p.curStack] = p.frames
 	}
@@ -424,7 +431,9 @@ func (p *profiler) stepFrames(next *Insn) {
 	if p.inIRQ() {
 		class = "irq"
 	}
-	p.audit.add(cur, next.PC, cyc)
+	if p.o.CPU == "65C02" {
+		p.audit.add(cur, next.PC, cyc)
+	}
 	ls := p.r.Locs[loc]
 	if ls == nil {
 		ls = &LocStat{Op: cur.Op, Disasm: cur.Disasm, MinCyc: cyc, Class: class}

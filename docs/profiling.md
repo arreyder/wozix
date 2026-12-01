@@ -337,3 +337,14 @@ which changes branch page crossings.
   statistics are exact.
 - **Trace size**: about 49 bytes per instruction, so bound captures with
   marks or done/entry.
+
+
+## Stock NMOS A2TOP
+
+`make a2top-profile` stages the production `$7000` monitor and a short
+ROM BASIC CALL fixture on MAME 0.285 `apple2e`. The fixture verifies
+CRC-16 and marks checksum, initial paint, steady field updates and
+screen restoration separately. Use the pprof, assembly and JSON in
+`build/prof/a2top`. These instruction measurements describe the
+emulator. The [physical link report](hardware/physical-observability.md)
+uses host wire captures and a separate hardware benchmark.

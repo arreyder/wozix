@@ -11,13 +11,17 @@ import (
 	"go.bug.st/serial"
 
 	"apple2-lab/internal/applesoft"
+	"apple2-lab/internal/serialtrace"
 )
+
+var transcript *serialtrace.Trace
 
 func main() {
 	device := flag.String("port", "", "SSC serial device, preferably /dev/serial/by-id/...")
 	pace := flag.Duration("pace", applesoft.DefaultPace, "delay between transmitted BASIC characters")
 	baud := flag.Int("baud", 9600, "SSC baud rate (8N1)")
 	address := flag.Uint("addr", 0x6000, "binary load address (decimal or 0x-prefixed)")
+	await := flag.Duration("await", 0, "passively wait for the BASIC prompt before an optional probe")
 	probe := flag.String("probe", "", "run one BASIC PRINT expression")
 	enter := flag.Bool("enter", false, "CALL the binary after checking it in RAM")
 	reuse := flag.Bool("reuse", false, "with -enter, verify the first 32 bytes of an installed image and CALL it")
@@ -25,7 +29,8 @@ func main() {
 	flag.Parse()
 	if *device == "" || *pace < 0 || *address < 0x0200 || *address >= 0xc000 || *baud <= 0 ||
 		flag.NArg() > 1 || (*probe != "" && (flag.NArg() != 0 || *enter || *backup != "")) ||
-		(*reuse && (!*enter || *backup != "")) || (flag.NArg() == 0 && *probe == "") {
+		(*reuse && (!*enter || *backup != "")) || (flag.NArg() == 0 && *probe == "" && *await == 0) ||
+		(*await != 0 && (flag.NArg() != 0 || *await < 0 || *await > 2*time.Minute)) {
 		flag.Usage()
 		os.Exit(2)
 	}
@@ -39,14 +44,26 @@ func main() {
 		}
 	}
 
+	transcript, err = serialtrace.OpenEnv()
+	check(err)
+	defer closeTrace()
 	port, err := serial.Open(*device, &serial.Mode{
 		BaudRate: *baud, DataBits: 8, Parity: serial.NoParity, StopBits: serial.OneStopBit,
 	})
 	check(err)
 	defer port.Close()
 	check(port.SetReadTimeout(100 * time.Millisecond))
-	c := applesoft.New(port, *pace)
+	c := applesoft.New(transcript.Wrap(port, "basic"), *pace)
+	c.Trace = transcript
 	start := time.Now()
+	if *await > 0 {
+		check(c.AwaitPrompt(*await))
+		fmt.Printf("Applesoft prompt after %s\n", time.Since(start).Round(time.Millisecond))
+		start = time.Now()
+		if *probe == "" {
+			return
+		}
+	}
 	if *probe != "" {
 		if strings.ContainsAny(*probe, ":?\r\n") {
 			check(fmt.Errorf("probe must be a single PRINT expression"))
@@ -98,6 +115,14 @@ func main() {
 func check(err error) {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "a2upload:", err)
+		transcript.Emit(serialtrace.Event{Kind: "failure", Operation: "Uploader", Result: "error", Text: err.Error()})
+		closeTrace()
 		os.Exit(1)
+	}
+}
+
+func closeTrace() {
+	if err := transcript.Close(); err != nil {
+		fmt.Fprintln(os.Stderr, "a2upload: recording:", err)
 	}
 }

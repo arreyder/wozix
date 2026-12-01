@@ -35,19 +35,24 @@ func main() {
 	ann := flag.String("annotate", "", "write annotated assembly")
 	annN := flag.Int("annotate-funcs", 40, "functions in annotated output")
 	mem := flag.String("mem", "io", "what the capture watched: io, zp or all")
+	cpu := flag.String("cpu", "65C02", "trace CPU model (65C02 or 6502)")
 	rules := flag.String("rules", "", "JSON file with accounting rules (default: ProDOS app)")
 	flag.Parse()
 	if *trace == "" {
 		flag.Usage()
 		os.Exit(2)
 	}
-	if err := run(*trace, syms, *image, *pp, *js, *ann, *annN, *mem, *rules); err != nil {
+	if *cpu != "6502" && *cpu != "65C02" {
+		fmt.Fprintln(os.Stderr, "a2prof: unsupported CPU model")
+		os.Exit(2)
+	}
+	if err := run(*cpu, *trace, syms, *image, *pp, *js, *ann, *annN, *mem, *rules); err != nil {
 		fmt.Fprintln(os.Stderr, "a2prof:", err)
 		os.Exit(1)
 	}
 }
 
-func run(trace string, syms []string, image, pp, js, ann string, annN int, mem, rulesPath string) error {
+func run(cpu, trace string, syms []string, image, pp, js, ann string, annN int, mem, rulesPath string) error {
 	st := prof.NewSymtab()
 	for _, s := range syms {
 		ctx, path, ok := strings.Cut(s, "=")
@@ -58,7 +63,7 @@ func run(trace string, syms []string, image, pp, js, ann string, annN int, mem, 
 			return fmt.Errorf("symbols %s: %w", s, err)
 		}
 	}
-	o := prof.Options{Syms: st}
+	o := prof.Options{CPU: cpu, Syms: st}
 	if rulesPath != "" {
 		b, err := os.ReadFile(rulesPath)
 		if err != nil {

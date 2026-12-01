@@ -1,0 +1,417 @@
+; Diskless NMOS dashboard. The main text page is borrowed while enabled.
+; Bulk painting occurs before an ACK. The receive idle path redraws one
+; field at a time, bounded below one 9600-baud character time.
+        .segment "CODE"
+
+top_init:
+        lda #0
+        ldx #top_state_end-top_state-1
+@zero:  sta top_state,x
+        dex
+        bpl @zero
+        lda $C019
+        and #$80
+        sta top_vstate
+        rts
+
+; TOP subcommands: off/on/snapshot/progress. The snapshot is a packed
+; little-endian block, including counters even when the screen is off.
+top_command:
+        lda rxbuf+2
+        beq @bad
+        lda rxbuf+3
+        cmp #3
+        beq @progress
+        ldx rxbuf+2
+        cpx #1
+        bne @bad
+        cmp #2
+        beq @report
+        cmp #1
+        beq @on
+        cmp #0
+        bne @bad
+        jsr top_off
+        jmp @report
+@on:    jsr top_on
+        bcs @unavail
+        jmp @report
+@progress:
+        ldx rxbuf+2
+        cpx #11
+        bne @bad
+        ldx #9
+@copy:  lda rxbuf+4,x
+        sta top_progress,x
+        dex
+        bpl @copy
+@report:
+        ldx #top_snapshot_end-top_state-1
+@get:   lda top_state,x
+        sta txbuf+4,x
+        dex
+        bpl @get
+        lda #top_snapshot_end-top_state+1
+        sta tlen
+        lda #ST_OK
+        jmp reply
+@bad:   lda #ST_BADLEN
+        jmp reply
+@unavail:
+        lda #ST_UNAVAIL
+        jmp reply
+
+top_on:
+        lda top_enabled
+        beq :+
+        clc
+        rts
+:
+        ; Never change the mapping of executing code or ZP and stack.
+        lda $C013
+        ora $C014
+        ora $C016
+        bpl :+
+        sec
+        rts
+:
+        lda $C018
+        sta top_store
+        lda $C01A
+        sta top_text
+        lda $C01C
+        sta top_page
+        lda $C01F
+        sta top_80col
+        sta $C000               ; 80STORE off
+        sta $C00C               ; 40 columns
+        bit $C054               ; page 1
+        bit $C051               ; text mode
+        ldx #0
+@save:
+        .repeat 4, page
+        lda $0400+$100*page,x
+        sta top_saved+$100*page,x
+        .endrepeat
+        inx
+        bne @save
+        ldx #0
+@row:   lda top_rows,x
+        sta top_ptr
+        lda top_rows+1,x
+        sta top_ptr+1
+        ldy #39
+        lda #$A0
+@blank: sta (top_ptr),y
+        dey
+        bpl @blank
+        lda top_labels,x
+        sta ptr
+        lda top_labels+1,x
+        sta ptr+1
+        ldy #0
+@label: lda (ptr),y
+        beq @next
+        ora #$80
+        sta (top_ptr),y
+        iny
+        bne @label
+@next:  inx
+        inx
+        cpx #top_labels_end-top_labels
+        bne @row
+        ; The row pointer still selects row 23.
+        ldx #21
+        lda #>(mon_end-start)
+        jsr top_hex
+        lda #<(mon_end-start)
+        jsr top_hex
+        lda #1
+        sta top_enabled
+        lda #0
+        sta top_index
+@first: jsr top_tick
+        lda top_index
+        cmp #top_fields_end-top_fields
+        bcc @first
+        clc
+        rts
+
+top_off:
+        lda top_enabled
+        bne @restore
+        rts
+@restore:
+        lda #0
+        sta top_enabled
+        ldx #0
+@row:   lda top_rows,x
+        sta top_ptr
+        sta top_backup
+        lda top_rows+1,x
+        sta top_ptr+1
+        clc
+        adc #>top_saved-4
+        sta top_backup+1
+        ldy #39
+@load:  lda (top_backup),y
+        sta (top_ptr),y
+        dey
+        bpl @load
+        inx
+        inx
+        cpx #48
+        bne @row
+        bit top_80col
+        bpl :+
+        sta $C00D
+:       bit top_page
+        bpl :+
+        bit $C055
+:       bit top_text
+        bmi :+
+        bit $C050
+:       bit top_store
+        bpl :+
+        sta $C001
+:       rts
+
+; Sample VBL only when waiting for input. Busy periods can hide edges.
+; Both polarities occur once per frame. Count just one transition per cycle.
+top_tick:
+        lda $C019
+        and #$80
+        cmp top_vstate
+        beq @draw
+        sta top_vstate
+        bit top_vstate          ; CMP sets N from subtraction, not input polarity
+        bpl @draw
+        topinc top_vbl, 2
+@draw:  lda top_enabled
+        bne @screen
+        rts
+@screen:
+        topinc top_updates, 2
+        ldx top_index
+        cpx #top_fields_end-top_fields
+        bcc :+
+        ldx #0
+:       lda top_fields,x
+        sta top_ptr
+        lda top_fields+1,x
+        sta top_ptr+1
+        lda top_fields+2,x
+        tay
+        lda top_fields+3,x
+        sta top_digits
+        txa
+        clc
+        adc #4
+        sta top_index
+        lda top_digits
+        beq @command
+        ldx #21                 ; hexadecimal values aligned in column 22
+@number:
+        lda top_state,y
+        jsr top_hex
+        dey
+        dec top_digits
+        bne @number
+        rts
+@command:
+        lda top_state,y
+        cmp #14
+        bcc :+
+        lda #0
+:       asl a
+        tax
+        lda top_ops,x
+        sta top_backup
+        lda top_ops+1,x
+        sta top_backup+1
+        ldy #0
+@name:  lda (top_backup),y
+        ora #$80
+        pha
+        tya
+        clc
+        adc #21
+        tay
+        pla
+        sta (top_ptr),y
+        tya
+        sec
+        sbc #20
+        tay
+        cpy #13
+        bne @name
+        rts
+
+; Present the actual CALL address before handing off. During arbitrary
+; native code, the monitor cannot update the display or sample the UART.
+top_calling:
+        lda top_enabled
+        beq @done
+        ldx #0
+@text:  lda top_native,x
+        beq @addr
+        ora #$80
+        sta $0580+21,x          ; row 3
+        inx
+        bne @text
+@addr:  lda #<$04D0             ; row 17
+        sta top_ptr
+        lda #>$04D0
+        sta top_ptr+1
+        ldx #21
+        lda top_call+1
+        jsr top_hex
+        lda top_call
+        jmp top_hex
+@done:  rts
+
+top_polling:
+        lda top_enabled
+        beq @done
+        ldx #0
+@text:  lda top_polled,x
+        beq @done
+        ora #$80
+        sta $0580+21,x          ; row 3
+        inx
+        bne @text
+@done:  rts
+
+; A=value, X=column, Y preserved.
+top_hex:
+        pha
+        lsr a
+        lsr a
+        lsr a
+        lsr a
+        jsr top_nybble
+        pla
+        and #$0F
+top_nybble:
+        ora #$B0
+        cmp #$BA
+        bcc :+
+        adc #6                  ; carry set: ':' to 'A'
+:       sty top_y
+        pha
+        txa
+        tay
+        pla
+        sta (top_ptr),y
+        inx
+        ldy top_y
+        rts
+
+        .segment "DATA"
+top_state:
+top_enabled:  .res 1
+top_rx:       .res 4
+top_tx:       .res 4
+top_reads:    .res 4
+top_writes:   .res 4
+top_uart:     .res 2
+top_overrun:  .res 2
+top_crc:      .res 2
+top_retry:    .res 2
+top_vbl:      .res 2
+top_updates:  .res 2
+top_cmd:      .res 1
+top_last:     .res 1
+top_call:     .res 2
+top_progress:
+top_dest:     .res 2
+top_done:     .res 2
+top_total:    .res 2
+top_up:       .res 2
+top_down:     .res 2
+top_snapshot_end:
+top_vstate:   .res 1
+top_index:    .res 1
+top_digits:   .res 1
+top_y:        .res 1
+top_state_end:
+top_store:    .res 1
+top_text:     .res 1
+top_page:     .res 1
+top_80col:    .res 1
+        .segment "SCREEN"
+top_saved:    .res $400
+
+        .segment "RODATA"
+top_native: .asciiz "NATIVE CALL"
+top_polled: .asciiz "POLLING    "
+top_rows:
+        .repeat 24, row
+        .word $0400 + (row & 7)*$80 + (row / 8)*$28
+        .endrepeat
+top_labels:
+        .word label0,label1,empty,label3,label4,label5,empty,label7
+        .word label8,label9,label10,label11,label12,label13,label14,label15
+        .word label16,label17,label18,label19,label20,label21,label22,label23
+top_labels_end:
+empty:   .byte 0
+label0:  .asciiz "A2TOP   APPLE IIE   NMOS 6502"
+label1:  .byte "SSC SLOT ", '0'+SLOT, "  9600 8N1    HEX COUNTERS", 0
+label3:  .asciiz "MONITOR STATE        POLLING"
+label4:  .asciiz "MOST RECENT CMD"
+label5:  .asciiz "LAST COMPLETE"
+label7:  .asciiz "UART RX BYTES"
+label8:  .asciiz "UART TX BYTES"
+label9:  .asciiz "MEM READ BYTES"
+label10: .asciiz "MEM WRITE BYTES"
+label11: .asciiz "UART ERRORS"
+label12: .asciiz "RX OVERRUNS"
+label13: .asciiz "REQUEST CRC ERRORS"
+label14: .asciiz "CACHED REPLIES"
+label15: .asciiz "VBL EDGES OBSERVED"
+label16: .asciiz "DISPLAY HEARTBEAT"
+label17: .asciiz "NATIVE CALL ENTRY"
+label18: .asciiz "UPLOAD DESTINATION"
+label19: .asciiz "UPLOAD BYTES DONE"
+label20: .asciiz "UPLOAD BYTES TOTAL"
+label21: .asciiz "HOST UP BYTES/S"
+label22: .asciiz "HOST DOWN BYTES/S"
+label23: .asciiz "IMAGE BYTES          "
+top_fields:
+.macro topfield row, counter, bytes
+        .word $0400 + (row & 7)*$80 + (row / 8)*$28
+        .byte counter + bytes - 1 - top_state, bytes
+.endmacro
+        .word $0600
+        .byte top_cmd-top_state, 0
+        .word $0680
+        .byte top_last-top_state, 0
+        topfield 7, top_rx, 4
+        topfield 8, top_tx, 4
+        topfield 9, top_reads, 4
+        topfield 10, top_writes, 4
+        topfield 11, top_uart, 2
+        topfield 12, top_overrun, 2
+        topfield 13, top_crc, 2
+        topfield 14, top_retry, 2
+        topfield 15, top_vbl, 2
+        topfield 16, top_updates, 2
+        topfield 17, top_call, 2
+        topfield 18, top_dest, 2
+        topfield 19, top_done, 2
+        topfield 20, top_total, 2
+        topfield 21, top_up, 2
+        topfield 22, top_down, 2
+top_fields_end:
+top_ops:
+        .word op_other,op_hello,op_read,op_write,op_call,op_status,op_echo
+        .word op_other,op_other,op_other,op_other,op_other,op_exit,op_top
+op_other:  .byte "WAITING      "
+op_hello:  .byte "HELLO        "
+op_read:   .byte "READ MEMORY  "
+op_write:  .byte "WRITE MEMORY "
+op_call:   .byte "CALL         "
+op_status: .byte "STATUS       "
+op_echo:   .byte "BINARY ECHO  "
+op_exit:   .byte "EXIT         "
+op_top:    .byte "DASHBOARD    "
