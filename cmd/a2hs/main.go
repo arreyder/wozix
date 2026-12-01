@@ -103,6 +103,14 @@ func main() {
 	if len(args) == 0 {
 		fatal(errors.New("command required: selftest|watchdog|abandon|bad-token|bench|soak|read|info"))
 	}
+	if args[0] == "latency" {
+		// FTDI receive latency timer A/B (no monitor session).
+		if *port == "" || len(args) != 2 {
+			fatal(errors.New("latency on|off|show needs -port"))
+		}
+		check(ftdiLatency(*port, args[1]))
+		return
+	}
 	ctrl := byte(a2mon.Ctrl115200)
 	flags := byte(0)
 	switch *rate {
