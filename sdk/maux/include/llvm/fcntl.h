@@ -21,5 +21,13 @@
 #ifndef O_DIRECTORY
 #define O_DIRECTORY 0x1000
 #endif
+#ifndef AT_FDCWD
+#define AT_FDCWD   (-100)
+#endif
+#ifndef AT_EACCESS
+#define AT_EACCESS 0x0200
+#endif
+#include <sys/types.h>
 int fcntl(int fd, int cmd, ...);
+int creat(const char *path, mode_t mode);
 #endif

@@ -3,29 +3,40 @@
 Upstream: suckless sbase, https://git.suckless.org/sbase, commit
 `c546c3a5724c81cee9a11d816a38ccdf17472129` (2026-05-25), pinned in
 `scripts/fetch-ports.sh`. License: MIT (sbase `LICENSE`; the hash
-implementations in `libutil/{md5,sha1,sha256}.c` are public domain per
-their headers). The sources are fetched into `third_party/src/sbase` and
-patched in a build copy (`build/ports/sbase/src`) with
-`ports/sbase/patches/*.patch`, which are listed below; the fetched tree
-itself is never modified.
+implementations in `libutil/{md5,sha1,sha256,sha512}.c` are public domain
+per their headers). The sources are fetched into `third_party/src/sbase`
+and patched in a build copy (`build/ports/sbase/src`) with
+`ports/sbase/patches/*.patch`; the fetched tree itself is never modified.
 
-Built with LLVM-MOS (`sdk/maux/bin/mos-maux-clang`): sbase's hashes keep
-the message length in `uint64_t`, which cc65 does not have.
+Built with LLVM-MOS (`sdk/maux/bin/mos-maux-clang`).
 
-| command | sources | local changes |
+| command | sources | local patches |
 |---|---|---|
-| sha256sum | sha256sum.c, libutil (crypt, sha256, eprintf, fshut) | 0001 |
-| sha1sum | sha1sum.c, libutil (crypt, sha1, ...) | 0001 |
-| md5sum | md5sum.c, libutil (crypt, md5, ...) | 0001 |
+| sha256sum | sha256sum.c, libutil (crypt, sha256, eprintf, fshut) | 0001, 0002, 0003 |
+| sha1sum | sha1sum.c, libutil (crypt, sha1, ...) | 0001, 0003 |
+| md5sum | md5sum.c, libutil (crypt, md5, ...) | 0001, 0003 |
+| sha512sum | sha512sum.c, libutil (crypt, sha512, ...) | 0001, 0003 |
+| yes | yes.c, libutil (eprintf, fshut) | none |
+| rev | rev.c, libutil (eprintf, fshut) | none |
+| sponge | sponge.c, libutil (concat, writeall, eprintf, fshut) | none |
+| printenv | printenv.c, libutil (eprintf, fshut) | none |
+| which | which.c, libutil (ealloc, eprintf, fshut) | 0004 |
+| mktemp | mktemp.c, libutil (eprintf, fshut) | none |
+| cols | cols.c, libutil (getlines, strtonum, ...), libutf | 0005 |
+| test | test.c, libutil (eprintf, strtonum) | none |
+| unlink | unlink.c, libutil (eprintf) | none |
 
 Patches:
 - `0001-crypt-name-stdin-like-GNU.patch`: name standard input `-` in the
-  output (sbase prints `<stdin>`), matching GNU coreutils. Found by
-  difftest case `sha256-stdin`.
+  output (sbase prints `<stdin>`), matching GNU coreutils.
+- `0002-sha256-byte-rotations-unrolled-rounds.patch`: byte-aware 32-bit
+  rotations and 8-way unrolled rounds for 65C02 (-9.3% cycles/block).
+- `0003-maux-binary-stdin.patch`: call `maux_set_binary(0, 1)` when hashing
+  from stdin so piped binary bytes are untranslated on maux.
+- `0004-which-use-path-stat.patch`: join PATH entries and call `stat()` +
+  `access()` instead of dirfd `fstatat()`/`faccessat()` (unsupported on ProDOS).
+- `0005-utf-int32-rune.patch`: use `int32_t` for `Rune` in `utf.h` so
+  `Runeerror` (`0xFFFD`) fits on 16-bit `int` targets (65C02).
 
-Build: `make ports` (needs `scripts/fetch-ports.sh` once) puts
-`build/bin/ports/*.bin` into `build/disks/maux-ports.po` (maux 1.0 + the
-SDK test programs + these, in `/bin`).
-
-Behaviour against GNU coreutils: `tests/diff/checksums.json`, run by
-`make difftest` (docs/difftest.md).
+Build: `make ports` puts `build/bin/ports/*.bin` into `build/disks/maux-ports.po`
+and `make maux-unix` installs them into `build/disks/maux-unix.po`.

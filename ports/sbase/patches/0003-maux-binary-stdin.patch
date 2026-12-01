@@ -1,0 +1,33 @@
+From: apple2-lab (local port patch, not upstream)
+Subject: [PATCH] crypt: use binary stdin on maux so piped binary bytes are untranslated
+
+On maux, fd 0 defaults to Apple II high-bit/CR text translation. Hashing
+binary data from stdin requires raw untranslated bytes via
+maux_set_binary(0, 1).
+---
+--- a/libutil/crypt.c
++++ b/libutil/crypt.c
+@@ -5,6 +5,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <unistd.h>
++#include <maux.h>
+ 
+ #include "../crypt.h"
+ #include "../text.h"
+@@ -134,6 +135,7 @@ cryptmain(int argc, char *argv[], struct crypt_ops *ops, uint8_t *md, size_t sz)
+ 	int ret = 0;
+ 
+ 	if (argc == 0) {
++		maux_set_binary(0, 1);
+ 		if (cryptsum(ops, 0, "-", md))
+ 			ret = 1;
+ 		else
+@@ -141,6 +143,7 @@ cryptmain(int argc, char *argv[], struct crypt_ops *ops, uint8_t *md, size_t sz)
+ 	} else {
+ 		for (; *argv; argc--, argv++) {
+ 			if ((*argv)[0] == '-' && !(*argv)[1]) {
++				maux_set_binary(0, 1);
+ 				fd = 0;
+ 			} else if ((fd = open(*argv, O_RDONLY)) < 0) {
+ 				weprintf("open %s:", *argv);

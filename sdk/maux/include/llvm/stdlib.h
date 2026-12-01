@@ -6,5 +6,6 @@ int putenv(char *s);
 int setenv(const char *name, const char *val, int overwrite);
 int unsetenv(const char *name);
 int mkstemp(char *tmpl);
+char *mkdtemp(char *tmpl);
 char *realpath(const char *path, char *resolved);
 #endif

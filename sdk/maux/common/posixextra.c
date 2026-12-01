@@ -102,6 +102,57 @@ int mkstemp(char *tmpl)
     return -1;
 }
 
+char *mkdtemp(char *tmpl)
+{
+    static unsigned char dseq;
+    size_t len;
+    unsigned attempt, v;
+    char *x;
+    if (!tmpl) {
+        errno = EINVAL;
+        return 0;
+    }
+    len = strlen(tmpl);
+    if (len < 6 || strcmp(tmpl + len - 6, "XXXXXX") != 0) {
+        errno = EINVAL;
+        return 0;
+    }
+    x = tmpl + len - 6;
+    for (attempt = 0; attempt < 64; ++attempt) {
+        v = (unsigned)getpid() * 41u + (++dseq) * 17u + (unsigned)attempt;
+        x[0] = (char)('A' + (v % 26)); v /= 26;
+        x[1] = (char)('A' + (v % 26)); v /= 26;
+        x[2] = (char)('0' + (v % 10)); v /= 10;
+        x[3] = (char)('0' + ((attempt >> 2) % 10));
+        x[4] = (char)('0' + ((dseq) % 10));
+        x[5] = (char)('0' + (attempt % 10));
+        if (mkdir(tmpl, 0700) == 0)
+            return tmpl;
+        if (errno != EEXIST)
+            return 0;
+    }
+    errno = EEXIST;
+    return 0;
+}
+
+int creat(const char *path, mode_t mode)
+{
+    return open(path, O_WRONLY | O_CREAT | O_TRUNC, mode);
+}
+
+int faccessat(int dirfd, const char *name, int mode, int flags)
+{
+    (void)flags;
+    if (!name) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (dirfd == AT_FDCWD || name[0] == '/')
+        return access(name, mode);
+    errno = ENOSYS;
+    return -1;
+}
+
 char *realpath(const char *path, char *resolved)
 {
     unsigned char tmp[65];

@@ -48,12 +48,20 @@ int dup2(int oldfd, int newfd);
 int pipe(int fds[2]);
 int isatty(int fd);
 
+#ifndef AT_FDCWD
+#define AT_FDCWD   (-100)
+#endif
+#ifndef AT_EACCESS
+#define AT_EACCESS 0x0200
+#endif
+
 /* files and directories (common/fs.c) */
 int unlink(const char *name);
 int rmdir(const char *name);
 int chdir(const char *name);
 char *getcwd(char *buf, size_t size);
 int access(const char *name, int mode);
+int faccessat(int dirfd, const char *name, int mode, int flags);
 
 /* processes (common/posixproc.c, common/posixextra.c) */
 pid_t getpid(void);
@@ -73,6 +81,7 @@ extern char **environ;
 int setenv(const char *name, const char *val, int overwrite);
 int unsetenv(const char *name);
 int mkstemp(char *tmpl);
+char *mkdtemp(char *tmpl);
 char *realpath(const char *path, char *resolved);
 
 #ifndef F_DUPFD

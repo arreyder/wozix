@@ -141,7 +141,7 @@ $(MAUX_SDK)/maux.lib: $(MAUX_SDK_SRC)
 	# clean rebuild of maux.lib if headers changed
 	cp $(TC)/cc65/share/cc65/lib/none.lib $@.tmp
 	# modules the SDK replaces (fs.c, posixproc.c, str.c, posixextra.c); one exporter each
-	$(TC)/cc65/bin/ar65 d $@.tmp chdir.o getcwd.o mkdir.o rmdir.o rename.o unlink.o signal.o raise.o strerror.o system.o
+	$(TC)/cc65/bin/ar65 d $@.tmp chdir.o getcwd.o mkdir.o rmdir.o rename.o unlink.o signal.o raise.o strerror.o system.o creat.o
 	for s in crt0 mainargs maux; do \
 	  $(TC)/cc65/bin/ca65 --cpu 65SC02 -I $(TC)/cc65/share/cc65/asminc -o $(MAUX_SDK)/obj/$$s.o sdk/maux/cc65/$$s.s || exit 1; done
 	for c in $(MAUX_SDK_C); do \
@@ -207,8 +207,9 @@ $(BIN)/maux/%.bin: apps/maux/%.c $(MAUX_SDK)/maux.lib $(MAUX_CL65)
 # Ports: upstream C utilities built unmodified as native maux commands
 # (ports/*/README.md has provenance). Sources: scripts/fetch-ports.sh.
 SBASE := third_party/src/sbase
-PORTS_SBASE := sha256sum sha1sum md5sum
-SBASE_LIBUTIL := crypt eprintf fshut md5 sha1 sha256 ealloc strlcpy strlcat reallocarray
+PORTS_SBASE := sha256sum sha1sum md5sum sha512sum yes rev sponge printenv which mktemp cols test unlink
+SBASE_LIBUTIL := crypt eprintf fshut md5 sha1 sha256 sha512 ealloc strlcpy strlcat reallocarray concat getlines linecmp parseoffset strsep strtonum unescape writeall
+SBASE_LIBUTF := fgetrune fputrune rune utf utftorunestr runetype
 PORTS := $(BUILD)/ports
 SBASE_PATCHES := $(sort $(wildcard ports/sbase/patches/*.patch))
 SBASE_SRC := $(PORTS)/sbase/src
@@ -226,7 +227,9 @@ $(PORTS)/sbase/libutil.a: $(SBASE_SRC)/.patched $(MAUX_SDK)/libmaux.a
 	@mkdir -p $(@D)/obj
 	for f in $(SBASE_LIBUTIL); do \
 	  $(MAUX_LLVM) -Os -ffunction-sections -fdata-sections -c -o $(@D)/obj/$$f.o $(SBASE_SRC)/libutil/$$f.c || exit 1; done
-	rm -f $@ && $(LLVM)/llvm-ar rcs $@ $(addprefix $(@D)/obj/,$(addsuffix .o,$(SBASE_LIBUTIL)))
+	for f in $(SBASE_LIBUTF); do \
+	  $(MAUX_LLVM) -Os -ffunction-sections -fdata-sections -c -o $(@D)/obj/utf_$$f.o $(SBASE_SRC)/libutf/$$f.c || exit 1; done
+	rm -f $@ && $(LLVM)/llvm-ar rcs $@ $(addprefix $(@D)/obj/,$(addsuffix .o,$(SBASE_LIBUTIL))) $(addprefix $(@D)/obj/utf_,$(addsuffix .o,$(SBASE_LIBUTF)))
 $(BIN)/ports/%.bin: $(SBASE_SRC)/.patched $(PORTS)/sbase/libutil.a $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Os -ffunction-sections -fdata-sections -Wl,-Map=$(@:.bin=.map) -o $@ $(SBASE_SRC)/$*.c $(PORTS)/sbase/libutil.a

@@ -80,6 +80,8 @@ int write(int fd, const void *buf, unsigned count)
     const unsigned char *p = buf;
     unsigned left = count, done = 0;
     unsigned char e, k, i, c;
+    if (!count)
+        return 0;
     if (fd >= 3 || (fd >= 0 && (binmask & (1u << fd)))) {
         if ((e = call(SYS_WRITE, fd, (void *)buf, count)) != 0)
             return fail(e);
@@ -107,6 +109,8 @@ int read(int fd, void *buf, unsigned count)
     unsigned char *p = buf;
     unsigned done = 0;
     unsigned char e;
+    if (!count)
+        return 0;
     if (fd >= 3 || (fd >= 0 && (binmask & (1u << fd)))) {
         e = call(SYS_READ, fd, buf, count);
         if (e == MLI_EOF)
@@ -115,8 +119,6 @@ int read(int fd, void *buf, unsigned count)
             return fail(e);
         return rw.trans;
     }
-    if (!count)
-        return 0;
     if (fd != 0) {
         /* Unbuffered text read on non-stdin fd (1/2) */
         unsigned k = count > sizeof tbuf ? sizeof tbuf : count;
