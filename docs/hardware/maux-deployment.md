@@ -37,38 +37,64 @@ Evidence classes follow [maux-architecture.md](../research/maux-architecture.md)
 | A2Pico2 WE | not purchased | one card with SD, Ethernet and radio [V]; a natural VirtIO-65 V2 host | which firmware drives all three at once is unverified; A2Pico has `/IRQ` but no DMA [V] |
 | A2Pico SSC firmware | exists upstream [V] | a second serial port; a candidate for a buffered serial channel | whether it buffers beyond one byte: unverified |
 
-## 3. Slot allocation
+## 3. Slot allocation (revised 2026-12-01, integration)
 
-**The owner's plan** (`machines/owner-iie.json`) fills every slot:
+**Physical connectors and logical slots are different things.**
+- **Connector:** what a card plugs into.
+- **Logical slot:** the address ranges software sees: `$C0n0–$C0nF`
+  registers, the `$Cn00` ROM page, the shared `$C800` window and the
+  slot's `/IRQ` use.
+- **The two can differ:**
+  - an FPGA card can answer another slot's addresses (A2FPGA's
+    Mockingboard at slot 4 from connector 7);
+  - the IIe's internal 80-column firmware takes slot 3's **ROM**
+    space (`$C3xx`, and `$C800` while selected) away from a card in
+    connector 3.
 
-| Slot | Card |
-|---|---|
-| 1 | softSP |
-| 2 | SSC |
-| 3 | internal 80-column |
-| 4 | empty, used by the A2FPGA's virtual Mockingboard |
-| 5 | A2retroNET |
-| 6 | Disk II |
-| 7 | A2FPGA |
+| Logical slot | Connector | Card / function | What maux uses | Verified? |
+|---|---|---|---|---|
+| 1 | 1 | A2Pico softSP (FujiNet SmartPort through the Disk II controller) | ProDOS block units | no [V] |
+| 2 | 2 | **SSC** (moved from 3) | `/dev/ttya0` and gateway; maux finds it by the ROM signature at `$C2xx` | slot 3 works under A2MON [P]; slot 2 untested |
+| 3 | 3 | internal 80-column firmware (ROM space); connector 3 free for a **register-only** card | console | see test V3 |
+| 4 | — (empty) | A2FPGA virtual Mockingboard, answered from connector 7 | timer 1 tick (`MB_SLOT 4` in `timer.s`) | see test V4 |
+| 5 | 5 | A2Pico A2retroNET | boot and storage (`PR#5`) | no [V] |
+| 6 | 6 | Disk II controller (needed by softSP) | — | — |
+| 7 | 7 | A2FPGA (HDMI, Mockingboard emulation) | — | no [V] |
 
-**The Uthernet and any VirtIO-65 card have no slot.** Options:
+**Facts that constrain this** (documented, not yet tested on this
+machine):
+- **ProDOS hides slot-3 card ROM.** ProDOS 8 switches in the IIe's
+  internal 80-column firmware unless a slot-3 card carries all five
+  80-column identification bytes
+  ([ProDOS 8 TN #15](https://prodos8.com/docs/technote/15/)). maux boots
+  through ProDOS, so the SSC's slot-3 ROM is hidden and maux's
+  signature scan can't find it. **This is why the SSC moves to slot 2.**
+- **The switches cover the ROM page only.** The IIe's `SLOTC3ROM`
+  switches select the `$C300` ROM page between internal firmware and
+  the card ([Apple IIGS TN GS/OS #2](https://apple2.gs/technotes/tn-gsos-002)).
+  Slot 3's hardware range is `$C0B0–$C0BF`
+  ([Apple IIe TN #10](https://discmaster.textfiles.com/view/32707/Dev.CD%20Nov%2094.toast/Apple%20II/Essentials/Essentials.sea/Technical.Notes/AIIe/TN.AIIE.010)).
+  Whether a card's `$C0Bx` registers stay usable while the internal
+  firmware owns `$C3xx` isn't stated in the sources found. The
+  register-only plan rests on it, so it's test V3, not an assumption.
 
-1. **Slot 3 for a ROM-less card.** On the IIe the internal 80-column
-   firmware takes slot 3's ROM space (`$C3xx`, and `$C800` while
-   selected) but not its I/O registers (`$C0B0–$C0BF`) [V, standard
-   IIe behaviour; verify on the board]. A card that needs only
-   registers, such as the Uthernet or Uthernet II, can live there.
-   maux would need a driver that doesn't expect slot ROM.
-2. **Consolidate storage:** A2retroNET covers maux's boot and storage
-   needs. softSP + Disk II (slots 1 and 6) exist for FujiNet. If the
-   FujiNet's network services are reached another way, two slots free
-   up.
-3. **A2Pico2 WE** could later absorb storage and Ethernet on one card,
-   behind VirtIO-65's several-devices-per-slot design.
+**Hardware verification tests** (need the lease; each is quick and
+non-destructive):
 
-**Decide now:** keep slot 4 empty (maux needs the Mockingboard there)
-and the SSC in slot 2. **Defer:** the Uthernet and VirtIO-65 slots
-until the Uthernet variant is known and A2retroNET is proven.
+| Test | Procedure | Pass |
+|---|---|---|
+| V3 slot-3 registers under internal firmware | boot ProDOS with the SSC still in connector 3 (internal `$C3` firmware active, confirm by reading `$C300`), then through A2MON read the 6551 status at `$C0B9` and write/read the command register `$C0BA` | status reads a stable non-floating value; command write reads back |
+| V4 virtual slot-4 timer | connector 4 empty, A2FPGA in 7; boot maux; KSTAT `timer_mode` = 2 (VIA); 300 ticks against a host stopwatch; then remove the A2FPGA and confirm `$C404` floats | 59.9 ± 0.5 Hz; nothing else answers at `$C4xx` |
+| V2 SSC in slot 2 | move the SSC to connector 2 (a hardware move: owner approval); boot maux; `/dev/ttya0` opens; 0005 gateway with one credit | maux detects the card; byte-exact `nget` |
+| VI `/IRQ` sharing | with the SSC interrupt switch on (owner approval) and the virtual Mockingboard ticking, run the 0005 receive test | tick rate unchanged; SSC IRQ counters advance; zero overruns at one credit |
+
+**Space for networking.** The plan still has no free connector. If V3
+passes, connector 3 can take a register-only card such as an
+Uthernet; maux then needs a driver that doesn't expect slot ROM. If
+V3 fails, consolidating storage frees connectors 1 and 6: A2retroNET
+alone covers maux's boot and storage, and FujiNet's network functions
+can come through another path. Decide after V3 and after the Uthernet
+variant is identified.
 
 ## 4. Physical risks that emulation hides
 
