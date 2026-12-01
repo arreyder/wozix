@@ -117,6 +117,18 @@ func init() {
 				}
 				return nil
 			}},
+		// SYS_POLL under concurrency: two blocking pollers woken only by
+		// their own pipes, simultaneous readiness, idle poller costs no
+		// CPU, 4 KiB stream under CPU load with no lost wakeup.
+		emuCase{Name: "integ-pollstress", Frames: 6000, Disk: "build/disks/maux-system.po",
+			Env:  []string{"A2_CAPS=off", "A2_KEY_DELAY=1200", "A2_POST_FRAMES=300"},
+			Keys: "pollstress\r",
+			Post: func(r *emu.Result) []string {
+				if !strings.Contains(r.ScreenText(), "PSTRESS OK") {
+					return []string{"screen lacks PSTRESS OK"}
+				}
+				return nil
+			}},
 		// Interprocess and cross-bank costs that decide where native
 		// networking can live (docs/integration/netd-evaluation.md).
 		// Second half repeats the pipe tests with a CPU-bound process.

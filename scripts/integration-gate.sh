@@ -67,7 +67,7 @@ stage maux-upstream  1 os/maux/build.sh check-patched
 stage disks          1 make disks
 if [[ $mode == quick ]]; then
   stage emu-core     1 emu "$emu_core"
-  stage emu-integ    1 emu integ-ipc,integ-demo,integ-files,integ-poll
+  stage emu-integ    1 emu integ-ipc,integ-demo,integ-files,integ-poll,integ-pollstress
 else
   stage net-layout   1 make ssc-net-layout
   stage emu-all      1 emu all

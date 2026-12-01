@@ -302,7 +302,7 @@ $(DISKS)/maux-unix.po: $(DISKS)/maux-patched.po $(PORT_BINS) $(MAUX_UNIX_BINS) $
 # plus the networking programs and fixtures from maux-pool.po and the
 # integration benchmarks. cc65 builds keep their plain names where the Unix
 # image has none; LLVM-MOS builds use the l prefix, as on maux-pool.po.
-MAUX_SYSTEM_EXTRA := ipcbench filestress polltest
+MAUX_SYSTEM_EXTRA := ipcbench filestress polltest pollstress
 .PHONY: maux-system
 maux-system: $(DISKS)/maux-system.po ## Integrated maux image (Unix userland + networking + integration benchmarks)
 $(DISKS)/maux-system.po: $(DISKS)/maux-unix.po $(foreach a,$(MAUX_POOL_APPS),$(BIN)/maux/$(a).bin $(BIN)/maux-llvm/$(a).bin) $(foreach a,$(MAUX_SYSTEM_EXTRA),$(BIN)/maux-llvm/$(a).bin) benchmarks/fixtures/words1k.txt benchmarks/fixtures/rand4k.bin $(TOOLS)/a2disk

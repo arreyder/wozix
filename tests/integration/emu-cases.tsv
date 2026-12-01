@@ -69,3 +69,4 @@ romdump	required
 text80	required	
 integ-files	required	
 integ-poll	required	
+integ-pollstress	required	
