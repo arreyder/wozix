@@ -19,7 +19,7 @@ mkdir -p build/reports
 out=$(mktemp -d build/reports/mos-cmpzero.XXXXXX)
 echo "$out"
 src=tests/compiler/mos-cmpzero
-llvm=toolchains/.install/llvm-mos/bin
+llvm=${LLVM_MOS:-toolchains/.install/llvm-mos/bin}
 cc=toolchains/.install/cc65/bin
 acx=toolchains/.install/bin/acx
 export GOCACHE="${GOCACHE:-$PWD/build/cache/go}"
