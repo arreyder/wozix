@@ -354,6 +354,20 @@ var emuCases = []emuCase{
 			}
 			return bad
 		}},
+	{Name: "maux-sdk-posix2", Frames: 3600, Disk: "build/disks/maux-sdk.po",
+		Env:  []string{"A2_CAPS=off", "A2_KEY_DELAY=1200", "A2_POST_FRAMES=1800"},
+		Keys: "cposix2\r{w:1200}lcposix2\r",
+		Post: func(r *emu.Result) []string {
+			txt := r.ScreenText()
+			var bad []string
+			if n := strings.Count(txt, "CPOSIX2 OK"); n != 2 {
+				bad = append(bad, fmt.Sprintf("CPOSIX2 OK seen %d times, want 2 (cc65, LLVM-MOS)", n))
+			}
+			if strings.Contains(txt, "FAIL") {
+				bad = append(bad, "a check failed (see screen)")
+			}
+			return bad
+		}},
 	// Ports (ports/): sbase sha256sum on a 4 KiB fixture, checked against
 	// the host's own hash of the same file. Also the profile base for
 	// `make profile PROG=maux-sha256sum`.

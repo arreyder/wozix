@@ -133,14 +133,15 @@ $(BIN)/host/bench: $(BENCH_DEPS)
 MAUX_SDK := $(BUILD)/sdk/maux
 MAUX_HDRS := $(shell find sdk/maux/include -name '*.h')
 MAUX_SDK_SRC := $(wildcard sdk/maux/cc65/*.s sdk/maux/common/*.c sdk/maux/common/*.h) sdk/maux/cc65/maux.cfg $(MAUX_HDRS)
-MAUX_SDK_C := fileio env proc dir stat fs posixproc ptime tty getopt str getline bankmem net regex fmemopen
+MAUX_SDK_C := fileio env proc dir stat fs posixproc ptime tty getopt str getline bankmem net regex fmemopen fnmatch libgen kstat posixextra
 MAUX_CC65_INC := -I sdk/maux/include
 MAUX_LLVM_INC := -I sdk/maux/include/llvm -I sdk/maux/include
 $(MAUX_SDK)/maux.lib: $(MAUX_SDK_SRC)
 	@mkdir -p $(MAUX_SDK)/obj
+	# clean rebuild of maux.lib if headers changed
 	cp $(TC)/cc65/share/cc65/lib/none.lib $@.tmp
-	# modules the SDK replaces (fs.c, posixproc.c, str.c); one exporter each
-	$(TC)/cc65/bin/ar65 d $@.tmp chdir.o getcwd.o mkdir.o rmdir.o rename.o unlink.o signal.o raise.o strerror.o
+	# modules the SDK replaces (fs.c, posixproc.c, str.c, posixextra.c); one exporter each
+	$(TC)/cc65/bin/ar65 d $@.tmp chdir.o getcwd.o mkdir.o rmdir.o rename.o unlink.o signal.o raise.o strerror.o system.o
 	for s in crt0 mainargs maux; do \
 	  $(TC)/cc65/bin/ca65 --cpu 65SC02 -I $(TC)/cc65/share/cc65/asminc -o $(MAUX_SDK)/obj/$$s.o sdk/maux/cc65/$$s.s || exit 1; done
 	for c in $(MAUX_SDK_C); do \
@@ -167,7 +168,7 @@ $(BIN)/maux-llvm/%.bin: apps/maux/%.c $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o s
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Os -Wl,-Map=$(@:.bin=.map) -o $@ $<
 
-MAUX_APPS := chello cfile cproc cposix
+MAUX_APPS := chello cfile cproc cposix cposix2
 # programs needing the locally patched kernel (SYS_POOL): maux-pool.po
 MAUX_POOL_APPS := cbank bsort nget rgrep anc ctcp ntperf
 maux-apps: $(foreach a,$(MAUX_APPS),$(BIN)/maux/$(a).bin $(BIN)/maux-llvm/$(a).bin) $(DISKS)/maux-sdk.po
