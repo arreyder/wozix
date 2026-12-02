@@ -54,6 +54,13 @@ The 128-byte pipe atomicity proposal remains a design. The SDK
 advertises `PIPE_BUF = 1`. The [integration evidence](docs/integration/upstream-candidates.md)
 also records the independent TCP peer validation.
 
+Agent 3's SDK qualification extends the register with descriptor validation,
+archive granularity, weak fd-backed stdio, Language Card build identity, and
+the repaired LLVM-MOS sandbox overlay. The errno split overlaps `c1108cb`.
+The weak stdio design is a possible LLVM-MOS SDK contribution. The portable
+overlay and the a2cc cache recovery are lab integration changes.
+[Private SDK qualification register](https://[private-lab-repository])
+
 The root project also contains deliberately licensed decoder ports and
 patches for sbase and A2Pico. Retain their provenance and associated
 source pins. They continue to be reconstructed by the lab's build
