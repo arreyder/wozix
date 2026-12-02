@@ -19,6 +19,16 @@ extern void (*maux_intr_hook)(void);              /* posixproc.c sets it */
 void __fastcall__ maux_rw_reset(int fd);          /* rw.c / maux.s */
 extern signed char maux_fdopen_fd;                /* fileio.c: one-shot open() hijack for fdopen */
 
+/* envinit.c (shared with env.c) */
+extern char *maux_envtab[MAUX_ENV_MAX];
+extern unsigned char maux_envowned[MAUX_ENV_MAX];
+extern unsigned char maux_envcount;
+#ifdef __CC65__
+void maux_env_sync_cc65(void);
+#else
+#define maux_env_sync_cc65() ((void)0)
+#endif
+
 /* MLI call numbers maux forwards (inc/sc.file.equ) */
 #define MLI_CREATE  0xC0
 #define MLI_DESTROY 0xC1

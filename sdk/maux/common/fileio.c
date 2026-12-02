@@ -34,17 +34,8 @@ unsigned char maux_path[65];            /* length-prefixed, 7-bit */
 #define path maux_path
 static unsigned char parm[12];
 
-void (*maux_intr_hook)(void);           /* set by signal(): run handlers on EINTR */
 signed char maux_fdopen_fd = -1;        /* one-shot hijack for fdopen() */
 
-int maux_fail(unsigned char code)
-{
-    OSERROR = code;
-    errno = __osmaperrno(code);
-    if (code == 0xE8 && maux_intr_hook) /* ERR_INTR: a held signal */
-        maux_intr_hook();
-    return -1;
-}
 #define fail maux_fail
 
 static unsigned char isdot(const char *c)  /* "." or ".." component: 1 or 2 */

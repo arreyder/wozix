@@ -6,25 +6,12 @@
 #include <string.h>
 #include "internal.h"
 
-#ifdef __CC65__
-#define OSERROR _oserror
-#else
-extern unsigned char __oserror;
-#define OSERROR __oserror
-#endif
-int __fastcall__ __osmaperrno(unsigned char oserror);
-
 #define SYS_SPAWN 1
 #define SYS_WAIT  3
 #define SYS_PIPE  4
 #define SYS_DUP2  9
 
-static int fail(unsigned char code)
-{
-    OSERROR = code;
-    errno = __osmaperrno(code);
-    return -1;
-}
+#define fail maux_fail
 
 /* maux_syscall_a: low byte = A after the call, bit 8 = carry (error). */
 static int result(unsigned r)
@@ -32,11 +19,6 @@ static int result(unsigned r)
     if (r & 0x100)
         return fail((unsigned char)r);
     return r & 0xFF;
-}
-
-unsigned char maux_oserror(void)
-{
-    return OSERROR;
 }
 
 /* Bytes needed for a NULL-terminated vector's strings and pointers. */

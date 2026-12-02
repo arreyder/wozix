@@ -1,9 +1,11 @@
-/* Map ProDOS MLI and maux error codes to standard errno values.
- * Kept in its own translation unit so cc65's ld65 links only this table
- * when ___mappederrno is referenced from maux.s (read/write), without
- * pulling in fileio.o (open/lseek/maux_mkpath). */
+/* ProDOS MLI and maux error mapping + core error helper.
+ * Kept in its own translation unit so cc65's ld65 links only this small
+ * error module when ___mappederrno, maux_fail(), or maux_oserror() is
+ * referenced, without pulling fileio.o (open/lseek/maux_mkpath) or proc.o. */
 #include <errno.h>
 #include "internal.h"
+
+void (*maux_intr_hook)(void);           /* set by signal(): run handlers on EINTR */
 
 int __fastcall__ __osmaperrno(unsigned char oserror)
 {
@@ -33,4 +35,21 @@ int __fastcall__ __osmaperrno(unsigned char oserror)
     case 0xE4: return EAGAIN;
     }
     return EUNKNOWN;
+}
+
+#ifndef __CC65__
+__attribute__((noinline))
+#endif
+int maux_fail(unsigned char code)
+{
+    OSERROR = code;
+    errno = __osmaperrno(code);
+    if (code == 0xE8 && maux_intr_hook) /* ERR_INTR: a held signal */
+        maux_intr_hook();
+    return -1;
+}
+
+unsigned char maux_oserror(void)
+{
+    return OSERROR;
 }

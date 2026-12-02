@@ -16,26 +16,12 @@
 
 extern char **environ;
 
-pid_t getpid(void)
-{
-    return BANK_ID;
-}
-
 pid_t fork(void)
 {
     unsigned r = maux_syscall_a(SYS_FORK, (void *)0xFFFF);
     if (r & 0x100)
         return maux_fail((unsigned char)r);
     return r & 0xFF;
-}
-
-void _exit(int status)
-{
-    static unsigned char st;
-    st = (unsigned char)status;
-    maux_syscall(2, &st);           /* SYS_EXIT */
-    for (;;)
-        ;
 }
 
 /* ---- wait ---------------------------------------------------------------
