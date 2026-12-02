@@ -80,6 +80,7 @@ else
   stage unix-accept  1 make unix-accept
   stage benchmark    1 make benchmark-check
   stage netbench     0 make netbench-check
+stage sort-latency 0 python3 -I benchmarks/integ/sort-latency.py build/reports/netbench.json
 fi
 column -t -s $'\t' "$tsv" >&2
 echo "integration gate ($mode): $fails required stage(s) failed" >&2
