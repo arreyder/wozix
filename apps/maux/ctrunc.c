@@ -56,6 +56,7 @@ int main(void)
     struct maux_pstat pst;
     struct maux_kstat_proc kp;
     bm_handle h;
+    unsigned char pool_free0 = 0;
     char buf[4];
 
     /* Setup file for T1 / T2 */
@@ -126,7 +127,14 @@ int main(void)
     r = maux_kstat_proc(65, &kp);
     chk(r == -1 && errno == EINVAL, "T6-kstat-65");
 
-    /* T7: bm_alloc 32-bit unsigned wrap (needs 4+ MiB RAMWorks pool) */
+    /* T7: bm_alloc 32-bit unsigned wrap (needs 4+ MiB RAMWorks pool).
+     * The rejection must leave the pool untouched: free banks before and
+     * after must match (integration addition). */
+    {
+        struct maux_kstat_sys k0;
+        chk(maux_kstat_sys(&k0) == 0, "T7-kstat-before");
+        pool_free0 = k0.pool_free;
+    }
     errno = 0;
     h = bm_alloc(0xFFFFFFFFUL);
     chk(h == -1 && errno == ENOMEM, "T7-bmalloc-max");
@@ -137,6 +145,10 @@ int main(void)
     chk(h == -1 && errno == ENOMEM, "T7-bmalloc-wrap");
     if (h >= 0)
         bm_free(h);
+    {
+        struct maux_kstat_sys k1;
+        chk(maux_kstat_sys(&k1) == 0 && k1.pool_free == pool_free0, "T7-pool-unchanged");
+    }
 
     /* T8: read / write with count=0 on invalid fd */
     errno = 0;
