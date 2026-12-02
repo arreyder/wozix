@@ -267,6 +267,16 @@ static NOINLINE void fset(const char *nm, const char *body)
     f->next = funcs; funcs = f;
 }
 
+#ifndef MSH_HOST
+static NOINLINE int msh_seek16(int fd, u16 off)
+{
+    u8 p[5];
+    p[0] = 2; p[1] = (u8)fd;
+    p[2] = (u8)off; p[3] = (u8)(off >> 8); p[4] = 0;
+    return maux_syscall(0xCE, p) == 0 ? 0 : -1;
+}
+#endif
+
 static NOINLINE i8 file_kind(const char *path, u8 *nonempty)
 {
 #ifdef MSH_HOST
@@ -282,7 +292,7 @@ static NOINLINE i8 file_kind(const char *path, u8 *nonempty)
     if (gfi[4] == 0x0F || gfi[7] == 0x0D || gfi[7] == 0x0F) { if (nonempty) *nonempty = 1; return 2; }
     if (nonempty) {
         int fd = open(path, O_RDONLY); *nonempty = 0;
-        if (fd >= 0) { if (lseek(fd, 0, SEEK_END) > 0) *nonempty = 1; close(fd); }
+        if (fd >= 0) { if (read(fd, fbuf, 1) > 0) *nonempty = 1; close(fd); }
     }
     return 1;
 #endif
@@ -336,7 +346,7 @@ static NOINLINE void maux_lc_reload(void)
     u16 rem = (u16)__maux_lc_size, off = 0;
     u8 *dst = (u8 *)__maux_lc_vma, i;
     volatile u8 *lc = (volatile u8 *)0xC08B;
-    if (fd < 0 || lseek(fd, (off_t)((u16)__maux_lc_lma - 0x0800), SEEK_SET) < 0)
+    if (fd < 0 || msh_seek16(fd, (u16)__maux_lc_lma - 0x0800) < 0)
         _exit(126);
     while (rem) {
         int n = read(fd, fbuf, rem > 128 ? 128 : rem);
@@ -644,7 +654,11 @@ static NOINLINE int open_hd(const Redir *r)
 #else
     outs(fd, body); unlink(tmpl);
 #endif
+#ifndef MSH_HOST
+    free(body); msh_seek16(fd, 0); return fd;
+#else
     free(body); lseek(fd, 0, SEEK_SET); return fd;
+#endif
 }
 
 static NOINLINE void restore_sv(SvFd *sv, u8 n)
