@@ -243,20 +243,8 @@ FILE *fdopen(int fd, const char *mode)
     return fp;
 }
 
-int fileno(FILE *fp)
-{
-    int fd;
-    if (!fp) {
-        errno = EBADF;
-        return -1;
-    }
-    fd = *(const signed char *)fp;
-    if (fd < 0 || fd > 7) {
-        errno = EBADF;
-        return -1;
-    }
-    return fd;
-}
+/* fileno() lives in its own archive module (sdk/maux/common/fileno.c) so
+ * callers of fileno() do not transitively pull fdopen/popen -> stdio-full. */
 
 #define POPEN_MAX 4
 static struct {
