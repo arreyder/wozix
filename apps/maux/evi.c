@@ -178,9 +178,12 @@ static void clamp_cx(void)
 
 /* ---- File load / save ---- */
 
+static char edit_nb[MAX_LINE + 1]; /* shared leaf line-staging buffer (replaces 7 disjoint statics) */
+
 static void load_file(const char *path)
 {
-    static char rbuf[256], lbuf[MAX_LINE + 1];
+    static char rbuf[256];
+    char *lbuf = edit_nb;
     int fd = open(path, O_RDONLY);
     int n, i;
     u16 ll = 0;
@@ -379,7 +382,7 @@ static void do_search(const char *pat)
 
 static int subst_one(u16 r, const char *old, const char *rep, u8 glob)
 {
-    static char nb[MAX_LINE + 1];
+    char *nb = edit_nb;
     const char *s = lines[r], *p;
     u16 ol = (u16)strlen(old), rl = (u16)strlen(rep), dl = 0, hits = 0;
     if (!ol) return 0;
@@ -489,7 +492,7 @@ static void do_undo(void)
 
 static void insert_char(char c)
 {
-    static char nb[MAX_LINE + 1];
+    char *nb = edit_nb;
     u16 l = (u16)strlen(lines[cy]);
     if (mode == M_REP && cx < l) {
         lines[cy][cx++] = c;
@@ -505,7 +508,7 @@ static void insert_char(char c)
 
 static void split_line(void)
 {
-    static char nb[MAX_LINE + 1];
+    char *nb = edit_nb;
     const char *cur = lines[cy];
     u16 l = (u16)strlen(cur), ind = 0, tail = (u16)(l - cx);
     if (autoindent) {
@@ -523,7 +526,7 @@ static void split_line(void)
 
 static void backspace_char(void)
 {
-    static char nb[MAX_LINE + 1];
+    char *nb = edit_nb;
     u16 l = (u16)strlen(lines[cy]);
     if (cx > 0) {
         if (mode == M_REP) { --cx; return; }
@@ -702,7 +705,7 @@ int main(int argc, char **argv)
         case 'x': {
             u16 l = (u16)strlen(lines[cy]);
             if (cx < l) {
-                static char nb[MAX_LINE + 1];
+                char *nb = edit_nb;
                 save_undo_line(cy);
                 memcpy(nb, lines[cy], cx);
                 memcpy(nb + cx, lines[cy] + cx + 1, (u16)(l - cx));
@@ -713,7 +716,7 @@ int main(int argc, char **argv)
         }
         case 'J':
             if (cy + 1 < nlines) {
-                static char nb[MAX_LINE + 1];
+                char *nb = edit_nb;
                 u16 l1 = (u16)strlen(lines[cy]), l2 = (u16)strlen(lines[cy + 1]);
                 save_undo_line(cy);
                 if (l1 + l2 + 1 <= MAX_LINE) {

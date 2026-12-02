@@ -66,9 +66,19 @@ typedef uint32_t u32;
 
 /* Static buffers keep heap/stack footprint minimal on 65C02 (~9 KiB total). */
 static u8  z_in[BLK_MAX + 16];
-static u8  z_out[BLK_MAX];
-static u8  io_buf[256];
-static char meta_buf[1024];
+/* z_out (4 KiB) is only used during CHUNK_BIN ZX02 decode (lines 913-918),
+ * strictly disjoint from metadata assembly (meta_buf) and source/diag I/O
+ * (io_buf). Reusing z_out via a union reclaims 1,280 B of BSS for heap. */
+static union {
+    u8 z_out[BLK_MAX];
+    struct {
+        char meta_buf[1024];
+        u8   io_buf[256];
+    } phase;
+} cc_buf;
+#define z_out    (cc_buf.z_out)
+#define meta_buf (cc_buf.phase.meta_buf)
+#define io_buf   (cc_buf.phase.io_buf)
 
 /* ---- Minimal zero-stdio output helpers ---- */
 
