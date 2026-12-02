@@ -126,11 +126,16 @@ static int fill_header(unsigned char *hdr, const char *name, int isdir,
     return 0;
 }
 
+/* Shared non-overlapping I/O buffers in BSS (keeps software stack HWM well
+ * below maux's 2,048 B stack reserve, even during recursive directory archiving). */
+static unsigned char tar_blk[512];
+static unsigned char tar_hdr[512];
+static char tar_name[256];
+
 static int archive_path(int outfd, const char *path)
 {
     struct stat st;
-    unsigned char blk[512];
-    char clean[100];
+    char *clean = (char *)tar_hdr;
     size_t nlen;
     const char *p = path;
 
@@ -139,7 +144,7 @@ static int archive_path(int outfd, const char *path)
     if (!*p)
         return 0;
     nlen = strlen(p);
-    if (nlen >= sizeof clean - 2) {
+    if (nlen >= 98) {
         fprintf(stderr, "tar: path too long: %s\n", path);
         return 1;
     }
@@ -156,13 +161,13 @@ static int archive_path(int outfd, const char *path)
         DIR *d;
         struct dirent *de;
         int ret = 0;
-        if (nlen + 1 >= sizeof clean)
+        if (nlen + 1 >= 100)
             return 1;
         clean[nlen] = '/';
         clean[nlen + 1] = '\0';
-        if (fill_header(blk, clean, 1, 0, (unsigned)st.st_mode) < 0)
+        if (fill_header(tar_blk, clean, 1, 0, (unsigned)st.st_mode) < 0)
             return 1;
-        if (write_full(outfd, blk, 512) < 0) {
+        if (write_full(outfd, tar_blk, 512) < 0) {
             fprintf(stderr, "tar: write error\n");
             return 1;
         }
@@ -190,9 +195,9 @@ static int archive_path(int outfd, const char *path)
     } else {
         int fd;
         unsigned long rem = (unsigned long)st.st_size;
-        if (fill_header(blk, clean, 0, rem, (unsigned)st.st_mode) < 0)
+        if (fill_header(tar_blk, clean, 0, rem, (unsigned)st.st_mode) < 0)
             return 1;
-        if (write_full(outfd, blk, 512) < 0) {
+        if (write_full(outfd, tar_blk, 512) < 0) {
             fprintf(stderr, "tar: write error\n");
             return 1;
         }
@@ -206,14 +211,14 @@ static int archive_path(int outfd, const char *path)
         while (rem > 0) {
             unsigned want = rem > 512 ? 512U : (unsigned)rem;
             int got;
-            memset(blk, 0, 512);
-            got = read_full(fd, blk, want);
+            memset(tar_blk, 0, 512);
+            got = read_full(fd, tar_blk, want);
             if (got < 0) {
                 fprintf(stderr, "tar: read %s: %s\n", path, strerror(errno));
                 close(fd);
                 return 1;
             }
-            if (write_full(outfd, blk, 512) < 0) {
+            if (write_full(outfd, tar_blk, 512) < 0) {
                 fprintf(stderr, "tar: write error\n");
                 close(fd);
                 return 1;
@@ -260,11 +265,12 @@ static int member_wanted(const char *name, char **want, int nwant)
 
 static int read_archive(int infd, int extract, char **want, int nwant)
 {
-    unsigned char hdr[512], blk[512];
+    unsigned char *hdr = tar_hdr;
+    unsigned char *blk = tar_blk;
     int ret = 0;
 
     for (;;) {
-        char name[256];
+        char *name = tar_name;
         unsigned long size, want_sum, got_sum, rem;
         unsigned mode;
         char type;
@@ -378,7 +384,7 @@ int main(int argc, char *argv[])
     const char *arch = NULL;
     const char *chdir_to = NULL;
     int i = 1, fd, ret = 0;
-    unsigned char zeros[512];
+    unsigned char *zeros = tar_blk;
 
     if (argc < 2) {
         fprintf(stderr, "usage: tar -c|-x|-t [-v] [-f file] [-C dir] [path...]\n");
@@ -463,7 +469,7 @@ int main(int argc, char *argv[])
         }
         for (; i < argc; ++i)
             ret |= archive_path(fd, argv[i]);
-        memset(zeros, 0, sizeof zeros);
+        memset(zeros, 0, 512);
         write_full(fd, zeros, 512);
         write_full(fd, zeros, 512);
         if (fd != 1)
