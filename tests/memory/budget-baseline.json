@@ -1,5 +1,5 @@
 {
-  "_comment": "Evidence-backed memory regression thresholds anchored to RC reference 576241c (integration/maux-system 9a6eb35 + llvm-mos-repaired + RC fixes). Checked via: python3 scripts/mem-ledger.py --zx02 --check-budget tests/memory/budget-baseline.json",
+  "_comment": "Re-anchored to integ-rc2 (e1dfa0e: kernel flat 712 B free after patch 0011). Originally anchored to RC reference 576241c (integration/maux-system 9a6eb35 + llvm-mos-repaired + RC fixes). Checked via: python3 scripts/mem-ledger.py --zx02 --check-budget tests/memory/budget-baseline.json",
   "runtime_limits": {
     "sw_stack_reserve_bytes": 2048,
     "sw_stack_warn_max": 1024,
@@ -13,7 +13,7 @@
     "ramworks_4m_pool_banks": 16
   },
   "kernel": {
-    "flat_free": { "baseline": 747, "warn_min": 512, "fail_min": 256 },
+    "flat_free": { "baseline": 712, "warn_min": 512, "fail_min": 256 },
     "kseg_free": { "baseline": 23,  "warn_min": 16,  "fail_min": 0 },
     "lseg_free": { "baseline": 3,   "warn_min": 2,   "fail_min": 0 },
     "kbss_free": { "baseline": 0,   "warn_min": 0,   "fail_min": 0 }
