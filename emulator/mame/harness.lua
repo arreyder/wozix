@@ -297,6 +297,50 @@ if rw_banks then
     function(offset, data, mask) return data & m end)
 end
 
+-- A2_MEMWATCH=1: opt-in external MAME memory observer (zero guest overhead).
+-- Tracks RAMWorks bank switches, distinct active user banks, hardware SP HWM
+-- ($01FF - min_sp), and LLVM-MOS software SP HWM ($BF00 - min_rc01) per bank.
+local memwatch_on = os.getenv("A2_MEMWATCH") == "1"
+local mw_bank = 0
+local mw_switches = 0
+local mw_banks = {}
+local function mw_sample()
+  local altzp = (mem:read_u8(0xc016) & 0x80) ~= 0
+  if not altzp or mw_bank == 0 then return end
+  local pc = cpu.state["PC"].value
+  if pc < 0x0800 or pc >= 0xff00 then return end
+  local b = mw_banks[mw_bank]
+  if not b then
+    b = { samples = 0, min_hw_sp = 0xff, min_sw_sp = 0xbf00, max_sw_sp = 0 }
+    mw_banks[mw_bank] = b
+  end
+  b.samples = b.samples + 1
+  local hwsp = cpu.state["SP"].value & 0xff
+  if hwsp < b.min_hw_sp then b.min_hw_sp = hwsp end
+  -- Read __rc0/__rc1 (LLVM-MOS soft SP) from active ALTZP page; plausible range $8000..$BF00
+  local swsp = mem:read_u8(0x00) | (mem:read_u8(0x01) << 8)
+  if swsp >= 0x8000 and swsp <= 0xbf00 then
+    if swsp < b.min_sw_sp then b.min_sw_sp = swsp end
+    if swsp > b.max_sw_sp then b.max_sw_sp = swsp end
+  else
+    -- cc65 C software stack pointer lives at ZP $80/$81 (first ZP cell of maux.cfg)
+    local ccsp = mem:read_u8(0x80) | (mem:read_u8(0x81) << 8)
+    if ccsp >= 0x9000 and ccsp <= 0xbf00 then
+      if ccsp < b.min_sw_sp then b.min_sw_sp = ccsp end
+      if ccsp > b.max_sw_sp then b.max_sw_sp = ccsp end
+    end
+  end
+end
+if memwatch_on then
+  local mask_m = rw_banks and (rw_banks - 1) or 0x7f
+  A2_MW_TAP = mem:install_write_tap(0xc073, 0xc073, "a2lab_memwatch",
+    function(offset, data, mask)
+      mw_sample()
+      mw_bank = data & mask_m
+      mw_switches = mw_switches + 1
+    end)
+end
+
 -- A2_SSC_FOLLOW_BAUD=N (slot N): retune MAME's null modem whenever the
 -- program writes the slot N 6551 control register. This stands in for the
 -- host changing its FTDI rate during A2MON baud negotiation; over the TCP
@@ -436,6 +480,21 @@ local function capture()
     table.concat(mb), table.concat(marks, ","), table.concat(baud_log, ","), table.concat(sw, ","), table.concat(jl, ",")))
   f2:close()
 
+  if memwatch_on then
+    local parts = {}
+    local n_active = 0
+    for bid, b in pairs(mw_banks) do
+      n_active = n_active + 1
+      parts[#parts + 1] = string.format(
+        '"%d":{"samples":%d,"hw_hwm":%d,"sw_hwm":%d,"min_hw_sp":%d,"min_sw_sp":%d}',
+        bid, b.samples, 256 - b.min_hw_sp, 0xbf00 - b.min_sw_sp, b.min_hw_sp, b.min_sw_sp)
+    end
+    local fm = io.open(out .. "/memwatch.json", "w")
+    fm:write(string.format('{"bank_switches":%d,"distinct_user_banks":%d,"banks":{%s}}\n',
+      mw_switches, n_active, table.concat(parts, ",")))
+    fm:close()
+  end
+
   machine.video:snapshot()
 end
 
@@ -443,6 +502,7 @@ end
 A2_FRAME_SUB = emu.add_machine_frame_notifier(function()
   if done then return end
   frame = frame + 1
+  if memwatch_on then mw_sample() end
   if prof_path and frame == prof_start_frame then prof_on() end
   if prof_path and frame == prof_stop_frame then prof_off() end
   if caps_field then
