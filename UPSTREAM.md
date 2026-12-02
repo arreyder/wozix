@@ -98,3 +98,17 @@ for any report):**
    in use: llvm-mos-sdk v23.4.0 and cc65 V2.19 `2fa92f9`.
 2. Check upstream's current main for an existing fix.
 3. Only with approval: report or contribute, with the reproducer.
+
+## maux: `PRC_PIPE` allocation leak on failure paths (stock maux 1.0)
+
+**Status:** reproduced on unmodified stock maux 1.0 in MAME 0.285; fixed
+locally by patch 0011; **not reported upstream** (owner approval needed).
+
+| Item | Detail |
+|---|---|
+| Upstream | maux v1.0 `599db109a251b7e774198aaeadbb632b77592975`, `src/kernel/process2.s` `PRC_PIPE` |
+| Defect | the routine unwinds only its first two failures. If the write end's fd allocation fails (`PRC_FND_FR_FD`, the caller has exactly one free fd in 3–7), `PALOBJ_W` has already taken a write OFT entry and set `PIPE_WREFS` to 1 with no PCB referring to it: **one OFT slot (of 15) and one pipe slot (of 8) leak for the whole boot**, surviving the caller's exit. `PALOBJ_W` failure and a bad user output address (`PWRPAR_BYTE`) leak the already-bound fds and OFTs for the process lifetime and occupy the caller's fd slots. |
+| Reproduction | `apps/maux/cpipeleak.c` via `scripts/test-pipe-leak.sh --repro-stock` on `third_party/cache/maux-1.0.po`: `CPIPELEAK FAILED` (stolen fd 7 on path A; stolen fds and later `EAGAIN`/`$E1` on path E) |
+| Fix | `third_party/patches/maux/0011-kernel-pipe-atomic-rollback.patch` (Agent 3, `125c36d`, integration `3bc3ea1`; comments rewrapped to the 64-character Merlin limit in integration, code byte-identical): every failure unwinds what was allocated, via `PRC_DEC_OBJ` and `PCLS_ONE_FD`, and leaves through `PRC_FAIL_A`. +35 B flat kernel; no KBSS, KSEG or LSEG change |
+| Regression evidence | `CPIPELEAK OK`, 20 checks × RAMWorks 1, 2, 4 and 8 MiB (five failure paths, a nine-child cross-exit, post-failure recovery); gate stage `pipe-leak` |
+| Integration review | the unwind order is safe: `PCLS_ONE_FD` and `PRC_DEC_OBJ` don't touch `PRC_PARM`, so the read fd saved at `PRC_PARM+2` survives the write-end close ([review notes](docs/integration/rc2-review.md)) |

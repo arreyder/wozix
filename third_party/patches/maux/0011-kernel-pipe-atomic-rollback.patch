@@ -1,4 +1,4 @@
-From ded45afa6d278f6db59b99c9d03f66e739b650c8 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Tue, 1 Dec 2026 19:07:02 -0600
 Subject: [PATCH] kernel: unwind PRC_PIPE atomically on all allocation and
@@ -96,7 +96,7 @@ index 478e3eb..ad6efa3 100644
  | 33 | src/kernel/procfile.s | PRC_CREAT | code |
  | 39 | src/kernel/procfile.s | PRC_UNLINK | code |
 diff --git a/src/kernel/process2.s b/src/kernel/process2.s
-index a17c699..153894b 100644
+index a17c699..a9b8dcc 100644
 --- a/src/kernel/process2.s
 +++ b/src/kernel/process2.s
 @@ -669,13 +669,17 @@ PRC_PIPE
@@ -139,7 +139,7 @@ index a17c699..153894b 100644
              jsr   PALOBJ_W
              bcc   :objwok
 -            rts
-+            lda   #ERR_AGAIN             ;unwind read fd + OFT + pipe
++            lda   #ERR_AGAIN             ;unwind read end
 +            bra   :unw_r
  :objwok     sta   P_OBJ
              jsr   PRC_FND_FR_FD
@@ -147,8 +147,8 @@ index a17c699..153894b 100644
 -            lda   #ERR_INVAL
 -            jsr   PRC_FAIL_A
 -            rts
-+            jsr   PRC_DEC_OBJ            ;drop orphaned write OFT first
-+            lda   #ERR_INVAL             ;then unwind read fd + OFT + pipe
++            jsr   PRC_DEC_OBJ            ;drop orphan write OFT
++            lda   #ERR_INVAL             ;then the read end
 +            bra   :unw_r
  :fdwok      sta   PRC_PARM+3             ;write fd result
              lda   P_OBJ
@@ -169,22 +169,19 @@ index a17c699..153894b 100644
 -            rts
 -:woutok     jsr   PRC_RET_OK0
 -            rts
-+:unw_rw     lda   PRC_PARM+3             ;unwind write fd + write OFT
++:unw_rw     lda   PRC_PARM+3             ;close write fd
 +            sta   P_FD
 +            lda   K_CURPID
 +            sta   P_PID
 +            jsr   PCLS_ONE_FD
 +            lda   #ERR_INVAL
-+:unw_r      pha                          ;preserve error across PCLS_ONE_FD
-+            lda   PRC_PARM+2             ;unwind read fd + read OFT + pipe
++:unw_r      pha                          ;keep error code
++            lda   PRC_PARM+2             ;close read fd
 +            sta   P_FD
 +            lda   K_CURPID
 +            sta   P_PID
 +            jsr   PCLS_ONE_FD
 +            pla
-+            jmp   PRC_FAIL_A             ;set error + restore caller bank
++            jmp   PRC_FAIL_A             ;error + caller bank
 +:woutok     jmp   PRC_RET_OK0
  
--- 
-2.53.0
-
