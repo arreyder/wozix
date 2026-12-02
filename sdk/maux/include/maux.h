@@ -77,6 +77,29 @@ int maux_dup2(int oldfd, int newfd);
 int __fastcall__ maux_set_binary(int fd, int on);
 int __fastcall__ maux_get_binary(int fd);
 
+/* ---- readiness polling (SYS_POLL, call 30, patch 0010) -----------------
+ * maux_poll: wait for any descriptor in mask (bit n = fd n, fds 0-7) to
+ * become ready, or until the 32-bit absolute 60 Hz tick deadline is
+ * reached (deadline == 0 means no timeout: block until ready or signal).
+ * For a non-blocking readiness check, pass the current tick count (e.g.
+ * from maux_tick()).
+ *
+ * Ready conditions (kernel v1, procpoll.s):
+ *   - pipe read end: bytes buffered OR no writer remaining (EOF)
+ *   - /dev/ttya0 (SSC): receive ring non-empty
+ *   - /dev/null, regular files, block devices, pipe write ends: always ready
+ *   - console tty or closed fd: fails with -1, errno = EINVAL
+ *     (maux_oserror() == MAUX_ERR_INVAL); no partial result.
+ *   - kernel without patch 0010 (or timer disabled with nonzero deadline):
+ *     fails with -1, errno = ENOSYS (maux_oserror() == MAUX_ERR_NOSYS).
+ *   - held signal while blocked: dispatches signal handlers and returns -1,
+ *     errno = EINTR (maux_oserror() == MAUX_ERR_INTR).
+ *
+ * Returns: bitmask of ready fds (1..255), 0 if the deadline passed with no
+ * descriptor ready, or -1 on error with errno and maux_oserror() set. */
+#define MAUX_POLL_FD(fd) ((unsigned char)(1u << (fd)))
+int maux_poll(unsigned char mask, unsigned long deadline);
+
 /* ---- directories -------------------------------------------------------
  * A ProDOS directory read through maux (OPEN + READ of 512-byte blocks,
  * docs/SYSCALL.md item 7). Deleted entries and the header are skipped;

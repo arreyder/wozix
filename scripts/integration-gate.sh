@@ -52,13 +52,13 @@ emu() { # comma-separated cases, or "all"
     done
   fi
 }
-emu_core=maux,maux-procs-patched,maux-sdk,maux-sdk-proc,maux-sdk-posix,maux-sdk-posix2,maux-msh,maux-sysadmin,maux-ports,maux-bsort,maux-net,maux-tcp,a2mon,a2mon-nmos,a2mon-top,a2mon-hs-115200,a2mon-hs-19200-engine
+emu_core=maux,maux-procs-patched,maux-sdk,maux-sdk-proc,maux-sdk-posix,maux-sdk-posix2,maux-sdk-poll-stock,maux-sdk-poll-patched,maux-msh,maux-sysadmin,maux-ports,maux-bsort,maux-net,maux-tcp,a2mon,a2mon-nmos,a2mon-top,a2mon-hs-115200,a2mon-hs-19200-engine
 
 stage third-party    1 make third-party
 stage maux-image     1 os/maux/build.sh patched
 stage syscalls       1 python3 -I scripts/check-syscall-registry.py
 stage kernel-budget  1 python3 -I scripts/check-kernel-budget.py
-stage build          1 make tools host firmware maux-unix ports maux-system iipix-demo "$ROOT/build/bin/firmware/a2mon-ssc-streams-s3.bin" "$ROOT/build/disks/maux-netd.po"
+stage build          1 make tools host firmware maux-unix ports maux-system iipix-demo maux-poll-images "$ROOT/build/bin/firmware/a2mon-ssc-streams-s3.bin" "$ROOT/build/disks/maux-netd.po"
 stage go-test        1 go test -count=1 ./...
 stage compiler       1 python3 -I tests/compiler/mos-comparisons/run.py --require-correct --llvm "$ROOT/toolchains/.install/llvm-mos-repaired/bin"
 stage go-vet         1 go vet ./...
@@ -69,8 +69,12 @@ stage disks          1 make disks
 if [[ $mode == quick ]]; then
   stage emu-core     1 emu "$emu_core"
   stage emu-integ    1 emu integ-ipc,integ-demo,integ-files,integ-poll,integ-pollstress
+  stage emu-dev      1 emu maux-dev-e2e
 else
   stage net-layout   1 make ssc-net-layout
+  stage lc-build-id  1 python3 -I scripts/test-lc-build-id.py
+  stage pipe-leak    1 scripts/test-pipe-leak.sh
+  stage tar-safety   1 scripts/test-tar-safety.sh
   stage emu-all      1 emu all
   stage difftest     1 make difftest
   stage unix-accept  1 make unix-accept

@@ -22,7 +22,9 @@ ln -s lld "$out/bin/ld.lld"
 for platform in sim common apple2; do
     ln -s clang "$out/bin/mos-$platform-clang"
 done
+# a2cc mounts this directory alone at /toolchain. Keep the pinned SDK
+# runtime and tools inside that mount so its host paths are unnecessary.
 for tool in llvm-ar llvm-nm llvm-objdump llvm-size mos-sim; do
-    ln -s "$sdk/bin/$tool" "$out/bin/$tool"
+    cp --reflink=auto -L "$sdk/bin/$tool" "$out/bin/$tool"
 done
-ln -s "$sdk/lib" "$sdk/mos-platform" "$out/"
+cp -a --reflink=auto "$sdk/lib" "$sdk/mos-platform" "$out/"

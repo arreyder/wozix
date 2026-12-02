@@ -140,25 +140,16 @@ failed:
 }
 
 #ifdef NETD_BENCH_POLL
-/* The candidate kernel's existing SYS_POLL (30) ABI. This probe only
- * requests a deadline when a retransmission is outstanding. The pipe
+/* Wait on the RPC pipe or the next retransmission deadline. The pipe
  * peer has no unsolicited packets or device readiness to subscribe to. */
 static int read_request(void)
 {
-    unsigned long deadline;
-    unsigned result;
-    unsigned char args[5];
+    int ready;
     while (socket_pending()) {
-        deadline = last_tick + 6UL;
-        args[0] = 1; /* fd 0 */
-        args[1] = (unsigned char)deadline;
-        args[2] = (unsigned char)(deadline >> 8);
-        args[3] = (unsigned char)(deadline >> 16);
-        args[4] = (unsigned char)(deadline >> 24);
-        result = maux_syscall_a(30, args);
-        if (result & 0x100)
+        ready = maux_poll(MAUX_POLL_FD(0), last_tick + 6UL);
+        if (ready < 0)
             return -1;
-        if (result)
+        if (ready != 0)
             break;
         BENCH_MARK(TIMER_WAKE);
         if (update_time() < 0)

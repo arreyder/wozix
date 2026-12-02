@@ -72,11 +72,12 @@ Record (5 + len bytes):
 
 ## 3. Content-Addressed Caching & Build Provenance
 
-Every valid request produces a deterministic `BuildID` (first 16 lowercase hex chars of the SHA-256 of the canonical build key):
+Once the selected compiler version has been resolved, a valid request has a deterministic `BuildID`, the first 16 lowercase hex characters of SHA-256 of the canonical build key.
 
 ```
 Key inputs:
   - protocol_version ("a2cc-v1")
+  - cache policy ("successful-artifacts-v1")
   - compiler ("llvm-mos" | "cc65")
   - compiler_version (captured from pinned toolchain binary --version)
   - sdk_fingerprint (SHA-256 of sdk/maux/include/** + maux.lib + libmaux.a + crt0*.o)
@@ -84,7 +85,18 @@ Key inputs:
   - sorted list of (relative_path, sha256(file_bytes)) for every source/header
 ```
 
-On cache hit, the server skips invoking the toolchain completely and serves the cached `output.bin`, `diag.txt`, `output.map`, `output.s`, and `meta.json` with `cache_hit = 1`.
+After resolving the compiler version, a cache hit serves the existing binary,
+diagnostics, and requested artifacts with `cache_hit = 1`. Only successful
+builds with their requested artifacts enter the cache. Failure metadata labels
+source diagnostics and recognized setup, resource, and termination failures.
+Both compilers and their launchers can use the same exit code for different
+failures, so the server retries even ordinary source errors on resubmission.
+A failed compiler version probe is also retried on the next request.
+
+The cache-policy field creates new BuildIDs for new requests. Earlier records
+remain readable by the inspection tools. Legacy negative records cannot
+intercept a retry after an upgrade, and the first successful build populates
+the new key without clearing the old cache.
 
 **Host cache directory layout (`-cache DIR`, default `build/a2cc-cache`):**
 

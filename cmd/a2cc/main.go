@@ -72,7 +72,7 @@ func main() {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
-		fmt.Printf("a2cc listening on tcp://%s (sdk=%s cache=%s)\n", l.Addr().String(), svc.SDKHash(), *cacheDir)
+		fmt.Printf("a2cc listening on tcp://%s (sdk=%s cache=%s sandbox=bwrap+prlimit)\n", l.Addr().String(), svc.SDKHash(), *cacheDir)
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer cancel()
 		if err := svc.Serve(ctx, l); err != nil {

@@ -292,6 +292,5 @@ unsigned char __fastcall__ SYSREMOVE(const char *name)
     return maux_syscall(SYS_UNLINK, parm);
 }
 
-/* __osmaperrno lives in oserrno.c: its own module, so a program that only
- * needs the error mapping (cc65 write/read via ___mappederrno) does not link
- * all of fileio.o and what fileio.o references. */
+/* __osmaperrno lives in osmaperrno.c (its own module): ___mappederrno in the
+ * cc65 read/write paths must not pull in all of fileio.o. */

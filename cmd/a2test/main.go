@@ -384,6 +384,8 @@ var emuCases = []emuCase{
 			}
 			return bad
 		}},
+	mauxSDKPollCase("stock", "NOSYS 1 checks (OK)"),
+	mauxSDKPollCase("patched", "OK 25 checks"),
 	// Interactive msh (apps/maux/msh.c): launches msh interactively, tests
 	// prompt, arithmetic, pipeline, and clean exit back to stock sh.
 	{Name: "maux-msh", Frames: 3600, Disk: "build/disks/maux-unix.po",

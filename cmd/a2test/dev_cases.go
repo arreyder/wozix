@@ -19,6 +19,28 @@ import (
 	"apple2-lab/internal/prof"
 )
 
+func mauxSDKPollCase(kernel, expected string) emuCase {
+	return emuCase{
+		Name: "maux-sdk-poll-" + kernel, Frames: 5400,
+		Disk: "build/disks/maux-poll-" + kernel + ".po",
+		Env:  []string{"A2_CAPS=off", "A2_KEY_DELAY=1200", "A2_POST_FRAMES=2100"},
+		Keys: "cpoll; echo POLL-CC=$?\r{w:1800}lcpoll; echo POLL-LLVM=$?\r",
+		Post: func(r *emu.Result) []string {
+			var bad []string
+			text := r.ScreenText()
+			for _, want := range []string{"CPOLL cc65 " + expected, "CPOLL llvm " + expected, "POLL-CC=0", "POLL-LLVM=0"} {
+				if !strings.Contains(text, want) {
+					bad = append(bad, fmt.Sprintf("screen lacks %q", want))
+				}
+			}
+			if strings.Contains(text, "FAIL") {
+				bad = append(bad, "poll probe printed a failure marker")
+			}
+			return bad
+		},
+	}
+}
+
 // startA2CCFixture runs the real Linux cross-compilation service (ccsvc) on a
 // loopback TCP socket bridged into MAME's emulated 6551 SSC via a2netgw.
 func startA2CCFixture(ctx context.Context, o *emu.Options) (*tcpFixture, error) {
