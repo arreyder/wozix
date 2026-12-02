@@ -20,6 +20,16 @@ records destination and history review status.
 | [FujiNet tnfsd](https://github.com/FujiNetWIFI/tnfsd) | MIT base `f32f49c65a90be4fdeeb920128b3513a9ed29f91`. `exp/apple2-lab-patch` at `3226d29d863a25d7e22df513ea17540279e11731`. [Bind-address patch](third_party/patches/tnfsd/) | Complete staged history scanned. The Linux build succeeded and its usage displays the bind-address option. Historical MIT service executables are part of upstream history. The two reviewed refs are published in the verified [private repository](https://[private-repository]) and passed a fresh-clone integrity check. |
 | [ii-pix](https://github.com/KrisKennaway/ii-pix) | BSD-2-Clause base `f55e878b8eb2643d040c683110e263074f0c8ab6`. `exp/apple2-lab-patch` at `58c79b5ced3c781b6649e1ace64727f4847e2539`. [Lazy import patch](third_party/patches/ii-pix/) | Keep the one-file lazy-import change as a pinned lab patch. A full mirror would require tracing historical example disk images and their derivatives to their licenses. |
 
+## Secondary emulator candidates
+
+The [differential suite](docs/research/secondary-emulator.md) adds an
+independent Apple2TS timing witness to MAME E9 and quantifies a separate
+VIA timer difference. Preserve the E9 patch and attach the paired timing
+results for owner review. Keep the VIA result as a hardware-verification
+candidate. Apple2TS could expose a supported frame step and snapshot API
+for headless tests. Upstream maux could clarify how to run its referenced
+`check-apple2ts` target or guard the cross-check when the recipe is absent.
+
 ## tnfsd bind-address candidate
 
 Review the standalone [private comparison](https://[private-repository])

@@ -1,0 +1,311 @@
+{
+  "provenance": {
+    "images": {
+      "maux-system.po": "2f00aa876a3742b81953f737756fa0a1158e26e4ef384a58bd18daa229cafd4a",
+      "maux-sdk.po": "733a16b50316aa0a9e0f810677aa372a8b5e91e64345b2e191fea95b43084bfb"
+    },
+    "mameImage": "sha256:c4f4a89961f2cb1b21b4c94373dbb02f5fe6853b314ad2340f19412154d7c2db",
+    "mameVersion": "0.285 (unknown)",
+    "apple2tsTree": "6b94cf82cdce90b10998bfeb58c72a32dc248856",
+    "nodeVersion": "v22.22.1",
+    "probeSha256": "a9913bb2c03d01c72e86b1aa326622dccc8f0e2cd1df72e309e3d139cd459e0d"
+  },
+  "probe": {
+    "apple2ts": {
+      "complete": true,
+      "cycles": [
+        6,
+        6,
+        6,
+        6,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        4,
+        3
+      ],
+      "values": [
+        2,
+        64,
+        2,
+        64,
+        2,
+        64,
+        2,
+        64,
+        130,
+        128,
+        129,
+        0
+      ],
+      "flags": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        128,
+        128,
+        128,
+        75
+      ],
+      "lc": [
+        161,
+        178,
+        161,
+        143,
+        143
+      ],
+      "banks": [
+        17,
+        34,
+        51,
+        171
+      ],
+      "irq": [
+        1,
+        4,
+        192,
+        8
+      ],
+      "irqCycles": 166
+    },
+    "mame": {
+      "complete": true,
+      "cycles": [
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        4,
+        3
+      ],
+      "values": [
+        2,
+        64,
+        2,
+        64,
+        2,
+        64,
+        2,
+        64,
+        130,
+        128,
+        129,
+        0
+      ],
+      "flags": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        128,
+        128,
+        128,
+        75
+      ],
+      "lc": [
+        161,
+        178,
+        161,
+        143,
+        143
+      ],
+      "banks": [
+        17,
+        34,
+        51,
+        171
+      ],
+      "irq": [
+        1,
+        4,
+        192,
+        8
+      ],
+      "irqCycles": 169
+    }
+  },
+  "comparison": {
+    "instructionCycles": {
+      "ASL abs,X": {
+        "apple2ts": 6,
+        "mame": 7
+      },
+      "LSR abs,X": {
+        "apple2ts": 6,
+        "mame": 7
+      },
+      "ROL abs,X": {
+        "apple2ts": 6,
+        "mame": 7
+      },
+      "ROR abs,X": {
+        "apple2ts": 6,
+        "mame": 7
+      },
+      "ASL abs,X crossed": {
+        "apple2ts": 7,
+        "mame": 7
+      },
+      "LSR abs,X crossed": {
+        "apple2ts": 7,
+        "mame": 7
+      },
+      "ROL abs,X crossed": {
+        "apple2ts": 7,
+        "mame": 7
+      },
+      "ROR abs,X crossed": {
+        "apple2ts": 7,
+        "mame": 7
+      },
+      "INC abs,X": {
+        "apple2ts": 7,
+        "mame": 7
+      },
+      "DEC abs,X": {
+        "apple2ts": 7,
+        "mame": 7
+      },
+      "LDA abs,X": {
+        "apple2ts": 4,
+        "mame": 4
+      },
+      "ADC decimal immediate": {
+        "apple2ts": 3,
+        "mame": 3
+      }
+    },
+    "observedDifferences": [
+      {
+        "case": "ASL abs,X",
+        "apple2ts": 6,
+        "mame": 7
+      },
+      {
+        "case": "LSR abs,X",
+        "apple2ts": 6,
+        "mame": 7
+      },
+      {
+        "case": "ROL abs,X",
+        "apple2ts": 6,
+        "mame": 7
+      },
+      {
+        "case": "ROR abs,X",
+        "apple2ts": 6,
+        "mame": 7
+      },
+      {
+        "case": "VIA T1 start-to-ISR markers",
+        "apple2ts": 166,
+        "mame": 169
+      }
+    ]
+  },
+  "diskCases": {
+    "shell": {
+      "apple2ts": {
+        "hostSeconds": 1.9674110490595922,
+        "guestCycles": 37663653,
+        "pc": 41138,
+        "checks": {
+          "maux 1.0 (apple2e)": true,
+          "maux apple2e 1.0 1.0 65c02": true,
+          "A2Q-EXIT:7": true,
+          "A2Q-PAYLOAD": true
+        },
+        "savedFileHex": "c1b2d1add0c1d9cccfc1c48d"
+      },
+      "mame": {
+        "hostSeconds": 2.067455976968631,
+        "guestFrames": 3108,
+        "pc": 289,
+        "checks": {
+          "maux 1.0 (apple2e)": true,
+          "maux apple2e 1.0 1.0 65c02": true,
+          "A2Q-EXIT:7": true,
+          "A2Q-PAYLOAD": true
+        },
+        "savedFileHex": "c1b2d1add0c1d9cccfc1c48d"
+      }
+    },
+    "poll": {
+      "apple2ts": {
+        "hostSeconds": 1.5666828289395198,
+        "guestCycles": 30679060,
+        "pc": 41138,
+        "checks": {
+          "POLL ready r=8": true,
+          "POLL select r=32 (want 32)": true,
+          "POLL eof r=32": true,
+          "POLL closed r=-225": true,
+          "POLL tty r=-225": true,
+          "POLLTEST OK": true
+        },
+        "roundTripTicks": 129,
+        "timeoutTicks": 30,
+        "wakeTicks": 20
+      },
+      "mame": {
+        "hostSeconds": 1.71673490293324,
+        "guestFrames": 2400,
+        "pc": 41138,
+        "checks": {
+          "POLL ready r=8": true,
+          "POLL select r=32 (want 32)": true,
+          "POLL eof r=32": true,
+          "POLL closed r=-225": true,
+          "POLL tty r=-225": true,
+          "POLLTEST OK": true
+        },
+        "roundTripTicks": 128,
+        "timeoutTicks": 30,
+        "wakeTicks": 20
+      }
+    },
+    "pipe": {
+      "apple2ts": {
+        "hostSeconds": 5.072473702952266,
+        "guestCycles": 114491416,
+        "pc": 38308,
+        "checks": {
+          "CPOSIX2 OK 51 checks": true,
+          "A2Q-CC:0": true,
+          "CPOSIX2 OK 54 checks": true,
+          "A2Q-LLVM:0": true
+        }
+      },
+      "mame": {
+        "hostSeconds": 4.020883744000457,
+        "guestFrames": 7201,
+        "pc": 38308,
+        "checks": {
+          "CPOSIX2 OK 51 checks": true,
+          "A2Q-CC:0": true,
+          "CPOSIX2 OK 54 checks": true,
+          "A2Q-LLVM:0": true
+        }
+      }
+    }
+  },
+  "failures": []
+}
