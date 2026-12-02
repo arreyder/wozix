@@ -22,7 +22,13 @@ import (
 // startA2CCFixture runs the real Linux cross-compilation service (ccsvc) on a
 // loopback TCP socket bridged into MAME's emulated 6551 SSC via a2netgw.
 func startA2CCFixture(ctx context.Context, o *emu.Options) (*tcpFixture, error) {
-	cacheDir := p("build", "a2cc-e2e-cache")
+	// One fresh cache per run: cases run concurrently (emu -j), and a shared
+	// cache let one case's compile turn another's expected miss into a hit.
+	// (Not inside o.OutDir: the emulator run recreates that directory.)
+	if o.OutDir == "" {
+		return nil, fmt.Errorf("a2cc fixture: no output directory to name its cache")
+	}
+	cacheDir := p("build", "a2cc-e2e-cache", filepath.Base(o.OutDir))
 	_ = os.RemoveAll(cacheDir)
 	svc, err := ccsvc.New(ccsvc.Config{
 		Root:     root,
