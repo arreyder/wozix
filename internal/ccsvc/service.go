@@ -26,16 +26,18 @@ import (
 
 // Config configures the Linux-hosted cross-compilation service.
 type Config struct {
-	Root        string        // apple2-lab worktree root (contains sdk/maux, toolchains/.install, build/sdk/maux)
-	CacheDir    string        // persistent content-addressed build cache directory
-	SharedRoot  string        // optional root directory for shared-filesystem direct publish
-	TempDir     string        // optional parent dir for ephemeral per-job workspaces (default os.TempDir)
-	Timeout     time.Duration // per-job compile timeout (default 30s)
-	ReadTimeout time.Duration // max time to read a request stream on TCP (default 15s)
-	MaxJobs     int           // max concurrent compilations (default 4)
-	MaxQueue    int           // max queued unique compile requests waiting behind MaxJobs (0 = default 4*MaxJobs; <0 = 0 queue slots)
-	MaxConns    int           // max concurrent TCP connections in Serve (default max(2*(MaxJobs+MaxQueue), 32))
-	Sandbox     SandboxLimits // Linux namespace + rlimit sandbox settings (fail-closed)
+	Root            string        // apple2-lab worktree root (contains sdk/maux, toolchains/.install, build/sdk/maux)
+	CacheDir        string        // persistent content-addressed build cache directory
+	MaxCacheBytes   int64         // max total on-disk build cache bytes (0 = default 128 MiB; <0 = unbounded)
+	MaxCacheEntries int           // max cached builds (0 = default 512; <0 = unbounded)
+	SharedRoot      string        // optional root directory for shared-filesystem direct publish
+	TempDir         string        // optional parent dir for ephemeral per-job workspaces (default os.TempDir)
+	Timeout         time.Duration // per-job compile timeout (default 30s)
+	ReadTimeout     time.Duration // max time to read a request stream on TCP (default 15s)
+	MaxJobs         int           // max concurrent compilations (default 4)
+	MaxQueue        int           // max queued unique compile requests waiting behind MaxJobs (0 = default 4*MaxJobs; <0 = 0 queue slots)
+	MaxConns        int           // max concurrent TCP connections in Serve (default max(2*(MaxJobs+MaxQueue), 32))
+	Sandbox         SandboxLimits // Linux namespace + rlimit sandbox settings (fail-closed)
 }
 
 // BuildMeta is the persistent provenance record stored at <cache>/<build_id>/meta.json.
@@ -68,26 +70,31 @@ type BuildMeta struct {
 
 // Stats tracks service-level request, concurrency, and cache counters.
 type Stats struct {
-	Requests     int64 `json:"requests"`
-	CacheHits    int64 `json:"cache_hits"`
-	Compiles     int64 `json:"compiles"`
-	Failures     int64 `json:"failures"`
-	Rejected     int64 `json:"rejected"`
-	Busy         int64 `json:"busy"`
-	Deduplicated int64 `json:"deduplicated"`
-	Cancelled    int64 `json:"cancelled"`
-	ActiveJobs   int   `json:"active_jobs"`
-	QueuedJobs   int   `json:"queued_jobs"`
-	ActiveConns  int   `json:"active_conns"`
+	Requests       int64 `json:"requests"`
+	CacheHits      int64 `json:"cache_hits"`
+	Compiles       int64 `json:"compiles"`
+	Failures       int64 `json:"failures"`
+	Rejected       int64 `json:"rejected"`
+	Busy           int64 `json:"busy"`
+	Deduplicated   int64 `json:"deduplicated"`
+	Cancelled      int64 `json:"cancelled"`
+	ActiveJobs     int   `json:"active_jobs"`
+	QueuedJobs     int   `json:"queued_jobs"`
+	ActiveConns    int   `json:"active_conns"`
+	CacheEntries   int   `json:"cache_entries"`
+	CacheBytes     int64 `json:"cache_bytes"`
+	CacheEvictions int64 `json:"cache_evictions"`
+	CacheCorrupt   int64 `json:"cache_corrupt_swept"`
 }
 
 // inflightBuild coordinates singleflight deduplication of simultaneous
 // uncached requests sharing an identical BuildID.
 type inflightBuild struct {
-	done    chan struct{}
-	resp    *Response
-	waiters int
-	cancel  context.CancelFunc
+	done      chan struct{}
+	resp      *Response
+	metaBytes []byte
+	waiters   int
+	cancel    context.CancelFunc
 }
 
 // Service executes validated cross-compilations using pinned cc65 and LLVM-MOS
@@ -98,6 +105,7 @@ type Service struct {
 	maxQueue int
 	maxConns int
 	sandbox  *sandboxRunner
+	cache    *buildCache
 	sem      chan struct{}
 	queueSem chan struct{}
 	connSem  chan struct{}
@@ -150,7 +158,20 @@ func New(cfg Config) (*Service, error) {
 	if cfg.CacheDir == "" {
 		cfg.CacheDir = filepath.Join(absRoot, "build", "a2cc-cache")
 	}
-	if err := os.MkdirAll(cfg.CacheDir, 0o755); err != nil {
+	maxCacheBytes := cfg.MaxCacheBytes
+	if maxCacheBytes == 0 {
+		maxCacheBytes = DefaultMaxCacheBytes
+	} else if maxCacheBytes < 0 {
+		maxCacheBytes = 0
+	}
+	maxCacheEntries := cfg.MaxCacheEntries
+	if maxCacheEntries == 0 {
+		maxCacheEntries = DefaultMaxCacheEntries
+	} else if maxCacheEntries < 0 {
+		maxCacheEntries = 0
+	}
+	cache, err := newBuildCache(cfg.CacheDir, maxCacheBytes, maxCacheEntries)
+	if err != nil {
 		return nil, err
 	}
 	if cfg.SharedRoot != "" {
@@ -205,6 +226,7 @@ func New(cfg Config) (*Service, error) {
 		maxQueue:   maxQueue,
 		maxConns:   maxConns,
 		sandbox:    sandbox,
+		cache:      cache,
 		sem:        make(chan struct{}, cfg.MaxJobs),
 		queueSem:   make(chan struct{}, cfg.MaxJobs+maxQueue),
 		connSem:    make(chan struct{}, maxConns),
@@ -238,23 +260,30 @@ func sweepOrphanJobDirs(tempDir string) {
 
 func (s *Service) SDKHash() string { return s.sdkHash }
 
-func (s *Service) MaxJobs() int  { return s.cfg.MaxJobs }
-func (s *Service) MaxQueue() int { return s.maxQueue }
-func (s *Service) MaxConns() int { return s.maxConns }
+func (s *Service) MaxJobs() int           { return s.cfg.MaxJobs }
+func (s *Service) MaxQueue() int          { return s.maxQueue }
+func (s *Service) MaxConns() int          { return s.maxConns }
+func (s *Service) MaxCacheBytes() int64   { return s.cache.MaxBytes() }
+func (s *Service) MaxCacheEntries() int   { return s.cache.MaxEntries() }
 
 func (s *Service) Stats() Stats {
+	cs := s.cache.Stats()
 	return Stats{
-		Requests:     s.reqs.Load(),
-		CacheHits:    s.hits.Load(),
-		Compiles:     s.compiles.Load(),
-		Failures:     s.fails.Load(),
-		Rejected:     s.rejected.Load(),
-		Busy:         s.busy.Load(),
-		Deduplicated: s.dedups.Load(),
-		Cancelled:    s.cancelled.Load(),
-		ActiveJobs:   int(s.activeJobs.Load()),
-		QueuedJobs:   int(s.queuedJobs.Load()),
-		ActiveConns:  int(s.activeConns.Load()),
+		Requests:       s.reqs.Load(),
+		CacheHits:      s.hits.Load(),
+		Compiles:       s.compiles.Load(),
+		Failures:       s.fails.Load(),
+		Rejected:       s.rejected.Load(),
+		Busy:           s.busy.Load(),
+		Deduplicated:   s.dedups.Load(),
+		Cancelled:      s.cancelled.Load(),
+		ActiveJobs:     int(s.activeJobs.Load()),
+		QueuedJobs:     int(s.queuedJobs.Load()),
+		ActiveConns:    int(s.activeConns.Load()),
+		CacheEntries:   cs.Entries,
+		CacheBytes:     cs.Bytes,
+		CacheEvictions: cs.Evictions,
+		CacheCorrupt:   cs.CorruptSwept,
 	}
 }
 
@@ -567,12 +596,11 @@ func (s *Service) Build(ctx context.Context, req *Request) *Response {
 		return failure
 	}
 	buildID, srcSummary := s.computeBuildID(req, version)
-	cacheEntry := filepath.Join(s.cfg.CacheDir, buildID)
 
 	// Fast path: content-addressed cache hits bypass the compile queue completely.
-	if resp, ok := s.loadFromCache(cacheEntry, req); ok {
+	if resp, metaBytes, ok := s.cache.Get(buildID, req); ok {
 		s.hits.Add(1)
-		s.maybePublishShared(req, resp)
+		s.maybePublishShared(req, resp, metaBytes)
 		return resp
 	}
 
@@ -588,10 +616,10 @@ func (s *Service) Build(ctx context.Context, req *Request) *Response {
 		s.dedups.Add(1)
 		return s.awaitInflight(ctx, fb, req, buildID, true)
 	}
-	if resp, ok := s.loadFromCache(cacheEntry, req); ok {
+	if resp, metaBytes, ok := s.cache.Get(buildID, req); ok {
 		s.inflightMu.Unlock()
 		s.hits.Add(1)
-		s.maybePublishShared(req, resp)
+		s.maybePublishShared(req, resp, metaBytes)
 		return resp
 	}
 	select {
@@ -621,7 +649,7 @@ func (s *Service) Build(ctx context.Context, req *Request) *Response {
 	s.wg.Add(1)
 	s.inflightMu.Unlock()
 
-	go s.runInflight(buildCtx, fb, req, buildID, version, srcSummary, cacheEntry)
+	go s.runInflight(buildCtx, fb, req, buildID, version, srcSummary)
 	return s.awaitInflight(ctx, fb, req, buildID, false)
 }
 
@@ -632,7 +660,7 @@ func (s *Service) awaitInflight(ctx context.Context, fb *inflightBuild, req *Req
 		if resp.ExitCode != 0 {
 			s.fails.Add(1)
 		} else {
-			s.maybePublishShared(req, resp)
+			s.maybePublishShared(req, resp, fb.metaBytes)
 		}
 		return resp
 	case <-ctx.Done():
@@ -654,15 +682,17 @@ func (s *Service) awaitInflight(ctx context.Context, fb *inflightBuild, req *Req
 	}
 }
 
-func (s *Service) runInflight(buildCtx context.Context, fb *inflightBuild, req *Request, buildID, version string, srcSummary []SourceFile, cacheEntry string) {
+func (s *Service) runInflight(buildCtx context.Context, fb *inflightBuild, req *Request, buildID, version string, srcSummary []SourceFile) {
 	defer s.wg.Done()
 	defer func() { <-s.queueSem }()
 	defer fb.cancel()
 
 	var resp *Response
+	var metaBytes []byte
 	defer func() {
 		s.inflightMu.Lock()
 		fb.resp = resp
+		fb.metaBytes = metaBytes
 		delete(s.inflight, buildID)
 		close(fb.done)
 		s.inflightMu.Unlock()
@@ -690,57 +720,15 @@ func (s *Service) runInflight(buildCtx context.Context, fb *inflightBuild, req *
 	}()
 
 	// Re-check cache after acquiring worker.
-	if cached, ok := s.loadFromCache(cacheEntry, req); ok {
+	if cached, mb, ok := s.cache.Get(buildID, req); ok {
 		s.hits.Add(1)
 		resp = cached
+		metaBytes = mb
 		return
 	}
 
 	s.compiles.Add(1)
-	resp = s.compile(buildCtx, req, buildID, version, srcSummary, cacheEntry)
-}
-
-func (s *Service) loadFromCache(entryDir string, req *Request) (*Response, bool) {
-	metaBytes, err := os.ReadFile(filepath.Join(entryDir, "meta.json"))
-	if err != nil {
-		return nil, false
-	}
-	var meta BuildMeta
-	if err := json.Unmarshal(metaBytes, &meta); err != nil || meta.ExitCode != 0 {
-		return nil, false
-	}
-	diagBytes, _ := os.ReadFile(filepath.Join(entryDir, "diag.txt"))
-	resp := &Response{
-		ExitCode:    byte(meta.ExitCode),
-		CacheHit:    true,
-		BuildID:     meta.BuildID,
-		Diagnostics: string(diagBytes),
-		Meta: map[string]string{
-			"compiler":     meta.Compiler,
-			"compiler_ver": meta.CompilerVersion,
-			"sdk_hash":     meta.SDKHash,
-			"compile_ms":   strconv.FormatInt(meta.CompileMS, 10),
-			"cache":        "hit",
-		},
-	}
-	binBytes, err := os.ReadFile(filepath.Join(entryDir, "output.bin"))
-	if err != nil {
-		return nil, false
-	}
-	resp.Binary = binBytes
-	resp.RawSize = uint32(len(binBytes))
-	resp.CRC32 = crc32.ChecksumIEEE(binBytes)
-	resp.SHA256 = sha256.Sum256(binBytes)
-	if req.Compress == "zx02" {
-		resp.CompressUsed = CompressZX024K
-	}
-	if req.WantMap {
-		resp.MapText = readOptionalText(entryDir, "output.map")
-	}
-	if req.WantAsm {
-		resp.AsmText = readOptionalText(entryDir, "output.s")
-	}
-	return resp, true
+	resp, metaBytes = s.compile(buildCtx, req, buildID, version, srcSummary)
 }
 
 func readOptionalText(dir, name string) string {
@@ -757,10 +745,10 @@ func (s *Service) sanitizeDiagnostics(out, jobDir string) string {
 	return strings.ReplaceAll(out, s.cfg.Root+"/", "")
 }
 
-func (s *Service) compile(ctx context.Context, req *Request, buildID, version string, srcSummary []SourceFile, cacheEntry string) *Response {
+func (s *Service) compile(ctx context.Context, req *Request, buildID, version string, srcSummary []SourceFile) (*Response, []byte) {
 	jobDir, err := os.MkdirTemp(s.cfg.TempDir, "a2cc-job-*")
 	if err != nil {
-		return &Response{ExitCode: 1, BuildID: buildID, Diagnostics: "a2cc: mktemp failed\n", Meta: map[string]string{"error": "infrastructure"}}
+		return &Response{ExitCode: 1, BuildID: buildID, Diagnostics: "a2cc: mktemp failed\n", Meta: map[string]string{"error": "infrastructure"}}, nil
 	}
 	defer os.RemoveAll(jobDir)
 	_ = os.Chmod(jobDir, 0o700)
@@ -769,10 +757,10 @@ func (s *Service) compile(ctx context.Context, req *Request, buildID, version st
 	for _, f := range req.Files {
 		dst := filepath.Join(jobDir, filepath.FromSlash(f.Name))
 		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
-			return &Response{ExitCode: 1, BuildID: buildID, Diagnostics: "a2cc: mkdir failed\n", Meta: map[string]string{"error": "infrastructure"}}
+			return &Response{ExitCode: 1, BuildID: buildID, Diagnostics: "a2cc: mkdir failed\n", Meta: map[string]string{"error": "infrastructure"}}, nil
 		}
 		if err := os.WriteFile(dst, f.Content, 0o600); err != nil {
-			return &Response{ExitCode: 1, BuildID: buildID, Diagnostics: "a2cc: write source failed\n", Meta: map[string]string{"error": "infrastructure"}}
+			return &Response{ExitCode: 1, BuildID: buildID, Diagnostics: "a2cc: write source failed\n", Meta: map[string]string{"error": "infrastructure"}}, nil
 		}
 		ext := filepath.Ext(f.Name)
 		if ext == ".c" || ext == ".s" || ext == ".S" {
@@ -895,7 +883,7 @@ func (s *Service) compile(ctx context.Context, req *Request, buildID, version st
 	}
 	if exitCode != 0 {
 		resp.Meta["error"] = processFailureKind(tctx.Err(), diagOut, exitCode)
-		return resp
+		return resp, nil
 	}
 
 	binBytes, err := readRegularFile(outBin, MaxBinBytes)
@@ -903,13 +891,13 @@ func (s *Service) compile(ctx context.Context, req *Request, buildID, version st
 		resp.ExitCode = 1
 		resp.Meta["error"] = "artifact"
 		resp.Diagnostics += fmt.Sprintf("a2cc: output binary unreadable: %v\n", err)
-		return resp
+		return resp, nil
 	}
 	if len(binBytes) == 0 {
 		resp.ExitCode = 1
 		resp.Meta["error"] = "artifact"
 		resp.Diagnostics += "a2cc: output binary is empty\n"
-		return resp
+		return resp, nil
 	}
 	resp.Binary = binBytes
 	resp.RawSize = uint32(len(binBytes))
@@ -938,10 +926,11 @@ func (s *Service) compile(ctx context.Context, req *Request, buildID, version st
 
 	// Exit statuses and diagnostic text cannot establish that a failure
 	// is deterministic. Cache only successful, complete artifact sets.
+	var metaBytes []byte
 	if (!req.WantMap || resp.MapText != "") && (!req.WantAsm || resp.AsmText != "") {
-		s.storeCache(cacheEntry, jobDir, req, buildID, srcSummary, resp, zxSize, compileMS)
+		metaBytes = s.cache.Put(buildID, jobDir, req, s.sdkHash, srcSummary, resp, zxSize, compileMS)
 	}
-	return resp
+	return resp, metaBytes
 }
 
 func (s *Service) emitAsm(ctx context.Context, spec sandboxSpec, req *Request, firstUnit string) bool {
@@ -995,77 +984,7 @@ func (l *limitedBuffer) String() string {
 	return l.buf.String()
 }
 
-func (s *Service) storeCache(cacheEntry, jobDir string, req *Request, buildID string, srcSummary []SourceFile, resp *Response, zxSize int, compileMS int64) {
-	tmpDir, err := os.MkdirTemp(s.cfg.CacheDir, ".tmp-"+buildID+"-*")
-	if err != nil {
-		return
-	}
-	defer os.RemoveAll(tmpDir)
-
-	meta := BuildMeta{
-		BuildID:         buildID,
-		ProtocolVersion: ProtoVersion,
-		Compiler:        req.Compiler,
-		CompilerVersion: resp.Meta["compiler_ver"],
-		SDKHash:         s.sdkHash,
-		CPU:             req.CPU,
-		ABI:             req.ABI,
-		Opt:             req.Opt,
-		Std:             req.Std,
-		NoStdio:         req.NoStdio,
-		Warnings:        req.Warnings,
-		Defines:         req.Defines,
-		OutName:         req.Out,
-		Sources:         srcSummary,
-		ExitCode:        int(resp.ExitCode),
-		RawSize:         len(resp.Binary),
-		ZX02Size:        zxSize,
-		CRC32:           fmt.Sprintf("%08x", resp.CRC32),
-		SHA256:          hex.EncodeToString(resp.SHA256[:]),
-		CompileMS:       compileMS,
-		CreatedAt:       time.Now().UTC().Format(time.RFC3339),
-	}
-
-	type cacheFile struct {
-		name string
-		data []byte
-	}
-	files := []cacheFile{
-		{"diag.txt", []byte(resp.Diagnostics)},
-		{"output.bin", resp.Binary},
-	}
-	if resp.MapText != "" {
-		meta.MapFile = "output.map"
-		files = append(files, cacheFile{meta.MapFile, []byte(resp.MapText)})
-	}
-	if resp.AsmText != "" {
-		meta.AsmFile = "output.s"
-		files = append(files, cacheFile{meta.AsmFile, []byte(resp.AsmText)})
-	}
-	for _, name := range []string{"output.bin.elf", "output.dbg"} {
-		if data, err := readRegularFile(filepath.Join(jobDir, name), 4<<20); err == nil {
-			if err := os.WriteFile(filepath.Join(tmpDir, name), data, 0o644); err != nil {
-				return
-			}
-			meta.SymbolFile = name
-		}
-	}
-	for _, f := range files {
-		if err := os.WriteFile(filepath.Join(tmpDir, f.name), f.data, 0o644); err != nil {
-			return
-		}
-	}
-	mb, _ := json.MarshalIndent(meta, "", "  ")
-	if err := os.WriteFile(filepath.Join(tmpDir, "meta.json"), append(mb, '\n'), 0o644); err != nil {
-		return
-	}
-
-	if err := os.Rename(tmpDir, cacheEntry); err != nil {
-		// Another worker populated cacheEntry concurrently; ignore.
-	}
-}
-
-func (s *Service) maybePublishShared(req *Request, resp *Response) {
+func (s *Service) maybePublishShared(req *Request, resp *Response, metaBytes []byte) {
 	if s.cfg.SharedRoot == "" || req.SharedDir == "" || resp.ExitCode != 0 || len(resp.Binary) == 0 {
 		return
 	}
@@ -1085,8 +1004,11 @@ func (s *Service) maybePublishShared(req *Request, resp *Response) {
 		_ = os.Remove(tmp)
 		return
 	}
-	// Write provenance sidecar for host/profiling inspection.
-	if metaBytes, err := os.ReadFile(filepath.Join(s.cfg.CacheDir, resp.BuildID, "meta.json")); err == nil {
+	// Write provenance sidecar from in-memory metaBytes (immune to concurrent cache eviction).
+	if len(metaBytes) == 0 {
+		metaBytes, _ = os.ReadFile(filepath.Join(s.cfg.CacheDir, resp.BuildID, "meta.json"))
+	}
+	if len(metaBytes) > 0 {
 		_ = os.WriteFile(dest+".a2meta.json", metaBytes, 0o644)
 	}
 	rel, _ := filepath.Rel(s.cfg.SharedRoot, dest)

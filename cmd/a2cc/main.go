@@ -60,10 +60,13 @@ func main() {
 		jobs := fs.Int("jobs", 4, "max concurrent compiles")
 		maxQueue := fs.Int("max-queue", 16, "max queued unique compile requests waiting behind -jobs (-1 for no queue)")
 		maxConns := fs.Int("max-conns", 0, "max concurrent TCP connections (0 = default max(2*(jobs+max-queue), 32))")
+		maxCacheBytes := fs.Int64("max-cache-bytes", ccsvc.DefaultMaxCacheBytes, "max build cache size in bytes (-1 for unbounded)")
+		maxCacheEntries := fs.Int("max-cache-entries", ccsvc.DefaultMaxCacheEntries, "max build cache entries (-1 for unbounded)")
 		fs.Parse(os.Args[2:])
 
 		svc, err := ccsvc.New(ccsvc.Config{
 			Root: root, CacheDir: *cacheDir, SharedRoot: *sharedRoot,
+			MaxCacheBytes: *maxCacheBytes, MaxCacheEntries: *maxCacheEntries,
 			Timeout: *timeout, ReadTimeout: *readTimeout,
 			MaxJobs: *jobs, MaxQueue: *maxQueue, MaxConns: *maxConns,
 		})
@@ -77,8 +80,8 @@ func main() {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
-		fmt.Printf("a2cc listening on tcp://%s (sdk=%s cache=%s sandbox=bwrap+prlimit jobs=%d queue=%d conns=%d)\n",
-			l.Addr().String(), svc.SDKHash(), *cacheDir, svc.MaxJobs(), svc.MaxQueue(), svc.MaxConns())
+		fmt.Printf("a2cc listening on tcp://%s (sdk=%s cache=%s sandbox=bwrap+prlimit jobs=%d queue=%d conns=%d cache_max=%dB/%d)\n",
+			l.Addr().String(), svc.SDKHash(), *cacheDir, svc.MaxJobs(), svc.MaxQueue(), svc.MaxConns(), svc.MaxCacheBytes(), svc.MaxCacheEntries())
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer cancel()
 		if err := svc.Serve(ctx, l); err != nil {
