@@ -80,9 +80,7 @@ type Service struct {
 	sandbox  *sandboxRunner
 	sem      chan struct{}
 	sdkHash  string
-	verOnce  sync.Once
-	llvmVer  string
-	cc65Ver  string
+	versions sync.Map // compiler name -> first successfully probed version
 	reqs     atomic.Int64
 	hits     atomic.Int64
 	compiles atomic.Int64
@@ -96,6 +94,7 @@ var (
 	reDefine     = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,47}(=[A-Za-z0-9_./+-]{0,64})?$`)
 	reSharedDir  = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_./-]{0,63}$`)
 	reInclude    = regexp.MustCompile(`(?m)^\s*#\s*include\s*["<]([^">]+)[">]`)
+	reLLVMSource = regexp.MustCompile(`\(/[^\n]* ([0-9a-f]{7,64})\)$`)
 	allowedExts  = map[string]bool{".c": true, ".h": true, ".s": true, ".S": true, ".inc": true}
 	allowedOpts  = map[string]bool{"": true, "-O0": true, "-O1": true, "-O2": true, "-O3": true, "-Os": true, "-Oz": true}
 	allowedStds  = map[string]bool{"": true, "c89": true, "c99": true, "c11": true}
@@ -210,34 +209,33 @@ func computeSDKHash(root string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil))[:16], nil
 }
 
-func (s *Service) compilerVersion(compiler string) string {
-	s.verOnce.Do(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		llvmSpec := sandboxSpec{
-			ToolchainDir: filepath.Join(s.cfg.Root, "toolchains", ".install", "llvm-mos-repaired"),
-		}
-		if out, code := s.sandbox.Run(ctx, llvmSpec, "/toolchain/bin/mos-common-clang", []string{"--version"}); code == 0 {
-			s.llvmVer = strings.TrimSpace(strings.Split(out, "\n")[0])
-		}
-		cc65Spec := sandboxSpec{
-			ToolchainDir: filepath.Join(s.cfg.Root, "toolchains", ".install", "cc65"),
-			Env:          map[string]string{"CC65_HOME": "/toolchain/share/cc65"},
-		}
-		if out, code := s.sandbox.Run(ctx, cc65Spec, "/toolchain/bin/cl65", []string{"--version"}); code == 0 {
-			s.cc65Ver = strings.TrimSpace(strings.Split(out, "\n")[0])
-		}
-	})
+func (s *Service) compilerVersion(ctx context.Context, compiler string) (string, *Response) {
+	if version, ok := s.versions.Load(compiler); ok {
+		return version.(string), nil
+	}
+	name, bin := "llvm-mos-repaired", "/toolchain/bin/mos-common-clang"
+	spec := sandboxSpec{}
 	if compiler == "cc65" {
-		if s.cc65Ver != "" {
-			return s.cc65Ver
-		}
-		return "cc65-unknown"
+		name, bin = "cc65", "/toolchain/bin/cl65"
+		spec.Env = map[string]string{"CC65_HOME": "/toolchain/share/cc65"}
 	}
-	if s.llvmVer != "" {
-		return s.llvmVer
+	spec.ToolchainDir = filepath.Join(s.cfg.Root, "toolchains", ".install", name)
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	out, code := s.sandbox.Run(probeCtx, spec, bin, []string{"--version"})
+	if code != 0 {
+		return "", &Response{ExitCode: byte(code),
+			Diagnostics: "a2cc: compiler version probe failed\n" + s.sanitizeDiagnostics(out, ""),
+			Meta:        map[string]string{"error": processFailureKind(probeCtx.Err(), out, code)}}
 	}
-	return "llvm-mos-unknown"
+	line, _, _ := strings.Cut(out, "\n")
+	version := reLLVMSource.ReplaceAllString(strings.TrimSpace(line), "($1)")
+	if version == "" {
+		return "", &Response{ExitCode: 125, Diagnostics: "a2cc: empty compiler version\n",
+			Meta: map[string]string{"error": "toolchain"}}
+	}
+	actual, _ := s.versions.LoadOrStore(compiler, version)
+	return actual.(string), nil
 }
 
 // ValidateRequest normalizes defaults and enforces the security allowlist.
@@ -360,7 +358,7 @@ func ValidateRequest(req *Request) error {
 	return nil
 }
 
-func (s *Service) computeBuildID(req *Request) (string, []SourceFile) {
+func (s *Service) computeBuildID(req *Request, compilerVersion string) (string, []SourceFile) {
 	files := make([]SourceFile, len(req.Files))
 	for i, f := range req.Files {
 		sum := sha256.Sum256(f.Content)
@@ -377,24 +375,26 @@ func (s *Service) computeBuildID(req *Request) (string, []SourceFile) {
 	sort.Strings(defs)
 
 	key := struct {
-		Proto      string       `json:"proto"`
-		Compiler   string       `json:"compiler"`
-		CompVer    string       `json:"comp_ver"`
-		SDKHash    string       `json:"sdk_hash"`
-		CPU        string       `json:"cpu"`
-		ABI        string       `json:"abi"`
-		Opt        string       `json:"opt"`
-		Std        string       `json:"std"`
-		NoStdio    bool         `json:"nostdio"`
-		Warnings   []string     `json:"warnings"`
-		Defines    []string     `json:"defines"`
-		WantAsm    bool         `json:"want_asm"`
-		WantMap    bool         `json:"want_map"`
-		Sources    []SourceFile `json:"sources"`
+		Proto    string       `json:"proto"`
+		Cache    string       `json:"cache"`
+		Compiler string       `json:"compiler"`
+		CompVer  string       `json:"comp_ver"`
+		SDKHash  string       `json:"sdk_hash"`
+		CPU      string       `json:"cpu"`
+		ABI      string       `json:"abi"`
+		Opt      string       `json:"opt"`
+		Std      string       `json:"std"`
+		NoStdio  bool         `json:"nostdio"`
+		Warnings []string     `json:"warnings"`
+		Defines  []string     `json:"defines"`
+		WantAsm  bool         `json:"want_asm"`
+		WantMap  bool         `json:"want_map"`
+		Sources  []SourceFile `json:"sources"`
 	}{
 		Proto:    "a2cc-v1",
+		Cache:    "successful-artifacts-v1",
 		Compiler: req.Compiler,
-		CompVer:  s.compilerVersion(req.Compiler),
+		CompVer:  compilerVersion,
 		SDKHash:  s.sdkHash,
 		CPU:      req.CPU,
 		ABI:      req.ABI,
@@ -424,7 +424,12 @@ func (s *Service) Build(ctx context.Context, req *Request) *Response {
 		}
 	}
 
-	buildID, srcSummary := s.computeBuildID(req)
+	version, failure := s.compilerVersion(ctx, req.Compiler)
+	if failure != nil {
+		s.fails.Add(1)
+		return failure
+	}
+	buildID, srcSummary := s.computeBuildID(req, version)
 	cacheEntry := filepath.Join(s.cfg.CacheDir, buildID)
 
 	// Check content-addressed cache first.
@@ -444,7 +449,7 @@ func (s *Service) Build(ctx context.Context, req *Request) *Response {
 			ExitCode:    124,
 			BuildID:     buildID,
 			Diagnostics: "a2cc: request cancelled while waiting for worker\n",
-			Meta:        map[string]string{},
+			Meta:        map[string]string{"error": processFailureKind(ctx.Err(), "", 124)},
 		}
 	}
 
@@ -456,7 +461,7 @@ func (s *Service) Build(ctx context.Context, req *Request) *Response {
 	}
 
 	s.compiles.Add(1)
-	resp := s.compile(ctx, req, buildID, srcSummary, cacheEntry)
+	resp := s.compile(ctx, req, buildID, version, srcSummary, cacheEntry)
 	if resp.ExitCode != 0 {
 		s.fails.Add(1)
 	} else {
@@ -471,7 +476,7 @@ func (s *Service) loadFromCache(entryDir string, req *Request) (*Response, bool)
 		return nil, false
 	}
 	var meta BuildMeta
-	if err := json.Unmarshal(metaBytes, &meta); err != nil {
+	if err := json.Unmarshal(metaBytes, &meta); err != nil || meta.ExitCode != 0 {
 		return nil, false
 	}
 	diagBytes, _ := os.ReadFile(filepath.Join(entryDir, "diag.txt"))
@@ -488,36 +493,44 @@ func (s *Service) loadFromCache(entryDir string, req *Request) (*Response, bool)
 			"cache":        "hit",
 		},
 	}
-	if meta.ExitCode == 0 {
-		binBytes, err := os.ReadFile(filepath.Join(entryDir, "output.bin"))
-		if err != nil {
-			return nil, false
-		}
-		resp.Binary = binBytes
-		resp.RawSize = uint32(len(binBytes))
-		resp.CRC32 = crc32.ChecksumIEEE(binBytes)
-		resp.SHA256 = sha256.Sum256(binBytes)
-		if req.Compress == "zx02" {
-			resp.CompressUsed = CompressZX024K
-		}
-		if req.WantMap {
-			if b, err := os.ReadFile(filepath.Join(entryDir, "output.map")); err == nil {
-				resp.MapText = string(b)
-			}
-		}
-		if req.WantAsm {
-			if b, err := os.ReadFile(filepath.Join(entryDir, "output.s")); err == nil {
-				resp.AsmText = string(b)
-			}
-		}
+	binBytes, err := os.ReadFile(filepath.Join(entryDir, "output.bin"))
+	if err != nil {
+		return nil, false
+	}
+	resp.Binary = binBytes
+	resp.RawSize = uint32(len(binBytes))
+	resp.CRC32 = crc32.ChecksumIEEE(binBytes)
+	resp.SHA256 = sha256.Sum256(binBytes)
+	if req.Compress == "zx02" {
+		resp.CompressUsed = CompressZX024K
+	}
+	if req.WantMap {
+		resp.MapText = readOptionalText(entryDir, "output.map")
+	}
+	if req.WantAsm {
+		resp.AsmText = readOptionalText(entryDir, "output.s")
 	}
 	return resp, true
 }
 
-func (s *Service) compile(ctx context.Context, req *Request, buildID string, srcSummary []SourceFile, cacheEntry string) *Response {
+func readOptionalText(dir, name string) string {
+	data, _ := os.ReadFile(filepath.Join(dir, name))
+	return string(data)
+}
+
+func (s *Service) sanitizeDiagnostics(out, jobDir string) string {
+	if jobDir != "" {
+		out = strings.ReplaceAll(out, jobDir+"/", "")
+		out = strings.ReplaceAll(out, jobDir, ".")
+	}
+	out = strings.ReplaceAll(out, "/work/", "")
+	return strings.ReplaceAll(out, s.cfg.Root+"/", "")
+}
+
+func (s *Service) compile(ctx context.Context, req *Request, buildID, version string, srcSummary []SourceFile, cacheEntry string) *Response {
 	jobDir, err := os.MkdirTemp(s.cfg.TempDir, "a2cc-job-*")
 	if err != nil {
-		return &Response{ExitCode: 1, BuildID: buildID, Diagnostics: "a2cc: mktemp failed\n", Meta: map[string]string{}}
+		return &Response{ExitCode: 1, BuildID: buildID, Diagnostics: "a2cc: mktemp failed\n", Meta: map[string]string{"error": "infrastructure"}}
 	}
 	defer os.RemoveAll(jobDir)
 	_ = os.Chmod(jobDir, 0o700)
@@ -526,10 +539,10 @@ func (s *Service) compile(ctx context.Context, req *Request, buildID string, src
 	for _, f := range req.Files {
 		dst := filepath.Join(jobDir, filepath.FromSlash(f.Name))
 		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
-			return &Response{ExitCode: 1, BuildID: buildID, Diagnostics: "a2cc: mkdir failed\n", Meta: map[string]string{}}
+			return &Response{ExitCode: 1, BuildID: buildID, Diagnostics: "a2cc: mkdir failed\n", Meta: map[string]string{"error": "infrastructure"}}
 		}
 		if err := os.WriteFile(dst, f.Content, 0o600); err != nil {
-			return &Response{ExitCode: 1, BuildID: buildID, Diagnostics: "a2cc: write source failed\n", Meta: map[string]string{}}
+			return &Response{ExitCode: 1, BuildID: buildID, Diagnostics: "a2cc: write source failed\n", Meta: map[string]string{"error": "infrastructure"}}
 		}
 		ext := filepath.Ext(f.Name)
 		if ext == ".c" || ext == ".s" || ext == ".S" {
@@ -634,83 +647,82 @@ func (s *Service) compile(ctx context.Context, req *Request, buildID string, src
 	}
 
 	diagOut, exitCode := s.sandbox.Run(tctx, spec, toolBin, args)
-	// Sanitize sandbox and ephemeral paths from compiler diagnostics.
-	diagOut = strings.ReplaceAll(diagOut, "/work/", "")
-	diagOut = strings.ReplaceAll(diagOut, jobDir+"/", "")
-	diagOut = strings.ReplaceAll(diagOut, jobDir, ".")
 	compileMS := time.Since(t0).Milliseconds()
 
 	resp := &Response{
 		ExitCode:    byte(exitCode),
 		CacheHit:    false,
 		BuildID:     buildID,
-		Diagnostics: diagOut,
+		Diagnostics: s.sanitizeDiagnostics(diagOut, jobDir),
 		Meta: map[string]string{
 			"compiler":     req.Compiler,
-			"compiler_ver": s.compilerVersion(req.Compiler),
+			"compiler_ver": version,
 			"sdk_hash":     s.sdkHash,
 			"compile_ms":   strconv.FormatInt(compileMS, 10),
 			"cache":        "miss",
 			"sandbox":      "bwrap+prlimit",
 		},
 	}
+	if exitCode != 0 {
+		resp.Meta["error"] = processFailureKind(tctx.Err(), diagOut, exitCode)
+		return resp
+	}
 
-	const maxAuxArtifact = 4 << 20
-	var binBytes []byte
+	binBytes, err := readRegularFile(outBin, MaxBinBytes)
+	if err != nil {
+		resp.ExitCode = 1
+		resp.Meta["error"] = "artifact"
+		resp.Diagnostics += fmt.Sprintf("a2cc: output binary unreadable: %v\n", err)
+		return resp
+	}
+	if len(binBytes) == 0 {
+		resp.ExitCode = 1
+		resp.Meta["error"] = "artifact"
+		resp.Diagnostics += "a2cc: output binary is empty\n"
+		return resp
+	}
+	resp.Binary = binBytes
+	resp.RawSize = uint32(len(binBytes))
+	resp.CRC32 = crc32.ChecksumIEEE(binBytes)
+	resp.SHA256 = sha256.Sum256(binBytes)
+	if req.Compress == "zx02" {
+		resp.CompressUsed = CompressZX024K
+	}
 	var zxSize int
-	if exitCode == 0 {
-		var err error
-		binBytes, err = readRegularFile(outBin, MaxBinBytes)
-		if err != nil {
-			resp.ExitCode = 1
-			resp.Diagnostics += fmt.Sprintf("a2cc: output binary unreadable: %v\n", err)
-			return resp
+	for off := 0; off < len(binBytes); off += zx02.BlockSize {
+		end := min(off+zx02.BlockSize, len(binBytes))
+		blk := zx02.EncodeBlock(binBytes[off:end])
+		zxSize += len(zx02.MarshalBlock(blk))
+	}
+	const maxAuxArtifact = 4 << 20
+	if req.WantAsm && s.emitAsm(tctx, spec, req, compileUnits[0]) {
+		if b, err := readRegularFile(outAsm, maxAuxArtifact); err == nil {
+			resp.AsmText = string(b)
 		}
-		if len(binBytes) == 0 || len(binBytes) > MaxBinBytes {
-			resp.ExitCode = 1
-			resp.Diagnostics += fmt.Sprintf("a2cc: output binary size %d exceeds maux limit %d B\n", len(binBytes), MaxBinBytes)
-			return resp
-		}
-		resp.Binary = binBytes
-		resp.RawSize = uint32(len(binBytes))
-		resp.CRC32 = crc32.ChecksumIEEE(binBytes)
-		resp.SHA256 = sha256.Sum256(binBytes)
-		if req.Compress == "zx02" {
-			resp.CompressUsed = CompressZX024K
-		}
-		for off := 0; off < len(binBytes); off += zx02.BlockSize {
-			end := min(off+zx02.BlockSize, len(binBytes))
-			blk := zx02.EncodeBlock(binBytes[off:end])
-			zxSize += len(zx02.MarshalBlock(blk))
-		}
-		if req.WantAsm {
-			s.emitAsm(tctx, spec, req, compileUnits[0])
-			if b, err := readRegularFile(outAsm, maxAuxArtifact); err == nil {
-				resp.AsmText = string(b)
-			}
-		}
-		if req.WantMap {
-			if b, err := readRegularFile(outMap, maxAuxArtifact); err == nil {
-				resp.MapText = string(b)
-			}
+	}
+	if req.WantMap {
+		if b, err := readRegularFile(outMap, maxAuxArtifact); err == nil {
+			resp.MapText = string(b)
 		}
 	}
 
-	// Never cache timeouts (124) or sandbox infrastructure failures (125/127).
-	if exitCode != 124 && exitCode != 125 && exitCode != 127 {
+	// Exit statuses and diagnostic text cannot establish that a failure
+	// is deterministic. Cache only successful, complete artifact sets.
+	if (!req.WantMap || resp.MapText != "") && (!req.WantAsm || resp.AsmText != "") {
 		s.storeCache(cacheEntry, jobDir, req, buildID, srcSummary, resp, zxSize, compileMS)
 	}
 	return resp
 }
 
-func (s *Service) emitAsm(ctx context.Context, spec sandboxSpec, req *Request, firstUnit string) {
+func (s *Service) emitAsm(ctx context.Context, spec sandboxSpec, req *Request, firstUnit string) bool {
 	if req.Compiler == "llvm-mos" {
 		args := []string{"-S", "-mcpu=mos65c02", "-I", "/sdk/include/llvm", "-I", "/sdk/include", "-I", "/work", req.Opt}
 		for _, d := range req.Defines {
 			args = append(args, "-D"+d)
 		}
 		args = append(args, "-o", "/work/output.s", firstUnit)
-		s.sandbox.Run(ctx, spec, "/toolchain/bin/mos-common-clang", args)
+		_, code := s.sandbox.Run(ctx, spec, "/toolchain/bin/mos-common-clang", args)
+		return code == 0
 	} else {
 		args := []string{"-t", "none", "--cpu", "65SC02", "-I", "/sdk/include", "-I", "/work"}
 		if req.Opt != "-O0" {
@@ -720,7 +732,8 @@ func (s *Service) emitAsm(ctx context.Context, spec sandboxSpec, req *Request, f
 			args = append(args, "-D", d)
 		}
 		args = append(args, "-o", "/work/output.s", firstUnit)
-		s.sandbox.Run(ctx, spec, "/toolchain/bin/cc65", args)
+		_, code := s.sandbox.Run(ctx, spec, "/toolchain/bin/cc65", args)
+		return code == 0
 	}
 }
 
@@ -763,7 +776,7 @@ func (s *Service) storeCache(cacheEntry, jobDir string, req *Request, buildID st
 		BuildID:         buildID,
 		ProtocolVersion: ProtoVersion,
 		Compiler:        req.Compiler,
-		CompilerVersion: s.compilerVersion(req.Compiler),
+		CompilerVersion: resp.Meta["compiler_ver"],
 		SDKHash:         s.sdkHash,
 		CPU:             req.CPU,
 		ABI:             req.ABI,
@@ -783,31 +796,40 @@ func (s *Service) storeCache(cacheEntry, jobDir string, req *Request, buildID st
 		CreatedAt:       time.Now().UTC().Format(time.RFC3339),
 	}
 
-	_ = os.WriteFile(filepath.Join(tmpDir, "diag.txt"), []byte(resp.Diagnostics), 0o644)
-	if resp.ExitCode == 0 && len(resp.Binary) > 0 {
-		_ = os.WriteFile(filepath.Join(tmpDir, "output.bin"), resp.Binary, 0o644)
-		for _, pair := range [][2]string{
-			{"output.bin.elf", "symbol"},
-			{"output.dbg", "symbol"},
-			{"output.map", "map"},
-			{"output.s", "asm"},
-		} {
-			src := filepath.Join(jobDir, pair[0])
-			if b, err := readRegularFile(src, 4<<20); err == nil {
-				_ = os.WriteFile(filepath.Join(tmpDir, pair[0]), b, 0o644)
-				switch pair[1] {
-				case "symbol":
-					meta.SymbolFile = pair[0]
-				case "map":
-					meta.MapFile = pair[0]
-				case "asm":
-					meta.AsmFile = pair[0]
-				}
+	type cacheFile struct {
+		name string
+		data []byte
+	}
+	files := []cacheFile{
+		{"diag.txt", []byte(resp.Diagnostics)},
+		{"output.bin", resp.Binary},
+	}
+	if resp.MapText != "" {
+		meta.MapFile = "output.map"
+		files = append(files, cacheFile{meta.MapFile, []byte(resp.MapText)})
+	}
+	if resp.AsmText != "" {
+		meta.AsmFile = "output.s"
+		files = append(files, cacheFile{meta.AsmFile, []byte(resp.AsmText)})
+	}
+	for _, name := range []string{"output.bin.elf", "output.dbg"} {
+		if data, err := readRegularFile(filepath.Join(jobDir, name), 4<<20); err == nil {
+			if err := os.WriteFile(filepath.Join(tmpDir, name), data, 0o644); err != nil {
+				return
 			}
+			meta.SymbolFile = name
+		}
+	}
+	for _, f := range files {
+		if err := os.WriteFile(filepath.Join(tmpDir, f.name), f.data, 0o644); err != nil {
+			return
 		}
 	}
 	mb, _ := json.MarshalIndent(meta, "", "  ")
-	_ = os.WriteFile(filepath.Join(tmpDir, "meta.json"), append(mb, '\n'), 0o644)
+	if err := os.WriteFile(filepath.Join(tmpDir, "meta.json"), append(mb, '\n'), 0o644); err != nil {
+		return
+	}
+
 	if err := os.Rename(tmpDir, cacheEntry); err != nil {
 		// Another worker populated cacheEntry concurrently; ignore.
 	}

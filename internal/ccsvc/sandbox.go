@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -228,6 +229,9 @@ func (r *sandboxRunner) Run(ctx context.Context, spec sandboxSpec, toolBin strin
 }
 
 func runProcess(ctx context.Context, bin string, args []string, maxOut int) (string, int) {
+	if err := ctx.Err(); err != nil {
+		return "a2cc: " + err.Error() + "\n", 124
+	}
 	cmd := exec.Command(bin, args...)
 	// Pass an empty host environment and zero inherited extra FDs to bwrap.
 	cmd.Env = []string{}
@@ -253,15 +257,55 @@ func runProcess(ctx context.Context, bin string, args []string, maxOut int) (str
 		}
 		var ee *exec.ExitError
 		if errors.As(err, &ee) {
+			if status, ok := ee.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+				return out.String(), 128 + int(status.Signal())
+			}
 			return out.String(), ee.ExitCode()
 		}
-		return out.String() + "\n" + err.Error() + "\n", 1
+		return out.String() + "\n" + err.Error() + "\n", 125
 	case <-ctx.Done():
 		// Kill entire process group (and bwrap's PID namespace kills all children).
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		<-done
-		return out.String() + "\na2cc: compile timed out\n", 124
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return out.String() + "\na2cc: compile timed out\n", 124
+		}
+		return out.String() + "\na2cc: compile cancelled\n", 124
 	}
+}
+
+var sourceDiagnostic = regexp.MustCompile(`(?mi)^[^\n]+:[0-9]+:(?:[0-9]+:)?\s*(?:fatal )?error:`)
+
+// processFailureKind labels diagnostics for the caller. Compiler diagnostics
+// and process exit codes are insufficient evidence for negative caching.
+func processFailureKind(ctxErr error, output string, code int) string {
+	if code == 124 {
+		if errors.Is(ctxErr, context.Canceled) {
+			return "cancelled"
+		}
+		return "timeout"
+	}
+	if code == 128+int(syscall.SIGXCPU) || code == 128+int(syscall.SIGXFSZ) {
+		return "resource"
+	}
+	lower := strings.ToLower(strings.TrimSpace(output))
+	for _, message := range []string{"out of memory", "cannot allocate memory", "no space left on device",
+		"resource temporarily unavailable", "too many open files", "file size limit exceeded"} {
+		if strings.Contains(lower, message) {
+			return "resource"
+		}
+	}
+	if strings.HasPrefix(lower, "bwrap:") || strings.HasPrefix(lower, "prlimit:") ||
+		code == 125 || code == 126 || code == 127 {
+		return "sandbox"
+	}
+	if code > 128 {
+		return "terminated"
+	}
+	if sourceDiagnostic.MatchString(output) {
+		return "compiler"
+	}
+	return "toolchain"
 }
 
 // readRegularFile refuses symlinks, non-regular files, and files exceeding

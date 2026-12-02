@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -36,6 +37,169 @@ func TestSandboxFailClosed(t *testing.T) {
 				t.Fatalf("expected fail-closed message, got: %v", err)
 			}
 		})
+	}
+}
+
+func TestSandboxCacheRecoversFromMissingMount(t *testing.T) {
+	root := testRoot(t)
+	for _, warm := range []bool{true, false} {
+		name := "before_version_probe"
+		if warm {
+			name = "after_version_probe"
+		}
+		t.Run(name, func(t *testing.T) {
+			scratch := t.TempDir()
+			toolchain := filepath.Join("toolchains", ".install", "cc65")
+			mount := filepath.Join(scratch, toolchain)
+			for _, path := range []string{filepath.Dir(mount), filepath.Join(scratch, "build")} {
+				if err := os.MkdirAll(path, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, item := range []string{"sdk", "build/sdk", toolchain} {
+				if err := os.Symlink(filepath.Join(root, item), filepath.Join(scratch, item)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			svc, err := New(Config{Root: scratch})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := context.Background()
+			build := func(src string) *Response {
+				return svc.Build(ctx, &Request{Compiler: "cc65", Out: "hello",
+					Files: []SourceFile{{Name: "hello.c", Content: []byte(src)}}})
+			}
+			if warm {
+				if r := build("int main(void) { return 0; }"); r.ExitCode != 0 {
+					t.Fatalf("warming compiler probe: %s", r.Diagnostics)
+				}
+			}
+			if err := os.Remove(mount); err != nil {
+				t.Fatal(err)
+			}
+			failed := build(helloSrc)
+			if err := os.Symlink(filepath.Join(root, toolchain), mount); err != nil {
+				t.Fatal(err)
+			}
+			recovered := build(helloSrc)
+			if recovered.ExitCode != 0 || recovered.CacheHit || len(recovered.Binary) == 0 {
+				t.Fatalf("restored mount must build the same request: exit=%d cache=%v: %s",
+					recovered.ExitCode, recovered.CacheHit, recovered.Diagnostics)
+			}
+			if failed.ExitCode == 0 || failed.CacheHit || failed.Meta["error"] != "sandbox" {
+				t.Fatalf("missing mount was not reported as a sandbox failure: %+v", failed)
+			}
+			if strings.Contains(failed.Diagnostics, scratch) {
+				t.Fatalf("host path appeared in client diagnostics: %s", failed.Diagnostics)
+			}
+			if warm && failed.BuildID != recovered.BuildID {
+				t.Fatalf("recovery changed the known BuildID: %q != %q", failed.BuildID, recovered.BuildID)
+			}
+			cached := build(helloSrc)
+			if !cached.CacheHit || cached.BuildID != recovered.BuildID || !bytes.Equal(cached.Binary, recovered.Binary) {
+				t.Fatalf("successful retry was not cached")
+			}
+		})
+	}
+}
+
+func TestProcessFailureKind(t *testing.T) {
+	for _, tc := range []struct {
+		kind, output string
+		code         int
+		ctxErr       error
+	}{
+		{"sandbox", "bwrap: Can't find source path", 1, nil},
+		{"sandbox", "prlimit: failed to set limits", 1, nil},
+		{"sandbox", "", 125, nil},
+		{"timeout", "compile timed out", 124, context.DeadlineExceeded},
+		{"cancelled", "compile cancelled", 124, context.Canceled},
+		{"resource", "ld.lld: error: cannot allocate memory", 1, nil},
+		{"resource", "", 128 + int(syscall.SIGXFSZ), nil},
+		{"terminated", "", 128 + int(syscall.SIGKILL), nil},
+		{"compiler", "bad.c:1:2: error: undeclared identifier", 1, nil},
+		{"compiler", "bad.c:1: Error: Identifier expected", 1, nil},
+		{"toolchain", "unexpected compiler driver output", 1, nil},
+	} {
+		if got := processFailureKind(tc.ctxErr, tc.output, tc.code); got != tc.kind {
+			t.Errorf("exit %d, %q: got %q, want %q", tc.code, tc.output, got, tc.kind)
+		}
+	}
+}
+
+func TestSandboxCacheRecoversFromTimeoutAndFileLimit(t *testing.T) {
+	svc, err := New(Config{Root: testRoot(t), CacheDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	build := func(name, src string) *Response {
+		return svc.Build(context.Background(), &Request{Compiler: "cc65", Out: name,
+			Files: []SourceFile{{Name: "main.c", Content: []byte(src)}}})
+	}
+	if r := build("warm", "int main(void) { return 0; }"); r.ExitCode != 0 {
+		t.Fatalf("warming compiler probe: %s", r.Diagnostics)
+	}
+	for _, tc := range []struct {
+		name         string
+		shortTimeout bool
+	}{
+		{"timeout", true},
+		{"filelimit", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := helloSrc + "\n/* " + tc.name + " */\n"
+			timeout, limit := svc.cfg.Timeout, svc.sandbox.limits.MaxFileBytes
+			if tc.shortTimeout {
+				svc.cfg.Timeout = 0
+			} else {
+				svc.sandbox.limits.MaxFileBytes = 128
+			}
+			failed := build(tc.name, source)
+			svc.cfg.Timeout, svc.sandbox.limits.MaxFileBytes = timeout, limit
+			if failed.ExitCode == 0 || (tc.shortTimeout && failed.Meta["error"] != "timeout") {
+				t.Fatalf("expected forced %s failure, got exit=%d, metadata=%v", tc.name, failed.ExitCode, failed.Meta)
+			}
+			assertNoCachedFailure(t, svc, failed)
+			recovered := build(tc.name, source)
+			if recovered.ExitCode != 0 || recovered.CacheHit || recovered.BuildID != failed.BuildID {
+				t.Fatalf("retry after lifting %s did not build: %+v", tc.name, recovered)
+			}
+			if cached := build(tc.name, source); !cached.CacheHit || !bytes.Equal(cached.Binary, recovered.Binary) {
+				t.Fatal("successful retry was not cached")
+			}
+		})
+	}
+}
+
+func TestRepairedLLVMOverlayIsSelfContained(t *testing.T) {
+	install := filepath.Join(testRoot(t), "toolchains", ".install", "llvm-mos-repaired")
+	root, err := filepath.EvalSymlinks(install)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = filepath.WalkDir(root, func(path string, ent os.DirEntry, err error) error {
+		if err != nil || ent.Type()&os.ModeSymlink == 0 {
+			return err
+		}
+		target, err := os.Readlink(path)
+		if err != nil {
+			return err
+		}
+		if filepath.IsAbs(target) {
+			return fmt.Errorf("absolute symlink in repaired overlay: %s -> %s", path, target)
+		}
+		resolved, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			return err
+		}
+		if rel, err := filepath.Rel(root, resolved); err != nil || !filepath.IsLocal(rel) {
+			return fmt.Errorf("symlink escapes repaired overlay: %s -> %s", path, resolved)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -371,6 +535,7 @@ int main(void) { int z = 0; C(z++;) return z; }
 	if resp.ExitCode == 0 {
 		t.Fatalf("macro bomb unexpectedly succeeded")
 	}
+	assertNoCachedFailure(t, svc, resp)
 	if elapsed > 10*time.Second {
 		t.Fatalf("macro bomb took too long to abort: %v", elapsed)
 	}
@@ -389,6 +554,7 @@ int main(void) { int z = 0; C(z++;) return z; }
 	if resp2.ExitCode == 0 {
 		t.Fatalf("20 MB assembly bomb unexpectedly succeeded")
 	}
+	assertNoCachedFailure(t, svc, resp2)
 	t.Logf("20 MB asm bomb rejected cleanly (exit=%d)", resp2.ExitCode)
 
 	// 3. Process-count limit (RLIMIT_NPROC) inside user namespace stops fork storm cleanly.

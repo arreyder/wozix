@@ -67,6 +67,9 @@ func TestCompileLLVMAndCC65AndCache(t *testing.T) {
 			if resp.CacheHit {
 				t.Fatalf("expected cache miss on first build")
 			}
+			if strings.Contains(resp.Meta["compiler_ver"], " (/") {
+				t.Fatalf("compiler version included its host build path: %s", resp.Meta["compiler_ver"])
+			}
 			if resp.CompressUsed != CompressZX024K {
 				t.Fatalf("expected zx02-4k compression")
 			}
@@ -149,6 +152,24 @@ func TestMultiFileAndDiagnostics(t *testing.T) {
 	}
 	if !strings.Contains(badResp.Diagnostics, "broken.c") {
 		t.Fatalf("expected filename in diagnostics, got: %q", badResp.Diagnostics)
+	}
+	if badResp.Meta["error"] != "compiler" {
+		t.Fatalf("expected compiler diagnostics, got: %+v", badResp.Meta)
+	}
+	assertNoCachedFailure(t, svc, badResp)
+	repeat := svc.Build(context.Background(), badReq)
+	if repeat.ExitCode == 0 || repeat.BuildID != badResp.BuildID || repeat.CacheHit {
+		t.Fatalf("repeated compiler error should be rebuilt: %+v", repeat)
+	}
+}
+
+func assertNoCachedFailure(t *testing.T, svc *Service, resp *Response) {
+	t.Helper()
+	if resp.CacheHit {
+		t.Fatal("failed response was served from cache")
+	}
+	if _, err := os.Stat(filepath.Join(svc.cfg.CacheDir, resp.BuildID)); !os.IsNotExist(err) {
+		t.Fatalf("failed response left a cache entry: %v", err)
 	}
 }
 
