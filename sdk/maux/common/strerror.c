@@ -49,8 +49,18 @@ const char *strerror(int e)         /* the LLVM-MOS libc declares it const */
     case ENOTEMPTY: return "Directory not empty";
     case EILSEQ: return "Invalid or incomplete multibyte or wide character";
     }
-    unk[14] = '0' + (e / 100) % 10;
-    unk[15] = '0' + (e / 10) % 10;
-    unk[16] = '0' + e % 10;
+    {
+        unsigned u = e < 0 ? (unsigned)(0u - (unsigned)e) : (unsigned)e;
+        unsigned char d;
+        if (u > 999u)
+            u = 999u;
+        for (d = '0'; u >= 100u; u -= 100u)
+            ++d;
+        unk[14] = (char)d;
+        for (d = '0'; u >= 10u; u -= 10u)
+            ++d;
+        unk[15] = (char)d;
+        unk[16] = (char)('0' + u);
+    }
     return unk;
 }
