@@ -86,28 +86,32 @@ Agent 2's later integration stack with the repaired kernel and rebuilt
 compiler passed three independent nine-peer scale audits.
 [Integration results](benchmarks/results/integ/qual-compiler/scale-peers-summary.txt)
 
-## Upstream libc behaviour discrepancies (reported 2026-12-01)
+## Upstream libc behaviour discrepancies (reproduced 2026-12-01)
 
-Found by Agent 3's stdio compatibility suite (`apps/maux/cstdio.c`,
-`scripts/test-stdio-compat.sh`, `docs/integration/rc-and-stdio-handoff.md`)
-on `feat/maux-stdio-qual` at `7f20874`, MAME 0.285.
-- **Status:** reported, not yet reproduced independently by
-  integration, not reported upstream.
-- **Not in the initial release candidate:** the suite and the maux
-  `ministdio` it qualifies; they're preserved for post-RC qualification.
+Originally found by Agent 3's stdio compatibility suite (`apps/maux/cstdio.c`,
+`scripts/test-stdio-compat.sh`) on `feat/maux-stdio-qual` (`7f20874`), and
+**independently reproduced without maux involvement** against pristine upstream
+libraries (`qual/maux-small-tasks` @ `630490a`, runner
+`scripts/test-upstream-libc-repros.sh`: pristine `llvm-mos-sdk` `v23.4.0`
+`327de90` on `mos-sim`, and pristine `cc65` `2fa92f96007ef62a6b1a3d09a582f8330413e895`
+on `sim6502` / `sim65`).
+- **Status:** independently reproduced on pristine upstream toolchains; candidate
+  patches prepared locally (`docs/upstream/L1-*`, `L2-*`, `L3-*` on
+  `qual/maux-small-tasks` `630490a`, L3 patch locally verified in isolation on
+  `sim65`); **not reported or submitted upstream** (owner approval required).
+- **Not in RC3:** `ministdio` and the stdio compatibility suite remain preserved
+  for the post-RC3 memory optimization candidate; upstream toolchains are not
+  patched in place for RC3.
 
-| ID | Upstream | Behaviour observed | Expected (standard) | Impact on maux | Evidence |
-|---|---|---|---|---|---|
-| L1 | **llvm-mos-sdk** `stdio-full.c` (PDCLib-derived) | `ungetc()` at end of file is **rejected** and `_FEOF` stays set | ISO C99 §7.19.7.11: a successful `ungetc` clears the end-of-file indicator, and the pushed-back byte is readable | LLVM-MOS programs using full stdio can't push back after EOF; maux's `ministdio` and cc65 behave per the standard | `cstdio` check 4b: ministdio PASS, stdio-full **diverges**, cc65 PASS |
-| L2 | **llvm-mos-sdk** `stdio-full.c` | after a write fails with `EPIPE`, the buffer index (`bufidx`) **stays non-zero**, so the next flush or `_stdio_closeall()` **re-emits stale bytes** | a failed flush shouldn't leave already-failed data queued for re-emission; error state via `ferror` | a broken pipe can produce duplicated or stale output later in the same process. Passes only when isolated in a fork child that `_exit()`s | `cstdio` check 5: stdio-full PASS isolated, **diverges** in-process |
-| L3 | **cc65** `libsrc/common/fputs.s` | `fputs()` returns `EOF` on a write error **without setting the stream error flag** (`_FERROR`); `fputc()` does set it | C99 §7.19.7.4 and §7.19.1: on a write error the error indicator is set and `ferror()` reports it | cc65 programs can't detect an `fputs` failure through `ferror()`; `fputc` is correct | `cstdio` check 5: cc65 `fputc` PASS, `fputs` **diverges** |
+| ID | Upstream & Revision | Pristine Repro & Root Cause | Expected (Standard) | Assessment for Currently Linked maux Runtime |
+|---|---|---|---|---|
+| L1 | **llvm-mos-sdk** `v23.4.0` (`327de90`), `mos-platform/common/c/stdio-full.c` (`ungetc`, `fgetc`) | `mos-sim` (`repro_ungetc_eof.c`): `ungetc('Z', fp)` returns `'Z'` (`90`) but **fails to clear `_FEOF`** (`0x0800`); `feof(fp)` stays `1` and the next `fgetc(fp)` hits `prep_read`'s `_FEOF` check, returning `EOF`, setting `_FERROR`, and setting `errno=9`. Also returns raw `c` instead of `(unsigned char)c`. | ISO C99 §7.19.7.11¶5–6: successful `ungetc` clears the EOF indicator, returns `(unsigned char)c`, and makes the pushed byte readable. | **Linked in LLVM-MOS `MAUX_NOSTDIO=0` apps** (e.g. `tar`, `awk`, `less`, `rgrep`, `bsort`). None rely on `ungetc()` after EOF without `clearerr()`; `msh`/`cc`/`evi` use `MAUX_NOSTDIO=1`. Genuine upstream defect (2-line fix). |
+| L2 | **llvm-mos-sdk** `v23.4.0` (`327de90`), `mos-platform/common/c/stdio-full.c` (`flush_buffer`, `write_byte`, `_stdio_closeall`) | `mos-sim` (`repro_flush_epipe.c`): on `write() < 0` (`EPIPE`), PDCLib-derived `flush_buffer()` sets `_FERROR` and `memmove`s remaining bytes, leaving `stream->bufidx` non-zero. Subsequent `clearerr()+fputs("NEW")+fflush` emits **`"STALENEW"`**; `fclose()` / exit `_stdio_closeall()` re-emits **`"GHOST"`**. **Newly identified memory-safety hazard:** `@write_byte` stores `buffer[bufidx++] = c` and flushes only on `bufidx == bufsize` (equality). If `flush_buffer()` fails when the buffer is full (`bufidx == bufsize`), a subsequent `clearerr()+fputc()` **writes out-of-bounds past `buffer[]`** and never matches `== bufsize` again. | POSIX / glibc / musl / BSD stdio discard failed write buffers on hard write error so `fclose()`/`_stdio_closeall()` do not re-emit stale bytes and `clearerr()`+write cannot overrun `buffer[]`. | **Linked in LLVM-MOS `MAUX_NOSTDIO=0` apps.** Exposure requires writing past a failed full-buffer flush after `clearerr()`, which no current maux app does (`msh`/`cc`/`evi` use `MAUX_NOSTDIO=1`). Candidate patch preserved; **do not blindly patch** shared upstream `stdio-full.c` without evaluating unwritten-buffer recovery semantics. |
+| L3 | **cc65** `2fa92f96`, `libsrc/common/fputs.s` | `sim65` (`repro_fputs_ferror.c`): `fputs("hello", ro_fp)` returns `-1` (`EOF`) with **`ferror(fp) == 0`** (control `fputc` sets `ferror == 1`). Root cause: `fputs.s` tail-calls `jmp _write` without saving `FILE *` or setting `_FERROR`; also misses short writes and leaks 2 bytes of C parameter stack when `checkferror` branches to `ret_eof`. | ISO C99 §7.19.7.4 + POSIX `fputs(3)`: write error sets the stream error indicator (`ferror(fp) != 0`) and returns `EOF`. | **Linked in cc65 `maux.lib` apps** (`cbank`, `nget`, `ctcp`, etc.). Current cc65 maux apps check return values directly rather than `ferror()` after `fputs()`. Candidate patch verified locally in isolation against `sim6502` without modifying `toolchains/`. |
 
-**Next steps (post-RC; owners: Agent 3 for reproduction, owner approval
-for any report):**
-1. Reduce each to a standalone reproducer against the upstream release
-   in use: llvm-mos-sdk v23.4.0 and cc65 V2.19 `2fa92f9`.
-2. Check upstream's current main for an existing fix.
-3. Only with approval: report or contribute, with the reproducer.
+**Next steps (only with explicit owner approval):**
+1. Check upstream `llvm-mos-sdk` and `cc65` current `main` before any external report.
+2. Do not submit issues or PRs upstream without owner authorization.
 
 ## maux: `PRC_PIPE` allocation leak on failure paths (stock maux 1.0)
 
