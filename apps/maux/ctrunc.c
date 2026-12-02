@@ -86,9 +86,11 @@ int main(void)
         errno = 0;
         r = dup2(-256 + fd, fd4);
         chk(r == -1 && errno == EBADF, "T2-dup2-oldneg");
-        /* If buggy dup2 opened fd4, clean it up so later tests don't leak */
-        if (close(fd4) == 0)
-            chk(0, "T2-fd4-leaked");
+        /* Verify fd4 was NOT opened by the rejected dup2 calls */
+        r = fstat(fd4, &st);
+        chk(r == -1, "T2-fd4-unopened");
+        if (r == 0)
+            close(fd4);
 
         close(fd);
     }

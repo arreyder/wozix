@@ -201,6 +201,14 @@ int kill(pid_t pid, int sig)
 {
     unsigned char p[2];
     unsigned r;
+    if (sig < 0 || sig >= NSIG) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (pid <= 0 || pid > 255) {
+        errno = ESRCH;
+        return -1;
+    }
     p[0] = (unsigned char)pid;
     p[1] = (unsigned char)sig;
     r = maux_syscall_a(SYS_KILL, p);

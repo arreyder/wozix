@@ -241,6 +241,10 @@ int ftruncate(int fd, off_t length)
 {
     unsigned long v;
     unsigned char e;
+    if (fd < 0 || fd > 7) {
+        errno = EBADF;
+        return -1;
+    }
     if (length < 0 || (unsigned long)length > 0xFFFFFFUL) {
         errno = EINVAL;
         return -1;

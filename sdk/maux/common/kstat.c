@@ -8,7 +8,11 @@
 int maux_pstat(unsigned char slot, struct maux_pstat *out)
 {
     unsigned char p[3], e;
-    p[0] = slot & 0x3F;
+    if (slot >= 64) {
+        errno = EINVAL;
+        return -1;
+    }
+    p[0] = slot;
     p[1] = (unsigned char)(unsigned)out;
     p[2] = (unsigned)out >> 8;
     if ((e = maux_syscall(SYS_PSTAT, p)) != 0)
@@ -126,6 +130,10 @@ int maux_tick(struct maux_tickinfo *out)
 int maux_ttygeo(int fd, struct maux_ttygeo *out)
 {
     unsigned char p[3], e;
+    if (fd < 0 || fd > 7) {
+        errno = EBADF;
+        return -1;
+    }
     p[0] = (unsigned char)(unsigned)out;
     p[1] = (unsigned)out >> 8;
     p[2] = (unsigned char)fd;
@@ -165,8 +173,12 @@ int maux_kstat_sys(struct maux_kstat_sys *out)
 int maux_kstat_proc(unsigned char slot, struct maux_kstat_proc *out)
 {
     unsigned char p[4], e;
+    if (slot >= 64) {
+        errno = EINVAL;
+        return -1;
+    }
     p[0] = 1;                       /* KSTAT_PROC */
-    p[1] = slot & 0x3F;
+    p[1] = slot;
     p[2] = (unsigned char)(unsigned)out;
     p[3] = (unsigned)out >> 8;
     if ((e = maux_syscall(SYS_KSTAT, p)) != 0)

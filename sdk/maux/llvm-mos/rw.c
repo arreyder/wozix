@@ -82,7 +82,10 @@ int write(int fd, const void *buf, unsigned count)
 {
     const unsigned char *p = buf;
     unsigned left = count, done = 0;
-    unsigned char e, raw = (fd >= 3 || (fd >= 0 && (binmask & fdbit[fd])));
+    unsigned char e, raw;
+    if ((unsigned)fd >= 8u)
+        return fail(0x43);
+    raw = (fd >= 3 || (binmask & fdbit[fd]));
     while (left) {
         const unsigned char *src;
         unsigned n;
@@ -118,9 +121,11 @@ int read(int fd, void *buf, unsigned count)
     unsigned char *p = buf;
     unsigned done = 0;
     unsigned char e;
+    if ((unsigned)fd >= 8u)
+        return fail(0x43);
     if (!count)
         return 0;
-    if (fd >= 3 || (fd >= 0 && (binmask & fdbit[fd]))) {
+    if (fd >= 3 || (binmask & fdbit[fd])) {
         e = call(SYS_READ, fd, buf, count);
         if (e == MLI_EOF)
             return 0;

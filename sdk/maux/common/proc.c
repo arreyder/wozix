@@ -129,6 +129,10 @@ int maux_dup2(int oldfd, int newfd)
 {
     unsigned char parm[2];
     int r;
+    if (oldfd < 0 || oldfd > 7 || newfd < 0 || newfd > 7) {
+        errno = EBADF;
+        return -1;
+    }
     parm[0] = (unsigned char)oldfd;
     parm[1] = (unsigned char)newfd;
     r = result(maux_syscall_a(SYS_DUP2, parm));

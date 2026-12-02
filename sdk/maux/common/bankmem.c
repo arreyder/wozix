@@ -59,13 +59,14 @@ bm_handle bm_alloc(unsigned long size)
 {
     unsigned char n, i;
     int k, h;
-    unsigned long banks = (size + BM_BANK_BYTES - 1) / BM_BANK_BYTES;
-    if (!banks)
-        banks = 1;
-    if (banks > 255) {
+    unsigned long banks;
+    if (size > 255UL * BM_BANK_BYTES) {
         errno = ENOMEM;
         return -1;
     }
+    banks = (size + BM_BANK_BYTES - 1) / BM_BANK_BYTES;
+    if (!banks)
+        banks = 1;
     for (h = 0; h < BM_MAX_HANDLES && tab[h].n; ++h)
         ;
     if (h == BM_MAX_HANDLES) {

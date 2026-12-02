@@ -17,6 +17,10 @@ static int ttymode(int fd, unsigned char flags)
 {
     unsigned char p[2];
     unsigned r;
+    if (fd < 0 || fd > 7) {
+        errno = EBADF;
+        return -1;
+    }
     p[0] = (unsigned char)fd;
     p[1] = flags;
     r = maux_syscall_a(SYS_TTYMODE, p);
@@ -62,7 +66,8 @@ int ioctl(int fd, unsigned long req, ...)
             return -1;
         }
         if (maux_ttygeo(fd, &g) < 0) {
-            errno = ENOTTY;
+            if (errno != EBADF)
+                errno = ENOTTY;
             return -1;
         }
         ws->ws_col = g.cols;
