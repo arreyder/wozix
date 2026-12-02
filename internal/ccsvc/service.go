@@ -26,13 +26,16 @@ import (
 
 // Config configures the Linux-hosted cross-compilation service.
 type Config struct {
-	Root       string        // apple2-lab worktree root (contains sdk/maux, toolchains/.install, build/sdk/maux)
-	CacheDir   string        // persistent content-addressed build cache directory
-	SharedRoot string        // optional root directory for shared-filesystem direct publish
-	TempDir    string        // optional parent dir for ephemeral per-job workspaces (default os.TempDir)
-	Timeout    time.Duration // per-job compile timeout (default 30s)
-	MaxJobs    int           // max concurrent compilations (default 4)
-	Sandbox    SandboxLimits // Linux namespace + rlimit sandbox settings (fail-closed)
+	Root        string        // apple2-lab worktree root (contains sdk/maux, toolchains/.install, build/sdk/maux)
+	CacheDir    string        // persistent content-addressed build cache directory
+	SharedRoot  string        // optional root directory for shared-filesystem direct publish
+	TempDir     string        // optional parent dir for ephemeral per-job workspaces (default os.TempDir)
+	Timeout     time.Duration // per-job compile timeout (default 30s)
+	ReadTimeout time.Duration // max time to read a request stream on TCP (default 15s)
+	MaxJobs     int           // max concurrent compilations (default 4)
+	MaxQueue    int           // max queued unique compile requests waiting behind MaxJobs (0 = default 4*MaxJobs; <0 = 0 queue slots)
+	MaxConns    int           // max concurrent TCP connections in Serve (default max(2*(MaxJobs+MaxQueue), 32))
+	Sandbox     SandboxLimits // Linux namespace + rlimit sandbox settings (fail-closed)
 }
 
 // BuildMeta is the persistent provenance record stored at <cache>/<build_id>/meta.json.
@@ -63,13 +66,28 @@ type BuildMeta struct {
 	CreatedAt       string       `json:"created_at"`
 }
 
-// Stats tracks service-level request and cache counters.
+// Stats tracks service-level request, concurrency, and cache counters.
 type Stats struct {
-	Requests  int64 `json:"requests"`
-	CacheHits int64 `json:"cache_hits"`
-	Compiles  int64 `json:"compiles"`
-	Failures  int64 `json:"failures"`
-	Rejected  int64 `json:"rejected"`
+	Requests     int64 `json:"requests"`
+	CacheHits    int64 `json:"cache_hits"`
+	Compiles     int64 `json:"compiles"`
+	Failures     int64 `json:"failures"`
+	Rejected     int64 `json:"rejected"`
+	Busy         int64 `json:"busy"`
+	Deduplicated int64 `json:"deduplicated"`
+	Cancelled    int64 `json:"cancelled"`
+	ActiveJobs   int   `json:"active_jobs"`
+	QueuedJobs   int   `json:"queued_jobs"`
+	ActiveConns  int   `json:"active_conns"`
+}
+
+// inflightBuild coordinates singleflight deduplication of simultaneous
+// uncached requests sharing an identical BuildID.
+type inflightBuild struct {
+	done    chan struct{}
+	resp    *Response
+	waiters int
+	cancel  context.CancelFunc
 }
 
 // Service executes validated cross-compilations using pinned cc65 and LLVM-MOS
@@ -77,15 +95,33 @@ type Stats struct {
 // by content hash.
 type Service struct {
 	cfg      Config
+	maxQueue int
+	maxConns int
 	sandbox  *sandboxRunner
 	sem      chan struct{}
+	queueSem chan struct{}
+	connSem  chan struct{}
 	sdkHash  string
 	versions sync.Map // compiler name -> first successfully probed version
-	reqs     atomic.Int64
-	hits     atomic.Int64
-	compiles atomic.Int64
-	fails    atomic.Int64
-	rejected atomic.Int64
+
+	baseCtx    context.Context
+	baseCancel context.CancelFunc
+	wg         sync.WaitGroup
+
+	inflightMu sync.Mutex
+	inflight   map[string]*inflightBuild
+
+	reqs        atomic.Int64
+	hits        atomic.Int64
+	compiles    atomic.Int64
+	fails       atomic.Int64
+	rejected    atomic.Int64
+	busy        atomic.Int64
+	dedups      atomic.Int64
+	cancelled   atomic.Int64
+	activeJobs  atomic.Int32
+	queuedJobs  atomic.Int32
+	activeConns atomic.Int32
 }
 
 var (
@@ -127,8 +163,21 @@ func New(cfg Config) (*Service, error) {
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 30 * time.Second
 	}
+	if cfg.ReadTimeout <= 0 {
+		cfg.ReadTimeout = 15 * time.Second
+	}
 	if cfg.MaxJobs <= 0 {
 		cfg.MaxJobs = 4
+	}
+	maxQueue := cfg.MaxQueue
+	if maxQueue < 0 {
+		maxQueue = 0
+	} else if maxQueue == 0 {
+		maxQueue = max(cfg.MaxJobs*4, 8)
+	}
+	maxConns := cfg.MaxConns
+	if maxConns <= 0 {
+		maxConns = max((cfg.MaxJobs+maxQueue)*2, 32)
 	}
 	if cfg.TempDir != "" {
 		absTmp, err := filepath.Abs(cfg.TempDir)
@@ -139,6 +188,7 @@ func New(cfg Config) (*Service, error) {
 			return nil, err
 		}
 		cfg.TempDir = absTmp
+		sweepOrphanJobDirs(absTmp)
 	}
 	cfg.Sandbox = normalizeSandboxLimits(cfg.Sandbox, cfg.Timeout)
 	sandbox, err := newSandboxRunner(cfg.Sandbox)
@@ -149,23 +199,62 @@ func New(cfg Config) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
+	baseCtx, baseCancel := context.WithCancel(context.Background())
 	return &Service{
-		cfg:     cfg,
-		sandbox: sandbox,
-		sem:     make(chan struct{}, cfg.MaxJobs),
-		sdkHash: sdkHash,
+		cfg:        cfg,
+		maxQueue:   maxQueue,
+		maxConns:   maxConns,
+		sandbox:    sandbox,
+		sem:        make(chan struct{}, cfg.MaxJobs),
+		queueSem:   make(chan struct{}, cfg.MaxJobs+maxQueue),
+		connSem:    make(chan struct{}, maxConns),
+		sdkHash:    sdkHash,
+		baseCtx:    baseCtx,
+		baseCancel: baseCancel,
+		inflight:   make(map[string]*inflightBuild),
 	}, nil
+}
+
+// Close cancels any in-flight builds and waits for all worker goroutines and
+// temporary job directories to clean up.
+func (s *Service) Close() {
+	s.baseCancel()
+	s.wg.Wait()
+}
+
+// sweepOrphanJobDirs removes stale a2cc-job-* directories from a dedicated
+// service TempDir on startup (left behind if a prior instance was SIGKILLed).
+func sweepOrphanJobDirs(tempDir string) {
+	ents, err := os.ReadDir(tempDir)
+	if err != nil {
+		return
+	}
+	for _, e := range ents {
+		if e.IsDir() && strings.HasPrefix(e.Name(), "a2cc-job-") {
+			_ = os.RemoveAll(filepath.Join(tempDir, e.Name()))
+		}
+	}
 }
 
 func (s *Service) SDKHash() string { return s.sdkHash }
 
+func (s *Service) MaxJobs() int  { return s.cfg.MaxJobs }
+func (s *Service) MaxQueue() int { return s.maxQueue }
+func (s *Service) MaxConns() int { return s.maxConns }
+
 func (s *Service) Stats() Stats {
 	return Stats{
-		Requests:  s.reqs.Load(),
-		CacheHits: s.hits.Load(),
-		Compiles:  s.compiles.Load(),
-		Failures:  s.fails.Load(),
-		Rejected:  s.rejected.Load(),
+		Requests:     s.reqs.Load(),
+		CacheHits:    s.hits.Load(),
+		Compiles:     s.compiles.Load(),
+		Failures:     s.fails.Load(),
+		Rejected:     s.rejected.Load(),
+		Busy:         s.busy.Load(),
+		Deduplicated: s.dedups.Load(),
+		Cancelled:    s.cancelled.Load(),
+		ActiveJobs:   int(s.activeJobs.Load()),
+		QueuedJobs:   int(s.queuedJobs.Load()),
+		ActiveConns:  int(s.activeConns.Load()),
 	}
 }
 
@@ -412,9 +501,57 @@ func (s *Service) computeBuildID(req *Request, compilerVersion string) (string, 
 	return hex.EncodeToString(sum[:])[:16], files
 }
 
-// Build validates, checks cache, compiles if needed, and returns a Response.
+// cloneResponseForRequest produces an independent per-caller Response copy so
+// deduplicated waiters can apply their own compression and shared-dir publish
+// without mutating shared maps or headers.
+func cloneResponseForRequest(src *Response, req *Request, joined bool) *Response {
+	if src == nil {
+		return &Response{
+			ExitCode:    125,
+			Diagnostics: "a2cc: empty build result\n",
+			Meta:        map[string]string{"error": "infrastructure"},
+		}
+	}
+	meta := make(map[string]string, len(src.Meta)+1)
+	for k, v := range src.Meta {
+		meta[k] = v
+	}
+	if joined {
+		meta["dedup"] = "joined"
+	}
+	cp := *src
+	cp.Meta = meta
+	if cp.ExitCode == 0 && len(cp.Binary) > 0 {
+		if req.Compress == "zx02" {
+			cp.CompressUsed = CompressZX024K
+		} else {
+			cp.CompressUsed = CompressNone
+		}
+	}
+	return &cp
+}
+
+func cloneRequest(req *Request) *Request {
+	if req == nil {
+		return &Request{}
+	}
+	cp := *req
+	cp.Warnings = append([]string(nil), req.Warnings...)
+	cp.Defines = append([]string(nil), req.Defines...)
+	cp.RawFlags = append([]string(nil), req.RawFlags...)
+	if len(req.Files) > 0 {
+		cp.Files = make([]SourceFile, len(req.Files))
+		copy(cp.Files, req.Files)
+	}
+	return &cp
+}
+
+// Build validates, checks cache, deduplicates simultaneous identical BuildIDs,
+// enforces bounded compile concurrency and queue depth, compiles if needed,
+// and returns a Response.
 func (s *Service) Build(ctx context.Context, req *Request) *Response {
 	s.reqs.Add(1)
+	req = cloneRequest(req)
 	if err := ValidateRequest(req); err != nil {
 		s.rejected.Add(1)
 		return &Response{
@@ -432,42 +569,135 @@ func (s *Service) Build(ctx context.Context, req *Request) *Response {
 	buildID, srcSummary := s.computeBuildID(req, version)
 	cacheEntry := filepath.Join(s.cfg.CacheDir, buildID)
 
-	// Check content-addressed cache first.
+	// Fast path: content-addressed cache hits bypass the compile queue completely.
 	if resp, ok := s.loadFromCache(cacheEntry, req); ok {
 		s.hits.Add(1)
 		s.maybePublishShared(req, resp)
 		return resp
 	}
 
-	// Acquire compile worker slot.
+	// Singleflight admission: join an already-in-flight identical BuildID
+	// without consuming an extra queue or worker slot; otherwise admit into
+	// the bounded compile queue (MaxJobs + maxQueue).
+	s.inflightMu.Lock()
+	// Re-check cache under inflightMu in case a just-finished leader published
+	// and removed itself from s.inflight moments ago.
+	if fb, exists := s.inflight[buildID]; exists {
+		fb.waiters++
+		s.inflightMu.Unlock()
+		s.dedups.Add(1)
+		return s.awaitInflight(ctx, fb, req, buildID, true)
+	}
+	if resp, ok := s.loadFromCache(cacheEntry, req); ok {
+		s.inflightMu.Unlock()
+		s.hits.Add(1)
+		s.maybePublishShared(req, resp)
+		return resp
+	}
 	select {
-	case s.sem <- struct{}{}:
-		defer func() { <-s.sem }()
+	case s.queueSem <- struct{}{}:
+		// Admitted into active+queued capacity.
+	default:
+		s.inflightMu.Unlock()
+		s.busy.Add(1)
+		return &Response{
+			ExitCode:    75, // EX_TEMPFAIL
+			BuildID:     buildID,
+			Diagnostics: "a2cc: server busy (compile queue full); retry later\n",
+			Meta: map[string]string{
+				"error":     "busy",
+				"max_jobs":  strconv.Itoa(s.cfg.MaxJobs),
+				"max_queue": strconv.Itoa(s.maxQueue),
+			},
+		}
+	}
+	buildCtx, buildCancel := context.WithCancel(s.baseCtx)
+	fb := &inflightBuild{
+		done:    make(chan struct{}),
+		waiters: 1,
+		cancel:  buildCancel,
+	}
+	s.inflight[buildID] = fb
+	s.wg.Add(1)
+	s.inflightMu.Unlock()
+
+	go s.runInflight(buildCtx, fb, req, buildID, version, srcSummary, cacheEntry)
+	return s.awaitInflight(ctx, fb, req, buildID, false)
+}
+
+func (s *Service) awaitInflight(ctx context.Context, fb *inflightBuild, req *Request, buildID string, joined bool) *Response {
+	select {
+	case <-fb.done:
+		resp := cloneResponseForRequest(fb.resp, req, joined)
+		if resp.ExitCode != 0 {
+			s.fails.Add(1)
+		} else {
+			s.maybePublishShared(req, resp)
+		}
+		return resp
 	case <-ctx.Done():
+		s.inflightMu.Lock()
+		fb.waiters--
+		shouldCancel := fb.waiters == 0
+		s.inflightMu.Unlock()
+		if shouldCancel {
+			fb.cancel()
+		}
+		s.cancelled.Add(1)
 		s.fails.Add(1)
 		return &Response{
 			ExitCode:    124,
 			BuildID:     buildID,
-			Diagnostics: "a2cc: request cancelled while waiting for worker\n",
+			Diagnostics: "a2cc: request cancelled\n",
 			Meta:        map[string]string{"error": processFailureKind(ctx.Err(), "", 124)},
 		}
 	}
+}
 
-	// Re-check cache after acquiring worker (coalesces duplicate concurrent builds).
-	if resp, ok := s.loadFromCache(cacheEntry, req); ok {
+func (s *Service) runInflight(buildCtx context.Context, fb *inflightBuild, req *Request, buildID, version string, srcSummary []SourceFile, cacheEntry string) {
+	defer s.wg.Done()
+	defer func() { <-s.queueSem }()
+	defer fb.cancel()
+
+	var resp *Response
+	defer func() {
+		s.inflightMu.Lock()
+		fb.resp = resp
+		delete(s.inflight, buildID)
+		close(fb.done)
+		s.inflightMu.Unlock()
+	}()
+
+	// Wait for an active compile worker slot.
+	s.queuedJobs.Add(1)
+	select {
+	case s.sem <- struct{}{}:
+		s.queuedJobs.Add(-1)
+	case <-buildCtx.Done():
+		s.queuedJobs.Add(-1)
+		resp = &Response{
+			ExitCode:    124,
+			BuildID:     buildID,
+			Diagnostics: "a2cc: request cancelled while waiting for worker\n",
+			Meta:        map[string]string{"error": processFailureKind(buildCtx.Err(), "", 124)},
+		}
+		return
+	}
+	s.activeJobs.Add(1)
+	defer func() {
+		s.activeJobs.Add(-1)
+		<-s.sem
+	}()
+
+	// Re-check cache after acquiring worker.
+	if cached, ok := s.loadFromCache(cacheEntry, req); ok {
 		s.hits.Add(1)
-		s.maybePublishShared(req, resp)
-		return resp
+		resp = cached
+		return
 	}
 
 	s.compiles.Add(1)
-	resp := s.compile(ctx, req, buildID, version, srcSummary, cacheEntry)
-	if resp.ExitCode != 0 {
-		s.fails.Add(1)
-	} else {
-		s.maybePublishShared(req, resp)
-	}
-	return resp
+	resp = s.compile(buildCtx, req, buildID, version, srcSummary, cacheEntry)
 }
 
 func (s *Service) loadFromCache(entryDir string, req *Request) (*Response, bool) {
@@ -865,6 +1095,13 @@ func (s *Service) maybePublishShared(req *Request, resp *Response) {
 
 // HandleStream processes one A2CC v1 request/response exchange on any transport.
 func (s *Service) HandleStream(ctx context.Context, r io.Reader, w io.Writer) error {
+	return s.handleStreamConn(ctx, r, w, nil)
+}
+
+func (s *Service) handleStreamConn(ctx context.Context, r io.Reader, w io.Writer, conn net.Conn) error {
+	if conn != nil {
+		_ = conn.SetReadDeadline(time.Now().Add(s.cfg.ReadTimeout))
+	}
 	req, err := ReadRequest(r)
 	if err != nil {
 		s.rejected.Add(1)
@@ -873,9 +1110,31 @@ func (s *Service) HandleStream(ctx context.Context, r io.Reader, w io.Writer) er
 			Diagnostics: "a2cc: protocol error: " + err.Error() + "\n",
 			Meta:        map[string]string{"error": "protocol"},
 		}
+		if conn != nil {
+			_ = conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
+		}
 		return WriteResponse(w, resp, false)
 	}
-	resp := s.Build(ctx, req)
+	if conn != nil {
+		// Clear read deadline now that the request has been completely received;
+		// set an overall write deadline covering queue wait + compile + slow transfer.
+		_ = conn.SetReadDeadline(time.Time{})
+		_ = conn.SetWriteDeadline(time.Now().Add(s.cfg.Timeout + 90*time.Second))
+	}
+
+	reqCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stopWatch := func() {}
+	if conn != nil {
+		stopWatch = watchPeerDisconnect(conn, cancel)
+	}
+	resp := s.Build(reqCtx, req)
+	stopWatch()
+	if reqCtx.Err() != nil && resp.ExitCode == 124 {
+		// Peer already aborted or server shutting down; best-effort write if still open.
+		_ = WriteResponse(w, resp, false)
+		return nil
+	}
 	sendBin := resp.ExitCode == 0 && resp.Meta["shared_path"] == ""
 	if !sendBin {
 		resp.CompressUsed = CompressNone
@@ -883,11 +1142,19 @@ func (s *Service) HandleStream(ctx context.Context, r io.Reader, w io.Writer) er
 	return WriteResponse(w, resp, sendBin)
 }
 
-// Serve accepts TCP connections on l and serves A2CC v1 requests until ctx ends.
+// Serve accepts TCP connections on l and serves A2CC v1 requests until ctx ends,
+// enforcing bounded concurrent connections and waiting for in-flight jobs to
+// release resources on shutdown.
 func (s *Service) Serve(ctx context.Context, l net.Listener) error {
 	go func() {
 		<-ctx.Done()
 		_ = l.Close()
+		s.baseCancel()
+	}()
+	var connWG sync.WaitGroup
+	defer func() {
+		connWG.Wait()
+		s.wg.Wait()
 	}()
 	for {
 		c, err := l.Accept()
@@ -897,10 +1164,38 @@ func (s *Service) Serve(ctx context.Context, l net.Listener) error {
 			}
 			return err
 		}
+		select {
+		case s.connSem <- struct{}{}:
+			s.activeConns.Add(1)
+		default:
+			// Connection limit saturated: send immediate protocol-valid busy response.
+			s.busy.Add(1)
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+				_ = WriteResponse(conn, &Response{
+					ExitCode:    75,
+					Diagnostics: "a2cc: server busy (connection limit reached); retry later\n",
+					Meta: map[string]string{
+						"error":     "busy",
+						"max_conns": strconv.Itoa(s.maxConns),
+					},
+				}, false)
+				if tc, ok := conn.(*net.TCPConn); ok {
+					_ = tc.CloseWrite()
+				}
+			}(c)
+			continue
+		}
+		connWG.Add(1)
 		go func(conn net.Conn) {
-			defer conn.Close()
-			_ = conn.SetDeadline(time.Now().Add(s.cfg.Timeout + 90*time.Second))
-			_ = s.HandleStream(ctx, conn, conn)
+			defer connWG.Done()
+			defer func() {
+				s.activeConns.Add(-1)
+				<-s.connSem
+				_ = conn.Close()
+			}()
+			_ = s.handleStreamConn(ctx, conn, conn, conn)
 			if tc, ok := conn.(*net.TCPConn); ok {
 				_ = tc.CloseWrite()
 			}
