@@ -155,8 +155,14 @@ mode_t umask(mode_t mask)
 
 int maux_fdstat(int fd)
 {
-    unsigned char p = (unsigned char)fd;
-    unsigned r = maux_syscall_a(SYS_FDSTAT, &p);
+    unsigned char p;
+    unsigned r;
+    if (fd < 0 || fd > 7) {
+        errno = EBADF;
+        return -1;
+    }
+    p = (unsigned char)fd;
+    r = maux_syscall_a(SYS_FDSTAT, &p);
     if (r & 0x100) {
         maux_fail((unsigned char)r);
         errno = EBADF;

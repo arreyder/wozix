@@ -25,6 +25,7 @@ static unsigned char tbuf[256];   /* one maux WRITE per 255 bytes of tty text */
 static unsigned char line[256];
 static unsigned llen, lpos;
 static unsigned char binmask;     /* bit 0..2: raw binary mode for fd 0..2 */
+static const unsigned char fdbit[3] = { 1, 2, 4 };
 
 int maux_fail(unsigned char code);
 #define fail maux_fail
@@ -38,17 +39,17 @@ void maux_rw_reset(int fd)
 int maux_set_binary(int fd, int on)
 {
     int prev;
-    if (fd < 0 || fd > 7) {
+    if ((unsigned)fd >= 8u) {
         errno = EBADF;
         return -1;
     }
     if (fd >= 3)
         return 1;
-    prev = (binmask & (1u << fd)) ? 1 : 0;
+    prev = (binmask & fdbit[fd]) ? 1 : 0;
     if (on)
-        binmask |= (unsigned char)(1u << fd);
+        binmask |= fdbit[fd];
     else
-        binmask &= (unsigned char)~(1u << fd);
+        binmask &= (unsigned char)~fdbit[fd];
     if (fd == 0)
         llen = lpos = 0;
     return prev;
@@ -56,17 +57,19 @@ int maux_set_binary(int fd, int on)
 
 int maux_get_binary(int fd)
 {
-    if (fd < 0 || fd > 7) {
+    if ((unsigned)fd >= 8u) {
         errno = EBADF;
         return -1;
     }
     if (fd >= 3)
         return 1;
-    return (binmask & (1u << fd)) ? 1 : 0;
+    return (binmask & fdbit[fd]) ? 1 : 0;
 }
 
 static unsigned char call(unsigned char c, int fd, void *buf, unsigned n)
 {
+    if ((unsigned)fd >= 8u)
+        return 0x43;
     rw.count = 4;
     rw.ref = (unsigned char)fd;
     rw.buf = buf;
@@ -79,7 +82,7 @@ int write(int fd, const void *buf, unsigned count)
 {
     const unsigned char *p = buf;
     unsigned left = count, done = 0;
-    unsigned char e, raw = (fd >= 3 || (fd >= 0 && (binmask & (1u << fd))));
+    unsigned char e, raw = (fd >= 3 || (fd >= 0 && (binmask & fdbit[fd])));
     while (left) {
         const unsigned char *src;
         unsigned n;
@@ -117,7 +120,7 @@ int read(int fd, void *buf, unsigned count)
     unsigned char e;
     if (!count)
         return 0;
-    if (fd >= 3 || (fd >= 0 && (binmask & (1u << fd)))) {
+    if (fd >= 3 || (fd >= 0 && (binmask & fdbit[fd]))) {
         e = call(SYS_READ, fd, buf, count);
         if (e == MLI_EOF)
             return 0;

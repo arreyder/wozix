@@ -173,6 +173,10 @@ _write: sta     ptr3            ; count
         sta     ptr1
         stx     ptr1+1
         jsr     popax           ; fd
+        cpx     #0              ; reject fd < 0 or fd >= 8 (no 8-bit truncation!)
+        bne     @wbadfd
+        cmp     #8
+        bcs     @wbadfd
         sta     tmp3
         lda     #0
         sta     total
@@ -185,6 +189,8 @@ _write: sta     ptr3            ; count
         and     binmask
         bne     @raw
         jmp     @tty
+@wbadfd: lda    #$43            ; EBADF
+        jmp     ___mappederrno
 @raw:   ; raw: loop until all bytes written or error (blocking fds/pipes)
         lda     ptr3
         ora     ptr3+1
@@ -308,6 +314,10 @@ _read:  sta     ptr3            ; count
         sta     ptr1
         stx     ptr1+1
         jsr     popax           ; fd
+        cpx     #0              ; reject fd < 0 or fd >= 8 (no 8-bit truncation!)
+        bne     @rbadfd
+        cmp     #8
+        bcs     @rbadfd
         sta     tmp3
         cmp     #3
         bcs     @raw
@@ -316,6 +326,8 @@ _read:  sta     ptr3            ; count
         and     binmask
         bne     @raw
         jmp     @tty
+@rbadfd: lda    #$43            ; EBADF
+        jmp     ___mappederrno
 @raw:   lda     ptr1            ; raw fd: straight through
         sta     ptr2
         lda     ptr1+1

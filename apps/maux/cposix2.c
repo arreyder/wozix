@@ -332,6 +332,20 @@ int main(void)
         CHECK(memmem("abcdef", 6, "cde", 3) != 0 && memmem("abcdef", 6, "xyz", 3) == 0, "memmem");
     }
 
+    /* out-of-range fd must fail EBADF, never truncate 256 -> fd 0 or 257 -> fd 1 */
+    {
+        char c = 'X';
+        int r1, r2, r3, r4;
+        errno = 0; r1 = write(257, &c, 1);
+        CHECK(r1 == -1 && errno == EBADF, "write(257) EBADF");
+        errno = 0; r2 = write(-255, &c, 1);
+        CHECK(r2 == -1 && errno == EBADF, "write(-255) EBADF");
+        errno = 0; r3 = read(256, &c, 1);
+        CHECK(r3 == -1 && errno == EBADF, "read(256) EBADF");
+        errno = 0; r4 = isatty(256);
+        CHECK(r4 == 0 && errno == EBADF, "isatty(256) EBADF");
+    }
+
     printf("%s %u checks\n", bad ? "CPOSIX2 FAILED" : "CPOSIX2 OK", checks);
     return bad;
 }
