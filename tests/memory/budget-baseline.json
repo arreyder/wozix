@@ -1,0 +1,103 @@
+{
+  "_comment": "Evidence-backed memory regression thresholds anchored to RC reference 576241c (integration/maux-system 9a6eb35 + llvm-mos-repaired + RC fixes). Checked via: python3 scripts/mem-ledger.py --zx02 --check-budget tests/memory/budget-baseline.json",
+  "runtime_limits": {
+    "sw_stack_reserve_bytes": 2048,
+    "sw_stack_warn_max": 1024,
+    "sw_stack_fail_max": 1792,
+    "hw_stack_size_bytes": 256,
+    "hw_stack_warn_max": 128,
+    "hw_stack_fail_max": 192,
+    "ramworks_1m_min_procs": 15,
+    "ramworks_2m_min_procs": 31,
+    "ramworks_4m_min_procs": 47,
+    "ramworks_4m_pool_banks": 16
+  },
+  "kernel": {
+    "flat_free": { "baseline": 747, "warn_min": 512, "fail_min": 256 },
+    "kseg_free": { "baseline": 23,  "warn_min": 16,  "fail_min": 0 },
+    "lseg_free": { "baseline": 3,   "warn_min": 2,   "fail_min": 0 },
+    "kbss_free": { "baseline": 0,   "warn_min": 0,   "fail_min": 0 }
+  },
+  "apps": {
+    "maux-llvm/msh": {
+      "bin_baseline": 46528, "bin_warn_max": 46400, "bin_fail_max": 46592,
+      "heap_warn_min": 7680, "heap_fail_min": 6144,
+      "zx02_fail_max": 31744
+    },
+    "maux-llvm/awk": {
+      "bin_baseline": 44686, "bin_warn_max": 45568, "bin_fail_max": 46592,
+      "heap_warn_min": 5120, "heap_fail_min": 4096,
+      "zx02_fail_max": 31744
+    },
+    "maux-llvm/cc": {
+      "bin_baseline": 26362, "bin_warn_max": 27648, "bin_fail_max": 29696,
+      "heap_warn_min": 5632, "heap_fail_min": 4096,
+      "zx02_fail_max": 20480
+    },
+    "maux-llvm/evi": {
+      "bin_baseline": 18776, "bin_warn_max": 20480, "bin_fail_max": 22528,
+      "heap_warn_min": 19456, "heap_fail_min": 16384,
+      "zx02_fail_max": 15360
+    },
+    "maux-llvm/bsort": {
+      "bin_baseline": 25583, "bin_warn_max": 26624, "bin_fail_max": 28672,
+      "heap_warn_min": 11264, "heap_fail_min": 9216,
+      "zx02_fail_max": 19456
+    },
+    "maux-llvm/rgrep": {
+      "bin_baseline": 30736, "bin_warn_max": 31744, "bin_fail_max": 33792,
+      "heap_warn_min": 11264, "heap_fail_min": 9216,
+      "zx02_fail_max": 23552
+    },
+    "maux-llvm/tar": {
+      "bin_baseline": 28937, "bin_warn_max": 29696, "bin_fail_max": 31744,
+      "heap_warn_min": 13312, "heap_fail_min": 11264,
+      "zx02_fail_max": 20480
+    },
+    "maux-llvm/less": {
+      "bin_baseline": 34432, "bin_warn_max": 35840, "bin_fail_max": 37888,
+      "heap_warn_min": 8192, "heap_fail_min": 6144,
+      "zx02_fail_max": 26624
+    },
+    "ports/sha256sum": {
+      "bin_baseline": 32884, "bin_warn_max": 33792, "bin_fail_max": 35840,
+      "heap_warn_min": 9728, "heap_fail_min": 8192,
+      "zx02_fail_max": 24576
+    },
+    "maux-llvm/ctcp": {
+      "bin_baseline": 25097, "bin_warn_max": 26624, "bin_fail_max": 28672,
+      "heap_warn_min": 16384, "heap_fail_min": 14336,
+      "zx02_fail_max": 18432
+    },
+    "maux-llvm/nget": {
+      "bin_baseline": 20983, "bin_warn_max": 22528, "bin_fail_max": 24576,
+      "heap_warn_min": 20480, "heap_fail_min": 18432,
+      "zx02_fail_max": 16384
+    },
+    "netd/netd": {
+      "bin_baseline": 16226, "bin_warn_max": 17408, "bin_fail_max": 19456,
+      "heap_warn_min": 24576, "heap_fail_min": 20480,
+      "zx02_fail_max": 11264
+    },
+    "netd/netpeer": {
+      "bin_baseline": 14767, "bin_warn_max": 16384, "bin_fail_max": 18432,
+      "heap_warn_min": 26624, "heap_fail_min": 22528,
+      "zx02_fail_max": 10240
+    },
+    "netd/netprobe": {
+      "bin_baseline": 19442, "bin_warn_max": 20480, "bin_fail_max": 22528,
+      "heap_warn_min": 22528, "heap_fail_min": 18432,
+      "zx02_fail_max": 13312
+    },
+    "maux-cc65/chello": {
+      "bin_baseline": 6597, "bin_warn_max": 7168, "bin_fail_max": 8192,
+      "heap_warn_min": 35840, "heap_fail_min": 32768,
+      "zx02_fail_max": 5632
+    },
+    "maux-llvm/chello": {
+      "bin_baseline": 13332, "bin_warn_max": 14336, "bin_fail_max": 15360,
+      "heap_warn_min": 29696, "heap_fail_min": 26624,
+      "zx02_fail_max": 10752
+    }
+  }
+}
