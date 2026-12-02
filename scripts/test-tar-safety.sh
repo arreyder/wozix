@@ -202,6 +202,29 @@ int main(void)
         }
     }
     /* Truncated payload: create archive of big8k (8192 B), truncate to 700 B */
+    /* Deep nesting (integration, RC3): a 12-level tree must fail gracefully
+     * (fd exhaustion or the TAR_MAX_DEPTH guard), never crash; the archive
+     * of the reachable levels must still list. */
+    {
+        char dp[80];
+        int lv, ok = 1;
+        strcpy(dp, "/tmp/dp");
+        CHECK(mkdir(dp, 0755) == 0, "mkdir /tmp/dp");
+        for (lv = 0; lv < 12 && ok; ++lv) {
+            strcat(dp, "/x");
+            ok = mkdir(dp, 0755) == 0;
+        }
+        CHECK(ok, "mkdir 12-level tree");
+        {
+            char *ad[] = {"tar", "-cf", "/tmp/dp.tar", "/tmp/dp", 0};
+            CHECK(run_tar(ad) != 0, "deep: tar reports the skipped levels");
+        }
+        {
+            char *al[] = {"tar", "-tf", "/tmp/dp.tar", 0};
+            CHECK(run_tar(al) == 0, "deep: partial archive still lists");
+        }
+    }
+
     {
         char *av1[] = { "/bin/tar", "-cf", "/tmp/b8.tar", "-C", "/tmp/ts", "big8k", 0 };
         int fi, fo, n;

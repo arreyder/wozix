@@ -132,7 +132,15 @@ static unsigned char tar_blk[512];
 static unsigned char tar_hdr[512];
 static char tar_name[256];
 
-static int archive_path(int outfd, const char *path)
+/* Recursion depth guard. Each archive_path level costs 187 B of LLVM-MOS
+ * software stack (child[128], struct stat, spills) and ~7 B of hardware
+ * stack; the base below the first level is ~175 B. 8 levels = ~1,671 B of
+ * the 2,048 B reserve. Today opendir() runs out of fds first (8 per process:
+ * stdio + archive + one per open directory), so this is the stated bound,
+ * not the incidental one. Deeper subtrees are skipped with an error. */
+#define TAR_MAX_DEPTH 8
+
+static int archive_path(int outfd, const char *path, unsigned char depth)
 {
     struct stat st;
     char *clean = (char *)tar_hdr;
@@ -188,7 +196,13 @@ static int archive_path(int outfd, const char *path)
             if (child[strlen(child) - 1] != '/')
                 strcat(child, "/");
             strcat(child, de->d_name);
-            ret |= archive_path(outfd, child);
+            if (depth >= TAR_MAX_DEPTH) {
+                fprintf(stderr, "tar: %s: nested deeper than %u levels, skipped\n",
+                        child, (unsigned)TAR_MAX_DEPTH);
+                ret = 1;
+                continue;
+            }
+            ret |= archive_path(outfd, child, (unsigned char)(depth + 1));
         }
         closedir(d);
         return ret;
@@ -468,7 +482,7 @@ int main(int argc, char *argv[])
             return 1;
         }
         for (; i < argc; ++i)
-            ret |= archive_path(fd, argv[i]);
+            ret |= archive_path(fd, argv[i], 1);
         memset(zeros, 0, 512);
         write_full(fd, zeros, 512);
         write_full(fd, zeros, 512);

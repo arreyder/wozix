@@ -75,6 +75,7 @@ else
   stage lc-build-id  1 python3 -I scripts/test-lc-build-id.py
   stage pipe-leak    1 scripts/test-pipe-leak.sh
   stage tar-safety   1 scripts/test-tar-safety.sh
+  stage sdk-trunc    1 scripts/test-sdk-truncation.sh
   stage emu-all      1 emu all
   stage difftest     1 make difftest
   stage unix-accept  1 make unix-accept
