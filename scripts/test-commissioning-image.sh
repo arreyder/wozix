@@ -88,14 +88,24 @@ if [ "$have_ssc_rom" = 1 ]; then
     echo "CHECK 04 hwprobe(apple2ee + SSC S2): PASS"
 fi
 
-# 5. Stage 0 + REGRESSION (Findings 1, 6, Note 11):
+# 5. Stage 0 + REGRESSION (Findings 1, 6, Note 11, A2-011 ZP preservation):
 #    hwprobe.sys diskless on Stock Unenhanced NMOS 6502 (apple2e, 128K + SSC S3)
-#    with HIRES ($C057) + 80STORE ($C001) selected at entry AND stale $BF00=$4C!
+#    with HIRES ($C057) + 80STORE ($C001) selected at entry, stale $BF00=$4C,
+#    and full 22-byte zero-page ($06-$1B, incl. Applesoft USR vector $0A-$0C)
+#    monitor-side before/after comparison!
 nmos_hires_status="SKIPPED_NO_NMOS_ROM"
+nmos_applesoft_zp_status="SKIPPED_NO_NMOS_ROM"
 if [ "$have_nmos_chr" = 1 ] && [ "$have_ssc_rom" = 1 ]; then
     cat > "$OUT/run-nmos-hires.lua" <<'LUA'
 local frame = 0
 local loaded = false
+local pre_zp = {}
+local seed_zp = {
+  0xA1, 0xB2, 0xC3, 0xD4, -- $06-$09: caller/user ZP
+  0x4C, 0x99, 0xE1,       -- $0A-$0C: Applesoft USR vector (JMP $E199)
+  0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, -- $0D-$15
+  0x52, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE                    -- $16-$1B
+}
 emu.register_frame_done(function()
   frame = frame + 1
   if frame == 90 and not loaded then
@@ -107,6 +117,11 @@ emu.register_frame_done(function()
     f:close()
     for i = 1, #data do
       mem:write_u8(0x2000 + i - 1, data:byte(i))
+    end
+    -- Seed all 22 bytes of hwprobe's .zeropage ($06-$1B) with distinct sentinels
+    for i = 1, #seed_zp do
+      mem:write_u8(0x0006 + i - 1, seed_zp[i])
+      pre_zp[i] = mem:read_u8(0x0006 + i - 1)
     end
     -- Plant stale $4C at $BF00 (Note 11: must NOT trigger MLI QUIT when $BF03/$BF98 invalid)
     mem:write_u8(0xBF00, 0x4C)
@@ -135,11 +150,21 @@ emu.register_frame_done(function()
     local rd_hires = mem:read_u8(0xC01D) & 0x80
     local rd_80st  = mem:read_u8(0xC018) & 0x80
     local rd_pg2   = mem:read_u8(0xC01C) & 0x80
+    local pre_hex, post_hex = {}, {}
+    local zp_diffs = 0
+    for i = 1, #seed_zp do
+      local post_b = mem:read_u8(0x0006 + i - 1)
+      pre_hex[#pre_hex+1] = string.format("%02X", pre_zp[i])
+      post_hex[#post_hex+1] = string.format("%02X", post_b)
+      if post_b ~= pre_zp[i] then zp_diffs = zp_diffs + 1 end
+    end
     local rows = {0x400,0x480,0x500,0x580,0x600,0x680,0x700,0x780,
                   0x428,0x4A8,0x528,0x5A8,0x628,0x6A8,0x728,0x7A8,
                   0x450,0x4D0,0x550,0x5D0,0x650,0x6D0,0x750,0x7D0}
     local out = io.open("build/emu/commish-qual/hwprobe-nmos-hires.txt", "w")
-    out:write(string.format("POST_STATE pc=%04X hires=%02X s80=%02X pg2=%02X\n", pc, rd_hires, rd_80st, rd_pg2))
+    out:write(string.format("POST_STATE pc=%04X hires=%02X s80=%02X pg2=%02X zp_diffs=%d\n", pc, rd_hires, rd_80st, rd_pg2, zp_diffs))
+    out:write("PRE_ZP=" .. table.concat(pre_hex, "") .. "\n")
+    out:write("POST_ZP=" .. table.concat(post_hex, "") .. "\n")
     for _, base in ipairs(rows) do
       local line = {}
       for c = 0, 39 do
@@ -158,7 +183,7 @@ LUA
         mame apple2e -rompath "$ROMPATH" -aux ext80 -sl3 ssc -sl2 "" -sl4 "" -sl6 "" -sl7 "" \
         -video none -sound none -nothrottle -skip_gameinfo -nomouse -seconds_to_run 20 \
         -autoboot_script build/emu/commish-qual/run-nmos-hires.lua > "$OUT/hwprobe-nmos-hires.log" 2>&1
-    grep -q 'POST_STATE pc=0380 hires=80 s80=80 pg2=00' "$OUT/hwprobe-nmos-hires.txt"
+    grep -q 'POST_STATE pc=0380 hires=80 s80=80 pg2=00 zp_diffs=0' "$OUT/hwprobe-nmos-hires.txt"
     grep -q 'CPU=NMOS6502 ROM=IIE_UNENH' "$OUT/hwprobe-nmos-hires.txt"
     grep -q 'RAM=128K_AUX BANKS=0001 HIGH=00' "$OUT/hwprobe-nmos-hires.txt"
     grep -q 'AUX_CHECK=PASS SW=80/80/00' "$OUT/hwprobe-nmos-hires.txt"
@@ -166,7 +191,135 @@ LUA
     grep -q 'MAUX_READY=NO NEED=65C02' "$OUT/hwprobe-nmos-hires.txt"
     grep -q 'HWPROBE DONE' "$OUT/hwprobe-nmos-hires.txt"
     nmos_hires_status="PASS"
-    echo "CHECK 05 hwprobe(stock NMOS apple2e HIRES+80STORE+stale BF00): PASS"
+    echo "CHECK 05 hwprobe(stock NMOS apple2e HIRES+80STORE+stale BF00+22B ZP): PASS"
+
+    # 12. REGRESSION (A2-011): stock NMOS apple2e real ROM Applesoft diskless path:
+    #     Stage hwprobe.sys at $2000 while settled at ROM Applesoft `]` prompt,
+    #     compare zero page ($06-$1B) from the MAME monitor side BEFORE `CALL 8192`,
+    #     AFTER `CALL 8192`, and AFTER `PRINT 2+2` with ZERO host POKEs.
+    #     Require caller-owned user ZP ($06-$09), Applesoft USR vector ($0A-$0C = 4C99E1),
+    #     and probe upper ZP ($16-$1B) to remain bit-for-bit identical while accounting
+    #     for Applesoft's own statement parser scratch ($0D-$15).
+    cat > "$OUT/run-nmos-applesoft-zp.lua" <<'LUA'
+local frame = 0
+local pre_zp, post_call_zp, post_print_zp = {}, {}, {}
+
+local function read_range_hex(mem, lo, hi)
+  local t = {}
+  for a = lo, hi do t[#t+1] = string.format("%02X", mem:read_u8(a)) end
+  return table.concat(t, "")
+end
+
+local function read_zp(mem)
+  local z = {}
+  for i = 0, 21 do z[i + 1] = mem:read_u8(0x0006 + i) end
+  return z
+end
+
+local function fmt_slice(z, i1, i2)
+  local t = {}
+  for i = i1, i2 do t[#t+1] = string.format("%02X", z[i]) end
+  return table.concat(t, "")
+end
+
+local function slice_diffs(a, b, i1, i2)
+  local n = 0
+  for i = i1, i2 do if a[i] ~= b[i] then n = n + 1 end end
+  return n
+end
+
+local function read_screen(mem)
+  local rows = {0x400,0x480,0x500,0x580,0x600,0x680,0x700,0x780,
+                0x428,0x4A8,0x528,0x5A8,0x628,0x6A8,0x728,0x7A8,
+                0x450,0x4D0,0x550,0x5D0,0x650,0x6D0,0x750,0x7D0}
+  local lines = {}
+  for _, base in ipairs(rows) do
+    local line = {}
+    for c = 0, 39 do
+      local b = mem:read_u8(base + c) & 0x7F
+      if b < 32 or b > 126 then b = 32 end
+      line[#line+1] = string.char(b)
+    end
+    lines[#lines+1] = table.concat(line)
+  end
+  return table.concat(lines, "\n") .. "\n"
+end
+
+emu.register_frame_done(function()
+  frame = frame + 1
+  local cpu = manager.machine.devices[":maincpu"]
+  local mem = cpu.spaces["program"]
+  if frame == 100 then
+    -- Stage hwprobe.sys at $2000 while stock NMOS apple2e sits at ROM Applesoft prompt
+    local f = assert(io.open("build/bin/asm/hwprobe.sys", "rb"))
+    local data = f:read("*a")
+    f:close()
+    for i = 1, #data do
+      mem:write_u8(0x2000 + i - 1, data:byte(i))
+    end
+    -- Enable external Slot 3 SSC ROM (POKE 49163,0 equivalent)
+    mem:write_u8(0xC00B, 0)
+    -- Seed caller-owned user ZP $06-$09; leave ROM Applesoft's real $0A-$1B untouched!
+    mem:write_u8(0x0006, 0xA1)
+    mem:write_u8(0x0007, 0xB2)
+    mem:write_u8(0x0008, 0xC3)
+    mem:write_u8(0x0009, 0xD4)
+    -- Monitor-side snapshot BEFORE CALL 8192
+    pre_zp = read_zp(mem)
+    -- Execute hwprobe.sys through real ROM Applesoft (no host POKEs afterward)
+    manager.machine.natkeyboard:post("CALL 8192\r")
+  elseif frame == 280 then
+    -- Monitor-side snapshot AFTER CALL 8192 returns via RTS to Applesoft `]`
+    post_call_zp = read_zp(mem)
+    -- Capture hwprobe screen + mailbox before PRINT 2+2 scrolls it
+    local out = assert(io.open("build/emu/commish-qual/hwprobe-nmos-applesoft-call.txt", "w"))
+    out:write("MBOX=" .. read_range_hex(mem, 0x0300, 0x031C) .. "\n")
+    out:write(read_screen(mem))
+    out:close()
+    -- Benign prompt check in Applesoft (zero host POKEs)
+    manager.machine.natkeyboard:post("PRINT 2+2\r")
+  elseif frame == 380 then
+    post_print_zp = read_zp(mem)
+    local out = assert(io.open("build/emu/commish-qual/hwprobe-nmos-applesoft-zp.txt", "w"))
+    out:write("PRE_ZP_06_1B="        .. fmt_slice(pre_zp, 1, 22) .. "\n")
+    out:write("POST_CALL_ZP_06_1B="  .. fmt_slice(post_call_zp, 1, 22) .. "\n")
+    out:write("POST_PRINT_ZP_06_1B=" .. fmt_slice(post_print_zp, 1, 22) .. "\n")
+    out:write(string.format("CALLER_USER_06_09 pre=%s post_call=%s post_print=%s diffs_call=%d diffs_print=%d\n",
+      fmt_slice(pre_zp, 1, 4), fmt_slice(post_call_zp, 1, 4), fmt_slice(post_print_zp, 1, 4),
+      slice_diffs(pre_zp, post_call_zp, 1, 4), slice_diffs(pre_zp, post_print_zp, 1, 4)))
+    out:write(string.format("APPLESOFT_USR_0A_0C pre=%s post_call=%s post_print=%s diffs_call=%d diffs_print=%d\n",
+      fmt_slice(pre_zp, 5, 7), fmt_slice(post_call_zp, 5, 7), fmt_slice(post_print_zp, 5, 7),
+      slice_diffs(pre_zp, post_call_zp, 5, 7), slice_diffs(pre_zp, post_print_zp, 5, 7)))
+    out:write(string.format("APPLESOFT_SCRATCH_0D_15 pre=%s post_call=%s post_print=%s\n",
+      fmt_slice(pre_zp, 8, 16), fmt_slice(post_call_zp, 8, 16), fmt_slice(post_print_zp, 8, 16)))
+    out:write(string.format("PROBE_UPPER_16_1B pre=%s post_call=%s post_print=%s diffs_call=%d diffs_print=%d\n",
+      fmt_slice(pre_zp, 17, 22), fmt_slice(post_call_zp, 17, 22), fmt_slice(post_print_zp, 17, 22),
+      slice_diffs(pre_zp, post_call_zp, 17, 22), slice_diffs(pre_zp, post_print_zp, 17, 22)))
+    out:write("--- SCREEN AFTER PRINT 2+2 ---\n")
+    out:write(read_screen(mem))
+    out:close()
+    manager.machine:exit()
+  end
+end)
+LUA
+    docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$ROOT:/work" -w /work apple2-lab:dev \
+        mame apple2e -rompath "$ROMPATH" -aux ext80 -sl3 ssc -sl2 "" -sl4 "" -sl6 "" -sl7 "" \
+        -video none -sound none -nothrottle -skip_gameinfo -nomouse -seconds_to_run 30 \
+        -autoboot_script build/emu/commish-qual/run-nmos-applesoft-zp.lua > "$OUT/hwprobe-nmos-applesoft-zp.log" 2>&1
+    grep -q 'MBOX=41324C42020000010006EAC10100008000000400000000000100000000' "$OUT/hwprobe-nmos-applesoft-call.txt"
+    grep -q 'CPU=NMOS6502 ROM=IIE_UNENH ID=06/EA/C1' "$OUT/hwprobe-nmos-applesoft-call.txt"
+    grep -q 'RAM=128K_AUX BANKS=0001 HIGH=00' "$OUT/hwprobe-nmos-applesoft-call.txt"
+    grep -q 'AUX_CHECK=PASS SW=00/00/00' "$OUT/hwprobe-nmos-applesoft-call.txt"
+    grep -q 'S3=SSC 38/18/01/31' "$OUT/hwprobe-nmos-applesoft-call.txt"
+    grep -q 'MAUX_READY=NO NEED=65C02' "$OUT/hwprobe-nmos-applesoft-call.txt"
+    grep -q 'HWPROBE DONE' "$OUT/hwprobe-nmos-applesoft-call.txt"
+    grep -q 'CALLER_USER_06_09 pre=A1B2C3D4 post_call=A1B2C3D4 post_print=A1B2C3D4 diffs_call=0 diffs_print=0' "$OUT/hwprobe-nmos-applesoft-zp.txt"
+    grep -q 'APPLESOFT_USR_0A_0C pre=4C99E1 post_call=4C99E1 post_print=4C99E1 diffs_call=0 diffs_print=0' "$OUT/hwprobe-nmos-applesoft-zp.txt"
+    grep -q 'PROBE_UPPER_16_1B .* diffs_call=0 diffs_print=0' "$OUT/hwprobe-nmos-applesoft-zp.txt"
+    grep -q 'PRINT 2+2' "$OUT/hwprobe-nmos-applesoft-zp.txt"
+    grep -q '^4[[:space:]]*$' "$OUT/hwprobe-nmos-applesoft-zp.txt"
+    nmos_applesoft_zp_status="PASS"
+    echo "CHECK 12 hwprobe(stock NMOS apple2e Applesoft CALL 8192 + monitor-side ZP preserve): PASS"
 fi
 
 # 6. REGRESSION (Finding 7): hwprobe.sys on W65C02 + 8 MiB RAMWorks with
@@ -423,7 +576,7 @@ rep = {
     "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     "verification_class": "mame-0.285-emulator",
     "physical_hardware_verified": False,
-    "remediation_task": "A2-007",
+    "remediation_task": "A2-011",
     "artifacts": {
         "hwprobe.sys": {"bytes": os.path.getsize("build/bin/asm/hwprobe.sys"), "sha256": sha256("build/bin/asm/hwprobe.sys")},
         "hwprobe.po": {"bytes": os.path.getsize("build/disks/hwprobe.po"), "sha256": sha256("build/disks/hwprobe.po")},
@@ -435,13 +588,14 @@ rep = {
         "02_hwprobe_apple2ee_128k_ext80": "PASS",
         "03_hwprobe_apple2ee_8mib_rw3": "PASS",
         "04_hwprobe_apple2ee_ssc_slot2": "$ssc_hwprobe_status",
-        "05_hwprobe_stock_nmos_hires_80store_stale_bf00": "$nmos_hires_status",
+        "05_hwprobe_stock_nmos_hires_80store_stale_bf00_zp": "$nmos_hires_status",
         "06_hwprobe_cmos_rw3_unenhanced_rom_rejected": "PASS",
         "07_maux_commish_explicit_pool_80": "PASS" if m_sum and m_sum.group(2) == "0" else "FAIL",
         "08_commish_rejects_missing_zero_wrong_pool": "PASS",
         "09_cdiag_s_fails_when_ssc_missing": "PASS",
         "10_cdiag_coop_timer_fails_default_withholds_opt": "PASS",
         "11_cdiag_s_init_preserved_and_busy_lock_refusal": "$ssc_busy_status",
+        "12_hwprobe_stock_nmos_applesoft_zp_preserve": "$nmos_applesoft_zp_status",
     },
     "parsed_results": {
         "commish_summary": {
@@ -469,4 +623,4 @@ with open("$REPORT", "w") as f:
     json.dump(rep, f, indent=2)
 print("Wrote", "$REPORT")
 PY
-echo "test-commissioning-image: PASS (11/11 checks)"
+echo "test-commissioning-image: PASS (12/12 checks)"

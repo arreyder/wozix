@@ -5,7 +5,11 @@
 ; Strictly avoids all 65C02 opcodes and performs ZERO writes to peripheral
 ; slot I/O registers ($C090-$C0FF).
 ;
-; Safety guarantees (A2-006/A2-007):
+; Safety guarantees (A2-006/A2-007/A2-011):
+;   - Saves and restores its entire .zeropage footprint ($06-$1B, 22 bytes,
+;     including caller user ZP $06-$09 and the Applesoft USR vector $0A-$0C)
+;     into BSS before touching any ZP variable and before returning via RTS
+;     or MLI QUIT.
 ;   - Saves RDHIRES ($C01D), RD80STORE ($C018), RDPAGE2 ($C01C) before touching
 ;     80STORE/PAGE2 and forces LORES ($C056) BEFORE SET80STORE+HISCR so
 ;     $2000-$3FFF (where hwprobe executes) never maps to aux RAM when HIRES
@@ -54,6 +58,7 @@ PD_IRQJMP = $BF03               ; ProDOS 8 ALLOC_INTERRUPT/IRQ entry JMP
 PD_MACHID = $BF98               ; ProDOS 8 MACHID byte (bit 7=1 on IIe)
 
         .zeropage
+zp_start:
 ptr:      .res 2
 sptr:     .res 2
 cntlo:    .res 1
@@ -74,9 +79,19 @@ b0b:      .res 1
 b0c:      .res 1
 mready:   .res 1
 tmp:      .res 1
+zp_end:
+ZP_LEN    = zp_end - zp_start
+        .assert ZP_LEN <= 128, error, "ZP_LEN exceeds signed BPL loop range"
 
         .segment "CODE"
 start:
+        ; ---- 0. Save caller's zero page ($06-$1B, incl. Applesoft USR vector) ----
+        ldx #ZP_LEN-1
+@zp_sv: lda zp_start,x
+        sta zpsave,x
+        dex
+        bpl @zp_sv
+
         ; ---- 1. CPU detection (NMOS 6502 vs CMOS 65C02) ----
         sei
         sed
@@ -677,6 +692,13 @@ start:
         sta HISCR
 
 @chk_exit:
+        ; Restore caller's zero page ($06-$1B) before returning to Applesoft/Monitor/ProDOS
+        ldx #ZP_LEN-1
+@zp_rs: lda zpsave,x
+        sta zp_start,x
+        dex
+        bpl @zp_rs
+
         ; Exit safely (Note 11): verify ProDOS MLI ($BF00=$4C), IRQ JMP
         ; ($BF03=$4C), and Apple IIe MACHID bit 7 ($BF98 & $80) before MLI QUIT.
         lda MLI
@@ -755,6 +777,7 @@ stname_lo:
         .word st_none, st_sp, st_d2, st_pb, st_ssc, st_mse, st_prn, st_pas, st_i80
 
         .segment "BSS"
+zpsave:     .res ZP_LEN
 save0:      .res 256
 save1:      .res 256
 slot_type:  .res 7

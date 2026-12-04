@@ -1,7 +1,7 @@
 # Physical Apple IIe & maux Commissioning Diagnostics Runbook
 
-**Branch / Base:** `fix/a2-007-commish-remediation` (remediating A2-006 Findings 1–7 & Notes 8–11 over `exp/commissioning-diag-image` `d322d99`; `integ-rc3` = `4b8caec` and `integ-rc4` = `a254c99` unchanged)  
-**Verification Class:** **MAME 0.285 emulator-verified only (`physical_hardware_verified: false`).** No physical Apple IIe hardware was accessed while creating or qualifying these images. Coordinate explicit written owner phase authorization, the exclusive bench lease, and the shared serial lock before running any test on real silicon.
+**Branch / Base:** `fix/a2-011-hwprobe-zp-preserve` (preserving caller zero page `$06–$1B` in diskless `hwprobe.sys` over `fix/a2-007-commish-remediation` `8feb4af` and `exp/commissioning-diag-image` `d322d99`; `integ-rc3` = `4b8caec` and `integ-rc4` = `a254c99` unchanged)  
+**Verification Class:** **MAME 0.285 emulator-verified (`physical_hardware_verified: false` for this revised `hwprobe.sys` build).** Prior stock NMOS Phase 0 physical evidence (`A2-009`) validated `8feb4af` on real silicon and identified the zero-page clobber fixed here; this `A2-011` build has not yet been re-run on physical hardware. Coordinate explicit written owner phase authorization, the exclusive bench lease, and the shared serial lock before running any test on real silicon.
 
 ---
 
@@ -9,13 +9,13 @@
 
 The stock NMOS inventory path and the enhanced 65C02/RAMWorks commissioning path are strictly separated. Core RC system images (`maux-unix.po`, `maux-system.po`) remain untouched; `maux-commish.po` embeds the RC3/RC4-identical kernel (`MAUX.SYSTEM` `34,080 B`, `KSEG`, `LSEG`) with RC3-SDK diagnostic binaries (so RC4 release media still requires its own release-level steps per `docs/hardware/commissioning-acceptance.md`).
 
-| Artifact | Size | SHA-256 (A2-007) | CPU Req | Purpose |
+| Artifact | Size | SHA-256 (A2-011) | CPU Req | Purpose |
 |---|---:|---|---|---|
-| `build/bin/asm/hwprobe.sys` | 1,564 B | `b2f402033d4557fe2734d7bb1dbecff6ac66efc149e0dcb3e7a908aba85e4e29` | **NMOS 6502** (`--cpu 6502`) | Bare-metal pre-flight probe; runs via ProDOS **or** disklessly at `$2000` (safe `RTS` exit when ProDOS `$BF00/$BF03/$BF98` signature is absent) |
-| `build/disks/hwprobe.po` | 143,360 B | `ebeb0847d950b15c4363a17c192e0b96c9087e51a52ac12109d09308288b4b43` | **NMOS 6502** | Standalone 140 KiB ProDOS bootable `HWPROBE.SYSTEM` |
-| `build/disks/maux-commish.po` | 4,194,304 B | `6cf8390ae00c053427335999efd70daabe1701d03ecdfb913f65e988b0fc092a` | **65C02 + Enh ROM + RAMWorks** | Standalone 4 MiB RC3 `maux-patched.po` + `/BIN/{cdiag,cpipeleak,cbank,lcbank,cmemstress,filestress,polltest,pollstress,netprobe,ctrunc,free,uptime,ups,stat,netstat,msh}` + `/ETC/COMMISH.SH` + root `/HWPROBE.SYS`, `/BANKPROBE.SYS`, `/RAMTEST.SYS`, `/ROMDUMP.SYS` |
+| `build/bin/asm/hwprobe.sys` | 1,584 B | `ffdfadda9cd67f1d49ab471a52d399002fc6ff391e78b26001de85d9c38197aa` | **NMOS 6502** (`--cpu 6502`) | Bare-metal pre-flight probe; runs via ProDOS **or** disklessly at `$2000` (saves & restores caller zero page `$06–$1B`, safe `RTS` exit when ProDOS `$BF00/$BF03/$BF98` signature is absent) |
+| `build/disks/hwprobe.po` | 143,360 B | `95d07faef9bb6b1416aa1fc87a9fc4c3de242f20efbb456829a4c618aa734286` | **NMOS 6502** | Standalone 140 KiB ProDOS bootable `HWPROBE.SYSTEM` |
+| `build/disks/maux-commish.po` | 4,194,304 B | `53bdd334706455e1b792b83bde557a7a4892b7f9a0255d3e1744671dd40a867c` | **65C02 + Enh ROM + RAMWorks** | Standalone 4 MiB RC3 `maux-patched.po` + `/BIN/{cdiag,cpipeleak,cbank,lcbank,cmemstress,filestress,polltest,pollstress,netprobe,ctrunc,free,uptime,ups,stat,netstat,msh}` + `/ETC/COMMISH.SH` + root `/HWPROBE.SYS`, `/BANKPROBE.SYS`, `/RAMTEST.SYS`, `/ROMDUMP.SYS` |
 | `build/bin/maux-llvm/cdiag.bin` | 19,998 B | `6db61581fc05aec8a46cb791e340c9389cb8fcb5ac67b729a66ac7d01734f665` | **65C02** | Native CPU/LC/stack/preemptive-timer/serial commissioning probe (`zflag-scan2` 0 hits) |
-| `scripts/test-commissioning-image.sh` | — | — | Host + MAME | Reproducible 11-check qualification harness emitting `build/reports/commissioning-qual.json` |
+| `scripts/test-commissioning-image.sh` | — | — | Host + MAME | Reproducible 12-check qualification harness emitting `build/reports/commissioning-qual.json` |
 
 ---
 
@@ -34,7 +34,7 @@ The stock NMOS inventory path and the enhanced 65C02/RAMWorks commissioning path
 |---|---|---|
 | **Read-only** | `hwprobe` ROM ID & CPU check, `free`, `uptime`, `ups`, `stat`, `netstat`, `cdiag` (no `-s`), `cdiag --pool` | Zero disk writes, zero ACIA writes, zero destructive memory writes. |
 | **Side-effect reads (slot ROM scan)** | `hwprobe` slot scan S1–S7, `cdiag -s` passive SSC lookup | Reading `$CnXX` selects that slot's `$C800` expansion ROM; both tools finish with `BIT $CFFF` (`CLRROM`) and skip `$C3xx` when `SLOTC3ROM == 0` (`$C017` bit 7 = 0) to avoid latching `INTC8ROM`. `hwprobe` reads `$Cn05/$Cn07/$Cn0B/$Cn0C` first and reads `$Cn03`/`$Cn01` **only** if `$Cn05 == $03` and `$Cn07` is `$00` or `$3C`; in the unlikely event a Mockingboard VIA's free-running T1C-H/T1L-H (`$C405`/`$C407`) transiently equals `$03`/`$00`, reading `$C401` would clear VIA CA1/CA2 flags (harmless during bare-metal ProDOS pre-flight). |
-| **Scratch RAM writes (saved & restored)** | `hwprobe.sys` (aux `$0400/$0401` per bank; saves & restores `RDHIRES` `$C01D`, `RD80STORE` `$C018`, `RDPAGE2` `$C01C`, `RDINTCX` `$C015`; clears `LORES` before `SET80STORE+HISCR` so `$2000-$3FFF` stays main RAM), `BANKPROBE.SYS` (`$0400/$0401`), `cdiag` LC test (private process bank), `lcbank`/`cbank` (pool banks, freed on exit) | Non-destructive to user data; caller video/memory softswitches preserved. |
+| **Scratch RAM writes (saved & restored)** | `hwprobe.sys` (saves & restores caller zero page `$06–$1B` including Applesoft `USR` vector `$0A–$0C` in BSS `$2630–$2868`; saves & restores aux `$0400/$0401` per bank; saves & restores `RDHIRES` `$C01D`, `RD80STORE` `$C018`, `RDPAGE2` `$C01C`, `RDINTCX` `$C015`; clears `LORES` before `SET80STORE+HISCR` so `$2000-$3FFF` stays main RAM), `BANKPROBE.SYS` (`$0400/$0401`), `cdiag` LC test (private process bank), `lcbank`/`cbank` (pool banks, freed on exit) | Non-destructive to user data; caller video/memory softswitches and zero page `$06–$1B` preserved. For diskless runs, back up `$2000–$2868` (code+rodata+BSS) and `$0300–$031D` (mailbox) before loading and restore afterward. |
 | **Scratch disk writes (boot volume `/tmp`)** | `filestress 5 8`, `ctrunc` | Writes real ProDOS blocks to `/tmp` on the boot volume (`maux-commish.po`). `filestress` unlinks its 5×8 KiB files on success, but **leaves `/tmp/f*` behind if aborted or failed** (clean up manually and check `df`). |
 | **Active serial (`SYS_NET`)** | `cdiag -s`, `netprobe` | `cdiag -s` checks `NET_STATS` and acquires `NET_LOCK`: if `SER_PRESENT == 0` it **FAILS** (`serial-present`); if owned (`lock_pid != 0` or `NET_LOCK` denied) it refuses `NET_INIT` and **FAILS** (`serial-unowned`); if an active/preconfigured session is already present (`irqs > 0`, `avail > 0`, or ACIA DTR bit 0 set) it **skips `NET_INIT`** (`ser=preserved:N`) to avoid altering baud/command or dropping a DATA byte; only when idle & unconfigured does it run `NET_INIT(0x1E)` (writes CONTROL `$1E`, COMMAND `$09`, reads/drops 1 stale DATA byte) and releases `NET_UNLOCK`. |
 | **Destructive (explicit opt-in only)** | `RAMTEST.SYS` (present on `maux-commish.po` root — **can be selected from ProDOS launcher; do not launch casually**) | Overwrites auxiliary `$0200-$BFFF` across all distinct banks `>= 1` (skips bank 0 `/RAM`). **Cold-reboot immediately afterward.** |
@@ -61,7 +61,7 @@ The stock NMOS inventory path and the enhanced 65C02/RAMWorks commissioning path
 *Prerequisites:* Owner written authorization for Phase 0; exclusive bench lease + shared serial lock. Do **not** run 65C02 binaries.
 
 1. Establish diskless serial monitor per `docs/hardware/stock-iie-serial.md` (`a2mon-nmos-s3.bin`, `POKE 49163,0:PR#3:IN#3`).
-2. Upload `build/bin/asm/hwprobe.sys` (`1,564 B`) to `$2000` and execute (`2000G` / `CALL 8192`). Safe even if `HIRES` or `80STORE` was left active by a prior program (e.g. `HGR:TEXT:CALL 8192`) and safe if `$BF00` contains a stale `$4C`.
+2. Back up `$2000–$2868` (covering `hwprobe.sys` code/rodata `$2000–$262F` and BSS `$2630–$2868`) and `$0300–$031D` (mailbox), then upload `build/bin/asm/hwprobe.sys` (`1,584 B`) to `$2000` and execute (`2000G` / `CALL 8192`). Safe even if `HIRES` or `80STORE` was left active by a prior program (e.g. `HGR:TEXT:CALL 8192`) and safe if `$BF00` contains a stale `$4C`.
 3. **Expected output (with `SLOTC3ROM` on):**
    ```text
    HWPROBE V2 (NON-DESTRUCTIVE)
@@ -73,7 +73,8 @@ The stock NMOS inventory path and the enhanced 65C02/RAMWorks commissioning path
    MAUX_READY=NO NEED=65C02
    HWPROBE DONE
    ```
-4. Exits cleanly via `RTS` back to Monitor/Applesoft with `HIRES`/`80STORE`/`PAGE2` preserved.
+4. Exits cleanly via `RTS` back to Monitor/Applesoft with `HIRES`/`80STORE`/`PAGE2` and caller zero page `$06–$1B` (including Applesoft's `USR` vector `$0A–$0C`) preserved without host zero-page `POKE`s.
+5. **Zero-page verification note (A2MON vs. Applesoft):** While diskless `a2mon-nmos-s3.bin` is active, it saves Applesoft's `$06–$1F` into its internal `zpsave` buffer (`$646E–$6487` in `a2mon-nmos-s3.bin` SHA-256 `441ed2a4…`, where `$646E–$6474` holds `$06–$0C`) and uses `$06–$18` for its own monitor variables — so `a2mon peek 0006` reads A2MON's active ZP, not Applesoft's. To verify preservation of `$06–$0C` across `CALL 8192` on real hardware, either compare `a2mon peek 646E 7` (A2MON's `zpsave`) before and after `CALL 8192`, or read `$06–$0C` directly from Applesoft (`PEEK(6)..PEEK(12)`, which Applesoft's own parser does not alter, unlike its transient `$0D–$15` scratch).
 
 ### Phase 1 — Enhanced Motherboard, W65C02S, Enhanced CD/EF ROMs & RAMWorks
 1. Power off; install W65C02S + enhanced ROMs + RAMWorks expansion.
@@ -128,17 +129,18 @@ Add one card per power cycle and re-run `hwprobe.po`:
 
 ## 6. MAME 0.285 Qualification Evidence vs. Unverified Physical Items
 
-All **11/11** checks in `scripts/test-commissioning-image.sh` passed in MAME 0.285 (archived in `benchmarks/results/commissioning/rc3-commish-qual.json`, `schema: a2lab.commissioning_qualification.v2`, `physical_hardware_verified: false`):
+All **12/12** checks in `scripts/test-commissioning-image.sh` passed in MAME 0.285 (archived in `benchmarks/results/commissioning/rc3-commish-qual.json`, `schema: a2lab.commissioning_qualification.v2`, `remediation_task: A2-011`, `physical_hardware_verified: false`):
 - `01` `zflag-scan2(cdiag)`: PASS (0 hits).
 - `02` `hwprobe(apple2ee 128K ext80)`: PASS (`MAUX_READY=NO NEED=RAMWORKS`).
 - `03` `hwprobe(apple2ee 8 MiB rw3)`: PASS (`BANKS=0080`, `MAUX_READY=YES`).
 - `04` `hwprobe(apple2ee + SSC S2)`: PASS (`S2=SSC 38/18/01/31`, `MAUX_READY=YES`).
-- `05` `hwprobe(stock NMOS apple2e HIRES+80STORE+stale $BF00=$4C)`: PASS (no crash, clean `RTS` to `$0380`, `hires=80 s80=80 pg2=00` preserved, `S3=SSC`, `MAUX_READY=NO NEED=65C02`).
+- `05` `hwprobe(stock NMOS apple2e HIRES+80STORE+stale $BF00=$4C+22B ZP)`: PASS (no crash, clean `RTS` to `$0380`, `hires=80 s80=80 pg2=00`, `zp_diffs=0` across all 22 bytes `$06–$1B` including `USR` vector `4C 99 E1`, `S3=SSC`, `MAUX_READY=NO NEED=65C02`).
 - `06` `hwprobe(W65C02 + 8 MiB RAMWorks + unenhanced ROM ID $06/$EA)`: PASS (`MAUX_READY=NO NEED=ENH_ROM`).
 - `07` `maux-commish.po` explicit `-p 80`: PASS (`pass=7 fail=0 wh=0 obs=3 exp_pool=80 act_pool=80`, `COMMISH OK`).
 - `08` `commish.sh` bad-pool rejection: PASS (`R_MISS=2`, `R_ZERO=2`, `R_WRONG=1`, `POOL_CHECK expected=16 actual=80`, `COMMISH FAILED`).
 - `09` `cdiag -s` with missing SSC: PASS (`FAIL:serial-present`, `RC_NOSSC=1`).
 - `10` `cdiag` cooperative timer `mode=3` (`-sl4 ""`): PASS (`FAIL:timer-preemptive` `RC_COOP_DEF=1`; `--allow-coop-timer` `WITHHELD:timer-cooperative` `RC_COOP_OPT=2`).
 - `11` `cdiag -s` active SSC Slot 2: PASS (`R1=0 ser=init:2`, `R2=0 ser=preserved:2`, `R3=1 FAIL:serial-unowned ser=busy:0` while `holdlock` holds `NET_LOCK`).
+- `12` `hwprobe(stock NMOS apple2e real ROM Applesoft CALL 8192 + PRINT 2+2)`: PASS (monitor-side ZP check before `CALL 8192`, after `CALL 8192`, and after `PRINT 2+2` with zero host POKEs: `$06–$09 = A1B2C3D4` `diffs=0`, `USR` vector `$0A–$0C = 4C99E1` `diffs=0`, `$16–$1B` `diffs=0`, `PRINT 2+2 -> 4`, mailbox exact; Applesoft's own transient `$0D–$15` parser scratch recorded separately).
 
 **Remains unverified on physical hardware:** Real-silicon W65C02S/NMOS bus timing, RAMWorks IIII refresh/aliasing/reset state, 80-column firmware interaction with real IIe video hardware, RS-232 cable/baud/SW2-6 IRQ behavior, A2FPGA Slot 7 INT daisy-chain, and A2Pico/FujiNet/Uthernet II compatibility.
