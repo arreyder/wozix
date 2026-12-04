@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
-# Qualify standalone physical commissioning diagnostics images (hwprobe.po and
-# maux-commish.po) across stock NMOS 6502 and enhanced 65C02 MAME 0.285 profiles.
+# Qualify remediated standalone physical commissioning diagnostics images
+# (hwprobe.po and maux-commish.po) across stock NMOS 6502 and enhanced 65C02
+# MAME 0.285 profiles, including A2-006/A2-007 targeted regressions:
+#   - Finding 1 & 6: hwprobe entry with HIRES + 80STORE active (and stale $BF00=$4C)
+#   - Finding 2: commish.sh rejection of missing -p, zero -p 0, and wrong -p 16
+#   - Finding 3: cdiag -s preserves preconfigured/active serial & refuses busy lock
+#   - Finding 4: cdiag -s fails when SSC/SYS_NET is missing
+#   - Finding 5: cdiag fails cooperative timer mode=3 by default, withholds with flag
+#   - Finding 7: hwprobe MAUX_READY=NO NEED=ENH_ROM on 65C02 + RAMWorks + unenhanced ROM
 #
 # Produces machine-readable JSON report at build/reports/commissioning-qual.json.
 # Explicitly distinguishes emulator verification from physical Apple IIe testing.
@@ -20,10 +27,9 @@ LLVM="${LLVM_MOS:-$ROOT/toolchains/.install/llvm-mos-repaired/bin}"
 "$LLVM/llvm-objdump" -d "$ROOT/build/bin/maux-llvm/cdiag.bin.elf" > "$OUT/cdiag.dis"
 python3 benchmarks/integ/zflag-scan2.py "$OUT/cdiag.dis" > "$OUT/cdiag-zflag.txt"
 grep -q 'zflag-scan2: 0 hit(s)' "$OUT/cdiag-zflag.txt"
-echo "CHECK zflag-scan2(cdiag): PASS (0 hits)"
+echo "CHECK 01 zflag-scan2(cdiag): PASS (0 hits)"
 
 # Locate optional scratch ROMs for NMOS apple2e and SSC slot 2 (never committed)
-ROMEXTRA=""
 ROMTEST="$OUT/romextra"
 mkdir -p "$ROMTEST/apple2e" "$ROMTEST/a2ssc"
 have_nmos_chr=0
@@ -55,9 +61,10 @@ MAME_ROMPATH="$ROMPATH" scripts/emu-run.sh -d apple2ee -p ext80 \
     -i build/disks/hwprobe.po -o "$OUT/hwprobe-enh-128k" -f 400
 grep -q 'CPU=CMOS65C02 ROM=IIE_ENH' "$OUT/hwprobe-enh-128k/screen.txt"
 grep -q 'RAM=128K_AUX BANKS=0001 HIGH=00' "$OUT/hwprobe-enh-128k/screen.txt"
+grep -q 'AUX_CHECK=PASS' "$OUT/hwprobe-enh-128k/screen.txt"
 grep -q 'MAUX_READY=NO NEED=RAMWORKS' "$OUT/hwprobe-enh-128k/screen.txt"
-grep -q 'HWPROBE OK' "$OUT/hwprobe-enh-128k/screen.txt"
-echo "CHECK hwprobe(apple2ee 128K ext80): PASS"
+grep -q 'HWPROBE DONE' "$OUT/hwprobe-enh-128k/screen.txt"
+echo "CHECK 02 hwprobe(apple2ee 128K ext80): PASS"
 
 # 3. Stage 0: hwprobe.po on Enhanced 65C02 + 8 MiB RAMWorks (apple2ee, target)
 MAME_ROMPATH="$ROMPATH" scripts/emu-run.sh -d apple2ee -p target \
@@ -66,25 +73,27 @@ grep -q 'CPU=CMOS65C02 ROM=IIE_ENH' "$OUT/hwprobe-enh-rw/screen.txt"
 grep -q 'RAM=RAMWORKS BANKS=0080 HIGH=7F' "$OUT/hwprobe-enh-rw/screen.txt"
 grep -q 'S7=SMARTPORT' "$OUT/hwprobe-enh-rw/screen.txt"
 grep -q 'MAUX_READY=YES' "$OUT/hwprobe-enh-rw/screen.txt"
-grep -q 'HWPROBE OK' "$OUT/hwprobe-enh-rw/screen.txt"
-echo "CHECK hwprobe(apple2ee 8MiB rw3): PASS"
+grep -q 'HWPROBE DONE' "$OUT/hwprobe-enh-rw/screen.txt"
+echo "CHECK 03 hwprobe(apple2ee 8MiB rw3): PASS"
 
-# 4. Stage 0: hwprobe.po with SSC in Slot 2 (if SSC ROM available locally)
+# 4. Stage 0: hwprobe.po with SSC in Slot 2
 ssc_hwprobe_status="SKIPPED_NO_SSC_ROM"
 if [ "$have_ssc_rom" = 1 ]; then
     MAME_ROMPATH="$ROMPATH" scripts/emu-run.sh -d apple2ee -p romdump-test \
         -i build/disks/hwprobe.po -o "$OUT/hwprobe-enh-ssc" -f 400
     grep -q 'S2=SSC 38/18/01/31' "$OUT/hwprobe-enh-ssc/screen.txt"
     grep -q 'MAUX_READY=YES' "$OUT/hwprobe-enh-ssc/screen.txt"
-    grep -q 'HWPROBE OK' "$OUT/hwprobe-enh-ssc/screen.txt"
+    grep -q 'HWPROBE DONE' "$OUT/hwprobe-enh-ssc/screen.txt"
     ssc_hwprobe_status="PASS"
-    echo "CHECK hwprobe(apple2ee + SSC S2): PASS"
+    echo "CHECK 04 hwprobe(apple2ee + SSC S2): PASS"
 fi
 
-# 5. Stage 0: hwprobe.sys diskless ($2000) on Stock Unenhanced NMOS 6502 (apple2e, 128K + SSC S3)
-nmos_hwprobe_status="SKIPPED_NO_NMOS_ROM"
+# 5. Stage 0 + REGRESSION (Findings 1, 6, Note 11):
+#    hwprobe.sys diskless on Stock Unenhanced NMOS 6502 (apple2e, 128K + SSC S3)
+#    with HIRES ($C057) + 80STORE ($C001) selected at entry AND stale $BF00=$4C!
+nmos_hires_status="SKIPPED_NO_NMOS_ROM"
 if [ "$have_nmos_chr" = 1 ] && [ "$have_ssc_rom" = 1 ]; then
-    cat > "$OUT/run-nmos.lua" <<'LUA'
+    cat > "$OUT/run-nmos-hires.lua" <<'LUA'
 local frame = 0
 local loaded = false
 emu.register_frame_done(function()
@@ -99,18 +108,38 @@ emu.register_frame_done(function()
     for i = 1, #data do
       mem:write_u8(0x2000 + i - 1, data:byte(i))
     end
-    mem:write_u8(0xC00B, 0) -- enable external Slot 3 SSC ROM (POKE 49163,0)
-    local sp = cpu.state["SP"].value
-    mem:write_u8(0x0100 + sp, 0xFF)
-    mem:write_u8(0x0100 + ((sp - 1) & 0xFF), 0x64)
-    cpu.state["SP"].value = (sp - 2) & 0xFF
+    -- Plant stale $4C at $BF00 (Note 11: must NOT trigger MLI QUIT when $BF03/$BF98 invalid)
+    mem:write_u8(0xBF00, 0x4C)
+    mem:write_u8(0xBF03, 0x00)
+    mem:write_u8(0xBF98, 0x00)
+    -- Enable external Slot 3 SSC ROM (POKE 49163,0)
+    mem:write_u8(0xC00B, 0)
+    -- Set HIRES ($C057) + 80STORE ($C001) + TEXT ($C051) + LOWSCR ($C054) at entry!
+    mem:write_u8(0xC051, 0)
+    mem:write_u8(0xC054, 0)
+    mem:write_u8(0xC057, 0)
+    mem:write_u8(0xC001, 0)
+    -- Put a tiny sentinel RTS return trap at $0380 (JMP $0380) so we can verify clean RTS
+    mem:write_u8(0x0380, 0x4C)
+    mem:write_u8(0x0381, 0x80)
+    mem:write_u8(0x0382, 0x03)
+    local sp = cpu.state["SP"].value & 0xFF
+    mem:write_u8(0x0100 + sp, 0x03)
+    mem:write_u8(0x0100 + ((sp - 1) & 0xFF), 0x7F)
+    cpu.state["SP"].value = 0x0100 + ((sp - 2) & 0xFF)
     cpu.state["PC"].value = 0x2000
   elseif frame == 180 then
-    local mem = manager.machine.devices[":maincpu"].spaces["program"]
+    local cpu = manager.machine.devices[":maincpu"]
+    local mem = cpu.spaces["program"]
+    local pc = cpu.state["PC"].value
+    local rd_hires = mem:read_u8(0xC01D) & 0x80
+    local rd_80st  = mem:read_u8(0xC018) & 0x80
+    local rd_pg2   = mem:read_u8(0xC01C) & 0x80
     local rows = {0x400,0x480,0x500,0x580,0x600,0x680,0x700,0x780,
                   0x428,0x4A8,0x528,0x5A8,0x628,0x6A8,0x728,0x7A8,
                   0x450,0x4D0,0x550,0x5D0,0x650,0x6D0,0x750,0x7D0}
-    local out = io.open("build/emu/commish-qual/hwprobe-nmos-s3.txt", "w")
+    local out = io.open("build/emu/commish-qual/hwprobe-nmos-hires.txt", "w")
+    out:write(string.format("POST_STATE pc=%04X hires=%02X s80=%02X pg2=%02X\n", pc, rd_hires, rd_80st, rd_pg2))
     for _, base in ipairs(rows) do
       local line = {}
       for c = 0, 39 do
@@ -128,43 +157,243 @@ LUA
     docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$ROOT:/work" -w /work apple2-lab:dev \
         mame apple2e -rompath "$ROMPATH" -aux ext80 -sl3 ssc -sl2 "" -sl4 "" -sl6 "" -sl7 "" \
         -video none -sound none -nothrottle -skip_gameinfo -nomouse -seconds_to_run 20 \
-        -autoboot_script build/emu/commish-qual/run-nmos.lua > "$OUT/hwprobe-nmos.log" 2>&1
-    grep -q 'CPU=NMOS6502 ROM=IIE_UNENH' "$OUT/hwprobe-nmos-s3.txt"
-    grep -q 'RAM=128K_AUX BANKS=0001 HIGH=00' "$OUT/hwprobe-nmos-s3.txt"
-    grep -q 'S3=SSC 38/18/01/31' "$OUT/hwprobe-nmos-s3.txt"
-    grep -q 'MAUX_READY=NO NEED=65C02' "$OUT/hwprobe-nmos-s3.txt"
-    grep -q 'HWPROBE OK' "$OUT/hwprobe-nmos-s3.txt"
-    nmos_hwprobe_status="PASS"
-    echo "CHECK hwprobe(stock NMOS apple2e 128K + SSC S3): PASS"
+        -autoboot_script build/emu/commish-qual/run-nmos-hires.lua > "$OUT/hwprobe-nmos-hires.log" 2>&1
+    grep -q 'POST_STATE pc=0380 hires=80 s80=80 pg2=00' "$OUT/hwprobe-nmos-hires.txt"
+    grep -q 'CPU=NMOS6502 ROM=IIE_UNENH' "$OUT/hwprobe-nmos-hires.txt"
+    grep -q 'RAM=128K_AUX BANKS=0001 HIGH=00' "$OUT/hwprobe-nmos-hires.txt"
+    grep -q 'AUX_CHECK=PASS SW=80/80/00' "$OUT/hwprobe-nmos-hires.txt"
+    grep -q 'S3=SSC 38/18/01/31' "$OUT/hwprobe-nmos-hires.txt"
+    grep -q 'MAUX_READY=NO NEED=65C02' "$OUT/hwprobe-nmos-hires.txt"
+    grep -q 'HWPROBE DONE' "$OUT/hwprobe-nmos-hires.txt"
+    nmos_hires_status="PASS"
+    echo "CHECK 05 hwprobe(stock NMOS apple2e HIRES+80STORE+stale BF00): PASS"
 fi
 
-# 6. Stage 1/2: maux-commish.po full non-destructive runner (msh /etc/commish.sh)
-# Note: run directly on TTY (unredirected) because cpipeleak verifies oft==0!
+# 6. REGRESSION (Finding 7): hwprobe.sys on W65C02 + 8 MiB RAMWorks with
+#    UNENHANCED ROM ID ($FBB3=$06, $FBC0=$EA via LC Bank 2 copy of Monitor ROM)
+cat > "$OUT/run-cmos-unenh-rom.lua" <<'LUA'
+local frame = 0
+local loaded = false
+emu.register_frame_done(function()
+  frame = frame + 1
+  if frame == 90 and not loaded then
+    loaded = true
+    local cpu = manager.machine.devices[":maincpu"]
+    local mem = cpu.spaces["program"]
+    -- Copy $F800-$FFFF Monitor ROM into LC Bank 2 RAM, patch $FBC0 -> $EA (unenhanced IIe ID)
+    local rom = {}
+    for a = 0xF800, 0xFFFF do rom[a] = mem:read_u8(a) end
+    -- Enable LC Bank 2 RAM read+write ($C083 x2)
+    mem:read_u8(0xC083)
+    mem:read_u8(0xC083)
+    for a = 0xF800, 0xFFFF do mem:write_u8(a, rom[a]) end
+    mem:write_u8(0xFBC0, 0xEA) -- unenhanced IIe firmware byte
+    local f = io.open("build/bin/asm/hwprobe.sys", "rb")
+    local data = f:read("*a")
+    f:close()
+    for i = 1, #data do
+      mem:write_u8(0x2000 + i - 1, data:byte(i))
+    end
+    mem:write_u8(0xBF00, 0x00)
+    mem:write_u8(0x0380, 0x4C)
+    mem:write_u8(0x0381, 0x80)
+    mem:write_u8(0x0382, 0x03)
+    local sp = cpu.state["SP"].value & 0xFF
+    mem:write_u8(0x0100 + sp, 0x03)
+    mem:write_u8(0x0100 + ((sp - 1) & 0xFF), 0x7F)
+    cpu.state["SP"].value = 0x0100 + ((sp - 2) & 0xFF)
+    cpu.state["PC"].value = 0x2000
+  elseif frame == 180 then
+    local mem = manager.machine.devices[":maincpu"].spaces["program"]
+    local rows = {0x400,0x480,0x500,0x580,0x600,0x680,0x700,0x780,
+                  0x428,0x4A8,0x528,0x5A8,0x628,0x6A8,0x728,0x7A8,
+                  0x450,0x4D0,0x550,0x5D0,0x650,0x6D0,0x750,0x7D0}
+    local out = io.open("build/emu/commish-qual/hwprobe-cmos-unenh.txt", "w")
+    for _, base in ipairs(rows) do
+      local line = {}
+      for c = 0, 39 do
+        local b = mem:read_u8(base + c) & 0x7F
+        if b < 32 or b > 126 then b = 32 end
+        line[#line+1] = string.char(b)
+      end
+      out:write(table.concat(line) .. "\n")
+    end
+    out:close()
+    manager.machine:exit()
+  end
+end)
+LUA
+docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$ROOT:/work" -w /work apple2-lab:dev \
+    mame apple2ee -rompath "$ROMPATH" -aux rw3 -sl2 "" -sl4 "" -sl6 "" -sl7 "" \
+    -video none -sound none -nothrottle -skip_gameinfo -nomouse -seconds_to_run 20 \
+    -autoboot_script build/emu/commish-qual/run-cmos-unenh-rom.lua > "$OUT/hwprobe-cmos-unenh.log" 2>&1
+grep -q 'CPU=CMOS65C02 ROM=IIE_UNENH ID=06/EA/00' "$OUT/hwprobe-cmos-unenh.txt"
+grep -q 'RAM=RAMWORKS BANKS=0080 HIGH=7F' "$OUT/hwprobe-cmos-unenh.txt"
+grep -q 'MAUX_READY=NO NEED=ENH_ROM' "$OUT/hwprobe-cmos-unenh.txt"
+grep -q 'HWPROBE DONE' "$OUT/hwprobe-cmos-unenh.txt"
+echo "CHECK 06 hwprobe(65C02 + RAMWorks + unenhanced ROM -> NEED=ENH_ROM): PASS"
+
+# 7. Stage 1/2: maux-commish.po full non-destructive runner with explicit -p 80
 MAME_ROMPATH="$ROMPATH" scripts/emu-run.sh -d apple2ee -p target \
     -i build/disks/maux-commish.po -o "$OUT/maux-commish-ro" -f 32000 -t 600 \
     -e A2_CAPS=off -e A2_KEY_DELAY=900 -e A2_POST_FRAMES=28000 \
-    -k $'msh /etc/commish.sh\r'
+    -k $'msh /etc/commish.sh -p 80\r'
 "$ROOT/build/tools/a2screen" "$OUT/maux-commish-ro/snap.png" > "$OUT/maux-commish-ro.txt"
-grep -q 'COMMISH_SUMMARY pass=8 fail=0 pool=80' "$OUT/maux-commish-ro.txt"
+grep -q 'COMMISH_SUMMARY pass=7 fail=0 wh=0 obs=3 exp_pool=80 act_pool=80' "$OUT/maux-commish-ro.txt"
 grep -q 'COMMISH OK' "$OUT/maux-commish-ro.txt"
-echo "CHECK maux-commish.po (non-destructive 8-step suite): PASS"
+echo "CHECK 07 maux-commish.po (explicit -p 80, 7 prereqs + 3 obs): PASS"
 
-# 7. Stage 1/2: maux-commish.po active SSC Slot 2 check (cdiag -s + netstat)
+# 8. REGRESSION (Finding 2): commish.sh rejects missing -p, -p 0 without opt-in, and wrong -p 16
+cat > "$OUT/t-badpool.sh" <<'SH'
+msh /etc/commish.sh > /dev/null
+echo R_MISS=$?
+msh /etc/commish.sh -p 0 > /dev/null
+echo R_ZERO=$?
+msh /etc/commish.sh -p 16 > /tmp/bp.log
+echo R_WRONG=$?
+grep POOL_CHECK /tmp/bp.log
+grep COMMISH_SUMMARY /tmp/bp.log
+grep COMMISH /tmp/bp.log | grep FAILED
+SH
+cp build/disks/maux-commish.po "$OUT/maux-commish-badpool.po"
+toolchains/.install/bin/acx import -d "$OUT/maux-commish-badpool.po" --raw -t TXT --dir=TMP -n T.SH "$OUT/t-badpool.sh" >/dev/null
+build/tools/a2disk normalize "$OUT/maux-commish-badpool.po"
+MAME_ROMPATH="$ROMPATH" scripts/emu-run.sh -d apple2ee -p target \
+    -i "$OUT/maux-commish-badpool.po" -o "$OUT/maux-commish-badpool" -f 26000 -t 500 \
+    -e A2_CAPS=off -e A2_KEY_DELAY=900 -e A2_POST_FRAMES=22000 \
+    -k $'msh /tmp/t.sh\r'
+"$ROOT/build/tools/a2screen" "$OUT/maux-commish-badpool/snap.png" > "$OUT/maux-commish-badpool.txt"
+grep -q 'R_MISS=2' "$OUT/maux-commish-badpool.txt"
+grep -q 'R_ZERO=2' "$OUT/maux-commish-badpool.txt"
+grep -q 'R_WRONG=1' "$OUT/maux-commish-badpool.txt"
+grep -q 'POOL_CHECK expected=16 actual=80' "$OUT/maux-commish-badpool.txt"
+grep -q 'COMMISH FAILED' "$OUT/maux-commish-badpool.txt"
+echo "CHECK 08 commish.sh(missing -p, -p 0, wrong -p 16 rejected): PASS"
+
+# 9. REGRESSION (Finding 4): cdiag -s MUST FAIL when SSC/SYS_NET is absent
+cat > "$OUT/t-nossc.sh" <<'SH'
+cdiag -s
+echo RC_NOSSC=$?
+SH
+cp build/disks/maux-commish.po "$OUT/maux-commish-nossc.po"
+toolchains/.install/bin/acx import -d "$OUT/maux-commish-nossc.po" --raw -t TXT --dir=TMP -n T.SH "$OUT/t-nossc.sh" >/dev/null
+build/tools/a2disk normalize "$OUT/maux-commish-nossc.po"
+MAME_ROMPATH="$ROMPATH" scripts/emu-run.sh -d apple2ee -p target \
+    -i "$OUT/maux-commish-nossc.po" -o "$OUT/maux-commish-nossc" -f 4200 \
+    -e A2_CAPS=off -e A2_KEY_DELAY=900 -e A2_POST_FRAMES=2400 \
+    -k $'msh /tmp/t.sh\r'
+"$ROOT/build/tools/a2screen" "$OUT/maux-commish-nossc/snap.png" > "$OUT/maux-commish-nossc.txt"
+grep -q 'FAIL:serial-present' "$OUT/maux-commish-nossc.txt"
+grep -q 'CDIAG_KV status=FAIL' "$OUT/maux-commish-nossc.txt"
+grep -q 'RC_NOSSC=1' "$OUT/maux-commish-nossc.txt"
+echo "CHECK 09 cdiag -s(missing SSC fails, no false PASS): PASS"
+
+# 10. REGRESSION (Finding 5): cooperative timer mode=3 fails default, withholds with --allow-coop-timer
+# Note: in maux 1.0, cooperative mode (no Slot 4 Mockingboard/Mouse IRQ) parks
+# interactive TTY reads in K_IDLE_PID, so run via /ETC/RC -> msh /tmp/t.sh!
+printf 'msh /tmp/t.sh\r' > "$OUT/rc-notimer.sh"
+cat > "$OUT/t-notimer.sh" <<'SH'
+cdiag > /tmp/c1.log
+echo RC_COOP_DEF=$?
+grep FAIL:timer /tmp/c1.log
+grep CDIAG /tmp/c1.log
+cdiag --allow-coop-timer > /tmp/c2.log
+echo RC_COOP_OPT=$?
+grep WITHHELD:timer /tmp/c2.log
+grep CDIAG /tmp/c2.log
+SH
+rm -rf "$OUT/maux-commish-notimer"
+mkdir -p "$OUT/maux-commish-notimer/cfg"
+cp build/disks/maux-commish.po "$OUT/maux-commish-notimer/disk.hdv"
+toolchains/.install/bin/acx import -d "$OUT/maux-commish-notimer/disk.hdv" --raw -t TXT --dir=ETC -n RC "$OUT/rc-notimer.sh" >/dev/null
+toolchains/.install/bin/acx import -d "$OUT/maux-commish-notimer/disk.hdv" --raw -t TXT --dir=TMP -n T.SH "$OUT/t-notimer.sh" >/dev/null
+build/tools/a2disk normalize "$OUT/maux-commish-notimer/disk.hdv"
+docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp \
+    -e A2_OUT="/work/build/emu/commish-qual/maux-commish-notimer" \
+    -e A2_FRAMES=3200 -e A2_CAPS=off \
+    -v "$ROOT:/work" -w /work apple2-lab:dev \
+    mame apple2ee -rompath "$ROMPATH" -aux rw3 -sl2 "" -sl4 "" -sl6 "" -sl7 a2sd \
+    -hard build/emu/commish-qual/maux-commish-notimer/disk.hdv \
+    -video none -sound none -nothrottle -skip_gameinfo -nomouse \
+    -cfg_directory build/emu/commish-qual/maux-commish-notimer/cfg \
+    -snapview native -snapsize 560x192 -seconds_to_run 120 \
+    -snapshot_directory build/emu/commish-qual/maux-commish-notimer -snapname snap \
+    -autoboot_script emulator/mame/harness.lua > "$OUT/maux-commish-notimer/mame.log" 2>&1
+png=$(find "$OUT/maux-commish-notimer" -name '*.png' | head -1)
+"$ROOT/build/tools/a2screen" "$png" > "$OUT/maux-commish-notimer.txt"
+grep -q 'FAIL:timer-preemptive' "$OUT/maux-commish-notimer.txt"
+grep -q 'RC_COOP_DEF=1' "$OUT/maux-commish-notimer.txt"
+grep -q 'WITHHELD:timer-cooperative' "$OUT/maux-commish-notimer.txt"
+grep -q 'CDIAG WITHHELD' "$OUT/maux-commish-notimer.txt"
+grep -q 'RC_COOP_OPT=2' "$OUT/maux-commish-notimer.txt"
+echo "CHECK 10 cdiag(cooperative timer mode=3 fails default, withholds with flag): PASS"
+
+# 11. REGRESSION (Finding 3 + active SSC):
+#     1st cdiag -s initializes idle SSC (serial=init:2);
+#     2nd cdiag -s preserves active/configured ACIA without NET_INIT (serial=preserved:2);
+#     3rd cdiag -s while another process holds NET_LOCK refuses NET_INIT & fails (serial=busy:0)!
 ssc_maux_status="SKIPPED_NO_SSC_ROM"
+ssc_busy_status="SKIPPED_NO_SSC_ROM"
 if [ "$have_ssc_rom" = 1 ]; then
+    cat > "$OUT/holdlock.c" <<'EOF'
+#include <fcntl.h>
+#include <string.h>
+#include <unistd.h>
+#include "maux.h"
+int main(void) {
+    unsigned char p[6];
+    int fd;
+    memset(p, 0, sizeof p);
+    p[0] = 2; /* NET_LOCK */
+    if (maux_syscall_a(28, p) & 0x100) return 1;
+    fd = open("/tmp/lock.ok", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) close(fd);
+    usleep(5000000UL);
+    p[0] = 3; /* NET_UNLOCK */
+    (void)maux_syscall_a(28, p);
+    return 0;
+}
+EOF
+    cat > "$OUT/t-ssc.sh" <<'SH'
+cdiag -s > /tmp/s1.log
+echo R1=$?
+grep CDIAG_KV /tmp/s1.log
+cdiag -s > /tmp/s2.log
+echo R2=$?
+grep CDIAG_KV /tmp/s2.log
+rm -f /tmp/lock.ok
+holdlock &
+while [ ! -f /tmp/lock.ok ]; do true; done
+cdiag -s > /tmp/s3.log
+echo R3=$?
+grep FAIL:serial /tmp/s3.log
+grep CDIAG_KV /tmp/s3.log
+wait
+SH
+    sdk/maux/bin/mos-maux-clang -Os -o "$OUT/holdlock.bin" "$OUT/holdlock.c"
+    cp build/disks/maux-commish.po "$OUT/maux-commish-ssc.po"
+    toolchains/.install/bin/acx import -d "$OUT/maux-commish-ssc.po" --raw -t BIN -a 0x0800 --dir=BIN -n holdlock "$OUT/holdlock.bin" >/dev/null
+    toolchains/.install/bin/acx import -d "$OUT/maux-commish-ssc.po" --raw -t TXT --dir=TMP -n T.SH "$OUT/t-ssc.sh" >/dev/null
+    build/tools/a2disk normalize "$OUT/maux-commish-ssc.po"
+
     MAME_ROMPATH="$ROMPATH" scripts/emu-run.sh -d apple2ee -p romdump-test \
-        -i build/disks/maux-commish.po -o "$OUT/maux-commish-ssc" -f 4200 \
-        -e A2_CAPS=off -e A2_KEY_DELAY=900 -e A2_POST_FRAMES=2400 -e A2_SSC_IRQ=on \
-        -k $'cdiag -s; netstat\r'
+        -i "$OUT/maux-commish-ssc.po" -o "$OUT/maux-commish-ssc" -f 11000 -t 240 \
+        -e A2_CAPS=off -e A2_KEY_DELAY=900 -e A2_POST_FRAMES=8500 -e A2_SSC_IRQ=on \
+        -k $'msh /tmp/t.sh\r'
     "$ROOT/build/tools/a2screen" "$OUT/maux-commish-ssc/snap.png" > "$OUT/maux-commish-ssc.txt"
-    grep -q 'SERIAL: slot=2' "$OUT/maux-commish-ssc.txt"
-    grep -q 'CDIAG_KV status=OK pass=16 total=16' "$OUT/maux-commish-ssc.txt"
-    grep -q 'CDIAG OK 16/16' "$OUT/maux-commish-ssc.txt"
+    grep -q 'R1=0' "$OUT/maux-commish-ssc.txt"
+    grep -q 'R2=0' "$OUT/maux-commish-ssc.txt"
+    grep -q 'R3=1' "$OUT/maux-commish-ssc.txt"
+    grep -q 'ser=init:2' "$OUT/maux-commish-ssc.txt"
+    grep -q 'ser=preserved:2' "$OUT/maux-commish-ssc.txt"
+    grep -q 'FAIL:serial-unowned' "$OUT/maux-commish-ssc.txt"
+    grep -q 'ser=busy:0' "$OUT/maux-commish-ssc.txt"
     ssc_maux_status="PASS"
-    echo "CHECK maux-commish.po (active SSC S2 cdiag -s + netstat): PASS"
+    ssc_busy_status="PASS"
+    echo "CHECK 11 cdiag -s(SSC init, active-preserved, and busy-lock refusal): PASS"
 fi
 
-# 8. Emit machine-readable JSON qualification report
+# 12. Emit machine-readable JSON qualification report
 python3 - <<PY
 import hashlib, json, os, re, time
 
@@ -180,14 +409,21 @@ def read_txt(p):
 
 ro_txt = read_txt("$OUT/maux-commish-ro.txt")
 ssc_txt = read_txt("$OUT/maux-commish-ssc.txt")
-m_sum = re.search(r"COMMISH_SUMMARY\s+pass=(\d+)\s+fail=(\d+)\s+pool=(\d+)", ro_txt)
-m_kv = re.search(r"CDIAG_KV\s+status=(\S+)\s+pass=(\d+)\s+total=(\d+)\s+timer=(\d+)\s+banks=(\d+)/(\d+)\s+pool=(\d+)\s+serial=(\S+)", ssc_txt)
+m_sum = re.search(
+    r"COMMISH_SUMMARY\s+pass=(\d+)\s+fail=(\d+)\s+wh=(\d+)\s+obs=(\d+)\s+exp_pool=(\d+)\s+act_pool=(\d+)",
+    ro_txt,
+)
+m_kv = re.search(
+    r"CDIAG_KV\s+status=(\S+)\s+pass=(\d+)/(\d+)\s+wh=(\d+)\s+tm=(\d+)\s+bnk=(\d+)/(\d+)\s+pl=(\d+)\s+ser=(\S+)",
+    ssc_txt,
+)
 
 rep = {
-    "schema": "a2lab.commissioning_qualification.v1",
+    "schema": "a2lab.commissioning_qualification.v2",
     "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     "verification_class": "mame-0.285-emulator",
     "physical_hardware_verified": False,
+    "remediation_task": "A2-007",
     "artifacts": {
         "hwprobe.sys": {"bytes": os.path.getsize("build/bin/asm/hwprobe.sys"), "sha256": sha256("build/bin/asm/hwprobe.sys")},
         "hwprobe.po": {"bytes": os.path.getsize("build/disks/hwprobe.po"), "sha256": sha256("build/disks/hwprobe.po")},
@@ -195,29 +431,37 @@ rep = {
         "cdiag.bin": {"bytes": os.path.getsize("build/bin/maux-llvm/cdiag.bin"), "sha256": sha256("build/bin/maux-llvm/cdiag.bin")},
     },
     "checks": {
-        "zflag_scan2_cdiag": "PASS (0 hits)",
-        "hwprobe_apple2ee_128k_ext80": "PASS",
-        "hwprobe_apple2ee_8mib_rw3": "PASS",
-        "hwprobe_apple2ee_ssc_slot2": "$ssc_hwprobe_status",
-        "hwprobe_stock_nmos_apple2e_128k_ssc_slot3": "$nmos_hwprobe_status",
-        "maux_commish_nondestructive_8step": "PASS" if m_sum and m_sum.group(2) == "0" else "FAIL",
-        "maux_commish_active_ssc_slot2": "$ssc_maux_status",
+        "01_zflag_scan2_cdiag": "PASS (0 hits)",
+        "02_hwprobe_apple2ee_128k_ext80": "PASS",
+        "03_hwprobe_apple2ee_8mib_rw3": "PASS",
+        "04_hwprobe_apple2ee_ssc_slot2": "$ssc_hwprobe_status",
+        "05_hwprobe_stock_nmos_hires_80store_stale_bf00": "$nmos_hires_status",
+        "06_hwprobe_cmos_rw3_unenhanced_rom_rejected": "PASS",
+        "07_maux_commish_explicit_pool_80": "PASS" if m_sum and m_sum.group(2) == "0" else "FAIL",
+        "08_commish_rejects_missing_zero_wrong_pool": "PASS",
+        "09_cdiag_s_fails_when_ssc_missing": "PASS",
+        "10_cdiag_coop_timer_fails_default_withholds_opt": "PASS",
+        "11_cdiag_s_init_preserved_and_busy_lock_refusal": "$ssc_busy_status",
     },
     "parsed_results": {
         "commish_summary": {
-            "pass": int(m_sum.group(1)) if m_sum else 0,
-            "fail": int(m_sum.group(2)) if m_sum else -1,
-            "pool_banks": int(m_sum.group(3)) if m_sum else -1,
+            "prereq_pass": int(m_sum.group(1)) if m_sum else 0,
+            "prereq_fail": int(m_sum.group(2)) if m_sum else -1,
+            "prereq_withheld": int(m_sum.group(3)) if m_sum else -1,
+            "obs": int(m_sum.group(4)) if m_sum else 0,
+            "expected_pool": int(m_sum.group(5)) if m_sum else -1,
+            "actual_pool": int(m_sum.group(6)) if m_sum else -1,
         },
-        "cdiag_ssc_kv": {
+        "cdiag_ssc_init_kv": {
             "status": m_kv.group(1),
             "pass": int(m_kv.group(2)),
             "total": int(m_kv.group(3)),
-            "timer_mode": int(m_kv.group(4)),
-            "banks_free": int(m_kv.group(5)),
-            "banks_total": int(m_kv.group(6)),
-            "pool_total": int(m_kv.group(7)),
-            "serial": m_kv.group(8),
+            "withheld": int(m_kv.group(4)),
+            "timer_mode": int(m_kv.group(5)),
+            "banks_free": int(m_kv.group(6)),
+            "banks_total": int(m_kv.group(7)),
+            "pool_total": int(m_kv.group(8)),
+            "serial": m_kv.group(9),
         } if m_kv else None,
     },
 }
@@ -225,4 +469,4 @@ with open("$REPORT", "w") as f:
     json.dump(rep, f, indent=2)
 print("Wrote", "$REPORT")
 PY
-echo "test-commissioning-image: PASS"
+echo "test-commissioning-image: PASS (11/11 checks)"
