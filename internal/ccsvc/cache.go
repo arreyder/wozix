@@ -26,10 +26,12 @@ const (
 var reBuildIDDir = regexp.MustCompile(`^[0-9a-f]{8,64}$`)
 
 type cacheEntry struct {
-	buildID string
-	bytes   int64
-	pins    int
-	elem    *list.Element
+	buildID  string
+	bytes    int64
+	pins     int
+	corrupt  bool
+	sweepDir string
+	elem     *list.Element
 }
 
 // buildCache manages the bounded, content-addressed build cache on disk with
@@ -169,16 +171,22 @@ func validateCacheEntryDir(dir, buildID string) (int64, time.Time, bool) {
 		return 0, time.Time{}, false
 	}
 	gotSHA := sha256.Sum256(binBytes)
-	if meta.SHA256 != "" && hex.EncodeToString(gotSHA[:]) != meta.SHA256 {
+	if meta.SHA256 == "" || hex.EncodeToString(gotSHA[:]) != meta.SHA256 {
 		return 0, time.Time{}, false
 	}
 	if meta.MapFile != "" {
-		if _, err := os.Stat(filepath.Join(dir, meta.MapFile)); err != nil {
+		if meta.MapFile != "output.map" {
+			return 0, time.Time{}, false
+		}
+		if fi, err := os.Lstat(filepath.Join(dir, meta.MapFile)); err != nil || !fi.Mode().IsRegular() {
 			return 0, time.Time{}, false
 		}
 	}
 	if meta.AsmFile != "" {
-		if _, err := os.Stat(filepath.Join(dir, meta.AsmFile)); err != nil {
+		if meta.AsmFile != "output.s" {
+			return 0, time.Time{}, false
+		}
+		if fi, err := os.Lstat(filepath.Join(dir, meta.AsmFile)); err != nil || !fi.Mode().IsRegular() {
 			return 0, time.Time{}, false
 		}
 	}
@@ -225,6 +233,19 @@ func (c *buildCache) Get(buildID string, req *Request) (*Response, []byte, bool)
 		// Check if another process (e.g. a2cc exec) populated the entry on disk.
 		sz, _, valid := validateCacheEntryDir(entryDir, buildID)
 		if !valid {
+			// Self-heal unindexed corrupt directories on disk so a subsequent Put succeeds.
+			if _, statErr := os.Lstat(entryDir); statErr == nil {
+				c.mu.Lock()
+				var sweepPath string
+				if _, exists := c.entries[buildID]; !exists {
+					c.corruptSwept++
+					sweepPath = c.stageRemoveLocked(buildID)
+				}
+				c.mu.Unlock()
+				if sweepPath != "" {
+					_ = os.RemoveAll(sweepPath)
+				}
+			}
 			return nil, nil, false
 		}
 		c.mu.Lock()
@@ -257,15 +278,20 @@ func (c *buildCache) Get(buildID string, req *Request) (*Response, []byte, bool)
 
 	var sweepPath string
 	c.mu.Lock()
-	ent.pins--
-	if !valid && ent.pins == 0 {
+	if !valid && !ent.corrupt {
+		ent.corrupt = true
 		if cur, exists := c.entries[buildID]; exists && cur == ent {
 			c.lru.Remove(ent.elem)
 			delete(c.entries, buildID)
 			c.totalBytes -= ent.bytes
 			c.corruptSwept++
-			sweepPath = c.stageRemoveLocked(buildID)
+			ent.sweepDir = c.stageRemoveLocked(buildID)
 		}
+	}
+	ent.pins--
+	if ent.corrupt && ent.pins == 0 && ent.sweepDir != "" {
+		sweepPath = ent.sweepDir
+		ent.sweepDir = ""
 	}
 	c.mu.Unlock()
 	if sweepPath != "" {
@@ -287,15 +313,18 @@ func readCacheEntry(entryDir, buildID string, req *Request) (*Response, []byte, 
 	if err := json.Unmarshal(metaBytes, &meta); err != nil || meta.ExitCode != 0 || meta.BuildID != buildID {
 		return nil, nil, false
 	}
+	if (meta.MapFile != "" && meta.MapFile != "output.map") || (meta.AsmFile != "" && meta.AsmFile != "output.s") {
+		return nil, nil, false
+	}
 	binBytes, err := readRegularFile(filepath.Join(entryDir, "output.bin"), MaxBinBytes)
 	if err != nil || len(binBytes) != meta.RawSize {
 		return nil, nil, false
 	}
 	gotSHA := sha256.Sum256(binBytes)
-	if meta.SHA256 != "" && hex.EncodeToString(gotSHA[:]) != meta.SHA256 {
+	if meta.SHA256 == "" || hex.EncodeToString(gotSHA[:]) != meta.SHA256 {
 		return nil, nil, false
 	}
-	diagBytes, _ := os.ReadFile(filepath.Join(entryDir, "diag.txt"))
+	diagBytes, _ := readRegularFile(filepath.Join(entryDir, "diag.txt"), 256<<10)
 	resp := &Response{
 		ExitCode:    byte(meta.ExitCode),
 		CacheHit:    true,
@@ -430,19 +459,31 @@ func (c *buildCache) Put(buildID, jobDir string, req *Request, sdkHash string, s
 		return mb
 	}
 	if err := os.Rename(tmpDir, entryDir); err != nil {
-		// Another process populated entryDir concurrently; index if valid.
+		// Another process populated entryDir concurrently; index if valid,
+		// otherwise sweep the invalid on-disk directory and retry publication once.
 		if sz, _, ok := validateCacheEntryDir(entryDir, buildID); ok {
 			ent := &cacheEntry{buildID: buildID, bytes: sz}
 			ent.elem = c.lru.PushFront(ent)
 			c.entries[buildID] = ent
 			c.totalBytes += sz
 			toDelete = c.evictLocked()
+			c.mu.Unlock()
+			for _, p := range toDelete {
+				_ = os.RemoveAll(p)
+			}
+			return mb
 		}
-		c.mu.Unlock()
-		for _, p := range toDelete {
-			_ = os.RemoveAll(p)
+		c.corruptSwept++
+		if swept := c.stageRemoveLocked(buildID); swept != "" {
+			toDelete = append(toDelete, swept)
 		}
-		return mb
+		if retryErr := os.Rename(tmpDir, entryDir); retryErr != nil {
+			c.mu.Unlock()
+			for _, p := range toDelete {
+				_ = os.RemoveAll(p)
+			}
+			return mb
+		}
 	}
 	ent := &cacheEntry{buildID: buildID, bytes: entryBytes}
 	ent.elem = c.lru.PushFront(ent)

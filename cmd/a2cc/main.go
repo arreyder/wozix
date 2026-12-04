@@ -54,6 +54,7 @@ func main() {
 		fs := flag.NewFlagSet("serve", flag.ExitOnError)
 		listen := fs.String("listen", "127.0.0.1:7700", "TCP listen address (loopback recommended)")
 		cacheDir := fs.String("cache", defCache, "content-addressed build cache directory")
+		tempDir := fs.String("temp-dir", "", "dedicated temporary job workspace directory (default <cache>/.jobs; swept on startup)")
 		sharedRoot := fs.String("shared-root", "", "optional shared filesystem root for direct binary publication")
 		timeout := fs.Duration("timeout", 30*time.Second, "per-job compile timeout")
 		readTimeout := fs.Duration("read-timeout", 15*time.Second, "max duration to receive a TCP request")
@@ -63,9 +64,13 @@ func main() {
 		maxCacheBytes := fs.Int64("max-cache-bytes", ccsvc.DefaultMaxCacheBytes, "max build cache size in bytes (-1 for unbounded)")
 		maxCacheEntries := fs.Int("max-cache-entries", ccsvc.DefaultMaxCacheEntries, "max build cache entries (-1 for unbounded)")
 		fs.Parse(os.Args[2:])
+		jobTmp := *tempDir
+		if jobTmp == "" {
+			jobTmp = filepath.Join(*cacheDir, ".jobs")
+		}
 
 		svc, err := ccsvc.New(ccsvc.Config{
-			Root: root, CacheDir: *cacheDir, SharedRoot: *sharedRoot,
+			Root: root, CacheDir: *cacheDir, TempDir: jobTmp, SharedRoot: *sharedRoot,
 			MaxCacheBytes: *maxCacheBytes, MaxCacheEntries: *maxCacheEntries,
 			Timeout: *timeout, ReadTimeout: *readTimeout,
 			MaxJobs: *jobs, MaxQueue: *maxQueue, MaxConns: *maxConns,

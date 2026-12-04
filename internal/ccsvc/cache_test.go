@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -281,6 +282,87 @@ func TestCachePinnedReaderSurvivesConcurrentEviction(t *testing.T) {
 	}
 	if svc.Stats().CacheEntries != beforeEntries {
 		t.Fatalf("failed build polluted cache entries: %d -> %d", beforeEntries, svc.Stats().CacheEntries)
+	}
+	assertNoCacheStagingDirs(t, cacheDir)
+}
+
+// TestCacheSelfHealsCorruptEntryUnderConcurrentReaders verifies that when two
+// concurrent readers pin a live entry whose on-disk artifact was corrupted,
+// the entry is immediately detached from the index, swept once pins hit 0,
+// and a subsequent compile cleanly repopulates and serves a cache hit.
+func TestCacheSelfHealsCorruptEntryUnderConcurrentReaders(t *testing.T) {
+	root := testRoot(t)
+	if _, err := os.Stat(filepath.Join(root, "build", "sdk", "maux", "maux.lib")); err != nil {
+		t.Skip("maux SDK not built yet (run make maux-sdk)")
+	}
+	cacheDir := t.TempDir()
+	svc, err := New(Config{
+		Root:            root,
+		CacheDir:        cacheDir,
+		TempDir:         t.TempDir(),
+		Timeout:         30 * time.Second,
+		MaxJobs:         2,
+		MaxCacheEntries: 4,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer svc.Close()
+
+	req := &Request{
+		Compiler: "cc65",
+		Opt:      "-O2",
+		Out:      "heal",
+		Files:    []SourceFile{{Name: "main.c", Content: []byte("#include <stdio.h>\nint main(void){puts(\"heal42\");return 0;}\n")}},
+	}
+	r0 := svc.Build(context.Background(), req)
+	if r0.ExitCode != 0 {
+		t.Fatalf("seed build failed: %s", r0.Diagnostics)
+	}
+	// Corrupt output.bin while entry remains indexed.
+	if err := os.WriteFile(filepath.Join(cacheDir, r0.BuildID, "output.bin"), []byte("corrupt"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	pinnedBoth := make(chan struct{})
+	release := make(chan struct{})
+	var pinCount atomic.Int32
+	svc.cache.onGetPinned = func(id string) {
+		if id == r0.BuildID {
+			if pinCount.Add(1) == 2 {
+				close(pinnedBoth)
+			}
+			<-release
+		}
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			defer wg.Done()
+			if _, _, ok := svc.cache.Get(r0.BuildID, req); ok {
+				t.Errorf("expected corrupt cache entry to miss")
+			}
+		}()
+	}
+	select {
+	case <-pinnedBoth:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for 2 concurrent readers to pin corrupt entry")
+	}
+	close(release)
+	wg.Wait()
+	svc.cache.onGetPinned = nil
+
+	// Recompile must succeed and cleanly re-populate the cache.
+	r1 := svc.Build(context.Background(), req)
+	if r1.ExitCode != 0 || r1.CacheHit {
+		t.Fatalf("expected clean recompile after corruption sweep, got exit=%d hit=%v", r1.ExitCode, r1.CacheHit)
+	}
+	r2 := svc.Build(context.Background(), req)
+	if r2.ExitCode != 0 || !r2.CacheHit || !bytes.Equal(r2.Binary, r0.Binary) {
+		t.Fatalf("expected self-healed cache hit, got exit=%d hit=%v", r2.ExitCode, r2.CacheHit)
 	}
 	assertNoCacheStagingDirs(t, cacheDir)
 }

@@ -106,10 +106,11 @@ type Service struct {
 	maxConns int
 	sandbox  *sandboxRunner
 	cache    *buildCache
-	sem      chan struct{}
-	queueSem chan struct{}
-	connSem  chan struct{}
-	sdkHash  string
+	sem       chan struct{}
+	queueSem  chan struct{}
+	connSem   chan struct{}
+	rejectSem chan struct{}
+	sdkHash   string
 	versions sync.Map // compiler name -> first successfully probed version
 
 	baseCtx    context.Context
@@ -230,6 +231,7 @@ func New(cfg Config) (*Service, error) {
 		sem:        make(chan struct{}, cfg.MaxJobs),
 		queueSem:   make(chan struct{}, cfg.MaxJobs+maxQueue),
 		connSem:    make(chan struct{}, maxConns),
+		rejectSem:  make(chan struct{}, max(4, maxConns)),
 		sdkHash:    sdkHash,
 		baseCtx:    baseCtx,
 		baseCancel: baseCancel,
@@ -667,6 +669,9 @@ func (s *Service) awaitInflight(ctx context.Context, fb *inflightBuild, req *Req
 		s.inflightMu.Lock()
 		fb.waiters--
 		shouldCancel := fb.waiters == 0
+		if shouldCancel && s.inflight[buildID] == fb {
+			delete(s.inflight, buildID)
+		}
 		s.inflightMu.Unlock()
 		if shouldCancel {
 			fb.cancel()
@@ -693,7 +698,9 @@ func (s *Service) runInflight(buildCtx context.Context, fb *inflightBuild, req *
 		s.inflightMu.Lock()
 		fb.resp = resp
 		fb.metaBytes = metaBytes
-		delete(s.inflight, buildID)
+		if s.inflight[buildID] == fb {
+			delete(s.inflight, buildID)
+		}
 		close(fb.done)
 		s.inflightMu.Unlock()
 	}()
@@ -996,12 +1003,7 @@ func (s *Service) maybePublishShared(req *Request, resp *Response, metaBytes []b
 		return
 	}
 	dest := filepath.Join(targetDir, req.Out)
-	tmp := dest + ".tmp." + resp.BuildID
-	if err := os.WriteFile(tmp, resp.Binary, 0o755); err != nil {
-		return
-	}
-	if err := os.Rename(tmp, dest); err != nil {
-		_ = os.Remove(tmp)
+	if err := writeFileAtomic(targetDir, dest, resp.Binary, 0o755); err != nil {
 		return
 	}
 	// Write provenance sidecar from in-memory metaBytes (immune to concurrent cache eviction).
@@ -1009,10 +1011,37 @@ func (s *Service) maybePublishShared(req *Request, resp *Response, metaBytes []b
 		metaBytes, _ = os.ReadFile(filepath.Join(s.cfg.CacheDir, resp.BuildID, "meta.json"))
 	}
 	if len(metaBytes) > 0 {
-		_ = os.WriteFile(dest+".a2meta.json", metaBytes, 0o644)
+		_ = writeFileAtomic(targetDir, dest+".a2meta.json", metaBytes, 0o644)
 	}
 	rel, _ := filepath.Rel(s.cfg.SharedRoot, dest)
 	resp.Meta["shared_path"] = filepath.ToSlash(rel)
+}
+
+func writeFileAtomic(dir, dest string, data []byte, mode os.FileMode) error {
+	f, err := os.CreateTemp(dir, ".a2cc-pub-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Chmod(mode); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, dest); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // HandleStream processes one A2CC v1 request/response exchange on any transport.
@@ -1090,23 +1119,32 @@ func (s *Service) Serve(ctx context.Context, l net.Listener) error {
 		case s.connSem <- struct{}{}:
 			s.activeConns.Add(1)
 		default:
-			// Connection limit saturated: send immediate protocol-valid busy response.
+			// Connection limit saturated: send immediate protocol-valid busy response
+			// using a bounded, tracked reject worker pool to prevent goroutine/FD exhaustion.
 			s.busy.Add(1)
-			go func(conn net.Conn) {
-				defer conn.Close()
-				_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-				_ = WriteResponse(conn, &Response{
-					ExitCode:    75,
-					Diagnostics: "a2cc: server busy (connection limit reached); retry later\n",
-					Meta: map[string]string{
-						"error":     "busy",
-						"max_conns": strconv.Itoa(s.maxConns),
-					},
-				}, false)
-				if tc, ok := conn.(*net.TCPConn); ok {
-					_ = tc.CloseWrite()
-				}
-			}(c)
+			select {
+			case s.rejectSem <- struct{}{}:
+				connWG.Add(1)
+				go func(conn net.Conn) {
+					defer connWG.Done()
+					defer func() { <-s.rejectSem }()
+					defer conn.Close()
+					_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+					_ = WriteResponse(conn, &Response{
+						ExitCode:    75,
+						Diagnostics: "a2cc: server busy (connection limit reached); retry later\n",
+						Meta: map[string]string{
+							"error":     "busy",
+							"max_conns": strconv.Itoa(s.maxConns),
+						},
+					}, false)
+					if tc, ok := conn.(*net.TCPConn); ok {
+						_ = tc.CloseWrite()
+					}
+				}(c)
+			default:
+				_ = c.Close()
+			}
 			continue
 		}
 		connWG.Add(1)

@@ -408,3 +408,51 @@ func TestConnectionLimit(t *testing.T) {
 	srvCancel()
 	<-srvDone
 }
+
+// TestSingleflightFreshBuildAfterLastWaiterCancels verifies that cancelling
+// the sole waiter of an in-flight build immediately detaches it from s.inflight
+// so an immediately arriving identical request starts a fresh build instead of
+// joining the doomed cancelled entry.
+func TestSingleflightFreshBuildAfterLastWaiterCancels(t *testing.T) {
+	root := testRoot(t)
+	if _, err := os.Stat(filepath.Join(root, "build", "sdk", "maux", "libmaux.a")); err != nil {
+		t.Skip("maux SDK not built yet (run make maux-sdk)")
+	}
+	svc, err := New(Config{
+		Root:     root,
+		CacheDir: t.TempDir(),
+		TempDir:  t.TempDir(),
+		Timeout:  30 * time.Second,
+		MaxJobs:  2,
+		MaxQueue: 4,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer svc.Close()
+
+	req := &Request{
+		Compiler: "llvm-mos",
+		Opt:      "-O2",
+		Out:      "rejoin",
+		Files:    []SourceFile{{Name: "main.c", Content: []byte("#include <stdio.h>\nint main(void){puts(\"rejoin\");return 0;}\n")}},
+	}
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	done1 := make(chan *Response, 1)
+	go func() {
+		done1 <- svc.Build(ctx1, req)
+	}()
+	waitForCondition(t, 5*time.Second, "initial build active", func() bool {
+		return svc.Stats().ActiveJobs >= 1
+	})
+	cancel1()
+	r1 := <-done1
+	if r1.ExitCode != 124 {
+		t.Fatalf("expected cancelled build exit=124, got %d", r1.ExitCode)
+	}
+	// Immediately submit identical request: must NOT join the cancelled entry.
+	r2 := svc.Build(context.Background(), req)
+	if r2.ExitCode != 0 {
+		t.Fatalf("fresh build immediately after cancel failed: exit=%d diag=%s", r2.ExitCode, r2.Diagnostics)
+	}
+}
