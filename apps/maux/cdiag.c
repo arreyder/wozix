@@ -1,8 +1,7 @@
 /* cdiag -- standalone native maux physical commissioning diagnostic utility.
  *
- * Covers the four hardware/runtime checks not already provided by standalone
- * maux tools (bankprobe/ramtest/free/cbank cover RAMWorks; uptime/polltest
- * cover timer/poll; cpipeleak/filestress cover pipe/file reclamation):
+ * Covers hardware/runtime checks complementary to bankprobe/ramtest/cbank/
+ * cpipeleak/filestress/polltest/ctrunc:
  *   1. CPU & processor flags (reusing Agent 1's secondary-emulator probe.s
  *      RMW abs,X page-crossing + CMOS BCD ADC/SBC + 65C02 opcodes).
  *   2. Language Card switching & retention under maux (Bank 1 vs Bank 2
@@ -10,10 +9,18 @@
  *      and scheduler preemption + child-bank LC isolation across fork()).
  *   3. Software & hardware stack integrity (TSX + __rc0/__rc1 depth, canary
  *      preservation across recursion + usleep, exact SP restoration).
- *   4. Timer tick progress & 6551 ACIA serial readiness (read-only by default;
- *      pass -s to also invoke SYS_NET NET_INIT and decode live ACIA regs).
+ *   4. Preemptive timer tick progress (requires mode 1 Mouse or mode 2 MB VIA;
+ *      cooperative mode 3 fails by default; --allow-coop-timer withholds
+ *      acceptance with exit code 2).
+ *   5. Serial / 6551 ACIA readiness:
+ *      - Default (no -s): strictly read-only optional observation.
+ *      - Active (-s): requires SYS_NET present, acquires NET_LOCK (refuses
+ *        to touch ACIA if owned by another process), skips NET_INIT if an
+ *        active/preconfigured session is already present (preserving baud &
+ *        command registers and not dropping a DATA byte), initializes 9600 8N1
+ *        only when idle & unconfigured, verifies readback, and releases lock.
  *
- * Usage: cdiag [-s]
+ * Usage: cdiag [-s] [--allow-coop-timer] [--pool]
  */
 #include <errno.h>
 #include <stdint.h>
@@ -31,9 +38,10 @@ extern uint16_t cdiag_sw_sp(void);
 extern uint8_t cdiag_flags[16];
 extern uint8_t cdiag_vals[16];
 
-static unsigned checks, fails;
+static unsigned checks, fails, withheld;
 static unsigned g_timer_mode, g_banks_free, g_banks_total, g_pool_total;
-static int g_serial_slot = -1; /* -1=ro/unprobed, 0=none, 1..7=SSC slot */
+static int g_serial_slot = -1; /* -1=ro, 0=missing/busy, 1..7=SSC slot */
+static const char *g_serial_mode = "ro";
 
 static void chk(int ok, const char *name)
 {
@@ -47,11 +55,6 @@ static void chk(int ok, const char *name)
 /* ---- 1. CPU & processor flags (reusing Agent 1 probe.s expectations) ---- */
 static void check_cpu(void)
 {
-    /* Expected values/flags for indices 0..10 (from tests/secondary-emulator/probe.s):
-     * 0/4 ASL $81->$02 (C=1 -> $01), 1/5 LSR $81->$40 (C=1 -> $01),
-     * 2/6 ROL $81->$02 (C=1 -> $01), 3/7 ROR $81->$40 (C=1 -> $01),
-     * 8 INC $81->$82 (N=1 -> $80), 9 DEC $81->$80 (N=1 -> $80),
-     * 10 LDA $81->$81 (N=1 -> $80). */
     static const uint8_t exp_val[11] = {
         0x02, 0x40, 0x02, 0x40,
         0x02, 0x40, 0x02, 0x40,
@@ -93,18 +96,15 @@ static void check_lc(void)
     pid_t pid;
     int st = 0;
 
-    /* 2a. Bank 1 ($C083) vs Bank 2 ($C08B) isolation at $D000 */
     rc = cdiag_lc_bank_probe(0xA5, 0x5A);
     chk(rc == 0, "lc-bank1-bank2");
 
-    /* 2b. Write deterministic 64-byte patterns to $D000, $E000, $FE00 in Bank 2 */
     for (i = 0; i < 64; ++i) {
         p_d0[i] = (uint8_t)(0xA0 ^ i);
         p_e0[i] = (uint8_t)(0x55 ^ i);
         p_fe[i] = (uint8_t)(0xC3 ^ i);
     }
 
-    /* Force syscalls + scheduler preemption across ticks */
     usleep(60000UL);
 
     for (i = 0; i < 64; ++i) {
@@ -115,7 +115,6 @@ static void check_lc(void)
     }
     chk(ret_ok, "lc-sleep-retain");
 
-    /* 2c. Per-bank LC isolation across fork(): child overwrites its own $D000/$E000 */
     pid = fork();
     if (pid == 0) {
         for (i = 0; i < 64; ++i) {
@@ -162,7 +161,7 @@ static unsigned recurse_stack(unsigned depth)
         guard[i] = (uint8_t)(depth * 17u + i);
 
     if (depth == 4)
-        usleep(20000UL); /* IRQ + context switch while deep on both stacks */
+        usleep(20000UL);
 
     if (depth > 0)
         sum = recurse_stack(depth - 1);
@@ -198,14 +197,15 @@ static void check_stacks(void)
            (unsigned)s0, (unsigned)min_sw_sp, (unsigned)(s0 - min_sw_sp));
 }
 
-/* ---- 4. Timer & interrupt progress ---- */
-static void check_timer(void)
+/* ---- 4. Preemptive timer & interrupt progress (A2-006 Finding 5) ---- */
+static void check_timer(int allow_coop)
 {
     struct maux_tickinfo t0, t1;
     struct maux_kstat_sys k0, k1;
     unsigned long dt;
     int r0 = maux_tick(&t0);
     int ks = maux_kstat_sys(&k0);
+    int preemptive;
 
     usleep(100000UL); /* ~6 ticks at 60 Hz */
     if (r0 == 0)
@@ -214,32 +214,75 @@ static void check_timer(void)
         ks = maux_kstat_sys(&k1);
 
     dt = (r0 == 0) ? (t1.ticks - t0.ticks) : 0;
+    preemptive = (t0.mode == 1 || t0.mode == 2);
+
     chk(r0 == 0, "tick-syscall");
-    chk(t0.mode == 1 || t0.mode == 2 || t0.mode == 3, "tick-mode");
-    /* Mode 1 (mouse) or 2 (MB VIA) must advance during 100ms sleep */
-    if (t0.mode == 1 || t0.mode == 2)
+    if (preemptive) {
+        chk(1, "timer-preemptive");
         chk(dt >= 3UL && dt <= 60UL, "tick-progress");
+    } else if (t0.mode == 3 && allow_coop) {
+        ++withheld;
+        printf("WITHHELD:timer-cooperative (mode=3; preemptive timer required for acceptance)\n");
+    } else {
+        chk(0, "timer-preemptive");
+        chk(0, "tick-progress");
+    }
+
     g_timer_mode = (unsigned)t0.mode;
     g_banks_free = (ks == 0) ? (unsigned)k1.banks_free : 0u;
     g_banks_total = (ks == 0) ? (unsigned)k1.banks_total : 0u;
     g_pool_total = (ks == 0) ? (unsigned)k1.pool_total : 0u;
-    printf("TIMER: mode=%u dt=%lu sw_delta=%lu banks=%u/%u pool=%u\n",
-           g_timer_mode, dt,
+    printf("TIMER: mode=%u(%s) dt=%lu sw_delta=%lu banks=%u/%u pool=%u\n",
+           g_timer_mode, preemptive ? "preempt" : "coop", dt,
            (ks == 0) ? (k1.switches - k0.switches) : 0UL,
            g_banks_free, g_banks_total, g_pool_total);
 }
 
-/* ---- 5. Serial / 6551 ACIA readiness ---- */
-#define SYS_NET   28
-#define NET_INIT  0
-#define NET_AVAIL 1
-#define NET_STATS 5
+/* ---- 5. Serial / 6551 ACIA readiness (A2-006 Findings 3 & 4) ---- */
+#define SYS_NET    28
+#define NET_INIT   0
+#define NET_AVAIL  1
+#define NET_LOCK   2
+#define NET_UNLOCK 3
+#define NET_STATS  5
+
+/* Passive read-only Pascal 1.1 SSC slot lookup (slots 1..7; skips S3 unless
+ * SLOTC3ROM is enabled; deselects $C800 via $CFFF). Returns slot 1..7 or 0. */
+static int find_ssc_slot_ro(void)
+{
+    unsigned s;
+    int found = 0;
+    if ((*(volatile unsigned char *)0xC015) & 0x80)
+        return 0; /* INTCXROM active: cannot passively scan slot ROMs */
+    for (s = 1; s <= 7; ++s) {
+        volatile unsigned char *rom;
+        if (s == 3 && !((*(volatile unsigned char *)0xC017) & 0x80))
+            continue; /* internal 80-col ROM active: avoid $C3xx */
+        rom = (volatile unsigned char *)(0xC000u + (s << 8));
+        if (rom[0x05] == 0x38 && rom[0x07] == 0x18 &&
+            rom[0x0B] == 0x01 && rom[0x0C] == 0x31) {
+            found = (int)s;
+            break;
+        }
+    }
+    (void)(*(volatile unsigned char *)0xCFFF);
+    return found;
+}
+
+static void net_unlock(void)
+{
+    unsigned char parm[6];
+    memset(parm, 0, sizeof parm);
+    parm[0] = NET_UNLOCK;
+    (void)maux_syscall_a(SYS_NET, parm);
+}
 
 static void check_serial(int probe_init)
 {
     unsigned char parm[6], sb[7];
     unsigned r, irqs, ovr, drp;
-    int avail = -1, slot = -1;
+    int avail = -1, slot = 0;
+    unsigned char lock_pid;
 
     memset(parm, 0, sizeof parm);
     memset(sb, 0, sizeof sb);
@@ -248,12 +291,22 @@ static void check_serial(int probe_init)
     parm[3] = (unsigned)sb >> 8;
     r = maux_syscall_a(SYS_NET, parm);
     if (r & 0x100) {
-        printf("SERIAL: SYS_NET unavailable (err=%02X)\n", r & 0xFF);
+        g_serial_slot = 0;
+        if (probe_init) {
+            g_serial_mode = "missing";
+            chk(0, "serial-present");
+            printf("SERIAL: FAIL SYS_NET unavailable (err=%02X)\n", r & 0xFF);
+        } else {
+            g_serial_mode = "ro-unavail";
+            printf("SERIAL(opt): ro SYS_NET unavailable (err=%02X)\n", r & 0xFF);
+        }
         return;
     }
+
     irqs = sb[0] | ((unsigned)sb[1] << 8);
     ovr  = sb[2] | ((unsigned)sb[3] << 8);
     drp  = sb[4] | ((unsigned)sb[5] << 8);
+    lock_pid = sb[6];
 
     memset(parm, 0, sizeof parm);
     parm[0] = NET_AVAIL;
@@ -261,43 +314,104 @@ static void check_serial(int probe_init)
     if (!(r & 0x100))
         avail = (int)(r & 0xFF);
 
-    if (probe_init) {
-        memset(parm, 0, sizeof parm);
-        parm[0] = NET_INIT;
-        parm[1] = 0x1E; /* 9600 8N1 */
-        r = maux_syscall_a(SYS_NET, parm);
-        if (!(r & 0x100)) {
-            slot = (int)(r & 0xFF);
-            if (slot >= 1 && slot <= 7) {
-                volatile unsigned char *acia =
-                    (volatile unsigned char *)(0xC088 + (unsigned)slot * 16u);
-                unsigned char st = acia[1];
-                unsigned char cmd = acia[2];
-                unsigned char ctl = acia[3];
-                g_serial_slot = slot;
-                chk(ctl == 0x1E, "serial-ctl-readback");
-                printf("SERIAL: slot=%d st=%02X(TDRE=%u DSR=%u DCD=%u) cmd=%02X ctl=%02X avail=%d irqs=%u ovr=%u drp=%u\n",
-                       slot, (unsigned)st,
-                       (st & 0x10) ? 1u : 0u,
-                       (st & 0x20) ? 0u : 1u, /* active low */
-                       (st & 0x40) ? 0u : 1u, /* active low */
-                       (unsigned)cmd, (unsigned)ctl, avail, irqs, ovr, drp);
-                return;
-            }
-        }
-        g_serial_slot = 0;
-        printf("SERIAL: no SSC detected (err=%02X) avail=%d irqs=%u\n",
-               r & 0xFF, avail, irqs);
+    if (!probe_init) {
+        g_serial_slot = -1;
+        g_serial_mode = "ro";
+        printf("SERIAL(opt): ro avail=%d irqs=%u ovr=%u drp=%u lock=%u\n",
+               avail, irqs, ovr, drp, (unsigned)lock_pid);
         return;
     }
 
-    printf("SERIAL: ro avail=%d irqs=%u ovr=%u drp=%u lock=%u\n",
-           avail, irqs, ovr, drp, (unsigned)sb[6]);
+    /* Active -s requested: honor existing serial ownership via NET_LOCK */
+    if (lock_pid != 0) {
+        g_serial_slot = 0;
+        g_serial_mode = "busy";
+        chk(0, "serial-unowned");
+        printf("SERIAL: FAIL busy (lock_pid=%u); NET_INIT refused\n",
+               (unsigned)lock_pid);
+        return;
+    }
+
+    memset(parm, 0, sizeof parm);
+    parm[0] = NET_LOCK;
+    r = maux_syscall_a(SYS_NET, parm);
+    if (r & 0x100) {
+        g_serial_slot = 0;
+        g_serial_mode = "busy";
+        chk(0, "serial-lock");
+        printf("SERIAL: FAIL NET_LOCK denied (err=%02X); NET_INIT refused\n",
+               r & 0xFF);
+        return;
+    }
+
+    /* Check whether serial is already active/configured before touching ACIA */
+    slot = find_ssc_slot_ro();
+    if (slot >= 1 && slot <= 7) {
+        volatile unsigned char *acia =
+            (volatile unsigned char *)(0xC088u + (unsigned)slot * 16u);
+        unsigned char st = acia[1];
+        unsigned char cmd = acia[2];
+        unsigned char ctl = acia[3];
+        if (irqs > 0 || avail > 0 || (cmd & 0x01)) {
+            g_serial_slot = slot;
+            g_serial_mode = "preserved";
+            chk(ctl != 0, "serial-active-ctl");
+            net_unlock();
+            printf("SERIAL: slot=%d st=%02X cmd=%02X ctl=%02X avail=%d irqs=%u (active-preserved; NET_INIT skipped)\n",
+                   slot, (unsigned)st, (unsigned)cmd, (unsigned)ctl, avail, irqs);
+            return;
+        }
+    } else if (irqs > 0 || avail > 0) {
+        /* Active traffic observed but slot ROM masked; refuse reprogramming */
+        g_serial_slot = 0;
+        g_serial_mode = "active-ro";
+        chk(1, "serial-active-preserved");
+        net_unlock();
+        printf("SERIAL: active session detected (irqs=%u avail=%d); NET_INIT skipped\n",
+               irqs, avail);
+        return;
+    }
+
+    /* Idle, unowned, unconfigured: safe to run NET_INIT 9600 8N1 */
+    memset(parm, 0, sizeof parm);
+    parm[0] = NET_INIT;
+    parm[1] = 0x1E; /* 9600 8N1 */
+    r = maux_syscall_a(SYS_NET, parm);
+    if (!(r & 0x100)) {
+        slot = (int)(r & 0xFF);
+        if (slot >= 1 && slot <= 7) {
+            volatile unsigned char *acia =
+                (volatile unsigned char *)(0xC088u + (unsigned)slot * 16u);
+            unsigned char st = acia[1];
+            unsigned char cmd = acia[2];
+            unsigned char ctl = acia[3];
+            g_serial_slot = slot;
+            g_serial_mode = "init";
+            chk(ctl == 0x1E, "serial-ctl-readback");
+            net_unlock();
+            printf("SERIAL: slot=%d st=%02X(TDRE=%u DSR=%u DCD=%u) cmd=%02X ctl=%02X avail=%d irqs=%u ovr=%u drp=%u\n",
+                   slot, (unsigned)st,
+                   (st & 0x10) ? 1u : 0u,
+                   (st & 0x20) ? 0u : 1u,
+                   (st & 0x40) ? 0u : 1u,
+                   (unsigned)cmd, (unsigned)ctl, avail, irqs, ovr, drp);
+            return;
+        }
+    }
+
+    net_unlock();
+    g_serial_slot = 0;
+    g_serial_mode = "missing";
+    chk(0, "serial-init");
+    printf("SERIAL: FAIL no SSC detected (err=%02X) avail=%d irqs=%u\n",
+           r & 0xFF, avail, irqs);
 }
 
 int main(int argc, char **argv)
 {
-    int probe_serial = 0, i;
+    int probe_serial = 0, allow_coop = 0, i;
+    const char *status_str;
+
     for (i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--pool") == 0) {
             struct maux_kstat_sys ks;
@@ -309,20 +423,31 @@ int main(int argc, char **argv)
         }
         if (strcmp(argv[i], "-s") == 0 || strcmp(argv[i], "--serial") == 0)
             probe_serial = 1;
+        if (strcmp(argv[i], "--allow-coop-timer") == 0)
+            allow_coop = 1;
     }
 
     check_cpu();
     check_lc();
     check_stacks();
-    check_timer();
+    check_timer(allow_coop);
     check_serial(probe_serial);
 
-    printf("CDIAG_KV status=%s pass=%u total=%u timer=%u banks=%u/%u pool=%u serial=%s%d\n",
-           fails ? "FAIL" : "OK", checks - fails, checks,
+    if (fails)
+        status_str = "FAIL";
+    else if (withheld)
+        status_str = "WITHHELD";
+    else
+        status_str = "OK";
+
+    printf("CDIAG_KV status=%s pass=%u/%u wh=%u tm=%u bnk=%u/%u pl=%u ser=%s:%d\n",
+           status_str, checks - fails, checks, withheld,
            g_timer_mode, g_banks_free, g_banks_total, g_pool_total,
-           g_serial_slot < 0 ? "ro" : (g_serial_slot == 0 ? "none" : "s"),
-           g_serial_slot > 0 ? g_serial_slot : 0);
-    printf("%s %u/%u\n", fails ? "CDIAG FAILED" : "CDIAG OK",
-           checks - fails, checks);
-    return fails ? 1 : 0;
+           g_serial_mode, g_serial_slot > 0 ? g_serial_slot : 0);
+    printf("CDIAG %s %u/%u\n", status_str, checks - fails, checks);
+    if (fails)
+        return 1;
+    if (withheld)
+        return 2;
+    return 0;
 }

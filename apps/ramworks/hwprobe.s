@@ -5,21 +5,19 @@
 ; Strictly avoids all 65C02 opcodes and performs ZERO writes to peripheral
 ; slot I/O registers ($C090-$C0FF).
 ;
-; Checks performed:
-;   1. CPU type (NMOS 6502 vs CMOS 65C02) via NMOS-safe decimal Z-flag test
-;      ($99 + $01 in BCD: Z=0 on NMOS 6502, Z=1 on CMOS 65C02).
-;   2. System ROM ID bytes ($FBB3, $FBC0, $FBBF): distinguishes unenhanced
-;      IIe ($06/$EA) vs enhanced IIe ($06/$E0) vs IIc/other.
-;   3. Non-destructive auxiliary & RAMWorks banked memory count (save/probe/
-;      restore aux $0400/$0401 across banks 0..255 with 80STORE+PAGE2, plus
-;      two-pattern bank-0 retention check to distinguish 64K vs 128K vs RW).
-;   4. Passive read-only slot ROM signature scan (slots 1..7): reads ONLY
-;      side-effect-free ROM header offsets ($Cn05/$Cn07/$Cn0B/$Cn0C, plus
-;      $Cn03/$Cn01 only when $Cn05==$03). Never reads $C3xx when $C017 bit 7
-;      indicates internal 80-col ROM (avoids latching INTC8ROM). Finishes
-;      with BIT $CFFF (CLRROM). ROM-less cards (Mockingboard, Uthernet II,
-;      A2FPGA virtual S4) safely report NONE without I/O probing.
-;   5. Go/No-Go maux prerequisite verdict (CMOS 65C02 + >= 4 aux banks).
+; Safety guarantees (A2-006/A2-007):
+;   - Saves RDHIRES ($C01D), RD80STORE ($C018), RDPAGE2 ($C01C) before touching
+;     80STORE/PAGE2 and forces LORES ($C056) BEFORE SET80STORE+HISCR so
+;     $2000-$3FFF (where hwprobe executes) never maps to aux RAM when HIRES
+;     was active at entry (e.g. Applesoft HGR -> TEXT -> CALL 8192).
+;   - Restores caller's 80STORE and HIRES state before printing through COUT
+;     (avoiding 80-col firmware writes over main $0800+), and restores PAGE2
+;     on exit when safe.
+;   - Requires ALL THREE prerequisites for MAUX_READY=YES:
+;     CMOS 65C02 + Enhanced IIe ROM ($FBB3=$06, $FBC0=$E0) + >= 4 aux banks.
+;   - Checks ProDOS residency using MLI ($BF00=$4C), IRQ dispatcher ($BF03=$4C),
+;     and MACHID ($BF98 bit 7) before calling MLI QUIT; returns via RTS when
+;     launched disklessly (Monitor 2000G / Applesoft CALL 8192).
 ;
 ; Mailbox payload ($0300, "A2LB" header, state=2, fails=0, tool=1):
 ;   $0308: cpu_type    (0=NMOS6502, 1=CMOS65C02)
@@ -34,6 +32,11 @@
 ;          (0=NONE, 1=SMARTPORT, 2=DISKII, 3=PRODOSBLK, 4=SSC,
 ;           5=MOUSE, 6=PRINTER, 7=PASCAL, 8=INT80)
 ;   $0317: maux_ready  (1=YES, 0=NO)
+;   $0318: aux_ok      (1=bank 0 two-pattern test passed, 0=no aux detected)
+;   $0319: rom_enh     (1=$FBB3==$06 && $FBC0==$E0, 0=otherwise)
+;   $031A: hires_sv    (entry $C01D & $80)
+;   $031B: s80_sv      (entry $C018 & $80)
+;   $031C: pg2_sv      (entry $C01C & $80)
 
         .setcpu "6502"          ; strictly NMOS 6502 safe!
         .include "../common/a2.inc"
@@ -43,25 +46,34 @@ SETSLOTCX = $C006               ; W: map peripheral slot ROMs at $C100-$C7FF
 SETINTCX  = $C007               ; W: map internal ROM at $C100-$C7FF
 RDINTCX   = $C015               ; R bit 7: 1=internal CX ROM, 0=slot CX ROM
 RDSLOTC3  = $C017               ; R bit 7: 1=slot C3 ROM, 0=internal C3 ROM
+RD80STORE = $C018               ; R bit 7: 1=80STORE enabled
+RDPAGE2   = $C01C               ; R bit 7: 1=PAGE2 selected
+RDHIRES   = $C01D               ; R bit 7: 1=HIRES selected
 CLRROM    = $CFFF               ; deselect any $C800 expansion ROM
+PD_IRQJMP = $BF03               ; ProDOS 8 ALLOC_INTERRUPT/IRQ entry JMP
+PD_MACHID = $BF98               ; ProDOS 8 MACHID byte (bit 7=1 on IIe)
 
         .zeropage
-ptr:    .res 2
-sptr:   .res 2
-cntlo:  .res 1
-cnthi:  .res 1
-hi:     .res 1
-cpu:    .res 1
-cxraw:  .res 1
-c3raw:  .res 1
-slotn:  .res 1
-b05:    .res 1
-b07:    .res 1
-b0b:    .res 1
-b0c:    .res 1
-styp:   .res 1
-mready: .res 1
-tmp:    .res 1
+ptr:      .res 2
+sptr:     .res 2
+cntlo:    .res 1
+cnthi:    .res 1
+hi:       .res 1
+cpu:      .res 1
+cxraw:    .res 1
+c3raw:    .res 1
+hires_sv: .res 1
+s80_sv:   .res 1
+pg2_sv:   .res 1
+aux_ok:   .res 1
+rom_enh:  .res 1
+slotn:    .res 1
+b05:      .res 1
+b07:      .res 1
+b0b:      .res 1
+b0c:      .res 1
+mready:   .res 1
+tmp:      .res 1
 
         .segment "CODE"
 start:
@@ -88,8 +100,22 @@ start:
         sta cntlo
         sta cnthi
         sta hi
+        sta aux_ok
 
         sei
+        ; Save caller's HIRES, 80STORE, PAGE2 softswitches (A2-006 Findings 1 & 6)
+        lda RDHIRES
+        and #$80
+        sta hires_sv
+        lda RD80STORE
+        and #$80
+        sta s80_sv
+        lda RDPAGE2
+        and #$80
+        sta pg2_sv
+
+        ; Clear HIRES *before* SET80STORE+HISCR so $2000-$3FFF stays MAIN RAM!
+        sta LORES
         sta SET80STORE
         sta HISCR               ; $0400-$07FF -> aux bank selected by RWBANK
 
@@ -126,6 +152,8 @@ start:
         lda $0401
         cmp #$5A
         bne @noaux
+        lda #1
+        sta aux_ok
 
         ; 2c. Write bank signatures descending (255..0) so lower bank wins aliases
         ldx #$FF
@@ -166,10 +194,25 @@ start:
         cpx #$FF
         bne @rs
 
+        ; Restore bank 0, Page 1 (safe while executing at $2000), and caller's
+        ; 80STORE + HIRES state before calling Monitor COUT (Findings 1 & 6).
         lda #0
         sta RWBANK
         sta LOWSCR
+        lda s80_sv
+        beq @clr_s80
+        sta SET80STORE
+        jmp @rest_hr
+@clr_s80:
         sta CLR80STORE
+@rest_hr:
+        lda hires_sv
+        beq @clr_hr
+        sta HIRES               ; safe: LOWSCR active so $2000-$3FFF is MAIN RAM
+        jmp @sw_done
+@clr_hr:
+        sta LORES
+@sw_done:
         cli
 
         ; ---- 3. Passive read-only slot ROM scan (slots 1..7) ----
@@ -212,7 +255,7 @@ start:
         adc #$C0
         sta ptr+1
 
-        ; Read ONLY side-effect-free offsets ($05, $07, $0B, $0C) first
+        ; Read side-effect-free offsets ($05, $07, $0B, $0C) first
         ldy #$05
         lda (ptr),y
         sta b05
@@ -246,7 +289,6 @@ start:
         lda b0b
         cmp #$01
         bne @chk_pd
-        ; Classify by device type byte $Cn0C
         lda b0c
         cmp #$31
         beq @t_ssc
@@ -269,10 +311,16 @@ start:
         bne @store_t
 
 @chk_pd:
-        ; Check ProDOS / SmartPort / Disk II ($05=$03, then $03=$00, $01=$20)
+        ; Check ProDOS / SmartPort / Disk II ($05=$03, $07=$00 or $3C, $03=$00,
+        ; then $01=$20) to minimize any chance of touching VIA $Cn01 on a non-ROM slot.
         lda b05
         cmp #$03
         bne @t_none
+        lda b07
+        beq @chk_pd3            ; $07=$00 candidate SmartPort
+        cmp #$3C
+        bne @t_none             ; require known SmartPort ($00) or Disk II ($3C)
+@chk_pd3:
         ldy #$03
         lda (ptr),y
         bne @t_none
@@ -281,16 +329,11 @@ start:
         cmp #$20
         bne @t_none
         lda b07
-        beq @t_sp               ; $07=$00 => SmartPort
-        cmp #$3C
-        beq @t_d2               ; $07=$3C => Disk II
-        lda #3                  ; PRODOSBLK
+        beq @t_sp
+        lda #2                  ; DISKII
         bne @store_t
 @t_sp:
         lda #1                  ; SMARTPORT
-        bne @store_t
-@t_d2:
-        lda #2                  ; DISKII
         bne @store_t
 @t_none:
         lda #0                  ; NONE (empty or ROM-less I/O card)
@@ -312,11 +355,25 @@ start:
 @cx_restored:
         cli
 
-        ; ---- 4. Compute maux readiness (CMOS 65C02 + >= 4 aux banks) ----
+        ; ---- 4. Check Enhanced IIe ROM and compute maux readiness (Finding 7) ----
         lda #0
+        sta rom_enh
         sta mready
+        lda $FBB3
+        cmp #$06
+        bne @not_enh
+        lda $FBC0
+        cmp #$E0
+        bne @not_enh
+        lda #1
+        sta rom_enh
+@not_enh:
         lda cpu
-        beq @notrdy
+        beq @notrdy             ; requires CMOS 65C02
+        lda rom_enh
+        beq @notrdy             ; requires Enhanced IIe ROM ($06/$E0)
+        lda aux_ok
+        beq @notrdy             ; requires working aux RAM
         lda cnthi
         bne @isrdy              ; >= 256 banks
         lda cntlo
@@ -358,6 +415,16 @@ start:
         bne @mbs
         lda mready
         sta MBOX+23
+        lda aux_ok
+        sta MBOX+24
+        lda rom_enh
+        sta MBOX+25
+        lda hires_sv
+        sta MBOX+26
+        lda s80_sv
+        sta MBOX+27
+        lda pg2_sv
+        sta MBOX+28
 
         ; ---- 6. Print human + machine-readable report (40-col safe) ----
         jsr HOME
@@ -430,6 +497,8 @@ start:
         lda #<s_ram
         ldx #>s_ram
         jsr print_str
+        lda aux_ok
+        beq @ram_64
         lda cnthi
         bne @ram_rw
         lda cntlo
@@ -463,7 +532,36 @@ start:
         jsr PRBYTE
         jsr CROUT
 
-        ; Line 4..11: Passive slot ROM summary
+        ; Line 4: AUX_CHECK & saved video/mapping state
+        lda #<s_auxchk
+        ldx #>s_auxchk
+        jsr print_str
+        lda aux_ok
+        bne @p_auxok
+        lda #<s_none
+        ldx #>s_none
+        jmp @p_aux2
+@p_auxok:
+        lda #<s_pass
+        ldx #>s_pass
+@p_aux2:
+        jsr print_str
+        lda #<s_sw
+        ldx #>s_sw
+        jsr print_str
+        lda hires_sv
+        jsr PRBYTE
+        lda #'/'+$80
+        jsr COUT
+        lda s80_sv
+        jsr PRBYTE
+        lda #'/'+$80
+        jsr COUT
+        lda pg2_sv
+        jsr PRBYTE
+        jsr CROUT
+
+        ; Passive slot ROM summary
         lda #<s_slots
         ldx #>s_slots
         jsr print_str
@@ -528,9 +626,11 @@ start:
         ldx slotn
         inx
         cpx #7
-        bne @ploop
+        beq @pdone
+        jmp @ploop
+@pdone:
 
-        ; Final verdict line
+        ; Final readiness verdict (distinguishes prerequisites from inventory)
         lda #<s_rdy
         ldx #>s_rdy
         jsr print_str
@@ -545,9 +645,16 @@ start:
         ldx #>s_no
         jsr print_str
         lda cpu
-        bne @p_need_ram
+        bne @chk_need_rom
         lda #<s_need_cpu
         ldx #>s_need_cpu
+        jsr print_str
+        jmp @done_pr
+@chk_need_rom:
+        lda rom_enh
+        bne @p_need_ram
+        lda #<s_need_rom
+        ldx #>s_need_rom
         jsr print_str
         jmp @done_pr
 @p_need_ram:
@@ -560,11 +667,26 @@ start:
         ldx #>s_done
         jsr print_str
         jsr CROUT
-        ; Exit safely: ProDOS MLI QUIT if ProDOS is resident ($BF00 == JMP),
-        ; otherwise return cleanly via RTS for diskless serial/Monitor runs.
+
+        ; Restore PAGE2 on exit only if doing so won't map $2000-$3FFF to aux
+        lda pg2_sv
+        beq @chk_exit
+        lda s80_sv
+        and hires_sv
+        bne @chk_exit
+        sta HISCR
+
+@chk_exit:
+        ; Exit safely (Note 11): verify ProDOS MLI ($BF00=$4C), IRQ JMP
+        ; ($BF03=$4C), and Apple IIe MACHID bit 7 ($BF98 & $80) before MLI QUIT.
         lda MLI
         cmp #$4C
         bne @diskless_ret
+        lda PD_IRQJMP
+        cmp #$4C
+        bne @diskless_ret
+        lda PD_MACHID
+        bpl @diskless_ret
         jmp wait_quit
 @diskless_ret:
         rts
@@ -589,7 +711,7 @@ mbhdr:      .byte "A2LB", 2, 0, 0, 1
 mbdata = mbhdr
 mbdata_len = 8
 
-s_hdr:      .byte "HWPROBE V1 (NON-DESTRUCTIVE)", 0
+s_hdr:      .byte "HWPROBE V2 (NON-DESTRUCTIVE)", 0
 s_cpu:      .byte "CPU=", 0
 s_nmos:     .byte "NMOS6502", 0
 s_cmos:     .byte "CMOS65C02", 0
@@ -605,14 +727,19 @@ s_128k:     .byte "128K_AUX", 0
 s_rw:       .byte "RAMWORKS", 0
 s_banks:    .byte " BANKS=", 0
 s_high:     .byte " HIGH=", 0
+s_auxchk:   .byte "AUX_CHECK=", 0
+s_pass:     .byte "PASS", 0
+s_none:     .byte "NONE", 0
+s_sw:       .byte " SW=", 0
 s_slots:    .byte "SLOTS (PASSIVE ROM ONLY):", 0
 s_c3off:    .byte "SLOTC3=00", 0
 s_rdy:      .byte "MAUX_READY=", 0
 s_yes:      .byte "YES", 0
 s_no:       .byte "NO ", 0
 s_need_cpu: .byte "NEED=65C02", 0
+s_need_rom: .byte "NEED=ENH_ROM", 0
 s_need_ram: .byte "NEED=RAMWORKS", 0
-s_done:     .byte "HWPROBE OK", 0
+s_done:     .byte "HWPROBE DONE", 0
 
 st_none:    .byte "NONE", 0
 st_sp:      .byte "SMARTPORT", 0
