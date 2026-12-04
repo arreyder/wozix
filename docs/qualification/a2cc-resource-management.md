@@ -82,3 +82,22 @@ All **18 test suites** pass with the Go race detector enabled (`34.8s`), coverin
 2. **Aggregate OS-level memory/disk isolation:** Aggregate memory is bounded operationally by `MaxJobs × RLIMIT_AS` (`4 × 768 MiB`) and `MaxConns × MaxRequestBytes`, and `/tmp` by `MaxJobs × 32 MiB`. Hard kernel-enforced aggregate RSS/disk quotas across all workers would require systemd unit/cgroupv2 delegation (`MemoryMax=`, `TasksMax=`) or mounting `TempDir` on a sized host `tmpfs` — straightforward deployment-layer configuration without changing `a2cc`.
 3. **Cross-process cache coordination:** `buildCache`'s in-memory LRU assumes one long-lived `a2cc serve` process per `CacheDir`. Occasional concurrent `a2cc exec` sharing the same directory is tolerated safely (via atomic rename + on-demand validation), though each process enforces eviction independently.
 4. **Integration recommendation for Agent 2:** Both implementation commits (`95dbc31` concurrency/queue/dedup/cancellation, `e4c35fe` bounded LRU cache) are small, race-tested, backwards-compatible, and independently cherry-pickable onto `integration/maux-system` post-RC2 whenever convenient. Do **not** make N18 an RC2 gate dependency.
+
+---
+
+## 6. RC3 Rebase, Independent Audit Hardening & Canonical Handoff (2026-12-04)
+
+Rebased cleanly onto qualified **`integ-rc3-docs` (`fa40f77`; `integ-rc3` = `4b8caec`)** on isolated branch **`exp/a2cc-resource-mgmt-rc3`** (100% independent of unqualified RC4 `exp/rc3-mem-opt` / `qual/rc4`).
+
+### 6.1 Hardening Fixes Applied Following Independent Concurrency & Security Audit
+1. **Singleflight join-after-cancel race (`internal/ccsvc/service.go`):** When the final waiter cancels (`fb.waiters == 0`), immediately detach `fb` from `s.inflight` under `inflightMu` (and guard `runInflight`'s deferred delete with `s.inflight[buildID] == fb`). Prevents an immediately arriving identical build from joining a cancelled entry and spuriously failing with `ExitCode=124`. Verified by `TestSingleflightFreshBuildAfterLastWaiterCancels`.
+2. **Bounded busy-reject workers (`internal/ccsvc/service.go`):** Guard busy-reject writes behind `rejectSem` (`cap = max(4, maxConns)`) tracked in `connWG`; excess flood connections beyond `rejectSem` are closed immediately without spawning unbounded goroutines or outliving `Serve()`.
+3. **Concurrent corrupt-cache self-healing & strict validation (`internal/ccsvc/cache.go`):** Detach corrupt entries from `c.entries`/`c.lru` on first `!valid` read and stage-rename to `.evict-*` (calling `os.RemoveAll` only once `pins == 0`); sweep unindexed corrupt on-disk dirs in `Get`/`Put` and retry publication once; require non-empty `meta.SHA256`, allowlist aux filenames (`output.map`/`output.s`) with `os.Lstat` regular-file checks, and read `diag.txt` via bounded `readRegularFile`. Verified by `TestCacheSelfHealsCorruptEntryUnderConcurrentReaders`.
+4. **Atomic shared-root publication (`internal/ccsvc/service.go`):** Use `os.CreateTemp` + `os.Rename` (`writeFileAtomic`) for both binary and `.a2meta.json` sidecar so concurrent deduplicated waiters cannot collide on `.tmp.<BuildID>`.
+5. **Production orphan-workspace sweep (`cmd/a2cc/main.go`):** Exposed `-temp-dir` on `a2cc serve` defaulting to `<cache>/.jobs` so `sweepOrphanJobDirs` actively cleans crash-orphaned `a2cc-job-*` workspaces on restart.
+
+### 6.2 RC3 Verification Summary
+- **`go vet ./cmd/a2cc/... ./internal/ccsvc/...`:** PASS.
+- **`go test -race -count=1 -v ./cmd/a2cc/... ./internal/ccsvc/...`:** **20/20 PASS** (0 skips, 40.0 s), including both new regression tests and all 11 pre-existing sandbox/security/recovery tests.
+- **`build/tools/a2test emu -only maux-dev-e2e` (MAME 0.285 over RC3):** **PASS** (physical Apple IIe hardware not tested).
+- **Security boundary note:** `a2cc serve` remains a trusted-client service (plaintext TCP, loopback default `127.0.0.1:7700`); do not expose on untrusted networks without an authenticated tunnel.
