@@ -413,6 +413,46 @@ $(DISKS)/maux-system.po: $(DISKS)/maux-unix.po $(foreach a,$(MAUX_POOL_APPS),$(B
 	$(TOOLS)/a2disk normalize $@.tmp
 	mv $@.tmp $@
 
+# Standalone physical commissioning diagnostics images (docs/hardware/physical-commissioning-runbook.md).
+# Kept completely separate from core RC system images (maux-unix.po / maux-system.po).
+#   - hwprobe.po (140K, pure NMOS 6502): runs safely on BOTH stock unenhanced IIe (128K)
+#     and enhanced 65C02 IIe without touching peripheral I/O registers.
+#   - maux-commish.po (4M, 65C02 + RAMWorks): bootable RC3 patched maux image carrying
+#     all native diagnostics (cdiag, cpipeleak, cbank, cmemstress, filestress, polltest,
+#     pollstress, netprobe, ctrunc, free, uptime, ups, stat, netstat, msh), ProDOS-level
+#     pre-flight tools (HWPROBE.SYS, BANKPROBE.SYS, RAMTEST.SYS, ROMDUMP.SYS), and the
+#     non-destructive /ETC/COMMISH.SH runner.
+$(BIN)/asm/hwprobe.sys: apps/ramworks/hwprobe.s $(ASM_INC)
+	@mkdir -p $(@D)
+	$(CL65) -t none --cpu 6502 -C apps/common/sys.cfg -o $@ -m $(@:.sys=.map) $<
+$(DISKS)/hwprobe.po: $(BIN)/asm/hwprobe.sys $(TOOLS)/a2disk
+	$(MKDISK) -o $@ -n HWPROBE -s 140K sys:$<:HWPROBE.SYSTEM
+$(BIN)/maux-llvm/cdiag.bin: apps/maux/cdiag.c apps/maux/cdiag_asm.S $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	$(MAUX_LLVM) -Os -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/cdiag.c apps/maux/cdiag_asm.S
+
+MAUX_COMMISH_LLVM_APPS := cdiag cpipeleak cmemstress filestress polltest pollstress ctrunc free uptime ups stat netstat msh
+.PHONY: commish-disks
+commish-disks: $(DISKS)/hwprobe.po $(DISKS)/maux-commish.po ## Standalone physical commissioning diagnostics images (NMOS hwprobe + native maux-commish)
+$(DISKS)/maux-commish.po: $(DISKS)/maux-patched.po \
+	$(BIN)/asm/hwprobe.sys $(BIN)/asm/bankprobe.sys $(BIN)/asm/ramtest.sys $(BIN)/firmware/romdump.sys \
+	$(foreach a,$(MAUX_COMMISH_LLVM_APPS),$(BIN)/maux-llvm/$(a).bin) \
+	$(BIN)/maux/cbank.bin $(BIN)/maux-llvm/cbank.bin \
+	$(NETD_BUILD)/netprobe.bin scripts/commish.msh $(TOOLS)/a2disk
+	cp $< $@.tmp
+	$(TC)/bin/acx import -d $@.tmp --raw -t SYS -a 0x2000 -n HWPROBE.SYS $(BIN)/asm/hwprobe.sys >/dev/null
+	$(TC)/bin/acx import -d $@.tmp --raw -t SYS -a 0x2000 -n BANKPROBE.SYS $(BIN)/asm/bankprobe.sys >/dev/null
+	$(TC)/bin/acx import -d $@.tmp --raw -t SYS -a 0x2000 -n RAMTEST.SYS $(BIN)/asm/ramtest.sys >/dev/null
+	$(TC)/bin/acx import -d $@.tmp --raw -t SYS -a 0x2000 -n ROMDUMP.SYS $(BIN)/firmware/romdump.sys >/dev/null
+	for a in $(MAUX_COMMISH_LLVM_APPS); do \
+	  $(TC)/bin/acx import -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n $$a $(BIN)/maux-llvm/$$a.bin >/dev/null || exit 1; done
+	$(TC)/bin/acx import -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n cbank $(BIN)/maux/cbank.bin >/dev/null
+	$(TC)/bin/acx import -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n lcbank $(BIN)/maux-llvm/cbank.bin >/dev/null
+	$(TC)/bin/acx import -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n netprobe $(NETD_BUILD)/netprobe.bin >/dev/null
+	$(TC)/bin/acx import -d $@.tmp --raw -t TXT --dir=ETC -n COMMISH.SH scripts/commish.msh >/dev/null
+	$(TOOLS)/a2disk normalize $@.tmp
+	mv $@.tmp $@
+
 ##@ Firmware
 .PHONY: firmware
 SSC_SLOT ?= 3

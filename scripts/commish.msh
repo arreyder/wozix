@@ -1,0 +1,86 @@
+# Non-destructive native maux physical commissioning suite.
+# Usage:
+#   msh /etc/commish.sh            (read-only serial; auto-detects pool banks)
+#   msh /etc/commish.sh -s         (also probes SSC 6551 ACIA via cdiag -s + netstat)
+#   msh /etc/commish.sh -p 16      (override expected cbank pool count, e.g. 16 on 4 MiB)
+#
+# Destructive or high-stress tests (RAMTEST.SYS, cmemstress, pollstress,
+# netprobe) are intentionally NOT invoked here; see the runbook before running.
+
+sflag=""
+pool_arg=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -s) sflag="-s"; shift ;;
+        -p) pool_arg="$2"; shift 2 ;;
+        *)  shift ;;
+    esac
+done
+
+if [ -z "$pool_arg" ]; then
+    pool_arg=$(cdiag --pool)
+fi
+
+pass=0
+fail=0
+
+rec() {
+    if [ "$2" = "0" ]; then
+        echo "COMMISH_STEP name=$1 status=PASS"
+        pass=$((pass + 1))
+    else
+        echo "COMMISH_STEP name=$1 status=FAIL rc=$2"
+        fail=$((fail + 1))
+    fi
+}
+
+echo "=== COMMISH:cdiag ==="
+if [ -n "$sflag" ]; then
+    cdiag -s
+else
+    cdiag
+fi
+rec cdiag $?
+
+echo "=== COMMISH:free ==="
+free
+rec free $?
+
+echo "=== COMMISH:uptime ==="
+uptime
+rec uptime $?
+
+if [ -n "$sflag" ]; then
+    echo "=== COMMISH:netstat ==="
+    netstat
+    rec netstat $?
+fi
+
+echo "=== COMMISH:cpipeleak ==="
+cpipeleak
+rec cpipeleak $?
+
+echo "=== COMMISH:cbank ==="
+lcbank "$pool_arg"
+rec cbank $?
+
+echo "=== COMMISH:filestress ==="
+filestress 5 8
+rec filestress $?
+
+echo "=== COMMISH:polltest ==="
+polltest
+rec polltest $?
+
+echo "=== COMMISH:ctrunc ==="
+ctrunc
+rec ctrunc $?
+
+echo "COMMISH_SUMMARY pass=$pass fail=$fail pool=$pool_arg"
+if [ "$fail" = "0" ]; then
+    echo "COMMISH OK"
+    exit 0
+else
+    echo "COMMISH FAILED"
+    exit 1
+fi
