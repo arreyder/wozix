@@ -7,6 +7,15 @@ passes an input disk writable to MAME. No physical or integration gate.
 Requires merlin32 on PATH and the checkout's provisioned a2til dependency.
 Metadata fault cases deliberately alter returned GFI data in the emulator;
 they are not claims about real storage fault behaviour.
+
+A2-023/A2-026 additions (candidate kernel only unless noted):
+  delete       real SYS_UNLINK of the executable after a warm tag (baseline ok)
+  chtyp        real SYS_GFI + SYS_SFI to file type TXT, same mtime; the
+               post-run disk is read back to prove the type changed (baseline ok)
+  busy         parent holds the executable open for write, no park (baseline ok)
+  poison       LZ_GFIOK=1 and LZ_STGMT=$A5A5A5A5 written at every spawn entry;
+               the warm hit proves the tag uses the real C1 stamp
+  poison-c1err the same poison plus a failed C1 on spawn 3: must stay untagged
 """
 import argparse
 import hashlib
@@ -38,8 +47,13 @@ local function tap(addr, last, name, fn)
 end
 tap(s.K_CALLNUM,s.K_CALLNUM,"spawn",function(o,d,m)
   if main() and d==1 then
-    cur={gfi=0,pre=0,open=0,read=0,warm=0,tags=0,gfi_cycles=0,stamp=0}
+    cur={gfi=0,pre=0,open=0,read=0,warm=0,tags=0,gfi_cycles=0,stamp=0,pg=-1,ps=-1}
     spawns[#spawns+1]=cur
+    if mode=="poison" or mode=="poison-c1err" then
+      mem:write_u8(s.LZ_GFIOK,1)
+      for i=0,3 do mem:write_u8(s.LZ_STGMT+i,0xA5) end
+      cur.pg=mem:read_u8(s.LZ_GFIOK); cur.ps=mem:read_u8(s.LZ_STGMT)
+    end
   end
   return d
 end)
@@ -89,7 +103,7 @@ tap(s.K_NOSWITCH,s.K_NOSWITCH,"mli",function(o,d,m)
       cur.stamp=cur.stamp+mem:read_u8(s.PML_GFI_PARMS+s.MLI_GFI_MDATE+i)*(256^i)
     end
     -- Hooks run after the actual GFI has succeeded, before its RTS.
-    if mode=="c1-error" and #spawns==3 and cur.loader then
+    if (mode=="c1-error" or mode=="poison-c1err") and #spawns==3 and cur.loader then
       cpu.state.A.value=0x46
       cpu.state.P.value=cpu.state.P.value & 0xFD -- return Z clear
     elseif mode=="stale" and #spawns==2 then
@@ -128,8 +142,8 @@ emu.register_frame_done(function()
     for i,v in ipairs(result) do f:write((i>1 and "," or "")..v) end
     f:write('],"spawns":[')
     for i,v in ipairs(spawns) do
-      f:write(string.format('%s{"gfi":%d,"pre":%d,"open":%d,"read":%d,"warm":%d,"tags":%d,"gfi_cycles":%d,"stamp":%d}',
-        i>1 and "," or "",v.gfi,v.pre,v.open,v.read,v.warm,v.tags,v.gfi_cycles,v.stamp))
+      f:write(string.format('%s{"gfi":%d,"pre":%d,"open":%d,"read":%d,"warm":%d,"tags":%d,"gfi_cycles":%d,"stamp":%d,"poison_gfiok":%d,"poison_stgmt0":%d}',
+        i>1 and "," or "",v.gfi,v.pre,v.open,v.read,v.warm,v.tags,v.gfi_cycles,v.stamp,v.pg,v.ps))
     end
     f:write('],"parks":[')
     for i,v in ipairs(parks) do
@@ -162,16 +176,79 @@ def run(cmd, log, cwd=None):
         raise RuntimeError(f'{cmd[0]} returned {p.returncode}: {log}')
 
 
-def symbols(listing):
+POISON_NAMES = ['LZ_GFIOK', 'LZ_STGMT']
+
+
+def symbols(listing, extra=()):
     text = listing.read_text()
     values = {}
-    for n in NAMES:
+    for n in list(NAMES) + list(extra):
         token = re.search(r'^\s*' + n + r'\s*=\s*(\S+)\s*$', text, re.M)[1].strip('{}')
         values[n] = int(token[1:], 16) if token.startswith('$') else int(token)
     return values
 
 
+CHTYP = '''
+* -- A2-023: real chtyp. GET_FILE_INFO then SET_FILE_INFO with
+* -- file_type TXT ($04), same access/aux/mod date+time.
+GFIP        equ   $10B0
+SFIP        equ   $10D0
+CHTYP_SCHILD
+            lda   #$0A
+            sta   GFIP
+            lda   #<MLI_PATH
+            sta   GFIP+1
+            sta   SFIP+1
+            lda   #>MLI_PATH
+            sta   GFIP+2
+            sta   SFIP+2
+            lda   #<GFIP
+            ldx   #>GFIP
+            ldy   #SYS_GFI
+            jsr   $FF00
+            bcs   :err
+            lda   #7
+            sta   SFIP
+            lda   GFIP+3
+            sta   SFIP+3
+            lda   #$04
+            sta   SFIP+4
+            lda   GFIP+5
+            sta   SFIP+5
+            lda   GFIP+6
+            sta   SFIP+6
+            stz   SFIP+7
+            stz   SFIP+8
+            stz   SFIP+9
+            ldx   #3
+:mt         lda   GFIP+10,x
+            sta   SFIP+10,x
+            dex
+            bpl   :mt
+            lda   #<SFIP
+            ldx   #>SFIP
+            ldy   #SYS_SFI
+            jsr   $FF00
+            bcs   :err
+            clc
+            rts
+:err        sec
+            rts
+'''
+
+
 def body_variant(body, mode):
+    if mode in ('delete', 'chtyp'):
+        p3s = body.index('            jsr   UNLK_SCHILD\n')
+        crt = body.index('            jsr   CRT_SCHILD\n', p3s)
+        cls = body.index(':clsok      lda   #5\n', p3s)
+        if mode == 'delete':
+            return body[:crt] + body[cls:]
+        body = body[:p3s] + '            jsr   CHTYP_SCHILD\n            bcc   :clsok\n            jmp   P_ERR\n' + body[cls:]
+        return body.replace('\nUNLK_SCHILD ', CHTYP + '\nUNLK_SCHILD ', 1)
+    if mode == 'busy':
+        body = body.replace('* -- Phase 1: cold spawn', '            jsr   OPN_SCHILD_WR\n            bcc   BUSY_OK\n            jmp   P_ERR\nBUSY_OK\n* -- Phase 1: cold spawn', 1)
+        return body.replace('* -- Phase 2: warm spawn', '            lda   #3\n            jsr   CLOSE_FD\n\n* -- Phase 2: warm spawn', 1)
     if mode == 'inplace':
         start = body.index('            jsr   UNLK_SCHILD\n')
         end = body.index(':crtok      lda   #7\n', start)
@@ -209,6 +286,28 @@ def body_variant(body, mode):
 
 def check(ev, mode, baseline):
     assert ev['complete'], 'incomplete emulator run'
+    rows = ev['spawns']
+    cold = 2 if baseline else 1
+    if mode == 'delete':
+        assert (ev['done'], ev['error'], ev['step']) == (0xEE, 0x46, 10), ev
+        assert [r['warm'] for r in rows] == [0, 1, 0] and [r['tags'] for r in rows] == [1, 0, 0], ev
+        assert [r['gfi'] for r in rows] == [cold, 0, 1] and rows[2]['open'] == 1, ev
+        assert ev['schild_after'] is None, ev
+        return
+    if mode == 'chtyp':
+        assert (ev['done'], ev['error'], ev['step']) == (0xEE, 0xEB, 10), ev
+        assert [r['warm'] for r in rows] == [0, 1, 0] and [r['tags'] for r in rows] == [1, 0, 0], ev
+        assert rows[2]['pre'] == 0 and rows[2]['open'] == 0 and rows[2]['gfi'] == 1, ev
+        assert ev['schild_after']['type'] == 4 and ev['schild_after']['aux_type'] == 0x2000, ev
+        return
+    if mode == 'busy':
+        assert (ev['done'], ev['error'], ev['step']) == (0xEE, 0x50, 1), ev
+        assert len(rows) == 1 and rows[0]['tags'] == 0 and rows[0]['warm'] == 0, ev
+        return
+    if mode.startswith('poison'):
+        assert not baseline, 'poison cases are candidate-only'
+        assert all(r['poison_gfiok'] == 1 and r['poison_stgmt0'] == 0xA5 for r in rows), ev
+        mode = 'c1-error' if mode == 'poison-c1err' else 'normal'
     if mode.startswith('type-') or mode.startswith('base-'):
         assert ev['done'] == 0xEE, ev
         assert ev['error'] == (0xEB if mode.startswith('type-') else 0xE1), ev
@@ -248,11 +347,13 @@ def main():
     ap.add_argument('--roms', type=Path, required=True)
     ap.add_argument('--out', type=Path, required=True, help='new output directory')
     ap.add_argument('--baseline', action='store_true', help='expect RC4 two cold GFIs')
-    ap.add_argument('--cases', default='normal,relative,inplace,park,stale,type-cold,type-warm,base-low,base-high,c1-error')
+    ap.add_argument('--cases', default='normal,relative,inplace,park,stale,type-cold,type-warm,base-low,base-high,c1-error,delete,chtyp,busy,poison,poison-c1err')
     args = ap.parse_args()
     allowed = set(ap.get_default('cases').split(','))
     if not set(args.cases.split(',')) <= allowed:
         ap.error('--cases contains an unsupported case')
+    if args.baseline and {'c1-error', 'poison', 'poison-c1err'} & set(args.cases.split(',')):
+        ap.error('c1-error and poison cases need the candidate kernel')
     root, out = args.maux.resolve(), args.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
     # Dependency inputs must be a private copy, not a canonical checkout link.
@@ -276,7 +377,7 @@ def main():
         listing = root / 'build/COLDPROBE.SYSTEM_Output.txt'
         shutil.copy2(binary, case / binary.name)
         shutil.copy2(listing, case / listing.name)
-        syms = symbols(listing)
+        syms = symbols(listing, POISON_NAMES if mode.startswith('poison') else ())
         image = case / 'disk.hdv'
         shutil.copyfile(root / 'vendor/prodos-basic.po', image)
         prodos.mount(str(image))
@@ -308,6 +409,12 @@ def main():
         run(cmd, case / 'mame.log')
         ev = json.loads((case / 'evidence.json').read_text())
         ev.update(input_disk_sha256=input_hash, output_disk_sha256=sha(image), system_sha256=sha(binary))
+        prodos.mount(str(image))
+        try:
+            hit = [e for e in prodos.scandir(vol) if e.name.upper() == 'SCHILD']
+            ev['schild_after'] = {'type': hit[0].type, 'aux_type': hit[0].aux_type} if hit else None
+        finally:
+            prodos.unmount('MAUX')
         try:
             check(ev, mode, args.baseline)
             ev['passed'] = True

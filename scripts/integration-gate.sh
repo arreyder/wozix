@@ -65,6 +65,7 @@ stage go-vet         1 go vet ./...
 stage sim-test       1 make test
 stage hs-guard       1 make hs-guard
 stage maux-upstream  1 os/maux/build.sh check-patched
+stage cold-spawn     1 scripts/test-cold-spawn-gate.sh
 stage disks          1 make disks
 if [[ $mode == quick ]]; then
   stage emu-core     1 emu "$emu_core"
