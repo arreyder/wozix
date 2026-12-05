@@ -317,9 +317,9 @@ func main() {
 		if args[0] == "lines" {
 			run("host modem lines", func() error { return printLines(l) })
 		} else if args[0] == "rtsprobe" {
-			run("6551 RTS -> host CTS", func() error { return rtsProbe(c, l, 0x03) })
+			run("6551 RTS -> host CTS", func() error { return rtsProbe(c, l, h.Slot, 0x03) })
 		} else {
-			run("6551 DTR -> host lines", func() error { return rtsProbe(c, l, 0x0A) })
+			run("6551 DTR -> host lines", func() error { return rtsProbe(c, l, h.Slot, 0x0A) })
 		}
 		if l.serial != nil {
 			run("EXIT to 9600 BASIC", c.ExitToApplesoft)
@@ -950,13 +950,17 @@ func printLines(l link) error {
 
 // rtsProbe CALLs a 21-byte routine at $0300 that writes 6551 command $03
 // (TIC=00: RTS high), waits ~0.32 s, then restores $0B. The host samples
-// CTS throughout. Scratch bytes are restored afterwards.
-func rtsProbe(c *a2mon.Client, l link, probe byte) (err error) {
+// CTS throughout. Scratch bytes are restored afterwards. slot is the SSC
+// slot from HELLO; the command register is $C08A+slot*16.
+func rtsProbe(c *a2mon.Client, l link, slot int, probe byte) (err error) {
 	if l.serial == nil {
 		return errors.New("rtsprobe needs a serial port")
 	}
+	if slot < 1 || slot > 7 {
+		return fmt.Errorf("monitor reports SSC slot %d", slot)
+	}
 	const scratch = 0x0300
-	cmd := byte(0xBA) // $C0BA: slot 3 command register
+	cmd := byte(0x8A + slot*16) // low byte of the slot's 6551 command register
 	code := []byte{0xA9, probe, 0x8D, cmd, 0xC0, 0xA2, 0x00, 0xA0, 0x00, 0x88, 0xD0, 0xFD, 0xCA, 0xD0, 0xFA,
 		0xA9, 0x0B, 0x8D, cmd, 0xC0, 0x60}
 	old, err := c.Peek(scratch, len(code), false)
