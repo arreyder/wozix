@@ -65,6 +65,16 @@ func startA2CCFixture(ctx context.Context, o *emu.Options) (*tcpFixture, error) 
 	if err != nil {
 		return nil, err
 	}
+	var trace *fileStdioTrace
+	if filepath.Base(o.OutDir) == "maux-dev-e2e-file-stdio" {
+		trace, err = newFileStdioTrace(p("build", "a2-066", "transport-trace.log"))
+		if err != nil {
+			ccLis.Close()
+			return nil, err
+		}
+		trace.event("fixture_start")
+		ccLis = fileStdioListener{Listener: ccLis, trace: trace}
+	}
 	go svc.Serve(ctx, ccLis)
 
 	gwLis, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -80,8 +90,19 @@ func startA2CCFixture(ctx context.Context, o *emu.Options) (*tcpFixture, error) 
 	go func() {
 		c, err := gwLis.Accept()
 		if err == nil {
-			stop := context.AfterFunc(ctx, func() { c.Close() })
+			if trace != nil {
+				trace.event("gateway_serial_accept")
+			}
+			stop := context.AfterFunc(ctx, func() {
+				if trace != nil {
+					trace.event("context_cancel_close_serial err=%v stats=%+v", ctx.Err(), g.Stats())
+				}
+				c.Close()
+			})
 			g.Serve(c)
+			if trace != nil {
+				trace.event("gateway_serve_return stats=%+v", g.Stats())
+			}
 			stop()
 		}
 	}()
@@ -111,6 +132,9 @@ func startA2CCFixture(ctx context.Context, o *emu.Options) (*tcpFixture, error) 
 			return bad
 		},
 		stop: func() {
+			if trace != nil {
+				trace.event("fixture_stop stats=%+v", g.Stats())
+			}
 			gwLis.Close()
 			g.Close()
 			ccLis.Close()
