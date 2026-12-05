@@ -78,10 +78,10 @@ All **18 test suites** pass with the Go race detector enabled (`34.8s`), coverin
 
 ## 5. Remaining Limitations & Integration Recommendations
 
-1. **TCP clean `Close()` without `RST`:** Because A2CC v1 clients (`apps/maux/cc.c`) intentionally send TCP `FIN` (`shutdown(SHUT_WR)`) right after `REC_REQ_END`, TCP cannot distinguish a half-closed waiting client from a client that closed cleanly without `RST` until the server writes a response. Peer aborts (`RST`) cancel immediately (~15 ms); silent non-RST drops remain bounded by per-job `Timeout` (`30s`). Full mid-compile liveness for silent drops would require a protocol v2 heartbeat record (out of scope for N18).
-2. **Aggregate OS-level memory/disk isolation:** Aggregate memory is bounded operationally by `MaxJobs × RLIMIT_AS` (`4 × 768 MiB`) and `MaxConns × MaxRequestBytes`, and `/tmp` by `MaxJobs × 32 MiB`. Hard kernel-enforced aggregate RSS/disk quotas across all workers would require systemd unit/cgroupv2 delegation (`MemoryMax=`, `TasksMax=`) or mounting `TempDir` on a sized host `tmpfs` — straightforward deployment-layer configuration without changing `a2cc`.
+1. **TCP clean `Close()` without `RST`:** Because A2CC v1 clients (`apps/maux/cc.c`) intentionally send TCP `FIN` (`shutdown(SHUT_WR)`) right after `REC_REQ_END`, TCP cannot distinguish a half-closed waiting client from a client that closed cleanly without `RST` until the server writes a response. Peer aborts (`RST`) cancel immediately (~15 ms). Silent non-RST drops can wait in the queue before the per-job `Timeout` (`30s`) starts. At defaults, a tail request can wait approximately 120 s plus 30 s compiling, exceeding the connection write deadline (`Timeout + 90s`); there is no independent queue-wait deadline. Full mid-compile liveness for silent drops would require a protocol v2 heartbeat record (out of scope for N18).
+2. **Aggregate OS-level memory/disk isolation:** The compile-job limits are not hard aggregate bounds: compiler version probes bypass job admission, responses and pinned cache entries consume additional resources, and shared-root storage is unbounded. Hard aggregate RSS/task limits need cgroup v2 (`MemoryMax=`, `TasksMax=`), with sized storage for cache, jobs and any shared-root. See A2-016.
 3. **Cross-process cache coordination:** `buildCache`'s in-memory LRU assumes one long-lived `a2cc serve` process per `CacheDir`. Occasional concurrent `a2cc exec` sharing the same directory is tolerated safely (via atomic rename + on-demand validation), though each process enforces eviction independently.
-4. **Integration recommendation for Agent 2:** Both implementation commits (`95dbc31` concurrency/queue/dedup/cancellation, `e4c35fe` bounded LRU cache) are small, race-tested, backwards-compatible, and independently cherry-pickable onto `integration/maux-system` post-RC2 whenever convenient. Do **not** make N18 an RC2 gate dependency.
+4. **Integration recommendation for Agent 2:** The RC3-rebased implementation commits are `85fd2c5` (concurrency/queue/dedup/cancellation) and `b130a07` (bounded LRU cache), with hardening in `16c71e2`. The original `95dbc31` and `e4c35fe` references predate that rebase. RC4 adoption requires independent qualification; do not infer it from this historical report.
 
 ---
 
@@ -98,6 +98,6 @@ Rebased cleanly onto qualified **`integ-rc3-docs` (`fa40f77`; `integ-rc3` = `4b8
 
 ### 6.2 RC3 Verification Summary
 - **`go vet ./cmd/a2cc/... ./internal/ccsvc/...`:** PASS.
-- **`go test -race -count=1 -v ./cmd/a2cc/... ./internal/ccsvc/...`:** **20/20 PASS** (0 skips, 40.0 s), including both new regression tests and all 11 pre-existing sandbox/security/recovery tests.
-- **`build/tools/a2test emu -only maux-dev-e2e` (MAME 0.285 over RC3):** **PASS** (physical Apple IIe hardware not tested).
+- **Historical `go test -race`:** The reported 20/20 result has no retained log and does not bind to the frozen RC3 candidate's 22 test functions; see coordination report A2-016. A2-024 subsequently rebound 22/22, 0 skips to the clean RC3 candidate, not this RC4 port.
+- **Historical RC3 MAME result:** the run passed, but its binary was built from `8fbbf45` with `vcs.modified=true`, so it does not bind to the frozen candidate; see A2-016. Physical Apple IIe hardware was not tested.
 - **Security boundary note:** `a2cc serve` remains a trusted-client service (plaintext TCP, loopback default `127.0.0.1:7700`); do not expose on untrusted networks without an authenticated tunnel.
