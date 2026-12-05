@@ -39,7 +39,7 @@ emu() { # comma-separated cases, or "all"
     out=$(build/tools/a2test emu -j 4 -only "$only" 2>&1); rc=$?
     echo "$out" >build/reports/integration-gate/emu-all-run.txt
     echo "$out"
-    python3 -I scripts/check-emu-manifest.py build/reports/integration-gate/emu-all-run.txt "$reg" || return 1
+    python3 -I -B scripts/check-emu-manifest.py build/reports/integration-gate/emu-all-run.txt "$reg" || return 1
     ((rc == 0)) || return 1
     return 0
   else out=$(build/tools/a2test emu -j 4 -only "$1" 2>&1); rc=$?; fi
@@ -56,12 +56,12 @@ emu_core=maux,maux-procs-patched,maux-sdk,maux-sdk-proc,maux-sdk-posix,maux-sdk-
 
 stage third-party    1 make third-party
 stage maux-image     1 os/maux/build.sh patched
-stage syscalls       1 python3 -I scripts/check-syscall-registry.py
-stage kernel-budget  1 python3 -I scripts/check-kernel-budget.py
+stage syscalls       1 python3 -I -B scripts/check-syscall-registry.py
+stage kernel-budget  1 python3 -I -B scripts/check-kernel-budget.py
 stage mem-ledger-prov 1 bash scripts/test-mem-ledger-provenance.sh
 stage build          1 make tools host firmware maux-unix ports maux-system iipix-demo maux-poll-images "$ROOT/build/bin/firmware/a2mon-ssc-streams-s3.bin" "$ROOT/build/disks/maux-netd.po"
 stage go-test        1 go test -count=1 ./...
-stage compiler       1 python3 -I tests/compiler/mos-comparisons/run.py --require-correct --llvm "$ROOT/toolchains/.install/llvm-mos-repaired/bin"
+stage compiler       1 python3 -I -B tests/compiler/mos-comparisons/run.py --require-correct --llvm "$ROOT/toolchains/.install/llvm-mos-repaired/bin"
 stage go-vet         1 go vet ./...
 stage sim-test       1 make test
 stage hs-guard       1 make hs-guard
@@ -74,7 +74,7 @@ if [[ $mode == quick ]]; then
   stage emu-dev      1 emu maux-dev-e2e
 else
   stage net-layout   1 make ssc-net-layout
-  stage lc-build-id  1 python3 -I scripts/test-lc-build-id.py
+  stage lc-build-id  1 python3 -I -B scripts/test-lc-build-id.py
   stage pipe-leak    1 scripts/test-pipe-leak.sh
   stage tar-safety   1 scripts/test-tar-safety.sh
   stage sdk-trunc    1 scripts/test-sdk-truncation.sh
@@ -84,7 +84,7 @@ else
   stage benchmark    1 make benchmark-check
   stage netbench     0 make netbench-check
 stage mem-budget   0 scripts/mem-budget-gate.sh
-stage sort-latency 0 python3 -I benchmarks/integ/sort-latency.py build/reports/netbench.json
+stage sort-latency 0 python3 -I -B benchmarks/integ/sort-latency.py build/reports/netbench.json
 fi
 column -t -s $'\t' "$tsv" >&2
 echo "integration gate ($mode): $fails required stage(s) failed" >&2
