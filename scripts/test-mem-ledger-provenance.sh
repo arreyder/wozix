@@ -41,6 +41,15 @@ cmp -s "$LEDGER_A" "$LEDGER_B" || {
     exit 1
 }
 
+# Legacy behavior without the sidecar is preserved: colliding default
+# outputs are not rejected (historical last-writer-wins).
+printf '{"sentinel":"md"}' > "$FIX/legacy.json"
+python3 "$ROOT/scripts/mem-ledger.py" --root "$FIX" \
+    --json "$FIX/legacy.json" --markdown "$FIX/legacy.json" >/dev/null 2>&1 || {
+    echo "test-mem-ledger-provenance: FAIL legacy no-sidecar collision rejected" >&2
+    exit 1
+}
+
 TOOL_SHA=$(sha256sum "$ROOT/scripts/mem-ledger.py" | cut -d' ' -f1)
 CPOLL_SHA=$(sha256sum "$FIX/build/bin/maux/cpoll.bin" | cut -d' ' -f1)
 LEDGER_SHA=$(sha256sum "$LEDGER_B" | cut -d' ' -f1)
@@ -83,7 +92,7 @@ if python3 "$ROOT/scripts/mem-ledger.py" --root "$FIX" \
     exit 1
 fi
 if python3 "$ROOT/scripts/mem-ledger.py" --root "$FIX" \
-    --json "$FIX/keep-budget.json" --check-budget "$FIX/keep-budget.json" >/dev/null 2>&1; then
+    --record-inputs "$FIX/keep-budget.json" --check-budget "$FIX/keep-budget.json" >/dev/null 2>&1; then
     echo "test-mem-ledger-provenance: FAIL budget-input collision accepted" >&2
     exit 1
 fi
@@ -96,4 +105,4 @@ fi
     exit 1
 }
 
-echo "test-mem-ledger-provenance: PASS (default unchanged, nulls carry reasons, missing-input sidecar, collisions rejected with outputs intact)"
+echo "test-mem-ledger-provenance: PASS (default unchanged, nulls carry reasons, missing-input sidecar, collisions rejected with outputs intact, no-sidecar legacy preserved)"

@@ -419,6 +419,9 @@ def reject_colliding_outputs(
 ) -> None:
     """Refuse overlapping measurement outputs before anything is written.
 
+    Call only when the opt-in provenance sidecar is requested; without it
+    the legacy outputs keep their historical behavior byte for byte.
+
     Compares resolved absolute paths (catches `./` and symlinked aliases) and,
     where both files already exist, device+inode identity (catches hardlinks).
     The explicit `--check-budget` input is included so a measurement can never
@@ -583,15 +586,18 @@ def main() -> int:
     )
     args = ap.parse_args()
 
-    reject_colliding_outputs(
-        ap,
-        [
-            ("--json", args.json),
-            ("--markdown", args.markdown),
-            ("--record-inputs", args.record_inputs),
-            ("--check-budget", args.check_budget),
-        ],
-    )
+    # Only when the opt-in sidecar is requested: without --record-inputs the
+    # legacy outputs keep their historical behavior byte for byte.
+    if args.record_inputs is not None:
+        reject_colliding_outputs(
+            ap,
+            [
+                ("--json", args.json),
+                ("--markdown", args.markdown),
+                ("--record-inputs", args.record_inputs),
+                ("--check-budget", args.check_budget),
+            ],
+        )
 
     root = args.root.resolve()
     llvm_bin = find_llvm_bin(root)
