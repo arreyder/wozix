@@ -74,3 +74,4 @@ integ-files	required
 integ-poll	required	
 integ-pollstress	required	
 maux-dev-e2e-files	required	
+maux-dev-e2e-file-stdio	required

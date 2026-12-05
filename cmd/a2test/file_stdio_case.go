@@ -131,3 +131,10 @@ func fileStdioCase() emuCase {
 	}
 	panic("maux-dev-e2e-file-stdio: base case missing")
 }
+
+// Registered in the default gate on adoption (A2-076): the focused
+// file-stdio run is a required full-gate case. The keys guard inside
+// fileStdioCase panics at startup if the base case drifts.
+func init() {
+	emuCases = append(emuCases, fileStdioCase())
+}

@@ -839,7 +839,7 @@ func runEmu(reportPath string, jobs int, only string) int {
 		cases = nil
 		// Supplemental probes are available by explicit name without
 		// becoming a workload in the existing gate or case manifest.
-		available := append(slices.Clone(emuCases), netdTransportSmoke(), fileStdioCase())
+		available := append(slices.Clone(emuCases), netdTransportSmoke())
 		available = append(available, conditionCases()...)
 		names := strings.Split(only, ",")
 		for _, c := range available {

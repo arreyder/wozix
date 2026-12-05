@@ -75,19 +75,25 @@ func TestFileStdioSetupFitsConsole(t *testing.T) {
 	}
 }
 
-func TestFileStdioCaseIsOptIn(t *testing.T) {
-	var base *emuCase
+func TestFileStdioCaseIsRegistered(t *testing.T) {
+	var base, registered *emuCase
 	for i := range emuCases {
-		if emuCases[i].Name == "maux-dev-e2e" {
+		switch emuCases[i].Name {
+		case "maux-dev-e2e":
 			base = &emuCases[i]
-		}
-		if emuCases[i].Name == "maux-dev-e2e-file-stdio" {
-			t.Fatal("focused case must not enter the default gate")
+		case "maux-dev-e2e-file-stdio":
+			registered = &emuCases[i]
 		}
 	}
 	focused := fileStdioCase()
 	if base == nil {
 		t.Fatal("missing base case")
+	}
+	if registered == nil {
+		t.Fatal("focused case must be registered in the default gate")
+	}
+	if registered.Keys != focused.Keys || registered.Disk != focused.Disk || registered.Frames != focused.Frames {
+		t.Fatal("registered case does not match the guarded constructor")
 	}
 	if strings.Contains(base.Keys, "/tmp/fo") || !strings.Contains(focused.Keys, "/tmp/fo") || focused.Disk != base.Disk || focused.TCPGW != "a2cc" {
 		t.Fatal("unexpected focused-case wiring")
