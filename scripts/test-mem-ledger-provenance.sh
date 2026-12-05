@@ -11,6 +11,9 @@
 #      LLVM-MOS cpoll fixture.
 #   3. A missing-input run (--record-inputs without --json) still writes a
 #      sidecar whose ledger entry records the gap explicitly.
+#   5. With the sidecar, outputs aliasing measured inputs (cpoll.bin, its
+#      hardlink, a measured directory or its symlink) are refused before any
+#      write and the binary bytes survive; without it, legacy is unchanged.
 #   4. Output-path collisions are rejected before any write and leave
 #      already-existing files intact: same file for --json/--record-inputs,
 #      a `./` alias pair, and the explicit --check-budget baseline input.
@@ -105,4 +108,36 @@ fi
     exit 1
 }
 
-echo "test-mem-ledger-provenance: PASS (default unchanged, nulls carry reasons, missing-input sidecar, collisions rejected with outputs intact, no-sidecar legacy preserved)"
+# Measured inputs (A2-033 F1): with the sidecar, an output that aliases a
+# measured binary or lands in a measured directory is refused before any
+# write, and the binary's bytes survive.
+CPOLL="$FIX/build/bin/maux/cpoll.bin"
+CPOLL_BEFORE=$(sha256sum "$CPOLL" | cut -d' ' -f1)
+ln "$CPOLL" "$FIX/cpoll-hardlink.bin"
+ln -s "$FIX/build/bin/maux" "$FIX/bindir-link"
+refuse() { # description, mem-ledger args...
+    local what=$1; shift
+    if python3 "$ROOT/scripts/mem-ledger.py" --root "$FIX" "$@" >/dev/null 2>&1; then
+        echo "test-mem-ledger-provenance: FAIL measured-input alias accepted ($what)" >&2
+        exit 1
+    fi
+    [ "$(sha256sum "$CPOLL" | cut -d' ' -f1)" = "$CPOLL_BEFORE" ] || {
+        echo "test-mem-ledger-provenance: FAIL cpoll.bin modified ($what)" >&2
+        exit 1
+    }
+}
+refuse "sidecar onto cpoll.bin" --record-inputs "$CPOLL"
+refuse "ledger onto cpoll.bin" --json "$CPOLL" --record-inputs "$FIX/p-in1.json"
+refuse "markdown into measured dir" --markdown "$FIX/build/bin/maux/new.md" --record-inputs "$FIX/p-in2.json"
+refuse "hardlink of cpoll.bin" --json "$FIX/cpoll-hardlink.bin" --record-inputs "$FIX/p-in3.json"
+refuse "symlinked measured dir" --json "$FIX/bindir-link/x.json" --record-inputs "$FIX/p-in4.json"
+for f in p-in1.json p-in2.json p-in3.json p-in4.json; do
+    [ ! -e "$FIX/$f" ] || { echo "test-mem-ledger-provenance: FAIL sidecar written despite refusal ($f)" >&2; exit 1; }
+done
+# Legacy without the sidecar is unchanged: the same request is not refused.
+python3 "$ROOT/scripts/mem-ledger.py" --root "$FIX" --json "$FIX/cpoll-hardlink.bin" >/dev/null 2>&1 || {
+    echo "test-mem-ledger-provenance: FAIL legacy no-sidecar measured-input path refused" >&2
+    exit 1
+}
+
+echo "test-mem-ledger-provenance: PASS (default unchanged, nulls carry reasons, missing-input sidecar, collisions rejected with outputs intact, measured inputs protected, no-sidecar legacy preserved)"

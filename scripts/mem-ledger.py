@@ -452,6 +452,51 @@ def reject_colliding_outputs(
                 )
 
 
+def reject_measured_aliases(
+    parser: argparse.ArgumentParser,
+    labeled: list[tuple[str, pathlib.Path | None]],
+    measured_dirs: list[pathlib.Path],
+) -> None:
+    """Refuse outputs that would land on the measured inputs (A2-033 F1).
+
+    Call only when the opt-in provenance sidecar is requested, before any
+    write. An output is refused if its resolved path lies inside a measured
+    directory (the app scan directories and the kernel build directory), or
+    if it is an existing file sharing device+inode with any file there
+    (hardlink). Otherwise a sidecar could hash a ledger that had just
+    overwritten the binary it claims to describe.
+    """
+    dirs = [pathlib.Path(os.path.realpath(d)) for d in measured_dirs if d.exists()]
+    inodes: set[tuple[int, int]] = set()
+    for d in dirs:
+        for f in d.rglob("*"):
+            try:
+                st = f.stat()
+            except OSError:
+                continue
+            if f.is_file():
+                inodes.add((st.st_dev, st.st_ino))
+    for label, path in labeled:
+        if path is None:
+            continue
+        real = pathlib.Path(os.path.realpath(os.path.abspath(path)))
+        for d in dirs:
+            if real == d or d in real.parents:
+                parser.error(
+                    f"{label} resolves inside measured input directory {d}: {real} "
+                    "(refusing to overwrite a measured input)"
+                )
+        try:
+            st = real.stat()
+        except OSError:
+            continue
+        if (st.st_dev, st.st_ino) in inodes:
+            parser.error(
+                f"{label} is the same file as a measured input (hardlink): {real} "
+                "(refusing to overwrite a measured input)"
+            )
+
+
 def format_markdown(kernel: dict[str, Any] | None, records: list[dict[str, Any]]) -> str:
     lines: list[str] = []
     if kernel:
@@ -605,15 +650,25 @@ def main() -> int:
     kdir = args.kernel_dir
     if kdir is None and (root / "third_party/src/maux-patched/build/MAUXPLAY.SYSTEM").exists():
         kdir = root / "third_party/src/maux-patched"
-    kernel = parse_kernel(kdir) if kdir else None
-
-    records: list[dict[str, Any]] = []
     scan_dirs = [
         ("maux-llvm", root / "build/bin/maux-llvm", "llvm"),
         ("ports", root / "build/bin/ports", "llvm"),
         ("maux-cc65", root / "build/bin/maux", "cc65"),
         ("netd", root / "build/netd", "cc65"),
     ]
+    if args.record_inputs is not None:
+        reject_measured_aliases(
+            ap,
+            [
+                ("--json", args.json),
+                ("--markdown", args.markdown),
+                ("--record-inputs", args.record_inputs),
+            ],
+            [d for _, d, _ in scan_dirs] + ([kdir / "build"] if kdir else []),
+        )
+    kernel = parse_kernel(kdir) if kdir else None
+
+    records: list[dict[str, Any]] = []
     for group, d, kind in scan_dirs:
         if not d.exists():
             continue
