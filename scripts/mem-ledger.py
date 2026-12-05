@@ -17,11 +17,14 @@ Usage:
   scripts/mem-ledger.py [--root DIR] [--kernel-dir DIR] [--zx02]
                         [--json OUT.json] [--markdown OUT.md]
                         [--check-budget tests/memory/budget-baseline.json]
+                        [--record-inputs PROVENANCE.json]
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -253,6 +256,202 @@ def attach_zx02(root: pathlib.Path, records: list[dict[str, Any]]) -> None:
             r["zx02_stream_bytes"] = e["stream_bytes"]
 
 
+def sha256_file(path: pathlib.Path) -> str:
+    h = hashlib.new("sha256")
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def git_head(root: pathlib.Path) -> tuple[str | None, str | None]:
+    """Return (HEAD sha, reason). Reason is None on success."""
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", str(root), "rev-parse", "--verify", "HEAD"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+        )
+    except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        return None, "git HEAD unavailable (not a checkout or git missing)"
+    return out.strip(), None
+
+
+def git_dirty(root: pathlib.Path) -> tuple[bool | None, str | None]:
+    """Return (dirty flag, reason). Untracked files count as dirty."""
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", str(root), "status", "--porcelain"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+        )
+    except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        return None, "git status unavailable (not a checkout or git missing)"
+    return bool(out.strip()), None
+
+
+def tool_version(binary: pathlib.Path) -> tuple[str | None, str | None]:
+    """Return (first --version line, reason). Reason is None on success."""
+    if not binary.is_file():
+        return None, f"binary missing: {binary.name} not installed here"
+    try:
+        out = subprocess.check_output(
+            [str(binary), "--version"], text=True, stderr=subprocess.STDOUT, timeout=30
+        )
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        return None, f"--version failed: {type(exc).__name__}"
+    line = out.strip().splitlines()
+    if not line:
+        return None, "--version printed nothing"
+    return line[0].strip(), None
+
+
+def find_cc65_bin(root: pathlib.Path) -> pathlib.Path | None:
+    for cand in (
+        root / "toolchains/.install/cc65/bin/cc65",
+        root / "toolchains/.install/cc65/bin/cl65",
+    ):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def find_llvm_cc(root: pathlib.Path) -> pathlib.Path | None:
+    for cand in (
+        root / "toolchains/.install/llvm-mos-repaired/bin/mos-common-clang",
+        root / "toolchains/.install/llvm-mos/bin/mos-common-clang",
+    ):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def collect_inputs(
+    root: pathlib.Path,
+    ledger_path: pathlib.Path | None,
+    ledger_written: bool,
+    zx02: bool,
+) -> dict[str, Any]:
+    """Opt-in build-provenance sidecar. Never raises: gaps record explicit reasons.
+
+    An observed checkout does NOT prove older binaries were built from it;
+    compare binary mtimes and inputs.sha256 manifests where available.
+    """
+    script = pathlib.Path(__file__).resolve()
+    try:
+        script_rel = str(script.relative_to(root.resolve()))
+    except ValueError:
+        script_rel = str(script)
+
+    head, head_reason = git_head(root)
+    dirty, dirty_reason = git_dirty(root) if head is not None else (None, "no HEAD to compare")
+    checkout: dict[str, Any] = {"head": head, "dirty": dirty}
+    if head_reason is not None:
+        checkout["reason"] = head_reason
+    elif dirty_reason is not None:
+        checkout["reason"] = dirty_reason
+
+    toolchains: dict[str, Any] = {}
+    for label, finder in (("cc65", find_cc65_bin), ("llvm-mos", find_llvm_cc)):
+        binary = finder(root)
+        if binary is None:
+            toolchains[label] = {
+                "path": None,
+                "version": None,
+                "reason": "toolchain binary not installed under toolchains/.install",
+            }
+            continue
+        try:
+            rel = str(binary.relative_to(root.resolve()))
+        except ValueError:
+            rel = str(binary)
+        version, reason = tool_version(binary)
+        entry: dict[str, Any] = {"path": rel, "version": version}
+        if reason is not None:
+            entry["reason"] = reason
+        toolchains[label] = entry
+
+    cpoll: dict[str, Any] = {}
+    for label, rel in (
+        ("cc65", "build/bin/maux/cpoll.bin"),
+        ("llvm-mos", "build/bin/maux-llvm/cpoll.bin"),
+    ):
+        p = root / rel
+        if p.is_file():
+            cpoll[label] = {"path": rel, "sha256": sha256_file(p)}
+        else:
+            cpoll[label] = {
+                "path": rel,
+                "sha256": None,
+                "reason": "binary missing; build it first (e.g. make maux-poll-images)",
+            }
+
+    if ledger_written and ledger_path is not None:
+        ledger = {"path": str(ledger_path), "sha256": sha256_file(ledger_path)}
+    else:
+        ledger = {
+            "path": str(ledger_path) if ledger_path is not None else None,
+            "sha256": None,
+            "reason": "ledger not written to a file; pass --json to bind it",
+        }
+
+    return {
+        "schema": "mem-ledger-inputs/1",
+        "ledger": ledger,
+        "tool": {"path": script_rel, "sha256": sha256_file(script)},
+        "checkout": checkout,
+        "toolchains": toolchains,
+        "cpoll": cpoll,
+        "options": {"zx02": zx02},
+        "note": (
+            "An observed checkout does not prove older binaries were built from it; "
+            "compare binary mtimes and inputs.sha256 manifests where available."
+        ),
+    }
+
+
+def reject_colliding_outputs(
+    parser: argparse.ArgumentParser, labeled: list[tuple[str, pathlib.Path | None]]
+) -> None:
+    """Refuse overlapping measurement outputs before anything is written.
+
+    Call only when the opt-in provenance sidecar is requested; without it
+    the legacy outputs keep their historical behavior byte for byte.
+
+    Compares resolved absolute paths (catches `./` and symlinked aliases) and,
+    where both files already exist, device+inode identity (catches hardlinks).
+    The explicit `--check-budget` input is included so a measurement can never
+    overwrite its own budget baseline.
+    """
+    given = [(label, path) for label, path in labeled if path is not None]
+    resolved = [(label, os.path.realpath(os.path.abspath(path))) for label, path in given]
+    seen: dict[str, str] = {}
+    for label, real in resolved:
+        if real in seen:
+            parser.error(
+                f"{label} and {seen[real]} resolve to the same file: {real} "
+                "(refusing to overwrite a measurement output)"
+            )
+        seen[real] = label
+    for i in range(len(given)):
+        for j in range(i + 1, len(given)):
+            if resolved[i][1] == resolved[j][1]:
+                continue  # already reported above
+            try:
+                same = os.path.samefile(given[i][1], given[j][1])
+            except OSError:
+                continue  # at least one side does not exist yet
+            if same:
+                parser.error(
+                    f"{given[i][0]} and {given[j][0]} are the same existing file "
+                    "(refusing to overwrite a measurement output)"
+                )
+
+
 def format_markdown(kernel: dict[str, Any] | None, records: list[dict[str, Any]]) -> str:
     lines: list[str] = []
     if kernel:
@@ -378,7 +577,27 @@ def main() -> int:
     ap.add_argument("--json", type=pathlib.Path, default=None)
     ap.add_argument("--markdown", type=pathlib.Path, default=None)
     ap.add_argument("--check-budget", type=pathlib.Path, default=None)
+    ap.add_argument(
+        "--record-inputs",
+        type=pathlib.Path,
+        default=None,
+        help="Write an opt-in build-provenance sidecar (checkout SHA/dirty state, "
+        "tool and toolchain versions, cpoll hashes). Default reports are unchanged.",
+    )
     args = ap.parse_args()
+
+    # Only when the opt-in sidecar is requested: without --record-inputs the
+    # legacy outputs keep their historical behavior byte for byte.
+    if args.record_inputs is not None:
+        reject_colliding_outputs(
+            ap,
+            [
+                ("--json", args.json),
+                ("--markdown", args.markdown),
+                ("--record-inputs", args.record_inputs),
+                ("--check-budget", args.check_budget),
+            ],
+        )
 
     root = args.root.resolve()
     llvm_bin = find_llvm_bin(root)
@@ -418,6 +637,11 @@ def main() -> int:
         args.json.parent.mkdir(parents=True, exist_ok=True)
         payload = {"kernel": kernel, "apps": records}
         args.json.write_text(json.dumps(payload, indent=2) + "\n")
+
+    if args.record_inputs:
+        args.record_inputs.parent.mkdir(parents=True, exist_ok=True)
+        provenance = collect_inputs(root, args.json, args.json is not None, args.zx02)
+        args.record_inputs.write_text(json.dumps(provenance, indent=2) + "\n")
 
     if args.check_budget:
         return check_budget(args.check_budget, kernel, records)
