@@ -30,6 +30,46 @@ int main(void) {
 }
 `
 
+// The SDK uses minimal stdio unless file stdio is actually referenced.
+func TestLLVMStdioLinkRecipe(t *testing.T) {
+	root := testRoot(t)
+	svc, err := New(Config{Root: root, CacheDir: t.TempDir(), Timeout: 30 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+	cases := []struct {
+		name, source       string
+		noStdio, wantFopen bool
+	}{
+		{"printf", `#include <stdio.h>
+int main(void) { return printf("hello %d\n", 42) < 0; }`, false, false},
+		{"file", `#include <stdio.h>
+FILE *(*volatile open_file)(const char *, const char *) = fopen;
+int main(void) { FILE *f = open_file("x", "r"); if (!f) return 1; return fclose(f); }`, false, true},
+		{"nostdio", `#include <unistd.h>
+int main(void) { return write(1, "hello\n", 6) != 6; }`, true, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := svc.Build(context.Background(), &Request{Compiler: "llvm-mos", Opt: "-Os", Out: "test", Compress: "none", NoStdio: tc.noStdio, WantMap: true, Files: []SourceFile{{Name: "test.c", Content: []byte(tc.source)}}})
+			if r.ExitCode != 0 {
+				t.Fatalf("compile failed: %s", r.Diagnostics)
+			}
+			hasFopen := false
+			for _, line := range strings.Split(r.MapText, "\n") {
+				fields := strings.Fields(line)
+				if len(fields) > 0 && fields[len(fields)-1] == "fopen" {
+					hasFopen = true
+				}
+			}
+			if hasFopen != tc.wantFopen {
+				t.Fatalf("fopen in map = %v, want %v", hasFopen, tc.wantFopen)
+			}
+		})
+	}
+}
+
 func TestCompileLLVMAndCC65AndCache(t *testing.T) {
 	root := testRoot(t)
 	cacheDir := t.TempDir()

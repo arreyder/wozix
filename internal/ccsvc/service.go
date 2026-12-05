@@ -101,17 +101,17 @@ type inflightBuild struct {
 // toolchains inside an OS sandbox (bubblewrap + prlimit) and caches artifacts
 // by content hash.
 type Service struct {
-	cfg      Config
-	maxQueue int
-	maxConns int
-	sandbox  *sandboxRunner
-	cache    *buildCache
+	cfg       Config
+	maxQueue  int
+	maxConns  int
+	sandbox   *sandboxRunner
+	cache     *buildCache
 	sem       chan struct{}
 	queueSem  chan struct{}
 	connSem   chan struct{}
 	rejectSem chan struct{}
 	sdkHash   string
-	versions sync.Map // compiler name -> first successfully probed version
+	versions  sync.Map // compiler name -> first successfully probed version
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
@@ -262,11 +262,11 @@ func sweepOrphanJobDirs(tempDir string) {
 
 func (s *Service) SDKHash() string { return s.sdkHash }
 
-func (s *Service) MaxJobs() int           { return s.cfg.MaxJobs }
-func (s *Service) MaxQueue() int          { return s.maxQueue }
-func (s *Service) MaxConns() int          { return s.maxConns }
-func (s *Service) MaxCacheBytes() int64   { return s.cache.MaxBytes() }
-func (s *Service) MaxCacheEntries() int   { return s.cache.MaxEntries() }
+func (s *Service) MaxJobs() int         { return s.cfg.MaxJobs }
+func (s *Service) MaxQueue() int        { return s.maxQueue }
+func (s *Service) MaxConns() int        { return s.maxConns }
+func (s *Service) MaxCacheBytes() int64 { return s.cache.MaxBytes() }
+func (s *Service) MaxCacheEntries() int { return s.cache.MaxEntries() }
 
 func (s *Service) Stats() Stats {
 	cs := s.cache.Stats()
@@ -496,6 +496,7 @@ func (s *Service) computeBuildID(req *Request, compilerVersion string) (string, 
 
 	key := struct {
 		Proto    string       `json:"proto"`
+		Recipe   string       `json:"recipe,omitempty"`
 		Cache    string       `json:"cache"`
 		Compiler string       `json:"compiler"`
 		CompVer  string       `json:"comp_ver"`
@@ -526,6 +527,10 @@ func (s *Service) computeBuildID(req *Request, compilerVersion string) (string, 
 		WantAsm:  req.WantAsm,
 		WantMap:  req.WantMap,
 		Sources:  files,
+	}
+	// Invalidate old LLVM cache entries when the link recipe changes.
+	if req.Compiler == "llvm-mos" {
+		key.Recipe = "rc4-sdk-group-v1"
 	}
 	b, _ := json.Marshal(key)
 	sum := sha256.Sum256(b)
@@ -799,10 +804,7 @@ func (s *Service) compile(ctx context.Context, req *Request, buildID, version st
 			WorkDir:      jobDir,
 		}
 		toolBin = "/toolchain/bin/mos-common-clang"
-		undef := "--threads=1,--undefined=__do_init_stack,--undefined=__do_zero_bss,--undefined=__do_copy_zp_data,--undefined=fopen"
-		if req.NoStdio {
-			undef = "--threads=1,--undefined=__do_init_stack,--undefined=__do_zero_bss,--undefined=__do_copy_zp_data"
-		}
+		undef := "--threads=1,--undefined=__do_init_stack,--undefined=__do_zero_bss,--undefined=__do_copy_zp_data"
 		args = append(args,
 			"-T", "/sdk/target/link.ld",
 			"-Wl,"+undef,
@@ -827,7 +829,7 @@ func (s *Service) compile(ctx context.Context, req *Request, buildID, version st
 		args = append(args, "-o", "/work/output.bin")
 		args = append(args, compileUnits...)
 		args = append(args,
-			"/sdk/lib/libmaux.a",
+			"-Wl,--start-group", "/sdk/lib/libmaux.a", "-lc", "-Wl,--end-group",
 			"-linit-stack", "-lzero-bss", "-lcopy-zp-data", "-lexit-custom",
 		)
 	} else {
