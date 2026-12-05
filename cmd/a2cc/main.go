@@ -54,25 +54,39 @@ func main() {
 		fs := flag.NewFlagSet("serve", flag.ExitOnError)
 		listen := fs.String("listen", "127.0.0.1:7700", "TCP listen address (loopback recommended)")
 		cacheDir := fs.String("cache", defCache, "content-addressed build cache directory")
+		tempDir := fs.String("temp-dir", "", "dedicated temporary job workspace directory (default <cache>/.jobs; swept on startup)")
 		sharedRoot := fs.String("shared-root", "", "optional shared filesystem root for direct binary publication")
 		timeout := fs.Duration("timeout", 30*time.Second, "per-job compile timeout")
+		readTimeout := fs.Duration("read-timeout", 15*time.Second, "max duration to receive a TCP request")
 		jobs := fs.Int("jobs", 4, "max concurrent compiles")
+		maxQueue := fs.Int("max-queue", 16, "max queued unique compile requests waiting behind -jobs (-1 for no queue)")
+		maxConns := fs.Int("max-conns", 0, "max concurrent TCP connections (0 = default max(2*(jobs+max-queue), 32))")
+		maxCacheBytes := fs.Int64("max-cache-bytes", ccsvc.DefaultMaxCacheBytes, "max build cache size in bytes (-1 for unbounded)")
+		maxCacheEntries := fs.Int("max-cache-entries", ccsvc.DefaultMaxCacheEntries, "max build cache entries (-1 for unbounded)")
 		fs.Parse(os.Args[2:])
+		jobTmp := *tempDir
+		if jobTmp == "" {
+			jobTmp = filepath.Join(*cacheDir, ".jobs")
+		}
 
 		svc, err := ccsvc.New(ccsvc.Config{
-			Root: root, CacheDir: *cacheDir, SharedRoot: *sharedRoot,
-			Timeout: *timeout, MaxJobs: *jobs,
+			Root: root, CacheDir: *cacheDir, TempDir: jobTmp, SharedRoot: *sharedRoot,
+			MaxCacheBytes: *maxCacheBytes, MaxCacheEntries: *maxCacheEntries,
+			Timeout: *timeout, ReadTimeout: *readTimeout,
+			MaxJobs: *jobs, MaxQueue: *maxQueue, MaxConns: *maxConns,
 		})
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
+		defer svc.Close()
 		l, err := net.Listen("tcp4", *listen)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
-		fmt.Printf("a2cc listening on tcp://%s (sdk=%s cache=%s sandbox=bwrap+prlimit)\n", l.Addr().String(), svc.SDKHash(), *cacheDir)
+		fmt.Printf("a2cc listening on tcp://%s (sdk=%s cache=%s sandbox=bwrap+prlimit jobs=%d queue=%d conns=%d cache_max=%dB/%d)\n",
+			l.Addr().String(), svc.SDKHash(), *cacheDir, svc.MaxJobs(), svc.MaxQueue(), svc.MaxConns(), svc.MaxCacheBytes(), svc.MaxCacheEntries())
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer cancel()
 		if err := svc.Serve(ctx, l); err != nil {

@@ -273,32 +273,47 @@ func runSim(reportPath string) int {
 
 // ---------------------------------------------------------------- emu
 
+func caseWallBudget(c emuCase) time.Duration {
+	if c.WallSeconds > 0 {
+		return time.Duration(c.WallSeconds) * time.Second
+	}
+	return 5 * time.Minute
+}
+
+func applyCaseTimeBudget(c emuCase, o *emu.Options) {
+	if c.Seconds > 0 {
+		o.Seconds = c.Seconds
+	}
+}
+
 type emuCase struct {
-	Name       string
-	Frames     int
-	Tool       string
-	Payload    string          // expected mailbox payload (non-bench)
-	Screen     []string        // substrings expected on the 40-col text page
-	Switches   map[string]bool // expected display soft-switch state
-	Bench      bool
-	Profile    string
-	RomPath    string
-	Disk       string   // default build/disks/<Name>.po; else a repo-relative or absolute path
-	Env        []string // harness variables (A2_CAPS=off, A2_KEY_DELAY=...)
-	MemDump    string
-	Keys       string                       // typed after A2_KEY_DELAY frames
-	Post       func(r *emu.Result) []string // extra checks (replace the mailbox checks)
-	NMOS       bool                         // diskless A2MON on the stock apple2e driver
-	Monitor    bool                         // run `a2mon selftest` against the live serial socket
-	NetGW      bool                         // serve internal/netgw + a test HTTP server on the serial socket; @HTTP@ in Keys = its URL
-	TCPGW      string                       // native TCP fixture, with URLs substituted into Keys
-	MonArgs    []string                     // extra a2mon flags (e.g. -resident)
-	Uthernet   bool                         // emu-run -U: Uthernet + private TAP network
-	Speed      int                          // throttle (x real time); networked cases need real time
-	MonExpect  []string                     // substrings the selftest output must contain
-	MonReject  []string                     // ...and must not contain
-	MonTool    string                       // host tool for Monitor cases (default a2mon)
-	MonCommand string                       // monitor subcommand; default selftest
+	Name        string
+	Frames      int
+	Seconds     int // optional case-specific MAME ceiling, after fixture defaults
+	WallSeconds int // optional case-specific wall-clock deadline
+	Tool        string
+	Payload     string          // expected mailbox payload (non-bench)
+	Screen      []string        // substrings expected on the 40-col text page
+	Switches    map[string]bool // expected display soft-switch state
+	Bench       bool
+	Profile     string
+	RomPath     string
+	Disk        string   // default build/disks/<Name>.po; else a repo-relative or absolute path
+	Env         []string // harness variables (A2_CAPS=off, A2_KEY_DELAY=...)
+	MemDump     string
+	Keys        string                       // typed after A2_KEY_DELAY frames
+	Post        func(r *emu.Result) []string // extra checks (replace the mailbox checks)
+	NMOS        bool                         // diskless A2MON on the stock apple2e driver
+	Monitor     bool                         // run `a2mon selftest` against the live serial socket
+	NetGW       bool                         // serve internal/netgw + a test HTTP server on the serial socket; @HTTP@ in Keys = its URL
+	TCPGW       string                       // native TCP fixture, with URLs substituted into Keys
+	MonArgs     []string                     // extra a2mon flags (e.g. -resident)
+	Uthernet    bool                         // emu-run -U: Uthernet + private TAP network
+	Speed       int                          // throttle (x real time); networked cases need real time
+	MonExpect   []string                     // substrings the selftest output must contain
+	MonReject   []string                     // ...and must not contain
+	MonTool     string                       // host tool for Monitor cases (default a2mon)
+	MonCommand  string                       // monitor subcommand; default selftest
 }
 
 var emuCases = []emuCase{
@@ -888,7 +903,7 @@ func runCase(c emuCase, want map[string]uint16) emuCaseResult {
 
 func runCaseAt(c emuCase, want map[string]uint16, outDir string) emuCaseResult {
 	res := emuCaseResult{check: check{Name: c.Name}}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), caseWallBudget(c))
 	defer cancel()
 	img := p("build", "disks", c.Name+".po")
 	if c.Disk != "" {
@@ -967,6 +982,7 @@ func runCaseAt(c emuCase, want map[string]uint16, outDir string) emuCaseResult {
 		}
 		defer tcp.stop()
 	}
+	applyCaseTimeBudget(c, &opts)
 	r, err := emu.Run(ctx, opts)
 	if tcp != nil && tcp.scale != nil {
 		evidence := tcp.scale.snapshot()

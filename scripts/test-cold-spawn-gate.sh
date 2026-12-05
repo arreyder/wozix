@@ -25,4 +25,4 @@ export PATH="$ROOT/toolchains/.install/maux-tools/bin:$PATH"
 make -C "$WORK" vendor-prodos vendor-merlin >/dev/null
 rm -rf "$OUT"
 echo "cold-spawn: maux $head (patches: $(git -C "$WORK" log --oneline 599db109a251b7e774198aaeadbb632b77592975..HEAD | wc -l))"
-python3 -I "$ROOT/scripts/test-cold-spawn.py" --maux "$WORK" --roms "$ROOT/roms/mame" --out "$OUT"
+python3 -I -B "$ROOT/scripts/test-cold-spawn.py" --maux "$WORK" --roms "$ROOT/roms/mame" --out "$OUT"
