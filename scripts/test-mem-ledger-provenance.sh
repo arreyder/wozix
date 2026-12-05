@@ -11,15 +11,18 @@
 #      LLVM-MOS cpoll fixture.
 #   3. A missing-input run (--record-inputs without --json) still writes a
 #      sidecar whose ledger entry records the gap explicitly.
+#   4. Output-path collisions are rejected before any write and leave
+#      already-existing files intact: same file for --json/--record-inputs,
+#      a `./` alias pair, and the explicit --check-budget baseline input.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 
-FIX=/tmp/mem-ledger-prov-test
-rm -rf "$FIX"
+FIX=$(mktemp -d "${TMPDIR:-/tmp}/mem-ledger-prov-test.XXXXXX")
+trap 'rm -rf "$FIX"' EXIT
 mkdir -p "$FIX/toolchains/.install/llvm-mos-repaired/bin"
-mkdir -p "$FIX/build/bin/maux" "$FIX/build/bin/maux-llvm"
 # Existence-only stub: never executed (fixture has no .elf files).
 : > "$FIX/toolchains/.install/llvm-mos-repaired/bin/llvm-objdump"
+mkdir -p "$FIX/build/bin/maux" "$FIX/build/bin/maux-llvm"
 head -c 64 /dev/zero > "$FIX/build/bin/maux/cpoll.bin"
 head -c 128 /dev/zero > "$FIX/build/bin/maux/chello.bin"
 # NOTE: no build/bin/maux-llvm/cpoll.bin (missing-input case),
@@ -29,10 +32,9 @@ LEDGER_A="$FIX/ledger-a.json"
 LEDGER_B="$FIX/ledger-b.json"
 PROV="$FIX/prov.json"
 PROV_NOJSON="$FIX/prov-nojson.json"
-
-python3 "$ROOT/scripts/mem-ledger.py" --root "$FIX" --json "$LEDGER_A"
-python3 "$ROOT/scripts/mem-ledger.py" --root "$FIX" --json "$LEDGER_B" --record-inputs "$PROV"
-python3 "$ROOT/scripts/mem-ledger.py" --root "$FIX" --record-inputs "$PROV_NOJSON"
+python3 "$ROOT/scripts/mem-ledger.py" --root "$FIX" --json "$LEDGER_A" >/dev/null
+python3 "$ROOT/scripts/mem-ledger.py" --root "$FIX" --json "$LEDGER_B" --record-inputs "$PROV" >/dev/null
+python3 "$ROOT/scripts/mem-ledger.py" --root "$FIX" --record-inputs "$PROV_NOJSON" >/dev/null
 
 cmp -s "$LEDGER_A" "$LEDGER_B" || {
     echo "test-mem-ledger-provenance: FAIL default ledger changed by --record-inputs" >&2
@@ -67,5 +69,31 @@ assert bare["ledger"]["sha256"] is None, bare["ledger"]
 assert "reason" in bare["ledger"], "ledger reason"
 EOF
 
-rm -rf "$FIX"
-echo "test-mem-ledger-provenance: PASS (default unchanged, nulls carry reasons, missing-input sidecar)"
+# Collision checks: pre-existing outputs must survive, exit must be non-zero.
+printf '{"sentinel":"ledger"}' > "$FIX/keep-ledger.json"
+printf '{"apps":{}}' > "$FIX/keep-budget.json"
+if python3 "$ROOT/scripts/mem-ledger.py" --root "$FIX" \
+    --json "$FIX/keep-ledger.json" --record-inputs "$FIX/keep-ledger.json" >/dev/null 2>&1; then
+    echo "test-mem-ledger-provenance: FAIL same-file collision accepted" >&2
+    exit 1
+fi
+if python3 "$ROOT/scripts/mem-ledger.py" --root "$FIX" \
+    --json "$FIX/keep-ledger.json" --record-inputs "$FIX/./keep-ledger.json" >/dev/null 2>&1; then
+    echo "test-mem-ledger-provenance: FAIL alias collision accepted" >&2
+    exit 1
+fi
+if python3 "$ROOT/scripts/mem-ledger.py" --root "$FIX" \
+    --json "$FIX/keep-budget.json" --check-budget "$FIX/keep-budget.json" >/dev/null 2>&1; then
+    echo "test-mem-ledger-provenance: FAIL budget-input collision accepted" >&2
+    exit 1
+fi
+[ "$(cat "$FIX/keep-ledger.json")" = '{"sentinel":"ledger"}' ] || {
+    echo "test-mem-ledger-provenance: FAIL pre-existing ledger output modified" >&2
+    exit 1
+}
+[ "$(cat "$FIX/keep-budget.json")" = '{"apps":{}}' ] || {
+    echo "test-mem-ledger-provenance: FAIL pre-existing budget input modified" >&2
+    exit 1
+}
+
+echo "test-mem-ledger-provenance: PASS (default unchanged, nulls carry reasons, missing-input sidecar, collisions rejected with outputs intact)"

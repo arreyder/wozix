@@ -414,6 +414,41 @@ def collect_inputs(
     }
 
 
+def reject_colliding_outputs(
+    parser: argparse.ArgumentParser, labeled: list[tuple[str, pathlib.Path | None]]
+) -> None:
+    """Refuse overlapping measurement outputs before anything is written.
+
+    Compares resolved absolute paths (catches `./` and symlinked aliases) and,
+    where both files already exist, device+inode identity (catches hardlinks).
+    The explicit `--check-budget` input is included so a measurement can never
+    overwrite its own budget baseline.
+    """
+    given = [(label, path) for label, path in labeled if path is not None]
+    resolved = [(label, os.path.realpath(os.path.abspath(path))) for label, path in given]
+    seen: dict[str, str] = {}
+    for label, real in resolved:
+        if real in seen:
+            parser.error(
+                f"{label} and {seen[real]} resolve to the same file: {real} "
+                "(refusing to overwrite a measurement output)"
+            )
+        seen[real] = label
+    for i in range(len(given)):
+        for j in range(i + 1, len(given)):
+            if resolved[i][1] == resolved[j][1]:
+                continue  # already reported above
+            try:
+                same = os.path.samefile(given[i][1], given[j][1])
+            except OSError:
+                continue  # at least one side does not exist yet
+            if same:
+                parser.error(
+                    f"{given[i][0]} and {given[j][0]} are the same existing file "
+                    "(refusing to overwrite a measurement output)"
+                )
+
+
 def format_markdown(kernel: dict[str, Any] | None, records: list[dict[str, Any]]) -> str:
     lines: list[str] = []
     if kernel:
@@ -547,6 +582,16 @@ def main() -> int:
         "tool and toolchain versions, cpoll hashes). Default reports are unchanged.",
     )
     args = ap.parse_args()
+
+    reject_colliding_outputs(
+        ap,
+        [
+            ("--json", args.json),
+            ("--markdown", args.markdown),
+            ("--record-inputs", args.record_inputs),
+            ("--check-budget", args.check_budget),
+        ],
+    )
 
     root = args.root.resolve()
     llvm_bin = find_llvm_bin(root)
