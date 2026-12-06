@@ -22,24 +22,41 @@ mkdir -p "$OUT"
 MEASURE_STACK=0
 MEMPROF_SRC=""
 TAR_BIN=""
+EXPECT_SHA=""
 CHECK_ONLY=0
-# Known-good prebuilt candidate guest tar (A2-183 / A2-179). --tar-bin=PATH
-# binds the suite to this exact binary instead of the default -Os rebuild.
-CANDIDATE_TAR_SHA256="9e31ba00174d790f871a66e76a1d99663bb3fe33acde9892fb6ef20d86aa4db1"
+# --tar-bin=PATH binds the suite to an exact prebuilt guest tar. The caller
+# must also supply the expected SHA-256 (--expect-sha256=HASH), e.g. copied
+# from the durable candidate record; the script hardcodes no candidate.
 for arg in "$@"; do
     case "$arg" in
         --measure-stack=*) MEASURE_STACK=1; MEMPROF_SRC="${arg#--measure-stack=}" ;;
         --measure-stack)   MEASURE_STACK=1; MEMPROF_SRC="$ROOT/sdk/maux/llvm-mos/memprof.c" ;;
         --tar-bin=*)       TAR_BIN="${arg#--tar-bin=}" ;;
         --tar-bin)         echo "ERROR: --tar-bin requires --tar-bin=PATH" >&2; exit 2 ;;
+        --expect-sha256=*) EXPECT_SHA="${arg#--expect-sha256=}" ;;
+        --expect-sha256)   echo "ERROR: --expect-sha256 requires --expect-sha256=HASH" >&2; exit 2 ;;
         --check-only)      CHECK_ONLY=1 ;;
     esac
 done
 
+# Fail early on the caller-supplied hash contract.
+if [[ -n "$EXPECT_SHA" && -z "$TAR_BIN" ]]; then
+    echo "ERROR: --expect-sha256 requires --tar-bin=PATH (there is no prebuilt input to bind)" >&2
+    exit 2
+fi
+if [[ -n "$TAR_BIN" && -z "$EXPECT_SHA" ]]; then
+    echo "ERROR: --tar-bin requires --expect-sha256=HASH from the durable candidate record" >&2
+    exit 2
+fi
+if [[ -n "$EXPECT_SHA" && ! "$EXPECT_SHA" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "ERROR: --expect-sha256 must be 64 lowercase hex characters, got: $EXPECT_SHA" >&2
+    exit 2
+fi
+
 # Optional prebuilt candidate: validate before anything is built or invoked.
 if [[ -n "$TAR_BIN" ]]; then
     if ((MEASURE_STACK)); then
-        echo "ERROR: --tar-bin is incompatible with --measure-stack (a diagnostic build cannot match the candidate hash)" >&2
+        echo "ERROR: --tar-bin is incompatible with --measure-stack (a diagnostic build cannot match the expected hash)" >&2
         exit 2
     fi
     if [[ ! -f "$TAR_BIN" ]]; then
@@ -47,8 +64,8 @@ if [[ -n "$TAR_BIN" ]]; then
         exit 2
     fi
     tar_sha=$(sha256sum "$TAR_BIN" | awk '{print $1}')
-    if [[ "$tar_sha" != "$CANDIDATE_TAR_SHA256" ]]; then
-        echo "ERROR: --tar-bin SHA-256 $tar_sha != expected candidate $CANDIDATE_TAR_SHA256" >&2
+    if [[ "$tar_sha" != "$EXPECT_SHA" ]]; then
+        echo "ERROR: --tar-bin SHA-256 $tar_sha != expected $EXPECT_SHA" >&2
         exit 2
     fi
     cp "$TAR_BIN" "$OUT/tar.bin"
@@ -285,8 +302,8 @@ cp "$ROOT/build/disks/maux-patched.po" "$OUT/tar-safety.po"
 if [[ -n "$TAR_BIN" ]]; then
     "$ACX" export -d "$OUT/tar-safety.po" --raw -o "$OUT/guest-tar.bin" "BIN/TAR" >/dev/null
     guest_sha=$(sha256sum "$OUT/guest-tar.bin" | awk '{print $1}')
-    if [[ "$guest_sha" != "$CANDIDATE_TAR_SHA256" ]]; then
-        echo "ERROR: guest BIN/TAR bytes $guest_sha != expected candidate $CANDIDATE_TAR_SHA256" >&2
+    if [[ "$guest_sha" != "$EXPECT_SHA" ]]; then
+        echo "ERROR: guest BIN/TAR bytes $guest_sha != expected $EXPECT_SHA" >&2
         exit 2
     fi
     echo "tar-safety: guest BIN/TAR = $guest_sha (candidate)"
