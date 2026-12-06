@@ -555,3 +555,158 @@ func TestQueuedLeaderTimesOutWaitingForWorker(t *testing.T) {
 	}
 	assertNoJobDirs(t, tempDir)
 }
+
+// TestQueueAllowanceExpired is the deterministic boundary check: a worker slot
+// that becomes available at or after the queue deadline must not be used.
+func TestQueueAllowanceExpired(t *testing.T) {
+	t0 := time.Now()
+	if queueAllowanceExpired(t0.Add(-time.Second), t0) {
+		t.Fatalf("did not expire before the deadline")
+	}
+	if !queueAllowanceExpired(t0.Add(time.Second), t0) {
+		t.Fatalf("not expired at the deadline")
+	}
+	if !queueAllowanceExpired(t0.Add(2*time.Second), t0) {
+		t.Fatalf("not expired past the deadline")
+	}
+}
+
+// TestQueueDeadlineWorkerHandoff releases the only worker slot after the queue
+// allowance has expired, so the slot and the deadline are both ready. The
+// queued build must return the timeout response, must not launch a compile, and
+// must not leak the slot it may momentarily take.
+func TestQueueDeadlineWorkerHandoff(t *testing.T) {
+	root := testRoot(t)
+	tempDir := t.TempDir()
+	svc, err := New(Config{
+		Root:         root,
+		CacheDir:     t.TempDir(),
+		TempDir:      tempDir,
+		MaxJobs:      1,
+		MaxQueue:     1,
+		Timeout:      30 * time.Second,
+		QueueTimeout: 120 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+
+	if _, failResp := svc.compilerVersion(context.Background(), "cc65"); failResp != nil {
+		t.Fatalf("version probe: %+v", failResp)
+	}
+
+	// Hold the only worker slot directly, then queue a build whose allowance
+	// expires while the slot stays busy.
+	svc.sem <- struct{}{}
+	done := make(chan *Response, 1)
+	go func() { done <- svc.Build(context.Background(), uniqueHello(31)) }()
+	waitForCondition(t, 5*time.Second, "queued behind held worker", func() bool {
+		return svc.Stats().QueuedJobs == 1
+	})
+	time.Sleep(3 * 120 * time.Millisecond) // allowance long expired
+
+	// Release the slot at/after the deadline: both the slot and the timeout are
+	// ready in the select. No compile may start and no slot may leak.
+	<-svc.sem
+	r := <-done
+	if r.ExitCode != 124 || r.Meta["error"] != "timeout" {
+		t.Fatalf("boundary handoff: exit=%d meta=%v diag=%s", r.ExitCode, r.Meta, r.Diagnostics)
+	}
+	if got := svc.Stats().Compiles; got != 0 {
+		t.Fatalf("compile launched after the queue allowance expired: compiles=%d", got)
+	}
+	if n := len(svc.sem); n != 0 {
+		t.Fatalf("worker slot leaked after boundary handoff: len(sem)=%d", n)
+	}
+	waitForCondition(t, 5*time.Second, "queue drained", func() bool {
+		return svc.Stats().QueuedJobs == 0
+	})
+	assertNoJobDirs(t, tempDir)
+}
+
+// TestQueueTimeoutResponseWrittenOnStream verifies over a real TCP stream that
+// a queued request which exceeds QueueTimeout receives the timeout response
+// (ExitCode 124, error "timeout") within a bounded interval, and that no
+// compile is launched for it. It exercises the stream write re-arm rather than
+// only the direct Service.Build path.
+func TestQueueTimeoutResponseWrittenOnStream(t *testing.T) {
+	root := testRoot(t)
+	tempDir := t.TempDir()
+	svc, err := New(Config{
+		Root:         root,
+		CacheDir:     t.TempDir(),
+		TempDir:      tempDir,
+		MaxJobs:      1,
+		MaxQueue:     1,
+		Timeout:      1500 * time.Millisecond, // short configured compile allowance
+		QueueTimeout: 250 * time.Millisecond,  // short configured queue allowance
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+
+	if _, failResp := svc.compilerVersion(context.Background(), "cc65"); failResp != nil {
+		t.Fatalf("version probe: %+v", failResp)
+	}
+
+	// Occupy the single worker with a cancellable slow build.
+	activeCtx, cancelActive := context.WithCancel(context.Background())
+	defer cancelActive()
+	activeDone := make(chan *Response, 1)
+	go func() {
+		activeDone <- svc.Build(activeCtx, &Request{
+			Compiler: "llvm-mos",
+			Opt:      "-O2",
+			Out:      "slowstream",
+			Files:    []SourceFile{{Name: "slow.c", Content: []byte(slowMacroSrc)}},
+		})
+	}()
+	waitForCondition(t, 5*time.Second, "worker occupied", func() bool {
+		st := svc.Stats()
+		return st.ActiveJobs == 1 && st.Compiles >= 1
+	})
+
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvCtx, srvCancel := context.WithCancel(context.Background())
+	srvDone := make(chan error, 1)
+	go func() { srvDone <- svc.Serve(srvCtx, l) }()
+
+	c, err := net.Dial("tcp4", l.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	compilesBefore := svc.Stats().Compiles
+	if err := WriteRequest(c, uniqueHello(41)); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.(*net.TCPConn).CloseWrite()
+	t0 := time.Now()
+	resp, err := ReadResponse(c)
+	elapsed := time.Since(t0)
+	c.Close()
+	if err != nil {
+		t.Fatalf("stream timeout response not written: %v", err)
+	}
+	if resp.ExitCode != 124 || resp.Meta["error"] != "timeout" {
+		t.Fatalf("stream response: exit=%d meta=%v diag=%s", resp.ExitCode, resp.Meta, resp.Diagnostics)
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("stream timeout response was not bounded: %v", elapsed)
+	}
+	if got := svc.Stats().Compiles; got != compilesBefore {
+		t.Fatalf("queued stream request launched a compile: %d -> %d", compilesBefore, got)
+	}
+
+	srvCancel()
+	if err := <-srvDone; err != nil {
+		t.Fatalf("Serve returned error: %v", err)
+	}
+	cancelActive()
+	<-activeDone
+	assertNoJobDirs(t, tempDir)
+}

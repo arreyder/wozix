@@ -33,7 +33,7 @@ type Config struct {
 	SharedRoot      string        // optional root directory for shared-filesystem direct publish
 	TempDir         string        // optional parent dir for ephemeral per-job workspaces (default os.TempDir)
 	Timeout         time.Duration // per-job compile timeout (default 30s)
-	QueueTimeout    time.Duration // max worker-queue wait before a queued build returns a timeout (default: writeDeadlineSlack)
+	QueueTimeout    time.Duration // max worker-queue wait before a queued build returns a timeout (default: defaultQueueTimeout)
 	ReadTimeout     time.Duration // max time to read a request stream on TCP (default 15s)
 	MaxJobs         int           // max concurrent compilations (default 4)
 	MaxQueue        int           // max queued unique compile requests waiting behind MaxJobs (0 = default 4*MaxJobs; <0 = 0 queue slots)
@@ -147,11 +147,16 @@ var (
 	allowedWarns = map[string]bool{"Wall": true, "Wextra": true, "Wno-unused-parameter": true}
 )
 
-// writeDeadlineSlack is the wall-clock time a response allows beyond the
-// per-job compile Timeout for worker-queue wait and slow transfer. The TCP
-// write deadline is Timeout + writeDeadlineSlack (handleStreamConn); the queue
-// wait is bounded by the same slack so queue wait + compile fits inside it.
-const writeDeadlineSlack = 90 * time.Second
+// defaultQueueTimeout bounds the worker-queue wait when Config.QueueTimeout is
+// unset. While a build runs the stream write window is QueueTimeout + Timeout
+// (handleStreamConn), so a queued leader either starts compiling within its
+// allowance or returns a timeout before that window ends.
+const defaultQueueTimeout = 90 * time.Second
+
+// responseWriteTimeout is re-armed after Build completes, so serializing the
+// response always has its own bounded window even when the queue wait and the
+// compile consumed the entire initial write deadline.
+const responseWriteTimeout = 15 * time.Second
 
 // New creates a new compilation Service anchored at cfg.Root.
 func New(cfg Config) (*Service, error) {
@@ -193,7 +198,7 @@ func New(cfg Config) (*Service, error) {
 		cfg.Timeout = 30 * time.Second
 	}
 	if cfg.QueueTimeout <= 0 {
-		cfg.QueueTimeout = writeDeadlineSlack
+		cfg.QueueTimeout = defaultQueueTimeout
 	}
 	if cfg.ReadTimeout <= 0 {
 		cfg.ReadTimeout = 15 * time.Second
@@ -723,22 +728,25 @@ func (s *Service) runInflight(buildCtx context.Context, fb *inflightBuild, req *
 	// Wait for an active compile worker slot. Bound the wait by QueueTimeout so
 	// an admitted leader that cannot reach a worker returns through the timeout
 	// response path instead of blocking until every waiter cancels. The compile
-	// Timeout stays separate: the timer is stopped once a slot is acquired, so
-	// compile always receives the full per-job Timeout.
-	queueTimer := time.NewTimer(s.cfg.QueueTimeout)
+	// Timeout stays separate: the allowance is checked and the timer stopped the
+	// instant a slot is acquired, so compile always receives the full per-job
+	// Timeout. A slot that becomes ready at or after the allowance is released
+	// rather than used, so no compile starts past its queue deadline.
+	queueUntil := time.Now().Add(s.cfg.QueueTimeout)
+	queueTimer := time.NewTimer(time.Until(queueUntil))
 	defer queueTimer.Stop()
 	s.queuedJobs.Add(1)
 	select {
 	case s.sem <- struct{}{}:
 		s.queuedJobs.Add(-1)
+		if queueAllowanceExpired(time.Now(), queueUntil) {
+			<-s.sem
+			resp = queueTimeoutResponse(buildID)
+			return
+		}
 	case <-queueTimer.C:
 		s.queuedJobs.Add(-1)
-		resp = &Response{
-			ExitCode:    124,
-			BuildID:     buildID,
-			Diagnostics: "a2cc: request timed out waiting for worker\n",
-			Meta:        map[string]string{"error": processFailureKind(context.DeadlineExceeded, "", 124)},
-		}
+		resp = queueTimeoutResponse(buildID)
 		return
 	case <-buildCtx.Done():
 		s.queuedJobs.Add(-1)
@@ -766,6 +774,24 @@ func (s *Service) runInflight(buildCtx context.Context, fb *inflightBuild, req *
 
 	s.compiles.Add(1)
 	resp, metaBytes = s.compile(buildCtx, req, buildID, version, srcSummary)
+}
+
+// queueAllowanceExpired reports whether a worker slot acquired at instant now
+// is at or past its queue deadline. When true the caller must release the slot
+// and return the timeout response rather than start a compile, so a slot that
+// becomes ready in the same instant the allowance expires never launches work.
+func queueAllowanceExpired(now, deadline time.Time) bool { return !now.Before(deadline) }
+
+// queueTimeoutResponse is returned when a build cannot obtain a worker within
+// Config.QueueTimeout. It reuses the compile-timeout policy (ExitCode 124,
+// error "timeout") and is never cached because ExitCode != 0.
+func queueTimeoutResponse(buildID string) *Response {
+	return &Response{
+		ExitCode:    124,
+		BuildID:     buildID,
+		Diagnostics: "a2cc: request timed out waiting for worker\n",
+		Meta:        map[string]string{"error": processFailureKind(context.DeadlineExceeded, "", 124)},
+	}
 }
 
 func readOptionalText(dir, name string) string {
@@ -1095,9 +1121,10 @@ func (s *Service) handleStreamConn(ctx context.Context, r io.Reader, w io.Writer
 	}
 	if conn != nil {
 		// Clear read deadline now that the request has been completely received;
-		// set an overall write deadline covering queue wait + compile + slow transfer.
+		// set a write deadline covering the bounded queue wait plus the compile
+		// Timeout. The response is re-armed with its own interval after Build.
 		_ = conn.SetReadDeadline(time.Time{})
-		_ = conn.SetWriteDeadline(time.Now().Add(s.cfg.Timeout + writeDeadlineSlack))
+		_ = conn.SetWriteDeadline(time.Now().Add(s.cfg.QueueTimeout + s.cfg.Timeout))
 	}
 
 	reqCtx, cancel := context.WithCancel(ctx)
@@ -1108,6 +1135,12 @@ func (s *Service) handleStreamConn(ctx context.Context, r io.Reader, w io.Writer
 	}
 	resp := s.Build(reqCtx, req)
 	stopWatch()
+	if conn != nil {
+		// Build may have consumed the whole initial window (bounded queue wait +
+		// full compile). Re-arm a fresh bounded interval so a result that lands
+		// near the boundary still has time to be written.
+		_ = conn.SetWriteDeadline(time.Now().Add(responseWriteTimeout))
+	}
 	if reqCtx.Err() != nil && resp.ExitCode == 124 {
 		// Peer already aborted or server shutting down; best-effort write if still open.
 		_ = WriteResponse(w, resp, false)
