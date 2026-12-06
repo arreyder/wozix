@@ -88,7 +88,7 @@ int main(int argc, char *argv[])
             ++i;
         } else if (strcmp(argv[i], "-s") == 0) {
             if (i + 1 >= argc) {
-                fprintf(stderr, "seq: option requires an argument -- s\n");
+                fputs("seq: option requires an argument -- s\n", stderr);
                 return 1;
             }
             sep = argv[i + 1];
@@ -97,14 +97,14 @@ int main(int argc, char *argv[])
             sep = argv[i] + 2;
             ++i;
         } else {
-            fprintf(stderr, "usage: seq [-w] [-s sep] [first [incr]] last\n");
+            fputs("usage: seq [-w] [-s sep] [first [incr]] last\n", stderr);
             return 1;
         }
     }
 
     npos = argc - i;
     if (npos < 1 || npos > 3) {
-        fprintf(stderr, "usage: seq [-w] [-s sep] [first [incr]] last\n");
+        fputs("usage: seq [-w] [-s sep] [first [incr]] last\n", stderr);
         return 1;
     }
     if (npos == 1) {
@@ -120,7 +120,7 @@ int main(int argc, char *argv[])
             goto badnum;
     }
     if (incr == 0) {
-        fprintf(stderr, "seq: zero increment\n");
+        fputs("seq: zero increment\n", stderr);
         return 1;
     }
 
@@ -144,7 +144,7 @@ int main(int argc, char *argv[])
         if (equal_width)
             print_padded(cur, w);
         else
-            printf("%ld", cur);
+            print_padded(cur, 0);
 
         if ((incr > 0 && cur > last - incr) ||
             (incr < 0 && cur < last - incr))
@@ -156,6 +156,6 @@ int main(int argc, char *argv[])
     return ferror(stdout) ? 1 : 0;
 
 badnum:
-    fprintf(stderr, "seq: invalid integer argument\n");
+    fputs("seq: invalid integer argument\n", stderr);
     return 1;
 }
