@@ -256,6 +256,11 @@ $(BIN)/maux-llvm/cc.bin: apps/maux/cc.c $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o
 $(BIN)/maux-llvm/evi.bin: apps/maux/evi.c $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
+# A2-173 app-local -Oz candidates (per-app, no global option change)
+$(BIN)/maux-llvm/tar.bin: apps/maux/tar.c $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
+
 $(BIN)/maux-llvm/%.bin: apps/maux/%.c $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Os -Wl,-Map=$(@:.bin=.map) -o $@ $<
@@ -334,6 +339,13 @@ $(PORTS)/sbase/libutil.a: $(SBASE_SRC)/.patched $(MAUX_SDK)/libmaux.a
 	for f in $(SBASE_LIBUTF); do \
 	  $(MAUX_LLVM) -Os -ffunction-sections -fdata-sections -c -o $(@D)/obj/utf_$$f.o $(SBASE_SRC)/libutf/$$f.c || exit 1; done
 	rm -f $@ && $(LLVM)/llvm-ar rcs $@ $(addprefix $(@D)/obj/,$(addsuffix .o,$(SBASE_LIBUTIL))) $(addprefix $(@D)/obj/utf_,$(addsuffix .o,$(SBASE_LIBUTF)))
+$(BIN)/ports/sha1sum.bin: $(SBASE_SRC)/.patched $(PORTS)/sbase/libutil.a $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o
+	@mkdir -p $(@D)
+	$(MAUX_LLVM) -Oz -ffunction-sections -fdata-sections -Wl,-Map=$(@:.bin=.map) -o $@ $(SBASE_SRC)/sha1sum.c $(PORTS)/sbase/libutil.a
+$(BIN)/ports/md5sum.bin: $(SBASE_SRC)/.patched $(PORTS)/sbase/libutil.a $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o
+	@mkdir -p $(@D)
+	$(MAUX_LLVM) -Oz -ffunction-sections -fdata-sections -Wl,-Map=$(@:.bin=.map) -o $@ $(SBASE_SRC)/md5sum.c $(PORTS)/sbase/libutil.a
+
 $(BIN)/ports/%.bin: $(SBASE_SRC)/.patched $(PORTS)/sbase/libutil.a $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Os -ffunction-sections -fdata-sections -Wl,-Map=$(@:.bin=.map) -o $@ $(SBASE_SRC)/$*.c $(PORTS)/sbase/libutil.a
