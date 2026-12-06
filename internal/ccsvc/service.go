@@ -148,10 +148,13 @@ var (
 )
 
 // defaultQueueTimeout bounds the worker-queue wait when Config.QueueTimeout is
-// unset. While a build runs the stream write window is QueueTimeout + Timeout
-// (handleStreamConn), so a queued leader either starts compiling within its
-// allowance or returns a timeout before that window ends.
-const defaultQueueTimeout = 90 * time.Second
+// unset. 15 s keeps queue admission plus the 30 s compile default (45 s) inside
+// the stock guest client's 60-second receive-idle budget: apps/maux/cc.c sets
+// tr.timeout_ticks=3600 and maux clock() runs at 60 guest ticks/s, so a client
+// that receives no response byte for 60 guest seconds returns
+// "cc: transport error" before consuming a late 124. This is a server-side
+// queue policy, not a whole-request or guest-delivery guarantee.
+const defaultQueueTimeout = 15 * time.Second
 
 // responseWriteTimeout is re-armed after Build completes, so serializing the
 // response always has its own bounded window even when the queue wait and the

@@ -563,6 +563,9 @@ func TestQueueAllowanceExpired(t *testing.T) {
 	if queueAllowanceExpired(t0.Add(-time.Second), t0) {
 		t.Fatalf("did not expire before the deadline")
 	}
+	if !queueAllowanceExpired(t0, t0) {
+		t.Fatalf("exact deadline equality must be expired (no compile at the allowance)")
+	}
 	if !queueAllowanceExpired(t0.Add(time.Second), t0) {
 		t.Fatalf("not expired at the deadline")
 	}
@@ -709,4 +712,38 @@ func TestQueueTimeoutResponseWrittenOnStream(t *testing.T) {
 	cancelActive()
 	<-activeDone
 	assertNoJobDirs(t, tempDir)
+}
+
+// TestDefaultQueueTimeoutPolicy pins the trusted-local default: a 15-second
+// queue allowance so queue admission + the 30 s compile default (45 s) stays
+// inside the stock guest client's 60-second receive-idle budget, with the
+// explicit Config override and the fixed 15 s response write window preserved.
+func TestDefaultQueueTimeoutPolicy(t *testing.T) {
+	root := testRoot(t)
+	svc, err := New(Config{Root: root, CacheDir: t.TempDir(), TempDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+	if got := svc.cfg.QueueTimeout; got != 15*time.Second {
+		t.Fatalf("default QueueTimeout = %v, want 15s", got)
+	}
+	if got := svc.cfg.Timeout; got != 30*time.Second {
+		t.Fatalf("default Timeout = %v, want 30s", got)
+	}
+	if responseWriteTimeout != 15*time.Second {
+		t.Fatalf("responseWriteTimeout = %v, want 15s", responseWriteTimeout)
+	}
+	if defaultQueueTimeout+30*time.Second >= 60*time.Second {
+		t.Fatalf("default queue+compile %v is not inside the guest 60s idle budget", defaultQueueTimeout+30*time.Second)
+	}
+
+	svc2, err := New(Config{Root: root, CacheDir: t.TempDir(), TempDir: t.TempDir(), QueueTimeout: 7 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc2.Close()
+	if got := svc2.cfg.QueueTimeout; got != 7*time.Second {
+		t.Fatalf("explicit QueueTimeout override = %v, want 7s", got)
+	}
 }
