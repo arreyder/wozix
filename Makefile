@@ -266,6 +266,13 @@ $(BIN)/maux-llvm/tar.bin: apps/maux/tar.c $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0
 	@mkdir -p $(@D)
 	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
 
+# A2-310 app-local -Oz candidates (A2-309 advisory; no MAUX_NOSTDIO for byte-exactness)
+$(BIN)/maux-llvm/hexdump.bin: apps/maux/hexdump.c $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	$(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
+$(BIN)/maux-llvm/bsort.bin: apps/maux/bsort.c $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	$(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
 $(BIN)/maux-llvm/%.bin: apps/maux/%.c $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Os -Wl,-Map=$(@:.bin=.map) -o $@ $<
