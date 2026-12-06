@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -47,6 +48,50 @@ func entryStart(t profTarget, im *prof.Image) string {
 		n = lcEntrySigLen
 	}
 	return fmt.Sprintf("entry:%04X:%X", im.Base, im.Data[:min(n, len(im.Data))])
+}
+
+// entryBankWildcard is the only SymCtx rewritten to an observed bank.
+const entryBankWildcard = "aux.b*"
+
+// idleBank is the RAMWorks bank the harness leaves selected while idle; an
+// entry snapshot showing it means the start trigger missed the app.
+const idleBank = 0x02
+
+// entryBankCtx scopes a wildcarded aux-bank symbol context to the bank in
+// the trace's initial entry snapshot. Only the first snapshot counts; later
+// bank switches are lifecycle, not entry. A missing, unparseable, or idle
+// bank value is an error so output never silently claims a scoped bank.
+func entryBankCtx(tracePath string) (string, error) {
+	f, err := os.Open(tracePath)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	rd := prof.NewReader(f)
+	for {
+		rec, err := rd.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return "", err
+		}
+		if rec.Snapshot == "" {
+			continue
+		}
+		if !strings.Contains(rec.Snapshot, "rwbank=") {
+			return "", fmt.Errorf("entry snapshot has no rwbank field")
+		}
+		var ms prof.MemState
+		if err := ms.ApplySnapshot(rec.Snapshot); err != nil {
+			return "", fmt.Errorf("bad entry snapshot: %w", err)
+		}
+		if ms.RWBank == idleBank {
+			return "", fmt.Errorf("entry snapshot shows idle bank %02X: start trigger may have missed the app", ms.RWBank)
+		}
+		return fmt.Sprintf("aux.b%02X", ms.RWBank), nil
+	}
+	return "", fmt.Errorf("no entry snapshot in trace (need snapshot events for bank-scoped symbols)")
 }
 
 var profTargets = map[string]profTarget{
@@ -138,6 +183,7 @@ func runProfile(name, start, stop, mem string, coverage bool) int {
 	if start == "" {
 		start = t.Start
 	}
+	autoEntry := false
 	if (start == "" || start == "entry") && t.Image != "" {
 		im, err := loadProfImage(t.Image)
 		if err != nil {
@@ -145,6 +191,7 @@ func runProfile(name, start, stop, mem string, coverage bool) int {
 			return 1
 		}
 		start = entryStart(t, im)
+		autoEntry = true
 	}
 	if start == "" || start == "entry" {
 		start = "boot"
@@ -182,6 +229,13 @@ func runProfile(name, start, stop, mem string, coverage bool) int {
 		ctx := t.SymCtx
 		if ctx == "" {
 			ctx = "main"
+		}
+		if autoEntry && ctx == entryBankWildcard {
+			var err error
+			if ctx, err = entryBankCtx(p(traceRel)); err != nil {
+				fmt.Fprintln(os.Stderr, "profile:", err)
+				return 1
+			}
 		}
 		if _, err := st.Load(ctx, p(t.Syms)); err != nil {
 			fmt.Fprintln(os.Stderr, "profile: symbols:", err)
