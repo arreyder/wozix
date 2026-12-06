@@ -185,7 +185,7 @@ $(BIN)/maux-llvm/awk.bin: apps/maux/awk.c $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0
 	MAUX_NOSTDIO=1 MAUX_LC=1 $(MAUX_LLVM) -Oz -DAWK_USE_LC -Wl,--defsym=__maux_lc_build_id=0x$$bid -Wl,-Map=$(@:.bin=.map) -o $@ $<
 $(BIN)/maux-llvm/rgrep.bin: apps/maux/rgrep.c $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
-	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Os -Wl,-Map=$(@:.bin=.map) -o $@ $<
+	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
 NETD_SRC := apps/maux/netd
 NETD_BUILD := $(BUILD)/netd
 NETD_CORE := firmware/net/packet-adapter.s firmware/net/ipv4.inc firmware/net/tcp.inc firmware/net/tcp-replay.inc
