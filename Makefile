@@ -357,6 +357,9 @@ $(BIN)/ports/sha1sum.bin: $(SBASE_SRC)/.patched $(PORTS)/sbase/libutil.a $(MAUX_
 $(BIN)/ports/md5sum.bin: $(SBASE_SRC)/.patched $(PORTS)/sbase/libutil.a $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Oz -ffunction-sections -fdata-sections -Wl,-Map=$(@:.bin=.map) -o $@ $(SBASE_SRC)/md5sum.c $(PORTS)/sbase/libutil.a
+$(BIN)/ports/sha512sum.bin: $(SBASE_SRC)/.patched $(PORTS)/sbase/libutil.a $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o
+	@mkdir -p $(@D)
+	$(MAUX_LLVM) -Oz -ffunction-sections -fdata-sections -Wl,-Map=$(@:.bin=.map) -o $@ $(SBASE_SRC)/sha512sum.c $(PORTS)/sbase/libutil.a
 
 $(BIN)/ports/%.bin: $(SBASE_SRC)/.patched $(PORTS)/sbase/libutil.a $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o
 	@mkdir -p $(@D)
