@@ -139,6 +139,29 @@ func shWord(a string) (string, error) {
 
 const dtDir = "TMP/DT" // maux /tmp/dt
 
+// Capture-budget constants. dtKeyDelayFrames mirrors the A2_KEY_DELAY value
+// typed into the harness (see the emu.Options Env below), so the automatic
+// budget can include the keyboard startup delay; dtBaseFrames and
+// dtPerCaseFrames are the pre-existing post-input allowance. Keeping them in
+// one place stops the budget and the harness delay from drifting apart.
+const (
+	dtKeyDelayFrames = 1200
+	dtBaseFrames     = 900
+	dtPerCaseFrames  = 240
+)
+
+// difftestFrames returns the capture frame budget. An explicit manifest
+// budget (spec.Frames) is authoritative; otherwise the default includes the
+// keyboard startup delay plus the base and per-case post-input allowance, so
+// a short/filtered suite still gets usable execution time after the guest
+// script starts.
+func difftestFrames(explicit, ncases int) int {
+	if explicit != 0 {
+		return explicit
+	}
+	return dtKeyDelayFrames + dtBaseFrames + dtPerCaseFrames*ncases
+}
+
 func runDifftest(specPath, reportPath string) int {
 	raw, err := os.ReadFile(specPath)
 	if err != nil {
@@ -215,15 +238,12 @@ func runDifftest(specPath, reportPath string) int {
 		return 2
 	}
 
-	frames := spec.Frames
-	if frames == 0 {
-		frames = 900 + 240*len(spec.Cases)
-	}
+	frames := difftestFrames(spec.Frames, len(spec.Cases))
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(frames/60+300)*time.Second)
 	defer cancel()
 	out := filepath.Join(work, "emu")
 	res, err := emu.Run(ctx, emu.Options{Root: root, Image: img, OutDir: out, Frames: frames,
-		Keys: "sh /tmp/dt/run\r", Env: []string{"A2_CAPS=off", "A2_KEY_DELAY=1200"}})
+		Keys: "sh /tmp/dt/run\r", Env: []string{"A2_CAPS=off", fmt.Sprintf("A2_KEY_DELAY=%d", dtKeyDelayFrames)}})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "emulator:", err)
 		return 2
