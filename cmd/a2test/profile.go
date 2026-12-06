@@ -25,6 +25,28 @@ type profTarget struct {
 	Image  string // for coverage; AppleSingle or raw SYS at $2000
 	Start  string // default A2_PROFILE_START
 	Stop   string // default A2_PROFILE_STOP
+	// LC marks a Language Card image sharing the crt0-lc prologue: msh and
+	// awk collide on the default 16-byte entry signature (A2-131), so the
+	// automatic signature extends past it. No baked-in program bytes.
+	LC bool
+}
+
+// entrySigLen is the default automatic entry-signature length; LC images
+// extend past the shared 16-byte prologue. 20 bytes separates every
+// registered LC pair on the known inputs (msh vs awk differ at byte 16).
+const (
+	entrySigLen   = 16
+	lcEntrySigLen = 20
+)
+
+// entryStart derives the automatic entry signature from loaded image bytes.
+// Explicit start strings never reach here.
+func entryStart(t profTarget, im *prof.Image) string {
+	n := entrySigLen
+	if t.LC {
+		n = lcEntrySigLen
+	}
+	return fmt.Sprintf("entry:%04X:%X", im.Base, im.Data[:min(n, len(im.Data))])
 }
 
 var profTargets = map[string]profTarget{
@@ -55,10 +77,10 @@ var profTargets = map[string]profTarget{
 		Image: "build/bin/maux/rgrep.bin@0800", Keys: "head -n 120 /tmp/w1 > /tmp/w2; rgrep -E '^[a-f].*e$' /tmp/w2 > /tmp/rgout\r", Post: 900, Frames: 3600, Stop: "end"},
 	// awk bytecode VM + associative array aggregation over piped input
 	"maux-awk": {Base: "maux-msh", Syms: "build/bin/maux-llvm/awk.bin.elf", SymCtx: "aux.b*",
-		Image: "build/bin/maux-llvm/awk.bin@0800", Keys: "seq 1 60 | awk '{s+=$1; c[$1%7]++} END{print s, c[0]}'\r", Post: 480, Frames: 2600, Stop: "end"},
+		Image: "build/bin/maux-llvm/awk.bin@0800", Keys: "seq 1 60 | awk '{s+=$1; c[$1%7]++} END{print s, c[0]}'\r", Post: 480, Frames: 2600, Stop: "end", LC: true},
 	// msh spawning a 4-stage concurrent pipeline (seq | tac | rev | wc -l)
 	"maux-pipe-msh": {Base: "maux-msh", Syms: "build/bin/maux-llvm/msh.bin.elf", SymCtx: "aux.b*",
-		Image: "build/bin/maux-llvm/msh.bin@0800", Keys: "msh -c \"seq 1 80 | tac | rev | wc -l\"\r", Post: 480, Frames: 2600, Stop: "end"},
+		Image: "build/bin/maux-llvm/msh.bin@0800", Keys: "msh -c \"seq 1 80 | tac | rev | wc -l\"\r", Post: 480, Frames: 2600, Stop: "end", LC: true},
 	// Native editors head-to-head: stock 65C02 assembly vi vs C evi creating/editing/saving hello.c
 	"maux-vi-edit": {Base: "maux-msh", SymCtx: "aux.b*",
 		Image: "third_party/src/maux-patched/build/vi.bin@0800",
@@ -122,7 +144,7 @@ func runProfile(name, start, stop, mem string, coverage bool) int {
 			fmt.Fprintln(os.Stderr, "profile:", err)
 			return 1
 		}
-		start = fmt.Sprintf("entry:%04X:%X", im.Base, im.Data[:min(16, len(im.Data))])
+		start = entryStart(t, im)
 	}
 	if start == "" || start == "entry" {
 		start = "boot"
