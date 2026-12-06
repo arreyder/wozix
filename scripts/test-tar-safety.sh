@@ -21,15 +21,57 @@ mkdir -p "$OUT"
 
 MEASURE_STACK=0
 MEMPROF_SRC=""
+TAR_BIN=""
+EXPECT_SHA=""
+CHECK_ONLY=0
+# --tar-bin=PATH binds the suite to an exact prebuilt guest tar. The caller
+# must also supply the expected SHA-256 (--expect-sha256=HASH), e.g. copied
+# from the durable candidate record; the script hardcodes no candidate.
 for arg in "$@"; do
     case "$arg" in
         --measure-stack=*) MEASURE_STACK=1; MEMPROF_SRC="${arg#--measure-stack=}" ;;
         --measure-stack)   MEASURE_STACK=1; MEMPROF_SRC="$ROOT/sdk/maux/llvm-mos/memprof.c" ;;
+        --tar-bin=*)       TAR_BIN="${arg#--tar-bin=}" ;;
+        --tar-bin)         echo "ERROR: --tar-bin requires --tar-bin=PATH" >&2; exit 2 ;;
+        --expect-sha256=*) EXPECT_SHA="${arg#--expect-sha256=}" ;;
+        --expect-sha256)   echo "ERROR: --expect-sha256 requires --expect-sha256=HASH" >&2; exit 2 ;;
+        --check-only)      CHECK_ONLY=1 ;;
     esac
 done
 
-# Build production tar.bin (or diagnostic stack-instrumented tar if --measure-stack)
-if ((MEASURE_STACK)); then
+# Fail early on the caller-supplied hash contract.
+if [[ -n "$EXPECT_SHA" && -z "$TAR_BIN" ]]; then
+    echo "ERROR: --expect-sha256 requires --tar-bin=PATH (there is no prebuilt input to bind)" >&2
+    exit 2
+fi
+if [[ -n "$TAR_BIN" && -z "$EXPECT_SHA" ]]; then
+    echo "ERROR: --tar-bin requires --expect-sha256=HASH from the durable candidate record" >&2
+    exit 2
+fi
+if [[ -n "$EXPECT_SHA" && ! "$EXPECT_SHA" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "ERROR: --expect-sha256 must be 64 lowercase hex characters, got: $EXPECT_SHA" >&2
+    exit 2
+fi
+
+# Optional prebuilt candidate: validate before anything is built or invoked.
+if [[ -n "$TAR_BIN" ]]; then
+    if ((MEASURE_STACK)); then
+        echo "ERROR: --tar-bin is incompatible with --measure-stack (a diagnostic build cannot match the expected hash)" >&2
+        exit 2
+    fi
+    if [[ ! -f "$TAR_BIN" ]]; then
+        echo "ERROR: --tar-bin file not found: $TAR_BIN" >&2
+        exit 2
+    fi
+    tar_sha=$(sha256sum "$TAR_BIN" | awk '{print $1}')
+    if [[ "$tar_sha" != "$EXPECT_SHA" ]]; then
+        echo "ERROR: --tar-bin SHA-256 $tar_sha != expected $EXPECT_SHA" >&2
+        exit 2
+    fi
+    cp "$TAR_BIN" "$OUT/tar.bin"
+    cmp -s "$TAR_BIN" "$OUT/tar.bin" || { echo "ERROR: staged tar bytes differ from --tar-bin" >&2; exit 2; }
+    echo "=== Using prebuilt candidate tar: $TAR_BIN ($tar_sha) ==="
+elif ((MEASURE_STACK)); then
     echo "=== Building diagnostic stack-measured tar.bin using $MEMPROF_SRC ==="
     sdk/maux/bin/mos-maux-clang -Os -I "$(dirname "$MEMPROF_SRC")/../include" \
         -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free \
@@ -256,9 +298,37 @@ cp "$ROOT/build/disks/maux-patched.po" "$OUT/tar-safety.po"
 "$ACX" import -d "$OUT/tar-safety.po" --raw -t BIN -a 0x0800 --dir=BIN -n CTARTEST "$OUT/ctartest.bin" >/dev/null
 "$ROOT/build/tools/a2disk" normalize "$OUT/tar-safety.po"
 
-scripts/emu-run.sh -i "$OUT/tar-safety.po" -o "$OUT/run" -f 10000 \
+# Candidate mode: confirm the exact bytes actually placed in the guest image.
+if [[ -n "$TAR_BIN" ]]; then
+    "$ACX" export -d "$OUT/tar-safety.po" --raw -o "$OUT/guest-tar.bin" "BIN/TAR" >/dev/null
+    guest_sha=$(sha256sum "$OUT/guest-tar.bin" | awk '{print $1}')
+    if [[ "$guest_sha" != "$EXPECT_SHA" ]]; then
+        echo "ERROR: guest BIN/TAR bytes $guest_sha != expected $EXPECT_SHA" >&2
+        exit 2
+    fi
+    echo "tar-safety: guest BIN/TAR = $guest_sha (candidate)"
+fi
+
+if ((CHECK_ONLY)); then
+    echo "test-tar-safety: check-only PASS (staged and verified; EMU run skipped)"
+    exit 0
+fi
+
+# 10,000 frames is about 167 emulated seconds. Set -t explicitly so both
+# MAME's stop and the outer timeout allow the requested capture to finish.
+scripts/emu-run.sh -i "$OUT/tar-safety.po" -o "$OUT/run" -f 10000 -t 240 \
     -e A2_CAPS=off -e A2_KEY_DELAY=900 -e A2_POST_FRAMES=8500 -e A2_RW_BANKS=64 \
     -k $'ctartest\r'
+# A screen marker alone is insufficient: MAME may have stopped before target.
+python3 - "$OUT/run/result.json" <<'PY'
+import json
+import sys
+
+result = json.load(open(sys.argv[1]))
+if not result.get("complete"):
+    print(f"ERROR: incomplete capture (frames={result.get('frames')})", file=sys.stderr)
+    sys.exit(1)
+PY
 "$ROOT/build/tools/a2screen" "$OUT/run/snap.png" | tee "$OUT/screen80.txt"
 if grep -q 'FAIL:' "$OUT/screen80.txt"; then
     echo "ERROR: ctartest failure!" >&2
