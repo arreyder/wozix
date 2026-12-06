@@ -11,7 +11,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PATCHED="$ROOT/third_party/src/maux-patched"
-CLONE="$ROOT/third_party/src/maux"
+CLONE="$ROOT/third_party/src/maux-patched"
 WORK="$ROOT/build/cold-spawn/maux"
 OUT="$ROOT/build/reports/integration-gate/cold-spawn"
 [[ -f $PATCHED/build/MAUXPLAY.SYSTEM ]] || { echo "cold-spawn: run os/maux/build.sh patched first" >&2; exit 1; }
