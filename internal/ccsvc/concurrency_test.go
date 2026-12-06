@@ -456,3 +456,102 @@ func TestSingleflightFreshBuildAfterLastWaiterCancels(t *testing.T) {
 		t.Fatalf("fresh build immediately after cancel failed: exit=%d diag=%s", r2.ExitCode, r2.Diagnostics)
 	}
 }
+
+// TestQueuedLeaderTimesOutWaitingForWorker covers gap G1: an admitted build
+// must not wait for a worker slot indefinitely. With the single worker busy,
+// two identical queued requests expire through the timeout response path
+// (ExitCode 124, error "timeout") without launching a compile, release their
+// queue slot, are not cached, and a later admission of the same request
+// compiles successfully.
+func TestQueuedLeaderTimesOutWaitingForWorker(t *testing.T) {
+	root := testRoot(t)
+	tempDir := t.TempDir()
+	svc, err := New(Config{
+		Root:         root,
+		CacheDir:     t.TempDir(),
+		TempDir:      tempDir,
+		MaxJobs:      1,
+		MaxQueue:     1,
+		Timeout:      30 * time.Second, // per-job compile timeout, separate from the queue wait
+		QueueTimeout: 300 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+
+	if _, failResp := svc.compilerVersion(context.Background(), "cc65"); failResp != nil {
+		t.Fatalf("version probe: %+v", failResp)
+	}
+
+	// Occupy the single worker slot with a cancellable slow expansion.
+	activeCtx, cancelActive := context.WithCancel(context.Background())
+	defer cancelActive()
+	activeDone := make(chan *Response, 1)
+	go func() {
+		activeDone <- svc.Build(activeCtx, &Request{
+			Compiler: "llvm-mos",
+			Opt:      "-O2",
+			Out:      "slowq",
+			Files:    []SourceFile{{Name: "slow.c", Content: []byte(slowMacroSrc)}},
+		})
+	}()
+	waitForCondition(t, 5*time.Second, "active worker occupied and compiling", func() bool {
+		st := svc.Stats()
+		return st.ActiveJobs == 1 && st.Compiles >= 1
+	})
+	compilesBefore := svc.Stats().Compiles
+
+	// Two identical requests: the second joins the first. Both must time out
+	// while the worker stays occupied, and neither may launch a compile.
+	queued := uniqueHello(7)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	results := make([]*Response, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			results[idx] = svc.Build(context.Background(), queued)
+		}(i)
+	}
+	qStart := time.Now()
+	close(start)
+	wg.Wait()
+	qElapsed := time.Since(qStart)
+
+	for i, r := range results {
+		if r.ExitCode != 124 || r.Meta["error"] != "timeout" {
+			t.Fatalf("waiter %d: exit=%d meta=%v diag=%s", i, r.ExitCode, r.Meta, r.Diagnostics)
+		}
+	}
+	if qElapsed > 5*time.Second {
+		t.Fatalf("queue wait was not bounded: %v", qElapsed)
+	}
+	st := svc.Stats()
+	if st.Compiles != compilesBefore {
+		t.Fatalf("expired queued leader launched a compile: compiles %d -> %d", compilesBefore, st.Compiles)
+	}
+	if st.Deduplicated < 1 {
+		t.Fatalf("expected the second request to join the first, stats=%+v", st)
+	}
+	if st.CacheEntries != 0 {
+		t.Fatalf("timed-out request was cached: %+v", st)
+	}
+	waitForCondition(t, 5*time.Second, "queue slot reclaimed", func() bool {
+		return svc.Stats().QueuedJobs == 0
+	})
+
+	// Releasing the worker must admit the same request, which now compiles.
+	cancelActive()
+	<-activeDone
+	waitForCondition(t, 5*time.Second, "worker released", func() bool {
+		return svc.Stats().ActiveJobs == 0
+	})
+	retry := svc.Build(context.Background(), queued)
+	if retry.ExitCode != 0 || retry.CacheHit {
+		t.Fatalf("later admission failed: exit=%d hit=%v diag=%s", retry.ExitCode, retry.CacheHit, retry.Diagnostics)
+	}
+	assertNoJobDirs(t, tempDir)
+}

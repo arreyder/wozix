@@ -33,6 +33,7 @@ type Config struct {
 	SharedRoot      string        // optional root directory for shared-filesystem direct publish
 	TempDir         string        // optional parent dir for ephemeral per-job workspaces (default os.TempDir)
 	Timeout         time.Duration // per-job compile timeout (default 30s)
+	QueueTimeout    time.Duration // max worker-queue wait before a queued build returns a timeout (default: writeDeadlineSlack)
 	ReadTimeout     time.Duration // max time to read a request stream on TCP (default 15s)
 	MaxJobs         int           // max concurrent compilations (default 4)
 	MaxQueue        int           // max queued unique compile requests waiting behind MaxJobs (0 = default 4*MaxJobs; <0 = 0 queue slots)
@@ -146,6 +147,12 @@ var (
 	allowedWarns = map[string]bool{"Wall": true, "Wextra": true, "Wno-unused-parameter": true}
 )
 
+// writeDeadlineSlack is the wall-clock time a response allows beyond the
+// per-job compile Timeout for worker-queue wait and slow transfer. The TCP
+// write deadline is Timeout + writeDeadlineSlack (handleStreamConn); the queue
+// wait is bounded by the same slack so queue wait + compile fits inside it.
+const writeDeadlineSlack = 90 * time.Second
+
 // New creates a new compilation Service anchored at cfg.Root.
 func New(cfg Config) (*Service, error) {
 	if cfg.Root == "" {
@@ -184,6 +191,9 @@ func New(cfg Config) (*Service, error) {
 	}
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 30 * time.Second
+	}
+	if cfg.QueueTimeout <= 0 {
+		cfg.QueueTimeout = writeDeadlineSlack
 	}
 	if cfg.ReadTimeout <= 0 {
 		cfg.ReadTimeout = 15 * time.Second
@@ -710,11 +720,26 @@ func (s *Service) runInflight(buildCtx context.Context, fb *inflightBuild, req *
 		s.inflightMu.Unlock()
 	}()
 
-	// Wait for an active compile worker slot.
+	// Wait for an active compile worker slot. Bound the wait by QueueTimeout so
+	// an admitted leader that cannot reach a worker returns through the timeout
+	// response path instead of blocking until every waiter cancels. The compile
+	// Timeout stays separate: the timer is stopped once a slot is acquired, so
+	// compile always receives the full per-job Timeout.
+	queueTimer := time.NewTimer(s.cfg.QueueTimeout)
+	defer queueTimer.Stop()
 	s.queuedJobs.Add(1)
 	select {
 	case s.sem <- struct{}{}:
 		s.queuedJobs.Add(-1)
+	case <-queueTimer.C:
+		s.queuedJobs.Add(-1)
+		resp = &Response{
+			ExitCode:    124,
+			BuildID:     buildID,
+			Diagnostics: "a2cc: request timed out waiting for worker\n",
+			Meta:        map[string]string{"error": processFailureKind(context.DeadlineExceeded, "", 124)},
+		}
+		return
 	case <-buildCtx.Done():
 		s.queuedJobs.Add(-1)
 		resp = &Response{
@@ -1072,7 +1097,7 @@ func (s *Service) handleStreamConn(ctx context.Context, r io.Reader, w io.Writer
 		// Clear read deadline now that the request has been completely received;
 		// set an overall write deadline covering queue wait + compile + slow transfer.
 		_ = conn.SetReadDeadline(time.Time{})
-		_ = conn.SetWriteDeadline(time.Now().Add(s.cfg.Timeout + 90*time.Second))
+		_ = conn.SetWriteDeadline(time.Now().Add(s.cfg.Timeout + writeDeadlineSlack))
 	}
 
 	reqCtx, cancel := context.WithCancel(ctx)
