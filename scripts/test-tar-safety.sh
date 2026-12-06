@@ -21,15 +21,40 @@ mkdir -p "$OUT"
 
 MEASURE_STACK=0
 MEMPROF_SRC=""
+TAR_BIN=""
+CHECK_ONLY=0
+# Known-good prebuilt candidate guest tar (A2-183 / A2-179). --tar-bin=PATH
+# binds the suite to this exact binary instead of the default -Os rebuild.
+CANDIDATE_TAR_SHA256="9e31ba00174d790f871a66e76a1d99663bb3fe33acde9892fb6ef20d86aa4db1"
 for arg in "$@"; do
     case "$arg" in
         --measure-stack=*) MEASURE_STACK=1; MEMPROF_SRC="${arg#--measure-stack=}" ;;
         --measure-stack)   MEASURE_STACK=1; MEMPROF_SRC="$ROOT/sdk/maux/llvm-mos/memprof.c" ;;
+        --tar-bin=*)       TAR_BIN="${arg#--tar-bin=}" ;;
+        --tar-bin)         echo "ERROR: --tar-bin requires --tar-bin=PATH" >&2; exit 2 ;;
+        --check-only)      CHECK_ONLY=1 ;;
     esac
 done
 
-# Build production tar.bin (or diagnostic stack-instrumented tar if --measure-stack)
-if ((MEASURE_STACK)); then
+# Optional prebuilt candidate: validate before anything is built or invoked.
+if [[ -n "$TAR_BIN" ]]; then
+    if ((MEASURE_STACK)); then
+        echo "ERROR: --tar-bin is incompatible with --measure-stack (a diagnostic build cannot match the candidate hash)" >&2
+        exit 2
+    fi
+    if [[ ! -f "$TAR_BIN" ]]; then
+        echo "ERROR: --tar-bin file not found: $TAR_BIN" >&2
+        exit 2
+    fi
+    tar_sha=$(sha256sum "$TAR_BIN" | awk '{print $1}')
+    if [[ "$tar_sha" != "$CANDIDATE_TAR_SHA256" ]]; then
+        echo "ERROR: --tar-bin SHA-256 $tar_sha != expected candidate $CANDIDATE_TAR_SHA256" >&2
+        exit 2
+    fi
+    cp "$TAR_BIN" "$OUT/tar.bin"
+    cmp -s "$TAR_BIN" "$OUT/tar.bin" || { echo "ERROR: staged tar bytes differ from --tar-bin" >&2; exit 2; }
+    echo "=== Using prebuilt candidate tar: $TAR_BIN ($tar_sha) ==="
+elif ((MEASURE_STACK)); then
     echo "=== Building diagnostic stack-measured tar.bin using $MEMPROF_SRC ==="
     sdk/maux/bin/mos-maux-clang -Os -I "$(dirname "$MEMPROF_SRC")/../include" \
         -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free \
@@ -255,6 +280,22 @@ cp "$ROOT/build/disks/maux-patched.po" "$OUT/tar-safety.po"
 "$ACX" import -d "$OUT/tar-safety.po" --raw -t BIN -a 0x0800 --dir=BIN -n TAR "$OUT/tar.bin" >/dev/null
 "$ACX" import -d "$OUT/tar-safety.po" --raw -t BIN -a 0x0800 --dir=BIN -n CTARTEST "$OUT/ctartest.bin" >/dev/null
 "$ROOT/build/tools/a2disk" normalize "$OUT/tar-safety.po"
+
+# Candidate mode: confirm the exact bytes actually placed in the guest image.
+if [[ -n "$TAR_BIN" ]]; then
+    "$ACX" export -d "$OUT/tar-safety.po" --raw -o "$OUT/guest-tar.bin" "BIN/TAR" >/dev/null
+    guest_sha=$(sha256sum "$OUT/guest-tar.bin" | awk '{print $1}')
+    if [[ "$guest_sha" != "$CANDIDATE_TAR_SHA256" ]]; then
+        echo "ERROR: guest BIN/TAR bytes $guest_sha != expected candidate $CANDIDATE_TAR_SHA256" >&2
+        exit 2
+    fi
+    echo "tar-safety: guest BIN/TAR = $guest_sha (candidate)"
+fi
+
+if ((CHECK_ONLY)); then
+    echo "test-tar-safety: check-only PASS (staged and verified; EMU run skipped)"
+    exit 0
+fi
 
 scripts/emu-run.sh -i "$OUT/tar-safety.po" -o "$OUT/run" -f 10000 \
     -e A2_CAPS=off -e A2_KEY_DELAY=900 -e A2_POST_FRAMES=8500 -e A2_RW_BANKS=64 \
