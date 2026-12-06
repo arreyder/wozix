@@ -123,8 +123,18 @@
       "files": {"b64": {"text": "aGVsbG8gd29ybGQK\n"}}
     },
     {
+      "name": "base64-decode-ignore-garbage",
+      "args": ["base64", "-d", "-i", "b64i"],
+      "files": {"b64i": {"text": "!aGVs!bG8g!d29ybGQK!\n"}}
+    },
+    {
       "name": "hexdump-C",
       "args": ["hexdump", "-C", "b"],
+      "files": {"b": {"random": 40, "seed": 11}}
+    },
+    {
+      "name": "hexdump-default-short",
+      "args": ["hexdump", "b"],
       "files": {"b": {"random": 40, "seed": 11}}
     },
     {
