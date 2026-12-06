@@ -314,9 +314,21 @@ if ((CHECK_ONLY)); then
     exit 0
 fi
 
-scripts/emu-run.sh -i "$OUT/tar-safety.po" -o "$OUT/run" -f 10000 \
+# 10,000 frames is about 167 emulated seconds. Set -t explicitly so both
+# MAME's stop and the outer timeout allow the requested capture to finish.
+scripts/emu-run.sh -i "$OUT/tar-safety.po" -o "$OUT/run" -f 10000 -t 240 \
     -e A2_CAPS=off -e A2_KEY_DELAY=900 -e A2_POST_FRAMES=8500 -e A2_RW_BANKS=64 \
     -k $'ctartest\r'
+# A screen marker alone is insufficient: MAME may have stopped before target.
+python3 - "$OUT/run/result.json" <<'PY'
+import json
+import sys
+
+result = json.load(open(sys.argv[1]))
+if not result.get("complete"):
+    print(f"ERROR: incomplete capture (frames={result.get('frames')})", file=sys.stderr)
+    sys.exit(1)
+PY
 "$ROOT/build/tools/a2screen" "$OUT/run/snap.png" | tee "$OUT/screen80.txt"
 if grep -q 'FAIL:' "$OUT/screen80.txt"; then
     echo "ERROR: ctartest failure!" >&2
