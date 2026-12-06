@@ -4,6 +4,7 @@
  *   seq [-w] [-s sep] FIRST INCREMENT LAST
  */
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -129,8 +130,18 @@ int main(int argc, char *argv[])
         int wl;
         long endv = first;
         if ((incr > 0 && first <= last) || (incr < 0 && first >= last)) {
-            long steps = (last - first) / incr;
-            endv = first + steps * incr;
+            /* exact modulo-2^N arithmetic: |last-first| can exceed
+               LONG_MAX, so reduce in unsigned (wrap is defined) and
+               convert back; endv provably lands in [first,last]. */
+            unsigned long ud = (unsigned long)last - (unsigned long)first;
+            unsigned long un = (unsigned long)incr;
+            unsigned long steps;
+            if (incr < 0) {
+                ud = 0UL - ud;
+                un = (unsigned long)(-(incr + 1)) + 1UL;
+            }
+            steps = ud / un;
+            endv = (long)((unsigned long)first + steps * (unsigned long)incr);
         }
         wl = num_width(endv);
         w = wf > wl ? wf : wl;
@@ -146,8 +157,8 @@ int main(int argc, char *argv[])
         else
             print_padded(cur, 0);
 
-        if ((incr > 0 && cur > last - incr) ||
-            (incr < 0 && cur < last - incr))
+        if ((incr > 0 && (last < LONG_MIN + incr || cur > last - incr)) ||
+            (incr < 0 && (last > LONG_MAX + incr || cur < last - incr)))
             break;
         fputs(sep, stdout);
         cur += incr;
