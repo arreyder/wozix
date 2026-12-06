@@ -58,6 +58,36 @@ int main(void)
     if (f)
         fclose(f);
 
+    /* Multi-block round trip: 40 lines x 14 B = 560 B spans two 512-byte
+     * blocks (line 37 straddles the boundary at byte 512). Same verdict
+     * machinery: any mismatch flips CFILE to FAILED. */
+    f = fopen(name, "w");
+    check("reopen w", f != NULL);
+    if (f) {
+        for (i = 1; i <= 40; i++)
+            fprintf(f, "LINE %02d OF 40\n", i);
+        check("fclose w2", fclose(f) == 0);
+    }
+    f = fopen(name, "r");
+    check("reopen r", f != NULL);
+    if (f) {
+        i = 0;
+        last[0] = 0;
+        while (fgets(line, sizeof line, f)) {
+            ++i;
+            if (i == 1)
+                check("mb first", strcmp(line, "LINE 01 OF 40\n") == 0);
+            if (i == 37)
+                check("mb boundary", strcmp(line, "LINE 37 OF 40\n") == 0);
+            if (i == 40)
+                check("mb last", strcmp(line, "LINE 40 OF 40\n") == 0);
+            strcpy(last, line);
+        }
+        check("mb 40 lines", i == 40 && strcmp(last, "LINE 40 OF 40\n") == 0);
+        check("mb eof", fgets(line, sizeof line, f) == NULL);
+        fclose(f);
+    }
+
     check("remove", remove(name) == 0);
     f = fopen(name, "r");
     check("gone (ENOENT)", f == NULL && errno == ENOENT);
