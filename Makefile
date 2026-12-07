@@ -289,6 +289,13 @@ $(BIN)/maux-llvm/%.bin: apps/maux/%.c $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o s
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Os -Wl,-Map=$(@:.bin=.map) -o $@ $<
 
+# N19 concurrent-writer pipe atomicity guest test: built by BOTH toolchains so
+# a kernel PIPE_BUF change is exercised from the cc65 and LLVM-MOS SDKs.
+.PHONY: cpipeatom
+cpipeatom: $(BIN)/maux/cpipeatom.bin $(BIN)/maux-llvm/cpipeatom.bin ## N19 pipe-atomicity guest test (cc65 + LLVM-MOS)
+	@for t in maux maux-llvm; do f=$(BIN)/$$t/cpipeatom.bin; \
+	  n=$$(stat -c%s $$f); printf 'cpipeatom %-9s %6d B   $$BE00 margin %6d B\n' $$t $$n $$((0xBE00-(0x0800+n))); done
+
 MAUX_APPS := chello cfile cproc cposix cposix2
 # programs needing the locally patched kernel (SYS_POOL): maux-pool.po
 MAUX_POOL_APPS := cbank bsort nget rgrep anc ctcp ntperf
