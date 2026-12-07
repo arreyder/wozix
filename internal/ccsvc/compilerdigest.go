@@ -19,7 +19,7 @@ func toolchainBinaries(compiler, binDir string) []string {
 	var names []string
 	switch compiler {
 	case "llvm-mos":
-		names = []string{"mos-common-clang", "mos-clang", "ld.lld"}
+		names = []string{"mos-common-clang", "ld.lld"}
 	case "cc65":
 		names = []string{"cl65", "cc65", "ca65", "ld65"}
 	default:
@@ -81,8 +81,11 @@ func digestMemoValid(memo compilerDigestMemo, ids []compilerFileID) bool {
 // cache lookup, no build — the caller must surface the failure response.
 func (s *Service) compilerDigest(compiler string) (string, *Response) {
 	fail := func(err error) (string, *Response) {
+		// Client-facing diagnostics must not leak the absolute host root; the
+		// lstat/EvalSymlinks errors carry <root>/toolchains/... so sanitize
+		// them the same way the sandboxed version probe does.
 		return "", &Response{ExitCode: 125,
-			Diagnostics: "a2cc: compiler identity unavailable: " + err.Error() + "\n",
+			Diagnostics: "a2cc: compiler identity unavailable: " + s.sanitizeDiagnostics(err.Error(), "") + "\n",
 			Meta:        map[string]string{"error": "toolchain"}}
 	}
 	binDir := filepath.Join(s.cfg.Root, "toolchains", ".install", toolchainName(compiler), "bin")

@@ -104,11 +104,13 @@ func TestCompilerDigestDetectsSymlinkSwap(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	write("real-v1", "mos-driver-bytes-v1")
-	write("real-v2", "mos-driver-bytes-v2!")
+	// Mirror the shipped llvm-mos-repaired layout: clang is the real driver,
+	// mos-common-clang -> clang is the symlink the service execs, plus ld.lld.
+	// There is no mos-clang in that toolchain.
+	write("clang", "mos-driver-bytes-v1")
+	write("clang-v2", "mos-driver-bytes-v2!")
 	write("ld.lld", "linker-bytes")
-	write("mos-clang", "compiler-bytes")
-	if err := os.Symlink("real-v1", filepath.Join(bin, "mos-common-clang")); err != nil {
+	if err := os.Symlink("clang", filepath.Join(bin, "mos-common-clang")); err != nil {
 		t.Fatal(err)
 	}
 	svc := digestSvc(root)
@@ -117,7 +119,7 @@ func TestCompilerDigestDetectsSymlinkSwap(t *testing.T) {
 	if err := os.Remove(filepath.Join(bin, "mos-common-clang")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink("real-v2", filepath.Join(bin, "mos-common-clang")); err != nil {
+	if err := os.Symlink("clang-v2", filepath.Join(bin, "mos-common-clang")); err != nil {
 		t.Fatal(err)
 	}
 	if d2 := mustDigest(t, svc, "llvm-mos"); d2 == d1 {
@@ -125,11 +127,11 @@ func TestCompilerDigestDetectsSymlinkSwap(t *testing.T) {
 	}
 
 	// Same-size, same-content target under another name: digest stable.
-	write("real-v1-copy", "mos-driver-bytes-v1")
+	write("clang-v1-copy", "mos-driver-bytes-v1")
 	if err := os.Remove(filepath.Join(bin, "mos-common-clang")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink("real-v1-copy", filepath.Join(bin, "mos-common-clang")); err != nil {
+	if err := os.Symlink("clang-v1-copy", filepath.Join(bin, "mos-common-clang")); err != nil {
 		t.Fatal(err)
 	}
 	if d3 := mustDigest(t, svc, "llvm-mos"); d3 != d1 {
