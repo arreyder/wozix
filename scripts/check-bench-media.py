@@ -117,6 +117,10 @@ def main(argv=None):
     ap.add_argument("--allow-ramtest", action="store_true")
     a = ap.parse_args(argv)
 
+    if not (a.check_release or a.check_recovery or a.check_slot2_fw):
+        print("check-bench-media: no --check-* gates requested", file=sys.stderr)
+        return 2
+
     ok = True
     def report(label, good, reasons):
         nonlocal ok
@@ -135,6 +139,8 @@ def main(argv=None):
                    *check_destructive(disk, a.allow_ramtest))
     if a.check_recovery:
         report("recovery", *check_recovery(a.check_recovery))
+        report(f"destructive {os.path.basename(a.check_recovery)}",
+               *check_destructive(a.check_recovery, a.allow_ramtest))
     if a.check_slot2_fw:
         report("slot2-fw", *check_slot2_fw(a.check_slot2_fw))
 

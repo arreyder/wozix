@@ -114,6 +114,32 @@ class TestSlot2Fw(unittest.TestCase):
             self.assertEqual(len([r for r in reasons if "missing" in r]), 11)
 
 
+class TestDefect2A2B(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+        self.inputs_path = os.path.join(self._td.name, "inputs.sha256")
+        with open(self.inputs_path, "w") as f:
+            f.write("0" * 64 + "  maux-unix.po\n")
+    def test_cli_no_flags_exit_2(self):
+        import contextlib, io
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cbm.main([])
+        self.assertEqual(rc, 2)
+
+    def test_recovery_ramtest_tainted_fails_closed(self):
+        import contextlib, io
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "a2mon.po")
+            write_blob(p, ["PRODOS", "A2MON.SYSTEM", "A2MON 1 READY (SSC SLOT 2, 9600 8N1)", "RAMTEST.SYSTEM"])
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = cbm.main(["--inputs", self.inputs_path, "--check-recovery", p])
+            self.assertEqual(rc, 1, buf.getvalue())
+            self.assertIn("RAMTEST", buf.getvalue())
+
+
 class TestCli(unittest.TestCase):
     def test_cli_pass_and_fail(self):
         import contextlib, io
