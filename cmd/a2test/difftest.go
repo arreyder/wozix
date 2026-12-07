@@ -162,7 +162,29 @@ func difftestFrames(explicit, ncases int) int {
 	return dtKeyDelayFrames + dtBaseFrames + dtPerCaseFrames*ncases
 }
 
-func runDifftest(specPath, reportPath string) int {
+// resolveGuestImage picks the guest disk image for a run: an explicit
+// -image override is used verbatim (absolute as-is; relative resolves from
+// the caller's working directory), otherwise the suite's image resolves
+// under the repo root as before.
+func resolveGuestImage(specImage, override string) string {
+	if override != "" {
+		return override
+	}
+	return p(specImage)
+}
+
+// difftestImageLabel is the image path recorded in the report (JSON "image"
+// and the Markdown "Image:" header): the effective -image override when one
+// is given, otherwise the suite's declared image verbatim so default reports
+// stay byte-identical.
+func difftestImageLabel(specImage, override string) string {
+	if override != "" {
+		return override
+	}
+	return specImage
+}
+
+func runDifftest(specPath, reportPath, imageOverride, mdOut string) int {
 	raw, err := os.ReadFile(specPath)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -178,7 +200,7 @@ func runDifftest(specPath, reportPath string) int {
 	if reportPath == "" {
 		reportPath = p("build", "reports", "difftest-"+spec.Suite+".json")
 	}
-	rep := dtReport{Suite: spec.Suite, Image: spec.Image, When: time.Now().UTC().Format(time.RFC3339),
+	rep := dtReport{Suite: spec.Suite, Image: difftestImageLabel(spec.Image, imageOverride), When: time.Now().UTC().Format(time.RFC3339),
 		Reference: map[string]string{}, Counts: map[string]int{}}
 	for _, c := range spec.Ref {
 		name := spec.RefPrefix + c
@@ -196,7 +218,7 @@ func runDifftest(specPath, reportPath string) int {
 		return 2
 	}
 	img := filepath.Join(work, "in.po")
-	if err := copyFile(p(spec.Image), img); err != nil {
+	if err := copyFile(resolveGuestImage(spec.Image, imageOverride), img); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
 	}
@@ -307,10 +329,48 @@ func runDifftest(specPath, reportPath string) int {
 	b, _ := json.MarshalIndent(rep, "", "  ")
 	os.MkdirAll(filepath.Dir(reportPath), 0o755)
 	os.WriteFile(reportPath, append(b, '\n'), 0o644)
+	if err := maybeWriteDifftestMarkdown(mdOut, &rep); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
 	if rep.Counts["FAIL"] > 0 || rep.Counts["ERROR"] > 0 {
 		return 1
 	}
 	return 0
+}
+
+// difftestMarkdown renders the human-readable result table (the same
+// verdicts printed to stdout) as Markdown.
+func difftestMarkdown(rep *dtReport) string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "# difftest %s\n\nImage: `%s` · run %s\n\n", rep.Suite, rep.Image, rep.When)
+	keys := make([]string, 0, len(rep.Counts))
+	for k := range rep.Counts {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var sum []string
+	for _, k := range keys {
+		sum = append(sum, fmt.Sprintf("%s %d", k, rep.Counts[k]))
+	}
+	fmt.Fprintf(&sb, "Result: %s\n\n| case | args | verdict | detail |\n|---|---|---|---|\n", strings.Join(sum, ", "))
+	for _, r := range rep.Results {
+		detail := strings.ReplaceAll(strings.Join(append(r.Mismatches, r.Error), "; "), "|", "\\|")
+		fmt.Fprintf(&sb, "| %s | `%s` | %s | %s |\n", r.Name, strings.Join(r.Args, " "), r.Verdict, detail)
+	}
+	return sb.String()
+}
+
+// maybeWriteDifftestMarkdown writes the Markdown summary to mdOut, creating
+// parent directories. An empty mdOut is a no-op that writes nothing.
+func maybeWriteDifftestMarkdown(mdOut string, rep *dtReport) error {
+	if mdOut == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(mdOut), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(mdOut, []byte(difftestMarkdown(rep)), 0o644)
 }
 
 func dtPrepare(c dtCase, i int, img, work string, acx func(...string) error, script *strings.Builder) error {
@@ -497,6 +557,13 @@ func dtMaux(im *prodos.Image, ents []prodos.Entry, i int) (*dtSide, error) {
 		if !strings.HasPrefix(e.Path, prefix) || strings.Contains(e.Path[len(prefix):], "/") {
 			continue
 		}
+		if !dtIsPlainFile(e) {
+			// A case's temp directory can itself hold a directory (mktemp
+			// -d). dtLinux records only regular files; skip the entry the
+			// same way instead of trying to ReadFile it and erroring the
+			// whole case out with "storage type 13 is not a plain file".
+			continue
+		}
 		b, err := im.ReadFile(e)
 		if err != nil {
 			return nil, err
@@ -523,6 +590,18 @@ func dtMaux(im *prodos.Image, ents []prodos.Entry, i int) (*dtSide, error) {
 	}
 	s.Files = summarize(s.filesBytes)
 	return s, nil
+}
+
+// dtIsPlainFile reports whether a walked ProDOS entry is a plain file whose
+// data fork ReadFile can return (seedling/sapling/tree). Directories
+// (StorageSubdir, $0D) and any other storage type are not files and are
+// skipped, matching dtLinux's d.Type().IsRegular() filter on the host side.
+func dtIsPlainFile(e prodos.Entry) bool {
+	switch e.StorageType {
+	case prodos.StorageSeedling, prodos.StorageSapling, prodos.StorageTree:
+		return true
+	}
+	return false
 }
 
 func summarize(m map[string][]byte) map[string]string {

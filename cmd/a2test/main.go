@@ -4,6 +4,11 @@
 //	a2test sim  [-report FILE]   sim65 + mos-sim benchmarks vs host oracle
 //	a2test emu  [-report FILE]   boot every test image in MAME, check results
 //	a2test report [-out FILE]    combine reports into a Markdown table
+//
+//	a2test difftest [-spec FILE] [-report FILE] [-image FILE] [-out FILE]
+//	                             native commands vs Linux host; -image
+//	                             overrides the suite's disk image, -out
+//	                             writes a Markdown summary (both optional)
 //	a2test publish -root DIR IMAGE...   immutable, checksummed image publish
 //	a2test tnfs-check -addr H:P -root DIR   fetch every latest image over TNFS, verify sha256
 //
@@ -87,7 +92,7 @@ func main() {
 	th := fs.String("thresholds", p("benchmarks", "thresholds.json"), "bench-diff: thresholds")
 	spec := fs.String("spec", "", "difftest/unix-accept: suite spec")
 	uaShell := fs.String("shell", "", "unix-accept: override shell binary (e.g. sh or msh)")
-	uaImage := fs.String("image", "", "unix-accept: override disk image path")
+	diskImage := fs.String("image", "", "unix-accept/difftest: override disk image path")
 	pbSrc := fs.String("src", "benchmarks/workloads/prime_cc.c", "profile-build: C source file to compile & profile")
 	pbOpt := fs.String("opt", "-O2", "profile-build: optimization flag")
 	fs.Parse(os.Args[2:])
@@ -104,9 +109,19 @@ func main() {
 	var code int
 	switch cmd {
 	case "difftest":
-		code = runDifftest(*spec, *report)
+		// -image and -out are global flags shared with other subcommands;
+		// only honor -out here when it was explicitly passed, so default
+		// runs keep writing nothing but the JSON report. -image already
+		// defaults to "" (unset).
+		visited := map[string]bool{}
+		fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+		mdOut := ""
+		if visited["out"] {
+			mdOut = *out
+		}
+		code = runDifftest(*spec, *report, *diskImage, mdOut)
 	case "unix-accept":
-		code = runUnixAccept(*spec, *report, *uaShell, *uaImage)
+		code = runUnixAccept(*spec, *report, *uaShell, *diskImage)
 	case "profile-build":
 		code = runProfileBuild(*pbSrc, *pbOpt)
 	case "compat":

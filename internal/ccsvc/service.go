@@ -31,8 +31,9 @@ type Config struct {
 	MaxCacheBytes   int64         // max total on-disk build cache bytes (0 = default 128 MiB; <0 = unbounded)
 	MaxCacheEntries int           // max cached builds (0 = default 512; <0 = unbounded)
 	SharedRoot      string        // optional root directory for shared-filesystem direct publish
-	TempDir         string        // optional parent dir for ephemeral per-job workspaces (default os.TempDir)
+	TempDir         string        // parent dir for ephemeral per-job workspaces (default: service-owned "a2cc-jobs" sibling of CacheDir; an explicit dir is used as-is and fully swept at startup, so point it only at a dedicated directory)
 	Timeout         time.Duration // per-job compile timeout (default 30s)
+	ScratchMaxAge   time.Duration // max age of abandoned a2cc-job-* scratch reaped by stale sweeps (0 = 1h default; <0 = disable; explicit-TempDir startup sweep is always full)
 	QueueTimeout    time.Duration // max worker-queue wait before a queued build returns a timeout (default: defaultQueueTimeout)
 	ReadTimeout     time.Duration // max time to read a request stream on TCP (default 15s)
 	MaxJobs         int           // max concurrent compilations (default 4)
@@ -47,6 +48,7 @@ type BuildMeta struct {
 	ProtocolVersion int          `json:"protocol_version"`
 	Compiler        string       `json:"compiler"`
 	CompilerVersion string       `json:"compiler_version"`
+	CompilerBin     string       `json:"compiler_bindigest,omitempty"`
 	SDKHash         string       `json:"sdk_hash"`
 	CPU             string       `json:"cpu"`
 	ABI             string       `json:"abi"`
@@ -98,6 +100,24 @@ type inflightBuild struct {
 	cancel    context.CancelFunc
 }
 
+// queueSlot is a held compile-queue reservation. Exactly one of transfer (to
+// the in-flight leader, released by runInflight) or release must happen;
+// release is idempotent so validation-failure and singleflight-join paths
+// cannot leak or double-free queue capacity under -race.
+type queueSlot struct {
+	sem     chan struct{}
+	release atomic.Bool
+}
+
+func (q *queueSlot) done() {
+	if q == nil {
+		return
+	}
+	if q.release.CompareAndSwap(false, true) {
+		<-q.sem
+	}
+}
+
 // Service executes validated cross-compilations using pinned cc65 and LLVM-MOS
 // toolchains inside an OS sandbox (bubblewrap + prlimit) and caches artifacts
 // by content hash.
@@ -113,6 +133,7 @@ type Service struct {
 	rejectSem chan struct{}
 	sdkHash   string
 	versions  sync.Map // compiler name -> first successfully probed version
+	digests   sync.Map // compiler name -> compilerDigestMemo (binary identity)
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
@@ -219,6 +240,13 @@ func New(cfg Config) (*Service, error) {
 	if maxConns <= 0 {
 		maxConns = max((cfg.MaxJobs+maxQueue)*2, 32)
 	}
+	scratchMaxAge := cfg.ScratchMaxAge
+	if scratchMaxAge == 0 {
+		scratchMaxAge = defaultScratchMaxAge
+	}
+	if cfg.ScratchMaxAge >= 0 {
+		cfg.ScratchMaxAge = scratchMaxAge
+	}
 	if cfg.TempDir != "" {
 		absTmp, err := filepath.Abs(cfg.TempDir)
 		if err != nil {
@@ -228,7 +256,20 @@ func New(cfg Config) (*Service, error) {
 			return nil, err
 		}
 		cfg.TempDir = absTmp
+		// Explicit TempDir is caller-owned and dedicated: sweep all orphans.
 		sweepOrphanJobDirs(absTmp)
+	} else {
+		// Default scratch lives in a service-owned sibling of the cache so
+		// abandoned job dirs never accumulate in the shared os.TempDir.
+		// Sweep by age only: the directory may be shared with concurrent
+		// instances whose fresh job dirs must not be touched.
+		cfg.TempDir = defaultScratchDir(cfg.CacheDir)
+		if err := os.MkdirAll(cfg.TempDir, 0o700); err != nil {
+			return nil, err
+		}
+		if cfg.ScratchMaxAge >= 0 {
+			sweepStaleJobDirs(cfg.TempDir, cfg.ScratchMaxAge)
+		}
 	}
 	cfg.Sandbox = normalizeSandboxLimits(cfg.Sandbox, cfg.Timeout)
 	sandbox, err := newSandboxRunner(cfg.Sandbox)
@@ -273,6 +314,38 @@ func sweepOrphanJobDirs(tempDir string) {
 	}
 	for _, e := range ents {
 		if e.IsDir() && strings.HasPrefix(e.Name(), "a2cc-job-") {
+			_ = os.RemoveAll(filepath.Join(tempDir, e.Name()))
+		}
+	}
+}
+
+// defaultScratchMaxAge bounds how long an abandoned scratch directory may
+// linger before a stale sweep removes it.
+const defaultScratchMaxAge = time.Hour
+
+// defaultScratchDir returns the service-owned scratch sibling of cacheDir.
+func defaultScratchDir(cacheDir string) string {
+	return filepath.Join(filepath.Dir(cacheDir), "a2cc-jobs")
+}
+
+// sweepStaleJobDirs removes a2cc-job-* directories older than olderThan.
+// Fresh directories (concurrent builds, just-finished jobs) are never touched,
+// so this is safe on a scratch dir shared with live service instances.
+func sweepStaleJobDirs(tempDir string, olderThan time.Duration) {
+	ents, err := os.ReadDir(tempDir)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-olderThan)
+	for _, e := range ents {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), "a2cc-job-") {
+			continue
+		}
+		fi, err := e.Info()
+		if err != nil {
+			continue
+		}
+		if fi.ModTime().Before(cutoff) {
 			_ = os.RemoveAll(filepath.Join(tempDir, e.Name()))
 		}
 	}
@@ -351,10 +424,10 @@ func (s *Service) compilerVersion(ctx context.Context, compiler string) (string,
 	if version, ok := s.versions.Load(compiler); ok {
 		return version.(string), nil
 	}
-	name, bin := "llvm-mos-repaired", "/toolchain/bin/mos-common-clang"
+	name, bin := toolchainName(compiler), "/toolchain/bin/mos-common-clang"
 	spec := sandboxSpec{}
 	if compiler == "cc65" {
-		name, bin = "cc65", "/toolchain/bin/cl65"
+		bin = "/toolchain/bin/cl65"
 		spec.Env = map[string]string{"CC65_HOME": "/toolchain/share/cc65"}
 	}
 	spec.ToolchainDir = filepath.Join(s.cfg.Root, "toolchains", ".install", name)
@@ -376,8 +449,11 @@ func (s *Service) compilerVersion(ctx context.Context, compiler string) (string,
 	return actual.(string), nil
 }
 
-// ValidateRequest normalizes defaults and enforces the security allowlist.
-func ValidateRequest(req *Request) error {
+// ValidateRequestMeta normalizes defaults and enforces the security allowlist
+// for every metadata field. It deliberately skips file checks so the stream
+// server can validate (and admit or reject) a request from its REQ_META head
+// before buffering any source payload.
+func ValidateRequestMeta(req *Request) error {
 	if len(req.RawFlags) > 0 {
 		return fmt.Errorf("disallowed/unknown option(s): %s", strings.Join(req.RawFlags, ", "))
 	}
@@ -451,6 +527,16 @@ func ValidateRequest(req *Request) error {
 			return fmt.Errorf("invalid shared_dir %q", req.SharedDir)
 		}
 	}
+	return nil
+}
+
+// ValidateRequest normalizes defaults and enforces the security allowlist,
+// including per-file checks. It re-runs ValidateRequestMeta so direct Build
+// callers get identical enforcement (idempotent: meta defaults are stable).
+func ValidateRequest(req *Request) error {
+	if err := ValidateRequestMeta(req); err != nil {
+		return err
+	}
 	if len(req.Files) == 0 {
 		return errors.New("no source files provided")
 	}
@@ -496,7 +582,7 @@ func ValidateRequest(req *Request) error {
 	return nil
 }
 
-func (s *Service) computeBuildID(req *Request, compilerVersion string) (string, []SourceFile) {
+func (s *Service) computeBuildID(req *Request, compilerVersion, compilerDigest string) (string, []SourceFile) {
 	files := make([]SourceFile, len(req.Files))
 	for i, f := range req.Files {
 		sum := sha256.Sum256(f.Content)
@@ -518,6 +604,7 @@ func (s *Service) computeBuildID(req *Request, compilerVersion string) (string, 
 		Cache    string       `json:"cache"`
 		Compiler string       `json:"compiler"`
 		CompVer  string       `json:"comp_ver"`
+		CompBin  string       `json:"comp_bin"`
 		SDKHash  string       `json:"sdk_hash"`
 		CPU      string       `json:"cpu"`
 		ABI      string       `json:"abi"`
@@ -534,6 +621,7 @@ func (s *Service) computeBuildID(req *Request, compilerVersion string) (string, 
 		Cache:    "successful-artifacts-v1",
 		Compiler: req.Compiler,
 		CompVer:  compilerVersion,
+		CompBin:  compilerDigest,
 		SDKHash:  s.sdkHash,
 		CPU:      req.CPU,
 		ABI:      req.ABI,
@@ -604,9 +692,19 @@ func cloneRequest(req *Request) *Request {
 // enforces bounded compile concurrency and queue depth, compiles if needed,
 // and returns a Response.
 func (s *Service) Build(ctx context.Context, req *Request) *Response {
+	return s.build(ctx, req, nil)
+}
+
+// build implements Build. When slot is non-nil the caller pre-acquired compile-
+// queue capacity (see readAdmittedRequest); the slot is then either transferred
+// to the in-flight leader (released by runInflight) or released on every other
+// path — validation failure, cache hit, or singleflight join (the leader holds
+// its own slot, so a joiner must not retain one).
+func (s *Service) build(ctx context.Context, req *Request, slot *queueSlot) *Response {
 	s.reqs.Add(1)
 	req = cloneRequest(req)
 	if err := ValidateRequest(req); err != nil {
+		slot.done()
 		s.rejected.Add(1)
 		return &Response{
 			ExitCode:    2,
@@ -617,13 +715,21 @@ func (s *Service) Build(ctx context.Context, req *Request) *Response {
 
 	version, failure := s.compilerVersion(ctx, req.Compiler)
 	if failure != nil {
+		slot.done()
 		s.fails.Add(1)
 		return failure
 	}
-	buildID, srcSummary := s.computeBuildID(req, version)
+	bindigest, failure := s.compilerDigest(req.Compiler)
+	if failure != nil {
+		slot.done()
+		s.fails.Add(1)
+		return failure
+	}
+	buildID, srcSummary := s.computeBuildID(req, version, bindigest)
 
 	// Fast path: content-addressed cache hits bypass the compile queue completely.
 	if resp, metaBytes, ok := s.cache.Get(buildID, req); ok {
+		slot.done()
 		s.hits.Add(1)
 		s.maybePublishShared(req, resp, metaBytes)
 		return resp
@@ -639,29 +745,24 @@ func (s *Service) Build(ctx context.Context, req *Request) *Response {
 		fb.waiters++
 		s.inflightMu.Unlock()
 		s.dedups.Add(1)
+		slot.done()
 		return s.awaitInflight(ctx, fb, req, buildID, true)
 	}
 	if resp, metaBytes, ok := s.cache.Get(buildID, req); ok {
 		s.inflightMu.Unlock()
+		slot.done()
 		s.hits.Add(1)
 		s.maybePublishShared(req, resp, metaBytes)
 		return resp
 	}
-	select {
-	case s.queueSem <- struct{}{}:
-		// Admitted into active+queued capacity.
-	default:
-		s.inflightMu.Unlock()
-		s.busy.Add(1)
-		return &Response{
-			ExitCode:    75, // EX_TEMPFAIL
-			BuildID:     buildID,
-			Diagnostics: "a2cc: server busy (compile queue full); retry later\n",
-			Meta: map[string]string{
-				"error":     "busy",
-				"max_jobs":  strconv.Itoa(s.cfg.MaxJobs),
-				"max_queue": strconv.Itoa(s.maxQueue),
-			},
+	if slot == nil {
+		select {
+		case s.queueSem <- struct{}{}:
+			// Admitted into active+queued capacity.
+		default:
+			s.inflightMu.Unlock()
+			s.busy.Add(1)
+			return busyQueueResponse(s, buildID)
 		}
 	}
 	buildCtx, buildCancel := context.WithCancel(s.baseCtx)
@@ -674,7 +775,7 @@ func (s *Service) Build(ctx context.Context, req *Request) *Response {
 	s.wg.Add(1)
 	s.inflightMu.Unlock()
 
-	go s.runInflight(buildCtx, fb, req, buildID, version, srcSummary)
+	go s.runInflight(buildCtx, fb, req, buildID, version, bindigest, srcSummary)
 	return s.awaitInflight(ctx, fb, req, buildID, false)
 }
 
@@ -710,7 +811,7 @@ func (s *Service) awaitInflight(ctx context.Context, fb *inflightBuild, req *Req
 	}
 }
 
-func (s *Service) runInflight(buildCtx context.Context, fb *inflightBuild, req *Request, buildID, version string, srcSummary []SourceFile) {
+func (s *Service) runInflight(buildCtx context.Context, fb *inflightBuild, req *Request, buildID, version, bindigest string, srcSummary []SourceFile) {
 	defer s.wg.Done()
 	defer func() { <-s.queueSem }()
 	defer fb.cancel()
@@ -776,7 +877,7 @@ func (s *Service) runInflight(buildCtx context.Context, fb *inflightBuild, req *
 	}
 
 	s.compiles.Add(1)
-	resp, metaBytes = s.compile(buildCtx, req, buildID, version, srcSummary)
+	resp, metaBytes = s.compile(buildCtx, req, buildID, version, bindigest, srcSummary)
 }
 
 // queueAllowanceExpired reports whether a worker slot acquired at instant now
@@ -784,6 +885,72 @@ func (s *Service) runInflight(buildCtx context.Context, fb *inflightBuild, req *
 // and return the timeout response rather than start a compile, so a slot that
 // becomes ready in the same instant the allowance expires never launches work.
 func queueAllowanceExpired(now, deadline time.Time) bool { return !now.Before(deadline) }
+
+// busyQueueResponse reports compile-queue saturation. buildID is empty when the
+// request was rejected before its identity could be established (pre-decode
+// admission); clients must key retry behavior on ExitCode 75, not BuildID.
+func busyQueueResponse(s *Service, buildID string) *Response {
+	return &Response{
+		ExitCode:    75, // EX_TEMPFAIL
+		BuildID:     buildID,
+		Diagnostics: "a2cc: server busy (compile queue full); retry later\n",
+		Meta: map[string]string{
+			"error":     "busy",
+			"max_jobs":  strconv.Itoa(s.cfg.MaxJobs),
+			"max_queue": strconv.Itoa(s.maxQueue),
+		},
+	}
+}
+
+// readAdmittedRequest implements pre-decode admission for stream transports.
+// It reads only the stream header plus REQ_META, validates metadata, and
+// reserves compile-queue capacity BEFORE any source payload is buffered or
+// decoded — so a saturated server rejects with a clean busy response after
+// consuming only ~KBs, and an oversized request dies with a protocol error and
+// zero scratch writes. On success the returned queueSlot is held; the caller
+// must hand it to build, which transfers it to the in-flight leader or
+// releases it on every other path.
+//
+// A held slot spans the file-body read, so a trickling client can occupy queue
+// capacity up to ReadTimeout; that is the intended backpressure tradeoff, and
+// the timeout bounds it.
+func (s *Service) readAdmittedRequest(r io.Reader) (*Request, *queueSlot, *Response) {
+	lr := io.LimitReader(r, MaxRequestBytes+1)
+	req, err := readRequestMeta(lr)
+	if err != nil {
+		s.rejected.Add(1)
+		return nil, nil, &Response{
+			ExitCode:    2,
+			Diagnostics: "a2cc: protocol error: " + err.Error() + "\n",
+			Meta:        map[string]string{"error": "protocol"},
+		}
+	}
+	if err := ValidateRequestMeta(req); err != nil {
+		s.rejected.Add(1)
+		return nil, nil, &Response{
+			ExitCode:    2,
+			Diagnostics: "a2cc: rejected: " + err.Error() + "\n",
+			Meta:        map[string]string{"error": "rejected"},
+		}
+	}
+	slot := &queueSlot{sem: s.queueSem}
+	select {
+	case s.queueSem <- struct{}{}:
+	default:
+		s.busy.Add(1)
+		return nil, nil, busyQueueResponse(s, "")
+	}
+	if err := readRequestBody(lr, req, MaxRequestBytes); err != nil {
+		slot.done()
+		s.rejected.Add(1)
+		return nil, nil, &Response{
+			ExitCode:    2,
+			Diagnostics: "a2cc: protocol error: " + err.Error() + "\n",
+			Meta:        map[string]string{"error": "protocol"},
+		}
+	}
+	return req, slot, nil
+}
 
 // queueTimeoutResponse is returned when a build cannot obtain a worker within
 // Config.QueueTimeout. It reuses the compile-timeout policy (ExitCode 124,
@@ -811,12 +978,20 @@ func (s *Service) sanitizeDiagnostics(out, jobDir string) string {
 	return strings.ReplaceAll(out, s.cfg.Root+"/", "")
 }
 
-func (s *Service) compile(ctx context.Context, req *Request, buildID, version string, srcSummary []SourceFile) (*Response, []byte) {
+func (s *Service) compile(ctx context.Context, req *Request, buildID, version, bindigest string, srcSummary []SourceFile) (*Response, []byte) {
 	jobDir, err := os.MkdirTemp(s.cfg.TempDir, "a2cc-job-*")
 	if err != nil {
 		return &Response{ExitCode: 1, BuildID: buildID, Diagnostics: "a2cc: mktemp failed\n", Meta: map[string]string{"error": "infrastructure"}}, nil
 	}
-	defer os.RemoveAll(jobDir)
+	defer func() {
+		_ = os.RemoveAll(jobDir)
+		// Reap scratch abandoned by SIGKILLed instances after every build so
+		// leftovers cannot accumulate between restarts; fresh job dirs
+		// (including concurrent builds) are protected by the age filter.
+		if s.cfg.ScratchMaxAge >= 0 {
+			sweepStaleJobDirs(s.cfg.TempDir, s.cfg.ScratchMaxAge)
+		}
+	}()
 	_ = os.Chmod(jobDir, 0o700)
 
 	var compileUnits []string
@@ -991,7 +1166,7 @@ func (s *Service) compile(ctx context.Context, req *Request, buildID, version st
 	// is deterministic. Cache only successful, complete artifact sets.
 	var metaBytes []byte
 	if (!req.WantMap || resp.MapText != "") && (!req.WantAsm || resp.AsmText != "") {
-		metaBytes = s.cache.Put(buildID, jobDir, req, s.sdkHash, srcSummary, resp, zxSize, compileMS)
+		metaBytes = s.cache.Put(buildID, jobDir, req, s.sdkHash, bindigest, srcSummary, resp, zxSize, compileMS)
 	}
 	return resp, metaBytes
 }
@@ -1109,18 +1284,14 @@ func (s *Service) handleStreamConn(ctx context.Context, r io.Reader, w io.Writer
 	if conn != nil {
 		_ = conn.SetReadDeadline(time.Now().Add(s.cfg.ReadTimeout))
 	}
-	req, err := ReadRequest(r)
-	if err != nil {
-		s.rejected.Add(1)
-		resp := &Response{
-			ExitCode:    2,
-			Diagnostics: "a2cc: protocol error: " + err.Error() + "\n",
-			Meta:        map[string]string{"error": "protocol"},
-		}
+	// Pre-decode admission: meta validation plus queue reservation happen
+	// before any source payload is buffered. errResp is already counted.
+	req, slot, errResp := s.readAdmittedRequest(r)
+	if errResp != nil {
 		if conn != nil {
 			_ = conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
 		}
-		return WriteResponse(w, resp, false)
+		return WriteResponse(w, errResp, false)
 	}
 	if conn != nil {
 		// Clear read deadline now that the request has been completely received;
@@ -1136,7 +1307,7 @@ func (s *Service) handleStreamConn(ctx context.Context, r io.Reader, w io.Writer
 	if conn != nil {
 		stopWatch = watchPeerDisconnect(conn, cancel)
 	}
-	resp := s.Build(reqCtx, req)
+	resp := s.build(reqCtx, req, slot)
 	stopWatch()
 	if conn != nil {
 		// Build may have consumed the whole initial window (bounded queue wait +

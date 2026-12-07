@@ -87,13 +87,22 @@ func TestSandboxCacheRecoversFromMissingMount(t *testing.T) {
 				t.Fatalf("restored mount must build the same request: exit=%d cache=%v: %s",
 					recovered.ExitCode, recovered.CacheHit, recovered.Diagnostics)
 			}
-			if failed.ExitCode == 0 || failed.CacheHit || failed.Meta["error"] != "sandbox" {
-				t.Fatalf("missing mount was not reported as a sandbox failure: %+v", failed)
+			// A missing toolchain mount must fail closed. On the cold path the
+			// sandboxed version probe reports "sandbox"; once the probe is warm
+			// (A2-429), the host-side compiler identity digest lstats the
+			// toolchain first and reports "toolchain". Either is a fail-closed
+			// exit-125 with no cache hit; assert the class, not one label.
+			kind := failed.Meta["error"]
+			if failed.ExitCode == 0 || failed.CacheHit || (kind != "sandbox" && kind != "toolchain") {
+				t.Fatalf("missing mount was not reported as a fail-closed sandbox/toolchain failure: %+v", failed)
 			}
 			if strings.Contains(failed.Diagnostics, scratch) {
 				t.Fatalf("host path appeared in client diagnostics: %s", failed.Diagnostics)
 			}
-			if warm && failed.BuildID != recovered.BuildID {
+			// When the failure is caught before computeBuildID (A2-429's warm
+			// host-side identity digest), the failed response has no BuildID;
+			// only compare when the failed attempt reached build-ID computation.
+			if warm && failed.BuildID != "" && failed.BuildID != recovered.BuildID {
 				t.Fatalf("recovery changed the known BuildID: %q != %q", failed.BuildID, recovered.BuildID)
 			}
 			cached := build(helloSrc)
