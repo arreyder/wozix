@@ -84,7 +84,9 @@ func main() {
 		vers := versions(root)
 		check(os.MkdirAll(out, 0o755))
 		var index []Manifest
+		relByName := map[string]string{}
 		for _, p := range s.Packages {
+			relByName[p.Name] = p.Binary
 			bin, err := os.ReadFile(filepath.Join(root, p.Binary))
 			check(err)
 			cv := vers[strings.ReplaceAll(p.Compiler, "-", "_")]
@@ -112,6 +114,14 @@ func main() {
 		sort.Slice(index, func(i, j int) bool { return index[i].Name < index[j].Name })
 		j, _ := json.MarshalIndent(index, "", "  ")
 		check(os.WriteFile(filepath.Join(out, "index.json"), append(j, '\n'), 0o644))
+		relPaths := make([]string, len(index))
+		for i, m := range index {
+			relPaths[i] = relByName[m.Name]
+		}
+		txt, err := os.Create(filepath.Join(out, "index.txt"))
+		check(err)
+		check(writeIndexTxt(txt, index, relPaths))
+		check(txt.Close())
 		fmt.Printf("%d packages -> %s\n", len(index), out)
 	case "list", "info":
 		b, err := os.ReadFile(filepath.Join(out, "index.json"))
