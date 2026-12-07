@@ -85,6 +85,11 @@ func startTCPFixture(ctx context.Context, o *emu.Options, mode string) (*tcpFixt
 func configureNetProfile(o *emu.Options) error {
 	if spec := os.Getenv("A2_TIMELINE"); spec != "" {
 		o.Env = append(o.Env, "A2_TIMELINE="+spec)
+		for _, k := range []string{"A2_TIMELINE_BOOT", "A2_TIMELINE_REGISTERS", "A2_TIMELINE_ALL_BANKS", "A2_TIMELINE_SNAPSHOT", "A2_TIMELINE_SNAPSHOT_EVENTS"} {
+			if v := os.Getenv(k); v != "" {
+				o.Env = append(o.Env, k+"="+v)
+			}
+		}
 	}
 	if window := os.Getenv("A2_NET_PROFILE"); window != "" {
 		first, last, ok := strings.Cut(window, ":")
@@ -155,18 +160,73 @@ func startTCPEcho(ctx context.Context, o *emu.Options) (*tcpFixture, error) {
 		echo.Close()
 		return nil, err
 	}
-	g := netgw.New(netgw.Config{Policy: netgw.Policy{Allow: []netgw.Rule{tcpRule(echo)}}, BufSize: 256, OutSize: 64})
+	var traceMu sync.Mutex
+	var traceBuf strings.Builder
+	traceOn := os.Getenv("A2_TIMELINE") != "" && o.OutDir != ""
+	t0 := time.Now()
+	tracef := func(f string, a ...any) {
+		if !traceOn {
+			return
+		}
+		traceMu.Lock()
+		fmt.Fprintf(&traceBuf, "+%.6fs ", time.Since(t0).Seconds())
+		fmt.Fprintf(&traceBuf, f, a...)
+		traceBuf.WriteByte('\n')
+		traceMu.Unlock()
+	}
+	flushTrace := func() {
+		if !traceOn {
+			return
+		}
+		traceMu.Lock()
+		text := traceBuf.String()
+		traceMu.Unlock()
+		_ = os.WriteFile(filepath.Join(o.OutDir, "netgw.log"), []byte(text), 0o644)
+	}
+	g := netgw.New(netgw.Config{Policy: netgw.Policy{Allow: []netgw.Rule{tcpRule(echo)}}, BufSize: 256, OutSize: 64, Log: tracef})
 	go func() {
 		c, err := l.Accept()
 		if err == nil {
 			stop := context.AfterFunc(ctx, func() { c.Close() })
-			g.Serve(c)
+			var rw io.ReadWriteCloser = c
+			if traceOn {
+				rw = &wireTraceConn{ReadWriteCloser: c, logf: tracef}
+			}
+			g.Serve(rw)
+			flushTrace()
 			stop()
 		}
 	}()
 	useSerialFixture(o, l)
 	o.Keys = strings.ReplaceAll(o.Keys, "@ECHO@", tcpURL(echo))
-	return &tcpFixture{stats: g.Stats, check: checkTCPEchoStats, stop: func() { l.Close(); g.Close(); echo.Close() }}, nil
+	return &tcpFixture{stats: g.Stats, check: func(s netgw.Stats) []string { flushTrace(); return checkTCPEchoStats(s) }, stop: func() { l.Close(); g.Close(); echo.Close(); flushTrace() }}, nil
+}
+
+type wireTraceConn struct {
+	io.ReadWriteCloser
+	logf func(string, ...any)
+}
+
+func (w *wireTraceConn) Read(p []byte) (int, error) {
+	n, err := w.ReadWriteCloser.Read(p)
+	if n > 0 {
+		w.logf("wire<-apple (%dB): % x", n, p[:n])
+	}
+	if err != nil {
+		w.logf("wire<-apple err: %v", err)
+	}
+	return n, err
+}
+
+func (w *wireTraceConn) Write(p []byte) (int, error) {
+	n, err := w.ReadWriteCloser.Write(p)
+	if n > 0 {
+		w.logf("wire->apple (%dB): % x", n, p[:n])
+	}
+	if err != nil {
+		w.logf("wire->apple err: %v", err)
+	}
+	return n, err
 }
 
 func checkTCPEcho(r *emu.Result) []string {
@@ -175,11 +235,71 @@ func checkTCPEcho(r *emu.Result) []string {
 		return []string{err.Error()}
 	}
 	bad := checkNetFiles(r, map[string][]byte{"TMP/ONE": data[:tcpFixtureBytes], "TMP/TWO": data[:tcpFixtureBytes]})
-	stats := regexp.MustCompile(`SSC: \d+ IRQs, 0 overruns, 0 drops`)
-	if len(stats.FindAllString(r.ScreenText(), -1)) != 2 {
-		bad = append(bad, "both TCP clients must report zero SSC overruns and ring drops")
-	}
+	bad = append(bad, checkTCPClientLogs(readTCPClientLogs(r))...)
 	return append(bad, checkBsort(r)...)
+}
+
+// The two TCP clients run concurrently and write their verbose summaries to
+// stderr. On the shared console those writes interleave mid-line ("0 dro" +
+// the other client's text), so a contiguous-string match on the screen
+// falsely failed runs where both transfers were clean (A2-374). The case
+// therefore redirects each client's stdout and stderr to its own file and
+// the check reads those files: one summary per client, never interleaved.
+var tcpClientLogPaths = []string{"TMP/LOG1", "TMP/LOG2"}
+
+var (
+	tcpStatsLine = regexp.MustCompile(`(?m)^anc: tx (\d+) rx (\d+), (\d+) ticks, (\d+) frames$`)
+	tcpSSCLine   = regexp.MustCompile(`(?m)^SSC: (\d+) IRQs, (\d+) overruns, (\d+) drops$`)
+	tcpFailLine  = regexp.MustCompile(`(?m)^anc: .*\(status \d+\)$`)
+)
+
+func readTCPClientLogs(r *emu.Result) map[string]string {
+	logs := map[string]string{}
+	data, err := os.ReadFile(filepath.Join(r.OutDir, "disk.hdv"))
+	if err != nil {
+		return logs
+	}
+	disk := &prodos.Image{Data: data}
+	files, err := disk.Walk()
+	if err != nil {
+		return logs
+	}
+	for _, path := range tcpClientLogPaths {
+		if text, ok := readDiskText(disk, files, path); ok {
+			logs[path] = text
+		}
+	}
+	return logs
+}
+
+// checkTCPClientLogs fails closed: each client log must exist, hold exactly
+// one well-formed transfer summary and one SSC counter line with zero
+// overruns and zero ring drops, and no error line. A truncated, duplicated
+// or garbled line is a failure, never a pass.
+func checkTCPClientLogs(logs map[string]string) []string {
+	var bad []string
+	for _, path := range tcpClientLogPaths {
+		text, ok := logs[path]
+		if !ok {
+			bad = append(bad, path+" was not written")
+			continue
+		}
+		if m := tcpFailLine.FindString(text); m != "" {
+			bad = append(bad, fmt.Sprintf("%s: client failed: %q", path, m))
+		}
+		if n := len(tcpStatsLine.FindAllString(text, -1)); n != 1 {
+			bad = append(bad, fmt.Sprintf("%s: want exactly one transfer summary, found %d", path, n))
+		}
+		ssc := tcpSSCLine.FindAllStringSubmatch(text, -1)
+		if len(ssc) != 1 {
+			bad = append(bad, fmt.Sprintf("%s: want exactly one SSC counter line, found %d", path, len(ssc)))
+			continue
+		}
+		if ssc[0][2] != "0" || ssc[0][3] != "0" {
+			bad = append(bad, fmt.Sprintf("%s: SSC reports %s overruns, %s drops (want 0, 0)", path, ssc[0][2], ssc[0][3]))
+		}
+	}
+	return bad
 }
 
 type tickProbe struct {

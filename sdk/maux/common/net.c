@@ -30,6 +30,7 @@
 #define FRAME_GAP 180u           /* no reply progress for three seconds */
 #define FRAME_ATTEMPTS 2
 #define LOCK_TIMEOUT 3600u       /* wait for a per-frame lock handoff */
+#define LOCK_EXPIRE_TICKS 16u    /* kernel NET_EXPIRE handoff window */
 #define STREAM_TIMEOUT 1800u     /* maximum wait for remote progress */
 #define ST_OK 1
 #define ST_EOF 136
@@ -61,6 +62,23 @@ static int serial_call(unsigned char op, unsigned char arg)
     return r & 0x100 ? maux_fail((unsigned char)r) : (int)r;
 }
 
+static int now_ticks(unsigned long *out)
+{
+    static unsigned char tb[5];
+    void *parm[1];
+    unsigned char e;
+    parm[0] = tb;
+    if ((e = maux_syscall(SYS_TICK, parm)) != 0)
+        return maux_fail(e);
+    if (tb[0] == 0 || tb[0] == 3) {
+        errno = ENOSYS;
+        return -1;
+    }
+    *out = (unsigned long)tb[1] | ((unsigned long)tb[2] << 8)
+           | ((unsigned long)tb[3] << 16) | ((unsigned long)tb[4] << 24);
+    return 0;
+}
+
 static int timeout(void)
 {
     lasterr = ST_TIMEOUT;
@@ -68,35 +86,73 @@ static int timeout(void)
     return -1;
 }
 
+static int sleep_tick1(unsigned long now)
+{
+    unsigned long dl = now + 1UL;
+    unsigned char e = maux_syscall(SYS_SLPUNTIL, &dl);
+    return e ? maux_fail(e) : 0;
+}
+
 static int pause_until(unsigned start, unsigned ticks)
 {
-    if ((unsigned)((unsigned)clock() - start) >= ticks)
+    unsigned long now;
+    if (now_ticks(&now) < 0)
+        return -1;
+    if ((unsigned)((unsigned)now - start) >= ticks)
         return timeout();
-    return usleep(16000UL);         /* one scheduler tick */
+    return sleep_tick1(now);
+}
+
+static int lock_timed(unsigned long deadline)
+{
+    unsigned char parm[6];
+    unsigned r;
+    parm[0] = NET_LOCK;
+    parm[1] = 1;
+    parm[2] = (unsigned char)deadline;
+    parm[3] = (unsigned char)(deadline >> 8);
+    parm[4] = (unsigned char)(deadline >> 16);
+    parm[5] = (unsigned char)(deadline >> 24);
+    r = maux_syscall_a(SYS_NET, parm);
+    return r & 0x100 ? maux_fail((unsigned char)r) : (int)r;
 }
 
 static int lock_line(void)
 {
     int saved, contended = 0;
-    clock_t now = clock();
-    if (now == (clock_t)-1)
+    unsigned long start, now, rem, step;
+    if (now_ticks(&start) < 0)
         return -1;
-    while (serial_call(NET_LOCK, 0) < 0) {
+    if (serial_call(NET_LOCK, 0) != 0) {
         if (OSERROR != MAUX_ERR_AGAIN)
             return -1;
         contended = 1;
-        if (pause_until((unsigned)now, LOCK_TIMEOUT) < 0) {
-            saved = errno;
-            serial_call(NET_UNWAIT, 0);
-            errno = saved;
-            return -1;
+        for (;;) {
+            if (now_ticks(&now) < 0)
+                goto abort_wait;
+            if (now - start >= (unsigned long)LOCK_TIMEOUT) {
+                timeout();
+                goto abort_wait;
+            }
+            rem = (unsigned long)LOCK_TIMEOUT - (now - start);
+            step = rem < (unsigned long)LOCK_EXPIRE_TICKS ? rem : (unsigned long)LOCK_EXPIRE_TICKS;
+            if (lock_timed(now + step) == 0)
+                break;
+            if (OSERROR != MAUX_ERR_AGAIN)
+                goto abort_wait;
         }
     }
     /* Long paced replies otherwise hold the SSC while all the other
      * clients wait. Keep normal frames for idle and lightly loaded lines. */
-    if (contended && read_limit > CONTENDED_READ && (unsigned)((unsigned)clock() - (unsigned)now) >= SLOW_HANDOFF)
+    if (contended && read_limit > CONTENDED_READ
+        && now_ticks(&now) == 0 && now - start >= (unsigned long)SLOW_HANDOFF)
         read_limit = CONTENDED_READ;
     return 0;
+abort_wait:
+    saved = errno;
+    serial_call(NET_UNWAIT, 0);
+    errno = saved;
+    return -1;
 }
 
 static int init_line(void)
@@ -146,6 +202,12 @@ static int putb(unsigned char b)
     return 0;
 }
 
+static int yield_intr(void)
+{
+    unsigned long now;
+    return now_ticks(&now) < 0 ? -1 : sleep_tick1(now);
+}
+
 static int send_frame(unsigned char len)
 {
     unsigned char i, b;
@@ -153,7 +215,7 @@ static int send_frame(unsigned char len)
         return -1;
     for (i = 0; i < len; ++i) {
         /* Give caught signals a delivery point during a long send. */
-        if (maux_intr_hook && !(i & 31) && usleep(1) < 0)
+        if (maux_intr_hook && !(i & 31) && yield_intr() < 0)
             return -1;
         b = tx[i];
         if (b == FRAME_FLAG || b == FRAME_ESC || b == 0x11 || b == 0x13 || b == FRAME_CREDIT) {
@@ -179,23 +241,41 @@ static int receive_frame(unsigned char cmd, unsigned char id, unsigned char wind
 {
     unsigned char in = 0, esc = 0, count = 0, b, i;
     unsigned char outstanding = window;
-    unsigned start = (unsigned)clock(), progress = start, now, crc;
+    unsigned long start, progress, now, dl, end_dl;
+    unsigned crc;
     int avail, n;
     static unsigned char chunk[MAX_REPLY_WINDOW]; /* bounded interrupt-masked read */
+    if (now_ticks(&start) < 0)
+        return -1;
+    progress = start;
+    end_dl = start + (unsigned long)FRAME_TIMEOUT;
     if (send_credits(window) < 0)
         return -1;
     for (;;) {
         avail = serial_call(NET_AVAIL, 0);
         if (avail < 0)
             return -1;
-        now = (unsigned)clock();
-        if ((unsigned)(now - start) >= FRAME_TIMEOUT || (unsigned)(now - progress) >= FRAME_GAP)
-            return timeout();
         if (!avail) {
-            if (usleep(16000UL) < 0)
+            if (now_ticks(&now) < 0)
                 return -1;
-            continue;
+            if (now - start >= (unsigned long)FRAME_TIMEOUT
+                || now - progress >= (unsigned long)FRAME_GAP)
+                return timeout();
+            dl = progress + (unsigned long)FRAME_GAP;
+            if (end_dl - now < dl - now)
+                dl = end_dl;
+            if (!dl)
+                dl = 1UL;
+            avail = maux_poll(MAUX_POLL_FD(rxfd), dl);
+            if (avail < 0)
+                return -1;
+            if (!avail)
+                return timeout();
         }
+        if (now_ticks(&now) < 0)
+            return -1;
+        if (now - start >= (unsigned long)FRAME_TIMEOUT)
+            return timeout();
         progress = now;
         n = read(rxfd, chunk, sizeof chunk);
         if (n < 0)

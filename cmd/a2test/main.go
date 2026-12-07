@@ -517,7 +517,7 @@ var emuCases = []emuCase{
 		Post:  checkNetConcurrent},
 	{Name: "maux-tcp", Frames: 13500, Disk: "build/disks/maux-pool.po", TCPGW: "echo",
 		Env:   []string{"A2_CAPS=off", "A2_KEY_DELAY=1200", "A2_POST_FRAMES=6000", "A2_SSC_IRQ=on"},
-		Keys:  "lctcp ticks > /tmp/base\r{w:480}anc -v @ECHO@ /tmp/netin /tmp/one > /tmp/log1 &\r{w:60}lanc -v @ECHO@ /tmp/netin /tmp/two > /tmp/log2 &\r{w:60}lctcp ticks > /tmp/ticks &\r{w:0}lbsort -v /tmp/w1 > /tmp/w1s\r",
+		Keys:  "lctcp ticks > /tmp/base\r{w:480}anc -v @ECHO@ /tmp/netin /tmp/one > /tmp/log1 2>&1 &\r{w:60}lanc -v @ECHO@ /tmp/netin /tmp/two > /tmp/log2 2>&1 &\r{w:60}lctcp ticks > /tmp/ticks &\r{w:0}lbsort -v /tmp/w1 > /tmp/w1s\r",
 		Speed: 4,
 		Post:  checkTCPEcho},
 	{Name: "maux-tcp-lifecycle", Frames: 4800, Disk: "build/disks/maux-pool.po", TCPGW: "life",
@@ -700,9 +700,13 @@ func mauxBanksCase(n int) emuCase {
 	if n < 128 {
 		env = append(env, fmt.Sprintf("A2_RW_BANKS=%d", n))
 	}
-	return emuCase{Name: fmt.Sprintf("maux-banks-%d", n), Frames: 900 + 300*k, Disk: "build/disks/maux-patched.po",
+	// `wc` is run once first so the pipeline's wc spawn is a warm lazy-free
+	// hit (no file load). A cold, preemptible wc load (patch 0013) otherwise
+	// lets ps scan the process table before wc's PCB exists: ps then lists one
+	// process fewer (A2-371), a test race rather than a bank leak.
+	return emuCase{Name: fmt.Sprintf("maux-banks-%d", n), Frames: 1050 + 300*k, Disk: "build/disks/maux-patched.po",
 		Env:  env,
-		Keys: strings.Repeat("sleep 300 &\r", k) + "ps | wc -l\r{w:900}" + strings.Repeat("sleep 300 &\r", 3) + "echo BANKS-DONE\r",
+		Keys: "wc -l </dev/null\r{w:150}" + strings.Repeat("sleep 300 &\r", k) + "ps | wc -l\r{w:900}" + strings.Repeat("sleep 300 &\r", 3) + "echo BANKS-DONE\r",
 		Post: func(r *emu.Result) []string {
 			txt := r.ScreenText()
 			var bad []string

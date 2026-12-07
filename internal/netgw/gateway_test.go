@@ -566,3 +566,86 @@ func TestReadEOFStillAllowsTCPWrite(t *testing.T) {
 		t.Fatal("peer did not see local FIN")
 	}
 }
+
+func TestServeCreditAndUnsentAccounting(t *testing.T) {
+	g := newGW(t, Config{Policy: local})
+	apple, gw := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		g.Serve(gw)
+	}()
+	defer func() {
+		apple.Close()
+		<-done
+	}()
+
+	req1 := Encode(Frame{Svc: SvcNet, Pid: 3, Seq: 1, Cmd: CmdHello})
+	if _, err := apple.Write(req1); err != nil {
+		t.Fatal(err)
+	}
+	// Drain full HELLO reply one credit at a time.
+	var dec Decoder
+	var hello *Frame
+	var helloWireLen uint64
+	for hello == nil {
+		if _, err := apple.Write([]byte{Credit}); err != nil {
+			t.Fatal(err)
+		}
+		var b [1]byte
+		if _, err := io.ReadFull(apple, b[:]); err != nil {
+			t.Fatal(err)
+		}
+		helloWireLen++
+		var err error
+		hello, err = dec.Feed(b[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	deadline := time.Now().Add(time.Second)
+	for g.Stats().PendingUnsent != 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if s := g.Stats(); s.Credits != helloWireLen || s.ReplyBytes != helloWireLen || s.PendingUnsent != 0 {
+		t.Fatalf("after full HELLO: %+v (want credits=replyBytes=%d, pendingUnsent=0)", s, helloWireLen)
+	}
+
+	// Send STATS request, grant 3 credits (partial reply), then supersede with replay.
+	req2 := Encode(Frame{Svc: SvcNet, Pid: 3, Seq: 2, Cmd: CmdStats, Epoch: hello.Epoch})
+	if _, err := apple.Write(req2); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if _, err := apple.Write([]byte{Credit}); err != nil {
+			t.Fatal(err)
+		}
+		var b [1]byte
+		if _, err := io.ReadFull(apple, b[:]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Supersede with replay of seq 2 and grant 2 credits, then close wire.
+	if _, err := apple.Write(req2); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := apple.Write([]byte{Credit}); err != nil {
+			t.Fatal(err)
+		}
+		var b [1]byte
+		if _, err := io.ReadFull(apple, b[:]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	apple.Close()
+	<-done
+
+	s := g.Stats()
+	if s.Credits != helloWireLen+5 || s.ReplyBytes != helloWireLen+5 {
+		t.Fatalf("credits/replyBytes mismatch: %+v", s)
+	}
+	if s.PendingUnsent == 0 {
+		t.Fatalf("expected non-zero PendingUnsent from superseded and closed partial replies: %+v", s)
+	}
+}

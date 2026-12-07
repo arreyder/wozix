@@ -155,6 +155,7 @@ func (c *Config) defaults() {
 type Stats struct {
 	Requests, Replays, BadFrames, Opens, Denied, IdleClosed, Resets uint64
 	BytesToApple, BytesFromApple                                    uint64
+	Credits, ReplyBytes, PendingUnsent                              uint64
 	Active                                                          int
 	MaxActive                                                       int
 	MaxRxBuffered, MaxTxBuffered                                    uint64
@@ -200,10 +201,14 @@ type Gateway struct {
 	downTill  time.Time
 	stop      chan struct{}
 	closed    bool
-	toApple   atomic.Uint64
-	fromApp   atomic.Uint64
-	maxRx     atomic.Uint64
-	maxTx     atomic.Uint64
+	toApple    atomic.Uint64
+	fromApp    atomic.Uint64
+	credits    atomic.Uint64
+	replyBytes atomic.Uint64
+	unsent     atomic.Uint64
+	inFlight   atomic.Uint64
+	maxRx      atomic.Uint64
+	maxTx      atomic.Uint64
 }
 
 // New starts a gateway (and its idle reaper; Close stops it).
@@ -313,6 +318,8 @@ func (g *Gateway) Stats() Stats {
 	s := g.stats
 	s.Active = len(g.conns)
 	s.BytesToApple, s.BytesFromApple = g.toApple.Load(), g.fromApp.Load()
+	s.Credits, s.ReplyBytes = g.credits.Load(), g.replyBytes.Load()
+	s.PendingUnsent = g.unsent.Load() + g.inFlight.Load()
 	s.MaxRxBuffered, s.MaxTxBuffered = g.maxRx.Load(), g.maxTx.Load()
 	return s
 }
@@ -875,25 +882,59 @@ func (g *Gateway) Serve(rw io.ReadWriteCloser) error {
 	defer rw.Close()
 	reader := bufio.NewReader(rw)
 	var pending []byte
+	var pendingReq *Frame
+	var pendingLen, txCredits, txWritten int
 	var generation uint32
 	var paused, credit bool
-	dec := &Decoder{Flow: func(xon bool) { paused = !xon }}
+	defer func() {
+		if len(pending) > 0 {
+			g.unsent.Add(uint64(len(pending)))
+			g.inFlight.Store(0)
+			if pendingReq != nil {
+				g.logf("serve close unsent: pid %d seq %d cmd %c conn %d sent %d/%d unsent %d credits %d paused %v",
+					pendingReq.Pid, pendingReq.Seq, pendingReq.Cmd, pendingReq.Conn, txWritten, pendingLen, len(pending), txCredits, paused)
+			}
+		}
+	}()
+	dec := &Decoder{Flow: func(xon bool) {
+		paused = !xon
+		g.logf("serve flow: xon=%v pending=%d", xon, len(pending))
+	}}
 	for {
 		b, err := reader.ReadByte()
 		if err != nil {
 			return err
 		}
 		if b == Credit {
+			g.credits.Add(1)
+			txCredits++
 			credit = true
 		} else if f, err := dec.Feed(b); err != nil {
 			g.mu.Lock()
 			g.stats.BadFrames++
 			g.mu.Unlock()
+			g.logf("serve bad frame byte=%02x", b)
 		} else if f != nil {
-			pending, paused, credit = nil, false, false
+			if len(pending) > 0 {
+				g.unsent.Add(uint64(len(pending)))
+				if pendingReq != nil {
+					g.logf("serve superseded: pid %d seq %d cmd %c conn %d sent %d/%d unsent %d credits %d paused %v -> by pid %d seq %d cmd %c conn %d",
+						pendingReq.Pid, pendingReq.Seq, pendingReq.Cmd, pendingReq.Conn, txWritten, pendingLen, len(pending), txCredits, paused,
+						f.Pid, f.Seq, f.Cmd, f.Conn)
+				}
+			}
+			pending, pendingReq, pendingLen, txCredits, txWritten = nil, nil, 0, 0, 0
+			paused, credit = false, false
+			g.inFlight.Store(0)
 			if r, ok := g.Handle(f); ok {
 				pending = Encode(r)
+				reqCopy := *f
+				pendingReq = &reqCopy
+				pendingLen = len(pending)
 				generation = r.Epoch
+				g.inFlight.Store(uint64(len(pending)))
+				g.logf("serve req: pid %d seq %d cmd %c conn %d reply_len %d status %d",
+					f.Pid, f.Seq, f.Cmd, f.Conn, pendingLen, r.Payload[0])
 			}
 		}
 		if credit && !paused && len(pending) > 0 {
@@ -901,14 +942,23 @@ func (g *Gateway) Serve(rw io.ReadWriteCloser) error {
 			stale := generation != g.epoch
 			g.mu.Unlock()
 			if stale {
+				g.unsent.Add(uint64(len(pending)))
 				pending = nil
+				g.inFlight.Store(0)
 				continue
 			}
 			if _, err := rw.Write(pending[:1]); err != nil {
 				return err
 			}
+			g.replyBytes.Add(1)
+			txWritten++
 			pending = pending[1:]
+			g.inFlight.Store(uint64(len(pending)))
 			credit = false
+			if len(pending) == 0 && pendingReq != nil {
+				g.logf("serve done: pid %d seq %d cmd %c conn %d sent %d/%d credits %d",
+					pendingReq.Pid, pendingReq.Seq, pendingReq.Cmd, pendingReq.Conn, txWritten, pendingLen, txCredits)
+			}
 		}
 	}
 }

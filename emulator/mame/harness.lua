@@ -247,6 +247,24 @@ end
 -- Every range is a write tap. The address and bank disambiguate arrays and
 -- per-process marks. Buffer the file so the host does not flush on each tick.
 local timeline_registers = os.getenv("A2_TIMELINE_REGISTERS") == "1"
+-- Opt-in test-only snapshots: fields NAME:ADDR, and a comma-separated set
+-- of timeline event names. Addresses must be ordinary main RAM; callbacks
+-- run before the triggering write commits, so its data is in the base row.
+local snapshot_spec = os.getenv("A2_TIMELINE_SNAPSHOT")
+local snapshot_on = os.getenv("A2_TIMELINE_SNAPSHOT_EVENTS") or ""
+local snapshot_fields, snapshot_events = {}, {}
+if snapshot_spec and snapshot_spec ~= "" then
+  if not timeline_spec then error("A2_TIMELINE_SNAPSHOT requires A2_TIMELINE") end
+  for field in snapshot_spec:gmatch("[^,]+") do
+    local name, addr = field:match("^([%w_]+):(%x+)$")
+    if not name then error("A2_TIMELINE_SNAPSHOT wants NAME:HEXADDR") end
+    addr = tonumber(addr, 16)
+    if addr < 0x200 or addr >= 0xc000 then error("snapshot needs main RAM $0200-$BFFF") end
+    snapshot_fields[#snapshot_fields + 1] = { name = name, addr = addr }
+  end
+  for name in snapshot_on:gmatch("[^,]+") do snapshot_events[name] = true end
+  if not next(snapshot_events) then error("A2_TIMELINE_SNAPSHOT_EVENTS required") end
+end
 local function timeline_event(name, addr, data)
   timeline:write(string.format("%.9f\t%s\t%04x\t%02x\t%02x\t%04x",
     machine.time:as_double(), name, addr, data & 0xff, rwbank, cpu.state["PC"].value))
@@ -255,6 +273,17 @@ local function timeline_event(name, addr, data)
       cpu.state["A"].value, cpu.state["X"].value, cpu.state["Y"].value, cpu.state["P"].value))
   end
   timeline:write("\n")
+end
+local function timeline_snapshot(trigger)
+  if not snapshot_events[trigger] then return end
+  -- RAMRD aux would read a process's bank rather than the kernel globals.
+  if (mem:read_u8(0xc013) & 0x80) ~= 0 then
+    timeline_event("snap_invalid_ramrd", 0xc013, 0x80)
+    return
+  end
+  for _, field in ipairs(snapshot_fields) do
+    timeline_event("snap_" .. trigger .. "_" .. field.name, field.addr, mem:read_u8(field.addr))
+  end
 end
 if timeline_spec then
   timeline_active = os.getenv("A2_TIMELINE_BOOT") == "1"
@@ -276,6 +305,7 @@ if timeline_spec then
         if timeline_active and (not pc_filter or cpu.state["PC"].value == pc_filter)
           and (timeline_all_banks or first >= 0xc000 or (mem:read_u8(bank_status) & 0x80) == 0) then
           timeline_event(name, offset, data)
+          timeline_snapshot(name)
         end
       end)
   end
@@ -404,8 +434,8 @@ end
 A2_MARK_TAP = mem:install_write_tap(mark_addr, mark_addr, "a2lab_marks",
   function(offset, data, mask)
     local v = data & 0xff
-    if timeline and (v == 201 or v == 205) then timeline_active = true end
-    if timeline_active and v >= 201 and v <= 210 then timeline_event("mark", offset, v) end
+    if timeline and (v == 201 or v == 205 or v == 221) then timeline_active = true end
+    if timeline_active and v >= 201 and v <= 240 then timeline_event("mark", offset, v) end
     if prof_path and v == prof_start_mark then prof_on(v) end
     if prof_path and v == prof_stop_mark then prof_off() end
     if v ~= 0 then
