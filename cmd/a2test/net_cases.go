@@ -85,6 +85,11 @@ func startTCPFixture(ctx context.Context, o *emu.Options, mode string) (*tcpFixt
 func configureNetProfile(o *emu.Options) error {
 	if spec := os.Getenv("A2_TIMELINE"); spec != "" {
 		o.Env = append(o.Env, "A2_TIMELINE="+spec)
+		for _, k := range []string{"A2_TIMELINE_BOOT", "A2_TIMELINE_REGISTERS", "A2_TIMELINE_ALL_BANKS", "A2_TIMELINE_SNAPSHOT", "A2_TIMELINE_SNAPSHOT_EVENTS"} {
+			if v := os.Getenv(k); v != "" {
+				o.Env = append(o.Env, k+"="+v)
+			}
+		}
 	}
 	if window := os.Getenv("A2_NET_PROFILE"); window != "" {
 		first, last, ok := strings.Cut(window, ":")
@@ -155,18 +160,73 @@ func startTCPEcho(ctx context.Context, o *emu.Options) (*tcpFixture, error) {
 		echo.Close()
 		return nil, err
 	}
-	g := netgw.New(netgw.Config{Policy: netgw.Policy{Allow: []netgw.Rule{tcpRule(echo)}}, BufSize: 256, OutSize: 64})
+	var traceMu sync.Mutex
+	var traceBuf strings.Builder
+	traceOn := os.Getenv("A2_TIMELINE") != "" && o.OutDir != ""
+	t0 := time.Now()
+	tracef := func(f string, a ...any) {
+		if !traceOn {
+			return
+		}
+		traceMu.Lock()
+		fmt.Fprintf(&traceBuf, "+%.6fs ", time.Since(t0).Seconds())
+		fmt.Fprintf(&traceBuf, f, a...)
+		traceBuf.WriteByte('\n')
+		traceMu.Unlock()
+	}
+	flushTrace := func() {
+		if !traceOn {
+			return
+		}
+		traceMu.Lock()
+		text := traceBuf.String()
+		traceMu.Unlock()
+		_ = os.WriteFile(filepath.Join(o.OutDir, "netgw.log"), []byte(text), 0o644)
+	}
+	g := netgw.New(netgw.Config{Policy: netgw.Policy{Allow: []netgw.Rule{tcpRule(echo)}}, BufSize: 256, OutSize: 64, Log: tracef})
 	go func() {
 		c, err := l.Accept()
 		if err == nil {
 			stop := context.AfterFunc(ctx, func() { c.Close() })
-			g.Serve(c)
+			var rw io.ReadWriteCloser = c
+			if traceOn {
+				rw = &wireTraceConn{ReadWriteCloser: c, logf: tracef}
+			}
+			g.Serve(rw)
+			flushTrace()
 			stop()
 		}
 	}()
 	useSerialFixture(o, l)
 	o.Keys = strings.ReplaceAll(o.Keys, "@ECHO@", tcpURL(echo))
-	return &tcpFixture{stats: g.Stats, check: checkTCPEchoStats, stop: func() { l.Close(); g.Close(); echo.Close() }}, nil
+	return &tcpFixture{stats: g.Stats, check: func(s netgw.Stats) []string { flushTrace(); return checkTCPEchoStats(s) }, stop: func() { l.Close(); g.Close(); echo.Close(); flushTrace() }}, nil
+}
+
+type wireTraceConn struct {
+	io.ReadWriteCloser
+	logf func(string, ...any)
+}
+
+func (w *wireTraceConn) Read(p []byte) (int, error) {
+	n, err := w.ReadWriteCloser.Read(p)
+	if n > 0 {
+		w.logf("wire<-apple (%dB): % x", n, p[:n])
+	}
+	if err != nil {
+		w.logf("wire<-apple err: %v", err)
+	}
+	return n, err
+}
+
+func (w *wireTraceConn) Write(p []byte) (int, error) {
+	n, err := w.ReadWriteCloser.Write(p)
+	if n > 0 {
+		w.logf("wire->apple (%dB): % x", n, p[:n])
+	}
+	if err != nil {
+		w.logf("wire->apple err: %v", err)
+	}
+	return n, err
 }
 
 func checkTCPEcho(r *emu.Result) []string {
