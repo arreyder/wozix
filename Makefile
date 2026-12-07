@@ -431,13 +431,14 @@ $(BIN)/maux-llvm/cdiag.bin: apps/maux/cdiag.c apps/maux/cdiag_asm.S $(MAUX_SDK)/
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Os -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/cdiag.c apps/maux/cdiag_asm.S
 
-MAUX_COMMISH_LLVM_APPS := cdiag cpipeleak cmemstress filestress polltest pollstress ctrunc free uptime ups stat netstat msh
+MAUX_COMMISH_LLVM_APPS := cdiag cpipeleak cmemstress filestress polltest pollstress ctrunc free uptime ups stat netstat msh ipcbench
 .PHONY: commish-disks
 commish-disks: $(DISKS)/hwprobe.po $(DISKS)/maux-commish.po ## Standalone physical commissioning diagnostics images (NMOS hwprobe + native maux-commish)
 $(DISKS)/maux-commish.po: $(DISKS)/maux-patched.po \
 	$(BIN)/asm/hwprobe.sys $(BIN)/asm/bankprobe.sys $(BIN)/asm/ramtest.sys $(BIN)/firmware/romdump.sys \
 	$(foreach a,$(MAUX_COMMISH_LLVM_APPS),$(BIN)/maux-llvm/$(a).bin) \
-	$(BIN)/maux/cbank.bin $(BIN)/maux-llvm/cbank.bin \
+	$(BIN)/maux/cbank.bin $(BIN)/maux-llvm/cbank.bin $(BIN)/maux/ctrunc.bin \
+	$(BIN)/maux-llvm/ctcp.bin \
 	$(NETD_BUILD)/netprobe.bin scripts/commish.msh $(TOOLS)/a2disk
 	cp $< $@.tmp
 	$(TC)/bin/acx import -d $@.tmp --raw -t SYS -a 0x2000 -n HWPROBE.SYS $(BIN)/asm/hwprobe.sys >/dev/null
@@ -448,6 +449,8 @@ $(DISKS)/maux-commish.po: $(DISKS)/maux-patched.po \
 	  $(TC)/bin/acx import -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n $$a $(BIN)/maux-llvm/$$a.bin >/dev/null || exit 1; done
 	$(TC)/bin/acx import -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n cbank $(BIN)/maux/cbank.bin >/dev/null
 	$(TC)/bin/acx import -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n lcbank $(BIN)/maux-llvm/cbank.bin >/dev/null
+	$(TC)/bin/acx import -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n cctrunc $(BIN)/maux/ctrunc.bin >/dev/null
+	$(TC)/bin/acx import -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n lctcp $(BIN)/maux-llvm/ctcp.bin >/dev/null
 	$(TC)/bin/acx import -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n netprobe $(NETD_BUILD)/netprobe.bin >/dev/null
 	$(TC)/bin/acx import -d $@.tmp --raw -t TXT --dir=ETC -n COMMISH.SH scripts/commish.msh >/dev/null
 	$(TOOLS)/a2disk normalize $@.tmp
