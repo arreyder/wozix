@@ -524,6 +524,11 @@ $(BIN)/firmware/a2mon-ssc-streams-s%.bin: $(TCP_SOURCES) firmware/a2mon/hs.inc f
 .PHONY: stream-firmware packet-adapter-test
 stream-firmware: $(SSC_STREAM_IMAGE) ## Build and check the isolated native TCP stream benchmark monitor
 	python3 scripts/check-ssc-native-layout.py $(SSC_STREAM_IMAGE)
+# A2-446: the stream firmware is part of the standard 11-image *-s2.bin set
+# checked by scripts/test-physical-slot-guards.sh. A separate prerequisite
+# line keeps the shared firmware and emulator-test rules untouched, and
+# stream-firmware remains standalone.
+firmware: $(SSC_STREAM_IMAGE)
 emulator-test: $(BIN)/firmware/a2mon-ssc-streams-s3.bin
 $(BIN)/firmware/packet-adapter-test: firmware/net/packet-adapter-test.s firmware/net/packet-adapter.s firmware/net/ipv4.inc firmware/net/tcp.inc firmware/net/tcp-replay.inc firmware/net/stream-bench.inc
 	@mkdir -p $(@D)
