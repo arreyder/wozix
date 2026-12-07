@@ -18,6 +18,12 @@ export A2_SERIAL_LOCK
 trap 'rm -f "$A2_SERIAL_LOCK"' EXIT INT TERM
 cd "$REPO_ROOT"
 
+# A2-459: the guard suite needs all 11 *-s2.bin, but the gate's `stage build`
+# runs with the default SSC_SLOT=3. Build the owner-iie firmware here so this
+# helper passes on a fresh checkout too (~0.2 s no-op when already built).
+echo "== host-scripts: mame-target firmware =="
+make MACHINE_PROFILE=mame-target firmware stream-firmware
+
 echo "== host-scripts: slot guards =="
 echo "SKIP: scripts/test-physical-slot-guards.sh (excluded from public repo: private lab infrastructure)"
 echo "== host-scripts: compiler stamp =="
