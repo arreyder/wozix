@@ -20,7 +20,7 @@ for a 24-pin `28C16A-25/P` EEPROM in an Apple II Super Serial Card.
 3. Send `A2PXE1\r\n`; poll RX with a ~2 s timeout, aborting on any key (`$C000` bit 7).
 4. Receive a framed image, verify CRC-16/CCITT-FALSE, reply `OK\r\n` (or `ERR\r\n`),
    `BIT $CFFF` (deselect the expansion ROM) and `JMP (entry_addr)`.
-5. On timeout / key / CRC error: `BIT $CFFF` and `JMP $E000` (Applesoft warm return).
+5. On ~2 s timeout / key (with `BIT $C010` strobe clear) / magic / CRC error:\n   `BIT $CFFF` and `JMP $E000` (Applesoft warm return). `rxbyte` has a bounded\n   ~1 s inter-byte timeout so a mid-transfer host drop falls back cleanly.
 
 ## Wire frame (host → card)
 

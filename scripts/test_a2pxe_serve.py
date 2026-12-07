@@ -22,13 +22,26 @@ spec.loader.exec_module(a2pxe)
 
 class TestRom(unittest.TestCase):
     def test_exactly_2048_bytes_and_signature(self):
-        b = open(ROM, "rb").read()
+        with open(ROM, "rb") as f:
+            b = f.read()
         self.assertEqual(len(b), 2048)
         # Apple II autostart signature at the slot page $Cn01/$Cn03/$Cn05/$Cn07
         self.assertEqual([b[0x701], b[0x703], b[0x705], b[0x707]], [0x20, 0x00, 0x03, 0x00])
-        self.assertEqual(b[0x700:0x703], bytes([0x4C, 0x20, 0xC8]))  # JMP $C820
+        self.assertEqual(b[0x700:0x702], bytes([0xA2, 0x20]))    # $Cn00: LDX #$20 (signature stub)
         self.assertEqual(b[0x7FF], 0x00)                              # $CnFF clean
         self.assertIn(b"A2PXE1", b)
+
+    def test_slot_page_stub_bytes(self):
+        with open(ROM, "rb") as f:
+            b = f.read()
+        # $Cn00..$Cn07: executable signature (LDX #$20 / LDY #$00 / LDX #$03 / LDX #$00)
+        self.assertEqual(b[0x700:0x708], bytes([0xA2, 0x20, 0xA0, 0x00, 0xA2, 0x03, 0xA2, 0x00]))
+        self.assertEqual(b[0x708:0x70B], bytes([0x2C, 0xFF, 0xCF]))   # BIT $CFFF
+        self.assertEqual(b[0x70B:0x70E], bytes([0x20, 0x58, 0xFF]))   # JSR $FF58
+        self.assertEqual(b[0x70E], 0xBA)                              # TSX
+        self.assertEqual(b[0x70F:0x712], bytes([0xBD, 0x00, 0x01]))   # LDA $0100,X
+        self.assertEqual(b[0x712:0x716], bytes([0x0A, 0x0A, 0x0A, 0x0A]))  # 4x ASL A
+        self.assertEqual(b[0x718:0x71B], bytes([0x4C, 0x20, 0xC8]))   # JMP $C820
 
     def test_reassembles_clean(self):
         import subprocess
@@ -111,6 +124,44 @@ class TestPtyHandshake(unittest.TestCase):
     def test_corrupted_frame_gets_err(self):
         rc, _ = _drive_pty(b"payload", "corrupt", 3.0)
         self.assertEqual(rc, "err")
+
+    def test_multipage_starfield_sized_payload(self):
+        # 1,714 B (starfield.bin size) at $4000 spans multiple 256-byte pages.
+        payload = bytes((i * 5 + 3) & 0xFF for i in range(1714))
+        master, slave = pty.openpty()
+        tty.setraw(master)
+        tty.setraw(slave)
+        result = {}
+
+        def rd(n):
+            r, _, _ = select.select([master], [], [], 0.1)
+            return os.read(master, n) if r else b""
+
+        t = threading.Thread(target=lambda: result.__setitem__("rc", a2pxe.respond(
+            rd, lambda d: os.write(master, d), payload, 0x4000, 0x4000, 4.0)), daemon=True)
+        t.start()
+        os.write(slave, a2pxe.PING)
+        data = b""
+        got = None
+        deadline = time.time() + 4
+        while time.time() < deadline:
+            r, _, _ = select.select([slave], [], [], 0.5)
+            if r:
+                data += os.read(slave, 8192)
+                try:
+                    got = a2pxe.parse_frame(data)
+                    break
+                except ValueError:
+                    continue
+        if got is not None:
+            os.write(slave, a2pxe.OK)
+        t.join(timeout=8)
+        os.close(slave); os.close(master)
+        self.assertEqual(result.get("rc"), "ok")
+        self.assertIsNotNone(got)
+        self.assertEqual(got[0], 0x4000)
+        self.assertEqual(len(got[2]), 1714)
+        self.assertEqual(got[2], payload)
 
     def test_timeout_without_ping(self):
         rc, _ = _drive_pty(b"payload", "none", 0.4)
