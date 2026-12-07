@@ -700,9 +700,13 @@ func mauxBanksCase(n int) emuCase {
 	if n < 128 {
 		env = append(env, fmt.Sprintf("A2_RW_BANKS=%d", n))
 	}
-	return emuCase{Name: fmt.Sprintf("maux-banks-%d", n), Frames: 900 + 300*k, Disk: "build/disks/maux-patched.po",
+	// `wc` is run once first so the pipeline's wc spawn is a warm lazy-free
+	// hit (no file load). A cold, preemptible wc load (patch 0013) otherwise
+	// lets ps scan the process table before wc's PCB exists: ps then lists one
+	// process fewer (A2-371), a test race rather than a bank leak.
+	return emuCase{Name: fmt.Sprintf("maux-banks-%d", n), Frames: 1050 + 300*k, Disk: "build/disks/maux-patched.po",
 		Env:  env,
-		Keys: strings.Repeat("sleep 300 &\r", k) + "ps | wc -l\r{w:900}" + strings.Repeat("sleep 300 &\r", 3) + "echo BANKS-DONE\r",
+		Keys: "wc -l </dev/null\r{w:150}" + strings.Repeat("sleep 300 &\r", k) + "ps | wc -l\r{w:900}" + strings.Repeat("sleep 300 &\r", 3) + "echo BANKS-DONE\r",
 		Post: func(r *emu.Result) []string {
 			txt := r.ScreenText()
 			var bad []string
