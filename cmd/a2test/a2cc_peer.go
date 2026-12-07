@@ -177,8 +177,10 @@ func recordExchange(respB []byte) (a2ccPeerRecord, bool) {
 	}
 	rec := a2ccPeerRecord{
 		CacheHit: resp.CacheHit, BuildID: resp.BuildID, ExitCode: int(resp.ExitCode),
-		OutputBytes: len(resp.Binary), OutputSHA256: hex.EncodeToString(resp.SHA256[:]),
-		DiagnosticsBytes: len(resp.Diagnostics),
+		OutputBytes: len(resp.Binary), DiagnosticsBytes: len(resp.Diagnostics),
+	}
+	if len(resp.Binary) > 0 {
+		rec.OutputSHA256 = hex.EncodeToString(resp.SHA256[:])
 	}
 	switch {
 	case resp.ExitCode != 0:
@@ -248,7 +250,55 @@ func runA2CCPeer(serialDev, listen, report string, timeout time.Duration, ccPort
 	}
 	go svc.Serve(ctx, recListener{Listener: ccLis, done: hook})
 
-	// Link: serial device (with shared flock) or a loopback TCP bridge.
+	g := netgw.New(netgw.Config{Policy: netgw.Policy{Allow: []netgw.Rule{
+		{CIDR: "127.0.0.1/32", Ports: []int{ccLis.Addr().(*net.TCPAddr).Port}}}}, BufSize: 256, OutSize: 128})
+	defer g.Close()
+
+	writeReport := func(w *a2ccWire) int {
+		frames, bad, req, rep := 0, 0, 0, 0
+		if w != nil {
+			w.mu.Lock()
+			frames, bad = len(w.Frames), w.Bad
+			for _, f := range w.Frames {
+				if f.Direction == "request" {
+					req++
+				} else {
+					rep++
+				}
+			}
+			w.mu.Unlock()
+		}
+		recMu.Lock()
+		compiles := append([]a2ccPeerRecord{}, records...)
+		recMu.Unlock()
+		stats := g.Stats()
+		rep2 := a2ccPeerReport{Status: "pass", Pass: true, Gateway: &stats, WireFrames: frames,
+			InvalidFrames: bad, Requests: req, Replies: rep, Service: svc.Stats(), Compiles: compiles}
+		switch {
+		case bad != 0 || stats.BadFrames != 0:
+			rep2.Status, rep2.Pass = "fail", false
+			rep2.Detail = fmt.Sprintf("invalid frames: wire=%d gateway=%d", bad, stats.BadFrames)
+		case len(compiles) == 0:
+			rep2.Status, rep2.Pass = "fail", false
+			rep2.Detail = "no compile exchanges observed (zero traffic)"
+		case rep2.Service.Rejected != 0:
+			rep2.Status, rep2.Pass = "fail", false
+			rep2.Detail = fmt.Sprintf("service rejected %d request(s)", rep2.Service.Rejected)
+		case stats.BytesFromApple == 0 || stats.BytesToApple == 0:
+			rep2.Status, rep2.Pass = "fail", false
+			rep2.Detail = "no serial traffic in either direction"
+		}
+		if report == "" {
+			report = filepath.Join("build", "reports", "a2cc-peer.json")
+		}
+		writeJSON(report, rep2)
+		fmt.Printf("%s %s %s\n", rep2.Status, report, rep2.Detail)
+		if rep2.Pass {
+			return 0
+		}
+		return 1
+	}
+
 	var link io.ReadWriteCloser
 	if listen != "" {
 		l, err := net.Listen("tcp", listen)
@@ -257,15 +307,16 @@ func runA2CCPeer(serialDev, listen, report string, timeout time.Duration, ccPort
 			return 1
 		}
 		defer l.Close()
+		ccp := ccLis.Addr().(*net.TCPAddr).Port
 		fmt.Printf("LISTEN_ADDR=%s\n", l.Addr())
-		fmt.Printf("A2CC_ADDR=%s\n", ccLis.Addr())
-		fmt.Printf("A2CC_PORT=%d\n", ccLis.Addr().(*net.TCPAddr).Port)
-		fmt.Printf("GUEST_CMD=cc --port %d\n", ccLis.Addr().(*net.TCPAddr).Port)
+		fmt.Printf("A2CC_ADDR=127.0.0.1:%d\n", ccp)
+		fmt.Printf("A2CC_PORT=%d\n", ccp)
+		fmt.Printf("CC_SERVER=tcp://127.0.0.1:%d\n", ccp)
+		fmt.Printf("GUEST_CMD=export CC_SERVER=tcp://127.0.0.1:%d\n", ccp)
 		context.AfterFunc(ctx, func() { l.Close() })
 		c, err := l.Accept()
 		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			return 1
+			return writeReport(nil) // zero-traffic timeout: fail closed with a report
 		}
 		defer c.Close()
 		link = c
@@ -282,17 +333,17 @@ func runA2CCPeer(serialDev, listen, report string, timeout time.Duration, ccPort
 			return 1
 		}
 		defer port.Close()
-		fmt.Printf("A2CC_ADDR=%s\n", ccLis.Addr())
-		fmt.Printf("A2CC_PORT=%d\n", ccLis.Addr().(*net.TCPAddr).Port)
+		ccp := ccLis.Addr().(*net.TCPAddr).Port
+		fmt.Printf("A2CC_ADDR=127.0.0.1:%d\n", ccp)
+		fmt.Printf("A2CC_PORT=%d\n", ccp)
+		fmt.Printf("CC_SERVER=tcp://127.0.0.1:%d\n", ccp)
+		fmt.Printf("GUEST_CMD=export CC_SERVER=tcp://127.0.0.1:%d\n", ccp)
 		link = port
 	}
 
-	g := netgw.New(netgw.Config{Policy: netgw.Policy{Allow: []netgw.Rule{
-		{CIDR: "127.0.0.1/32", Ports: []int{ccLis.Addr().(*net.TCPAddr).Port}}}}, BufSize: 256, OutSize: 128})
 	w := &a2ccWire{ReadWriteCloser: link}
 	served := make(chan error, 1)
 	go func() { served <- g.Serve(w) }()
-
 	tick := time.NewTicker(100 * time.Millisecond)
 	defer tick.Stop()
 loop:
@@ -305,37 +356,6 @@ loop:
 			break loop
 		}
 	}
-	_ = g
 	time.Sleep(200 * time.Millisecond)
-
-	w.mu.Lock()
-	frames, bad := w.Frames, w.Bad
-	req, rep := 0, 0
-	for _, f := range frames {
-		if f.Direction == "request" {
-			req++
-		} else {
-			rep++
-		}
-	}
-	w.mu.Unlock()
-	recMu.Lock()
-	compiles := append([]a2ccPeerRecord{}, records...)
-	recMu.Unlock()
-	stats := g.Stats()
-	rep2 := a2ccPeerReport{Status: "pass", Pass: true, Gateway: &stats, WireFrames: len(frames),
-		InvalidFrames: bad, Requests: req, Replies: rep, Service: svc.Stats(), Compiles: compiles}
-	if bad != 0 || stats.BadFrames != 0 {
-		rep2.Status, rep2.Pass = "fail", false
-		rep2.Detail = fmt.Sprintf("invalid frames: wire=%d gateway=%d", bad, stats.BadFrames)
-	}
-	if report == "" {
-		report = filepath.Join("build", "reports", "a2cc-peer.json")
-	}
-	writeJSON(report, rep2)
-	fmt.Printf("%s %s %s\n", rep2.Status, report, rep2.Detail)
-	if rep2.Pass {
-		return 0
-	}
-	return 1
+	return writeReport(w)
 }

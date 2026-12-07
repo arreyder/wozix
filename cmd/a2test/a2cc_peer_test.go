@@ -17,7 +17,25 @@ import (
 	"apple2-lab/internal/netgw"
 )
 
-const a2ccTestRoot = "~/wozix/a2-327"
+// a2ccTestRoot resolves a checkout with the built maux SDK + toolchains:
+// A2CC_TEST_ROOT, else this repo root, else the canonical integ checkout.
+func a2ccTestRoot(t *testing.T) string {
+	t.Helper()
+	cand := func(p string) bool {
+		if _, err := os.Stat(filepath.Join(p, "toolchains", ".install")); err != nil {
+			return false
+		}
+		_, err := os.Stat(filepath.Join(p, "build", "sdk", "maux", "libmaux.a"))
+		return err == nil
+	}
+	if r := os.Getenv("A2CC_TEST_ROOT"); r != "" && cand(r) {
+		return r
+	}
+	if r, err := filepath.Abs(filepath.Join("..", "..")); err == nil && cand(r) {
+		return r
+	}
+	return "~/wozix"
+}
 
 type wire struct {
 	t     *testing.T
@@ -125,23 +143,41 @@ const a2ccSrcA = "#include <stdio.h>\nint main(void){printf(\"a\\n\");return 0;}
 const a2ccSrcB = "#include <stdio.h>\nint main(void){printf(\"b\\n\");return 1;}\n"
 
 func TestA2CCPeerFlags(t *testing.T) {
-	if rc := runA2CCPeer("/dev/null", "127.0.0.1:0", "", time.Second, 0, t.TempDir(), a2ccTestRoot); rc != 2 {
+	if rc := runA2CCPeer("/dev/null", "127.0.0.1:0", "", time.Second, 0, t.TempDir(), t.TempDir()); rc != 2 {
 		t.Fatalf("both -serial/-listen rc=%d, want 2", rc)
 	}
-	if rc := runA2CCPeer("", "", "", time.Second, 0, t.TempDir(), a2ccTestRoot); rc != 2 {
+	if rc := runA2CCPeer("", "", "", time.Second, 0, t.TempDir(), t.TempDir()); rc != 2 {
 		t.Fatalf("neither rc=%d, want 2", rc)
 	}
-	if rc := runA2CCPeer("", "0.0.0.0:0", "", time.Second, 0, t.TempDir(), a2ccTestRoot); rc != 2 {
+	if rc := runA2CCPeer("", "0.0.0.0:0", "", time.Second, 0, t.TempDir(), t.TempDir()); rc != 2 {
 		t.Fatalf("non-loopback -listen rc=%d, want 2", rc)
 	}
 }
 
-func TestA2CCPeerPolicyRefusal(t *testing.T) {
-	svc, err := ccsvc.New(ccsvc.Config{Root: a2ccTestRoot, CacheDir: t.TempDir(), Timeout: 30 * time.Second, MaxJobs: 1})
-	if err != nil {
-		t.Fatal(err)
+func TestA2CCPeerZeroTrafficFails(t *testing.T) {
+	probe, _ := net.Listen("tcp", "127.0.0.1:0")
+	addr := probe.Addr().String()
+	probe.Close()
+	ccp, _ := net.Listen("tcp4", "127.0.0.1:0")
+	ccPort := ccp.Addr().(*net.TCPAddr).Port
+	ccp.Close()
+	dir := t.TempDir()
+	report := filepath.Join(dir, "a2cc-peer.json")
+	rc := runA2CCPeer("", addr, report, 1*time.Second, ccPort, filepath.Join(dir, "cache"), a2ccTestRoot(t))
+	if rc != 1 {
+		t.Fatalf("zero-traffic rc=%d, want 1", rc)
 	}
-	defer svc.Close()
+	b, err := os.ReadFile(report)
+	if err != nil {
+		t.Fatalf("zero-traffic wrote no report: %v", err)
+	}
+	var rep a2ccPeerReport
+	if json.Unmarshal(b, &rep) != nil || rep.Pass {
+		t.Fatalf("zero-traffic report must not pass: %+v", rep)
+	}
+}
+
+func TestA2CCPeerPolicyRefusal(t *testing.T) {
 	cc, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -165,7 +201,7 @@ func TestA2CCPeerPolicyRefusal(t *testing.T) {
 }
 
 func TestA2CCPeerLoopbackE2E(t *testing.T) {
-	if _, err := os.Stat(filepath.Join(a2ccTestRoot, "toolchains/.install/cc65/bin/cl65")); err != nil {
+	if _, err := os.Stat(filepath.Join(a2ccTestRoot(t), "toolchains/.install/cc65/bin/cl65")); err != nil {
 		t.Skipf("toolchain unavailable: %v", err)
 	}
 	ccProbe, _ := net.Listen("tcp4", "127.0.0.1:0")
@@ -178,7 +214,7 @@ func TestA2CCPeerLoopbackE2E(t *testing.T) {
 	report := filepath.Join(dir, "a2cc-peer.json")
 	cache := filepath.Join(dir, "cache")
 	done := make(chan int, 1)
-	go func() { done <- runA2CCPeer("", listenAddr, report, 60*time.Second, ccPort, cache, a2ccTestRoot) }()
+	go func() { done <- runA2CCPeer("", listenAddr, report, 60*time.Second, ccPort, cache, a2ccTestRoot(t)) }()
 	var c net.Conn
 	var err error
 	for i := 0; i < 600; i++ {
