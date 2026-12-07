@@ -497,6 +497,13 @@ func dtMaux(im *prodos.Image, ents []prodos.Entry, i int) (*dtSide, error) {
 		if !strings.HasPrefix(e.Path, prefix) || strings.Contains(e.Path[len(prefix):], "/") {
 			continue
 		}
+		if !dtIsPlainFile(e) {
+			// A case's temp directory can itself hold a directory (mktemp
+			// -d). dtLinux records only regular files; skip the entry the
+			// same way instead of trying to ReadFile it and erroring the
+			// whole case out with "storage type 13 is not a plain file".
+			continue
+		}
 		b, err := im.ReadFile(e)
 		if err != nil {
 			return nil, err
@@ -523,6 +530,18 @@ func dtMaux(im *prodos.Image, ents []prodos.Entry, i int) (*dtSide, error) {
 	}
 	s.Files = summarize(s.filesBytes)
 	return s, nil
+}
+
+// dtIsPlainFile reports whether a walked ProDOS entry is a plain file whose
+// data fork ReadFile can return (seedling/sapling/tree). Directories
+// (StorageSubdir, $0D) and any other storage type are not files and are
+// skipped, matching dtLinux's d.Type().IsRegular() filter on the host side.
+func dtIsPlainFile(e prodos.Entry) bool {
+	switch e.StorageType {
+	case prodos.StorageSeedling, prodos.StorageSapling, prodos.StorageTree:
+		return true
+	}
+	return false
 }
 
 func summarize(m map[string][]byte) map[string]string {

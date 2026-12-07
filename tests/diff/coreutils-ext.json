@@ -34,7 +34,8 @@
    ],
    "stdin": {
     "text": "one\ntwo\nthree"
-   }
+   },
+   "known": "guest bug: maux stdin read returns an error on the final read when the input's last line has no terminator, so rev's fshut(stdin) sets ferror and exits 1 (POSIX rev exits 0). ministdio.c fgetc (sdk/maux/llvm-mos/ministdio.c) sets F_ERR on that read; common/getline.c:26 calls getc, which libmaux.a does not define, so the llvm-mos toolchain's foreign getc is linked. Guest-fix ticket: define getc in ministdio.c (or call fgetc) so the read hits maux stdio and EOF is not an error; when fixed this KNOWN becomes FIXED"
   },
   {
    "name": "rev-two-files",
