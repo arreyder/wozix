@@ -228,8 +228,21 @@ func TestA2CCPeerLoopbackE2E(t *testing.T) {
 	if rep.Service.Requests < 4 || rep.Service.Compiles < 3 {
 		t.Fatalf("service stats %+v", rep.Service)
 	}
-	if len(rep.Compiles) == 0 {
-		t.Fatalf("no compile records: %+v", rep)
+	if len(rep.Compiles) != 4 {
+		t.Fatalf("want 4 compile records, got %d: %+v", len(rep.Compiles), rep.Compiles)
+	}
+	cold, hit, mod, fail := rep.Compiles[0], rep.Compiles[1], rep.Compiles[2], rep.Compiles[3]
+	if cold.Status != "ok" || cold.CacheHit || cold.OutputBytes == 0 || cold.OutputSHA256 != sha1 {
+		t.Fatalf("cold record %+v (sha %s)", cold, sha1)
+	}
+	if hit.Status != "cache_hit" || !hit.CacheHit || hit.OutputSHA256 != sha1 || hit.BuildID != r1.BuildID {
+		t.Fatalf("hit record %+v", hit)
+	}
+	if mod.BuildID == r1.BuildID || mod.OutputSHA256 == sha1 {
+		t.Fatalf("modified record %+v", mod)
+	}
+	if fail.Status != "fail" || fail.OutputBytes != 0 || fail.DiagnosticsBytes == 0 {
+		t.Fatalf("failure record %+v", fail)
 	}
 	if dst := os.Getenv("A2CC_PEER_JSON"); dst != "" {
 		os.WriteFile(dst, b, 0o644)

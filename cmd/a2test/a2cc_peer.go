@@ -7,16 +7,15 @@ package main
 // structured JSON report for M4 Step 14's byte-exactness check.
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -103,12 +102,58 @@ func a2ccPeerLock() (func(), error) {
 }
 
 type a2ccPeerRecord struct {
-	BuildID     string `json:"build_id"`
-	ExitCode    int    `json:"exit_code"`
-	SHA256      string `json:"output_sha256,omitempty"`
-	OutputBytes int    `json:"output_bytes"`
-	RawSize     int    `json:"raw_size"`
-	CreatedAt   string `json:"created_at"`
+	Seq              int    `json:"seq"`
+	Status           string `json:"status"`
+	CacheHit         bool   `json:"cache_hit"`
+	BuildID          string `json:"build_id"`
+	ExitCode         int    `json:"exit_code"`
+	OutputBytes      int    `json:"output_bytes"`
+	OutputSHA256     string `json:"output_sha256,omitempty"`
+	DiagnosticsBytes int    `json:"diagnostics_bytes"`
+}
+
+// recConn tees one ccsvc connection's request/response bytes so the host-peer
+// audit records every request (including uncached failures).
+type recConn struct {
+	net.Conn
+	req, resp bytes.Buffer
+	once      sync.Once
+	done      func([]byte, []byte)
+}
+
+func (c *recConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.req.Write(p[:n])
+	}
+	return n, err
+}
+
+func (c *recConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 {
+		c.resp.Write(p[:n])
+	}
+	return n, err
+}
+
+func (c *recConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(func() { c.done(c.req.Bytes(), c.resp.Bytes()) })
+	return err
+}
+
+type recListener struct {
+	net.Listener
+	done func([]byte, []byte)
+}
+
+func (l recListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return c, err
+	}
+	return &recConn{Conn: c, done: l.done}, nil
 }
 
 type a2ccPeerReport struct {
@@ -124,31 +169,26 @@ type a2ccPeerReport struct {
 	Compiles      []a2ccPeerRecord `json:"compiles"`
 }
 
-// cacheRecords walks the fresh cache for completed build metas (the ordered
-// compile audit for M4 Step 14).
-func cacheRecords(cacheDir string) []a2ccPeerRecord {
-	var out []a2ccPeerRecord
-	entries, _ := os.ReadDir(cacheDir)
-	for _, e := range entries {
-		if !e.IsDir() {
-			continue
-		}
-		b, err := os.ReadFile(filepath.Join(cacheDir, e.Name(), "meta.json"))
-		if err != nil {
-			continue
-		}
-		var meta ccsvc.BuildMeta
-		if json.Unmarshal(b, &meta) != nil {
-			continue
-		}
-		rec := a2ccPeerRecord{BuildID: meta.BuildID, ExitCode: meta.ExitCode, SHA256: meta.SHA256,
-			RawSize: meta.RawSize, CreatedAt: meta.CreatedAt}
-		if bin, err := os.ReadFile(filepath.Join(cacheDir, e.Name(), "bin")); err == nil {
-			rec.OutputBytes = len(bin)
-		}
-		out = append(out, rec)
+// recordExchange parses one ccsvc request/response exchange into an audit record.
+func recordExchange(respB []byte) (a2ccPeerRecord, bool) {
+	resp, err := ccsvc.ReadResponse(bytes.NewReader(respB))
+	if err != nil {
+		return a2ccPeerRecord{}, false
 	}
-	return out
+	rec := a2ccPeerRecord{
+		CacheHit: resp.CacheHit, BuildID: resp.BuildID, ExitCode: int(resp.ExitCode),
+		OutputBytes: len(resp.Binary), OutputSHA256: hex.EncodeToString(resp.SHA256[:]),
+		DiagnosticsBytes: len(resp.Diagnostics),
+	}
+	switch {
+	case resp.ExitCode != 0:
+		rec.Status = "fail"
+	case resp.CacheHit:
+		rec.Status = "cache_hit"
+	default:
+		rec.Status = "ok"
+	}
+	return rec, true
 }
 
 func runA2CCPeer(serialDev, listen, report string, timeout time.Duration, ccPort int, cacheDir, ccRoot string) int {
@@ -194,7 +234,19 @@ func runA2CCPeer(serialDev, listen, report string, timeout time.Duration, ccPort
 		return 1
 	}
 	defer ccLis.Close()
-	go svc.Serve(ctx, ccLis)
+	var recMu sync.Mutex
+	var records []a2ccPeerRecord
+	hook := func(_, respB []byte) {
+		rec, ok := recordExchange(respB)
+		if !ok {
+			return
+		}
+		recMu.Lock()
+		rec.Seq = len(records) + 1
+		records = append(records, rec)
+		recMu.Unlock()
+	}
+	go svc.Serve(ctx, recListener{Listener: ccLis, done: hook})
 
 	// Link: serial device (with shared flock) or a loopback TCP bridge.
 	var link io.ReadWriteCloser
@@ -267,9 +319,12 @@ loop:
 		}
 	}
 	w.mu.Unlock()
+	recMu.Lock()
+	compiles := append([]a2ccPeerRecord{}, records...)
+	recMu.Unlock()
 	stats := g.Stats()
 	rep2 := a2ccPeerReport{Status: "pass", Pass: true, Gateway: &stats, WireFrames: len(frames),
-		InvalidFrames: bad, Requests: req, Replies: rep, Service: svc.Stats(), Compiles: cacheRecords(cacheDir)}
+		InvalidFrames: bad, Requests: req, Replies: rep, Service: svc.Stats(), Compiles: compiles}
 	if bad != 0 || stats.BadFrames != 0 {
 		rep2.Status, rep2.Pass = "fail", false
 		rep2.Detail = fmt.Sprintf("invalid frames: wire=%d gateway=%d", bad, stats.BadFrames)
@@ -284,9 +339,3 @@ loop:
 	}
 	return 1
 }
-
-// a2ccSHA is a small helper used by tests/reporting.
-func a2ccSHA(b []byte) string { return hex.EncodeToString(b) }
-
-// keep strings import used when building with -tags (report hints).
-var _ = strings.TrimSpace
