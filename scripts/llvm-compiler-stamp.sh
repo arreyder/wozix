@@ -21,8 +21,10 @@ stamp=$2
 tmp=$stamp.tmp.$$
 cleanup() { rm -f "$tmp"; }
 trap cleanup EXIT INT TERM
-# Fixed role order keeps the stamp deterministic.
-for role in mos-common-clang mos-clang ld.lld; do
+# Fixed role order keeps the stamp deterministic. Roles mirror the real
+# llvm-mos-repaired/bin layout: mos-common-clang -> clang, ld.lld -> lld
+# (there is no mos-clang there). Both are resolved before hashing.
+for role in mos-common-clang ld.lld; do
   src=$bindir/$role
   if [ ! -e "$src" ]; then
     echo "llvm-compiler-stamp: missing compiler binary: $src" >&2

@@ -28,7 +28,7 @@ endif
 # when its digest content changes (see scripts/llvm-compiler-stamp.sh), so
 # normal and dry-run makes stay strictly no-op. Missing toolchain entries
 # simply drop out of the wildcard: the stamp recipe then fails closed.
-LLVM_MOS_BINS := $(LLVM)/mos-common-clang $(LLVM)/mos-clang $(LLVM)/ld.lld
+LLVM_MOS_BINS := $(LLVM)/mos-common-clang $(LLVM)/ld.lld
 LLVM_STAMP := $(BUILD)/.llvm-mos-compiler.stamp
 LLVM_STAMP_DEPS := $(wildcard $(LLVM_MOS_BINS) $(LLVM))
 $(LLVM_STAMP): $(LLVM_STAMP_DEPS)

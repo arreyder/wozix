@@ -1,8 +1,12 @@
 #!/bin/sh
-# Regression test for the LLVM-MOS compiler stamp (A2-431).
+# Regression test for the LLVM-MOS compiler stamp (A2-431, fixed by A2-435).
 # Self-contained: all fixtures live under a mktemp scratch dir, nothing is
 # written to the worktree, and the toolchain under test is fake (so this runs
 # without the real llvm-mos-repaired toolchain or any build outputs).
+#
+# The fake bindir mirrors the real llvm-mos-repaired/bin layout: a real
+# `clang`, `mos-common-clang -> clang`, a real `lld`, `ld.lld -> lld`, and
+# NO `mos-clang` (A2-435 review catch).
 #
 # Proves, in order:
 #   1. first run creates the stamp with the exact SHA-256(s);
@@ -22,24 +26,23 @@ pass=0
 fail=0
 ok() { pass=$((pass + 1)); echo "PASS: $1"; }
 bad() { fail=$((fail + 1)); echo "FAIL: $1"; }
-expect_mode() { [ -x "$STAMP_SH" ] || { echo "stamp script not executable" >&2; exit 2; }; }
+[ -x "$STAMP_SH" ] || { echo "stamp script not executable" >&2; exit 2; }
 
+# Fake toolchain mirroring llvm-mos-repaired/bin (no mos-clang).
 BIN=$WORK/fake-tc
 mkdir -p "$BIN"
-printf 'driver-bytes-v1' >"$BIN/mos-common-clang.real"
-ln -s mos-common-clang.real "$BIN/mos-common-clang"
-printf 'compiler-bytes-v1' >"$BIN/mos-clang"
-printf 'linker-bytes-v1' >"$BIN/ld.lld"
+printf 'clang-driver-bytes-v1' >"$BIN/clang"
+ln -s clang "$BIN/mos-common-clang"
+printf 'linker-bytes-v1' >"$BIN/lld"
+ln -s lld "$BIN/ld.lld"
 STAMP=$WORK/stamp
 
-D_DRIVER=$(sha256sum "$BIN/mos-common-clang.real" | cut -d' ' -f1)
-D_CLANG=$(sha256sum "$BIN/mos-clang" | cut -d' ' -f1)
-D_LD=$(sha256sum "$BIN/ld.lld" | cut -d' ' -f1)
+D_DRIVER=$(sha256sum "$BIN/clang" | cut -d' ' -f1)
+D_LD=$(sha256sum "$BIN/lld" | cut -d' ' -f1)
 
 # --- 1. first run creates the stamp with exact digests ---------------------
-expect_mode
 if "$STAMP_SH" "$BIN" "$STAMP"; then
-  want=$(printf '%s  mos-common-clang\n%s  mos-clang\n%s  ld.lld\n' "$D_DRIVER" "$D_CLANG" "$D_LD")
+  want=$(printf '%s  mos-common-clang\n%s  ld.lld\n' "$D_DRIVER" "$D_LD")
   if [ "$(cat "$STAMP")" = "$want" ]; then ok "stamp created with exact SHA-256s"; else bad "stamp content wrong: $(cat "$STAMP")"; fi
 else
   bad "stamp creation failed"
@@ -58,8 +61,8 @@ else
 fi
 
 # --- 3a. modifying a binary updates the stamp -----------------------------
-printf 'driver-bytes-v1-patched' >"$BIN/mos-common-clang.real"
-D_DRIVER2=$(sha256sum "$BIN/mos-common-clang.real" | cut -d' ' -f1)
+printf 'clang-driver-bytes-v1-patched' >"$BIN/clang"
+D_DRIVER2=$(sha256sum "$BIN/clang" | cut -d' ' -f1)
 if "$STAMP_SH" "$BIN" "$STAMP"; then
   if grep -q "^$D_DRIVER2  mos-common-clang$" "$STAMP" && ! grep -q "^$D_DRIVER " "$STAMP"; then
     ok "modified binary updates the stamp digest"
@@ -71,9 +74,9 @@ else
 fi
 
 # --- 3b. swapping the symlink target updates the stamp ----------------------
-printf 'driver-bytes-v3' >"$BIN/mos-common-clang.alt"
-ln -sfn mos-common-clang.alt "$BIN/mos-common-clang"
-D_DRIVER3=$(sha256sum "$BIN/mos-common-clang.alt" | cut -d' ' -f1)
+printf 'clang-driver-bytes-v3' >"$BIN/clang.alt"
+ln -sfn clang.alt "$BIN/mos-common-clang"
+D_DRIVER3=$(sha256sum "$BIN/clang.alt" | cut -d' ' -f1)
 if "$STAMP_SH" "$BIN" "$STAMP" && grep -q "^$D_DRIVER3  mos-common-clang$" "$STAMP"; then
   ok "symlink-target swap updates the stamp digest"
 else
@@ -82,9 +85,10 @@ fi
 
 # --- 3c. make rebuilds the dependent only when the stamp moves -------------
 # Mirror of the Makefile block (same rule shape, parameterized): proves the
-# no-op/rebuild make semantics that the real wiring relies on.
+# no-op/rebuild make semantics that the real wiring relies on. The binary
+# list matches LLVM_MOS_BINS in the Makefile (mos-common-clang, ld.lld).
 cat >"$WORK/Minimake" <<'EOF'
-STAMP_DEPS := $(wildcard $(BDIR)/mos-common-clang $(BDIR)/mos-clang $(BDIR)/ld.lld $(BDIR))
+STAMP_DEPS := $(wildcard $(BDIR)/mos-common-clang $(BDIR)/ld.lld $(BDIR))
 $(STAMP): $(STAMP_DEPS)
 	@$(STAMP_SH) $(BDIR) $(STAMP)
 out.txt: $(STAMP)
@@ -93,7 +97,7 @@ EOF
 MFLAGS="--no-print-directory -f $WORK/Minimake BDIR=$BIN STAMP=$WORK/mini.stamp STAMP_SH=$STAMP_SH"
 # shellcheck disable=SC2086
 make $MFLAGS -C "$WORK" out.txt >/dev/null || { bad "mini make initial build failed"; }
-# strict no-op: -q exits 0 and -n prints only the up-to-date notice
+# strict no-op: -q exits 0 and -n prints no recipes
 # shellcheck disable=SC2086
 if make $MFLAGS -C "$WORK" -q out.txt; then ok "no-op rerun: make -q reports up to date"; else bad "no-op rerun: make -q wants a rebuild"; fi
 # shellcheck disable=SC2086
@@ -102,7 +106,7 @@ if make $MFLAGS -C "$WORK" -n out.txt 2>&1 | grep -q 'llvm-compiler-stamp\|print
 else
   ok "no-op rerun: make -n lists no rebuild"
 fi
-printf 'driver-bytes-v4' >"$BIN/mos-common-clang.alt"
+printf 'clang-driver-bytes-v4' >"$BIN/clang.alt"
 # shellcheck disable=SC2086
 if make $MFLAGS -C "$WORK" -q out.txt; then bad "changed compiler: make -q still claims up to date"; else ok "changed compiler: make -q demands rebuild"; fi
 # shellcheck disable=SC2086
