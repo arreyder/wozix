@@ -7,14 +7,18 @@
 
 ## 1. Delivered Standalone Artifacts (`make commish-disks`)
 
-The stock NMOS inventory path and the enhanced 65C02/RAMWorks commissioning path are strictly separated. Core RC system images (`maux-unix.po`, `maux-system.po`) remain untouched; `maux-commish.po` embeds the RC3/RC4-identical kernel (`MAUX.SYSTEM` `34,080 B`, `KSEG`, `LSEG`) with RC3-SDK diagnostic binaries (so RC4 release media still requires its own release-level steps per `docs/hardware/commissioning-acceptance.md`).
+The stock NMOS inventory path and the enhanced 65C02/RAMWorks commissioning path are strictly separated. Core RC system images (`maux-unix.po`, `maux-system.po`) remain untouched; `maux-commish.po` embeds the frozen `integ-rc6` kernel (`MAUX.SYSTEM`/`KSEG`/`LSEG`, `34,083 B` total, byte-identical to the pinned `maux-patched.po` per A2-386) with RC6-qualified diagnostic binaries (so RC6 release media still requires its own release-level steps per `docs/hardware/commissioning-acceptance.md`).
 
 | Artifact | Size | SHA-256 (A2-011) | CPU Req | Purpose |
 |---|---:|---|---|---|
 | `build/bin/asm/hwprobe.sys` | 1,584 B | `ffdfadda9cd67f1d49ab471a52d399002fc6ff391e78b26001de85d9c38197aa` | **NMOS 6502** (`--cpu 6502`) | Bare-metal pre-flight probe; runs via ProDOS **or** disklessly at `$2000` (saves & restores caller zero page `$06–$1B`, safe `RTS` exit when ProDOS `$BF00/$BF03/$BF98` signature is absent) |
 | `build/disks/hwprobe.po` | 143,360 B | `95d07faef9bb6b1416aa1fc87a9fc4c3de242f20efbb456829a4c618aa734286` | **NMOS 6502** | Standalone 140 KiB ProDOS bootable `HWPROBE.SYSTEM` |
-| `build/disks/maux-commish.po` | 4,194,304 B | `53bdd334706455e1b792b83bde557a7a4892b7f9a0255d3e1744671dd40a867c` | **65C02 + Enh ROM + RAMWorks** | Standalone 4 MiB RC3 `maux-patched.po` + `/BIN/{cdiag,cpipeleak,cbank,lcbank,cmemstress,filestress,polltest,pollstress,netprobe,ctrunc,free,uptime,ups,stat,netstat,msh}` + `/ETC/COMMISH.SH` + root `/HWPROBE.SYS`, `/BANKPROBE.SYS`, `/RAMTEST.SYS`, `/ROMDUMP.SYS` |
-| `build/bin/maux-llvm/cdiag.bin` | 19,998 B | `6db61581fc05aec8a46cb791e340c9389cb8fcb5ac67b729a66ac7d01734f665` | **65C02** | Native CPU/LC/stack/preemptive-timer/serial commissioning probe (`zflag-scan2` 0 hits) |
+| `build/disks/maux-commish.po` | 4,194,304 B | `27a83824859c5b9edab5f2c9731ec809d22468f989ea0825d951d1d03a985fa0` | **65C02 + Enh ROM + RAMWorks** | Standalone 4 MiB frozen-RC6 `maux-patched.po` + `/BIN/{cdiag,cpipeleak,cbank,lcbank,cmemstress,filestress,polltest,pollstress,netprobe,ctrunc,cctrunc,ipcbench,lctcp,free,uptime,ups,stat,netstat,msh}` + `/ETC/COMMISH.SH` + root `/HWPROBE.SYS`, `/BANKPROBE.SYS`, `/RAMTEST.SYS`, `/ROMDUMP.SYS` (verified A2-386: `PHYSICAL PASS` probe + `HOST PASS` image; pass `--allow-ramtest` when preflighting with `check-bench-media.py` since `RAMTEST.SYS` is intentionally included on the diagnostics disk) |
+| `build/bin/maux-llvm/cdiag.bin` | 15,017 B | `9f96d41b7e6c2bc0bd891a9f2933c1444bd61f6d86b9372be3711f6de170ce0b` | **65C02** | Native CPU/LC/stack/preemptive-timer/serial commissioning probe (`zflag-scan2` 0 hits; static image ends `$4722`, `30,430 B` headroom below `$BE00`) |
+| `build/bin/maux-llvm/ipcbench.bin` (`BIN/IPCBENCH`) | 17,360 B | `c6dfadb413a29820334d15c55d1a77077cce223cd4a00213a1f1dc6f4ff2b625` | **65C02** | IPC ping-pong benchmark (acceptance step 9) |
+| `build/bin/maux/ctrunc.bin` (`BIN/CCTRUNC`) | 23,957 B | `1371906d8cd052174988dc4f0f85cf306293fb82020d7dfe7590f28e60e7a5a` | **65C02** | cc65 `ctrunc` build (acceptance step 10, 29/29 alongside LLVM build) |
+| `build/bin/maux-llvm/ctrunc.bin` (`BIN/CTRUNC`) | 11,262 B | `564422c065bd8e737b99bb210e4de654b399047d1a2212b2b5e102b19c58aa` | **65C02** | LLVM-MOS `ctrunc` build (acceptance step 10) |
+| `build/bin/maux-llvm/ctcp.bin` (`BIN/LCTCP`) | 20,740 B on image | — (imported as `BIN/LCTCP`) | **65C02** | TCP peer tool for `a2test scale-audit` host-peer runs (acceptance step 12) |
 | `scripts/test-commissioning-image.sh` | — | — | Host + MAME | Reproducible 12-check qualification harness emitting `build/reports/commissioning-qual.json` |
 
 ---
@@ -57,24 +61,24 @@ The stock NMOS inventory path and the enhanced 65C02/RAMWorks commissioning path
 
 ## 4. Staged Physical Commissioning Procedure
 
-### Phase 0 — Stock Unenhanced Rev A NMOS 6502 IIe (128 KiB, SSC Slot 3)
-*Prerequisites:* Owner written authorization for Phase 0; exclusive bench lease + shared serial lock. Do **not** run 65C02 binaries.
+### Phase 0 — Stock Unenhanced Rev A NMOS 6502 IIe (128 KiB, SSC Slot 2)
+*Prerequisites:* Owner written authorization for Phase 0; exclusive bench lease + shared serial lock. Do **not** run 65C02 binaries. M4 firmware builds take `SSC_SLOT=2`.
 
-1. Establish diskless serial monitor per `docs/hardware/stock-iie-serial.md` (`a2mon-nmos-s3.bin`, `POKE 49163,0:PR#3:IN#3`).
+1. Establish diskless serial monitor per `docs/hardware/stock-iie-serial.md` (`a2mon-nmos-s2.bin` `9476e520…`, uploaded at `$6000`; `PR#2:IN#2`, then `POKE 2042,111` on its own line; 9600 8N1).
 2. Back up `$2000–$2868` (covering `hwprobe.sys` code/rodata `$2000–$262F` and BSS `$2630–$2868`) and `$0300–$031D` (mailbox), then upload `build/bin/asm/hwprobe.sys` (`1,584 B`) to `$2000` and execute (`2000G` / `CALL 8192`). Safe even if `HIRES` or `80STORE` was left active by a prior program (e.g. `HGR:TEXT:CALL 8192`) and safe if `$BF00` contains a stale `$4C`.
-3. **Expected output (with `SLOTC3ROM` on):**
+3. **Expected output (SSC in Slot 2, internal 80-column ROM in Slot 3):**
    ```text
    HWPROBE V2 (NON-DESTRUCTIVE)
    CPU=NMOS6502 ROM=IIE_UNENH ID=06/EA/C1
    RAM=128K_AUX BANKS=0001 HIGH=00
    AUX_CHECK=PASS SW=00/00/00
    SLOTS (PASSIVE ROM ONLY):
-   S1=NONE ... S3=SSC 38/18/01/31 ...
+   S1=NONE S2=SSC 38/18/01/31 S3=INT80 SLOTC3=00 ...
    MAUX_READY=NO NEED=65C02
    HWPROBE DONE
    ```
 4. Exits cleanly via `RTS` back to Monitor/Applesoft with `HIRES`/`80STORE`/`PAGE2` and caller zero page `$06–$1B` (including Applesoft's `USR` vector `$0A–$0C`) preserved without host zero-page `POKE`s.
-5. **Zero-page verification note (A2MON vs. Applesoft):** While diskless `a2mon-nmos-s3.bin` is active, it saves Applesoft's `$06–$1F` into its internal `zpsave` buffer (`$646E–$6487` in `a2mon-nmos-s3.bin` SHA-256 `441ed2a4…`, where `$646E–$6474` holds `$06–$0C`) and uses `$06–$18` for its own monitor variables — so `a2mon peek 0006` reads A2MON's active ZP, not Applesoft's. To verify preservation of `$06–$0C` across `CALL 8192` on real hardware, either compare `a2mon peek 646E 7` (A2MON's `zpsave`) before and after `CALL 8192`, or read `$06–$0C` directly from Applesoft (`PEEK(6)..PEEK(12)`, which Applesoft's own parser does not alter, unlike its transient `$0D–$15` scratch).
+5. **Zero-page verification note (A2MON vs. Applesoft):** While diskless `a2mon-nmos-s2.bin` (`9476e520…`) is active, it saves Applesoft's `$06–$1F` into its internal `zpsave` buffer (`$646E–$6487`, where `$646E–$6474` holds `$06–$0C`) and uses `$06–$18` for its own monitor variables — so `a2mon peek 0006` reads A2MON's active ZP, not Applesoft's. To verify preservation of `$06–$0C` across `CALL 8192` on real hardware, either compare `a2mon peek 646E 7` (A2MON's `zpsave`) before and after `CALL 8192`, or read `$06–$0C` directly from Applesoft (`PEEK(6)..PEEK(12)`, which Applesoft's own parser does not alter, unlike its transient `$0D–$15` scratch).
 
 ### Phase 1 — Enhanced Motherboard, W65C02S, Enhanced CD/EF ROMs & RAMWorks
 1. Power off; install W65C02S + enhanced ROMs + RAMWorks expansion.
@@ -88,7 +92,7 @@ The stock NMOS inventory path and the enhanced 65C02/RAMWorks commissioning path
 ### Phase 2 — Storage & Incremental Expansion Peripherals
 Add one card per power cycle and re-run `hwprobe.po`:
 - **A2Pico / FujiNet:** Expect `SMARTPORT 03/00/...` in its installed slot.
-- **SSC (target Slot 2, SW2-6 IRQ ON):** Move SSC out of Slot 3 to Slot 2; expect `S2=SSC 38/18/01/31` and `S3=INT80 SLOTC3=00`.
+- **SSC (Slot 2, SW2-6 IRQ ON):** The bench SSC lives in Slot 2 (relocated 2026-12-05); expect `S2=SSC 38/18/01/31` and `S3=INT80 SLOTC3=00`. If a card shuffle moved it, power off and restore Slot 2 before proceeding.
 - **A2FPGA (Slot 7 + virtual Mockingboard Slot 4):** Confirm physical Slot 4 is empty first; Slot 7 breaks downstream INT/DMA chains.
 - **Uthernet II (Slot 3):** ROM-less W5100; passive `hwprobe` shows `S3=INT80` (or `NONE` if `SLOTC3ROM=1`). Do not poke `$C0B4-$C0B7` until dedicated Uthernet II commissioning.
 
@@ -107,7 +111,7 @@ Add one card per power cycle and re-run `hwprobe.po`:
    COMMISH_SUMMARY pass=7 fail=0 wh=0 obs=3 exp_pool=80 act_pool=80
    COMMISH OK
    ```
-4. For full 14-step physical acceptance (10/10 cold boots, 59.9 Hz wall-clock check, `pollstress`, concurrent `filestress` + host `cmp`, 100× `sh -c true`, cc65 `ctrunc`, and RC4 release media steps 4 & 8–14), follow `docs/hardware/commissioning-acceptance.md`.
+4. For full 14-step physical acceptance (10/10 cold boots, 59.9 Hz wall-clock check, `pollstress`, concurrent `filestress` + host `cmp`, 100× `sh -c true`, cc65 `ctrunc`, and RC6 release media steps 4 & 8–14), follow `docs/hardware/commissioning-acceptance.md`.
 
 ---
 
@@ -119,7 +123,7 @@ Add one card per power cycle and re-run `hwprobe.po`:
 | `COMMISH_PREREQ reason=missing_expected_pool\|zero_pool_requires_flag` | Missing `-p N` or unintended `-p 0` | Pass independent `-p N` computed from `hwprobe` (`--allow-zero-pool` only for `<= 2 MiB`). |
 | `POOL_CHECK expected=N actual=M` mismatch | RAMWorks bank failure or wrong `-p` | Halt; power off, reseat RAMWorks, re-run `hwprobe.po` & `RAMTEST.SYS`. |
 | `FAIL:timer-preemptive` (`mode=3`) | No Slot 4 Mockingboard/Mouse IRQ | Check A2FPGA virtual Slot 4 or physical Mockingboard & INT daisy chain. |
-| `FAIL:serial-present` (`-s`) | SSC missing or still hidden in Slot 3 | Power off; move SSC to Slot 2. |
+| `FAIL:serial-present` (`-s`) | SSC missing or not in Slot 2 | Power off; restore SSC to Slot 2 (SW2-6 IRQ ON). |
 | `FAIL:serial-unowned` (`-s`) | Another process holds `NET_LOCKPID` | Stop active serial process (`ps` / `netstat`) and re-verify exclusive serial lock before retrying. |
 | `cpipeleak` fails with `oft=1` | Stdout redirected to a file | Re-run unredirected directly on TTY. |
 | `filestress` fails | Disk/SmartPort error or full volume | Run `rm -f /tmp/f*`, check `df`, inspect storage card. |
@@ -129,7 +133,7 @@ Add one card per power cycle and re-run `hwprobe.po`:
 
 ## 6. MAME 0.285 Qualification Evidence vs. Unverified Physical Items
 
-All **12/12** checks in `scripts/test-commissioning-image.sh` passed in MAME 0.285 (archived in `benchmarks/results/commissioning/rc3-commish-qual.json`, `schema: a2lab.commissioning_qualification.v2`, `remediation_task: A2-011`, `physical_hardware_verified: false`):
+All **12/12** checks in `scripts/test-commissioning-image.sh` passed in MAME 0.285 against the RC3 baseline (`remediation_task: A2-011`, `physical_hardware_verified: false` at that time — the byte-identical revised probe has since earned `PHYSICAL PASS` in A2-375/A2-379). The RC3 qualification JSON was not carried forward as an RC6 claim. RC6 status: A2-386 rebuilt the image on frozen `integ-rc6` (`HOST PASS`, `maux-commish.po` `27a83824…`); A2-402 confirms the same pins `HOST GO`; full RC6 MAME requalification is pending/in flight under A2-405 (Agent 2). The RC3 check list below is retained as the historical baseline:
 - `01` `zflag-scan2(cdiag)`: PASS (0 hits).
 - `02` `hwprobe(apple2ee 128K ext80)`: PASS (`MAUX_READY=NO NEED=RAMWORKS`).
 - `03` `hwprobe(apple2ee 8 MiB rw3)`: PASS (`BANKS=0080`, `MAUX_READY=YES`).
