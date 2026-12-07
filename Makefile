@@ -459,6 +459,13 @@ $(DISKS)/maux-commish.po: $(DISKS)/maux-patched.po \
 ##@ Firmware
 .PHONY: firmware
 SSC_SLOT ?= 3
+# A2-411: optionally infer SSC_SLOT from a machines/<name>.json profile when the
+# caller did not pass SSC_SLOT explicitly (default unchanged when unset).
+ifneq ($(MACHINE_PROFILE),)
+ifeq ($(origin SSC_SLOT),file)
+SSC_SLOT := $(or $(shell python3 scripts/machine-ssc-slot.py machines/$(MACHINE_PROFILE).json 2>/dev/null),3)
+endif
+endif
 firmware: $(BIN)/firmware/a2mon-tcp-s$(SSC_SLOT).bin $(BIN)/firmware/a2mon-ipv4-s$(SSC_SLOT).bin $(BIN)/firmware/a2mon-top-buffered-s$(SSC_SLOT).bin $(BIN)/firmware/romcopy-stock-s$(SSC_SLOT).bin $(BIN)/firmware/a2mon-top-baud-s$(SSC_SLOT).bin $(BIN)/firmware/a2mon-top-stream-s$(SSC_SLOT).bin $(BIN)/firmware/a2mon-top-s$(SSC_SLOT).bin $(BIN)/firmware/a2mon-nmos-s$(SSC_SLOT).bin $(BIN)/firmware/romdump.sys $(BIN)/firmware/romdump-0800.bin $(BIN)/firmware/a2mon.sys $(BIN)/firmware/a2monr.bin ## Build ROM dumpers and diskless, ProDOS and resident A2MON
 $(BIN)/firmware/romdump.sys: firmware/romdump/romdump.s apps/common/sys.cfg
 	@mkdir -p $(@D)

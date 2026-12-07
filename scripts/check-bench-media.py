@@ -13,7 +13,11 @@ Exit 0 = all selected gates pass; exit 1 = at least one gate failed closed.
 import argparse
 import hashlib
 import os
+import re
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import machine_profile  # noqa: E402
 
 STALE = "STALE/UNQUALIFIED MEDIA"
 NMOS_S2 = "9476e52053de37ba186232b577022e803f457ec62eefa2002ccd3cfc20a0c151"
@@ -92,17 +96,21 @@ def check_recovery(path):
     return (not reasons), reasons
 
 
-def check_slot2_fw(fwdir):
-    """Gate 4: all 11 *-s2.bin present, non-empty, and nmos-s2 pinned."""
+def fw_names(slot=2):
+    return [re.sub(r"-s2\.bin$", f"-s{slot}.bin", n) for n in FW11]
+
+
+def check_slot2_fw(fwdir, slot=2):
+    """Gate 4: all 11 *-s<slot>.bin present, non-empty, and (slot 2) nmos pinned."""
     reasons = []
-    for name in FW11:
+    for name in fw_names(slot):
         p = os.path.join(fwdir, name)
         if not os.path.isfile(p):
             reasons.append(f"{fwdir}: missing {name}")
         elif os.path.getsize(p) == 0:
             reasons.append(f"{fwdir}: empty {name}")
-    nmos = os.path.join(fwdir, "a2mon-nmos-s2.bin")
-    if os.path.isfile(nmos) and sha256_file(nmos) != NMOS_S2:
+    nmos = os.path.join(fwdir, f"a2mon-nmos-s{slot}.bin")
+    if slot == 2 and os.path.isfile(nmos) and sha256_file(nmos) != NMOS_S2:
         reasons.append(f"{nmos}: sha256 != {NMOS_S2}")
     return (not reasons), reasons
 
@@ -115,7 +123,19 @@ def main(argv=None):
     ap.add_argument("--check-recovery", metavar="A2MON.PO", help="A2MON recovery disk")
     ap.add_argument("--check-slot2-fw", metavar="FWDIR", help="directory of *-s2.bin")
     ap.add_argument("--allow-ramtest", action="store_true")
+    ap.add_argument("--machine-profile", metavar="PATH", help="machines/<profile>.json; infer SSC_SLOT")
+    ap.add_argument("--ssc-slot", type=int, help="explicit SSC slot override")
     a = ap.parse_args(argv)
+
+    slot = 2
+    if a.machine_profile:
+        try:
+            slot = machine_profile.resolve_ssc_slot(a.machine_profile, a.ssc_slot)
+        except machine_profile.ProfileError as e:
+            print(f"check-bench-media: {e}", file=sys.stderr)
+            return 2
+    elif a.ssc_slot is not None:
+        slot = a.ssc_slot
 
     if not (a.check_release or a.check_recovery or a.check_slot2_fw):
         print("check-bench-media: no --check-* gates requested", file=sys.stderr)
@@ -142,7 +162,7 @@ def main(argv=None):
         report(f"destructive {os.path.basename(a.check_recovery)}",
                *check_destructive(a.check_recovery, a.allow_ramtest))
     if a.check_slot2_fw:
-        report("slot2-fw", *check_slot2_fw(a.check_slot2_fw))
+        report(f"slot2-fw (slot {slot})", *check_slot2_fw(a.check_slot2_fw, slot))
 
     print("bench-media verdict:", "PASS" if ok else "FAIL")
     return 0 if ok else 1

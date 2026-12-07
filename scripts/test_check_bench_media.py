@@ -7,7 +7,10 @@ slot-2 NMOS firmware pin itself needs private firmware bytes and
 is covered only by its missing-file failure mode.
 """
 import importlib.util
+import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -21,6 +24,77 @@ FW = os.path.join(ROOT, "build/bin/firmware")
 spec = importlib.util.spec_from_file_location("check_bench_media", os.path.join(HERE, "check-bench-media.py"))
 cbm = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cbm)
+
+sys.path.insert(0, HERE)
+import machine_profile as mp  # noqa: E402
+
+# Public synthetic subset: machine profiles are generated with _profile().
+
+
+def _profile(slots):
+    d = tempfile.mkdtemp()
+    p = os.path.join(d, "p.json")
+    with open(p, "w") as f:
+        json.dump({"slots": slots}, f)
+    return p
+
+
+def _fw_dir(slot):
+    d = tempfile.mkdtemp()
+    for n in cbm.fw_names(slot):
+        with open(os.path.join(d, n), "wb") as f:
+            f.write(b"x")
+    return d
+
+
+class TestMachineProfile(unittest.TestCase):
+    def test_owner_and_bench_resolve_slot2(self):
+        self.assertEqual(mp.resolve_ssc_slot(_profile({"2": "ssc"})), 2)
+        self.assertEqual(mp.resolve_ssc_slot(_profile({"2": "ssc", "5": "printer"})), 2)
+
+    def test_slot3_inferred(self):
+        self.assertEqual(mp.resolve_ssc_slot(_profile({"3": "ssc"})), 3)
+
+    def test_missing_and_multi_fail_closed(self):
+        for slots in ({}, {"2": "ssc", "5": "ssc"}, {"1": "printer"}):
+            with self.assertRaises(mp.ProfileError):
+                mp.resolve_ssc_slot(_profile(slots))
+
+    def test_explicit_override_precedence(self):
+        self.assertEqual(mp.resolve_ssc_slot(_profile({"2": "ssc"}), 5), 5)
+        self.assertEqual(mp.resolve_ssc_slot(_profile({"2": "ssc", "5": "ssc"}), 1), 1)
+        with self.assertRaises(mp.ProfileError):
+            mp.resolve_ssc_slot(_profile({"2": "ssc"}), 9)
+
+    def test_cli(self):
+        r = subprocess.run([sys.executable, os.path.join(HERE, "machine-ssc-slot.py"), _profile({"2": "ssc"})],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "2")
+        r = subprocess.run([sys.executable, os.path.join(HERE, "machine-ssc-slot.py"), _profile({})],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 2)
+
+    def test_check_bench_media_slot_selection(self):
+        import contextlib, io
+        fw = _fw_dir(3)
+        prof = _profile({"3": "ssc"})
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cbm.main(["--machine-profile", prof, "--check-slot2-fw", fw])
+        self.assertEqual(rc, 0, buf.getvalue())
+        self.assertIn("slot 3", buf.getvalue())
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cbm.main(["--ssc-slot", "3", "--check-slot2-fw", fw])
+        self.assertEqual(rc, 0, buf.getvalue())
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cbm.main(["--machine-profile", _profile({}), "--check-slot2-fw", fw])
+        self.assertEqual(rc, 2)
+
+
+
 
 
 def write_blob(path, chunks):
