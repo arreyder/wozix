@@ -62,6 +62,24 @@ single-quote-free (maux `sh` quoting); the runner refuses otherwise.
 Random fixtures use Go's `math/rand` with the given seed, so they are the
 same on every run and on both sides.
 
+### maux `sh` builtins shadow bare command names
+
+maux `sh` runs a bare `test`, `[`, `cd`, `exit`, `export`, ... as a
+**builtin** (`testeval.s` and friends), so a bare name never reaches the
+`/BIN` port binary -- a `test` case would silently exercise the shell
+builtin, not the sbase port. To differential-test a shipped port, invoke
+it by absolute path on the maux side and keep the bare name as the host
+reference via `ref_args`:
+
+```json
+{"name": "test-str-eq", "args": ["/bin/test", "abc", "=", "abc"],
+ "ref_args": ["test", "abc", "=", "abc"]}
+```
+
+`args` is the maux `sh` command line; `ref_args` (when present, else
+`args`) is the host reference command line. Use this for every port whose
+name is also a shell builtin (`test`, `[`, `echo`, `printf`, `pwd`, ...).
+
 ## What is compared, and what may be normalised
 
 | field | rule |

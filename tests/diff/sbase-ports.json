@@ -10,6 +10,12 @@
   {
    "name": "test-str-eq",
    "args": [
+    "/bin/test",
+    "abc",
+    "=",
+    "abc"
+   ],
+   "ref_args": [
     "test",
     "abc",
     "=",
@@ -19,6 +25,12 @@
   {
    "name": "test-str-ne",
    "args": [
+    "/bin/test",
+    "a",
+    "!=",
+    "b"
+   ],
+   "ref_args": [
     "test",
     "a",
     "!=",
@@ -28,6 +40,12 @@
   {
    "name": "test-int-eq",
    "args": [
+    "/bin/test",
+    "3",
+    "-eq",
+    "3"
+   ],
+   "ref_args": [
     "test",
     "3",
     "-eq",
@@ -37,6 +55,12 @@
   {
    "name": "test-int-lt",
    "args": [
+    "/bin/test",
+    "2",
+    "-lt",
+    "10"
+   ],
+   "ref_args": [
     "test",
     "2",
     "-lt",
@@ -46,6 +70,12 @@
   {
    "name": "test-int-gt-false",
    "args": [
+    "/bin/test",
+    "2",
+    "-gt",
+    "10"
+   ],
+   "ref_args": [
     "test",
     "2",
     "-gt",
@@ -55,6 +85,12 @@
   {
    "name": "test-int-nonnumeric",
    "args": [
+    "/bin/test",
+    "abc",
+    "-eq",
+    "def"
+   ],
+   "ref_args": [
     "test",
     "abc",
     "-eq",
@@ -64,6 +100,11 @@
   {
    "name": "test-z-empty",
    "args": [
+    "/bin/test",
+    "-z",
+    ""
+   ],
+   "ref_args": [
     "test",
     "-z",
     ""
@@ -72,6 +113,11 @@
   {
    "name": "test-n-nonempty",
    "args": [
+    "/bin/test",
+    "-n",
+    "x"
+   ],
+   "ref_args": [
     "test",
     "-n",
     "x"
@@ -80,6 +126,11 @@
   {
    "name": "test-n-empty",
    "args": [
+    "/bin/test",
+    "-n",
+    ""
+   ],
+   "ref_args": [
     "test",
     "-n",
     ""
@@ -88,7 +139,7 @@
   {
    "name": "test-file-f",
    "args": [
-    "test",
+    "/bin/test",
     "-f",
     "a"
    ],
@@ -96,12 +147,17 @@
     "a": {
      "text": "hello world\n"
     }
-   }
+   },
+   "ref_args": [
+    "test",
+    "-f",
+    "a"
+   ]
   },
   {
    "name": "test-file-s-empty",
    "args": [
-    "test",
+    "/bin/test",
     "-s",
     "e"
    ],
@@ -109,12 +165,17 @@
     "e": {
      "text": ""
     }
-   }
+   },
+   "ref_args": [
+    "test",
+    "-s",
+    "e"
+   ]
   },
   {
    "name": "test-file-d-onfile",
    "args": [
-    "test",
+    "/bin/test",
     "-d",
     "a"
    ],
@@ -122,11 +183,21 @@
     "a": {
      "text": "hello world\n"
     }
-   }
+   },
+   "ref_args": [
+    "test",
+    "-d",
+    "a"
+   ]
   },
   {
    "name": "test-file-missing",
    "args": [
+    "/bin/test",
+    "-e",
+    "nope"
+   ],
+   "ref_args": [
     "test",
     "-e",
     "nope"
@@ -135,6 +206,13 @@
   {
    "name": "test-not",
    "args": [
+    "/bin/test",
+    "!",
+    "a",
+    "=",
+    "b"
+   ],
+   "ref_args": [
     "test",
     "!",
     "a",
@@ -145,12 +223,22 @@
   {
    "name": "test-noargs",
    "args": [
+    "/bin/test"
+   ],
+   "ref_args": [
     "test"
    ]
   },
   {
    "name": "test-too-many",
    "args": [
+    "/bin/test",
+    "a",
+    "=",
+    "b",
+    "c"
+   ],
+   "ref_args": [
     "test",
     "a",
     "=",
@@ -161,6 +249,12 @@
   {
    "name": "test-bad-binary",
    "args": [
+    "/bin/test",
+    "a",
+    "-zzz",
+    "b"
+   ],
+   "ref_args": [
     "test",
     "a",
     "-zzz",
@@ -170,6 +264,11 @@
   {
    "name": "test-bad-unary",
    "args": [
+    "/bin/test",
+    "-zzz",
+    "a"
+   ],
+   "ref_args": [
     "test",
     "-zzz",
     "a"
@@ -236,7 +335,8 @@
    "args": [
     "printenv",
     "-Z"
-   ]
+   ],
+   "known": "sbase printenv usage() exits 1 via eprintf vs uutils/GNU printenv exit 2 on invalid option"
   },
   {
    "name": "printenv-all",
