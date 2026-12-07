@@ -88,6 +88,11 @@ __attribute__((weak)) int putchar(int c)
     return fputc(c, stdout);
 }
 
+__attribute__((weak)) int putc(int c, FILE *f)
+{
+    return fputc(c, f);
+}
+
 __attribute__((weak)) size_t fwrite(const void *ptr, size_t size, size_t nmemb, FILE *f)
 {
     size_t total;
@@ -144,6 +149,16 @@ __attribute__((weak)) int fgetc(FILE *f)
 __attribute__((weak)) int getchar(void)
 {
     return fgetc(stdin);
+}
+
+/* getc must be DEFINED here, not left to fall through to libc.a. libmaux.a's
+ * getdelim/getline call getc; with no definition in this archive the linker
+ * extracts libc.a(getc), which reaches for libc's own FILE machinery instead
+ * of this file's fgetc/ferror above. Keep it weak like every other symbol
+ * here so a program-provided stdio still overrides it. */
+__attribute__((weak)) int getc(FILE *f)
+{
+    return fgetc(f);
 }
 
 __attribute__((weak)) int ungetc(int c, FILE *f)
