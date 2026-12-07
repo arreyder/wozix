@@ -517,7 +517,7 @@ var emuCases = []emuCase{
 		Post:  checkNetConcurrent},
 	{Name: "maux-tcp", Frames: 13500, Disk: "build/disks/maux-pool.po", TCPGW: "echo",
 		Env:   []string{"A2_CAPS=off", "A2_KEY_DELAY=1200", "A2_POST_FRAMES=6000", "A2_SSC_IRQ=on"},
-		Keys:  "lctcp ticks > /tmp/base\r{w:480}anc -v @ECHO@ /tmp/netin /tmp/one > /tmp/log1 &\r{w:60}lanc -v @ECHO@ /tmp/netin /tmp/two > /tmp/log2 &\r{w:60}lctcp ticks > /tmp/ticks &\r{w:0}lbsort -v /tmp/w1 > /tmp/w1s\r",
+		Keys:  "lctcp ticks > /tmp/base\r{w:480}anc -v @ECHO@ /tmp/netin /tmp/one > /tmp/log1 2>&1 &\r{w:60}lanc -v @ECHO@ /tmp/netin /tmp/two > /tmp/log2 2>&1 &\r{w:60}lctcp ticks > /tmp/ticks &\r{w:0}lbsort -v /tmp/w1 > /tmp/w1s\r",
 		Speed: 4,
 		Post:  checkTCPEcho},
 	{Name: "maux-tcp-lifecycle", Frames: 4800, Disk: "build/disks/maux-pool.po", TCPGW: "life",
