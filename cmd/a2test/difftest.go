@@ -173,6 +173,17 @@ func resolveGuestImage(specImage, override string) string {
 	return p(specImage)
 }
 
+// difftestImageLabel is the image path recorded in the report (JSON "image"
+// and the Markdown "Image:" header): the effective -image override when one
+// is given, otherwise the suite's declared image verbatim so default reports
+// stay byte-identical.
+func difftestImageLabel(specImage, override string) string {
+	if override != "" {
+		return override
+	}
+	return specImage
+}
+
 func runDifftest(specPath, reportPath, imageOverride, mdOut string) int {
 	raw, err := os.ReadFile(specPath)
 	if err != nil {
@@ -189,7 +200,7 @@ func runDifftest(specPath, reportPath, imageOverride, mdOut string) int {
 	if reportPath == "" {
 		reportPath = p("build", "reports", "difftest-"+spec.Suite+".json")
 	}
-	rep := dtReport{Suite: spec.Suite, Image: spec.Image, When: time.Now().UTC().Format(time.RFC3339),
+	rep := dtReport{Suite: spec.Suite, Image: difftestImageLabel(spec.Image, imageOverride), When: time.Now().UTC().Format(time.RFC3339),
 		Reference: map[string]string{}, Counts: map[string]int{}}
 	for _, c := range spec.Ref {
 		name := spec.RefPrefix + c

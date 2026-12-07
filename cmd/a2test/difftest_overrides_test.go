@@ -40,6 +40,31 @@ func TestResolveGuestImage(t *testing.T) {
 	}
 }
 
+// TestDifftestImageLabel: the report must record the effective image, not the
+// suite default, when -image overrides it; with no override the declared
+// image is preserved verbatim (default reports stay byte-identical).
+func TestDifftestImageLabel(t *testing.T) {
+	const spec = "build/disks/maux-unix.po"
+	if got := difftestImageLabel(spec, "/tmp/alt/override.po"); got != "/tmp/alt/override.po" {
+		t.Fatalf("override label = %q", got)
+	}
+	if got := difftestImageLabel(spec, ""); got != spec {
+		t.Fatalf("default label = %q, want %q", got, spec)
+	}
+
+	// The label flows into the Markdown Image: header both ways.
+	overrideRep := sampleDifftestReport()
+	overrideRep.Image = difftestImageLabel(spec, "/tmp/alt/override.po")
+	if md := difftestMarkdown(overrideRep); !strings.Contains(md, "Image: `/tmp/alt/override.po`") {
+		t.Fatalf("markdown missing override image:\n%s", md)
+	}
+	defaultRep := sampleDifftestReport()
+	defaultRep.Image = difftestImageLabel(spec, "")
+	if md := difftestMarkdown(defaultRep); !strings.Contains(md, "Image: `build/disks/maux-unix.po`") {
+		t.Fatalf("markdown missing default image:\n%s", md)
+	}
+}
+
 func sampleDifftestReport() *dtReport {
 	return &dtReport{
 		Suite:  "coreutils-ext",
