@@ -71,6 +71,9 @@ func main() {
 	window := fs.Int("window", 1, "netbench: serial reply credit window (1 to 8)")
 	netDisk := fs.String("disk", p("build", "disks", "maux-pool.po"), "netbench/scale-audit: play image to copy for each capture")
 	scaleFrames := fs.Int("frames", 0, "scale-audit: extended diagnostic frame budget")
+	scaleSerial := fs.String("serial", "", "scale-audit: physical serial device (9600 8N1) host-peer mode")
+	scaleListen := fs.String("listen", "", "scale-audit: loopback TCP bridge host:port host-peer mode")
+	scaleTimeout := fs.Duration("timeout", 180*time.Second, "scale-audit: host-peer wait bound")
 	benchJSON := fs.String("json", p("build", "reports", "benchmark.json"), "benchmark: JSON results")
 	base := fs.String("base", p("benchmarks", "baseline.json"), "bench-diff: baseline results")
 	newer := fs.String("new", p("build", "reports", "benchmark.json"), "bench-diff: new results")
@@ -85,7 +88,8 @@ func main() {
 	pbSrc := fs.String("src", "benchmarks/workloads/prime_cc.c", "profile-build: C source file to compile & profile")
 	pbOpt := fs.String("opt", "-O2", "profile-build: optimization flag")
 	fs.Parse(os.Args[2:])
-	if slices.Contains([]string{"emu", "profile", "profile-build", "coverage", "benchmark", "netbench", "scale-audit"}, cmd) {
+	hostPeer := cmd == "scale-audit" && (*scaleSerial != "" || *scaleListen != "")
+	if !hostPeer && slices.Contains([]string{"emu", "profile", "profile-build", "coverage", "benchmark", "netbench", "scale-audit"}, cmd) {
 		lock, err := lockEmulatorReports()
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -116,7 +120,11 @@ func main() {
 	case "emu":
 		code = runEmu(*report, *jobs, *only)
 	case "scale-audit":
-		code = runScaleAudit(*report, *netDisk, *scaleFrames)
+		if hostPeer {
+			code = runScaleAuditPeer(*scaleSerial, *scaleListen, *report, *scaleTimeout)
+		} else {
+			code = runScaleAudit(*report, *netDisk, *scaleFrames)
+		}
 	case "netbench":
 		code = runNetBench(*report, *jobs, *repeat, *only, *soak, *window, *netDisk)
 	case "netbench-check":
