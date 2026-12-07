@@ -1,4 +1,4 @@
-From 9d3fdc5a3c642a4b6ab7ba29f350c873e025dd80 Mon Sep 17 00:00:00 2001
+From e4c13d46bd0d01d6fe117e36bccd5778475d93b8 Mon Sep 17 00:00:00 2001
 From: Agent 4 <agent-4@wozix.invalid>
 Date: Sun, 6 Dec 2026 16:13:04 -0600
 Subject: [PATCH] kernel: restartable cold spawn on loader preemption (P13)
@@ -14,14 +14,17 @@ Measured: flat +253 B (34083 -> 34336), headroom 709 -> 456 B;
 KSEG/LSEG sizes unchanged; BSS +12 B (LDR_SAVE/REF/OWN/BANK).
 ---
  docs/KLEDGER-TABLE.md   | 40 +++++++++++++-----------
+ inc/proc.const.equ      |  1 +
  src/kernel/process.s    |  6 ++++
  src/kernel/process2.s   | 68 +++++++++++++++++++++++++++++++++++++++--
  src/kernel/procfork.s   |  6 +++-
  src/kernel/procspawn3.s | 47 ++++++++++++++++++++++++++--
- 5 files changed, 143 insertions(+), 24 deletions(-)
+ src/test/forktest.s     |  5 ++-
+ src/test/forktestb.s    |  6 +++-
+ 8 files changed, 153 insertions(+), 26 deletions(-)
 
 diff --git a/docs/KLEDGER-TABLE.md b/docs/KLEDGER-TABLE.md
-index 776738f..ca12c7e 100644
+index 776738f..2dfb330 100644
 --- a/docs/KLEDGER-TABLE.md
 +++ b/docs/KLEDGER-TABLE.md
 @@ -3,36 +3,36 @@
@@ -29,7 +32,7 @@ index 776738f..ca12c7e 100644
  A kernel change regenerates it with one command and the diff rides in the commit.
  
 -Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 32980 listing rows.  Every emitted byte is attributed; the sums below equal the files on disk (scripts/kledger.py header: the exhaustiveness contract).
-+Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 33095 listing rows.  Every emitted byte is attributed; the sums below equal the files on disk (scripts/kledger.py header: the exhaustiveness contract).
++Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 33096 listing rows.  Every emitted byte is attributed; the sums below equal the files on disk (scripts/kledger.py header: the exhaustiveness contract).
  
  ## Sections
  
@@ -150,8 +153,20 @@ index 776738f..ca12c7e 100644
  | 162 | src/kernel/procdev.s | KSEG_LOAD | code |
  | 1 | src/kernel/procdev.s | KL_DESTHI | storage |
  | 1 | src/kernel/procdev.s | KL_MAXPG | storage |
+diff --git a/inc/proc.const.equ b/inc/proc.const.equ
+index 2dd5378..a510954 100644
+--- a/inc/proc.const.equ
++++ b/inc/proc.const.equ
+@@ -33,6 +33,7 @@ TTY_RD_CHAN   equ  $A0
+ SER_RD_CHAN   equ  $A4    ;serial RX (ser.s); $A0-$A3
+                           ;are TTY_RD_CHAN+console 0..3
+ SLP_CHAN      equ  $B0    ;SYS_SLEEPUNTIL (procfile3.s)
++LDR_CHAN      equ  $C0    ;loader lock: process2.s, procfork.s
+ PPP_RNG_BASE equ $0C00
+ MLI_ERR_EOF         equ $4C
+ PMLI_XFR_SIZE  equ $200
 diff --git a/src/kernel/process.s b/src/kernel/process.s
-index 8e049dc..03535b8 100644
+index 8e049dc..2f61b46 100644
 --- a/src/kernel/process.s
 +++ b/src/kernel/process.s
 @@ -298,6 +298,12 @@ PRC_REMAIN ds 2
@@ -159,16 +174,16 @@ index 8e049dc..03535b8 100644
  PRC_CHUNK  ds 2               ;K1: 512 needs 2 bytes
  PRC_IOBUF_ID ds 1
 +*-- A2-070 EXPERIMENT (disposable): restartable cold load.
-+LDR_CHAN    equ   $C0              ;loader-lock wait channel
++*-- LDR_CHAN (loader lock, $C0): inc/proc.const.equ
 +LDR_SAVE    ds    9                ;PRC_USER_PTR..PRC_IOBUF_ID
 +LDR_REF     ds    1                ;open MLI refnum (raw)
 +LDR_OWN     ds    1                ;pid of the suspended load
-+LDR_BANK    ds    1                ;PRC_CHLD_BANK (SYS_WAIT reap writes it)
++LDR_BANK    ds    1                ;PRC_CHLD_BANK (reap)
  PRC_LENDX   ds 1                 ;lending scratch: the OFT index
                                   ;being unparked (PRC_UNPARK)
  PRC_VICT    ds 1                 ;lending scratch: the victim
 diff --git a/src/kernel/process2.s b/src/kernel/process2.s
-index a9b8dcc..8f01e65 100644
+index a9b8dcc..b7df43a 100644
 --- a/src/kernel/process2.s
 +++ b/src/kernel/process2.s
 @@ -56,7 +56,23 @@ PRC_SPAWN
@@ -183,13 +198,13 @@ index a9b8dcc..8f01e65 100644
 +            lda   #LDR_CHAN
 +            jmp   PRC_BLCK_RTRY
 +:ldfree     lda   LDR_OWN
-+            bne   :ldok          ; live owner re-entering: hands off
++            bne   :ldok          ;live owner: hands off
 +            lda   LDR_REF
 +            beq   :ldok          ; nothing pending
 +            phx
-+            jsr   PCLS_RAWREF_A  ; A = the abandoned ref (non-zero)
++            jsr   PCLS_RAWREF_A  ;A = abandoned ref
 +            stz   LDR_REF
-+            lda   LDR_SAVE+8     ; C2: release the IBF only after its file is closed
++            lda   LDR_SAVE+8     ;C2: free IBF after close
 +            jsr   PRC_FR_IBF_A
 +            plx
 +:ldok       jsr   PRC_BLTN
@@ -239,29 +254,29 @@ index a9b8dcc..8f01e65 100644
              ply                          ;wait shadow (main):
              lda   #0                     ;after the bracket; a
              sta   K_WAIT_SHD,y           ;victim may be BLOCKED
-+*-- A2-095: abandon a suspended load on owner death. Reached from
++*-- A2-095: abandon a suspended load on owner death.
 +*-- syscall and tick context alike (all deaths funnel here):
 +*-- MLI-free throughout (the ref is NOT closed here -- see the
 +*-- spawn-entry pending close below). Must sit after the ZOMBIE
 +*-- marking above: a concurrent death path must observe ZOMBIE
 +*-- and skip, never double-release.
-+            cpy   LDR_OWN                ;dying pid still owns a load?
++            cpy   LDR_OWN                ;owner dying?
 +            bne   :ldabort_no
-+            php                          ;atomic vs ticks from here
++            php                          ;atomic vs ticks
 +            sei
-+            phx                          ;preserve X: contract-conservative
++            phx                          ;keep X
 +            lda   LZ_TMPB
-+            pha                          ;preserve FIND scratch: no new BSS
-+            stz   LDR_OWN                ;release lock first: no re-entry
++            pha                          ;keep FIND scratch
++            stz   LDR_OWN                ;unlock first
 +            lda   LDR_BANK
-+            jsr   LZ_FIND_BNK            ;X=slot, or carry set: untagged
++            jsr   LZ_FIND_BNK            ;X=slot, C=untagged
 +            bcs   :ldabort_push
-+            jsr   LZ_DROP                ;forget tag: never retain a partial image
++            jsr   LZ_DROP                ;drop partial tag
 +:ldabort_push
 +            lda   LDR_BANK
-+            jsr   PRC_PUSH_BANK          ;free list (memory-only)
++            jsr   PRC_PUSH_BANK          ;free list only
 +            lda   #LDR_CHAN
-+            jsr   SCH_WAKEUP             ;tick-safe; BANKSEL stays 0
++            jsr   SCH_WAKEUP             ;tick-safe
 +            pla
 +            sta   LZ_TMPB
 +            plx
@@ -288,7 +303,7 @@ index e1a77cd..059da39 100644
              lda   K_CALLER_SP
              sta   FRK_SP
 diff --git a/src/kernel/procspawn3.s b/src/kernel/procspawn3.s
-index 945893f..2958e06 100644
+index 945893f..ed2a814 100644
 --- a/src/kernel/procspawn3.s
 +++ b/src/kernel/procspawn3.s
 @@ -50,7 +50,10 @@ PRC_CHK_BASE
@@ -296,7 +311,7 @@ index 945893f..2958e06 100644
  PRC_LD_FL_IMG
              stz   K_BC_ERR
 -            lda   LZ_WARM
-+            lda   LDR_OWN          ;A2-070: owner re-entry resumes
++            lda   LDR_OWN          ;A2-070: re-entry
 +            beq   :ldfresh         ;the still-open load
 +            jmp   :ldres
 +:ldfresh    lda   LZ_WARM
@@ -307,7 +322,7 @@ index 945893f..2958e06 100644
              pha
              lda   PML_OPN_PARMS+MLI_OPEN_REF
              jsr   PCLS_RAWREF_A
-+            stz   LDR_REF                ;A2-095: clear abandoned-ref marker
++            stz   LDR_REF                ;A2-095: clr ref
              lda   PRC_IOBUF_ID
              jsr   PRC_FR_IBF_A
              pla
@@ -315,7 +330,7 @@ index 945893f..2958e06 100644
              beq   :copied
              lda   PML_OPN_PARMS+MLI_OPEN_REF
              jsr   PCLS_RAWREF_A
-+            stz   LDR_REF                ;A2-095: clear abandoned-ref marker
++            stz   LDR_REF                ;A2-095: clr ref
              lda   PRC_IOBUF_ID
              jsr   PRC_FR_IBF_A
              rts
@@ -350,7 +365,7 @@ index 945893f..2958e06 100644
 +            lda   K_PARMLO
 +            sta   K_RESULT
 +            stz   K_RESULT_ERR
-+            lda   #3                   ;not a BankCopy code (0/1/2)
++            lda   #3                   ;not a BankCopy code
 +            sta   K_BC_ERR
 +            rts
 +:ldres      ldx   #8
@@ -365,10 +380,43 @@ index 945893f..2958e06 100644
  
  :done       lda   PML_OPN_PARMS+MLI_OPEN_REF
              jsr   PCLS_RAWREF_A
-+            stz   LDR_REF                ;A2-095: clear abandoned-ref marker
++            stz   LDR_REF                ;A2-095: clr ref
              lda   PRC_IOBUF_ID
              jsr   PRC_FR_IBF_A
  * -- tags the child's bank with this program ONLY on this normal
+diff --git a/src/test/forktest.s b/src/test/forktest.s
+index a03d75b..6fb8949 100644
+--- a/src/test/forktest.s
++++ b/src/test/forktest.s
+@@ -13,7 +13,10 @@
+ *---------------------------------------------------------------
+ 
+ PTRP        equ   $E6
+-NBLOCKS     equ   61       ;60->61 2026-11-01: the SGR 1
++NBLOCKS     equ   62       ;61->62 2026-12-06: P13 restartable
++                           ;cold load, +253 B kernel, 234 B
++                           ;over $8200.
++                           ;60->61 2026-11-01: the SGR 1
+                            ;gate, +12 B kernel, 10 B over
+                            ;$8000 (2 B of headroom was all
+                            ;this harness had left).
+diff --git a/src/test/forktestb.s b/src/test/forktestb.s
+index 3418ed4..f521343 100644
+--- a/src/test/forktestb.s
++++ b/src/test/forktestb.s
+@@ -585,7 +585,11 @@ PAR_PROC_LEN equ PAR_PROC_END-PARENT_PROC
+ * -- kernel past the old fence; 43 -> 44 on 2026-09-03,
+ * -- VIDMODE V2.0's card store, 238 B over; processtest's
+ * -- own 24->48 history is the precedent).
+-            ds    $8200-*   ;60 -> 61 (2026-11-01: SGR 1
++            ds    $8400-*   ;61 -> 62 (2026-12-06: P13
++                                     ;restartable cold load,
++                                     ;+253 B kernel, 234 B
++                                     ;over $8200);
++                                     ;60->61 (2026-11-01: SGR 1
+                                      ;gated on what the
+                                      ;emphasis bit MEANS,
+                                      ;+12 B kernel, 10 over --
 -- 
 2.53.0
 
