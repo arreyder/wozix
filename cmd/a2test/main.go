@@ -55,7 +55,7 @@ func p(parts ...string) string { return filepath.Join(append([]string{root}, par
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: a2test sim|emu|difftest|compat|report|publish|tnfs-check|benchmark|bench-diff|netbench|netbench-check|scale-audit [flags]")
+		fmt.Fprintln(os.Stderr, "usage: a2test sim|emu|difftest|compat|report|publish|tnfs-check|benchmark|bench-diff|netbench|netbench-check|scale-audit|a2cc-peer [flags]")
 		os.Exit(2)
 	}
 	cmd := os.Args[1]
@@ -71,9 +71,12 @@ func main() {
 	window := fs.Int("window", 1, "netbench: serial reply credit window (1 to 8)")
 	netDisk := fs.String("disk", p("build", "disks", "maux-pool.po"), "netbench/scale-audit: play image to copy for each capture")
 	scaleFrames := fs.Int("frames", 0, "scale-audit: extended diagnostic frame budget")
-	scaleSerial := fs.String("serial", "", "scale-audit: physical serial device (9600 8N1) host-peer mode")
-	scaleListen := fs.String("listen", "", "scale-audit: loopback TCP bridge host:port host-peer mode")
-	scaleTimeout := fs.Duration("timeout", 180*time.Second, "scale-audit: host-peer wait bound")
+	peerSerial := fs.String("serial", "", "scale-audit/a2cc-peer: physical serial device (9600 8N1) host-peer mode")
+	peerListen := fs.String("listen", "", "scale-audit/a2cc-peer: loopback TCP bridge host:port host-peer mode")
+	peerTimeout := fs.Duration("timeout", 180*time.Second, "scale-audit/a2cc-peer: host-peer wait bound")
+	a2ccPort := fs.Int("cc-port", 7700, "a2cc-peer: ccsvc loopback port (0 = ephemeral)")
+	a2ccCache := fs.String("cache", "", "a2cc-peer: explicit cache dir (default fresh temp)")
+	a2ccRoot := fs.String("cc-root", root, "a2cc-peer: worktree root for ccsvc (sdk, toolchains)")
 	benchJSON := fs.String("json", p("build", "reports", "benchmark.json"), "benchmark: JSON results")
 	base := fs.String("base", p("benchmarks", "baseline.json"), "bench-diff: baseline results")
 	newer := fs.String("new", p("build", "reports", "benchmark.json"), "bench-diff: new results")
@@ -88,7 +91,7 @@ func main() {
 	pbSrc := fs.String("src", "benchmarks/workloads/prime_cc.c", "profile-build: C source file to compile & profile")
 	pbOpt := fs.String("opt", "-O2", "profile-build: optimization flag")
 	fs.Parse(os.Args[2:])
-	hostPeer := cmd == "scale-audit" && (*scaleSerial != "" || *scaleListen != "")
+	hostPeer := (cmd == "scale-audit" || cmd == "a2cc-peer") && (*peerSerial != "" || *peerListen != "")
 	if !hostPeer && slices.Contains([]string{"emu", "profile", "profile-build", "coverage", "benchmark", "netbench", "scale-audit"}, cmd) {
 		lock, err := lockEmulatorReports()
 		if err != nil {
@@ -119,9 +122,11 @@ func main() {
 		return
 	case "emu":
 		code = runEmu(*report, *jobs, *only)
+	case "a2cc-peer":
+		code = runA2CCPeer(*peerSerial, *peerListen, *report, *peerTimeout, *a2ccPort, *a2ccCache, *a2ccRoot)
 	case "scale-audit":
 		if hostPeer {
-			code = runScaleAuditPeer(*scaleSerial, *scaleListen, *report, *scaleTimeout)
+			code = runScaleAuditPeer(*peerSerial, *peerListen, *report, *peerTimeout)
 		} else {
 			code = runScaleAudit(*report, *netDisk, *scaleFrames)
 		}
