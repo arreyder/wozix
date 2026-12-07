@@ -60,6 +60,8 @@ stage syscalls       1 python3 -I -B scripts/check-syscall-registry.py
 stage kernel-budget  1 python3 -I -B scripts/check-kernel-budget.py
 stage mem-ledger-prov 1 bash scripts/test-mem-ledger-provenance.sh
 stage build          1 make tools host firmware maux-unix ports maux-system iipix-demo maux-poll-images "$ROOT/build/bin/firmware/a2mon-ssc-streams-s3.bin" "$ROOT/build/disks/maux-netd.po"
+stage host-scripts   1 scripts/test-host-scripts.sh
+stage llvm-stdio-eof 1 bash scripts/test-getline-eof.sh
 stage go-test        1 go test -count=1 ./...
 stage compiler       1 python3 -I -B tests/compiler/mos-comparisons/run.py --require-correct --llvm "$ROOT/toolchains/.install/llvm-mos-repaired/bin"
 stage go-vet         1 go vet ./...
