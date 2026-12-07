@@ -8,7 +8,7 @@ for a 24-pin `28C16A-25/P` EEPROM in an Apple II Super Serial Card.
 - `$C800-$CFFF` (2 KiB): the expansion ROM. `apps/a2pxe/a2pxe_rom.cfg` places
   `HEADER` at `$C800`, `CODE` at `$C820`, `SLOT` at `$CF00`.
 - Slot page `$CF00-$CFFF` = the card's `$Cn00` ROM: `$Cn00 = JMP $C820`, the
-  Apple II autostart signature `$Cn01=$20, $Cn03=$00, $Cn05=$03, $Cn07=$00`, and
+  Apple II autostart signature `$Cn01=$20, $Cn03=$00, $Cn05=$03, $Cn07=$3C`, and
   `$CnFF = $00` (the ROM's `$7FF` is clean).
 
 ## Boot flow
@@ -20,7 +20,7 @@ for a 24-pin `28C16A-25/P` EEPROM in an Apple II Super Serial Card.
 3. Send `A2PXE1\r\n`; poll RX with a ~2 s timeout, aborting on any key (`$C000` bit 7).
 4. Receive a framed image, verify CRC-16/CCITT-FALSE, reply `OK\r\n` (or `ERR\r\n`),
    `BIT $CFFF` (deselect the expansion ROM) and `JMP (entry_addr)`.
-5. On ~2 s timeout / key (with `BIT $C010` strobe clear) / magic / CRC error:\n   `BIT $CFFF` and `JMP $E000` (Applesoft warm return). `rxbyte` has a bounded\n   ~1 s inter-byte timeout so a mid-transfer host drop falls back cleanly.
+5. Silent ~2 s timeout / key abort (with `BIT $C010` strobe clear) falls back to Applesoft without `ERR`; wire/magic/length/CRC/inter-byte errors do send `ERR`. Both exits stage `BIT $CFFF` + `JMP target` in ZP `$0012` and run it with `JMP $0012` (never unmapping the ROM under the program counter); `failout` also inits `SOFTEV`/`PWREDUP` (`$03F2=$03,$03F3=$E0,$03F4=$00`). `txbyte` paces ~1,303 cycles (~1.27 ms); `rxbyte` has a bounded ~1 s timeout.
 
 ## Wire frame (host → card)
 

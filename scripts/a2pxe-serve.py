@@ -67,6 +67,7 @@ def respond(read, write, payload, load, entry, timeout=3.0, log=lambda m: None):
         log("a2pxe: no boot ping")
         return "timeout"
     log(f"a2pxe: ping -> {len(payload)} B at ${load:04X}, entry ${entry:04X}")
+    time.sleep(0.01)   # 10 ms settle: card 1-byte RX buffer + txbyte pacing
     write(frame(payload, load, entry))
     deadline = time.time() + 5.0
     buf = b""

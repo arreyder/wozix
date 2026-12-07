@@ -58,12 +58,12 @@ bpin:   ldx slotx
         lda $C000
         bpl @nokey
         bit $C010       ; clear the keyboard strobe before aborting
-        jmp fail
+        jmp failout     ; silent: no host byte ever arrived, so no ERR
 @nokey: dey
         bne bpin
         dec tmo1
         bne bpoll
-        jmp fail
+        jmp failout     ; silent timeout: no ERR when nothing was received
 
 hdr:    lda #$FF        ; CRC init $FFFF
         sta crclo
@@ -75,19 +75,23 @@ hrd:    jsr rxbyte
         iny
         cpy #10
         bne hrd
-        lda hdrmag+0    ; validate the "PX01" magic
+        lda hdrmag+0    ; validate the "PX01" magic (fail is out of branch range)
         cmp #'P'
-        bne fail
-        lda hdrmag+1
+        beq @m1
+        jmp fail
+@m1:    lda hdrmag+1
         cmp #'X'
-        bne fail
-        lda hdrmag+2
+        beq @m2
+        jmp fail
+@m2:    lda hdrmag+2
         cmp #'0'
-        bne fail
-        lda hdrmag+3
+        beq @m3
+        jmp fail
+@m3:    lda hdrmag+3
         cmp #'1'
-        bne fail
-        lda hdrmag+4    ; load_addr -> destination pointer
+        beq @m4
+        jmp fail
+@m4:    lda hdrmag+4    ; load_addr -> destination pointer
         sta dstlo
         lda hdrmag+5
         sta dsthi
@@ -134,8 +138,20 @@ okl:    ldy hc
         jsr txbyte
         inc hc
         jmp okl
-launch: bit $CFFF       ; deselect the expansion ROM
-        jmp (entrylo)
+launch: ; stage BIT $CFFF + JMP entry in ZP $12 (never BIT $CFFF under our own PC)
+        lda #$2C
+        sta $12
+        lda #$FF
+        sta $13
+        lda #$CF
+        sta $14
+        lda #$4C
+        sta $15
+        lda entrylo
+        sta $16
+        lda entryhi
+        sta $17
+        jmp $0012
 
 fail:   bit $C010       ; clear the keyboard strobe, then report + fall back
         lda #0
@@ -146,8 +162,26 @@ errl:   ldy hc
         jsr txbyte
         inc hc
         jmp errl
-failout: bit $CFFF      ; deselect the expansion ROM
-        jmp $E000       ; warm return to Applesoft / monitor
+failout: ; init SOFTEV/PWREDUP for a clean BASIC Ctrl-Reset, then the ZP trampoline
+        lda #$03
+        sta $03F2
+        lda #$E0
+        sta $03F3
+        lda #$00
+        sta $03F4
+        lda #$2C
+        sta $12
+        lda #$FF
+        sta $13
+        lda #$CF
+        sta $14
+        lda #$4C
+        sta $15
+        lda #$00
+        sta $16
+        lda #$E0
+        sta $17
+        jmp $0012
 
 ; A = byte from the ACIA. Bounded ~1 s inter-byte timeout (256*256*~16 cycles
 ; / 1.023 MHz) so a mid-transfer host drop falls back instead of hanging.
@@ -179,12 +213,12 @@ txw:    lda $C089,x
         bne txw
 txok:   pla
         sta $C088,x
-        ldy #0
-        ldx #0
-txd:    dex
-        bne txd
+        ldy #3          ; ~1,303 cycles = ~1.27 ms at 1.023 MHz:
+txo:    ldx #86         ;   per outer: LDX(2) + (85*5+2) + DEY(2) + BNE(3) = 434
+txd:    dex             ;   3 outers (last BNE not taken: -1) + LDY(2) ~= 1,303 cyc,
+        bne txd         ;   covering the ~1,065-cycle 10-bit 9600-baud shift time.
         dey
-        bne txd
+        bne txo
         rts
 
 ; CRC-16/CCITT-FALSE: crc ^= byte<<8; 8x (crc<<1; if carry crc ^= $1021).
@@ -214,7 +248,7 @@ errmsg:  .byte "ERR", $0D, $0A, 0
 ; JSR $FF58 pushes the return address whose PCH is $Cn; LDA $0100,X reads it
 ; (X = SP after TSX), and 4x ASL A turns $Cn into slot*16 ($C2 -> $20).
         .segment "SLOT"
-        .byte $A2, $20, $A0, $00, $A2, $03, $A2, $00
+        .byte $A2, $20, $A0, $00, $A2, $03, $A2, $3C
         bit $CFFF
         jsr $FF58
         tsx

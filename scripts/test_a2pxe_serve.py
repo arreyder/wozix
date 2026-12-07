@@ -26,7 +26,7 @@ class TestRom(unittest.TestCase):
             b = f.read()
         self.assertEqual(len(b), 2048)
         # Apple II autostart signature at the slot page $Cn01/$Cn03/$Cn05/$Cn07
-        self.assertEqual([b[0x701], b[0x703], b[0x705], b[0x707]], [0x20, 0x00, 0x03, 0x00])
+        self.assertEqual([b[0x701], b[0x703], b[0x705], b[0x707]], [0x20, 0x00, 0x03, 0x3C])
         self.assertEqual(b[0x700:0x702], bytes([0xA2, 0x20]))    # $Cn00: LDX #$20 (signature stub)
         self.assertEqual(b[0x7FF], 0x00)                              # $CnFF clean
         self.assertIn(b"A2PXE1", b)
@@ -35,13 +35,23 @@ class TestRom(unittest.TestCase):
         with open(ROM, "rb") as f:
             b = f.read()
         # $Cn00..$Cn07: executable signature (LDX #$20 / LDY #$00 / LDX #$03 / LDX #$00)
-        self.assertEqual(b[0x700:0x708], bytes([0xA2, 0x20, 0xA0, 0x00, 0xA2, 0x03, 0xA2, 0x00]))
+        self.assertEqual(b[0x700:0x708], bytes([0xA2, 0x20, 0xA0, 0x00, 0xA2, 0x03, 0xA2, 0x3C]))
         self.assertEqual(b[0x708:0x70B], bytes([0x2C, 0xFF, 0xCF]))   # BIT $CFFF
         self.assertEqual(b[0x70B:0x70E], bytes([0x20, 0x58, 0xFF]))   # JSR $FF58
         self.assertEqual(b[0x70E], 0xBA)                              # TSX
         self.assertEqual(b[0x70F:0x712], bytes([0xBD, 0x00, 0x01]))   # LDA $0100,X
         self.assertEqual(b[0x712:0x716], bytes([0x0A, 0x0A, 0x0A, 0x0A]))  # 4x ASL A
         self.assertEqual(b[0x718:0x71B], bytes([0x4C, 0x20, 0xC8]))   # JMP $C820
+
+    def test_txbyte_delay_and_exit_trampoline(self):
+        with open(ROM, "rb") as f:
+            b = f.read()
+        self.assertIn(bytes([0xA0, 0x03, 0xA2, 0x56, 0xCA, 0xD0, 0xFD, 0x88, 0xD0, 0xF8]), b)
+        armed = [0xC800 + i for i in range(0, 0x700 - 2) if b[i:i + 3] == bytes([0x2C, 0xFF, 0xCF])]
+        self.assertEqual(armed, [])
+        self.assertEqual(b[0x708:0x70B], bytes([0x2C, 0xFF, 0xCF]))
+        self.assertEqual(b.count(bytes([0x4C, 0x12, 0x00])), 2)
+        self.assertIn(bytes([0x8D, 0xF2, 0x03, 0xA9, 0xE0, 0x8D, 0xF3, 0x03]), b)
 
     def test_reassembles_clean(self):
         import subprocess
