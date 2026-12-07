@@ -117,9 +117,12 @@ func (g *wire) compile(ccPort int, req *ccsvc.Request) *ccsvc.Response {
 }
 
 func a2ccReq(src string) *ccsvc.Request {
-	return &ccsvc.Request{Compiler: "cc65", Opt: "-O1", Out: "t",
+	return &ccsvc.Request{Compiler: "llvm-mos", Opt: "-Os", Out: "t",
 		Files: []ccsvc.SourceFile{{Name: "main.c", Content: []byte(src)}}}
 }
+
+const a2ccSrcA = "#include <stdio.h>\nint main(void){printf(\"a\\n\");return 0;}\n"
+const a2ccSrcB = "#include <stdio.h>\nint main(void){printf(\"b\\n\");return 1;}\n"
 
 func TestA2CCPeerFlags(t *testing.T) {
 	if rc := runA2CCPeer("/dev/null", "127.0.0.1:0", "", time.Second, 0, t.TempDir(), a2ccTestRoot); rc != 2 {
@@ -192,23 +195,23 @@ func TestA2CCPeerLoopbackE2E(t *testing.T) {
 	w.hello()
 
 	// 1. cold compile
-	r1 := w.compile(ccPort, a2ccReq("int f(void){return 1;}\n"))
-	if r1.ExitCode != 0 || r1.CacheHit || len(r1.Binary) == 0 {
+	r1 := w.compile(ccPort, a2ccReq(a2ccSrcA))
+	if r1.ExitCode != 0 || r1.CacheHit || len(r1.Binary) < 512 {
 		t.Fatalf("cold: exit=%d hit=%v bin=%d diag=%q", r1.ExitCode, r1.CacheHit, len(r1.Binary), r1.Diagnostics)
 	}
 	sha1 := fmt.Sprintf("%x", r1.SHA256)
 	// 2. repeat -> cache hit, byte-identical
-	r2 := w.compile(ccPort, a2ccReq("int f(void){return 1;}\n"))
+	r2 := w.compile(ccPort, a2ccReq(a2ccSrcA))
 	if !r2.CacheHit || fmt.Sprintf("%x", r2.SHA256) != sha1 || r2.BuildID != r1.BuildID {
 		t.Fatalf("repeat: hit=%v sha=%x/%s build=%s/%s", r2.CacheHit, r2.SHA256, sha1, r2.BuildID, r1.BuildID)
 	}
 	// 3. modified -> miss, new build id/sha
-	r3 := w.compile(ccPort, a2ccReq("int f(void){return 2;}\n"))
+	r3 := w.compile(ccPort, a2ccReq(a2ccSrcB))
 	if r3.CacheHit || r3.BuildID == r1.BuildID || fmt.Sprintf("%x", r3.SHA256) == sha1 {
 		t.Fatalf("modified: hit=%v build=%s sha=%x", r3.CacheHit, r3.BuildID, r3.SHA256)
 	}
 	// 4. compile error -> non-zero exit, no partial binary
-	r4 := w.compile(ccPort, a2ccReq("int f( { return }\n"))
+	r4 := w.compile(ccPort, a2ccReq("#include <stdio.h>\nint main(void){ return ; ; }\n"))
 	if r4.ExitCode == 0 || len(r4.Binary) != 0 || r4.Diagnostics == "" {
 		t.Fatalf("error: exit=%d bin=%d diag=%q", r4.ExitCode, len(r4.Binary), r4.Diagnostics)
 	}
@@ -232,13 +235,13 @@ func TestA2CCPeerLoopbackE2E(t *testing.T) {
 		t.Fatalf("want 4 compile records, got %d: %+v", len(rep.Compiles), rep.Compiles)
 	}
 	cold, hit, mod, fail := rep.Compiles[0], rep.Compiles[1], rep.Compiles[2], rep.Compiles[3]
-	if cold.Status != "ok" || cold.CacheHit || cold.OutputBytes == 0 || cold.OutputSHA256 != sha1 {
+	if cold.Status != "ok" || cold.CacheHit || cold.OutputBytes < 512 || cold.OutputSHA256 != sha1 {
 		t.Fatalf("cold record %+v (sha %s)", cold, sha1)
 	}
 	if hit.Status != "cache_hit" || !hit.CacheHit || hit.OutputSHA256 != sha1 || hit.BuildID != r1.BuildID {
 		t.Fatalf("hit record %+v", hit)
 	}
-	if mod.BuildID == r1.BuildID || mod.OutputSHA256 == sha1 {
+	if mod.BuildID == r1.BuildID || mod.OutputSHA256 == sha1 || mod.OutputBytes < 512 {
 		t.Fatalf("modified record %+v", mod)
 	}
 	if fail.Status != "fail" || fail.OutputBytes != 0 || fail.DiagnosticsBytes == 0 {
