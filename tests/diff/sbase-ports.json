@@ -1,0 +1,257 @@
+{
+ "suite": "sbase-ports",
+ "image": "build/disks/maux-unix.po",
+ "reference_versions": [
+  "test",
+  "unlink",
+  "printenv"
+ ],
+ "cases": [
+  {
+   "name": "test-str-eq",
+   "args": [
+    "test",
+    "abc",
+    "=",
+    "abc"
+   ]
+  },
+  {
+   "name": "test-str-ne",
+   "args": [
+    "test",
+    "a",
+    "!=",
+    "b"
+   ]
+  },
+  {
+   "name": "test-int-eq",
+   "args": [
+    "test",
+    "3",
+    "-eq",
+    "3"
+   ]
+  },
+  {
+   "name": "test-int-lt",
+   "args": [
+    "test",
+    "2",
+    "-lt",
+    "10"
+   ]
+  },
+  {
+   "name": "test-int-gt-false",
+   "args": [
+    "test",
+    "2",
+    "-gt",
+    "10"
+   ]
+  },
+  {
+   "name": "test-int-nonnumeric",
+   "args": [
+    "test",
+    "abc",
+    "-eq",
+    "def"
+   ]
+  },
+  {
+   "name": "test-z-empty",
+   "args": [
+    "test",
+    "-z",
+    ""
+   ]
+  },
+  {
+   "name": "test-n-nonempty",
+   "args": [
+    "test",
+    "-n",
+    "x"
+   ]
+  },
+  {
+   "name": "test-n-empty",
+   "args": [
+    "test",
+    "-n",
+    ""
+   ]
+  },
+  {
+   "name": "test-file-f",
+   "args": [
+    "test",
+    "-f",
+    "a"
+   ],
+   "files": {
+    "a": {
+     "text": "hello world\n"
+    }
+   }
+  },
+  {
+   "name": "test-file-s-empty",
+   "args": [
+    "test",
+    "-s",
+    "e"
+   ],
+   "files": {
+    "e": {
+     "text": ""
+    }
+   }
+  },
+  {
+   "name": "test-file-d-onfile",
+   "args": [
+    "test",
+    "-d",
+    "a"
+   ],
+   "files": {
+    "a": {
+     "text": "hello world\n"
+    }
+   }
+  },
+  {
+   "name": "test-file-missing",
+   "args": [
+    "test",
+    "-e",
+    "nope"
+   ]
+  },
+  {
+   "name": "test-not",
+   "args": [
+    "test",
+    "!",
+    "a",
+    "=",
+    "b"
+   ]
+  },
+  {
+   "name": "test-noargs",
+   "args": [
+    "test"
+   ]
+  },
+  {
+   "name": "test-too-many",
+   "args": [
+    "test",
+    "a",
+    "=",
+    "b",
+    "c"
+   ]
+  },
+  {
+   "name": "test-bad-binary",
+   "args": [
+    "test",
+    "a",
+    "-zzz",
+    "b"
+   ]
+  },
+  {
+   "name": "test-bad-unary",
+   "args": [
+    "test",
+    "-zzz",
+    "a"
+   ]
+  },
+  {
+   "name": "unlink-file",
+   "args": [
+    "unlink",
+    "victim"
+   ],
+   "files": {
+    "victim": {
+     "text": "bye\n"
+    }
+   }
+  },
+  {
+   "name": "unlink-missing",
+   "args": [
+    "unlink",
+    "nope"
+   ]
+  },
+  {
+   "name": "unlink-noargs",
+   "args": [
+    "unlink"
+   ]
+  },
+  {
+   "name": "unlink-two-args",
+   "args": [
+    "unlink",
+    "a",
+    "b"
+   ],
+   "files": {
+    "a": {
+     "text": "1\n"
+    },
+    "b": {
+     "text": "2\n"
+    }
+   }
+  },
+  {
+   "name": "printenv-missing",
+   "args": [
+    "printenv",
+    "NOPE_ZZZ"
+   ]
+  },
+  {
+   "name": "printenv-two-missing",
+   "args": [
+    "printenv",
+    "NOPE1",
+    "NOPE2"
+   ]
+  },
+  {
+   "name": "printenv-bad-flag",
+   "args": [
+    "printenv",
+    "-Z"
+   ]
+  },
+  {
+   "name": "printenv-all",
+   "args": [
+    "printenv"
+   ],
+   "known": "no-arg dump lists the whole environment, which differs by platform"
+  },
+  {
+   "name": "printenv-path",
+   "args": [
+    "printenv",
+    "PATH"
+   ],
+   "known": "PATH value (or its absence on maux) differs by platform"
+  }
+ ]
+}
