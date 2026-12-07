@@ -5,7 +5,11 @@ suite) runs each case's command line on maux 1.0 in MAME and on the Linux
 host, then compares what both did. Results: a table on stdout and
 `build/reports/difftest-SUITE.json` (machine-readable, one object per case
 with both sides' stdout, stderr, status and files, the verdict and every
-mismatch). Exit status 1 if any case FAILs or ERRORs.
+mismatch). Exit status 1 if any case FAILs or ERRORs. Two optional flags:
+`-image FILE` runs the guest side from an explicit disk image instead of the
+suite's `image` (absolute as-is; relative resolves from the caller's working
+directory), and `-out FILE` additionally writes the result table as Markdown
+(parent directories created; nothing extra is written when `-out` is omitted).
 
 ## How a run works
 
