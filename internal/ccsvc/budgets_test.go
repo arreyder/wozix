@@ -85,7 +85,7 @@ func seedCacheEntry(t *testing.T, c *buildCache, buildID string, size int) {
 	}
 	req := &Request{Compiler: "llvm-mos", Opt: "-Os", Out: "seed"}
 	jobDir := t.TempDir()
-	if mb := c.Put(buildID, jobDir, req, "sdkhash", nil, resp, 0, 1); mb == nil {
+	if mb := c.Put(buildID, jobDir, req, "sdkhash", "bindigest-test", nil, resp, 0, 1); mb == nil {
 		t.Fatalf("Put(%s) failed", buildID)
 	}
 }

@@ -374,7 +374,7 @@ func readCacheEntry(entryDir, buildID string, req *Request) (*Response, []byte, 
 // enforces MaxCacheBytes / MaxCacheEntries via LRU eviction. Returns the
 // serialized meta.json bytes (even if the entry exceeds MaxCacheBytes and is
 // not retained) so callers can publish shared sidecars without re-reading disk.
-func (c *buildCache) Put(buildID, jobDir string, req *Request, sdkHash string, srcSummary []SourceFile, resp *Response, zxSize int, compileMS int64) []byte {
+func (c *buildCache) Put(buildID, jobDir string, req *Request, sdkHash, compilerDigest string, srcSummary []SourceFile, resp *Response, zxSize int, compileMS int64) []byte {
 	tmpDir, err := os.MkdirTemp(c.dir, ".tmp-"+buildID+"-*")
 	if err != nil {
 		return nil
@@ -386,6 +386,7 @@ func (c *buildCache) Put(buildID, jobDir string, req *Request, sdkHash string, s
 		ProtocolVersion: ProtoVersion,
 		Compiler:        req.Compiler,
 		CompilerVersion: resp.Meta["compiler_ver"],
+		CompilerBin:     compilerDigest,
 		SDKHash:         sdkHash,
 		CPU:             req.CPU,
 		ABI:             req.ABI,

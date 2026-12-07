@@ -48,6 +48,7 @@ type BuildMeta struct {
 	ProtocolVersion int          `json:"protocol_version"`
 	Compiler        string       `json:"compiler"`
 	CompilerVersion string       `json:"compiler_version"`
+	CompilerBin     string       `json:"compiler_bindigest,omitempty"`
 	SDKHash         string       `json:"sdk_hash"`
 	CPU             string       `json:"cpu"`
 	ABI             string       `json:"abi"`
@@ -132,6 +133,7 @@ type Service struct {
 	rejectSem chan struct{}
 	sdkHash   string
 	versions  sync.Map // compiler name -> first successfully probed version
+	digests   sync.Map // compiler name -> compilerDigestMemo (binary identity)
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
@@ -422,10 +424,10 @@ func (s *Service) compilerVersion(ctx context.Context, compiler string) (string,
 	if version, ok := s.versions.Load(compiler); ok {
 		return version.(string), nil
 	}
-	name, bin := "llvm-mos-repaired", "/toolchain/bin/mos-common-clang"
+	name, bin := toolchainName(compiler), "/toolchain/bin/mos-common-clang"
 	spec := sandboxSpec{}
 	if compiler == "cc65" {
-		name, bin = "cc65", "/toolchain/bin/cl65"
+		bin = "/toolchain/bin/cl65"
 		spec.Env = map[string]string{"CC65_HOME": "/toolchain/share/cc65"}
 	}
 	spec.ToolchainDir = filepath.Join(s.cfg.Root, "toolchains", ".install", name)
@@ -580,7 +582,7 @@ func ValidateRequest(req *Request) error {
 	return nil
 }
 
-func (s *Service) computeBuildID(req *Request, compilerVersion string) (string, []SourceFile) {
+func (s *Service) computeBuildID(req *Request, compilerVersion, compilerDigest string) (string, []SourceFile) {
 	files := make([]SourceFile, len(req.Files))
 	for i, f := range req.Files {
 		sum := sha256.Sum256(f.Content)
@@ -602,6 +604,7 @@ func (s *Service) computeBuildID(req *Request, compilerVersion string) (string, 
 		Cache    string       `json:"cache"`
 		Compiler string       `json:"compiler"`
 		CompVer  string       `json:"comp_ver"`
+		CompBin  string       `json:"comp_bin"`
 		SDKHash  string       `json:"sdk_hash"`
 		CPU      string       `json:"cpu"`
 		ABI      string       `json:"abi"`
@@ -618,6 +621,7 @@ func (s *Service) computeBuildID(req *Request, compilerVersion string) (string, 
 		Cache:    "successful-artifacts-v1",
 		Compiler: req.Compiler,
 		CompVer:  compilerVersion,
+		CompBin:  compilerDigest,
 		SDKHash:  s.sdkHash,
 		CPU:      req.CPU,
 		ABI:      req.ABI,
@@ -715,7 +719,13 @@ func (s *Service) build(ctx context.Context, req *Request, slot *queueSlot) *Res
 		s.fails.Add(1)
 		return failure
 	}
-	buildID, srcSummary := s.computeBuildID(req, version)
+	bindigest, failure := s.compilerDigest(req.Compiler)
+	if failure != nil {
+		slot.done()
+		s.fails.Add(1)
+		return failure
+	}
+	buildID, srcSummary := s.computeBuildID(req, version, bindigest)
 
 	// Fast path: content-addressed cache hits bypass the compile queue completely.
 	if resp, metaBytes, ok := s.cache.Get(buildID, req); ok {
@@ -765,7 +775,7 @@ func (s *Service) build(ctx context.Context, req *Request, slot *queueSlot) *Res
 	s.wg.Add(1)
 	s.inflightMu.Unlock()
 
-	go s.runInflight(buildCtx, fb, req, buildID, version, srcSummary)
+	go s.runInflight(buildCtx, fb, req, buildID, version, bindigest, srcSummary)
 	return s.awaitInflight(ctx, fb, req, buildID, false)
 }
 
@@ -801,7 +811,7 @@ func (s *Service) awaitInflight(ctx context.Context, fb *inflightBuild, req *Req
 	}
 }
 
-func (s *Service) runInflight(buildCtx context.Context, fb *inflightBuild, req *Request, buildID, version string, srcSummary []SourceFile) {
+func (s *Service) runInflight(buildCtx context.Context, fb *inflightBuild, req *Request, buildID, version, bindigest string, srcSummary []SourceFile) {
 	defer s.wg.Done()
 	defer func() { <-s.queueSem }()
 	defer fb.cancel()
@@ -867,7 +877,7 @@ func (s *Service) runInflight(buildCtx context.Context, fb *inflightBuild, req *
 	}
 
 	s.compiles.Add(1)
-	resp, metaBytes = s.compile(buildCtx, req, buildID, version, srcSummary)
+	resp, metaBytes = s.compile(buildCtx, req, buildID, version, bindigest, srcSummary)
 }
 
 // queueAllowanceExpired reports whether a worker slot acquired at instant now
@@ -968,7 +978,7 @@ func (s *Service) sanitizeDiagnostics(out, jobDir string) string {
 	return strings.ReplaceAll(out, s.cfg.Root+"/", "")
 }
 
-func (s *Service) compile(ctx context.Context, req *Request, buildID, version string, srcSummary []SourceFile) (*Response, []byte) {
+func (s *Service) compile(ctx context.Context, req *Request, buildID, version, bindigest string, srcSummary []SourceFile) (*Response, []byte) {
 	jobDir, err := os.MkdirTemp(s.cfg.TempDir, "a2cc-job-*")
 	if err != nil {
 		return &Response{ExitCode: 1, BuildID: buildID, Diagnostics: "a2cc: mktemp failed\n", Meta: map[string]string{"error": "infrastructure"}}, nil
@@ -1156,7 +1166,7 @@ func (s *Service) compile(ctx context.Context, req *Request, buildID, version st
 	// is deterministic. Cache only successful, complete artifact sets.
 	var metaBytes []byte
 	if (!req.WantMap || resp.MapText != "") && (!req.WantAsm || resp.AsmText != "") {
-		metaBytes = s.cache.Put(buildID, jobDir, req, s.sdkHash, srcSummary, resp, zxSize, compileMS)
+		metaBytes = s.cache.Put(buildID, jobDir, req, s.sdkHash, bindigest, srcSummary, resp, zxSize, compileMS)
 	}
 	return resp, metaBytes
 }
