@@ -167,7 +167,7 @@ failout: ; init SOFTEV/PWREDUP for a clean BASIC Ctrl-Reset, then the ZP trampol
         sta $03F2
         lda #$E0
         sta $03F3
-        lda #$00
+        lda #$E0 ^ $A5  ; SETPWRC PWREDUP checksum = SOFTEV+1 EOR $A5 = $45
         sta $03F4
         lda #$2C
         sta $12

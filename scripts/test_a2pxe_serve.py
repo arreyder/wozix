@@ -52,6 +52,7 @@ class TestRom(unittest.TestCase):
         self.assertEqual(b[0x708:0x70B], bytes([0x2C, 0xFF, 0xCF]))
         self.assertEqual(b.count(bytes([0x4C, 0x12, 0x00])), 2)
         self.assertIn(bytes([0x8D, 0xF2, 0x03, 0xA9, 0xE0, 0x8D, 0xF3, 0x03]), b)
+        self.assertIn(bytes([0xA9, 0x45, 0x8D, 0xF4, 0x03]), b)  # PWREDUP = $E0 ^ $A5 = $45
 
     def test_reassembles_clean(self):
         import subprocess
