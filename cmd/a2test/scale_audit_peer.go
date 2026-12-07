@@ -1,10 +1,11 @@
 package main
 
-// A2-392: standalone physical/loopback host-peer mode for `a2test scale-audit`.
-// The default (no -serial/-listen) path is untouched: main.go still runs the
-// MAME `maux-tcp-scale` case. With -serial <dev> (9600 8N1) or -listen
-// <host:port> (loopback bridge) the MAME preflight is skipped and this file
-// serves the netgw gateway + the 9-peer echo server against the real link.
+// A2-392/A2-396: standalone physical/loopback host-peer mode for
+// `a2test scale-audit`. The default (no -serial/-listen) path is untouched:
+// main.go still runs the MAME `maux-tcp-scale` case. With -serial <dev>
+// (9600 8N1, shared lock) or -listen <host:port> (loopback bridge) the MAME
+// preflight is skipped and this file serves the netgw gateway + the 9-peer
+// echo server against the real link and judges 9/8/1/0/9/9.
 
 import (
 	"context"
@@ -12,9 +13,11 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"go.bug.st/serial"
@@ -32,16 +35,16 @@ type scalePeerSession struct {
 	done    chan error
 }
 
-func newScalePeerSession() (*scalePeerSession, error) {
+func newScalePeerSession(ctx context.Context, timeout time.Duration) (*scalePeerSession, error) {
 	s := &scalePeerSession{audit: &scaleRecorder{}, release: make(chan struct{}), done: make(chan error, 1)}
 	echo, err := tcpListen(func(c *net.TCPConn) {
 		s.audit.mu.Lock()
 		s.audit.PeerAccepted++
 		s.audit.mu.Unlock()
-		select {
+		select { // DEFECT-1: handler lifetime bounded by ctx, not a fixed 2m.
 		case <-s.release:
 			s.audit.echo(c)
-		case <-time.After(2 * time.Minute):
+		case <-ctx.Done():
 			c.Close()
 		}
 	})
@@ -73,8 +76,7 @@ func (s *scalePeerSession) Close() {
 	}
 }
 
-// scaleCountersOK judges the 9/8/1/0/9/9 acceptance (Opens/MaxActive/NoBuffers/
-// Active/BytesToApple/BytesFromApple) plus InvalidFrames == 0.
+// scaleCountersOK judges the 9/8/1/0/9/9 acceptance.
 func scaleCountersOK(s netgw.Stats) []string {
 	var bad []string
 	if s.Opens != 9 || s.MaxActive != 8 || s.NoBuffers != 1 || s.Active != 0 ||
@@ -85,6 +87,30 @@ func scaleCountersOK(s netgw.Stats) []string {
 		bad = append(bad, fmt.Sprintf("gateway BadFrames = %d", s.BadFrames))
 	}
 	return bad
+}
+
+// wireParity: complete request/reply parity in the recorded wire (DEFECT-2).
+func wireParity(ev scaleEvidence) bool {
+	if len(ev.Wire) < 2 || ev.Wire[len(ev.Wire)-1].Direction != "reply" {
+		return false
+	}
+	req, rep := 0, 0
+	for _, f := range ev.Wire {
+		if f.Direction == "request" {
+			req++
+		} else {
+			rep++
+		}
+	}
+	return req == rep
+}
+
+// complete reports the DEFECT-2 completion predicate.
+func (s *scalePeerSession) complete() bool {
+	st := s.gateway.Stats()
+	ev := s.audit.snapshot()
+	return st.Opens == 9 && st.BytesToApple == 9 && st.BytesFromApple == 9 && st.Active == 0 &&
+		len(ev.Peers) == 9 && wireParity(ev)
 }
 
 // judge returns the acceptance result for the current session state.
@@ -108,42 +134,22 @@ func (s *scalePeerSession) judge() emuCaseResult {
 	return result
 }
 
-// scalePeerLink opens the serial device (9600 8N1) or a loopback TCP bridge.
-func scalePeerLink(serialDev, listen string) (io.ReadWriteCloser, error) {
-	if serialDev != "" {
-		return serial.Open(serialDev, &serial.Mode{BaudRate: 9600, DataBits: 8})
-	}
-	return net.Dial("tcp", listen)
-}
-
-// runScaleAuditPeer is the -serial/-listen entry point.
-func runScaleAuditPeer(serialDev, listen, report string, timeout time.Duration) int {
-	link, err := scalePeerLink(serialDev, listen)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	defer link.Close()
-	s, err := newScalePeerSession()
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	defer s.Close()
+// runScaleAuditPeerLink drives one already-open link to completion.
+func runScaleAuditPeerLink(ctx context.Context, s *scalePeerSession, link io.ReadWriteCloser, report string) int {
 	s.Serve(link)
-	fmt.Printf("PEER_ADDR=127.0.0.1:%d\n", s.EchoPort())
+	port := s.EchoPort()
+	fmt.Printf("PEER_ADDR=127.0.0.1:%d\n", port)
+	fmt.Printf("PEER_PORT=%d\n", port)
+	fmt.Printf("GUEST_CMD=lctcp scale %d\n", port)
 
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	tick := time.NewTicker(50 * time.Millisecond)
+	tick := time.NewTicker(20 * time.Millisecond)
 	defer tick.Stop()
 loop:
 	for {
-		st := s.gateway.Stats()
-		if st.Opens >= 9 && st.BytesFromApple >= 9 {
+		if s.gateway.Stats().NoBuffers > 0 { // DEFECT-1: release on the refused 9th open
 			s.Release()
 		}
-		if st.Opens == 9 && st.BytesToApple == 9 && st.BytesFromApple == 9 && st.Active == 0 {
+		if s.complete() { // DEFECT-2: counters + 9 peers + wire parity
 			break loop
 		}
 		select {
@@ -155,7 +161,10 @@ loop:
 		}
 	}
 	s.Release()
-	time.Sleep(300 * time.Millisecond)
+	select { // let the final credit-paced CmdClose reply flush
+	case <-time.After(500 * time.Millisecond):
+	case <-ctx.Done():
+	}
 	result := s.judge()
 	if report == "" {
 		report = filepath.Join("build", "reports", "scale-audit-peer.json")
@@ -166,4 +175,105 @@ loop:
 		return 0
 	}
 	return 1
+}
+
+// scalePeerLock acquires the repo's shared serial flock (DEFECT-3).
+func scalePeerLock() (func(), error) {
+	if os.Getenv("A2_SERIAL_LOCK_HELD") == "1" {
+		return func() {}, nil
+	}
+	path := os.Getenv("A2_SERIAL_LOCK")
+	if path == "none" {
+		return func() {}, nil
+	}
+	if path == "" {
+		shared := "~/wozix/build/run"
+		if st, err := os.Stat(shared); err == nil && st.IsDir() {
+			path = filepath.Join(shared, "physical-ttyUSB0.lock")
+		} else {
+			path = p("build", "run", "physical-ttyUSB0.lock")
+		}
+	}
+	os.MkdirAll(filepath.Dir(path), 0o755)
+	f, err := os.OpenFile(path, os.O_RDONLY|os.O_CREATE, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("serial device is owned by another session (%s): %w", path, err)
+	}
+	return func() { f.Close() }, nil
+}
+
+// runScaleAuditPeerListen binds -listen, prints the addresses, accepts one
+// guest link, and drives it to completion (testable with a caller's session).
+func runScaleAuditPeerListen(ctx context.Context, s *scalePeerSession, listen, report string) int {
+	l, err := net.Listen("tcp", listen)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	defer l.Close()
+	port := s.EchoPort()
+	fmt.Printf("LISTEN_ADDR=%s\n", l.Addr())
+	fmt.Printf("PEER_ADDR=127.0.0.1:%d\n", port)
+	fmt.Printf("PEER_PORT=%d\n", port)
+	fmt.Printf("GUEST_CMD=lctcp scale %d\n", port)
+	context.AfterFunc(ctx, func() { l.Close() })
+	c, err := l.Accept()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	defer c.Close()
+	return runScaleAuditPeerLink(ctx, s, c, report)
+}
+
+// runScaleAuditPeer is the -serial/-listen entry point.
+func runScaleAuditPeer(serialDev, listen, report string, timeout time.Duration) int {
+	if serialDev != "" && listen != "" {
+		fmt.Fprintln(os.Stderr, "scale-audit: -serial and -listen are mutually exclusive")
+		return 2
+	}
+	base, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	ctx, cancel := context.WithTimeout(base, timeout)
+	defer cancel()
+
+	s, err := newScalePeerSession(ctx, timeout)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	defer s.Close()
+
+	if listen != "" {
+		host, _, err := net.SplitHostPort(listen)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 2
+		}
+		if ip := net.ParseIP(host); host != "localhost" && (ip == nil || !ip.IsLoopback()) {
+			fmt.Fprintln(os.Stderr, "scale-audit: -listen host must be loopback")
+			return 2
+		}
+		return runScaleAuditPeerListen(ctx, s, listen, report)
+	}
+
+	release, err := scalePeerLock()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	defer release()
+	port, err := serial.Open(serialDev, &serial.Mode{
+		BaudRate: 9600, DataBits: 8, Parity: serial.NoParity, StopBits: serial.OneStopBit,
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	defer port.Close()
+	return runScaleAuditPeerLink(ctx, s, port, report)
 }
