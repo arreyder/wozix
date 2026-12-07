@@ -21,6 +21,18 @@ LLVM := $(TC)/llvm-mos-repaired/bin
 ifeq ($(wildcard $(LLVM)/clang),)
 $(warning $(LLVM)/clang missing: run scripts/build-llvm-mos-repaired.sh (LLVM-MOS builds will fail))
 endif
+# LLVM-MOS compiler stamp (A2-431): content hash of the active compiler
+# binaries. LLVM-MOS outputs depend on it transitively via libmaux.a, the
+# crt0 objects and sbase libutil.a, so swapping or rebuilding the installed
+# toolchain invalidates stale artifacts. The stamp file's mtime moves only
+# when its digest content changes (see scripts/llvm-compiler-stamp.sh), so
+# normal and dry-run makes stay strictly no-op. Missing toolchain entries
+# simply drop out of the wildcard: the stamp recipe then fails closed.
+LLVM_MOS_BINS := $(LLVM)/mos-common-clang $(LLVM)/mos-clang $(LLVM)/ld.lld
+LLVM_STAMP := $(BUILD)/.llvm-mos-compiler.stamp
+LLVM_STAMP_DEPS := $(wildcard $(LLVM_MOS_BINS) $(LLVM))
+$(LLVM_STAMP): $(LLVM_STAMP_DEPS)
+	@scripts/llvm-compiler-stamp.sh $(LLVM) $@
 MOSSIM := $(LLVM)/mos-sim
 ACX := $(TC)/bin/acx
 GO ?= go
@@ -110,11 +122,11 @@ $(BIN)/cc65/bench-c.as: $(BENCH_DEPS)   # C-only build, for size comparison with
 	  $(BENCH_SRC) apps/bench/platform/platform_apple2.c apps/bench/platform/cpu_probe.c apps/bench/asm/benchbuf.s
 
 llvm: $(BIN)/llvm/hello.sys $(BIN)/llvm/bench.sys
-$(BIN)/llvm/hello.sys: apps/hello/hello.c
+$(BIN)/llvm/hello.sys: apps/hello/hello.c $(LLVM_STAMP)
 	@mkdir -p $(@D) $(BUILD)/asm/llvm
 	$(LLVM)/mos-apple2-clang $(LLVM_OPT) -o $@ -Wl,-Map=$(@:.sys=.map) $<
 	$(LLVM)/llvm-objdump -d --no-show-raw-insn $@.elf > $(BUILD)/asm/llvm/hello.dis
-$(BIN)/llvm/bench.sys: $(BENCH_DEPS)
+$(BIN)/llvm/bench.sys: $(BENCH_DEPS) $(LLVM_STAMP)
 	@mkdir -p $(@D) $(BUILD)/asm/llvm
 	$(LLVM)/mos-apple2-clang $(LLVM_OPT) $(BENCH_INC) -o $@ -Wl,-Map=$(@:.sys=.map) \
 	  $(BENCH_SRC) apps/bench/platform/platform_apple2.c apps/bench/platform/cpu_probe.c
@@ -125,7 +137,7 @@ $(BIN)/sim/bench-cc65.sim: $(BENCH_DEPS)
 	@mkdir -p $(@D)
 	$(CL65) -t sim65c02 -C $(BUILD)/cfg/sim65c02-a256.cfg $(CC65_OPT) -DHAVE_ASM_KERNELS $(BENCH_INC) -o $@ -m $(@:.sim=.map) \
 	  $(BENCH_SRC) apps/bench/platform/platform_sim65.c apps/bench/platform/cpu_probe.c apps/bench/asm/kernels65.s apps/bench/asm/benchbuf.s
-$(BIN)/sim/bench-llvm.sim: $(BENCH_DEPS)
+$(BIN)/sim/bench-llvm.sim: $(BENCH_DEPS) $(LLVM_STAMP)
 	@mkdir -p $(@D)
 	$(LLVM)/mos-sim-clang $(LLVM_OPT) $(BENCH_INC) -o $@ $(BENCH_SRC) apps/bench/platform/platform_mossim.c apps/bench/platform/cpu_probe.c
 
@@ -157,7 +169,7 @@ $(MAUX_SDK)/maux.lib: $(MAUX_SDK_SRC)
 	cd $(MAUX_SDK)/obj && $(TC)/cc65/bin/ar65 r $@.tmp crt0.o mainargs.o maux.o $(addsuffix .o,$(MAUX_SDK_C))
 	mv $@.tmp $@
 MAUX_LLVM_CFLAGS := -mcpu=mos65c02 -Os $(MAUX_LLVM_INC)
-$(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o $(MAUX_SDK)/crt0-lc.o &: $(MAUX_SDK_SRC) sdk/maux/llvm-mos/crt0.S sdk/maux/llvm-mos/crt0-lc.S sdk/maux/llvm-mos/rw.c sdk/maux/llvm-mos/ministdio.c
+$(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o $(MAUX_SDK)/crt0-lc.o &: $(MAUX_SDK_SRC) sdk/maux/llvm-mos/crt0.S sdk/maux/llvm-mos/crt0-lc.S sdk/maux/llvm-mos/rw.c sdk/maux/llvm-mos/ministdio.c $(LLVM_STAMP)
 	@mkdir -p $(MAUX_SDK)/llvm
 	$(LLVM)/mos-common-clang $(MAUX_LLVM_CFLAGS) -c -o $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/crt0.S
 	$(LLVM)/mos-common-clang $(MAUX_LLVM_CFLAGS) -c -o $(MAUX_SDK)/crt0-lc.o sdk/maux/llvm-mos/crt0-lc.S
@@ -344,7 +356,7 @@ $(SBASE_SRC)/.patched: $(PORTS)/sbase.pinned $(SBASE_PATCHES)
 	cd $(SBASE) && git archive HEAD | tar -x -C $(SBASE_SRC)
 	for p in $(SBASE_PATCHES); do patch -s -p1 -d $(SBASE_SRC) < $$p || exit 1; done
 	touch $@
-$(PORTS)/sbase/libutil.a: $(SBASE_SRC)/.patched $(MAUX_SDK)/libmaux.a
+$(PORTS)/sbase/libutil.a: $(SBASE_SRC)/.patched $(MAUX_SDK)/libmaux.a $(LLVM_STAMP)
 	@mkdir -p $(@D)/obj
 	for f in $(SBASE_LIBUTIL); do \
 	  $(MAUX_LLVM) -Os -ffunction-sections -fdata-sections -c -o $(@D)/obj/$$f.o $(SBASE_SRC)/libutil/$$f.c || exit 1; done
