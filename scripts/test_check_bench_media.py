@@ -15,9 +15,14 @@ import tempfile
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.dirname(HERE)
-INTEG = "~/wozix"
-A327 = "~/wozix/a2-327"
+# Repo root derived from this file's location so the suite runs from any
+# checkout; A2LAB_ROOT pins it elsewhere when needed (e.g. testing an
+# installed tree). A2LAB_INTEG points at a checkout with built release
+# images (defaults to this repo); A2LAB_A327 points at the frozen a2-327
+# checkout (no default: tests needing it skip with a clear message).
+ROOT = os.environ.get("A2LAB_ROOT", os.path.dirname(HERE))
+INTEG = os.environ.get("A2LAB_INTEG", ROOT)
+A327 = os.environ.get("A2LAB_A327", "")
 INPUTS = ""  # synthetic public pins are generated per-test in setUp
 
 
@@ -48,6 +53,25 @@ def _fw_dir(slot):
         with open(os.path.join(d, n), "wb") as f:
             f.write(b"x")
     return d
+
+
+def _needs_image(path, what):
+    """Return path, or skip when the checkout under test has no such image.
+
+    Frozen release binaries live outside the repo (a2-327) or in build/
+    output (this repo or A2LAB_INTEG); tests that must read real bytes use
+    this gate instead of a hard-coded absolute path.
+    """
+    if not path or not os.path.isfile(path):
+        raise unittest.SkipTest(f"needs {what}; set A2LAB_INTEG/A2LAB_A327 or build it: {path}")
+    return path
+
+
+def _needs_file(path, what):
+    """Return path, or skip when an expected repo file is absent here."""
+    if not os.path.isfile(path):
+        raise unittest.SkipTest(f"needs {what}: {path}")
+    return path
 
 
 class TestMachineProfile(unittest.TestCase):
@@ -124,13 +148,12 @@ class TestReleasePin(unittest.TestCase):
     def test_frozen_rc6_release_passes(self):
         for name, sha in (("maux-unix.po", "c3397e64386ba7b22d51f8605454240175ddbe9f9d690dc2a94dd31c12080638"),
                           ("maux-system.po", "9700b1a62feaebadece0f075867dcf5d362ef316bdb1537b1e2ed2099c9f775f")):
-            p = os.path.join(A327, "build/disks", name)
-            self.assertTrue(os.path.isfile(p), p)
+            p = _needs_image(os.path.join(A327, "build/disks", name), f"frozen rc6 {name}")
             ok, reasons = cbm.check_release_image(p, self.pins[name])
             self.assertTrue(ok, reasons)
 
     def test_frozen_rc7_release_passes(self):
-        pins = cbm.load_inputs(INPUTS_RC7)
+        pins = cbm.load_inputs(_needs_file(INPUTS_RC7, "rc7 inputs.sha256"))
         for name, sha in (("maux-unix.po", "001cdf92bf2142c19c6c2a7ae6a4d9b08b20c0593a667aca28a6b43b87680f87"),
                           ("maux-system.po", "ab3995208ab1fd9f919937700cfda9fbfa8333263b0b7a3989dcfe9b05c29d89")):
             self.assertEqual(pins.get(name), sha, f"{name} pin")
@@ -144,20 +167,24 @@ class TestReleasePin(unittest.TestCase):
         self.assertIn("benchmarks/results/integ/rc7/inputs.sha256", inspect.getsource(cbm.main))
 
     def test_stale_release_fails_closed(self):
-        stale = os.path.join(INTEG, "build/disks/maux-unix.po")
+        stale = os.path.join(self._td.name, "stale-maux-unix.po")
+        write_blob(stale, ["not the pinned synthetic image"])
         ok, reasons = cbm.check_release_image(stale, self.pins["maux-unix.po"])
         self.assertFalse(ok)
         self.assertTrue(any(cbm.STALE in r for r in reasons), reasons)
 
     def test_unpinned_release_fails_closed(self):
-        ok, reasons = cbm.check_release_image(os.path.join(A327, "build/disks/maux-unix.po"), None)
+        ok, reasons = cbm.check_release_image(_needs_image(os.path.join(A327, "build/disks/maux-unix.po"), "frozen rc6 maux-unix.po"), None)
         self.assertFalse(ok)
 
 
 class TestRecovery(unittest.TestCase):
     def test_slot2_a2mon_passes(self):
-        ok, reasons = cbm.check_recovery(os.path.join(INTEG, "build/disks/a2mon.po"))
-        self.assertTrue(ok, reasons)
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "a2mon.po")
+            write_blob(p, ["PRODOS", "A2MON.SYSTEM", "A2MON 1 READY (SSC SLOT 2, 9600 8N1)"])
+            ok, reasons = cbm.check_recovery(p)
+            self.assertTrue(ok, reasons)
 
     def test_slot3_a2mon_fails_closed(self):
         with tempfile.TemporaryDirectory() as d:
@@ -186,7 +213,7 @@ class TestDestructive(unittest.TestCase):
             self.assertTrue(any("RAMTEST" in r for r in reasons), reasons)
 
     def test_clean_release_has_no_ramtest(self):
-        p = os.path.join(A327, "build/disks/maux-system.po")
+        p = _needs_image(os.path.join(A327, "build/disks/maux-system.po"), "frozen rc6 maux-system.po")
         self.assertFalse(cbm.destructive_present(p))
 
 
@@ -237,14 +264,14 @@ class TestCli(unittest.TestCase):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             rc = cbm.main(["--inputs", INPUTS,
-                           "--check-release", os.path.join(A327, "build/disks/maux-unix.po"),
-                           "--check-recovery", os.path.join(INTEG, "build/disks/a2mon.po"),
+                           "--check-release", _needs_image(os.path.join(A327, "build/disks/maux-unix.po"), "frozen rc6 maux-unix.po"),
+                           "--check-recovery", _needs_image(os.path.join(INTEG, "build/disks/a2mon.po"), "a2mon.po probe image"),
                            "--check-slot2-fw", FW])
         self.assertEqual(rc, 0, buf.getvalue())
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             rc = cbm.main(["--inputs", INPUTS,
-                           "--check-release", os.path.join(INTEG, "build/disks/maux-unix.po")])
+                           "--check-release", _needs_image(os.path.join(INTEG, "build/disks/maux-unix.po"), "a non-rc6 maux-unix.po image")])
         self.assertEqual(rc, 1)
         self.assertIn(cbm.STALE, buf.getvalue())
 

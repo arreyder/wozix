@@ -4,6 +4,7 @@ import importlib.util
 import os
 import pty
 import select
+import shutil
 import termios
 import threading
 import time
@@ -11,9 +12,20 @@ import tty
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.dirname(HERE)
+ROOT = os.environ.get("A2LAB_ROOT", os.path.dirname(HERE))
 ROM = os.path.join(ROOT, "apps", "a2pxe", "a2pxe_rom.bin")
-CA65 = "~/wozix/toolchains/.install/cc65/bin/ca65"
+
+
+def _ca65():
+    """Locate the ca65 assembler: explicit CC65_BIN wins, then the repo's
+    own toolchain checkout, then PATH. Returns None when unavailable."""
+    explicit = os.environ.get("CC65_BIN")
+    if explicit and os.path.isfile(explicit) and os.access(explicit, os.X_OK):
+        return explicit
+    repo = os.path.join(ROOT, "toolchains", ".install", "cc65", "bin", "ca65")
+    if os.path.isfile(repo) and os.access(repo, os.X_OK):
+        return repo
+    return shutil.which("ca65")
 
 spec = importlib.util.spec_from_file_location("a2pxe_serve", os.path.join(HERE, "a2pxe-serve.py"))
 a2pxe = importlib.util.module_from_spec(spec)
@@ -56,12 +68,16 @@ class TestRom(unittest.TestCase):
 
     def test_reassembles_clean(self):
         import subprocess
-        if not os.path.isfile(CA65):
-            self.skipTest("no ca65")
-        r = subprocess.run([CA65, "--cpu", "6502", "-o", "/tmp/a2pxe-t.o",
-                            os.path.join(ROOT, "apps", "a2pxe", "a2pxe_rom.s")],
-                           capture_output=True, text=True)
-        self.assertEqual(r.returncode, 0, r.stderr)
+        import tempfile
+        ca65 = _ca65()
+        if ca65 is None:
+            self.skipTest("no ca65 (set CC65_BIN or install the cc65 toolchain)")
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "a2pxe-t.o")
+            r = subprocess.run([ca65, "--cpu", "6502", "-o", out,
+                                os.path.join(ROOT, "apps", "a2pxe", "a2pxe_rom.s")],
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
 
 
 class TestCrc(unittest.TestCase):
