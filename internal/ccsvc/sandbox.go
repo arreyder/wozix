@@ -252,18 +252,16 @@ func runProcess(ctx context.Context, bin string, args []string, maxOut int) (str
 
 	select {
 	case err := <-done:
-		if err == nil {
-			return out.String(), 0
-		}
-		var ee *exec.ExitError
-		if errors.As(err, &ee) {
-			if status, ok := ee.Sys().(syscall.WaitStatus); ok && status.Signaled() {
-				return out.String(), 128 + int(status.Signal())
-			}
-			return out.String(), ee.ExitCode()
-		}
-		return out.String() + "\n" + err.Error() + "\n", 125
+		return exitOutcome(out.String(), err)
 	case <-ctx.Done():
+		// If the process exited concurrently with cancellation, report its
+		// natural result instead of signaling a possibly recycled process
+		// group ID.
+		select {
+		case err := <-done:
+			return exitOutcome(out.String(), err)
+		default:
+		}
 		// Kill entire process group (and bwrap's PID namespace kills all children).
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		<-done
@@ -272,6 +270,21 @@ func runProcess(ctx context.Context, bin string, args []string, maxOut int) (str
 		}
 		return out.String() + "\na2cc: compile cancelled\n", 124
 	}
+}
+
+// exitOutcome maps a reaped process result to Run's (output, exit code).
+func exitOutcome(out string, err error) (string, int) {
+	if err == nil {
+		return out, 0
+	}
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		if status, ok := ee.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+			return out, 128 + int(status.Signal())
+		}
+		return out, ee.ExitCode()
+	}
+	return out + "\n" + err.Error() + "\n", 125
 }
 
 var sourceDiagnostic = regexp.MustCompile(`(?mi)^[^\n]+:[0-9]+:(?:[0-9]+:)?\s*(?:fatal )?error:`)

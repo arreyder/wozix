@@ -207,85 +207,110 @@ func WriteRequest(w io.Writer, req *Request) error {
 // ReadRequest parses a bounded A2CC v1 request from r.
 func ReadRequest(r io.Reader) (*Request, error) {
 	lr := io.LimitReader(r, MaxRequestBytes+1)
+	req, err := readRequestMeta(lr)
+	if err != nil {
+		return nil, err
+	}
+	if err := readRequestBody(lr, req, MaxRequestBytes); err != nil {
+		return nil, err
+	}
+	return req, nil
+}
+
+// readRequestMeta consumes only the stream header and the REQ_META record,
+// leaving file payloads unread. Servers use it to validate metadata and admit
+// queue capacity before buffering any source bytes.
+func readRequestMeta(lr io.Reader) (*Request, error) {
 	if err := readHeader(lr); err != nil {
 		return nil, err
 	}
+	typ, payload, err := readRecord(lr, MaxFileBytes+256)
+	if err != nil {
+		return nil, fmt.Errorf("a2cc: read request record: %w", err)
+	}
+	if typ != RecReqMeta {
+		return nil, fmt.Errorf("a2cc: expected REQ_META, got record 0x%02x", typ)
+	}
+	if len(payload) > MaxMetaBytes {
+		return nil, errors.New("a2cc: REQ_META too large")
+	}
 	req := &Request{}
-	seenMeta := false
+	for _, line := range strings.Split(string(payload), "\n") {
+		line = strings.TrimRight(line, "\r")
+		if line == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			return nil, fmt.Errorf("a2cc: malformed meta entry %q", line)
+		}
+		switch k {
+		case "compiler":
+			req.Compiler = v
+		case "opt":
+			req.Opt = v
+		case "cpu":
+			req.CPU = v
+		case "abi":
+			req.ABI = v
+		case "sdk":
+			req.SDK = v
+		case "out":
+			req.Out = v
+		case "compress":
+			req.Compress = v
+		case "nostdio":
+			req.NoStdio = v == "1" || v == "true"
+		case "std":
+			req.Std = v
+		case "warn":
+			req.Warnings = append(req.Warnings, v)
+		case "define":
+			req.Defines = append(req.Defines, v)
+		case "want_asm":
+			req.WantAsm = v == "1" || v == "true"
+		case "want_map":
+			req.WantMap = v == "1" || v == "true"
+		case "shared_dir":
+			req.SharedDir = v
+		default:
+			req.RawFlags = append(req.RawFlags, k+"="+v)
+		}
+	}
+	return req, nil
+}
+
+// readRequestBody consumes REQ_FILE records plus the terminating REQ_END into
+// a request whose meta was already decoded by readRequestMeta. File payload
+// bytes are counted incrementally and decoding aborts with a protocol error
+// as soon as the running total exceeds maxTotalBytes, so an oversized request
+// is rejected before its full payload is buffered.
+func readRequestBody(lr io.Reader, req *Request, maxTotalBytes int) error {
+	var total int
 	for {
 		typ, payload, err := readRecord(lr, MaxFileBytes+256)
 		if err != nil {
-			return nil, fmt.Errorf("a2cc: read request record: %w", err)
+			return fmt.Errorf("a2cc: read request record: %w", err)
 		}
 		switch typ {
-		case RecReqMeta:
-			if seenMeta {
-				return nil, errors.New("a2cc: duplicate REQ_META")
-			}
-			if len(payload) > MaxMetaBytes {
-				return nil, errors.New("a2cc: REQ_META too large")
-			}
-			seenMeta = true
-			for _, line := range strings.Split(string(payload), "\n") {
-				line = strings.TrimRight(line, "\r")
-				if line == "" {
-					continue
-				}
-				k, v, ok := strings.Cut(line, "=")
-				if !ok {
-					return nil, fmt.Errorf("a2cc: malformed meta entry %q", line)
-				}
-				switch k {
-				case "compiler":
-					req.Compiler = v
-				case "opt":
-					req.Opt = v
-				case "cpu":
-					req.CPU = v
-				case "abi":
-					req.ABI = v
-				case "sdk":
-					req.SDK = v
-				case "out":
-					req.Out = v
-				case "compress":
-					req.Compress = v
-				case "nostdio":
-					req.NoStdio = v == "1" || v == "true"
-				case "std":
-					req.Std = v
-				case "warn":
-					req.Warnings = append(req.Warnings, v)
-				case "define":
-					req.Defines = append(req.Defines, v)
-				case "want_asm":
-					req.WantAsm = v == "1" || v == "true"
-				case "want_map":
-					req.WantMap = v == "1" || v == "true"
-				case "shared_dir":
-					req.SharedDir = v
-				default:
-					req.RawFlags = append(req.RawFlags, k+"="+v)
-				}
-			}
-
 		case RecReqFile:
-			if !seenMeta {
-				return nil, errors.New("a2cc: REQ_FILE before REQ_META")
-			}
 			if len(req.Files) >= MaxFiles {
-				return nil, fmt.Errorf("a2cc: too many files (max %d)", MaxFiles)
+				return fmt.Errorf("a2cc: too many files (max %d)", MaxFiles)
 			}
 			if len(payload) < 2 {
-				return nil, errors.New("a2cc: truncated REQ_FILE")
+				return errors.New("a2cc: truncated REQ_FILE")
 			}
 			nlen := int(binary.LittleEndian.Uint16(payload[0:2]))
 			if 2+nlen > len(payload) {
-				return nil, errors.New("a2cc: invalid REQ_FILE name length")
+				return errors.New("a2cc: invalid REQ_FILE name length")
 			}
 			content := payload[2+nlen:]
 			if len(content) > MaxFileBytes {
-				return nil, fmt.Errorf("a2cc: file exceeds %d B limit", MaxFileBytes)
+				return fmt.Errorf("a2cc: file exceeds %d B limit", MaxFileBytes)
+			}
+			total += len(payload)
+			if total > maxTotalBytes {
+				return fmt.Errorf("a2cc: request payload exceeds %d B total limit", maxTotalBytes)
 			}
 			req.Files = append(req.Files, SourceFile{
 				Name:    string(payload[2 : 2+nlen]),
@@ -293,13 +318,10 @@ func ReadRequest(r io.Reader) (*Request, error) {
 			})
 
 		case RecReqEnd:
-			if !seenMeta {
-				return nil, errors.New("a2cc: missing REQ_META")
-			}
-			return req, nil
+			return nil
 
 		default:
-			return nil, fmt.Errorf("a2cc: unknown request record 0x%02x", typ)
+			return fmt.Errorf("a2cc: unknown request record 0x%02x", typ)
 		}
 	}
 }
