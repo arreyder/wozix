@@ -19,8 +19,11 @@ OUT="$ROOT/build/emu/commish-qual"
 REPORT="$ROOT/build/reports/commissioning-qual.json"
 mkdir -p "$OUT" "$(dirname "$REPORT")"
 
-# Ensure fresh images and tools
-make -j4 tools commish-disks >/dev/null
+# Ensure fresh images and tools (skippable for read-only qualification of a
+# prebuilt maux-commish.po via COMMISH_PREBUILT=1).
+if [[ "${COMMISH_PREBUILT:-0}" != "1" ]]; then
+  make -j4 tools commish-disks >/dev/null
+fi
 
 # 1. Verify zflag-scan2 clean on cdiag.bin (repaired LLVM-MOS)
 LLVM="${LLVM_MOS:-$ROOT/toolchains/.install/llvm-mos-repaired/bin}"

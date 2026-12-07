@@ -19,6 +19,9 @@ ROOT = os.path.dirname(HERE)
 INTEG = "~/wozix"
 A327 = "~/wozix/a2-327"
 INPUTS = ""  # synthetic public pins are generated per-test in setUp
+
+
+INPUTS_RC7 = ""  # synthetic public pins are generated per-test in setUp
 FW = os.path.join(ROOT, "build/bin/firmware")
 
 spec = importlib.util.spec_from_file_location("check_bench_media", os.path.join(HERE, "check-bench-media.py"))
@@ -125,6 +128,20 @@ class TestReleasePin(unittest.TestCase):
             self.assertTrue(os.path.isfile(p), p)
             ok, reasons = cbm.check_release_image(p, self.pins[name])
             self.assertTrue(ok, reasons)
+
+    def test_frozen_rc7_release_passes(self):
+        pins = cbm.load_inputs(INPUTS_RC7)
+        for name, sha in (("maux-unix.po", "001cdf92bf2142c19c6c2a7ae6a4d9b08b20c0593a667aca28a6b43b87680f87"),
+                          ("maux-system.po", "ab3995208ab1fd9f919937700cfda9fbfa8333263b0b7a3989dcfe9b05c29d89")):
+            self.assertEqual(pins.get(name), sha, f"{name} pin")
+            p = os.path.join(INTEG, "build/disks", name)
+            if os.path.isfile(p):
+                ok, reasons = cbm.check_release_image(p, pins[name])
+                self.assertTrue(ok, reasons)
+
+    def test_default_inputs_is_rc7(self):
+        import inspect
+        self.assertIn("benchmarks/results/integ/rc7/inputs.sha256", inspect.getsource(cbm.main))
 
     def test_stale_release_fails_closed(self):
         stale = os.path.join(INTEG, "build/disks/maux-unix.po")

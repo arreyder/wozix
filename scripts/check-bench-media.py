@@ -2,7 +2,7 @@
 """A2-389: pre-flash physical bench media verifier (HOST, dependency-free).
 
 Guards M3/M4 physical flashing against:
-  * stale/untracked release media (SHA-256 pin against benchmarks/results/integ/rc6/inputs.sha256);
+  * stale/untracked release media (SHA-256 pin against benchmarks/results/integ/rc7/inputs.sha256 (or an explicit --inputs));
   * a destructive-tool leak (RAMTEST.SYS/.SYSTEM on a non-ramtest disk, A2-006 Finding 10);
   * an A2MON recovery disk built for the wrong SSC slot (must be SLOT 2, never SLOT 3);
   * missing/empty/stale Slot-2 firmware (`*-s2.bin`).
@@ -117,7 +117,7 @@ def check_slot2_fw(fwdir, slot=2):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--inputs", default="benchmarks/results/integ/rc6/inputs.sha256")
+    ap.add_argument("--inputs", default="benchmarks/results/integ/rc7/inputs.sha256")
     ap.add_argument("--check-release", nargs="+", metavar="DISK",
                     help="release .po image(s); SHA-pinned + destructive-tool gate")
     ap.add_argument("--check-recovery", metavar="A2MON.PO", help="A2MON recovery disk")
