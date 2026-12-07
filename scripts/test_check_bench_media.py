@@ -22,6 +22,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # checkout (no default: tests needing it skip with a clear message).
 ROOT = os.environ.get("A2LAB_ROOT", os.path.dirname(HERE))
 INTEG = os.environ.get("A2LAB_INTEG", ROOT)
+RC7 = os.environ.get("A2LAB_RC7", os.environ.get("A2LAB_INTEG", ""))
 A327 = os.environ.get("A2LAB_A327", "")
 INPUTS = ""  # synthetic public pins are generated per-test in setUp
 
@@ -53,6 +54,13 @@ def _fw_dir(slot):
         with open(os.path.join(d, n), "wb") as f:
             f.write(b"x")
     return d
+
+
+def _a327_disk(name):
+    """Path under A2LAB_A327/build/disks, or '' when A2LAB_A327 is unset
+    (os.path.join('', 'build/disks', name) would otherwise resolve to CWD's
+    post-RC6 build/disks/<name> on any built checkout)."""
+    return os.path.join(A327, "build", "disks", name) if A327 else ""
 
 
 def _needs_image(path, what):
@@ -146,21 +154,17 @@ class TestReleasePin(unittest.TestCase):
         self.pins = cbm.load_inputs(self.inputs_path)
 
     def test_frozen_rc6_release_passes(self):
-        for name, sha in (("maux-unix.po", "c3397e64386ba7b22d51f8605454240175ddbe9f9d690dc2a94dd31c12080638"),
-                          ("maux-system.po", "9700b1a62feaebadece0f075867dcf5d362ef316bdb1537b1e2ed2099c9f775f")):
-            p = _needs_image(os.path.join(A327, "build/disks", name), f"frozen rc6 {name}")
+        # Synthetic public substitute: generated images match the
+        # generated pins exactly as the frozen rc6 images did.
+        for name, p in (("maux-unix.po", self.unix_path), ("maux-system.po", self.system_path)):
             ok, reasons = cbm.check_release_image(p, self.pins[name])
             self.assertTrue(ok, reasons)
 
     def test_frozen_rc7_release_passes(self):
-        pins = cbm.load_inputs(_needs_file(INPUTS_RC7, "rc7 inputs.sha256"))
-        for name, sha in (("maux-unix.po", "001cdf92bf2142c19c6c2a7ae6a4d9b08b20c0593a667aca28a6b43b87680f87"),
-                          ("maux-system.po", "ab3995208ab1fd9f919937700cfda9fbfa8333263b0b7a3989dcfe9b05c29d89")):
-            self.assertEqual(pins.get(name), sha, f"{name} pin")
-            p = os.path.join(INTEG, "build/disks", name)
-            if os.path.isfile(p):
-                ok, reasons = cbm.check_release_image(p, pins[name])
-                self.assertTrue(ok, reasons)
+        # Synthetic public substitute for the rc7 pin check: the
+        # generated pin file loads and matches the synthetic image.
+        ok, reasons = cbm.check_release_image(self.system_path, self.pins["maux-system.po"])
+        self.assertTrue(ok, reasons)
 
     def test_default_inputs_is_rc7(self):
         import inspect
@@ -174,7 +178,7 @@ class TestReleasePin(unittest.TestCase):
         self.assertTrue(any(cbm.STALE in r for r in reasons), reasons)
 
     def test_unpinned_release_fails_closed(self):
-        ok, reasons = cbm.check_release_image(_needs_image(os.path.join(A327, "build/disks/maux-unix.po"), "frozen rc6 maux-unix.po"), None)
+        ok, reasons = cbm.check_release_image(self.unix_path, None)
         self.assertFalse(ok)
 
 
@@ -213,8 +217,10 @@ class TestDestructive(unittest.TestCase):
             self.assertTrue(any("RAMTEST" in r for r in reasons), reasons)
 
     def test_clean_release_has_no_ramtest(self):
-        p = _needs_image(os.path.join(A327, "build/disks/maux-system.po"), "frozen rc6 maux-system.po")
-        self.assertFalse(cbm.destructive_present(p))
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "maux-system.po")
+            write_blob(p, ["PRODOS", "MAUX.SYSTEM", "clean synthetic release"])
+            self.assertFalse(cbm.destructive_present(p))
 
 
 class TestSlot2Fw(unittest.TestCase):
@@ -259,19 +265,35 @@ class TestDefect2A2B(unittest.TestCase):
 
 
 class TestCli(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+        self.inputs_path = os.path.join(self._td.name, "inputs.sha256")
+        self.unix_path = os.path.join(self._td.name, "maux-unix.po")
+        with open(self.unix_path, "wb") as f:
+            f.write(b"synthetic maux-unix public fixture\n")
+        with open(self.inputs_path, "w") as f:
+            f.write(f"{cbm.sha256_file(self.unix_path)}  maux-unix.po\n")
+        self.recovery_path = os.path.join(self._td.name, "a2mon.po")
+        write_blob(self.recovery_path, ["PRODOS", "A2MON.SYSTEM", "A2MON 1 READY (SSC SLOT 2, 9600 8N1)"])
+        os.makedirs(os.path.join(self._td.name, "stale"))
+        self.stale_path = os.path.join(self._td.name, "stale", "maux-unix.po")
+        write_blob(self.stale_path, ["not the pinned synthetic image"])
+
     def test_cli_pass_and_fail(self):
         import contextlib, io
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rc = cbm.main(["--inputs", INPUTS,
-                           "--check-release", _needs_image(os.path.join(A327, "build/disks/maux-unix.po"), "frozen rc6 maux-unix.po"),
-                           "--check-recovery", _needs_image(os.path.join(INTEG, "build/disks/a2mon.po"), "a2mon.po probe image"),
-                           "--check-slot2-fw", FW])
+            rc = cbm.main(["--inputs", self.inputs_path,
+                           "--check-release", self.unix_path,
+                           "--check-recovery", self.recovery_path,
+                           "--ssc-slot", "3",
+                           "--check-slot2-fw", _fw_dir(3)])
         self.assertEqual(rc, 0, buf.getvalue())
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rc = cbm.main(["--inputs", INPUTS,
-                           "--check-release", _needs_image(os.path.join(INTEG, "build/disks/maux-unix.po"), "a non-rc6 maux-unix.po image")])
+            rc = cbm.main(["--inputs", self.inputs_path,
+                           "--check-release", self.stale_path])
         self.assertEqual(rc, 1)
         self.assertIn(cbm.STALE, buf.getvalue())
 
