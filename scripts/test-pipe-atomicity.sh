@@ -51,8 +51,11 @@ for f in "$CC65_BIN" "$LLVM_BIN"; do
     [[ -f $f ]] || { echo "test-pipe-atomicity: missing $f" >&2; exit 1; }
 done
 
-# 2. Stage a disposable disk in /tmp.
-WORK=$(mktemp -d /tmp/wozix-n19.XXXXXX)
+# 2. Stage a disposable disk under build/emu: scripts/emu-run.sh passes
+#    $ROOT-relative paths into Docker's `-v "$ROOT:/work"` mount, so a /tmp
+#    path would be invalid inside the container.
+mkdir -p "$ROOT/build/emu"
+WORK=$(mktemp -d "$ROOT/build/emu/a2-n19.XXXXXX")
 cleanup() { rm -rf "$WORK"; }
 trap cleanup EXIT INT TERM
 DISK="$WORK/n19.po"

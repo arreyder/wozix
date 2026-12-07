@@ -15,8 +15,8 @@
  * patched kernel makes any write of 1..PIPE_BUF bytes atomic -- it blocks
  * until room >= req (or returns ERR_PIPE if the last reader closes) and then
  * writes all req bytes contiguously in one masked kernel body. Requests
- * larger than PIPE_BUF keep the streaming min(req, room) behavior. Pending
- * MAME 0.285 qualification of the 0015 kernel patch. */
+ * larger than PIPE_BUF keep the streaming min(req, room) behavior. Qualified
+ * in MAME 0.285 (A2-467). */
 #ifndef PIPE_BUF
 #define PIPE_BUF 128
 #endif
