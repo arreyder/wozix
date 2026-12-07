@@ -3,8 +3,9 @@
  * Compiles the *same* pkg.c used on the 6502 (main renamed, no changes)
  * plus a temp-dir repo dir and bindir. Covers: SHA-256 KATs, parser +
  * list/info, install with byte-exact verify, corrupt-hash fail-closed,
- * path-traversal rejection, malformed-index rejection, install/remove
- * lifecycle, and genuine I/O errors.
+ * path-traversal rejection, ProDOS-name install gate (2A), reinstall
+ * overwrite + corrupt-reinstall preservation (2D), malformed-index
+ * rejection, install/remove lifecycle, and genuine I/O errors.
  *
  * Build & run from the repo root:
  *   cc -std=c99 -Wall -Wextra -o /tmp/pkg_host_test apps/maux/pkg_host_test.c && /tmp/pkg_host_test
@@ -72,7 +73,7 @@ static int run_pkg(int argc, char **argv)
 
 int main(void)
 {
-    char repo[1024], bindir[1024], idx[1024], subd[1024];
+    char repo[1024], bindir[1024], idx[2048], subd[2048];
     char sha[65], line[512];
     char *mk;
     FILE *f;
@@ -98,8 +99,8 @@ int main(void)
 
     /* Fixture repo: one good package binary. */
     {
-        char fb[512];
-        snprintf(fb, sizeof(fb), "%s/tool.bin", subd);
+        char fb[2048];
+        snprintf(fb, sizeof(fb), "%s/files/tool.bin", repo);
         write_file(fb, "hello maux\n", 11);
     }
     sha_hex((const unsigned char *)"hello maux\n", 11, sha);
@@ -132,9 +133,9 @@ int main(void)
 
     /* install: byte-exact copy lands in bindir, temp file is gone. */
     {
-        char dst[512], tmpp[512];
+        char dst[2048], tmpp[2048];
         snprintf(dst, sizeof(dst), "%s/tool", bindir);
-        snprintf(tmpp, sizeof(tmpp), "%s/pkg-tmp", bindir);
+        snprintf(tmpp, sizeof(tmpp), "%s/pkg.tmp", bindir);
         remove(dst);
         check(cmd_install(repo, bindir, "tool") == 0, "install exits 0");
         f = fopen(dst, "rb");
@@ -149,12 +150,12 @@ int main(void)
 
     /* Corrupt the index hash: install must fail closed, no partial kept. */
     {
-        char bad[768], dst[512], tmpp[512];
+        char bad[768], dst[2048], tmpp[2048];
         snprintf(bad, sizeof(bad), "tool|0.1.0|11|%s|files/tool.bin|A test tool\n",
             "0000000000000000000000000000000000000000000000000000000000000000");
         write_file(idx, bad, strlen(bad));
         snprintf(dst, sizeof(dst), "%s/tool", bindir);
-        snprintf(tmpp, sizeof(tmpp), "%s/pkg-tmp", bindir);
+        snprintf(tmpp, sizeof(tmpp), "%s/pkg.tmp", bindir);
         remove(dst);
         check(cmd_install(repo, bindir, "tool") != 0, "corrupt hash fails install");
         check(access(dst, F_OK) != 0, "failed install keeps no target file");
@@ -170,6 +171,37 @@ int main(void)
         check(cmd_install(repo, bindir, "../evil") != 0, "name with / rejected");
     }
 
+    /* ProDOS-illegal target names fail at install (2A gate); the parser
+     * itself still accepts them, so the gate under test is cmd_install. */
+    {
+        char dst[2048];
+        const char *illegal[] = { "bad-name", "9tool", "under_score",
+                                  "abcdefghijklmnop" /* 16 chars */ };
+        size_t k;
+        snprintf(dst, sizeof(dst), "%s/tool", bindir);
+        remove(dst);
+        for (k = 0; k < sizeof(illegal) / sizeof(illegal[0]); k++) {
+            char entry[768];
+            snprintf(entry, sizeof(entry), "%s|1.0|11|%s|files/tool.bin|illegal\n",
+                illegal[k], sha);
+            write_file(idx, entry, strlen(entry));
+            check(cmd_install(repo, bindir, illegal[k]) != 0, "illegal name rejected");
+            check(access(dst, F_OK) != 0, "illegal install keeps no target");
+        }
+        /* 15-char boundary name is ProDOS-legal and installs fine. */
+        {
+            char ok[768], dst15[2048], fb15[2048];
+            snprintf(fb15, sizeof(fb15), "%s/files/fifteen.bin", repo);
+            write_file(fb15, "hello maux\n", 11);
+            snprintf(ok, sizeof(ok), "abcdefghijklmno|1.0|11|%s|files/fifteen.bin|fifteen\n", sha);
+            write_file(idx, ok, strlen(ok));
+            check(cmd_install(repo, bindir, "abcdefghijklmno") == 0, "15-char name installs");
+            snprintf(dst15, sizeof(dst15), "%s/abcdefghijklmno", bindir);
+            check(access(dst15, F_OK) == 0, "15-char binary present");
+            remove(dst15);
+        }
+    }
+
     /* Malformed index fails closed; empty index is valid but lists nothing. */
     {
         write_file(idx, "tool|0.1.0|oops\n", strlen("tool|0.1.0|oops\n"));
@@ -180,7 +212,7 @@ int main(void)
 
     /* remove lifecycle against a fresh good index. */
     {
-        char good[768], dst[512];
+        char good[768], dst[2048];
         snprintf(good, sizeof(good), "tool|0.1.0|11|%s|files/tool.bin|A test tool\n", sha);
         write_file(idx, good, strlen(good));
         check(cmd_install(repo, bindir, "tool") == 0, "reinstall for remove test");
@@ -189,6 +221,42 @@ int main(void)
         check(access(dst, F_OK) != 0, "remove deletes the binary");
         check(cmd_remove(bindir, "tool") != 0, "remove missing fails");
         check(cmd_remove(bindir, "nope") != 0, "remove never-installed fails");
+    }
+
+    /* Reinstall overwrites (remove-then-rename); a corrupt reinstall fails
+     * but preserves the previously installed binary. */
+    {
+        char good[768], dst[2048], tmpp[2048];
+        snprintf(good, sizeof(good), "tool|0.1.0|11|%s|files/tool.bin|A test tool\n", sha);
+        write_file(idx, good, strlen(good));
+        snprintf(dst, sizeof(dst), "%s/tool", bindir);
+        snprintf(tmpp, sizeof(tmpp), "%s/pkg.tmp", bindir);
+        remove(dst);
+        check(cmd_install(repo, bindir, "tool") == 0, "first install ok");
+        check(cmd_install(repo, bindir, "tool") == 0, "reinstall overwrites");
+        f = fopen(dst, "rb");
+        check(f != 0, "reinstalled file present");
+        if (f) {
+            char got[16] = {0};
+            check(fread(got, 1, 11, f) == 11 && !memcmp(got, "hello maux\n", 11), "reinstalled bytes exact");
+            fclose(f);
+        }
+        check(access(tmpp, F_OK) != 0, "reinstall leaves no temp file");
+        {
+            char bad[768];
+            snprintf(bad, sizeof(bad), "tool|0.1.0|11|%s|files/tool.bin|A test tool\n",
+                "0000000000000000000000000000000000000000000000000000000000000000");
+            write_file(idx, bad, strlen(bad));
+            check(cmd_install(repo, bindir, "tool") != 0, "corrupt reinstall fails");
+            f = fopen(dst, "rb");
+            check(f != 0, "corrupt reinstall preserves binary");
+            if (f) {
+                char got[16] = {0};
+                check(fread(got, 1, 11, f) == 11 && !memcmp(got, "hello maux\n", 11), "preserved bytes exact");
+                fclose(f);
+            }
+            check(access(tmpp, F_OK) != 0, "corrupt reinstall leaves no temp file");
+        }
     }
     if (failures)
         printf("pkg-host-test: %d FAILURES\n", failures);

@@ -23,11 +23,16 @@ signing. Image publishing already exists (`internal/publish`,
 content-addressed and immutable).
 
 Native client: `apps/maux/pkg.c` implements `pkg [-d DIR]
-{list,info,install,remove} [name]` (default repo `/pkg`, installs into
-`/bin`). `install` streams `<repo>/<relpath>` through SHA-256 into a temp
-file, verifies size and digest, then renames into place (fail-closed:
-mismatch unlinks the temp file); `remove` unlinks. Field values reject
-`|`/newlines, names are restricted to `[A-Za-z0-9._-]`, and `relpath`
-must stay relative without `..`, so a hostile index cannot escape `/bin`
-or the repo. Covered by `apps/maux/pkg_host_test.c` (host `cc` build,
-temp-dir repos).
+{list,info,install,remove} [name]` (default repo `/usr/pkg` — the maux
+kernel virtual root maps `/usr`, while a top-level `/pkg` is unresolvable —
+installs into `/bin`). `install` streams `<repo>/<relpath>` through SHA-256
+into a temp file (`pkg.tmp`, unlinked first so a stale temp never blocks
+creation), verifies size and digest, stamps ProDOS `BIN` (`$06`,
+`aux $0800`, access `$C3`), clears any existing target (ProDOS `MLI_RENAME`
+will not overwrite), then renames into place (fail-closed: mismatch unlinks
+the temp file and never disturbs the installed binary); `remove` unlinks.
+Field values reject `|`/newlines, names are restricted to `[A-Za-z0-9._-]`,
+`relpath` must stay relative without `..`, and install targets additionally
+require ProDOS-legal `[A-Za-z][A-Za-z0-9.]{0,14}`, so a hostile index cannot
+escape `/bin` or the repo. Covered by `apps/maux/pkg_host_test.c` (host `cc`
+build, temp-dir repos, zero warnings under `gcc -Wall -Wextra -O2`).

@@ -1,7 +1,8 @@
 /* pkg: native maux package client (N16).
  *
  * Reads a flat index.txt from a package repository directory (default
- * /pkg: a TNFS mount or a local ProDOS directory) and implements:
+ * /usr/pkg: the maux kernel virtual root maps /usr onto the boot volume,
+ * while a bare top-level /pkg is not in VR_TAB) and implements:
  *
  *   pkg [-d DIR] list            installed-package-style listing
  *   pkg [-d DIR] info <name>    full package metadata incl. SHA-256
@@ -22,9 +23,43 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define REPO_DIR_DEFAULT "/pkg"
+#if defined(__mos__) || defined(__CC65__)
+#include <maux.h> /* maux_syscall prototype (correct __fastcall__) */
+/* ProDOS MLI call numbers (cf. sdk/maux/common/internal.h) and the libc
+ * length-prefixed path converter (sdk/maux/common/fileio.c); declared
+ * locally so pkg.c stays a single file. Host builds never see this. */
+#define PKG_MLI_SETINFO 0xC3
+#define PKG_MLI_GETINFO 0xC4
+extern unsigned char maux_path[65];
+extern unsigned char maux_mkpath(unsigned char *dst, const char *name);
+
+/* Stamp tmp as ProDOS BIN ($06), aux_type $0800, access $C3 — the same
+ * GETINFO/SETINFO shape as chmod() in sdk/maux/common/fs.c.
+ * Returns 0 on success, nonzero MLI error otherwise. */
+static int stamp_bin(const char *tmp)
+{
+    unsigned char g[18], e;
+    if ((e = maux_mkpath(maux_path, tmp)) != 0)
+        return e;
+    g[0] = 10;
+    g[1] = (unsigned char)(unsigned)maux_path;
+    g[2] = (unsigned)maux_path >> 8;
+    if ((e = maux_syscall(PKG_MLI_GETINFO, g)) != 0)
+        return e;
+    g[0] = 7;                   /* SET_FILE_INFO keeps GET_FILE_INFO's layout */
+    g[3] = 0xC3;                /* access: destroy+rename+write+read */
+    g[4] = 0x06;                /* BIN */
+    g[5] = 0x00;                /* aux_type $0800, little-endian */
+    g[6] = 0x08;
+    if ((e = maux_syscall(PKG_MLI_SETINFO, g)) != 0)
+        return e;
+    return 0;
+}
+#endif
+
+#define REPO_DIR_DEFAULT "/usr/pkg"
 #define BIN_DIR "/bin"
-#define TEMP_NAME "pkg-tmp"
+#define TEMP_NAME "pkg.tmp"
 #define MAX_LINE 2048
 #define COPY_CHUNK 4096
 #define PATH_MAX_LOCAL 512
@@ -184,6 +219,26 @@ static int is_safe_relpath(const char *p)
     return 1;
 }
 
+/* ProDOS filename rule for install targets in /bin: 1..15 chars,
+ * leading letter, body letters/digits/dots only (no '-', '_', digits
+ * first, or >15 chars). The index parser (is_safe_name) is looser, so
+ * this gate runs at install time before anything lands in /bin. */
+static int is_prodos_name(const char *n)
+{
+    size_t i, len = strlen(n);
+    if (len == 0 || len > 15)
+        return 0;
+    if (!((n[0] >= 'a' && n[0] <= 'z') || (n[0] >= 'A' && n[0] <= 'Z')))
+        return 0;
+    for (i = 1; i < len; i++) {
+        char c = n[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '.'))
+            return 0;
+    }
+    return 1;
+}
+
 static char *xstrdup(const char *s)
 {
     size_t n = strlen(s) + 1;
@@ -254,7 +309,9 @@ static struct pkg_entry *read_index(const char *repo, int *count_out, char *errb
     }
     fp = fopen(path, "r");
     if (!fp) {
-        snprintf(errbuf, errlen, "cannot open index %s", path);
+        /* errbuf is 256 B at every call site while path can be 511 B:
+         * cap the path so -Wformat-truncation stays silent. */
+        snprintf(errbuf, errlen, "cannot open index %.200s", path);
         return NULL;
     }
     while (fgets(line, sizeof(line), fp)) {
@@ -408,13 +465,21 @@ static int cmd_install(const char *repo, const char *bindir, const char *name)
         free_entries(ents, n);
         return PKG_ERR;
     }
+    if (!is_prodos_name(e->name)) {
+        fprintf(stderr, "pkg: package name not ProDOS-legal: %s\n", e->name);
+        free_entries(ents, n);
+        return PKG_ERR;
+    }
     if (snprintf(src, sizeof(src), "%s/%s", repo, e->relpath) >= (int)sizeof(src) ||
-        snprintf(tmp, sizeof(tmp), "%s/pkg-tmp", bindir) >= (int)sizeof(tmp) ||
+        snprintf(tmp, sizeof(tmp), "%s/%s", bindir, TEMP_NAME) >= (int)sizeof(tmp) ||
         snprintf(dst, sizeof(dst), "%s/%s", bindir, e->name) >= (int)sizeof(dst)) {
         fprintf(stderr, "pkg: path too long\n");
         free_entries(ents, n);
         return PKG_ERR;
     }
+    /* A stale temp file (interrupted install) must not block creation:
+     * ProDOS MLI CREATE fails if the file already exists. */
+    (void)remove(tmp);
     in = fopen(src, "rb");
     if (!in) {
         fprintf(stderr, "pkg: cannot open %s\n", src);
@@ -465,6 +530,18 @@ static int cmd_install(const char *repo, const char *bindir, const char *name)
     in = NULL;
     fclose(out);
     out = NULL;
+#if defined(__mos__) || defined(__CC65__)
+    /* fopen creates ProDOS TXT ($04); SYS_SPAWN needs BIN ($06/$0800). */
+    if (stamp_bin(tmp) != 0) {
+        fprintf(stderr, "pkg: cannot stamp %s as BIN\n", tmp);
+        remove(tmp);
+        goto done;
+    }
+#endif
+    /* ProDOS MLI_RENAME fails if dst exists: clear it only after tmp has
+     * passed size + SHA-256 verification (and BIN/$0800 stamping above),
+     * so a failed install never disturbs the installed binary. */
+    (void)remove(dst);
     if (rename(tmp, dst) != 0) {
         fprintf(stderr, "pkg: cannot install to %s\n", dst);
         goto done;
