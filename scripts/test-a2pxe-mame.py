@@ -83,14 +83,19 @@ def stage_overlay(tmp, base):
     with zipfile.ZipFile(os.path.join(roms, "a2ssc.zip"), "w", zipfile.ZIP_STORED) as z:
         z.writestr("341-0065-a.bin", data)
     chr_rom = os.environ.get("A2LAB_CHR_ROM")
-    if chr_rom:
+    if chr_rom and not os.path.isfile(chr_rom):
+        # An explicitly-set override that is missing is almost always a typo;
+        # warn on stderr and keep going (never fail).
+        print(f"a2pxe-mame: A2LAB_CHR_ROM={chr_rom!r} is not a file; "
+              "falling back to repo-relative character-ROM candidates",
+              file=sys.stderr)
+    if chr_rom and os.path.isfile(chr_rom):
         # Explicit override wins: a detached /tmp worktree cannot see a
         # sibling apple2-lab/build, so A2LAB_CHR_ROM names the placeholder
-        # directly. Skip silently (never fail) when it does not exist.
-        if os.path.isfile(chr_rom):
-            d = os.path.join(roms, "apple2e")
-            os.makedirs(d, exist_ok=True)
-            shutil.copy(chr_rom, os.path.join(d, "342-0133-a.chr"))
+        # directly.
+        d = os.path.join(roms, "apple2e")
+        os.makedirs(d, exist_ok=True)
+        shutil.copy(chr_rom, os.path.join(d, "342-0133-a.chr"))
     elif not os.path.isfile(os.path.join(base, "apple2e", "342-0133-a.chr")):
         for cand in [os.path.join(REPO, "build", "romtest-stock", "apple2e",
                                   "342-0133-a.chr"),

@@ -59,7 +59,7 @@ done
 for p in "$img" "$out"; do
   [[ -n $p ]] || continue
   case "$(realpath -m --relative-to="$ROOT" "$p")" in
-    ..*|/*) echo "emu-run: -i/-o paths must reside under \$ROOT (e.g. build/emu/...) for Docker /work mount" >&2; exit 2 ;;
+    ""|"."|..*|/*) echo "emu-run: -i/-o paths must reside under \$ROOT (e.g. build/emu/...) for Docker /work mount" >&2; exit 2 ;;
   esac
 done
 
