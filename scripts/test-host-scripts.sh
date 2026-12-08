@@ -28,6 +28,8 @@ echo "== host-scripts: slot guards =="
 echo "SKIP: scripts/test-physical-slot-guards.sh (excluded from public repo: private lab infrastructure)"
 echo "== host-scripts: compiler stamp =="
 bash scripts/test-llvm-compiler-stamp.sh
+echo "== host-scripts: maux SDK header parity =="
+bash scripts/test-maux-sdk-headers.sh
 echo "== host-scripts: bench-media suites =="
 python3 -I -B scripts/test_check_bench_media.py
 echo "== host-scripts: a2pxe suites =="
