@@ -874,6 +874,7 @@ func runEmu(reportPath string, jobs int, only string) int {
 		// becoming a workload in the existing gate or case manifest.
 		available := append(slices.Clone(emuCases), netdTransportSmoke())
 		available = append(available, conditionCases()...)
+		available = append(available, mauxMinixCase())
 		names := strings.Split(only, ",")
 		for _, c := range available {
 			if slices.Contains(names, c.Name) {
@@ -1604,6 +1605,51 @@ func mauxByeCase() emuCase {
 			}
 			if !rows["bye-alive"] {
 				bad = append(bad, "shell did not answer after bye (no BYE-ALIVE row)")
+			}
+			return bad
+		}}
+}
+
+// mauxMinixCase (A2-587): the read-only Minix v2 mount (maux patch 0018 +
+// the VRES/VBOOT glue) on the A2-582 single-card layout, built by
+// scripts/build-maux-vfs.sh: unit 1 = the play volume with VBOOT, VRES and
+// B59VFS, unit 2 = an a2minix import-po image. Opt-in by name (-only
+// maux-minix): its disk is not a Makefile product. Reads a one-block and a
+// ten-block Minix file (cksum against the host), sizes one through
+// find -size (GET_FILE_INFO + OPEN + GET_EOF), lists one (ls -l), and checks
+// the error paths (missing file, write refused) and that ProDOS still reads
+// and writes in the same session. The STK taps record every main page-1
+// write (the whole stack page) for the stack high-water mark.
+func mauxMinixCase() emuCase {
+	return emuCase{Name: "maux-minix", Frames: 6600, Disk: "build/disks/maux-minix-card.hdv", Profile: "target",
+		Env: []string{"A2_CAPS=off", "A2_KEY_DELAY=1500", "A2_POST_FRAMES=1500",
+			"A2_TIMELINE_BOOT=1", "A2_TIMELINE_REGISTERS=1", "A2_TIMELINE=STK:0140:C0"},
+		Keys: "cat /mnt/MINIX/HELLO\r{w:400}cksum /mnt/MINIX/BIN/MID.BIN\r{w:900}" +
+			"find /mnt/MINIX/BIN/MID.BIN -size 10240c\r{w:600}ls -l /mnt/MINIX/HELLO\r{w:400}" +
+			"cat /mnt/MINIX/NOPE\r{w:300}echo x > /mnt/MINIX/HELLO\r{w:300}" +
+			"echo PRODOS-OK > /tmp/p; cat /tmp/p\r{w:400}echo MINIX-DONE\r",
+		Post: func(r *emu.Result) []string {
+			txt := r.ScreenText()
+			var bad []string
+			for _, want := range []string{
+				"hello from pdcp",
+				"3071606712 10240 /mnt/MINIX/BIN/MID.BIN",
+				"cat: cannot open /mnt/MINIX/NOPE",
+				"PRODOS-OK",
+				"MINIX-DONE",
+			} {
+				if !strings.Contains(txt, want) {
+					bad = append(bad, "screen lacks "+want)
+				}
+			}
+			found := false
+			for _, l := range r.Screen {
+				if strings.TrimSpace(l) == "/mnt/MINIX/BIN/MID.BIN" {
+					found = true
+				}
+			}
+			if !found {
+				bad = append(bad, "find -size 10240c did not print the path")
 			}
 			return bad
 		}}

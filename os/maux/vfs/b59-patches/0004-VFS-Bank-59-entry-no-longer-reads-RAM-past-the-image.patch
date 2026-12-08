@@ -1,0 +1,76 @@
+From 8f71bfac8d4a8288612e0def0f0dbf5f21d9c371 Mon Sep 17 00:00:00 2001
+From: wozix-maintainer <maintainer@wozix.invalid>
+Date: Tue, 8 Dec 2026 09:02:16 -0600
+Subject: [PATCH 4/4] VFS: Bank-59 entry no longer reads RAM past the image or
+ falls through crt init (A2-614)
+
+---
+ os/maux/vfs/bank59_entry.c     | 21 +++++++++++++++++----
+ scripts/test-m7-bank59-link.sh | 10 ++++++++++
+ 2 files changed, 27 insertions(+), 4 deletions(-)
+
+diff --git a/os/maux/vfs/bank59_entry.c b/os/maux/vfs/bank59_entry.c
+index 814e6ad..ac44d26 100644
+--- a/os/maux/vfs/bank59_entry.c
++++ b/os/maux/vfs/bank59_entry.c
+@@ -60,11 +60,18 @@ uint8_t __bank59_ret;
+ 
+ void __bank59_run(void)
+ {
+-    static uint8_t ready;
++    /* A2-614: .data, not .bss. Nothing zeroes .bss (-nostartfiles, and the
++     * raw image ends at .data), so a zero-initialised flag read whatever RAM
++     * sat past the loaded file; when .text grew it landed on a nonzero byte,
++     * init was skipped and the first block read jumped through a garbage
++     * transport pointer (EMU boot crash). A nonzero initialiser ships the
++     * flag inside the image, so every load starts uninitialised. */
++    static volatile uint8_t need_init = 1; /* volatile: GlobalOpt would
++                                            * shrink it to an inverted .bss bool */
+     uint8_t e;
+-    if (!ready) {
++    if (need_init) {
+         bank59_vfs_init();
+-        ready = 1;
++        need_init = 0;
+     }
+     if (b59_copy_in((void *)0, &bank59_mbox, 0xBF10u, 16u) != 0)
+         return;                     /* mailbox unreachable: leave Main as is */
+@@ -89,7 +96,13 @@ __asm__(
+     "\tsta bank59_zp_save+i\n"
+     "\t.set i, i+1\n"
+     "\t.endr\n"
+-    "\tjsr __do_init_stack\n"
++    /* A2-614: set the C stack inline. libinit-stack's __do_init_stack is a
++     * crt .init fragment with no rts: a jsr to it fell through into whatever
++     * .text came next (b59_copy_in, later mx_irq_gap). */
++    "\tlda #mos16lo(__stack)\n"
++    "\tsta __rc0\n"
++    "\tlda #mos16hi(__stack)\n"
++    "\tsta __rc1\n"
+     "\tjsr __bank59_run\n"
+     "\tlda __bank59_ret\n"
+     "\tpha\n"
+diff --git a/scripts/test-m7-bank59-link.sh b/scripts/test-m7-bank59-link.sh
+index 41a6129..eb248b1 100644
+--- a/scripts/test-m7-bank59-link.sh
++++ b/scripts/test-m7-bank59-link.sh
+@@ -99,6 +99,16 @@ assert symaddr("bank59_entry") == 0x0200
+ assert symaddr("bank59_p1tpl") == 0x0208
+ assert symaddr("bank59_zp_save") == 0xB7D0
+ assert symaddr("bank59_mbox") == 0xB7F0
++# A2-614: the entry must not depend on RAM past the loaded file or on crt
++# fall-through. (1) The run-once flag ships in .data (raw image), never .bss.
++# (2) bank59_body never JSRs into libinit-stack's rts-less .init fragment.
++flag = [l for l in nm.splitlines() if l.endswith('__bank59_run.need_init')]
++assert flag and flag[0].split()[1] in 'dD', "run-once flag not in .data: %r" % flag
++body = subprocess.check_output([llvm + "/llvm-objdump", "-d", "--no-show-raw-insn",
++                                elf], text=True)
++bad = [l for l in body.splitlines() if re.search(r'jsr\s.*<(_start|__do_init_stack)', l)]
++assert not bad, "jsr into the init-stack fragment: %r" % bad
++print("BANK59 entry: run-once flag in .data, stack set inline (no .init fall-through)")
+ print("test-m7-bank59-link: PASS (end $%04X <= $B7D0, %d B free, 0 MAME)" %
+       (end, 0xB7D0 - end))
+ PY
+-- 
+2.53.0
+

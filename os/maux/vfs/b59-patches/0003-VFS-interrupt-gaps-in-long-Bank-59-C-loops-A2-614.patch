@@ -1,0 +1,211 @@
+From 90973fa17ea5b3d6519e0758b3001f4a986455fb Mon Sep 17 00:00:00 2001
+From: wozix-maintainer <maintainer@wozix.invalid>
+Date: Tue, 8 Dec 2026 08:53:31 -0600
+Subject: [PATCH 3/4] VFS: interrupt gaps in long Bank-59 C loops (A2-614)
+
+---
+ os/maux/vfs/b59stub.s  | 20 ++++++++++++++++++++
+ os/maux/vfs/minix_ro.c | 18 ++++++++++++++++++
+ os/maux/vfs/minix_ro.h | 10 ++++++++++
+ os/maux/vfs/minix_rw.c | 28 ++++++++++++++--------------
+ 4 files changed, 62 insertions(+), 14 deletions(-)
+
+diff --git a/os/maux/vfs/b59stub.s b/os/maux/vfs/b59stub.s
+index 6c166d4..2c6fa5f 100644
+--- a/os/maux/vfs/b59stub.s
++++ b/os/maux/vfs/b59stub.s
+@@ -60,6 +60,26 @@
+         .globl  b59_copy_out
+         .globl  b59_read_blk512
+         .globl  b59_write_blk512
++        .globl  mx_irq_gap
++
++; A2-614: void mx_irq_gap(void) -- one interrupt gap for long C loops
++; (minix_ro.h). A zero-length COPYIN through P1_MAINCALL: Main mapping,
++; CLI/NOP/SEI, $C073=59, COPYIN returns at once (it only writes
++; K_CPY_ERR), back to Bank 59. K_CPY_LEN/K_CPY_ERR are the kernel's
++; scratch, so save them. Clobbers A, X, Y; preserves I, D, rc*.
++mx_irq_gap:
++        lda     K_CPY_LEN
++        pha
++        lda     K_CPY_ERR
++        pha
++        stz     K_CPY_LEN
++        ldx     #P1X_COPYIN
++        jsr     P1_MAINCALL
++        pla
++        sta     K_CPY_ERR
++        pla
++        sta     K_CPY_LEN
++        rts
+ 
+ b59_copy_in:                    ; Main (guest A:X) -> Bank 59 (rc4:rc5)
+         sta     ZR8
+diff --git a/os/maux/vfs/minix_ro.c b/os/maux/vfs/minix_ro.c
+index 512a48d..aaebc75 100644
+--- a/os/maux/vfs/minix_ro.c
++++ b/os/maux/vfs/minix_ro.c
+@@ -1,6 +1,21 @@
+ /* minix_ro.c -- see minix_ro.h. Zero-malloc, freestanding, 16-bit-safe. */
+ #include "minix_ro.h"
+ 
++__attribute__((weak)) void mx_irq_gap(void) {}
++
++/* Zero p[from..to) with an interrupt gap before every MX_GAP_BYTES. */
++void mx_zero(uint8_t *p, unsigned from, unsigned to)
++{
++    while (from < to) {
++        unsigned end = from + MX_GAP_BYTES;
++        if (end > to)
++            end = to;
++        mx_irq_gap();
++        while (from < end)
++            p[from++] = 0;
++    }
++}
++
+ static uint16_t rd16(const uint8_t *p)
+ {
+     return (uint16_t)((uint16_t)p[0] | (uint16_t)((uint16_t)p[1] << 8));
+@@ -324,6 +339,9 @@ int32_t mx_read(mx_fs_t *fs, const mx_inode_t *ino, uint32_t offset, void *buf,
+ 
+         if (n > len - done)
+             n = len - done;
++        if (n > MX_GAP_BYTES) /* A2-614: bound each masked copy */
++            n = MX_GAP_BYTES;
++        mx_irq_gap();
+         if (mx_zone_at(fs, ino, block, &z) != MX_OK)
+             return MX_EIO;
+         {
+diff --git a/os/maux/vfs/minix_ro.h b/os/maux/vfs/minix_ro.h
+index 1ba7958..792be62 100644
+--- a/os/maux/vfs/minix_ro.h
++++ b/os/maux/vfs/minix_ro.h
+@@ -124,6 +124,16 @@ int mx_readdir(mx_fs_t *fs, const mx_inode_t *dir, uint32_t *pos, mx_dirent_t *o
+  * zero-holes), clamping at ino->size. Returns bytes read or negative. */
+ int32_t mx_read(mx_fs_t *fs, const mx_inode_t *ino, uint32_t offset, void *buf, uint32_t len);
+ 
++/* A2-614 interrupt gaps. Bank-59 C runs with I=1 and the maux ISR only
++ * survives the Main mapping, so long C loops call mx_irq_gap(), which opens
++ * one page-1 interrupt window (b59stub.s: a zero-length COPYIN through
++ * P1_MAINCALL, ~130 cycles). Host and mos-sim builds link the weak no-op in
++ * minix_ro.c. Data copies run in MX_GAP_BYTES pieces with a gap before each,
++ * and zero fills go through mx_zero(). */
++#define MX_GAP_BYTES 128u
++void mx_irq_gap(void);
++void mx_zero(uint8_t *p, unsigned from, unsigned to);
++
+ /* Resolve logical block -> absolute zone (0 = hole). Returns MX_OK, or MX_EIO
+  * when any zone taken from the inode or an indirect block falls outside
+  * [s_firstdatazone, s_zones) -- no block callback is issued in that case. */
+diff --git a/os/maux/vfs/minix_rw.c b/os/maux/vfs/minix_rw.c
+index e06e0e8..dd48f9d 100644
+--- a/os/maux/vfs/minix_rw.c
++++ b/os/maux/vfs/minix_rw.c
+@@ -47,6 +47,8 @@ static uint32_t rw_bit_alloc(uint8_t *map, uint32_t max)
+ {
+     uint32_t n;
+     for (n = 1; n <= max; ++n) {
++        if (!(n & 0xFFu))
++            mx_irq_gap(); /* A2-614: up to 8192 bits per bitmap zone */
+         if (!(map[n >> 3] & (uint8_t)(1u << (n & 7)))) {
+             map[n >> 3] |= (uint8_t)(1u << (n & 7));
+             return n;
+@@ -142,7 +144,6 @@ static int rw_write_inode(mx_fs_t *fs, uint16_t ino, const mx_inode_t *in)
+ static int rw_set_zone(mx_fs_t *fs, mx_inode_t *in, uint32_t block, uint32_t z)
+ {
+     uint8_t *p;
+-    uint32_t i;
+     if (block < MX_DIRECT_ZONES) {
+         in->zone[block] = z;
+         return MX_OK;
+@@ -157,8 +158,7 @@ static int rw_set_zone(mx_fs_t *fs, mx_inode_t *in, uint32_t block, uint32_t z)
+             p = mx_cache_get_mut(fs, ind);
+             if (!p)
+                 return MX_EIO;
+-            for (i = 0; i < MX_ZONE_SIZE; ++i)
+-                p[i] = 0;
++            mx_zero(p, 0u, MX_ZONE_SIZE);
+         } else {
+             p = mx_cache_get_mut(fs, in->zone[7]);
+             if (!p)
+@@ -179,8 +179,7 @@ static int rw_set_zone(mx_fs_t *fs, mx_inode_t *in, uint32_t block, uint32_t z)
+             p = mx_cache_get_mut(fs, d);
+             if (!p)
+                 return MX_EIO;
+-            for (i = 0; i < MX_ZONE_SIZE; ++i)
+-                p[i] = 0;
++            mx_zero(p, 0u, MX_ZONE_SIZE);
+         } else {
+             p = mx_cache_get_mut(fs, in->zone[8]);
+             if (!p)
+@@ -200,8 +199,7 @@ static int rw_set_zone(mx_fs_t *fs, mx_inode_t *in, uint32_t block, uint32_t z)
+             p = mx_cache_get_mut(fs, sub);
+             if (!p)
+                 return MX_EIO;
+-            for (i = 0; i < MX_ZONE_SIZE; ++i)
+-                p[i] = 0;
++            mx_zero(p, 0u, MX_ZONE_SIZE);
+         } else {
+             p = mx_cache_get_mut(fs, sub);
+             if (!p)
+@@ -243,6 +241,9 @@ static int32_t rw_write_data(mx_fs_t *fs, mx_inode_t *in, uint32_t offset,
+         uint8_t *p;
+         if (n > len - done)
+             n = len - done;
++        if (n > MX_GAP_BYTES) /* A2-614: bound each masked copy */
++            n = MX_GAP_BYTES;
++        mx_irq_gap();
+         if (mx_zone_at(fs, in, block, &z) != MX_OK)
+             return MX_EIO;
+         if (z == 0) {
+@@ -307,7 +308,9 @@ static void rw_free_double_children(mx_fs_t *fs, uint32_t master)
+     if (!mx_zone_valid(fs, master))
+         return; /* 0 = hole, or out-of-range: never touch it */
+     for (k = 0; k < MX_INDIRECT_PER; ++k) {
+-        const uint8_t *p = mx_cache_get(fs, master);
++        const uint8_t *p;
++        mx_irq_gap(); /* A2-614: 256 index entries */
++        p = mx_cache_get(fs, master);
+         uint32_t sub;
+         if (!p)
+             break;
+@@ -324,6 +327,7 @@ static void rw_free_zone_range(mx_fs_t *fs, mx_inode_t *in, uint32_t from, uint3
+     uint32_t b;
+     for (b = from; b < to; ++b) {
+         uint32_t z = 0;
++        mx_irq_gap(); /* A2-614: one gap per freed block */
+         if (mx_zone_at(fs, in, b, &z) == MX_OK && z)
+             rw_free_zone(fs, z);
+         rw_set_zone(fs, in, b, 0);
+@@ -566,9 +570,7 @@ int mx_mkdir(mx_fs_t *fs, const char *path, uint16_t mode, uint16_t *ino_out)
+         return MX_EIO;
+     }
+     {
+-        uint32_t i;
+-        for (i = 0; i < MX_ZONE_SIZE; ++i)
+-            p[i] = 0;
++        mx_zero(p, 0u, MX_ZONE_SIZE);
+     }
+     wr16(p + 0, nino);
+     p[2] = '.';
+@@ -621,15 +623,13 @@ int mx_truncate(mx_fs_t *fs, uint16_t ino, uint32_t new_size)
+     } else if (new_size < in.size) {
+         uint32_t keep = (new_size + MX_ZONE_SIZE - 1) / MX_ZONE_SIZE;
+         uint32_t old = (in.size + MX_ZONE_SIZE - 1) / MX_ZONE_SIZE;
+-        uint32_t b;
+         if ((new_size % MX_ZONE_SIZE) != 0) {
+             uint32_t z = 0;
+             (void)mx_zone_at(fs, &in, new_size / MX_ZONE_SIZE, &z);
+             if (z) {
+                 uint8_t *p = mx_cache_get_mut(fs, z);
+                 if (p) {
+-                    for (b = new_size % MX_ZONE_SIZE; b < MX_ZONE_SIZE; ++b)
+-                        p[b] = 0;
++                    mx_zero(p, (unsigned)(new_size % MX_ZONE_SIZE), MX_ZONE_SIZE);
+                 }
+             }
+         }
+-- 
+2.53.0
+

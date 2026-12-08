@@ -1,0 +1,53 @@
+From e95187b2b9cd4e7bdbb0e87b511bbb4f43b6510c Mon Sep 17 00:00:00 2001
+From: Agent 3 <agent-3@wozix.invalid>
+Date: Tue, 8 Dec 2026 08:56:09 -0600
+Subject: [PATCH] docs: MEMMAP $1000-$12FF ownership and the $BF10 DEVADR
+ window (lab A2-614)
+
+---
+ docs/MEMMAP.md | 22 +++++++++++++++++++++-
+ 1 file changed, 21 insertions(+), 1 deletion(-)
+
+diff --git a/docs/MEMMAP.md b/docs/MEMMAP.md
+index 4b0881b..b2f4601 100644
+--- a/docs/MEMMAP.md
++++ b/docs/MEMMAP.md
+@@ -102,7 +102,9 @@ lives here -- PCBs and the inode cache are annex (aux bank 0), per sec 2.
+ | `$0300-$03FF` | 256 | reset-vector-chain page -- reserves `$03F2`/`$03F4` for the AE-manual-documented `$C073`-reset-persistence intercept (`learning:01KYYJ98T5R0M9K1AW2550M132`: "zeroed on power-up but NOT on reset... manual supplies a `$3F2` patch"); this is the mechanism `docs/ARCHITECTURE.md` calls "reset recovers via kernel-owned main $03F2" |
+ | `$0400-$07FF` | 1024 | **text page 1 -- HARD video reserve, always main, hardware-fixed.** Apple 40-column console fallback uses this page |
+ | `$0800-$09FF` | 512 | **reserved: VFS bounce buffer + VFS boot-only code** (`VFS_BOUNCE`..`VFS_BNC_END`, `inc/mm.kbss.equ`, lab patch 0016). No kernel code, cell or buffer; the KBSS chain starts at `$0A00` and `make check-kbss` fails any `$2000`-org manifest that sets `KBSS` lower |
+-| `$0800-$1FFF` | 6144 | kernel code segment A. Its first 1K overlaps **text/lores page 2 -- SOFT video reserve**; that is acceptable because page 2 has no native console role and is not strategically comparable to hires page 2 |
++| `$0A00-$0FFF` | 1536 | KBSS chain (`KBSS`..`$0FF0`, `inc/mm.kbss.equ`) over text/lores page 2 -- **SOFT video reserve** |
++| `$1000-$12FF` | 768 | VRES (lab patch 0018, PLAY image only); see sec 1.1c |
++| `$1300-$1FFF` | 3328 | free main RAM: no kernel code, cell or buffer. No current manifest assembles below `$2000` (the flat image orgs there); process images load into the process's own RamWorks bank, so playtestb.s's bank-1 `$1000+`/`$1200+` equates do not occupy Main (A2-604 N1, A2-612 evidence) |
+ | `$2000-$3FFF` | 8192 | **hires page 1 -- HARD video reserve / temporary text-only V1 reclaim.** Historically `K_CODE_B` / MLI-buffer slack; new allocations should avoid it, and graphics/BASIC display-owner work must evacuate it first |
+ | `$4000-$5FFF` | 8192 | **hires page 2 -- HARD video reserve / temporary text-only V1 reclaim.** More important than text page 2 because Apple graphics software actually uses it (`HGR2`, page flipping, future double-hires companion rules) |
+ | `$6000-$BFFF` | 24576 | kernel code segment C + remaining structures below, preferred non-video main flat space |
+@@ -236,6 +238,24 @@ without the patch, and `K_VFSERR` records the stage. A VFS file is an
+ `OFT_VFS` entry whose `OFT_REFNUM` is the VFS refnum + `$80` (never a ProDOS
+ refnum) and whose EOF lives in its slot-store mark bytes.
+ 
++**DEVADR window (A2-604 N2).** The Bank-59 image's fixed Main mailbox
++`$BF10-$BF1F` is ProDOS DEVADR (`RD_NODEV`, the kernel MLI's no-device
++vector row). `VSEG_REQ` (VRES) exchanges those 16 bytes with the request
++block around each `vfs_call` and exchanges them back before it returns.
++`VFS_GO` holds `K_NOSWITCH` across the exchange, so no process switch and
++no MLI call can land inside it. IRQs do land inside it: the downcall runs
++with interrupt gaps (page-1 windows, the SmartPort firmware with I=0 and,
++since lab A2-614, gaps in the long C loops). That is safe because no
++IRQ-side path reads DEVADR. The only kernel references to `$BF10-$BF1F` are
++call-driven: `procmli.s` (MLI dispatch), `procdev.s` (device open), `kbye.s`
++(bye) and `loopseg.s` (loop device). None is reachable from
++`MAIN_IRQ_SHIM`, the tick (`TIMER_ISR`/`TIMER_ISR_MB`, `TTY_TICK`/`TTY_POLL`,
++`SCH_TICK`, `SLP_TICK`, `PRC_TICK`), the serial hooks (`K_SERIRQ_*`), `NET_ISR`
++or any hook default. The lab checks this statically (`scripts/devadr-irq-audit.py`
++over the play listing) and on an EMU trace (no IRQ-time access to
++`$BF10-$BF1F` inside a downcall). A new IRQ handler must not read DEVADR,
++or it must not be installed while `K_VFSVEC` is live.
++
+ ### 1.2 Main LC region ($D000-$FFFF, 16384 bytes -- separate physical RAM banked over the same logical addresses)
+ 
+ | region | size | contents |
+-- 
+2.53.0
+
