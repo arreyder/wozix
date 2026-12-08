@@ -401,9 +401,11 @@ static int xact(unsigned char cmd, unsigned char id, const void *p, unsigned cha
 }
 
 /* net_listen.c bridge. These are NEW functions, each in its own section
- * (-ffunction-sections), so --gc-sections drops them for non-callers and
- * net.o's existing code (with xact/status_error still static and inlinable)
- * is byte-for-byte unchanged: anc.bin stays identical. */
+ * (-ffunction-sections), so --gc-sections drops them for non-callers: anc.map
+ * carries 0 linked listener symbols. net.c's internals stay static so xact/
+ * status_error remain inlinable, but note LLVM-MOS's app-link LTO may still
+ * re-layout net.c (anc.bin can differ by a few bytes even with 0 linked
+ * bridge code). */
 int maux_xact(unsigned char cmd, unsigned char id, const void *p, unsigned char n)
 {
     return xact(cmd, id, p, n);

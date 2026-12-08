@@ -413,10 +413,18 @@ func (g *Gateway) handle(req *Frame) Frame {
 	if req.Cmd == CmdHello {
 		// A HELLO from a pid means any earlier process with that pid is
 		// gone (maux reuses a pid only after its owner was reaped), so its
-		// connections are orphans: close them.
+		// connections AND listeners are orphans: close them. Reaping the
+		// listeners lets a restarted inetd rebind its well-known port
+		// immediately (no EADDRINUSE) and stops a leaked listener from
+		// wedging ListenMax.
 		for _, c := range g.conns {
 			if c.pid == req.Pid {
 				g.closeLocked(c)
+			}
+		}
+		for _, l := range g.listeners {
+			if l.pid == req.Pid {
+				g.closeListenerLocked(l)
 			}
 		}
 		g.sessions[req.Pid] = &session{}
@@ -1146,6 +1154,15 @@ func (g *Gateway) accept(pid, lid byte) (byte, byte) {
 // closeListener tears down listener lid (owned by pid) and any queued
 // sockets. Returns false when lid is not a listener owned by pid, so the
 // caller falls back to the normal conn-close path.
+// closeListenerLocked tears one listener down: cancel the acceptor goroutine,
+// close the socket and drain any queued sockets. Caller holds g.mu.
+func (g *Gateway) closeListenerLocked(l *listener) {
+	delete(g.listeners, l.id)
+	l.cancel()
+	l.ln.Close()
+	drainListener(l)
+}
+
 func (g *Gateway) closeListener(pid, lid byte) bool {
 	g.mu.Lock()
 	l := g.listeners[lid]
@@ -1153,21 +1170,15 @@ func (g *Gateway) closeListener(pid, lid byte) bool {
 		g.mu.Unlock()
 		return false
 	}
-	delete(g.listeners, lid)
+	g.closeListenerLocked(l)
 	g.mu.Unlock()
-	l.cancel()
-	l.ln.Close()
-	drainListener(l)
 	return true
 }
 
-// closeListenersLocked tears down every listener (restart/Close). Caller
-// holds g.mu.
+// closeListenersLocked tears down every listener (restart/Close/CmdHello
+// orphan reap). Caller holds g.mu.
 func (g *Gateway) closeListenersLocked() {
-	for id, l := range g.listeners {
-		delete(g.listeners, id)
-		l.cancel()
-		l.ln.Close()
-		drainListener(l)
+	for _, l := range g.listeners {
+		g.closeListenerLocked(l)
 	}
 }
