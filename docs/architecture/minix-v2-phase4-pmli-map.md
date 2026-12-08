@@ -105,19 +105,29 @@ files with non-default addresses (`/KSEG` `$D400`, `/LSEG` `$1300`).
 (single-user builds), so the field is free; no format change; both
 `a2minix fsck` and real `fsck.minix` ignore gid values (verified:
 fresh-mkfs images already carry gid `$FFFE`, and `$2000`-gid test images
-pass both checkers clean); byte-exactness untouched (only metadata changes).
+pass both checkers clean — **correction (A2-590/A2-592):** the Go mkfs
+already wrote gid 0; the `$FFFE` bytes at offset 2048 are zone-bitmap
+padding, and the raw root inode at `(2+imap+zmap)*1024` is `gid $0000`);
+byte-exactness untouched (only metadata changes).
 Rejected: (b) exec header — breaks `a2minix cat` byte-exactness and every
 existing binary; (c) sidecar — doubles the files and reintroduces the
 split-brain §3.4 was written to avoid; (d) fixed `$0800` with rejection —
 drops working programs (the 4 SYS + 2 BIN above) for no benefit.
 The loader reads `gid` as the address and applies the same `PRC_CHK_BASE`
-window the kernel applies today (`gid == 0`, i.e. native-created executables
-with no recorded aux, means default `$0800`; anything else outside the
-window is `ERR_INVAL`, not silent truncation). Impact on `a2minix import`:
-write aux verbatim to `gid` (replacing the old drop rule) and normalize
-Go-side fresh-inode gids to 0 instead of the current `$FFFE` unset-value;
-zero format change. `GET_FILE_INFO` reports `gid` verbatim as the aux type
-(`gid == 0` reports `$0800`, matching what the loader would do).
+window the kernel applies today — with **no** `0` → `$0800` substitution
+(A2-593, overturning the default stated here in A2-585/A2-592):
+`gid == 0` is refused `ERR_INVAL`, exactly as aux 0 is refused today
+(`procspawn3.s` lines 92–99 copy aux verbatim to `PRC_LOADADR` and check;
+the only `$0800` fallback is the GFI-unreadable path, lines 76–84).
+Concrete case: `/BYERES` and `/DEMO/BYTES` (BIN, aux 0) do not load today
+and do not load on Minix. Impact on `a2minix import`: write aux verbatim
+to `gid` (replacing the old drop rule); Go-side fresh-inode gids were
+already 0, not the `$FFFE` unset-value previously assumed here —
+**correction (A2-590/A2-592, retained):** no normalization was needed,
+A2-590 made the zero explicit and covered it (`TestMkfsFreshInodeGidZero`);
+zero format change. `GET_FILE_INFO` reports `gid` verbatim as the aux type,
+including 0; neither layer substitutes. Until `VFS_SETATTR` exists (Q1),
+natively created files keep `gid` 0 and are not spawnable.
 
 ## 4. Refnum / fd namespaces (citing `sc.fd.equ`, `sc.devfd.equ`)
 
@@ -188,7 +198,12 @@ single branch. Concretely:
 - **Q1 (SETATTR opcode):** add a 15th `VFS_SETATTR` (mode+mtime in `MXM_D0`,
   4 B fit) in Phase 4b, or live with `EINVAL` on Minix `SET_FILE_INFO`
   forever? *Recommend: add it* — chmod -w is load-bearing for real workloads
-  (and `import` already needs the reverse direction).
+  (and `import` already needs the reverse direction). **A2-593 consequence:**
+  without it, no natively created file can be made spawnable on Minix —
+  `gid` stays 0 and spawn refuses `ERR_INVAL` (fail-closed, matching aux 0
+  today). The opcode should therefore also carry `gid` (2 B still fit in
+  `MXM_D0` alongside mode+mtime), so a future native toolchain / `pkg`
+  install can set the load address explicitly (`$0800` conventional).
 - **Q2 (cross-directory rename):** keep the MLI same-dir restriction (zero
   new code) or implement full rename? *Recommend: keep the restriction
   through M7* (matches A2-538 Q1; revisit post-eviction).

@@ -64,8 +64,9 @@ block I/O" contract (see 5.3, risk R3).
   `PRC_BRK_LIM` (`mm.procbnk2.equ:153`); anything else is `ERR_NOEXEC`.
   Minix inodes carry no file type, but they do carry the load address
   (see §1.4): the loader rule is "regular file with any execute bit, loaded
-  at its `gid` (default `$0800` when `gid` is 0)" plus an optional `#!`-style
-  magic check. The `P13` chunked cold-load preemption is orthogonal to the
+  at its `gid` exactly where today's kernel uses aux — no `0` → `$0800`
+  substitution (withdrawn A2-593, see §1.4: aux 0 is refused today, so
+  `gid` 0 is refused identically)" plus an optional `#!`-style magic check. The `P13` chunked cold-load preemption is orthogonal to the
   filesystem — it preempts the *loader loop*, so it survives unchanged as
   long as `vfs_read` is restartable mid-file (required: read must be
   re-entrant per fd offset).
@@ -94,30 +95,50 @@ block I/O" contract (see 5.3, risk R3).
 | creation/mod dates | `ctime`/`mtime` (`atime` = import time) | ProDOS date format → Unix epoch at import |
 | aux type | stored verbatim in `gid` (any file type) | no longer dropped; `import -v` still logs the value. Rationale in "Load addresses" below |
 
-**Load addresses (normative, corrects the A2-583 fixed-`$0800` rule).**
-The patched kernel honors per-file load addresses today (`procspawn3.s`
-S9 L3b: type gate BIN `$06`/SYS `$FF` → `ERR_NOEXEC` otherwise; aux copied
-to `PRC_LOADADR`; `PRC_CHK_BASE` requires `LOAD_BASE` (`$0800`) ≤ addr <
-`PRC_BRK_LIM`; warm path reuses the parked address). The VFS must preserve
-this *behavior*, not just the x-bit:
-- On import, the aux type is stored verbatim in the inode `gid` field.
+**Load addresses (normative, corrects the A2-583 fixed-`$0800` rule;
+A2-593 removes the `gid == 0` → `$0800` substitution added in A2-585).**
+`gid` ≡ the ProDOS aux, verbatim, for every file. The loader uses `gid`
+exactly where today's patched kernel uses aux (`maux-patched`
+`src/kernel/procspawn3.s` S9 L3b, lines 86–99: BIN `$06`/SYS `$FF`
+type gate → `ERR_NOEXEC` otherwise; aux copied to `PRC_LOADADR`
+verbatim, lines 92–95; `PRC_CHK_BASE`, lines 31–40, requires
+`LOAD_BASE` (`$0800`) ≤ addr < `PRC_BRK_LIM`, lines 15–29 — below the
+floor or at/above the ceiling → `ERR_INVAL`, lines 96–99). There is **no**
+`0` → `$0800` substitution: `gid` 0 is refused with `ERR_INVAL` exactly
+as aux 0 is today. (The kernel's only `$0800` fallback is when GFI
+itself fails and the metadata is unreadable, lines 76–84 — "load at the
+floor as every image did before L3b" — not a `gid == 0` rule.)
+- On import, the aux type is stored verbatim in the inode `gid` field
+  (a2-590 implements this; GFI reports it verbatim, including 0).
   Verified on the reference disk: all 121 BIN carry aux `$0800`; all
   4 SYS (`/PRODOS`, `/MAUX.SYSTEM`, `/DELTEN.SYSTEM`, `/TENANT.SYSTEM`)
   carry aux `$2000`; non-`$0800` BIN auxes also exist (`/KSEG` `$D400`,
   `/LSEG` `$1300`). Every one of these would load at the wrong address
-  under a fixed-`$0800` rule, so that rule is withdrawn.
-- The loader reads `gid` as the load address and applies the same
-  `PRC_CHK_BASE` window today's kernel applies to aux: below `LOAD_BASE`
-  or at/above the break limit → `ERR_INVAL` (not silent truncation).
-  `gid == 0` (native-created executables, which carry no aux) means
-  default `$0800`.
+  under a fixed-`$0800` rule, so that rule stays withdrawn.
+- Concrete fail-closed example (A2-592 probe of `maux-unix.po`,
+  sha256 `37d9f782…`): two BIN files carry aux 0 — `/BYERES` (768 B)
+  and `/DEMO/BYTES` (36 B). Today's kernel refuses them (`PRC_LOADADR`
+  0 fails the `LOAD_BASE` floor → `ERR_INVAL`); on Minix they import
+  with `gid` 0 and are refused identically. A `gid == 0` → `$0800`
+  substitution would start launching them — a behavior change that
+  loses fail-closed, so it is withdrawn (overturns the A2-585/A2-592
+  claim that the substitution was "required" for these files to load:
+  they do not load today).
 - Why `gid`: uid/gid are pinned to 0 per A2-538 Q3 (single-user builds),
   so the field is free; no format change; both `a2minix fsck` and real
-  `fsck.minix` ignore gid values (verified: fresh mkfs images already
-  carry gid `$FFFE`; patched test images with gid `$2000` pass both
-  checkers clean). Byte-exactness is untouched — only metadata changes.
-- Round trip: `GET_FILE_INFO` reports `gid` verbatim as the aux type
-  (`gid == 0` reports `$0800`, matching what the loader would do).
+  `fsck.minix` ignore gid values (patched test images with gid `$2000`
+  pass both checkers clean). Byte-exactness is untouched — only metadata
+  changes. **Correction (A2-590/A2-592, retained):** the Go mkfs already
+  wrote gid 0 on fresh inodes — the `$FFFE`-looking bytes near image
+  offset 2048 are the zone bitmap's set padding bits, not an inode. The
+  raw root inode at offset `(2+imap+zmap)*1024` carries `gid $0000`
+  (raw-byte test `TestMkfsFreshInodeGidZero`).
+- Round trip: `GET_FILE_INFO` reports `gid` verbatim as the aux type —
+  including `gid == 0` for native-created files (A2-590 reports 0, and
+  the host test asserts it). No reporter-side mapping.
+  **(correction chain:** A2-592 noted the old parenthetical "(`gid == 0`
+  reports `$0800`)" contradicted "verbatim"; A2-593 removes the loader-side
+  default as well — neither layer substitutes.)
 
 ## 2. Exact Minix v2 (`0x2478`, `-2 -n 30`) on-disk & SmartPort mapping spec
 
@@ -152,7 +173,7 @@ Bitmaps follow, then the inode table, then `s_firstdatazone`.
 | 0 | u16 | `mode` | file type + `rwx` bits; x-bit = executable (Unix semantics, NOT "load at $0800" — see load-address rule in §1.4) |
 | 2 | u16 | `nlinks` | directories maintain (mkdir `..` bumps parent) |
 | 4 | u16 | `uid` | 0 for system files; single-user builds may pin 0 |
-| 6 | u16 | `gid` | load address for executables (aux verbatim on import; 0 = default `$0800`); ignored for non-executables; never checked by fsck |
+| 6 | u16 | `gid` | load address for executables (aux verbatim on import; 0 is refused `ERR_INVAL` at spawn, exactly as aux 0 is today — no `$0800` substitution, A2-593); ignored for non-executables; never checked by fsck |
 | 8 | u32 | `size` | `i_size`; truncate updates + frees zones |
 | 12/16/20 | u32 | `atime/mtime/ctime` | `atime` updates are cache-writeback-batched (no per-read I/O storm) |
 | 24 | u32×7 | `zone[0..6]` direct | 7 KiB covered directly |
@@ -299,7 +320,16 @@ Go package: `internal/a2minix` exposes `Mkfs`, `Import`, `Open(image) (fs, err)`
 `fsck.minix` (magic, bitmaps vs allocation, `..`/nlinks, dirent hygiene) and the
 CI gate fails the build if `a2minix fsck` and `fsck.minix` disagree on ANY
 fixture image. `import -v` logs every aux-type value as it stores it in `gid`
-(1.4) — silent metadata loss is a defect.
+(1.4) — silent metadata loss is a defect. Manifest `import` of a file with
+any execute bit and no `aux_type` field MUST fail the import with the line
+number (A2-593 tool policy, recommended over defaulting to `$0800`):
+an executable without a stated load address is a manifest bug, and every
+other layer here fails closed (loader `ERR_INVAL` on `gid` 0; SET_FILE_INFO
+`$53` until `VFS_SETATTR` exists) — the tool must not be the one place that
+guesses. Verified breakage-free: the only in-repo exec manifest line
+(`test-minix-ro-vfs.sh`, `/bin/hello 0755`) already carries explicit
+`0x2000`; the P13 and E2E manifests use non-exec modes and are unaffected.
+`$0800` remains the conventional value for authors to write explicitly.
 
 ## 5. Risks & open questions (owner review)
 
