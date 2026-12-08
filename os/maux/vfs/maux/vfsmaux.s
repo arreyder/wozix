@@ -17,7 +17,8 @@
 ;                       page-1 windows, finds SmartPort, reads unit 2's
 ;                       block count and stages a READ-ONLY VFS_MOUNT in
 ;                       VREQ. C=1 + A = stage<<4 | detail on failure.
-;   $1000 VSEG_REQ      A = the kernel's current $C073 bank. Swaps VREQ
+;   $1000 VSEG_REQ      A = the kernel's current $C073 bank (the kernel has
+;                       set K_NOSWITCH; this clears it on the way out). Swaps VREQ
 ;                       with Main $BF10-$BF1F (ProDOS DEVADR, which the
 ;                       Bank-59 image reads its mailbox from), calls
 ;                       vfs_call, swaps back. Out: VREQ = the reply,
@@ -44,7 +45,7 @@
         .include "../spblk.inc"
         .include "kbind.inc"
 
-        .import vfs_call, vfs_p1_install, p1_vtab_src, vfs_cur_bank
+        .import vfs_p1_install, p1_vtab_src, vfs_cur_bank
         .import sp_vfs_unit
         .export COPYOUT_ENTRY
 
@@ -59,6 +60,12 @@ SET80STORE = $C001
 RAMWRTOFF  = $C004
 RAMWRTON   = $C005
 RD80STORE  = $C018
+RDRAMRD    = $C013
+RDRAMWRT   = $C014
+RDALTZP    = $C016
+RDPAGE2    = $C01C
+PAGE2OFF   = $C054
+PAGE2ON    = $C055
 
 IOBUF      = $A800      ; kernel io_buffer pool slot 0 (free at KSEG_BOOT)
 XFER       = $B800      ; kernel xfer buffer (free at KSEG_BOOT)
@@ -90,15 +97,52 @@ VSEG_PATH: jmp vfs_path
 VREQ:      .res 16
 
         .segment "CODE"
+; vfs_req does vfs_call's job inline (A2-603): the kernel always calls with
+; I=1 and D=0, so there is no P to save, and the 80STORE/PAGE2 state goes to
+; a cell -- the downcall runs 4 bytes shallower than jsr vfs_call (its
+; return address + php + pha), which is what the IRQ that lands in the
+; SmartPort firmware stacks on top of.
 vfs_req:
         sta vfs_cur_bank
+        bit RDALTZP
+        bmi @state
+        bit RDRAMRD
+        bmi @state
+        bit RDRAMWRT
+        bmi @state
         jsr swap
-        jsr vfs_call
-        php
-        pha
-        jsr swap
-        pla
-        plp
+        sei
+        cld
+        lda #0
+        bit RD80STORE
+        bpl :+
+        ora #$80
+        bit RDPAGE2
+        bpl :+
+        ora #$40
+        sta PAGE2OFF            ; memory select only (80STORE on)
+:       sta vr_80st
+        sta CLR80STORE
+        lda #RW_VFS_BANK
+        sta RWBANK
+        jsr P1_AUXCALL
+        sta vr_err
+        lda vfs_cur_bank
+        sta RWBANK
+        lda vr_80st
+        bpl :+
+        sta SET80STORE
+        asl a
+        bpl :+
+        sta PAGE2ON
+:       jsr swap
+        lda vr_err
+        cmp #1                  ; C = (error byte <> 0)
+        bra @out
+@state: lda #$F2
+        sec
+@out:   stz K_K_NOSWITCH        ; the kernel's VFS_GO tail-calls here
+        ora #0                  ; (lab 0019): A/Z/C = the error byte
         rts
 
 vfs_new:
@@ -173,7 +217,8 @@ vfs_path:
         adc #0
         sta vp_ptr+1
         lda #VFSOP_STAT         ; both ops start with a STAT
-        jsr preq
+        jsr preq0               ; (no preq frame: A2-603 stack depth)
+        jsr K_VFS_GO
         bne fail
         lda vp_op
         beq vp_ro               ; OPEN: any intent opens, as ProDOS does
@@ -253,8 +298,6 @@ gfi:    ldx #MLI_GFI_RLEN-1
         clc
         rts
 
-preq:   jsr preq0
-        jmp K_VFS_GO
 preq0:  jsr vfs_new
         lda vp_ptr
         sta VREQ+2
@@ -263,6 +306,8 @@ preq0:  jsr vfs_new
         rts
 
         .segment "DATA"
+vr_80st: .byte 0
+vr_err:  .byte 0
 vp_op:   .byte 0
 vp_last: .byte 0
 vp_ptr:  .word 0

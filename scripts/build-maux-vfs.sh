@@ -43,7 +43,7 @@ lst, out = sys.argv[1], sys.argv[2]
 names = ['VFS_END', 'COPYOUT_ENTRY', 'VR_PEND', 'PRC_PATH_DST', 'PRC_PATHBUF',
          'VR_LOOK', 'VR_END', 'PRC_ROI', 'PRC_FAIL_A', 'VFS_GO', 'P_TMP',
          'PRC_IOBUF_ID', 'PALOBJ_FILE', 'VFS_CLSA', 'OFT_TYPE',
-         'PRC_OFT_SLOTP', 'PML_GFI_PARMS']
+         'PRC_OFT_SLOTP', 'PML_GFI_PARMS', 'K_NOSWITCH']
 text = open(lst, errors='replace').read()
 vals = {}
 for n in names:
@@ -64,7 +64,7 @@ cat "$O/kbind.inc"
 
 V="$ROOT/os/maux/vfs"
 for m in spblk vfsp1_asm; do
-  "$TC/ca65" --cpu 65SC02 -D 'SP_BOUNCE=$0800' -l "$O/$m.lst" -o "$O/$m.o" "$V/$m.s"
+  "$TC/ca65" --cpu 65SC02 -D 'SP_BOUNCE=$0800' -D SP_OPEN_IRQ=1 -l "$O/$m.lst" -o "$O/$m.o" "$V/$m.s"
 done
 "$TC/ca65" --cpu 65SC02 -I "$V" -I "$O" -l "$O/vfsmaux.lst" -o "$O/vfsmaux.o" "$V/maux/vfsmaux.s"
 ( cd "$O" && "$TC/ld65" -C "$V/maux/vfsmaux.cfg" -m vfsmaux.map -Ln vfsmaux.lbl \

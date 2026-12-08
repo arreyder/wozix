@@ -121,6 +121,19 @@ vfs_call:
 ; Block number in rc8..rc10 ($08-$0A), data in the bounce buffer. The
 ; firmware runs with interrupts enabled (Main mapping, K_NOSWITCH held).
 ; out: C/A from the driver.
+.ifndef SP_OPEN_IRQ
+SP_OPEN_IRQ = 0
+.endif
+.if SP_OPEN_IRQ
+; A2-603 (maux build, spblk.s assembled with SP_OPEN_IRQ): sp_go opens and
+; restores interrupts itself, so these tail-call -- no frame of their own.
+up_sp_read:
+        jsr up_args
+        jmp sp_read_blk512
+up_sp_write:
+        jsr up_args
+        jmp sp_write_blk512
+.else
 up_sp_read:
         jsr up_args
         cli
@@ -133,6 +146,7 @@ up_sp_write:
         jsr sp_write_blk512
         sei
         rts
+.endif
 up_args:
         lda UP_BLK
         sta sp_blk

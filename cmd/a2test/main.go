@@ -1619,11 +1619,11 @@ func mauxByeCase() emuCase {
 // find -size (GET_FILE_INFO + OPEN + GET_EOF), lists one (ls -l), and checks
 // the error paths (missing file, write refused) and that ProDOS still reads
 // and writes in the same session. The STK taps record every main page-1
-// write for the stack high-water mark.
+// write (the whole stack page) for the stack high-water mark.
 func mauxMinixCase() emuCase {
 	return emuCase{Name: "maux-minix", Frames: 6600, Disk: "build/disks/maux-minix-card.hdv", Profile: "target",
 		Env: []string{"A2_CAPS=off", "A2_KEY_DELAY=1500", "A2_POST_FRAMES=1500",
-			"A2_TIMELINE_BOOT=1", "A2_TIMELINE_REGISTERS=1", "A2_TIMELINE=STK:0140:A0"},
+			"A2_TIMELINE_BOOT=1", "A2_TIMELINE_REGISTERS=1", "A2_TIMELINE=STK:0140:C0"},
 		Keys: "cat /mnt/MINIX/HELLO\r{w:400}cksum /mnt/MINIX/BIN/MID.BIN\r{w:900}" +
 			"find /mnt/MINIX/BIN/MID.BIN -size 10240c\r{w:600}ls -l /mnt/MINIX/HELLO\r{w:400}" +
 			"cat /mnt/MINIX/NOPE\r{w:300}echo x > /mnt/MINIX/HELLO\r{w:300}" +

@@ -30,6 +30,13 @@
 .ifndef SP_MASK_IRQ
 SP_MASK_IRQ = 0
 .endif
+; SP_OPEN_IRQ (A2-603, maux build): sp_go itself opens interrupts for the
+; firmware call (cli after its php; its plp restores the caller's I), so
+; vfsp1_asm.s's upcall targets can tail-call instead of cli/jsr/sei --
+; two bytes less hardware stack under the firmware's own 16.
+.ifndef SP_OPEN_IRQ
+SP_OPEN_IRQ = 0
+.endif
 
 RAMRDOFF     = $C002
 RAMWRTOFF    = $C004
@@ -171,6 +178,9 @@ sp_go:  sta sp_unit
         php
 .if SP_MASK_IRQ
         sei
+.endif
+.if SP_OPEN_IRQ
+        cli
 .endif
         cld
         lda #0
