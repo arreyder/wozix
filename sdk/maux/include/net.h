@@ -41,6 +41,14 @@ void net_set_timeout(unsigned ticks);       /* connect/read progress, 0 restores
 int net_set_reply_window(unsigned char credits); /* 1 to 8 wire bytes */
 int net_cancel(void);                       /* release connection and resync on next open */
 int net_close(void);
+/* M6 inetd/telnetd inbound TCP listeners (gateway CmdListen/CmdAccept).
+ * Separate net_listen.o so non-callers pay 0 B. net_listen(port, &actual)
+ * returns a listener id (>= 1) or -1; net_accept(id) returns a new connection
+ * id, 0 when nothing is queued (non-fatal), or -1; net_listen_close(id) tears
+ * the listener and its queued sockets down. port 0 = OS-assigned ephemeral. */
+int net_listen(unsigned int port, unsigned int *actual_port);
+int net_accept(unsigned int listener_id);
+int net_listen_close(unsigned int listener_id);
 unsigned char net_error(void);
 unsigned long net_frames(void);             /* request frames sent (incl. retries) */
 int net_serial_stats(unsigned *irqs, unsigned *overruns, unsigned *drops);

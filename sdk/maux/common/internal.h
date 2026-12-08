@@ -78,4 +78,17 @@ void maux_env_sync_cc65(void);
 unsigned long maux_prodos_time(unsigned date, unsigned time);
 /* tty.c / fs.c: SYS_FDSTAT; -1 = closed or invalid fd */
 int maux_fdstat(int fd);
+
+/* net.c: frame exchange + status mapping, shared with net_listen.c (M6
+ * inbound listeners) so it reuses the exact serial path with zero new
+ * syscalls. net_reply_payload copies the last reply payload (after the
+ * status byte) for commands whose reply carries data. */
+/* net_listen.c bridge: thin NEW functions so net.c's internals stay static
+ * (unchanged codegen -> anc.bin byte-identical) while listening lives in a
+ * separate object. Each is its own -ffunction-sections section, so
+ * --gc-sections drops them for non-callers. */
+int maux_xact(unsigned char cmd, unsigned char id, const void *p, unsigned char n);
+int maux_status_error(void);
+int maux_lasterr(void);
+int maux_net_reply(const unsigned char **out);
 #endif

@@ -74,15 +74,20 @@ const (
 	CmdShutdown = 'D'
 	CmdPoll     = 'P'
 	CmdStats    = 'T'
+	// CmdListen / CmdAccept are the inbound TCP listener foundation for
+	// M6 inetd/telnetd; both fail closed unless Config.AllowListen is set.
+	CmdListen = 'L'
+	CmdAccept = 'A'
 )
 
 // Capability bits reported by HELLO (and by the Apple-side library).
 const (
-	CapTCP   = 1 << 0
-	CapHTTP  = 1 << 1
-	CapHTTPS = 1 << 2 // TLS terminated and verified by the gateway
-	CapPoll  = 1 << 3
-	CapHalf  = 1 << 4 // shutdown(SHUT_WR)
+	CapTCP    = 1 << 0
+	CapHTTP   = 1 << 1
+	CapHTTPS  = 1 << 2 // TLS terminated and verified by the gateway
+	CapPoll   = 1 << 3
+	CapHalf   = 1 << 4 // shutdown(SHUT_WR)
+	CapListen = 1 << 6 // CmdListen/CmdAccept (only when AllowListen)
 )
 
 // MaxRead is the most data one READ reply carries (2 bytes of status+flags
@@ -125,6 +130,12 @@ type Config struct {
 	WriteTimeout time.Duration // bound a stalled remote TCP write (30s)
 	RootCAs      *x509.CertPool
 	Log          func(string, ...any)
+
+	// Inbound listeners (CmdListen/CmdAccept). Fail closed: no listener
+	// can be opened unless AllowListen is set.
+	AllowListen bool   // default false
+	ListenBind  string // bind address; default "127.0.0.1" (loopback only)
+	ListenMax   int    // max concurrent listeners; default 4 when <= 0
 }
 
 func (c *Config) defaults() {
@@ -148,6 +159,12 @@ func (c *Config) defaults() {
 	}
 	if c.WriteTimeout == 0 {
 		c.WriteTimeout = 30 * time.Second
+	}
+	if c.ListenBind == "" {
+		c.ListenBind = "127.0.0.1"
+	}
+	if c.ListenMax <= 0 {
+		c.ListenMax = 4
 	}
 }
 
@@ -188,19 +205,20 @@ type conn struct {
 
 // Gateway serves the serial network protocol.
 type Gateway struct {
-	requestMu sync.Mutex // serialize transactions with restart and shutdown
-	cfg       Config
-	client    *http.Client
-	dial      func(ctx context.Context, network, addr string) (net.Conn, error)
-	mu        sync.Mutex
-	epoch     uint32
-	sessions  map[byte]*session
-	conns     map[byte]*conn
-	next      byte
-	stats     Stats
-	downTill  time.Time
-	stop      chan struct{}
-	closed    bool
+	requestMu  sync.Mutex // serialize transactions with restart and shutdown
+	cfg        Config
+	client     *http.Client
+	dial       func(ctx context.Context, network, addr string) (net.Conn, error)
+	mu         sync.Mutex
+	epoch      uint32
+	sessions   map[byte]*session
+	conns      map[byte]*conn
+	listeners  map[byte]*listener
+	next       byte
+	stats      Stats
+	downTill   time.Time
+	stop       chan struct{}
+	closed     bool
 	toApple    atomic.Uint64
 	fromApp    atomic.Uint64
 	credits    atomic.Uint64
@@ -218,7 +236,8 @@ func New(cfg Config) *Gateway {
 	for i := range cfg.Policy.Allow {
 		cfg.Policy.Allow[i].Ports = slices.Clone(cfg.Policy.Allow[i].Ports)
 	}
-	g := &Gateway{cfg: cfg, sessions: map[byte]*session{}, conns: map[byte]*conn{}, stop: make(chan struct{})}
+	g := &Gateway{cfg: cfg, sessions: map[byte]*session{}, conns: map[byte]*conn{},
+		listeners: map[byte]*listener{}, stop: make(chan struct{})}
 	g.dial = cfg.Policy.Dialer(cfg.DialTimeout, nil)
 	tr := &http.Transport{
 		DialContext:            g.dial,
@@ -292,6 +311,7 @@ func (g *Gateway) Restart() {
 func (g *Gateway) restart() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.closeListenersLocked()
 	for _, c := range g.conns {
 		g.closeLocked(c)
 	}
@@ -402,6 +422,9 @@ func (g *Gateway) handle(req *Frame) Frame {
 		g.sessions[req.Pid] = &session{}
 		g.mu.Unlock()
 		caps := CapTCP | CapHTTP | CapHTTPS | CapPoll | CapHalf
+		if g.cfg.AllowListen {
+			caps |= CapListen
+		}
 		return reply(req, StSuccess, Version, MaxRead, byte(g.cfg.MaxConns), byte(g.cfg.MaxPerPid), byte(caps), byte(caps>>8))
 	}
 	s := g.sessions[req.Pid]
@@ -454,6 +477,27 @@ func (g *Gateway) exec(req *Frame) Frame {
 	case CmdStats:
 		s := g.Stats()
 		return reply(req, StSuccess, byte(s.Active), byte(s.Opens), byte(s.Opens>>8), byte(s.Replays), byte(s.Replays>>8), byte(s.Denied), byte(s.IdleClosed))
+	case CmdListen:
+		st, id, port := g.listen(req.Pid, p)
+		if st != StSuccess {
+			return reply(req, st)
+		}
+		return reply(req, StSuccess, id, byte(port), byte(port>>8))
+	case CmdAccept:
+		st, id := g.accept(req.Pid, req.Conn)
+		return reply(req, st, id)
+	case CmdClose:
+		if g.closeListener(req.Pid, req.Conn) {
+			return reply(req, StSuccess)
+		}
+		c := g.owned(req)
+		if c == nil {
+			return reply(req, StNotConnected)
+		}
+		g.mu.Lock()
+		g.closeLocked(c)
+		g.mu.Unlock()
+		return reply(req, StSuccess)
 	case CmdPoll:
 		if len(p) >= MaxPayload {
 			return reply(req, StInvalidCommand)
@@ -469,11 +513,6 @@ func (g *Gateway) exec(req *Frame) Frame {
 		return reply(req, StNotConnected)
 	}
 	switch req.Cmd {
-	case CmdClose:
-		g.mu.Lock()
-		g.closeLocked(c)
-		g.mu.Unlock()
-		return reply(req, StSuccess)
 	case CmdStatus:
 		c.mu.Lock()
 		defer c.mu.Unlock()
@@ -550,6 +589,17 @@ func (g *Gateway) exec(req *Frame) Frame {
 
 func (g *Gateway) pollOne(pid, id byte) byte {
 	g.mu.Lock()
+	if l := g.listeners[id]; l != nil {
+		if l.pid != pid {
+			g.mu.Unlock()
+			return PollNval
+		}
+		g.mu.Unlock()
+		if len(l.ch) > 0 {
+			return PollIn // an inbound connection is queued for CmdAccept
+		}
+		return 0
+	}
 	c := g.conns[id]
 	g.mu.Unlock()
 	if c == nil || c.pid != pid {
@@ -639,17 +689,7 @@ func (g *Gateway) open(pid byte, spec string) (byte, byte) {
 		g.stats.NoBuffers++
 		return StNoBuffers, 0
 	}
-	id := g.next
-	for {
-		id++
-		if id == 0 {
-			id = 1
-		}
-		if g.conns[id] == nil {
-			break
-		}
-	}
-	g.next = id
+	id := g.allocIDLocked()
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &conn{id: id, pid: pid, tcp: scheme == "tcp", cancel: cancel, last: time.Now()}
 	c.cond = sync.NewCond(&c.mu)
@@ -820,6 +860,12 @@ func (g *Gateway) runTCP(ctx context.Context, c *conn, addr string) {
 		c.fail(errCode(err))
 		return
 	}
+	g.serveConn(c, rc)
+}
+
+// serveConn drives an established net.Conn (freshly dialed by runTCP or
+// accepted by a listener) through the shared read/write/poll machinery.
+func (g *Gateway) serveConn(c *conn, rc net.Conn) {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -960,5 +1006,168 @@ func (g *Gateway) Serve(rw io.ReadWriteCloser) error {
 					pendingReq.Pid, pendingReq.Seq, pendingReq.Cmd, pendingReq.Conn, txWritten, pendingLen, txCredits)
 			}
 		}
+	}
+}
+
+// ---- inbound TCP listeners (CmdListen/CmdAccept) -------------------------
+
+// listener is an open inbound TCP listener owned by one pid. Accepted
+// connections queue on ch (bounded by ListenMax) until CmdAccept promotes
+// one into a normal conn slot.
+type listener struct {
+	id     byte
+	pid    byte
+	ln     net.Listener
+	ch     chan net.Conn
+	cancel context.CancelFunc
+}
+
+// allocIDLocked reserves a connection/listener id free in both tables.
+// Caller holds g.mu.
+func (g *Gateway) allocIDLocked() byte {
+	id := g.next
+	for {
+		id++
+		if id == 0 {
+			id = 1
+		}
+		if g.conns[id] == nil && g.listeners[id] == nil {
+			break
+		}
+	}
+	g.next = id
+	return id
+}
+
+func drainListener(l *listener) {
+	for {
+		select {
+		case rc := <-l.ch:
+			rc.Close()
+		default:
+			return
+		}
+	}
+}
+
+func (g *Gateway) runListen(ctx context.Context, l *listener) {
+	for {
+		rc, err := l.ln.Accept()
+		if err != nil {
+			return
+		}
+		select {
+		case l.ch <- rc:
+		case <-ctx.Done():
+			rc.Close()
+			return
+		default:
+			rc.Close() // queue full: refuse rather than block the acceptor
+		}
+	}
+}
+
+// listen opens a TCP listener bound to cfg.ListenBind and returns
+// (status, listenerID, actualPort). port 0 asks the OS for an ephemeral port.
+func (g *Gateway) listen(pid byte, p []byte) (byte, byte, int) {
+	if !g.cfg.AllowListen {
+		return StAccessDenied, 0, 0
+	}
+	if len(p) != 2 {
+		return StInvalidDevspec, 0, 0
+	}
+	port := int(binary.LittleEndian.Uint16(p))
+	g.mu.Lock()
+	if len(g.listeners) >= g.cfg.ListenMax {
+		g.mu.Unlock()
+		return StNoBuffers, 0, 0
+	}
+	g.mu.Unlock()
+	ln, err := net.Listen("tcp", net.JoinHostPort(g.cfg.ListenBind, strconv.Itoa(port)))
+	if err != nil {
+		return errCode(err), 0, 0
+	}
+	g.mu.Lock()
+	if len(g.listeners) >= g.cfg.ListenMax {
+		g.mu.Unlock()
+		ln.Close()
+		return StNoBuffers, 0, 0
+	}
+	id := g.allocIDLocked()
+	ctx, cancel := context.WithCancel(context.Background())
+	l := &listener{id: id, pid: pid, ln: ln, ch: make(chan net.Conn, g.cfg.ListenMax), cancel: cancel}
+	g.listeners[id] = l
+	g.mu.Unlock()
+	go g.runListen(ctx, l)
+	actual := 0
+	if ta, ok := ln.Addr().(*net.TCPAddr); ok {
+		actual = ta.Port
+	}
+	g.logf("pid %d: listener %d on %s:%d", pid, id, g.cfg.ListenBind, actual)
+	return StSuccess, id, actual
+}
+
+// accept promotes one queued listener connection into a normal conn slot
+// (reusing serveConn). Non-blocking: (StSuccess, 0) means "nothing queued".
+func (g *Gateway) accept(pid, lid byte) (byte, byte) {
+	g.mu.Lock()
+	l := g.listeners[lid]
+	if l == nil || l.pid != pid {
+		g.mu.Unlock()
+		return StNotConnected, 0
+	}
+	g.mu.Unlock()
+	select {
+	case rc := <-l.ch:
+		g.mu.Lock()
+		if len(g.conns) >= g.cfg.MaxConns {
+			g.mu.Unlock()
+			rc.Close()
+			return StNoBuffers, 0
+		}
+		id := g.allocIDLocked()
+		_, cancel := context.WithCancel(context.Background())
+		c := &conn{id: id, pid: pid, tcp: true, cancel: cancel, last: time.Now()}
+		c.cond = sync.NewCond(&c.mu)
+		g.conns[id] = c
+		g.stats.Opens++
+		if len(g.conns) > g.stats.MaxActive {
+			g.stats.MaxActive = len(g.conns)
+		}
+		g.mu.Unlock()
+		go g.serveConn(c, rc)
+		g.logf("pid %d: listener %d accepted conn %d", pid, lid, id)
+		return StSuccess, id
+	default:
+		return StSuccess, 0
+	}
+}
+
+// closeListener tears down listener lid (owned by pid) and any queued
+// sockets. Returns false when lid is not a listener owned by pid, so the
+// caller falls back to the normal conn-close path.
+func (g *Gateway) closeListener(pid, lid byte) bool {
+	g.mu.Lock()
+	l := g.listeners[lid]
+	if l == nil || l.pid != pid {
+		g.mu.Unlock()
+		return false
+	}
+	delete(g.listeners, lid)
+	g.mu.Unlock()
+	l.cancel()
+	l.ln.Close()
+	drainListener(l)
+	return true
+}
+
+// closeListenersLocked tears down every listener (restart/Close). Caller
+// holds g.mu.
+func (g *Gateway) closeListenersLocked() {
+	for id, l := range g.listeners {
+		delete(g.listeners, id)
+		l.cancel()
+		l.ln.Close()
+		drainListener(l)
 	}
 }
