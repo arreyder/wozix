@@ -15,9 +15,13 @@
 ;   1. Announce itself in the 16-byte test mailbox at $0300.
 ;   2. Fill Aux Page 1 ($2000-$3FFF) with a deterministic 16-colour DHGR bar
 ;      pattern plus a 560-px alternating monochrome stripe band in the top 24
-;      rows; write-and-read-back a sentinel to prove the aux bank responds.
-;   3. Repeat for Main Page 1 ($2000-$3FFF); verify the main bank.
-;   4. Switch on DHGR (80COL + TXTCLR + MIXCLR + HIRES + AN3 low, PAGE2OFF).
+;      rows; write/read-back sentinel $5A at off-screen $3FF8 to prove the
+;      aux bank responds. HIRES goes on BEFORE 80STORE/PAGE2, or the Apple
+;      IIe MMU steers the fill into Main RAM instead of Aux.
+;   3. Repeat for Main Page 1 ($2000-$3FFF) with sentinel $A5; then
+;      re-verify under HISCR/LOWSCR that Aux still holds $5A while Main
+;      holds $A5 (proving true bank separation, recorded in MBOX+9).
+;   4. Switch on DHGR (80COL + TXTCLR + MIXCLR + AN3 low, PAGE2OFF).
 ;   5. Wait for a key, clear the strobe, restore 40-column text, RTS.
 ;
 ; See docs/hardware/dhgr-rev-a-b.md for the Rev A vs Rev B procedure.
@@ -48,7 +52,9 @@ ROMREV     = $FBC0      ; R: ROM revision byte
 MBOX       = $0300
 
 PAGE1      = $2000      ; HGR/DHGR page 1 (both banks span $2000-$3FFF)
-SENTINEL   = $3F00      ; off-screen page-1 byte used for write/read proof
+SENTINEL   = $3FF8      ; past row 191 ($3FD0-$3FF7): no HGR row addresses
+                        ; it, so the write/read proof is invisible on both
+                        ; banks (a per-bank value proves true separation)
 STRIPEROWS = 24         ; top rows rendered as the monochrome stripe band
 
         .zeropage
@@ -77,13 +83,18 @@ start:
         sta MBOX+6               ; aux write/verify flag
         sta MBOX+7               ; main write/verify flag
         sta MBOX+8               ; 0 = filling, 1 = displayed & waiting
+        sta MBOX+9               ; 0 = untested, 1 = aux/main split proven
 
         ; ---- 2. fill Aux Page 1 ----
+        sta HIRES                ; hi-res FIRST: the MMU steers $2000-$3FFF
+                                 ; to Aux RAM only once HIRES is on; without
+                                 ; this the fill below would land in Main
         sta SET80STORE           ; 80STORE on
         sta HISCR                ; PAGE2ON -> $2000-$3FFF addresses aux
         lda #0
         sta ph
         jsr fill_page
+        lda #$5A               ; aux bank gets its own sentinel value
         jsr verify_bank
         bcs @auxbad
         lda #1
@@ -95,19 +106,31 @@ start:
         lda #1
         sta ph
         jsr fill_page
+        lda #$A5               ; main bank gets its own sentinel value
         jsr verify_bank
         bcs @mainbad
         lda #1
         sta MBOX+7
 @mainbad:
+        ; ---- 3b. re-verify bank separation (still under 80STORE) ----
+        sta HISCR               ; select aux ...
+        lda SENTINEL
+        cmp #$5A                ; ... aux must still hold its value ...
+        bne @nosplit
+        sta LOWSCR              ; ... select main ...
+        lda SENTINEL
+        cmp #$A5                ; ... main must still hold its value
+        bne @nosplit
+        lda #1
+        sta MBOX+9              ; aux/main split proven (no aliasing)
+@nosplit:
         sta CLR80STORE           ; 80STORE off
 
         ; ---- 4. activate DHGR on page 1 ----
         sta SET80VID             ; 80-column on
         sta TXTCLR               ; graphics
         sta MIXCLR               ; full screen
-        sta HIRES                ; hi-res
-        sta AN3DHGR              ; AN3 low -> DHGR
+        sta AN3DHGR              ; AN3 low -> DHGR (HIRES already on)
         sta LOWSCR               ; page 1
 
         lda #1
@@ -197,13 +220,12 @@ fill_page:
         rts
 
 ; ---------------------------------------------------------------------------
-; verify_bank: write/read-back a sentinel in the currently selected bank.
-; Carry clear = bank responded; carry set = mismatch.
+; verify_bank: A = expected sentinel. Write/read-back SENTINEL in the
+; currently selected bank. Carry clear = match; carry set = mismatch.
+; A is preserved.
 verify_bank:
-        lda #$A5
         sta SENTINEL
-        lda SENTINEL
-        cmp #$A5
+        cmp SENTINEL
         bne @bad
         clc
         rts
