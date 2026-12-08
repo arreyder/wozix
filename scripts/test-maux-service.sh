@@ -48,10 +48,18 @@ echo "== service host test (gcc -std=c99 -Wall -Wextra -Werror) =="
 mkdir -p "$ROOT/build"
 gcc -std=c99 -Wall -Wextra -Werror -O2 -o "$ROOT/build/service_host_test" \
     "$ROOT/apps/maux/service_host_test.c"
+# Host-bound parser units (A2-615 NIT 2): the same test built with
+# -DSERVICE_HOST, run without a service binary so only the parser checks
+# execute (target-bound units live in the binary above; the two sets are
+# mutually exclusive per binary).
+gcc -std=c99 -Wall -Wextra -Werror -O2 -DSERVICE_HOST \
+    -o "$ROOT/build/service_host_test_host" \
+    "$ROOT/apps/maux/service_host_test.c"
 # Host service binary: fork+execv launch path + test hook (never in maux).
 gcc -std=c99 -Wall -Wextra -Werror -O2 -DSERVICE_HOST -DSERVICE_TEST_HOOK \
     -o "$ROOT/build/service" "$ROOT/apps/maux/service.c"
 "$ROOT/build/service_host_test" "$ROOT/build/service" || { echo "test-maux-service: host test failed" >&2; exit 1; }
+"$ROOT/build/service_host_test_host" || { echo "test-maux-service: host-bound parser test failed" >&2; exit 1; }
 
 make "$SVC_BIN" "$A2DISK" >/dev/null
 [[ -f $SVC_BIN ]] || { echo "test-maux-service: $SVC_BIN missing" >&2; exit 1; }

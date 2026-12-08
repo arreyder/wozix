@@ -3,6 +3,9 @@
  *   gcc -std=c99 -Wall -Wextra -Werror -O2 apps/maux/service_host_test.c
  *       -o /tmp/service_host_test
  *   /tmp/service_host_test [/path/to/gcc-built/service]
+ *   gcc -std=c99 -Wall -Wextra -Werror -O2 -DSERVICE_HOST \
+ *       apps/maux/service_host_test.c -o /tmp/service_host_test_host
+ *   /tmp/service_host_test_host   # parser checks only, host pid bound
  *
  * Without the service binary only the parser checks run; with it, the
  * launch checks also run (instant-exit, missing binary, full lifecycle).
@@ -325,21 +328,7 @@ static void test_launch(void)
     twrite("/stale-check", "x");
     {
         char pp[192];
-        unsigned k = 0;
         int fd;
-        const char *pd = "/tmp/inetd.pid";
-        (void)pd;
-        while (TDIR[k]) {
-            pp[k] = TDIR[k];
-            ++k;
-        }
-        {
-            const char *s = "/pdlink";
-            int m = 0;
-            while (s[m] && k + 1 < sizeof pp)
-                pp[k++] = s[m++];
-            pp[k] = '\0';
-        }
         /* write garbage then a dead pid into the PRIVATE pidfile path */
         snprintf(pp, sizeof pp, "%s/inetd.pid", PDIR);
         fd = open(pp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
