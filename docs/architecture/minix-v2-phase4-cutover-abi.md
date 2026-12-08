@@ -225,6 +225,14 @@ lines in `osmaperrno.c` mapping `$EC→ENOTDIR`, `$ED→EISDIR`, `$EE→ENOTEMPT
 existing caller can observe any difference — that is the zero-ABI-break
 argument, stated as a diff bound rather than a hope.
 
+### 3.3 VFS-side status bytes (mailbox protocol, not file errors)
+
+Two bytes travel outside the `MX_*` file-error table above (carry set +
+`A` conventions still apply):
+
+- `$F2` — bad downcall state. `vfs_req` emits it at `@state` (`os/maux/vfs/maux/vfsmaux.s:142`, `lda #$F2`) when the caller-side state guards fail *before* any swap or state is touched (A2-603; verified line-by-line in A2-613 §1, which also records that `K_NOSWITCH` is cleared on every exit including this one). It signals a caller/kernel bug, never a filesystem condition — the gateway must not translate it to an `errno`. (Not to be confused with the pre-A2-580 behavior of returning `$F2` for every VFS error, removed by the `jmp vfs_call` fix.)
+- `$27` — remount refused. `op_mount` returns it when the previous mount was read-write and the pre-invalidate flush fails (A2-616; the walk itself is `mx_flush` over every slot, `minix_ro.c:33`). Numerically identical to `MX_EIO`'s `$27` above, but a different context (mount reply path, never a file-op error byte); a read-only previous mount cannot have dirty slots, so the guard never fires there.
+
 ## 4. Open questions for owner/Agent 3 handshake
 
 - **Q1 (closed by A2-550 as built):** `spblk.s` entry points are
