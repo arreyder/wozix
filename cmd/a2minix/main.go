@@ -1,0 +1,250 @@
+// Command a2minix is the M7+ host-side Minix v2 image tool (spec §4.1):
+//
+//	a2minix mkfs   -2 -n 30 -i <inodes> [-z <zones>] <image>
+//	a2minix import [-v] <manifest> <image>
+//	a2minix ls     [-l] <image> <path>
+//	a2minix cat    <image> <path>
+//	a2minix stat   <image> <path>
+//	a2minix fsck   <image>
+package main
+
+import (
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+
+	"apple2-lab/internal/a2minix"
+)
+
+func usage() {
+	fmt.Fprint(os.Stderr, `usage:
+  a2minix mkfs   -2 -n 30 -i <inodes> [-z <zones>] <image>
+  a2minix import [-v] <manifest> <image>
+  a2minix ls     [-l] <image> <path>
+  a2minix cat    <image> <path>
+  a2minix stat   <image> <path>
+  a2minix fsck   <image>
+`)
+}
+
+func die(format string, a ...any) {
+	fmt.Fprintf(os.Stderr, "a2minix: "+format+"\n", a...)
+	os.Exit(1)
+}
+
+func main() {
+	if len(os.Args) < 2 {
+		usage()
+		os.Exit(2)
+	}
+	switch os.Args[1] {
+	case "mkfs":
+		cmdMkfs(os.Args[2:])
+	case "import":
+		cmdImport(os.Args[2:])
+	case "ls":
+		cmdLs(os.Args[2:])
+	case "cat":
+		cmdCat(os.Args[2:])
+	case "stat":
+		cmdStat(os.Args[2:])
+	case "fsck":
+		cmdFsck(os.Args[2:])
+	case "-h", "--help", "help":
+		usage()
+	default:
+		usage()
+		os.Exit(2)
+	}
+}
+
+func cmdMkfs(args []string) {
+	var opts a2minix.MkfsOptions
+	version2 := false
+	nameLen := 0
+	var image string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "-2":
+			version2 = true
+		case a == "-n":
+			i++
+			if i >= len(args) {
+				die("-n needs a value")
+			}
+			n, err := strconv.Atoi(args[i])
+			if err != nil {
+				die("-n %q not a number", args[i])
+			}
+			nameLen = n
+		case a == "-i":
+			i++
+			if i >= len(args) {
+				die("-i needs a value")
+			}
+			n, err := strconv.Atoi(args[i])
+			if err != nil || n < 2 || n > 0xffff {
+				die("-i %q out of range", args[i])
+			}
+			opts.Inodes = uint16(n)
+		case a == "-z":
+			i++
+			if i >= len(args) {
+				die("-z needs a value")
+			}
+			n, err := strconv.Atoi(args[i])
+			if err != nil || n < 16 {
+				die("-z %q out of range", args[i])
+			}
+			opts.Zones = uint32(n)
+		case strings.HasPrefix(a, "-"):
+			die("unknown flag %q", a)
+		default:
+			if image != "" {
+				die("unexpected argument %q", a)
+			}
+			image = a
+		}
+	}
+	if image == "" {
+		usage()
+		os.Exit(2)
+	}
+	if !version2 {
+		die("mkfs requires -2 (Minix v2)")
+	}
+	if nameLen != 30 {
+		die("mkfs requires -n 30")
+	}
+	if opts.Inodes == 0 {
+		die("mkfs requires -i <inodes>")
+	}
+	if err := a2minix.Mkfs(image, opts); err != nil {
+		die("%v", err)
+	}
+}
+
+func cmdImport(args []string) {
+	verbose := false
+	var rest []string
+	for _, a := range args {
+		if a == "-v" || a == "--verbose" {
+			verbose = true
+		} else {
+			rest = append(rest, a)
+		}
+	}
+	if len(rest) != 2 {
+		die("import needs <manifest> <image>")
+	}
+	fs, err := a2minix.Open(rest[1])
+	if err != nil {
+		die("%v", err)
+	}
+	var w *os.File
+	if verbose {
+		w = os.Stdout
+	}
+	if err := fs.Import(rest[0], w); err != nil {
+		fs.Close()
+		die("%v", err)
+	}
+	if err := fs.Close(); err != nil {
+		die("%v", err)
+	}
+}
+
+func openImage(p string) *a2minix.FS {
+	fs, err := a2minix.Open(p)
+	if err != nil {
+		die("%v", err)
+	}
+	return fs
+}
+
+func cmdLs(args []string) {
+	long := false
+	var rest []string
+	for _, a := range args {
+		if a == "-l" || a == "--long" {
+			long = true
+		} else {
+			rest = append(rest, a)
+		}
+	}
+	if len(rest) != 2 {
+		die("ls needs <image> <path>")
+	}
+	fs := openImage(rest[0])
+	defer fs.Close()
+	entries, err := fs.Ls(rest[1])
+	if err != nil {
+		die("%v", err)
+	}
+	for _, e := range entries {
+		if long {
+			info, err := fs.Stat(strings.TrimRight(rest[1], "/") + "/" + e.Name)
+			if err != nil {
+				die("%v", err)
+			}
+			kind := "-"
+			if info.IsDir {
+				kind = "d"
+			}
+			fmt.Printf("%s%04o %3d %8d %s\n", kind, info.Mode&0o7777, info.Nlinks, info.Size, e.Name)
+		} else {
+			name := e.Name
+			if e.IsDir {
+				name += "/"
+			}
+			fmt.Println(name)
+		}
+	}
+}
+
+func cmdCat(args []string) {
+	if len(args) != 2 {
+		die("cat needs <image> <path>")
+	}
+	fs := openImage(args[0])
+	defer fs.Close()
+	data, err := fs.Cat(args[1])
+	if err != nil {
+		die("%v", err)
+	}
+	os.Stdout.Write(data)
+}
+
+func cmdStat(args []string) {
+	if len(args) != 2 {
+		die("stat needs <image> <path>")
+	}
+	fs := openImage(args[0])
+	defer fs.Close()
+	info, err := fs.Stat(args[1])
+	if err != nil {
+		die("%v", err)
+	}
+	kind := "file"
+	if info.IsDir {
+		kind = "directory"
+	}
+	fmt.Printf("  inode: %d  type: %s  mode: %04o\n", info.Ino, kind, info.Mode&0o7777)
+	fmt.Printf("  links: %d  uid: %d  gid: %d  size: %d\n", info.Nlinks, info.Uid, info.Gid, info.Size)
+	fmt.Printf("  atime: %d  mtime: %d  ctime: %d\n", info.Atime, info.Mtime, info.Ctime)
+}
+
+func cmdFsck(args []string) {
+	if len(args) != 1 {
+		die("fsck needs <image>")
+	}
+	fs := openImage(args[0])
+	defer fs.Close()
+	if err := fs.Fsck(); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		os.Exit(1)
+	}
+	fmt.Println("clean")
+}
