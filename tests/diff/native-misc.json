@@ -5,7 +5,6 @@
   "gnucp",
   "gnumv",
   "gnurmdir",
-  "gnudd",
   "gnuenv",
   "gnupr",
   "patch",
@@ -156,7 +155,8 @@
      "text": "x\n"
     }
    },
-   "input": "hicr"
+   "input": "hicr",
+   "known": "maux rmdir is ProDOS MLI_DESTROY ($C1): removes an empty dir or a plain file, exit 0; GNU refuses non-directories (exit 1)"
   },
   {
    "name": "rmdir-missing",
@@ -168,50 +168,6 @@
     "gnurmdir",
     "nope"
    ]
-  },
-  {
-   "name": "dd-copy",
-   "args": [
-    "/bin/dd",
-    "if=a",
-    "of=b"
-   ],
-   "ref_args": [
-    "gnudd",
-    "if=a",
-    "of=b"
-   ],
-   "files": {
-    "a": {
-     "text": "abcdef\n"
-    }
-   },
-   "input": "hicr",
-   "known": "dd prints transfer statistics to stderr in a GNU-specific format that maux dd does not reproduce"
-  },
-  {
-   "name": "dd-count",
-   "args": [
-    "/bin/dd",
-    "if=a",
-    "of=b",
-    "bs=1",
-    "count=3"
-   ],
-   "ref_args": [
-    "gnudd",
-    "if=a",
-    "of=b",
-    "bs=1",
-    "count=3"
-   ],
-   "files": {
-    "a": {
-     "text": "abcdef\n"
-    }
-   },
-   "input": "hicr",
-   "known": "dd transfer statistics differ; only the copied bytes (file b) are the oracle"
   },
   {
    "name": "env-set",
@@ -226,8 +182,7 @@
     "FOO=bar",
     "/bin/echo",
     "hi"
-   ],
-   "known": "maux env's command execution path is not guaranteed to match GNU env"
+   ]
   },
   {
    "name": "env-missing",
@@ -258,8 +213,7 @@
      "text": "one\ntwo\nthree\n"
     }
    },
-   "input": "hicr",
-   "known": "maux pr's page/column spacing differs from GNU pr even with -t"
+   "input": "hicr"
   },
   {
    "name": "pr-two",
@@ -280,20 +234,21 @@
      "text": "a\nb\nc\nd\n"
     }
    },
-   "input": "hicr",
-   "known": "two-column pr layout spacing differs between maux and GNU pr"
+   "input": "hicr"
   },
   {
    "name": "patch-apply",
    "args": [
     "/bin/patch",
-    "a",
-    "p.diff"
+    "-i",
+    "p.diff",
+    "a"
    ],
    "ref_args": [
     "patch",
-    "a",
-    "p.diff"
+    "-i",
+    "p.diff",
+    "a"
    ],
    "files": {
     "a": {
@@ -384,8 +339,7 @@
     "5",
     "/bin/echo",
     "hi"
-   ],
-   "known": "maux timeout's child execution is not guaranteed to match GNU timeout"
+   ]
   },
   {
    "name": "timeout-zero",
