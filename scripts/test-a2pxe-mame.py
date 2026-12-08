@@ -82,10 +82,26 @@ def stage_overlay(tmp, base):
         raise SystemExit("a2pxe-mame: a2pxe_rom.bin is not 2048 bytes")
     with zipfile.ZipFile(os.path.join(roms, "a2ssc.zip"), "w", zipfile.ZIP_STORED) as z:
         z.writestr("341-0065-a.bin", data)
-    if not os.path.isfile(os.path.join(base, "apple2e", "342-0133-a.chr")):
+    chr_rom = os.environ.get("A2LAB_CHR_ROM")
+    if chr_rom and not os.path.isfile(chr_rom):
+        # An explicitly-set override that is missing is almost always a typo;
+        # warn on stderr and keep going (never fail).
+        print(f"a2pxe-mame: A2LAB_CHR_ROM={chr_rom!r} is not a file; "
+              "falling back to repo-relative character-ROM candidates",
+              file=sys.stderr)
+    if chr_rom and os.path.isfile(chr_rom):
+        # Explicit override wins: a detached /tmp worktree cannot see a
+        # sibling apple2-lab/build, so A2LAB_CHR_ROM names the placeholder
+        # directly.
+        d = os.path.join(roms, "apple2e")
+        os.makedirs(d, exist_ok=True)
+        shutil.copy(chr_rom, os.path.join(d, "342-0133-a.chr"))
+    elif not os.path.isfile(os.path.join(base, "apple2e", "342-0133-a.chr")):
         for cand in [os.path.join(REPO, "build", "romtest-stock", "apple2e",
                                   "342-0133-a.chr"),
                      os.path.join(os.path.dirname(REPO), "apple2-lab", "build",
+                                  "romtest-stock", "apple2e", "342-0133-a.chr"),
+                     os.path.join(os.path.dirname(REPO), "wozix", "build",
                                   "romtest-stock", "apple2e", "342-0133-a.chr")]:
             if os.path.isfile(cand):
                 d = os.path.join(roms, "apple2e")
@@ -215,6 +231,12 @@ def serve_cli(conn, wire, payload_file, load, entry):
     os.close(master)
     os.close(slave)
     err = proc.stderr.read().decode("utf-8", "replace") if proc.stderr else ""
+    # Close the child's pipe readers explicitly: otherwise GC emits
+    # ResourceWarning: unclosed file <_io.BufferedReader> under python3 -W error
+    # (the same class of leak A2-461 reported from conn.makefile).
+    for pipe in (proc.stdout, proc.stderr):
+        if pipe is not None:
+            pipe.close()
     return rc, err
 
 
