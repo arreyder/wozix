@@ -10,7 +10,7 @@
 
 /* Keep the dispatcher and every opcode handler as distinct, retained symbols so
  * the Bank-59 link can prove none was dead-stripped (A2-555). */
-#define MX_RETAIN __attribute__((noinline, used))
+#define MX_RETAIN __attribute__((noinline))
 
 /* Fixed Bank-59 buffers (grow .bss; no heap). */
 static char mx_path1[MX_PATH_MAX + 1];

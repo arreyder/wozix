@@ -132,6 +132,19 @@ int mx_zone_at(mx_fs_t *fs, const mx_inode_t *ino, uint32_t block, uint32_t *z_o
 /* 0 = hole (allowed); otherwise true iff z is in [s_firstdatazone, s_zones). */
 int mx_zone_valid(const mx_fs_t *fs, uint32_t z);
 
+/* Scan dir for name (length nlen): fills the entry byte offset and inode
+ * number. Shared by the RO lookup and the RW insert/remove/rename paths.
+ * Returns MX_OK / MX_ENOENT / MX_EIO. */
+int mx_dir_scan(mx_fs_t *fs, const mx_inode_t *dir, const char *name, unsigned nlen,
+                uint32_t *pos_out, uint16_t *ino_out);
+
+/* Read the 32-byte dirent at *pos (advancing by 32). 1 = entry (raw valid,
+ * ino may be 0), 0 = past end, < 0 = error. */
+int mx_dir_step(mx_fs_t *fs, const mx_inode_t *dir, uint32_t *pos, uint8_t *raw);
+
+/* Read entry idx of indirect block blk. MX_OK + *z (0 = hole) / MX_EIO. */
+int mx_ind_get(mx_fs_t *fs, uint32_t blk, uint32_t idx, uint32_t *z);
+
 /* Shared LRU-cache primitives (used by the RW core in minix_rw.c).
  * mx_cache_get never dirties a slot; mx_cache_get_mut marks it dirty and
  * flushes a dirty victim before reuse. mx_flush writes all dirty zones. */

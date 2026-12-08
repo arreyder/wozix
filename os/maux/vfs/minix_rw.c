@@ -42,22 +42,33 @@ static void inode_zero(mx_inode_t *in)
 
 /* --- bitmaps ------------------------------------------------------------- */
 
+/* Bitmap bit helpers shared by the inode and zone allocators (A2-572). */
+static uint32_t rw_bit_alloc(uint8_t *map, uint32_t max)
+{
+    uint32_t n;
+    for (n = 1; n <= max; ++n) {
+        if (!(map[n >> 3] & (uint8_t)(1u << (n & 7)))) {
+            map[n >> 3] |= (uint8_t)(1u << (n & 7));
+            return n;
+        }
+    }
+    return 0;
+}
+static void rw_bit_free(uint8_t *map, uint32_t n)
+{
+    map[n >> 3] &= (uint8_t)~(1u << (n & 7));
+}
+
 static uint16_t rw_alloc_inode(mx_fs_t *fs)
 {
     uint8_t *m = mx_cache_get_mut(fs, (uint32_t)2);
-    uint32_t n, max;
+    uint32_t max;
     if (!m)
         return 0;
     max = fs->s_ninodes;
     if (fs->imap_bits > 0 && max >= fs->imap_bits)
         max = fs->imap_bits - 1; /* never index past the inode bitmap */
-    for (n = 1; n <= max; ++n) {
-        if (!(m[n >> 3] & (uint8_t)(1u << (n & 7)))) {
-            m[n >> 3] |= (uint8_t)(1u << (n & 7));
-            return (uint16_t)n;
-        }
-    }
-    return 0;
+    return (uint16_t)rw_bit_alloc(m, max);
 }
 
 static void rw_free_inode(mx_fs_t *fs, uint16_t ino)
@@ -69,7 +80,7 @@ static void rw_free_inode(mx_fs_t *fs, uint16_t ino)
         return;
     m = mx_cache_get_mut(fs, (uint32_t)2);
     if (m)
-        m[ino >> 3] &= (uint8_t)~(1u << (ino & 7));
+        rw_bit_free(m, ino);
 }
 
 static uint32_t rw_alloc_zone(mx_fs_t *fs)
@@ -81,13 +92,8 @@ static uint32_t rw_alloc_zone(mx_fs_t *fs)
     maxbit = fs->s_zones - (uint32_t)fs->s_firstdatazone;
     if (fs->zmap_bits > 0 && maxbit >= fs->zmap_bits)
         maxbit = fs->zmap_bits - 1; /* never index past the zone bitmap */
-    for (bit = 1; bit <= maxbit; ++bit) {
-        if (!(m[bit >> 3] & (uint8_t)(1u << (bit & 7)))) {
-            m[bit >> 3] |= (uint8_t)(1u << (bit & 7));
-            return (uint32_t)fs->s_firstdatazone + bit - 1;
-        }
-    }
-    return 0;
+    bit = rw_bit_alloc(m, maxbit);
+    return bit ? (uint32_t)fs->s_firstdatazone + bit - 1 : 0;
 }
 
 static void rw_free_zone(mx_fs_t *fs, uint32_t z)
@@ -101,7 +107,7 @@ static void rw_free_zone(mx_fs_t *fs, uint32_t z)
         return;
     m = mx_cache_get_mut(fs, (uint32_t)2 + (uint32_t)fs->s_imap_blocks);
     if (m)
-        m[bit >> 3] &= (uint8_t)~(1u << (bit & 7));
+        rw_bit_free(m, bit);
 }
 
 /* --- inode / zone mapping ------------------------------------------------ */
@@ -311,15 +317,23 @@ static void rw_free_double_children(mx_fs_t *fs, uint32_t master)
     }
 }
 
-static void rw_free_all_zones(mx_fs_t *fs, mx_inode_t *in)
+/* Free the data zones for logical blocks [from, to) and clear their
+ * mappings. Shared by rw_free_all_zones and mx_truncate (A2-572). */
+static void rw_free_zone_range(mx_fs_t *fs, mx_inode_t *in, uint32_t from, uint32_t to)
 {
-    uint32_t nblocks = (in->size + MX_ZONE_SIZE - 1) / MX_ZONE_SIZE;
     uint32_t b;
-    for (b = 0; b < nblocks; ++b) {
+    for (b = from; b < to; ++b) {
         uint32_t z = 0;
         if (mx_zone_at(fs, in, b, &z) == MX_OK && z)
             rw_free_zone(fs, z);
+        rw_set_zone(fs, in, b, 0);
     }
+}
+
+static void rw_free_all_zones(mx_fs_t *fs, mx_inode_t *in)
+{
+    uint32_t nblocks = (in->size + MX_ZONE_SIZE - 1) / MX_ZONE_SIZE;
+    rw_free_zone_range(fs, in, 0, nblocks);
     if (in->zone[7])
         rw_free_zone(fs, in->zone[7]);
     if (mx_zone_valid(fs, in->zone[8])) {
@@ -374,34 +388,7 @@ static int rw_split(const char *path, char *parent, uint32_t pcap, char *name, u
 static int rw_dir_find(mx_fs_t *fs, const mx_inode_t *dir, const char *name,
                        unsigned nlen, uint32_t *pos_out, uint16_t *ino_out)
 {
-    uint32_t pos = 0;
-    uint8_t raw[MX_DIRENT_SIZE];
-    while (pos <= dir->size && dir->size - pos >= MX_DIRENT_SIZE) {
-        int32_t r = mx_read(fs, dir, pos, raw, MX_DIRENT_SIZE);
-        uint16_t ino;
-        if (r != (int32_t)MX_DIRENT_SIZE)
-            return r < 0 ? (int)r : MX_EIO;
-        ino = rd16(raw);
-        if (ino != 0) {
-            uint8_t n = 0, i;
-            int eq;
-            while (n < MX_NAME_MAX && raw[2 + n])
-                ++n;
-            eq = (n == nlen);
-            if (eq)
-                for (i = 0; i < nlen; ++i)
-                    if (raw[2 + i] != (uint8_t)name[i]) { eq = 0; break; }
-            if (eq) {
-                if (pos_out)
-                    *pos_out = pos;
-                if (ino_out)
-                    *ino_out = ino;
-                return MX_OK;
-            }
-        }
-        pos += MX_DIRENT_SIZE;
-    }
-    return MX_ENOENT;
+    return mx_dir_scan(fs, dir, name, nlen, pos_out, ino_out);
 }
 
 static int rw_dir_add(mx_fs_t *fs, uint16_t parentIno, const char *name, uint16_t childIno)
@@ -412,13 +399,16 @@ static int rw_dir_add(mx_fs_t *fs, uint16_t parentIno, const char *name, uint16_
     unsigned nlen = slen(name);
     if (mx_read_inode(fs, parentIno, &dir) != MX_OK)
         return MX_EINVAL;
-    while (pos <= dir.size && dir.size - pos >= MX_DIRENT_SIZE) {
-        int32_t r = mx_read(fs, &dir, pos, raw, MX_DIRENT_SIZE);
-        if (r != (int32_t)MX_DIRENT_SIZE)
-            return MX_EIO;
-        if (rd16(raw) == 0)
-            break;
-        pos += MX_DIRENT_SIZE;
+    {
+        int32_t r;
+        while ((r = mx_dir_step(fs, &dir, &pos, raw)) == 1) {
+            if (rd16(raw) == 0) {
+                pos -= MX_DIRENT_SIZE; /* reuse the free slot */
+                break;
+            }
+        }
+        if (r < 0)
+            return (int)r;
     }
     {
         uint8_t e[MX_DIRENT_SIZE];
@@ -463,10 +453,8 @@ static int rw_dir_empty(mx_fs_t *fs, const mx_inode_t *dir)
 {
     uint32_t pos = 0;
     uint8_t raw[MX_DIRENT_SIZE];
-    while (pos <= dir->size && dir->size - pos >= MX_DIRENT_SIZE) {
-        int32_t r = mx_read(fs, dir, pos, raw, MX_DIRENT_SIZE);
-        if (r != (int32_t)MX_DIRENT_SIZE)
-            return -1;
+    int32_t r;
+    while ((r = mx_dir_step(fs, dir, &pos, raw)) == 1) {
         if (rd16(raw) != 0) {
             uint8_t n = 0;
             while (n < MX_NAME_MAX && raw[2 + n])
@@ -475,9 +463,8 @@ static int rw_dir_empty(mx_fs_t *fs, const mx_inode_t *dir)
                 !(n == 2 && raw[2] == '.' && raw[3] == '.'))
                 return 0;
         }
-        pos += MX_DIRENT_SIZE;
     }
-    return 1;
+    return r < 0 ? -1 : 1;
 }
 
 /* --- public operations --------------------------------------------------- */
@@ -646,12 +633,7 @@ int mx_truncate(mx_fs_t *fs, uint16_t ino, uint32_t new_size)
                 }
             }
         }
-        for (b = keep; b < old; ++b) {
-            uint32_t z = 0;
-            if (mx_zone_at(fs, &in, b, &z) == MX_OK && z)
-                rw_free_zone(fs, z);
-            rw_set_zone(fs, &in, b, 0);
-        }
+        rw_free_zone_range(fs, &in, keep, old);
         if (keep <= MX_DIRECT_ZONES && in.zone[7]) {
             rw_free_zone(fs, in.zone[7]);
             in.zone[7] = 0;

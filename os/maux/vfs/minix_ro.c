@@ -355,38 +355,63 @@ int mx_readdir(mx_fs_t *fs, const mx_inode_t *dir, uint32_t *pos, mx_dirent_t *o
     return 0;
 }
 
-static int mx_dir_lookup(mx_fs_t *fs, const mx_inode_t *dir, const char *name,
-                         unsigned nlen, uint16_t *ino_out, mx_inode_t *inode_out)
+/* Shared dirent scan: raw 32-byte reads, one body for the RO lookup and the
+ * RW insert/remove/rename paths (A2-572 size reduction). */
+int mx_dir_step(mx_fs_t *fs, const mx_inode_t *dir, uint32_t *pos, uint8_t *raw)
+{
+    int32_t r;
+    if (!(*pos <= dir->size && dir->size - *pos >= MX_DIRENT_SIZE))
+        return 0;
+    r = mx_read(fs, dir, *pos, raw, MX_DIRENT_SIZE);
+    if (r != (int32_t)MX_DIRENT_SIZE)
+        return r < 0 ? (int)r : MX_EIO;
+    *pos += MX_DIRENT_SIZE;
+    return 1;
+}
+
+int mx_dir_scan(mx_fs_t *fs, const mx_inode_t *dir, const char *name, unsigned nlen,
+                uint32_t *pos_out, uint16_t *ino_out)
 {
     uint32_t pos = 0;
-    mx_dirent_t de;
-    int r;
-
-    while ((r = mx_readdir(fs, dir, &pos, &de)) == 1) {
-        int eq = (de.name_len == nlen);
-        uint8_t i;
-        if (eq) {
-            for (i = 0; i < nlen; ++i) {
-                if ((uint8_t)de.name[i] != (uint8_t)name[i]) {
-                    eq = 0;
-                    break;
-                }
+    uint8_t raw[MX_DIRENT_SIZE];
+    int32_t r;
+    while ((r = mx_dir_step(fs, dir, &pos, raw)) == 1) {
+        uint16_t ino = rd16(raw);
+        if (ino != 0) {
+            uint8_t n = 0, i;
+            int eq;
+            while (n < MX_NAME_MAX && raw[2 + n])
+                ++n;
+            eq = (n == nlen);
+            if (eq)
+                for (i = 0; i < nlen; ++i)
+                    if (raw[2 + i] != (uint8_t)name[i]) { eq = 0; break; }
+            if (eq) {
+                if (pos_out)
+                    *pos_out = pos - MX_DIRENT_SIZE;
+                if (ino_out)
+                    *ino_out = ino;
+                return MX_OK;
             }
-        }
-        if (eq) {
-            if (ino_out)
-                *ino_out = de.ino;
-            if (inode_out) {
-                int e = mx_read_inode(fs, de.ino, inode_out);
-                if (e)
-                    return e;
-            }
-            return MX_OK;
         }
     }
     if (r < 0)
-        return r;
+        return (int)r;
     return MX_ENOENT;
+}
+
+static int mx_dir_lookup(mx_fs_t *fs, const mx_inode_t *dir, const char *name,
+                         unsigned nlen, uint16_t *ino_out, mx_inode_t *inode_out)
+{
+    uint16_t ino = 0;
+    int e = mx_dir_scan(fs, dir, name, nlen, (uint32_t *)0, &ino);
+    if (e != MX_OK)
+        return e;
+    if (ino_out)
+        *ino_out = ino;
+    if (inode_out)
+        return mx_read_inode(fs, ino, inode_out);
+    return MX_OK;
 }
 
 int mx_lookup(mx_fs_t *fs, const char *path, uint16_t *ino_out, mx_inode_t *inode_out)

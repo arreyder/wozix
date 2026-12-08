@@ -51,7 +51,7 @@ mkdir -p "$B59"
 SRCS="os/maux/vfs/bank59_entry.c os/maux/vfs/vfs_disp.c os/maux/vfs/minix_rw.c os/maux/vfs/minix_ro.c"
 # shellcheck disable=SC2086
 "$LLVM/mos-common-clang" -mcpu=mos65c02 -Oz -flto -nostartfiles \
-    -T os/maux/vfs/bank59.ld -Wl,--gc-sections -Wl,-Map="$B59/bank59_vfs.map" \
+    -T os/maux/vfs/bank59.ld -Wl,--gc-sections -Wl,--icf=all -Wl,-Map="$B59/bank59_vfs.map" \
     -o "$B59/bank59_vfs.elf" $SRCS \
     -Wl,--start-group -lc -Wl,--end-group -linit-stack
 # shellcheck disable=SC2086
