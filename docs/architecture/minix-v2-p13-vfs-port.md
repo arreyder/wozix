@@ -38,7 +38,10 @@ owner death: refnum-checked deferred close, exactly once (A2-095 C1);
              IBF released only after close (C2); LZ_DROP drops the partial
              image so no bank is ever retained half-loaded
 abort: same as owner death, via the same path
-timestamp: pre-OPEN GET_FILE_INFO snapshots the raw mtime (fc27c54);
+timestamp: pre-OPEN GET_FILE_INFO snapshots the raw mtime (fc27c54;
+  A2-015: `LZ_TRY_WARM` freshness probe vs `LZ_MT0..3`, warm hit sets
+  `LZ_WARM=1` and skips everything; `LZ_BEGIN` stamps `LZ_STGMT`/`LZ_STGOK`
+  only for absolute, non-busy paths per A2-288's GFI sequencing);
   warm path skips OPEN/GET_EOF/read loop iff absolute-path + post-park
   busy-file guards still hold; trust reset on every cold load
 ```
@@ -121,7 +124,7 @@ does not silently break it.
 | Resume on re-entry (`LDR_OWN != 0`) | Identical gate on `LDR_OWN`; restore 9 B + fd index; continue `VFS_READ` loop at the fd's `pos` | no MLI-mark restore step (there is no mark; `pos` never left) |
 | Owner death → deferred close, exactly once | Reaper matches `LDR_OWN`, closes the VFS fd once, `LZ_DROP`s the bank | same single-owner logic; the fd table makes double-close structurally impossible *if* the in-use flag is cleared atomically with the close (A2-565 §4 constraint (b) already requires this) |
 | Abort → `LZ_DROP`, no retained image | Identical: close fd, `LZ_DROP`, free bank | no VFS-side change (the file itself is untouched; only the loader's bank image is dropped) |
-| Timestamp freshness (mtime snapshot → warm skip) | `GET_FILE_INFO` → `vfs_stat` `mtime` compare; warm path skips open/read exactly as today | the comparison must use the *same* mtime source the image was built from (`a2minix` preserves `mtime`; verified in A2-544) |
+| Timestamp freshness (mtime snapshot → warm skip) | `GET_FILE_INFO` → `vfs_stat` `mtime` compare; warm path skips open/read exactly as today | the comparison must use the *same* mtime source the image was built from (`a2minix` preserves `mtime`; verified in A2-544); freshness rule = A2-015 `LZ_TRY_WARM`/`LZ_MATCH`/`LZ_MT0..3` semantics ported verbatim, absolute-path + non-busy gating per A2-288 |
 | Trust reset per cold load | Unchanged rule, unchanged place | a transient metadata error followed by successful open still leaves the bank untagged |
 
 ## 5. Cost
