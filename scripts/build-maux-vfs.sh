@@ -27,12 +27,12 @@ LST="$MP/build/MAUXPLAY.SYSTEM_Output.txt"
 VFSWT="${VFSWT:-~/wozix/a2-587-vfs}"
 # A2-609/A2-614: the Bank-59 image comes from the VFS tree with
 # os/maux/vfs/b59-patches applied on f16211d6 (zone-cache LRU fix and the
-# remount flush; 0003 interrupt gaps; 0004 entry init). The Minix data image is unchanged
+# remount flush; 0003-0005 interrupt gaps, entry init, inode copy). The Minix data image is unchanged
 # from A2-603.
 B59WT="${B59WT:-~/wozix/a2-614-vfs}"
 B59_IMAGE="${B59_IMAGE:-$B59WT/build/m7e2e/bank59_vfs.bin}"
 MINIX_IMAGE="${MINIX_IMAGE:-$VFSWT/build/m7e2e/minix.po}"
-B59_SHA="${B59_SHA:-c532a9e79857d44f651c21c47c5afbe81c8b9490f63fb26c5324b4570dc77ab0}"
+B59_SHA="${B59_SHA:-5f5d9a339fa0c970984f618bf3f17035507f94b736d4cbbd0d6bf3514d75c975}"
 CARD="$ROOT/build/disks/maux-minix-card.hdv"
 
 [[ -f $LST ]] || { echo "build-maux-vfs: run os/maux/build.sh patched first" >&2; exit 1; }
