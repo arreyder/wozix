@@ -174,8 +174,9 @@ WHAT TO TRY
   iotop                       live system row + per-process table
   iotop -b -n 3               scrolling lines, three samples
   iotop -p -d 2               hide the process table, two-second interval
-        First sample caveat: the very first frame reports since-boot totals,
-        not a one-interval delta (a fix is pending in A2-640).
+        The first frame is a real sample now (A2-640): it reports since-boot
+        totals for the system row and the per-process table, and every later
+        frame is a one-interval delta.
   ls /mnt/MINIX               the Minix tree
   cat /mnt/MINIX/HELLO
   ls -l /mnt/MINIX/bin
