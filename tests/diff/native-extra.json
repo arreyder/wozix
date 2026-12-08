@@ -1,0 +1,485 @@
+{
+ "suite": "native-extra",
+ "image": "build/disks/maux-unix.po",
+ "reference_versions": [
+  "echo",
+  "cmp",
+  "diff",
+  "find",
+  "strings",
+  "pathchk",
+  "sum",
+  "uname",
+  "mkdir",
+  "chmod"
+ ],
+ "cases": [
+  {
+   "name": "echo-hello",
+   "args": [
+    "/bin/echo",
+    "hello",
+    "world"
+   ],
+   "ref_args": [
+    "gnuecho",
+    "hello",
+    "world"
+   ]
+  },
+  {
+   "name": "echo-n",
+   "args": [
+    "/bin/echo",
+    "-n",
+    "hi"
+   ],
+   "ref_args": [
+    "gnuecho",
+    "-n",
+    "hi"
+   ]
+  },
+  {
+   "name": "pwd",
+   "args": [
+    "/bin/pwd"
+   ],
+   "ref_args": [
+    "gnupwd"
+   ],
+   "known": "pwd prints the process working directory, which differs between the maux guest (/tmp/dt/cN) and the host temp dir"
+  },
+  {
+   "name": "sleep-zero",
+   "args": [
+    "/bin/sleep",
+    "0"
+   ],
+   "ref_args": [
+    "gnusleep",
+    "0"
+   ]
+  },
+  {
+   "name": "cmp-same",
+   "args": [
+    "/bin/cmp",
+    "a",
+    "b"
+   ],
+   "ref_args": [
+    "cmp",
+    "a",
+    "b"
+   ],
+   "files": {
+    "a": {
+     "text": "hello\n"
+    },
+    "b": {
+     "text": "hello\n"
+    }
+   },
+   "input": "hicr"
+  },
+  {
+   "name": "cmp-differ",
+   "args": [
+    "/bin/cmp",
+    "a",
+    "b"
+   ],
+   "ref_args": [
+    "cmp",
+    "a",
+    "b"
+   ],
+   "files": {
+    "a": {
+     "text": "hello\n"
+    },
+    "b": {
+     "text": "help\n"
+    }
+   },
+   "input": "hicr"
+  },
+  {
+   "name": "cmp-missing",
+   "args": [
+    "/bin/cmp",
+    "nope",
+    "b"
+   ],
+   "ref_args": [
+    "cmp",
+    "nope",
+    "b"
+   ],
+   "files": {
+    "b": {
+     "text": "x\n"
+    }
+   },
+   "input": "hicr"
+  },
+  {
+   "name": "diff-same",
+   "args": [
+    "/bin/diff",
+    "a",
+    "b"
+   ],
+   "ref_args": [
+    "diff",
+    "a",
+    "b"
+   ],
+   "files": {
+    "a": {
+     "text": "one\ntwo\n"
+    },
+    "b": {
+     "text": "one\ntwo\n"
+    }
+   },
+   "input": "hicr"
+  },
+  {
+   "name": "diff-differ",
+   "args": [
+    "/bin/diff",
+    "a",
+    "b"
+   ],
+   "ref_args": [
+    "diff",
+    "a",
+    "b"
+   ],
+   "files": {
+    "a": {
+     "text": "one\ntwo\n"
+    },
+    "b": {
+     "text": "one\nthree\n"
+    }
+   },
+   "input": "hicr"
+  },
+  {
+   "name": "diff-missing",
+   "args": [
+    "/bin/diff",
+    "nope",
+    "b"
+   ],
+   "ref_args": [
+    "diff",
+    "nope",
+    "b"
+   ],
+   "files": {
+    "b": {
+     "text": "x\n"
+    }
+   },
+   "input": "hicr"
+  },
+  {
+   "name": "find-list",
+   "args": [
+    "/bin/find",
+    "."
+   ],
+   "ref_args": [
+    "find",
+    "."
+   ],
+   "files": {
+    "a": {
+     "text": "x\n"
+    },
+    "b": {
+     "text": "y\n"
+    }
+   },
+   "input": "hicr",
+   "known": "maux find and GNU find order and render directory entries differently; even the host order varies run to run"
+  },
+  {
+   "name": "strings-basic",
+   "args": [
+    "/bin/strings",
+    "in"
+   ],
+   "ref_args": [
+    "strings",
+    "in"
+   ],
+   "files": {
+    "in": {
+     "hex": "00010268656c6c6f00000a776f726c6400"
+    }
+   }
+  },
+  {
+   "name": "split-lines",
+   "args": [
+    "/bin/split",
+    "-l",
+    "1",
+    "in",
+    "part"
+   ],
+   "ref_args": [
+    "gnusplit",
+    "-l",
+    "1",
+    "in",
+    "part"
+   ],
+   "files": {
+    "in": {
+     "text": "a\nb\nc\n"
+    }
+   },
+   "input": "hicr",
+   "known": "maux split truncates the suffix/parts differently from GNU split -l; case compares the split parts"
+  },
+  {
+   "name": "csplit-regex",
+   "args": [
+    "/bin/csplit",
+    "in",
+    "/two/",
+    "{*}"
+   ],
+   "ref_args": [
+    "gnucsplit",
+    "in",
+    "/two/",
+    "{*}"
+   ],
+   "files": {
+    "in": {
+     "text": "one\ntwo\nthree\n"
+    }
+   },
+   "input": "hicr",
+   "known": "maux csplit regex/suppression defaults differ from GNU; case compares the produced parts"
+  },
+  {
+   "name": "pathchk-ok",
+   "args": [
+    "/bin/pathchk",
+    "name.txt"
+   ],
+   "ref_args": [
+    "gnupathchk",
+    "name.txt"
+   ]
+  },
+  {
+   "name": "pathchk-long",
+   "args": [
+    "/bin/pathchk",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+   ],
+   "ref_args": [
+    "gnupathchk",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+   ]
+  },
+  {
+   "name": "sum-stdin",
+   "args": [
+    "/bin/sum"
+   ],
+   "ref_args": [
+    "gnusum"
+   ],
+   "stdin": {
+    "text": "hello\n"
+   },
+   "input": "hicr"
+  },
+  {
+   "name": "tee-stdout",
+   "args": [
+    "/bin/tee",
+    "out"
+   ],
+   "ref_args": [
+    "gnutee",
+    "out"
+   ],
+   "stdin": {
+    "text": "line one\nline two\n"
+   },
+   "input": "hicr"
+  },
+  {
+   "name": "uname",
+   "args": [
+    "/bin/uname"
+   ],
+   "ref_args": [
+    "gnuuname"
+   ],
+   "known": "maux uname reports the maux system name, GNU uname the host kernel name"
+  },
+  {
+   "name": "mkdir-new",
+   "args": [
+    "/bin/mkdir",
+    "d"
+   ],
+   "ref_args": [
+    "gnumkdir",
+    "d"
+   ]
+  },
+  {
+   "name": "mkdir-existing",
+   "args": [
+    "/bin/mkdir",
+    "a"
+   ],
+   "ref_args": [
+    "gnumkdir",
+    "a"
+   ],
+   "files": {
+    "a": {
+     "text": "x\n"
+    }
+   }
+  },
+  {
+   "name": "rm-file",
+   "args": [
+    "/bin/rm",
+    "victim"
+   ],
+   "ref_args": [
+    "gnurm",
+    "victim"
+   ],
+   "files": {
+    "victim": {
+     "text": "bye\n"
+    }
+   }
+  },
+  {
+   "name": "rm-missing",
+   "args": [
+    "/bin/rm",
+    "nope"
+   ],
+   "ref_args": [
+    "gnurm",
+    "nope"
+   ]
+  },
+  {
+   "name": "chmod-mode",
+   "args": [
+    "/bin/chmod",
+    "600",
+    "victim"
+   ],
+   "ref_args": [
+    "gnuchmod",
+    "600",
+    "victim"
+   ],
+   "files": {
+    "victim": {
+     "text": "x\n"
+    }
+   }
+  },
+  {
+   "name": "chmod-missing",
+   "args": [
+    "/bin/chmod",
+    "600",
+    "nope"
+   ],
+   "ref_args": [
+    "gnuchmod",
+    "600",
+    "nope"
+   ]
+  },
+  {
+   "name": "touch-new",
+   "args": [
+    "/bin/touch",
+    "t"
+   ],
+   "ref_args": [
+    "gnutouch",
+    "t"
+   ]
+  },
+  {
+   "name": "ls-dir",
+   "args": [
+    "/bin/ls"
+   ],
+   "ref_args": [
+    "gnuls"
+   ],
+   "files": {
+    "a": {
+     "text": "x\n"
+    },
+    "b": {
+     "text": "y\n"
+    }
+   },
+   "known": "maux ls is a native column listing whose spacing/order differs from GNU ls; case compares the file set"
+  },
+  {
+   "name": "du-file",
+   "args": [
+    "/bin/du",
+    "a"
+   ],
+   "ref_args": [
+    "gnudu",
+    "a"
+   ],
+   "files": {
+    "a": {
+     "text": "hello\n"
+    }
+   },
+   "known": "maux du counts ProDOS blocks, GNU du counts filesystem-allocated KiB blocks"
+  },
+  {
+   "name": "du-missing",
+   "args": [
+    "/bin/du",
+    "nope"
+   ],
+   "ref_args": [
+    "gnudu",
+    "nope"
+   ]
+  },
+  {
+   "name": "echo-empty",
+   "args": [
+    "/bin/echo"
+   ],
+   "ref_args": [
+    "gnuecho"
+   ]
+  }
+ ]
+}
