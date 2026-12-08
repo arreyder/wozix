@@ -21,6 +21,14 @@
 #define C017 (*(volatile unsigned char *)0xC017)
 #define CLRROM (*(volatile unsigned char *)0xCFFF)
 
+/* One pure bus read: the value is returned, nothing is written back. The
+ * A2-657 audit found `p[x] = p[x]` here, which the compiler faithfully
+ * turned into LDA+STA pairs -- store cycles to slot ROM space. */
+static unsigned char slot_rd(volatile unsigned char *p, unsigned off)
+{
+    return p[off];
+}
+
 int main(void)
 {
     unsigned slot;
@@ -38,26 +46,26 @@ int main(void)
 
     for (slot = 1; slot <= 7; ++slot) {
         volatile unsigned char *p = (volatile unsigned char *)(0xC000u + (slot << 8));
+        unsigned char b05, b07, b0b, b0c;
         unsigned type;
 
         if (slot == 3 && (C017 & 0x80) == 0) {
             printf("slot %u   internal 80-column ROM (not scanned)\n", slot);
             continue;
         }
-        p[5] = p[5];                    /* side-effect-free reads first */
-        p[7] = p[7];
-        p[0x0B] = p[0x0B];
-        p[0x0C] = p[0x0C];
-        type = lss_classify(0, 0, p[5], p[7], p[0x0B], p[0x0C]);
-        if (type == LSS_NONE && p[5] == 0x03 && (p[7] == 0x00 || p[7] == 0x3C)) {
-            unsigned char b03, b01;
-            p[3] = p[3];
-            b03 = p[3];
-            b01 = p[1];                 /* only inside the matched pattern */
-            type = lss_classify(b01, b03, p[5], p[7], p[0x0B], p[0x0C]);
+        b05 = slot_rd(p, 5);            /* pure reads: no store cycles */
+        b07 = slot_rd(p, 7);
+        b0b = slot_rd(p, 0x0B);
+        b0c = slot_rd(p, 0x0C);
+        type = lss_classify(0, 0, b05, b07, b0b, b0c);
+        if (type == LSS_NONE && b05 == 0x03 && (b07 == 0x00 || b07 == 0x3C)) {
+            unsigned char b03 = slot_rd(p, 3);
+            unsigned char b01 = slot_rd(p, 1);  /* only inside the matched pattern */
+            type = lss_classify(b01, b03, b05, b07, b0b, b0c);
         }
         printf("slot %u   %s\n", slot, lss_name(type));
     }
-    CLRROM = CLRROM;                    /* BIT $CFFF: deselect any $C800 ROM */
+    (void)CLRROM;                       /* any $CFFF access (even a read)
+                                         * deselects a selected $C800 ROM */
     return 0;
 }

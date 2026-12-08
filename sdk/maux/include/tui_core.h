@@ -40,6 +40,8 @@ static inline void tui_glyphs_ascii(struct tui_glyphs *g)
 
 static inline char *tui_end(char *out, unsigned int cap, unsigned int at)
 {
+    if (!out || cap == 0)
+        return out;
     out[at < cap ? at : cap - 1] = '\0';
     return out;
 }

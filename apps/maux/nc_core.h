@@ -57,6 +57,8 @@ static inline int nc_spec(char *out, unsigned cap, const char *host, unsigned po
         d[dl++] = (char)('0' + (v % 10u));
         v /= 10u;
     } while (v && dl < sizeof d);
+    if (v)
+        return -1;              /* port needs more digits than fit: refuse */
     need = sl + hl + 1u + dl;
     if (cap == 0 || need + 1u > cap)
         return -1;

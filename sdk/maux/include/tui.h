@@ -36,6 +36,8 @@ int  tui_printw(const char *fmt, ...);   /* %d %u %x %s %c %% -- no stdio vararg
 void tui_clear(void);
 void tui_clrtoeol(void);
 void tui_attron(int attr);
+/* attroff ignores its argument: one reset sequence turns every attribute
+ * off, which is a superset of removing just the named one. */
 void tui_attroff(int attr);
 
 /* Box drawing. mouse_text selects the glyph set registered by

@@ -32,6 +32,8 @@ static inline unsigned hn_trim(const char *in, unsigned inlen, char *out, unsign
 {
     unsigned i = 0, o = 0;
 
+    if (!out || cap == 0)
+        return 0;
     while (i < inlen && (in[i] == ' ' || in[i] == '\t' || in[i] == '\n' || in[i] == '\r'))
         ++i;
     while (i < inlen && o + 1u < cap) {

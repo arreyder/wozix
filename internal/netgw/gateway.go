@@ -87,6 +87,8 @@ const (
 	// CmdResolve resolves one hostname (A2-650, for the maux host(1)
 	// client). Payload: the name. Reply: StSuccess + "address\x00..." (up to
 	// MaxPayload), or a fail status when the lookup fails.
+	// Unprivileged: a plain name lookup (no dial), so no Allow gate and no
+	// capability bit; fail-closed on any lookup failure.
 	CmdResolve = 'N'
 )
 
@@ -1334,11 +1336,11 @@ func (g *Gateway) ping(p []byte) []byte {
 }
 
 // resolve answers CmdResolve: the payload is a hostname, the reply is the
-// resolved addresses, NUL-separated, bounded by MaxPayload. It is a plain
-// name lookup (no dial), so it holds no connection state and takes no option
-// beyond the gateway's own resolver. Failures return StServerGeneral; a name
-// with no addresses returns StAccessDenied, the same "nothing there" answer
-// the other ops use.
+// resolved addresses, NUL-separated, bounded by MaxPayload. It is a plain,
+// unprivileged name lookup (no dial, no capability bit): it holds no
+// connection state and takes no option beyond the gateway's own resolver,
+// so unlike CmdPing it needs no Allow gate. Failures -- including a name
+// with no addresses -- return StServerGeneral, fail-closed.
 func (g *Gateway) resolve(p []byte) []byte {
 	name := strings.TrimSpace(string(p))
 	if name == "" || len(name) > 255 {

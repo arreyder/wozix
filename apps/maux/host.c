@@ -5,7 +5,8 @@
  * /etc/hosts is authoritative, as on a real host: when the name is there the
  * gateway is never contacted. Otherwise net_resolve asks the gateway
  * (CmdResolve). A name that resolves to nothing is an error: a clean message
- * and exit 1. Bad usage (no name, or extra arguments) exits 2.
+ * and exit 1. Bad usage (no name, extra arguments, empty name, or a name
+ * over 191 bytes) exits 2.
  *
  * 0 kernel bytes: one file read plus one existing gateway exchange. */
 #include <errno.h>
@@ -50,7 +51,7 @@ int main(int argc, char *argv[])
     name = argv[1];
     if (strlen(name) > 191) {
         fprintf(stderr, "host: %s: name too long\n", name);
-        return 1;
+        return 2;
     }
 
     fd = open(HC_HOSTS_PATH, O_RDONLY);

@@ -7,8 +7,11 @@
 #ifndef BLKBENCH_CORE_H
 #define BLKBENCH_CORE_H
 
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 #define BB_DEF_KB 16UL     /* default transfer size: 16 KiB */
 #define BB_DEF_BS 512UL    /* default block size: one ProDOS/Minix block */
@@ -73,6 +76,16 @@ static inline int bb_fmt_rate(unsigned long bytes, unsigned long ticks, char *ou
     else
         n = snprintf(out, cap, "%lu KiB/s (%lu B/s)", bb_kibs(bytes, ticks), bb_bps(bytes, ticks));
     return n < 0 ? 0 : n;
+}
+
+/* Create the benchmark temp file. O_EXCL (not O_TRUNC) so a pre-existing
+ * file -- including a symlink of that name -- is never truncated: open
+ * fails with EEXIST and the caller refuses instead of destroying it.
+ * Returns the fd, or -1 with errno set. Uses only POSIX open, so the host
+ * test exercises the target's exact call. */
+static inline int bb_open_tmp(const char *tmp)
+{
+    return open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0644);
 }
 
 #endif /* BLKBENCH_CORE_H */
