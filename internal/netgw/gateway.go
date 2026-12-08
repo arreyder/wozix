@@ -84,6 +84,10 @@ const (
 	// CmdPing is a fail-closed reachability/RTT probe (M6 ping); it dials
 	// only when Config.AllowPing is set.
 	CmdPing = 'G'
+	// CmdResolve resolves one hostname (A2-650, for the maux host(1)
+	// client). Payload: the name. Reply: StSuccess + "address\x00..." (up to
+	// MaxPayload), or a fail status when the lookup fails.
+	CmdResolve = 'N'
 )
 
 // Capability bits reported by HELLO (and by the Apple-side library).
@@ -536,6 +540,8 @@ func (g *Gateway) exec(req *Frame) Frame {
 		return reply(req, StSuccess)
 	case CmdPing:
 		return reply(req, g.ping(p)...)
+	case CmdResolve:
+		return reply(req, g.resolve(p)...)
 	case CmdPoll:
 		if len(p) >= MaxPayload {
 			return reply(req, StInvalidCommand)
@@ -1325,4 +1331,33 @@ func (g *Gateway) ping(p []byte) []byte {
 	c.Close()
 	ms := uint16(time.Since(start) / time.Millisecond)
 	return []byte{StSuccess, byte(ms), byte(ms >> 8)}
+}
+
+// resolve answers CmdResolve: the payload is a hostname, the reply is the
+// resolved addresses, NUL-separated, bounded by MaxPayload. It is a plain
+// name lookup (no dial), so it holds no connection state and takes no option
+// beyond the gateway's own resolver. Failures return StServerGeneral; a name
+// with no addresses returns StAccessDenied, the same "nothing there" answer
+// the other ops use.
+func (g *Gateway) resolve(p []byte) []byte {
+	name := strings.TrimSpace(string(p))
+	if name == "" || len(name) > 255 {
+		return []byte{StInvalidCommand}
+	}
+	addrs, err := net.LookupHost(name)
+	if err != nil || len(addrs) == 0 {
+		return []byte{StServerGeneral}
+	}
+	out := make([]byte, 0, MaxPayload)
+	for _, a := range addrs {
+		if len(out)+len(a)+1 > MaxPayload {
+			break
+		}
+		out = append(out, a...)
+		out = append(out, 0)
+	}
+	if len(out) == 0 {
+		return []byte{StServerGeneral}
+	}
+	return append([]byte{StSuccess}, out...)
 }
