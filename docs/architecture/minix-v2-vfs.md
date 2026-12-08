@@ -116,8 +116,19 @@ this *behavior*, not just the x-bit:
   `fsck.minix` ignore gid values (verified: fresh mkfs images already
   carry gid `$FFFE`; patched test images with gid `$2000` pass both
   checkers clean). Byte-exactness is untouched — only metadata changes.
-- Round trip: `GET_FILE_INFO` reports `gid` verbatim as the aux type
-  (`gid == 0` reports `$0800`, matching what the loader would do).
+  **Correction (A2-590/A2-592):** the Go mkfs already wrote gid 0 on
+  fresh inodes — the `$FFFE`-looking bytes near image offset 2048 are
+  the zone bitmap's set padding bits, not an inode. The raw root inode
+  at offset `(2+imap+zmap)*1024` carries `gid $0000` (raw-byte test
+  `TestMkfsFreshInodeGidZero`), so no normalization was ever needed;
+  A2-590 made the zero explicit and covered it.
+- Round trip: `GET_FILE_INFO` reports `gid` verbatim as the aux type —
+  including `gid == 0` for native-created files (A2-590 reports 0, and
+  the host test asserts it). The loader, not the reporter, applies the
+  `$0800` default for `gid == 0` **(correction A2-592:** the parenthetical
+  here previously said GFI itself reports `$0800` for `gid == 0`, which
+  contradicts "verbatim" and destroys the native-vs-`$0800`-aux
+  distinction).
 
 ## 2. Exact Minix v2 (`0x2478`, `-2 -n 30`) on-disk & SmartPort mapping spec
 

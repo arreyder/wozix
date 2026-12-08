@@ -105,7 +105,10 @@ files with non-default addresses (`/KSEG` `$D400`, `/LSEG` `$1300`).
 (single-user builds), so the field is free; no format change; both
 `a2minix fsck` and real `fsck.minix` ignore gid values (verified:
 fresh-mkfs images already carry gid `$FFFE`, and `$2000`-gid test images
-pass both checkers clean); byte-exactness untouched (only metadata changes).
+pass both checkers clean — **correction (A2-590/A2-592):** the Go mkfs
+already wrote gid 0; the `$FFFE` bytes at offset 2048 are zone-bitmap
+padding, and the raw root inode at `(2+imap+zmap)*1024` is `gid $0000`);
+byte-exactness untouched (only metadata changes).
 Rejected: (b) exec header — breaks `a2minix cat` byte-exactness and every
 existing binary; (c) sidecar — doubles the files and reintroduces the
 split-brain §3.4 was written to avoid; (d) fixed `$0800` with rejection —
@@ -114,10 +117,14 @@ The loader reads `gid` as the address and applies the same `PRC_CHK_BASE`
 window the kernel applies today (`gid == 0`, i.e. native-created executables
 with no recorded aux, means default `$0800`; anything else outside the
 window is `ERR_INVAL`, not silent truncation). Impact on `a2minix import`:
-write aux verbatim to `gid` (replacing the old drop rule) and normalize
-Go-side fresh-inode gids to 0 instead of the current `$FFFE` unset-value;
+write aux verbatim to `gid` (replacing the old drop rule); Go-side
+fresh-inode gids were already 0, not the `$FFFE` unset-value previously
+assumed here — **correction (A2-590/A2-592):** no normalization was needed,
+A2-590 made the zero explicit and covered it (`TestMkfsFreshInodeGidZero`);
 zero format change. `GET_FILE_INFO` reports `gid` verbatim as the aux type
-(`gid == 0` reports `$0800`, matching what the loader would do).
+— including `gid == 0` for native files; the loader, not the reporter,
+applies the `$0800` default **(correction A2-592:** the parenthetical here
+previously said GFI itself reports `$0800`, contradicting "verbatim").
 
 ## 4. Refnum / fd namespaces (citing `sc.fd.equ`, `sc.devfd.equ`)
 
