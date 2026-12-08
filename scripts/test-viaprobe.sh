@@ -45,6 +45,14 @@ done
 
 sha() { sha256sum "$1" | cut -d' ' -f1; }
 
+# Host unit test for the read-only slot-signature classifier (gcc, no MAME).
+echo "== viaprobe signature classifier (gcc host test) =="
+if gcc -O0 -w -o "$ROOT/build/viaprobe_sig_test" "$ROOT/tests/test_viaprobe_sig.c" 2>/dev/null; then
+    "$ROOT/build/viaprobe_sig_test" || { echo "test-viaprobe: signature classifier test failed" >&2; exit 1; }
+else
+    echo "test-viaprobe: signature classifier test build failed" >&2; exit 1
+fi
+
 mkdir -p "$ROOT/build"
 make "$VP_BIN" "$A2DISK" >/dev/null
 [[ -f $VP_BIN ]] || { echo "test-viaprobe: $VP_BIN missing" >&2; exit 1; }

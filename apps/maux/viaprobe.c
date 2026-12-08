@@ -21,7 +21,9 @@
  * SSC in slot 2.
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <time.h>
+#include "viaprobe_sig.h"
 
 #define VIA_T1CL 0x04
 #define VIA_T1CH 0x05
@@ -34,6 +36,12 @@
 static volatile unsigned char *via_base(int slot, int second)
 {
     return (volatile unsigned char *)(0xC000 + slot * 0x100 + (second ? 0x80 : 0x00));
+}
+
+/* Read-only $Cn00-$Cn0C signature; never writes. */
+static int slot_kind(volatile unsigned char *b)
+{
+    return vp_classify_sig(b[0x01], b[0x03], b[0x05], b[0x07], b[0x0B], b[0x0C]);
 }
 
 /* Program T1 free-running and start it (latch $4E20 = 20,000 cycles). */
@@ -82,22 +90,43 @@ static unsigned long via_underflows(volatile unsigned char *b)
     return underflows;
 }
 
-int main(void)
+int main(int argc, char *argv[])
 {
-    int slot, found = 0;
+    int slot, found = 0, want = 0;
 
+    if (argc > 1) {
+        want = atoi(argv[1]);
+        if (want < 1 || want > 7) {
+            printf("VIAPROBE usage: viaprobe [slot 1..7]\n");
+            return 2;
+        }
+        if (want == 3) {
+            printf("VIAPROBE slot=3 status=SKIP_INTERNAL\n");
+            return 0;
+        }
+    }
     for (slot = 1; slot <= 7; ++slot) {
         volatile unsigned char *b1, *b2;
         int v1, v2;
         unsigned long u = 0;
-        if (slot == 3)
-            continue;           /* internal 80-column firmware */
+        if (slot == 3 || (want && slot != want))
+            continue;           /* internal 80-column firmware / not requested */
         b1 = via_base(slot, 0);
         b2 = via_base(slot, 1);
+        /* Never write to a slot that answers a known SSC/Disk II/SmartPort ROM
+         * signature: a blind IER/ACR/T1C write could clobber a live card. */
+        if (slot_kind(b1) != VP_CARD_UNKNOWN || slot_kind(b2) != VP_CARD_UNKNOWN) {
+            if (want)
+                printf("VIAPROBE slot=%d status=SKIP_CARD\n", slot);
+            continue;
+        }
         v1 = via_detect(b1);
         v2 = via_detect(b2);
-        if (!v1 && !v2)
+        if (!v1 && !v2) {
+            if (want)
+                printf("VIAPROBE slot=%d status=NONE\n", slot);
             continue;
+        }
         ++found;
         if (v1)
             u += via_underflows(b1);
@@ -106,10 +135,9 @@ int main(void)
         printf("VIAPROBE slot=%d via1=%s via2=%s t1_underflows=%lu ticks=%lu status=OK\n",
                slot, v1 ? "yes" : "no", v2 ? "yes" : "no", u, (unsigned long)CAL_TICKS);
     }
-    if (!found) {
+    if (!found)
         printf("VIAPROBE found=0 status=NONE\n");
-        return 0;
-    }
-    printf("VIAPROBE DONE\n");
+    else
+        printf("VIAPROBE DONE\n");
     return 0;
 }
