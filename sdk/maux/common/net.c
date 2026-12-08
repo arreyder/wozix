@@ -40,7 +40,8 @@
 
 static volatile unsigned char *acia;
 static int rxfd = -1;
-static unsigned char pid, conn, lasterr;
+static unsigned char pid, conn;
+unsigned char lasterr;          /* shared with net_udp.c (see internal.h) */
 static unsigned seq;
 static unsigned char epoch[4];   /* little-endian, all zero before HELLO */
 static unsigned char synced;
@@ -368,7 +369,8 @@ static int exchange(unsigned char cmd, unsigned char id, const void *p, unsigned
     return -1;
 }
 
-static int status_error(void)
+/* Shared with net_udp.c (see internal.h); maps the last FujiNet status. */
+int status_error(void)
 {
     switch (lasterr) {
     case ST_TIMEOUT: case 202: errno = ETIMEDOUT; break;
@@ -385,7 +387,8 @@ static int status_error(void)
     return -1;
 }
 
-static int xact(unsigned char cmd, unsigned char id, const void *p, unsigned char n)
+/* Shared with net_udp.c (see internal.h). */
+int xact(unsigned char cmd, unsigned char id, const void *p, unsigned char n)
 {
     int r = -1, saved;
     unsigned char current = BANK_ID;

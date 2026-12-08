@@ -41,6 +41,11 @@ void net_set_timeout(unsigned ticks);       /* connect/read progress, 0 restores
 int net_set_reply_window(unsigned char credits); /* 1 to 8 wire bytes */
 int net_cancel(void);                       /* release connection and resync on next open */
 int net_close(void);
+/* N13 UDP syslog: fire-and-forget datagram to "host:port" (e.g. logger).
+ * Fails closed (EINVAL/ENAMETOOLONG, nothing sent) unless the whole
+ * "host:port" NUL datagram fits one 192-byte frame; returns 0 when the
+ * gateway accepts it (StSuccess). Separate net_udp.o: non-callers pay 0 B. */
+int net_send_udp(const char *hostport, const void *data, unsigned int len);
 unsigned char net_error(void);
 unsigned long net_frames(void);             /* request frames sent (incl. retries) */
 int net_serial_stats(unsigned *irqs, unsigned *overruns, unsigned *drops);

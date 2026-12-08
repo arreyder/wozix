@@ -74,6 +74,9 @@ const (
 	CmdShutdown = 'D'
 	CmdPoll     = 'P'
 	CmdStats    = 'T'
+	// CmdSendU sends one fire-and-forget UDP datagram (N13 remote syslog).
+	// Payload: "host:port" NUL datagram-bytes, total bounded by MaxPayload.
+	CmdSendU = 'U'
 )
 
 // Capability bits reported by HELLO (and by the Apple-side library).
@@ -471,6 +474,8 @@ func (g *Gateway) exec(req *Frame) Frame {
 			out = append(out, g.pollOne(req.Pid, id))
 		}
 		return reply(req, out...)
+	case CmdSendU:
+		return reply(req, g.sendUDP(p))
 	}
 	c := g.owned(req)
 	if c == nil {
@@ -702,6 +707,52 @@ func errCode(err error) byte {
 		return StSocketTimeout
 	}
 	return StGeneral
+}
+
+// sendUDP implements CmdSendU: one fire-and-forget UDP datagram (N13
+// remote syslog). Payload is "host:port" NUL datagram-bytes; both parts are
+// required and the whole frame is already bounded by MaxPayload. The payload
+// is sent with a single Write (one Write is one datagram on the wire; a
+// second Write would be a second datagram, so partial writes are errors,
+// never retried). Dialing goes through the policy Dialer like TCP, and
+// errors map through errCode like every other opcode. No sessions, no
+// credits, no stats changes: existing TCP opcodes are untouched.
+func (g *Gateway) sendUDP(p []byte) byte {
+	i := bytes.IndexByte(p, 0)
+	if i <= 0 || i+1 >= len(p) {
+		return StInvalidDevspec
+	}
+	host, ps, err := net.SplitHostPort(string(p[:i]))
+	if err != nil || host == "" {
+		return StInvalidDevspec
+	}
+	port, err := strconv.Atoi(ps)
+	if err != nil || port < 1 || port > 65535 {
+		return StInvalidDevspec
+	}
+	msg := p[i+1:]
+	to := g.cfg.DialTimeout
+	if to <= 0 {
+		to = 10 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), to)
+	defer cancel()
+	c, err := g.dial(ctx, "udp", net.JoinHostPort(host, ps))
+	if err != nil {
+		return errCode(err)
+	}
+	defer c.Close()
+	if wd := g.cfg.WriteTimeout; wd > 0 {
+		_ = c.SetWriteDeadline(time.Now().Add(wd))
+	}
+	n, err := c.Write(msg)
+	if err != nil {
+		return errCode(err)
+	}
+	if n != len(msg) {
+		return StGeneral
+	}
+	return StSuccess
 }
 
 func httpCode(code int) byte {
