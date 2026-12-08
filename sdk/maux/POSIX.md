@@ -84,7 +84,10 @@ filesystem — `EBADF` for a bad dirfd, `ENOTDIR` for a non-directory dirfd,
 `ENOTSUP` for a valid directory dirfd with a relative path (the kernel
 resolves every path against the prefix, never against an fd).
 `AT_REMOVEDIR` makes `unlinkat()` dispatch to `rmdir()`; `AT_SYMLINK_NOFOLLOW`
-selects `lstat()` (identical to `stat`: ProDOS has no links). No
+selects `lstat()` (identical to `stat`: ProDOS has no links).
+`renameat()` inherits plain `rename()`'s ProDOS restriction: MLI_RENAME edits
+a directory entry in place, so both paths must live in the same directory — a
+cross-directory `renameat()` fails and leaves the source file untouched. No
 `AT_EMPTY_PATH`. Guest coverage: `apps/maux/cattest.c` (MAME); host
 dispatch/error coverage: `apps/maux/cattest_host_test.c`.
 
