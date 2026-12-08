@@ -5,8 +5,9 @@
 #
 # HOST-only: compiles and runs the pure-C core unit test, builds both LLVM-MOS
 # userland binaries with the maux-llvm pattern rule, reports their size and
-# headroom, and asserts the 0-kernel-bytes property (the local patch series is
-# still exactly the 20 patches of the base). `--stage-only` stops before the
+# headroom, and asserts the 0-kernel-bytes property (the on-disk patch series
+# is exactly what the branch committed: no added, removed or edited patch
+# files and no other kernel-tree edits). `--stage-only` stops before the
 # emulator command, which it prints for the owner to run.
 set -eu
 
@@ -67,10 +68,15 @@ done
 
 say "== 0 kernel bytes =="
 PATCHES=$(ls "$ROOT"/third_party/patches/maux/*.patch | wc -l)
-# The M6 suite line (stage/a2-620-m6-manifest, f21ba87) carries the 15
-# M6-era local patches; the M7 Phase 2 patches 0016-0020 live on the M7 line.
-say "  local maux patch series: $PATCHES patch(es) (base f21ba87 has 15)"
-[ "$PATCHES" -eq 15 ] || { say "test-maux-observability: patch series changed"; exit 1; }
+# A2-649: the M6 gate hardcoded 15 (the stage/a2-620-m6-manifest count), but a
+# merged line legitimately carries more (e.g. the M7 0016-0022 on the card
+# branch). What must hold is that the on-disk series is exactly what this
+# branch committed: no added, removed or edited patch files and no other
+# kernel-tree edits (an uncommitted kernel change is what would silently
+# invalidate the tools' "0 kernel patches" property).
+PINNED=$(git -C "$ROOT" ls-files 'third_party/patches/maux/*.patch' | wc -l)
+say "  local maux patch series: $PATCHES patch(es) on disk, $PINNED committed"
+[ "$PATCHES" -eq "$PINNED" ] || { say "test-maux-observability: patch series changed (uncommitted add/remove)"; exit 1; }
 KDIFF=$(git -C "$ROOT" status --porcelain -- os/maux third_party/patches | wc -l)
 say "  kernel/patch files modified in the worktree: $KDIFF"
 [ "$KDIFF" -eq 0 ] || { say "test-maux-observability: kernel files changed"; exit 1; }

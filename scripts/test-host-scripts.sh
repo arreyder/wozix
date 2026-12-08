@@ -47,6 +47,13 @@ echo "== host-scripts: maux SDK header parity =="
 bash scripts/test-maux-sdk-headers.sh
 echo "== host-scripts: maux errno mapping (A2-595) =="
 bash scripts/test-maux-osmaperrno.sh
+echo "== host-scripts: jq-lite + bc-lite unit tests (A2-649) =="
+gcc -std=c99 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -DJQ_TEST_MAIN \
+    -I apps/maux apps/maux/jq_host_test.c apps/maux/jq.c -o "$REPO_ROOT/build/jq_host_test"
+"$REPO_ROOT/build/jq_host_test"
+gcc -std=c99 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -DBC_TEST_MAIN \
+    -I apps/maux apps/maux/bc_host_test.c apps/maux/bc.c -o "$REPO_ROOT/build/bc_host_test"
+"$REPO_ROOT/build/bc_host_test"
 echo "== host-scripts: bench-media suites =="
 python3 -I -B scripts/test_check_bench_media.py
 echo "== host-scripts: a2pxe suites =="
