@@ -28,16 +28,23 @@ linked image). The image is bounded only by the `$B800` stack, not by a fixed
 | Range | Size | Contents |
 |---|---|---|
 | `$0200–$0205` | 6 B | `.bank59_entry` — pinned downcall vector (`jsr __do_init_stack` / `jmp` the C body) |
-| `$0206–$78E6` | 30,433 B | `.text` — LTO-linked RO+RW Minix core + mailbox dispatcher + all 14 opcode handlers (retained, not dead-stripped) |
-| `$78E7–$7921` | 59 B | `.rodata` |
-| `$7922–$8A73` | 4,434 B | `.data`/`.bss`: `mx_fs_t` (4 × 1 KiB cache + ~40 B header) + open-file table (32 × 8 B, §3) + 32 B ZP save area |
-| `$8A74–$8A79` | 6 B | `.noinit` → image end `__bank59_end = $8A7A` |
-| `$8A7A–$B7FF` | 11,654 B | Free headroom (uncommitted, below the stack) |
+| `$0206–$8BDB` | 35,285 B | `.text` — LTO-linked RO+RW Minix core + mailbox dispatcher + all 14 opcode handlers (retained, not dead-stripped; A2-561 measured) |
+| `$8BDB–$8C16` | 59 B | `.rodata` |
+| `$8C16–$A16E` | 5,464 B | `.data`/`.bss`: `mx_fs_t` (4 × 1 KiB cache + ~40 B header) + open-file table (32 × 8 B, §3) + 32 B ZP save area + ABI growth headroom |
+| `$A16E–$A175` | 7 B | `.noinit` → image end `__bank59_end = $A175` |
+| `$A175–$B7CF` | 5,723 B | Free headroom (uncommitted; resident image must end at or below `$B7D0` — enforced by `ASSERT`) |
+| `$B7D0–$B7EF` | 32 B | `bank59_zpsave` — FIXED ABI page, `NOLOAD`, never zeroed; shared address in `bank59_abi.inc` / `bank59_abi.h` (A2-561) |
+| `$B7F0–$B7FF` | 16 B | `bank59_mbox` — FIXED ABI page, `NOLOAD`, never zeroed; shared address in `bank59_abi.inc` / `bank59_abi.h` (A2-561) |
 | `$B800–$BFFF` | 2 KiB | LLVM-MOS C software stack (grows down; `__stack = $C000`, `rc0`/`rc1` = SP — §1.1) |
 
-Total committed: 34,938 B (`$887A`) of the 48,640 B window (71.8%); 11,654 B
-free. `.bss` is non-zero on the linked object by design — all writable state
-(`mx_fs_t`, fd table, ZP save) is reviewable line-by-line in the map.
+Total committed image: `$A175` end (A2-561 measured, `bin` 35,350 B), 5,723 B
+free below the fixed ABI page. `.bss` is non-zero on the linked object by
+design — all writable state is reviewable line-by-line in the map. The fixed
+ABI page (`$B7D0`/`$B7F0`, `NOLOAD`, pinned by explicit address in
+`bank59.ld`, asserted by `__bank59_end <= $B7D0`) is the contract the ca65
+trampoline (A2-559) assembles against — see `bank59_abi.inc` /
+`bank59_abi.h`, which must agree value-for-value (verified identical in
+A2-564).
 
 ### 1.1 Zero-page & hardware-stack isolation (normative)
 
@@ -62,7 +69,7 @@ free. `.bss` is non-zero on the linked object by design — all writable state
   state, exit sequence restores all three — a VFS call must never leak a bank
   setting into the caller (the silent-corruption class).
 
-## 2. Bidirectional trampoline contract (LC-resident; flat-RAM option removed)
+## 2. Bidirectional trampoline contract (no-LC split: page-1 windows + Bank-59 stubs + Main trampoline)
 
 ### 2.1 Downcall: `ca65` kernel → Bank 59 C VFS
 
@@ -75,7 +82,12 @@ free. `.bss` is non-zero on the linked object by design — all writable state
   and copies it back after `RTS`. Byte 0 = opcode (`VFS_MOUNT`/`OPEN`/`READ`/
   `WRITE`/`CLOSE`/`CREATE`/`MKDIR`/`UNLINK`/`RMDIR`/`RENAME`/`STAT`/`TRUNC`/
   `SYNC`/`SEEK`); bytes 1–15 = operands (inode numbers LE, sizes LE, buffer
-  lengths — never raw guest pointers, see below).
+  lengths — never raw guest pointers, see below). `VFS_MOUNT` carries
+  `dev_blocks` (device size in 512 B blocks, `0` = unknown) in `MXM_D0`
+  (`$06–$09`), set by the trampoline from the SmartPort STATUS block count;
+  the dispatcher forwards it to `mx_mount`/`mx_mount_rw`, which reject
+  `s_zones > dev_blocks / 2` with `MX_EINVAL` before any further I/O
+  (division first, so no `uint32_t` wraparound — A2-567).
 - **Discipline:** caller holds `K_NOSWITCH` across the downcall (extends the
   `procmli.s` bracket rule: the VFS critical section is load-bearing for the
   same reason ProDOS's was). Trampoline: save `$C073`+RAMRD/RAMWRT+`$00–$1F`
@@ -85,7 +97,8 @@ free. `.bss` is non-zero on the linked object by design — all writable state
   `SEEK`, checked by `check-kernel-budget`-style byte accounting).
 - **Paths (C-driven bounded copy-in, not a pre-dispatch trampoline copy):**
   Bank-59 C code drives all transfers through `copy_in`/`copy_out` upcalls
-  into resident LC stubs (A2-559), and C is suspended inside each upcall while
+  into page-1 flip-window stubs (A2-559 as built; §2.2), and C is suspended
+  inside each upcall while
   the stub copies with split `RAMRD`/`RAMWRT`. Path strings are copied into a
   fixed Bank-59 buffer of 256 bytes plus the NUL, one byte or small chunk at a
   time, stopping at the NUL; no NUL within 256 bytes → `EINVAL` before any
@@ -103,31 +116,39 @@ banks 60–63), `RAMRD`/`RAMWRT` map `$0200–$BFFF` to Bank 59 — the firmware
 satisfy this contract (it is the normative side of A2-550, stated here because
 A2-550 is still in flight):
 
-- **Upcall stub** (resident in Language Card ≥ `$D000` — see the residency rule
-  below; NOT in `$0200–$BFFF`, NOT in flat Main RAM):
-  drops `RAMRD`/`RAMWRT` to Main (saving the Bank-59 mapping), runs
-  `sp_read_blk512` / `sp_write_blk512` against the 512 B bounce buffer in
-  Bank 59's reserved `$8000+` region (addressed while mapped to Bank 59; the
-  stub flips mappings around the transfer, never mid-instruction — see the
-  residency rule). `blkcache_asm.s` (cache banks 60–63 traffic) uses the same
-  bounce buffer under the same stub; concurrent upcalls are impossible
-  (`K_NOSWITCH` is held for the whole downcall).
-- **Residency rule (Agent 0 correction — normative):** any code that executes
-  while `RAMRD` = aux (upcall stubs, chunk pump, mailbox copy-out) **cannot
-  live in flat RAM below `$C000`**, because instruction fetch follows
-  `RAMRD`. The resident trampoline and stubs are Language-Card-resident
-  (≥ `$D000`, per the A2-550 measurement: RWCODE 579 B + 16 B data + 4 B ZP).
-  Only code that flips `RAMWRT` alone may run below `$C000`. The earlier
-  "flat Main RAM inside the 329 B budget" option is withdrawn; the flat
-  budget is not spent on the trampoline at all.
-- **Interrupt policy (Agent 0 decision, A2-559 implementing):** SmartPort
+- **Upcall stub (no-LC split, A2-559 as built — normative):** the LC-resident
+  plan cannot fit: main LC has about **22 B free** before the Phase-5 ProDOS
+  eviction (A2-559 ISR/LC audit), so no 579+ B RWCODE fits there. Adopted
+  instead (Agent 0 decision): **page-1 flip windows** (`$0100–$01FF`, which
+  stay unswitched under `RAMRD` while `ALTZP=0`; reuse maux's `COPYIN`/
+  `COPYOUT` entry shape), **stub logic linked into the Bank-59 image**,
+  **trampoline logic in Main RAM**, and a **512 B Main-RAM bounce buffer**
+  held under `K_NOSWITCH`. The stub drops `RAMRD`/`RAMWRT` to Main (saving
+  the Bank-59 mapping), runs `sp_read_blk512` / `sp_write_blk512` against
+  the bounce buffer, and copies chunk-wise between the buffer and Bank 59.
+  `blkcache_asm.s` (cache banks 60–63 traffic) uses the same stub;
+  concurrent upcalls are impossible (`K_NOSWITCH` is held for the whole
+  downcall).
+- **Residency rule (Agent 0 correction — normative, unchanged in force):**
+  any code that executes while `RAMRD` = aux (upcall stubs, chunk pump,
+  mailbox copy-out) **cannot live in flat RAM below `$C000`**, because
+  instruction fetch follows `RAMRD`. Page-1 (`$0100–$01FF`) satisfies this
+  exactly the way the old `$9xxx` safe zone did, with the added benefit that
+  maux's own `COPYIN`/`COPYOUT` already live there. Only code that flips
+  `RAMWRT` alone may run below `$C000` outside a page-1 window.
+- **Interrupt policy (Agent 0 decision, A2-559 as built):** SmartPort
   firmware calls run with **interrupts enabled** (`SP_MASK_IRQ=0` default;
   `=1` retained as an option); the driver refuses ALTZP/RAMRD/RAMWRT entry
   states, and the caller holds `K_NOSWITCH` (matches A2-543 §2.2(a)).
-  Aux-mapped copies stay masked (`SEI`), in short windows each under one
-  9600-baud byte time (~1,040 cycles), with the Main mapping restored and
-  interrupts re-enabled between chunks. Reference measurements (A2-550, MAME):
-  SmartPort 512 B ≈ 8.8 ms; 1 KiB bank copy ≈ 13.8 ms.
+  Aux-mapped copies stay masked (`SEI`), in **`RW_CHUNK=32`-byte chunks**
+  (642 cycles measured, well under the ~1,040-cycle byte-time bound; 48 B
+  would already reach ~930 + 42 interrupt-entry cycles — too close), with
+  the Main mapping restored and interrupts re-enabled between chunks
+  (`RW_IRQ_GAP=1` default, since maux code always runs with I=1).
+  **maux's ISR does not save/restore `RAMRD`/`RAMWRT`** (A2-559 audit), so no
+  aux-mapped window may run with interrupts open, full stop. Reference
+  measurements (A2-550/A2-559, MAME): SmartPort 512 B ≈ 8.8 ms; 1 KiB bank
+  copy ≈ 13.8 ms; worst masked window 642 cycles (latency max 684 − min 42).
 - Firmware rules the stub must obey: call `$Cn00+($CnFF)+3` (measured `$C775`
   on a2sd; never bare `$Cn00` or `$CnFF`), STATUS `$00` before first READ on
   a unit (unit 0 = host, devices from unit 1 — see vfs.md §2.6 errata), never
@@ -137,23 +158,25 @@ A2-550 is still in flight):
   caller. Error convention: non-zero status byte → the C callback returns
   non-zero → existing `MX_EIO` paths handle it (no new error plumbing).
 
-### 2.3 Byte budget (LC-resident; flat budget untouched)
+### 2.3 Byte budget (no-LC split; flat budget untouched)
 
 | Item | Bytes | Where |
 |---|---|---|
-| Mailbox copy in/out (2 × 16 B) | ~28 | LC stub (split-mapping loop) |
-| Downcall stub (save/map/`JSR`/restore/`RTS`) | ≤ 40 | LC stub |
-| Upcall stub (drop/call/copy/restore) + chunk pump | ≤ 60 | LC stub |
-| Bounded path copy (256 B scan, `EINVAL` past bound) | ~20 | LC stub |
-| 512 B chunk staging buffer | 512 | Bank-59 reserved `$8000+` region |
+| Mailbox copy in/out (2 × 16 B) | ~28 | page-1 flip window (split-mapping loop) |
+| Downcall stub (save/map/`JSR`/restore/`RTS`) | ≤ 40 | Main-RAM trampoline (mapping-neutral code only) |
+| Upcall stub (drop/call/copy/restore) + 32 B chunk pump | per A2-559 measured RWCODE | LC **only if it fits — it does not** (see below); adopted home is split: window code in page 1, stub logic in the Bank-59 image |
+| Bounded path copy (256 B scan, `EINVAL` past bound) | ~20 | page-1 flip window |
+| 512 B bounce buffer | 512 | Main RAM, held under `K_NOSWITCH` |
 | ZP save area (32 B) | 32 | Bank 59 `.data` |
 | `bank59_mbox` (16 B) | 16 | Bank 59 `.noinit` |
-| **LC-resident total (measured components)** | **spblk.s 287 B code + 24 B data; RWCODE 579 B (of which ~200 B alias self-test, now boot-only); mailbox/chunk/path stubs per table above** | LC (A2-550 measured; free-space figures pending A2-559 audit) |
+| **Measured components (A2-550/A2-559)** | spblk.s 287 B code + 24 B data; RWCODE 782 B total (of which ~200 B alias self-test, now boot-only); chunk loop ~90 B of window code | — |
+| **LC free space (A2-559 ISR/LC audit, normative)** | main LC ~22 B free; annex (aux bank 0) ~15.5 KiB but SEI-only; Bank-59's own 16 KiB LC visible only with ALTZP=aux (ruled out by §1.1); flat kernel 329 B free | **Conclusion: no LC home exists pre-eviction — hence the page-1 split above** |
 | **Against the 329 B flat budget** | **0 B** | nothing trampoline-resident stays in flat RAM |
 
 The `$BF10–$BF1F` Main mailbox reservation is deleted (mailbox lives in
-Bank-59 `.noinit`; see §2.1). LC free-space figures are pending the A2-559
-ISR/LC audit — no numbers are invented here.
+Bank-59 `.noinit`; see §2.1). Byte figures for the page-1 split itself are
+marked **pending A2-568** — the split points (window code vs Bank-59 stub
+vs Main trampoline) are decided here; their exact sizes are not.
 
 ## 3. Open-file / refnum table & error translation (zero ABI break)
 

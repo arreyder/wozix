@@ -10,6 +10,12 @@
 - **Conventions:** `MX_OK` = 0 with negative `MX_E*` codes translated by
   `mx_vfs_err` to the §3.2 byte table (`$00/$46/$47/$48/$27/$53` +
   `$EC–$EF`); `__osmaperrno` needs no changes (A2-554 added the 4 lines).
+- **Revalidation (A2-569, against the patched tree `7a1104d`):** the
+  22+2+1+1 wrapper inventory is unchanged (identical sorted wrapper list;
+  the only `procmli.s`/`procmli3.s` deltas are KSTAT telemetry calls and the
+  N19 atomic-write check — no MLI semantic change); `LOAD_BASE $0800`,
+  `FD_STDIN 0`, `FD_DEV_BASE $80` all identical; no wrapper added, removed,
+  or re-semanticised. No correction to §1 required.
 
 ## 1. Wrapper-by-wrapper translation table
 
