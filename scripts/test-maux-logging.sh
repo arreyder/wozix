@@ -83,7 +83,7 @@ done
 
 mame_cmd=( scripts/emu-run.sh -i "$DISK" -o "$WORK/run" -p target -f 3600 \
     -e A2_CAPS=off -e A2_KEY_DELAY=900 -e A2_POST_FRAMES=2400 \
-    -k $'logger -s -t boot hello\rlogger -t boot -f /usr/log/dmesg via-boot\rlogger -f /usr/log/dmesg -n 1\r' )
+    -k $'logger -s -t boot hello\rlogger -t boot -f /usr/log/dmesg via-boot\rdmesg -n 1\r' )
 echo "== MAME 0.285 command (staged disk $DISK) =="
 printf '  %s\n' "${mame_cmd[*]}"
 
@@ -96,4 +96,7 @@ fi
 "${mame_cmd[@]}" >/dev/null
 "$A2SCREEN" "$WORK/run/snap.png" | tee "$WORK/run/screen80.txt"
 grep -q 'apple2e boot: hello' "$WORK/run/screen80.txt" || { echo "test-maux-logging: no logger echo" >&2; exit 1; }
+# dmesg -n 1 must print the line logger wrote to /usr/log/dmesg (A2-517:
+# the old -k ran `logger -f /usr/log/dmesg -n 1`, which never ran dmesg).
+grep -q 'via-boot' "$WORK/run/screen80.txt" || { echo "test-maux-logging: dmesg did not print the boot line" >&2; exit 1; }
 echo "test-maux-logging: PASS"

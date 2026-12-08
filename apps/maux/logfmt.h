@@ -86,7 +86,7 @@ static inline int lf_format_line(char *out, unsigned cap, int pri,
     return snprintf(out, cap, "<%d>%s %s: %s\n", pri, LF_HOST, tag, msg);
 }
 
-/* mkdir the leading directory chain of an absolute path (for /var, /var/log). */
+/* mkdir the leading directory chain of an absolute path (for /usr, /usr/log). */
 static inline void lf_mkparents(const char *file)
 {
     char buf[LF_LINE_MAX];
