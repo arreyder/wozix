@@ -135,7 +135,7 @@ def main(argv=None):
     ap.add_argument("--check-kledger", action="store_true",
                     help="also run scripts/check_kledger.py and fail closed if docs/KLEDGER-TABLE.md is stale")
     a = ap.parse_args(argv)
-    maux = pathlib.Path(a.patched_maux) if a.patched_maux else ROOT / "third_party/src/maux-patched"
+    maux = pathlib.Path(a.patched_maux).resolve() if a.patched_maux else ROOT / "third_party/src/maux-patched"
     rc = check_budget(maux) | check_reservations(maux)
     if rc == 0 and a.check_kledger:
         rc = check_kledger(maux)
