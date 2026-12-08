@@ -49,6 +49,11 @@ int net_close(void);
 int net_listen(unsigned int port, unsigned int *actual_port);
 int net_accept(unsigned int listener_id);
 int net_listen_close(unsigned int listener_id);
+/* inetd.c: select the active conn (accepted id or listener id) and poll one
+ * id without disturbing the active conn. */
+void net_set_conn(unsigned int id);
+unsigned int net_get_conn(void);
+int net_listen_poll(unsigned int id);
 unsigned char net_error(void);
 unsigned long net_frames(void);             /* request frames sent (incl. retries) */
 int net_serial_stats(unsigned *irqs, unsigned *overruns, unsigned *drops);

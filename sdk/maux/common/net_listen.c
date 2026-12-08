@@ -76,3 +76,27 @@ int net_listen_close(unsigned int listener_id)
         return maux_status_error();
     return 0;
 }
+
+/* inetd.c: make an accepted connID (or a listener id) the active connection so
+ * net_read/net_write/net_poll/net_close operate on it. */
+void net_set_conn(unsigned int id)
+{
+    maux_set_conn((unsigned char)(id & 0xFF));
+}
+
+unsigned int net_get_conn(void)
+{
+    return (unsigned int)maux_get_conn();
+}
+
+/* inetd.c: poll one id without disturbing the caller's notion of the active
+ * conn (restores it afterwards). Returns the POLL_* bits, or -1. */
+int net_listen_poll(unsigned int id)
+{
+    unsigned char prev = maux_get_conn();
+    int r;
+    maux_set_conn((unsigned char)(id & 0xFF));
+    r = net_poll();
+    maux_set_conn(prev);
+    return r;
+}

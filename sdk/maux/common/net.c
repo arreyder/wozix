@@ -427,6 +427,18 @@ int maux_net_reply(const unsigned char **out)
     return (int)(rlen - 1);
 }
 
+/* net_listen.c: select the active conn (an accepted connID or a listener id)
+ * so net_read/net_write/net_poll/net_close operate on it. */
+void maux_set_conn(unsigned char id)
+{
+    conn = id;
+}
+
+unsigned char maux_get_conn(void)
+{
+    return conn;
+}
+
 void net_set_timeout(unsigned ticks)
 {
     stream_timeout = ticks ? ticks : STREAM_TIMEOUT;
