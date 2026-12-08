@@ -133,7 +133,7 @@ int pd_readdir(pd_fs_t *fs, const pd_entry_t *dir, uint32_t *pos, pd_entry_t *ou
     }
 }
 
-static int pd_name_eq(const char *a, uint8_t alen, const char *b, uint8_t blen)
+static int pd_name_eq(const char *a, unsigned alen, const char *b, unsigned blen)
 {
     uint8_t i;
     if (alen != blen)
@@ -145,7 +145,7 @@ static int pd_name_eq(const char *a, uint8_t alen, const char *b, uint8_t blen)
 }
 
 static int pd_lookup_in(pd_fs_t *fs, const pd_entry_t *dir, const char *name,
-                        uint8_t nlen, pd_entry_t *out)
+                        unsigned nlen, pd_entry_t *out)
 {
     uint32_t pos = 0;
     pd_entry_t e;
@@ -180,7 +180,7 @@ int pd_lookup(pd_fs_t *fs, const char *path, pd_entry_t *out)
     }
     while (*p) {
         char name[PD_NAME_MAX + 1];
-        uint8_t nlen = 0;
+        unsigned nlen = 0; /* unsigned: a 256-byte component must not wrap */
         int trailing;
         while (*p && *p != '/') {
             if (nlen < PD_NAME_MAX)

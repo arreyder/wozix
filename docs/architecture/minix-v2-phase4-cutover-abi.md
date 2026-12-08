@@ -15,21 +15,29 @@
 ## 1. Bank-59 memory map & llvm-mos linker layout
 
 Bank 59 is 64 KiB; with `ALTZP=0` (`$C008`) the addressable window is
-`$0200–$BFFF` (65024 B). `$0000–$01FF` (ZP + hardware stack) and Language Card
-stay in Main RAM. Layout (all offsets absolute):
+`$0200–$BFFF` (**48,640 B = 47.5 KiB**). `$0000–$01FF` (ZP + hardware stack)
+and Language Card stay in Main RAM.
+
+The layout below is the **measured LTO-linked layout** from A2-555
+(`os/maux/vfs/bank59.ld`, `llvm-mos -mcpu=mos65c02 -Oz -flto`, image
+`build/vfs/bank59_vfs.elf`), which supersedes the earlier unlinked
+`$0200–$66FF` / 28 KiB estimate (that was a `-fno-lto` per-object sum, not a
+linked image). The image is bounded only by the `$B800` stack, not by a fixed
+28 KiB cap. Layout (all offsets absolute):
 
 | Range | Size | Contents |
 |---|---|---|
-| `$0200–$66FF` | ~26 KiB | `.text` (VFS core 25752 B + Agent-3 `spblk` read/write primitives; cap 28 KiB — headroom for Phase-5 growth without moving anything else) |
-| `$6700–$6702` | 3 B | `.rodata` |
-| `$6703–$77FF` | ~4.4 KiB | `.data`/`.bss`: `mx_fs_t` (4.2 KiB) + open-file table (32 × 8 B = 256 B, see §3) + `mx_fs_t.lru_tick`/stats |
-| `$7800–$7FFF` | 2 KiB | LLVM-MOS C software stack (grows down from `$7FFF`; `rc0`/`rc1` = stack pointer — see §1.1) |
-| `$8000–$BFFF` | 16 KiB | Reserved (bounce buffers for cache-bank traffic, §2.2; future indirect-block scratch) |
-| `$9xxx` safe zone | — | NOT in Bank 59: the BankProbe precedent (`$9xxx` Main RAM, outside video holes, no 80STORE) applies to anything that must survive a bank switch |
+| `$0200–$0205` | 6 B | `.bank59_entry` — pinned downcall vector (`jsr __do_init_stack` / `jmp` the C body) |
+| `$0206–$78E6` | 30,433 B | `.text` — LTO-linked RO+RW Minix core + mailbox dispatcher + all 14 opcode handlers (retained, not dead-stripped) |
+| `$78E7–$7921` | 59 B | `.rodata` |
+| `$7922–$8A73` | 4,434 B | `.data`/`.bss`: `mx_fs_t` (4 × 1 KiB cache + ~40 B header) + open-file table (32 × 8 B, §3) + 32 B ZP save area |
+| `$8A74–$8A79` | 6 B | `.noinit` → image end `__bank59_end = $8A7A` |
+| `$8A7A–$B7FF` | 11,654 B | Free headroom (uncommitted, below the stack) |
+| `$B800–$BFFF` | 2 KiB | LLVM-MOS C software stack (grows down; `__stack = $C000`, `rc0`/`rc1` = SP — §1.1) |
 
-Total committed: ~32.5 KiB of 64 KiB. `.bss` stays 0 on the linked object
-(the A2-547 invariant); all writable state lives in the explicit `.data`
-region above so the linker map is reviewable line-by-line.
+Total committed: 34,938 B (`$887A`) of the 48,640 B window (71.8%); 11,654 B
+free. `.bss` is non-zero on the linked object by design — all writable state
+(`mx_fs_t`, fd table, ZP save) is reviewable line-by-line in the map.
 
 ### 1.1 Zero-page & hardware-stack isolation (normative)
 

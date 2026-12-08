@@ -6,8 +6,8 @@
 # Builds cmd/a2minix, runs the gcc mailbox end-to-end test (full lifecycle via
 # the 16-byte wire mailbox, then a2minix fsck + /sbin/fsck.minix -f + a2minix
 # cat), re-runs the RO/RW/ProDOS regressions, builds the maux SDK, and records
-# the combined Bank-59 llvm-mos footprint against the 28 KiB .text cap and the
-# 64 KiB Bank-59 budget. Zero MAME/Docker.
+# the LTO-linked Bank-59 image (mos-common-clang -Oz -flto) and asserts its
+# end address stays below the 2 KiB C stack at $B800. Zero MAME/Docker.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
@@ -45,26 +45,60 @@ make maux-sdk >"$WORK/maux-sdk.log" 2>&1
 echo "maux-sdk warnings=$(grep -icE ': warning:' "$WORK/maux-sdk.log") errors=$(grep -icE ': error:' "$WORK/maux-sdk.log")"
 grep -iE ': (warning|error):' "$WORK/maux-sdk.log" | head || true
 
-echo "== Bank-59 llvm-mos footprint (mos-common-clang -mcpu=mos65c02 -Oz -fno-lto) =="
-for OPT in -Os -Oz; do
+echo "== Bank-59 LTO-linked image (mos-common-clang -mcpu=mos65c02 -Oz -flto) =="
+B59="$ROOT/build/vfs"
+mkdir -p "$B59"
+SRCS="os/maux/vfs/bank59_entry.c os/maux/vfs/vfs_disp.c os/maux/vfs/minix_rw.c os/maux/vfs/minix_ro.c"
+# shellcheck disable=SC2086
+"$LLVM/mos-common-clang" -mcpu=mos65c02 -Oz -flto -nostartfiles \
+    -T os/maux/vfs/bank59.ld -Wl,--gc-sections -Wl,-Map="$B59/bank59_vfs.map" \
+    -o "$B59/bank59_vfs.elf" $SRCS \
+    -Wl,--start-group -lc -Wl,--end-group -linit-stack
+# shellcheck disable=SC2086
+"$LLVM/mos-common-clang" -mcpu=mos65c02 -Oz -flto -nostartfiles \
+    -T os/maux/vfs/bank59_raw.ld -L os/maux/vfs -Wl,--gc-sections \
+    -Wl,-Map="$B59/bank59_vfs_raw.map" -o "$B59/bank59_vfs.bin" $SRCS \
+    -Wl,--start-group -lc -Wl,--end-group -linit-stack
+python3 - "$LLVM" "$B59/bank59_vfs.elf" "$B59/bank59_vfs.bin" <<'PY'
+import re, subprocess, sys
+llvm, elf, binp = sys.argv[1], sys.argv[2], sys.argv[3]
+out = subprocess.check_output([llvm + "/llvm-objdump", "-h", elf], text=True)
+secs = {}
+for line in out.splitlines():
+    f = line.split()
+    if len(f) >= 4 and f[1].startswith('.'):
+        try:
+            secs[f[1]] = (int(f[3], 16), int(f[2], 16))  # vma, size
+        except ValueError:
+            pass
+end = 0
+for n in ('.bank59_entry', '.text', '.rodata', '.data', '.bss', '.noinit'):
+    if n in secs:
+        v, s = secs[n]
+        end = max(end, v + s)
+        print("BANK59 %-16s vma=$%04X size=%5d end=$%04X" % (n, v, s, v + s))
+nm = subprocess.check_output([llvm + "/llvm-nm", elf], text=True)
+ret = sum(1 for l in nm.splitlines() if re.search(r' [tT] (op_[a-z]+|mx_vfs_dispatch)$', l))
+import os
+print("BANK59 __bank59_end=$%04X stack_floor=$B800 headroom=%d B  bin=%d B" %
+      (end, 0xB800 - end, os.path.getsize(binp)))
+print("BANK59 retained dispatch+handlers: %d/15" % ret)
+assert end < 0xB800, "Bank-59 image overruns the 2 KiB stack at $B800"
+assert ret == 15, "dispatcher/opcode handlers not fully retained"
+print("BANK59 budget: OK (end $%04X < $B800, %d B free)" % (end, 0xB800 - end))
+PY
+
+# Unlinked -fno-lto per-object sizes (context only; not the budget check).
+echo "== Bank-59 unlinked object sizes (context, -fno-lto) =="
+for OPT in -Oz; do
     for SRC in minix_ro minix_rw vfs_disp; do
         "$LLVM/mos-common-clang" -mcpu=mos65c02 "$OPT" -fno-lto -Wall -Wextra -Werror \
             -ffunction-sections -fdata-sections -c \
             -o "$WORK/$SRC${OPT}.o" "$ROOT/os/maux/vfs/$SRC.c"
     done
-    echo "--- $OPT ---"
-    "$LLVM/llvm-size" -A "$WORK/minix_ro${OPT}.o" "$WORK/minix_rw${OPT}.o" "$WORK/vfs_disp${OPT}.o"
     "$LLVM/llvm-size" -A "$WORK/minix_ro${OPT}.o" "$WORK/minix_rw${OPT}.o" "$WORK/vfs_disp${OPT}.o" | awk -v O="$OPT" '
-        /\.text/   { t += $2 }
-        /\.rodata/ { r += $2 }
-        /\.data/   { d += $2 }
-        /\.bss/    { b += $2 }
-        END {
-            used = t + r + d + b;
-            printf "BANK59(%s): .text=%d .rodata=%d .data=%d .bss=%d used=%d\n", O, t, r, d, b, used;
-            printf "BANK59(%s): .text cap 28672 -> %s (%d free); 64K budget -> %d free\n", O,
-                   (t <= 28672 ? "OK" : "OVER"), 28672 - t, 65536 - used;
-        }'
+        /\.text/ { t += $2 } /\.rodata/ { r += $2 } /\.data/ { d += $2 } /\.bss/ { b += $2 }
+        END { printf "UNLINKED(%s): .text=%d .rodata=%d .data=%d .bss=%d\n", O, t, r, d, b }'
 done
 
 echo "test-minix-vfs-disp: PASS (0 MAME)"

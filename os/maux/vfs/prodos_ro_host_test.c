@@ -166,6 +166,35 @@ static void check_readdir_root(pd_fs_t *fs)
           "readdir root saw HELLO/BIN/ETC/USR (%d entries)", count);
 }
 
+static void check_long_components(pd_fs_t *fs)
+{
+    char path[400];
+    pd_entry_t e;
+    uint32_t i;
+
+    /* 16-char component: one past the 15-char ProDOS limit */
+    path[0] = '/';
+    for (i = 0; i < 16; ++i)
+        path[1 + i] = 'a';
+    strcpy(path + 17, "/HELLO");
+    CHECK(pd_lookup(fs, path, &e) == PD_ENOENT, "16-char component -> ENOENT");
+
+    /* 256-char component: a wrapping uint8_t nlen would drop it and resolve /HELLO */
+    path[0] = '/';
+    for (i = 0; i < 256; ++i)
+        path[1 + i] = 'a';
+    strcpy(path + 257, "/HELLO");
+    CHECK(pd_lookup(fs, path, &e) == PD_ENOENT, "256-char component -> ENOENT");
+
+    /* 261-char component wraps to 5 == "HELLO": must not match the root file */
+    path[0] = '/';
+    memcpy(path + 1, "HELLO", 5);
+    for (i = 0; i < 256; ++i)
+        path[6 + i] = 'b';
+    path[261] = '\0';
+    CHECK(pd_lookup(fs, path, &e) == PD_ENOENT, "261-char (wraps to 5) -> ENOENT");
+}
+
 int main(int argc, char **argv)
 {
     pdctx_t ctx;
@@ -203,6 +232,7 @@ int main(int argc, char **argv)
     CHECK(pd_lookup(&fs, "/nope", &e) == PD_ENOENT, "missing -> ENOENT");
     CHECK(pd_lookup(&fs, "/HELLO/x", &e) == PD_ENOTDIR, "through file -> ENOTDIR");
     CHECK(pd_lookup(&fs, "BIN", &e) == PD_EINVAL, "relative -> EINVAL");
+    check_long_components(&fs);
 
     check_file(&fs, argv[2], "HELLO");
     check_file(&fs, argv[2], "BIN/MID.BIN");

@@ -1,6 +1,10 @@
 /* vfs_disp.c -- Bank-59 mailbox dispatcher. See vfs_disp.h. Freestanding. */
 #include "vfs_disp.h"
 
+/* Keep the dispatcher and every opcode handler as distinct, retained symbols so
+ * the Bank-59 link can prove none was dead-stripped (A2-555). */
+#define MX_RETAIN __attribute__((noinline, used))
+
 static uint16_t mxm_get16(const mx_mbox_t *m, unsigned off)
 {
     return (uint16_t)((uint16_t)m->b[off] | (uint16_t)((uint16_t)m->b[off + 1] << 8));
@@ -107,7 +111,7 @@ void mx_vfs_set_transport(mx_vfs_state_t *st, mx_read_blk512_fn rfn,
     st->fs.ctx = ctx;
 }
 
-static uint8_t op_mount(mx_vfs_state_t *st, mx_mbox_t *m)
+static MX_RETAIN uint8_t op_mount(mx_vfs_state_t *st, mx_mbox_t *m)
 {
     mx_read_blk512_fn r = st->fs.read_blk512;
     mx_write_blk512_fn w = st->fs.write_blk512;
@@ -124,7 +128,7 @@ static uint8_t op_mount(mx_vfs_state_t *st, mx_mbox_t *m)
     return mx_vfs_err(e);
 }
 
-static uint8_t op_open(mx_vfs_state_t *st, mx_mbox_t *m)
+static MX_RETAIN uint8_t op_open(mx_vfs_state_t *st, mx_mbox_t *m)
 {
     const char *path = mxm_cstr(st, mxm_get16(m, MXM_PTR1));
     uint16_t ino = 0;
@@ -149,7 +153,7 @@ static uint8_t op_open(mx_vfs_state_t *st, mx_mbox_t *m)
     return 0x00u;
 }
 
-static uint8_t op_read(mx_vfs_state_t *st, mx_mbox_t *m)
+static MX_RETAIN uint8_t op_read(mx_vfs_state_t *st, mx_mbox_t *m)
 {
     mx_fd_t *fd = mxm_fd(st, m->b[MXM_REF]);
     mx_inode_t in;
@@ -175,7 +179,7 @@ static uint8_t op_read(mx_vfs_state_t *st, mx_mbox_t *m)
     return 0x00u;
 }
 
-static uint8_t op_write(mx_vfs_state_t *st, mx_mbox_t *m)
+static MX_RETAIN uint8_t op_write(mx_vfs_state_t *st, mx_mbox_t *m)
 {
     mx_fd_t *fd = mxm_fd(st, m->b[MXM_REF]);
     uint32_t len;
@@ -202,7 +206,7 @@ static uint8_t op_write(mx_vfs_state_t *st, mx_mbox_t *m)
     return 0x00u;
 }
 
-static uint8_t op_close(mx_vfs_state_t *st, mx_mbox_t *m)
+static MX_RETAIN uint8_t op_close(mx_vfs_state_t *st, mx_mbox_t *m)
 {
     mx_fd_t *fd = mxm_fd(st, m->b[MXM_REF]);
     if (!fd)
@@ -211,7 +215,7 @@ static uint8_t op_close(mx_vfs_state_t *st, mx_mbox_t *m)
     return 0x00u;
 }
 
-static uint8_t op_seek(mx_vfs_state_t *st, mx_mbox_t *m)
+static MX_RETAIN uint8_t op_seek(mx_vfs_state_t *st, mx_mbox_t *m)
 {
     mx_fd_t *fd = mxm_fd(st, m->b[MXM_REF]);
     if (!fd)
@@ -220,7 +224,7 @@ static uint8_t op_seek(mx_vfs_state_t *st, mx_mbox_t *m)
     return 0x00u;
 }
 
-static uint8_t op_create(mx_vfs_state_t *st, mx_mbox_t *m)
+static MX_RETAIN uint8_t op_create(mx_vfs_state_t *st, mx_mbox_t *m)
 {
     const char *path = mxm_cstr(st, mxm_get16(m, MXM_PTR1));
     uint16_t ino = 0;
@@ -236,7 +240,7 @@ static uint8_t op_create(mx_vfs_state_t *st, mx_mbox_t *m)
     return 0x00u;
 }
 
-static uint8_t op_mkdir(mx_vfs_state_t *st, mx_mbox_t *m)
+static MX_RETAIN uint8_t op_mkdir(mx_vfs_state_t *st, mx_mbox_t *m)
 {
     const char *path = mxm_cstr(st, mxm_get16(m, MXM_PTR1));
     uint16_t ino = 0;
@@ -252,7 +256,7 @@ static uint8_t op_mkdir(mx_vfs_state_t *st, mx_mbox_t *m)
     return 0x00u;
 }
 
-static uint8_t op_unlink(mx_vfs_state_t *st, mx_mbox_t *m)
+static MX_RETAIN uint8_t op_unlink(mx_vfs_state_t *st, mx_mbox_t *m)
 {
     const char *path = mxm_cstr(st, mxm_get16(m, MXM_PTR1));
     if (!st->rw)
@@ -262,7 +266,7 @@ static uint8_t op_unlink(mx_vfs_state_t *st, mx_mbox_t *m)
     return mx_vfs_err(mx_unlink(&st->fs, path));
 }
 
-static uint8_t op_rmdir(mx_vfs_state_t *st, mx_mbox_t *m)
+static MX_RETAIN uint8_t op_rmdir(mx_vfs_state_t *st, mx_mbox_t *m)
 {
     const char *path = mxm_cstr(st, mxm_get16(m, MXM_PTR1));
     if (!st->rw)
@@ -272,7 +276,7 @@ static uint8_t op_rmdir(mx_vfs_state_t *st, mx_mbox_t *m)
     return mx_vfs_err(mx_rmdir(&st->fs, path));
 }
 
-static uint8_t op_rename(mx_vfs_state_t *st, mx_mbox_t *m)
+static MX_RETAIN uint8_t op_rename(mx_vfs_state_t *st, mx_mbox_t *m)
 {
     const char *oldp = mxm_cstr(st, mxm_get16(m, MXM_PTR1));
     const char *newp = mxm_cstr(st, mxm_get16(m, MXM_PTR2));
@@ -283,7 +287,7 @@ static uint8_t op_rename(mx_vfs_state_t *st, mx_mbox_t *m)
     return mx_vfs_err(mx_rename_samedir(&st->fs, oldp, newp));
 }
 
-static uint8_t op_stat(mx_vfs_state_t *st, mx_mbox_t *m)
+static MX_RETAIN uint8_t op_stat(mx_vfs_state_t *st, mx_mbox_t *m)
 {
     const char *path = mxm_cstr(st, mxm_get16(m, MXM_PTR1));
     uint16_t ino = 0;
@@ -302,7 +306,7 @@ static uint8_t op_stat(mx_vfs_state_t *st, mx_mbox_t *m)
     return 0x00u;
 }
 
-static uint8_t op_trunc(mx_vfs_state_t *st, mx_mbox_t *m)
+static MX_RETAIN uint8_t op_trunc(mx_vfs_state_t *st, mx_mbox_t *m)
 {
     mx_fd_t *fd = mxm_fd(st, m->b[MXM_REF]);
     uint32_t size;
@@ -322,7 +326,7 @@ static uint8_t op_trunc(mx_vfs_state_t *st, mx_mbox_t *m)
     return 0x00u;
 }
 
-static uint8_t op_sync(mx_vfs_state_t *st, mx_mbox_t *m)
+static MX_RETAIN uint8_t op_sync(mx_vfs_state_t *st, mx_mbox_t *m)
 {
     (void)m;
     if (!st->rw)
@@ -330,7 +334,7 @@ static uint8_t op_sync(mx_vfs_state_t *st, mx_mbox_t *m)
     return mx_vfs_err(mx_sync(&st->fs));
 }
 
-uint8_t mx_vfs_dispatch(mx_vfs_state_t *st, mx_mbox_t *m)
+MX_RETAIN uint8_t mx_vfs_dispatch(mx_vfs_state_t *st, mx_mbox_t *m)
 {
     if (!st || !m)
         return 0x53u;
