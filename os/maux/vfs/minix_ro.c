@@ -14,13 +14,73 @@ static uint32_t rd32(const uint8_t *p)
          | ((uint32_t)p[3] << 24);
 }
 
+/* Flush one dirty slot via the pair-write ordering rule (2z, then 2z+1). */
+static int mx_flush_slot(mx_fs_t *fs, mx_cache_slot_t *s)
+{
+    if (!s->valid || !s->dirty)
+        return MX_OK;
+    if (!fs->write_blk512)
+        return MX_EROFS;
+    if (fs->write_blk512(fs->ctx, s->zone * (uint32_t)2, s->data) != 0)
+        return MX_EIO;
+    if (fs->write_blk512(fs->ctx, s->zone * (uint32_t)2 + (uint32_t)1,
+                         s->data + MX_BLOCK512) != 0)
+        return MX_EIO;
+    s->dirty = 0;
+    return MX_OK;
+}
+
+int mx_flush(mx_fs_t *fs)
+{
+    int i, rc = MX_OK;
+    if (!fs)
+        return MX_EINVAL;
+    for (i = 0; i < (int)MX_CACHE_SLOTS; ++i) {
+        int e = mx_flush_slot(fs, &fs->cache[i]);
+        if (e != MX_OK)
+            rc = e;
+    }
+    return rc;
+}
+
+static int mx_pick_victim(mx_fs_t *fs)
+{
+    int i, victim = -1;
+    uint8_t lo = 0xFF;
+    for (i = 0; i < (int)MX_CACHE_SLOTS; ++i)
+        if (!fs->cache[i].valid)
+            return i;
+    for (i = 0; i < (int)MX_CACHE_SLOTS; ++i)
+        if (fs->cache[i].age < lo) {
+            lo = fs->cache[i].age;
+            victim = i;
+        }
+    return victim;
+}
+
+static int mx_evict(mx_fs_t *fs, int victim, uint32_t zone)
+{
+    mx_cache_slot_t *s = &fs->cache[victim];
+    int e = mx_flush_slot(fs, s);
+    if (e != MX_OK)
+        return e;
+    if (fs->read_blk512(fs->ctx, zone * (uint32_t)2, s->data) != 0)
+        return MX_EIO;
+    if (fs->read_blk512(fs->ctx, zone * (uint32_t)2 + (uint32_t)1,
+                        s->data + MX_BLOCK512) != 0)
+        return MX_EIO;
+    s->zone = zone;
+    s->valid = 1;
+    s->dirty = 0;
+    s->age = ++fs->lru_tick;
+    fs->cache_misses++;
+    return MX_OK;
+}
+
 /* Load zone into the cache (or hit); returns the 1 KiB slot data or NULL. */
-static const uint8_t *mx_cache_get(mx_fs_t *fs, uint32_t zone)
+const uint8_t *mx_cache_get(mx_fs_t *fs, uint32_t zone)
 {
     int i;
-    int victim = -1;
-    uint8_t lo = 0xFF;
-
     for (i = 0; i < (int)MX_CACHE_SLOTS; ++i) {
         mx_cache_slot_t *s = &fs->cache[i];
         if (s->valid && s->zone == zone) {
@@ -28,29 +88,34 @@ static const uint8_t *mx_cache_get(mx_fs_t *fs, uint32_t zone)
             fs->cache_hits++;
             return s->data;
         }
-        if (!s->valid && victim < 0)
-            victim = i;
     }
-    if (victim < 0) {
-        for (i = 0; i < (int)MX_CACHE_SLOTS; ++i) {
-            if (fs->cache[i].age < lo) {
-                lo = fs->cache[i].age;
-                victim = i;
-            }
+    {
+        int v = mx_pick_victim(fs);
+        if (v < 0 || mx_evict(fs, v, zone) != MX_OK)
+            return (const uint8_t *)0;
+        return fs->cache[v].data;
+    }
+}
+
+/* Writable variant: marks the slot dirty so mx_flush writes it back. */
+uint8_t *mx_cache_get_mut(mx_fs_t *fs, uint32_t zone)
+{
+    int i;
+    for (i = 0; i < (int)MX_CACHE_SLOTS; ++i) {
+        mx_cache_slot_t *s = &fs->cache[i];
+        if (s->valid && s->zone == zone) {
+            s->age = ++fs->lru_tick;
+            s->dirty = 1;
+            fs->cache_hits++;
+            return s->data;
         }
     }
     {
-        mx_cache_slot_t *s = &fs->cache[victim];
-        if (fs->read_blk512(fs->ctx, zone * (uint32_t)2, s->data) != 0)
-            return (const uint8_t *)0;
-        if (fs->read_blk512(fs->ctx, zone * (uint32_t)2 + (uint32_t)1,
-                            s->data + MX_BLOCK512) != 0)
-            return (const uint8_t *)0;
-        s->zone = zone;
-        s->valid = 1;
-        s->age = ++fs->lru_tick;
-        fs->cache_misses++;
-        return s->data;
+        int v = mx_pick_victim(fs);
+        if (v < 0 || mx_evict(fs, v, zone) != MX_OK)
+            return (uint8_t *)0;
+        fs->cache[v].dirty = 1;
+        return fs->cache[v].data;
     }
 }
 
@@ -62,9 +127,12 @@ int mx_mount(mx_fs_t *fs, mx_read_blk512_fn read_fn, void *ctx)
     if (!fs || !read_fn)
         return MX_EINVAL;
     fs->read_blk512 = read_fn;
+    fs->write_blk512 = (mx_write_blk512_fn)0;
     fs->ctx = ctx;
-    for (i = 0; i < (int)MX_CACHE_SLOTS; ++i)
+    for (i = 0; i < (int)MX_CACHE_SLOTS; ++i) {
         fs->cache[i].valid = 0;
+        fs->cache[i].dirty = 0;
+    }
     fs->lru_tick = 0;
     fs->cache_hits = 0;
     fs->cache_misses = 0;

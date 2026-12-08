@@ -34,11 +34,17 @@
 #define MX_EPERM    (-1)
 #define MX_ENOENT   (-2)
 #define MX_EIO      (-5)
-#define MX_EINVAL  (-22)
+#define MX_EEXIST  (-17)
 #define MX_ENOTDIR (-20)
+#define MX_EISDIR  (-21)
+#define MX_EINVAL  (-22)
+#define MX_ENOSPC  (-28)
+#define MX_EROFS   (-30)
+#define MX_ENOTEMPTY (-39)
 
-/* 512-byte SmartPort block read. Return 0 on success, non-zero on failure. */
+/* 512-byte SmartPort block read/write. Return 0 on success, non-zero else. */
 typedef int (*mx_read_blk512_fn)(void *ctx, uint32_t blk512, uint8_t *buf512);
+typedef int (*mx_write_blk512_fn)(void *ctx, uint32_t blk512, const uint8_t *buf512);
 
 /* 64-byte Minix v2 inode. */
 typedef struct {
@@ -63,13 +69,15 @@ typedef struct {
 typedef struct {
     uint32_t zone;   /* absolute zone number */
     uint8_t  valid;
+    uint8_t  dirty;  /* needs writeback before eviction */
     uint8_t  age;    /* LRU stamp */
-    uint8_t  pad[2];
+    uint8_t  pad;
     uint8_t  data[MX_ZONE_SIZE]; /* the 1 KiB cached zone */
 } mx_cache_slot_t;
 
 typedef struct {
     mx_read_blk512_fn read_blk512;
+    mx_write_blk512_fn write_blk512; /* NULL for read-only mounts */
     void *ctx;
 
     /* superblock fields we need (zone 1) */
@@ -110,6 +118,13 @@ int32_t mx_read(mx_fs_t *fs, const mx_inode_t *ino, uint32_t offset, void *buf, 
 
 /* Absolute zone backing logical block (0 = hole / out of supported depth). */
 uint32_t mx_zone_at(mx_fs_t *fs, const mx_inode_t *ino, uint32_t block);
+
+/* Shared LRU-cache primitives (used by the RW core in minix_rw.c).
+ * mx_cache_get never dirties a slot; mx_cache_get_mut marks it dirty and
+ * flushes a dirty victim before reuse. mx_flush writes all dirty zones. */
+const uint8_t *mx_cache_get(mx_fs_t *fs, uint32_t zone);
+uint8_t *mx_cache_get_mut(mx_fs_t *fs, uint32_t zone);
+int mx_flush(mx_fs_t *fs);
 
 static inline int mx_is_dir(const mx_inode_t *in) {
     return (in->mode & MX_IFMT) == MX_IFDIR;
