@@ -101,6 +101,19 @@ static void obs_sample_row(char *buf, unsigned cap, const obs_snap *a, const obs
 /* Factored for the host test (A2-640): the test links this TU with stubbed
  * SYS_KSTAT and calls iotop_run() directly, asserting the exact batch
  * output for -b -n 1/2/3. The target still enters through main below. */
+/* The one diagnostic for a SYS_KSTAT sample that fails mid-run (A2-644:
+ * the pre-loop sample and the in-loop one printed the same block twice). */
+static int obs_snap_gone(int err)
+{
+    char num[12];
+
+    fputs("iotop: SYS_KSTAT went away (errno ", stderr);
+    obs_fmt_u32(num, sizeof num, (uint32_t)err);
+    fputs(num, stderr);
+    fputs(")\n", stderr);
+    return 1;
+}
+
 int iotop_run(int argc, char *argv[])
 {
     unsigned long secs = 1;
@@ -152,13 +165,8 @@ int iotop_run(int argc, char *argv[])
      * snapshots cur from the second iteration on, so without this the
      * first row (and, via prev = cur, the second) read uninitialised
      * stack. The first row keeps showing since-boot totals (A2-631). */
-    if (obs_snapshot(&cur) < 0) {
-        fputs("iotop: SYS_KSTAT went away (errno ", stderr);
-        obs_fmt_u32(num, sizeof num, (uint32_t)errno);
-        fputs(num, stderr);
-        fputs(")\n", stderr);
-        return 1;
-    }
+    if (obs_snapshot(&cur) < 0)
+        return obs_snap_gone(errno);
     if (!batch)
         fputs("\033[2J\033[H", stdout);
 
@@ -178,13 +186,8 @@ int iotop_run(int argc, char *argv[])
             if (r < 0)                                /* no SYS_POLL: sleep */
                 sleep((unsigned)secs);
         }
-        if (iter > 0 && obs_snapshot(&cur) < 0) {
-            fputs("iotop: SYS_KSTAT went away (errno ", stderr);
-            obs_fmt_u32(num, sizeof num, (uint32_t)errno);
-            fputs(num, stderr);
-            fputs(")\n", stderr);
-            return 1;
-        }
+        if (iter > 0 && obs_snapshot(&cur) < 0)
+            return obs_snap_gone(errno);
 
         window = (iter == 0) ? cur.ticks : obs_delta(cur.ticks, prev.ticks);
         obs_sample_row(row, sizeof row, &prev, &cur, iter == 0 ? 1 : 0);
