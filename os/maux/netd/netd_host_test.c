@@ -1,0 +1,330 @@
+/* netd_host_test.c -- host unit tests for the A2-663 Batch B cores.
+ *
+ *   gcc -std=c99 -Wall -Wextra -Werror -O2 -I os/maux/netd -I apps/maux \
+ *       os/maux/netd/netd_host_test.c os/maux/netd/host_test.c... no: the
+ *       cores are header-only, so only the three Batch A .c files are linked.
+ *
+ * Covers netd_ipc (conf/stat/req/tap), ifconfig, dns_core (compression
+ * pointers and malformed bounds), a2dump_core (ICMP/UDP/TCP) and an
+ * end-to-end framed ICMP ping + UDP echo + DNS pipeline over the framer.
+ */
+#include <stdio.h>
+#include <string.h>
+
+#include "netd_ipc.h"
+#include "dns_core.h"
+#include "a2dump_core.h"
+#include "slip_crc.h"
+#include "ipv4_core.h"
+#include "../../apps/maux/ifconfig_core.h"
+
+static int checks, fails;
+
+static void check(int cond, const char *what)
+{
+    ++checks;
+    if (!cond) {
+        ++fails;
+        printf("FAIL: %s\n", what);
+    } else {
+        printf("ok: %s\n", what);
+    }
+}
+
+static void test_ipc(void)
+{
+    netd_conf c, c2;
+    netd_stat st, st2;
+    netd_req r, r2;
+    char b[1024], t[512];
+    ip4_addr a;
+    int n;
+
+    check(ip4_parse_dotted("198.51.100.2", &a) && a == IP4_A2, "ipc: a valid quad parses");
+    check(ip4_parse_dotted("255.255.255.0", &a) && a == 0xFFFFFF00u, "ipc: a mask parses");
+    check(!ip4_parse_dotted("10.77.0.256", &a), "ipc: 256 is rejected");
+    check(!ip4_parse_dotted("10.77.0", &a), "ipc: three parts are rejected");
+    check(!ip4_parse_dotted("10.77.0.2.5", &a), "ipc: five parts are rejected");
+    check(!ip4_parse_dotted("", &a), "ipc: empty is rejected");
+    check(!ip4_parse_dotted(".1.2.3", &a), "ipc: a leading dot is rejected");
+    check(!ip4_parse_dotted("1.2.3.", &a), "ipc: a trailing dot is rejected");
+    check(!ip4_parse_dotted("1.2.3.x", &a), "ipc: a non-digit is rejected");
+    n = ip4_format_dotted(IP4_PEER, b, sizeof b);
+    check(n == 9 && strcmp(b, "198.51.100.1") == 0, "ipc: the format is exact");
+
+    netd_conf_default(&c);
+    n = netd_conf_format(&c, b, sizeof b);
+    check(n > 0 && strstr(b, "ip 198.51.100.2") && strstr(b, "mtu 576"), "ipc: conf format");
+    netd_conf_default(&c2);
+    check(netd_conf_parse(b, n, &c2) == 5, "ipc: every conf key is set");
+    check(c2.ip == c.ip && c2.mask == c.mask && c2.gw == c.gw && c2.dns == c.dns && c2.mtu == c.mtu,
+          "ipc: the conf round trip is exact");
+    netd_conf_default(&c2);
+    c2.ip = 0x01010101u;
+    n = netd_conf_parse("ip 203.0.113.7\nmtu 999\nweird stuff\ndns 203.0.113.6\n", 44, &c2);
+    check(n == 2 && c2.ip == 0xCB007107u && c2.dns == 0xCB007106u && c2.mtu == 576,
+          "ipc: a malformed MTU leaves the field alone and unknown keys are ignored");
+
+    netd_stat_zero(&st);
+    st.rx_packets = 7; st.tx_bytes = 1234; st.crc_errors = 2; st.vj_compressed = 5;
+    n = netd_stat_format(&st, b, sizeof b);
+    netd_stat_zero(&st2);
+    check(netd_stat_parse(b, n, &st2) == 8, "ipc: stat keys parsed");
+    check(st2.rx_packets == 7 && st2.tx_bytes == 1234 && st2.crc_errors == 2 &&
+          st2.vj_compressed == 5, "ipc: the stat round trip is exact");
+
+    memset(&r, 0, sizeof r);
+    r.kind = NETD_REQ_PING; r.dst = IP4_PEER; r.id = 4660; r.seq = 3;
+    n = netd_req_format(&r, t, sizeof t);
+    check(n > 0 && strcmp(t, "ping 198.51.100.1 4660 3\n") == 0, "ipc: a ping request formats");
+    check(netd_req_parse(t, n, &r2) == 1 && r2.kind == NETD_REQ_PING &&
+          r2.id == 4660 && r2.seq == 3, "ipc: a ping request parses");
+    memset(&r, 0, sizeof r);
+    r.kind = NETD_REQ_UDP; r.dst = IP4_PEER; r.sport = 40000; r.dport = 53;
+    r.payload[0] = 0xAB; r.payload[1] = 0x00; r.plen = 2;
+    n = netd_req_format(&r, t, sizeof t);
+    check(n > 0 && strstr(t, "udp 198.51.100.1 40000 53 ab00"), "ipc: a udp request formats");
+    check(netd_req_parse(t, n, &r2) == 1 && r2.dport == 53 && r2.plen == 2 && r2.payload[0] == 0xAB,
+          "ipc: a udp request parses");
+    check(netd_req_parse("udp 198.51.100.1 1 2 zz", 20, &r2) == 0, "ipc: bad hex is rejected");
+    check(netd_req_parse("ping 999.1.1.1 1 1", 17, &r2) == 0, "ipc: a bad address is rejected");
+    check(netd_req_parse("nosuch 1", 8, &r2) == 0, "ipc: an unknown request is rejected");
+
+    {
+        unsigned char pkt[8];
+        int i, off = 0, tx = 0, plen = sizeof pkt;
+        for (i = 0; i < 8; i++) pkt[i] = (unsigned char)(i * 17);
+        n = netd_tap_line(0, pkt, 8, b, sizeof b);
+        check(n > 0 && strncmp(b, "RX 00", 5) == 0, "ipc: a tap line is tagged");
+        check(netd_tap_next(b, n, &off, &tx, pkt, &plen) == 1 && plen == 8 && tx == 0 &&
+              pkt[7] == 119, "ipc: a tap line round-trips");
+    }
+}
+
+static void test_ifconfig(void)
+{
+    netd_conf c;
+    netd_stat st;
+    char b[512], *argv[6];
+    int n;
+
+    netd_conf_default(&c);
+    argv[0] = (char *)"sl0"; argv[1] = (char *)"198.51.100.9"; argv[2] = (char *)"netmask";
+    argv[3] = (char *)"255.0.0.0"; argv[4] = (char *)"mtu"; argv[5] = (char *)"240";
+    check(ifc_apply(&c, 6, argv) == 0, "ifconfig: a full set applies");
+    check(c.ip == 0xC6336409u && c.mask == 0xFF000000u && c.mtu == 240, "ifconfig: values applied");
+    argv[1] = (char *)"10.77.0.300";
+    check(ifc_apply(&c, 2, argv) == 2, "ifconfig: a bad address is refused");
+    argv[1] = (char *)"198.51.100.9"; argv[2] = (char *)"mtu"; argv[3] = (char *)"999";
+    check(ifc_apply(&c, 4, argv) == 2, "ifconfig: an out-of-range MTU is refused");
+    argv[2] = (char *)"nosuch";
+    check(ifc_apply(&c, 4, argv) == 1, "ifconfig: an unknown keyword is not recognised");
+
+    netd_stat_zero(&st);
+    check(ifc_vjhc_pct(&st) == 0, "ifconfig: no VJHC traffic is 0%");
+    st.vj_compressed = 6; st.vj_uncompressed = 2;
+    check(ifc_vjhc_pct(&st) == 75, "ifconfig: 6 of 8 compressed is 75%");
+    netd_conf_default(&c);
+    st.rx_packets = 1; st.tx_packets = 2; st.crc_errors = 3;
+    n = ifc_format(&c, &st, NETD_TAP_PATH, 0, b, sizeof b);
+    check(n > 0 && strstr(b, "sl0") && strstr(b, "inet 198.51.100.2") &&
+          strstr(b, "netmask 255.255.255.0") && strstr(b, "mtu 576"), "ifconfig: the display");
+    check(strstr(b, "CRC errors 3") && strstr(b, "tap off"), "ifconfig: counters and tap state");
+    n = ifc_format(&c, &st, NETD_TAP_PATH, 1, b, sizeof b);
+    check(n > 0 && strstr(b, "tap on") && strstr(b, NETD_TAP_PATH), "ifconfig: the tap path is shown");
+}
+
+static void test_dns(void)
+{
+    unsigned char q[256], rep[256];
+    dns_reply r;
+    char name[DNS_MAX_NAME];
+    int n, next;
+
+    n = dns_encode_name("example.com", q, sizeof q);
+    check(n == 13 && q[0] == 7 && memcmp(q + 1, "example", 7) == 0 && q[8] == 3, "dns: a name encodes");
+    check(dns_encode_name("", q, sizeof q) < 0, "dns: an empty name is refused");
+    check(dns_encode_name("a..b", q, sizeof q) < 0, "dns: an empty label is refused");
+    check(dns_encode_name(".leading", q, sizeof q) < 0, "dns: a leading dot is refused");
+    check(dns_encode_name("trailing.", q, sizeof q) < 0, "dns: a trailing dot is refused");
+    {
+        char longl[80];
+        memset(longl, 'a', 64); longl[64] = '\0';
+        check(dns_encode_name(longl, q, sizeof q) < 0, "dns: a 64-byte label is refused");
+    }
+    n = dns_build_query("a.bc", 0x1234, q, sizeof q);
+    check(n == 12 + 6 + 4, "dns: the query length is right");
+    check(q[0] == 0x12 && q[1] == 0x34 && q[2] == 0x01 && q[5] == 1, "dns: header id and RD/QD");
+    check(q[n - 4] == 0 && q[n - 3] == 1 && q[n - 2] == 0 && q[n - 1] == 1, "dns: QTYPE A / QCLASS IN");
+
+    /* a synthetic reply: header, one question (pointing back with 0xC0), one
+     * A answer whose name is also a compression pointer. */
+    memset(rep, 0, sizeof rep);
+    n = dns_build_query("a.bc", 0x1234, rep, sizeof rep);
+    rep[2] = 0x81; rep[3] = 0x80;        /* QR=1, RD=1, RA=1, rcode=0 */
+    rep[6] = 0; rep[7] = 1;              /* ANCOUNT = 1 */
+    rep[n + 0] = 0xC0; rep[n + 1] = 0x0C; /* A record name -> the question name */
+    rep[n + 2] = 0; rep[n + 3] = 1;      /* TYPE A */
+    rep[n + 4] = 0; rep[n + 5] = 1;      /* CLASS IN */
+    rep[n + 6] = 0; rep[n + 7] = 0; rep[n + 8] = 0; rep[n + 9] = 60;
+    rep[n + 10] = 0; rep[n + 11] = 4;    /* RDLENGTH 4 */
+    rep[n + 12] = 10; rep[n + 13] = 77; rep[n + 14] = 0; rep[n + 15] = 5;
+    check(dns_parse_reply(rep, n + 16, &r) == 0, "dns: a reply with pointers parses");
+    check(r.id == 0x1234 && r.ancount == 1 && r.rcode == 0, "dns: id/ancount/rcode");
+    check(r.naddrs == 1 && r.addrs[0] == 0xC6336405u, "dns: the A record address");
+    check(strcmp(r.qname, "a.bc") == 0, "dns: the question name was decompressed");
+    rep[3] = 3;                          /* NXDOMAIN */
+    check(dns_parse_reply(rep, n + 16, &r) == 0 && r.rcode == 3, "dns: a nonzero rcode is reported");
+    rep[3] = 0;
+    check(dns_parse_reply(rep, 10, &r) < 0, "dns: a short message is refused");
+    rep[n + 0] = 0xC0; rep[n + 1] = (unsigned char)(n + 0);   /* points at itself */
+    check(dns_parse_reply(rep, n + 16, &r) < 0, "dns: a self-referential pointer is refused");
+    rep[n + 0] = 0xC0; rep[n + 1] = 0xFF;                     /* beyond the message */
+    check(dns_parse_reply(rep, n + 16, &r) < 0, "dns: an out-of-range pointer is refused");
+    rep[n + 0] = 0xC0; rep[n + 1] = 0x0C;
+    rep[2] = 0x01;                       /* QR = 0: not a reply */
+    check(dns_parse_reply(rep, n + 16, &r) < 0, "dns: a query is not a reply");
+    check(dns_read_name((const unsigned char *)"", 0, 0, name, sizeof name, &next) < 0,
+          "dns: a name at the end of the buffer is refused");
+}
+
+static void test_a2dump(void)
+{
+    unsigned char pkt[128];
+    char line[128];
+    int n, i;
+
+    for (i = 0; i < 128; i++) pkt[i] = 0;
+    pkt[0] = 0x45; pkt[9] = IP4_PROTO_ICMP;
+    pkt[12] = 10; pkt[13] = 77; pkt[14] = 0; pkt[15] = 1;
+    pkt[16] = 10; pkt[17] = 77; pkt[18] = 0; pkt[19] = 2;
+    pkt[20] = IP4_ICMP_ECHO; pkt[21] = 0;
+    pkt[24] = 0x12; pkt[25] = 0x34; pkt[26] = 0; pkt[27] = 3;
+    n = a2dump_format(pkt, 28, line, sizeof line);
+    check(n > 0 && strcmp(line, "IP 198.51.100.1 > 198.51.100.2 icmp echo request id=4660 seq=3 len=8") == 0,
+          "a2dump: an echo request line");
+    pkt[20] = IP4_ICMP_ECHO_REPLY;
+    n = a2dump_format(pkt, 28, line, sizeof line);
+    check(n > 0 && strstr(line, "icmp echo reply"), "a2dump: an echo reply line");
+
+    pkt[9] = IP4_PROTO_UDP;
+    pkt[20] = 0; pkt[21] = 53; pkt[22] = 0x9C; pkt[23] = 0x40;
+    n = a2dump_format(pkt, 28, line, sizeof line);
+    check(n > 0 && strcmp(line, "IP 198.51.100.1 > 198.51.100.2 udp 53 > 40000 len=8") == 0,
+          "a2dump: a udp line");
+
+    pkt[9] = IP4_PROTO_TCP;
+    pkt[20] = 0x9C; pkt[21] = 0x40; pkt[22] = 0; pkt[23] = 23;
+    pkt[24] = 0; pkt[25] = 0; pkt[26] = 0x01; pkt[27] = 0x00;
+    pkt[28] = 0; pkt[29] = 0; pkt[30] = 0x02; pkt[31] = 0x00;
+    pkt[32] = 0x50; pkt[33] = 0x18;
+    n = a2dump_format(pkt, 40, line, sizeof line);
+    check(n > 0 && strcmp(line, "IP 198.51.100.1 > 198.51.100.2 tcp 40000 > 23 [ACK,PSH] seq=256 ack=512 len=0") == 0,
+          "a2dump: a tcp line with flags");
+    pkt[33] = 0x02;
+    n = a2dump_format(pkt, 40, line, sizeof line);
+    check(n > 0 && strstr(line, "[SYN]"), "a2dump: the SYN flag");
+    pkt[33] = 0x00;
+    n = a2dump_format(pkt, 40, line, sizeof line);
+    check(n > 0 && strstr(line, "[none]"), "a2dump: no flags");
+
+    pkt[9] = 47;
+    n = a2dump_format(pkt, 40, line, sizeof line);
+    check(n > 0 && strstr(line, "proto 47"), "a2dump: an unknown protocol");
+    pkt[0] = 0x65;
+    n = a2dump_format(pkt, 40, line, sizeof line);
+    check(n > 0 && strstr(line, "malformed"), "a2dump: a non-IPv4 packet is flagged");
+    pkt[0] = 0x45;
+    n = a2dump_format(pkt, 10, line, sizeof line);
+    check(n > 0 && strstr(line, "malformed"), "a2dump: a short packet is flagged");
+}
+
+/* End to end over the framer: an ICMP ping, a UDP echo and a DNS query arrive
+ * as framed bytes, are decompressed/dispatched by the same code netd runs, and
+ * the reply (if any) is framed again for the peer. */
+static void test_e2e(void)
+{
+    ip4_core ip;
+    unsigned char dat[600], fr[700];
+    unsigned char reply[600];
+    unsigned char icmp_payload[8];
+    slip_rx rx;
+    int n, frn, i, rc, blen = 0, replylen;
+
+    ip4_init(&ip, IP4_A2, 0xFFFFFF00u, IP4_PEER, 576);
+    for (i = 0; i < 8; i++)
+        icmp_payload[i] = (unsigned char)('A' + i);
+
+    /* --- inbound ICMP echo request, framed --- */
+    n = ip4_build(&ip, IP4_PEER, IP4_A2, IP4_PROTO_ICMP, 16, 0, 64, dat, sizeof dat);
+    dat[20] = IP4_ICMP_ECHO; dat[21] = 0;
+    dat[22] = 0; dat[23] = 0;
+    dat[24] = 0xBE; dat[25] = 0xEF; dat[26] = 0; dat[27] = 9;
+    for (i = 0; i < 8; i++)
+        dat[28 + i] = icmp_payload[i];
+    { unsigned short ck = ip_checksum(dat + 20, 16); dat[22] = (unsigned char)(ck >> 8); dat[23] = (unsigned char)ck; }
+    frn = slip_encode(SLIP_T_IPV4, dat, 20 + 16, fr, sizeof fr);
+    check(frn > 0, "e2e: the ping frame encodes");
+    slip_rx_init(&rx);
+    rc = 0;
+    for (i = 0; i < frn; i++) {
+        int r = slip_rx_byte(&rx, fr[i]);
+        if (r == 1) {
+            rc = 1;
+            blen = slip_rx_payload_len(&rx);
+            memcpy(dat, slip_rx_payload(&rx), (size_t)blen);
+        }
+    }
+    check(rc == 1 && rx.type == SLIP_T_IPV4 && blen == 36, "e2e: the ping frame decodes");
+    replylen = ip4_handle(&ip, dat, blen, reply, sizeof reply);
+    check(replylen == 36, "e2e: the daemon answers the ping");
+    check(reply[20] == IP4_ICMP_ECHO_REPLY && memcmp(reply + 28, icmp_payload, 8) == 0,
+          "e2e: the reply echoes the payload");
+    n = slip_encode(SLIP_T_IPV4, reply, replylen, fr, sizeof fr);
+    check(n > 0, "e2e: the reply frames");
+    check(ip.tx == 1 && ip.icmp_tx == 1, "e2e: the daemon counted the reply");
+
+    /* --- inbound UDP echo on port 7 --- */
+    n = ip4_send_udp(&ip, IP4_A2, 1234, IP4_UDP_ECHO, icmp_payload, 8, dat, sizeof dat);
+    replylen = ip4_handle(&ip, dat, n, reply, sizeof reply);
+    check(replylen == n, "e2e: the daemon answers the UDP echo");
+    check(((unsigned)reply[20] << 8 | reply[21]) == IP4_UDP_ECHO &&
+          ((unsigned)reply[22] << 8 | reply[23]) == 1234, "e2e: the UDP ports are swapped");
+    n = slip_encode(SLIP_T_IPV4, reply, replylen, fr, sizeof fr);
+    check(n > 0, "e2e: the UDP reply frames");
+
+    /* --- inbound DNS query: delivered, deliberately not answered --- */
+    {
+        unsigned char q[512];
+        int qn = dns_build_query("example.com", 0x4242, q, sizeof q);
+        unsigned long before = ip.udp_rx;
+        n = ip4_send_udp(&ip, IP4_A2, 40000, IP4_UDP_DNS, q, qn, dat, sizeof dat);
+        frn = slip_encode(SLIP_T_IPV4, dat, n, fr, sizeof fr);
+        check(frn > 0, "e2e: the DNS query frames");
+        replylen = ip4_handle(&ip, dat, n, reply, sizeof reply);
+        check(replylen == 0 && ip.udp_rx == before + 1,
+              "e2e: the DNS query is received and not answered");
+    }
+
+    /* --- the tap line round trip the tools use --- */
+    {
+        char line[512], all[1024];
+        unsigned char out[600];
+        int off = 0, tx = 0, plen = (int)sizeof out;
+        n = netd_tap_line(0, dat, 28, line, sizeof line);
+        snprintf(all, sizeof all, "%s", line);
+        check(netd_tap_next(all, (int)strlen(all), &off, &tx, out, &plen) == 1 &&
+              plen == 28 && out[9] == IP4_PROTO_UDP, "e2e: the tap line carries a datagram");
+    }
+}
+
+int main(void)
+{
+    test_ipc();
+    test_ifconfig();
+    test_dns();
+    test_a2dump();
+    test_e2e();
+    printf("ip_serial_tools: %d checks, %d failures\n", checks, fails);
+    return fails ? 1 : 0;
+}

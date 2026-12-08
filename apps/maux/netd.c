@@ -1,0 +1,235 @@
+/* netd -- userland IP-over-Serial daemon (A2-663).
+ *
+ *   netd [-d <dev>] [-n <rounds>] [-t]
+ *
+ * Runs in one RamWorks bank over /dev/ttya0 (or any byte device/FIFO via -d),
+ * linking the A2-661 cores (slip_crc + vjhc + ipv4_core) and reading/writing
+ * its state as text under /var/run so ifconfig/route/nslookup/a2dump work with
+ * 0 new syscalls (see os/maux/netd/netd_ipc.h). It answers ICMP Echo and UDP
+ * port 7, delivers anything else, and sends what it finds in /var/run/netd.req
+ * (consuming the file). With -t it appends "RX/TX <hex>" lines to
+ * /var/run/netd.tap, bounded to the last NETD_TAP_KEEP lines.
+ *
+ * -n <rounds> stops after that many read timeouts/rounds, which is what the
+ * host loopback test uses; without it the daemon runs until it is killed.
+ */
+#include <errno.h>
+#include <fcntl.h>
+#include <kstat.h>
+#include <maux.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "../../os/maux/netd/slip_crc.h"
+#include "../../os/maux/netd/vjhc.h"
+#include "../../os/maux/netd/ipv4_core.h"
+#include "../../os/maux/netd/netd_ipc.h"
+
+#define NETD_FRAME_MAX 600
+#define NETD_TAP_KEEP  64
+
+static slip_rx rx;
+static vjhc_comp comp;
+static vjhc_decomp decomp;
+static ip4_core ip;
+static netd_stat stat;
+static netd_conf conf;
+static unsigned char fbuf[NETD_FRAME_MAX];
+static unsigned long tap_lines;
+
+static int read_file(const char *path, char *buf, int cap)
+{
+    int fd = open(path, O_RDONLY), n = 0;
+    if (fd < 0)
+        return -1;
+    n = read(fd, buf, (unsigned)cap - 1);
+    close(fd);
+    if (n < 0)
+        return -1;
+    buf[n] = '\0';
+    return n;
+}
+
+static void write_file(const char *path, const char *buf, int len)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0)
+        return;
+    (void)write(fd, buf, (unsigned)len);
+    close(fd);
+}
+
+/* The tap is one line per datagram. It is appended with O_APPEND (no read
+ * buffer) and re-created once it passes NETD_TAP_KEEP lines' worth of bytes,
+ * so the file stays bounded without loading it into RAM. */
+static unsigned long tap_bytes;
+
+static void tap_write(int tx, const unsigned char *pkt, int len)
+{
+    static char line[NETD_TAP_MAXLEN];
+    int n, fd;
+
+    if (!tap_lines)
+        return;
+    n = netd_tap_line(tx, pkt, len, line, sizeof line);
+    if (n <= 0)
+        return;
+    if (tap_bytes + (unsigned long)n > (unsigned long)NETD_TAP_MAXLEN * (unsigned long)NETD_TAP_KEEP) {
+        fd = open(NETD_TAP_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0)
+            close(fd);
+        tap_bytes = 0;
+    }
+    fd = open(NETD_TAP_PATH, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0)
+        return;
+    (void)write(fd, line, (unsigned)n);
+    close(fd);
+    tap_bytes += (unsigned long)n;
+}
+
+static void service(int tx_dev, unsigned char type, const unsigned char *body, int blen)
+{
+    int reply;
+
+    if (type == SLIP_T_CREDIT)
+        return;
+    if (type == SLIP_T_IPV4 || type == SLIP_T_COMPRESSED_TCP ||
+        type == SLIP_T_UNCOMPRESSED_TCP) {
+        static unsigned char pkt[NETD_FRAME_MAX];
+        static unsigned char obody[NETD_FRAME_MAX];
+        int plen = blen;
+        stat.rx_packets++;
+        stat.rx_bytes += (unsigned long)blen;
+        if (type == SLIP_T_IPV4) {
+            memcpy(pkt, body, (size_t)blen);
+        } else {
+            int rc;
+            if (type == SLIP_T_UNCOMPRESSED_TCP)
+                stat.vj_uncompressed++;
+            else
+                stat.vj_compressed++;
+            rc = vjhc_decompress(&decomp, type, body, blen, pkt, sizeof pkt);
+            if (rc == VJHC_ERR_TOSS || rc == VJHC_ERR_BAD) {
+                stat.crc_errors++;
+                return;
+            }
+            if (rc < 0)
+                return;
+            plen = rc;
+        }
+        tap_write(0, pkt, plen);
+        reply = ip4_handle(&ip, pkt, plen, obody, sizeof obody);
+        if (reply > 0) {
+            int olen = 0;
+            olen = slip_encode(SLIP_T_IPV4, obody, reply, fbuf, sizeof fbuf);
+            if (olen > 0) {
+                (void)write(tx_dev, fbuf, (unsigned)olen);
+                stat.tx_packets++;
+                stat.tx_bytes += (unsigned long)olen;
+                tap_write(1, obody, reply);
+            }
+        }
+    }
+}
+
+static int send_request(int dev)
+{
+    static char text[2048];
+    static unsigned char pkt[NETD_FRAME_MAX];
+    int n = read_file(NETD_REQ_PATH, text, sizeof text);
+    netd_req r;
+    int plen;
+
+    if (n <= 0)
+        return 0;
+    if (!netd_req_parse(text, n, &r)) {
+        write_file(NETD_REQ_PATH, "", 0);   /* consume what we could not parse */
+        return 0;
+    }
+    write_file(NETD_REQ_PATH, "", 0);
+    if (r.kind == NETD_REQ_PING)
+        plen = icmp_echo_request(&ip, r.dst, (unsigned short)r.id, (unsigned short)r.seq, 0, 0, pkt, sizeof pkt);
+    else
+        plen = ip4_send_udp(&ip, r.dst, (unsigned short)r.sport, (unsigned short)r.dport, r.payload, r.plen, pkt, sizeof pkt);
+    if (plen > 0) {
+        int olen = slip_encode(SLIP_T_IPV4, pkt, plen, fbuf, sizeof fbuf);
+        if (olen > 0) {
+            (void)write(dev, fbuf, (unsigned)olen);
+            stat.tx_packets++;
+            stat.tx_bytes += (unsigned long)olen;
+            tap_write(1, pkt, plen);
+        }
+    }
+    return 1;
+}
+
+int main(int argc, char **argv)
+{
+    const char *dev = "/dev/ttya0";
+    int fd, i, rounds = -1, round = 0, tap = 0;
+    char text[512];
+    int n;
+
+    for (i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-d") == 0 && i + 1 < argc)
+            dev = argv[++i];
+        else if (strcmp(argv[i], "-n") == 0 && i + 1 < argc)
+            rounds = atoi(argv[++i]);
+        else if (strcmp(argv[i], "-t") == 0)
+            tap = 1;
+        else {
+            fprintf(stderr, "usage: netd [-d <dev>] [-n <rounds>] [-t]\n");
+            return 2;
+        }
+    }
+
+    netd_conf_default(&conf);
+    if ((n = read_file(NETD_CONF_PATH, text, sizeof text)) > 0)
+        (void)netd_conf_parse(text, n, &conf);
+    netd_stat_zero(&stat);
+    ip4_init(&ip, conf.ip, conf.mask, conf.gw, (unsigned short)conf.mtu);
+    vjhc_comp_init(&comp);
+    vjhc_decomp_init(&decomp);
+    slip_rx_init(&rx);
+    tap_lines = (unsigned long)tap;
+
+    fd = open(dev, O_RDWR);
+    if (fd < 0) {
+        fprintf(stderr, "netd: cannot open %s: %s\n", dev, strerror(errno));
+        return 1;
+    }
+
+    for (;;) {
+        static unsigned char in[NETD_FRAME_MAX];
+        int nread = read(fd, in, sizeof in);
+        int j;
+        for (j = 0; j < nread; j++) {
+            int rc = slip_rx_byte(&rx, in[j]);
+            if (rc == 1) {
+                service(fd, rx.type, slip_rx_payload(&rx), slip_rx_payload_len(&rx));
+            } else if (rc == -1) {
+                vjhc_link_error(&decomp);
+                stat.crc_errors++;
+                if (rx.oversize)
+                    stat.oversize = rx.oversize;
+            }
+        }
+        (void)send_request(fd);
+        n = netd_stat_format(&stat, text, sizeof text);
+        if (n > 0)
+            write_file(NETD_STAT_PATH, text, n);
+        if (nread <= 0) {
+            if (rounds >= 0 && ++round >= rounds)
+                break;
+            if (rounds < 0)
+                break;                 /* nothing to wait for; let the caller loop */
+            /* a short pause so a FIFO writer can appear */
+            { struct maux_tickinfo t; maux_tick(&t); (void)maux_poll(0, t.ticks + 6); }
+        }
+    }
+    close(fd);
+    return 0;
+}

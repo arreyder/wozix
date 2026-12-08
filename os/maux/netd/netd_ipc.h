@@ -1,0 +1,415 @@
+/* netd_ipc.h -- the file-backed control/state channel between netd and the IP
+ * tools (A2-663).
+ *
+ * Batch B needs `ifconfig`, `route`, `nslookup` and `a2dump` to read and change
+ * netd's configuration and counters with **0 new syscalls**, so the state is
+ * plain text in three well-known files (docs/architecture/native-net-interfaces
+ * .md section 2 names SYS_DEVQ/SYS_SVC as the proper interface; this is the
+ * v0 file channel until that kernel work lands):
+ *
+ *   /var/run/netd.conf   ip/mask/gw/mtu/dns, one "key value" per line
+ *   /var/run/netd.stat   cumulative counters, one "key value" per line
+ *   /var/run/netd.req    netd's outbound request queue (it is consumed: netd
+ *                        truncates it after reading), one request per line
+ *   /var/run/netd.tap    "RX <hex>" / "TX <hex>", one datagram per line, kept
+ *                        when capture is on: a2dump formats these lines and
+ *                        nslookup scans them for its DNS reply
+ *
+ * Everything here is pure C (static inline): the host tests parse and format
+ * the exact bytes the target writes, and a malformed file can never make a
+ * tool misbehave -- every parse is bounds-checked and either succeeds or is
+ * reported. A caller parsing a conf MUST initialise it with netd_conf_default()
+ * first: a malformed or absent value leaves that field at whatever it held.
+ */
+#ifndef MAUX_NETD_NETD_IPC_H
+#define MAUX_NETD_NETD_IPC_H
+
+#include <stdio.h>
+#include <string.h>
+
+#include "ipv4_core.h"
+
+#define NETD_CONF_PATH "/var/run/netd.conf"
+#define NETD_STAT_PATH "/var/run/netd.stat"
+#define NETD_REQ_PATH  "/var/run/netd.req"
+#define NETD_TAP_PATH  "/var/run/netd.tap"
+#define NETD_TAP_MAXLEN 1600   /* one RX/TX line, hex of a 576-byte MTU frame */
+
+#define NETD_NAME_MAX  64
+
+/* ---- dotted-quad ---- */
+static inline int ip4_parse_dotted(const char *s, ip4_addr *out)
+{
+    unsigned parts[4];
+    int i, n = 0;
+    unsigned long v = 0;
+    int digits = 0;
+
+    if (!s)
+        return 0;
+    for (i = 0; i < 4; i++) {
+        digits = 0;
+        v = 0;
+        while (*s >= '0' && *s <= '9') {
+            v = v * 10UL + (unsigned long)(*s - '0');
+            if (v > 255UL || ++digits > 3)
+                return 0;
+            s++;
+        }
+        if (digits == 0)
+            return 0;
+        parts[n++] = (unsigned)v;
+        if (i < 3) {
+            if (*s != '.')
+                return 0;
+            s++;
+        }
+    }
+    if (*s != '\0')
+        return 0;
+    *out = ((ip4_addr)parts[0] << 24) | ((ip4_addr)parts[1] << 16) |
+           ((ip4_addr)parts[2] << 8) | (ip4_addr)parts[3];
+    return 1;
+}
+
+static inline int ip4_format_dotted(ip4_addr a, char *out, int cap)
+{
+    int n;
+
+    if (!out || cap < 8)
+        return 0;
+    n = snprintf(out, (size_t)cap, "%u.%u.%u.%u",
+                 (unsigned)((a >> 24) & 0xFF), (unsigned)((a >> 16) & 0xFF),
+                 (unsigned)((a >> 8) & 0xFF), (unsigned)(a & 0xFF));
+    return n > 0 ? n : 0;
+}
+
+/* ---- netd.conf ---- */
+typedef struct {
+    ip4_addr ip, mask, gw, dns;
+    unsigned mtu;
+} netd_conf;
+
+static inline void netd_conf_default(netd_conf *c)
+{
+    c->ip = IP4_A2;
+    c->mask = 0xFFFFFF00u;
+    c->gw = IP4_PEER;
+    c->dns = IP4_PEER;
+    c->mtu = 576;
+}
+
+/* One "key value" per line; unknown keys are ignored (forward compatible) and
+ * a malformed value leaves that field alone. Returns the number of keys set. */
+static inline int netd_conf_parse(const char *text, int len, netd_conf *c)
+{
+    int i = 0, set = 0;
+
+    while (i < len) {
+        char key[24];
+        char val[NETD_NAME_MAX];
+        int kl = 0, vl = 0, eol;
+        ip4_addr a;
+
+        while (i < len && (text[i] == ' ' || text[i] == '\t' ||
+                           text[i] == '\r' || text[i] == '\n'))
+            i++;
+        eol = i;
+        while (eol < len && text[eol] != '\n')
+            eol++;
+        while (i < eol && text[i] != ' ' && text[i] != '\t' && kl < 23)
+            key[kl++] = text[i++];
+        key[kl] = '\0';
+        while (i < eol && (text[i] == ' ' || text[i] == '\t'))
+            i++;
+        while (i < eol && vl < NETD_NAME_MAX - 1)
+            val[vl++] = text[i++];
+        val[vl] = '\0';
+        while (vl > 0 && (val[vl - 1] == '\r' || val[vl - 1] == ' '))
+            val[--vl] = '\0';
+        i = eol + 1;
+
+        if (!kl)
+            continue;
+        if (strcmp(key, "ip") == 0 && ip4_parse_dotted(val, &a)) {
+            c->ip = a; set++;
+        } else if (strcmp(key, "mask") == 0 && ip4_parse_dotted(val, &a)) {
+            c->mask = a; set++;
+        } else if (strcmp(key, "gw") == 0 && ip4_parse_dotted(val, &a)) {
+            c->gw = a; set++;
+        } else if (strcmp(key, "dns") == 0 && ip4_parse_dotted(val, &a)) {
+            c->dns = a; set++;
+        } else if (strcmp(key, "mtu") == 0) {
+            unsigned long v = 0;
+            int ok = (*val != '\0');
+            const char *p = val;
+            for (; *p; p++) {
+                if (*p < '0' || *p > '9') { ok = 0; break; }
+                v = v * 10UL + (unsigned long)(*p - '0');
+            }
+            if (ok && v >= IP4_MTU_MIN && v <= IP4_MTU_MAX) {
+                c->mtu = (unsigned)v; set++;
+            }
+        }
+    }
+    return set;
+}
+
+static inline int netd_conf_format(const netd_conf *c, char *out, int cap)
+{
+    char a[16], m[16], g[16], d[16];
+    int n;
+
+    ip4_format_dotted(c->ip, a, sizeof a);
+    ip4_format_dotted(c->mask, m, sizeof m);
+    ip4_format_dotted(c->gw, g, sizeof g);
+    ip4_format_dotted(c->dns, d, sizeof d);
+    n = snprintf(out, (size_t)cap, "# netd.conf -- written by ifconfig/route (A2-663)\nip %s\nmask %s\ngw %s\ndns %s\nmtu %u\n",
+                 a, m, g, d, c->mtu);
+    return n > 0 ? n : 0;
+}
+
+/* ---- netd.stat ---- */
+typedef struct {
+    unsigned long rx_packets, tx_packets, rx_bytes, tx_bytes;
+    unsigned long crc_errors, oversize;
+    unsigned long vj_compressed, vj_uncompressed;
+} netd_stat;
+
+static inline void netd_stat_zero(netd_stat *s)
+{
+    memset(s, 0, sizeof *s);
+}
+
+static inline int netd_stat_parse(const char *text, int len, netd_stat *s)
+{
+    int i = 0, set = 0;
+
+    while (i < len) {
+        char key[24];
+        unsigned long v = 0;
+        int kl = 0, eol, digits = 0;
+
+        while (i < len && (text[i] == ' ' || text[i] == '\t' ||
+                           text[i] == '\r' || text[i] == '\n'))
+            i++;
+        eol = i;
+        while (eol < len && text[eol] != '\n')
+            eol++;
+        while (i < eol && text[i] != ' ' && text[i] != '\t' && kl < 23)
+            key[kl++] = text[i++];
+        key[kl] = '\0';
+        while (i < eol && (text[i] == ' ' || text[i] == '\t'))
+            i++;
+        while (i < eol && text[i] >= '0' && text[i] <= '9') {
+            v = v * 10UL + (unsigned long)(text[i] - '0');
+            digits++;
+            i++;
+        }
+        i = eol + 1;
+        if (!kl || !digits)
+            continue;
+        if (strcmp(key, "rx_packets") == 0) { s->rx_packets = v; set++; }
+        else if (strcmp(key, "tx_packets") == 0) { s->tx_packets = v; set++; }
+        else if (strcmp(key, "rx_bytes") == 0) { s->rx_bytes = v; set++; }
+        else if (strcmp(key, "tx_bytes") == 0) { s->tx_bytes = v; set++; }
+        else if (strcmp(key, "crc_errors") == 0) { s->crc_errors = v; set++; }
+        else if (strcmp(key, "oversize") == 0) { s->oversize = v; set++; }
+        else if (strcmp(key, "vj_compressed") == 0) { s->vj_compressed = v; set++; }
+        else if (strcmp(key, "vj_uncompressed") == 0) { s->vj_uncompressed = v; set++; }
+    }
+    return set;
+}
+
+static inline int netd_stat_format(const netd_stat *s, char *out, int cap)
+{
+    int n = snprintf(out, (size_t)cap,
+                     "rx_packets %lu\ntx_packets %lu\nrx_bytes %lu\ntx_bytes %lu\n"
+                     "crc_errors %lu\noversize %lu\nvj_compressed %lu\nvj_uncompressed %lu\n",
+                     s->rx_packets, s->tx_packets, s->rx_bytes, s->tx_bytes,
+                     s->crc_errors, s->oversize, s->vj_compressed, s->vj_uncompressed);
+    return n > 0 ? n : 0;
+}
+
+/* ---- netd.req: one request per line, consumed by netd ----
+ *   ping <ipv4> <id> <seq>
+ *   udp <ipv4> <sport> <dport> <hex payload>
+ * A request that does not parse is skipped (and counted by the daemon), never
+ * guessed at. */
+#define NETD_REQ_PING 1
+#define NETD_REQ_UDP  2
+typedef struct {
+    int kind;
+    ip4_addr dst;
+    unsigned id, seq, sport, dport;
+    unsigned char payload[256];
+    int plen;
+} netd_req;
+
+static inline int netd_hex_decode(const char *s, unsigned char *out, int cap)
+{
+    int n = 0, hi = -1;
+
+    for (; *s; s++) {
+        int v;
+        if (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')
+            continue;
+        if (*s >= '0' && *s <= '9') v = *s - '0';
+        else if (*s >= 'a' && *s <= 'f') v = *s - 'a' + 10;
+        else if (*s >= 'A' && *s <= 'F') v = *s - 'A' + 10;
+        else return -1;
+        if (hi < 0) hi = v;
+        else {
+            if (n >= cap) return -1;
+            out[n++] = (unsigned char)((hi << 4) | v);
+            hi = -1;
+        }
+    }
+    return hi < 0 ? n : -1;
+}
+
+/* Decimal, digits only; returns 0 when the field is empty or malformed. */
+static inline int netd_udec(const char *s, unsigned *out)
+{
+    unsigned long v = 0;
+    int digits = 0;
+
+    for (; *s; s++) {
+        if (*s < '0' || *s > '9')
+            return 0;
+        v = v * 10UL + (unsigned long)(*s - '0');
+        if (v > 0xFFFFUL)
+            return 0;
+        digits++;
+    }
+    if (!digits)
+        return 0;
+    *out = (unsigned)v;
+    return 1;
+}
+
+static inline int netd_req_parse(const char *line, int len, netd_req *r)
+{
+    char buf[512];
+    char *tok[8];
+    int ntok = 0, i;
+
+    if (len <= 0 || len >= (int)sizeof buf)
+        return 0;
+    for (i = 0; i < len; i++)
+        buf[i] = line[i];
+    buf[len] = '\0';
+    while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r' ||
+                       buf[len - 1] == ' ' || buf[len - 1] == '\t'))
+        buf[--len] = '\0';        /* a file line carries its newline */
+    {
+        char *p = buf;
+        while (*p && ntok < 8) {
+            while (*p == ' ' || *p == '\t')
+                *p++ = '\0';
+            if (!*p) break;
+            tok[ntok++] = p;
+            while (*p && *p != ' ' && *p != '\t')
+                p++;
+        }
+    }
+    if (ntok < 2)
+        return 0;
+    if (strcmp(tok[0], "ping") == 0 && ntok == 4) {
+        if (!ip4_parse_dotted(tok[1], &r->dst))
+            return 0;
+        if (!netd_udec(tok[2], &r->id) || !netd_udec(tok[3], &r->seq))
+            return 0;
+        r->kind = NETD_REQ_PING;
+        r->plen = 0;
+        return 1;
+    }
+    if (strcmp(tok[0], "udp") == 0 && ntok >= 5) {
+        if (!ip4_parse_dotted(tok[1], &r->dst))
+            return 0;
+        if (!netd_udec(tok[2], &r->sport) || !netd_udec(tok[3], &r->dport))
+            return 0;
+        r->plen = ntok >= 5 ? netd_hex_decode(tok[4], r->payload, sizeof r->payload) : 0;
+        if (r->plen < 0)
+            return 0;
+        r->kind = NETD_REQ_UDP;
+        r->id = r->seq = 0;
+        return 1;
+    }
+    return 0;
+}
+
+static inline int netd_req_format(const netd_req *r, char *out, int cap)
+{
+    char a[16];
+    ip4_format_dotted(r->dst, a, sizeof a);
+    if (r->kind == NETD_REQ_PING)
+        return snprintf(out, (size_t)cap, "ping %s %u %u\n", a, r->id, r->seq);
+    if (r->kind == NETD_REQ_UDP) {
+        int n = snprintf(out, (size_t)cap, "udp %s %u %u ", a, r->sport, r->dport);
+        int i;
+        for (i = 0; i < r->plen && n + 2 < cap; i++)
+            n += snprintf(out + n, (size_t)(cap - n), "%02x", r->payload[i]);
+        if (n + 1 < cap)
+            n += snprintf(out + n, (size_t)(cap - n), "\n");
+        return n;
+    }
+    return 0;
+}
+
+/* ---- netd.tap: "RX <hex>" / "TX <hex>" lines ---- */
+static inline int netd_tap_line(int tx, const unsigned char *pkt, int len,
+                                char *out, int cap)
+{
+    int n, i;
+
+    if (len < 0 || 2 + len * 2 + 2 > cap)
+        return -1;
+    n = snprintf(out, (size_t)cap, "%s ", tx ? "TX" : "RX");
+    for (i = 0; i < len; i++)
+        n += snprintf(out + n, (size_t)(cap - n), "%02x", pkt[i]);
+    if (n + 1 < cap)
+        n += snprintf(out + n, (size_t)(cap - n), "\n");
+    return n;
+}
+
+/* Read the next "RX/TX <hex>" line. *off is advanced. Returns 1 on a decoded
+ * datagram, 0 at the end of the text, -1 on a malformed line (skipped). */
+static inline int netd_tap_next(const char *text, int len, int *off, int *tx,
+                                unsigned char *pkt, int *plen)
+{
+    while (*off < len) {
+        int start = *off, eol = start, i = start;
+        int dirlen = 0;
+
+        while (eol < len && text[eol] != '\n')
+            eol++;
+        *off = eol + 1;
+        while (i < eol && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r'))
+            i++;
+        if (i + 2 > eol)
+            continue;
+        if (text[i] == 'R' && text[i + 1] == 'X') { *tx = 0; dirlen = 2; }
+        else if (text[i] == 'T' && text[i + 1] == 'X') { *tx = 1; dirlen = 2; }
+        else
+            return -1;
+        i += dirlen;
+        while (i < eol && (text[i] == ' ' || text[i] == '\t'))
+            i++;
+        {
+            char hexbuf[NETD_TAP_MAXLEN];
+            int hl = 0, n;
+            while (i < eol && hl < (int)sizeof hexbuf - 1)
+                hexbuf[hl++] = text[i++];
+            hexbuf[hl] = '\0';
+            n = netd_hex_decode(hexbuf, pkt, *plen > 0 ? *plen : 1200);
+            if (n < 0)
+                return -1;
+            *plen = n;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+#endif /* MAUX_NETD_NETD_IPC_H */

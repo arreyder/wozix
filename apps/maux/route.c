@@ -1,0 +1,78 @@
+/* route -- show or set netd's default route (A2-663).
+ *
+ *   route                       same as `route show`
+ *   route show                  the on-link subnet and the default gateway
+ *   route add default gw <ip>   validate and write netd.conf
+ */
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "../../os/maux/netd/netd_ipc.h"
+
+static int read_file(const char *path, char *buf, int cap)
+{
+    int fd = open(path, O_RDONLY), n;
+    if (fd < 0)
+        return -1;
+    n = read(fd, buf, (unsigned)cap - 1);
+    close(fd);
+    if (n < 0)
+        return -1;
+    buf[n] = '\0';
+    return n;
+}
+
+static void write_file(const char *path, const char *buf, int len)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0)
+        return;
+    (void)write(fd, buf, (unsigned)len);
+    close(fd);
+}
+
+static void show(const netd_conf *c)
+{
+    char net[16], mask[16], gw[16];
+
+    ip4_format_dotted(c->ip & c->mask, net, sizeof net);
+    ip4_format_dotted(c->mask, mask, sizeof mask);
+    ip4_format_dotted(c->gw, gw, sizeof gw);
+    printf("Kernel IP routing table (sl0)\n");
+    printf("Destination     Gateway         Genmask         Iface\n");
+    printf("%-15s %-15s %-15s %s\n", net, "*", mask, "sl0");
+    printf("%-15s %-15s %-15s %s\n", "0.0.0.0", gw, "0.0.0.0", "sl0");
+}
+
+int main(int argc, char **argv)
+{
+    netd_conf c;
+    char text[512];
+
+    netd_conf_default(&c);
+    if (read_file(NETD_CONF_PATH, text, sizeof text) > 0)
+        (void)netd_conf_parse(text, (int)strlen(text), &c);
+
+    if (argc == 1 || (argc == 2 && strcmp(argv[1], "show") == 0)) {
+        show(&c);
+        return 0;
+    }
+    if (argc == 5 && strcmp(argv[1], "add") == 0 && strcmp(argv[2], "default") == 0 &&
+        strcmp(argv[3], "gw") == 0) {
+        ip4_addr gw;
+        int n;
+        if (!ip4_parse_dotted(argv[4], &gw)) {
+            fputs("route: invalid gateway address\n", stderr);
+            return 2;
+        }
+        c.gw = gw;
+        n = netd_conf_format(&c, text, sizeof text);
+        write_file(NETD_CONF_PATH, text, n);
+        return 0;
+    }
+    fputs("usage: route [show] | route add default gw <ip>\n", stderr);
+    return 2;
+}
