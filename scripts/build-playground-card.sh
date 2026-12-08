@@ -8,7 +8,7 @@
 #
 #   unit 1 (card block 0)      the patched maux play volume: MAUX.SYSTEM, the
 #                              M6 tool set + service + utime + iotop in BIN/,
-#                              ETC/RC.CONF + ETC/RC.BSD, VBOOT, VRES, B59VFS
+#                              ETC/RC.CONF + ETC/RC.BSD + ETC/HOSTS, VBOOT, VRES, B59VFS
 #   unit 2 (card block 65536)  a Minix v2 volume with a small demo tree
 #
 # Everything is built from the merged branch: the kernel from
@@ -30,7 +30,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 stage_preflight_env "$ROOT" || exit 1
 
 STAGE=0
-LABEL="A2-641 M6 tools + service + utime/iotop on the Phase 3a RW line (b59 0001-0009)"
+LABEL="A2-656 M6 tools + service + observability + diagnostics pack + mktemp/libtui on the Phase 3a RW line (b59 0001-0009)"
 while [ $# -gt 0 ]; do
     case "$1" in
     --stage-only) STAGE=1 ;;
@@ -59,7 +59,7 @@ say() { echo "$@" | tee -a "$LOG"; }
 # conformance programs (which are not things to run from a playground prompt).
 # The build loop is tolerant: a tool that will not build is recorded as excluded
 # rather than failing the card (A2-641 item 1).
-TOOLS="anc awk base64 bsort cbank cc cdiag dmesg evi free hexdump httpget inetd iostat iotop less logger motd msh netstat nget pdcp ping pkg rgrep seq service stat sysmon tac tar telnet timesync top ups uptime utime viaprobe vidmode vmstat"
+TOOLS="anc awk base64 bsort cbank cc cdiag dmesg evi free hexdump httpget inetd iostat iotop less logger motd msh netstat nget pdcp ping pkg rgrep seq service stat sysmon tac tar telnet timesync top ups uptime utime viaprobe vidmode vmstat host hostname lsslot lsblk nc sscstat ramtest blkbench mktemp tuidemo"
 EXCLUDE="bankbench cattest cfile chello cmemstress cpipeleak cpipeatom cpoll cposix cposix2 cproc cstdio ctcp ctrunc"
 
 say "== 1. patched kernel (third_party/patches/maux) =="
@@ -170,14 +170,16 @@ done
 [ -z "$MISSING" ] || say "  (no source for:$MISSING -- not staged)"
 "$ACX" import -f -d "$UNIT1" --raw -t BIN -a 0x1000 --dir=ETC -n RC.CONF "$ROOT/etc/rc.conf" >/dev/null
 "$ACX" import -f -d "$UNIT1" --raw -t BIN -a 0x1000 --dir=ETC -n RC.BSD "$ROOT/etc/rc.bsd" >/dev/null
-say "  ETC/RC.CONF + ETC/RC.BSD staged"
+"$ACX" import -f -d "$UNIT1" --raw -t BIN -a 0x1000 --dir=ETC -n HOSTS "$ROOT/etc/hosts" >/dev/null
+say "  ETC/RC.CONF + ETC/RC.BSD + ETC/HOSTS staged"
 
 say "== 5b. on-card README (corrected what-to-try) =="
 cat > "$O/README" <<'TXT'
 MAUX PLAYGROUND CARD  (A2-641)
 
 unit 1  the patched maux play volume: the M6 tools in BIN/, the BSD service
-        manager in BIN/SERVICE with ETC/RC.CONF + ETC/RC.BSD, and utime/iotop.
+        manager in BIN/SERVICE with ETC/RC.CONF + ETC/RC.BSD, utime/iotop,
+        the diagnostics pack, and the /etc/hosts sample in ETC/HOSTS.
 unit 2  a Minix v2 volume, mounted read-write at /mnt/MINIX (Phase 3a):
         /HELLO, /demo/README, /bin/{indirect.bin (>7 blocks), notes.txt, hello.txt}
 
@@ -210,6 +212,32 @@ WHAT TO TRY
   cp /bin/echo /mnt/MINIX/echo2      write into the Minix volume
   rm /mnt/MINIX/echo2
   sync                        flush it; then check it on the host with a2minix
+
+  hostname                    print /etc/hostname (falls back to apple2e)
+  host apple2e                resolve a name: /etc/hosts (ETC/HOSTS) first,
+                              the gateway only on a miss
+  lsslot                      scan slots 1..7 and identify the cards
+  lsblk                       list block devices and volume headers
+  lsblk /dev/sd0              one device
+  nc -z <host> 80             reachability probe; `nc` with no args prints usage
+  sscstat                     decode the SSC 6551 control/command registers
+                              and the gateway serial counters. PASSIVE: it
+                              never reads the receive register, and it reads
+                              the status register only with --raw-status,
+                              which also needs --force (a status read clears
+                              the IRQ flag on a live link). sscstat -s 2 is
+                              the default slot.
+  ramtest -p 3                three passes over a 16 KiB userland buffer
+                              (march AA/55, checkerboard, address uniqueness);
+                              a fault prints the offset and both bytes
+  blkbench /tmp/x             write then read 16 KiB in 512-byte blocks
+  blkbench -s 64 -b 1024 /mnt/MINIX/x     the same against the Minix volume,
+                              so the two rates compare directly
+  mktemp                      print a fresh /tmp/tmp.XXXXXX path
+  mktemp -d                   ... a directory instead
+  mktemp -p /mnt/MINIX        ... a fresh name on the Minix volume
+  tuidemo -n                  draw a libtui box and exit (drop -n to wait for
+                              a key first)
 TXT
 "$ACX" import -f -d "$UNIT1" --raw -t BIN -a 0x1000 -n README "$O/README" >/dev/null
 say "  README staged on unit 1 ($(stat -c %s "$O/README") B)"
@@ -257,6 +285,7 @@ say "== 8. manifest =="
             "$(sha256sum "$BIN" | cut -d' ' -f1)" "$(git -C "$ROOT" log -1 --format=%h -- "apps/maux/$t.c")"
     done
     for f in "ETC/RC.CONF:$ROOT/etc/rc.conf" "ETC/RC.BSD:$ROOT/etc/rc.bsd" \
+             "ETC/HOSTS:$ROOT/etc/hosts" \
              "B59VFS:$B59_IMAGE" "VRES:$ROOT/build/maux-vfs/VRES" "VBOOT:$ROOT/build/maux-vfs/VBOOT"; do
         n=${f%%:*}; p=${f#*:}
         printf '%-18s %10d  %s  %s\n' "$n" "$(stat -c %s "$p")" "$(sha256sum "$p" | cut -d' ' -f1)" "$(basename "$p")"

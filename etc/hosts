@@ -1,0 +1,7 @@
+# /etc/hosts -- host(1) checks this file before the gateway (A2-652).
+#
+# One address followed by one or more names; '#' starts a comment; names are
+# matched case-insensitively as whole fields. Edit on the card and `host <name>`
+# picks it up with no other setup.
+127.0.0.1   localhost
+127.0.0.1   apple2e apple2e.local
