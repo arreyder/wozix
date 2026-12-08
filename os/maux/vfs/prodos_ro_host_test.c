@@ -258,7 +258,7 @@ static void check_hostile(const char *src)
     g_total_blocks = 0;
     g_bad_rd = 0;
     ctx.fd = fd;
-    CHECK(pd_mount(&fs, file_read_blk, &ctx) == PD_OK, "hostile: mount");
+    CHECK(pd_mount(&fs, file_read_blk, &ctx, 0) == PD_OK, "hostile: mount");
     g_total_blocks = fs.total_blocks;
     CHECK(g_total_blocks == 1600, "hostile: total_blocks=%u", (unsigned)g_total_blocks);
 
@@ -273,6 +273,19 @@ static void check_hostile(const char *src)
     r = pd_read(&fs, &e, 0, b, sizeof b);
     CHECK(r == PD_EIO && g_bad_rd == 0,
           "hostile: tree key>=total -> EIO, 0 OOB callbacks (r=%d oob=%u)", (int)r, g_bad_rd);
+    close(fd);
+
+    /* dev_blocks: smaller than total_blocks -> rejected at mount, no I/O. */
+    g_total_blocks = 0;
+    g_bad_rd = 0;
+    fd = open(dst, O_RDONLY);
+    CHECK(pd_mount(&fs, file_read_blk, &ctx, 1000) == PD_EINVAL && g_bad_rd == 0,
+          "hostile: dev_blocks<total -> EINVAL at mount, 0 OOB (oob=%u)", g_bad_rd);
+    close(fd);
+    /* exact dev_blocks mounts */
+    fd = open(dst, O_RDONLY);
+    CHECK(pd_mount(&fs, file_read_blk, &ctx, 1600) == PD_OK,
+          "hostile: exact dev_blocks mounts");
     close(fd);
 }
 
@@ -291,7 +304,7 @@ int main(int argc, char **argv)
     CHECK(ctx.fd >= 0, "open %s", argv[1]);
     if (ctx.fd < 0)
         return 1;
-    rc = pd_mount(&fs, file_read_blk, &ctx);
+    rc = pd_mount(&fs, file_read_blk, &ctx, 0);
     CHECK(rc == PD_OK, "pd_mount (rc=%d)", rc);
     if (rc != PD_OK)
         return 1;

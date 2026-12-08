@@ -114,7 +114,7 @@ static void workload(const char *img, const char *a2minix, const char *tag)
     CHECK(ctx.fd >= 0, "%s: open %s", tag, img);
     if (ctx.fd < 0)
         return;
-    e = mx_mount_rw(&fs, file_read_blk, file_write_blk, &ctx);
+    e = mx_mount_rw(&fs, file_read_blk, file_write_blk, &ctx, 0);
     CHECK(e == MX_OK, "%s: mx_mount_rw", tag);
     if (e != MX_OK) { close(ctx.fd); return; }
     CHECK(fs.s_magic == MX_MAGIC && fs.write_blk512 != 0, "%s: rw mount magic/write", tag);
@@ -234,7 +234,7 @@ static void check_crafted_dotdot(const char *dir, const char *a2minix)
     craft[0] = 1; craft[1] = 0; craft[2] = '.'; craft[3] = '.';
     ctx.fd = open(img, O_RDWR);
     if (ctx.fd < 0) { CHECK(0, "craft: open"); return; }
-    e = mx_mount_rw(&fs, file_read_blk, file_write_blk, &ctx);
+    e = mx_mount_rw(&fs, file_read_blk, file_write_blk, &ctx, 0);
     CHECK(e == MX_OK, "craft: mount_rw rc=%d", e);
     if (e != MX_OK) { close(ctx.fd); return; }
     CHECK(mx_create(&fs, "/crafted", 0o644, &ino) == 0, "craft: create /crafted");
@@ -265,7 +265,7 @@ static void check_long_components(const char *dir, const char *a2minix)
     CHECK(rc == 0, "long: mkfs rc=%d", rc);
     ctx.fd = open(img, O_RDWR);
     if (ctx.fd < 0) { CHECK(0, "long: open"); return; }
-    e = mx_mount_rw(&fs, file_read_blk, file_write_blk, &ctx);
+    e = mx_mount_rw(&fs, file_read_blk, file_write_blk, &ctx, 0);
     CHECK(e == MX_OK, "long: mount_rw rc=%d", e);
     if (e != MX_OK) { close(ctx.fd); return; }
     CHECK(mx_create(&fs, "/hello", 0o644, &ino) == 0, "long: create /hello");
@@ -312,7 +312,7 @@ static void check_double_indirect(const char *dir, const char *a2minix)
         payload[i] = (uint8_t)((i * 31 + 17) & 0xFF);
     ctx.fd = open(img, O_RDWR);
     if (ctx.fd < 0) { CHECK(0, "dind: open"); return; }
-    e = mx_mount_rw(&fs, file_read_blk, file_write_blk, &ctx);
+    e = mx_mount_rw(&fs, file_read_blk, file_write_blk, &ctx, 0);
     CHECK(e == MX_OK, "dind: mount_rw rc=%d", e);
     if (e != MX_OK) { close(ctx.fd); return; }
     CHECK(mx_create(&fs, "/dind", 0o644, &ino) == 0, "dind: create");
@@ -341,7 +341,7 @@ static void check_double_indirect(const char *dir, const char *a2minix)
 
     ctx.fd = open(img, O_RDWR);
     if (ctx.fd < 0) { CHECK(0, "dind: reopen"); return; }
-    e = mx_mount_rw(&fs, file_read_blk, file_write_blk, &ctx);
+    e = mx_mount_rw(&fs, file_read_blk, file_write_blk, &ctx, 0);
     CHECK(e == MX_OK, "dind: remount rc=%d", e);
     if (e != MX_OK) { close(ctx.fd); return; }
     CHECK(mx_truncate(&fs, ino, 0) == MX_OK, "dind: truncate to 0");

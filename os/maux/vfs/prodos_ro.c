@@ -41,7 +41,7 @@ static int decode_entry(const uint8_t *e, pd_entry_t *out)
     return PD_OK;
 }
 
-int pd_mount(pd_fs_t *fs, pd_read_blk512_fn rfn, void *ctx)
+int pd_mount(pd_fs_t *fs, pd_read_blk512_fn rfn, void *ctx, uint32_t dev_blocks)
 {
     uint8_t b[PD_BLOCK_SIZE];
     uint8_t nl, i;
@@ -50,6 +50,7 @@ int pd_mount(pd_fs_t *fs, pd_read_blk512_fn rfn, void *ctx)
         return PD_EINVAL;
     fs->read_blk512 = rfn;
     fs->ctx = ctx;
+    fs->dev_blocks = dev_blocks;
     if (rfn(ctx, PD_VOL_BLOCK, b) != 0)
         return PD_EIO;
     if ((uint8_t)(b[4] >> 4) != PD_ST_VOLHDR)
@@ -67,6 +68,8 @@ int pd_mount(pd_fs_t *fs, pd_read_blk512_fn rfn, void *ctx)
     fs->volume[nl] = '\0';
     fs->bitmap_block = rd16(b + 4 + 0x23);
     fs->total_blocks = rd16(b + 4 + 0x25);
+    if (fs->dev_blocks != 0 && (uint32_t)fs->total_blocks > fs->dev_blocks)
+        return PD_EINVAL; /* volume claims more blocks than the device has */
     fs->entry_length = b[4 + 0x1F];
     fs->entries_per_block = b[4 + 0x20];
     return PD_OK;

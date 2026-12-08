@@ -119,7 +119,7 @@ uint8_t *mx_cache_get_mut(mx_fs_t *fs, uint32_t zone)
     }
 }
 
-int mx_mount(mx_fs_t *fs, mx_read_blk512_fn read_fn, void *ctx)
+int mx_mount(mx_fs_t *fs, mx_read_blk512_fn read_fn, void *ctx, uint32_t dev_blocks)
 {
     const uint8_t *sb;
     int i;
@@ -129,6 +129,7 @@ int mx_mount(mx_fs_t *fs, mx_read_blk512_fn read_fn, void *ctx)
     fs->read_blk512 = read_fn;
     fs->write_blk512 = (mx_write_blk512_fn)0;
     fs->ctx = ctx;
+    fs->dev_blocks = dev_blocks;
     for (i = 0; i < (int)MX_CACHE_SLOTS; ++i) {
         fs->cache[i].valid = 0;
         fs->cache[i].dirty = 0;
@@ -158,6 +159,10 @@ int mx_mount(mx_fs_t *fs, mx_read_blk512_fn read_fn, void *ctx)
     if ((uint32_t)fs->s_firstdatazone >= fs->s_zones)
         return MX_EINVAL;
     if (fs->s_imap_blocks == 0 || fs->s_zmap_blocks == 0)
+        return MX_EINVAL;
+    /* A superblock must not claim more 1 KiB zones (2 x 512 B blocks each) than
+     * the device has; reject before any further I/O. */
+    if (fs->dev_blocks != 0 && fs->s_zones > fs->dev_blocks / 2u)
         return MX_EINVAL;
     /* Bitmap capacities: a hostile superblock must not index past them. */
     fs->imap_bits = (uint32_t)fs->s_imap_blocks * (uint32_t)MX_ZONE_SIZE * 8u;

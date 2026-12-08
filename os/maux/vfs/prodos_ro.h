@@ -62,13 +62,16 @@ typedef struct {
     char     volume[PD_NAME_MAX + 1];
     uint8_t  volume_len;
     uint16_t total_blocks;
+    uint32_t dev_blocks;      /* device size in 512 B blocks (0 = unknown) */
     uint16_t bitmap_block;
     uint8_t  entry_length;
     uint8_t  entries_per_block;
 } pd_fs_t;
 
 /* Mount: read + validate the volume directory header (block 2). */
-int pd_mount(pd_fs_t *fs, pd_read_blk512_fn rfn, void *ctx);
+/* dev_blocks = device size in 512 B blocks (0 = unknown); a volume whose
+ * total_blocks exceeds it is rejected with PD_EINVAL. */
+int pd_mount(pd_fs_t *fs, pd_read_blk512_fn rfn, void *ctx, uint32_t dev_blocks);
 
 /* Fill out with the volume directory pseudo-entry (key block 2). */
 int pd_root(pd_fs_t *fs, pd_entry_t *out);

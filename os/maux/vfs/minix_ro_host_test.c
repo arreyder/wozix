@@ -50,7 +50,7 @@ static int open_mount(mx_fs_t *fs, blkctx_t *ctx, const char *path, int rdwr)
     ctx->fd = open(path, rdwr ? O_RDWR : O_RDONLY);
     if (ctx->fd < 0)
         return -1;
-    return mx_mount(fs, file_read_blk, ctx);
+    return mx_mount(fs, file_read_blk, ctx, 0);
 }
 
 static int read_all(mx_fs_t *fs, const mx_inode_t *in, uint8_t **out, uint32_t *len)
@@ -353,7 +353,7 @@ static void check_cache_tiebreak(const char *img)
 
     ctx.fd = open(img, O_RDONLY);
     if (ctx.fd < 0) { CHECK(0, "tiebreak: open"); return; }
-    if (mx_mount(&fs, file_read_blk, &ctx) != MX_OK) {
+    if (mx_mount(&fs, file_read_blk, &ctx, 0) != MX_OK) {
         CHECK(0, "tiebreak: mount");
         close(ctx.fd);
         return;
@@ -424,7 +424,7 @@ static void check_hostile(const char *dir, const char *a2minix)
              "'%s' import '%s' '%s' >/dev/null 2>&1", a2minix, img, a2minix, man, img);
     CHECK(system(cmd) == 0, "hostile: build clean image");
     ctx.fd = open(img, O_RDWR);
-    if (ctx.fd < 0 || mx_mount(&fs, file_read_blk, &ctx) != MX_OK) {
+    if (ctx.fd < 0 || mx_mount(&fs, file_read_blk, &ctx, 0) != MX_OK) {
         CHECK(0, "hostile: mount clean");
         if (ctx.fd >= 0) close(ctx.fd);
         return;
@@ -533,6 +533,31 @@ static void check_hostile(const char *dir, const char *a2minix)
     else
         r = MX_EIO;
     CHECK(r == MX_EIO && g_rd_oob > 0, "hostile E: lying s_zones -> EIO via callback (oob=%u)", g_rd_oob);
+    close(ctx.fd);
+
+    /* Variant F: lying s_zones + dev_blocks supplied -> rejected at mount, no I/O. */
+    CHECK(system(cmd) == 0, "hostile F: rebuild");
+    fd = open(img, O_RDWR);
+    {
+        ssize_t wn;
+        uint8_t sz[4];
+        sz[0] = 0x00; sz[1] = 0x00; sz[2] = 0x04; sz[3] = 0x00; /* 0x00040000 */
+        wn = pwrite(fd, sz, 4, 1024 + 20);
+        (void)wn;
+    }
+    close(fd);
+    g_rd_oob = 0;
+    ctx.fd = open(img, O_RDONLY);
+    CHECK(mx_mount(&fs, file_read_blk, &ctx, g_img_blocks512) == MX_EINVAL && g_rd_oob == 0,
+          "hostile F: lying s_zones + dev_blocks -> EINVAL at mount, 0 OOB (oob=%u)", g_rd_oob);
+    close(ctx.fd);
+
+    /* Variant G: a correct image mounts when dev_blocks equals its exact size. */
+    CHECK(system(cmd) == 0, "hostile G: rebuild");
+    g_rd_oob = 0;
+    ctx.fd = open(img, O_RDONLY);
+    CHECK(mx_mount(&fs, file_read_blk, &ctx, g_img_blocks512) == MX_OK && g_rd_oob == 0,
+          "hostile G: exact dev_blocks mounts (s_zones=%lu)", (unsigned long)fs.s_zones);
     close(ctx.fd);
 }
 

@@ -23,7 +23,9 @@
 #define MX_INODES_PER_ZONE 16u       /* 1024 / 64 */
 #define MX_DIRECT_ZONES 7u
 #define MX_INDIRECT_PER 256u         /* 1024 / 4 */
+#ifndef MX_CACHE_SLOTS
 #define MX_CACHE_SLOTS  4u           /* 4 x 1 KiB = 4 KiB embedded, no heap */
+#endif
 
 #define MX_IFMT  0170000u
 #define MX_IFDIR 0040000u
@@ -90,6 +92,7 @@ typedef struct {
     uint16_t s_state;
     uint32_t s_zones;
 
+    uint32_t dev_blocks;       /* device size in 512 B blocks (0 = unknown) */
     uint32_t inode_tab_zone;   /* zone holding inode 1 */
     uint32_t imap_bits;        /* valid inode-bitmap bits (mount-computed) */
     uint32_t zmap_bits;        /* valid zone-bitmap bits (mount-computed) */
@@ -100,8 +103,11 @@ typedef struct {
     uint32_t cache_misses;
 } mx_fs_t;
 
-/* Mount: read + validate the superblock. Returns MX_OK or a negative code. */
-int mx_mount(mx_fs_t *fs, mx_read_blk512_fn read_fn, void *ctx);
+/* Mount: read + validate the superblock. dev_blocks is the device size in
+ * 512 B blocks (0 = unknown); when known, a superblock whose s_zones need more
+ * than that many blocks is rejected with MX_EINVAL before any further I/O.
+ * Returns MX_OK or a negative code. */
+int mx_mount(mx_fs_t *fs, mx_read_blk512_fn read_fn, void *ctx, uint32_t dev_blocks);
 
 /* Read the 64-byte inode ino (1-based). Returns MX_OK / negative. */
 int mx_read_inode(mx_fs_t *fs, uint16_t ino, mx_inode_t *out);

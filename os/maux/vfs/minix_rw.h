@@ -11,7 +11,7 @@
 #include "minix_ro.h"
 
 /* Mount read-write: mx_mount plus the 512 B write callback. */
-int mx_mount_rw(mx_fs_t *fs, mx_read_blk512_fn rfn, mx_write_blk512_fn wfn, void *ctx);
+int mx_mount_rw(mx_fs_t *fs, mx_read_blk512_fn rfn, mx_write_blk512_fn wfn, void *ctx, uint32_t dev_blocks);
 
 /* Create an empty regular file. Rejects duplicate / missing|non-dir parent /
  * over-long name / "." / "..". */

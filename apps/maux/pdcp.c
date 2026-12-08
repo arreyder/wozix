@@ -167,7 +167,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "pdcp: cannot open %s\n", argv[2]);
         return 1;
     }
-    if (pd_mount(&fs, pd_file_read_blk, &ctx) != PD_OK) {
+    if (pd_mount(&fs, pd_file_read_blk, &ctx, 0) != PD_OK) { /* device size unknown */
         fprintf(stderr, "pdcp: %s: not a ProDOS volume\n", argv[2]);
         close(ctx.fd);
         return 1;

@@ -472,12 +472,12 @@ static int rw_dir_empty(mx_fs_t *fs, const mx_inode_t *dir)
 
 /* --- public operations --------------------------------------------------- */
 
-int mx_mount_rw(mx_fs_t *fs, mx_read_blk512_fn rfn, mx_write_blk512_fn wfn, void *ctx)
+int mx_mount_rw(mx_fs_t *fs, mx_read_blk512_fn rfn, mx_write_blk512_fn wfn, void *ctx, uint32_t dev_blocks)
 {
     int e;
     if (!wfn)
         return MX_EINVAL;
-    e = mx_mount(fs, rfn, ctx);
+    e = mx_mount(fs, rfn, ctx, dev_blocks);
     if (e != MX_OK)
         return e;
     fs->write_blk512 = wfn;

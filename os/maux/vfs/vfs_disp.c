@@ -151,13 +151,15 @@ static MX_RETAIN uint8_t op_mount(mx_vfs_state_t *st, mx_mbox_t *m)
     mx_write_blk512_fn w = st->fs.write_blk512;
     void *ctx = st->fs.ctx;
     int want_rw = m->b[MXM_REF] ? 1 : 0;
+    uint32_t dev_blocks = mxm_get32(m, MXM_D0); /* MOUNT operand: 0 = unknown */
     int e;
 
     if (!r)
         return 0x53u;
     if (want_rw && !w)
         return 0x53u;
-    e = want_rw ? mx_mount_rw(&st->fs, r, w, ctx) : mx_mount(&st->fs, r, ctx);
+    e = want_rw ? mx_mount_rw(&st->fs, r, w, ctx, dev_blocks)
+                : mx_mount(&st->fs, r, ctx, dev_blocks);
     st->rw = want_rw && (e == MX_OK);
     if (e == MX_OK) {
         /* a remount must not orphan live fds onto the new image */
