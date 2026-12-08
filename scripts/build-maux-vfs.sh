@@ -13,7 +13,7 @@
 #   MINIX_IMAGE  a Minix v2 image (a2minix import-po), the SmartPort unit 2
 #   B59WT        VFS checkout with os/maux/vfs/b59-patches applied on f16211d6
 #                and test-m7-vfs-e2e.sh --stage-only run (default: the
-#                sibling ../a2-625-vfs); B59_IMAGE defaults inside it
+#                sibling ../a2-632-vfs); B59_IMAGE defaults inside it
 #   VFSWT        VFS checkout holding build/m7e2e/minix.po (default: the
 #                sibling ../a2-587-vfs)
 #   B59_SHA      the pinned sha256 of B59_IMAGE (default below)
@@ -37,10 +37,10 @@ VFSWT="${VFSWT:-$ROOT/../a2-587-vfs}"
 # os/maux/vfs/b59-patches applied on f16211d6 (zone-cache LRU fix and the
 # remount flush; 0003-0006 interrupt gaps, entry init, inode copy and
 # lookup inlining). The Minix data image is unchanged from A2-603.
-B59WT="${B59WT:-$ROOT/../a2-625-vfs}"
+B59WT="${B59WT:-$ROOT/../a2-632-vfs}"
 B59_IMAGE="${B59_IMAGE:-$B59WT/build/m7e2e/bank59_vfs.bin}"
 MINIX_IMAGE="${MINIX_IMAGE:-$VFSWT/build/m7e2e/minix.po}"
-B59_SHA="${B59_SHA:-bf8a546483e9264c201bc4a4a48d29afd3d8ab45c23e31684cb4909d13ae9185}"
+B59_SHA="${B59_SHA:-c5d41ff73bbddf07d9d82d93530397fe8bab091f09cfe1d924f7aba6da9624fc}"
 CARD="$ROOT/build/disks/maux-minix-card.hdv"
 
 [[ -f $LST ]] || { echo "build-maux-vfs: run os/maux/build.sh patched first" >&2; exit 1; }
