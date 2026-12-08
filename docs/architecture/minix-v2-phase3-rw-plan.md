@@ -32,7 +32,7 @@ Write-intent OPEN — two options, no decision here: (a) keep Phase 2 (any inten
 | RENAME downcall (two pathnames) | ~40 B VRES | Same |
 | CLOSE cache-sync hook | ~10 B flat + VFS-side flush (already in core) | Flat CLOSE arm |
 
-Totals ≈ 25 B flat (fits the 64 B) but ≈ 165 B VRES against 79 B free — **short by ~86 B, so a new or enlarged blob region is required** (flagged, not fitted). VBOOT (2 B free) is boot-only and unusable. What Agent 3 must measure first: the play-image link map for a ≥200 B free block reachable without bank switching, or headroom above `$12FF` to grow VRES (file:line evidence from the built map, same method as `byte-cost.md`). KSEG/LSEG were untouched by Phase 2 (3049/2045 B) but their free space is unmeasured — do not assume it.
+Totals ≈ 25 B flat (fits the 64 B) but ≈ 165 B VRES against 79 B free — **short by ~86 B, so a new or enlarged blob region is required** (flagged, not fitted; recalibrated in §6 to a ~20-30 B gap with ranked options). VBOOT (2 B free) is boot-only and unusable. What Agent 3 must measure first: the play-image link map for a ≥200 B free block reachable without bank switching, or headroom above `$12FF` to grow VRES (file:line evidence from the built map, same method as `byte-cost.md`). KSEG/LSEG were untouched by Phase 2 (3049/2045 B) but their free space is unmeasured — do not assume it.
 
 ## 3. Semantics (options, not decisions)
 
@@ -51,3 +51,20 @@ Phase 2's open risk stands: 116 B deep (`$018C`), 12 B margin; worst-case 94 + 4
 - **HOST:** extend the VFS sim/disp suites with write/read-back round-trips on a scratch image, then `a2minix fsck` + `/sbin/fsck.minix -f` clean; manifest import of an x-bit file with explicit aux still lands `gid` verbatim (A2-595 gate).
 - **EMU (target profile, single-card rig):** `echo hello > /mnt/MINIX/HELLO` + `cat` round-trip; `cp` a ProDOS file to Minix and back byte-identical; `rm`, `mv` (same-dir), `truncate` via SET_EOF + GET_EOF check; post-run unit-2 `fsck` clean both checkers; ProDOS volume reads/writes unaffected in the same session; `maux-minix` + `maux-tcp` + `contend_spawn` regressions still PASS.
 - **MAME budget (MODEL):** A2-587 spent 12 runs incl. 2 voided; budget a similar envelope (~10–15 runs) with the first run reserved for the stack re-measurement from §4.
+
+## 6. Measured placement (A2-607; HOST, from the df059e7 build artifacts)
+
+Per-op VRES costs measured from `build/maux-vfs/vfsmaux.lst` (a2-587 tree @ `df059e7`, same commit): the OPEN downcall encode is 14 B (offsets `0xA8-0xB5`: opcode + `jsr preq0` + flags + `jsr VFS_GO`); the path-match prefix (`0x30-0x96`) is shared and already paid; GFI reply translation (~59 B) is GFI-specific and not a template for the new ops. Recalibrated new-op costs (MODEL, to confirm at assembly): CREATE ~20 B, UNLINK ~15 B, TRUNC ~15 B, SYNC ~10 B, RENAME ~28 B (two pathnames), WRITE VRES encode ~15 B. Flat parts unchanged from §2 (~25 B total, fits the 64 B).
+
+Revised VRES total ≈ 100-110 B against ~80 B free (`$12AD-$12FF`; CODE ends `$128A`, DATA ends `$12AC` per the `vfsmaux.map` segment list; A2-587 reports 689 used / 79 free). The A2-606 shortfall estimate (~86 B) was conservative; the measured gap is **~20-30 B** — still does not fit, but the fix is smaller.
+
+**VRES cannot grow past `$12FF`:** LSEG occupies `$1300-$1FFF` (8 pages code+cells `$1300-$1AFF`, then `LP_MAST`/`LP_IDX0`/`LP_SLOT`, `LSEG_TOP $2000`; layout pinned by `check_lseg.py` — `mm.lseg.equ` ruling 2026-10-10, cited from the play listing). The `$BF10` mailbox is a 16 B transient swap window, not a home. KSEG free space is unmeasured (see below).
+
+Ranked options (Agent 3 decides; all sizes MODEL until assembled):
+
+1. **Table-driven encode in the VRES tail (recommended).** One loop over an op table (`op, mode-flag, aux-flag`) instead of five inline encodes: ~20-30 B table + ~25 B loop ≈ 50-65 B VRES total with WRITE, vs ~110 B inline. Fits the ~80 B with margin, no layout change, fails closed at assembly time (ca65 errors on overflow). RENAME's second pathname rides one extra flag bit.
+2. **Defer RENAME to Phase 3b.** Without RENAME the VRES total is ~75 B — fits, but with ~5 B of margin, which one instruction can erase. Safe to attempt only because overflow fails at build time, not at runtime; fall back to option 1 on overflow.
+3. **New blob region.** Only if 1 and 2 both fail: needs a ≥64 B main-RAM home reachable without bank switches. None identified — every candidate surveyed is taken (flat 64 B spoken for by §2's hooks; page-1 windows are reserved; bank `$3B` holds the C image; LC residency needs a bank-mapping audit). An EMU run must prove any new home.
+4. **KSEG home (last resort).** Requires two unmeasured facts: KSEG free space (read it off the fresh play link map, same method as `byte-cost.md`) and a bank-mapping audit proving the encode path can run with KSEG mapped. Highest risk; do not pick without both.
+
+Unresolved / to measure (HOST-readable, no EMU needed): KSEG free bytes from the play link map; exact per-op bytes at assembly (ca65 reports overflows); VRES tail byte-exact free after the table lands. Unresolved / EMU-only: nothing in placement — but the §4 stack re-measurement gates all of it.
