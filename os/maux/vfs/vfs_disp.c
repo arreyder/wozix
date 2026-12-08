@@ -75,7 +75,8 @@ static int mxm_path(mx_vfs_state_t *st, uint16_t guest, char *buf)
     unsigned i;
     if (!st->copy_in)
         return MX_EINVAL;
-    for (i = 0; i < MX_PATH_MAX; ++i) {
+    /* buf holds MX_PATH_MAX chars + NUL: a 256-char path must be accepted. */
+    for (i = 0; i <= MX_PATH_MAX; ++i) {
         uint16_t g;
         uint8_t ch = 0;
         if (mxm_gaddr(guest, i, &g) != 0)
@@ -86,7 +87,7 @@ static int mxm_path(mx_vfs_state_t *st, uint16_t guest, char *buf)
         if (ch == 0)
             return MX_OK;
     }
-    return MX_EINVAL; /* unterminated within MX_PATH_MAX */
+    return MX_EINVAL; /* 257+ chars with no NUL */
 }
 
 static mx_fd_t *mxm_fd(mx_vfs_state_t *st, uint8_t ref)

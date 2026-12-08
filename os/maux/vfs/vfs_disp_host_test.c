@@ -338,6 +338,24 @@ int main(int argc, char **argv)
     mbox(&m, VFS_OPEN); mbset16(&m, MXM_PTR1, 0xFFF0u); m.b[MXM_FLAGS] = MX_VFS_RD;
     CHECK(mx_vfs_dispatch(&st, &m) == 0x53, "path at 0xFFF0 -> 0x53");
 
+    /* A2-566 item 1: path fencepost -- 256 chars accepted, 257 rejected */
+    {
+        uint16_t pa = galloc(258), pb = galloc(258);
+        uint32_t k;
+        arena[pa - GUEST_LO] = '/';
+        for (k = 1; k < 256; ++k)
+            arena[(pa - GUEST_LO) + k] = 'a';
+        arena[(pa - GUEST_LO) + 256] = 0; /* 256-char path + NUL */
+        mbox(&m, VFS_OPEN); mbset16(&m, MXM_PTR1, pa); m.b[MXM_FLAGS] = MX_VFS_RD;
+        CHECK(mx_vfs_dispatch(&st, &m) == 0x46, "256-char path accepted (ENOENT $46)");
+        arena[pb - GUEST_LO] = '/';
+        for (k = 1; k < 257; ++k)
+            arena[(pb - GUEST_LO) + k] = 'a';
+        arena[(pb - GUEST_LO) + 257] = 0; /* 257-char path: NUL out of range */
+        mbox(&m, VFS_OPEN); mbset16(&m, MXM_PTR1, pb); m.b[MXM_FLAGS] = MX_VFS_RD;
+        CHECK(mx_vfs_dispatch(&st, &m) == 0x53, "257-char path -> $53");
+    }
+
     /* copy-hook failure mid-READ and mid-WRITE */
     mbox(&m, VFS_CREATE); mbset16(&m, MXM_PTR1, path_ftr); mbset16(&m, MXM_MODE, 0o644);
     mx_vfs_dispatch(&st, &m);

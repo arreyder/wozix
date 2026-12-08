@@ -102,7 +102,9 @@ static int pd_dir_slot(pd_fs_t *fs, uint16_t key, uint32_t n, uint8_t *buf, int 
     int first = 1;
     uint32_t guard = 0;
 
-    while (blk != 0 && guard++ < PD_DIR_BLOCKS_MAX) {
+    while (blk != 0) {
+        if (guard++ >= PD_DIR_BLOCKS_MAX)
+            return PD_EIO; /* directory chain too long / cyclic */
         int base, slots;
         if (fs->read_blk512(fs->ctx, blk, buf) != 0)
             return PD_EIO;
@@ -116,7 +118,7 @@ static int pd_dir_slot(pd_fs_t *fs, uint16_t key, uint32_t n, uint8_t *buf, int 
         blk = rd16(buf + 2);
         first = 0;
     }
-    return -1; /* past end of directory */
+    return PD_ENOENT; /* normal end of directory */
 }
 
 int pd_readdir(pd_fs_t *fs, const pd_entry_t *dir, uint32_t *pos, pd_entry_t *out)
@@ -127,8 +129,10 @@ int pd_readdir(pd_fs_t *fs, const pd_entry_t *dir, uint32_t *pos, pd_entry_t *ou
         uint8_t buf[PD_BLOCK_SIZE];
         int off;
         int r = pd_dir_slot(fs, dir->key_block, *pos, buf, &off);
+        if (r == PD_ENOENT)
+            return 0; /* clean EOF */
         if (r != PD_OK)
-            return 0; /* EOF */
+            return r; /* PD_EIO: over-long/cyclic chain */
         (*pos)++;
         if (decode_entry(buf + off, out) == PD_OK)
             return 1;

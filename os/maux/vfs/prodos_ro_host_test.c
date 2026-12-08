@@ -212,6 +212,62 @@ static long find_name(const uint8_t *img, uint32_t len, const char *name)
     return -1;
 }
 
+/* A2-566 item 3: a cyclic directory chain must return PD_EIO, not EOF. */
+static void check_dir_cycle(const char *src)
+{
+    char dst[600];
+    uint8_t *img;
+    uint32_t len;
+    FILE *f;
+    int fd;
+    pdctx_t ctx;
+    pd_fs_t fs;
+    pd_entry_t root, e;
+    uint32_t pos = 0;
+    int r;
+
+    snprintf(dst, sizeof dst, "%s", src);
+    {
+        char *dot = strrchr(dst, '.');
+        if (dot && (size_t)(dot - dst) < sizeof dst - 12)
+            strcpy(dot, ".cycle.po");
+        else
+            strcat(dst, ".cycle.po");
+    }
+    img = (uint8_t *)malloc(4u * 1024u * 1024u);
+    if (!img) { CHECK(0, "dir-cycle: alloc"); return; }
+    f = fopen(src, "rb");
+    if (!f) { CHECK(0, "dir-cycle: open"); free(img); return; }
+    len = (uint32_t)fread(img, 1, 4u * 1024u * 1024u, f);
+    fclose(f);
+    /* volume dir chain is 2->3->4->5->0; point block 5 back at block 3 */
+    if (len > 5u * 512u + 4u) {
+        img[5 * 512 + 2] = 3;
+        img[5 * 512 + 3] = 0;
+    }
+    f = fopen(dst, "wb");
+    if (f) { size_t wn = fwrite(img, 1, len, f); (void)wn; fclose(f); }
+    free(img);
+
+    fd = open(dst, O_RDONLY);
+    if (fd < 0) { CHECK(0, "dir-cycle: open dst"); return; }
+    g_total_blocks = 0;
+    ctx.fd = fd;
+    CHECK(pd_mount(&fs, file_read_blk, &ctx, 0) == PD_OK, "dir-cycle: mount");
+    g_total_blocks = fs.total_blocks;
+    CHECK(pd_root(&fs, &root) == PD_OK, "dir-cycle: root");
+    r = 0;
+    while (pd_readdir(&fs, &root, &pos, &e) == 1)
+        ++r;
+    CHECK(r > 0, "dir-cycle: walked some entries (%d)", r);
+    /* the last call must be PD_EIO, not 0 */
+    {
+        int last = pd_readdir(&fs, &root, &pos, &e);
+        CHECK(last == PD_EIO, "dir-cycle: over-long/cyclic chain -> PD_EIO (last=%d)", last);
+    }
+    close(fd);
+}
+
 /* A2-561: corrupt a sapling and a tree file's key_pointer to a block
  * >= total_blocks; pd_read must return PD_EIO with no out-of-range callback. */
 static void check_hostile(const char *src)
@@ -350,6 +406,7 @@ int main(int argc, char **argv)
     close(ctx.fd);
 
     check_hostile(argv[1]);
+    check_dir_cycle(argv[1]);
 
     printf("prodos_ro_host_test: %d checks, %d failures\n", g_checks, g_fails);
     return g_fails != 0;

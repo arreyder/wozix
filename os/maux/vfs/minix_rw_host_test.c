@@ -32,16 +32,25 @@ static int g_checks, g_fails;
 
 typedef struct { int fd; } blkctx_t;
 
+static uint32_t g_img_blocks512; /* set per hostile fixture */
+static uint32_t g_oob;           /* block requests past the image */
+
 static int file_read_blk(void *vctx, uint32_t blk, uint8_t *buf)
 {
     blkctx_t *c = (blkctx_t *)vctx;
-    ssize_t n = pread(c->fd, buf, MX_BLOCK512, (off_t)blk * (off_t)MX_BLOCK512);
+    ssize_t n;
+    if (g_img_blocks512 && blk >= g_img_blocks512)
+        g_oob++;
+    n = pread(c->fd, buf, MX_BLOCK512, (off_t)blk * (off_t)MX_BLOCK512);
     return n == (ssize_t)MX_BLOCK512 ? 0 : -1;
 }
 static int file_write_blk(void *vctx, uint32_t blk, const uint8_t *buf)
 {
     blkctx_t *c = (blkctx_t *)vctx;
-    ssize_t n = pwrite(c->fd, buf, MX_BLOCK512, (off_t)blk * (off_t)MX_BLOCK512);
+    ssize_t n;
+    if (g_img_blocks512 && blk >= g_img_blocks512)
+        g_oob++;
+    n = pwrite(c->fd, buf, MX_BLOCK512, (off_t)blk * (off_t)MX_BLOCK512);
     return n == (ssize_t)MX_BLOCK512 ? 0 : -1;
 }
 
@@ -355,6 +364,57 @@ static void check_double_indirect(const char *dir, const char *a2minix)
     CHECK(system(cmd) == 0, "dind: /sbin/fsck.minix -f clean after truncate");
 }
 
+
+/* A2-566 item 2: an out-of-range zone[8] must never be read/freed. */
+static void check_zone8_hostile(const char *dir, const char *a2minix)
+{
+    char img[512], cmd[1200];
+    blkctx_t ctx;
+    mx_fs_t fs;
+    uint16_t ino = 0;
+    mx_inode_t in;
+    long ioff;
+    ssize_t wn;
+    uint8_t b[4];
+
+    snprintf(img, sizeof img, "%s/z8.img", dir);
+    snprintf(cmd, sizeof cmd, "'%s' mkfs -2 -n 30 -i 352 -z 1024 '%s' >/dev/null 2>&1", a2minix, img);
+    CHECK(system(cmd) == 0, "z8: mkfs");
+
+    ctx.fd = open(img, O_RDWR);
+    if (ctx.fd < 0) { CHECK(0, "z8: open"); return; }
+    CHECK(mx_mount_rw(&fs, file_read_blk, file_write_blk, &ctx, 0) == MX_OK, "z8: mount");
+    CHECK(mx_create(&fs, "/hostile", 0o644, &ino) == 0, "z8: create");
+    CHECK(mx_write(&fs, ino, 0, "x", 1) == 1, "z8: write");
+    CHECK(mx_lookup(&fs, "/hostile", &ino, &in) == MX_OK, "z8: lookup");
+    ioff = ((long)2 + fs.s_imap_blocks + fs.s_zmap_blocks) * 1024 + ((long)ino - 1) * 64;
+    mx_sync(&fs);
+    close(ctx.fd);
+
+    /* patch inode zone[8] to 0xFFFF */
+    ctx.fd = open(img, O_RDWR);
+    b[0] = 0xFF; b[1] = 0xFF; b[2] = 0; b[3] = 0;
+    wn = pwrite(ctx.fd, b, 4, ioff + 24 + 8 * 4);
+    (void)wn;
+    close(ctx.fd);
+
+    g_img_blocks512 = (1024u * 1024u) / MX_BLOCK512;
+    g_oob = 0;
+    ctx.fd = open(img, O_RDWR);
+    CHECK(mx_mount_rw(&fs, file_read_blk, file_write_blk, &ctx, 0) == MX_OK, "z8: remount");
+    CHECK(mx_read_inode(&fs, ino, &in) == MX_OK && in.zone[8] == 0xFFFFu,
+          "z8: inode zone[8]=0xFFFF");
+    {
+        int e = mx_unlink(&fs, "/hostile");
+        (void)e;
+    }
+    CHECK(g_oob == 0, "z8: unlink with out-of-range zone[8] -> 0 OOB callbacks (oob=%u)", g_oob);
+    mx_sync(&fs);
+    close(ctx.fd);
+    snprintf(cmd, sizeof cmd, "'%s' fsck '%s' >/dev/null 2>&1", a2minix, img);
+    CHECK(system(cmd) == 0, "z8: a2minix fsck clean after unlink");
+}
+
 int main(int argc, char **argv)
 {
     char hostimg[512], revimg[512];
@@ -375,6 +435,7 @@ int main(int argc, char **argv)
     check_crafted_dotdot(dir, a2minix);
     check_long_components(dir, a2minix);
     check_double_indirect(dir, a2minix);
+    check_zone8_hostile(dir, a2minix);
 
     printf("minix_rw_host_test: %d checks, %d failures\n", g_checks, g_fails);
     return g_fails != 0;

@@ -233,7 +233,7 @@ static int32_t rw_write_data(mx_fs_t *fs, mx_inode_t *in, uint32_t offset,
         uint32_t block = pos / MX_ZONE_SIZE;
         uint32_t inblk = pos % MX_ZONE_SIZE;
         uint32_t n = MX_ZONE_SIZE - inblk;
-        uint32_t z, i;
+        uint32_t z;
         uint8_t *p;
         if (n > len - done)
             n = len - done;
@@ -249,8 +249,18 @@ static int32_t rw_write_data(mx_fs_t *fs, mx_inode_t *in, uint32_t offset,
         p = mx_cache_get_mut(fs, z);
         if (!p)
             return MX_EIO;
-        for (i = 0; i < n; ++i)
-            p[inblk + i] = buf[done + i];
+        {
+            uint8_t *d = p + inblk;
+            const uint8_t *q = buf + done;
+            unsigned k = (unsigned)n;
+            unsigned k8 = k >> 3, kr = k & 7u;
+            while (k8--) {
+                *d++ = *q++; *d++ = *q++; *d++ = *q++; *d++ = *q++;
+                *d++ = *q++; *d++ = *q++; *d++ = *q++; *d++ = *q++;
+            }
+            while (kr--)
+                *d++ = *q++;
+        }
         done += n;
     }
     if (offset + len > in->size)
@@ -288,8 +298,8 @@ int32_t mx_write(mx_fs_t *fs, uint16_t ino, uint32_t offset, const void *buf, ui
 static void rw_free_double_children(mx_fs_t *fs, uint32_t master)
 {
     uint32_t k;
-    if (master == 0)
-        return;
+    if (!mx_zone_valid(fs, master))
+        return; /* 0 = hole, or out-of-range: never touch it */
     for (k = 0; k < MX_INDIRECT_PER; ++k) {
         const uint8_t *p = mx_cache_get(fs, master);
         uint32_t sub;
@@ -312,7 +322,7 @@ static void rw_free_all_zones(mx_fs_t *fs, mx_inode_t *in)
     }
     if (in->zone[7])
         rw_free_zone(fs, in->zone[7]);
-    if (in->zone[8]) {
+    if (mx_zone_valid(fs, in->zone[8])) {
         rw_free_double_children(fs, in->zone[8]);
         rw_free_zone(fs, in->zone[8]);
     }
@@ -646,7 +656,7 @@ int mx_truncate(mx_fs_t *fs, uint16_t ino, uint32_t new_size)
             rw_free_zone(fs, in.zone[7]);
             in.zone[7] = 0;
         }
-        if (keep <= (uint32_t)MX_DIRECT_ZONES + MX_INDIRECT_PER && in.zone[8]) {
+        if (keep <= (uint32_t)MX_DIRECT_ZONES + MX_INDIRECT_PER && mx_zone_valid(fs, in.zone[8])) {
             rw_free_double_children(fs, in.zone[8]);
             rw_free_zone(fs, in.zone[8]);
             in.zone[8] = 0;

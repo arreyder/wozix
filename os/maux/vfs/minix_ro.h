@@ -129,6 +129,9 @@ int32_t mx_read(mx_fs_t *fs, const mx_inode_t *ino, uint32_t offset, void *buf, 
  * [s_firstdatazone, s_zones) -- no block callback is issued in that case. */
 int mx_zone_at(mx_fs_t *fs, const mx_inode_t *ino, uint32_t block, uint32_t *z_out);
 
+/* 0 = hole (allowed); otherwise true iff z is in [s_firstdatazone, s_zones). */
+int mx_zone_valid(const mx_fs_t *fs, uint32_t z);
+
 /* Shared LRU-cache primitives (used by the RW core in minix_rw.c).
  * mx_cache_get never dirties a slot; mx_cache_get_mut marks it dirty and
  * flushes a dirty victim before reuse. mx_flush writes all dirty zones. */
