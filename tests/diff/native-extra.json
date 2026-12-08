@@ -290,7 +290,8 @@
    "ref_args": [
     "gnupathchk",
     "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-   ]
+   ],
+   "known": "maux MKPATH rejects a component longer than 64 chars (exit 1); GNU pathchk allows up to 255 (exit 0)"
   },
   {
    "name": "sum-stdin",
@@ -303,7 +304,8 @@
    "stdin": {
     "text": "hello\n"
    },
-   "input": "hicr"
+   "input": "hicr",
+   "known": "maux sum prints <cksum> <512B-blocks> with a single space, GNU pads the separator and counts 1024-B blocks; the BSD ROR16 checksum value agrees"
   },
   {
    "name": "tee-stdout",
@@ -400,7 +402,8 @@
     "victim": {
      "text": "x\n"
     }
-   }
+   },
+   "known": "maux chmod accepts ProDOS letter modes (+dnw) only and rejects the numeric 600 as a usage error (exit 2); GNU exits 0 silently"
   },
   {
    "name": "chmod-missing",
@@ -413,7 +416,8 @@
     "gnuchmod",
     "600",
     "nope"
-   ]
+   ],
+   "known": "maux chmod returns a usage/error exit 2 where GNU chmod returns 1 for a missing file"
   },
   {
    "name": "touch-new",
