@@ -206,6 +206,68 @@ static void test_iotop_row(void)
     check(strstr(buf, "disk r/w 48.00/") != NULL, "iotop row: rate across a wrap");
 }
 
+
+static void test_proc_table(void)
+{
+    obs_proc cur[8], tab[8];
+    unsigned n, i;
+    char buf[2048];
+
+    memset(cur, 0, sizeof cur);
+    cur[0].pid = 5; cur[0].state = OBS_PROC_RUNNING; cur[0].bank = 3;
+    cur[0].cpu_ticks = 1000; cur[0].open_fds = 2; cur[0].brk_pages = 4; cur[0].wchan = 9;
+    cur[1].pid = 2; cur[1].state = OBS_PROC_BLOCKED; cur[1].bank = 4; cur[1].cpu_ticks = 500;
+    n = obs_proc_diff(tab, 0, cur, 2);
+    check(n == 2, "proc: first sample lists both");
+    check(tab[0].is_new == 1 && tab[1].is_new == 1, "proc: both are new on the first sample");
+    check((tab[0].d_cpu + tab[1].d_cpu) == 1500, "proc: first sample takes the whole cpu_ticks");
+
+    memset(cur, 0, sizeof cur);
+    cur[0].pid = 5; cur[0].state = OBS_PROC_RUNNING; cur[0].cpu_ticks = 1010;
+    cur[1].pid = 7; cur[1].state = OBS_PROC_RUNNABLE; cur[1].cpu_ticks = 3; cur[1].bank = 6;
+    n = obs_proc_diff(tab, 2, cur, 2);
+    check(n == 2, "proc: pid 2 exited and pid 7 appeared -> still two live");
+    for (i = 0; i < n; ++i)
+        check(tab[i].pid != 2, "proc: an exited pid is dropped");
+    i = (tab[0].pid == 5) ? 0u : 1u;
+    check(tab[i].d_cpu == 10 && tab[i].is_new == 0, "proc: existing pid gets the delta");
+    check(tab[1u - i].d_cpu == 3 && tab[1u - i].is_new == 1, "proc: new pid gets its whole cpu_ticks");
+
+    obs_proc_sort(tab, n);
+    check(tab[0].pid == 5, "proc: sorted by CPU delta descending");
+
+    memset(tab, 0, sizeof tab);
+    memset(cur, 0, sizeof cur);
+    tab[0].pid = 5; tab[0].cpu_ticks = 0xFFFFFFF0u;
+    cur[0].pid = 5; cur[0].cpu_ticks = 0x20;
+    n = obs_proc_diff(tab, 1, cur, 1);
+    check(n == 1 && tab[0].d_cpu == 0x30, "proc: delta across the 32-bit wrap");
+
+    memset(cur, 0, sizeof cur);
+    cur[0].pid = 12; cur[0].state = OBS_PROC_RUNNING; cur[0].bank = 3;
+    cur[0].cpu_ticks = 740; cur[0].d_cpu = 12; cur[0].open_fds = 3;
+    cur[0].brk_pages = 2; cur[0].wchan = 7;
+    obs_proc_row(buf, sizeof buf, &cur[0], 60);
+    check(strstr(buf, "  12  run bk3") != NULL, "proc row: pid/state/bank");
+    check(strstr(buf, "%  cpu 12.33s d 0.20s") != NULL, "proc row: cpu and interval delta");
+    check(strstr(buf, "fds 3  brk 2  w 7") != NULL, "proc row: fds/brk/wchan");
+    check(strlen(buf) < 80, "proc row: fits 80 columns");
+
+    check(strcmp(obs_proc_state(OBS_PROC_ZOMBIE), "zmb") == 0, "proc: zombie state name");
+    check(strcmp(obs_proc_state(OBS_PROC_STOPPED), "stp") == 0, "proc: stopped state name");
+    check(obs_proc_pct(&cur[0], 60) == 20, "proc: %CPU over one second");
+    check(obs_proc_pct(&cur[0], 1) == 100, "proc: %CPU clamps at 100");
+
+    memset(cur + 1, 0, sizeof cur - sizeof cur[0]);
+    cur[1].pid = 13; cur[2].pid = 14; cur[3].pid = 15; cur[4].pid = 16;
+    obs_proc_table(buf, sizeof buf, cur, 5, 60, 0);
+    check(strstr(buf, "  pid st bk  %cpu") != NULL, "proc table: header");
+    check(strstr(buf, "  5 process(es)") != NULL, "proc table: count line");
+    check(strstr(buf, "no per-process syscall counter") != NULL, "proc table: says what op 1 lacks");
+    obs_proc_table(buf, sizeof buf, cur, 5, 60, 2);
+    check(strstr(buf, "... 3 more") != NULL, "proc table: hides rows past the cap");
+}
+
 int main(void)
 {
     test_delta_wrap();
@@ -217,6 +279,7 @@ int main(void)
     test_exit_code();
     test_utime_report();
     test_iotop_row();
+    test_proc_table();
     printf("obs_host_test: %d checks, %d failures\n", checks, fails);
     return fails != 0;
 }

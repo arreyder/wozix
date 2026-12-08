@@ -1,20 +1,27 @@
-/* iotop -- live and batch I/O / kernel activity monitor (A2-631).
+/* iotop -- live and batch I/O / kernel / per-process monitor (A2-631, A2-633).
  *
- *   iotop [-d secs] [-n count] [-b]
+ *   iotop [-d secs] [-n count] [-b] [-p]
  *
  * Samples SYS_KSTAT op 0 on a fixed interval and reports per-second deltas:
  * ProDOS MLI reads/writes, pipe reads/writes, syscalls, context switches, the
- * CPU split, and the RamWorks bank pool. Interactive mode refreshes a fixed
- * screen with ANSI/VT100 (the same CSI set sysmon(1) uses, since the maux
- * console supports only ESC[2J ESC[H and ESC[r;cH); `-b` prints plain lines
- * for redirection. `-n count` stops after count samples; interactive mode also
- * ends on ^C (maux_poll reports it as EINTR).
+ * CPU split, and the RamWorks bank pool. It then samples op 1 for every live
+ * PCB slot and prints a per-process table: state, bank, %CPU over the interval,
+ * cumulative CPU, the interval's CPU delta, open fds, brk pages and wait
+ * channel -- every field op 1 actually carries. **op 1 has no per-process
+ * syscall counter**, so none is shown; syscalls are the system-wide counter's
+ * business, and no field is invented.
+ *
+ * Interactive mode refreshes a fixed screen with ANSI/VT100 (the same CSI set
+ * sysmon(1) uses, since the maux console supports only ESC[2J ESC[H and
+ * ESC[r;cH); `-b` prints plain lines for redirection. `-n count` stops after
+ * count samples; interactive mode also ends on ^C (maux_poll reports it as
+ * EINTR). `-p` hides the per-process table.
  *
  * Console stdin cannot be polled in maux (maux_poll on fd 0 fails EINVAL, as
  * sysmon.c documents), so a `q` key is honoured only when a non-blocking read
  * happens to succeed; ^C and -n are the reliable exits.
  *
- * 0 kernel bytes: SYS_KSTAT op 0 already exists (kernel patch 0008).
+ * 0 kernel bytes: SYS_KSTAT op 0 and op 1 already exist (kernel patch 0008).
  */
 #include <errno.h>
 #include <kstat.h>
@@ -27,6 +34,7 @@
 #include "obs_core.h"
 
 #define ROW_HOME "\033[H"
+#define PROCS_INTERACTIVE 20u   /* keep the frame inside 24 lines */
 
 static int obs_snapshot(obs_snap *o)
 {
@@ -59,6 +67,33 @@ static int obs_snapshot(obs_snap *o)
     return 0;
 }
 
+/* Sample every live PCB slot through SYS_KSTAT op 1. A slot with pid 0 or
+ * state UNUSED is not a process. 0 means op 1 is unavailable. */
+static unsigned obs_proc_sample(obs_proc *out)
+{
+    unsigned n = 0, slot;
+
+    for (slot = 0; slot < OBS_PROC_MAX; ++slot) {
+        struct maux_kstat_proc k;
+
+        if (maux_kstat_proc((unsigned char)slot, &k) < 0)
+            return 0;
+        if (k.pid == 0 || k.state == MAUX_PCB_UNUSED)
+            continue;
+        memset(&out[n], 0, sizeof out[n]);
+        out[n].pid = k.pid;
+        out[n].state = k.state;
+        out[n].bank = k.bank;
+        out[n].parent = k.parent;
+        out[n].wchan = k.wchan;
+        out[n].brk_pages = k.brk_pages;
+        out[n].open_fds = k.open_fds;
+        out[n].cpu_ticks = (uint32_t)k.cpu_ticks;
+        ++n;
+    }
+    return n;
+}
+
 /* One rendered sample: the formatter lives in obs_core.h so the host test
  * asserts the exact text the target prints. */
 static void obs_sample_row(char *buf, unsigned cap, const obs_snap *a, const obs_snap *b, int first)
@@ -70,15 +105,18 @@ int main(int argc, char *argv[])
 {
     unsigned long secs = 1;
     uint32_t count = 0, iter = 0;
-    int batch = 0, have_prev = 0;
+    int batch = 0, no_proc = 0;
     obs_snap prev, cur;
+    obs_proc procs[OBS_PROC_MAX], sample[OBS_PROC_MAX];
+    unsigned nproc = 0;
     int i;
-    char row[640];
 
     for (i = 1; i < argc; ++i) {
         const char *a = argv[i];
         if (strcmp(a, "-b") == 0) {
             batch = 1;
+        } else if (strcmp(a, "-p") == 0) {
+            no_proc = 1;
         } else if (strcmp(a, "-d") == 0 && i + 1 < argc) {
             uint32_t v;
             if (obs_parse_pos(argv[++i], &v) != 0) {
@@ -92,11 +130,11 @@ int main(int argc, char *argv[])
                 return 2;
             }
         } else if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
-            fprintf(stderr, "usage: iotop [-d secs] [-n count] [-b]\n");
+            fprintf(stderr, "usage: iotop [-d secs] [-n count] [-b] [-p]\n");
             return 0;
         } else {
             fprintf(stderr, "iotop: unknown argument %s\n"
-                            "usage: iotop [-d secs] [-n count] [-b]\n", a);
+                            "usage: iotop [-d secs] [-n count] [-b] [-p]\n", a);
             return 2;
         }
     }
@@ -110,6 +148,9 @@ int main(int argc, char *argv[])
         printf("\033[2J\033[H");
 
     for (;;) {
+        char row[640], table[4096];
+        uint32_t window;
+
         if (iter > 0) {
             unsigned long dl = prev.ticks + (unsigned long)(secs * OBS_HZ);
             int r = maux_poll(0, dl);
@@ -126,6 +167,8 @@ int main(int argc, char *argv[])
             fprintf(stderr, "iotop: SYS_KSTAT went away (%s)\n", strerror(errno));
             return 1;
         }
+
+        window = (iter == 0) ? cur.ticks : obs_delta(cur.ticks, prev.ticks);
         obs_sample_row(row, sizeof row, &prev, &cur, iter == 0 ? 1 : 0);
         if (batch || iter == 0) {
             fputs(row, stdout);
@@ -133,13 +176,27 @@ int main(int argc, char *argv[])
             fputs(ROW_HOME, stdout);
             fputs(row, stdout);
         }
+
+        if (!no_proc) {
+            unsigned ncur = obs_proc_sample(sample);
+
+            if (ncur > 0) {
+                nproc = obs_proc_diff(procs, nproc, sample, ncur);
+                obs_proc_sort(procs, nproc);
+                /* Interactive keeps the frame inside 24 lines; -b prints all. */
+                obs_proc_table(table, sizeof table, procs, nproc, window,
+                               batch ? 0u : PROCS_INTERACTIVE);
+                fputs(table, stdout);
+            } else {
+                fputs("  (SYS_KSTAT op 1 unavailable: no per-process table)\n", stdout);
+            }
+        }
         fflush(stdout);
 
         prev = cur;
-        have_prev = 1;
         if (++iter == count)
             return 0;
-        if (count == 0 && iter > 0 && !batch) {
+        if (count == 0 && !batch) {
             /* best-effort `q`: console polling always fails, but a reader may
              * still deliver a byte. Never blocks (the fd is non-blocking when
              * the console supports it); ignore everything else. */
@@ -148,5 +205,4 @@ int main(int argc, char *argv[])
                 return 0;
         }
     }
-    (void)have_prev;
 }

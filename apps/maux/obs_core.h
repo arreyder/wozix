@@ -12,7 +12,7 @@
 #ifndef OBS_CORE_H
 #define OBS_CORE_H
 
-#include <stdint.h>
+#include <stdint.h>   /* no libc: the core is freestanding on the 6502 */
 
 /* One SYS_KSTAT op-0 sample, field for field, in fixed widths. The kernel
  * struct uses `unsigned long` (32-bit on llvm-mos, 64-bit on the host), so the
@@ -293,6 +293,175 @@ static inline unsigned obs_app_rate(char *buf, unsigned len, unsigned cap, uint3
         buf[len++] = t[i];
     return len;
 }
+
+/* ---- per-process table (SYS_KSTAT op 1, A2-633) ------------------------
+ *
+ * struct maux_kstat_proc carries pid, state, bank, parent, wchan, brk_pages,
+ * open_fds and cpu_ticks -- and nothing else. There is no per-process syscall
+ * counter in op 1, so none is shown; syscalls are the system-wide counter's
+ * business. Slots are the kernel's PCB slots (MAUX_PCB_MAX 48), and a slot
+ * with pid 0 or state UNUSED is not a live process.
+ */
+#define OBS_PROC_MAX 48u
+#define OBS_PROC_UNUSED 0u
+#define OBS_PROC_RUNNABLE 1u
+#define OBS_PROC_RUNNING 2u
+#define OBS_PROC_BLOCKED 3u
+#define OBS_PROC_ZOMBIE 4u
+#define OBS_PROC_STOPPED 5u
+
+typedef struct {
+    uint8_t pid;
+    uint8_t state;
+    uint8_t bank;
+    uint8_t parent;
+    uint8_t wchan;
+    uint8_t brk_pages;
+    uint8_t open_fds;
+    uint8_t is_new;        /* appeared in this interval (no previous sample) */
+    uint32_t cpu_ticks;    /* cumulative CPU ticks since the process started */
+    uint32_t d_cpu;        /* ticks billed during the interval (obs_proc_diff) */
+} obs_proc;
+
+static inline const char *obs_proc_state(uint8_t st)
+{
+    switch (st) {
+    case OBS_PROC_RUNNABLE:
+        return "rdy";
+    case OBS_PROC_RUNNING:
+        return "run";
+    case OBS_PROC_BLOCKED:
+        return "blk";
+    case OBS_PROC_ZOMBIE:
+        return "zmb";
+    case OBS_PROC_STOPPED:
+        return "stp";
+    default:
+        return "?";
+    }
+}
+
+/* Merge the current samples into the delta table: an existing pid gets
+ * d_cpu = cur - prev (wrap-safe over 32 bits), a new pid gets its whole
+ * cpu_ticks with is_new set, and a pid that is gone is dropped. Returns the
+ * number of live processes now in `tab`. */
+static inline unsigned obs_proc_diff(obs_proc *tab, unsigned n, const obs_proc *cur, unsigned ncur)
+{
+    unsigned i, j, out = 0;
+
+    for (i = 0; i < ncur; ++i) {
+        obs_proc e = cur[i];
+        e.is_new = 1u;
+        e.d_cpu = e.cpu_ticks;
+        for (j = 0; j < n; ++j) {
+            if (tab[j].pid != e.pid)
+                continue;
+            e.is_new = 0u;
+            e.d_cpu = obs_delta(e.cpu_ticks, tab[j].cpu_ticks);
+            break;
+        }
+        if (out < OBS_PROC_MAX)
+            tab[out++] = e;
+    }
+    return out;
+}
+
+/* Busiest first; ties by pid so the order is deterministic run to run. */
+static inline void obs_proc_sort(obs_proc *tab, unsigned n)
+{
+    unsigned i, j;
+
+    for (i = 1; i < n; ++i) {
+        obs_proc key = tab[i];
+        j = i;
+        while (j > 0 && (tab[j - 1].d_cpu < key.d_cpu ||
+                         (tab[j - 1].d_cpu == key.d_cpu && tab[j - 1].pid > key.pid))) {
+            tab[j] = tab[j - 1];
+            --j;
+        }
+        tab[j] = key;
+    }
+}
+
+/* CPU share of the interval in whole percent (0..100). */
+static inline uint32_t obs_proc_pct(const obs_proc *p, uint32_t window_ticks)
+{
+    uint32_t pct = obs_muldiv32(p->d_cpu, 100u, window_ticks);
+
+    return pct > 100u ? 100u : pct;
+}
+
+/* One process row, <= 80 columns:
+ *   pid  st  bk  %cpu  cpu     d_cpu  fds  brk  wchan
+ * Kept short on purpose: 40-column consoles truncate, so the two leftmost
+ * fields are the ones that matter. */
+static inline unsigned obs_proc_row(char *buf, unsigned cap, const obs_proc *p, uint32_t window_ticks)
+{
+    char cs[OBS_TIME_CAP];
+    unsigned len = 0;
+
+    len = obs_app(buf, len, cap, "  ");
+    len = obs_app_u32(buf, len, cap, p->pid);
+    len = obs_app(buf, len, cap, p->is_new ? "* " : "  ");
+    len = obs_app(buf, len, cap, obs_proc_state(p->state));
+    len = obs_app(buf, len, cap, " bk");
+    len = obs_app_u32(buf, len, cap, p->bank);
+    len = obs_app(buf, len, cap, "  ");
+    len = obs_app_u32(buf, len, cap, obs_proc_pct(p, window_ticks));
+    len = obs_app(buf, len, cap, "%  cpu ");
+    obs_fmt_cs(cs, sizeof cs, (p->cpu_ticks * 100u) / OBS_HZ);
+    {
+        unsigned i = 0;
+        while (cs[i] && len + 1u < cap)
+            buf[len++] = cs[i++];
+    }
+    len = obs_app(buf, len, cap, "s d ");
+    obs_fmt_cs(cs, sizeof cs, (p->d_cpu * 100u) / OBS_HZ);
+    {
+        unsigned i = 0;
+        while (cs[i] && len + 1u < cap)
+            buf[len++] = cs[i++];
+    }
+    len = obs_app(buf, len, cap, "s  fds ");
+    len = obs_app_u32(buf, len, cap, p->open_fds);
+    len = obs_app(buf, len, cap, "  brk ");
+    len = obs_app_u32(buf, len, cap, p->brk_pages);
+    len = obs_app(buf, len, cap, "  w ");
+    len = obs_app_u32(buf, len, cap, p->wchan);
+    len = obs_app(buf, len, cap, "\n");
+    buf[len < cap ? len : (cap ? cap - 1u : 0u)] = '\0';
+    return len;
+}
+
+/* The table: a header, the busiest `maxrows` processes, and a footer naming
+ * how many were hidden. Returns the text length. */
+static inline unsigned obs_proc_table(char *buf, unsigned cap, const obs_proc *tab, unsigned n,
+                                      uint32_t window_ticks, unsigned maxrows)
+{
+    unsigned len = 0, i, shown = n;
+
+    if (maxrows && shown > maxrows)
+        shown = maxrows;
+    len = obs_app(buf, len, cap, "  pid st bk  %cpu cpu      d_cpu   fds brk wchan\n");
+    for (i = 0; i < shown; ++i) {
+        char row[96];
+        unsigned rn = obs_proc_row(row, sizeof row, &tab[i], window_ticks), k = 0;
+        while (k < rn && len + 1u < cap)
+            buf[len++] = row[k++];
+    }
+    if (shown < n) {
+        len = obs_app(buf, len, cap, "  ... ");
+        len = obs_app_u32(buf, len, cap, n - shown);
+        len = obs_app(buf, len, cap, " more\n");
+    }
+    len = obs_app(buf, len, cap, "  ");
+    len = obs_app_u32(buf, len, cap, n);
+    len = obs_app(buf, len, cap, " process(es); a * marks one that appeared this interval; "
+                                 "op 1 has no per-process syscall counter\n");
+    buf[len < cap ? len : (cap ? cap - 1u : 0u)] = '\0';
+    return len;
+}
+
 
 /* Whole-percent helper for the CPU split (the split is already in hundredths). */
 static inline uint32_t obs_cs_pct(uint32_t cs, uint32_t dt)

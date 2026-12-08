@@ -13,6 +13,8 @@ set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 STAGE=0
 [ "${1:-}" = "--stage-only" ] && STAGE=1
+# The compiler-stamp and pattern rules write into build/ before any recipe
+# creates it, so make it first (a fresh checkout has no build/).
 mkdir -p "$ROOT/build/reports"
 LOG="$ROOT/build/reports/maux-observability.log"
 : > "$LOG"
@@ -30,6 +32,7 @@ case "$TAIL" in
 *) say "test-maux-observability: core unit test failed"; exit 1 ;;
 esac
 
+mkdir -p "$ROOT/build"
 say "== target build (LLVM-MOS, maux-llvm pattern rule) =="
 # The Makefile's $(BIN) is absolute (ROOT := $(abspath .)), so the target must
 # be spelled absolutely or make reports "No rule to make target".
