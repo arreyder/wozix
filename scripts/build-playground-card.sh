@@ -59,7 +59,7 @@ say() { echo "$@" | tee -a "$LOG"; }
 # conformance programs (which are not things to run from a playground prompt).
 # The build loop is tolerant: a tool that will not build is recorded as excluded
 # rather than failing the card (A2-641 item 1).
-TOOLS="anc awk base64 bsort cbank cc cdiag dmesg evi free hexdump httpget inetd iostat iotop less logger motd msh netstat nget pdcp ping pkg rgrep seq service stat sysmon tac tar telnet timesync top ups uptime utime viaprobe vidmode vmstat host hostname lsslot lsblk nc sscstat ramtest blkbench mktemp tuidemo"
+TOOLS="anc awk base64 bsort cbank cc cdiag dmesg evi free hexdump httpget inetd iostat iotop less logger motd msh netstat nget pdcp ping pkg rgrep seq service stat sysmon tac tar telnet timesync top ups uptime utime viaprobe vidmode vmstat host hostname lsslot lsblk nc sscstat ramtest blkbench mktemp tuidemo jq bc"
 EXCLUDE="bankbench cattest cfile chello cmemstress cpipeleak cpipeatom cpoll cposix cposix2 cproc cstdio ctcp ctrunc"
 
 say "== 1. patched kernel (third_party/patches/maux) =="
@@ -243,6 +243,13 @@ WHAT TO TRY
   mktemp -p /mnt/MINIX        ... a fresh name on the Minix volume
   tuidemo -n                  draw a libtui box and exit (drop -n to wait for
                               a key first)
+
+  jq -c . <file>              pretty/compact JSON: `jq . ETC/HOSTS` fails, so
+                              try `echo '{"a":1}' | jq .` or point it at a JSON
+                              file you wrote; `-c` compacts, `.a.b` selects
+  echo '{"a":[1,2,3]}' | jq -c '.a[1]'
+  bc                          a small calculator: `2^10`, `scale=4; 1/3`,
+                              `sqrt(2)`; reads stdin, one expression per line
 TXT
 "$ACX" import -f -d "$UNIT1" --raw -t BIN -a 0x1000 -n README "$O/README" >/dev/null
 say "  README staged on unit 1 ($(stat -c %s "$O/README") B)"
