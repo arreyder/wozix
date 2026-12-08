@@ -2,9 +2,9 @@
  *
  *   dmesg [-c] [-n lines] [-f file]
  *
- * Prints /var/log/dmesg by default; -n N prints only the last N lines and -c
+ * Prints /usr/log/dmesg by default; -n N prints only the last N lines and -c
  * truncates the file after printing. The file is normally populated at boot by
- * scripts/rc-dmesg-snippet.sh via `logger -t boot -f /var/log/dmesg`.
+ * scripts/rc-dmesg-snippet.sh via `logger -t boot -f /usr/log/dmesg`.
  * Logic lives in logfmt.h (lf_tail); build with mos-maux-clang.
  */
 #include <stdio.h>
@@ -19,7 +19,7 @@ static void usage(void)
 
 int main(int argc, char *argv[])
 {
-    const char *file = "/var/log/dmesg";
+    const char *file = "/usr/log/dmesg";
     long nlines = 0;
     int clear = 0, i;
 

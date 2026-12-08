@@ -88,6 +88,18 @@ int main(void)
     check(fsize(log) == 17 && strcmp(slurp(log), "<13>apple2e t: c\n") == 0,
           "post-rotation messages holds only the new line");
 
+    /* Second rotation must overwrite messages.1 cleanly (ProDOS MLI_RENAME
+     * returns EEXIST when the target already exists, so a remove must precede
+     * it). "d" -> 34 B (no rotate), "e" -> 51 B > 40 (rotate again). */
+    lf_log_line(log, 40, 13, "t", "d", 0);
+    lf_log_line(log, 40, 13, "t", "e", 0);
+    check(strstr(slurp(bak), "<13>apple2e t: c\n") != NULL &&
+              strstr(slurp(bak), "<13>apple2e t: d\n") != NULL &&
+              strstr(slurp(bak), "<13>apple2e t: a\n") == NULL,
+          "second rotation overwrites messages.1 (no stale lines)");
+    check(strcmp(slurp(log), "<13>apple2e t: e\n") == 0,
+          "post-second-rotation messages holds only the new line");
+
     /* stdin-style line logging through lf_log_stream. */
     snprintf(in, sizeof in, "%s/stdin.txt", dir);
     {

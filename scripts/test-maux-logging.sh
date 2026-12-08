@@ -83,7 +83,7 @@ done
 
 mame_cmd=( scripts/emu-run.sh -i "$DISK" -o "$WORK/run" -p target -f 3600 \
     -e A2_CAPS=off -e A2_KEY_DELAY=900 -e A2_POST_FRAMES=2400 \
-    -k $'logger -s -t boot hello\rlogger -t boot -f /var/log/dmesg via-boot\rlogger -f /var/log/dmesg -n 1\r' )
+    -k $'logger -s -t boot hello\rlogger -t boot -f /usr/log/dmesg via-boot\rlogger -f /usr/log/dmesg -n 1\r' )
 echo "== MAME 0.285 command (staged disk $DISK) =="
 printf '  %s\n' "${mame_cmd[*]}"
 

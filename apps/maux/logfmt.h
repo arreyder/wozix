@@ -122,7 +122,7 @@ static inline int lf_append_rotate(const char *file, const char *line, long max)
         if (strlen(file) + 3 < sizeof bak) {
             strcpy(bak, file);
             strcat(bak, ".1");
-            remove(bak);                   /* ignore ENOENT */
+            (void)remove(bak);             /* ProDOS MLI_RENAME fails EEXIST if it exists */
             rename(file, bak);
         }
     }

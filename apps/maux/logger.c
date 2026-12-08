@@ -3,7 +3,7 @@
  *   logger [-t tag] [-p pri] [-f file] [-r maxbytes] [-s] [message...]
  *
  * With no message arguments it reads stdin line by line. The default file is
- * /var/log/messages (created with its parent dirs on first use) and the default
+ * /usr/log/messages (created with its parent dirs on first use) and the default
  * cap is 8192 bytes: before a write that would exceed it, the file is rotated
  * to <file>.1 so a ProDOS volume never fills. -s also echoes to stderr.
  *
@@ -24,7 +24,7 @@ static void usage(void)
 int main(int argc, char *argv[])
 {
     const char *tag = "user";
-    const char *file = "/var/log/messages";
+    const char *file = "/usr/log/messages";
     int pri = 13;                 /* user.notice */
     long max = LF_DEFAULT_MAX;
     int echo = 0, i;

@@ -3,8 +3,8 @@
 #
 # Source (or paste) this early in /etc/rc, before maux starts the shell, so the
 # boot configuration lands in the dmesg log that `dmesg` later prints. All the
-# work is done by the native `logger` utility: `-f /var/log/dmesg` appends RFC
-# 3164 lines to /var/log/dmesg instead of the default /var/log/messages, and
+# work is done by the native `logger` utility: `-f /usr/log/dmesg` appends RFC
+# 3164 lines to /usr/log/dmesg instead of the default /usr/log/messages, and
 # `-t boot` tags them (priority defaults to user.notice = 13).
 
 boot_log() {
@@ -13,7 +13,7 @@ boot_log() {
         free
         uptime
         df
-    } | logger -t boot -f /var/log/dmesg
+    } | logger -t boot -f /usr/log/dmesg
 }
 
 # Also drop a plain breadcrumb into the general message log.
