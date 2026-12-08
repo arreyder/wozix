@@ -523,6 +523,7 @@ var emuCases = []emuCase{
 			}
 			return []string{"ps | wc -l line not found on screen"}
 		}},
+	mauxByeCase(),
 	mauxBanksCase(8), mauxBanksCase(16), mauxBanksCase(32), mauxBanksCase(64), mauxBanksCase(128),
 	// bsort (apps/maux/bsort.c): 1200 lines (~31 KB, 3 runs) through the
 	// data pool, output read back from the disk image and checked against
@@ -873,7 +874,6 @@ func runEmu(reportPath string, jobs int, only string) int {
 		// becoming a workload in the existing gate or case manifest.
 		available := append(slices.Clone(emuCases), netdTransportSmoke())
 		available = append(available, conditionCases()...)
-		available = append(available, mauxByeCase())
 		names := strings.Split(only, ",")
 		for _, c := range available {
 			if slices.Contains(names, c.Name) {
@@ -1577,22 +1577,14 @@ func runMonitorCase(ctx context.Context, c emuCase, opts emu.Options, res emuCas
 	return res
 }
 
-// mauxByeCase (A2-581): `bye /mnt/MAUX/TENANT.SYSTEM`, then the relaunched
-// shell answers `ls` and `echo`. Opt-in by name (-only maux-bye), not part
-// of the default emu list: no lab-reachable MAME tier completes the round
-// trip on the a2-537 baseline yet.
-//   - target (Mockingboard 6522 tick): the tenant runs and writes BYE.MARK,
-//     but TMR_REARM only re-enables the VIA's T1 interrupt and leaves
-//     K_IRQ_HOOK on TIMER_ISR_NOP (parked there by TMR_QUIESCE), so T1 is
-//     never acked and the machine sits in an IRQ storm (A2-581 report).
-//   - target-nomb (cooperative, no tick): harness keystrokes never wake
-//     the shell (scripts/test-viaprobe.sh --no-card note).
-//   - mouse VBL tier, the tier maux's own check_mame.py bye phase uses
-//     (-sl5 mouse, -sl4 "", UltraTerm in slot 3): needs the a2mouse
-//     romset, which roms/mame does not carry.
-//
-// The checks mirror check_mame.py's bye phase: the return line, the
-// tenant's BYE.MARK, and a shell that answers afterwards.
+// mauxByeCase (A2-581, default since A2-582): `bye /mnt/MAUX/TENANT.SYSTEM`,
+// then the relaunched shell answers `ls` and `echo`, on the target
+// (Mockingboard) tier. It needs maux patch 0017: without it TMR_REARM leaves
+// K_IRQ_HOOK on TIMER_ISR_NOP after bye, T1 is never acked and the machine
+// sits in an IRQ storm (A2-581). The checks mirror maux check_mame.py's bye
+// phase: the return line, the tenant's BYE.MARK, and a shell that answers
+// afterwards. (The mouse VBL tier that check_mame.py uses needs the a2mouse
+// romset, which roms/mame does not carry.)
 func mauxByeCase() emuCase {
 	return emuCase{Name: "maux-bye", Frames: 2700, Disk: "build/disks/maux-patched.po", Profile: "target",
 		Env:  []string{"A2_CAPS=off", "A2_KEY_DELAY=1200", "A2_POST_FRAMES=1200"},
