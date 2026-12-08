@@ -52,6 +52,17 @@ done
 [[ $driver == apple2e || $driver == apple2ee ]] || { echo "emu-run: unsupported driver $driver" >&2; exit 2; }
 [[ -f $ROOT/emulator/mame/profiles/$profile ]] || { echo "emu-run: no profile $profile" >&2; exit 2; }
 
+# A2-467: docker run mounts $ROOT at /work, so the disk image and the output
+# dir must resolve under $ROOT; a /tmp path is unreachable inside the container
+# (MAME exits 4 with no useful diagnostic). Fail closed before touching the
+# filesystem or calling Docker, so a bad invocation costs nothing.
+for p in "$img" "$out"; do
+  [[ -n $p ]] || continue
+  case "$(realpath -m --relative-to="$ROOT" "$p")" in
+    ..*|/*) echo "emu-run: -i/-o paths must reside under \$ROOT (e.g. build/emu/...) for Docker /work mount" >&2; exit 2 ;;
+  esac
+done
+
 rm -rf "$out"
 mkdir -p "$out"
 rel() { realpath --relative-to="$ROOT" "$1"; }
