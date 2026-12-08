@@ -133,30 +133,6 @@ static void mend(const char *op)
 
 
 /* --- block transport over the RAM disk -------------------------------- */
-#ifdef SIM_TIMING
-/* Timing-only build: the transport and copy hooks move no bytes, so the
- * op cycle counts measure VFS CPU without the harness's own copy cost. */
-static int sim_read_blk(void *ctx, uint32_t blk, uint8_t *buf)
-{
-    (void)ctx; (void)buf;
-    return blk < (uint32_t)SIM_BLOCKS ? 0 : -1;
-}
-static int sim_write_blk(void *ctx, uint32_t blk, const uint8_t *buf)
-{
-    (void)ctx; (void)buf;
-    return blk < (uint32_t)SIM_BLOCKS ? 0 : -1;
-}
-static int sim_copy_in(void *ctx, void *dst, uint16_t src, uint16_t len)
-{
-    (void)ctx; (void)dst; (void)src; (void)len;
-    return 0;
-}
-static int sim_copy_out(void *ctx, uint16_t dst, const void *src, uint16_t len)
-{
-    (void)ctx; (void)dst; (void)src; (void)len;
-    return 0;
-}
-#else
 static int sim_read_blk(void *ctx, uint32_t blk, uint8_t *buf)
 {
     uint32_t t = cyc();
@@ -191,45 +167,50 @@ static int sim_write_blk(void *ctx, uint32_t blk, const uint8_t *buf)
 }
 
 /* --- cross-bank copy hooks over the simulated guest window ------------ */
+/* Fault (return -1) on a window/wrap violation BEFORE any byte is copied,
+ * then charge the elapsed cycles to g_hook in every path (A2-574). */
 static int sim_copy_in(void *ctx, void *dst, uint16_t src, uint16_t len)
 {
-    uint32_t _t = cyc();
-    int _r;
-    uint8_t *d = (uint8_t *)dst;
-    uint32_t i;
+    uint32_t t = cyc();
+    int r;
     (void)ctx;
-    if (len == 0)
-        _r = 0;
-    if ((uint32_t)src + len > 0x10000u)
-        _r = -1;
-    if (src < GUEST_BASE || (uint32_t)src + len > GUEST_BASE + GUEST_LEN)
-        _r = -1;
-    for (i = 0; i < len; ++i)
-        d[i] = guest[(src - GUEST_BASE) + i];
-    return 0;
-    g_hook += cyc() - _t;
-    return _r;
+    if (len == 0) {
+        r = 0;
+    } else if ((uint32_t)src + len > 0x10000u ||
+               src < GUEST_BASE ||
+               (uint32_t)src + len > GUEST_BASE + GUEST_LEN) {
+        r = -1;
+    } else {
+        uint8_t *d = (uint8_t *)dst;
+        uint32_t i;
+        for (i = 0; i < len; ++i)
+            d[i] = guest[(src - GUEST_BASE) + i];
+        r = 0;
+    }
+    g_hook += cyc() - t;
+    return r;
 }
 static int sim_copy_out(void *ctx, uint16_t dst, const void *src, uint16_t len)
 {
-    uint32_t _t = cyc();
-    int _r;
-const uint8_t *s = (const uint8_t *)src;
-    uint32_t i;
+    uint32_t t = cyc();
+    int r;
     (void)ctx;
-    if (len == 0)
-        _r = 0;
-    if ((uint32_t)dst + len > 0x10000u)
-        _r = -1;
-    if (dst < GUEST_BASE || (uint32_t)dst + len > GUEST_BASE + GUEST_LEN)
-        _r = -1;
-    for (i = 0; i < len; ++i)
-        guest[(dst - GUEST_BASE) + i] = s[i];
-    return 0;
-    g_hook += cyc() - _t;
-    return _r;
+    if (len == 0) {
+        r = 0;
+    } else if ((uint32_t)dst + len > 0x10000u ||
+               dst < GUEST_BASE ||
+               (uint32_t)dst + len > GUEST_BASE + GUEST_LEN) {
+        r = -1;
+    } else {
+        const uint8_t *s = (const uint8_t *)src;
+        uint32_t i;
+        for (i = 0; i < len; ++i)
+            guest[(dst - GUEST_BASE) + i] = s[i];
+        r = 0;
+    }
+    g_hook += cyc() - t;
+    return r;
 }
-#endif /* SIM_TIMING */
 
 /* --- mailbox helpers -------------------------------------------------- */
 static void mb16(mx_mbox_t *m, unsigned off, uint16_t v)
@@ -508,6 +489,50 @@ int main(void)
     mb16(&m, MXM_PTR1, BAD_PTR);
     m.b[MXM_FLAGS] = MX_VFS_RD;
     chk(mx_vfs_dispatch(&g_state, &m) == 0x53, "unterminated path -> $53");
+
+    /* A2-574: copy-hook fault checks (bounds + wrap; nothing copied) */
+    {
+        uint8_t dst[8];
+        int i, r;
+        for (i = 0; i < 8; ++i)
+            dst[i] = 0x5A;                                      /* guard pattern */
+        r = sim_copy_in((void *)0, dst, GUEST_BASE - 1u, 1u);   /* below window */
+        chk(r == -1, "hook copy_in below window -> -1");
+        r = sim_copy_in((void *)0, dst, (uint16_t)(GUEST_BASE + GUEST_LEN), 1u); /* above */
+        chk(r == -1, "hook copy_in above window -> -1");
+        r = sim_copy_in((void *)0, dst, 0xFFFFu, 2u);           /* wraps past $FFFF */
+        chk(r == -1, "hook copy_in wrap -> -1");
+        for (i = 0; i < 8; ++i)
+            if (dst[i] != 0x5A)
+                break;
+        chk(i == 8, "hook copy_in fault left the destination untouched");
+        r = sim_copy_in((void *)0, dst, GUEST_BASE, 0u);        /* len 0 ok */
+        chk(r == 0, "hook copy_in len 0 -> 0");
+        r = sim_copy_out((void *)0, GUEST_BASE - 1u, dst, 1u);  /* below window */
+        chk(r == -1, "hook copy_out below window -> -1");
+        r = sim_copy_out((void *)0, 0xFFFFu, dst, 2u);          /* wrap */
+        chk(r == -1, "hook copy_out wrap -> -1");
+        /* dispatcher mapping: out-of-window path -> $53 */
+        op(&m, VFS_OPEN);
+        mb16(&m, MXM_PTR1, GUEST_BASE - 1u);
+        m.b[MXM_FLAGS] = MX_VFS_RD;
+        chk(mx_vfs_dispatch(&g_state, &m) == 0x53, "out-of-window path -> $53");
+        /* dispatcher mapping: out-of-window data buffer -> short count 0 */
+        op(&m, VFS_OPEN); mb16(&m, MXM_PTR1, P_F); m.b[MXM_FLAGS] = MX_VFS_RD;
+        if (mx_vfs_dispatch(&g_state, &m) == 0x00) {
+            uint8_t rd = m.b[MXM_REF];
+            op(&m, VFS_SEEK); m.b[MXM_REF] = rd; mb32(&m, MXM_D0, 0);
+            mx_vfs_dispatch(&g_state, &m);
+            op(&m, VFS_READ); m.b[MXM_REF] = rd;
+            mb16(&m, MXM_BUF, (uint16_t)(GUEST_BASE + GUEST_LEN));
+            mb32(&m, MXM_D0, 512u);
+            chk(mx_vfs_dispatch(&g_state, &m) == 0x00 && mbget32(&m, MXM_D0) == 0,
+                "out-of-window read buffer -> short count 0");
+            op(&m, VFS_CLOSE); m.b[MXM_REF] = rd; mx_vfs_dispatch(&g_state, &m);
+        } else {
+            chk(0, "hook fault checks: open /bin/f");
+        }
+    }
 
     /* SYNC */
     mbegin();
