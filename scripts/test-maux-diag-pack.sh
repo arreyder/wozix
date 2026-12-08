@@ -35,8 +35,16 @@ HTAIL=$("$ROOT/build/host_core_host_test" 2>&1 | tail -1)
 say "$HTAIL"
 case "$HTAIL" in *"0 failures") ;; *) say "test-maux-diag-pack: host core unit test failed"; exit 1;; esac
 
+say "== diag pack 2 cores: sscstat / ramtest / blkbench (A2-653) =="
+gcc -std=c99 -Wall -Wextra -Werror -O2 -I "$ROOT/apps/maux" \
+    -o "$ROOT/build/diag_pack2_host_test" "$ROOT/apps/maux/diag_pack2_host_test.c" 2>&1 | tee -a "$LOG"
+"$ROOT/build/diag_pack2_host_test" 2>&1 | tee -a "$LOG" >/dev/null
+DTAIL=$("$ROOT/build/diag_pack2_host_test" 2>&1 | tail -1)
+say "$DTAIL"
+case "$DTAIL" in *"0 failures") ;; *) say "test-maux-diag-pack: diag pack 2 core unit test failed"; exit 1;; esac
+
 say "== target builds (LLVM-MOS, maux-llvm pattern rule) =="
-for t in hostname lsslot lsblk nc host; do
+for t in hostname lsslot lsblk nc host sscstat ramtest blkbench; do
     stage_make "bin/maux-llvm/$t.bin" >>"$LOG" 2>&1
     BIN="$ROOT/build/bin/maux-llvm/$t.bin"
     MAP="$ROOT/build/bin/maux-llvm/$t.map"
