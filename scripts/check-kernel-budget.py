@@ -14,7 +14,9 @@ default, so existing callers stay fast and their behaviour is unchanged.
 When the listing defines P1_VFS_BASE (maux patch 0016), the check also fails
 if any assembled 3-byte instruction's absolute operand lands in a VFS
 reservation: page 1 $0140-$017F or main $0800-$09FF. byelaunch.s is exempt:
-it runs at bye time, after page 1 is saved and before it is restored.
+it runs at bye time, after page 1 is saved and before it is restored. So is
+procdev.s's one `jsr $0800`: patch 0018's VFS_BOOT entering the boot-only
+VBOOT it loaded there, which is what the reservation is for.
 """
 import argparse
 import pathlib
@@ -40,6 +42,7 @@ def check_budget(maux):
 
 RESERVED = ((0x0140, 0x0180, "page-1 VFS windows"), (0x0800, 0x0A00, "VFS bounce"))
 RESERVE_EXEMPT = ("../kernel/byelaunch.s",)
+VBOOT_CALL = ("../kernel/procdev.s", 0x20, 0x0800)   # jsr VFS_BOUNCE (0018)
 CODE3 = re.compile(r"^\s*\d+\s*\|\s*\d+\s+(\S+)\s+(\d+)\s*\|\s*Code\s*\|[^|]*\|[^|]*\|\s*3\s*\|"
                    r"\s*[0-9A-F]{2}/([0-9A-F]{4})\s*:\s*([0-9A-F]{2}) ([0-9A-F]{2}) ([0-9A-F]{2})\s*\|")
 
@@ -55,6 +58,8 @@ def check_reservations(maux):
         if not m or m[1] in RESERVE_EXEMPT or int(m[4], 16) & 0x0F == 0x0F:
             continue  # xF: 65C02 BBR/BBS (zp + rel, not absolute)
         target = int(m[6], 16) << 8 | int(m[5], 16)
+        if (m[1], int(m[4], 16), target) == VBOOT_CALL:
+            continue
         for lo, hi, what in RESERVED:
             if lo <= target < hi:
                 hits.append(f"{m[1]}:{m[2]} ${m[3]} -> ${target:04X} ({what})")
