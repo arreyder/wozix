@@ -12,6 +12,10 @@
 # Usage: scripts/test-host-scripts.sh   (run from anywhere; resolves the
 # repo root from its own path). Exit 0 iff every suite passes.
 set -eu
+# A2-620: the go builds below run in a tree whose parent is an hg store, so
+# `go build` finds two VCSs and refuses to stamp without this. The test-m7-*.sh
+# scripts export it the same way (A2-599 observation).
+export GOFLAGS="${GOFLAGS:--buildvcs=false}"
 REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
 A2_SERIAL_LOCK=$(mktemp "${TMPDIR:-/tmp}/a2-host-scripts-lock.XXXXXX")
 export A2_SERIAL_LOCK
