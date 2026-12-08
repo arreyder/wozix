@@ -22,17 +22,19 @@ Stays refused, unchanged: everything else under `/mnt/MINIX` still falls to `VR_
 
 Write-intent OPEN — two options, no decision here: (a) keep Phase 2 (any intent opens; first WRITE returns `$2B` if the mount ever goes read-only) — minimal diff, matches ProDOS-on-R/O-media semantics; (b) refuse write-intent opens at OPEN time — fail-fast but observable behavior change vs ProDOS. Lean: (a).
 
-## 2. Byte placement (MODEL estimates; flat 64 B + VRES 79 B free per `byte-cost.md` + A2-587 §Placement)
+## 2. Byte placement (MODEL estimates; flat 70 B + VRES 8 B free per A2-603 — was 64/79 B at A2-587)
+
+A2-603 changed the board: patch 0019 grew VRES 689 → 760 of 768 B (**8 B free**), while the flat image gained 6 B (64 → **70 B** free). VRES-tail placement is dead — even one inline downcall encode (~15-20 B) no longer fits. All new encode logic therefore lives in **flat**, calling into VRES (`vfs_call`, `preq` helpers) by address, exactly as the existing flat hooks already do.
 
 | Hook | Est. | Home |
 |---|---|---|
-| WRITE arm (`PRC_FILE_WR` tag branch + mark/EOF refresh) | ~15 B flat + ~15 B VRES encode | Flat arm as in Phase 2 (procfile2.s arms were 10–20 B); encode beside the READ downcall in VRES |
-| OPEN write-intent check (only if option (b)) | ~8 B flat | Same OPEN hook |
-| CREATE / UNLINK / TRUNC / SYNC downcalls | ~25–30 B each VRES | Extend `vfs_path` in VRES (it already does OPEN/GFI encodes) |
-| RENAME downcall (two pathnames) | ~40 B VRES | Same |
-| CLOSE cache-sync hook | ~10 B flat + VFS-side flush (already in core) | Flat CLOSE arm |
+| WRITE arm + mark/EOF refresh + encode | ~25 B flat | Flat `PRC_FILE_WR` arm (procfile2.s arms were 10-20 B in Phase 2) |
+| OPEN write-intent check (only if option (b)) | ~6 B flat | Same OPEN hook (or drop it: option (a) costs 0) |
+| CREATE / UNLINK / TRUNC / SYNC encodes | table-driven, see §6 | Flat shared loop + table (not VRES) |
+| RENAME encode (two pathnames) | table + flag bit, see §6 | Flat shared loop + table, or deferred |
+| CLOSE cache-sync hook | ~8 B flat + VFS-side flush (already in core) | Flat CLOSE arm |
 
-Totals ≈ 25 B flat (fits the 64 B) but ≈ 165 B VRES against 79 B free — **short by ~86 B, so a new or enlarged blob region is required** (flagged, not fitted; recalibrated in §6 to a ~20-30 B gap with ranked options). VBOOT (2 B free) is boot-only and unusable. What Agent 3 must measure first: the play-image link map for a ≥200 B free block reachable without bank switching, or headroom above `$12FF` to grow VRES (file:line evidence from the built map, same method as `byte-cost.md`). KSEG/LSEG were untouched by Phase 2 (3049/2045 B) but their free space is unmeasured — do not assume it.
+VRES takes **zero new bytes**. VBOOT (2 B free) is boot-only and unusable. KSEG ends at `$DFE9` (~22 B max before the top, less the BSS arena — measured, ruled out); LSEG notes ~18 B free (measured, ruled out); `$BF10` is a transient swap window, not a home; above `$12FF` is LSEG (pinned by `check_lseg.py`), so VRES cannot grow. Details and fallbacks in §6.
 
 ## 3. Semantics (options, not decisions)
 
@@ -42,9 +44,9 @@ Totals ≈ 25 B flat (fits the 64 B) but ≈ 165 B VRES against 79 B free — **
 - **Chunk loop:** writes reuse the `PRC_FILE_READ` loop shape via `PRC_FILE_WR` (kdevblk.s:379 documents the mirror convention): one 512 B lap per downcall, short/partial counts terminate the lap, error byte aborts the loop.
 - **CREATE of executables + Q1/Q7:** MLI CREATE carries `aux_type`, so store it to `gid` verbatim at create time (A2-593 rule); natively created files without aux keep `gid` 0 and are refused at spawn exactly as aux 0 is today. Q1 (`VFS_SETATTR` carrying mode/mtime/gid) stays the only way to chmod or set gid post-creation — present scope needs no decision. Q7 is **owner decision pending** (A2-596 reconcile): implement the A2-593 refuse rule as specified; do not add a `$0800` substitution.
 
-## 4. Stack/IRQ (blocked on A2-603)
+## 4. Stack/IRQ (A2-603 landed — gate lifted with a new budget)
 
-Phase 2's open risk stands: 116 B deep (`$018C`), 12 B margin; worst-case 94 + 42 = 136 B over the 128 B budget (A2-587 §Stack). The write path adds downcall encode + cache-touch depth on top — **do not run Phase 3 MAME until A2-603 re-measures**. If A2-603 lands SP-upcall IRQ masking, budget the WRITE arm's extra depth against the new measured margin before wiring the remaining downcalls.
+A2-603 closed Phase 2's open risk by depth cut, not masking (masking the ~9,168-cycle firmware call would overrun the 6551 receive): deepest write now `$0194`, **20 B margin**, static bound within the 128 B budget (firmware `$01A9` → `$0180`). The write path still adds encode + cache-touch depth on top — budget each new hook against the 20 B margin as it is wired, and re-measure (same taps) before MAME. If any hook pushes the observed deepest write past `$0190`, stop and shrink before proceeding.
 
 ## 5. Test plan
 
@@ -52,19 +54,16 @@ Phase 2's open risk stands: 116 B deep (`$018C`), 12 B margin; worst-case 94 + 4
 - **EMU (target profile, single-card rig):** `echo hello > /mnt/MINIX/HELLO` + `cat` round-trip; `cp` a ProDOS file to Minix and back byte-identical; `rm`, `mv` (same-dir), `truncate` via SET_EOF + GET_EOF check; post-run unit-2 `fsck` clean both checkers; ProDOS volume reads/writes unaffected in the same session; `maux-minix` + `maux-tcp` + `contend_spawn` regressions still PASS.
 - **MAME budget (MODEL):** A2-587 spent 12 runs incl. 2 voided; budget a similar envelope (~10–15 runs) with the first run reserved for the stack re-measurement from §4.
 
-## 6. Measured placement (A2-607; HOST, from the df059e7 build artifacts)
+## 6. Measured placement (A2-608; HOST — supersedes the A2-607 revision: A2-603 grew VRES 689 → 760 of 768 B, so only 8 B are free and every VRES-resident option below is dead)
 
-Per-op VRES costs measured from `build/maux-vfs/vfsmaux.lst` (a2-587 tree @ `df059e7`, same commit): the OPEN downcall encode is 14 B (offsets `0xA8-0xB5`: opcode + `jsr preq0` + flags + `jsr VFS_GO`); the path-match prefix (`0x30-0x96`) is shared and already paid; GFI reply translation (~59 B) is GFI-specific and not a template for the new ops. Recalibrated new-op costs (MODEL, to confirm at assembly): CREATE ~20 B, UNLINK ~15 B, TRUNC ~15 B, SYNC ~10 B, RENAME ~28 B (two pathnames), WRITE VRES encode ~15 B. Flat parts unchanged from §2 (~25 B total, fits the 64 B).
+Per-op costs re-measured from the `vfsmaux.lst` @ `1dec5ef` (fresh scratch build; the OPEN encode is still ~14-15 B with the same shape — `lda #op`, `jsr preq0`, flags, `jsr VFS_GO` — shifted by 0019's additions; `preq`/`preq0` shared helpers unchanged): CREATE ~20 B, UNLINK ~15 B, TRUNC ~15 B, SYNC ~10 B, RENAME ~28 B (two pathnames), WRITE encode ~15 B. VRES map confirms CODE ends `$12D3`, DATA ends `$12F7` (8 B free). A2-607's table-driven-VRES-tail recommendation is **withdrawn** — a 50-65 B table + loop cannot fit in 8 B, and VRES cannot grow past `$12FF` (LSEG `$1300-$1FFF` pinned by `check_lseg.py`; KSEG ends `$DFE9`, ~22 B max, ruled out; LSEG notes ~18 B, ruled out; `$BF10` is a transient window).
 
-Revised VRES total ≈ 100-110 B against ~80 B free (`$12AD-$12FF`; CODE ends `$128A`, DATA ends `$12AC` per the `vfsmaux.map` segment list; A2-587 reports 689 used / 79 free). The A2-606 shortfall estimate (~86 B) was conservative; the measured gap is **~20-30 B** — still does not fit, but the fix is smaller.
-
-**VRES cannot grow past `$12FF`:** LSEG occupies `$1300-$1FFF` (8 pages code+cells `$1300-$1AFF`, then `LP_MAST`/`LP_IDX0`/`LP_SLOT`, `LSEG_TOP $2000`; layout pinned by `check_lseg.py` — `mm.lseg.equ` ruling 2026-10-10, cited from the play listing). The `$BF10` mailbox is a 16 B transient swap window, not a home. KSEG free space is unmeasured (see below).
+The viable home is **flat only** (70 B free, end `$A7A2`): the new encode loop calls into VRES (`vfs_call`, shared `preq` helpers) and writes the VREQ at `$1009` by address, exactly as the existing flat hooks already do — no address-space constraint is violated.
 
 Ranked options (Agent 3 decides; all sizes MODEL until assembled):
 
-1. **Table-driven encode in the VRES tail (recommended).** One loop over an op table (`op, mode-flag, aux-flag`) instead of five inline encodes: ~20-30 B table + ~25 B loop ≈ 50-65 B VRES total with WRITE, vs ~110 B inline. Fits the ~80 B with margin, no layout change, fails closed at assembly time (ca65 errors on overflow). RENAME's second pathname rides one extra flag bit.
-2. **Defer RENAME to Phase 3b.** Without RENAME the VRES total is ~75 B — fits, but with ~5 B of margin, which one instruction can erase. Safe to attempt only because overflow fails at build time, not at runtime; fall back to option 1 on overflow.
-3. **New blob region.** Only if 1 and 2 both fail: needs a ≥64 B main-RAM home reachable without bank switches. None identified — every candidate surveyed is taken (flat 64 B spoken for by §2's hooks; page-1 windows are reserved; bank `$3B` holds the C image; LC residency needs a bank-mapping audit). An EMU run must prove any new home.
-4. **KSEG home (ruled out by measurement).** KSEG ends at `$DFE9` (LC bank 2 `$D400-$DFFF`), leaving ~22 B before the top minus an unmeasured trailing BSS arena — effectively nothing. LSEG notes ~18 B free (`loopseg.s:915`, main RAM). Neither fits even the reduced overflow, before considering that LC-banked encode code would need its own bank-mapping audit. Do not pick.
+1. **Table-driven encode in flat (recommended).** One loop over an op table instead of five inline encodes: ~20-25 B table + ~25 B loop + WRITE arm/mark (~25 B) + CLOSE sync hook (~8 B) ≈ 65-70 B total — fits the 70 B, margin thin. Fails closed at assembly (ca65 errors on overflow). RENAME's second pathname rides one extra flag bit.
+2. **Defer RENAME to Phase 3b as margin insurance.** Without RENAME the flat total is ~55-60 B (10+ B margin). Do this first if the full table does not assemble cleanly; fall back to option 1's shape minus one row.
+3. **New blob region.** Only if 1 and 2 both fail: needs a ≥64 B main-RAM home reachable without bank switches. None identified — every candidate surveyed is taken (flat 70 B spoken for; page-1 windows reserved; bank `$3B` holds the C image; LC residency needs a bank-mapping audit). An EMU run must prove any new home.
 
-Unresolved / to measure (HOST-readable, no EMU needed): exact per-op bytes at assembly (ca65 reports overflows); VRES tail byte-exact free after the table lands. Unresolved / EMU-only: nothing in placement — but the §4 stack re-measurement gates all of it.
+Unresolved / to measure (HOST-readable, no EMU needed): exact per-op bytes at assembly (ca65 reports overflows); flat byte-exact free after the table lands. Unresolved / EMU-only: nothing in placement — but each new hook must be budgeted against the §4 20 B stack margin with the same taps before MAME.
