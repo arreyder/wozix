@@ -149,4 +149,7 @@ for OPT in -Oz; do
         END { printf "UNLINKED(%s): .text=%d .rodata=%d .data=%d .bss=%d\n", O, t, r, d, b }'
 done
 
+echo "== Bank-59 stub mos-sim unit harness (A2-579) =="
+bash scripts/test-m7-b59stub-sim.sh | tail -4
+
 echo "test-minix-vfs-disp: PASS (0 MAME)"

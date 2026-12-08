@@ -188,12 +188,12 @@ bfault: lda     #1
 b59_read_blk512:
         sta     ZR8             ; block -> rc8..rc10 for up_sp_read
         stx     ZR9
-        lda     ZR4
-        sta     ZR10
         lda     ZR5
         bne     bfault          ; block >= 2^24
-        jsr     bufchk
-        bcs     bfault
+        jsr     bufchk          ; bufchk uses ZR10/ZR11 as its own pointer
+        bcs     bfault          ; scratch, so load blk hi AFTER it (A2-579)
+        lda     ZR4
+        sta     ZR10
         ldx     #P1X_SPREAD
         jsr     P1_MAINCALL
         bcs     bfault          ; driver error
