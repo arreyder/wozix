@@ -1,9 +1,21 @@
-/* vfs_disp.c -- Bank-59 mailbox dispatcher. See vfs_disp.h. Freestanding. */
+/* vfs_disp.c -- Bank-59 mailbox dispatcher. See vfs_disp.h. Freestanding.
+ *
+ * Cross-bank design (A2-557): all guest (Main-RAM) access is by copy through
+ * the state's copy_in/copy_out hooks. Paths are copied into a fixed Bank-59
+ * buffer (<= 256 B + NUL); READ/WRITE move data through a fixed 512 B staging
+ * block, one SmartPort-sized chunk at a time. No guest pointer is ever
+ * dereferenced, and no path is fetched twice.
+ */
 #include "vfs_disp.h"
 
 /* Keep the dispatcher and every opcode handler as distinct, retained symbols so
  * the Bank-59 link can prove none was dead-stripped (A2-555). */
 #define MX_RETAIN __attribute__((noinline, used))
+
+/* Fixed Bank-59 buffers (grow .bss; no heap). */
+static char mx_path1[MX_PATH_MAX + 1];
+static char mx_path2[MX_PATH_MAX + 1]; /* RENAME target, copied once */
+static uint8_t mx_stage[MX_STAGE_SIZE];
 
 static uint16_t mxm_get16(const mx_mbox_t *m, unsigned off)
 {
@@ -46,21 +58,35 @@ uint8_t mx_vfs_err(int mx_err)
     }
 }
 
-static uint8_t *mxm_xlate(mx_vfs_state_t *st, uint16_t addr, uint32_t len, int for_write)
+/* guest offset base+off if it stays within 16 bits, else -1. */
+static int mxm_gaddr(uint16_t base, uint32_t off, uint16_t *g)
 {
-    if (st->mem)
-        return st->mem(st->mem_ctx, addr, len, for_write);
-    if (st->arena) {
-        if ((uint32_t)addr + len > st->arena_len)
-            return (uint8_t *)0;
-        return st->arena + addr;
-    }
-    return (uint8_t *)(uintptr_t)addr;
+    uint32_t v = (uint32_t)base + off;
+    if (v > 0xFFFFu)
+        return -1;
+    *g = (uint16_t)v;
+    return 0;
 }
 
-static const char *mxm_cstr(mx_vfs_state_t *st, uint16_t addr)
+/* Copy a NUL-terminated guest path into a Bank-59 buffer, one byte at a time,
+ * bounded to MX_PATH_MAX. No NUL within that many bytes -> MX_EINVAL. */
+static int mxm_path(mx_vfs_state_t *st, uint16_t guest, char *buf)
 {
-    return (const char *)mxm_xlate(st, addr, 1u, 0);
+    unsigned i;
+    if (!st->copy_in)
+        return MX_EINVAL;
+    for (i = 0; i < MX_PATH_MAX; ++i) {
+        uint16_t g;
+        uint8_t ch = 0;
+        if (mxm_gaddr(guest, i, &g) != 0)
+            return MX_EINVAL;
+        if (st->copy_in(st->copy_ctx, &ch, g, 1u) != 0)
+            return MX_EINVAL;
+        buf[i] = (char)ch;
+        if (ch == 0)
+            return MX_OK;
+    }
+    return MX_EINVAL; /* unterminated within MX_PATH_MAX */
 }
 
 static mx_fd_t *mxm_fd(mx_vfs_state_t *st, uint8_t ref)
@@ -89,10 +115,9 @@ void mx_vfs_init(mx_vfs_state_t *st)
     if (!st)
         return;
     st->rw = 0;
-    st->mem = (mx_mem_xlate_fn)0;
-    st->mem_ctx = (void *)0;
-    st->arena = (uint8_t *)0;
-    st->arena_len = 0;
+    st->copy_in = (mx_copy_in_fn)0;
+    st->copy_out = (mx_copy_out_fn)0;
+    st->copy_ctx = (void *)0;
     for (i = 0; i < MX_VFS_MAXFDS; ++i) {
         st->fds[i].ino = 0;
         st->fds[i].pos = 0;
@@ -111,6 +136,15 @@ void mx_vfs_set_transport(mx_vfs_state_t *st, mx_read_blk512_fn rfn,
     st->fs.ctx = ctx;
 }
 
+void mx_vfs_set_copy(mx_vfs_state_t *st, mx_copy_in_fn cin, mx_copy_out_fn cout, void *ctx)
+{
+    if (!st)
+        return;
+    st->copy_in = cin;
+    st->copy_out = cout;
+    st->copy_ctx = ctx;
+}
+
 static MX_RETAIN uint8_t op_mount(mx_vfs_state_t *st, mx_mbox_t *m)
 {
     mx_read_blk512_fn r = st->fs.read_blk512;
@@ -125,19 +159,24 @@ static MX_RETAIN uint8_t op_mount(mx_vfs_state_t *st, mx_mbox_t *m)
         return 0x53u;
     e = want_rw ? mx_mount_rw(&st->fs, r, w, ctx) : mx_mount(&st->fs, r, ctx);
     st->rw = want_rw && (e == MX_OK);
+    if (e == MX_OK) {
+        /* a remount must not orphan live fds onto the new image */
+        unsigned i;
+        for (i = 0; i < MX_VFS_MAXFDS; ++i)
+            st->fds[i].in_use = 0;
+    }
     return mx_vfs_err(e);
 }
 
 static MX_RETAIN uint8_t op_open(mx_vfs_state_t *st, mx_mbox_t *m)
 {
-    const char *path = mxm_cstr(st, mxm_get16(m, MXM_PTR1));
     uint16_t ino = 0;
     mx_inode_t in;
     int e, idx;
 
-    if (!path)
+    if (mxm_path(st, mxm_get16(m, MXM_PTR1), mx_path1) != MX_OK)
         return 0x53u;
-    e = mx_lookup(&st->fs, path, &ino, &in);
+    e = mx_lookup(&st->fs, mx_path1, &ino, &in);
     if (e != MX_OK)
         return mx_vfs_err(e);
     idx = mxm_fd_alloc(st);
@@ -157,34 +196,45 @@ static MX_RETAIN uint8_t op_read(mx_vfs_state_t *st, mx_mbox_t *m)
 {
     mx_fd_t *fd = mxm_fd(st, m->b[MXM_REF]);
     mx_inode_t in;
-    uint32_t len;
-    uint8_t *buf;
-    int32_t n;
+    uint32_t len, done = 0;
+    uint16_t guest = mxm_get16(m, MXM_BUF);
 
     if (!fd)
         return 0x43u; /* invalid refnum */
     if (!(fd->flags & MX_VFS_RD))
         return 0x53u;
-    len = mxm_get32(m, MXM_D0);
-    buf = mxm_xlate(st, mxm_get16(m, MXM_BUF), len, 1);
-    if (!buf && len)
+    if (!st->copy_out)
         return 0x53u;
+    len = mxm_get32(m, MXM_D0);
     if (mx_read_inode(&st->fs, fd->ino, &in) != MX_OK)
         return 0x27u;
-    n = mx_read(&st->fs, &in, fd->pos, buf, len);
-    if (n < 0)
-        return mx_vfs_err((int)n);
-    fd->pos += (uint32_t)n;
-    mxm_put32(m, MXM_D0, (uint32_t)n);
+    while (done < len) {
+        uint32_t chunk = len - done;
+        uint16_t g;
+        int32_t n;
+        if (chunk > MX_STAGE_SIZE)
+            chunk = MX_STAGE_SIZE;
+        if (mxm_gaddr(guest, done, &g) != 0)
+            break;
+        n = mx_read(&st->fs, &in, fd->pos + done, mx_stage, chunk);
+        if (n <= 0)
+            break;
+        if (st->copy_out(st->copy_ctx, g, mx_stage, (uint16_t)n) != 0)
+            break;
+        done += (uint32_t)n;
+        if ((uint32_t)n < chunk)
+            break;
+    }
+    fd->pos += done;
+    mxm_put32(m, MXM_D0, done);
     return 0x00u;
 }
 
 static MX_RETAIN uint8_t op_write(mx_vfs_state_t *st, mx_mbox_t *m)
 {
     mx_fd_t *fd = mxm_fd(st, m->b[MXM_REF]);
-    uint32_t len;
-    const uint8_t *buf;
-    int32_t n;
+    uint32_t len, done = 0;
+    uint16_t guest = mxm_get16(m, MXM_BUF);
 
     if (!fd)
         return 0x43u; /* invalid refnum */
@@ -194,15 +244,28 @@ static MX_RETAIN uint8_t op_write(mx_vfs_state_t *st, mx_mbox_t *m)
         return 0x53u;
     if (!st->rw)
         return 0xEFu; /* EROFS */
-    len = mxm_get32(m, MXM_D0);
-    buf = mxm_xlate(st, mxm_get16(m, MXM_BUF), len, 0);
-    if (!buf && len)
+    if (!st->copy_in)
         return 0x53u;
-    n = mx_write(&st->fs, fd->ino, fd->pos, buf, len);
-    if (n < 0)
-        return mx_vfs_err((int)n);
-    fd->pos += (uint32_t)n;
-    mxm_put32(m, MXM_D0, (uint32_t)n);
+    len = mxm_get32(m, MXM_D0);
+    while (done < len) {
+        uint32_t chunk = len - done;
+        uint16_t g;
+        int32_t n;
+        if (chunk > MX_STAGE_SIZE)
+            chunk = MX_STAGE_SIZE;
+        if (mxm_gaddr(guest, done, &g) != 0)
+            break;
+        if (st->copy_in(st->copy_ctx, mx_stage, g, (uint16_t)chunk) != 0)
+            break;
+        n = mx_write(&st->fs, fd->ino, fd->pos + done, mx_stage, chunk);
+        if (n <= 0)
+            break;
+        done += (uint32_t)n;
+        if ((uint32_t)n < chunk)
+            break;
+    }
+    fd->pos += done;
+    mxm_put32(m, MXM_D0, done);
     return 0x00u;
 }
 
@@ -226,14 +289,13 @@ static MX_RETAIN uint8_t op_seek(mx_vfs_state_t *st, mx_mbox_t *m)
 
 static MX_RETAIN uint8_t op_create(mx_vfs_state_t *st, mx_mbox_t *m)
 {
-    const char *path = mxm_cstr(st, mxm_get16(m, MXM_PTR1));
     uint16_t ino = 0;
     int e;
     if (!st->rw)
         return 0xEFu;
-    if (!path)
+    if (mxm_path(st, mxm_get16(m, MXM_PTR1), mx_path1) != MX_OK)
         return 0x53u;
-    e = mx_create(&st->fs, path, mxm_get16(m, MXM_MODE), &ino);
+    e = mx_create(&st->fs, mx_path1, mxm_get16(m, MXM_MODE), &ino);
     if (e != MX_OK)
         return mx_vfs_err(e);
     mxm_put16(m, MXM_PTR2, ino);
@@ -242,14 +304,13 @@ static MX_RETAIN uint8_t op_create(mx_vfs_state_t *st, mx_mbox_t *m)
 
 static MX_RETAIN uint8_t op_mkdir(mx_vfs_state_t *st, mx_mbox_t *m)
 {
-    const char *path = mxm_cstr(st, mxm_get16(m, MXM_PTR1));
     uint16_t ino = 0;
     int e;
     if (!st->rw)
         return 0xEFu;
-    if (!path)
+    if (mxm_path(st, mxm_get16(m, MXM_PTR1), mx_path1) != MX_OK)
         return 0x53u;
-    e = mx_mkdir(&st->fs, path, mxm_get16(m, MXM_MODE), &ino);
+    e = mx_mkdir(&st->fs, mx_path1, mxm_get16(m, MXM_MODE), &ino);
     if (e != MX_OK)
         return mx_vfs_err(e);
     mxm_put16(m, MXM_PTR2, ino);
@@ -258,44 +319,41 @@ static MX_RETAIN uint8_t op_mkdir(mx_vfs_state_t *st, mx_mbox_t *m)
 
 static MX_RETAIN uint8_t op_unlink(mx_vfs_state_t *st, mx_mbox_t *m)
 {
-    const char *path = mxm_cstr(st, mxm_get16(m, MXM_PTR1));
     if (!st->rw)
         return 0xEFu;
-    if (!path)
+    if (mxm_path(st, mxm_get16(m, MXM_PTR1), mx_path1) != MX_OK)
         return 0x53u;
-    return mx_vfs_err(mx_unlink(&st->fs, path));
+    return mx_vfs_err(mx_unlink(&st->fs, mx_path1));
 }
 
 static MX_RETAIN uint8_t op_rmdir(mx_vfs_state_t *st, mx_mbox_t *m)
 {
-    const char *path = mxm_cstr(st, mxm_get16(m, MXM_PTR1));
     if (!st->rw)
         return 0xEFu;
-    if (!path)
+    if (mxm_path(st, mxm_get16(m, MXM_PTR1), mx_path1) != MX_OK)
         return 0x53u;
-    return mx_vfs_err(mx_rmdir(&st->fs, path));
+    return mx_vfs_err(mx_rmdir(&st->fs, mx_path1));
 }
 
 static MX_RETAIN uint8_t op_rename(mx_vfs_state_t *st, mx_mbox_t *m)
 {
-    const char *oldp = mxm_cstr(st, mxm_get16(m, MXM_PTR1));
-    const char *newp = mxm_cstr(st, mxm_get16(m, MXM_PTR2));
     if (!st->rw)
         return 0xEFu;
-    if (!oldp || !newp)
+    if (mxm_path(st, mxm_get16(m, MXM_PTR1), mx_path1) != MX_OK)
         return 0x53u;
-    return mx_vfs_err(mx_rename_samedir(&st->fs, oldp, newp));
+    if (mxm_path(st, mxm_get16(m, MXM_PTR2), mx_path2) != MX_OK)
+        return 0x53u;
+    return mx_vfs_err(mx_rename_samedir(&st->fs, mx_path1, mx_path2));
 }
 
 static MX_RETAIN uint8_t op_stat(mx_vfs_state_t *st, mx_mbox_t *m)
 {
-    const char *path = mxm_cstr(st, mxm_get16(m, MXM_PTR1));
     uint16_t ino = 0;
     mx_inode_t in;
     int e;
-    if (!path)
+    if (mxm_path(st, mxm_get16(m, MXM_PTR1), mx_path1) != MX_OK)
         return 0x53u;
-    e = mx_lookup(&st->fs, path, &ino, &in);
+    e = mx_lookup(&st->fs, mx_path1, &ino, &in);
     if (e != MX_OK)
         return mx_vfs_err(e);
     mxm_put32(m, MXM_D0, in.size);
