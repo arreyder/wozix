@@ -24,9 +24,9 @@ static void wr32(uint8_t *p, uint32_t v)
     p[2] = (uint8_t)((v >> 16) & 0xFFu);
     p[3] = (uint8_t)((v >> 24) & 0xFFu);
 }
-static uint8_t slen(const char *s)
+static unsigned slen(const char *s)
 {
-    uint8_t n = 0;
+    unsigned n = 0;
     while (s[n])
         ++n;
     return n;
@@ -176,6 +176,11 @@ static int rw_set_zone(mx_fs_t *fs, mx_inode_t *in, uint32_t block, uint32_t z)
             sub = rw_alloc_zone(fs);
             if (!sub)
                 return MX_ENOSPC;
+            /* rw_alloc_zone dirtied the zmap slot and may have evicted
+             * zone[8]'s slot: re-fetch before writing through p. */
+            p = mx_cache_get_mut(fs, in->zone[8]);
+            if (!p)
+                return MX_EIO;
             wr32(p + idx * 4u, sub);
             p = mx_cache_get_mut(fs, sub);
             if (!p)
@@ -265,6 +270,25 @@ int32_t mx_write(mx_fs_t *fs, uint16_t ino, uint32_t offset, const void *buf, ui
     return r;
 }
 
+/* Free the single-indirect child blocks of a double-indirect master. The
+ * master block is re-fetched each step because rw_free_zone dirties the zmap
+ * slot and may evict the master's cache slot. */
+static void rw_free_double_children(mx_fs_t *fs, uint32_t master)
+{
+    uint32_t k;
+    if (master == 0)
+        return;
+    for (k = 0; k < MX_INDIRECT_PER; ++k) {
+        const uint8_t *p = mx_cache_get(fs, master);
+        uint32_t sub;
+        if (!p)
+            break;
+        sub = rd32(p + k * 4u); /* Minix index blocks: consecutive uint32 */
+        if (sub)
+            rw_free_zone(fs, sub);
+    }
+}
+
 static void rw_free_all_zones(mx_fs_t *fs, mx_inode_t *in)
 {
     uint32_t nblocks = (in->size + MX_ZONE_SIZE - 1) / MX_ZONE_SIZE;
@@ -276,8 +300,10 @@ static void rw_free_all_zones(mx_fs_t *fs, mx_inode_t *in)
     }
     if (in->zone[7])
         rw_free_zone(fs, in->zone[7]);
-    if (in->zone[8])
+    if (in->zone[8]) {
+        rw_free_double_children(fs, in->zone[8]);
         rw_free_zone(fs, in->zone[8]);
+    }
     inode_zero(in);
 }
 
@@ -324,7 +350,7 @@ static int rw_split(const char *path, char *parent, uint32_t pcap, char *name, u
 }
 
 static int rw_dir_find(mx_fs_t *fs, const mx_inode_t *dir, const char *name,
-                       uint8_t nlen, uint32_t *pos_out, uint16_t *ino_out)
+                       unsigned nlen, uint32_t *pos_out, uint16_t *ino_out)
 {
     uint32_t pos = 0;
     uint8_t raw[MX_DIRENT_SIZE];
@@ -361,7 +387,7 @@ static int rw_dir_add(mx_fs_t *fs, uint16_t parentIno, const char *name, uint16_
     mx_inode_t dir;
     uint32_t pos = 0;
     uint8_t raw[MX_DIRENT_SIZE];
-    uint8_t nlen = slen(name);
+    unsigned nlen = slen(name);
     if (mx_read_inode(fs, parentIno, &dir) != MX_OK)
         return MX_EINVAL;
     while (pos + MX_DIRENT_SIZE <= dir.size) {
@@ -608,6 +634,7 @@ int mx_truncate(mx_fs_t *fs, uint16_t ino, uint32_t new_size)
             in.zone[7] = 0;
         }
         if (keep <= (uint32_t)MX_DIRECT_ZONES + MX_INDIRECT_PER && in.zone[8]) {
+            rw_free_double_children(fs, in.zone[8]);
             rw_free_zone(fs, in.zone[8]);
             in.zone[8] = 0;
         }

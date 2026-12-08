@@ -337,6 +337,33 @@ static void check_lookup_edges(mx_fs_t *fs)
     CHECK(e == MX_EINVAL, "relative path -> EINVAL (%d)", e);
 }
 
+/* A2-552 Fix 4: with all valid cache slots at age 0xFF, mx_pick_victim must
+ * still choose a victim (<=) rather than return -1. */
+static void check_cache_tiebreak(const char *img)
+{
+    blkctx_t ctx;
+    mx_fs_t fs;
+    int i;
+
+    ctx.fd = open(img, O_RDONLY);
+    if (ctx.fd < 0) { CHECK(0, "tiebreak: open"); return; }
+    if (mx_mount(&fs, file_read_blk, &ctx) != MX_OK) {
+        CHECK(0, "tiebreak: mount");
+        close(ctx.fd);
+        return;
+    }
+    for (i = 0; i < (int)MX_CACHE_SLOTS; ++i) {
+        fs.cache[i].valid = 1;
+        fs.cache[i].dirty = 0;
+        fs.cache[i].age = 0xFF;
+        fs.cache[i].zone = (uint32_t)0xFFFFFFF0u + (uint32_t)i; /* never requested */
+    }
+    fs.lru_tick = 0xFF;
+    CHECK(mx_cache_get(&fs, (uint32_t)fs.s_firstdatazone) != 0,
+          "cache all-255 ages still select a victim");
+    close(ctx.fd);
+}
+
 int main(int argc, char **argv)
 {
     char hostimg[512], revimg[512];
@@ -379,6 +406,7 @@ int main(int argc, char **argv)
 
     check_corrupt_magic(dir);
     check_sparse_hole(a2minix, dir);
+    check_cache_tiebreak(hostimg);
 
     /* --- mkfs.minix-built image --- */
     {

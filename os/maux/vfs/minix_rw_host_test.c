@@ -214,6 +214,147 @@ static void workload(const char *img, const char *a2minix, const char *tag)
     }
 }
 
+/* A2-552 Fix 1: a regular file whose data begins with a crafted ".." dirent
+ * must not be traversed; "." and ".." on a non-directory are ENOTDIR. */
+static void check_crafted_dotdot(const char *dir, const char *a2minix)
+{
+    char img[512], cmd[1200];
+    blkctx_t ctx;
+    mx_fs_t fs;
+    uint16_t ino = 0, t = 0;
+    mx_inode_t ti;
+    uint8_t craft[32];
+    int e, rc;
+
+    snprintf(img, sizeof img, "%s/craft.img", dir);
+    snprintf(cmd, sizeof cmd, "'%s' mkfs -2 -n 30 -i 64 -z 256 '%s' >/dev/null 2>&1", a2minix, img);
+    rc = system(cmd);
+    CHECK(rc == 0, "craft: mkfs rc=%d", rc);
+    memset(craft, 0, sizeof craft);
+    craft[0] = 1; craft[1] = 0; craft[2] = '.'; craft[3] = '.';
+    ctx.fd = open(img, O_RDWR);
+    if (ctx.fd < 0) { CHECK(0, "craft: open"); return; }
+    e = mx_mount_rw(&fs, file_read_blk, file_write_blk, &ctx);
+    CHECK(e == MX_OK, "craft: mount_rw rc=%d", e);
+    if (e != MX_OK) { close(ctx.fd); return; }
+    CHECK(mx_create(&fs, "/crafted", 0o644, &ino) == 0, "craft: create /crafted");
+    CHECK(mx_write(&fs, ino, 0, craft, 32) == 32, "craft: write dirent-shaped file");
+    CHECK(mx_lookup(&fs, "/crafted/../etc", &t, &ti) == MX_ENOTDIR,
+          "craft: lookup /crafted/../etc -> ENOTDIR");
+    CHECK(mx_create(&fs, "/crafted/../pwn", 0o644, &ino) == MX_ENOTDIR,
+          "craft: create /crafted/../pwn -> ENOTDIR");
+    mx_sync(&fs);
+    close(ctx.fd);
+}
+
+/* A2-552 Fix 2: components longer than MX_NAME_MAX must be rejected, not
+ * wrapped modulo 256 into a skipped or truncated lookup. */
+static void check_long_components(const char *dir, const char *a2minix)
+{
+    char img[512], cmd[1200], path[400];
+    blkctx_t ctx;
+    mx_fs_t fs;
+    uint16_t ino = 0, t = 0;
+    mx_inode_t ti;
+    uint32_t i;
+    int e, rc;
+
+    snprintf(img, sizeof img, "%s/long.img", dir);
+    snprintf(cmd, sizeof cmd, "'%s' mkfs -2 -n 30 -i 64 -z 256 '%s' >/dev/null 2>&1", a2minix, img);
+    rc = system(cmd);
+    CHECK(rc == 0, "long: mkfs rc=%d", rc);
+    ctx.fd = open(img, O_RDWR);
+    if (ctx.fd < 0) { CHECK(0, "long: open"); return; }
+    e = mx_mount_rw(&fs, file_read_blk, file_write_blk, &ctx);
+    CHECK(e == MX_OK, "long: mount_rw rc=%d", e);
+    if (e != MX_OK) { close(ctx.fd); return; }
+    CHECK(mx_create(&fs, "/hello", 0o644, &ino) == 0, "long: create /hello");
+    CHECK(mx_write(&fs, ino, 0, "x", 1) == 1, "long: write /hello");
+
+    path[0] = '/';
+    for (i = 0; i < 256; ++i)
+        path[1 + i] = 'a';
+    strcpy(path + 257, "/hello");
+    e = mx_lookup(&fs, path, &t, &ti);
+    CHECK(e == MX_ENOENT, "long: 256-char component -> ENOENT (e=%d)", e);
+
+    path[0] = '/';
+    memcpy(path + 1, "hello", 5);
+    for (i = 0; i < 256; ++i)
+        path[6 + i] = 'b';
+    path[261] = '\0';
+    e = mx_lookup(&fs, path, &t, &ti);
+    CHECK(e == MX_ENOENT, "long: 261-char (wraps to 5) -> ENOENT (e=%d)", e);
+    close(ctx.fd);
+}
+
+/* A2-552 Fix 3: double-indirect (zone[8]) write path with enough zone churn
+ * to evict cache slots during rw_alloc_zone; round-trip + fsck + truncate. */
+static void check_double_indirect(const char *dir, const char *a2minix)
+{
+    enum { PAYLEN = 300 * 1024, GAP = 260 * 1024 };
+    static uint8_t payload[PAYLEN];
+    char img[512], cmd[1200];
+    blkctx_t ctx;
+    mx_fs_t fs;
+    uint16_t ino = 0;
+    mx_inode_t in;
+    uint8_t *rd;
+    uint32_t i, total = (uint32_t)GAP + (uint32_t)PAYLEN;
+    int e, rc;
+    int32_t g;
+
+    snprintf(img, sizeof img, "%s/dind.img", dir);
+    snprintf(cmd, sizeof cmd, "'%s' mkfs -2 -n 30 -i 352 -z 1024 '%s' >/dev/null 2>&1", a2minix, img);
+    rc = system(cmd);
+    CHECK(rc == 0, "dind: mkfs rc=%d", rc);
+    for (i = 0; i < (uint32_t)PAYLEN; ++i)
+        payload[i] = (uint8_t)((i * 31 + 17) & 0xFF);
+    ctx.fd = open(img, O_RDWR);
+    if (ctx.fd < 0) { CHECK(0, "dind: open"); return; }
+    e = mx_mount_rw(&fs, file_read_blk, file_write_blk, &ctx);
+    CHECK(e == MX_OK, "dind: mount_rw rc=%d", e);
+    if (e != MX_OK) { close(ctx.fd); return; }
+    CHECK(mx_create(&fs, "/dind", 0o644, &ino) == 0, "dind: create");
+    g = mx_write(&fs, ino, (uint32_t)GAP, payload, (uint32_t)PAYLEN);
+    CHECK(g == (int32_t)PAYLEN, "dind: write 300 KiB at 260 KiB (g=%d)", (int)g);
+    CHECK(mx_read_inode(&fs, ino, &in) == MX_OK && in.zone[8] != 0,
+          "dind: zone[8] allocated (0x%08lx)", (unsigned long)in.zone[8]);
+    rd = (uint8_t *)malloc(total);
+    if (rd) {
+        int gapok = 1, payok;
+        g = mx_read(&fs, &in, 0, rd, total);
+        CHECK(g == (int32_t)total, "dind: readback length %d", (int)g);
+        for (i = 0; i < (uint32_t)GAP; ++i)
+            if (rd[i]) { gapok = 0; break; }
+        CHECK(gapok, "dind: zero gap before payload");
+        payok = (memcmp(rd + GAP, payload, PAYLEN) == 0);
+        CHECK(payok, "dind: payload byte-exact");
+        free(rd);
+    }
+    CHECK(mx_sync(&fs) == MX_OK, "dind: sync");
+    close(ctx.fd);
+    snprintf(cmd, sizeof cmd, "'%s' fsck '%s' >/dev/null 2>&1", a2minix, img);
+    CHECK(system(cmd) == 0, "dind: a2minix fsck clean");
+    snprintf(cmd, sizeof cmd, "/sbin/fsck.minix -f '%s' >/dev/null 2>&1", img);
+    CHECK(system(cmd) == 0, "dind: /sbin/fsck.minix -f clean");
+
+    ctx.fd = open(img, O_RDWR);
+    if (ctx.fd < 0) { CHECK(0, "dind: reopen"); return; }
+    e = mx_mount_rw(&fs, file_read_blk, file_write_blk, &ctx);
+    CHECK(e == MX_OK, "dind: remount rc=%d", e);
+    if (e != MX_OK) { close(ctx.fd); return; }
+    CHECK(mx_truncate(&fs, ino, 0) == MX_OK, "dind: truncate to 0");
+    CHECK(mx_read_inode(&fs, ino, &in) == MX_OK && in.size == 0 && in.zone[8] == 0,
+          "dind: zone[8] reclaimed after truncate");
+    CHECK(mx_sync(&fs) == MX_OK, "dind: resync");
+    close(ctx.fd);
+    snprintf(cmd, sizeof cmd, "'%s' fsck '%s' >/dev/null 2>&1", a2minix, img);
+    CHECK(system(cmd) == 0, "dind: a2minix fsck clean after truncate");
+    snprintf(cmd, sizeof cmd, "/sbin/fsck.minix -f '%s' >/dev/null 2>&1", img);
+    CHECK(system(cmd) == 0, "dind: /sbin/fsck.minix -f clean after truncate");
+}
+
 int main(int argc, char **argv)
 {
     char hostimg[512], revimg[512];
@@ -230,6 +371,10 @@ int main(int argc, char **argv)
 
     workload(hostimg, a2minix, "a2minix-image");
     workload(revimg, a2minix, "mkfs.minix-image");
+
+    check_crafted_dotdot(dir, a2minix);
+    check_long_components(dir, a2minix);
+    check_double_indirect(dir, a2minix);
 
     printf("minix_rw_host_test: %d checks, %d failures\n", g_checks, g_fails);
     return g_fails != 0;

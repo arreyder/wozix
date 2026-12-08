@@ -51,7 +51,7 @@ static int mx_pick_victim(mx_fs_t *fs)
         if (!fs->cache[i].valid)
             return i;
     for (i = 0; i < (int)MX_CACHE_SLOTS; ++i)
-        if (fs->cache[i].age < lo) {
+        if (fs->cache[i].age <= lo) { /* <= guarantees a victim even at all-0xFF */
             lo = fs->cache[i].age;
             victim = i;
         }
@@ -300,7 +300,7 @@ int mx_readdir(mx_fs_t *fs, const mx_inode_t *dir, uint32_t *pos, mx_dirent_t *o
 }
 
 static int mx_dir_lookup(mx_fs_t *fs, const mx_inode_t *dir, const char *name,
-                         uint8_t nlen, uint16_t *ino_out, mx_inode_t *inode_out)
+                         unsigned nlen, uint16_t *ino_out, mx_inode_t *inode_out)
 {
     uint32_t pos = 0;
     mx_dirent_t de;
@@ -352,7 +352,7 @@ int mx_lookup(mx_fs_t *fs, const char *path, uint16_t *ino_out, mx_inode_t *inod
         ++p;
     while (*p) {
         char name[MX_NAME_MAX + 1];
-        uint8_t nlen = 0;
+        unsigned nlen = 0; /* unsigned: a 256-byte component must not wrap */
 
         while (*p && *p != '/') {
             if (nlen < MX_NAME_MAX)
@@ -367,6 +367,10 @@ int mx_lookup(mx_fs_t *fs, const char *path, uint16_t *ino_out, mx_inode_t *inod
             ++p;
         if (nlen == 0)
             continue;
+        /* Any directory component (including "." and "..") must traverse a
+         * directory -- reject a regular file before its data can be scanned. */
+        if (!mx_is_dir(&curin))
+            return MX_ENOTDIR;
         if (nlen == 1 && name[0] == '.')
             continue;
         if (nlen == 2 && name[0] == '.' && name[1] == '.') {
@@ -379,8 +383,6 @@ int mx_lookup(mx_fs_t *fs, const char *path, uint16_t *ino_out, mx_inode_t *inod
             }
             continue;
         }
-        if (!mx_is_dir(&curin))
-            return MX_ENOTDIR;
         e = mx_dir_lookup(fs, &curin, name, nlen, &cur, &curin);
         if (e)
             return e;

@@ -197,5 +197,15 @@ func (fs *FS) countInodeZones(in *inode, zref map[uint32]int, fault func(string,
 	}
 	if in.Zone[8] != 0 {
 		zref[in.Zone[8]]++
+		// count the double-indirect child (single-indirect) blocks too:
+		// each is a live zone referenced from the zone[8] master.
+		if mb, err := fs.readZone(in.Zone[8]); err == nil {
+			for k := 0; k < 256; k++ {
+				sub := binary.LittleEndian.Uint32(mb[k*4:])
+				if sub != 0 {
+					zref[sub]++
+				}
+			}
+		}
 	}
 }
