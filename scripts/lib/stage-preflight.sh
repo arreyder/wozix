@@ -15,12 +15,16 @@
 # where the runner was written and loud on a fresh checkout.
 
 # stage_preflight_env ROOT
-#   Creates build/, exports the GOFLAGS the gate stages use, and fails closed
-#   if the toolchain link is missing. Sets STAGE_PREFLIGHT_ROOT for stage_make.
+#   Creates build/, exports the GOFLAGS the gate stages use, defaults the Go
+#   build/module caches into the ignored build/ tree (the default GOCACHE
+#   lives under $HOME, which is read-only in the lab sandbox), and fails
+#   closed if the toolchain link is missing. Sets STAGE_PREFLIGHT_ROOT.
 stage_preflight_env() {
     STAGE_PREFLIGHT_ROOT=${1:?stage-preflight: repo root required}
     STAGE_TOOLCHAINS="$STAGE_PREFLIGHT_ROOT/toolchains/.install"
     export GOFLAGS="${GOFLAGS:--buildvcs=false}"
+    export GOCACHE="${GOCACHE:-$STAGE_PREFLIGHT_ROOT/build/gocache}"
+    export GOPATH="${GOPATH:-$STAGE_PREFLIGHT_ROOT/build/gopath}"
     mkdir -p "$STAGE_PREFLIGHT_ROOT/build/reports"
     if [ ! -d "$STAGE_TOOLCHAINS" ]; then
         echo "stage-preflight: $STAGE_TOOLCHAINS missing -- link the toolchain" \
