@@ -17,6 +17,11 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 
+# git worktrees nested in the hg-managed repos root confuse Go's VCS
+# stamping (go build fails with "multiple VCS detected"); the tools built
+# here need no stamping, so default it off (explicit GOFLAGS still wins).
+export GOFLAGS="${GOFLAGS:--buildvcs=false}"
+
 ACX="$ROOT/toolchains/.install/bin/acx"
 A2DISK="$ROOT/build/tools/a2disk"
 A2SCREEN="$ROOT/build/tools/a2screen"

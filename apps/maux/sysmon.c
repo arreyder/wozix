@@ -3,19 +3,21 @@
  * Renders an 80-column live dashboard from SYS_KSTAT (patch 0008): CPU busy
  * bar, scheduler switches bar, RamWorks bank bar, process count, uptime.
  * The dashboard's top-left corner drifts every 10 s inside the 80x24 screen
- * (CRT burn-in protection). Any keypress exits 0 and restores the cursor;
- * -n <frames> renders N frames (for deterministic MAME runs) and exits 0.
- * Without SYS_KSTAT the tool prints status=NOKSTAT and exits 0 (fail-soft:
+ * (CRT burn-in protection). Console stdin cannot be polled (maux_poll on fd 0
+ * always fails EINVAL), so pacing uses maux_poll(0, dl) and interactive mode
+ * exits 0 on SIGINT (^C). -n <frames> renders exactly N frames (for
+ * deterministic MAME runs) and exits 0; it never reads stdin. Without
+ * SYS_KSTAT the tool prints status=NOKSTAT and exits 0 (fail-soft:
  * dashboards must never break a login session).
  */
 #include <errno.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include <kstat.h>
 #include <maux.h>
-#include <unistd.h>
 
 #include "sysmon_common.h"
 
@@ -82,13 +84,36 @@ static void render(const struct maux_kstat_sys *a, const struct maux_kstat_sys *
     fflush(stdout);
 }
 
+/* Interactive mode ends on SIGINT (^C): maux_poll reports it as EINTR after
+ * running the handler, and the loop below exits cleanly. */
+static volatile sig_atomic_t stop = 0;
+
+static void on_sigint(int sig)
+{
+    (void)sig;
+    stop = 1;
+}
+
+/* Pace until an absolute tick deadline with an empty mask (pure sleep:
+ * maux_poll with mask 0 never reports readiness, only the deadline or a
+ * signal ends the wait). Returns 0 to continue, 1 to stop. */
+static int pace(unsigned long dl)
+{
+    int r = maux_poll(0, dl);
+    if (r == 0)
+        return 0;               /* deadline passed: render next frame */
+    if (r < 0 && errno == ENOSYS)
+        return 0;               /* no SYS_POLL support: render without sleeping */
+    return 1;                   /* EINTR (stop is set) or any other error: stop */
+}
+
 int main(int argc, char *argv[])
 {
     struct maux_kstat_sys prev, cur;
     struct maux_tickinfo ti;
     unsigned long elapsed = 0;
     long frames = -1;
-    int n, row, col;
+    int have_tick, n, row, col;
 
     if (argc == 3 && strcmp(argv[1], "-n") == 0) {
         frames = atol(argv[2]);
@@ -102,39 +127,48 @@ int main(int argc, char *argv[])
         printf("SYSMON status=NOKSTAT\n");
         return 0;
     }
-    printf("\033[2J\033[?25l");
+    have_tick = maux_tick(&ti) == 0;
+    printf("\033[2J\033[H");
     fflush(stdout);
-    n = 0;
-    for (;;) {
-        int r;
-        unsigned long dl;
-        if (maux_tick(&ti) == 0)
-            dl = ti.ticks + SAMPLE_TICKS;
-        else
-            dl = 0;             /* no ticker: wait for a key only */
-        r = maux_poll(MAUX_POLL_FD(0), dl);
-        if (r < 0 && errno != EINTR) {
-            /* No poll support (stock kernel): block for a key instead. */
-            int c = getchar();
-            (void)c;
-            break;
+    if (frames >= 0) {
+        /* Deterministic mode: exactly N frames, paced sleeps between them.
+         * Never reads stdin (console polling always fails EINVAL). */
+        for (n = 0; n < frames; n++) {
+            if (n > 0 && have_tick) {
+                if (maux_tick(&ti) != 0)
+                    break;
+                if (pace(ti.ticks + SAMPLE_TICKS))
+                    break;
+            }
+            if (maux_kstat_sys(&cur) != 0)
+                break;
+            elapsed += SAMPLE_TICKS / 60UL;
+            sysmon_shift(elapsed, 4, SYSMON_WIDTH, &row, &col);
+            render(&prev, &cur, nprocs(), row, col);
+            prev = cur;
         }
-        if (r > 0) {
-            int c = getchar();  /* consume the keystroke */
-            (void)c;
-            break;
+    } else {
+        /* Interactive mode: render until SIGINT (^C). */
+        signal(SIGINT, on_sigint);
+        for (;;) {
+            unsigned long dl;
+            if (stop)
+                break;
+            if (maux_kstat_sys(&cur) != 0)
+                break;
+            elapsed += SAMPLE_TICKS / 60UL;
+            sysmon_shift(elapsed, 4, SYSMON_WIDTH, &row, &col);
+            render(&prev, &cur, nprocs(), row, col);
+            prev = cur;
+            if (maux_tick(&ti) == 0)
+                dl = ti.ticks + SAMPLE_TICKS;
+            else
+                dl = 0;         /* no timer: sleep until a signal */
+            if (pace(dl))
+                break;
         }
-        if (frames >= 0 && n >= frames)
-            break;
-        if (maux_kstat_sys(&cur) != 0)
-            break;
-        elapsed += SAMPLE_TICKS / 60UL;
-        sysmon_shift(elapsed, 4, SYSMON_WIDTH, &row, &col);
-        render(&prev, &cur, nprocs(), row, col);
-        prev = cur;
-        ++n;
     }
-    printf("\033[?25h\n");
+    printf("\n");
     fflush(stdout);
     return 0;
 }
