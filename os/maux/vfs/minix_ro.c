@@ -1,0 +1,325 @@
+/* minix_ro.c -- see minix_ro.h. Zero-malloc, freestanding, 16-bit-safe. */
+#include "minix_ro.h"
+
+static uint16_t rd16(const uint8_t *p)
+{
+    return (uint16_t)((uint16_t)p[0] | (uint16_t)((uint16_t)p[1] << 8));
+}
+
+static uint32_t rd32(const uint8_t *p)
+{
+    return (uint32_t)p[0]
+         | ((uint32_t)p[1] << 8)
+         | ((uint32_t)p[2] << 16)
+         | ((uint32_t)p[3] << 24);
+}
+
+/* Load zone into the cache (or hit); returns the 1 KiB slot data or NULL. */
+static const uint8_t *mx_cache_get(mx_fs_t *fs, uint32_t zone)
+{
+    int i;
+    int victim = -1;
+    uint8_t lo = 0xFF;
+
+    for (i = 0; i < (int)MX_CACHE_SLOTS; ++i) {
+        mx_cache_slot_t *s = &fs->cache[i];
+        if (s->valid && s->zone == zone) {
+            s->age = ++fs->lru_tick;
+            fs->cache_hits++;
+            return s->data;
+        }
+        if (!s->valid && victim < 0)
+            victim = i;
+    }
+    if (victim < 0) {
+        for (i = 0; i < (int)MX_CACHE_SLOTS; ++i) {
+            if (fs->cache[i].age < lo) {
+                lo = fs->cache[i].age;
+                victim = i;
+            }
+        }
+    }
+    {
+        mx_cache_slot_t *s = &fs->cache[victim];
+        if (fs->read_blk512(fs->ctx, zone * (uint32_t)2, s->data) != 0)
+            return (const uint8_t *)0;
+        if (fs->read_blk512(fs->ctx, zone * (uint32_t)2 + (uint32_t)1,
+                            s->data + MX_BLOCK512) != 0)
+            return (const uint8_t *)0;
+        s->zone = zone;
+        s->valid = 1;
+        s->age = ++fs->lru_tick;
+        fs->cache_misses++;
+        return s->data;
+    }
+}
+
+int mx_mount(mx_fs_t *fs, mx_read_blk512_fn read_fn, void *ctx)
+{
+    const uint8_t *sb;
+    int i;
+
+    if (!fs || !read_fn)
+        return MX_EINVAL;
+    fs->read_blk512 = read_fn;
+    fs->ctx = ctx;
+    for (i = 0; i < (int)MX_CACHE_SLOTS; ++i)
+        fs->cache[i].valid = 0;
+    fs->lru_tick = 0;
+    fs->cache_hits = 0;
+    fs->cache_misses = 0;
+
+    sb = mx_cache_get(fs, (uint32_t)1); /* zone 1 holds the superblock */
+    if (!sb)
+        return MX_EIO;
+    fs->s_ninodes       = rd16(sb + 0);
+    fs->s_imap_blocks   = rd16(sb + 4);
+    fs->s_zmap_blocks   = rd16(sb + 6);
+    fs->s_firstdatazone = rd16(sb + 8);
+    fs->s_log_zone_size = rd16(sb + 10);
+    fs->s_magic         = rd16(sb + 16);
+    fs->s_state         = rd16(sb + 18);
+    fs->s_zones         = rd32(sb + 20);
+
+    if (fs->s_magic != MX_MAGIC)
+        return MX_EINVAL;
+    if (fs->s_log_zone_size != 0)
+        return MX_EINVAL;
+    if (fs->s_ninodes < 2)
+        return MX_EINVAL;
+    if ((uint32_t)fs->s_firstdatazone >= fs->s_zones)
+        return MX_EINVAL;
+    fs->inode_tab_zone = (uint32_t)2 + (uint32_t)fs->s_imap_blocks + (uint32_t)fs->s_zmap_blocks;
+    return MX_OK;
+}
+
+int mx_read_inode(mx_fs_t *fs, uint16_t ino, mx_inode_t *out)
+{
+    uint32_t zoff, off;
+    const uint8_t *z;
+    const uint8_t *p;
+    int k;
+
+    if (!fs || !out)
+        return MX_EINVAL;
+    if (ino < 1 || ino > fs->s_ninodes)
+        return MX_EINVAL;
+    zoff = (uint32_t)(ino - 1) / MX_INODES_PER_ZONE;
+    off = ((uint32_t)(ino - 1) % MX_INODES_PER_ZONE) * MX_INODE_SIZE;
+    z = mx_cache_get(fs, fs->inode_tab_zone + zoff);
+    if (!z)
+        return MX_EIO;
+    p = z + off;
+    out->mode   = rd16(p + 0);
+    out->nlinks = rd16(p + 2);
+    out->uid    = rd16(p + 4);
+    out->gid    = rd16(p + 6);
+    out->size   = rd32(p + 8);
+    out->atime  = rd32(p + 12);
+    out->mtime  = rd32(p + 16);
+    out->ctime  = rd32(p + 20);
+    for (k = 0; k < 10; ++k)
+        out->zone[k] = rd32(p + 24 + k * 4);
+    return MX_OK;
+}
+
+uint32_t mx_zone_at(mx_fs_t *fs, const mx_inode_t *ino, uint32_t block)
+{
+    if (!fs || !ino)
+        return 0;
+    if (block < MX_DIRECT_ZONES)
+        return ino->zone[block];
+    block -= MX_DIRECT_ZONES;
+    if (block < MX_INDIRECT_PER) {
+        uint32_t ind = ino->zone[7];
+        const uint8_t *p;
+        if (ind == 0)
+            return 0;
+        p = mx_cache_get(fs, ind);
+        if (!p)
+            return 0;
+        return rd32(p + block * 4u);
+    }
+    block -= MX_INDIRECT_PER;
+    if (block < (uint32_t)MX_INDIRECT_PER * (uint32_t)MX_INDIRECT_PER) {
+        uint32_t dbl = ino->zone[8];
+        uint32_t sub, idx;
+        const uint8_t *p;
+        if (dbl == 0)
+            return 0;
+        p = mx_cache_get(fs, dbl);
+        if (!p)
+            return 0;
+        idx = block / MX_INDIRECT_PER;
+        sub = rd32(p + idx * 4u);
+        if (sub == 0)
+            return 0;
+        p = mx_cache_get(fs, sub);
+        if (!p)
+            return 0;
+        return rd32(p + (block % MX_INDIRECT_PER) * 4u);
+    }
+    return 0; /* triple-indirect: never allocated by our mkfs */
+}
+
+int32_t mx_read(mx_fs_t *fs, const mx_inode_t *ino, uint32_t offset, void *buf, uint32_t len)
+{
+    uint8_t *out = (uint8_t *)buf;
+    uint32_t done = 0;
+
+    if (!fs || !ino || (!buf && len != 0))
+        return MX_EINVAL;
+    if (offset >= ino->size)
+        return 0;
+    if (len > ino->size - offset)
+        len = ino->size - offset;
+
+    while (done < len) {
+        uint32_t pos = offset + done;
+        uint32_t block = pos / MX_ZONE_SIZE;
+        uint32_t inblk = pos % MX_ZONE_SIZE;
+        uint32_t n = MX_ZONE_SIZE - inblk;
+        uint32_t z;
+        uint32_t i;
+
+        if (n > len - done)
+            n = len - done;
+        z = mx_zone_at(fs, ino, block);
+        if (z == 0) {
+            for (i = 0; i < n; ++i)
+                out[done + i] = 0;   /* sparse hole */
+        } else {
+            const uint8_t *p = mx_cache_get(fs, z);
+            if (!p)
+                return MX_EIO;
+            for (i = 0; i < n; ++i)
+                out[done + i] = p[inblk + i];
+        }
+        done += n;
+    }
+    return (int32_t)done;
+}
+
+int mx_readdir(mx_fs_t *fs, const mx_inode_t *dir, uint32_t *pos, mx_dirent_t *out)
+{
+    if (!fs || !dir || !pos || !out)
+        return MX_EINVAL;
+    while (*pos + MX_DIRENT_SIZE <= dir->size) {
+        uint8_t raw[MX_DIRENT_SIZE];
+        uint16_t ino;
+        uint8_t i, n;
+        int32_t r = mx_read(fs, dir, *pos, raw, MX_DIRENT_SIZE);
+        if (r < 0)
+            return (int)r;
+        if (r != (int32_t)MX_DIRENT_SIZE)
+            return MX_EIO;
+        *pos += MX_DIRENT_SIZE;
+        ino = rd16(raw);
+        if (ino == 0)
+            continue;
+        n = 0;
+        for (i = 0; i < MX_NAME_MAX; ++i) {
+            if (raw[2 + i] == 0)
+                break;
+            out->name[n++] = (char)raw[2 + i];
+        }
+        out->name[n] = '\0';
+        out->name_len = n;
+        out->ino = ino;
+        return 1;
+    }
+    return 0;
+}
+
+static int mx_dir_lookup(mx_fs_t *fs, const mx_inode_t *dir, const char *name,
+                         uint8_t nlen, uint16_t *ino_out, mx_inode_t *inode_out)
+{
+    uint32_t pos = 0;
+    mx_dirent_t de;
+    int r;
+
+    while ((r = mx_readdir(fs, dir, &pos, &de)) == 1) {
+        int eq = (de.name_len == nlen);
+        uint8_t i;
+        if (eq) {
+            for (i = 0; i < nlen; ++i) {
+                if ((uint8_t)de.name[i] != (uint8_t)name[i]) {
+                    eq = 0;
+                    break;
+                }
+            }
+        }
+        if (eq) {
+            if (ino_out)
+                *ino_out = de.ino;
+            if (inode_out) {
+                int e = mx_read_inode(fs, de.ino, inode_out);
+                if (e)
+                    return e;
+            }
+            return MX_OK;
+        }
+    }
+    if (r < 0)
+        return r;
+    return MX_ENOENT;
+}
+
+int mx_lookup(mx_fs_t *fs, const char *path, uint16_t *ino_out, mx_inode_t *inode_out)
+{
+    const char *p;
+    uint16_t cur;
+    mx_inode_t curin;
+    int e;
+
+    if (!fs || !path || path[0] != '/')
+        return MX_EINVAL;
+    cur = 1;
+    e = mx_read_inode(fs, cur, &curin);
+    if (e)
+        return e;
+
+    p = path;
+    while (*p == '/')
+        ++p;
+    while (*p) {
+        char name[MX_NAME_MAX + 1];
+        uint8_t nlen = 0;
+
+        while (*p && *p != '/') {
+            if (nlen < MX_NAME_MAX)
+                name[nlen] = *p;
+            ++nlen;
+            ++p;
+        }
+        if (nlen > MX_NAME_MAX)
+            return MX_ENOENT;
+        name[nlen] = '\0';
+        while (*p == '/')
+            ++p;
+        if (nlen == 0)
+            continue;
+        if (nlen == 1 && name[0] == '.')
+            continue;
+        if (nlen == 2 && name[0] == '.' && name[1] == '.') {
+            if (cur != 1) {
+                uint16_t pino;
+                e = mx_dir_lookup(fs, &curin, "..", 2, &pino, &curin);
+                if (e)
+                    return e;
+                cur = pino;
+            }
+            continue;
+        }
+        if (!mx_is_dir(&curin))
+            return MX_ENOTDIR;
+        e = mx_dir_lookup(fs, &curin, name, nlen, &cur, &curin);
+        if (e)
+            return e;
+    }
+    if (ino_out)
+        *ino_out = cur;
+    if (inode_out)
+        *inode_out = curin;
+    return MX_OK;
+}
