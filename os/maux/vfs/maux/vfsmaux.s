@@ -222,9 +222,8 @@ vfs_path:
         jsr K_VFS_GO
         bne fail
         lda vp_op
-        beq vp_ro               ; OPEN: any intent opens, as ProDOS does
-        jmp gfi                 ; on write-protected media; the kernel
-                                ; refuses the WRITE itself ($2B)
+        beq vp_ro               ; OPEN: any intent opens read-write
+        jmp gfi                 ; (A2-625: the mount is read-write)
 fail:   jsr K_PRC_FAIL_A
         lda #0
         clc
@@ -236,7 +235,7 @@ vp_ro:  ldx #2
         bpl :-
         lda #VFSOP_OPEN
         jsr preq0
-        lda #1                  ; MXM_FLAGS = read
+        lda #3                  ; MXM_FLAGS = read + write (A2-625)
         sta VREQ+15
         jsr K_VFS_GO
         bne fail
@@ -267,14 +266,15 @@ vp_ro:  ldx #2
         clc
         rts
 
-; GET_FILE_INFO from the STAT reply: access read-only, DIR $0F/$0D, else
+; GET_FILE_INFO from the STAT reply: access $C3 (A2-625: destroy, rename,
+; write, read -- the mount is read-write), DIR $0F/$0D, else
 ; BIN $06 (any x bit) or TXT $04 as a seedling, blocks = size/512+1, no
 ; dates (the STAT reply carries no mtime).
 gfi:    ldx #MLI_GFI_RLEN-1
 :       stz K_PML_GFI_PARMS+MLI_GFI_ACC,x
         dex
         bpl :-
-        lda #$01
+        lda #$C3
         sta K_PML_GFI_PARMS+MLI_GFI_ACC
         ldx #$0D
         ldy #$0F

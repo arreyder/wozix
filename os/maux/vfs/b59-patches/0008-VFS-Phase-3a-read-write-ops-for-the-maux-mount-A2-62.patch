@@ -1,0 +1,242 @@
+From f867e9c80c8405abcfa3c6a6763233268afa8c5c Mon Sep 17 00:00:00 2001
+From: Agent 3 <agent-3@wozix.invalid>
+Date: Tue, 8 Dec 2026 10:33:02 -0600
+Subject: [PATCH] VFS: Phase 3a read-write ops for the maux mount (A2-625)
+
+- CREATE: mode 0 -> 0644; gid = D0's low word (the MLI aux_type, A2-593);
+  syncs on success (no CLOSE follows it).
+- UNLINK syncs on success (EMU post-run fsck caught the inode bitmap left
+  dirty in the cache).
+- CLOSE of a writer syncs (flush + superblock clean).
+- SEEK with flags bit 7 reports the size and keeps the mark (GET_EOF asked
+  live by the kernel).
+- mx_set_gid(); offsetof asserts on mx_inode_t (A2-623 N-a).
+- HOST: 12 new dispatcher checks (gid/mode, size query, fsck clean right
+  after CREATE, a writer's CLOSE and UNLINK without a SYNC).
+- p13 mos-sim harness: -DMX_PATH_MAX=16 (its C stack ran into .bss at
+  64 KiB; vfs_disp.h now lets a build override MX_PATH_MAX).
+---
+ os/maux/vfs/minix_ro.c            |  7 +++++
+ os/maux/vfs/minix_rw.c            | 11 ++++++++
+ os/maux/vfs/minix_rw.h            |  1 +
+ os/maux/vfs/vfs_disp.c            | 36 ++++++++++++++++++++++++--
+ os/maux/vfs/vfs_disp.h            |  2 ++
+ os/maux/vfs/vfs_disp_host_test.c  | 43 +++++++++++++++++++++++++++++++
+ scripts/test-m7-p13-interleave.sh |  7 ++++-
+ 7 files changed, 104 insertions(+), 3 deletions(-)
+
+diff --git a/os/maux/vfs/minix_ro.c b/os/maux/vfs/minix_ro.c
+index 2ca3be8..0bedcd4 100644
+--- a/os/maux/vfs/minix_ro.c
++++ b/os/maux/vfs/minix_ro.c
+@@ -1,4 +1,5 @@
+ /* minix_ro.c -- see minix_ro.h. Zero-malloc, freestanding, 16-bit-safe. */
++#include <stddef.h>
+ #include "minix_ro.h"
+ 
+ __attribute__((weak)) void mx_irq_gap(void) {}
+@@ -252,6 +253,12 @@ int mx_read_inode(mx_fs_t *fs, uint16_t ino, mx_inode_t *out)
+      * little-endian CPU (the 6502 and the hosts) decoding is a copy. The
+      * field-by-field rd16/rd32 path cost 3,260 masked cycles per call. */
+     _Static_assert(sizeof(mx_inode_t) == MX_INODE_SIZE, "mx_inode_t != on-disk inode");
++    /* A2-623 N-a: every field at its on-disk offset, not just the size. */
++    _Static_assert(offsetof(mx_inode_t, mode) == 0 && offsetof(mx_inode_t, nlinks) == 2 &&
++                   offsetof(mx_inode_t, uid) == 4 && offsetof(mx_inode_t, gid) == 6 &&
++                   offsetof(mx_inode_t, size) == 8 && offsetof(mx_inode_t, atime) == 12 &&
++                   offsetof(mx_inode_t, mtime) == 16 && offsetof(mx_inode_t, ctime) == 20 &&
++                   offsetof(mx_inode_t, zone) == 24, "mx_inode_t field offsets != on-disk inode");
+     (void)k;
+     mx_copy64(out, p);
+ #else
+diff --git a/os/maux/vfs/minix_rw.c b/os/maux/vfs/minix_rw.c
+index dd48f9d..fccb4d8 100644
+--- a/os/maux/vfs/minix_rw.c
++++ b/os/maux/vfs/minix_rw.c
+@@ -485,6 +485,17 @@ int mx_mount_rw(mx_fs_t *fs, mx_read_blk512_fn rfn, mx_write_blk512_fn wfn, void
+     return MX_OK;
+ }
+ 
++/* A2-625: set an inode's gid (CREATE's aux_type, A2-593). */
++int mx_set_gid(mx_fs_t *fs, uint16_t ino, uint16_t gid)
++{
++    mx_inode_t in;
++    int e = mx_read_inode(fs, ino, &in);
++    if (e != MX_OK)
++        return e;
++    in.gid = gid;
++    return rw_write_inode(fs, ino, &in);
++}
++
+ int mx_create(mx_fs_t *fs, const char *path, uint16_t mode, uint16_t *ino_out)
+ {
+     char parent[RW_PATH_MAX], name[MX_NAME_MAX + 1];
+diff --git a/os/maux/vfs/minix_rw.h b/os/maux/vfs/minix_rw.h
+index 65604b5..12580c4 100644
+--- a/os/maux/vfs/minix_rw.h
++++ b/os/maux/vfs/minix_rw.h
+@@ -40,5 +40,6 @@ int mx_rename_samedir(mx_fs_t *fs, const char *old_path, const char *new_path);
+ 
+ /* Flush every dirty zone and mark the superblock clean (s_state = 1). */
+ int mx_sync(mx_fs_t *fs);
++int mx_set_gid(mx_fs_t *fs, uint16_t ino, uint16_t gid); /* A2-625 */
+ 
+ #endif /* MAUX_MINIX_RW_H */
+diff --git a/os/maux/vfs/vfs_disp.c b/os/maux/vfs/vfs_disp.c
+index 26d5326..f4bf356 100644
+--- a/os/maux/vfs/vfs_disp.c
++++ b/os/maux/vfs/vfs_disp.c
+@@ -288,6 +288,11 @@ static MX_RETAIN uint8_t op_close(mx_vfs_state_t *st, mx_mbox_t *m)
+     if (!fd)
+         return 0x43u;
+     fd->in_use = 0;
++    /* A2-625: CLOSE syncs. A writer's close writes the dirty zones and
++     * marks the superblock clean, so the volume is consistent after every
++     * closed write (ProDOS's own cache window, no new guarantee). */
++    if (st->rw && (fd->flags & MX_VFS_WR))
++        return mx_vfs_err(mx_sync(&st->fs));
+     return 0x00u;
+ }
+ 
+@@ -296,6 +301,15 @@ static MX_RETAIN uint8_t op_seek(mx_vfs_state_t *st, mx_mbox_t *m)
+     mx_fd_t *fd = mxm_fd(st, m->b[MXM_REF]);
+     if (!fd)
+         return 0x43u;
++    /* A2-625: flags bit 7 = GET_EOF: report the size in D0, keep the mark
++     * (the kernel asks live instead of caching an EOF that writes change). */
++    if (m->b[MXM_FLAGS] & 0x80u) {
++        mx_inode_t in;
++        if (mx_read_inode(&st->fs, fd->ino, &in) != MX_OK)
++            return 0x27u;
++        mxm_put32(m, MXM_D0, in.size);
++        return 0x00u;
++    }
+     fd->pos = mxm_get32(m, MXM_D0);
+     return 0x00u;
+ }
+@@ -308,9 +322,19 @@ static MX_RETAIN uint8_t op_create(mx_vfs_state_t *st, mx_mbox_t *m)
+         return 0xEFu;
+     if (mxm_path(st, mxm_get16(m, MXM_PTR1), mx_path1) != MX_OK)
+         return 0x53u;
+-    e = mx_create(&st->fs, mx_path1, mxm_get16(m, MXM_MODE), &ino);
++    /* A2-625: mode 0 = 0644; gid = D0's low word, the MLI CREATE aux_type
++     * stored verbatim (A2-593 rule; aux 0 leaves gid 0, refused at spawn). */
++    {
++        uint16_t mode = mxm_get16(m, MXM_MODE);
++        e = mx_create(&st->fs, mx_path1, mode ? mode : 0644u, &ino);
++    }
+     if (e != MX_OK)
+         return mx_vfs_err(e);
++    if (mxm_get16(m, MXM_D0) != 0 &&
++        mx_set_gid(&st->fs, ino, mxm_get16(m, MXM_D0)) != MX_OK)
++        return 0x27u;
++    if (mx_sync(&st->fs) != MX_OK)   /* A2-625: as UNLINK, no CLOSE behind it */
++        return 0x27u;
+     mxm_put16(m, MXM_PTR2, ino);
+     return 0x00u;
+ }
+@@ -336,7 +360,15 @@ static MX_RETAIN uint8_t op_unlink(mx_vfs_state_t *st, mx_mbox_t *m)
+         return 0xEFu;
+     if (mxm_path(st, mxm_get16(m, MXM_PTR1), mx_path1) != MX_OK)
+         return 0x53u;
+-    return mx_vfs_err(mx_unlink(&st->fs, mx_path1));
++    /* A2-625: an UNLINK has no CLOSE behind it to sync, and leaving its
++     * bitmap/inode zones dirty in the cache left the disk inconsistent (EMU
++     * post-run fsck: inode marked used but not referenced). Sync on success. */
++    {
++        int e = mx_unlink(&st->fs, mx_path1);
++        if (e == MX_OK)
++            e = mx_sync(&st->fs);
++        return mx_vfs_err(e);
++    }
+ }
+ 
+ static MX_RETAIN uint8_t op_rmdir(mx_vfs_state_t *st, mx_mbox_t *m)
+diff --git a/os/maux/vfs/vfs_disp.h b/os/maux/vfs/vfs_disp.h
+index c59dca8..8fbf4cc 100644
+--- a/os/maux/vfs/vfs_disp.h
++++ b/os/maux/vfs/vfs_disp.h
+@@ -36,7 +36,9 @@
+ #define MX_VFS_MAXFDS 32u
+ #define MX_VFS_FD_BASE 3u                              /* refnums 3..34 */
+ #define MX_VFS_FD_MAX (MX_VFS_FD_BASE + MX_VFS_MAXFDS - 1u)
++#ifndef MX_PATH_MAX               /* A2-625: the p13 mos-sim build overrides it */
+ #define MX_PATH_MAX 256u        /* max guest path length, excluding the NUL */
++#endif
+ #define MX_STAGE_SIZE 512u      /* cross-bank data staging = one SmartPort block */
+ 
+ /* opcodes */
+diff --git a/os/maux/vfs/vfs_disp_host_test.c b/os/maux/vfs/vfs_disp_host_test.c
+index 51f2bb5..62c5130 100644
+--- a/os/maux/vfs/vfs_disp_host_test.c
++++ b/os/maux/vfs/vfs_disp_host_test.c
+@@ -453,6 +453,49 @@ int main(int argc, char **argv)
+         close(roctx.fd);
+     }
+ 
++    /* A2-625 (Phase 3a): CREATE mode 0 -> 0644 and gid = D0 (MLI aux_type);
++     * GET_EOF query (SEEK flags $80) reports the size and keeps the mark;
++     * CLOSE of a writer and UNLINK sync, so the image is fsck-clean right
++     * after each without a VFS_SYNC (EMU found UNLINK leaving the inode
++     * bitmap dirty in the cache). */
++    {
++        uint16_t path_axe = gput("/bin/axe");
++        uint16_t ino;
++        mx_inode_t in;
++        mbox(&m, VFS_CREATE); mbset16(&m, MXM_PTR1, path_axe); mbset32(&m, MXM_D0, 0x2000u);
++        CHECK(mx_vfs_dispatch(&st, &m) == 0x00, "A2-625 CREATE /bin/axe aux $2000");
++        ino = mbget16(&m, MXM_PTR2);
++        CHECK(mx_read_inode(&st.fs, ino, &in) == MX_OK && in.gid == 0x2000u &&
++              in.mode == (MX_IFREG | 0644u), "A2-625 CREATE: gid $%04X (want $2000), mode 0%o (want 0100644)",
++              (unsigned)in.gid, (unsigned)in.mode);
++        CHECK(run_cmd("'%s' fsck '%s' >/dev/null 2>&1", a2minix, img) == 0,
++              "A2-625 fsck clean right after CREATE (no SYNC)");
++        mbox(&m, VFS_OPEN); mbset16(&m, MXM_PTR1, path_axe); m.b[MXM_FLAGS] = MX_VFS_WR | MX_VFS_RD;
++        CHECK(mx_vfs_dispatch(&st, &m) == 0x00, "A2-625 OPEN /bin/axe rw");
++        ref = m.b[MXM_REF];
++        memcpy(arena + (bufaddr - GUEST_LO), "abcde", 5);
++        mbox(&m, VFS_WRITE); m.b[MXM_REF] = (uint8_t)ref; mbset16(&m, MXM_BUF, bufaddr); mbset32(&m, MXM_D0, 5);
++        CHECK(mx_vfs_dispatch(&st, &m) == 0x00 && mbget32(&m, MXM_D0) == 5, "A2-625 WRITE 5 B");
++        mbox(&m, VFS_SEEK); m.b[MXM_REF] = (uint8_t)ref; m.b[MXM_FLAGS] = 0xFF; mbset32(&m, MXM_D0, 0);
++        CHECK(mx_vfs_dispatch(&st, &m) == 0x00 && mbget32(&m, MXM_D0) == 5,
++              "A2-625 SEEK query reports size 5 (%u)", (unsigned)mbget32(&m, MXM_D0));
++        mbox(&m, VFS_WRITE); m.b[MXM_REF] = (uint8_t)ref; mbset16(&m, MXM_BUF, bufaddr); mbset32(&m, MXM_D0, 5);
++        CHECK(mx_vfs_dispatch(&st, &m) == 0x00, "A2-625 WRITE again");
++        mbox(&m, VFS_SEEK); m.b[MXM_REF] = (uint8_t)ref; m.b[MXM_FLAGS] = 0xFF;
++        CHECK(mx_vfs_dispatch(&st, &m) == 0x00 && mbget32(&m, MXM_D0) == 10,
++              "A2-625 the query kept the mark: size 10 after a second write (%u)", (unsigned)mbget32(&m, MXM_D0));
++        mbox(&m, VFS_CLOSE); m.b[MXM_REF] = (uint8_t)ref;
++        CHECK(mx_vfs_dispatch(&st, &m) == 0x00, "A2-625 CLOSE /bin/axe");
++        CHECK(run_cmd("'%s' fsck '%s' >/dev/null 2>&1", a2minix, img) == 0 &&
++              run_cmd("/sbin/fsck.minix -f '%s' >/dev/null 2>&1", img) == 0,
++              "A2-625 both fscks clean right after a writer's CLOSE (no SYNC)");
++        mbox(&m, VFS_UNLINK); mbset16(&m, MXM_PTR1, path_axe);
++        CHECK(mx_vfs_dispatch(&st, &m) == 0x00, "A2-625 UNLINK /bin/axe");
++        CHECK(run_cmd("'%s' fsck '%s' >/dev/null 2>&1", a2minix, img) == 0 &&
++              run_cmd("/sbin/fsck.minix -f '%s' >/dev/null 2>&1", img) == 0,
++              "A2-625 both fscks clean right after UNLINK (no SYNC)");
++    }
++
+     /* UNLINK big2 + RMDIR /tmp */
+     mbox(&m, VFS_UNLINK); mbset16(&m, MXM_PTR1, path_big2);
+     CHECK(mx_vfs_dispatch(&st, &m) == 0x00, "VFS_UNLINK /tmp/big2");
+diff --git a/scripts/test-m7-p13-interleave.sh b/scripts/test-m7-p13-interleave.sh
+index e1c4b6f..173e650 100644
+--- a/scripts/test-m7-p13-interleave.sh
++++ b/scripts/test-m7-p13-interleave.sh
+@@ -92,7 +92,12 @@ grep -q '^sim: PASS' "$WORK/host.out" || { echo "test-m7-p13-interleave: host ch
+ grep '^IMAGE_HEX ' "$WORK/host.out" | sed 's/^IMAGE_HEX //' | xxd -r -p > "$WORK/host.img"
+ 
+ echo "== mos-sim build + run (65C02) =="
+-"$LLVM/mos-sim-clang" -mcpu=mos65c02 -Oz -DMX_CACHE_SLOTS=2 -Wall -Wextra -ffunction-sections -fdata-sections -Wl,--gc-sections \
++# A2-625: -DMX_PATH_MAX=16 -- this harness fills mos-sim's 64 KiB (a 16 KiB
++# ramdisk in .data) and the C stack lives between __bss_end and $FFF0; the
++# Phase 3a text left it 233 B and the stack ran into .bss (64 still failed
++# at 609 B; 16 leaves 705 B, the old 688 B margin). Its paths are
++# /a.bin and /b.bin, so the shorter buffers change no check.
++"$LLVM/mos-sim-clang" -mcpu=mos65c02 -Oz -DMX_CACHE_SLOTS=2 -DMX_PATH_MAX=16 -Wall -Wextra -ffunction-sections -fdata-sections -Wl,--gc-sections \
+     -I os/maux/vfs -I "$O/sim" -o "$WORK/sim.elf" $SRC
+ "$LLVM/mos-sim" --cmos "$WORK/sim.elf" > "$WORK/sim.out" 2>&1 || true
+ grep -q '^sim: PASS' "$WORK/sim.out" || { echo "test-m7-p13-interleave: sim checks failed" >&2; grep -E '^FAIL' "$WORK/sim.out" || cat "$WORK/sim.out"; exit 1; }
+-- 
+2.53.0
+
