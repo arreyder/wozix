@@ -355,3 +355,39 @@ guesses. Verified breakage-free: the only in-repo exec manifest line
 - **Q4 — `pdcp` write support:** confirmed out of scope — ratify.
 - **Q5 — Exact VFS/cache bank numbers:** Phase 0 bench measurement (3.2) —
   confirm the bench slot for this work.
+
+## Host tool: `a2minix` write/export/diff (A2-630)
+
+Beyond `mkfs`, `import`, `import-po`, `ls`, `cat`, `stat` and `fsck`, the host
+tool now covers the operations Phase 3 verification needs:
+
+```
+a2minix export <image> <dir> [--manifest out]   extract the tree (+ import-format manifest)
+a2minix diff   <imageA> <imageB|manifest>       tree diff; exit 1 on any difference
+a2minix put    <image> <hostfile> <path> [--mode M] [--uid U] [--gid G]
+a2minix mkdir  <image> <path> [--mode M]
+a2minix rm     <image> <path>                   regular files and symlinks
+a2minix rmdir  <image> <path>                   empty directories only
+a2minix chmod  <image> <path> <mode>
+a2minix chown  <image> <path> <uid> <gid>       gid is the ProDOS aux/load addr (A2-590)
+a2minix ln     -s <image> <target> <path>
+a2minix truncate <image> <path> <size>
+```
+
+Every write op refuses **before** it mutates when the image has too few free
+zones or inodes, so a refused write cannot leak an allocated zone (a
+post-op `fsck` stays clean), and every op runs `Fsck` before it exits.
+
+`export` writes an import-format manifest (one line per regular file:
+`host_path dest_path octal_mode aux`). `mkfs` + `import` of that manifest
+rebuilds the **file set** (paths, contents, sizes, modes and gids) byte for
+byte; the import format has no uid or mtime field, so those are not carried;
+directories and symlinks are recorded
+as `# dir` / `# symlink` comments because the import format cannot express
+them. `diff` compares two images, or an image against such a manifest.
+
+Symlinks are Minix v2 `S_IFLNK` inodes whose data is the target. `fsck`
+accepts them (the checker previously faulted on any non-regular, non-directory
+mode); the Bank-59 C VFS has no link resolution today, so a link read there
+returns the target bytes as file data. Whether Phase 3 needs real link
+semantics is a target-side question, not an on-disk-format one.

@@ -119,12 +119,12 @@ func (fs *FS) Fsck() error {
 				} else {
 					seen[c] = true
 					fs.countInodeZones(&child, zref, fault, c)
-					if child.Mode&S_IFMT != S_IFREG {
+					if child.Mode&S_IFMT != S_IFREG && child.Mode&S_IFMT != S_IFLNK {
 						fault("inode %d has unsupported mode %o", c, child.Mode)
 					}
 				}
 			}
-		case S_IFREG:
+		case S_IFREG, S_IFLNK:
 			// nlinks/data checked via refs/zref below
 		default:
 			fault("inode %d has unsupported mode %o", ino, in.Mode)
