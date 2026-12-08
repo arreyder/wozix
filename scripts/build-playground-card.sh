@@ -72,6 +72,17 @@ if [ -z "${B59WT:-}" ]; then
 fi
 # a scratch worktree has no toolchains/.install (gitignored): link it (idempotent)
 stage_preflight_link_toolchain "$B59WT" || exit 1
+# ... and no build/tools: its stages and the e2e stage shell out to a2disk.
+stage_preflight_build_tools "$B59WT" tools/a2disk || exit 1
+# The scratch must be f16211d6 + every b59 patch on this branch. Re-apply them
+# when a new one (e.g. 0009) has landed on the branch since it was made.
+if ! git -C "$B59WT" log --oneline | grep -q "bounds for the Phase 3a write path"; then
+    git -C "$B59WT" checkout -q --detach "${B59_BASE:-f16211d6}"
+    git -C "$B59WT" am -q "$ROOT"/os/maux/vfs/b59-patches/*.patch ||
+        { say "  cannot apply the b59 patch series in $B59WT"; exit 1; }
+    rm -f "$B59WT/build/m7e2e/bank59_vfs.bin"   # force a rebuild
+    say "  scratch patched to: $(git -C "$B59WT" log --oneline -1)"
+fi
 if [ ! -f "$B59WT/build/m7e2e/bank59_vfs.bin" ]; then
     ( cd "$B59WT" && bash scripts/test-m7-vfs-e2e.sh --stage-only ) >>"$LOG" 2>&1
 fi

@@ -49,6 +49,31 @@ stage_preflight_link_toolchain() {
     return 0
 }
 
+# stage_preflight_build_tools ROOT [TARGET...]
+#   A detached scratch worktree has no build/tools/ either: its stages and the
+#   VFS e2e stage shell out to a2disk/a2scan, and they fail with a bare
+#   "No such file or directory" if the tools are missing. Build them in the
+#   scratch (default: the tools the stage runners use). Idempotent.
+stage_preflight_build_tools() {
+    _sp_root=${1:?stage-preflight: repo root required}
+    shift || true
+    [ $# -gt 0 ] || set -- tools/a2disk
+    _sp_src_root="${STAGE_PREFLIGHT_ROOT:?call stage_preflight_env first}"
+    for _sp_t in "$@"; do
+        if [ -x "$_sp_root/build/$_sp_t" ]; then continue; fi
+        # Build in the caller's tree -- a scratch worktree may predate the tool
+        # rules or have its own Makefile without them -- then install the binary
+        # into the scratch, which is where its stages look for it.
+        if [ ! -x "$_sp_src_root/build/$_sp_t" ]; then
+            ( cd "$_sp_src_root" && GOFLAGS="${GOFLAGS:--buildvcs=false}" make "$_sp_src_root/build/$_sp_t" ) ||
+                { echo "stage-preflight: cannot build $_sp_t" >&2; return 1; }
+        fi
+        mkdir -p "$_sp_root/build/$(dirname "$_sp_t")"
+        cp -p "$_sp_src_root/build/$_sp_t" "$_sp_root/build/$_sp_t"
+    done
+    return 0
+}
+
 # stage_make TARGET
 #   Runs make with TARGET resolved under the repo's build/ directory, i.e. the
 #   absolute spelling $(BIN) demands. One target per call: call it twice for
