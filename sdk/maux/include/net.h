@@ -46,6 +46,19 @@ int net_close(void);
  * "host:port" NUL datagram fits one 192-byte frame; returns 0 when the
  * gateway accepts it (StSuccess). Separate net_udp.o: non-callers pay 0 B. */
 int net_send_udp(const char *hostport, const void *data, unsigned int len);
+/* M6 inetd/telnetd inbound TCP listeners (gateway CmdListen/CmdAccept).
+ * Separate net_listen.o so non-callers pay 0 B. net_listen(port, &actual)
+ * returns a listener id (>= 1) or -1; net_accept(id) returns a new connection
+ * id, 0 when nothing is queued (non-fatal), or -1; net_listen_close(id) tears
+ * the listener and its queued sockets down. port 0 = OS-assigned ephemeral. */
+int net_listen(unsigned int port, unsigned int *actual_port);
+int net_accept(unsigned int listener_id);
+int net_listen_close(unsigned int listener_id);
+/* inetd.c: select the active conn (accepted id or listener id) and poll one
+ * id without disturbing the active conn. */
+void net_set_conn(unsigned int id);
+unsigned int net_get_conn(void);
+int net_listen_poll(unsigned int id);
 unsigned char net_error(void);
 unsigned long net_frames(void);             /* request frames sent (incl. retries) */
 int net_serial_stats(unsigned *irqs, unsigned *overruns, unsigned *drops);

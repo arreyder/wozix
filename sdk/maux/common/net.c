@@ -409,6 +409,47 @@ int xact(unsigned char cmd, unsigned char id, const void *p, unsigned char n)
     return r;
 }
 
+/* net_listen.c bridge. These are NEW functions, each in its own section
+ * (-ffunction-sections), so --gc-sections drops them for non-callers: anc.map
+ * carries 0 linked listener symbols. net.c's internals stay static so xact/
+ * status_error remain inlinable, but note LLVM-MOS's app-link LTO may still
+ * re-layout net.c (anc.bin can differ by a few bytes even with 0 linked
+ * bridge code). */
+int maux_xact(unsigned char cmd, unsigned char id, const void *p, unsigned char n)
+{
+    return xact(cmd, id, p, n);
+}
+
+int maux_status_error(void)
+{
+    return status_error();
+}
+
+int maux_lasterr(void)
+{
+    return (int)lasterr;
+}
+
+int maux_net_reply(const unsigned char **out)
+{
+    if (rlen < 1)
+        return -1;
+    *out = rx + FRAME_HEADER + 1;
+    return (int)(rlen - 1);
+}
+
+/* net_listen.c: select the active conn (an accepted connID or a listener id)
+ * so net_read/net_write/net_poll/net_close operate on it. */
+void maux_set_conn(unsigned char id)
+{
+    conn = id;
+}
+
+unsigned char maux_get_conn(void)
+{
+    return conn;
+}
+
 void net_set_timeout(unsigned ticks)
 {
     stream_timeout = ticks ? ticks : STREAM_TIMEOUT;

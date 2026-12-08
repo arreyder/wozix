@@ -1,0 +1,251 @@
+/* inetd -- minimal maux internet super-server (M6 item #5).
+ *
+ *   inetd [-f /etc/inetd.conf] [-1]
+ *
+ * Reads /etc/inetd.conf (inetd_conf.h), opens one TCP listener per entry
+ * (net_listen), and for each accepted connection spawns the configured
+ * program with stdin/stdout/stderr on pipes, bridging socket and child in
+ * TRUE FULL DUPLEX: net_poll() for the socket and
+ * maux_poll(MAUX_POLL_FD(from_child[0]), deadline) for the child (pipe read
+ * ends ARE pollable on maux; the console is not). Port 23 or a program named
+ * *telnetd* enables the server-side RFC 854 filter (telnetd_iac.h).
+ * -1 serves one connection then exits cleanly (deterministic MAME runs).
+ *
+ * inetd keeps ownership of the accepted connID under its own PID (the gateway
+ * scopes connections by req.Pid), so no extra child banks are needed for the
+ * bridge; the child owns nothing on the gateway.
+ */
+#include <errno.h>
+#include <fcntl.h>
+#include <maux.h>
+#include <net.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "inetd_conf.h"
+#include "telnetd_iac.h"
+
+static int listeners[INETD_MAX_SERVICES];
+static int nlisteners;
+static volatile sig_atomic_t stop;
+
+static void on_signal(int sig)
+{
+    (void)sig;
+    stop = 1;
+}
+
+static int write_all(int fd, const unsigned char *p, unsigned n)
+{
+    unsigned off = 0;
+    while (off < n) {
+        int w = write(fd, p + off, n - off);
+        if (w <= 0)
+            return -1;
+        off += (unsigned)w;
+    }
+    return 0;
+}
+
+static unsigned net_write_all(const unsigned char *p, unsigned n)
+{
+    unsigned off = 0;
+    while (off < n) {
+        int w = net_write(p + off, n - off);
+        if (w <= 0)
+            return off;
+        off += (unsigned)w;
+    }
+    return off;
+}
+
+static int is_telnet(const struct inetd_service *svc)
+{
+    const char *base;
+    if (svc->port == 23)
+        return 1;
+    base = strrchr(svc->prog, '/');
+    base = base ? base + 1 : svc->prog;
+    return strstr(base, "telnetd") != 0;
+}
+
+static void serve(int conn, const struct inetd_service *svc)
+{
+    int to_child[2], from_child[2];
+    char *argv[INETD_MAX_ARGS + 1];
+    unsigned char buf[128], out[2], rpy[4];
+    struct td_iac iac;
+    pid_t pid;
+    int i, telnet = is_telnet(svc);
+
+    if (pipe(to_child) < 0 || pipe(from_child) < 0) {
+        fprintf(stderr, "inetd: pipe failed\n");
+        return;
+    }
+    pid = fork();
+    if (pid < 0) {
+        close(to_child[0]);
+        close(to_child[1]);
+        close(from_child[0]);
+        close(from_child[1]);
+        fprintf(stderr, "inetd: fork failed\n");
+        return;
+    }
+    if (pid == 0) {
+        dup2(to_child[0], 0);
+        dup2(from_child[1], 1);
+        dup2(from_child[1], 2);
+        close(to_child[0]);
+        close(to_child[1]);
+        close(from_child[0]);
+        close(from_child[1]);
+        for (i = 0; i < svc->nargs; ++i)
+            argv[i] = (char *)svc->args[i];
+        argv[svc->nargs] = 0;
+        execv(svc->prog, argv);
+        _exit(127);
+    }
+    close(to_child[0]);
+    close(from_child[1]);
+    net_set_conn((unsigned)conn);
+    td_init(&iac);
+    if (telnet) {
+        unsigned char init[6];
+        (void)net_write_all(init, td_initial(init));
+    }
+
+    for (;;) {
+        int flags;
+        unsigned long tick;
+        if (stop)
+            break;
+        flags = net_poll();
+        if (flags < 0)
+            break;
+        if (flags & NET_POLL_NVAL)
+            break;
+        if (flags & (NET_POLL_IN | NET_POLL_ERR)) {
+            int r = net_read(buf, sizeof buf);
+            if (r <= 0)
+                break;                      /* client EOF / error */
+            for (i = 0; i < r; ++i) {
+                unsigned ol, rl;
+                td_feed(&iac, buf[i], out, &ol, rpy, &rl);
+                if (ol && write_all(to_child[1], out, ol) < 0)
+                    goto session_end;
+                if (rl)
+                    (void)net_write_all(rpy, rl);
+            }
+        } else if (flags & (NET_POLL_HUP | NET_POLL_FIN)) {
+            break;                          /* client closed */
+        }
+
+        /* child -> client: block up to ~1 tick for child output */
+        tick = (unsigned long)clock() + 1UL;
+        {
+            int pr = maux_poll(MAUX_POLL_FD(from_child[0]), tick);
+            if (pr < 0 && errno == EINTR) {
+                if (stop)
+                    break;
+            } else if (pr > 0) {
+                int n = read(from_child[0], buf, sizeof buf);
+                int j;
+                if (n == 0)
+                    break;                  /* child closed stdout: end */
+                for (j = 0; j < n; ++j) {
+                    unsigned el = td_escape(buf[j], out, telnet);
+                    if (net_write_all(out, el) == 0)
+                        goto session_end;
+                }
+            }
+        }
+    }
+session_end:
+    close(to_child[1]);
+    close(from_child[0]);
+    waitpid(pid, 0, 0);
+    net_set_conn((unsigned)conn);
+    net_close();
+}
+
+int main(int argc, char *argv[])
+{
+    const char *conf = "/etc/inetd.conf";
+    int once = 0, i;
+    struct inetd_conf cfg;
+    const char *err = 0;
+    FILE *f;
+    char text[INETD_LINE_MAX * (INETD_MAX_SERVICES + 2)];
+    size_t n;
+
+    for (i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "-1") == 0)
+            once = 1;
+        else if (strcmp(argv[i], "-f") == 0 && i + 1 < argc)
+            conf = argv[++i];
+        else {
+            fprintf(stderr, "usage: inetd [-f /etc/inetd.conf] [-1]\n");
+            return 1;
+        }
+    }
+    f = fopen(conf, "r");
+    if (!f) {
+        fprintf(stderr, "inetd: cannot read %s\n", conf);
+        return 1;
+    }
+    n = fread(text, 1, sizeof text - 1, f);
+    fclose(f);
+    text[n] = '\0';
+    if (inetd_parse(text, &cfg, &err) != 0) {
+        fprintf(stderr, "inetd: %s: %s\n", conf, err ? err : "parse error");
+        return 1;
+    }
+    if (cfg.n == 0) {
+        fprintf(stderr, "inetd: %s has no services\n", conf);
+        return 1;
+    }
+
+    signal(SIGINT, on_signal);
+    signal(SIGTERM, on_signal);
+
+    for (i = 0; i < cfg.n; ++i) {
+        unsigned actual = 0;
+        int id = net_listen((unsigned)cfg.svc[i].port, &actual);
+        if (id < 0) {
+            fprintf(stderr, "inetd: listen :%d failed\n", cfg.svc[i].port);
+        } else {
+            listeners[nlisteners++] = id;
+            printf("inetd: %s on port %u (listener %d)\n", cfg.svc[i].prog, actual, id);
+        }
+    }
+    fflush(stdout);
+
+    while (!stop) {
+        int served = 0;
+        for (i = 0; i < nlisteners; ++i) {   /* listener i <-> cfg.svc[i] */
+            int fl = net_listen_poll((unsigned)listeners[i]);
+            if (fl > 0 && (fl & NET_POLL_IN)) {
+                int conn = net_accept((unsigned)listeners[i]);
+                if (conn > 0) {
+                    serve(conn, &cfg.svc[i]);
+                    served = 1;
+                    if (once)
+                        goto done;
+                }
+            } else if (fl < 0 && errno == ENOSYS) {
+                maux_poll(0, (unsigned long)clock() + 1UL);   /* no SYS_POLL */
+            }
+        }
+        if (!served)
+            maux_poll(0, (unsigned long)clock() + 1UL);
+    }
+done:
+    for (i = 0; i < nlisteners; ++i)
+        net_listen_close((unsigned)listeners[i]);
+    return 0;
+}

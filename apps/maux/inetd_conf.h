@@ -1,0 +1,156 @@
+/* inetd_conf.h -- pure C99 parser for maux /etc/inetd.conf (M6 inetd/telnetd).
+ *
+ * Format: <port> <proto> <program> [arg1 ...]  (e.g. "23 tcp /bin/telnetd").
+ * Blank lines and '#' comments (full-line or inline) are ignored and
+ * surrounding whitespace is trimmed. Only "tcp" is accepted and the program
+ * must be an absolute path. Fixed bounds keep the guest tables static.
+ *
+ * Zero maux-only headers: compiles under host gcc -std=c99 -Wall -Wextra
+ * -Werror and under llvm-mos, so it is unit-tested on Linux
+ * (inetd_conf_host_test.c) and shipped unchanged on the 6502.
+ */
+#ifndef MAUX_INETD_CONF_H
+#define MAUX_INETD_CONF_H
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define INETD_MAX_SERVICES 4
+#define INETD_MAX_ARGS     4
+#define INETD_ARG_MAX      32
+#define INETD_PROG_MAX     64
+#define INETD_LINE_MAX     200
+
+struct inetd_service {
+    int  port;
+    char proto[8];
+    char prog[INETD_PROG_MAX];
+    char args[INETD_MAX_ARGS][INETD_ARG_MAX];   /* args[0] == prog */
+    int  nargs;
+};
+
+struct inetd_conf {
+    struct inetd_service svc[INETD_MAX_SERVICES];
+    int n;
+};
+
+static char *inetd_trim(char *s)
+{
+    char *e;
+    while (*s == ' ' || *s == '\t')
+        ++s;
+    e = s + strlen(s);
+    while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n'))
+        *--e = '\0';
+    return s;
+}
+
+static int inetd_proto_ok(const char *p)
+{
+    /* only tcp, case-insensitive */
+    return (p[0] == 't' || p[0] == 'T') && (p[1] == 'c' || p[1] == 'C') &&
+           (p[2] == 'p' || p[2] == 'P') && p[3] == '\0';
+}
+
+/* Parse text into *cfg. Returns 0, or -1 with *err (if non-NULL) set to a
+ * short reason. */
+static int inetd_parse(const char *text, struct inetd_conf *cfg, const char **err)
+{
+    const char *p = text;
+    struct inetd_service *s;
+    int i, j;
+
+    cfg->n = 0;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        char line[INETD_LINE_MAX];
+        char *hash, *tok[16], *q;
+        int nt = 0;
+
+        if (len >= sizeof line) {
+            if (err) *err = "line too long";
+            return -1;
+        }
+        memcpy(line, p, len);
+        line[len] = '\0';
+        p = nl ? nl + 1 : p + len;
+
+        hash = strchr(line, '#');
+        if (hash)
+            *hash = '\0';
+        q = inetd_trim(line);
+        if (!*q)
+            continue;
+
+        while (*q && nt < (int)(sizeof tok / sizeof tok[0])) {
+            while (*q == ' ' || *q == '\t')
+                ++q;
+            if (!*q)
+                break;
+            tok[nt++] = q;
+            while (*q && *q != ' ' && *q != '\t')
+                ++q;
+            if (*q)
+                *q++ = '\0';
+        }
+        if (*q) {                            /* more than we can hold */
+            if (err) *err = "too many fields";
+            return -1;
+        }
+        if (nt < 3) {
+            if (err) *err = "need <port> <proto> <program>";
+            return -1;
+        }
+        if (nt - 2 > INETD_MAX_ARGS) {
+            if (err) *err = "too many args";
+            return -1;
+        }
+        if (cfg->n >= INETD_MAX_SERVICES) {
+            if (err) *err = "too many services";
+            return -1;
+        }
+        if (!inetd_proto_ok(tok[1])) {
+            if (err) *err = "unsupported proto (only tcp)";
+            return -1;
+        }
+        if (tok[2][0] != '/') {
+            if (err) *err = "program must be an absolute path";
+            return -1;
+        }
+        {
+            char *end;
+            long port = strtol(tok[0], &end, 10);
+            if (*tok[0] == '\0' || *end != '\0' || port < 1 || port > 65535) {
+                if (err) *err = "bad port";
+                return -1;
+            }
+            for (i = 0; i < cfg->n; ++i)
+                if (cfg->svc[i].port == (int)port) {
+                    if (err) *err = "duplicate port";
+                    return -1;
+                }
+            s = &cfg->svc[cfg->n];
+            s->port = (int)port;
+            strcpy(s->proto, "tcp");
+            if (strlen(tok[2]) >= INETD_PROG_MAX) {
+                if (err) *err = "program path too long";
+                return -1;
+            }
+            strcpy(s->prog, tok[2]);
+            s->nargs = nt - 2;               /* includes argv[0] == prog */
+            for (j = 0; j < s->nargs; ++j) {
+                if (strlen(tok[j + 2]) >= INETD_ARG_MAX) {
+                    if (err) *err = "arg too long";
+                    return -1;
+                }
+                strcpy(s->args[j], tok[j + 2]);
+            }
+            cfg->n++;
+        }
+    }
+    return 0;
+}
+
+#endif /* MAUX_INETD_CONF_H */

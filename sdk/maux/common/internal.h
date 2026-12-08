@@ -85,4 +85,18 @@ int maux_fdstat(int fd);
 int xact(unsigned char cmd, unsigned char id, const void *p, unsigned char n);
 int status_error(void);         /* maps lasterr to errno, returns -1 */
 extern unsigned char lasterr;   /* last FujiNet status byte */
+/* net.c: frame exchange + status mapping, shared with net_listen.c (M6
+ * inbound listeners) so it reuses the exact serial path with zero new
+ * syscalls. net_reply_payload copies the last reply payload (after the
+ * status byte) for commands whose reply carries data. */
+/* net_listen.c bridge: thin NEW functions so net.c's internals stay static
+ * (unchanged codegen -> anc.bin byte-identical) while listening lives in a
+ * separate object. Each is its own -ffunction-sections section, so
+ * --gc-sections drops them for non-callers. */
+int maux_xact(unsigned char cmd, unsigned char id, const void *p, unsigned char n);
+int maux_status_error(void);
+int maux_lasterr(void);
+int maux_net_reply(const unsigned char **out);
+void maux_set_conn(unsigned char id);
+unsigned char maux_get_conn(void);
 #endif
