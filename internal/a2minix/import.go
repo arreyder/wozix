@@ -52,6 +52,13 @@ func (fs *FS) Import(manifestPath string, verbose io.Writer) error {
 		if err := fs.ensureDirs(dest); err != nil {
 			return fmt.Errorf("a2minix: %s:%d: %w", manifestPath, lineno+1, err)
 		}
+		// A2-593 §4.1 / A2-595: an executable with no aux_type has no load
+		// address, so importing it silently would leave gid 0 and the loader
+		// would guess $0800. Fail closed and name the line instead.
+		if aux == "" && mode&0o111 != 0 {
+			return fmt.Errorf("a2minix: %s:%d: mode %04o has an x-bit but no aux_type "+
+				"(give the load address, e.g. $2000; %s)", manifestPath, lineno+1, mode, ManifestDoc)
+		}
 		gid, err := parseAux(aux)
 		if err != nil {
 			return fmt.Errorf("a2minix: %s:%d: %w", manifestPath, lineno+1, err)

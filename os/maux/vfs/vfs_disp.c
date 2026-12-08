@@ -364,7 +364,7 @@ static MX_RETAIN uint8_t op_stat(mx_vfs_state_t *st, mx_mbox_t *m)
     mxm_put16(m, MXM_PTR2, ino);
     /* A2-590: the inode gid carries the ProDOS aux type / load address; STAT
      * returns it in MXM_BUF, which READ/WRITE do not use on the reply path.
-     * 0 means the loader's $0800 default. */
+     * Verbatim, including 0 (A2-593: no 0 -> $0800 substitution). */
     mxm_put16(m, MXM_BUF, in.gid);
     m->b[MXM_NLINK] = (uint8_t)in.nlinks;
     m->b[MXM_REF] = mx_is_dir(&in) ? 1u : 0u;

@@ -416,6 +416,9 @@ int main(void)
         rc = do_open(PATH_A, MX_VFS_RD, &ra);
         chk(rc == 0x00, "OPEN A (owner death)");
         chk(do_read(ra, GA, &got) == 0x00 && got == CHUNK, "A chunk 0");
+        /* A's second chunk lands at GA+CHUNK, which overlaps the GB window:
+         * the sliding windows are scratch, A's bytes are not re-checked here,
+         * and B is loaded fresh afterwards, so the reuse is harmless. */
         chk(do_read(ra, (uint16_t)(GA + CHUNK), &got) == 0x00 && got == CHUNK,
             "A chunk 1 (suspend point)");
         /* the reaper path: close A's fd exactly once, mid-load */
@@ -464,7 +467,7 @@ int main(void)
             }
             refs[i] = r;
         }
-        chk(ok && i == MX_VFS_MAXFDS, "31 fds held, the 32nd OPEN succeeds");
+        chk(ok && i == MX_VFS_MAXFDS, "32 consecutive OPENs all succeed (refnums 3..34)");
         rc = do_open(PATH_A, MX_VFS_RD, &ra);
         chk(rc == 0x48, "all 32 held: OPEN fails cleanly with $48");
         {

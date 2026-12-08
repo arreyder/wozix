@@ -3,8 +3,9 @@
 #
 #   scripts/test-m7-p13-interleave.sh
 #
-# Builds a Minix v2 RAM disk holding /bin/a.bin (8 KiB) and /bin/b.bin
-# (4 KiB), then runs os/maux/vfs/sim/vfs_p13_main.c twice -- once with gcc
+# Builds a Minix v2 RAM disk holding /a.bin (8192 B) and /b.bin (512 B) at the
+# root (a /bin subdirectory costs the zone that overflows mos-sim's address
+# space), then runs os/maux/vfs/sim/vfs_p13_main.c twice -- once with gcc
 # (host) and once with mos-sim (65C02/16-bit) -- over the same generated
 # image. The harness models a P13 suspend as a chunk boundary between
 # downcalls: after every second 512 B chunk of A it runs one chunk of B, then

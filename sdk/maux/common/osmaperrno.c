@@ -10,14 +10,17 @@ void (*maux_intr_hook)(void);           /* set by signal(): run handlers on EINT
 int __fastcall__ __osmaperrno(unsigned char oserror)
 {
     /* M7+ VFS gap codes ($EC-$EF): no ProDOS byte maps to the right errno.
-     * Kept in a leading switch so cc65's short-branch codegen for the large
-     * table below stays in range; zero existing lines change. */
-    switch (oserror) {
-    case 0xEC: return ENOTDIR;
-    case 0xED: return EISDIR;
-    case 0xEE: return ENOTEMPTY;
-    case 0xEF: return EROFS;
-    default: break;
+     * One 8-bit subtract + compare, then a 4-byte table. Four more switch
+     * cases instead (A2-554's first form) pushed cc65 past a short-branch
+     * ("Range error (130 not in [-128..127])") and grew llvm-mos's $E0-$FF
+     * jump table by 42 B, which cost msh 55 B of its $BE00 margin. This form
+     * keeps the big switch's table at its pre-A2-554 size (A2-595). */
+    {
+        unsigned char g = (unsigned char)(oserror - 0xECu);
+        if (g < 4u) {
+            static const unsigned char gap[4] = { ENOTDIR, EISDIR, ENOTEMPTY, EROFS };
+            return gap[g];
+        }
     }
     switch (oserror) {
     case 0x00: return 0;

@@ -412,3 +412,71 @@ func TestImportMalformed(t *testing.T) {
 		t.Fatal("malformed manifest should fail")
 	}
 }
+
+// TestImportExecWithoutAux (A2-593 4.1 / A2-595): a manifest line whose mode has
+// an x-bit but no aux_type must fail and name the line; an x-bit line with an
+// explicit aux, and a non-exec line without aux, both import.
+func TestImportExecWithoutAux(t *testing.T) {
+	dir := t.TempDir()
+	host := filepath.Join(dir, "h")
+	if err := os.WriteFile(host, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// line 1 comment, line 2 non-exec ok, line 3 the offender
+	img := filepath.Join(dir, "a.img")
+	if err := Mkfs(img, MkfsOptions{Inodes: 64, Zones: 128}); err != nil {
+		t.Fatal(err)
+	}
+	man := filepath.Join(dir, "a.manifest")
+	content := fmt.Sprintf("# c\n%s /ok 0644\n%s /bad 0755\n", host, host)
+	if err := os.WriteFile(man, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fs, err := Open(img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = fs.Import(man, nil)
+	fs.Close()
+	if err == nil {
+		t.Fatal("an x-bit mode with no aux_type must fail")
+	}
+	if !strings.Contains(err.Error(), ":3:") {
+		t.Errorf("the error must name line 3, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "x-bit but no aux_type") {
+		t.Errorf("the error must explain the x-bit/aux rule, got: %v", err)
+	}
+
+	// the accepted forms
+	img2 := filepath.Join(dir, "b.img")
+	if err := Mkfs(img2, MkfsOptions{Inodes: 64, Zones: 128}); err != nil {
+		t.Fatal(err)
+	}
+	man2 := filepath.Join(dir, "b.manifest")
+	content2 := fmt.Sprintf("%s /run 0755 $2000\n%s /data 0644\n%s /txt 0644 $1234\n", host, host, host)
+	if err := os.WriteFile(man2, []byte(content2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fs2, err := Open(img2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fs2.Import(man2, nil); err != nil {
+		t.Fatalf("Import: %v", err)
+	}
+	for p, want := range map[string]uint16{"/run": 0x2000, "/data": 0, "/txt": 0x1234} {
+		st, err := fs2.Stat(p)
+		if err != nil {
+			t.Fatalf("Stat(%s): %v", p, err)
+		}
+		if st.Gid != want {
+			t.Errorf("%s gid=$%04X, want $%04X", p, st.Gid, want)
+		}
+	}
+	fs2.Close()
+	if rc, out := fsckMinix(t, img2); rc != 0 {
+		t.Fatalf("fsck.minix after the accepted imports rc=%d\n%s", rc, out)
+	}
+}

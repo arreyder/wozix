@@ -124,8 +124,9 @@ func Mkfs(imagePath string, opts MkfsOptions) error {
 		return err
 	}
 	// Root inode + root directory (`.`, `..` both point at root).
-	// Gid 0 = "no ProDOS aux" (A2-590): a fresh inode must not carry a stale
-	// load address, and 0 is what the loader maps to the $0800 default.
+	// Gid 0 = "no ProDOS aux" (A2-590/A2-593): a fresh inode must not carry a
+	// stale load address, and a 0 gid is refused by the loader for an
+	// executable rather than substituted with $0800.
 	root := inode{Mode: S_IFDIR | 0o755, Nlinks: 2, Gid: 0,
 		Size: 2 * DirEntSize, Zone: [10]uint32{g.firstdata}}
 	if _, err := f.WriteAt(root.marshal(), g.inodeOffset(RootIno)); err != nil {
@@ -592,8 +593,9 @@ func (fs *FS) Mkdir(path string, mode uint16) error {
 }
 
 // MkdirAt is Mkdir with an explicit mtime/ctime (A2-575 ProDOS import) and
-// gid (A2-590: the ProDOS aux type / load address, stored verbatim; 0 = the
-// default $0800 for executables).
+// gid (A2-590/A2-593: the ProDOS aux type / load address, stored verbatim --
+// no 0 -> $0800 substitution; the loader refuses gid 0 for an executable
+// exactly as today's kernel refuses aux 0).
 func (fs *FS) MkdirAt(path string, mode uint16, mtime uint32, gid uint16) error {
 	pino, pin, name, err := fs.resolveParent(path)
 	if err != nil {
@@ -637,7 +639,8 @@ func (fs *FS) WriteFile(path string, data []byte, mode uint16) error {
 }
 
 // WriteFileAt is WriteFile with an explicit mtime/ctime (A2-575 ProDOS import)
-// and gid (A2-590: the ProDOS aux type / load address, stored verbatim).
+// and gid (A2-590/A2-593: the ProDOS aux type / load address, stored
+// verbatim, including 0).
 func (fs *FS) WriteFileAt(path string, data []byte, mode uint16, mtime uint32, gid uint16) error {
 	pino, pin, name, err := fs.resolveParent(path)
 	if err != nil {
