@@ -54,29 +54,40 @@ var months = map[string]bool{
 	"Jul": true, "Aug": true, "Sep": true, "Oct": true, "Nov": true, "Dec": true,
 }
 
-// isTimestamp reports whether f starts with an RFC 3164 timestamp
-// ("Mmm dd hh:mm:ss", day space-padded). The year is absent by design;
-// callers stamp receipt time instead.
-func isTimestamp(f []string) bool {
-	if len(f) < 3 {
-		return false
+// stripTimestamp removes a leading RFC 3164 timestamp ("Mmm dd hh:mm:ss",
+// day space-padded to 15 bytes) if present, returning the rest. The year is
+// absent by design; the caller stamps receipt time instead. Token splitting
+// cannot do this job: a space-padded single-digit day ("Oct  1") produces an
+// empty token that naive field counting misreads.
+func stripTimestamp(s string) (string, bool) {
+	if len(s) < 15 {
+		return s, false
 	}
-	m, d, t := f[0], f[1], f[2]
-	if len(m) != 3 || !months[m] {
-		return false
+	if !months[s[0:3]] {
+		return s, false
 	}
-	if len(d) != 2 || (d[0] != ' ' && (d[0] < '0' || d[0] > '9')) || d[1] < '0' || d[1] > '9' {
-		return false
+	if s[3] != ' ' {
+		return s, false
 	}
-	if len(t) != 8 || t[2] != ':' || t[5] != ':' {
-		return false
+	if s[4] != ' ' && (s[4] < '0' || s[4] > '9') {
+		return s, false
+	}
+	if s[5] < '0' || s[5] > '9' {
+		return s, false
+	}
+	if s[6] != ' ' {
+		return s, false
+	}
+	t := s[7:15]
+	if t[2] != ':' || t[5] != ':' {
+		return s, false
 	}
 	for _, c := range t[0:2] + t[3:5] + t[6:8] {
 		if c < '0' || c > '9' {
-			return false
+			return s, false
 		}
 	}
-	return true
+	return strings.TrimLeft(s[15:], " "), true
 }
 
 // Parse decodes one RFC 3164 datagram. The timestamp is optional (an
@@ -106,12 +117,8 @@ func Parse(pkt []byte, now time.Time) (Message, error) {
 	m.Facility, m.Severity = pri>>3, pri&7
 	m.Time = now.UTC()
 	rest := strings.TrimLeft(s[end+1:], " ")
-	fields := strings.SplitN(rest, " ", 4)
-	if len(fields) >= 3 && isTimestamp(fields[:3]) {
-		rest = ""
-		if len(fields) == 4 {
-			rest = strings.TrimLeft(fields[3], " ")
-		}
+	if r, ok := stripTimestamp(rest); ok {
+		rest = r
 	}
 	// Hostnames cannot contain ':' (IPv6 literals excepted; out of scope
 	// for an Apple IIe sender), so a first token holding ':' means the

@@ -42,6 +42,21 @@ func TestParseNoTimestamp(t *testing.T) {
 	}
 }
 
+func TestParseSpacePaddedDay(t *testing.T) {
+	// Single-digit day is space-padded ("Oct  1", 15-byte stamp): the
+	// token splitter used to misread the doubled space (A2-510).
+	m, err := Parse([]byte("<34>Oct  1 22:14:15 myhost mytag: hello"), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Hostname != "myhost" || m.Tag != "mytag" || m.Msg != "hello" {
+		t.Fatalf("parsed = %+v", m)
+	}
+	if m.Facility != 4 || m.Severity != 2 {
+		t.Fatalf("facility/severity = %d/%d, want 4/2", m.Facility, m.Severity)
+	}
+}
+
 func TestParseNoHostname(t *testing.T) {
 	m, err := Parse([]byte("<13>tag: bare"), time.Now())
 	if err != nil {
