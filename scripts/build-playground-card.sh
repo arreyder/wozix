@@ -13,8 +13,14 @@
 #
 # Everything is built from the merged branch: the kernel from
 # third_party/patches/maux (0001..), the Bank-59 image from the VFS lineage
-# with b59-patches 0001..0008 (see B59WT below), VRES/VBOOT from the tree, and
+# with b59-patches 0001..0009 (see B59WT below), VRES/VBOOT from the tree, and
 # the tools with the maux-llvm pattern rule. HOST only: it never runs MAME.
+#
+# The card is byte-reproducible: the only large payload (unit 2's
+# indirect.bin) is a fixed 0..255 repeating pattern, and every other input
+# is pinned (kernel/Bank-59/VRES/VBOOT shas, tool binaries, fixed ProDOS
+# dates from acx, zeroed Minix mtimes). Rebuilding from clean checkouts
+# must produce the same sha (A2-645 proves it with two fresh checkouts).
 #
 # Re-run it after folding in a newer b59 patch: that is why it is a script.
 set -eu
@@ -75,6 +81,12 @@ if [ -z "${B59WT:-}" ]; then
             { say "  cannot create the VFS scratch at $B59_TIP"; exit 1; }
     fi
 fi
+# A2-643 NIT 1 (fixed A2-645): a pre-set B59WT must be a VFS checkout, or
+# every later git step dies with bare "not a git repository" fatals.
+if [ ! -d "$B59WT/os/maux/vfs" ]; then
+    say "  B59WT=$B59WT is not a VFS checkout (no os/maux/vfs inside)"
+    exit 1
+fi
 # a scratch worktree has no toolchains/.install (gitignored): link it (idempotent)
 stage_preflight_link_toolchain "$B59WT" || exit 1
 # ... and no build/tools: its stages and the e2e stage shell out to a2disk.
@@ -85,14 +97,25 @@ stage_preflight_seed_cache "${THIRD_PARTY_SRC:-~/wozix/a2-438}" "$B59WT" \
     || exit 1
 stage_preflight_seed_cache "${THIRD_PARTY_SRC:-~/wozix/a2-438}" "$ROOT" \
     || exit 1
-# The scratch must be f16211d6 + every b59 patch on this branch. Re-apply them
-# when a new one (e.g. 0009) has landed on the branch since it was made.
-if ! git -C "$B59WT" log --oneline | grep -q "bounds for the Phase 3a write path"; then
-    git -C "$B59WT" checkout -q --detach "${B59_BASE:-f16211d6}"
+# The scratch must be f16211d6 + every b59 patch on this branch. Re-apply
+# them whenever this branch's series differs from what the scratch has,
+# keyed on the hash of the patch files themselves (A2-643 NIT 2, fixed
+# A2-645: the old single-message grep would have kept shipping 0009 after
+# a future 0010 landed). Tolerates a previous interrupted `git am`.
+B59_WANT="$(cat "$ROOT"/os/maux/vfs/b59-patches/*.patch | sha256sum | cut -d' ' -f1)"
+B59_HAVE=""
+[ -f "$B59WT/.b59-series-sha" ] && B59_HAVE="$(cat "$B59WT/.b59-series-sha")"
+if [ "$B59_HAVE" != "$B59_WANT" ] || [ ! -f "$B59WT/build/m7e2e/bank59_vfs.bin" ]; then
+    git -C "$B59WT" am --abort >/dev/null 2>&1 || true
+    git -C "$B59WT" checkout -q --detach "${B59_BASE:-f16211d6}" ||
+        { say "  cannot reset the VFS scratch $B59WT to ${B59_BASE:-f16211d6}"; exit 1; }
     git -C "$B59WT" am -q "$ROOT"/os/maux/vfs/b59-patches/*.patch ||
         { say "  cannot apply the b59 patch series in $B59WT"; exit 1; }
     rm -f "$B59WT/build/m7e2e/bank59_vfs.bin"   # force a rebuild
+    echo "$B59_WANT" > "$B59WT/.b59-series-sha"
     say "  scratch patched to: $(git -C "$B59WT" log --oneline -1)"
+else
+    say "  scratch already at this branch's b59 series ($(git -C "$B59WT" log --oneline -1))"
 fi
 if [ ! -f "$B59WT/build/m7e2e/bank59_vfs.bin" ]; then
     ( cd "$B59WT" && bash scripts/test-m7-vfs-e2e.sh --stage-only ) >>"$LOG" 2>&1
@@ -119,7 +142,10 @@ printf 'hello from the playground card\n' > "$O/hello.txt"
 "$A2MINIX" mkdir "$UNIT2" /bin >>"$LOG" 2>&1
 "$A2MINIX" put "$UNIT2" "$O/demo.txt" /demo/README --mode 0644 >>"$LOG" 2>&1
 "$A2MINIX" put "$UNIT2" "$O/hello.txt" /HELLO --mode 0644 >>"$LOG" 2>&1
-head -c 20480 /dev/urandom > "$O/indirect.bin"
+# A2-645: deterministic 20 KiB payload (bytes 0..255 repeating) instead
+# of /dev/urandom, so rebuilds produce the same card sha. It still spans
+# 20 blocks and exercises the single-indirect path like before.
+python3 -c 'import sys; sys.stdout.buffer.write(bytes(range(256)) * 80)' > "$O/indirect.bin"
 "$A2MINIX" put "$UNIT2" "$O/indirect.bin" /bin/indirect.bin --mode 0644 >>"$LOG" 2>&1
 "$A2MINIX" put "$UNIT2" "$O/demo.txt" /bin/notes.txt --mode 0644 >>"$LOG" 2>&1
 "$A2MINIX" put "$UNIT2" "$O/hello.txt" /bin/hello.txt --mode 0644 >>"$LOG" 2>&1
