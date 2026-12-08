@@ -45,11 +45,14 @@ done
 sha() { sha256sum "$1" | cut -d' ' -f1; }
 
 echo "== service host test (gcc -std=c99 -Wall -Wextra -Werror) =="
+mkdir -p "$ROOT/build"
 gcc -std=c99 -Wall -Wextra -Werror -O2 -o "$ROOT/build/service_host_test" \
     "$ROOT/apps/maux/service_host_test.c"
-"$ROOT/build/service_host_test" || { echo "test-maux-service: host test failed" >&2; exit 1; }
+# Host service binary: fork+execv launch path + test hook (never in maux).
+gcc -std=c99 -Wall -Wextra -Werror -O2 -DSERVICE_HOST -DSERVICE_TEST_HOOK \
+    -o "$ROOT/build/service" "$ROOT/apps/maux/service.c"
+"$ROOT/build/service_host_test" "$ROOT/build/service" || { echo "test-maux-service: host test failed" >&2; exit 1; }
 
-mkdir -p "$ROOT/build"
 make "$SVC_BIN" "$A2DISK" >/dev/null
 [[ -f $SVC_BIN ]] || { echo "test-maux-service: $SVC_BIN missing" >&2; exit 1; }
 

@@ -14,9 +14,14 @@
  * maux_poll(0, clock()+10) -- NEVER the console fd 0 (un-pollable on maux).
  * `status` exits 0 (running) or 3 (stopped), the LSB/BSD convention.
  */
+#if !defined(__MOS__) && !defined(__llvm_mos__)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include <errno.h>
 #include <fcntl.h>
+#ifndef SERVICE_HOST
 #include <maux.h>
+#endif
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -86,45 +91,183 @@ static int proc_alive(int pid)
 }
 
 /* Best-effort start/stop event via /bin/logger; non-fatal if absent. */
+/* ---- process launch (A2-602) ----
+ *
+ * maux has no exec(): execve spawns a child and waits, so fork+execv can
+ * neither background a daemon (the stub is what gets the pid) nor deliver
+ * SIGTERM to the real program. Daemons therefore launch with the
+ * SYS_SPAWN primitive maux_spawn(), which returns the real pid
+ * synchronously and reports spawn errors directly. The host build keeps a
+ * fork()+execv() path behind SERVICE_HOST with the exec-status pipe
+ * (EOF = launched, one errno byte = exec failed; close-on-exec holds on
+ * Linux, and EOF can never arrive early because the daemon inherits no
+ * write end). No /bin/sh is spawned on either target.
+ */
+#ifdef SERVICE_HOST
+static int spawn_prog(const char *path, char *const argv[], int detach, pid_t *out)
+{
+    int pfd[2];
+    pid_t c;
+    char eb;
+    int r;
+    (void)detach; /* host daemons inherit stdio (short-lived test use) */
+    if (pipe(pfd) < 0)
+        return -1;
+    if (fcntl(pfd[1], F_SETFD, FD_CLOEXEC) < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return -1;
+    }
+    c = fork();
+    if (c < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return -1;
+    }
+    if (c == 0) {
+        close(pfd[0]);
+        execv(path, argv);
+        eb = (char)errno;
+        (void)write(pfd[1], &eb, 1);
+        close(pfd[1]);
+        _exit(127);
+    }
+    close(pfd[1]);
+    r = read(pfd[0], &eb, 1);
+    close(pfd[0]);
+    if (r == 1) {
+        int st;
+        while (waitpid(c, &st, 0) < 0 && errno == EINTR) {
+        }
+        errno = (int)(unsigned char)eb;
+        return -1;
+    }
+    if (out)
+        *out = c;
+    return 0;
+}
+
+static int run_wait(const char *path, char *const argv[])
+{
+    pid_t c = fork();
+    int st;
+    if (c < 0)
+        return -1;
+    if (c == 0) {
+        execv(path, argv);
+        _exit(127);
+    }
+    while (waitpid(c, &st, 0) < 0 && errno == EINTR) {
+    }
+    if (!WIFEXITED(st))
+        return 1;
+    return WEXITSTATUS(st);
+}
+#else
+static int spawn_prog(const char *path, char *const argv[], int detach, pid_t *out)
+{
+    /* A daemon must not hold the caller's terminal fds open: give it
+     * /dev/null for 0/1/2 and close the spare descriptor in the child.
+     * One-shots inherit 0-2 (fdact NULL) so dmesg etc. keep working.
+     * Failing closed when /dev/null is missing: silently inheriting the
+     * terminal would reintroduce exactly what this detaches. */
+    int nullfd = -1;
+    unsigned char acts[16];
+    int ai = 0;
+    pid_t p;
+    if (detach) {
+        nullfd = open("/dev/null", O_RDONLY);
+        if (nullfd < 0 || nullfd > 250)
+            return -1;
+        acts[ai++] = MAUX_FDACT_DUP;
+        acts[ai++] = 0;
+        acts[ai++] = (unsigned char)nullfd;
+        acts[ai++] = MAUX_FDACT_DUP;
+        acts[ai++] = 1;
+        acts[ai++] = (unsigned char)nullfd;
+        acts[ai++] = MAUX_FDACT_DUP;
+        acts[ai++] = 2;
+        acts[ai++] = (unsigned char)nullfd;
+        acts[ai++] = MAUX_FDACT_CLOSE;
+        acts[ai++] = (unsigned char)nullfd;
+        acts[ai++] = 0;
+        acts[ai++] = MAUX_FDACT_END;
+    }
+    p = maux_spawn(path, argv, detach ? acts : 0, maux_environ);
+    if (nullfd >= 0)
+        close(nullfd);
+    if (p < 0)
+        return -1;
+    if (out)
+        *out = p;
+    return 0;
+}
+
+static int run_wait(const char *path, char *const argv[])
+{
+    unsigned char st = 0;
+    pid_t p = maux_spawn(path, argv, 0, maux_environ);
+    if (p < 0)
+        return -1;
+    if (maux_wait(&st) < 0)
+        return -1;
+    return (int)st;
+}
+#endif
+
 static void svc_log(const struct rc_conf *c, const char *name, const char *ev)
 {
-    pid_t p;
+    char msg[64];
+    char *av[8];
+    int ac = 0;
 
     if (access(SVC_LOGGER, X_OK) != 0)
         return;
-    p = fork();
-    if (p == 0) {
-        char msg[64];
-        snprintf(msg, sizeof msg, "service %s %s", name, ev);
-        if (c->syslog_host[0])
-            execl(SVC_LOGGER, "logger", "-t", "service", "-H", c->syslog_host, msg, (char *)0);
-        else
-            execl(SVC_LOGGER, "logger", "-t", "service", msg, (char *)0);
-        _exit(127);
-    } else if (p > 0) {
-        waitpid(p, 0, 0);
+    snprintf(msg, sizeof msg, "service %s %s", name, ev);
+    av[ac++] = (char *)SVC_LOGGER;
+    av[ac++] = (char *)"logger";
+    av[ac++] = (char *)"-t";
+    av[ac++] = (char *)"service";
+    if (c->syslog_host[0]) {
+        av[ac++] = (char *)"-H";
+        av[ac++] = (char *)c->syslog_host;
     }
+    av[ac++] = msg;
+    av[ac] = 0;
+    (void)run_wait(av[0], av);
+}
+
+static int build_argv(const struct rc_service *s, const struct rc_conf *c,
+                      char *av[], int maxa)
+{
+    int ac = 0;
+#ifdef SERVICE_TEST_HOOK
+    ac = rc_hook_argv(s->name, av, maxa);
+#endif
+    if (ac != 0)
+        return ac;
+    if (maxa < 4)
+        return 0;
+    av[ac++] = (char *)s->path;
+    if (strcmp(s->name, "vidmode") == 0) {
+        av[ac++] = (char *)"vidmode";
+        av[ac++] = (char *)c->vidmode;
+    } else if (strcmp(s->name, "timesync") == 0) {
+        av[ac++] = (char *)"timesync";
+        av[ac++] = c->timesync_host[0] ? (char *)c->timesync_host : (char *)"127.0.0.1:37";
+    } else {
+        av[ac++] = (char *)s->name;
+    }
+    av[ac] = 0;
+    return ac;
 }
 
 static int spawn(const struct rc_service *s, const struct rc_conf *c, pid_t *out)
 {
-    pid_t p = fork();
-
-    if (p < 0)
+    char *av[20];
+    if (build_argv(s, c, av, 20) <= 0)
         return -1;
-    if (p == 0) {
-        if (strcmp(s->name, "vidmode") == 0)
-            execl(s->path, "vidmode", c->vidmode, (char *)0);
-        else if (strcmp(s->name, "timesync") == 0)
-            execl(s->path, "timesync",
-                  c->timesync_host[0] ? c->timesync_host : "127.0.0.1:37", (char *)0);
-        else
-            execl(s->path, s->name, (char *)0);
-        _exit(127);
-    }
-    if (out)
-        *out = p;
-    return 0;
+    return spawn_prog(av[0], av, s->daemon, out);
 }
 
 static int do_start(const struct rc_service *s, const struct rc_conf *c, int quiet)
@@ -146,7 +289,7 @@ static int do_start(const struct rc_service *s, const struct rc_conf *c, int qui
         {
             pid_t p;
             if (spawn(s, c, &p) < 0) {
-                fprintf(stderr, "service: fork failed\n");
+                fprintf(stderr, "service: %s: spawn failed\n", s->name);
                 return 1;
             }
             write_pid_file(pp, (int)p);
@@ -155,18 +298,30 @@ static int do_start(const struct rc_service *s, const struct rc_conf *c, int qui
         }
         svc_log(c, s->name, "start");
     } else {
-        pid_t p;
-        int st = 0;
+        /* one-shot: run to completion. A spawn failure is an error,
+         * not "ran"; a nonzero child status is reported rather than
+         * hidden (A2-601 silent-"ran" finding). */
+        char *av[20];
+        int st;
         if (strcmp(s->name, "timesync") == 0 && !c->timesync_host[0]) {
             if (!quiet)
                 printf("timesync: no TIMESYNC_HOST configured, skipped\n");
             return 0;
         }
-        if (spawn(s, c, &p) < 0) {
-            fprintf(stderr, "service: fork failed\n");
+        if (build_argv(s, c, av, 20) <= 0) {
+            fprintf(stderr, "service: %s: bad argv\n", s->name);
             return 1;
         }
-        waitpid(p, &st, 0);
+        st = run_wait(av[0], av);
+        if (st < 0) {
+            fprintf(stderr, "service: %s: spawn failed\n", s->name);
+            return 1;
+        }
+        if (st != 0) {
+            if (!quiet)
+                printf("%s: failed (status %d)\n", s->name, st);
+            return 1;
+        }
         if (!quiet)
             printf("%s: ran\n", s->name);
     }
@@ -190,7 +345,11 @@ static int do_stop(const struct rc_service *s, const struct rc_conf *c, int quie
     }
     if (proc_alive(pid)) {
         kill(pid, SIGTERM);
+#ifdef SERVICE_HOST
+        sleep(1); /* paced SIGTERM wait (host; maux uses maux_poll) */
+#else
         maux_poll(0, (unsigned long)clock() + 10UL);   /* never console fd 0 */
+#endif
     }
     unlink(pp);
     if (!quiet)

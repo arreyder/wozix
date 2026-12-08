@@ -199,6 +199,57 @@ static const struct rc_service *rc_service_lookup(const char *name)
     return 0;
 }
 
+/* HOST-only test hook (A2-602; never in the maux build): redirect a
+ * service's binary via SERVICE_TEST_BIN_<UPPERNAME> ("path [args ...]").
+ * Lets the Linux host test launch a daemon without touching /bin; the
+ * maux build has no such override. */
+#ifdef SERVICE_TEST_HOOK
+#ifndef SERVICE_HOST
+#error "SERVICE_TEST_HOOK requires SERVICE_HOST (never in the maux build)"
+#endif
+static char hook_argbuf[256];
+
+static int rc_hook_argv(const char *name, char *out[], int maxa)
+{
+    char var[32];
+    unsigned i = 0, j;
+    const char *v;
+    int ac = 0;
+    static const char pre[] = "SERVICE_TEST_BIN_";
+    while (pre[i] && i + 1 < sizeof var) {
+        var[i] = pre[i];
+        ++i;
+    }
+    for (j = 0; name[j] && i + 1 < sizeof var; ++j) {
+        char ch = name[j];
+        var[i++] = (char)((ch >= 'a' && ch <= 'z') ? ch - 32 : ch);
+    }
+    var[i] = '\0';
+    if (name[j] != '\0')
+        return 0;
+    v = getenv(var);
+    if (!v || !*v)
+        return 0;
+    /* split on blanks into the static buffer (no shell, no malloc) */
+    i = 0;
+    for (;;) {
+        while (*v == ' ' || *v == '\t')
+            ++v;
+        if (!*v)
+            break;
+        if (ac + 1 >= maxa || i >= sizeof hook_argbuf - 1)
+            return 0;
+        out[ac++] = &hook_argbuf[i];
+        while (*v && *v != ' ' && *v != '\t' &&
+               i + 1 < sizeof hook_argbuf)
+            hook_argbuf[i++] = *v++;
+        hook_argbuf[i++] = '\0';
+    }
+    out[ac] = 0;
+    return ac;
+}
+#endif
+
 /* Build "/tmp/<name>.pid" (ProDOS-legal: basename <= 15 chars). 0/-1. */
 static int rc_pid_path(const char *name, char *out, unsigned cap)
 {
