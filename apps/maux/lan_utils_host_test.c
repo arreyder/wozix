@@ -185,6 +185,39 @@ int main(void)
               status == 404 && strcmp(body, "oops") == 0,
           "loopback HTTP 404 split");
 
+    /* ProDOS-legal temp path + clean overwrite of an existing output. */
+    {
+        char dir[] = "/tmp/lan-test-XXXXXX";
+        char tpath[80], target[300], got[16];
+        FILE *w, *r;
+        size_t n;
+        check(mkdtemp(dir) != NULL, "mkdtemp for the temp-path test");
+        check(lan_temp_path("/usr/log/download.bin", tpath, sizeof tpath) == 0 &&
+                  strcmp(tpath, "/usr/log/httpget.tmp") == 0,
+              "temp path is same-dir with an 11-char basename");
+        check(lan_temp_path("bare.bin", tpath, sizeof tpath) == 0 &&
+                  strcmp(tpath, "httpget.tmp") == 0,
+              "temp path with no directory");
+        snprintf(target, sizeof target, "%s/fifteenchars1.b", dir); /* 15-char basename */
+        check(lan_temp_path(target, tpath, sizeof tpath) == 0 &&
+                  strlen(strrchr(tpath, '/') + 1) <= 15,
+              "temp basename <= 15 even for a 15-char target");
+        w = fopen(target, "wb");
+        fputs("OLD", w);
+        fclose(w);
+        w = fopen(tpath, "wb");
+        fputs("NEW", w);
+        fclose(w);
+        (void)remove(target);       /* ProDOS MLI_RENAME failed EEXIST otherwise */
+        check(rename(tpath, target) == 0, "remove+rename overwrites an existing output");
+        r = fopen(target, "rb");
+        n = r ? fread(got, 1, sizeof got - 1, r) : 0;
+        if (r)
+            fclose(r);
+        got[n] = '\0';
+        check(strcmp(got, "NEW") == 0, "overwritten output holds the new body");
+    }
+
     printf("lan_utils_host_test: %d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

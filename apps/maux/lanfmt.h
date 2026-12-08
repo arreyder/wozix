@@ -163,4 +163,21 @@ static inline unsigned long lan_sntp_parse(const unsigned char pkt[48])
            ((unsigned long)pkt[42] << 8) | (unsigned long)pkt[43];
 }
 
+/* Build a ProDOS-legal same-directory temp path for an atomic -o write:
+ * "<dir>/httpget.tmp" (or "httpget.tmp" when outfile has no '/'). The basename
+ * is fixed at 11 chars, so even a 15-char target fits ProDOS's 15-char limit.
+ * Returns 0, or -1 when it would not fit cap. */
+static inline int lan_temp_path(const char *outfile, char *tmp, unsigned cap)
+{
+    const char *slash = strrchr(outfile, '/');
+    unsigned dirlen = slash ? (unsigned)(slash - outfile) + 1u : 0u;
+
+    if (dirlen + 11u + 1u > cap)
+        return -1;
+    if (slash)
+        memcpy(tmp, outfile, dirlen);
+    strcpy(tmp + dirlen, "httpget.tmp");
+    return 0;
+}
+
 #endif /* MAUX_LANFMT_H */

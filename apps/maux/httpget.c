@@ -71,8 +71,13 @@ int main(int argc, char *argv[])
     }
 
     if (outfile) {
-        snprintf(tmp, sizeof tmp, "%s.tmp", outfile);
-        out = fopen(tmp, "w");
+        if (lan_temp_path(outfile, tmp, sizeof tmp) != 0) {
+            fprintf(stderr, "httpget: output path too long\n");
+            net_close();
+            return 1;
+        }
+        (void)remove(tmp);              /* clear any stale temp */
+        out = fopen(tmp, "wb");
         if (!out) {
             fprintf(stderr, "httpget: cannot write %s\n", tmp);
             net_close();
@@ -129,10 +134,12 @@ headers_done:
     }
     if (out != stdout) {
         fclose(out);
-        if (!err && status >= 0)
+        if (!err && status >= 0) {
+            (void)remove(outfile);      /* ProDOS MLI_RENAME fails EEXIST if it exists */
             rename(tmp, outfile);
-        else
-            remove(tmp);
+        } else {
+            (void)remove(tmp);
+        }
     }
     net_close();
 
