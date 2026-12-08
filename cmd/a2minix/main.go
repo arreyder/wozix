@@ -302,7 +302,10 @@ func cmdStat(args []string) {
 		kind = "directory"
 	}
 	fmt.Printf("  inode: %d  type: %s  mode: %04o\n", info.Ino, kind, info.Mode&0o7777)
-	fmt.Printf("  links: %d  uid: %d  gid: %d  size: %d\n", info.Nlinks, info.Uid, info.Gid, info.Size)
+	// gid carries the ProDOS aux type / load address (A2-590); 0 means the
+	// loader's $0800 default.
+	fmt.Printf("  links: %d  uid: %d  gid: %d  aux: $%04X  size: %d\n",
+		info.Nlinks, info.Uid, info.Gid, info.Gid, info.Size)
 	fmt.Printf("  atime: %d  mtime: %d  ctime: %d\n", info.Atime, info.Mtime, info.Ctime)
 }
 

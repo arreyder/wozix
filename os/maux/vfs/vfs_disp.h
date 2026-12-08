@@ -18,7 +18,8 @@
  *   [0]      opcode
  *   [1]      u8  refnum / MOUNT rw flag / STAT is_dir (out)
  *   [2..3]   u16 path (OPEN/CREATE/MKDIR/UNLINK/RMDIR/RENAME old/STAT)
- *   [4..5]   u16 buffer address (READ/WRITE)
+ *   [4..5]   u16 buffer address (READ/WRITE); out aux type / load address
+ *                 (STAT, A2-590: the inode gid verbatim, 0 = the $0800 default)
  *   [6..9]   u32 offset/len/size  (READ/WRITE len; TRUNC size; SEEK off; out count/size)
  *   [10..11] u16 mode (CREATE/MKDIR); out STAT mode
  *   [12..13] u16 new path (RENAME); out ino (CREATE/MKDIR/STAT)

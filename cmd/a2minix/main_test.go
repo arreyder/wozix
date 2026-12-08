@@ -83,8 +83,8 @@ func TestCLIEndToEnd(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("import rc=%d err=%s", code, errs)
 	}
-	if !strings.Contains(out, "dropped ProDOS aux-type 0x2000") {
-		t.Errorf("import -v missing aux drop log:\n%s", out)
+	if !strings.Contains(out, "aux $2000") {
+		t.Errorf("import -v missing stored-aux log:\n%s", out)
 	}
 
 	code, out, _ = run(t, bin, "cat", img, "/bin/prog")

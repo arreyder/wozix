@@ -2,6 +2,7 @@ package a2minix
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"os"
 	"os/exec"
@@ -160,8 +161,12 @@ func TestImportPORoundTrip(t *testing.T) {
 		t.Errorf("exec-bit count %d != BIN/SYS count %d", execGot, execWant)
 	}
 
-	if !strings.Contains(log.String(), "dropped aux type $1234") {
-		t.Errorf("verbose log missing dropped aux for RC.CONF:\n%s", log.String())
+	// A2-590: the ProDOS aux type is stored verbatim in gid, not dropped.
+	if !strings.Contains(log.String(), "stored aux $1234 (gid)") {
+		t.Errorf("verbose log missing stored aux for RC.CONF:\n%s", log.String())
+	}
+	if st, err := fs.Stat("/ETC/RC.CONF"); err != nil || st.Gid != 0x1234 {
+		t.Errorf("Stat(/ETC/RC.CONF).Gid = %#x, %v (want 0x1234)", st.Gid, err)
 	}
 	if !strings.Contains(log.String(), "DIR mode=040755") {
 		t.Errorf("verbose log missing a DIR line")
@@ -273,5 +278,113 @@ func TestImportPOFreePctExplicitWins(t *testing.T) {
 	}
 	if err := fs.Fsck(); err != nil {
 		t.Fatalf("Fsck: %v", err)
+	}
+}
+
+// patchType sets an entry's ProDOS file type, located by name.
+func patchType(t *testing.T, po, name string, ftype byte) {
+	t.Helper()
+	data, err := os.ReadFile(po)
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := bytes.Index(data, []byte(name))
+	if i < 0 {
+		t.Fatalf("entry %q not found in %s", name, po)
+	}
+	data[i-1+0x10] = ftype
+	if err := os.WriteFile(po, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestImportPOStoresAuxInGid (A2-590): the ProDOS aux type is stored verbatim
+// in the inode gid for every file, whatever its type, and entries with aux 0
+// (including directories) keep gid 0.
+func TestImportPOStoresAuxInGid(t *testing.T) {
+	dir := t.TempDir()
+	po := buildSyntheticPO(t, dir)
+	binAux := uint16(0xD400) // BIN with a non-default load address
+	sysAux := uint16(0x2000) // SYS
+	txtAux := uint16(0x1234) // TXT with a non-zero aux
+	patchEntry(t, po, "HELLO", &binAux, nil)
+	patchEntry(t, po, "BIG.BIN", &sysAux, nil)
+	patchType(t, po, "BIG.BIN", 0xFF)
+	patchEntry(t, po, "RC.CONF", &txtAux, nil)
+
+	img := filepath.Join(dir, "aux.minix")
+	var log bytes.Buffer
+	if err := ImportPO(po, img, POImportOptions{Verbose: &log}); err != nil {
+		t.Fatalf("ImportPO: %v", err)
+	}
+	fs, err := Open(img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fs.Close()
+	if err := fs.Fsck(); err != nil {
+		t.Fatalf("Fsck: %v", err)
+	}
+	for path, want := range map[string]uint16{
+		"/HELLO":       0xD400,
+		"/BIN/BIG.BIN": 0x2000,
+		"/ETC/RC.CONF": 0x1234,
+		"/":            0, // a directory whose ProDOS aux is 0
+		"/BIN":         0,
+	} {
+		st, err := fs.Stat(path)
+		if err != nil {
+			t.Fatalf("Stat(%s): %v", path, err)
+		}
+		if st.Gid != want {
+			t.Errorf("%s gid=$%04X, want $%04X", path, st.Gid, want)
+		}
+	}
+	if !strings.Contains(log.String(), "stored aux $D400 (gid)") {
+		t.Errorf("verbose log missing the stored-aux line:\n%s", log.String())
+	}
+	if strings.Contains(log.String(), "dropped aux") {
+		t.Errorf("verbose log still reports a dropped aux:\n%s", log.String())
+	}
+}
+
+// TestMkfsFreshInodeGidZero (A2-590): a fresh image's inodes carry gid 0 on
+// disk, and natively created files/directories keep it 0.
+func TestMkfsFreshInodeGidZero(t *testing.T) {
+	dir := t.TempDir()
+	img := filepath.Join(dir, "fresh.minix")
+	if err := Mkfs(img, MkfsOptions{Inodes: 32, Zones: 64}); err != nil {
+		t.Fatalf("Mkfs: %v", err)
+	}
+	// raw on-disk gid of inode 1 (offset 6 of the 64-byte inode)
+	raw, err := os.ReadFile(img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs, err := Open(img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	off := fs.g.inodeOffset(RootIno)
+	if got := binary.LittleEndian.Uint16(raw[off+6:]); got != 0 {
+		t.Errorf("raw root inode gid=$%04X, want $0000", got)
+	}
+	if st, err := fs.Stat("/"); err != nil || st.Gid != 0 {
+		t.Errorf("Stat(/).Gid = %#x, %v (want 0)", st.Gid, err)
+	}
+	if err := fs.Mkdir("/d", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.WriteFile("/f", []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"/d", "/f"} {
+		if st, err := fs.Stat(p); err != nil || st.Gid != 0 {
+			t.Errorf("Stat(%s).Gid = %#x, %v (want 0)", p, st.Gid, err)
+		}
+	}
+	fs.Close()
+	if rc, out := fsckMinix(t, img); rc != 0 {
+		t.Fatalf("fsck.minix rc=%d\n%s", rc, out)
 	}
 }

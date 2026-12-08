@@ -377,8 +377,15 @@ func TestImport(t *testing.T) {
 	if err := fs.Import(manifest, &log); err != nil {
 		t.Fatalf("Import: %v", err)
 	}
-	if !strings.Contains(log.String(), "dropped ProDOS aux-type 0x2000") {
-		t.Errorf("verbose import did not log dropped aux-type:\n%s", log.String())
+	// A2-590: the manifest aux_type lands verbatim in the inode gid.
+	if !strings.Contains(log.String(), "aux $2000") {
+		t.Errorf("verbose import did not log the stored aux:\n%s", log.String())
+	}
+	if st, err := fs.Stat("/bin/prog"); err != nil || st.Gid != 0x2000 {
+		t.Errorf("Stat(/bin/prog).Gid = %#x, %v (want 0x2000)", st.Gid, err)
+	}
+	if st, err := fs.Stat("/etc/empty"); err != nil || st.Gid != 0 {
+		t.Errorf("Stat(/etc/empty).Gid = %#x, %v (want 0)", st.Gid, err)
 	}
 	if got, err := fs.Cat("/bin/prog"); err != nil || string(got) != "payload" {
 		t.Fatalf("Cat(/bin/prog) = %q, %v", got, err)

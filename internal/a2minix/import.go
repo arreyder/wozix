@@ -13,8 +13,8 @@ import (
 //	<host_path> <dest_path> <octal_mode> [aux_type]
 //
 // dest parent directories are created automatically. The optional aux_type
-// field is the ProDOS aux type (spec 1.4); Minix v2 has no aux storage, so when
-// -v is set Import logs the drop rather than silently discarding it.
+// field is the ProDOS aux type (spec 1.4); it is stored verbatim in the inode
+// gid (A2-590), where the loader reads it as the load address (0 = $0800).
 const ManifestDoc = "<host_path> <dest_path> <octal_mode> [aux_type]"
 
 // Import reads manifestPath and populates the image, then runs Fsck. verbose
@@ -52,17 +52,34 @@ func (fs *FS) Import(manifestPath string, verbose io.Writer) error {
 		if err := fs.ensureDirs(dest); err != nil {
 			return fmt.Errorf("a2minix: %s:%d: %w", manifestPath, lineno+1, err)
 		}
-		if err := fs.WriteFile(dest, content, uint16(mode)); err != nil {
+		gid, err := parseAux(aux)
+		if err != nil {
+			return fmt.Errorf("a2minix: %s:%d: %w", manifestPath, lineno+1, err)
+		}
+		if err := fs.WriteFileAt(dest, content, uint16(mode), 0, gid); err != nil {
 			return fmt.Errorf("a2minix: %s:%d: %w", manifestPath, lineno+1, err)
 		}
 		if verbose != nil {
-			fmt.Fprintf(verbose, "import: %s (%d bytes, mode %04o)\n", dest, len(content), mode)
-			if aux != "" {
-				fmt.Fprintf(verbose, "import: %s: dropped ProDOS aux-type %s (Minix v2 has no aux metadata)\n", dest, aux)
-			}
+			fmt.Fprintf(verbose, "import: %s (%d bytes, mode %04o, aux $%04X)\n",
+				dest, len(content), mode, gid)
 		}
 	}
 	return fs.Fsck()
+}
+
+// parseAux parses a manifest aux_type field: $hex, 0xhex or decimal, empty = 0.
+func parseAux(s string) (uint16, error) {
+	if s == "" {
+		return 0, nil
+	}
+	v, err := strconv.ParseUint(strings.TrimPrefix(strings.TrimPrefix(s, "$"), "0x"), 16, 16)
+	if err != nil {
+		if d, derr := strconv.ParseUint(s, 10, 16); derr == nil {
+			return uint16(d), nil
+		}
+		return 0, fmt.Errorf("bad aux_type %q", s)
+	}
+	return uint16(v), nil
 }
 
 func (fs *FS) ensureDirs(dest string) error {

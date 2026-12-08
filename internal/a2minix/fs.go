@@ -124,7 +124,10 @@ func Mkfs(imagePath string, opts MkfsOptions) error {
 		return err
 	}
 	// Root inode + root directory (`.`, `..` both point at root).
-	root := inode{Mode: S_IFDIR | 0o755, Nlinks: 2, Size: 2 * DirEntSize, Zone: [10]uint32{g.firstdata}}
+	// Gid 0 = "no ProDOS aux" (A2-590): a fresh inode must not carry a stale
+	// load address, and 0 is what the loader maps to the $0800 default.
+	root := inode{Mode: S_IFDIR | 0o755, Nlinks: 2, Gid: 0,
+		Size: 2 * DirEntSize, Zone: [10]uint32{g.firstdata}}
 	if _, err := f.WriteAt(root.marshal(), g.inodeOffset(RootIno)); err != nil {
 		return err
 	}
@@ -585,11 +588,13 @@ func (fs *FS) addDirent(in *inode, childIno uint32, name string) error {
 
 // Mkdir creates a directory at path with the given permission bits.
 func (fs *FS) Mkdir(path string, mode uint16) error {
-	return fs.MkdirAt(path, mode, 0)
+	return fs.MkdirAt(path, mode, 0, 0)
 }
 
-// MkdirAt is Mkdir with an explicit mtime/ctime (A2-575 ProDOS import).
-func (fs *FS) MkdirAt(path string, mode uint16, mtime uint32) error {
+// MkdirAt is Mkdir with an explicit mtime/ctime (A2-575 ProDOS import) and
+// gid (A2-590: the ProDOS aux type / load address, stored verbatim; 0 = the
+// default $0800 for executables).
+func (fs *FS) MkdirAt(path string, mode uint16, mtime uint32, gid uint16) error {
 	pino, pin, name, err := fs.resolveParent(path)
 	if err != nil {
 		return err
@@ -603,7 +608,7 @@ func (fs *FS) MkdirAt(path string, mode uint16, mtime uint32) error {
 		clearBit(fs.imap, ino)
 		return errors.New("a2minix: out of zones")
 	}
-	dir := inode{Mode: S_IFDIR | (mode & 0o7777), Nlinks: 2, Mtime: mtime, Ctime: mtime,
+	dir := inode{Mode: S_IFDIR | (mode & 0o7777), Nlinks: 2, Mtime: mtime, Ctime: mtime, Gid: gid,
 		Size: 2 * DirEntSize, Zone: [10]uint32{z}}
 	if err := fs.writeInode(ino, dir); err != nil {
 		return err
@@ -628,11 +633,12 @@ func (fs *FS) MkdirAt(path string, mode uint16, mtime uint32) error {
 
 // WriteFile creates a regular file at path with the given contents and mode.
 func (fs *FS) WriteFile(path string, data []byte, mode uint16) error {
-	return fs.WriteFileAt(path, data, mode, 0)
+	return fs.WriteFileAt(path, data, mode, 0, 0)
 }
 
-// WriteFileAt is WriteFile with an explicit mtime/ctime (A2-575 ProDOS import).
-func (fs *FS) WriteFileAt(path string, data []byte, mode uint16, mtime uint32) error {
+// WriteFileAt is WriteFile with an explicit mtime/ctime (A2-575 ProDOS import)
+// and gid (A2-590: the ProDOS aux type / load address, stored verbatim).
+func (fs *FS) WriteFileAt(path string, data []byte, mode uint16, mtime uint32, gid uint16) error {
 	pino, pin, name, err := fs.resolveParent(path)
 	if err != nil {
 		return err
@@ -641,7 +647,8 @@ func (fs *FS) WriteFileAt(path string, data []byte, mode uint16, mtime uint32) e
 	if ino == 0 {
 		return errors.New("a2minix: out of inodes")
 	}
-	f := inode{Mode: S_IFREG | (mode & 0o7777), Nlinks: 1, Mtime: mtime, Ctime: mtime}
+	f := inode{Mode: S_IFREG | (mode & 0o7777), Nlinks: 1, Gid: gid,
+		Mtime: mtime, Ctime: mtime}
 	if err := fs.writeInodeData(&f, data); err != nil {
 		return err
 	}

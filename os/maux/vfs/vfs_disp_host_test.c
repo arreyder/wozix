@@ -170,6 +170,7 @@ int main(int argc, char **argv)
     uint8_t payload[12 * 1024];
     uint8_t hello[100];
     uint16_t bufaddr, rdbuf, path_bin, path_tmp, path_big, path_big2, path_hello, path_ftr, path_ftw;
+    uint16_t path_aux;
     uint16_t ref;
     uint32_t i;
     int rc;
@@ -188,6 +189,28 @@ int main(int argc, char **argv)
     rc = run_cmd("'%s' mkfs -2 -n 30 -i 352 -z 1024 '%s' >/dev/null 2>&1", a2minix, img);
     CHECK(rc == 0, "a2minix mkfs rc=%d", rc);
 
+    /* A2-590: one file imported with a ProDOS aux type, so VFS_STAT's gid
+     * reply (MXM_BUF) has something non-zero to report. */
+    {
+        char hostf[512], manifest[512];
+        FILE *fp;
+        snprintf(hostf, sizeof hostf, "%s/aux.bin", dir);
+        fp = fopen(hostf, "wb");
+        CHECK(fp != NULL, "write the import fixture");
+        if (fp) {
+            fwrite("aux-payload", 1, 11, fp);
+            fclose(fp);
+        }
+        snprintf(manifest, sizeof manifest, "%s/aux.manifest", dir);
+        fp = fopen(manifest, "w");
+        if (fp) {
+            fprintf(fp, "%s /aux.bin 0755 $2000\n", hostf);
+            fclose(fp);
+        }
+        rc = run_cmd("'%s' import '%s' '%s' >/dev/null 2>&1", a2minix, manifest, img);
+        CHECK(rc == 0, "a2minix import aux $2000 rc=%d", rc);
+    }
+
     for (i = 0; i < sizeof payload; ++i)
         payload[i] = (uint8_t)((i * 7 + 3) & 0xFF);
     for (i = 0; i < sizeof hello; ++i)
@@ -198,6 +221,7 @@ int main(int argc, char **argv)
     path_big = gput("/tmp/big");
     path_big2 = gput("/tmp/big2");
     path_hello = gput("/bin/hello");
+    path_aux = gput("/aux.bin");
     path_ftr = gput("/tmp/ftr");
     path_ftw = gput("/tmp/ftw");
     bufaddr = galloc((uint32_t)sizeof payload);
@@ -250,6 +274,17 @@ int main(int argc, char **argv)
     mbox(&m, VFS_STAT); mbset16(&m, MXM_PTR1, path_big);
     CHECK(mx_vfs_dispatch(&st, &m) == 0x00 && mbget32(&m, MXM_D0) == sizeof payload,
           "VFS_STAT /tmp/big size=%lu", (unsigned long)mbget32(&m, MXM_D0));
+
+    /* A2-590: STAT returns the inode gid (the ProDOS aux type / load address)
+     * in MXM_BUF bytes 4-5; a natively created file keeps gid 0. */
+    mbox(&m, VFS_STAT); mbset16(&m, MXM_PTR1, path_aux);
+    CHECK(mx_vfs_dispatch(&st, &m) == 0x00 && mbget16(&m, MXM_BUF) == 0x2000,
+          "VFS_STAT /aux.bin aux=$%04X (want $2000, gid in MXM_BUF)",
+          mbget16(&m, MXM_BUF));
+    mbox(&m, VFS_STAT); mbset16(&m, MXM_PTR1, path_big);
+    CHECK(mx_vfs_dispatch(&st, &m) == 0x00 && mbget16(&m, MXM_BUF) == 0,
+          "VFS_STAT /tmp/big aux=$%04X (native file keeps gid 0)",
+          mbget16(&m, MXM_BUF));
 
     /* OPEN + SEEK + unaligned READ + full READ (spanning staging chunks) */
     mbox(&m, VFS_OPEN); mbset16(&m, MXM_PTR1, path_big); m.b[MXM_FLAGS] = MX_VFS_RD;

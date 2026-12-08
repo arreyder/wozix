@@ -199,7 +199,7 @@ func ImportPO(poPath, imagePath string, opts POImportOptions) error {
 		if err := poMinixName(e.Name); err != nil {
 			return fail(err)
 		}
-		if err := fs.MkdirAt("/"+e.Path, 0o755, poMtime(e)); err != nil {
+		if err := fs.MkdirAt("/"+e.Path, 0o755, poMtime(e), e.AuxType); err != nil {
 			return fail(err)
 		}
 		if opts.Verbose != nil {
@@ -218,15 +218,13 @@ func ImportPO(poPath, imagePath string, opts POImportOptions) error {
 			return fail(fmt.Errorf("a2minix: /%s: %w", e.Path, err))
 		}
 		mode := poModeFor(e)
-		if err := fs.WriteFileAt("/"+e.Path, content, mode, poMtime(e)); err != nil {
+		if err := fs.WriteFileAt("/"+e.Path, content, mode, poMtime(e), e.AuxType); err != nil {
 			return fail(err)
 		}
 		if opts.Verbose != nil {
 			fmt.Fprintf(opts.Verbose, "import-po: /%s %s mode=0%o size=%d\n",
 				e.Path, prodos.FileTypeName(e.FileType), mode&0o7777, len(content))
-			if e.AuxType != 0x0800 {
-				fmt.Fprintf(opts.Verbose, "import-po: /%s: dropped aux type $%04X\n", e.Path, e.AuxType)
-			}
+			fmt.Fprintf(opts.Verbose, "import-po: /%s: stored aux $%04X (gid)\n", e.Path, e.AuxType)
 			switch e.FileType {
 			case 0x04, 0x06, 0xFF:
 			default:
