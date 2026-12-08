@@ -74,6 +74,12 @@ fi
 stage_preflight_link_toolchain "$B59WT" || exit 1
 # ... and no build/tools: its stages and the e2e stage shell out to a2disk.
 stage_preflight_build_tools "$B59WT" tools/a2disk || exit 1
+# ... and no third_party/cache: mkdisk.sh needs the pinned ProDOS master image.
+# THIRD_PARTY_SRC defaults to a tree that already has the pinned copy.
+stage_preflight_seed_cache "${THIRD_PARTY_SRC:-~/wozix/a2-438}" "$B59WT" \
+    || exit 1
+stage_preflight_seed_cache "${THIRD_PARTY_SRC:-~/wozix/a2-438}" "$ROOT" \
+    || exit 1
 # The scratch must be f16211d6 + every b59 patch on this branch. Re-apply them
 # when a new one (e.g. 0009) has landed on the branch since it was made.
 if ! git -C "$B59WT" log --oneline | grep -q "bounds for the Phase 3a write path"; then

@@ -74,6 +74,49 @@ stage_preflight_build_tools() {
     return 0
 }
 
+# stage_preflight_seed_cache SRC_ROOT DST_ROOT [FILE...]
+#   Copies pinned third-party cache files from a tree that has them into a
+#   scratch that does not (a scratch has no third_party/cache). Every sha is
+#   checked against the pin in scripts/fetch-third-party.sh before the copy, and
+#   the copy is a copy -- never a symlink to another agent's third_party/src
+#   (A2-637's isolation finding). Idempotent.
+stage_preflight_seed_cache() {
+    _sp_src=${1:?stage-preflight: source root required}
+    _sp_dst=${2:?stage-preflight: destination root required}
+    shift 2
+    _sp_pins="$_sp_src/scripts/fetch-third-party.sh"
+    [ -f "$_sp_pins" ] || _sp_pins="${STAGE_PREFLIGHT_ROOT:-}/scripts/fetch-third-party.sh"
+    [ -f "$_sp_pins" ] || {
+        echo "stage-preflight: no fetch-third-party.sh to read pins from" >&2
+        return 1
+    }
+    [ $# -gt 0 ] || set -- ProDOS_2_4_3.po
+    for _sp_f in "$@"; do
+        _sp_want=$(sed -n "s/^ *\"$_sp_f|.*|\([0-9a-f]\{64\}\)\"$/\1/p" "$_sp_pins" | head -1)
+        [ -n "$_sp_want" ] || {
+            echo "stage-preflight: $_sp_f is not pinned in $_sp_pins" >&2
+            return 1
+        }
+        if [ -f "$_sp_dst/third_party/cache/$_sp_f" ] &&
+            [ "$(sha256sum "$_sp_dst/third_party/cache/$_sp_f" | cut -d' ' -f1)" = "$_sp_want" ]; then
+            continue
+        fi
+        [ -f "$_sp_src/third_party/cache/$_sp_f" ] || {
+            echo "stage-preflight: no $_sp_f in $_sp_src/third_party/cache" >&2
+            return 1
+        }
+        _sp_got=$(sha256sum "$_sp_src/third_party/cache/$_sp_f" | cut -d' ' -f1)
+        [ "$_sp_got" = "$_sp_want" ] || {
+            echo "stage-preflight: $_sp_f sha256 $_sp_got != pin $_sp_want" >&2
+            return 1
+        }
+        mkdir -p "$_sp_dst/third_party/cache"
+        cp -p "$_sp_src/third_party/cache/$_sp_f" "$_sp_dst/third_party/cache/$_sp_f"
+        echo "stage-preflight: seeded $_sp_f into $_sp_dst (sha256 $_sp_want)"
+    done
+    return 0
+}
+
 # stage_make TARGET
 #   Runs make with TARGET resolved under the repo's build/ directory, i.e. the
 #   absolute spelling $(BIN) demands. One target per call: call it twice for
