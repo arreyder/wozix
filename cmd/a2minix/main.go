@@ -26,6 +26,17 @@ func usage() {
   a2minix cat    <image> <path>
   a2minix stat   <image> <path>
   a2minix fsck   <image>
+  a2minix export <image> <dir> [--manifest out]      extract the tree (+ import-format manifest)
+  a2minix diff   <imageA> <imageB|manifest>         tree diff; exit 1 on any difference
+  a2minix put    <image> <hostfile> <path> [--mode M] [--uid U] [--gid G]
+  a2minix mkdir  <image> <path> [--mode M]
+  a2minix rm     <image> <path>
+  a2minix rmdir  <image> <path>
+  a2minix chmod  <image> <path> <mode>
+  a2minix chown  <image> <path> <uid> <gid>
+  a2minix ln     -s <image> <target> <path>
+  a2minix truncate <image> <path> <size>
+Every write op verifies the image with fsck before it exits.
 `)
 }
 
@@ -54,6 +65,26 @@ func main() {
 		cmdStat(os.Args[2:])
 	case "fsck":
 		cmdFsck(os.Args[2:])
+	case "export":
+		cmdExport(os.Args[2:])
+	case "diff":
+		cmdDiff(os.Args[2:])
+	case "put":
+		cmdPut(os.Args[2:])
+	case "mkdir":
+		cmdMkdir(os.Args[2:])
+	case "rm":
+		cmdRm(os.Args[2:])
+	case "rmdir":
+		cmdRmdir(os.Args[2:])
+	case "chmod":
+		cmdChmod(os.Args[2:])
+	case "chown":
+		cmdChown(os.Args[2:])
+	case "ln":
+		cmdLn(os.Args[2:])
+	case "truncate":
+		cmdTruncate(os.Args[2:])
 	case "-h", "--help", "help":
 		usage()
 	default:
