@@ -415,6 +415,9 @@ int xact(unsigned char cmd, unsigned char id, const void *p, unsigned char n)
  * status_error remain inlinable, but note LLVM-MOS's app-link LTO may still
  * re-layout net.c (anc.bin can differ by a few bytes even with 0 linked
  * bridge code). */
+/* net_ping.c bridge. NEW functions, each in its own -ffunction-sections
+ * section, so --gc-sections drops them for non-callers (anc.map carries 0
+ * net_ping/maux_xact symbols); net.c's internals stay static. */
 int maux_xact(unsigned char cmd, unsigned char id, const void *p, unsigned char n)
 {
     return xact(cmd, id, p, n);

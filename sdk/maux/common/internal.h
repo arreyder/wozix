@@ -93,6 +93,8 @@ extern unsigned char lasterr;   /* last FujiNet status byte */
  * (unchanged codegen -> anc.bin byte-identical) while listening lives in a
  * separate object. Each is its own -ffunction-sections section, so
  * --gc-sections drops them for non-callers. */
+/* net_ping.c bridge: thin NEW functions (own -ffunction-sections, GC-able)
+ * so net.c's internals stay static while ping lives in a separate object. */
 int maux_xact(unsigned char cmd, unsigned char id, const void *p, unsigned char n);
 int maux_status_error(void);
 int maux_lasterr(void);

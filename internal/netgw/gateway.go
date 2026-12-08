@@ -81,6 +81,9 @@ const (
 	// M6 inetd/telnetd; both fail closed unless Config.AllowListen is set.
 	CmdListen = 'L'
 	CmdAccept = 'A'
+	// CmdPing is a fail-closed reachability/RTT probe (M6 ping); it dials
+	// only when Config.AllowPing is set.
+	CmdPing = 'G'
 )
 
 // Capability bits reported by HELLO (and by the Apple-side library).
@@ -91,6 +94,7 @@ const (
 	CapPoll   = 1 << 3
 	CapHalf   = 1 << 4 // shutdown(SHUT_WR)
 	CapListen = 1 << 6 // CmdListen/CmdAccept (only when AllowListen)
+	CapPing   = 1 << 7 // CmdPing (only when AllowPing)
 )
 
 // MaxRead is the most data one READ reply carries (2 bytes of status+flags
@@ -144,6 +148,13 @@ type Config struct {
 	AllowListen bool   // default false
 	ListenBind  string // bind address; default "127.0.0.1" (loopback only)
 	ListenMax   int    // max concurrent listeners; default 4 when <= 0
+
+	// Reachability probe (CmdPing). Fail closed: no ping unless AllowPing.
+	AllowPing   bool          // default false
+	PingTimeout time.Duration // per-probe budget; default 2s when <= 0
+	// PingProbe is an optional hook (tests / a different probe); nil uses the
+	// default unprivileged TCP-connect RTT probe.
+	PingProbe func(ctx context.Context, target string) (uint16, error)
 }
 
 func (c *Config) defaults() {
@@ -176,6 +187,9 @@ func (c *Config) defaults() {
 	}
 	if c.ListenMax <= 0 {
 		c.ListenMax = 4
+	}
+	if c.PingTimeout <= 0 {
+		c.PingTimeout = 2 * time.Second
 	}
 }
 
@@ -444,6 +458,9 @@ func (g *Gateway) handle(req *Frame) Frame {
 		if g.cfg.AllowListen {
 			caps |= CapListen
 		}
+		if g.cfg.AllowPing {
+			caps |= CapPing
+		}
 		return reply(req, StSuccess, Version, MaxRead, byte(g.cfg.MaxConns), byte(g.cfg.MaxPerPid), byte(caps), byte(caps>>8))
 	}
 	s := g.sessions[req.Pid]
@@ -517,6 +534,8 @@ func (g *Gateway) exec(req *Frame) Frame {
 		g.closeLocked(c)
 		g.mu.Unlock()
 		return reply(req, StSuccess)
+	case CmdPing:
+		return reply(req, g.ping(p)...)
 	case CmdPoll:
 		if len(p) >= MaxPayload {
 			return reply(req, StInvalidCommand)
@@ -1252,4 +1271,58 @@ func (g *Gateway) closeListenersLocked() {
 	for _, l := range g.listeners {
 		g.closeListenerLocked(l)
 	}
+}
+
+// ---- reachability probe (CmdPing) ----------------------------------------
+
+// ping answers a fail-closed reachability/RTT probe. The payload is ASCII
+// "host:port"; the default probe is an unprivileged TCP connect (immediately
+// closed) with PingTimeout as the budget, returning the connect RTT in ms.
+// Reply payload is [StSuccess, rttLo, rttHi] or a single status byte.
+func (g *Gateway) ping(p []byte) []byte {
+	if !g.cfg.AllowPing {
+		return []byte{StAccessDenied}
+	}
+	if len(p) < 1 || len(p) > MaxPayload-1 {
+		return []byte{StInvalidDevspec}
+	}
+	for _, b := range p {
+		if b <= ' ' || b == 0x7F { // no whitespace/control in the spec
+			return []byte{StInvalidDevspec}
+		}
+	}
+	target := string(p)
+	host, ps, err := net.SplitHostPort(target)
+	if err != nil || host == "" {
+		return []byte{StInvalidDevspec}
+	}
+	port, err := strconv.Atoi(ps)
+	if err != nil || port < 1 || port > 65535 {
+		return []byte{StInvalidDevspec}
+	}
+	if !g.cfg.Policy.MayAllow(host, port) {
+		g.mu.Lock()
+		g.stats.Denied++
+		g.mu.Unlock()
+		return []byte{StAccessDenied}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), g.cfg.PingTimeout)
+	defer cancel()
+
+	if g.cfg.PingProbe != nil {
+		ms, err := g.cfg.PingProbe(ctx, target)
+		if err != nil {
+			return []byte{errCode(err)}
+		}
+		return []byte{StSuccess, byte(ms), byte(ms >> 8)}
+	}
+
+	start := time.Now()
+	c, err := g.dial(ctx, "tcp", net.JoinHostPort(host, ps))
+	if err != nil {
+		return []byte{errCode(err)}
+	}
+	c.Close()
+	ms := uint16(time.Since(start) / time.Millisecond)
+	return []byte{StSuccess, byte(ms), byte(ms >> 8)}
 }

@@ -59,6 +59,10 @@ int net_listen_close(unsigned int listener_id);
 void net_set_conn(unsigned int id);
 unsigned int net_get_conn(void);
 int net_listen_poll(unsigned int id);
+/* M6 ping: unprivileged reachability probe through the gateway (CmdPing).
+ * Separate net_ping.o so non-callers pay 0 B. Returns 0 and *rtt_ms on a
+ * successful probe, or -1 with errno / net_error() set. */
+int net_ping(const char *hostport, unsigned int *rtt_ms);
 unsigned char net_error(void);
 unsigned long net_frames(void);             /* request frames sent (incl. retries) */
 int net_serial_stats(unsigned *irqs, unsigned *overruns, unsigned *drops);
