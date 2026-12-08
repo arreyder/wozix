@@ -95,13 +95,16 @@ int main(int argc, char *argv[])
         }
         if (r == 0)
             break;
-        while (j < (unsigned)r) {
-            if (hlen < sizeof hdr)
-                hdr[hlen] = (char)buf[j];
-            ++hlen;
-            ++j;
-            if (hlen >= 4 && hdr[hlen - 4] == '\r' && hdr[hlen - 3] == '\n' &&
-                hdr[hlen - 2] == '\r' && hdr[hlen - 1] == '\n') {
+        /* lan_head_scan bounds the accumulation: on overflow it returns -1
+         * (fail closed) instead of indexing past hdr[] (A2-515). */
+        {
+            int hs = lan_head_scan((const char *)buf, (unsigned)r, &j,
+                                   hdr, &hlen, sizeof hdr);
+            if (hs < 0) {
+                err = 1;
+                break;
+            }
+            if (hs == 1) {
                 if (hlen < sizeof hdr)
                     hdr[hlen] = '\0';
                 else

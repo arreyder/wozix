@@ -185,6 +185,28 @@ int main(void)
               status == 404 && strcmp(body, "oops") == 0,
           "loopback HTTP 404 split");
 
+    /* Oversized / unterminated headers fail closed with no OOB read. */
+    {
+        char hdr[LAN_HDR_MAX];
+        unsigned hlen = 0, j = 0;
+        char big[600];
+        int rc;
+        memset(big, 'x', sizeof big);
+        rc = lan_head_scan(big, sizeof big, &j, hdr, &hlen, sizeof hdr);
+        check(rc == -1, "oversized header (600 B, no terminator) fails closed");
+        check(hlen <= sizeof hdr, "accumulated header length stays in the buffer");
+
+        hlen = 0; j = 0;
+        memcpy(big + 560, "\r\n\r\n", 4);   /* terminator past the 512 B cap */
+        rc = lan_head_scan(big, sizeof big, &j, hdr, &hlen, sizeof hdr);
+        check(rc == -1, "terminator beyond the 512 B cap fails closed");
+
+        hlen = 0; j = 0;
+        rc = lan_head_scan("HTTP/1.1 200 OK\r\n\r\nbody", 23, &j, hdr, &hlen, sizeof hdr);
+        check(rc == 1 && hlen == 19 && strncmp(hdr, "HTTP/1.1 200 OK\r\n\r\n", 19) == 0,
+              "normal header scanned; terminator length reported");
+    }
+
     /* ProDOS-legal temp path + clean overwrite of an existing output. */
     {
         char dir[] = "/tmp/lan-test-XXXXXX";

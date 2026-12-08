@@ -79,6 +79,31 @@ static inline long lan_head_end(const char *buf, unsigned len)
     return -1;
 }
 
+/* Scan one received chunk into the bounded header accumulator hdr[0..*hlen)
+ * (cap bytes). Returns 1 when the CRLFCRLF terminator is found (*hlen is then
+ * the header length including it, *j advanced past it), 0 when more bytes are
+ * needed, or -1 when the header would exceed cap -- fail closed, never
+ * indexing past hdr[cap-1] (A2-515: the old inline loop read OOB on >512 B). */
+static inline int lan_head_scan(const char *chunk, unsigned n, unsigned *j,
+                                char *hdr, unsigned *hlen, unsigned cap)
+{
+    unsigned i = *j;
+    while (i < n) {
+        if (*hlen >= cap)
+            return -1;
+        hdr[*hlen] = chunk[i];
+        ++*hlen;
+        ++i;
+        if (*hlen >= 4 && hdr[*hlen - 4] == '\r' && hdr[*hlen - 3] == '\n' &&
+            hdr[*hlen - 2] == '\r' && hdr[*hlen - 1] == '\n') {
+            *j = i;
+            return 1;
+        }
+    }
+    *j = i;
+    return 0;
+}
+
 /* HTTP status code from a leading "HTTP/1.x NNN ..." status line, or -1. */
 static inline int lan_http_status(const char *headers)
 {
