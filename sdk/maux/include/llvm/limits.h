@@ -17,6 +17,15 @@
 #ifndef PIPE_BUF
 #define PIPE_BUF 1
 #endif
+/* No vectored-I/O syscalls exist (no readv/writev); 16 is the POSIX minimum
+ * callers may assume when sizing iovec loops. ProDOS has no symlinks, so no
+ * loop can form; 8 is the POSIX minimum for portable symlink-depth code. */
+#ifndef IOV_MAX
+#define IOV_MAX 16
+#endif
+#ifndef SYMLOOP_MAX
+#define SYMLOOP_MAX 8
+#endif
 #ifndef OPEN_MAX
 #define OPEN_MAX 8
 #endif
