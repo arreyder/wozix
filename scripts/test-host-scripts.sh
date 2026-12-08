@@ -54,6 +54,8 @@ gcc -std=c99 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -DJQ_TEST_MAIN \
 gcc -std=c99 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -DBC_TEST_MAIN \
     -I apps/maux apps/maux/bc_host_test.c apps/maux/bc.c -o "$REPO_ROOT/build/bc_host_test"
 "$REPO_ROOT/build/bc_host_test"
+echo "== host-scripts: Native IP-over-Serial cores (A2-661) =="
+bash scripts/test-ip-serial-core.sh --stage-only
 echo "== host-scripts: bench-media suites =="
 python3 -I -B scripts/test_check_bench_media.py
 echo "== host-scripts: a2pxe suites =="
