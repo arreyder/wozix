@@ -83,24 +83,41 @@ ProDOS side — the Minix hole closed in A2-552 applies only to Minix lookups.)
 
 | ProDOS field | Size | Minix v2 home | Notes |
 |---|---|---|---|
-| `file_type` | u8 | `mode` file-type bits + x-bit rule | extends A2-538 §1.4: BIN `$06` → `0100755`; TXT `$04` → `0100644`; SYS `$FF` → `0100755` uid 0; DIR `$0F` → `0040755` |
-| `aux_type` | u16 | **dropped, with one exception below** | no Minix field; logged by `import -v` |
+| `file_type` | u8 | `mode` file-type bits + x-bit rule | extends A2-538 §1.4 (as corrected by A2-585): BIN `$06` → `0100755`; TXT `$04` → `0100644`; SYS `$FF` → `0100755` uid 0; DIR `$0F` → `0040755`. x-bit = executable; it does not encode the load address |
+| `aux_type` | u16 | stored verbatim in `gid` | no longer dropped: the loader needs it (see load-address rule below); still logged by `import -v` |
 | `access` (locked bit + r/w/destroy/rename bits) | u8 | `mode` permission bits | locked → clear all write bits; destroy/rename bits have no Unix twin and are dropped (documented, logged) |
 | `storage_type` | nibble | implied by `mode` (`S_ISDIR` etc.) + `nlinks` | seedling/sapling/tree distinction vanishes (a feature: no storage-type errors ever again) |
 | `blocks_used` | u16 | computed, never stored | derived from `size` at `GET` time |
 | create/mod dates | ProDOS packed | `ctime`/`mtime` (`atime` = import/mount time) | same conversion as §1.4 |
 | `header_pointer` | u16 | — (internal) | never exposed; Minix has no per-file header indirection |
 
-**The load-address convention (`SYS_SPAWN` needs it): recommendation is
-mode-bit + fixed load address — NO exec header, NO sidecar.** `BIN $06`
-means `0100755` loaded at `$0800` (the existing `LOAD_BASE`,
-`mm.procbank.equ:20`; `pkg`-stamped binaries already carry their aux load
-address, which `import` maps: aux `$0800` → default, anything else → logged
-and treated as `$0800` with a warning, since the loader only knows one entry
-point). Rationale: an exec header would break `a2minix cat` byte-exactness
-and every existing binary; a sidecar doubles the files and reintroduces the
-split-brain §3.4 was written to avoid. Impact on `a2minix import`: one new
-logged rule (BIN-aux → x-bit), zero format change.
+**The load-address convention (`SYS_SPAWN` needs it — corrected by A2-585;
+the fixed-`$0800` recommendation below is withdrawn):** the patched kernel
+honors per-file load addresses today (`procspawn3.s` S9 L3b: BIN `$06`/SYS
+`$FF` accepted, aux → `PRC_LOADADR`, `PRC_CHK_BASE` window
+`LOAD_BASE` ≤ addr < `PRC_BRK_LIM`, warm path reuses the parked address).
+A fixed-`$0800` rule would regress every image whose aux is not `$0800` —
+on the reference disk alone that is all 4 SYS files (aux `$2000`:
+`/PRODOS`, `/MAUX.SYSTEM`, `/DELTEN.SYSTEM`, `/TENANT.SYSTEM`) plus BIN
+files with non-default addresses (`/KSEG` `$D400`, `/LSEG` `$1300`).
+**Recommendation: carry the 16-bit aux verbatim in the inode `gid` field
+(option (a)).** Rationale: uid/gid are pinned to 0 per A2-538 Q3
+(single-user builds), so the field is free; no format change; both
+`a2minix fsck` and real `fsck.minix` ignore gid values (verified:
+fresh-mkfs images already carry gid `$FFFE`, and `$2000`-gid test images
+pass both checkers clean); byte-exactness untouched (only metadata changes).
+Rejected: (b) exec header — breaks `a2minix cat` byte-exactness and every
+existing binary; (c) sidecar — doubles the files and reintroduces the
+split-brain §3.4 was written to avoid; (d) fixed `$0800` with rejection —
+drops working programs (the 4 SYS + 2 BIN above) for no benefit.
+The loader reads `gid` as the address and applies the same `PRC_CHK_BASE`
+window the kernel applies today (`gid == 0`, i.e. native-created executables
+with no recorded aux, means default `$0800`; anything else outside the
+window is `ERR_INVAL`, not silent truncation). Impact on `a2minix import`:
+write aux verbatim to `gid` (replacing the old drop rule) and normalize
+Go-side fresh-inode gids to 0 instead of the current `$FFFE` unset-value;
+zero format change. `GET_FILE_INFO` reports `gid` verbatim as the aux type
+(`gid == 0` reports `$0800`, matching what the loader would do).
 
 ## 4. Refnum / fd namespaces (citing `sc.fd.equ`, `sc.devfd.equ`)
 
