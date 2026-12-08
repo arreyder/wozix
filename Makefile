@@ -185,17 +185,22 @@ $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o $(MAUX_SDK)/crt0-lc.o &: $(MAUX_SDK_SRC
 .PHONY: maux-sdk maux-apps maux-unix shabench difftest compat packages
 maux-sdk: $(MAUX_SDK)/maux.lib $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0-lc.o ## maux SDK runtime libraries (cc65 + LLVM-MOS)
 MAUX_LLVM := sdk/maux/bin/mos-maux-clang
+
+# A2-648: the app rules below list no header prerequisite, so editing a shared
+# header (obs_core.h, sysmon_common.h, ...) left every dependent .bin "up to
+# date" and could ship a stale tool (A2-646 found a stale utime.bin this way).
+MAUX_APP_HDRS := $(wildcard apps/maux/*.h)
 MAUX_CL65 := sdk/maux/bin/maux-cl65
 MAUX_LC_BID = python3 scripts/lc-build-id.py --source $< --crt0 sdk/maux/llvm-mos/crt0-lc.S --ldscript sdk/maux/llvm-mos/link-lc.ld --lib $(MAUX_SDK)/libmaux.a --compiler $(LLVM)/mos-common-clang --linker $(LLVM)/ld.lld --driver $(MAUX_LLVM)
-$(BIN)/maux-llvm/msh.bin: apps/maux/msh.c $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0-lc.o sdk/maux/llvm-mos/link-lc.ld $(MAUX_LLVM) scripts/lc-build-id.py
+$(BIN)/maux-llvm/msh.bin: apps/maux/msh.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0-lc.o sdk/maux/llvm-mos/link-lc.ld $(MAUX_LLVM) scripts/lc-build-id.py
 	@mkdir -p $(@D)
 	bid=$$($(MAUX_LC_BID) --flags "MAUX_NOSTDIO=1 MAUX_LC=1 -mcpu=mos65c02 -Oz -DMSH_USE_LC"); \
 	MAUX_NOSTDIO=1 MAUX_LC=1 $(MAUX_LLVM) -Oz -DMSH_USE_LC -Wl,--defsym=__maux_lc_build_id=0x$$bid -Wl,-Map=$(@:.bin=.map) -o $@ $<
-$(BIN)/maux-llvm/awk.bin: apps/maux/awk.c $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0-lc.o sdk/maux/llvm-mos/link-lc.ld $(MAUX_LLVM) scripts/lc-build-id.py
+$(BIN)/maux-llvm/awk.bin: apps/maux/awk.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0-lc.o sdk/maux/llvm-mos/link-lc.ld $(MAUX_LLVM) scripts/lc-build-id.py
 	@mkdir -p $(@D)
 	bid=$$($(MAUX_LC_BID) --flags "MAUX_NOSTDIO=1 MAUX_LC=1 -mcpu=mos65c02 -Oz -DAWK_USE_LC"); \
 	MAUX_NOSTDIO=1 MAUX_LC=1 $(MAUX_LLVM) -Oz -DAWK_USE_LC -Wl,--defsym=__maux_lc_build_id=0x$$bid -Wl,-Map=$(@:.bin=.map) -o $@ $<
-$(BIN)/maux-llvm/rgrep.bin: apps/maux/rgrep.c $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+$(BIN)/maux-llvm/rgrep.bin: apps/maux/rgrep.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
 NETD_SRC := apps/maux/netd
@@ -262,30 +267,30 @@ $(NETD_BENCH_DISKS): $(NETD_PROFILE_MAUX) $(addprefix $(NETD_BENCH)/,netd.bin ne
 .PHONY: netd-transport-images
 netd-transport-images: $(NETD_BENCH_DISKS) $(TOOLS)/a2prof ## Build opt-in netd timing and SYS_POLL probe images
 
-$(BIN)/maux-llvm/cc.bin: apps/maux/cc.c $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+$(BIN)/maux-llvm/cc.bin: apps/maux/cc.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
-$(BIN)/maux-llvm/evi.bin: apps/maux/evi.c $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+$(BIN)/maux-llvm/evi.bin: apps/maux/evi.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
 # Preserve the measured source-local seq variant's app-local optimization.
-$(BIN)/maux-llvm/seq.bin: apps/maux/seq.c $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+$(BIN)/maux-llvm/seq.bin: apps/maux/seq.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
 
 # A2-173 app-local -Oz candidates (per-app, no global option change)
-$(BIN)/maux-llvm/tar.bin: apps/maux/tar.c $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+$(BIN)/maux-llvm/tar.bin: apps/maux/tar.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
 
 # A2-310 app-local -Oz candidates (A2-309 advisory; no MAUX_NOSTDIO for byte-exactness)
-$(BIN)/maux-llvm/hexdump.bin: apps/maux/hexdump.c $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+$(BIN)/maux-llvm/hexdump.bin: apps/maux/hexdump.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
-$(BIN)/maux-llvm/bsort.bin: apps/maux/bsort.c $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+$(BIN)/maux-llvm/bsort.bin: apps/maux/bsort.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
-$(BIN)/maux-llvm/%.bin: apps/maux/%.c $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+$(BIN)/maux-llvm/%.bin: apps/maux/%.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Os -Wl,-Map=$(@:.bin=.map) -o $@ $<
 
@@ -446,11 +451,11 @@ $(BIN)/asm/hwprobe.sys: apps/ramworks/hwprobe.s $(ASM_INC)
 	$(CL65) -t none --cpu 6502 -C apps/common/sys.cfg -o $@ -m $(@:.sys=.map) $<
 $(DISKS)/hwprobe.po: $(BIN)/asm/hwprobe.sys $(TOOLS)/a2disk
 	$(MKDISK) -o $@ -n HWPROBE -s 140K sys:$<:HWPROBE.SYSTEM
-$(BIN)/maux-llvm/cdiag.bin: apps/maux/cdiag.c apps/maux/cdiag_asm.S $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+$(BIN)/maux-llvm/cdiag.bin: apps/maux/cdiag.c $(MAUX_APP_HDRS) apps/maux/cdiag_asm.S $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Os -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/cdiag.c apps/maux/cdiag_asm.S
 
-$(BIN)/maux-llvm/pdcp.bin: apps/maux/pdcp.c os/maux/vfs/prodos_ro.c $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+$(BIN)/maux-llvm/pdcp.bin: apps/maux/pdcp.c $(MAUX_APP_HDRS) os/maux/vfs/prodos_ro.c $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) $(MAUX_LLVM_CFLAGS) -Ios/maux/vfs -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/pdcp.c os/maux/vfs/prodos_ro.c
 
