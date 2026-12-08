@@ -3,10 +3,15 @@
 - **Status:** measurement-backed static audit (HOST-only; no code, no MAME).
 - Parent spec: [minix-v2-vfs.md](minix-v2-vfs.md) §3.2 (bank indices),
   §5-R2 (scheduler), §3.3 (LC baseline). This document closes all three.
-- **Source pins:** maux v1.0 `599db109` (pinned clone, read-only);
-  apple2-lab `third_party/patches/maux/0001–0007` (read-only);
-  `PCB_COUNT equ 48` (`inc/mm.annex.equ:58`); flat-kernel ceiling
-  `$A69F`/`PT_HOLD $A7E8`/329 B free (re-verified A2-530/A2-535/A2-540).
+- **Source pins:** maux v1.0 `599db109` (pinned clone, read-only) **plus the
+  lab's patched tree at `7a1104d` (v1.0 + 15 commits, read-only — see A2-569
+  revalidation notes inline, marked [A2-569])**; apple2-lab
+  `third_party/patches/maux/0001–0007` (patch *files*; the series continues as
+  commits in the patched tree — `SYS_KSTAT`, MLI I/O buffers, `SYS_POLL`,
+  pipe unwind, cold-spawn timestamp, P13 `9c4a506`, SSC-wake, N19 `7a1104d`);
+  `PCB_COUNT equ 48` (`inc/mm.annex.equ:58`, unchanged in the patched tree);
+  flat-kernel ceiling `$A69F`/`PT_HOLD $A7E8`/329 B free (re-verified
+  A2-530/A2-535/A2-540).
 - **Correction to the A2-538 draft:** "47 process banks" was shorthand. Exact:
   PCB table 48 entries; process free-list cap `PBP_FLCAP = PCB_COUNT-2 = 46`
   (`process.s`, `0003` patch); bank 0 reserved. Usable process banks ≤ 46.
@@ -79,12 +84,23 @@ boundaries are not moved; the carve shrinks pool stock by exactly 5 banks on a
   manipulation only (3 sites); `sched.s` proper uses none outside init; the MLI
   bracket is `cli`-inside by design (ProDOS is built for interrupt-enabled
   callers; masking loses ticks/type-ahead — documented in `procmli.s:16-36`).
-- Scheduler files touched: `sched.s` (3 `K_NOSWITCH` refs), `sched2.s` (1),
-  `process.s` (1), `procfd2.s`/`procfile.s` (dup2/close paths), `procdev.s`.
+- Scheduler files touched [A2-569: re-counted against the patched tree
+  `7a1104d`]: `sched.s` (3 `K_NOSWITCH` refs, unchanged), `sched2.s` (2,
+  was 1 — dispatch-wake/SSC-handoff paths), `process.s` (1, unchanged),
+  `procfd2.s`/`procfile.s` (dup2/close paths, unchanged), `procdev.s`
+  (5, block-I/O bracket), **plus new `prockstat.s` (1, KSTAT guard)**.
+  Contract unchanged: `K_NOSWITCH` still means "SCH_TICK must not preempt",
+  still owned by the MLI-wrapper bracket family (41 sites in `procmli.s`,
+  unchanged — the two `procmli.s`/`procmli3.s` diffs vs v1.0 are KSTAT
+  telemetry calls and the N19 atomic-write check, neither touching the
+  bracket). `ser.s`/`timer.s` SEI counts unchanged (0/4); the interrupt-path
+  changes in 0005/0007/0008/0010 add new code paths, not new masked windows
+  in the tick path — ISR details per A2-559 (MAME-verified).
 
 ### 2.2 Preemption & interrupt contract (normative for the VFS/driver)
 
-- **(a) SmartPort 512 B driver (`JSR $Cn00`):** SmartPort firmware does NOT
+- **(a) SmartPort 512 B driver (entry `$Cn00+($CnFF)+3`, a2sd `$C775` —
+  corrected [A2-569]; never bare `JSR $Cn00`):** SmartPort firmware does NOT
   require `SEI` — it runs with interrupts enabled like any well-behaved
   firmware (same posture as the MLI bracket). A 512 B READ/WRITE at 1 MHz bus
   speeds holds no kernel lock longer than the transfer itself (~ms); the 60 Hz
@@ -98,15 +114,24 @@ boundaries are not moved; the carve shrinks pool stock by exactly 5 banks on a
   zone reads** (each zone read is idempotent — re-reading after a preemption
   is always safe). Never hold it across a SmartPort *retry loop* (bounded
   retries only, then error out and release).
-- **(c) P13 chunked cold-load preemption once `SYS_SPAWN` reads Minix:**
-  `spawnbl.s`/`spawnpl.s` are the builtin-vs-plain loader twins (measured
-  ±152 B image cost, not a scheduler patch). **There are no `0013`–`0015`
-  patches in this tree** (`third_party/patches/maux/` ends at `0007`) — the
-  "P13" reference is the in-tree chunked *loader*, not a patch series. Its
-  preemption safety comes from restartable reads: since `vfs_read` is re-entrant
-  per fd offset (2.2(b) above), chunk boundaries are safe preemption points by
-  construction. No loader change is required for the VFS cutover beyond
-  pointing `PRC_LD_FL_IMG` at `vfs_read`.
+- **(c) P13 chunked cold-load preemption once `SYS_SPAWN` reads Minix
+  — CORRECTED by A2-569 revalidation (this paragraph replaces the earlier
+  claim that no 0013–0015 patches exist; port design:
+  `minix-v2-p13-vfs-port.md`):** P13 is real: `9c4a506`
+  ("restartable cold spawn on loader preemption", with `fc27c54` timestamp
+  bookkeeping) suspends the in-flight banked load on `SCH_SWITCH` when another
+  process is runnable and resumes the same load on re-entry. The suspend/
+  resume bookkeeping keys off the **MLI refnum + file mark** (LDR_SAVE/REF/
+  OWN/BANK, +12 BSS), closes an abandoned open file exactly once on owner
+  death (refnum-checked deferred close), and drops partial images on abort
+  (LZ_DROP). **Design impact (flagged, not silent):** `vfs_read`
+  re-entrancy is necessary but NOT sufficient — the loader's saved state must
+  be ported from (MLI refnum, mark) to (VFS fd-table index, VFS `pos`) with
+  the identical lifecycle (suspend on switch, resume on re-entry,
+  close-on-owner-death exactly once, drop-partial on abort). `spawnbl.s`/
+  `spawnpl.s` remain the builtin-vs-plain loader twins (the file-loader path
+  itself is unchanged); what changes is what the suspend/resume state names.
+  Until that port lands, cold spawn from Minix stays behind the ProDOS path.
 
 ## 3. Language Card resident map baseline
 

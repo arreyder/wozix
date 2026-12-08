@@ -59,13 +59,16 @@ block I/O" contract (see 5.3, risk R3).
 ### 1.3 Non-obvious couplings (flagged per brief)
 
 - **SYS_SPAWN binary loading:** `procspawn*.s` + `spawnbl.s`/`spawnpl.s` load
-  `BIN ($06)` images at `LOAD_BASE $0800` (`mm.procbank.equ:20`,
-  `FTYPE_BIN equ $06` in `mli.equ:83`). Minix has no file types: the loader
-  rule becomes "regular file with any execute bit, loaded at `$0800`" plus an
-  optional `#!`-style magic check. The `P13` chunked cold-load preemption
-  (`spawnpl.s` planner) is orthogonal to the filesystem — it preempts the
-  *loader loop*, so it survives unchanged as long as `vfs_read` is restartable
-  mid-file (required: read must be re-entrant per fd offset).
+  `BIN ($06)` *or* `SYS ($FF)` images at the aux-derived address, checked by
+  `PRC_CHK_BASE` against `LOAD_BASE $0800` (`mm.procbank.equ:20`) and
+  `PRC_BRK_LIM` (`mm.procbnk2.equ:153`); anything else is `ERR_NOEXEC`.
+  Minix inodes carry no file type, but they do carry the load address
+  (see §1.4): the loader rule is "regular file with any execute bit, loaded
+  at its `gid` (default `$0800` when `gid` is 0)" plus an optional `#!`-style
+  magic check. The `P13` chunked cold-load preemption is orthogonal to the
+  filesystem — it preempts the *loader loop*, so it survives unchanged as
+  long as `vfs_read` is restartable mid-file (required: read must be
+  re-entrant per fd offset).
 - **Pipes/TTYs vs disk refnums:** refnums are already abstracted — `procfd.s`
   routes non-disk fds around the MLI wrappers (`FD_DEV_BASE` exemption), and
   `procmli2.s` documents the device refcount exemption. The VFS therefore only
@@ -83,13 +86,38 @@ block I/O" contract (see 5.3, risk R3).
 
 | ProDOS | Minix v2 | Rule |
 |---|---|---|
-| file type `$06` (BIN) + aux = load addr | `0100755` (regular + x) | default for BIN |
+| file type `$06` (BIN) + aux = load addr | `0100755` (regular + x) | x-bit = executable (Unix semantics); load address goes to `gid`, see below |
 | file type `$04` (TXT) | `0100644` | sequential read hint, no x |
-| file type `$FF` (SYS) | `0100755`, uid 0 | system binaries |
+| file type `$FF` (SYS) | `0100755`, uid 0 | system binaries; x-bit = executable, NOT a `$2000` load marker — the ProDOS SYS `$2000` convention does not transfer as a convention, because the address itself transfers in `gid` |
 | directory `$0F` | `0040755` (+`..` maintenance) | — |
 | locked bit | clear write bits (`0100444`-family) | reversible: re-lock on export |
 | creation/mod dates | `ctime`/`mtime` (`atime` = import time) | ProDOS date format → Unix epoch at import |
-| aux type (non-BIN) | dropped, logged by `import -v` | documented loss; BIN aux preserved in `import` manifest only |
+| aux type | stored verbatim in `gid` (any file type) | no longer dropped; `import -v` still logs the value. Rationale in "Load addresses" below |
+
+**Load addresses (normative, corrects the A2-583 fixed-`$0800` rule).**
+The patched kernel honors per-file load addresses today (`procspawn3.s`
+S9 L3b: type gate BIN `$06`/SYS `$FF` → `ERR_NOEXEC` otherwise; aux copied
+to `PRC_LOADADR`; `PRC_CHK_BASE` requires `LOAD_BASE` (`$0800`) ≤ addr <
+`PRC_BRK_LIM`; warm path reuses the parked address). The VFS must preserve
+this *behavior*, not just the x-bit:
+- On import, the aux type is stored verbatim in the inode `gid` field.
+  Verified on the reference disk: all 121 BIN carry aux `$0800`; all
+  4 SYS (`/PRODOS`, `/MAUX.SYSTEM`, `/DELTEN.SYSTEM`, `/TENANT.SYSTEM`)
+  carry aux `$2000`; non-`$0800` BIN auxes also exist (`/KSEG` `$D400`,
+  `/LSEG` `$1300`). Every one of these would load at the wrong address
+  under a fixed-`$0800` rule, so that rule is withdrawn.
+- The loader reads `gid` as the load address and applies the same
+  `PRC_CHK_BASE` window today's kernel applies to aux: below `LOAD_BASE`
+  or at/above the break limit → `ERR_INVAL` (not silent truncation).
+  `gid == 0` (native-created executables, which carry no aux) means
+  default `$0800`.
+- Why `gid`: uid/gid are pinned to 0 per A2-538 Q3 (single-user builds),
+  so the field is free; no format change; both `a2minix fsck` and real
+  `fsck.minix` ignore gid values (verified: fresh mkfs images already
+  carry gid `$FFFE`; patched test images with gid `$2000` pass both
+  checkers clean). Byte-exactness is untouched — only metadata changes.
+- Round trip: `GET_FILE_INFO` reports `gid` verbatim as the aux type
+  (`gid == 0` reports `$0800`, matching what the loader would do).
 
 ## 2. Exact Minix v2 (`0x2478`, `-2 -n 30`) on-disk & SmartPort mapping spec
 
@@ -121,10 +149,10 @@ Bitmaps follow, then the inode table, then `s_firstdatazone`.
 
 | Offset | Size | Field | Notes |
 |---|---|---|---|
-| 0 | u16 | `mode` | file type + `rwx` bits; x-bit = loadable (1.4) |
+| 0 | u16 | `mode` | file type + `rwx` bits; x-bit = executable (Unix semantics, NOT "load at $0800" — see load-address rule in §1.4) |
 | 2 | u16 | `nlinks` | directories maintain (mkdir `..` bumps parent) |
 | 4 | u16 | `uid` | 0 for system files; single-user builds may pin 0 |
-| 6 | u16 | `gid` | same |
+| 6 | u16 | `gid` | load address for executables (aux verbatim on import; 0 = default `$0800`); ignored for non-executables; never checked by fsck |
 | 8 | u32 | `size` | `i_size`; truncate updates + frees zones |
 | 12/16/20 | u32 | `atime/mtime/ctime` | `atime` updates are cache-writeback-batched (no per-read I/O storm) |
 | 24 | u32×7 | `zone[0..6]` direct | 7 KiB covered directly |
@@ -155,17 +183,27 @@ double-indirect structurally (shared walker, depth-parameterized).
   failure of the second half the zone is marked suspect and the VFS retries the
   pair (higher layers see either old or new zone, never a half — enforced by
   write-ordering, not by hardware).
+- Block bounds rule (A2-550 finding 4 — normative): the VFS MUST bound every
+  block number by the superblock (`s_zones`) before issuing I/O. Firmware does
+  not enforce the device size (MAME-confirmed: a2sd accepted block 65,535 on a
+  65,535-block image). `mx_zone_at` and every `read_blk512`/`write_blk512`
+  call site clamps or rejects `zone >= s_zones`; the bitmap allocator never
+  hands out out-of-range zones by construction, and the check is the backstop
+  for hostile images.
 
 ### 2.6 SmartPort entry protocol (normative for the driver)
 
-- Entry: `JSR $Cn00`, where `n` = slot+8 (`$CnFF` = Pascal entry; `$Cn00` =
-  SmartPort entry). The 3-byte dispatch header at `$Cn00` jumps past `$CnFF`;
-  the driver calls `$Cn00` and passes the standard SmartPort parameter block
-  (call number, unit number, buffer pointer, block number).
+- Entry: the SmartPort entry point is `$Cn00 + ($CnFF) + 3`, where `n` =
+  slot+8 (A2-550 MAME-confirmed: a2sd resolves to `$C775`; the 3-byte dispatch
+  header at `$Cn00` jumps past the `$CnFF` Pascal entry — do NOT `JSR $Cn00`
+  directly). The driver passes the standard SmartPort parameter block (call
+  number, unit number, buffer pointer, block number).
 - Call numbers used: `STATUS $00`, `READ $01`, `WRITE $02`. `FORMAT`/`INIT`/
   `CONTROL` are never issued by the VFS.
-- Unit numbering is per-firmware: unit 0 = first drive. The driver takes the
-  unit from the mount table (Phase 0: unit 0 of slot 7; multi-unit in Phase 2).
+- Unit numbering: unit 0 is the SmartPort **host** (STATUS reports the device
+  count); **devices start at unit 1** (A2-550 MAME-confirmed). The driver takes
+  the unit from the mount table (Phase 0: unit 1 of slot 7 = Minix v2 root;
+  multi-unit in Phase 2). Corrects the earlier "unit 0 = first drive" wording.
 - Compatibility set (must-boot on all): **A2SD, A2Pico, A2FPGA, CFFA3000, Floppy
   Emu (SmartPort mode), FujiNet**. Common denominator: STATUS/READ/WRITE with
   512 B blocks; FORMAT/INIT are never issued by the VFS (provisioning is a host
@@ -260,8 +298,8 @@ Go package: `internal/a2minix` exposes `Mkfs`, `Import`, `Open(image) (fs, err)`
 `fs.Ls/Cat/Stat`, `fs.Fsck() error`. Rules: `Fsck()` runs the same checklist as
 `fsck.minix` (magic, bitmaps vs allocation, `..`/nlinks, dirent hygiene) and the
 CI gate fails the build if `a2minix fsck` and `fsck.minix` disagree on ANY
-fixture image. `import -v` logs every dropped aux-type (1.4) — silent metadata
-loss is a defect.
+fixture image. `import -v` logs every aux-type value as it stores it in `gid`
+(1.4) — silent metadata loss is a defect.
 
 ## 5. Risks & open questions (owner review)
 
