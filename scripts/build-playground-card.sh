@@ -189,10 +189,10 @@ unit 2  a Minix v2 volume, mounted read-write at /mnt/MINIX (Phase 3a):
         /HELLO, /demo/README, /bin/{indirect.bin (>7 blocks), notes.txt, hello.txt}
 
 WHAT TO TRY
-  telnet                      connect to the lab gateway
+  telnet <host> [port]        connect to a host through the lab gateway
   ping <host>                 per-probe + a summary
   httpget <url>               fetch over the gateway
-  timesync [host]             set the clock
+  timesync <host>             set the clock from a time server
   vidmode 80 | vidmode 40     switch the display
   motd                        the message of the day
   sysmon -n 3                 three live frames
@@ -223,7 +223,7 @@ WHAT TO TRY
                               the gateway only on a miss
   lsslot                      scan slots 1..7 and identify the cards
   lsblk                       list block devices and volume headers
-  lsblk /dev/sd0              one device
+  lsblk /mnt/MINIX/HELLO      classify one file (devices are /dev/sNdM)
   nc -z <host> 80             reachability probe; `nc` with no args prints usage
   sscstat                     decode the SSC 6551 control/command registers
                               and the gateway serial counters. PASSIVE: it
@@ -249,7 +249,7 @@ WHAT TO TRY
                               file you wrote; `-c` compacts, `.a.b` selects
   echo '{"a":[1,2,3]}' | jq -c '.a[1]'
   bc                          a small calculator: `2^10`, `scale=4; 1/3`,
-                              `sqrt(2)`; reads stdin, one expression per line
+                              `obase=16; 255` (= ff); reads stdin, one expression per line
 TXT
 "$ACX" import -f -d "$UNIT1" --raw -t BIN -a 0x1000 -n README "$O/README" >/dev/null
 say "  README staged on unit 1 ($(stat -c %s "$O/README") B)"
