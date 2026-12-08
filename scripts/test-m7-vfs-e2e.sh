@@ -39,9 +39,12 @@ SPB=0800                # maux patch 0016's reserved Main bounce buffer ($0800)
 rm -rf "$O"
 mkdir -p "$O"
 
-echo "== build cmd/a2minix =="
-mkdir -p "$ROOT/build"
+echo "== build cmd/a2minix + cmd/a2disk =="
+mkdir -p "$ROOT/build" "$ROOT/build/tools"
 go build -o "$A2MINIX" ./cmd/a2minix
+# mkdisk.sh normalizes file dates with build/tools/a2disk so identical inputs
+# give a byte-identical volume; without it boot.po is not reproducible.
+[ -x "$ROOT/build/tools/a2disk" ] || go build -o "$ROOT/build/tools/a2disk" ./cmd/a2disk
 echo "a2minix: $("$A2MINIX" 2>&1 | head -1)"
 
 echo "== ProDOS source fixture (.po) =="
@@ -153,10 +156,25 @@ if (( $(stat -c %s "$O/boot.po") < 33554432 )); then truncate -s 33554432 "$O/bo
 echo "boot.po: $(stat -c %s "$O/boot.po") bytes sha256 $(sha256sum "$O/boot.po" | cut -d' ' -f1)"
 "$ROOT/toolchains/.install/bin/acx" --quiet list -d "$O/boot.po" 2>/dev/null | sed 's/^/  /' || true
 
-echo "== staged artifact validation =="
-python3 -B - "$O" "$UNIT" <<'PY'
+echo "== single a2sd card (A2-582 rig) =="
+# MAME's a2sd has ONE hard-disk image (`-listmedia` shows only `harddisk`; there
+# is no -hard1/-hard2), and MAME lives in the docker image. The AppleIISd
+# firmware exposes the SD card as up to four 65,536-block SmartPort units, so
+# unit N starts at card block (N-1)*65536. Build one 64 MiB card: the ProDOS
+# boot volume as unit 1 and the Minix image at card block 65536 (unit 2, so it
+# owns its own block 0), padded to 131,072 blocks.
+(( UNIT == 2 )) || { echo "test-m7-vfs-e2e: the single-card rig puts the data disk on unit 2" >&2; exit 2; }
+CARD_UNIT_BLOCKS=65536
+CARD_BLOCKS=$((CARD_UNIT_BLOCKS * 2))
+cp "$O/boot.po" "$O/card.hdv"
+dd if="$O/minix.po" of="$O/card.hdv" bs=512 seek=$CARD_UNIT_BLOCKS conv=notrunc status=none
+truncate -s $((CARD_BLOCKS * 512)) "$O/card.hdv"
+echo "card.hdv: $(stat -c %s "$O/card.hdv") bytes sha256 $(sha256sum "$O/card.hdv" | cut -d' ' -f1)"
+
+echo "== staged artifact validation (card layout) =="
+python3 -B - "$O" "$UNIT" "$CARD_UNIT_BLOCKS" "$CARD_BLOCKS" <<'PY'
 import hashlib, json, os, subprocess, sys
-O, unit = sys.argv[1], sys.argv[2]
+O, unit, unit_blocks, card_blocks = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
 fail = []
 def sha(p):
     return hashlib.sha256(open(p, "rb").read()).hexdigest()
@@ -164,25 +182,43 @@ def need(p, what):
     if not os.path.exists(p):
         fail.append(f"missing {what}: {p}")
     return p
+manifest_path = os.path.join(os.path.dirname(O), "..", "os/maux/vfs/e2e/vfse2e_manifest.inc")
 for p, what in ((f"{O}/boot.po", "boot volume"), (f"{O}/minix.po", "data image"),
-                (f"{O}/vfse2e.sys", "loader"), (f"{O}/vfse2e.map", "loader map"),
-                (f"{O}/vfse2e.lbl", "loader labels"), (f"{O}/bank59_vfs.bin", "Bank-59 image"),
-                (f"{O}/known.bin", "known-file copy"),
-                (os.path.join(os.path.dirname(O), "..", "os/maux/vfs/e2e/vfse2e_manifest.inc"), "manifest")):
+                (f"{O}/card.hdv", "a2sd card"), (f"{O}/vfse2e.sys", "loader"),
+                (f"{O}/vfse2e.map", "loader map"), (f"{O}/vfse2e.lbl", "loader labels"),
+                (f"{O}/bank59_vfs.bin", "Bank-59 image"), (f"{O}/known.bin", "known-file copy"),
+                (manifest_path, "manifest")):
     need(p, what)
 if fail:
     print("\n".join(fail)); sys.exit(1)
 boot = os.path.getsize(f"{O}/boot.po")
 minix = os.path.getsize(f"{O}/minix.po")
 blocks = minix // 512
-assert boot >= 32 * 1024 * 1024, "boot volume smaller than the rig's 32 MiB"
+assert boot <= unit_blocks * 512, "boot volume is larger than one a2sd unit"
 assert minix % 512 == 0, "data image is not a whole number of 512 B blocks"
-assert blocks <= 65535, f"data image {blocks} blocks exceeds the a2sd 65,535 limit"
-manifest = open(os.path.join(os.path.dirname(O), "..", "os/maux/vfs/e2e/vfse2e_manifest.inc")).read()
+assert blocks <= 65535, f"data image {blocks} blocks exceeds the a2sd unit limit"
+# card layout: unit 1 == boot.po, unit 2 == minix.po at card block 65536
+card = open(f"{O}/card.hdv", "rb")
+assert os.path.getsize(f"{O}/card.hdv") == card_blocks * 512, "card is not 131,072 blocks"
+card.seek(0); u1 = card.read(boot)
+assert u1 == open(f"{O}/boot.po", "rb").read(), "card unit 1 differs from boot.po"
+card.seek(unit_blocks * 512); u2 = card.read(minix)
+assert u2 == open(f"{O}/minix.po", "rb").read(), "card unit 2 differs from minix.po"
+card.close()
+# extract the data region and fsck it
+with open(f"{O}/card-unit2.img", "wb") as f:
+    f.write(u2)
+for label, cmd in (("a2minix fsck", ["{}/a2minix".format(O), "fsck", f"{O}/card-unit2.img"]),
+                   ("fsck.minix -f", ["/sbin/fsck.minix", "-f", f"{O}/card-unit2.img"])):
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    assert p.returncode == 0, f"{label} on the extracted unit-2 region: rc={p.returncode} {p.stdout}{p.stderr}"
+manifest = open(manifest_path).read()
 for key in ("KNOWN_SIZE", "KNOWN_SUM"):
     assert key in manifest, f"manifest missing {key}"
 stage = {
     "unit": int(unit),
+    "card_blocks": card_blocks, "card_bytes": os.path.getsize(f"{O}/card.hdv"),
+    "card_sha256": sha(f"{O}/card.hdv"), "unit_blocks": unit_blocks,
     "boot_po_bytes": boot, "boot_po_sha256": sha(f"{O}/boot.po"),
     "minix_po_bytes": minix, "minix_po_blocks": blocks, "minix_po_sha256": sha(f"{O}/minix.po"),
     "loader_sys_bytes": os.path.getsize(f"{O}/vfse2e.sys"), "loader_sys_sha256": sha(f"{O}/vfse2e.sys"),
@@ -193,8 +229,9 @@ stage = {
 json.dump(stage, open(f"{O}/stage.json", "w"), indent=2, sort_keys=True)
 print(json.dumps(stage, indent=2, sort_keys=True))
 PY
+echo "card unit 2 extracted: $(stat -c %s "$O/card-unit2.img") bytes, fsck clean"
 
-# the exact MAME command Agent 3 runs (the A2-568 rig plus the data disk)
+# the exact emu-run.sh command Agent 3 runs (MAME is the docker image)
 python3 -B scripts/gen-vfs-e2e-mame-cmd.py --stage-dir "$O" --unit "$UNIT" --root "$ROOT" > "$O/mame-cmd.txt"
 cat "$O/mame-cmd.txt"
 
@@ -204,17 +241,13 @@ if ((STAGE_ONLY)); then
   exit 0
 fi
 
-echo "== MAME run (Agent 3's lane) =="
-# MAME writes to hard-disk images in place: run on scratch copies.
+echo "== MAME run (Agent 3's lane; emu-run.sh, MAME is the docker image) =="
+rm -rf "$O/run"
 mkdir -p "$O/run"
-cp "$O/boot.po" "$O/run/boot.hdv"
-cp "$O/minix.po" "$O/run/data.hdv"
-mkdir -p "$O/run/cfg"
-mame apple2ee -rompath roms/mame -aux rw3 -sl2 "" -sl4 mockingboard -sl6 "" \
-     -sl7 a2sd -hard1 "$O/run/boot.hdv" "-hard$UNIT" "$O/run/data.hdv" \
-     -video none -sound none -nothrottle -skip_gameinfo -nomouse \
-     -cfg_directory "$O/run/cfg" -snapview native -snapsize 560x192 \
-     -seconds_to_run 240 -snapshot_directory "$O/run" -snapname snap \
-     -autoboot_script emulator/mame/harness.lua
+cp "$O/card.hdv" "$O/run/card.hdv"
+scripts/emu-run.sh -i "$O/run/card.hdv" -o "$O/run" -p target \
+    -f "${VFSE2E_FRAMES:-7200}" -t "${VFSE2E_SECONDS:-240}" -e A2_CAPS=off
+# cut the data disk back out of the card for the checker (unit 2 region)
+dd if="$O/run/disk.hdv" of="$O/run/data.hdv" bs=512 skip=$CARD_UNIT_BLOCKS count="$MBLOCKS" status=none
 python3 scripts/check-vfs-e2e-result.py --run "$O/run" --minix "$O/run/data.hdv" \
     --a2minix "$O/a2minix" --out "$O/verdict.txt"

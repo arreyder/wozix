@@ -17,6 +17,25 @@ import os
 import subprocess
 import sys
 
+# op slots for the mailbox's $0340+k error bytes, in the order vfse2e.s stores
+# them (`sta M_ERRS+k`). These are OPERATIONS, not checks: several checks make
+# two downcalls, so slot k is not check k (A2-582 finding 3).
+OPS = [
+    "MOUNT rw",
+    "OPEN / (readdir)",
+    "READ / (readdir)",
+    "OPEN known file",
+    "READ known file",
+    "CREATE new file",
+    "OPEN new file (rw)",
+    "WRITE new file",
+    "OPEN new file (read)",
+    "READ new file",
+    "MKDIR",
+    "UNLINK",
+    "SYNC",
+]
+
 # check k names, in verdict order (os/maux/vfs/e2e/vfse2e.s)
 NAMES = [
     "SP FIND SLOT 7",
@@ -101,12 +120,14 @@ def check_result(result, mb):
                f"unit_blocks={le24(mb, M_BLKS)} mount_err=${mb[M_MOUNTE]:02X}")
     rep.append(f"known file: size={le16(mb, M_FSIZE)} checksum=${le16(mb, M_FSUM):04X} "
                f"readdir_bytes={le16(mb, M_RDCNT)} wrote={le16(mb, M_WCNT)}")
-    errs = list(mb[M_ERRS:M_ERRS + len(NAMES)])
-    rep.append("per-op error bytes: " + " ".join(
-        f"${e:02X}" if e != 0xFF else "--" for e in errs))
-    for i, (e, name) in enumerate(zip(errs, NAMES)):
+    errs = list(mb[M_ERRS:M_ERRS + len(OPS)])
+    rep.append("per-op error bytes ($0340+k, by op slot):")
+    for i, e in enumerate(errs):
+        rep.append(f"  op {i:2d} ${e:02X}" + ("" if e != 0xFF else "  NEVER RAN") +
+                   f"  {OPS[i] if i < len(OPS) else '?'}")
+    for i, e in enumerate(errs):
         if e == 0xFF:
-            fails.append(f"op {i} ({name}) never ran")
+            fails.append(f"op slot {i} ({OPS[i] if i < len(OPS) else '?'}) never ran")
     return fails, rep
 
 

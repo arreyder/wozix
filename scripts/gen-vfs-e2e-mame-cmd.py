@@ -1,11 +1,21 @@
 #!/usr/bin/env python3
-"""Print the A2-580 full-VFS end-to-end MAME command (Agent 3's lane).
+"""Print the A2-586 full-VFS end-to-end command (Agent 3's lane).
 
   scripts/gen-vfs-e2e-mame-cmd.py --stage-dir DIR --unit N [--root DIR]
+
+The A2-582 rig: MAME's a2sd has ONE hard-disk image (`-listmedia` lists only
+`harddisk`; there is no -hard1/-hard2) and MAME lives in the docker image, so
+the run goes through scripts/emu-run.sh, which also supplies the harness
+environment (A2_OUT, A2_FRAMES). The AppleIISd firmware exposes the SD card as
+up to four 65,536-block SmartPort units, so unit N starts at card block
+(N-1)*65536: the staged card holds the ProDOS boot volume as unit 1 and the
+Minix image at card block 65536 as unit 2.
 """
 import argparse
 import os
 import sys
+
+UNIT_BLOCKS = 65536
 
 
 def main(argv=None):
@@ -15,23 +25,24 @@ def main(argv=None):
     ap.add_argument("--root", default=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     a = ap.parse_args(argv)
     O, u, root = a.stage_dir, a.unit, a.root
-    print(f"""# A2-580 full-VFS end-to-end MAME command (Agent 3's lane).
-# Boot volume = a2sd unit 1 (-hard1): VFSE2E.SYSTEM + B59VFS.BIN
-# Data disk   = a2sd unit {u} (-hard{u}): the Minix v2 image
-# The loader reads SmartPort unit {u} (VFSE2E_UNIT={u}) for the VFS.
-# MAME writes to hard-disk images in place, so both disks are copied into the
-# run directory first (exactly what scripts/emu-run.sh does for -i).
+    if u != 2:
+        print(f"# WARNING: the single-card rig puts the data disk on unit 2, not {u}", file=sys.stderr)
+    print(f"""# A2-586 full-VFS end-to-end run (Agent 3's lane).
+# One 64 MiB a2sd card (131,072 blocks): ProDOS boot volume as SmartPort unit 1,
+# the Minix v2 image at card block {UNIT_BLOCKS} as unit {u} (so it owns its own
+# block 0). The loader reads SmartPort unit {u} (VFSE2E_UNIT={u}).
+# MAME's a2sd takes one hard-disk image and MAME is the docker image, so this
+# goes through scripts/emu-run.sh, which supplies A2_OUT/A2_FRAMES.
 cd {root}
+rm -rf {O}/run
 mkdir -p {O}/run
-cp {O}/boot.po {O}/run/boot.hdv
-cp {O}/minix.po {O}/run/data.hdv
-mame apple2ee -rompath roms/mame -aux rw3 -sl2 "" -sl4 mockingboard -sl6 "" \\
-     -sl7 a2sd -hard1 {O}/run/boot.hdv -hard{u} {O}/run/data.hdv \\
-     -video none -sound none -nothrottle -skip_gameinfo -nomouse \\
-     -cfg_directory {O}/run/cfg -snapview native -snapsize 560x192 \\
-     -seconds_to_run 240 -snapshot_directory {O}/run -snapname snap \\
-     -autoboot_script emulator/mame/harness.lua
-python3 scripts/check-vfs-e2e-result.py --run {O}/run --minix {O}/run/data.hdv \\
+cp {O}/card.hdv {O}/run/card.hdv
+scripts/emu-run.sh -i {O}/run/card.hdv -o {O}/run -p target \\\\
+    -f "${{VFSE2E_FRAMES:-7200}}" -t "${{VFSE2E_SECONDS:-240}}" -e A2_CAPS=off
+# emu-run.sh runs MAME on <out>/disk.hdv; cut unit {u} back out for the checker
+dd if={O}/run/disk.hdv of={O}/run/data.hdv bs=512 skip={UNIT_BLOCKS} \\
+    count=$(($(stat -c %s {O}/minix.po) / 512)) status=none
+python3 scripts/check-vfs-e2e-result.py --run {O}/run --minix {O}/run/data.hdv \\\\
     --a2minix {O}/a2minix --out {O}/verdict.txt""")
     return 0
 

@@ -18,8 +18,9 @@
 ;   $031C readdir byte count (LE), $031E CREATE+WRITE bytes written,
 ;   $0320+k check k verdict (0 pass, 1 fail), $033F number of checks,
 ;   $0340+k the k'th op's translated error byte ($FF = not run).
-; Timing marks ($037C): 1/2 MOUNT, 3/4 readdir, 5/6 OPEN+READ, 7/8 WRITE,
-;   9/10 SYNC.
+; Timing marks ($037C): 1 boot, 2 placement installed (page-1 windows),
+;   3/4 MOUNT rw, 5/6 readdir /, 7/8 OPEN+READ the known file,
+;   9/10 CREATE+WRITE+READ-back, 11/12 SYNC, 13 done.
 
         .setcpu "65SC02"
         .include "../spblk.inc"
@@ -251,7 +252,8 @@ start:  sei
         stz v_mode+1
         stz v_ptr2
         stz v_ptr2+1
-        stz v_ref
+        lda #1                  ; mailbox[1] = the MOUNT rw flag (vfs_disp.h)
+        sta v_ref               ; A2-582 fix: 0 mounted read-only (EROFS)
         stz v_flags
         lda M_BLKS
         sta v_d0
@@ -670,12 +672,11 @@ vfsop:  ldx #15
         sta RW_MBOX+13
         lda v_flags
         sta RW_MBOX+15
-        jsr vfs_call
-        bcc @ok
-        lda #$F2                ; refused before the downcall (state)
-        sec
-        rts
-@ok:    rts                     ; A = 0, the translated error byte
+        jmp vfs_call            ; C/A = the translated VFS error byte
+                                ; (0 = OK), or $F2 if refused (state).
+                                ; A2-582 fix: this used to turn EVERY
+                                ; non-zero VFS error into $F2, hiding the
+                                ; real bytes A2-580 made vfs_call return.
 
 ; sumbuf: sum cnt bytes at (p1) into ssum (16-bit, mod 65536).
 sumbuf: stz ssum
@@ -736,13 +737,26 @@ retpp:  lda pp+1
         pha
         rts
 
-putpp:  ldy #0
+; pp arrives as the JSR's pushed return address (the operand's last byte),
+; so step to the string first; leave pp on the terminating 0 so retpp's RTS
+; resumes after it (A2-582 fix: it printed the operand byte and returned
+; INTO the string).
+putpp:  inc pp
+        bne :+
+        inc pp+1
+:       ldy #0
 :       lda (pp),y
         beq :+
         ora #$80
         jsr COUT
         iny
         bne :-
+:       tya
+        clc
+        adc pp
+        sta pp
+        bcc :+
+        inc pp+1
 :       rts
 
         .segment "RODATA"

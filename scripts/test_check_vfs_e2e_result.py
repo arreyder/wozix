@@ -47,11 +47,10 @@ def good_mailbox(chk=None):
     for i in range(NAMES_LEN):
         mb[0x20 + i] = 0
     mb[0x3F] = NAMES_LEN
-    for i in range(NAMES_LEN):
-        mb[0x40 + i] = 0
-    mb[0x40 + 10] = 0x46             # ENOENT case
-    mb[0x40 + 11] = 0x47             # EEXIST case
-    mb[0x40 + 12] = 0x53             # EINVAL case
+    # $0340+k are the k'th OP's error byte; every op succeeds in the passing
+    # run (the $46/$47/$53 results are check verdicts, not op slots)
+    for i in range(13):
+        mb[0x40 + i] = 0x00
     mb[0x7C] = 13
     if chk:
         mb[chk] = 1
@@ -132,9 +131,27 @@ def main(argv=None):
     mb[0x00:0x04] = b"XXXX"
     run("bad-magic", bytes(mb).hex(), 1)
 
+    # op slots are labelled by OPERATION, not by check name (A2-582 finding 3)
     mb = bytearray(bytes.fromhex(good_mailbox()))
-    mb[0x40 + 12] = 0xFF               # $53 case never ran
-    run("op-not-run", bytes(mb).hex(), 1)
+    mb[0x40 + 6] = 0xFF                # op slot 6 = OPEN new file (rw)
+    out = run("op-not-run-slot6", bytes(mb).hex(), 1)
+    assert "op slot 6 (OPEN new file (rw)) never ran" in out, \
+        "op slot 6 must be labelled by its operation"
+    assert "VFS CREATE+WRITE+READBACK" not in out.split("per-op")[1], \
+        "op slots must not be labelled with check names"
+
+    mb = bytearray(bytes.fromhex(good_mailbox()))
+    mb[0x40 + 12] = 0xFF               # op slot 12 = SYNC
+    out = run("op-not-run-slot12", bytes(mb).hex(), 1)
+    assert "op slot 12 (SYNC) never ran" in out, "op slot 12 must be labelled SYNC"
+
+    # the report lists every op slot with its operation name
+    out = run("op-labels", good_mailbox(), 0)
+    for i, name in enumerate(["MOUNT rw", "OPEN / (readdir)", "READ / (readdir)",
+                              "OPEN known file", "READ known file", "CREATE new file",
+                              "OPEN new file (rw)", "WRITE new file", "OPEN new file (read)",
+                              "READ new file", "MKDIR", "UNLINK", "SYNC"]):
+        assert f"op {i:2d} $" in out and name in out, f"missing op slot {i} ({name})"
 
     run("no-mailbox", "", 1)
     run("bad-fsck", good_mailbox(), 1, minix=bad_image())
