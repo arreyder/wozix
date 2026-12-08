@@ -72,9 +72,12 @@ say "  play volume: $ROOT/build/disks/maux-patched.po ($NPATCH local patches)"
 say "== 2. Bank-59 image (VFS lineage + b59-patches) =="
 # The b59 patches apply to the VFS tree at f16211d6, not to the kernel line's
 # copy of os/maux/vfs, so the image comes from a scratch worktree at the b59
-# tip. B59WT may point at an existing one; otherwise create a detached one.
+# tip. B59WT may point at an existing one; otherwise create one *inside this
+# checkout* (build/b59wt), derived from the repository -- A2-659: never a
+# sibling agent-scratch path like ../a2-635-vfs, which a fresh checkout does
+# not have.
 if [ -z "${B59WT:-}" ]; then
-    B59WT="$ROOT/../a2-635-vfs"
+    B59WT="$ROOT/build/b59wt"
     if [ ! -d "$B59WT/os/maux/vfs" ]; then
         B59_TIP="${B59_TIP:-f867e9c}"    # f16211d6 + b59 0001..0008 (A2-625)
         git -C "$ROOT" worktree add --detach "$B59WT" "$B59_TIP" >/dev/null 2>&1 ||
@@ -118,7 +121,7 @@ else
     say "  scratch already at this branch's b59 series ($(git -C "$B59WT" log --oneline -1))"
 fi
 if [ ! -f "$B59WT/build/m7e2e/bank59_vfs.bin" ]; then
-    ( cd "$B59WT" && bash scripts/test-m7-vfs-e2e.sh --stage-only ) >>"$LOG" 2>&1
+    ( cd "$B59WT" && GOFLAGS=-buildvcs=false bash scripts/test-m7-vfs-e2e.sh --stage-only ) >>"$LOG" 2>&1
 fi
 B59_IMAGE="${B59_IMAGE:-$B59WT/build/m7e2e/bank59_vfs.bin}"
 [ -f "$B59_IMAGE" ] || { say "  no Bank-59 image at $B59_IMAGE"; exit 1; }
@@ -153,7 +156,9 @@ python3 -c 'import sys; sys.stdout.buffer.write(bytes(range(256)) * 80)' > "$O/i
 say "  unit 2: $UNIT2 $(stat -c %s "$UNIT2") B sha256 $(sha256sum "$UNIT2" | cut -d' ' -f1)"
 
 say "== 4. unit 1: VRES/VBOOT/VBOOT + play volume =="
-( cd "$ROOT" && bash scripts/build-maux-vfs.sh ) >>"$LOG" 2>&1
+# A2-659: hand build-maux-vfs.sh the Minix image this script just built (step 3)
+# instead of letting it default to a sibling scratch path.
+( cd "$ROOT" && MINIX_IMAGE="$UNIT2" bash scripts/build-maux-vfs.sh ) >>"$LOG" 2>&1
 UNIT1="$ROOT/build/maux-vfs/unit1.po"
 [ -f "$UNIT1" ] || { say "  no unit1.po from build-maux-vfs.sh"; exit 1; }
 say "  unit1: $UNIT1 $(stat -c %s "$UNIT1") B"

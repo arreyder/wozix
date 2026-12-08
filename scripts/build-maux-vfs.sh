@@ -10,15 +10,18 @@
 #   B59_IMAGE    the bound Bank-59 VFS image (A2-577/A2-580 integration
 #                line, built by scripts/test-m7-vfs-e2e.sh --stage-only in a
 #                checkout of the VFS sources); sha256 pinned below
-#   MINIX_IMAGE  a Minix v2 image (a2minix import-po), the SmartPort unit 2
+#   (see MINIX_IMAGE below)
 #   B59WT        VFS checkout with os/maux/vfs/b59-patches applied on f16211d6
 #                and test-m7-vfs-e2e.sh --stage-only run (default: the
 #                sibling ../a2-632-vfs); B59_IMAGE defaults inside it
-#   VFSWT        VFS checkout holding build/m7e2e/minix.po (default: the
+#   MINIX_IMAGE  REQUIRED: the Minix v2 data image for unit 2 (a2minix
+#                mkfs/put). The playground builder passes its own unit-2 image,
+#                so no sibling checkout is assumed. (Older revisions defaulted
+#                to ../a2-587-vfs/build/m7e2e/minix.po, an agent scratch.)
 #                sibling ../a2-587-vfs)
 #   B59_SHA      the pinned sha256 of B59_IMAGE (default below)
 # The sha pin is the durable check; the default paths are siblings of this
-# checkout, so set B59WT/VFSWT (or B59_IMAGE/MINIX_IMAGE) after a cleanup.
+# checkout, so set B59WT (or B59_IMAGE) after a cleanup.
 # Outputs in build/maux-vfs/: kbind.inc (kernel symbols from the listing),
 # VRES (768 B, Main $1000), VBOOT (512 B, Main $0800), and
 # build/disks/maux-minix-card.hdv: one 64 MiB AppleIISd card, the maux play
@@ -32,20 +35,27 @@ ACX="$ROOT/toolchains/.install/bin/acx"
 O="$ROOT/build/maux-vfs"
 MP="$ROOT/third_party/src/maux-patched"
 LST="$MP/build/MAUXPLAY.SYSTEM_Output.txt"
-VFSWT="${VFSWT:-$ROOT/../a2-587-vfs}"
 # A2-609/A2-614: the Bank-59 image comes from the VFS tree with
 # os/maux/vfs/b59-patches applied on f16211d6 (zone-cache LRU fix and the
 # remount flush; 0003-0006 interrupt gaps, entry init, inode copy and
 # lookup inlining). The Minix data image is unchanged from A2-603.
-B59WT="${B59WT:-$ROOT/../a2-632-vfs}"
+B59WT="${B59WT:-$ROOT/build/b59wt}"
 B59_IMAGE="${B59_IMAGE:-$B59WT/build/m7e2e/bank59_vfs.bin}"
-MINIX_IMAGE="${MINIX_IMAGE:-$VFSWT/build/m7e2e/minix.po}"
+MINIX_IMAGE="${MINIX_IMAGE:-}"
 B59_SHA="${B59_SHA:-c5d41ff73bbddf07d9d82d93530397fe8bab091f09cfe1d924f7aba6da9624fc}"
 CARD="$ROOT/build/disks/maux-minix-card.hdv"
 
 [[ -f $LST ]] || { echo "build-maux-vfs: run os/maux/build.sh patched first" >&2; exit 1; }
 for v in B59_IMAGE MINIX_IMAGE; do
-  [[ -f ${!v} ]] || { echo "build-maux-vfs: $v=${!v} not found (set B59WT/VFSWT or $v)" >&2; exit 1; }
+  [[ -f ${!v} ]] || {
+    if [[ $v = MINIX_IMAGE ]]; then
+      echo "build-maux-vfs: MINIX_IMAGE is required (the Minix v2 unit-2 image);" >&2
+      echo "  pass it explicitly, e.g. MINIX_IMAGE=<image.po> $0" >&2
+    else
+      echo "build-maux-vfs: $v=${!v} not found (set B59WT or $v)" >&2
+    fi
+    exit 1
+  }
 done
 echo "$B59_SHA  $B59_IMAGE" | sha256sum -c --quiet - \
   || { echo "build-maux-vfs: $B59_IMAGE is not the pinned Bank-59 image" >&2; exit 1; }
