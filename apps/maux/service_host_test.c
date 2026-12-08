@@ -12,8 +12,10 @@
 #if !defined(__MOS__) && !defined(__llvm_mos__)
 #define _POSIX_C_SOURCE 200809L
 #endif
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,7 +25,7 @@
 
 #include "rc_conf.h"
 
-static int checks, fails;
+static int checks, fails;   /* reap_daemons/count_daemon_procs are above */
 
 static void check(int cond, const char *what)
 {
@@ -38,6 +40,82 @@ static void check(int cond, const char *what)
 
 static const char *SVCBIN;
 static char TDIR[128];
+
+/* A2-611: every pid file the suite causes the service binary to write goes
+ * into this private mkdtemp directory, never the real /tmp/<name>.pid. Two
+ * concurrent runs therefore cannot race. */
+static char PDIR[128];
+
+/* Stop and reap the daemon the suite started, and remove its pid file.
+ * Safe to call at any point, including when nothing is running. */
+static int daemon_pid(void)
+{
+    char pp[192];
+    FILE *f;
+    int pid = 0;
+
+    if (!PDIR[0])
+        return 0;
+    snprintf(pp, sizeof pp, "%s/inetd.pid", PDIR);
+    f = fopen(pp, "r");
+    if (!f)
+        return 0;
+    if (fscanf(f, "%d", &pid) != 1)
+        pid = 0;
+    fclose(f);
+    return pid;
+}
+
+static void reap_daemons(void)
+{
+    char pp[192];
+    int pid = daemon_pid();
+
+    if (pid > 0 && pid != (int)getpid()) {
+        int i;
+        kill(pid, SIGTERM);
+        for (i = 0; i < 5; ++i) {
+            if (kill(pid, 0) != 0)
+                break;
+            sleep(1);
+        }
+        if (kill(pid, 0) == 0)
+            kill(pid, SIGKILL);          /* a zombie init has not reaped */
+    }
+    if (PDIR[0]) {
+        snprintf(pp, sizeof pp, "%s/inetd.pid", PDIR);
+        unlink(pp);
+    }
+}
+
+/* Count the suite's own daemon processes by scanning /proc (no shell):
+ * the hook launches /bin/sleep with the distinctive argument 611. */
+static int count_daemon_procs(void)
+{
+    static const char want[] = "/bin/sleep\0611";
+    DIR *d = opendir("/proc");
+    struct dirent *e;
+    int n = 0;
+
+    if (!d)
+        return -1;
+    while ((e = readdir(d)) != 0) {
+        char cp[512];
+        int fd, r;
+        if (e->d_name[0] < '0' || e->d_name[0] > '9')
+            continue;
+        snprintf(cp, sizeof cp, "/proc/%s/cmdline", e->d_name);
+        fd = open(cp, O_RDONLY);
+        if (fd < 0)
+            continue;
+        r = (int)read(fd, cp, sizeof cp);
+        close(fd);
+        if (r >= (int)sizeof want && memcmp(cp, want, sizeof want - 1) == 0)
+            ++n;
+    }
+    closedir(d);
+    return n;
+}
 
 static void twrite(const char *rel, const char *content)
 {
@@ -155,11 +233,13 @@ static void test_launch(void)
     static char rcc[192], out[512], err[512];
     unsigned i = 0;
     int r;
-    char *a_status[] = { "service", "-f", "RC", "inetd", "status", 0 };
-    char *a_start[] = { "service", "-f", "RC", "inetd", "start", 0 };
-    char *a_stop[] = { "service", "-f", "RC", "inetd", "stop", 0 };
-    char *a_restart[] = { "service", "-f", "RC", "inetd", "restart", 0 };
-    char *a_unk[] = { "service", "-f", "RC", "nosuch", "start", 0 };
+    /* A2-611: -p PDIR -- the private mkdtemp pid-file directory. */
+    char *a_status[] = { "service", "-f", "RC", "-p", PDIR, "inetd", "status", 0 };
+    char *a_start[] = { "service", "-f", "RC", "-p", PDIR, "inetd", "start", 0 };
+    char *a_stop[] = { "service", "-f", "RC", "-p", PDIR, "inetd", "stop", 0 };
+    char *a_restart[] = { "service", "-f", "RC", "-p", PDIR, "inetd", "restart", 0 };
+    char *a_unk[] = { "service", "-f", "RC", "-p", PDIR, "nosuch", "start", 0 };
+    int nbefore = count_daemon_procs();
     while (TDIR[i]) {
         rcc[i] = TDIR[i];
         ++i;
@@ -181,13 +261,16 @@ static void test_launch(void)
     check(r != 0 && has(err, "unknown service"), "unknown service non-zero");
 
     /* missing binary via hook: non-zero, and no pidfile is created */
-    unlink("/tmp/inetd.pid");
+    reap_daemons();
     setenv("SERVICE_TEST_BIN_INETD", "/nonexistent/binary", 1);
     r = run_svc(a_start, "/o.txt", "/e.txt");
     tread("/e.txt", err, sizeof err);
     check(r != 0, "missing binary start non-zero");
     {
-        int fd = open("/tmp/inetd.pid", O_RDONLY);
+        char pdd[192];
+        int fd;
+        snprintf(pdd, sizeof pdd, "%s/inetd.pid", PDIR);
+        fd = open(pdd, O_RDONLY);
         check(fd < 0, "no pidfile after failed start");
         if (fd >= 0)
             close(fd);
@@ -216,7 +299,9 @@ static void test_launch(void)
     }
 
     /* full lifecycle on a real short-lived daemon */
-    setenv("SERVICE_TEST_BIN_INETD", "/bin/sleep 30", 1);
+    /* 611 s: distinctive, so the leak count cannot pick up a stray
+     * /bin/sleep from another task. */
+    setenv("SERVICE_TEST_BIN_INETD", "/bin/sleep 611", 1);
     r = run_svc(a_status, "/o.txt", "/e.txt");
     tread("/o.txt", out, sizeof out);
     check(r == 3 && has(out, "stopped"), "lifecycle: initial stopped=3");
@@ -255,8 +340,9 @@ static void test_launch(void)
                 pp[k++] = s[m++];
             pp[k] = '\0';
         }
-        /* write garbage then a dead pid into the REAL pidfile path */
-        fd = open("/tmp/inetd.pid", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        /* write garbage then a dead pid into the PRIVATE pidfile path */
+        snprintf(pp, sizeof pp, "%s/inetd.pid", PDIR);
+        fd = open(pp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd >= 0) {
             if (write(fd, "not-a-pid\n", 10) != 10) {
             }
@@ -266,7 +352,10 @@ static void test_launch(void)
     r = run_svc(a_status, "/o.txt", "/e.txt");
     check(r == 3, "garbage pidfile reads stopped");
     {
-        int fd = open("/tmp/inetd.pid", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        char pp2[192];
+        int fd;
+        snprintf(pp2, sizeof pp2, "%s/inetd.pid", PDIR);
+        fd = open(pp2, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd >= 0) {
             if (write(fd, "4000000000\n", 11) != 11) {
             }
@@ -278,7 +367,13 @@ static void test_launch(void)
     check(r == 0 && has(out, "started (pid "), "stale pid cleaned on start");
     r = run_svc(a_stop, "/o.txt", "/e.txt");
     check(r == 0, "stop after stale cleans up");
-    unlink("/tmp/inetd.pid");
+
+    /* A2-611: the suite stops and reaps every daemon it started, and the
+     * process count is back where it began on the success and the failure
+     * path alike (atexit covers an early return). */
+    reap_daemons();
+    check(count_daemon_procs() == nbefore,
+          "no leaked daemons (before/after process count)");
 }
 
 int main(int argc, char *argv[])
@@ -311,6 +406,22 @@ int main(int argc, char *argv[])
         mkdir(TDIR, 0755);
     }
     SVCBIN = argc > 1 ? argv[1] : 0;
+
+    /* A2-611: a private mkdtemp pid-file directory. The launch checks run
+     * only with a service binary, but the directory is made either way so
+     * every path that touches a pid file is inside it. */
+    {
+        char tmpl[] = "/tmp/svctest-pid-XXXXXX";
+        if (mkdtemp(tmpl)) {
+            unsigned k = 0;
+            while (tmpl[k] && k + 1 < sizeof PDIR) {
+                PDIR[k] = tmpl[k];
+                ++k;
+            }
+            PDIR[k] = '\0';
+        }
+    }
+    atexit(reap_daemons);
 
     /* defaults */
     rc_conf_defaults(&c);
@@ -361,14 +472,33 @@ int main(int argc, char *argv[])
               strcmp(pp, "/tmp/inetd.pid") == 0, "pid path = /tmp/inetd.pid");
     check(strlen(strrchr(pp, '/') + 1) <= 15, "pid basename <= 15 (ProDOS-legal)");
     check(rc_pid_path("../x", pp, sizeof pp) != 0, "pid path traversal rejected");
+    /* A2-611: the -p run-dir override. Restore the default afterwards so
+     * the checks below still see SVC_RUN_DIR. */
+    if (PDIR[0]) {
+        char q[RC_PIDPATH_MAX];
+        check(rc_set_run_dir(PDIR) == 0 && rc_pid_path("inetd", q, sizeof q) == 0 &&
+                  strncmp(q, PDIR, strlen(PDIR)) == 0,
+              "run dir override (-p)");
+        check(rc_set_run_dir("") != 0, "empty -p rejected");
+        check(rc_set_run_dir(SVC_RUN_DIR) == 0, "run dir restored");
+    }
 
     /* pid parse */
     check(rc_parse_pid("42\n", &pid) == 0 && pid == 42, "pid 42 (trailing NL)");
     check(rc_parse_pid("0", &pid) != 0, "pid 0 rejected");
     check(rc_parse_pid("-1", &pid) != 0, "pid -1 rejected");
     check(rc_parse_pid("abc", &pid) != 0, "pid abc rejected");
+#ifdef SERVICE_HOST
+    /* A2-611 / A2-610 F1: on the host a pid is a native pid_t, so any
+     * positive value is valid -- the 32767 bound is a target bound. */
+    check(rc_parse_pid("1319909\n", &pid) == 0 && pid == 1319909,
+          "pid 1319909 ok on host");
+    check(rc_parse_pid("4194304", &pid) == 0 && pid == 4194304,
+          "pid 4194304 ok on host (Linux default pid_max)");
+#else
     check(rc_parse_pid("32767", &pid) == 0 && pid == 32767, "pid 32767 ok");
-    check(rc_parse_pid("32768", &pid) != 0, "pid > 32767 rejected");
+    check(rc_parse_pid("32768", &pid) != 0, "pid > 32767 rejected (target)");
+#endif
 
     if (SVCBIN)
         test_launch();

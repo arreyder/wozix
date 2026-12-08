@@ -42,9 +42,9 @@ static const char *const service_names[] = { "vidmode", "dmesg", "timesync", "in
 static void usage(void)
 {
     fprintf(stderr,
-            "usage: service [-f /etc/rc.conf] <name> start|stop|restart|status\n"
-            "       service [-f /etc/rc.conf] list\n"
-            "       service [-f /etc/rc.conf] boot\n");
+            "usage: service [-f /etc/rc.conf] [-p piddir] <name> start|stop|restart|status\n"
+            "       service [-f /etc/rc.conf] [-p piddir] list\n"
+            "       service [-f /etc/rc.conf] [-p piddir] boot\n");
 }
 
 static int read_conf_file(const char *path, struct rc_conf *c)
@@ -136,13 +136,18 @@ static int spawn_prog(const char *path, char *const argv[], int detach, pid_t *o
         _exit(127);
     }
     close(pfd[1]);
-    r = read(pfd[0], &eb, 1);
+    /* A2-610 F2: retry on EINTR. Any other r < 0 is a launch failure,
+     * not a silent success. */
+    do {
+        r = read(pfd[0], &eb, 1);
+    } while (r < 0 && errno == EINTR);
     close(pfd[0]);
-    if (r == 1) {
+    if (r != 0) {
         int st;
         while (waitpid(c, &st, 0) < 0 && errno == EINTR) {
         }
-        errno = (int)(unsigned char)eb;
+        if (r > 0)
+            errno = (int)(unsigned char)eb;   /* exec failed */
         return -1;
     }
     if (out)
@@ -431,7 +436,15 @@ int main(int argc, char *argv[])
     for (i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "-f") == 0 && i + 1 < argc)
             conf = argv[++i];
-        else
+        else if (strcmp(argv[i], "-p") == 0 && i + 1 < argc) {
+            /* A2-611: a private pid-file directory (SVC_RUN_DIR default).
+             * The host test uses a mkdtemp dir so concurrent runs cannot
+             * race on the real /tmp/<name>.pid. */
+            if (rc_set_run_dir(argv[++i]) != 0) {
+                fprintf(stderr, "service: bad -p directory\n");
+                return 2;
+            }
+        } else
             break;
     }
     argi = i;

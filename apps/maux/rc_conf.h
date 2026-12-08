@@ -19,9 +19,28 @@
 #define SVC_RUN_DIR    "/tmp"
 #define RC_VIDMODE_MAX 8
 #define RC_HOST_MAX    64
-#define RC_PIDPATH_MAX 24
+#define RC_RUNDIR_MAX  40   /* -p override buffer (A2-611) */
+#define RC_PIDPATH_MAX 64   /* rundir + '/' + name + ".pid" */
 #define RC_LINE_MAX    160
 #define RC_NAME_MAX    11   /* 1..10 [A-Za-z0-9] */
+
+/* RC_PID_MAX: the largest pid a pid file may carry (A2-611).
+ *
+ * On the TARGET a pid is the process's RamWorks bank number --
+ * sdk/maux/include/sys/types.h:17 says so in as many words -- banks are
+ * 0..127 on a 128-bank RamWorks III (docs/dev-workstation-handoff.md:5),
+ * and the kernel SPI takes it as one byte (sdk/maux/common/posixextra.c:59
+ * casts getpid() to unsigned char). 32767 is therefore unreachable on
+ * maux and is kept
+ * as the bound, unchanged. On the HOST a pid is a native pid_t and
+ * routinely exceeds 32767 (Linux default pid_max is 4194304), so the
+ * host build accepts any positive pid_t; the bound is a target bound
+ * only (A2-610 F1). */
+#ifdef SERVICE_HOST
+#define RC_PID_MAX    2147483647L
+#else
+#define RC_PID_MAX    32767L
+#endif
 
 struct rc_conf {
     char vidmode[RC_VIDMODE_MAX];   /* "40" or "80" */
@@ -251,17 +270,35 @@ static int rc_hook_argv(const char *name, char *out[], int maxa)
 #endif
 
 /* Build "/tmp/<name>.pid" (ProDOS-legal: basename <= 15 chars). 0/-1. */
+/* The pid-file directory: SVC_RUN_DIR by default, overridable with
+ * `-p <dir>` (A2-611) so a host test can use a private directory. */
+static char rc_run_dir[RC_RUNDIR_MAX] = SVC_RUN_DIR;
+
+static int rc_set_run_dir(const char *dir)
+{
+    unsigned n;
+
+    if (!dir)
+        return -1;
+    n = (unsigned)strlen(dir);
+    if (n == 0 || n >= RC_RUNDIR_MAX)
+        return -1;
+    memcpy(rc_run_dir, dir, n + 1);
+    return 0;
+}
+
 static int rc_pid_path(const char *name, char *out, unsigned cap)
 {
     if (!rc_name_ok(name))
         return -1;
-    if ((unsigned)snprintf(out, cap, "%s/%s.pid", SVC_RUN_DIR, name) >= cap)
+    if ((unsigned)snprintf(out, cap, "%s/%s.pid", rc_run_dir, name) >= cap)
         return -1;
     return 0;
 }
 
-/* Parse a PID file body: decimal, 1..32767, trailing whitespace allowed.
- * Rejects empty, non-numeric, <= 0, > 32767, and trailing garbage. 0/-1. */
+/* Parse a PID file body: decimal, 1..RC_PID_MAX, trailing whitespace
+ * allowed. Rejects empty, non-numeric, <= 0, out of range, trailing
+ * garbage. 0/-1. */
 static int rc_parse_pid(const char *s, int *pid)
 {
     char *end;
@@ -276,7 +313,7 @@ static int rc_parse_pid(const char *s, int *pid)
         ++end;
     if (*end != '\0')
         return -1;
-    if (v <= 0 || v > 32767)
+    if (v <= 0 || v > RC_PID_MAX)
         return -1;
     *pid = (int)v;
     return 0;
