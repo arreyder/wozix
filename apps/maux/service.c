@@ -128,7 +128,10 @@ static int spawn_prog(const char *path, char *const argv[], int detach, pid_t *o
         close(pfd[0]);
         execv(path, argv);
         eb = (char)errno;
-        (void)write(pfd[1], &eb, 1);
+        /* Best effort: report why exec failed. If even this write
+         * fails the parent still sees EOF once we exit below. */
+        if (write(pfd[1], &eb, 1) != 1) {
+        }
         close(pfd[1]);
         _exit(127);
     }
