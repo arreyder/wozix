@@ -1,4 +1,4 @@
-# Bank-59 VFS patches (A2-609, A2-614, A2-622, A2-625)
+# Bank-59 VFS patches (A2-609, A2-614, A2-622, A2-625, A2-632 prep)
 
 These patches apply in order with `git am` on the VFS tree at `ef320bdc` (A2-584). They produce the Bank-59 image that `scripts/build-maux-vfs.sh` pins.
 
@@ -21,12 +21,26 @@ These patches apply in order with `git am` on the VFS tree at `ef320bdc` (A2-584
    - 12 new dispatcher HOST checks.
    - The p13 mos-sim harness builds with `MX_PATH_MAX=16`, because its C stack had run into `.bss`.
 
+9. `0009` bounds the Phase 3a write path (A2-632 prep, from the A2-625 proposal).
+   - `rw_bit_alloc` skips full bytes and gaps every 64 bits (was a per-bit
+     32-bit scan with a gap every 256 bits; EMU WRITE held I=1 59,168 cycles).
+   - `mx_flush_slot` is always-inline: one hardware-stack frame (6 B) less on
+     the evict path (static `$017E` -> `$0184`).
+   - `rw_write_inode` is a 64 B little-endian copy (was a ~2,625-cycle field
+     encode); `mx_copy64` is now shared.
+   - `mx_create` gaps after `rw_alloc_inode` and `mx_truncate` gaps before the
+     final `rw_write_inode`, splitting the CREATE/TRUNC masked stretches
+     toward the 5,500-cycle window.
+   - The p13 and minix-vfs-sim harnesses carry the `MX_PATH_MAX=16`
+     override, and all three mos-sim harnesses fail fast unless
+     `$FFF0 - __bss_end >= 600` (600 B of C stack room) from the link map.
+
 To rebuild:
 
-    git worktree add --detach ../a2-625-vfs ef320bdc
-    git -C ../a2-625-vfs am os/maux/vfs/b59-patches/*.patch
-    (cd ../a2-625-vfs && bash scripts/test-m7-vfs-e2e.sh --stage-only)
+    git worktree add --detach ../a2-632-vfs ef320bdc
+    git -C ../a2-632-vfs am os/maux/vfs/b59-patches/*.patch
+    (cd ../a2-632-vfs && bash scripts/test-m7-vfs-e2e.sh --stage-only)
 
 scripts/build-maux-vfs.sh looks for that sibling by default; set `B59WT` (or `B59_IMAGE`) to use another checkout.
 
-Expected `build/m7e2e/bank59_vfs.bin` with all eight patches: sha256 `bf8a546483e9264c201bc4a4a48d29afd3d8ab45c23e31684cb4909d13ae9185`, 36122 B. Its end is `$A47D`, which leaves 4947 B of headroom below `$B7D0`. A2-609 had two patches: `c05024e8…`, 35509 B, 5556 B free.
+Expected `build/m7e2e/bank59_vfs.bin` with all nine patches: sha256 `c5d41ff73bbddf07d9d82d93530397fe8bab091f09cfe1d924f7aba6da9624fc`, 35977 B. Its end is `$A3E5`, which leaves 5099 B of headroom below `$B7D0`. Eight patches: `bf8a5464…`, 36122 B, end `$A476`. A2-609 had two patches: `c05024e8…`, 35509 B, 5556 B free.

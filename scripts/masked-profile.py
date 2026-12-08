@@ -10,7 +10,7 @@ $C073 bank) update the mapping. A downcall runs from VRES `jsr P1_AUXCALL` ($104
 downcall, measured from its first instruction to the first instruction with
 I=0. Bank-59 code (ramrd=1 and rwbank=$3B) is attributed to the ELF symbol
 containing the PC. Prints per-downcall summaries (opcode from the VREQ write
-is the A register of the last `sta $1009` before the downcall) and a per-function cycle
+is the A/X/Y register of the last `sta/stx/sty $1009` before the downcall) and a per-function cycle
 breakdown of the longest stretches.
 """
 import argparse, bisect, gzip, subprocess, sys
@@ -70,9 +70,20 @@ for ln in op:
     except (ValueError, IndexError):
         continue
     b59 = ramrd == 1 and bank == 0x3B
-    if len(fs) > 7 and fs[7].upper() == '1009' and ' sta ' in rest \
-            and int(fs[2], 16) in OPS:
-        last_op = int(fs[2], 16)        # A = the VREQ opcode being stored
+    if len(fs) > 7 and fs[7].upper() == '1009':
+        # A2-632: VFS_MOD stores the opcode with sty (Y), so sta-only
+        # matching labelled CREATE/UNLINK as STAT. The opcode register
+        # follows the mnemonic: A for sta, X for stx, Y for sty.
+        if ' sta ' in rest:
+            op_reg = int(fs[2], 16)
+        elif ' stx ' in rest:
+            op_reg = int(fs[3], 16)
+        elif ' sty ' in rest:
+            op_reg = int(fs[4], 16)
+        else:
+            op_reg = None
+        if op_reg is not None and op_reg in OPS:
+            last_op = op_reg              # the VREQ opcode being stored
     if prev is not None and stretch is not None:
         d = cyc - prev[0]
         key = sym(prev[1]) if prev[2] else f'main ${prev[1] & 0xFF00:04X}'
