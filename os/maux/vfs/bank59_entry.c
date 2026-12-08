@@ -51,17 +51,26 @@ static void bank59_vfs_init(void)
     mx_vfs_set_copy(&g_vfs, b59_copy_in, b59_copy_out, (void *)0);
 }
 
+/* The dispatcher's translated error byte (0 = OK), read back by the pinned
+ * entry after __bank59_run returns so it can reach the caller in A with
+ * carry set, per docs/architecture/minix-v2-phase4-cutover-abi.md section 2
+ * ("carry set/clear + A = translated error byte"). It lives in a static
+ * because the entry's $00-$1F restore loop clobbers A. */
+uint8_t __bank59_ret;
+
 void __bank59_run(void)
 {
     static uint8_t ready;
+    uint8_t e;
     if (!ready) {
         bank59_vfs_init();
         ready = 1;
     }
     if (b59_copy_in((void *)0, &bank59_mbox, 0xBF10u, 16u) != 0)
         return;                     /* mailbox unreachable: leave Main as is */
-    mx_vfs_dispatch(&g_vfs, &bank59_mbox);
+    e = mx_vfs_dispatch(&g_vfs, &bank59_mbox);
     (void)b59_copy_out((void *)0, 0xBF10u, &bank59_mbox, 16u);
+    __bank59_ret = e;               /* A2-580: ABI section 2 error byte */
 }
 
 /* Pinned $0200 vector: 3-byte jmp to the body, then save $00-$1F (the
@@ -82,10 +91,16 @@ __asm__(
     "\t.endr\n"
     "\tjsr __do_init_stack\n"
     "\tjsr __bank59_run\n"
+    "\tlda __bank59_ret\n"
+    "\tpha\n"
     "\t.set i, 0\n"
     "\t.rept 32\n"
     "\tlda bank59_zp_save+i\n"
     "\tsta i\n"
     "\t.set i, i+1\n"
     "\t.endr\n"
-    "\trts\n");
+    "\tpla\n"
+    "\tcmp #0\n"
+    "\tbeq 1f\n"
+    "\tsec\n"
+    "1:\trts\n");
