@@ -116,7 +116,8 @@ boundaries are not moved; the carve shrinks pool stock by exactly 5 banks on a
   retries only, then error out and release).
 - **(c) P13 chunked cold-load preemption once `SYS_SPAWN` reads Minix
   — CORRECTED by A2-569 revalidation (this paragraph replaces the earlier
-  claim that no 0013–0015 patches exist):** P13 is real: `9c4a506`
+  claim that no 0013–0015 patches exist; port design:
+  `minix-v2-p13-vfs-port.md`):** P13 is real: `9c4a506`
   ("restartable cold spawn on loader preemption", with `fc27c54` timestamp
   bookkeeping) suspends the in-flight banked load on `SCH_SWITCH` when another
   process is runnable and resumes the same load on re-entry. The suspend/
