@@ -141,11 +141,16 @@ translated text fds 0–2) until all `count` bytes are written or an error
 occurs; on error after partial progress, `write()` returns the byte count
 already transferred and reports `-1`/`errno` (e.g. `EPIPE`) on the next call.
 maux has no kernel `O_NONBLOCK` support (`O_NONBLOCK` in `fcntl.h` is a
-compile-time flag only). Because `PRC_WRITE` writes partial room without
-waiting for `room >= req`, concurrent writers with `len > 1` can interleave
-(empirically verified in MAME for 64-byte and 200-byte records); `PIPE_BUF`
-is therefore defined as `1` (single-writer empty-pipe transfer cap is 255 B;
-raising true concurrent-writer atomicity requires a kernel change). In cc65,
+compile-time flag only). The N19 kernel patch
+(`third_party/patches/maux/0015-kernel-pipe-atomic-128.patch`) makes a write
+of `1..PIPE_BUF` bytes atomic: `PRC_WRITE` blocks on `PIPE_WR_CHAN` until
+`room >= req` (or returns `ERR_PIPE` if the last reader closes) and then
+writes all `req` bytes contiguously in one masked (`SEI`) kernel body.
+Requests larger than `PIPE_BUF` keep the streaming `min(req, room)` behavior,
+so `PIPE_BUF` is now defined as **`128`** (the largest atomic size the 255 B
+ring can guarantee without a head-of-line reservation); qualified in MAME 0.285
+(A2-467). The prior `PIPE_BUF = 1` claim was empirically verified for 64-byte
+and 200-byte records, which could interleave. In cc65,
 `maux.s` `dosys` invokes `$FF00` via `JSR` (not `JMP`) so kernel `PRC_BLCK_RTRY`
 rewinds to `JSR $FF00` rather than re-entering `dosys` with corrupted `req`,
 and maps kernel errors through `___mappederrno` so `errno` reflects POSIX

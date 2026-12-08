@@ -11,11 +11,14 @@
 #ifndef LINE_MAX
 #define LINE_MAX 256
 #endif
-/* maux pipe rings hold at most 255 bytes and PRC_WRITE writes min(req, room)
- * whenever room > 0 rather than blocking until room >= req; concurrent writers
- * with len > 1 can interleave, so only 1-byte writes are strictly atomic. */
+/* N19 (third_party/patches/maux/0015-kernel-pipe-atomic-128.patch): the
+ * patched kernel makes any write of 1..PIPE_BUF bytes atomic -- it blocks
+ * until room >= req (or returns ERR_PIPE if the last reader closes) and then
+ * writes all req bytes contiguously in one masked kernel body. Requests
+ * larger than PIPE_BUF keep the streaming min(req, room) behavior. Qualified
+ * in MAME 0.285 (A2-467). */
 #ifndef PIPE_BUF
-#define PIPE_BUF 1
+#define PIPE_BUF 128
 #endif
 #ifndef OPEN_MAX
 #define OPEN_MAX 8
