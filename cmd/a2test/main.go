@@ -875,6 +875,7 @@ func runEmu(reportPath string, jobs int, only string) int {
 		available := append(slices.Clone(emuCases), netdTransportSmoke())
 		available = append(available, conditionCases()...)
 		available = append(available, mauxMinixCase())
+		available = append(available, mauxMinixRWCase())
 		names := strings.Split(only, ",")
 		for _, c := range available {
 			if slices.Contains(names, c.Name) {
@@ -1605,6 +1606,53 @@ func mauxByeCase() emuCase {
 			}
 			if !rows["bye-alive"] {
 				bad = append(bad, "shell did not answer after bye (no BYE-ALIVE row)")
+			}
+			return bad
+		}}
+}
+
+// mauxMinixRWCase (A2-625): the read-write Minix mount (maux patches 0021 +
+// 0022, VFS b59-patches through 0008) on the same card. Writes a new file
+// with a redirect (CREATE, OPEN, SET_EOF 0, WRITE, CLOSE) and reads it back,
+// copies the ProDOS /bin/sh onto the mount and cksums the copy, truncates and
+// rewrites an existing file through a redirect, removes the new file, and
+// checks ProDOS still reads and writes in the same session. Post then runs
+// scripts/check-minix-rw-run.py on the run's unit 2: both fscks clean and
+// every file's bytes as expected. Opt-in by name (-only maux-minix-rw). STK
+// taps as in maux-minix, for the write path's stack high-water mark.
+func mauxMinixRWCase() emuCase {
+	return emuCase{Name: "maux-minix-rw", Frames: 15000, Disk: "build/disks/maux-minix-card.hdv", Profile: "target",
+		Env: []string{"A2_CAPS=off", "A2_KEY_DELAY=1500", "A2_POST_FRAMES=1500",
+			"A2_TIMELINE_BOOT=1", "A2_TIMELINE_REGISTERS=1", "A2_TIMELINE=STK:0140:C0",
+			// instruction trace over the first writes (CREATE/OPEN/SET_EOF/
+			// WRITE/CLOSE, the read-back, cp's start) for the masked stretches
+			"A2_PROFILE=/work/build/emu/maux-minix-rw/trace.log",
+			"A2_PROFILE_START=frame:2700", "A2_PROFILE_STOP=frame:4300"},
+		Keys: "cat /mnt/MINIX/HELLO\r{w:400}cksum /mnt/MINIX/BIN/MID.BIN\r{w:900}" +
+			"echo x > /mnt/MINIX/NEW\r{w:600}cat /mnt/MINIX/NEW\r{w:300}" +
+			"cp /bin/sh /mnt/MINIX/SH.CP\r{w:4000}cksum /mnt/MINIX/SH.CP\r{w:3000}" +
+			"echo trunc > /mnt/MINIX/HELLO\r{w:600}cat /mnt/MINIX/HELLO\r{w:300}" +
+			"rm /mnt/MINIX/NEW\r{w:400}cat /mnt/MINIX/NEW\r{w:300}" +
+			"echo PRODOS-OK > /tmp/p; cat /tmp/p\r{w:400}echo RW-DONE\r",
+		Post: func(r *emu.Result) []string {
+			txt := r.ScreenText()
+			var bad []string
+			for _, want := range []string{
+				"hello from pdcp",
+				"3071606712 10240 /mnt/MINIX/BIN/MID.BIN",
+				"1483591091 37647 /mnt/MINIX/SH.CP",
+				"trunc",
+				"cat: cannot open /mnt/MINIX/NEW",
+				"PRODOS-OK",
+				"RW-DONE",
+			} {
+				if !strings.Contains(txt, want) {
+					bad = append(bad, "screen lacks "+want)
+				}
+			}
+			out, err := exec.Command("python3", "-B", "scripts/check-minix-rw-run.py", r.OutDir).CombinedOutput()
+			if err != nil {
+				bad = append(bad, "unit-2 host check failed:\n"+string(out))
 			}
 			return bad
 		}}
