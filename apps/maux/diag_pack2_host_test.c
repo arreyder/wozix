@@ -85,6 +85,92 @@ static void test_sscstat(void)
           "ssc: all eight status bits decode");
 }
 
+/* --- A2-654 live-link safety: an accessor recorder proves which ACIA offsets
+ *     the probe touches, without any I/O. --- */
+struct rec {
+    int reads[4];      /* per offset */
+    int order[8];      /* offsets in call order */
+    int n;
+    unsigned char val[4];
+};
+
+static unsigned char rec_rd(void *ctx, int off)
+{
+    struct rec *r = (struct rec *)ctx;
+    r->reads[off]++;
+    r->order[r->n++] = off;
+    return r->val[off];
+}
+
+static int rec_stats_ok(void *ctx, unsigned *a, unsigned *b, unsigned *c)
+{
+    (void)ctx;
+    *a = 1; *b = 2; *c = 3;
+    return 0;
+}
+
+static int rec_stats_fail(void *ctx, unsigned *a, unsigned *b, unsigned *c)
+{
+    (void)ctx; (void)a; (void)b; (void)c;
+    return -1;
+}
+
+static void test_live_safe(void)
+{
+    struct rec r;
+    struct ssc_probe p;
+    int slot, want, force, used;
+
+    memset(&r, 0, sizeof r);
+    r.val[SSC_OFF_STATUS] = 0x88;
+    r.val[SSC_OFF_COMMAND] = 0x0B;
+    r.val[SSC_OFF_CONTROL] = 0x1E;
+
+    ssc_probe_run(rec_rd, &r, 0, rec_stats_ok, NULL, &p);
+    check(r.reads[SSC_OFF_DATA] == 0, "live: default mode never reads the receive register");
+    check(r.reads[SSC_OFF_STATUS] == 0, "live: default mode never reads the status register");
+    check(r.reads[SSC_OFF_COMMAND] == 1 && r.reads[SSC_OFF_CONTROL] == 1,
+          "live: default mode reads exactly the two passive registers");
+    check(r.n == 2 && r.order[0] == SSC_OFF_CONTROL && r.order[1] == SSC_OFF_COMMAND,
+          "live: default mode reads control then command");
+    check(p.have_status == 0, "live: default mode reports no status sample");
+    check(p.command == 0x0B && p.control == 0x1E, "live: passive registers decoded");
+    check(p.have_stats == 1 && p.irqs == 1 && p.overruns == 2 && p.drops == 3,
+          "live: counters come from net_serial_stats");
+
+    memset(&r, 0, sizeof r);
+    r.val[SSC_OFF_STATUS] = 0x88;
+    ssc_probe_run(rec_rd, &r, 1, rec_stats_ok, NULL, &p);
+    check(r.reads[SSC_OFF_DATA] == 0, "live: even --raw-status never reads the receive register");
+    check(r.reads[SSC_OFF_STATUS] == 1, "live: --raw-status reads status once");
+    check(p.have_status == 1 && p.status == 0x88, "live: --raw-status records the sample");
+
+    memset(&r, 0, sizeof r);
+    ssc_probe_run(rec_rd, &r, 1, rec_stats_fail, NULL, &p);
+    check(p.have_stats == 0, "live: a failing stats call leaves have_stats clear");
+
+    check(ssc_status_allowed(0, 0) == 1, "live: passive default needs no confirmation");
+    check(ssc_status_allowed(1, 0) == 0, "live: --raw-status alone is refused");
+    check(ssc_status_allowed(1, 1) == 1, "live: --raw-status with --force is allowed");
+
+    slot = 9; want = 0; force = 0;
+    used = ssc_parse_arg("-s", "3", &slot, &want, &force);
+    check(used == 2 && slot == 3, "arg: -s 3 selects slot 3");
+    slot = 9;
+    check(ssc_parse_arg("-s", "0", &slot, &want, &force) == -1 && slot == 9, "arg: -s 0 rejected");
+    check(ssc_parse_arg("-s", "8", &slot, &want, &force) == -1, "arg: -s 8 rejected");
+    check(ssc_parse_arg("-s", "12", &slot, &want, &force) == -1, "arg: -s 12 rejected");
+    check(ssc_parse_arg("-s", NULL, &slot, &want, &force) == -1, "arg: -s without a value rejected");
+    check(ssc_parse_arg("-s", "2x", &slot, &want, &force) == -1, "arg: -s 2x rejected");
+    slot = 9; want = 0; force = 0;
+    check(ssc_parse_arg("--raw-status", NULL, &slot, &want, &force) == 1 && want == 1,
+          "arg: --raw-status sets the flag");
+    check(ssc_parse_arg("--force", NULL, &slot, &want, &force) == 1 && force == 1,
+          "arg: --force sets the flag");
+    check(ssc_parse_arg("--bogus", NULL, &slot, &want, &force) == -1, "arg: unknown option rejected");
+    check(ssc_parse_arg("path", NULL, &slot, &want, &force) == 0, "arg: a positional is not an option");
+}
+
 static void test_ramtest(void)
 {
     unsigned char buf[1024];
@@ -164,6 +250,7 @@ static void test_blkbench(void)
 int main(void)
 {
     test_sscstat();
+    test_live_safe();
     test_ramtest();
     test_blkbench();
     printf("diag_pack2: %d checks, %d failures\n", checks, fails);

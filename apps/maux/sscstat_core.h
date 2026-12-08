@@ -139,4 +139,106 @@ static inline int ssc_fmt_status(unsigned st, char *out, unsigned int cap)
     return (int)used;
 }
 
+/* ---- live-link safety (A2-654) ----
+ *
+ * The 6551 is not a passive device. Reading the receive-data register consumes
+ * a pending byte and clears RDRF, and reading the status register clears the
+ * IRQ flag. Slot 2 (and any slot the kernel picked) carries the maux gateway /
+ * serial link, whose receiver is IRQ-driven (kernel maux patch 0005), so a
+ * diagnostic that pokes those two offsets can steal a byte or make the ISR
+ * miss an edge on the very link it is inspecting.
+ *
+ * The probe therefore goes through an accessor shim: the core asks for one
+ * register offset at a time, and the default path requests only the two
+ * side-effect-free registers (command and control). The host tests pass a
+ * recorder as the accessor and assert exactly which offsets were touched.
+ */
+
+/* ACIA window offsets, named so a reader cannot mistake them. */
+#define SSC_OFF_DATA    0   /* RXD -- destructive; never read by sscstat */
+#define SSC_OFF_STATUS  1   /* reading clears the IRQ flag */
+#define SSC_OFF_COMMAND 2   /* side-effect free */
+#define SSC_OFF_CONTROL 3   /* side-effect free */
+
+typedef unsigned char (*ssc_rd)(void *ctx, int off);
+typedef int (*ssc_stats)(void *ctx, unsigned *irqs, unsigned *overruns, unsigned *drops);
+
+struct ssc_probe {
+    unsigned control, command;   /* always read (no side effects) */
+    unsigned status;             /* valid only when have_status */
+    int have_status;
+    int have_stats;
+    unsigned irqs, overruns, drops;
+};
+
+/* Read the two passive registers, optionally the status register, and always
+ * the gateway counters. Never touches SSC_OFF_DATA. */
+static inline void ssc_probe_run(ssc_rd rd, void *ctx, int read_status,
+                                 ssc_stats st, void *stctx, struct ssc_probe *p)
+{
+    unsigned a = 0, b = 0, c = 0;
+
+    p->have_status = 0;
+    p->have_stats = 0;
+    p->status = 0;
+    p->irqs = p->overruns = p->drops = 0;
+    p->control = rd(ctx, SSC_OFF_CONTROL);
+    p->command = rd(ctx, SSC_OFF_COMMAND);
+    if (read_status) {
+        p->status = rd(ctx, SSC_OFF_STATUS);
+        p->have_status = 1;
+    }
+    if (st && st(stctx, &a, &b, &c) == 0) {
+        p->have_stats = 1;
+        p->irqs = a;
+        p->overruns = b;
+        p->drops = c;
+    }
+}
+
+/* A status-register read is only allowed with an explicit confirmation: the
+ * gateway's ACIA slot is chosen by the kernel (net.c's serial_call(NET_INIT)
+ * returns it) and is not exposed to userland, so sscstat cannot know whether
+ * the slot in hand is the live link. */
+static inline int ssc_status_allowed(int want_status, int force)
+{
+    return !want_status || force;
+}
+
+/* Parse one argument. Returns the number of argv entries consumed (1 or 2),
+ * 0 when the argument is not an option, and -1 on an unknown or malformed
+ * one. `next` is the following argv entry (or NULL). */
+static inline int ssc_parse_arg(const char *arg, const char *next, int *slot,
+                                int *want_status, int *force)
+{
+    if (strcmp(arg, "-s") == 0) {
+        unsigned long v = 0;
+        const char *p = next;
+        if (!p || !*p)
+            return -1;
+        for (; *p; p++) {
+            if (*p < '0' || *p > '9')
+                return -1;
+            v = v * 10UL + (unsigned long)(*p - '0');
+            if (v > 7)
+                return -1;
+        }
+        if (v < 1)
+            return -1;
+        *slot = (int)v;
+        return 2;
+    }
+    if (strcmp(arg, "--raw-status") == 0) {
+        *want_status = 1;
+        return 1;
+    }
+    if (strcmp(arg, "--force") == 0) {
+        *force = 1;
+        return 1;
+    }
+    if (arg[0] == '-' && arg[1])
+        return -1;
+    return 0;
+}
+
 #endif /* SSCSTAT_CORE_H */
