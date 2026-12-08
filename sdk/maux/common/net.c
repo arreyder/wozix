@@ -47,7 +47,8 @@ static unsigned char synced;
 /* P14: grant 2 reply-byte credits per burst (default). The 6551 tolerates two
  * unserviced bytes (shift + data register), and <= 4 in flight is far below the
  * 192 B SER_HIWATER, so two contiguous reply bytes cannot overrun while halving
- * the round-trip turn count. net_set_reply_window still clamps to 1..8. */
+ * the round-trip turn count. net_set_reply_window clamps to 1..2 so the
+ * gateway invariant window <= MaxCredit is structural. */
 static unsigned char reply_window = 2;
 static unsigned char read_limit = MAX_READ;
 static unsigned stream_timeout = STREAM_TIMEOUT;
@@ -411,7 +412,7 @@ void net_set_timeout(unsigned ticks)
 
 int net_set_reply_window(unsigned char credits)
 {
-    if (!credits || credits > MAX_REPLY_WINDOW) {
+    if (!credits || credits > 2) { /* <= the gateway's MaxCredit (6551 tolerance) */
         errno = EINVAL;
         return -1;
     }

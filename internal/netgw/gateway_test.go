@@ -692,7 +692,7 @@ func TestServeCounterGateReleasesBurst(t *testing.T) {
 	if _, err := apple.Write(Encode(Frame{Svc: SvcNet, Pid: 1, Seq: 1, Cmd: CmdHello})); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := apple.Write([]byte{XOFF, Credit, Credit, Credit}); err != nil {
+	if _, err := apple.Write([]byte{XOFF, Credit, Credit}); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(60 * time.Millisecond)
@@ -700,14 +700,14 @@ func TestServeCounterGateReleasesBurst(t *testing.T) {
 	if _, err := apple.Write([]byte{XON}); err != nil {
 		t.Fatal(err)
 	}
-	drainBytes(t, apple, 3)
-	assertNoByte(t, apple, 40*time.Millisecond) // exactly 3 credits -> no 4th byte
+	drainBytes(t, apple, 2)
+	assertNoByte(t, apple, 40*time.Millisecond) // exactly 2 credits -> no 3rd byte
 }
 
-// TestServeCounterGateBoundsStaleCredits: a flood of idle credits is capped at
-// MaxCredit so a stale accumulation cannot burst.
-func TestServeCounterGateBoundsStaleCredits(t *testing.T) {
-	apple := servePipe(t, Config{Policy: local, MaxCredit: 4})
+// TestServeCounterGateBoundsStaleCreditsAtTwo: a flood of idle credits is
+// capped at the default MaxCredit (2) so a stale accumulation cannot burst.
+func TestServeCounterGateBoundsStaleCreditsAtTwo(t *testing.T) {
+	apple := servePipe(t, Config{Policy: local})
 	for i := 0; i < 100; i++ {
 		if _, err := apple.Write([]byte{Credit}); err != nil {
 			t.Fatal(err)
@@ -716,8 +716,8 @@ func TestServeCounterGateBoundsStaleCredits(t *testing.T) {
 	if _, err := apple.Write(Encode(Frame{Svc: SvcNet, Pid: 1, Seq: 1, Cmd: CmdHello})); err != nil {
 		t.Fatal(err)
 	}
-	drainBytes(t, apple, 4)
-	assertNoByte(t, apple, 40*time.Millisecond) // capped: no unbounded burst
+	drainBytes(t, apple, 2)
+	assertNoByte(t, apple, 40*time.Millisecond) // capped at 2: no unbounded burst
 }
 
 // TestServeCounterGateDropsCreditsOnSupersede: a new request drops the credits

@@ -124,8 +124,9 @@ type Config struct {
 	DialTimeout  time.Duration // (10s)
 	WriteTimeout time.Duration // bound a stalled remote TCP write (30s)
 	// MaxCredit bounds how many reply-byte credits a paused or idle client may
-	// bank before they are dropped. The SDK grants 1..8 at once, so 8 lets a
-	// full window through while capping a stale accumulation (P14).
+	// bank before they are dropped. 2 is the 6551's contiguous-burst tolerance
+	// (shift + data register; <=4 in flight is far below the 192 B SER_HIWATER),
+	// so window <= MaxCredit stays structurally overrun-safe (P14).
 	MaxCredit int
 	RootCAs   *x509.CertPool
 	Log       func(string, ...any)
@@ -154,7 +155,7 @@ func (c *Config) defaults() {
 		c.WriteTimeout = 30 * time.Second
 	}
 	if c.MaxCredit == 0 {
-		c.MaxCredit = 8
+		c.MaxCredit = 2
 	}
 }
 
