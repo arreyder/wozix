@@ -17,6 +17,17 @@ set -eu
 # scripts export it the same way (A2-599 observation).
 export GOFLAGS="${GOFLAGS:--buildvcs=false}"
 REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
+
+# A2-640: several suites below build Go tools. The default Go build cache
+# lives under $HOME, which is read-only in the lab sandbox, so default it
+# (and the module cache) into the ignored build/ tree unless the caller
+# already set them (explicit env still wins, as with GOFLAGS elsewhere).
+export GOCACHE="${GOCACHE:-$REPO_ROOT/build/gocache}"
+export GOPATH="${GOPATH:-$REPO_ROOT/build/gopath}"
+# Worktrees nested in the hg-managed repos root confuse Go's VCS stamping
+# (go build fails with "multiple VCS detected"); the tools built here need
+# no stamping, so default it off (explicit GOFLAGS still wins).
+export GOFLAGS="${GOFLAGS:--buildvcs=false}"
 A2_SERIAL_LOCK=$(mktemp "${TMPDIR:-/tmp}/a2-host-scripts-lock.XXXXXX")
 export A2_SERIAL_LOCK
 trap 'rm -f "$A2_SERIAL_LOCK"' EXIT INT TERM
