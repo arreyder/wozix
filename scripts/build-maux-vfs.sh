@@ -25,13 +25,14 @@ O="$ROOT/build/maux-vfs"
 MP="$ROOT/third_party/src/maux-patched"
 LST="$MP/build/MAUXPLAY.SYSTEM_Output.txt"
 VFSWT="${VFSWT:-~/wozix/a2-587-vfs}"
-# A2-609: the Bank-59 image now comes from the VFS tree with
+# A2-609/A2-614: the Bank-59 image comes from the VFS tree with
 # os/maux/vfs/b59-patches applied on f16211d6 (zone-cache LRU fix and the
-# remount flush). The Minix data image is unchanged from A2-603.
-B59WT="${B59WT:-~/wozix/a2-609-vfs}"
+# remount flush; 0003 interrupt gaps; 0004 entry init). The Minix data image is unchanged
+# from A2-603.
+B59WT="${B59WT:-~/wozix/a2-614-vfs}"
 B59_IMAGE="${B59_IMAGE:-$B59WT/build/m7e2e/bank59_vfs.bin}"
 MINIX_IMAGE="${MINIX_IMAGE:-$VFSWT/build/m7e2e/minix.po}"
-B59_SHA="${B59_SHA:-c05024e87eeec493a836d9ef7a962aa1b3bedcc02a8a0b1ce59dc294f31a446e}"
+B59_SHA="${B59_SHA:-c532a9e79857d44f651c21c47c5afbe81c8b9490f63fb26c5324b4570dc77ab0}"
 CARD="$ROOT/build/disks/maux-minix-card.hdv"
 
 [[ -f $LST ]] || { echo "build-maux-vfs: run os/maux/build.sh patched first" >&2; exit 1; }
@@ -75,6 +76,17 @@ done
     vfsmaux.o vfsp1_asm.o spblk.o )
 sed -n '/^Segment list/,/^Exports list/p' "$O/vfsmaux.map" | grep -E '^[A-Z]' | sed 's/^/  /'
 for f in VRES VBOOT; do echo "$f: $(stat -c %s "$O/$f") B sha256 $(sha256sum "$O/$f" | cut -d' ' -f1)"; done
+# A2-614 (N7): headroom of the two fixed windows (ld65 fails on overflow).
+python3 -B - "$O/vfsmaux.map" <<'PY'
+import re, sys
+segs = {m.group(1): (int(m.group(2), 16), int(m.group(3), 16))
+        for m in re.finditer(r'^(\w+)\s+([0-9A-F]{6})\s+([0-9A-F]{6})\s+[0-9A-F]{6}\s+\d+$',
+                             open(sys.argv[1]).read(), re.M)}
+for win, lo, hi, names in (("VRES", 0x1000, 0x12FF, ("VHDR", "CODE", "DATA")),
+                           ("VBOOT", 0x0800, 0x09FF, ("VBOOT", "SPBOOT", "VFSBOOT"))):
+    end = max(segs[n][1] for n in names if n in segs)
+    print(f"{win} window ${lo:04X}-${hi:04X}: last byte ${end:04X}, {hi - end} B free")
+PY
 
 # the card
 cp build/disks/maux-patched.po "$O/unit1.po"
