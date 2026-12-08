@@ -155,17 +155,27 @@ double-indirect structurally (shared walker, depth-parameterized).
   failure of the second half the zone is marked suspect and the VFS retries the
   pair (higher layers see either old or new zone, never a half — enforced by
   write-ordering, not by hardware).
+- Block bounds rule (A2-550 finding 4 — normative): the VFS MUST bound every
+  block number by the superblock (`s_zones`) before issuing I/O. Firmware does
+  not enforce the device size (MAME-confirmed: a2sd accepted block 65,535 on a
+  65,535-block image). `mx_zone_at` and every `read_blk512`/`write_blk512`
+  call site clamps or rejects `zone >= s_zones`; the bitmap allocator never
+  hands out out-of-range zones by construction, and the check is the backstop
+  for hostile images.
 
 ### 2.6 SmartPort entry protocol (normative for the driver)
 
-- Entry: `JSR $Cn00`, where `n` = slot+8 (`$CnFF` = Pascal entry; `$Cn00` =
-  SmartPort entry). The 3-byte dispatch header at `$Cn00` jumps past `$CnFF`;
-  the driver calls `$Cn00` and passes the standard SmartPort parameter block
-  (call number, unit number, buffer pointer, block number).
+- Entry: the SmartPort entry point is `$Cn00 + ($CnFF) + 3`, where `n` =
+  slot+8 (A2-550 MAME-confirmed: a2sd resolves to `$C775`; the 3-byte dispatch
+  header at `$Cn00` jumps past the `$CnFF` Pascal entry — do NOT `JSR $Cn00`
+  directly). The driver passes the standard SmartPort parameter block (call
+  number, unit number, buffer pointer, block number).
 - Call numbers used: `STATUS $00`, `READ $01`, `WRITE $02`. `FORMAT`/`INIT`/
   `CONTROL` are never issued by the VFS.
-- Unit numbering is per-firmware: unit 0 = first drive. The driver takes the
-  unit from the mount table (Phase 0: unit 0 of slot 7; multi-unit in Phase 2).
+- Unit numbering: unit 0 is the SmartPort **host** (STATUS reports the device
+  count); **devices start at unit 1** (A2-550 MAME-confirmed). The driver takes
+  the unit from the mount table (Phase 0: unit 1 of slot 7 = Minix v2 root;
+  multi-unit in Phase 2). Corrects the earlier "unit 0 = first drive" wording.
 - Compatibility set (must-boot on all): **A2SD, A2Pico, A2FPGA, CFFA3000, Floppy
   Emu (SmartPort mode), FujiNet**. Common denominator: STATUS/READ/WRITE with
   512 B blocks; FORMAT/INIT are never issued by the VFS (provisioning is a host
