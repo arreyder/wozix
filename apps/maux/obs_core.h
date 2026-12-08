@@ -73,7 +73,7 @@ static inline void obs_cpu_split(uint32_t dt, uint32_t didle, uint32_t dkern, ob
 }
 
 /* Unsigned decimal, no padding. Returns the length written (never >= cap). */
-static inline unsigned obs_fmt_u32(char *buf, unsigned cap, uint32_t v)
+static __attribute__((noinline)) unsigned obs_fmt_u32(char *buf, unsigned cap, uint32_t v)
 {
     char tmp[10];
     unsigned n = 0, i;
@@ -93,7 +93,7 @@ static inline unsigned obs_fmt_u32(char *buf, unsigned cap, uint32_t v)
 }
 
 /* Hundredths of a second as "S.CC" (e.g. 150 -> "1.50"). */
-static inline unsigned obs_fmt_cs(char *buf, unsigned cap, uint32_t cs)
+static __attribute__((noinline)) unsigned obs_fmt_cs(char *buf, unsigned cap, uint32_t cs)
 {
     char whole[12];
     unsigned n = obs_fmt_u32(whole, sizeof whole, cs / 100u);

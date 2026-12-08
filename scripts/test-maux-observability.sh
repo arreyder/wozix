@@ -11,11 +11,13 @@
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# A2-634: shared fresh-checkout preflight (build/, GOFLAGS, toolchain, absolute
+# Makefile targets). See scripts/lib/stage-preflight.sh.
+. "$ROOT/scripts/lib/stage-preflight.sh"
+stage_preflight_env "$ROOT" || exit 1
 STAGE=0
 [ "${1:-}" = "--stage-only" ] && STAGE=1
-# The compiler-stamp and pattern rules write into build/ before any recipe
-# creates it, so make it first (a fresh checkout has no build/).
-mkdir -p "$ROOT/build/reports"
+
 LOG="$ROOT/build/reports/maux-observability.log"
 : > "$LOG"
 
@@ -32,12 +34,13 @@ case "$TAIL" in
 *) say "test-maux-observability: core unit test failed"; exit 1 ;;
 esac
 
-mkdir -p "$ROOT/build"
 say "== target build (LLVM-MOS, maux-llvm pattern rule) =="
 # The Makefile's $(BIN) is absolute (ROOT := $(abspath .)), so the target must
 # be spelled absolutely or make reports "No rule to make target".
-make "$ROOT/build/bin/maux-llvm/utime.bin" "$ROOT/build/bin/maux-llvm/iotop.bin" \
-    >>"$LOG" 2>&1
+# stage_make resolves the target under build/, i.e. the absolute spelling
+# $(BIN) requires (ROOT := $(abspath .) makes $(BIN)/bin absolute).
+stage_make bin/maux-llvm/utime.bin >>"$LOG" 2>&1
+stage_make bin/maux-llvm/iotop.bin >>"$LOG" 2>&1
 for tool in utime iotop; do
     BIN="$ROOT/build/bin/maux-llvm/$tool.bin"
     MAP="$ROOT/build/bin/maux-llvm/$tool.map"

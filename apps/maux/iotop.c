@@ -52,8 +52,6 @@ static int obs_snapshot(obs_snap *o)
     o->mli_writes = (uint32_t)k.mli_writes;
     o->pipe_reads = (uint32_t)k.pipe_reads;
     o->pipe_writes = (uint32_t)k.pipe_writes;
-    o->spawns = (uint16_t)k.spawns;
-    o->forks = (uint16_t)k.forks;
     o->banks_total = k.banks_total;
     o->banks_free = k.banks_free;
     o->banks_lazy = k.banks_lazy;
@@ -63,7 +61,6 @@ static int obs_snapshot(obs_snap *o)
     o->oft_max = k.oft_max;
     o->pipes_used = k.pipes_used;
     o->pipes_max = k.pipes_max;
-    o->timer_mode = k.timer_mode;
     return 0;
 }
 
@@ -105,6 +102,7 @@ int main(int argc, char *argv[])
 {
     unsigned long secs = 1;
     uint32_t count = 0, iter = 0;
+    char num[12];
     int batch = 0, no_proc = 0;
     obs_snap prev, cur;
     obs_proc procs[OBS_PROC_MAX], sample[OBS_PROC_MAX];
@@ -120,32 +118,35 @@ int main(int argc, char *argv[])
         } else if (strcmp(a, "-d") == 0 && i + 1 < argc) {
             uint32_t v;
             if (obs_parse_pos(argv[++i], &v) != 0) {
-                fprintf(stderr, "iotop: -d needs a positive whole number of seconds\n");
+                fputs("iotop: -d needs a positive whole number of seconds\n", stderr);
                 return 2;
             }
             secs = v;
         } else if (strcmp(a, "-n") == 0 && i + 1 < argc) {
             if (obs_parse_pos(argv[++i], &count) != 0) {
-                fprintf(stderr, "iotop: -n needs a positive sample count\n");
+                fputs("iotop: -n needs a positive sample count\n", stderr);
                 return 2;
             }
         } else if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
-            fprintf(stderr, "usage: iotop [-d secs] [-n count] [-b] [-p]\n");
+            fputs("usage: iotop [-d secs] [-n count] [-b] [-p]\n", stderr);
             return 0;
         } else {
-            fprintf(stderr, "iotop: unknown argument %s\n"
-                            "usage: iotop [-d secs] [-n count] [-b] [-p]\n", a);
+            fputs("iotop: unknown argument: ", stderr);
+            fputs(a, stderr);
+            fputs("\nusage: iotop [-d secs] [-n count] [-b] [-p]\n", stderr);
             return 2;
         }
     }
 
     if (obs_snapshot(&prev) < 0) {
-        fprintf(stderr, "iotop: SYS_KSTAT unavailable (%s); no counters to show\n",
-                strerror(errno));
+        fputs("iotop: SYS_KSTAT unavailable (errno ", stderr);
+        obs_fmt_u32(num, sizeof num, (uint32_t)errno);
+        fputs(num, stderr);
+        fputs("); no counters to show\n", stderr);
         return 1;
     }
     if (!batch)
-        printf("\033[2J\033[H");
+        fputs("\033[2J\033[H", stdout);
 
     for (;;) {
         char row[640], table[4096];
@@ -164,7 +165,10 @@ int main(int argc, char *argv[])
                 sleep((unsigned)secs);
         }
         if (iter > 0 && obs_snapshot(&cur) < 0) {
-            fprintf(stderr, "iotop: SYS_KSTAT went away (%s)\n", strerror(errno));
+            fputs("iotop: SYS_KSTAT went away (errno ", stderr);
+            obs_fmt_u32(num, sizeof num, (uint32_t)errno);
+            fputs(num, stderr);
+            fputs(")\n", stderr);
             return 1;
         }
 
