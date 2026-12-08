@@ -649,3 +649,101 @@ func TestServeCreditAndUnsentAccounting(t *testing.T) {
 		t.Fatalf("expected non-zero PendingUnsent from superseded and closed partial replies: %+v", s)
 	}
 }
+
+// ---- P14 counter-gate tests -------------------------------------------------
+
+func servePipe(t *testing.T, cfg Config) net.Conn {
+	t.Helper()
+	g := newGW(t, cfg)
+	apple, gw := net.Pipe()
+	done := make(chan struct{})
+	go func() { defer close(done); g.Serve(gw) }()
+	t.Cleanup(func() { apple.Close(); <-done })
+	return apple
+}
+
+func drainBytes(t *testing.T, apple net.Conn, n int) []byte {
+	t.Helper()
+	out := make([]byte, 0, n)
+	var buf [1]byte
+	for i := 0; i < n; i++ {
+		apple.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, err := io.ReadFull(apple, buf[:]); err != nil {
+			t.Fatalf("reply byte %d/%d: %v", i+1, n, err)
+		}
+		out = append(out, buf[0])
+	}
+	return out
+}
+
+func assertNoByte(t *testing.T, apple net.Conn, d time.Duration) {
+	t.Helper()
+	apple.SetReadDeadline(time.Now().Add(d))
+	var b [1]byte
+	if _, err := apple.Read(b[:]); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("unexpected byte %02x (err %v)", b[0], err)
+	}
+}
+
+// TestServeCounterGateReleasesBurst: credits banked while paused must each
+// release one reply byte (the old boolean collapsed the burst to one).
+func TestServeCounterGateReleasesBurst(t *testing.T) {
+	apple := servePipe(t, Config{Policy: local})
+	if _, err := apple.Write(Encode(Frame{Svc: SvcNet, Pid: 1, Seq: 1, Cmd: CmdHello})); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := apple.Write([]byte{XOFF, Credit, Credit, Credit}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(60 * time.Millisecond)
+	assertNoByte(t, apple, 40*time.Millisecond) // paused: nothing leaves
+	if _, err := apple.Write([]byte{XON}); err != nil {
+		t.Fatal(err)
+	}
+	drainBytes(t, apple, 3)
+	assertNoByte(t, apple, 40*time.Millisecond) // exactly 3 credits -> no 4th byte
+}
+
+// TestServeCounterGateBoundsStaleCredits: a flood of idle credits is capped at
+// MaxCredit so a stale accumulation cannot burst.
+func TestServeCounterGateBoundsStaleCredits(t *testing.T) {
+	apple := servePipe(t, Config{Policy: local, MaxCredit: 4})
+	for i := 0; i < 100; i++ {
+		if _, err := apple.Write([]byte{Credit}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := apple.Write(Encode(Frame{Svc: SvcNet, Pid: 1, Seq: 1, Cmd: CmdHello})); err != nil {
+		t.Fatal(err)
+	}
+	drainBytes(t, apple, 4)
+	assertNoByte(t, apple, 40*time.Millisecond) // capped: no unbounded burst
+}
+
+// TestServeCounterGateDropsCreditsOnSupersede: a new request drops the credits
+// banked for the superseded reply.
+func TestServeCounterGateDropsCreditsOnSupersede(t *testing.T) {
+	apple := servePipe(t, Config{Policy: local})
+	req := Encode(Frame{Svc: SvcNet, Pid: 1, Seq: 1, Cmd: CmdHello})
+	if _, err := apple.Write(req); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := apple.Write([]byte{XOFF, Credit, Credit}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(60 * time.Millisecond)
+	if _, err := apple.Write(req); err != nil { // supersede
+		t.Fatal(err)
+	}
+	time.Sleep(60 * time.Millisecond)
+	if _, err := apple.Write([]byte{XON}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(60 * time.Millisecond)
+	assertNoByte(t, apple, 40*time.Millisecond) // stale credits dropped
+	if _, err := apple.Write([]byte{Credit}); err != nil {
+		t.Fatal(err)
+	}
+	drainBytes(t, apple, 1)
+	assertNoByte(t, apple, 40*time.Millisecond)
+}

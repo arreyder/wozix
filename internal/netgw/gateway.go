@@ -123,8 +123,12 @@ type Config struct {
 	IdleTimeout  time.Duration // close a connection nobody asked about for this long (120s)
 	DialTimeout  time.Duration // (10s)
 	WriteTimeout time.Duration // bound a stalled remote TCP write (30s)
-	RootCAs      *x509.CertPool
-	Log          func(string, ...any)
+	// MaxCredit bounds how many reply-byte credits a paused or idle client may
+	// bank before they are dropped. The SDK grants 1..8 at once, so 8 lets a
+	// full window through while capping a stale accumulation (P14).
+	MaxCredit int
+	RootCAs   *x509.CertPool
+	Log       func(string, ...any)
 }
 
 func (c *Config) defaults() {
@@ -148,6 +152,9 @@ func (c *Config) defaults() {
 	}
 	if c.WriteTimeout == 0 {
 		c.WriteTimeout = 30 * time.Second
+	}
+	if c.MaxCredit == 0 {
+		c.MaxCredit = 8
 	}
 }
 
@@ -188,19 +195,19 @@ type conn struct {
 
 // Gateway serves the serial network protocol.
 type Gateway struct {
-	requestMu sync.Mutex // serialize transactions with restart and shutdown
-	cfg       Config
-	client    *http.Client
-	dial      func(ctx context.Context, network, addr string) (net.Conn, error)
-	mu        sync.Mutex
-	epoch     uint32
-	sessions  map[byte]*session
-	conns     map[byte]*conn
-	next      byte
-	stats     Stats
-	downTill  time.Time
-	stop      chan struct{}
-	closed    bool
+	requestMu  sync.Mutex // serialize transactions with restart and shutdown
+	cfg        Config
+	client     *http.Client
+	dial       func(ctx context.Context, network, addr string) (net.Conn, error)
+	mu         sync.Mutex
+	epoch      uint32
+	sessions   map[byte]*session
+	conns      map[byte]*conn
+	next       byte
+	stats      Stats
+	downTill   time.Time
+	stop       chan struct{}
+	closed     bool
 	toApple    atomic.Uint64
 	fromApp    atomic.Uint64
 	credits    atomic.Uint64
@@ -885,7 +892,8 @@ func (g *Gateway) Serve(rw io.ReadWriteCloser) error {
 	var pendingReq *Frame
 	var pendingLen, txCredits, txWritten int
 	var generation uint32
-	var paused, credit bool
+	var paused bool
+	var creditCount int // P14: replies are released one byte per credit byte
 	defer func() {
 		if len(pending) > 0 {
 			g.unsent.Add(uint64(len(pending)))
@@ -908,7 +916,9 @@ func (g *Gateway) Serve(rw io.ReadWriteCloser) error {
 		if b == Credit {
 			g.credits.Add(1)
 			txCredits++
-			credit = true
+			if creditCount < g.cfg.MaxCredit {
+				creditCount++
+			}
 		} else if f, err := dec.Feed(b); err != nil {
 			g.mu.Lock()
 			g.stats.BadFrames++
@@ -922,9 +932,12 @@ func (g *Gateway) Serve(rw io.ReadWriteCloser) error {
 						pendingReq.Pid, pendingReq.Seq, pendingReq.Cmd, pendingReq.Conn, txWritten, pendingLen, len(pending), txCredits, paused,
 						f.Pid, f.Seq, f.Cmd, f.Conn)
 				}
+				// P14: a superseding request drops the superseded reply's banked
+				// credits; a fresh request keeps the (bounded) pre-frame credits.
+				creditCount = 0
 			}
 			pending, pendingReq, pendingLen, txCredits, txWritten = nil, nil, 0, 0, 0
-			paused, credit = false, false
+			paused = false
 			g.inFlight.Store(0)
 			if r, ok := g.Handle(f); ok {
 				pending = Encode(r)
@@ -937,7 +950,10 @@ func (g *Gateway) Serve(rw io.ReadWriteCloser) error {
 					f.Pid, f.Seq, f.Cmd, f.Conn, pendingLen, r.Payload[0])
 			}
 		}
-		if credit && !paused && len(pending) > 0 {
+		// P14 counter gate: each $16 credit releases exactly one reply byte (the
+		// old boolean collapsed a burst of credits arriving while paused or idle
+		// down to a single send). Bounded by MaxCredit and dropped on supersede.
+		for creditCount > 0 && !paused && len(pending) > 0 {
 			g.mu.Lock()
 			stale := generation != g.epoch
 			g.mu.Unlock()
@@ -945,7 +961,8 @@ func (g *Gateway) Serve(rw io.ReadWriteCloser) error {
 				g.unsent.Add(uint64(len(pending)))
 				pending = nil
 				g.inFlight.Store(0)
-				continue
+				creditCount = 0
+				break
 			}
 			if _, err := rw.Write(pending[:1]); err != nil {
 				return err
@@ -953,8 +970,8 @@ func (g *Gateway) Serve(rw io.ReadWriteCloser) error {
 			g.replyBytes.Add(1)
 			txWritten++
 			pending = pending[1:]
+			creditCount--
 			g.inFlight.Store(uint64(len(pending)))
-			credit = false
 			if len(pending) == 0 && pendingReq != nil {
 				g.logf("serve done: pid %d seq %d cmd %c conn %d sent %d/%d credits %d",
 					pendingReq.Pid, pendingReq.Seq, pendingReq.Cmd, pendingReq.Conn, txWritten, pendingLen, txCredits)
