@@ -65,9 +65,11 @@ static inline void obs_cpu_split(uint32_t dt, uint32_t didle, uint32_t dkern, ob
     uint32_t busy = (dt > didle) ? (dt - didle) : 0u;
     uint32_t user = (busy > dkern) ? (busy - dkern) : 0u;
     uint32_t idle = dt - busy;   /* = didle when the sample is consistent */
+    /* A2-640: clamp a corrupt kern to the window, like user/idle above. */
+    uint32_t kern = (dkern > dt) ? dt : dkern;
 
     out->real_cs = (dt * 100u) / OBS_HZ;
-    out->sys_cs = (dkern * 100u) / OBS_HZ;
+    out->sys_cs = (kern * 100u) / OBS_HZ;
     out->user_cs = (user * 100u) / OBS_HZ;
     out->idle_cs = (idle * 100u) / OBS_HZ;
 }
@@ -409,14 +411,16 @@ static inline unsigned obs_proc_row(char *buf, unsigned cap, const obs_proc *p, 
     len = obs_app(buf, len, cap, "  ");
     len = obs_app_u32(buf, len, cap, obs_proc_pct(p, window_ticks));
     len = obs_app(buf, len, cap, "%  cpu ");
-    obs_fmt_cs(cs, sizeof cs, (p->cpu_ticks * 100u) / OBS_HZ);
+    /* A2-640: saturated 32-bit multiply, not a raw *100u that wraps past
+     * ~42.9M ticks (~8.3 CPU-days at 60 Hz). */
+    obs_fmt_cs(cs, sizeof cs, obs_muldiv32(p->cpu_ticks, 100u, OBS_HZ));
     {
         unsigned i = 0;
         while (cs[i] && len + 1u < cap)
             buf[len++] = cs[i++];
     }
     len = obs_app(buf, len, cap, "s d ");
-    obs_fmt_cs(cs, sizeof cs, (p->d_cpu * 100u) / OBS_HZ);
+    obs_fmt_cs(cs, sizeof cs, obs_muldiv32(p->d_cpu, 100u, OBS_HZ));
     {
         unsigned i = 0;
         while (cs[i] && len + 1u < cap)

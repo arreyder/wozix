@@ -98,7 +98,10 @@ static void obs_sample_row(char *buf, unsigned cap, const obs_snap *a, const obs
     obs_iotop_row(buf, cap, a, b, first);
 }
 
-int main(int argc, char *argv[])
+/* Factored for the host test (A2-640): the test links this TU with stubbed
+ * SYS_KSTAT and calls iotop_run() directly, asserting the exact batch
+ * output for -b -n 1/2/3. The target still enters through main below. */
+int iotop_run(int argc, char *argv[])
 {
     unsigned long secs = 1;
     uint32_t count = 0, iter = 0;
@@ -143,6 +146,17 @@ int main(int argc, char *argv[])
         obs_fmt_u32(num, sizeof num, (uint32_t)errno);
         fputs(num, stderr);
         fputs("); no counters to show\n", stderr);
+        return 1;
+    }
+    /* A2-640 F1: snapshot cur before the first sample. The loop only
+     * snapshots cur from the second iteration on, so without this the
+     * first row (and, via prev = cur, the second) read uninitialised
+     * stack. The first row keeps showing since-boot totals (A2-631). */
+    if (obs_snapshot(&cur) < 0) {
+        fputs("iotop: SYS_KSTAT went away (errno ", stderr);
+        obs_fmt_u32(num, sizeof num, (uint32_t)errno);
+        fputs(num, stderr);
+        fputs(")\n", stderr);
         return 1;
     }
     if (!batch)
@@ -210,3 +224,10 @@ int main(int argc, char *argv[])
         }
     }
 }
+
+#ifndef IOTOP_TEST_MAIN
+int main(int argc, char *argv[])
+{
+    return iotop_run(argc, argv);
+}
+#endif

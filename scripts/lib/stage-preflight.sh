@@ -34,6 +34,9 @@ stage_preflight_env() {
 #   Runs make with TARGET resolved under the repo's build/ directory, i.e. the
 #   absolute spelling $(BIN) demands. One target per call: call it twice for
 #   two binaries. Call stage_preflight_env first.
+#   A2-640: -C into the root first, so an off-cwd caller cannot silently
+#   no-op: without a makefile GNU make treats an existing absolute target
+#   as up to date and the script would then validate stale binaries.
 stage_make() {
     [ -n "${STAGE_PREFLIGHT_ROOT:-}" ] || {
         echo "stage-preflight: call stage_preflight_env first" >&2
@@ -41,5 +44,5 @@ stage_make() {
     }
     _sp_target=$1
     shift
-    make "$STAGE_PREFLIGHT_ROOT/build/$_sp_target" "$@"
+    make -C "$STAGE_PREFLIGHT_ROOT" "$STAGE_PREFLIGHT_ROOT/build/$_sp_target" "$@"
 }

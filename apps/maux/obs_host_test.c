@@ -59,6 +59,7 @@ static void test_cpu_split(void)
 
     obs_cpu_split(10, 99, 99, &c);              /* corrupt sample: clamps */
     check(c.user_cs == 0 && c.idle_cs == 16, "cpu: corrupt sample clamps inside the window");
+    check(c.sys_cs == 16, "cpu: corrupt kern clamps to the window (A2-640)");
 }
 
 static void test_fmt(void)
@@ -252,6 +253,13 @@ static void test_proc_table(void)
     check(strstr(buf, "%  cpu 12.33s d 0.20s") != NULL, "proc row: cpu and interval delta");
     check(strstr(buf, "fds 3  brk 2  w 7") != NULL, "proc row: fds/brk/wchan");
     check(strlen(buf) < 80, "proc row: fits 80 columns");
+
+    /* A2-640: a raw ticks*100u wraps past ~42.9M (8.3 CPU-days); the
+     * saturated muldiv caps at 42949672.95s instead (~1.36 CPU-years). */
+    cur[0].cpu_ticks = 3000000000u;
+    cur[0].d_cpu = 12;
+    obs_proc_row(buf, sizeof buf, &cur[0], 60);
+    check(strstr(buf, "cpu 42949672.95s") != NULL, "proc row: huge cpu saturates");
 
     check(strcmp(obs_proc_state(OBS_PROC_ZOMBIE), "zmb") == 0, "proc: zombie state name");
     check(strcmp(obs_proc_state(OBS_PROC_STOPPED), "stp") == 0, "proc: stopped state name");

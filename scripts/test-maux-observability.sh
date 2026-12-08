@@ -34,6 +34,19 @@ case "$TAIL" in
 *) say "test-maux-observability: core unit test failed"; exit 1 ;;
 esac
 
+say "== iotop main-path tests (drives iotop_run against stubbed KSTAT) =="
+gcc -std=c99 -Wall -Wextra -Werror -O2 -D_POSIX_C_SOURCE=200809L -DIOTOP_TEST_MAIN \
+    -I "$ROOT/apps/maux/test-double" -I "$ROOT/apps/maux" \
+    -o "$ROOT/build/obs_iotop_main_test" \
+    "$ROOT/apps/maux/obs_iotop_main_test.c" "$ROOT/apps/maux/iotop.c" 2>&1 | tee -a "$LOG"
+"$ROOT/build/obs_iotop_main_test" 2>&1 | tee -a "$LOG" >/dev/null
+TAIL=$("$ROOT/build/obs_iotop_main_test" 2>&1 | tail -1)
+say "$TAIL"
+case "$TAIL" in
+*"0 failures") ;;
+*) say "test-maux-observability: iotop main-path test failed"; exit 1 ;;
+esac
+
 say "== target build (LLVM-MOS, maux-llvm pattern rule) =="
 # The Makefile's $(BIN) is absolute (ROOT := $(abspath .)), so the target must
 # be spelled absolutely or make reports "No rule to make target".
