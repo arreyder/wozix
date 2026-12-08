@@ -44,6 +44,7 @@
         .include "../vfsp1.inc"
         .include "../spblk.inc"
         .include "kbind.inc"
+        .include "gfiblk.inc"
 
         .import vfs_p1_install, p1_vtab_src, vfs_cur_bank
         .import sp_vfs_unit
@@ -287,13 +288,7 @@ gfi:    ldx #MLI_GFI_RLEN-1
         ldy #$06
 @put:   sty K_PML_GFI_PARMS+MLI_GFI_ACC+1
         stx K_PML_GFI_PARMS+MLI_GFI_ACC+4
-        lda VREQ+8
-        lsr a
-        sta K_PML_GFI_PARMS+MLI_GFI_ACC+6
-        lda VREQ+7
-        ror a
-        inc a
-        sta K_PML_GFI_PARMS+MLI_GFI_ACC+5
+        GFI_BLOCKS VREQ+7, VREQ+8, K_PML_GFI_PARMS+MLI_GFI_ACC+5, K_PML_GFI_PARMS+MLI_GFI_ACC+6
         lda #1                  ; Z=0: filled
         clc
         rts
