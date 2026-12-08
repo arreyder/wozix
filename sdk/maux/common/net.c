@@ -44,12 +44,13 @@ static unsigned char pid, conn, lasterr;
 static unsigned seq;
 static unsigned char epoch[4];   /* little-endian, all zero before HELLO */
 static unsigned char synced;
-/* P14: grant 2 reply-byte credits per burst (default). The 6551 tolerates two
- * unserviced bytes (shift + data register), and <= 4 in flight is far below the
- * 192 B SER_HIWATER, so two contiguous reply bytes cannot overrun while halving
- * the round-trip turn count. net_set_reply_window clamps to 1..2 so the
- * gateway invariant window <= MaxCredit is structural. */
-static unsigned char reply_window = 2;
+/* P14: strict one-byte pacing. A2-479 proved that any window > 1 lets the host
+ * emit contiguous reply bytes with no inter-byte gap, and the 6551's shift
+ * register is wire-clocked -- a kernel SEI stretch (measured to 9.6 ms in
+ * ProDOS) loses a byte mid-burst. window = 1 keeps at most one byte in flight
+ * for 0 overruns. net_set_reply_window still clamps to 1..2 so callers may
+ * experiment explicitly. */
+static unsigned char reply_window = 1;
 static unsigned char read_limit = MAX_READ;
 static unsigned stream_timeout = STREAM_TIMEOUT;
 static unsigned char tx[FRAME_OVERHEAD + MAX_PAYLOAD];
@@ -246,13 +247,12 @@ static int receive_frame(unsigned char cmd, unsigned char id, unsigned char wind
 {
     unsigned char in = 0, esc = 0, count = 0, b, i;
     unsigned char outstanding = window;
-    unsigned long start, progress, now, dl, end_dl;
+    unsigned long start, now, dl, end_dl;
     unsigned crc;
     int avail, n;
     static unsigned char chunk[MAX_REPLY_WINDOW]; /* bounded interrupt-masked read */
     if (now_ticks(&start) < 0)
         return -1;
-    progress = start;
     end_dl = start + (unsigned long)FRAME_TIMEOUT;
     if (send_credits(window) < 0)
         return -1;
@@ -261,13 +261,15 @@ static int receive_frame(unsigned char cmd, unsigned char id, unsigned char wind
         if (avail < 0)
             return -1;
         if (!avail) {
+            /* Slow path: read the clock only when we must wait for a byte, and
+             * measure FRAME_GAP from the wait start (the previous byte was just
+             * consumed). */
             if (now_ticks(&now) < 0)
                 return -1;
-            if (now - start >= (unsigned long)FRAME_TIMEOUT
-                || now - progress >= (unsigned long)FRAME_GAP)
+            if (now - start >= (unsigned long)FRAME_TIMEOUT)
                 return timeout();
-            dl = progress + (unsigned long)FRAME_GAP;
-            if (end_dl - now < dl - now)
+            dl = now + (unsigned long)FRAME_GAP;
+            if (dl > end_dl)
                 dl = end_dl;
             if (!dl)
                 dl = 1UL;
@@ -277,14 +279,20 @@ static int receive_frame(unsigned char cmd, unsigned char id, unsigned char wind
             if (!avail)
                 return timeout();
         }
-        if (now_ticks(&now) < 0)
-            return -1;
-        if (now - start >= (unsigned long)FRAME_TIMEOUT)
-            return timeout();
-        progress = now;
         n = read(rxfd, chunk, sizeof chunk);
         if (n < 0)
             return -1;
+        /* Window pacing: grant the next credit before decoding, so the host can
+         * transmit the next byte while the guest decodes this one (still at most
+         * window bytes in flight). A trailing credit from an odd-length frame is
+         * dropped by the gateway on the next request. */
+        if (n >= outstanding) {
+            if (send_credits(window) < 0)
+                return -1;
+            outstanding = window;
+        } else {
+            outstanding -= n;
+        }
         for (i = 0; i < n; ++i) {
             b = chunk[i];
             if (b == 0x11 || b == 0x13)
@@ -315,13 +323,6 @@ static int receive_frame(unsigned char cmd, unsigned char id, unsigned char wind
                 else
                     rx[count++] = b;
             }
-        }
-        if (n >= outstanding) {
-            if (send_credits(window) < 0)
-                return -1;
-            outstanding = window;
-        } else {
-            outstanding -= n;
         }
     }
 }

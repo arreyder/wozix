@@ -686,9 +686,10 @@ func assertNoByte(t *testing.T, apple net.Conn, d time.Duration) {
 }
 
 // TestServeCounterGateReleasesBurst: credits banked while paused must each
-// release one reply byte (the old boolean collapsed the burst to one).
+// release one reply byte (the old boolean collapsed the burst to one). Uses an
+// explicit MaxCredit: 2 since the default is now the strict P14 window=1.
 func TestServeCounterGateReleasesBurst(t *testing.T) {
-	apple := servePipe(t, Config{Policy: local})
+	apple := servePipe(t, Config{Policy: local, MaxCredit: 2})
 	if _, err := apple.Write(Encode(Frame{Svc: SvcNet, Pid: 1, Seq: 1, Cmd: CmdHello})); err != nil {
 		t.Fatal(err)
 	}
@@ -704,9 +705,10 @@ func TestServeCounterGateReleasesBurst(t *testing.T) {
 	assertNoByte(t, apple, 40*time.Millisecond) // exactly 2 credits -> no 3rd byte
 }
 
-// TestServeCounterGateBoundsStaleCreditsAtTwo: a flood of idle credits is
-// capped at the default MaxCredit (2) so a stale accumulation cannot burst.
-func TestServeCounterGateBoundsStaleCreditsAtTwo(t *testing.T) {
+// TestServeCounterGateBoundsStaleCreditsAtOne: a flood of idle credits is
+// dropped on the next request (P14 A2-479 cross-frame reset), so a stale
+// accumulation cannot emit any premature byte; a fresh credit then releases one.
+func TestServeCounterGateBoundsStaleCreditsAtOne(t *testing.T) {
 	apple := servePipe(t, Config{Policy: local})
 	for i := 0; i < 100; i++ {
 		if _, err := apple.Write([]byte{Credit}); err != nil {
@@ -716,14 +718,18 @@ func TestServeCounterGateBoundsStaleCreditsAtTwo(t *testing.T) {
 	if _, err := apple.Write(Encode(Frame{Svc: SvcNet, Pid: 1, Seq: 1, Cmd: CmdHello})); err != nil {
 		t.Fatal(err)
 	}
-	drainBytes(t, apple, 2)
-	assertNoByte(t, apple, 40*time.Millisecond) // capped at 2: no unbounded burst
+	assertNoByte(t, apple, 50*time.Millisecond) // stale credits dropped: no burst
+	if _, err := apple.Write([]byte{Credit}); err != nil {
+		t.Fatal(err)
+	}
+	drainBytes(t, apple, 1)
+	assertNoByte(t, apple, 40*time.Millisecond) // exactly 1 credit -> no 2nd byte
 }
 
 // TestServeCounterGateDropsCreditsOnSupersede: a new request drops the credits
 // banked for the superseded reply.
 func TestServeCounterGateDropsCreditsOnSupersede(t *testing.T) {
-	apple := servePipe(t, Config{Policy: local})
+	apple := servePipe(t, Config{Policy: local, MaxCredit: 2})
 	req := Encode(Frame{Svc: SvcNet, Pid: 1, Seq: 1, Cmd: CmdHello})
 	if _, err := apple.Write(req); err != nil {
 		t.Fatal(err)
@@ -746,4 +752,44 @@ func TestServeCounterGateDropsCreditsOnSupersede(t *testing.T) {
 	}
 	drainBytes(t, apple, 1)
 	assertNoByte(t, apple, 40*time.Millisecond)
+}
+
+// TestServeSequentialOddLengthReplyNoBleed: an odd-length reply (HELLO) leaves
+// the guest with a trailing credit; the following request must emit no reply
+// byte before the guest grants its post-frame credit. The gateway drops banked
+// credits on every new request (A2-479).
+func TestServeSequentialOddLengthReplyNoBleed(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "x")
+	}))
+	defer srv.Close()
+	apple := servePipe(t, Config{Policy: local})
+	if _, err := apple.Write(Encode(Frame{Svc: SvcNet, Pid: 1, Seq: 1, Cmd: CmdHello})); err != nil {
+		t.Fatal(err)
+	}
+	var dec Decoder
+	var h *Frame
+	for h == nil {
+		if _, err := apple.Write([]byte{Credit}); err != nil {
+			t.Fatal(err)
+		}
+		var b [1]byte
+		apple.SetReadDeadline(time.Now().Add(3 * time.Second))
+		if _, err := io.ReadFull(apple, b[:]); err != nil {
+			t.Fatal(err)
+		}
+		h, _ = dec.Feed(b[0])
+	}
+	if _, err := apple.Write([]byte{Credit}); err != nil { // trailing credit
+		t.Fatal(err)
+	}
+	open := Encode(Frame{Svc: SvcNet, Pid: 1, Seq: 2, Cmd: CmdOpen, Epoch: h.Epoch, Payload: []byte("r" + srv.URL)})
+	if _, err := apple.Write(open); err != nil {
+		t.Fatal(err)
+	}
+	assertNoByte(t, apple, 60*time.Millisecond) // no premature byte for OPEN
+	if _, err := apple.Write([]byte{Credit}); err != nil {
+		t.Fatal(err)
+	}
+	drainBytes(t, apple, 1)
 }

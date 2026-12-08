@@ -124,9 +124,9 @@ type Config struct {
 	DialTimeout  time.Duration // (10s)
 	WriteTimeout time.Duration // bound a stalled remote TCP write (30s)
 	// MaxCredit bounds how many reply-byte credits a paused or idle client may
-	// bank before they are dropped. 2 is the 6551's contiguous-burst tolerance
-	// (shift + data register; <=4 in flight is far below the 192 B SER_HIWATER),
-	// so window <= MaxCredit stays structurally overrun-safe (P14).
+	// bank before they are dropped. 1 matches the SDK's strict window=1 pacing
+	// (A2-479: the 6551 shift register is wire-clocked, so any contiguous burst
+	// > 1 can overrun across a kernel SEI stretch); configurable for tests.
 	MaxCredit int
 	RootCAs   *x509.CertPool
 	Log       func(string, ...any)
@@ -155,7 +155,7 @@ func (c *Config) defaults() {
 		c.WriteTimeout = 30 * time.Second
 	}
 	if c.MaxCredit == 0 {
-		c.MaxCredit = 2
+		c.MaxCredit = 1
 	}
 }
 
@@ -933,10 +933,12 @@ func (g *Gateway) Serve(rw io.ReadWriteCloser) error {
 						pendingReq.Pid, pendingReq.Seq, pendingReq.Cmd, pendingReq.Conn, txWritten, pendingLen, len(pending), txCredits, paused,
 						f.Pid, f.Seq, f.Cmd, f.Conn)
 				}
-				// P14: a superseding request drops the superseded reply's banked
-				// credits; a fresh request keeps the (bounded) pre-frame credits.
-				creditCount = 0
 			}
+			// P14 (A2-479): drop any banked credits on EVERY new request, so an
+			// unconsumed trailing credit from an odd-length reply frame can never
+			// leak a premature byte into the next reply before the guest enters
+			// receive_frame().
+			creditCount = 0
 			pending, pendingReq, pendingLen, txCredits, txWritten = nil, nil, 0, 0, 0
 			paused = false
 			g.inFlight.Store(0)
