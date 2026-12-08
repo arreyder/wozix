@@ -78,4 +78,11 @@ void maux_env_sync_cc65(void);
 unsigned long maux_prodos_time(unsigned date, unsigned time);
 /* tty.c / fs.c: SYS_FDSTAT; -1 = closed or invalid fd */
 int maux_fdstat(int fd);
+
+/* net_ping.c bridge: thin NEW functions (own -ffunction-sections, GC-able)
+ * so net.c's internals stay static while ping lives in a separate object. */
+int maux_xact(unsigned char cmd, unsigned char id, const void *p, unsigned char n);
+int maux_status_error(void);
+int maux_lasterr(void);
+int maux_net_reply(const unsigned char **out);
 #endif

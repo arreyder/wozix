@@ -41,6 +41,10 @@ void net_set_timeout(unsigned ticks);       /* connect/read progress, 0 restores
 int net_set_reply_window(unsigned char credits); /* 1 to 8 wire bytes */
 int net_cancel(void);                       /* release connection and resync on next open */
 int net_close(void);
+/* M6 ping: unprivileged reachability probe through the gateway (CmdPing).
+ * Separate net_ping.o so non-callers pay 0 B. Returns 0 and *rtt_ms on a
+ * successful probe, or -1 with errno / net_error() set. */
+int net_ping(const char *hostport, unsigned int *rtt_ms);
 unsigned char net_error(void);
 unsigned long net_frames(void);             /* request frames sent (incl. retries) */
 int net_serial_stats(unsigned *irqs, unsigned *overruns, unsigned *drops);

@@ -400,6 +400,32 @@ static int xact(unsigned char cmd, unsigned char id, const void *p, unsigned cha
     return r;
 }
 
+/* net_ping.c bridge. NEW functions, each in its own -ffunction-sections
+ * section, so --gc-sections drops them for non-callers (anc.map carries 0
+ * net_ping/maux_xact symbols); net.c's internals stay static. */
+int maux_xact(unsigned char cmd, unsigned char id, const void *p, unsigned char n)
+{
+    return xact(cmd, id, p, n);
+}
+
+int maux_status_error(void)
+{
+    return status_error();
+}
+
+int maux_lasterr(void)
+{
+    return (int)lasterr;
+}
+
+int maux_net_reply(const unsigned char **out)
+{
+    if (rlen < 1)
+        return -1;
+    *out = rx + FRAME_HEADER + 1;
+    return (int)(rlen - 1);
+}
+
 void net_set_timeout(unsigned ticks)
 {
     stream_timeout = ticks ? ticks : STREAM_TIMEOUT;

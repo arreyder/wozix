@@ -74,6 +74,9 @@ const (
 	CmdShutdown = 'D'
 	CmdPoll     = 'P'
 	CmdStats    = 'T'
+	// CmdPing is a fail-closed reachability/RTT probe (M6 ping); it dials
+	// only when Config.AllowPing is set.
+	CmdPing = 'G'
 )
 
 // Capability bits reported by HELLO (and by the Apple-side library).
@@ -83,6 +86,7 @@ const (
 	CapHTTPS = 1 << 2 // TLS terminated and verified by the gateway
 	CapPoll  = 1 << 3
 	CapHalf  = 1 << 4 // shutdown(SHUT_WR)
+	CapPing  = 1 << 7 // CmdPing (only when AllowPing)
 )
 
 // MaxRead is the most data one READ reply carries (2 bytes of status+flags
@@ -125,6 +129,13 @@ type Config struct {
 	WriteTimeout time.Duration // bound a stalled remote TCP write (30s)
 	RootCAs      *x509.CertPool
 	Log          func(string, ...any)
+
+	// Reachability probe (CmdPing). Fail closed: no ping unless AllowPing.
+	AllowPing   bool          // default false
+	PingTimeout time.Duration // per-probe budget; default 2s when <= 0
+	// PingProbe is an optional hook (tests / a different probe); nil uses the
+	// default unprivileged TCP-connect RTT probe.
+	PingProbe func(ctx context.Context, target string) (uint16, error)
 }
 
 func (c *Config) defaults() {
@@ -148,6 +159,9 @@ func (c *Config) defaults() {
 	}
 	if c.WriteTimeout == 0 {
 		c.WriteTimeout = 30 * time.Second
+	}
+	if c.PingTimeout <= 0 {
+		c.PingTimeout = 2 * time.Second
 	}
 }
 
@@ -188,19 +202,19 @@ type conn struct {
 
 // Gateway serves the serial network protocol.
 type Gateway struct {
-	requestMu sync.Mutex // serialize transactions with restart and shutdown
-	cfg       Config
-	client    *http.Client
-	dial      func(ctx context.Context, network, addr string) (net.Conn, error)
-	mu        sync.Mutex
-	epoch     uint32
-	sessions  map[byte]*session
-	conns     map[byte]*conn
-	next      byte
-	stats     Stats
-	downTill  time.Time
-	stop      chan struct{}
-	closed    bool
+	requestMu  sync.Mutex // serialize transactions with restart and shutdown
+	cfg        Config
+	client     *http.Client
+	dial       func(ctx context.Context, network, addr string) (net.Conn, error)
+	mu         sync.Mutex
+	epoch      uint32
+	sessions   map[byte]*session
+	conns      map[byte]*conn
+	next       byte
+	stats      Stats
+	downTill   time.Time
+	stop       chan struct{}
+	closed     bool
 	toApple    atomic.Uint64
 	fromApp    atomic.Uint64
 	credits    atomic.Uint64
@@ -402,6 +416,9 @@ func (g *Gateway) handle(req *Frame) Frame {
 		g.sessions[req.Pid] = &session{}
 		g.mu.Unlock()
 		caps := CapTCP | CapHTTP | CapHTTPS | CapPoll | CapHalf
+		if g.cfg.AllowPing {
+			caps |= CapPing
+		}
 		return reply(req, StSuccess, Version, MaxRead, byte(g.cfg.MaxConns), byte(g.cfg.MaxPerPid), byte(caps), byte(caps>>8))
 	}
 	s := g.sessions[req.Pid]
@@ -454,6 +471,8 @@ func (g *Gateway) exec(req *Frame) Frame {
 	case CmdStats:
 		s := g.Stats()
 		return reply(req, StSuccess, byte(s.Active), byte(s.Opens), byte(s.Opens>>8), byte(s.Replays), byte(s.Replays>>8), byte(s.Denied), byte(s.IdleClosed))
+	case CmdPing:
+		return reply(req, g.ping(p)...)
 	case CmdPoll:
 		if len(p) >= MaxPayload {
 			return reply(req, StInvalidCommand)
@@ -961,4 +980,58 @@ func (g *Gateway) Serve(rw io.ReadWriteCloser) error {
 			}
 		}
 	}
+}
+
+// ---- reachability probe (CmdPing) ----------------------------------------
+
+// ping answers a fail-closed reachability/RTT probe. The payload is ASCII
+// "host:port"; the default probe is an unprivileged TCP connect (immediately
+// closed) with PingTimeout as the budget, returning the connect RTT in ms.
+// Reply payload is [StSuccess, rttLo, rttHi] or a single status byte.
+func (g *Gateway) ping(p []byte) []byte {
+	if !g.cfg.AllowPing {
+		return []byte{StAccessDenied}
+	}
+	if len(p) < 1 || len(p) > MaxPayload-1 {
+		return []byte{StInvalidDevspec}
+	}
+	for _, b := range p {
+		if b <= ' ' || b == 0x7F { // no whitespace/control in the spec
+			return []byte{StInvalidDevspec}
+		}
+	}
+	target := string(p)
+	host, ps, err := net.SplitHostPort(target)
+	if err != nil || host == "" {
+		return []byte{StInvalidDevspec}
+	}
+	port, err := strconv.Atoi(ps)
+	if err != nil || port < 1 || port > 65535 {
+		return []byte{StInvalidDevspec}
+	}
+	if !g.cfg.Policy.MayAllow(host, port) {
+		g.mu.Lock()
+		g.stats.Denied++
+		g.mu.Unlock()
+		return []byte{StAccessDenied}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), g.cfg.PingTimeout)
+	defer cancel()
+
+	if g.cfg.PingProbe != nil {
+		ms, err := g.cfg.PingProbe(ctx, target)
+		if err != nil {
+			return []byte{errCode(err)}
+		}
+		return []byte{StSuccess, byte(ms), byte(ms >> 8)}
+	}
+
+	start := time.Now()
+	c, err := g.dial(ctx, "tcp", net.JoinHostPort(host, ps))
+	if err != nil {
+		return []byte{errCode(err)}
+	}
+	c.Close()
+	ms := uint16(time.Since(start) / time.Millisecond)
+	return []byte{StSuccess, byte(ms), byte(ms >> 8)}
 }
