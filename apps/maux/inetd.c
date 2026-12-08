@@ -30,8 +30,9 @@
 #include "inetd_conf.h"
 #include "telnetd_iac.h"
 
+/* listeners[i] is the listener bound for cfg.svc[i], or -1 when that slot
+ * failed to bind, so listeners[i] ALWAYS maps 1:1 to &cfg.svc[i]. */
 static int listeners[INETD_MAX_SERVICES];
-static int nlisteners;
 static volatile sig_atomic_t stop;
 
 static void on_signal(int sig)
@@ -176,7 +177,7 @@ session_end:
 int main(int argc, char *argv[])
 {
     const char *conf = "/etc/inetd.conf";
-    int once = 0, i;
+    int once = 0, i, bound = 0;
     struct inetd_conf cfg;
     const char *err = 0;
     FILE *f;
@@ -216,19 +217,27 @@ int main(int argc, char *argv[])
     for (i = 0; i < cfg.n; ++i) {
         unsigned actual = 0;
         int id = net_listen((unsigned)cfg.svc[i].port, &actual);
+        listeners[i] = id;
         if (id < 0) {
             fprintf(stderr, "inetd: listen :%d failed\n", cfg.svc[i].port);
         } else {
-            listeners[nlisteners++] = id;
+            ++bound;
             printf("inetd: %s on port %u (listener %d)\n", cfg.svc[i].prog, actual, id);
         }
     }
     fflush(stdout);
+    if (bound == 0) {
+        fprintf(stderr, "inetd: no listeners bound\n");
+        return 1;
+    }
 
     while (!stop) {
         int served = 0;
-        for (i = 0; i < nlisteners; ++i) {   /* listener i <-> cfg.svc[i] */
-            int fl = net_listen_poll((unsigned)listeners[i]);
+        for (i = 0; i < cfg.n; ++i) {        /* listeners[i] <-> cfg.svc[i] */
+            int fl;
+            if (listeners[i] < 0)
+                continue;
+            fl = net_listen_poll((unsigned)listeners[i]);
             if (fl > 0 && (fl & NET_POLL_IN)) {
                 int conn = net_accept((unsigned)listeners[i]);
                 if (conn > 0) {
@@ -245,7 +254,8 @@ int main(int argc, char *argv[])
             maux_poll(0, (unsigned long)clock() + 1UL);
     }
 done:
-    for (i = 0; i < nlisteners; ++i)
-        net_listen_close((unsigned)listeners[i]);
+    for (i = 0; i < cfg.n; ++i)
+        if (listeners[i] >= 0)
+            net_listen_close((unsigned)listeners[i]);
     return 0;
 }
