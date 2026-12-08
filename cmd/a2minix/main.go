@@ -21,6 +21,7 @@ func usage() {
 	fmt.Fprint(os.Stderr, `usage:
   a2minix mkfs   -2 -n 30 -i <inodes> [-z <zones>] <image>
   a2minix import [-v] <manifest> <image>
+  a2minix import-po [-v] [-i <inodes>] [-z <zones>] <volume.po> <image.minix>
   a2minix ls     [-l] <image> <path>
   a2minix cat    <image> <path>
   a2minix stat   <image> <path>
@@ -43,6 +44,8 @@ func main() {
 		cmdMkfs(os.Args[2:])
 	case "import":
 		cmdImport(os.Args[2:])
+	case "import-po":
+		cmdImportPO(os.Args[2:])
 	case "ls":
 		cmdLs(os.Args[2:])
 	case "cat":
@@ -162,6 +165,53 @@ func openImage(p string) *a2minix.FS {
 		die("%v", err)
 	}
 	return fs
+}
+
+func cmdImportPO(args []string) {
+	verbose := false
+	var opts a2minix.POImportOptions
+	var rest []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch a {
+		case "-v", "--verbose":
+			verbose = true
+		case "-i":
+			i++
+			if i >= len(args) {
+				die("-i needs a value")
+			}
+			n, err := strconv.Atoi(args[i])
+			if err != nil || n < 2 || n > 0xffff {
+				die("-i %q out of range", args[i])
+			}
+			opts.Inodes = uint16(n)
+		case "-z":
+			i++
+			if i >= len(args) {
+				die("-z needs a value")
+			}
+			n, err := strconv.Atoi(args[i])
+			if err != nil || n < 16 {
+				die("-z %q out of range", args[i])
+			}
+			opts.Zones = uint32(n)
+		default:
+			if strings.HasPrefix(a, "-") {
+				die("unknown flag %q", a)
+			}
+			rest = append(rest, a)
+		}
+	}
+	if len(rest) != 2 {
+		die("import-po needs <volume.po> <image.minix>")
+	}
+	if verbose {
+		opts.Verbose = os.Stdout
+	}
+	if err := a2minix.ImportPO(rest[0], rest[1], opts); err != nil {
+		die("%v", err)
+	}
 }
 
 func cmdLs(args []string) {
