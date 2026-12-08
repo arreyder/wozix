@@ -1,0 +1,322 @@
+/* rc_conf.h -- pure C99 /etc/rc.conf parser + service registry for the maux
+ * Minimal BSD Service Manager (M6 item #6).
+ *
+ * Zero maux-only headers: compiles under host gcc -std=c99 -Wall -Wextra
+ * -Werror and llvm-mos, so the whole parser/registry is unit-tested on Linux
+ * (service_host_test.c) and shipped unchanged on the 6502.
+ *
+ * ProDOS note: maux's VR_TAB has no /var. PID files live under a single macro
+ * (SVC_RUN_DIR = /tmp -- a 9-char ProDOS-legal name, auto-cleared on cold
+ * boot, trivially switchable to /var/run under M7+ Minix v2).
+ */
+#ifndef MAUX_RC_CONF_H
+#define MAUX_RC_CONF_H
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define SVC_RUN_DIR    "/tmp"
+#define RC_VIDMODE_MAX 8
+#define RC_HOST_MAX    64
+#define RC_RUNDIR_MAX  40   /* -p override buffer (A2-611) */
+#define RC_PIDPATH_MAX 64   /* rundir + '/' + name + ".pid" */
+#define RC_LINE_MAX    160
+#define RC_NAME_MAX    11   /* 1..10 [A-Za-z0-9] */
+
+/* RC_PID_MAX: the largest pid a pid file may carry (A2-611).
+ *
+ * On the TARGET a pid is the process's RamWorks bank number --
+ * sdk/maux/include/sys/types.h:17 says so in as many words -- banks are
+ * 0..127 on a 128-bank RamWorks III (docs/dev-workstation-handoff.md:5),
+ * and the kernel SPI takes it as one byte (sdk/maux/common/posixextra.c:59
+ * casts getpid() to unsigned char). 32767 is therefore unreachable on
+ * maux and is kept
+ * as the bound, unchanged. On the HOST a pid is a native pid_t and
+ * routinely exceeds 32767 (Linux default pid_max is 4194304), so the
+ * host build accepts any positive pid_t; the bound is a target bound
+ * only (A2-610 F1). */
+#ifdef SERVICE_HOST
+#define RC_PID_MAX    2147483647L
+#else
+#define RC_PID_MAX    32767L
+#endif
+
+struct rc_conf {
+    char vidmode[RC_VIDMODE_MAX];   /* "40" or "80" */
+    int  enable_dmesg;              /* 0/1 */
+    int  enable_timesync;           /* 0/1 */
+    char timesync_host[RC_HOST_MAX];
+    int  enable_inetd;              /* 0/1 */
+    char syslog_host[RC_HOST_MAX];
+};
+
+struct rc_service {
+    const char *name;
+    const char *path;
+    int daemon;                     /* 1 = long-running, has a PID file */
+    int one_shot;                   /* 1 = run and exit */
+};
+
+/* Case-insensitive string equality (avoids <strings.h>/feature macros). */
+static int rc_ieq(const char *a, const char *b)
+{
+    while (*a && *b) {
+        char ca = *a, cb = *b;
+        if (ca >= 'A' && ca <= 'Z')
+            ca = (char)(ca + 32);
+        if (cb >= 'A' && cb <= 'Z')
+            cb = (char)(cb + 32);
+        if (ca != cb)
+            return 0;
+        ++a;
+        ++b;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static char *rc_trim(char *s)
+{
+    char *e;
+    while (*s == ' ' || *s == '\t')
+        ++s;
+    e = s + strlen(s);
+    while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n'))
+        *--e = '\0';
+    return s;
+}
+
+/* 1 = true, 0 = false, -1 = unrecognized. */
+static int rc_bool(const char *v)
+{
+    if (!v)
+        return -1;
+    if (rc_ieq(v, "yes") || rc_ieq(v, "1") || rc_ieq(v, "true") || rc_ieq(v, "on"))
+        return 1;
+    if (rc_ieq(v, "no") || rc_ieq(v, "0") || rc_ieq(v, "false") || rc_ieq(v, "off"))
+        return 0;
+    return -1;
+}
+
+static void rc_conf_defaults(struct rc_conf *c)
+{
+    memset(c, 0, sizeof *c);
+    strcpy(c->vidmode, "80");
+    c->enable_dmesg = 1;
+    c->enable_timesync = 0;
+    c->enable_inetd = 0;
+    c->timesync_host[0] = '\0';
+    c->syslog_host[0] = '\0';
+}
+
+/* Parse KEY=VALUE lines: blank lines and '#' comments (full-line or inline)
+ * ignored, surrounding whitespace trimmed, matching ".." / '..' quotes
+ * stripped. Unknown keys are ignored (forward-compatible). Returns 0, or -1
+ * on a malformed line (no '='), a bad bool, a bad VIDMODE, or overflow. */
+static int rc_conf_parse(const char *text, struct rc_conf *c)
+{
+    const char *p = text;
+
+    rc_conf_defaults(c);
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        char line[RC_LINE_MAX];
+        char *key, *val, *eq, *hash;
+
+        if (len >= sizeof line)
+            return -1;
+        memcpy(line, p, len);
+        line[len] = '\0';
+        p = nl ? nl + 1 : p + len;
+
+        hash = strchr(line, '#');
+        if (hash)
+            *hash = '\0';
+        key = rc_trim(line);
+        if (!*key)
+            continue;
+        eq = strchr(key, '=');
+        if (!eq)
+            return -1;
+        *eq = '\0';
+        key = rc_trim(key);
+        val = rc_trim(eq + 1);
+        {
+            size_t vl = strlen(val);
+            if (vl >= 2 &&
+                ((val[0] == '"' && val[vl - 1] == '"') ||
+                 (val[0] == '\'' && val[vl - 1] == '\''))) {
+                val[vl - 1] = '\0';
+                ++val;
+            }
+        }
+        if (rc_ieq(key, "VIDMODE")) {
+            if (strcmp(val, "40") != 0 && strcmp(val, "80") != 0)
+                return -1;
+            strcpy(c->vidmode, val);
+        } else if (rc_ieq(key, "ENABLE_DMESG")) {
+            int b = rc_bool(val);
+            if (b < 0)
+                return -1;
+            c->enable_dmesg = b;
+        } else if (rc_ieq(key, "ENABLE_TIMESYNC")) {
+            int b = rc_bool(val);
+            if (b < 0)
+                return -1;
+            c->enable_timesync = b;
+        } else if (rc_ieq(key, "ENABLE_INETD")) {
+            int b = rc_bool(val);
+            if (b < 0)
+                return -1;
+            c->enable_inetd = b;
+        } else if (rc_ieq(key, "TIMESYNC_HOST")) {
+            if (strlen(val) >= sizeof c->timesync_host)
+                return -1;
+            strcpy(c->timesync_host, val);
+        } else if (rc_ieq(key, "SYSLOG_HOST")) {
+            if (strlen(val) >= sizeof c->syslog_host)
+                return -1;
+            strcpy(c->syslog_host, val);
+        }
+        /* else: unknown key, ignore */
+    }
+    return 0;
+}
+
+/* Service names must be 1..10 [A-Za-z0-9] (PID-file-safe; no '/', no '..'). */
+static int rc_name_ok(const char *name)
+{
+    unsigned i;
+    if (!name)
+        return 0;
+    for (i = 0; name[i]; ++i) {
+        char ch = name[i];
+        if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+              (ch >= '0' && ch <= '9')))
+            return 0;
+    }
+    return i >= 1 && i <= 10;
+}
+
+/* Built-in service registry, or NULL for an unknown/path-traversal name. */
+static const struct rc_service *rc_service_lookup(const char *name)
+{
+    static const struct rc_service tbl[] = {
+        { "inetd",    "/bin/inetd",    1, 0 },
+        { "dmesg",    "/bin/dmesg",    0, 1 },
+        { "timesync", "/bin/timesync", 0, 1 },
+        { "vidmode",  "/bin/vidmode",  0, 1 },
+    };
+    unsigned i;
+
+    if (!rc_name_ok(name))
+        return 0;
+    for (i = 0; i < sizeof tbl / sizeof tbl[0]; ++i)
+        if (strcmp(name, tbl[i].name) == 0)
+            return &tbl[i];
+    return 0;
+}
+
+/* HOST-only test hook (A2-602; never in the maux build): redirect a
+ * service's binary via SERVICE_TEST_BIN_<UPPERNAME> ("path [args ...]").
+ * Lets the Linux host test launch a daemon without touching /bin; the
+ * maux build has no such override. */
+#ifdef SERVICE_TEST_HOOK
+#ifndef SERVICE_HOST
+#error "SERVICE_TEST_HOOK requires SERVICE_HOST (never in the maux build)"
+#endif
+static char hook_argbuf[256];
+
+static int rc_hook_argv(const char *name, char *out[], int maxa)
+{
+    char var[32];
+    unsigned i = 0, j;
+    const char *v;
+    int ac = 0;
+    static const char pre[] = "SERVICE_TEST_BIN_";
+    while (pre[i] && i + 1 < sizeof var) {
+        var[i] = pre[i];
+        ++i;
+    }
+    for (j = 0; name[j] && i + 1 < sizeof var; ++j) {
+        char ch = name[j];
+        var[i++] = (char)((ch >= 'a' && ch <= 'z') ? ch - 32 : ch);
+    }
+    var[i] = '\0';
+    if (name[j] != '\0')
+        return 0;
+    v = getenv(var);
+    if (!v || !*v)
+        return 0;
+    /* split on blanks into the static buffer (no shell, no malloc) */
+    i = 0;
+    for (;;) {
+        while (*v == ' ' || *v == '\t')
+            ++v;
+        if (!*v)
+            break;
+        if (ac + 1 >= maxa || i >= sizeof hook_argbuf - 1)
+            return 0;
+        out[ac++] = &hook_argbuf[i];
+        while (*v && *v != ' ' && *v != '\t' &&
+               i + 1 < sizeof hook_argbuf)
+            hook_argbuf[i++] = *v++;
+        hook_argbuf[i++] = '\0';
+    }
+    out[ac] = 0;
+    return ac;
+}
+#endif
+
+/* Build "/tmp/<name>.pid" (ProDOS-legal: basename <= 15 chars). 0/-1. */
+/* The pid-file directory: SVC_RUN_DIR by default, overridable with
+ * `-p <dir>` (A2-611) so a host test can use a private directory. */
+static char rc_run_dir[RC_RUNDIR_MAX] = SVC_RUN_DIR;
+
+static int rc_set_run_dir(const char *dir)
+{
+    unsigned n;
+
+    if (!dir)
+        return -1;
+    n = (unsigned)strlen(dir);
+    if (n == 0 || n >= RC_RUNDIR_MAX)
+        return -1;
+    memcpy(rc_run_dir, dir, n + 1);
+    return 0;
+}
+
+static int rc_pid_path(const char *name, char *out, unsigned cap)
+{
+    if (!rc_name_ok(name))
+        return -1;
+    if ((unsigned)snprintf(out, cap, "%s/%s.pid", rc_run_dir, name) >= cap)
+        return -1;
+    return 0;
+}
+
+/* Parse a PID file body: decimal, 1..RC_PID_MAX, trailing whitespace
+ * allowed. Rejects empty, non-numeric, <= 0, out of range, trailing
+ * garbage. 0/-1. */
+static int rc_parse_pid(const char *s, int *pid)
+{
+    char *end;
+    long v;
+
+    if (!s)
+        return -1;
+    v = strtol(s, &end, 10);
+    if (end == s)
+        return -1;
+    while (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r')
+        ++end;
+    if (*end != '\0')
+        return -1;
+    if (v <= 0 || v > RC_PID_MAX)
+        return -1;
+    *pid = (int)v;
+    return 0;
+}
+
+#endif /* MAUX_RC_CONF_H */
