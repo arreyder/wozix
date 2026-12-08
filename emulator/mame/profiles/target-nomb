@@ -1,0 +1,15 @@
+# MAME approximation of the planned apple2-lab IIe WITHOUT a Mockingboard
+# (emulator/mame/profiles/target with -sl4 cleared). Used by viaprobe
+# --no-card: maux boots in cooperative TIMER_MD_COOP mode with zero VIAs, and
+# -aux rw3 / -sl7 a2sd stay intact so emu-run.sh -hard works.
+#
+#   aux  rw3           RAMWorks III
+#   sl2  ""            Super Serial Card     (DISABLED until 341-0065-a is dumped)
+#   sl4  ""            Mockingboard          (removed for this profile)
+#   sl6  ""            Disk II               (DISABLED until P5/P6 PROMs are dumped)
+#   sl7  a2sd          AppleIISd SmartPort
+-aux rw3
+-sl2 ""
+-sl4 ""
+-sl6 ""
+-sl7 a2sd

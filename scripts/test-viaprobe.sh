@@ -11,8 +11,8 @@
 #   scripts/test-viaprobe.sh [--no-card]
 #       Full run (needs the MAME reservation): boot the staged disk with the
 #       `target` profile (-sl4 mockingboard) and assert the VIAPROBE status=OK
-#       table; --no-card uses the `stock-nmos` profile (no Mockingboard) and
-#       asserts status=NONE.
+#       table; --no-card uses the `target-nomb` profile (-sl4 cleared, still
+#       -aux rw3/-sl7 a2sd so emu-run.sh -hard works) and asserts status=NONE.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
@@ -37,7 +37,7 @@ a_expect='status=OK'
 for arg in "$@"; do
     case "$arg" in
         --stage-only) STAGE_ONLY=1 ;;
-        --no-card) PROFILE=stock-nmos; a_expect='status=NONE' ;;
+        --no-card) PROFILE=target-nomb; a_expect='status=NONE' ;;
         -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
         *) echo "test-viaprobe: unknown argument '$arg'" >&2; exit 2 ;;
     esac
