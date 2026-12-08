@@ -116,3 +116,48 @@ func TestCLIEndToEnd(t *testing.T) {
 		t.Fatalf("fsck.minix rejected CLI image: %v\n%s", err, fout)
 	}
 }
+
+// TestCLIImportPOFreePct (A2-577): the --free-pct flag is validated and a
+// larger reservation yields a strictly larger image.
+func TestCLIImportPOFreePct(t *testing.T) {
+	bin := buildCLI(t)
+	dir := t.TempDir()
+	po := filepath.Join(dir, "test.po")
+	script := filepath.Join("..", "..", "scripts", "mkprodos_test_image.py")
+	if out, err := exec.Command("python3", script, po).CombinedOutput(); err != nil {
+		t.Fatalf("mkprodos_test_image.py: %v\n%s", err, out)
+	}
+
+	// Out-of-range values are rejected before any image is written.
+	for _, bad := range []string{"0", "100", "-5", "abc"} {
+		img := filepath.Join(dir, "bad"+bad+".img")
+		code, _, errs := run(t, bin, "import-po", "--free-pct", bad, po, img)
+		if code == 0 {
+			t.Errorf("--free-pct %s should fail", bad)
+		}
+		if !strings.Contains(errs, "out of range") {
+			t.Errorf("--free-pct %s: stderr %q", bad, errs)
+		}
+		if _, err := os.Stat(img); err == nil {
+			t.Errorf("--free-pct %s wrote an image despite failing", bad)
+		}
+	}
+
+	size := func(pct string) int64 {
+		img := filepath.Join(dir, "fp"+pct+".img")
+		if code, _, errs := run(t, bin, "import-po", "--free-pct="+pct, po, img); code != 0 {
+			t.Fatalf("import-po --free-pct=%s rc=%d err=%s", pct, code, errs)
+		}
+		if code, out, _ := run(t, bin, "fsck", img); code != 0 || !strings.Contains(out, "clean") {
+			t.Fatalf("fsck rc=%d out=%q", code, out)
+		}
+		st, err := os.Stat(img)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st.Size()
+	}
+	if a, b := size("10"), size("40"); b <= a {
+		t.Errorf("free-pct 40 image (%d B) not larger than 10 (%d B)", b, a)
+	}
+}

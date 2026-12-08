@@ -21,7 +21,7 @@ func usage() {
 	fmt.Fprint(os.Stderr, `usage:
   a2minix mkfs   -2 -n 30 -i <inodes> [-z <zones>] <image>
   a2minix import [-v] <manifest> <image>
-  a2minix import-po [-v] [-i <inodes>] [-z <zones>] <volume.po> <image.minix>
+  a2minix import-po [-v] [--free-pct <n>] [-i <inodes>] [-z <zones>] <volume.po> <image.minix>
   a2minix ls     [-l] <image> <path>
   a2minix cat    <image> <path>
   a2minix stat   <image> <path>
@@ -196,7 +196,17 @@ func cmdImportPO(args []string) {
 				die("-z %q out of range", args[i])
 			}
 			opts.Zones = uint32(n)
+		case "--free-pct":
+			i++
+			if i >= len(args) {
+				die("--free-pct needs a value")
+			}
+			opts.FreePct = parseFreePct(args[i])
 		default:
+			if v, ok := strings.CutPrefix(a, "--free-pct="); ok {
+				opts.FreePct = parseFreePct(v)
+				continue
+			}
 			if strings.HasPrefix(a, "-") {
 				die("unknown flag %q", a)
 			}
@@ -212,6 +222,16 @@ func cmdImportPO(args []string) {
 	if err := a2minix.ImportPO(rest[0], rest[1], opts); err != nil {
 		die("%v", err)
 	}
+}
+
+// parseFreePct validates the --free-pct value: the percentage of zones and
+// inodes kept free for a writable root (A2-577).
+func parseFreePct(s string) int {
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 1 || n > 99 {
+		die("--free-pct %q out of range (1..99)", s)
+	}
+	return n
 }
 
 func cmdLs(args []string) {

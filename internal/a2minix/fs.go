@@ -204,6 +204,30 @@ func (fs *FS) Geometry() (zones, inodes, firstdata uint32) {
 	return fs.g.zones, fs.g.ninodes, fs.g.firstdata
 }
 
+// Usage returns the allocated and free counts read from the on-disk bitmaps
+// (A2-577). Used inodes exclude the reserved bit 0 and include the root inode;
+// used zones count data zones only -- the metadata zones in [0, firstdata) are
+// always allocated and are not tracked by the zone bitmap. freeZones is
+// therefore the number of allocatable data zones still available.
+func (fs *FS) Usage() (usedZones, freeZones, usedInodes, freeInodes uint32) {
+	for b := uint32(1); b <= fs.g.ninodes; b++ {
+		if testBit(fs.imap, b) {
+			usedInodes++
+		}
+	}
+	if fs.g.zones > fs.g.firstdata {
+		data := fs.g.zones - fs.g.firstdata
+		for b := uint32(1); b <= data; b++ {
+			if testBit(fs.zmap, b) {
+				usedZones++
+			}
+		}
+		freeZones = data - usedZones
+	}
+	freeInodes = fs.g.ninodes - usedInodes
+	return
+}
+
 func (fs *FS) flushMeta() error {
 	sb := fs.sb
 	sb.Magic = Magic

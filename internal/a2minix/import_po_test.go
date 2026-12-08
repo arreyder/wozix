@@ -2,6 +2,7 @@ package a2minix
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -197,5 +198,80 @@ func TestImportPOAutoGeometry(t *testing.T) {
 	}
 	if err := fs.Fsck(); err != nil {
 		t.Fatalf("Fsck(auto): %v", err)
+	}
+}
+
+// TestImportPOFreePct (A2-577): auto-sizing reserves at least FreePct% of the
+// image's zones and inodes for a writable root, and a larger FreePct yields a
+// larger image. Default (zero value) is DefaultFreePct.
+func TestImportPOFreePct(t *testing.T) {
+	dir := t.TempDir()
+	po := buildSyntheticPO(t, dir)
+	type geom struct{ zones, inodes, freeZ, freeI uint32 }
+	importAt := func(pct int) geom {
+		img := filepath.Join(dir, fmt.Sprintf("f%d.minix", pct))
+		if err := ImportPO(po, img, POImportOptions{FreePct: pct}); err != nil {
+			t.Fatalf("ImportPO(free-pct=%d): %v", pct, err)
+		}
+		fs, err := Open(img)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer fs.Close()
+		if err := fs.Fsck(); err != nil {
+			t.Fatalf("Fsck(free-pct=%d): %v", pct, err)
+		}
+		z, i, _ := fs.Geometry()
+		_, fz, _, fi := fs.Usage()
+		return geom{z, i, fz, fi}
+	}
+	g10 := importAt(10)
+	g40 := importAt(40)
+	gdef := importAt(0) // zero value -> DefaultFreePct (25)
+
+	if g40.zones <= g10.zones || g40.inodes < g10.inodes {
+		t.Errorf("free-pct 40 not larger than 10: z10=%d i10=%d z40=%d i40=%d",
+			g10.zones, g10.inodes, g40.zones, g40.inodes)
+	}
+	for _, c := range []struct {
+		name string
+		g    geom
+		pct  uint32
+	}{{"10", g10, 10}, {"25/default", gdef, DefaultFreePct}, {"40", g40, 40}} {
+		if c.g.freeZ*100 < c.g.zones*c.pct {
+			t.Errorf("free-pct %s: free zones %d < %d%% of %d", c.name, c.g.freeZ, c.pct, c.g.zones)
+		}
+		if c.g.freeI*100 < c.g.inodes*c.pct {
+			t.Errorf("free-pct %s: free inodes %d < %d%% of %d", c.name, c.g.freeI, c.pct, c.g.inodes)
+		}
+	}
+	// Out-of-range reservations are rejected.
+	for _, bad := range []int{-1, 100} {
+		if err := ImportPO(po, filepath.Join(dir, "bad.minix"), POImportOptions{FreePct: bad}); err == nil {
+			t.Errorf("FreePct %d should be rejected", bad)
+		}
+	}
+}
+
+// TestImportPOFreePctExplicitWins (A2-577): an explicit Inodes/Zones overrides
+// the free-space reservation.
+func TestImportPOFreePctExplicitWins(t *testing.T) {
+	dir := t.TempDir()
+	po := buildSyntheticPO(t, dir)
+	img := filepath.Join(dir, "explicit.minix")
+	if err := ImportPO(po, img, POImportOptions{Inodes: 64, Zones: 256, FreePct: 40}); err != nil {
+		t.Fatalf("ImportPO: %v", err)
+	}
+	fs, err := Open(img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fs.Close()
+	z, i, _ := fs.Geometry()
+	if z != 256 || i != 64 {
+		t.Errorf("explicit geometry ignored: zones=%d inodes=%d, want 256/64", z, i)
+	}
+	if err := fs.Fsck(); err != nil {
+		t.Fatalf("Fsck: %v", err)
 	}
 }

@@ -15,10 +15,19 @@ import (
 // receives one line per file and one line per dropped metadata item, per
 // docs/architecture/minix-v2-phase4-pmli-map.md sections 2-3.
 type POImportOptions struct {
-	Inodes  uint16
-	Zones   uint32
+	Inodes uint16
+	Zones  uint32
+	// FreePct reserves free space for a writable root: the auto-sized image
+	// keeps at least FreePct% of its zones and inodes unallocated. 0 means
+	// DefaultFreePct (25); it is ignored for whichever of Inodes/Zones is
+	// given explicitly. Negative or >= 100 is an error.
+	FreePct int
 	Verbose io.Writer
 }
+
+// DefaultFreePct is the free-space reservation ImportPO applies when
+// POImportOptions.FreePct is left at its zero value (A2-577).
+const DefaultFreePct = 25
 
 // poModeFor maps a ProDOS entry to a Minix v2 mode: directories 0755; BIN $06
 // and SYS $FF carry the exec bit (the fixed $0800 load convention); every
@@ -74,7 +83,18 @@ func poFileZoneNeed(size uint32) uint64 {
 }
 
 // poGeometry derives the Minix geometry: inode count and 1 KiB zone count.
+// When auto-sizing it also reserves freePct% of both, so the mounted volume
+// has room to grow (A2-577).
 func poGeometry(entries []prodos.Entry, opts POImportOptions) (uint16, uint32, error) {
+	freePct := opts.FreePct
+	if freePct == 0 {
+		freePct = DefaultFreePct
+	}
+	if freePct < 0 || freePct >= 100 {
+		return 0, 0, fmt.Errorf("a2minix: free-pct %d out of range (1..99)", freePct)
+	}
+	keep := uint64(100 - freePct) // percent of the image that may be used
+
 	files := 0
 	dirs := map[string]bool{"/": true}
 	children := map[string]int{"/": 0}
@@ -104,10 +124,12 @@ func poGeometry(entries []prodos.Entry, opts POImportOptions) (uint16, uint32, e
 
 	inodes := opts.Inodes
 	if inodes == 0 {
-		need := uint32(files + len(dirs) + 8)
+		need := uint64(files + len(dirs) + 8)
 		if need < 32 {
 			need = 32
 		}
+		// Reserve freePct% of the inodes too.
+		need = (need*100 + keep - 1) / keep
 		if need > 0xffff {
 			return 0, 0, fmt.Errorf("a2minix: too many inodes (%d)", need)
 		}
@@ -117,17 +139,19 @@ func poGeometry(entries []prodos.Entry, opts POImportOptions) (uint16, uint32, e
 	zones := opts.Zones
 	if zones == 0 {
 		zones = 64
-		for i := 0; i < 32; i++ {
+		for i := 0; i < 64; i++ {
 			g, err := computeGeometry(zones, inodes)
 			if err != nil {
 				zones = zones*2 + 64
 				continue
 			}
-			need := uint64(g.firstdata) + dataZones
-			if need <= uint64(zones) {
+			used := uint64(g.firstdata) + dataZones
+			// zones must be at least used/keep (so free >= freePct%).
+			minTotal := (used*100 + keep - 1) / keep
+			if uint64(zones) >= minTotal {
 				break
 			}
-			zones = uint32(need) + 16
+			zones = uint32(minTotal) + 16
 		}
 	}
 	if _, err := computeGeometry(zones, inodes); err != nil {
