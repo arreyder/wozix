@@ -589,6 +589,10 @@ func (fs *FS) addDirent(in *inode, childIno uint32, name string) error {
 
 // Mkdir creates a directory at path with the given permission bits.
 func (fs *FS) Mkdir(path string, mode uint16) error {
+	// A2-641: one inode and at least one zone; refuse before mutating.
+	if err := fs.room(2, 1); err != nil {
+		return err
+	}
 	return fs.MkdirAt(path, mode, 0, 0)
 }
 

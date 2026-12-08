@@ -197,11 +197,22 @@ func Diff(a, b []Entry) []string {
 			out = append(out, "-"+ea.String())
 		case !oka:
 			out = append(out, "+"+eb.String())
-		case ea != eb:
+		case !entryEqual(ea, eb):
 			out = append(out, "-"+ea.String(), "+"+eb.String())
 		}
 	}
 	return out
+}
+
+// entryEqual compares two tree entries. A directory's Size is deliberately not
+// compared: the manifest format records a directory's mode but not its on-disk
+// size (which counts the "." and ".." dirents), so an image and a manifest that
+// describe the same tree must still compare equal (A2-641).
+func entryEqual(a, b Entry) bool {
+	if a.Type == "dir" && b.Type == "dir" {
+		return a.Path == b.Path && a.Mode == b.Mode && a.Uid == b.Uid && a.Gid == b.Gid
+	}
+	return a == b
 }
 
 // IsImage reports whether path looks like a Minix v2 image.

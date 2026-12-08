@@ -24,7 +24,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 stage_preflight_env "$ROOT" || exit 1
 
 STAGE=0
-LABEL=""
+LABEL="A2-641 M6 tools + service + utime/iotop on the Phase 3a RW line (b59 0001-0009)"
 while [ $# -gt 0 ]; do
     case "$1" in
     --stage-only) STAGE=1 ;;
@@ -49,7 +49,12 @@ say() { echo "$@" | tee -a "$LOG"; }
 # --- the tool set ----------------------------------------------------------
 # Every tool the M6 stage runners build, plus the service manager and the two
 # observability utilities. Absent sources are reported, not invented.
-TOOLS="dmesg logger telnet inetd ping anc viaprobe service utime iotop motd sysmon httpget timesync vidmode"
+# Every maux user tool the merged tree can build, minus the test harnesses and
+# conformance programs (which are not things to run from a playground prompt).
+# The build loop is tolerant: a tool that will not build is recorded as excluded
+# rather than failing the card (A2-641 item 1).
+TOOLS="anc awk base64 bsort cbank cc cdiag dmesg evi free hexdump httpget inetd iostat iotop less logger motd msh netstat nget pdcp ping pkg rgrep seq service stat sysmon tac tar telnet timesync top ups uptime utime viaprobe vidmode vmstat"
+EXCLUDE="bankbench cattest cfile chello cmemstress cpipeleak cpipeatom cpoll cposix cposix2 cproc cstdio ctcp ctrunc"
 
 say "== 1. patched kernel (third_party/patches/maux) =="
 if [ ! -f "$ROOT/build/disks/maux-patched.po" ]; then
@@ -100,15 +105,24 @@ export B59WT
 say "  bank59: $B59_IMAGE $(stat -c %s "$B59_IMAGE") B sha256 $B59_SHA"
 
 say "== 3. unit 2: a Minix v2 demo tree (a2minix) =="
-[ -x "$A2MINIX" ] || ( cd "$ROOT" && go build -o "$A2MINIX" ./cmd/a2minix ) >>"$LOG" 2>&1
+# Always rebuild: a host tool left over from an earlier source revision would
+# otherwise be used for the unit-2 checks (A2-634 F1's class).
+( cd "$ROOT" && go build -o "$A2MINIX" ./cmd/a2minix ) >>"$LOG" 2>&1
 [ -x "$A2DISK" ] || stage_make tools/a2disk >>"$LOG" 2>&1
 rm -f "$UNIT2" "$O/demo.txt" "$O/hello.txt"
 printf 'playground demo tree: rebuilt by scripts/build-playground-card.sh\n' > "$O/demo.txt"
 printf 'hello from the playground card\n' > "$O/hello.txt"
-"$A2MINIX" mkfs -2 -n 30 -i 64 -z 256 "$UNIT2" >>"$LOG" 2>&1
+# 8 MiB / 512 inodes: room to cp, mkdir and rm interactively, and to hold a
+# 20 KiB file (20 blocks -> the single-indirect) as well as small ones.
+"$A2MINIX" mkfs -2 -n 30 -i 512 -z 8192 "$UNIT2" >>"$LOG" 2>&1
 "$A2MINIX" mkdir "$UNIT2" /demo >>"$LOG" 2>&1
+"$A2MINIX" mkdir "$UNIT2" /bin >>"$LOG" 2>&1
 "$A2MINIX" put "$UNIT2" "$O/demo.txt" /demo/README --mode 0644 >>"$LOG" 2>&1
 "$A2MINIX" put "$UNIT2" "$O/hello.txt" /HELLO --mode 0644 >>"$LOG" 2>&1
+head -c 20480 /dev/urandom > "$O/indirect.bin"
+"$A2MINIX" put "$UNIT2" "$O/indirect.bin" /bin/indirect.bin --mode 0644 >>"$LOG" 2>&1
+"$A2MINIX" put "$UNIT2" "$O/demo.txt" /bin/notes.txt --mode 0644 >>"$LOG" 2>&1
+"$A2MINIX" put "$UNIT2" "$O/hello.txt" /bin/hello.txt --mode 0644 >>"$LOG" 2>&1
 "$A2MINIX" fsck "$UNIT2" >>"$LOG" 2>&1
 say "  unit 2: $UNIT2 $(stat -c %s "$UNIT2") B sha256 $(sha256sum "$UNIT2" | cut -d' ' -f1)"
 
@@ -131,6 +145,47 @@ done
 "$ACX" import -f -d "$UNIT1" --raw -t BIN -a 0x1000 --dir=ETC -n RC.CONF "$ROOT/etc/rc.conf" >/dev/null
 "$ACX" import -f -d "$UNIT1" --raw -t BIN -a 0x1000 --dir=ETC -n RC.BSD "$ROOT/etc/rc.bsd" >/dev/null
 say "  ETC/RC.CONF + ETC/RC.BSD staged"
+
+say "== 5b. on-card README (corrected what-to-try) =="
+cat > "$O/README" <<'TXT'
+MAUX PLAYGROUND CARD  (A2-641)
+
+unit 1  the patched maux play volume: the M6 tools in BIN/, the BSD service
+        manager in BIN/SERVICE with ETC/RC.CONF + ETC/RC.BSD, and utime/iotop.
+unit 2  a Minix v2 volume, mounted read-write at /mnt/MINIX (Phase 3a):
+        /HELLO, /demo/README, /bin/{indirect.bin (>7 blocks), notes.txt, hello.txt}
+
+WHAT TO TRY
+  telnet                      connect to the lab gateway
+  ping <host>                 per-probe + a summary
+  httpget <url>               fetch over the gateway
+  timesync [host]             set the clock
+  vidmode 80 | vidmode 40     switch the display
+  motd                        the message of the day
+  sysmon -n 3                 three live frames
+  logger -t demo hello        syslog, then: dmesg
+  service list                list the services (this build spells it `list`,
+                              not `--list`)
+  service inetd start         start the inetd daemon from ETC/RC.CONF
+  service inetd status        stopped (3) / running (0)
+  service inetd stop          stop it
+  utime ls /bin               real/user/sys/idle + syscall, switch, disk and
+                              pipe deltas for the child
+  iotop                       live system row + per-process table
+  iotop -b -n 3               scrolling lines, three samples
+  iotop -p -d 2               hide the process table, two-second interval
+        First sample caveat: the very first frame reports since-boot totals,
+        not a one-interval delta (a fix is pending in A2-640).
+  ls /mnt/MINIX               the Minix tree
+  cat /mnt/MINIX/HELLO
+  ls -l /mnt/MINIX/bin
+  mkdir /mnt/MINIX/new
+  cp /bin/echo /mnt/MINIX/echo2      write into the Minix volume
+  rm /mnt/MINIX/echo2
+  sync                        flush it; then check it on the host with a2minix
+TXT
+"$ACX" import -f -d "$UNIT1" --raw -t BIN -a 0x1000 -n README "$O/README" >/dev/null
+say "  README staged on unit 1 ($(stat -c %s "$O/README") B)"
 
 say "== 6. assemble the card =="
 "$A2DISK" normalize "$UNIT1" >/dev/null 2>&1

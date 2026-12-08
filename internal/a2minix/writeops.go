@@ -86,6 +86,28 @@ func (fs *FS) freeInodeData(in *inode) error {
 	return nil
 }
 
+// freeIndirectIfUnused returns the single- and double-indirect blocks (and the
+// double's children) to the free map when the file no longer needs them.
+// keep is the number of data blocks that remain.
+func (fs *FS) freeIndirectIfUnused(in *inode, keep uint32) error {
+	if in.Zone[8] != 0 && keep <= 7+256 {
+		if b, err := fs.readZone(in.Zone[8]); err == nil {
+			for d := 0; d < 256; d++ {
+				if sub := binaryLE.Uint32(b[d*4:]); sub != 0 {
+					fs.freeZone(sub)
+				}
+			}
+		}
+		fs.freeZone(in.Zone[8])
+		in.Zone[8] = 0
+	}
+	if in.Zone[7] != 0 && keep <= 7 {
+		fs.freeZone(in.Zone[7])
+		in.Zone[7] = 0
+	}
+	return nil
+}
+
 // freeInode returns the inode to the bitmap and blanks it.
 func (fs *FS) freeInode(ino uint32, in *inode) error {
 	if ino < 1 || ino >= uint32(fs.g.ninodes) {
@@ -275,6 +297,12 @@ func (fs *FS) Truncate(path string, size uint32) error {
 	}
 	keep := (size + BlockSize - 1) / BlockSize
 	old := (in.Size + BlockSize - 1) / BlockSize
+	// A2-641: refuse before allocating, so a failed grow leaves fsck clean.
+	if keep > old {
+		if err := fs.room(keep-old+1, 1); err != nil {
+			return err
+		}
+	}
 	if err := fs.writeInodeData(&in, data); err != nil {
 		return err
 	}
@@ -285,6 +313,11 @@ func (fs *FS) Truncate(path string, size uint32) error {
 				return err
 			}
 		}
+	}
+	// A2-641: the indirect blocks the smaller file no longer needs must go back
+	// to the free map too, or a truncate-shrank file leaks them.
+	if err := fs.freeIndirectIfUnused(&in, keep); err != nil {
+		return err
 	}
 	if err := fs.writeInode(ino, in); err != nil {
 		return err

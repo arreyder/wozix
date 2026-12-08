@@ -343,3 +343,86 @@ func TestRefuseAndNames(t *testing.T) {
 		t.Fatalf("fsck: %v", err)
 	}
 }
+
+// A2-641: a truncate that shrinks a file below the single-indirect needs to
+// return both the freed data zones and the indirect block itself.
+func TestTruncateFreesIndirect(t *testing.T) {
+	dir := t.TempDir()
+	img := filepath.Join(dir, "t.img")
+	mkfsT(t, img, 64, 512)
+	fs, err := Open(img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fs.Close()
+	uz0, _, _, _ := fs.Usage()
+	if err := fs.Put("/big", make([]byte, 30000), 0o644, 0, 0); err != nil { // 30 blocks
+		t.Fatal(err)
+	}
+	uz1, _, _, _ := fs.Usage()
+	if err := fs.Truncate("/big", 1024); err != nil { // back to one block
+		t.Fatal(err)
+	}
+	uz2, _, _, _ := fs.Usage()
+	if err := fs.Fsck(); err != nil {
+		t.Fatalf("fsck: %v", err)
+	}
+	if uz2 != uz0+1 {
+		t.Fatalf("truncate leaked zones: %d -> %d -> %d (want the start + 1)", uz0, uz1, uz2)
+	}
+	if uz1 <= uz0+1 {
+		t.Fatalf("the grow did not allocate: %d -> %d", uz0, uz1)
+	}
+	if info, err := fs.Stat("/big"); err != nil || info.Size != 1024 {
+		t.Fatalf("stat after truncate: %v size %d", err, info.Size)
+	}
+}
+
+// A2-641: refusing a truncate-grow before it allocates leaves fsck clean, and
+// an equal image/manifest pair compares equal even though the manifest cannot
+// record a directory's size.
+func TestTruncateGrowRefusedAndDirDiff(t *testing.T) {
+	dir := t.TempDir()
+	img := filepath.Join(dir, "small.img")
+	mkfsT(t, img, 16, 32)
+	fs, err := Open(img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fs.Close()
+	if err := fs.Put("/f", []byte("x"), 0o644, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Truncate("/f", 64*1024); err == nil {
+		t.Fatal("expected the truncate-grow to be refused")
+	} else if !strings.Contains(err.Error(), "out of zones") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if err := fs.Fsck(); err != nil {
+		t.Fatalf("fsck after a refused grow: %v", err)
+	}
+	if err := fs.Mkdir("/d", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tree, err := fs.Tree()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "out")
+	manifest := filepath.Join(dir, "m.txt")
+	f, err := os.Create(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fs.Export(out, f); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	ment, err := ManifestEntries(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := Diff(tree, ment); len(d) != 0 {
+		t.Fatalf("image vs its manifest should be equal, got:\n%s", strings.Join(d, "\n"))
+	}
+}
