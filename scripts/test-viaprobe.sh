@@ -32,12 +32,13 @@ fi
 [[ -f ${MAUX_POOL_DISK:-} ]] || { echo "test-viaprobe: no patched disk (set MAUX_POOL_DISK)" >&2; exit 1; }
 
 STAGE_ONLY=0
+NOCARD=0
 PROFILE=${MAME_PROFILE:-target}
 a_expect='status=OK'
 for arg in "$@"; do
     case "$arg" in
         --stage-only) STAGE_ONLY=1 ;;
-        --no-card) PROFILE=target-nomb; a_expect='status=NONE' ;;
+        --no-card) PROFILE=target-nomb; a_expect='status=NONE'; NOCARD=1 ;;
         -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
         *) echo "test-viaprobe: unknown argument '$arg'" >&2; exit 2 ;;
     esac
@@ -64,6 +65,14 @@ trap cleanup EXIT INT TERM
 DISK="$WORK/viaprobe.po"
 cp "$MAUX_POOL_DISK" "$DISK"
 "$ACX" import -d "$DISK" --raw -t BIN -a 0x0800 --dir=BIN -n VIAPROBE "$VP_BIN" >/dev/null
+# --no-card boots tickless (TIMER_MD_COOP), where -k keystrokes never wake
+# TTY_READ: boot-trigger via /etc/rc instead (maux pid 1 runs ETC/RC before
+# the interactive shell; \r terminates the ProDOS TXT line).
+if ((NOCARD)); then
+    printf '/bin/viaprobe\r' >"$WORK/rc.txt"
+    "$ACX" delete -d "$DISK" ETC/RC 2>/dev/null || true
+    "$ACX" import -d "$DISK" --raw -t TXT -a 0x0000 --dir=ETC -n RC "$WORK/rc.txt" >/dev/null
+fi
 "$A2DISK" normalize "$DISK"
 
 echo "== staged /BIN entry =="
@@ -79,12 +88,22 @@ printf '%-10s import=%s export=%s\n' "BIN/VIAPROBE" "$a" "$b"
 
 # The `target` profile supplies the Mockingboard slot: `-sl4 mockingboard`
 # (emulator/mame/profiles/target); emu-run.sh has no per-run slot flag.
-mame_cmd=( scripts/emu-run.sh -i "$DISK" -o "$WORK/run" -p "$PROFILE" -f 3600 \
-    -e A2_CAPS=off -e A2_KEY_DELAY=900 -e A2_POST_FRAMES=2400 -k $'viaprobe\r' )
+# --no-card runs shorter with no -k (the ETC/RC trigger replaces keystrokes).
+if ((NOCARD)); then
+    mame_cmd=( scripts/emu-run.sh -i "$DISK" -o "$WORK/run" -p "$PROFILE" -f 1800 \
+        -e A2_CAPS=off -e A2_KEY_DELAY=900 -e A2_POST_FRAMES=2400 )
+else
+    mame_cmd=( scripts/emu-run.sh -i "$DISK" -o "$WORK/run" -p "$PROFILE" -f 3600 \
+        -e A2_CAPS=off -e A2_KEY_DELAY=900 -e A2_POST_FRAMES=2400 -k $'viaprobe\r' )
+fi
 echo "== MAME 0.285 command (profile $PROFILE, staged disk $DISK) =="
 printf '  %s\n' "${mame_cmd[*]}"
 
 if ((STAGE_ONLY)); then
+    if ((NOCARD)); then
+        printf '%s\n' "$listing" | grep -Eq '^    RC +TXT' \
+            || { echo "test-viaprobe: ETC/RC trigger missing" >&2; exit 1; }
+    fi
     echo "test-viaprobe: --stage-only PASS (0 MAME invocations)"
     exit 0
 fi
