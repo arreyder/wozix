@@ -27,8 +27,16 @@ TAIL=$("$ROOT/build/diag_core_host_test" 2>&1 | tail -1)
 say "$TAIL"
 case "$TAIL" in *"0 failures") ;; *) say "test-maux-diag-pack: core unit test failed"; exit 1;; esac
 
+say "== host(1) /etc/hosts + reply core (A2-652) =="
+gcc -std=c99 -Wall -Wextra -Werror -O2 -I "$ROOT/apps/maux" \
+    -o "$ROOT/build/host_core_host_test" "$ROOT/apps/maux/host_core_host_test.c" 2>&1 | tee -a "$LOG"
+"$ROOT/build/host_core_host_test" 2>&1 | tee -a "$LOG" >/dev/null
+HTAIL=$("$ROOT/build/host_core_host_test" 2>&1 | tail -1)
+say "$HTAIL"
+case "$HTAIL" in *"0 failures") ;; *) say "test-maux-diag-pack: host core unit test failed"; exit 1;; esac
+
 say "== target builds (LLVM-MOS, maux-llvm pattern rule) =="
-for t in hostname lsslot lsblk nc; do
+for t in hostname lsslot lsblk nc host; do
     stage_make "bin/maux-llvm/$t.bin" >>"$LOG" 2>&1
     BIN="$ROOT/build/bin/maux-llvm/$t.bin"
     MAP="$ROOT/build/bin/maux-llvm/$t.map"
@@ -42,5 +50,5 @@ if [ "$STAGE" = 1 ]; then
     exit 0
 fi
 say "== emulator command (owner-run; not executed here) =="
-say "  scripts/emu-run.sh -p target -f 1800 -k 'hostname{CR}lsslot{CR}lsblk{CR}hostname lab1{CR}hostname{CR}'"
+say "  scripts/emu-run.sh -p target -f 1800 -k 'hostname{CR}lsslot{CR}lsblk{CR}host apple2e{CR}hostname lab1{CR}hostname{CR}'"
 say "test-maux-diag-pack: HOST preflight PASS"

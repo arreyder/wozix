@@ -63,6 +63,12 @@ int net_listen_poll(unsigned int id);
  * Separate net_ping.o so non-callers pay 0 B. Returns 0 and *rtt_ms on a
  * successful probe, or -1 with errno / net_error() set. */
 int net_ping(const char *hostport, unsigned int *rtt_ms);
+/* A2-652 hostname resolution through the gateway (CmdResolve). Separate
+ * net_resolve.o so non-callers pay 0 B. Fills out with the NUL-separated
+ * addresses the gateway returned and returns their count (>= 1); -1 with
+ * errno / net_error() set when the lookup fails. /etc/hosts is the caller's
+ * first stop, not this object's. */
+int net_resolve(const char *name, char *out, unsigned int cap);
 unsigned char net_error(void);
 unsigned long net_frames(void);             /* request frames sent (incl. retries) */
 int net_serial_stats(unsigned *irqs, unsigned *overruns, unsigned *drops);
