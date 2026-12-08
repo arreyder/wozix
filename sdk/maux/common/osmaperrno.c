@@ -9,6 +9,16 @@ void (*maux_intr_hook)(void);           /* set by signal(): run handlers on EINT
 
 int __fastcall__ __osmaperrno(unsigned char oserror)
 {
+    /* M7+ VFS gap codes ($EC-$EF): no ProDOS byte maps to the right errno.
+     * Kept in a leading switch so cc65's short-branch codegen for the large
+     * table below stays in range; zero existing lines change. */
+    switch (oserror) {
+    case 0xEC: return ENOTDIR;
+    case 0xED: return EISDIR;
+    case 0xEE: return ENOTEMPTY;
+    case 0xEF: return EROFS;
+    default: break;
+    }
     switch (oserror) {
     case 0x00: return 0;
     case 0x27: return EIO;

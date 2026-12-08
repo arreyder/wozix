@@ -450,6 +450,10 @@ $(BIN)/maux-llvm/cdiag.bin: apps/maux/cdiag.c apps/maux/cdiag_asm.S $(MAUX_SDK)/
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Os -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/cdiag.c apps/maux/cdiag_asm.S
 
+$(BIN)/maux-llvm/pdcp.bin: apps/maux/pdcp.c os/maux/vfs/prodos_ro.c $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	$(MAUX_LLVM) $(MAUX_LLVM_CFLAGS) -Ios/maux/vfs -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/pdcp.c os/maux/vfs/prodos_ro.c
+
 MAUX_COMMISH_LLVM_APPS := cdiag cpipeleak cmemstress filestress polltest pollstress ctrunc free uptime ups stat netstat msh ipcbench
 .PHONY: commish-disks
 commish-disks: $(DISKS)/hwprobe.po $(DISKS)/maux-commish.po ## Standalone physical commissioning diagnostics images (NMOS hwprobe + native maux-commish)
