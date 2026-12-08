@@ -221,35 +221,53 @@ int pd_lookup(pd_fs_t *fs, const char *path, pd_entry_t *out)
 }
 
 /* Physical block for logical block lb (0 = sparse). ib is a scratch block. */
-static uint16_t pd_block_at(pd_fs_t *fs, const pd_entry_t *e, uint32_t lb, uint8_t *ib)
+/* Resolve logical block -> physical block (0 = sparse). Returns PD_OK, or
+ * PD_EIO when a key/index block is out of range -- no block callback issued. */
+static int pd_block_at(pd_fs_t *fs, const pd_entry_t *e, uint32_t lb, uint8_t *ib, uint16_t *out)
 {
     switch (e->storage_type) {
     case PD_ST_SEED:
-        return lb == 0 ? e->key_block : 0;
+        *out = lb == 0 ? e->key_block : 0;
+        return PD_OK;
     case PD_ST_SAP:
-        if (lb >= 256 || e->key_block == 0)
-            return 0;
+        if (lb >= 256 || e->key_block == 0) {
+            *out = 0;
+            return PD_OK;
+        }
+        if (e->key_block >= fs->total_blocks)
+            return PD_EIO;
         if (fs->read_blk512(fs->ctx, e->key_block, ib) != 0)
-            return 0;
-        return (uint16_t)((uint16_t)ib[lb] | (uint16_t)((uint16_t)ib[256 + lb] << 8));
+            return PD_EIO;
+        *out = (uint16_t)((uint16_t)ib[lb] | (uint16_t)((uint16_t)ib[256 + lb] << 8));
+        return PD_OK;
     case PD_ST_TREE: {
         uint32_t si = lb / 256;
         uint32_t di = lb % 256;
         uint8_t mb[PD_BLOCK_SIZE];
         uint16_t sub;
-        if (si >= 256 || e->key_block == 0)
-            return 0;
+        if (si >= 256 || e->key_block == 0) {
+            *out = 0;
+            return PD_OK;
+        }
+        if (e->key_block >= fs->total_blocks)
+            return PD_EIO;
         if (fs->read_blk512(fs->ctx, e->key_block, mb) != 0)
-            return 0;
+            return PD_EIO;
         sub = (uint16_t)((uint16_t)mb[si] | (uint16_t)((uint16_t)mb[256 + si] << 8));
-        if (sub == 0)
-            return 0;
+        if (sub == 0) {
+            *out = 0;
+            return PD_OK;
+        }
+        if (sub >= fs->total_blocks)
+            return PD_EIO;
         if (fs->read_blk512(fs->ctx, sub, ib) != 0)
-            return 0;
-        return (uint16_t)((uint16_t)ib[di] | (uint16_t)((uint16_t)ib[256 + di] << 8));
+            return PD_EIO;
+        *out = (uint16_t)((uint16_t)ib[di] | (uint16_t)((uint16_t)ib[256 + di] << 8));
+        return PD_OK;
     }
     default:
-        return 0;
+        *out = 0;
+        return PD_OK;
     }
 }
 
@@ -274,12 +292,15 @@ int32_t pd_read(pd_fs_t *fs, const pd_entry_t *e, uint32_t offset, void *buf, ui
         uint32_t lb = pos / PD_BLOCK_SIZE;
         uint32_t inblk = pos % PD_BLOCK_SIZE;
         uint32_t n = PD_BLOCK_SIZE - inblk;
-        uint16_t phys;
+        uint16_t phys = 0;
         uint32_t i;
 
         if (n > len - done)
             n = len - done;
-        phys = pd_block_at(fs, e, lb, blk);
+        if (pd_block_at(fs, e, lb, blk, &phys) != PD_OK)
+            return PD_EIO;
+        if (phys != 0 && phys >= fs->total_blocks)
+            return PD_EIO; /* out-of-range key block: no I/O issued */
         if (phys == 0) {
             for (i = 0; i < n; ++i)
                 out[done + i] = 0; /* sparse block */

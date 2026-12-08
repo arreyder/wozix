@@ -32,10 +32,16 @@ static int g_checks, g_fails;
 
 typedef struct { int fd; } blkctx_t;
 
+static uint32_t g_img_blocks512; /* set per hostile fixture */
+static uint32_t g_rd_oob;        /* block requests past the image */
+
 static int file_read_blk(void *vctx, uint32_t blk, uint8_t *buf)
 {
     blkctx_t *c = (blkctx_t *)vctx;
-    ssize_t n = pread(c->fd, buf, MX_BLOCK512, (off_t)blk * (off_t)MX_BLOCK512);
+    ssize_t n;
+    if (g_img_blocks512 && blk >= g_img_blocks512)
+        g_rd_oob++;
+    n = pread(c->fd, buf, MX_BLOCK512, (off_t)blk * (off_t)MX_BLOCK512);
     return n == (ssize_t)MX_BLOCK512 ? 0 : -1;
 }
 
@@ -364,6 +370,172 @@ static void check_cache_tiebreak(const char *img)
     close(ctx.fd);
 }
 
+
+static void patch32(int fd, long off, uint32_t v)
+{
+    uint8_t b[4];
+    ssize_t n;
+    b[0] = (uint8_t)v; b[1] = (uint8_t)(v >> 8); b[2] = (uint8_t)(v >> 16); b[3] = (uint8_t)(v >> 24);
+    n = pwrite(fd, b, 4, off);
+    (void)n;
+}
+static void patch16(int fd, long off, uint16_t v)
+{
+    uint8_t b[2];
+    ssize_t n;
+    b[0] = (uint8_t)v; b[1] = (uint8_t)(v >> 8);
+    n = pwrite(fd, b, 2, off);
+    (void)n;
+}
+
+/* A2-561: hostile-image fixtures. Each rebuilds a clean image, corrupts one
+ * zone/inode/superblock field, and asserts the core returns MX_EIO (or the
+ * inode error) WITHOUT issuing an out-of-range block callback. */
+static void check_hostile(const char *dir, const char *a2minix)
+{
+    char img[512], hostf[512], man[512], cmd[4096];
+    int fd; blkctx_t ctx; mx_fs_t fs; mx_inode_t in, root;
+    uint16_t ino = 0;
+    long itab, ioff, doff;
+    uint8_t b[128];
+    uint16_t vz0, vz7;
+    int32_t r;
+    unsigned i;
+
+    snprintf(img, sizeof img, "%s/hostile.img", dir);
+    snprintf(hostf, sizeof hostf, "%s/bad.bin", dir);
+    snprintf(man, sizeof man, "%s/bad.man", dir);
+    {
+        FILE *f = fopen(hostf, "wb");
+        for (i = 0; i < 16u * 1024u; ++i)
+            fputc((int)((i * 3u + 1u) & 0xffu), f);
+        fclose(f);
+    }
+    {
+        FILE *f = fopen(man, "w");
+        fprintf(f, "%s /BAD 0644\n", hostf);
+        fclose(f);
+    }
+    g_img_blocks512 = (1024u * 1024u) / MX_BLOCK512;
+
+    /* Probe the clean layout once to learn the inode number and offsets. */
+    snprintf(cmd, sizeof cmd,
+             "'%s' mkfs -2 -n 30 -i 352 -z 1024 '%s' >/dev/null 2>&1 && "
+             "'%s' import '%s' '%s' >/dev/null 2>&1", a2minix, img, a2minix, man, img);
+    CHECK(system(cmd) == 0, "hostile: build clean image");
+    ctx.fd = open(img, O_RDWR);
+    if (ctx.fd < 0 || mx_mount(&fs, file_read_blk, &ctx) != MX_OK) {
+        CHECK(0, "hostile: mount clean");
+        if (ctx.fd >= 0) close(ctx.fd);
+        return;
+    }
+    CHECK(mx_lookup(&fs, "/BAD", &ino, &in) == MX_OK, "hostile: find /BAD inode=%u", ino);
+    itab = ((long)2 + fs.s_imap_blocks + fs.s_zmap_blocks) * 1024;
+    ioff = itab + ((long)ino - 1) * 64;
+    vz0 = (uint16_t)in.zone[0];
+    vz7 = (uint16_t)in.zone[7];
+    CHECK(vz0 >= fs.s_firstdatazone && vz0 < fs.s_zones, "hostile: /BAD zone[0]=%u", vz0);
+    CHECK(mx_read_inode(&fs, 1, &root) == MX_OK, "hostile: root inode");
+    doff = (long)root.zone[0] * 1024;
+    /* locate the BAD dirent offset in the root directory block */
+    {
+        long bad_off = -1;
+        if (pread(ctx.fd, b, sizeof b, doff) > 0) {
+            for (i = 0; i + 4 < sizeof b; ++i)
+                if (b[i] == 'B' && b[i + 1] == 'A' && b[i + 2] == 'D')
+                    bad_off = doff + (long)i - 2; /* entry start: u16 ino then name */
+        }
+        if (bad_off >= 0)
+            doff = bad_off; /* reuse doff as the dirent offset */
+        else
+            doff = -1;
+    }
+    close(ctx.fd);
+
+    /* Variant A: direct zone[0] >= s_zones */
+    CHECK(system(cmd) == 0, "hostile A: rebuild");
+    fd = open(img, O_RDWR);
+    patch32(fd, ioff + 24, 0xFFFFu);
+    close(fd);
+    open_mount(&fs, &ctx, img, 0);
+    g_rd_oob = 0;
+    if (mx_lookup(&fs, "/BAD", &ino, &in) == MX_OK)
+        r = mx_read(&fs, &in, 0, b, 64);
+    else
+        r = MX_EIO;
+    CHECK(r == MX_EIO && g_rd_oob == 0, "hostile A: zone[0]>=s_zones -> EIO, 0 OOB callbacks (oob=%u)", g_rd_oob);
+    close(ctx.fd);
+
+    /* Variant B: indirect entry >= s_zones */
+    CHECK(system(cmd) == 0, "hostile B: rebuild");
+    fd = open(img, O_RDWR);
+    CHECK(vz7 != 0, "hostile B: /BAD has an indirect block");
+    if (vz7 && vz7 < fs.s_zones)
+        patch32(fd, (long)vz7 * 1024 + 0, 0xFFFFu); /* logical block 7 = indirect index 0 */
+    close(fd);
+    open_mount(&fs, &ctx, img, 0);
+    g_rd_oob = 0;
+    if (mx_lookup(&fs, "/BAD", &ino, &in) == MX_OK)
+        r = mx_read(&fs, &in, 7u * 1024u, b, 64);
+    else
+        r = MX_EIO;
+    CHECK(r == MX_EIO && g_rd_oob == 0, "hostile B: indirect>=s_zones -> EIO, 0 OOB callbacks (oob=%u)", g_rd_oob);
+    close(ctx.fd);
+
+    /* Variant C: direct zone below firstdatazone */
+    CHECK(system(cmd) == 0, "hostile C: rebuild");
+    fd = open(img, O_RDWR);
+    patch32(fd, ioff + 24, 1u);
+    close(fd);
+    open_mount(&fs, &ctx, img, 0);
+    g_rd_oob = 0;
+    if (mx_lookup(&fs, "/BAD", &ino, &in) == MX_OK)
+        r = mx_read(&fs, &in, 0, b, 64);
+    else
+        r = MX_EIO;
+    CHECK(r == MX_EIO && g_rd_oob == 0, "hostile C: zone<firstdata -> EIO, 0 OOB callbacks (oob=%u)", g_rd_oob);
+    close(ctx.fd);
+
+    /* Variant D: dirent naming an inode > s_ninodes */
+    CHECK(system(cmd) == 0, "hostile D: rebuild");
+    fd = open(img, O_RDWR);
+    if (doff >= 0)
+        patch16(fd, doff, 5000u);
+    close(fd);
+    open_mount(&fs, &ctx, img, 0);
+    g_rd_oob = 0;
+    {
+        uint16_t t = 0; mx_inode_t ti;
+        r = mx_lookup(&fs, "/BAD", &t, &ti);
+    }
+    CHECK(doff >= 0 && r == MX_EINVAL && g_rd_oob == 0,
+          "hostile D: dirent ino>s_ninodes -> EINVAL, 0 OOB callbacks (r=%d oob=%u)", (int)r, g_rd_oob);
+    close(ctx.fd);
+
+    /* Variant E: superblock s_zones far exceeds the image; an inode zone passes
+     * the (lying) bound but the block callback fails -> EIO, fail-closed. */
+    CHECK(system(cmd) == 0, "hostile E: rebuild");
+    fd = open(img, O_RDWR);
+    {
+        ssize_t wn;
+        uint8_t sz[4];
+        sz[0] = 0x00; sz[1] = 0x00; sz[2] = 0x04; sz[3] = 0x00; /* 0x00040000 */
+        wn = pwrite(fd, sz, 4, 1024 + 20);
+        (void)wn;
+    }
+    patch32(fd, ioff + 24, 3000u); /* < fake s_zones, >= image blocks */
+    close(fd);
+    open_mount(&fs, &ctx, img, 0);
+    g_rd_oob = 0;
+    CHECK(fs.s_zones == 0x00040000u, "hostile E: fake s_zones=%lu", (unsigned long)fs.s_zones);
+    if (mx_lookup(&fs, "/BAD", &ino, &in) == MX_OK)
+        r = mx_read(&fs, &in, 0, b, 64);
+    else
+        r = MX_EIO;
+    CHECK(r == MX_EIO && g_rd_oob > 0, "hostile E: lying s_zones -> EIO via callback (oob=%u)", g_rd_oob);
+    close(ctx.fd);
+}
+
 int main(int argc, char **argv)
 {
     char hostimg[512], revimg[512];
@@ -407,6 +579,7 @@ int main(int argc, char **argv)
     check_corrupt_magic(dir);
     check_sparse_hole(a2minix, dir);
     check_cache_tiebreak(hostimg);
+    check_hostile(dir, a2minix);
 
     /* --- mkfs.minix-built image --- */
     {

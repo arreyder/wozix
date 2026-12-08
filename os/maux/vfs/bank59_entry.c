@@ -17,18 +17,21 @@
  */
 #include <stdint.h>
 
+#include "bank59_abi.h"
 #include "vfs_disp.h"
 
-/* Bank-59 mailbox: the trampoline copies Main $BF10-$BF1F in/out around the
- * downcall. Pinned symbol, .noinit (never zeroed by the C runtime). */
-__attribute__((section(".noinit"), used))
+/* Fixed ABI page (A2-561): constant addresses so the ca65 trampoline can
+ * hard-code them. bank59_mbox holds the copy of Main $BF10-$BF1F; the
+ * trampoline copies in before the downcall and back after. Both live in
+ * NOLOAD sections placed at fixed addresses by bank59.ld, never zeroed by the
+ * C runtime. */
+__attribute__((section(".bank59_mbox"), used))
 mx_mbox_t bank59_mbox;
+__attribute__((section(".bank59_zpsave"), used))
+uint8_t bank59_zp_save[32];
 
 /* Bank-59 resident VFS state. */
 static mx_vfs_state_t g_vfs;
-
-/* $00-$1F imaginary-register save area (spec section 1.1). */
-uint8_t bank59_zp_save[32];
 
 /* SmartPort upcall transport (installed by the Main-RAM stub at integration). */
 int bank59_read_blk512(void *ctx, uint32_t blk, uint8_t *buf)

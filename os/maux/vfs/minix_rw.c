@@ -45,10 +45,13 @@ static void inode_zero(mx_inode_t *in)
 static uint16_t rw_alloc_inode(mx_fs_t *fs)
 {
     uint8_t *m = mx_cache_get_mut(fs, (uint32_t)2);
-    uint32_t n;
+    uint32_t n, max;
     if (!m)
         return 0;
-    for (n = 1; n <= fs->s_ninodes; ++n) {
+    max = fs->s_ninodes;
+    if (fs->imap_bits > 0 && max >= fs->imap_bits)
+        max = fs->imap_bits - 1; /* never index past the inode bitmap */
+    for (n = 1; n <= max; ++n) {
         if (!(m[n >> 3] & (uint8_t)(1u << (n & 7)))) {
             m[n >> 3] |= (uint8_t)(1u << (n & 7));
             return (uint16_t)n;
@@ -60,7 +63,9 @@ static uint16_t rw_alloc_inode(mx_fs_t *fs)
 static void rw_free_inode(mx_fs_t *fs, uint16_t ino)
 {
     uint8_t *m;
-    if (ino < 1)
+    if (ino < 1 || ino > fs->s_ninodes)
+        return;
+    if (fs->imap_bits > 0 && ino >= fs->imap_bits)
         return;
     m = mx_cache_get_mut(fs, (uint32_t)2);
     if (m)
@@ -74,6 +79,8 @@ static uint32_t rw_alloc_zone(mx_fs_t *fs)
     if (!m)
         return 0;
     maxbit = fs->s_zones - (uint32_t)fs->s_firstdatazone;
+    if (fs->zmap_bits > 0 && maxbit >= fs->zmap_bits)
+        maxbit = fs->zmap_bits - 1; /* never index past the zone bitmap */
     for (bit = 1; bit <= maxbit; ++bit) {
         if (!(m[bit >> 3] & (uint8_t)(1u << (bit & 7)))) {
             m[bit >> 3] |= (uint8_t)(1u << (bit & 7));
@@ -87,9 +94,11 @@ static void rw_free_zone(mx_fs_t *fs, uint32_t z)
 {
     uint8_t *m;
     uint32_t bit;
-    if (z < (uint32_t)fs->s_firstdatazone)
+    if (z < (uint32_t)fs->s_firstdatazone || z >= fs->s_zones)
         return;
     bit = z - (uint32_t)fs->s_firstdatazone + 1;
+    if (fs->zmap_bits > 0 && bit >= fs->zmap_bits)
+        return;
     m = mx_cache_get_mut(fs, (uint32_t)2 + (uint32_t)fs->s_imap_blocks);
     if (m)
         m[bit >> 3] &= (uint8_t)~(1u << (bit & 7));
@@ -228,7 +237,8 @@ static int32_t rw_write_data(mx_fs_t *fs, mx_inode_t *in, uint32_t offset,
         uint8_t *p;
         if (n > len - done)
             n = len - done;
-        z = mx_zone_at(fs, in, block);
+        if (mx_zone_at(fs, in, block, &z) != MX_OK)
+            return MX_EIO;
         if (z == 0) {
             z = rw_alloc_zone(fs);
             if (!z)
@@ -262,6 +272,8 @@ int32_t mx_write(mx_fs_t *fs, uint16_t ino, uint32_t offset, const void *buf, ui
         return MX_EINVAL;
     if (!mx_is_reg(&in) && !mx_is_dir(&in))
         return MX_EINVAL;
+    if (len > 0xFFFFFFFFu - offset) /* offset+len must not wrap */
+        return MX_EINVAL;
     r = rw_write_data(fs, &in, offset, (const uint8_t *)buf, len);
     if (r < 0)
         return r;
@@ -294,8 +306,8 @@ static void rw_free_all_zones(mx_fs_t *fs, mx_inode_t *in)
     uint32_t nblocks = (in->size + MX_ZONE_SIZE - 1) / MX_ZONE_SIZE;
     uint32_t b;
     for (b = 0; b < nblocks; ++b) {
-        uint32_t z = mx_zone_at(fs, in, b);
-        if (z)
+        uint32_t z = 0;
+        if (mx_zone_at(fs, in, b, &z) == MX_OK && z)
             rw_free_zone(fs, z);
     }
     if (in->zone[7])
@@ -354,7 +366,7 @@ static int rw_dir_find(mx_fs_t *fs, const mx_inode_t *dir, const char *name,
 {
     uint32_t pos = 0;
     uint8_t raw[MX_DIRENT_SIZE];
-    while (pos + MX_DIRENT_SIZE <= dir->size) {
+    while (pos <= dir->size && dir->size - pos >= MX_DIRENT_SIZE) {
         int32_t r = mx_read(fs, dir, pos, raw, MX_DIRENT_SIZE);
         uint16_t ino;
         if (r != (int32_t)MX_DIRENT_SIZE)
@@ -390,7 +402,7 @@ static int rw_dir_add(mx_fs_t *fs, uint16_t parentIno, const char *name, uint16_
     unsigned nlen = slen(name);
     if (mx_read_inode(fs, parentIno, &dir) != MX_OK)
         return MX_EINVAL;
-    while (pos + MX_DIRENT_SIZE <= dir.size) {
+    while (pos <= dir.size && dir.size - pos >= MX_DIRENT_SIZE) {
         int32_t r = mx_read(fs, &dir, pos, raw, MX_DIRENT_SIZE);
         if (r != (int32_t)MX_DIRENT_SIZE)
             return MX_EIO;
@@ -441,7 +453,7 @@ static int rw_dir_empty(mx_fs_t *fs, const mx_inode_t *dir)
 {
     uint32_t pos = 0;
     uint8_t raw[MX_DIRENT_SIZE];
-    while (pos + MX_DIRENT_SIZE <= dir->size) {
+    while (pos <= dir->size && dir->size - pos >= MX_DIRENT_SIZE) {
         int32_t r = mx_read(fs, dir, pos, raw, MX_DIRENT_SIZE);
         if (r != (int32_t)MX_DIRENT_SIZE)
             return -1;
@@ -614,7 +626,8 @@ int mx_truncate(mx_fs_t *fs, uint16_t ino, uint32_t new_size)
         uint32_t old = (in.size + MX_ZONE_SIZE - 1) / MX_ZONE_SIZE;
         uint32_t b;
         if ((new_size % MX_ZONE_SIZE) != 0) {
-            uint32_t z = mx_zone_at(fs, &in, new_size / MX_ZONE_SIZE);
+            uint32_t z = 0;
+            (void)mx_zone_at(fs, &in, new_size / MX_ZONE_SIZE, &z);
             if (z) {
                 uint8_t *p = mx_cache_get_mut(fs, z);
                 if (p) {
@@ -624,8 +637,8 @@ int mx_truncate(mx_fs_t *fs, uint16_t ino, uint32_t new_size)
             }
         }
         for (b = keep; b < old; ++b) {
-            uint32_t z = mx_zone_at(fs, &in, b);
-            if (z)
+            uint32_t z = 0;
+            if (mx_zone_at(fs, &in, b, &z) == MX_OK && z)
                 rw_free_zone(fs, z);
             rw_set_zone(fs, &in, b, 0);
         }

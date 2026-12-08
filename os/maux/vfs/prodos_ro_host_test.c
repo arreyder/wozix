@@ -27,10 +27,16 @@ static int g_checks, g_fails;
 
 typedef struct { int fd; } pdctx_t;
 
+static uint32_t g_total_blocks; /* set after mount */
+static uint32_t g_bad_rd;       /* block requests past total_blocks */
+
 static int file_read_blk(void *vctx, uint32_t blk, uint8_t *buf)
 {
     pdctx_t *c = (pdctx_t *)vctx;
-    ssize_t n = pread(c->fd, buf, PD_BLOCK_SIZE, (off_t)blk * (off_t)PD_BLOCK_SIZE);
+    ssize_t n;
+    if (g_total_blocks && blk >= g_total_blocks)
+        g_bad_rd++;
+    n = pread(c->fd, buf, PD_BLOCK_SIZE, (off_t)blk * (off_t)PD_BLOCK_SIZE);
     return n == (ssize_t)PD_BLOCK_SIZE ? 0 : -1;
 }
 
@@ -195,6 +201,81 @@ static void check_long_components(pd_fs_t *fs)
     CHECK(pd_lookup(fs, path, &e) == PD_ENOENT, "261-char (wraps to 5) -> ENOENT");
 }
 
+
+static long find_name(const uint8_t *img, uint32_t len, const char *name)
+{
+    size_t nl = strlen(name);
+    uint32_t i;
+    for (i = 0; i + nl <= len; ++i)
+        if (memcmp(img + i, name, nl) == 0)
+            return (long)i;
+    return -1;
+}
+
+/* A2-561: corrupt a sapling and a tree file's key_pointer to a block
+ * >= total_blocks; pd_read must return PD_EIO with no out-of-range callback. */
+static void check_hostile(const char *src)
+{
+    char dst[600];
+    uint8_t *img;
+    uint32_t len;
+    long n;
+    FILE *f;
+    int fd;
+    pdctx_t ctx;
+    pd_fs_t fs;
+    pd_entry_t e;
+    uint8_t b[64];
+    int32_t r;
+
+    snprintf(dst, sizeof dst, "%s", src);
+    {
+        char *dot = strrchr(dst, '.');
+        if (dot && (size_t)(dot - dst) < sizeof dst - 12)
+            strcpy(dot, ".hostile.po");
+        else
+            strcat(dst, ".hostile.po");
+    }
+    img = (uint8_t *)malloc(4u * 1024u * 1024u);
+    if (!img) { CHECK(0, "hostile: alloc"); return; }
+    f = fopen(src, "rb");
+    if (!f) { CHECK(0, "hostile: open src"); free(img); return; }
+    len = (uint32_t)fread(img, 1, 4u * 1024u * 1024u, f);
+    fclose(f);
+
+    n = find_name(img, len, "MID.BIN");
+    CHECK(n >= 0, "hostile: found MID.BIN entry");
+    if (n >= 0) { img[n + 16] = 0xFF; img[n + 17] = 0xFF; } /* key_pointer=0xFFFF */
+    n = find_name(img, len, "BIG.BIN");
+    CHECK(n >= 0, "hostile: found BIG.BIN entry");
+    if (n >= 0) { img[n + 16] = 0xFF; img[n + 17] = 0xFF; }
+    f = fopen(dst, "wb");
+    if (f) { size_t wn = fwrite(img, 1, len, f); (void)wn; fclose(f); }
+    free(img);
+
+    fd = open(dst, O_RDONLY);
+    if (fd < 0) { CHECK(0, "hostile: open dst"); return; }
+    g_total_blocks = 0;
+    g_bad_rd = 0;
+    ctx.fd = fd;
+    CHECK(pd_mount(&fs, file_read_blk, &ctx) == PD_OK, "hostile: mount");
+    g_total_blocks = fs.total_blocks;
+    CHECK(g_total_blocks == 1600, "hostile: total_blocks=%u", (unsigned)g_total_blocks);
+
+    g_bad_rd = 0;
+    CHECK(pd_lookup(&fs, "/BIN/MID.BIN", &e) == PD_OK, "hostile: lookup MID.BIN");
+    r = pd_read(&fs, &e, 0, b, sizeof b);
+    CHECK(r == PD_EIO && g_bad_rd == 0,
+          "hostile: sapling key>=total -> EIO, 0 OOB callbacks (r=%d oob=%u)", (int)r, g_bad_rd);
+
+    g_bad_rd = 0;
+    CHECK(pd_lookup(&fs, "/BIN/BIG.BIN", &e) == PD_OK, "hostile: lookup BIG.BIN");
+    r = pd_read(&fs, &e, 0, b, sizeof b);
+    CHECK(r == PD_EIO && g_bad_rd == 0,
+          "hostile: tree key>=total -> EIO, 0 OOB callbacks (r=%d oob=%u)", (int)r, g_bad_rd);
+    close(fd);
+}
+
 int main(int argc, char **argv)
 {
     pdctx_t ctx;
@@ -254,6 +335,9 @@ int main(int argc, char **argv)
     }
 
     close(ctx.fd);
+
+    check_hostile(argv[1]);
+
     printf("prodos_ro_host_test: %d checks, %d failures\n", g_checks, g_fails);
     return g_fails != 0;
 }

@@ -79,16 +79,26 @@ for n in ('.bank59_entry', '.text', '.rodata', '.data', '.bss', '.noinit'):
         print("BANK59 %-16s vma=$%04X size=%5d end=$%04X" % (n, v, s, v + s))
 nm = subprocess.check_output([llvm + "/llvm-nm", elf], text=True)
 ret = sum(1 for l in nm.splitlines() if re.search(r' [tT] (op_[a-z]+|mx_vfs_dispatch)$', l))
-mbox = [l for l in nm.splitlines() if re.search(r' [bBdD] bank59_mbox$', l)]
+def symaddr(name):
+    for l in nm.splitlines():
+        if re.search(r' [a-zA-Z] ' + name + r'$', l):
+            return int(l.split()[0], 16)
+    return None
+mbox = symaddr("bank59_mbox")
+zps = symaddr("bank59_zp_save")
+entry = symaddr("bank59_entry")
 import os
-print("BANK59 __bank59_end=$%04X stack_floor=$B800 headroom=%d B  bin=%d B" %
-      (end, 0xB800 - end, os.path.getsize(binp)))
+print("BANK59 __bank59_end=$%04X abi_page=$B7D0 headroom=%d B  bin=%d B" %
+      (end, 0xB7D0 - end, os.path.getsize(binp)))
 print("BANK59 retained dispatch+handlers: %d/15" % ret)
-print("BANK59 bank59_mbox symbol: %s" % (mbox[0].split()[0] if mbox else "MISSING"))
-assert end < 0xB800, "Bank-59 image overruns the 2 KiB stack at $B800"
+print("BANK59 ABI: entry=$%04X zp_save=$%04X mbox=$%04X" %
+      (entry or 0, zps or 0, mbox or 0))
+assert end <= 0xB7D0, "Bank-59 image overruns the fixed ABI page at $B7D0"
 assert ret == 15, "dispatcher/opcode handlers not fully retained"
-assert mbox, "bank59_mbox symbol missing"
-print("BANK59 budget: OK (end $%04X < $B800, %d B free)" % (end, 0xB800 - end))
+assert entry == 0x0200, "bank59_entry not at $0200"
+assert zps == 0xB7D0, "bank59_zp_save not at $B7D0"
+assert mbox == 0xB7F0, "bank59_mbox not at $B7F0"
+print("BANK59 budget: OK (end $%04X <= $B7D0, %d B free)" % (end, 0xB7D0 - end))
 PY
 
 # Unlinked -fno-lto per-object sizes (context only; not the budget check).

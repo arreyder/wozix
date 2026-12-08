@@ -91,6 +91,8 @@ typedef struct {
     uint32_t s_zones;
 
     uint32_t inode_tab_zone;   /* zone holding inode 1 */
+    uint32_t imap_bits;        /* valid inode-bitmap bits (mount-computed) */
+    uint32_t zmap_bits;        /* valid zone-bitmap bits (mount-computed) */
 
     mx_cache_slot_t cache[MX_CACHE_SLOTS];
     uint8_t  lru_tick;
@@ -116,8 +118,10 @@ int mx_readdir(mx_fs_t *fs, const mx_inode_t *dir, uint32_t *pos, mx_dirent_t *o
  * zero-holes), clamping at ino->size. Returns bytes read or negative. */
 int32_t mx_read(mx_fs_t *fs, const mx_inode_t *ino, uint32_t offset, void *buf, uint32_t len);
 
-/* Absolute zone backing logical block (0 = hole / out of supported depth). */
-uint32_t mx_zone_at(mx_fs_t *fs, const mx_inode_t *ino, uint32_t block);
+/* Resolve logical block -> absolute zone (0 = hole). Returns MX_OK, or MX_EIO
+ * when any zone taken from the inode or an indirect block falls outside
+ * [s_firstdatazone, s_zones) -- no block callback is issued in that case. */
+int mx_zone_at(mx_fs_t *fs, const mx_inode_t *ino, uint32_t block, uint32_t *z_out);
 
 /* Shared LRU-cache primitives (used by the RW core in minix_rw.c).
  * mx_cache_get never dirties a slot; mx_cache_get_mut marks it dirty and
