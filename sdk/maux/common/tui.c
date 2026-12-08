@@ -53,7 +53,7 @@ int tui_initscr(void)
     struct maux_ttygeo g;
 
     tui_blen = 0;
-    tui_g_now = tui_glyphs_ascii();
+    tui_glyphs_ascii(&tui_g_now);
     tui_have_mt = 0;
     if (maux_ttygeo(0, &g) == 0 && g.cols && g.rows) {
         tui_cols_n = g.cols;

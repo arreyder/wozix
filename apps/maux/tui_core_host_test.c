@@ -58,7 +58,8 @@ static void test_escapes(void)
 
 static void test_box(void)
 {
-    struct tui_glyphs g = tui_glyphs_ascii();
+    struct tui_glyphs g;
+    tui_glyphs_ascii(&g);
     char b[32];
     int n;
 

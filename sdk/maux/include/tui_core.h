@@ -29,13 +29,13 @@ struct tui_glyphs {
     char vt;               /* vertical */
 };
 
-/* The portable ASCII set: +---+ / | ... | */
-static inline struct tui_glyphs tui_glyphs_ascii(void)
+/* The portable ASCII set: +---+ / | ... |. Filled through a pointer because
+ * cc65 cannot return a 6-byte struct by value (the SDK header probe checks
+ * every header under maux-cl65). */
+static inline void tui_glyphs_ascii(struct tui_glyphs *g)
 {
-    struct tui_glyphs g;
-    g.tl = '+'; g.tr = '+'; g.bl = '+'; g.br = '+';
-    g.hz = '-'; g.vt = '|';
-    return g;
+    g->tl = '+'; g->tr = '+'; g->bl = '+'; g->br = '+';
+    g->hz = '-'; g->vt = '|';
 }
 
 static inline char *tui_end(char *out, unsigned int cap, unsigned int at)
