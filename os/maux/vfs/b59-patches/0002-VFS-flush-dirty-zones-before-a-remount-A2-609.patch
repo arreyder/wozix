@@ -1,0 +1,33 @@
+From 5751a021c931f19e55914768e632a4c6dc09061d Mon Sep 17 00:00:00 2001
+From: wozix-maintainer <maintainer@wozix.invalid>
+Date: Tue, 8 Dec 2026 08:36:11 -0600
+Subject: [PATCH 2/2] VFS: flush dirty zones before a remount (A2-609)
+
+---
+ os/maux/vfs/vfs_disp.c | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/os/maux/vfs/vfs_disp.c b/os/maux/vfs/vfs_disp.c
+index 124b029..26d5326 100644
+--- a/os/maux/vfs/vfs_disp.c
++++ b/os/maux/vfs/vfs_disp.c
+@@ -159,6 +159,16 @@ static MX_RETAIN uint8_t op_mount(mx_vfs_state_t *st, mx_mbox_t *m)
+         return 0x53u;
+     if (want_rw && !w)
+         return 0x53u;
++    /* A2-609: a remount must not drop the previous rw mount's dirty zones.
++     * mx_mount invalidates the zone cache; with the LRU fixed (mx_touch)
++     * dirty index/bitmap zones stay cached long enough to still be dirty
++     * here, and dropping them corrupted the volume (fsck caught it). Write
++     * them back first and refuse the remount if that fails. A Phase 3 write
++     * path needs no other hook: every write goes through mx_cache_get_mut,
++     * and mx_flush (VFS_SYNC) / this remount are the only ways a dirty slot
++     * leaves the cache. */
++    if (st->rw && mx_flush(&st->fs) != MX_OK)
++        return 0x27u;
+     e = want_rw ? mx_mount_rw(&st->fs, r, w, ctx, dev_blocks)
+                 : mx_mount(&st->fs, r, ctx, dev_blocks);
+     st->rw = want_rw && (e == MX_OK);
+-- 
+2.53.0
+
