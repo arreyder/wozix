@@ -30,6 +30,25 @@ stage_preflight_env() {
     return 0
 }
 
+# stage_preflight_link_toolchain ROOT [TOOLCHAINS]
+#   A detached scratch worktree has no toolchains/.install (it is gitignored),
+#   so a build there fails with "ca65: No such file or directory". Link the
+#   canonical install in if the link is missing. Idempotent.
+stage_preflight_link_toolchain() {
+    _sp_root=${1:?stage-preflight: repo root required}
+    _sp_src=${2:-~/wozix/toolchains/.install}
+    _sp_dst="$_sp_root/toolchains/.install"
+    if [ ! -e "$_sp_dst" ] && [ -d "$_sp_src" ]; then
+        mkdir -p "$_sp_root/toolchains"
+        ln -sfn "$_sp_src" "$_sp_dst"
+    fi
+    [ -d "$_sp_dst" ] || {
+        echo "stage-preflight: no toolchain at $_sp_dst and none to link from $_sp_src" >&2
+        return 1
+    }
+    return 0
+}
+
 # stage_make TARGET
 #   Runs make with TARGET resolved under the repo's build/ directory, i.e. the
 #   absolute spelling $(BIN) demands. One target per call: call it twice for

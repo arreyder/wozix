@@ -1,0 +1,177 @@
+#!/bin/bash
+# build-playground-card.sh -- assemble build/disks/maux-playground-card.hdv,
+# the combined interactive playground card (A2-635).
+#
+#   scripts/build-playground-card.sh [--stage-only] [--label TEXT]
+#
+# One a2sd card, 128 MiB, the same shape as maux-minix-card.hdv:
+#
+#   unit 1 (card block 0)      the patched maux play volume: MAUX.SYSTEM, the
+#                              M6 tool set + service + utime + iotop in BIN/,
+#                              ETC/RC.CONF + ETC/RC.BSD, VBOOT, VRES, B59VFS
+#   unit 2 (card block 65536)  a Minix v2 volume with a small demo tree
+#
+# Everything is built from the merged branch: the kernel from
+# third_party/patches/maux (0001..), the Bank-59 image from the VFS lineage
+# with b59-patches 0001..0008 (see B59WT below), VRES/VBOOT from the tree, and
+# the tools with the maux-llvm pattern rule. HOST only: it never runs MAME.
+#
+# Re-run it after folding in a newer b59 patch: that is why it is a script.
+set -eu
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+. "$ROOT/scripts/lib/stage-preflight.sh"
+stage_preflight_env "$ROOT" || exit 1
+
+STAGE=0
+LABEL=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+    --stage-only) STAGE=1 ;;
+    --label) LABEL="${2:?--label needs a value}"; shift ;;
+    *) echo "usage: build-playground-card.sh [--stage-only] [--label TEXT]" >&2; exit 2 ;;
+    esac
+    shift
+done
+
+ACX="$ROOT/toolchains/.install/bin/acx"
+A2MINIX="$ROOT/build/tools/a2minix"
+A2DISK="$ROOT/build/tools/a2disk"
+O="$ROOT/build/playground"
+CARD="$ROOT/build/disks/maux-playground-card.hdv"
+MANIFEST="$ROOT/build/disks/maux-playground-card.txt"
+UNIT2="$O/unit2.po"
+LOG="$ROOT/build/reports/playground.log"
+mkdir -p "$O" "$ROOT/build/disks" "$ROOT/build/reports"
+say() { echo "$@" | tee -a "$LOG"; }
+: > "$LOG"
+
+# --- the tool set ----------------------------------------------------------
+# Every tool the M6 stage runners build, plus the service manager and the two
+# observability utilities. Absent sources are reported, not invented.
+TOOLS="dmesg logger telnet inetd ping anc viaprobe service utime iotop motd sysmon httpget timesync vidmode"
+
+say "== 1. patched kernel (third_party/patches/maux) =="
+if [ ! -f "$ROOT/build/disks/maux-patched.po" ]; then
+    ( cd "$ROOT" && bash os/maux/build.sh patched ) >>"$LOG" 2>&1
+fi
+NPATCH=$(ls "$ROOT"/third_party/patches/maux/*.patch | wc -l)
+say "  play volume: $ROOT/build/disks/maux-patched.po ($NPATCH local patches)"
+
+say "== 2. Bank-59 image (VFS lineage + b59-patches) =="
+# The b59 patches apply to the VFS tree at f16211d6, not to the kernel line's
+# copy of os/maux/vfs, so the image comes from a scratch worktree at the b59
+# tip. B59WT may point at an existing one; otherwise create a detached one.
+if [ -z "${B59WT:-}" ]; then
+    B59WT="$ROOT/../a2-635-vfs"
+    if [ ! -d "$B59WT/os/maux/vfs" ]; then
+        B59_TIP="${B59_TIP:-f867e9c}"    # f16211d6 + b59 0001..0008 (A2-625)
+        git -C "$ROOT" worktree add --detach "$B59WT" "$B59_TIP" >/dev/null 2>&1 ||
+            { say "  cannot create the VFS scratch at $B59_TIP"; exit 1; }
+    fi
+fi
+# a scratch worktree has no toolchains/.install (gitignored): link it (idempotent)
+stage_preflight_link_toolchain "$B59WT" || exit 1
+if [ ! -f "$B59WT/build/m7e2e/bank59_vfs.bin" ]; then
+    ( cd "$B59WT" && bash scripts/test-m7-vfs-e2e.sh --stage-only ) >>"$LOG" 2>&1
+fi
+B59_IMAGE="${B59_IMAGE:-$B59WT/build/m7e2e/bank59_vfs.bin}"
+[ -f "$B59_IMAGE" ] || { say "  no Bank-59 image at $B59_IMAGE"; exit 1; }
+export B59_IMAGE
+export B59_SHA="$(sha256sum "$B59_IMAGE" | cut -d' ' -f1)"
+export B59WT
+say "  bank59: $B59_IMAGE $(stat -c %s "$B59_IMAGE") B sha256 $B59_SHA"
+
+say "== 3. unit 2: a Minix v2 demo tree (a2minix) =="
+[ -x "$A2MINIX" ] || ( cd "$ROOT" && go build -o "$A2MINIX" ./cmd/a2minix ) >>"$LOG" 2>&1
+[ -x "$A2DISK" ] || stage_make tools/a2disk >>"$LOG" 2>&1
+rm -f "$UNIT2" "$O/demo.txt" "$O/hello.txt"
+printf 'playground demo tree: rebuilt by scripts/build-playground-card.sh\n' > "$O/demo.txt"
+printf 'hello from the playground card\n' > "$O/hello.txt"
+"$A2MINIX" mkfs -2 -n 30 -i 64 -z 256 "$UNIT2" >>"$LOG" 2>&1
+"$A2MINIX" mkdir "$UNIT2" /demo >>"$LOG" 2>&1
+"$A2MINIX" put "$UNIT2" "$O/demo.txt" /demo/README --mode 0644 >>"$LOG" 2>&1
+"$A2MINIX" put "$UNIT2" "$O/hello.txt" /HELLO --mode 0644 >>"$LOG" 2>&1
+"$A2MINIX" fsck "$UNIT2" >>"$LOG" 2>&1
+say "  unit 2: $UNIT2 $(stat -c %s "$UNIT2") B sha256 $(sha256sum "$UNIT2" | cut -d' ' -f1)"
+
+say "== 4. unit 1: VRES/VBOOT/VBOOT + play volume =="
+( cd "$ROOT" && bash scripts/build-maux-vfs.sh ) >>"$LOG" 2>&1
+UNIT1="$ROOT/build/maux-vfs/unit1.po"
+[ -f "$UNIT1" ] || { say "  no unit1.po from build-maux-vfs.sh"; exit 1; }
+say "  unit1: $UNIT1 $(stat -c %s "$UNIT1") B"
+
+say "== 5. tools + etc into unit 1 BIN/ =="
+MISSING=""
+for t in $TOOLS; do
+    if [ ! -f "$ROOT/apps/maux/$t.c" ]; then MISSING="$MISSING $t"; continue; fi
+    stage_make "bin/maux-llvm/$t.bin" >>"$LOG" 2>&1
+    BIN="$ROOT/build/bin/maux-llvm/$t.bin"
+    "$ACX" import -f -d "$UNIT1" --raw -t BIN -a 0x0800 --dir=BIN -n "$(echo "$t" | tr a-z A-Z)" "$BIN" >/dev/null
+    say "  BIN/$(echo "$t" | tr a-z A-Z): $(stat -c %s "$BIN") B sha256 $(sha256sum "$BIN" | cut -d' ' -f1)"
+done
+[ -z "$MISSING" ] || say "  (no source for:$MISSING -- not staged)"
+"$ACX" import -f -d "$UNIT1" --raw -t BIN -a 0x1000 --dir=ETC -n RC.CONF "$ROOT/etc/rc.conf" >/dev/null
+"$ACX" import -f -d "$UNIT1" --raw -t BIN -a 0x1000 --dir=ETC -n RC.BSD "$ROOT/etc/rc.bsd" >/dev/null
+say "  ETC/RC.CONF + ETC/RC.BSD staged"
+
+say "== 6. assemble the card =="
+"$A2DISK" normalize "$UNIT1" >/dev/null 2>&1
+cp "$UNIT1" "$CARD"
+truncate -s $((65536 * 512)) "$CARD"
+dd if="$UNIT2" of="$CARD" bs=512 seek=65536 conv=notrunc status=none
+truncate -s $((131072 * 512)) "$CARD"
+say "  card: $CARD $(stat -c %s "$CARD") B sha256 $(sha256sum "$CARD" | cut -d' ' -f1)"
+
+say "== 7. HOST verification =="
+FAILED=0
+for t in $TOOLS; do
+    [ -f "$ROOT/apps/maux/$t.c" ] || continue
+    NAME=$(echo "$t" | tr a-z A-Z)
+    "$ACX" export --raw -d "$UNIT1" -o "$O/$NAME.bin" "BIN/$NAME" >/dev/null 2>&1 ||
+        { say "  FAIL: cannot export BIN/$NAME"; FAILED=1; continue; }
+    if cmp -s "$O/$NAME.bin" "$ROOT/build/bin/maux-llvm/$t.bin"; then
+        say "  BIN/$NAME byte-identical to build/bin/maux-llvm/$t.bin"
+    else
+        say "  FAIL: BIN/$NAME differs from the built binary"; FAILED=1
+    fi
+done
+"$A2MINIX" export "$UNIT2" "$O/unit2-out" --manifest "$O/unit2-manifest.txt" >>"$LOG" 2>&1
+"$A2MINIX" diff "$UNIT2" "$O/unit2-manifest.txt" >>"$LOG" 2>&1 || {
+    say "  FAIL: unit 2 does not round-trip through its manifest"; FAILED=1; }
+[ "$FAILED" = 0 ] && say "  unit 2: export/import round trip clean (see $LOG)"
+
+say "== 8. manifest =="
+{
+    echo "# maux-playground-card.hdv -- built by scripts/build-playground-card.sh"
+    echo "# branch: $(git -C "$ROOT" rev-parse --abbrev-ref HEAD) @ $(git -C "$ROOT" rev-parse --short HEAD)"
+    echo "# label: ${LABEL:-unlabelled}"
+    echo "# card:  $(stat -c %s "$CARD") B sha256 $(sha256sum "$CARD" | cut -d' ' -f1)"
+    echo "# unit 1: ProDOS play volume (block 0); unit 2: Minix v2 (block 65536)"
+    echo "#"
+    printf '# %-18s %10s  %-64s  %s\n' FILE SIZE SHA256 SOURCE
+    for t in $TOOLS; do
+        [ -f "$ROOT/apps/maux/$t.c" ] || continue
+        NAME=$(echo "$t" | tr a-z A-Z)
+        BIN="$ROOT/build/bin/maux-llvm/$t.bin"
+        printf 'BIN/%-14s %10d  %s  %s\n' "$NAME" "$(stat -c %s "$BIN")" \
+            "$(sha256sum "$BIN" | cut -d' ' -f1)" "$(git -C "$ROOT" log -1 --format=%h -- "apps/maux/$t.c")"
+    done
+    for f in "ETC/RC.CONF:$ROOT/etc/rc.conf" "ETC/RC.BSD:$ROOT/etc/rc.bsd" \
+             "B59VFS:$B59_IMAGE" "VRES:$ROOT/build/maux-vfs/VRES" "VBOOT:$ROOT/build/maux-vfs/VBOOT"; do
+        n=${f%%:*}; p=${f#*:}
+        printf '%-18s %10d  %s  %s\n' "$n" "$(stat -c %s "$p")" "$(sha256sum "$p" | cut -d' ' -f1)" "$(basename "$p")"
+    done
+    printf '%-18s %10d  %s  a2minix mkfs+put (unit 2)\n' "MINIX-UNIT2" "$(stat -c %s "$UNIT2")" "$(sha256sum "$UNIT2" | cut -d' ' -f1)"
+} > "$MANIFEST"
+say "  manifest: $MANIFEST"
+say "== kernel/bank59 budget =="
+( cd "$ROOT" && python3 scripts/check-kernel-budget.py 2>&1 | tail -2 ) | tee -a "$LOG"
+
+if [ "$STAGE" = 1 ]; then
+    say "build-playground-card: --stage-only PASS (0 MAME invocations; the owner boots the card)"
+else
+    say "build-playground-card: PASS (0 MAME invocations)"
+    say "  boot:  $ROOT/../play-maux.sh playground   (or scripts/emu-run.sh -i $CARD -p target)"
+fi
+[ "$FAILED" = 0 ] || exit 1
