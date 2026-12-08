@@ -24,6 +24,7 @@ import argparse
 import bisect
 import csv
 import gzip
+import pathlib
 import re
 import sys
 
@@ -40,19 +41,22 @@ def labels(listing, lbl):
     then the fixed page-1 windows (which win below $0200)."""
     out = []
     if listing:
+        # A2-622 (A2-616 N-f): the listing's $1000-$12FF names are
+        # playtestb.s bank-1 equates, never VRES code: always drop them.
         for m in re.finditer(r"^\s+(\w+)\s+=\s+\$([0-9A-F]{4})\s*$",
                              open(listing, errors="replace").read(), re.M):
-            out.append((int(m.group(2), 16), m.group(1)))
+            a = int(m.group(2), 16)
+            if not 0x1000 <= a < 0x1300:
+                out.append((a, m.group(1)))
     if lbl:
         for line in open(lbl):
             p = line.split()
             if len(p) >= 3:
-                out.append((int(p[1], 16), p[2].lstrip(".")))
-    if lbl:
-        lo = min(a for a, _ in out if 0x1000 <= a < 0x1300) if any(0x1000 <= a < 0x1300 for a, _ in out) else None
-        vres = [(a, n) for a, n in out if 0x1000 <= a < 0x1300]
-        out = [(a, n) for a, n in out if not 0x1000 <= a < 0x1300] + \
-              [x for x in vres if x[1][:1].islower() or x[1].startswith(("VSEG", "VREQ"))]
+                a, n = int(p[1], 16), p[2].lstrip(".")
+                if not 0x1000 <= a < 0x1300 or n[:1].islower() or n.startswith(("VSEG", "VREQ")):
+                    out.append((a, n))
+    out.append((0x1000, "VRES"))  # A2-622: VRES-window base, never a kernel name
+    out.append((0x1300, "MAIN_1300"))  # end of the VRES window
     out = [(a, n) for a, n in out if a >= 0x0200] + P1
     out.sort()
     return out
@@ -88,6 +92,13 @@ def main(argv):
     if not entries:
         sys.exit("stack-frames: no IRQ entry found (is the tap on the stack page?)")
     deep = min(entries, key=lambda i: w[i][1])
+    if a.lbl is None:  # A2-622 (A2-616 N-f): VRES labels by default
+        dflt = pathlib.Path(__file__).resolve().parent.parent / "build/maux-vfs/vfsmaux.lbl"
+        if dflt.is_file():
+            a.lbl = str(dflt)
+            print(f"note: VRES labels from {dflt} (default; pass --lbl to override)")
+        else:
+            print("note: no --lbl and no build/maux-vfs/vfsmaux.lbl: $1000-$12FF PCs are unlabelled")
     labs = labels(a.listing, a.lbl)
     t0, a0, _, pc0 = w[deep]
     post = [x for x in w if x[1] >= 0x180]

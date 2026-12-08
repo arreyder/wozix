@@ -142,7 +142,7 @@ vfs_req:
         bra @out
 @state: lda #$F2
         sec
-@out:   stz K_K_NOSWITCH        ; the kernel's VFS_GO tail-calls here
+@out:   stz K_NOSWITCH          ; the kernel's VFS_GO tail-calls here
         ora #0                  ; (lab 0019): A/Z/C = the error byte
         rts
 

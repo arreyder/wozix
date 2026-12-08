@@ -1,4 +1,4 @@
-# Bank-59 VFS patches (A2-609, A2-614)
+# Bank-59 VFS patches (A2-609, A2-614, A2-622)
 
 These patches apply in order with `git am` on the VFS tree at `ef320bdc` (A2-584). They produce the Bank-59 image that `scripts/build-maux-vfs.sh` pins.
 
@@ -10,10 +10,15 @@ These patches apply in order with `git am` on the VFS tree at `ef320bdc` (A2-584
 
 5. `0005` replaces the field-by-field inode decode, which cost 3,260 masked cycles per `mx_read_inode`, with a 64-byte unrolled copy. `mx_inode_t` is the on-disk v2 inode, and both the 6502 and the hosts are little-endian; a `_Static_assert` pins the size. The same copy replaces the lookup's struct copy. Gaps now run before every inode read and before that copy.
 
+6. `0006` inlines `mx_dir_lookup` into `mx_lookup` and `mx_dir_step`'s body into `mx_dir_scan` (A2-622). Together that is 9 B less hardware stack on the lookup → block-read chain, where a SmartPort firmware IRQ lands; the STAT/GFI entry path is 8 B deeper than OPEN.
+7. `0007` adds a HOST regression test for the zone-cache LRU across the 8-bit wrap (A2-622). It makes 2,000 touches of 3 hot zones plus a cold stream. The fix takes 0 hot misses; the pre-fix code takes 732. The test does not change the image.
+
 To rebuild:
 
-    git worktree add --detach ../a2-609-vfs ef320bdc
-    git -C ../a2-609-vfs am os/maux/vfs/b59-patches/*.patch
-    (cd ../a2-609-vfs && bash scripts/test-m7-vfs-e2e.sh --stage-only)
+    git worktree add --detach ../a2-622-vfs ef320bdc
+    git -C ../a2-622-vfs am os/maux/vfs/b59-patches/*.patch
+    (cd ../a2-622-vfs && bash scripts/test-m7-vfs-e2e.sh --stage-only)
 
-Expected `build/m7e2e/bank59_vfs.bin` with all five patches: sha256 `5f5d9a339fa0c970984f618bf3f17035507f94b736d4cbbd0d6bf3514d75c975`, 35202 B. Its end is `$A0E5`, which leaves 5867 B of headroom below `$B7D0`. A2-609 had two patches: `c05024e8…`, 35509 B, 5556 B free.
+scripts/build-maux-vfs.sh looks for that sibling by default; set `B59WT` (or `B59_IMAGE`) to use another checkout.
+
+Expected `build/m7e2e/bank59_vfs.bin` with all seven patches: sha256 `8ebd50792943bf5e6c0dec9acfa9eace78e193aaaa58e1c27391d8eda17a3762`, 35611 B. Its end is `$A27E`, which leaves 5458 B of headroom below `$B7D0`. A2-609 had two patches: `c05024e8…`, 35509 B, 5556 B free.

@@ -37,6 +37,8 @@ SP_MASK_IRQ = 0
 .ifndef SP_OPEN_IRQ
 SP_OPEN_IRQ = 0
 .endif
+; A2-622 (A2-613 N-c): the two are opposites (sei vs cli right after php).
+.assert !(SP_MASK_IRQ && SP_OPEN_IRQ), error, "SP_MASK_IRQ and SP_OPEN_IRQ are mutually exclusive"
 
 RAMRDOFF     = $C002
 RAMWRTOFF    = $C004
@@ -182,7 +184,7 @@ sp_go:  sta sp_unit
 .if SP_OPEN_IRQ
         cli
 .endif
-        cld
+        cld                     ; D=0 for the firmware (A2-622 N-d: see plp)
         lda #0
         bit RDCXROM
         bpl :+
@@ -206,7 +208,10 @@ sp_go:  sta sp_unit
 :       bit fsave
         bpl :+
         sta SETINTCXROM
-:       plp                     ; caller's I and D
+:       plp                     ; caller's I; D comes back as the caller's
+                                ; D, which is always 0 here: vfs_req's cld
+                                ; runs first and every caller has D=0 as a
+                                ; precondition (clear, not save/restore)
         ldx sp_cnt
         ldy sp_cnt+1
         lda sp_cflag

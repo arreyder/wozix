@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate a contend_spawn taps env file from a patched maux play listing.
 
-  scripts/gen-contend-taps.py [LISTING] [--image IMAGE] > FILE.env
+  scripts/gen-contend-taps.py [LISTING] [--image IMAGE] [--require-image] > FILE.env
 
 Binds the cells and PCs that tests/contend_spawn/check_contend.py --taps
 reads (the same fields as taps-a2-353-rc6-p13.env) from the merlin32 -v1
@@ -11,7 +11,9 @@ so a kernel change no longer needs a hand-edited binding (A2-582 feedback).
 The header's flat-image sha256 is the image the LISTING was made from:
 --image, or MAUXPLAY.SYSTEM beside the listing. It is never read from the
 current worktree's build directory (A2-604 N5), which would let a file
-generated from another line's listing carry this worktree's hash.
+generated from another line's listing carry this worktree's hash. A missing
+image prints '?' and a stderr warning; --require-image makes it an error
+(exit 2, nothing written to stdout) instead (A2-621 NIT 1).
 
 Every OWNSET/OWNREL/REFREL site in the listing is annotated with its own
 source location and source comment, so the file reproduces from the listing
@@ -60,6 +62,9 @@ def main(argv):
     ap.add_argument("--image", default=None,
                     help="the flat MAUXPLAY.SYSTEM the listing was made from "
                          "(default: MAUXPLAY.SYSTEM beside the listing)")
+    ap.add_argument("--require-image", action="store_true",
+                    help="fail (exit 2) instead of writing sha256 '?' when the "
+                         "flat image is missing")
     a = ap.parse_args(argv)
 
     lst = pathlib.Path(a.listing) if a.listing else MP / "MAUXPLAY.SYSTEM_Output.txt"
@@ -81,6 +86,10 @@ def main(argv):
     img = pathlib.Path(a.image) if a.image else lst.parent / "MAUXPLAY.SYSTEM"
     if img.is_file():
         sha = hashlib.sha256(img.read_bytes()).hexdigest()
+    elif a.require_image:
+        print(f"gen-contend-taps: no flat image at {img} (--require-image)",
+              file=sys.stderr)
+        sys.exit(2)
     else:
         sha = "?"
         print(f"gen-contend-taps: no flat image at {img} -- pass --image; "
