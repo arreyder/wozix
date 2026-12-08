@@ -46,6 +46,7 @@ const char *strerror(int e)         /* the LLVM-MOS libc declares it const */
     case ERANGE: return "Numerical result out of range";
     case ENAMETOOLONG: return "File name too long";
     case ENOSYS: return "Function not implemented";
+    case ENOTSUP: return "Operation not supported";
     case ENOTEMPTY: return "Directory not empty";
     case EILSEQ: return "Invalid or incomplete multibyte or wide character";
     }

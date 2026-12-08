@@ -54,10 +54,25 @@ int isatty(int fd);
 #ifndef AT_EACCESS
 #define AT_EACCESS 0x0200
 #endif
+/* N13 *at() flags (Linux values; also in llvm/fcntl.h for POSIX placement).
+ * AT_REMOVEDIR shares 0x200 with AT_EACCESS there too; different calls. */
+#ifndef AT_SYMLINK_NOFOLLOW
+#define AT_SYMLINK_NOFOLLOW 0x0100
+#endif
+#ifndef AT_REMOVEDIR
+#define AT_REMOVEDIR 0x0200
+#endif
 
-/* files and directories (common/fs.c) */
+/* files and directories (common/fs.c, common/at.c) */
 int unlink(const char *name);
 int rmdir(const char *name);
+int unlinkat(int dirfd, const char *path, int flags);
+/* POSIX homes openat in <fcntl.h> (declared there too); repeated here so
+ * cc65 callers, whose <fcntl.h> is the toolchain's own, still see it. */
+int openat(int dirfd, const char *path, int flags, ...);
+/* POSIX homes renameat in <stdio.h> (declared there too); repeated here so
+ * cc65 callers, whose <stdio.h> is the toolchain's own, still see it. */
+int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath);
 int chdir(const char *name);
 char *getcwd(char *buf, size_t size);
 int access(const char *name, int mode);

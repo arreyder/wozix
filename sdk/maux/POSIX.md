@@ -77,6 +77,20 @@ write/rename/destroy in the access byte. **umask** does nothing (returns
 **open** (from the earlier layer): `O_CREAT` makes a TXT file; ProDOS
 files have no permissions to set. Up to 8 fds per process (maux).
 
+***at()** (`openat`/`fstatat`/`unlinkat`/`renameat`/`mkdirat`, N13,
+`sdk/maux/common/at.c`, zero new syscalls): `AT_FDCWD` and absolute paths
+dispatch to the plain calls; anything else fails without touching the
+filesystem — `EBADF` for a bad dirfd, `ENOTDIR` for a non-directory dirfd,
+`ENOTSUP` for a valid directory dirfd with a relative path (the kernel
+resolves every path against the prefix, never against an fd).
+`AT_REMOVEDIR` makes `unlinkat()` dispatch to `rmdir()`; `AT_SYMLINK_NOFOLLOW`
+selects `lstat()` (identical to `stat`: ProDOS has no links).
+`renameat()` inherits plain `rename()`'s ProDOS restriction: MLI_RENAME edits
+a directory entry in place, so both paths must live in the same directory — a
+cross-directory `renameat()` fails and leaves the source file untouched. No
+`AT_EMPTY_PATH`. Guest coverage: `apps/maux/cattest.c` (MAME); host
+dispatch/error coverage: `apps/maux/cattest_host_test.c`.
+
 **dup** finds the lowest closed fd with FDSTAT and DUP2s into it.
 **isatty** is FDSTAT's device bit (ENOTTY otherwise).
 
