@@ -152,7 +152,7 @@ $(BIN)/host/bench: $(BENCH_DEPS)
 MAUX_SDK := $(BUILD)/sdk/maux
 MAUX_HDRS := $(shell find sdk/maux/include -name '*.h')
 MAUX_SDK_SRC := $(wildcard sdk/maux/cc65/*.s sdk/maux/common/*.c sdk/maux/common/*.h) sdk/maux/cc65/maux.cfg $(MAUX_HDRS)
-MAUX_SDK_C := fileio osmaperrno fdstat fdops envinit env proc pid dir stat fs posixproc ptime tty getopt str strerror getline bankmem net regex fmemopen fnmatch libgen kstat poll fileno posixextra
+MAUX_SDK_C := fileio osmaperrno fdstat fdops envinit env proc pid dir stat fs posixproc ptime tty getopt str strerror getline bankmem net regex fmemopen fnmatch libgen kstat poll fileno posixextra net_udp
 MAUX_CC65_INC := -I sdk/maux/include
 MAUX_LLVM_INC := -I sdk/maux/include/llvm -I sdk/maux/include
 $(MAUX_SDK)/maux.lib: $(MAUX_SDK_SRC)

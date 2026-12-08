@@ -78,4 +78,11 @@ void maux_env_sync_cc65(void);
 unsigned long maux_prodos_time(unsigned date, unsigned time);
 /* tty.c / fs.c: SYS_FDSTAT; -1 = closed or invalid fd */
 int maux_fdstat(int fd);
+
+/* net.c: frame exchange over the serial line (lock/init/sync handled
+ * inside xact). Shared with net_udp.c so UDP datagrams reuse the exact
+ * same path as every other command; zero new syscalls. */
+int xact(unsigned char cmd, unsigned char id, const void *p, unsigned char n);
+int status_error(void);         /* maps lasterr to errno, returns -1 */
+extern unsigned char lasterr;   /* last FujiNet status byte */
 #endif

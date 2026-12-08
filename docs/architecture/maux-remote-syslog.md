@@ -1,9 +1,10 @@
 # maux remote syslog (N13 follow-up design)
 
 Host collector `cmd/a2syslogd` (this tree) receives RFC 3164 UDP syslog and
-writes JSONL + human-readable lines. This note specifies the *guest* side —
-`logger -H <host>[:port]` on maux — so a follow-up task can wire it in
-~50 lines of C.
+writes JSONL + human-readable lines. The gateway `CmdSendU` and SDK
+`net_send_udp()` transport (this task, A2-518) are built and HOST-verified;
+what remains for the guest side is a thin `logger -H <host>[:port]` wrapper
+on maux (~50 lines of C, spec below).
 
 ## What exists today (integ-rc8, audited)
 
@@ -21,17 +22,25 @@ writes JSONL + human-readable lines. This note specifies the *guest* side —
 
 ## Recommended guest path: gateway UDP command (no new hardware)
 
-1. Add a gateway datagram command, e.g. `CmdSendU = 'U'`: payload is
-   `host\0port(LE16) + syslog bytes`. The gateway `net.Dial("udp", addr)`
-   once per HELLO session (or per datagram; UDP has no setup cost worth
-   caching at lab rates) and fire-and-forgets the bytes. No reply, no
-   credits consumed beyond the request itself — it fits the existing
-   1-credit pacing unchanged.
-2. Guest `logger` (~50 lines of C on `net.c`'s existing `xact()` framing,
-   `MAX_PAYLOAD` 192): parse `-H host[:port]` (default port 514),
+1. IMPLEMENTED: gateway `CmdSendU = 'U'` (`internal/netgw/gateway.go`).
+   Payload is `host:port` NUL datagram-bytes (ASCII, matches the SDK's
+   `net_send_udp(hostport, ...)` contract; total bounded by MaxPayload 192).
+   The gateway dials UDP *per datagram* through the standard policy Dialer
+   (no session state, no caching — UDP has no setup cost worth caching at
+   lab rates) with a 30 s write deadline, sends exactly one datagram per
+   Write call, and returns a standard OK/error reply frame (fail-closed on
+   malformed address, bad port, denied destination, or short write). No
+   credits are consumed beyond the grant the frame already carries, so the
+   existing 1-credit pacing is unchanged; existing TCP opcodes untouched.
+2. Guest `logger` (~50 lines of C) calls `net_send_udp(hostport, data, len)`
+   (`sdk/maux/common/net_udp.c`, separate `net_udp.o` so non-callers pay
+   0 B — no new syscalls, same `xact` framing, validated against the
+   192-byte frame cap): parse `-H host[:port]` (default port 514),
    format `<pri>hostname tag: message` (no timestamp — the IIe usually has
-   no RTC; the collector stamps receipt UTC), chunk messages at
-   192 − header bytes, send one `U` frame per chunk.
+   no RTC; the collector stamps receipt UTC). Oversized datagrams are
+   rejected client-side (EINVAL), never fragmented: syslog lines are short,
+   and a silent multi-frame split would complicate the fire-and-forget
+   contract.
 3. Priority: `pri = facility*8 + severity` (default `user.notice` = 13);
    hostname defaults to the machine name; tag defaults to `argv[0]`.
 4. Fallback: when UDP is filtered, the same `logger` can send over the
