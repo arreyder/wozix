@@ -19,6 +19,12 @@
 #define LF_HOST        "apple2e"
 #define LF_DEFAULT_MAX 8192L   /* rotate the log before ProDOS fills up */
 #define LF_LINE_MAX    256
+#define LF_UDP_MAX     192     /* gateway MaxPayload / net_send_udp cap */
+
+/* Provided by sdk/maux/common/net_udp.c (and by the host test's mock).
+ * Declared here rather than including <net.h> so this header stays
+ * include-path-free: logger_host_test.c compiles with system headers only. */
+int net_send_udp(const char *hostport, const void *data, unsigned int len);
 
 /* Parse "-p": "user.notice", "kern.info", a bare facility (severity = notice)
  * or a decimal PRI 0..191. Returns 0 and sets *pri, or -1. */
@@ -84,6 +90,66 @@ static inline int lf_format_line(char *out, unsigned cap, int pri,
                                  const char *tag, const char *msg)
 {
     return snprintf(out, cap, "<%d>%s %s: %s\n", pri, LF_HOST, tag, msg);
+}
+
+/* Build the RFC 3164 UDP datagram into out[cap] with NO trailing newline. */
+static inline int lf_format_udp(char *out, unsigned cap, int pri,
+                                const char *tag, const char *msg)
+{
+    return snprintf(out, cap, "<%d>%s %s: %s", pri, LF_HOST, tag, msg);
+}
+
+/* Normalize a -H argument to "host:port", defaulting the port to 514.
+ * Rejects an empty host, a missing/invalid/out-of-range port, or overflow. */
+static inline int lf_normalize_hostport(const char *in, char *out, unsigned cap)
+{
+    const char *colon;
+    char pbuf[8];
+    unsigned hlen;
+    long port = 514;
+
+    if (!in || !*in)
+        return -1;
+    colon = strrchr(in, ':');
+    if (colon) {
+        char *end;
+        hlen = (unsigned)(colon - in);
+        if (colon[1] == '\0')
+            return -1;
+        port = strtol(colon + 1, &end, 10);
+        if (*end != '\0' || port < 1 || port > 65535)
+            return -1;
+    } else {
+        hlen = (unsigned)strlen(in);
+    }
+    if (hlen == 0)
+        return -1;
+    snprintf(pbuf, sizeof pbuf, "%ld", port);
+    if (hlen + 1 + (unsigned)strlen(pbuf) + 1 > cap)
+        return -1;
+    memcpy(out, in, hlen);
+    out[hlen] = ':';
+    strcpy(out + hlen + 1, pbuf);
+    return 0;
+}
+
+/* Send one fire-and-forget RFC 3164 datagram via net_send_udp. The datagram
+ * is truncated safely to 192 - strlen(hostport) - 1 bytes so net_send_udp
+ * never overflows one MaxPayload frame. Returns 0, or < 0 (net_send_udp). */
+static inline int lf_send_udp(const char *hostport, int pri, const char *tag,
+                              const char *msg)
+{
+    char buf[LF_LINE_MAX];
+    unsigned hn = (unsigned)strlen(hostport);
+    unsigned cap;
+
+    if (hn + 2 > LF_UDP_MAX)
+        return -1;
+    cap = LF_UDP_MAX - hn - 1;          /* max datagram bytes */
+    if (cap > sizeof buf - 1)
+        cap = sizeof buf - 1;
+    lf_format_udp(buf, cap + 1, pri, tag, msg);   /* truncates to cap bytes */
+    return net_send_udp(hostport, buf, (unsigned)strlen(buf));
 }
 
 /* mkdir the leading directory chain of an absolute path (for /usr, /usr/log). */

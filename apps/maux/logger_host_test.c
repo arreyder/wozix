@@ -16,6 +16,21 @@
 
 #include "logfmt.h"
 
+/* --- mock net_send_udp sink (logfmt.h declares it; the real one is in
+ * sdk/maux/common/net_udp.c) --- */
+static char mu_host[64];
+static unsigned char mu_data[256];
+static unsigned mu_len;
+static int mu_rc;
+
+int net_send_udp(const char *hostport, const void *data, unsigned int len)
+{
+    snprintf(mu_host, sizeof mu_host, "%s", hostport);
+    mu_len = len < sizeof mu_data ? len : (unsigned)sizeof mu_data;
+    memcpy(mu_data, data, mu_len);
+    return mu_rc;
+}
+
 static int checks, fails;
 
 static void check(int cond, const char *what)
@@ -136,6 +151,38 @@ int main(void)
     }
     check(strcmp(slurp(rdout), "boot 1\nboot 2\nboot 3\n") == 0, "dmesg prints all with no -n");
     check(fsize(rd) == 0, "dmesg -c truncates the file after printing");
+
+    /* -H host[:port] normalization. */
+    {
+        char hp[64];
+        check(lf_normalize_hostport("127.0.0.1", hp, sizeof hp) == 0 &&
+                  strcmp(hp, "127.0.0.1:514") == 0, "-H host defaults to :514");
+        check(lf_normalize_hostport("203.0.113.10:1514", hp, sizeof hp) == 0 &&
+                  strcmp(hp, "203.0.113.10:1514") == 0, "-H host:1514 kept");
+        check(lf_normalize_hostport("", hp, sizeof hp) != 0, "empty -H rejected");
+        check(lf_normalize_hostport(":514", hp, sizeof hp) != 0, "empty host rejected");
+        check(lf_normalize_hostport("h:", hp, sizeof hp) != 0, "missing port rejected");
+        check(lf_normalize_hostport("h:0", hp, sizeof hp) != 0, "port 0 rejected");
+        check(lf_normalize_hostport("h:70000", hp, sizeof hp) != 0, "port >65535 rejected");
+        check(lf_normalize_hostport("h:abc", hp, sizeof hp) != 0, "non-numeric port rejected");
+    }
+
+    /* RFC 3164 UDP datagram + error propagation via the mock. */
+    mu_rc = 0;
+    check(lf_send_udp("127.0.0.1:514", 13, "boot", "hello") == 0, "UDP send ok");
+    check(strcmp(mu_host, "127.0.0.1:514") == 0 && mu_len == 23 &&
+              memcmp(mu_data, "<13>apple2e boot: hello", 23) == 0,
+          "UDP payload is <pri>host tag: msg (no trailing newline)");
+    {
+        char msgbuf[400], hp[64];
+        memset(msgbuf, 'x', sizeof msgbuf - 1);
+        msgbuf[sizeof msgbuf - 1] = '\0';
+        lf_normalize_hostport("203.0.113.1:1514", hp, sizeof hp);
+        lf_send_udp(hp, 13, "t", msgbuf);
+        check(mu_len <= 192 - strlen(hp) - 1, "UDP payload capped to 192 - len(hostport) - 1");
+    }
+    mu_rc = -1;
+    check(lf_send_udp("127.0.0.1:514", 13, "t", "x") < 0, "net_send_udp < 0 propagates");
 
     printf("logger_host_test: %d checks, %d failed\n", checks, fails);
     return fails != 0;
