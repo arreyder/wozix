@@ -1,10 +1,18 @@
 /* Host unit tests for the A2-653 diagnostic cores (pure C; no maux SDK):
- * the 6551 ACIA decoder, the RAM pattern engine, and the blkbench rate maths.
+ * the 6551 ACIA decoder, the RAM pattern engine, the blkbench rate maths,
+ * and the blkbench temp-file exclusive create (POSIX open, same call).
  *
  *   gcc -std=c99 -Wall -Wextra -Werror -O2 -I apps/maux diag_pack2_host_test.c
+ *
+ * Needs symlink(2), so the POSIX level is pinned here rather than on every
+ * compile line that builds this file.
  */
+#define _POSIX_C_SOURCE 200809L
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "sscstat_core.h"
 #include "ramtest_core.h"
@@ -245,6 +253,58 @@ static void test_blkbench(void)
     n = bb_fmt_rate(1024, 0, line, sizeof line);
     check(n > 0 && strcmp(line, "unmeasurable (0 ticks)") == 0,
           "bb: a zero tick delta is reported, not divided");
+
+    {
+        /* The refusal path: bb_open_tmp must never truncate. A pre-existing
+         * file (and a symlink to one) fails with EEXIST, byte-identical
+         * afterwards; a fresh path opens. Uses the pid so parallel runs do
+         * not share names. */
+        char victim[64], fresh[64], link[64], probe[16];
+        int fd, rfd;
+        ssize_t rn;
+
+        snprintf(victim, sizeof victim, "/tmp/bb-refuse-%d.tmp", (int)getpid());
+        snprintf(fresh, sizeof fresh, "/tmp/bb-fresh-%d.tmp", (int)getpid());
+        snprintf(link, sizeof link, "/tmp/bb-link-%d.tmp", (int)getpid());
+        unlink(victim);
+        unlink(fresh);
+        unlink(link);
+
+        fd = open(victim, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        check(fd >= 0, "bb: refusal fixture created");
+        if (fd >= 0) {
+            const char keep[4] = { 'k', 'e', 'p', 't' };
+            if (write(fd, keep, sizeof keep) == (ssize_t)sizeof keep)
+                close(fd);
+            else {
+                close(fd);
+                fd = -1;
+            }
+        }
+        if (symlink(victim, link) != 0 && errno != EEXIST)
+            fd = -1;
+        check(fd >= 0, "bb: refusal fixtures ready");
+
+        errno = 0;
+        check(bb_open_tmp(victim) < 0 && errno == EEXIST,
+              "bb: an existing temp file is refused with EEXIST");
+        errno = 0;
+        check(bb_open_tmp(link) < 0 && errno == EEXIST,
+              "bb: a symlink to an existing file is refused with EEXIST");
+        rfd = open(victim, O_RDONLY);
+        rn = rfd >= 0 ? read(rfd, probe, sizeof probe) : -1;
+        if (rfd >= 0)
+            close(rfd);
+        check(rn == 4 && memcmp(probe, "kept", 4) == 0,
+              "bb: the refused file keeps its exact bytes");
+        fd = bb_open_tmp(fresh);
+        check(fd >= 0, "bb: a fresh temp path opens");
+        if (fd >= 0)
+            close(fd);
+        unlink(victim);
+        unlink(fresh);
+        unlink(link);
+    }
 }
 
 int main(void)

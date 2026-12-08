@@ -53,14 +53,6 @@ static int stats_rd(void *ctx, unsigned *irqs, unsigned *overruns, unsigned *dro
     return net_serial_stats(irqs, overruns, drops);
 }
 
-static unsigned long parse_dec(const char *p)
-{
-    unsigned long v = 0;
-    for (; *p >= '0' && *p <= '9'; p++)
-        v = v * 10UL + (unsigned long)(*p - '0');
-    return v;
-}
-
 int main(int argc, char **argv)
 {
     volatile unsigned char *base;

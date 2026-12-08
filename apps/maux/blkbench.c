@@ -7,8 +7,9 @@
  *
  * Writes then reads one temporary file beside the given path and reports both
  * rates, so the same command compares ProDOS, /mnt/MINIX and a FujiNet volume
- * on-device. It creates exactly one file -- <path>.blkbench.tmp -- and removes
- * it on every exit path, including the failure paths below.
+ * on-device. It creates exactly one file -- <path>.blkbench.tmp, with
+ * O_CREAT|O_EXCL so a pre-existing file is refused, never truncated -- and
+ * removes it on every exit path, including the failure paths below.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -79,9 +80,12 @@ int main(int argc, char **argv)
     for (i = 0; i < (int)bs; i++)
         buf[i] = (unsigned char)(0x5A ^ (i & 0xFF));
 
-    fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    fd = bb_open_tmp(tmp);
     if (fd < 0) {
-        fprintf(stderr, "blkbench: cannot create %s: %s\n", tmp, strerror(errno));
+        if (errno == EEXIST)
+            fprintf(stderr, "blkbench: refusing to overwrite existing %s\n", tmp);
+        else
+            fprintf(stderr, "blkbench: cannot create %s: %s\n", tmp, strerror(errno));
         return 1;
     }
     t0 = ticks();

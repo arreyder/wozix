@@ -45,6 +45,7 @@ static void test_hostname(void)
     check(hn_trim("\r\nlab \n", 7, out, sizeof out) == 3 && strcmp(out, "lab") == 0,
           "hostname: trim skips leading CRLF and stops at the space");
     check(hn_trim("   ", 3, out, sizeof out) == 0, "hostname: blank body yields nothing");
+    check(hn_trim("lab\n", 4, out, 0) == 0, "hostname: zero cap writes nothing");
 }
 
 static void test_lsslot(void)
@@ -126,6 +127,7 @@ static void test_nc(void)
     check(nc_spec(s, sizeof s, "lab", 65535, 1) == 0 && strcmp(s, "udp://lab:65535") == 0,
           "nc: udp spec");
     check(nc_spec(s, 8, "203.0.113.1", 80, 0) != 0, "nc: too-small buffer fails closed");
+    check(nc_spec(s, sizeof s, "203.0.113.1", 1000000u, 0) != 0, "nc: oversized port fails closed, never truncated");
 }
 
 int main(void)
