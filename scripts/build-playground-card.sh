@@ -30,7 +30,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 stage_preflight_env "$ROOT" || exit 1
 
 STAGE=0
-LABEL="A2-706: A2-678 set + Minix userland pack (chmod/chown/ln/readlink/sync/df/fsck/du/touch/lsx/id/whoami/groups) + ETC/PASSWD+GROUP on the Phase 3a RW line (b59 0001-0009)"
+LABEL="A2-719: 82 tools -- A2-678 set + netd/IFCONFIG/ROUTE/NSLOOKUP/A2DUMP + crond + clear/xhello/xsysmon + linkmon + Fun & Demo + Minix userland pack (13 tools) + ETC/PASSWD+GROUP on the Phase 3a RW line (b59 0001-0009)"
 while [ $# -gt 0 ]; do
     case "$1" in
     --stage-only) STAGE=1 ;;
