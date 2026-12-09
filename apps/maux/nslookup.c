@@ -97,7 +97,7 @@ int main(int argc, char **argv)
     netd_conf conf;
     netd_req r;
     ip4_addr server;
-    unsigned id, sport;
+    unsigned id, sport, udp_seen = 0;
     int qn, n, off = 0, i;
 
     if (argc < 2 || argc > 3) {
@@ -171,6 +171,10 @@ int main(int argc, char **argv)
                     dns_reply rep;
                     if (tx)
                         continue;
+                    /* A2-709: count the UDP datagrams the scan actually saw
+                     * so a miss says whether the record was in the tap. */
+                    if (plen >= 28 && pkt[9] == IP4_PROTO_UDP)
+                        udp_seen++;
                     if (!nslookup_udp_reply(pkt, plen, conf.ip, server, &rep))
                         continue;
                     if (rep.id != id)
@@ -204,6 +208,7 @@ int main(int argc, char **argv)
             }
         }
     }
-    fputs("nslookup: no reply yet (netd writes it to /var/run/netd.tap)\n", stderr);
+    fprintf(stderr, "nslookup: no reply yet (%u UDP records scanned; netd writes it to /var/run/netd.tap)\n",
+            udp_seen);
     return 1;
 }
