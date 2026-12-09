@@ -30,7 +30,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 stage_preflight_env "$ROOT" || exit 1
 
 STAGE=0
-LABEL="A2-723: 83 tools -- A2-719 82-tool set + pppnetd (PPP/native-TCP daemon); httpget/nc native-TCP via netd.req"
+LABEL="83 tools (A2-723 set + pppnetd); A2-728: httpget streams oversized headers, gopher/ask truncation notes, ENABLE_NETD=NO (gateway default)"
 while [ $# -gt 0 ]; do
     case "$1" in
     --stage-only) STAGE=1 ;;

@@ -125,10 +125,10 @@ func TestImportPORoundTrip(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Stat(/%s): %v", e.Path, err)
 			}
-			if e.FileType == 0x06 || e.FileType == 0xFF {
+			if e.FileType == 0x06 {
 				execWant++
 				if st.Mode&0o111 == 0 {
-					t.Errorf("/%s: BIN/SYS lost the exec bit (mode %04o)", e.Path, st.Mode&0o7777)
+					t.Errorf("/%s: BIN lost the exec bit (mode %04o)", e.Path, st.Mode&0o7777)
 				}
 			} else if st.Mode&0o7777 != 0o644 {
 				t.Errorf("/%s: mode %04o, want 0644", e.Path, st.Mode&0o7777)
@@ -147,7 +147,7 @@ func TestImportPORoundTrip(t *testing.T) {
 	if st, _ := fs.Stat("/HELLO"); st.Mtime != uint32(mod) {
 		t.Errorf("/HELLO mtime %d, want %d", st.Mtime, uint32(mod))
 	}
-	// exec-bit count matches the BIN/SYS file count.
+	// exec-bit count matches the BIN file count (SYS $FF is 0644, A2-729).
 	execGot := 0
 	for _, e := range entries {
 		if e.StorageType == prodos.StorageSubdir {
@@ -170,6 +170,135 @@ func TestImportPORoundTrip(t *testing.T) {
 	}
 	if !strings.Contains(log.String(), "DIR mode=040755") {
 		t.Errorf("verbose log missing a DIR line")
+	}
+}
+
+// TestImportPOSysModeNotExec is the A2-729 / A2-575-contract regression:
+// BIN $06 -> 0755 (P13 $0800 loader), SYS $FF -> 0644 (a $2000 ProDOS
+// launcher must never carry the Minix x-bit, or P13 cold-spawn would load
+// it at $0800).
+func TestImportPOSysModeNotExec(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	po := buildSyntheticPO(t, dir)
+	patchType(t, po, "BIG.BIN", 0xFF) // retag BIG.BIN as SYS $FF
+
+	img := filepath.Join(dir, "sysmode.minix")
+	if err := ImportPO(po, img, POImportOptions{}); err != nil {
+		t.Fatalf("ImportPO: %v", err)
+	}
+	fs, err := Open(img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fs.Close()
+	if st, err := fs.Stat("/BIN/BIG.BIN"); err != nil {
+		t.Fatalf("Stat SYS: %v", err)
+	} else if st.Mode&0o7777 != 0o644 {
+		t.Errorf("SYS $FF mode %04o, want 0644 (no exec bit)", st.Mode&0o7777)
+	}
+	if st, err := fs.Stat("/HELLO"); err != nil {
+		t.Fatalf("Stat BIN: %v", err)
+	} else if st.Mode&0o7777 != 0o755 {
+		t.Errorf("BIN $06 mode %04o, want 0755", st.Mode&0o7777)
+	}
+}
+
+// TestImportPOLowercase (A2-729): --lowercase folds ProDOS uppercase paths
+// to Minix lowercase (BIN/HTTPGET -> /bin/httpget); modes and bytes are
+// unchanged, and the uppercase spelling no longer resolves.
+func TestImportPOLowercase(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	po := buildSyntheticPO(t, dir)
+
+	img := filepath.Join(dir, "lower.minix")
+	if err := ImportPO(po, img, POImportOptions{Lowercase: true}); err != nil {
+		t.Fatalf("ImportPO(lowercase): %v", err)
+	}
+	fs, err := Open(img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fs.Close()
+	for path, wantMode := range map[string]uint16{
+		"/hello":       0o755, // BIN $06
+		"/bin/big.bin": 0o755, // BIN $06
+		"/bin/mid.bin": 0o755, // BIN $06
+		"/etc/rc.conf": 0o644, // TXT $04
+		"/usr/log":     0o755, // directory
+	} {
+		st, err := fs.Stat(path)
+		if err != nil {
+			t.Errorf("Stat(%s): %v", path, err)
+			continue
+		}
+		if st.Mode&0o7777 != wantMode {
+			t.Errorf("%s mode %04o, want %04o", path, st.Mode&0o7777, wantMode)
+		}
+	}
+	if _, err := fs.Stat("/HELLO"); err == nil {
+		t.Error("uppercase /HELLO still resolves after lowercase folding")
+	}
+	// Bytes survive the fold byte-exact.
+	pdata, err := os.ReadFile(po)
+	if err != nil {
+		t.Fatal(err)
+	}
+	im := &prodos.Image{Data: pdata}
+	entries, err := im.Walk()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.StorageType == prodos.StorageSubdir {
+			continue
+		}
+		want, err := im.ReadFile(e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := fs.Cat("/" + strings.ToLower(e.Path))
+		if err != nil {
+			t.Fatalf("Cat folded %s: %v", e.Path, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Errorf("/%s folded bytes differ", e.Path)
+		}
+	}
+}
+
+// TestImportPOLowercaseCollision (A2-729): folding must fail closed when
+// two entries differ only by case. Renames BIN/MID.BIN's stored name to
+// "big.bin" (same 7-byte length) beside BIN/BIG.BIN; the folded paths
+// collide, so ImportPO errors before Mkfs and writes no image.
+func TestImportPOLowercaseCollision(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	po := buildSyntheticPO(t, dir)
+	data, err := os.ReadFile(po)
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := bytes.Index(data, []byte("MID.BIN"))
+	if i < 0 {
+		t.Fatal("MID.BIN entry not found")
+	}
+	copy(data[i:i+7], []byte("big.bin"))
+	if err := os.WriteFile(po, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	img := filepath.Join(dir, "collide.minix")
+	err = ImportPO(po, img, POImportOptions{Lowercase: true})
+	if err == nil {
+		t.Fatal("lowercase import of a colliding volume succeeded, want error")
+	}
+	if !strings.Contains(err.Error(), "collision") {
+		t.Errorf("error %q does not name the collision", err)
+	}
+	if _, err := os.Stat(img); !os.IsNotExist(err) {
+		t.Errorf("image %s exists after a rejected import (err=%v)", img, err)
 	}
 }
 

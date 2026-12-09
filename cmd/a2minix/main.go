@@ -21,7 +21,7 @@ func usage() {
 	fmt.Fprint(os.Stderr, `usage:
   a2minix mkfs   -2 -n 30 -i <inodes> [-z <zones>] <image>
   a2minix import [-v] <manifest> <image>
-  a2minix import-po [-v] [--free-pct <n>] [-i <inodes>] [-z <zones>] <volume.po> <image.minix>
+  a2minix import-po [-v] [--lowercase] [--free-pct <n>] [-i <inodes>] [-z <zones>] <volume.po> <image.minix>
   a2minix ls     [-l] <image> <path>
   a2minix cat    <image> <path>
   a2minix stat   <image> <path>
@@ -217,6 +217,8 @@ func cmdImportPO(args []string) {
 		switch a {
 		case "-v", "--verbose":
 			verbose = true
+		case "--lowercase":
+			opts.Lowercase = true
 		case "-i":
 			i++
 			if i >= len(args) {

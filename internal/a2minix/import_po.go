@@ -6,6 +6,7 @@ import (
 	"os"
 	"path"
 	"sort"
+	"strings"
 
 	"apple2-lab/internal/prodos"
 )
@@ -23,6 +24,12 @@ type POImportOptions struct {
 	// given explicitly. Negative or >= 100 is an error.
 	FreePct int
 	Verbose io.Writer
+	// Lowercase folds every destination path to lowercase (A2-729):
+	// ProDOS names are uppercase (BIN/HTTPGET), a Minix root wants
+	// /bin/httpget. Default false keeps names verbatim. Folding fails
+	// closed: two entries that fold to the same path are an error
+	// before anything is written.
+	Lowercase bool
 }
 
 // DefaultFreePct is the free-space reservation ImportPO applies when
@@ -30,18 +37,45 @@ type POImportOptions struct {
 const DefaultFreePct = 25
 
 // poModeFor maps a ProDOS entry to a Minix v2 mode: directories 0755; BIN $06
-// and SYS $FF carry the exec bit (the fixed $0800 load convention); every
-// other regular file is 0644.
+// carries the exec bit; SYS $FF does NOT (A2-729, closing the A2-575
+// contract gap). In maux's P13 loader the Minix x-bit means "load at $0800",
+// which is the BIN $06 userland convention. A ProDOS SYS $FF launcher loads
+// at $2000 instead, so marking it exec would make P13 cold-spawn load a
+// $2000 SYS image at $0800 and crash. SYS files import as plain 0644.
 func poModeFor(e prodos.Entry) uint16 {
 	if e.StorageType == prodos.StorageSubdir {
 		return 0o40755
 	}
 	switch e.FileType {
-	case 0x06, 0xFF:
+	case 0x06:
 		return 0o100755
 	default:
 		return 0o100644
 	}
+}
+
+// poFoldDest folds a ProDOS-relative path to its Minix destination when
+// lowercase normalization is on (A2-729); otherwise the path is verbatim.
+func poFoldDest(p string, lowercase bool) string {
+	if lowercase {
+		return strings.ToLower(p)
+	}
+	return p
+}
+
+// poCheckFoldCollisions fails closed when two entries would fold to the
+// same Minix path (e.g. BIN/MID.BIN renamed "big.bin" beside BIN/BIG.BIN).
+// Runs before Mkfs, so a rejected import writes nothing.
+func poCheckFoldCollisions(entries []prodos.Entry) error {
+	seen := make(map[string]string, len(entries))
+	for _, e := range entries {
+		folded := poFoldDest(e.Path, true)
+		if prev, ok := seen[folded]; ok {
+			return fmt.Errorf("a2minix: --lowercase collision: %s and %s both fold to /%s", prev, e.Path, folded)
+		}
+		seen[folded] = e.Path
+	}
+	return nil
 }
 
 // poMinixName validates a Minix component derived from a ProDOS name. Names
@@ -171,6 +205,15 @@ func ImportPO(poPath, imagePath string, opts POImportOptions) error {
 	entries, err := im.Walk()
 	if err != nil {
 		return err
+	}
+	if opts.Lowercase {
+		if err := poCheckFoldCollisions(entries); err != nil {
+			return err
+		}
+		for i := range entries {
+			entries[i].Path = poFoldDest(entries[i].Path, true)
+			entries[i].Name = path.Base(entries[i].Path)
+		}
 	}
 	inodes, zones, err := poGeometry(entries, opts)
 	if err != nil {
