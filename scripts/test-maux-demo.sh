@@ -1,10 +1,12 @@
 #!/bin/sh
 # A2-670 Fun & Demo batch: httpd (+ /metrics) + banner + fortune.
+# A2-674 Batch 2: gopher (+ gopherd, ask).
 #
 #   scripts/test-maux-demo.sh [--stage-only]
 #
-# HOST-only: runs the pure-C core suite (HTTP parsing/routing/response building,
-# the banner font and the fortune cookie parser), then builds the three targets.
+# HOST-only: runs the pure-C core suites (HTTP parsing/routing/response building,
+# the banner font, the fortune cookie parser, the Gopher menu parser and the
+# ask JSON/wrap helpers), then builds the targets.
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -36,8 +38,17 @@ TAIL=$(tail -1 "$ROOT/build/demo_core_host_test.out")
 say "$TAIL"
 case "$TAIL" in *"0 failures") ;; *) say "test-maux-demo: the core suite failed"; exit 1;; esac
 
+say "== Batch 2 cores (gopher + ask) (gcc -std=c99 -Wall -Wextra -Werror -O2) =="
+gcc -std=c99 -Wall -Wextra -Werror -O2 -I "$ROOT/apps/maux" \
+    -o "$ROOT/build/gopher_ask_host_test" "$ROOT/apps/maux/gopher_ask_host_test.c" 2>&1 | tee -a "$LOG"
+"$ROOT/build/gopher_ask_host_test" > "$ROOT/build/gopher_ask_host_test.out" 2>&1 || true
+cat "$ROOT/build/gopher_ask_host_test.out" >> "$LOG"
+TAIL=$(tail -1 "$ROOT/build/gopher_ask_host_test.out")
+say "$TAIL"
+case "$TAIL" in *"0 failures") ;; *) say "test-maux-demo: the Batch 2 core suite failed"; exit 1;; esac
+
 say "== target builds (LLVM-MOS) =="
-for t in httpd banner fortune; do
+for t in httpd banner fortune gopher; do
     stage_make "bin/maux-llvm/$t.bin" >>"$LOG" 2>&1
     BIN="$ROOT/build/bin/maux-llvm/$t.bin"
     MAP="$ROOT/build/bin/maux-llvm/$t.map"
