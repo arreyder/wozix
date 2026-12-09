@@ -1,7 +1,7 @@
-From db30dae877f0d44491330922ee4df9cfbee668c7 Mon Sep 17 00:00:00 2001
+From 273685dcf907fd06b1ef32d8395ad8b334113bef Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 16:04:29 -0600
-Subject: [PATCH 01/13] kernel: move VFS wrappers to CSEG, flat jmp trampolines
+Subject: [PATCH 01/15] kernel: move VFS wrappers to CSEG, flat jmp trampolines
  (lab A2-721)
 
 ---
@@ -266,10 +266,10 @@ index 759377a..edfd75c 100644
 2.53.0
 
 
-From ed26639ef8491b877fdb646ae712d546241cc6e5 Mon Sep 17 00:00:00 2001
+From 9e88b0316e66b6833e1740702bc1151ca40a241b Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 16:05:20 -0600
-Subject: [PATCH 02/13] kernel: SYS_VSETATTR/RENAME 32/33, CSEG_SA/RN + stub
+Subject: [PATCH 02/15] kernel: SYS_VSETATTR/RENAME 32/33, CSEG_SA/RN + stub
  twins (lab A2-721)
 
 ---
@@ -590,10 +590,10 @@ index a9939e6..df01713 100644
 2.53.0
 
 
-From 3fed6c95aec95311796b3bf056bd21b0e148e008 Mon Sep 17 00:00:00 2001
+From 5daa17872849e8caca6f0125f630d4482f3ddd53 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 16:05:47 -0600
-Subject: [PATCH 03/13] kernel: P13 VFS cold-load port, tag-dispatched (lab
+Subject: [PATCH 03/15] kernel: P13 VFS cold-load port, tag-dispatched (lab
  A2-721)
 
 ---
@@ -819,10 +819,10 @@ index ed2a814..3da311b 100644
 2.53.0
 
 
-From dccf8292cc10e8adb062d3321464f3c0bd80284c Mon Sep 17 00:00:00 2001
+From c66c12e88d71b844c6e5942370ad30d50f9ef4b5 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 16:05:50 -0600
-Subject: [PATCH 04/13] userland: VRENAME/VSETATTR cutover + cutover trigger
+Subject: [PATCH 04/15] userland: VRENAME/VSETATTR cutover + cutover trigger
  (lab A2-721)
 
 ---
@@ -1321,10 +1321,10 @@ index df01713..d795342 100644
 2.53.0
 
 
-From 0eb0afbd2b8add8c3a9a2db615a22ab4cbd9bc0f Mon Sep 17 00:00:00 2001
+From 09565543da337b1afa18f324596f0cc369370df4 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 16:05:50 -0600
-Subject: [PATCH 05/13] kernel: CSEG_VOPEN stub twin for segment-less manifests
+Subject: [PATCH 05/15] kernel: CSEG_VOPEN stub twin for segment-less manifests
  (lab A2-721)
 
 ---
@@ -1349,10 +1349,10 @@ index 275a3bf..5e9e8fe 100644
 2.53.0
 
 
-From 26cf219f40fd59ea4698fc5e94b557ea8c750786 Mon Sep 17 00:00:00 2001
+From 1f6a39abeaa3538d59e0a2f900f4f927fcb7f9e8 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 16:06:23 -0600
-Subject: [PATCH 06/13] gates+split: sysvfs liba split, roster updates, make
+Subject: [PATCH 06/15] gates+split: sysvfs liba split, roster updates, make
  budget (lab A2-721)
 
 ---
@@ -1823,10 +1823,10 @@ index 0000000..d76a61d
 2.53.0
 
 
-From 58e916260362c8dbf3ea4671afb027612ae46a03 Mon Sep 17 00:00:00 2001
+From e4c65155ee334d87c134713572f4a4027acfb3e1 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 16:06:23 -0600
-Subject: [PATCH 07/13] kernel: K_CUTDONE guards for lazy CSEG entry (A2-735
+Subject: [PATCH 07/15] kernel: K_CUTDONE guards for lazy CSEG entry (A2-735
  reconciliation)
 
 ---
@@ -1874,10 +1874,10 @@ index 6076df1..c643d24 100644
 2.53.0
 
 
-From 3eb0dd59e735586a4b8af6aa5a93f30fa14bdd78 Mon Sep 17 00:00:00 2001
+From 3440224769eaf7d5e173e6aaa3ebf60830172c3b Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 16:08:04 -0600
-Subject: [PATCH 08/13] kernel: stage-side cutover guard + flat micro-reclaims
+Subject: [PATCH 08/15] kernel: stage-side cutover guard + flat micro-reclaims
  (A2-735)
 
 CSEG_STAGE tests K_CUTDONE and skips the reload post-cutover
@@ -2046,10 +2046,10 @@ index 5aef1be..7285667 100644
 2.53.0
 
 
-From d202729761ce192e633b364a599b6f3fda201f71 Mon Sep 17 00:00:00 2001
+From 607330fbdd2265e4bb5adfce7de0dfb530d69bc0 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 16:08:20 -0600
-Subject: [PATCH 09/13] kernel: one more stz reclaim in procfd2 (A2-735)
+Subject: [PATCH 09/15] kernel: one more stz reclaim in procfd2 (A2-735)
 
 ---
  src/kernel/procfd2.s | 3 +--
@@ -2073,10 +2073,10 @@ index 235c4f5..2b84425 100644
 2.53.0
 
 
-From c9ce88583fd3c499179f927f05f6c74d4fbdcbd6 Mon Sep 17 00:00:00 2001
+From 66ba1ef3b3fb49b6248478616a5ca0475badeaf1 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 16:08:43 -0600
-Subject: [PATCH 10/13] docs: regenerate KLEDGER-TABLE for the reconciled build
+Subject: [PATCH 10/15] docs: regenerate KLEDGER-TABLE for the reconciled build
  (A2-735)
 
 ---
@@ -2329,10 +2329,10 @@ index f66ffc4..4cc9f46 100644
 2.53.0
 
 
-From 7b260fe6e7c13820ef08eb4f6a5a8168afc41b62 Mon Sep 17 00:00:00 2001
+From f12d24b2cbcd0ffc775c03e39777ac791e4d54c0 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 16:13:36 -0600
-Subject: [PATCH 11/13] kernel: K_CUTDONE as KBSS STATE cell + gate-wrap fixes
+Subject: [PATCH 11/15] kernel: K_CUTDONE as KBSS STATE cell + gate-wrap fixes
  (A2-735)
 
 The flag moves from a procdev.s ds cell to the mm.kbss.equ chain
@@ -28164,10 +28164,10 @@ index 0000000..203f523
 2.53.0
 
 
-From 1cf4e891031869856f81e7b9a56eea2a6931a271 Mon Sep 17 00:00:00 2001
+From 09757dc935a36ad5230bf1375db25f4f8f3a4ebd Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 16:13:54 -0600
-Subject: [PATCH 12/13] docs: regenerate KLEDGER-TABLE after KBSS flag move
+Subject: [PATCH 12/15] docs: regenerate KLEDGER-TABLE after KBSS flag move
  (A2-735)
 
 ---
@@ -28264,10 +28264,10 @@ index 4cc9f46..20acc7c 100644
 2.53.0
 
 
-From 9e99e285c1043a5abc37a485f756dc0124af5887 Mon Sep 17 00:00:00 2001
+From f244ac123402d835479633507508bdc188e44190 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 16:24:51 -0600
-Subject: [PATCH 13/13] kernel: KBSS 1B for K_CUTDONE, MK_TXTSZ raise, line
+Subject: [PATCH 13/15] kernel: KBSS 1B for K_CUTDONE, MK_TXTSZ raise, line
  wrap (A2-735)
 
 TTY_OWBUF_SZ 254->253 frees the byte check-kbss needs under
@@ -28364,6 +28364,1028 @@ index 6565ee0..6634ea6 100644
  * under P_COUNT's 255-byte per-call ceiling -- a request over
  * this loops TTY_WRITE's own chunk loop rather than growing the
  * buffer to match: static kernel footprint (this buffer plus
+-- 
+2.53.0
+
+
+From b445399ab3e11f358588cd8a39167e4c9f0cc3a6 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Wed, 9 Dec 2026 17:11:31 -0600
+Subject: [PATCH 14/15] kernel: BankCopy field-setter sharing (A2-744 reclaim)
+
+BC_LENZ/BC_SRCHZ/BC_DSTHZ stubs in bankcopy.s replace the
+repeated store-plus-zero pairs at 71 flat sites (34 LEN,
+22 SRCADDR-hi/SRCBANK, 15 DSTADDR-hi/DSTBANK): -189 B net
+flat (end $A708). Identical bytes/flags to inline forms
+(sta preserves A; trailing stz sets Z=1,N=0 as before).
+---
+ src/kernel/bankcopy.s   | 18 ++++++++++++++++
+ src/kernel/entry2.s     |  2 +-
+ src/kernel/process.s    |  3 +--
+ src/kernel/procfile.s   |  6 ++----
+ src/kernel/procfile2.s  |  6 ++----
+ src/kernel/procfile3.s  | 30 +++++++++-----------------
+ src/kernel/procfile4.s  |  6 ++----
+ src/kernel/prockstat.s  |  6 ++----
+ src/kernel/procmli.s    | 12 ++++-------
+ src/kernel/procmli3.s   | 12 ++++-------
+ src/kernel/procpool.s   |  3 +--
+ src/kernel/procspawn2.s |  6 ++----
+ src/kernel/procspawn3.s |  3 +--
+ src/kernel/spawnbl.s    |  3 +--
+ src/kernel/tty.s        | 12 ++++-------
+ src/kernel/tty4.s       |  9 +++-----
+ src/kernel/tty5.s       |  3 +--
+ src/kernel/tty6.s       | 48 ++++++++++++++---------------------------
+ src/kernel/tty7.s       | 18 ++++++----------
+ src/kernel/tty8.s       | 15 +++++--------
+ src/kernel/tty9.s       | 12 ++++-------
+ 21 files changed, 90 insertions(+), 143 deletions(-)
+
+diff --git a/src/kernel/bankcopy.s b/src/kernel/bankcopy.s
+index 62be5ce..1566f0c 100644
+--- a/src/kernel/bankcopy.s
++++ b/src/kernel/bankcopy.s
+@@ -107,6 +107,24 @@ K_BC_ZPAGE    ds    1
+ * file loader (which copies chunk by chunk and cannot know
+ * which chunk is last) reaches the fill.
+ *---------------------------------------------------------------
++*---------------------------------------------------------------
++* BC_LENZ / BC_SRCHZ / BC_DSTHZ -- BankCopy field setters
++* (A2-744 reclaim): the store-plus-zero pair every copy
++* setup repeats (LEN lo + zero hi; SRCADDR hi + zero SRCBANK;
++* DSTADDR hi + zero DSTBANK). A arrives holding the byte;
++* identical bytes and flags to the inline pair (sta keeps
++* A/flags; the trailing stz sets Z=1, N=0 exactly as inline).
++*---------------------------------------------------------------
++BC_LENZ     sta   K_BC_LEN
++            stz   K_BC_LEN+1
++            rts
++BC_SRCHZ    sta   K_BC_SRCADDR+1
++            stz   K_BC_SRCBANK
++            rts
++BC_DSTHZ    sta   K_BC_DSTADDR+1
++            stz   K_BC_DSTBANK
++            rts
++
+ BankCopyZ   lda   #1
+             sta   K_BC_ZPAGE
+             bra   BC_ENTRY
+diff --git a/src/kernel/entry2.s b/src/kernel/entry2.s
+index 43453ab..6fdf6f1 100644
+--- a/src/kernel/entry2.s
++++ b/src/kernel/entry2.s
+@@ -326,4 +326,4 @@ COPYOUT_ENTRY
+ :emptyok    stz   K_CPY_ERR
+             rts
+ * -- (no size tripwire: COPYOUT_ENTRY no longer has a fixed
+-* -- 64-byte page-1 slot to overflow)
+\ No newline at end of file
++* -- 64-byte page-1 slot to overflow)
+diff --git a/src/kernel/process.s b/src/kernel/process.s
+index a985a38..e833f41 100644
+--- a/src/kernel/process.s
++++ b/src/kernel/process.s
+@@ -803,6 +803,5 @@ PBP_XFER    ldx   #BC_KIND_BANK
+             sta   K_BC_SRCBANK
+             sta   K_BC_DSTBANK
+             lda   #1
+-            sta   K_BC_LEN
+-            stz   K_BC_LEN+1
++            jsr   BC_LENZ
+             jmp   BankCopy
+diff --git a/src/kernel/procfile.s b/src/kernel/procfile.s
+index f3bf741..6570d81 100644
+--- a/src/kernel/procfile.s
++++ b/src/kernel/procfile.s
+@@ -448,8 +448,7 @@ PRC_PB_OUT  jsr   PRC_SEL_CRBNK
+             lda   #<PRC_PATHBUF
+             sta   K_BC_SRCADDR
+             lda   #>PRC_PATHBUF
+-            sta   K_BC_SRCADDR+1
+-            stz   K_BC_SRCBANK
++            jsr   BC_SRCHZ
+             lda   #BC_KIND_BANK
+             sta   K_BC_DSTKIND
+             lda   PRC_USER_PTR
+@@ -460,8 +459,7 @@ PRC_PB_OUT  jsr   PRC_SEL_CRBNK
+             sta   K_BC_DSTBANK
+             lda   PRC_PATHBUF     ;length byte, plus itself
+             inc
+-            sta   K_BC_LEN
+-            stz   K_BC_LEN+1
++            jsr   BC_LENZ
+             jsr   BankCopy
+             lda   K_BC_ERR
+             beq   :copied
+diff --git a/src/kernel/procfile2.s b/src/kernel/procfile2.s
+index eabd736..f8a5a90 100644
+--- a/src/kernel/procfile2.s
++++ b/src/kernel/procfile2.s
+@@ -79,8 +79,7 @@ PRC_FILE_READ
+             lda   #<PMLI_XFER_BUF
+             sta   K_BC_SRCADDR
+             lda   #>PMLI_XFER_BUF
+-            sta   K_BC_SRCADDR+1
+-            stz   K_BC_SRCBANK
++            jsr   BC_SRCHZ
+             lda   #BC_KIND_BANK
+             sta   K_BC_DSTKIND
+             lda   PRC_USER_PTR
+@@ -159,8 +158,7 @@ PRC_FILE_WR
+             lda   #<PMLI_XFER_BUF
+             sta   K_BC_DSTADDR
+             lda   #>PMLI_XFER_BUF
+-            sta   K_BC_DSTADDR+1
+-            stz   K_BC_DSTBANK
++            jsr   BC_DSTHZ
+             lda   PRC_CHUNK
+             sta   K_BC_LEN
+             lda   PRC_CHUNK+1
+diff --git a/src/kernel/procfile3.s b/src/kernel/procfile3.s
+index d36008a..fd258ec 100644
+--- a/src/kernel/procfile3.s
++++ b/src/kernel/procfile3.s
+@@ -69,8 +69,7 @@ PRC_CLOCK
+             lda   #<PRC_CLKBUF
+             sta   K_BC_SRCADDR
+             lda   #>PRC_CLKBUF
+-            sta   K_BC_SRCADDR+1
+-            stz   K_BC_SRCBANK
++            jsr   BC_SRCHZ
+             lda   #BC_KIND_BANK
+             sta   K_BC_DSTKIND
+             lda   PRC_USER_PTR
+@@ -80,8 +79,7 @@ PRC_CLOCK
+             lda   P_BANK
+             sta   K_BC_DSTBANK
+             lda   #4
+-            sta   K_BC_LEN
+-            stz   K_BC_LEN+1
++            jsr   BC_LENZ
+             jsr   BankCopy
+             lda   K_BC_ERR
+             beq   :copied
+@@ -207,8 +205,7 @@ PRC_VCSCAN  lda   #0
+             lda   #<PRC_VCSBUF
+             sta   K_BC_SRCADDR
+             lda   #>PRC_VCSBUF
+-            sta   K_BC_SRCADDR+1
+-            stz   K_BC_SRCBANK
++            jsr   BC_SRCHZ
+             lda   #BC_KIND_BANK
+             sta   K_BC_DSTKIND
+             lda   PRC_USER_PTR
+@@ -218,8 +215,7 @@ PRC_VCSCAN  lda   #0
+             lda   P_BANK
+             sta   K_BC_DSTBANK
+             lda   #VC_COUNT
+-            sta   K_BC_LEN
+-            stz   K_BC_LEN+1
++            jsr   BC_LENZ
+             jsr   BankCopy
+             lda   K_BC_ERR
+             beq   :vcopied
+@@ -247,8 +243,7 @@ PRC_TICK
+             lda   #<PRC_TICKBUF
+             sta   K_BC_SRCADDR
+             lda   #>PRC_TICKBUF
+-            sta   K_BC_SRCADDR+1
+-            stz   K_BC_SRCBANK
++            jsr   BC_SRCHZ
+             lda   #BC_KIND_BANK
+             sta   K_BC_DSTKIND
+             lda   PRC_USER_PTR
+@@ -258,8 +253,7 @@ PRC_TICK
+             lda   P_BANK
+             sta   K_BC_DSTBANK
+             lda   #5
+-            sta   K_BC_LEN
+-            stz   K_BC_LEN+1
++            jsr   BC_LENZ
+             jsr   BankCopy
+             lda   K_BC_ERR
+             beq   :copied
+@@ -760,8 +754,7 @@ PRC_GETMARK
+             sta   K_BC_SRCADDR
+             lda   #>PML_GMARK_PRM
+             adc   #0
+-            sta   K_BC_SRCADDR+1
+-            stz   K_BC_SRCBANK
++            jsr   BC_SRCHZ
+             lda   #BC_KIND_BANK
+             sta   K_BC_DSTKIND
+             clc
+@@ -774,8 +767,7 @@ PRC_GETMARK
+             lda   P_BANK
+             sta   K_BC_DSTBANK
+             lda   #3
+-            sta   K_BC_LEN
+-            stz   K_BC_LEN+1
++            jsr   BC_LENZ
+             jsr   BankCopy
+             lda   K_BC_ERR
+             beq   :copied
+@@ -847,8 +839,7 @@ PRC_GETEOF
+             sta   K_BC_SRCADDR
+             lda   #>PML_GTF_PARMS
+             adc   #0
+-            sta   K_BC_SRCADDR+1
+-            stz   K_BC_SRCBANK
++            jsr   BC_SRCHZ
+             lda   #BC_KIND_BANK
+             sta   K_BC_DSTKIND
+             clc
+@@ -861,8 +852,7 @@ PRC_GETEOF
+             lda   P_BANK
+             sta   K_BC_DSTBANK
+             lda   #3
+-            sta   K_BC_LEN
+-            stz   K_BC_LEN+1
++            jsr   BC_LENZ
+             jsr   BankCopy
+             lda   K_BC_ERR
+             beq   :copied
+diff --git a/src/kernel/procfile4.s b/src/kernel/procfile4.s
+index ad39e52..e749fe4 100644
+--- a/src/kernel/procfile4.s
++++ b/src/kernel/procfile4.s
+@@ -77,8 +77,7 @@ PRC_GFI
+             sta   K_BC_SRCADDR
+             lda   #>PML_GFI_PARMS
+             adc   #0
+-            sta   K_BC_SRCADDR+1
+-            stz   K_BC_SRCBANK
++            jsr   BC_SRCHZ
+             lda   #BC_KIND_BANK
+             sta   K_BC_DSTKIND
+             clc
+@@ -91,8 +90,7 @@ PRC_GFI
+             lda   P_BANK
+             sta   K_BC_DSTBANK
+             lda   #MLI_GFI_RLEN
+-            sta   K_BC_LEN
+-            stz   K_BC_LEN+1
++            jsr   BC_LENZ
+             jsr   BankCopy
+             lda   K_BC_ERR
+             beq   :copied
+diff --git a/src/kernel/prockstat.s b/src/kernel/prockstat.s
+index 828dacc..d1d9195 100644
+--- a/src/kernel/prockstat.s
++++ b/src/kernel/prockstat.s
+@@ -308,8 +308,7 @@ KST_OPPROC  lda   PRC_PARM+1
+             lda   #>KST_OUT+12
+             sta   K_BC_DSTADDR+1
+             lda   #9
+-            sta   K_BC_LEN
+-            stz   K_BC_LEN+1
++            jsr   BC_LENZ
+             jsr   BankCopy
+             ; Assemble 12-byte maux_kstat_proc in KST_OUT
+             lda   K_PCB_SCRATCH+0       ;pid
+@@ -351,8 +350,7 @@ KST_OPPROC  lda   PRC_PARM+1
+ 
+ * Copy A bytes from KST_OUT (main) to KST_DST in K_CURBANK.
+ KST_COPYOUT
+-            sta   K_BC_LEN
+-            stz   K_BC_LEN+1
++            jsr   BC_LENZ
+             lda   #BC_KIND_MAIN
+             sta   K_BC_SRCKIND
+             lda   #<KST_OUT
+diff --git a/src/kernel/procmli.s b/src/kernel/procmli.s
+index 6a20892..960592f 100644
+--- a/src/kernel/procmli.s
++++ b/src/kernel/procmli.s
+@@ -394,8 +394,7 @@ PRC_READ
+             sbc   #1
+             clc
+             adc   #>PPP_RNG_BASE
+-            sta   K_BC_SRCADDR+1
+-            stz   K_BC_SRCBANK
++            jsr   BC_SRCHZ
+             lda   #BC_KIND_BANK
+             sta   K_BC_DSTKIND
+             lda   PRC_PARM+MLI_BUFLO
+@@ -405,8 +404,7 @@ PRC_READ
+             lda   P_BANK
+             sta   K_BC_DSTBANK
+             lda   P_TMP2
+-            sta   K_BC_LEN
+-            stz   K_BC_LEN+1
++            jsr   BC_LENZ
+             jsr   BankCopy
+             lda   K_BC_ERR
+             beq   :rrun1ok
+@@ -424,8 +422,7 @@ PRC_READ
+             sbc   #1
+             clc
+             adc   #>PPP_RNG_BASE
+-            sta   K_BC_SRCADDR+1
+-            stz   K_BC_SRCBANK
++            jsr   BC_SRCHZ
+             lda   #BC_KIND_BANK
+             sta   K_BC_DSTKIND
+             clc
+@@ -438,8 +435,7 @@ PRC_READ
+             lda   P_BANK
+             sta   K_BC_DSTBANK
+             lda   P_IDX
+-            sta   K_BC_LEN
+-            stz   K_BC_LEN+1
++            jsr   BC_LENZ
+             jsr   BankCopy
+             lda   K_BC_ERR
+             beq   :rnorun2
+diff --git a/src/kernel/procmli3.s b/src/kernel/procmli3.s
+index 5721325..bde505d 100644
+--- a/src/kernel/procmli3.s
++++ b/src/kernel/procmli3.s
+@@ -153,11 +153,9 @@ PRC_WRITE
+             sbc   #1
+             clc
+             adc   #>PPP_RNG_BASE
+-            sta   K_BC_DSTADDR+1
+-            stz   K_BC_DSTBANK
++            jsr   BC_DSTHZ
+             lda   P_TMP2
+-            sta   K_BC_LEN
+-            stz   K_BC_LEN+1
++            jsr   BC_LENZ
+             jsr   BankCopy
+             lda   K_BC_ERR
+             beq   :wrun1ok
+@@ -186,11 +184,9 @@ PRC_WRITE
+             sbc   #1
+             clc
+             adc   #>PPP_RNG_BASE
+-            sta   K_BC_DSTADDR+1
+-            stz   K_BC_DSTBANK
++            jsr   BC_DSTHZ
+             lda   P_IDX
+-            sta   K_BC_LEN
+-            stz   K_BC_LEN+1
++            jsr   BC_LENZ
+             jsr   BankCopy
+             lda   K_BC_ERR
+             beq   :wnorun2
+diff --git a/src/kernel/procpool.s b/src/kernel/procpool.s
+index 02d3f4e..b861242 100644
+--- a/src/kernel/procpool.s
++++ b/src/kernel/procpool.s
+@@ -261,8 +261,7 @@ POOL_STATOP lda   #4
+             lda   PRC_PARM+5
+             sta   K_BC_DSTADDR+1
+             lda   #4
+-            sta   K_BC_LEN
+-            stz   K_BC_LEN+1
++            jsr   BC_LENZ
+             jsr   BankCopy
+             lda   K_BC_ERR
+             beq   :bcok
+diff --git a/src/kernel/procspawn2.s b/src/kernel/procspawn2.s
+index d231e62..4c42f85 100644
+--- a/src/kernel/procspawn2.s
++++ b/src/kernel/procspawn2.s
+@@ -206,15 +206,13 @@ PSTG_ENV
+ * write into another bank, brackets included.
+ *---------------------------------------------------------------
+ PSTG_TO_CHILD
+-            sta   K_BC_LEN
+-            stz   K_BC_LEN+1
++            jsr   BC_LENZ
+             lda   #BC_KIND_MAIN
+             sta   K_BC_SRCKIND
+             lda   #<PRC_ARGWORD
+             sta   K_BC_SRCADDR
+             lda   #>PRC_ARGWORD
+-            sta   K_BC_SRCADDR+1
+-            stz   K_BC_SRCBANK
++            jsr   BC_SRCHZ
+             lda   #BC_KIND_BANK
+             sta   K_BC_DSTKIND
+             lda   PRC_CHLD_BANK
+diff --git a/src/kernel/procspawn3.s b/src/kernel/procspawn3.s
+index 053c199..ac6d29a 100644
+--- a/src/kernel/procspawn3.s
++++ b/src/kernel/procspawn3.s
+@@ -276,8 +276,7 @@ PRC_LD_FL_IMG
+             lda   #<PMLI_XFER_BUF
+             sta   K_BC_SRCADDR
+             lda   #>PMLI_XFER_BUF
+-            sta   K_BC_SRCADDR+1
+-            stz   K_BC_SRCBANK
++            jsr   BC_SRCHZ
+             lda   #BC_KIND_BANK
+             sta   K_BC_DSTKIND
+             lda   PRC_USER_PTR
+diff --git a/src/kernel/spawnbl.s b/src/kernel/spawnbl.s
+index 85e7f71..8c99e47 100644
+--- a/src/kernel/spawnbl.s
++++ b/src/kernel/spawnbl.s
+@@ -97,8 +97,7 @@ PRC_LOAD_IMG
+             lda   PRC_IMAGE_SRC
+             sta   K_BC_SRCADDR
+             lda   PRC_IMAGE_SRC+1
+-            sta   K_BC_SRCADDR+1
+-            stz   K_BC_SRCBANK
++            jsr   BC_SRCHZ
+             lda   #BC_KIND_BANK
+             sta   K_BC_DSTKIND
+             lda   PRC_LOADADR
+diff --git a/src/kernel/tty.s b/src/kernel/tty.s
+index 3296930..d2dead5 100644
+--- a/src/kernel/tty.s
++++ b/src/kernel/tty.s
+@@ -217,8 +217,7 @@ TTY_READ
+             sta   K_BC_SRCADDR
+             lda   #>VC_INBUF
+             adc   #0
+-            sta   K_BC_SRCADDR+1
+-            stz   K_BC_SRCBANK
++            jsr   BC_SRCHZ
+             lda   #BC_KIND_BANK
+             sta   K_BC_DSTKIND
+             lda   PRC_PARM+MLI_BUFLO
+@@ -228,8 +227,7 @@ TTY_READ
+             lda   P_BANK
+             sta   K_BC_DSTBANK
+             lda   P_COUNT
+-            sta   K_BC_LEN
+-            stz   K_BC_LEN+1
++            jsr   BC_LENZ
+             jsr   BankCopy
+             lda   K_BC_ERR
+             beq   :bcok
+@@ -370,11 +368,9 @@ TTY_WRITE
+             lda   #<TTY_OUTBUF
+             sta   K_BC_DSTADDR
+             lda   #>TTY_OUTBUF
+-            sta   K_BC_DSTADDR+1
+-            stz   K_BC_DSTBANK
++            jsr   BC_DSTHZ
+             lda   P_PIPE
+-            sta   K_BC_LEN
+-            stz   K_BC_LEN+1
++            jsr   BC_LENZ
+             jsr   BankCopy
+             lda   K_BC_ERR
+             beq   :bcok
+diff --git a/src/kernel/tty4.s b/src/kernel/tty4.s
+index 7d31b5d..23109b7 100644
+--- a/src/kernel/tty4.s
++++ b/src/kernel/tty4.s
+@@ -316,8 +316,7 @@ VCS_SCROLL
+             sbc   TTY_SCRL_N
+             jsr   VCS_DST_A               ;K_BC_DST = row-N
+             lda   TTY_COLS
+-            sta   K_BC_LEN
+-            stz   K_BC_LEN+1
++            jsr   BC_LENZ
+             lda   #BC_KIND_BANK
+             sta   K_BC_SRCKIND
+             sta   K_BC_DSTKIND
+@@ -368,8 +367,7 @@ VCS_SCRL_REV
+             sbc   TTY_SCRL_N
+             jsr   VCS_SRC_A               ;K_BC_SRC = dst-N
+             lda   TTY_COLS
+-            sta   K_BC_LEN
+-            stz   K_BC_LEN+1
++            jsr   BC_LENZ
+             lda   #BC_KIND_BANK
+             sta   K_BC_SRCKIND
+             sta   K_BC_DSTKIND
+@@ -627,8 +625,7 @@ VCS_BLIT_I  lda   VCS_CLO,x         ;annex ptr = console base --
+ *---------------------------------------------------------------
+ VCS_BCROW
+             lda   TTY_COLS          ;LIVE width, not the stride
+-            sta   K_BC_LEN
+-            stz   K_BC_LEN+1
++            jsr   BC_LENZ
+             stz   K_BC_SRCBANK
+             stz   K_BC_DSTBANK      ;bank 0 = the annex
+             lda   VCS_DIR
+diff --git a/src/kernel/tty5.s b/src/kernel/tty5.s
+index b5236bb..0d02a13 100644
+--- a/src/kernel/tty5.s
++++ b/src/kernel/tty5.s
+@@ -576,8 +576,7 @@ VCA_SLTCRSR lda   #<VC_SAVE_ROW
+             stz   K_BC_SRCBANK
+             stz   K_BC_DSTBANK
+             lda   #VC_DSC_N
+-            sta   K_BC_LEN
+-            stz   K_BC_LEN+1
++            jsr   BC_LENZ
+             jmp   BankCopy
+ 
+ VCA_PID     ds 1
+diff --git a/src/kernel/tty6.s b/src/kernel/tty6.s
+index 2244183..77b9865 100644
+--- a/src/kernel/tty6.s
++++ b/src/kernel/tty6.s
+@@ -356,18 +356,15 @@ TTY_EDH_SAV
+             lda   #<ED_HLEN
+             sta   K_BC_SRCADDR
+             lda   #>ED_HLEN
+-            sta   K_BC_SRCADDR+1
+-            stz   K_BC_SRCBANK
++            jsr   BC_SRCHZ
+             lda   #BC_KIND_BANK
+             sta   K_BC_DSTKIND
+             lda   ED_ALO
+             sta   K_BC_DSTADDR
+             lda   ED_AHI
+-            sta   K_BC_DSTADDR+1
+-            stz   K_BC_DSTBANK
++            jsr   BC_DSTHZ
+             lda   #1
+-            sta   K_BC_LEN
+-            stz   K_BC_LEN+1
++            jsr   BC_LENZ
+             jsr   BankCopy
+             lda   ED_HLEN
+             beq   :done
+@@ -379,18 +376,15 @@ TTY_EDH_SAV
+             lda   #<VC_INBUF
+             sta   K_BC_SRCADDR
+             lda   #>VC_INBUF
+-            sta   K_BC_SRCADDR+1
+-            stz   K_BC_SRCBANK
++            jsr   BC_SRCHZ
+             lda   #BC_KIND_BANK
+             sta   K_BC_DSTKIND
+             lda   ED_ALO
+             sta   K_BC_DSTADDR
+             lda   ED_AHI
+-            sta   K_BC_DSTADDR+1
+-            stz   K_BC_DSTBANK
++            jsr   BC_DSTHZ
+             lda   ED_HLEN
+-            sta   K_BC_LEN
+-            stz   K_BC_LEN+1
++            jsr   BC_LENZ
+             jsr   BankCopy
+ :done       rts
+ 
+@@ -402,18 +396,15 @@ TTY_EDH_LOD
+             lda   ED_ALO
+             sta   K_BC_SRCADDR
+             lda   ED_AHI
+-            sta   K_BC_SRCADDR+1
+-            stz   K_BC_SRCBANK
++            jsr   BC_SRCHZ
+             lda   #BC_KIND_MAIN
+             sta   K_BC_DSTKIND
+             lda   #<ED_HLEN
+             sta   K_BC_DSTADDR
+             lda   #>ED_HLEN
+-            sta   K_BC_DSTADDR+1
+-            stz   K_BC_DSTBANK
++            jsr   BC_DSTHZ
+             lda   #1
+-            sta   K_BC_LEN
+-            stz   K_BC_LEN+1
++            jsr   BC_LENZ
+             jsr   BankCopy
+             lda   ED_HLEN
+             sta   VC_EDIT_LEN
+@@ -424,18 +415,15 @@ TTY_EDH_LOD
+             lda   ED_ALO
+             sta   K_BC_SRCADDR
+             lda   ED_AHI
+-            sta   K_BC_SRCADDR+1
+-            stz   K_BC_SRCBANK
++            jsr   BC_SRCHZ
+             lda   #BC_KIND_MAIN
+             sta   K_BC_DSTKIND
+             lda   #<VC_INBUF
+             sta   K_BC_DSTADDR
+             lda   #>VC_INBUF
+-            sta   K_BC_DSTADDR+1
+-            stz   K_BC_DSTBANK
++            jsr   BC_DSTHZ
+             lda   ED_HLEN
+-            sta   K_BC_LEN
+-            stz   K_BC_LEN+1
++            jsr   BC_LENZ
+             jsr   BankCopy
+ :done       rts
+ 
+@@ -549,15 +537,13 @@ VC_SAVE_X
+             lda   #<VC_STATE
+             sta   K_BC_SRCADDR
+             lda   #>VC_STATE
+-            sta   K_BC_SRCADDR+1
+-            stz   K_BC_SRCBANK
++            jsr   BC_SRCHZ
+             lda   #BC_KIND_BANK
+             sta   K_BC_DSTKIND
+             lda   VC_SLT_LO,x
+             sta   K_BC_DSTADDR
+             lda   VC_SLT_HI,x
+-            sta   K_BC_DSTADDR+1
+-            stz   K_BC_DSTBANK             ;bank 0 = the annex
++            jsr   BC_DSTHZ             ;bank 0 = the annex
+             jmp   BankCopy
+ 
+ VC_LOAD_X
+@@ -567,15 +553,13 @@ VC_LOAD_X
+             lda   VC_SLT_LO,x
+             sta   K_BC_SRCADDR
+             lda   VC_SLT_HI,x
+-            sta   K_BC_SRCADDR+1
+-            stz   K_BC_SRCBANK             ;bank 0 = the annex
++            jsr   BC_SRCHZ             ;bank 0 = the annex
+             lda   #BC_KIND_MAIN
+             sta   K_BC_DSTKIND
+             lda   #<VC_STATE
+             sta   K_BC_DSTADDR
+             lda   #>VC_STATE
+-            sta   K_BC_DSTADDR+1
+-            stz   K_BC_DSTBANK
++            jsr   BC_DSTHZ
+             jmp   BankCopy
+ 
+ VC_BC_COMM                     ;shared length; preserves X
+diff --git a/src/kernel/tty7.s b/src/kernel/tty7.s
+index a3a91a9..b2b77c0 100644
+--- a/src/kernel/tty7.s
++++ b/src/kernel/tty7.s
+@@ -355,18 +355,15 @@ TTY_TMODE_STO
+             lda   TMD_SLO
+             sta   K_BC_SRCADDR
+             lda   TMD_SHI
+-            sta   K_BC_SRCADDR+1
+-            stz   K_BC_SRCBANK
++            jsr   BC_SRCHZ
+             lda   #BC_KIND_MAIN
+             sta   K_BC_DSTKIND
+             lda   #<TMD_PREV
+             sta   K_BC_DSTADDR
+             lda   #>TMD_PREV
+-            sta   K_BC_DSTADDR+1
+-            stz   K_BC_DSTBANK
++            jsr   BC_DSTHZ
+             lda   #1
+-            sta   K_BC_LEN
+-            stz   K_BC_LEN+1
++            jsr   BC_LENZ
+             jsr   BankCopy
+ *-- K_BC_LEN AGAIN: BankCopy consumes it in place (it is the
+ *-- REMAINING count), so after the read it is 0 and a second
+@@ -377,22 +374,19 @@ TTY_TMODE_STO
+ *-- above never had the bug, which is why check_vi_bang's
+ *-- killed case was green all along.
+             lda   #1
+-            sta   K_BC_LEN
+-            stz   K_BC_LEN+1
++            jsr   BC_LENZ
+             lda   #BC_KIND_MAIN    ;write: TMD_NEWVAL -> slot
+             sta   K_BC_SRCKIND
+             lda   #<TMD_NEWVAL
+             sta   K_BC_SRCADDR
+             lda   #>TMD_NEWVAL
+-            sta   K_BC_SRCADDR+1
+-            stz   K_BC_SRCBANK
++            jsr   BC_SRCHZ
+             lda   #BC_KIND_BANK
+             sta   K_BC_DSTKIND
+             lda   TMD_SLO
+             sta   K_BC_DSTADDR
+             lda   TMD_SHI
+-            sta   K_BC_DSTADDR+1
+-            stz   K_BC_DSTBANK
++            jsr   BC_DSTHZ
+             jsr   BankCopy
+             jsr   PRC_SEL_CRBNK    ;$C073 home -- BankCopy's own
+                                    ;obligation, TTY_WAKE_RDRS'
+diff --git a/src/kernel/tty8.s b/src/kernel/tty8.s
+index fd326d0..832f7c5 100644
+--- a/src/kernel/tty8.s
++++ b/src/kernel/tty8.s
+@@ -179,8 +179,7 @@ VCS_UTBLIT
+             sta   P_PTR1+1
+             stz   VC_ROW
+ :row        lda   #VC_STR_COLS
+-            sta   K_BC_LEN
+-            stz   K_BC_LEN+1
++            jsr   BC_LENZ
+             stz   K_BC_SRCBANK
+             stz   K_BC_DSTBANK
+             lda   #BC_KIND_BANK
+@@ -316,8 +315,7 @@ VCS_UTSAVE
+ :row        lda   VC_ROW
+             jsr   UT_GET_ROW               ;UT_ROWBUF<-VRAM row
+             lda   #VC_STR_COLS
+-            sta   K_BC_LEN
+-            stz   K_BC_LEN+1
++            jsr   BC_LENZ
+             stz   K_BC_SRCBANK
+             stz   K_BC_DSTBANK
+             lda   #BC_KIND_MAIN
+@@ -466,8 +464,7 @@ UT_SRGN_DN
+ * VCS_ROWBUF (main), direction VCS_DIR.
+ VCS_N8RCP
+             lda   #VC_STR_COLS
+-            sta   K_BC_LEN
+-            stz   K_BC_LEN+1
++            jsr   BC_LENZ
+             stz   K_BC_SRCBANK
+             stz   K_BC_DSTBANK
+             lda   VCS_DIR
+@@ -694,11 +691,9 @@ VC_PEEK_BK
+             lda   #<VC_PEEKB
+             sta   K_BC_DSTADDR
+             lda   #>VC_PEEKB
+-            sta   K_BC_DSTADDR+1
+-            stz   K_BC_DSTBANK
++            jsr   BC_DSTHZ
+             lda   #1
+-            sta   K_BC_LEN
+-            stz   K_BC_LEN+1
++            jsr   BC_LENZ
+             jsr   BankCopy
+             lda   VC_PEEKB
+             rts
+diff --git a/src/kernel/tty9.s b/src/kernel/tty9.s
+index e40145a..019fd5f 100644
+--- a/src/kernel/tty9.s
++++ b/src/kernel/tty9.s
+@@ -616,11 +616,9 @@ TT9_RRSTOR  lda   VC_ROW
+             lda   #<TT9_RBUF
+             sta   K_BC_DSTADDR
+             lda   #>TT9_RBUF
+-            sta   K_BC_DSTADDR+1
+-            stz   K_BC_DSTBANK
++            jsr   BC_DSTHZ
+             lda   TTY_COLS
+-            sta   K_BC_LEN
+-            stz   K_BC_LEN+1
++            jsr   BC_LENZ
+             jmp   BankCopy
+ 
+ TT9_RRN8    lda   VC_ROW
+@@ -711,11 +709,9 @@ TT9_RWSTOR  lda   VC_ROW
+             lda   P_PTR2
+             sta   K_BC_DSTADDR
+             lda   P_PTR2+1
+-            sta   K_BC_DSTADDR+1
+-            stz   K_BC_DSTBANK
++            jsr   BC_DSTHZ
+             lda   TTY_COLS
+-            sta   K_BC_LEN
+-            stz   K_BC_LEN+1
++            jsr   BC_LENZ
+             jmp   BankCopy
+ 
+ TT9_RWN8    lda   VC_ROW
+-- 
+2.53.0
+
+
+From 6ab68e0797e68cdac7c0b5d55e883a2ad0f4a97c Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Wed, 9 Dec 2026 17:12:14 -0600
+Subject: [PATCH 15/15] kernel: VFS wrappers back to boot-resident flat
+ (A2-744)
+
+0024's seven wrappers (+CLSA/OPGO/XFER/RNEW, 167 B span)
+move out of LC COMMON back into flat procdev.s (labels keep
+CSEG_* names; VFS_* aliases are the jsr entries; the 21 B
+jmp-stub layer is deleted with them). Pre-cutover /mnt/
+MINIX/* RO+RW and ProDOS CREATE/UNLINK now execute with
+zero $E000 entry while K_CUTDONE==0. CSEG keeps only
+post-cutover code behind the K_CUTDONE gates. MOD still
+probes via VSEG_PATH here; the gate wiring lands in 0025.
+---
+ src/kernel/cutseg.s  |  80 ++--------------------------
+ src/kernel/procdev.s | 121 ++++++++++++++++++++++++++++++++-----------
+ 2 files changed, 97 insertions(+), 104 deletions(-)
+
+diff --git a/src/kernel/cutseg.s b/src/kernel/cutseg.s
+index 010cafe..e3cec0d 100644
+--- a/src/kernel/cutseg.s
++++ b/src/kernel/cutseg.s
+@@ -247,81 +247,11 @@ CSEG_RESTST lda   IPCELL_RD
+ * -- Rules hold: no ALTZP/$C08x/cli, no ds, exits are rts or
+ * -- jmp VFS_GO (flat, always addressable), all refs outbound
+ * -- to flat/VRES/inc cells that never move.
+-CSEG_SYNC   lda   #$0D              ;VFS_SYNC
+-            bra   CSEG_OPGO
+-CSEG_CLS    lda   OFT_REFNUM,x
+-CSEG_CLSA   tay
+-            lda   #5                ;VFS_CLOSE
+-CSEG_OPGO   jsr   CSEG_RNEW
+-            jmp   VFS_GO
+-CSEG_EOF    ldy   OFT_REFNUM,x
+-            lda   #$0E              ;VFS_SEEK
+-            jsr   CSEG_RNEW
+-            dec   VREQ+15
+-            jsr   VFS_GO
+-            ldx   #2
+-:cp         lda   VREQ+6,x
+-            sta   PML_GTF_PARMS+MLI_EOFLO,x
+-            dex
+-            bpl   :cp
+-            rts
+-CSEG_TRNC   ldy   OFT_REFNUM,x
+-            lda   #$0C              ;VFS_TRUNC
+-            jsr   CSEG_RNEW
+-            ldx   #2
+-:cp         lda   PRC_PARM+MLI_EOFLO,x
+-            sta   VREQ+6,x
+-            dex
+-            bpl   :cp
+-            jmp   VFS_GO
+-CSEG_MOD    phy
+-            ldy   #VH_GFI
+-            jsr   VSEG_PATH
+-            ply
+-            bcs   :ret
+-            sty   VREQ
+-            lda   PRC_PARM+5        ;CREATE aux_type -> MXM_D0
+-            sta   VREQ+6
+-            lda   PRC_PARM+6
+-            sta   VREQ+7
+-            jsr   VFS_GO
+-            jsr   PRC_RET_MLI_A
+-            clc
+-:ret        rts
+-CSEG_RDCH   ldx   #0
+-            lda   #3                ;VFS_READ
+-            bra   CSEG_XFER
+-CSEG_WRCH   ldx   #PMLI_WR_PARMS-PMLI_RD_PARMS
+-            lda   #4                ;VFS_WRITE
+-CSEG_XFER   phx
+-            jsr   VSEG_NEW
+-            ply
+-            ldx   #0
+-:cp         lda   PMLI_RD_PARMS+MLI_BUFLO,y
+-            sta   VREQ+4,x
+-            iny
+-            inx
+-            cpx   #4
+-            bcc   :cp
+-            lda   PMLI_RD_PARMS+MLI_REF-4,y
+-            and   #$7F
+-            sta   VREQ+1
+-            phy
+-            jsr   VFS_GO
+-            ply
+-            ora   #0
+-            bne   :ret
+-            lda   VREQ+6
+-            sta   PMLI_RD_PARMS+MLI_TRANSLO-4,y
+-            lda   VREQ+7
+-            sta   PMLI_RD_PARMS+MLI_TRANSLO-3,y
+-            lda   #0
+-:ret        rts
+-CSEG_RNEW   jsr   VSEG_NEW
+-            tya
+-            and   #$7F
+-            sta   VREQ+1
+-            rts
++* -- A2-744: the seven VFS wrappers (CSEG_SYNC..CSEG_RNEW,
++* -- incl. CSEG_CLSA/OPGO) moved back to boot-resident flat
++* -- (procdev.s) so pre-cutover /mnt + CREATE/UNLINK never
++* -- enter $E000 while K_CUTDONE==0. CSEG keeps only
++* -- post-cutover code behind the K_CUTDONE gates.
+ 
+ * -- CSEG_VOPEN -- raw VFS OPEN for the cold loader (A2-721):
+ * -- VREQ+2/3 = path pointer (hot from a VSEG_PATH probe --
+diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
+index 9de8fd7..99a11ea 100644
+--- a/src/kernel/procdev.s
++++ b/src/kernel/procdev.s
+@@ -533,35 +533,98 @@ VFS_DISP    cpy   #VH_RDCH
+ :sync       jmp   CSEG_SYNC
+ :mod        jmp   CSEG_MOD
+ 
+-* -- VFS wrappers live in LC COMMON (cutseg.s, A2-721): the
+-* -- seven jmp trampolines above are the only flat cost (21 B
+-* -- for 14 B of beq -- the bodies' ~167 B now read as COMMON,
+-* -- always mapped, so plain jmps reach them). VFS_GO stays
+-* -- flat (the island entry every wrapper tail-calls).
+-
+-* -- FLUSH -> VFS_SYNC (A2-625; VREQ+1 is ignored by SYNC).
+-* -- Now a trampoline: the body is CSEG_SYNC. CLSA/OPGO/XFER/
+-* -- RNEW had no callers outside the moved block (fallthrough
+-* -- and bra/jsr targets only), so they move whole with no
+-* -- flat stub left behind -- check_dead_routines stays quiet.
+-VFS_SYNC    jmp   CSEG_SYNC
+-VFS_CLS     jmp   CSEG_CLS
+-
+-* -- GET_EOF, live (A2-625): body is CSEG_EOF.
+-VFS_EOF     jmp   CSEG_EOF
+-
+-* -- SET_EOF -> VFS_TRUNC (X = OFT index). Body is CSEG_TRNC.
+-VFS_TRNC    jmp   CSEG_TRNC
+-
+-* -- CREATE / DESTROY (Y = VFS_CREATE 6 / VFS_UNLINK 8):
+-* -- body is CSEG_MOD (the VSEG_PATH/VREQ/VFS_GO shape, now
+-* -- with the MLI aux_type -> MXM_D0 field fill).
+-VFS_MOD     jmp   CSEG_MOD
+-
+-* -- VFS READ/WRITE through the MLI's own parm block
+-* -- (A2-625): bodies are CSEG_RDCH/CSEG_WRCH/CSEG_XFER.
+-VFS_RDCH    jmp   CSEG_RDCH
+-VFS_WRCH    jmp   CSEG_WRCH
++* -- VFS wrappers -- BOOT-RESIDENT FLAT (A2-744): the bodies
++* -- 0024 moved into LC COMMON (cutseg.s) are back in flat,
++* -- so pre-cutover /mnt/MINIX/* ops and ProDOS CREATE/
++* -- UNLINK never enter $E000 while K_CUTDONE==0 (ProDOS's
++* -- page until SYS_CUTOVER). Labels keep their CSEG_*
++* -- names (VFS_DISP/procfd2 references unchanged); the
++* -- VFS_* aliases are the jsr entry points flat callers
++* -- use. VFS_GO stays flat (the island entry every
++* -- wrapper tail-calls). MOD probes via VSEG_PATH here;
++* -- the K_CUTDONE-gated VFS_PROBE wiring lands with 0025.
++VFS_SYNC
++CSEG_SYNC   lda   #$0D              ;VFS_SYNC
++            bra   CSEG_OPGO
++VFS_CLS
++CSEG_CLS    lda   OFT_REFNUM,x
++CSEG_CLSA   tay
++            lda   #5                ;VFS_CLOSE
++CSEG_OPGO   jsr   CSEG_RNEW
++            jmp   VFS_GO
++VFS_EOF
++CSEG_EOF    ldy   OFT_REFNUM,x
++            lda   #$0E              ;VFS_SEEK
++            jsr   CSEG_RNEW
++            dec   VREQ+15
++            jsr   VFS_GO
++            ldx   #2
++:cp         lda   VREQ+6,x
++            sta   PML_GTF_PARMS+MLI_EOFLO,x
++            dex
++            bpl   :cp
++            rts
++VFS_TRNC
++CSEG_TRNC   ldy   OFT_REFNUM,x
++            lda   #$0C              ;VFS_TRUNC
++            jsr   CSEG_RNEW
++            ldx   #2
++:cp         lda   PRC_PARM+MLI_EOFLO,x
++            sta   VREQ+6,x
++            dex
++            bpl   :cp
++            jmp   VFS_GO
++VFS_MOD
++CSEG_MOD    phy
++            ldy   #VH_GFI
++            jsr   VSEG_PATH             ;A2-744: flat body
++            ply
++            bcs   :ret
++            sty   VREQ
++            lda   PRC_PARM+5        ;CREATE aux_type -> MXM_D0
++            sta   VREQ+6
++            lda   PRC_PARM+6
++            sta   VREQ+7
++            jsr   VFS_GO
++            jsr   PRC_RET_MLI_A
++            clc
++:ret        rts
++VFS_RDCH
++CSEG_RDCH   ldx   #0
++            lda   #3                ;VFS_READ
++            bra   CSEG_XFER
++VFS_WRCH
++CSEG_WRCH   ldx   #PMLI_WR_PARMS-PMLI_RD_PARMS
++            lda   #4                ;VFS_WRITE
++CSEG_XFER   phx
++            jsr   VSEG_NEW
++            ply
++            ldx   #0
++:cp         lda   PMLI_RD_PARMS+MLI_BUFLO,y
++            sta   VREQ+4,x
++            iny
++            inx
++            cpx   #4
++            bcc   :cp
++            lda   PMLI_RD_PARMS+MLI_REF-4,y
++            and   #$7F
++            sta   VREQ+1
++            phy
++            jsr   VFS_GO
++            ply
++            ora   #0
++            bne   :ret
++            lda   VREQ+6
++            sta   PMLI_RD_PARMS+MLI_TRANSLO-4,y
++            lda   VREQ+7
++            sta   PMLI_RD_PARMS+MLI_TRANSLO-3,y
++            lda   #0
++:ret        rts
++CSEG_RNEW   jsr   VSEG_NEW
++            tya
++            and   #$7F
++            sta   VREQ+1
++            rts
+ 
+ VFS_END                             ;binding sentinel (VBOOT)
+ 
 -- 
 2.53.0
 
