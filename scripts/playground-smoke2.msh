@@ -1,82 +1,47 @@
-# A2-679 playground smoke, boot 2: a2slipd zero-root peer (10.77.0.1 <-> 10.77.0.2).
-# Runs on the 69-tool playground card with MAME's Slot 2 SSC bit-banged to a
-# local a2slipd. Exercises netd + the native IP-over-serial tools and the
-# read-write Minix mount.
 pass=0
 fail=0
 ok()  { echo "SMOKE2 PASS $1"; pass=$((pass + 1)); }
 bad() { echo "SMOKE2 FAIL $1 [$2]"; fail=$((fail + 1)); }
 chk() { case "$2" in *"$3"*) ok "$1" ;; *) bad "$1" "$2" ;; esac; }
 run() { out=$($@ 2>&1); echo "--- $1 ---"; echo "$out"; }
-
 echo "=== SMOKE2 BEGIN ==="
-
 echo "-- netd --"
-# A2-683: one bounded foreground round first. `-n 1` returns after the first
-# poll timeout, so a daemon that cannot start reports a reason and an exit
-# here instead of vanishing into a background job (the old `netd ... &` plus
-# an unconditional `ok netd` scored a daemon that never ran as a pass). The
-# round also creates the run directory and publishes netd.conf, which is what
-# every tool probes for before it will use netd's path at all.
 out=$(netd -t -n 1 2>&1)
 echo "--- netd probe ---"; echo "$out"
 case "$out" in
     *cannot*|*usage*|*Error*) bad netd.probe "$out" ;;
     *) ok netd.probe ;;
 esac
-
-# A2-684: `&` starts a netd that opens the device and polls, but never sends;
-# a -b self-detach that forked instead made msh report "oom" before any tool
-# ran, so the shell's background operator stays and the daemon's liveness is
-# scored by netd.req below.
 netd -t -n 100000 &
 ok netd
-
-# let netd reach its first read/service round before the tools read its state
 sleep 3
-
-# A2-683: every tool decides whether to use netd's request/tap path by reading
-# /var/run/netd.conf, and netd writes /var/run/netd.stat every round. Both must
-# be there, or the tools silently take the gateway path (net.c's client
-# framing) that a SLIP peer cannot answer.
-# The state lives where the kernel's VFS can create a file: /var/run on a
-# writable boot volume, else the card's Minix volume (A2-684).
+echo "--- netd.dbg (probe) ---"
+cat /mnt/MINIX/var/run/netd.dbg 2>&1
 out=$(cat /mnt/MINIX/var/run/netd.conf 2>&1)
 case "$out" in *"cannot open"*) out=$(cat /var/run/netd.conf 2>&1) ;; esac
 echo "--- netd.conf ---"; echo "$out"
 chk netd.conf "$out" "ip 10.77.0.2"
-
 out=$(cat /mnt/MINIX/var/run/netd.stat 2>&1)
 case "$out" in *"cannot open"*) out=$(cat /var/run/netd.stat 2>&1) ;; esac
 echo "--- netd.stat ---"; echo "$out"
 chk netd.stat "$out" "rx_packets"
-
 run ifconfig
 chk ifconfig "$out" "10.77.0.2"
-
 run route
 chk route "$out" "10.77"
-
 run ping -c 2 10.77.0.1
-# A2-683: "10.77.0.1" also matches the header and every timeout line, so the
-# old check passed on a 100% loss run. Count replies instead.
 chk ping "$out" "2 received"
-
 run nslookup localhost 10.77.0.1
 chk nslookup "$out" "127.0.0.1"
-
 run a2dump -c 2
 chk a2dump "$out" "RX"
-
-# netd truncates /var/run/netd.req after it queues a request, so a request
-# still sitting there means the daemon never ran (A2-684).
+echo "--- netd.dbg (daemon) ---"
+cat /mnt/MINIX/var/run/netd.dbg 2>&1
 out=$(cat /mnt/MINIX/var/run/netd.req 2>&1)
 echo "--- netd.req ---"; echo "$out"
 case "$out" in *cannot*|*ping*|*udp*) bad netd.req "$out" ;; *) ok netd.req ;; esac
-
 run linkmon -b -n 1
 chk linkmon "$out" "maux link"
-
 echo "-- rw write/read/rm --"
 echo "smoke2" > /mnt/MINIX/SMOKE.TMP
 out=$(cat /mnt/MINIX/SMOKE.TMP 2>&1)
@@ -84,5 +49,4 @@ echo "--- rw ---"; echo "$out"
 chk rw "$out" "smoke2"
 rm /mnt/MINIX/SMOKE.TMP
 ok rw-rm
-
 echo "=== SMOKE2-DONE ok=$pass fail=$fail ==="

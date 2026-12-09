@@ -42,6 +42,10 @@ static netd_stat nstat;
 static netd_conf conf;
 static unsigned char fbuf[NETD_FRAME_MAX];
 static unsigned long tap_lines;
+static unsigned dbg_loops, dbg_polls, dbg_ready, dbg_ptimo, dbg_perr;
+static unsigned dbg_reads, dbg_reqs, dbg_bad, dbg_sent;
+static int dbg_fd = -1, dbg_errno;
+
 
 /* The play volume has no /var/run, so a fresh card would silently lose every
  * state/tap/req write (A2-680: a2dump found no netd.tap and nslookup never
@@ -97,6 +101,16 @@ static void write_file(const char *path, const char *buf, int len)
         return;
     (void)write(fd, buf, (unsigned)len);
     close(fd);
+}
+
+static void write_dbg(void)
+{
+    char text[128];
+    int n = snprintf(text, sizeof text, "l%u p%u r%u t%u e%u d%u q%u b%u s%u f%d x%d\n",
+                     dbg_loops, dbg_polls, dbg_ready, dbg_ptimo, dbg_perr,
+                     dbg_reads, dbg_reqs, dbg_bad, dbg_sent, dbg_fd, dbg_errno);
+    if (n > 0)
+        write_file(netd_state_path("netd.dbg"), text, n);
 }
 
 /* Publish the default configuration where the tools look for it. ping,
@@ -202,10 +216,12 @@ static int send_request(int dev)
     if (n <= 0)
         return 0;
     if (!netd_req_parse(text, n, &r)) {
-        write_file(NETD_REQ_PATH, "", 0);   /* consume what we could not parse */
+        dbg_bad++;
+        write_file(NETD_REQ_PATH, "", 0);
         return 0;
     }
     write_file(NETD_REQ_PATH, "", 0);
+    dbg_reqs++;
     if (r.kind == NETD_REQ_PING)
         plen = icmp_echo_request(&ip, r.dst, (unsigned short)r.id, (unsigned short)r.seq, 0, 0, pkt, sizeof pkt);
     else
@@ -214,6 +230,7 @@ static int send_request(int dev)
         int olen = slip_encode(SLIP_T_IPV4, pkt, plen, fbuf, sizeof fbuf);
         if (olen > 0) {
             (void)write(dev, fbuf, (unsigned)olen);
+            dbg_sent++;
             nstat.tx_packets++;
             nstat.tx_bytes += (unsigned long)olen;
             tap_write(1, pkt, plen);
@@ -264,6 +281,8 @@ int main(int argc, char **argv)
         fprintf(stderr, "netd: cannot open %s: %s\n", dev, strerror(errno));
         return 1;
     }
+    dbg_fd = fd;
+    write_dbg();
 
     for (;;) {
         static unsigned char in[NETD_FRAME_MAX];
@@ -278,11 +297,25 @@ int main(int argc, char **argv)
          * netd starved -- the tools wrote /var/run/netd.req and waited for a
          * reply that netd was not awake to send (A2-683). Poll the serial fd
          * with a short deadline instead and stay a service loop. */
+        dbg_loops++;
         (void)maux_tick(&tick);
-        if (fd < 8)
+        if (fd < 8) {
+            dbg_polls++;
             readymask = maux_poll((unsigned char)(1u << fd), tick.ticks + 6);
-        if (readymask > 0)
+            if (readymask > 0)
+                dbg_ready++;
+            else if (readymask == 0)
+                dbg_ptimo++;
+            else {
+                dbg_perr++;
+                dbg_errno = errno;
+            }
+        }
+        if (readymask > 0) {
             nread = read(fd, in, sizeof in);
+            if (nread > 0)
+                dbg_reads++;
+        }
         for (j = 0; j < nread; j++) {
             int rc = slip_rx_byte(&rx, in[j]);
             if (rc == 1) {
@@ -298,6 +331,7 @@ int main(int argc, char **argv)
         n = netd_stat_format(&nstat, text, sizeof text);
         if (n > 0)
             write_file(NETD_STAT_PATH, text, n);
+        write_dbg();
         if (nread <= 0) {
             /* Count a round whenever no byte moved -- a poll timeout, or a
              * read that returned 0. The latter would otherwise spin: a
