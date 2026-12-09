@@ -339,6 +339,16 @@ $(BIN)/maux-llvm/sync.bin: apps/maux/sync.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux
 $(BIN)/maux-llvm/df.bin: apps/maux/df.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/df.c
+# A2-699: pack 2 (read-only fsck + du + touch), same tinyfmt -Oz recipe.
+$(BIN)/maux-llvm/fsck.bin: apps/maux/fsck.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/fsck.c
+$(BIN)/maux-llvm/du.bin: apps/maux/du.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/du.c
+$(BIN)/maux-llvm/touch.bin: apps/maux/touch.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/touch.c
 $(BIN)/maux-llvm/%.bin: apps/maux/%.c $(MAUX_APP_HDRS) $(MAUX_NETD_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Os -Wl,-Map=$(@:.bin=.map) -o $@ $<

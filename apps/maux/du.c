@@ -1,0 +1,118 @@
+/* du -- estimate file space usage (A2-699, M7+ Minix userland).
+ *
+ *   du [-s] [-k] [path...]
+ *
+ * Walks each path with lstat(2)/opendir(3), summing st_blocks (512-byte
+ * units) rounded up to 1 KiB per file. Prints one "<kb>\t<path>" line per
+ * directory (and per file argument); -s prints only the per-argument
+ * total. -k is accepted for compatibility (1K blocks are the only unit
+ * here). Hardlinked files are counted once per reference (no dedup).
+ * Symlinks are not followed. Exit 0, 1 on any unreadable entry, 2 usage.
+ */
+#include <dirent.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include "tinyfmt.h"
+
+#include "du_core.h"
+
+#define DU_MAX_DEPTH 4
+#define DU_PATH_LEN 192
+
+static char path_pool[DU_MAX_DEPTH][DU_PATH_LEN];
+static struct du_opts opts;
+static int rc;
+
+static void print_total(unsigned long kb, const char *path)
+{
+    tf_u32(1, kb);
+    tf_putc(1, '\t');
+    tf_puts(1, path);
+    tf_nl(1);
+}
+
+static unsigned long du_walk(const char *path, int depth, int is_arg)
+{
+    struct stat st;
+    DIR *d;
+    struct dirent *de;
+    unsigned long total = 0;
+
+    if (lstat(path, &st) != 0) {
+        tf_puts(2, "du: cannot stat '");
+        tf_puts(2, path);
+        tf_puts(2, "'\n");
+        rc = 1;
+        return 0;
+    }
+    total += du_kb_from_blocks512((unsigned long)st.st_blocks);
+    if (!S_ISDIR(st.st_mode)) {
+        if (is_arg && !opts.summarize)
+            print_total(total, path);
+        return total;
+    }
+    d = opendir(path);
+    if (!d) {
+        tf_puts(2, "du: cannot open '");
+        tf_puts(2, path);
+        tf_puts(2, "'\n");
+        rc = 1;
+        return total;
+    }
+    while ((de = readdir(d)) != (struct dirent *)0) {
+        const char *name = de->d_name;
+        char *child;
+        unsigned n = 0;
+        if (name[0] == '.' && (name[1] == '\0' ||
+            (name[1] == '.' && name[2] == '\0')))
+            continue;
+        if (depth + 1 >= DU_MAX_DEPTH) {
+            tf_puts(2, "du: path too deep at '");
+            tf_puts(2, path);
+            tf_puts(2, "'\n");
+            rc = 1;
+            continue;
+        }
+        child = path_pool[depth + 1];
+        while (path[n] && n < DU_PATH_LEN - 2) {
+            child[n] = path[n];
+            n++;
+        }
+        if (n == 0 || child[n - 1] != '/')
+            child[n++] = '/';
+        {
+            unsigned k = 0;
+            while (name[k] && n < DU_PATH_LEN - 1)
+                child[n++] = name[k++];
+        }
+        child[n] = '\0';
+        total += du_walk(child, depth + 1, 0);
+    }
+    closedir(d);
+    if (!opts.summarize)
+        print_total(total, path);
+    return total;
+}
+
+int main(int argc, char **argv)
+{
+    int first, nops, i;
+
+    if (du_parse(argc, argv, &opts, &first, &nops) != 0) {
+        tf_puts(2, "usage: du [-s] [-k] [path...]\n");
+        return 2;
+    }
+    rc = 0;
+    if (nops == 0) {
+        unsigned long t = du_walk(".", 0, 1);
+        if (opts.summarize)
+            print_total(t, ".");
+        return rc;
+    }
+    for (i = first; i < argc; i++) {
+        unsigned long t = du_walk(argv[i], 0, 1);
+        if (opts.summarize)
+            print_total(t, argv[i]);
+    }
+    return rc;
+}

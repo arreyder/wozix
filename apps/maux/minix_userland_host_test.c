@@ -16,6 +16,8 @@
 #include "df_core.h"
 #include "ln_core.h"
 #include "sync_core.h"
+#include "du_core.h"
+#include "touch_core.h"
 
 static int checks, fails;
 
@@ -243,12 +245,46 @@ static void test_ln_readlink_sync(void)
     check(sync_parse(2, s4) != 0, "sync rejects flags");
 }
 
+static void test_du_touch(void)
+{
+    struct du_opts duo;
+    struct touch_opts to;
+    int first, nops;
+    char *d1[] = { "du", 0 };
+    char *d2[] = { "du", "-sk", "/a", "/b", 0 };
+    char *d3[] = { "du", "-x", 0 };
+    char *d4[] = { "du", "--", "-s", 0 };
+    char *t1[] = { "touch", "f", 0 };
+    char *t2[] = { "touch", "-c", "f", 0 };
+    char *t3[] = { "touch", "-c", 0 };
+    char *t4[] = { "touch", "-x", "f", 0 };
+
+    check(du_parse(1, d1, &duo, &first, &nops) == 0 && nops == 0 && !duo.summarize,
+          "du parse bare defaults to .");
+    check(du_parse(4, d2, &duo, &first, &nops) == 0 && duo.summarize && duo.kilobs &&
+          nops == 2 && first == 2, "du parse -sk two paths");
+    check(du_parse(2, d3, &duo, &first, &nops) != 0, "du rejects unknown flag");
+    check(du_parse(3, d4, &duo, &first, &nops) == 0 && nops == 1 && !duo.summarize,
+          "du parse -- stops flags");
+    check(du_kb_from_blocks512(0) == 0 && du_kb_from_blocks512(1) == 1 &&
+          du_kb_from_blocks512(2) == 1 && du_kb_from_blocks512(3) == 2 &&
+          du_kb_from_blocks512(1024) == 512, "du 512B blocks -> 1K rounding");
+
+    check(touch_parse(2, t1, &to, &first) == 0 && !to.no_create && first == 1,
+          "touch parse plain");
+    check(touch_parse(3, t2, &to, &first) == 0 && to.no_create && first == 2,
+          "touch parse -c");
+    check(touch_parse(2, t3, &to, &first) != 0, "touch rejects -c with no path");
+    check(touch_parse(3, t4, &to, &first) != 0, "touch rejects unknown flag");
+}
+
 int main(void)
 {
     test_chmod();
     test_chown();
     test_df();
     test_ln_readlink_sync();
+    test_du_touch();
     printf("%d checks, %d failures\n", checks, fails);
     return fails != 0;
 }
