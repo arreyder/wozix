@@ -75,6 +75,52 @@ int main(void)
     check(strstr(line, "2 packets transmitted, 2 received, 0% packet loss") != NULL &&
               strstr(line, "rtt min/avg/max = 10/15/20 ms") != NULL, "summary line");
 
+    /* dotted-quad detection (mode routing only; netd re-validates) */
+    check(ping_is_ipv4("10.77.0.1") == 1, "ipv4 dotted quad");
+    check(ping_is_ipv4("0.0.0.0") == 1, "ipv4 zeros");
+    check(ping_is_ipv4("255.255.255.255") == 1, "ipv4 broadcast");
+    check(ping_is_ipv4("example.com") == 0, "ipv4 rejects names");
+    check(ping_is_ipv4("10.77.0") == 0, "ipv4 rejects short");
+    check(ping_is_ipv4("10.77.0.1.2") == 0, "ipv4 rejects long");
+    check(ping_is_ipv4("10.77.0.256") == 0, "ipv4 rejects >255");
+    check(ping_is_ipv4("") == 0, "ipv4 rejects empty");
+    check(ping_is_ipv4("10.77.0.x") == 0, "ipv4 rejects letters");
+    check(ping_is_ipv4(" 203.0.113.1") == 0, "ipv4 rejects leading space");
+
+    /* ICMP echo-reply matching (tap-scan predicate) */
+    {
+        /* 40-byte echo reply, id 0x1234 seq 7, no options
+         * (type, code, cksum, id-hi, id-lo, seq-hi, seq-lo, data...) */
+        static const unsigned char good[40] = {
+            0x45, 0, 0, 40, 0, 0, 0, 0, 64, 1, 0, 0,
+            10, 77, 0, 2, 10, 77, 0, 1,
+            0, 0, 0xAB, 0xCD, 0x12, 0x34, 0, 7, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0,
+        };
+        unsigned char pkt[40];
+        memcpy(pkt, good, sizeof pkt);
+        check(ping_icmp_match(pkt, 40, 0x1234, 7) == 1, "icmp reply with id/seq matches");
+        check(ping_icmp_match(pkt, 40, 0x1235, 7) == 0, "icmp reply with wrong id rejected");
+        check(ping_icmp_match(pkt, 40, 0x1234, 8) == 0, "icmp reply with wrong seq rejected");
+        pkt[20] = 8;
+        check(ping_icmp_match(pkt, 40, 0x1234, 7) == 0, "icmp echo request is not a reply");
+        pkt[20] = 0;
+        pkt[0] = 0x4F;
+        check(ping_icmp_match(pkt, 40, 0x1234, 7) == 0, "icmp lying IHL rejected");
+        pkt[0] = 0x45;
+        check(ping_icmp_match(pkt, 20, 0x1234, 7) == 0, "icmp short packet rejected");
+        check(ping_icmp_match(pkt, 0, 0x1234, 7) == 0, "icmp empty packet rejected");
+    }
+
+    /* mode selection: flags win, then explicit port, then names, then netd */
+    check(ping_pick_mode(1, 1, 0, 1, 1) < 0, "-I and -T together is a usage error");
+    check(ping_pick_mode(1, 0, 0, 1, 0) == PING_MODE_ICMP, "-I forces ICMP without netd");
+    check(ping_pick_mode(0, 1, 0, 1, 1) == PING_MODE_TCP, "-T forces TCP with netd");
+    check(ping_pick_mode(0, 0, 1, 1, 1) == PING_MODE_TCP, "explicit port stays TCP");
+    check(ping_pick_mode(0, 0, 0, 0, 1) == PING_MODE_TCP, "names stay TCP (gateway resolves)");
+    check(ping_pick_mode(0, 0, 0, 1, 1) == PING_MODE_ICMP, "bare IP + netd is ICMP, no :80");
+    check(ping_pick_mode(0, 0, 0, 1, 0) == PING_MODE_TCP, "bare IP without netd is TCP");
+
     if (fails)
         printf("ping-host-test: %d FAILURES\n", fails);
     else

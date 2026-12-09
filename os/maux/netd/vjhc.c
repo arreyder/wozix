@@ -369,7 +369,20 @@ int vjhc_decompress(vjhc_decomp *d, unsigned char type, const unsigned char *b,
             out[j] = b[j];
         out[9] = 6;
         {
-            int hl = ihl(out) + thl(out + ihl(out));
+            /* A2-667: a hostile peer can lie about IHL/THL. Reading the TCP
+             * data-offset field past the packet end is an OOB read (and the
+             * Go oracle panics on the same bytes), so validate first. */
+            int ip = ihl(out), th, hl;
+            if (ip < 20 || len < ip + 14) {
+                d->toss = 1;
+                return VJHC_ERR_BAD;
+            }
+            th = thl(out + ip);
+            if (th < 20 || len < ip + th) {
+                d->toss = 1;
+                return VJHC_ERR_BAD;
+            }
+            hl = ip + th;
             if (hl > VJHC_HDR_MAX)
                 hl = VJHC_HDR_MAX;
             for (j = 0; j < hl; j++)

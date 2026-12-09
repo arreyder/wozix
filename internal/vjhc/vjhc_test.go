@@ -123,6 +123,32 @@ func TestBulkRoundTripAndSize(t *testing.T) {
 
 // A damaged frame: the decompressor tosses compressed packets until the
 // sender's next uncompressed packet (TCP retransmits one after a loss).
+// A2-667: a hostile peer can lie about IHL/THL in an uncompressed packet.
+// Both lengths must be validated before the stored-header slice is taken
+// (the old code panicked here); the decompressor must toss afterwards.
+func TestLyingHeaderLengths(t *testing.T) {
+	cl := &conn{src: [4]byte{10, 0, 0, 2}, dst: [4]byte{10, 0, 0, 1}, sport: 1, dport: 2, seq: 1, ack: 1, win: 100, id: 1}
+	var d Decompressor
+
+	bad := cl.packet(0x18, nil)
+	bad[0] = 0x4F // version 4, IHL 15 (60 bytes) in a 40-byte packet
+	bad[9] = 3   // slot byte: valid
+	if _, err := d.Decompress(TypeUncompressedTCP, bad); err == nil {
+		t.Fatal("lying IHL must be rejected, not stored")
+	}
+	if _, err := d.Decompress(TypeCompressedTCP, []byte{0x00, 0x12, 0x34}); err != ErrToss {
+		t.Fatalf("after a bad uncompressed packet the decompressor must toss, got %v", err)
+	}
+
+	good := cl.packet(0x18, nil)
+	good[12+20] = 0xF0 // TCP data offset 15 (60 bytes) in a 40-byte packet
+	good[9] = 4
+	d = Decompressor{}
+	if _, err := d.Decompress(TypeUncompressedTCP, good); err == nil {
+		t.Fatal("lying TCP data offset must be rejected, not stored")
+	}
+}
+
 func TestResyncAfterLinkError(t *testing.T) {
 	cl := &conn{src: [4]byte{10, 0, 0, 2}, dst: [4]byte{10, 0, 0, 1}, sport: 1, dport: 2, seq: 1, ack: 1, win: 100, id: 1}
 	var c Compressor

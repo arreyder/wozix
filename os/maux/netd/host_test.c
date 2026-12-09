@@ -214,6 +214,30 @@ static void test_vjhc(void)
           "vjhc: an unknown packet type is rejected");
     check(vjhc_decompress(&d, VJHC_TYPE_COMPRESSED_TCP, pkt, 2, back, sizeof back) == VJHC_ERR_BAD,
           "vjhc: a short compressed packet is rejected");
+    /* A2-667: a lying IHL/THL in an uncompressed packet is rejected (not
+     * read past) and tosses the decompressor until resync. The exact-size
+     * output buffer makes this ASan-sensitive: the old code read past it. */
+    len = tcp_pkt(pkt, IP4_A2, IP4_PEER, 0x1234, 0x0017, 1, 1, 0x18, 1, 1, 0, 0);
+    pkt[0] = 0x4F;                      /* version 4, IHL 15 (60 bytes) */
+    pkt[9] = 3;                         /* slot byte, valid */
+    {
+        unsigned char exact[40];
+        check(vjhc_decompress(&d, VJHC_TYPE_UNCOMPRESSED_TCP, pkt, 40, exact, sizeof exact) == VJHC_ERR_BAD,
+              "vjhc: lying IHL rejected with an exact-size output");
+    }
+    check(d.toss == 1, "vjhc: lying IHL sets the toss flag");
+    {
+        /* a bare compressed header (no NEW_C: no slot byte to misread) */
+        unsigned char cmp[3] = { 0x00, 0x12, 0x34 };
+        check(vjhc_decompress(&d, VJHC_TYPE_COMPRESSED_TCP, cmp, sizeof cmp, back, sizeof back) == VJHC_ERR_TOSS,
+              "vjhc: compressed packets toss until resync");
+    }
+    len = tcp_pkt(pkt, IP4_A2, IP4_PEER, 0x1234, 0x0017, 1, 1, 0x18, 1, 1, 0, 0);
+    pkt[20 + 12] = 0xF0;                /* TCP data offset 15 (60 bytes) */
+    pkt[9] = 4;
+    check(vjhc_decompress(&d, VJHC_TYPE_UNCOMPRESSED_TCP, pkt, len, back, sizeof back) == VJHC_ERR_BAD,
+          "vjhc: lying TCP data offset rejected");
+    check(d.toss == 1, "vjhc: lying THL sets the toss flag");
 }
 
 static void test_ipv4(void)

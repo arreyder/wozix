@@ -8,6 +8,7 @@
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <kstat.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,6 +39,23 @@ static void write_file(const char *path, const char *buf, int len)
         return;
     (void)write(fd, buf, (unsigned)len);
     close(fd);
+}
+
+/* Case-insensitive equality (DNS names are case-insensitive). */
+static int ns_eq_ci(const char *a, const char *b)
+{
+    while (*a && *b) {
+        char ca = *a, cb = *b;
+        if (ca >= 'A' && ca <= 'Z')
+            ca = (char)(ca + 32);
+        if (cb >= 'A' && cb <= 'Z')
+            cb = (char)(cb + 32);
+        if (ca != cb)
+            return 0;
+        a++;
+        b++;
+    }
+    return *a == '\0' && *b == '\0';
 }
 
 /* /etc/resolv.conf: the first "nameserver <ip>". */
@@ -73,7 +91,7 @@ int main(int argc, char **argv)
     netd_conf conf;
     netd_req r;
     ip4_addr server;
-    unsigned id;
+    unsigned id, sport;
     int qn, n, off = 0, i;
 
     if (argc < 2 || argc > 3) {
@@ -93,11 +111,19 @@ int main(int argc, char **argv)
         server = conf.dns;
     }
 
-    id = 1;
     {
-        struct { unsigned long t; } seed;
-        seed.t = (unsigned long)id;
-        id = (unsigned)((seed.t * 2654435761UL) & 0xFFFF);
+        /* A2-667: the transaction ID and source port must vary per query.
+         * A constant id (and the old fixed sport 40000) lets any tap entry
+         * or spoofed reply answer any lookup. Mix the 60 Hz tick with the
+         * pid the way mktemp mixes its name attempts. */
+        struct maux_tickinfo tick;
+        unsigned long now = 0;
+        unsigned r;
+        if (maux_tick(&tick) == 0)
+            now = tick.ticks;
+        r = (unsigned)(now ^ ((unsigned long)getpid() << 8) ^ (now >> 7));
+        id = r & 0xFFFFu;
+        sport = 49152u + (r % 16384u);   /* ephemeral range, never 0 */
     }
     qn = dns_build_query(argv[1], id, q, sizeof q);
     if (qn < 0) {
@@ -109,14 +135,14 @@ int main(int argc, char **argv)
     memset(&r, 0, sizeof r);
     r.kind = NETD_REQ_UDP;
     r.dst = server;
-    r.sport = 40000;
+    r.sport = sport;
     r.dport = 53;
     for (i = 0; i < qn; i++)
         r.payload[i] = q[i];
     r.plen = qn;
     n = netd_req_format(&r, req, sizeof req);
     write_file(NETD_REQ_PATH, req, n);
-    printf("nslookup: query for %s id=%u queued to %s (spool 40000)\n", argv[1], id, argv[2] ? argv[2] : "netd dns");
+    printf("nslookup: query for %s id=%u queued to %s (sport %u)\n", argv[1], id, argv[2] ? argv[2] : "netd dns", sport);
 
     /* Look for the reply in the tap log. */
     n = read_file(NETD_TAP_PATH, text, sizeof text);
@@ -131,6 +157,10 @@ int main(int argc, char **argv)
             if (plen < 28 || pkt[9] != IP4_PROTO_UDP)
                 continue;
             hl = (int)(pkt[0] & 0x0F) * 4;
+            /* A2-667: validate the header length before indexing into the
+             * packet (a lying IHL reads past the datagram). */
+            if (hl < 20 || hl > plen - 8)
+                continue;
             da = ((ip4_addr)pkt[16] << 24) | ((ip4_addr)pkt[17] << 16) | ((ip4_addr)pkt[18] << 8) | pkt[19];
             sa = ((ip4_addr)pkt[12] << 24) | ((ip4_addr)pkt[13] << 16) | ((ip4_addr)pkt[14] << 8) | pkt[15];
             if (da != conf.ip || sa != server)
@@ -140,6 +170,8 @@ int main(int argc, char **argv)
             if (dns_parse_reply(pkt + hl + 8, plen - hl - 8, &rep) < 0)
                 continue;
             if (rep.id != id)
+                continue;
+            if (!ns_eq_ci(rep.qname, argv[1]))
                 continue;
             if (rep.rcode)
                 printf("nslookup: rcode %d for %s\n", rep.rcode, argv[1]);

@@ -14,6 +14,78 @@
 #define PING_HOST_MAX   64
 #define PING_TARGET_MAX 80
 
+#define PING_MODE_TCP  0    /* gateway TCP-connect probe (resolves names) */
+#define PING_MODE_ICMP 1    /* real ICMP echo via netd (bare IPs only) */
+
+/* True when pkt[0:len] is an ICMP echo reply carrying id/seq. Pure: the
+ * tap-scan loop calls this per datagram. Validates the IHL before
+ * indexing, like the nslookup tap walk. */
+static int ping_icmp_match(const unsigned char *pkt, int len, unsigned id, unsigned seq)
+{
+    int hl;
+
+    if (len < 28 || pkt[9] != 1)   /* IP protocol 1 = ICMP */
+        return 0;
+    hl = (int)(pkt[0] & 0x0F) * 4;
+    if (hl < 20 || hl + 8 > len)
+        return 0;
+    if (pkt[hl] != 0)                       /* echo reply only */
+        return 0;
+    if ((((unsigned)pkt[hl + 4] << 8) | pkt[hl + 5]) != (id & 0xFFFFu))
+        return 0;
+    return (((unsigned)pkt[hl + 6] << 8) | pkt[hl + 7]) == (seq & 0xFFFFu);
+}
+
+/* 1 when s is a dotted-decimal IPv4 address (four 0-255 groups). */
+static int ping_is_ipv4(const char *s)
+{
+    int g, v, digits;
+
+    if (!s || !*s)
+        return 0;
+    for (g = 0; g < 4; g++) {
+        if (*s < '0' || *s > '9')
+            return 0;
+        v = 0;
+        digits = 0;
+        while (*s >= '0' && *s <= '9') {
+            v = v * 10 + (*s - '0');
+            if (v > 255)
+                return 0;
+            digits++;
+            s++;
+        }
+        if (!digits || digits > 3)
+            return 0;
+        if (g < 3) {
+            if (*s != '.')
+                return 0;
+            s++;
+        }
+    }
+    return *s == '\0';
+}
+
+/* Pick the probe mode. -I forces ICMP, -T forces TCP (both is a usage
+ * error, reported as -1). An explicit port or a non-IP name always uses
+ * the gateway, which is the only path that resolves names; otherwise a
+ * present netd selects real ICMP echo and no ":80" is appended. */
+static int ping_pick_mode(int force_icmp, int force_tcp, int explicit_port,
+                          int is_ip, int netd_present)
+{
+    if (force_icmp && force_tcp)
+        return -1;
+    if (force_icmp)
+        return PING_MODE_ICMP;
+    if (force_tcp)
+        return PING_MODE_TCP;
+    if (explicit_port)
+        return PING_MODE_TCP;
+    if (!is_ip)
+        return PING_MODE_TCP;
+    return netd_present ? PING_MODE_ICMP : PING_MODE_TCP;
+}
+
 /* Normalize host [+ optional -p port] to "host:port" (default port 80).
  * Rejects empty host, whitespace/control in the host, a missing/non-numeric/
  * 0/>65535 port, "host:port" combined with a separate port, and overflow.

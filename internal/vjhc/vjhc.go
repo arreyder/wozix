@@ -217,7 +217,20 @@ func (d *Decompressor) Decompress(typ byte, b []byte) ([]byte, error) {
 		s := int(b[9])
 		p := append([]byte(nil), b...)
 		p[9] = 6
-		hl := ihl(p) + thl(p[ihl(p):])
+		// A2-667: a hostile peer can lie about IHL/THL. Without this
+		// check the slices below panic on short packets (and the C port
+		// reads out of bounds on the same bytes).
+		ip := ihl(p)
+		if ip < 20 || len(p) < ip+14 {
+			d.toss = true
+			return nil, errors.New("vjhc: bad uncompressed header length")
+		}
+		th := thl(p[ip:])
+		if th < 20 || len(p) < ip+th {
+			d.toss = true
+			return nil, errors.New("vjhc: bad uncompressed header length")
+		}
+		hl := ip + th
 		d.slots[s] = slot{hdr: append([]byte(nil), p[:hl]...), valid: true}
 		d.last, d.toss = s, false
 		return p, nil
