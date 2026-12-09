@@ -87,7 +87,7 @@ func cmdExport(args []string) {
 	if len(pos) != 2 {
 		die("export needs <image> <dir> [--manifest out]")
 	}
-	fs := openImage(pos[0])
+	fs := openImageRO(pos[0])
 	entries, err := fs.Tree()
 	if err != nil {
 		fs.Close()

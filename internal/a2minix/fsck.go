@@ -18,6 +18,13 @@ func (fs *FS) Fsck() error {
 	if sb.Magic != Magic {
 		return fmt.Errorf("a2minix: bad magic 0x%04x (want 0x%04x)", sb.Magic, Magic)
 	}
+	// s_state distinct class (A2-700): unclean shutdown is not structural
+	// damage. fs.state is the on-disk value loaded at Open; a read-only
+	// fsck observes it without rewriting it (the old RW Open+Close used to
+	// reset it to clean before anyone could look).
+	if fs.state != 1 {
+		fault("s_state=%d unclean shutdown (want s_state=1 clean)", fs.state)
+	}
 	if sb.LogZoneSize != 0 {
 		fault("s_log_zone_size %d != 0", sb.LogZoneSize)
 	}

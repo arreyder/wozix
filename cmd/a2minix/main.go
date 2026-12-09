@@ -198,6 +198,16 @@ func openImage(p string) *a2minix.FS {
 	return fs
 }
 
+// openImageRO is openImage for inspection commands (fsck, ls, cat, stat,
+// export, diff via ImageEntries): the image file is never written.
+func openImageRO(p string) *a2minix.FS {
+	fs, err := a2minix.OpenRO(p)
+	if err != nil {
+		die("%v", err)
+	}
+	return fs
+}
+
 func cmdImportPO(args []string) {
 	verbose := false
 	var opts a2minix.POImportOptions
@@ -278,7 +288,7 @@ func cmdLs(args []string) {
 	if len(rest) != 2 {
 		die("ls needs <image> <path>")
 	}
-	fs := openImage(rest[0])
+	fs := openImageRO(rest[0])
 	defer fs.Close()
 	entries, err := fs.Ls(rest[1])
 	if err != nil {
@@ -309,7 +319,7 @@ func cmdCat(args []string) {
 	if len(args) != 2 {
 		die("cat needs <image> <path>")
 	}
-	fs := openImage(args[0])
+	fs := openImageRO(args[0])
 	defer fs.Close()
 	data, err := fs.Cat(args[1])
 	if err != nil {
@@ -322,7 +332,7 @@ func cmdStat(args []string) {
 	if len(args) != 2 {
 		die("stat needs <image> <path>")
 	}
-	fs := openImage(args[0])
+	fs := openImageRO(args[0])
 	defer fs.Close()
 	info, err := fs.Stat(args[1])
 	if err != nil {
@@ -344,7 +354,7 @@ func cmdFsck(args []string) {
 	if len(args) != 1 {
 		die("fsck needs <image>")
 	}
-	fs := openImage(args[0])
+	fs := openImageRO(args[0])
 	defer fs.Close()
 	if err := fs.Fsck(); err != nil {
 		fmt.Fprintf(os.Stderr, "%v\n", err)

@@ -9,10 +9,9 @@ corrupted copies byte-for-byte, then runs BOTH checkers on every image
 (C first: Go's Close() rewrites s_state=1 via flushMeta, so Go must run
 second or on its own copy). Prints an image x tool verdict table.
 
-Verdicts must agree on clean/dirty for every case except the declared
-divergence: `badstate` — this fsck faults s_state != clean (brief
-requirement, A2-681 b59-0011) while Go's Fsck does not inspect s_state.
-Exit 0 iff no undeclared mismatch.
+Verdicts must agree on clean/dirty for every case (A2-700: Go fsck now
+opens read-only and faults s_state != clean as its own class, so the
+former badstate divergence is closed). Exit 0 iff all agree.
 """
 import os
 import shutil
@@ -105,7 +104,7 @@ def main():
         ("badname", m_badname, False),
         ("baddotdot", m_baddotdot, False),
         ("zmapbit", m_zmapbit, False),
-        ("badstate", m_badstate, True),
+        ("badstate", m_badstate, False),
     ]
 
     mismatches = 0
@@ -136,12 +135,11 @@ def main():
             mismatches += 1
         print("%-12s %-10s %-10s %s %s" % (name, verdicts["go"], verdicts["c"], tag, detail))
 
-    print("declared divergence: badstate (C faults s_state!=clean per brief; "
-          "Go Fsck does not inspect s_state and Close rewrites it to 1)")
+    print("badstate: both checkers fault s_state!=clean (A2-700 closed the divergence)")
     if mismatches:
         print("fsck_differential: %d UNDECLARED mismatch(es)" % mismatches)
         return 1
-    print("fsck_differential: PASS (all verdicts agree except declared badstate)")
+    print("fsck_differential: PASS (all 9 verdicts agree)")
     return 0
 
 
