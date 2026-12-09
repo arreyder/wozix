@@ -67,6 +67,10 @@ struct fsck_result {
 typedef int (*fsck_read_zone_fn)(void *ctx, unsigned long zone,
                                  unsigned char *buf);
 
+/* Write one 1 KiB zone (repair mode). 0 ok, -1 error. */
+typedef int (*fsck_write_zone_fn)(void *ctx, unsigned long zone,
+                                  const unsigned char *buf);
+
 struct fsck_ctx {
     fsck_read_zone_fn read_zone;
     void *io_ctx;
@@ -78,6 +82,9 @@ struct fsck_ctx {
     unsigned char seen[FSCK_MAX_INODES / 8];   /* bitset */
     unsigned char zone_buf[1024];
     unsigned char dir_buf[1024];
+    /* repair mode only (A2-710): set by fsck_repair, NULL in read-only runs */
+    fsck_write_zone_fn repair_write;
+    void *repair_io_ctx;
     struct fsck_result res;
 };
 
@@ -480,6 +487,191 @@ int fsck_run(struct fsck_ctx *c, fsck_read_zone_fn read_zone, void *io_ctx,
 
     *out = c->res;
     return 0;
+}
+
+
+/* ---- Safe auto-repair (A2-710): -p/-y fail-closed preen ---- */
+
+
+/* Repair classes actually applied (result bitmask, separate namespace). */
+#define FSCK_R_STATE  0x01u   /* s_state written clean at the end */
+#define FSCK_R_IMAP   0x02u   /* imap bits reconciled (incl. orphans) */
+#define FSCK_R_ZMAP   0x04u   /* zmap bits reconciled */
+#define FSCK_R_NLINKS 0x08u   /* an inode nlinks field rewritten */
+#define FSCK_R_ORPHAN 0x10u   /* an orphan inode zeroed + released */
+
+/* fsck_run() exit-code equivalents for repair outcomes. */
+#define FSCK_RC_CLEAN  0      /* already clean (no writes) */
+#define FSCK_RC_FIXED  1      /* faults found and repaired */
+#define FSCK_RC_UNFIX  4      /* unfixed / fail-closed (no writes if precheck tripped) */
+#define FSCK_RC_OPER   8      /* operational error (I/O, bad args) */
+
+/* Fault bits that safe repair may fix. Anything else outside this set
+ * (bad magic/geometry, duplicate zones, corrupt directories, bad zone
+ * pointers, unknown modes, I/O) fails closed BEFORE any write. */
+#define FSCK_REPAIRABLE_MASK \
+    (FSCK_F_STATE | FSCK_F_IMAP | FSCK_F_ZMAP | FSCK_F_NLINKS | FSCK_F_RESERVED)
+
+/* Patch inode-tab zones in place: nlinks rewrite for seen inodes whose
+ * counted refs differ, zeroing for allocated-but-unreachable orphans.
+ * Returns 0 ok (sets *repaired bits), -1 on I/O error. */
+static int fc_repair_inodes(struct fsck_ctx *c, unsigned *repaired)
+{
+    unsigned long tab = fc_inode_tab_zone(c);
+    unsigned long zslot, nzones = df_inode_tab_zones(c->sb.ninodes);
+    for (zslot = 0; zslot < nzones; zslot++) {
+        unsigned char *z = c->zone_buf;
+        int changed = 0;
+        unsigned slot;
+        if (c->read_zone(c->io_ctx, tab + zslot, z) != 0)
+            return -1;
+        for (slot = 0; slot < 16; slot++) {
+            unsigned long ino = zslot * 16UL + slot + 1UL;
+            unsigned char *ip;
+            if (ino > c->sb.ninodes)
+                break;
+            ip = z + slot * 64U;
+            if (fc_bit(c->seen, ino)) {
+                unsigned want = c->refs[ino];
+                unsigned have = df_rd16(ip, 2);
+                if (want != have) {
+                    ip[2] = (unsigned char)want;
+                    ip[3] = (unsigned char)(want >> 8);
+                    changed = 1;
+                    *repaired |= FSCK_R_NLINKS;
+                }
+            } else if (fc_bit(c->imap, ino)) {
+                /* Orphan: allocated, unreachable. Zero it; its zones are
+                 * released by the zmap reconciliation (refs stay 0 here,
+                 * and a live inode sharing a zone keeps refs==1). */
+                int i, nonzero = 0;
+                for (i = 0; i < 64; i++)
+                    if (ip[i] != 0)
+                        nonzero = 1;
+                if (nonzero) {
+                    for (i = 0; i < 64; i++)
+                        ip[i] = 0;
+                    changed = 1;
+                }
+                *repaired |= FSCK_R_ORPHAN;
+            }
+        }
+        if (changed && c->repair_write(c->repair_io_ctx, tab + zslot, z) != 0)
+            return -1;
+    }
+    return 0;
+}
+
+/* Reconcile one bitmap family (imap: bit=seen, bit0=1; zmap: bit=refs==1,
+ * bit0=1; inode bits are 1..ninodes + reserved 0; zone bits are
+ * 1..zones-firstdatazone + reserved 0). Writes only changed zones. */
+static int fc_repair_bitmap(struct fsck_ctx *c, int is_zmap, unsigned *repaired)
+{
+    unsigned long first_zone = is_zmap ? 2UL + c->sb.imap_blocks : 2UL;
+    unsigned long nblocks = is_zmap ? c->sb.zmap_blocks : c->sb.imap_blocks;
+    unsigned long valid_bits = is_zmap
+        ? (c->sb.zones - c->sb.firstdatazone)
+        : (unsigned long)c->sb.ninodes;
+    unsigned long zb;
+    for (zb = 0; zb < nblocks; zb++) {
+        unsigned char *z = c->zone_buf;
+        int changed = 0;
+        unsigned b;
+        if (c->read_zone(c->io_ctx, first_zone + zb, z) != 0)
+            return -1;
+        for (b = 0; b < 1024u; b++) {
+            unsigned long bit_index = zb * 1024UL + b * 8UL;
+            unsigned k;
+            for (k = 0; k < 8; k++) {
+                unsigned long bit = bit_index + k;
+                int want;
+                if (bit == 0) {
+                    want = 1;
+                } else if (bit > valid_bits) {
+                    continue;             /* padding bits: leave as-is */
+                } else if (is_zmap) {
+                    unsigned long abs_zone = c->sb.firstdatazone + bit - 1;
+                    want = c->zone_refs[abs_zone] == 1;
+                } else {
+                    want = fc_bit(c->seen, bit) != 0;
+                }
+                if (want) {
+                    if ((z[b] & (unsigned char)(1u << k)) == 0) {
+                        z[b] |= (unsigned char)(1u << k);
+                        changed = 1;
+                    }
+                } else {
+                    if ((z[b] & (unsigned char)(1u << k)) != 0) {
+                        z[b] &= (unsigned char)~(1u << k);
+                        changed = 1;
+                    }
+                }
+            }
+        }
+        if (changed) {
+            if (c->repair_write(c->repair_io_ctx, first_zone + zb, z) != 0)
+                return -1;
+            *repaired |= is_zmap ? FSCK_R_ZMAP : FSCK_R_IMAP;
+        }
+    }
+    return 0;
+}
+
+/* Safe repair run. *out receives the first-pass result; *repaired_out
+ * the classes actually applied (0 when fail-closed or already clean).
+ * Returns FSCK_RC_*. No write happens unless every fault found is in
+ * FSCK_REPAIRABLE_MASK; MINIX VALID is written only after a full
+ * re-check of the repaired image comes back clean (modulo s_state). */
+int fsck_repair(struct fsck_ctx *c, fsck_read_zone_fn read_zone, void *io_ctx,
+                fsck_write_zone_fn write_zone, void *write_io_ctx,
+                const unsigned char *sb_bytes, struct fsck_result *out,
+                unsigned *repaired_out)
+{
+    struct fsck_result first, again;
+    unsigned repaired = 0;
+    unsigned char sb2[1024];
+    int i;
+
+    if (!c || !read_zone || !write_zone || !sb_bytes || !out || !repaired_out)
+        return FSCK_RC_OPER;
+    *repaired_out = 0;
+    c->repair_write = write_zone;
+    c->repair_io_ctx = write_io_ctx;
+    if (fsck_run(c, read_zone, io_ctx, sb_bytes, &first) != 0)
+        return FSCK_RC_OPER;
+    *out = first;
+    if (first.mask == 0)
+        return FSCK_RC_CLEAN;
+    if (first.mask & ~(unsigned long)FSCK_REPAIRABLE_MASK)
+        return FSCK_RC_UNFIX;             /* fail closed: zero writes */
+
+    if (fc_repair_inodes(c, &repaired) != 0)
+        return FSCK_RC_OPER;
+    if (fc_repair_bitmap(c, 0, &repaired) != 0)
+        return FSCK_RC_OPER;
+    if (fc_repair_bitmap(c, 1, &repaired) != 0)
+        return FSCK_RC_OPER;
+    if (repaired & FSCK_R_ORPHAN)
+        repaired |= FSCK_R_IMAP;          /* orphan release clears its imap bit via the map */
+
+    /* Re-check the repaired image through the same callbacks (a file
+     * writer has already persisted the zones). Only s_state may remain. */
+    if (fsck_run(c, read_zone, io_ctx, sb_bytes, &again) != 0)
+        return FSCK_RC_OPER;
+    if (again.mask & ~(unsigned long)FSCK_F_STATE) {
+        *out = again;
+        return FSCK_RC_UNFIX;             /* repairs applied but not clean; never mark VALID */
+    }
+    for (i = 0; i < 1024; i++)
+        sb2[i] = sb_bytes[i];
+    sb2[18] = 1;
+    sb2[19] = 0;
+    if (write_zone(write_io_ctx, 1UL, sb2) != 0)
+        return FSCK_RC_OPER;
+    if (first.mask & FSCK_F_STATE)
+        repaired |= FSCK_R_STATE;
+    *repaired_out = repaired;
+    return FSCK_RC_FIXED;
 }
 
 #endif /* FSCK_CORE_H */

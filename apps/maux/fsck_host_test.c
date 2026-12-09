@@ -32,6 +32,29 @@ static int ram_read_zone(void *v, unsigned long zone, unsigned char *buf)
     return 0;
 }
 
+static int ram_write_zone(void *v, unsigned long zone, const unsigned char *buf)
+{
+    (void)v;
+    if (zone * 1024UL + 1024UL > sizeof ram)
+        return -1;
+    memcpy(ram + zone * 1024UL, buf, 1024);
+    return 0;
+}
+
+static unsigned char ram_snapshot[64 * 1024];
+static void ram_snap(void) { memcpy(ram_snapshot, ram, sizeof ram); }
+static int ram_unchanged(void) { return memcmp(ram_snapshot, ram, sizeof ram) == 0; }
+
+static int run_ram_repair(unsigned *repaired_out, struct fsck_result *res_out)
+{
+    unsigned rep = 0;
+    int rc = fsck_repair(&ctx, ram_read_zone, (void *)0, ram_write_zone,
+                         (void *)0, ram + 1024, res_out, &rep);
+    if (repaired_out)
+        *repaired_out = rep;
+    return rc;
+}
+
 static void put16(unsigned char *b, int off, unsigned v)
 {
     b[off] = (unsigned char)v;
@@ -180,6 +203,118 @@ static void test_units(void)
     f = run_ram(&mask);
     check(f > 0 && (mask & FSCK_F_ZMAP), "fsck flags zmap mismatch");
 
+
+    /* ---- A2-710 safe repair ---- */
+    {
+        struct fsck_result rr;
+        unsigned rep = 0;
+        int rc;
+
+        build_ram_image();
+        ram_snap();
+        rc = run_ram_repair(&rep, &rr);
+        check(rc == FSCK_RC_CLEAN && rep == 0 && ram_unchanged(),
+              "repair: clean image is a no-write pass");
+
+        build_ram_image();
+        put16(ram + 1024, 18, 0);                      /* dirty s_state only */
+        rc = run_ram_repair(&rep, &rr);
+        check(rc == FSCK_RC_FIXED && (rep & FSCK_R_STATE) &&
+              ram[1024 + 18] == 1 && ram[1024 + 19] == 0,
+              "repair: dirty s_state marked clean");
+        ram_snap();
+        rc = run_ram_repair(&rep, &rr);
+        check(rc == FSCK_RC_CLEAN && rep == 0 && ram_unchanged(),
+              "repair: second pass is idempotent no-write");
+
+        build_ram_image();
+        ram[2 * 1024] &= (unsigned char)~0x04u;        /* imap bit2 clear */
+        rc = run_ram_repair(&rep, &rr);
+        check(rc == FSCK_RC_FIXED && (rep & FSCK_R_IMAP) &&
+              (ram[2 * 1024] & 0x04u) != 0 && run_ram(&mask) == 0 && mask == 0,
+              "repair: missing imap bit restored, image clean");
+
+        build_ram_image();
+        ram[3 * 1024] |= 0x08u;                        /* zmap bit3 stale (zone 9) */
+        rc = run_ram_repair(&rep, &rr);
+        check(rc == FSCK_RC_FIXED && (rep & FSCK_R_ZMAP) &&
+              (ram[3 * 1024] & 0x08u) == 0 && run_ram(&mask) == 0 && mask == 0,
+              "repair: stale zmap bit cleared, image clean");
+
+        build_ram_image();
+        put16(ram + 4 * 1024 + 64, 2, 7);              /* inode2 nlinks 1 -> 7 */
+        rc = run_ram_repair(&rep, &rr);
+        check(rc == FSCK_RC_FIXED && (rep & FSCK_R_NLINKS) &&
+              ram[4 * 1024 + 64 + 2] == 1 && ram[4 * 1024 + 64 + 3] == 0 &&
+              run_ram(&mask) == 0 && mask == 0,
+              "repair: nlinks reconciled to dirent count");
+
+        /* Orphan: imap bit3 set + a plausible inode 3 with zone 9 (zmap
+         * bit for zone 9 = bit 3), unreachable from /. */
+        build_ram_image();
+        ram[2 * 1024] |= 0x08u;                        /* imap bit3 */
+        ram[3 * 1024] |= 0x08u;                        /* zmap bit3 -> zone 9 */
+        {
+            unsigned char *in3 = ram + 4 * 1024 + 128;
+            put16(in3, 0, 0100644);
+            put16(in3, 2, 1);
+            put32(in3, 8, 10);
+            put32(in3, 24, 9);
+        }
+        rc = run_ram_repair(&rep, &rr);
+        check(rc == FSCK_RC_FIXED && (rep & FSCK_R_ORPHAN) &&
+              (ram[2 * 1024] & 0x08u) == 0 && (ram[3 * 1024] & 0x08u) == 0 &&
+              ram[4 * 1024 + 128] == 0 && ram[4 * 1024 + 128 + 2] == 0 &&
+              run_ram(&mask) == 0 && mask == 0,
+              "repair: orphan inode zeroed and released");
+
+        /* Combined: state + nlinks + imap + zmap in one image. */
+        build_ram_image();
+        put16(ram + 1024, 18, 0);
+        put16(ram + 4 * 1024 + 64, 2, 3);
+        ram[2 * 1024] &= (unsigned char)~0x02u;        /* imap bit1 clear */
+        ram[3 * 1024] |= 0x10u;                        /* zmap bit4 stale */
+        rc = run_ram_repair(&rep, &rr);
+        check(rc == FSCK_RC_FIXED && run_ram(&mask) == 0 && mask == 0,
+              "repair: combined multi-fault image repaired clean");
+        ram_snap();
+        rc = run_ram_repair(&rep, &rr);
+        check(rc == FSCK_RC_CLEAN && ram_unchanged(),
+              "repair: combined image idempotent");
+
+        /* Fail-closed: duplicate zone claim (inode2 data zone := root zone 7). */
+        build_ram_image();
+        put32(ram + 4 * 1024 + 64, 24, 7);
+        ram_snap();
+        rc = run_ram_repair(&rep, &rr);
+        check(rc == FSCK_RC_UNFIX && ram_unchanged(),
+              "repair: duplicate zone claim fails closed, zero writes");
+
+        /* Fail-closed: bad magic. */
+        build_ram_image();
+        put16(ram + 1024, 16, 0x1234);
+        ram_snap();
+        rc = run_ram_repair(&rep, &rr);
+        check(rc == FSCK_RC_UNFIX && ram_unchanged(),
+              "repair: bad magic fails closed, zero writes");
+
+        /* Fail-closed: corrupt root '..'. */
+        build_ram_image();
+        put16(ram + 7 * 1024 + 32, 0, 2);
+        ram_snap();
+        rc = run_ram_repair(&rep, &rr);
+        check(rc == FSCK_RC_UNFIX && ram_unchanged(),
+              "repair: corrupt root fails closed, zero writes");
+
+        /* Fail-closed: bad zone pointer on a live inode. */
+        build_ram_image();
+        put32(ram + 4 * 1024 + 64, 24, 999);
+        ram_snap();
+        rc = run_ram_repair(&rep, &rr);
+        check(rc == FSCK_RC_UNFIX && ram_unchanged(),
+              "repair: out-of-range zone fails closed, zero writes");
+    }
+
     printf("%d checks, %d failures\n", checks, fails);
 }
 
@@ -199,6 +334,21 @@ static int file_read_zone(void *v, unsigned long zone, unsigned char *buf)
     return 0;
 }
 
+static int file_write_zone(void *v, unsigned long zone, const unsigned char *buf)
+{
+    int fd = *(int *)v;
+    unsigned done = 0;
+    if (lseek(fd, (long)(zone * 1024UL), SEEK_SET) < 0)
+        return -1;
+    while (done < 1024u) {
+        int r = (int)write(fd, buf + done, 1024u - done);
+        if (r <= 0)
+            return -1;
+        done += (unsigned)r;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     static unsigned char sb[1024];
@@ -208,6 +358,25 @@ int main(int argc, char **argv)
     if (argc < 2) {
         test_units();
         return fails != 0;
+    }
+    if (strcmp(argv[1], "-p") == 0 && argc == 3) {
+        unsigned rep = 0;
+        int rc;
+        fd = open(argv[2], O_RDWR);
+        if (fd < 0) {
+            printf("oper (cannot open)\n");
+            return FSCK_RC_OPER;
+        }
+        if (lseek(fd, 1024L, SEEK_SET) < 0 || read(fd, sb, 1024) != 1024) {
+            printf("oper (short superblock)\n");
+            close(fd);
+            return FSCK_RC_OPER;
+        }
+        rc = fsck_repair(&ctx, file_read_zone, &fd, file_write_zone, &fd,
+                         sb, &r, &rep);
+        close(fd);
+        printf("rc=%d repaired=0x%x mask=0x%lx\n", rc, rep, r.mask);
+        return rc;
     }
     fd = open(argv[1], O_RDONLY);
     if (fd < 0) {
