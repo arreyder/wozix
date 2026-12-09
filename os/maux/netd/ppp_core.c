@@ -189,6 +189,7 @@ static int put_opt_mru(unsigned char *d, int n, uint16_t mru)
     return n + 4;
 }
 
+#ifndef PPP_SLIM
 static int put_opt_accm(unsigned char *d, int n, uint32_t a)
 {
     d[n] = PPP_OPT_ACCM;
@@ -199,6 +200,7 @@ static int put_opt_accm(unsigned char *d, int n, uint32_t a)
     d[n + 5] = (unsigned char)a;
     return n + 6;
 }
+#endif
 
 static int put_opt_ip(unsigned char *d, int n, unsigned char type, uint32_t v)
 {
@@ -211,6 +213,7 @@ static int put_opt_ip(unsigned char *d, int n, unsigned char type, uint32_t v)
     return n + 6;
 }
 
+#ifndef PPP_SLIM
 static int put_opt_vjhc(unsigned char *d, int n)
 {
     d[n] = PPP_IPCP_COMP;
@@ -221,6 +224,7 @@ static int put_opt_vjhc(unsigned char *d, int n)
     d[n + 5] = 0x01;    /* comp-slot-id 1 */
     return n + 6;
 }
+#endif
 
 static int copy_opt(unsigned char *d, int n, const unsigned char *o, int olen)
 {
@@ -243,8 +247,10 @@ static int lcp_build_confreq(ppp_ctx *c, unsigned char *info, int cap)
     info[1] = c->lcp.id++;
     if (!c->lcp.omit_mru)
         n = put_opt_mru(info, n, c->cfg.want_mru);
+#ifndef PPP_SLIM
     if (!c->lcp.omit_accm)
         n = put_opt_accm(info, n, c->cfg.want_accm);
+#endif
     info[2] = (unsigned char)(n >> 8);
     info[3] = (unsigned char)n;
     c->lcp.last_req = info[1];
@@ -272,9 +278,11 @@ static int lcp_eval_confreq(ppp_ctx *c, unsigned char id,
         if (type == PPP_OPT_MRU && olen == 4) {
             c->lcp.peer_mru = rd16(opts + i + 2);
             an = copy_opt(ack, an, opts + i, olen);
+#ifndef PPP_SLIM
         } else if (type == PPP_OPT_ACCM && olen == 6) {
             c->lcp.peer_accm = rd32(opts + i + 2);
             an = copy_opt(ack, an, opts + i, olen);
+#endif
         } else {
             reject = 1;
             rn = copy_opt(resp, rn, opts + i, olen);
@@ -397,6 +405,9 @@ static int lcp_handle(ppp_ctx *c, const unsigned char *d, int len,
 
     case PPP_ECHOREQ:
         c->lcp.echoreq++;
+#ifdef PPP_SLIM
+        return 0; /* slim daemon: never answers LCP echo (see pppnetd) */
+#else
         if (plen > (int)sizeof resp)
             plen = (int)sizeof resp;
         resp[0] = PPP_ECHOREP;
@@ -406,6 +417,7 @@ static int lcp_handle(ppp_ctx *c, const unsigned char *d, int len,
         for (n = 4; n < plen; n++)
             resp[n] = d[n];
         return ppp_frame_encode(PPP_PROTO_LCP, resp, plen, out, cap);
+#endif
 
     case PPP_ECHOREP:
         c->lcp.echorep++;
@@ -413,6 +425,9 @@ static int lcp_handle(ppp_ctx *c, const unsigned char *d, int len,
 
     case PPP_TERMREQ:
         c->lcp.termreq++;
+#ifdef PPP_SLIM
+        return 0; /* slim daemon: ignores TermReq (peer is gone anyway) */
+#else
         resp[0] = PPP_TERMACK;
         resp[1] = id;
         resp[2] = 0;
@@ -421,6 +436,7 @@ static int lcp_handle(ppp_ctx *c, const unsigned char *d, int len,
         c->lcp_open = 0;
         c->up = 0;
         return ppp_frame_encode(PPP_PROTO_LCP, resp, 4, out, cap);
+#endif
 
     case PPP_TERMACK:
         c->lcp.termack++;
@@ -446,9 +462,13 @@ static int ipcp_build_confreq(ppp_ctx *c, unsigned char *info, int cap)
     info[0] = PPP_CONFREQ;
     info[1] = c->ipcp.id++;
     n = put_opt_ip(info, n, PPP_IPCP_ADDR, c->cfg.want_ip);
+#ifndef PPP_SLIM
     n = put_opt_ip(info, n, PPP_IPCP_DNS1, c->cfg.want_dns);
+#endif
+#ifndef PPP_SLIM
     if (c->cfg.want_vjhc && !c->ipcp.omit_vjhc)
         n = put_opt_vjhc(info, n);
+#endif
     info[2] = (unsigned char)(n >> 8);
     info[3] = (unsigned char)n;
     c->ipcp.last_req = info[1];
@@ -481,6 +501,7 @@ static int ipcp_eval_confreq(ppp_ctx *c, unsigned char id,
             } else {
                 an = copy_opt(ack, an, opts + i, olen);
             }
+#ifndef PPP_SLIM
         } else if (type == PPP_IPCP_DNS1 && olen == 6) {
             uint32_t dns = rd32(opts + i + 2);
 
@@ -491,6 +512,8 @@ static int ipcp_eval_confreq(ppp_ctx *c, unsigned char id,
             } else {
                 an = copy_opt(ack, an, opts + i, olen);
             }
+#endif
+#ifndef PPP_SLIM
         } else if (type == PPP_IPCP_COMP && olen >= 6) {
             unsigned val = ((unsigned)opts[i + 2] << 8) | opts[i + 3];
 
@@ -501,6 +524,7 @@ static int ipcp_eval_confreq(ppp_ctx *c, unsigned char id,
                 reject = 1;
                 rn = copy_opt(resp, rn, opts + i, olen);
             }
+#endif
         } else {
             reject = 1;
             rn = copy_opt(resp, rn, opts + i, olen);
@@ -611,10 +635,12 @@ static int ipcp_handle(ppp_ctx *c, const unsigned char *d, int len,
                 break;
             if (type == PPP_IPCP_ADDR && olen == 6) {
                 c->cfg.want_ip = rd32(d + i + 2);
+#ifndef PPP_SLIM
             } else if (type == PPP_IPCP_DNS1 && olen == 6) {
                 c->cfg.want_dns = rd32(d + i + 2);
             } else if (type == PPP_IPCP_COMP) {
                 c->ipcp.omit_vjhc = 1;
+#endif
             }
             i += olen;
         }
@@ -626,6 +652,9 @@ static int ipcp_handle(ppp_ctx *c, const unsigned char *d, int len,
     }
 
     case PPP_TERMREQ:
+#ifdef PPP_SLIM
+        return 0; /* slim daemon: ignores TermReq */
+#else
         resp[0] = PPP_TERMACK;
         resp[1] = id;
         resp[2] = 0;
@@ -634,6 +663,7 @@ static int ipcp_handle(ppp_ctx *c, const unsigned char *d, int len,
         c->ipcp_open = 0;
         c->up = 0;
         return ppp_frame_encode(PPP_PROTO_IPCP, resp, 4, out, cap);
+#endif
 
     case PPP_TERMACK:
         c->ipcp.state = PPP_ST_STOPPED;

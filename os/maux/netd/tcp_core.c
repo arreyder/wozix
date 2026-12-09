@@ -166,6 +166,7 @@ static void send_data_seg(tcp_ctx *t, tcp_conn *c, uint32_t seq, int n)
                  c->tx_buf + (seq - c->tx_head_seq), n);
 }
 
+#ifndef TCP_CLIENT_ONLY
 static void emit_rst_for(tcp_ctx *t, ip4_addr src_in, ip4_addr dst_in,
                          uint16_t sport_in, uint16_t dport_in, int in_flags,
                          uint32_t in_seq, uint32_t in_ack, int in_dlen)
@@ -187,6 +188,7 @@ static void emit_rst_for(tcp_ctx *t, ip4_addr src_in, ip4_addr dst_in,
                  window, (const unsigned char *)0, 0);
     t->rsts_sent++;
 }
+#endif
 
 static void arm_rtx(tcp_ctx *t, tcp_conn *c)
 {
@@ -233,8 +235,11 @@ static void maybe_send(tcp_ctx *t, tcp_conn *c)
             arm_rtx(t, c);
         }
     }
+#ifndef TCP_CLIENT_ONLY
     /* Zero-window persist probe: one byte of unsent data, due on tick
-     * (tcp_tick calls maybe_send every tick). */
+     * (tcp_tick calls maybe_send every tick). Slim clients skip it:
+     * the gated peer never advertises a zero window to this daemon,
+     * and the transaction deadline bounds any stall. */
     if (c->snd_wnd == 0 && seq_before(c->tx_sent_seq, c->snd_nxt) &&
         c->probe_deadline != 0 &&
         (int32_t)(t->now - c->probe_deadline) >= 0) {
@@ -246,24 +251,38 @@ static void maybe_send(tcp_ctx *t, tcp_conn *c)
     if (seq_before(c->tx_sent_seq, c->snd_nxt) && c->snd_wnd == 0 &&
         c->probe_deadline == 0)
         c->probe_deadline = t->now + c->rto_cur;
+#endif
 }
 
 static void enter_time_wait(tcp_ctx *t, tcp_conn *c)
 {
+#ifdef TCP_CLIENT_ONLY
+    (void)t;
+    conn_clear(c); /* slim client: daemon aborts at finish; no TW dwell */
+#else
     c->state = TCP_TIME_WAIT;
     c->tw_deadline = t->now + t->cfg.timewait_ticks;
+#endif
 }
 
 /* Resend the oldest unacknowledged item: SYN, oldest data segment, or FIN. */
 TCP_NOINLINE static void retransmit_oldest(tcp_ctx *t, tcp_conn *c)
 {
     int n;
+#ifdef TCP_CLIENT_ONLY
+    if (c->state == TCP_SYN_SENT &&
+        c->syn_sent && seq_before(c->snd_una, c->iss + 1u)) {
+        emit_c(t, c, TCP_SYN, c->iss);
+        return;
+    }
+#else
     if ((c->state == TCP_SYN_SENT || c->state == TCP_SYN_RCVD) &&
         c->syn_sent && seq_before(c->snd_una, c->iss + 1u)) {
         emit_c(t, c, (c->state == TCP_SYN_RCVD) ? (TCP_SYN | TCP_ACK) : TCP_SYN,
                c->iss);
         return;
     }
+#endif
     if (seq_before(c->snd_una, c->tx_sent_seq)) {
         n = (int)c->snd_mss;
         if ((uint32_t)n > c->tx_sent_seq - c->snd_una)
@@ -278,9 +297,15 @@ TCP_NOINLINE static void retransmit_oldest(tcp_ctx *t, tcp_conn *c)
 
 TCP_NOINLINE static int has_unacked(const tcp_conn *c)
 {
+#ifdef TCP_CLIENT_ONLY
+    if (c->state == TCP_SYN_SENT &&
+        c->syn_sent && seq_before(c->snd_una, c->iss + 1u))
+        return 1;
+#else
     if ((c->state == TCP_SYN_SENT || c->state == TCP_SYN_RCVD) &&
         c->syn_sent && seq_before(c->snd_una, c->iss + 1u))
         return 1;
+#endif
     if (seq_before(c->snd_una, c->tx_sent_seq))
         return 1;
     if (c->fin_sent && seq_before(c->snd_una, c->fin_seq + 1u))
@@ -339,6 +364,14 @@ static void conn_begin(tcp_ctx *t, tcp_conn *c)
     c->retries = 0;
 }
 
+#ifdef TCP_CLIENT_ONLY
+int tcp_listen(tcp_ctx *t, uint16_t port)
+{
+    (void)t;
+    (void)port;
+    return -1;
+}
+#else
 int tcp_listen(tcp_ctx *t, uint16_t port)
 {
     tcp_conn *c;
@@ -359,12 +392,21 @@ int tcp_listen(tcp_ctx *t, uint16_t port)
     c->local_port = port;
     return slot_index(t, c);
 }
+#endif
 
 TCP_NOINLINE static tcp_conn *conn_at(tcp_ctx *t, int idx)
 {
     return &t->conns[idx];
 }
 
+#ifdef TCP_CLIENT_ONLY
+int tcp_accept(tcp_ctx *t, int listen_idx)
+{
+    (void)t;
+    (void)listen_idx;
+    return -1;
+}
+#else
 int tcp_accept(tcp_ctx *t, int listen_idx)
 {
     tcp_conn *c;
@@ -376,6 +418,7 @@ int tcp_accept(tcp_ctx *t, int listen_idx)
     c->passive = 0;
     return listen_idx;
 }
+#endif
 
 int tcp_connect(tcp_ctx *t, ip4_addr remote_ip, uint16_t remote_port,
                 uint16_t local_port)
@@ -461,12 +504,15 @@ int tcp_close(tcp_ctx *t, int idx)
     if (!c->active)
         return -1;
     switch (c->state) {
+#ifndef TCP_CLIENT_ONLY
     case TCP_LISTEN:
         conn_clear(c);
         return 0;
+#endif
     case TCP_SYN_SENT:
         tcp_abort(t, idx);
         return 0;
+#ifndef TCP_CLIENT_ONLY
     case TCP_SYN_RCVD:
         c->state = TCP_LISTEN;
         c->syn_sent = 0;
@@ -474,6 +520,7 @@ int tcp_close(tcp_ctx *t, int idx)
         c->remote_port = 0;
         c->snd_mss = TCP_MSS;
         return 0;
+#endif
     case TCP_ESTABLISHED:
         c->state = TCP_FIN_WAIT_1;
         break;
@@ -502,7 +549,11 @@ void tcp_abort(tcp_ctx *t, int idx)
     c = conn_at(t, idx);
     if (!c->active)
         return;
+#ifdef TCP_CLIENT_ONLY
+    if (c->state != TCP_CLOSED && c->remote_port) {
+#else
     if (c->state != TCP_LISTEN && c->state != TCP_CLOSED && c->remote_port) {
+#endif
         emit_c(t, c, TCP_RST, c->snd_nxt);
         t->rsts_sent++;
     }
@@ -530,11 +581,13 @@ void tcp_tick(tcp_ctx *t, uint32_t now)
         tcp_conn *c = &t->conns[i];
         if (!c->active)
             continue;
+#ifndef TCP_CLIENT_ONLY
         if (c->state == TCP_TIME_WAIT &&
             (int32_t)(now - c->tw_deadline) >= 0) {
             conn_clear(c);
             continue;
         }
+#endif
         if (has_unacked(c) && (int32_t)(now - c->rtx_deadline) >= 0) {
             if (c->retries >= TCP_MAX_RETRY) {
                 tcp_abort(t, i);
@@ -605,7 +658,15 @@ static int handle_open(tcp_ctx *t, tcp_conn *c, ip4_addr src_ip, ip4_addr dst_ip
                        uint32_t seq, uint32_t ack, uint16_t win, int mss,
                        int dlen)
 {
-/* Passive open: a SYN on a listen port promotes the slot. */
+#ifdef TCP_CLIENT_ONLY
+    (void)src_ip;
+    (void)dst_ip;
+    (void)sport;
+    (void)dport;
+    (void)dlen;
+#endif
+#ifndef TCP_CLIENT_ONLY
+/* Passive open: a SYN on a listen slot promotes it. */
 if (c->state == TCP_LISTEN) {
     if (!(flags & TCP_SYN) || (flags & TCP_ACK) || (flags & TCP_RST)) {
         if (!(flags & TCP_RST))
@@ -627,6 +688,7 @@ if (c->state == TCP_LISTEN) {
     arm_rtx(t, c);
     return 1;
 }
+#endif
 
 /* Reset: accepted when its sequence is exactly rcv_nxt (or any sequence
  * while nothing is established yet); closes the connection silently. */
@@ -660,6 +722,7 @@ if (c->state == TCP_SYN_SENT) {
     return 1;
 }
 
+#ifndef TCP_CLIENT_ONLY
 if (c->state == TCP_SYN_RCVD) {
     if (!(flags & TCP_ACK) || ack != c->iss + 1u) {
         emit_ack(t, c);
@@ -673,6 +736,7 @@ if (c->state == TCP_SYN_RCVD) {
     c->rto_cur = t->cfg.rto_ticks;
     /* fall through: the completing ACK may carry data */
 }
+#endif
 
 /* A SYN inside an established connection is answered with a bare ACK. */
 if ((flags & TCP_SYN) && c->state == TCP_ESTABLISHED) {
@@ -735,6 +799,7 @@ TCP_NOINLINE static int recv_data(tcp_ctx *t, tcp_conn *c,
     uint32_t dseq = seq;
     int ddlen = dlen;
     int in_order_fin = 0;
+#ifndef TCP_CLIENT_ONLY
     if (c->state == TCP_TIME_WAIT) {
         /* Re-ACK a retransmitted FIN/data; a pure ACK gets no reply,
          * or two TIME_WAIT peers would ACK each other forever. */
@@ -742,6 +807,7 @@ TCP_NOINLINE static int recv_data(tcp_ctx *t, tcp_conn *c,
             emit_ack(t, c);
         return 0;
     }
+#endif
     if (seq_before(dseq, c->rcv_nxt)) {
         uint32_t trim = c->rcv_nxt - dseq;
         if (trim >= (uint32_t)ddlen && !(flags & TCP_FIN)) {
@@ -802,11 +868,13 @@ TCP_NOINLINE static tcp_conn *find_conn(tcp_ctx *t, ip4_addr src_ip,
             x->remote_ip == src_ip)
             return x;
     }
+#ifndef TCP_CLIENT_ONLY
     for (i = 0; i < TCP_MAX_CONNS; i++) {
         tcp_conn *x = &t->conns[i];
         if (x->active && x->state == TCP_LISTEN && x->local_port == dport)
             return x;
     }
+#endif
     return (tcp_conn *)0;
 }
 
@@ -854,9 +922,11 @@ int tcp_input(tcp_ctx *t, const unsigned char *pkt, int len)
 
     c = find_conn(t, src_ip, sport, dport);
     if (!c) {
+#ifndef TCP_CLIENT_ONLY
         if (!(flags & TCP_RST))
             emit_rst_for(t, src_ip, dst_ip, sport, dport,
                          flags, seq, ack, dlen);
+#endif
         t->dropped++;
         return -1;
     }

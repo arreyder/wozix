@@ -26,7 +26,9 @@
 #ifndef TCP_TX_FLIGHT
 #define TCP_TX_FLIGHT  512   /* unacked+queued bytes retained per connection */
 #endif
+#ifndef TCP_RX_RING
 #define TCP_RX_RING    512   /* receive ring per connection == advertised window */
+#endif
 #define TCP_HDR_MIN    20
 #define TCP_HDR_MAX    60
 

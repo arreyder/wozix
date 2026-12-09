@@ -30,7 +30,10 @@ go build -buildvcs=false -o "$ROOT/build/a2slipd" ./cmd/a2slipd 2>&1 | tee -a "$
 say "== build pppnetd HOST_SIM (gcc -Werror) =="
 rm -rf "$STATE"
 mkdir -p "$STATE"
+# Slim defines MUST match the 65C02 pppnetd.bin rule (A2-720).
 gcc -std=c99 -Wall -Wextra -Werror -O2 -DPPPNETD_HOST_SIM \
+    -DTCP_MAX_CONNS=1 -DTCP_TX_FLIGHT=64 -DTCP_RX_RING=128 \
+    -DPPPNETD_NO_VJHC -DTCP_CLIENT_ONLY -DPPP_SLIM \
     -DNETD_STATE_DIRS="\"$STATE\"" -I "$NETD" \
     -o "$ROOT/build/pppnetd_sim" \
     "$ROOT/apps/maux/pppnetd.c" "$NETD/ppp_core.c" "$NETD/tcp_core.c" \
@@ -169,7 +172,7 @@ case("tcp-rst-refused", rep is not None and rep.get("status") == "1"
 # --- stat counters ---
 st = stat_map()
 case("stat-counters", st.get("crc_errors") == 0 and st.get("rx_packets", 0) > 0
-     and st.get("tx_packets", 0) > 0 and st.get("vj_compressed", 0) > 0,
+     and st.get("tx_packets", 0) > 0,  # vj_* stay 0: slim build has no VJHC
      "stat=%s" % st)
 
 say("pppnetd-e2e cases: %s" % ("ALL PASS" if not fails else "FAILURES %s" % fails))

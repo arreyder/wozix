@@ -63,16 +63,18 @@
 #include "../../os/maux/netd/vjhc.h"
 #include "../../os/maux/netd/netd_ipc.h"
 
-#define PPPNETD_FRAME_MAX 600
+#define PPPNETD_FRAME_MAX 584 /* MRU 576 + PPP overhead */
 #define PPPNETD_TAP_KEEP  64
-#define PPPNETD_TXN_TIMEOUT 1800UL /* 10 ms units: ~18 s per transaction */
-#define PPPNETD_TXN_IDLE    200UL /* finish OK after 2 s without new RX data */
-#define PPPNETD_OPEN_RETRY  300UL  /* resend LCP/IPCP ConfReq every ~3 s */
+#define PPPNETD_TXN_TIMEOUT 1080UL /* 60 Hz ticks: ~18 s per transaction */
+#define PPPNETD_TXN_IDLE    120UL /* finish OK after 2 s without new RX data */
+#define PPPNETD_OPEN_RETRY  180UL  /* resend LCP/IPCP ConfReq every ~3 s */
 
 static ppp_ctx ppp;
 static tcp_ctx tcp;
 static ip4_core ip;
+#ifndef PPPNETD_NO_VJHC
 static vjhc_decomp decomp;
+#endif
 static netd_stat nstat;
 static netd_conf conf;
 static ppp_rx prx;
@@ -95,16 +97,16 @@ static unsigned long sim_now_ms(void)
 }
 #endif
 
-/* One clock in 10 ms units on both builds: tcp_core deadlines and the
- * transaction timeout are expressed in it. */
+/* One clock in 60 Hz ticks on both builds (no division helpers):
+ * tcp_core deadlines and the transaction timeout use the same unit. */
 static unsigned long tick_now(void)
 {
 #ifdef PPPNETD_HOST_SIM
-    return sim_now_ms() / 10UL;
+    return sim_now_ms() * 60UL / 1000UL;
 #else
     struct maux_tickinfo tick;
     if (maux_tick(&tick) == 0)
-        tick_now_cache = tick.ticks * 5UL / 3UL; /* 60 Hz -> 10 ms units */
+        tick_now_cache = tick.ticks;
     return tick_now_cache;
 #endif
 }
@@ -172,21 +174,26 @@ static void ap_str(char **p, char *end, const char *s)
         *(*p)++ = *s++;
 }
 
+/* Subtraction-based decimal: avoids pulling the 32-bit division
+ * helpers (__udivsi4/__udivmodsi4, ~0.8 KiB) for stat formatting. */
 static void ap_ul(char **p, char *end, unsigned long v)
 {
-    char tmp[21];
-    int i = 0;
-    if (v == 0) {
-        if (*p < end)
-            *(*p)++ = '0';
-        return;
+    static const unsigned long pw10[10] = {
+        1000000000UL, 100000000UL, 10000000UL, 1000000UL, 100000UL,
+        10000UL, 1000UL, 100UL, 10UL, 1UL
+    };
+    int i, started = 0;
+    for (i = 0; i < 10; i++) {
+        unsigned d = 0;
+        while (v >= pw10[i]) {
+            v -= pw10[i];
+            d++;
+        }
+        if ((d || started || i == 9) && *p < end) {
+            *(*p)++ = (char)('0' + d);
+            started = 1;
+        }
     }
-    while (v) {
-        tmp[i++] = (char)('0' + (v % 10));
-        v /= 10;
-    }
-    while (i > 0 && *p < end)
-        *(*p)++ = tmp[--i];
 }
 
 static void ap_hex2(char **p, char *end, unsigned char b)
@@ -241,19 +248,46 @@ static int fmt_conf_local(const netd_conf *c, char *out, int cap)
     return (int)(p - out);
 }
 
-static int fmt_reply_local(const netd_tcp_reply *r, char *out, int cap)
+/* Chunked reply writer: header lines, then hex data in 128-byte
+ * pieces straight from the caller buffer — no monolithic reply
+ * scratch. Sequential writes on one fd (state-file seek ban). */
+static void write_reply(const char *path, int status, int err,
+                        const unsigned char *data, int dlen)
 {
-    char *p = out, *end = out + cap - 1;
-    int i;
-    ap_str(&p, end, "status "); ap_ul(&p, end, (unsigned long)r->status);
-    ap_str(&p, end, "\nerrno "); ap_ul(&p, end, (unsigned long)r->err);
-    ap_str(&p, end, "\nbytes "); ap_ul(&p, end, (unsigned long)r->dlen);
+    char chunk[256];
+    char hdr[64];
+    char *p = hdr, *end = hdr + sizeof hdr - 1;
+    int fd, off, i, n;
+
+    ap_str(&p, end, "status "); ap_ul(&p, end, (unsigned long)status);
+    ap_str(&p, end, "\nerrno "); ap_ul(&p, end, (unsigned long)err);
+    ap_str(&p, end, "\nbytes "); ap_ul(&p, end, (unsigned long)dlen);
     ap_str(&p, end, "\ndata ");
-    for (i = 0; i < r->dlen; i++)
-        ap_hex2(&p, end, r->data[i]);
-    ap_str(&p, end, "\n");
     *p = '\0';
-    return (int)(p - out);
+    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0)
+        return;
+    n = (int)(p - hdr);
+    if (write(fd, hdr, (unsigned)n) != n) {
+        close(fd);
+        return;
+    }
+    for (off = 0; off < dlen; off += 128) {
+        int m = dlen - off < 128 ? dlen - off : 128;
+        for (i = 0; i < m; i++) {
+            static const char hexd[] = "0123456789abcdef";
+            chunk[2 * i] = hexd[data[off + i] >> 4];
+            chunk[2 * i + 1] = hexd[data[off + i] & 15];
+        }
+        if (write(fd, chunk, (unsigned)(2 * m)) != 2 * m) {
+            close(fd);
+            return;
+        }
+    }
+    if (write(fd, "\n", 1) != 1) {
+        /* truncated reply: client parse rejects on byte mismatch */
+    }
+    close(fd);
 }
 
 static int tap_line_local(int tx, const unsigned char *pkt, int len,
@@ -301,26 +335,26 @@ static const char *state_dir_local(void)
 
 /* One path rebuilt per call; every daemon use is inside a single
  * statement, so the one static buffer is safe (same rule as header). */
+static char path_buf[128];
+
 static const char *path_join_local(const char *name)
 {
-    static char buf[96];
-    char *p = buf, *end = buf + sizeof buf - 1;
+    char *p = path_buf, *end = path_buf + sizeof path_buf - 1;
     ap_str(&p, end, state_dir_local());
     ap_str(&p, end, "/");
     ap_str(&p, end, name);
     *p = '\0';
-    return buf;
+    return path_buf;
 }
 
 static const char *reply_path_local(const char *tag)
 {
-    static char buf[128];
-    char *p = buf, *end = buf + sizeof buf - 1;
+    char *p = path_buf, *end = path_buf + sizeof path_buf - 1;
     ap_str(&p, end, state_dir_local());
     ap_str(&p, end, "/netd.tcp.");
     ap_str(&p, end, tag && netd_tcp_tag_ok(tag) ? tag : "bad");
     *p = '\0';
-    return buf;
+    return path_buf;
 }
 
 #undef NETD_CONF_PATH
@@ -346,24 +380,11 @@ static void err_puts(const char *s)
 #ifndef PPPNETD_HOST_SIM
 static void err_ul(unsigned long v)
 {
-    char tmp[24];
-    int i = 0;
-    if (v == 0) {
-        err_puts("0");
-        return;
-    }
-    while (v) {
-        tmp[i++] = (char)('0' + (v % 10));
-        v /= 10;
-    }
-    {
-        char rev[21];
-        int j = 0;
-        while (i > 0)
-            rev[j++] = tmp[--i];
-        rev[j] = '\0';
-        err_puts(rev);
-    }
+    char buf[24];
+    char *p = buf, *end = buf + sizeof buf - 1;
+    ap_ul(&p, end, v);
+    *p = '\0';
+    err_puts(buf);
 }
 #endif
 
@@ -394,8 +415,6 @@ static void write_file(const char *path, const char *buf, int len)
     close(fd);
 }
 
-static char stat_prev[256];
-static int stat_prev_len;
 
 static void stat_write(const char *text, int len)
 {
@@ -405,10 +424,6 @@ static void stat_write(const char *text, int len)
         return;
     memcpy(buf, text, (size_t)len);
     memset(buf + len, ' ', sizeof buf - (size_t)len);
-    if (len == stat_prev_len && memcmp(buf, stat_prev, sizeof buf) == 0)
-        return;
-    memcpy(stat_prev, buf, sizeof buf);
-    stat_prev_len = len;
     fd = open(NETD_STAT_PATH, O_WRONLY | O_CREAT, 0644);
     if (fd < 0)
         return;
@@ -434,7 +449,7 @@ static void publish_conf(void)
  * request-file parse, tap line): call chains never nest them (tap runs
  * inside send paths after any parse is consumed; reply format runs from
  * txn_step after tick/drain returns). */
-static char big_scratch[NETD_TCP_RX_MAX * 2 + 128];
+static char big_scratch[1248]; /* req-line + tap-line scratch (see write_reply) */
 static unsigned char frame_pkt[PPPNETD_FRAME_MAX];
 
 static unsigned long tap_bytes;
@@ -446,7 +461,7 @@ static void tap_write(int tx, const unsigned char *pkt, int len)
     int n;
     if (!tap_lines)
         return;
-    n = tap_line_local(tx, pkt, len, line, NETD_TAP_MAXLEN);
+    n = tap_line_local(tx, pkt, len, line, (int)sizeof big_scratch);
     if (n <= 0)
         return;
     if (tap_bytes + (unsigned long)n >
@@ -508,18 +523,7 @@ static txn_t txn;
 
 static void txn_finish(int status, int err)
 {
-    char *text = big_scratch;
-    netd_tcp_reply rep;
-    int n;
-    memset(&rep, 0, sizeof rep);
-    rep.status = status;
-    rep.err = err;
-    rep.dlen = txn.rxlen;
-    memcpy(rep.data, txn.rx, (size_t)txn.rxlen);
-    strcpy(rep.tag, txn.tag);
-    n = fmt_reply_local(&rep, text, (int)sizeof big_scratch);
-    if (n > 0)
-        write_file(reply_path_local(txn.tag), text, n);
+    write_reply(reply_path_local(txn.tag), status, err, txn.rx, txn.rxlen);
     if (txn.conn_idx >= 0 && tcp_state_of(&tcp, txn.conn_idx) != TCP_CLOSED)
         tcp_abort(&tcp, txn.conn_idx);
     txn.active = 0;
@@ -537,15 +541,7 @@ static void txn_start(const netd_req *r)
                                 txn.next_port);
     if (txn.conn_idx < 0) {
         /* No free slot (should not happen while !active): answer busy. */
-        netd_tcp_reply rep;
-        char *text = big_scratch;
-        int n;
-        memset(&rep, 0, sizeof rep);
-        rep.status = NETD_TCP_ERR_BUSY;
-        strcpy(rep.tag, r->tag);
-        n = fmt_reply_local(&rep, text, (int)sizeof big_scratch);
-        if (n > 0)
-            write_file(reply_path_local(r->tag), text, n);
+        write_reply(reply_path_local(r->tag), NETD_TCP_ERR_BUSY, 0, 0, 0);
         return;
     }
     txn.active = 1;
@@ -623,7 +619,15 @@ static void txn_step(void)
 
 static void dispatch_ip(const unsigned char *pkt, int len)
 {
+#ifdef PPPNETD_NO_VJHC
+    /* No decompress output shares frame_pkt in this build, and
+     * dispatch (rx drain) never nests send_request: alias obody. */
+    unsigned char *obody = frame_pkt;
+    const int ocap = (int)sizeof frame_pkt;
+#else
     static unsigned char obody[PPPNETD_FRAME_MAX];
+    const int ocap = (int)sizeof obody;
+#endif
     int reply;
     nstat.rx_packets++;
     nstat.rx_bytes += (unsigned long)len;
@@ -633,7 +637,7 @@ static void dispatch_ip(const unsigned char *pkt, int len)
         return;
     }
     /* ICMP Echo replies and UDP counting exactly as netd.c's ip4_handle. */
-    reply = ip4_handle(&ip, pkt, len, obody, (int)sizeof(obody));
+    reply = ip4_handle(&ip, pkt, len, obody, ocap);
     if (reply > 0)
         send_ip_packet(PPP_PROTO_IP, obody, reply);
 }
@@ -650,6 +654,7 @@ static void handle_frame(unsigned proto, const unsigned char *info, int len)
         dispatch_ip(info, len);
         return;
     }
+#ifndef PPPNETD_NO_VJHC
     if (proto == PPP_PROTO_VJHC_TCP || proto == PPP_PROTO_VJHC_UNC) {
         unsigned char *pkt = frame_pkt;
         unsigned char typ = (proto == PPP_PROTO_VJHC_TCP)
@@ -669,6 +674,7 @@ static void handle_frame(unsigned proto, const unsigned char *info, int len)
             return;
         dispatch_ip(pkt, n);
     }
+#endif
 }
 
 /* ---- request file ---- */
@@ -678,7 +684,7 @@ static void send_request(void)
     char *text = big_scratch;
     unsigned char *pkt = frame_pkt;
     netd_req r;
-    int n = read_file(NETD_REQ_PATH, text, 2048); /* text aliases big_scratch: no sizeof */
+    int n = read_file(NETD_REQ_PATH, text, (int)sizeof big_scratch); /* text aliases big_scratch */
     int plen;
 
     if (n <= 0)
@@ -692,14 +698,7 @@ static void send_request(void)
     dbg_reqs++;
     if (r.kind == NETD_REQ_TCP) {
         if (txn.active) {
-            netd_tcp_reply rep;
-            int rn;
-            memset(&rep, 0, sizeof rep);
-            rep.status = NETD_TCP_ERR_BUSY;
-            strcpy(rep.tag, r.tag);
-            rn = fmt_reply_local(&rep, text, (int)sizeof big_scratch);
-            if (rn > 0)
-                write_file(reply_path_local(r.tag), text, rn);
+            write_reply(reply_path_local(r.tag), NETD_TCP_ERR_BUSY, 0, 0, 0);
             return;
         }
         txn_start(&r);
@@ -788,7 +787,7 @@ int main(int argc, char **argv)
 {
     const char *dev = "/dev/ttya0";
     unsigned baud_ctl = 0x1E; /* 9600 8N1 */
-    static unsigned char in[PPPNETD_FRAME_MAX];
+    static unsigned char in[32]; /* read chunk only; ppp_rx_byte streams bytes */
     char text[512];
     int rounds = -1, round = 0, tap = 0, i, nread;
     tcp_cfg tcfg;
@@ -822,30 +821,41 @@ int main(int argc, char **argv)
 #endif
     (void)state_dir_local(); /* resolve + cache the state directory */
     netd_conf_default(&conf);
-    if ((nread = read_file(NETD_CONF_PATH, text, sizeof text)) > 0)
-        (void)netd_conf_parse(text, nread, &conf);
+    /* No netd.conf adoption in the slim build: addressing stays at
+     * the compiled defaults (198.51.100.2/24 via IPCP assignment);
+     * publish_conf still creates a default conf for clients. */
     publish_conf();
     netd_stat_zero(&nstat);
     ip4_init(&ip, conf.ip ? conf.ip : (ip4_addr)IP4_A2, conf.mask, conf.gw,
              (unsigned short)conf.mtu);
+#ifndef PPPNETD_NO_VJHC
     vjhc_decomp_init(&decomp);
+#endif
     ppp_rx_init(&prx);
     memset(&pcfg, 0, sizeof pcfg);
     pcfg.want_ip = conf.ip;
     pcfg.want_dns = conf.dns;
     pcfg.want_mru = 0;
     pcfg.want_accm = 0;
+#ifdef PPPNETD_NO_VJHC
+    pcfg.want_vjhc = 0;
+#else
     pcfg.want_vjhc = 1;
+#endif
     pcfg.is_server = 0;
     pcfg.assign_ip = 0;
     pcfg.assign_dns = 0;
+#ifdef PPPNETD_NO_VJHC
+    pcfg.assign_vjhc = 0;
+#else
     pcfg.assign_vjhc = 1;
+#endif
     pcfg.magic = 0xA2A27150u;
     ppp_init(&ppp, &pcfg);
     memset(&tcfg, 0, sizeof tcfg);
     tcfg.iss = 0xA7150000u;
-    tcfg.rto_ticks = 100;       /* 1 s at 10 ms units */
-    tcfg.timewait_ticks = 200;  /* 2 s */
+    tcfg.rto_ticks = 60;        /* 1 s at 60 Hz ticks */
+    tcfg.timewait_ticks = 120;  /* 2 s */
     tcp_init(&tcp, conf.ip ? conf.ip : (ip4_addr)IP4_A2, &tcfg, tcp_tx_cb, (void *)0);
     tap_lines = (unsigned long)tap;
     txn.conn_idx = -1;
@@ -896,7 +906,9 @@ int main(int argc, char **argv)
                     else if (prx.crc_errors) {
                         nstat.crc_errors = prx.crc_errors;
                         nstat.oversize = prx.oversize;
+#ifndef PPPNETD_NO_VJHC
                         vjhc_link_error(&decomp);
+#endif
                         prx.crc_errors = 0;
                     }
                 }
