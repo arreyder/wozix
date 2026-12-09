@@ -30,7 +30,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 stage_preflight_env "$ROOT" || exit 1
 
 STAGE=0
-LABEL="A2-678 69 tools: M6 set + service + observability + diagnostics + mktemp/libtui + Fun & Demo batch (httpd/banner/fortune/gopher/gopherd/ask) + linkmon on the Phase 3a RW line (b59 0001-0009)"
+LABEL="A2-706: A2-678 set + Minix userland pack (chmod/chown/ln/readlink/sync/df/fsck/du/touch/lsx/id/whoami/groups) + ETC/PASSWD+GROUP on the Phase 3a RW line (b59 0001-0009)"
 while [ $# -gt 0 ]; do
     case "$1" in
     --stage-only) STAGE=1 ;;
@@ -59,7 +59,7 @@ say() { echo "$@" | tee -a "$LOG"; }
 # conformance programs (which are not things to run from a playground prompt).
 # The build loop is tolerant: a tool that will not build is recorded as excluded
 # rather than failing the card (A2-641 item 1).
-TOOLS="anc awk base64 bsort cbank cc cdiag dmesg evi free hexdump httpget inetd iostat iotop less logger motd msh netstat nget pdcp ping pkg rgrep seq service stat sysmon tac tar telnet timesync top ups uptime utime viaprobe vidmode vmstat host hostname lsslot lsblk nc sscstat ramtest blkbench mktemp tuidemo jq bc netd ifconfig route nslookup a2dump crond crontab clear xhello xsysmon linkmon httpd banner fortune gopher gopherd ask"
+TOOLS="anc awk base64 bsort cbank cc cdiag dmesg evi free hexdump httpget inetd iostat iotop less logger motd msh netstat nget pdcp ping pkg rgrep seq service stat sysmon tac tar telnet timesync top ups uptime utime viaprobe vidmode vmstat host hostname lsslot lsblk nc sscstat ramtest blkbench mktemp tuidemo jq bc netd ifconfig route nslookup a2dump crond crontab clear xhello xsysmon linkmon httpd banner fortune gopher gopherd ask chmod chown ln readlink sync df fsck du touch lsx id whoami groups"
 EXCLUDE="bankbench cattest cfile chello cmemstress cpipeleak cpipeatom cpoll cposix cposix2 cproc cstdio ctcp ctrunc"
 
 say "== 1. patched kernel (third_party/patches/maux) =="
@@ -150,6 +150,11 @@ printf 'hello from the playground card\n' > "$O/hello.txt"
 # Minix directory, so the image has to carry it.
 "$A2MINIX" mkdir "$UNIT2" /var >>"$LOG" 2>&1
 "$A2MINIX" mkdir "$UNIT2" /var/run >>"$LOG" 2>&1
+# A2-706: /etc/passwd + /etc/group on the Minix tree too (the SDK pwd/grp
+# readers open /etc/passwd; on unit 2 that is /etc/passwd here).
+"$A2MINIX" mkdir "$UNIT2" /etc >>"$LOG" 2>&1
+"$A2MINIX" put "$UNIT2" "$ROOT/etc/passwd" /etc/passwd --mode 0644 >>"$LOG" 2>&1
+"$A2MINIX" put "$UNIT2" "$ROOT/etc/group" /etc/group --mode 0644 >>"$LOG" 2>&1
 "$A2MINIX" put "$UNIT2" "$O/demo.txt" /demo/README --mode 0644 >>"$LOG" 2>&1
 "$A2MINIX" put "$UNIT2" "$O/hello.txt" /HELLO --mode 0644 >>"$LOG" 2>&1
 # A2-645: deterministic 20 KiB payload (bytes 0..255 repeating) instead
@@ -183,7 +188,9 @@ done
 "$ACX" import -f -d "$UNIT1" --raw -t BIN -a 0x1000 --dir=ETC -n RC.CONF "$ROOT/etc/rc.conf" >/dev/null
 "$ACX" import -f -d "$UNIT1" --raw -t BIN -a 0x1000 --dir=ETC -n RC.BSD "$ROOT/etc/rc.bsd" >/dev/null
 "$ACX" import -f -d "$UNIT1" --raw -t BIN -a 0x1000 --dir=ETC -n HOSTS "$ROOT/etc/hosts" >/dev/null
-say "  ETC/RC.CONF + ETC/RC.BSD + ETC/HOSTS staged"
+"$ACX" import -f -d "$UNIT1" --raw -t BIN -a 0x1000 --dir=ETC -n PASSWD "$ROOT/etc/passwd" >/dev/null
+"$ACX" import -f -d "$UNIT1" --raw -t BIN -a 0x1000 --dir=ETC -n GROUP "$ROOT/etc/group" >/dev/null
+say "  ETC/RC.CONF + ETC/RC.BSD + ETC/HOSTS + ETC/PASSWD + ETC/GROUP staged"
 
 say "== 5b. on-card README (corrected what-to-try) =="
 cat > "$O/README" <<'TXT'
@@ -193,6 +200,8 @@ unit 1  the patched maux play volume: the M6 tools in BIN/, the BSD service
         manager in BIN/SERVICE with ETC/RC.CONF + ETC/RC.BSD, utime/iotop,
         the diagnostics pack, the /etc/hosts sample in ETC/HOSTS, and the
         Native IP-over-Serial set (BIN/NETD + IFCONFIG/ROUTE/NSLOOKUP/A2DUMP).
+        Plus the Minix userland pack (BIN/CHMOD..GROUPS) and ETC/PASSWD +
+        ETC/GROUP identity files (also /etc on unit 2).
 unit 2  a Minix v2 volume, mounted read-write at /mnt/MINIX (Phase 3a):
         /HELLO, /demo/README, /bin/{indirect.bin (>7 blocks), notes.txt, hello.txt}
 
@@ -283,6 +292,41 @@ WHAT TO TRY
   linkmon                     a 1 Hz link dashboard: state, ip/mtu/gw/dns,
                               RX/TX B/s + pkt/s, VJHC ratio, CRC/oversize,
                               6551 IRQ/overrun/drop (linkmon -b prints once)
+
+MINIX USERLAND PACK (BIN/)
+  lsx -l /mnt/MINIX           POSIX-style ls: -a -i -n -d -R -1 too; long
+                              lines show perms/sizes, owner names from
+                              ETC/PASSWD, and mtime. stat() limits apply:
+                              uid/gid/nlink are placeholders today (see
+                              LIMITS), inode numbers print as ?, and
+                              Minix dates print as dashes until the VFS
+                              carries them.
+  lsx -l /etc                 ETC/PASSWD + ETC/GROUP are staged here too
+  id                          uid/gid/groups (names via ETC/PASSWD)
+  id -u / id -g / id -G       one piece; add -n for names
+  id user                     identity of a named account
+  whoami                      the effective user name
+  groups                      groups of self (or: groups user)
+  chmod 755 /mnt/MINIX/bin    octal or symbolic (u+x, go-w, a=r) modes
+  chown user /mnt/MINIX/HELLO owner[:group] by name or number
+  ln /mnt/MINIX/HELLO /mnt/MINIX/HL    hard link        (-s: symbolic)
+  readlink /mnt/MINIX/HL      print a link target        (-f: canonicalise)
+  sync                        flush filesystem buffers
+  df                          Minix zone + inode usage of an image
+                              (point it at the image file; mounted
+                              paths are reported from the superblock)
+  df -h /path/to/image.minix  human sizes
+  fsck                        read-only Minix check of an image
+                              (fsck <image>; exits non-zero on findings)
+  du -s /mnt/MINIX            disk usage in 1K blocks
+  touch /mnt/MINIX/newfile    create if missing (touch -c: never create)
+
+LIMITS (honest, until Phase 3b)
+  ln/readlink/chown/touch-times print "operation not supported": the SDK
+  carries ENOSYS stubs for link/symlink/readlink/chown/utime until the
+  VFS gains link/setattr/set-times ops. chmod on ProDOS maps only the
+  read/write bits; full modes apply on the Minix volume. Owners are
+  display data only (single-user kernel; getuid() returns 0).
 TXT
 "$ACX" import -f -d "$UNIT1" --raw -t BIN -a 0x1000 -n README "$O/README" >/dev/null
 say "  README staged on unit 1 ($(stat -c %s "$O/README") B)"
@@ -330,7 +374,8 @@ say "== 8. manifest =="
             "$(sha256sum "$BIN" | cut -d' ' -f1)" "$(git -C "$ROOT" log -1 --format=%h -- "apps/maux/$t.c")"
     done
     for f in "ETC/RC.CONF:$ROOT/etc/rc.conf" "ETC/RC.BSD:$ROOT/etc/rc.bsd" \
-             "ETC/HOSTS:$ROOT/etc/hosts" \
+             "ETC/HOSTS:$ROOT/etc/hosts" "ETC/PASSWD:$ROOT/etc/passwd" \
+             "ETC/GROUP:$ROOT/etc/group" \
              "B59VFS:$B59_IMAGE" "VRES:$ROOT/build/maux-vfs/VRES" "VBOOT:$ROOT/build/maux-vfs/VBOOT"; do
         n=${f%%:*}; p=${f#*:}
         printf '%-18s %10d  %s  %s\n' "$n" "$(stat -c %s "$p")" "$(sha256sum "$p" | cut -d' ' -f1)" "$(basename "$p")"
