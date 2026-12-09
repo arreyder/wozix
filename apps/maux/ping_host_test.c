@@ -67,9 +67,9 @@ int main(void)
 
     /* formatting */
     ping_format_probe(line, sizeof line, "example.com:80", 2, 1, 7);
-    check(strcmp(line, "64 bytes from example.com:80: seq=2 time=7 ms") == 0, "probe ok line");
+    check(strcmp(line, "64 bytes: seq=2 time=7 ms") == 0, "probe ok line");
     ping_format_probe(line, sizeof line, "93.184.216.34", 2, 1, 7);
-    check(strcmp(line, "64 bytes from 93.184.216.34: seq=2 time=7 ms") == 0, "probe uses the resolved IP");
+    check(strcmp(line, "64 bytes: seq=2 time=7 ms") == 0, "probe line is address-free (in the header)");
     ping_format_probe(line, sizeof line, "example.com:80", 3, 0, 0);
     check(strcmp(line, "Request timeout for seq=3") == 0, "probe timeout line");
 

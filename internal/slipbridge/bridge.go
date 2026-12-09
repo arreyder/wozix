@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"apple2-lab/internal/vjhc"
@@ -92,6 +93,38 @@ func New(cfg Config) *Peer {
 
 // Stats returns a snapshot of the counters.
 func (p *Peer) Stats() Stats { return p.stats }
+
+// flowPaused is the wire's out-of-band XON/XOFF gate (A2-713). One peer per
+// boot; the pacedWriter waits on it between bytes and the Serve decoder sets
+// it from the raw flow bytes the guest's kernel emits at its ring water marks.
+var flowPaused int32
+
+// SetFlow records a raw XOFF (pause) or XON (resume) from the guest.
+func (p *Peer) SetFlow(xon bool) {
+	if xon {
+		atomic.StoreInt32(&flowPaused, 0)
+	} else {
+		atomic.StoreInt32(&flowPaused, 1)
+	}
+}
+
+// flowMaxWait bounds the pause: if the guest's owed XON is ever lost, the
+// link must still make progress (the frame's copies retry anyway).
+const flowMaxWait = 2 * time.Second
+
+// waitFlow blocks while the guest has asked for a pause.
+func waitFlow() {
+	if atomic.LoadInt32(&flowPaused) == 0 {
+		return
+	}
+	t0 := time.Now()
+	for atomic.LoadInt32(&flowPaused) != 0 {
+		if time.Since(t0) > flowMaxWait {
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
 
 // LinkError tells the decompressor a frame was lost (CRC/length), which makes
 // it toss compressed packets until an uncompressed one resynchronises it.
@@ -448,6 +481,7 @@ func (p *pacedWriter) Write(b []byte) (int, error) {
 		time.Sleep(p.gap)
 	}
 	for i := range b {
+		waitFlow()
 		if _, err := p.w.Write(b[i : i+1]); err != nil {
 			return i, err
 		}
@@ -476,7 +510,7 @@ func ServeWith(rw io.ReadWriter, p *Peer, lead time.Duration, copies int) error 
 	if copies < 1 {
 		copies = 1
 	}
-	dec := &Decoder{}
+	dec := &Decoder{FlowCB: p.SetFlow}
 	buf := make([]byte, 1024)
 	for {
 		n, err := rw.Read(buf)

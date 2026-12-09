@@ -212,13 +212,17 @@ static int ping_format_header(char *buf, unsigned cap, const char *host,
     return snprintf(buf, cap, "PING %s", host);
 }
 
-/* Per-probe line: "64 bytes from <from>: seq=N time=T ms" or a timeout line.
- * <from> is the resolved IPv4 when known, else the target the user named. */
+/* Per-probe line: "64 bytes: seq=N time=T ms" or a timeout line. The
+ * address lives in the once-printed header ("PING name (a.b.c.d)"), so the
+ * probe does not repeat it: msh captures a command substitution through a
+ * pipe that stops near 124 bytes (A2-713), and repeating the address pushed
+ * the summary's "2 received" past the cutoff on every two-reply run. */
 static int ping_format_probe(char *buf, unsigned cap, const char *from,
                              unsigned seq, int ok, unsigned ms)
 {
+    (void)from;
     if (ok)
-        return snprintf(buf, cap, "64 bytes from %s: seq=%u time=%u ms", from, seq, ms);
+        return snprintf(buf, cap, "64 bytes: seq=%u time=%u ms", seq, ms);
     return snprintf(buf, cap, "Request timeout for seq=%u", seq);
 }
 

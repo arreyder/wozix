@@ -158,3 +158,22 @@ func TestRawFlowControlIsOutOfBand(t *testing.T) {
 		t.Fatalf("CRC errors: %d want 0", dec.CRCErr)
 	}
 }
+
+// A2-713: raw XON/XOFF must also reach the Flow callback so the writer can
+// honour the guest kernel's ring-water-mark pause.
+func TestFlowCallbackFiresOnRawFlowBytes(t *testing.T) {
+	dec := &Decoder{}
+	var events []bool
+	dec.FlowCB = func(xon bool) { events = append(events, xon) }
+	for _, b := range []byte{XOFF, XON, Credit, XON, XOFF} {
+		if _, _, err := dec.Feed(b); err != nil {
+			t.Fatalf("Feed(%02x): %v", b, err)
+		}
+	}
+	if len(events) != 4 || events[0] || !events[1] || !events[2] || events[3] {
+		t.Fatalf("flow events: %v want [false true true false]", events)
+	}
+	if dec.Flow != 5 {
+		t.Fatalf("flow count: %d want 5", dec.Flow)
+	}
+}

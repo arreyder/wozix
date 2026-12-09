@@ -88,6 +88,14 @@ type Decoder struct {
 	Resyncs  uint64
 	// Flow counts raw XON/XOFF/credit bytes seen outside a frame (A2-682).
 	Flow uint64
+	// FlowCB, when set, reports each raw XON/XOFF byte the kernel sends
+	// across the wire (true = XON/resume, false = XOFF/pause). A2-713: the
+	// kernel's ser.s paces the host at its receive ring's water marks; a
+	// sender that ignores the pause overruns the ring and a long reply
+	// (the 73-byte DNS frame) dies in CRC while short ones sometimes slip
+	// through. Credit stays out of band with no callback.
+	FlowCB func(xon bool)
+	seenFlow bool
 }
 
 // Feed consumes one byte. It returns (typ, body, true) for a good frame, or
@@ -135,12 +143,19 @@ func (d *Decoder) Feed(b byte) (byte, []byte, error) {
 	} else if b == Esc {
 		d.esc = true
 		return 0, nil, nil
-	} else if b == XON || b == XOFF || b == Credit {
+	} else if b == XON || b == XOFF {
 		// A2-682: the wire discipline reserves these as out-of-band controls
 		// (the C header says so) and the encoder always escapes them inside a
 		// frame, so a raw one is the kernel's XON/XOFF flow byte (ser.s) or a
 		// link credit -- never data. Appending it corrupts the frame's CRC,
 		// which is exactly what the Apple's SLIP frames were failing on.
+		// A2-713: report it too, so the writer can honour the pause.
+		d.Flow++
+		if d.FlowCB != nil {
+			d.FlowCB(b == XON)
+		}
+		return 0, nil, nil
+	} else if b == Credit {
 		d.Flow++
 		return 0, nil, nil
 	}
