@@ -398,15 +398,21 @@ func (p *Peer) handleSafe(typ byte, body []byte) (outType byte, reply []byte, ok
 // with its credit protocol; a2slipd writes to netd's framer instead, so it
 // leaves the gap itself. Without it the guest never completes a frame and
 // reports neither a frame nor a CRC error (A2-692: rx_packets 0, crc_errors 0).
-const PaceGap = time.Millisecond
+// PaceGap is the pause a PacedWriter leaves between two bytes. One character
+// at 9600 8N1 takes 1.04 ms, so a 1 ms pause left NO idle time at all: the
+// line never returned to mark long enough for the guest's 6551 to find a real
+// start bit, and it locked onto a data bit instead. That is why a run of FLAGs
+// came back as 0xE7 bytes (A2-694's dump was read as if %02x printed ASCII):
+// the receiver stayed misaligned for as long as the run lasted. 2.5 ms per
+// byte leaves ~1.5 character times of idle between characters.
+const PaceGap = 2500 * time.Microsecond
 
-// PreambleFlags is how many FLAG bytes precede each frame. The guest's RX hex
-// dump (A2-693) shows the first ~10 bytes of a burst are lost -- the 6551's
-// register and the kernel's ring come up on the first poll of the transfer --
-// and what survives starts mid-IP-header. A SLIP receiver resynchronises on
-// any FLAG, so a generous preamble turns a lost prefix into a few dropped
-// sync bytes instead of a frame with no boundary.
-const PreambleFlags = 16
+// PreambleFlags is how many FLAG bytes precede each frame. ONE: a run of
+// identical bytes is exactly what a receiver that has lost the character
+// boundary can stay locked to (A2-694 saw sixteen 0x7E bytes come back as
+// sixteen 0xE7), so the sync is a single FLAG after an idle period rather
+// than a long run.
+const PreambleFlags = 1
 
 // pacedWriter writes one byte per call with PaceGap between them. It wraps
 // the *serial* side only (a2slipd's wire), so Serve's own readers and tests
@@ -431,12 +437,13 @@ func (p *pacedWriter) Write(b []byte) (int, error) {
 	// boundary, which is exactly "no frame and no CRC error"). Extra FLAGs
 	// are free -- the decoder resets its buffer on each one.
 	if len(b) > 0 && b[0] == Flag {
-		for i := 0; i < PreambleFlags; i++ {
-			if _, err := p.w.Write([]byte{Flag}); err != nil {
-				return 0, err
-			}
-			time.Sleep(p.gap)
+		// An idle period, then one FLAG. The idle is what re-establishes the
+		// character boundary; the FLAG then starts the frame.
+		time.Sleep(2 * PaceGap)
+		if _, err := p.w.Write([]byte{Flag}); err != nil {
+			return 0, err
 		}
+		time.Sleep(p.gap)
 	}
 	for i := range b {
 		if _, err := p.w.Write(b[i : i+1]); err != nil {

@@ -101,6 +101,19 @@ func buildICMP(src, dst net.IP, icmp []byte) []byte {
 
 var _ = strings.TrimSpace
 
+// A2-695: the gap between bytes must be longer than one character time at
+// 9600 8N1 (1.04 ms), or the guest's 6551 never sees the line return to mark
+// and locks onto a data bit instead -- one FLAG run came back as 0xE7 bytes.
+func TestA2695ByteSpacingExceedsCharacterTime(t *testing.T) {
+	const charTime = 1042 * time.Microsecond // 9600 8N1
+	if PaceGap < charTime+500*time.Microsecond {
+		t.Fatalf("PaceGap %v leaves no idle over a %v character", PaceGap, charTime)
+	}
+	if PreambleFlags != 1 {
+		t.Fatalf("preamble is %d flags: a run is what a mis-locked receiver keeps", PreambleFlags)
+	}
+}
+
 // A2-692: replies must leave a gap between bytes. The guest's 6551 has a
 // one-byte receive register and the kernel can lose a byte mid-burst, which
 // showed up as a frame that never completed and never even counted as a CRC
@@ -114,7 +127,7 @@ func TestA2692PacedWriterLeavesAGap(t *testing.T) {
 		t.Fatalf("Write = %d, %v", n, err)
 	}
 	got := buf.Bytes()
-	if len(got) < len(frame)+3 || !bytes.HasSuffix(got, frame) {
+	if len(got) < len(frame)+1 || !bytes.HasSuffix(got, frame) {
 		t.Fatal("the paced writer must keep the frame intact after a preamble")
 	}
 	for _, b := range got[:len(got)-len(frame)+1] {
