@@ -47,7 +47,9 @@
  * Minix volume the card mounts at /mnt/MINIX is the writable one, and the
  * playground card stages <vol>/var/run there. On a host the first candidate
  * wins and the paths stay /var/run/<name>. */
+#ifndef NETD_STATE_DIRS
 #define NETD_STATE_DIRS "/var/run", "/mnt/MINIX/var/run"
+#endif
 
 static inline const char *netd_state_dir(void)
 {
@@ -96,6 +98,8 @@ static inline const char *netd_state_path(const char *name)
 #define NETD_REQ_PATH  netd_state_path("netd.req")
 #define NETD_TAP_PATH  netd_state_path("netd.tap")
 #define NETD_TAP_MAXLEN 1600   /* one RX/TX line, hex of a 576-byte MTU frame */
+#define NETD_TCP_TX_MAX 600    /* NETD_REQ_TCP hex payload cap, bytes */
+#define NETD_TCP_RX_MAX 2048   /* NETD_REQ_TCP reply data cap, bytes */
 
 #define NETD_NAME_MAX  64
 
@@ -296,16 +300,19 @@ static inline int netd_stat_format(const netd_stat *s, char *out, int cap)
 /* ---- netd.req: one request per line, consumed by netd ----
  *   ping <ipv4> <id> <seq>
  *   udp <ipv4> <sport> <dport> <hex payload>
+ *   tcp <ipv4> <dport> <tag> [<hex tx>]   (reply: netd.tcp.<tag>, A2-715)
  * A request that does not parse is skipped (and counted by the daemon), never
  * guessed at. */
 #define NETD_REQ_PING 1
 #define NETD_REQ_UDP  2
+#define NETD_REQ_TCP  3
 typedef struct {
     int kind;
     ip4_addr dst;
     unsigned id, seq, sport, dport;
-    unsigned char payload[256];
+    unsigned char payload[600];
     int plen;
+    char tag[16];       /* NETD_REQ_TCP reply-file tag (alnum, '_', '-') */
 } netd_req;
 
 static inline int netd_hex_decode(const char *s, unsigned char *out, int cap)
@@ -349,6 +356,88 @@ static inline int netd_udec(const char *s, unsigned *out)
     *out = (unsigned)v;
     return 1;
 }
+
+static inline int netd_tcp_tag_ok(const char *s)
+{
+    int n = 0;
+    for (; *s; s++) {
+        char c = *s;
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '_' || c == '-'))
+            return 0;
+        if (++n > 15)
+            return 0;
+    }
+    return n > 0;
+}
+
+/* Mutable-buffer parse (A2-715): tokenizes the caller's line in place, so
+ * a 600-byte NETD_REQ_TCP TX payload needs no copy buffer -- the daemon's
+ * static request buffer is writable, and a 512 B stack copy caps TX at
+ * ~230 B. buf[len] must be a writable spare byte. Kept as a separate body
+ * from netd_req_parse so each binary emits only the copy it calls: the
+ * two-copy version overflowed netd.bin's RAM region. */
+static inline int netd_req_parse_mut(char *buf, int len, netd_req *r)
+{
+    char *tok[8];
+    int ntok = 0;
+    while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r' ||
+                       buf[len - 1] == ' ' || buf[len - 1] == '\t'))
+        buf[--len] = '\0';        /* a file line carries its newline */
+    {
+        char *p = buf;
+        while (*p && ntok < 8) {
+            while (*p == ' ' || *p == '\t')
+                *p++ = '\0';
+            if (!*p) break;
+            tok[ntok++] = p;
+            while (*p && *p != ' ' && *p != '\t')
+                p++;
+        }
+    }
+    if (ntok < 2)
+        return 0;
+    if (strcmp(tok[0], "ping") == 0 && ntok == 4) {
+        if (!ip4_parse_dotted(tok[1], &r->dst))
+            return 0;
+        if (!netd_udec(tok[2], &r->id) || !netd_udec(tok[3], &r->seq))
+            return 0;
+        r->kind = NETD_REQ_PING;
+        r->plen = 0;
+        return 1;
+    }
+    if (strcmp(tok[0], "tcp") == 0 && (ntok == 4 || ntok == 5)) {
+        if (!ip4_parse_dotted(tok[1], &r->dst))
+            return 0;
+        if (!netd_udec(tok[2], &r->dport) || !netd_tcp_tag_ok(tok[3]))
+            return 0;
+        strcpy(r->tag, tok[3]);
+        r->sport = 0;
+        r->id = r->seq = 0;
+        r->plen = 0;
+        if (ntok == 5) {
+            r->plen = netd_hex_decode(tok[4], r->payload, NETD_TCP_TX_MAX);
+            if (r->plen < 0)
+                return 0;
+        }
+        r->kind = NETD_REQ_TCP;
+        return 1;
+    }
+    if (strcmp(tok[0], "udp") == 0 && ntok >= 5) {
+        if (!ip4_parse_dotted(tok[1], &r->dst))
+            return 0;
+        if (!netd_udec(tok[2], &r->sport) || !netd_udec(tok[3], &r->dport))
+            return 0;
+        r->plen = ntok >= 5 ? netd_hex_decode(tok[4], r->payload, sizeof r->payload) : 0;
+        if (r->plen < 0)
+            return 0;
+        r->kind = NETD_REQ_UDP;
+        r->id = r->seq = 0;
+        return 1;
+    }
+    return 0;
+}
+
 
 static inline int netd_req_parse(const char *line, int len, netd_req *r)
 {
@@ -407,6 +496,16 @@ static inline int netd_req_format(const netd_req *r, char *out, int cap)
     ip4_format_dotted(r->dst, a, sizeof a);
     if (r->kind == NETD_REQ_PING)
         return snprintf(out, (size_t)cap, "ping %s %u %u\n", a, r->id, r->seq);
+    if (r->kind == NETD_REQ_TCP) {
+        int n = snprintf(out, (size_t)cap, "tcp %s %u %s ", a, r->dport,
+                         r->tag[0] ? r->tag : "-");
+        int i;
+        for (i = 0; i < r->plen && n + 2 < cap; i++)
+            n += snprintf(out + n, (size_t)(cap - n), "%02x", r->payload[i]);
+        if (n + 1 < cap)
+            n += snprintf(out + n, (size_t)(cap - n), "\n");
+        return n;
+    }
     if (r->kind == NETD_REQ_UDP) {
         int n = snprintf(out, (size_t)cap, "udp %s %u %u ", a, r->sport, r->dport);
         int i;
@@ -417,6 +516,107 @@ static inline int netd_req_format(const netd_req *r, char *out, int cap)
         return n;
     }
     return 0;
+}
+
+/* ---- NETD_REQ_TCP reply: <state_dir>/netd.tcp.<tag> ----
+ *   status <code>      0 ok (FIN/EOF), 1 refused (RST), 2 timeout,
+ *                      3 link down, 4 busy, 5 rx overflow (data truncated)
+ *   errno <code>       daemon errno at failure, 0 on success
+ *   bytes <n>          payload byte count in the data line
+ *   data <hex>         received bytes (possibly empty)
+ * The daemon writes the file atomically enough for a polling reader: one
+ * open/write/close of the whole record. */
+#define NETD_TCP_OK 0
+#define NETD_TCP_ERR_REFUSED 1
+#define NETD_TCP_ERR_TIMEOUT 2
+#define NETD_TCP_ERR_DOWN 3
+#define NETD_TCP_ERR_BUSY 4
+#define NETD_TCP_ERR_OVERFLOW 5
+
+typedef struct {
+    int status;
+    int err;
+    unsigned char data[NETD_TCP_RX_MAX];
+    int dlen;
+    char tag[16];
+} netd_tcp_reply;
+
+static inline const char *netd_tcp_reply_path(const char *tag)
+{
+    static char buf[128];
+    (void)snprintf(buf, sizeof buf, "%s/netd.tcp.%s", netd_state_dir(),
+                   tag && netd_tcp_tag_ok(tag) ? tag : "bad");
+    return buf;
+}
+
+static inline int netd_tcp_reply_format(const netd_tcp_reply *r, char *out,
+                                        int cap)
+{
+    int n = snprintf(out, (size_t)cap, "status %d\nerrno %d\nbytes %d\ndata ",
+                     r->status, r->err, r->dlen);
+    int i;
+    for (i = 0; i < r->dlen && n + 2 < cap; i++)
+        n += snprintf(out + n, (size_t)(cap - n), "%02x", r->data[i]);
+    if (n + 1 < cap)
+        n += snprintf(out + n, (size_t)(cap - n), "\n");
+    return n;
+}
+
+static inline int netd_tcp_reply_parse(const char *text, int len,
+                                       netd_tcp_reply *r)
+{
+    static char hexbuf[NETD_TCP_RX_MAX * 2 + 16];
+    int i = 0, have_status = 0, have_bytes = 0, declared = -1;
+    char key[24];
+
+    memset(r, 0, sizeof *r);
+    while (i < len) {
+        char val[32];
+        int kl = 0, vl = 0, eol;
+        while (i < len && (text[i] == ' ' || text[i] == '\t' ||
+                           text[i] == '\r' || text[i] == '\n'))
+            i++;
+        eol = i;
+        while (eol < len && text[eol] != '\n')
+            eol++;
+        while (i < eol && text[i] != ' ' && text[i] != '\t' && kl < 23)
+            key[kl++] = text[i++];
+        key[kl] = '\0';
+        while (i < eol && (text[i] == ' ' || text[i] == '\t'))
+            i++;
+        if (strcmp(key, "data") == 0) {
+            int hl = 0;
+            while (i < eol && hl < (int)sizeof hexbuf - 1)
+                hexbuf[hl++] = text[i++];
+            hexbuf[hl] = '\0';
+            r->dlen = netd_hex_decode(hexbuf, r->data, NETD_TCP_RX_MAX);
+            if (r->dlen < 0)
+                return 0;
+        } else {
+            while (i < eol && vl < (int)sizeof val - 1)
+                val[vl++] = text[i++];
+            val[vl] = '\0';
+            if (strcmp(key, "status") == 0) {
+                unsigned v;
+                if (!netd_udec(val, &v))
+                    return 0;
+                r->status = (int)v;
+                have_status = 1;
+            } else if (strcmp(key, "errno") == 0) {
+                unsigned v;
+                if (netd_udec(val, &v))
+                    r->err = (int)v;
+            } else if (strcmp(key, "bytes") == 0) {
+                unsigned v;
+                if (!netd_udec(val, &v))
+                    return 0;
+                have_bytes = 1;
+                declared = (int)v;
+            }
+        }
+        i = eol + 1;
+    }
+    return have_status && have_bytes && declared == r->dlen;
 }
 
 /* ---- netd.tap: "RX <hex>" / "TX <hex>" lines ---- */

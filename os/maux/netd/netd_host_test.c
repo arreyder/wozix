@@ -101,6 +101,85 @@ static void test_ipc(void)
     check(netd_req_parse("ping 999.1.1.1 1 1", 17, &r2) == 0, "ipc: a bad address is rejected");
     check(netd_req_parse("nosuch 1", 8, &r2) == 0, "ipc: an unknown request is rejected");
 
+    /* NETD_REQ_TCP (A2-715): round-trip, connect-only, malformed matrix. */
+    memset(&r, 0, sizeof r);
+    r.kind = NETD_REQ_TCP; r.dst = IP4_PEER; r.dport = 7;
+    strcpy(r.tag, "echo42");
+    r.payload[0] = 0xDE; r.payload[1] = 0xAD; r.payload[2] = 0xBE; r.plen = 3;
+    n = netd_req_format(&r, t, sizeof t);
+    check(n > 0 && strstr(t, "tcp 198.51.100.1 7 echo42 deadbe"),
+          "ipc: a tcp request formats");
+    /* The daemon parses TCP requests with the mutable parser (its request
+     * buffer is writable); the const parser stays ping/udp-only. */
+    memset(&r2, 0, sizeof r2);
+    check(netd_req_parse_mut(t, n, &r2) == 1 && r2.kind == NETD_REQ_TCP &&
+          r2.dport == 7 && strcmp(r2.tag, "echo42") == 0 && r2.plen == 3 &&
+          r2.payload[2] == 0xBE, "ipc: a tcp request parses (mut)");
+    check(netd_req_parse("tcp 198.51.100.1 80 probe1", 24, &r2) == 0,
+          "ipc: the const parser leaves tcp lines to the daemon");
+    {
+        char mb[1408];
+        strcpy(mb, "tcp 198.51.100.1 80 probe1");
+        check(netd_req_parse_mut(mb, (int)strlen(mb), &r2) == 1 &&
+              r2.kind == NETD_REQ_TCP && r2.plen == 0,
+              "ipc: a tcp connect-only request parses");
+        strcpy(mb, "tcp 198.51.100.1 80 bad/tag deadbeef");
+        check(netd_req_parse_mut(mb, (int)strlen(mb), &r2) == 0,
+              "ipc: a tcp tag with a slash is rejected");
+        strcpy(mb, "tcp 198.51.100.1 80 ..x deadbeef");
+        check(netd_req_parse_mut(mb, (int)strlen(mb), &r2) == 0,
+              "ipc: a tcp tag with dots is rejected");
+        strcpy(mb, "tcp 999.1.1.1 80 t1 aa");
+        check(netd_req_parse_mut(mb, (int)strlen(mb), &r2) == 0,
+              "ipc: a tcp bad address is rejected");
+        strcpy(mb, "tcp 198.51.100.1 80 t1 zz");
+        check(netd_req_parse_mut(mb, (int)strlen(mb), &r2) == 0,
+              "ipc: a tcp bad hex payload is rejected");
+        strcpy(mb, "tcp 198.51.100.1 99999 t1 aa");
+        check(netd_req_parse_mut(mb, (int)strlen(mb), &r2) == 0,
+              "ipc: a tcp oversize port is rejected");
+        strcpy(mb, "tcp 198.51.100.1 80 toolongtag123456 aa");
+        check(netd_req_parse_mut(mb, (int)strlen(mb), &r2) == 0,
+              "ipc: a tcp overlong tag is rejected");
+        /* A full 600-byte TX payload: line far beyond the const 512 cap. */
+        {
+            int hn = snprintf(mb, sizeof mb, "tcp 198.51.100.1 7 big1 ");
+            int k2;
+            for (k2 = 0; k2 < 600; k2++)
+                hn += snprintf(mb + hn, sizeof mb - (size_t)hn, "%02x", k2 & 0xFF);
+            hn += snprintf(mb + hn, sizeof mb - (size_t)hn, "\n");
+            memset(&r2, 0, sizeof r2);
+            check(netd_req_parse_mut(mb, hn, &r2) == 1 && r2.plen == 600 &&
+                  r2.payload[599] == (600 - 1) % 256,
+                  "ipc: a 600-byte tcp TX parses via the mutable parser");
+        }
+    }
+
+    {
+        static netd_tcp_reply rep, rep2;
+        memset(&rep, 0, sizeof rep);
+        rep.status = NETD_TCP_OK;
+        rep.err = 0;
+        rep.dlen = 4;
+        rep.data[0] = 0xCA; rep.data[1] = 0xFE; rep.data[2] = 0x00; rep.data[3] = 0x11;
+        strcpy(rep.tag, "echo42");
+        n = netd_tcp_reply_format(&rep, b, sizeof b);
+        check(n > 0 && strstr(b, "status 0") && strstr(b, "bytes 4") &&
+              strstr(b, "cafe0011"), "ipc: a tcp reply formats");
+        check(netd_tcp_reply_parse(b, n, &rep2) == 1 && rep2.status == 0 &&
+              rep2.dlen == 4 && rep2.data[2] == 0x00,
+              "ipc: a tcp reply parses");
+        check(netd_tcp_reply_parse("status 1\nerrno 111\nbytes 0\ndata \n", 33, &rep2) == 1 &&
+              rep2.status == 1 && rep2.err == 111 && rep2.dlen == 0,
+              "ipc: an empty tcp reply parses");
+        check(netd_tcp_reply_parse("status 0\nerrno 0\nbytes 9\ndata cafe0011\n", 41, &rep2) == 0,
+              "ipc: a tcp reply with a byte-count mismatch is rejected");
+        check(netd_tcp_reply_parse("errno 0\nbytes 0\ndata \n", 23, &rep2) == 0,
+              "ipc: a tcp reply without status is rejected");
+        check(netd_tcp_tag_ok("a_B-9") == 1 && netd_tcp_tag_ok("") == 0 &&
+              netd_tcp_tag_ok("a.b") == 0, "ipc: tag validation");
+    }
+
     {
         unsigned char pkt[8];
         int i, off = 0, tx = 0, plen = sizeof pkt;

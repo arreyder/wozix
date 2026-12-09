@@ -62,6 +62,8 @@ echo "== host-scripts: IP-over-Serial tools (A2-663) =="
 bash scripts/test-ip-serial-tools.sh --stage-only
 echo "== host-scripts: PPP core + linkmon (A2-677) =="
 bash scripts/test-ppp.sh --stage-only
+echo "== host-scripts: TCP core (A2-711) =="
+bash scripts/test-tcp-core.sh --stage-only
 echo "== host-scripts: libx11-lite remote display (A2-666) =="
 bash scripts/test-x11.sh --stage-only
 echo "== host-scripts: Fun & Demo tools (A2-670) =="
