@@ -30,8 +30,8 @@ compile only. The LLVM driver links with `--gc-sections`.
 | `unistd.h` | read/write/lseek/close, ftruncate/truncate/fsync, dup/dup2/pipe/isatty/fcntl, unlink/rmdir/chdir/getcwd/access, link/symlink/readlink/sync (A2-701 ENOSYS stubs), getpid/getppid/getuid/geteuid/getgid/getegid/fork/exec*/\_exit, setenv/unsetenv/mkstemp/realpath, sleep/usleep, getopt, `environ` |
 | `errno.h` | each libc's own numbers, plus ENOTDIR EISDIR EPIPE ECHILD E2BIG ESRCH EPERM ENOTEMPTY ENAMETOOLONG EXDEV EROFS ENOTTY (cc65: 19-32; LLVM-MOS: Linux values). `strerror` knows all of them |
 | `sys/types.h` | `pid_t` `ssize_t` (int), `off_t` (long), `mode_t` (unsigned) ... |
-| `sys/stat.h` | `struct stat` + ProDOS extras (`st_ptype`, `st_auxtype`, `st_access`, `st_storage`); stat/lstat/fstat/mkdir/chmod/umask/chown/lchown (A2-701 ENOSYS stubs) |
-| `utime.h` | `struct utimbuf`, utime/utimes (A2-701 ENOSYS stubs) |
+| `sys/stat.h` | `struct stat` + ProDOS extras (`st_ptype`, `st_auxtype`, `st_access`, `st_storage`); stat/lstat/fstat/mkdir/chmod/umask/chown/lchown (Phase 4b VFS, A2-732; ENOSYS on stock kernels) |
+| `utime.h` | `struct utimbuf`, utime/utimes (Phase 4b VFS, A2-732; ENOSYS on stock kernels) |
 | `pwd.h`/`grp.h` | `struct passwd`/`struct group`, getpwnam/getpwuid/getgrnam/getgrgid + set/get/end iteration over /etc/passwd + /etc/group (A2-705; static results) |
 | `sys/wait.h` | wait/waitpid, `WIFEXITED` & co. (Linux status layout) |
 | `sys/ioctl.h` | `struct winsize`, `TIOCGWINSZ`, `ioctl()` over `SYS_TTYGEO` |
@@ -71,17 +71,27 @@ device S_IFBLK, file S_IFREG with the size from GET_EOF. No times or type.
 **mkdir** creates a ProDOS subdirectory (the mode is ignored). **rmdir**
 checks that the path is a directory (ENOTDIR) and maps ProDOS's refusal to
 destroy a non-empty directory to ENOTEMPTY. **unlink** = DESTROY (it also
-removes an empty directory; POSIX would refuse). **rename** = RENAME (same
-directory only in ProDOS). **chmod** maps 0400 to read and 0200 to
-write/rename/destroy in the access byte. **umask** does nothing (returns
-022). **access** derives from the stat mode.
-**ENOSYS stubs (A2-701).** `link`, `symlink`, `readlink`, `chown`, `lchown`,
-`utime` and `utimes` are declared in `<unistd.h>`/`<sys/stat.h>`/`<utime.h>`
-with POSIX prototypes but currently fail with `ENOSYS` (per-call objects
-`common/stub_*.c`, 0 B for non-callers). `sync` is a void no-op stub;
-`/bin/sync` pairs it with best-effort `fsync`. ProDOS has no links or
-owners, and these become real when Phase 3b lands `VFS_SETATTR`/`RENAME`
-(a2-696); userland already handles the `ENOSYS` diagnostic paths
+removes an empty directory; POSIX would refuse). **umask** does nothing
+(returns 022). **access** derives from the stat mode.
+
+**Phase 4b VFS wiring (A2-732, lab patch 0024).** `rename`, `chmod`,
+`chown`, `lchown`, `utime` and `utimes` try the Bank-59 syscalls first
+(`SYS_VRENAME` 33 cross-directory; `SYS_VSETATTR` 32 with `VSA_M_*` mask
+bits for mode/uid/gid/mtime; wrappers `maux_vrename`/`maux_vsetattr`/
+`maux_cutover` in `common/vfs_sys.c`, 0 B for non-callers). `rename` and
+`chmod` fall back transparently to the ProDOS MLI paths when the kernel
+answers `ENOSYS` (stock/pre-0024) or `MLIE_NOVOL` (path not on a VFS
+mount); the ProDOS `chmod` mapping is 0400→read, 0200→write/rename/
+destroy in the access byte. `chown`/`lchown` honour `(uid_t)-1`/
+`(gid_t)-1` as leave-unchanged (mask bit clear) and have no MLI fallback;
+`utime`/`utimes` resolve NULL times via `time(NULL)`. On stock kernels
+all of them fail cleanly with `ENOSYS`, preserving the old stub behavior.
+
+**ENOSYS stubs (A2-701, remaining).** `link`, `symlink` and `readlink`
+are declared with POSIX prototypes but still fail with `ENOSYS`
+(per-call objects `common/stub_*.c`, 0 B for non-callers). `sync` is a
+void no-op stub; `/bin/sync` pairs it with best-effort `fsync`. ProDOS
+has no links; userland handles the `ENOSYS` diagnostic paths
 (`ln`/`readlink`/`chown`/`touch` print “operation not supported”).
 
 

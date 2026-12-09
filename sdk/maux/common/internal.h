@@ -64,6 +64,33 @@ void maux_env_sync_cc65(void);
 #define SYS_SLPUNTIL 26
 #define SYS_KSTAT   29
 #define SYS_POLL    30
+/* Lab patch 0024 (A2-721/A2-732, inc/sc.proc.equ): CSEG handlers in the
+ * LC-resident cutseg; stub twins answer ERR_NOSYS ($E2) on kernels whose
+ * manifest lacks the segment, and the dispatch entries do not exist at
+ * all pre-0024. All three return ENOSYS cleanly through maux_fail. */
+#define SYS_CUTOVER   31
+#define SYS_VSETATTR  32
+#define SYS_VRENAME   33
+
+/* SYS_VSETATTR parm block (14 bytes): {pcount=6, path(2), mask, mode(2),
+ * uid(2), gid(2), mtime(4 LE)}. Path offset matches MLI_PATHLO so the
+ * kernel's PCPY_MLI_PATH slot copy works unmodified; the path itself is
+ * length-prefixed (maux_mkpath), like every fs.c MLI path. */
+#define VSA_PCOUNT    6
+#define VSA_OFF_MASK  3
+#define VSA_OFF_MODE  4
+#define VSA_OFF_UID   6
+#define VSA_OFF_GID   8
+#define VSA_OFF_MTIME 10
+#define VSA_BLOCK_LEN 14
+/* SYS_VRENAME parm block (6 bytes): {pcount=2, old(2), new(2), pad} --
+ * MLI-RENAME-shaped (offsets match MLI_PATHLO/MLI_NPATHLO). */
+#define VRN_PCOUNT    2
+#define VRN_BLOCK_LEN 6
+/* MLIE_NOVOL ($45, inc/mli.const.equ): CSEG_SA/CSEG_RN answer this when no
+ * VFS mount serves the path -- the "try ProDOS instead" signal for the
+ * fs.c fallbacks. Maps to ENOENT in osmaperrno.c. */
+#define MLI_ERR_NOVOL 0x45
 
 #define FDST_PIPE_R 1
 #define FDST_PIPE_W 2

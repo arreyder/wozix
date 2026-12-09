@@ -23,6 +23,33 @@ unsigned __fastcall__ maux_syscall_a(unsigned char call, void *parm);
  * have no exact errno, so check this for them. */
 unsigned char maux_oserror(void);
 
+/* Phase 4b VFS-native metadata/rename (lab patch 0024, A2-732): wrappers
+ * for SYS_VSETATTR (32) and SYS_VRENAME (33) in vfs_sys.o (linked only by
+ * binaries that call them), plus SYS_CUTOVER (31). On a stock/pre-0024
+ * kernel every call fails cleanly with ENOSYS. Path arguments are taken
+ * as ordinary C strings; the length-prefixed wire encoding is internal.
+ *
+ * maux_vsetattr applies the fields named by a.mask (VSA_M_* bits) to the
+ * Minix file at a.path. Unmasked fields are ignored by the engine but
+ * the 14-byte wire block always carries every field. */
+#define VSA_M_MODE  1
+#define VSA_M_UID   2
+#define VSA_M_GID   4
+#define VSA_M_MTIME 8
+struct maux_vsetattr {
+    const char *path;
+    unsigned int mask;    /* VSA_M_* bits */
+    unsigned int mode;    /* VSA_M_MODE */
+    unsigned int uid;     /* VSA_M_UID */
+    unsigned int gid;     /* VSA_M_GID */
+    unsigned long mtime;  /* VSA_M_MTIME, seconds */
+};
+int maux_vsetattr(const struct maux_vsetattr *a);
+/* Cross-directory VFS rename (Bank-59 VFS_RENAME $0A). */
+int maux_vrename(const char *from, const char *to);
+/* Retire ProDOS and switch to the VFS image (SYS_CUTOVER, no parm). */
+int maux_cutover(void);
+
 #define MAUX_ERR_NOMEM  0xE0
 #define MAUX_ERR_INVAL  0xE1
 #define MAUX_ERR_NOSYS  0xE2

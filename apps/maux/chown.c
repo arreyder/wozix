@@ -6,9 +6,9 @@
  * Owner/group may be numeric ids or names resolved through the SDK
  * pwd/grp database (A2-705; the numeric/spec core stays in
  * chown_core.h, whose text parsers the host tests still exercise).
- * chown(2) is the SDK
- * ENOSYS stub (A2-701) until the VFS grows a setattr path (Phase 3b), so
- * this tool reports "operation not supported" per file today.
+ * chown(2) is real since A2-732 (SYS_VSETATTR, Phase 4b): it works on
+ * Minix paths and reports ENOSYS only on stock/pre-0024 kernels, which
+ * this tool surfaces as "operation not supported" per file.
  * Exit: 0 ok, 1 any file failed, 2 usage/unknown user or group.
  */
 #include <errno.h>

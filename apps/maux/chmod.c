@@ -5,10 +5,10 @@
  *
  * Mode is octal ("0755", "644") or symbolic ("u+x", "go-w", "a=r",
  * comma-separated); see chmod_core.h. Each file is stat()ed, the new mode
- * computed, then chmod(2) applied. On ProDOS "/" the SDK chmod maps only
- * the read/write access bits, so x/s/t bits are silently dropped there;
- * ENOSYS/EPERM/ENOTSUP from chmod(2) is reported as a clean diagnostic
- * (the Minix root will honour the full mode once VFS_SETATTR lands).
+ * computed, then chmod(2) applied. Since A2-732 the SDK chmod tries
+ * SYS_VSETATTR first (full mode bits on a Minix root, Phase 4b) and
+ * falls back to the ProDOS access-byte mapping on "/" paths and stock
+ * kernels; ENOSYS/EPERM/ENOTSUP from chmod(2) is a clean diagnostic.
  * Exit: 0 ok, 1 any file failed, 2 usage.
  */
 #include <errno.h>

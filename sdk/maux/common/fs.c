@@ -1,6 +1,7 @@
 /* Path calls for maux programs: mkdir, rmdir, chdir, getcwd, unlink,
  * rename, access, chmod, umask, isatty, dup. Each is one ProDOS MLI call
- * (or two) through maux. */
+ * (or two) through maux, except rename/chmod which try the Phase 4b VFS
+ * syscalls first and fall back to MLI (A2-732). */
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -107,6 +108,14 @@ char *getcwd(char *buf, size_t size)
 int rename(const char *from, const char *to)
 {
     unsigned char e;
+    /* Phase 4b (A2-732): VFS-native cross-directory rename first. On a
+     * stock/pre-0024 kernel (ENOSYS) or a non-VFS path (MLIE_NOVOL) the
+     * legacy ProDOS MLI_RENAME below is the transparent fallback. */
+    if (maux_vrename(from, to) == 0)
+        return 0;
+    e = OSERROR;
+    if (e != MAUX_ERR_NOSYS && e != MLI_ERR_NOVOL)
+        return -1;              /* errno already set by maux_vrename */
     if ((e = maux_mkpath(maux_path, from)) != 0 || (e = maux_mkpath(path2, to)) != 0)
         return maux_fail(e);
     parm[0] = 2;
@@ -133,7 +142,22 @@ int access(const char *name, int mode)
 /* ProDOS access byte: $80 destroy, $40 rename, $02 write, $01 read. */
 int chmod(const char *name, mode_t mode)
 {
+    struct maux_vsetattr a;
     unsigned char g[18], e;
+    /* Phase 4b (A2-732): VFS-native setattr first (full mode bits on a
+     * Minix root). ENOSYS (stock kernel) or MLIE_NOVOL (ProDOS path)
+     * falls through to the legacy GETINFO/SETINFO mapping below. */
+    a.path = name;
+    a.mask = VSA_M_MODE;
+    a.mode = mode;
+    a.uid = 0;
+    a.gid = 0;
+    a.mtime = 0;
+    if (maux_vsetattr(&a) == 0)
+        return 0;
+    e = OSERROR;
+    if (e != MAUX_ERR_NOSYS && e != MLI_ERR_NOVOL)
+        return -1;              /* errno already set by maux_vsetattr */
     if ((e = maux_mkpath(maux_path, name)) != 0)
         return maux_fail(e);
     g[0] = 10;

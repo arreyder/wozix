@@ -4,8 +4,9 @@
  *   touch [-c] path...
  *
  * Missing files are created empty (0644) unless -c is given. Existing
- * files get their times set to now via utime(2); that is an SDK ENOSYS
- * stub (A2-701), so touch prints a one-time create-only note and leaves
+ * files get their times set to now via utime(2) -- real since A2-732
+ * (SYS_VSETATTR) on Minix paths; on a stock/pre-0024 kernel utime is
+ * ENOSYS, so touch prints a one-time create-only note and leaves
  * existing files unchanged (missing files are still created).
  * Exit 0, 1 on any failure, 2 usage.
  */
