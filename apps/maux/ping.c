@@ -31,10 +31,14 @@
 #include "ping_fmt.h"
 
 /* A2-698: minimum tick budget for one reply. The host's lead-in and pacing
- * are real time while an unthrottled emulator runs the guest clock far
- * faster, so the old one-interval (60 tick) wait expired long before the
- * reply was written to the tap. The scan still returns on the first match. */
-#define PING_REPLY_WAIT_MIN 7200L
+ * are real time while the harness runs the guest clock ~14x faster, so the
+ * old one-interval (60 tick) wait expired long before the reply was written
+ * to the tap. A2-713 keeps a full margin over the a2slipd's four spaced
+ * copies (the last lands near 20 guest seconds), and 1800 ticks (30 guest s)
+ * also leaves room for a miss inside the harness's 600 s guest run: A2-709's
+ * 7200-tick misses alone consumed the budget and cut the smoke's tail checks
+ * off. The scan still returns on the first match. */
+#define PING_REPLY_WAIT_MIN 1800L
 
 static volatile sig_atomic_t stop;
 

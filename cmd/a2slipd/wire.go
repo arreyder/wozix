@@ -37,11 +37,23 @@ func serveBridge(rw io.ReadWriter, p *slipbridge.Peer) error {
 
 // The Apple's reply window: its own write() is still draining when the frame
 // reaches us, and the card's receive register is one byte deep. A lead-in
-// lets that finish, and a second copy lands intact even if the first does not
+// lets that finish, and later copies land intact even when earlier ones do not
 // (A2-694; see ServeWith).
+//
+// A2-713: two copies were not enough. The run's disk-image tap showed every
+// frame the host built reached the guest's serial path (rx+CRC equals the
+// physical copies), but byte-level loss inside a copy only ever failed the
+// CRC -- the longer the frame, the likelier it died, and the 73-byte DNS
+// reply failed in all 8 copies across four boots while 32-byte ICMP replies
+// often survived. The guest services its 6551 between long kernel stretches
+// (tap/disk writes, scan storms), so each copy is an independent lottery:
+// four copies spaced 200 ms apart give the short and the long reply the same
+// odds, and the wider lead clears the request's own tap write. The total
+// spread stays inside the tools' 1800-tick reply windows at the harness's
+// ~14x guest/real clock.
 const (
-	replyLeadIn = 100 * time.Millisecond
-	replyCopies = 2
+	replyLeadIn = 200 * time.Millisecond
+	replyCopies = 4
 )
 
 func slipbridgeNewTunPump(link, tun io.ReadWriter, p *slipbridge.Peer) *slipbridge.TunPump {

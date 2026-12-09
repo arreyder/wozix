@@ -23,7 +23,7 @@
 /* A2-698: how long to keep re-scanning the tap for the reply. The host
  * answers in real time while an unthrottled emulator runs the guest clock
  * far faster, so one immediate read never saw it. */
-#define NSL_REPLY_WAIT_TICKS 7200UL
+#define NSL_REPLY_WAIT_TICKS 1800UL  /* A2-713: match ping.c (see its budget note) */
 
 static int read_file(const char *path, char *buf, int cap)
 {
