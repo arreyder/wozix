@@ -1,7 +1,7 @@
-From 2715ec02a44001e16c076e3cc1c22fdf45b2c8db Mon Sep 17 00:00:00 2001
+From a88bf33b45b516ab9959d4ebc27f7a37ebd26b35 Mon Sep 17 00:00:00 2001
 From: Agent 4 <agent-4@wozix.invalid>
 Date: Wed, 9 Dec 2026 11:27:30 -0600
-Subject: [PATCH 01/11] kernel: LC COMMON cutover segment + SYS_CUTOVER (lab
+Subject: [PATCH 01/12] kernel: LC COMMON cutover segment + SYS_CUTOVER (lab
  A2-707 WIP)
 
 ---
@@ -623,10 +623,10 @@ index a3f42fb..1eb6e45 100644
 2.53.0
 
 
-From 1cd647489c54476533e7642eab252babc25a96d1 Mon Sep 17 00:00:00 2001
+From 34f3f8e51e022421db33b2b54b642121fd7b5f48 Mon Sep 17 00:00:00 2001
 From: Agent 4 <agent-4@wozix.invalid>
 Date: Wed, 9 Dec 2026 11:28:49 -0600
-Subject: [PATCH 02/11] kernel: CSEG quiesce branch reach fix (lab A2-707 WIP)
+Subject: [PATCH 02/12] kernel: CSEG quiesce branch reach fix (lab A2-707 WIP)
 
 ---
  src/kernel/cutseg.s | 6 ++++--
@@ -653,10 +653,10 @@ index a49b621..3be14e3 100644
 2.53.0
 
 
-From 9f69b747084e1e59f3093c5572e20e4b88f314f2 Mon Sep 17 00:00:00 2001
+From fa80f3591fa64657fe8ffd2d523387b9538d0428 Mon Sep 17 00:00:00 2001
 From: Agent 4 <agent-4@wozix.invalid>
 Date: Wed, 9 Dec 2026 11:35:04 -0600
-Subject: [PATCH 03/11] kernel: CSEG VFS_SYNC far-branch reach fix (lab A2-707
+Subject: [PATCH 03/12] kernel: CSEG VFS_SYNC far-branch reach fix (lab A2-707
  WIP)
 
 ---
@@ -687,10 +687,10 @@ index 3be14e3..8e6547b 100644
 2.53.0
 
 
-From be9c97d9b8152b08e80cd38352eb37f7b193fed8 Mon Sep 17 00:00:00 2001
+From c0ba74252aee5bd3e1660e3c597bb1b9833c72df Mon Sep 17 00:00:00 2001
 From: Agent 4 <agent-4@wozix.invalid>
 Date: Wed, 9 Dec 2026 11:47:03 -0600
-Subject: [PATCH 04/11] kernel: merged KSEG_LD3 loader, KSEG-tail snapshot
+Subject: [PATCH 04/12] kernel: merged KSEG_LD3 loader, KSEG-tail snapshot
  cells (lab A2-707 WIP)
 
 ---
@@ -907,10 +907,10 @@ index 8e88093..94dfa7e 100644
 2.53.0
 
 
-From c8836ec1436f9ee782ff4a30d47752675ebc6a45 Mon Sep 17 00:00:00 2001
+From 9d84039e382dd005ce9653ba4ef049cba1ef3c89 Mon Sep 17 00:00:00 2001
 From: Agent 4 <agent-4@wozix.invalid>
 Date: Wed, 9 Dec 2026 11:48:35 -0600
-Subject: [PATCH 05/11] kernel: regen ledger for merged loader (lab A2-707 WIP)
+Subject: [PATCH 05/12] kernel: regen ledger for merged loader (lab A2-707 WIP)
 
 ---
  docs/KLEDGER-TABLE.md | 74 ++++++++++++++++++++++++++++++++-----------
@@ -1076,10 +1076,10 @@ index 8704dcd..01e6a48 100644
 2.53.0
 
 
-From b00a966a1c5deac53ba951083a41d10a2f13502c Mon Sep 17 00:00:00 2001
+From cfb9f94c0269f4e533315ffbec24a41d21d9a7c8 Mon Sep 17 00:00:00 2001
 From: Agent 4 <agent-4@wozix.invalid>
 Date: Wed, 9 Dec 2026 11:55:51 -0600
-Subject: [PATCH 06/11] kernel: check_modules twins, hw.equ MAXPG home, 64-col
+Subject: [PATCH 06/12] kernel: check_modules twins, hw.equ MAXPG home, 64-col
  wrap (lab A2-707 WIP)
 
 ---
@@ -1172,10 +1172,10 @@ index b52da7a..cf16471 100644
 2.53.0
 
 
-From 6cd9de1ebbd298e6487739252e31b22caeded5c5 Mon Sep 17 00:00:00 2001
+From 7c2e4b090e4e676750afd42594d2eef67a97028f Mon Sep 17 00:00:00 2001
 From: Agent 4 <agent-4@wozix.invalid>
 Date: Wed, 9 Dec 2026 12:04:21 -0600
-Subject: [PATCH 07/11] kernel: KERNEL_FLAT name for cutseg (lab A2-707)
+Subject: [PATCH 07/12] kernel: KERNEL_FLAT name for cutseg (lab A2-707)
 
 ---
  scripts/check_librel.py | 4 ++++
@@ -1200,10 +1200,10 @@ index 2db82c6..62a7c01 100644
 2.53.0
 
 
-From 2664530bce3902cfd817a623b93e7517f6af0b5f Mon Sep 17 00:00:00 2001
+From 2cc328a64d19e30fda464935828c49cc68abd54e Mon Sep 17 00:00:00 2001
 From: Agent 4 <agent-4@wozix.invalid>
 Date: Wed, 9 Dec 2026 12:13:05 -0600
-Subject: [PATCH 08/11] kernel: regen ledger for final cutseg (lab A2-707)
+Subject: [PATCH 08/12] kernel: regen ledger for final cutseg (lab A2-707)
 
 ---
  docs/KLEDGER-TABLE.md | 2 +-
@@ -1226,10 +1226,10 @@ index 01e6a48..4d076e5 100644
 2.53.0
 
 
-From 9d592ca6d9d2da5b1fc4570cab928495083a7fb8 Mon Sep 17 00:00:00 2001
+From 62afad7a4b4b2214678786a9ebd53a3573570783 Mon Sep 17 00:00:00 2001
 From: Agent 4 <agent-4@wozix.invalid>
 Date: Wed, 9 Dec 2026 12:22:09 -0600
-Subject: [PATCH 09/11] kernel: argfile fallback for long kernel links (lab
+Subject: [PATCH 09/12] kernel: argfile fallback for long kernel links (lab
  A2-707)
 
 ---
@@ -1270,10 +1270,10 @@ index 1a4179b..940536c 100644
 2.53.0
 
 
-From 297a467813ceea36b1abd6233dadd483cc5e46b7 Mon Sep 17 00:00:00 2001
+From b7688e3abd42b32be01b868f09292e39e9d2c4fe Mon Sep 17 00:00:00 2001
 From: Agent 4 <agent-4@wozix.invalid>
 Date: Wed, 9 Dec 2026 12:41:59 -0600
-Subject: [PATCH 10/11] kernel: docs/CSEG.md, MEMMAP LC rows (lab A2-707)
+Subject: [PATCH 10/12] kernel: docs/CSEG.md, MEMMAP LC rows (lab A2-707)
 
 ---
  docs/CSEG.md   | 140 +++++++++++++++++++++++++++++++++++++++++++++++++
@@ -1446,10 +1446,10 @@ index b2f4601..ccf3082 100644
 2.53.0
 
 
-From 4407f645db614236c3f2375021290a1284da7a79 Mon Sep 17 00:00:00 2001
+From 8f03f33b5825de88a3ff43326a828217e5ddedc6 Mon Sep 17 00:00:00 2001
 From: Agent 6 <agent-6@wozix.invalid>
 Date: Wed, 9 Dec 2026 13:51:33 -0600
-Subject: [PATCH 11/11] kernel: gate the cutover IRQ restore behind SYS_CUTOVER
+Subject: [PATCH 11/12] kernel: gate the cutover IRQ restore behind SYS_CUTOVER
  (A2-724 B1+B2)
 
 timer.s MAIN_IRQ_SHIM: three NOPs at the CSEG_RSTS slot replace the
@@ -1698,6 +1698,508 @@ index e0d78ce..a415e84 100644
              jsr   K_SERIRQ_CL     ;apple2-lab 0005: a 6551 IRQ
              bcs   :c800           ;SSC alone; reclaim C800
              lda   K_TIMER_MODE
+-- 
+2.53.0
+
+
+From 482b1e4b4c04edc66f0cd7ef0ec14c8e32f4155c Mon Sep 17 00:00:00 2001
+From: Agent 6 <agent-6@wozix.invalid>
+Date: Wed, 9 Dec 2026 14:47:00 -0600
+Subject: [PATCH 12/12] kernel: load the cutover segment on first SYS_CUTOVER
+ (A2-727)
+
+The native LC common $E000-$FEFF is ProDOS's resident code for
+the whole pre-cutover era (its $E000-$E0FF kernel page measured
+live); 0023's boot-time CSEG load clobbered it and the A2-724
+boot parked after the shell prompt. CSEG now loads on the first
+SYS_CUTOVER call: kdisp entry 31 -> CSEG_ENTER (procdev.s, 5 B
+at the freed boot-load call site, flat) -> KSEG_CALL ->
+CSEG_STAGE (cutstage.s, KSEG segment, 14 B: KSEG_LD3 load, pop
+the KSEG_CALL resume frame, tail-jump $E000). CSEG_CUT restores
+LCBANK2_RAM on entry (the KSEG_CALL window leaves $C083
+selected). KSEG_RELOAD loads KSEG+LSEG only. Flat stays 34,790 B;
+KSEG_END $DFF7 < IPCELLs $DFFE; CSEG 257 B (2 pages). New
+CSEG_ENTER twin in procdevs.s + check_modules KNOWN_DUPLICATES.
+Docs (CSEG.md, MEMMAP.md) and the ledger regenerated.
+---
+ Makefile                 |  2 +-
+ docs/CSEG.md             | 27 ++++++++++++++++++--------
+ docs/KLEDGER-TABLE.md    | 38 ++++++++++++++++++++----------------
+ docs/MEMMAP.md           |  2 +-
+ scripts/check_librel.py  |  3 +++
+ scripts/check_modules.py |  4 ++++
+ src/bin/make.s           |  5 +++--
+ src/kernel/cutseg.s      | 26 ++++++++++++++++++-------
+ src/kernel/cutstage.s    | 42 ++++++++++++++++++++++++++++++++++++++++
+ src/kernel/kdisp.s       | 16 ++++++++-------
+ src/kernel/procdev.s     | 28 +++++++++++++++++----------
+ src/kernel/procdevs.s    |  6 ++++++
+ src/test/playtest.s      |  5 +++++
+ 13 files changed, 151 insertions(+), 53 deletions(-)
+ create mode 100644 src/kernel/cutstage.s
+
+diff --git a/Makefile b/Makefile
+index ff77465..cdf1e8e 100644
+--- a/Makefile
++++ b/Makefile
+@@ -2011,7 +2011,7 @@ PLAYTEST_DEPS    := $(SRC)/test/playtest.s $(SRC)/test/playtestb.s \
+                      $(SRC)/kernel/mouse.s $(SRC)/kernel/timer.s \
+                      $(SRC)/kernel/byelaunch.s $(SRC)/kernel/kdevblk.s \
+                      $(SRC)/kernel/kbye.s $(SRC)/kernel/loopseg.s \
+-                     $(SRC)/kernel/cutseg.s \
++                     $(SRC)/kernel/cutstage.s $(SRC)/kernel/cutseg.s \
+                      $(KERNEL_PROC_MODS)
+ 
+ # ONE recipe produces all four files and it must run ONCE. GNU make 3.81
+diff --git a/docs/CSEG.md b/docs/CSEG.md
+index 251f550..6af4ca7 100644
+--- a/docs/CSEG.md
++++ b/docs/CSEG.md
+@@ -12,8 +12,9 @@ Flat `MAUXPLAY.SYSTEM` ended $A7E6 against `PT_HOLD` $A7E8: 2 B
+ free. The Phase 4 wrappers (SETATTR/RENAME downcalls, P13 port)
+ need 4 flat table bytes alone, so the kernel first reclaims the
+ $D000-$FFFF ProDOS resident (~10-12 KiB): quiesce, copy/verify
+-the LC image already loaded at boot, switch LC-RAM read, stamp
+-the MLI entry so further MLI calls fail clean. Point of no
++the LC image loaded for this call (cutstage.s's CSEG_STAGE),
++switch LC-RAM read, stamp the MLI entry so further MLI calls
++fail clean. Point of no
+ return is the checksum gate (head AND tail magic), not the
+ switch.
+ 
+@@ -21,8 +22,14 @@ switch.
+ 
+ `src/kernel/cutseg.s`, assembled under `org CSEG_ORG` ($E000,
+ `inc/mm.hw.equ`) as playtest.s's second segment (CSEG_LOW ..
+-CSEG_END), split to `MAUXPLAY_CSEG` by `scripts/split_kseg.py`,
+-loaded at boot by `KSEG_LD3` (procdev.s) beside KSEG/LSEG.
++CSEG_END), split to `MAUXPLAY_CSEG` by `scripts/split_kseg.py`.
++**NOT loaded at boot (A2-727):** the native LC common
++$E000-$FEFF is ProDOS's resident code until the switch (its
++$E000-$E0FF kernel page measured live; LANGUAGE-CARD.md's
++task-#11 finding generalized), so the file loads on the FIRST
++SYS_CUTOVER call -- `CSEG_ENTER` (procdev.s, kdisp entry 31)
++selects the segment bank via `KSEG_CALL` and `CSEG_STAGE`
++(cutstage.s, KSEG-resident) runs the flat loader to $E000.
+ Loaded bytes stay below $FF00: the vector page is never
+ overwritten -- $FF58's $60 and the vector table stay exactly
+ what ProDOS left.
+@@ -104,10 +111,14 @@ not enforcement (Phase 4 plan sec 4 risk, unchanged).
+ 
+ ## The loader (KSEG_LD3, procdev.s)
+ 
+-The merged third-load stage: one routine loads KSEG, CSEG and
+-LSEG (the old KSEG_ONE called back into `KSEG_LOAD`, which PBY
+-also calls directly -- the merge deleted the fork). CSEG is
+-capped by `CSEG_MAXPG` (31 pages, `$E000-$FEFF`; lives in
++The merged load stage: one routine serves every segment load
++(the old KSEG_ONE called back into `KSEG_LOAD`, which PBY also
++calls directly -- the merge deleted the fork). `KSEG_RELOAD`
++loads KSEG and LSEG at boot; CSEG is NOT loaded there (A2-727)
++-- `CSEG_STAGE` (cutstage.s, KSEG-resident) calls the same
++loader on the first SYS_CUTOVER, reached from `CSEG_ENTER` via
++`KSEG_CALL`, whose read-RAM + write-enable ($C083) is exactly
++what the copy stores need. CSEG is capped by `CSEG_MAXPG` (31 pages, `$E000-$FEFF`; lives in
+ `mm.hw.equ` because procdev.s references it -- nas-librel
+ refuses cross-module EQUATEs, the shared-include rule).
+ `split_kseg.py` asserts the ceiling: a segment crossing the
+diff --git a/docs/KLEDGER-TABLE.md b/docs/KLEDGER-TABLE.md
+index 6ef026b..d046a03 100644
+--- a/docs/KLEDGER-TABLE.md
++++ b/docs/KLEDGER-TABLE.md
+@@ -3,17 +3,17 @@
+ GENERATED by `make kledger` (scripts/kledger.py).  Do not edit: `make check-kledger` regenerates it and fails on any difference.
+ A kernel change regenerates it with one command and the diff rides in the commit.
+ 
+-Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 33723 listing rows.  Every emitted byte is attributed; the sums below equal the files on disk (scripts/kledger.py header: the exhaustiveness contract).
++Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 33793 listing rows.  Every emitted byte is attributed; the sums below equal the files on disk (scripts/kledger.py header: the exhaustiveness contract).
+ 
+ ## Sections
+ 
+ | section | bytes | on disk |
+ |---|---:|---|
+ | flat | 34790 | MAUXPLAY.SYSTEM |
+-| kseg | 3049 | MAUXPLAY_KSEG (3072 B, 256-padded) |
+-| cseg | 254 | MAUXPLAY_CSEG (256 B, 256-padded) |
++| kseg | 3063 | MAUXPLAY_KSEG (3072 B, 256-padded) |
++| cseg | 257 | MAUXPLAY_CSEG (512 B, 256-padded) |
+ | lseg | 2045 | MAUXPLAY_LSEG (2048 B, 256-padded) |
+-| total | 40138 | |
++| total | 40155 | |
+ 
+ ## Section flat: 34790 B
+ 
+@@ -21,8 +21,8 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 33723 listing rows.  Ev
+ 
+ | kind | bytes | share |
+ |---|---:|---:|
+-| code | 31654 | 91.0% |
+-| data | 1034 | 3.0% |
++| code | 31652 | 91.0% |
++| data | 1036 | 3.0% |
+ | storage | 1909 | 5.5% |
+ | pad | 193 | 0.6% |
+ 
+@@ -43,7 +43,7 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 33723 listing rows.  Ev
+ | module | bytes | code | data | storage | pad |
+ |---|---:|---:|---:|---:|---:|
+ | src/test/playtestb.s | 1699 | 1443 | 251 | 5 | 0 |
+-| src/kernel/procdev.s | 1587 | 1430 | 41 | 116 | 0 |
++| src/kernel/procdev.s | 1587 | 1428 | 43 | 116 | 0 |
+ | src/kernel/procfd2.s | 1483 | 1483 | 0 | 0 | 0 |
+ | src/kernel/procfile3.s | 1477 | 1463 | 0 | 14 | 0 |
+ | src/kernel/tty9.s | 1377 | 1333 | 31 | 13 | 0 |
+@@ -1142,7 +1142,9 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 33723 listing rows.  Ev
+ | 49 | src/kernel/procdev.s | KSEG_CALL | code |
+ | 22 | src/kernel/procdev.s | K_BOOTPFX | storage |
+ | 16 | src/kernel/procdev.s | K_MNT | storage |
+-| 24 | src/kernel/procdev.s | KSEG_RELOAD | code |
++| 19 | src/kernel/procdev.s | KSEG_RELOAD | code |
++| 3 | src/kernel/procdev.s | CSEG_ENTER | code |
++| 2 | src/kernel/procdev.s | CSEG_ENTER | data |
+ | 39 | src/kernel/procdev.s | KSEG_LD3 | code |
+ | 65 | src/kernel/procdev.s | KSEG_BOOT | code |
+ | 2 | src/kernel/procdev.s | K_VFSVEC | data |
+@@ -1256,13 +1258,13 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 33723 listing rows.  Ev
+ | 280 | src/test/playtestb.s | VC_SUITE | code |
+ | 57 | src/test/playtestb.s | VC_CKSUM | code |
+ 
+-## Section kseg: 3049 B
++## Section kseg: 3063 B
+ 
+ ### by kind
+ 
+ | kind | bytes | share |
+ |---|---:|---:|
+-| code | 2920 | 95.8% |
++| code | 2934 | 95.8% |
+ | data | 16 | 0.5% |
+ | storage | 113 | 3.7% |
+ | pad | 0 | 0.0% |
+@@ -1271,7 +1273,7 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 33723 listing rows.  Ev
+ 
+ | family | members | bytes | share |
+ |---|---|---:|---:|
+-| other kernel | every other src/kernel module | 3049 | 100.0% |
++| other kernel | every other src/kernel module | 3063 | 100.0% |
+ 
+ ### by module
+ 
+@@ -1280,6 +1282,7 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 33723 listing rows.  Ev
+ | src/kernel/kdevblk.s | 1997 | 1949 | 0 | 48 | 0 |
+ | src/kernel/kbye.s | 643 | 643 | 0 | 0 | 0 |
+ | src/kernel/byelaunch.s | 409 | 328 | 16 | 65 | 0 |
++| src/kernel/cutstage.s | 14 | 14 | 0 | 0 | 0 |
+ 
+ ### by label (listing order)
+ 
+@@ -1321,15 +1324,16 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 33723 listing rows.  Ev
+ | 65 | src/kernel/kdevblk.s | TTK_CARRY | code |
+ | 242 | src/kernel/kdevblk.s | PRC_TTYGEO_SG | code |
+ | 69 | src/kernel/kdevblk.s | PCASE_MASK | code |
++| 14 | src/kernel/cutstage.s | CSEG_STAGE | code |
+ 
+-## Section cseg: 254 B
++## Section cseg: 257 B
+ 
+ ### by kind
+ 
+ | kind | bytes | share |
+ |---|---:|---:|
+-| code | 249 | 98.0% |
+-| data | 5 | 2.0% |
++| code | 252 | 98.1% |
++| data | 5 | 1.9% |
+ | storage | 0 | 0.0% |
+ | pad | 0 | 0.0% |
+ 
+@@ -1337,19 +1341,19 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 33723 listing rows.  Ev
+ 
+ | family | members | bytes | share |
+ |---|---|---:|---:|
+-| other kernel | every other src/kernel module | 254 | 100.0% |
++| other kernel | every other src/kernel module | 257 | 100.0% |
+ 
+ ### by module
+ 
+ | module | bytes | code | data | storage | pad |
+ |---|---:|---:|---:|---:|---:|
+-| src/kernel/cutseg.s | 254 | 249 | 5 | 0 | 0 |
++| src/kernel/cutseg.s | 257 | 252 | 5 | 0 | 0 |
+ 
+ ### by label (listing order)
+ 
+ | bytes | module | label | kind |
+ |---:|---|---|---|
+-| 172 | src/kernel/cutseg.s | CSEG_CUT | code |
++| 175 | src/kernel/cutseg.s | CSEG_CUT | code |
+ | 1 | src/kernel/cutseg.s | CSEG_CUT | data |
+ | 33 | src/kernel/cutseg.s | CSEG_DEC1 | code |
+ | 17 | src/kernel/cutseg.s | CSEG_IRQWRAP | code |
+diff --git a/docs/MEMMAP.md b/docs/MEMMAP.md
+index ccf3082..af64222 100644
+--- a/docs/MEMMAP.md
++++ b/docs/MEMMAP.md
+@@ -262,7 +262,7 @@ or it must not be installed while `K_VFSVEC` is live.
+ |---|---:|---|
+ | `$D000-$DFFF` bank 1 | 4096 | unallocated -- headroom for kernel code overflow (not needed by V1's estimated footprint, see sec 1.3) |
+ | `$D000-$DFFF` bank 2 | 4096 | **NO LONGER unallocated (docs/KSEG.md, 2026-09-27)**: `$D000-$D0FF` is ProDOS's own bank-ID byte (untouched); `$D100-$D3FF` is the QUIT window / `bye` resident (docs/BYE.md); `$D400-$DFFF` (3072 B) is the kernel cold segment (docs/KSEG.md) -- code reloaded from `/BASIC/KSEG` on every boot and after every tenant return, selected via `$C083` (`LCBANK1_RAM`) and left write-enabled the same way as bank 1 above; `$DFFE-$DFFF` (KSEG free tail) hold the cutover IRQ wrapper's RAMRD/RAMWRT snapshot bytes (`IPCELL_RD`/`IPCELL_RW`, docs/CSEG.md, A2-707) -- KSEG growth past `$DFFE` must relocate them |
+-| `$E000-$FEFF` (LC common) | 7936 | **NO LONGER unallocated (docs/CSEG.md, A2-707)**: the kernel COMMON cutover segment -- `cutseg.s`, up to 31 pages (`CSEG_MAXPG`; 230 B in MAUXPLAY), loaded at boot by `KSEG_LD3` beside KSEG/LSEG, no `$C08x` selects ever (visible under either `$D`-bank select). Holds `CSEG_CUT` (SYS_CUTOVER 31), the `$FFFE`/`$03FE` IRQ wrapper + restore pair, and head/tail verify magic. Loaded bytes stay below `$FF00`: the vector page (`$FF58` `$60` included) is never overwritten. Still also houses the reset-time init trampoline (small, see below) if kernel code segments A-C run short |
++| `$E000-$FEFF` (LC common) | 7936 | **NO LONGER unallocated (docs/CSEG.md, A2-707)**: the kernel COMMON cutover segment -- `cutseg.s`, up to 31 pages (`CSEG_MAXPG`; ~257 B in MAUXPLAY), loaded on the FIRST SYS_CUTOVER call (`CSEG_ENTER`/`CSEG_STAGE`, KSEG-resident -- NOT at boot: ProDOS owns this region pre-switch, A2-727), no `$C08x` selects ever (visible under either `$D`-bank select). Holds `CSEG_CUT` (SYS_CUTOVER 31), the `$FFFE`/`$03FE` IRQ wrapper + restore pair, and head/tail verify magic. Loaded bytes stay below `$FF00`: the vector page (`$FF58` `$60` included) is never overwritten. Still also houses the reset-time init trampoline (small, see below) if kernel code segments A-C run short |
+ | `$FF00-$FFFF` | 256 | main's own hardware vector page. **Not a process-style `$FFxx` stub** -- main is never entered via `JSR $FF00` or a bank-switch IRQ door; it is already "home". Holds only the 6-byte hardware vector table (`$FFFA-$FFFF`: NMI/RESET/IRQ) pointing directly into kernel code segments A-C, plus whatever cold-boot trampoline gets the LC RAM-read/write state and `curbank`/`$C073=0` initialized before the flat kernel code runs. Byte-exact stub content is task #3's deliverable; this page's *shape* (vector table only, no register-frame dance) is fixed here because main never receives the two-door trapframe protocol that process banks do |
+ 
+ Main's LC is not counted in the flat-RAM budget below -- it is genuinely
+diff --git a/scripts/check_librel.py b/scripts/check_librel.py
+index 62a7c01..52f2f91 100644
+--- a/scripts/check_librel.py
++++ b/scripts/check_librel.py
+@@ -203,6 +203,9 @@ KERNEL_FLAT = {
+     # segment (org CSEG_ORG, after KSEG before LSEG); an ordinary
+     # `put` module like loopseg above, staged flat by nas-librel.
+     'cutseg': 'KCSEG',
++    # A2-727: the SYS_CUTOVER load stage, a `put` module inside the
++    # KSEG block (cutstage.s); staged flat the same way.
++    'cutstage': 'KCUTSTG',
+ }
+ assert len(set(KERNEL_FLAT.values())) == len(KERNEL_FLAT), \
+     'kernel flat-name collision'
+diff --git a/scripts/check_modules.py b/scripts/check_modules.py
+index 0042215..fd4d359 100644
+--- a/scripts/check_modules.py
++++ b/scripts/check_modules.py
+@@ -162,6 +162,10 @@ KNOWN_DUPLICATES = {
+     # procdevs.s refusal/rts twins for every other manifest. Same
+     # real/stub split as VFS_HOOK above; no manifest puts both.
+     'CSEG_CUT', 'CSEG_RESTST',
++    # A2-727: CSEG_ENTER, the SYS_CUTOVER entry -- procdev.s
++    # (play, CSEG_ENTER's KSEG_CALL trampoline) vs procdevs.s
++    # (refusal). Same real/stub split as CSEG_CUT above.
++    'CSEG_ENTER',
+ }
+ 
+ # Existing violations, recorded rather than hidden. Each entry is test
+diff --git a/src/bin/make.s b/src/bin/make.s
+index 6209176..90fc697 100644
+--- a/src/bin/make.s
++++ b/src/bin/make.s
+@@ -75,8 +75,9 @@
+ *-- 20,480 (2026-09-13, the roster) -> 28,672 (2026-09-14, the
+ *-- nas graph's per-piece rules) -> 24,576 (2026-09-18, macros:
+ *-- the file shrank and the arena bought MK_DEPBUF with the
+-*-- difference).
+-MK_TXTSZ    equ   22528     ;makefile text held whole, RAW
++*-- difference) -> 22,656 (A2-727, the cut-stage module: the
++*-- self-rebuild MAKEFILE went 22,536 B against 22,526 usable).
++MK_TXTSZ    equ   22656     ;makefile text held whole, RAW
+ *-- 224 -> 240 on 2026-09-13 (the as graph reached 225 rules) ->
+ *-- 192 on 2026-09-18, a REDUCTION: two inference rules replace
+ *-- the 512 assembly rules the nas graph used to spell out, so
+diff --git a/src/kernel/cutseg.s b/src/kernel/cutseg.s
+index 0871fda..bce876e 100644
+--- a/src/kernel/cutseg.s
++++ b/src/kernel/cutseg.s
+@@ -2,10 +2,13 @@
+ * cutseg.s -- the LC COMMON cutover segment (A2-707, docs/
+ * CSEG.md). Assembled under org CSEG_ORG ($E000) as playtest.s's
+ * second segment (CSEG_LOW .. CSEG_END), split to MAUXPLAY_CSEG
+-* by split_kseg.py, loaded at boot by KSEG_RELOAD beside KSEG/
+-* LSEG. Loaded bytes must stay below $FF00 (the vector page is
+-* never overwritten -- $FF58's $60 and the vector table stay
+-* exactly what ProDOS left).
++* by split_kseg.py. NOT loaded at boot (A2-727): the native LC
++* common $E000-$FEFF is ProDOS's resident code until the switch,
++* so the file loads on the first SYS_CUTOVER call (cutstage.s's
++* CSEG_STAGE, KSEG-resident, reached via procdev.s CSEG_ENTER).
++* Loaded bytes must stay below $FF00 (the vector page is never
++* overwritten -- $FF58's $60 and the vector table stay exactly
++* what ProDOS left).
+ *
+ * Rules (KSEG.md rules 1-9, common variant): no ALTZP flips (1);
+ * no $C08x selects at all -- common is visible under either
+@@ -20,9 +23,11 @@
+ * exit like PRC_RET_OK_A/PRC_FAIL_A) to its caller (6); never
+ * touch $D000-$D3FF bank 2, $D000-$D0FF either bank, or
+ * $FF00-$FFFF (7); no self-modifying code (8); flat callers
+-* reach this file through kdisp.s entry 31 (SYS_CUTOVER) and
+-* the $FFFE vector -- both unbanked addresses, so no KSEG_CALL-
+-* style trampoline is ever needed (9, common variant).
++* reach this file through kdisp.s entry 31 (SYS_CUTOVER --
++* CSEG_ENTER's KSEG_CALL trampoline: the segment is not resident
++* before the switch, A2-727) and, post-switch, the $FFFE vector
++* (a common address, visible under either $D-bank) (9, common
++* variant plus the one entry trampoline).
+ *
+ * Clobbers: A/X/Y per routine contract; P_OBJ is saved and
+ * restored by CSEG_CUT. K_NOSWITCH is set across quiesce and
+@@ -47,6 +52,13 @@ CSEG_MAGIC  equ   $C5E6         ;head+tail self-magic (verify)
+ * -- while K_IBF_INUSE is nonzero or K_CLSERR is stale, and
+ * -- passes a close/flush MLI error through unchanged).
+ CSEG_CUT
++* -- A2-727: entry is through CSEG_ENTER's KSEG_CALL trampoline
++* -- (the segment loads on this call). KSEG_CALL ran with
++* -- LCBANK1_RAM = $C083 selected and CSEG_STAGE popped its
++* -- resume frame, so the steady bank must come back HERE,
++* -- before the first flat call, or every flat callee below
++* -- would run under the segment bank.
++            lda   LCBANK2_RAM
+ * -- the Minix side first (VFS works pre-switch; VFS_GO sets
+ * -- K_NOSWITCH and VSEG_REQ clears it, so the switch lock is
+ * -- taken explicitly AFTER the sync for a deterministic
+diff --git a/src/kernel/cutstage.s b/src/kernel/cutstage.s
+new file mode 100644
+index 0000000..2d60f5a
+--- /dev/null
++++ b/src/kernel/cutstage.s
+@@ -0,0 +1,42 @@
++*---------------------------------------------------------------
++* cutstage.s -- the SYS_CUTOVER file-load stage (A2-727), the
++* KSEG-resident half of the entry. It exists because the native
++* LC COMMON $E000-$FEFF is ProDOS's resident code for the whole
++* pre-cutover era (measured off a booted play image: $E000-$E0FF
++* is its kernel page -- LANGUAGE-CARD.md's task-#11 finding
++* generalized), so 0023's as-built boot-time load of CSEG
++* clobbered live ProDOS code: the A2-724 boot reached the shell
++* and then parked in the tick/console path. The cutover segment
++* may exist in the common region only from the cutover on, so
++* the file is loaded HERE, on the first SYS_CUTOVER call. The
++* flat caller (procdev.s CSEG_ENTER, kdisp.s entry 31) reaches
++* this through the standard KSEG_CALL bank select, whose read
++* RAM + write-enable is also what the loader's copy stores need.
++*
++* Rules: the KSEG nine, ordinary variant. No $C08x select here
++* (KSEG_CALL already has LCBANK1_RAM = $C083 selected; the
++* common region is visible under it). KSEG_LD3 is the flat
++* loader and halts on a missing or short file -- exactly the
++* contract the old boot-time load had. No magic check here:
++* the CSEG_CUT body verifies head AND tail itself, the same
++* second gate as before.
++*
++* The two pops remove the resume address KSEG_CALL pushed (its
++* own rts would otherwise restore the bank and return into
++* CSEG_ENTER, and this stage never returns); after them the
++* stack is the original syscall context, which CSEG_CUT's own
++* PRC_RET_OK_A/PRC_FAIL_A tails unwind. CSEG_CUT re-selects
++* LCBANK2_RAM first thing, restoring the steady bank before any
++* flat call.
++*
++* Tail: jmp CSEG_ORG = CSEG_CUT's first byte (CSEG_LOW == the
++* org), i.e. the loaded file's own entry.
++*---------------------------------------------------------------
++CSEG_STAGE
++            lda   #>CSEG_ORG
++            ldx   #CSEG_MAXPG
++            ldy   #'C'
++            jsr   KSEG_LD3
++            pla
++            pla
++            jmp   CSEG_ORG
+diff --git a/src/kernel/kdisp.s b/src/kernel/kdisp.s
+index a25610e..676c9bf 100644
+--- a/src/kernel/kdisp.s
++++ b/src/kernel/kdisp.s
+@@ -96,7 +96,7 @@ K_DISP_LO
+             dfb   <PRC_NET
+             dfb   <PRC_KSTAT
+             dfb   <PRC_POLL
+-            dfb   <CSEG_CUT
++            dfb   <CSEG_ENTER
+ K_DISP_HI
+             dfb   >PRC_SPAWN
+             dfb   >PRC_EXIT
+@@ -128,9 +128,11 @@ K_DISP_HI
+             dfb   >PRC_NET
+             dfb   >PRC_KSTAT
+             dfb   >PRC_POLL
+-* -- A2-707: the handler lives in the LC cutover segment
+-* -- (cutseg.s, playtest.s only); every other manifest links
+-* -- procdevs.s's refusal twin instead (module choice, the
+-* -- KSEG_BOOT precedent -- a hole would vector through
+-* -- whatever byte pair follows the table).
+-            dfb   >CSEG_CUT
++* -- A2-707/A2-727: the handler is CSEG_ENTER (procdev.s,
++* -- playtest.s only): CSEG_STAGE, KSEG-resident, loads the
++* -- cutover segment on the FIRST call -- never at boot, because
++* -- the native LC common is ProDOS's until the switch. Every
++* -- other manifest links procdevs.s's refusal twin instead
++* -- (module choice, the KSEG_BOOT precedent -- a hole would
++* -- vector through whatever byte pair follows the table).
++            dfb   >CSEG_ENTER
+diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
+index 94dfa7e..759377a 100644
+--- a/src/kernel/procdev.s
++++ b/src/kernel/procdev.s
+@@ -311,20 +311,28 @@ KSEG_RELOAD
+             ldx   #KSEG_MAXPG
+             ldy   #'K'
+             jsr   KSEG_LD3
+-*-- the play-only low segment (docs/LOOP-S1.md) and the LC
+-*-- COMMON cutover segment (A2-707, docs/CSEG.md): same
+-*-- prefix with the tag letter swapped -- KSEG_SUB below
+-*-- shares the swap+load+restore so the third file costs one
+-*-- call site, not a second copy of the block.
++*-- the play-only low segment (docs/LOOP-S1.md): same prefix
++*-- with the tag letter swapped. The CSEG (cutover) segment is
++*-- deliberately NOT loaded here (A2-727): the native LC common
++*-- $E000-$FEFF is ProDOS's resident code for the whole
++*-- pre-cutover era, and 0023's boot-time load clobbered it
++*-- (the A2-724 root cause). It loads on the first SYS_CUTOVER
++*-- call via CSEG_ENTER/CSEG_STAGE below.
+             lda   #>LSEG_ORG
+             ldx   #LSEG_MAXPG
+             ldy   #'L'
+             jsr   KSEG_LD3
+-            lda   #>CSEG_ORG
+-            ldx   #CSEG_MAXPG
+-            ldy   #'C'
+-*-- fall through into KSEG_LD3 (saves the third call+return;
+-*-- the body's own rts returns to KSEG_RELOAD's caller).
++            rts
++
++*-- CSEG_ENTER -- SYS_CUTOVER's flat half (kdisp.s entry 31).
++*-- KSEG_CALL selects the segment bank -- read RAM +
++*-- WRITE-ENABLE ($C083) -- which is exactly the window
++*-- CSEG_STAGE's loader stores need; the flat resume address
++*-- KSEG_CALL pushes is popped by CSEG_STAGE before it
++*-- tail-jumps, so the cutover's own PRC_RET_OK_A/PRC_FAIL_A
++*-- tails unwind to the original syscall context.
++CSEG_ENTER  jsr   KSEG_CALL
++            da    CSEG_STAGE
+ 
+ *-- KSEG_LD3 -- load K_BOOTPFX with its file tag letter
+ *-- replaced (Y: 'K' KSEG, 'L' LSEG, 'C' CSEG -- the tag sits
+diff --git a/src/kernel/procdevs.s b/src/kernel/procdevs.s
+index 8ffcfbf..eeef271 100644
+--- a/src/kernel/procdevs.s
++++ b/src/kernel/procdevs.s
+@@ -141,6 +141,12 @@ PRC_TTYGEO  jmp   PRC_DEVLIST        ;ERR_NOSYS, shared
+ * -- image that puts the shared table).
+ CSEG_CUT    jmp   PRC_DEVLIST        ;ERR_NOSYS, shared
+ 
++* -- CSEG_ENTER -- the SYS_CUTOVER entry's flat twin (A2-727):
++* -- kdisp.s's shared table names it in every manifest; without
++* -- a KSEG segment to stage the cutover from, the syscall
++* -- refuses exactly like CSEG_CUT above.
++CSEG_ENTER  jmp   PRC_DEVLIST        ;ERR_NOSYS, shared
++
+ * -- CSEG_RESTST -- the IRQ restore's stub twin (A2-707): no
+ * -- cutover segment here, so nothing was ever saved -- plain
+ * -- rts (MAIN_IRQ_SHIM then runs exactly as before).
+diff --git a/src/test/playtest.s b/src/test/playtest.s
+index 1eb6e45..9fc78c1 100644
+--- a/src/test/playtest.s
++++ b/src/test/playtest.s
+@@ -191,6 +191,11 @@ KSEG_LOW
+ * -- the segment 2026-09-27 -- see src/kernel/kdevblk.s's own
+ * -- header for the full audit against the nine segment rules.
+             put   ../kernel/kdevblk.s
++* -- A2-727: the SYS_CUTOVER load stage (cutstage.s). It needs
++* -- the segment bank's write-enable to stage the cutover file
++* -- into the common region, which KSEG_CALL provides; it lives
++* -- here so the flat image does not pay for it.
++            put   ../kernel/cutstage.s
+ KSEG_END
+ * -- CSEG (A2-707, docs/CSEG.md): the LC COMMON cutover
+ * -- segment, $E000-$FEFF, laid down CONTIGUOUSLY after the
 -- 
 2.53.0
 
