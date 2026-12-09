@@ -30,7 +30,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 stage_preflight_env "$ROOT" || exit 1
 
 STAGE=0
-LABEL="A2-664 M6 tools + service + observability + diagnostics pack + mktemp/libtui on the Phase 3a RW line (b59 0001-0009)"
+LABEL="A2-675 68 tools: M6 set + service + observability + diagnostics + mktemp/libtui + Fun & Demo batch (httpd/banner/fortune/gopher/gopherd/ask) on the Phase 3a RW line (b59 0001-0009)"
 while [ $# -gt 0 ]; do
     case "$1" in
     --stage-only) STAGE=1 ;;
@@ -59,7 +59,7 @@ say() { echo "$@" | tee -a "$LOG"; }
 # conformance programs (which are not things to run from a playground prompt).
 # The build loop is tolerant: a tool that will not build is recorded as excluded
 # rather than failing the card (A2-641 item 1).
-TOOLS="anc awk base64 bsort cbank cc cdiag dmesg evi free hexdump httpget inetd iostat iotop less logger motd msh netstat nget pdcp ping pkg rgrep seq service stat sysmon tac tar telnet timesync top ups uptime utime viaprobe vidmode vmstat host hostname lsslot lsblk nc sscstat ramtest blkbench mktemp tuidemo jq bc netd ifconfig route nslookup a2dump crond crontab clear xhello xsysmon"
+TOOLS="anc awk base64 bsort cbank cc cdiag dmesg evi free hexdump httpget inetd iostat iotop less logger motd msh netstat nget pdcp ping pkg rgrep seq service stat sysmon tac tar telnet timesync top ups uptime utime viaprobe vidmode vmstat host hostname lsslot lsblk nc sscstat ramtest blkbench mktemp tuidemo jq bc netd ifconfig route nslookup a2dump crond crontab clear xhello xsysmon httpd banner fortune gopher gopherd ask"
 EXCLUDE="bankbench cattest cfile chello cmemstress cpipeleak cpipeatom cpoll cposix cposix2 cproc cstdio ctcp ctrunc"
 
 say "== 1. patched kernel (third_party/patches/maux) =="
@@ -180,7 +180,7 @@ say "  ETC/RC.CONF + ETC/RC.BSD + ETC/HOSTS staged"
 
 say "== 5b. on-card README (corrected what-to-try) =="
 cat > "$O/README" <<'TXT'
-MAUX PLAYGROUND CARD  (A2-641)
+MAUX PLAYGROUND CARD  (A2-675)
 
 unit 1  the patched maux play volume: the M6 tools in BIN/, the BSD service
         manager in BIN/SERVICE with ETC/RC.CONF + ETC/RC.BSD, utime/iotop,
@@ -262,6 +262,17 @@ WHAT TO TRY
   nslookup example.com        an A query; the host bridge resolves it
   a2dump -c 10                the last captured datagrams, one line each
                               (needs `netd -t` to capture)
+
+  httpd -p 8080               a tiny HTTP/1.0 server (+ /metrics, a
+                              Prometheus text scrape); runs under inetd too
+  banner "APPLE IIE"         a 5x7 ASCII banner (banner -w 40 HELLO)
+  fortune                     a saying from the built-in table
+  gopher <host>               browse a Gopher menu (RFC 1436); `gopher -1`
+                              dumps the raw response, a number follows an item
+  gopherd -p 70               serve a Gopher menu (/status, /fortunes, and
+                              static files under $GOPHER_ROOT)
+  ask "hello from 1983"       ask an Ollama model (OLLAMA_HOST or -H
+                              host:port, -m model; default llama3.2)
 TXT
 "$ACX" import -f -d "$UNIT1" --raw -t BIN -a 0x1000 -n README "$O/README" >/dev/null
 say "  README staged on unit 1 ($(stat -c %s "$O/README") B)"
