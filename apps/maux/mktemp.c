@@ -15,12 +15,39 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <kstat.h>
-#include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include "mktemp_core.h"
+#include "tinyfmt.h"
+
+/* Bounded string copy: like snprintf("%s") but -1 when src does not fit. */
+static int copy_str(char *dst, int cap, const char *src)
+{
+    int i = 0;
+
+    while (src[i]) {
+        if (i >= cap - 1)
+            return -1;
+        dst[i] = src[i];
+        i++;
+    }
+    dst[i] = '\0';
+    return i;
+}
+
+/* dst = a + b, bounded; -1 when it does not fit. */
+static int copy_join(char *dst, int cap, const char *a, const char *b)
+{
+    int n = copy_str(dst, cap, a);
+
+    if (n < 0)
+        return -1;
+    if (copy_str(dst + n, cap - n, b) < 0)
+        return -1;
+    return n + (int)strlen(b);
+}
 
 static unsigned long ticks(void)
 {
@@ -30,7 +57,7 @@ static unsigned long ticks(void)
 
 static void usage(void)
 {
-    fputs("usage: mktemp [-d] [-p dir] [template]\n", stderr);
+    tf_puts(2, "usage: mktemp [-d] [-p dir] [template]\n");
 }
 
 /* O_EXCL makes "the name exists" an error instead of a clobber, which is the
@@ -74,23 +101,27 @@ int main(int argc, char **argv)
     }
 
     if (given) {
-        n = snprintf(tmpl, sizeof tmpl, "%s", given);
+        n = copy_str(tmpl, (int)sizeof tmpl, given);
     } else if (dir) {
-        n = snprintf(tmpl, sizeof tmpl, "%s/tmp.XXXXXX", dir);
+        n = copy_join(tmpl, (int)sizeof tmpl, dir, "/tmp.XXXXXX");
     } else {
-        n = snprintf(tmpl, sizeof tmpl, "%s", MK_DEFAULT_TMPL);
+        n = copy_str(tmpl, (int)sizeof tmpl, MK_DEFAULT_TMPL);
     }
-    if (n < 0 || n >= (int)sizeof tmpl) {
-        fputs("mktemp: template or -p directory is too long\n", stderr);
+    if (n < 0) {
+        tf_puts(2, "mktemp: template or -p directory is too long\n");
         return 1;
     }
 
     seed = ticks() ^ ((unsigned long)getpid() << 8);
     if (!mk_try(mk_create_path, &isdir, tmpl, seed, MK_ATTEMPTS, out, sizeof out)) {
-        fprintf(stderr, "mktemp: cannot create a unique name from %s after %d attempts\n",
-                tmpl, MK_ATTEMPTS);
+        tf_puts(2, "mktemp: cannot create a unique name from ");
+        tf_puts(2, tmpl);
+        tf_puts(2, " after ");
+        tf_u32(2, (unsigned long)MK_ATTEMPTS);
+        tf_puts(2, " attempts\n");
         return 1;
     }
-    printf("%s\n", out);
+    tf_puts(1, out);
+    tf_nl(1);
     return 0;
 }

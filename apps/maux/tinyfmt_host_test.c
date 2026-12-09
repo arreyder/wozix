@@ -107,6 +107,11 @@ int main(void)
     check(tf_hex16(1, 0x00FF) == 0 && eq("00ff"), "tf_hex16 pads to four digits");
 
     reset();
+    check(tf_hex8u(1, 0xAB) == 0 && eq("AB"), "tf_hex8u is uppercase");
+    reset();
+    check(tf_hex8u(1, 0x05) == 0 && eq("05"), "tf_hex8u pads to two digits");
+
+    reset();
     check(tf_ip4(1, 198, 51, 100, 2) == 0 && eq("198.51.100.2"), "tf_ip4 prints a dotted quad");
     reset();
     check(tf_ip4(1, 0, 0, 0, 0) == 0 && eq("0.0.0.0"), "tf_ip4 prints all zeros");

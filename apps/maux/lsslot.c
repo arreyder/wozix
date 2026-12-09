@@ -9,12 +9,12 @@
  * and the RamWorks bank count come from $FBB3/$FBC0 and SYS_KSTAT.
  *
  * 0 kernel bytes: a userland probe of documented soft switches. */
-#include <stdio.h>
 #include <string.h>
 
 #include <kstat.h>
 
 #include "lsslot_core.h"
+#include "tinyfmt.h"
 
 #define FBB3 (*(volatile unsigned char *)0xFBB3)
 #define FBC0 (*(volatile unsigned char *)0xFBC0)
@@ -33,15 +33,27 @@ int main(void)
 {
     unsigned slot;
 
-    printf("CPU      65C02 (required by this maux build)\n");
-    printf("ROM      %s ($FBB3=%02X $FBC0=%02X)\n", lss_rom(FBB3, FBC0), FBB3, FBC0);
+    tf_puts(1, "CPU      65C02 (required by this maux build)\n");
+    tf_puts(1, "ROM      ");
+    tf_puts(1, lss_rom(FBB3, FBC0));
+    tf_puts(1, " ($FBB3=");
+    tf_hex8u(1, FBB3);
+    tf_puts(1, " $FBC0=");
+    tf_hex8u(1, FBC0);
+    tf_puts(1, ")\n");
     {
         struct maux_kstat_sys ks;
-        if (maux_kstat_sys(&ks) == 0)
-            printf("banks    %u total, %u free, %u lazy (SYS_KSTAT)\n",
-                   (unsigned)ks.banks_total, (unsigned)ks.banks_free, (unsigned)ks.banks_lazy);
-        else
-            puts("banks    unknown (SYS_KSTAT unavailable)");
+        if (maux_kstat_sys(&ks) == 0) {
+            tf_puts(1, "banks    ");
+            tf_u32(1, (unsigned)ks.banks_total);
+            tf_puts(1, " total, ");
+            tf_u32(1, (unsigned)ks.banks_free);
+            tf_puts(1, " free, ");
+            tf_u32(1, (unsigned)ks.banks_lazy);
+            tf_puts(1, " lazy (SYS_KSTAT)\n");
+        } else {
+            tf_puts(1, "banks    unknown (SYS_KSTAT unavailable)\n");
+        }
     }
 
     for (slot = 1; slot <= 7; ++slot) {
@@ -50,7 +62,9 @@ int main(void)
         unsigned type;
 
         if (slot == 3 && (C017 & 0x80) == 0) {
-            printf("slot %u   internal 80-column ROM (not scanned)\n", slot);
+            tf_puts(1, "slot ");
+            tf_u32(1, slot);
+            tf_puts(1, "   internal 80-column ROM (not scanned)\n");
             continue;
         }
         b05 = slot_rd(p, 5);            /* pure reads: no store cycles */
@@ -63,7 +77,11 @@ int main(void)
             unsigned char b01 = slot_rd(p, 1);  /* only inside the matched pattern */
             type = lss_classify(b01, b03, b05, b07, b0b, b0c);
         }
-        printf("slot %u   %s\n", slot, lss_name(type));
+        tf_puts(1, "slot ");
+        tf_u32(1, slot);
+        tf_puts(1, "   ");
+        tf_puts(1, lss_name(type));
+        tf_nl(1);
     }
     (void)CLRROM;                       /* any $CFFF access (even a read)
                                          * deselects a selected $C800 ROM */

@@ -89,6 +89,16 @@ static inline int tf_hex16(int fd, unsigned v)
     return tf_hex8(fd, v & 0xFF);
 }
 
+/* Two uppercase hex digits (the printf("%02X") form). */
+static inline int tf_hex8u(int fd, unsigned v)
+{
+    static const char h[] = "0123456789ABCDEF";
+
+    if (tf_putc(fd, h[(v >> 4) & 0x0F]) != 0)
+        return -1;
+    return tf_putc(fd, h[v & 0x0F]);
+}
+
 /* Left-justified field: writes s, then pads with spaces to width (never
  * truncates). This replaces printf("%-Ns", ...) without pulling in printf. */
 static inline int tf_pad(int fd, const char *s, unsigned width)

@@ -7,15 +7,15 @@
  * 0 kernel bytes: it is an ordinary maux file write. */
 #include <errno.h>
 #include <fcntl.h>
-#include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 
 #include "hostname_core.h"
+#include "tinyfmt.h"
 
 static void usage(void)
 {
-    fputs("usage: hostname [name]\n", stderr);
+    tf_puts(2, "usage: hostname [name]\n");
 }
 
 int main(int argc, char *argv[])
@@ -32,8 +32,8 @@ int main(int argc, char *argv[])
         int fd;
 
         if (!hn_valid(n)) {
-            fputs("hostname: invalid name (RFC 1123 label, 1..63 bytes of [A-Za-z0-9-],\n"
-                  "           not starting or ending with '-')\n", stderr);
+            tf_puts(2, "hostname: invalid name (RFC 1123 label, 1..63 bytes of [A-Za-z0-9-],\n"
+                       "           not starting or ending with '-')\n");
             return 1;
         }
         len = (unsigned)strlen(n);
@@ -41,11 +41,19 @@ int main(int argc, char *argv[])
         buf[len] = '\n';
         fd = open(HN_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd < 0) {
-            fprintf(stderr, "hostname: cannot write %s: %s\n", HN_PATH, strerror(errno));
+            tf_puts(2, "hostname: cannot write ");
+            tf_puts(2, HN_PATH);
+            tf_puts(2, ": ");
+            tf_puts(2, strerror(errno));
+            tf_nl(2);
             return 1;
         }
         if (write(fd, buf, (int)(len + 1u)) != (int)(len + 1u)) {
-            fprintf(stderr, "hostname: write %s failed: %s\n", HN_PATH, strerror(errno));
+            tf_puts(2, "hostname: write ");
+            tf_puts(2, HN_PATH);
+            tf_puts(2, " failed: ");
+            tf_puts(2, strerror(errno));
+            tf_nl(2);
             close(fd);
             return 1;
         }
@@ -61,11 +69,13 @@ int main(int argc, char *argv[])
             int n = (int)read(fd, raw, sizeof raw);
             close(fd);
             if (n > 0 && hn_trim(raw, (unsigned)n, out, sizeof out) > 0) {
-                puts(out);
+                tf_puts(1, out);
+                tf_nl(1);
                 return 0;
             }
         }
     }
-    puts(HN_FALLBACK);
+    tf_puts(1, HN_FALLBACK);
+    tf_nl(1);
     return 0;
 }
