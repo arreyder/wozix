@@ -310,6 +310,23 @@ $(BIN)/maux-llvm/netd.bin: apps/maux/netd.c $(MAUX_APP_HDRS) $(MAUX_NETD_HDRS) \
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Os -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/netd.c \
 	    os/maux/netd/slip_crc.c os/maux/netd/vjhc.c os/maux/netd/ipv4_core.c
+# A2-715: native PPP+TCP file-IPC daemon (PPP core + TCP core + IPv4 + VJHC;
+# no slip_crc). Same single-bank link as netd.bin above. KNOWN OVERAGE as of
+# A2-715: text+rodata+data = 46,290 B fits the 46,592 B bank, but .bss is
+# 14,947 B (total demand 61,323 B; lld reports .bss overflow 14,392 B), so
+# this link currently FAILS. Trims already applied: -Oz, TCP_MAX_CONNS=1,
+# TCP_TX_FLIGHT=256, shared scratch/frame buffers, no-stdio local formats,
+# TX VJHC compression dropped (RX decompression kept). Closing the rest
+# needs core slimming (see A2-715 report). The HOST_SIM e2e
+# (scripts/test-pppnetd-e2e.sh) proves the daemon logic live.
+$(BIN)/maux-llvm/pppnetd.bin: apps/maux/pppnetd.c $(MAUX_APP_HDRS) $(MAUX_NETD_HDRS) \
+    os/maux/netd/ppp_core.c os/maux/netd/tcp_core.c os/maux/netd/ipv4_core.c \
+    os/maux/netd/vjhc.c \
+    $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	$(MAUX_LLVM) -Oz -DTCP_MAX_CONNS=1 -DTCP_TX_FLIGHT=256 -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/pppnetd.c \
+	    os/maux/netd/ppp_core.c os/maux/netd/tcp_core.c os/maux/netd/ipv4_core.c \
+	    os/maux/netd/vjhc.c
 # A2-677: the live link dashboard formats through tinyfmt.h only, so it links
 # with MAUX_NOSTDIO=1 and no printf; -Oz keeps it well under the $0800-$BE00
 # user window.

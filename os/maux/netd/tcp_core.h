@@ -20,8 +20,12 @@
 #include "ipv4_core.h"
 
 #define TCP_MSS        256
+#ifndef TCP_MAX_CONNS
 #define TCP_MAX_CONNS  2
+#endif
+#ifndef TCP_TX_FLIGHT
 #define TCP_TX_FLIGHT  512   /* unacked+queued bytes retained per connection */
+#endif
 #define TCP_RX_RING    512   /* receive ring per connection == advertised window */
 #define TCP_HDR_MIN    20
 #define TCP_HDR_MAX    60
