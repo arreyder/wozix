@@ -18,6 +18,15 @@ mkdir -p "$ROOT/build/reports" "$ROOT/build"
 : > "$LOG"
 say() { echo "$@" | tee -a "$LOG"; }
 
+say "== tinyfmt helpers (A2-672; verdict is the exit code) =="
+gcc -std=c99 -Wall -Wextra -Werror -O2 -I "$ROOT/sdk/maux/include" \
+    -o "$ROOT/build/tinyfmt_host_test" "$ROOT/apps/maux/tinyfmt_host_test.c" 2>&1 | tee -a "$LOG"
+if "$ROOT/build/tinyfmt_host_test"; then
+    say "  tinyfmt: all helper checks passed (exit 0)"
+else
+    say "  tinyfmt: FAILED"; exit 1
+fi
+
 say "== Fun & Demo cores (gcc -std=c99 -Wall -Wextra -Werror -O2) =="
 gcc -std=c99 -Wall -Wextra -Werror -O2 -I "$ROOT/apps/maux" \
     -o "$ROOT/build/demo_core_host_test" "$ROOT/apps/maux/demo_core_host_test.c" 2>&1 | tee -a "$LOG"
