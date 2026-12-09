@@ -17,10 +17,16 @@
 # stage_preflight_env ROOT
 #   Creates build/, exports the GOFLAGS the gate stages use, defaults the Go
 #   build/module caches into the ignored build/ tree (the default GOCACHE
-#   lives under $HOME, which is read-only in the lab sandbox), and fails
-#   closed if the toolchain link is missing. Sets STAGE_PREFLIGHT_ROOT.
+#   lives under $HOME, which is read-only in the lab sandbox), links the
+#   canonical toolchain install if the gitignored link is absent (A2-701),
+#   and fails closed if it still cannot be found. Sets STAGE_PREFLIGHT_ROOT.
 stage_preflight_env() {
     STAGE_PREFLIGHT_ROOT=${1:?stage-preflight: repo root required}
+    # A2-701: provision the toolchain link ourselves before checking for
+    # it. Calling the link helper later was useless (this function failed
+    # first on a cold checkout) and every runner had to know the order;
+    # linking here makes env-first runners (all current users) just work.
+    stage_preflight_link_toolchain "$STAGE_PREFLIGHT_ROOT" || return 1
     STAGE_TOOLCHAINS="$STAGE_PREFLIGHT_ROOT/toolchains/.install"
     export GOFLAGS="${GOFLAGS:--buildvcs=false}"
     export GOCACHE="${GOCACHE:-$STAGE_PREFLIGHT_ROOT/build/gocache}"

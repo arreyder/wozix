@@ -16,8 +16,7 @@ set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 . "$ROOT/scripts/lib/stage-preflight.sh"
-stage_preflight_link_toolchain "$ROOT" || exit 1
-stage_preflight_env "$ROOT" || exit 1
+stage_preflight_env "$ROOT" || exit 1   # A2-701: env links the toolchain itself
 STAGE=0
 [ "${1:-}" = "--stage-only" ] && STAGE=1
 
