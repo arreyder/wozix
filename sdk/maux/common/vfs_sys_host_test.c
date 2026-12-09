@@ -1,5 +1,6 @@
-/* Host test for the Phase 4b SDK wiring (A2-732): vfs_sys.c wrappers,
- * fs.c chmod/rename VFS-first fallback, stub_chown.c and stub_utime.c.
+/* Host test for the Phase 4b SDK wiring (A2-732): vfs_sys.c wrappers +
+ * POSIX chmod/rename VFS-first fallback (vfs_sys.c), stub_chown.c and
+ * stub_utime.c, plus fs.c (linked because it shares maux_path).
  *
  * Compiles the SHIPPED SDK files with the host compiler against the SDK's
  * own headers, mocking maux_syscall with a scripted recorder: every call's

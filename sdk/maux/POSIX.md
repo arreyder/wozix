@@ -78,7 +78,9 @@ removes an empty directory; POSIX would refuse). **umask** does nothing
 `chown`, `lchown`, `utime` and `utimes` try the Bank-59 syscalls first
 (`SYS_VRENAME` 33 cross-directory; `SYS_VSETATTR` 32 with `VSA_M_*` mask
 bits for mode/uid/gid/mtime; wrappers `maux_vrename`/`maux_vsetattr`/
-`maux_cutover` in `common/vfs_sys.c`, 0 B for non-callers). `rename` and
+`maux_cutover` and the `rename`/`chmod` entry points in
+`common/vfs_sys.c`, 0 B for non-callers -- deliberately not in `fs.c`,
+whose every consumer would otherwise pull the wrappers). `rename` and
 `chmod` fall back transparently to the ProDOS MLI paths when the kernel
 answers `ENOSYS` (stock/pre-0024) or `MLIE_NOVOL` (path not on a VFS
 mount); the ProDOS `chmod` mapping is 0400→read, 0200→write/rename/

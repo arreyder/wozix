@@ -1,7 +1,7 @@
 /* Path calls for maux programs: mkdir, rmdir, chdir, getcwd, unlink,
- * rename, access, chmod, umask, isatty, dup. Each is one ProDOS MLI call
- * (or two) through maux, except rename/chmod which try the Phase 4b VFS
- * syscalls first and fall back to MLI (A2-732). */
+ * access, umask, isatty, dup. Each is one ProDOS MLI call (or two)
+ * through maux. rename/chmod live in vfs_sys.c (A2-732): keeping them
+ * here would make every fs.o consumer pull the Phase 4b wrappers. */
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,7 +10,6 @@
 #include "internal.h"
 
 static unsigned char parm[12];
-static unsigned char path2[65];
 
 static unsigned char pathcall(unsigned char call, unsigned char count, const char *name)
 {
@@ -105,27 +104,6 @@ char *getcwd(char *buf, size_t size)
     return buf;
 }
 
-int rename(const char *from, const char *to)
-{
-    unsigned char e;
-    /* Phase 4b (A2-732): VFS-native cross-directory rename first. On a
-     * stock/pre-0024 kernel (ENOSYS) or a non-VFS path (MLIE_NOVOL) the
-     * legacy ProDOS MLI_RENAME below is the transparent fallback. */
-    if (maux_vrename(from, to) == 0)
-        return 0;
-    e = OSERROR;
-    if (e != MAUX_ERR_NOSYS && e != MLI_ERR_NOVOL)
-        return -1;              /* errno already set by maux_vrename */
-    if ((e = maux_mkpath(maux_path, from)) != 0 || (e = maux_mkpath(path2, to)) != 0)
-        return maux_fail(e);
-    parm[0] = 2;
-    parm[1] = (unsigned char)(unsigned)maux_path;
-    parm[2] = (unsigned)maux_path >> 8;
-    parm[3] = (unsigned char)(unsigned)path2;
-    parm[4] = (unsigned)path2 >> 8;
-    return done(maux_syscall(MLI_RENAME, parm));
-}
-
 int access(const char *name, int mode)
 {
     struct stat st;
@@ -137,38 +115,6 @@ int access(const char *name, int mode)
         return -1;
     }
     return 0;
-}
-
-/* ProDOS access byte: $80 destroy, $40 rename, $02 write, $01 read. */
-int chmod(const char *name, mode_t mode)
-{
-    struct maux_vsetattr a;
-    unsigned char g[18], e;
-    /* Phase 4b (A2-732): VFS-native setattr first (full mode bits on a
-     * Minix root). ENOSYS (stock kernel) or MLIE_NOVOL (ProDOS path)
-     * falls through to the legacy GETINFO/SETINFO mapping below. */
-    a.path = name;
-    a.mask = VSA_M_MODE;
-    a.mode = mode;
-    a.uid = 0;
-    a.gid = 0;
-    a.mtime = 0;
-    if (maux_vsetattr(&a) == 0)
-        return 0;
-    e = OSERROR;
-    if (e != MAUX_ERR_NOSYS && e != MLI_ERR_NOVOL)
-        return -1;              /* errno already set by maux_vsetattr */
-    if ((e = maux_mkpath(maux_path, name)) != 0)
-        return maux_fail(e);
-    g[0] = 10;
-    g[1] = (unsigned char)(unsigned)maux_path;
-    g[2] = (unsigned)maux_path >> 8;
-    if ((e = maux_syscall(MLI_GETINFO, g)) != 0)
-        return maux_fail(e);
-    g[0] = 7;                   /* SET_FILE_INFO keeps GET_FILE_INFO's layout */
-    g[3] = (g[3] & ~0xC3) | ((mode & 0400) ? 0x01 : 0)
-           | ((mode & 0200) ? 0xC2 : 0);
-    return done(maux_syscall(MLI_SETINFO, g));
 }
 
 mode_t umask(mode_t mask)

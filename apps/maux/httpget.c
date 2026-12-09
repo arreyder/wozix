@@ -48,6 +48,13 @@ static int netd_present(void)
  * the transaction failed (status/errno set; authoritative). The reply
  * file name carries a per-process unique tag; any stale reply is
  * unlinked before the request is written. */
+/* The decoded reply. File scope (A2-732) so main can pass rep.data as
+ * the rx buffer and skip its own 2 KiB resp static: rep's lifetime
+ * (filled by netd_tcp_once, consumed by main's header scan) is exactly
+ * the span resp used to cover, and httpget needed the RAM back for the
+ * Phase 4b SDK wrappers its rename() now pulls in. */
+static netd_tcp_reply rep;
+
 static int netd_tcp_once(const char *ip, unsigned port,
                          const unsigned char *tx, int txlen,
                          unsigned char *rx, int *rxlen, int *status, int *err)
@@ -60,7 +67,6 @@ static int netd_tcp_once(const char *ip, unsigned port,
         char line[1400];
         char rbuf[4300];
     } nbuf;
-    static netd_tcp_reply rep;
     static unsigned tagseq;
     netd_req r;
     char tag[16], rpath[128];
@@ -113,7 +119,7 @@ static int netd_tcp_once(const char *ip, unsigned port,
                 *err = rep.err;
                 if (rep.status == 0) {
                     *rxlen = rep.dlen;
-                    if (rep.dlen > 0)
+                    if (rep.dlen > 0 && rx != rep.data)
                         memcpy(rx, rep.data, (size_t)rep.dlen);
                     return 1;
                 }
@@ -197,7 +203,6 @@ int main(int argc, char *argv[])
      * when a daemon is present and the host is an IPv4 literal. */
     {
         char req[NETD_TCP_TX_MAX + 1];
-        static unsigned char resp[NETD_TCP_RX_MAX];
         int resplen = 0, st = 0, er = 0, rc, txlen;
 
         txlen = snprintf(req, sizeof req, "GET %s HTTP/1.0\r\nHost: %s\r\n\r\n",
@@ -205,7 +210,7 @@ int main(int argc, char *argv[])
         if (txlen > 0 && txlen < (int)sizeof req) {
             rc = netd_tcp_once(host, (unsigned)port,
                                (const unsigned char *)req, txlen,
-                               resp, &resplen, &st, &er);
+                               rep.data, &resplen, &st, &er);
             if (rc < 0) {
                 fprintf(stderr, "httpget: connect %s:%d failed (%d)\n",
                         host, port, er);
@@ -216,7 +221,7 @@ int main(int argc, char *argv[])
                 unsigned used = 0;
                 int hs;
                 lan_hdrscan_init(&scan, hdr, sizeof hdr - 1);
-                hs = lan_hdrscan_feed(&scan, resp, (unsigned)resplen, &used);
+                hs = lan_hdrscan_feed(&scan, rep.data, (unsigned)resplen, &used);
                 hlen = scan.hlen;
                 hdr[hlen] = '\0';
                 if (hs == 1)
@@ -237,7 +242,7 @@ int main(int argc, char *argv[])
                     if (headers_only)
                         fwrite(hdr, 1, hlen, out);
                     else if (used < (unsigned)resplen)
-                        fwrite(resp + used, 1, (unsigned)resplen - used, out);
+                        fwrite(rep.data + used, 1, (unsigned)resplen - used, out);
                 } else {
                     err = 1; /* header exceeds the one-shot IPC reply (2048 B) */
                 }
