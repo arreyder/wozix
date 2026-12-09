@@ -51,6 +51,7 @@ type Stats struct {
 	RXPackets, TXPackets, RXBytes, TXBytes uint64
 	CRCErrors, Dropped, Bad                uint64
 	ICMPIn, ICMPOut, UDPIn, UDPOut, DNSIn  uint64
+	FlowOff, FlowOn                        uint64
 	Panics                                 uint64
 	VJCompressed, VJUncompressed           uint64
 }
@@ -102,8 +103,10 @@ var flowPaused int32
 // SetFlow records a raw XOFF (pause) or XON (resume) from the guest.
 func (p *Peer) SetFlow(xon bool) {
 	if xon {
+		p.stats.FlowOn++
 		atomic.StoreInt32(&flowPaused, 0)
 	} else {
+		p.stats.FlowOff++
 		atomic.StoreInt32(&flowPaused, 1)
 	}
 }

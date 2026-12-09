@@ -52,8 +52,8 @@ func serveBridge(rw io.ReadWriter, p *slipbridge.Peer) error {
 // spread stays inside the tools' 1800-tick reply windows at the harness's
 // ~14x guest/real clock.
 const (
-	replyLeadIn = 200 * time.Millisecond
-	replyCopies = 4
+	replyLeadIn = 150 * time.Millisecond
+	replyCopies = 3
 )
 
 func slipbridgeNewTunPump(link, tun io.ReadWriter, p *slipbridge.Peer) *slipbridge.TunPump {

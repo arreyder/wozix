@@ -58,9 +58,10 @@ func main() {
 	go func() {
 		<-sig
 		s := p.Stats()
-		fmt.Fprintf(os.Stderr, "a2slipd: frames=%d rx=%d tx=%d crc=%d dropped=%d icmp=%d/%d udp=%d/%d dns=%d vj=%d/%d panics=%d\n",
+		fmt.Fprintf(os.Stderr, "a2slipd: frames=%d rx=%d tx=%d crc=%d dropped=%d icmp=%d/%d udp=%d/%d dns=%d vj=%d/%d panics=%d flow=%d/%d\n",
 			s.Frames, s.RXPackets, s.TXPackets, s.CRCErrors, s.Dropped, s.ICMPIn, s.ICMPOut,
-			s.UDPIn, s.UDPOut, s.DNSIn, s.VJCompressed, s.VJUncompressed, s.Panics)
+			s.UDPIn, s.UDPOut, s.DNSIn, s.VJCompressed, s.VJUncompressed, s.Panics,
+			s.FlowOff, s.FlowOn)
 		os.Exit(0)
 	}()
 
