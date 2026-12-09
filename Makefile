@@ -308,7 +308,9 @@ $(BIN)/maux-llvm/netd.bin: apps/maux/netd.c $(MAUX_APP_HDRS) $(MAUX_NETD_HDRS) \
     os/maux/netd/slip_crc.c os/maux/netd/vjhc.c os/maux/netd/ipv4_core.c \
     $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
-	$(MAUX_LLVM) -Os -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/netd.c \
+# A2-723: NETD_NO_TCP keeps this TU on the pre-A2-715 netd_req layout
+# (payload[256], no tag) so netd.bin stays byte-identical to the EMU pin.
+	$(MAUX_LLVM) -Os -DNETD_NO_TCP -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/netd.c \
 	    os/maux/netd/slip_crc.c os/maux/netd/vjhc.c os/maux/netd/ipv4_core.c
 # A2-715: native PPP+TCP file-IPC daemon (PPP core + TCP core + IPv4 + VJHC;
 # no slip_crc). Same single-bank link as netd.bin above. Slim 65C02 build

@@ -1,0 +1,42 @@
+pass=0
+fail=0
+ok()  { echo "SMOKE3 PASS $1"; pass=$((pass + 1)); }
+bad() { echo "SMOKE3 FAIL $1 [$2]"; fail=$((fail + 1)); }
+chk() { case "$2" in *"$3"*) ok "$1" ;; *) bad "$1" "$2" ;; esac; }
+run() { out=$($@ 2>&1); echo "--- $1 ---"; echo "$out"; }
+echo "=== SMOKE3 BEGIN ==="
+echo "-- pppnetd --"
+out=$(pppnetd -t -n 1 2>&1)
+echo "--- pppnetd probe ---"; echo "$out"
+case "$out" in
+    *cannot*|*usage*|*Error*) bad pppnetd.probe "$out" ;;
+    *) ok pppnetd.probe ;;
+esac
+pppnetd -t -n 300 > /dev/null 2>&1 &
+sleep 6
+out=$(cat /mnt/MINIX/var/run/netd.conf 2>&1)
+case "$out" in *"cannot open"*) out=$(cat /var/run/netd.conf 2>&1) ;; esac
+echo "--- netd.conf ---"; echo "$out"
+chk pppnetd.conf "$out" "ip 10.77.0.2"
+run ping -c 2 10.77.0.1
+chk ping "$out" "2 received"
+run httpget http://10.77.0.1:80/
+chk httpget "$out" "minimal TCP peer"
+out=$(echo hello-ppp | nc 10.77.0.1 7 2>&1)
+echo "--- nc echo ---"; echo "$out"
+chk nc.echo "$out" "hello-ppp"
+out=$(echo x | nc 10.77.0.1 13 2>&1)
+echo "--- nc daytime ---"; echo "$out"
+chk nc.daytime "$out" "A2SLIPD DAYTIME"
+out=$(nc -z 10.77.0.1 9999 2>&1)
+rc=$?
+echo "--- nc rst ---"; echo "$out"
+if [ "$rc" != "0" ]; then ok nc.rst; else bad nc.rst "rc=0"; fi
+out=$(cat /mnt/MINIX/var/run/netd.stat 2>&1)
+case "$out" in *"cannot open"*) out=$(cat /var/run/netd.stat 2>&1) ;; esac
+echo "--- netd.stat ---"; echo "$out"
+chk pppnetd.stat "$out" "crc_errors 0"
+run ifconfig
+chk ifconfig "$out" "10.77.0.2"
+sleep 35
+echo "=== SMOKE3-DONE ok=$pass fail=$fail ==="

@@ -310,9 +310,14 @@ typedef struct {
     int kind;
     ip4_addr dst;
     unsigned id, seq, sport, dport;
+#ifdef NETD_NO_TCP
+    unsigned char payload[256];
+    int plen;
+#else
     unsigned char payload[600];
     int plen;
     char tag[16];       /* NETD_REQ_TCP reply-file tag (alnum, '_', '-') */
+#endif
 } netd_req;
 
 static inline int netd_hex_decode(const char *s, unsigned char *out, int cap)
@@ -377,6 +382,7 @@ static inline int netd_tcp_tag_ok(const char *s)
  * ~230 B. buf[len] must be a writable spare byte. Kept as a separate body
  * from netd_req_parse so each binary emits only the copy it calls: the
  * two-copy version overflowed netd.bin's RAM region. */
+#ifndef NETD_NO_TCP
 static inline int netd_req_parse_mut(char *buf, int len, netd_req *r)
 {
     char *tok[8];
@@ -437,6 +443,7 @@ static inline int netd_req_parse_mut(char *buf, int len, netd_req *r)
     }
     return 0;
 }
+#endif
 
 
 static inline int netd_req_parse(const char *line, int len, netd_req *r)
@@ -496,6 +503,7 @@ static inline int netd_req_format(const netd_req *r, char *out, int cap)
     ip4_format_dotted(r->dst, a, sizeof a);
     if (r->kind == NETD_REQ_PING)
         return snprintf(out, (size_t)cap, "ping %s %u %u\n", a, r->id, r->seq);
+#ifndef NETD_NO_TCP
     if (r->kind == NETD_REQ_TCP) {
         int n = snprintf(out, (size_t)cap, "tcp %s %u %s ", a, r->dport,
                          r->tag[0] ? r->tag : "-");
@@ -506,6 +514,7 @@ static inline int netd_req_format(const netd_req *r, char *out, int cap)
             n += snprintf(out + n, (size_t)(cap - n), "\n");
         return n;
     }
+#endif
     if (r->kind == NETD_REQ_UDP) {
         int n = snprintf(out, (size_t)cap, "udp %s %u %u ", a, r->sport, r->dport);
         int i;

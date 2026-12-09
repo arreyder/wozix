@@ -30,7 +30,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 stage_preflight_env "$ROOT" || exit 1
 
 STAGE=0
-LABEL="A2-719: 82 tools -- A2-678 set + netd/IFCONFIG/ROUTE/NSLOOKUP/A2DUMP + crond + clear/xhello/xsysmon + linkmon + Fun & Demo + Minix userland pack (13 tools) + ETC/PASSWD+GROUP on the Phase 3a RW line (b59 0001-0009)"
+LABEL="A2-723: 83 tools -- A2-719 82-tool set + pppnetd (PPP/native-TCP daemon); httpget/nc native-TCP via netd.req"
 while [ $# -gt 0 ]; do
     case "$1" in
     --stage-only) STAGE=1 ;;
@@ -59,7 +59,7 @@ say() { echo "$@" | tee -a "$LOG"; }
 # conformance programs (which are not things to run from a playground prompt).
 # The build loop is tolerant: a tool that will not build is recorded as excluded
 # rather than failing the card (A2-641 item 1).
-TOOLS="anc awk base64 bsort cbank cc cdiag dmesg evi free hexdump httpget inetd iostat iotop less logger motd msh netstat nget pdcp ping pkg rgrep seq service stat sysmon tac tar telnet timesync top ups uptime utime viaprobe vidmode vmstat host hostname lsslot lsblk nc sscstat ramtest blkbench mktemp tuidemo jq bc netd ifconfig route nslookup a2dump crond crontab clear xhello xsysmon linkmon httpd banner fortune gopher gopherd ask chmod chown ln readlink sync df fsck du touch lsx id whoami groups"
+TOOLS="anc awk base64 bsort cbank cc cdiag dmesg evi free hexdump httpget inetd iostat iotop less logger motd msh netstat nget pdcp ping pkg rgrep seq service stat sysmon tac tar telnet timesync top ups uptime utime viaprobe vidmode vmstat host hostname lsslot lsblk nc sscstat ramtest blkbench mktemp tuidemo jq bc netd ifconfig route nslookup a2dump crond crontab clear xhello xsysmon linkmon httpd banner fortune gopher gopherd ask chmod chown ln readlink sync df fsck du touch lsx id whoami groups pppnetd"
 EXCLUDE="bankbench cattest cfile chello cmemstress cpipeleak cpipeatom cpoll cposix cposix2 cproc cstdio ctcp ctrunc"
 
 say "== 1. patched kernel (third_party/patches/maux) =="
@@ -270,6 +270,10 @@ WHAT TO TRY
 
   netd -d /dev/ttya0 -t      the IP-over-serial daemon (normally started by
                               the host: play-maux.sh playground --slip)
+  pppnetd -b 9600 -t          the PPP/native-TCP daemon (peer: a2slipd -ppp);
+                              with it running, httpget/nc/ping use the
+                              native TCP path (NETD_REQ_TCP) instead of the
+                              gateway; daytime/echo/http/RST live-proven
   ifconfig                    show sl0: address, counters, VJHC ratio
   ifconfig sl0 10.77.0.2 netmask 255.255.255.0 mtu 576
   route                       the on-link subnet and the default gateway
