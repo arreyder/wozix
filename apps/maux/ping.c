@@ -2,13 +2,14 @@
  *
  *   ping [-c count] [-p port] [-i ticks] [-I | -T] host
  *
- * Two modes. With -T (or a host:port, or a name, or no netd): the classic
- * unprivileged gateway TCP-connect probe (netd CmdPing; no raw sockets,
- * no root). With -I, or automatically for a bare IP while netd state is
- * present, real ICMP Echo Requests go out through netd and the tap log is
- * watched for the matching echo reply. Default 4 probes, port 80,
- * 60 ticks (~1 s) between probes. Ctrl-C prints partial stats.
- * Exit 0 if any reply arrived, 1 if none, 2 on a usage error.
+ * Two modes. A bare host (no port) is a real unprivileged IPv4 ICMP Echo:
+ * through netd's tap path when netd is present and the host is a literal
+ * IPv4 (-I forces this), otherwise through the gateway (netd CmdPing), which
+ * resolves the name and sends the echo itself. An explicit port ("host:port"
+ * or -p) is the classic unprivileged gateway TCP-connect probe; -T forces
+ * that probe (and its default :80). No port is ever appended silently.
+ * Default 4 probes, 60 ticks (~1 s) between probes. Ctrl-C prints partial
+ * stats. Exit 0 if any reply arrived, 1 if none, 2 on a usage error.
  *
  * Uses maux_poll(0, deadline) between probes (the console fd is NOT pollable
  * on maux). Pure CLI/stats/mode logic lives in ping_fmt.h.
@@ -40,8 +41,10 @@ static void on_signal(int sig)
 static void usage(void)
 {
     fprintf(stderr, "usage: ping [-c count] [-p port] [-i ticks] [-I | -T] host\n"
+                    "  host:      real ICMP echo (gateway resolves names)\n"
+                    "  host:port: TCP-connect reachability probe\n"
                     "  -I: force ICMP echo via netd (needs a bare IPv4 address)\n"
-                    "  -T: force the gateway TCP-connect probe\n");
+                    "  -T: force the gateway TCP-connect probe (default port 80)\n");
 }
 
 /* Queue one ICMP echo request with netd and wait up to wait_ticks for the
@@ -133,10 +136,10 @@ int main(int argc, char *argv[])
 {
     const char *host = 0, *port_opt = 0;
     long count = 4, interval = 60;
-    int force_icmp = 0, force_tcp = 0, mode = PING_MODE_TCP;
+    int force_icmp = 0, force_tcp = 0, mode = PING_MODE_GATEWAY;
     char target[PING_TARGET_MAX];
     struct ping_stats st;
-    int i, n;
+    int i, n, header = 0;
 
     for (i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "-c") == 0 && i + 1 < argc)
@@ -184,7 +187,7 @@ int main(int argc, char *argv[])
             return 2;
         }
     }
-    if (ping_normalize_target(host, port_opt, target, sizeof target) != 0) {
+    if (ping_build_target(host, port_opt, force_tcp, target, sizeof target) != 0) {
         fprintf(stderr, "ping: bad target '%s'\n", host);
         return 2;
     }
@@ -192,15 +195,14 @@ int main(int argc, char *argv[])
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
     ping_stats_init(&st);
-    if (mode == PING_MODE_ICMP)
-        printf("PING %s (icmp via netd)\n", host);
-    else
-        printf("PING %s\n", target);
 
     n = (int)count;
     for (i = 0; i < n && !stop; ++i) {
         unsigned rtt = 0;
-        char line[128];
+        int ok = 0, has_ip = 0;
+        unsigned char ip4[4];
+        char from[PING_HOST_MAX], line[160];
+
         if (mode == PING_MODE_ICMP) {
             /* A fresh id per probe (tick ^ pid ^ seq): stale tap lines and
              * other ping runs cannot match our replies. */
@@ -213,18 +215,33 @@ int main(int argc, char *argv[])
                                 (unsigned)((now ^ ((unsigned long)getpid() << 8) ^ (unsigned)(i + 1) * 7919UL) & 0xFFFFu),
                                 (unsigned)(i + 1), interval);
             if (ms >= 0) {
-                ping_stats_record_ok(&st, (unsigned)ms);
-                ping_format_probe(line, sizeof line, host, (unsigned)(i + 1), 1, (unsigned)ms);
-            } else {
-                ping_stats_record_fail(&st);
-                ping_format_probe(line, sizeof line, host, (unsigned)(i + 1), 0, 0);
+                ok = 1;
+                rtt = (unsigned)ms;
             }
-        } else if (net_ping(target, &rtt) == 0) {
+            snprintf(from, sizeof from, "%s", host);
+        } else {
+            if (net_ping_ex(target, &rtt, ip4, &has_ip) == 0)
+                ok = 1;
+            if (has_ip)
+                snprintf(from, sizeof from, "%u.%u.%u.%u", ip4[0], ip4[1], ip4[2], ip4[3]);
+            else
+                snprintf(from, sizeof from, "%s", target);
+        }
+
+        if (!header) {
+            /* Print the header once the first reply reveals the resolved
+             * address, so a name shows "PING name (a.b.c.d)". */
+            char hdr[160];
+            ping_format_header(hdr, sizeof hdr, host, has_ip ? from : 0);
+            printf("%s\n", hdr);
+            header = 1;
+        }
+        if (ok) {
             ping_stats_record_ok(&st, rtt);
-            ping_format_probe(line, sizeof line, target, (unsigned)(i + 1), 1, rtt);
+            ping_format_probe(line, sizeof line, from, (unsigned)(i + 1), 1, rtt);
         } else {
             ping_stats_record_fail(&st);
-            ping_format_probe(line, sizeof line, target, (unsigned)(i + 1), 0, 0);
+            ping_format_probe(line, sizeof line, from, (unsigned)(i + 1), 0, 0);
         }
         printf("%s\n", line);
         fflush(stdout);

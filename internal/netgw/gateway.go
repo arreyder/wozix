@@ -31,6 +31,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"slices"
@@ -161,6 +162,9 @@ type Config struct {
 	// PingProbe is an optional hook (tests / a different probe); nil uses the
 	// default unprivileged TCP-connect RTT probe.
 	PingProbe func(ctx context.Context, target string) (uint16, error)
+	// ICMPProbe is an optional hook (tests) for the bare-host ICMP probe; nil
+	// uses the default unprivileged IPv4 ICMP Echo (SOCK_DGRAM/IPPROTO_ICMP).
+	ICMPProbe func(ctx context.Context, ip string) (uint16, error)
 }
 
 func (c *Config) defaults() {
@@ -1283,10 +1287,18 @@ func (g *Gateway) closeListenersLocked() {
 
 // ---- reachability probe (CmdPing) ----------------------------------------
 
-// ping answers a fail-closed reachability/RTT probe. The payload is ASCII
-// "host:port"; the default probe is an unprivileged TCP connect (immediately
-// closed) with PingTimeout as the budget, returning the connect RTT in ms.
-// Reply payload is [StSuccess, rttLo, rttHi] or a single status byte.
+// ping answers a fail-closed reachability/RTT probe.
+//
+// An explicit ASCII "host:port" is an unprivileged TCP connect (immediately
+// closed) with PingTimeout as the budget. A bare "host" (no port) is an
+// unprivileged IPv4 ICMP Echo Request/Reply: Linux admits
+// SOCK_DGRAM/IPPROTO_ICMP to any process whose group is inside
+// net.ipv4.ping_group_range, so this needs no root.
+//
+// Reply is [StSuccess, rttLo, rttHi] for a TCP probe and
+// [StSuccess, rttLo, rttHi, ip0, ip1, ip2, ip3] for ICMP (the first three
+// bytes stay backward compatible with older 3-byte parsers), or a single
+// status byte on failure.
 func (g *Gateway) ping(p []byte) []byte {
 	if !g.cfg.AllowPing {
 		return []byte{StAccessDenied}
@@ -1300,10 +1312,24 @@ func (g *Gateway) ping(p []byte) []byte {
 		}
 	}
 	target := string(p)
-	host, ps, err := net.SplitHostPort(target)
-	if err != nil || host == "" {
+
+	// A colon that separates a host and a port keeps the TCP-connect probe.
+	if host, ps, err := net.SplitHostPort(target); err == nil {
+		if host == "" || ps == "" {
+			return []byte{StInvalidDevspec}
+		}
+		return g.pingTCP(host, ps, target)
+	}
+	// A colon that is not a valid host:port (and is not an IPv6 literal we
+	// probe) is malformed; ICMP here is IPv4 only.
+	if strings.Contains(target, ":") {
 		return []byte{StInvalidDevspec}
 	}
+	return g.pingICMP(target)
+}
+
+// pingTCP is the explicit-port probe: an unprivileged connect, closed at once.
+func (g *Gateway) pingTCP(host, ps, target string) []byte {
 	port, err := strconv.Atoi(ps)
 	if err != nil || port < 1 || port > 65535 {
 		return []byte{StInvalidDevspec}
@@ -1333,6 +1359,142 @@ func (g *Gateway) ping(p []byte) []byte {
 	c.Close()
 	ms := uint16(time.Since(start) / time.Millisecond)
 	return []byte{StSuccess, byte(ms), byte(ms >> 8)}
+}
+
+// pingICMP is the bare-host probe: resolve to IPv4 and send a real ICMP Echo.
+func (g *Gateway) pingICMP(host string) []byte {
+	// Cheap pre-check before resolving. Port 80 stands in for "any port": a
+	// rule with no Ports matches every port, so a bare CIDR such as
+	// 0.0.0.0/0 admits ICMP. A host rule also passes here.
+	if !g.cfg.Policy.MayAllow(host, 80) {
+		g.mu.Lock()
+		g.stats.Denied++
+		g.mu.Unlock()
+		return []byte{StAccessDenied}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), g.cfg.PingTimeout)
+	defer cancel()
+
+	ip, err := resolveIPv4(ctx, host)
+	if err != nil {
+		return []byte{errCode(err)}
+	}
+	// The resolved address must be allowed too: a host rule admits a name
+	// only while it resolves to a public address (DNS-rebinding protection).
+	if !g.cfg.Policy.AllowAddr(host, ip, 80) {
+		g.mu.Lock()
+		g.stats.Denied++
+		g.mu.Unlock()
+		return []byte{StAccessDenied}
+	}
+
+	var ms uint16
+	if g.cfg.ICMPProbe != nil {
+		ms, err = g.cfg.ICMPProbe(ctx, ip.String())
+	} else {
+		ms, err = icmpEcho(ctx, ip)
+	}
+	if err != nil {
+		return []byte{errCode(err)}
+	}
+	b := ip.As4()
+	return []byte{StSuccess, byte(ms), byte(ms >> 8), b[0], b[1], b[2], b[3]}
+}
+
+// resolveIPv4 turns a host name or literal into one IPv4 address.
+func resolveIPv4(ctx context.Context, host string) (netip.Addr, error) {
+	if a, err := netip.ParseAddr(host); err == nil {
+		if a.Is4() {
+			return a, nil
+		}
+		if a.Is4In6() {
+			return a.Unmap(), nil
+		}
+		return netip.Addr{}, fmt.Errorf("%s: no IPv4 address", host)
+	}
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip4", host)
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	for _, a := range ips {
+		if a.Is4() {
+			return a, nil
+		}
+	}
+	return netip.Addr{}, fmt.Errorf("%s: no IPv4 address", host)
+}
+
+// icmpEcho sends one unprivileged IPv4 ICMP Echo Request and waits for the
+// matching Echo Reply, returning the RTT in milliseconds. The SOCK_DGRAM
+// IPPROTO_ICMP socket is the "ping socket" Linux grants any process in
+// net.ipv4.ping_group_range; the kernel owns the identifier.
+func icmpEcho(ctx context.Context, a netip.Addr) (uint16, error) {
+	ip4 := a.As4()
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_DGRAM, syscall.IPPROTO_ICMP)
+	if err != nil {
+		return 0, err
+	}
+	defer syscall.Close(fd)
+	sa := &syscall.SockaddrInet4{Addr: ip4}
+	pkt := makeICMPEcho(uint16(os.Getpid()&0xFFFF), 1)
+	start := time.Now()
+	if err := syscall.Sendto(fd, pkt, 0, sa); err != nil {
+		return 0, err
+	}
+	buf := make([]byte, 1500)
+	for {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		if dl, ok := ctx.Deadline(); ok {
+			remain := time.Until(dl)
+			if remain <= 0 {
+				return 0, context.DeadlineExceeded
+			}
+			tv := syscall.NsecToTimeval(remain.Nanoseconds())
+			_ = syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &tv)
+		}
+		n, from, err := syscall.Recvfrom(fd, buf, 0)
+		if err != nil {
+			if err == syscall.EAGAIN || err == syscall.EWOULDBLOCK || err == syscall.EINTR {
+				continue
+			}
+			return 0, err
+		}
+		if fa, ok := from.(*syscall.SockaddrInet4); !ok || fa.Addr != ip4 {
+			continue
+		}
+		if n >= 8 && buf[0] == 0 && buf[1] == 0 { // Echo Reply
+			return uint16(time.Since(start) / time.Millisecond), nil
+		}
+	}
+}
+
+// makeICMPEcho builds an 8-byte ICMP Echo Request header plus a small payload,
+// checksum included.
+func makeICMPEcho(id, seq uint16) []byte {
+	p := make([]byte, 16)
+	p[0] = 8 // Echo Request
+	binary.BigEndian.PutUint16(p[4:6], id)
+	binary.BigEndian.PutUint16(p[6:8], seq)
+	copy(p[8:], "a2netgw\x00")
+	binary.BigEndian.PutUint16(p[2:4], icmpChecksum(p))
+	return p
+}
+
+// icmpChecksum is the RFC 1071 Internet checksum over b.
+func icmpChecksum(b []byte) uint16 {
+	var sum uint32
+	for i := 0; i+1 < len(b); i += 2 {
+		sum += uint32(b[i])<<8 | uint32(b[i+1])
+	}
+	if len(b)%2 == 1 {
+		sum += uint32(b[len(b)-1]) << 8
+	}
+	for sum>>16 != 0 {
+		sum = (sum & 0xFFFF) + (sum >> 16)
+	}
+	return ^uint16(sum)
 }
 
 // resolve answers CmdResolve: the payload is a hostname, the reply is the

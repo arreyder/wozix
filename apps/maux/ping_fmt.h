@@ -14,8 +14,8 @@
 #define PING_HOST_MAX   64
 #define PING_TARGET_MAX 80
 
-#define PING_MODE_TCP  0    /* gateway TCP-connect probe (resolves names) */
-#define PING_MODE_ICMP 1    /* real ICMP echo via netd (bare IPs only) */
+#define PING_MODE_GATEWAY 0 /* netd CmdPing: host:port -> TCP, bare host -> ICMP */
+#define PING_MODE_ICMP    1 /* real ICMP echo via netd (bare IPs only) */
 
 /* True when pkt[0:len] is an ICMP echo reply carrying id/seq. Pure: the
  * tap-scan loop calls this per datagram. Validates the IHL before
@@ -66,10 +66,12 @@ static int ping_is_ipv4(const char *s)
     return *s == '\0';
 }
 
-/* Pick the probe mode. -I forces ICMP, -T forces TCP (both is a usage
- * error, reported as -1). An explicit port or a non-IP name always uses
- * the gateway, which is the only path that resolves names; otherwise a
- * present netd selects real ICMP echo and no ":80" is appended. */
+/* Pick the probe mode. -I forces ICMP via netd, -T forces the gateway TCP
+ * probe (both is a usage error, reported as -1). An explicit port or a
+ * non-IP name always uses the gateway, which is the only path that resolves
+ * names; a bare IPv4 with netd present uses real ICMP echo, and every other
+ * bare host goes to the gateway, which does real ICMP itself. No ":80" is
+ * ever appended implicitly. */
 static int ping_pick_mode(int force_icmp, int force_tcp, int explicit_port,
                           int is_ip, int netd_present)
 {
@@ -78,25 +80,29 @@ static int ping_pick_mode(int force_icmp, int force_tcp, int explicit_port,
     if (force_icmp)
         return PING_MODE_ICMP;
     if (force_tcp)
-        return PING_MODE_TCP;
+        return PING_MODE_GATEWAY;
     if (explicit_port)
-        return PING_MODE_TCP;
+        return PING_MODE_GATEWAY;
     if (!is_ip)
-        return PING_MODE_TCP;
-    return netd_present ? PING_MODE_ICMP : PING_MODE_TCP;
+        return PING_MODE_GATEWAY;
+    return netd_present ? PING_MODE_ICMP : PING_MODE_GATEWAY;
 }
 
-/* Normalize host [+ optional -p port] to "host:port" (default port 80).
- * Rejects empty host, whitespace/control in the host, a missing/non-numeric/
- * 0/>65535 port, "host:port" combined with a separate port, and overflow.
+/* Build the gateway target from host [+ optional -p port]. An explicit port
+ * (via ":port" or -p) yields "host:port"; a bare host is sent as-is so the
+ * gateway resolves it and does real ICMP. -T asks for the TCP probe, so it
+ * appends the default :80 (not silently: the user requested TCP). Rejects
+ * empty host, whitespace/control in the host, a missing/non-numeric/0/>65535
+ * port, "host:port" combined with a separate port, and overflow.
  * Returns 0, or -1. */
-static int ping_normalize_target(const char *host, const char *port_opt,
-                                 char *out, unsigned cap)
+static int ping_build_target(const char *host, const char *port_opt, int force_tcp,
+                             char *out, unsigned cap)
 {
     char hbuf[PING_HOST_MAX], pbuf[8];
     const char *colon;
     unsigned hlen, i;
-    long port = 80;
+    long port = 0;
+    int have_port = 0;
 
     if (!host || !*host)
         return -1;
@@ -109,6 +115,7 @@ static int ping_normalize_target(const char *host, const char *port_opt,
         port = strtol(colon + 1, &end, 10);
         if (*end != '\0' || port < 1 || port > 65535)
             return -1;
+        have_port = 1;
     } else {
         hlen = (unsigned)strlen(host);
         if (port_opt) {
@@ -116,6 +123,7 @@ static int ping_normalize_target(const char *host, const char *port_opt,
             port = strtol(port_opt, &end, 10);
             if (*end != '\0' || port < 1 || port > 65535)
                 return -1;
+            have_port = 1;
         }
     }
     if (hlen == 0 || hlen >= sizeof hbuf)
@@ -126,6 +134,16 @@ static int ping_normalize_target(const char *host, const char *port_opt,
         unsigned char c = (unsigned char)hbuf[i];
         if (c <= ' ' || c == 0x7F)
             return -1;
+    }
+    if (!have_port) {
+        if (!force_tcp) {
+            if (hlen + 1 > cap)
+                return -1;
+            memcpy(out, hbuf, hlen + 1);
+            return 0;
+        }
+        port = 80;
+        have_port = 1;
     }
     snprintf(pbuf, sizeof pbuf, "%ld", port);
     if (hlen + 1 + (unsigned)strlen(pbuf) + 1 > cap)
@@ -184,12 +202,23 @@ static unsigned ping_min_ms(const struct ping_stats *s)
     return s->rx ? s->min_ms : 0;
 }
 
-/* Per-probe line: "64 bytes from <host>: seq=N time=T ms" or a timeout line. */
-static int ping_format_probe(char *buf, unsigned cap, const char *host,
+/* Header: "PING <host>" or, once the resolved address is known and differs,
+ * "PING <host> (<ip>)" (classic Linux shape). */
+static int ping_format_header(char *buf, unsigned cap, const char *host,
+                              const char *ip)
+{
+    if (ip && *ip && strcmp(ip, host) != 0)
+        return snprintf(buf, cap, "PING %s (%s)", host, ip);
+    return snprintf(buf, cap, "PING %s", host);
+}
+
+/* Per-probe line: "64 bytes from <from>: seq=N time=T ms" or a timeout line.
+ * <from> is the resolved IPv4 when known, else the target the user named. */
+static int ping_format_probe(char *buf, unsigned cap, const char *from,
                              unsigned seq, int ok, unsigned ms)
 {
     if (ok)
-        return snprintf(buf, cap, "64 bytes from %s: seq=%u time=%u ms", host, seq, ms);
+        return snprintf(buf, cap, "64 bytes from %s: seq=%u time=%u ms", from, seq, ms);
     return snprintf(buf, cap, "Request timeout for seq=%u", seq);
 }
 

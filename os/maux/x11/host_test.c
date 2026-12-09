@@ -248,13 +248,15 @@ static void test_events(void)
 }
 
 /* ---- the loopback mock X11 server ---- */
-static void build_reply(unsigned char *rep, int *lenp)
+/* Build the success reply. `pad` appends that many extra bytes after Screen 0
+ * (a stand-in for the GLX visuals a real server sends): the Screen 0 fields
+ * still live in the 512-byte prefix, so the client must drain the tail. */
+static void build_reply(unsigned char *rep, int cap, int *lenp, int pad)
 {
     int off = 8;
-    memset(rep, 0, 256);
+    memset(rep, 0, (size_t)cap);
     rep[0] = 1;
     rep[2] = 11;
-    x11_put16(rep + 6, 88 / 4);
     x11_put32(rep + off, 11); off += 4;
     x11_put32(rep + off, 0x00400000u); off += 4;
     x11_put32(rep + off, 0x003FFFFFu); off += 4;
@@ -280,10 +282,13 @@ static void build_reply(unsigned char *rep, int *lenp)
     x11_put16(rep + off, 1); off += 2;
     off += 4;                                       /* viewport */
     rep[off++] = 0; rep[off++] = 0; rep[off++] = 24; rep[off++] = 0;
-    /* The success reply is a fixed 96 bytes: the 8-byte prefix plus 88 bytes of
-     * additional data (40 header fields + 8-byte FORMAT + 40-byte screen),
-     * which test_setup() verifies field by field. */
-    *lenp = off + 8;
+    /* off is 96: the 8-byte prefix plus 88 bytes of additional data (40 header
+     * fields + 8-byte FORMAT + 40-byte screen), verified field by field in
+     * test_setup(). `pad` then extends the tail, as a real server does. */
+    if (pad > 0)
+        memset(rep + off, 0, (size_t)pad);
+    x11_put16(rep + 6, (unsigned)((off - 8 + pad) / 4));
+    *lenp = off + pad;
 }
 
 static int read_full(int fd, unsigned char *b, int n)
@@ -298,10 +303,10 @@ static int read_full(int fd, unsigned char *b, int n)
     return got;
 }
 
-static void mock_server(int listenfd, int *status)
+static void mock_server(int listenfd, int *status, int pad)
 {
     int fd = accept(listenfd, 0, 0);
-    unsigned char buf[1024], rep[256];
+    unsigned char buf[1024], rep[4096 + 64];
     int reply_len, n;
 
     *status = 1;
@@ -313,7 +318,7 @@ static void mock_server(int listenfd, int *status)
         close(fd);
         return;
     }
-    build_reply(rep, &reply_len);
+    build_reply(rep, (int)sizeof rep, &reply_len, pad);
     if (write(fd, rep, (size_t)reply_len) != reply_len) {
         *status = 3;
         close(fd);
@@ -356,7 +361,16 @@ static void mock_server(int listenfd, int *status)
     *status = 8;
 }
 
-static void test_e2e(void)
+static void check_tag(int cond, const char *tag, const char *what)
+{
+    char msg[192];
+    snprintf(msg, sizeof msg, "%s: %s", tag, what);
+    check(cond, msg);
+}
+
+/* Drive the whole client against a mock server whose setup reply is 96 bytes
+ * plus `pad` (pad = 4000 makes a 4 KiB reply like a real Xwayland server). */
+static void test_e2e(int pad, const char *tag)
 {
     int lfd, status = 0;
     pid_t pid;
@@ -368,7 +382,7 @@ static void test_e2e(void)
     int n, i, disp, saw_expose = 0, saw_key = 0;
 
     lfd = socket(AF_INET, SOCK_STREAM, 0);
-    check(lfd >= 0, "e2e: the mock server socket");
+    check_tag(lfd >= 0, tag, "the mock server socket");
     /* Port 6000 + display is the protocol's own rule, so the test uses it too:
      * scan a few display numbers for a free one. */
     for (disp = 20; disp < 80; disp++) {
@@ -380,27 +394,27 @@ static void test_e2e(void)
             break;
     }
     if (disp == 80 || listen(lfd, 1) != 0) {
-        check(0, "e2e: no free display port for the mock server");
+        check_tag(0, tag, "no free display port for the mock server");
         return;
     }
     snprintf(display, sizeof display, "127.0.0.1:%d", disp);
     pid = fork();
     if (pid == 0) {
-        mock_server(lfd, &status);      /* the child runs the server */
+        mock_server(lfd, &status, pad); /* the child runs the server */
         _exit(status);                  /* fork does not share memory: exit code */
     }
     {
         int rc = x11_connect(&c, display, 0, 0, 0, err, sizeof err);
         char msg[320];
-        snprintf(msg, sizeof msg, "e2e: the handshake succeeds (%s: %s)", display, rc ? err : "ok");
-        check(rc == 0, msg);
+        snprintf(msg, sizeof msg, "the handshake succeeds (%s: %s)", display, rc ? err : "ok");
+        check_tag(rc == 0, tag, msg);
     }
-    check(c.setup.id_base == 0x00400000u && c.setup.root == 0x123u, "e2e: setup fields");
-    check(c.screen_w == 1024 && c.screen_h == 768, "e2e: the screen geometry");
+    check_tag(c.setup.id_base == 0x00400000u && c.setup.root == 0x123u, tag, "setup fields");
+    check_tag(c.screen_w == 1024 && c.screen_h == 768, tag, "the screen geometry");
 
     n = x11_req_create_window(req, sizeof req, x11_new_id(&c), c.setup.root, 10, 10,
                               320, 120, 1, X11_CopyFromParent, 0, 0);
-    check(n == 36 && x11_send_buf(&c, req, n) == 36, "e2e: CreateWindow is sent");
+    check_tag(n == 36 && x11_send_buf(&c, req, n) == 36, tag, "CreateWindow is sent");
 
     for (i = 0; i < 2; i++) {
         int r = x11_read_event(&c, &ev, 1000);
@@ -413,15 +427,15 @@ static void test_e2e(void)
             saw_key = 1;
         }
     }
-    check(saw_expose, "e2e: the client received Expose");
-    check(saw_key, "e2e: the client received KeyPress");
+    check_tag(saw_expose, tag, "the client received Expose");
+    check_tag(saw_key, tag, "the client received KeyPress");
     x11_close(&c);
     close(lfd);
     {
         int wstat = 0;
         waitpid(pid, &wstat, 0);
-        check(WIFEXITED(wstat) && WEXITSTATUS(wstat) == 8,
-              "e2e: the mock server saw the whole exchange");
+        check_tag(WIFEXITED(wstat) && WEXITSTATUS(wstat) == 8, tag,
+                  "the mock server saw the whole exchange");
     }
 }
 
@@ -431,7 +445,8 @@ int main(void)
     test_setup();
     test_requests();
     test_events();
-    test_e2e();
+    test_e2e(0, "e2e");
+    test_e2e(4000, "e2e 4 KiB setup reply");
     printf("x11_lite: %d checks, %d failures\n", checks, fails);
     return fails ? 1 : 0;
 }

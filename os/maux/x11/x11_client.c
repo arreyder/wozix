@@ -133,12 +133,29 @@ static int read_full(int fd, unsigned char *buf, int n, int timeout_ms)
     return n;
 }
 
+/* Consume n bytes without keeping them: a modern Xwayland/Xorg setup reply
+ * appends GLX visuals and more after Screen 0, so it can be far larger than
+ * the prefix we parse. 64-byte chunks keep the stack cost at one cache line
+ * and let any reply size (16 KiB and up) drain with 0 extra RAM. */
+static int drain(int fd, int n, int timeout_ms)
+{
+    unsigned char sink[64];
+
+    while (n > 0) {
+        int chunk = n < (int)sizeof sink ? n : (int)sizeof sink;
+        if (read_full(fd, sink, chunk, timeout_ms) != chunk)
+            return -1;
+        n -= chunk;
+    }
+    return 0;
+}
+
 int x11_connect(struct x11_conn *c, const char *display, const char *authname,
                 const unsigned char *auth, int authlen, char *err, int errcap)
 {
     unsigned char req[256], rep[512];
     char host[64];
-    int port = 0, disp = 0, n, total, hl;
+    int port = 0, disp = 0, n, hl;
 
     memset(c, 0, sizeof *c);
     c->fd = -1;
@@ -183,34 +200,32 @@ int x11_connect(struct x11_conn *c, const char *display, const char *authname,
         return -1;
     }
     hl = (int)x11_get16(rep + 6) * 4;
-    if (hl < 0 || 8 + hl > (int)sizeof rep) {
-        if (err && errcap)
-            snprintf(err, (size_t)errcap, "setup reply too large");
-        tcp_close(c->fd);
-        c->fd = -1;
-        return -1;
-    }
-    total = 8 + hl;
-    if (read_full(c->fd, rep + 8, hl, 3000) != hl) {
-        if (err && errcap)
-            snprintf(err, (size_t)errcap, "short setup reply");
-        tcp_close(c->fd);
-        c->fd = -1;
-        return -1;
-    }
     {
-        /* The success byte plus the 7-byte prefix are part of the reply the
-         * parser expects, so put the whole thing back together. */
-        unsigned char full[544];
-        if (total > (int)sizeof full)
-            total = (int)sizeof full;
-        memset(full, 0, sizeof full);
-        full[0] = 1;
-        x11_put16(full + 2, (unsigned)x11_get16(rep + 2));
-        x11_put16(full + 4, (unsigned)x11_get16(rep + 4));
-        x11_put16(full + 6, (unsigned)(hl / 4));
-        memcpy(full + 8, rep + 8, (size_t)hl);
-        if (!x11_parse_setup(full, total, &c->setup, err, errcap)) {
+        /* Keep only the ~512-byte prefix that carries the 40-byte header,
+         * the vendor string, the pixmap FORMATs and Screen 0; stream-drain
+         * whatever follows (GLX visuals on real servers) in 64-byte chunks. */
+        int body = hl;
+        int cap = (int)sizeof rep - 8;
+        int keep = body < cap ? body : cap;
+
+        if (read_full(c->fd, rep + 8, keep, 3000) != keep) {
+            if (err && errcap)
+                snprintf(err, (size_t)errcap, "short setup reply");
+            tcp_close(c->fd);
+            c->fd = -1;
+            return -1;
+        }
+        if (body > keep && drain(c->fd, body - keep, 3000) != 0) {
+            if (err && errcap)
+                snprintf(err, (size_t)errcap, "short setup reply");
+            tcp_close(c->fd);
+            c->fd = -1;
+            return -1;
+        }
+        /* The parser checks the header length against the buffer, so point
+         * it at the prefix we kept. A reply that already fits is unchanged. */
+        x11_put16(rep + 6, (unsigned)(keep / 4));
+        if (!x11_parse_setup(rep, 8 + keep, &c->setup, err, errcap)) {
             tcp_close(c->fd);
             c->fd = -1;
             return -1;

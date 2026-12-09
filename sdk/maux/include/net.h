@@ -61,8 +61,14 @@ unsigned int net_get_conn(void);
 int net_listen_poll(unsigned int id);
 /* M6 ping: unprivileged reachability probe through the gateway (CmdPing).
  * Separate net_ping.o so non-callers pay 0 B. Returns 0 and *rtt_ms on a
- * successful probe, or -1 with errno / net_error() set. */
+ * successful probe, or -1 with errno / net_error() set.
+ *
+ * The spec is sent verbatim: "host:port" is a TCP-connect probe, a bare
+ * "host" is a real ICMP Echo the gateway resolves. net_ping_ex also returns
+ * the 4 resolved IPv4 bytes (when the reply carries them) via ip4/has_ip. */
 int net_ping(const char *hostport, unsigned int *rtt_ms);
+int net_ping_ex(const char *spec, unsigned int *rtt_ms,
+                unsigned char *ip4, int *has_ip);
 /* A2-652 hostname resolution through the gateway (CmdResolve). Separate
  * net_resolve.o so non-callers pay 0 B. Fills out with the NUL-separated
  * addresses the gateway returned and returns their count (>= 1); -1 with
