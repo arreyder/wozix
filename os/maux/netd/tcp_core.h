@@ -57,9 +57,9 @@ typedef struct {
 } tcp_cfg;
 
 typedef struct {
-    int      active;
-    int      passive;        /* slot came from tcp_listen until tcp_accept */
-    int      state;          /* enum tcp_state; LISTEN slots are passive */
+    unsigned char active;
+    unsigned char passive;   /* slot came from tcp_listen until tcp_accept */
+    unsigned char state;     /* enum tcp_state; LISTEN slots are passive */
     uint32_t local_ip;
     uint32_t remote_ip;
     uint16_t local_port;
@@ -73,11 +73,10 @@ typedef struct {
     uint32_t tx_head_seq;    /* sequence of tx_buf[0] */
     uint32_t tx_sent_seq;    /* next sequence not yet transmitted */
     int      tx_len;         /* bytes retained in tx_buf */
-    int      fin_queued;     /* FIN occupies the sequence after buffered data */
-    int      fin_sent;       /* FIN sequence number has been transmitted */
+    unsigned char fin_queued; /* FIN occupies the sequence after buffered data */
+    unsigned char fin_sent;  /* FIN sequence number has been transmitted */
     uint32_t fin_seq;
-    int      syn_sent;       /* SYN at iss has been transmitted */
-    int      segs_in_flight; /* segments sent since last una advance */
+    unsigned char syn_sent;  /* SYN at iss has been transmitted */
     uint32_t rto_cur;
     int      retries;
     uint32_t rtx_deadline;   /* tick by which unacked data must be acked */
@@ -102,6 +101,8 @@ typedef struct {
     unsigned long rsts_sent;
     unsigned long retransmits;
     tcp_conn  conns[TCP_MAX_CONNS];
+    /* Shared TX assembly scratch (A2-712: hoisted off the 65C02 stack). */
+    unsigned char tx_pkt[IP4_HDR_MIN + TCP_HDR_MAX + TCP_MSS];
 } tcp_ctx;
 
 void tcp_init(tcp_ctx *t, ip4_addr local_ip, const tcp_cfg *cfg,

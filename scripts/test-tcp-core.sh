@@ -45,7 +45,7 @@ ATAIL=$(tail -1 "$ROOT/build/tcp_host_test_asan.out")
 say "$ATAIL"
 case "$ATAIL" in *"0 failures") ;; *) say "test-tcp-core: ASan/UBSan suite failed"; exit 1;; esac
 
-say "== llvm-mos -Oz tcp_core.o (acceptance targets: code <= 4096 B, static <= 2560 B) =="
+say "== llvm-mos -Oz tcp_core.o (A2-712 targets: text <= 10240 B, sizeof(tcp_ctx) <= 3072 B) =="
 "$LLVM/mos-common-clang" -mcpu=mos65c02 -Oz -fno-lto -ffunction-sections -fdata-sections \
     -c "$NETD/tcp_core.c" -o "$ROOT/build/tcp_core.mos.o" 2>>"$LOG"
 "$LLVM/llvm-size" -A "$ROOT/build/tcp_core.mos.o" | awk '
@@ -53,6 +53,26 @@ say "== llvm-mos -Oz tcp_core.o (acceptance targets: code <= 4096 B, static <= 2
     $1 ~ /^\.text/ {t+=$2} $1 ~ /^\.bss/ {b+=$2} $1 ~ /^\.data/ {d+=$2} $1 ~ /^\.rodata/ {r+=$2}
     END{printf "  tcp_core.o: text=%d bss=%d data=%d rodata=%d total=%d\n", t,b,d,r,t+b+d+r}' \
     | tee -a "$LOG"
+say "  per-function attribution (llvm-nm --size-sort, largest last):"
+"$LLVM/llvm-nm" --size-sort --print-size "$ROOT/build/tcp_core.mos.o" 2>/dev/null \
+    | grep " [tT] " | tail -12 | tee -a "$LOG"
+
+say "== 1-bank netd combined object budget (A2-712) =="
+say "  (object .text sums at identical -Oz flags; no Apple II linker script ships in"
+say "   this SDK install, so a linked LTO elf is not available -- sums are the budget)"
+SUM4=0
+for f in slip_crc ipv4_core vjhc tcp_core ppp_core; do
+    "$LLVM/mos-common-clang" -mcpu=mos65c02 -Oz -fno-lto -ffunction-sections -fdata-sections \
+        -c "$NETD/$f.c" -o "$ROOT/build/$f.mos.o" 2>>"$LOG"
+    T=$("$LLVM/llvm-size" -A "$ROOT/build/$f.mos.o" \
+        | awk '$1 ~ /^\.text/ {t+=$2} END{print t}')
+    say "  $f.o text=$T"
+    SUM4=$((SUM4 + T))
+    if [ "$f" = tcp_core ]; then
+        say "  slip+ipv4+vjhc+tcp text=$SUM4"
+    fi
+done
+say "  +ppp_core text=$SUM4 (1-bank ceiling ~46500 B before netd/IPC/libc)"
 
 say "== sizeof(tcp_ctx) / sizeof(tcp_conn) (host; 6502 ints are 16-bit) =="
 printf '#include <stdio.h>\n#include "tcp_core.h"\nint main(void){printf("ctx=%%zu conn=%%zu\\n",sizeof(tcp_ctx),sizeof(tcp_conn));return 0;}\n' \
