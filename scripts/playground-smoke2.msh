@@ -12,8 +12,12 @@ case "$out" in
     *cannot*|*usage*|*Error*) bad netd.probe "$out" ;;
     *) ok netd.probe ;;
 esac
-netd -t -n 100000 &
-ok netd
+out=$(service netd start 2>&1)
+echo "--- service netd start ---"; echo "$out"
+case "$out" in
+    *started*|*already*) ok netd ;;
+    *) bad netd "$out" ;;
+esac
 sleep 3
 echo "--- netd.dbg (probe) ---"
 cat /mnt/MINIX/var/run/netd.dbg 2>&1

@@ -336,9 +336,12 @@ int main(int argc, char **argv)
             /* Count a round whenever no byte moved -- a poll timeout, or a
              * read that returned 0. The latter would otherwise spin: a
              * readable fd that keeps returning 0 never lets -n finish. */
-            if (rounds < 0)
-                break;                 /* nothing to wait for; let the caller loop */
-            if (++round >= rounds)
+            /* rounds < 0 (no -n) means "until killed", which is what the
+             * header promises and what a service-started daemon needs: the
+             * old break here made every backgrounded netd exit after its
+             * first poll timeout, so the tools waiting on it never got a
+             * reply (A2-687). -n N still bounds the host loopback test. */
+            if (rounds >= 0 && ++round >= rounds)
                 break;
         }
     }

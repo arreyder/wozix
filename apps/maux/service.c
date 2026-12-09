@@ -36,7 +36,7 @@
 #define SVC_LOGGER "/bin/logger"
 
 /* Boot order (single pass in `boot`). */
-static const char *const service_names[] = { "vidmode", "dmesg", "timesync", "inetd", "crond" };
+static const char *const service_names[] = { "vidmode", "dmesg", "timesync", "inetd", "crond", "netd" };
 #define NSERVICES ((int)(sizeof service_names / sizeof service_names[0]))
 
 static void usage(void)
@@ -264,6 +264,11 @@ static int build_argv(const struct rc_service *s, const struct rc_conf *c,
     } else if (strcmp(s->name, "timesync") == 0) {
         av[ac++] = (char *)"timesync";
         av[ac++] = c->timesync_host[0] ? (char *)c->timesync_host : (char *)"127.0.0.1:37";
+    } else if (strcmp(s->name, "netd") == 0) {
+        /* netd parses its own flags, so it must NOT get the service-name
+         * marker the other services take as argv[1]; -t enables the tap
+         * a2dump reads (A2-687). */
+        av[ac++] = (char *)"-t";
     } else {
         av[ac++] = (char *)s->name;
     }
@@ -398,6 +403,8 @@ static int svc_enabled(const struct rc_service *s, const struct rc_conf *c)
         return c->enable_timesync;
     if (strcmp(s->name, "crond") == 0)
         return c->enable_crond;
+    if (strcmp(s->name, "netd") == 0)
+        return c->enable_netd;
     return 1;                           /* vidmode always runs */
 }
 

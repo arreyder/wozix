@@ -49,6 +49,7 @@ struct rc_conf {
     char timesync_host[RC_HOST_MAX];
     int  enable_inetd;              /* 0/1 */
     int  enable_crond;              /* 0/1, default off (A2-665) */
+    int  enable_netd;               /* 0/1, default off (A2-687) */
     char syslog_host[RC_HOST_MAX];
 };
 
@@ -107,6 +108,7 @@ static void rc_conf_defaults(struct rc_conf *c)
     c->enable_timesync = 0;
     c->enable_inetd = 0;
     c->enable_crond = 0;
+    c->enable_netd = 0;
     c->timesync_host[0] = '\0';
     c->syslog_host[0] = '\0';
 }
@@ -172,6 +174,11 @@ static int rc_conf_parse(const char *text, struct rc_conf *c)
             if (b < 0)
                 return -1;
             c->enable_inetd = b;
+        } else if (rc_ieq(key, "ENABLE_NETD")) {
+            int b = rc_bool(val);
+            if (b < 0)
+                return -1;
+            c->enable_netd = b;
         } else if (rc_ieq(key, "ENABLE_CROND")) {
             int b = rc_bool(val);
             if (b < 0)
@@ -215,6 +222,12 @@ static const struct rc_service *rc_service_lookup(const char *name)
         { "timesync", "/bin/timesync", 0, 1 },
         { "vidmode",  "/bin/vidmode",  0, 1 },
         { "crond",    "/bin/crond",    1, 0 },
+        /* A2-687: netd is a daemon like inetd, but msh's `&` never ran it
+         * from a script (the child's spawn needs the shell's heap and its
+         * stdio is the console). Starting it here goes through maux_spawn:
+         * a kernel spawn that returns the real pid, detaches stdio and
+         * reports failure synchronously. -t keeps the tap a2dump reads. */
+        { "netd",     "/bin/netd",     1, 0 },
     };
     unsigned i;
 
