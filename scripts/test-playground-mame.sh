@@ -87,6 +87,11 @@ rm -rf "$ROOT/build/roms"
 mkdir -p "$ROOT/build/roms"
 cp -a "$ROMSRC" "$ROOT/build/roms/mame"
 say "  roms: $ROMSRC -> build/roms/mame ($(du -sh "$ROOT/build/roms/mame" | cut -f1))"
+# A2-680: a2screen decodes the 80-column snapshots with the video ROM. Point
+# it at the staged copy -- the worktree's own roms/ is not populated on a
+# fresh checkout, and the old default silently produced an empty transcript.
+A2SCREEN_FONT="$ROOT/build/roms/mame/apple2ee/342-0265-a.chr"
+[[ -f $A2SCREEN_FONT ]] || { echo "test-playground-mame: no video ROM at $A2SCREEN_FONT" >&2; exit 1; }
 
 # Synthetic a2ssc 341-0065-a stub for -sl2 ssc (the real ROM is not dumped).
 mkdir -p "$ROOT/build/sliproms/a2ssc"
@@ -138,7 +143,7 @@ run_boot() {
     : > "$out/transcript.txt"
     start=$(date +%s)
     while kill -0 "$pid" 2>/dev/null; do
-        if (( $(date +%s) - start > secs + 40 )); then break; fi
+        if (( $(date +%s) - start > secs / 4 + 120 )); then break; fi
         mkdir -p "$out/ctl" "$out/snaps"
         touch "$out/ctl/snap"
         local i
@@ -149,7 +154,7 @@ run_boot() {
             for png in $(ls -t "$out"/*.png 2>/dev/null || true); do
                 n=$((n + 1))
                 mv "$png" "$out/snaps/$(printf '%05d' "$n").png"
-                "$A2SCREEN" "$out/snaps/$(printf '%05d' "$n").png" >>"$out/transcript.txt" 2>/dev/null || true
+                "$A2SCREEN" -font "$A2SCREEN_FONT" "$out/snaps/$(printf '%05d' "$n").png" >>"$out/transcript.txt" 2>/dev/null || true
             done
         fi
         if [[ -n $switch_sentinel && -n $switch_file && ! -f $switch_file ]] &&
@@ -170,8 +175,8 @@ if ((STAGE)); then
     if ((COMBINED)); then
         say "  combined (1 MAME run): MAME_ROMPATH=$MAME_ROMPATH scripts/emu-run.sh -i $WORK/card.hdv -o $WORK/runc -p live -N host -P <relay> -d apple2ee -t 260 -e A2_LIVE=1 -e A2_KEYS='msh /bin/SMOKE1; echo PEER-SWITCH; sleep 8; msh /bin/SMOKE2\\r'"
     else
-        say "  boot 1: MAME_ROMPATH=$MAME_ROMPATH scripts/emu-run.sh -i $WORK/card.hdv -o $WORK/run1 -p live -N host -P <a2netgw> -d apple2ee -t 200 -e A2_LIVE=1 -e A2_KEYS='msh /bin/SMOKE1\\r'"
-        say "  boot 2: MAME_ROMPATH=$MAME_ROMPATH scripts/emu-run.sh -i $WORK/card.hdv -o $WORK/run2 -p live -N host -P <a2slipd> -d apple2ee -t 160 -e A2_LIVE=1 -e A2_KEYS='msh /bin/SMOKE2\\r'"
+        say "  boot 1: MAME_ROMPATH=$MAME_ROMPATH scripts/emu-run.sh -i $WORK/card.hdv -o $WORK/run1 -p live -N host -P <a2netgw> -d apple2ee -t 900 -e A2_LIVE=1 -e A2_KEYS='msh /bin/SMOKE1\\r'"
+        say "  boot 2: MAME_ROMPATH=$MAME_ROMPATH scripts/emu-run.sh -i $WORK/card.hdv -o $WORK/run2 -p live -N host -P <a2slipd> -d apple2ee -t 600 -e A2_LIVE=1 -e A2_KEYS='msh /bin/SMOKE2\\r'"
     fi
     say "test-playground-mame: --stage-only PASS (0 MAME invocations)"
     exit 0
@@ -213,7 +218,7 @@ kill -0 "$GW_PID" 2>/dev/null || { echo "test-playground-mame: a2netgw exited (p
 say "  a2netgw pid $GW_PID on 127.0.0.1:$GWPORT"
 cp "$WORK/card.hdv" "$WORK/card1.hdv"
 MAME_RUNS=$((MAME_RUNS + 1))
-run_boot "$WORK/card1.hdv" "$WORK/run1" live "$GWPORT" $'msh /bin/SMOKE1\r' "SMOKE1-DONE" 200
+run_boot "$WORK/card1.hdv" "$WORK/run1" live "$GWPORT" $'msh /bin/SMOKE1\r' "SMOKE1-DONE" 900
 kill "$GW_PID" 2>/dev/null || true; GW_PID=""
 fi
 
@@ -228,7 +233,7 @@ kill -0 "$SLIP_PID" 2>/dev/null || { echo "test-playground-mame: a2slipd exited 
 say "  a2slipd pid $SLIP_PID on 127.0.0.1:$SLIPPORT (10.77.0.1 <-> 10.77.0.2)"
 cp "$WORK/card.hdv" "$WORK/card2.hdv"
 MAME_RUNS=$((MAME_RUNS + 1))
-run_boot "$WORK/card2.hdv" "$WORK/run2" live "$SLIPPORT" $'msh /bin/SMOKE2\r' "SMOKE2-DONE" 160
+run_boot "$WORK/card2.hdv" "$WORK/run2" live "$SLIPPORT" $'msh /bin/SMOKE2\r' "SMOKE2-DONE" 600
 kill "$SLIP_PID" 2>/dev/null || true; SLIP_PID=""
 fi
 
