@@ -1,0 +1,105 @@
+# A2-679 playground smoke, boot 1: a2netgw + loopback mock servers.
+# Generated from scripts/playground-smoke1.msh with the fixture ports filled in
+# by scripts/test-playground-mame.sh. Runs on the 69-tool playground card.
+pass=0
+fail=0
+ok()  { echo "SMOKE1 PASS $1"; pass=$((pass + 1)); }
+bad() { echo "SMOKE1 FAIL $1 [$2]"; fail=$((fail + 1)); }
+chk() { case "$2" in *"$3"*) ok "$1" ;; *) bad "$1" "$2" ;; esac; }
+run() { out=$($@ 2>&1); echo "--- $1 ---"; echo "$out"; }
+
+echo "=== SMOKE1 BEGIN ==="
+
+echo "-- clear --"
+clear
+ok clear
+
+run hostname
+chk hostname "$out" apple2e
+
+run lsslot
+chk lsslot "$out" "CPU"
+
+run lsblk
+chk lsblk "$out" "/dev/s"
+
+run sscstat
+chk sscstat "$out" "SSCSTAT slot"
+
+run ramtest -p 1
+chk ramtest "$out" "RAMTEST OK"
+
+run blkbench -s 4 /mnt/MINIX/bb.tmp
+chk blkbench "$out" "BLKBENCH"
+
+run mktemp
+chk mktemp "$out" "/tmp/"
+
+run banner OK
+chk banner "$out" "#"
+
+run fortune
+if [ -n "$out" ]; then ok fortune; else bad fortune "empty"; fi
+
+out=$(echo '{"a":"ok"}' | jq -r .a 2>&1)
+echo "--- jq ---"; echo "$out"
+chk jq "$out" "ok"
+
+out=$(echo "2+2" | bc 2>&1)
+echo "--- bc ---"; echo "$out"
+chk bc "$out" "4"
+
+run utime echo hi
+chk utime "$out" "hi"
+
+echo "-- iotop --"
+iotop -b -n 1
+if [ "$?" = "0" ]; then ok iotop; else bad iotop "rc=$?"; fi
+
+run sysmon -n 1
+chk sysmon "$out" "PROCS"
+
+run service list
+chk service "$out" "inetd"
+
+run crontab -l
+chk crontab "$out" "crontab"
+
+run free
+chk free "$out" "total"
+
+run vmstat
+chk vmstat "$out" "procs"
+
+run stat /mnt/MINIX/HELLO
+chk stat "$out" "Size:"
+
+run ping -c 2 127.0.0.1
+chk ping "$out" "127.0.0.1"
+
+run host localhost
+chk host "$out" "127.0.0.1"
+
+echo "-- nc --"
+nc -z 127.0.0.1 @HTTP_PORT@ 2>&1
+if [ "$?" = "0" ]; then ok nc; else bad nc "rc=$?"; fi
+
+run timesync -p @TIME_PORT@ 127.0.0.1
+chk timesync "$out" "2026"
+
+run httpget http://127.0.0.1:@HTTP_PORT@/
+chk httpget "$out" "PLAYGROUND-HTTP-OK"
+
+run gopher -1 127.0.0.1 / @GOPHER_PORT@
+chk gopher "$out" "Playground menu"
+
+run ask -H 127.0.0.1:@OLLAMA_PORT@ "hi"
+chk ask "$out" "hello from 2026"
+
+run xhello -d 127.0.0.1:@XDISP@ -n 1
+chk xhello "$out" "XHELLO OK"
+
+run xsysmon -d 127.0.0.1:@XDISP@ -n 1
+chk xsysmon "$out" "XSYSMON mapped"
+
+echo "=== SMOKE1-DONE ok=$pass fail=$fail ==="
