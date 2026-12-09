@@ -1,114 +1,58 @@
-# A2-679 playground smoke, boot 1: a2netgw + loopback mock servers.
-# Generated from scripts/playground-smoke1.msh with the fixture ports filled in
-# by scripts/test-playground-mame.sh. Runs on the 69-tool playground card.
 pass=0
 fail=0
-ok()  { echo "SMOKE1 PASS $1"; pass=$((pass + 1)); }
-bad() { echo "SMOKE1 FAIL $1 [$2]"; fail=$((fail + 1)); }
-chk() { case "$2" in *"$3"*) ok "$1" ;; *) bad "$1" "$2" ;; esac; }
-run() { out=$($@ 2>&1); echo "--- $1 ---"; echo "$out"; }
-
+L=/mnt/MINIX/SMOKE1.LOG
+O=/mnt/MINIX/OUT.TMP
+ok()  { echo "SMOKE1 PASS $1"; echo "SMOKE1 PASS $1" >$O; cat $O >>$L; pass=$((pass + 1)); }
+bad() { echo "SMOKE1 FAIL $1 [$2]"; echo "SMOKE1 FAIL $1 [$2]" >$O; cat $O >>$L; fail=$((fail + 1)); }
+c()   { case "$out" in *"$1"*) ok "$2" ;; *) bad "$2" "$out" ;; esac; }
+run() { $@ >$O 2>&1; echo "--- $1 ---"; out=$(cat $O 2>&1); echo "$out"; cat $O >>$L; }
+r()   { run "$1"; c "$2" "$1"; }
 echo "=== SMOKE1 BEGIN ==="
-
-echo "-- clear --"
 clear
 ok clear
-
-run hostname
-chk hostname "$out" apple2e
-
-run lsslot
-chk lsslot "$out" "CPU"
-
-run lsblk
-chk lsblk "$out" "/dev/s"
-
-run sscstat
-chk sscstat "$out" "SSCSTAT slot"
-
+r hostname apple2e
+r lsslot CPU
+r lsblk "/dev/s"
+r sscstat "SSCSTAT slot"
 run ramtest -p 1
-chk ramtest "$out" "RAMTEST OK"
-
+c "RAMTEST OK" ramtest
 run blkbench -s 4 /mnt/MINIX/bb.tmp
-chk blkbench "$out" "BLKBENCH"
-
-run mktemp
-chk mktemp "$out" "/tmp/"
-
+c BLKBENCH blkbench
+r mktemp "/tmp/"
 run banner OK
-chk banner "$out" "#"
-
+c "#" banner
 run fortune
 if [ -n "$out" ]; then ok fortune; else bad fortune "empty"; fi
-
+echo "--- jq ---"
 out=$(echo '{"a":"ok"}' | jq -r .a 2>&1)
-echo "--- jq ---"; echo "$out"
-chk jq "$out" "ok"
-
+echo "$out" >$O; cat $O >>$L; echo "$out"; c ok jq
+echo "--- bc ---"
 out=$(echo "2+2" | bc 2>&1)
-echo "--- bc ---"; echo "$out"
-chk bc "$out" "4"
-
+echo "$out" >$O; cat $O >>$L; echo "$out"; c 4 bc
 run utime echo hi
-chk utime "$out" "hi"
-
-echo "-- iotop --"
-iotop -b -n 1
-if [ "$?" = "0" ]; then ok iotop; else bad iotop "rc=$?"; fi
-
-echo "-- sysmon --"
-# Run on the console, not via $(...): msh's command substitution truncates the
-# capture mid-write (A2-680), so the dashboard's MEM/PROCS lines never reached
-# the transcript. The console path is the one test-workstation-ux.sh proves.
-sysmon -n 1
-rc=$?
-if [ "$rc" = "0" ]; then ok sysmon; else bad sysmon "rc=$rc"; fi
-
-run service list
-chk service "$out" "inetd"
-
-run crontab -l
-chk crontab "$out" "crontab"
-
-run free
-chk free "$out" "total"
-
-run vmstat
-chk vmstat "$out" "procs"
-
+c hi utime
+iotop -b -n 1; rc=$?; if [ "$rc" = 0 ]; then ok iotop; else bad iotop "rc=$rc"; fi
+sysmon -n 1; rc=$?; if [ "$rc" = 0 ]; then ok sysmon; else bad sysmon "rc=$rc"; fi
+r service inetd
+r crontab crontab
+r free total
+r vmstat procs
 run stat /mnt/MINIX/HELLO
-chk stat "$out" "Size:"
-
+c "Size:" stat
 run ping -c 2 127.0.0.1
-chk ping "$out" "127.0.0.1"
-
+c 127.0.0.1 ping
 run host localhost
-chk host "$out" "127.0.0.1"
-
-echo "-- nc --"
-nc -z 127.0.0.1 @HTTP_PORT@ 2>&1
-if [ "$?" = "0" ]; then ok nc; else bad nc "rc=$?"; fi
-
+c 127.0.0.1 host
+nc -z 127.0.0.1 @HTTP_PORT@ 2>&1; rc=$?; if [ "$rc" = 0 ]; then ok nc; else bad nc "rc=$rc"; fi
 run timesync -p @TIME_PORT@ 127.0.0.1
-chk timesync "$out" "2026"
-
+c 2026 timesync
 run httpget http://127.0.0.1:@HTTP_PORT@/
-chk httpget "$out" "PLAYGROUND-HTTP-OK"
-
+c PLAYGROUND-HTTP-OK httpget
 run gopher -1 127.0.0.1 / @GOPHER_PORT@
-chk gopher "$out" "Playground menu"
-
+c "Playground menu" gopher
 run ask -H 127.0.0.1:@OLLAMA_PORT@ "hi"
-chk ask "$out" "hello from 2026"
-
-echo "-- xhello --"
-# Console run for the same reason as sysmon: $(...) truncated the XHELLO OK
-# line (the tool itself worked -- the mock X11 server recorded words=10).
-xhello -d 127.0.0.1:@XDISP@ -n 1
-rc=$?
-if [ "$rc" = "0" ]; then ok xhello; else bad xhello "rc=$rc"; fi
-
+c "hello from 2026" ask
+xhello -d 127.0.0.1:@XDISP@ -n 1; rc=$?; if [ "$rc" = 0 ]; then ok xhello; else bad xhello "rc=$rc"; fi
 run xsysmon -d 127.0.0.1:@XDISP@ -n 1
-chk xsysmon "$out" "XSYSMON mapped"
-
+c "XSYSMON mapped" xsysmon
 echo "=== SMOKE1-DONE ok=$pass fail=$fail ==="

@@ -28,6 +28,7 @@ ACX="$ROOT/toolchains/.install/bin/acx"
 A2SCREEN="$ROOT/build/tools/a2screen"
 A2NETGW="$ROOT/build/tools/a2netgw"
 A2SLIPD="$ROOT/build/tools/a2slipd"
+A2MINIX="$ROOT/build/tools/a2minix"
 CARD="$ROOT/build/disks/maux-playground-card.hdv"
 
 STAGE=0
@@ -77,7 +78,7 @@ say "== 1. build the playground card + host tools =="
 bash scripts/build-playground-card.sh --stage-only >"$ROOT/build/reports/playground-card.log" 2>&1 ||
     { echo "test-playground-mame: card build failed (see build/reports/playground-card.log)" >&2; exit 1; }
 say "  card: $CARD $(stat -c %s "$CARD") B sha256 $(sha256sum "$CARD" | cut -d' ' -f1)"
-for t in a2netgw a2slipd a2screen; do
+for t in a2netgw a2slipd a2screen a2minix; do
     # Always rebuild: the previous check was `[[ -x ]] || go build`, so a
     # binary left from an earlier revision was reused and the suite tested
     # code that was not in the tree (A2-682: the slipbridge out-of-band fix
@@ -138,7 +139,28 @@ cp "$CARD" "$WORK/card.hdv"
 "$ACX" import -f -d "$WORK/card.hdv" --raw -t TXT -a 0 --dir=BIN -n SMOKE2 "$WORK/smoke2.msh" >/dev/null
 "$ACX" export --raw -d "$WORK/card.hdv" -o "$WORK/smoke1.out" BIN/SMOKE1 >/dev/null
 cmp -s "$WORK/smoke1.out" "$WORK/smoke1.msh" || { echo "test-playground-mame: SMOKE1 import/export mismatch" >&2; exit 1; }
+for f in "$WORK/smoke1.msh" "$WORK/smoke2.msh"; do
+    sz=$(stat -c %s "$f")
+    (( sz <= 2200 )) || { echo "test-playground-mame: $f is $sz B; the msh script buffer caps near 2.5 KiB (limit 2200)" >&2; exit 1; }
+done
+say "  smoke scripts: smoke1 $(stat -c %s "$WORK/smoke1.msh") B, smoke2 $(stat -c %s "$WORK/smoke2.msh") B (<=2200)"
 say "  SMOKE1/SMOKE2 staged and byte-verified on $WORK/card.hdv"
+
+# A2-716: pull the guest's untruncated smoke log out of the boot's card copy.
+# run_boot keeps the emulated disk at $out/disk.hdv; the log lives on Minix
+# unit 2 (card block 65536) at /SMOKE{1,2}.LOG.
+guest_log() { # rundir guest-filename
+    local r=$1 n=$2
+    [[ -f $r/disk.hdv ]] || { say "  $r/guest.log: no disk.hdv"; return 0; }
+    dd if="$r/disk.hdv" of="$r/unit2.img" bs=512 skip=65536 count=65536 status=none 2>/dev/null
+    # the guest's file path keeps the console's bit-7/CR encoding; strip both
+    "$A2MINIX" cat "$r/unit2.img" "/$n" 2>/dev/null | tr '\200-\377' '\000-\177' | tr '\r' '\n' > "$r/guest.log" || true
+    if [[ -s $r/guest.log ]]; then
+        say "  $r/guest.log: $(wc -c <"$r/guest.log") B, last: $(tail -1 "$r/guest.log" 2>/dev/null)"
+    else
+        say "  $r/guest.log: extraction failed"
+    fi
+}
 
 # ---------------------------------------------------------------- 5. run boots
 run_boot() {
@@ -214,6 +236,8 @@ if ((COMBINED)); then
     run_boot "$WORK/cardc.hdv" "$WORK/runc" live "$RELAYPORT" \
         $'msh /bin/SMOKE1; echo PEER-SWITCH; sleep 8; msh /bin/SMOKE2\r' "SMOKE2-DONE" 400 \
         "PEER-SWITCH" "$WORK/switch"
+    guest_log "$WORK/runc" SMOKE1.LOG
+    guest_log "$WORK/runc" SMOKE2.LOG
     kill "$GW_PID" "$SLIP_PID" "$RELAY_PID" 2>/dev/null || true
     GW_PID=""; SLIP_PID=""; RELAY_PID=""
 fi
@@ -230,6 +254,7 @@ say "  a2netgw pid $GW_PID on 127.0.0.1:$GWPORT"
 cp "$WORK/card.hdv" "$WORK/card1.hdv"
 MAME_RUNS=$((MAME_RUNS + 1))
 run_boot "$WORK/card1.hdv" "$WORK/run1" live "$GWPORT" $'msh /bin/SMOKE1\r' "SMOKE1-DONE" 900
+guest_log "$WORK/run1" SMOKE1.LOG
 kill "$GW_PID" 2>/dev/null || true; GW_PID=""
 fi
 
@@ -246,6 +271,7 @@ cp "$WORK/card.hdv" "$WORK/card2.hdv"
 MAME_RUNS=$((MAME_RUNS + 1))
 RUN_EXTRA_ENV=(-e A2_SSC_FOLLOW_BAUD=2)
 run_boot "$WORK/card2.hdv" "$WORK/run2" live "$SLIPPORT" $'msh /bin/SMOKE2\r' "SMOKE2-DONE" 600
+guest_log "$WORK/run2" SMOKE2.LOG
 RUN_EXTRA_ENV=()
 kill "$SLIP_PID" 2>/dev/null || true; SLIP_PID=""
 fi
@@ -306,7 +332,8 @@ PY
     done
 fi
 nf=0
-[[ $ONLY != 2 ]] && nf=$((nf + $(grep -c 'SMOKE1 FAIL' "$T1" 2>/dev/null || true)))[[ $ONLY != 1 ]] && nf=$((nf + $(grep -c 'SMOKE2 FAIL' "$T2" 2>/dev/null || true)))
+[[ $ONLY != 2 ]] && nf=$((nf + $(grep -c 'SMOKE1 FAIL' "$T1" 2>/dev/null || true)))
+[[ $ONLY != 1 ]] && nf=$((nf + $(grep -c 'SMOKE2 FAIL' "$T2" 2>/dev/null || true)))
 if [[ $ONLY != 1 ]]; then
     # A2-683: the guest's SLIP peer must be reachable, and a2slipd's counters
     # are the only end-to-end proof that frames decoded (Boot 2's tools report
