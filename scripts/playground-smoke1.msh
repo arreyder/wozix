@@ -3,8 +3,7 @@ fail=0
 ok()  { echo "SMOKE1 PASS $1"; pass=$((pass + 1)); }
 bad() { echo "SMOKE1 FAIL $1 [$2]"; fail=$((fail + 1)); }
 chk() { case "$2" in *"$3"*) ok "$1" ;; *) bad "$1" "$2" ;; esac; }
-run() { out=$($@ 2>&1); echo "--- $1 ---"; echo "$out"; }
-echo "=== SMOKE1 BEGIN ==="
+run() { out=$($@ 2>&1); echo "$out"; }
 clear
 ok clear
 run hostname
@@ -26,10 +25,10 @@ chk banner "$out" "#"
 run fortune
 if [ -n "$out" ]; then ok fortune; else bad fortune "empty"; fi
 out=$(echo '{"a":"ok"}' | jq -r .a 2>&1)
-echo "--- jq ---"; echo "$out"
+echo "$out"
 chk jq "$out" "ok"
 out=$(echo "2+2" | bc 2>&1)
-echo "--- bc ---"; echo "$out"
+echo "$out"
 chk bc "$out" "4"
 run utime echo hi
 chk utime "$out" "hi"
@@ -48,6 +47,20 @@ run vmstat
 chk vmstat "$out" "procs"
 run stat /mnt/MINIX/HELLO
 chk stat "$out" "Size:"
+run id user
+chk id "$out" "uid=1000"
+run whoami
+chk whoami "$out" "root"
+run groups
+chk groups "$out" "root"
+run lsx -1 /etc
+chk lsx "$out" "PASSWD"
+run df
+chk df "$out" "/mnt/MINIX"
+run du /mnt/MINIX/HELLO
+chk du "$out" "HELLO"
+run fsck
+chk fsck "$out" "clean"
 run ping -c 2 127.0.0.1
 chk ping "$out" "127.0.0.1"
 run host localhost
