@@ -48,6 +48,7 @@ struct rc_conf {
     int  enable_timesync;           /* 0/1 */
     char timesync_host[RC_HOST_MAX];
     int  enable_inetd;              /* 0/1 */
+    int  enable_crond;              /* 0/1, default off (A2-665) */
     char syslog_host[RC_HOST_MAX];
 };
 
@@ -105,6 +106,7 @@ static void rc_conf_defaults(struct rc_conf *c)
     c->enable_dmesg = 1;
     c->enable_timesync = 0;
     c->enable_inetd = 0;
+    c->enable_crond = 0;
     c->timesync_host[0] = '\0';
     c->syslog_host[0] = '\0';
 }
@@ -170,6 +172,11 @@ static int rc_conf_parse(const char *text, struct rc_conf *c)
             if (b < 0)
                 return -1;
             c->enable_inetd = b;
+        } else if (rc_ieq(key, "ENABLE_CROND")) {
+            int b = rc_bool(val);
+            if (b < 0)
+                return -1;
+            c->enable_crond = b;
         } else if (rc_ieq(key, "TIMESYNC_HOST")) {
             if (strlen(val) >= sizeof c->timesync_host)
                 return -1;
@@ -207,6 +214,7 @@ static const struct rc_service *rc_service_lookup(const char *name)
         { "dmesg",    "/bin/dmesg",    0, 1 },
         { "timesync", "/bin/timesync", 0, 1 },
         { "vidmode",  "/bin/vidmode",  0, 1 },
+        { "crond",    "/bin/crond",    1, 0 },
     };
     unsigned i;
 
@@ -216,6 +224,125 @@ static const struct rc_service *rc_service_lookup(const char *name)
         if (strcmp(name, tbl[i].name) == 0)
             return &tbl[i];
     return 0;
+}
+
+/* Rewrite the ENABLE_<NAME> line to YES (yes != 0) or NO, preserving every
+ * other line byte-for-byte (blank lines, comments, other keys, and any
+ * trailing comment on the edited line itself). When the key is absent it is
+ * appended. `name` must pass rc_name_ok; the KEY comparison is
+ * case-insensitive but the stored form is always canonical upper case.
+ * `text` and `out` must not overlap (a rewrite can expand a line).
+ * Returns the bytes written to out (NUL-terminated), or -1 on overflow. */
+static int rc_conf_set_enable(const char *text, const char *name, int yes,
+                              char *out, unsigned cap)
+{
+    char key[8 + RC_NAME_MAX];
+    unsigned i, used = 0, matched = 0;
+    const char *val = yes ? "YES" : "NO";
+
+    if (!rc_name_ok(name))
+        return -1;
+    strcpy(key, "ENABLE_");
+    for (i = 0; name[i] && i + 7 < sizeof key - 1; ++i) {
+        char ch = name[i];
+        key[7 + i] = (char)((ch >= 'a' && ch <= 'z') ? ch - 32 : ch);
+    }
+    key[7 + i] = '\0';
+    {
+        unsigned kl = i + 7;
+
+        while (*text) {
+            const char *nl = strchr(text, '\n');
+            size_t len = nl ? (size_t)(nl - text) : strlen(text);
+            const char *eol = text + len;
+            const char *k = text;
+            const char *eq;
+            int is_key = 0;
+
+            while (k < eol && (*k == ' ' || *k == '\t'))
+                k++;
+            eq = k;
+            while (eq < eol && *eq != '=' && *eq != ' ' && *eq != '\t')
+                eq++;
+            if ((unsigned)(eq - k) == kl) {
+                unsigned j;
+                is_key = 1;
+                for (j = 0; j < kl; j++) {
+                    char a = k[j], b = key[j];
+                    if (a >= 'a' && a <= 'z')
+                        a = (char)(a - 32);
+                    if (a != b) {
+                        is_key = 0;
+                        break;
+                    }
+                }
+            }
+            if (is_key) {
+                /* rewrite: leading ws + KEY=VAL [+ trailing comment] */
+                const char *hash = 0;
+                const char *q = text;
+                while (q < eol) {
+                    if (*q == '#') {
+                        hash = q;
+                        break;
+                    }
+                    q++;
+                }
+                {
+                    unsigned vl = 0, need;
+                    while (val[vl])
+                        vl++;
+                    need = (unsigned)(k - text) + kl + 1 + vl +
+                           (hash ? (unsigned)(eol - hash) + 1 : 0) + 2;
+                    if (used + need > cap)
+                        return -1;
+                    while (text < k)
+                        out[used++] = *text++;
+                    for (i = 0; i < kl; i++)
+                        out[used++] = key[i];
+                    out[used++] = '=';
+                    for (i = 0; i < vl; i++)
+                        out[used++] = val[i];
+                    if (hash) {
+                        out[used++] = ' ';
+                        while (hash < eol)
+                            out[used++] = *hash++;
+                    }
+                    out[used++] = '\n';
+                }
+                matched = 1;
+            } else {
+                if (used + len + 1 >= cap)
+                    return -1;
+                memcpy(out + used, text, len);
+                used += (unsigned)len;
+                out[used++] = '\n';
+            }
+            text = nl ? nl + 1 : eol;
+        }
+        if (!matched) {
+            unsigned kl2 = kl, extra = 0;
+            while (val[extra])
+                extra++;
+            if (used > 0 && out[used - 1] != '\n') {
+                if (used + 1 >= cap)
+                    return -1;
+                out[used++] = '\n';
+            }
+            if (used + kl2 + 1 + extra + 1 >= cap)
+                return -1;
+            for (i = 0; i < kl2; i++)
+                out[used++] = key[i];
+            out[used++] = '=';
+            for (i = 0; i < extra; i++)
+                out[used++] = val[i];
+            out[used++] = '\n';
+        }
+        if (used >= cap)
+            return -1;
+        out[used] = '\0';
+        return (int)used;
+    }
 }
 
 /* HOST-only test hook (A2-602; never in the maux build): redirect a

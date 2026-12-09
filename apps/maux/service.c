@@ -36,13 +36,14 @@
 #define SVC_LOGGER "/bin/logger"
 
 /* Boot order (single pass in `boot`). */
-static const char *const service_names[] = { "vidmode", "dmesg", "timesync", "inetd" };
+static const char *const service_names[] = { "vidmode", "dmesg", "timesync", "inetd", "crond" };
 #define NSERVICES ((int)(sizeof service_names / sizeof service_names[0]))
 
 static void usage(void)
 {
     fprintf(stderr,
             "usage: service [-f /etc/rc.conf] [-p piddir] <name> start|stop|restart|status\n"
+            "       service [-f /etc/rc.conf] [-p piddir] <name> enable|disable\n"
             "       service [-f /etc/rc.conf] [-p piddir] list\n"
             "       service [-f /etc/rc.conf] [-p piddir] boot\n");
 }
@@ -395,6 +396,8 @@ static int svc_enabled(const struct rc_service *s, const struct rc_conf *c)
         return c->enable_dmesg;
     if (strcmp(s->name, "timesync") == 0)
         return c->enable_timesync;
+    if (strcmp(s->name, "crond") == 0)
+        return c->enable_crond;
     return 1;                           /* vidmode always runs */
 }
 
@@ -412,6 +415,49 @@ static int cmd_list(const struct rc_conf *c)
                svc_enabled(s, c) ? "enabled" : "disabled",
                running ? "(running)" : "");
     }
+    return 0;
+}
+
+/* Flip ENABLE_<NAME> in the rc.conf file itself (not just the parsed
+ * struct), preserving comments, blank lines and other keys. The service
+ * must be a registry entry; anything else was already rejected. */
+static int cmd_enable(const char *conf, const char *name, int yes)
+{
+    static char text[2048], out[2048];
+    FILE *f = fopen(conf, "r");
+    size_t n;
+    int rc;
+    FILE *o;
+
+    if (!f) {
+        fprintf(stderr, "service: cannot read %s\n", conf);
+        return 1;
+    }
+    n = fread(text, 1, sizeof text - 1, f);
+    if (n == sizeof text - 1 && fgetc(f) != EOF) {
+        fclose(f);
+        fprintf(stderr, "service: %s too large to edit\n", conf);
+        return 1;
+    }
+    fclose(f);
+    text[n] = '\0';
+    rc = rc_conf_set_enable(text, name, yes, out, sizeof out);
+    if (rc < 0) {
+        fprintf(stderr, "service: cannot set ENABLE_%s\n", name);
+        return 1;
+    }
+    o = fopen(conf, "w");
+    if (!o) {
+        fprintf(stderr, "service: cannot write %s\n", conf);
+        return 1;
+    }
+    if (fputs(out, o) == EOF) {
+        fclose(o);
+        fprintf(stderr, "service: cannot write %s\n", conf);
+        return 1;
+    }
+    fclose(o);
+    printf("service: %s %s\n", name, yes ? "enabled" : "disabled");
     return 0;
 }
 
@@ -483,6 +529,10 @@ int main(int argc, char *argv[])
         }
         if (strcmp(action, "status") == 0)
             return do_status(s);
+        if (strcmp(action, "enable") == 0)
+            return cmd_enable(conf, s->name, 1);
+        if (strcmp(action, "disable") == 0)
+            return cmd_enable(conf, s->name, 0);
         fprintf(stderr, "service: unknown action '%s'\n", action);
         return 2;
     }
