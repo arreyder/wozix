@@ -64,10 +64,10 @@ case "$DTAIL" in
 esac
 
 say "== target builds (LLVM-MOS -Oz, explicit A2-697 rules) =="
-for tool in chmod chown ln readlink sync df fsck du touch; do
+for tool in chmod chown ln readlink sync df fsck du touch lsx; do
     stage_make "bin/maux-llvm/$tool.bin" >>"$LOG" 2>&1
 done
-for tool in chmod chown ln readlink sync df fsck du touch; do
+for tool in chmod chown ln readlink sync df fsck du touch lsx; do
     BIN="$ROOT/build/bin/maux-llvm/$tool.bin"
     MAP="$ROOT/build/bin/maux-llvm/$tool.map"
     [ -f "$BIN" ] || { say "test-maux-minix-userland: $BIN missing"; exit 1; }

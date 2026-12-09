@@ -18,6 +18,7 @@
 #include "sync_core.h"
 #include "du_core.h"
 #include "touch_core.h"
+#include "lsx_core.h"
 
 static int checks, fails;
 
@@ -278,8 +279,82 @@ static void test_du_touch(void)
     check(touch_parse(3, t4, &to, &first) != 0, "touch rejects unknown flag");
 }
 
+
+static void test_lsx(void)
+{
+    struct lsx_opts o;
+    int first;
+    char perm[11];
+    char date[17];
+    char name[32];
+    char *l1[] = { "lsx", "-la", 0 };
+    char *l2[] = { "lsx", "-lRni1d", "/x", 0 };
+    char *l3[] = { "lsx", "-z", 0 };
+    char *l4[] = { "lsx", "--", "-l", 0 };
+    static char sorted[4][LSX_NAME_CAP] = { "pear", "Apple", "apple", "10" };
+
+    check(lsx_parse(2, l1, &o, &first) == 0 && o.long_fmt && o.all && first == 2,
+          "lsx parse -la");
+    check(lsx_parse(3, l2, &o, &first) == 0 && o.long_fmt && o.recursive &&
+          o.numeric && o.inode && o.one_per_line && o.dir_only && first == 2,
+          "lsx parse combined flags");
+    check(lsx_parse(2, l3, &o, &first) != 0, "lsx rejects unknown flag");
+    check(lsx_parse(3, l4, &o, &first) == 0 && !o.long_fmt && first == 2,
+          "lsx parse -- stops flags");
+
+    lsx_perm_string(0100644, perm);
+    check(strcmp(perm, "-rw-r--r--") == 0, "lsx perm regular file");
+    lsx_perm_string(0040755, perm);
+    check(strcmp(perm, "drwxr-xr-x") == 0, "lsx perm directory");
+    lsx_perm_string(0104755, perm);
+    check(strcmp(perm, "-rwsr-xr-x") == 0, "lsx perm setuid with x");
+    lsx_perm_string(0104644, perm);
+    check(strcmp(perm, "-rwSr--r--") == 0, "lsx perm setuid without x is S");
+    lsx_perm_string(0042770, perm);
+    check(strcmp(perm, "drwxrws---") == 0, "lsx perm setgid dir");
+    lsx_perm_string(0041777, perm);
+    check(strcmp(perm, "drwxrwxrwt") == 0, "lsx perm sticky with x");
+    lsx_perm_string(0120777, perm);
+    check(strcmp(perm, "lrwxrwxrwx") == 0, "lsx perm symlink");
+    lsx_perm_string(0060660, perm);
+    check(strcmp(perm, "brw-rw----") == 0, "lsx perm block device-ish bits");
+
+    lsx_format_date(0UL, date);
+    check(strcmp(date, "----------------") == 0, "lsx date zero renders dashes");
+    lsx_format_date(1796828640UL, date);
+    check(strcmp(date, "2026-12-09 15:04") == 0, "lsx date 2026-12-09 15:04");
+    lsx_format_date(951868740UL, date);
+    check(strcmp(date, "2000-02-29 23:59") == 0, "lsx date leap day 2000");
+    lsx_format_date(1709210040UL, date);
+    check(strcmp(date, "2024-02-29 12:34") == 0, "lsx date leap day 2024");
+    lsx_format_date(60UL, date);
+    check(strcmp(date, "1970-01-01 00:01") == 0, "lsx date epoch+60s");
+
+    lsx_sort_names(sorted, 4);
+    check(strcmp(sorted[0], "10") == 0 && strcmp(sorted[1], "Apple") == 0 &&
+          strcmp(sorted[2], "apple") == 0 && strcmp(sorted[3], "pear") == 0,
+          "lsx sort is bytewise and stable enough");
+
+    check(lsx_name_for_id(passwd_text, (int)strlen(passwd_text), 1000,
+                          name, (int)sizeof name) == 0 &&
+          strcmp(name, "user") == 0, "lsx uid 1000 -> user");
+    check(lsx_name_for_id(passwd_text, (int)strlen(passwd_text), 1,
+                          name, (int)sizeof name) == 0 &&
+          strcmp(name, "bin") == 0, "lsx uid 1 -> bin (not a prefix match)");
+    check(lsx_name_for_id(group_text, (int)strlen(group_text), 100,
+                          name, (int)sizeof name) == 0 &&
+          strcmp(name, "grp") == 0, "lsx gid 100 -> grp");
+    check(lsx_name_for_id(passwd_text, (int)strlen(passwd_text), 4242,
+                          name, (int)sizeof name) != 0,
+          "lsx unknown id misses (numeric fallback)");
+
+    check(lsx_depth_ok(0) && lsx_depth_ok(3) && !lsx_depth_ok(4) && !lsx_depth_ok(-1),
+          "lsx -R depth bounds");
+}
+
 int main(void)
 {
+    test_lsx();
     test_chmod();
     test_chown();
     test_df();
