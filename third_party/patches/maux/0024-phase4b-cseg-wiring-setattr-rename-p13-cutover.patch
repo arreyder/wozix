@@ -1,0 +1,2330 @@
+From 29dd8b66cf6634e42387008af2f9f45959599ae0 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Wed, 9 Dec 2026 16:04:29 -0600
+Subject: [PATCH 01/10] kernel: move VFS wrappers to CSEG, flat jmp trampolines
+ (lab A2-721)
+
+---
+ src/kernel/cutseg.s  |  84 +++++++++++++++++++++++++++
+ src/kernel/procdev.s | 134 ++++++++++++-------------------------------
+ 3 files changed, 123 insertions(+), 96 deletions(-)
+
+diff --git a/src/kernel/cutseg.s b/src/kernel/cutseg.s
+index bce876e..795ae44 100644
+--- a/src/kernel/cutseg.s
++++ b/src/kernel/cutseg.s
+@@ -235,6 +235,90 @@ CSEG_RESTST lda   IPCELL_RD
+ :rwmain     sta   RAMWRTMAIN              ;main select
+ :rts        rts
+ 
++* -- VFS wrappers, moved from procdev.s flat (A2-721):
++* -- SYNC/CLS/EOF/TRNC/RDCH/WRCH/MOD plus the internal
++* -- CLSA/OPGO/XFER/RNEW the flat jmp trampolines reach.
++* -- Same bodies, CSEG_ names; the seven DISP trampolines and
++* -- CSEG_CUT's own jsr VFS_SYNC are the only flat callers.
++* -- Rules hold: no ALTZP/$C08x/cli, no ds, exits are rts or
++* -- jmp VFS_GO (flat, always addressable), all refs outbound
++* -- to flat/VRES/inc cells that never move.
++CSEG_SYNC   lda   #$0D              ;VFS_SYNC
++            bra   CSEG_OPGO
++CSEG_CLS    lda   OFT_REFNUM,x
++CSEG_CLSA   tay
++            lda   #5                ;VFS_CLOSE
++CSEG_OPGO   jsr   CSEG_RNEW
++            jmp   VFS_GO
++CSEG_EOF    ldy   OFT_REFNUM,x
++            lda   #$0E              ;VFS_SEEK
++            jsr   CSEG_RNEW
++            dec   VREQ+15
++            jsr   VFS_GO
++            ldx   #2
++:cp         lda   VREQ+6,x
++            sta   PML_GTF_PARMS+MLI_EOFLO,x
++            dex
++            bpl   :cp
++            rts
++CSEG_TRNC   ldy   OFT_REFNUM,x
++            lda   #$0C              ;VFS_TRUNC
++            jsr   CSEG_RNEW
++            ldx   #2
++:cp         lda   PRC_PARM+MLI_EOFLO,x
++            sta   VREQ+6,x
++            dex
++            bpl   :cp
++            jmp   VFS_GO
++CSEG_MOD    phy
++            ldy   #VH_GFI
++            jsr   VSEG_PATH
++            ply
++            bcs   :ret
++            sty   VREQ
++            lda   PRC_PARM+5        ;CREATE aux_type -> MXM_D0
++            sta   VREQ+6
++            lda   PRC_PARM+6
++            sta   VREQ+7
++            jsr   VFS_GO
++            jsr   PRC_RET_MLI_A
++            clc
++:ret        rts
++CSEG_RDCH   ldx   #0
++            lda   #3                ;VFS_READ
++            bra   CSEG_XFER
++CSEG_WRCH   ldx   #PMLI_WR_PARMS-PMLI_RD_PARMS
++            lda   #4                ;VFS_WRITE
++CSEG_XFER   phx
++            jsr   VSEG_NEW
++            ply
++            ldx   #0
++:cp         lda   PMLI_RD_PARMS+MLI_BUFLO,y
++            sta   VREQ+4,x
++            iny
++            inx
++            cpx   #4
++            bcc   :cp
++            lda   PMLI_RD_PARMS+MLI_REF-4,y
++            and   #$7F
++            sta   VREQ+1
++            phy
++            jsr   VFS_GO
++            ply
++            ora   #0
++            bne   :ret
++            lda   VREQ+6
++            sta   PMLI_RD_PARMS+MLI_TRANSLO-4,y
++            lda   VREQ+7
++            sta   PMLI_RD_PARMS+MLI_TRANSLO-3,y
++            lda   #0
++:ret        rts
++CSEG_RNEW   jsr   VSEG_NEW
++            tya
++            and   #$7F
++            sta   VREQ+1
++            rts
++
+ * -- head magic (verify reads these two cells back).
+ CSEG_MAGIC_HI
+             dfb   >CSEG_MAGIC
+diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
+index 759377a..edfd75c 100644
+--- a/src/kernel/procdev.s
++++ b/src/kernel/procdev.s
+@@ -484,115 +484,57 @@ VFS_GO      lda   #1
+             jmp   VSEG_REQ
+ 
+ VFS_DISP    cpy   #VH_RDCH
+-            beq   VFS_RDCH
++            beq   :rdch
+             cpy   #VH_EOF
+-            beq   VFS_EOF
++            beq   :eof
+             cpy   #VH_CLOSE
+-            beq   VFS_CLS
++            beq   :cls
+             cpy   #VH_WRCH
+-            beq   VFS_WRCH
++            beq   :wrch
+             cpy   #VH_TRUNC
+-            beq   VFS_TRNC
++            beq   :trnc
+             cpy   #VH_SYNC
+-            beq   VFS_SYNC
++            beq   :sync
+             cpy   #VH_CREAT
+-            bcs   VFS_MOD           ;6 CREATE, 8 UNLINK
++            bcs   :mod              ;6 CREATE, 8 UNLINK
+             jmp   VSEG_PATH
++:rdch       jmp   CSEG_RDCH
++:eof        jmp   CSEG_EOF
++:cls        jmp   CSEG_CLS
++:wrch       jmp   CSEG_WRCH
++:trnc       jmp   CSEG_TRNC
++:sync       jmp   CSEG_SYNC
++:mod        jmp   CSEG_MOD
+ 
+-* -- FLUSH -> VFS_SYNC (A2-625; VREQ+1 is ignored by SYNC)
+-VFS_SYNC    lda   #$0D              ;VFS_SYNC
+-            bra   VFS_OPGO
+-VFS_CLS     lda   OFT_REFNUM,x
+-VFS_CLSA    tay
+-            lda   #5                ;VFS_CLOSE
+-VFS_OPGO    jsr   VFS_RNEW
+-            jmp   VFS_GO
++* -- VFS wrappers live in LC COMMON (cutseg.s, A2-721): the
++* -- seven jmp trampolines above are the only flat cost (21 B
++* -- for 14 B of beq -- the bodies' ~167 B now read as COMMON,
++* -- always mapped, so plain jmps reach them). VFS_GO stays
++* -- flat (the island entry every wrapper tail-calls).
+ 
+-* -- GET_EOF, live (A2-625): VFS_SEEK with flags $FF reports
+-* -- the size and leaves the mark, so writes never leave a
+-* -- stale cached EOF behind.
+-VFS_EOF     ldy   OFT_REFNUM,x
+-            lda   #$0E              ;VFS_SEEK
+-            jsr   VFS_RNEW
+-            dec   VREQ+15
+-            jsr   VFS_GO
+-            ldx   #2
+-:cp         lda   VREQ+6,x
+-            sta   PML_GTF_PARMS+MLI_EOFLO,x
+-            dex
+-            bpl   :cp
+-            rts
++* -- FLUSH -> VFS_SYNC (A2-625; VREQ+1 is ignored by SYNC).
++* -- Now a trampoline: the body is CSEG_SYNC. CLSA/OPGO/XFER/
++* -- RNEW had no callers outside the moved block (fallthrough
++* -- and bra/jsr targets only), so they move whole with no
++* -- flat stub left behind -- check_dead_routines stays quiet.
++VFS_SYNC    jmp   CSEG_SYNC
++VFS_CLS     jmp   CSEG_CLS
+ 
+-* -- SET_EOF -> VFS_TRUNC (X = OFT index). A/Z = error.
+-VFS_TRNC    ldy   OFT_REFNUM,x
+-            lda   #$0C              ;VFS_TRUNC
+-            jsr   VFS_RNEW
+-            ldx   #2
+-:cp         lda   PRC_PARM+MLI_EOFLO,x
+-            sta   VREQ+6,x
+-            dex
+-            bpl   :cp
+-            jmp   VFS_GO
++* -- GET_EOF, live (A2-625): body is CSEG_EOF.
++VFS_EOF     jmp   CSEG_EOF
+ 
+-* -- CREATE / DESTROY (Y = VFS_CREATE 6 / VFS_UNLINK 8): the
+-* -- STAT in VSEG_PATH matches /mnt/MINIX and leaves the path
+-* -- pointer in VREQ+2; the op reuses that request (a failed
+-* -- STAT's error is overwritten). C=1 not ours, else C=0 with
+-* -- the result posted. CREATE: gid = MLI aux_type (A2-593).
+-VFS_MOD     phy
+-            ldy   #VH_GFI
+-            jsr   VSEG_PATH
+-            ply
+-            bcs   :ret
+-            sty   VREQ
+-            lda   PRC_PARM+5        ;CREATE aux_type -> MXM_D0
+-            sta   VREQ+6
+-            lda   PRC_PARM+6
+-            sta   VREQ+7
+-            jsr   VFS_GO
+-            jsr   PRC_RET_MLI_A
+-            clc
+-:ret        rts
++* -- SET_EOF -> VFS_TRUNC (X = OFT index). Body is CSEG_TRNC.
++VFS_TRNC    jmp   CSEG_TRNC
+ 
+-* -- VFS READ/WRITE through the MLI's own parm block (A2-625:
+-* -- one body; PMLI_WR_PARMS is 8 B past PMLI_RD_PARMS). Buf,
+-* -- count -> MXM_BUF, MXM_D0; TRANS <- MXM_D0. A/Z = error.
+-VFS_RDCH    ldx   #0
+-            lda   #3                ;VFS_READ
+-            bra   VFS_XFER
+-VFS_WRCH    ldx   #PMLI_WR_PARMS-PMLI_RD_PARMS
+-            lda   #4                ;VFS_WRITE
+-VFS_XFER    phx
+-            jsr   VSEG_NEW
+-            ply
+-            ldx   #0
+-:cp         lda   PMLI_RD_PARMS+MLI_BUFLO,y
+-            sta   VREQ+4,x
+-            iny
+-            inx
+-            cpx   #4
+-            bcc   :cp
+-            lda   PMLI_RD_PARMS+MLI_REF-4,y
+-            and   #$7F
+-            sta   VREQ+1
+-            phy
+-            jsr   VFS_GO
+-            ply
+-            ora   #0
+-            bne   :ret
+-            lda   VREQ+6
+-            sta   PMLI_RD_PARMS+MLI_TRANSLO-4,y
+-            lda   VREQ+7
+-            sta   PMLI_RD_PARMS+MLI_TRANSLO-3,y
+-            lda   #0
+-:ret        rts
++* -- CREATE / DESTROY (Y = VFS_CREATE 6 / VFS_UNLINK 8):
++* -- body is CSEG_MOD (the VSEG_PATH/VREQ/VFS_GO shape, now
++* -- with the MLI aux_type -> MXM_D0 field fill).
++VFS_MOD     jmp   CSEG_MOD
+ 
+-* -- VSEG_NEW, then VREQ+1 = the VFS refnum in Y (ref + $80)
+-VFS_RNEW    jsr   VSEG_NEW
+-            tya
+-            and   #$7F
+-            sta   VREQ+1
+-            rts
++* -- VFS READ/WRITE through the MLI's own parm block
++* -- (A2-625): bodies are CSEG_RDCH/CSEG_WRCH/CSEG_XFER.
++VFS_RDCH    jmp   CSEG_RDCH
++VFS_WRCH    jmp   CSEG_WRCH
+ 
+ VFS_END                             ;binding sentinel (VBOOT)
+ 
+-- 
+2.53.0
+
+
+From 86d2b8a2341fc62c38e021c5adab425d93a51acd Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Wed, 9 Dec 2026 16:05:20 -0600
+Subject: [PATCH 02/10] kernel: SYS_VSETATTR/RENAME 32/33, CSEG_SA/RN + stub
+ twins (lab A2-721)
+
+---
+ inc/kdisp.equ            |  4 +-
+ inc/sc.proc.equ          | 25 +++++++++++
+ scripts/check_modules.py |  6 +++
+ src/kernel/cutseg.s      | 95 ++++++++++++++++++++++++++++++++++++++++
+ src/kernel/kdisp.s       | 10 +++++
+ src/kernel/procdev.s     | 26 +++++++++++
+ src/kernel/procdevs.s    | 14 ++++++
+ src/liba/syscallp.s      | 29 ++++++++++++
+ 8 files changed, 208 insertions(+), 1 deletion(-)
+
+diff --git a/inc/kdisp.equ b/inc/kdisp.equ
+index 65127b2..ca1d2ec 100644
+--- a/inc/kdisp.equ
++++ b/inc/kdisp.equ
+@@ -14,8 +14,10 @@
+ * silent and indistinguishable from a handler that ran and
+ * declined (2026-09-21: SYS_HALT's first run printed its own
+ * "kernel refused" line and returned to the prompt).
+-K_DISP_COUNT equ 31     ;27 POOL 28 NET 29 KSTAT 30 POLL
++K_DISP_COUNT equ 33     ;27 POOL 28 NET 29 KSTAT 30 POLL
+                         ;31 CUTOVER (A2-707, docs/CSEG.md)
++                        ;32 VSETATTR 33 VRENAME (A2-721,
++                        ;docs/CSEG.md)
+                         ;26: SYS_SLPUNTIL (docs/SLEEP-1.md);
+                         ;25 was SYS_VROOT (docs/VROOT.md),
+                         ;appended after SYS_DEVLIST
+diff --git a/inc/sc.proc.equ b/inc/sc.proc.equ
+index 1a54700..0804df0 100644
+--- a/inc/sc.proc.equ
++++ b/inc/sc.proc.equ
+@@ -413,6 +413,31 @@ SYS_POLL    equ   30
+ * -- set when quiesce finds live state it cannot close
+ * -- (caller retries after its files settle).
+ SYS_CUTOVER equ   31
++* -- SYS_VSETATTR (apple2-lab local, A2-721, cutseg.s
++* -- CSEG_SA): VFS-native setattr -- mask/mode/uid/gid/mtime
++* -- on a Minix path (Bank-59 VFS_SETATTR $0F; the MLI
++* -- SET_FILE_INFO dies with ProDOS). Parm = 14 bytes:
++* -- {pcount, path(2), mask, mode(2), uid(2), gid(2),
++* -- mtime(4 LE)}; path offset matches MLI_PATHLO so the
++* -- PCPY_MLI_PATH slot copy works unmodified. A = 0 ok,
++* -- else the engine errno.
++SYS_VSETATTR equ  32
++PCOUNT_VSA  equ   6
++VSA_MASK    equ   3
++VSA_MODE    equ   4
++VSA_UID     equ   6
++VSA_GID     equ   8
++VSA_MTIME   equ   10
++* -- SYS_VRENAME (apple2-lab local, A2-721, cutseg.s
++* -- CSEG_RN): VFS-native rename -- old and new Minix paths
++* -- (Bank-59 VFS_RENAME $0A, cross-dir; the MLI RENAME dies
++* -- with ProDOS). Parm = 6 bytes, MLI-RENAME-shaped:
++* -- {pcount, old(2), new(2)}; offsets match MLI_PATHLO/
++* -- MLI_NPATHLO so both PCPY slot copies work unmodified.
++SYS_VRENAME equ   33
++PCOUNT_VRN  equ   2
++VRN_OLD     equ   1
++VRN_NEW     equ   3
+ KSTAT_SYS   equ   0
+ KSTAT_PROC  equ   1
+ 
+diff --git a/scripts/check_modules.py b/scripts/check_modules.py
+index fd4d359..7b5bee7 100644
+--- a/scripts/check_modules.py
++++ b/scripts/check_modules.py
+@@ -162,6 +162,12 @@ KNOWN_DUPLICATES = {
+     # procdevs.s refusal/rts twins for every other manifest. Same
+     # real/stub split as VFS_HOOK above; no manifest puts both.
+     'CSEG_CUT', 'CSEG_RESTST',
++    # lab patch 0024 (A2-721): CSEG_SA (SYS_VSETATTR) and CSEG_RN
++    # (SYS_VRENAME) -- same real/stub split (kdisp entries 32/33
++    # must resolve in every image that puts the shared table).
++    # A2-735: kdisp vectors at the flat CSEG_SA_TRAMP/CSEG_RN_TRAMP
++    # guards (procdev.s); the stub twins below stay CSEG_SA/RN.
++    'CSEG_SA', 'CSEG_RN',
+     # A2-727: CSEG_ENTER, the SYS_CUTOVER entry -- procdev.s
+     # (play, CSEG_ENTER's KSEG_CALL trampoline) vs procdevs.s
+     # (refusal). Same real/stub split as CSEG_CUT above.
+diff --git a/src/kernel/cutseg.s b/src/kernel/cutseg.s
+index 795ae44..4a286f9 100644
+--- a/src/kernel/cutseg.s
++++ b/src/kernel/cutseg.s
+@@ -319,6 +319,101 @@ CSEG_RNEW   jsr   VSEG_NEW
+             sta   VREQ+1
+             rts
+ 
++* -- CSEG_SA -- SYS_VSETATTR (32): VFS-native setattr
++* -- (mask/mode/uid/gid/mtime on a Minix path, Bank-59
++* -- VFS_SETATTR $0F). IN: A/X = 14-byte VSA parm block
++* -- (sc.proc.equ: pcount, path, mask, mode, uid, gid,
++* -- mtime LE). Path offset matches MLI_PATHLO so the
++* -- PCPY_MLI_PATH slot copy works unmodified. OUT: A = 0
++* -- ok (jmp PRC_RET_OK_A); or A = errno (jmp PRC_FAIL_A
++* -- -- engine bytes pass through; non-VFS path is
++* -- MLIE_NOVOL, bad pcount ERR_INVAL).
++CSEG_SA     lda   #14               ;VSA block bytes
++            jsr   PCPI_CALLPARM
++            bcs   :ret              ;posted
++            lda   PRC_PARM
++            cmp   #PCOUNT_VSA
++            bne   :badpc
++            jsr   PCPY_MLI_PATH     ;path -> slot 0
++            bcs   :ret              ;posted
++            ldy   #VH_GFI
++            jsr   VSEG_PATH         ;pointer -> VREQ+2
++            bcs   :badvfs           ;not a VFS path
++            lda   #$0F              ;VFS_SETATTR
++            sta   VREQ
++            lda   PRC_PARM+VSA_MASK ;MASK -> MXM_REF
++            sta   VREQ+1
++            ldx   #3
++:cp         lda   PRC_PARM+VSA_MTIME,x
++            sta   VREQ+6,x          ;MTIME -> MXM_D0
++            dex
++            bpl   :cp
++            lda   PRC_PARM+VSA_MODE
++            sta   VREQ+10           ;MODE -> MXM_MODE
++            lda   PRC_PARM+VSA_MODE+1
++            sta   VREQ+11
++            lda   PRC_PARM+VSA_GID
++            sta   VREQ+12           ;GID -> MXM_PTR2
++            lda   PRC_PARM+VSA_GID+1
++            sta   VREQ+13
++            lda   PRC_PARM+VSA_UID
++            sta   VREQ+14           ;UID -> [14..15] LE
++            lda   PRC_PARM+VSA_UID+1
++            sta   VREQ+15
++            jsr   VFS_GO
++            bcs   :fail             ;A = engine errno
++            jmp   PRC_RET_OK_A
++:fail       jmp   PRC_FAIL_A
++:badvfs     lda   #MLIE_NOVOL       ;no VFS mount serves it
++            jmp   PRC_FAIL_A
++:badpc      lda   #ERR_INVAL
++            jmp   PRC_FAIL_A
++:ret        rts
++
++* -- CSEG_RN -- SYS_VRENAME (33): VFS-native rename
++* -- (old and new Minix paths, Bank-59 VFS_RENAME $0A,
++* -- cross-dir). IN: A/X = 6-byte VRN parm block
++* -- (sc.proc.equ: pcount, old, new -- MLI-RENAME-shaped,
++* -- so PCPY_MLI_PATH/PCPY_NEW_PATH slot copies work
++* -- unmodified). Old pointer stashes in PRC_PARM+6/7 past
++* -- the 6-byte block (kernel copy; VSEG_PATH never reads
++* -- it) while the second VSEG_PATH resolves the new path.
++CSEG_RN     lda   #6                ;VRN block bytes
++            jsr   PCPI_CALLPARM
++            bcs   :ret              ;posted
++            lda   PRC_PARM
++            cmp   #PCOUNT_VRN
++            bne   :badpc
++            jsr   PCPY_MLI_PATH     ;old -> slot 0
++            bcs   :ret              ;posted
++            ldy   #VH_GFI
++            jsr   VSEG_PATH         ;old ptr -> VREQ+2
++            bcs   :badvfs
++            lda   VREQ+2
++            sta   PRC_PARM+6        ;stash old past the block
++            lda   VREQ+3
++            sta   PRC_PARM+7
++            jsr   PCPY_NEW_PATH     ;new -> slot 1 (sets DST)
++            bcs   :ret              ;posted
++            ldy   #VH_GFI
++            jsr   VSEG_PATH         ;new ptr -> VREQ+2
++            bcs   :badvfs
++            lda   PRC_PARM+6
++            sta   VREQ+12           ;old -> MXM_PTR2
++            lda   PRC_PARM+7
++            sta   VREQ+13
++            lda   #$0A              ;VFS_RENAME
++            sta   VREQ
++            jsr   VFS_GO
++            bcs   :fail             ;A = engine errno
++            jmp   PRC_RET_OK_A
++:fail       jmp   PRC_FAIL_A
++:badvfs     lda   #MLIE_NOVOL       ;no VFS mount serves it
++            jmp   PRC_FAIL_A
++:badpc      lda   #ERR_INVAL
++            jmp   PRC_FAIL_A
++:ret        rts
++
+ * -- head magic (verify reads these two cells back).
+ CSEG_MAGIC_HI
+             dfb   >CSEG_MAGIC
+diff --git a/src/kernel/kdisp.s b/src/kernel/kdisp.s
+index 676c9bf..4d5f80c 100644
+--- a/src/kernel/kdisp.s
++++ b/src/kernel/kdisp.s
+@@ -97,6 +97,11 @@ K_DISP_LO
+             dfb   <PRC_KSTAT
+             dfb   <PRC_POLL
+             dfb   <CSEG_ENTER
++* -- A2-735 reconciliation: entries 32/33 vector at FLAT guard
++* -- trampolines (procdev.s), never straight into CSEG -- the
++* -- segment is ProDOS's page until SYS_CUTOVER loads it.
++            dfb   <CSEG_SA_TRAMP
++            dfb   <CSEG_RN_TRAMP
+ K_DISP_HI
+             dfb   >PRC_SPAWN
+             dfb   >PRC_EXIT
+@@ -136,3 +141,8 @@ K_DISP_HI
+ * -- (module choice, the KSEG_BOOT precedent -- a hole would
+ * -- vector through whatever byte pair follows the table).
+             dfb   >CSEG_ENTER
++* -- A2-735 reconciliation: HI halves of the 32/33 guard
++* -- trampolines (procdev.s) -- CSEG_SA/CSEG_RN themselves are
++* -- reached only post-cutover, through KSEG_CALL.
++            dfb   >CSEG_SA_TRAMP
++            dfb   >CSEG_RN_TRAMP
+diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
+index edfd75c..6076df1 100644
+--- a/src/kernel/procdev.s
++++ b/src/kernel/procdev.s
+@@ -221,6 +221,11 @@ KSEG_LOAD
+ :lfail      sec
+             rts
+ 
++*-- K_CUTDONE -- 1-byte cutover-complete flag (A2-735): zero
++*-- at boot (ds cell, zero-filled image), set once by CSEG_CUT's
++*-- success tail. Readers: CSEG_ENTER (skip the stage reload),
++*-- the 32/33 trampolines above, and P13's VFS-tag gate.
++K_CUTDONE   ds    1
+ KL_DESTHI   ds    1
+ KL_MAXPG    ds    1
+ KL_PGCNT    ds    1
+@@ -334,6 +339,27 @@ KSEG_RELOAD
+ CSEG_ENTER  jsr   KSEG_CALL
+             da    CSEG_STAGE
+ 
++*-- CSEG_SA_TRAMP / CSEG_RN_TRAMP -- the kdisp 32/33 flat
++*-- guards (A2-735 reconciliation of 0024 onto lazy CSEG):
++*-- pre-cutover the LC common is ProDOS's, so the CSEG bodies
++*-- must not be entered at all -- refuse with ERR_NOSYS via
++*-- the shared PRC_DEVLIST tail (the SDK's chmod/rename then
++*-- fall back to ProDOS MLI, A2-732). Post-cutover the flag
++*-- is set and KSEG_CALL reaches the bodies under bank 1
++*-- (their PCPY/VSEG_PATH/VFS_GO calls are bank-independent
++*-- flat/CSEG code; only loader stores need the select).
++CSEG_SA_TRAMP
++            lda   K_CUTDONE
++            beq   CSEG_REFUSE
++            jsr   KSEG_CALL
++            da    CSEG_SA
++CSEG_RN_TRAMP
++            lda   K_CUTDONE
++            beq   CSEG_REFUSE
++            jsr   KSEG_CALL
++            da    CSEG_RN
++CSEG_REFUSE jmp   PRC_DEVLIST
++
+ *-- KSEG_LD3 -- load K_BOOTPFX with its file tag letter
+ *-- replaced (Y: 'K' KSEG, 'L' LSEG, 'C' CSEG -- the tag sits
+ *-- 3 bytes from the end, so the same slot serves all three;
+diff --git a/src/kernel/procdevs.s b/src/kernel/procdevs.s
+index eeef271..0506672 100644
+--- a/src/kernel/procdevs.s
++++ b/src/kernel/procdevs.s
+@@ -151,3 +151,17 @@ CSEG_ENTER  jmp   PRC_DEVLIST        ;ERR_NOSYS, shared
+ * -- cutover segment here, so nothing was ever saved -- plain
+ * -- rts (MAIN_IRQ_SHIM then runs exactly as before).
+ CSEG_RESTST rts
++
++* -- CSEG_SA / CSEG_RN -- SYS_VSETATTR/SYS_VRENAME stub twins
++* -- (A2-721): the real bodies are LC-common-resident
++* -- (cutseg.s, playtest.s only); every other manifest answers
++* -- ERR_NOSYS through the shared refusal (module choice, the
++* -- CSEG_CUT precedent -- kdisp.s entries 32/33 must resolve
++* -- in every image that puts the shared table).
++CSEG_SA
++CSEG_RN     jmp   PRC_DEVLIST        ;ERR_NOSYS, shared
++* -- A2-735: the kdisp 32/33 flat guard trampolines' twins --
++* -- same refusal, no flag to test in a segment-less manifest.
++CSEG_SA_TRAMP
++CSEG_RN_TRAMP
++            jmp   PRC_DEVLIST        ;ERR_NOSYS, shared
+diff --git a/src/liba/syscallp.s b/src/liba/syscallp.s
+index a9939e6..df01713 100644
+--- a/src/liba/syscallp.s
++++ b/src/liba/syscallp.s
+@@ -392,3 +392,32 @@ SC_WAITJOB  sta   PROCPARM+2     ;flags
+ SC_STOP     ldy   #SYS_STOP
+             jsr   $FF00
+             rts
++
++*-- SC_VSETATTR -- vsetattr(&blk): VFS-native setattr on a
++*-- Minix path (SYS_VSETATTR, the chmod/chown/touch half of
++*-- Phase 4b -- the MLI SET_FILE_INFO dies with ProDOS).
++*-- IN: PTR0 = pointer to the 14-byte VSA block (sc.proc.equ:
++*-- pcount, path, mask, mode, uid, gid, mtime LE). The block
++*-- is handed to the kernel AS the parameter block (the
++*-- SC_TCSETFG shape -- no PROCPARM staging). OUT: carry
++*-- clear, A = 0; carry set, A = the engine errno (or
++*-- ERR_INVAL for a bad block, MLIE_NOVOL off-VFS).
++*-- CLOBBERS: X, Y.
++SC_VSETATTR lda   PTR0
++            ldx   PTR0+1
++            ldy   #SYS_VSETATTR
++            jsr   $FF00
++            rts
++
++*-- SC_VRENAME -- vrename(&blk): VFS-native rename, cross-dir
++*-- (SYS_VRENAME, the mv half of Phase 4b). IN: PTR0 =
++*-- pointer to the 6-byte VRN block (sc.proc.equ: pcount,
++*-- old, new -- MLI-RENAME-shaped). Same hand-through shape
++*-- as SC_VSETATTR. OUT: carry clear, A = 0; carry set, A =
++*-- the engine errno (or ERR_INVAL, MLIE_NOVOL).
++*-- CLOBBERS: X, Y.
++SC_VRENAME  lda   PTR0
++            ldx   PTR0+1
++            ldy   #SYS_VRENAME
++            jsr   $FF00
++            rts
+-- 
+2.53.0
+
+
+From ccd2d72e1c66a33703dcf4447d5d762aa5ba5863 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Wed, 9 Dec 2026 16:05:47 -0600
+Subject: [PATCH 03/10] kernel: P13 VFS cold-load port, tag-dispatched (lab
+ A2-721)
+
+---
+ scripts/check_modules.py |  4 +++
+ src/kernel/cutseg.s      | 16 ++++++++++
+ src/kernel/procdevs.s    |  6 ++++
+ src/kernel/process.s     |  5 ++-
+ src/kernel/procfd2.s     |  7 +++--
+ src/kernel/procspawn3.s  | 68 ++++++++++++++++++++++++++++++++++++----
+ 6 files changed, 97 insertions(+), 9 deletions(-)
+
+diff --git a/scripts/check_modules.py b/scripts/check_modules.py
+index 7b5bee7..70a2b6c 100644
+--- a/scripts/check_modules.py
++++ b/scripts/check_modules.py
+@@ -168,6 +168,10 @@ KNOWN_DUPLICATES = {
+     # A2-735: kdisp vectors at the flat CSEG_SA_TRAMP/CSEG_RN_TRAMP
+     # guards (procdev.s); the stub twins below stay CSEG_SA/RN.
+     'CSEG_SA', 'CSEG_RN',
++    # lab patch 0024 (A2-721): CSEG_CLSA (VFS raw close) --
++    # PCLS_RAWREF_A's tag dispatch (procfd2.s, universal) needs
++    # the name in stub images, which never hold a VFS fd.
++    'CSEG_CLSA',
+     # A2-727: CSEG_ENTER, the SYS_CUTOVER entry -- procdev.s
+     # (play, CSEG_ENTER's KSEG_CALL trampoline) vs procdevs.s
+     # (refusal). Same real/stub split as CSEG_CUT above.
+diff --git a/src/kernel/cutseg.s b/src/kernel/cutseg.s
+index 4a286f9..4222047 100644
+--- a/src/kernel/cutseg.s
++++ b/src/kernel/cutseg.s
+@@ -319,6 +319,22 @@ CSEG_RNEW   jsr   VSEG_NEW
+             sta   VREQ+1
+             rts
+ 
++* -- CSEG_VOPEN -- raw VFS OPEN for the cold loader (A2-721):
++* -- VREQ+2/3 = path pointer (hot from a VSEG_PATH probe --
++* -- the caller re-probes right here, so no park can stale
++* -- it). OUT: C=0 + A = fd|$80 (never a ProDOS refnum, the
++* -- VRES convention); C=1 + A = engine errno. FLAGS = rd+wr
++* -- (VRES parity -- the proven intent, never written through).
++CSEG_VOPEN  lda   #3
++            sta   VREQ+15           ;OPEN flags: rd+wr
++            lda   #2                ;VFS_OPEN
++            sta   VREQ
++            jsr   VFS_GO
++            bcs   :ret              ;A = engine errno
++            lda   VREQ+1
++            ora   #$80              ;tag it VFS
++:ret        rts
++
+ * -- CSEG_SA -- SYS_VSETATTR (32): VFS-native setattr
+ * -- (mask/mode/uid/gid/mtime on a Minix path, Bank-59
+ * -- VFS_SETATTR $0F). IN: A/X = 14-byte VSA parm block
+diff --git a/src/kernel/procdevs.s b/src/kernel/procdevs.s
+index 0506672..275a3bf 100644
+--- a/src/kernel/procdevs.s
++++ b/src/kernel/procdevs.s
+@@ -165,3 +165,9 @@ CSEG_RN     jmp   PRC_DEVLIST        ;ERR_NOSYS, shared
+ CSEG_SA_TRAMP
+ CSEG_RN_TRAMP
+             jmp   PRC_DEVLIST        ;ERR_NOSYS, shared
++
++* -- CSEG_CLSA -- the VFS raw-close twin (A2-721): stub images
++* -- never hold a VFS fd, so PCLS_RAWREF_A's tag dispatch
++* -- never lands here -- refusal for link closure only (same
++* -- precedent as CSEG_SA/CSEG_RN above).
++CSEG_CLSA   jmp   PRC_DEVLIST        ;ERR_NOSYS, shared
+diff --git a/src/kernel/process.s b/src/kernel/process.s
+index 0d13d0b..6914c41 100644
+--- a/src/kernel/process.s
++++ b/src/kernel/process.s
+@@ -301,7 +301,10 @@ PRC_IOBUF_ID ds 1
+ *-- A2-070 EXPERIMENT (disposable): restartable cold load.
+ *-- LDR_CHAN (loader lock, $C0): inc/proc.const.equ
+ LDR_SAVE    ds    9                ;PRC_USER_PTR..PRC_IOBUF_ID
+-LDR_REF     ds    1                ;open MLI refnum (raw)
++LDR_REF     ds    1                ;open refnum (raw MLI, or
++                                 ;VFS fd+$80 for a Minix load --
++                                 ;the $80 tag selects the close
++                                 ;transport, A2-721 P13 port)
+ LDR_OWN     ds    1                ;pid of the suspended load
+ LDR_BANK    ds    1                ;PRC_CHLD_BANK (reap)
+ PRC_LENDX   ds 1                 ;lending scratch: the OFT index
+diff --git a/src/kernel/procfd2.s b/src/kernel/procfd2.s
+index d5d2e5a..4b0726f 100644
+--- a/src/kernel/procfd2.s
++++ b/src/kernel/procfd2.s
+@@ -985,9 +985,12 @@ PRC_IBF_HI_A
+             rts
+ 
+ PCLS_RAWREF_A
++            tay                    ;A2-721: a VFS fd (+$80,
++            bmi   :vfs             ;the P13 cold-load port)
+             sta   PML_CLS_PARMS+MLI_REF
+-            jsr   PMLI_CLS_CALL
+-            rts
++            jmp   PMLI_CLS_CALL
++:vfs        tya
++            jmp   CSEG_CLSA        ;A=fd -> tay -> VFS CLOSE
+ 
+ *-- PRC_FLUSH_A -- A = a refnum: MLI FLUSH. Carry + A = error.
+ PRC_FLUSH_A
+diff --git a/src/kernel/procspawn3.s b/src/kernel/procspawn3.s
+index ed2a814..3da311b 100644
+--- a/src/kernel/procspawn3.s
++++ b/src/kernel/procspawn3.s
+@@ -73,6 +73,9 @@ PRC_LD_FL_IMG
+             sta   PML_GFI_PARMS+MLI_PATHLO
+             lda   #>PRC_PATHBUF
+             sta   PML_GFI_PARMS+MLI_PATHHI
++            ldy   #VH_GFI             ;A2-721: VFS probe first
++            jsr   VFS_HOOK            ;(mount-safe; post-cutover
++            bcc   :vfsgfi             ;the only path that works)
+             jsr   PMLI_GFI_CALL
+             beq   :gfiok
+ *-- cannot read the metadata: let the OPEN below report the real
+@@ -82,6 +85,34 @@ PRC_LD_FL_IMG
+             lda   #>LOAD_BASE
+             sta   PRC_LOADADR+1
+             bra   :basedone
++*-- VFS metadata (A2-721, P13 port): VH_GFI filled the parms
++*-- from STAT (type BIN $06 iff any x bit; dates zero -- warm
++*-- never hits a VFS path, the MLI GFI fails first) and left
++*-- the size in VREQ+6..9. Size checks run here (VREQ dies at
++*-- OPEN); the type/load-base validation below is shared with
++*-- :gfiok (VFS BIN $06 flows through its inc/cmp#7 shape),
++*-- with auxtype pre-floored because VFS has none. Nothing is
++*-- open yet, so refusals join :failA (no close to unwind).
++:vfsgfi     lda   VREQ+8
++            ora   VREQ+9              ;size bank: nonzero = >64K
++            bne   :vfsbig
++            lda   VREQ+6              ;size -> REMAIN/LEN now
++            sta   PRC_REMAIN          ;(VREQ dies at OPEN; the
++            sta   PRC_IMAGE_LEN       ;LDR_OWN mutex covers this)
++            lda   VREQ+7
++            sta   PRC_REMAIN+1
++            sta   PRC_IMAGE_LEN+1
++            ora   PRC_REMAIN
++            bne   :vfsized
++            lda   #ERR_NOEXEC         ;empty file, same as :small
++            bra   :failA
++:vfsbig     lda   #ERR_NOEXEC         ;>64K, same as EOFBANK
++            bra   :failA
++:vfsized    lda   #<LOAD_BASE         ;VFS: no auxtype; floor it
++            sta   PML_GFI_PARMS+MLI_GFI_ATYPE
++            lda   #>LOAD_BASE
++            sta   PML_GFI_PARMS+MLI_GFI_ATYPE+1
++            bra   :gfiok              ;type + base, shared
+ :gfiok      jsr   LZ_STG_MT         ;save C1 before other MLI
+             lda   PML_GFI_PARMS+MLI_GFI_ACC+1 ;file_type: BIN or
+             inc   a                     ;SYS only ($06 -> 7,
+@@ -113,21 +144,37 @@ PRC_LD_FL_IMG
+             lda   PRC_IOBUF_ID
+             jsr   PRC_IBF_HI_A
+             sta   PML_OPN_PARMS+MLI_IOBUFHI
+-            jsr   PMLI_OPN_CALL
++            ldy   #VH_GFI             ;A2-721: VFS probe (pointer
++            jsr   VFS_HOOK            ;hot in VREQ+2 -- re-probed
++            bcc   :vgate              ;here, so no park stales it)
++:mlopen     jsr   PMLI_OPN_CALL
+             beq   :openok
+-            pha
+-            lda   PRC_IOBUF_ID
++:openfail   pha                       ;free the iobuf, post the
++            lda   PRC_IOBUF_ID        ;error (MLI or VFS alike)
+             jsr   PRC_FR_IBF_A
+             pla
+             jsr   PRC_FAIL_A
+             lda   #1
+             sta   K_BC_ERR
+             rts
++* -- A2-735 reconciliation: pre-cutover CSEG is not resident
++* -- (its page is ProDOS's), so a VFS-probed file takes the
++* -- ProDOS open instead -- zero CSEG entry before cutover.
++:vgate      lda   K_CUTDONE
++            bne   :vfsopen
++            bra   :mlopen
++:vfsopen    jsr   CSEG_VOPEN          ;raw open -> A=fd|$80
++            bcc   :vfsref
++            bra   :openfail           ;same unwind as MLI
++:vfsref     sta   PML_OPN_PARMS+MLI_OPEN_REF
++            bra   :openok
+ 
+ :openok     lda   PML_OPN_PARMS+MLI_OPEN_REF
+             sta   PML_GTF_PARMS+MLI_REF
+             sta   PMLI_RD_PARMS+MLI_REF
+-            jsr   PMLI_GTF_CALL
++            bit   PML_OPN_PARMS+MLI_OPEN_REF
++            bmi   :vfsok              ;VFS fd: size known from
++            jsr   PMLI_GTF_CALL       ;the GFI STAT; skip MLI GETEOF
+             bne   :readerr               ;A = the MLI error
+             lda   PML_GTF_PARMS+MLI_EOFBANK
+             beq   :small
+@@ -144,6 +191,10 @@ PRC_LD_FL_IMG
+ *-- not executable, $? 126, which is what POSIX asks for too.
+             lda   #ERR_NOEXEC
+             bra   :readerr
++*-- A2-721: VFS open lands here -- REMAIN/LEN and the empty
++*-- and too-big refusals already ran at the GFI fork (size was
++*-- in VREQ+6..8 there), so join past :small at :sized.
++:vfsok      bra   :sized
+ *-- KFIX2 1: an EMPTY file is not a program. The loader used to
+ *-- copy nothing and run whatever the bank held at the load base
+ *-- -- zeros on a fresh bank -- and a user BRK ($00) parked the
+@@ -195,9 +246,14 @@ PRC_LD_FL_IMG
+             sta   PMLI_RD_PARMS+MLI_REQHI
+             stz   PMLI_RD_PARMS+MLI_TRANSLO
+             stz   PMLI_RD_PARMS+MLI_TRANSHI
++            bit   PMLI_RD_PARMS+MLI_REF
++            bmi   :vfsrd              ;VFS fd: same A/Z contract
+             jsr   PMLI_RD_CALL
+-            beq   :readok
+-            cmp   #MLI_ERR_EOF
++            bra   :rdret
++:vfsrd      ldy   #VH_RDCH
++            jsr   VFS_HOOK            ;ref+$80 -> VFS READ
++:rdret      beq   :readok
++            cmp   #MLI_ERR_EOF        ;$4C: no VFS byte collides
+             bne   :readerr
+             jmp   :done
+ :readerr
+-- 
+2.53.0
+
+
+From 4ef475ad0b47d36a8a0badbe148ae48bae97c340 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Wed, 9 Dec 2026 16:05:50 -0600
+Subject: [PATCH 04/10] userland: VRENAME/VSETATTR cutover + cutover trigger
+ (lab A2-721)
+
+---
+ Makefile            |   2 +-
+ docs/man/chmod.1    |  17 ++++--
+ docs/man/cutover.1  |  40 +++++++++++++
+ inc/sc.proc.equ     |   7 +++
+ src/bin/chmod.s     | 101 ++++++++++++++++++++++++++++++--
+ src/bin/cutover.s   | 138 ++++++++++++++++++++++++++++++++++++++++++++
+ src/bin/mv.s        |   1 +
+ src/bin/mvtop.s     |   6 +-
+ src/liba/syscallp.s |  43 ++++++++------
+ 9 files changed, 325 insertions(+), 30 deletions(-)
+ create mode 100644 docs/man/cutover.1
+ create mode 100644 src/bin/cutover.s
+
+diff --git a/Makefile b/Makefile
+index cdf1e8e..c7fc9ef 100644
+--- a/Makefile
++++ b/Makefile
+@@ -150,7 +150,7 @@ UTILS          := echo cat ls cp rm sh ed ex grep wc mkdir mv pwd ps as touch \
+                   chtyp \
+                   nulib2 \
+                   mount umount \
+-                  bye
++                  bye cutover
+ UTIL_BINS      := $(addprefix $(BUILD)/,$(addsuffix .bin,$(UTILS)))
+ # liba's seven headers moved to inc/ alongside the ABI equates when
+ # the host and guest layouts were unified (docs/LAYOUT.md, 2026-09-16).
+diff --git a/docs/man/chmod.1 b/docs/man/chmod.1
+index 951eb8c..9c7a64a 100644
+--- a/docs/man/chmod.1
++++ b/docs/man/chmod.1
+@@ -14,12 +14,20 @@ chmod \- change file access
+ .br
+ .B chmod
+ .I \-flags file ...
++.br
++.B chmod
++.I mode file ...
+ .SH DESCRIPTION
+ The mode of each file is changed.
+-Unlike Research Unix,
+-.I chmod
+-uses ProDOS access flags, not octal modes or owner/group/other permissions.
++Two forms: symbolic ProDOS access flags, and an absolute octal
++mode (Phase 4b, VFS-native).
+ A leading + sets the named bits; a leading - clears them.
++An operand starting with a digit is an octal absolute mode
++(up to 4 digits, 0o7777): the file's mode bits are set to
++exactly that value, routed through the VFS SETATTR downcall
++instead of ProDOS SET_FILE_INFO. Owner, group and timestamps
++are not changed by either form; maux is a single-user system
++with no user or group accounts.
+ .TP
+ .B r
+ Read enabled.
+@@ -50,4 +58,5 @@ ls(1), licenses(1)
+ .SH DIAGNOSTICS
+ Exit status is 0 if every file succeeds, 1 for access/change failures, 2 for invalid flags or missing operands.
+ .SH BUGS
+-Unix rwx and numeric modes are not supported. The leading + or - is required.
++Unix rwx modes are not supported. The symbolic form requires
++the leading + or -; a leading digit selects the octal form.
+diff --git a/docs/man/cutover.1 b/docs/man/cutover.1
+new file mode 100644
+index 0000000..a23e452
+--- /dev/null
++++ b/docs/man/cutover.1
+@@ -0,0 +1,40 @@
++.\" Original maux page, MIT, 2026-12-09.
++.\" Phase 4b ProDOS-eviction trigger (A2-721): no historical
++.\" counterpart -- Research UNIX has no ProDOS to retire.
++.\" Rendered by make man-pages; staged on play image in /usr/man/.
++.TH CUTOVER 1 "December 9, 2026" maux
++.SH NAME
++cutover \- retire ProDOS, switch the machine to the VFS image
++.SH SYNOPSIS
++.B cutover
++.SH DESCRIPTION
++Complete the Phase 4 ProDOS eviction: sync the Minix VFS,
++quiesce every live ProDOS refnum, verify the staged image,
++and switch language-card read to the VFS side.
++Afterwards further ProDOS MLI calls fail clean, and
++.IR chmod (1)
++and
++.IR mv (1)
++run through the VFS SETATTR and RENAME downcalls instead of
++ProDOS.
++.PP
++There are no options and no operands.
++An operand is refused with exit status 2, and nothing is switched.
++.PP
++A refused switch exits 1 and names the errno: retry after the
++open files settle when it reports "again" (another process
++still holds a ProDOS file); any other errno is the close or
++flush error that stopped the quiesce.
++A completed switch prints a confirmation and exits 0.
++.SH FILES
++/usr/man/CUTOVER  this page
++.SH "SEE ALSO"
++.IR chmod (1),
++.IR mv (1),
++bye(1)
++.SH DIAGNOSTICS
++Exit status is 0 when ProDOS is retired, 1 when the kernel
++refuses the switch, 2 for any operand.
++.SH BUGS
++There is no way back: once ProDOS is retired the machine
++stays on the VFS side until reboot.
+diff --git a/inc/sc.proc.equ b/inc/sc.proc.equ
+index 0804df0..eea1cb4 100644
+--- a/inc/sc.proc.equ
++++ b/inc/sc.proc.equ
+@@ -438,6 +438,13 @@ SYS_VRENAME equ   33
+ PCOUNT_VRN  equ   2
+ VRN_OLD     equ   1
+ VRN_NEW     equ   3
++* -- VSA mask bits (vfs_disp.h MX_SA_* -- which of mode/uid/
++* -- gid/mtime the engine writes; unmasked fields are ignored
++* -- but the block still carries all 14 bytes).
++VSA_M_MODE  equ   1
++VSA_M_UID   equ   2
++VSA_M_GID   equ   4
++VSA_M_MTIME equ   8
+ KSTAT_SYS   equ   0
+ KSTAT_PROC  equ   1
+ 
+diff --git a/src/bin/chmod.s b/src/bin/chmod.s
+index 59cac2c..644cf6b 100644
+--- a/src/bin/chmod.s
++++ b/src/bin/chmod.s
+@@ -84,11 +84,92 @@ START       stz   ERRFLAG
+             jsr   GETARG            ;PTR0 = argv[1] (flags)
+             ldy   #0
+             lda   (PTR0),y
+-            cmp   #$AB              ;'+' high-bit
+-            beq   :setmode
+-            cmp   #$AD              ;'-' high-bit
+-            beq   :clrmode
++            cmp   #$B0              ;'0' high-bit: octal absolute
++            bcc   :symbolic         ;(VFS-native, A2-721 -- the
++            bra   :octal            ;post-cutover chmod form)
++:symbolic   cmp   #$AB              ;'+' high-bit
++            bne   :notset
++            jmp   :setmode         ;(out of beq range past :octal)
++:notset     cmp   #$AD              ;'-' high-bit
++            bne   :notclr
++            jmp   :clrmode
++:notclr     jmp   USAGE_ERR
++*---------------------------------------------------------------
++* Octal-absolute mode (A2-721): `chmod 755 path...` -- mask =
++* MODE only, uid/gid/mtime zeroed (ignored). Up to 4 octal
++* digits (0o7777); '8'/'9'/5th digit fall out to USAGE_ERR.
++*---------------------------------------------------------------
++:octal      stz   OCTMODE
++            stz   OCTMODE+1
++            ldy   #0
++:odigit     lda   (PTR0),y
++            beq   :ogot
++            cmp   #$B0
++            bcs   :od1
++            jmp   USAGE_ERR       ;(out of bcc range)
++:od1        cmp   #$B8
++            bcc   :od2
+             jmp   USAGE_ERR
++:od2        cpy   #4
++            bcc   :od3
++            jmp   USAGE_ERR       ;5th digit
++:od3
++            and   #$0F              ;digit value
++            pha
++            asl   OCTMODE
++            rol   OCTMODE+1         ;*2
++            asl   OCTMODE
++            rol   OCTMODE+1         ;*4
++            asl   OCTMODE
++            rol   OCTMODE+1         ;*8
++            pla
++            clc
++            adc   OCTMODE
++            sta   OCTMODE
++            bcc   :onocry
++            inc   OCTMODE+1         ;(stays <= 0o7777: 12 bits)
++:onocry     iny
++            bra   :odigit
++:ogot       lda   #2
++            sta   ARGIDX
++:oloop      lda   ARGIDX
++            cmp   ARGC
++            bcs   :odone
++            jsr   GETARG            ;PTR0 = argv[ARGIDX]
++            lda   #<PATHBUF
++            sta   PTR1
++            lda   #>PATHBUF
++            sta   PTR1+1
++            jsr   MKPATH
++            lda   #PCOUNT_VSA
++            sta   VSAPARM
++            lda   #<PATHBUF
++            sta   VSAPARM_PATH
++            lda   #>PATHBUF
++            sta   VSAPARM_PATH+1
++            lda   #VSA_M_MODE
++            sta   VSAPARM_MASK
++            lda   OCTMODE
++            sta   VSAPARM_MODE
++            lda   OCTMODE+1
++            sta   VSAPARM_MODE+1
++            stz   VSAPARM_UID
++            stz   VSAPARM_UID+1
++            stz   VSAPARM_GID
++            stz   VSAPARM_GID+1
++            stz   VSAPARM_MTIME
++            stz   VSAPARM_MTIME+1
++            stz   VSAPARM_MTIME+2
++            stz   VSAPARM_MTIME+3
++            lda   #<VSAPARM
++            ldx   #>VSAPARM
++            jsr   SC_VSETATTR
++            bcc   :onext
++            jsr   PRINTCHFAIL
++:onext      inc   ARGIDX
++            jmp   :oloop
++:odone      lda   ERRFLAG
++            jsr   EXIT
+ :setmode    lda   #1
+             sta   SETFLAG
+             bra   :scanfl
+@@ -302,6 +383,7 @@ SFIPARM_MTIME da  0
+             put   ../liba/mli.s
+             put   ../liba/stdio.s
+             put   ../liba/stdiofl.s
++            put   ../liba/syscallp.s
+             put   ../liba/print.s
+             put   ../liba/argv.s
+             put   ../liba/syscalls.s
+@@ -337,8 +419,19 @@ ERRFLAG     ds    1
+ SETFLAG     ds    1
+ FMASK       ds    1
+ NOTMASK     ds    1
++OCTMODE     ds    2                ;octal-absolute mode (A2-721)
+ 
+ PATHBUF     ds    65
++* -- VSAPARM: the 14-byte VFS-native setattr block (sc.proc.equ
++* -- VSA_*). Contiguous and emitted above the arena like every
++* -- other parmlist (the INITPARMS precedent).
++VSAPARM     ds    1                ;PCOUNT_VSA
++VSAPARM_PATH ds   2
++VSAPARM_MASK ds   1
++VSAPARM_MODE ds   2
++VSAPARM_UID ds    2
++VSAPARM_GID ds    2
++VSAPARM_MTIME ds  4
+ * -- ARENA-END TRIPWIRE: `*` inside `dum` is this arena's end;
+ * -- $BF00 tops the process window. check_modules' image-window
+ * -- gate cannot see this -- a `dum` arena emits no bytes.
+diff --git a/src/bin/cutover.s b/src/bin/cutover.s
+new file mode 100644
+index 0000000..aeab33b
+--- /dev/null
++++ b/src/bin/cutover.s
+@@ -0,0 +1,138 @@
++*---------------------------------------------------------------
++* cutover.s -- retire ProDOS: invoke SYS_CUTOVER (31).
++*
++* Usage: cutover
++*
++* Flash's EMU entry point for M7 Phase 4b (A2-721 item 4): the
++* one-word trigger that VFS_SYNCs, quiesces every live MLI
++* refnum, verifies the staged image and switches LC-RAM read
++* to the VFS side (CSEG_CUT, src/kernel/cutseg.s). Post-switch
++* MLI calls fail clean MLIE_NODEV; post-switch `bye` must fail
++* clean (its checks run before any round trip is attempted).
++*
++* EXIT STATUS. 0 when ProDOS is retired. 1 when the kernel
++* refuses (ERR_AGAIN while MLI files are live -- close them
++* and retry; anything else prints the raw errno). 2 for a
++* usage error (any operand).
++*
++* Uses ONLY liba (src/liba) -- no direct syscalls, no raw gate
++* address, no equates; see docs/USERLAND.md.
++*---------------------------------------------------------------
++            lst   off
++            xc
++            put   ../../inc/mm.procbank.equ
++            put   ../../inc/sc.proc.equ
++            put   ../../inc/sc.file.equ
++            put   ../../inc/sc.fd.equ
++            org   LOAD_BASE
++            dsk   ../../build/cutover.bin
++            typ   $00
++
++            put   ../../inc/zp.equ
++            put   ../../inc/stdio.equ
++            put   ../../inc/startup.equ
++            put   ../../inc/mli.equ
++
++START       lda   ARGC
++            cmp   #1
++            beq   GO
++            jmp   USAGE
++GO          jsr   SC_CUTOVER
++            bcc   CUTOK
++            jmp   CUTFAIL
++CUTOK       lda   #<OKMSG
++            sta   PTR0
++            lda   #>OKMSG
++            sta   PTR0+1
++            ldx   #FD_STDOUT
++            jsr   PUTS
++            lda   #0
++            jsr   EXIT
++
++*---------------------------------------------------------------
++* CUTFAIL -- SC_CUTOVER returned carry set. A = the errno.
++* Print "cutover: refused, error $XX" to stderr, exit 1.
++*---------------------------------------------------------------
++CUTFAIL     pha
++            lda   #<FAILMSG1
++            sta   PTR0
++            lda   #>FAILMSG1
++            sta   PTR0+1
++            ldx   #FD_STDERR
++            jsr   PUTS
++            pla
++            jsr   PRHEX2
++            lda   #<FAILMSG2
++            sta   PTR0
++            lda   #>FAILMSG2
++            sta   PTR0+1
++            ldx   #FD_STDERR
++            jsr   PUTS
++            lda   #1
++            jsr   EXIT
++
++*---------------------------------------------------------------
++* PRHEX2 -- print A as two ASCII hex digits to stderr.
++*---------------------------------------------------------------
++PRHEX2      pha
++            lsr   a
++            lsr   a
++            lsr   a
++            lsr   a
++            jsr   :nyb
++            pla
++            and   #$0F
++:nyb        cmp   #10
++            bcc   :dig
++            clc
++            adc   #"A"-10
++            bra   :out
++:dig        clc
++            adc   #"0"
++:out        sta   HEXBUF
++            stz   HEXBUF+1
++            lda   #<HEXBUF
++            sta   PTR0
++            lda   #>HEXBUF
++            sta   PTR0+1
++            ldx   #FD_STDERR
++            jsr   PUTS
++            rts
++
++USAGE       lda   #<USAGEMSG
++            sta   PTR0
++            lda   #>USAGEMSG
++            sta   PTR0+1
++            ldx   #FD_STDERR
++            jsr   PUTS
++            lda   #2
++            jsr   EXIT
++
++OKMSG       asc   "cutover: ProDOS retired, VFS live"
++            dfb   $8D,$00
++FAILMSG1    asc   "cutover: refused, error $"
++            dfb   $00
++FAILMSG2    dfb   $8D,$00
++USAGEMSG    asc   "usage: cutover"
++            dfb   $8D,$00
++
++            put   ../liba/string.s
++            put   ../liba/stdio.s
++            put   ../liba/stdiofl.s
++            put   ../liba/print.s
++            put   ../liba/syscalls.s
++            put   ../liba/syscallp.s
++            put   ../liba/libabss.s
++
++*---------------------------------------------------------------
++* cutover's bss -- `dum`/`dend` at the TEXTUAL END, past every
++* emitted byte, anchored at LIBA_BSSEND rather than `*`.
++* Anything emitted after `dend` would silently overlay it.
++* HEXBUF is written by PRHEX2 before every read.
++*---------------------------------------------------------------
++            dum   LIBA_BSSEND
++HEXBUF      ds    3
++* -- ARENA-END TRIPWIRE (see pwd.s): `*` inside `dum` is this
++* -- arena's end; $BF00 tops the process window.
++            err   */$BF00
++            dend
+diff --git a/src/bin/mv.s b/src/bin/mv.s
+index ad04977..0badbde 100644
+--- a/src/bin/mv.s
++++ b/src/bin/mv.s
+@@ -168,6 +168,7 @@ PROMPTMSG   asc   "mv: overwrite? "
+             put   ../liba/cptree.s
+             put   ../liba/cptree2.s
+             put   ../liba/syscalls.s
++            put   ../liba/syscallp.s
+             put   ../liba/libabss.s
+             put   ../liba/cptreebss.s
+ 
+diff --git a/src/bin/mvtop.s b/src/bin/mvtop.s
+index 7b5bd90..b9cd953 100644
+--- a/src/bin/mvtop.s
++++ b/src/bin/mvtop.s
+@@ -572,7 +572,9 @@ DSTRESOLV   stz   DSLASHED
+             rts
+ 
+ *---------------------------------------------------------------
+-* TRYRENAME -- MLI RENAME. Carry clear on success.
++* TRYRENAME -- VFS-native rename (SYS_VRENAME, A2-721 -- the
++* MLI RENAME dies with ProDOS; RNPARM is MLI-RENAME-shaped
++* so the block works unchanged). Carry clear on success.
+ *---------------------------------------------------------------
+ TRYRENAME   lda   #<SRCBUF
+             sta   PTR0
+@@ -594,7 +596,7 @@ TRYRENAME   lda   #<SRCBUF
+             jsr   MKPATH
+             lda   #<RNPARM
+             ldx   #>RNPARM
+-            jsr   SC_RENAME
++            jsr   SC_VRENAME
+             rts
+ 
+ *---------------------------------------------------------------
+diff --git a/src/liba/syscallp.s b/src/liba/syscallp.s
+index df01713..d795342 100644
+--- a/src/liba/syscallp.s
++++ b/src/liba/syscallp.s
+@@ -396,28 +396,33 @@ SC_STOP     ldy   #SYS_STOP
+ *-- SC_VSETATTR -- vsetattr(&blk): VFS-native setattr on a
+ *-- Minix path (SYS_VSETATTR, the chmod/chown/touch half of
+ *-- Phase 4b -- the MLI SET_FILE_INFO dies with ProDOS).
+-*-- IN: PTR0 = pointer to the 14-byte VSA block (sc.proc.equ:
+-*-- pcount, path, mask, mode, uid, gid, mtime LE). The block
+-*-- is handed to the kernel AS the parameter block (the
+-*-- SC_TCSETFG shape -- no PROCPARM staging). OUT: carry
+-*-- clear, A = 0; carry set, A = the engine errno (or
+-*-- ERR_INVAL for a bad block, MLIE_NOVOL off-VFS).
+-*-- CLOBBERS: X, Y.
+-SC_VSETATTR lda   PTR0
+-            ldx   PTR0+1
+-            ldy   #SYS_VSETATTR
++*-- IN: A/X = pointer to the 14-byte VSA block (sc.proc.equ:
++*-- pcount, path, mask, mode, uid, gid, mtime LE) -- the
++*-- SC_SFI shape, no PROCPARM staging. OUT: carry clear,
++*-- A = 0; carry set, A = the engine errno (ERR_INVAL for a
++*-- bad block, MLIE_NOVOL off-VFS). CLOBBERS: Y.
++SC_VSETATTR ldy   #SYS_VSETATTR
+             jsr   $FF00
+             rts
+ 
+ *-- SC_VRENAME -- vrename(&blk): VFS-native rename, cross-dir
+-*-- (SYS_VRENAME, the mv half of Phase 4b). IN: PTR0 =
+-*-- pointer to the 6-byte VRN block (sc.proc.equ: pcount,
+-*-- old, new -- MLI-RENAME-shaped). Same hand-through shape
+-*-- as SC_VSETATTR. OUT: carry clear, A = 0; carry set, A =
+-*-- the engine errno (or ERR_INVAL, MLIE_NOVOL).
+-*-- CLOBBERS: X, Y.
+-SC_VRENAME  lda   PTR0
+-            ldx   PTR0+1
+-            ldy   #SYS_VRENAME
++*-- (SYS_VRENAME, the mv half of Phase 4b). IN: A/X = pointer
++*-- to the 6-byte VRN block (sc.proc.equ: pcount, old, new --
++*-- MLI-RENAME-shaped, so existing RNPARM blocks work
++*-- unchanged). Same hand-through shape as SC_VSETATTR.
++*-- OUT: carry clear, A = 0; carry set, A = the engine errno
++*-- (ERR_INVAL, MLIE_NOVOL). CLOBBERS: Y.
++SC_VRENAME  ldy   #SYS_VRENAME
++            jsr   $FF00
++            rts
++
++*-- SC_CUTOVER -- cutover(): retire ProDOS, switch LC-RAM read
++*-- to the VFS image (SYS_CUTOVER, the Phase 4b trigger half --
++*-- Flash's EMU entry point, A2-721 item 4). IN: none. OUT:
++*-- carry clear, A = 0 (ProDOS retired); carry set, A = the
++*-- engine errno (ERR_AGAIN while MLI files are live -- retry
++*-- after they settle -- else the close/flush error passed
++*-- through). CLOBBERS: Y.
++SC_CUTOVER  ldy   #SYS_CUTOVER
+             jsr   $FF00
+             rts
+-- 
+2.53.0
+
+
+From 791b2f9b6afa0d8b3855eacc4889c07e486a24a3 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Wed, 9 Dec 2026 16:05:50 -0600
+Subject: [PATCH 05/10] kernel: CSEG_VOPEN stub twin for segment-less manifests
+ (lab A2-721)
+
+---
+ src/kernel/procdevs.s | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/src/kernel/procdevs.s b/src/kernel/procdevs.s
+index 275a3bf..5e9e8fe 100644
+--- a/src/kernel/procdevs.s
++++ b/src/kernel/procdevs.s
+@@ -171,3 +171,9 @@ CSEG_RN_TRAMP
+ * -- never lands here -- refusal for link closure only (same
+ * -- precedent as CSEG_SA/CSEG_RN above).
+ CSEG_CLSA   jmp   PRC_DEVLIST        ;ERR_NOSYS, shared
++
++* -- CSEG_VOPEN -- the VFS raw-open twin (A2-721): stub images
++* -- never cut over (CSEG_CUT refuses), so the P13 cold-load
++* -- port's open never lands here -- refusal for link closure
++* -- only (same precedent as CSEG_CLSA above).
++CSEG_VOPEN  jmp   PRC_DEVLIST        ;ERR_NOSYS, shared
+-- 
+2.53.0
+
+
+From c2e381a40a4b07ea943de23513498af3418c4134 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Wed, 9 Dec 2026 16:06:23 -0600
+Subject: [PATCH 06/10] gates+split: sysvfs liba split, roster updates, make
+ budget (lab A2-721)
+
+---
+ docs/CSEG.md                | 58 +++++++++++++++++++++++++++++++++++++
+ docs/KLEDGER-TABLE.md       | 36 ++++++++++-------------
+ scripts/check_equ_fwd.py    |  6 +++-
+ scripts/check_modules.py    |  4 +++
+ scripts/check_poison.py     |  6 ++++
+ scripts/check_purity.py     |  7 +++++
+ scripts/encoding_census.txt |  1 +
+ src/bin/chmod.s             |  6 ++--
+ src/bin/cutover.s           |  2 +-
+ src/bin/make.s              | 14 +++++++--
+ src/bin/mv.s                |  2 +-
+ src/kernel/procspawn3.s     |  6 ++--
+ src/liba/syscallp.s         | 37 +++--------------------
+ src/liba/sysvfs.s           | 48 ++++++++++++++++++++++++++++++
+ 14 files changed, 169 insertions(+), 64 deletions(-)
+ create mode 100644 src/liba/sysvfs.s
+
+diff --git a/docs/CSEG.md b/docs/CSEG.md
+index 6af4ca7..b86fc01 100644
+--- a/docs/CSEG.md
++++ b/docs/CSEG.md
+@@ -167,3 +167,61 @@ before every return.
+   bytes (or compress the dispatch tables -- a redesign, not
+   a squeeze), handler bodies in CSEG (room: ~7.7 KiB free).
+ 
++## Phase 4b (A2-721): SETATTR/RENAME + P13 in CSEG (measured)
++
++Flat headroom came from moving the VFS wrappers OUT of
++flat, not from squeezing the tables: `VFS_SYNC/CLS/EOF/
++TRNC/MOD/RDCH/WRCH` bodies moved to CSEG (`CSEG_SYNC/CLS/
++EOF/TRNC/MOD/RDCH/WRCH`, ~167 B, always mapped COMMON so
++plain `jmp` reaches them); flat keeps 7 one-`jmp`
++trampolines (21 B for 14 B of `beq` -- net flat -19 B:
++`MAUXPLAY.SYSTEM` 34,790 -> 34,771 B, ends `$A7D3` vs
++`PT_HOLD` $A7E8: **21 B free**). The reclaimed room holds
++`K_DISP_LO`/`K_DISP_HI` +2 entries each (syscalls 32/33,
++the shared 4 flat bytes step 6 needed).
++
++- `CSEG_SA` (32, `VFS_SETATTR` $0F) / `CSEG_RN` (33,
++  `VFS_RENAME`): 14-byte VSA block (pcount, path, mask,
++  mode, uid, gid, mtime LE) and 6-byte MLI-shaped VRN
++  block, both handed through (`A/X`, no `PROCPARM`
++  staging). Stub twins in `procdevs.s` answer `ERR_NOSYS`
++  for segment-less manifests (the `CSEG_CUT` precedent);
++  `CSEG_VOPEN`/`CSEG_CLSA` twins cover the shared P13
++  open/close references the same way.
++- P13 cold-spawn port (A2-573, +253 B): `(vfs_fd, vfs_pos)`
++  suspend/resume, 9 B save area unchanged, fd index in
++  `LDR_REF`, `pos` in the fd table, tag-dispatched on the
++  `$80` VFS bit. No new opcode, no mailbox change.
++- CSEG now 613 B of 31 pages (was 230 B: +167 wrappers,
++  +SA/RN bodies, +P13 port, +VOPEN). KSEG 3,049 B, LSEG
++  2,045 B unchanged (ledger: 40,478 B exhaustive).
++- Userland: `mv` via `SC_VRENAME` (same `RNPARM` block);
++  `chmod` gains octal-absolute mode via `SC_VSETATTR`
++  (mask = `MODE`, uid/gid/mtime zeroed-ignored; symbolic
++  form unchanged); new `cutover` trigger invokes
++  `SC_CUTOVER`. Wrappers live in `src/liba/sysvfs.s`
++  (not `syscallp.s`): every `syscallp.s` consumer would
++  otherwise link 18 B it never calls, and `sh`'s LOW
++  image sits 5 B under its `$6C78` ring wall
++  (`SH_BUDGET` 25,720, pinned -- the wall, not the
++  tripwire, binds). `src/bin/cutover.s` joins `UTILS`,
++  the census/poison/purity rosters, and the play image.
++- `MK_TXTSZ` 22,528 -> 22,800 (`src/bin/make.s`): the
++  86th util plus the wrapper modules overflow the native
++  selfmake `MAKEFILE` (measured 22,752 vs 22,526 usable;
++  only 14 liba lists are shared so the macro budget
++  cannot compress further). Arena wall `err */$BF00`
++  unchanged and holding: the bump assembles iff it fits.
++  S5 representation squeeze for util 87+ tracked
++  separately.
++- Gates (HOST): `check-patched` 24 pass / 5 fail (4 known:
++  dialect, e2e-host, host-sweep, stagebin; 1
++  environmental: deps-selftest KeyError, sandbox DNS);
++  check-kledger, check-modules, check-memmap, check-lc,
++  check-lseg, check-nas-selfmake-image, check-release-pack,
++  check-e2e-fs-host PASS; `scripts/test-host-scripts.sh`
++  ALL PASS. EMU (Flash): plan step 7 (cold-spawn
++  per-fd `pos` pair, post-switch `bye path` clean-failure,
++  `$C800` assertion) plus the selfmake CHECK (guest make
++  with the widened text buffer rebuilds the world).
++
+diff --git a/docs/KLEDGER-TABLE.md b/docs/KLEDGER-TABLE.md
+index d046a03..f66ffc4 100644
+--- a/docs/KLEDGER-TABLE.md
++++ b/docs/KLEDGER-TABLE.md
+@@ -31,11 +31,11 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 33793 listing rows.  Ev
+ | family | members | bytes | share |
+ |---|---|---:|---:|
+ | console | tty*.s, ultraterm*.s | 10400 | 29.9% |
+-| files | procfile*, procfd*, procmli*, vroot, procdev | 9601 | 27.6% |
+-| process | process*, procspawn*, spawn*, sched*, lazyfree, procfork | 7471 | 21.5% |
++| files | procfile*, procfd*, procmli*, vroot, procdev | 9482 | 27.3% |
++| process | process*, procspawn*, spawn*, sched*, lazyfree, procfork | 7567 | 21.8% |
+ | entry | entry*, bankcopy, timer, ser, procsig*, procbye | 2736 | 7.9% |
+ | harness | src/test/* | 1704 | 4.9% |
+-| small | ffpage, kdisp, mouse | 405 | 1.2% |
++| small | ffpage, kdisp, mouse | 409 | 1.2% |
+ | other kernel | every other src/kernel module | 2473 | 7.1% |
+ 
+ ### by module
+@@ -61,9 +61,9 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 33793 listing rows.  Ev
+ | src/kernel/prockstat.s | 903 | 677 | 0 | 226 | 0 |
+ | src/kernel/sched.s | 900 | 767 | 0 | 133 | 0 |
+ | src/kernel/procmli.s | 862 | 791 | 67 | 4 | 0 |
++| src/kernel/procspawn3.s | 862 | 862 | 0 | 0 | 0 |
+ | src/kernel/ultraterm2.s | 813 | 753 | 60 | 0 | 0 |
+ | src/kernel/tty5.s | 777 | 769 | 0 | 8 | 0 |
+-| src/kernel/procspawn3.s | 766 | 766 | 0 | 0 | 0 |
+ | src/kernel/procpool.s | 710 | 544 | 0 | 166 | 0 |
+ | src/kernel/procfile2.s | 695 | 695 | 0 | 0 | 0 |
+ | src/kernel/procfile.s | 615 | 615 | 0 | 0 | 0 |
+@@ -88,7 +88,7 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 33793 listing rows.  Ev
+ | src/kernel/procmli2.s | 111 | 111 | 0 | 0 | 0 |
+ | src/kernel/procbye.s | 103 | 78 | 15 | 10 | 0 |
+ | src/kernel/mouse.s | 87 | 87 | 0 | 0 | 0 |
+-| src/kernel/kdisp.s | 62 | 0 | 62 | 0 | 0 |
++| src/kernel/kdisp.s | 66 | 0 | 66 | 0 | 0 |
+ | src/kernel/ultraterm.s | 45 | 0 | 0 | 45 | 0 |
+ | src/kernel/spawnpl.s | 5 | 5 | 0 | 0 | 0 |
+ | src/test/playtest.s | 5 | 3 | 0 | 2 | 0 |
+@@ -98,8 +98,8 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 33793 listing rows.  Ev
+ | bytes | module | label | kind |
+ |---:|---|---|---|
+ | 3 | src/test/playtest.s | (file head) | code |
+-| 31 | src/kernel/kdisp.s | K_DISP_LO | data |
+-| 31 | src/kernel/kdisp.s | K_DISP_HI | data |
++| 33 | src/kernel/kdisp.s | K_DISP_LO | data |
++| 33 | src/kernel/kdisp.s | K_DISP_HI | data |
+ | 2 | src/test/playtest.s | K_IRQ_HOOK | storage |
+ | 1 | src/kernel/entry.s | K_CALLER_SP | storage |
+ | 1 | src/kernel/entry.s | K_OUTBANK | storage |
+@@ -878,7 +878,7 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 33793 listing rows.  Ev
+ | 2 | src/kernel/spawnpl.s | PRC_BLTN | code |
+ | 3 | src/kernel/spawnpl.s | PRC_LD_ANY | code |
+ | 15 | src/kernel/procspawn3.s | PRC_CHK_BASE | code |
+-| 496 | src/kernel/procspawn3.s | PRC_LD_FL_IMG | code |
++| 592 | src/kernel/procspawn3.s | PRC_LD_FL_IMG | code |
+ | 34 | src/kernel/procspawn3.s | PRC_STMP_BANK | code |
+ | 36 | src/kernel/procspawn3.s | PRC_SYNTH_FRM | code |
+ | 13 | src/kernel/procspawn3.s | PRC_GFI_PATH | code |
+@@ -983,7 +983,7 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 33793 listing rows.  Ev
+ | 53 | src/kernel/procfd2.s | PRC_FIND_FROM | code |
+ | 85 | src/kernel/procfd2.s | PRC_ANCESTBSY | code |
+ | 9 | src/kernel/procfd2.s | PRC_IBF_HI_A | code |
+-| 7 | src/kernel/procfd2.s | PCLS_RAWREF_A | code |
++| 13 | src/kernel/procfd2.s | PCLS_RAWREF_A | code |
+ | 14 | src/kernel/procfd2.s | PRC_FLUSH_A | code |
+ | 10 | src/kernel/procfd2.s | PRC_RET_MLI_A | code |
+ | 14 | src/kernel/procmli.s | PMLI_CRT_CALL | code |
+@@ -1154,18 +1154,14 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 33793 listing rows.  Ev
+ | 6 | src/kernel/procdev.s | VFS_BNAME | data |
+ | 63 | src/kernel/procdev.s | VFS_BOOT | code |
+ | 11 | src/kernel/procdev.s | VFS_GO | code |
+-| 31 | src/kernel/procdev.s | VFS_DISP | code |
+-| 4 | src/kernel/procdev.s | VFS_SYNC | code |
++| 52 | src/kernel/procdev.s | VFS_DISP | code |
++| 3 | src/kernel/procdev.s | VFS_SYNC | code |
+ | 3 | src/kernel/procdev.s | VFS_CLS | code |
+-| 3 | src/kernel/procdev.s | VFS_CLSA | code |
+-| 6 | src/kernel/procdev.s | VFS_OPGO | code |
+-| 26 | src/kernel/procdev.s | VFS_EOF | code |
+-| 22 | src/kernel/procdev.s | VFS_TRNC | code |
+-| 32 | src/kernel/procdev.s | VFS_MOD | code |
+-| 6 | src/kernel/procdev.s | VFS_RDCH | code |
+-| 4 | src/kernel/procdev.s | VFS_WRCH | code |
+-| 51 | src/kernel/procdev.s | VFS_XFER | code |
+-| 10 | src/kernel/procdev.s | VFS_RNEW | code |
++| 3 | src/kernel/procdev.s | VFS_EOF | code |
++| 3 | src/kernel/procdev.s | VFS_TRNC | code |
++| 3 | src/kernel/procdev.s | VFS_MOD | code |
++| 3 | src/kernel/procdev.s | VFS_RDCH | code |
++| 3 | src/kernel/procdev.s | VFS_WRCH | code |
+ | 16 | src/kernel/procdev.s | OFT_UNIT | storage |
+ | 16 | src/kernel/procdev.s | OFT_BLKPOS0 | storage |
+ | 16 | src/kernel/procdev.s | OFT_BLKPOS1 | storage |
+diff --git a/scripts/check_equ_fwd.py b/scripts/check_equ_fwd.py
+index 27f3b0c..220a06b 100644
+--- a/scripts/check_equ_fwd.py
++++ b/scripts/check_equ_fwd.py
+@@ -196,7 +196,11 @@ UNIT_IMM_ALLOWANCE = 0
+ # review, 2026-08-28.) The roster is derived from the Makefile's own
+ # merlin32 recipes, so it moves when real units are added or removed --
+ # which is a deliberate act that should update this line too.
+-UNIT_ROSTER_EXPECTED = 161       # 159 + 2 (fdatest, fdatestp: DUPFD-1
++UNIT_ROSTER_EXPECTED = 162       # 161 + 1 (cutover, util/cutover,
++                                 # 2026-12-09 -- the SYS_CUTOVER
++                                 # trigger; single-file top-level
++                                 # unit, no `put` split modules).
++                                 # 159 + 2 (fdatest, fdatestp: DUPFD-1
+                                  # phase K, docs/DUPFD-1-NOTES.md);
+                                  # 158 + 1 (byetenantr: KFIX2 item 4's
+                                  # tenant that rewrites a program,
+diff --git a/scripts/check_modules.py b/scripts/check_modules.py
+index 70a2b6c..d654d8a 100644
+--- a/scripts/check_modules.py
++++ b/scripts/check_modules.py
+@@ -172,6 +172,10 @@ KNOWN_DUPLICATES = {
+     # PCLS_RAWREF_A's tag dispatch (procfd2.s, universal) needs
+     # the name in stub images, which never hold a VFS fd.
+     'CSEG_CLSA',
++    # lab patch 0024 (A2-721): CSEG_VOPEN (VFS raw open) -- the
++    # P13 cold-load port's open (procspawn3.s, universal) needs
++    # the name in stub images, which never cut over.
++    'CSEG_VOPEN',
+     # A2-727: CSEG_ENTER, the SYS_CUTOVER entry -- procdev.s
+     # (play, CSEG_ENTER's KSEG_CALL trampoline) vs procdevs.s
+     # (refusal). Same real/stub split as CSEG_CUT above.
+diff --git a/scripts/check_poison.py b/scripts/check_poison.py
+index c4ffe92..bb55c34 100644
+--- a/scripts/check_poison.py
++++ b/scripts/check_poison.py
+@@ -911,6 +911,12 @@ POISON_DEBT = {
+     # the refused-operand path exits normally, and that path writes
+     # nothing but a message.
+     'shutdown',
++    # cutover (Phase 4b, 2026-12-09): one `dum`-arena cell (HEXBUF,
++    # written by PRHEX2 before every read -- write-before-read, so a
++    # poison would be vacuous) plus read-only message strings; no
++    # repeat-pair staged in build_textaudit_image.py yet. Debt is
++    # "not yet staged", not "cannot be measured" (bye's shape).
++    'cutover',
+     # bye (bye slice 1, 2026-09-25): same "no bss cell of its own"
+     # shape as reset/true/false/shutdown -- its `dum` block is the
+     # shared liba arena trailer and the arena-end tripwire only, and
+diff --git a/scripts/check_purity.py b/scripts/check_purity.py
+index eca7f9f..91a2cbc 100644
+--- a/scripts/check_purity.py
++++ b/scripts/check_purity.py
+@@ -795,6 +795,13 @@ TEXT_UNAUDITED = {
+     'false': 'genuinely spawnable but not yet MEASURED (POSIX no-op, '
+              '2026-09-07): true.s with `lda #1`. Same 123-byte '
+              'no-bss/no-writable-text shape; promote once measured.',
++    'cutover': 'genuinely spawnable but not yet MEASURED (Phase 4b, '
++               '2026-12-09): 1703 bytes, one SC_CUTOVER call plus '
++               'PUTS/EXIT -- one `dum`-arena cell (HEXBUF, written by '
++               'PRHEX2 before every read) and read-only message '
++               'strings, immutable by construction in reset/stty\'s '
++               'exact shape. Promote once a check-textaudit pair '
++               'measures it.',
+     'vi': 'genuinely spawnable but not yet MEASURED (docs/VI-DESIGN.md '
+           'birth task, 2026-09-02): its manifest mirrors `ex`\'s own '
+           'shape by construction -- the SAME `dum REGEX_BSSEND` bss '
+diff --git a/scripts/encoding_census.txt b/scripts/encoding_census.txt
+index ba033b7..7522b12 100644
+--- a/scripts/encoding_census.txt
++++ b/scripts/encoding_census.txt
+@@ -90,6 +90,7 @@ stty exempt | terminal modes from argv
+ vidmode exempt | video card control from argv
+ chvt exempt | console switch from argv
+ shutdown exempt | system call
++cutover exempt | system call
+ bye exempt | QUIT to a ProDOS program
+ mount exempt | block device and path operands
+ umount exempt | path operand
+diff --git a/src/bin/chmod.s b/src/bin/chmod.s
+index 644cf6b..1fdc138 100644
+--- a/src/bin/chmod.s
++++ b/src/bin/chmod.s
+@@ -84,12 +84,12 @@ START       stz   ERRFLAG
+             jsr   GETARG            ;PTR0 = argv[1] (flags)
+             ldy   #0
+             lda   (PTR0),y
+-            cmp   #$B0              ;'0' high-bit: octal absolute
++            cmp   #$B0              ;'0' high-bit: octal
+             bcc   :symbolic         ;(VFS-native, A2-721 -- the
+             bra   :octal            ;post-cutover chmod form)
+ :symbolic   cmp   #$AB              ;'+' high-bit
+             bne   :notset
+-            jmp   :setmode         ;(out of beq range past :octal)
++            jmp   :setmode         ;(too far for beq)
+ :notset     cmp   #$AD              ;'-' high-bit
+             bne   :notclr
+             jmp   :clrmode
+@@ -383,7 +383,7 @@ SFIPARM_MTIME da  0
+             put   ../liba/mli.s
+             put   ../liba/stdio.s
+             put   ../liba/stdiofl.s
+-            put   ../liba/syscallp.s
++            put   ../liba/sysvfs.s
+             put   ../liba/print.s
+             put   ../liba/argv.s
+             put   ../liba/syscalls.s
+diff --git a/src/bin/cutover.s b/src/bin/cutover.s
+index aeab33b..710689a 100644
+--- a/src/bin/cutover.s
++++ b/src/bin/cutover.s
+@@ -121,7 +121,7 @@ USAGEMSG    asc   "usage: cutover"
+             put   ../liba/stdiofl.s
+             put   ../liba/print.s
+             put   ../liba/syscalls.s
+-            put   ../liba/syscallp.s
++            put   ../liba/sysvfs.s
+             put   ../liba/libabss.s
+ 
+ *---------------------------------------------------------------
+diff --git a/src/bin/make.s b/src/bin/make.s
+index 90fc697..5ff498e 100644
+--- a/src/bin/make.s
++++ b/src/bin/make.s
+@@ -76,8 +76,18 @@
+ *-- nas graph's per-piece rules) -> 24,576 (2026-09-18, macros:
+ *-- the file shrank and the arena bought MK_DEPBUF with the
+ *-- difference) -> 22,656 (A2-727, the cut-stage module: the
+-*-- self-rebuild MAKEFILE went 22,536 B against 22,526 usable).
+-MK_TXTSZ    equ   22656     ;makefile text held whole, RAW
++*-- self-rebuild MAKEFILE went 22,536 B against 22,526 usable)
++*-- -> 22,800 (Phase 4b, lab patch 0024, A2-735 reconciliation:
++*-- the 86th util (cutover) plus the VFS wrapper modules do not
++*-- fit the usable bytes (measured 22,752 with the trigger
++*-- staged, 22,559 without). Only 14 liba lists are shared by 2+
++*-- utils, so raising the macro budget (48 of 64 used) buys
++*-- nothing, and inference already covers every inferable unit:
++*-- the roster, not the representation, is over. The S5
++*-- representation squeeze for util 87+ is tracked separately;
++*-- this buys the measured margin. The arena's own `err */$BF00`
++*-- below stays the wall: this assembles iff it fits.
++MK_TXTSZ    equ   22800     ;makefile text held whole, RAW
+ *-- 224 -> 240 on 2026-09-13 (the as graph reached 225 rules) ->
+ *-- 192 on 2026-09-18, a REDUCTION: two inference rules replace
+ *-- the 512 assembly rules the nas graph used to spell out, so
+diff --git a/src/bin/mv.s b/src/bin/mv.s
+index 0badbde..89e50dc 100644
+--- a/src/bin/mv.s
++++ b/src/bin/mv.s
+@@ -168,7 +168,7 @@ PROMPTMSG   asc   "mv: overwrite? "
+             put   ../liba/cptree.s
+             put   ../liba/cptree2.s
+             put   ../liba/syscalls.s
+-            put   ../liba/syscallp.s
++            put   ../liba/sysvfs.s
+             put   ../liba/libabss.s
+             put   ../liba/cptreebss.s
+ 
+diff --git a/src/kernel/procspawn3.s b/src/kernel/procspawn3.s
+index 3da311b..5aef1be 100644
+--- a/src/kernel/procspawn3.s
++++ b/src/kernel/procspawn3.s
+@@ -98,13 +98,13 @@ PRC_LD_FL_IMG
+             bne   :vfsbig
+             lda   VREQ+6              ;size -> REMAIN/LEN now
+             sta   PRC_REMAIN          ;(VREQ dies at OPEN; the
+-            sta   PRC_IMAGE_LEN       ;LDR_OWN mutex covers this)
++            sta   PRC_IMAGE_LEN       ;LDR_OWN mutex covers it)
+             lda   VREQ+7
+             sta   PRC_REMAIN+1
+             sta   PRC_IMAGE_LEN+1
+             ora   PRC_REMAIN
+             bne   :vfsized
+-            lda   #ERR_NOEXEC         ;empty file, same as :small
++            lda   #ERR_NOEXEC         ;empty file, as :small
+             bra   :failA
+ :vfsbig     lda   #ERR_NOEXEC         ;>64K, same as EOFBANK
+             bra   :failA
+@@ -174,7 +174,7 @@ PRC_LD_FL_IMG
+             sta   PMLI_RD_PARMS+MLI_REF
+             bit   PML_OPN_PARMS+MLI_OPEN_REF
+             bmi   :vfsok              ;VFS fd: size known from
+-            jsr   PMLI_GTF_CALL       ;the GFI STAT; skip MLI GETEOF
++            jsr   PMLI_GTF_CALL       ;GFI STAT, skip MLI GETEOF
+             bne   :readerr               ;A = the MLI error
+             lda   PML_GTF_PARMS+MLI_EOFBANK
+             beq   :small
+diff --git a/src/liba/syscallp.s b/src/liba/syscallp.s
+index d795342..01b8b46 100644
+--- a/src/liba/syscallp.s
++++ b/src/liba/syscallp.s
+@@ -393,36 +393,7 @@ SC_STOP     ldy   #SYS_STOP
+             jsr   $FF00
+             rts
+ 
+-*-- SC_VSETATTR -- vsetattr(&blk): VFS-native setattr on a
+-*-- Minix path (SYS_VSETATTR, the chmod/chown/touch half of
+-*-- Phase 4b -- the MLI SET_FILE_INFO dies with ProDOS).
+-*-- IN: A/X = pointer to the 14-byte VSA block (sc.proc.equ:
+-*-- pcount, path, mask, mode, uid, gid, mtime LE) -- the
+-*-- SC_SFI shape, no PROCPARM staging. OUT: carry clear,
+-*-- A = 0; carry set, A = the engine errno (ERR_INVAL for a
+-*-- bad block, MLIE_NOVOL off-VFS). CLOBBERS: Y.
+-SC_VSETATTR ldy   #SYS_VSETATTR
+-            jsr   $FF00
+-            rts
+-
+-*-- SC_VRENAME -- vrename(&blk): VFS-native rename, cross-dir
+-*-- (SYS_VRENAME, the mv half of Phase 4b). IN: A/X = pointer
+-*-- to the 6-byte VRN block (sc.proc.equ: pcount, old, new --
+-*-- MLI-RENAME-shaped, so existing RNPARM blocks work
+-*-- unchanged). Same hand-through shape as SC_VSETATTR.
+-*-- OUT: carry clear, A = 0; carry set, A = the engine errno
+-*-- (ERR_INVAL, MLIE_NOVOL). CLOBBERS: Y.
+-SC_VRENAME  ldy   #SYS_VRENAME
+-            jsr   $FF00
+-            rts
+-
+-*-- SC_CUTOVER -- cutover(): retire ProDOS, switch LC-RAM read
+-*-- to the VFS image (SYS_CUTOVER, the Phase 4b trigger half --
+-*-- Flash's EMU entry point, A2-721 item 4). IN: none. OUT:
+-*-- carry clear, A = 0 (ProDOS retired); carry set, A = the
+-*-- engine errno (ERR_AGAIN while MLI files are live -- retry
+-*-- after they settle -- else the close/flush error passed
+-*-- through). CLOBBERS: Y.
+-SC_CUTOVER  ldy   #SYS_CUTOVER
+-            jsr   $FF00
+-            rts
++*-- SC_VSETATTR / SC_VRENAME / SC_CUTOVER live in sysvfs.s
++*-- (Phase 4b split, A2-721): only chmod/mv/cutover call them,
++*-- so the other twenty syscallp.s consumers do not pay 18 B
++*-- to link them -- the sysvroot.s SC_B* precedent.
+diff --git a/src/liba/sysvfs.s b/src/liba/sysvfs.s
+new file mode 100644
+index 0000000..d76a61d
+--- /dev/null
++++ b/src/liba/sysvfs.s
+@@ -0,0 +1,48 @@
++*---------------------------------------------------------------
++* sysvfs.s -- the VFS-era syscall stubs (Phase 4b): SC_VSETATTR,
++* SC_VRENAME and SC_CUTOVER for the three programs that invoke
++* them (chmod, mv, cutover) without making every other
++* syscallp.s consumer pay 18 B to link them -- the same split
++* the 2026-08-21 syscalls.s/syscallp.s divide and sysvroot.s's
++* SC_B* pair already use. None of the three touches PROCPARM
++* (hand-through A/X or no parameters at all), so this file
++* needs no BSS of its own; every consumer already `put`s
++* syscalls.s (PROCPARM's home) first.
++*   SC_VSETATTR A/X = 14-byte VSA block (sc.proc.equ)
++*   SC_VRENAME  A/X = 6-byte VRN block (sc.proc.equ)
++*   SC_CUTOVER  no parameters
++*---------------------------------------------------------------
++
++*-- SC_VSETATTR -- vsetattr(&blk): VFS-native setattr on a
++*-- Minix path (SYS_VSETATTR, the chmod half of Phase 4b --
++*-- the MLI SET_FILE_INFO dies with ProDOS). IN: A/X = pointer
++*-- to the 14-byte VSA block (sc.proc.equ: pcount, path, mask,
++*-- mode, uid, gid, mtime LE) -- the SC_SFI shape, no PROCPARM
++*-- staging. OUT: carry clear, A = 0; carry set, A = the
++*-- engine errno (ERR_INVAL for a bad block, MLIE_NOVOL
++*-- off-VFS). CLOBBERS: Y.
++SC_VSETATTR ldy   #SYS_VSETATTR
++            jsr   $FF00
++            rts
++
++*-- SC_VRENAME -- vrename(&blk): VFS-native rename, cross-dir
++*-- (SYS_VRENAME, the mv half of Phase 4b). IN: A/X = pointer
++*-- to the 6-byte VRN block (sc.proc.equ: pcount, old, new --
++*-- MLI-RENAME-shaped, so existing RNPARM blocks work
++*-- unchanged). Same hand-through shape as SC_VSETATTR.
++*-- OUT: carry clear, A = 0; carry set, A = the engine errno
++*-- (ERR_INVAL, MLIE_NOVOL). CLOBBERS: Y.
++SC_VRENAME  ldy   #SYS_VRENAME
++            jsr   $FF00
++            rts
++
++*-- SC_CUTOVER -- cutover(): retire ProDOS, switch LC-RAM read
++*-- to the VFS image (SYS_CUTOVER, the Phase 4b trigger half --
++*-- Flash's EMU entry point, A2-721 item 4). IN: none. OUT:
++*-- carry clear, A = 0 (ProDOS retired); carry set, A = the
++*-- engine errno (ERR_AGAIN while MLI files are live -- retry
++*-- after they settle -- else the close/flush error passed
++*-- through). CLOBBERS: Y.
++SC_CUTOVER  ldy   #SYS_CUTOVER
++            jsr   $FF00
++            rts
+-- 
+2.53.0
+
+
+From a3366066cf7c4426f5078e39c57b24c63883bdf8 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Wed, 9 Dec 2026 16:06:23 -0600
+Subject: [PATCH 07/10] kernel: K_CUTDONE guards for lazy CSEG entry (A2-735
+ reconciliation)
+
+---
+ src/kernel/cutseg.s  | 4 ++++
+ src/kernel/procdev.s | 9 ++++++++-
+ 2 files changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/src/kernel/cutseg.s b/src/kernel/cutseg.s
+index 4222047..010cafe 100644
+--- a/src/kernel/cutseg.s
++++ b/src/kernel/cutseg.s
+@@ -155,6 +155,10 @@ CSEG_CUT
+             lda   #>CSEG_RESTST
+             sta   CSEG_RSTS+2
+             stz   K_NOSWITCH
++* -- A2-735: publish cutover-complete for the flat guards
++* -- (32/33 trampolines, CSEG_ENTER fast path, P13 VFS tag).
++            lda   #1
++            sta   K_CUTDONE
+             lda   #0
+             jmp   PRC_RET_OK_A
+ :busy       lda   #ERR_AGAIN
+diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
+index 6076df1..c643d24 100644
+--- a/src/kernel/procdev.s
++++ b/src/kernel/procdev.s
+@@ -336,8 +336,15 @@ KSEG_RELOAD
+ *-- KSEG_CALL pushes is popped by CSEG_STAGE before it
+ *-- tail-jumps, so the cutover's own PRC_RET_OK_A/PRC_FAIL_A
+ *-- tails unwind to the original syscall context.
+-CSEG_ENTER  jsr   KSEG_CALL
++*-- A2-735: post-cutover re-entry goes straight to CSEG_CUT
++*-- (no stage reload -- the live segment must not be copied
++*-- over itself under a rampant IRQ vector; A2-734 NIT-1).
++CSEG_ENTER  lda   K_CUTDONE
++            bne   :direct
++            jsr   KSEG_CALL
+             da    CSEG_STAGE
++:direct     jsr   KSEG_CALL
++            da    CSEG_CUT
+ 
+ *-- CSEG_SA_TRAMP / CSEG_RN_TRAMP -- the kdisp 32/33 flat
+ *-- guards (A2-735 reconciliation of 0024 onto lazy CSEG):
+-- 
+2.53.0
+
+
+From 8bc8a786a00398b65d9c291add17b91d44309e18 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Wed, 9 Dec 2026 16:08:04 -0600
+Subject: [PATCH 08/10] kernel: stage-side cutover guard + flat micro-reclaims
+ (A2-735)
+
+CSEG_STAGE tests K_CUTDONE and skips the reload post-cutover
+(KSEG +5 B, the ENTER entry stays 5 B flat-side). P13 tests the
+flag before the VFS probe. Flat reclaims to fund the guards within
+PT_HOLD: ERR_INVAL/ERR_AGAIN shared tails (procdev/procfd2),
+toohigh/toolow shared tail, stz in PBRK_GET/PBRK_SET (A dead after
+each store; STZ flags match LDA #0).
+---
+ src/kernel/cutstage.s   |  6 +++++-
+ src/kernel/procdev.s    | 14 ++++----------
+ src/kernel/process.s    | 12 +++++-------
+ src/kernel/procfd2.s    |  6 +++---
+ src/kernel/procspawn3.s | 13 ++++++-------
+ 5 files changed, 23 insertions(+), 28 deletions(-)
+
+diff --git a/src/kernel/cutstage.s b/src/kernel/cutstage.s
+index 2d60f5a..f0fa74d 100644
+--- a/src/kernel/cutstage.s
++++ b/src/kernel/cutstage.s
+@@ -33,10 +33,14 @@
+ * org), i.e. the loaded file's own entry.
+ *---------------------------------------------------------------
+ CSEG_STAGE
++* -- A2-735: post-cutover the segment is live -- skip the reload
++* -- (the IRQ vector already points into it; A2-734 NIT-1).
++            lda   K_CUTDONE
++            bne   :pop
+             lda   #>CSEG_ORG
+             ldx   #CSEG_MAXPG
+             ldy   #'C'
+             jsr   KSEG_LD3
+-            pla
++:pop        pla
+             pla
+             jmp   CSEG_ORG
+diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
+index c643d24..632e2b5 100644
+--- a/src/kernel/procdev.s
++++ b/src/kernel/procdev.s
+@@ -336,15 +336,10 @@ KSEG_RELOAD
+ *-- KSEG_CALL pushes is popped by CSEG_STAGE before it
+ *-- tail-jumps, so the cutover's own PRC_RET_OK_A/PRC_FAIL_A
+ *-- tails unwind to the original syscall context.
+-*-- A2-735: post-cutover re-entry goes straight to CSEG_CUT
+-*-- (no stage reload -- the live segment must not be copied
+-*-- over itself under a rampant IRQ vector; A2-734 NIT-1).
+-CSEG_ENTER  lda   K_CUTDONE
+-            bne   :direct
+-            jsr   KSEG_CALL
++*-- A2-735: the stage itself skips the reload post-cutover
++*-- (cutstage.s tests K_CUTDONE), so this entry stays 5 B.
++CSEG_ENTER  jsr   KSEG_CALL
+             da    CSEG_STAGE
+-:direct     jsr   KSEG_CALL
+-            da    CSEG_CUT
+ 
+ *-- CSEG_SA_TRAMP / CSEG_RN_TRAMP -- the kdisp 32/33 flat
+ *-- guards (A2-735 reconciliation of 0024 onto lazy CSEG):
+@@ -1113,8 +1108,7 @@ VR_OTHER
+             beq   :ok
+             cpx   #$0B              ;the loop unit ($B0)
+             beq   :um0
+-            lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++            bra   :bad                ;A2-735: shared ERR_INVAL tail
+ :slow       cpy   #1
+             bne   :um
+             lda   #2
+diff --git a/src/kernel/process.s b/src/kernel/process.s
+index 6914c41..9fc4775 100644
+--- a/src/kernel/process.s
++++ b/src/kernel/process.s
+@@ -633,9 +633,9 @@ PRC_BRK
+             jsr   PCPO_PARM_LEN
+             rts
+ :toohigh    lda   #ERR_NOMEM
+-            jmp   PRC_FAIL_A
++            bra   :faila              ;A2-735: shared fail tail
+ :toolow     lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++:faila      jmp   PRC_FAIL_A
+ 
+ *---------------------------------------------------------------
+ * PBRK_GET -- OUT: A = the CALLING process's break page (0 =
+@@ -646,8 +646,7 @@ PRC_BRK
+ *---------------------------------------------------------------
+ PBRK_GET    lda   K_CURPID
+             jsr   PCB_PTR_FOR
+-            lda   #0
+-            sta   BANKSEL
++            stz   BANKSEL             ;A2-735: stz (A dead after)
+             lda   #PCB_BRK
+             ldx   #1
+             jsr   PCB_RD_FIELDS
+@@ -663,9 +662,8 @@ PBRK_GET    lda   K_CURPID
+ PBRK_SET    sta   PRC_BRKPG
+             lda   K_CURPID
+             jsr   PCB_PTR_FOR
+-            lda   #0
+-            sta   BANKSEL
+-            sta   RAMWRTAUX
++            stz   BANKSEL             ;A2-735: stz (A dead after)
++            stz   RAMWRTAUX
+             lda   PRC_BRKPG
+             ldy   #PCB_BRK
+             sta   (K_PCB_PTR),y
+diff --git a/src/kernel/procfd2.s b/src/kernel/procfd2.s
+index 4b0726f..235c4f5 100644
+--- a/src/kernel/procfd2.s
++++ b/src/kernel/procfd2.s
+@@ -35,7 +35,8 @@ PRC_ALLC_PIPE
+             clc
+             rts
+ :none       lda   #ERR_AGAIN
+-            jmp   PRC_FAIL_S
++PALOBJ_AGAIN
++            jmp   PRC_FAIL_S          ;A2-735: shared AGAIN tail
+ 
+ PALOBJ_R
+             lda   #OFT_PIPE_R
+@@ -73,8 +74,7 @@ PALOBJ_TYPED
+ :ret        txa
+             clc
+             rts
+-:none       lda   #ERR_AGAIN
+-            jmp   PRC_FAIL_S
++:none       bra   PALOBJ_AGAIN        ;A2-735: shared AGAIN tail
+ 
+ PALOBJ_FILE
+             ldx   #1
+diff --git a/src/kernel/procspawn3.s b/src/kernel/procspawn3.s
+index 5aef1be..7285667 100644
+--- a/src/kernel/procspawn3.s
++++ b/src/kernel/procspawn3.s
+@@ -144,9 +144,14 @@ PRC_LD_FL_IMG
+             lda   PRC_IOBUF_ID
+             jsr   PRC_IBF_HI_A
+             sta   PML_OPN_PARMS+MLI_IOBUFHI
++* -- A2-735 reconciliation: pre-cutover CSEG is not resident
++* -- (its page is ProDOS's), so a VFS-probed file takes the
++* -- ProDOS open instead -- zero CSEG entry before cutover.
++            lda   K_CUTDONE
++            beq   :mlopen
+             ldy   #VH_GFI             ;A2-721: VFS probe (pointer
+             jsr   VFS_HOOK            ;hot in VREQ+2 -- re-probed
+-            bcc   :vgate              ;here, so no park stales it)
++            bcc   :vfsopen            ;here, so no park stales it)
+ :mlopen     jsr   PMLI_OPN_CALL
+             beq   :openok
+ :openfail   pha                       ;free the iobuf, post the
+@@ -157,12 +162,6 @@ PRC_LD_FL_IMG
+             lda   #1
+             sta   K_BC_ERR
+             rts
+-* -- A2-735 reconciliation: pre-cutover CSEG is not resident
+-* -- (its page is ProDOS's), so a VFS-probed file takes the
+-* -- ProDOS open instead -- zero CSEG entry before cutover.
+-:vgate      lda   K_CUTDONE
+-            bne   :vfsopen
+-            bra   :mlopen
+ :vfsopen    jsr   CSEG_VOPEN          ;raw open -> A=fd|$80
+             bcc   :vfsref
+             bra   :openfail           ;same unwind as MLI
+-- 
+2.53.0
+
+
+From 05d2276c24fcbdee4dee1e5ad545b64c46e50e1c Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Wed, 9 Dec 2026 16:08:20 -0600
+Subject: [PATCH 09/10] kernel: one more stz reclaim in procfd2 (A2-735)
+
+---
+ src/kernel/procfd2.s | 3 +--
+ 1 file changed, 1 insertion(+), 2 deletions(-)
+
+diff --git a/src/kernel/procfd2.s b/src/kernel/procfd2.s
+index 235c4f5..2b84425 100644
+--- a/src/kernel/procfd2.s
++++ b/src/kernel/procfd2.s
+@@ -191,8 +191,7 @@ PRC_DEC_OBJ
+             lda   PIPE_RREFS,x
+             ora   PIPE_WREFS,x
+             bne   :stillref
+-            lda   #0
+-            sta   PIPE_USED,x
++            stz   PIPE_USED,x         ;A2-735: stz (A dead after)
+ :stillref   plx
+ :notpipe
+             lda   OFT_TYPE,x
+-- 
+2.53.0
+
+
+From a820e65a9f4cf93a48e19fe93cc234d7345410b5 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Wed, 9 Dec 2026 16:08:43 -0600
+Subject: [PATCH 10/10] docs: regenerate KLEDGER-TABLE for the reconciled build
+ (A2-735)
+
+---
+ docs/KLEDGER-TABLE.md | 87 +++++++++++++++++++++++++++----------------
+ 1 file changed, 54 insertions(+), 33 deletions(-)
+
+diff --git a/docs/KLEDGER-TABLE.md b/docs/KLEDGER-TABLE.md
+index f66ffc4..4cc9f46 100644
+--- a/docs/KLEDGER-TABLE.md
++++ b/docs/KLEDGER-TABLE.md
+@@ -3,27 +3,27 @@
+ GENERATED by `make kledger` (scripts/kledger.py).  Do not edit: `make check-kledger` regenerates it and fails on any difference.
+ A kernel change regenerates it with one command and the diff rides in the commit.
+ 
+-Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 33793 listing rows.  Every emitted byte is attributed; the sums below equal the files on disk (scripts/kledger.py header: the exhaustiveness contract).
++Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 34067 listing rows.  Every emitted byte is attributed; the sums below equal the files on disk (scripts/kledger.py header: the exhaustiveness contract).
+ 
+ ## Sections
+ 
+ | section | bytes | on disk |
+ |---|---:|---|
+-| flat | 34790 | MAUXPLAY.SYSTEM |
+-| kseg | 3063 | MAUXPLAY_KSEG (3072 B, 256-padded) |
+-| cseg | 257 | MAUXPLAY_CSEG (512 B, 256-padded) |
++| flat | 34787 | MAUXPLAY.SYSTEM |
++| kseg | 3068 | MAUXPLAY_KSEG (3072 B, 256-padded) |
++| cseg | 645 | MAUXPLAY_CSEG (768 B, 256-padded) |
+ | lseg | 2045 | MAUXPLAY_LSEG (2048 B, 256-padded) |
+-| total | 40155 | |
++| total | 40545 | |
+ 
+-## Section flat: 34790 B
++## Section flat: 34787 B
+ 
+ ### by kind
+ 
+ | kind | bytes | share |
+ |---|---:|---:|
+-| code | 31652 | 91.0% |
+-| data | 1036 | 3.0% |
+-| storage | 1909 | 5.5% |
++| code | 31640 | 91.0% |
++| data | 1044 | 3.0% |
++| storage | 1910 | 5.5% |
+ | pad | 193 | 0.6% |
+ 
+ ### by family (docs/ARCH-REVIEW-MEMORY.md sec 1.3)
+@@ -31,7 +31,7 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 33793 listing rows.  Ev
+ | family | members | bytes | share |
+ |---|---|---:|---:|
+ | console | tty*.s, ultraterm*.s | 10400 | 29.9% |
+-| files | procfile*, procfd*, procmli*, vroot, procdev | 9482 | 27.3% |
++| files | procfile*, procfd*, procmli*, vroot, procdev | 9498 | 27.3% |
+ | process | process*, procspawn*, spawn*, sched*, lazyfree, procfork | 7567 | 21.8% |
+ | entry | entry*, bankcopy, timer, ser, procsig*, procbye | 2736 | 7.9% |
+ | harness | src/test/* | 1704 | 4.9% |
+@@ -43,8 +43,8 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 33793 listing rows.  Ev
+ | module | bytes | code | data | storage | pad |
+ |---|---:|---:|---:|---:|---:|
+ | src/test/playtestb.s | 1699 | 1443 | 251 | 5 | 0 |
+-| src/kernel/procdev.s | 1587 | 1428 | 43 | 116 | 0 |
+-| src/kernel/procfd2.s | 1483 | 1483 | 0 | 0 | 0 |
++| src/kernel/procfd2.s | 1484 | 1484 | 0 | 0 | 0 |
++| src/kernel/procdev.s | 1483 | 1319 | 47 | 117 | 0 |
+ | src/kernel/procfile3.s | 1477 | 1463 | 0 | 14 | 0 |
+ | src/kernel/tty9.s | 1377 | 1333 | 31 | 13 | 0 |
+ | src/kernel/process2.s | 1288 | 1281 | 0 | 7 | 0 |
+@@ -55,13 +55,13 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 33793 listing rows.  Ev
+ | src/kernel/lazyfree.s | 1205 | 942 | 28 | 235 | 0 |
+ | src/kernel/tty4.s | 1148 | 1035 | 112 | 1 | 0 |
+ | src/kernel/procfd.s | 1119 | 1119 | 0 | 0 | 0 |
+-| src/kernel/process.s | 1046 | 554 | 87 | 405 | 0 |
++| src/kernel/process.s | 1041 | 549 | 87 | 405 | 0 |
+ | src/kernel/tty6.s | 1025 | 1009 | 8 | 8 | 0 |
+ | src/kernel/tty3.s | 934 | 929 | 0 | 5 | 0 |
+ | src/kernel/prockstat.s | 903 | 677 | 0 | 226 | 0 |
+ | src/kernel/sched.s | 900 | 767 | 0 | 133 | 0 |
++| src/kernel/procspawn3.s | 867 | 867 | 0 | 0 | 0 |
+ | src/kernel/procmli.s | 862 | 791 | 67 | 4 | 0 |
+-| src/kernel/procspawn3.s | 862 | 862 | 0 | 0 | 0 |
+ | src/kernel/ultraterm2.s | 813 | 753 | 60 | 0 | 0 |
+ | src/kernel/tty5.s | 777 | 769 | 0 | 8 | 0 |
+ | src/kernel/procpool.s | 710 | 544 | 0 | 166 | 0 |
+@@ -338,9 +338,9 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 33793 listing rows.  Ev
+ | 5 | src/kernel/process.s | PML_SEOF_PARM | data |
+ | 18 | src/kernel/process.s | PML_GFI_PARMS | data |
+ | 168 | src/kernel/process.s | PRC_INIT | code |
+-| 88 | src/kernel/process.s | PRC_BRK | code |
+-| 22 | src/kernel/process.s | PBRK_GET | code |
+-| 28 | src/kernel/process.s | PBRK_SET | code |
++| 87 | src/kernel/process.s | PRC_BRK | code |
++| 20 | src/kernel/process.s | PBRK_GET | code |
++| 26 | src/kernel/process.s | PBRK_SET | code |
+ | 1 | src/kernel/process.s | K_VFSBANK | storage |
+ | 1 | src/kernel/process.s | PBP_N | storage |
+ | 1 | src/kernel/process.s | PBP_BYTE | storage |
+@@ -878,7 +878,7 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 33793 listing rows.  Ev
+ | 2 | src/kernel/spawnpl.s | PRC_BLTN | code |
+ | 3 | src/kernel/spawnpl.s | PRC_LD_ANY | code |
+ | 15 | src/kernel/procspawn3.s | PRC_CHK_BASE | code |
+-| 592 | src/kernel/procspawn3.s | PRC_LD_FL_IMG | code |
++| 597 | src/kernel/procspawn3.s | PRC_LD_FL_IMG | code |
+ | 34 | src/kernel/procspawn3.s | PRC_STMP_BANK | code |
+ | 36 | src/kernel/procspawn3.s | PRC_SYNTH_FRM | code |
+ | 13 | src/kernel/procspawn3.s | PRC_GFI_PATH | code |
+@@ -954,13 +954,14 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 33793 listing rows.  Ev
+ | 42 | src/kernel/procfd.s | PRC_DFLT_FDS | code |
+ | 290 | src/kernel/procfd.s | TTY_RUN | code |
+ | 31 | src/kernel/procfd.s | TTY_SHDW_SPN | code |
+-| 46 | src/kernel/procfd2.s | PRC_ALLC_PIPE | code |
++| 43 | src/kernel/procfd2.s | PRC_ALLC_PIPE | code |
++| 3 | src/kernel/procfd2.s | PALOBJ_AGAIN | code |
+ | 4 | src/kernel/procfd2.s | PALOBJ_R | code |
+ | 2 | src/kernel/procfd2.s | PALOBJ_W | code |
+-| 66 | src/kernel/procfd2.s | PALOBJ_TYPED | code |
++| 63 | src/kernel/procfd2.s | PALOBJ_TYPED | code |
+ | 51 | src/kernel/procfd2.s | PALOBJ_FILE | code |
+ | 43 | src/kernel/procfd2.s | PRC_INC_OBJ_A | code |
+-| 205 | src/kernel/procfd2.s | PRC_DEC_OBJ | code |
++| 203 | src/kernel/procfd2.s | PRC_DEC_OBJ | code |
+ | 52 | src/kernel/procfd2.s | PRC_ALLC_IBF | code |
+ | 15 | src/kernel/procfd2.s | PRC_FR_IBF_A | code |
+ | 29 | src/kernel/procfd2.s | PRC_OFT_SLOTP | code |
+@@ -1135,6 +1136,7 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 33793 listing rows.  Ev
+ | 36 | src/kernel/procfork.s | FRK_DUP_FDS | code |
+ | 194 | src/kernel/procfork.s | PRC_FORK | code |
+ | 162 | src/kernel/procdev.s | KSEG_LOAD | code |
++| 1 | src/kernel/procdev.s | K_CUTDONE | storage |
+ | 1 | src/kernel/procdev.s | KL_DESTHI | storage |
+ | 1 | src/kernel/procdev.s | KL_MAXPG | storage |
+ | 1 | src/kernel/procdev.s | KL_PGCNT | storage |
+@@ -1145,6 +1147,11 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 33793 listing rows.  Ev
+ | 19 | src/kernel/procdev.s | KSEG_RELOAD | code |
+ | 3 | src/kernel/procdev.s | CSEG_ENTER | code |
+ | 2 | src/kernel/procdev.s | CSEG_ENTER | data |
++| 8 | src/kernel/procdev.s | CSEG_SA_TRAMP | code |
++| 2 | src/kernel/procdev.s | CSEG_SA_TRAMP | data |
++| 8 | src/kernel/procdev.s | CSEG_RN_TRAMP | code |
++| 2 | src/kernel/procdev.s | CSEG_RN_TRAMP | data |
++| 3 | src/kernel/procdev.s | CSEG_REFUSE | code |
+ | 39 | src/kernel/procdev.s | KSEG_LD3 | code |
+ | 65 | src/kernel/procdev.s | KSEG_BOOT | code |
+ | 2 | src/kernel/procdev.s | K_VFSVEC | data |
+@@ -1209,7 +1216,7 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 33793 listing rows.  Ev
+ | 4 | src/kernel/procdev.s | PRC_DEVFS_G | code |
+ | 2 | src/kernel/procdev.s | PRC_DEVFS_G | data |
+ | 48 | src/kernel/procdev.s | PDL_ONE | code |
+-| 194 | src/kernel/procdev.s | VR_OTHER | code |
++| 191 | src/kernel/procdev.s | VR_OTHER | code |
+ | 50 | src/kernel/procdev.s | VR_SAMEVOL | code |
+ | 138 | src/kernel/procdev.s | VR_BUSY | code |
+ | 4 | src/kernel/procdev.s | PRC_TTYMODE | code |
+@@ -1254,13 +1261,13 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 33793 listing rows.  Ev
+ | 280 | src/test/playtestb.s | VC_SUITE | code |
+ | 57 | src/test/playtestb.s | VC_CKSUM | code |
+ 
+-## Section kseg: 3063 B
++## Section kseg: 3068 B
+ 
+ ### by kind
+ 
+ | kind | bytes | share |
+ |---|---:|---:|
+-| code | 2934 | 95.8% |
++| code | 2939 | 95.8% |
+ | data | 16 | 0.5% |
+ | storage | 113 | 3.7% |
+ | pad | 0 | 0.0% |
+@@ -1269,7 +1276,7 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 33793 listing rows.  Ev
+ 
+ | family | members | bytes | share |
+ |---|---|---:|---:|
+-| other kernel | every other src/kernel module | 3063 | 100.0% |
++| other kernel | every other src/kernel module | 3068 | 100.0% |
+ 
+ ### by module
+ 
+@@ -1278,7 +1285,7 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 33793 listing rows.  Ev
+ | src/kernel/kdevblk.s | 1997 | 1949 | 0 | 48 | 0 |
+ | src/kernel/kbye.s | 643 | 643 | 0 | 0 | 0 |
+ | src/kernel/byelaunch.s | 409 | 328 | 16 | 65 | 0 |
+-| src/kernel/cutstage.s | 14 | 14 | 0 | 0 | 0 |
++| src/kernel/cutstage.s | 19 | 19 | 0 | 0 | 0 |
+ 
+ ### by label (listing order)
+ 
+@@ -1320,16 +1327,16 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 33793 listing rows.  Ev
+ | 65 | src/kernel/kdevblk.s | TTK_CARRY | code |
+ | 242 | src/kernel/kdevblk.s | PRC_TTYGEO_SG | code |
+ | 69 | src/kernel/kdevblk.s | PCASE_MASK | code |
+-| 14 | src/kernel/cutstage.s | CSEG_STAGE | code |
++| 19 | src/kernel/cutstage.s | CSEG_STAGE | code |
+ 
+-## Section cseg: 257 B
++## Section cseg: 645 B
+ 
+ ### by kind
+ 
+ | kind | bytes | share |
+ |---|---:|---:|
+-| code | 252 | 98.1% |
+-| data | 5 | 1.9% |
++| code | 640 | 99.2% |
++| data | 5 | 0.8% |
+ | storage | 0 | 0.0% |
+ | pad | 0 | 0.0% |
+ 
+@@ -1337,23 +1344,37 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 33793 listing rows.  Ev
+ 
+ | family | members | bytes | share |
+ |---|---|---:|---:|
+-| other kernel | every other src/kernel module | 257 | 100.0% |
++| other kernel | every other src/kernel module | 645 | 100.0% |
+ 
+ ### by module
+ 
+ | module | bytes | code | data | storage | pad |
+ |---|---:|---:|---:|---:|---:|
+-| src/kernel/cutseg.s | 257 | 252 | 5 | 0 | 0 |
++| src/kernel/cutseg.s | 645 | 640 | 5 | 0 | 0 |
+ 
+ ### by label (listing order)
+ 
+ | bytes | module | label | kind |
+ |---:|---|---|---|
+-| 175 | src/kernel/cutseg.s | CSEG_CUT | code |
++| 180 | src/kernel/cutseg.s | CSEG_CUT | code |
+ | 1 | src/kernel/cutseg.s | CSEG_CUT | data |
+ | 33 | src/kernel/cutseg.s | CSEG_DEC1 | code |
+ | 17 | src/kernel/cutseg.s | CSEG_IRQWRAP | code |
+ | 27 | src/kernel/cutseg.s | CSEG_RESTST | code |
++| 4 | src/kernel/cutseg.s | CSEG_SYNC | code |
++| 3 | src/kernel/cutseg.s | CSEG_CLS | code |
++| 3 | src/kernel/cutseg.s | CSEG_CLSA | code |
++| 6 | src/kernel/cutseg.s | CSEG_OPGO | code |
++| 26 | src/kernel/cutseg.s | CSEG_EOF | code |
++| 22 | src/kernel/cutseg.s | CSEG_TRNC | code |
++| 32 | src/kernel/cutseg.s | CSEG_MOD | code |
++| 6 | src/kernel/cutseg.s | CSEG_RDCH | code |
++| 4 | src/kernel/cutseg.s | CSEG_WRCH | code |
++| 51 | src/kernel/cutseg.s | CSEG_XFER | code |
++| 10 | src/kernel/cutseg.s | CSEG_RNEW | code |
++| 21 | src/kernel/cutseg.s | CSEG_VOPEN | code |
++| 106 | src/kernel/cutseg.s | CSEG_SA | code |
++| 89 | src/kernel/cutseg.s | CSEG_RN | code |
+ | 1 | src/kernel/cutseg.s | CSEG_MAGIC_HI | data |
+ | 1 | src/kernel/cutseg.s | CSEG_MAGIC_LO | data |
+ | 1 | src/kernel/cutseg.s | CSEG_TAIL_HI | data |
+-- 
+2.53.0
+
