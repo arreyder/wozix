@@ -210,6 +210,7 @@ static void tap_write(int tx, const unsigned char *pkt, int len)
     if (write(tap_fd, line, (unsigned)n) != n)
         return;
     tap_bytes += (unsigned long)n;
+    tap_bytes += (unsigned long)n;
 }
 
 static void service(int tx_dev, unsigned char type, const unsigned char *body, int blen)
