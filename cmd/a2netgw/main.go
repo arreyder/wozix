@@ -20,6 +20,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -44,6 +45,13 @@ func (a *allowFlag) String() string { return "" }
 // Set parses HOST[:PORT] or CIDR[:PORT] (PORT may repeat as :80,443).
 func (a *allowFlag) Set(v string) error {
 	r := netgw.Rule{}
+	// A bare CIDR wins first, so an IPv6 prefix such as ::/0 or fe80::/10 is
+	// not mistaken for "host:ports" (its own ':' is not a port separator).
+	if _, err := netip.ParsePrefix(v); err == nil {
+		r.CIDR = v
+		*a = append(*a, r)
+		return nil
+	}
 	spec, ports, _ := strings.Cut(v, ":")
 	if strings.Contains(spec, "/") {
 		r.CIDR = spec

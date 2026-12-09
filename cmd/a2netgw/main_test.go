@@ -60,3 +60,36 @@ func TestParseOptionsCarriesOthers(t *testing.T) {
 		t.Fatalf("allow rules lost in translation: %+v", o.allow)
 	}
 }
+
+// TestParseOptionsIPv6CIDR: the play-maux --netgw line passes a bare IPv6
+// CIDR; its ':' must be read as part of the prefix, not as a port list.
+func TestParseOptionsIPv6CIDR(t *testing.T) {
+	o, err := parseOptions([]string{"-allow-ping", "-allow", "0.0.0.0/0", "-allow", "::/0"})
+	if err != nil {
+		t.Fatalf("IPv6 CIDR allow must parse: %v", err)
+	}
+	if len(o.allow) != 2 {
+		t.Fatalf("want 2 rules, got %+v", o.allow)
+	}
+	if o.allow[0].CIDR != "0.0.0.0/0" || o.allow[1].CIDR != "::/0" {
+		t.Fatalf("CIDRs lost: %+v", o.allow)
+	}
+	for _, r := range o.allow {
+		if len(r.Ports) != 0 {
+			t.Fatalf("CIDR %q gained ports %v", r.CIDR, r.Ports)
+		}
+	}
+}
+
+// TestParseOptionsCIDRPortsStillWork: a CIDR with an explicit port list keeps
+// the old host:ports split.
+func TestParseOptionsCIDRPortsStillWork(t *testing.T) {
+	o, err := parseOptions([]string{"-allow", "192.0.2.0/24:22,80"})
+	if err != nil {
+		t.Fatalf("CIDR:ports must parse: %v", err)
+	}
+	if len(o.allow) != 1 || o.allow[0].CIDR != "192.0.2.0/24" ||
+		len(o.allow[0].Ports) != 2 || o.allow[0].Ports[0] != 22 || o.allow[0].Ports[1] != 80 {
+		t.Fatalf("CIDR:ports lost: %+v", o.allow)
+	}
+}
