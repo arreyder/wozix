@@ -1,0 +1,292 @@
+#!/usr/bin/env bash
+# A2-743: headless MAME qualification harness for M7 Phase 5 ProDOS
+# eviction + Minix root (lab 0023+0024+0025, A2-741 kernel + A2-738
+# maux-root.minix). One boot covers the 10 steps of
+# m7-phase5-minix-root-plan.md sec 5 via the BIN/P5SMOKE guest script.
+#
+#   scripts/test-m7-phase5-mame.sh --stage-only
+#       HOST-only preflight (0 MAME/Docker runs): build a2minix +
+#       a2screen + maux-root.minix, assemble the self-contained 2-unit
+#       SmartPort scratch card build/m7-phase5/card.hdv (unit 1 ProDOS
+#       boot volume, unit 2 RW copy of maux-root.minix at card block
+#       65536), verify unit 1 via acx + extracted unit 2 via dual fsck,
+#       validate the staged guest smoke script, and print the exact
+#       headless MAME command for Flash.
+#
+#   scripts/test-m7-phase5-mame.sh
+#       The real 1-boot run (<= 2 MAME runs): boots the staged card with
+#       the target profile (no serial peer needed), captures the 80-col
+#       screen continuously, and leaves RUN_DIR/{transcript.txt,disk.hdv}
+#       for scripts/check-m7-phase5-run.py.
+#
+# Env inputs (all overridable; zero hardcoded sibling-worktree defaults):
+#   BASE_PO            bootable ProDOS unit-1 base (default: synthesize
+#                      from the pinned ProDOS_2_4_3.po cache seed)
+#   MAUX_KERNEL_SYS    ProDOS SYSTEM kernel file (default: keep the
+#                      base's copy, or omit on a synthesized card)
+#   MAUX_KERNEL_NAME   ProDOS name for the kernel (default MAUX.SYSTEM)
+#   B59_BIN            Bank-59 VFS image (default: keep base's B59VFS)
+#   MINIX_ROOT_IMG     Minix root image (default: this tree's
+#                      build/disks/maux-root.minix, built on demand)
+#   M7_PHASE5_SELFMAKE=1  include the guest selfmake step (slower boot)
+#   SELFMAKE_DIR       guest dir the selfmake runs in (/mnt/MINIX)
+# Evidence: $OUT/{card.hdv,manifest.txt} and live $WORK/run1/.
+set -eu
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+cd "$ROOT"
+. "$ROOT/scripts/lib/stage-preflight.sh"
+stage_preflight_env "$ROOT" || exit 1
+
+export GOFLAGS="${GOFLAGS:--buildvcs=false}"
+ACX="$ROOT/toolchains/.install/bin/acx"
+A2SCREEN="$ROOT/build/tools/a2screen"
+A2MINIX="$ROOT/build/tools/a2minix"
+OUT="$ROOT/build/m7-phase5"
+CARD="$OUT/card.hdv"
+UNIT1="$OUT/unit1.po"
+UNIT2="$OUT/unit2.img"
+LOG="$ROOT/build/reports/m7-phase5-mame.log"
+
+BASE_PO="${BASE_PO:-}"
+MAUX_KERNEL_SYS="${MAUX_KERNEL_SYS:-}"
+MAUX_KERNEL_NAME="${MAUX_KERNEL_NAME:-MAUX.SYSTEM}"
+B59_BIN="${B59_BIN:-}"
+MINIX_ROOT_IMG="${MINIX_ROOT_IMG:-$ROOT/build/disks/maux-root.minix}"
+M7_PHASE5_SELFMAKE="${M7_PHASE5_SELFMAKE:-0}"
+SELFMAKE_DIR="${SELFMAKE_DIR:-/mnt/MINIX}"
+
+STAGE=0
+for a in "$@"; do
+    case "$a" in
+        --stage-only) STAGE=1 ;;
+        -h|--help) sed -n '2,32p' "$0"; exit 0 ;;
+        *) echo "test-m7-phase5-mame: unknown argument '$a'" >&2; exit 2 ;;
+    esac
+done
+case "$M7_PHASE5_SELFMAKE" in 0|1) ;; *) echo "test-m7-phase5-mame: M7_PHASE5_SELFMAKE must be 0 or 1" >&2; exit 2 ;; esac
+
+MAME_RUNS=0
+EMU_PID=""
+WORK=""
+cleanup() {
+    [[ -n $EMU_PID ]] && kill "$EMU_PID" 2>/dev/null || true
+    # any MAME container this suite started
+    if command -v docker >/dev/null 2>&1; then
+        docker ps -q --filter ancestor=apple2-lab:dev 2>/dev/null | xargs -r docker kill >/dev/null 2>&1 || true
+    fi
+}
+trap cleanup EXIT INT TERM
+
+mkdir -p "$OUT" "$ROOT/build/reports"
+: > "$LOG"
+say() { echo "$@" | tee -a "$LOG"; }
+
+# Every P5_ marker the staged guest script must be able to emit
+# (C_SELFMAKE* alternates on M7_PHASE5_SELFMAKE; P5-DONE is the sentinel).
+REQUIRED="DF_MINIX_ROW DF_MINIX_K DF_PRODOS DF_NOPE DF_OVERLONG LN_LINK
+LN_CAT LN_USAGE LN_PRODOS MV_ORDER CHMOD DF_CONSOLE DF_MNT C_CUTOVER
+C_DF_ROOT C_DF_MNT C_DF_TTY C_LINK C_LINK_CAT C_MV C_RM C_CHMOD
+C_OVERLONG C_LINK2 C_LINK2_CAT C_REPEAT C_MV2 C_RM2"
+
+say "== 1. host tools (a2minix, a2screen) =="
+go build -o "$A2MINIX" ./cmd/a2minix >>"$LOG" 2>&1
+go build -o "$A2SCREEN" ./cmd/a2screen >>"$LOG" 2>&1
+say "  a2minix + a2screen built"
+
+say "== 2. ROMs (staged for the live MAME command) =="
+ROMSRC=""
+for c in "$ROOT/roms/mame" "$(dirname "$ROOT")/wozix/roms/mame"; do
+    [[ -d $c/apple2ee ]] && { ROMSRC=$c; break; }
+done
+[[ -n $ROMSRC ]] || { say "  FAIL: no MAME ROMs (roms/mame/apple2ee)"; exit 1; }
+rm -rf "$ROOT/build/roms"
+mkdir -p "$ROOT/build/roms"
+cp -a "$ROMSRC" "$ROOT/build/roms/mame"
+A2SCREEN_FONT="$ROOT/build/roms/mame/apple2ee/342-0265-a.chr"
+[[ -f $A2SCREEN_FONT ]] || { say "  FAIL: no video ROM at $A2SCREEN_FONT"; exit 1; }
+mkdir -p "$ROOT/build/sliproms/a2ssc"
+python3 -c 'b=bytearray(2048); b[0x705],b[0x707],b[0x70b],b[0x70c]=0x38,0x18,0x01,0x31; open("'"$ROOT"'/build/sliproms/a2ssc/341-0065-a.bin","wb").write(b)'
+export MAME_ROMPATH="build/roms/mame;build/sliproms"
+say "  roms: $ROMSRC -> build/roms/mame"
+
+say "== 3. unit 2: RW copy of the Minix root image =="
+if [[ ! -f $MINIX_ROOT_IMG ]]; then
+    if [[ $MINIX_ROOT_IMG == "$ROOT/build/disks/maux-root.minix" ]]; then
+        say "  building the default root image (build-minix-root.sh) ..."
+        bash scripts/build-minix-root.sh >>"$LOG" 2>&1 ||
+            { say "  FAIL: build-minix-root.sh (see $LOG)"; exit 1; }
+    else
+        say "  FAIL: MINIX_ROOT_IMG=$MINIX_ROOT_IMG not found"
+        exit 1
+    fi
+fi
+cp -f "$MINIX_ROOT_IMG" "$UNIT2"
+chmod u+w "$UNIT2"
+U2BYTES=$(stat -c %s "$UNIT2")
+U2SHA=$(sha256sum "$UNIT2" | cut -d' ' -f1)
+say "  unit 2: $UNIT2 $U2BYTES B sha256 $U2SHA"
+
+say "== 4. unit 1: ProDOS boot volume =="
+if [[ -n $BASE_PO ]]; then
+    [[ -f $BASE_PO ]] || { say "  FAIL: BASE_PO=$BASE_PO not found"; exit 1; }
+    cp -f "$BASE_PO" "$UNIT1"
+    say "  unit 1 base: $BASE_PO"
+    if [[ -n $MAUX_KERNEL_SYS ]]; then
+        [[ -f $MAUX_KERNEL_SYS ]] || { say "  FAIL: MAUX_KERNEL_SYS not found"; exit 1; }
+        "$ACX" delete -d "$UNIT1" -n "$MAUX_KERNEL_NAME" >/dev/null 2>&1 || true
+        "$ACX" import -f -d "$UNIT1" --raw -t SYS -a 0x2000 -n "$MAUX_KERNEL_NAME" "$MAUX_KERNEL_SYS" >/dev/null
+        say "  kernel refreshed from MAUX_KERNEL_SYS as $MAUX_KERNEL_NAME"
+    fi
+    if [[ -n $B59_BIN ]]; then
+        [[ -f $B59_BIN ]] || { say "  FAIL: B59_BIN not found"; exit 1; }
+        "$ACX" delete -d "$UNIT1" -n B59VFS >/dev/null 2>&1 || true
+        "$ACX" import -f -d "$UNIT1" --raw -t BIN -a 0x0200 -n B59VFS "$B59_BIN" >/dev/null
+        say "  B59VFS refreshed from B59_BIN"
+    fi
+else
+    say "  no BASE_PO: synthesizing unit 1 from the pinned ProDOS seed"
+    stage_preflight_seed_cache "${THIRD_PARTY_SRC:-~/wozix/a2-438}" "$ROOT" ProDOS_2_4_3.po >>"$LOG" 2>&1 ||
+        { say "  FAIL: cannot seed ProDOS_2_4_3.po (see $LOG)"; exit 1; }
+    rm -f "$UNIT1"
+    "$ACX" create -d "$UNIT1" \
+        -f "$ROOT/third_party/cache/ProDOS_2_4_3.po" \
+        --prodos -n P5STAGE -s 32M >/dev/null 2>&1 ||
+        { say "  FAIL: acx create unit 1"; exit 1; }
+    if [[ -n $MAUX_KERNEL_SYS ]]; then
+        [[ -f $MAUX_KERNEL_SYS ]] || { say "  FAIL: MAUX_KERNEL_SYS not found"; exit 1; }
+        "$ACX" import -f -d "$UNIT1" --raw -t SYS -a 0x2000 -n "$MAUX_KERNEL_NAME" "$MAUX_KERNEL_SYS" >/dev/null
+        say "  kernel staged as $MAUX_KERNEL_NAME"
+    else
+        say "  (no MAUX_KERNEL_SYS: card carries no kernel -- Flash supplies it)"
+    fi
+    if [[ -n $B59_BIN ]]; then
+        [[ -f $B59_BIN ]] || { say "  FAIL: B59_BIN not found"; exit 1; }
+        "$ACX" import -f -d "$UNIT1" --raw -t BIN -a 0x0200 -n B59VFS "$B59_BIN" >/dev/null
+        say "  B59VFS staged"
+    else
+        say "  (no B59_BIN: card carries no B59VFS -- Flash supplies it)"
+    fi
+fi
+
+say "== 5. guest smoke script -> BIN/P5SMOKE =="
+sed -e "s/@SELFMAKE@/$M7_PHASE5_SELFMAKE/g" -e "s|@SELFMAKE_DIR@|$SELFMAKE_DIR|g" \
+    "$ROOT/scripts/m7-phase5-smoke.msh" > "$OUT/p5smoke.msh"
+SMOKE="$OUT/p5smoke.msh"
+# A BASE_PO copy already carries BIN/; a synthesized seed volume does
+# not, and acx import --dir fails into a missing directory.
+"$ACX" mkdir -d "$UNIT1" BIN >/dev/null 2>&1 || true
+SSZ=$(stat -c %s "$SMOKE")
+(( SSZ <= 2200 )) || { say "  FAIL: staged smoke script is $SSZ B (msh buffer caps near 2.5 KiB, limit 2200)"; exit 1; }
+"$ACX" import -f -d "$UNIT1" --raw -t TXT -a 0 --dir=BIN -n P5SMOKE "$SMOKE" >/dev/null
+"$ACX" export --raw -d "$UNIT1" -o "$OUT/p5smoke.out" BIN/P5SMOKE >/dev/null
+cmp -s "$OUT/p5smoke.out" "$SMOKE" || { say "  FAIL: P5SMOKE import/export mismatch"; exit 1; }
+say "  BIN/P5SMOKE staged and byte-verified ($SSZ B)"
+
+say "== 6. assemble the 2-unit card =="
+cp -f "$UNIT1" "$CARD"
+truncate -s $((65536 * 512)) "$CARD"
+dd if="$UNIT2" of="$CARD" bs=512 seek=65536 conv=notrunc status=none
+U2BLOCKS=$(( (U2BYTES + 511) / 512 ))
+truncate -s $(((65536 + U2BLOCKS) * 512)) "$CARD"
+CARDSHA=$(sha256sum "$CARD" | cut -d' ' -f1)
+say "  card: $CARD $(stat -c %s "$CARD") B sha256 $CARDSHA"
+
+say "== 7. HOST verification =="
+FAILED=0
+"$ACX" ls -r -d "$CARD" > "$OUT/unit1-ls.txt" 2>&1
+grep -q "P5SMOKE" "$OUT/unit1-ls.txt" || { say "  FAIL: P5SMOKE missing on unit 1"; FAILED=1; }
+if [[ -n $MAUX_KERNEL_SYS ]]; then
+    grep -q "$MAUX_KERNEL_NAME" "$OUT/unit1-ls.txt" || { say "  FAIL: $MAUX_KERNEL_NAME missing on unit 1"; FAILED=1; }
+fi
+if [[ -n $B59_BIN ]]; then
+    grep -q "B59VFS" "$OUT/unit1-ls.txt" || { say "  FAIL: B59VFS missing on unit 1"; FAILED=1; }
+fi
+say "  unit 1 acx listing verified"
+U2X="$OUT/unit2-x.img"
+dd if="$CARD" of="$U2X" bs=512 skip=65536 count="$U2BLOCKS" status=none
+cmp -s "$U2X" "$UNIT2" || { say "  FAIL: extracted unit 2 differs from the staged copy"; FAILED=1; }
+"$A2MINIX" fsck "$U2X" >>"$LOG" 2>&1 || { say "  FAIL: a2minix fsck on extracted unit 2"; FAILED=1; }
+/sbin/fsck.minix -f "$U2X" >>"$LOG" 2>&1 || { say "  FAIL: fsck.minix -f on extracted unit 2"; FAILED=1; }
+say "  unit 2 dual fsck clean"
+grep -q "@SELFMAKE@\|@SELFMAKE_DIR@" "$SMOKE" && { say "  FAIL: unsubstituted token in staged smoke script"; FAILED=1; }
+for tag in $REQUIRED; do
+    grep -q "$tag" "$SMOKE" || { say "  FAIL: staged smoke script cannot emit P5_$tag"; FAILED=1; }
+done
+if [[ $M7_PHASE5_SELFMAKE == 1 ]]; then
+    grep -q "C_SELFMAKE" "$SMOKE" || { say "  FAIL: SELFMAKE=1 but no C_SELFMAKE marker"; FAILED=1; }
+else
+    grep -q "C_SELFMAKE_SKIP" "$SMOKE" || { say "  FAIL: no C_SELFMAKE_SKIP marker"; FAILED=1; }
+fi
+Q=$(tr -cd '"' < "$SMOKE" | wc -c)
+(( Q % 2 == 0 )) || { say "  FAIL: unbalanced double quotes in staged smoke script"; FAILED=1; }
+[[ -z $(tail -c 1 "$SMOKE") ]] || { say "  FAIL: staged smoke script lacks trailing newline"; FAILED=1; }
+grep -q "P5-DONE" "$SMOKE" || { say "  FAIL: no P5-DONE sentinel"; FAILED=1; }
+say "  staged smoke script validated ($SSZ B, all markers, quotes/newline/sentinel)"
+{
+    echo "# m7-phase5 card -- built by scripts/test-m7-phase5-mame.sh"
+    echo "# branch: $(git -C "$ROOT" rev-parse --abbrev-ref HEAD) @ $(git -C "$ROOT" rev-parse --short HEAD)"
+    echo "# card:   $(stat -c %s "$CARD") B sha256 $CARDSHA"
+    echo "# unit 1: ProDOS boot volume (card block 0; base: ${BASE_PO:-synthesized})"
+    echo "# unit 2: Minix v2 RW copy at card block 65536 ($U2BYTES B sha256 $U2SHA)"
+    echo "# inputs: BASE_PO=${BASE_PO:-} MAUX_KERNEL_SYS=${MAUX_KERNEL_SYS:-} MAUX_KERNEL_NAME=$MAUX_KERNEL_NAME B59_BIN=${B59_BIN:-}"
+    echo "#         MINIX_ROOT_IMG=$MINIX_ROOT_IMG M7_PHASE5_SELFMAKE=$M7_PHASE5_SELFMAKE SELFMAKE_DIR=$SELFMAKE_DIR"
+} > "$OUT/manifest.txt"
+say "  manifest: $OUT/manifest.txt"
+[ "$FAILED" = 0 ] || { say "test-m7-phase5-mame: HOST verification FAILED"; exit 1; }
+
+SECS=900
+[[ $M7_PHASE5_SELFMAKE == 1 ]] && SECS=1800
+
+if ((STAGE)); then
+    say "== 8. MAME command (not run: --stage-only) =="
+    say "  MAME_ROMPATH=$MAME_ROMPATH scripts/emu-run.sh -i $CARD -o \$WORK/run1 -p target -d apple2ee -t $SECS -e A2_CAPS=off -e A2_KEY_DELAY=2400 -e A2_LIVE=1 -e 'A2_KEYS=msh /bin/P5SMOKE\\r'"
+    say "  then: python3 scripts/check-m7-phase5-run.py \$WORK/run1"
+    say "test-m7-phase5-mame: --stage-only PASS (0 MAME invocations)"
+    exit 0
+fi
+
+say "== 8. live boot (1 MAME run) =="
+mkdir -p "$ROOT/build/emu"
+WORK=$(mktemp -d "$ROOT/build/emu/m7-phase5.XXXXXX")
+say "  scratch: $WORK"
+cp "$CARD" "$WORK/card.hdv"
+scripts/emu-run.sh -i "$WORK/card.hdv" -o "$WORK/run1" -p target -d apple2ee \
+    -t "$SECS" -e A2_CAPS=off -e A2_KEY_DELAY=2400 -e A2_LIVE=1 \
+    -e 'A2_KEYS=msh /bin/P5SMOKE\r' >"$WORK/emu.log" 2>&1 &
+EMU_PID=$!
+n=0
+: > "$WORK/run1/transcript.txt"
+start=$(date +%s)
+while kill -0 "$EMU_PID" 2>/dev/null; do
+    if (( $(date +%s) - start > SECS / 4 + 120 )); then break; fi
+    mkdir -p "$WORK/run1/ctl" "$WORK/run1/snaps"
+    touch "$WORK/run1/ctl/snap"
+    i=0
+    while [[ ! -f $WORK/run1/ctl/snap.done && $i -lt 200 ]]; do sleep 0.05; i=$((i + 1)); done
+    if [[ -f $WORK/run1/ctl/snap.done ]]; then
+        rm -f "$WORK/run1/ctl/snap.done"
+        for png in $(ls -t "$WORK"/run1/*.png 2>/dev/null || true); do
+            n=$((n + 1))
+            mv "$png" "$WORK/run1/snaps/$(printf '%05d' "$n").png"
+            "$A2SCREEN" -font "$A2SCREEN_FONT" "$WORK/run1/snaps/$(printf '%05d' "$n").png" >>"$WORK/run1/transcript.txt" 2>/dev/null || true
+        done
+    fi
+    if grep -q "P5-DONE" "$WORK/run1/transcript.txt" 2>/dev/null; then break; fi
+done
+touch "$WORK/run1/ctl/exit" 2>/dev/null || true
+wait "$EMU_PID" 2>/dev/null || true
+EMU_PID=""
+MAME_RUNS=$((MAME_RUNS + 1))
+shots=$(ls "$WORK/run1/snaps" 2>/dev/null | wc -l)
+say "  $WORK/run1: $shots 80-col captures"
+if [[ -f $WORK/run1/disk.hdv ]]; then
+    dd if="$WORK/run1/disk.hdv" of="$WORK/run1/unit2.img" bs=512 skip=65536 count="$U2BLOCKS" status=none 2>/dev/null || true
+    say "  post-run unit 2 extracted to $WORK/run1/unit2.img"
+fi
+say "== evidence: $WORK =="
+if command -v docker >/dev/null 2>&1; then
+    say "== containers left: $(docker ps -q --filter ancestor=apple2-lab:dev 2>/dev/null | wc -l) =="
+fi
+say "== MAME runs: $MAME_RUNS of 2 =="
+say "test-m7-phase5-mame: live boot done; verify with scripts/check-m7-phase5-run.py $WORK/run1"

@@ -19,6 +19,14 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 stage_preflight_env "$ROOT" || exit 1   # A2-701: env links the toolchain itself
 STAGE=0
 [ "${1:-}" = "--stage-only" ] && STAGE=1
+# A2-743 HOST guard: this suite never invokes MAME/Docker itself -- the
+# emulator command it prints at the end is owner/Flash-run. Without
+# --stage-only the HOST preflight below still runs unchanged; pass
+# --stage-only to stop after the preflight.
+if [ "$STAGE" = 0 ]; then
+    echo "test-maux-minix-userland: HOST preflight only (no MAME/Docker invocations;" >&2
+    echo "  the emulator command printed at the end is owner/Flash-run)" >&2
+fi
 
 LOG="$ROOT/build/reports/maux-minix-userland.log"
 : > "$LOG"

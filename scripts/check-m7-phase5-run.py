@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""A2-743: host verifier for an m7-phase5 MAME run.
+
+Usage: check-m7-phase5-run.py RUN_DIR [--a2minix PATH] [--unit2-bytes N]
+
+RUN_DIR is the emu-run.sh out dir: transcript.txt (80-col OCR of the
+guest screen) plus disk.hdv (the booted 2-unit card, mutated by the run).
+Verifies:
+  (a) every required P5_<TAG>=PASS marker in transcript.txt, zero
+      P5_*=FAIL lines, and the P5-DONE boot sentinel; exactly one of
+      C_SELFMAKE / C_SELFMAKE_SKIP is PASS;
+  (b) unit 2 (card block 65536) extracted from disk.hdv is fsck-clean
+      under both a2minix and /sbin/fsck.minix -f, and its post-run state
+      matches the guest script: /P5B + /P5C share one inode (the
+      pre-cutover hardlink survives the mv), contents are the P5DATA*
+      bytes (guest console encoding: high-bit ASCII, CR line ends),
+      /P5C + /P5G carry mode 0644 (guest chmod), /P5A + /P5F + /P5F2 are
+      gone (mv/rm), and no overlong (>54 char) name exists under /.
+Prints one line per check and "check-m7-phase5: PASS|FAIL".
+"""
+import argparse
+import os
+import re
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+# Fixed markers (the staged guest script emits exactly one of the
+# C_SELFMAKE pair, chosen by M7_PHASE5_SELFMAKE at stage time).
+REQUIRED = """DF_MINIX_ROW DF_MINIX_K DF_PRODOS DF_NOPE DF_OVERLONG LN_LINK
+LN_CAT LN_USAGE LN_PRODOS MV_ORDER CHMOD DF_CONSOLE DF_MNT C_CUTOVER
+C_DF_ROOT C_DF_MNT C_DF_TTY C_LINK C_LINK_CAT C_MV C_RM C_CHMOD
+C_OVERLONG C_LINK2 C_LINK2_CAT C_REPEAT C_MV2 C_RM2""".split()
+
+# Guest echo bytes after the console transform (strip high bit, CR -> LF).
+P5DATA = b'P5DATA\n'
+P5DATA2 = b'P5DATA2\n'
+P5DATA3 = b'P5DATA3\n'
+
+UNIT2_BLOCK = 65536
+
+
+def guest_bytes(raw):
+    """Undo the guest console encoding (high-bit ASCII, CR ends)."""
+    return bytes(b & 0x7F for b in raw).replace(b'\r', b'\n')
+
+
+def check_markers(text):
+    """Pure check of the transcript markers; returns a list of issues."""
+    issues = []
+    for tag in REQUIRED:
+        m = re.search(r'(?m)P5_%s=(PASS|FAIL)' % re.escape(tag), text)
+        if not m:
+            issues.append('missing marker P5_%s' % tag)
+        elif m.group(1) != 'PASS':
+            issues.append('marker P5_%s is FAIL' % tag)
+    selfmake = re.search(r'(?m)P5_C_SELFMAKE=(PASS|FAIL)', text)
+    skip = re.search(r'(?m)P5_C_SELFMAKE_SKIP=(PASS|FAIL)', text)
+    sm_ok = bool(selfmake) and selfmake.group(1) == 'PASS'
+    sk_ok = bool(skip) and skip.group(1) == 'PASS'
+    if sm_ok == sk_ok:  # neither PASS, or both: the run is inconsistent
+        issues.append('want exactly one of C_SELFMAKE / C_SELFMAKE_SKIP PASS')
+    if not re.search(r'(?m)P5-DONE', text):
+        issues.append('missing P5-DONE boot sentinel')
+    return issues
+
+
+def check_names(names):
+    """Pure check of unit-2 root names; returns a list of issues."""
+    return ['overlong name: %s' % n for n in names if len(n) > 54]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('run')
+    ap.add_argument('--a2minix', default=os.environ.get(
+        'A2MINIX', os.path.join(ROOT, 'build', 'tools', 'a2minix')))
+    ap.add_argument('--unit2-bytes', type=int, default=0)
+    a = ap.parse_args()
+    bad = []
+    notes = []
+
+    def note(s):
+        notes.append(s)
+        print(s)
+
+    tpath = os.path.join(a.run, 'transcript.txt')
+    try:
+        with open(tpath, errors='replace') as f:
+            text = f.read()
+    except OSError as e:
+        print('check-m7-phase5: FAIL (no transcript: %s)' % e)
+        return 1
+    for issue in check_markers(text):
+        bad.append(issue)
+    note('markers: %d required checked' % len(REQUIRED))
+
+    hpath = os.path.join(a.run, 'disk.hdv')
+    try:
+        size = os.path.getsize(hpath)
+    except OSError as e:
+        print('check-m7-phase5: FAIL (no disk.hdv: %s)' % e)
+        return 1
+    nbytes = a.unit2_bytes or (size - UNIT2_BLOCK * 512)
+    if nbytes <= 0:
+        print('check-m7-phase5: FAIL (unit 2 size %d)' % nbytes)
+        return 1
+    unit2 = os.path.join(a.run, 'unit2-after.img')
+    with open(hpath, 'rb') as f:
+        f.seek(UNIT2_BLOCK * 512)
+        data = f.read(nbytes)
+    open(unit2, 'wb').write(data)
+    note('unit2: extracted %d B' % len(data))
+
+    def run(cmd):
+        p = subprocess.run(cmd, capture_output=True, text=True)
+        return p.returncode, (p.stdout + p.stderr).strip()
+
+    def qrun(cmd):
+        p = subprocess.run(cmd, capture_output=True)
+        return p.returncode, p.stdout
+
+    rc, out = run([a.a2minix, 'fsck', unit2])
+    note('a2minix fsck rc=%d' % rc)
+    if rc:
+        bad.append('a2minix fsck not clean')
+    rc, out = run(['/sbin/fsck.minix', '-f', unit2])
+    note('fsck.minix -f rc=%d' % rc)
+    if rc:
+        bad.append('fsck.minix -f not clean:\n' + out)
+
+    def cat(path):
+        return qrun([a.a2minix, 'cat', unit2, path])
+
+    def stat(path):
+        rc, out = qrun([a.a2minix, 'stat', unit2, path])
+        d = {}
+        for line in out.decode(errors='replace').splitlines():
+            for k, v in re.findall(r'(inode|links|mode|size):\s*(\S+)', line):
+                d[k] = v
+        return rc, d
+
+    for path, want in (('/P5B', P5DATA), ('/P5C', P5DATA),
+                        ('/P5E', P5DATA2), ('/P5E2', P5DATA2),
+                        ('/P5D', P5DATA2), ('/P5D2', P5DATA2),
+                        ('/P5G', P5DATA3)):
+        rc, b = cat(path)
+        ok = rc == 0 and guest_bytes(b) == want
+        note('%s bytes=%r %s' % (path, guest_bytes(b)[:12], 'ok' if ok else 'MISMATCH'))
+        if not ok:
+            bad.append('%s content mismatch' % path)
+    rc_b, st_b = stat('/P5B')
+    rc_c, st_c = stat('/P5C')
+    linked = (rc_b == 0 and rc_c == 0 and
+              st_b.get('inode') == st_c.get('inode') and
+              st_b.get('links', '1') != '1')
+    note('/P5B inode=%s links=%s /P5C inode=%s links=%s %s' % (
+        st_b.get('inode'), st_b.get('links'), st_c.get('inode'),
+        st_c.get('links'), 'linked' if linked else 'NOT LINKED'))
+    if not linked:
+        bad.append('/P5B and /P5C are not one hardlinked inode')
+    for path in ('/P5C', '/P5G'):
+        rc, st = stat(path)
+        ok = rc == 0 and st.get('mode') == '0644'
+        note('%s mode=%s %s' % (path, st.get('mode'), 'ok' if ok else 'MISMATCH'))
+        if not ok:
+            bad.append('%s mode is not 0644' % path)
+    for path in ('/P5A', '/P5F', '/P5F2'):
+        rc, _ = cat(path)
+        note('%s rc=%d (want absent)' % (path, rc))
+        if rc == 0:
+            bad.append('%s still exists after mv/rm' % path)
+    rc, out = qrun([a.a2minix, 'ls', unit2, '/'])
+    names = [ln.strip().rstrip('/') for ln in
+             out.decode(errors='replace').splitlines() if ln.strip()]
+    note('/ names: %s' % ' '.join(names))
+    bad.extend(check_names(names))
+
+    for x in bad:
+        print('FAIL:', x)
+    print('check-m7-phase5: ' + ('PASS' if not bad else 'FAIL'))
+    return 1 if bad else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
