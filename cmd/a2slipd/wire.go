@@ -25,3 +25,9 @@ func slipbridgeConfig(peer, apple []byte, mtu int, pcapFile string) slipbridge.C
 func slipbridgeNew(cfg slipbridge.Config) *slipbridge.Peer { return slipbridge.New(cfg) }
 
 func serveBridge(rw io.ReadWriter, p *slipbridge.Peer) error { return slipbridge.Serve(rw, p) }
+
+func slipbridgeNewTunPump(link, tun io.ReadWriter, p *slipbridge.Peer) *slipbridge.TunPump {
+	return slipbridge.NewTunPump(link, tun, p)
+}
+
+var slipbridgeErrClosed = slipbridge.ErrClosed

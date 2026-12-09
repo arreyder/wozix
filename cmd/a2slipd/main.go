@@ -27,6 +27,7 @@ func main() {
 	peerAddr := flag.String("peer", "198.51.100.1", "our address (the gateway)")
 	appleAddr := flag.String("ip", "198.51.100.2", "the Apple's address")
 	mtu := flag.Int("mtu", 576, "link MTU (240..576)")
+	tunName := flag.String("tun", "", "route raw IPv4 through this Linux TUN interface (needs CAP_NET_ADMIN); empty = the built-in zero-root peer")
 	flag.Parse()
 
 	if *listen == "" && *dev == "" {
@@ -39,6 +40,15 @@ func main() {
 	if peer == nil || apple == nil {
 		fmt.Fprintln(os.Stderr, "a2slipd: -peer and -ip must be IPv4 addresses")
 		os.Exit(2)
+	}
+	var tunDev *os.File
+	if *tunName != "" {
+		f, err := openTUN(*tunName)
+		if err != nil {
+			log.Fatalf("a2slipd: %v", err)
+		}
+		tunDev = f
+		log.Printf("a2slipd: routing raw IPv4 via the %s TUN (bring it up with scripts/a2slipd-nat-helper.sh)", *tunName)
 	}
 	cfg := slipbridgeConfig(peer, apple, *mtu, *pcapFile)
 	p := slipbridgeNew(cfg)
@@ -60,6 +70,12 @@ func main() {
 			log.Fatalf("a2slipd: open %s: %v", *dev, err)
 		}
 		log.Printf("a2slipd: bridging %s as %s <-> %s", *dev, peer, apple)
+		if tunDev != nil {
+			if err := slipbridgeNewTunPump(f, tunDev, p).Run(); err != nil && err != slipbridgeErrClosed {
+				log.Fatalf("a2slipd: %v", err)
+			}
+			return
+		}
 		if err := serveBridge(f, p); err != nil && err != io.EOF {
 			log.Fatalf("a2slipd: %v", err)
 		}
@@ -79,7 +95,11 @@ func main() {
 		}
 		go func() {
 			log.Printf("a2slipd: %s connected", c.RemoteAddr())
-			if err := serveBridge(c, p); err != nil && err != io.EOF {
+			if tunDev != nil {
+				if err := slipbridgeNewTunPump(c, tunDev, p).Run(); err != nil && err != slipbridgeErrClosed {
+					log.Printf("a2slipd: %s: %v", c.RemoteAddr(), err)
+				}
+			} else if err := serveBridge(c, p); err != nil && err != io.EOF {
 				log.Printf("a2slipd: %s: %v", c.RemoteAddr(), err)
 			}
 			_ = c.Close()
