@@ -84,6 +84,13 @@ static inline const char *netd_state_path(const char *name)
     return buf;
 }
 
+/* A2-691: never lseek() (or open with O_APPEND) a file under the state
+ * directory. The kernel's seek family has no OFT_VFS arm -- PRC_SETMARK
+ * (src/kernel/procfile3.s:642) handles OFT_BLK and otherwise hands the call to
+ * the ProDOS MLI path with the caller's fd -- so a seek on a /mnt/MINIX fd
+ * goes out with a VFS refnum and takes the caller down. Write records
+ * sequentially on one open fd, or open without O_TRUNC and write a fixed-size
+ * record from offset 0. */
 #define NETD_CONF_PATH netd_state_path("netd.conf")
 #define NETD_STAT_PATH netd_state_path("netd.stat")
 #define NETD_REQ_PATH  netd_state_path("netd.req")

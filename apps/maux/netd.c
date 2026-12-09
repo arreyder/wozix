@@ -103,6 +103,39 @@ static void write_file(const char *path, const char *buf, int len)
     close(fd);
 }
 
+/* State files live on /mnt/MINIX, and the kernel's seek family has no
+ * OFT_VFS arm: PRC_SETMARK (src/kernel/procfile3.s:642) handles OFT_BLK and
+ * otherwise delegates to the ProDOS MLI path with the caller's fd, so
+ * lseek()/O_APPEND on a VFS fd goes out with a VFS refnum. A2-690's two
+ * builds both added a seek here and both killed the daemon. NOTHING in this
+ * file may seek on a state file until the kernel routes SET_MARK.
+ *
+ * The stat is therefore opened without O_TRUNC and written from offset 0
+ * (which is where a fresh open starts) with a fixed-size, space-padded
+ * record, so the file is never short and never ahead of the record. */
+static char stat_prev[256];
+static int stat_prev_len;
+
+static void stat_write(const char *text, int len)
+{
+    char buf[256];
+    int fd;
+
+    if (len <= 0 || len > (int)sizeof buf)
+        return;
+    memcpy(buf, text, (size_t)len);
+    memset(buf + len, ' ', sizeof buf - (size_t)len);
+    if (len == stat_prev_len && memcmp(buf, stat_prev, sizeof buf) == 0)
+        return;
+    memcpy(stat_prev, buf, sizeof buf);
+    stat_prev_len = len;
+    fd = open(NETD_STAT_PATH, O_WRONLY | O_CREAT, 0644);
+    if (fd < 0)
+        return;
+    (void)write(fd, buf, sizeof buf);
+    close(fd);
+}
+
 static void write_dbg(void)
 {
     char text[128];
@@ -135,6 +168,7 @@ static void publish_conf(void)
  * buffer) and re-created once it passes NETD_TAP_KEEP lines' worth of bytes,
  * so the file stays bounded without loading it into RAM. */
 static unsigned long tap_bytes;
+static int tap_fd = -1;
 
 static void tap_write(int tx, const unsigned char *pkt, int len)
 {
@@ -146,17 +180,24 @@ static void tap_write(int tx, const unsigned char *pkt, int len)
     n = netd_tap_line(tx, pkt, len, line, sizeof line);
     if (n <= 0)
         return;
+    /* No O_APPEND and no lseek (see stat_write's comment): the record stream
+     * is one open fd written sequentially, and the bounded wrap is a truncate
+     * plus a fresh fd at offset 0. */
     if (tap_bytes + (unsigned long)n > (unsigned long)NETD_TAP_MAXLEN * (unsigned long)NETD_TAP_KEEP) {
-        fd = open(NETD_TAP_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (fd >= 0)
-            close(fd);
+        if (tap_fd >= 0) {
+            close(tap_fd);
+            tap_fd = -1;
+        }
+        tap_fd = open(NETD_TAP_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         tap_bytes = 0;
     }
-    fd = open(NETD_TAP_PATH, O_WRONLY | O_CREAT | O_APPEND, 0644);
-    if (fd < 0)
+    if (tap_fd < 0)
+        tap_fd = open(NETD_TAP_PATH, O_WRONLY | O_CREAT, 0644);
+    if (tap_fd < 0)
         return;
-    (void)write(fd, line, (unsigned)n);
-    close(fd);
+    if (write(tap_fd, line, (unsigned)n) != n)
+        return;
+    tap_bytes += (unsigned long)n;
     tap_bytes += (unsigned long)n;
 }
 
@@ -330,7 +371,7 @@ int main(int argc, char **argv)
         (void)send_request(fd);
         n = netd_stat_format(&nstat, text, sizeof text);
         if (n > 0)
-            write_file(NETD_STAT_PATH, text, n);
+            stat_write(text, n);
         write_dbg();
         if (nread <= 0) {
             /* Count a round whenever no byte moved -- a poll timeout, or a
