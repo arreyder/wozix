@@ -60,6 +60,8 @@ echo "== host-scripts: IP-over-Serial tools (A2-663) =="
 bash scripts/test-ip-serial-tools.sh --stage-only
 echo "== host-scripts: libx11-lite remote display (A2-666) =="
 bash scripts/test-x11.sh --stage-only
+echo "== host-scripts: Fun & Demo tools (A2-670) =="
+bash scripts/test-maux-demo.sh --stage-only
 echo "== host-scripts: bench-media suites =="
 python3 -I -B scripts/test_check_bench_media.py
 echo "== host-scripts: a2pxe suites =="
