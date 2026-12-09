@@ -1,0 +1,254 @@
+/* Host unit tests for the A2-697 Minix userland cores (pure C; no SDK).
+ *
+ *   gcc -std=c99 -Wall -Wextra -Werror -O2 -I apps/maux \
+ *       minix_userland_host_test.c -o /tmp/minix_userland_host_test
+ *
+ * Covers chmod_core (octal + symbolic edge cases), chown_core (passwd /
+ * group lookup + numeric uid:gid), df_core (superblock parse/validate,
+ * bitmap counters, usage, human sizes, arg parse), and the ln / readlink
+ * / sync CLI argument parsers.
+ */
+#include <stdio.h>
+#include <string.h>
+
+#include "chmod_core.h"
+#include "chown_core.h"
+#include "df_core.h"
+#include "ln_core.h"
+#include "sync_core.h"
+
+static int checks, fails;
+
+static void check(int cond, const char *what)
+{
+    ++checks;
+    if (!cond) {
+        ++fails;
+        printf("FAIL: %s\n", what);
+    } else {
+        printf("ok: %s\n", what);
+    }
+}
+
+static void test_chmod(void)
+{
+    unsigned m = 0;
+    check(chmod_apply(0, 0, "0755", &m) == 0 && m == 0755, "chmod octal 0755");
+    check(chmod_apply(0, 0, "644", &m) == 0 && m == 0644, "chmod octal 644");
+    check(chmod_apply(0, 0, "4755", &m) == 0 && m == 04755, "chmod octal setuid 4755");
+    check(chmod_apply(0, 0, "0", &m) == 0 && m == 0, "chmod octal 0");
+    check(chmod_apply(0644, 0, "888", &m) != 0, "chmod rejects 888");
+    check(chmod_apply(0644, 0, "09", &m) != 0, "chmod rejects 09");
+    check(chmod_apply(0644, 0, "10000", &m) != 0, "chmod rejects 5-digit octal");
+    check(chmod_apply(0644, 0, "", &m) != 0, "chmod rejects empty mode");
+
+    check(chmod_apply(0644, 0, "u+x", &m) == 0 && m == 0744, "chmod u+x");
+    check(chmod_apply(0777, 0, "go-w", &m) == 0 && m == 0755, "chmod go-w");
+    check(chmod_apply(0777, 0, "a=r", &m) == 0 && m == 0444, "chmod a=r");
+    check(chmod_apply(0, 0, "u=rwx,go=rx", &m) == 0 && m == 0755, "chmod u=rwx,go=rx");
+    check(chmod_apply(0500, 0, "u+r-x", &m) == 0 && m == 0400, "chmod chained u+r-x");
+    check(chmod_apply(0644, 0, "a+X", &m) == 0 && m == 0644, "chmod a+X no-op on plain file");
+    check(chmod_apply(0644, 1, "a+X", &m) == 0 && m == 0755, "chmod a+X on directory");
+    check(chmod_apply(0744, 0, "a+X", &m) == 0 && m == 0755, "chmod a+X when an x bit exists");
+    check(chmod_apply(0644, 0, "u+s", &m) == 0 && m == 04644, "chmod u+s setuid");
+    check(chmod_apply(0644, 0, "g+s", &m) == 0 && m == 02644, "chmod g+s setgid");
+    check(chmod_apply(0644, 0, "o+t", &m) == 0 && m == 01644, "chmod o+t sticky");
+    check(chmod_apply(0644, 0, "+t", &m) == 0 && m == 01644, "chmod omitted-who +t sticky");
+    check(chmod_apply(0777, 0, "u=", &m) == 0 && m == 0077, "chmod u= clears user class");
+    check(chmod_apply(0777, 0, "a-x", &m) == 0 && m == 0666, "chmod a-x");
+    check(chmod_apply(0644, 0, "u+q", &m) != 0, "chmod rejects bad perm q");
+    check(chmod_apply(0644, 0, "u+r,", &m) != 0, "chmod rejects trailing comma");
+    check(chmod_apply(0644, 0, "x+r", &m) != 0, "chmod rejects bad who x");
+    check(chmod_apply(0644, 0, "u", &m) != 0, "chmod rejects who with no op");
+}
+
+static const char passwd_text[] =
+    "root:x:0:0:superuser:/root:/bin/msh\n"
+    "bin:x:1:2:daemon:/bin:/bin/msh\n"
+    "user:x:1000:1000:lab user:/home/user:/bin/msh\n";
+static const char group_text[] =
+    "root:x:0:\n"
+    "bin:x:2:\n"
+    "grp:x:100:\n"
+    "user:x:1000:\n";
+
+static void test_chown(void)
+{
+    struct chown_spec s;
+    long uid, gid;
+    int plen = (int)strlen(passwd_text), glen = (int)strlen(group_text);
+
+    check(chown_resolve("1000:100", passwd_text, plen, group_text, glen, &s) == 0 &&
+          s.uid == 1000 && s.gid == 100, "chown numeric uid:gid");
+    check(chown_resolve(":grp", passwd_text, plen, group_text, glen, &s) == 0 &&
+          s.uid == -1 && s.gid == 100, "chown :group leaves uid");
+    check(chown_resolve("7", passwd_text, plen, group_text, glen, &s) == 0 &&
+          s.uid == 7 && s.gid == -1, "chown bare numeric uid");
+    check(chown_resolve("user", passwd_text, plen, group_text, glen, &s) == 0 &&
+          s.uid == 1000 && s.gid == -1, "chown bare passwd name");
+    check(chown_resolve("user:grp", passwd_text, plen, group_text, glen, &s) == 0 &&
+          s.uid == 1000 && s.gid == 100, "chown user:group names");
+    check(chown_resolve("user:", passwd_text, plen, group_text, glen, &s) == 0 &&
+          s.uid == 1000 && s.gid == 1000, "chown user: uses login group");
+    check(chown_resolve("root:root", passwd_text, plen, group_text, glen, &s) == 0 &&
+          s.uid == 0 && s.gid == 0, "chown root:root");
+    check(chown_resolve("nosuchuser", passwd_text, plen, group_text, glen, &s) != 0,
+          "chown rejects unknown user");
+    check(chown_resolve("user:nosuchgroup", passwd_text, plen, group_text, glen, &s) != 0,
+          "chown rejects unknown group");
+    check(chown_resolve("65536", passwd_text, plen, group_text, glen, &s) != 0,
+          "chown rejects uid > 65535");
+    check(chown_resolve("1:2:3", passwd_text, plen, group_text, glen, &s) != 0,
+          "chown rejects second colon");
+    check(chown_resolve("", passwd_text, plen, group_text, glen, &s) != 0,
+          "chown rejects empty spec");
+    check(chown_lookup_passwd(passwd_text, plen, "bin", &uid, &gid) == 0 &&
+          uid == 1 && gid == 2, "passwd lookup bin -> 1:2");
+    check(chown_lookup_group(group_text, glen, "grp", &gid) == 0 && gid == 100,
+          "group lookup grp -> 100");
+    check(chown_lookup_passwd(passwd_text, plen, "bi", &uid, &gid) != 0,
+          "passwd prefix is not a match");
+}
+
+static void put16(unsigned char *b, int off, unsigned v)
+{
+    b[off] = (unsigned char)v;
+    b[off + 1] = (unsigned char)(v >> 8);
+}
+
+static void put32(unsigned char *b, int off, unsigned long v)
+{
+    put16(b, off, (unsigned)v);
+    put16(b, off + 2, (unsigned)(v >> 16));
+}
+
+static void test_df(void)
+{
+    unsigned char sb[1024];
+    unsigned char imap[1024], zmap[1024];
+    struct df_sb f;
+    struct df_usage u;
+    char hb[16];
+    int i, nops;
+
+    memset(sb, 0, sizeof sb);
+    memset(imap, 0, sizeof imap);
+    memset(zmap, 0, sizeof zmap);
+    put16(sb, 0, 48);            /* ninodes */
+    put16(sb, 4, 1);             /* imap_blocks */
+    put16(sb, 6, 1);             /* zmap_blocks */
+    put16(sb, 8, 7);             /* firstdatazone = 2+1+1+3 */
+    put16(sb, 10, 0);            /* log_zone_size */
+    put16(sb, 12, 0);            /* max_size low */
+    put16(sb, 16, 0x2478);       /* magic */
+    put16(sb, 18, 1);            /* state clean */
+    put32(sb, 20, 107);          /* zones */
+    check(df_parse_sb(sb, sizeof sb, &f) == 0 && f.ninodes == 48 &&
+          f.firstdatazone == 7 && f.zones == 107 && f.magic == 0x2478,
+          "df parses a Minix v2 superblock");
+    check(df_sb_validate(&f) == 0, "df validates a sound superblock (fsck-lite)");
+    check(df_parse_sb(sb, 10, &f) != 0, "df rejects a short superblock");
+    put16(sb, 16, 0x1234);
+    check(df_parse_sb(sb, sizeof sb, &f) == 0 && df_sb_validate(&f) != 0,
+          "df rejects a bad magic");
+    put16(sb, 16, 0x2478);
+    put16(sb, 8, 9);
+    check(df_parse_sb(sb, sizeof sb, &f) == 0 && df_sb_validate(&f) != 0,
+          "df rejects firstdatazone mismatch");
+    put16(sb, 8, 7);
+    check(df_parse_sb(sb, sizeof sb, &f) == 0 && df_sb_validate(&f) == 0,
+          "df revalidates after geometry fix");
+
+    /* imap: bit0 reserved + inodes 1..10 used; zmap: bit0 + 30 data zones */
+    imap[0] = 0xFF; imap[1] = 0x07;         /* bits 0..10 set */
+    zmap[0] = 0xFF; zmap[1] = 0xFF; zmap[2] = 0xFF; zmap[3] = 0x7F; /* bits 0..30 */
+    check(df_free_inodes(&f, imap) == 38, "df counts 38 free inodes of 48");
+    check(df_free_zones(&f, zmap) == 70, "df counts 70 free data zones of 100");
+    check(df_bmap_bit(zmap, 30) == 1 && df_bmap_bit(zmap, 31) == 0,
+          "df bitmap bit addressing");
+
+    df_make_usage(100, 70, &u);
+    check(u.total == 100 && u.used == 30 && u.pct == 30, "df zone usage 30/100 = 30%");
+    df_make_usage(48, 38, &u);
+    check(u.used == 10 && u.pct == 21, "df inode usage ceil(10/48) = 21%");
+    df_make_usage(0, 0, &u);
+    check(u.pct == 0 && u.used == 0, "df zero-total usage is safe");
+    df_make_usage(10, 99, &u);
+    check(u.free_n == 10 && u.used == 0, "df clamps free to total");
+
+    check(df_human(0, hb, sizeof hb) == 1 && strcmp(hb, "0") == 0, "df -h 0");
+    check(df_human(512, hb, sizeof hb) == 3 && strcmp(hb, "512") == 0, "df -h 512");
+    check(df_human(1536, hb, sizeof hb) == 4 && strcmp(hb, "1.5K") == 0, "df -h 1.5K");
+    check(df_human(2048, hb, sizeof hb) == 4 && strcmp(hb, "2.0K") == 0, "df -h 2.0K");
+    check(df_human(1048576, hb, sizeof hb) == 4 && strcmp(hb, "1.0M") == 0, "df -h 1.0M");
+    check(df_human(1234567, hb, sizeof hb) == 4 && strcmp(hb, "1.1M") == 0, "df -h 1.1M");
+    check(df_human(512, hb, 2) == -1, "df -h rejects a tiny buffer");
+
+    {
+        struct df_opts o;
+        char *a1[] = { "df", 0 };
+        char *a2[] = { "df", "-h", "-i", "/tmp/img", 0 };
+        char *a3[] = { "df", "--", "-weird", 0 };
+        char *a4[] = { "df", "-x", 0 };
+        char *a5[] = { "df", "one", "two", 0 };
+        check(df_parse(1, a1, &o, &nops) == 0 && nops == 0 && !o.human && !o.inodes_only &&
+              o.path == 0, "df parse bare (default /mnt/MINIX in CLI)");
+        check(df_parse(4, a2, &o, &nops) == 0 && nops == 1 && o.human && o.inodes_only &&
+              strcmp(o.path, "/tmp/img") == 0, "df parse -h -i image");
+        check(df_parse(3, a3, &o, &nops) == 0 && nops == 1 &&
+              strcmp(o.path, "-weird") == 0, "df parse -- operand");
+        check(df_parse(2, a4, &o, &nops) != 0, "df parse rejects -x");
+        check(df_parse(3, a5, &o, &nops) == 0 && nops == 2,
+              "df parse counts extra operands for the CLI to reject");
+    }
+    (void)i;
+}
+
+static void test_ln_readlink_sync(void)
+{
+    struct ln_opts lo;
+    struct readlink_opts ro;
+    char *l1[] = { "ln", "a", "b", 0 };
+    char *l2[] = { "ln", "-sf", "a", "b", 0 };
+    char *l3[] = { "ln", "-s", "a", 0 };
+    char *l4[] = { "ln", "a", "b", "c", 0 };
+    char *l5[] = { "ln", "-x", "a", "b", 0 };
+    char *l6[] = { "ln", "--", "-s", "b", 0 };
+    char *r1[] = { "readlink", "p", 0 };
+    char *r2[] = { "readlink", "-f", "p", 0 };
+    char *r3[] = { "readlink", "-f", 0 };
+    char *r4[] = { "readlink", "p", "q", 0 };
+    char *s1[] = { "sync", 0 };
+    char *s2[] = { "sync", "--", 0 };
+    char *s3[] = { "sync", "/", 0 };
+    char *s4[] = { "sync", "-f", 0 };
+
+    check(ln_parse(3, l1, &lo) == 0 && !lo.symbolic && !lo.force &&
+          strcmp(lo.target, "a") == 0 && strcmp(lo.link_name, "b") == 0,
+          "ln parse plain");
+    check(ln_parse(4, l2, &lo) == 0 && lo.symbolic && lo.force, "ln parse -sf combined");
+    check(ln_parse(3, l3, &lo) != 0, "ln rejects one operand");
+    check(ln_parse(4, l4, &lo) != 0, "ln rejects three operands");
+    check(ln_parse(4, l5, &lo) != 0, "ln rejects unknown flag");
+    check(ln_parse(4, l6, &lo) == 0 && !lo.symbolic &&
+          strcmp(lo.target, "-s") == 0, "ln parse -- stops flag parsing");
+    check(readlink_parse(2, r1, &ro) == 0 && !ro.canonical &&
+          strcmp(ro.path, "p") == 0, "readlink parse plain");
+    check(readlink_parse(3, r2, &ro) == 0 && ro.canonical, "readlink parse -f");
+    check(readlink_parse(2, r3, &ro) != 0, "readlink rejects no operand");
+    check(readlink_parse(3, r4, &ro) != 0, "readlink rejects two operands");
+    check(sync_parse(1, s1) == 0, "sync parse bare");
+    check(sync_parse(2, s2) == 0, "sync parse bare --");
+    check(sync_parse(2, s3) != 0, "sync rejects a path operand");
+    check(sync_parse(2, s4) != 0, "sync rejects flags");
+}
+
+int main(void)
+{
+    test_chmod();
+    test_chown();
+    test_df();
+    test_ln_readlink_sync();
+    printf("%d checks, %d failures\n", checks, fails);
+    return fails != 0;
+}
