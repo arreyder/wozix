@@ -167,15 +167,34 @@ static int hdr(unsigned char *out, int cap, int op, int databyte, int extra)
     return padded;
 }
 
+/* Number of set bits in a 32-bit mask. Written as a loop, not __builtin_, so
+ * the same code runs on the host and on the 6502. */
+static int x11_popcount32(uint32_t v)
+{
+    int n = 0;
+    while (v) {
+        n += (int)(v & (uint32_t)1);
+        v >>= 1;
+    }
+    return n;
+}
+
+/* CreateWindow (opcode 1). The request is the 4-byte header plus 28 fixed
+ * bytes plus one 4-byte word per bit set in valuemask, in bit order, so the
+ * length field is 8 + popcount(valuemask) words (A2-680: the old code added
+ * the 4-byte header twice and sent 9 words for a valuemask of 0, which real
+ * Xwayland rejects with BadLength). values may be NULL only when valuemask
+ * is 0. */
 int x11_req_create_window(unsigned char *out, int cap, uint32_t wid, uint32_t parent,
                           int x, int y, unsigned w, unsigned h, unsigned border,
-                          unsigned char depth, uint32_t visual, uint32_t valuemask)
+                          unsigned char depth, uint32_t visual, uint32_t valuemask,
+                          const uint32_t *values)
 {
-    int total = 32, padded;
-    if (depth == X11_CopyFromParent)
-        total = 32;
-    padded = (int)X11_PAD4(4 + total);
+    int nvals = x11_popcount32(valuemask), i;
+    int padded = 32 + nvals * 4;        /* header + fixed fields + value list */
     if (padded > cap)
+        return -1;
+    if (nvals > 0 && values == 0)
         return -1;
     out[0] = X11_CreateWindow;
     out[1] = depth;
@@ -190,7 +209,9 @@ int x11_req_create_window(unsigned char *out, int cap, uint32_t wid, uint32_t pa
     x11_put16(out + 22, X11_InputOutput);
     x11_put32(out + 24, visual == 0 ? X11_CopyFromParent : visual);
     x11_put32(out + 28, valuemask);
-    return padded;                      /* no value list: the request ends here */
+    for (i = 0; i < nvals; i++)
+        x11_put32(out + 32 + i * 4, values[i]);
+    return padded;
 }
 
 int x11_req_map_window(unsigned char *out, int cap, uint32_t wid)

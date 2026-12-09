@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "../../os/maux/netd/slip_crc.h"
@@ -34,10 +35,20 @@ static slip_rx rx;
 static vjhc_comp comp;
 static vjhc_decomp decomp;
 static ip4_core ip;
-static netd_stat stat;
+static netd_stat nstat;
 static netd_conf conf;
 static unsigned char fbuf[NETD_FRAME_MAX];
 static unsigned long tap_lines;
+
+/* The play volume has no /var/run, so a fresh card would silently lose every
+ * state/tap/req write (A2-680: a2dump found no netd.tap and nslookup never
+ * saw its reply). Create it once at startup; both calls are idempotent, and
+ * an existing directory reports MLI_DUPLICATE, which is ignored. */
+static void ensure_run_dir(void)
+{
+    (void)mkdir("/var", 0755);
+    (void)mkdir("/var/run", 0755);
+}
 
 static int read_file(const char *path, char *buf, int cap)
 {
@@ -101,19 +112,19 @@ static void service(int tx_dev, unsigned char type, const unsigned char *body, i
         static unsigned char pkt[NETD_FRAME_MAX];
         static unsigned char obody[NETD_FRAME_MAX];
         int plen = blen;
-        stat.rx_packets++;
-        stat.rx_bytes += (unsigned long)blen;
+        nstat.rx_packets++;
+        nstat.rx_bytes += (unsigned long)blen;
         if (type == SLIP_T_IPV4) {
             memcpy(pkt, body, (size_t)blen);
         } else {
             int rc;
             if (type == SLIP_T_UNCOMPRESSED_TCP)
-                stat.vj_uncompressed++;
+                nstat.vj_uncompressed++;
             else
-                stat.vj_compressed++;
+                nstat.vj_compressed++;
             rc = vjhc_decompress(&decomp, type, body, blen, pkt, sizeof pkt);
             if (rc == VJHC_ERR_TOSS || rc == VJHC_ERR_BAD) {
-                stat.crc_errors++;
+                nstat.crc_errors++;
                 return;
             }
             if (rc < 0)
@@ -127,8 +138,8 @@ static void service(int tx_dev, unsigned char type, const unsigned char *body, i
             olen = slip_encode(SLIP_T_IPV4, obody, reply, fbuf, sizeof fbuf);
             if (olen > 0) {
                 (void)write(tx_dev, fbuf, (unsigned)olen);
-                stat.tx_packets++;
-                stat.tx_bytes += (unsigned long)olen;
+                nstat.tx_packets++;
+                nstat.tx_bytes += (unsigned long)olen;
                 tap_write(1, obody, reply);
             }
         }
@@ -158,8 +169,8 @@ static int send_request(int dev)
         int olen = slip_encode(SLIP_T_IPV4, pkt, plen, fbuf, sizeof fbuf);
         if (olen > 0) {
             (void)write(dev, fbuf, (unsigned)olen);
-            stat.tx_packets++;
-            stat.tx_bytes += (unsigned long)olen;
+            nstat.tx_packets++;
+            nstat.tx_bytes += (unsigned long)olen;
             tap_write(1, pkt, plen);
         }
     }
@@ -187,9 +198,10 @@ int main(int argc, char **argv)
     }
 
     netd_conf_default(&conf);
+    ensure_run_dir();
     if ((n = read_file(NETD_CONF_PATH, text, sizeof text)) > 0)
         (void)netd_conf_parse(text, n, &conf);
-    netd_stat_zero(&stat);
+    netd_stat_zero(&nstat);
     ip4_init(&ip, conf.ip, conf.mask, conf.gw, (unsigned short)conf.mtu);
     vjhc_comp_init(&comp);
     vjhc_decomp_init(&decomp);
@@ -212,13 +224,13 @@ int main(int argc, char **argv)
                 service(fd, rx.type, slip_rx_payload(&rx), slip_rx_payload_len(&rx));
             } else if (rc == -1) {
                 vjhc_link_error(&decomp);
-                stat.crc_errors++;
+                nstat.crc_errors++;
                 if (rx.oversize)
-                    stat.oversize = rx.oversize;
+                    nstat.oversize = rx.oversize;
             }
         }
         (void)send_request(fd);
-        n = netd_stat_format(&stat, text, sizeof text);
+        n = netd_stat_format(&nstat, text, sizeof text);
         if (n > 0)
             write_file(NETD_STAT_PATH, text, n);
         if (nread <= 0) {

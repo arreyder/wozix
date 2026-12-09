@@ -144,15 +144,35 @@ static void test_requests(void)
     int n;
 
     n = x11_req_create_window(buf, sizeof buf, 0x200001, 0x123, 10, 20, 320, 120, 1,
-                              X11_CopyFromParent, 0, 0);
-    check(n == 36 && buf[0] == 1 && buf[1] == 0 && x11_get16(buf + 2) == 9, "req: CreateWindow header");
+                              X11_CopyFromParent, 0, 0, 0);
+    check(n == 32 && buf[0] == 1 && buf[1] == 0 && x11_get16(buf + 2) == 8, "req: CreateWindow header");
     check(x11_get32(buf + 4) == 0x200001 && x11_get32(buf + 8) == 0x123, "req: CreateWindow ids");
     check(x11_get16(buf + 12) == 10 && x11_get16(buf + 14) == 20 &&
           x11_get16(buf + 16) == 320 && x11_get16(buf + 18) == 120, "req: CreateWindow geometry");
     check(x11_get16(buf + 22) == X11_InputOutput, "req: CreateWindow class");
     check(n % 4 == 0, "req: CreateWindow is 4-byte aligned");
-    check(x11_req_create_window(buf, 8, 1, 2, 0, 0, 1, 1, 0, 0, 0, 0) < 0,
+    check(x11_req_create_window(buf, 8, 1, 2, 0, 0, 1, 1, 0, 0, 0, 0, 0) < 0,
           "req: a short buffer is refused");
+    /* A2-680: the request is exactly 8 + popcount(valuemask) words, and the
+     * value list follows the 32 fixed bytes in bit order. The old builder
+     * added the header twice and sent 9 words for a zero valuemask, which
+     * real Xwayland rejects with BadLength (code 16, major opcode 1). */
+    {
+        uint32_t cw[2];
+        cw[0] = 0x000000;                                    /* CWBackPixel */
+        cw[1] = X11_EV_MASK_Exposure | X11_EV_MASK_KeyPress;  /* CWEventMask */
+        n = x11_req_create_window(buf, sizeof buf, 0x200001, 0x123, 10, 20, 320, 120, 1,
+                                  X11_CopyFromParent, 0,
+                                  X11_CW_BackPixel | X11_CW_EventMask, cw);
+        check(n == 40 && x11_get16(buf + 2) == 10, "req: CreateWindow with two values is 10 words");
+        check(x11_get32(buf + 28) == (X11_CW_BackPixel | X11_CW_EventMask),
+              "req: CreateWindow value mask");
+        check(x11_get32(buf + 32) == 0x000000 && x11_get32(buf + 36) == 0x00008001,
+              "req: CreateWindow value list");
+        check(x11_req_create_window(buf, sizeof buf, 1, 2, 0, 0, 1, 1, 0, 0, 0,
+                                    X11_CW_BackPixel, 0) < 0,
+              "req: a value mask with no value list is refused");
+    }
 
     n = x11_req_map_window(buf, sizeof buf, 0x200001);
     check(n == 8 && buf[0] == 8 && x11_get16(buf + 2) == 2 && x11_get32(buf + 4) == 0x200001,
@@ -333,11 +353,39 @@ static void mock_server(int listenfd, int *status, int pad)
         close(fd);
         return;
     }
-    /* CreateWindow: op 1, length 9 */
-    if (read_full(fd, buf, 36) != 36 || buf[0] != X11_CreateWindow || x11_get16(buf + 2) != 9) {
+    /* CreateWindow: op 1, then exactly 8 + popcount(valuemask) words. The
+     * server validates the count the way a real X server does: a mismatch is
+     * a protocol error (BadLength, code 16, major opcode 1), not a hang. */
+    if (read_full(fd, buf, 32) != 32 || buf[0] != X11_CreateWindow) {
         *status = 4;
         close(fd);
         return;
+    }
+    {
+        int words = (int)x11_get16(buf + 2);
+        uint32_t vm = x11_get32(buf + 28);
+        int want = 8, i;
+        for (i = 0; i < 32; i++)
+            if (vm & ((uint32_t)1 << i))
+                want++;
+        if (words != want) {
+            unsigned char errp[32];
+            ssize_t w;
+            memset(errp, 0, sizeof errp);
+            errp[0] = 0;                 /* an X11 error packet */
+            errp[1] = 16;                /* BadLength */
+            errp[10] = X11_CreateWindow; /* major opcode */
+            w = write(fd, errp, 32);
+            (void)w;
+            *status = 4;
+            close(fd);
+            return;
+        }
+        if (words > 8 && read_full(fd, buf + 32, (words - 8) * 4) != (words - 8) * 4) {
+            *status = 4;
+            close(fd);
+            return;
+        }
     }
     *status = 5;                        /* exactly what the client sent */
     /* an Expose then a KeyPress */
@@ -429,9 +477,15 @@ static void test_e2e(int pad, const char *tag)
                   "x11_new_id preserves the 32-bit id_base (upper 16 bits set)");
     }
 
-    n = x11_req_create_window(req, sizeof req, x11_new_id(&c), c.setup.root, 10, 10,
-                              320, 120, 1, X11_CopyFromParent, 0, 0);
-    check_tag(n == 36 && x11_send_buf(&c, req, n) == 36, tag, "CreateWindow is sent");
+    {
+        uint32_t cw[2];
+        cw[0] = c.setup.black_pixel;                          /* CWBackPixel */
+        cw[1] = X11_EV_MASK_Exposure | X11_EV_MASK_KeyPress;  /* CWEventMask */
+        n = x11_req_create_window(req, sizeof req, x11_new_id(&c), c.setup.root, 10, 10,
+                                  320, 120, 1, X11_CopyFromParent, 0,
+                                  X11_CW_BackPixel | X11_CW_EventMask, cw);
+        check_tag(n == 40 && x11_send_buf(&c, req, n) == 40, tag, "CreateWindow is sent");
+    }
 
     for (i = 0; i < 2; i++) {
         int r = x11_read_event(&c, &ev, 1000);

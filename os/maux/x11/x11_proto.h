@@ -49,6 +49,13 @@
 #define X11_GC_Font        0x00004000u
 #define X11_GC_GraphicsExposures 0x00010000u
 
+/* CreateWindow value-mask bits we send (X11 protocol, "Window Attributes").
+ * The value list is one 4-byte word per set bit, in bit order. */
+#define X11_CW_BackPixel   0x00000002u
+#define X11_CW_EventMask   0x00000800u
+#define X11_EV_MASK_KeyPress   0x00000001u   /* KeyPressMask */
+#define X11_EV_MASK_Exposure   0x00008000u   /* ExposureMask */
+
 #define X11_MAX_EVENT 32
 
 /* One decoded core event. Fields are only meaningful for its type. */
@@ -111,7 +118,8 @@ int x11_parse_setup(const unsigned char *p, int len, struct x11_setup *out,
 /* ---- core requests (each returns the padded request length, or -1) ---- */
 int x11_req_create_window(unsigned char *out, int cap, uint32_t wid, uint32_t parent,
                           int x, int y, unsigned w, unsigned h, unsigned border,
-                          unsigned char depth, uint32_t visual, uint32_t valuemask);
+                          unsigned char depth, uint32_t visual, uint32_t valuemask,
+                          const uint32_t *values);
 int x11_req_map_window(unsigned char *out, int cap, uint32_t wid);
 int x11_req_create_gc(unsigned char *out, int cap, uint32_t gc, uint32_t drawable,
                       uint32_t valuemask, uint32_t fg, uint32_t bg, unsigned linewidth);

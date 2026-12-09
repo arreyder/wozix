@@ -45,7 +45,7 @@ int main(int argc, char **argv)
     const char *display = 0, *authhex = 0;
     unsigned char cookie[16];
     int cookie_len = 0, max_events = -1, i, seen = 0;
-    uint32_t win, gc;
+    uint32_t win, gc, cw[2];
     unsigned char req[600];
     char err[128];
     int n;
@@ -83,8 +83,13 @@ int main(int argc, char **argv)
 
     win = x11_new_id(&c);
     gc = x11_new_id(&c);
+    /* Paint the background and ask for Expose + KeyPress: a valuemask of 0
+     * leaves the window undefined and delivers nothing (A2-680). */
+    cw[0] = c.setup.black_pixel;                          /* CWBackPixel */
+    cw[1] = X11_EV_MASK_Exposure | X11_EV_MASK_KeyPress;  /* CWEventMask */
     n = x11_req_create_window(req, sizeof req, win, c.setup.root, 10, 10,
-                              WIN_W, WIN_H, 1, X11_CopyFromParent, 0, 0);
+                              WIN_W, WIN_H, 1, X11_CopyFromParent, 0,
+                              X11_CW_BackPixel | X11_CW_EventMask, cw);
     if (n < 0 || x11_send_buf(&c, req, n) < 0) {
         fprintf(stderr, "xhello: CreateWindow failed\n");
         return 1;

@@ -89,7 +89,7 @@ int main(int argc, char **argv)
     struct x11_conn c;
     struct maux_kstat_sys prev, cur;
     const char *display = 0;
-    uint32_t win, gc;
+    uint32_t win, gc, cw[2];
     unsigned char req[600];
     char err[128];
     short spark[SPARK * 2];
@@ -120,8 +120,13 @@ int main(int argc, char **argv)
     }
     win = x11_new_id(&c);
     gc = x11_new_id(&c);
+    /* Paint the background and ask for Expose + KeyPress: a valuemask of 0
+     * leaves the window undefined and delivers nothing (A2-680). */
+    cw[0] = c.setup.black_pixel;                          /* CWBackPixel */
+    cw[1] = X11_EV_MASK_Exposure | X11_EV_MASK_KeyPress;  /* CWEventMask */
     n = x11_req_create_window(req, sizeof req, win, c.setup.root, 20, 20,
-                              WIN_W, WIN_H, 1, X11_CopyFromParent, 0, 0);
+                              WIN_W, WIN_H, 1, X11_CopyFromParent, 0,
+                              X11_CW_BackPixel | X11_CW_EventMask, cw);
     if (n < 0 || x11_send_buf(&c, req, n) < 0) {
         fprintf(stderr, "xsysmon: CreateWindow failed\n");
         return 1;

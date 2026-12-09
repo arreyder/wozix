@@ -34,7 +34,7 @@ LOG_PATH = None
 X11_PATH = None
 X11_STATE = {"create_window": [], "map_window": [], "create_gc": [],
              "image_text8": 0, "expose_sent": 0, "bad_ids": 0, "errors": 0,
-             "connections": 0}
+             "bad_length": 0, "connections": 0}
 X11_LOCK = threading.Lock()
 
 
@@ -217,12 +217,32 @@ def x11_handler(c):
             req = hdr + body
             if op == 1:                       # CreateWindow
                 wid = struct.unpack_from("<I", req, 4)[0]
+                # A2-680: a real X server derives the request size from the
+                # value mask and rejects a mismatch with BadLength (code 16,
+                # major opcode 1). The old builder sent 9 words for a zero
+                # mask (the header counted twice), which real Xwayland
+                # rejected live.
+                vm = struct.unpack_from("<I", req, 28)[0] if len(req) >= 32 else 0
+                want = 8 + bin(vm).count("1")
+                if length // 4 != want:
+                    with X11_LOCK:
+                        X11_STATE["bad_length"] += 1
+                        X11_STATE["errors"] += 1
+                    dump_x11()
+                    log("x11 CreateWindow BADLENGTH words=%d want=%d valuemask=0x%08x"
+                        % (length // 4, want, vm))
+                    err = bytearray(32)
+                    err[0] = 0                 # an X11 error packet
+                    err[1] = 16                # BadLength
+                    err[10] = 1                # major opcode: CreateWindow
+                    c.sendall(bytes(err))
+                    continue
                 with X11_LOCK:
                     X11_STATE["create_window"].append(wid)
                     if wid < 0x00400000:
                         X11_STATE["bad_ids"] += 1
                 dump_x11()
-                log("x11 CreateWindow wid=0x%08x" % wid)
+                log("x11 CreateWindow wid=0x%08x words=%d" % (wid, length // 4))
                 # answer with an Expose so the client redraws
                 ev = bytearray(32)
                 ev[0] = 12                    # Expose
