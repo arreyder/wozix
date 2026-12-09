@@ -48,7 +48,7 @@ say "$TAIL"
 case "$TAIL" in *"0 failures") ;; *) say "test-maux-demo: the Batch 2 core suite failed"; exit 1;; esac
 
 say "== target builds (LLVM-MOS) =="
-for t in httpd banner fortune gopher gopherd; do
+for t in httpd banner fortune gopher gopherd ask; do
     stage_make "bin/maux-llvm/$t.bin" >>"$LOG" 2>&1
     BIN="$ROOT/build/bin/maux-llvm/$t.bin"
     MAP="$ROOT/build/bin/maux-llvm/$t.map"

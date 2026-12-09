@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include "gopher_core.h"
+#include "ask_core.h"
 
 static int checks, fails;
 
@@ -115,9 +116,60 @@ static void test_gopher(void)
           "gopher: menu_line refuses a short buffer");
 }
 
+static void test_ask(void)
+{
+    char out[512], wrapped[512];
+    int n;
+
+    n = ask_json_escape("hi \"there\"", 10, out, sizeof out);
+    check(n == 12 && strcmp(out, "hi \\\"there\\\"") == 0,
+          "ask: quotes and the surrounding escapes");
+    n = ask_json_escape("a\nb\tc\\", 6, out, sizeof out);
+    check(n > 0 && strcmp(out, "a\\nb\\tc\\\\") == 0,
+          "ask: newline, tab and a trailing backslash are escaped");
+    n = ask_json_escape("\x01", 1, out, sizeof out);
+    check(strcmp(out, "\\u0001") == 0, "ask: a control byte becomes \\u00XX");
+    n = ask_json_escape("caf\xc3\xa9", 5, out, sizeof out);
+    check(strcmp(out, "caf??") == 0, "ask: non-ASCII becomes '?'");
+    check(ask_json_escape("abc", 3, out, 3) == -1, "ask: a short escape buffer is refused");
+
+    n = ask_request("llama3.2", "2+2", out, sizeof out);
+    check(n == (int)strlen("{\"model\":\"llama3.2\",\"prompt\":\"2+2\",\"stream\":false}") &&
+          strcmp(out, "{\"model\":\"llama3.2\",\"prompt\":\"2+2\",\"stream\":false}") == 0,
+          "ask: the request body is exact");
+    n = ask_request("m", "say \"hi\"", out, sizeof out);
+    check(n > 0 && strstr(out, "\\\"hi\\\"") != 0 && strstr(out, "\"stream\":false}") != 0,
+          "ask: the prompt is escaped in the request");
+
+    n = ask_response("{\"model\":\"m\",\"response\":\"hello\\nworld\",\"done\":true}",
+                     (int)strlen("{\"model\":\"m\",\"response\":\"hello\\nworld\",\"done\":true}"),
+                     out, sizeof out);
+    check(n == 11 && strcmp(out, "hello\nworld") == 0, "ask: the response is extracted and \\n decoded");
+    n = ask_response("{\"response\": \"a \\\"q\\\" b \\u0041\"}",
+                     (int)strlen("{\"response\": \"a \\\"q\\\" b \\u0041\"}"), out, sizeof out);
+    check(n > 0 && strcmp(out, "a \"q\" b A") == 0, "ask: escapes and a \\u escape decode");
+    n = ask_response("{\"response\":\"\xc3\xa9\"}", 17, out, sizeof out);
+    check(n == 2 && strcmp(out, "??") == 0, "ask: non-ASCII response bytes become '?'");
+    check(ask_response("{\"done\":true}", 13, out, sizeof out) == -1,
+          "ask: a missing response key is -1");
+    check(ask_response("{\"response\":\"ab\"}", 16, out, 2) == -1,
+          "ask: a short response buffer is refused");
+
+    n = ask_wrap("one two three four", 18, 10, wrapped, sizeof wrapped);
+    check(strcmp(wrapped, "one two\nthree four") == 0, "ask: wrap moves an overflowing word down");
+    n = ask_wrap("a\nb", 3, 10, wrapped, sizeof wrapped);
+    check(strcmp(wrapped, "a\nb") == 0, "ask: an explicit newline is preserved");
+    n = ask_wrap("abcdefghijk", 11, 5, wrapped, sizeof wrapped);
+    check(strcmp(wrapped, "abcdefghijk") == 0, "ask: a long word is not broken");
+    check(ask_wrap("a b", 3, 0, wrapped, sizeof wrapped) == -1,
+          "ask: a zero width is refused");
+    (void)n;
+}
+
 int main(void)
 {
     test_gopher();
+    test_ask();
     printf("gopher_ask: %d checks, %d failures\n", checks, fails);
     return fails ? 1 : 0;
 }
