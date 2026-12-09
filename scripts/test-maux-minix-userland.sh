@@ -39,11 +39,36 @@ case "$TAIL" in
 *) say "test-maux-minix-userland: core unit test failed"; exit 1 ;;
 esac
 
+say "== fsck core unit checks (gcc -std=c99 -Wall -Wextra -Werror -O2) =="
+gcc -std=c99 -Wall -Wextra -Werror -O2 -I "$ROOT/apps/maux" \
+    -o "$ROOT/build/fsck_host_test" "$ROOT/apps/maux/fsck_host_test.c" 2>&1 | tee -a "$LOG"
+"$ROOT/build/fsck_host_test" > "$ROOT/build/reports/fsck-host-test.txt" 2>&1
+FTAIL=$(tail -1 "$ROOT/build/reports/fsck-host-test.txt")
+cat "$ROOT/build/reports/fsck-host-test.txt" >> "$LOG"
+say "$FTAIL"
+case "$FTAIL" in
+*"0 failures") ;;
+*) say "test-maux-minix-userland: fsck unit test failed"; exit 1 ;;
+esac
+
+say "== fsck differential vs Go a2minix (A2-699) =="
+mkdir -p "$ROOT/build/tools"
+(cd "$ROOT" && GOFLAGS="${GOFLAGS}" go build -o build/tools/a2minix ./cmd/a2minix) >>"$LOG" 2>&1
+DOUT=$(python3 "$ROOT/scripts/fsck_differential.py" "$ROOT/build/tools/a2minix" \
+    "$ROOT/build/fsck_host_test" "$ROOT/build/fsck-diff" 2>&1)
+printf "%s\n" "$DOUT" >> "$LOG"
+DTAIL=$(printf "%s\n" "$DOUT" | tail -1)
+say "$DTAIL"
+case "$DTAIL" in
+*"PASS"*) ;;
+*) say "test-maux-minix-userland: fsck differential failed"; exit 1 ;;
+esac
+
 say "== target builds (LLVM-MOS -Oz, explicit A2-697 rules) =="
-for tool in chmod chown ln readlink sync df; do
+for tool in chmod chown ln readlink sync df fsck du touch; do
     stage_make "bin/maux-llvm/$tool.bin" >>"$LOG" 2>&1
 done
-for tool in chmod chown ln readlink sync df; do
+for tool in chmod chown ln readlink sync df fsck du touch; do
     BIN="$ROOT/build/bin/maux-llvm/$tool.bin"
     MAP="$ROOT/build/bin/maux-llvm/$tool.map"
     [ -f "$BIN" ] || { say "test-maux-minix-userland: $BIN missing"; exit 1; }
