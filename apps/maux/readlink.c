@@ -5,9 +5,9 @@
  * Prints the link target plus a newline. With -f the path is first
  * canonicalised with realpath(3) (the SDK provides it) and the resolved
  * path printed; if realpath fails, the plain readlink(2) result (or its
- * error) is reported. readlink(2) is not in the current SDK and ProDOS
- * has no symlinks, so the weak fallback fails with ENOSYS and this tool
- * reports "operation not supported" cleanly. Exit 0/1/2 as usual.
+ * error) is reported. readlink(2) is the SDK ENOSYS stub (A2-701) until
+ * Phase 3b, so this tool reports "operation not supported" cleanly.
+ * Exit 0/1/2 as usual.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -18,18 +18,6 @@
 #include "ln_core.h"
 
 #define RL_BUFSZ 256
-
-ssize_t readlink(const char *path, char *buf, size_t bufsiz);
-
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((weak)) ssize_t readlink(const char *path, char *buf,
-                                       size_t bufsiz)
-{
-    (void)path; (void)buf; (void)bufsiz;
-    errno = ENOSYS;
-    return -1;
-}
-#endif
 
 static char buf[RL_BUFSZ];
 static char resolved[RL_BUFSZ];

@@ -65,6 +65,12 @@ int isatty(int fd);
 
 /* files and directories (common/fs.c, common/at.c) */
 int unlink(const char *name);
+/* links + global sync (A2-701): ENOSYS stubs until Phase 3b; sync is a
+ * void no-op stub (callers pair it with fsync). See stubs in common/. */
+int link(const char *oldpath, const char *newpath);
+int symlink(const char *target, const char *linkpath);
+ssize_t readlink(const char *path, char *buf, size_t bufsiz);
+void sync(void);
 int rmdir(const char *name);
 int unlinkat(int dirfd, const char *path, int flags);
 /* POSIX homes openat in <fcntl.h> (declared there too); repeated here so

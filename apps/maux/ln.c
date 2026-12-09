@@ -3,34 +3,15 @@
  *   ln [-s] [-f] target link_name
  *
  * Without -s: link(2). With -s: symlink(2). -f unlinks an existing
- * link_name first. Neither call is in the current SDK and ProDOS has no
- * links, so the weak fallbacks below fail with ENOSYS and this tool
- * reports "operation not supported on this filesystem" cleanly; a future
- * strong SDK implementation overrides them. Exit 0/1/2 as usual.
+ * link_name first. Both are SDK ENOSYS stubs (A2-701) until Phase 3b, so
+ * this tool reports "operation not supported on this filesystem" cleanly.
+ * Exit 0/1/2 as usual.
  */
 #include <errno.h>
 #include <unistd.h>
 #include "tinyfmt.h"
 
 #include "ln_core.h"
-
-int link(const char *oldpath, const char *newpath);
-int symlink(const char *target, const char *linkpath);
-
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((weak)) int link(const char *oldpath, const char *newpath)
-{
-    (void)oldpath; (void)newpath;
-    errno = ENOSYS;
-    return -1;
-}
-__attribute__((weak)) int symlink(const char *target, const char *linkpath)
-{
-    (void)target; (void)linkpath;
-    errno = ENOSYS;
-    return -1;
-}
-#endif
 
 static int unsupported(int e)
 {

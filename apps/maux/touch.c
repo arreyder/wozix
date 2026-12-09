@@ -4,10 +4,9 @@
  *   touch [-c] path...
  *
  * Missing files are created empty (0644) unless -c is given. Existing
- * files get their times set to now via utime(2) when the SDK provides it;
- * the current SDK has no utime, so the weak fallback below reports
- * ENOSYS and touch prints a one-time create-only note and leaves existing
- * files unchanged (missing files are still created). No syscall invented.
+ * files get their times set to now via utime(2); that is an SDK ENOSYS
+ * stub (A2-701), so touch prints a one-time create-only note and leaves
+ * existing files unchanged (missing files are still created).
  * Exit 0, 1 on any failure, 2 usage.
  */
 #include <errno.h>
@@ -15,21 +14,10 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <utime.h>
 #include "tinyfmt.h"
 
 #include "touch_core.h"
-
-/* Pointer-typed to match a future SDK/libc utime() ABI (path, times). */
-int utime(const char *path, const void *times);
-
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((weak)) int utime(const char *path, const void *times)
-{
-    (void)path; (void)times;
-    errno = ENOSYS;
-    return -1;
-}
-#endif
 
 static int noted;
 
@@ -55,7 +43,7 @@ int main(int argc, char **argv)
     for (i = first; i < argc; i++) {
         const char *path = argv[i];
         if (stat(path, &st) == 0) {
-            if (utime(path, (const void *)0) != 0) {
+            if (utime(path, (const struct utimbuf *)0) != 0) {
                 if (errno == ENOSYS || errno == ENOTSUP) {
                     note_once();
                 } else {

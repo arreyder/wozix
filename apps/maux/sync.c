@@ -2,8 +2,8 @@
  *
  *   sync
  *
- * Calls sync(2) when the SDK provides it (weak fallback below is a no-op
- * placeholder otherwise), then best-effort fsync(2) on the "/" and
+ * Calls the SDK sync(2) stub (A2-701: no-op until a kernel sync lands),
+ * then best-effort fsync(2) on the "/" and
  * "/mnt/MINIX" roots so dirty VFS/RamWorks cache blocks reach the device
  * even on kernels where sync(2) is not wired yet. Prints nothing on
  * success. Exit 0 ok, 2 usage. A root that cannot be opened is skipped
@@ -15,15 +15,6 @@
 #include "tinyfmt.h"
 
 #include "sync_core.h"
-
-void sync(void);
-
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((weak)) void sync(void)
-{
-    /* No SDK sync(2) yet: the fsync best-effort below does the work. */
-}
-#endif
 
 static void fsync_path(const char *path)
 {

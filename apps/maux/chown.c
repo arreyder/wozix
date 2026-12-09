@@ -4,31 +4,19 @@
  *   chown :group file...
  *
  * Owner/group may be numeric ids or names resolved through /etc/passwd
- * and /etc/group (pure-C parser in chown_core.h). chown(2) is not in the
- * current SDK and ProDOS has no owners, so until the VFS grows a setattr
- * path this calls the weak fallback below, which fails cleanly with
- * ENOSYS and this tool reports "operation not supported" per file. If a
- * future SDK provides a strong chown(2), it overrides the weak symbol.
+ * and /etc/group (pure-C parser in chown_core.h). chown(2) is the SDK
+ * ENOSYS stub (A2-701) until the VFS grows a setattr path (Phase 3b), so
+ * this tool reports "operation not supported" per file today.
  * Exit: 0 ok, 1 any file failed, 2 usage/unknown user or group.
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
 #include "tinyfmt.h"
 
 #include "chown_core.h"
-
-int chown(const char *path, uid_t uid, gid_t gid);
-
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((weak)) int chown(const char *path, uid_t uid, gid_t gid)
-{
-    (void)path; (void)uid; (void)gid;
-    errno = ENOSYS;
-    return -1;
-}
-#endif
 
 static char passwd_buf[2048];
 static char group_buf[1024];

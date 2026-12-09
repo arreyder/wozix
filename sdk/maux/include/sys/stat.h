@@ -59,4 +59,8 @@ int mkdir(const char *path, ...);
 int mkdirat(int dirfd, const char *path, mode_t mode);
 mode_t umask(mode_t mask);
 int chmod(const char *path, mode_t mode);
+/* ownership (A2-701): ENOSYS stubs until the VFS setattr path lands;
+ * (uid_t)-1 / (gid_t)-1 leaves that side unchanged, per POSIX. */
+int chown(const char *path, uid_t uid, gid_t gid);
+int lchown(const char *path, uid_t uid, gid_t gid);
 #endif
