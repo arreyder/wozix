@@ -1,4 +1,4 @@
-# Bank-59 VFS patches (A2-609, A2-614, A2-622, A2-625, A2-632 prep)
+# Bank-59 VFS patches (A2-609, A2-614, A2-622, A2-625, A2-632 prep, A2-669)
 
 These patches apply in order with `git am` on the VFS tree at `ef320bdc` (A2-584). They produce the Bank-59 image that `scripts/build-maux-vfs.sh` pins.
 
@@ -35,6 +35,8 @@ These patches apply in order with `git am` on the VFS tree at `ef320bdc` (A2-584
      override, and all three mos-sim harnesses fail fast unless
      `$FFF0 - __bss_end >= 600` (600 B of C stack room) from the link map.
 
+10. `0010` adds a next-fit data-zone allocation hint in `rw_bit_alloc` (A2-669). The scan starts at the file's previous data zone + 1 and wraps once around to `s_firstdatazone`; the 0009 byte-skip and the gap every 64 bits are unchanged, so a full scan costs the same masked stretch and the Phase 3a interrupt bounds still hold. Inodes and metadata (indirect blocks, dir zones) keep first-fit. On the multi-file benchmark a 16 KiB file goes from 3 extents to 2 with a 12-zone contiguous tail (HOST; mos-sim differential images stay byte-identical, both `fsck.minix` clean). Bank-59 `.text` grows 556 B (36302 to 36858), `.bss` unchanged, image end `$A5A6` to `$A7D2` with 4094 B free below `$B7D0`. The deepest write-path frame is 78 B (`mx_write`; `<= 128 B`), and the tightest passing C-stack room is 1296 B (mos-sim differential), above `$0184`.
+
 To rebuild:
 
     git worktree add --detach ../a2-632-vfs ef320bdc
@@ -43,4 +45,4 @@ To rebuild:
 
 scripts/build-maux-vfs.sh looks for that sibling by default; set `B59WT` (or `B59_IMAGE`) to use another checkout.
 
-Expected `build/m7e2e/bank59_vfs.bin` with all nine patches: sha256 `c5d41ff73bbddf07d9d82d93530397fe8bab091f09cfe1d924f7aba6da9624fc`, 35977 B. Its end is `$A3E5`, which leaves 5099 B of headroom below `$B7D0`. Eight patches: `bf8a5464…`, 36122 B, end `$A476`. A2-609 had two patches: `c05024e8…`, 35509 B, 5556 B free.
+Expected `build/m7e2e/bank59_vfs.bin` with all nine patches: sha256 `c5d41ff73bbddf07d9d82d93530397fe8bab091f09cfe1d924f7aba6da9624fc`, 35977 B. Its end is `$A3E5`, which leaves 5099 B of headroom below `$B7D0`. Eight patches: `bf8a5464…`, 36122 B, end `$A476`. A2-609 had two patches: `c05024e8…`, 35509 B, 5556 B free. With all ten patches: sha256 `2365ae2816d7cf37de2b4e12a4bd20fa3b1b83bb88f743896b6b8b537eccf0b4`, 36975 B, linked end `$A7D2`, 4094 B of headroom below `$B7D0`.
