@@ -15,7 +15,7 @@
 #include <string.h>
 #include <unistd.h>
 
-#include "../../os/maux/netd/dns_core.h"
+#include "nslookup_core.h"
 #include "../../os/maux/netd/netd_ipc.h"
 
 #define NS_FILE_MAX 8192
@@ -169,24 +169,9 @@ int main(int argc, char **argv)
                     break;
                 {
                     dns_reply rep;
-                    ip4_addr sa, da;
-                    int hl;
                     if (tx)
                         continue;
-                    if (plen < 28 || pkt[9] != IP4_PROTO_UDP)
-                        continue;
-                    hl = (int)(pkt[0] & 0x0F) * 4;
-                    /* A2-667: validate the header length before indexing
-                     * into the packet (a lying IHL reads past the datagram). */
-                    if (hl < 20 || hl > plen - 8)
-                        continue;
-                    da = ((ip4_addr)pkt[16] << 24) | ((ip4_addr)pkt[17] << 16) | ((ip4_addr)pkt[18] << 8) | pkt[19];
-                    sa = ((ip4_addr)pkt[12] << 24) | ((ip4_addr)pkt[13] << 16) | ((ip4_addr)pkt[14] << 8) | pkt[15];
-                    if (da != conf.ip || sa != server)
-                        continue;
-                    if (((unsigned)pkt[hl] << 8 | pkt[hl + 1]) != 53)
-                        continue;
-                    if (dns_parse_reply(pkt + hl + 8, plen - hl - 8, &rep) < 0)
+                    if (!nslookup_udp_reply(pkt, plen, conf.ip, server, &rep))
                         continue;
                     if (rep.id != id)
                         continue;
@@ -208,8 +193,15 @@ int main(int argc, char **argv)
                 break;
             if (deadline && t0t.ticks >= deadline)
                 break;
-            if (maux_poll(0, t0t.ticks + 6) < 0 && errno != EINTR)
-                break;
+            /* A2-709: a poll error must not cut the wait short -- the reply
+             * may still be on its way (ping.c already ignores the result).
+             * Yield a tick on error so a refusing kernel cannot spin hot on
+             * the tap. */
+            if (maux_poll(0, t0t.ticks + 6) < 0 && errno != EINTR) {
+                struct maux_tickinfo tw;
+                if (maux_tick(&tw) == 0)
+                    (void)maux_poll(0, tw.ticks + 1);
+            }
         }
     }
     fputs("nslookup: no reply yet (netd writes it to /var/run/netd.tap)\n", stderr);

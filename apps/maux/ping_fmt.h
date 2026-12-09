@@ -7,6 +7,7 @@
 #ifndef MAUX_PING_FMT_H
 #define MAUX_PING_FMT_H
 
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -222,14 +223,47 @@ static int ping_format_probe(char *buf, unsigned cap, const char *from,
     return snprintf(buf, cap, "Request timeout for seq=%u", seq);
 }
 
+/* A2-709: LLVM-MOS's printf is only reliably safe with one conversion per
+ * call -- the guest printed the old six-specifier summary as far as
+ * "2 packets transmitted, " and then stopped. Append one conversion at a
+ * time; %% is avoided too (the percent goes through %s). */
+static int ping_addf(char *buf, unsigned cap, int n, const char *fmt, ...)
+{
+    va_list ap;
+    int m;
+
+    if (n < 0 || (unsigned)n >= cap)
+        return n < 0 ? 0 : (int)cap - 1;
+    va_start(ap, fmt);
+    m = vsnprintf(buf + n, cap - (unsigned)n, fmt, ap);
+    va_end(ap);
+    if (m < 0)
+        return n;
+    if ((unsigned)m >= cap - (unsigned)n)
+        return (int)cap - 1;
+    return n + m;
+}
+
 /* Summary: "<tx> packets transmitted, <rx> received, <loss>%% packet loss"
  * then "rtt min/avg/max = a/b/c ms". */
 static int ping_format_summary(char *buf, unsigned cap, const struct ping_stats *s)
 {
-    return snprintf(buf, cap,
-        "%u packets transmitted, %u received, %d%% packet loss\n"
-        "rtt min/avg/max = %u/%u/%u ms",
-        s->tx, s->rx, ping_loss_pct(s), ping_min_ms(s), ping_avg_ms(s), s->max_ms);
+    int n = 0;
+
+    n = ping_addf(buf, cap, n, "%u", s->tx);
+    n = ping_addf(buf, cap, n, "%s", " packets transmitted, ");
+    n = ping_addf(buf, cap, n, "%u", s->rx);
+    n = ping_addf(buf, cap, n, "%s", " received, ");
+    n = ping_addf(buf, cap, n, "%d", ping_loss_pct(s));
+    n = ping_addf(buf, cap, n, "%s", "% packet loss\n");
+    n = ping_addf(buf, cap, n, "%s", "rtt min/avg/max = ");
+    n = ping_addf(buf, cap, n, "%u", ping_min_ms(s));
+    n = ping_addf(buf, cap, n, "%s", "/");
+    n = ping_addf(buf, cap, n, "%u", ping_avg_ms(s));
+    n = ping_addf(buf, cap, n, "%s", "/");
+    n = ping_addf(buf, cap, n, "%u", s->max_ms);
+    n = ping_addf(buf, cap, n, "%s", " ms");
+    return n;
 }
 
 #endif /* MAUX_PING_FMT_H */

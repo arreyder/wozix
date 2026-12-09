@@ -454,9 +454,17 @@ static inline int netd_tap_read_recent(const char *path, char *buf, int cap)
     if (fd < 0)
         return 0;
     while ((n = (int)read(fd, chunk, sizeof chunk)) > 0) {
+        int keep;
+        if (n > (int)sizeof chunk)
+            n = (int)sizeof chunk;    /* read() cannot, but prove the range */
         if (n >= cap - 1) {
-            memcpy(buf, chunk + n - (cap - 1), (size_t)(cap - 1));
-            have = cap - 1;
+            /* A2-709: bound the copy against chunk[] explicitly so
+             * -O2 fortify / -Werror=array-bounds can prove the range. */
+            keep = cap - 1;
+            if (keep > n)
+                keep = n;
+            memcpy(buf, chunk + n - keep, (size_t)keep);
+            have = keep;
             dropped = 1;
             continue;
         }

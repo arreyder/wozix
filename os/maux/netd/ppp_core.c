@@ -237,7 +237,8 @@ static int lcp_build_confreq(ppp_ctx *c, unsigned char *info, int cap)
 {
     int n = 4;
 
-    if (cap < 8)
+    /* A2-709: worst case is header + MRU (4) + ACCM (6) = 14 bytes. */
+    if (cap < 14)
         return -1;
     info[0] = PPP_CONFREQ;
     info[1] = c->lcp.id++;
@@ -449,7 +450,8 @@ static int ipcp_build_confreq(ppp_ctx *c, unsigned char *info, int cap)
 {
     int n = 4;
 
-    if (cap < 8)
+    /* A2-709: worst case is header + ADDR (6) + DNS1 (6) + VJHC (6) = 22. */
+    if (cap < 22)
         return -1;
     info[0] = PPP_CONFREQ;
     info[1] = c->ipcp.id++;

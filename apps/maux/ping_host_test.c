@@ -86,6 +86,17 @@ int main(void)
     ping_format_summary(line, sizeof line, &s);
     check(strstr(line, "2 packets transmitted, 2 received, 0% packet loss") != NULL &&
               strstr(line, "rtt min/avg/max = 10/15/20 ms") != NULL, "summary line");
+    /* A2-709: the guest printer stopped after "2 packets transmitted, " with
+     * the old six-specifier format, so the summary is now built from
+     * single-specifier appends; pin the complete string and truncation. */
+    check(strcmp(line, "2 packets transmitted, 2 received, 0% packet loss\n"
+                       "rtt min/avg/max = 10/15/20 ms") == 0, "summary is complete");
+    {
+        char small[24];
+        ping_format_summary(small, sizeof small, &s);
+        check(strlen(small) == sizeof small - 1 && small[0] == '2',
+              "summary truncates cleanly in a small buffer");
+    }
 
     /* dotted-quad detection (mode routing only; netd re-validates) */
     check(ping_is_ipv4("10.77.0.1") == 1, "ipv4 dotted quad");

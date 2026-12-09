@@ -12,8 +12,18 @@
 #include <string.h>
 
 #include "netd_ipc.h"
+/* A2-709: only ping_icmp_match() is needed here; the other static helpers in
+ * ping_fmt.h would trip gcc-15 -Werror=unused-function. */
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#endif
 #include "ping_fmt.h"
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
 #include "dns_core.h"
+#include "nslookup_core.h"
 #include "a2dump_core.h"
 #include "slip_crc.h"
 #include "ipv4_core.h"
@@ -378,6 +388,77 @@ static void test_tap_recent(void)
     }
 }
 
+/* A2-709: the exact DNS reply record the host puts on the wire must match
+ * through netd_tap_line -> netd_tap_read_recent -> netd_tap_next ->
+ * nslookup_udp_reply; pins the parse the guest needs. */
+static void test_nslookup_tap(void)
+{
+    const char *path = "/tmp/a2709-nslookup-tap-test.tap";
+    unsigned char pkt[128], dec[128];
+    char buf[1024], line[512];
+    dns_reply r;
+    int fd, n, off = 0, tx = 0, plen = 0, nl, ok = 0;
+
+    memset(pkt, 0, sizeof pkt);
+    memset(dec, 0, sizeof dec);
+    /* IPv4: 198.51.100.1 -> 198.51.100.2, UDP, 20 + 8 + 43 = 71 bytes. */
+    pkt[0] = 0x45;
+    pkt[2] = 0; pkt[3] = 71;
+    pkt[8] = 64; pkt[9] = 17;
+    pkt[12] = 10; pkt[13] = 77; pkt[14] = 0; pkt[15] = 1;
+    pkt[16] = 10; pkt[17] = 77; pkt[18] = 0; pkt[19] = 2;
+    /* UDP: sport 53 -> dport 55970, len 51. */
+    pkt[20] = 0; pkt[21] = 53;
+    pkt[22] = 0xDA; pkt[23] = 0xA2;
+    pkt[24] = 0; pkt[25] = 51;
+    /* DNS reply: id 0x1234, QR+RD+RA, qd=1 an=1. */
+    pkt[28] = 0x12; pkt[29] = 0x34;
+    pkt[30] = 0x81; pkt[31] = 0x80;
+    pkt[32] = 0; pkt[33] = 1;
+    pkt[34] = 0; pkt[35] = 1;
+    /* Question: localhost A IN. */
+    pkt[40] = 9;
+    memcpy(pkt + 41, "localhost", 9);
+    pkt[50] = 0;
+    pkt[51] = 0; pkt[52] = 1;
+    pkt[53] = 0; pkt[54] = 1;
+    /* Answer: name ptr, A IN, ttl 300, 127.0.0.1. */
+    pkt[55] = 0xC0; pkt[56] = 0x0C;
+    pkt[57] = 0; pkt[58] = 1;
+    pkt[59] = 0; pkt[60] = 1;
+    pkt[61] = 0; pkt[62] = 0; pkt[63] = 1; pkt[64] = 0x2C;
+    pkt[65] = 0; pkt[66] = 4;
+    pkt[67] = 127; pkt[68] = 0; pkt[69] = 0; pkt[70] = 1;
+
+    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    check(fd >= 0, "nslookup: scratch tap opens");
+    if (fd < 0)
+        return;
+    nl = netd_tap_line(0, pkt, 71, line, sizeof line);
+    check(nl > 0 && strncmp(line, "RX ", 3) == 0, "nslookup: the reply records as RX");
+    if (nl > 0)
+        check(write(fd, line, (unsigned)nl) == nl, "nslookup: record written");
+    close(fd);
+
+    n = netd_tap_read_recent(path, buf, sizeof buf);
+    off = 0;
+    while (n > 0 && netd_tap_next(buf, n, &off, &tx, dec, &plen) == 1) {
+        if (tx)
+            continue;
+        if (nslookup_udp_reply(dec, plen, 0xC6336402UL, 0xC6336401UL, &r)) {
+            ok = 1;
+            break;
+        }
+    }
+    check(ok, "nslookup: the exact RX record matches through netd_tap_next");
+    check(ok && r.id == 0x1234, "nslookup: reply id decodes");
+    check(ok && strcmp(r.qname, "localhost") == 0, "nslookup: qname decodes");
+    check(ok && r.naddrs == 1 && r.addrs[0] == 0x7F000001UL, "nslookup: A record decodes");
+    check(ok && !nslookup_udp_reply(dec, plen, 0xC6336402UL, 0xC6336409UL, &r),
+          "nslookup: a reply from another server is rejected");
+    remove(path);
+}
+
 int main(void)
 {
     test_ipc();
@@ -386,6 +467,7 @@ int main(void)
     test_a2dump();
     test_e2e();
     test_tap_recent();
+    test_nslookup_tap();
     printf("ip_serial_tools: %d checks, %d failures\n", checks, fails);
     return fails ? 1 : 0;
 }
