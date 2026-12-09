@@ -231,7 +231,7 @@ func IsImage(path string) bool {
 
 // ImageEntries opens an image and returns its tree ("/", plus every node).
 func ImageEntries(path string) ([]Entry, error) {
-	fs, err := Open(path)
+	fs, err := OpenRO(path) // diff/inspection must never write (A2-700)
 	if err != nil {
 		return nil, err
 	}

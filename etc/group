@@ -1,0 +1,6 @@
+# Sample /etc/group for the maux userland (A2-705).
+# Format: name:passwd:gid:members(comma-separated, may be empty)
+root:x:0:
+bin:x:1:
+wheel:x:10:user
+user:x:100:

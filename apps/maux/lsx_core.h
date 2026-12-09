@@ -1,0 +1,217 @@
+/* lsx_core.h -- pure-C core for lsx(1), the POSIX-style ls (A2-704).
+ * No I/O: the CLI stats entries and formats lines through tinyfmt.
+ *
+ * Field honesty (see the A2-704 report for the full stat() table):
+ * st_ino is 0 from the SDK on both ProDOS and (via GFI) Minix, and
+ * st_mtime is 0 when no date exists, so the formatters render those as
+ * '?' / dashes instead of inventing values.
+ */
+#ifndef LSX_CORE_H
+#define LSX_CORE_H
+
+#include <string.h>
+
+#define LSX_MAX_ENTRIES 128
+#define LSX_NAME_CAP    32                  /* Minix names are ≤30 chars */
+#define LSX_MAX_DEPTH   4
+
+struct lsx_opts {
+    int long_fmt;                           /* -l */
+    int all;                                /* -a */
+    int inode;                              /* -i */
+    int numeric;                            /* -n: numeric uid/gid */
+    int dir_only;                           /* -d */
+    int recursive;                          /* -R */
+    int one_per_line;                       /* -1 (the console default too) */
+};
+
+/* Parse [-lani−dR1]... [--] [path...]. *first = first operand index. */
+int lsx_parse(int argc, char **argv, struct lsx_opts *out, int *first)
+{
+    int i = 1;
+    if (!out || !first)
+        return -1;
+    out->long_fmt = 0;
+    out->all = 0;
+    out->inode = 0;
+    out->numeric = 0;
+    out->dir_only = 0;
+    out->recursive = 0;
+    out->one_per_line = 0;
+    while (i < argc) {
+        const char *a = argv[i];
+        int j;
+        if (a[0] == '-' && a[1] == '-' && a[2] == '\0') {
+            i++;
+            break;
+        }
+        if (!(a[0] == '-' && a[1] && a[1] != '-'))
+            break;
+        for (j = 1; a[j]; j++) {
+            switch (a[j]) {
+            case 'l': out->long_fmt = 1; break;
+            case 'a': out->all = 1; break;
+            case 'i': out->inode = 1; break;
+            case 'n': out->numeric = 1; break;
+            case 'd': out->dir_only = 1; break;
+            case 'R': out->recursive = 1; break;
+            case '1': out->one_per_line = 1; break;
+            default: return -1;
+            }
+        }
+        i++;
+    }
+    *first = i;
+    return 0;
+}
+
+/* "drwxr-sr-t" style 10-char mode string + NUL. out must hold 11 bytes. */
+void lsx_perm_string(unsigned mode, char out[11])
+{
+    static const char rwx[] = "rwxrwxrwx";
+    unsigned t = mode & 0170000u;
+    int i;
+    out[0] = (t == 0040000u) ? 'd' : (t == 0120000u) ? 'l' :
+             (t == 0060000u) ? 'b' : (t == 0020000u) ? 'c' :
+             (t == 0010000u) ? 'p' : '-';
+    for (i = 0; i < 9; i++)
+        out[1 + i] = (mode & (0400u >> i)) ? rwx[i] : '-';
+    if (mode & 04000u)
+        out[3] = (mode & 0100u) ? 's' : 'S';
+    if (mode & 02000u)
+        out[6] = (mode & 0010u) ? 's' : 'S';
+    if (mode & 01000u)
+        out[9] = (mode & 0001u) ? 't' : 'T';
+    out[10] = '\0';
+}
+
+static void lsx_put2(char *p, unsigned v)
+{
+    p[0] = (char)('0' + (int)((v / 10u) % 10u));
+    p[1] = (char)('0' + (int)(v % 10u));
+}
+
+/* Fixed 16-char date "YYYY-MM-DD HH:MM" from epoch seconds (the SDK's
+ * st_mtime is local wall time as epoch, minute resolution on ProDOS).
+ * t==0 (no date carried through stat/GFI) renders as 16 dashes.
+ * Civil-from-days algorithm (Hinnant), floor-divided for pre-1970. */
+void lsx_format_date(unsigned long t, char out[17])
+{
+    long days, secs, z, era, doe, yoe, y, doy, mp, d, m;
+    unsigned hh, mm;
+    char *p = out;
+    int i;
+
+    if (t == 0) {
+        for (i = 0; i < 16; i++)
+            out[i] = '-';
+        out[16] = '\0';
+        return;
+    }
+    days = (long)(t / 86400UL);
+    secs = (long)(t % 86400UL);
+    hh = (unsigned)(secs / 3600);
+    mm = (unsigned)((secs % 3600) / 60);
+    z = days + 719468L;
+    era = (z >= 0 ? z : z - 146096L) / 146097L;
+    doe = z - era * 146097L;                                /* [0, 146096] */
+    yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    y = yoe + era * 400;
+    doy = doe - (365 * yoe + yoe / 4 - yoe / 100);          /* [0, 365] */
+    mp = (5 * doy + 2) / 153;                               /* [0, 11] */
+    d = doy - (153 * mp + 2) / 5 + 1;
+    m = mp < 10 ? mp + 3 : mp - 9;
+    y += (m <= 2);
+    /* year, zero-padded to 4 (years outside 0..9999 lose high digits) */
+    p[0] = (char)('0' + (int)((y / 1000) % 10));
+    p[1] = (char)('0' + (int)((y / 100) % 10));
+    p[2] = (char)('0' + (int)((y / 10) % 10));
+    p[3] = (char)('0' + (int)(y % 10));
+    p[4] = '-';
+    lsx_put2(p + 5, (unsigned)m);
+    p[7] = '-';
+    lsx_put2(p + 8, (unsigned)d);
+    p[10] = ' ';
+    lsx_put2(p + 11, hh);
+    p[13] = ':';
+    lsx_put2(p + 14, mm);
+    out[16] = '\0';
+}
+
+/* Bounded insertion sort by bytewise name order (names are short; the
+ * cap is enforced by the CLI and counted here). */
+void lsx_sort_names(char names[][LSX_NAME_CAP], int n)
+{
+    int i, j;
+    if (!names || n < 2)
+        return;
+    if (n > LSX_MAX_ENTRIES)
+        n = LSX_MAX_ENTRIES;
+    for (i = 1; i < n; i++) {
+        char tmp[LSX_NAME_CAP];
+        memcpy(tmp, names[i], LSX_NAME_CAP);
+        j = i - 1;
+        while (j >= 0 && strcmp(names[j], tmp) > 0) {
+            memcpy(names[j + 1], names[j], LSX_NAME_CAP);
+            j--;
+        }
+        memcpy(names[j + 1], tmp, LSX_NAME_CAP);
+    }
+}
+
+int lsx_depth_ok(int depth)
+{
+    return depth >= 0 && depth < LSX_MAX_DEPTH;
+}
+
+/* Reverse lookup: find the name whose id field (field 2) equals id.
+ * Used for uid->name (passwd) and gid->name (group). Returns 0 and a
+ * NUL-terminated name, or -1 when absent (caller falls back to numeric). */
+int lsx_name_for_id(const char *text, int len, unsigned long id,
+                    char *out, int cap)
+{
+    int i = 0;
+    if (!text || !out || cap < 2 || len <= 0)
+        return -1;
+    while (i < len) {
+        int eol = i, f, fs = i, fl = 0, idfs = -1, idfl = 0;
+        unsigned long v = 0;
+        int digits = 0, ok = 1;
+        while (eol < len && text[eol] != '\n')
+            eol++;
+        /* walk fields 0..2 of this line */
+        for (f = 0; f <= 2; f++) {
+            int s = fs;
+            while (s < eol && text[s] != ':')
+                s++;
+            if (f == 0) {
+                fl = s - fs;
+            } else if (f == 2) {
+                idfs = fs;
+                idfl = s - fs;
+            }
+            fs = s + 1;
+        }
+        if (idfs >= 0 && fl > 0 && text[i] != '#') {
+            int k;
+            for (k = 0; k < idfl; k++) {
+                char c = text[idfs + k];
+                if (c < '0' || c > '9') { ok = 0; break; }
+                v = v * 10UL + (unsigned long)(c - '0');
+                digits = 1;
+            }
+            if (ok && digits && v == id) {
+                int n = fl < cap - 1 ? fl : cap - 1;
+                int k2;
+                for (k2 = 0; k2 < n; k2++)
+                    out[k2] = text[i + k2];
+                out[n] = '\0';
+                return 0;
+            }
+        }
+        i = eol + 1;
+    }
+    return -1;
+}
+
+#endif /* LSX_CORE_H */

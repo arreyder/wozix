@@ -48,12 +48,16 @@ type MkfsOptions struct {
 
 // FS is an open Minix v2 image.
 type FS struct {
-	f     *os.File
-	sb    Superblock
-	g     geometry
-	imap  []byte
-	zmap  []byte
-	state uint16
+	f    *os.File
+	sb   Superblock
+	g    geometry
+	imap []byte
+	zmap []byte
+	// state is the on-disk s_state loaded at Open (1 = clean, 0 = dirty);
+	// Fsck reports it verbatim. readonly images are opened O_RDONLY and
+	// never write (no flushMeta, no s_state rewrite, no atime/mtime).
+	state    uint16
+	readonly bool
 }
 
 func (g geometry) inodeOffset(ino uint32) int64 {
@@ -143,9 +147,30 @@ func Mkfs(imagePath string, opts MkfsOptions) error {
 	return f.Sync()
 }
 
-// Open opens an existing Minix v2 image read/write.
+// Open opens an existing Minix v2 image read/write. Per the Minix
+// convention (docs/architecture/minix-v2-vfs.md s_state: 1 = clean set by
+// fsck/shutdown, 0 = mounted-dirty; the kernel RW core writes clean on
+// sync/flush in minix_rw.c), a read/write session leaves s_state=0 on
+// disk while mounted and restores 1 on a clean Close. A crash mid-session
+// therefore leaves an honestly dirty image for fsck to report.
 func Open(imagePath string) (*FS, error) {
-	f, err := os.OpenFile(imagePath, os.O_RDWR, 0)
+	return open(imagePath, false)
+}
+
+// OpenRO opens an existing Minix v2 image read-only: the file is opened
+// O_RDONLY and no code path through this FS ever writes to it. Use it for
+// every inspection command (fsck, ls, cat, stat, export, diff) so the
+// checker never erases the evidence it is asked to check (A2-700).
+func OpenRO(imagePath string) (*FS, error) {
+	return open(imagePath, true)
+}
+
+func open(imagePath string, readonly bool) (*FS, error) {
+	flag := os.O_RDWR
+	if readonly {
+		flag = os.O_RDONLY
+	}
+	f, err := os.OpenFile(imagePath, flag, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -163,7 +188,7 @@ func Open(imagePath string) (*FS, error) {
 		f.Close()
 		return nil, fmt.Errorf("a2minix: unsupported s_log_zone_size %d", sb.LogZoneSize)
 	}
-	fs := &FS{f: f, sb: sb}
+	fs := &FS{f: f, sb: sb, state: sb.State, readonly: readonly}
 	g, err := computeGeometry(sb.Zones, sb.Ninodes)
 	if err != nil {
 		f.Close()
@@ -189,19 +214,31 @@ func Open(imagePath string) (*FS, error) {
 	return fs, nil
 }
 
-// Close flushes metadata and closes the image.
+// Close flushes metadata and closes the image. A read-only FS closes
+// without writing anything. A read/write FS marks the image clean
+// (s_state=1) as part of the clean-close flush, matching the kernel's
+// sync/shutdown convention.
 func (fs *FS) Close() error {
 	if fs.f == nil {
 		return nil
 	}
-	if err := fs.flushMeta(); err != nil {
+	if fs.readonly {
+		err := fs.f.Close()
+		fs.f = nil
+		return err
+	}
+	if err := fs.flushMetaState(1); err != nil {
 		fs.f.Close()
+		fs.f = nil
 		return err
 	}
 	err := fs.f.Close()
 	fs.f = nil
 	return err
 }
+
+// Readonly reports whether this FS was opened read-only.
+func (fs *FS) Readonly() bool { return fs.readonly }
 
 // Geometry returns (zones, inodes, firstdatazone) for reporting/tests.
 func (fs *FS) Geometry() (zones, inodes, firstdata uint32) {
@@ -232,10 +269,20 @@ func (fs *FS) Usage() (usedZones, freeZones, usedInodes, freeInodes uint32) {
 	return
 }
 
+// flushMeta persists metadata after a write operation, leaving the
+// on-disk s_state dirty (0 = mounted RW) until Close marks it clean.
 func (fs *FS) flushMeta() error {
+	return fs.flushMetaState(0)
+}
+
+func (fs *FS) flushMetaState(state uint16) error {
+	if fs.readonly {
+		return errors.New("a2minix: image opened read-only")
+	}
 	sb := fs.sb
 	sb.Magic = Magic
-	sb.State = 1
+	sb.State = state
+	fs.sb.State = state
 	if _, err := fs.f.WriteAt(sb.Marshal(), SuperblockOffset); err != nil {
 		return err
 	}
@@ -293,6 +340,9 @@ func (fs *FS) readZone(z uint32) ([]byte, error) {
 }
 
 func (fs *FS) writeZone(z uint32, b []byte) error {
+	if fs.readonly {
+		return errors.New("a2minix: image opened read-only")
+	}
 	blk := make([]byte, BlockSize)
 	copy(blk, b)
 	_, err := fs.f.WriteAt(blk, int64(z)*BlockSize)
@@ -311,6 +361,9 @@ func (fs *FS) readInode(ino uint32) (inode, error) {
 }
 
 func (fs *FS) writeInode(ino uint32, in inode) error {
+	if fs.readonly {
+		return errors.New("a2minix: image opened read-only")
+	}
 	_, err := fs.f.WriteAt(in.marshal(), fs.g.inodeOffset(ino))
 	return err
 }

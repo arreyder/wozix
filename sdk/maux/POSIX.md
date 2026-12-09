@@ -27,10 +27,12 @@ compile only. The LLVM driver links with `--gc-sections`.
 
 | header | contents |
 |---|---|
-| `unistd.h` | read/write/lseek/close, ftruncate/truncate/fsync, dup/dup2/pipe/isatty/fcntl, unlink/rmdir/chdir/getcwd/access, getpid/getppid/getuid/geteuid/getgid/getegid/fork/exec*/\_exit, setenv/unsetenv/mkstemp/realpath, sleep/usleep, getopt, `environ` |
+| `unistd.h` | read/write/lseek/close, ftruncate/truncate/fsync, dup/dup2/pipe/isatty/fcntl, unlink/rmdir/chdir/getcwd/access, link/symlink/readlink/sync (A2-701 ENOSYS stubs), getpid/getppid/getuid/geteuid/getgid/getegid/fork/exec*/\_exit, setenv/unsetenv/mkstemp/realpath, sleep/usleep, getopt, `environ` |
 | `errno.h` | each libc's own numbers, plus ENOTDIR EISDIR EPIPE ECHILD E2BIG ESRCH EPERM ENOTEMPTY ENAMETOOLONG EXDEV EROFS ENOTTY (cc65: 19-32; LLVM-MOS: Linux values). `strerror` knows all of them |
 | `sys/types.h` | `pid_t` `ssize_t` (int), `off_t` (long), `mode_t` (unsigned) ... |
-| `sys/stat.h` | `struct stat` + ProDOS extras (`st_ptype`, `st_auxtype`, `st_access`, `st_storage`); stat/lstat/fstat/mkdir/chmod/umask |
+| `sys/stat.h` | `struct stat` + ProDOS extras (`st_ptype`, `st_auxtype`, `st_access`, `st_storage`); stat/lstat/fstat/mkdir/chmod/umask/chown/lchown (A2-701 ENOSYS stubs) |
+| `utime.h` | `struct utimbuf`, utime/utimes (A2-701 ENOSYS stubs) |
+| `pwd.h`/`grp.h` | `struct passwd`/`struct group`, getpwnam/getpwuid/getgrnam/getgrgid + set/get/end iteration over /etc/passwd + /etc/group (A2-705; static results) |
 | `sys/wait.h` | wait/waitpid, `WIFEXITED` & co. (Linux status layout) |
 | `sys/ioctl.h` | `struct winsize`, `TIOCGWINSZ`, `ioctl()` over `SYS_TTYGEO` |
 | `dirent.h` | opendir/readdir/closedir/rewinddir (incl. synthetic `/`, `/dev`, `/mnt`); `d_type` DT_DIR/DT_REG/DT_CHR/DT_BLK |
@@ -73,6 +75,15 @@ removes an empty directory; POSIX would refuse). **rename** = RENAME (same
 directory only in ProDOS). **chmod** maps 0400 to read and 0200 to
 write/rename/destroy in the access byte. **umask** does nothing (returns
 022). **access** derives from the stat mode.
+**ENOSYS stubs (A2-701).** `link`, `symlink`, `readlink`, `chown`, `lchown`,
+`utime` and `utimes` are declared in `<unistd.h>`/`<sys/stat.h>`/`<utime.h>`
+with POSIX prototypes but currently fail with `ENOSYS` (per-call objects
+`common/stub_*.c`, 0 B for non-callers). `sync` is a void no-op stub;
+`/bin/sync` pairs it with best-effort `fsync`. ProDOS has no links or
+owners, and these become real when Phase 3b lands `VFS_SETATTR`/`RENAME`
+(a2-696); userland already handles the `ENOSYS` diagnostic paths
+(`ln`/`readlink`/`chown`/`touch` print “operation not supported”).
+
 
 **open** (from the earlier layer): `O_CREAT` makes a TXT file; ProDOS
 files have no permissions to set. Up to 8 fds per process (maux).
@@ -228,7 +239,7 @@ under LLVM-MOS's stdio (1.2 KB of heap left).
 
 ## Not provided
 
-`mmap`, sockets, `select`/`poll`, `pthread`, users/groups (`getuid`...),
+`mmap`, sockets, `select`/`poll`, `pthread`, per-process uid/gid (the SDK `getuid`/`geteuid`/`getgid`/`getegid` exist but return 0 — single-user until the kernel carries per_process ids, A2-705 note),
 links, `setjmp` across processes, locale, wide characters, `long long` on
 cc65 (cc65 has no 64-bit integer type; LLVM-MOS does), floating point on
 cc65 (LLVM-MOS has soft float).
