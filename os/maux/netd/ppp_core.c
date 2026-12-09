@@ -269,6 +269,14 @@ static int lcp_eval_confreq(ppp_ctx *c, unsigned char id,
             malformed = 1;                    /* a bad option stream: drop */
             break;
         }
+        /* A2-698: an option that fits the frame can still overflow a
+         * response buffer -- copy_opt() does no bounds check and the old
+         * guard ran after the copy (A2-681's ASan proof). Check both
+         * destinations before copying anything. */
+        if (an + olen > (int)sizeof ack || rn + olen > cap) {
+            malformed = 1;
+            break;
+        }
         if (type == PPP_OPT_MRU && olen == 4) {
             c->lcp.peer_mru = rd16(opts + i + 2);
             an = copy_opt(ack, an, opts + i, olen);
@@ -468,6 +476,12 @@ static int ipcp_eval_confreq(ppp_ctx *c, unsigned char id,
         int olen = opts[i + 1];
 
         if (olen < 2 || i + olen > optlen) {
+            malformed = 1;
+            break;
+        }
+        /* A2-698: same destination check as the LCP twin -- the frame bound
+         * is not the buffer bound (A2-681's IPCP ASan proof). */
+        if (an + olen > (int)sizeof ack || rn + olen > cap) {
             malformed = 1;
             break;
         }

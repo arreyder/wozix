@@ -399,12 +399,14 @@ func (p *Peer) handleSafe(typ byte, body []byte) (outType byte, reply []byte, ok
 // leaves the gap itself. Without it the guest never completes a frame and
 // reports neither a frame nor a CRC error (A2-692: rx_packets 0, crc_errors 0).
 // PaceGap is the pause a PacedWriter leaves between two bytes. One character
-// at 9600 8N1 takes 1.04 ms, so a 1 ms pause left NO idle time at all: the
-// line never returned to mark long enough for the guest's 6551 to find a real
-// start bit, and it locked onto a data bit instead. That is why a run of FLAGs
-// came back as 0xE7 bytes (A2-694's dump was read as if %02x printed ASCII):
-// the receiver stayed misaligned for as long as the run lasted. 2.5 ms per
-// byte leaves ~1.5 character times of idle between characters.
+// at 9600 8N1 (the emulated SSC's DIP-pinned rate) takes 1.04 ms, so a 1 ms
+// pause left NO idle time at all: the line never returned to mark long enough
+// for the guest's 6551 to find a real start bit, and it locked onto a data bit
+// instead. That is why a run of FLAGs came back as 0xE7 bytes (A2-694's dump
+// was read as if %02x printed ASCII): the receiver stayed misaligned for as
+// long as the run lasted. 2.5 ms per byte leaves ~1.5 character times of idle
+// between characters. (A2-698 tried 19200 baud with 1.3 ms and both boots
+// lost the wire -- the emulator still framed at 9600 -- so 9600 stands.)
 const PaceGap = 2500 * time.Microsecond
 
 // PreambleFlags is how many FLAG bytes precede each frame. ONE: a run of

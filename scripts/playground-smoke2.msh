@@ -21,6 +21,9 @@ esac
 sleep 3
 echo "--- netd.dbg (probe) ---"
 cat /mnt/MINIX/var/run/netd.dbg 2>&1
+echo "--- A2-698 dirs ---"
+echo "[/var/run]"; ls /var/run 2>&1
+echo "[/mnt/MINIX/var/run]"; ls /mnt/MINIX/var/run 2>&1
 out=$(cat /mnt/MINIX/var/run/netd.conf 2>&1)
 case "$out" in *"cannot open"*) out=$(cat /var/run/netd.conf 2>&1) ;; esac
 echo "--- netd.conf ---"; echo "$out"
@@ -41,6 +44,10 @@ run a2dump -c 2
 chk a2dump "$out" "RX"
 echo "--- netd.dbg (daemon) ---"
 cat /mnt/MINIX/var/run/netd.dbg 2>&1
+echo "--- A2-698 req at both paths ---"
+echo "[mnt] $(cat /mnt/MINIX/var/run/netd.req 2>&1)"
+echo "[var] $(cat /var/run/netd.req 2>&1)"
+echo "[stat] $(cat /mnt/MINIX/var/run/netd.stat 2>&1)"
 out=$(cat /mnt/MINIX/var/run/netd.req 2>&1)
 echo "--- netd.req ---"; echo "$out"
 case "$out" in *cannot*|*ping*|*udp*) bad netd.req "$out" ;; *) ok netd.req ;; esac

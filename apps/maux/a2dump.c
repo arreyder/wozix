@@ -44,8 +44,11 @@ int main(int argc, char **argv)
         fprintf(stderr, "a2dump: cannot read %s: %s\n", path, strerror(errno));
         return 1;
     }
-    n = read(fd, text, sizeof text - 1);
     close(fd);
+    /* A2-698: read the newest records, not the first bufferful: the tap is
+     * bounded but far larger than this buffer, and a2dump's job is to show
+     * what just happened. */
+    n = netd_tap_read_recent(path, text, sizeof text);
     if (n < 0)
         n = 0;
     text[n] = '\0';

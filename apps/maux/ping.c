@@ -30,6 +30,12 @@
 
 #include "ping_fmt.h"
 
+/* A2-698: minimum tick budget for one reply. The host's lead-in and pacing
+ * are real time while an unthrottled emulator runs the guest clock far
+ * faster, so the old one-interval (60 tick) wait expired long before the
+ * reply was written to the tap. The scan still returns on the first match. */
+#define PING_REPLY_WAIT_MIN 1800L
+
 static volatile sig_atomic_t stop;
 
 static void on_signal(int sig)
@@ -82,18 +88,17 @@ static int ping_icmp_once(const char *ip, unsigned id, unsigned seq, long wait_t
     if (maux_tick(&tick) != 0)
         return -1;
     t0 = tick.ticks;
+    if (wait_ticks < PING_REPLY_WAIT_MIN)
+        wait_ticks = PING_REPLY_WAIT_MIN;
     deadline = t0 + (wait_ticks > 0 ? (unsigned long)wait_ticks : 0UL);
     for (;;) {
         int tx = 0, plen, noff;
         unsigned long now;
 
-        fd = open(NETD_TAP_PATH, O_RDONLY);
-        if (fd >= 0) {
-            int tn = read(fd, tap, (int)sizeof tap - 1);
-            close(fd);
+        {
+            int tn = netd_tap_read_recent(NETD_TAP_PATH, tap, (int)sizeof tap);
             if (tn > 0) {
                 noff = 0;
-                tap[tn] = '\0';
                 for (;;) {
                     int rc;
                     plen = (int)sizeof pkt;
@@ -115,9 +120,13 @@ static int ping_icmp_once(const char *ip, unsigned id, unsigned seq, long wait_t
         now = tick.ticks;
         if (now >= deadline)
             break;
-        if (maux_poll(0, now + 6) < 0 && errno != EINTR)
-            break;
+        /* A poll error must not cut the wait short -- the deadline is the
+         * only exit that may lose a reply. A mask of 0 is a pure sleep; if
+         * the kernel refuses it, re-scan in a hot loop instead. */
+        (void)maux_poll(0, now + 6);
     }
+    fprintf(stderr, "ping: no reply for seq=%u within %ld ticks\n",
+            seq, (long)wait_ticks);
     return -1;
 }
 

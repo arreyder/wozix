@@ -435,6 +435,56 @@ static inline int netd_tap_line(int tx, const unsigned char *pkt, int len,
     return n;
 }
 
+/* Read the newest records of the tap file into buf (NUL-terminated).
+ *
+ * A2-698: a bounded tap holds far more bytes than a tool's scan buffer, and
+ * the record a tool waits for is always the newest one, so read the tail --
+ * chunked, because A2-691 forbids lseek() on a /mnt/MINIX fd (the kernel
+ * seek has no VFS arm and takes the caller down). When the read starts
+ * mid-file the partial first line is dropped so netd_tap_next() begins on a
+ * line boundary. Returns the bytes kept, 0 for an absent or empty file. */
+static inline int netd_tap_read_recent(const char *path, char *buf, int cap)
+{
+    char chunk[256];
+    int fd, n, have = 0, dropped = 0;
+
+    if (cap < 2)
+        return 0;
+    fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return 0;
+    while ((n = (int)read(fd, chunk, sizeof chunk)) > 0) {
+        if (n >= cap - 1) {
+            memcpy(buf, chunk + n - (cap - 1), (size_t)(cap - 1));
+            have = cap - 1;
+            dropped = 1;
+            continue;
+        }
+        if (have + n > cap - 1) {
+            int drop = have + n - (cap - 1);
+            memmove(buf, buf + drop, (size_t)(have - drop));
+            have -= drop;
+            dropped = 1;
+        }
+        memcpy(buf + have, chunk, (size_t)n);
+        have += n;
+    }
+    close(fd);
+    if (dropped) {
+        int i = 0;
+        while (i < have && buf[i] != '\n')
+            i++;
+        if (i < have) {
+            memmove(buf, buf + i + 1, (size_t)(have - i - 1));
+            have -= i + 1;
+        } else {
+            have = 0;
+        }
+    }
+    buf[have] = '\0';
+    return have;
+}
+
 /* Read the next "RX/TX <hex>" line. *off is advanced. Returns 1 on a decoded
  * datagram, 0 at the end of the text, -1 on a malformed line (skipped). */
 static inline int netd_tap_next(const char *text, int len, int *off, int *tx,

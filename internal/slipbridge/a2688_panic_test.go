@@ -104,6 +104,8 @@ var _ = strings.TrimSpace
 // A2-695: the gap between bytes must be longer than one character time at
 // 9600 8N1 (1.04 ms), or the guest's 6551 never sees the line return to mark
 // and locks onto a data bit instead -- one FLAG run came back as 0xE7 bytes.
+// A2-698 tried 19200 (0.52 ms/char) and both boots lost the wire, so 9600
+// and the 2.5 ms gap stand.
 func TestA2695ByteSpacingExceedsCharacterTime(t *testing.T) {
 	const charTime = 1042 * time.Microsecond // 9600 8N1
 	if PaceGap < charTime+500*time.Microsecond {

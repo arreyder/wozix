@@ -1,6 +1,7 @@
 /* Protocol v3 over the kernel's interrupt-driven SSC receive ring. */
 #include <errno.h>
 #include <fcntl.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -162,12 +163,22 @@ abort_wait:
     return -1;
 }
 
+/* A2-698: 9600 8N1 by default (the emulated SSC's DIP switches pin the wire
+ * to it); NET_BAUD=19200 selects 0x1F. */
+static int net_baud_8n1(void)
+{
+    const char *e = getenv("NET_BAUD");
+    if (e && strcmp(e, "19200") == 0)
+        return 0x1F;
+    return 0x1E;
+}
+
 static int init_line(void)
 {
     int slot;
     if (acia)
         return 0;
-    slot = serial_call(NET_INIT, 0x1E); /* 9600 baud, 8N1 */
+    slot = serial_call(NET_INIT, net_baud_8n1()); /* 9600 8N1 default */
     if (slot < 0)
         return -1;
     rxfd = open("/dev/ttya0", O_RDONLY);

@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "netd_ipc.h"
+#include "ping_fmt.h"
 #include "dns_core.h"
 #include "a2dump_core.h"
 #include "slip_crc.h"
@@ -318,6 +319,65 @@ static void test_e2e(void)
     }
 }
 
+
+/* A2-698: the tools' tap readers must see the newest record even when the
+ * bounded tap is far larger than their scan buffer, and the A2-695 ICMP
+ * reply must match through netd_tap_next + ping_icmp_match. */
+static void test_tap_recent(void)
+{
+    const char *path = "/tmp/a2698-netd-tap-test.tap";
+    char buf[4096], line[256];
+    unsigned char pkt[600], filler[40], reply[28];
+    int i, fd, off, tx, plen, n, nf = 0;
+
+    for (i = 0; i < 40; i++)
+        filler[i] = (unsigned char)(0x10 + i);
+    memset(reply, 0, sizeof reply);
+    reply[0] = 0x45; reply[2] = 0; reply[3] = 28;
+    reply[9] = 1;                                  /* ICMP */
+    reply[12] = 10; reply[13] = 77; reply[14] = 0; reply[15] = 1;   /* src */
+    reply[16] = 10; reply[17] = 77; reply[18] = 0; reply[19] = 2;   /* dst */
+    reply[20] = 0;                                 /* echo reply */
+    reply[24] = 0x26; reply[25] = 0x8F;            /* id 9871 */
+    reply[26] = 0; reply[27] = 1;                  /* seq 1 */
+
+    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    check(fd >= 0, "tap: scratch file opens");
+    if (fd >= 0) {
+        /* 120 filler TX lines (~85 B each) overflow a 4 KiB scan buffer;
+         * the interesting RX reply is written LAST. */
+        for (i = 0; i < 120; i++) {
+            n = netd_tap_line(1, filler, sizeof filler, line, sizeof line);
+            if (n <= 0)
+                break;
+            if (write(fd, line, (unsigned)n) != n)
+                break;
+        }
+        n = netd_tap_line(0, reply, sizeof reply, line, sizeof line);
+        if (n > 0 && write(fd, line, (unsigned)n) != n)
+            n = 0;
+        close(fd);
+
+        n = netd_tap_read_recent(path, buf, sizeof buf);
+        check(n > 0 && strstr(buf, "RX ") != NULL,
+              "tap: the recent reader keeps the newest RX record");
+        off = 0;
+        for (;;) {
+            plen = (int)sizeof pkt;
+            if (netd_tap_next(buf, n, &off, &tx, pkt, &plen) != 1)
+                break;
+            if (tx)
+                continue;
+            if (ping_icmp_match(pkt, plen, 9871, 1)) {
+                nf = 1;
+                break;
+            }
+        }
+        check(nf, "tap: ping_icmp_match finds the A2-695 reply in the tail");
+        remove(path);
+    }
+}
+
 int main(void)
 {
     test_ipc();
@@ -325,6 +385,7 @@ int main(void)
     test_dns();
     test_a2dump();
     test_e2e();
+    test_tap_recent();
     printf("ip_serial_tools: %d checks, %d failures\n", checks, fails);
     return fails ? 1 : 0;
 }

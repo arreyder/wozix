@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <kstat.h>
+#include <maux.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,6 +19,11 @@
 #include "../../os/maux/netd/netd_ipc.h"
 
 #define NS_FILE_MAX 8192
+
+/* A2-698: how long to keep re-scanning the tap for the reply. The host
+ * answers in real time while an unthrottled emulator runs the guest clock
+ * far faster, so one immediate read never saw it. */
+#define NSL_REPLY_WAIT_TICKS 1800UL
 
 static int read_file(const char *path, char *buf, int cap)
 {
@@ -144,45 +150,66 @@ int main(int argc, char **argv)
     write_file(NETD_REQ_PATH, req, n);
     printf("nslookup: query for %s id=%u queued to %s (sport %u)\n", argv[1], id, argv[2] ? argv[2] : "netd dns", sport);
 
-    /* Look for the reply in the tap log. */
-    n = read_file(NETD_TAP_PATH, text, sizeof text);
-    if (n > 0) {
-        int tx = 0, plen = (int)sizeof pkt;
-        while (netd_tap_next(text, n, &off, &tx, pkt, &plen) == 1) {
-            dns_reply rep;
-            ip4_addr sa, da;
-            int hl;
-            if (tx)
-                continue;
-            if (plen < 28 || pkt[9] != IP4_PROTO_UDP)
-                continue;
-            hl = (int)(pkt[0] & 0x0F) * 4;
-            /* A2-667: validate the header length before indexing into the
-             * packet (a lying IHL reads past the datagram). */
-            if (hl < 20 || hl > plen - 8)
-                continue;
-            da = ((ip4_addr)pkt[16] << 24) | ((ip4_addr)pkt[17] << 16) | ((ip4_addr)pkt[18] << 8) | pkt[19];
-            sa = ((ip4_addr)pkt[12] << 24) | ((ip4_addr)pkt[13] << 16) | ((ip4_addr)pkt[14] << 8) | pkt[15];
-            if (da != conf.ip || sa != server)
-                continue;
-            if (((unsigned)pkt[hl] << 8 | pkt[hl + 1]) != 53)
-                continue;
-            if (dns_parse_reply(pkt + hl + 8, plen - hl - 8, &rep) < 0)
-                continue;
-            if (rep.id != id)
-                continue;
-            if (!ns_eq_ci(rep.qname, argv[1]))
-                continue;
-            if (rep.rcode)
-                printf("nslookup: rcode %d for %s\n", rep.rcode, argv[1]);
-            for (i = 0; i < rep.naddrs; i++) {
-                char a[16];
-                ip4_format_dotted(rep.addrs[i], a, sizeof a);
-                printf("Name: %s\nAddress: %s\n", argv[1], a);
+    /* Look for the reply in the tap log. A2-698: the host answers in real
+     * time while an unthrottled emulator runs the guest clock far faster,
+     * so one immediate read never saw the reply. Re-scan until a generous
+     * tick deadline; the probe returns the moment it matches. */
+    {
+        struct maux_tickinfo t0t;
+        unsigned long deadline = 0;
+        if (maux_tick(&t0t) == 0)
+            deadline = t0t.ticks + NSL_REPLY_WAIT_TICKS;
+        for (;;) {
+            int tx = 0, plen;
+            n = netd_tap_read_recent(NETD_TAP_PATH, text, sizeof text);
+            off = 0;
+            while (n > 0) {
+                plen = (int)sizeof pkt;
+                if (netd_tap_next(text, n, &off, &tx, pkt, &plen) != 1)
+                    break;
+                {
+                    dns_reply rep;
+                    ip4_addr sa, da;
+                    int hl;
+                    if (tx)
+                        continue;
+                    if (plen < 28 || pkt[9] != IP4_PROTO_UDP)
+                        continue;
+                    hl = (int)(pkt[0] & 0x0F) * 4;
+                    /* A2-667: validate the header length before indexing
+                     * into the packet (a lying IHL reads past the datagram). */
+                    if (hl < 20 || hl > plen - 8)
+                        continue;
+                    da = ((ip4_addr)pkt[16] << 24) | ((ip4_addr)pkt[17] << 16) | ((ip4_addr)pkt[18] << 8) | pkt[19];
+                    sa = ((ip4_addr)pkt[12] << 24) | ((ip4_addr)pkt[13] << 16) | ((ip4_addr)pkt[14] << 8) | pkt[15];
+                    if (da != conf.ip || sa != server)
+                        continue;
+                    if (((unsigned)pkt[hl] << 8 | pkt[hl + 1]) != 53)
+                        continue;
+                    if (dns_parse_reply(pkt + hl + 8, plen - hl - 8, &rep) < 0)
+                        continue;
+                    if (rep.id != id)
+                        continue;
+                    if (!ns_eq_ci(rep.qname, argv[1]))
+                        continue;
+                    if (rep.rcode)
+                        printf("nslookup: rcode %d for %s\n", rep.rcode, argv[1]);
+                    for (i = 0; i < rep.naddrs; i++) {
+                        char a[16];
+                        ip4_format_dotted(rep.addrs[i], a, sizeof a);
+                        printf("Name: %s\nAddress: %s\n", argv[1], a);
+                    }
+                    if (!rep.naddrs)
+                        printf("nslookup: no A records for %s\n", argv[1]);
+                    return 0;
+                }
             }
-            if (!rep.naddrs)
-                printf("nslookup: no A records for %s\n", argv[1]);
-            return 0;
+            if (maux_tick(&t0t) != 0)
+                break;
+            if (deadline && t0t.ticks >= deadline)
+                break;
+            if (maux_poll(0, t0t.ticks + 6) < 0 && errno != EINTR)
+                break;
         }
     }
     fputs("nslookup: no reply yet (netd writes it to /var/run/netd.tap)\n", stderr);
