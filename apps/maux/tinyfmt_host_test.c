@@ -113,6 +113,15 @@ int main(void)
     reset();
     check(tf_ip4(1, 203, 0, 113, 250) == 0 && eq("203.0.113.250"), "tf_ip4 prints a /24 address");
 
+    reset();
+    check(tf_pad(1, "ab", 5) == 0 && eq("ab   "), "tf_pad pads a short field");
+    reset();
+    check(tf_pad(1, "abcdef", 3) == 0 && eq("abcdef"), "tf_pad never truncates");
+    reset();
+    check(tf_pad(1, "", 2) == 0 && eq("  "), "tf_pad pads an empty field");
+    reset();
+    check(tf_pad(1, 0, 2) == -1, "tf_pad rejects a null string");
+
     /* a failed write is reported, not ignored */
     reset();
     fail_at = 1;

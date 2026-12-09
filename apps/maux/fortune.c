@@ -8,7 +8,7 @@
  */
 #include <fcntl.h>
 #include <kstat.h>
-#include <stdio.h>
+#include "tinyfmt.h"
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -30,13 +30,15 @@ int main(int argc, char **argv)
         if (strcmp(argv[i], "-l") == 0)
             list = 1;
         else {
-            fputs("usage: fortune [-l]\n", stderr);
+            tf_puts(2, "usage: fortune [-l]\n");
             return 2;
         }
     }
     if (list) {
         for (i = 0; i < FORTUNE_BUILTIN_N; i++)
-            printf("%s\n\n", fortune_builtin[i]);
+            tf_puts(1, fortune_builtin[i]);
+            tf_nl(1);
+            tf_nl(1);
         return 0;
     }
     fd = open("/etc/fortunes", O_RDONLY);
@@ -51,15 +53,16 @@ int main(int argc, char **argv)
     if (count <= 0) {
         count = FORTUNE_BUILTIN_N;
         pick = fortune_pick(ticks() * 2654435761UL + (unsigned long)getpid(), count);
-        fputs(fortune_builtin[pick], stdout);
-        putchar('\n');
+        tf_puts(1, fortune_builtin[pick]);
+        tf_nl(1);
         return 0;
     }
     pick = fortune_pick(ticks() * 2654435761UL + (unsigned long)getpid(), count);
     if (fortune_get(text, n, pick, out, sizeof out) < 0) {
-        fputs("fortune: cannot read a cookie from /etc/fortunes\n", stderr);
+        tf_puts(2, "fortune: cannot read a cookie from /etc/fortunes\n");
         return 1;
     }
-    puts(out);
+    tf_puts(1, out);
+    tf_nl(1);
     return 0;
 }

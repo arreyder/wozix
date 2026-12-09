@@ -89,6 +89,26 @@ static inline int tf_hex16(int fd, unsigned v)
     return tf_hex8(fd, v & 0xFF);
 }
 
+/* Left-justified field: writes s, then pads with spaces to width (never
+ * truncates). This replaces printf("%-Ns", ...) without pulling in printf. */
+static inline int tf_pad(int fd, const char *s, unsigned width)
+{
+    unsigned n = 0;
+
+    if (!s)
+        return -1;
+    while (s[n])
+        n++;
+    if (tf_write(fd, s, n) != 0)
+        return -1;
+    while (n < width) {
+        if (tf_putc(fd, ' ') != 0)
+            return -1;
+        n++;
+    }
+    return 0;
+}
+
 /* Dotted-quad IPv4, e.g. 198.51.100.2. */
 static inline int tf_ip4(int fd, unsigned a, unsigned b, unsigned c, unsigned d)
 {
