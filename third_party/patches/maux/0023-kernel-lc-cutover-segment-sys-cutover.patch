@@ -1,7 +1,7 @@
-From 69f70c60431a0596441a75ae2bb52c4a47fa7f6b Mon Sep 17 00:00:00 2001
+From 2715ec02a44001e16c076e3cc1c22fdf45b2c8db Mon Sep 17 00:00:00 2001
 From: Agent 4 <agent-4@wozix.invalid>
 Date: Wed, 9 Dec 2026 11:27:30 -0600
-Subject: [PATCH 01/10] kernel: LC COMMON cutover segment + SYS_CUTOVER (lab
+Subject: [PATCH 01/11] kernel: LC COMMON cutover segment + SYS_CUTOVER (lab
  A2-707 WIP)
 
 ---
@@ -623,10 +623,10 @@ index a3f42fb..1eb6e45 100644
 2.53.0
 
 
-From 41623f0dc7bf4345dea1d05bc26227b0d3a88be5 Mon Sep 17 00:00:00 2001
+From 1cd647489c54476533e7642eab252babc25a96d1 Mon Sep 17 00:00:00 2001
 From: Agent 4 <agent-4@wozix.invalid>
 Date: Wed, 9 Dec 2026 11:28:49 -0600
-Subject: [PATCH 02/10] kernel: CSEG quiesce branch reach fix (lab A2-707 WIP)
+Subject: [PATCH 02/11] kernel: CSEG quiesce branch reach fix (lab A2-707 WIP)
 
 ---
  src/kernel/cutseg.s | 6 ++++--
@@ -653,10 +653,10 @@ index a49b621..3be14e3 100644
 2.53.0
 
 
-From ceb905c237fd66f913b81ade82065ac78ed9ce75 Mon Sep 17 00:00:00 2001
+From 9f69b747084e1e59f3093c5572e20e4b88f314f2 Mon Sep 17 00:00:00 2001
 From: Agent 4 <agent-4@wozix.invalid>
 Date: Wed, 9 Dec 2026 11:35:04 -0600
-Subject: [PATCH 03/10] kernel: CSEG VFS_SYNC far-branch reach fix (lab A2-707
+Subject: [PATCH 03/11] kernel: CSEG VFS_SYNC far-branch reach fix (lab A2-707
  WIP)
 
 ---
@@ -687,10 +687,10 @@ index 3be14e3..8e6547b 100644
 2.53.0
 
 
-From 4616a18ccd1887e5006c363fa8d02ee3c3b8d865 Mon Sep 17 00:00:00 2001
+From be9c97d9b8152b08e80cd38352eb37f7b193fed8 Mon Sep 17 00:00:00 2001
 From: Agent 4 <agent-4@wozix.invalid>
 Date: Wed, 9 Dec 2026 11:47:03 -0600
-Subject: [PATCH 04/10] kernel: merged KSEG_LD3 loader, KSEG-tail snapshot
+Subject: [PATCH 04/11] kernel: merged KSEG_LD3 loader, KSEG-tail snapshot
  cells (lab A2-707 WIP)
 
 ---
@@ -907,10 +907,10 @@ index 8e88093..94dfa7e 100644
 2.53.0
 
 
-From 5cf4bb3f850db52ff45b5b0f01854c86da325c20 Mon Sep 17 00:00:00 2001
+From c8836ec1436f9ee782ff4a30d47752675ebc6a45 Mon Sep 17 00:00:00 2001
 From: Agent 4 <agent-4@wozix.invalid>
 Date: Wed, 9 Dec 2026 11:48:35 -0600
-Subject: [PATCH 05/10] kernel: regen ledger for merged loader (lab A2-707 WIP)
+Subject: [PATCH 05/11] kernel: regen ledger for merged loader (lab A2-707 WIP)
 
 ---
  docs/KLEDGER-TABLE.md | 74 ++++++++++++++++++++++++++++++++-----------
@@ -1076,10 +1076,10 @@ index 8704dcd..01e6a48 100644
 2.53.0
 
 
-From 426adbb588704ca8288e5b7f563010cc79c9f42c Mon Sep 17 00:00:00 2001
+From b00a966a1c5deac53ba951083a41d10a2f13502c Mon Sep 17 00:00:00 2001
 From: Agent 4 <agent-4@wozix.invalid>
 Date: Wed, 9 Dec 2026 11:55:51 -0600
-Subject: [PATCH 06/10] kernel: check_modules twins, hw.equ MAXPG home, 64-col
+Subject: [PATCH 06/11] kernel: check_modules twins, hw.equ MAXPG home, 64-col
  wrap (lab A2-707 WIP)
 
 ---
@@ -1172,10 +1172,10 @@ index b52da7a..cf16471 100644
 2.53.0
 
 
-From 1ed55fe26abaf6bf655179cbc341551a9ef66731 Mon Sep 17 00:00:00 2001
+From 6cd9de1ebbd298e6487739252e31b22caeded5c5 Mon Sep 17 00:00:00 2001
 From: Agent 4 <agent-4@wozix.invalid>
 Date: Wed, 9 Dec 2026 12:04:21 -0600
-Subject: [PATCH 07/10] kernel: KERNEL_FLAT name for cutseg (lab A2-707)
+Subject: [PATCH 07/11] kernel: KERNEL_FLAT name for cutseg (lab A2-707)
 
 ---
  scripts/check_librel.py | 4 ++++
@@ -1200,10 +1200,10 @@ index 2db82c6..62a7c01 100644
 2.53.0
 
 
-From 32343099ce5f4c2be33ff53be9c87bbb28525f7c Mon Sep 17 00:00:00 2001
+From 2664530bce3902cfd817a623b93e7517f6af0b5f Mon Sep 17 00:00:00 2001
 From: Agent 4 <agent-4@wozix.invalid>
 Date: Wed, 9 Dec 2026 12:13:05 -0600
-Subject: [PATCH 08/10] kernel: regen ledger for final cutseg (lab A2-707)
+Subject: [PATCH 08/11] kernel: regen ledger for final cutseg (lab A2-707)
 
 ---
  docs/KLEDGER-TABLE.md | 2 +-
@@ -1226,10 +1226,10 @@ index 01e6a48..4d076e5 100644
 2.53.0
 
 
-From 499c3b6aaa548dfa274ee7529462c14740a39ac5 Mon Sep 17 00:00:00 2001
+From 9d592ca6d9d2da5b1fc4570cab928495083a7fb8 Mon Sep 17 00:00:00 2001
 From: Agent 4 <agent-4@wozix.invalid>
 Date: Wed, 9 Dec 2026 12:22:09 -0600
-Subject: [PATCH 09/10] kernel: argfile fallback for long kernel links (lab
+Subject: [PATCH 09/11] kernel: argfile fallback for long kernel links (lab
  A2-707)
 
 ---
@@ -1270,10 +1270,10 @@ index 1a4179b..940536c 100644
 2.53.0
 
 
-From a48ea00f503705b2b11e06a4831f63a1d82b5746 Mon Sep 17 00:00:00 2001
+From 297a467813ceea36b1abd6233dadd483cc5e46b7 Mon Sep 17 00:00:00 2001
 From: Agent 4 <agent-4@wozix.invalid>
 Date: Wed, 9 Dec 2026 12:41:59 -0600
-Subject: [PATCH 10/10] kernel: docs/CSEG.md, MEMMAP LC rows (lab A2-707)
+Subject: [PATCH 10/11] kernel: docs/CSEG.md, MEMMAP LC rows (lab A2-707)
 
 ---
  docs/CSEG.md   | 140 +++++++++++++++++++++++++++++++++++++++++++++++++
@@ -1442,6 +1442,262 @@ index b2f4601..ccf3082 100644
  | `$FF00-$FFFF` | 256 | main's own hardware vector page. **Not a process-style `$FFxx` stub** -- main is never entered via `JSR $FF00` or a bank-switch IRQ door; it is already "home". Holds only the 6-byte hardware vector table (`$FFFA-$FFFF`: NMI/RESET/IRQ) pointing directly into kernel code segments A-C, plus whatever cold-boot trampoline gets the LC RAM-read/write state and `curbank`/`$C073=0` initialized before the flat kernel code runs. Byte-exact stub content is task #3's deliverable; this page's *shape* (vector table only, no register-frame dance) is fixed here because main never receives the two-door trapframe protocol that process banks do |
  
  Main's LC is not counted in the flat-RAM budget below -- it is genuinely
+-- 
+2.53.0
+
+
+From 4407f645db614236c3f2375021290a1284da7a79 Mon Sep 17 00:00:00 2001
+From: Agent 6 <agent-6@wozix.invalid>
+Date: Wed, 9 Dec 2026 13:51:33 -0600
+Subject: [PATCH 11/11] kernel: gate the cutover IRQ restore behind SYS_CUTOVER
+ (A2-724 B1+B2)
+
+timer.s MAIN_IRQ_SHIM: three NOPs at the CSEG_RSTS slot replace the
+unconditional jsr CSEG_RESTST (0 extra flat bytes). SYS_CUTOVER
+patches the slot to the real jsr exactly when it installs
+CSEG_IRQWRAP, so no IRQ can call into $E0C7 before CSEG is loaded
+or read IPCELL_RD/RW without a wrapper snapshot. cutseg.s quiesce
+refusal now combines K_IBF_INUSE|K_CLSERR in one branch (the +15 B
+slot patch pushed bne :busy past the 127 B reach) and CSEG_DEC1's
+stale clear releases K_ROOWN like PRC_DEC_OBJ's :clear. docs/CSEG.md
+updates the switch, the IRQ pair, the drain wording (FILE/BLK) and
+the banked-cell note. A2-722 B1+B2 + both nits. Comment lines
+re-wrapped under Merlin's 64-char limit (check-modules).
+---
+ docs/CSEG.md          | 38 ++++++++++++++++++++++++++++----------
+ docs/KLEDGER-TABLE.md | 23 ++++++++++++-----------
+ src/kernel/cutseg.s   | 25 +++++++++++++++++++++----
+ src/kernel/timer.s    | 17 +++++++++++++----
+ 4 files changed, 74 insertions(+), 29 deletions(-)
+
+diff --git a/docs/CSEG.md b/docs/CSEG.md
+index dc4e30f..251f550 100644
+--- a/docs/CSEG.md
++++ b/docs/CSEG.md
+@@ -40,10 +40,13 @@ IRQ save/restore pair), head magic, tail magic (last bytes).
+    mid-MLI holding an io_buffer) or stale `K_CLSERR`
+    (quarantined page) -- closing under either corrupts, so
+    `ERR_AGAIN` and the operator retries after files settle.
+-3. Drain every OFT entry via `CSEG_DEC1`: `PRC_DEC_OBJ` on
+-   `OFT_FILE` (and `OFT_BLK` mark-free), shared refnums down
+-   to 0, typed-but-uncounted entries cleared without DEC
+-   (would wrap to $FF and loop). Parked files, mates, pipes
++3. Drain the ProDOS-backed OFT entries via `CSEG_DEC1`:
++   `PRC_DEC_OBJ` on `OFT_FILE` and the mark-free `OFT_BLK`,
++   shared refnums down to 0, typed-but-uncounted entries
++   cleared without DEC (would wrap to $FF and loop; the clear
++   also releases `K_ROOWN`, the A2-724 nit). Pipe and VFS
++   entries (`OFT_PIPE_R/W`, `OFT_VFS`) are not ProDOS-backed
++   and are left to their owners. Parked files, mates, pipes
+    and quarantine behave exactly as a real close, because it
+    IS the real close path. `P_OBJ` borrowed on the stack,
+    restored on every exit. A mid-loop quarantine refuses.
+@@ -51,8 +54,15 @@ IRQ save/restore pair), head magic, tail magic (last bytes).
+    pages reads clean EOF early, so length alone is not proof.
+ 5. Switch: stamp `MLI` (`SEC/LDA #MLIE_NODEV/RTS` -- the MLI
+    error contract, so post-switch callers fail clean and the
+-   machine stays diagnosable) and retarget `$FFFE`/`$03FE` at
+-   `CSEG_IRQWRAP`. `$03F2`-`$03F4` untouched. `bye` sources
++   machine stays diagnosable), retarget `$FFFE`/`$03FE` at
++   `CSEG_IRQWRAP`, and patch the shim's restore slot
++   (`timer.s CSEG_RSTS`, three NOPs) to `jsr CSEG_RESTST`
++   (A2-724 B1+B2 gate: until this store, no main-context IRQ
++   can call into the segment -- the timer arms before the
++   boot loads -- or read `IPCELL_RD/RW` without a snapshot).
++   The syscall stays masked across the whole switch sequence,
++   so the slot is never half-written. `$03F2`-`$03F4`
++   untouched. `bye` sources
+    untouched: pre-switch `bye` is verbatim; post-switch
+    `bye path` fails clean through the stamp (EMU assertion is
+    Flash-owned, step 7).
+@@ -67,16 +77,24 @@ The stack at the jump is the pure hardware frame (pha/pla
+ balanced here), so the shim's SP+4 stacked-P read still
+ discriminates BRK. No bank select anywhere: common is common.
+ `MAIN_IRQ_SHIM` jsrs `CSEG_RESTST` before any aux-touching
+-work: the stored bit selects `RAMRDAUX`/`RAMRDMAIN` and
+-`RAMWRTAUX`/`RAMWRTMAIN` (sta VALUE irrelevant -- the ADDRESS
+-selects).
++work -- but only once `SYS_CUTOVER` has patched its restore
++slot to that jsr (A2-724 gate; three NOPs until then, so
++pre-cutover IRQs never call into the segment, whose bytes at
++`$E0C7` do not exist before the boot load, and never read
++snapshot cells nothing has written): the stored bit selects
++`RAMRDAUX`/`RAMRDMAIN` and `RAMWRTAUX`/`RAMWRTMAIN` (sta
++VALUE irrelevant -- the ADDRESS selects).
+ 
+ The snapshot cells are `IPCELL_RD`/`IPCELL_RW` (`$DFFE`/`$DFFF`,
+ `inc/mm.hw.equ`): address constants into KSEG's free tail
+ (KSEG ends $DFE9, 23 B free -- the KSEG_ORG precedent, no `ds`
+ anywhere). The KSEG zero pad initializes them (zero =
+ main/main = the steady state, the safe default). KSEG growth
+-past $DFFE must relocate them.
++past $DFFE must relocate them. `$D000-$DFFF` is banked, so
++each bank holds its own pair: that is sound because the
++wrapper and its restore always run in the same bank (nothing
++between them selects `$C08x`), and because the A2-724 gate
++keeps the restore from running before any snapshot exists.
+ 
+ $C800 discipline is by omission: nothing in the segment
+ selects a bank, so the expansion-ROM window keeps whatever
+diff --git a/docs/KLEDGER-TABLE.md b/docs/KLEDGER-TABLE.md
+index 4d076e5..6ef026b 100644
+--- a/docs/KLEDGER-TABLE.md
++++ b/docs/KLEDGER-TABLE.md
+@@ -3,7 +3,7 @@
+ GENERATED by `make kledger` (scripts/kledger.py).  Do not edit: `make check-kledger` regenerates it and fails on any difference.
+ A kernel change regenerates it with one command and the diff rides in the commit.
+ 
+-Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 33697 listing rows.  Every emitted byte is attributed; the sums below equal the files on disk (scripts/kledger.py header: the exhaustiveness contract).
++Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 33723 listing rows.  Every emitted byte is attributed; the sums below equal the files on disk (scripts/kledger.py header: the exhaustiveness contract).
+ 
+ ## Sections
+ 
+@@ -11,9 +11,9 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 33697 listing rows.  Ev
+ |---|---:|---|
+ | flat | 34790 | MAUXPLAY.SYSTEM |
+ | kseg | 3049 | MAUXPLAY_KSEG (3072 B, 256-padded) |
+-| cseg | 230 | MAUXPLAY_CSEG (256 B, 256-padded) |
++| cseg | 254 | MAUXPLAY_CSEG (256 B, 256-padded) |
+ | lseg | 2045 | MAUXPLAY_LSEG (2048 B, 256-padded) |
+-| total | 40114 | |
++| total | 40138 | |
+ 
+ ## Section flat: 34790 B
+ 
+@@ -208,7 +208,8 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 33697 listing rows.  Ev
+ | 28 | src/kernel/timer.s | TIMER_PRB_MB | code |
+ | 31 | src/kernel/timer.s | TMR_INT_MB | code |
+ | 25 | src/kernel/timer.s | TIMER_ISR_MB | code |
+-| 93 | src/kernel/timer.s | MAIN_IRQ_SHIM | code |
++| 11 | src/kernel/timer.s | MAIN_IRQ_SHIM | code |
++| 82 | src/kernel/timer.s | CSEG_RSTS | code |
+ | 30 | src/kernel/timer.s | TMR_OWN_03FE | code |
+ | 1 | src/kernel/timer.s | TIMER_ISR_NOP | code |
+ | 11 | src/kernel/timer.s | TMR_ARM_NOPHK | code |
+@@ -1321,14 +1322,14 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 33697 listing rows.  Ev
+ | 242 | src/kernel/kdevblk.s | PRC_TTYGEO_SG | code |
+ | 69 | src/kernel/kdevblk.s | PCASE_MASK | code |
+ 
+-## Section cseg: 230 B
++## Section cseg: 254 B
+ 
+ ### by kind
+ 
+ | kind | bytes | share |
+ |---|---:|---:|
+-| code | 225 | 97.8% |
+-| data | 5 | 2.2% |
++| code | 249 | 98.0% |
++| data | 5 | 2.0% |
+ | storage | 0 | 0.0% |
+ | pad | 0 | 0.0% |
+ 
+@@ -1336,21 +1337,21 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 33697 listing rows.  Ev
+ 
+ | family | members | bytes | share |
+ |---|---|---:|---:|
+-| other kernel | every other src/kernel module | 230 | 100.0% |
++| other kernel | every other src/kernel module | 254 | 100.0% |
+ 
+ ### by module
+ 
+ | module | bytes | code | data | storage | pad |
+ |---|---:|---:|---:|---:|---:|
+-| src/kernel/cutseg.s | 230 | 225 | 5 | 0 | 0 |
++| src/kernel/cutseg.s | 254 | 249 | 5 | 0 | 0 |
+ 
+ ### by label (listing order)
+ 
+ | bytes | module | label | kind |
+ |---:|---|---|---|
+-| 156 | src/kernel/cutseg.s | CSEG_CUT | code |
++| 172 | src/kernel/cutseg.s | CSEG_CUT | code |
+ | 1 | src/kernel/cutseg.s | CSEG_CUT | data |
+-| 25 | src/kernel/cutseg.s | CSEG_DEC1 | code |
++| 33 | src/kernel/cutseg.s | CSEG_DEC1 | code |
+ | 17 | src/kernel/cutseg.s | CSEG_IRQWRAP | code |
+ | 27 | src/kernel/cutseg.s | CSEG_RESTST | code |
+ | 1 | src/kernel/cutseg.s | CSEG_MAGIC_HI | data |
+diff --git a/src/kernel/cutseg.s b/src/kernel/cutseg.s
+index cf16471..0871fda 100644
+--- a/src/kernel/cutseg.s
++++ b/src/kernel/cutseg.s
+@@ -64,9 +64,10 @@ CSEG_CUT
+ * -- closing under either corrupts, so ERR_AGAIN and let the
+ * -- operator retry after the files settle.
+             lda   K_IBF_INUSE
+-            bne   :busy
+-            lda   K_CLSERR
+-            bne   :busy
++            ora   K_CLSERR               ;A2-724: one test, one
++            beq   :worldok                ;branch -- busy is far
++:busyfar    jmp   :busy                  ;past the 127 B reach
++:worldok
+ * -- P_OBJ is the caller's; the loop below borrows it (saved
+ * -- on the stack, restored on every exit -- :qabort pops it
+ * -- back first, :badimg runs after it is already restored).
+@@ -128,6 +129,19 @@ CSEG_CUT
+             sta   $03FE
+             lda   #>CSEG_IRQWRAP
+             sta   $03FF
++* -- A2-724 (B1+B2): arm the shim's restore slot now that the
++* -- wrapper owns $FFFE. The bytes there were NOPs (timer.s
++* -- CSEG_RSTS); this is the only place they are patched, and
++* -- the syscall stays masked across it (no cli anywhere in
++* -- this file), so an interrupt can never catch the slot
++* -- half-written. Pre-cutover IRQs therefore reach neither
++* -- $E0C7 (no CSEG yet at boot) nor uninitialized IPCELLs.
++            lda   #$20                    ;JSR
++            sta   CSEG_RSTS
++            lda   #<CSEG_RESTST
++            sta   CSEG_RSTS+1
++            lda   #>CSEG_RESTST
++            sta   CSEG_RSTS+2
+             stz   K_NOSWITCH
+             lda   #0
+             jmp   PRC_RET_OK_A
+@@ -171,7 +185,10 @@ CSEG_DEC1   lda   OFT_REFCNT,x
+             sta   OFT_PIPE,x              ;own :clear cell set
+             sta   OFT_REFNUM,x
+             sta   OFT_IOBUF,x
+-            clc
++            cpx   K_ROOWN                 ;A2-724 N2: and the
++            bne   :sdone                  ;RO-owner release the
++            sta   K_ROOWN                 ;real :clear also does
++:sdone      clc
+             rts
+ 
+ * -- CSEG_IRQWRAP -- $FFFE target after the switch (and the
+diff --git a/src/kernel/timer.s b/src/kernel/timer.s
+index e0d78ce..a415e84 100644
+--- a/src/kernel/timer.s
++++ b/src/kernel/timer.s
+@@ -423,12 +423,21 @@ MAIN_IRQ_SHIM
+                                               ;SP+4
+             and   #$10
+             bne   :brkpark
+-* -- A2-707: restore the interrupted context's RAMRD/RAMWRT
+-* -- (cutseg.s CSEG_RESTST, playtest.s only; every other
+-* -- manifest links procdevs.s's plain-rts twin) BEFORE any
++* -- A2-724 (B1+B2): the restore is GATED -- three NOPs here,
++* -- patched to `jsr CSEG_RESTST` by SYS_CUTOVER exactly when
++* -- it installs CSEG_IRQWRAP (cutseg.s). The timer is armed
++* -- (TIMER_PROBE) before the boot segment loads, so an
++* -- unconditional call would JSR into LC-common $E0C7 before
++* -- CSEG exists (that was the A2-722 boot halt), and a
++* -- pre-switch restore would read uninitialized/bank-wrong
++* -- IPCELL bytes. Zero extra flat bytes: the slot replaces
++* -- the old jsr 1:1. Post-cutover this restores the
++* -- interrupted context's RAMRD/RAMWRT before any
+ * -- aux-touching work below, so a tick landing mid-Bank-59
+ * -- (I=0) resumes the copy path with its mapping intact.
+-            jsr   CSEG_RESTST
++CSEG_RSTS   nop
++            nop
++            nop
+             jsr   K_SERIRQ_CL     ;apple2-lab 0005: a 6551 IRQ
+             bcs   :c800           ;SSC alone; reclaim C800
+             lda   K_TIMER_MODE
 -- 
 2.53.0
 
