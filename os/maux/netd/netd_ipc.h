@@ -24,33 +24,48 @@
 #ifndef MAUX_NETD_NETD_IPC_H
 #define MAUX_NETD_NETD_IPC_H
 
-#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/stat.h>
+#include <unistd.h>
 
 #include "ipv4_core.h"
 
-/* ---- the state directory (A2-683) ----
- * The playground card boots from the *read-only* ProDOS play volume, so
- * mkdir("/var") fails there with EROFS and every conf/stat/req/tap write
- * fails with it -- netd could not even publish the config the tools probe for,
- * which is why they all silently took the gateway path. The state therefore
- * lives in the first candidate directory that exists or can be created: the
- * Minix volume the card mounts at /mnt/MINIX is the writable one, and on a
- * host the first candidate wins so the paths stay /var/run/<name>. */
+/* ---- the state directory (A2-683/A2-684) ----
+ * The state has to live where the *kernel's* VFS can create a file, and no
+ * other test will do:
+ *
+ *   - mkdir() is a raw ProDOS MLI call (sdk/maux/common/fs.c), so it happily
+ *     creates /var/run on the play volume;
+ *   - the same volume is mounted through the read-only ProDOS filesystem
+ *     (os/maux/vfs/prodos_ro.c), so open(O_CREAT) on it fails -- which is why
+ *     netd could create its own run directory, report no error at all, and
+ *     still leave the tools with no netd.conf to find (A2-683: the tools all
+ *     silently took the gateway path instead).
+ *
+ * So probe with the operation that has to work: create a marker file. The
+ * Minix volume the card mounts at /mnt/MINIX is the writable one, and the
+ * playground card stages <vol>/var/run there. On a host the first candidate
+ * wins and the paths stay /var/run/<name>. */
 #define NETD_STATE_DIRS "/var/run", "/mnt/MINIX/var/run"
 
 static inline const char *netd_state_dir(void)
 {
     static const char *dirs[] = { NETD_STATE_DIRS };
     static int cached = -1;
+    char probe[96];
     unsigned i;
 
     if (cached >= 0)
         return dirs[cached];
     for (i = 0; i < sizeof dirs / sizeof dirs[0]; i++) {
-        if (mkdir(dirs[i], 0755) == 0 || errno == EEXIST) {
+        int fd;
+        if (snprintf(probe, sizeof probe, "%s/.netd", dirs[i]) >=
+                    (int)sizeof probe)
+            continue;
+        fd = open(probe, O_WRONLY | O_CREAT | O_APPEND, 0600);
+        if (fd >= 0) {
+            close(fd);
             cached = (int)i;
             break;
         }

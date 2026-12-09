@@ -12,6 +12,9 @@
  *
  * -n <rounds> stops after that many read timeouts/rounds, which is what the
  * host loopback test uses; without it the daemon runs until it is killed.
+ * There is deliberately no self-detach flag: a `-b` that forked and returned
+ * in the parent made msh report "oom" before the smoke ran a single tool
+ * (A2-684 run 3), so the daemon is started by the shell instead.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -46,12 +49,11 @@ static unsigned long tap_lines;
  * an existing directory reports MLI_DUPLICATE, which is ignored. */
 static void ensure_run_dir(void)
 {
-    /* The state directory's parent chain has to exist before the macros can
-     * resolve to it: the ProDOS root is read-only, so the writable volume is
-     * the Minix one (/mnt/MINIX/var/run). netd_state_dir() creates the leaf. */
-    (void)mkdir("/mnt/MINIX/var", 0755);
-    (void)mkdir("/var", 0755);
-    (void)mkdir("/var/run", 0755);
+    /* The directory itself is staged on the card's writable Minix volume;
+     * this only resolves (and caches) which candidate the VFS can create a
+     * file in. mkdir() must not be used for this: it is a ProDOS MLI call,
+     * so it succeeds on the read-only ProDOS play volume and hides the
+     * difference that kept every state write failing silently (A2-684). */
     (void)netd_state_dir();
 }
 
@@ -296,7 +298,10 @@ int main(int argc, char **argv)
         n = netd_stat_format(&nstat, text, sizeof text);
         if (n > 0)
             write_file(NETD_STAT_PATH, text, n);
-        if (readymask <= 0) {
+        if (nread <= 0) {
+            /* Count a round whenever no byte moved -- a poll timeout, or a
+             * read that returned 0. The latter would otherwise spin: a
+             * readable fd that keeps returning 0 never lets -n finish. */
             if (rounds < 0)
                 break;                 /* nothing to wait for; let the caller loop */
             if (++round >= rounds)

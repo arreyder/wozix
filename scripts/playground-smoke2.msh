@@ -25,6 +25,10 @@ case "$out" in
     *) ok netd.probe ;;
 esac
 
+# A2-684: `&` starts a netd that opens the device and polls, but never sends;
+# a -b self-detach that forked instead made msh report "oom" before any tool
+# ran, so the shell's background operator stays and the daemon's liveness is
+# scored by netd.req below.
 netd -t -n 100000 &
 ok netd
 
@@ -35,11 +39,15 @@ sleep 3
 # /var/run/netd.conf, and netd writes /var/run/netd.stat every round. Both must
 # be there, or the tools silently take the gateway path (net.c's client
 # framing) that a SLIP peer cannot answer.
-out=$(cat /var/run/netd.conf 2>&1)
+# The state lives where the kernel's VFS can create a file: /var/run on a
+# writable boot volume, else the card's Minix volume (A2-684).
+out=$(cat /mnt/MINIX/var/run/netd.conf 2>&1)
+case "$out" in *"cannot open"*) out=$(cat /var/run/netd.conf 2>&1) ;; esac
 echo "--- netd.conf ---"; echo "$out"
 chk netd.conf "$out" "ip 10.77.0.2"
 
-out=$(cat /var/run/netd.stat 2>&1)
+out=$(cat /mnt/MINIX/var/run/netd.stat 2>&1)
+case "$out" in *"cannot open"*) out=$(cat /var/run/netd.stat 2>&1) ;; esac
 echo "--- netd.stat ---"; echo "$out"
 chk netd.stat "$out" "rx_packets"
 
@@ -59,6 +67,12 @@ chk nslookup "$out" "127.0.0.1"
 
 run a2dump -c 2
 chk a2dump "$out" "RX"
+
+# netd truncates /var/run/netd.req after it queues a request, so a request
+# still sitting there means the daemon never ran (A2-684).
+out=$(cat /mnt/MINIX/var/run/netd.req 2>&1)
+echo "--- netd.req ---"; echo "$out"
+case "$out" in *cannot*|*ping*|*udp*) bad netd.req "$out" ;; *) ok netd.req ;; esac
 
 run linkmon -b -n 1
 chk linkmon "$out" "maux link"

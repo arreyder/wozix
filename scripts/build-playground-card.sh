@@ -143,6 +143,13 @@ printf 'hello from the playground card\n' > "$O/hello.txt"
 "$A2MINIX" mkfs -2 -n 30 -i 512 -z 8192 "$UNIT2" >>"$LOG" 2>&1
 "$A2MINIX" mkdir "$UNIT2" /demo >>"$LOG" 2>&1
 "$A2MINIX" mkdir "$UNIT2" /bin >>"$LOG" 2>&1
+# A2-684: netd's state directory. The ProDOS play volume is mounted through
+# the read-only ProDOS filesystem, so open(O_CREAT) fails there and netd's
+# conf/stat/req/tap can only live on this writable Minix volume, which the
+# kernel mounts at /mnt/MINIX. mkdir is a ProDOS MLI call and cannot make a
+# Minix directory, so the image has to carry it.
+"$A2MINIX" mkdir "$UNIT2" /var >>"$LOG" 2>&1
+"$A2MINIX" mkdir "$UNIT2" /var/run >>"$LOG" 2>&1
 "$A2MINIX" put "$UNIT2" "$O/demo.txt" /demo/README --mode 0644 >>"$LOG" 2>&1
 "$A2MINIX" put "$UNIT2" "$O/hello.txt" /HELLO --mode 0644 >>"$LOG" 2>&1
 # A2-645: deterministic 20 KiB payload (bytes 0..255 repeating) instead

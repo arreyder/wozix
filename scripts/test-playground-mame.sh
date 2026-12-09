@@ -278,7 +278,7 @@ for name in clear hostname lsslot lsblk sscstat ramtest blkbench mktemp banner \
     [[ $ONLY == 2 ]] && continue
     score "$name" "$T1" SMOKE1
 done
-for name in netd netd.probe netd.conf netd.stat ifconfig route ping nslookup a2dump linkmon rw rw-rm; do
+for name in netd netd.probe netd.conf netd.stat netd.req ifconfig route ping nslookup a2dump linkmon rw rw-rm; do
     [[ $ONLY == 1 ]] && continue
     score "$name" "$T2" SMOKE2
 done
