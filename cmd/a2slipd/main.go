@@ -1,0 +1,88 @@
+// a2slipd is the host bridge for Native IP-over-Serial (A2-664).
+//
+//	a2slipd -listen 127.0.0.1:9000            # MAME -sl2 ssc -bitb socket.127.0.0.1:9000
+//	a2slipd -dev /dev/ttyUSB0                 # a real serial link
+//	a2slipd -listen ... -pcap /tmp/slip.pcap  # raw-IP capture
+//
+// It speaks the Apple's exact framing (internal/slipbridge) and RFC 1144
+// compression (internal/vjhc), and is a zero-root IPv4 peer: it answers ICMP
+// Echo and UDP port 7 and resolves UDP port 53 with Go's resolver.
+package main
+
+import (
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"os"
+	"os/signal"
+	"syscall"
+)
+
+func main() {
+	listen := flag.String("listen", "", "TCP address to listen on (host:port)")
+	dev := flag.String("dev", "", "serial device or FIFO to open instead")
+	pcapFile := flag.String("pcap", "", "write a raw-IP pcap here")
+	peerAddr := flag.String("peer", "198.51.100.1", "our address (the gateway)")
+	appleAddr := flag.String("ip", "198.51.100.2", "the Apple's address")
+	mtu := flag.Int("mtu", 576, "link MTU (240..576)")
+	flag.Parse()
+
+	if *listen == "" && *dev == "" {
+		fmt.Fprintln(os.Stderr, "a2slipd: give -listen <host:port> or -dev <path>")
+		flag.Usage()
+		os.Exit(2)
+	}
+	peer := net.ParseIP(*peerAddr).To4()
+	apple := net.ParseIP(*appleAddr).To4()
+	if peer == nil || apple == nil {
+		fmt.Fprintln(os.Stderr, "a2slipd: -peer and -ip must be IPv4 addresses")
+		os.Exit(2)
+	}
+	cfg := slipbridgeConfig(peer, apple, *mtu, *pcapFile)
+	p := slipbridgeNew(cfg)
+
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		<-sig
+		s := p.Stats()
+		fmt.Fprintf(os.Stderr, "a2slipd: frames=%d rx=%d tx=%d crc=%d dropped=%d icmp=%d/%d udp=%d/%d dns=%d vj=%d/%d\n",
+			s.Frames, s.RXPackets, s.TXPackets, s.CRCErrors, s.Dropped, s.ICMPIn, s.ICMPOut,
+			s.UDPIn, s.UDPOut, s.DNSIn, s.VJCompressed, s.VJUncompressed)
+		os.Exit(0)
+	}()
+
+	if *dev != "" {
+		f, err := os.OpenFile(*dev, os.O_RDWR, 0)
+		if err != nil {
+			log.Fatalf("a2slipd: open %s: %v", *dev, err)
+		}
+		log.Printf("a2slipd: bridging %s as %s <-> %s", *dev, peer, apple)
+		if err := serveBridge(f, p); err != nil && err != io.EOF {
+			log.Fatalf("a2slipd: %v", err)
+		}
+		return
+	}
+
+	ln, err := net.Listen("tcp", *listen)
+	if err != nil {
+		log.Fatalf("a2slipd: listen %s: %v", *listen, err)
+	}
+	log.Printf("a2slipd: listening on %s as %s <-> %s", ln.Addr(), peer, apple)
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			log.Printf("a2slipd: accept: %v", err)
+			continue
+		}
+		go func() {
+			log.Printf("a2slipd: %s connected", c.RemoteAddr())
+			if err := serveBridge(c, p); err != nil && err != io.EOF {
+				log.Printf("a2slipd: %s: %v", c.RemoteAddr(), err)
+			}
+			_ = c.Close()
+		}()
+	}
+}

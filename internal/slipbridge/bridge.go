@@ -1,0 +1,391 @@
+package slipbridge
+
+import (
+	"encoding/binary"
+	"errors"
+	"io"
+	"net"
+	"time"
+
+	"apple2-lab/internal/vjhc"
+)
+
+// Protocol numbers and well-known ports the peer answers.
+const (
+	ProtoICMP = 1
+	ProtoUDP  = 17
+
+	ICMPEcho      = 8
+	ICMPEchoReply = 0
+
+	UDPEcho = 7
+	UDPDNS  = 53
+)
+
+// Resolver turns a DNS name into addresses. The default uses Go's resolver;
+// tests inject a mock so nothing touches the network.
+type Resolver func(name string) ([]net.IP, error)
+
+// Config is the zero-root peer's setup: the Apple's address, our address, the
+// link MTU, an optional resolver and an optional pcap writer.
+type Config struct {
+	IP       net.IP
+	Peer     net.IP
+	MTU      int
+	Resolver Resolver
+	Pcap     io.Writer
+}
+
+// Stats are the counters a2slipd prints and the tests assert on.
+type Stats struct {
+	Frames                                  uint64
+	RXPackets, TXPackets, RXBytes, TXBytes  uint64
+	CRCErrors, Dropped, Bad                 uint64
+	ICMPIn, ICMPOut, UDPIn, UDPOut, DNSIn   uint64
+	VJCompressed, VJUncompressed            uint64
+}
+
+// Peer is the host-side IPv4 peer: it decompresses what the Apple sends,
+// answers ICMP Echo and UDP port 7, resolves UDP port 53 with the Go resolver,
+// and builds the datagrams it sends back. No root, no TUN device.
+type Peer struct {
+	cfg    Config
+	decomp *vjhc.Decompressor
+	stats  Stats
+	pcapHd bool
+}
+
+// New builds a peer. A nil resolver falls back to net.DefaultResolver.
+func New(cfg Config) *Peer {
+	if cfg.IP == nil {
+		cfg.IP = net.IPv4(10, 77, 0, 2)
+	}
+	if cfg.Peer == nil {
+		cfg.Peer = net.IPv4(10, 77, 0, 1)
+	}
+	if cfg.MTU < 240 || cfg.MTU > 576 {
+		cfg.MTU = 576
+	}
+	if cfg.Resolver == nil {
+		cfg.Resolver = func(name string) ([]net.IP, error) {
+			return net.DefaultResolver.LookupIP(nil, "ip4", name)
+		}
+	}
+	return &Peer{cfg: cfg, decomp: &vjhc.Decompressor{}}
+}
+
+// Stats returns a snapshot of the counters.
+func (p *Peer) Stats() Stats { return p.stats }
+
+// LinkError tells the decompressor a frame was lost (CRC/length), which makes
+// it toss compressed packets until an uncompressed one resynchronises it.
+func (p *Peer) LinkError() {
+	p.decomp.LinkError()
+	p.stats.CRCErrors++
+}
+
+// Route is the next hop for dst: dst itself on-link, else the peer/gateway.
+func (p *Peer) Route(dst net.IP) net.IP {
+	d := dst.To4()
+	if d == nil {
+		return p.cfg.Peer
+	}
+	if d.Equal(p.cfg.IP) || (d[0] == p.cfg.IP[0] && d[1] == p.cfg.IP[1] && d[2] == p.cfg.IP[2]) {
+		return d
+	}
+	return p.cfg.Peer
+}
+
+// Decompress is the VJHC step Handle performs, exposed so a test can assert the
+// round trip on a payload the peer would not otherwise answer.
+func (p *Peer) Decompress(typ byte, body []byte) ([]byte, error) {
+	out, err := p.decomp.Decompress(typ, body)
+	if err != nil {
+		p.stats.Dropped++
+		return nil, err
+	}
+	if typ == TypeUncompTCP {
+		p.stats.VJUncompressed++
+	} else if typ == TypeCompTCP {
+		p.stats.VJCompressed++
+	}
+	return out, nil
+}
+
+// Handle takes one decoded link frame and returns the reply frame, if any.
+func (p *Peer) Handle(typ byte, body []byte) (byte, []byte, bool) {
+	var pkt []byte
+
+	p.stats.Frames++
+	switch typ {
+	case TypeCredit:
+		return 0, nil, false
+	case TypeIPv4:
+		pkt = append([]byte(nil), body...)
+	case TypeCompTCP, TypeUncompTCP:
+		out, err := p.Decompress(typ, body)
+		if err != nil {
+			return 0, nil, false
+		}
+		pkt = out
+	default:
+		p.stats.Dropped++
+		return 0, nil, false
+	}
+
+	p.stats.RXPackets++
+	p.stats.RXBytes += uint64(len(pkt))
+	p.writePcap(pkt)
+
+	reply, ok := p.ip4(pkt)
+	if !ok {
+		return 0, nil, false
+	}
+	p.stats.TXPackets++
+	p.stats.TXBytes += uint64(len(reply))
+	p.writePcap(reply)
+	return TypeIPv4, reply, true
+}
+
+// ip4 validates a datagram and answers it when we have something to say.
+func (p *Peer) ip4(pkt []byte) ([]byte, bool) {
+	if len(pkt) < 20 || pkt[0]>>4 != 4 {
+		p.stats.Bad++
+		return nil, false
+	}
+	hl := int(pkt[0]&0x0F) * 4
+	if hl < 20 || hl > len(pkt) {
+		p.stats.Bad++
+		return nil, false
+	}
+	tot := int(binary.BigEndian.Uint16(pkt[2:4]))
+	if tot < hl || tot > len(pkt) {
+		p.stats.Bad++
+		return nil, false
+	}
+	if vjhc.IPChecksum(pkt[:hl]) != 0 {
+		p.stats.Bad++
+		return nil, false
+	}
+	if binary.BigEndian.Uint16(pkt[6:8])&0x3FFF != 0 {
+		p.stats.Dropped++ // fragments are not reassembled here
+		return nil, false
+	}
+	src := net.IP(pkt[12:16])
+	dst := net.IP(pkt[16:20])
+
+	switch pkt[9] {
+	case ProtoICMP:
+		ic := pkt[hl:tot]
+		if len(ic) < 8 || ic[0] != ICMPEcho {
+			p.stats.Dropped++
+			return nil, false
+		}
+		p.stats.ICMPIn++
+		reply := make([]byte, len(ic))
+		copy(reply, ic)
+		reply[0] = ICMPEchoReply
+		binary.BigEndian.PutUint16(reply[2:4], 0)
+		binary.BigEndian.PutUint16(reply[2:4], checksum(reply))
+		out, ok := p.build(src, dst, ProtoICMP, reply)
+		if ok {
+			p.stats.ICMPOut++
+		}
+		return out, ok
+	case ProtoUDP:
+		u := pkt[hl:tot]
+		if len(u) < 8 {
+			p.stats.Dropped++
+			return nil, false
+		}
+		if !udpOK(src, dst, u) {
+			p.stats.Bad++
+			return nil, false
+		}
+		dport := binary.BigEndian.Uint16(u[2:4])
+		sport := binary.BigEndian.Uint16(u[0:2])
+		switch {
+		case dport == UDPEcho:
+			p.stats.UDPIn++
+			payload := u[8:]
+			out, ok := p.udp(src, dport, sport, payload)
+			if ok {
+				p.stats.UDPOut++
+			}
+			return out, ok
+		case dport == UDPDNS:
+			p.stats.UDPIn++
+			p.stats.DNSIn++
+			reply := p.dns(u[8:])
+			if reply == nil {
+				return nil, false
+			}
+			out, ok := p.udp(src, 53, sport, reply)
+			if ok {
+				p.stats.UDPOut++
+			}
+			return out, ok
+		default:
+			p.stats.UDPIn++
+			p.stats.Dropped++
+			return nil, false
+		}
+	}
+	p.stats.Dropped++
+	return nil, false
+}
+
+// dns answers an A query from the configured resolver. A failure becomes
+// NXDOMAIN-shaped (rcode 3) so the Apple's nslookup can report it.
+func (p *Peer) dns(msg []byte) []byte {
+	q, ok := ParseQuery(msg)
+	if !ok {
+		return nil
+	}
+	addrs, err := p.cfg.Resolver(q.Name)
+	if err != nil || len(addrs) == 0 {
+		return BuildReply(q, nil, 3)
+	}
+	return BuildReply(q, addrs, 0)
+}
+
+// build writes an IPv4 header for payload, from src to dst (addresses swapped
+// for a reply, which is what the callers pass).
+func (p *Peer) build(to, from net.IP, proto byte, payload []byte) ([]byte, bool) {
+	total := 20 + len(payload)
+	if total > p.cfg.MTU {
+		return nil, false
+	}
+	out := make([]byte, total)
+	out[0] = 0x45
+	binary.BigEndian.PutUint16(out[2:4], uint16(total))
+	out[4], out[5] = 0, 1
+	binary.BigEndian.PutUint16(out[6:8], 0)
+	out[8] = 64
+	out[9] = proto
+	copy(out[12:16], from.To4())   /* source */
+	copy(out[16:20], to.To4())     /* destination */
+	binary.BigEndian.PutUint16(out[10:12], checksum(out[:20]))
+	copy(out[20:], payload)
+	return out, true
+}
+
+// udp sends a datagram to the Apple: srcPort is the port we send from (the
+// request's destination port) and dstPort is the request's source port.
+func (p *Peer) udp(dst net.IP, srcPort, dstPort uint16, payload []byte) ([]byte, bool) {
+	udp := make([]byte, 8+len(payload))
+	binary.BigEndian.PutUint16(udp[0:2], srcPort)
+	binary.BigEndian.PutUint16(udp[2:4], dstPort)
+	binary.BigEndian.PutUint16(udp[4:6], uint16(len(udp)))
+	copy(udp[8:], payload)
+	c := udpChecksum(p.cfg.Peer, dst, udp)
+	if c == 0 {
+		c = 0xFFFF
+	}
+	binary.BigEndian.PutUint16(udp[6:8], c)
+	return p.build(dst, p.cfg.Peer, ProtoUDP, udp)
+}
+
+func checksum(b []byte) uint16 {
+	var s uint32
+	i := 0
+	for ; i+1 < len(b); i += 2 {
+		s += uint32(b[i])<<8 | uint32(b[i+1])
+	}
+	if i < len(b) {
+		s += uint32(b[i]) << 8
+	}
+	for s>>16 != 0 {
+		s = s&0xFFFF + s>>16
+	}
+	return ^uint16(s)
+}
+
+func udpChecksum(src, dst net.IP, udp []byte) uint16 {
+	var s uint32
+	a := src.To4()
+	b := dst.To4()
+	s += uint32(a[0])<<8 | uint32(a[1])
+	s += uint32(a[2])<<8 | uint32(a[3])
+	s += uint32(b[0])<<8 | uint32(b[1])
+	s += uint32(b[2])<<8 | uint32(b[3])
+	s += ProtoUDP
+	s += uint32(len(udp))
+	i := 0
+	for ; i+1 < len(udp); i += 2 {
+		s += uint32(udp[i])<<8 | uint32(udp[i+1])
+	}
+	if i < len(udp) {
+		s += uint32(udp[i]) << 8
+	}
+	for s>>16 != 0 {
+		s = s&0xFFFF + s>>16
+	}
+	return ^uint16(s)
+}
+
+// udpOK verifies the datagram: the 1's-complement sum over the pseudo-header
+// plus the UDP header (its checksum field included) must fold to zero. A zero
+// checksum field means "not computed" and is accepted, matching RFC 768.
+func udpOK(src, dst net.IP, udp []byte) bool {
+	if binary.BigEndian.Uint16(udp[6:8]) == 0 {
+		return true
+	}
+	return udpChecksum(src, dst, udp) == 0
+}
+
+// writePcap appends one raw-IP record when a pcap writer is configured.
+func (p *Peer) writePcap(pkt []byte) {
+	if p.cfg.Pcap == nil {
+		return
+	}
+	if !p.pcapHd {
+		hdr := make([]byte, 24)
+		binary.LittleEndian.PutUint32(hdr[0:4], 0xa1b2c3d4)
+		binary.LittleEndian.PutUint16(hdr[4:6], 2)
+		binary.LittleEndian.PutUint16(hdr[6:8], 4)
+		binary.LittleEndian.PutUint32(hdr[16:20], 65535)
+		binary.LittleEndian.PutUint32(hdr[20:24], 101) // LINKTYPE_RAW
+		_, _ = p.cfg.Pcap.Write(hdr)
+		p.pcapHd = true
+	}
+	now := time.Now()
+	rec := make([]byte, 16, 16+len(pkt))
+	binary.LittleEndian.PutUint32(rec[0:4], uint32(now.Unix()))
+	binary.LittleEndian.PutUint32(rec[4:8], uint32(now.Nanosecond()/1000))
+	binary.LittleEndian.PutUint32(rec[8:12], uint32(len(pkt)))
+	binary.LittleEndian.PutUint32(rec[12:16], uint32(len(pkt)))
+	rec = append(rec, pkt...)
+	_, _ = p.cfg.Pcap.Write(rec)
+}
+
+// Serve decodes a byte stream, hands frames to the peer and writes the replies
+// back. It is what both the TCP listener and the serial device use.
+func Serve(rw io.ReadWriter, p *Peer) error {
+	dec := &Decoder{}
+	buf := make([]byte, 1024)
+	for {
+		n, err := rw.Read(buf)
+		for i := 0; i < n; i++ {
+			typ, body, ferr := dec.Feed(buf[i])
+			switch {
+			case ferr == ErrBadFrame:
+				p.LinkError()
+			case ferr != nil:
+				return ferr
+			case body != nil:
+				if outType, reply, ok := p.Handle(typ, body); ok {
+					if _, werr := rw.Write(Encode(outType, reply)); werr != nil {
+						return werr
+					}
+				}
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		}
+	}
+}

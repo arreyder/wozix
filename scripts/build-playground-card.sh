@@ -30,7 +30,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 stage_preflight_env "$ROOT" || exit 1
 
 STAGE=0
-LABEL="A2-656 M6 tools + service + observability + diagnostics pack + mktemp/libtui on the Phase 3a RW line (b59 0001-0009)"
+LABEL="A2-664 M6 tools + service + observability + diagnostics pack + mktemp/libtui on the Phase 3a RW line (b59 0001-0009)"
 while [ $# -gt 0 ]; do
     case "$1" in
     --stage-only) STAGE=1 ;;
@@ -59,7 +59,7 @@ say() { echo "$@" | tee -a "$LOG"; }
 # conformance programs (which are not things to run from a playground prompt).
 # The build loop is tolerant: a tool that will not build is recorded as excluded
 # rather than failing the card (A2-641 item 1).
-TOOLS="anc awk base64 bsort cbank cc cdiag dmesg evi free hexdump httpget inetd iostat iotop less logger motd msh netstat nget pdcp ping pkg rgrep seq service stat sysmon tac tar telnet timesync top ups uptime utime viaprobe vidmode vmstat host hostname lsslot lsblk nc sscstat ramtest blkbench mktemp tuidemo jq bc"
+TOOLS="anc awk base64 bsort cbank cc cdiag dmesg evi free hexdump httpget inetd iostat iotop less logger motd msh netstat nget pdcp ping pkg rgrep seq service stat sysmon tac tar telnet timesync top ups uptime utime viaprobe vidmode vmstat host hostname lsslot lsblk nc sscstat ramtest blkbench mktemp tuidemo jq bc netd ifconfig route nslookup a2dump"
 EXCLUDE="bankbench cattest cfile chello cmemstress cpipeleak cpipeatom cpoll cposix cposix2 cproc cstdio ctcp ctrunc"
 
 say "== 1. patched kernel (third_party/patches/maux) =="
@@ -184,7 +184,8 @@ MAUX PLAYGROUND CARD  (A2-641)
 
 unit 1  the patched maux play volume: the M6 tools in BIN/, the BSD service
         manager in BIN/SERVICE with ETC/RC.CONF + ETC/RC.BSD, utime/iotop,
-        the diagnostics pack, and the /etc/hosts sample in ETC/HOSTS.
+        the diagnostics pack, the /etc/hosts sample in ETC/HOSTS, and the
+        Native IP-over-Serial set (BIN/NETD + IFCONFIG/ROUTE/NSLOOKUP/A2DUMP).
 unit 2  a Minix v2 volume, mounted read-write at /mnt/MINIX (Phase 3a):
         /HELLO, /demo/README, /bin/{indirect.bin (>7 blocks), notes.txt, hello.txt}
 
@@ -250,6 +251,17 @@ WHAT TO TRY
   echo '{"a":[1,2,3]}' | jq -c '.a[1]'
   bc                          a small calculator: `2^10`, `scale=4; 1/3`,
                               `sqrt(2)`; reads stdin, one expression per line
+
+  netd -d /dev/ttya0 -t      the IP-over-serial daemon (normally started by
+                              the host: play-maux.sh playground --slip)
+  ifconfig                    show sl0: address, counters, VJHC ratio
+  ifconfig sl0 10.77.0.2 netmask 255.255.255.0 mtu 576
+  route                       the on-link subnet and the default gateway
+  route add default gw 10.77.0.1
+  ping 10.77.0.1              the peer answers echo (find ping in BIN)
+  nslookup example.com        an A query; the host bridge resolves it
+  a2dump -c 10                the last captured datagrams, one line each
+                              (needs `netd -t` to capture)
 TXT
 "$ACX" import -f -d "$UNIT1" --raw -t BIN -a 0x1000 -n README "$O/README" >/dev/null
 say "  README staged on unit 1 ($(stat -c %s "$O/README") B)"
