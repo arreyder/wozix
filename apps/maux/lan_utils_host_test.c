@@ -47,10 +47,10 @@ static int loopback_http(const char *resp, char *body, unsigned bodycap, int *st
 {
     struct sockaddr_in a;
     socklen_t alen = sizeof a;
-    int ls, c, cport, r, blen = 0, hdrdone = 0;
+    int ls, c, cport, r, blen = 0;
+    lan_hdrscan_t scan;
     static char hdr[LAN_HDR_MAX];
     static char buf[512];
-    unsigned hlen = 0;
     pid_t pid;
 
     ls = socket(AF_INET, SOCK_STREAM, 0);
@@ -92,29 +92,20 @@ static int loopback_http(const char *resp, char *body, unsigned bodycap, int *st
         return -1;
     }
     *status = -1;
+    lan_hdrscan_init(&scan, hdr, sizeof hdr - 1);
     while ((r = (int)recv(c, buf, sizeof buf, 0)) > 0) {
-        int j = 0;
-        if (!hdrdone) {
-            while (j < r) {
-                if (hlen < sizeof hdr)
-                    hdr[hlen] = buf[j];
-                ++hlen;
-                ++j;
-                if (hlen >= 4 && hdr[hlen - 4] == '\r' && hdr[hlen - 3] == '\n' &&
-                    hdr[hlen - 2] == '\r' && hdr[hlen - 1] == '\n') {
-                    hdr[hlen < sizeof hdr ? hlen : sizeof hdr - 1] = '\0';
-                    *status = lan_http_status(hdr);
-                    hdrdone = 1;
-                    break;
-                }
+        unsigned used = 0, j = 0;
+        if (!scan.done) {
+            if (lan_hdrscan_feed(&scan, (const unsigned char *)buf, (unsigned)r, &used) == 1) {
+                hdr[scan.hlen] = '\0';
+                *status = lan_http_status(hdr);
+                j = used;
+            } else {
+                continue;
             }
-            if (hdrdone && j < r)
-                while (j < r && (unsigned)blen + 1 < bodycap)
-                    body[blen++] = buf[j++];
-        } else {
-            while (j < r && (unsigned)blen + 1 < bodycap)
-                body[blen++] = buf[j++];
         }
+        while (j < (unsigned)r && (unsigned)blen + 1 < bodycap)
+            body[blen++] = buf[j++];
     }
     close(c);
     waitpid(pid, 0, 0);
@@ -185,26 +176,113 @@ int main(void)
               status == 404 && strcmp(body, "oops") == 0,
           "loopback HTTP 404 split");
 
-    /* Oversized / unterminated headers fail closed with no OOB read. */
+    /* A2-728 streaming scanner: oversized headers stream/discard past
+     * the capture cap; terminator found at any chunk split; LFLF too. */
     {
         char hdr[LAN_HDR_MAX];
-        unsigned hlen = 0, j = 0;
-        char big[600];
-        int rc;
-        memset(big, 'x', sizeof big);
-        rc = lan_head_scan(big, sizeof big, &j, hdr, &hlen, sizeof hdr);
-        check(rc == -1, "oversized header (600 B, no terminator) fails closed");
-        check(hlen <= sizeof hdr, "accumulated header length stays in the buffer");
+        lan_hdrscan_t scan;
+        unsigned used = 0, off, split;
+        int rc, all_ok;
 
-        hlen = 0; j = 0;
-        memcpy(big + 560, "\r\n\r\n", 4);   /* terminator past the 512 B cap */
-        rc = lan_head_scan(big, sizeof big, &j, hdr, &hlen, sizeof hdr);
-        check(rc == -1, "terminator beyond the 512 B cap fails closed");
+        /* normal header, one shot */
+        lan_hdrscan_init(&scan, hdr, sizeof hdr - 1);
+        rc = lan_hdrscan_feed(&scan, (const unsigned char *)"HTTP/1.1 200 OK\r\n\r\nbody", 23, &used);
+        check(rc == 1 && scan.hlen == 19 && used == 19 &&
+                  strncmp(hdr, "HTTP/1.1 200 OK\r\n\r\n", 19) == 0,
+              "hdrscan normal header; body offset reported");
 
-        hlen = 0; j = 0;
-        rc = lan_head_scan("HTTP/1.1 200 OK\r\n\r\nbody", 23, &j, hdr, &hlen, sizeof hdr);
-        check(rc == 1 && hlen == 19 && strncmp(hdr, "HTTP/1.1 200 OK\r\n\r\n", 19) == 0,
-              "normal header scanned; terminator length reported");
+        /* terminator straddling every split point (incl. byte-at-a-time) */
+        {
+            const char *resp = "HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+            unsigned rlen = (unsigned)strlen(resp);
+            all_ok = 1;
+            for (split = 0; split <= rlen; ++split) {
+                unsigned u1 = 0, u2 = 0;
+                int r1, r2;
+                lan_hdrscan_init(&scan, hdr, sizeof hdr - 1);
+                r1 = lan_hdrscan_feed(&scan, (const unsigned char *)resp, split, &u1);
+                r2 = lan_hdrscan_feed(&scan, (const unsigned char *)resp + split,
+                                      rlen - split, &u2);
+                if (split < 38) {
+                    if (r1 != 0 || u1 != split || r2 != 1 || u2 != 38 - split)
+                        all_ok = 0;
+                } else {
+                    if (r1 != 1 || u1 != 38)
+                        all_ok = 0;
+                    (void)r2;
+                }
+                if (scan.hlen != 38)
+                    all_ok = 0;
+            }
+            check(all_ok, "hdrscan terminator found at every chunk split");
+        }
+
+        /* LFLF terminator */
+        lan_hdrscan_init(&scan, hdr, sizeof hdr - 1);
+        rc = lan_hdrscan_feed(&scan, (const unsigned char *)"HTTP/1.0 200 OK\n\nx", 18, &used);
+        check(rc == 1 && used == 17, "hdrscan LFLF terminator");
+
+        /* oversized headers: 4 KiB and 12 KiB junk header lines stream
+         * through; capture holds the first cap bytes; body offset exact. */
+        {
+            static char big[12288 + 64];
+            int pass;
+            for (pass = 0; pass < 2; ++pass) {
+                unsigned target = pass == 0 ? 4000u : 12000u;
+                unsigned blen = 0;
+                int nlines;
+                char label[64];
+                memcpy(big, "HTTP/1.1 200 OK\r\n", 17);
+                blen = 17;
+                for (nlines = 0; blen < target; ++nlines) {
+                    int k = snprintf(big + blen, sizeof big - blen,
+                                     "X-Pad-%d: %s\r\n", nlines,
+                                     "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+                    blen += (unsigned)k;
+                }
+                memcpy(big + blen, "\r\nBODY!", 8);
+                blen += 8;
+                for (off = 0; off < blen; ) {
+                    unsigned step = blen - off > 250 ? 250 : blen - off;
+                    if (off == 0)
+                        lan_hdrscan_init(&scan, hdr, sizeof hdr - 1);
+                    rc = lan_hdrscan_feed(&scan, (const unsigned char *)big + off, step, &used);
+                    off += step;
+                    if (rc == 1)
+                        break;
+                }
+                snprintf(label, sizeof label,
+                         "hdrscan %u B header streams; capture capped, status kept",
+                         target);
+                check(rc == 1 && scan.total > target && scan.hlen == sizeof hdr - 1 &&
+                          strncmp(hdr, "HTTP/1.1 200 OK", 15) == 0 &&
+                          lan_http_status(hdr) == 200,
+                      label);
+                snprintf(label, sizeof label,
+                         "hdrscan body right after %u B terminator", target);
+                check(memcmp(big + scan.total, "BODY!", 5) == 0, label);
+            }
+        }
+    }
+
+    /* A2-728 redirect diagnostics: Location capture + https predicate. */
+    {
+        char loc[128];
+        const char *r302 = "HTTP/1.1 302 Found\r\nLocation: https://example.com/login?a=b\r\nContent-Length: 0\r\n\r\n";
+        const char *r302h = "HTTP/1.1 302 Found\r\nlocation: http://example.com/\r\n\r\n";
+        const char *r200 = "HTTP/1.1 200 OK\r\nLocation: https://example.com/\r\n\r\n";
+        check(lan_hdr_location(r302, (unsigned)strlen(r302), loc, sizeof loc) == 0 &&
+                  strcmp(loc, "https://example.com/login?a=b") == 0,
+              "Location value captured + trimmed");
+        check(lan_http_redirect_https(r302, (unsigned)strlen(r302), loc, sizeof loc) == 1 &&
+                  strcmp(loc, "https://example.com/login?a=b") == 0,
+              "302 -> https:// flagged with target");
+        check(lan_http_redirect_https(r302h, (unsigned)strlen(r302h), loc, sizeof loc) == 0,
+              "302 -> http:// (lowercase name) not flagged");
+        check(lan_http_redirect_https(r200, (unsigned)strlen(r200), loc, sizeof loc) == 0,
+              "200 with Location not flagged");
+        check(lan_hdr_location(r200, 10, loc, sizeof loc) != 0,
+              "Location absent in short prefix");
     }
 
     /* ProDOS-legal temp path + clean overwrite of an existing output. */

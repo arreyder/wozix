@@ -4,9 +4,13 @@
  *
  * net_open() hands the whole "HTTP://..." devicespec to the coprocessor, which
  * performs the GET (sdk/maux/common/net.c); this program splits the reply's
- * headers from its body at CRLFCRLF, prints headers only with -I, and writes
- * the body to stdout or atomically to -o outfile (temp + same-directory
- * rename). Exit 0 on 2xx, non-zero on a transport error or a non-2xx status.
+ * headers from its body at the header terminator (CRLFCRLF or LFLF),
+ * streaming/discarding any header bytes past the capture buffer (A2-728:
+ * oversized real-world headers no longer fail), prints headers only with
+ * -I (first LAN_HDR_MAX-1 captured bytes), and writes the body to stdout
+ * or atomically to -o outfile (temp + same-directory rename). Exit 0 on
+ * 2xx, non-zero on a transport error or a non-2xx status. Redirects to
+ * https:// and direct https:// URLs get a clear no-TLS diagnostic.
  *
  * URL/HTTP parsing lives in lanfmt.h (host-tested by lan_utils_host_test.c).
  */
@@ -48,8 +52,14 @@ static int netd_tcp_once(const char *ip, unsigned port,
                          const unsigned char *tx, int txlen,
                          unsigned char *rx, int *rxlen, int *status, int *err)
 {
-    static char line[1400];
-    static char rbuf[4300];
+    /* Request line and reply buffer are live in disjoint phases
+     * (write-then-read), so they share storage (A2-728: httpget was
+     * 30 B under the bank ceiling; this reclaims 1,400 B for the
+     * streaming scanner). */
+    static union {
+        char line[1400];
+        char rbuf[4300];
+    } nbuf;
     static netd_tcp_reply rep;
     static unsigned tagseq;
     netd_req r;
@@ -78,13 +88,13 @@ static int netd_tcp_once(const char *ip, unsigned port,
     strcpy(r.tag, tag);
     strcpy(rpath, netd_tcp_reply_path(tag));
     (void)remove(rpath);
-    n = netd_req_format(&r, line, sizeof line);
+    n = netd_req_format(&r, nbuf.line, sizeof nbuf.line);
     if (n <= 0)
         return 0;
     fd = open(NETD_REQ_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0)
         return 0;
-    if (write(fd, line, (unsigned)n) != n) {
+    if (write(fd, nbuf.line, (unsigned)n) != n) {
         close(fd);
         return 0;
     }
@@ -96,9 +106,9 @@ static int netd_tcp_once(const char *ip, unsigned port,
         unsigned long now;
         fd = open(rpath, O_RDONLY);
         if (fd >= 0) {
-            int rn = read(fd, rbuf, (int)sizeof rbuf - 1);
+            int rn = read(fd, nbuf.rbuf, (int)sizeof nbuf.rbuf - 1);
             close(fd);
-            if (rn > 0 && netd_tcp_reply_parse(rbuf, rn, &rep)) {
+            if (rn > 0 && netd_tcp_reply_parse(nbuf.rbuf, rn, &rep)) {
                 *status = rep.status;
                 *err = rep.err;
                 if (rep.status == 0) {
@@ -121,6 +131,19 @@ static int netd_tcp_once(const char *ip, unsigned port,
         if (maux_poll(0, now + 6) < 0 && errno != EINTR)
             return -1;
     }
+}
+
+/* Non-2xx diagnostic (A2-728): say what happened; a redirect to
+ * https:// names the target and notes there is no TLS stack here. */
+static void diag_status(int status, const char *hdr, unsigned hlen)
+{
+    char loc[128];
+    if (lan_http_redirect_https(hdr, hlen, loc, sizeof loc))
+        fprintf(stderr,
+                "httpget: HTTP %d redirect to %s -- HTTPS unavailable on 65C02 (no TLS stack)\n",
+                status, loc);
+    else
+        fprintf(stderr, "httpget: HTTP %d\n", status);
 }
 
 static void usage(void)
@@ -160,6 +183,12 @@ int main(int argc, char *argv[])
         usage();
         return 2;
     }
+    if (strncmp(url, "https://", 8) == 0) {
+        fprintf(stderr,
+                "httpget: '%s': HTTPS unavailable on 65C02 (no TLS stack); use http:// instead\n",
+                url);
+        return 2;
+    }
     if (lan_parse_url(url, host, sizeof host, &port, path, sizeof path) != 0) {
         fprintf(stderr, "httpget: bad URL '%s'\n", url);
         return 2;
@@ -183,14 +212,15 @@ int main(int argc, char *argv[])
                 return 1;
             }
             if (rc > 0) {
-                unsigned j = 0;
-                int hs = lan_head_scan((const char *)resp, (unsigned)resplen, &j,
-                                       hdr, &hlen, sizeof hdr);
-                if (hs == 1) {
-                    if (hlen < sizeof hdr)
-                        hdr[hlen] = '\0';
+                lan_hdrscan_t scan;
+                unsigned used = 0;
+                int hs;
+                lan_hdrscan_init(&scan, hdr, sizeof hdr - 1);
+                hs = lan_hdrscan_feed(&scan, resp, (unsigned)resplen, &used);
+                hlen = scan.hlen;
+                hdr[hlen] = '\0';
+                if (hs == 1)
                     status = lan_http_status(hdr);
-                }
                 if (outfile) {
                     if (lan_temp_path(outfile, tmp, sizeof tmp) != 0) {
                         fprintf(stderr, "httpget: output path too long\n");
@@ -205,11 +235,11 @@ int main(int argc, char *argv[])
                 }
                 if (hs == 1) {
                     if (headers_only)
-                        fwrite(hdr, 1, hlen < sizeof hdr ? hlen : sizeof hdr - 1, out);
-                    else if (j < (unsigned)resplen)
-                        fwrite(resp + j, 1, (unsigned)resplen - j, out);
+                        fwrite(hdr, 1, hlen, out);
+                    else if (used < (unsigned)resplen)
+                        fwrite(resp + used, 1, (unsigned)resplen - used, out);
                 } else {
-                    err = 1;
+                    err = 1; /* header exceeds the one-shot IPC reply (2048 B) */
                 }
                 if (out != stdout) {
                     fclose(out);
@@ -225,7 +255,7 @@ int main(int argc, char *argv[])
                     return 1;
                 }
                 if (status < 200 || status > 299) {
-                    fprintf(stderr, "httpget: HTTP %d\n", status);
+                    diag_status(status, hdr, hlen);
                     return 1;
                 }
                 return 0;
@@ -256,42 +286,37 @@ int main(int argc, char *argv[])
         }
     }
 
-    /* Phase 1: read until the header terminator (may span several reads). */
-    while (!err) {
-        int r = net_read(buf, sizeof buf);
-        unsigned j = 0;
-        if (r < 0) {
-            err = 1;
-            break;
-        }
-        if (r == 0)
-            break;
-        /* lan_head_scan bounds the accumulation: on overflow it returns -1
-         * (fail closed) instead of indexing past hdr[] (A2-515). */
-        {
-            int hs = lan_head_scan((const char *)buf, (unsigned)r, &j,
-                                   hdr, &hlen, sizeof hdr);
-            if (hs < 0) {
+    /* Phase 1: read until the header terminator (may span many reads).
+     * lan_hdrscan captures the first LAN_HDR_MAX-1 bytes and
+     * streams/discards the rest of an oversized header block (A2-728);
+     * -I prints the captured head. */
+    {
+        lan_hdrscan_t scan;
+        lan_hdrscan_init(&scan, hdr, sizeof hdr - 1);
+        while (!err && !scan.done) {
+            int r = net_read(buf, sizeof buf);
+            unsigned used = 0;
+            if (r < 0) {
                 err = 1;
                 break;
             }
-            if (hs == 1) {
-                if (hlen < sizeof hdr)
-                    hdr[hlen] = '\0';
-                else
-                    hdr[sizeof hdr - 1] = '\0';
+            if (r == 0)
+                break;
+            if (lan_hdrscan_feed(&scan, buf, (unsigned)r, &used) == 1) {
+                hlen = scan.hlen;
+                hdr[hlen] = '\0';
                 status = lan_http_status(hdr);
                 if (headers_only)
-                    fwrite(hdr, 1, hlen < sizeof hdr ? hlen : sizeof hdr - 1, out);
-                else if (j < (unsigned)r)     /* body bytes already in this read */
-                    fwrite(buf + j, 1, (unsigned)r - j, out);
-                goto headers_done;
+                    fwrite(hdr, 1, hlen, out);
+                else if (used < (unsigned)r)     /* body bytes already in this read */
+                    fwrite(buf + used, 1, (unsigned)r - used, out);
             }
         }
+        if (!scan.done)
+            err = 1;                            /* EOF/error before terminator */
+        hlen = scan.hlen;
+        hdr[hlen] = '\0';
     }
-headers_done:
-    if (hlen >= sizeof hdr && status < 0)
-        err = 1;                              /* header block too large */
 
     /* Phase 2: stream the rest of the body (unless -I or already failed). */
     if (!headers_only && !err && status >= 0) {
@@ -322,7 +347,7 @@ headers_done:
         return 1;
     }
     if (status < 200 || status > 299) {
-        fprintf(stderr, "httpget: HTTP %d\n", status);
+        diag_status(status, hdr, hlen);
         return 1;
     }
     return 0;

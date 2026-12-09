@@ -79,28 +79,69 @@ static inline long lan_head_end(const char *buf, unsigned len)
     return -1;
 }
 
-/* Scan one received chunk into the bounded header accumulator hdr[0..*hlen)
- * (cap bytes). Returns 1 when the CRLFCRLF terminator is found (*hlen is then
- * the header length including it, *j advanced past it), 0 when more bytes are
- * needed, or -1 when the header would exceed cap -- fail closed, never
- * indexing past hdr[cap-1] (A2-515: the old inline loop read OOB on >512 B). */
-static inline int lan_head_scan(const char *chunk, unsigned n, unsigned *j,
-                                char *hdr, unsigned *hlen, unsigned cap)
+/* Streaming header scanner (A2-728): feed received chunks one at a
+ * time. The first cap bytes are captured verbatim (status line + early
+ * headers exactly as before); any further header bytes are consumed
+ * and discarded until the CRLFCRLF (or LFLF) terminator completes, so
+ * arbitrarily large real-world headers (multi-KiB cookie/auth blocks)
+ * stream through instead of failing. The terminator is tracked in a
+ * 4-byte shift register, so it is found even when it straddles chunk
+ * boundaries at any split point. */
+typedef struct {
+    char *head;          /* capture buffer (first cap bytes) */
+    unsigned cap;        /* capture capacity in bytes */
+    unsigned hlen;       /* captured byte count (<= cap) */
+    unsigned total;      /* total header bytes seen, incl. terminator */
+    unsigned char m;     /* CRLFCRLF automaton: matched prefix length 0..3 */
+    unsigned char prev_lf; /* previous byte was '\n' (LFLF detection) */
+    int done;            /* terminator consumed */
+} lan_hdrscan_t;
+
+static inline void lan_hdrscan_init(lan_hdrscan_t *s, char *head, unsigned cap)
 {
-    unsigned i = *j;
-    while (i < n) {
-        if (*hlen >= cap)
-            return -1;
-        hdr[*hlen] = chunk[i];
-        ++*hlen;
-        ++i;
-        if (*hlen >= 4 && hdr[*hlen - 4] == '\r' && hdr[*hlen - 3] == '\n' &&
-            hdr[*hlen - 2] == '\r' && hdr[*hlen - 1] == '\n') {
-            *j = i;
+    s->head = head;
+    s->cap = cap;
+    s->hlen = 0;
+    s->total = 0;
+    s->m = 0;
+    s->prev_lf = 0;
+    s->done = 0;
+}
+
+/* Feed chunk[0..n). Returns 1 when the terminator completed in this
+ * chunk (*used = bytes of this chunk consumed incl. the terminator;
+ * chunk[*used..n) is body), 0 when the whole chunk was header (all
+ * consumed; *used == n). Once done, further feeds return 1 with
+ * *used == 0. Never fails on size; capture never exceeds cap. */
+static __attribute__((noinline)) int lan_hdrscan_feed(lan_hdrscan_t *s, const unsigned char *chunk,
+                                   unsigned n, unsigned *used)
+{
+    unsigned i;
+    *used = 0;
+    if (s->done)
+        return 1;
+    for (i = 0; i < n; ++i) {
+        unsigned char c = chunk[i];
+        if (s->hlen < s->cap)
+            s->head[s->hlen++] = (char)c;
+        ++s->total;
+        /* Terminators: LFLF (prev byte + this one) or CRLFCRLF (the
+         * m automaton tracks the matched prefix of "\r\n\r\n"). */
+        if ((c == '\n' && s->prev_lf) ||
+            (s->m == 3 && c == '\n')) {
+            s->done = 1;
+            *used = i + 1;
             return 1;
         }
+        s->prev_lf = (unsigned char)(c == '\n');
+        switch (s->m) {
+        case 0:  s->m = (unsigned char)(c == '\r' ? 1 : 0); break;
+        case 1:  s->m = (unsigned char)(c == '\n' ? 2 : (c == '\r' ? 1 : 0)); break;
+        case 2:  s->m = (unsigned char)(c == '\r' ? 3 : 0); break;
+        default: s->m = (unsigned char)(c == '\r' ? 1 : 0); break; /* m==3, c != '\n' */
+        }
     }
-    *j = i;
+    *used = n;
     return 0;
 }
 
@@ -122,6 +163,67 @@ static inline int lan_http_status(const char *headers)
     }
     return i == 3 ? code : -1;
 }
+
+static inline char lan_fold(char c)
+{
+    return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
+}
+
+/* Value of the first "Location:" header in hdr[0..hlen) (header name
+ * matched case-insensitively at a line start; value trimmed of
+ * leading SP/TAB and trailing CR/LF/SP/TAB), copied NUL-terminated to
+ * out[cap]. Returns 0 found, -1 absent or no room in out. */
+static inline int lan_hdr_location(const char *hdr, unsigned hlen, char *out, unsigned cap)
+{
+    unsigned i, k;
+    static const char name[] = "location:";
+    for (i = 0; i + 9 <= hlen; ++i) {
+        if (i != 0 && hdr[i - 1] != '\n')
+            continue;
+        for (k = 0; k < 9; ++k)
+            if (lan_fold(hdr[i + k]) != name[k])
+                break;
+        if (k != 9)
+            continue;
+        i += 9;
+        while (i < hlen && (hdr[i] == ' ' || hdr[i] == '\t'))
+            ++i;
+        k = i;
+        while (k < hlen && hdr[k] != '\r' && hdr[k] != '\n')
+            ++k;
+        while (k > i && (hdr[k - 1] == ' ' || hdr[k - 1] == '\t'))
+            --k;
+        if (k - i + 1 > cap)
+            return -1;
+        memcpy(out, hdr + i, k - i);
+        out[k - i] = '\0';
+        return 0;
+    }
+    return -1;
+}
+
+/* True when hdr is a 301/302/303/307/308 response plus a Location
+ * whose scheme is https:// (case-insensitive) -- i.e. a redirect this
+ * client cannot follow (no TLS stack on 65C02). On a match the target
+ * is copied to loc[cap] for the user-facing diagnostic. */
+static inline int lan_http_redirect_https(const char *hdr, unsigned hlen,
+                                          char *loc, unsigned cap)
+{
+    static const char scheme[] = "https://";
+    int st = lan_http_status(hdr);
+    unsigned i;
+    if (!(st == 301 || st == 302 || st == 303 || st == 307 || st == 308))
+        return 0;
+    if (lan_hdr_location(hdr, hlen, loc, cap) != 0)
+        return 0;
+    if (strlen(loc) < 8)
+        return 0;
+    for (i = 0; i < 8; ++i)
+        if (lan_fold(loc[i]) != scheme[i])
+            return 0;
+    return 1;
+}
+
 
 /* Days -> civil date (Howard Hinnant, days since 1970-01-01). */
 static inline void lan_civil_from_days(long z, long *yy, unsigned *mm, unsigned *dd)

@@ -74,6 +74,17 @@ static int gp_fetch(unsigned port, const char *sel, char *out, int cap)
         total += r;
     }
     out[total] = '\0';
+    /* A2-728: one probe byte past the cap distinguishes a reply that
+     * merely ended exactly at the buffer from one silently truncated
+     * there; menu/text parses of the partial body then stay honest. */
+    if (total >= cap - 1) {
+        char extra;
+        if (net_read(&extra, 1) > 0) {
+            tf_puts(2, "gopher: note: reply truncated, buffer full at ");
+            tf_u32(2, (unsigned long)total);
+            tf_puts(2, " bytes\n");
+        }
+    }
     net_close();
     return total;
 }
@@ -88,8 +99,27 @@ static void gp_dump_text(const char *buf, int len)
         int e = i;
         while (e < len && buf[e] != '\n')
             e++;
-        if (gopher_ascii_line(buf + i, e - i, line, (int)sizeof line) >= 0) {
-            tf_puts(1, line);
+        /* A2-728: a line longer than the display buffer used to be
+         * dropped whole (gopher_ascii_line -1). Print it in cap-sized
+         * converted chunks instead; short lines are unchanged. */
+        {
+            int off = i;
+
+            while (off < e) {
+                int chunk = e - off;
+                int clen;
+
+                if (chunk > (int)sizeof line - 1)
+                    chunk = (int)sizeof line - 1;
+                clen = gopher_ascii_line(buf + off, chunk, line,
+                                         (int)sizeof line);
+                if (clen < 0)
+                    break;      /* unreachable: the slice fits by construction */
+                tf_puts(1, line);
+                off += chunk;
+                if (off < e)
+                    tf_nl(1);   /* continuation of the same long line */
+            }
             tf_nl(1);
         }
         i = e + 1;

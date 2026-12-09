@@ -178,6 +178,18 @@ int main(int argc, char **argv)
         total += r;
     }
     resp[total] = '\0';
+    /* A2-728: a reply that exactly fills resp is indistinguishable from
+     * one that merely ended there. One probe byte past the cap tells
+     * which: without it an oversized reply (or oversized headers pushing
+     * the body out) silently truncated mid-JSON. */
+    if (total >= ASK_RESP_MAX - 1) {
+        char extra;
+        if (net_read(&extra, 1) > 0) {
+            tf_puts(2, "ask: note: reply truncated, buffer full at ");
+            tf_u32(2, (unsigned long)total);
+            tf_puts(2, " bytes\n");
+        }
+    }
     net_close();
 
     bstart = body_start(resp, total);

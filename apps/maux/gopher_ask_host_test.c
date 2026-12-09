@@ -90,6 +90,46 @@ static void test_gopher(void)
           strcmp(out, "a b c") == 0, "gopher: tabs become spaces and CRLF ends the line");
     check(gopher_ascii_line("hi", 2, out, 2) == -1, "gopher: a short buffer is refused");
 
+    /* A2-728: a line longer than the display buffer used to be dropped
+     * whole by gp_dump_text. Slicing it into cap-sized converted chunks
+     * (the app's fix) must reproduce the full conversion with nothing
+     * lost, including the tab/high-byte fallbacks at slice edges. */
+    {
+        static char longline[300];
+        static char joined[300];
+        int i, off, jlen = 0, chunks = 0;
+
+        for (i = 0; i < 250; i++)
+            longline[i] = (char)('a' + (i % 26));
+        longline[95] = '\t';            /* exactly at the first slice edge */
+        longline[96] = (char)0xc3;      /* first byte of the second slice */
+        longline[250] = '\r';
+        longline[251] = '\n';
+        {
+            char disp[GOPHER_DISPLAY_MAX];
+
+            check(gopher_ascii_line(longline, 252, disp, sizeof disp) == -1,
+                  "gopher: one-shot conversion of an over-long line is refused");
+        }
+        for (off = 0; off < 250;) {
+            int chunk = 250 - off, clen;
+            char piece[GOPHER_DISPLAY_MAX];
+
+            if (chunk > GOPHER_DISPLAY_MAX - 1)
+                chunk = GOPHER_DISPLAY_MAX - 1;
+            clen = gopher_ascii_line(longline + off, chunk, piece, sizeof piece);
+            check(clen == chunk, "gopher: a cap-sized slice converts whole");
+            memcpy(joined + jlen, piece, (unsigned)clen);
+            jlen += clen;
+            off += chunk;
+            chunks++;
+        }
+        joined[jlen] = '\0';
+        check(jlen == 250 && chunks == 3 && joined[95] == ' ' &&
+              joined[96] == '?',
+              "gopher: chunked conversion loses nothing across slices");
+    }
+
     /* the traversal guard */
     check(gopher_path_ok("/status") == 1, "gopher: a plain selector is safe");
     check(gopher_path_ok("notes.txt") == 1, "gopher: a relative name is safe");
@@ -154,6 +194,13 @@ static void test_ask(void)
           "ask: a missing response key is -1");
     check(ask_response("{\"response\":\"ab\"}", 16, out, 2) == -1,
           "ask: a short response buffer is refused");
+    /* A2-728: a reply truncated at the 8 KiB buffer (mid-string) must
+     * degrade to the partial response, never crash or run past out[];
+     * ask.c now also prints a truncation note when its buffer filled. */
+    n = ask_response("{\"response\":\"hello wor",
+                     (int)strlen("{\"response\":\"hello wor"), out, sizeof out);
+    check(n == 9 && strcmp(out, "hello wor") == 0,
+          "ask: a truncated string yields its partial response");
 
     n = ask_wrap("one two three four", 18, 10, wrapped, sizeof wrapped);
     check(strcmp(wrapped, "one two\nthree four") == 0, "ask: wrap moves an overflowing word down");
