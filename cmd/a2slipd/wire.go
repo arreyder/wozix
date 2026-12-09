@@ -3,6 +3,7 @@ package main
 import (
 	"io"
 	"os"
+	"time"
 
 	"apple2-lab/internal/slipbridge"
 )
@@ -28,11 +29,20 @@ func slipbridgeNew(cfg slipbridge.Config) *slipbridge.Peer { return slipbridge.N
 // reply bytes go out through a PacedWriter so the 6551's one-byte receive
 // register is never overrun by a contiguous burst (A2-692; see PaceGap).
 func serveBridge(rw io.ReadWriter, p *slipbridge.Peer) error {
-	return slipbridge.Serve(struct {
+	return slipbridge.ServeWith(struct {
 		io.Reader
 		io.Writer
-	}{rw, slipbridge.NewPacedWriter(rw)}, p)
+	}{rw, slipbridge.NewPacedWriter(rw)}, p, replyLeadIn, replyCopies)
 }
+
+// The Apple's reply window: its own write() is still draining when the frame
+// reaches us, and the card's receive register is one byte deep. A lead-in
+// lets that finish, and a second copy lands intact even if the first does not
+// (A2-694; see ServeWith).
+const (
+	replyLeadIn = 100 * time.Millisecond
+	replyCopies = 2
+)
 
 func slipbridgeNewTunPump(link, tun io.ReadWriter, p *slipbridge.Peer) *slipbridge.TunPump {
 	return slipbridge.NewTunPump(link, tun, p)

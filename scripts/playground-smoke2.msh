@@ -54,3 +54,11 @@ chk rw "$out" "smoke2"
 rm /mnt/MINIX/SMOKE.TMP
 ok rw-rm
 echo "=== SMOKE2-DONE ok=$pass fail=$fail ==="
+
+clear
+echo "--- netd.dbg (clean) ---"
+cat /mnt/MINIX/var/run/netd.dbg 2>&1
+clear
+echo "--- netd.stat (clean) ---"
+cat /mnt/MINIX/var/run/netd.stat 2>&1
+echo "=== SMOKE2-DONE ok=$pass fail=$fail ==="

@@ -451,7 +451,22 @@ func (p *pacedWriter) Write(b []byte) (int, error) {
 
 // Serve decodes a byte stream, hands frames to the peer and writes the replies
 // back. It is what both the TCP listener and the serial device use.
-func Serve(rw io.ReadWriter, p *Peer) error {
+func Serve(rw io.ReadWriter, p *Peer) error { return ServeWith(rw, p, 0, 1) }
+
+// ServeWith is Serve with the timing knobs the serial link needs.
+//
+// lead is a pause before each reply copy. The Apple answers with a write()
+// whose bytes are still shifting out of the 6551 while the host has already
+// decoded the frame and started replying; bytes that arrive in that window
+// sit in the card's one-byte receive register and are lost when the next one
+// lands, which is why every reply reached the guest missing its head (A2-693:
+// the RX hex starts mid-IP-header, so no FLAG and no frame boundary).
+// copies > 1 sends the frame more than once: the first copy arms the guest's
+// receive path and the later one arrives whole.
+func ServeWith(rw io.ReadWriter, p *Peer, lead time.Duration, copies int) error {
+	if copies < 1 {
+		copies = 1
+	}
 	dec := &Decoder{}
 	buf := make([]byte, 1024)
 	for {
@@ -468,8 +483,14 @@ func Serve(rw io.ReadWriter, p *Peer) error {
 				return ferr
 			case body != nil:
 				if outType, reply, ok := p.handleSafe(typ, body); ok {
-					if _, werr := rw.Write(Encode(outType, reply)); werr != nil {
-						return werr
+					frame := Encode(outType, reply)
+					for c := 0; c < copies; c++ {
+						if lead > 0 {
+							time.Sleep(lead)
+						}
+						if _, werr := rw.Write(frame); werr != nil {
+							return werr
+						}
 					}
 				}
 			}
