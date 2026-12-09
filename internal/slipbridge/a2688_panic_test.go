@@ -113,8 +113,14 @@ func TestA2692PacedWriterLeavesAGap(t *testing.T) {
 	if n, err := w.Write(frame); err != nil || n != len(frame) {
 		t.Fatalf("Write = %d, %v", n, err)
 	}
-	if !bytes.Equal(buf.Bytes(), frame) {
-		t.Fatal("the paced writer changed the bytes")
+	got := buf.Bytes()
+	if len(got) < len(frame)+3 || !bytes.HasSuffix(got, frame) {
+		t.Fatal("the paced writer must keep the frame intact after a preamble")
+	}
+	for _, b := range got[:len(got)-len(frame)+1] {
+		if b != Flag {
+			t.Fatal("the preamble must be FLAGs only")
+		}
 	}
 	want := time.Duration(len(frame)-1) * PaceGap
 	if elapsed := time.Since(start); elapsed < want {

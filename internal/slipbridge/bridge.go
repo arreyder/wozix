@@ -400,6 +400,14 @@ func (p *Peer) handleSafe(typ byte, body []byte) (outType byte, reply []byte, ok
 // reports neither a frame nor a CRC error (A2-692: rx_packets 0, crc_errors 0).
 const PaceGap = time.Millisecond
 
+// PreambleFlags is how many FLAG bytes precede each frame. The guest's RX hex
+// dump (A2-693) shows the first ~10 bytes of a burst are lost -- the 6551's
+// register and the kernel's ring come up on the first poll of the transfer --
+// and what survives starts mid-IP-header. A SLIP receiver resynchronises on
+// any FLAG, so a generous preamble turns a lost prefix into a few dropped
+// sync bytes instead of a frame with no boundary.
+const PreambleFlags = 16
+
 // pacedWriter writes one byte per call with PaceGap between them. It wraps
 // the *serial* side only (a2slipd's wire), so Serve's own readers and tests
 // keep seeing whole frames.
@@ -415,6 +423,21 @@ func NewPacedWriter(w io.Writer) io.Writer {
 }
 
 func (p *pacedWriter) Write(b []byte) (int, error) {
+	// A SLIP sync preamble before every frame. The guest's receive path can
+	// lose the first bytes of a burst (the 6551's register and the kernel's
+	// ring are armed on the first poll, and A2-693's RX hex dump shows the
+	// frame's opening bytes missing from the first read: the guest sees a
+	// slice of the IP packet with no leading FLAG and therefore never a frame
+	// boundary, which is exactly "no frame and no CRC error"). Extra FLAGs
+	// are free -- the decoder resets its buffer on each one.
+	if len(b) > 0 && b[0] == Flag {
+		for i := 0; i < PreambleFlags; i++ {
+			if _, err := p.w.Write([]byte{Flag}); err != nil {
+				return 0, err
+			}
+			time.Sleep(p.gap)
+		}
+	}
 	for i := range b {
 		if _, err := p.w.Write(b[i : i+1]); err != nil {
 			return i, err

@@ -45,6 +45,10 @@ static unsigned long tap_lines;
 static unsigned dbg_loops, dbg_polls, dbg_ready, dbg_ptimo, dbg_perr;
 static unsigned dbg_reads, dbg_reqs, dbg_bad, dbg_sent;
 static int dbg_fd = -1, dbg_errno;
+static unsigned dbg_rbytes;              /* total RX bytes the framer saw */
+static int dbg_rlast, dbg_rmax;          /* last and largest read() */
+static unsigned char dbg_rhex[16];       /* the first bytes, for comparison */
+static int dbg_rhex_n;
 
 
 /* The play volume has no /var/run, so a fresh card would silently lose every
@@ -138,10 +142,18 @@ static void stat_write(const char *text, int len)
 
 static void write_dbg(void)
 {
-    char text[128];
-    int n = snprintf(text, sizeof text, "l%u p%u r%u t%u e%u d%u q%u b%u s%u f%d x%d\n",
-                     dbg_loops, dbg_polls, dbg_ready, dbg_ptimo, dbg_perr,
-                     dbg_reads, dbg_reqs, dbg_bad, dbg_sent, dbg_fd, dbg_errno);
+    char text[192];
+    char hex[40];
+    int n, i;
+    for (i = 0; i < dbg_rhex_n; i++)
+        snprintf(hex + i * 2, 3, "%02x", dbg_rhex[i]);
+    if (dbg_rhex_n == 0)
+        hex[0] = 0;
+    n = snprintf(text, sizeof text,
+                 "l%u p%u r%u t%u e%u d%u q%u b%u s%u f%d x%d R%u L%d M%d h%s\n",
+                 dbg_loops, dbg_polls, dbg_ready, dbg_ptimo, dbg_perr,
+                 dbg_reads, dbg_reqs, dbg_bad, dbg_sent, dbg_fd, dbg_errno,
+                 dbg_rbytes, dbg_rlast, dbg_rmax, hex);
     if (n > 0)
         write_file(netd_state_path("netd.dbg"), text, n);
 }
@@ -354,8 +366,16 @@ int main(int argc, char **argv)
         }
         if (readymask > 0) {
             nread = read(fd, in, sizeof in);
-            if (nread > 0)
+            if (nread > 0) {
+                int q;
                 dbg_reads++;
+                dbg_rbytes += (unsigned)nread;
+                dbg_rlast = nread;
+                if (nread > dbg_rmax)
+                    dbg_rmax = nread;
+                for (q = 0; q < nread && dbg_rhex_n < (int)sizeof dbg_rhex; q++)
+                    dbg_rhex[dbg_rhex_n++] = in[q];
+            }
         }
         for (j = 0; j < nread; j++) {
             int rc = slip_rx_byte(&rx, in[j]);
