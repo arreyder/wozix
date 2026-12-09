@@ -230,6 +230,64 @@ static int has(const char *hay, const char *needle)
     return 0;
 }
 
+static void test_enable(void)
+{
+    /* rc_conf_set_enable: toggle in place, preserve the rest, append
+     * when absent. All through the real header, so the target links the
+     * same code service.c calls. */
+    static const char base[] =
+        "# sample rc.conf\n"
+        "VIDMODE=80\n"
+        "\n"
+        "ENABLE_INETD=NO  # local only\n"
+        "TIMESYNC_HOST=127.0.0.1:37\n";
+    static char mid[512], out[512];
+    struct rc_conf c;
+    int n;
+
+    n = rc_conf_set_enable(base, "inetd", 1, mid, sizeof mid);
+    check(n > 0 && has(mid, "ENABLE_INETD=YES") && has(mid, "# local only") &&
+              has(mid, "VIDMODE=80") && has(mid, "TIMESYNC_HOST=127.0.0.1:37") &&
+              !has(mid, "ENABLE_INETD=NO"),
+          "enable: NO->YES keeps comments and neighbours");
+    n = rc_conf_set_enable(mid, "inetd", 0, out, sizeof out);
+    check(n > 0 && has(out, "ENABLE_INETD=NO # local only"),
+          "enable: YES->NO rewrites in place, comment kept");
+    n = rc_conf_set_enable(out, "crond", 1, mid, sizeof mid);
+    check(n > 0 && has(mid, "ENABLE_CROND=YES") && has(mid, "ENABLE_INETD=NO"),
+          "enable: absent key appended, rest untouched");
+    check(rc_conf_parse(mid, &c) == 0 && c.enable_crond == 1 && c.enable_inetd == 0,
+          "enable: edited file re-parses with the new values");
+    n = rc_conf_set_enable("ENABLE_TIMESYNC=yes\n", "timesync", 0, out, sizeof out);
+    check(n > 0 && has(out, "ENABLE_TIMESYNC=NO"),
+          "enable: lowercase value canonicalised to upper case");
+    n = rc_conf_set_enable("enable_inetd = no\n", "INETD", 1, out, sizeof out);
+    check(n > 0 && has(out, "ENABLE_INETD=YES"),
+          "enable: key match is case-insensitive, spacing normalised");
+    check(rc_conf_set_enable(base, "../x", 1, out, sizeof out) < 0,
+          "enable: traversal name rejected");
+    check(rc_conf_set_enable(base, "", 1, out, sizeof out) < 0,
+          "enable: empty name rejected");
+    check(rc_conf_set_enable(base, "abcdefghijk", 1, out, sizeof out) < 0,
+          "enable: too-long name rejected");
+    check(rc_conf_set_enable(base, "inetd", 1, out, 10) < 0,
+          "enable: tiny output buffer fails instead of truncating");
+    {
+        /* no trailing newline in: still valid out, key appended cleanly */
+        static const char nonl[] = "VIDMODE=80";
+        n = rc_conf_set_enable(nonl, "crond", 0, out, sizeof out);
+        check(n > 0 && has(out, "VIDMODE=80\nENABLE_CROND=NO\n"),
+              "enable: unterminated input gains exactly one newline");
+    }
+    {
+        /* a commented-out key does not count: the live key is appended */
+        static const char commented[] = "# ENABLE_INETD=YES\nVIDMODE=80\n";
+        n = rc_conf_set_enable(commented, "inetd", 1, out, sizeof out);
+        check(n > 0 && has(out, "# ENABLE_INETD=YES") && has(out, "\nENABLE_INETD=YES\n"),
+              "enable: commented key left alone, live key appended");
+    }
+}
+
 static void test_launch(void)
 {
     /* A2-602 item 2: instant-exit, missing binary, full lifecycle. */
@@ -415,7 +473,7 @@ int main(int argc, char *argv[])
     /* defaults */
     rc_conf_defaults(&c);
     check(strcmp(c.vidmode, "80") == 0 && c.enable_dmesg == 1 &&
-              c.enable_timesync == 0 && c.enable_inetd == 0 &&
+              c.enable_timesync == 0 && c.enable_inetd == 0 && c.enable_crond == 0 &&
               c.timesync_host[0] == '\0' && c.syslog_host[0] == '\0', "defaults");
 
     /* comments / quotes / whitespace / unknown key */
@@ -425,6 +483,13 @@ int main(int argc, char *argv[])
     check(strcmp(c.vidmode, "40") == 0, "VIDMODE=40 (trimmed)");
     check(c.enable_timesync == 1, "ENABLE_TIMESYNC=yes");
     check(c.enable_inetd == 1, "ENABLE_INETD=\"YES\" (double quotes stripped)");
+    {
+        /* separate struct: rc_conf_parse resets to defaults first, so this
+         * must not reuse the fixture under test below. */
+        struct rc_conf c2;
+        check(rc_conf_parse("ENABLE_CROND=YES\n", &c2) == 0 && c2.enable_crond == 1,
+              "ENABLE_CROND parses (default off)");
+    }
     check(strcmp(c.timesync_host, "127.0.0.1:37") == 0, "single-quoted host stripped");
     check(c.enable_dmesg == 1, "unknown key ignored; defaults preserved");
 
@@ -451,6 +516,10 @@ int main(int argc, char *argv[])
     check(s && s->one_shot, "timesync one-shot descriptor");
     s = rc_service_lookup("vidmode");
     check(s && s->one_shot, "vidmode one-shot descriptor");
+    s = rc_service_lookup("crond");
+    check(s && s->daemon && strcmp(s->path, "/bin/crond") == 0, "crond daemon descriptor");
+
+    test_enable();
     check(rc_service_lookup("../x") == 0, "traversal '../x' rejected");
     check(rc_service_lookup("") == 0, "empty name rejected");
     check(rc_service_lookup("abcdefghijk") == 0, "too-long name (11) rejected");

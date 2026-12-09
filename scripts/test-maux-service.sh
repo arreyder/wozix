@@ -61,8 +61,34 @@ gcc -std=c99 -Wall -Wextra -Werror -O2 -DSERVICE_HOST -DSERVICE_TEST_HOOK \
 "$ROOT/build/service_host_test" "$ROOT/build/service" || { echo "test-maux-service: host test failed" >&2; exit 1; }
 "$ROOT/build/service_host_test_host" || { echo "test-maux-service: host-bound parser test failed" >&2; exit 1; }
 
-make "$SVC_BIN" "$A2DISK" >/dev/null
+echo "== cron host test (gcc -std=c99 -Wall -Wextra -Werror -O2) =="
+gcc -std=c99 -Wall -Wextra -Werror -O2 -o "$ROOT/build/cron_host_test" \
+    "$ROOT/apps/maux/cron_host_test.c"
+"$ROOT/build/cron_host_test" || { echo "test-maux-service: cron host test failed" >&2; exit 1; }
+
+echo "== enable/disable round trip (host service binary, temp rc.conf) =="
+FIXTURE="$ROOT/build/svc-enable-test.conf"
+printf '# fixture\nVIDMODE=80\nENABLE_INETD=NO\n' > "$FIXTURE"
+"$ROOT/build/service" -f "$FIXTURE" crond enable >/dev/null || { echo "test-maux-service: enable failed" >&2; exit 1; }
+grep -q '^ENABLE_CROND=YES$' "$FIXTURE" || { echo "test-maux-service: ENABLE_CROND=YES missing" >&2; exit 1; }
+"$ROOT/build/service" -f "$FIXTURE" crond disable >/dev/null || { echo "test-maux-service: disable failed" >&2; exit 1; }
+grep -q '^ENABLE_CROND=NO$' "$FIXTURE" || { echo "test-maux-service: ENABLE_CROND=NO missing" >&2; exit 1; }
+grep -q '^ENABLE_INETD=NO$' "$FIXTURE" || { echo "test-maux-service: neighbour key disturbed" >&2; exit 1; }
+"$ROOT/build/service" -f "$FIXTURE" list | grep -q 'crond *disabled' || { echo "test-maux-service: crond not listed as disabled" >&2; exit 1; }
+rm -f "$FIXTURE"
+
+CROND_BIN="$ROOT/build/bin/maux-llvm/crond.bin"
+CRONTAB_BIN="$ROOT/build/bin/maux-llvm/crontab.bin"
+make "$SVC_BIN" "$CROND_BIN" "$CRONTAB_BIN" "$A2DISK" >/dev/null
 [[ -f $SVC_BIN ]] || { echo "test-maux-service: $SVC_BIN missing" >&2; exit 1; }
+[[ -f $CROND_BIN ]] || { echo "test-maux-service: $CROND_BIN missing" >&2; exit 1; }
+[[ -f $CRONTAB_BIN ]] || { echo "test-maux-service: $CRONTAB_BIN missing" >&2; exit 1; }
+echo "== target builds (LLVM-MOS, maux-llvm pattern rule) =="
+for b in "$SVC_BIN:service" "$CROND_BIN:crond" "$CRONTAB_BIN:crontab"; do
+    bin=${b%%:*}; name=${b##*:}
+    end=$(grep -E '__bss_end' "${bin%.bin}.map" | awk '{print $1}')
+    printf '  %s.bin: %s B, image end $%s\n' "$name" "$(stat -c %s "$bin")" "$end"
+done
 
 mkdir -p "$ROOT/build/emu"
 WORK=$(mktemp -d "$ROOT/build/emu/a2-service.XXXXXX")
