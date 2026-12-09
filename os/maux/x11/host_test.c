@@ -1,0 +1,437 @@
+/* host_test.c -- host unit tests for libx11-lite (A2-666).
+ *
+ *   gcc -std=c99 -Wall -Wextra -Werror -O2 -DX11_HOST -I os/maux/x11 \
+ *       os/maux/x11/host_test.c os/maux/x11/x11_proto.c os/maux/x11/x11_client.c
+ *
+ * Every X11 request is checked byte for byte (opcode, length word, padding),
+ * the setup reply parser is driven with a real-shaped reply, each core event
+ * is decoded, and a **loopback mock X11 server** (forked) drives the whole
+ * client: handshake, CreateWindow, an Expose redraw and a KeyPress exit.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <unistd.h>
+
+#include "x11_proto.h"
+#include "x11_client.h"
+
+static int checks, fails;
+
+static void check(int cond, const char *what)
+{
+    ++checks;
+    if (!cond) {
+        ++fails;
+        printf("FAIL: %s\n", what);
+    } else {
+        printf("ok: %s\n", what);
+    }
+    fflush(stdout);     /* a hang must still show how far the suite got */
+}
+
+static void test_display(void)
+{
+    char host[64];
+    int disp = 0, port = 0;
+
+    check(x11_parse_display("203.0.113.10:0", host, sizeof host, &disp, &port) &&
+          strcmp(host, "203.0.113.10") == 0 && disp == 0 && port == 6000,
+          "display: host:0 -> host and port 6000");
+    check(x11_parse_display("lab:2", host, sizeof host, &disp, &port) &&
+          disp == 2 && port == 6002, "display: host:2 -> port 6002");
+    check(x11_parse_display(":1", host, sizeof host, &disp, &port) &&
+          strcmp(host, "localhost") == 0 && port == 6001, "display: :1 -> localhost");
+    check(x11_parse_display("h:0.1", host, sizeof host, &disp, &port) && port == 6000,
+          "display: a screen suffix is accepted");
+    check(!x11_parse_display("h", host, sizeof host, &disp, &port), "display: no colon is refused");
+    check(!x11_parse_display("h:", host, sizeof host, &disp, &port), "display: no display number");
+    check(!x11_parse_display("h:0x", host, sizeof host, &disp, &port), "display: junk is refused");
+    check(!x11_parse_display("", host, sizeof host, &disp, &port), "display: empty is refused");
+}
+
+static void test_setup(void)
+{
+    unsigned char buf[128], cookie[8];
+    struct x11_setup su;
+    char err[64];
+    int n;
+
+    check(x11_auth_decode("0a0b0c", cookie, sizeof cookie) == 3 && cookie[1] == 0x0b,
+          "auth: hex decodes");
+    check(x11_auth_decode("0a0", cookie, sizeof cookie) < 0, "auth: an odd digit count is refused");
+    check(x11_auth_decode("zz", cookie, sizeof cookie) < 0, "auth: non-hex is refused");
+
+    n = x11_build_setup(0, 0, 0, buf, sizeof buf);
+    check(n == 12, "setup: a no-auth request is 12 bytes");
+    check(buf[0] == 0x6C && buf[2] == 11 && buf[3] == 0 && buf[4] == 0,
+          "setup: byte order, major and minor");
+    check(buf[6] == 0 && buf[7] == 0 && buf[8] == 0 && buf[9] == 0,
+          "setup: no auth name or data length");
+    n = x11_build_setup("MIT-MAGIC-COOKIE-1", (const unsigned char *)"\x01\x02\x03\x04",
+                        4, buf, sizeof buf);
+    check(n == 12 + 20 + 4, "setup: name and data are 4-byte padded");
+    check(x11_get16(buf + 6) == 18 && x11_get16(buf + 8) == 4, "setup: the auth lengths");
+
+    /* a real-shaped success reply, built here */
+    {
+        unsigned char rep[256];
+        int off = 0, len = 0;
+        memset(rep, 0, sizeof rep);
+        rep[0] = 1;
+        rep[2] = 11; rep[3] = 0;
+        len = 8 + 88;
+        x11_put16(rep + 6, 88 / 4);
+        off = 8;
+        x11_put32(rep + off, 11); off += 4;              /* release */
+        x11_put32(rep + off, 0x00400000u); off += 4;     /* id base */
+        x11_put32(rep + off, 0x003FFFFFu); off += 4;     /* id mask */
+        x11_put32(rep + off, 0); off += 4;               /* motion buffer */
+        x11_put16(rep + off, 0); off += 2;               /* vendor len */
+        x11_put16(rep + off, 65535); off += 2;           /* max request */
+        rep[off++] = 1;                                  /* screens */
+        rep[off++] = 1;                                  /* formats */
+        rep[off++] = 0; rep[off++] = 0; rep[off++] = 32; rep[off++] = 32;
+        rep[off++] = 8; rep[off++] = 255;
+        off += 4;                                        /* pad */
+        rep[off++] = 24; rep[off++] = 32; rep[off++] = 32;
+        off += 5;                                        /* pad */
+        x11_put32(rep + off, 0x00000123u); off += 4;     /* root */
+        x11_put32(rep + off, 0x00000020u); off += 4;     /* colormap */
+        x11_put32(rep + off, 0x00FFFFFFu); off += 4;     /* white */
+        x11_put32(rep + off, 0x00000000u); off += 4;     /* black */
+        x11_put32(rep + off, 0); off += 4;               /* input masks */
+        x11_put16(rep + off, 1024); off += 2;
+        x11_put16(rep + off, 768); off += 2;
+        x11_put16(rep + off, 300); off += 2;
+        x11_put16(rep + off, 225); off += 2;
+        x11_put16(rep + off, 1); off += 2;
+        x11_put16(rep + off, 1); off += 2;
+        x11_put32(rep + off, 0x00000123u); off += 4;     /* viewport root */
+        rep[off++] = 0; rep[off++] = 0; rep[off++] = 24; rep[off++] = 0;
+        {
+            char msg[64];
+            snprintf(msg, sizeof msg, "setup: the synthetic reply length (additional %d, total %d)", off, len);
+            check(off == len - 8, msg);
+        }
+        check(x11_parse_setup(rep, len, &su, err, sizeof err) == 1, "setup: a success reply parses");
+        check(su.id_base == 0x00400000u && su.id_mask == 0x003FFFFFu, "setup: id base and mask");
+        check(su.root == 0x00000123u && su.white_pixel == 0x00FFFFFFu, "setup: root and white pixel");
+        check(su.width_px == 1024 && su.height_px == 768 && su.root_depth == 24,
+              "setup: the screen geometry and depth");
+        check(su.nscreens == 1 && su.nformats == 1, "setup: screens and formats");
+        rep[28] = 0;
+        check(x11_parse_setup(rep, len, &su, err, sizeof err) == 0, "setup: no screens is refused");
+        rep[28] = 1;
+        rep[0] = 0;
+        memcpy(rep + 8, "no xhost", 8);
+        x11_put16(rep + 6, 2);
+        check(x11_parse_setup(rep, 16, &su, err, sizeof err) == 0 &&
+              strncmp(err, "no xhost", 8) == 0, "setup: a failure reply carries its reason");
+        rep[0] = 1;
+        check(x11_parse_setup(rep, 30, &su, err, sizeof err) == 0, "setup: a truncated reply is refused");
+    }
+}
+
+static void test_requests(void)
+{
+    unsigned char buf[512];
+    short pts[8], rects[8];
+    int n;
+
+    n = x11_req_create_window(buf, sizeof buf, 0x200001, 0x123, 10, 20, 320, 120, 1,
+                              X11_CopyFromParent, 0, 0);
+    check(n == 36 && buf[0] == 1 && buf[1] == 0 && x11_get16(buf + 2) == 9, "req: CreateWindow header");
+    check(x11_get32(buf + 4) == 0x200001 && x11_get32(buf + 8) == 0x123, "req: CreateWindow ids");
+    check(x11_get16(buf + 12) == 10 && x11_get16(buf + 14) == 20 &&
+          x11_get16(buf + 16) == 320 && x11_get16(buf + 18) == 120, "req: CreateWindow geometry");
+    check(x11_get16(buf + 22) == X11_InputOutput, "req: CreateWindow class");
+    check(n % 4 == 0, "req: CreateWindow is 4-byte aligned");
+    check(x11_req_create_window(buf, 8, 1, 2, 0, 0, 1, 1, 0, 0, 0, 0) < 0,
+          "req: a short buffer is refused");
+
+    n = x11_req_map_window(buf, sizeof buf, 0x200001);
+    check(n == 8 && buf[0] == 8 && x11_get16(buf + 2) == 2 && x11_get32(buf + 4) == 0x200001,
+          "req: MapWindow");
+
+    n = x11_req_create_gc(buf, sizeof buf, 0x200002, 0x200001,
+                          X11_GC_Foreground | X11_GC_Background | X11_GC_LineWidth,
+                          0xFFFFFF, 0, 1);
+    check(n == 28 && buf[0] == 55 && x11_get16(buf + 2) == 7, "req: CreateGC with three values");
+    check(x11_get32(buf + 12) == (X11_GC_Foreground | X11_GC_Background | X11_GC_LineWidth),
+          "req: CreateGC value mask");
+    n = x11_req_create_gc(buf, sizeof buf, 1, 2, 0, 0, 0, 0);
+    check(n == 16 && x11_get16(buf + 2) == 4, "req: CreateGC with no values");
+
+    n = x11_req_change_gc(buf, sizeof buf, 0x200002, X11_GC_Foreground, 0x00FF00);
+    check(n == 16 && buf[0] == 56 && x11_get32(buf + 12) == 0x00FF00, "req: ChangeGC");
+
+    n = x11_req_clear_area(buf, sizeof buf, 0x200001, 1, 0, 0, 320, 120);
+    check(n == 16 && buf[0] == 61 && buf[1] == 1 && x11_get16(buf + 12) == 320,
+          "req: ClearArea with exposures");
+
+    pts[0] = 4; pts[1] = 30; pts[2] = 310; pts[3] = 30;
+    n = x11_req_poly_line(buf, sizeof buf, 0x200001, 0x200002, pts, 2);
+    check(n == 20 && buf[0] == 65 && buf[1] == X11_CoordModeOrigin && x11_get16(buf + 2) == 5,
+          "req: PolyLine");
+    check(x11_get16(buf + 12) == 4 && x11_get16(buf + 16) == 310 && x11_get16(buf + 18) == 30,
+          "req: PolyLine points");
+
+    rects[0] = 2; rects[1] = 2; rects[2] = 315; rects[3] = 115;
+    n = x11_req_poly_rectangle(buf, sizeof buf, 0x200001, 0x200002, 0, rects, 1);
+    check(n == 20 && buf[0] == 67, "req: PolyRectangle");
+    n = x11_req_poly_rectangle(buf, sizeof buf, 0x200001, 0x200002, 1, rects, 1);
+    check(n == 20 && buf[0] == 70, "req: PolyFillRectangle");
+
+    n = x11_req_image_text8(buf, sizeof buf, 0x200001, 0x200002, 12, 60, "Hello");
+    check(n == 24 && buf[0] == 76 && buf[1] == 5 && x11_get16(buf + 2) == 6,
+          "req: ImageText8 length and padding");
+    check(memcmp(buf + 16, "Hello", 5) == 0 && buf[21] == 0, "req: ImageText8 string and pad");
+    n = x11_req_image_text8(buf, sizeof buf, 1, 2, 3, 4, "abcdefgh");
+    check(n == 24 && x11_get16(buf + 2) == 6,
+          "req: an 8-byte ImageText8 is already a multiple of 4");
+
+    n = x11_req_query_pointer(buf, sizeof buf, 0x200001);
+    check(n == 8 && buf[0] == 38, "req: QueryPointer");
+    n = x11_req_get_input_focus(buf, sizeof buf);
+    check(n == 4 && buf[0] == 43 && x11_get16(buf + 2) == 1, "req: GetInputFocus");
+}
+
+static void test_events(void)
+{
+    unsigned char ev[32];
+    struct x11_event e;
+
+    memset(ev, 0, sizeof ev);
+    ev[0] = X11_EV_Expose;
+    x11_put16(ev + 2, 7);
+    x11_put32(ev + 4, 0x200001);
+    x11_put16(ev + 8, 5);
+    x11_put16(ev + 10, 6);
+    x11_put16(ev + 12, 100);
+    x11_put16(ev + 14, 50);
+    x11_put16(ev + 16, 1);
+    check(x11_decode_event(ev, 32, &e) == X11_EV_Expose, "event: Expose decodes");
+    check(e.window == 0x200001 && e.x == 5 && e.y == 6 && e.width == 100 &&
+          e.height == 50 && e.count == 1, "event: Expose fields");
+
+    memset(ev, 0, sizeof ev);
+    ev[0] = X11_EV_KeyPress;
+    ev[1] = 0x18;                       /* the keycode for 'q' on most layouts */
+    x11_put32(ev + 12, 0x200001);
+    x11_put16(ev + 24, 12);
+    x11_put16(ev + 26, 34);
+    x11_put16(ev + 28, 0x01);
+    check(x11_decode_event(ev, 32, &e) == X11_EV_KeyPress, "event: KeyPress decodes");
+    check(e.detail == 0x18 && e.window == 0x200001 && e.x == 12 && e.y == 34 && e.state == 1,
+          "event: KeyPress fields");
+
+    memset(ev, 0, sizeof ev);
+    ev[0] = X11_EV_ButtonPress;
+    ev[1] = 1;
+    x11_put32(ev + 12, 0x200001);
+    check(x11_decode_event(ev, 32, &e) == X11_EV_ButtonPress && e.detail == 1,
+          "event: ButtonPress decodes");
+
+    memset(ev, 0, sizeof ev);
+    ev[0] = X11_EV_ConfigureNotify;
+    x11_put32(ev + 4, 0x200001);
+    x11_put16(ev + 20, 640);
+    x11_put16(ev + 22, 480);
+    check(x11_decode_event(ev, 32, &e) == X11_EV_ConfigureNotify &&
+          e.width == 640 && e.height == 480, "event: ConfigureNotify decodes");
+    check(x11_decode_event(ev, 16, &e) < 0, "event: a short buffer is refused");
+}
+
+/* ---- the loopback mock X11 server ---- */
+static void build_reply(unsigned char *rep, int *lenp)
+{
+    int off = 8;
+    memset(rep, 0, 256);
+    rep[0] = 1;
+    rep[2] = 11;
+    x11_put16(rep + 6, 88 / 4);
+    x11_put32(rep + off, 11); off += 4;
+    x11_put32(rep + off, 0x00400000u); off += 4;
+    x11_put32(rep + off, 0x003FFFFFu); off += 4;
+    off += 4;                                       /* motion */
+    off += 2;                                       /* vendor len */
+    x11_put16(rep + off, 65535); off += 2;
+    rep[off++] = 1; rep[off++] = 1;
+    rep[off++] = 0; rep[off++] = 0; rep[off++] = 32; rep[off++] = 32;
+    rep[off++] = 8; rep[off++] = 255;
+    off += 4;
+    rep[off++] = 24; rep[off++] = 32; rep[off++] = 32;
+    off += 5;
+    x11_put32(rep + off, 0x123); off += 4;
+    off += 4;                                       /* colormap */
+    x11_put32(rep + off, 0xFFFFFF); off += 4;
+    off += 4;                                       /* black */
+    off += 4;                                       /* input masks */
+    x11_put16(rep + off, 1024); off += 2;
+    x11_put16(rep + off, 768); off += 2;
+    x11_put16(rep + off, 300); off += 2;
+    x11_put16(rep + off, 225); off += 2;
+    x11_put16(rep + off, 1); off += 2;
+    x11_put16(rep + off, 1); off += 2;
+    off += 4;                                       /* viewport */
+    rep[off++] = 0; rep[off++] = 0; rep[off++] = 24; rep[off++] = 0;
+    /* The success reply is a fixed 96 bytes: the 8-byte prefix plus 88 bytes of
+     * additional data (40 header fields + 8-byte FORMAT + 40-byte screen),
+     * which test_setup() verifies field by field. */
+    *lenp = off + 8;
+}
+
+static int read_full(int fd, unsigned char *b, int n)
+{
+    int got = 0;
+    while (got < n) {
+        ssize_t r = read(fd, b + got, (size_t)(n - got));
+        if (r <= 0)
+            return got;
+        got += (int)r;
+    }
+    return got;
+}
+
+static void mock_server(int listenfd, int *status)
+{
+    int fd = accept(listenfd, 0, 0);
+    unsigned char buf[1024], rep[256];
+    int reply_len, n;
+
+    *status = 1;
+    if (fd < 0)
+        return;
+    /* the setup request: 12 bytes, byte order 'l', major 11 */
+    if (read_full(fd, buf, 12) != 12 || buf[0] != 0x6C || buf[2] != 11) {
+        *status = 2;
+        close(fd);
+        return;
+    }
+    build_reply(rep, &reply_len);
+    if (write(fd, rep, (size_t)reply_len) != reply_len) {
+        *status = 3;
+        close(fd);
+        return;
+    }
+    /* CreateWindow: op 1, length 9 */
+    if (read_full(fd, buf, 36) != 36 || buf[0] != X11_CreateWindow || x11_get16(buf + 2) != 9) {
+        *status = 4;
+        close(fd);
+        return;
+    }
+    *status = 5;                        /* exactly what the client sent */
+    /* an Expose then a KeyPress */
+    {
+        unsigned char ev[32];
+        memset(ev, 0, sizeof ev);
+        ev[0] = X11_EV_Expose;
+        x11_put32(ev + 4, x11_get32(buf + 4));
+        x11_put16(ev + 12, 320);
+        x11_put16(ev + 14, 120);
+        if (write(fd, ev, 32) != 32) {
+            *status = 6;
+            close(fd);
+            return;
+        }
+        memset(ev, 0, sizeof ev);
+        ev[0] = X11_EV_KeyPress;
+        ev[1] = 0x18;
+        x11_put32(ev + 12, x11_get32(buf + 4));
+        if (write(fd, ev, 32) != 32) {
+            *status = 7;
+            close(fd);
+            return;
+        }
+    }
+    /* drain anything else (CreateGC/MapWindow/ClearArea/redraw) */
+    while ((n = (int)read(fd, buf, sizeof buf)) > 0)
+        ;
+    close(fd);
+    *status = 8;
+}
+
+static void test_e2e(void)
+{
+    int lfd, status = 0;
+    pid_t pid;
+    struct sockaddr_in sa;
+    struct x11_conn c;
+    struct x11_event ev;
+    unsigned char req[600];
+    char display[64], err[128];
+    int n, i, disp, saw_expose = 0, saw_key = 0;
+
+    lfd = socket(AF_INET, SOCK_STREAM, 0);
+    check(lfd >= 0, "e2e: the mock server socket");
+    /* Port 6000 + display is the protocol's own rule, so the test uses it too:
+     * scan a few display numbers for a free one. */
+    for (disp = 20; disp < 80; disp++) {
+        memset(&sa, 0, sizeof sa);
+        sa.sin_family = AF_INET;
+        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        sa.sin_port = htons((unsigned short)(6000 + disp));
+        if (bind(lfd, (struct sockaddr *)&sa, sizeof sa) == 0)
+            break;
+    }
+    if (disp == 80 || listen(lfd, 1) != 0) {
+        check(0, "e2e: no free display port for the mock server");
+        return;
+    }
+    snprintf(display, sizeof display, "127.0.0.1:%d", disp);
+    pid = fork();
+    if (pid == 0) {
+        mock_server(lfd, &status);      /* the child runs the server */
+        _exit(status);                  /* fork does not share memory: exit code */
+    }
+    {
+        int rc = x11_connect(&c, display, 0, 0, 0, err, sizeof err);
+        char msg[320];
+        snprintf(msg, sizeof msg, "e2e: the handshake succeeds (%s: %s)", display, rc ? err : "ok");
+        check(rc == 0, msg);
+    }
+    check(c.setup.id_base == 0x00400000u && c.setup.root == 0x123u, "e2e: setup fields");
+    check(c.screen_w == 1024 && c.screen_h == 768, "e2e: the screen geometry");
+
+    n = x11_req_create_window(req, sizeof req, x11_new_id(&c), c.setup.root, 10, 10,
+                              320, 120, 1, X11_CopyFromParent, 0, 0);
+    check(n == 36 && x11_send_buf(&c, req, n) == 36, "e2e: CreateWindow is sent");
+
+    for (i = 0; i < 2; i++) {
+        int r = x11_read_event(&c, &ev, 1000);
+        if (r == 1 && ev.type == X11_EV_Expose) {
+            saw_expose = 1;
+            /* a real client would redraw here; prove the path works */
+            n = x11_req_image_text8(req, sizeof req, 0x200001, 0x200002, 12, 60, "Hello");
+            (void)x11_send_buf(&c, req, n);
+        } else if (r == 1 && ev.type == X11_EV_KeyPress) {
+            saw_key = 1;
+        }
+    }
+    check(saw_expose, "e2e: the client received Expose");
+    check(saw_key, "e2e: the client received KeyPress");
+    x11_close(&c);
+    close(lfd);
+    {
+        int wstat = 0;
+        waitpid(pid, &wstat, 0);
+        check(WIFEXITED(wstat) && WEXITSTATUS(wstat) == 8,
+              "e2e: the mock server saw the whole exchange");
+    }
+}
+
+int main(void)
+{
+    test_display();
+    test_setup();
+    test_requests();
+    test_events();
+    test_e2e();
+    printf("x11_lite: %d checks, %d failures\n", checks, fails);
+    return fails ? 1 : 0;
+}

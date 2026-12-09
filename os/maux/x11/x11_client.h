@@ -1,0 +1,43 @@
+/* x11_client.h -- the libx11-lite transport and connection state (A2-666).
+ *
+ * One connection, one socket, no allocation. On the Apple the transport is the
+ * maux gateway (net_open("tcp://host:port") and net_read/net_write/net_poll);
+ * the host build (-DX11_HOST) uses a plain POSIX socket instead, which is what
+ * lets the test suite speak the real protocol bytes to a loopback mock server.
+ */
+#ifndef MAUX_X11_CLIENT_H
+#define MAUX_X11_CLIENT_H
+
+#include "x11_proto.h"
+
+struct x11_conn {
+    int fd;                     /* net handle (target) or socket (host) */
+    struct x11_setup setup;
+    unsigned next_id;
+    unsigned screen_w, screen_h;
+    int connected;
+};
+
+/* Connect, do the setup handshake and fill c->setup. Returns 0 on success, -1
+ * with a message in err (when given). authname/auth may be NULL/empty for the
+ * no-auth case. */
+int x11_connect(struct x11_conn *c, const char *display, const char *authname,
+                const unsigned char *auth, int authlen, char *err, int errcap);
+
+/* Write a whole request (built by the x11_req_* helpers). Returns the bytes
+ * written or -1. */
+int x11_write(struct x11_conn *c, const unsigned char *req, int len);
+
+/* Wait up to timeout_ms for one event. Returns 1 and fills ev, 0 on timeout,
+ * -1 when the connection closed or failed. */
+int x11_read_event(struct x11_conn *c, struct x11_event *ev, int timeout_ms);
+
+void x11_close(struct x11_conn *c);
+
+/* The next free resource id, from the server's base/mask. */
+unsigned x11_new_id(struct x11_conn *c);
+
+/* A convenience: build+send one request in one call. */
+int x11_send_buf(struct x11_conn *c, const unsigned char *req, int len);
+
+#endif /* MAUX_X11_CLIENT_H */
