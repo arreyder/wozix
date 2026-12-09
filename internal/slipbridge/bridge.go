@@ -390,6 +390,42 @@ func (p *Peer) handleSafe(typ byte, body []byte) (outType byte, reply []byte, ok
 	return p.Handle(typ, body)
 }
 
+// PaceGap is the pause a PacedWriter leaves between two bytes of one reply.
+// The 6551 is wire-clocked and its receive register is one byte deep: net.c's
+// own comment records that "any window > 1 lets the host emit contiguous reply
+// bytes with no inter-byte gap, and the 6551's shift register is wire-clocked
+// -- a kernel SEI stretch ... loses a byte mid-burst". The gateway solves this
+// with its credit protocol; a2slipd writes to netd's framer instead, so it
+// leaves the gap itself. Without it the guest never completes a frame and
+// reports neither a frame nor a CRC error (A2-692: rx_packets 0, crc_errors 0).
+const PaceGap = time.Millisecond
+
+// pacedWriter writes one byte per call with PaceGap between them. It wraps
+// the *serial* side only (a2slipd's wire), so Serve's own readers and tests
+// keep seeing whole frames.
+type pacedWriter struct {
+	w   io.Writer
+	gap time.Duration
+}
+
+// NewPacedWriter returns a writer that leaves a gap between the bytes it is
+// handed, one byte per Write.
+func NewPacedWriter(w io.Writer) io.Writer {
+	return &pacedWriter{w: w, gap: PaceGap}
+}
+
+func (p *pacedWriter) Write(b []byte) (int, error) {
+	for i := range b {
+		if _, err := p.w.Write(b[i : i+1]); err != nil {
+			return i, err
+		}
+		if i+1 < len(b) {
+			time.Sleep(p.gap)
+		}
+	}
+	return len(b), nil
+}
+
 // Serve decodes a byte stream, hands frames to the peer and writes the replies
 // back. It is what both the TCP listener and the serial device use.
 func Serve(rw io.ReadWriter, p *Peer) error {

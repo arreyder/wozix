@@ -1,6 +1,7 @@
 package slipbridge
 
 import (
+	"bytes"
 	"encoding/hex"
 	"net"
 	"strings"
@@ -99,3 +100,24 @@ func buildICMP(src, dst net.IP, icmp []byte) []byte {
 }
 
 var _ = strings.TrimSpace
+
+// A2-692: replies must leave a gap between bytes. The guest's 6551 has a
+// one-byte receive register and the kernel can lose a byte mid-burst, which
+// showed up as a frame that never completed and never even counted as a CRC
+// error. The paced writer is what a2slipd puts on its wire.
+func TestA2692PacedWriterLeavesAGap(t *testing.T) {
+	var buf bytes.Buffer
+	w := NewPacedWriter(&buf)
+	frame := Encode(TypeIPv4, []byte{1, 2, 3, 4})
+	start := time.Now()
+	if n, err := w.Write(frame); err != nil || n != len(frame) {
+		t.Fatalf("Write = %d, %v", n, err)
+	}
+	if !bytes.Equal(buf.Bytes(), frame) {
+		t.Fatal("the paced writer changed the bytes")
+	}
+	want := time.Duration(len(frame)-1) * PaceGap
+	if elapsed := time.Since(start); elapsed < want {
+		t.Fatalf("wrote %d bytes in %v, want at least %v of gaps", len(frame), elapsed, want)
+	}
+}
