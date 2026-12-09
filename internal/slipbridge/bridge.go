@@ -466,7 +466,24 @@ func NewPacedWriter(w io.Writer) io.Writer {
 	return &pacedWriter{w: w, gap: PaceGap}
 }
 
+// longFramePace: a frame past this many bytes leaves a wider gap per byte.
+// A2-713's tap forensics: on the same wire, 30-byte ICMP replies landed but
+// the 73-byte DNS reply failed in every copy across four boots, with the
+// guest's rx+crc_errors accounting for every physical copy. The guest drops
+// single bytes in the long kernel stretches (tap/disk writes, scan storms)
+// and any one drop kills the frame's CRC; a wider gap gives every byte a
+// longer window instead of making the whole frame miss its deadline. Short
+// frames keep the calibrated 2.5 ms gap (a2-694/a2-695).
+const (
+	longFrameBytes = 48
+	longFrameGap   = 4 * time.Millisecond
+)
+
 func (p *pacedWriter) Write(b []byte) (int, error) {
+	gap := p.gap
+	if len(b) > longFrameBytes {
+		gap = longFrameGap
+	}
 	// A SLIP sync preamble before every frame. The guest's receive path can
 	// lose the first bytes of a burst (the 6551's register and the kernel's
 	// ring are armed on the first poll, and A2-693's RX hex dump shows the
@@ -481,7 +498,7 @@ func (p *pacedWriter) Write(b []byte) (int, error) {
 		if _, err := p.w.Write([]byte{Flag}); err != nil {
 			return 0, err
 		}
-		time.Sleep(p.gap)
+		time.Sleep(gap)
 	}
 	for i := range b {
 		waitFlow()
@@ -489,7 +506,7 @@ func (p *pacedWriter) Write(b []byte) (int, error) {
 			return i, err
 		}
 		if i+1 < len(b) {
-			time.Sleep(p.gap)
+			time.Sleep(gap)
 		}
 	}
 	return len(b), nil
