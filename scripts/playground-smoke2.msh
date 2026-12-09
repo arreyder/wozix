@@ -1,6 +1,7 @@
 pass=0
 fail=0
-O=/mnt/MINIX/OUT.TMP
+O=/mnt/MINIX/OUT.X
+X=/mnt/MINIX/OUT.TMP
 ok()  { echo "SMOKE2 PASS $1"; V="$V+$1"; pass=$((pass + 1)); }
 bad() { echo "SMOKE2 FAIL $1"; V="$V-$1"; fail=$((fail + 1)); }
 chk() { case "$2" in *"$3"*) ok "$1" ;; *) bad "$1" "$2" ;; esac; }
@@ -51,10 +52,10 @@ echo "-- post-daemon guest log --"
 service netd stop 2>&1
 echo "=== SMOKE2-LOG verdicts: $V ===" > /mnt/MINIX/SMOKE2.LOG
 echo "=== SMOKE2-DONE ok=$pass fail=$fail ===" >$O
-cat $O >> /mnt/MINIX/SMOKE2.LOG
+cat /mnt/MINIX/SMOKE2.LOG $O >$X; cat $X > /mnt/MINIX/SMOKE2.LOG
 cat /mnt/MINIX/var/run/netd.stat >$O 2>&1
-cat $O >> /mnt/MINIX/SMOKE2.LOG
+cat /mnt/MINIX/SMOKE2.LOG $O >$X; cat $X > /mnt/MINIX/SMOKE2.LOG
 a2dump -c 4 >$O 2>&1
-cat $O >> /mnt/MINIX/SMOKE2.LOG
+cat /mnt/MINIX/SMOKE2.LOG $O >$X; cat $X > /mnt/MINIX/SMOKE2.LOG
 echo "=== SMOKE2-DONE ok=$pass fail=$fail ==="
 

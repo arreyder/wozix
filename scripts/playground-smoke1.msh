@@ -1,11 +1,13 @@
 pass=0
 fail=0
 L=/mnt/MINIX/SMOKE1.LOG
-O=/mnt/MINIX/OUT.TMP
-ok()  { echo "SMOKE1 PASS $1"; echo "SMOKE1 PASS $1" >$O; cat $O >>$L; pass=$((pass + 1)); }
-bad() { echo "SMOKE1 FAIL $1 [$2]"; echo "SMOKE1 FAIL $1 [$2]" >$O; cat $O >>$L; fail=$((fail + 1)); }
+O=/mnt/MINIX/OUT.X
+X=/mnt/MINIX/OUT.TMP
+w()   { echo "$1" >$O; cat $L $O >$X; cat $X >$L; }
+ok()  { echo "SMOKE1 PASS $1"; w "SMOKE1 PASS $1"; pass=$((pass + 1)); }
+bad() { echo "SMOKE1 FAIL $1"; w "SMOKE1 FAIL $1 [$2]"; fail=$((fail + 1)); }
 chk() { case "$2" in *"$3"*) ok "$1" ;; *) bad "$1" "$2" ;; esac; }
-run() { $@ >$O 2>&1; echo "--- $1 ---"; out=$(cat $O 2>&1); echo "$out"; cat $O >>$L; }
+run() { out=$($@ 2>&1); echo "$out"; w "$out"; }
 echo "=== SMOKE1 BEGIN ==="
 clear
 ok clear
@@ -28,10 +30,10 @@ chk banner "$out" "#"
 run fortune
 if [ -n "$out" ]; then ok fortune; else bad fortune "empty"; fi
 out=$(echo '{"a":"ok"}' | jq -r .a 2>&1)
-echo "$out" >$O; cat $O >>$L; echo "$out"
+echo "$out"; w "$out"
 chk jq "$out" "ok"
 out=$(echo "2+2" | bc 2>&1)
-echo "$out" >$O; cat $O >>$L; echo "$out"
+echo "$out"; w "$out"
 chk bc "$out" "4"
 run utime echo hi
 chk utime "$out" "hi"
