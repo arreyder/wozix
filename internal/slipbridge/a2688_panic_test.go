@@ -1,0 +1,101 @@
+package slipbridge
+
+import (
+	"encoding/hex"
+	"net"
+	"strings"
+	"testing"
+	"time"
+)
+
+// A2-688: the exact wire bytes a2slipd received in A2-687 -- an ICMP echo
+// request to 10.77.0.1, the first frame netd ever sent.
+const a2688Frame = "7e404500001c00010000400166440a4d00020a4d00010800cc512bad0001ac997e"
+
+func TestA2688ICMPEchoFrameDoesNotPanic(t *testing.T) {
+	raw, err := hex.DecodeString(a2688Frame)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := New(Config{IP: apple, Peer: host, MTU: 576})
+	dec := &Decoder{}
+	handled := 0
+	for _, b := range raw {
+		typ, body, ferr := dec.Feed(b)
+		if ferr != nil {
+			t.Fatalf("Feed: %v", ferr)
+		}
+		if body != nil {
+			handled++
+			// The regression is the panic, not the verdict: the peer may
+			// answer or drop, it must not take the process down.
+			_, _, _ = p.Handle(typ, body)
+		}
+	}
+	if handled < 1 {
+		t.Fatalf("decoded %d frames, want at least 1", handled)
+	}
+}
+
+// The A2-687 panic was a port-53 datagram: the default resolver called
+// net.DefaultResolver.LookupIP(nil, ...) and the net package dereferenced the
+// nil context. A real lookup must be attempted with a bounded context and must
+// fail as a DNS error rather than as a nil-pointer panic.
+func TestA2688DNSQueryWithDefaultResolverDoesNotPanic(t *testing.T) {
+	p := New(Config{IP: apple, Peer: host, MTU: 576}) // no Resolver: the default
+	q := buildQuery(t, "a2688.invalid", 0x6880)
+	req := buildUDP(host, apple, 40000, UDPDNS, q)
+
+	done := make(chan struct{})
+	var ok bool
+	go func() {
+		defer close(done)
+		_, _, ok = p.Handle(TypeIPv4, req) // must not panic
+	}()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the DNS lookup did not return")
+	}
+	if !ok {
+		t.Fatal("a resolver failure must still produce a DNS error reply")
+	}
+	if s := p.Stats(); s.DNSIn != 1 {
+		t.Fatalf("counters: %+v", s)
+	}
+}
+
+// A frame handler that panics for any reason must fail closed: dropped,
+// counted, link intact.
+func TestA2688HandlerPanicFailsClosed(t *testing.T) {
+	p := New(Config{IP: apple, Peer: host, MTU: 576, Resolver: func(string) ([]net.IP, error) {
+		panic("resolver exploded")
+	}})
+	q := buildQuery(t, "panic.test", 0x6881)
+	req := buildUDP(host, apple, 40000, UDPDNS, q)
+
+	if _, _, ok := p.handleSafe(TypeIPv4, req); ok {
+		t.Fatal("a panicking handler must not report a reply")
+	}
+	if s := p.Stats(); s.Panics != 1 {
+		t.Fatalf("panic was not counted: %+v", s)
+	}
+	// the peer is still alive afterwards: another frame is still handled
+	// (its verdict does not matter, that it returns at all does)
+	_, _, _ = p.handleSafe(TypeIPv4, req)
+}
+
+func buildICMP(src, dst net.IP, icmp []byte) []byte {
+	ip := make([]byte, 20+len(icmp))
+	ip[0] = 0x45
+	ip[2] = byte((20 + len(icmp)) >> 8)
+	ip[3] = byte(20 + len(icmp))
+	ip[8] = 64
+	ip[9] = 1
+	copy(ip[12:16], src.To4())
+	copy(ip[16:20], dst.To4())
+	copy(ip[20:], icmp)
+	return ip
+}
+
+var _ = strings.TrimSpace

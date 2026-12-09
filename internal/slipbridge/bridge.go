@@ -1,6 +1,7 @@
 package slipbridge
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -45,11 +46,12 @@ type Config struct {
 
 // Stats are the counters a2slipd prints and the tests assert on.
 type Stats struct {
-	Frames                                  uint64
-	RXPackets, TXPackets, RXBytes, TXBytes  uint64
-	CRCErrors, Dropped, Bad                 uint64
-	ICMPIn, ICMPOut, UDPIn, UDPOut, DNSIn   uint64
-	VJCompressed, VJUncompressed            uint64
+	Frames                                 uint64
+	RXPackets, TXPackets, RXBytes, TXBytes uint64
+	CRCErrors, Dropped, Bad                uint64
+	ICMPIn, ICMPOut, UDPIn, UDPOut, DNSIn  uint64
+	Panics                                 uint64
+	VJCompressed, VJUncompressed           uint64
 }
 
 // Peer is the host-side IPv4 peer: it decompresses what the Apple sends,
@@ -74,8 +76,15 @@ func New(cfg Config) *Peer {
 		cfg.MTU = 576
 	}
 	if cfg.Resolver == nil {
+		/* LookupIP walks ctx.Done() before it does anything else, so a nil
+		 * context is a nil-pointer dereference inside the net package, not a
+		 * DNS error: the first port-53 datagram the Apple sent took the whole
+		 * bridge down (A2-688, panic stack in the evidence). A bounded
+		 * context also keeps a stalled resolver from freezing the link. */
 		cfg.Resolver = func(name string) ([]net.IP, error) {
-			return net.DefaultResolver.LookupIP(nil, "ip4", name)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			return net.DefaultResolver.LookupIP(ctx, "ip4", name)
 		}
 	}
 	return &Peer{cfg: cfg, decomp: &vjhc.Decompressor{}}
@@ -270,8 +279,8 @@ func (p *Peer) build(to, from net.IP, proto byte, payload []byte) ([]byte, bool)
 	binary.BigEndian.PutUint16(out[6:8], 0)
 	out[8] = 64
 	out[9] = proto
-	copy(out[12:16], from.To4())   /* source */
-	copy(out[16:20], to.To4())     /* destination */
+	copy(out[12:16], from.To4()) /* source */
+	copy(out[16:20], to.To4())   /* destination */
 	binary.BigEndian.PutUint16(out[10:12], checksum(out[:20]))
 	copy(out[20:], payload)
 	return out, true
@@ -366,6 +375,21 @@ func (p *Peer) writePcap(pkt []byte) {
 	_, _ = p.cfg.Pcap.Write(rec)
 }
 
+// handleSafe runs the frame handler behind a panic guard. A malformed or
+// unexpected frame must fail closed -- dropped and counted -- and never take
+// the peer, the connection or the bridge process down with it (A2-688). The
+// guard is deliberately here rather than in Handle so it also covers the
+// compression and resolver paths Handle reaches.
+func (p *Peer) handleSafe(typ byte, body []byte) (outType byte, reply []byte, ok bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			p.stats.Panics++
+			outType, reply, ok = 0, nil, false
+		}
+	}()
+	return p.Handle(typ, body)
+}
+
 // Serve decodes a byte stream, hands frames to the peer and writes the replies
 // back. It is what both the TCP listener and the serial device use.
 func Serve(rw io.ReadWriter, p *Peer) error {
@@ -384,7 +408,7 @@ func Serve(rw io.ReadWriter, p *Peer) error {
 			case ferr != nil:
 				return ferr
 			case body != nil:
-				if outType, reply, ok := p.Handle(typ, body); ok {
+				if outType, reply, ok := p.handleSafe(typ, body); ok {
 					if _, werr := rw.Write(Encode(outType, reply)); werr != nil {
 						return werr
 					}
