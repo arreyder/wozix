@@ -310,6 +310,14 @@ $(BIN)/maux-llvm/netd.bin: apps/maux/netd.c $(MAUX_APP_HDRS) $(MAUX_NETD_HDRS) \
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Os -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/netd.c \
 	    os/maux/netd/slip_crc.c os/maux/netd/vjhc.c os/maux/netd/ipv4_core.c
+# A2-677: the live link dashboard formats through tinyfmt.h only, so it links
+# with MAUX_NOSTDIO=1 and no printf; -Oz keeps it well under the $0800-$BE00
+# user window.
+$(BIN)/maux-llvm/linkmon.bin: apps/maux/linkmon.c apps/maux/linkmon_core.h \
+    $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o \
+    sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
 $(BIN)/maux-llvm/%.bin: apps/maux/%.c $(MAUX_APP_HDRS) $(MAUX_NETD_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Os -Wl,-Map=$(@:.bin=.map) -o $@ $<
