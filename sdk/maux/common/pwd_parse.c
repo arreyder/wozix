@@ -37,18 +37,18 @@ static void pp_copy(char *dst, int cap, const char *fs, int fl)
 
 static int pp_id(const char *fs, int fl, unsigned *out)
 {
-    unsigned v = 0;
+    unsigned long v = 0;
     int i;
-    if (fl <= 0)
+    if (fl <= 0 || fl > 5)          /* 5 digits max: 99999, no 32-bit wrap */
         return -1;
     for (i = 0; i < fl; i++) {
         if (fs[i] < '0' || fs[i] > '9')
             return -1;
-        v = v * 10u + (unsigned)(fs[i] - '0');
-        if (v > 65535u)
-            return -1;
+        v = v * 10ul + (unsigned long)(fs[i] - '0');
     }
-    *out = v;
+    if (v > 65535ul)                /* Minix v2 i_uid/i_gid are uint16 */
+        return -1;
+    *out = (unsigned)v;
     return 0;
 }
 

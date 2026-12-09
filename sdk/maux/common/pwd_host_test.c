@@ -110,6 +110,11 @@ int main(void)
               "pwd id overflow rejected");
     }
     {
+        const char *line = "u:x:70000:100:G:/:/bin/sh";
+        check(maux_pwd_parse_line(line, line + strlen(line), &pf) != 0,
+              "pwd id 70000 rejected (no 16-bit wrap)");
+    }
+    {
         const char *line = ":x:0:0:G:/:/bin/sh";
         check(maux_pwd_parse_line(line, line + strlen(line), &pf) != 0,
               "pwd empty name rejected");

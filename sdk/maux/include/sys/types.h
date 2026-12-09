@@ -16,8 +16,8 @@ typedef long off_t;         /* ProDOS EOF is 24 bits */
 typedef int ssize_t;
 typedef int pid_t;          /* a pid is the process's RamWorks bank number */
 typedef unsigned mode_t;
-typedef unsigned char uid_t;
-typedef unsigned char gid_t;
+typedef unsigned uid_t;   /* Minix v2 i_uid is uint16 (A2-719) */
+typedef unsigned gid_t;   /* Minix v2 i_gid is uint16 (A2-719) */
 typedef unsigned long dev_t;
 typedef unsigned long ino_t;
 typedef unsigned nlink_t;
