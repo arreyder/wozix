@@ -21,6 +21,7 @@ var traceBytes = os.Getenv("A2SLIPD_TRACE") != ""
 // Protocol numbers and well-known ports the peer answers.
 const (
 	ProtoICMP = 1
+	ProtoTCP  = 6
 	ProtoUDP  = 17
 
 	ICMPEcho      = 8
@@ -50,6 +51,7 @@ type Stats struct {
 	RXPackets, TXPackets, RXBytes, TXBytes uint64
 	CRCErrors, Dropped, Bad                uint64
 	ICMPIn, ICMPOut, UDPIn, UDPOut, DNSIn  uint64
+	TCPIn, TCPOut                          uint64
 	Panics                                 uint64
 	VJCompressed, VJUncompressed           uint64
 }
@@ -57,11 +59,28 @@ type Stats struct {
 // Peer is the host-side IPv4 peer: it decompresses what the Apple sends,
 // answers ICMP Echo and UDP port 7, resolves UDP port 53 with the Go resolver,
 // and builds the datagrams it sends back. No root, no TUN device.
+// outFrame is one queued outbound link frame (SLIP type + body as Handle
+// would return it). TCP replies can be several segments per input segment,
+// so they queue here and Serve/ServePPP drain them (A2-714).
+type outFrame struct {
+	typ  byte
+	body []byte
+}
+
 type Peer struct {
 	cfg    Config
 	decomp *vjhc.Decompressor
-	stats  Stats
-	pcapHd bool
+	comp   *vjhc.Compressor
+	tcp    *tcpPeer
+	ppp    *pppState
+	outQ   []outFrame
+	// compressOut compresses outbound TCP (RFC 1144). Off by default for the
+	// SLIP path: the serial ServeWith duplicates frames (copies=2) and a
+	// duplicated compressed frame desyncs the peer decompressor. PPP mode
+	// turns it on once IPCP has acked VJHC in both directions (A2-714).
+	compressOut bool
+	stats       Stats
+	pcapHd      bool
 }
 
 // New builds a peer. A nil resolver falls back to net.DefaultResolver.
@@ -87,7 +106,13 @@ func New(cfg Config) *Peer {
 			return net.DefaultResolver.LookupIP(ctx, "ip4", name)
 		}
 	}
-	return &Peer{cfg: cfg, decomp: &vjhc.Decompressor{}}
+	return &Peer{
+		cfg:    cfg,
+		decomp: &vjhc.Decompressor{},
+		comp:   &vjhc.Compressor{},
+		tcp:    newTCPPeer(),
+		ppp:    newPPPState(cfg),
+	}
 }
 
 // Stats returns a snapshot of the counters.
@@ -155,6 +180,14 @@ func (p *Peer) Handle(typ byte, body []byte) (byte, []byte, bool) {
 
 	reply, ok := p.ip4(pkt)
 	if !ok {
+		// TCP replies queue in outQ (multi-segment); pop the first as this
+		// frame's return and let Serve drain the rest. Stats for queued
+		// packets are counted in ip4's TCP case.
+		if len(p.outQ) > 0 {
+			f := p.outQ[0]
+			p.outQ = p.outQ[1:]
+			return f.typ, f.body, true
+		}
 		return 0, nil, false
 	}
 	p.stats.TXPackets++
@@ -191,6 +224,20 @@ func (p *Peer) ip4(pkt []byte) ([]byte, bool) {
 	dst := net.IP(pkt[16:20])
 
 	switch pkt[9] {
+	case ProtoTCP:
+		pkts := p.handleTCP(src, dst, pkt[hl:tot])
+		for _, rp := range pkts {
+			if rp == nil {
+				continue
+			}
+			p.stats.TCPOut++
+			p.stats.TXPackets++
+			p.stats.TXBytes += uint64(len(rp))
+			p.writePcap(rp)
+			typ, body := p.frameForPacket(rp)
+			p.outQ = append(p.outQ, outFrame{typ: typ, body: body})
+		}
+		return nil, false
 	case ProtoICMP:
 		ic := pkt[hl:tot]
 		if len(ic) < 8 || ic[0] != ICMPEcho {
@@ -263,6 +310,16 @@ func (p *Peer) dns(msg []byte) []byte {
 		return BuildReply(q, nil, 3)
 	}
 	return BuildReply(q, addrs, 0)
+}
+
+// frameForPacket maps a complete outbound IPv4 datagram to its link frame
+// type/body: RFC 1144 compression for TCP when compressOut is negotiated,
+// plain IPv4 otherwise.
+func (p *Peer) frameForPacket(pkt []byte) (byte, []byte) {
+	if len(pkt) >= 20 && pkt[9] == ProtoTCP && p.compressOut {
+		return p.comp.Compress(pkt)
+	}
+	return TypeIPv4, pkt
 }
 
 // build writes an IPv4 header for payload, from src to dst (addresses swapped
@@ -498,6 +555,16 @@ func ServeWith(rw io.ReadWriter, p *Peer, lead time.Duration, copies int) error 
 						if _, werr := rw.Write(frame); werr != nil {
 							return werr
 						}
+					}
+				}
+				// Queued extra segments (TCP multi-segment replies) go out
+				// once each: duplicating a compressed frame would desync
+				// the peer's VJHC decompressor state.
+				for len(p.outQ) > 0 {
+					f := p.outQ[0]
+					p.outQ = p.outQ[1:]
+					if _, werr := rw.Write(Encode(f.typ, f.body)); werr != nil {
+						return werr
 					}
 				}
 			}

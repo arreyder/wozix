@@ -6,7 +6,8 @@
 //
 // It speaks the Apple's exact framing (internal/slipbridge) and RFC 1144
 // compression (internal/vjhc), and is a zero-root IPv4 peer: it answers ICMP
-// Echo and UDP port 7 and resolves UDP port 53 with Go's resolver.
+// Echo and UDP port 7 and resolves UDP port 53 with Go's resolver. With
+// -ppp it speaks PPP instead (LCP/IPCP/VJHC + TCP echo/daytime/HTTP peer).
 package main
 
 import (
@@ -28,6 +29,7 @@ func main() {
 	appleAddr := flag.String("ip", "198.51.100.2", "the Apple's address")
 	mtu := flag.Int("mtu", 576, "link MTU (240..576)")
 	tunName := flag.String("tun", "", "route raw IPv4 through this Linux TUN interface (needs CAP_NET_ADMIN); empty = the built-in zero-root peer")
+	pppMode := flag.Bool("ppp", false, "speak PPP (RFC 1661/1662/1332 + VJHC) instead of SLIP")
 	flag.Parse()
 
 	if *listen == "" && *dev == "" {
@@ -76,6 +78,12 @@ func main() {
 			}
 			return
 		}
+		if *pppMode {
+			if err := servePPPDev(f, p); err != nil && err != io.EOF {
+				log.Fatalf("a2slipd: %v", err)
+			}
+			return
+		}
 		if err := serveBridge(f, p); err != nil && err != io.EOF {
 			log.Fatalf("a2slipd: %v", err)
 		}
@@ -97,6 +105,10 @@ func main() {
 			log.Printf("a2slipd: %s connected", c.RemoteAddr())
 			if tunDev != nil {
 				if err := slipbridgeNewTunPump(c, tunDev, p).Run(); err != nil && err != slipbridgeErrClosed {
+					log.Printf("a2slipd: %s: %v", c.RemoteAddr(), err)
+				}
+			} else if *pppMode {
+				if err := servePPP(c, p); err != nil && err != io.EOF {
 					log.Printf("a2slipd: %s: %v", c.RemoteAddr(), err)
 				}
 			} else if err := serveBridge(c, p); err != nil && err != io.EOF {
