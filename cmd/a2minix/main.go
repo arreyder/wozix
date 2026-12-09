@@ -351,10 +351,36 @@ func cmdStat(args []string) {
 }
 
 func cmdFsck(args []string) {
-	if len(args) != 1 {
-		die("fsck needs <image>")
+	repair := false
+	var rest []string
+	for _, a := range args {
+		if a == "-repair" {
+			repair = true
+		} else {
+			rest = append(rest, a)
+		}
 	}
-	fs := openImageRO(args[0])
+	if len(rest) != 1 {
+		die("fsck [-repair] needs <image>")
+	}
+	if repair {
+		// Safe auto-repair (A2-710): read/write open; fail-closed classes
+		// refuse before any write. Default fsck stays OpenRO below.
+		fs := openImage(rest[0])
+		defer fs.Close()
+		repaired, err := fs.Repair()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			os.Exit(1)
+		}
+		if repaired {
+			fmt.Println("repaired")
+		} else {
+			fmt.Println("clean")
+		}
+		return
+	}
+	fs := openImageRO(rest[0])
 	defer fs.Close()
 	if err := fs.Fsck(); err != nil {
 		fmt.Fprintf(os.Stderr, "%v\n", err)

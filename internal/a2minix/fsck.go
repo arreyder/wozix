@@ -6,57 +6,122 @@ import (
 	"strings"
 )
 
+// Fault classes for the fsck analysis (A2-710). Fsck() aggregates them
+// into one error; Repair() treats anything outside the repairable set
+// as fail-closed (no writes).
+type fsckClass int
+
+const (
+	classOther fsckClass = iota
+	classMagic
+	classGeometry
+	classReserved
+	classState
+	classImap
+	classZmap
+	classNlinks
+	classDupZone
+)
+
+type fsckAnalysis struct {
+	faults   []string
+	classes  map[fsckClass]bool
+	magicErr error
+	seen     map[uint32]bool
+	refs     map[uint32]int
+	zref     map[uint32]int
+	inodes   map[uint32]inode // every inode the walk read (nlinks repair reads these)
+}
+
+// repairable reports whether every fault class is safely auto-repairable.
+func (a *fsckAnalysis) repairable() bool {
+	for c := range a.classes {
+		switch c {
+		case classState, classReserved, classImap, classZmap, classNlinks:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // Fsck validates the image against the same checklist as fsck.minix: superblock
 // magic/geometry, bitmap-vs-reachability (orphan + missing bits, double-allocated
 // zones), `.`/`..` entries, nlinks counts and dirent hygiene. It returns nil for
 // a clean filesystem, or an error describing every fault found.
 func (fs *FS) Fsck() error {
-	var faults []string
-	fault := func(format string, a ...any) { faults = append(faults, fmt.Sprintf(format, a...)) }
+	a := fs.analyzeFsck()
+	if a.magicErr != nil {
+		return a.magicErr
+	}
+	if len(a.faults) > 0 {
+		return fmt.Errorf("a2minix: fsck found %d problem(s): %s", len(a.faults), strings.Join(a.faults, "; "))
+	}
+	return nil
+}
+
+func (fs *FS) analyzeFsck() *fsckAnalysis {
+	a := &fsckAnalysis{
+		classes: map[fsckClass]bool{},
+		seen:    map[uint32]bool{},
+		refs:    map[uint32]int{},
+		zref:    map[uint32]int{},
+		inodes:  map[uint32]inode{},
+	}
+	fault := func(format string, args ...any) {
+		a.classes[classOther] = true
+		a.faults = append(a.faults, fmt.Sprintf(format, args...))
+	}
+	faultC := func(c fsckClass, format string, args ...any) {
+		a.classes[c] = true
+		a.faults = append(a.faults, fmt.Sprintf(format, args...))
+	}
 
 	sb := fs.sb
 	if sb.Magic != Magic {
-		return fmt.Errorf("a2minix: bad magic 0x%04x (want 0x%04x)", sb.Magic, Magic)
+		a.magicErr = fmt.Errorf("a2minix: bad magic 0x%04x (want 0x%04x)", sb.Magic, Magic)
+		a.classes[classMagic] = true
+		return a
 	}
 	// s_state distinct class (A2-700): unclean shutdown is not structural
 	// damage. fs.state is the on-disk value loaded at Open; a read-only
 	// fsck observes it without rewriting it (the old RW Open+Close used to
 	// reset it to clean before anyone could look).
 	if fs.state != 1 {
-		fault("s_state=%d unclean shutdown (want s_state=1 clean)", fs.state)
+		faultC(classState, "s_state=%d unclean shutdown (want s_state=1 clean)", fs.state)
 	}
 	if sb.LogZoneSize != 0 {
-		fault("s_log_zone_size %d != 0", sb.LogZoneSize)
+		faultC(classGeometry, "s_log_zone_size %d != 0", sb.LogZoneSize)
 	}
 	if sb.Zones == 0 {
-		fault("s_zones == 0")
+		faultC(classGeometry, "s_zones == 0")
 	}
 	minFirst := uint32(2) + uint32(sb.ImapBlocks) + uint32(sb.ZmapBlocks)
 	if uint32(sb.Firstdatazone) < minFirst {
-		fault("s_firstdatazone %d < metadata end %d", sb.Firstdatazone, minFirst)
+		faultC(classGeometry, "s_firstdatazone %d < metadata end %d", sb.Firstdatazone, minFirst)
 	}
 	if uint32(sb.Firstdatazone) >= sb.Zones {
-		fault("s_firstdatazone %d >= s_zones %d", sb.Firstdatazone, sb.Zones)
+		faultC(classGeometry, "s_firstdatazone %d >= s_zones %d", sb.Firstdatazone, sb.Zones)
 	}
 	if uint32(sb.Ninodes) != fs.g.ninodes {
-		fault("bitmap geometry mismatch: superblock ninodes %d, computed %d", sb.Ninodes, fs.g.ninodes)
+		faultC(classGeometry, "bitmap geometry mismatch: superblock ninodes %d, computed %d", sb.Ninodes, fs.g.ninodes)
 	}
 	if uint32(len(fs.imap))*8 < fs.g.ninodes+1 {
-		fault("inode bitmap too small")
+		faultC(classGeometry, "inode bitmap too small")
 	}
 	if uint32(len(fs.zmap))*8 < sb.Zones+1 {
-		fault("zone bitmap too small")
+		faultC(classGeometry, "zone bitmap too small")
 	}
 	if !testBit(fs.imap, 0) {
-		fault("reserved imap bit 0 not set")
+		faultC(classReserved, "reserved imap bit 0 not set")
 	}
 	if !testBit(fs.zmap, 0) {
-		fault("reserved zmap bit 0 not set")
+		faultC(classReserved, "reserved zmap bit 0 not set")
 	}
 
-	refs := map[uint32]int{} // inode -> number of directory entries pointing at it
-	zref := map[uint32]int{} // absolute zone -> reference count
-	seen := map[uint32]bool{}
+	refs := a.refs // inode -> number of directory entries pointing at it
+	zref := a.zref // absolute zone -> reference count
+	seen := a.seen
 
 	var walk func(ino uint32)
 	walk = func(ino uint32) {
@@ -74,6 +139,7 @@ func (fs *FS) Fsck() error {
 			fault("inode %d unreadable: %v", ino, err)
 			return
 		}
+		a.inodes[ino] = in
 		if in.Size > sb.Zones*BlockSize {
 			fault("inode %d size %d exceeds volume", ino, in.Size)
 			return
@@ -117,6 +183,9 @@ func (fs *FS) Fsck() error {
 					continue // duplicate reference (hard link); nlinks check covers it
 				}
 				child, err := fs.readInode(c)
+				if err == nil {
+					a.inodes[c] = child
+				}
 				if err != nil {
 					fault("directory %d entry %q -> bad inode %d", ino, name, c)
 					continue
@@ -143,10 +212,10 @@ func (fs *FS) Fsck() error {
 	for ino := uint32(1); ino <= fs.g.ninodes; ino++ {
 		marked := testBit(fs.imap, ino)
 		if seen[ino] && !marked {
-			fault("inode %d used but marked unused in the bitmap", ino)
+			faultC(classImap, "inode %d used but marked unused in the bitmap", ino)
 		}
 		if marked && !seen[ino] {
-			fault("inode %d marked used but not referenced", ino)
+			faultC(classImap, "inode %d marked used but not referenced", ino)
 		}
 	}
 
@@ -157,7 +226,7 @@ func (fs *FS) Fsck() error {
 			continue
 		}
 		if int(in.Nlinks) != n {
-			fault("inode %d (mode %o) nlinks=%d counted=%d", ino, in.Mode, in.Nlinks, n)
+			faultC(classNlinks, "inode %d (mode %o) nlinks=%d counted=%d", ino, in.Mode, in.Nlinks, n)
 		}
 	}
 
@@ -168,20 +237,17 @@ func (fs *FS) Fsck() error {
 		marked := testBit(fs.zmap, bit)
 		n := zref[abs]
 		if n > 1 {
-			fault("zone %d in use, counted=%d", abs, n)
+			faultC(classDupZone, "zone %d in use, counted=%d", abs, n)
 		}
 		if n == 1 && !marked {
-			fault("zone %d used but marked free in the bitmap", abs)
+			faultC(classZmap, "zone %d used but marked free in the bitmap", abs)
 		}
 		if marked && n == 0 {
-			fault("zone %d marked in use but no file uses it", abs)
+			faultC(classZmap, "zone %d marked in use but no file uses it", abs)
 		}
 	}
 
-	if len(faults) > 0 {
-		return fmt.Errorf("a2minix: fsck found %d problem(s): %s", len(faults), strings.Join(faults, "; "))
-	}
-	return nil
+	return a
 }
 
 // countInodeZones tallies every zone an inode references (data blocks plus the

@@ -76,6 +76,16 @@ case "$PTAIL" in
 *) say "test-maux-minix-userland: pwd parser test failed"; exit 1 ;;
 esac
 
+say "== fsck repair differential vs Go a2minix + fsck.minix (A2-710) =="
+ROUT=$(python3 "$ROOT/scripts/fsck_repair_differential.py" "$ROOT/build/tools/a2minix" \
+    "$ROOT/build/fsck_host_test" "$ROOT/build/fsck-repair-diff" 2>&1)
+printf "%s\n" "$ROUT" >> "$LOG"
+say "$(printf "%s\n" "$ROUT" | tail -1)"
+case "$(printf "%s\n" "$ROUT" | tail -1)" in
+*"PASS"*) ;;
+*) say "test-maux-minix-userland: fsck repair differential failed"; exit 1 ;;
+esac
+
 say "== target builds (LLVM-MOS -Oz, explicit A2-697 rules) =="
 for tool in chmod chown ln readlink sync df fsck du touch lsx id whoami groups; do
     stage_make "bin/maux-llvm/$tool.bin" >>"$LOG" 2>&1
