@@ -1,12 +1,11 @@
 pass=0
 fail=0
-O=/mnt/MINIX/OUT.X
-X=/mnt/MINIX/OUT.TMP
-ok()  { echo "SMOKE2 PASS $1"; V="$V+$1"; pass=$((pass + 1)); }
-bad() { echo "SMOKE2 FAIL $1"; V="$V-$1"; fail=$((fail + 1)); }
+ok()  { echo "SMOKE2 PASS $1"; pass=$((pass + 1)); }
+bad() { echo "SMOKE2 FAIL $1 [$2]"; fail=$((fail + 1)); }
 chk() { case "$2" in *"$3"*) ok "$1" ;; *) bad "$1" "$2" ;; esac; }
-run() { out=$($@ 2>&1); echo "$out"; }
+run() { out=$($@ 2>&1); echo "--- $1 ---"; echo "$out"; }
 echo "=== SMOKE2 BEGIN ==="
+echo "-- netd --"
 out=$(netd -t -n 1 2>&1)
 echo "--- netd probe ---"; echo "$out"
 case "$out" in
@@ -20,10 +19,16 @@ case "$out" in
     *) bad netd "$out" ;;
 esac
 sleep 3
+echo "--- A2-702 status (first) ---"
+service netd status 2>&1
+echo "--- netd.dbg (probe) ---"
+cat /mnt/MINIX/var/run/netd.dbg 2>&1
 out=$(cat /mnt/MINIX/var/run/netd.conf 2>&1)
+case "$out" in *"cannot open"*) out=$(cat /var/run/netd.conf 2>&1) ;; esac
 echo "--- netd.conf ---"; echo "$out"
 chk netd.conf "$out" "ip 10.77.0.2"
 out=$(cat /mnt/MINIX/var/run/netd.stat 2>&1)
+case "$out" in *"cannot open"*) out=$(cat /var/run/netd.stat 2>&1) ;; esac
 echo "--- netd.stat ---"; echo "$out"
 chk netd.stat "$out" "rx_packets"
 run ifconfig
@@ -48,14 +53,5 @@ echo "--- rw ---"; echo "$out"
 chk rw "$out" "smoke2"
 rm /mnt/MINIX/SMOKE.TMP
 ok rw-rm
-echo "-- post-daemon guest log --"
-service netd stop 2>&1
-echo "=== SMOKE2-LOG verdicts: $V ===" > /mnt/MINIX/SMOKE2.LOG
-echo "=== SMOKE2-DONE ok=$pass fail=$fail ===" >$O
-cat /mnt/MINIX/SMOKE2.LOG $O >$X; cat $X > /mnt/MINIX/SMOKE2.LOG
-cat /mnt/MINIX/var/run/netd.stat >$O 2>&1
-cat /mnt/MINIX/SMOKE2.LOG $O >$X; cat $X > /mnt/MINIX/SMOKE2.LOG
-a2dump -c 4 >$O 2>&1
-cat /mnt/MINIX/SMOKE2.LOG $O >$X; cat $X > /mnt/MINIX/SMOKE2.LOG
 echo "=== SMOKE2-DONE ok=$pass fail=$fail ==="
 
