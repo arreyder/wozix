@@ -14,6 +14,7 @@
 #include "../../os/maux/x11/x11_client.h"
 
 #define WIN_W 320
+#define XHELLO_WM_NAME "Apple IIe - xhello"
 #define WIN_H 120
 
 static void redraw(struct x11_conn *c, uint32_t win, uint32_t gc)
@@ -92,6 +93,13 @@ int main(int argc, char **argv)
                               X11_CW_BackPixel | X11_CW_EventMask, cw);
     if (n < 0 || x11_send_buf(&c, req, n) < 0) {
         fprintf(stderr, "xhello: CreateWindow failed\n");
+        return 1;
+    }
+    /* Name the window: without WM_NAME the taskbar shows "(has no name)". */
+    n = x11_req_set_wm_name(req, sizeof req, win, XHELLO_WM_NAME,
+                            (int)(sizeof XHELLO_WM_NAME - 1));
+    if (n < 0 || x11_send_buf(&c, req, n) < 0) {
+        fprintf(stderr, "xhello: ChangeProperty(WM_NAME) failed\n");
         return 1;
     }
     n = x11_req_create_gc(req, sizeof req, gc, win,

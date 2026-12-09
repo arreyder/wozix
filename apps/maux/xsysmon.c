@@ -15,6 +15,7 @@
 #include "../../os/maux/x11/x11_client.h"
 
 #define WIN_W 400
+#define XSYSMON_WM_NAME "Apple IIe - xsysmon"
 #define WIN_H 180
 #define SPARK 64
 
@@ -129,6 +130,13 @@ int main(int argc, char **argv)
                               X11_CW_BackPixel | X11_CW_EventMask, cw);
     if (n < 0 || x11_send_buf(&c, req, n) < 0) {
         fprintf(stderr, "xsysmon: CreateWindow failed\n");
+        return 1;
+    }
+    /* Name the window: without WM_NAME the taskbar shows "(has no name)". */
+    n = x11_req_set_wm_name(req, sizeof req, win, XSYSMON_WM_NAME,
+                            (int)(sizeof XSYSMON_WM_NAME - 1));
+    if (n < 0 || x11_send_buf(&c, req, n) < 0) {
+        fprintf(stderr, "xsysmon: ChangeProperty(WM_NAME) failed\n");
         return 1;
     }
     n = x11_req_create_gc(req, sizeof req, gc, win,

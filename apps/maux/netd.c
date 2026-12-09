@@ -46,8 +46,13 @@ static unsigned long tap_lines;
  * an existing directory reports MLI_DUPLICATE, which is ignored. */
 static void ensure_run_dir(void)
 {
+    /* The state directory's parent chain has to exist before the macros can
+     * resolve to it: the ProDOS root is read-only, so the writable volume is
+     * the Minix one (/mnt/MINIX/var/run). netd_state_dir() creates the leaf. */
+    (void)mkdir("/mnt/MINIX/var", 0755);
     (void)mkdir("/var", 0755);
     (void)mkdir("/var/run", 0755);
+    (void)netd_state_dir();
 }
 
 /* SYS_NET op 0 (INIT): program the 6551 CONTROL register for 9600 8N1 and
@@ -90,6 +95,24 @@ static void write_file(const char *path, const char *buf, int len)
         return;
     (void)write(fd, buf, (unsigned)len);
     close(fd);
+}
+
+/* Publish the default configuration where the tools look for it. ping,
+ * nslookup, a2dump and linkmon decide whether netd is present by reading
+ * /var/run/netd.conf (netd_ipc.h), and on the play volume nothing else ever
+ * creates it. Without this probe every tool silently took the gateway path --
+ * net.c's client framing -- and the SLIP peer dropped the frame, so ping and
+ * nslookup never became netd requests at all (A2-683). An operator's file
+ * always wins. */
+static void publish_conf(void)
+{
+    char text[512];
+    int n;
+    if (read_file(NETD_CONF_PATH, text, sizeof text) > 0)
+        return;
+    n = netd_conf_format(&conf, text, sizeof text);
+    if (n > 0)
+        write_file(NETD_CONF_PATH, text, n);
 }
 
 /* The tap is one line per datagram. It is appended with O_APPEND (no read
@@ -221,6 +244,7 @@ int main(int argc, char **argv)
     ensure_run_dir();
     if ((n = read_file(NETD_CONF_PATH, text, sizeof text)) > 0)
         (void)netd_conf_parse(text, n, &conf);
+    publish_conf();
     netd_stat_zero(&nstat);
     ip4_init(&ip, conf.ip, conf.mask, conf.gw, (unsigned short)conf.mtu);
     vjhc_comp_init(&comp);
@@ -241,8 +265,22 @@ int main(int argc, char **argv)
 
     for (;;) {
         static unsigned char in[NETD_FRAME_MAX];
-        int nread = read(fd, in, sizeof in);
+        struct maux_tickinfo tick;
+        int readymask = -1;
+        int nread = 0;
         int j;
+
+        /* SYS_POLL (30) is the only readiness primitive that works here: a
+         * blocking read() on /dev/ttya0 does not return until a byte arrives
+         * (ser.s SER_READ), so the loop never reached the request file and
+         * netd starved -- the tools wrote /var/run/netd.req and waited for a
+         * reply that netd was not awake to send (A2-683). Poll the serial fd
+         * with a short deadline instead and stay a service loop. */
+        (void)maux_tick(&tick);
+        if (fd < 8)
+            readymask = maux_poll((unsigned char)(1u << fd), tick.ticks + 6);
+        if (readymask > 0)
+            nread = read(fd, in, sizeof in);
         for (j = 0; j < nread; j++) {
             int rc = slip_rx_byte(&rx, in[j]);
             if (rc == 1) {
@@ -258,13 +296,11 @@ int main(int argc, char **argv)
         n = netd_stat_format(&nstat, text, sizeof text);
         if (n > 0)
             write_file(NETD_STAT_PATH, text, n);
-        if (nread <= 0) {
-            if (rounds >= 0 && ++round >= rounds)
-                break;
+        if (readymask <= 0) {
             if (rounds < 0)
                 break;                 /* nothing to wait for; let the caller loop */
-            /* a short pause so a FIFO writer can appear */
-            { struct maux_tickinfo t; maux_tick(&t); (void)maux_poll(0, t.ticks + 6); }
+            if (++round >= rounds)
+                break;
         }
     }
     close(fd);

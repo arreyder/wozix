@@ -174,6 +174,29 @@ static void test_requests(void)
               "req: a value mask with no value list is refused");
     }
 
+    /* ChangeProperty(WM_NAME): 24-byte header + the title padded to 4. The
+     * data length is in format units, so the words must be 6 + padded/4 -- a
+     * wrong count is a BadLength the way the CreateWindow mask was (A2-680),
+     * and an unpadded short title is the classic off-by-one here (A2-683). */
+    n = x11_req_set_wm_name(buf, sizeof buf, 0x200001, "Apple IIe - xhello", 19);
+    check(n == 44 && x11_get16(buf + 2) == 11, "req: WM_NAME request is 11 words");
+    check(buf[0] == X11_ChangeProperty && buf[1] == X11_PropModeReplace,
+          "req: WM_NAME opcode and Replace mode");
+    check(x11_get32(buf + 4) == 0x200001 && x11_get32(buf + 8) == 39 &&
+          x11_get32(buf + 12) == 31,
+          "req: WM_NAME window, WM_NAME atom 39, STRING atom 31");
+    check(buf[16] == 8 && buf[17] == 0 && buf[18] == 0 && buf[19] == 0 &&
+          x11_get32(buf + 20) == 19,
+          "req: WM_NAME format 8 and 19 elements");
+    check(memcmp(buf + 24, "Apple IIe - xhello", 19) == 0 && buf[43] == 0,
+          "req: WM_NAME title, zero padded to a word");
+    n = x11_req_set_wm_name(buf, sizeof buf, 7, "abc", 3);
+    check(n == 28 && x11_get16(buf + 2) == 7 && x11_get32(buf + 20) == 3 && buf[27] == 0,
+          "req: WM_NAME pads three bytes to one word");
+    check(x11_req_set_wm_name(buf, 8, 7, "abc", 3) < 0 &&
+          x11_req_set_wm_name(buf, sizeof buf, 7, 0, -1) < 0,
+          "req: WM_NAME refuses a short buffer and a negative length");
+
     n = x11_req_map_window(buf, sizeof buf, 0x200001);
     check(n == 8 && buf[0] == 8 && x11_get16(buf + 2) == 2 && x11_get32(buf + 4) == 0x200001,
           "req: MapWindow");
@@ -387,6 +410,42 @@ static void mock_server(int listenfd, int *status, int pad)
             return;
         }
     }
+    /* ChangeProperty(WM_NAME): op 18, a 24-byte header then the title padded
+     * to a 4-byte boundary. The server validates the word count the way a
+     * real one does -- a mismatch is BadLength with major opcode 18, so a
+     * window manager never has to see a malformed request (A2-683). */
+    if (read_full(fd, buf, 24) != 24 || buf[0] != X11_ChangeProperty) {
+        *status = 4;
+        close(fd);
+        return;
+    }
+    {
+        int words = (int)x11_get16(buf + 2);
+        uint32_t len = x11_get32(buf + 20);
+        int padded = (int)((len + 3u) & ~3u);
+        if (words != 6 + padded / 4 || buf[1] != X11_PropModeReplace ||
+            x11_get32(buf + 8) != 39 || x11_get32(buf + 12) != 31 ||
+            buf[16] != 8 || buf[17] != 0 || buf[18] != 0 || buf[19] != 0) {
+            unsigned char errp[32];
+            memset(errp, 0, sizeof errp);
+            errp[1] = 16;                      /* BadLength */
+            errp[10] = X11_ChangeProperty;     /* major opcode */
+            if (write(fd, errp, 32) < 0) { /* the client sees the error */ }
+            *status = 4;
+            close(fd);
+            return;
+        }
+        if (padded > 0 && read_full(fd, buf, padded) != padded) {
+            *status = 4;
+            close(fd);
+            return;
+        }
+        if (memcmp(buf, "Apple IIe - xhello", 19) != 0 || buf[19] != 0) {
+            *status = 4;
+            close(fd);
+            return;
+        }
+    }
     *status = 5;                        /* exactly what the client sent */
     /* an Expose then a KeyPress */
     {
@@ -479,12 +538,16 @@ static void test_e2e(int pad, const char *tag)
 
     {
         uint32_t cw[2];
+        uint32_t wid = x11_new_id(&c);
         cw[0] = c.setup.black_pixel;                          /* CWBackPixel */
         cw[1] = X11_EV_MASK_Exposure | X11_EV_MASK_KeyPress;  /* CWEventMask */
-        n = x11_req_create_window(req, sizeof req, x11_new_id(&c), c.setup.root, 10, 10,
+        n = x11_req_create_window(req, sizeof req, wid, c.setup.root, 10, 10,
                                   320, 120, 1, X11_CopyFromParent, 0,
                                   X11_CW_BackPixel | X11_CW_EventMask, cw);
         check_tag(n == 40 && x11_send_buf(&c, req, n) == 40, tag, "CreateWindow is sent");
+        n = x11_req_set_wm_name(req, sizeof req, wid, "Apple IIe - xhello", 19);
+        check_tag(n == 44 && x11_send_buf(&c, req, n) == n, tag,
+                  "ChangeProperty(WM_NAME) is sent and the mock server accepts it");
     }
 
     for (i = 0; i < 2; i++) {

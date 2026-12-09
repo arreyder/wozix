@@ -214,6 +214,32 @@ int x11_req_create_window(unsigned char *out, int cap, uint32_t wid, uint32_t pa
     return padded;
 }
 
+/* ChangeProperty (18) for WM_NAME, so a window manager can label the window.
+ * Real Xwayland + KDE showed "(has no name)" in the taskbar without it
+ * (A2-683). Layout: 24-byte header + the title padded to a 4-byte boundary,
+ * with the data length counted in format units (8-bit here) exactly as the
+ * protocol requires. WM_NAME (39) and STRING (31) are predefined atoms. */
+int x11_req_set_wm_name(unsigned char *out, int cap, uint32_t wid,
+                        const char *title, int len)
+{
+    int padded = (len + 3) & ~3;
+    if (len < 0 || len > 0x10000 || 24 + padded > cap)
+        return -1;
+    out[0] = X11_ChangeProperty;
+    out[1] = X11_PropModeReplace;
+    x11_put16(out + 2, (unsigned)(6 + padded / 4));
+    x11_put32(out + 4, wid);
+    x11_put32(out + 8, X11_Atom_WM_NAME);
+    x11_put32(out + 12, X11_Atom_STRING);
+    out[16] = 8;                    /* format: one byte per element */
+    out[17] = out[18] = out[19] = 0;
+    x11_put32(out + 20, (uint32_t)len);
+    memset(out + 24, 0, (size_t)padded);
+    if (len > 0)
+        memcpy(out + 24, title, (size_t)len);
+    return 24 + padded;
+}
+
 int x11_req_map_window(unsigned char *out, int cap, uint32_t wid)
 {
     int padded = hdr(out, cap, X11_MapWindow, 0, 4);

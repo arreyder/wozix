@@ -30,6 +30,7 @@
 #define X11_PolyRectangle   67
 #define X11_PolyFillRect    70
 #define X11_ImageText8      76
+#define X11_ChangeProperty  18
 #define X11_GetInputFocus   43
 #define X11_QueryPointer    38
 
@@ -43,6 +44,12 @@
 #define X11_CopyFromParent 0
 #define X11_InputOutput    1
 #define X11_CoordModeOrigin 0
+
+/* ChangeProperty: mode and the two predeclared atoms (core protocol section
+ * 5, "Predefined Atoms") we need for WM_NAME. Nothing has to be interned. */
+#define X11_PropModeReplace 0
+#define X11_Atom_STRING     31
+#define X11_Atom_WM_NAME    39
 #define X11_GC_Foreground  0x00000004u
 #define X11_GC_Background  0x00000008u
 #define X11_GC_LineWidth   0x00000010u
@@ -121,6 +128,8 @@ int x11_req_create_window(unsigned char *out, int cap, uint32_t wid, uint32_t pa
                           unsigned char depth, uint32_t visual, uint32_t valuemask,
                           const uint32_t *values);
 int x11_req_map_window(unsigned char *out, int cap, uint32_t wid);
+int x11_req_set_wm_name(unsigned char *out, int cap, uint32_t wid,
+                        const char *title, int len);
 int x11_req_create_gc(unsigned char *out, int cap, uint32_t gc, uint32_t drawable,
                       uint32_t valuemask, uint32_t fg, uint32_t bg, unsigned linewidth);
 int x11_req_change_gc(unsigned char *out, int cap, uint32_t gc,

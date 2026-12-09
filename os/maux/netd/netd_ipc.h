@@ -7,11 +7,11 @@
  * .md section 2 names SYS_DEVQ/SYS_SVC as the proper interface; this is the
  * v0 file channel until that kernel work lands):
  *
- *   /var/run/netd.conf   ip/mask/gw/mtu/dns, one "key value" per line
- *   /var/run/netd.stat   cumulative counters, one "key value" per line
- *   /var/run/netd.req    netd's outbound request queue (it is consumed: netd
+ *   netd.conf   ip/mask/gw/mtu/dns, one "key value" per line
+ *   netd.stat   cumulative counters, one "key value" per line
+ *   netd.req    netd's outbound request queue (it is consumed: netd
  *                        truncates it after reading), one request per line
- *   /var/run/netd.tap    "RX <hex>" / "TX <hex>", one datagram per line, kept
+ *   netd.tap    "RX <hex>" / "TX <hex>", one datagram per line, kept
  *                        when capture is on: a2dump formats these lines and
  *                        nslookup scans them for its DNS reply
  *
@@ -24,15 +24,55 @@
 #ifndef MAUX_NETD_NETD_IPC_H
 #define MAUX_NETD_NETD_IPC_H
 
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include "ipv4_core.h"
 
-#define NETD_CONF_PATH "/var/run/netd.conf"
-#define NETD_STAT_PATH "/var/run/netd.stat"
-#define NETD_REQ_PATH  "/var/run/netd.req"
-#define NETD_TAP_PATH  "/var/run/netd.tap"
+/* ---- the state directory (A2-683) ----
+ * The playground card boots from the *read-only* ProDOS play volume, so
+ * mkdir("/var") fails there with EROFS and every conf/stat/req/tap write
+ * fails with it -- netd could not even publish the config the tools probe for,
+ * which is why they all silently took the gateway path. The state therefore
+ * lives in the first candidate directory that exists or can be created: the
+ * Minix volume the card mounts at /mnt/MINIX is the writable one, and on a
+ * host the first candidate wins so the paths stay /var/run/<name>. */
+#define NETD_STATE_DIRS "/var/run", "/mnt/MINIX/var/run"
+
+static inline const char *netd_state_dir(void)
+{
+    static const char *dirs[] = { NETD_STATE_DIRS };
+    static int cached = -1;
+    unsigned i;
+
+    if (cached >= 0)
+        return dirs[cached];
+    for (i = 0; i < sizeof dirs / sizeof dirs[0]; i++) {
+        if (mkdir(dirs[i], 0755) == 0 || errno == EEXIST) {
+            cached = (int)i;
+            break;
+        }
+    }
+    if (cached < 0)
+        cached = (int)(sizeof dirs / sizeof dirs[0]) - 1;
+    return dirs[cached];
+}
+
+/* One path rebuilt per call. Every caller uses it inside a single statement,
+ * so the one static buffer is safe. */
+static inline const char *netd_state_path(const char *name)
+{
+    static char buf[96];
+    (void)snprintf(buf, sizeof buf, "%s/%s", netd_state_dir(), name);
+    return buf;
+}
+
+#define NETD_CONF_PATH netd_state_path("netd.conf")
+#define NETD_STAT_PATH netd_state_path("netd.stat")
+#define NETD_REQ_PATH  netd_state_path("netd.req")
+#define NETD_TAP_PATH  netd_state_path("netd.tap")
 #define NETD_TAP_MAXLEN 1600   /* one RX/TX line, hex of a 576-byte MTU frame */
 
 #define NETD_NAME_MAX  64

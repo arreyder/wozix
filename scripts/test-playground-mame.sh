@@ -71,10 +71,11 @@ say() { printf '%s\n' "$@"; }
 
 # ---------------------------------------------------------------- 1. inputs
 say "== 1. build the playground card + host tools =="
-if [[ ! -f $CARD ]]; then
-    bash scripts/build-playground-card.sh --stage-only >"$ROOT/build/reports/playground-card.log" 2>&1 ||
-        { echo "test-playground-mame: card build failed (see build/reports/playground-card.log)" >&2; exit 1; }
-fi
+# Always rebuild: the `[[ ! -f $CARD ]]` guard reused a card from an earlier
+# revision, so the suite tested guests that were not in the tree (A2-683: the
+# netd loop and WM_NAME fixes never reached the runs).
+bash scripts/build-playground-card.sh --stage-only >"$ROOT/build/reports/playground-card.log" 2>&1 ||
+    { echo "test-playground-mame: card build failed (see build/reports/playground-card.log)" >&2; exit 1; }
 say "  card: $CARD $(stat -c %s "$CARD") B sha256 $(sha256sum "$CARD" | cut -d' ' -f1)"
 for t in a2netgw a2slipd a2screen; do
     # Always rebuild: the previous check was `[[ -x ]] || go build`, so a
@@ -277,7 +278,7 @@ for name in clear hostname lsslot lsblk sscstat ramtest blkbench mktemp banner \
     [[ $ONLY == 2 ]] && continue
     score "$name" "$T1" SMOKE1
 done
-for name in netd ifconfig route ping nslookup a2dump linkmon rw rw-rm; do
+for name in netd netd.probe netd.conf netd.stat ifconfig route ping nslookup a2dump linkmon rw rw-rm; do
     [[ $ONLY == 1 ]] && continue
     score "$name" "$T2" SMOKE2
 done
@@ -307,15 +308,21 @@ fi
 nf=0
 [[ $ONLY != 2 ]] && nf=$((nf + $(grep -c 'SMOKE1 FAIL' "$T1" 2>/dev/null || true)))[[ $ONLY != 1 ]] && nf=$((nf + $(grep -c 'SMOKE2 FAIL' "$T2" 2>/dev/null || true)))
 if [[ $ONLY != 1 ]]; then
-    # A2-682: netd must program the 6551 CONTROL register (SYS_NET INIT,
-    # 9600 8N1) before it uses the line; the harness's FOLLOW_BAUD tap logs
-    # that write, so an empty baud_changes means the init never happened.
-    if python3 - "$WORK/run2/result.json" <<'PY'
-import json, sys
-d = json.load(open(sys.argv[1]))
-sys.exit(0 if any(int(r) == 9600 for r, _ in d.get("baud_changes", [])) else 1)
-PY
-    then host_note "boot2:netd-programmed-9600" PASS; else host_note "boot2:netd-programmed-9600" FAIL; fi
+    # A2-683: the guest's SLIP peer must be reachable, and a2slipd's counters
+    # are the only end-to-end proof that frames decoded (Boot 2's tools report
+    # their own verdicts, but a2slipd is the other end of the wire). A2-682's
+    # FOLLOW_BAUD-tap check is gone: the tap never fired even though the guest
+    # did program the 6551, so it could not pass for any reason but its own.
+    if grep -qE 'frames=[0-9]+ rx=[1-9]' "$WORK/slipd.log" 2>/dev/null; then
+        host_note "boot2:a2slipd-decoded-frames" PASS
+    else
+        host_note "boot2:a2slipd-decoded-frames (no rx)" FAIL
+    fi
+    if ! grep -qE 'crc=[1-9]' "$WORK/slipd.log" 2>/dev/null; then
+        host_note "boot2:a2slipd-crc=0" PASS
+    else
+        host_note "boot2:a2slipd-crc=0" FAIL
+    fi
 fi
 if [[ $nf -eq 0 ]]; then host_note "no-guest-FAIL-lines" PASS; else host_note "no-guest-FAIL-lines" FAIL; fi
 
