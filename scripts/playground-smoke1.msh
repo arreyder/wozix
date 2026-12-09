@@ -1,58 +1,70 @@
 pass=0
 fail=0
-L=/mnt/MINIX/SMOKE1.LOG
-O=/mnt/MINIX/OUT.TMP
-ok()  { echo "SMOKE1 PASS $1"; echo "SMOKE1 PASS $1" >$O; cat $O >>$L; pass=$((pass + 1)); }
-bad() { echo "SMOKE1 FAIL $1 [$2]"; echo "SMOKE1 FAIL $1 [$2]" >$O; cat $O >>$L; fail=$((fail + 1)); }
-c()   { case "$out" in *"$1"*) ok "$2" ;; *) bad "$2" "$out" ;; esac; }
-run() { $@ >$O 2>&1; echo "--- $1 ---"; out=$(cat $O 2>&1); echo "$out"; cat $O >>$L; }
-r()   { run "$1"; c "$2" "$1"; }
+ok()  { echo "SMOKE1 PASS $1"; pass=$((pass + 1)); }
+bad() { echo "SMOKE1 FAIL $1 [$2]"; fail=$((fail + 1)); }
+chk() { case "$2" in *"$3"*) ok "$1" ;; *) bad "$1" "$2" ;; esac; }
+run() { out=$($@ 2>&1); echo "--- $1 ---"; echo "$out"; }
 echo "=== SMOKE1 BEGIN ==="
 clear
 ok clear
-r hostname apple2e
-r lsslot CPU
-r lsblk "/dev/s"
-r sscstat "SSCSTAT slot"
+run hostname
+chk hostname "$out" apple2e
+run lsslot
+chk lsslot "$out" "CPU"
+run lsblk
+chk lsblk "$out" "/dev/s"
+run sscstat
+chk sscstat "$out" "SSCSTAT slot"
 run ramtest -p 1
-c "RAMTEST OK" ramtest
+chk ramtest "$out" "RAMTEST OK"
 run blkbench -s 4 /mnt/MINIX/bb.tmp
-c BLKBENCH blkbench
-r mktemp "/tmp/"
+chk blkbench "$out" "BLKBENCH"
+run mktemp
+chk mktemp "$out" "/tmp/"
 run banner OK
-c "#" banner
+chk banner "$out" "#"
 run fortune
 if [ -n "$out" ]; then ok fortune; else bad fortune "empty"; fi
-echo "--- jq ---"
 out=$(echo '{"a":"ok"}' | jq -r .a 2>&1)
-echo "$out" >$O; cat $O >>$L; echo "$out"; c ok jq
-echo "--- bc ---"
+echo "--- jq ---"; echo "$out"
+chk jq "$out" "ok"
 out=$(echo "2+2" | bc 2>&1)
-echo "$out" >$O; cat $O >>$L; echo "$out"; c 4 bc
+echo "--- bc ---"; echo "$out"
+chk bc "$out" "4"
 run utime echo hi
-c hi utime
-iotop -b -n 1; rc=$?; if [ "$rc" = 0 ]; then ok iotop; else bad iotop "rc=$rc"; fi
-sysmon -n 1; rc=$?; if [ "$rc" = 0 ]; then ok sysmon; else bad sysmon "rc=$rc"; fi
-r service inetd
-r crontab crontab
-r free total
-r vmstat procs
+chk utime "$out" "hi"
+iotop -b -n 1
+if [ "$?" = "0" ]; then ok iotop; else bad iotop "rc=$?"; fi
+sysmon -n 1
+rc=$?
+if [ "$rc" = "0" ]; then ok sysmon; else bad sysmon "rc=$rc"; fi
+run service list
+chk service "$out" "inetd"
+run crontab -l
+chk crontab "$out" "crontab"
+run free
+chk free "$out" "total"
+run vmstat
+chk vmstat "$out" "procs"
 run stat /mnt/MINIX/HELLO
-c "Size:" stat
+chk stat "$out" "Size:"
 run ping -c 2 127.0.0.1
-c 127.0.0.1 ping
+chk ping "$out" "127.0.0.1"
 run host localhost
-c 127.0.0.1 host
-nc -z 127.0.0.1 @HTTP_PORT@ 2>&1; rc=$?; if [ "$rc" = 0 ]; then ok nc; else bad nc "rc=$rc"; fi
+chk host "$out" "127.0.0.1"
+nc -z 127.0.0.1 @HTTP_PORT@ 2>&1
+if [ "$?" = "0" ]; then ok nc; else bad nc "rc=$?"; fi
 run timesync -p @TIME_PORT@ 127.0.0.1
-c 2026 timesync
+chk timesync "$out" "2026"
 run httpget http://127.0.0.1:@HTTP_PORT@/
-c PLAYGROUND-HTTP-OK httpget
+chk httpget "$out" "PLAYGROUND-HTTP-OK"
 run gopher -1 127.0.0.1 / @GOPHER_PORT@
-c "Playground menu" gopher
+chk gopher "$out" "Playground menu"
 run ask -H 127.0.0.1:@OLLAMA_PORT@ "hi"
-c "hello from 2026" ask
-xhello -d 127.0.0.1:@XDISP@ -n 1; rc=$?; if [ "$rc" = 0 ]; then ok xhello; else bad xhello "rc=$rc"; fi
+chk ask "$out" "hello from 2026"
+xhello -d 127.0.0.1:@XDISP@ -n 1
+rc=$?
+if [ "$rc" = "0" ]; then ok xhello; else bad xhello "rc=$rc"; fi
 run xsysmon -d 127.0.0.1:@XDISP@ -n 1
-c "XSYSMON mapped" xsysmon
+chk xsysmon "$out" "XSYSMON mapped"
 echo "=== SMOKE1-DONE ok=$pass fail=$fail ==="
