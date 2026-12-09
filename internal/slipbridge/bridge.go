@@ -3,12 +3,19 @@ package slipbridge
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
+	"os"
 	"time"
 
 	"apple2-lab/internal/vjhc"
 )
+
+// traceBytes mirrors the received byte stream to stderr when A2SLIPD_TRACE is
+// set (A2-682: the Apple's SLIP frames failed CRC on every boot, and the raw
+// bytes are what separates a dropped byte from an interleaved XON/XOFF).
+var traceBytes = os.Getenv("A2SLIPD_TRACE") != ""
 
 // Protocol numbers and well-known ports the peer answers.
 const (
@@ -367,6 +374,9 @@ func Serve(rw io.ReadWriter, p *Peer) error {
 	for {
 		n, err := rw.Read(buf)
 		for i := 0; i < n; i++ {
+			if traceBytes {
+				fmt.Fprintf(os.Stderr, "%02x ", buf[i])
+			}
 			typ, body, ferr := dec.Feed(buf[i])
 			switch {
 			case ferr == ErrBadFrame:
@@ -380,6 +390,9 @@ func Serve(rw io.ReadWriter, p *Peer) error {
 					}
 				}
 			}
+		}
+		if traceBytes {
+			fmt.Fprintf(os.Stderr, "\n")
 		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {

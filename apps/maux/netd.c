@@ -50,6 +50,26 @@ static void ensure_run_dir(void)
     (void)mkdir("/var/run", 0755);
 }
 
+/* SYS_NET op 0 (INIT): program the 6551 CONTROL register for 9600 8N1 and
+ * enable the kernel's serial receive path. This is the exact call the gateway
+ * client makes in sdk/maux/common/net.c's init_line(); netd opened
+ * /dev/ttya0 without it, so the ACIA stayed at its power-up divisor 0000 --
+ * 115200 in MAME -- while the host side keeps its own rate, and a burst SLIP
+ * frame lost bytes (A2-680: a2slipd counted frames=5 crc=3 dropped=5). Only
+ * the SSC gets this; a -d FIFO/pipe loopback never touches the ACIA. */
+#define SYS_NET           28
+#define NET_OP_INIT       0
+#define NET_BAUD_9600_8N1 0x1E
+static int net_serial_init(void)
+{
+    unsigned char parm[6] = {0};
+    unsigned r;
+    parm[0] = NET_OP_INIT;
+    parm[1] = NET_BAUD_9600_8N1;
+    r = maux_syscall_a(SYS_NET, parm);
+    return (r & 0x100) ? -1 : (int)r;
+}
+
 static int read_file(const char *path, char *buf, int cap)
 {
     int fd = open(path, O_RDONLY), n = 0;
@@ -207,6 +227,11 @@ int main(int argc, char **argv)
     vjhc_decomp_init(&decomp);
     slip_rx_init(&rx);
     tap_lines = (unsigned long)tap;
+
+    if (strcmp(dev, "/dev/ttya0") == 0 && net_serial_init() < 0) {
+        fprintf(stderr, "netd: cannot initialize %s\n", dev);
+        return 1;
+    }
 
     fd = open(dev, O_RDWR);
     if (fd < 0) {

@@ -122,3 +122,39 @@ func TestEncodeEmptyBodyIsStillAFrame(t *testing.T) {
 		t.Fatal("an empty-body frame was not delivered")
 	}
 }
+
+// A2-682: the kernel's ser.s emits raw XON/XOFF when its receive ring crosses
+// the high/low water marks, and the wire discipline reserves those bytes (and
+// the credit byte) as out-of-band. The encoder always escapes them inside a
+// frame, so a raw one must be skipped, not appended: appending it corrupted
+// the frame's CRC, which is exactly how every Apple SLIP frame failed on a
+// real MAME boot.
+func TestRawFlowControlIsOutOfBand(t *testing.T) {
+	frame := Encode(TypeIPv4, []byte{1, 2, 3, 4})
+	mid := len(frame) / 2
+	withFlow := append([]byte{}, frame[:mid]...)
+	withFlow = append(withFlow, XOFF, XON, Credit)
+	withFlow = append(withFlow, frame[mid:]...)
+
+	dec := &Decoder{}
+	var got []byte
+	var typ byte
+	for _, b := range withFlow {
+		ty, body, err := dec.Feed(b)
+		if err != nil {
+			t.Fatalf("Feed(%02x): %v", b, err)
+		}
+		if body != nil {
+			typ, got = ty, body
+		}
+	}
+	if typ != TypeIPv4 || !bytes.Equal(got, []byte{1, 2, 3, 4}) {
+		t.Fatalf("frame survived: typ=%02x body=%v", typ, got)
+	}
+	if dec.Flow != 3 {
+		t.Fatalf("flow bytes counted: %d want 3", dec.Flow)
+	}
+	if dec.CRCErr != 0 {
+		t.Fatalf("CRC errors: %d want 0", dec.CRCErr)
+	}
+}

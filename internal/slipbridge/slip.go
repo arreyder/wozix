@@ -86,6 +86,8 @@ type Decoder struct {
 	CRCErr   uint64
 	Oversize uint64
 	Resyncs  uint64
+	// Flow counts raw XON/XOFF/credit bytes seen outside a frame (A2-682).
+	Flow uint64
 }
 
 // Feed consumes one byte. It returns (typ, body, true) for a good frame, or
@@ -132,6 +134,14 @@ func (d *Decoder) Feed(b byte) (byte, []byte, error) {
 		b ^= EscXor
 	} else if b == Esc {
 		d.esc = true
+		return 0, nil, nil
+	} else if b == XON || b == XOFF || b == Credit {
+		// A2-682: the wire discipline reserves these as out-of-band controls
+		// (the C header says so) and the encoder always escapes them inside a
+		// frame, so a raw one is the kernel's XON/XOFF flow byte (ser.s) or a
+		// link credit -- never data. Appending it corrupts the frame's CRC,
+		// which is exactly what the Apple's SLIP frames were failing on.
+		d.Flow++
 		return 0, nil, nil
 	}
 	if d.overflow {

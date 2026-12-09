@@ -50,6 +50,11 @@ GW_PID=""
 SLIP_PID=""
 RELAY_PID=""
 WORK=""
+# Extra harness env for the next run_boot (A2-682: the SLIP boot needs
+# A2_SSC_FOLLOW_BAUD=2 so MAME's null modem tracks the 6551 the way a host
+# with no rate of its own must; the tap also logs the control-register write
+# netd now makes, in result.json's baud_changes).
+RUN_EXTRA_ENV=()
 
 cleanup() {
     [[ -n $FIX_PID ]] && kill "$FIX_PID" 2>/dev/null || true
@@ -72,7 +77,11 @@ if [[ ! -f $CARD ]]; then
 fi
 say "  card: $CARD $(stat -c %s "$CARD") B sha256 $(sha256sum "$CARD" | cut -d' ' -f1)"
 for t in a2netgw a2slipd a2screen; do
-    [[ -x $ROOT/build/tools/$t ]] || go build -o "$ROOT/build/tools/$t" "./cmd/$t"
+    # Always rebuild: the previous check was `[[ -x ]] || go build`, so a
+    # binary left from an earlier revision was reused and the suite tested
+    # code that was not in the tree (A2-682: the slipbridge out-of-band fix
+    # never ran).
+    go build -o "$ROOT/build/tools/$t" "./cmd/$t"
     say "  build/tools/$t: $(stat -c %s "$ROOT/build/tools/$t") B"
 done
 
@@ -136,6 +145,7 @@ run_boot() {
     local switch_sentinel=${8:-} switch_file=${9:-}
     scripts/emu-run.sh -i "$img" -o "$out" -p "$profile" -N host -P "$port" -d apple2ee \
         -t "$secs" -e A2_CAPS=off -e A2_KEY_DELAY=2400 -e A2_LIVE=1 -e "A2_KEYS=${keys}" \
+        "${RUN_EXTRA_ENV[@]}" \
         >"$out.emu.log" 2>&1 &
     local pid=$! n=0 start
     sleep 1
@@ -233,7 +243,9 @@ kill -0 "$SLIP_PID" 2>/dev/null || { echo "test-playground-mame: a2slipd exited 
 say "  a2slipd pid $SLIP_PID on 127.0.0.1:$SLIPPORT (10.77.0.1 <-> 10.77.0.2)"
 cp "$WORK/card.hdv" "$WORK/card2.hdv"
 MAME_RUNS=$((MAME_RUNS + 1))
+RUN_EXTRA_ENV=(-e A2_SSC_FOLLOW_BAUD=2)
 run_boot "$WORK/card2.hdv" "$WORK/run2" live "$SLIPPORT" $'msh /bin/SMOKE2\r' "SMOKE2-DONE" 600
+RUN_EXTRA_ENV=()
 kill "$SLIP_PID" 2>/dev/null || true; SLIP_PID=""
 fi
 
@@ -293,8 +305,18 @@ PY
     done
 fi
 nf=0
-[[ $ONLY != 2 ]] && nf=$((nf + $(grep -c 'SMOKE1 FAIL' "$T1" 2>/dev/null || true)))
-[[ $ONLY != 1 ]] && nf=$((nf + $(grep -c 'SMOKE2 FAIL' "$T2" 2>/dev/null || true)))
+[[ $ONLY != 2 ]] && nf=$((nf + $(grep -c 'SMOKE1 FAIL' "$T1" 2>/dev/null || true)))[[ $ONLY != 1 ]] && nf=$((nf + $(grep -c 'SMOKE2 FAIL' "$T2" 2>/dev/null || true)))
+if [[ $ONLY != 1 ]]; then
+    # A2-682: netd must program the 6551 CONTROL register (SYS_NET INIT,
+    # 9600 8N1) before it uses the line; the harness's FOLLOW_BAUD tap logs
+    # that write, so an empty baud_changes means the init never happened.
+    if python3 - "$WORK/run2/result.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+sys.exit(0 if any(int(r) == 9600 for r, _ in d.get("baud_changes", [])) else 1)
+PY
+    then host_note "boot2:netd-programmed-9600" PASS; else host_note "boot2:netd-programmed-9600" FAIL; fi
+fi
 if [[ $nf -eq 0 ]]; then host_note "no-guest-FAIL-lines" PASS; else host_note "no-guest-FAIL-lines" FAIL; fi
 
 cat "$SCORE"
