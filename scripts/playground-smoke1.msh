@@ -56,8 +56,13 @@ echo "-- iotop --"
 iotop -b -n 1
 if [ "$?" = "0" ]; then ok iotop; else bad iotop "rc=$?"; fi
 
-run sysmon -n 1
-chk sysmon "$out" "PROCS"
+echo "-- sysmon --"
+# Run on the console, not via $(...): msh's command substitution truncates the
+# capture mid-write (A2-680), so the dashboard's MEM/PROCS lines never reached
+# the transcript. The console path is the one test-workstation-ux.sh proves.
+sysmon -n 1
+rc=$?
+if [ "$rc" = "0" ]; then ok sysmon; else bad sysmon "rc=$rc"; fi
 
 run service list
 chk service "$out" "inetd"
@@ -96,8 +101,12 @@ chk gopher "$out" "Playground menu"
 run ask -H 127.0.0.1:@OLLAMA_PORT@ "hi"
 chk ask "$out" "hello from 2026"
 
-run xhello -d 127.0.0.1:@XDISP@ -n 1
-chk xhello "$out" "XHELLO OK"
+echo "-- xhello --"
+# Console run for the same reason as sysmon: $(...) truncated the XHELLO OK
+# line (the tool itself worked -- the mock X11 server recorded words=10).
+xhello -d 127.0.0.1:@XDISP@ -n 1
+rc=$?
+if [ "$rc" = "0" ]; then ok xhello; else bad xhello "rc=$rc"; fi
 
 run xsysmon -d 127.0.0.1:@XDISP@ -n 1
 chk xsysmon "$out" "XSYSMON mapped"

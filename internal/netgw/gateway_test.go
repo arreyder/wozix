@@ -174,8 +174,12 @@ func TestHTTPFetchStatusAndErrors(t *testing.T) {
 		t.Fatalf("open: %d %d", st, id)
 	}
 	got, st := c.readAll(id)
-	if st != StSuccess && st != StEOF || !bytes.Equal(got, body) {
-		t.Fatalf("big: status %d, %d bytes (want %d)", st, len(got), len(body))
+	// A2-680: the guest sees the HTTP head the Go client consumed, so httpget
+	// (and -I) can parse the status line and the real headers.
+	head, tail, ok := bytes.Cut(got, []byte("\r\n\r\n"))
+	if st != StSuccess && st != StEOF || !ok || !bytes.Equal(tail, body) ||
+		!bytes.HasPrefix(head, []byte("HTTP/1.0 200 OK\r\n")) {
+		t.Fatalf("big: status %d, %d bytes (want a 200 head + %d body bytes)", st, len(got), len(body))
 	}
 	if r := c.do(CmdStatus, id); r.Payload[3] != StateEOF || r.Payload[5] != 200 {
 		t.Fatalf("status after EOF: %v", r.Payload)
@@ -216,7 +220,8 @@ func TestTLSIsVerified(t *testing.T) {
 	c2 := &client{t: t, g: g2, pid: 1}
 	c2.hello()
 	_, id = c2.open(srv.URL)
-	if got, _ := c2.readAll(id); string(got) != "secure" {
+	if got, _ := c2.readAll(id); !bytes.HasPrefix(got, []byte("HTTP/1.0 200 OK\r\n")) ||
+		!bytes.HasSuffix(got, []byte("\r\n\r\nsecure")) {
 		t.Fatalf("trusted: %q", got)
 	}
 }

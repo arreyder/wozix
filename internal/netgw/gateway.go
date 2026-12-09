@@ -944,7 +944,14 @@ func (g *Gateway) runHTTP(ctx context.Context, c *conn, u string) {
 	c.mu.Lock()
 	c.state = StateOpen
 	c.mu.Unlock()
-	g.pump(c, resp.Body)
+	// A2-680: the guest sees the raw HTTP response, exactly as a FujiNet N:
+	// read would. Go's client consumed the real status line and headers, so
+	// rebuild them from resp (httpget parses the head to learn the status).
+	var head bytes.Buffer
+	fmt.Fprintf(&head, "HTTP/1.0 %s\r\n", resp.Status)
+	_ = resp.Header.Write(&head)
+	head.WriteString("\r\n")
+	g.pump(c, io.MultiReader(bytes.NewReader(head.Bytes()), resp.Body))
 }
 
 func (g *Gateway) runTCP(ctx context.Context, c *conn, addr string) {

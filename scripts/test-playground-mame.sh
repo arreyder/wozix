@@ -285,6 +285,12 @@ ok=d["create_window"] and d["map_window"] and ids and all(i>=0x00400000 for i in
 sys.exit(0 if ok else 1)
 PY
     then host_note "x11-32bit-ids+map (0 errors)" PASS; else host_note "x11-32bit-ids+map (0 errors)" FAIL; fi
+    # What the console must show for the two X11 tools and the sysmon
+    # dashboard (A2-680: they run on the console because msh's command
+    # substitution truncated their later lines).
+    for pat in "XHELLO OK" "XSYSMON OK" "UPTIME"; do
+        if grep -q "$pat" "$T1" 2>/dev/null; then host_note "transcript:$pat" PASS; else host_note "transcript:$pat" FAIL; fi
+    done
 fi
 nf=0
 [[ $ONLY != 2 ]] && nf=$((nf + $(grep -c 'SMOKE1 FAIL' "$T1" 2>/dev/null || true)))
