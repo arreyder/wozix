@@ -19,6 +19,7 @@
 #include "du_core.h"
 #include "touch_core.h"
 #include "lsx_core.h"
+#include "id_core.h"
 
 static int checks, fails;
 
@@ -352,8 +353,58 @@ static void test_lsx(void)
           "lsx -R depth bounds");
 }
 
+
+static void test_id(void)
+{
+    struct id_opts o;
+    const char *user = (const char *)0;
+    unsigned glist[ID_MAX_GROUPS];
+    int gn;
+    char *i1[] = { "id", 0 };
+    char *i2[] = { "id", "-ugGn", "root", 0 };
+    char *i3[] = { "id", "-x", 0 };
+    char *i4[] = { "id", "a", "b", 0 };
+    char *i5[] = { "id", "--", "-n", 0 };
+    char *g1[] = { "groups", 0 };
+    char *g2[] = { "groups", "user", 0 };
+    char *g3[] = { "groups", "-n", 0 };
+    char *w1[] = { "whoami", 0 };
+    char *mem[3];
+
+    check(id_parse(1, i1, &o) == 0 && !o.show_u && !o.names && !o.user,
+          "id parse bare");
+    check(id_parse(3, i2, &o) == 0 && o.show_u && o.show_g && o.show_G &&
+          o.names && o.user && strcmp(o.user, "root") == 0,
+          "id parse -ugGn user");
+    check(id_parse(2, i3, &o) != 0, "id rejects unknown flag");
+    check(id_parse(3, i4, &o) != 0, "id rejects two operands");
+    check(id_parse(3, i5, &o) == 0 && !o.names && o.user &&
+          strcmp(o.user, "-n") == 0, "id parse -- operand");
+    check(single_user_parse(1, g1, &user) == 0 && !user, "groups parse bare");
+    check(single_user_parse(2, g2, &user) == 0 && user &&
+          strcmp(user, "user") == 0, "groups parse user");
+    check(single_user_parse(2, g3, &user) != 0, "groups rejects flags");
+    check(single_user_parse(1, w1, &user) == 0 && !user, "whoami parse bare");
+
+    gn = id_add_group(glist, 0, 100);
+    gn = id_add_group(glist, gn, 100);
+    gn = id_add_group(glist, gn, 10);
+    check(gn == 2 && glist[0] == 100 && glist[1] == 10,
+          "id group list dedups");
+
+    mem[0] = "root";
+    mem[1] = "user";
+    mem[2] = (char *)0;
+    check(id_group_has_member(mem, "user") == 1 &&
+          id_group_has_member(mem, "root") == 1 &&
+          id_group_has_member(mem, "use") == 0 &&
+          id_group_has_member(mem, "nobody") == 0,
+          "id group membership exact match");
+}
+
 int main(void)
 {
+    test_id();
     test_lsx();
     test_chmod();
     test_chown();

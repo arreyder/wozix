@@ -152,7 +152,7 @@ $(BIN)/host/bench: $(BENCH_DEPS)
 MAUX_SDK := $(BUILD)/sdk/maux
 MAUX_HDRS := $(shell find sdk/maux/include -name '*.h')
 MAUX_SDK_SRC := $(wildcard sdk/maux/cc65/*.s sdk/maux/common/*.c sdk/maux/common/*.h) sdk/maux/cc65/maux.cfg $(MAUX_HDRS)
-MAUX_SDK_C := fileio osmaperrno fdstat fdops envinit env proc pid dir stat fs posixproc ptime tty getopt str strerror getline bankmem net net_txbuf regex fmemopen fnmatch libgen kstat poll fileno posixextra at net_udp net_listen net_ping net_resolve tui stub_link stub_symlink stub_readlink stub_chown stub_sync stub_utime
+MAUX_SDK_C := fileio osmaperrno fdstat fdops envinit env proc pid dir stat fs posixproc ptime tty getopt str strerror getline bankmem net net_txbuf regex fmemopen fnmatch libgen kstat poll fileno posixextra at net_udp net_listen net_ping net_resolve tui stub_link stub_symlink stub_readlink stub_chown stub_sync stub_utime pwd grp pwd_parse
 MAUX_CC65_INC := -I sdk/maux/include
 MAUX_LLVM_INC := -I sdk/maux/include/llvm -I sdk/maux/include
 $(MAUX_SDK)/maux.lib: $(MAUX_SDK_SRC)
@@ -353,6 +353,16 @@ $(BIN)/maux-llvm/touch.bin: apps/maux/touch.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libma
 $(BIN)/maux-llvm/lsx.bin: apps/maux/lsx.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/lsx.c
+# A2-705: identity tools (id/whoami/groups over the SDK pwd/grp database).
+$(BIN)/maux-llvm/id.bin: apps/maux/id.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/id.c
+$(BIN)/maux-llvm/whoami.bin: apps/maux/whoami.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/whoami.c
+$(BIN)/maux-llvm/groups.bin: apps/maux/groups.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/groups.c
 $(BIN)/maux-llvm/%.bin: apps/maux/%.c $(MAUX_APP_HDRS) $(MAUX_NETD_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Os -Wl,-Map=$(@:.bin=.map) -o $@ $<

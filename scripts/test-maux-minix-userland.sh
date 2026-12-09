@@ -63,11 +63,24 @@ case "$DTAIL" in
 *) say "test-maux-minix-userland: fsck differential failed"; exit 1 ;;
 esac
 
+say "== pwd/grp parser host tests (A2-705) =="
+gcc -std=c99 -Wall -Wextra -Werror -O2 -I "$ROOT/sdk/maux/common" \
+    -o "$ROOT/build/pwd_host_test" "$ROOT/sdk/maux/common/pwd_host_test.c" \
+    "$ROOT/sdk/maux/common/pwd_parse.c" 2>&1 | tee -a "$LOG"
+"$ROOT/build/pwd_host_test" > "$ROOT/build/reports/pwd-host-test.txt" 2>&1
+PTAIL=$(tail -1 "$ROOT/build/reports/pwd-host-test.txt")
+cat "$ROOT/build/reports/pwd-host-test.txt" >> "$LOG"
+say "$PTAIL"
+case "$PTAIL" in
+*"0 failures") ;;
+*) say "test-maux-minix-userland: pwd parser test failed"; exit 1 ;;
+esac
+
 say "== target builds (LLVM-MOS -Oz, explicit A2-697 rules) =="
-for tool in chmod chown ln readlink sync df fsck du touch lsx; do
+for tool in chmod chown ln readlink sync df fsck du touch lsx id whoami groups; do
     stage_make "bin/maux-llvm/$tool.bin" >>"$LOG" 2>&1
 done
-for tool in chmod chown ln readlink sync df fsck du touch lsx; do
+for tool in chmod chown ln readlink sync df fsck du touch lsx id whoami groups; do
     BIN="$ROOT/build/bin/maux-llvm/$tool.bin"
     MAP="$ROOT/build/bin/maux-llvm/$tool.map"
     [ -f "$BIN" ] || { say "test-maux-minix-userland: $BIN missing"; exit 1; }

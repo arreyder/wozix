@@ -26,14 +26,14 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <grp.h>
+#include <pwd.h>
 #include "tinyfmt.h"
 
 #include "lsx_core.h"
 
 #define LSX_PATH_LEN 192
 
-static char passwd_buf[2048];
-static char group_buf[1024];
 static char names[LSX_MAX_ENTRIES][LSX_NAME_CAP];
 static char path_pool[LSX_MAX_DEPTH + 1][LSX_PATH_LEN];
 static char link_buf[128];
@@ -41,31 +41,25 @@ static struct lsx_opts opts;
 static int rc;
 static int operand_count;
 
-static int slurp(const char *path, char *buf, int cap)
+static void print_owner(unsigned long id, int is_group)
 {
-    int fd = open(path, O_RDONLY);
-    int n = 0;
-    if (fd < 0)
-        return 0;
-    while (n < cap - 1) {
-        int r = read(fd, buf + n, (unsigned)(cap - 1 - n));
-        if (r <= 0)
-            break;
-        n += r;
+    /* SDK pwd/grp lookup (A2-705); NULL (no /etc entry) -> numeric. */
+    if (!opts.numeric) {
+        if (is_group) {
+            struct group *gr = getgrgid((gid_t)id);
+            if (gr) {
+                tf_puts(1, gr->gr_name);
+                return;
+            }
+        } else {
+            struct passwd *pw = getpwuid((uid_t)id);
+            if (pw) {
+                tf_puts(1, pw->pw_name);
+                return;
+            }
+        }
     }
-    close(fd);
-    buf[n] = '\0';
-    return n;
-}
-
-static void print_owner(unsigned long id, const char *text, int len)
-{
-    char name[32];
-    if (!opts.numeric &&
-        lsx_name_for_id(text, len, id, name, (int)sizeof name) == 0)
-        tf_puts(1, name);
-    else
-        tf_u32(1, id);
+    tf_u32(1, id);
 }
 
 static void print_entry(const char *display, const struct stat *st,
@@ -86,11 +80,9 @@ static void print_entry(const char *display, const struct stat *st,
         tf_putc(1, ' ');
         tf_u32(1, (unsigned long)st->st_nlink);
         tf_putc(1, ' ');
-        print_owner((unsigned long)st->st_uid, passwd_buf,
-                    (int)strlen(passwd_buf));
+        print_owner((unsigned long)st->st_uid, 0);
         tf_putc(1, ' ');
-        print_owner((unsigned long)st->st_gid, group_buf,
-                    (int)strlen(group_buf));
+        print_owner((unsigned long)st->st_gid, 1);
         tf_putc(1, ' ');
         tf_u32(1, (unsigned long)st->st_size);
         tf_putc(1, ' ');
@@ -231,8 +223,6 @@ int main(int argc, char **argv)
         tf_puts(2, "usage: lsx [-lani-dR1] [path...]\n");
         return 2;
     }
-    (void)slurp("/etc/passwd", passwd_buf, (int)sizeof passwd_buf);
-    (void)slurp("/etc/group", group_buf, (int)sizeof group_buf);
     rc = 0;
     nops = argc - first;
     operand_count = nops > 0 ? nops : 1;
