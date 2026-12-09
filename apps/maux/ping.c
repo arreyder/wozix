@@ -34,7 +34,7 @@
  * are real time while an unthrottled emulator runs the guest clock far
  * faster, so the old one-interval (60 tick) wait expired long before the
  * reply was written to the tap. The scan still returns on the first match. */
-#define PING_REPLY_WAIT_MIN 1800L
+#define PING_REPLY_WAIT_MIN 7200L
 
 static volatile sig_atomic_t stop;
 

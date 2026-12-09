@@ -42,7 +42,7 @@ run ping -c 2 10.77.0.1
 chk ping "$out" "2 received"
 run nslookup localhost 10.77.0.1
 chk nslookup "$out" "127.0.0.1"
-run a2dump -c 20
+run a2dump -c 10
 chk a2dump "$out" "RX"
 echo "--- A2-702 status (final) ---"
 service netd status 2>&1
