@@ -47,6 +47,8 @@ echo "== host-scripts: maux SDK header parity =="
 bash scripts/test-maux-sdk-headers.sh
 echo "== host-scripts: maux errno mapping (A2-595) =="
 bash scripts/test-maux-osmaperrno.sh
+echo "== host-scripts: net.c reply offsets for ping/resolve (A2-678) =="
+bash scripts/test-maux-net-reply.sh
 echo "== host-scripts: jq-lite + bc-lite unit tests (A2-649) =="
 gcc -std=c99 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -DJQ_TEST_MAIN \
     -I apps/maux apps/maux/jq_host_test.c apps/maux/jq.c -o "$REPO_ROOT/build/jq_host_test"

@@ -24,7 +24,18 @@ static unsigned long ticks(void)
     return maux_tick(&t) == 0 ? t.ticks : 0;
 }
 
-static void text(struct x11_conn *c, unsigned win, unsigned gc, int x, int y, const char *s)
+/* Report an X11 error packet (type 0) instead of dropping it silently. */
+static int note_error(const struct x11_event *ev)
+{
+    if (ev->type == 0) {
+        fprintf(stderr, "XSYSMON X11 error code=%u major=%u\n",
+                (unsigned)ev->error_code, (unsigned)ev->major_opcode);
+        return 1;
+    }
+    return 0;
+}
+
+static void text(struct x11_conn *c, uint32_t win, uint32_t gc, int x, int y, const char *s)
 {
     unsigned char req[300];
     int n = x11_req_image_text8(req, sizeof req, win, gc, x, y, s);
@@ -36,7 +47,7 @@ struct rates {
     unsigned long syscalls, switches, mli_reads, mli_writes, pipe_reads, pipe_writes;
 };
 
-static void draw(struct x11_conn *c, unsigned win, unsigned gc,
+static void draw(struct x11_conn *c, uint32_t win, uint32_t gc,
                  const struct maux_kstat_sys *k, const struct rates *r,
                  const short *spark, int nspark)
 {
@@ -78,7 +89,7 @@ int main(int argc, char **argv)
     struct x11_conn c;
     struct maux_kstat_sys prev, cur;
     const char *display = 0;
-    unsigned win, gc;
+    uint32_t win, gc;
     unsigned char req[600];
     char err[128];
     short spark[SPARK * 2];
@@ -102,6 +113,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "xsysmon: SYS_KSTAT unavailable\n");
         return 1;
     }
+    printf("XSYSMON connecting %s...\n", display);
     if (x11_connect(&c, display, 0, 0, 0, err, sizeof err) != 0) {
         fprintf(stderr, "xsysmon: %s\n", err);
         return 1;
@@ -120,6 +132,7 @@ int main(int argc, char **argv)
     (void)x11_send_buf(&c, req, n);
     n = x11_req_map_window(req, sizeof req, win);
     (void)x11_send_buf(&c, req, n);
+    printf("XSYSMON mapped win=%08lx\n", (unsigned long)win);
 
     for (i = 0; i < SPARK; i++) {
         spark[i * 2] = (short)(8 + i * (WIN_W - 16) / SPARK);
@@ -155,7 +168,7 @@ int main(int argc, char **argv)
         have_prev = 1;
 
         r = x11_read_event(&c, &ev, 0);
-        if (r > 0 && ev.type == X11_EV_KeyPress)
+        if (r > 0 && (note_error(&ev) || ev.type == X11_EV_KeyPress))
             break;
         if (r < 0)
             break;
@@ -165,7 +178,8 @@ int main(int argc, char **argv)
         /* pace to one frame a second with the 60 Hz tick */
         t1 = ticks();
         while (ticks() < t1 + 60 && max_frames < 0) {
-            if (x11_read_event(&c, &ev, 0) > 0 && ev.type == X11_EV_KeyPress)
+            if (x11_read_event(&c, &ev, 0) > 0 &&
+                (note_error(&ev) || ev.type == X11_EV_KeyPress))
                 goto done;
         }
         if (t1 == t0 && max_frames < 0)

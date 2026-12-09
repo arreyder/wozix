@@ -16,7 +16,7 @@
 #define WIN_W 320
 #define WIN_H 120
 
-static void redraw(struct x11_conn *c, unsigned win, unsigned gc)
+static void redraw(struct x11_conn *c, uint32_t win, uint32_t gc)
 {
     unsigned char req[600];
     short rect[4], line[4];
@@ -45,7 +45,7 @@ int main(int argc, char **argv)
     const char *display = 0, *authhex = 0;
     unsigned char cookie[16];
     int cookie_len = 0, max_events = -1, i, seen = 0;
-    unsigned win, gc;
+    uint32_t win, gc;
     unsigned char req[600];
     char err[128];
     int n;
@@ -72,6 +72,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "xhello: -auth must be hex bytes\n");
         return 2;
     }
+    printf("XHELLO connecting %s...\n", display);
     if (x11_connect(&c, display, cookie_len ? "MIT-MAGIC-COOKIE-1" : 0,
                     cookie, cookie_len, err, sizeof err) != 0) {
         fprintf(stderr, "xhello: %s\n", err);
@@ -99,6 +100,7 @@ int main(int argc, char **argv)
     (void)x11_send_buf(&c, req, n);
     n = x11_req_clear_area(req, sizeof req, win, 1, 0, 0, WIN_W, WIN_H);
     (void)x11_send_buf(&c, req, n);
+    printf("XHELLO mapped win=%08lx\n", (unsigned long)win);
 
     for (;;) {
         struct x11_event ev;
@@ -111,6 +113,9 @@ int main(int argc, char **argv)
         } else if (ev.type == X11_EV_KeyPress) {
             printf("XHELLO key %u -> closing\n", (unsigned)ev.detail);
             break;
+        } else if (ev.type == 0) {
+            fprintf(stderr, "XHELLO X11 error code=%u major=%u\n",
+                    (unsigned)ev.error_code, (unsigned)ev.major_opcode);
         }
         if (max_events > 0 && seen >= max_events)
             break;

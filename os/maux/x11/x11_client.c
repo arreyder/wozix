@@ -17,6 +17,12 @@
 #include <net.h>
 #endif
 
+/* A server resource id (Xwayland's id_base is 0x00400000) does not fit a
+ * 16-bit `unsigned`, which is what `unsigned` is on the 6502: keep next_id
+ * 32-bit. On llvm-mos this typedef fails to compile if next_id ever regresses. */
+typedef char x11_id_type_must_be_32_bit[
+    (sizeof(((struct x11_conn *)0)->next_id) == 4) ? 1 : -1];
+
 static int tcp_open(const char *host, int port)
 {
 #ifdef X11_HOST
@@ -99,7 +105,14 @@ static int tcp_wait(int fd, int timeout_ms, int for_write)
         return 1;
     deadline = 0;
     (void)deadline;
-    return net_poll() >= 0 ? 1 : -1;
+    {
+        int p = net_poll();
+        if (p < 0)
+            return -1;
+        if (p & (NET_POLL_HUP | NET_POLL_ERR | NET_POLL_NVAL))
+            return -1;      /* a hung-up/errored socket must not spin (A2-678) */
+        return 1;
+    }
 #endif
 }
 
@@ -135,11 +148,12 @@ static int read_full(int fd, unsigned char *buf, int n, int timeout_ms)
 
 /* Consume n bytes without keeping them: a modern Xwayland/Xorg setup reply
  * appends GLX visuals and more after Screen 0, so it can be far larger than
- * the prefix we parse. 64-byte chunks keep the stack cost at one cache line
- * and let any reply size (16 KiB and up) drain with 0 extra RAM. */
+ * the prefix we parse. 256-byte chunks (A2-678: 4x fewer serial round-trips
+ * than 64) keep the stack cost low and let any reply size (16 KiB and up)
+ * drain with 0 extra RAM. */
 static int drain(int fd, int n, int timeout_ms)
 {
-    unsigned char sink[64];
+    unsigned char sink[256];
 
     while (n > 0) {
         int chunk = n < (int)sizeof sink ? n : (int)sizeof sink;
@@ -203,7 +217,7 @@ int x11_connect(struct x11_conn *c, const char *display, const char *authname,
     {
         /* Keep only the ~512-byte prefix that carries the 40-byte header,
          * the vendor string, the pixmap FORMATs and Screen 0; stream-drain
-         * whatever follows (GLX visuals on real servers) in 64-byte chunks. */
+         * whatever follows (GLX visuals on real servers) in 256-byte chunks. */
         int body = hl;
         int cap = (int)sizeof rep - 8;
         int keep = body < cap ? body : cap;
@@ -252,7 +266,7 @@ int x11_send_buf(struct x11_conn *c, const unsigned char *req, int len)
     return x11_write(c, req, len);
 }
 
-unsigned x11_new_id(struct x11_conn *c)
+uint32_t x11_new_id(struct x11_conn *c)
 {
     return c->setup.id_base | ((c->next_id++ << 3) & c->setup.id_mask);
 }

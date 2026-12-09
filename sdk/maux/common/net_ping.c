@@ -6,9 +6,13 @@
  *
  * Wire contract (internal/netgw/gateway.go CmdPing):
  *   'G' payload = ASCII "host:port" (TCP connect) or bare "host" (real
- *   unprivileged IPv4 ICMP Echo). Reply is [StSuccess, rttLo, rttHi] for a
- *   TCP probe and [StSuccess, rttLo, rttHi, ip0, ip1, ip2, ip3] for ICMP
- *   (the 3-byte prefix is backward compatible), or [status].
+ *   unprivileged IPv4 ICMP Echo). The wire reply is
+ *   [StSuccess, rttLo, rttHi] for a TCP probe and
+ *   [StSuccess, rttLo, rttHi, ip0, ip1, ip2, ip3] for ICMP (the 3-byte
+ *   prefix is backward compatible), or [status].
+ *
+ * maux_net_reply() (net.c) already strips StSuccess, so `reply` below starts
+ * at rttLo: reply[0]=rttLo, reply[1]=rttHi, reply[2..5]=ip0..ip3 (A2-678).
  */
 #include <errno.h>
 #include <string.h>
@@ -46,13 +50,13 @@ int net_ping_ex(const char *spec, unsigned int *rtt_ms,
     if (maux_lasterr() != NP_ST_OK)
         return maux_status_error();
     len = maux_net_reply(&reply);
-    if (len >= 3 && rtt_ms)
-        *rtt_ms = (unsigned int)reply[1] | ((unsigned int)reply[2] << 8);
-    if (len >= 7 && ip4 && has_ip) {
-        ip4[0] = reply[3];
-        ip4[1] = reply[4];
-        ip4[2] = reply[5];
-        ip4[3] = reply[6];
+    if (len >= 2 && rtt_ms)
+        *rtt_ms = (unsigned int)reply[0] | ((unsigned int)reply[1] << 8);
+    if (len >= 6 && ip4 && has_ip) {
+        ip4[0] = reply[2];
+        ip4[1] = reply[3];
+        ip4[2] = reply[4];
+        ip4[3] = reply[5];
         *has_ip = 1;
     }
     return 0;

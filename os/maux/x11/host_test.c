@@ -244,6 +244,15 @@ static void test_events(void)
     x11_put16(ev + 22, 480);
     check(x11_decode_event(ev, 32, &e) == X11_EV_ConfigureNotify &&
           e.width == 640 && e.height == 480, "event: ConfigureNotify decodes");
+
+    memset(ev, 0, sizeof ev);
+    ev[0] = 0;                          /* an X11 error packet */
+    ev[1] = 0x0A;                       /* BadAlloc */
+    ev[10] = 0x2A;                      /* major opcode: CreateGC */
+    check(x11_decode_event(ev, 32, &e) == 0, "event: an error packet decodes as type 0");
+    check(e.error_code == 0x0A && e.major_opcode == 0x2A,
+          "event: the error code and major opcode are reported");
+
     check(x11_decode_event(ev, 16, &e) < 0, "event: a short buffer is refused");
 }
 
@@ -411,6 +420,14 @@ static void test_e2e(int pad, const char *tag)
     }
     check_tag(c.setup.id_base == 0x00400000u && c.setup.root == 0x123u, tag, "setup fields");
     check_tag(c.screen_w == 1024 && c.screen_h == 768, tag, "the screen geometry");
+    {
+        /* A 16-bit `unsigned` return truncated 0x00400000 to 0x0000 on the
+         * 6502 (A2-678); on the host the value check still pins the contract. */
+        uint32_t id0 = x11_new_id(&c);
+        uint32_t id1 = x11_new_id(&c);
+        check_tag(id0 == 0x00400000u && id1 == 0x00400008u, tag,
+                  "x11_new_id preserves the 32-bit id_base (upper 16 bits set)");
+    }
 
     n = x11_req_create_window(req, sizeof req, x11_new_id(&c), c.setup.root, 10, 10,
                               320, 120, 1, X11_CopyFromParent, 0, 0);

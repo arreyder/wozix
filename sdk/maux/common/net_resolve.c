@@ -9,8 +9,9 @@
  *   reply   = [StSuccess, addr0, NUL, addr1, NUL, ...] bounded by MaxPayload,
  *             or a single failure status byte (StInvalidCommand /
  *             StServerGeneral) with no addresses.
- * The reply is already the canonical NUL-separated list, so this object only
- * copies it out (dropping the status byte) and counts the entries.
+ * maux_net_reply() (net.c) already strips StSuccess, so `reply` below starts
+ * at the first address character (index 0, not 1 -- A2-678); this object only
+ * copies the NUL-separated list out and counts the entries.
  */
 #include <errno.h>
 #include <string.h>
@@ -47,12 +48,12 @@ int net_resolve(const char *name, char *out, unsigned int cap)
     if (maux_lasterr() != NR_ST_OK)
         return maux_status_error();
     rlen = maux_net_reply(&reply);
-    if (rlen < 2) {          /* status byte only: no address came back */
+    if (rlen < 1) {          /* empty payload: no address came back */
         errno = EIO;
         return -1;
     }
     end = (unsigned int)rlen;
-    i = 1;                   /* index 0 is the status byte */
+    i = 0;                   /* maux_net_reply already stripped the status byte */
     while (i < end) {
         unsigned int s = i;
         while (i < end && reply[i] != 0)

@@ -63,6 +63,8 @@ struct x11_event {
     unsigned short count;      /* Expose: remaining exposes */
     unsigned short state;      /* key/button modifier state */
     unsigned char keycode_mask; /* KeyPress: 1 when detail is a printable key */
+    unsigned char error_code;  /* type 0 (X11 error): the error code, byte 1 */
+    unsigned char major_opcode;/* type 0 (X11 error): the major opcode, byte 10 */
 };
 
 /* The window = pad4(n) helpers. */

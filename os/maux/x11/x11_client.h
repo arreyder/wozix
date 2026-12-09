@@ -13,7 +13,7 @@
 struct x11_conn {
     int fd;                     /* net handle (target) or socket (host) */
     struct x11_setup setup;
-    unsigned next_id;
+    uint32_t next_id;           /* 32-bit: Xwayland's id_base is 0x00400000 (A2-678) */
     unsigned screen_w, screen_h;
     int connected;
 };
@@ -34,8 +34,9 @@ int x11_read_event(struct x11_conn *c, struct x11_event *ev, int timeout_ms);
 
 void x11_close(struct x11_conn *c);
 
-/* The next free resource id, from the server's base/mask. */
-unsigned x11_new_id(struct x11_conn *c);
+/* The next free resource id, from the server's base/mask. 32-bit: a server
+ * resource id (and id_base) does not fit a 16-bit unsigned on the 6502. */
+uint32_t x11_new_id(struct x11_conn *c);
 
 /* A convenience: build+send one request in one call. */
 int x11_send_buf(struct x11_conn *c, const unsigned char *req, int len);

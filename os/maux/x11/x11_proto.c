@@ -381,6 +381,10 @@ int x11_decode_event(const unsigned char *ev, int len, struct x11_event *out)
         out->width = (unsigned short)x11_get16(ev + 20);
         out->height = (unsigned short)x11_get16(ev + 22);
         break;
+    case 0:                             /* an X11 error packet */
+        out->error_code = ev[1];
+        out->major_opcode = ev[10];
+        break;
     default:
         break;                          /* a type we do not model, still returned */
     }
