@@ -89,7 +89,22 @@ destroy in the access byte. `chown`/`lchown` honour `(uid_t)-1`/
 `utime`/`utimes` resolve NULL times via `time(NULL)`. On stock kernels
 all of them fail cleanly with `ENOSYS`, preserving the old stub behavior.
 
-**ENOSYS stubs (A2-701, remaining).** `link`, `symlink` and `readlink`
+**Phase 5 VFS wiring (A2-738, lab patch 0025).** `link` and the
+`df` Minix lane try the Bank-59 syscalls first (`SYS_VLINK` 35,
+OLD in `PTR1` / NEW in `PTR2` -- the mended 0025 order;
+`SYS_VSTATFS` 34, which always reads the mount root into the
+28-byte `mx_statfs_t`; wrappers `maux_vlink`/`maux_vstatfs`
+in `common/vfs_sys.c`, 0 B for non-callers). `link` has no MLI
+fallback -- ProDOS has no hard links -- and fails cleanly with
+`ENOSYS` on stock/pre-0025 kernels (the old stub value, which
+`ln` already reports). `df` tries `maux_vstatfs` per operand
+and falls back to the image-file reader transparently on the
+raw `$E2` (stock kernel) or `$45` (path not on a VFS mount),
+never on `errno`: a miss ON the mount is also `ENOENT` and
+must report, not fall through. Block counts scale through
+the struct's own `block_size`; inode counts need no scaling.
+
+**ENOSYS stubs (A2-701, remaining).** `symlink` and `readlink`
 are declared with POSIX prototypes but still fail with `ENOSYS`
 (per-call objects `common/stub_*.c`, 0 B for non-callers). `sync` is a
 void no-op stub; `/bin/sync` pairs it with best-effort `fsync`. ProDOS

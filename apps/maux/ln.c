@@ -2,9 +2,10 @@
  *
  *   ln [-s] [-f] target link_name
  *
- * Without -s: link(2). With -s: symlink(2). -f unlinks an existing
- * link_name first. Both are SDK ENOSYS stubs (A2-701) until Phase 3b, so
- * this tool reports "operation not supported on this filesystem" cleanly.
+ * Without -s: link(2) -- real SYS_VLINK on Minix paths since A2-738
+ * (lab patch 0025); ENOSYS on stock kernels, "not supported" below.
+ * With -s: symlink(2), still an SDK ENOSYS stub (A2-701): ProDOS and
+ * Minix v2 have no symlinks. -f unlinks an existing link_name first.
  * Exit 0/1/2 as usual.
  */
 #include <errno.h>

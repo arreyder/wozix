@@ -47,6 +47,27 @@ struct maux_vsetattr {
 int maux_vsetattr(const struct maux_vsetattr *a);
 /* Cross-directory VFS rename (Bank-59 VFS_RENAME $0A). */
 int maux_vrename(const char *from, const char *to);
+/* VFS statfs (Bank-59 VFS_STATFS $10, SYS_VSTATFS 34): the mounted
+ * Minix fs's geometry. The path only selects the mount -- the op always
+ * reads the mount root, so any servable VFS path returns the same block.
+ * 28-byte LE mx_statfs_t: total/free blocks, total/free inodes,
+ * block_size, s_state, first_data_zone, reserved. In-memory size
+ * varies (64-bit `long` on the host); the wire block is always 28
+ * and every field crosses through explicit LE get/put. */
+struct maux_vstatfs {
+    unsigned long total_blocks;
+    unsigned long free_blocks;
+    unsigned long total_inodes;
+    unsigned long free_inodes;
+    unsigned int block_size;
+    unsigned int s_state;
+    unsigned long first_data_zone;
+    unsigned long reserved;
+};
+int maux_vstatfs(const char *path, struct maux_vstatfs *out);
+/* VFS hard link (Bank-59 VFS_LINK $11, SYS_VLINK 35): OLD must exist,
+ * NEW must not. The engine takes OLD in PTR1, NEW in PTR2. */
+int maux_vlink(const char *oldpath, const char *newpath);
 /* Retire ProDOS and switch to the VFS image (SYS_CUTOVER, no parm). */
 int maux_cutover(void);
 

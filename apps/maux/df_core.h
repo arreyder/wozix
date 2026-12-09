@@ -136,6 +136,45 @@ void df_make_usage(unsigned long total, unsigned long free_n, struct df_usage *u
     u->pct = total ? (unsigned)((u->used * 100UL + total - 1UL) / total) : 0;
 }
 
+/* Raw os-error bytes for the VFS-lane fallback decision (A2-738): $E2 is
+ * a stock/pre-0025 kernel (no dispatch entry), $45 is a path no VFS
+ * mount serves. Values cited from sdk/maux/common/internal.h
+ * (MAUX_ERR_NOSYS/MLI_ERR_NOVOL), which is SDK-internal and not for
+ * programs -- df tests the raw byte via maux_oserror(), never errno,
+ * because a lookup miss ON the mount is also ENOENT and must report,
+ * not fall through. */
+#define DF_VFS_ERR_NOSYS 0xE2
+#define DF_VFS_ERR_NOVOL 0x45
+int df_vfs_fallthrough(unsigned raw)
+{
+    return raw == DF_VFS_ERR_NOSYS || raw == DF_VFS_ERR_NOVOL;
+}
+
+/* VFS-lane row computation from a statfs block (A2-738): native blocks
+ * scale to 1 KiB zones through block_size (Minix v2 zones are 1 KiB;
+ * the engine reports 1024). Inode counts need no scaling. Fills both
+ * usage rows via df_make_usage. Returns 0 ok, -1 when block_size is
+ * unusable (zero, or not a multiple of 1024) -- the caller reports the
+ * geometry, it never falls through on it. Pure: no I/O. */
+int df_vfs_usage(unsigned long total_b, unsigned long free_b,
+                 unsigned long total_i, unsigned long free_i,
+                 unsigned int block_size,
+                 struct df_usage *zones, struct df_usage *inodes)
+{
+    unsigned long scale;
+    if (!zones || !inodes)
+        return -1;
+    if (block_size == 0 || block_size % 1024u != 0)
+        return -1;
+    scale = (unsigned long)(block_size / 1024u);
+    if (scale != 0 && total_b > (unsigned long)-1 / scale)
+        return -1;
+    /* df_make_usage clamps a free count past its total. */
+    df_make_usage(total_b * scale, free_b * scale, zones);
+    df_make_usage(total_i, free_i, inodes);
+    return 0;
+}
+
 /* Human size for a KiB count: "512", "1.5K", "2.0M", "1.2G". Writes into
  * out[cap]; returns length or -1. One decimal, truncated (not rounded) so
  * the parts always sum sanely on a 6502. */

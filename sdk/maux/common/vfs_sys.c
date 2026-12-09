@@ -38,6 +38,21 @@ static void put32(unsigned char *p, unsigned long v)
     p[3] = (unsigned char)(v >> 24);
 }
 
+/* Explicit LE readers for the 28-byte statfs wire block (mended-order
+ * safe on 64-bit hosts: every shift is cast before it widens). */
+static unsigned get16(const unsigned char *p)
+{
+    return (unsigned)p[0] | ((unsigned)p[1] << 8);
+}
+
+static unsigned long get32(const unsigned char *p)
+{
+    return (unsigned long)p[0] |
+           ((unsigned long)p[1] << 8) |
+           ((unsigned long)p[2] << 16) |
+           ((unsigned long)p[3] << 24);
+}
+
 int maux_vsetattr(const struct maux_vsetattr *a)
 {
     unsigned char blk[VSA_BLOCK_LEN];
@@ -86,6 +101,73 @@ int maux_cutover(void)
 {
     unsigned char e = maux_syscall(SYS_CUTOVER, (void *)0);
 
+    return e ? maux_fail(e) : 0;
+}
+
+/* VFS statfs (SYS_VSTATFS 34, lab patch 0025): the path only selects
+ * the mount -- the op always reads the mount root into the 28-byte LE
+ * block, so the kernel probe's remainder is irrelevant and any servable
+ * VFS path returns the same geometry. The outbuf rides the stack: the
+ * kernel copies out to it like any caller BSS. */
+int maux_vstatfs(const char *path, struct maux_vstatfs *out)
+{
+    unsigned char blk[MSA_BLOCK_LEN];
+    unsigned char sfs[28], e;
+    if (!path || !out) {
+        errno = EINVAL;
+        return -1;
+    }
+    if ((e = maux_mkpath(maux_path, path)) != 0)
+        return maux_fail(e);
+    blk[0] = MSA_PCOUNT;
+    blk[MSA_OFF_PATH + 0] = (unsigned char)(unsigned)maux_path;
+    blk[MSA_OFF_PATH + 1] = (unsigned)maux_path >> 8;
+    blk[MSA_OFF_OUT + 0] = (unsigned char)(unsigned)sfs;
+    blk[MSA_OFF_OUT + 1] = (unsigned)sfs >> 8;
+    e = maux_syscall(SYS_VSTATFS, blk);
+    if (e)
+        return maux_fail(e);
+    maux_vstatfs_fill(out, sfs);
+    return 0;
+}
+
+/* Pure field splitter for the 28-byte LE statfs wire block (own function
+ * so the host test pins the offset map directly -- the mock cannot reach
+ * maux_vstatfs's stack outbuf through its truncated wire pointer). */
+void maux_vstatfs_fill(struct maux_vstatfs *out, const unsigned char sfs[28])
+{
+    out->total_blocks = get32(sfs + 0);
+    out->free_blocks = get32(sfs + 4);
+    out->total_inodes = get32(sfs + 8);
+    out->free_inodes = get32(sfs + 12);
+    out->block_size = get16(sfs + 16);
+    out->s_state = get16(sfs + 18);
+    out->first_data_zone = get32(sfs + 20);
+    out->reserved = get32(sfs + 24);
+}
+
+/* VFS hard link (SYS_VLINK 35, lab patch 0025): OLD in PTR1, NEW in
+ * PTR2 -- the mended 0025 order (the 0024 kernel sent them swapped).
+ * The parm block is MLI-RENAME-shaped, so the wire layout matches
+ * maux_vrename's with only the call number changed. */
+int maux_vlink(const char *oldpath, const char *newpath)
+{
+    unsigned char blk[MLK_BLOCK_LEN];
+    unsigned char e;
+    if (!oldpath || !newpath) {
+        errno = EINVAL;
+        return -1;
+    }
+    if ((e = maux_mkpath(maux_path, oldpath)) != 0 ||
+        (e = maux_mkpath(vpath1, newpath)) != 0)
+        return maux_fail(e);
+    blk[0] = MLK_PCOUNT;
+    blk[MLK_OFF_OLD + 0] = (unsigned char)(unsigned)maux_path;
+    blk[MLK_OFF_OLD + 1] = (unsigned)maux_path >> 8;
+    blk[MLK_OFF_NEW + 0] = (unsigned char)(unsigned)vpath1;
+    blk[MLK_OFF_NEW + 1] = (unsigned)vpath1 >> 8;
+    blk[MLK_BLOCK_LEN - 1] = 0;
+    e = maux_syscall(SYS_VLINK, blk);
     return e ? maux_fail(e) : 0;
 }
 

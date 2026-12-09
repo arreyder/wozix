@@ -402,6 +402,53 @@ static void test_id(void)
           "id group membership exact match");
 }
 
+static void test_df_vfs(void)
+{
+    struct df_usage zones_u, inodes_u;
+
+    /* 16 MiB A2-729 root shape: 16384 native 1 KiB blocks. */
+    check(df_vfs_usage(16384UL, 9000UL, 4096UL, 3000UL, 1024u,
+                       &zones_u, &inodes_u) == 0,
+          "df vfs lane: 1024-byte geometry accepted");
+    check(zones_u.total == 16384UL && zones_u.free_n == 9000UL &&
+          zones_u.used == 7384UL,
+          "df vfs lane: zone totals scale x1");
+    check(inodes_u.total == 4096UL && inodes_u.free_n == 3000UL &&
+          inodes_u.used == 1096UL,
+          "df vfs lane: inode counts unscaled");
+    check(df_vfs_usage(100UL, 30UL, 50UL, 10UL, 2048u,
+                       &zones_u, &inodes_u) == 0 &&
+          zones_u.total == 200UL && zones_u.used == 140UL,
+          "df vfs lane: 2048-byte blocks scale x2");
+    check(df_vfs_usage(100UL, 30UL, 50UL, 10UL, 4096u,
+                       &zones_u, &inodes_u) == 0 &&
+          zones_u.total == 400UL && zones_u.used == 280UL,
+          "df vfs lane: 4096-byte blocks scale x4");
+    check(df_vfs_usage(100UL, 130UL, 50UL, 60UL, 1024u,
+                       &zones_u, &inodes_u) == 0 &&
+          zones_u.free_n == 100UL && zones_u.used == 0UL &&
+          inodes_u.free_n == 50UL && inodes_u.used == 0UL,
+          "df vfs lane: free past total clamps to zero used");
+    check(df_vfs_usage(100UL, 30UL, 50UL, 10UL, 0u,
+                       &zones_u, &inodes_u) != 0,
+          "df vfs lane: zero block_size refused");
+    check(df_vfs_usage(100UL, 30UL, 50UL, 10UL, 512u,
+                       &zones_u, &inodes_u) != 0,
+          "df vfs lane: sub-KiB block_size refused");
+    check(df_vfs_usage(100UL, 30UL, 50UL, 10UL, 1000u,
+                       &zones_u, &inodes_u) != 0,
+          "df vfs lane: non-multiple block_size refused");
+    check(df_vfs_usage(100UL, 30UL, 50UL, 10UL, 1024u, 0, &inodes_u) != 0,
+          "df vfs lane: NULL usage struct refused");
+
+    check(df_vfs_fallthrough(0xE2) != 0, "df lane: $E2 stock kernel falls through");
+    check(df_vfs_fallthrough(0x45) != 0, "df lane: $45 off-VFS falls through");
+    check(df_vfs_fallthrough(0) == 0, "df lane: $00 reports, never falls through");
+    check(df_vfs_fallthrough(0x44) == 0, "df lane: $44 on-mount miss reports");
+    check(df_vfs_fallthrough(0x46) == 0, "df lane: $46 on-mount miss reports");
+    check(df_vfs_fallthrough(0x53) == 0, "df lane: $53 engine error reports");
+}
+
 int main(void)
 {
     test_id();
@@ -409,6 +456,7 @@ int main(void)
     test_chmod();
     test_chown();
     test_df();
+    test_df_vfs();
     test_ln_readlink_sync();
     test_du_touch();
     printf("%d checks, %d failures\n", checks, fails);

@@ -24,6 +24,7 @@
 #include <string.h>
 #include <time.h>
 #include <utime.h>
+#include <unistd.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 
@@ -71,6 +72,10 @@ unsigned char maux_syscall(unsigned char call, void *parm)
         n = VSA_BLOCK_LEN;
     else if (call == SYS_VRENAME)
         n = VRN_BLOCK_LEN;
+    else if (call == SYS_VSTATFS)
+        n = MSA_BLOCK_LEN;
+    else if (call == SYS_VLINK)
+        n = MLK_BLOCK_LEN;
     else if (call == MLI_RENAME)
         n = 5;
     else if (call == MLI_GETINFO || call == MLI_SETINFO)
@@ -251,6 +256,106 @@ static void test_vrename_wire(void)
           "vrename NULL from -> EINVAL, no syscall");
 }
 
+static void test_vstatfs_wire(void)
+{
+    static const unsigned char ok[] = {0};
+    struct maux_vstatfs out;
+    const unsigned char *b;
+
+    mock_reset(ok, 1);
+    check(maux_vstatfs("/mnt/MINIX", &out) == 0, "vstatfs ok returns 0");
+    check(g_ncalls == 1 && g_calls[0].nr == SYS_VSTATFS,
+          "vstatfs calls SYS_VSTATFS (34)");
+    b = g_calls[0].bytes;
+    check(b[0] == MSA_PCOUNT, "vstatfs pcount == 2");
+    check(path_at(b, MSA_OFF_PATH, "/mnt/MINIX"),
+          "vstatfs path ptr -> length-prefixed /mnt/MINIX");
+    check((b[MSA_OFF_OUT] | b[MSA_OFF_OUT + 1]) != 0,
+          "vstatfs outbuf ptr nonzero");
+
+    mock_reset(ok, 1);
+    check(maux_vstatfs(0, &out) == -1 && errno == EINVAL && g_ncalls == 0,
+          "vstatfs NULL path -> EINVAL, no syscall");
+    check(maux_vstatfs("/x", 0) == -1 && errno == EINVAL && g_ncalls == 0,
+          "vstatfs NULL out -> EINVAL, no syscall");
+}
+
+static void test_vstatfs_fill(void)
+{
+    /* Canned engine block: total 16384, free 9000, inodes 4096/3000,
+     * block_size 1024, s_state 1, first_data_zone 7, reserved 0. */
+    static const unsigned char canned[28] = {
+        0x00, 0x40, 0x00, 0x00,
+        0x28, 0x23, 0x00, 0x00,
+        0x00, 0x10, 0x00, 0x00,
+        0xB8, 0x0B, 0x00, 0x00,
+        0x00, 0x04,
+        0x01, 0x00,
+        0x07, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+    };
+    struct maux_vstatfs out;
+
+    maux_vstatfs_fill(&out, canned);
+    check(out.total_blocks == 16384UL && out.free_blocks == 9000UL,
+          "vstatfs fill: total/free blocks LE");
+    check(out.total_inodes == 4096UL && out.free_inodes == 3000UL,
+          "vstatfs fill: total/free inodes LE");
+    check(out.block_size == 1024 && out.s_state == 1,
+          "vstatfs fill: block_size/s_state LE");
+    check(out.first_data_zone == 7UL && out.reserved == 0UL,
+          "vstatfs fill: first_data_zone/reserved LE");
+}
+
+static void test_vlink_wire(void)
+{
+    static const unsigned char ok[] = {0};
+    const unsigned char *b;
+
+    mock_reset(ok, 1);
+    check(maux_vlink("/a/b", "/c/d") == 0, "vlink ok returns 0");
+    check(g_ncalls == 1 && g_calls[0].nr == SYS_VLINK,
+          "vlink calls SYS_VLINK (35)");
+    b = g_calls[0].bytes;
+    check(b[0] == MLK_PCOUNT, "vlink pcount == 2");
+    check(path_at(b, MLK_OFF_OLD, "/a/b"),
+          "vlink OLD ptr -> length-prefixed /a/b (mended PTR1 order)");
+    check(path_at(b, MLK_OFF_NEW, "/c/d"),
+          "vlink NEW ptr -> length-prefixed /c/d (mended PTR2 order)");
+    check(b[MLK_BLOCK_LEN - 1] == 0, "vlink pad byte == 0");
+
+    mock_reset(ok, 1);
+    check(maux_vlink(0, "/c") == -1 && errno == EINVAL && g_ncalls == 0,
+          "vlink NULL old -> EINVAL, no syscall");
+    check(maux_vlink("/a", 0) == -1 && errno == EINVAL && g_ncalls == 0,
+          "vlink NULL new -> EINVAL, no syscall");
+}
+
+static void test_vlink_enosys(void)
+{
+    static const unsigned char e[] = {MAUX_ERR_NOSYS};
+
+    mock_reset(e, 1);
+    check(maux_vlink("/a", "/b") == -1, "vlink ENOSYS returns -1");
+    check(errno == ENOSYS, "vlink ENOSYS maps errno ENOSYS");
+    check(OSERROR == MAUX_ERR_NOSYS, "vlink OSERROR keeps raw $E2");
+}
+
+static void test_link_passthrough(void)
+{
+    static const unsigned char ok[] = {0};
+    static const unsigned char e[] = {MAUX_ERR_NOSYS};
+
+    mock_reset(ok, 1);
+    check(link("/a", "/b") == 0, "link ok returns 0");
+    check(g_ncalls == 1 && g_calls[0].nr == SYS_VLINK,
+          "link reaches SYS_VLINK (no MLI fallback: ProDOS has none)");
+
+    mock_reset(e, 1);
+    check(link("/a", "/b") == -1 && errno == ENOSYS,
+          "link on stock kernel: -1/ENOSYS, clean");
+}
+
 static void test_cutover(void)
 {
     static const unsigned char ok[] = {0};
@@ -398,6 +503,11 @@ int main(void)
     test_vsetattr_wire();
     test_vsetattr_enosys();
     test_vrename_wire();
+    test_vstatfs_wire();
+    test_vstatfs_fill();
+    test_vlink_wire();
+    test_vlink_enosys();
+    test_link_passthrough();
     test_cutover();
     test_chown_masks();
     test_utime();

@@ -65,8 +65,10 @@ int isatty(int fd);
 
 /* files and directories (common/fs.c, common/at.c) */
 int unlink(const char *name);
-/* links + global sync (A2-701): ENOSYS stubs until Phase 3b; sync is a
- * void no-op stub (callers pair it with fsync). See stubs in common/. */
+/* link (A2-738, lab patch 0025): real SYS_VLINK (Bank-59 VFS_LINK)
+ * on Minix paths; ENOSYS on stock kernels, no MLI fallback. symlink +
+ * readlink stay ENOSYS stubs (A2-701); sync is a void no-op stub
+ * (callers pair it with fsync). See stubs in common/. */
 int link(const char *oldpath, const char *newpath);
 int symlink(const char *target, const char *linkpath);
 ssize_t readlink(const char *path, char *buf, size_t bufsiz);

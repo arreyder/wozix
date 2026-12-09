@@ -15,6 +15,9 @@ int __osmaperrno(unsigned char oserror);
 extern unsigned char maux_path[65];
 unsigned char maux_mkpath(unsigned char *dst, const char *name);
 int maux_fail(unsigned char code);                /* sets errno, returns -1 */
+/* vfs_sys.c: pure splitter for the 28-byte LE statfs wire block into the
+ * public struct (host-testable; the mock cannot reach the stack outbuf). */
+void maux_vstatfs_fill(struct maux_vstatfs *out, const unsigned char sfs[28]);
 extern void (*maux_intr_hook)(void);              /* posixproc.c sets it */
 void __fastcall__ maux_rw_reset(int fd);          /* rw.c / maux.s */
 extern signed char maux_fdopen_fd;                /* fileio.c: one-shot open() hijack for fdopen */
@@ -71,6 +74,12 @@ void maux_env_sync_cc65(void);
 #define SYS_CUTOVER   31
 #define SYS_VSETATTR  32
 #define SYS_VRENAME   33
+/* Lab patch 0025 (A2-730/A2-738, inc/sc.proc.equ): CSEG_SF/CSEG_LK in
+ * the LC-resident cutseg; stub twins answer ERR_NOSYS ($E2) on kernels
+ * whose manifest lacks the segment, and the dispatch entries do not
+ * exist at all pre-0025. Both return ENOSYS cleanly through maux_fail. */
+#define SYS_VSTATFS   34
+#define SYS_VLINK     35
 
 /* SYS_VSETATTR parm block (14 bytes): {pcount=6, path(2), mask, mode(2),
  * uid(2), gid(2), mtime(4 LE)}. Path offset matches MLI_PATHLO so the
@@ -87,10 +96,26 @@ void maux_env_sync_cc65(void);
  * MLI-RENAME-shaped (offsets match MLI_PATHLO/MLI_NPATHLO). */
 #define VRN_PCOUNT    2
 #define VRN_BLOCK_LEN 6
-/* MLIE_NOVOL ($45, inc/mli.const.equ): CSEG_SA/CSEG_RN answer this when no
- * VFS mount serves the path -- the "try ProDOS instead" signal for the
- * fs.c fallbacks. Maps to ENOENT in osmaperrno.c. */
+/* MLIE_NOVOL ($45, inc/mli.const.equ): CSEG_SA/CSEG_RN/CSEG_SF/CSEG_LK
+ * answer this when no VFS mount serves the path -- the "try ProDOS
+ * instead" signal for the fs.c fallbacks and df(1)'s Minix lane. Maps
+ * to ENOENT in osmaperrno.c. */
 #define MLI_ERR_NOVOL 0x45
+/* SYS_VSTATFS parm block (5 bytes): {pcount=2, path(2), outbuf(2)} -- the
+ * path only selects the mount (the op always reads the mount root into
+ * the caller's 28-byte mx_statfs_t LE block). Path offset matches
+ * MLI_PATHLO. */
+#define MSA_PCOUNT    2
+#define MSA_OFF_PATH  1
+#define MSA_OFF_OUT   3
+#define MSA_BLOCK_LEN 5
+/* SYS_VLINK parm block (6 bytes): {pcount=2, old(2), new(2), pad} --
+ * MLI-RENAME-shaped. The engine takes OLD in PTR1, NEW in PTR2 (the
+ * mended 0025 order, probed new-first). */
+#define MLK_PCOUNT    2
+#define MLK_OFF_OLD   1
+#define MLK_OFF_NEW   3
+#define MLK_BLOCK_LEN 6
 
 #define FDST_PIPE_R 1
 #define FDST_PIPE_W 2
