@@ -69,6 +69,11 @@ B59_BIN="${B59_BIN:-}"
 VBOOT_BIN="${VBOOT_BIN:-}"
 VRES_BIN="${VRES_BIN:-}"
 MSH_BIN="${MSH_BIN:-}"
+# A2-760 DIAGNOSTIC ONLY: the cutover segment pair rides with the kernel
+# (the BASE_PO carries the pristine copies; the instrumented kernel needs
+# its own, and nothing else stages them). Empty default = pristine path.
+CSEG_BIN="${CSEG_BIN:-}"
+KSEG_BIN="${KSEG_BIN:-}"
 MINIX_ROOT_IMG="${MINIX_ROOT_IMG:-$ROOT/build/disks/maux-root.minix}"
 MINIX_EXTRA_TOOLS="${MINIX_EXTRA_TOOLS-cat mv rm make}"
 MINIX_TOOL_PO="${MINIX_TOOL_PO:-$BASE_PO}"
@@ -173,6 +178,18 @@ if [[ -n $BASE_PO ]]; then
         [[ -f $MAUX_KERNEL_SYS ]] || { say "  FAIL: MAUX_KERNEL_SYS not found"; exit 1; }
         "$ACX" delete -d "$UNIT1" -n "$MAUX_KERNEL_NAME" >/dev/null 2>&1 || true
         "$ACX" import -f -d "$UNIT1" --raw -t SYS -a 0x2000 -n "$MAUX_KERNEL_NAME" "$MAUX_KERNEL_SYS" >/dev/null
+        if [[ -n $CSEG_BIN ]]; then
+            [[ -f $CSEG_BIN ]] || { say "  FAIL: CSEG_BIN not found"; exit 1; }
+            "$ACX" delete -d "$UNIT1" -n CSEG >/dev/null 2>&1 || true
+            "$ACX" import -f -d "$UNIT1" --raw -t BIN -a 0xE000 -n CSEG "$CSEG_BIN" >/dev/null
+            say "  CSEG staged (aux 0xE000, diagnostic)"
+        fi
+        if [[ -n $KSEG_BIN ]]; then
+            [[ -f $KSEG_BIN ]] || { say "  FAIL: KSEG_BIN not found"; exit 1; }
+            "$ACX" delete -d "$UNIT1" -n KSEG >/dev/null 2>&1 || true
+            "$ACX" import -f -d "$UNIT1" --raw -t BIN -a 0xD400 -n KSEG "$KSEG_BIN" >/dev/null
+            say "  KSEG staged (aux 0xD400, diagnostic)"
+        fi
         say "  kernel refreshed from MAUX_KERNEL_SYS as $MAUX_KERNEL_NAME"
     fi
     if [[ -n $B59_BIN ]]; then
@@ -205,6 +222,18 @@ else
     if [[ -n $MAUX_KERNEL_SYS ]]; then
         [[ -f $MAUX_KERNEL_SYS ]] || { say "  FAIL: MAUX_KERNEL_SYS not found"; exit 1; }
         "$ACX" import -f -d "$UNIT1" --raw -t SYS -a 0x2000 -n "$MAUX_KERNEL_NAME" "$MAUX_KERNEL_SYS" >/dev/null
+        if [[ -n $CSEG_BIN ]]; then
+            [[ -f $CSEG_BIN ]] || { say "  FAIL: CSEG_BIN not found"; exit 1; }
+            "$ACX" delete -d "$UNIT1" -n CSEG >/dev/null 2>&1 || true
+            "$ACX" import -f -d "$UNIT1" --raw -t BIN -a 0xE000 -n CSEG "$CSEG_BIN" >/dev/null
+            say "  CSEG staged (aux 0xE000, diagnostic)"
+        fi
+        if [[ -n $KSEG_BIN ]]; then
+            [[ -f $KSEG_BIN ]] || { say "  FAIL: KSEG_BIN not found"; exit 1; }
+            "$ACX" delete -d "$UNIT1" -n KSEG >/dev/null 2>&1 || true
+            "$ACX" import -f -d "$UNIT1" --raw -t BIN -a 0xD400 -n KSEG "$KSEG_BIN" >/dev/null
+            say "  KSEG staged (aux 0xD400, diagnostic)"
+        fi
         say "  kernel staged as $MAUX_KERNEL_NAME"
     else
         say "  (no MAUX_KERNEL_SYS: card carries no kernel -- Flash supplies it)"

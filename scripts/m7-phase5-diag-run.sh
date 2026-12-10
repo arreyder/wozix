@@ -32,6 +32,7 @@ echo "diag-run: P5DIAG staged $(stat -c %s "$DIAG") B from $DIAG"
 sha256sum "$DIAG" | cut -d' ' -f1 > "$OUT/diag.sha256"
 scripts/emu-run.sh -i "$OUT/card.hdv" -o "$OUT/run1" -p target -d apple2ee \
     -t 900 -e A2_CAPS=off -e A2_KEY_DELAY=2400 -e A2_LIVE=1 \
+    -e A2_MEMDUMPS="${A2_MEMDUMPS:-}" \
     -e $'A2_KEYS=msh /bin/P5DIAG\r' >"$OUT/emu.log" 2>&1 &
 EMU_PID=$!
 i=0
