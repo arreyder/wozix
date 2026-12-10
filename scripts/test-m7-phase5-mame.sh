@@ -314,10 +314,15 @@ scripts/emu-run.sh -i "$WORK/card.hdv" -o "$WORK/run1" -p target -d apple2ee \
     -e 'A2_KEYS=msh /bin/P5SMOKE\r' >"$WORK/emu.log" 2>&1 &
 EMU_PID=$!
 n=0
-# A2-746: emu-run creates RUN_DIR asynchronously; the transcript
-# redirect below must not race it (the first live attempt died here
-# and cost an aborted launch).
-mkdir -p "$WORK/run1"
+# A2-746: emu-run rm -rf's and recreates RUN_DIR at startup (line 66),
+# so anything the harness writes into it before that wipe is lost --
+# two live attempts died in this race. cfg/ is created before the
+# container starts and only after the wipe, so wait for it first.
+i=0
+while [[ ! -d $WORK/run1/cfg ]] && kill -0 "$EMU_PID" 2>/dev/null; do
+    sleep 0.1; i=$((i + 1)); (( i > 600 )) && break
+done
+mkdir -p "$WORK/run1/ctl" "$WORK/run1/snaps"
 : > "$WORK/run1/transcript.txt"
 start=$(date +%s)
 while kill -0 "$EMU_PID" 2>/dev/null; do
