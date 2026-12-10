@@ -12,7 +12,7 @@ run df /mnt/MINIX
 echo DGM=$out
 run df /mnt/MINIX/bin/sh
 chk DF_MINIX_ROW 32768
-run df -k
+run df -k /mnt/MINIX
 chk DF_MINIX_K 16384
 run df /mnt/MAUX/x
 chk DF_PRODOS MAUX
