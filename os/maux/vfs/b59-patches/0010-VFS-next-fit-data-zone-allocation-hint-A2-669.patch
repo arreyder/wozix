@@ -1,0 +1,174 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Agent 4 <agent-4@wozix.invalid>
+Date: Wed, 9 Dec 2026 12:00:00 -0600
+Subject: [PATCH] VFS: next-fit data-zone allocation hint (A2-669)
+
+On the A2-669 brief: start the zone bitmap scan at the file's previous
+data zone + 1, wrapping once around to s_firstdatazone, keeping the
+0009 byte-skip scan and its gap every 64 bits intact (a full scan costs
+the same masked stretch, so the Phase 3a interrupt bounds still hold).
+
+- rw_bit_alloc takes a `start` bit and scans start..max, then wraps once
+  to 1..start-1; an out-of-range start falls back to 1, so every
+  existing caller passes 1 and keeps its exact first-fit behavior.
+- New rw_zone_bit_from converts a hint zone to a clamped start bit
+  (hostile zmap_bits bound kept); new noinline rw_next_zone reads the
+  file's previous data zone via mx_zone_at (hole or error falls back to
+  first-fit) and converts the bit back to a zone.
+- rw_write_data's alloc branch calls rw_next_zone; metadata (indirect
+  blocks, dir zones) and inodes keep first-fit via rw_alloc_zone.
+- One file, no header/script/kernel changes; feature-local statics only.
+
+---
+diff --git a/os/maux/vfs/minix_rw.c b/os/maux/vfs/minix_rw.c
+index 2c7879f..b530c8d 100644
+--- a/os/maux/vfs/minix_rw.c
++++ b/os/maux/vfs/minix_rw.c
+@@ -43,30 +43,47 @@ static void inode_zero(mx_inode_t *in)
+ /* --- bitmaps ------------------------------------------------------------- */
+ 
+ /* Bitmap bit helpers shared by the inode and zone allocators (A2-572). */
+-static uint32_t rw_bit_alloc(uint8_t *map, uint32_t max)
++
++/* Allocate bits `start`..`max`, then wrap once around to 1..`start`-1.
++ * (A2-669: `start` is the next-fit hint; every existing caller passes 1
++ * and keeps its exact first-fit behavior. One loop body, run at most
++ * twice: the byte-skip and the gap every 64 bits are unchanged, so a
++ * full scan costs the same masked stretch as the 0009 loop and the
++ * Phase 3a interrupt bounds still hold.) */
++static uint32_t rw_bit_alloc(uint8_t *map, uint32_t start, uint32_t max)
+ {
+     uint32_t n;
+     /* A2-632 (from the A2-625 proposal): skip full bytes and gap every 64 bits. The per-bit
+      * loop with a gap every 256 bits held I=1 for 59,168 cycles in EMU
+      * (one WRITE's zone allocation), over a 60 Hz tick. */
+-    n = 1;
+-    while (n <= max) {
+-        uint8_t b = map[n >> 3];
+-        if (b == 0xFFu) {
+-            n = (n | 7u) + 1u;              /* next byte */
+-        } else {
+-            uint8_t bit = (uint8_t)(1u << (n & 7));
+-            if (!(b & bit)) {
+-                map[n >> 3] = (uint8_t)(b | bit);
+-                return n;
++    if (start < 1 || start > max)
++        start = 1;
++    n = start;
++    for (;;) {
++        while (n <= max) {
++            uint8_t b = map[n >> 3];
++            if (b == 0xFFu) {
++                n = (n | 7u) + 1u;          /* next byte */
++            } else {
++                uint8_t bit = (uint8_t)(1u << (n & 7));
++                if (!(b & bit)) {
++                    map[n >> 3] = (uint8_t)(b | bit);
++                    return n;
++                }
++                ++n;
+             }
+-            ++n;
++            if (!(n & 0x3Fu))
++                mx_irq_gap();
+         }
+-        if (!(n & 0x3Fu))
+-            mx_irq_gap();
++        /* Wrap once around to [1..start-1]; start == 1 below means the
++         * single first-fit pass already ran, so give up. */
++        if (start <= 1)
++            return 0;
++        max = start - 1u;
++        start = n = 1;
+     }
+-    return 0;
+ }
++
+ static void rw_bit_free(uint8_t *map, uint32_t n)
+ {
+     map[n >> 3] &= (uint8_t)~(1u << (n & 7));
+@@ -81,7 +98,36 @@ static uint16_t rw_alloc_inode(mx_fs_t *fs)
+     max = fs->s_ninodes;
+     if (fs->imap_bits > 0 && max >= fs->imap_bits)
+         max = fs->imap_bits - 1; /* never index past the inode bitmap */
+-    return (uint16_t)rw_bit_alloc(m, max);
++    return (uint16_t)rw_bit_alloc(m, 1, max); /* inodes stay first-fit */
++}
++
++/* Next-fit zone-bit allocation (A2-669): start the bitmap scan at the bit
++ * after the hint zone and wrap once around, so a growing file's new zones
++ * land after its existing tail instead of backfilling ancient holes.
++ * hint = 0 (or outside the data zones) falls back to first-fit. Returns
++ * the bit (not the zone); the caller converts. Metadata (indirect blocks,
++ * dir zones, inodes) keeps first-fit via rw_alloc_zone.
++ *
++ * Thin wrapper: fetch + start, then tail-call the shared scan.
++ * noinline: single caller (rw_next_zone); without it the fetch + hint
++ * math inline into the caller and grow its frame on 6502. */
++static uint32_t rw_zone_bit_from(mx_fs_t *fs, uint32_t hint)
++{
++    uint8_t *m = mx_cache_get_mut(fs, (uint32_t)2 + (uint32_t)fs->s_imap_blocks);
++    uint32_t maxbit, start;
++    if (!m)
++        return 0;
++    maxbit = fs->s_zones - (uint32_t)fs->s_firstdatazone;
++    if (fs->zmap_bits > 0 && maxbit >= fs->zmap_bits)
++        maxbit = fs->zmap_bits - 1; /* never index past the zone bitmap */
++    /* hint is 0 (hole/miss) or a validated data zone: mx_zone_at writes 0
++     * on holes and leaves it untouched on error. An out-of-range start
++     * (including hint = 0 underflowing below) falls back to a full
++     * first-fit pass inside rw_bit_alloc. */
++    start = 1;
++    if (hint)
++        start = hint - (uint32_t)fs->s_firstdatazone + 2u;
++    return rw_bit_alloc(m, start, maxbit);
+ }
+ 
+ static void rw_free_inode(mx_fs_t *fs, uint16_t ino)
+@@ -105,7 +151,7 @@ static uint32_t rw_alloc_zone(mx_fs_t *fs)
+     maxbit = fs->s_zones - (uint32_t)fs->s_firstdatazone;
+     if (fs->zmap_bits > 0 && maxbit >= fs->zmap_bits)
+         maxbit = fs->zmap_bits - 1; /* never index past the zone bitmap */
+-    bit = rw_bit_alloc(m, maxbit);
++    bit = rw_bit_alloc(m, 1, maxbit); /* metadata stays first-fit */
+     return bit ? (uint32_t)fs->s_firstdatazone + bit - 1 : 0;
+ }
+ 
+@@ -230,6 +276,28 @@ static int rw_set_zone(mx_fs_t *fs, mx_inode_t *in, uint32_t block, uint32_t z)
+     return MX_ENOSPC; /* triple-indirect unsupported */
+ }
+ 
++/* Next-fit data-zone allocation (A2-669): start the bitmap scan after the
++ * file's previous data zone so a growing file's new zones land after its
++ * tail instead of backfilling ancient holes. A hole or failed lookup
++ * falls back to first-fit. Returns 0 when the bitmap is full. Metadata
++ * (indirect blocks, dir zones, inodes) keeps first-fit via rw_alloc_zone.
++ *
++ * noinline, single caller (rw_write_data's alloc branch): the hint lookup
++ * + scan + convert add several live uint32s that llvm-mos would otherwise
++ * spill across rw_write_data's loop; out here they cost one jsr per zone
++ * alloc against the hundreds of cycles the scan itself costs. */
++static __attribute__((noinline)) uint32_t rw_next_zone(mx_fs_t *fs, mx_inode_t *in,
++                                                       uint32_t block)
++{
++    uint32_t hint = 0, bit;
++    if (block > 0 && mx_zone_at(fs, in, block - 1u, &hint) != MX_OK)
++        hint = 0; /* hole or lookup error: first-fit */
++    bit = rw_zone_bit_from(fs, hint);
++    if (!bit)
++        return 0;
++    return (uint32_t)fs->s_firstdatazone + bit - 1u;
++}
++
+ static int32_t rw_write_data(mx_fs_t *fs, mx_inode_t *in, uint32_t offset,
+                              const uint8_t *buf, uint32_t len)
+ {
+@@ -266,7 +334,7 @@ static int32_t rw_write_data(mx_fs_t *fs, mx_inode_t *in, uint32_t offset,
+         if (mx_zone_at(fs, in, block, &z) != MX_OK)
+             return MX_EIO;
+         if (z == 0) {
+-            z = rw_alloc_zone(fs);
++            z = rw_next_zone(fs, in, block);
+             if (!z)
+                 return MX_ENOSPC;
+             if (rw_set_zone(fs, in, block, z) != MX_OK)
