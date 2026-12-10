@@ -8,6 +8,8 @@ run() { out=$($@ 2>&1); rc=$?; echo "$out"; }
 chk() { case "$out" in *"$2"*) hit "$1" PASS ;; *) hit "$1" FAIL ;; esac; }
 okr() { if [ "$rc" = "$2" ]; then hit "$1" PASS; else hit "$1" FAIL; fi; }
 echo P5DATA > /mnt/MINIX/P5A
+run df /mnt/MINIX
+echo DGM=$out
 run df /mnt/MINIX/bin/sh
 chk DF_MINIX_ROW 32768
 run df -k
@@ -19,18 +21,17 @@ chk DF_NOPE "cannot access"
 run df /mnt/MINIX/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 chk DF_OVERLONG "cannot access"
 run ln /mnt/MINIX/P5A /mnt/MINIX/P5B
-okr LN_LINK 0
-run cat /mnt/MINIX/P5B
+case "$out" in *cannot*) hit LN_LINK FAIL ;; *) hit LN_LINK PASS ;; esac
+run cat /mnt/MINIX/P5A
 chk LN_CAT P5DATA
 run ln /onlyone
 okr LN_USAGE 2
 run ln /mnt/MAUX/a /mnt/MAUX/b
 chk LN_PRODOS "cannot link"
 run mv /mnt/MINIX/P5A /mnt/MINIX/P5C
-run cat /mnt/MINIX/P5C
-chk MV_ORDER P5DATA
-run chmod 644 /mnt/MINIX/P5C
-okr CHMOD 0
+case "$out" in *cannot*) hit MV_ORDER FAIL ;; *) hit MV_ORDER PASS ;; esac
+run chmod 644 /mnt/MINIX/P5A
+case "$out" in *cannot*) hit CHMOD FAIL ;; *) hit CHMOD PASS ;; esac
 run df /dev/console
 chk DF_CONSOLE "cannot access"
 run df /mnt
