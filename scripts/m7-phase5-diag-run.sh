@@ -7,8 +7,12 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
+# A2-756: the diag script and output dir are overridable so one runner
+# covers every order-inverted probe (A2-753 df-order, A2-756 cutover-first).
+DIAG="${1:-$ROOT/scripts/m7-phase5-diag-df.msh}"
+TAG="${2:-a2753-diag}"
 CARD="$ROOT/build/m7-phase5/card.hdv"
-OUT="$ROOT/build/emu/a2753-diag"
+OUT="$ROOT/build/emu/$TAG"
 [[ -f $CARD ]] || { echo "diag-run: stage the card first (test-m7-phase5-mame.sh --stage-only)"; exit 1; }
 export MAME_ROMPATH="build/roms/mame;build/sliproms"
 ACX="$ROOT/toolchains/.install/bin/acx"
@@ -20,11 +24,12 @@ cp -f "$CARD" "$OUT/card.hdv"
 "$ACX" mkdir -d "$OUT/card.hdv" BIN >/dev/null 2>&1 || true
 "$ACX" delete -d "$OUT/card.hdv" -n P5DIAG >/dev/null 2>&1 || true
 "$ACX" import -f -d "$OUT/card.hdv" --raw -t TXT -a 0 --dir=BIN -n P5DIAG \
-    "$ROOT/scripts/m7-phase5-diag-df.msh" >/dev/null
+    "$DIAG" >/dev/null
 "$ACX" export --raw -d "$OUT/card.hdv" -o "$OUT/diag.out" BIN/P5DIAG >/dev/null
-cmp -s "$OUT/diag.out" "$ROOT/scripts/m7-phase5-diag-df.msh" \
+cmp -s "$OUT/diag.out" "$DIAG" \
     || { echo "diag-run: P5DIAG import/export mismatch"; exit 1; }
-echo "diag-run: P5DIAG staged $(stat -c %s scripts/m7-phase5-diag-df.msh) B"
+echo "diag-run: P5DIAG staged $(stat -c %s "$DIAG") B from $DIAG"
+sha256sum "$DIAG" | cut -d' ' -f1 > "$OUT/diag.sha256"
 scripts/emu-run.sh -i "$OUT/card.hdv" -o "$OUT/run1" -p target -d apple2ee \
     -t 900 -e A2_CAPS=off -e A2_KEY_DELAY=2400 -e A2_LIVE=1 \
     -e $'A2_KEYS=msh /bin/P5DIAG\r' >"$OUT/emu.log" 2>&1 &
@@ -57,4 +62,4 @@ touch "$OUT/run1/ctl/exit" 2>/dev/null || true
 wait "$EMU_PID" 2>/dev/null || true
 EMU_PID=""
 echo "diag-run: $n captures in $OUT/run1"
-grep -aE "^D[1-7]-|DIAG-DONE" "$OUT/run1/transcript.txt" | tail -12 || true
+grep -aE "^[DQ][1-9]-|DIAG-DONE" "$OUT/run1/transcript.txt" | tail -14 || true
