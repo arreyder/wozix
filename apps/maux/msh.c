@@ -83,13 +83,13 @@ static NOINLINE void sb_n(SB *b, const char *s, u16 n)
 }
 static NOINLINE void sb_c(SB *b, char ch) { sb_n(b, &ch, 1); }
 static NOINLINE void sb_s(SB *b, const char *s) { sb_n(b, s, (u16)strlen(s)); }
-static NOINLINE char *sb_take(SB *b) { return b->d ? b->d : xstrdup(""); }
+static char *sb_take(SB *b) { return b->d ? b->d : xstrdup(""); }
 
 static NOINLINE void outn(int fd, const char *s, u16 n)
 {
     while (n) { int w = write(fd, s, n); if (w <= 0) break; s += w; n = (u16)(n - (u16)w); }
 }
-static NOINLINE void outs(int fd, const char *s) { outn(fd, s, (u16)strlen(s)); }
+static void outs(int fd, const char *s) { outn(fd, s, (u16)strlen(s)); }
 static NOINLINE void err2(const char *a, const char *b) { outs(2, "msh: "); outs(2, a); outs(2, b); outn(2, "\n", 1); }
 
 static NOINLINE u8 is_id(char c)
@@ -419,9 +419,10 @@ static LC_CODE int a_prec(u8 minp)
 }
 
 /* ---- Command substitution ---- */
+static NOINLINE int wait_one(pid_t pid);
 static NOINLINE char *run_cmdsubst(const char *cmd, u16 len)
 {
-    int pfd[2]; pid_t pid; char *res; u16 n; int st = 0; int wr;
+    int pfd[2]; pid_t pid; char *res; u16 n;
     if (pipe(pfd) < 0) { subst_rc = 1; subst_dirty = 1; last_rc = 1; return xstrdup(""); }
     pid = msh_fork();
     if (pid < 0) { close(pfd[0]); close(pfd[1]); subst_rc = 1; subst_dirty = 1; last_rc = 1; return xstrdup(""); }
@@ -431,8 +432,7 @@ static NOINLINE char *run_cmdsubst(const char *cmd, u16 len)
         is_tty = 0; _exit(eval_str(cp));
     }
     close(pfd[1]); res = slurp_fd(pfd[0]); close(pfd[0]);
-    do { wr = waitpid(pid, &st, 0); } while (wr < 0 && errno == EINTR);
-    subst_rc = (wr > 0 && WIFEXITED(st)) ? WEXITSTATUS(st) : 1;
+    subst_rc = wait_one(pid);
     subst_dirty = 1;
     last_rc = subst_rc;
     n = (u16)strlen(res); while (n > 0 && res[n - 1] == '\n') res[--n] = 0;
