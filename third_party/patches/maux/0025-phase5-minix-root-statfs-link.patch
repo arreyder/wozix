@@ -1,7 +1,7 @@
-From 5313fc6a67668a33e310c75bdf8a56c2ad6e54f3 Mon Sep 17 00:00:00 2001
+From fc44389c4aa99b4c9f9cb9b7a2d687bcf213654c Mon Sep 17 00:00:00 2001
 From: Agent 4 <agent-4@wozix.invalid>
 Date: Wed, 9 Dec 2026 16:20:49 -0600
-Subject: [PATCH 1/9] userland: S5 MAKEFILE squeeze, greedy canonical macros
+Subject: [PATCH 01/15] userland: S5 MAKEFILE squeeze, greedy canonical macros
  (lab A2-730 item 1)
 
 ---
@@ -137,10 +137,10 @@ index 940536c..22fa1a1 100644
 2.53.0
 
 
-From def2425220dc0ed5274f267cdd037608d184b4c9 Mon Sep 17 00:00:00 2001
+From 2803e7991a794f6f3f0cd7ddf613688ac981efb5 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 16:36:21 -0600
-Subject: [PATCH 2/9] kernel: syscalls 34/35, CSEG_VPROBE root routing, RN
+Subject: [PATCH 02/15] kernel: syscalls 34/35, CSEG_VPROBE root routing, RN
  order fix (lab A2-730)
 
 A2-739 reconciliation onto lazy CSEG: 34/35 vector at flat
@@ -554,10 +554,10 @@ index 5e9e8fe..a23fb80 100644
 2.53.0
 
 
-From 3ec634b5bbf9cf06de1833fa177a53c0736b5fb1 Mon Sep 17 00:00:00 2001
+From a5bd6586fd8c5e32fc8103e80bc09060ad68bf4f Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 16:37:03 -0600
-Subject: [PATCH 3/9] kernel: stz conversions fund 34/35 trampolines (A2-739)
+Subject: [PATCH 03/15] kernel: stz conversions fund 34/35 trampolines (A2-739)
 
 lda #0/sta BANKSEL[/sta RAMWRTAUX] -> stz pairs (17 sites,
 procspawn2/process2/procsig/sched2/tty4): -34 B flat. The
@@ -783,10 +783,10 @@ index 23109b7..0da4035 100644
 2.53.0
 
 
-From 5dfde1ab81e620a8980ce11bb84856b9257c5267 Mon Sep 17 00:00:00 2001
+From b410300488b20cf91dda66d177c9a77cca8fa098 Mon Sep 17 00:00:00 2001
 From: Agent 4 <agent-4@wozix.invalid>
 Date: Wed, 9 Dec 2026 16:20:49 -0600
-Subject: [PATCH 4/9] userland: ln(1), df Minix lane, SC_VSTATFS/VLINK (lab
+Subject: [PATCH 04/15] userland: ln(1), df Minix lane, SC_VSTATFS/VLINK (lab
  A2-730)
 
 ---
@@ -1639,10 +1639,10 @@ index d76a61d..8e959cc 100644
 2.53.0
 
 
-From 0f80b4fde360bf419cb3901fcf53f89627cb6c07 Mon Sep 17 00:00:00 2001
+From 878c232d19ded0288b3e18000f7bb6e90c14da90 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 16:37:55 -0600
-Subject: [PATCH 5/9] gates+docs: rosters, man, ledger, Phase 5 record (lab
+Subject: [PATCH 05/15] gates+docs: rosters, man, ledger, Phase 5 record (lab
  A2-730)
 
 A2-739 reconciliation: KNOWN_DUPLICATES gains CSEG_SF/LK and
@@ -2209,10 +2209,10 @@ index 7522b12..df937b3 100644
 2.53.0
 
 
-From c7eebdb847e6c9cebc096f24ef67ee659e8b21d2 Mon Sep 17 00:00:00 2001
+From daee3d7322eca5b22fb3c02b55210ec7df13e0ed Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 17:00:11 -0600
-Subject: [PATCH 6/9] kernel: audited stz conversions (A2-741 flat funding)
+Subject: [PATCH 06/15] kernel: audited stz conversions (A2-741 flat funding)
 
 16 sites: double-store BANKSEL/RAMWRTAUX pairs, lda-overwrite
 singles, and reload-class (P_IDX/UT_*) where the cell is
@@ -2436,10 +2436,11 @@ index a2f520a..efa4734 100644
 2.53.0
 
 
-From d95ef1fbdac65a07efa138c6ad185f72490aef62 Mon Sep 17 00:00:00 2001
+From 158b6cac09783f82447dc6093fcad05de7083472 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 17:00:55 -0600
-Subject: [PATCH 7/9] kernel: K_CUTDONE-gated VPROBE for VFS_DISP tail (A2-741)
+Subject: [PATCH 07/15] kernel: K_CUTDONE-gated VPROBE for VFS_DISP tail
+ (A2-741)
 
 VFS_DISP default tail (OPEN/GFI/READDIR/SPAWN probes) now
 vectors at VFS_PROBE: K_CUTDONE=0 -> jmp VSEG_PATH (zero
@@ -2769,10 +2770,10 @@ index df4a305..b3e903e 100644
 2.53.0
 
 
-From 2067d7de42cdbca5140451aa4688e1a2148e3cff Mon Sep 17 00:00:00 2001
+From 828743159fa5274a93fad0111931b75e0a4e5136 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 17:12:26 -0600
-Subject: [PATCH 8/9] kernel: VFS_MOD probes via gated VFS_PROBE (A2-744)
+Subject: [PATCH 08/15] kernel: VFS_MOD probes via gated VFS_PROBE (A2-744)
 
 The now-flat CSEG_MOD body's VH_GFI probe goes through
 VFS_PROBE instead of direct VSEG_PATH: CREATE/UNLINK serve
@@ -2813,10 +2814,10 @@ index b3e903e..29ad24f 100644
 2.53.0
 
 
-From aa05654edfc4f49c455281582032ad8ecd58e3bd Mon Sep 17 00:00:00 2001
+From 4a642b3e870042c56a1edbfaf39a6a9f21a37a86 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 17:19:50 -0600
-Subject: [PATCH 9/9] docs: regenerate KLEDGER-TABLE for BankCopy/move layout
+Subject: [PATCH 09/15] docs: regenerate KLEDGER-TABLE for BankCopy/move layout
  (A2-744)
 
 ---
@@ -3244,6 +3245,1314 @@ index 596b735..87973ff 100644
  | 21 | src/kernel/cutseg.s | CSEG_VOPEN | code |
  | 5 | src/kernel/cutseg.s | CSEG_VPROBE_Y | code |
  | 163 | src/kernel/cutseg.s | CSEG_VPROBE | code |
+-- 
+2.53.0
+
+
+From c3c4504e04ab8d24b3699ee67ade8c88107a568b Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Wed, 9 Dec 2026 18:19:23 -0600
+Subject: [PATCH 10/15] kernel: CSEG_REFUSE posts ERR_NOSYS, never DEVLIST
+ (A2-747)
+
+The pre-cutover refusal tail jmp'ed PRC_DEVLIST -- the live
+DEVLIST handler in play images -- which executed a real
+device-list syscall into the caller's parms buffer (df's
+5-byte MSAPARM): false success read as badfs 'cannot
+statfs', and the list write overflowed df memory into a
+Trace/BPT trap. Post ERR_NOSYS via PRC_FAIL_A instead (the
+:baddisp contract); frame-balanced (jmp tail, FAIL_A rts
+returns to the dispatch frame).
+---
+ src/kernel/procdev.s | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
+index 29ad24f..48aaabb 100644
+--- a/src/kernel/procdev.s
++++ b/src/kernel/procdev.s
+@@ -379,7 +379,17 @@ CSEG_LK_TRAMP
+             beq   CSEG_REFUSE
+             jsr   KSEG_CALL
+             da    CSEG_LK
+-CSEG_REFUSE jmp   PRC_DEVLIST
++*-- CSEG_REFUSE -- pre-cutover refusal for syscalls 32-35
++*-- (A2-747 fix): post ERR_NOSYS like entry.s :baddisp.
++*-- NEVER jmp PRC_DEVLIST here: in the play image that
++*-- label is the LIVE DEVLIST handler (ldx #0 -> KSEG_CALL
++*-- PRC_SYN_DISP), which returned false success AND wrote
++*-- the device list into the caller's parms buffer (the
++*-- A2-746 df statfs refusal + Trace/BPT overflow). The
++*-- ERR_NOSYS stub with this name lives in procdevs.s for
++*-- segment-less images only; play images post it here.
++CSEG_REFUSE lda   #ERR_NOSYS
++            jmp   PRC_FAIL_A
+ 
+ *-- VFS_PROBE -- VFS_DISP default-tail probe gate (A2-741):
+ *-- pre-cutover the LC common is ProDOS's, so the probe
+-- 
+2.53.0
+
+
+From fd776db1e81577e60bb7641ba70cb3ce76d70280 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Wed, 9 Dec 2026 18:20:56 -0600
+Subject: [PATCH 11/15] kernel: FAIL_A tail conversions to shared FAIL_S/FAIL_A
+ (A2-747)
+
+18 sites: lda/jsr/sec/rts -> lda/jmp PRC_FAIL_S (7), jsr/sec/
+rts -> jmp PRC_FAIL_S (2), jsr/rts -> jmp PRC_FAIL_A (9).
+Net -21 B flat. A2-619's family mostly harvested by 0021;
+recounted on this tree. One conversion initially deleted a
+shared :ret exit in vroot.s; caught by label-reference audit
+and restored pre-commit (net -1 there: sec only).
+---
+ src/kernel/procfd2.s    | 18 +++++-------------
+ src/kernel/procfile.s   |  3 +--
+ src/kernel/procfile2.s  |  6 ++----
+ src/kernel/procfile3.s  | 15 +++++----------
+ src/kernel/procspawn2.s |  9 +++------
+ src/kernel/procspawn3.s |  3 +--
+ src/kernel/vroot.s      |  3 +--
+ 7 files changed, 18 insertions(+), 39 deletions(-)
+
+diff --git a/src/kernel/procfd2.s b/src/kernel/procfd2.s
+index 651e0a8..86ca24a 100644
+--- a/src/kernel/procfd2.s
++++ b/src/kernel/procfd2.s
+@@ -305,9 +305,7 @@ PRC_ALLC_IBF
+             tax                        ;A=0: nothing lendable
+             bne   :evict               ;else a real eviction
+             lda   #ERR_NFILE           ;error (GET_MARK/CLOSE)
+-:evict      jsr   PRC_FAIL_A           ;-- IB4: never flattened
+-            sec                        ;into ERR_NFILE
+-            rts
++:evict      jmp   PRC_FAIL_S           ;-- IB4: never flattened
+ 
+ PRC_FR_IBF_A
+             beq   :done
+@@ -547,9 +545,7 @@ PRC_ROACQ
+             clc
+             rts
+ :err        ldx   PRC_ROX
+-            jsr   PRC_FAIL_A
+-            sec
+-            rts
++            jmp   PRC_FAIL_S
+ 
+ *-- PRC_ROSAVE -- X = the entry about to become the holder:
+ *-- PRC_ROX := X, and the current holder's live mark (if any)
+@@ -636,9 +632,7 @@ PRC_APPSEEK
+             clc
+ :ret        rts
+ :err        plx
+-            jsr   PRC_FAIL_A
+-            sec
+-            rts
++            jmp   PRC_FAIL_S
+ 
+ *-- PRC_MARK_SAVE -- X = a resident OFT_FILE entry: GET_MARK its
+ *-- refnum into its slot store. A = MLI error, Z set = ok.
+@@ -873,8 +867,7 @@ PRC_FILE_BUSY
+             jsr   PRC_FILE_FIND
+             bcc   :ok
+             lda   #MLIE_FILOPEN
+-            jsr   PRC_FAIL_A
+-            sec
++            jmp   PRC_FAIL_S
+ :ok         rts
+ 
+ *-- PRC_FILE_FIND -- the scan, unreported. Carry set = busy, X =
+@@ -1001,7 +994,6 @@ PRC_FLUSH_A
+ 
+ PRC_RET_MLI_A
+             beq   :ok
+-            jsr   PRC_FAIL_A
+-            rts
++            jmp   PRC_FAIL_A
+ :ok         jsr   PRC_RET_OK0
+             rts
+diff --git a/src/kernel/procfile.s b/src/kernel/procfile.s
+index 6570d81..db2de23 100644
+--- a/src/kernel/procfile.s
++++ b/src/kernel/procfile.s
+@@ -434,8 +434,7 @@ PRC_GETPFX
+             stz   PRC_PATHBUF     ;0 if MLI writes none
+             jsr   PMLI_GPFX_CL
+             beq   :gotpfx
+-            jsr   PRC_FAIL_A
+-            rts
++            jmp   PRC_FAIL_A
+ :gotpfx     jsr   VR_REV           ;physical -> virtual
+             bcc   PRC_PB_OUT
+             rts                    ;too long to spell: failed
+diff --git a/src/kernel/procfile2.s b/src/kernel/procfile2.s
+index f8a5a90..be97fdf 100644
+--- a/src/kernel/procfile2.s
++++ b/src/kernel/procfile2.s
+@@ -65,8 +65,7 @@ PRC_FILE_READ
+             bne   :readerr
+             jmp   :done
+ :readerr
+-            jsr   PRC_FAIL_A
+-            rts
++            jmp   PRC_FAIL_A
+ :readok     lda   PMLI_RD_PARMS+MLI_TRANSLO
+             ora   PMLI_RD_PARMS+MLI_TRANSHI
+             bne   :hasbytes
+@@ -185,8 +184,7 @@ PRC_FILE_WR
+ :vfswr      ldy   #VH_WRCH
+             jsr   VFS_HOOK        ;same A/Z contract as the MLI
+ :wrret      beq   :wrote
+-            jsr   PRC_FAIL_A
+-            rts
++            jmp   PRC_FAIL_A
+ :wrote      jsr   PADV_WR_PTRS
+ * -- K1: same 16-bit TRANS-vs-CHUNK compare as PRC_FILE_READ
+ * above
+diff --git a/src/kernel/procfile3.s b/src/kernel/procfile3.s
+index 1a43ac2..224409e 100644
+--- a/src/kernel/procfile3.s
++++ b/src/kernel/procfile3.s
+@@ -454,8 +454,7 @@ PRC_OPEN
+             beq   :flag          ;slot already
+             jsr   PRC_MARK_SAVE
+             beq   :flag
+-            jsr   PRC_FAIL_A
+-            rts
++            jmp   PRC_FAIL_A
+ :flag       ldx   PRC_ROX
+             lda   OFT_PIPE,x
+             ora   #OFTF_MG
+@@ -488,8 +487,7 @@ PRC_OPEN
+             lda   PRC_IOBUF_ID
+             jsr   PRC_FR_IBF_A
+             pla
+-            jsr   PRC_FAIL_A
+-            rts
++            jmp   PRC_FAIL_A
+ :openok     lda   PRC_PARM+MLI_OPEN_REF
+             sta   P_TMP                 ;raw ProDOS refnum
+             jsr   PALOBJ_FILE
+@@ -600,8 +598,7 @@ PRC_CLOSE
+             jsr   PCLS_ONE_FD
+             lda   K_CLSERR             ;OPEN-RW-2: the writer's
+             beq   :closed              ;FLUSH or the last CLOSE
+-            jsr   PRC_FAIL_A           ;failed; the fd is gone
+-            rts                        ;all the same (Unix)
++            jmp   PRC_FAIL_A           ;failed; the fd is gone
+ :closed     jsr   PRC_RET_OK0
+             rts
+ 
+@@ -740,8 +737,7 @@ PRC_GETMARK
+             sta   PML_GMARK_PRM+MLI_REF
+             jsr   PMLI_GMARK_CL
+             beq   :gmok
+-            jsr   PRC_FAIL_A
+-            rts
++            jmp   PRC_FAIL_A
+ :gmok       jsr   PRC_SEL_CRBNK
+             sta   P_BANK
+             lda   #BC_KIND_MAIN
+@@ -825,8 +821,7 @@ PRC_GETEOF
+             sta   PML_GTF_PARMS+MLI_REF
+             jsr   PMLI_GTF_CALL
+             beq   :geok
+-            jsr   PRC_FAIL_A
+-            rts
++            jmp   PRC_FAIL_A
+ :geok       jsr   PRC_SEL_CRBNK
+             sta   P_BANK
+             lda   #BC_KIND_MAIN
+diff --git a/src/kernel/procspawn2.s b/src/kernel/procspawn2.s
+index ea00dad..ea10833 100644
+--- a/src/kernel/procspawn2.s
++++ b/src/kernel/procspawn2.s
+@@ -48,8 +48,7 @@ PMEAS_ARG   stz   PRC_ARGLEN
+             rts
+ 
+ :toobig     lda   #ERR_2BIG
+-            jsr   PRC_FAIL_A
+-            sec
++            jmp   PRC_FAIL_S
+ :failed     rts
+ 
+ *---------------------------------------------------------------
+@@ -136,8 +135,7 @@ PSTG_ONE_ARG
+             rts
+ 
+ :refused    lda   #ERR_INVAL
+-            jsr   PRC_FAIL_A
+-            sec
++            jmp   PRC_FAIL_S
+ :failed     rts
+ 
+ *---------------------------------------------------------------
+@@ -194,8 +192,7 @@ PSTG_ENV
+             rts
+ 
+ :toobig     lda   #ERR_2BIG
+-            jsr   PRC_FAIL_A
+-            sec
++            jmp   PRC_FAIL_S
+ :failed     rts
+ 
+ *---------------------------------------------------------------
+diff --git a/src/kernel/procspawn3.s b/src/kernel/procspawn3.s
+index ac6d29a..9739214 100644
+--- a/src/kernel/procspawn3.s
++++ b/src/kernel/procspawn3.s
+@@ -655,8 +655,7 @@ PSTG_LIST   stz   P_COUNT                ;running entry index --
+             rts
+ 
+ :toobig     lda   #ERR_2BIG
+-            jsr   PRC_FAIL_A
+-            sec
++            jmp   PRC_FAIL_S
+ :failed     rts
+ 
+ *---------------------------------------------------------------
+diff --git a/src/kernel/vroot.s b/src/kernel/vroot.s
+index 7e8fd7c..48a5c71 100644
+--- a/src/kernel/vroot.s
++++ b/src/kernel/vroot.s
+@@ -258,8 +258,7 @@ VR_XLATE    stz   VR_PEND
+             lda   VR_N
+             jmp   VR_DEL
+ :noent      lda   #MLIE_NOFILE
+-            jsr   PRC_FAIL_A
+-            sec
++            jmp   PRC_FAIL_S
+ :ret        rts
+ 
+ *---------------------------------------------------------------
+-- 
+2.53.0
+
+
+From ae029b6555d7d3b35702bee5e77923c448e34bcf Mon Sep 17 00:00:00 2001
+From: wozix-maintainer <maintainer@wozix.invalid>
+Date: Wed, 9 Dec 2026 18:23:44 -0600
+Subject: [PATCH 12/15] kernel: PCB_ANX_ON stub + audited stz conversions
+ (A2-747)
+
+16 flat stz BANKSEL/stz RAMWRTAUX annex-bracket pairs become jsr PCB_ANX_ON (sched.s stub: 7 B, net -41 B); stub ends stz-flag-identical (Z=1,N=0) so no caller flag consumer changes. Singles: bankprobe FREECOUNT and procfd BANKSEL lda#0/sta -> stz (-4 B). stz (zp),y does not exist on 65C02 (stamp triple reverted). Funds the CSEG_SF/CSEG_LK flat move (next commit).
+---
+ src/kernel/bankprobe.s  |  3 +--
+ src/kernel/process.s    |  3 +--
+ src/kernel/process2.s   | 12 ++++--------
+ src/kernel/procfd.s     |  9 +++------
+ src/kernel/procsig.s    |  3 +--
+ src/kernel/procspawn2.s |  6 ++----
+ src/kernel/sched.s      | 28 +++++++++++++++++-----------
+ src/kernel/sched2.s     |  3 +--
+ src/kernel/tty4.s       |  3 +--
+ 9 files changed, 31 insertions(+), 39 deletions(-)
+
+diff --git a/src/kernel/bankprobe.s b/src/kernel/bankprobe.s
+index 47aac5d..a32be71 100644
+--- a/src/kernel/bankprobe.s
++++ b/src/kernel/bankprobe.s
+@@ -138,8 +138,7 @@ BankProbe   ldy   #RDAUX_LEN-1
+             ;-- probetest.s's display and the header's argument
+             ;both
+             ;-- assume.) --
+-            lda   #0
+-            sta   FREECOUNT
++            stz   FREECOUNT
+             ldx   #0
+ :read       txa
+             sta   BANKSEL         ;re-select bank X -- $C073 is
+diff --git a/src/kernel/process.s b/src/kernel/process.s
+index e833f41..f8ec6b3 100644
+--- a/src/kernel/process.s
++++ b/src/kernel/process.s
+@@ -663,8 +663,7 @@ PBRK_GET    lda   K_CURPID
+ PBRK_SET    sta   PRC_BRKPG
+             lda   K_CURPID
+             jsr   PCB_PTR_FOR
+-            stz   BANKSEL             ;A2-735: stz
+-            stz   RAMWRTAUX
++            jsr   PCB_ANX_ON                 ;A2-735: stz
+             lda   PRC_BRKPG
+             ldy   #PCB_BRK
+             sta   (K_PCB_PTR),y
+diff --git a/src/kernel/process2.s b/src/kernel/process2.s
+index 0e45e95..92561ce 100644
+--- a/src/kernel/process2.s
++++ b/src/kernel/process2.s
+@@ -248,8 +248,7 @@ PRC_EXIT
+ PRC_ZOMB
+             pha                          ;pid, for the shadow
+             jsr   PCB_PTR_FOR
+-            stz   BANKSEL
+-            stz   RAMWRTAUX
++            jsr   PCB_ANX_ON
+             lda   #PCB_ZOMBIE
+             ldy   #PCB_STATE
+             sta   (K_PCB_PTR),y
+@@ -487,8 +486,7 @@ PRC_REAP_ONE
+             jsr   PCLS_ALL_FDS
+             lda   PRC_CHILD_PID
+             jsr   PCB_PTR_FOR
+-            stz   BANKSEL
+-            stz   RAMWRTAUX
++            jsr   PCB_ANX_ON
+             lda   #PCB_UNUSED
+             ldy   #PCB_STATE
+             sta   (K_PCB_PTR),y
+@@ -606,8 +604,7 @@ ADP_PID     ds 1
+ PRC_UNSTOP
+             pha
+             jsr   PCB_PTR_FOR
+-            stz   BANKSEL
+-            stz   RAMWRTAUX
++            jsr   PCB_ANX_ON
+             lda   #PCB_RUNNABLE
+             ldy   #PCB_STATE
+             sta   (K_PCB_PTR),y
+@@ -676,8 +673,7 @@ PRC_STOP    lda   K_CURPID
+             sta   PRC_STOP_PAR         ;across the writes below
+             lda   K_CURPID
+             jsr   PCB_PTR_FOR
+-            stz   BANKSEL
+-            stz   RAMWRTAUX            ;WRITE-only bracket
++            jsr   PCB_ANX_ON                 ;WRITE-only bracket
+             lda   #PCB_STOPPED
+             ldy   #PCB_STATE
+             sta   (K_PCB_PTR),y
+diff --git a/src/kernel/procfd.s b/src/kernel/procfd.s
+index f655ee9..fdd90ed 100644
+--- a/src/kernel/procfd.s
++++ b/src/kernel/procfd.s
+@@ -351,8 +351,7 @@ PADV_WR_PTRS
+ PPCB_WR_BYTE
+             lda   P_PID
+             jsr   PCB_PTR_FOR
+-            stz   BANKSEL
+-            stz   RAMWRTAUX
++            jsr   PCB_ANX_ON
+             ldy   P_TMP
+             lda   P_TMP2
+             sta   (K_PCB_PTR),y
+@@ -392,8 +391,7 @@ PRDPAR_FIELD
+ PRC_GET_FDOBJ
+             lda   P_PID
+             jsr   PCB_PTR_FOR
+-            lda   #0
+-            sta   BANKSEL
++            stz   BANKSEL
+             clc
+             lda   #PCB_FDTABLE
+             adc   P_FD
+@@ -405,8 +403,7 @@ PRC_GET_FDOBJ
+ PRC_SET_FDOBJ
+             lda   P_PID
+             jsr   PCB_PTR_FOR
+-            stz   BANKSEL
+-            stz   RAMWRTAUX
++            jsr   PCB_ANX_ON
+             clc
+             lda   #PCB_FDTABLE
+             adc   P_FD
+diff --git a/src/kernel/procsig.s b/src/kernel/procsig.s
+index 43fe4fa..a8047f6 100644
+--- a/src/kernel/procsig.s
++++ b/src/kernel/procsig.s
+@@ -147,8 +147,7 @@ PRC_SIG_TST lda   K_CURPID
+ * traps (the same reason SCH_CREATE zeroes PCB_BRK).
+ *---------------------------------------------------------------
+ PRC_SIG_ZRO jsr   PRC_SIGROW
+-            stz   BANKSEL
+-            stz   RAMWRTAUX
++            jsr   PCB_ANX_ON
+             ldy   #SIG_ENT_SIZE-1
+             lda   #0
+ :loop       sta   (K_PCB_PTR),y
+diff --git a/src/kernel/procspawn2.s b/src/kernel/procspawn2.s
+index ea10833..8845ebc 100644
+--- a/src/kernel/procspawn2.s
++++ b/src/kernel/procspawn2.s
+@@ -370,8 +370,7 @@ PRC_FG_SWP
+ *-- syscall simply retries it: PRC_BLCK_RTRY rewound its PC.
+ :zdfl       txa
+             jsr   PCB_PTR_FOR
+-            stz   BANKSEL
+-            stz   RAMWRTAUX
++            jsr   PCB_ANX_ON
+             lda   #PCB_STOPPED
+             ldy   #PCB_STATE
+             sta   (K_PCB_PTR),y
+@@ -726,8 +725,7 @@ PRC_TCSETFG
+             lda   #>VC_FGJOB_ADDR
+             adc   #0
+             sta   K_PCB_PTR+1
+-            stz   BANKSEL
+-            stz   RAMWRTAUX
++            jsr   PCB_ANX_ON
+             ldy   #0
+ :wr         lda   PRC_PARM,y
+             sta   (K_PCB_PTR),y
+diff --git a/src/kernel/sched.s b/src/kernel/sched.s
+index 5a30961..902c42a 100644
+--- a/src/kernel/sched.s
++++ b/src/kernel/sched.s
+@@ -245,11 +245,9 @@ SCH_INIT  stz   RUNQ_HEAD
+             lda   #>SINTR_HK_NOP             ;image installs
+             sta   K_STOP_HOOK+1              ;PRC_STOP_SWP
+ 
+-            lda   #0
+-            sta   BANKSEL                    ;annex is always
+-                                             ;bank 0
+-            sta   RAMWRTAUX                   ;only WRITING
+-                                              ;PCB_STATE here
++            jsr   PCB_ANX_ON                 ;annex is always
++                                             ;bank 0; only WRITING
++                                             ;PCB_STATE here
+             ldx   #0                          ;X = pid under
+                                               ;init, 0..47 --
+                                               ;register, not
+@@ -318,6 +316,17 @@ PCB_PTR_FOR sta   K_PCB_TMP
+             sta   K_PCB_PTR+1
+             rts
+ 
++*---------------------------------------------------------------
++* PCB_ANX_ON -- open the annex write bracket (A2-747 reclaim):
++* BANKSEL=0 + RAMWRTAUX (write annex, read main). The pair
++* every PCB_PTR_FOR caller repeats after the pointer setup.
++* Clobbers nothing (flags end Z=1, N=0 from the trailing stz,
++* exactly as inline).
++*---------------------------------------------------------------
++PCB_ANX_ON  stz   BANKSEL
++            stz   RAMWRTAUX
++            rts
++
+ * See K.SCHED.TXT: "PCB_RD_FIELDS -- A = field offset (within"
+ *---------------------------------------------------------------
+ * CWD_PTR_FOR -- A = pid, K_CWD_PTR = that entry in the annex
+@@ -375,8 +384,7 @@ CWD_READ    jsr   CWD_PTR_FOR
+ * PCB fields the same way.
+ *---------------------------------------------------------------
+ CWD_WRITE   jsr   CWD_PTR_FOR
+-            stz   BANKSEL
+-            stz   RAMWRTAUX
++            jsr   PCB_ANX_ON
+             ldy   #0
+ :cp         lda   K_CWD_BUF,y
+             sta   (K_CWD_PTR),y
+@@ -433,8 +441,7 @@ SCH_CREATE
+             sta   K_SW_INPID
+             stx   K_SW_INBANK
+             jsr   PCB_PTR_FOR
+-            stz   BANKSEL
+-            stz   RAMWRTAUX
++            jsr   PCB_ANX_ON
+             lda   K_SW_INPID
+             ldy   #PCB_PID
+             sta   (K_PCB_PTR),y
+@@ -738,8 +745,7 @@ SCH_SWITCH
+             ;wrote
+             ;-- PCB_BLOCKED before calling us -- do not
+             ;overwrite it. --
+-            stz   BANKSEL
+-            stz   RAMWRTAUX
++            jsr   PCB_ANX_ON
+             lda   K_SW_OUTPTR
+             sta   K_PCB_PTR
+             lda   K_SW_OUTPTR+1
+diff --git a/src/kernel/sched2.s b/src/kernel/sched2.s
+index 3de82ec..b3ae7eb 100644
+--- a/src/kernel/sched2.s
++++ b/src/kernel/sched2.s
+@@ -113,8 +113,7 @@ SCH_SLEEP sta   K_SW_CHAN                      ;ZP -- immune
+                                                  ;below
+             lda   K_CURPID
+             jsr   PCB_PTR_FOR
+-            stz   BANKSEL
+-            stz   RAMWRTAUX                       ;WRITE-only
++            jsr   PCB_ANX_ON                 ;WRITE-only
+                                                   ;bracket --
+                                                   ;RAMRD stays
+                                                   ;main
+diff --git a/src/kernel/tty4.s b/src/kernel/tty4.s
+index dd75d42..80cbed2 100644
+--- a/src/kernel/tty4.s
++++ b/src/kernel/tty4.s
+@@ -702,8 +702,7 @@ TTY_STORE_Y
+             sta   (P_PTR2),y
+             rts
+ :aux        pha
+-            stz   BANKSEL
+-            stz   RAMWRTAUX
++            jsr   PCB_ANX_ON
+             pla
+             sta   (P_PTR2),y
+             sta   RAMWRTMAIN
+-- 
+2.53.0
+
+
+From 34751c6ebdf8702699256343fd11b890061ece9b Mon Sep 17 00:00:00 2001
+From: wozix-maintainer <maintainer@wozix.invalid>
+Date: Wed, 9 Dec 2026 18:23:44 -0600
+Subject: [PATCH 13/15] kernel: CSEG_SF/CSEG_LK flat via VFS_PROBE gate
+ (A2-747)
+
+Root cause (A2-746 df trace): smoke runs df pre-cutover, so syscall 34 hit the CSEG_SF guard trampoline -> CSEG_REFUSE -> jmp PRC_DEVLIST executed the LIVE DEVLIST handler in the play image (false success; device list written into df's 5-byte MSAPARM buffer -> BRK trap). F1 (0950451) made the refuse tail post ERR_NOSYS. This commit removes the refusal path for 34/35 entirely: bodies move cutseg.s -> procdev.s verbatim except jsr CSEG_VPROBE -> jsr VFS_PROBE (same C/Y contract; pre-cutover direct VSEG_PATH, post-cutover CSEG_VPROBE / fallback). kdisp 34/35 point at the flat bodies; SF/LK trampolines deleted; procdevs.s stub twins kept for segment-less images. 32/33 (SA/RN) stay gated: cores (~195 B) exceed the flat window (flat end $A7E4, 4 B slack after this move); pre-cutover /mnt mv/chmod clean-fail ERR_NOSYS to ProDOS, never trap.
+---
+ src/kernel/cutseg.s   |  88 ++-----------------------------
+ src/kernel/kdisp.s    |  20 +++----
+ src/kernel/procdev.s  | 119 +++++++++++++++++++++++++++++++++++-------
+ src/kernel/procdevs.s |  11 ++--
+ 4 files changed, 118 insertions(+), 120 deletions(-)
+
+diff --git a/src/kernel/cutseg.s b/src/kernel/cutseg.s
+index ee755f8..580f310 100644
+--- a/src/kernel/cutseg.s
++++ b/src/kernel/cutseg.s
+@@ -479,89 +479,11 @@ CSEG_RN     lda   #6                ;VRN block bytes
+             jmp   PRC_FAIL_A
+ :ret        rts
+ 
+-* -- CSEG_SF -- SYS_VSTATFS (34): VFS-native statfs (the
+-* -- mounted Minix fs's geometry into a 28-byte caller
+-* -- buffer, Bank-59 VFS_STATFS $10). IN: A/X = 5-byte MSA
+-* -- parm block (sc.proc.equ: pcount, path, outbuf). Path
+-* -- offset matches MLI_PATHLO so the PCPY_MLI_PATH slot
+-* -- copy works unmodified. The path only selects the mount
+-* -- -- the op itself takes no path (it always reads the
+-* -- mount root), so any servable VFS path returns the same
+-* -- block -- while the probe refuses non-VFS paths and the
+-* -- engine refuses a bad outbuf ($53). OUT: A = 0 ok (jmp
+-* -- PRC_RET_OK_A); or A = errno (jmp PRC_FAIL_A -- engine
+-* -- bytes pass through; non-VFS path is MLIE_NOVOL, bad
+-* -- pcount ERR_INVAL).
+-CSEG_SF     lda   #5                ;MSA block bytes
+-            jsr   PCPI_CALLPARM
+-            bcs   :ret              ;posted
+-            lda   PRC_PARM
+-            cmp   #PCOUNT_MSA
+-            bne   :badpc
+-            jsr   PCPY_MLI_PATH     ;path -> slot 0
+-            bcs   :ret              ;posted
+-            ldy   #VH_GFI
+-            jsr   CSEG_VPROBE       ;mount test (or / fallback)
+-            bcs   :badvfs           ;not a VFS path
+-            lda   PRC_PARM+MSA_OUT  ;outbuf -> MXM_BUF
+-            sta   VREQ+4
+-            lda   PRC_PARM+MSA_OUT+1
+-            sta   VREQ+5
+-            lda   #$10              ;VFS_STATFS
+-            sta   VREQ
+-            jsr   VFS_GO
+-            bcs   :fail             ;A = engine errno
+-            jmp   PRC_RET_OK_A
+-:fail       jmp   PRC_FAIL_A
+-:badvfs     lda   #MLIE_NOVOL       ;no VFS mount serves it
+-            jmp   PRC_FAIL_A
+-:badpc      lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
+-:ret        rts
+-
+-* -- CSEG_LK -- SYS_VLINK (35): VFS-native hard link (old
+-* -- and new Minix paths, Bank-59 VFS_LINK $11 -- old must
+-* -- exist, new must not). IN: A/X = 6-byte MLK parm block
+-* -- (sc.proc.equ: pcount, old, new -- MLI-RENAME-shaped,
+-* -- so both PCPY slot copies work unmodified). Probe order
+-* -- matches CSEG_RN (new first, stashed past the block;
+-* -- old lands in VREQ+2 = MXM_PTR1, new to MXM_PTR2 --
+-* -- the engine takes OLD in PTR1, NEW in PTR2).
+-CSEG_LK     lda   #6                ;MLK block bytes
+-            jsr   PCPI_CALLPARM
+-            bcs   :ret              ;posted
+-            lda   PRC_PARM
+-            cmp   #PCOUNT_MLK
+-            bne   :badpc
+-            jsr   PCPY_NEW_PATH     ;new -> slot 1 (sets DST)
+-            bcs   :ret              ;posted
+-            ldy   #VH_GFI
+-            jsr   CSEG_VPROBE       ;new ptr -> VREQ+2
+-            bcs   :badvfs
+-            lda   VREQ+2
+-            sta   PRC_PARM+6        ;stash new past the block
+-            lda   VREQ+3
+-            sta   PRC_PARM+7
+-            jsr   PCPY_MLI_PATH     ;old -> slot 0
+-            bcs   :ret              ;posted
+-            ldy   #VH_GFI
+-            jsr   CSEG_VPROBE       ;old -> MXM_PTR1
+-            bcs   :badvfs
+-            lda   PRC_PARM+6
+-            sta   VREQ+12           ;new -> MXM_PTR2
+-            lda   PRC_PARM+7
+-            sta   VREQ+13
+-            lda   #$11              ;VFS_LINK
+-            sta   VREQ
+-            jsr   VFS_GO
+-            bcs   :fail             ;A = engine errno
+-            jmp   PRC_RET_OK_A
+-:fail       jmp   PRC_FAIL_A
+-:badvfs     lda   #MLIE_NOVOL       ;no VFS mount serves it
+-            jmp   PRC_FAIL_A
+-:badpc      lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
+-:ret        rts
++* -- CSEG_SF / CSEG_LK moved FLAT (A2-747): bodies now in
++* -- procdev.s after CSEG_REFUSE (probe via the VFS_PROBE
++* -- gate). kdisp 34/35 point at them directly in every
++* -- image with procdev.s; segment-less stub images keep
++* -- the procdevs.s twins. NOTHING here references them.
+ 
+ * -- head magic (verify reads these two cells back).
+ CSEG_MAGIC_HI
+diff --git a/src/kernel/kdisp.s b/src/kernel/kdisp.s
+index b0d5ce1..32334ee 100644
+--- a/src/kernel/kdisp.s
++++ b/src/kernel/kdisp.s
+@@ -102,11 +102,12 @@ K_DISP_LO
+ * -- segment is ProDOS's page until SYS_CUTOVER loads it.
+             dfb   <CSEG_SA_TRAMP
+             dfb   <CSEG_RN_TRAMP
+-* -- A2-739 reconciliation: entries 34/35 (VSTATFS/VLINK)
+-* -- vector at the same FLAT guard trampolines (procdev.s)
+-* -- for the bodies in cutseg.s (CSEG_SF/CSEG_LK).
+-            dfb   <CSEG_SF_TRAMP
+-            dfb   <CSEG_LK_TRAMP
++* -- A2-747: entries 34/35 (VSTATFS/VLINK) vector straight
++* -- at the FLAT bodies in procdev.s (moved from cutseg.s);
++* -- the VFS_PROBE gate inside keeps pre-cutover segment-
++* -- free. 32/33 above stay trampoline-gated.
++            dfb   <CSEG_SF
++            dfb   <CSEG_LK
+ K_DISP_HI
+             dfb   >PRC_SPAWN
+             dfb   >PRC_EXIT
+@@ -151,8 +152,7 @@ K_DISP_HI
+ * -- reached only post-cutover, through KSEG_CALL.
+             dfb   >CSEG_SA_TRAMP
+             dfb   >CSEG_RN_TRAMP
+-* -- A2-739 reconciliation: HI halves of the 34/35 guard
+-* -- trampolines (procdev.s) -- CSEG_SF/CSEG_LK themselves
+-* -- are reached only post-cutover, through KSEG_CALL.
+-            dfb   >CSEG_SF_TRAMP
+-            dfb   >CSEG_LK_TRAMP
++* -- A2-747: HI halves of the flat 34/35 bodies (procdev.s
++* -- CSEG_SF/CSEG_LK, moved from cutseg.s).
++            dfb   >CSEG_SF
++            dfb   >CSEG_LK
+diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
+index 48aaabb..bf81a88 100644
+--- a/src/kernel/procdev.s
++++ b/src/kernel/procdev.s
+@@ -359,26 +359,14 @@ CSEG_RN_TRAMP
+             beq   CSEG_REFUSE
+             jsr   KSEG_CALL
+             da    CSEG_RN
+-*-- CSEG_SF_TRAMP / CSEG_LK_TRAMP -- the kdisp 34/35 flat
+-*-- guards (A2-739 reconciliation of 0025 onto lazy CSEG):
+-*-- same shape as 32/33 above -- pre-cutover ERR_NOSYS via
+-*-- the shared CSEG_REFUSE tail, post-cutover KSEG_CALL
+-*-- into CSEG_SF/CSEG_LK (cutseg.s). The bodies' VPROBE
+-*-- root fallback is post-cutover by construction (the
+-*-- trampoline gate). The flat VFS_DISP default tail is
+-*-- likewise gated (VFS_PROBE below, A2-741): direct
+-*-- VSEG_PATH pre-cutover, CSEG_VPROBE post-cutover, so
+-*-- no flat path enters the segment before cutover.
+-CSEG_SF_TRAMP
+-            lda   K_CUTDONE
+-            beq   CSEG_REFUSE
+-            jsr   KSEG_CALL
+-            da    CSEG_SF
+-CSEG_LK_TRAMP
+-            lda   K_CUTDONE
+-            beq   CSEG_REFUSE
+-            jsr   KSEG_CALL
+-            da    CSEG_LK
++*-- A2-747: the kdisp 34/35 guards are GONE -- CSEG_SF/
++*-- CSEG_LK run FLAT below (after CSEG_REFUSE), probe via
++*-- the VFS_PROBE gate both ways (pre-cutover direct
++*-- VSEG_PATH, post-cutover CSEG_VPROBE / fallback), so
++*-- df/ln work before cutover too. 32/33 stay gated:
++*-- their cores do not fit the flat window (A2-747
++*-- evidence); pre-cutover /mnt mv/chmod clean-fail
++*-- ERR_NOSYS to the ProDOS fallback, never a trap.
+ *-- CSEG_REFUSE -- pre-cutover refusal for syscalls 32-35
+ *-- (A2-747 fix): post ERR_NOSYS like entry.s :baddisp.
+ *-- NEVER jmp PRC_DEVLIST here: in the play image that
+@@ -390,6 +378,97 @@ CSEG_LK_TRAMP
+ *-- segment-less images only; play images post it here.
+ CSEG_REFUSE lda   #ERR_NOSYS
+             jmp   PRC_FAIL_A
++*-- CSEG_SF / CSEG_LK -- FLAT bodies (A2-747 move from
++*-- cutseg.s; A2-746 df proved the gated shape refuses
++*-- pre-cutover AND the refuse tail trapped). jsr
++*-- CSEG_VPROBE became jsr VFS_PROBE (the flat gate:
++*-- same C/Y contract, pre-cutover direct VSEG_PATH,
++*-- post-cutover CSEG_VPROBE / fallback). Verbatim
++*-- otherwise.
++* -- CSEG_SF -- SYS_VSTATFS (34): VFS-native statfs (the
++* -- mounted Minix fs's geometry into a 28-byte caller
++* -- buffer, Bank-59 VFS_STATFS $10). IN: A/X = 5-byte MSA
++* -- parm block (sc.proc.equ: pcount, path, outbuf). Path
++* -- offset matches MLI_PATHLO so the PCPY_MLI_PATH slot
++* -- copy works unmodified. The path only selects the mount
++* -- -- the op itself takes no path (it always reads the
++* -- mount root), so any servable VFS path returns the same
++* -- block -- while the probe refuses non-VFS paths and the
++* -- engine refuses a bad outbuf ($53). OUT: A = 0 ok (jmp
++* -- PRC_RET_OK_A); or A = errno (jmp PRC_FAIL_A -- engine
++* -- bytes pass through; non-VFS path is MLIE_NOVOL, bad
++* -- pcount ERR_INVAL).
++CSEG_SF     lda   #5                ;MSA block bytes
++            jsr   PCPI_CALLPARM
++            bcs   :ret              ;posted
++            lda   PRC_PARM
++            cmp   #PCOUNT_MSA
++            bne   :badpc
++            jsr   PCPY_MLI_PATH     ;path -> slot 0
++            bcs   :ret              ;posted
++            ldy   #VH_GFI
++            jsr   VFS_PROBE       ;mount test (or / fallback)
++            bcs   :badvfs           ;not a VFS path
++            lda   PRC_PARM+MSA_OUT  ;outbuf -> MXM_BUF
++            sta   VREQ+4
++            lda   PRC_PARM+MSA_OUT+1
++            sta   VREQ+5
++            lda   #$10              ;VFS_STATFS
++            sta   VREQ
++            jsr   VFS_GO
++            bcs   :fail             ;A = engine errno
++            jmp   PRC_RET_OK_A
++:fail       jmp   PRC_FAIL_A
++:badvfs     lda   #MLIE_NOVOL       ;no VFS mount serves it
++            jmp   PRC_FAIL_A
++:badpc      lda   #ERR_INVAL
++            jmp   PRC_FAIL_A
++:ret        rts
++
++* -- CSEG_LK -- SYS_VLINK (35): VFS-native hard link (old
++* -- and new Minix paths, Bank-59 VFS_LINK $11 -- old must
++* -- exist, new must not). IN: A/X = 6-byte MLK parm block
++* -- (sc.proc.equ: pcount, old, new -- MLI-RENAME-shaped,
++* -- so both PCPY slot copies work unmodified). Probe order
++* -- matches CSEG_RN (new first, stashed past the block;
++* -- old lands in VREQ+2 = MXM_PTR1, new to MXM_PTR2 --
++* -- the engine takes OLD in PTR1, NEW in PTR2).
++CSEG_LK     lda   #6                ;MLK block bytes
++            jsr   PCPI_CALLPARM
++            bcs   :ret              ;posted
++            lda   PRC_PARM
++            cmp   #PCOUNT_MLK
++            bne   :badpc
++            jsr   PCPY_NEW_PATH     ;new -> slot 1 (sets DST)
++            bcs   :ret              ;posted
++            ldy   #VH_GFI
++            jsr   VFS_PROBE       ;new ptr -> VREQ+2
++            bcs   :badvfs
++            lda   VREQ+2
++            sta   PRC_PARM+6        ;stash new past the block
++            lda   VREQ+3
++            sta   PRC_PARM+7
++            jsr   PCPY_MLI_PATH     ;old -> slot 0
++            bcs   :ret              ;posted
++            ldy   #VH_GFI
++            jsr   VFS_PROBE       ;old -> MXM_PTR1
++            bcs   :badvfs
++            lda   PRC_PARM+6
++            sta   VREQ+12           ;new -> MXM_PTR2
++            lda   PRC_PARM+7
++            sta   VREQ+13
++            lda   #$11              ;VFS_LINK
++            sta   VREQ
++            jsr   VFS_GO
++            bcs   :fail             ;A = engine errno
++            jmp   PRC_RET_OK_A
++:fail       jmp   PRC_FAIL_A
++:badvfs     lda   #MLIE_NOVOL       ;no VFS mount serves it
++            jmp   PRC_FAIL_A
++:badpc      lda   #ERR_INVAL
++            jmp   PRC_FAIL_A
++:ret        rts
++
+ 
+ *-- VFS_PROBE -- VFS_DISP default-tail probe gate (A2-741):
+ *-- pre-cutover the LC common is ProDOS's, so the probe
+diff --git a/src/kernel/procdevs.s b/src/kernel/procdevs.s
+index a23fb80..638ad68 100644
+--- a/src/kernel/procdevs.s
++++ b/src/kernel/procdevs.s
+@@ -153,8 +153,8 @@ CSEG_ENTER  jmp   PRC_DEVLIST        ;ERR_NOSYS, shared
+ CSEG_RESTST rts
+ 
+ * -- CSEG_SA / CSEG_RN -- SYS_VSETATTR/SYS_VRENAME stub twins
+-* -- (A2-721): the real bodies are LC-common-resident
+-* -- (cutseg.s, playtest.s only); every other manifest answers
++* -- (A2-730; bodies FLAT in procdev.s since A2-747 --
++* -- segment-less images still refuse here).
+ * -- ERR_NOSYS through the shared refusal (module choice, the
+ * -- CSEG_CUT precedent -- kdisp.s entries 32/33 must resolve
+ * -- in every image that puts the shared table).
+@@ -174,11 +174,8 @@ CSEG_RN_TRAMP
+ * -- in every image that puts the shared table).
+ CSEG_SF
+ CSEG_LK     jmp   PRC_DEVLIST        ;ERR_NOSYS, shared
+-* -- A2-739: the kdisp 34/35 flat guard trampolines' twins --
+-* -- same refusal, no flag to test in a segment-less manifest.
+-CSEG_SF_TRAMP
+-CSEG_LK_TRAMP
+-            jmp   PRC_DEVLIST        ;ERR_NOSYS, shared
++* -- A2-747: the 34/35 twins' TRAMP labels are gone (flat
++* -- bodies in procdev.s; kdisp points at CSEG_SF/LK).
+ 
+ * -- CSEG_CLSA -- the VFS raw-close twin (A2-721): stub images
+ * -- never hold a VFS fd, so PCLS_RAWREF_A's tag dispatch
+-- 
+2.53.0
+
+
+From 691aefa0b1e8b1e9ffaa1aef85e9a553a4173180 Mon Sep 17 00:00:00 2001
+From: wozix-maintainer <maintainer@wozix.invalid>
+Date: Wed, 9 Dec 2026 18:23:44 -0600
+Subject: [PATCH 14/15] docs: regenerate KLEDGER-TABLE for flat SF/LK layout
+ (A2-747)
+
+flat=34788 kseg=3068 cseg=657 lseg=2045 (was cseg 809 pre-move).
+---
+ docs/KLEDGER-TABLE.md | 141 +++++++++++++++++++++---------------------
+ 1 file changed, 69 insertions(+), 72 deletions(-)
+
+diff --git a/docs/KLEDGER-TABLE.md b/docs/KLEDGER-TABLE.md
+index 87973ff..18238a0 100644
+--- a/docs/KLEDGER-TABLE.md
++++ b/docs/KLEDGER-TABLE.md
+@@ -3,26 +3,26 @@
+ GENERATED by `make kledger` (scripts/kledger.py).  Do not edit: `make check-kledger` regenerates it and fails on any difference.
+ A kernel change regenerates it with one command and the diff rides in the commit.
+ 
+-Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 34263 listing rows.  Every emitted byte is attributed; the sums below equal the files on disk (scripts/kledger.py header: the exhaustiveness contract).
++Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 34246 listing rows.  Every emitted byte is attributed; the sums below equal the files on disk (scripts/kledger.py header: the exhaustiveness contract).
+ 
+ ## Sections
+ 
+ | section | bytes | on disk |
+ |---|---:|---|
+-| flat | 34718 | MAUXPLAY.SYSTEM |
++| flat | 34788 | MAUXPLAY.SYSTEM |
+ | kseg | 3068 | MAUXPLAY_KSEG (3072 B, 256-padded) |
+-| cseg | 811 | MAUXPLAY_CSEG (1024 B, 256-padded) |
++| cseg | 657 | MAUXPLAY_CSEG (768 B, 256-padded) |
+ | lseg | 2045 | MAUXPLAY_LSEG (2048 B, 256-padded) |
+-| total | 40642 | |
++| total | 40558 | |
+ 
+-## Section flat: 34718 B
++## Section flat: 34788 B
+ 
+ ### by kind
+ 
+ | kind | bytes | share |
+ |---|---:|---:|
+-| code | 31562 | 90.9% |
+-| data | 1054 | 3.0% |
++| code | 31636 | 90.9% |
++| data | 1050 | 3.0% |
+ | storage | 1909 | 5.5% |
+ | pad | 193 | 0.6% |
+ 
+@@ -30,10 +30,10 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 34263 listing rows.  Ev
+ 
+ | family | members | bytes | share |
+ |---|---|---:|---:|
+-| console | tty*.s, ultraterm*.s | 10271 | 29.6% |
+-| files | procfile*, procfd*, procmli*, vroot, procdev | 9595 | 27.6% |
+-| process | process*, procspawn*, spawn*, sched*, lazyfree, procfork | 7518 | 21.7% |
+-| entry | entry*, bankcopy, timer, ser, procsig*, procbye | 2753 | 7.9% |
++| console | tty*.s, ultraterm*.s | 10268 | 29.5% |
++| files | procfile*, procfd*, procmli*, vroot, procdev | 9706 | 27.9% |
++| process | process*, procspawn*, spawn*, sched*, lazyfree, procfork | 7483 | 21.5% |
++| entry | entry*, bankcopy, timer, ser, procsig*, procbye | 2750 | 7.9% |
+ | harness | src/test/* | 1704 | 4.9% |
+ | small | ffpage, kdisp, mouse | 413 | 1.2% |
+ | other kernel | every other src/kernel module | 2464 | 7.1% |
+@@ -42,33 +42,33 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 34263 listing rows.  Ev
+ 
+ | module | bytes | code | data | storage | pad |
+ |---|---:|---:|---:|---:|---:|
++| src/kernel/procdev.s | 1800 | 1635 | 49 | 116 | 0 |
+ | src/test/playtestb.s | 1699 | 1443 | 251 | 5 | 0 |
+-| src/kernel/procdev.s | 1664 | 1495 | 53 | 116 | 0 |
+-| src/kernel/procfd2.s | 1482 | 1482 | 0 | 0 | 0 |
+-| src/kernel/procfile3.s | 1443 | 1429 | 0 | 14 | 0 |
++| src/kernel/procfd2.s | 1474 | 1474 | 0 | 0 | 0 |
++| src/kernel/procfile3.s | 1438 | 1424 | 0 | 14 | 0 |
+ | src/kernel/tty9.s | 1365 | 1321 | 31 | 13 | 0 |
+-| src/kernel/process2.s | 1272 | 1265 | 0 | 7 | 0 |
+ | src/kernel/tty8.s | 1268 | 1261 | 0 | 7 | 0 |
+ | src/kernel/tty2.s | 1266 | 1179 | 87 | 0 | 0 |
+-| src/kernel/procspawn2.s | 1220 | 1209 | 0 | 11 | 0 |
++| src/kernel/process2.s | 1260 | 1253 | 0 | 7 | 0 |
++| src/kernel/procspawn2.s | 1211 | 1200 | 0 | 11 | 0 |
+ | src/kernel/lazyfree.s | 1205 | 942 | 28 | 235 | 0 |
+ | src/kernel/tty.s | 1198 | 850 | 8 | 340 | 0 |
+-| src/kernel/tty4.s | 1133 | 1020 | 112 | 1 | 0 |
+-| src/kernel/procfd.s | 1113 | 1113 | 0 | 0 | 0 |
+-| src/kernel/process.s | 1041 | 549 | 87 | 405 | 0 |
++| src/kernel/tty4.s | 1130 | 1017 | 112 | 1 | 0 |
++| src/kernel/procfd.s | 1105 | 1105 | 0 | 0 | 0 |
++| src/kernel/process.s | 1038 | 546 | 87 | 405 | 0 |
+ | src/kernel/tty6.s | 977 | 961 | 8 | 8 | 0 |
+ | src/kernel/tty3.s | 934 | 929 | 0 | 5 | 0 |
+ | src/kernel/prockstat.s | 897 | 671 | 0 | 226 | 0 |
+-| src/kernel/sched.s | 890 | 757 | 0 | 133 | 0 |
+-| src/kernel/procspawn3.s | 862 | 862 | 0 | 0 | 0 |
++| src/kernel/sched.s | 883 | 750 | 0 | 133 | 0 |
++| src/kernel/procspawn3.s | 861 | 861 | 0 | 0 | 0 |
+ | src/kernel/procmli.s | 850 | 779 | 67 | 4 | 0 |
+ | src/kernel/ultraterm2.s | 809 | 749 | 60 | 0 | 0 |
+ | src/kernel/tty5.s | 772 | 764 | 0 | 8 | 0 |
+ | src/kernel/procpool.s | 707 | 541 | 0 | 166 | 0 |
+-| src/kernel/procfile2.s | 689 | 689 | 0 | 0 | 0 |
++| src/kernel/procfile2.s | 687 | 687 | 0 | 0 | 0 |
+ | src/kernel/procnet.s | 613 | 551 | 0 | 62 | 0 |
+-| src/kernel/procfile.s | 609 | 609 | 0 | 0 | 0 |
+-| src/kernel/vroot.s | 602 | 553 | 43 | 6 | 0 |
++| src/kernel/procfile.s | 608 | 608 | 0 | 0 | 0 |
++| src/kernel/vroot.s | 601 | 552 | 43 | 6 | 0 |
+ | src/kernel/timer.s | 561 | 525 | 36 | 0 | 0 |
+ | src/kernel/tty7.s | 504 | 496 | 0 | 8 | 0 |
+ | src/kernel/procmli3.s | 443 | 443 | 0 | 0 | 0 |
+@@ -79,10 +79,10 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 34263 listing rows.  Ev
+ | src/kernel/procspawn.s | 343 | 343 | 0 | 0 | 0 |
+ | src/kernel/procsig2.s | 342 | 342 | 0 | 0 | 0 |
+ | src/kernel/entry.s | 340 | 319 | 2 | 19 | 0 |
+-| src/kernel/procsig.s | 292 | 252 | 32 | 8 | 0 |
++| src/kernel/procsig.s | 289 | 249 | 32 | 8 | 0 |
+ | src/kernel/entry2.s | 279 | 272 | 2 | 5 | 0 |
+ | src/kernel/ffpage.s | 256 | 51 | 6 | 6 | 193 |
+-| src/kernel/sched2.s | 256 | 256 | 0 | 0 | 0 |
++| src/kernel/sched2.s | 253 | 253 | 0 | 0 | 0 |
+ | src/kernel/procpoll.s | 247 | 237 | 8 | 2 | 0 |
+ | src/kernel/procfile5.s | 183 | 135 | 48 | 0 | 0 |
+ | src/kernel/procmli2.s | 111 | 111 | 0 | 0 | 0 |
+@@ -173,20 +173,21 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 34263 listing rows.  Ev
+ | 49 | src/kernel/sched.s | RUNQ | storage |
+ | 1 | src/kernel/sched.s | RUNQ_HEAD | storage |
+ | 1 | src/kernel/sched.s | RUNQ_TAIL | storage |
+-| 116 | src/kernel/sched.s | SCH_INIT | code |
++| 111 | src/kernel/sched.s | SCH_INIT | code |
+ | 7 | src/kernel/sched.s | PAR_CELL | code |
+ | 38 | src/kernel/sched.s | PCB_PTR_FOR | code |
++| 7 | src/kernel/sched.s | PCB_ANX_ON | code |
+ | 31 | src/kernel/sched.s | CWD_PTR_FOR | code |
+ | 29 | src/kernel/sched.s | CWD_READ | code |
+-| 25 | src/kernel/sched.s | CWD_WRITE | code |
++| 22 | src/kernel/sched.s | CWD_WRITE | code |
+ | 28 | src/kernel/sched.s | PCB_RD_FIELDS | code |
+ | 20 | src/kernel/sched.s | RUNQ_PUSH | code |
+ | 31 | src/kernel/sched.s | RUNQ_POP | code |
+-| 82 | src/kernel/sched.s | SCH_CREATE | code |
++| 79 | src/kernel/sched.s | SCH_CREATE | code |
+ | 27 | src/kernel/sched.s | SCH_START | code |
+ | 13 | src/kernel/sched.s | SCH_RESUME | code |
+ | 44 | src/kernel/sched.s | SCH_DISPATCH | code |
+-| 266 | src/kernel/sched.s | SCH_SWITCH | code |
++| 263 | src/kernel/sched.s | SCH_SWITCH | code |
+ | 65 | src/kernel/sched2.s | SCH_TICK | code |
+ | 8 | src/kernel/sched2.s | SCH_PREEMPT | code |
+ | 3 | src/kernel/sched2.s | SCLL_TCK_HOOK | code |
+@@ -196,7 +197,7 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 34263 listing rows.  Ev
+ | 2 | src/kernel/sched2.s | SINTR_HK_NOP | code |
+ | 16 | src/kernel/sched2.s | SCH_EXIT_WAKE | code |
+ | 10 | src/kernel/sched2.s | SCH_YIELD | code |
+-| 43 | src/kernel/sched2.s | SCH_SLEEP | code |
++| 40 | src/kernel/sched2.s | SCH_SLEEP | code |
+ | 27 | src/kernel/sched2.s | SCH_WAKEUP | code |
+ | 75 | src/kernel/sched2.s | SCH_WAKE1 | code |
+ | 27 | src/kernel/mouse.s | MOUSE_SND_CMD | code |
+@@ -343,7 +344,7 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 34263 listing rows.  Ev
+ | 171 | src/kernel/process.s | PRC_INIT | code |
+ | 87 | src/kernel/process.s | PRC_BRK | code |
+ | 20 | src/kernel/process.s | PBRK_GET | code |
+-| 26 | src/kernel/process.s | PBRK_SET | code |
++| 23 | src/kernel/process.s | PBRK_SET | code |
+ | 1 | src/kernel/process.s | K_VFSBANK | storage |
+ | 1 | src/kernel/process.s | PBP_N | storage |
+ | 1 | src/kernel/process.s | PBP_BYTE | storage |
+@@ -352,20 +353,20 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 34263 listing rows.  Ev
+ | 73 | src/kernel/process.s | PBP_XFER | code |
+ | 278 | src/kernel/process2.s | PRC_SPAWN | code |
+ | 66 | src/kernel/process2.s | PRC_EXIT | code |
+-| 80 | src/kernel/process2.s | PRC_ZOMB | code |
++| 77 | src/kernel/process2.s | PRC_ZOMB | code |
+ | 20 | src/kernel/process2.s | PRC_WAITJOB | code |
+ | 11 | src/kernel/process2.s | PRC_WAIT | code |
+ | 236 | src/kernel/process2.s | PRC_WAIT_CORE | code |
+ | 31 | src/kernel/process2.s | PRC_WSTAT2 | code |
+-| 57 | src/kernel/process2.s | PRC_REAP_ONE | code |
++| 54 | src/kernel/process2.s | PRC_REAP_ONE | code |
+ | 123 | src/kernel/process2.s | PRC_ADOPT | code |
+ | 17 | src/kernel/process2.s | ADP_STATE | code |
+ | 1 | src/kernel/process2.s | ADP_WAKE | storage |
+ | 1 | src/kernel/process2.s | ADP_CHG | storage |
+ | 1 | src/kernel/process2.s | ADP_PID | storage |
+-| 29 | src/kernel/process2.s | PRC_UNSTOP | code |
++| 26 | src/kernel/process2.s | PRC_UNSTOP | code |
+ | 59 | src/kernel/process2.s | PRC_CONT | code |
+-| 65 | src/kernel/process2.s | PRC_STOP | code |
++| 62 | src/kernel/process2.s | PRC_STOP | code |
+ | 1 | src/kernel/process2.s | PRC_STOP_PAR | storage |
+ | 1 | src/kernel/process2.s | PRC_WFLAGS | storage |
+ | 1 | src/kernel/process2.s | PRC_WLIVE | storage |
+@@ -378,7 +379,7 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 34263 listing rows.  Ev
+ | 117 | src/kernel/procfile.s | PRC_SETPFX | code |
+ | 24 | src/kernel/procfile.s | PRC_PIN_BOOT | code |
+ | 53 | src/kernel/procfile.s | PRC_CWD_STORE | code |
+-| 71 | src/kernel/procfile.s | PRC_GETPFX | code |
++| 70 | src/kernel/procfile.s | PRC_GETPFX | code |
+ | 66 | src/kernel/procfile.s | PRC_PB_OUT | code |
+ | 132 | src/kernel/procfile4.s | PRC_GFI | code |
+ | 179 | src/kernel/procfile4.s | PRC_PSTAT | code |
+@@ -435,8 +436,8 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 34263 listing rows.  Ev
+ | 8 | src/kernel/procpoll.s | PL_BIT | data |
+ | 11 | src/kernel/procpoll.s | POLL_INIT | code |
+ | 226 | src/kernel/procpoll.s | POLL_SYSCALL | code |
+-| 254 | src/kernel/procfile2.s | PRC_FILE_READ | code |
+-| 214 | src/kernel/procfile2.s | PRC_FILE_WR | code |
++| 253 | src/kernel/procfile2.s | PRC_FILE_READ | code |
++| 213 | src/kernel/procfile2.s | PRC_FILE_WR | code |
+ | 61 | src/kernel/procfile2.s | PRC_FDA_REC | code |
+ | 76 | src/kernel/procfile2.s | PRC_FDA_CHECK | code |
+ | 84 | src/kernel/procfile2.s | PRC_FDACTIONS | code |
+@@ -450,12 +451,12 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 34263 listing rows.  Ev
+ | 25 | src/kernel/procfile3.s | PRC_CLK_FETCH | code |
+ | 4 | src/kernel/procfile3.s | PRC_CLKBUF | storage |
+ | 5 | src/kernel/procfile3.s | PRC_TICKBUF | storage |
+-| 253 | src/kernel/procfile3.s | PRC_OPEN | code |
++| 251 | src/kernel/procfile3.s | PRC_OPEN | code |
+ | 30 | src/kernel/procfile3.s | PRDOP_RETFD | code |
+-| 43 | src/kernel/procfile3.s | PRC_CLOSE | code |
++| 42 | src/kernel/procfile3.s | PRC_CLOSE | code |
+ | 115 | src/kernel/procfile3.s | PRC_SETMARK | code |
+-| 170 | src/kernel/procfile3.s | PRC_GETMARK | code |
+-| 152 | src/kernel/procfile3.s | PRC_GETEOF | code |
++| 169 | src/kernel/procfile3.s | PRC_GETMARK | code |
++| 151 | src/kernel/procfile3.s | PRC_GETEOF | code |
+ | 87 | src/kernel/procfile3.s | PRC_SETEOF | code |
+ | 42 | src/kernel/procfile3.s | PRC_SETFI | code |
+ | 12 | src/kernel/procfile3.s | PRC_HALT | code |
+@@ -495,7 +496,7 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 34263 listing rows.  Ev
+ | 5 | src/kernel/vroot.s | VR_TOOLONG | code |
+ | 57 | src/kernel/vroot.s | VR_DEL | code |
+ | 7 | src/kernel/vroot.s | VR_XLATE_P | code |
+-| 97 | src/kernel/vroot.s | VR_XLATE | code |
++| 96 | src/kernel/vroot.s | VR_XLATE | code |
+ | 128 | src/kernel/vroot.s | VR_REV | code |
+ | 42 | src/kernel/vroot.s | PRC_VROOT | code |
+ | 1 | src/kernel/ultraterm.s | UT_PRESENT | storage |
+@@ -695,7 +696,7 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 34263 listing rows.  Ev
+ | 83 | src/kernel/tty4.s | VCS_BCROW | code |
+ | 1 | src/kernel/tty4.s | VCS_DIR | storage |
+ | 12 | src/kernel/tty4.s | TTY_ROW_SRC_A | code |
+-| 30 | src/kernel/tty4.s | TTY_STORE_Y | code |
++| 27 | src/kernel/tty4.s | TTY_STORE_Y | code |
+ | 35 | src/kernel/tty4.s | TTY_ROW_DST_A | code |
+ | 24 | src/kernel/tty4.s | VCS_RLO | data |
+ | 24 | src/kernel/tty4.s | VCS_RHI | data |
+@@ -887,14 +888,14 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 34263 listing rows.  Ev
+ | 13 | src/kernel/procspawn3.s | PRC_GFI_PATH | code |
+ | 22 | src/kernel/procspawn3.s | PRC_SET_ENTRY | code |
+ | 58 | src/kernel/procspawn3.s | PSTG_ARGV | code |
+-| 92 | src/kernel/procspawn3.s | PSTG_LIST | code |
+-| 82 | src/kernel/procspawn2.s | PMEAS_ARG | code |
+-| 149 | src/kernel/procspawn2.s | PSTG_ONE_ARG | code |
+-| 64 | src/kernel/procspawn2.s | PSTG_ENV | code |
++| 91 | src/kernel/procspawn3.s | PSTG_LIST | code |
++| 81 | src/kernel/procspawn2.s | PMEAS_ARG | code |
++| 148 | src/kernel/procspawn2.s | PSTG_ONE_ARG | code |
++| 63 | src/kernel/procspawn2.s | PSTG_ENV | code |
+ | 44 | src/kernel/procspawn2.s | PSTG_TO_CHILD | code |
+ | 7 | src/kernel/procspawn2.s | PRC_STOP_SWP | code |
+ | 3 | src/kernel/procspawn2.s | PRC_INTR_SWP | code |
+-| 241 | src/kernel/procspawn2.s | PRC_FG_SWP | code |
++| 238 | src/kernel/procspawn2.s | PRC_FG_SWP | code |
+ | 1 | src/kernel/procspawn2.s | PRC_INTR_PAR | storage |
+ | 1 | src/kernel/procspawn2.s | PRC_SWP_MODE | storage |
+ | 1 | src/kernel/procspawn2.s | PRC_SWP_CON | storage |
+@@ -903,7 +904,7 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 34263 listing rows.  Ev
+ | 35 | src/kernel/procspawn2.s | PRC_FG_LOAD | code |
+ | 43 | src/kernel/procspawn2.s | PRC_FG_HAS | code |
+ | 43 | src/kernel/procspawn2.s | PRC_FG_SCRUB | code |
+-| 143 | src/kernel/procspawn2.s | PRC_TCSETFG | code |
++| 140 | src/kernel/procspawn2.s | PRC_TCSETFG | code |
+ | 4 | src/kernel/procspawn2.s | PRC_FG_SET | storage |
+ | 1 | src/kernel/procspawn2.s | PRC_FG_DEPTH | storage |
+ | 1 | src/kernel/procspawn2.s | PTF_CON | storage |
+@@ -919,7 +920,7 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 34263 listing rows.  Ev
+ | 11 | src/kernel/procsig.s | PRC_SIGWRB | code |
+ | 84 | src/kernel/procsig.s | PRC_SIG_SND | code |
+ | 26 | src/kernel/procsig.s | PRC_SIG_TST | code |
+-| 22 | src/kernel/procsig.s | PRC_SIG_ZRO | code |
++| 19 | src/kernel/procsig.s | PRC_SIG_ZRO | code |
+ | 59 | src/kernel/procsig.s | PRC_SIG_INH | code |
+ | 1 | src/kernel/procsig.s | PSG_PID | storage |
+ | 1 | src/kernel/procsig.s | PSG_TGT | storage |
+@@ -945,11 +946,11 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 34263 listing rows.  Ev
+ | 40 | src/kernel/procfd.s | PRC_PCK_CHUNK | code |
+ | 58 | src/kernel/procfd.s | PADV_FL_PTRS | code |
+ | 58 | src/kernel/procfd.s | PADV_WR_PTRS | code |
+-| 21 | src/kernel/procfd.s | PPCB_WR_BYTE | code |
++| 18 | src/kernel/procfd.s | PPCB_WR_BYTE | code |
+ | 20 | src/kernel/procfd.s | PPCB_WR_PAR | code |
+ | 16 | src/kernel/procfd.s | PRDPAR_FIELD | code |
+-| 24 | src/kernel/procfd.s | PRC_GET_FDOBJ | code |
+-| 25 | src/kernel/procfd.s | PRC_SET_FDOBJ | code |
++| 22 | src/kernel/procfd.s | PRC_GET_FDOBJ | code |
++| 22 | src/kernel/procfd.s | PRC_SET_FDOBJ | code |
+ | 28 | src/kernel/procfd.s | PRC_CUR_FDOBJ | code |
+ | 33 | src/kernel/procfd.s | PRC_FND_FR_FD | code |
+ | 25 | src/kernel/procfd.s | PCLS_ONE_FD | code |
+@@ -965,7 +966,7 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 34263 listing rows.  Ev
+ | 49 | src/kernel/procfd2.s | PALOBJ_FILE | code |
+ | 43 | src/kernel/procfd2.s | PRC_INC_OBJ_A | code |
+ | 203 | src/kernel/procfd2.s | PRC_DEC_OBJ | code |
+-| 52 | src/kernel/procfd2.s | PRC_ALLC_IBF | code |
++| 50 | src/kernel/procfd2.s | PRC_ALLC_IBF | code |
+ | 15 | src/kernel/procfd2.s | PRC_FR_IBF_A | code |
+ | 29 | src/kernel/procfd2.s | PRC_OFT_SLOTP | code |
+ | 110 | src/kernel/procfd2.s | PRC_CANONPATH | code |
+@@ -973,23 +974,23 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 34263 listing rows.  Ev
+ | 57 | src/kernel/procfd2.s | PRC_OFT_SETP | code |
+ | 17 | src/kernel/procfd2.s | PRC_OFT_REF | code |
+ | 31 | src/kernel/procfd2.s | PRC_OFT_RES | code |
+-| 40 | src/kernel/procfd2.s | PRC_ROACQ | code |
++| 38 | src/kernel/procfd2.s | PRC_ROACQ | code |
+ | 10 | src/kernel/procfd2.s | PRC_ROSAVE | code |
+ | 17 | src/kernel/procfd2.s | PRC_OFT_REFW | code |
+-| 72 | src/kernel/procfd2.s | PRC_APPSEEK | code |
++| 70 | src/kernel/procfd2.s | PRC_APPSEEK | code |
+ | 29 | src/kernel/procfd2.s | PRC_MARK_SAVE | code |
+ | 21 | src/kernel/procfd2.s | PRC_MARK_LOAD | code |
+ | 135 | src/kernel/procfd2.s | PRC_UNPARK | code |
+ | 57 | src/kernel/procfd2.s | PRC_ROMATES | code |
+ | 146 | src/kernel/procfd2.s | PRC_PARK_ONE | code |
+-| 12 | src/kernel/procfd2.s | PRC_FILE_BUSY | code |
++| 11 | src/kernel/procfd2.s | PRC_FILE_BUSY | code |
+ | 13 | src/kernel/procfd2.s | PRC_FILE_FIND | code |
+ | 53 | src/kernel/procfd2.s | PRC_FIND_FROM | code |
+ | 85 | src/kernel/procfd2.s | PRC_ANCESTBSY | code |
+ | 9 | src/kernel/procfd2.s | PRC_IBF_HI_A | code |
+ | 13 | src/kernel/procfd2.s | PCLS_RAWREF_A | code |
+ | 14 | src/kernel/procfd2.s | PRC_FLUSH_A | code |
+-| 10 | src/kernel/procfd2.s | PRC_RET_MLI_A | code |
++| 9 | src/kernel/procfd2.s | PRC_RET_MLI_A | code |
+ | 14 | src/kernel/procmli.s | PMLI_CRT_CALL | code |
+ | 3 | src/kernel/procmli.s | PMLI_CRT_CALL | data |
+ | 14 | src/kernel/procmli.s | PMLI_RNM_CALL | code |
+@@ -1153,11 +1154,9 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 34263 listing rows.  Ev
+ | 2 | src/kernel/procdev.s | CSEG_SA_TRAMP | data |
+ | 8 | src/kernel/procdev.s | CSEG_RN_TRAMP | code |
+ | 2 | src/kernel/procdev.s | CSEG_RN_TRAMP | data |
+-| 8 | src/kernel/procdev.s | CSEG_SF_TRAMP | code |
+-| 2 | src/kernel/procdev.s | CSEG_SF_TRAMP | data |
+-| 8 | src/kernel/procdev.s | CSEG_LK_TRAMP | code |
+-| 2 | src/kernel/procdev.s | CSEG_LK_TRAMP | data |
+-| 3 | src/kernel/procdev.s | CSEG_REFUSE | code |
++| 5 | src/kernel/procdev.s | CSEG_REFUSE | code |
++| 65 | src/kernel/procdev.s | CSEG_SF | code |
++| 89 | src/kernel/procdev.s | CSEG_LK | code |
+ | 14 | src/kernel/procdev.s | VFS_PROBE | code |
+ | 2 | src/kernel/procdev.s | VFS_PROBE | data |
+ | 39 | src/kernel/procdev.s | KSEG_LD3 | code |
+@@ -1341,14 +1340,14 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 34263 listing rows.  Ev
+ | 69 | src/kernel/kdevblk.s | PCASE_MASK | code |
+ | 19 | src/kernel/cutstage.s | CSEG_STAGE | code |
+ 
+-## Section cseg: 811 B
++## Section cseg: 657 B
+ 
+ ### by kind
+ 
+ | kind | bytes | share |
+ |---|---:|---:|
+-| code | 795 | 98.0% |
+-| data | 16 | 2.0% |
++| code | 641 | 97.6% |
++| data | 16 | 2.4% |
+ | storage | 0 | 0.0% |
+ | pad | 0 | 0.0% |
+ 
+@@ -1356,13 +1355,13 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 34263 listing rows.  Ev
+ 
+ | family | members | bytes | share |
+ |---|---|---:|---:|
+-| other kernel | every other src/kernel module | 811 | 100.0% |
++| other kernel | every other src/kernel module | 657 | 100.0% |
+ 
+ ### by module
+ 
+ | module | bytes | code | data | storage | pad |
+ |---|---:|---:|---:|---:|---:|
+-| src/kernel/cutseg.s | 811 | 795 | 16 | 0 | 0 |
++| src/kernel/cutseg.s | 657 | 641 | 16 | 0 | 0 |
+ 
+ ### by label (listing order)
+ 
+@@ -1379,8 +1378,6 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 34263 listing rows.  Ev
+ | 11 | src/kernel/cutseg.s | CSEG_MNTPFX | data |
+ | 106 | src/kernel/cutseg.s | CSEG_SA | code |
+ | 89 | src/kernel/cutseg.s | CSEG_RN | code |
+-| 65 | src/kernel/cutseg.s | CSEG_SF | code |
+-| 89 | src/kernel/cutseg.s | CSEG_LK | code |
+ | 1 | src/kernel/cutseg.s | CSEG_MAGIC_HI | data |
+ | 1 | src/kernel/cutseg.s | CSEG_MAGIC_LO | data |
+ | 1 | src/kernel/cutseg.s | CSEG_TAIL_HI | data |
+-- 
+2.53.0
+
+
+From b2cb73ee19a41deda8b0fbebfe054c11e42ef6cd Mon Sep 17 00:00:00 2001
+From: wozix-maintainer <maintainer@wozix.invalid>
+Date: Wed, 9 Dec 2026 18:30:14 -0600
+Subject: [PATCH 15/15] gates: drop stale 34/35 TRAMP dupes, wrap sched comment
+ (A2-747)
+
+check-modules: CSEG_SF_TRAMP/CSEG_LK_TRAMP no longer multiply defined (A2-747 deleted the trampolines; CSEG_SF/LK real/stub split unchanged). sched.s comment line was 66 chars > Merlin 64-char limit; wrapped. Comment/script only -- no SYSTEM bytes change (verified by identical rebuild sha).
+---
+ scripts/check_modules.py | 6 +++---
+ src/kernel/sched.s       | 2 +-
+ 2 files changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/scripts/check_modules.py b/scripts/check_modules.py
+index aceb089..c464867 100644
+--- a/scripts/check_modules.py
++++ b/scripts/check_modules.py
+@@ -176,10 +176,10 @@ KNOWN_DUPLICATES = {
+     # must resolve in every image that puts the shared table).
+     # A2-739: kdisp vectors at the flat CSEG_SF_TRAMP/CSEG_LK_TRAMP
+     # guards (procdev.s); the stub twins below stay CSEG_SF/LK.
++    # A2-747: the 34/35 trampolines are DELETED -- bodies run
++    # flat in procdev.s via the VFS_PROBE gate, so no TRAMP
++    # labels remain anywhere (entries removed from this list).
+     'CSEG_SF', 'CSEG_LK',
+-    # A2-739: the flat 34/35 guard trampolines -- real in
+-    # procdev.s, refusal twins in procdevs.s, same split.
+-    'CSEG_SF_TRAMP', 'CSEG_LK_TRAMP',
+     # lab patch 0024 (A2-721): CSEG_CLSA (VFS raw close) --
+     # PCLS_RAWREF_A's tag dispatch (procfd2.s, universal) needs
+     # the name in stub images, which never hold a VFS fd.
+diff --git a/src/kernel/sched.s b/src/kernel/sched.s
+index 902c42a..dede3f4 100644
+--- a/src/kernel/sched.s
++++ b/src/kernel/sched.s
+@@ -246,7 +246,7 @@ SCH_INIT  stz   RUNQ_HEAD
+             sta   K_STOP_HOOK+1              ;PRC_STOP_SWP
+ 
+             jsr   PCB_ANX_ON                 ;annex is always
+-                                             ;bank 0; only WRITING
++                                             ;bank 0 write-only
+                                              ;PCB_STATE here
+             ldx   #0                          ;X = pid under
+                                               ;init, 0..47 --
 -- 
 2.53.0
 

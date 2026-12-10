@@ -1,0 +1,643 @@
+From e9b7d2e3777db195cf3db9b58d5f82f3b8496b20 Mon Sep 17 00:00:00 2001
+From: A2-708 review <review@wozix.invalid>
+Date: Wed, 9 Dec 2026 14:28:21 -0600
+Subject: [PATCH] VFS: STATFS + LINK opcodes, cache slot trade (A2-726)
+
+VFS_STATFS (0x10): mx_statfs fills the fixed 28-byte mx_statfs_t
+(total/free blocks+inodes counted over the allocators' bitmap
+ranges with irq gaps every 64 bits, block_size, s_state,
+first_data_zone); RO mounts included. total-free matches
+fsck.minix used counts exactly.
+
+VFS_LINK (0x11): mx_link via rw_prep_parent + rw_dir_add; strict
+A2-681 order (nlinks++ durable via rw_write_inode's flush before
+the dirent, rollback on dir_add failure); EROFS/ENOENT/EISDIR/
+EEXIST/EINVAL(overflow) rejections. Crash-oracle LINK steps cut
+through it (184 cuts, 0 corruption; skew = cleanable leak class).
+
+Headroom: STATFS+LINK cost ~2.6 KiB at handler scale, over the
+2327 B free left by 0013. Funded by MX_CACHE_SLOTS 4 -> 3 (one
+1 KiB slot; sim/p13 override to 1 regardless; RO wrap test hot set
+sized slots-1), MX_STAGE_SIZE 512 -> 256 resident staging, and
+mx_flush_slot noinline (single copy). End AEB9 -> B3B8, 1048 B
+free below B7D0; handlers 18/18; READ_1K -0.1%, WRITE_1K +2.4%
+vs 0013; sim stack 2015 B (ramdisk 24 -> 22 blocks, PATH_MAX 12),
+p13 stack 2985 B (ramdisk 22, PATH_MAX 8).
+
+SYMLINK/READLINK measured at 3265 B as built (cores inlined into
+handlers + 256 B staging): over the 1108 B available above the
+1000 B floor, so deferred to a follow-up reclaim patch per the
+brief's conditional. B59IMG e2e overflow 1129 -> 3696 B
+(pre-existing MAIN overflow, Flash-owned).
+---
+ os/maux/vfs/minix_ro.c             | 69 ++++++++++++++++++++++++++++--
+ os/maux/vfs/minix_ro.h             | 24 ++++++++++-
+ os/maux/vfs/minix_ro_host_test.c   |  8 ++--
+ os/maux/vfs/minix_rw.c             | 45 +++++++++++++++++++
+ os/maux/vfs/minix_rw.h             |  8 ++++
+ os/maux/vfs/sim/vfs_crash_oracle.c | 35 ++++++++++++++-
+ os/maux/vfs/sim/vfs_sim_main.c     | 28 ++++++++++++
+ os/maux/vfs/vfs_disp.c             | 36 ++++++++++++++++
+ os/maux/vfs/vfs_disp.h             |  4 +-
+ os/maux/vfs/vfs_disp_host_test.c   | 62 +++++++++++++++++++++++++++
+ scripts/test-m7-bank59-link.sh     |  4 +-
+ scripts/test-m7-p13-interleave.sh  |  7 +--
+ scripts/test-minix-vfs-disp.sh     |  4 +-
+ scripts/test-minix-vfs-sim.sh      | 11 +++--
+ 14 files changed, 323 insertions(+), 22 deletions(-)
+
+diff --git a/os/maux/vfs/minix_ro.c b/os/maux/vfs/minix_ro.c
+index 218e180..5715889 100644
+--- a/os/maux/vfs/minix_ro.c
++++ b/os/maux/vfs/minix_ro.c
+@@ -71,8 +71,7 @@ static void wr32(uint8_t *p, uint32_t v)
+ /* Flush one dirty slot via the pair-write ordering rule (2z, then 2z+1). */
+ /* A2-632 (from the A2-625 proposal): always inline -- one hardware-stack frame (6 B) less on
+  * the write path's evict -> write-back -> SmartPort chain. */
+-static inline __attribute__((always_inline))
+-int mx_flush_slot(mx_fs_t *fs, mx_cache_slot_t *s)
++static __attribute__((noinline)) int mx_flush_slot(mx_fs_t *fs, mx_cache_slot_t *s)
+ {
+     if (!s->valid || !s->dirty)
+         return MX_OK;
+@@ -254,6 +253,69 @@ int mx_mount(mx_fs_t *fs, mx_read_blk512_fn read_fn, void *ctx, uint32_t dev_blo
+     return MX_OK;
+ }
+ 
++/* Count clear bits [1..nbits] of the bitmap whose zone 0 sits at
++ * map_zone0 (A2-726). Bit n lives at byte (n>>3), bit (n&7) of bitmap
++ * zone (n>>13) — the rw_bit_alloc layout. mx_irq_gap() every 64 bits,
++ * as in the allocators, bounds the masked stretch. */
++static __attribute__((noinline)) int mx_count_free(mx_fs_t *fs, uint32_t map_zone0, uint32_t nbits,
++                         uint32_t *out)
++{
++    const uint8_t *m = (const uint8_t *)0;
++    uint32_t n = 1, count = 0, cur_zone = 0xFFFFFFFFu;
++    while (n <= nbits) {
++        uint32_t zi = n >> 13; /* 8192 bits per 1 KiB bitmap zone */
++        if (zi != cur_zone) {
++            m = mx_cache_get(fs, map_zone0 + zi);
++            if (!m)
++                return MX_EIO;
++            cur_zone = zi;
++        }
++        if (!(m[(n >> 3) & 1023u] & (uint8_t)(1u << (n & 7u))))
++            ++count;
++        ++n;
++        if (!(n & 0x3Fu))
++            mx_irq_gap();
++    }
++    *out = count;
++    return MX_OK;
++}
++
++static uint32_t mx_bitmap_max(uint32_t total, uint32_t bits)
++{
++    if (bits > 0 && total >= bits)
++        return bits - 1u;
++    return total;
++}
++
++int mx_statfs(mx_fs_t *fs, mx_statfs_t *out)
++{
++    uint32_t max_i, max_z;
++    int e;
++    if (!fs || !out)
++        return MX_EINVAL;
++    /* Same allocatable ranges the allocators cap at (minix_rw.c):
++     * inodes [1..s_ninodes], zones [1..s_zones - s_firstdatazone],
++     * each capped below the bitmap capacity. Bit 0 is reserved and
++     * padding bits above max are marked used by mkfs, so clear-bit
++     * counts over these ranges are the fsck free counts. */
++    max_i = mx_bitmap_max(fs->s_ninodes, fs->imap_bits);
++    max_z = mx_bitmap_max(fs->s_zones - fs->s_firstdatazone, fs->zmap_bits);
++    e = mx_count_free(fs, (uint32_t)2, max_i, &out->free_inodes);
++    if (e != MX_OK)
++        return e;
++    e = mx_count_free(fs, (uint32_t)2 + (uint32_t)fs->s_imap_blocks,
++                      max_z, &out->free_blocks);
++    if (e != MX_OK)
++        return e;
++    out->total_blocks = fs->s_zones;
++    out->total_inodes = fs->s_ninodes;
++    out->block_size = (uint16_t)MX_ZONE_SIZE;
++    out->s_state = fs->s_state;
++    out->first_data_zone = fs->s_firstdatazone;
++    out->reserved = 0;
++    return MX_OK;
++}
++
+ int mx_read_inode(mx_fs_t *fs, uint16_t ino, mx_inode_t *out)
+ {
+     uint32_t zoff, off;
+@@ -598,8 +660,7 @@ int mx_dir_scan(mx_fs_t *fs, const mx_inode_t *dir, const char *name, unsigned n
+ 
+ /* A2-614 proposal: always inline (one hardware-stack frame less, 6 B, on the
+  * lookup -> block-read path that the SmartPort firmware IRQ lands in). */
+-static inline __attribute__((always_inline))
+-int mx_dir_lookup(mx_fs_t *fs, const mx_inode_t *dir, const char *name,
++static inline int mx_dir_lookup(mx_fs_t *fs, const mx_inode_t *dir, const char *name,
+                          unsigned nlen, uint16_t *ino_out, mx_inode_t *inode_out)
+ {
+     uint16_t ino = 0;
+diff --git a/os/maux/vfs/minix_ro.h b/os/maux/vfs/minix_ro.h
+index 950b023..2f24859 100644
+--- a/os/maux/vfs/minix_ro.h
++++ b/os/maux/vfs/minix_ro.h
+@@ -25,7 +25,7 @@
+ #define MX_DIRECT_ZONES 7u
+ #define MX_INDIRECT_PER 256u         /* 1024 / 4 */
+ #ifndef MX_CACHE_SLOTS
+-#define MX_CACHE_SLOTS  4u           /* 4 x 1 KiB = 4 KiB embedded, no heap */
++#define MX_CACHE_SLOTS  3u           /* 3 x 1 KiB embedded (A2-726: was 4; one slot traded for STATFS/LINK headroom -- sim/p13 builds override to 1) */
+ #endif
+ 
+ #define MX_IFMT  0170000u
+@@ -155,6 +155,28 @@ int mx_zone_slot(mx_fs_t *fs, mx_inode_t *in, uint32_t block, int mut,
+ /* Zone allocator entry for the write walk (minix_rw.c): first-fit. */
+ uint32_t mx_alloc_zone_for_slot(mx_fs_t *fs);
+ 
++/* Fixed 28-byte little-endian statfs block (A2-726, VFS_STATFS 0x10;
++ * the brief's eight fields sum to 28 B).
++ * total == s_zones / s_ninodes; free == clear bitmap bits over the
++ * allocatable ranges [1..max] (the same caps the allocators use), so
++ * total - free matches fsck.minix "used" counts exactly. */
++typedef struct {
++    uint32_t total_blocks;
++    uint32_t free_blocks;
++    uint32_t total_inodes;
++    uint32_t free_inodes;
++    uint16_t block_size;
++    uint16_t s_state;
++    uint32_t first_data_zone;
++    uint32_t reserved;
++} mx_statfs_t;
++
++typedef char mx_statfs_size_assert[(sizeof(mx_statfs_t) == 28) ? 1 : -1];
++
++/* Fill *out from the superblock + bitmaps (RO mounts included).
++ * Returns MX_OK / MX_EINVAL / MX_EIO. */
++int mx_statfs(mx_fs_t *fs, mx_statfs_t *out);
++
+ /* 0 = hole (allowed); otherwise true iff z is in [s_firstdatazone, s_zones). */
+ int mx_zone_valid(const mx_fs_t *fs, uint32_t z);
+ 
+diff --git a/os/maux/vfs/minix_ro_host_test.c b/os/maux/vfs/minix_ro_host_test.c
+index 40ce053..faa770e 100644
+--- a/os/maux/vfs/minix_ro_host_test.c
++++ b/os/maux/vfs/minix_ro_host_test.c
+@@ -346,19 +346,21 @@ static void check_lookup_edges(mx_fs_t *fs)
+ /* A2-552 Fix 4: with all valid cache slots at age 0xFF, mx_pick_victim must
+  * still choose a victim (<=) rather than return -1. */
+ /* A2-622 (A2-616 N-a): the zone cache's LRU across the 8-bit age wrap.
+- * Three hot zones (an inode zone and two index zones in a big read) plus a
++ * Hot zones (an inode zone and index zones in a big read) plus a
+  * stream of cold data zones: after the first pass every hot touch must hit
+  * and every cold touch must miss exactly once, for far more than 256
+  * touches. Before A2-609's mx_touch the ages wrapped every 256 touches, the
+  * just-touched hot slot became the next victim and hot zones started to
+- * miss. */
++ * miss. A2-726: the resident cache dropped to 3 slots, so the hot set
++ * here is 2 zones and the third slot is the cold-stream absorber --
++ * the wrap property under test is unchanged. */
+ static void check_cache_wrap(const char *img)
+ {
+     mx_fs_t fs;
+     blkctx_t ctx;
+     /* 5 touches per iteration: 256 is not a multiple of 5, so the hot
+      * stamps straddle every wrap (a period dividing 256 never would). */
+-    const uint32_t hot[4] = { 2, 3, 4, 2 };
++    const uint32_t hot[4] = { 2, 3, 2, 3 };
+     unsigned it, k, hot_miss = 0, cold_extra = 0;
+     if (open_mount(&fs, &ctx, img, 0) != MX_OK) { CHECK(0, "wrap: mount"); return; }
+     for (k = 0; k < 3; ++k)
+diff --git a/os/maux/vfs/minix_rw.c b/os/maux/vfs/minix_rw.c
+index 79c3ecc..434e436 100644
+--- a/os/maux/vfs/minix_rw.c
++++ b/os/maux/vfs/minix_rw.c
+@@ -1116,6 +1116,51 @@ int mx_rename(mx_fs_t *fs, const char *old_path, const char *new_path)
+     return MX_OK;
+ }
+ 
++/* Hard link (A2-726, VFS_LINK 0x11): a second dirent for an existing
++ * non-directory inode. Strict A2-681 order: the incremented link
++ * count is durable (rw_write_inode + flush) BEFORE the new dirent
++ * lands; a cut in between leaves nlinks one too high with the single
++ * existing name still resolving (the accepted fixable-skew class,
++ * never dangling). A rw_dir_add failure rolls the count back. */
++int mx_link(mx_fs_t *fs, const char *old_path, const char *new_path)
++{
++    char parent[RW_PATH_MAX], name[MX_NAME_MAX + 1];
++    uint16_t pino = 0, oino = 0, xino = 0;
++    mx_inode_t oi, tmp;
++    int e;
++
++    /* Dirty-mark + split NEW + parent lookup/is-dir (rw_prep_parent;
++     * its ENOENT precedes the old-path ENOENT — same code). */
++    e = rw_prep_parent(fs, new_path, parent, sizeof parent, name, sizeof name,
++                       &pino);
++    if (e)
++        return e;
++    e = mx_lookup(fs, old_path, &oino, &oi);
++    if (e)
++        return e;
++    if (mx_is_dir(&oi))
++        return MX_EISDIR; /* directories cannot be hard-linked */
++    if (oi.nlinks == 65535u)
++        return MX_EINVAL; /* link-count overflow */
++    if (mx_lookup(fs, new_path, &xino, &tmp) == MX_OK)
++        return MX_EEXIST;
++    oi.nlinks = (uint16_t)(oi.nlinks + 1u);
++    /* rw_write_inode ends in mx_flush: the count is durable here,
++     * before the dirent lands (the A2-681 program-order barrier). */
++    if (rw_write_inode(fs, oino, &oi) != MX_OK)
++        return MX_EIO;
++    e = rw_dir_add(fs, pino, name, oino);
++    if (e) {
++        /* Roll back the link count before reporting the failure
++         * (rw_write_inode flushes, as above). */
++        oi.nlinks = (uint16_t)(oi.nlinks - 1u);
++        (void)rw_write_inode(fs, oino, &oi);
++        return e;
++    }
++    /* rw_dir_add's mx_write ends in mx_flush: the dirent is durable. */
++    return MX_OK;
++}
++
+ int mx_sync(mx_fs_t *fs)
+ {
+     uint8_t *sb;
+diff --git a/os/maux/vfs/minix_rw.h b/os/maux/vfs/minix_rw.h
+index 8fceef1..f08d492 100644
+--- a/os/maux/vfs/minix_rw.h
++++ b/os/maux/vfs/minix_rw.h
+@@ -58,6 +58,14 @@ int mx_rmdir(mx_fs_t *fs, const char *path);
+  * MX_EINVAL. Identical source and target (same inode) is a no-op MX_OK. */
+ int mx_rename(mx_fs_t *fs, const char *old_path, const char *new_path);
+ 
++/* Hard link (A2-726): second dirent for an existing non-directory
++ * inode. Order: dirty-mark, lookups, nlinks++ durable, then dir_add
++ * durable (rollback on failure). MX_EROFS / MX_ENOENT / MX_EISDIR
++ * (dir target) / MX_EEXIST / MX_EINVAL (nlinks overflow) / MX_EIO. */
++int mx_link(mx_fs_t *fs, const char *old_path, const char *new_path);
++
++
++
+ /* Flush every dirty zone and mark the superblock clean (s_state = 1). */
+ int mx_sync(mx_fs_t *fs);
+ int mx_set_gid(mx_fs_t *fs, uint16_t ino, uint16_t gid); /* A2-625 */
+diff --git a/os/maux/vfs/sim/vfs_crash_oracle.c b/os/maux/vfs/sim/vfs_crash_oracle.c
+index c1f46df..2e10235 100644
+--- a/os/maux/vfs/sim/vfs_crash_oracle.c
++++ b/os/maux/vfs/sim/vfs_crash_oracle.c
+@@ -106,8 +106,8 @@ int main(int argc, char **argv)
+         wbuf[i] = (uint8_t)((i * 7u + 3u) & 0xFFu);
+ 
+     /* MKDIR + CREATE + WRITE 2 KiB + SETATTR + cross-dir RENAME +
+-     * overwrite RENAME + same-dir RENAME + TRUNC to 512 B + UNLINK +
+-     * RMDIR. Abort on cut. */
++     * overwrite RENAME + same-dir RENAME + LINK/UNLINK-retain +
++     * STATFS + TRUNC to 512 B + UNLINK + RMDIR. Abort on cut. */
+     STEP(mx_mkdir(&fs, "/sub", 0755u, &t));
+     STEP(mx_create(&fs, "/c.bin", 0644u, &ino));
+     if (!cut_hit) {
+@@ -141,6 +141,37 @@ int main(int argc, char **argv)
+             g_bad = 1;
+         }
+     }
++    /* A2-726: hard LINK + unlink-one-retains, under cuts. A cut
++     * between the durable nlinks++ and the dirent leaves a fixable
++     * link-count skew (oracle's accepted leak class), never dangling. */
++    STEP(mx_link(&fs, "/f.bin", "/g.bin"));
++    if (!cut_hit) {
++        e = mx_lookup(&fs, "/g.bin", &t, &ti);
++        if ((e != MX_OK || ti.nlinks != 2 || ti.size != sizeof wbuf) && !cut_hit) {
++            fprintf(stderr, "oracle: link verify rc=%d nlinks=%u size=%u (k=%u)\n",
++                    e, ti.nlinks, ti.size, cut_k);
++            g_bad = 1;
++        }
++    }
++    STEP(mx_unlink(&fs, "/g.bin"));
++    if (!cut_hit) {
++        e = mx_lookup(&fs, "/f.bin", &t, &ti);
++        if ((e != MX_OK || ti.nlinks != 1 || ti.size != sizeof wbuf) && !cut_hit) {
++            fprintf(stderr, "oracle: link-retain verify rc=%d nlinks=%u (k=%u)\n",
++                    e, ti.nlinks, cut_k);
++            g_bad = 1;
++        }
++    }
++    /* A2-726: STATFS sanity (read-only core; totals track the sb). */
++    {
++        mx_statfs_t sfs;
++        STEP(mx_statfs(&fs, &sfs));
++        if (!cut_hit && (sfs.total_blocks != fs.s_zones ||
++                        sfs.total_inodes != fs.s_ninodes || sfs.block_size != 1024)) {
++            fprintf(stderr, "oracle: statfs mismatch (k=%u)\n", cut_k);
++            g_bad = 1;
++        }
++    }
+     if (!cut_hit) {
+         e = mx_truncate(&fs, ino, 512u);
+         if (e != MX_OK && !cut_hit) {
+diff --git a/os/maux/vfs/sim/vfs_sim_main.c b/os/maux/vfs/sim/vfs_sim_main.c
+index 872d36e..c2ce570 100644
+--- a/os/maux/vfs/sim/vfs_sim_main.c
++++ b/os/maux/vfs/sim/vfs_sim_main.c
+@@ -464,6 +464,34 @@ int main(void)
+     mb16(&m, MXM_PTR1, P_H);
+     chk(mx_vfs_dispatch(&g_state, &m) == 0x00, "UNLINK /bin/h");
+ 
++    /* A2-726: STATFS (0x10) + LINK (0x11) via the mailbox. /bin/g is
++     * free again (renamed to /bin/h and unlinked above). */
++    op(&m, VFS_STATFS);
++    mb16(&m, MXM_BUF, DATA);
++    ok = (mx_vfs_dispatch(&g_state, &m) == 0x00);
++    {
++        uint8_t *g = guest + (DATA - GUEST_BASE);
++        uint32_t tb = (uint32_t)g[0] | ((uint32_t)g[1] << 8) | ((uint32_t)g[2] << 16) | ((uint32_t)g[3] << 24);
++        ok = ok && tb == g_state.fs.s_zones &&
++             ((uint16_t)g[16] | ((uint16_t)g[17] << 8)) == 1024;
++    }
++    chk(ok, "STATFS totals");
++    op(&m, VFS_LINK);
++    mb16(&m, MXM_PTR1, P_F);
++    mb16(&m, MXM_PTR2, P_G);
++    chk(mx_vfs_dispatch(&g_state, &m) == 0x00, "LINK /bin/f -> /bin/g");
++    op(&m, VFS_STAT);
++    mb16(&m, MXM_PTR1, P_G);
++    ok = (mx_vfs_dispatch(&g_state, &m) == 0x00 && m.b[MXM_NLINK] == 2 && mbget32(&m, MXM_D0) == 2048u);
++    chk(ok, "STAT linked g");
++    op(&m, VFS_UNLINK);
++    mb16(&m, MXM_PTR1, P_G);
++    chk(mx_vfs_dispatch(&g_state, &m) == 0x00, "UNLINK linked g");
++    op(&m, VFS_STAT);
++    mb16(&m, MXM_PTR1, P_F);
++    ok = (mx_vfs_dispatch(&g_state, &m) == 0x00 && m.b[MXM_NLINK] == 1 && mbget32(&m, MXM_D0) == 2048u);
++    chk(ok, "STAT f retained");
++
+     /* empty dir: MKDIR + RMDIR /bin/sub */
+     op(&m, VFS_MKDIR);
+     mb16(&m, MXM_PTR1, P_SUB);
+diff --git a/os/maux/vfs/vfs_disp.c b/os/maux/vfs/vfs_disp.c
+index 22119c1..5e423da 100644
+--- a/os/maux/vfs/vfs_disp.c
++++ b/os/maux/vfs/vfs_disp.c
+@@ -445,6 +445,40 @@ static MX_RETAIN uint8_t op_trunc(mx_vfs_state_t *st, mx_mbox_t *m)
+     return 0x00u;
+ }
+ 
++/* VFS_STATFS (0x10, A2-726): 24-byte mx_statfs_t to MXM_BUF. Works on
++ * RO mounts too (read-only core); buffer must be non-zero and the
++ * whole block must not wrap past $FFFF (copy hooks range-check). */
++static MX_RETAIN uint8_t op_statfs(mx_vfs_state_t *st, mx_mbox_t *m)
++{
++    mx_statfs_t sfs;
++    uint16_t guest = mxm_get16(m, MXM_BUF), gend;
++    int e;
++    if (!st->copy_out)
++        return 0x53u;
++    /* Validate the whole block fits below $10000 (gend is only the
++     * wrap check; the copy itself goes to the guest base). */
++    if (!guest || mxm_gaddr(guest, (uint32_t)sizeof(mx_statfs_t) - 1u, &gend) != 0)
++        return 0x53u;
++    e = mx_statfs(&st->fs, &sfs);
++    if (e != MX_OK)
++        return mx_vfs_err(e);
++    if (st->copy_out(st->copy_ctx, guest, &sfs, (uint16_t)sizeof(mx_statfs_t)) != 0)
++        return 0x53u;
++    return 0x00u;
++}
++
++/* VFS_LINK (0x11, A2-726): PTR1 = old path, PTR2 = new path. */
++static MX_RETAIN uint8_t op_link(mx_vfs_state_t *st, mx_mbox_t *m)
++{
++    if (!st->rw)
++        return 0xEFu;
++    if (mxm_path(st, mxm_get16(m, MXM_PTR1), mx_path1) != MX_OK)
++        return 0x53u;
++    if (mxm_path(st, mxm_get16(m, MXM_PTR2), mx_path2) != MX_OK)
++        return 0x53u;
++    return mx_vfs_err(mx_link(&st->fs, mx_path1, mx_path2));
++}
++
+ static MX_RETAIN uint8_t op_sync(mx_vfs_state_t *st, mx_mbox_t *m)
+ {
+     (void)m;
+@@ -473,6 +507,8 @@ MX_RETAIN uint8_t mx_vfs_dispatch(mx_vfs_state_t *st, mx_mbox_t *m)
+     case VFS_SYNC:   return op_sync(st, m);
+     case VFS_SEEK:   return op_seek(st, m);
+     case VFS_SETATTR: return op_setattr(st, m);
++    case VFS_STATFS: return op_statfs(st, m);
++    case VFS_LINK:   return op_link(st, m);
+     default:         return 0x53u;
+     }
+ }
+diff --git a/os/maux/vfs/vfs_disp.h b/os/maux/vfs/vfs_disp.h
+index dd15667..5502247 100644
+--- a/os/maux/vfs/vfs_disp.h
++++ b/os/maux/vfs/vfs_disp.h
+@@ -44,7 +44,7 @@
+ #define MX_PATH_MAX 256u        /* max guest path length, excluding the NUL */
+ #endif
+ #ifndef MX_STAGE_SIZE           /* A2-681: the p13 mos-sim build overrides it */
+-#define MX_STAGE_SIZE 512u      /* cross-bank data staging = one SmartPort block */
++#define MX_STAGE_SIZE 256u      /* cross-bank staging (A2-726: was 512; chunking is transparent) */
+ #endif
+ 
+ /* opcodes */
+@@ -63,6 +63,8 @@
+ #define VFS_SYNC   0x0Du
+ #define VFS_SEEK   0x0Eu
+ #define VFS_SETATTR 0x0Fu
++#define VFS_STATFS 0x10u
++#define VFS_LINK   0x11u
+ 
+ /* open-file flags */
+ #define MX_VFS_RD  0x01u
+diff --git a/os/maux/vfs/vfs_disp_host_test.c b/os/maux/vfs/vfs_disp_host_test.c
+index 368efe1..53c1996 100644
+--- a/os/maux/vfs/vfs_disp_host_test.c
++++ b/os/maux/vfs/vfs_disp_host_test.c
+@@ -574,6 +574,68 @@ int main(int argc, char **argv)
+         CHECK(mx_vfs_dispatch(&st, &m) == 0x00, "A2-696 UNLINK /tmp/attr");
+     }
+ 
++    /* A2-726 (0014): VFS_STATFS (0x10) + VFS_LINK (0x11). */
++    {
++        uint16_t sbuf = galloc(28), path_link = gput("/tmp/hello_link");
++        uint16_t path_new = gput("/tmp/newfile"), path_new2 = gput("/tmp/newlink");
++        mx_statfs_t s0, s1, got;
++        mx_inode_t in_a, in_b;
++        uint16_t ino_a = 0, ino_b = 0;
++
++        CHECK(mx_statfs(&st.fs, &s0) == MX_OK, "A2-726 mx_statfs core ok");
++        mbox(&m, VFS_STATFS); mbset16(&m, MXM_BUF, sbuf);
++        CHECK(mx_vfs_dispatch(&st, &m) == 0x00, "A2-726 VFS_STATFS dispatch");
++        memcpy(&got, arena + (sbuf - GUEST_LO), sizeof got);
++        CHECK(got.total_blocks == st.fs.s_zones && got.total_inodes == st.fs.s_ninodes &&
++              got.block_size == 1024 && got.first_data_zone == st.fs.s_firstdatazone &&
++              got.reserved == 0,
++              "A2-726 STATFS totals vs superblock (tb=%u ti=%u bs=%u fdz=%u r=%u)",
++              got.total_blocks, got.total_inodes, got.block_size, got.first_data_zone, got.reserved);
++        CHECK(got.free_blocks == s0.free_blocks && got.free_inodes == s0.free_inodes,
++              "A2-726 STATFS dispatch == core (fb=%u fi=%u)", got.free_blocks, got.free_inodes);
++        mbox(&m, VFS_STATFS); mbset16(&m, MXM_BUF, 0);
++        CHECK(mx_vfs_dispatch(&st, &m) == 0x53, "A2-726 STATFS zero buf -> $53");
++
++        /* LINK: second name for /bin/hello (cross-dir), nlinks 1 -> 2. */
++        mbox(&m, VFS_LINK); mbset16(&m, MXM_PTR1, path_hello); mbset16(&m, MXM_PTR2, path_link);
++        CHECK(mx_vfs_dispatch(&st, &m) == 0x00, "A2-726 LINK /bin/hello -> /tmp/hello_link");
++        CHECK(mx_lookup(&st.fs, "/bin/hello", &ino_a, &in_a) == MX_OK &&
++              mx_lookup(&st.fs, "/tmp/hello_link", &ino_b, &in_b) == MX_OK &&
++              ino_a == ino_b && in_a.nlinks == 2 && in_b.nlinks == 2,
++              "A2-726 LINK same inode, nlinks=2 (ino=%u)", ino_a);
++        mbox(&m, VFS_LINK); mbset16(&m, MXM_PTR1, path_hello); mbset16(&m, MXM_PTR2, path_link);
++        CHECK(mx_vfs_dispatch(&st, &m) == 0x47, "A2-726 LINK existing target -> $47");
++        mbox(&m, VFS_LINK); mbset16(&m, MXM_PTR1, path_tmp); mbset16(&m, MXM_PTR2, path_link);
++        CHECK(mx_vfs_dispatch(&st, &m) == 0xED, "A2-726 LINK dir -> $ED");
++        mbox(&m, VFS_LINK); mbset16(&m, MXM_PTR1, gput("/nope")); mbset16(&m, MXM_PTR2, path_link);
++        CHECK(mx_vfs_dispatch(&st, &m) == 0x46, "A2-726 LINK missing source -> $46");
++
++        /* Counts: CREATE takes one inode; LINK takes none. */
++        mbox(&m, VFS_CREATE); mbset16(&m, MXM_PTR1, path_new); mbset16(&m, MXM_MODE, 0o644);
++        CHECK(mx_vfs_dispatch(&st, &m) == 0x00, "A2-726 CREATE /tmp/newfile");
++        CHECK(mx_statfs(&st.fs, &s1) == MX_OK && s1.free_inodes == s0.free_inodes - 1 &&
++              s1.free_blocks == s0.free_blocks,
++              "A2-726 STATFS after CREATE (fi=%u fb=%u)", s1.free_inodes, s1.free_blocks);
++        mbox(&m, VFS_LINK); mbset16(&m, MXM_PTR1, path_new); mbset16(&m, MXM_PTR2, path_new2);
++        CHECK(mx_vfs_dispatch(&st, &m) == 0x00, "A2-726 LINK newfile -> newlink");
++        CHECK(mx_statfs(&st.fs, &s1) == MX_OK && s1.free_inodes == s0.free_inodes - 1,
++              "A2-726 STATFS unchanged by LINK (fi=%u)", s1.free_inodes);
++
++        /* Unlink one hardlink: the other name retains inode + data. */
++        mbox(&m, VFS_UNLINK); mbset16(&m, MXM_PTR1, path_link);
++        CHECK(mx_vfs_dispatch(&st, &m) == 0x00, "A2-726 UNLINK /tmp/hello_link");
++        CHECK(mx_lookup(&st.fs, "/bin/hello", &ino_b, &in_b) == MX_OK &&
++              in_b.nlinks == 1 && in_b.size == sizeof hello,
++              "A2-726 hello retained, nlinks back to 1, size %u", in_b.size);
++        mbox(&m, VFS_UNLINK); mbset16(&m, MXM_PTR1, path_new2);
++        CHECK(mx_vfs_dispatch(&st, &m) == 0x00, "A2-726 UNLINK /tmp/newlink");
++        mbox(&m, VFS_UNLINK); mbset16(&m, MXM_PTR1, path_new);
++        CHECK(mx_vfs_dispatch(&st, &m) == 0x00, "A2-726 UNLINK /tmp/newfile");
++        CHECK(mx_statfs(&st.fs, &s1) == MX_OK && s1.free_inodes == s0.free_inodes &&
++              s1.free_blocks == s0.free_blocks,
++              "A2-726 STATFS restored after unlinks (fi=%u fb=%u)", s1.free_inodes, s1.free_blocks);
++    }
++
+     /* UNLINK big2 + RMDIR /tmp */
+     mbox(&m, VFS_UNLINK); mbset16(&m, MXM_PTR1, path_big2);
+     CHECK(mx_vfs_dispatch(&st, &m) == 0x00, "VFS_UNLINK /tmp/big2");
+diff --git a/scripts/test-m7-bank59-link.sh b/scripts/test-m7-bank59-link.sh
+index 3b849de..d6b95c5 100644
+--- a/scripts/test-m7-bank59-link.sh
++++ b/scripts/test-m7-bank59-link.sh
+@@ -86,7 +86,7 @@ print("BANK59 __bank59_end=$%04X abi_page=$B7D0 headroom=%d B  bin=%d B" %
+       (end, 0xB7D0 - end, os.path.getsize(binp)))
+ print("BANK59 p1tpl vma=$%04X size=%d bytes_match_p1code.bin=%s" % (p1v, p1s, got == want))
+ print("BANK59 stubs present: %s" % " ".join(stubs))
+-print("BANK59 retained dispatch+handlers: %d/16" % ret)
++print("BANK59 retained dispatch+handlers: %d/18" % ret)
+ for n in ("bank59_entry", "bank59_p1tpl", "bank59_zp_save", "bank59_mbox"):
+     print("BANK59 sym %-14s $%04X" % (n, symaddr(n) or 0))
+ assert p1v == 0x0208, "page-1 template not at $0208"
+@@ -94,7 +94,7 @@ assert p1s == 48, "page-1 template not 48 bytes"
+ assert got == want, "page-1 template bytes != p1code.bin"
+ assert len(stubs) == 4, "no-LC stubs not all retained"
+ assert end <= 0xB7D0, "Bank-59 image overruns the fixed ABI page at $B7D0"
+-assert ret == 16, "dispatcher/opcode handlers not fully retained"
++assert ret == 18, "dispatcher/opcode handlers not fully retained"
+ assert symaddr("bank59_entry") == 0x0200
+ assert symaddr("bank59_p1tpl") == 0x0208
+ assert symaddr("bank59_zp_save") == 0xB7D0
+diff --git a/scripts/test-m7-p13-interleave.sh b/scripts/test-m7-p13-interleave.sh
+index 17be791..bac134b 100644
+--- a/scripts/test-m7-p13-interleave.sh
++++ b/scripts/test-m7-p13-interleave.sh
+@@ -41,7 +41,7 @@ echo "== empty Minix v2 RAM disk (harness seeds its own fixtures) =="
+ # every loaded chunk is then verified against the payload formula in-harness.
+ # 64 interleave chunks per file still suspend/resume across both fds;
+ # indirect paths stay covered by the host suite + flight MAME.
+-dd if=/dev/zero of="$O/base.img" bs=512 count=24 status=none
++dd if=/dev/zero of="$O/base.img" bs=512 count=22 status=none
+ /sbin/mkfs.minix -2 -n 30 "$O/base.img"
+ /sbin/fsck.minix -f "$O/base.img" > "$O/fsck-minix.log" 2>&1 && echo "fsck.minix rc=0"
+ sha256sum "$O/base.img"
+@@ -71,12 +71,13 @@ grep -q '^sim: PASS' "$WORK/host.out" || { echo "test-m7-p13-interleave: host ch
+ grep '^IMAGE_HEX ' "$WORK/host.out" | sed 's/^IMAGE_HEX //' | xxd -r -p > "$WORK/host.img"
+ 
+ echo "== mos-sim build + run (65C02) =="
+-# A2-625: -DMX_PATH_MAX=16 -- this harness fills mos-sim's 64 KiB (a 16 KiB
++# A2-625: -DMX_PATH_MAX=8 (A2-726: was 16; paths are /a.bin,/b.bin) --
++# this harness fills mos-sim's 64 KiB (a 16 KiB
+ # ramdisk in .data) and the C stack lives between __bss_end and $FFF0; the
+ # Phase 3a text left it 233 B and the stack ran into .bss (64 still failed
+ # at 609 B; 16 leaves 705 B, the old 688 B margin). Its paths are
+ # /a.bin and /b.bin, so the shorter buffers change no check.
+-"$LLVM/mos-sim-clang" -mcpu=mos65c02 -Oz -DMX_CACHE_SLOTS=1 -DMX_STAGE_SIZE=64 -DMX_PATH_MAX=16 -Wall -Wextra -ffunction-sections -fdata-sections -Wl,--gc-sections \
++"$LLVM/mos-sim-clang" -mcpu=mos65c02 -Oz -DMX_CACHE_SLOTS=1 -DMX_STAGE_SIZE=64 -DMX_PATH_MAX=8 -Wall -Wextra -ffunction-sections -fdata-sections -Wl,--gc-sections \
+     -I os/maux/vfs -I "$O/sim" -Wl,-Map="$WORK/sim.map" -o "$WORK/sim.elf" $SRC
+ # A2-632: mos-sim's 64 KiB leaves the C stack between __bss_end and $FFF0;
+ # fail fast when it has less than 600 B (this harness failed silently at
+diff --git a/scripts/test-minix-vfs-disp.sh b/scripts/test-minix-vfs-disp.sh
+index e51d26e..f42f6a0 100755
+--- a/scripts/test-minix-vfs-disp.sh
++++ b/scripts/test-minix-vfs-disp.sh
+@@ -101,7 +101,7 @@ stubs = [s for s in ("b59_copy_in", "b59_copy_out", "b59_read_blk512", "b59_writ
+ import os
+ print("BANK59 __bank59_end=$%04X abi_page=$B7D0 headroom=%d B  bin=%d B" %
+       (end, 0xB7D0 - end, os.path.getsize(binp)))
+-print("BANK59 retained dispatch+handlers: %d/16" % ret)  # A2-696: 16 with VFS_SETATTR
++print("BANK59 retained dispatch+handlers: %d/18" % ret)  # A2-726: 18 with VFS_STATFS+VFS_LINK
+ print("BANK59 ABI: entry=$%04X zp_save=$%04X mbox=$%04X p1tpl=$%04X" %
+       (entry or 0, zps or 0, mbox or 0, p1tpl or 0))
+ # A2-577: .bank59_p1tpl must be exactly $0208, 48 B, and byte-equal p1code.bin.
+@@ -129,7 +129,7 @@ assert got == want, "page-1 template bytes != p1code.bin"
+ print("BANK59 stubs present: %s" % (" ".join(stubs) if stubs else "(none)"))
+ assert len(stubs) == 4, "no-LC stubs not all retained: %r" % stubs
+ assert end <= 0xB7D0, "Bank-59 image overruns the fixed ABI page at $B7D0"
+-assert ret == 16, "dispatcher/opcode handlers not fully retained"  # A2-696: 16 with VFS_SETATTR
++assert ret == 18, "dispatcher/opcode handlers not fully retained"  # A2-726: 18 with VFS_STATFS+VFS_LINK
+ assert entry == 0x0200, "bank59_entry not at $0200"
+ assert zps == 0xB7D0, "bank59_zp_save not at $B7D0"
+ assert mbox == 0xB7F0, "bank59_mbox not at $B7F0"
+diff --git a/scripts/test-minix-vfs-sim.sh b/scripts/test-minix-vfs-sim.sh
+index 8be02da..df3bd1c 100755
+--- a/scripts/test-minix-vfs-sim.sh
++++ b/scripts/test-minix-vfs-sim.sh
+@@ -22,15 +22,18 @@ trap 'rm -rf "$WORK"' EXIT
+ mkdir -p "$ROOT/build/vfs/sim"
+ SIMHDR="$ROOT/build/vfs/sim/sim_image.h"
+ 
+-echo "== build a2minix + RAM-disk image (24 blocks = 12 KiB) =="
++echo "== build a2minix + RAM-disk image (22 blocks = 11 KiB) =="
+ # A2-696: 24 blocks (was a 16 KiB a2minix image): the 0012 text no longer
+ # fits mos-sim's 64 KiB next to a 16 KiB ramdisk, so the big file is 4 KiB
+ # (direct zones only) and the base is a 12 KiB mkfs.minix fs (a2minix mkfs
+ # floors at -z 16). Both fscks must still accept it. Indirect/dind stay
+ # covered by the host suite + flight MAME.
++# A2-726: 22 blocks -- the 0014 text (STATFS/LINK) ate another ~2.5 KiB of
++# the 64 KiB sim space; 21 blocks still hold the whole workload
++# (verified by the in-sim checks + both fscks below; 20 blocks ENOSPCs).
+ mkdir -p "$ROOT/build"
+ go build -o "$WORK/a2minix" ./cmd/a2minix
+-dd if=/dev/zero of="$WORK/base.img" bs=512 count=24 status=none
++dd if=/dev/zero of="$WORK/base.img" bs=512 count=22 status=none
+ /sbin/mkfs.minix -2 -n 30 "$WORK/base.img"
+ /sbin/fsck.minix -f "$WORK/base.img" >/dev/null || { echo "test-minix-vfs-sim: base fsck.minix failed" >&2; exit 1; }
+ python3 - "$WORK/base.img" "$SIMHDR" <<'PY'
+@@ -63,10 +66,10 @@ grep -q '^sim: PASS' "$WORK/host.out" || { echo "test-minix-vfs-sim: host checks
+ grep '^IMAGE_HEX ' "$WORK/host.out" | sed 's/^IMAGE_HEX //' | xxd -r -p > "$WORK/host.img"
+ 
+ echo "== mos-sim build + run (65C02) =="
+-# A2-632 (from the A2-625 proposal): -DMX_PATH_MAX=16 as in test-m7-p13-interleave.sh -- mos-sim's
++# A2-632 (from the A2-625 proposal): -DMX_PATH_MAX=12 as in test-m7-p13-interleave.sh -- mos-sim's
+ # 64 KiB holds this harness's 16 KiB ramdisk, and the C stack between
+ # __bss_end and $FFF0 ran out as the VFS grew. Its longest path is 12 chars.
+-"$LLVM/mos-sim-clang" -mcpu=mos65c02 -Oz -DMX_CACHE_SLOTS=1 -DMX_STAGE_SIZE=64 -DMX_PATH_MAX=16 -Wall -Wextra -ffunction-sections -fdata-sections -Wl,--gc-sections \
++"$LLVM/mos-sim-clang" -mcpu=mos65c02 -Oz -DMX_CACHE_SLOTS=1 -DMX_STAGE_SIZE=64 -DMX_PATH_MAX=12 -Wall -Wextra -ffunction-sections -fdata-sections -Wl,--gc-sections \
+     -I os/maux/vfs -I "$ROOT/build/vfs/sim" -Wl,-Map="$WORK/sim.map" -o "$WORK/sim.elf" $SRCS
+ # A2-632: mos-sim's 64 KiB leaves the C stack between __bss_end and $FFF0;
+ # fail fast when it has less than 600 B (the p13 failure mode was a silent
+-- 
+2.53.0
+

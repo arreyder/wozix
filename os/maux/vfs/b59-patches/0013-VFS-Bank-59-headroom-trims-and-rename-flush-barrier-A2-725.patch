@@ -1,0 +1,1024 @@
+From 80e00424effaf53f5b972663cc580b07ca07cb2f Mon Sep 17 00:00:00 2001
+From: A2-708 review <review@wozix.invalid>
+Date: Wed, 9 Dec 2026 13:57:16 -0600
+Subject: [PATCH] VFS: Bank-59 headroom trims and rename flush barrier (A2-725)
+
+Close the A2-708 review nit: mx_rename's general path now mx_flush()es
+between rw_dir_add and rw_dir_remove, so the new dirent is durable
+before the old one is removed (the order 0012's README already
+documented). The crash oracle's cross-dir rename cuts cover the
+barrier: 164 cuts, 0 corruption.
+
+Reclaim Bank-59 .text headroom below the B7D0 ABI page by
+deduplication only (no feature or safety-check cuts):
+- mx_zone_slot: one shared direct/indirect/double block-map walk
+  behind mx_zone_at (mut=0 read semantics incl. validation and hole
+  handling) and rw_set_zone (mut=1 allocate/zero/re-fetch semantics);
+  weak mx_alloc_zone_for_slot fallback keeps RO-only links
+  self-contained.
+- mx_read direct-zone fast path resolving inline (former mx_zone_at
+  direct branch); indirect/double take the shared walk.
+- mx_cache_get/_mut share one fetch (dirty marking is the only
+  difference).
+- mx_copy: one variable-length 8x-unrolled copy behind the read and
+  write data paths (mx_copy64 unchanged).
+- rw_dir_write_ent behind dir add/remove and the rename fast path
+  (remove keeps its all-errors-EIO mapping).
+- rw_prep_split/parent/new, rw_release_inode, rw_parent_nlinks:
+  shared CREATE/MKDIR/UNLINK/RMDIR prefixes and tails, order
+  preserved.
+- rw_zero_extend behind the write gap fill and truncate-grow;
+  rw_drop_masters behind rw_free_all_zones and truncate-shrink.
+
+Measurements (HOST, mos-sim): image end B77C -> AEB9 (84 -> 2327 B
+free; 2243 B reclaimed), bin 40667 -> 38424 B; handlers 16/16, ABI
+0200/0208/B7D0/B7F0 and run-once .data unchanged, p1tpl
+byte-identical; VFS_READ_1K -1.0%, VFS_WRITE_1K +3.3% (both inside
++5%), C stack room 4212 B; all 7 gates PASS (link, b59stub-sim,
+minix-vfs-sim, minix-vfs-disp, p13-interleave, crash oracle,
+host-scripts). B59IMG e2e overflow over BF10: 3372 -> 1129 B
+(pre-existing, Flash-owned).
+---
+ os/maux/vfs/minix_ro.c | 255 +++++++++++++++++--------
+ os/maux/vfs/minix_ro.h |  14 ++
+ os/maux/vfs/minix_rw.c | 416 +++++++++++++++++++----------------------
+ 3 files changed, 384 insertions(+), 301 deletions(-)
+
+diff --git a/os/maux/vfs/minix_ro.c b/os/maux/vfs/minix_ro.c
+index 7c446ca..218e180 100644
+--- a/os/maux/vfs/minix_ro.c
++++ b/os/maux/vfs/minix_ro.c
+@@ -30,6 +30,22 @@ void mx_copy64(void *dst, const void *src)
+     }
+ }
+ 
++/* Variable-length twin of mx_copy64 (A2-725): the read/write data paths
++ * each carried their own copy of this loop. Callers bound n to
++ * MX_GAP_BYTES and place mx_irq_gap() themselves, as before. */
++void mx_copy(void *dst, const void *src, unsigned n)
++{
++    uint8_t *o = (uint8_t *)dst;
++    const uint8_t *q = (const uint8_t *)src;
++    unsigned k8 = n >> 3, kr = n & 7u;
++    while (k8--) {
++        *o++ = *q++; *o++ = *q++; *o++ = *q++; *o++ = *q++;
++        *o++ = *q++; *o++ = *q++; *o++ = *q++; *o++ = *q++;
++    }
++    while (kr--)
++        *o++ = *q++;
++}
++
+ static uint16_t rd16(const uint8_t *p)
+ {
+     return (uint16_t)((uint16_t)p[0] | (uint16_t)((uint16_t)p[1] << 8));
+@@ -43,6 +59,15 @@ static uint32_t rd32(const uint8_t *p)
+          | ((uint32_t)p[3] << 24);
+ }
+ 
++static void wr32(uint8_t *p, uint32_t v)
++{
++    p[0] = (uint8_t)v;
++    p[1] = (uint8_t)(v >> 8);
++    p[2] = (uint8_t)(v >> 16);
++    p[3] = (uint8_t)(v >> 24);
++}
++
++
+ /* Flush one dirty slot via the pair-write ordering rule (2z, then 2z+1). */
+ /* A2-632 (from the A2-625 proposal): always inline -- one hardware-stack frame (6 B) less on
+  * the write path's evict -> write-back -> SmartPort chain. */
+@@ -139,14 +164,18 @@ static int mx_evict(mx_fs_t *fs, int victim, uint32_t zone)
+     return MX_OK;
+ }
+ 
+-/* Load zone into the cache (or hit); returns the 1 KiB slot data or NULL. */
+-const uint8_t *mx_cache_get(mx_fs_t *fs, uint32_t zone)
++/* Shared fetch behind mx_cache_get/_mut (A2-725): identical walk and
++ * eviction; mut additionally marks the slot dirty so mx_flush writes
++ * it back. Returns the 1 KiB slot data or NULL. */
++static uint8_t *mx_cache_fetch(mx_fs_t *fs, uint32_t zone, int mut)
+ {
+     int i;
+     mx_cache_slot_t *s = fs->cache; /* pointer walk: no i*sizeof indexing */
+     for (i = 0; i < (int)MX_CACHE_SLOTS; ++i, ++s) {
+         if (s->valid && s->zone == zone) {
+             mx_touch(fs, s);
++            if (mut)
++                s->dirty = 1;
+             fs->cache_hits++;
+             return s->data;
+         }
+@@ -154,31 +183,23 @@ const uint8_t *mx_cache_get(mx_fs_t *fs, uint32_t zone)
+     {
+         int v = mx_pick_victim(fs);
+         if (v < 0 || mx_evict(fs, v, zone) != MX_OK)
+-            return (const uint8_t *)0;
++            return (uint8_t *)0;
++        if (mut)
++            fs->cache[v].dirty = 1;
+         return fs->cache[v].data;
+     }
+ }
+ 
++/* Load zone into the cache (or hit); returns the 1 KiB slot data or NULL. */
++const uint8_t *mx_cache_get(mx_fs_t *fs, uint32_t zone)
++{
++    return mx_cache_fetch(fs, zone, 0);
++}
++
+ /* Writable variant: marks the slot dirty so mx_flush writes it back. */
+ uint8_t *mx_cache_get_mut(mx_fs_t *fs, uint32_t zone)
+ {
+-    int i;
+-    mx_cache_slot_t *s = fs->cache;
+-    for (i = 0; i < (int)MX_CACHE_SLOTS; ++i, ++s) {
+-        if (s->valid && s->zone == zone) {
+-            mx_touch(fs, s);
+-            s->dirty = 1;
+-            fs->cache_hits++;
+-            return s->data;
+-        }
+-    }
+-    {
+-        int v = mx_pick_victim(fs);
+-        if (v < 0 || mx_evict(fs, v, zone) != MX_OK)
+-            return (uint8_t *)0;
+-        fs->cache[v].dirty = 1;
+-        return fs->cache[v].data;
+-    }
++    return mx_cache_fetch(fs, zone, 1);
+ }
+ 
+ int mx_mount(mx_fs_t *fs, mx_read_blk512_fn read_fn, void *ctx, uint32_t dev_blocks)
+@@ -285,69 +306,154 @@ int mx_zone_valid(const mx_fs_t *fs, uint32_t z)
+     return z == 0 || (z >= (uint32_t)fs->s_firstdatazone && z < fs->s_zones);
+ }
+ 
+-int mx_zone_at(mx_fs_t *fs, const mx_inode_t *ino, uint32_t block, uint32_t *z_out)
++/* Weak fallback for RO-only links (the disp host test links no
++ * minix_rw.c): the mut=1 walk is unreachable there, and a stray call
++ * reads as allocation failure. Full builds override this with the
++ * real first-fit allocator in minix_rw.c. */
++__attribute__((weak)) uint32_t mx_alloc_zone_for_slot(mx_fs_t *fs)
+ {
+-    uint32_t z;
+-    if (!fs || !ino || !z_out)
+-        return MX_EINVAL;
++    (void)fs;
++    return 0;
++}
++
++/* Shared block-map walk (A2-725): the read half is the former
++ * mx_zone_at body, the write half the former rw_set_zone body, merged
++ * so the direct/indirect/double descent exists once. Defined here so
++ * the read side can inline into mx_zone_at/mx_read in the no-LTO
++ * mos-sim build; the write side reaches it through
++ * mx_alloc_zone_for_slot (minix_rw.c).
++ * mut=0 validates every level and reports a missing level as
++ * *slot_out NULL + MX_OK; mut=1
++ * allocates and zeroes missing levels (re-fetching the master after
++ * an alloc evicts it, exactly as before) and never returns a NULL
++ * slot on MX_OK. */
++int mx_zone_slot(mx_fs_t *fs, mx_inode_t *in, uint32_t block, int mut,
++               uint8_t **slot_out)
++{
++    uint8_t *p;
+     if (block < MX_DIRECT_ZONES) {
+-        z = ino->zone[block];
+-        if (!mx_zone_valid(fs, z))
+-            return MX_EIO;
+-        *z_out = z;
++        *slot_out = (uint8_t *)&in->zone[block];
+         return MX_OK;
+     }
+     block -= MX_DIRECT_ZONES;
+     if (block < MX_INDIRECT_PER) {
+-        uint32_t ind = ino->zone[7];
+-        const uint8_t *p;
++        uint32_t ind = in->zone[7];
+         if (ind == 0) {
+-            *z_out = 0;
+-            return MX_OK;
++            if (!mut) {
++                *slot_out = 0;
++                return MX_OK;
++            }
++            ind = mx_alloc_zone_for_slot(fs);
++            if (!ind)
++                return MX_ENOSPC;
++            in->zone[7] = ind;
++            p = mx_cache_get_mut(fs, ind);
++            if (!p)
++                return MX_EIO;
++            mx_zero(p, 0u, MX_ZONE_SIZE);
++        } else if (mut) {
++            p = mx_cache_get_mut(fs, ind);
++            if (!p)
++                return MX_EIO;
++        } else {
++            if (!mx_zone_valid(fs, ind))
++                return MX_EIO;
++            p = (uint8_t *)mx_cache_get(fs, ind);
++            if (!p)
++                return MX_EIO;
+         }
+-        if (!mx_zone_valid(fs, ind))
+-            return MX_EIO;
+-        p = mx_cache_get(fs, ind);
+-        if (!p)
+-            return MX_EIO;
+-        z = rd32(p + block * 4u);
+-        if (!mx_zone_valid(fs, z))
+-            return MX_EIO;
+-        *z_out = z;
++        *slot_out = p + block * 4u;
+         return MX_OK;
+     }
+     block -= MX_INDIRECT_PER;
+     if (block < (uint32_t)MX_INDIRECT_PER * (uint32_t)MX_INDIRECT_PER) {
+-        uint32_t dbl = ino->zone[8];
+-        uint32_t sub, idx;
+-        const uint8_t *p;
++        uint32_t idx = block / MX_INDIRECT_PER;
++        uint32_t dbl = in->zone[8];
++        uint32_t sub;
+         if (dbl == 0) {
+-            *z_out = 0;
+-            return MX_OK;
++            if (!mut) {
++                *slot_out = 0;
++                return MX_OK;
++            }
++            dbl = mx_alloc_zone_for_slot(fs);
++            if (!dbl)
++                return MX_ENOSPC;
++            in->zone[8] = dbl;
++            p = mx_cache_get_mut(fs, dbl);
++            if (!p)
++                return MX_EIO;
++            mx_zero(p, 0u, MX_ZONE_SIZE);
++        } else if (mut) {
++            p = mx_cache_get_mut(fs, dbl);
++            if (!p)
++                return MX_EIO;
++        } else {
++            if (!mx_zone_valid(fs, dbl))
++                return MX_EIO;
++            p = (uint8_t *)mx_cache_get(fs, dbl);
++            if (!p)
++                return MX_EIO;
+         }
+-        if (!mx_zone_valid(fs, dbl))
+-            return MX_EIO;
+-        p = mx_cache_get(fs, dbl);
+-        if (!p)
+-            return MX_EIO;
+-        idx = block / MX_INDIRECT_PER;
+         sub = rd32(p + idx * 4u);
+         if (sub == 0) {
+-            *z_out = 0;
+-            return MX_OK;
++            if (!mut) {
++                *slot_out = 0;
++                return MX_OK;
++            }
++            sub = mx_alloc_zone_for_slot(fs);
++            if (!sub)
++                return MX_ENOSPC;
++            /* the alloc dirtied the zmap slot and may have evicted
++             * zone[8]'s slot: re-fetch before writing through p. */
++            p = mx_cache_get_mut(fs, in->zone[8]);
++            if (!p)
++                return MX_EIO;
++            wr32(p + idx * 4u, sub);
++            p = mx_cache_get_mut(fs, sub);
++            if (!p)
++                return MX_EIO;
++            mx_zero(p, 0u, MX_ZONE_SIZE);
++        } else if (mut) {
++            p = mx_cache_get_mut(fs, sub);
++            if (!p)
++                return MX_EIO;
++        } else {
++            if (!mx_zone_valid(fs, sub))
++                return MX_EIO;
++            p = (uint8_t *)mx_cache_get(fs, sub);
++            if (!p)
++                return MX_EIO;
+         }
+-        if (!mx_zone_valid(fs, sub))
+-            return MX_EIO;
+-        p = mx_cache_get(fs, sub);
+-        if (!p)
+-            return MX_EIO;
+-        z = rd32(p + (block % MX_INDIRECT_PER) * 4u);
+-        if (!mx_zone_valid(fs, z))
+-            return MX_EIO;
+-        *z_out = z;
++        *slot_out = p + (block % MX_INDIRECT_PER) * 4u;
++        return MX_OK;
++    }
++    if (!mut) { /* triple-indirect: read as a hole (never allocated) */
++        *slot_out = 0;
++        return MX_OK;
++    }
++    return MX_ENOSPC; /* triple-indirect unsupported */
++}
++
++int mx_zone_at(mx_fs_t *fs, const mx_inode_t *ino, uint32_t block, uint32_t *z_out)
++{
++    uint8_t *slot;
++    uint32_t z;
++    int e;
++    if (!fs || !ino || !z_out)
++        return MX_EINVAL;
++    /* Read walk (A2-725): mx_zone_slot with mut=0 never writes the
++     * inode, so the const cast is safe. A NULL slot is a hole. */
++    e = mx_zone_slot(fs, (mx_inode_t *)ino, block, 0, &slot);
++    if (e != MX_OK)
++        return e;
++    if (!slot) {
++        *z_out = 0;
+         return MX_OK;
+     }
+-    *z_out = 0; /* triple-indirect: never allocated by our mkfs */
++    z = rd32(slot);
++    if (!mx_zone_valid(fs, z))
++        return MX_EIO;
++    *z_out = z;
+     return MX_OK;
+ }
+ 
+@@ -375,27 +481,26 @@ int32_t mx_read(mx_fs_t *fs, const mx_inode_t *ino, uint32_t offset, void *buf,
+         if (n > MX_GAP_BYTES) /* A2-614: bound each masked copy */
+             n = MX_GAP_BYTES;
+         mx_irq_gap();
+-        if (mx_zone_at(fs, ino, block, &z) != MX_OK)
++        /* A2-725 fast path: direct zones resolve inline (the common
++         * case), replicating the former mx_zone_at direct branch;
++         * indirect/double blocks take the shared walk. */
++        if (block < MX_DIRECT_ZONES) {
++            z = ino->zone[block];
++            if (!mx_zone_valid(fs, z))
++                return MX_EIO;
++        } else if (mx_zone_at(fs, ino, block, &z) != MX_OK)
+             return MX_EIO;
+         {
+             uint8_t *o = out + done;
+-            unsigned k = (unsigned)n; /* n <= 1024: 16-bit counter is exact */
+-            unsigned k8 = k >> 3, kr = k & 7u;
+             if (z == 0) {
++                unsigned k = (unsigned)n; /* n <= 1024: 16-bit counter is exact */
+                 while (k--)
+                     *o++ = 0;        /* sparse hole */
+             } else {
+                 const uint8_t *p = mx_cache_get(fs, z);
+-                const uint8_t *q;
+                 if (!p)
+                     return MX_EIO;
+-                q = p + inblk;
+-                while (k8--) { /* 8x unroll: ~2x faster than a per-byte loop */
+-                    *o++ = *q++; *o++ = *q++; *o++ = *q++; *o++ = *q++;
+-                    *o++ = *q++; *o++ = *q++; *o++ = *q++; *o++ = *q++;
+-                }
+-                while (kr--)
+-                    *o++ = *q++;
++                mx_copy(o, p + inblk, (unsigned)n);
+             }
+         }
+         done += n;
+diff --git a/os/maux/vfs/minix_ro.h b/os/maux/vfs/minix_ro.h
+index 103985f..950b023 100644
+--- a/os/maux/vfs/minix_ro.h
++++ b/os/maux/vfs/minix_ro.h
+@@ -135,12 +135,26 @@ int32_t mx_read(mx_fs_t *fs, const mx_inode_t *ino, uint32_t offset, void *buf,
+ void mx_irq_gap(void);
+ void mx_zero(uint8_t *p, unsigned from, unsigned to);
+ void mx_copy64(void *dst, const void *src); /* 64 B, unrolled (A2-614) */
++void mx_copy(void *dst, const void *src, unsigned n); /* variable n, 8x unrolled */
+ 
+ /* Resolve logical block -> absolute zone (0 = hole). Returns MX_OK, or MX_EIO
+  * when any zone taken from the inode or an indirect block falls outside
+  * [s_firstdatazone, s_zones) -- no block callback is issued in that case. */
+ int mx_zone_at(mx_fs_t *fs, const mx_inode_t *ino, uint32_t block, uint32_t *z_out);
+ 
++/* Shared block-map walk (A2-725; defined in minix_ro.c): resolve a
++ * logical block to its uint32 mapping slot. mut=0 is the mx_zone_at
++ * read walk (validates every level; a missing level yields
++ * *slot_out NULL with MX_OK). mut=1 is the rw_set_zone write walk
++ * (allocates via mx_alloc_zone_for_slot and zeroes missing indirect
++ * levels, re-fetching after alloc evictions; *slot_out is never NULL
++ * on MX_OK). Returns MX_OK / MX_EIO / MX_ENOSPC. */
++int mx_zone_slot(mx_fs_t *fs, mx_inode_t *in, uint32_t block, int mut,
++                 uint8_t **slot_out);
++
++/* Zone allocator entry for the write walk (minix_rw.c): first-fit. */
++uint32_t mx_alloc_zone_for_slot(mx_fs_t *fs);
++
+ /* 0 = hole (allowed); otherwise true iff z is in [s_firstdatazone, s_zones). */
+ int mx_zone_valid(const mx_fs_t *fs, uint32_t z);
+ 
+diff --git a/os/maux/vfs/minix_rw.c b/os/maux/vfs/minix_rw.c
+index 2286f98..79c3ecc 100644
+--- a/os/maux/vfs/minix_rw.c
++++ b/os/maux/vfs/minix_rw.c
+@@ -180,6 +180,15 @@ static uint32_t rw_alloc_zone(mx_fs_t *fs)
+     return bit ? (uint32_t)fs->s_firstdatazone + bit - 1 : 0;
+ }
+ 
++/* Allocator entry for the shared write walk in minix_ro.c (A2-725):
++ * keeps mx_zone_at self-contained in the RO translation unit. */
++uint32_t mx_alloc_zone_for_slot(mx_fs_t *fs)
++{
++    return rw_alloc_zone(fs);
++}
++
++/* Allocator entry for the shared write walk in minix_ro.c (A2-725). */
++
+ /* A2-681: the cleared zone bit is durable; callers run this after the
+  * pointer removal that orphaned the zone is itself durable. */
+ static void rw_free_zone(mx_fs_t *fs, uint32_t z)
+@@ -255,72 +264,12 @@ static int rw_drop_direct(mx_fs_t *fs, mx_inode_t *in, uint16_t ino,
+ /* Set the logical block -> zone mapping (allocating indirect blocks as needed). */
+ static int rw_set_zone(mx_fs_t *fs, mx_inode_t *in, uint32_t block, uint32_t z)
+ {
+-    uint8_t *p;
+-    if (block < MX_DIRECT_ZONES) {
+-        in->zone[block] = z;
+-        return MX_OK;
+-    }
+-    block -= MX_DIRECT_ZONES;
+-    if (block < MX_INDIRECT_PER) {
+-        if (in->zone[7] == 0) {
+-            uint32_t ind = rw_alloc_zone(fs);
+-            if (!ind)
+-                return MX_ENOSPC;
+-            in->zone[7] = ind;
+-            p = mx_cache_get_mut(fs, ind);
+-            if (!p)
+-                return MX_EIO;
+-            mx_zero(p, 0u, MX_ZONE_SIZE);
+-        } else {
+-            p = mx_cache_get_mut(fs, in->zone[7]);
+-            if (!p)
+-                return MX_EIO;
+-        }
+-        wr32(p + block * 4u, z);
+-        return MX_OK;
+-    }
+-    block -= MX_INDIRECT_PER;
+-    if (block < (uint32_t)MX_INDIRECT_PER * (uint32_t)MX_INDIRECT_PER) {
+-        uint32_t idx = block / MX_INDIRECT_PER;
+-        uint32_t sub;
+-        if (in->zone[8] == 0) {
+-            uint32_t d = rw_alloc_zone(fs);
+-            if (!d)
+-                return MX_ENOSPC;
+-            in->zone[8] = d;
+-            p = mx_cache_get_mut(fs, d);
+-            if (!p)
+-                return MX_EIO;
+-            mx_zero(p, 0u, MX_ZONE_SIZE);
+-        } else {
+-            p = mx_cache_get_mut(fs, in->zone[8]);
+-            if (!p)
+-                return MX_EIO;
+-        }
+-        sub = rd32(p + idx * 4u);
+-        if (sub == 0) {
+-            sub = rw_alloc_zone(fs);
+-            if (!sub)
+-                return MX_ENOSPC;
+-            /* rw_alloc_zone dirtied the zmap slot and may have evicted
+-             * zone[8]'s slot: re-fetch before writing through p. */
+-            p = mx_cache_get_mut(fs, in->zone[8]);
+-            if (!p)
+-                return MX_EIO;
+-            wr32(p + idx * 4u, sub);
+-            p = mx_cache_get_mut(fs, sub);
+-            if (!p)
+-                return MX_EIO;
+-            mx_zero(p, 0u, MX_ZONE_SIZE);
+-        } else {
+-            p = mx_cache_get_mut(fs, sub);
+-            if (!p)
+-                return MX_EIO;
+-        }
+-        wr32(p + (block % MX_INDIRECT_PER) * 4u, z);
+-        return MX_OK;
+-    }
+-    return MX_ENOSPC; /* triple-indirect unsupported */
++    uint8_t *slot;
++    int e = mx_zone_slot(fs, in, block, 1, &slot);
++    if (e != MX_OK)
++        return e;
++    wr32(slot, z);
++    return MX_OK;
+ }
+ 
+ /* Next-fit data-zone allocation (A2-669): start the bitmap scan after the
+@@ -377,17 +326,7 @@ static __attribute__((noinline)) int rw_write_block(mx_fs_t *fs, mx_inode_t *in,
+     p = mx_cache_get_mut(fs, z);
+     if (!p)
+         return MX_EIO;
+-    {
+-        uint8_t *d = p + inblk;
+-        unsigned k = (unsigned)n;
+-        unsigned k8 = k >> 3, kr = k & 7u;
+-        while (k8--) {
+-            *d++ = *q++; *d++ = *q++; *d++ = *q++; *d++ = *q++;
+-            *d++ = *q++; *d++ = *q++; *d++ = *q++; *d++ = *q++;
+-        }
+-        while (kr--)
+-            *d++ = *q++;
+-    }
++    mx_copy(p + inblk, q, (unsigned)n);
+     /* A2-681: a fresh zone's content is durable before rw_set_zone
+      * below references it. */
+     if (fresh && mx_flush(fs) != MX_OK)
+@@ -395,26 +334,41 @@ static __attribute__((noinline)) int rw_write_block(mx_fs_t *fs, mx_inode_t *in,
+     return rw_set_zone(fs, in, block, z);
+ }
+ 
++static int32_t rw_write_data(mx_fs_t *fs, mx_inode_t *in, uint32_t offset,
++                             const uint8_t *buf, uint32_t len);
++
++/* Zero-extend in to target size (A2-725): shared by rw_write_data's
++ * gap fill and mx_truncate's grow path. Writes 32 B zero chunks via
++ * rw_write_data, which bumps in->size as it goes. */
++static __attribute__((noinline)) int rw_zero_extend(mx_fs_t *fs, mx_inode_t *in,
++                                                    uint32_t target)
++{
++    uint8_t zz[32];
++    uint32_t base = in->size;
++    uint32_t gap = target - in->size;
++    uint32_t i;
++    for (i = 0; i < sizeof zz; ++i)
++        zz[i] = 0;
++    while (gap) {
++        uint32_t n = gap > (uint32_t)sizeof zz ? (uint32_t)sizeof zz : gap;
++        int32_t r = rw_write_data(fs, in, base, zz, n);
++        if (r < 0)
++            return (int)r;
++        base += n;
++        gap -= n;
++    }
++    return MX_OK;
++}
++
+ static int32_t rw_write_data(mx_fs_t *fs, mx_inode_t *in, uint32_t offset,
+                              const uint8_t *buf, uint32_t len)
+ {
+     uint32_t done = 0;
+ 
+     if (offset > in->size) {
+-        uint8_t zz[32];
+-        uint32_t base = in->size;
+-        uint32_t gap = offset - in->size;
+-        uint32_t i;
+-        for (i = 0; i < sizeof zz; ++i)
+-            zz[i] = 0;
+-        while (gap) {
+-            uint32_t n = gap > (uint32_t)sizeof zz ? (uint32_t)sizeof zz : gap;
+-            int32_t r = rw_write_data(fs, in, base, zz, n);
+-            if (r < 0)
+-                return r;
+-            base += n;
+-            gap -= n;
+-        }
++        int e = rw_zero_extend(fs, in, offset);
++        if (e)
++            return e;
+     }
+     while (done < len) {
+         uint32_t pos = offset + done;
+@@ -530,23 +484,35 @@ static int rw_free_zone_range(mx_fs_t *fs, mx_inode_t *in, uint32_t from, uint32
+  * their own index writes, masters via the inode write below) before its
+  * bitmap bit is cleared and persisted. The caller persists the zeroed
+  * inode and clears the inode bit afterwards. */
+-static int rw_free_all_zones(mx_fs_t *fs, mx_inode_t *in, uint16_t ino)
++/* Drop the indirect/double masters that keep exceeds (A2-725):
++ * shared by rw_free_all_zones (keep=0: drop both) and mx_truncate.
++ * A2-681 per-master order inside the callees. */
++static __attribute__((noinline)) int rw_drop_masters(mx_fs_t *fs, mx_inode_t *in,
++                                                     uint16_t ino, uint32_t keep)
+ {
+-    uint32_t nblocks = (in->size + MX_ZONE_SIZE - 1) / MX_ZONE_SIZE;
+-    if (rw_free_zone_range(fs, in, 0, nblocks, ino) != MX_OK)
+-        return MX_EIO;
+-    if (in->zone[7]) {
++    if (keep <= MX_DIRECT_ZONES && in->zone[7]) {
+         uint32_t z = in->zone[7];
+         if (rw_drop_direct(fs, in, ino, &in->zone[7], z) != MX_OK)
+             return MX_EIO;
+     }
+-    if (mx_zone_valid(fs, in->zone[8])) {
++    if (keep <= (uint32_t)MX_DIRECT_ZONES + MX_INDIRECT_PER &&
++        mx_zone_valid(fs, in->zone[8])) {
+         uint32_t z = in->zone[8];
+         if (rw_free_double_children(fs, z) != MX_OK)
+             return MX_EIO;
+         if (rw_drop_direct(fs, in, ino, &in->zone[8], z) != MX_OK)
+             return MX_EIO;
+     }
++    return MX_OK;
++}
++
++static int rw_free_all_zones(mx_fs_t *fs, mx_inode_t *in, uint16_t ino)
++{
++    uint32_t nblocks = (in->size + MX_ZONE_SIZE - 1) / MX_ZONE_SIZE;
++    if (rw_free_zone_range(fs, in, 0, nblocks, ino) != MX_OK)
++        return MX_EIO;
++    if (rw_drop_masters(fs, in, ino, 0) != MX_OK)
++        return MX_EIO;
+     inode_zero(in);
+     return MX_OK;
+ }
+@@ -599,12 +565,34 @@ static int rw_dir_find(mx_fs_t *fs, const mx_inode_t *dir, const char *name,
+     return mx_dir_scan(fs, dir, name, nlen, pos_out, ino_out);
+ }
+ 
++/* Write one 32 B dirent (name 0 = all-zero slot). A short write maps
++ * to MX_EIO; a negative mx_write maps to itself (rw_dir_remove wraps
++ * every error to MX_EIO, exactly as its open-coded form did). */
++static __attribute__((noinline)) int rw_dir_write_ent(mx_fs_t *fs, uint16_t parentIno, uint32_t pos,
++                            uint16_t ino, const char *name)
++{
++    uint8_t e[MX_DIRENT_SIZE];
++    uint8_t i;
++    int32_t w;
++    for (i = 0; i < MX_DIRENT_SIZE; ++i)
++        e[i] = 0;
++    wr16(e, ino);
++    if (name) {
++        unsigned nlen = slen(name);
++        for (i = 0; i < nlen; ++i)
++            e[2 + i] = (uint8_t)name[i];
++    }
++    w = mx_write(fs, parentIno, pos, e, MX_DIRENT_SIZE);
++    if (w != (int32_t)MX_DIRENT_SIZE)
++        return w < 0 ? (int)w : MX_EIO;
++    return MX_OK;
++}
++
+ static int rw_dir_add(mx_fs_t *fs, uint16_t parentIno, const char *name, uint16_t childIno)
+ {
+     mx_inode_t dir;
+     uint32_t pos = 0;
+     uint8_t raw[MX_DIRENT_SIZE];
+-    unsigned nlen = slen(name);
+     if (mx_read_inode(fs, parentIno, &dir) != MX_OK)
+         return MX_EINVAL;
+     {
+@@ -618,20 +606,7 @@ static int rw_dir_add(mx_fs_t *fs, uint16_t parentIno, const char *name, uint16_
+         if (r < 0)
+             return (int)r;
+     }
+-    {
+-        uint8_t e[MX_DIRENT_SIZE];
+-        uint8_t i;
+-        int32_t w;
+-        for (i = 0; i < MX_DIRENT_SIZE; ++i)
+-            e[i] = 0;
+-        wr16(e, childIno);
+-        for (i = 0; i < nlen; ++i)
+-            e[2 + i] = (uint8_t)name[i];
+-        w = mx_write(fs, parentIno, pos, e, MX_DIRENT_SIZE);
+-        if (w != (int32_t)MX_DIRENT_SIZE)
+-            return w < 0 ? (int)w : MX_EIO;
+-    }
+-    return MX_OK;
++    return rw_dir_write_ent(fs, parentIno, pos, childIno, name);
+ }
+ 
+ static int rw_dir_remove(mx_fs_t *fs, uint16_t parentIno, const char *name, uint16_t *ino_out)
+@@ -644,17 +619,8 @@ static int rw_dir_remove(mx_fs_t *fs, uint16_t parentIno, const char *name, uint
+     e = rw_dir_find(fs, &dir, name, slen(name), &pos, ino_out);
+     if (e != MX_OK)
+         return e;
+-    {
+-        uint8_t z[MX_DIRENT_SIZE];
+-        uint8_t i;
+-        int32_t w;
+-        for (i = 0; i < MX_DIRENT_SIZE; ++i)
+-            z[i] = 0;
+-        w = mx_write(fs, parentIno, pos, z, MX_DIRENT_SIZE);
+-        if (w != (int32_t)MX_DIRENT_SIZE)
+-            return MX_EIO;
+-    }
+-    return MX_OK;
++    e = rw_dir_write_ent(fs, parentIno, pos, 0, 0);
++    return e == MX_OK ? MX_OK : MX_EIO;
+ }
+ 
+ static int rw_dir_empty(mx_fs_t *fs, const mx_inode_t *dir)
+@@ -739,31 +705,93 @@ int mx_setattr(mx_fs_t *fs, const char *path, uint16_t mask, uint16_t mode,
+     return rw_write_inode(fs, ino, &in);
+ }
+ 
+-int mx_create(mx_fs_t *fs, const char *path, uint16_t mode, uint16_t *ino_out)
++/* Shared operation prefixes (A2-725). The dirty-mark + split order is
++ * load-bearing (A2-681: the superblock VALID clear lands before any
++ * mutation; split errors precede lookups), so it lives in one place.
++ * rw_prep_parent adds the parent lookup + is-dir check (the shared
++ * CREATE/MKDIR/UNLINK prefix, in that order in all three);
++ * rw_prep_new adds must-not-exist + inode allocation (CREATE/MKDIR). */
++static __attribute__((noinline)) int rw_prep_split(mx_fs_t *fs, const char *path, char *parent,
++                         uint32_t pcap, char *name, uint32_t ncap)
+ {
+-    char parent[RW_PATH_MAX], name[MX_NAME_MAX + 1];
+-    uint16_t pino = 0, nino = 0, xino = 0;
+-    mx_inode_t pin, tmp, ni;
+-    int e;
+-
+     if (!fs || !fs->write_blk512)
+         return MX_EROFS;
+-    /* A2-681: the superblock VALID clear lands before any mutation. */
+     if (rw_mark_dirty(fs) != MX_OK)
+         return MX_EIO;
+-    e = rw_split(path, parent, sizeof parent, name, sizeof name);
++    return rw_split(path, parent, pcap, name, ncap);
++}
++
++static __attribute__((noinline)) int rw_prep_parent(mx_fs_t *fs, const char *path, char *parent,
++                          uint32_t pcap, char *name, uint32_t ncap,
++                          uint16_t *pino_out)
++{
++    mx_inode_t pin;
++    int e = rw_prep_split(fs, path, parent, pcap, name, ncap);
+     if (e)
+         return e;
+-    e = mx_lookup(fs, parent, &pino, &pin);
++    e = mx_lookup(fs, parent, pino_out, &pin);
+     if (e)
+         return e;
+     if (!mx_is_dir(&pin))
+         return MX_ENOTDIR;
++    return MX_OK;
++}
++
++static __attribute__((noinline)) int rw_prep_new(mx_fs_t *fs, const char *path, char *parent,
++                       uint32_t pcap, char *name, uint32_t ncap,
++                       uint16_t *pino_out, uint16_t *nino_out)
++{
++    mx_inode_t tmp;
++    uint16_t xino = 0;
++    int e = rw_prep_parent(fs, path, parent, pcap, name, ncap, pino_out);
++    if (e)
++        return e;
+     if (mx_lookup(fs, path, &xino, &tmp) == MX_OK)
+         return MX_EEXIST;
+-    nino = rw_alloc_inode(fs);
+-    if (!nino)
++    *nino_out = rw_alloc_inode(fs);
++    if (!*nino_out)
+         return MX_ENOSPC;
++    return MX_OK;
++}
++
++/* Free every zone of in, persist the zeroed inode, clear the inode
++ * bit (the UNLINK/RMDIR tail; A2-681 ordering inside the callees). */
++static __attribute__((noinline)) int rw_release_inode(mx_fs_t *fs, uint16_t ino, mx_inode_t *in)
++{
++    if (rw_free_all_zones(fs, in, ino) != MX_OK)
++        return MX_EIO;
++    rw_write_inode(fs, ino, in);
++    rw_free_inode(fs, ino);
++    return MX_OK;
++}
++
++/* Adjust a parent directory's link count (+1 on MKDIR, -1 on RMDIR);
++ * unreadable parent or zero floor leaves the inode untouched. */
++static __attribute__((noinline)) void rw_parent_nlinks(mx_fs_t *fs, uint16_t pino, int delta)
++{
++    mx_inode_t np;
++    if (mx_read_inode(fs, pino, &np) != MX_OK)
++        return;
++    if (delta > 0)
++        np.nlinks = (uint16_t)(np.nlinks + 1);
++    else if (np.nlinks > 0)
++        np.nlinks = (uint16_t)(np.nlinks - 1);
++    else
++        return;
++    rw_write_inode(fs, pino, &np);
++}
++
++int mx_create(mx_fs_t *fs, const char *path, uint16_t mode, uint16_t *ino_out)
++{
++    char parent[RW_PATH_MAX], name[MX_NAME_MAX + 1];
++    uint16_t pino = 0, nino = 0;
++    mx_inode_t ni;
++    int e;
++
++    e = rw_prep_new(fs, path, parent, sizeof parent, name, sizeof name,
++                    &pino, &nino);
++    if (e)
++        return e;
+     /* A2-632: bound the CREATE masked stretch (EMU 11,022): the lookup +
+      * alloc phase above runs ~3-4 K cycles, so one gap here keeps both
+      * halves under the 5,500-cycle interrupt window. */
+@@ -788,30 +816,16 @@ int mx_create(mx_fs_t *fs, const char *path, uint16_t mode, uint16_t *ino_out)
+ int mx_mkdir(mx_fs_t *fs, const char *path, uint16_t mode, uint16_t *ino_out)
+ {
+     char parent[RW_PATH_MAX], name[MX_NAME_MAX + 1];
+-    uint16_t pino = 0, nino = 0, xino = 0;
+-    mx_inode_t pin, tmp, ni, np;
++    uint16_t pino = 0, nino = 0;
++    mx_inode_t ni;
+     uint32_t z;
+     int e;
+     uint8_t *p;
+ 
+-    if (!fs || !fs->write_blk512)
+-        return MX_EROFS;
+-    /* A2-681: the superblock VALID clear lands before any mutation. */
+-    if (rw_mark_dirty(fs) != MX_OK)
+-        return MX_EIO;
+-    e = rw_split(path, parent, sizeof parent, name, sizeof name);
+-    if (e)
+-        return e;
+-    e = mx_lookup(fs, parent, &pino, &pin);
++    e = rw_prep_new(fs, path, parent, sizeof parent, name, sizeof name,
++                    &pino, &nino);
+     if (e)
+         return e;
+-    if (!mx_is_dir(&pin))
+-        return MX_ENOTDIR;
+-    if (mx_lookup(fs, path, &xino, &tmp) == MX_OK)
+-        return MX_EEXIST;
+-    nino = rw_alloc_inode(fs);
+-    if (!nino)
+-        return MX_ENOSPC;
+     z = rw_alloc_zone(fs);
+     if (!z) {
+         rw_free_inode(fs, nino);
+@@ -851,11 +865,7 @@ int mx_mkdir(mx_fs_t *fs, const char *path, uint16_t mode, uint16_t *ino_out)
+         rw_free_inode(fs, nino);
+         return e;
+     }
+-    /* parent nlinks++ */
+-    if (mx_read_inode(fs, pino, &np) == MX_OK) {
+-        np.nlinks = (uint16_t)(np.nlinks + 1);
+-        rw_write_inode(fs, pino, &np);
+-    }
++    rw_parent_nlinks(fs, pino, 1); /* parent nlinks++ */
+     if (ino_out)
+         *ino_out = nino;
+     return MX_OK;
+@@ -875,18 +885,9 @@ int mx_truncate(mx_fs_t *fs, uint16_t ino, uint32_t new_size)
+         return MX_EINVAL;
+ 
+     if (new_size > in.size) {
+-        uint8_t zz[32];
+-        uint32_t base = in.size, gap = new_size - in.size, i;
+-        for (i = 0; i < sizeof zz; ++i)
+-            zz[i] = 0;
+-        while (gap) {
+-            uint32_t n = gap > (uint32_t)sizeof zz ? (uint32_t)sizeof zz : gap;
+-            int32_t r = rw_write_data(fs, &in, base, zz, n);
+-            if (r < 0)
+-                return (int)r;
+-            base += n;
+-            gap -= n;
+-        }
++        int e = rw_zero_extend(fs, &in, new_size);
++        if (e)
++            return e;
+         /* rw_write_data already bumped size, but be explicit */
+         if (in.size < new_size)
+             in.size = new_size;
+@@ -907,18 +908,8 @@ int mx_truncate(mx_fs_t *fs, uint16_t ino, uint32_t new_size)
+          * below) before any bitmap bit is cleared. */
+         if (rw_free_zone_range(fs, &in, keep, old, ino) != MX_OK)
+             return MX_EIO;
+-        if (keep <= MX_DIRECT_ZONES && in.zone[7]) {
+-            uint32_t z = in.zone[7];
+-            if (rw_drop_direct(fs, &in, ino, &in.zone[7], z) != MX_OK)
+-                return MX_EIO;
+-        }
+-        if (keep <= (uint32_t)MX_DIRECT_ZONES + MX_INDIRECT_PER && mx_zone_valid(fs, in.zone[8])) {
+-            uint32_t z = in.zone[8];
+-            if (rw_free_double_children(fs, z) != MX_OK)
+-                return MX_EIO;
+-            if (rw_drop_direct(fs, &in, ino, &in.zone[8], z) != MX_OK)
+-                return MX_EIO;
+-        }
++        if (rw_drop_masters(fs, &in, ino, keep) != MX_OK)
++            return MX_EIO;
+         in.size = new_size;
+     }
+     /* A2-632: bound the TRUNC masked stretch (EMU 6,694): the free phase
+@@ -934,22 +925,13 @@ int mx_unlink(mx_fs_t *fs, const char *path)
+ {
+     char parent[RW_PATH_MAX], name[MX_NAME_MAX + 1];
+     uint16_t pino = 0, cino = 0;
+-    mx_inode_t pin, ci;
++    mx_inode_t ci;
+     int e;
+ 
+-    if (!fs || !fs->write_blk512)
+-        return MX_EROFS;
+-    /* A2-681: the superblock VALID clear lands before any mutation. */
+-    if (rw_mark_dirty(fs) != MX_OK)
+-        return MX_EIO;
+-    e = rw_split(path, parent, sizeof parent, name, sizeof name);
+-    if (e)
+-        return e;
+-    e = mx_lookup(fs, parent, &pino, &pin);
++    e = rw_prep_parent(fs, path, parent, sizeof parent, name, sizeof name,
++                       &pino);
+     if (e)
+         return e;
+-    if (!mx_is_dir(&pin))
+-        return MX_ENOTDIR;
+     e = rw_dir_remove(fs, pino, name, &cino);
+     if (e)
+         return e;
+@@ -965,10 +947,7 @@ int mx_unlink(mx_fs_t *fs, const char *path)
+     if (ci.nlinks == 0) {
+         /* A2-681: dirent removal (above, durable via mx_write) ->
+          * zone unmaps -> zeroed inode -> bitmap bits. */
+-        if (rw_free_all_zones(fs, &ci, cino) != MX_OK)
+-            return MX_EIO;
+-        rw_write_inode(fs, cino, &ci);
+-        rw_free_inode(fs, cino);
++        return rw_release_inode(fs, cino, &ci);
+     } else {
+         rw_write_inode(fs, cino, &ci);
+     }
+@@ -979,15 +958,10 @@ int mx_rmdir(mx_fs_t *fs, const char *path)
+ {
+     char parent[RW_PATH_MAX], name[MX_NAME_MAX + 1];
+     uint16_t pino = 0, cino = 0;
+-    mx_inode_t pin, ci, np;
++    mx_inode_t pin, ci;
+     int e, empty;
+ 
+-    if (!fs || !fs->write_blk512)
+-        return MX_EROFS;
+-    /* A2-681: the superblock VALID clear lands before any mutation. */
+-    if (rw_mark_dirty(fs) != MX_OK)
+-        return MX_EIO;
+-    e = rw_split(path, parent, sizeof parent, name, sizeof name);
++    e = rw_prep_split(fs, path, parent, sizeof parent, name, sizeof name);
+     if (e)
+         return e;
+     e = mx_lookup(fs, path, &cino, &ci);
+@@ -1008,14 +982,10 @@ int mx_rmdir(mx_fs_t *fs, const char *path)
+     e = rw_dir_remove(fs, pino, name, &cino);
+     if (e)
+         return e;
+-    if (rw_free_all_zones(fs, &ci, cino) != MX_OK)
+-        return MX_EIO;
+-    rw_write_inode(fs, cino, &ci);
+-    rw_free_inode(fs, cino);
+-    if (mx_read_inode(fs, pino, &np) == MX_OK && np.nlinks > 0) {
+-        np.nlinks = (uint16_t)(np.nlinks - 1);
+-        rw_write_inode(fs, pino, &np);
+-    }
++    e = rw_release_inode(fs, cino, &ci);
++    if (e != MX_OK)
++        return e;
++    rw_parent_nlinks(fs, pino, -1);
+     return MX_OK;
+ }
+ 
+@@ -1117,20 +1087,9 @@ int mx_rename(mx_fs_t *fs, const char *old_path, const char *new_path)
+         e = rw_dir_find(fs, &tmp, rw_oldname, slen(rw_oldname), &pos, &tino);
+         if (e)
+             return e;
+-        {
+-            uint8_t ent[MX_DIRENT_SIZE];
+-            uint8_t i;
+-            int32_t w;
+-            for (i = 0; i < MX_DIRENT_SIZE; ++i)
+-                ent[i] = 0;
+-            wr16(ent, tino);
+-            /* rw_split NUL-terminates: copy to the terminator. */
+-            for (i = 0; rw_newname[i]; ++i)
+-                ent[2 + i] = (uint8_t)rw_newname[i];
+-            w = mx_write(fs, opino, pos, ent, MX_DIRENT_SIZE);
+-            if (w != (int32_t)MX_DIRENT_SIZE)
+-                return w < 0 ? (int)w : MX_EIO;
+-        }
++        e = rw_dir_write_ent(fs, opino, pos, tino, rw_newname);
++        if (e)
++            return e;
+         return MX_OK;
+     }
+     /* General path: new dirent (durable) -> remove old dirent (durable),
+@@ -1143,6 +1102,11 @@ int mx_rename(mx_fs_t *fs, const char *old_path, const char *new_path)
+     e = rw_dir_add(fs, npino, rw_newname, oino);
+     if (e != MX_OK)
+         return e;
++    /* A2-725 (A2-708 nit): the new dirent must be durable before the old
++     * one is removed; without this barrier a cut between the two could
++     * leave the inode reachable under neither name. */
++    if (mx_flush(fs) != MX_OK)
++        return MX_EIO;
+     {
+         /* tino is dead past the target matrix: reuse it (see above). */
+         e = rw_dir_remove(fs, opino, rw_oldname, &tino);
+-- 
+2.53.0
+
