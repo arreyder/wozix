@@ -26,6 +26,10 @@
 #                      base's copy, or omit on a synthesized card)
 #   MAUX_KERNEL_NAME   ProDOS name for the kernel (default MAUX.SYSTEM)
 #   B59_BIN            Bank-59 VFS image (default: keep base's B59VFS)
+#   VBOOT_BIN          VFS boot glue (512 B, Main $0800) built against
+#                      the kernel's symbol listing; without it VFS_BOOT
+#                      never stages the MOUNT (A2-746)
+#   VRES_BIN           VFS resident glue (768 B, Main $1000), same build
 #   MSH_BIN            lab msh to stage as BIN/MSH (A2-746: the maux
 #                      play volume carries only the maux `sh`, which
 #                      has no functions or arithmetic; the P5SMOKE
@@ -62,6 +66,8 @@ BASE_PO="${BASE_PO:-}"
 MAUX_KERNEL_SYS="${MAUX_KERNEL_SYS:-}"
 MAUX_KERNEL_NAME="${MAUX_KERNEL_NAME:-MAUX.SYSTEM}"
 B59_BIN="${B59_BIN:-}"
+VBOOT_BIN="${VBOOT_BIN:-}"
+VRES_BIN="${VRES_BIN:-}"
 MSH_BIN="${MSH_BIN:-}"
 MINIX_ROOT_IMG="${MINIX_ROOT_IMG:-$ROOT/build/disks/maux-root.minix}"
 MINIX_EXTRA_TOOLS="${MINIX_EXTRA_TOOLS-cat mv rm make}"
@@ -175,6 +181,18 @@ if [[ -n $BASE_PO ]]; then
         "$ACX" import -f -d "$UNIT1" --raw -t BIN -a 0x0200 -n B59VFS "$B59_BIN" >/dev/null
         say "  B59VFS refreshed from B59_BIN"
     fi
+    if [[ -n $VBOOT_BIN ]]; then
+        [[ -f $VBOOT_BIN ]] || { say "  FAIL: VBOOT_BIN not found"; exit 1; }
+        "$ACX" delete -d "$UNIT1" -n VBOOT >/dev/null 2>&1 || true
+        "$ACX" import -f -d "$UNIT1" --raw -t BIN -a 0x0800 -n VBOOT "$VBOOT_BIN" >/dev/null
+        say "  VBOOT refreshed from VBOOT_BIN"
+    fi
+    if [[ -n $VRES_BIN ]]; then
+        [[ -f $VRES_BIN ]] || { say "  FAIL: VRES_BIN not found"; exit 1; }
+        "$ACX" delete -d "$UNIT1" -n VRES >/dev/null 2>&1 || true
+        "$ACX" import -f -d "$UNIT1" --raw -t BIN -a 0x1000 -n VRES "$VRES_BIN" >/dev/null
+        say "  VRES refreshed from VRES_BIN"
+    fi
 else
     say "  no BASE_PO: synthesizing unit 1 from the pinned ProDOS seed"
     stage_preflight_seed_cache "${THIRD_PARTY_SRC:-~/wozix/a2-438}" "$ROOT" ProDOS_2_4_3.po >>"$LOG" 2>&1 ||
@@ -252,6 +270,12 @@ fi
 if [[ -n $MSH_BIN ]]; then
     grep -qw "MSH" "$OUT/unit1-ls.txt" || { say "  FAIL: MSH missing on unit 1"; FAILED=1; }
 fi
+if [[ -n $VBOOT_BIN ]]; then
+    grep -qw "VBOOT" "$OUT/unit1-ls.txt" || { say "  FAIL: VBOOT missing on unit 1"; FAILED=1; }
+fi
+if [[ -n $VRES_BIN ]]; then
+    grep -qw "VRES" "$OUT/unit1-ls.txt" || { say "  FAIL: VRES missing on unit 1"; FAILED=1; }
+fi
 say "  unit 1 acx listing verified"
 U2X="$OUT/unit2-x.img"
 dd if="$CARD" of="$U2X" bs=512 skip=65536 count="$U2BLOCKS" status=none
@@ -287,6 +311,7 @@ say "  staged smoke script validated ($SSZ B, all markers, quotes/newline/sentin
     echo "# unit 1: ProDOS boot volume (card block 0; base: ${BASE_PO:-synthesized})"
     echo "# unit 2: Minix v2 RW copy at card block 65536 ($U2BYTES B sha256 $U2SHA)"
     echo "# inputs: BASE_PO=${BASE_PO:-} MAUX_KERNEL_SYS=${MAUX_KERNEL_SYS:-} MAUX_KERNEL_NAME=$MAUX_KERNEL_NAME B59_BIN=${B59_BIN:-} MSH_BIN=${MSH_BIN:-}"
+    echo "#         VBOOT_BIN=${VBOOT_BIN:-} VRES_BIN=${VRES_BIN:-}"
     echo "#         MINIX_ROOT_IMG=$MINIX_ROOT_IMG MINIX_EXTRA_TOOLS=${MINIX_EXTRA_TOOLS:-} MINIX_TOOL_PO=${MINIX_TOOL_PO:-}"
     echo "#         M7_PHASE5_SELFMAKE=$M7_PHASE5_SELFMAKE SELFMAKE_DIR=$SELFMAKE_DIR"
 } > "$OUT/manifest.txt"
