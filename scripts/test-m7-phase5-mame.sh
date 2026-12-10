@@ -314,6 +314,10 @@ scripts/emu-run.sh -i "$WORK/card.hdv" -o "$WORK/run1" -p target -d apple2ee \
     -e 'A2_KEYS=msh /bin/P5SMOKE\r' >"$WORK/emu.log" 2>&1 &
 EMU_PID=$!
 n=0
+# A2-746: emu-run creates RUN_DIR asynchronously; the transcript
+# redirect below must not race it (the first live attempt died here
+# and cost an aborted launch).
+mkdir -p "$WORK/run1"
 : > "$WORK/run1/transcript.txt"
 start=$(date +%s)
 while kill -0 "$EMU_PID" 2>/dev/null; do
