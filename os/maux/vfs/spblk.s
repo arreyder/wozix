@@ -34,6 +34,13 @@ SP_MASK_IRQ = 0
 ; firmware call (cli after its php; its plp restores the caller's I), so
 ; vfsp1_asm.s's upcall targets can tail-call instead of cli/jsr/sei --
 ; two bytes less hardware stack under the firmware's own 16.
+; A2-817: the maux build now assembles SP_MASK_IRQ=1 instead. An IRQ
+; taken inside the SmartPort firmware's inline-parameter dispatch
+; returns through the kernel wrapper and the firmware's stacked-frame
+; adjust (+3) lands on a foreign frame, corrupting its return into the
+; staging routine (mid-instruction $1211 php -> stale-frame rts -> BRK
+; at the post-cutover VRES call). Masking across the stub call removes
+; the race; vfsp1_asm.s tail-calls under either flag.
 .ifndef SP_OPEN_IRQ
 SP_OPEN_IRQ = 0
 .endif

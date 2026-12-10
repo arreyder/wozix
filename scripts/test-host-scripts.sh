@@ -38,4 +38,6 @@ echo "== host-scripts: emu-run /work guard =="
 sh scripts/test-emu-run-guard.sh
 echo "== host-scripts: kernel budget =="
 python3 -W error -B -m unittest discover -s scripts -p 'test_check_kernel_budget.py'
+echo "== host-scripts: spmask (A2-817) =="
+python3 -I -B scripts/check-spmask.py
 echo "host-scripts: ALL PASS"
