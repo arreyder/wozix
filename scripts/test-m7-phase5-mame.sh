@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 # A2-743: headless MAME qualification harness for M7 Phase 5 ProDOS
 # eviction + Minix root (lab 0023+0024+0025, A2-741 kernel + A2-738
-# maux-root.minix). One boot covers the 10 steps of
-# m7-phase5-minix-root-plan.md sec 5 via the BIN/P5SMOKE guest script.
+# maux-root.minix). A2-795: pre-cutover checks run from BIN/P5SMOKE
+# (P markers), the pre script's last block performs the cutover itself,
+# prints its result with builtins only (`export`), and then spawns the
+# post-cutover half in-process as `msh /mnt/MINIX/bin/P5POST` -- the
+# mount path form is the one whose open still resolves after ProDOS
+# retires (a `/bin/...` open boot-prefixes to the dead ProDOS volume
+# through VR_XLATE_P).
 #
 #   scripts/test-m7-phase5-mame.sh --stage-only
 #       HOST-only preflight (0 MAME/Docker runs): build a2minix +
@@ -39,7 +44,11 @@
 #   MINIX_EXTRA_TOOLS  post-cutover tools the smoke runs that the
 #                      A2-729 root image does not carry; extracted
 #                      from MINIX_TOOL_PO's BIN/ and put in /bin
-#                      (default: cat mv rm make; set empty to skip)
+#                      (default: cat mv rm make sh echo; set empty
+#                      to skip). echo matters: `run cutover` prints
+#                      the captured cutover text through it
+#                      post-switch (A2-795); sh matters: the smoke's
+#                      DF_MINIX_ROW check statfs's /mnt/MINIX/bin/sh.
 #   MINIX_TOOL_PO      volume the extra tools come from (default:
 #                      BASE_PO -- the maux play volume's own tools)
 #   M7_PHASE5_SELFMAKE=1  include the guest selfmake step (slower boot)
@@ -75,7 +84,7 @@ MSH_BIN="${MSH_BIN:-}"
 CSEG_BIN="${CSEG_BIN:-}"
 KSEG_BIN="${KSEG_BIN:-}"
 MINIX_ROOT_IMG="${MINIX_ROOT_IMG:-$ROOT/build/disks/maux-root.minix}"
-MINIX_EXTRA_TOOLS="${MINIX_EXTRA_TOOLS-cat mv rm make}"
+MINIX_EXTRA_TOOLS="${MINIX_EXTRA_TOOLS-cat mv rm make sh echo}"
 MINIX_TOOL_PO="${MINIX_TOOL_PO:-$BASE_PO}"
 M7_PHASE5_SELFMAKE="${M7_PHASE5_SELFMAKE:-0}"
 SELFMAKE_DIR="${SELFMAKE_DIR:-/mnt/MINIX}"
@@ -106,12 +115,14 @@ mkdir -p "$OUT" "$ROOT/build/reports"
 : > "$LOG"
 say() { echo "$@" | tee -a "$LOG"; }
 
-# Every P5_ marker the staged guest script must be able to emit
-# (C_SELFMAKE* alternates on M7_PHASE5_SELFMAKE; P5-DONE is the sentinel).
-REQUIRED="DF_MINIX_ROW DF_MINIX_K DF_PRODOS DF_NOPE DF_OVERLONG LN_LINK
-LN_CAT LN_USAGE LN_PRODOS MV_ORDER CHMOD DF_CONSOLE DF_MNT C_CUTOVER
-C_DF_ROOT C_DF_MNT C_DF_TTY C_LINK C_LINK_CAT C_MV C_RM C_CHMOD
-C_OVERLONG C_LINK2 C_LINK2_CAT C_REPEAT C_MV2 C_RM2"
+# Every P5_ marker the staged guest scripts must be able to emit.
+# A2-795 split: the pre script (BIN/P5SMOKE) emits the P markers and the
+# cutover; the post script (/bin/P5POST on the Minix root) emits the C
+# markers, the C_SELFMAKE* alternate (per M7_PHASE5_SELFMAKE) and P5-DONE.
+PRE_REQUIRED="DF_MINIX_ROW DF_MINIX_K DF_PRODOS DF_NOPE DF_OVERLONG LN_LINK
+LN_CAT LN_USAGE LN_PRODOS MV_ORDER CHMOD DF_CONSOLE DF_MNT C_CUTOVER"
+POST_REQUIRED="C_DF_ROOT C_DF_MNT C_DF_TTY C_LINK C_LINK_CAT C_MV C_RM
+C_CHMOD C_OVERLONG C_LINK2 C_LINK2_CAT C_REPEAT C_MV2 C_RM2"
 
 say "== 1. host tools (a2minix, a2screen) =="
 go build -o "$A2MINIX" ./cmd/a2minix >>"$LOG" 2>&1
@@ -148,11 +159,13 @@ fi
 cp -f "$MINIX_ROOT_IMG" "$UNIT2"
 chmod u+w "$UNIT2"
 say "  unit 2 base: $MINIX_ROOT_IMG sha256 $(sha256sum "$MINIX_ROOT_IMG" | cut -d' ' -f1)"
-# A2-746: the A2-729 root image carries the 83-tool card set only, and
-# the P5SMOKE post-cutover steps run cat/mv/rm (and make when
+# A2-746/A2-795: the A2-729 root image carries the 83-tool card set
+# only, and the post-cutover steps run cat/mv/rm/echo (and make when
 # SELFMAKE=1) -- none of which are in that set. Stage them from the
 # maux play volume's BIN/ (same kernel ABI, same $0800 convention)
 # so the cutover's `/`-rooted fallback finds them at /bin/<tool>.
+# echo is required: msh's echo is external and `run cutover` prints the
+# captured cutover text through it after the switch.
 if [[ -n $MINIX_EXTRA_TOOLS ]]; then
     [[ -n $MINIX_TOOL_PO && -f $MINIX_TOOL_PO ]] ||
         { say "  FAIL: MINIX_EXTRA_TOOLS needs a readable MINIX_TOOL_PO (BASE_PO=$BASE_PO)"; exit 1; }
@@ -164,6 +177,17 @@ if [[ -n $MINIX_EXTRA_TOOLS ]]; then
             { say "  FAIL: staging /bin/$t into unit 2"; exit 1; }
         say "  unit 2 extra tool: /bin/$t <- $MINIX_TOOL_PO BIN/$TU $(sha256sum "$OUT/x-$t.bin" | cut -c1-16)"
     done
+fi
+# A2-795: the post-cutover script runs under the lab msh on the Minix
+# root; overwrite the A2-729 image's msh with this tree's pinned build
+# so the split smoke's msh idiom (functions, $((...)), slurp) is the
+# one that executes post-switch.
+if [[ -n $MSH_BIN ]]; then
+    [[ -f $MSH_BIN ]] || { say "  FAIL: MSH_BIN=$MSH_BIN not found"; exit 1; }
+    "$A2MINIX" rm "$UNIT2" "/bin/msh" >>"$LOG" 2>&1 || true
+    "$A2MINIX" put "$UNIT2" "$MSH_BIN" "/bin/msh" --mode 0755 >>"$LOG" 2>&1 ||
+        { say "  FAIL: staging /bin/msh into unit 2"; exit 1; }
+    say "  unit 2 /bin/msh <- MSH_BIN ($(stat -c %s "$MSH_BIN") B sha256 $(sha256sum "$MSH_BIN" | cut -c1-16))"
 fi
 U2BYTES=$(stat -c %s "$UNIT2")
 U2SHA=$(sha256sum "$UNIT2" | cut -d' ' -f1)
@@ -247,11 +271,14 @@ else
     fi
 fi
 
-# A2-746: the maux play volume's shell is the maux `sh` (no functions,
-# no $((...)), no case in the smoke's idiom); P5SMOKE is written for
-# the lab msh. Stage MSH_BIN as BIN/MSH so the boot line
-# `msh /bin/P5SMOKE` resolves. The kernel's virtual root maps
-# /bin -> /MAUX/BIN, so the ProDOS name is MSH.
+# A2-746/A2-795: the maux play volume's shell is the maux `sh` (no
+# functions, no $((...)), no case in the smoke's idiom); P5SMOKE is
+# written for the lab msh. Stage MSH_BIN as BIN/MSH so the boot line
+# `msh /bin/P5SMOKE` resolves pre-cutover (virtual root maps
+# /bin -> /MAUX/BIN, so the ProDOS name is MSH). Post-cutover the same
+# `msh` name resolves through the VFS to the Minix root's /bin/msh,
+# which the base image already carries -- that is what makes the typed
+# line's second command `msh /bin/P5POST` work after the switch.
 if [[ -n $MSH_BIN ]]; then
     [[ -f $MSH_BIN ]] || { say "  FAIL: MSH_BIN=$MSH_BIN not found"; exit 1; }
     "$ACX" mkdir -d "$UNIT1" BIN >/dev/null 2>&1 || true
@@ -263,19 +290,26 @@ else
     say "  (no MSH_BIN: BIN/MSH absent -- the P5SMOKE boot line needs it)"
 fi
 
-say "== 5. guest smoke script -> BIN/P5SMOKE =="
+say "== 5. guest smoke scripts (pre -> BIN/P5SMOKE; post -> /bin/P5POST) =="
 sed -e "s/@SELFMAKE@/$M7_PHASE5_SELFMAKE/g" -e "s|@SELFMAKE_DIR@|$SELFMAKE_DIR|g" \
     "$ROOT/scripts/m7-phase5-smoke.msh" > "$OUT/p5smoke.msh"
 SMOKE="$OUT/p5smoke.msh"
+sed -e "s/@SELFMAKE@/$M7_PHASE5_SELFMAKE/g" -e "s|@SELFMAKE_DIR@|$SELFMAKE_DIR|g" \
+    "$ROOT/scripts/m7-phase5-post.msh" > "$OUT/p5post.msh"
+SMOKE_POST="$OUT/p5post.msh"
 # A BASE_PO copy already carries BIN/; a synthesized seed volume does
 # not, and acx import --dir fails into a missing directory.
 "$ACX" mkdir -d "$UNIT1" BIN >/dev/null 2>&1 || true
 SSZ=$(stat -c %s "$SMOKE")
-(( SSZ <= 2200 )) || { say "  FAIL: staged smoke script is $SSZ B (msh buffer caps near 2.5 KiB, limit 2200)"; exit 1; }
+(( SSZ <= 2200 )) || { say "  FAIL: staged pre script is $SSZ B (msh buffer caps near 2.5 KiB, limit 2200)"; exit 1; }
 "$ACX" import -f -d "$UNIT1" --raw -t TXT -a 0 --dir=BIN -n P5SMOKE "$SMOKE" >/dev/null
 "$ACX" export --raw -d "$UNIT1" -o "$OUT/p5smoke.out" BIN/P5SMOKE >/dev/null
 cmp -s "$OUT/p5smoke.out" "$SMOKE" || { say "  FAIL: P5SMOKE import/export mismatch"; exit 1; }
-say "  BIN/P5SMOKE staged and byte-verified ($SSZ B)"
+PSSZ=$(stat -c %s "$SMOKE_POST")
+(( PSSZ <= 2200 )) || { say "  FAIL: staged post script is $PSSZ B (msh buffer caps near 2.5 KiB, limit 2200)"; exit 1; }
+"$A2MINIX" put "$UNIT2" "$SMOKE_POST" "/bin/P5POST" --mode 0755 >>"$LOG" 2>&1 ||
+    { say "  FAIL: staging /bin/P5POST into unit 2"; exit 1; }
+say "  BIN/P5SMOKE staged and byte-verified ($SSZ B); /bin/P5POST on the Minix root ($PSSZ B)"
 
 say "== 6. assemble the 2-unit card =="
 cp -f "$UNIT1" "$CARD"
@@ -317,22 +351,34 @@ if [[ -n $MINIX_EXTRA_TOOLS ]]; then
     for t in $MINIX_EXTRA_TOOLS; do
         grep -qx "$t" "$OUT/unit2-bin.txt" || { say "  FAIL: /bin/$t missing from staged unit 2"; FAILED=1; }
     done
-    say "  unit 2 extra tools present: $MINIX_EXTRA_TOOLS"
+    grep -qx "P5POST" "$OUT/unit2-bin.txt" || { say "  FAIL: /bin/P5POST missing from staged unit 2"; FAILED=1; }
+    say "  unit 2 extra tools present: $MINIX_EXTRA_TOOLS + P5POST"
 fi
-grep -q "@SELFMAKE@\|@SELFMAKE_DIR@" "$SMOKE" && { say "  FAIL: unsubstituted token in staged smoke script"; FAILED=1; }
-for tag in $REQUIRED; do
-    grep -q "$tag" "$SMOKE" || { say "  FAIL: staged smoke script cannot emit P5_$tag"; FAILED=1; }
+"$A2MINIX" cat "$U2X" /bin/P5POST 2>/dev/null | cmp -s - "$SMOKE_POST" ||
+    { say "  FAIL: /bin/P5POST on unit 2 differs from the staged post script"; FAILED=1; }
+if [[ -n $MSH_BIN ]]; then
+    "$A2MINIX" cat "$U2X" /bin/msh 2>/dev/null | cmp -s - "$MSH_BIN" ||
+        { say "  FAIL: /bin/msh on unit 2 differs from MSH_BIN"; FAILED=1; }
+fi
+grep -q "@SELFMAKE@\|@SELFMAKE_DIR@" "$SMOKE" "$SMOKE_POST" && { say "  FAIL: unsubstituted token in staged smoke script"; FAILED=1; }
+for tag in $PRE_REQUIRED; do
+    grep -q "$tag" "$SMOKE" || { say "  FAIL: staged pre script cannot emit P5_$tag"; FAILED=1; }
+done
+for tag in $POST_REQUIRED; do
+    grep -q "$tag" "$SMOKE_POST" || { say "  FAIL: staged post script cannot emit P5_$tag"; FAILED=1; }
 done
 if [[ $M7_PHASE5_SELFMAKE == 1 ]]; then
-    grep -q "C_SELFMAKE" "$SMOKE" || { say "  FAIL: SELFMAKE=1 but no C_SELFMAKE marker"; FAILED=1; }
+    grep -q "C_SELFMAKE" "$SMOKE_POST" || { say "  FAIL: SELFMAKE=1 but no C_SELFMAKE marker"; FAILED=1; }
 else
-    grep -q "C_SELFMAKE_SKIP" "$SMOKE" || { say "  FAIL: no C_SELFMAKE_SKIP marker"; FAILED=1; }
+    grep -q "C_SELFMAKE_SKIP" "$SMOKE_POST" || { say "  FAIL: no C_SELFMAKE_SKIP marker"; FAILED=1; }
 fi
-Q=$(tr -cd '"' < "$SMOKE" | wc -c)
-(( Q % 2 == 0 )) || { say "  FAIL: unbalanced double quotes in staged smoke script"; FAILED=1; }
-[[ -z $(tail -c 1 "$SMOKE") ]] || { say "  FAIL: staged smoke script lacks trailing newline"; FAILED=1; }
-grep -q "P5-DONE" "$SMOKE" || { say "  FAIL: no P5-DONE sentinel"; FAILED=1; }
-say "  staged smoke script validated ($SSZ B, all markers, quotes/newline/sentinel)"
+for f in "$SMOKE" "$SMOKE_POST"; do
+    Q=$(tr -cd '"' < "$f" | wc -c)
+    (( Q % 2 == 0 )) || { say "  FAIL: unbalanced double quotes in $f"; FAILED=1; }
+    [[ -z $(tail -c 1 "$f") ]] || { say "  FAIL: $f lacks trailing newline"; FAILED=1; }
+done
+grep -q "P5-DONE" "$SMOKE_POST" || { say "  FAIL: no P5-DONE sentinel in the staged post script"; FAILED=1; }
+say "  staged scripts validated (pre $SSZ B / post $PSSZ B, all markers, quotes/newline/sentinel)"
 {
     echo "# m7-phase5 card -- built by scripts/test-m7-phase5-mame.sh"
     echo "# branch: $(git -C "$ROOT" rev-parse --abbrev-ref HEAD) @ $(git -C "$ROOT" rev-parse --short HEAD)"
@@ -352,7 +398,7 @@ SECS=900
 
 if ((STAGE)); then
     say "== 8. MAME command (not run: --stage-only) =="
-    say "  MAME_ROMPATH=$MAME_ROMPATH scripts/emu-run.sh -i $CARD -o \$WORK/run1 -p target -d apple2ee -t $SECS -e A2_CAPS=off -e A2_KEY_DELAY=2400 -e A2_LIVE=1 -e \$'A2_KEYS=msh /bin/P5SMOKE\\r'  (a real CR: a literal backslash-r types as text)"
+    say "  MAME_ROMPATH=$MAME_ROMPATH scripts/emu-run.sh -i $CARD -o \$WORK/run1 -p target -d apple2ee -t $SECS -e A2_CAPS=off -e A2_KEY_DELAY=2400 -e A2_LIVE=1 -e \$'A2_KEYS=msh /bin/P5SMOKE\\r'  (a real CR: a literal backslash-r types as text; the pre script runs the post half itself)"
     say "  then: python3 scripts/check-m7-phase5-run.py \$WORK/run1"
     say "test-m7-phase5-mame: --stage-only PASS (0 MAME invocations)"
     exit 0

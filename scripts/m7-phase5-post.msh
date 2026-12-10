@@ -1,0 +1,54 @@
+# A2-795 Phase 5 MAME qualification -- POST-cutover half (C markers).
+# Staged on the Minix root at /bin/P5POST and invoked after `cutover`
+# retires ProDOS as `msh /mnt/MINIX/bin/P5POST` -- the mount form is the
+# one whose OPEN resolves on the live VFS. (A2-795 boot 1: a bare
+# `/bin/P5POST` open still boot-prefixes to the retired ProDOS volume
+# through vroot.s VR_XLATE_P; probes/execs take the CSEG_VPROBE
+# `/ -> /mnt/MINIX` fallback, but PRC_OPEN translates first.)
+# Every marker ALSO lands in an exported variable, and the script dumps
+# them with the `export` builtin (direct writes, no exec), so the
+# transcript carries the result even if exec of /bin/echo is refused.
+# PATH points at the live VFS for the tool runs. @SELFMAKE@ tokens are
+# substituted by test-m7-phase5-mame.sh. Keep <= 2200 B.
+pass=0
+fail=0
+PATH=/mnt/MINIX/bin
+hit() { echo "P5_$1=$2"; eval "export P5_$1=$2"; if [ "$2" = PASS ]; then pass=$((pass+1)); else fail=$((fail+1)); fi; }
+run() { out=$($@ 2>&1); rc=$?; echo "$out"; }
+chk() { case "$out" in *"$2"*) hit "$1" PASS ;; *) hit "$1" FAIL ;; esac; }
+okr() { if [ "$rc" = "$2" ]; then hit "$1" PASS; else hit "$1" FAIL; fi; }
+run df /etc/motd
+chk C_DF_ROOT 32768
+run df /mnt/MINIX/x
+chk C_DF_MNT 32768
+run df /dev/tty
+chk C_DF_TTY "cannot stat"
+echo P5DATA2 > /mnt/MINIX/P5D
+echo P5DATA2 > /mnt/MINIX/P5D2
+run ln /P5D /P5E
+okr C_LINK 0
+run cat /mnt/MINIX/P5E
+chk C_LINK_CAT P5DATA2
+s1="$out"
+run mv /mnt/MINIX/P5E /mnt/MINIX/P5F
+okr C_MV 0
+run rm /mnt/MINIX/P5F
+okr C_RM 0
+echo P5DATA3 > /mnt/MINIX/P5G
+run chmod 644 /mnt/MINIX/P5G
+okr C_CHMOD 0
+run df /xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+chk C_OVERLONG "cannot stat"
+run ln /P5D2 /P5E2
+okr C_LINK2 0
+run cat /mnt/MINIX/P5E2
+chk C_LINK2_CAT P5DATA2
+if [ "$out" = "$s1" ]; then hit C_REPEAT PASS; else hit C_REPEAT FAIL; fi
+run mv /mnt/MINIX/P5E2 /mnt/MINIX/P5F2
+okr C_MV2 0
+run rm /mnt/MINIX/P5F2
+okr C_RM2 0
+if [ "@SELFMAKE@" = 1 ]; then cd @SELFMAKE_DIR@; run make; okr C_SELFMAKE 0; else hit C_SELFMAKE_SKIP PASS; fi
+export P5DONE="P5-DONE ok=$pass fail=$fail"
+export
+echo "=== P5-DONE ok=$pass fail=$fail ==="

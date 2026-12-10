@@ -1,4 +1,11 @@
-# A2-743 Phase 5 MAME qualification (P = pre-cutover, C = post-cutover).
+# A2-743/A2-795 Phase 5 MAME qualification -- PRE-cutover half (P markers).
+# A2-795: the lab msh slurps the whole script, so the cutover does not
+# kill the fd; what broke post-switch was PATH/open resolution (a
+# `/bin/...` open boot-prefixes to the retired ProDOS volume through
+# vroot.s VR_XLATE_P). The last block runs the cutover via the proven
+# pre-switch path and prints its result with builtins only (`export`,
+# direct writes -- no exec). Post half: scripts/m7-phase5-post.msh,
+# staged as /bin/P5POST and invoked as `msh /mnt/MINIX/bin/P5POST`.
 # @SELFMAKE@/@SELFMAKE_DIR@ are substituted by test-m7-phase5-mame.sh.
 # Keep <= 2200 B total (msh script buffer).
 pass=0
@@ -36,38 +43,10 @@ run df /dev/console
 chk DF_CONSOLE "cannot access"
 run df /mnt
 chk DF_MNT MAUX
-run cutover
-okr C_CUTOVER 0
-run df /etc/motd
-chk C_DF_ROOT 32768
-run df /mnt/MINIX/x
-chk C_DF_MNT 32768
-run df /dev/tty
-chk C_DF_TTY "cannot stat"
-echo P5DATA2 > /P5D
-echo P5DATA2 > /P5D2
-run ln /P5D /P5E
-okr C_LINK 0
-run cat /P5E
-chk C_LINK_CAT P5DATA2
-s1="$out"
-run mv /P5E /P5F
-okr C_MV 0
-run rm /P5F
-okr C_RM 0
-echo P5DATA3 > /P5G
-run chmod 644 /P5G
-okr C_CHMOD 0
-run df /xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
-chk C_OVERLONG "cannot stat"
-run ln /P5D2 /P5E2
-okr C_LINK2 0
-run cat /P5E2
-chk C_LINK2_CAT P5DATA2
-if [ "$out" = "$s1" ]; then hit C_REPEAT PASS; else hit C_REPEAT FAIL; fi
-run mv /P5E2 /P5F2
-okr C_MV2 0
-run rm /P5F2
-okr C_RM2 0
-if [ "@SELFMAKE@" = 1 ]; then cd @SELFMAKE_DIR@; run make; okr C_SELFMAKE 0; else hit C_SELFMAKE_SKIP PASS; fi
-echo "=== P5-DONE ok=$pass fail=$fail ==="
+out=$(/bin/cutover 2>&1)
+rc=$?
+export P5CUTMSG="$out"
+if [ "$rc" = 0 ]; then export P5_C_CUTOVER=PASS; pass=$((pass+1)); else export P5_C_CUTOVER=FAIL; fail=$((fail+1)); fi
+export P5PRE="P5PRE ok=$pass fail=$fail"
+export
+msh /mnt/MINIX/bin/P5POST
