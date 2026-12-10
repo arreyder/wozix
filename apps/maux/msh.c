@@ -1157,21 +1157,27 @@ static NOINLINE int eval_sub(char *s, char *e)
     char sv = *e; int rc; *e = 0; rc = eval_str(s); *e = sv; return rc;
 }
 
-/* A2-813: parse-spine trampolines. Every NOINLINE function in
- * msh ends in a plyxN+rts epilogue walker that pops a
- * jsr-planted return frame. The A2-812 boot proved the
- * hazard is not eval_str/a_prec-specific: exec_andor's
- * walker ($226D) popped an inherited frame ($233B) and
- * BRK'd. Sibling-call optimization cannot be disabled in
- * llvm-mos (-fno-optimize-sibling-calls verified inert;
- * -O1/-Os/-O2 still jmp and overflow $BE00), so every
- * spine entry reachable without a preceding jsr in the
- * same timeline -- fork-child _exit(f(...)) tails and
- * outermost chain entries -- goes through a volatile-sink
- * trampoline that forces a real jsr. Nested jsr entries
- * from trampoline-entered bodies plant their own frames
- * and stay direct. check-eval-frame censuses all walker
- * epilogues and asserts jsr-only entry. */
+/* A2-813/A2-815: fork-tail trampolines. Every NOINLINE
+ * function in msh ends in a plyxN+rts epilogue walker
+ * that pops a jsr-planted return frame. The A2-812 boot
+ * proved the hazard is not eval_str/a_prec-specific:
+ * exec_andor's walker ($226D) popped an inherited frame
+ * ($233B) and BRK'd. Sibling-call optimization cannot be
+ * disabled in llvm-mos (-fno-optimize-sibling-calls
+ * verified inert; -O1/-Os/-O2 still jmp and overflow
+ * $BE00), so entries reachable without a preceding jsr
+ * in the same timeline go through an asm-barrier sink
+ * trampoline that forces a real jsr. A2-815 constraint:
+ * trampolines ONLY at fork-child _exit(f(...)) tails
+ * (eval_sub_top, exec_cmd_top, exec_andor_top) plus the
+ * A2-809/A2-811 outermost entries (eval_str_top,
+ * a_prec_top). Normal chain sites stay direct jsr: the
+ * A2-813 sweep's normal-site trampolines shifted parent
+ * stack depth on the cmd-subst path and regressed the
+ * pre suite at subst #3 (A2-814); fork-site trampolines
+ * change only fork-child depth, never the parent's.
+ * check-eval-frame censuses all walker epilogues and
+ * asserts jsr-only entry plus this site discipline. */
 static NOINLINE int eval_sub_top(char *s, char *e)
 {
     int rc = eval_sub(s, e);
@@ -1329,7 +1335,7 @@ static NOINLINE int exec_pipe(char *s)
     p_se[nst++] = p;
     if (nst == 1) {
         u8 oc = in_cond; if (neg) in_cond = 1;
-        rc = exec_cmd_top(s, 0); in_cond = oc;
+        rc = exec_cmd(s, 0); in_cond = oc;
     } else {
         for (i = 0; i < nst; ++i) {
             int pfd[2]; u8 last = (u8)(i == nst - 1); pid_t dp = -1;
@@ -1367,13 +1373,6 @@ static NOINLINE int exec_pipe(char *s)
     *en = sv_en; return rc;
 }
 
-static NOINLINE int exec_pipe_top(char *s)
-{
-    int rc = exec_pipe(s);
-    __asm__ volatile("" ::: "memory");
-    return rc;
-}
-
 static NOINLINE int exec_andor(char *s)
 {
     char *p = s, *seg = s; u8 prev = 0; int rc = 0;
@@ -1387,7 +1386,7 @@ static NOINLINE int exec_andor(char *s)
         if (!*p || op) {
             if (!prev || (prev == 1 && rc == 0) || (prev == 2 && rc != 0)) {
                 char sv = *p; u8 oc = in_cond; *p = 0; if (op) in_cond = 1;
-                rc = exec_pipe_top(seg); in_cond = oc; *p = sv;
+                rc = exec_pipe(seg); in_cond = oc; *p = sv;
             }
             if (!*p) break;
             prev = op; p += 2; seg = p; continue;
@@ -1441,7 +1440,7 @@ static NOINLINE int eval_str(char *s)
                     if (pid == 0) { is_tty = 0; _exit(exec_andor_top(cs)); }
                     else if (pid > 0) { add_job(pid); rc = last_rc = 0; }
                     else rc = 1;
-                } else rc = exec_andor_top(cs);
+                } else rc = exec_andor(cs);
             }
             *p = sv;
             if (!*p) break;
