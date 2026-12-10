@@ -341,6 +341,7 @@ static NOINLINE char *slurp_fd(int fd)
 }
 
 static int eval_str(char *s);
+static int eval_str_top(char *s);
 static char *expand_nosplit(const char *w, u8 hd);
 
 #ifdef MSH_USE_LC
@@ -429,7 +430,7 @@ static NOINLINE char *run_cmdsubst(const char *cmd, u16 len)
     if (pid == 0) {
         char *cp = xstrndup(cmd, len);
         close(pfd[0]); dup2(pfd[1], 1); close(pfd[1]);
-        is_tty = 0; _exit(eval_str(cp));
+        is_tty = 0; _exit(eval_str_top(cp));
     }
     close(pfd[1]); res = slurp_fd(pfd[0]); close(pfd[0]);
     subst_rc = wait_one(pid);
@@ -869,12 +870,12 @@ static LC_CODE int run_builtin(i8 id, int ac, char **av)
     case BI_EVAL: {
         SB b; int r; if (ac < 2) return 0;
         sb_init(&b); for (i = 1; i < ac; ++i) { if (i > 1) sb_c(&b, ' '); sb_s(&b, av[i]); }
-        r = eval_str(b.d); free(b.d); return r;
+        r = eval_str_top(b.d); free(b.d); return r;
     }
     case BI_DOT: {
         int fd, r; char *src; if (ac < 2) return 1;
         fd = open(av[1], O_RDONLY); if (fd < 0) { err2(".: ", av[1]); return 1; }
-        src = slurp_fd(fd); close(fd); r = eval_str(src); free(src); return r;
+        src = slurp_fd(fd); close(fd); r = eval_str_top(src); free(src); return r;
     }
     case BI_READ: return bi_read(ac, av);
     case BI_TEST: return bi_test(ac, av);
@@ -1382,6 +1383,23 @@ static NOINLINE int eval_str(char *s)
     return rc;
 }
 
+/* A2-809: outermost eval_str entry trampoline. The post-cutover
+ * P5POST child reached eval_str's epilogue with a stale return
+ * frame ($0367 at $01F8/$01F9) -- no jsr $168F execution exists
+ * in the child's complete trace segment, so the outermost
+ * activation consumed stack residue instead of a caller frame
+ * planted by main's jsr. Nested eval_str entries (exec_cmd,
+ * eval_sub) plant fresh frames and are unaffected. Route every
+ * outermost entry (main script/stdin/interactive, BI_EVAL,
+ * BI_DOT, cmd-subst child) through this NOINLINE wrapper so the
+ * inner eval_str is always entered by a live jsr whose return
+ * frame its epilogue ply+rts can trust. */
+static NOINLINE int eval_str_top(char *s)
+{
+    volatile int rc = eval_str(s);
+    return rc;
+}
+
 /* ---- Interactive line editor + history + Tab completion (LC) ---- */
 static u8 ed_len;
 
@@ -1491,15 +1509,15 @@ int main(int argc, char **argv)
     }
     if (src) {
         if (i < argc) { arg0 = argv[i++]; pos_av = argv + i; pos_ac = argc - i; }
-        eval_str(src); free(src);
+        eval_str_top(src); free(src);
     } else if (tty_raw(1) < 0) {
-        src = slurp_fd(0); eval_str(src); free(src);
+        src = slurp_fd(0); eval_str_top(src); free(src);
     } else {
         tty_raw(0); is_tty = 1;
         while (!exiting) {
             const char *pr = vget("PS1"); reap_jobs();
             if (read_line_ed(pr ? pr : "msh$ ") < 0) break;
-            hist_add(line_buf); eval_str(line_buf);
+            hist_add(line_buf); eval_str_top(line_buf);
         }
     }
     return exiting ? exit_code : last_rc;
