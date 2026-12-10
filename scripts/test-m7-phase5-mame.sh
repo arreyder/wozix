@@ -26,8 +26,18 @@
 #                      base's copy, or omit on a synthesized card)
 #   MAUX_KERNEL_NAME   ProDOS name for the kernel (default MAUX.SYSTEM)
 #   B59_BIN            Bank-59 VFS image (default: keep base's B59VFS)
+#   MSH_BIN            lab msh to stage as BIN/MSH (A2-746: the maux
+#                      play volume carries only the maux `sh`, which
+#                      has no functions or arithmetic; the P5SMOKE
+#                      script needs the lab msh). Required to boot.
 #   MINIX_ROOT_IMG     Minix root image (default: this tree's
 #                      build/disks/maux-root.minix, built on demand)
+#   MINIX_EXTRA_TOOLS  post-cutover tools the smoke runs that the
+#                      A2-729 root image does not carry; extracted
+#                      from MINIX_TOOL_PO's BIN/ and put in /bin
+#                      (default: cat mv rm make; set empty to skip)
+#   MINIX_TOOL_PO      volume the extra tools come from (default:
+#                      BASE_PO -- the maux play volume's own tools)
 #   M7_PHASE5_SELFMAKE=1  include the guest selfmake step (slower boot)
 #   SELFMAKE_DIR       guest dir the selfmake runs in (/mnt/MINIX)
 # Evidence: $OUT/{card.hdv,manifest.txt} and live $WORK/run1/.
@@ -52,7 +62,10 @@ BASE_PO="${BASE_PO:-}"
 MAUX_KERNEL_SYS="${MAUX_KERNEL_SYS:-}"
 MAUX_KERNEL_NAME="${MAUX_KERNEL_NAME:-MAUX.SYSTEM}"
 B59_BIN="${B59_BIN:-}"
+MSH_BIN="${MSH_BIN:-}"
 MINIX_ROOT_IMG="${MINIX_ROOT_IMG:-$ROOT/build/disks/maux-root.minix}"
+MINIX_EXTRA_TOOLS="${MINIX_EXTRA_TOOLS-cat mv rm make}"
+MINIX_TOOL_PO="${MINIX_TOOL_PO:-$BASE_PO}"
 M7_PHASE5_SELFMAKE="${M7_PHASE5_SELFMAKE:-0}"
 SELFMAKE_DIR="${SELFMAKE_DIR:-/mnt/MINIX}"
 
@@ -60,7 +73,7 @@ STAGE=0
 for a in "$@"; do
     case "$a" in
         --stage-only) STAGE=1 ;;
-        -h|--help) sed -n '2,32p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,40p' "$0"; exit 0 ;;
         *) echo "test-m7-phase5-mame: unknown argument '$a'" >&2; exit 2 ;;
     esac
 done
@@ -123,6 +136,24 @@ if [[ ! -f $MINIX_ROOT_IMG ]]; then
 fi
 cp -f "$MINIX_ROOT_IMG" "$UNIT2"
 chmod u+w "$UNIT2"
+say "  unit 2 base: $MINIX_ROOT_IMG sha256 $(sha256sum "$MINIX_ROOT_IMG" | cut -d' ' -f1)"
+# A2-746: the A2-729 root image carries the 83-tool card set only, and
+# the P5SMOKE post-cutover steps run cat/mv/rm (and make when
+# SELFMAKE=1) -- none of which are in that set. Stage them from the
+# maux play volume's BIN/ (same kernel ABI, same $0800 convention)
+# so the cutover's `/`-rooted fallback finds them at /bin/<tool>.
+if [[ -n $MINIX_EXTRA_TOOLS ]]; then
+    [[ -n $MINIX_TOOL_PO && -f $MINIX_TOOL_PO ]] ||
+        { say "  FAIL: MINIX_EXTRA_TOOLS needs a readable MINIX_TOOL_PO (BASE_PO=$BASE_PO)"; exit 1; }
+    for t in $MINIX_EXTRA_TOOLS; do
+        TU=$(echo "$t" | tr a-z A-Z)
+        "$ACX" export --raw -d "$MINIX_TOOL_PO" -o "$OUT/x-$t.bin" "BIN/$TU" >/dev/null 2>&1 ||
+            { say "  FAIL: BIN/$TU not on $MINIX_TOOL_PO"; exit 1; }
+        "$A2MINIX" put "$UNIT2" "$OUT/x-$t.bin" "/bin/$t" --mode 0755 >>"$LOG" 2>&1 ||
+            { say "  FAIL: staging /bin/$t into unit 2"; exit 1; }
+        say "  unit 2 extra tool: /bin/$t <- $MINIX_TOOL_PO BIN/$TU $(sha256sum "$OUT/x-$t.bin" | cut -c1-16)"
+    done
+fi
 U2BYTES=$(stat -c %s "$UNIT2")
 U2SHA=$(sha256sum "$UNIT2" | cut -d' ' -f1)
 say "  unit 2: $UNIT2 $U2BYTES B sha256 $U2SHA"
@@ -169,6 +200,22 @@ else
     fi
 fi
 
+# A2-746: the maux play volume's shell is the maux `sh` (no functions,
+# no $((...)), no case in the smoke's idiom); P5SMOKE is written for
+# the lab msh. Stage MSH_BIN as BIN/MSH so the boot line
+# `msh /bin/P5SMOKE` resolves. The kernel's virtual root maps
+# /bin -> /MAUX/BIN, so the ProDOS name is MSH.
+if [[ -n $MSH_BIN ]]; then
+    [[ -f $MSH_BIN ]] || { say "  FAIL: MSH_BIN=$MSH_BIN not found"; exit 1; }
+    "$ACX" mkdir -d "$UNIT1" BIN >/dev/null 2>&1 || true
+    "$ACX" delete -d "$UNIT1" -n MSH >/dev/null 2>&1 || true
+    "$ACX" import -f -d "$UNIT1" --raw -t BIN -a 0x0800 --dir=BIN -n MSH "$MSH_BIN" >/dev/null ||
+        { say "  FAIL: MSH import"; exit 1; }
+    say "  BIN/MSH staged from MSH_BIN ($(stat -c %s "$MSH_BIN") B sha256 $(sha256sum "$MSH_BIN" | cut -c1-16))"
+else
+    say "  (no MSH_BIN: BIN/MSH absent -- the P5SMOKE boot line needs it)"
+fi
+
 say "== 5. guest smoke script -> BIN/P5SMOKE =="
 sed -e "s/@SELFMAKE@/$M7_PHASE5_SELFMAKE/g" -e "s|@SELFMAKE_DIR@|$SELFMAKE_DIR|g" \
     "$ROOT/scripts/m7-phase5-smoke.msh" > "$OUT/p5smoke.msh"
@@ -202,6 +249,9 @@ fi
 if [[ -n $B59_BIN ]]; then
     grep -q "B59VFS" "$OUT/unit1-ls.txt" || { say "  FAIL: B59VFS missing on unit 1"; FAILED=1; }
 fi
+if [[ -n $MSH_BIN ]]; then
+    grep -qw "MSH" "$OUT/unit1-ls.txt" || { say "  FAIL: MSH missing on unit 1"; FAILED=1; }
+fi
 say "  unit 1 acx listing verified"
 U2X="$OUT/unit2-x.img"
 dd if="$CARD" of="$U2X" bs=512 skip=65536 count="$U2BLOCKS" status=none
@@ -209,6 +259,13 @@ cmp -s "$U2X" "$UNIT2" || { say "  FAIL: extracted unit 2 differs from the stage
 "$A2MINIX" fsck "$U2X" >>"$LOG" 2>&1 || { say "  FAIL: a2minix fsck on extracted unit 2"; FAILED=1; }
 /sbin/fsck.minix -f "$U2X" >>"$LOG" 2>&1 || { say "  FAIL: fsck.minix -f on extracted unit 2"; FAILED=1; }
 say "  unit 2 dual fsck clean"
+if [[ -n $MINIX_EXTRA_TOOLS ]]; then
+    "$A2MINIX" ls "$U2X" /bin > "$OUT/unit2-bin.txt" 2>&1
+    for t in $MINIX_EXTRA_TOOLS; do
+        grep -qx "$t" "$OUT/unit2-bin.txt" || { say "  FAIL: /bin/$t missing from staged unit 2"; FAILED=1; }
+    done
+    say "  unit 2 extra tools present: $MINIX_EXTRA_TOOLS"
+fi
 grep -q "@SELFMAKE@\|@SELFMAKE_DIR@" "$SMOKE" && { say "  FAIL: unsubstituted token in staged smoke script"; FAILED=1; }
 for tag in $REQUIRED; do
     grep -q "$tag" "$SMOKE" || { say "  FAIL: staged smoke script cannot emit P5_$tag"; FAILED=1; }
@@ -229,8 +286,9 @@ say "  staged smoke script validated ($SSZ B, all markers, quotes/newline/sentin
     echo "# card:   $(stat -c %s "$CARD") B sha256 $CARDSHA"
     echo "# unit 1: ProDOS boot volume (card block 0; base: ${BASE_PO:-synthesized})"
     echo "# unit 2: Minix v2 RW copy at card block 65536 ($U2BYTES B sha256 $U2SHA)"
-    echo "# inputs: BASE_PO=${BASE_PO:-} MAUX_KERNEL_SYS=${MAUX_KERNEL_SYS:-} MAUX_KERNEL_NAME=$MAUX_KERNEL_NAME B59_BIN=${B59_BIN:-}"
-    echo "#         MINIX_ROOT_IMG=$MINIX_ROOT_IMG M7_PHASE5_SELFMAKE=$M7_PHASE5_SELFMAKE SELFMAKE_DIR=$SELFMAKE_DIR"
+    echo "# inputs: BASE_PO=${BASE_PO:-} MAUX_KERNEL_SYS=${MAUX_KERNEL_SYS:-} MAUX_KERNEL_NAME=$MAUX_KERNEL_NAME B59_BIN=${B59_BIN:-} MSH_BIN=${MSH_BIN:-}"
+    echo "#         MINIX_ROOT_IMG=$MINIX_ROOT_IMG MINIX_EXTRA_TOOLS=${MINIX_EXTRA_TOOLS:-} MINIX_TOOL_PO=${MINIX_TOOL_PO:-}"
+    echo "#         M7_PHASE5_SELFMAKE=$M7_PHASE5_SELFMAKE SELFMAKE_DIR=$SELFMAKE_DIR"
 } > "$OUT/manifest.txt"
 say "  manifest: $OUT/manifest.txt"
 [ "$FAILED" = 0 ] || { say "test-m7-phase5-mame: HOST verification FAILED"; exit 1; }
