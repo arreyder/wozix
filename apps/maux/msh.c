@@ -188,6 +188,13 @@ static u8 hcnt;
 static char *arg0 = "msh";
 static char **pos_av;
 static int pos_ac, last_rc, exit_code, ret_code;
+/* A2-780: last command-substitution status + ran flag. An
+ * assignment-only statement takes the LAST substitution's status
+ * (POSIX), so exec_simple's ac==0 path adopts subst_rc when
+ * subst_dirty; without it last_rc=rc (0) clobbered $? after
+ * out=$(...) even when the child exited nonzero. */
+static int subst_rc;
+static u8 subst_dirty;
 static pid_t last_bg;
 static u8 opt_e, is_tty, in_cond;
 static u8 exiting, returning, brk_n, cont_n, loop_dep, func_dep, hd_seq;
@@ -414,18 +421,20 @@ static LC_CODE int a_prec(u8 minp)
 /* ---- Command substitution ---- */
 static NOINLINE char *run_cmdsubst(const char *cmd, u16 len)
 {
-    int pfd[2]; pid_t pid; char *res; u16 n; int st = 0;
-    if (pipe(pfd) < 0) return xstrdup("");
+    int pfd[2]; pid_t pid; char *res; u16 n; int st = 0; int wr;
+    if (pipe(pfd) < 0) { subst_rc = 1; subst_dirty = 1; last_rc = 1; return xstrdup(""); }
     pid = msh_fork();
-    if (pid < 0) { close(pfd[0]); close(pfd[1]); return xstrdup(""); }
+    if (pid < 0) { close(pfd[0]); close(pfd[1]); subst_rc = 1; subst_dirty = 1; last_rc = 1; return xstrdup(""); }
     if (pid == 0) {
         char *cp = xstrndup(cmd, len);
         close(pfd[0]); dup2(pfd[1], 1); close(pfd[1]);
         is_tty = 0; _exit(eval_str(cp));
     }
     close(pfd[1]); res = slurp_fd(pfd[0]); close(pfd[0]);
-    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
-    last_rc = WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+    do { wr = waitpid(pid, &st, 0); } while (wr < 0 && errno == EINTR);
+    subst_rc = (wr > 0 && WIFEXITED(st)) ? WEXITSTATUS(st) : 1;
+    subst_dirty = 1;
+    last_rc = subst_rc;
     n = (u16)strlen(res); while (n > 0 && res[n - 1] == '\n') res[--n] = 0;
     return res;
 }
@@ -1072,10 +1081,12 @@ static NOINLINE int exec_simple(char *s, i8 in_pipe, pid_t *pipe_pid)
         goto done;
     }
     if (ac == 0) {
+        subst_dirty = 0;
         for (i = 0; i < sc->na; ++i) {
             char *eq = strchr(sc->assigns[i], '='), *val = expand_nosplit(eq + 1, 0);
             *eq = 0; vset(sc->assigns[i], val, 0); *eq = '='; free(val);
         }
+        if (subst_dirty) rc = subst_rc;
         if (sc->nr) { if (apply_redirs(sc->redirs, sc->nr, sv, &nsv) < 0) rc = 1; restore_sv(sv, nsv); }
         goto done;
     }
