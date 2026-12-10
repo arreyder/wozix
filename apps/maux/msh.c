@@ -1157,6 +1157,28 @@ static NOINLINE int eval_sub(char *s, char *e)
     char sv = *e; int rc; *e = 0; rc = eval_str(s); *e = sv; return rc;
 }
 
+/* A2-813: parse-spine trampolines. Every NOINLINE function in
+ * msh ends in a plyxN+rts epilogue walker that pops a
+ * jsr-planted return frame. The A2-812 boot proved the
+ * hazard is not eval_str/a_prec-specific: exec_andor's
+ * walker ($226D) popped an inherited frame ($233B) and
+ * BRK'd. Sibling-call optimization cannot be disabled in
+ * llvm-mos (-fno-optimize-sibling-calls verified inert;
+ * -O1/-Os/-O2 still jmp and overflow $BE00), so every
+ * spine entry reachable without a preceding jsr in the
+ * same timeline -- fork-child _exit(f(...)) tails and
+ * outermost chain entries -- goes through a volatile-sink
+ * trampoline that forces a real jsr. Nested jsr entries
+ * from trampoline-entered bodies plant their own frames
+ * and stay direct. check-eval-frame censuses all walker
+ * epilogues and asserts jsr-only entry. */
+static NOINLINE int eval_sub_top(char *s, char *e)
+{
+    int rc = eval_sub(s, e);
+    __asm__ volatile("" ::: "memory");
+    return rc;
+}
+
 static LC_CODE int exec_case(char *s, char *end)
 {
     char *lim = end - 4, svl = *lim, *p, *rw, *val; const char *cp = s + 4; int rc = 0;
@@ -1218,7 +1240,7 @@ static LC_CODE int exec_cmd(char *s, i8 in_pipe)
     if (k == 1) {
         pid_t p = msh_fork();
         if (p < 0) rc = 1;
-        else if (p == 0) { is_tty = 0; _exit(eval_sub(s + 1, end - 1)); }
+        else if (p == 0) { is_tty = 0; _exit(eval_sub_top(s + 1, end - 1)); }
         else rc = wait_one(p);
     } else if (k == 2) {
         rc = eval_sub(s + 1, end - 1);
@@ -1280,6 +1302,13 @@ static LC_CODE int exec_cmd(char *s, i8 in_pipe)
     *en = sv_en; return rc;
 }
 
+static LC_CODE int exec_cmd_top(char *s, i8 in_pipe)
+{
+    int rc = exec_cmd(s, in_pipe);
+    __asm__ volatile("" ::: "memory");
+    return rc;
+}
+
 static char *p_st[MAX_PIPE], *p_se[MAX_PIPE];
 static pid_t p_pids[MAX_PIPE];
 
@@ -1300,7 +1329,7 @@ static NOINLINE int exec_pipe(char *s)
     p_se[nst++] = p;
     if (nst == 1) {
         u8 oc = in_cond; if (neg) in_cond = 1;
-        rc = exec_cmd(s, 0); in_cond = oc;
+        rc = exec_cmd_top(s, 0); in_cond = oc;
     } else {
         for (i = 0; i < nst; ++i) {
             int pfd[2]; u8 last = (u8)(i == nst - 1); pid_t dp = -1;
@@ -1318,7 +1347,7 @@ static NOINLINE int exec_pipe(char *s)
                 if (dp == 0) {
                     if (prev_r >= 0) { dup2(prev_r, 0); close(prev_r); }
                     if (!last) { close(pfd[0]); dup2(pfd[1], 1); close(pfd[1]); }
-                    is_tty = 0; _exit(exec_cmd(p_st[i], 1));
+                    is_tty = 0; _exit(exec_cmd_top(p_st[i], 1));
                 }
             }
             p_pids[nsp++] = dp; *p_se[i] = sv;
@@ -1338,6 +1367,13 @@ static NOINLINE int exec_pipe(char *s)
     *en = sv_en; return rc;
 }
 
+static NOINLINE int exec_pipe_top(char *s)
+{
+    int rc = exec_pipe(s);
+    __asm__ volatile("" ::: "memory");
+    return rc;
+}
+
 static NOINLINE int exec_andor(char *s)
 {
     char *p = s, *seg = s; u8 prev = 0; int rc = 0;
@@ -1351,13 +1387,20 @@ static NOINLINE int exec_andor(char *s)
         if (!*p || op) {
             if (!prev || (prev == 1 && rc == 0) || (prev == 2 && rc != 0)) {
                 char sv = *p; u8 oc = in_cond; *p = 0; if (op) in_cond = 1;
-                rc = exec_pipe(seg); in_cond = oc; *p = sv;
+                rc = exec_pipe_top(seg); in_cond = oc; *p = sv;
             }
             if (!*p) break;
             prev = op; p += 2; seg = p; continue;
         }
         ++p;
     }
+    return rc;
+}
+
+static NOINLINE int exec_andor_top(char *s)
+{
+    int rc = exec_andor(s);
+    __asm__ volatile("" ::: "memory");
     return rc;
 }
 
@@ -1395,10 +1438,10 @@ static NOINLINE int eval_str(char *s)
             if (cs < ce) {
                 if (bg) {
                     pid_t pid = msh_fork();
-                    if (pid == 0) { is_tty = 0; _exit(exec_andor(cs)); }
+                    if (pid == 0) { is_tty = 0; _exit(exec_andor_top(cs)); }
                     else if (pid > 0) { add_job(pid); rc = last_rc = 0; }
                     else rc = 1;
-                } else rc = exec_andor(cs);
+                } else rc = exec_andor_top(cs);
             }
             *p = sv;
             if (!*p) break;
