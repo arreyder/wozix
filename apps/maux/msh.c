@@ -384,6 +384,7 @@ static NOINLINE pid_t msh_fork(void)
 /* ---- Arithmetic $(( ... )) (LC) ---- */
 static const char *ap;
 static int a_prec(u8 minp);
+static int a_prec_top(u8 minp);
 static LC_CODE int a_atom(void)
 {
     int v; while (*ap == ' ' || *ap == '\t' || *ap == '\n') ++ap;
@@ -417,6 +418,25 @@ static LC_CODE int a_prec(u8 minp)
         else l = r ? l % r : 0;
     }
     return l;
+}
+
+/* A2-811: LC outermost-entry trampoline for a_prec. The
+ * A2-810 post child wild-returned from a_prec's epilogue
+ * walker ($F6F5 plyx4+rts -> $C201 ROM slide): the LC
+ * far-call return stub tail-jmps into a_prec's body at
+ * $F63E (identical-tail merge with exp_dollar's post-call
+ * tail), so a_prec's epilogue rts consumed the stub's
+ * inherited entry frame instead of a jsr-planted one --
+ * the A2-809 stale-frame class through the LC path. The
+ * volatile sink forbids a sibling jmp in the trampoline,
+ * and exp_dollar's tail now ends in a real jsr to it, so
+ * no merged tail can enter a_prec's body frameless.
+ * Nested entries (a_atom parens, a_prec recursion) call
+ * a_prec directly and plant frames normally. */
+static LC_CODE int a_prec_top(u8 minp)
+{
+    volatile int r = a_prec(minp);
+    return r;
 }
 
 /* ---- Command substitution ---- */
@@ -497,7 +517,14 @@ static LC_CODE const char *exp_dollar(SB *b, const char *s, u8 dq, u8 mark)
         while (*p && d) { if (*p == '(') ++d; else if (*p == ')') { --d; if (!d) break; } ++p; }
         sub = xstrndup(s + 3, (u16)(p > s + 3 ? (u16)(p - s - 4) : 0));
         ex = expand_nosplit(sub, 1); free(sub);
-        ap = ex; int_str(a_prec(1), nb); free(ex);
+        /* A2-811: keep this tail unmerged. Without a barrier
+         * the compiler tail-merges exp_dollar's continuation
+         * into a_prec's loop head ($F64E), and the LC far-call
+         * return stub then jmps into a_prec's body with no
+         * jsr-planted frame. The empty volatile asm blocks
+         * identical-tail merging across the two functions. */
+        __asm__ volatile("" ::: "memory");
+        ap = ex; int_str(a_prec_top(1), nb); free(ex);
         sb_q(b, nb, q); return *p ? p + 1 : p;
     }
     if (s[1] == '(') {
