@@ -298,7 +298,7 @@ SECS=900
 
 if ((STAGE)); then
     say "== 8. MAME command (not run: --stage-only) =="
-    say "  MAME_ROMPATH=$MAME_ROMPATH scripts/emu-run.sh -i $CARD -o \$WORK/run1 -p target -d apple2ee -t $SECS -e A2_CAPS=off -e A2_KEY_DELAY=2400 -e A2_LIVE=1 -e 'A2_KEYS=msh /bin/P5SMOKE\\r'"
+    say "  MAME_ROMPATH=$MAME_ROMPATH scripts/emu-run.sh -i $CARD -o \$WORK/run1 -p target -d apple2ee -t $SECS -e A2_CAPS=off -e A2_KEY_DELAY=2400 -e A2_LIVE=1 -e \$'A2_KEYS=msh /bin/P5SMOKE\\r'  (a real CR: a literal backslash-r types as text)"
     say "  then: python3 scripts/check-m7-phase5-run.py \$WORK/run1"
     say "test-m7-phase5-mame: --stage-only PASS (0 MAME invocations)"
     exit 0
@@ -311,7 +311,7 @@ say "  scratch: $WORK"
 cp "$CARD" "$WORK/card.hdv"
 scripts/emu-run.sh -i "$WORK/card.hdv" -o "$WORK/run1" -p target -d apple2ee \
     -t "$SECS" -e A2_CAPS=off -e A2_KEY_DELAY=2400 -e A2_LIVE=1 \
-    -e 'A2_KEYS=msh /bin/P5SMOKE\r' >"$WORK/emu.log" 2>&1 &
+    -e $'A2_KEYS=msh /bin/P5SMOKE\r' >"$WORK/emu.log" 2>&1 &
 EMU_PID=$!
 n=0
 # A2-746: emu-run rm -rf's and recreates RUN_DIR at startup (line 66),
