@@ -107,7 +107,7 @@ cat "$O/kbind.inc"
 
 V="$ROOT/os/maux/vfs"
 for m in spblk vfsp1_asm; do
-  "$TC/ca65" --cpu 65SC02 -D 'SP_BOUNCE=$0800' -D SP_OPEN_IRQ=1 -l "$O/$m.lst" -o "$O/$m.o" "$V/$m.s"
+  "$TC/ca65" --cpu 65SC02 -D 'SP_BOUNCE=$0800' -D SP_MASK_IRQ=1 -l "$O/$m.lst" -o "$O/$m.o" "$V/$m.s"
 done
 "$TC/ca65" --cpu 65SC02 -I "$V" -I "$O" -l "$O/vfsmaux.lst" -o "$O/vfsmaux.o" "$V/maux/vfsmaux.s"
 ( cd "$O" && "$TC/ld65" -C "$V/maux/vfsmaux.cfg" -m vfsmaux.map -Ln vfsmaux.lbl \

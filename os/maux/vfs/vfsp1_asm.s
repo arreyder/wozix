@@ -124,9 +124,14 @@ vfs_call:
 .ifndef SP_OPEN_IRQ
 SP_OPEN_IRQ = 0
 .endif
-.if SP_OPEN_IRQ
-; A2-603 (maux build, spblk.s assembled with SP_OPEN_IRQ): sp_go opens and
-; restores interrupts itself, so these tail-call -- no frame of their own.
+.ifndef SP_MASK_IRQ
+SP_MASK_IRQ = 0
+.endif
+.if SP_OPEN_IRQ || SP_MASK_IRQ
+; A2-603 (maux build): sp_go sets the I flag itself across the firmware
+; call (cli under SP_OPEN_IRQ, sei under SP_MASK_IRQ; A2-817 switched the
+; maux build to SP_MASK_IRQ) and plp restores the caller's I, so these
+; tail-call -- no frame of their own.
 up_sp_read:
         jsr up_args
         jmp sp_read_blk512
