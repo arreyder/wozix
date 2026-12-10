@@ -31,7 +31,13 @@ TC="$ROOT/toolchains/.install/cc65/bin"
 ACX="$ROOT/toolchains/.install/bin/acx"
 O="$ROOT/build/maux-vfs"
 MP="$ROOT/third_party/src/maux-patched"
-LST="$MP/build/MAUXPLAY.SYSTEM_Output.txt"
+# A2-749: the kernel listing may come from a sibling (re-qualification
+# against a new kernel line); GLUE_ONLY=1 stops after VBOOT/VRES, before
+# the B59 sha pin and the card stage, so the glue can be rebuilt against
+# another kernel's listing without that kernel's po/Minix image present.
+# (Ported from a2-746's copy by A2-750.)
+LST="${LST:-$MP/build/MAUXPLAY.SYSTEM_Output.txt}"
+GLUE_ONLY="${GLUE_ONLY:-}"
 VFSWT="${VFSWT:-$ROOT/../a2-587-vfs}"
 # A2-609/A2-614: the Bank-59 image comes from the VFS tree with
 # os/maux/vfs/b59-patches applied on f16211d6 (zone-cache LRU fix and the
@@ -44,11 +50,13 @@ B59_SHA="${B59_SHA:-c5d41ff73bbddf07d9d82d93530397fe8bab091f09cfe1d924f7aba6da96
 CARD="$ROOT/build/disks/maux-minix-card.hdv"
 
 [[ -f $LST ]] || { echo "build-maux-vfs: run os/maux/build.sh patched first" >&2; exit 1; }
+if [[ -z $GLUE_ONLY ]]; then
 for v in B59_IMAGE MINIX_IMAGE; do
   [[ -f ${!v} ]] || { echo "build-maux-vfs: $v=${!v} not found (set B59WT/VFSWT or $v)" >&2; exit 1; }
 done
 echo "$B59_SHA  $B59_IMAGE" | sha256sum -c --quiet - \
   || { echo "build-maux-vfs: $B59_IMAGE is not the pinned Bank-59 image" >&2; exit 1; }
+fi
 rm -rf "$O"; mkdir -p "$O"
 
 # kernel symbols the glue binds to (values from the merlin32 symbol dump;
@@ -60,10 +68,19 @@ names = ['VFS_END', 'COPYOUT_ENTRY', 'VR_PEND', 'PRC_PATH_DST', 'PRC_PATHBUF',
          'VR_LOOK', 'VR_END', 'PRC_ROI', 'PRC_FAIL_A', 'VFS_GO', 'P_TMP',
          'PRC_IOBUF_ID', 'PALOBJ_FILE', 'VFS_CLSA', 'OFT_TYPE',
          'PRC_OFT_SLOTP', 'PML_GFI_PARMS', 'K_NOSWITCH']
+# A2-749: older listings export the flat raw-close routine as VFS_CLSA;
+# a2-747's moved it to procdev.s and exports it as CSEG_CLSA. The glue's
+# K_VFS_CLSA binds to it either way (it is the "Bank-59 fd back" call);
+# the alias is printed so the binding stays auditable.
+alias = {'VFS_CLSA': 'CSEG_CLSA'}
 text = open(lst, errors='replace').read()
 vals = {}
 for n in names:
     m = re.search(r'^\s+' + n + r'\s+=\s+(\S.*?)\s*$', text, re.M)
+    if not m and n in alias:
+        m = re.search(r'^\s+' + alias[n] + r'\s+=\s+(\S.*?)\s*$', text, re.M)
+        if m:
+            print(f'build-maux-vfs: {n} = {alias[n]} (alias)', file=sys.stderr)
     if not m:
         sys.exit(f'build-maux-vfs: {n} not in the listing')
     expr = m.group(1).replace('{', '(').replace('}', ')').replace('$', '0x')
@@ -99,6 +116,12 @@ for win, lo, hi, names in (("VRES", 0x1000, 0x12FF, ("VHDR", "CODE", "DATA")),
     end = max(segs[n][1] for n in names if n in segs)
     print(f"{win} window ${lo:04X}-${hi:04X}: last byte ${end:04X}, {hi - end} B free")
 PY
+
+if [[ -n $GLUE_ONLY ]]; then
+  echo "GLUE_ONLY: stopping after VBOOT/VRES (no B59 pin, no card stage)"
+  echo "kbind.inc source listing: $LST sha256 $(sha256sum "$LST" | cut -d' ' -f1)"
+  exit 0
+fi
 
 # the card
 cp build/disks/maux-patched.po "$O/unit1.po"

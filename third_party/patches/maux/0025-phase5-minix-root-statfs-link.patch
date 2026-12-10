@@ -1,7 +1,7 @@
-From fc44389c4aa99b4c9f9cb9b7a2d687bcf213654c Mon Sep 17 00:00:00 2001
+From ff9183670c11d7c7a4b471a491e2623ce0ab95b0 Mon Sep 17 00:00:00 2001
 From: Agent 4 <agent-4@wozix.invalid>
 Date: Wed, 9 Dec 2026 16:20:49 -0600
-Subject: [PATCH 01/15] userland: S5 MAKEFILE squeeze, greedy canonical macros
+Subject: [PATCH 01/18] userland: S5 MAKEFILE squeeze, greedy canonical macros
  (lab A2-730 item 1)
 
 ---
@@ -137,10 +137,10 @@ index 940536c..22fa1a1 100644
 2.53.0
 
 
-From 2803e7991a794f6f3f0cd7ddf613688ac981efb5 Mon Sep 17 00:00:00 2001
+From 4e34cae062375f8c1f17e45d5a78bb7c29e16ab8 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 16:36:21 -0600
-Subject: [PATCH 02/15] kernel: syscalls 34/35, CSEG_VPROBE root routing, RN
+Subject: [PATCH 02/18] kernel: syscalls 34/35, CSEG_VPROBE root routing, RN
  order fix (lab A2-730)
 
 A2-739 reconciliation onto lazy CSEG: 34/35 vector at flat
@@ -554,10 +554,10 @@ index 5e9e8fe..a23fb80 100644
 2.53.0
 
 
-From a5bd6586fd8c5e32fc8103e80bc09060ad68bf4f Mon Sep 17 00:00:00 2001
+From 7e232eb2e204c84096e9814f6fa7c4c9138cd87b Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 16:37:03 -0600
-Subject: [PATCH 03/15] kernel: stz conversions fund 34/35 trampolines (A2-739)
+Subject: [PATCH 03/18] kernel: stz conversions fund 34/35 trampolines (A2-739)
 
 lda #0/sta BANKSEL[/sta RAMWRTAUX] -> stz pairs (17 sites,
 procspawn2/process2/procsig/sched2/tty4): -34 B flat. The
@@ -783,10 +783,10 @@ index 23109b7..0da4035 100644
 2.53.0
 
 
-From b410300488b20cf91dda66d177c9a77cca8fa098 Mon Sep 17 00:00:00 2001
+From 1d8ed62b48fe1e54ff9234a337cbba2d0ff81fc2 Mon Sep 17 00:00:00 2001
 From: Agent 4 <agent-4@wozix.invalid>
 Date: Wed, 9 Dec 2026 16:20:49 -0600
-Subject: [PATCH 04/15] userland: ln(1), df Minix lane, SC_VSTATFS/VLINK (lab
+Subject: [PATCH 04/18] userland: ln(1), df Minix lane, SC_VSTATFS/VLINK (lab
  A2-730)
 
 ---
@@ -1639,10 +1639,10 @@ index d76a61d..8e959cc 100644
 2.53.0
 
 
-From 878c232d19ded0288b3e18000f7bb6e90c14da90 Mon Sep 17 00:00:00 2001
+From 0cb2062436102a9b6d956abef9098a1c7ec8ae8d Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 16:37:55 -0600
-Subject: [PATCH 05/15] gates+docs: rosters, man, ledger, Phase 5 record (lab
+Subject: [PATCH 05/18] gates+docs: rosters, man, ledger, Phase 5 record (lab
  A2-730)
 
 A2-739 reconciliation: KNOWN_DUPLICATES gains CSEG_SF/LK and
@@ -2209,10 +2209,10 @@ index 7522b12..df937b3 100644
 2.53.0
 
 
-From daee3d7322eca5b22fb3c02b55210ec7df13e0ed Mon Sep 17 00:00:00 2001
+From b8f8f0381dcf24e60843e0fee5ecd3e0216065c7 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 17:00:11 -0600
-Subject: [PATCH 06/15] kernel: audited stz conversions (A2-741 flat funding)
+Subject: [PATCH 06/18] kernel: audited stz conversions (A2-741 flat funding)
 
 16 sites: double-store BANKSEL/RAMWRTAUX pairs, lda-overwrite
 singles, and reload-class (P_IDX/UT_*) where the cell is
@@ -2436,10 +2436,10 @@ index a2f520a..efa4734 100644
 2.53.0
 
 
-From 158b6cac09783f82447dc6093fcad05de7083472 Mon Sep 17 00:00:00 2001
+From e983e48224e85e24724da3947f7be2b95cc74b33 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 17:00:55 -0600
-Subject: [PATCH 07/15] kernel: K_CUTDONE-gated VPROBE for VFS_DISP tail
+Subject: [PATCH 07/18] kernel: K_CUTDONE-gated VPROBE for VFS_DISP tail
  (A2-741)
 
 VFS_DISP default tail (OPEN/GFI/READDIR/SPAWN probes) now
@@ -2770,10 +2770,10 @@ index df4a305..b3e903e 100644
 2.53.0
 
 
-From 828743159fa5274a93fad0111931b75e0a4e5136 Mon Sep 17 00:00:00 2001
+From 97be029f69f038a5c9f65025d5a54cf916bc83c9 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 17:12:26 -0600
-Subject: [PATCH 08/15] kernel: VFS_MOD probes via gated VFS_PROBE (A2-744)
+Subject: [PATCH 08/18] kernel: VFS_MOD probes via gated VFS_PROBE (A2-744)
 
 The now-flat CSEG_MOD body's VH_GFI probe goes through
 VFS_PROBE instead of direct VSEG_PATH: CREATE/UNLINK serve
@@ -2814,10 +2814,10 @@ index b3e903e..29ad24f 100644
 2.53.0
 
 
-From 4a642b3e870042c56a1edbfaf39a6a9f21a37a86 Mon Sep 17 00:00:00 2001
+From b9f5c653bd611801462b4b7c6c26b54557bcc565 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 17:19:50 -0600
-Subject: [PATCH 09/15] docs: regenerate KLEDGER-TABLE for BankCopy/move layout
+Subject: [PATCH 09/18] docs: regenerate KLEDGER-TABLE for BankCopy/move layout
  (A2-744)
 
 ---
@@ -3249,10 +3249,10 @@ index 596b735..87973ff 100644
 2.53.0
 
 
-From c3c4504e04ab8d24b3699ee67ade8c88107a568b Mon Sep 17 00:00:00 2001
+From c0e1d00cf9df105364253fd7fe7e5473f5b486e7 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 18:19:23 -0600
-Subject: [PATCH 10/15] kernel: CSEG_REFUSE posts ERR_NOSYS, never DEVLIST
+Subject: [PATCH 10/18] kernel: CSEG_REFUSE posts ERR_NOSYS, never DEVLIST
  (A2-747)
 
 The pre-cutover refusal tail jmp'ed PRC_DEVLIST -- the live
@@ -3294,10 +3294,10 @@ index 29ad24f..48aaabb 100644
 2.53.0
 
 
-From fd776db1e81577e60bb7641ba70cb3ce76d70280 Mon Sep 17 00:00:00 2001
+From 0d40801d81d6d2612cb26208a530b0b6eeb2ae17 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 18:20:56 -0600
-Subject: [PATCH 11/15] kernel: FAIL_A tail conversions to shared FAIL_S/FAIL_A
+Subject: [PATCH 11/18] kernel: FAIL_A tail conversions to shared FAIL_S/FAIL_A
  (A2-747)
 
 18 sites: lda/jsr/sec/rts -> lda/jmp PRC_FAIL_S (7), jsr/sec/
@@ -3530,10 +3530,10 @@ index 7e8fd7c..48a5c71 100644
 2.53.0
 
 
-From ae029b6555d7d3b35702bee5e77923c448e34bcf Mon Sep 17 00:00:00 2001
+From cceb1da0a3c67e10b324de5dbab77c39133f1aef Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 18:23:44 -0600
-Subject: [PATCH 12/15] kernel: PCB_ANX_ON stub + audited stz conversions
+Subject: [PATCH 12/18] kernel: PCB_ANX_ON stub + audited stz conversions
  (A2-747)
 
 16 flat stz BANKSEL/stz RAMWRTAUX annex-bracket pairs become jsr PCB_ANX_ON (sched.s stub: 7 B, net -41 B); stub ends stz-flag-identical (Z=1,N=0) so no caller flag consumer changes. Singles: bankprobe FREECOUNT and procfd BANKSEL lda#0/sta -> stz (-4 B). stz (zp),y does not exist on 65C02 (stamp triple reverted). Funds the CSEG_SF/CSEG_LK flat move (next commit).
@@ -3792,10 +3792,10 @@ index dd75d42..80cbed2 100644
 2.53.0
 
 
-From 34751c6ebdf8702699256343fd11b890061ece9b Mon Sep 17 00:00:00 2001
+From 0c6c0422830f8ed45dcd61fb7fee49c732dc7d2b Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 18:23:44 -0600
-Subject: [PATCH 13/15] kernel: CSEG_SF/CSEG_LK flat via VFS_PROBE gate
+Subject: [PATCH 13/18] kernel: CSEG_SF/CSEG_LK flat via VFS_PROBE gate
  (A2-747)
 
 Root cause (A2-746 df trace): smoke runs df pre-cutover, so syscall 34 hit the CSEG_SF guard trampoline -> CSEG_REFUSE -> jmp PRC_DEVLIST executed the LIVE DEVLIST handler in the play image (false success; device list written into df's 5-byte MSAPARM buffer -> BRK trap). F1 (0950451) made the refuse tail post ERR_NOSYS. This commit removes the refusal path for 34/35 entirely: bodies move cutseg.s -> procdev.s verbatim except jsr CSEG_VPROBE -> jsr VFS_PROBE (same C/Y contract; pre-cutover direct VSEG_PATH, post-cutover CSEG_VPROBE / fallback). kdisp 34/35 point at the flat bodies; SF/LK trampolines deleted; procdevs.s stub twins kept for segment-less images. 32/33 (SA/RN) stay gated: cores (~195 B) exceed the flat window (flat end $A7E4, 4 B slack after this move); pre-cutover /mnt mv/chmod clean-fail ERR_NOSYS to ProDOS, never trap.
@@ -4110,10 +4110,10 @@ index a23fb80..638ad68 100644
 2.53.0
 
 
-From 691aefa0b1e8b1e9ffaa1aef85e9a553a4173180 Mon Sep 17 00:00:00 2001
+From 6595097ca0b7745f4dfe76d5bf0a141e05f5e544 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 18:23:44 -0600
-Subject: [PATCH 14/15] docs: regenerate KLEDGER-TABLE for flat SF/LK layout
+Subject: [PATCH 14/18] docs: regenerate KLEDGER-TABLE for flat SF/LK layout
  (A2-747)
 
 flat=34788 kseg=3068 cseg=657 lseg=2045 (was cseg 809 pre-move).
@@ -4510,10 +4510,10 @@ index 87973ff..18238a0 100644
 2.53.0
 
 
-From b2cb73ee19a41deda8b0fbebfe054c11e42ef6cd Mon Sep 17 00:00:00 2001
+From d060ba0fa2d49132076740d492d342b05299ff6a Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 18:30:14 -0600
-Subject: [PATCH 15/15] gates: drop stale 34/35 TRAMP dupes, wrap sched comment
+Subject: [PATCH 15/18] gates: drop stale 34/35 TRAMP dupes, wrap sched comment
  (A2-747)
 
 check-modules: CSEG_SF_TRAMP/CSEG_LK_TRAMP no longer multiply defined (A2-747 deleted the trampolines; CSEG_SF/LK real/stub split unchanged). sched.s comment line was 66 chars > Merlin 64-char limit; wrapped. Comment/script only -- no SYSTEM bytes change (verified by identical rebuild sha).
@@ -4553,6 +4553,278 @@ index 902c42a..dede3f4 100644
                                               ;PCB_STATE here
              ldx   #0                          ;X = pid under
                                                ;init, 0..47 --
+-- 
+2.53.0
+
+
+From 1588deaec00f198fa073099de60689c71b7f7c29 Mon Sep 17 00:00:00 2001
+From: wozix-maintainer <maintainer@wozix.invalid>
+Date: Wed, 9 Dec 2026 19:08:41 -0600
+Subject: [PATCH 16/18] kernel: SF/LK stage RAW (virtual) + VFS_GO A/Z contract
+ (A2-750)
+
+Bug 1 (A2-749): PCPY_MLI_PATH/PCPY_NEW_PATH end in VR_XLATE_P, which clears VR_PEND and rewrites the slot physical; vfs_path then refuses (@no -> C=1 -> MLIE_NOVOL) on live /mnt/MINIX paths, so df/ln never reached Bank-59 $10/$11 pre-cutover. SF/LK now stage RAW like the OPEN lane (PCPY_VFSP): typed-absolute paths keep VR_PEND set (PRC_ABSPATH :virt), VSEG_PATH matches /mnt/MINIX, and post-cutover CSEG_VPROBE fallback prefixes the still-virtual slot correctly. /nope now NOVOLs at the probe (was XLATE :noent NOFILE). SF keeps a posted STAT error (beq :ret; statfs takes no path so it would otherwise false-succeed); LK proceeds on posted STAT errors (engine revalidates, as before). Bug 2 class: VFS_GO's documented contract is A/Z (glue downcall ora #0 clears carry always); SF/LK/SA/RN tested carry, treating every engine error as success. All four wrappers + CSEG_VOPEN now test A/Z (bne), VOPEN re-asserts carry for its caller. Zero net bytes except SF guard (+2 flat) and VOPEN tail (+2 CSEG).
+---
+ src/kernel/cutseg.s  | 10 ++++++----
+ src/kernel/procdev.s | 23 ++++++++++++++++-------
+ 2 files changed, 22 insertions(+), 11 deletions(-)
+
+diff --git a/src/kernel/cutseg.s b/src/kernel/cutseg.s
+index 580f310..e9747dc 100644
+--- a/src/kernel/cutseg.s
++++ b/src/kernel/cutseg.s
+@@ -264,10 +264,12 @@ CSEG_VOPEN  lda   #3
+             lda   #2                ;VFS_OPEN
+             sta   VREQ
+             jsr   VFS_GO
+-            bcs   :ret              ;A = engine errno
++            bne   :eerr             ;A/Z = error (0019 contract)
+             lda   VREQ+1
+-            ora   #$80              ;tag it VFS
++            ora   #$80              ;tag it VFS (C=0 from ORA)
+ :ret        rts
++:eerr       sec                     ;C=1 + A = engine errno
++            rts
+ 
+ * -- CSEG_VPROBE -- VFS path probe with post-cutover /
+ * -- fallback (A2-730). IN: path already copied to the DST
+@@ -421,7 +423,7 @@ CSEG_SA     lda   #14               ;VSA block bytes
+             lda   PRC_PARM+VSA_UID+1
+             sta   VREQ+15
+             jsr   VFS_GO
+-            bcs   :fail             ;A = engine errno
++            bne   :fail             ;A/Z = error (0019 contract)
+             jmp   PRC_RET_OK_A
+ :fail       jmp   PRC_FAIL_A
+ :badvfs     lda   #MLIE_NOVOL       ;no VFS mount serves it
+@@ -470,7 +472,7 @@ CSEG_RN     lda   #6                ;VRN block bytes
+             lda   #$0A              ;VFS_RENAME
+             sta   VREQ
+             jsr   VFS_GO
+-            bcs   :fail             ;A = engine errno
++            bne   :fail             ;A/Z = error (0019 contract)
+             jmp   PRC_RET_OK_A
+ :fail       jmp   PRC_FAIL_A
+ :badvfs     lda   #MLIE_NOVOL       ;no VFS mount serves it
+diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
+index bf81a88..9d4efa6 100644
+--- a/src/kernel/procdev.s
++++ b/src/kernel/procdev.s
+@@ -383,8 +383,16 @@ CSEG_REFUSE lda   #ERR_NOSYS
+ *-- pre-cutover AND the refuse tail trapped). jsr
+ *-- CSEG_VPROBE became jsr VFS_PROBE (the flat gate:
+ *-- same C/Y contract, pre-cutover direct VSEG_PATH,
+-*-- post-cutover CSEG_VPROBE / fallback). Verbatim
+-*-- otherwise.
++*-- post-cutover CSEG_VPROBE / fallback).
++*-- A2-750: stage RAW (virtual path, VR_PEND set), NOT
++*-- PCPY_MLI_PATH -- its VR_XLATE_P clears VR_PEND and
++*-- makes the slot physical, which vfs_path refuses
++*-- (@no -> NOVOL on a live /mnt/MINIX path; A2-749).
++*-- RAW mirrors the OPEN lane (PCPY_VFSP probe-first).
++*-- SF keeps a posted STAT error (beq :ret); LK
++*-- proceeds either way (the engine revalidates).
++*-- VFS_GO tested A/Z (0019 contract), never carry:
++*-- the glue downcall's ora #0 clears C always.
+ * -- CSEG_SF -- SYS_VSTATFS (34): VFS-native statfs (the
+ * -- mounted Minix fs's geometry into a 28-byte caller
+ * -- buffer, Bank-59 VFS_STATFS $10). IN: A/X = 5-byte MSA
+@@ -404,11 +412,12 @@ CSEG_SF     lda   #5                ;MSA block bytes
+             lda   PRC_PARM
+             cmp   #PCOUNT_MSA
+             bne   :badpc
+-            jsr   PCPY_MLI_PATH     ;path -> slot 0
++            jsr   PCPY_MLI_RAW      ;path -> slot 0, VIRTUAL
+             bcs   :ret              ;posted
+             ldy   #VH_GFI
+             jsr   VFS_PROBE       ;mount test (or / fallback)
+             bcs   :badvfs           ;not a VFS path
++            beq   :ret              ;STAT posted an error: keep it
+             lda   PRC_PARM+MSA_OUT  ;outbuf -> MXM_BUF
+             sta   VREQ+4
+             lda   PRC_PARM+MSA_OUT+1
+@@ -416,7 +425,7 @@ CSEG_SF     lda   #5                ;MSA block bytes
+             lda   #$10              ;VFS_STATFS
+             sta   VREQ
+             jsr   VFS_GO
+-            bcs   :fail             ;A = engine errno
++            bne   :fail             ;A/Z = error (0019 contract)
+             jmp   PRC_RET_OK_A
+ :fail       jmp   PRC_FAIL_A
+ :badvfs     lda   #MLIE_NOVOL       ;no VFS mount serves it
+@@ -439,7 +448,7 @@ CSEG_LK     lda   #6                ;MLK block bytes
+             lda   PRC_PARM
+             cmp   #PCOUNT_MLK
+             bne   :badpc
+-            jsr   PCPY_NEW_PATH     ;new -> slot 1 (sets DST)
++            jsr   PCPY_NEW_RAW      ;new -> slot 1, VIRTUAL
+             bcs   :ret              ;posted
+             ldy   #VH_GFI
+             jsr   VFS_PROBE       ;new ptr -> VREQ+2
+@@ -448,7 +457,7 @@ CSEG_LK     lda   #6                ;MLK block bytes
+             sta   PRC_PARM+6        ;stash new past the block
+             lda   VREQ+3
+             sta   PRC_PARM+7
+-            jsr   PCPY_MLI_PATH     ;old -> slot 0
++            jsr   PCPY_MLI_RAW      ;old -> slot 0, VIRTUAL
+             bcs   :ret              ;posted
+             ldy   #VH_GFI
+             jsr   VFS_PROBE       ;old -> MXM_PTR1
+@@ -460,7 +469,7 @@ CSEG_LK     lda   #6                ;MLK block bytes
+             lda   #$11              ;VFS_LINK
+             sta   VREQ
+             jsr   VFS_GO
+-            bcs   :fail             ;A = engine errno
++            bne   :fail             ;A/Z = error (0019 contract)
+             jmp   PRC_RET_OK_A
+ :fail       jmp   PRC_FAIL_A
+ :badvfs     lda   #MLIE_NOVOL       ;no VFS mount serves it
+-- 
+2.53.0
+
+
+From 7b9971da366368c81b2f4b0d53de29559cdb0e07 Mon Sep 17 00:00:00 2001
+From: wozix-maintainer <maintainer@wozix.invalid>
+Date: Wed, 9 Dec 2026 19:08:49 -0600
+Subject: [PATCH 17/18] docs: regenerate KLEDGER-TABLE for A2-750 RAW staging
+
+flat=34790 (+2 SF guard), cseg=659 (+2 VOPEN tail); SF/LK/VFS_PROBE addresses shifted within flat.
+---
+ docs/KLEDGER-TABLE.md | 28 ++++++++++++++--------------
+ 1 file changed, 14 insertions(+), 14 deletions(-)
+
+diff --git a/docs/KLEDGER-TABLE.md b/docs/KLEDGER-TABLE.md
+index 18238a0..4804731 100644
+--- a/docs/KLEDGER-TABLE.md
++++ b/docs/KLEDGER-TABLE.md
+@@ -3,25 +3,25 @@
+ GENERATED by `make kledger` (scripts/kledger.py).  Do not edit: `make check-kledger` regenerates it and fails on any difference.
+ A kernel change regenerates it with one command and the diff rides in the commit.
+ 
+-Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 34246 listing rows.  Every emitted byte is attributed; the sums below equal the files on disk (scripts/kledger.py header: the exhaustiveness contract).
++Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 34257 listing rows.  Every emitted byte is attributed; the sums below equal the files on disk (scripts/kledger.py header: the exhaustiveness contract).
+ 
+ ## Sections
+ 
+ | section | bytes | on disk |
+ |---|---:|---|
+-| flat | 34788 | MAUXPLAY.SYSTEM |
++| flat | 34790 | MAUXPLAY.SYSTEM |
+ | kseg | 3068 | MAUXPLAY_KSEG (3072 B, 256-padded) |
+-| cseg | 657 | MAUXPLAY_CSEG (768 B, 256-padded) |
++| cseg | 659 | MAUXPLAY_CSEG (768 B, 256-padded) |
+ | lseg | 2045 | MAUXPLAY_LSEG (2048 B, 256-padded) |
+-| total | 40558 | |
++| total | 40562 | |
+ 
+-## Section flat: 34788 B
++## Section flat: 34790 B
+ 
+ ### by kind
+ 
+ | kind | bytes | share |
+ |---|---:|---:|
+-| code | 31636 | 90.9% |
++| code | 31638 | 90.9% |
+ | data | 1050 | 3.0% |
+ | storage | 1909 | 5.5% |
+ | pad | 193 | 0.6% |
+@@ -31,7 +31,7 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 34246 listing rows.  Ev
+ | family | members | bytes | share |
+ |---|---|---:|---:|
+ | console | tty*.s, ultraterm*.s | 10268 | 29.5% |
+-| files | procfile*, procfd*, procmli*, vroot, procdev | 9706 | 27.9% |
++| files | procfile*, procfd*, procmli*, vroot, procdev | 9708 | 27.9% |
+ | process | process*, procspawn*, spawn*, sched*, lazyfree, procfork | 7483 | 21.5% |
+ | entry | entry*, bankcopy, timer, ser, procsig*, procbye | 2750 | 7.9% |
+ | harness | src/test/* | 1704 | 4.9% |
+@@ -42,7 +42,7 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 34246 listing rows.  Ev
+ 
+ | module | bytes | code | data | storage | pad |
+ |---|---:|---:|---:|---:|---:|
+-| src/kernel/procdev.s | 1800 | 1635 | 49 | 116 | 0 |
++| src/kernel/procdev.s | 1802 | 1637 | 49 | 116 | 0 |
+ | src/test/playtestb.s | 1699 | 1443 | 251 | 5 | 0 |
+ | src/kernel/procfd2.s | 1474 | 1474 | 0 | 0 | 0 |
+ | src/kernel/procfile3.s | 1438 | 1424 | 0 | 14 | 0 |
+@@ -1155,7 +1155,7 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 34246 listing rows.  Ev
+ | 8 | src/kernel/procdev.s | CSEG_RN_TRAMP | code |
+ | 2 | src/kernel/procdev.s | CSEG_RN_TRAMP | data |
+ | 5 | src/kernel/procdev.s | CSEG_REFUSE | code |
+-| 65 | src/kernel/procdev.s | CSEG_SF | code |
++| 67 | src/kernel/procdev.s | CSEG_SF | code |
+ | 89 | src/kernel/procdev.s | CSEG_LK | code |
+ | 14 | src/kernel/procdev.s | VFS_PROBE | code |
+ | 2 | src/kernel/procdev.s | VFS_PROBE | data |
+@@ -1340,13 +1340,13 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 34246 listing rows.  Ev
+ | 69 | src/kernel/kdevblk.s | PCASE_MASK | code |
+ | 19 | src/kernel/cutstage.s | CSEG_STAGE | code |
+ 
+-## Section cseg: 657 B
++## Section cseg: 659 B
+ 
+ ### by kind
+ 
+ | kind | bytes | share |
+ |---|---:|---:|
+-| code | 641 | 97.6% |
++| code | 643 | 97.6% |
+ | data | 16 | 2.4% |
+ | storage | 0 | 0.0% |
+ | pad | 0 | 0.0% |
+@@ -1355,13 +1355,13 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 34246 listing rows.  Ev
+ 
+ | family | members | bytes | share |
+ |---|---|---:|---:|
+-| other kernel | every other src/kernel module | 657 | 100.0% |
++| other kernel | every other src/kernel module | 659 | 100.0% |
+ 
+ ### by module
+ 
+ | module | bytes | code | data | storage | pad |
+ |---|---:|---:|---:|---:|---:|
+-| src/kernel/cutseg.s | 657 | 641 | 16 | 0 | 0 |
++| src/kernel/cutseg.s | 659 | 643 | 16 | 0 | 0 |
+ 
+ ### by label (listing order)
+ 
+@@ -1372,7 +1372,7 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 34246 listing rows.  Ev
+ | 33 | src/kernel/cutseg.s | CSEG_DEC1 | code |
+ | 17 | src/kernel/cutseg.s | CSEG_IRQWRAP | code |
+ | 27 | src/kernel/cutseg.s | CSEG_RESTST | code |
+-| 21 | src/kernel/cutseg.s | CSEG_VOPEN | code |
++| 23 | src/kernel/cutseg.s | CSEG_VOPEN | code |
+ | 5 | src/kernel/cutseg.s | CSEG_VPROBE_Y | code |
+ | 163 | src/kernel/cutseg.s | CSEG_VPROBE | code |
+ | 11 | src/kernel/cutseg.s | CSEG_MNTPFX | data |
+-- 
+2.53.0
+
+
+From fe6f8a0630cc058f05c5b6760c262fbecfa55801 Mon Sep 17 00:00:00 2001
+From: wozix-maintainer <maintainer@wozix.invalid>
+Date: Wed, 9 Dec 2026 19:14:53 -0600
+Subject: [PATCH 18/18] gates: wrap SF guard comment to Merlin 64-char limit
+ (A2-750)
+
+Comment only; no SYSTEM bytes change.
+---
+ src/kernel/procdev.s | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
+index 9d4efa6..2cb8df2 100644
+--- a/src/kernel/procdev.s
++++ b/src/kernel/procdev.s
+@@ -417,7 +417,7 @@ CSEG_SF     lda   #5                ;MSA block bytes
+             ldy   #VH_GFI
+             jsr   VFS_PROBE       ;mount test (or / fallback)
+             bcs   :badvfs           ;not a VFS path
+-            beq   :ret              ;STAT posted an error: keep it
++            beq   :ret              ;STAT posted: keep it
+             lda   PRC_PARM+MSA_OUT  ;outbuf -> MXM_BUF
+             sta   VREQ+4
+             lda   PRC_PARM+MSA_OUT+1
 -- 
 2.53.0
 
