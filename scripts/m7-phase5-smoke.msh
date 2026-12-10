@@ -49,4 +49,4 @@ export P5CUTMSG="$out"
 if [ "$rc" = 0 ]; then export P5_C_CUTOVER=PASS; pass=$((pass+1)); else export P5_C_CUTOVER=FAIL; fail=$((fail+1)); fi
 export P5PRE="P5PRE ok=$pass fail=$fail"
 export
-msh /mnt/MINIX/bin/P5POST
+/mnt/MINIX/bin/msh /mnt/MINIX/bin/P5POST
