@@ -405,7 +405,7 @@ static int svc_enabled(const struct rc_service *s, const struct rc_conf *c)
         return c->enable_crond;
     if (strcmp(s->name, "netd") == 0)
         return c->enable_netd;
-    return 1;                           /* vidmode always runs */
+    return c->vidmode[0] != '\0';       /* vidmode, unless VIDMODE= */
 }
 
 static int cmd_list(const struct rc_conf *c)

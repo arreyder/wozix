@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# test-direct-workstation.sh -- A2-882: the ProDOS-free workstation card,
+# booted to msh and used. HOST only (vrEmu6502 harness; no MAME, no Docker).
+# SKIPs without the patched release volume or the CPU core.
+set -euo pipefail
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+cd "$ROOT"
+VR="${A2_VRCPU:-$ROOT/tools/vendor/vrEmu6502/src}"
+if [ ! -f third_party/src/maux-patched/build/play.po ] ||
+   [ ! -f "$VR/vrEmu6502.c" ]; then
+    echo "test-direct-workstation: SKIP (needs os/maux/build.sh patched and $VR)"
+    exit 0
+fi
+. "$ROOT/scripts/lib/stage-preflight.sh"
+stage_preflight_env "$ROOT" || exit 1
+export PYTHONDONTWRITEBYTECODE=1
+W="$ROOT/build/workstation-test"
+rm -rf "$W"
+mkdir -p "$W"
+
+echo "== workstation: image =="
+scripts/build-direct-workstation-image.sh --out "$W/ws.hdv" >"$W/build.log" 2>&1 ||
+    { tail -30 "$W/build.log"; exit 1; }
+scripts/build-direct-workstation-image.sh --out "$W/again.hdv" >>"$W/build.log" 2>&1
+cmp "$W/ws.hdv" "$W/again.hdv" ||
+    { echo "test-direct-workstation: volume not reproducible"; exit 1; }
+build/tools/a2minix fsck "$W/ws.hdv" >/dev/null
+if command -v fsck.minix >/dev/null; then fsck.minix -f "$W/ws.hdv" >/dev/null; fi
+echo "  built twice, same bytes; fsck clean"
+scripts/build-direct-workstation-image.sh --out "$W/cols40.hdv" \
+    --cmdline cols=40 >>"$W/build.log" 2>&1
+
+echo "== workstation: boot and use =="
+gcc -std=gnu99 -O2 -DVR_EMU_6502_STATIC -I "$VR" -o "$W/sim" \
+    os/maux/a2boot/test/sim.c "$VR/vrEmu6502.c" 2>"$W/sim.log" ||
+    { cat "$W/sim.log"; exit 1; }
+"$ROOT/toolchains/.install/llvm-mos-repaired/bin/mos-common-clang" \
+    -mcpu=mos65c02 -nostdlib -T os/maux/direct/test/sp.ld -o "$W/sp.bin" \
+    os/maux/direct/test/sp.S
+timeout 2400 python3 -I -B scripts/check-direct-workstation.py "$W/sim" \
+    "$W/sp.bin" "$W" "$W/ws.hdv" "$ROOT"
+echo "test-direct-workstation: PASS"

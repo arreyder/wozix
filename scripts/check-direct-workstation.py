@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""A2-882: boot the workstation card to msh and use it, in the harness
+os/maux/a2boot/test/sim.c with the card of os/maux/direct/test/sp.S.
+
+usage: check-direct-workstation.py SIM CARDROM WORKDIR IMAGE ROOT
+"""
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+SIM, ROM, W, IMAGE, ROOT = sys.argv[1:6]
+A2M = os.path.join(ROOT, 'build/tools/a2minix')
+STACK_FLOOR = 0x80
+PROMPT = 'msh$'
+fails = []
+
+# the shell features a code-generation change could break, in one script
+SELFTEST = r'''x=5; echo "arith $((x * 7))"
+s=; for i in a b c; do s="$s$i"; done; echo "for $s"
+f() { echo "function $1"; }; f z
+case hello in he*) echo "case ok" ;; *) echo "case no" ;; esac
+v=$(echo sub-$((2 + 3))); echo "$v"
+echo one two three >/tmp/w; read a b </tmp/w; echo "read [$a] [$b]"
+test -f /etc/passwd && [ -d /root ] && echo "test ok"
+echo MixedCase >/tmp/Mixed.File; cat /tmp/Mix*
+echo needle | grep -c needle
+cat <<END
+here $x
+END
+g() { shift; echo "args $# $1"; }; g p q r
+while [ $x -gt 3 ]; do x=$((x - 1)); done; echo "while $x"
+printf '%s-%d\n' q 9
+cd; pwd
+true && false || echo "or ok"
+'''
+EXPECT = ['arith 35', 'for abc', 'function z', 'case ok', 'sub-5',
+          'read [one] [two three]', 'test ok', 'MixedCase', '1', 'here 5',
+          'args 2 q', 'while 3', 'q-9', '/root/', 'or ok']
+
+
+def run(img, *args):
+    boot = os.path.join(W, 'ws.boot')
+    with open(img, 'rb') as f, open(boot, 'wb') as g:
+        g.write(f.read(512))
+    r = subprocess.run([SIM, boot, ROM, img, '--mockingboard', '--settle',
+                        '12000000', '--max', '1500000000', *args],
+                       capture_output=True, timeout=1500)
+    out = r.stdout.decode('latin-1')
+    if r.returncode:
+        raise SystemExit('sim failed: ' + r.stderr.decode('latin-1')[-500:])
+    st = dict(re.findall(r'(\w+)=(\S+)', re.search(r'(?m)^STATE .*$', out)[0]))
+    return st, re.findall(r'(?m)^SCREEN +\d+\|(.*)$', out)
+
+
+def steps(*lines):
+    """Type each line once the one before it has printed its marker."""
+    args, wait = [], PROMPT
+    for i, c in enumerate(lines, 1):
+        args += ['--on', wait, c + '; echo E""ND%d\\r' % i]
+        wait = 'END%d' % i
+    return args + ['--until', wait]
+
+
+def check(ok, what, screen=()):
+    print('  %s %s' % ('ok ' if ok else 'BAD', what))
+    if not ok:
+        fails.append(what)
+        for line in screen:
+            if line:
+                print('      | ' + line)
+
+
+def sane(st, sc, what):
+    check(int(st['minsp'], 16) >= STACK_FLOOR and st['rebooted'] == '0',
+          '%s: kernel stack stayed above $0180 (lowest $01%s)'
+          % (what, st['minsp']), sc)
+
+
+print('boot')
+st, sc = run(IMAGE, '--until', PROMPT)
+check(all(l in sc for l in (
+    '[ OK ] Mounted / (minix v2, read-write)', '[ OK ] Starting /bin/msh',
+    '[ OK ] Cleared /tmp and /var/run', '[ OK ] Services (/etc/rc.conf)')),
+    'status lines from the kernel and /etc/rc', sc)
+check('maux on Minix v2, booted directly: no ProDOS.' in sc, '/etc/motd', sc)
+check(PROMPT in [l.strip() for l in sc], 'the msh prompt', sc)
+check(not any('[FAIL]' in l for l in sc), 'nothing failed', sc)
+sane(st, sc, 'boot')
+
+print('TAB completion')
+st, sc = run(IMAGE, *steps('head -1 /etc/pass\\t', 'ls /var/l\\t'))
+check(any(l.startswith('# Sample /etc/passwd') for l in sc),
+      'a path: /etc/pass<TAB>', sc)
+check('dmesg' in [l.strip() for l in sc], 'a directory: /var/l<TAB>', sc)
+st, sc = run(IMAGE, *steps('echo x >/tmp/Case.Name', 'cat /tmp/Ca\\t',
+                           'basen\\t /usr/log'))
+check('x' in sc and any('cat /tmp/Case.Name' in l for l in sc),
+      'case is kept: /tmp/Ca<TAB>', sc)
+check('log' in sc, 'a command name: basen<TAB>', sc)
+
+print('shell features')
+disk = os.path.join(W, 'self.hdv')
+shutil.copyfile(IMAGE, disk)
+script = os.path.join(W, 'selftest.msh')
+open(script, 'w').write(SELFTEST)
+subprocess.run([A2M, 'put', disk, script, '/root/selftest.msh', '--mode',
+                '0644'], check=True, capture_output=True)
+saved = os.path.join(W, 'after.hdv')
+st, sc = run(disk, '--save', saved, *steps('msh /root/selftest.msh'))
+missing = [e for e in EXPECT if e not in sc]
+check(not missing, 'variables, loops, functions, substitution, redirects, '
+      'here-doc, glob (missing: %s)' % missing, sc)
+sane(st, sc, 'shell features')
+check(subprocess.run([A2M, 'fsck', saved], capture_output=True).returncode == 0,
+      'a2minix fsck after the guest wrote')
+if shutil.which('fsck.minix'):
+    check(subprocess.run(['fsck.minix', '-f', saved],
+                         capture_output=True).returncode == 0,
+          'fsck.minix after the guest wrote')
+
+print('classic //e tools')
+st, sc = run(IMAGE, *steps('mem 0x300 4; stty', 'who; w'))
+check(any(l.startswith('0300: 41 32 42 49') for l in sc),
+      'mem reads the boot-info block', sc)
+check('ICANON ECHO OPOST' in sc and any('Super Serial Card' in l for l in sc),
+      'stty', sc)
+check(any('0 users' in l for l in sc), 'who and w', sc)
+
+print('lab tools on this root')
+st, sc = run(IMAGE, *steps('df; ls /bin | wc -w', 'id; dmesg | head -1'))
+check(any(re.match(r'/ 16384 \d+ \d+ \d+% /$', l) for l in sc), 'df', sc)
+check('168' in [l.strip() for l in sc], '168 programs in /bin', sc)
+check('uid=0(root) gid=0(root) groups=0(root)' in sc, 'id', sc)
+check('maux direct boot: kernel from a2boot, no ProDOS' in sc, 'dmesg', sc)
+st, sc = run(IMAGE, *steps('man ls | head -4'))
+check(any(l.startswith('LS(1)') for l in sc), 'man', sc)
+
+print('options and shutdown')
+st, sc = run(os.path.join(W, 'cols40.hdv'), '--until', PROMPT)
+check(st['cols'] == '40', 'cols=40 survives /etc/rc', sc)
+st, sc = run(IMAGE, '--on', PROMPT, 'bye\\r', '--until', 'NEVER',
+             '--max', '600000000')
+check(st['rebooted'] == '1' and any('Rebooting...' in l for l in sc) and
+      not any('for ProDOS' in l for l in sc), 'bye reboots', sc)
+
+print('check-direct-workstation: ' + ('FAIL' if fails else 'PASS'))
+sys.exit(1 if fails else 0)

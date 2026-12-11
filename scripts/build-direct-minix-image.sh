@@ -1,20 +1,39 @@
 #!/usr/bin/env bash
-# build-direct-minix-image.sh [--out FILE] [--cmdline "..."] -- A2-879: a
-# Minix v2 volume that boots maux with no ProDOS:
+# build-direct-minix-image.sh [--out FILE] [--cmdline "..."] [options] --
+# A2-879: a Minix v2 volume that boots maux with no ProDOS:
 #   block 0    a2boot stage 1        /boot/a2boot  stage 2
 #   /boot/maux, /boot/maux.old       the direct kernel (A2K1)
 #   /bin /etc  from the patched maux release volume
+# Options (A2-882, used by build-direct-workstation-image.sh):
+#   --tools DIR    every file in DIR installed as /bin/<name>, replacing the
+#                  release tool of that name
+#   --etc DIR      likewise for /etc (files go in as they are)
+#   --usr          also copy the release /usr (manual pages)
+#   --zones N, --inodes N, --mkdir PATH (repeatable)
 # Needs os/maux/build.sh patched to have run (third_party/src/maux-patched).
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 OUT="$ROOT/build/disks/maux-direct.hdv"
 CMDLINE=
+TOOLS_DIR=
+ETC_DIR=
+USR=
+ZONES=8192
+INODES=512
+DIRS=()
 while [ $# -gt 0 ]; do
     case "$1" in
         --out) OUT=$2; shift 2 ;;
         --cmdline) CMDLINE=$2; shift 2 ;;
-        *) echo "usage: $0 [--out FILE] [--cmdline TEXT]" >&2; exit 2 ;;
+        --tools) TOOLS_DIR=$2; shift 2 ;;
+        --etc) ETC_DIR=$2; shift 2 ;;
+        --usr) USR=1; shift ;;
+        --zones) ZONES=$2; shift 2 ;;
+        --inodes) INODES=$2; shift 2 ;;
+        --mkdir) DIRS+=(--mkdir "$2"); shift 2 ;;
+        *) echo "usage: $0 [--out F] [--cmdline T] [--tools D] [--etc D] [--usr]" \
+                "[--zones N] [--inodes N] [--mkdir P]..." >&2; exit 2 ;;
     esac
 done
 . "$ROOT/scripts/lib/stage-preflight.sh"
@@ -48,10 +67,10 @@ git -C "$K" fetch -q "$MP" HEAD
 git -C "$K" checkout -qf "$base"
 git -C "$K" -c user.name=apple2-lab -c user.email=apple2-lab@wozix.invalid \
     am -q "$ROOT"/os/maux/direct/kernel/0*.patch
-make -C "$K" build/MAUXPLAY.SYSTEM >"$O/kernel.log" 2>&1 || {
+make -C "$K" build/MAUXPLAY.SYSTEM build/bye.bin >"$O/kernel.log" 2>&1 || {
     tail -20 "$O/kernel.log"; exit 1; }
 git -C "$K" checkout -q -- src/test/error_output.txt 2>/dev/null || true
-for f in MAUXPLAY.SYSTEM MAUXPLAY_KSEG MAUXPLAY_LSEG; do
+for f in MAUXPLAY.SYSTEM MAUXPLAY_KSEG MAUXPLAY_LSEG bye.bin; do
     [ -s "$K/build/$f" ] || { echo "no $f"; exit 1; }
 done
 
@@ -92,31 +111,50 @@ rm -rf "$O/root"
 mkdir -p "$O/root"
 "$A2M" import-po --lowercase -i 512 -z 8192 "$MP/build/play.po" "$O/root/play.minix" >/dev/null
 "$A2M" export "$O/root/play.minix" "$O/root/tree" --manifest "$O/root/play.manifest" >/dev/null
-# /bin and /etc, without the ProDOS retirement tool; /etc/rc and motd are ours
-grep -E ' /(bin|etc)/' "$O/root/play.manifest" |
-    grep -vE ' /(bin/cutover|etc/rc|etc/issue) ' >"$O/root/manifest"
-printf 'echo "maux: /etc/rc done"\n' >"$O/root/rc"
-printf 'maux on Minix v2, booted by a2boot\n' >"$O/root/issue"
-cp "$ROOT/etc/passwd" "$ROOT/etc/group" "$O/root/"
-for f in rc issue passwd group; do
-    printf '%s /etc/%s 0644 $0000\n' "$O/root/$f" "$f" >>"$O/root/manifest"
-done
-# maux text: high bit set, CR line ends
-python3 -I - "$O/root/rc" "$O/root/issue" "$O/root/passwd" "$O/root/group" <<'PY'
+# the release /bin and /etc, without the ProDOS retirement tool; then, each
+# replacing what has its path: the direct tree's bye, our /etc files, --tools
+# and --etc
+dirs='bin|etc'
+[ -z "$USR" ] || dirs='bin|etc|usr'
+# man(1) opens /usr/man/NAME in capitals, which ProDOS did not care about
+grep -E " /($dirs)/" "$O/root/play.manifest" |
+    grep -vE ' /bin/cutover ' |
+    awk '$2 ~ /^\/usr\/man\// { n = split($2, p, "/"); $2 = "/usr/man/" toupper(p[n]) } 1' \
+    >"$O/root/release"
+mkdir -p "$O/root/etc"
+printf 'echo "maux: /etc/rc done"\n' >"$O/root/etc/rc"
+printf 'maux on Minix v2, booted by a2boot\n' >"$O/root/etc/issue"
+cp "$ROOT/etc/passwd" "$ROOT/etc/group" "$O/root/etc/"
+# maux text for what the kernel and the release tools print: high bit, CR
+python3 -I - "$O"/root/etc/* <<'PY'
 import sys
 for path in sys.argv[1:]:
     data = open(path, 'rb').read()
     open(path, 'wb').write(bytes(0x8D if c == 10 else c | 0x80 for c in data))
 PY
-touch -d '2026-01-01T00:00:00Z' "$O/root/rc" "$O/root/issue" \
-    "$O/root/passwd" "$O/root/group"
+[ -z "$ETC_DIR" ] || cp "$ETC_DIR"/* "$O/root/etc/"
+cp "$K/build/bye.bin" "$O/root/bye"
+: >"$O/root/ours"
+for f in "$O"/root/etc/*; do
+    printf '%s /etc/%s 0644 $0000\n' "$f" "${f##*/}" >>"$O/root/ours"
+done
+printf '%s /bin/bye 0755 $0800\n' "$O/root/bye" >>"$O/root/ours"
+if [ -n "$TOOLS_DIR" ]; then
+    for f in "$TOOLS_DIR"/*; do
+        printf '%s /bin/%s 0755 $0800\n' "$f" "${f##*/}" >>"$O/root/ours"
+    done
+fi
+# the last line naming a path wins
+awk '{ line[$2] = $0 } END { for (p in line) print line[p] }' \
+    "$O/root/release" "$O/root/ours" | LC_ALL=C sort -k2 >"$O/root/manifest"
+find "$O/root" -type f -exec touch -d '2026-01-01T00:00:00Z' {} +
 
 echo "== volume =="
 args=(--a2minix "$A2M" --stage1 "$B/stage1.bin" --stage2 "$B/stage2.bin"
       --out "$OUT" --kernel "$O/maux.a2k" --old "$O/maux.a2k"
-      --zones 8192 --inodes 512 --manifest "$O/root/manifest"
+      --zones "$ZONES" --inodes "$INODES" --manifest "$O/root/manifest"
       --mkdir /bin --mkdir /dev --mkdir /mnt --mkdir /tmp --mkdir /usr
-      --mkdir /var --mkdir /var/log --mkdir /var/run)
+      --mkdir /var --mkdir /var/log --mkdir /var/run ${DIRS[@]+"${DIRS[@]}"})
 [ -z "$CMDLINE" ] || args+=(--cmdline "$CMDLINE")
 python3 -I scripts/a2boot_image.py build "${args[@]}"
 if command -v fsck.minix >/dev/null; then

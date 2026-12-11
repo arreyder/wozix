@@ -156,7 +156,8 @@ static int rc_conf_parse(const char *text, struct rc_conf *c)
             }
         }
         if (rc_ieq(key, "VIDMODE")) {
-            if (strcmp(val, "40") != 0 && strcmp(val, "80") != 0)
+            /* empty: leave the console as the boot left it */
+            if (*val && strcmp(val, "40") != 0 && strcmp(val, "80") != 0)
                 return -1;
             strcpy(c->vidmode, val);
         } else if (rc_ieq(key, "ENABLE_DMESG")) {

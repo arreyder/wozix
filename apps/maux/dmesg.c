@@ -19,7 +19,7 @@ static void usage(void)
 
 int main(int argc, char *argv[])
 {
-    const char *file = "/usr/log/dmesg";
+    const char *file = 0;
     long nlines = 0;
     int clear = 0, i;
 
@@ -38,6 +38,12 @@ int main(int argc, char *argv[])
             usage();
             return 2;
         }
+    }
+    if (!file) {
+        /* direct boot keeps the kernel's boot log under /var */
+        file = "/usr/log/dmesg";
+        if (access(file, R_OK) != 0 && access("/var/log/dmesg", R_OK) == 0)
+            file = "/var/log/dmesg";
     }
     if (lf_tail(file, nlines, clear, stdout) < 0) {
         fprintf(stderr, "dmesg: cannot read %s\n", file);

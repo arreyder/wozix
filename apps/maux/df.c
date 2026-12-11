@@ -133,6 +133,14 @@ int main(int argc, char **argv)
     }
     path = o.path ? o.path : "/mnt/MINIX";
     {
+        /* direct boot: the Minix volume is "/", not a mount */
+        struct maux_vstatfs here;
+
+        if (!o.path && maux_vstatfs(path, &here) != 0 &&
+            maux_vstatfs("/", &here) == 0)
+            path = "/";
+    }
+    {
         int vr = try_vfs_lane(path, &o);
         if (vr >= 0)
             return vr;

@@ -3,7 +3,7 @@
  * type, and has no disk, timer, 80STORE or PAGE2.
  *
  *   sim BOOTSECTOR CARDROM VOLUME [options]
- *     --on TEXT KEYS    when TEXT is on the screen, type KEYS (\r \e \b); in
+ *     --on TEXT KEYS    when TEXT is on the screen, type KEYS (\r \e \b \t); in
  *                       order, one pair after another
  *     --until TEXT      stop when TEXT is on the screen
  *     --settle N        wait N cycles after typed keys before the next step
@@ -22,6 +22,7 @@
  *     --mli             print every ProDOS-style call made through $BF00
  *     --watch ADDR      print writes to that language-card address
  *     --trap ADDR       after $A800, stop when PC gets there and print how
+ *     --trap-sp VAL     likewise when the kernel's stack drops below $01VAL
  *
  * CARDROM is the slot 7 card at $C700. Two kinds work: os/maux/a2boot/test/
  * fakesp.S (read only, sectors preloaded where it looks) and os/maux/direct/
@@ -56,6 +57,7 @@ static uint8_t via_latch_lo, via_latch_hi, via_ier, via_ifr;
 static uint32_t via_period, via_count;
 #define HIST 4096
 static long watch = -1;
+static int trap_sp;
 static FILE *ssc;
 static uint8_t ssc_cmd, ssc_ctl;
 static uint8_t via_read(uint16_t a);
@@ -338,6 +340,8 @@ int main(int argc, char **argv)
     struct { uint16_t pc; uint8_t sp, rd, wr, zp, bank, lc, p; } hist[HIST];
     unsigned nh = 0;
     int minsp = 0xFF;
+    uint8_t was_sp = 0xFF;
+    bool was_zp = false, pushed = false;
     int nonk = 0, next = 0, i, nmos = 0, rebooted = 0;
     unsigned long long limit = 80000000ULL;
     char s[24][81];
@@ -356,6 +360,8 @@ int main(int argc, char **argv)
             nmos = 1;
         } else if (!strcmp(argv[i], "--settle") && i + 1 < argc) {
             settle = strtoull(argv[++i], NULL, 0);
+        } else if (!strcmp(argv[i], "--trap-sp") && i + 1 < argc) {
+            trap_sp = (int)strtol(argv[++i], NULL, 0);
         } else if (!strcmp(argv[i], "--trap") && i + 1 < argc) {
             trap = strtol(argv[++i], NULL, 0);
         } else if (!strcmp(argv[i], "--watch") && i + 1 < argc) {
@@ -452,7 +458,20 @@ int main(int argc, char **argv)
             printf("\n");
         }
         lastpc = vrEmu6502GetPC(cpu);
-        if (trap >= 0) {
+        /* The kernel's stack is in use only when something is pushed in main
+         * page 1: between ALTZP main and its own TXS the kernel still holds
+         * a process's S, which may be anywhere. */
+        {
+            uint8_t now = vrEmu6502GetStackPointer(cpu);
+
+            pushed = armed && !altzp && !was_zp && now < was_sp &&
+                     (uint8_t)(was_sp - now) <= 3;
+            if (pushed && now < minsp)
+                minsp = now;
+            was_sp = now;
+            was_zp = altzp;
+        }
+        if (trap >= 0 || trap_sp) {
             uint16_t pc = vrEmu6502GetPC(cpu);
 
             if (!nh || hist[(nh - 1) % HIST].pc != pc) {
@@ -464,7 +483,8 @@ int main(int argc, char **argv)
                 hist[nh % HIST].p = vrEmu6502GetStatus(cpu);
                 nh++;
             }
-            if (armed && pc == trap) {
+            if (armed && (pc == trap ||
+                          (pushed && vrEmu6502GetStackPointer(cpu) < trap_sp))) {
                 unsigned k;
 
                 for (k = nh > HIST ? nh - HIST : 0; k < nh; k++)
@@ -485,9 +505,6 @@ int main(int argc, char **argv)
         }
         if (vrEmu6502GetPC(cpu) == 0xA800 && !lcread)
             armed = 1;                  /* past the boot loader */
-        /* the lowest the kernel's stack (main page 1) went */
-        if (armed && !altzp && vrEmu6502GetStackPointer(cpu) < minsp)
-            minsp = vrEmu6502GetStackPointer(cpu);
         if (cycles % 5000)
             continue;
         if (khead != ktail || !strobe_clear)
@@ -505,7 +522,8 @@ int main(int argc, char **argv)
 
                 if (c == '\\' && k[1]) {
                     k++;
-                    c = *k == 'r' ? 13 : *k == 'e' ? 27 : *k == 'b' ? 8 : *k;
+                    c = *k == 'r' ? 13 : *k == 'e' ? 27 : *k == 'b' ? 8 :
+                        *k == 't' ? 9 : *k;
                 }
                 keys[ktail++ % 256] = c;
             }
