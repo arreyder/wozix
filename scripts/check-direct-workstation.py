@@ -128,9 +128,32 @@ check('ICANON ECHO OPOST' in sc and any('Super Serial Card' in l for l in sc),
       'stty', sc)
 check(any('0 users' in l for l in sc), 'who and w', sc)
 
+def free_counts(path):
+    """Zero bits 1..max of the inode and zone bitmaps of a Minix v2 volume, as
+    fsck counts them: (free inodes, free zones). Superblock at 1024."""
+    with open(path, 'rb') as f:
+        d = f.read(2048)
+        ninodes, imap, zmap, first = (int.from_bytes(d[1024 + o:1024 + o + 2], 'little')
+                                      for o in (0, 4, 6, 8))
+        zones = int.from_bytes(d[1024 + 20:1024 + 24], 'little')
+        f.seek(1024 * 2)
+        maps = f.read(1024 * (imap + zmap))
+    im, zm = maps[:1024 * imap], maps[1024 * imap:]
+    free = lambda m, top: sum(1 for k in range(1, top + 1) if not m[k >> 3] >> (k & 7) & 1)
+    return free(im, ninodes), free(zm, zones - first)
+
+
 print('lab tools on this root')
-st, sc = run(IMAGE, *steps('df; ls /bin | wc -w', 'id; dmesg | head -1'))
+dfsaved = os.path.join(W, 'df.hdv')
+st, sc = run(IMAGE, '--save', dfsaved, *steps('df; ls /bin | wc -w', 'id; dmesg | head -1'))
 check(any(re.match(r'/ 16384 \d+ \d+ \d+% /$', l) for l in sc), 'df', sc)
+# df counts the bitmaps in assembly (A2-890): the numbers must be the volume's own
+ifree, zfree = free_counts(dfsaved)
+m = next((re.match(r'/ (\d+) (\d+) (\d+) (\d+)% /$', l) for l in sc
+          if re.match(r'/ \d+ \d+ \d+ \d+% /$', l)), None)
+check(m and int(m[1]) - int(m[2]) == int(m[3]) == zfree,
+      'df: %s used, %s free; the volume has %d free zones and %d free inodes'
+      % (m and m[2], m and m[3], zfree, ifree), sc)
 check('168' in [l.strip() for l in sc], '168 programs in /bin', sc)
 check('uid=0(root) gid=0(root) groups=0(root)' in sc, 'id', sc)
 check('maux direct boot: kernel from a2boot, no ProDOS' in sc, 'dmesg', sc)

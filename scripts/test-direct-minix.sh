@@ -59,6 +59,13 @@ cmp "$W/direct.hdv" "$W/again.hdv" ||
     { echo "test-direct-minix: volume not reproducible"; exit 1; }
 echo "  built twice, same bytes"
 
+echo "== direct: the VFS bank's assembly helpers =="
+scripts/test-b59-asm.sh
+
+echo "== direct: COPYOUT_ENTRY (a2emu65) =="
+python3 -I -B scripts/test-copyout.py build/direct/maux/build/MAUXPLAY.SYSTEM \
+    build/direct/obj/kbind.inc
+
 echo "== direct: bye / reboot teardown =="
 python3 -I -B scripts/check-direct-reboot.py build/direct/obj \
     build/direct/maux/build/MAUXPLAY.SYSTEM \

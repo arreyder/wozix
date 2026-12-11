@@ -26,8 +26,8 @@ inodes; `lseek` is `SET_MARK`; paths are Minix paths from `/`.
 | `pdos.c`, `pdos.h` | the calls, on `minix_ro`/`minix_rw` (host-testable) |
 | `b59_direct.c` | the bank-59 entry |
 | `direct.s` | `$BF00` glue, reboot, interrupt gap; run-once `__init` and boot messages |
-| `kernel/` | maux patches, applied to a private copy of the patched tree: `0001` boot without ProDOS, `0002` `SYS_POLL` on the console keyboard, `0003` a killed process closes its pipes, `0004` `^C` stops a program that is still loading |
-| `vfs/` | fixes and speedups to the pinned Minix VFS, for this build only: `0001`-`0002` fixes, `0003` free counts a byte at a time, `0004` 128-byte bank copies, `0005` `mx_copy` in assembly, `0006` `mx_read` once a zone, `0007` directories walked in the cached zone, `0008` a write counter for `pdos.c`'s remembered path |
+| `kernel/` | maux patches, applied to a private copy of the patched tree: `0001` boot without ProDOS, `0002` `SYS_POLL` on the console keyboard, `0003` a killed process closes its pipes, `0004` `^C` stops a program that is still loading, `0005` `COPYOUT_ENTRY` copies four bytes a round |
+| `vfs/` | fixes and speedups to the pinned Minix VFS, for this build only: `0001`-`0002` fixes, `0003` free counts a byte at a time, `0004` 128-byte bank copies, `0005` `mx_copy` in assembly, `0006` `mx_read` once a zone, `0007` directories walked in the cached zone, `0008` a write counter for `pdos.c`'s remembered path, `0009` the free count, directory scan and name copy in assembly |
 
 ## The workstation card (A2-882)
 
@@ -48,13 +48,13 @@ release tools use maux text (high bit, `CR`). So `cat` of a lab config file
 |---|---|
 | main `$1000-$126F` | resident glue (768 B reserved) |
 | main `$1300-$1AFF` | LSEG, as before |
-| main `$2000-$A58E` | flat kernel, 34,191 B (ProDOS build: 34,811; limit `$A7E8`) |
+| main `$2000-$A5FE` | flat kernel, 34,303 B (ProDOS build: 34,811; limit `$A7E8`) |
 | main `$A800-$B3FF` | `__init`; the io_buffer pool afterwards |
 | main `$B400-$BFFF` | KSEG staging, gone after boot |
 | main `$BF00-$BFFF` | the global page the kernel expects, built by `__init` |
 | LC bank 2 `$D400-$DFFF` | KSEG, as before |
 | LC bank 1 `$D000-$DFFF`, bank 2 `$D000-$D3FF`, `$E000-$FEFF` | ProDOS's, now **free (about 13 KB), not yet used** |
-| aux bank 59 | Minix library and `pdos.c` (own link script, `b59.ld`); the image ends `$BB31`, 159 B below the fixed page at `$BBD0` |
+| aux bank 59 | Minix library and `pdos.c` (own link script, `b59.ld`); the image ends `$B5C3`, 1,549 B below the fixed page at `$BBD0` |
 
 ## Speed and interrupting (A2-885)
 
@@ -88,6 +88,31 @@ the spawn returns; the loader now stops at its next chunk and the spawn fails
 with `EINTR` (kernel patch `0004`; the first ~1.5 s, while `msh` parses the line
 and searches `PATH`, is still unprotected). The console takes ESC and the next key for a Meta
 pair, so the first key typed after Esc is dropped, here as at any prompt.
+
+## Assembly in the VFS bank (A2-890)
+
+`b59asm.s` holds the loops the compiler made 3-5 times too big: `mx_count_free`
+(whole: it calls `mx_cache_get` and `mx_irq_gap` itself and keeps its state in
+callee-saved cells it pushes and pops), `mx_dirfind` (a directory zone scan) and
+`mx_namecpy`. `b59ref.h` has their C versions, which the host builds use;
+`scripts/test-b59-asm.sh` runs the assembly on the 65C02 simulator (`mos-sim
+--cmos`) against them and a fake cache: 1,092 checks, and each mutation tried
+(a table entry, a bound, an offset) fails it. The ABI used: pointers and the
+integers after the first take `rc2..` in order, the first integer takes
+`A:X`, an integer result is in `A`/`A:X` and **a pointer result is in
+`rc2:rc3`**. With `mx_dir_step` reading from the cached zone, `mx_read` has no
+caller left here and the linker drops its 1.2 KB: the bank went from 159 B free
+to 1,549 B.
+
+`COPYOUT_ENTRY` (main to a process bank: the program load, a fork, every disk
+block) patches four `lda/sta abs,y` pairs once per call and copies four bytes a
+round, about 13.2 cycles a byte against 15.6; it runs in RAM and `RAMWRT` is
+still main while it patches, so no Language Card is involved.
+`scripts/test-copyout.py` runs the built kernel's routine under `a2emu65` for 28
+lengths (0-255) at 7 alignments including page crossings, checks the guard bytes
+on both sides, that `RAMRD` and `RAMWRT` are main again, and the error codes for
+a target page in `$C0-$CF` and `$D0+`. `COPYIN_ENTRY` (bank to main) lives in the
+63-byte page-1 slot and stays as it was.
 
 ## Differences from the ProDOS system
 
