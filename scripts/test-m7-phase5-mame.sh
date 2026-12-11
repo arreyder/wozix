@@ -44,8 +44,13 @@
 #   MINIX_EXTRA_TOOLS  post-cutover tools the smoke runs that the
 #                      A2-729 root image does not carry; extracted
 #                      from MINIX_TOOL_PO's BIN/ and put in /bin
-#                      (default: cat mv rm make sh echo; set empty
-#                      to skip). echo matters: `run cutover` prints
+#                      (default: cat mv rm make sh echo df ln chmod;
+#                      set empty to skip). df/ln/chmod matter: the
+#                      P5POST checks exercise the maux tools' formats
+#                      and rc semantics (A2-841: the Minix root's own
+#                      df prints 1K-blocks/Use% and its chmod/mv
+#                      return different errnos, failing the checks).
+#                      echo matters: `run cutover` prints
 #                      the captured cutover text through it
 #                      post-switch (A2-795); sh matters: the smoke's
 #                      DF_MINIX_ROW check statfs's /mnt/MINIX/bin/sh.
@@ -84,7 +89,7 @@ MSH_BIN="${MSH_BIN:-}"
 CSEG_BIN="${CSEG_BIN:-}"
 KSEG_BIN="${KSEG_BIN:-}"
 MINIX_ROOT_IMG="${MINIX_ROOT_IMG:-$ROOT/build/disks/maux-root.minix}"
-MINIX_EXTRA_TOOLS="${MINIX_EXTRA_TOOLS-cat mv rm make sh echo}"
+MINIX_EXTRA_TOOLS="${MINIX_EXTRA_TOOLS-cat mv rm make sh echo df ln chmod}"
 MINIX_TOOL_PO="${MINIX_TOOL_PO:-$BASE_PO}"
 M7_PHASE5_SELFMAKE="${M7_PHASE5_SELFMAKE:-0}"
 SELFMAKE_DIR="${SELFMAKE_DIR:-/mnt/MINIX}"
