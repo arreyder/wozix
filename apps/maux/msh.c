@@ -534,8 +534,17 @@ static NOINLINE void maux_lc_reload(void)
     u16 rem = (u16)__maux_lc_size, off = 0;
     u8 *dst = (u8 *)__maux_lc_vma, i;
     volatile u8 *lc = (volatile u8 *)0xC08B;
-    if (fd < 0 || msh_seek16(fd, (u16)__maux_lc_lma - 0x0800) < 0)
-        _exit(126);
+    /* A2-839: no seek -- PRC_SETMARK rejects OFT_VFS (ERR_INVAL)
+     * and VFS has no SEEK op, so msh_seek16 on the post-cutover
+     * Minix fd always failed (_exit 126). Read+discard the BIN
+     * prefix sequentially instead (same path the loader uses). */
+    u16 skip = (u16)__maux_lc_lma - 0x0800;
+    if (fd < 0) _exit(126);
+    while (skip) {
+        int n = read(fd, fbuf, skip > 128 ? 128 : skip);
+        if (n <= 0) _exit(126);
+        skip = (u16)(skip - (u16)n);
+    }
     while (rem) {
         int n = read(fd, fbuf, rem > 128 ? 128 : rem);
         if (n <= 0) break;
@@ -872,7 +881,10 @@ static NOINLINE int open_hd(const Redir *r)
     outs(fd, body); unlink(tmpl);
 #endif
 #ifndef MSH_HOST
-    free(body); msh_seek16(fd, 0); return fd;
+    /* A2-839: rewind by reopen -- SET_MARK rejects OFT_VFS fds,
+     * so msh_seek16(fd,0) silently failed post-cutover and the
+     * child read EOF at the heredoc fd. */
+    free(body); close(fd); fd = open(tmpl, O_RDONLY); return fd;
 #else
     free(body); lseek(fd, 0, SEEK_SET); return fd;
 #endif

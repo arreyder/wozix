@@ -148,6 +148,12 @@ def main() -> int:
     # PATH-resolved find_cmd, never bare /bin/msh (dead post-cutover).
     if 'find_cmd("msh", lc_self_path)' not in text:
         fails.append("source: maux_lc_reload PATH self-resolution missing")
+    # 1d. reload must not seek (A2-839): PRC_SETMARK rejects OFT_VFS;
+    # sequential read+discard is the only working skip on Minix fds.
+    if "msh_seek16(fd, (u16)__maux_lc_lma" in text:
+        fails.append("source: maux_lc_reload seek regressed (SETMARK rejects OFT_VFS)")
+    if "skip > 128" not in text:
+        fails.append("source: maux_lc_reload sequential skip missing")
 
     # 2. binary census
     if not ELF.exists():
