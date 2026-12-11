@@ -1,7 +1,7 @@
-From fa1ca8999cab83bb674dcb7d5b724fef3f3bd845 Mon Sep 17 00:00:00 2001
+From e617ffaafeed09a75b3414f23cc61f50d142b79e Mon Sep 17 00:00:00 2001
 From: Agent 4 <agent-4@wozix.invalid>
 Date: Wed, 9 Dec 2026 16:20:49 -0600
-Subject: [PATCH 01/68] userland: S5 MAKEFILE squeeze, greedy canonical macros
+Subject: [PATCH 01/70] userland: S5 MAKEFILE squeeze, greedy canonical macros
  (lab A2-730 item 1)
 
 ---
@@ -9,7 +9,7 @@ Subject: [PATCH 01/68] userland: S5 MAKEFILE squeeze, greedy canonical macros
  1 file changed, 80 insertions(+), 16 deletions(-)
 
 diff --git a/scripts/build_nas_librel_image.py b/scripts/build_nas_librel_image.py
-index 940536c..22fa1a1 100644
+index 940536c5..22fa1a11 100644
 --- a/scripts/build_nas_librel_image.py
 +++ b/scripts/build_nas_librel_image.py
 @@ -131,9 +131,10 @@ LRDIR = f'/tmp/LR'
@@ -137,10 +137,10 @@ index 940536c..22fa1a1 100644
 2.53.0
 
 
-From 4cc2948bb008ff3a40804fc7ef03967dfa5fc0d9 Mon Sep 17 00:00:00 2001
+From c4ac38eda32d845605d3eb4eb60ce2229272f22c Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 16:36:21 -0600
-Subject: [PATCH 02/68] kernel: syscalls 34/35, CSEG_VPROBE root routing, RN
+Subject: [PATCH 02/70] kernel: syscalls 34/35, CSEG_VPROBE root routing, RN
  order fix (lab A2-730)
 
 A2-739 reconciliation onto lazy CSEG: 34/35 vector at flat
@@ -158,7 +158,7 @@ only from CSEG bodies post-cutover).
  6 files changed, 272 insertions(+), 12 deletions(-)
 
 diff --git a/inc/kdisp.equ b/inc/kdisp.equ
-index ca1d2ec..a55cd81 100644
+index ca1d2ec6..a55cd814 100644
 --- a/inc/kdisp.equ
 +++ b/inc/kdisp.equ
 @@ -14,10 +14,11 @@
@@ -176,7 +176,7 @@ index ca1d2ec..a55cd81 100644
                          ;25 was SYS_VROOT (docs/VROOT.md),
                          ;appended after SYS_DEVLIST
 diff --git a/inc/sc.proc.equ b/inc/sc.proc.equ
-index eea1cb4..b66d4b9 100644
+index eea1cb40..b66d4b93 100644
 --- a/inc/sc.proc.equ
 +++ b/inc/sc.proc.equ
 @@ -445,6 +445,31 @@ VSA_M_MODE  equ   1
@@ -212,7 +212,7 @@ index eea1cb4..b66d4b9 100644
  KSTAT_PROC  equ   1
  
 diff --git a/src/kernel/cutseg.s b/src/kernel/cutseg.s
-index e3cec0d..58d0f83 100644
+index e3cec0db..58d0f83d 100644
 --- a/src/kernel/cutseg.s
 +++ b/src/kernel/cutseg.s
 @@ -269,6 +269,108 @@ CSEG_VOPEN  lda   #3
@@ -471,7 +471,7 @@ index e3cec0d..58d0f83 100644
  CSEG_MAGIC_HI
              dfb   >CSEG_MAGIC
 diff --git a/src/kernel/kdisp.s b/src/kernel/kdisp.s
-index 4d5f80c..b0d5ce1 100644
+index 4d5f80c9..b0d5ce16 100644
 --- a/src/kernel/kdisp.s
 +++ b/src/kernel/kdisp.s
 @@ -102,6 +102,11 @@ K_DISP_LO
@@ -496,7 +496,7 @@ index 4d5f80c..b0d5ce1 100644
 +            dfb   >CSEG_SF_TRAMP
 +            dfb   >CSEG_LK_TRAMP
 diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
-index 99a11ea..df4a305 100644
+index 99a11eac..df4a3051 100644
 --- a/src/kernel/procdev.s
 +++ b/src/kernel/procdev.s
 @@ -359,6 +359,25 @@ CSEG_RN_TRAMP
@@ -526,7 +526,7 @@ index 99a11ea..df4a305 100644
  
  *-- KSEG_LD3 -- load K_BOOTPFX with its file tag letter
 diff --git a/src/kernel/procdevs.s b/src/kernel/procdevs.s
-index 5e9e8fe..a23fb80 100644
+index 5e9e8fef..a23fb80a 100644
 --- a/src/kernel/procdevs.s
 +++ b/src/kernel/procdevs.s
 @@ -166,6 +166,20 @@ CSEG_SA_TRAMP
@@ -554,10 +554,10 @@ index 5e9e8fe..a23fb80 100644
 2.53.0
 
 
-From 5b9a75b348df0638fe6a46ac97d5fe4458ee9b03 Mon Sep 17 00:00:00 2001
+From 8b85546ba6e85d856c050ec78602f3ff6a4d824f Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 16:37:03 -0600
-Subject: [PATCH 03/68] kernel: stz conversions fund 34/35 trampolines (A2-739)
+Subject: [PATCH 03/70] kernel: stz conversions fund 34/35 trampolines (A2-739)
 
 lda #0/sta BANKSEL[/sta RAMWRTAUX] -> stz pairs (17 sites,
 procspawn2/process2/procsig/sched2/tty4): -34 B flat. The
@@ -572,7 +572,7 @@ procspawn2/process2/procsig/sched2/tty4): -34 B flat. The
  5 files changed, 26 insertions(+), 43 deletions(-)
 
 diff --git a/src/kernel/process2.s b/src/kernel/process2.s
-index 4b1ce5b..0e45e95 100644
+index 4b1ce5bb..0e45e95f 100644
 --- a/src/kernel/process2.s
 +++ b/src/kernel/process2.s
 @@ -248,9 +248,8 @@ PRC_EXIT
@@ -664,7 +664,7 @@ index 4b1ce5b..0e45e95 100644
              ldy   #PCB_STATE
              sta   (K_PCB_PTR),y
 diff --git a/src/kernel/procsig.s b/src/kernel/procsig.s
-index 8d7dbce..43fe4fa 100644
+index 8d7dbce7..43fe4fab 100644
 --- a/src/kernel/procsig.s
 +++ b/src/kernel/procsig.s
 @@ -59,8 +59,7 @@ PSGBT_HI    dfb   $00,$00,$00,$00,$00,$00,$00,$00
@@ -690,7 +690,7 @@ index 8d7dbce..43fe4fa 100644
              lda   #0
  :loop       sta   (K_PCB_PTR),y
 diff --git a/src/kernel/procspawn2.s b/src/kernel/procspawn2.s
-index 4c42f85..ea00dad 100644
+index 4c42f85a..ea00dad7 100644
 --- a/src/kernel/procspawn2.s
 +++ b/src/kernel/procspawn2.s
 @@ -314,8 +314,7 @@ PRC_FG_SWP
@@ -748,7 +748,7 @@ index 4c42f85..ea00dad 100644
              ldx   #4
              jsr   PCB_RD_FIELDS   ;state,wchan,bank,parent
 diff --git a/src/kernel/sched2.s b/src/kernel/sched2.s
-index 4a2e83b..3de82ec 100644
+index 4a2e83bd..3de82ec0 100644
 --- a/src/kernel/sched2.s
 +++ b/src/kernel/sched2.s
 @@ -113,9 +113,8 @@ SCH_SLEEP sta   K_SW_CHAN                      ;ZP -- immune
@@ -764,7 +764,7 @@ index 4a2e83b..3de82ec 100644
                                                    ;RAMRD stays
                                                    ;main
 diff --git a/src/kernel/tty4.s b/src/kernel/tty4.s
-index 23109b7..0da4035 100644
+index 23109b73..0da40351 100644
 --- a/src/kernel/tty4.s
 +++ b/src/kernel/tty4.s
 @@ -704,9 +704,8 @@ TTY_STORE_Y
@@ -783,10 +783,10 @@ index 23109b7..0da4035 100644
 2.53.0
 
 
-From ef71829b14047fdd3ea00efee7afe99fd0e37df1 Mon Sep 17 00:00:00 2001
+From 61070a9361e7f3c73cabfdfc40ee48e470d2930e Mon Sep 17 00:00:00 2001
 From: Agent 4 <agent-4@wozix.invalid>
 Date: Wed, 9 Dec 2026 16:20:49 -0600
-Subject: [PATCH 04/68] userland: ln(1), df Minix lane, SC_VSTATFS/VLINK (lab
+Subject: [PATCH 04/70] userland: ln(1), df Minix lane, SC_VSTATFS/VLINK (lab
  A2-730)
 
 ---
@@ -798,7 +798,7 @@ Subject: [PATCH 04/68] userland: ln(1), df Minix lane, SC_VSTATFS/VLINK (lab
  create mode 100644 src/bin/ln.s
 
 diff --git a/Makefile b/Makefile
-index c7fc9ef..4e9cd81 100644
+index c7fc9ef4..4e9cd817 100644
 --- a/Makefile
 +++ b/Makefile
 @@ -150,7 +150,7 @@ UTILS          := echo cat ls cp rm sh ed ex grep wc mkdir mv pwd ps as touch \
@@ -811,7 +811,7 @@ index c7fc9ef..4e9cd81 100644
  # liba's seven headers moved to inc/ alongside the ABI equates when
  # the host and guest layouts were unified (docs/LAYOUT.md, 2026-09-16).
 diff --git a/src/bin/df.s b/src/bin/df.s
-index 31f0814..5cc49e0 100644
+index 31f08147..5cc49e0d 100644
 --- a/src/bin/df.s
 +++ b/src/bin/df.s
 @@ -44,6 +44,21 @@
@@ -1396,7 +1396,7 @@ index 31f0814..5cc49e0 100644
  VPARM       ds    4
 diff --git a/src/bin/ln.s b/src/bin/ln.s
 new file mode 100644
-index 0000000..f9d1b5b
+index 00000000..f9d1b5ba
 --- /dev/null
 +++ b/src/bin/ln.s
 @@ -0,0 +1,172 @@
@@ -1573,7 +1573,7 @@ index 0000000..f9d1b5b
 +            err   */$BF00
 +            dend
 diff --git a/src/liba/sysvfs.s b/src/liba/sysvfs.s
-index d76a61d..8e959cc 100644
+index d76a61d6..8e959cc6 100644
 --- a/src/liba/sysvfs.s
 +++ b/src/liba/sysvfs.s
 @@ -1,15 +1,19 @@
@@ -1639,10 +1639,10 @@ index d76a61d..8e959cc 100644
 2.53.0
 
 
-From d0efad94ede59ca280e4533832cf0e447099ebe8 Mon Sep 17 00:00:00 2001
+From 5fe0e8f3ab61b062171ffb9b93d985b659467328 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 16:37:55 -0600
-Subject: [PATCH 05/68] gates+docs: rosters, man, ledger, Phase 5 record (lab
+Subject: [PATCH 05/70] gates+docs: rosters, man, ledger, Phase 5 record (lab
  A2-730)
 
 A2-739 reconciliation: KNOWN_DUPLICATES gains CSEG_SF/LK and
@@ -1662,7 +1662,7 @@ regenerated for the reconciled build (not A2-730's table).
  10 files changed, 219 insertions(+), 53 deletions(-)
 
 diff --git a/docs/CSEG.md b/docs/CSEG.md
-index b86fc01..89182f1 100644
+index b86fc017..89182f10 100644
 --- a/docs/CSEG.md
 +++ b/docs/CSEG.md
 @@ -36,7 +36,10 @@ what ProDOS left.
@@ -1766,7 +1766,7 @@ index b86fc01..89182f1 100644
 +and a repeat-pair for `ln`'s promotion.
 +
 diff --git a/docs/KLEDGER-TABLE.md b/docs/KLEDGER-TABLE.md
-index 66921b8..3c76f79 100644
+index 66921b8f..3c76f790 100644
 --- a/docs/KLEDGER-TABLE.md
 +++ b/docs/KLEDGER-TABLE.md
 @@ -3,26 +3,26 @@
@@ -2018,7 +2018,7 @@ index 66921b8..3c76f79 100644
  | 1 | src/kernel/cutseg.s | CSEG_MAGIC_LO | data |
  | 1 | src/kernel/cutseg.s | CSEG_TAIL_HI | data |
 diff --git a/docs/POSIX-GAPS.md b/docs/POSIX-GAPS.md
-index f91e7d4..b7b3bc9 100644
+index f91e7d44..b7b3bc9d 100644
 --- a/docs/POSIX-GAPS.md
 +++ b/docs/POSIX-GAPS.md
 @@ -630,7 +630,7 @@ delimiter scan are v1 simplifications, not gaps discovered live.
@@ -2031,7 +2031,7 @@ index f91e7d4..b7b3bc9 100644
  | SCCS | `admin delta get prs rmdel sact sccs unget val what` | version control is host-side |
  | compression | `compress uncompress zcat` | LZW on a 1 MHz 6502 is possible (ShrinkIt did it) but nothing needs it |
 diff --git a/docs/man/df.1 b/docs/man/df.1
-index 8c91b8b..8256f38 100644
+index 8c91b8b3..8256f387 100644
 --- a/docs/man/df.1
 +++ b/docs/man/df.1
 @@ -52,13 +52,24 @@ Use units of 1024 bytes.
@@ -2061,7 +2061,7 @@ index 8c91b8b..8256f38 100644
  There are no other Unix df options, and no per-volume device column.
  A volume that goes offline between listing and query is reported as
 diff --git a/docs/man/ln.1 b/docs/man/ln.1
-index cfd43d5..a8b4ad4 100644
+index cfd43d5f..a8b4ad45 100644
 --- a/docs/man/ln.1
 +++ b/docs/man/ln.1
 @@ -1,15 +1,46 @@
@@ -2120,7 +2120,7 @@ index cfd43d5..a8b4ad4 100644
 +.I new ,
 +or a non-Minix path all fail the single syscall the same way.
 diff --git a/scripts/check_equ_fwd.py b/scripts/check_equ_fwd.py
-index 220a06b..80618a3 100644
+index 220a06bb..80618a31 100644
 --- a/scripts/check_equ_fwd.py
 +++ b/scripts/check_equ_fwd.py
 @@ -196,7 +196,10 @@ UNIT_IMM_ALLOWANCE = 0
@@ -2136,7 +2136,7 @@ index 220a06b..80618a3 100644
                                   # trigger; single-file top-level
                                   # unit, no `put` split modules).
 diff --git a/scripts/check_modules.py b/scripts/check_modules.py
-index 830fa66..aceb089 100644
+index 830fa666..aceb089b 100644
 --- a/scripts/check_modules.py
 +++ b/scripts/check_modules.py
 @@ -171,6 +171,15 @@ KNOWN_DUPLICATES = {
@@ -2156,7 +2156,7 @@ index 830fa66..aceb089 100644
      # PCLS_RAWREF_A's tag dispatch (procfd2.s, universal) needs
      # the name in stub images, which never hold a VFS fd.
 diff --git a/scripts/check_poison.py b/scripts/check_poison.py
-index bb55c34..9ace158 100644
+index bb55c34d..9ace1583 100644
 --- a/scripts/check_poison.py
 +++ b/scripts/check_poison.py
 @@ -897,6 +897,15 @@ POISON_DEBT = {
@@ -2176,7 +2176,7 @@ index bb55c34..9ace158 100644
      # above -- no bss cell (reset/true/false) or a one-shot
      # fork-and-block gate (tip), so no repeat-pair yet.
 diff --git a/scripts/check_purity.py b/scripts/check_purity.py
-index 91a2cbc..d0f8394 100644
+index 91a2cbcf..d0f8394f 100644
 --- a/scripts/check_purity.py
 +++ b/scripts/check_purity.py
 @@ -655,6 +655,13 @@ TEXT_MUTABLE = {
@@ -2194,7 +2194,7 @@ index 91a2cbc..d0f8394 100644
  
  # The two that need more than a bit. Everything else in TEXT_MUTABLE
 diff --git a/scripts/encoding_census.txt b/scripts/encoding_census.txt
-index 7522b12..df937b3 100644
+index 7522b122..df937b3b 100644
 --- a/scripts/encoding_census.txt
 +++ b/scripts/encoding_census.txt
 @@ -109,6 +109,7 @@ find exempt | walks paths and evaluates an argv expression; reads no file text
@@ -2209,10 +2209,10 @@ index 7522b12..df937b3 100644
 2.53.0
 
 
-From 3683af89bed6ff9532c674bf94916f7f567cc2e2 Mon Sep 17 00:00:00 2001
+From 0a2ce1092f967adfbf06c0aa1f726badafe2b775 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 17:00:11 -0600
-Subject: [PATCH 06/68] kernel: audited stz conversions (A2-741 flat funding)
+Subject: [PATCH 06/70] kernel: audited stz conversions (A2-741 flat funding)
 
 16 sites: double-store BANKSEL/RAMWRTAUX pairs, lda-overwrite
 singles, and reload-class (P_IDX/UT_*) where the cell is
@@ -2233,7 +2233,7 @@ Net -32 B flat: end $A7C9 (31 B under PT_HOLD).
  7 files changed, 22 insertions(+), 38 deletions(-)
 
 diff --git a/src/kernel/procfd.s b/src/kernel/procfd.s
-index f85ee7d..f655ee9 100644
+index f85ee7d6..f655ee95 100644
 --- a/src/kernel/procfd.s
 +++ b/src/kernel/procfd.s
 @@ -351,9 +351,8 @@ PADV_WR_PTRS
@@ -2271,7 +2271,7 @@ index f85ee7d..f655ee9 100644
              lda   #PCB_FDTABLE
              adc   P_FD
 diff --git a/src/kernel/procfd2.s b/src/kernel/procfd2.s
-index 07e2b9b..651e0a8 100644
+index 07e2b9b1..651e0a8f 100644
 --- a/src/kernel/procfd2.s
 +++ b/src/kernel/procfd2.s
 @@ -86,9 +86,8 @@ PALOBJ_FILE
@@ -2287,7 +2287,7 @@ index 07e2b9b..651e0a8 100644
              sta   OFT_REFNUM,x
              lda   PRC_IOBUF_ID
 diff --git a/src/kernel/procfile3.s b/src/kernel/procfile3.s
-index fd258ec..1a43ac2 100644
+index fd258ec2..1a43ac24 100644
 --- a/src/kernel/procfile3.s
 +++ b/src/kernel/procfile3.s
 @@ -171,8 +171,7 @@ PRC_VCSCAN  lda   #0
@@ -2311,7 +2311,7 @@ index fd258ec..1a43ac2 100644
              jsr   PRC_IBF_HI_A
              sta   PRC_PARM+MLI_IOBUFHI
 diff --git a/src/kernel/sched.s b/src/kernel/sched.s
-index 9e6eb36..5a30961 100644
+index 9e6eb361..5a309615 100644
 --- a/src/kernel/sched.s
 +++ b/src/kernel/sched.s
 @@ -355,8 +355,7 @@ CWD_PTR_FOR sta   K_CWD_TMP
@@ -2371,7 +2371,7 @@ index 9e6eb36..5a30961 100644
              sta   K_PCB_PTR
              lda   K_SW_OUTPTR+1
 diff --git a/src/kernel/tty4.s b/src/kernel/tty4.s
-index 0da4035..dd75d42 100644
+index 0da40351..dd75d425 100644
 --- a/src/kernel/tty4.s
 +++ b/src/kernel/tty4.s
 @@ -228,8 +228,7 @@ TTY_CLR_BODY
@@ -2395,7 +2395,7 @@ index 0da4035..dd75d42 100644
              jsr   TTY_ROW_DST_A
              ldy   #0
 diff --git a/src/kernel/tty5.s b/src/kernel/tty5.s
-index 0d02a13..a482ddc 100644
+index 0d02a132..a482ddc1 100644
 --- a/src/kernel/tty5.s
 +++ b/src/kernel/tty5.s
 @@ -349,8 +349,7 @@ N8_SAUX_REV
@@ -2409,7 +2409,7 @@ index 0d02a13..a482ddc 100644
              jsr   TTY_ROW_DST_A
              php
 diff --git a/src/kernel/ultraterm2.s b/src/kernel/ultraterm2.s
-index a2f520a..efa4734 100644
+index a2f520a8..efa47344 100644
 --- a/src/kernel/ultraterm2.s
 +++ b/src/kernel/ultraterm2.s
 @@ -522,8 +522,7 @@ UT_CLR_ROW
@@ -2436,10 +2436,10 @@ index a2f520a..efa4734 100644
 2.53.0
 
 
-From af58cd8fa689062a3d4ea125a5817f5bacaf4aab Mon Sep 17 00:00:00 2001
+From 6a3802c4e30e670447d0a62d12c493d1b90727a3 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 17:00:55 -0600
-Subject: [PATCH 07/68] kernel: K_CUTDONE-gated VPROBE for VFS_DISP tail
+Subject: [PATCH 07/70] kernel: K_CUTDONE-gated VPROBE for VFS_DISP tail
  (A2-741)
 
 VFS_DISP default tail (OPEN/GFI/READDIR/SPAWN probes) now
@@ -2457,7 +2457,7 @@ gate once Blocker 1 relocation lands).
  3 files changed, 76 insertions(+), 41 deletions(-)
 
 diff --git a/docs/KLEDGER-TABLE.md b/docs/KLEDGER-TABLE.md
-index 3c76f79..596b735 100644
+index 3c76f790..596b7359 100644
 --- a/docs/KLEDGER-TABLE.md
 +++ b/docs/KLEDGER-TABLE.md
 @@ -3,26 +3,26 @@
@@ -2691,7 +2691,7 @@ index 3c76f79..596b735 100644
  | 11 | src/kernel/cutseg.s | CSEG_MNTPFX | data |
  | 106 | src/kernel/cutseg.s | CSEG_SA | code |
 diff --git a/src/kernel/cutseg.s b/src/kernel/cutseg.s
-index 58d0f83..ee755f8 100644
+index 58d0f83d..ee755f80 100644
 --- a/src/kernel/cutseg.s
 +++ b/src/kernel/cutseg.s
 @@ -285,6 +285,14 @@ CSEG_VOPEN  lda   #3
@@ -2710,7 +2710,7 @@ index 58d0f83..ee755f8 100644
              jsr   VSEG_PATH
              bcs   :fb               ;miss: try the / fallback
 diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
-index df4a305..b3e903e 100644
+index df4a3051..b3e903ee 100644
 --- a/src/kernel/procdev.s
 +++ b/src/kernel/procdev.s
 @@ -365,9 +365,10 @@ CSEG_RN_TRAMP
@@ -2770,10 +2770,10 @@ index df4a305..b3e903e 100644
 2.53.0
 
 
-From 762547220ae38a9d2c2fedd24ef438b5e87549ce Mon Sep 17 00:00:00 2001
+From 16f2635f5b74558619fdf0e79b7de93542ec20ca Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 17:12:26 -0600
-Subject: [PATCH 08/68] kernel: VFS_MOD probes via gated VFS_PROBE (A2-744)
+Subject: [PATCH 08/70] kernel: VFS_MOD probes via gated VFS_PROBE (A2-744)
 
 The now-flat CSEG_MOD body's VH_GFI probe goes through
 VFS_PROBE instead of direct VSEG_PATH: CREATE/UNLINK serve
@@ -2786,7 +2786,7 @@ both paths. Closes the VFS_MOD half of A2-741 Blocker 2.
  1 file changed, 4 insertions(+), 3 deletions(-)
 
 diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
-index b3e903e..29ad24f 100644
+index b3e903ee..29ad24f3 100644
 --- a/src/kernel/procdev.s
 +++ b/src/kernel/procdev.s
 @@ -584,8 +584,9 @@ VFS_DISP    cpy   #VH_RDCH
@@ -2814,10 +2814,10 @@ index b3e903e..29ad24f 100644
 2.53.0
 
 
-From d127d6e3abd5761baa85966b75f1041e523fecbd Mon Sep 17 00:00:00 2001
+From 782e9f907928725d07a56b8fc05cf5ba35fd0470 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 17:19:50 -0600
-Subject: [PATCH 09/68] docs: regenerate KLEDGER-TABLE for BankCopy/move layout
+Subject: [PATCH 09/70] docs: regenerate KLEDGER-TABLE for BankCopy/move layout
  (A2-744)
 
 ---
@@ -2825,7 +2825,7 @@ Subject: [PATCH 09/68] docs: regenerate KLEDGER-TABLE for BankCopy/move layout
  1 file changed, 84 insertions(+), 88 deletions(-)
 
 diff --git a/docs/KLEDGER-TABLE.md b/docs/KLEDGER-TABLE.md
-index 596b735..87973ff 100644
+index 596b7359..87973fff 100644
 --- a/docs/KLEDGER-TABLE.md
 +++ b/docs/KLEDGER-TABLE.md
 @@ -3,25 +3,25 @@
@@ -3249,10 +3249,10 @@ index 596b735..87973ff 100644
 2.53.0
 
 
-From ddb6cc7b3cee8c1e09a09696c272ca1865680c3a Mon Sep 17 00:00:00 2001
+From 532586951603f14da1ff6a8d059bd0850d874406 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 18:19:23 -0600
-Subject: [PATCH 10/68] kernel: CSEG_REFUSE posts ERR_NOSYS, never DEVLIST
+Subject: [PATCH 10/70] kernel: CSEG_REFUSE posts ERR_NOSYS, never DEVLIST
  (A2-747)
 
 The pre-cutover refusal tail jmp'ed PRC_DEVLIST -- the live
@@ -3268,7 +3268,7 @@ returns to the dispatch frame).
  1 file changed, 11 insertions(+), 1 deletion(-)
 
 diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
-index 29ad24f..48aaabb 100644
+index 29ad24f3..48aaabbe 100644
 --- a/src/kernel/procdev.s
 +++ b/src/kernel/procdev.s
 @@ -379,7 +379,17 @@ CSEG_LK_TRAMP
@@ -3294,10 +3294,10 @@ index 29ad24f..48aaabb 100644
 2.53.0
 
 
-From d8a8d4daffc284cbaf3e5d00f5487cd1f143b10d Mon Sep 17 00:00:00 2001
+From ce35aa0cdd44b83caf155449238bbc408f44c242 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 18:20:56 -0600
-Subject: [PATCH 11/68] kernel: FAIL_A tail conversions to shared FAIL_S/FAIL_A
+Subject: [PATCH 11/70] kernel: FAIL_A tail conversions to shared FAIL_S/FAIL_A
  (A2-747)
 
 18 sites: lda/jsr/sec/rts -> lda/jmp PRC_FAIL_S (7), jsr/sec/
@@ -3317,7 +3317,7 @@ and restored pre-commit (net -1 there: sec only).
  7 files changed, 18 insertions(+), 39 deletions(-)
 
 diff --git a/src/kernel/procfd2.s b/src/kernel/procfd2.s
-index 651e0a8..86ca24a 100644
+index 651e0a8f..86ca24a1 100644
 --- a/src/kernel/procfd2.s
 +++ b/src/kernel/procfd2.s
 @@ -305,9 +305,7 @@ PRC_ALLC_IBF
@@ -3373,7 +3373,7 @@ index 651e0a8..86ca24a 100644
  :ok         jsr   PRC_RET_OK0
              rts
 diff --git a/src/kernel/procfile.s b/src/kernel/procfile.s
-index 6570d81..db2de23 100644
+index 6570d819..db2de231 100644
 --- a/src/kernel/procfile.s
 +++ b/src/kernel/procfile.s
 @@ -434,8 +434,7 @@ PRC_GETPFX
@@ -3387,7 +3387,7 @@ index 6570d81..db2de23 100644
              bcc   PRC_PB_OUT
              rts                    ;too long to spell: failed
 diff --git a/src/kernel/procfile2.s b/src/kernel/procfile2.s
-index f8a5a90..be97fdf 100644
+index f8a5a90c..be97fdfa 100644
 --- a/src/kernel/procfile2.s
 +++ b/src/kernel/procfile2.s
 @@ -65,8 +65,7 @@ PRC_FILE_READ
@@ -3411,7 +3411,7 @@ index f8a5a90..be97fdf 100644
  * -- K1: same 16-bit TRANS-vs-CHUNK compare as PRC_FILE_READ
  * above
 diff --git a/src/kernel/procfile3.s b/src/kernel/procfile3.s
-index 1a43ac2..224409e 100644
+index 1a43ac24..224409e1 100644
 --- a/src/kernel/procfile3.s
 +++ b/src/kernel/procfile3.s
 @@ -454,8 +454,7 @@ PRC_OPEN
@@ -3465,7 +3465,7 @@ index 1a43ac2..224409e 100644
              sta   P_BANK
              lda   #BC_KIND_MAIN
 diff --git a/src/kernel/procspawn2.s b/src/kernel/procspawn2.s
-index ea00dad..ea10833 100644
+index ea00dad7..ea10833c 100644
 --- a/src/kernel/procspawn2.s
 +++ b/src/kernel/procspawn2.s
 @@ -48,8 +48,7 @@ PMEAS_ARG   stz   PRC_ARGLEN
@@ -3499,7 +3499,7 @@ index ea00dad..ea10833 100644
  
  *---------------------------------------------------------------
 diff --git a/src/kernel/procspawn3.s b/src/kernel/procspawn3.s
-index ac6d29a..9739214 100644
+index ac6d29a2..9739214e 100644
 --- a/src/kernel/procspawn3.s
 +++ b/src/kernel/procspawn3.s
 @@ -655,8 +655,7 @@ PSTG_LIST   stz   P_COUNT                ;running entry index --
@@ -3513,7 +3513,7 @@ index ac6d29a..9739214 100644
  
  *---------------------------------------------------------------
 diff --git a/src/kernel/vroot.s b/src/kernel/vroot.s
-index 7e8fd7c..48a5c71 100644
+index 7e8fd7c9..48a5c713 100644
 --- a/src/kernel/vroot.s
 +++ b/src/kernel/vroot.s
 @@ -258,8 +258,7 @@ VR_XLATE    stz   VR_PEND
@@ -3530,10 +3530,10 @@ index 7e8fd7c..48a5c71 100644
 2.53.0
 
 
-From 0f2433903296cfba2de15b551a1cf14385549325 Mon Sep 17 00:00:00 2001
+From 507e9d069ffae57caceabade73d725f49deab3ab Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 18:23:44 -0600
-Subject: [PATCH 12/68] kernel: PCB_ANX_ON stub + audited stz conversions
+Subject: [PATCH 12/70] kernel: PCB_ANX_ON stub + audited stz conversions
  (A2-747)
 
 16 flat stz BANKSEL/stz RAMWRTAUX annex-bracket pairs become jsr PCB_ANX_ON (sched.s stub: 7 B, net -41 B); stub ends stz-flag-identical (Z=1,N=0) so no caller flag consumer changes. Singles: bankprobe FREECOUNT and procfd BANKSEL lda#0/sta -> stz (-4 B). stz (zp),y does not exist on 65C02 (stamp triple reverted). Funds the CSEG_SF/CSEG_LK flat move (next commit).
@@ -3550,7 +3550,7 @@ Subject: [PATCH 12/68] kernel: PCB_ANX_ON stub + audited stz conversions
  9 files changed, 31 insertions(+), 39 deletions(-)
 
 diff --git a/src/kernel/bankprobe.s b/src/kernel/bankprobe.s
-index 47aac5d..a32be71 100644
+index 47aac5de..a32be71f 100644
 --- a/src/kernel/bankprobe.s
 +++ b/src/kernel/bankprobe.s
 @@ -138,8 +138,7 @@ BankProbe   ldy   #RDAUX_LEN-1
@@ -3564,7 +3564,7 @@ index 47aac5d..a32be71 100644
  :read       txa
              sta   BANKSEL         ;re-select bank X -- $C073 is
 diff --git a/src/kernel/process.s b/src/kernel/process.s
-index e833f41..f8ec6b3 100644
+index e833f415..f8ec6b3f 100644
 --- a/src/kernel/process.s
 +++ b/src/kernel/process.s
 @@ -663,8 +663,7 @@ PBRK_GET    lda   K_CURPID
@@ -3578,7 +3578,7 @@ index e833f41..f8ec6b3 100644
              ldy   #PCB_BRK
              sta   (K_PCB_PTR),y
 diff --git a/src/kernel/process2.s b/src/kernel/process2.s
-index 0e45e95..92561ce 100644
+index 0e45e95f..92561ce2 100644
 --- a/src/kernel/process2.s
 +++ b/src/kernel/process2.s
 @@ -248,8 +248,7 @@ PRC_EXIT
@@ -3622,7 +3622,7 @@ index 0e45e95..92561ce 100644
              ldy   #PCB_STATE
              sta   (K_PCB_PTR),y
 diff --git a/src/kernel/procfd.s b/src/kernel/procfd.s
-index f655ee9..fdd90ed 100644
+index f655ee95..fdd90ed3 100644
 --- a/src/kernel/procfd.s
 +++ b/src/kernel/procfd.s
 @@ -351,8 +351,7 @@ PADV_WR_PTRS
@@ -3656,7 +3656,7 @@ index f655ee9..fdd90ed 100644
              lda   #PCB_FDTABLE
              adc   P_FD
 diff --git a/src/kernel/procsig.s b/src/kernel/procsig.s
-index 43fe4fa..a8047f6 100644
+index 43fe4fab..a8047f67 100644
 --- a/src/kernel/procsig.s
 +++ b/src/kernel/procsig.s
 @@ -147,8 +147,7 @@ PRC_SIG_TST lda   K_CURPID
@@ -3670,7 +3670,7 @@ index 43fe4fa..a8047f6 100644
              lda   #0
  :loop       sta   (K_PCB_PTR),y
 diff --git a/src/kernel/procspawn2.s b/src/kernel/procspawn2.s
-index ea10833..8845ebc 100644
+index ea10833c..8845ebc1 100644
 --- a/src/kernel/procspawn2.s
 +++ b/src/kernel/procspawn2.s
 @@ -370,8 +370,7 @@ PRC_FG_SWP
@@ -3694,7 +3694,7 @@ index ea10833..8845ebc 100644
  :wr         lda   PRC_PARM,y
              sta   (K_PCB_PTR),y
 diff --git a/src/kernel/sched.s b/src/kernel/sched.s
-index 5a30961..902c42a 100644
+index 5a309615..902c42af 100644
 --- a/src/kernel/sched.s
 +++ b/src/kernel/sched.s
 @@ -245,11 +245,9 @@ SCH_INIT  stz   RUNQ_HEAD
@@ -3761,7 +3761,7 @@ index 5a30961..902c42a 100644
              sta   K_PCB_PTR
              lda   K_SW_OUTPTR+1
 diff --git a/src/kernel/sched2.s b/src/kernel/sched2.s
-index 3de82ec..b3ae7eb 100644
+index 3de82ec0..b3ae7ebb 100644
 --- a/src/kernel/sched2.s
 +++ b/src/kernel/sched2.s
 @@ -113,8 +113,7 @@ SCH_SLEEP sta   K_SW_CHAN                      ;ZP -- immune
@@ -3775,7 +3775,7 @@ index 3de82ec..b3ae7eb 100644
                                                    ;RAMRD stays
                                                    ;main
 diff --git a/src/kernel/tty4.s b/src/kernel/tty4.s
-index dd75d42..80cbed2 100644
+index dd75d425..80cbed26 100644
 --- a/src/kernel/tty4.s
 +++ b/src/kernel/tty4.s
 @@ -702,8 +702,7 @@ TTY_STORE_Y
@@ -3792,10 +3792,10 @@ index dd75d42..80cbed2 100644
 2.53.0
 
 
-From 32dde49508395f76b501818f46f526b70c2029b0 Mon Sep 17 00:00:00 2001
+From 4beaab3fd23859946f7e3febe787b3c461a0d697 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 18:23:44 -0600
-Subject: [PATCH 13/68] kernel: CSEG_SF/CSEG_LK flat via VFS_PROBE gate
+Subject: [PATCH 13/70] kernel: CSEG_SF/CSEG_LK flat via VFS_PROBE gate
  (A2-747)
 
 Root cause (A2-746 df trace): smoke runs df pre-cutover, so syscall 34 hit the CSEG_SF guard trampoline -> CSEG_REFUSE -> jmp PRC_DEVLIST executed the LIVE DEVLIST handler in the play image (false success; device list written into df's 5-byte MSAPARM buffer -> BRK trap). F1 (0950451) made the refuse tail post ERR_NOSYS. This commit removes the refusal path for 34/35 entirely: bodies move cutseg.s -> procdev.s verbatim except jsr CSEG_VPROBE -> jsr VFS_PROBE (same C/Y contract; pre-cutover direct VSEG_PATH, post-cutover CSEG_VPROBE / fallback). kdisp 34/35 point at the flat bodies; SF/LK trampolines deleted; procdevs.s stub twins kept for segment-less images. 32/33 (SA/RN) stay gated: cores (~195 B) exceed the flat window (flat end $A7E4, 4 B slack after this move); pre-cutover /mnt mv/chmod clean-fail ERR_NOSYS to ProDOS, never trap.
@@ -3807,7 +3807,7 @@ Root cause (A2-746 df trace): smoke runs df pre-cutover, so syscall 34 hit the C
  4 files changed, 118 insertions(+), 120 deletions(-)
 
 diff --git a/src/kernel/cutseg.s b/src/kernel/cutseg.s
-index ee755f8..580f310 100644
+index ee755f80..580f310f 100644
 --- a/src/kernel/cutseg.s
 +++ b/src/kernel/cutseg.s
 @@ -479,89 +479,11 @@ CSEG_RN     lda   #6                ;VRN block bytes
@@ -3906,7 +3906,7 @@ index ee755f8..580f310 100644
  * -- head magic (verify reads these two cells back).
  CSEG_MAGIC_HI
 diff --git a/src/kernel/kdisp.s b/src/kernel/kdisp.s
-index b0d5ce1..32334ee 100644
+index b0d5ce16..32334ee7 100644
 --- a/src/kernel/kdisp.s
 +++ b/src/kernel/kdisp.s
 @@ -102,11 +102,12 @@ K_DISP_LO
@@ -3941,7 +3941,7 @@ index b0d5ce1..32334ee 100644
 +            dfb   >CSEG_SF
 +            dfb   >CSEG_LK
 diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
-index 48aaabb..bf81a88 100644
+index 48aaabbe..bf81a88d 100644
 --- a/src/kernel/procdev.s
 +++ b/src/kernel/procdev.s
 @@ -359,26 +359,14 @@ CSEG_RN_TRAMP
@@ -4078,7 +4078,7 @@ index 48aaabb..bf81a88 100644
  *-- VFS_PROBE -- VFS_DISP default-tail probe gate (A2-741):
  *-- pre-cutover the LC common is ProDOS's, so the probe
 diff --git a/src/kernel/procdevs.s b/src/kernel/procdevs.s
-index a23fb80..638ad68 100644
+index a23fb80a..638ad68a 100644
 --- a/src/kernel/procdevs.s
 +++ b/src/kernel/procdevs.s
 @@ -153,8 +153,8 @@ CSEG_ENTER  jmp   PRC_DEVLIST        ;ERR_NOSYS, shared
@@ -4110,10 +4110,10 @@ index a23fb80..638ad68 100644
 2.53.0
 
 
-From 7ba91fb7f91dff5d7e4ae8dfaebb826619c2251f Mon Sep 17 00:00:00 2001
+From 62bf056b1d0a128f8a21bf01ca66d9cffb1b0e69 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 18:23:44 -0600
-Subject: [PATCH 14/68] docs: regenerate KLEDGER-TABLE for flat SF/LK layout
+Subject: [PATCH 14/70] docs: regenerate KLEDGER-TABLE for flat SF/LK layout
  (A2-747)
 
 flat=34788 kseg=3068 cseg=657 lseg=2045 (was cseg 809 pre-move).
@@ -4122,7 +4122,7 @@ flat=34788 kseg=3068 cseg=657 lseg=2045 (was cseg 809 pre-move).
  1 file changed, 69 insertions(+), 72 deletions(-)
 
 diff --git a/docs/KLEDGER-TABLE.md b/docs/KLEDGER-TABLE.md
-index 87973ff..18238a0 100644
+index 87973fff..18238a0a 100644
 --- a/docs/KLEDGER-TABLE.md
 +++ b/docs/KLEDGER-TABLE.md
 @@ -3,26 +3,26 @@
@@ -4510,10 +4510,10 @@ index 87973ff..18238a0 100644
 2.53.0
 
 
-From fe385c85cb62ec822f4f966e91f59a0e66ab38f4 Mon Sep 17 00:00:00 2001
+From 8c94faa16e2a04c16fbd3daf3df7925cc11f4939 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 18:30:14 -0600
-Subject: [PATCH 15/68] gates: drop stale 34/35 TRAMP dupes, wrap sched comment
+Subject: [PATCH 15/70] gates: drop stale 34/35 TRAMP dupes, wrap sched comment
  (A2-747)
 
 check-modules: CSEG_SF_TRAMP/CSEG_LK_TRAMP no longer multiply defined (A2-747 deleted the trampolines; CSEG_SF/LK real/stub split unchanged). sched.s comment line was 66 chars > Merlin 64-char limit; wrapped. Comment/script only -- no SYSTEM bytes change (verified by identical rebuild sha).
@@ -4523,7 +4523,7 @@ check-modules: CSEG_SF_TRAMP/CSEG_LK_TRAMP no longer multiply defined (A2-747 de
  2 files changed, 4 insertions(+), 4 deletions(-)
 
 diff --git a/scripts/check_modules.py b/scripts/check_modules.py
-index aceb089..c464867 100644
+index aceb089b..c4648676 100644
 --- a/scripts/check_modules.py
 +++ b/scripts/check_modules.py
 @@ -176,10 +176,10 @@ KNOWN_DUPLICATES = {
@@ -4541,7 +4541,7 @@ index aceb089..c464867 100644
      # PCLS_RAWREF_A's tag dispatch (procfd2.s, universal) needs
      # the name in stub images, which never hold a VFS fd.
 diff --git a/src/kernel/sched.s b/src/kernel/sched.s
-index 902c42a..dede3f4 100644
+index 902c42af..dede3f44 100644
 --- a/src/kernel/sched.s
 +++ b/src/kernel/sched.s
 @@ -246,7 +246,7 @@ SCH_INIT  stz   RUNQ_HEAD
@@ -4557,10 +4557,10 @@ index 902c42a..dede3f4 100644
 2.53.0
 
 
-From 64f6746e05b73105b07f6d9c46b212cba94ad8ad Mon Sep 17 00:00:00 2001
+From 87dbf27ac0f2a1bc63250dda156157368ef6c40f Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 19:08:41 -0600
-Subject: [PATCH 16/68] kernel: SF/LK stage RAW (virtual) + VFS_GO A/Z contract
+Subject: [PATCH 16/70] kernel: SF/LK stage RAW (virtual) + VFS_GO A/Z contract
  (A2-750)
 
 Bug 1 (A2-749): PCPY_MLI_PATH/PCPY_NEW_PATH end in VR_XLATE_P, which clears VR_PEND and rewrites the slot physical; vfs_path then refuses (@no -> C=1 -> MLIE_NOVOL) on live /mnt/MINIX paths, so df/ln never reached Bank-59 $10/$11 pre-cutover. SF/LK now stage RAW like the OPEN lane (PCPY_VFSP): typed-absolute paths keep VR_PEND set (PRC_ABSPATH :virt), VSEG_PATH matches /mnt/MINIX, and post-cutover CSEG_VPROBE fallback prefixes the still-virtual slot correctly. /nope now NOVOLs at the probe (was XLATE :noent NOFILE). SF keeps a posted STAT error (beq :ret; statfs takes no path so it would otherwise false-succeed); LK proceeds on posted STAT errors (engine revalidates, as before). Bug 2 class: VFS_GO's documented contract is A/Z (glue downcall ora #0 clears carry always); SF/LK/SA/RN tested carry, treating every engine error as success. All four wrappers + CSEG_VOPEN now test A/Z (bne), VOPEN re-asserts carry for its caller. Zero net bytes except SF guard (+2 flat) and VOPEN tail (+2 CSEG).
@@ -4570,7 +4570,7 @@ Bug 1 (A2-749): PCPY_MLI_PATH/PCPY_NEW_PATH end in VR_XLATE_P, which clears VR_P
  2 files changed, 22 insertions(+), 11 deletions(-)
 
 diff --git a/src/kernel/cutseg.s b/src/kernel/cutseg.s
-index 580f310..e9747dc 100644
+index 580f310f..e9747dc8 100644
 --- a/src/kernel/cutseg.s
 +++ b/src/kernel/cutseg.s
 @@ -264,10 +264,12 @@ CSEG_VOPEN  lda   #3
@@ -4607,7 +4607,7 @@ index 580f310..e9747dc 100644
  :fail       jmp   PRC_FAIL_A
  :badvfs     lda   #MLIE_NOVOL       ;no VFS mount serves it
 diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
-index bf81a88..9d4efa6 100644
+index bf81a88d..9d4efa6f 100644
 --- a/src/kernel/procdev.s
 +++ b/src/kernel/procdev.s
 @@ -383,8 +383,16 @@ CSEG_REFUSE lda   #ERR_NOSYS
@@ -4683,10 +4683,10 @@ index bf81a88..9d4efa6 100644
 2.53.0
 
 
-From 3895c03a1389fa8b17d9ddb3540250fb29237659 Mon Sep 17 00:00:00 2001
+From bfa6535d93787d1dce7657d58fcf96dc14a78c21 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 19:08:49 -0600
-Subject: [PATCH 17/68] docs: regenerate KLEDGER-TABLE for A2-750 RAW staging
+Subject: [PATCH 17/70] docs: regenerate KLEDGER-TABLE for A2-750 RAW staging
 
 flat=34790 (+2 SF guard), cseg=659 (+2 VOPEN tail); SF/LK/VFS_PROBE addresses shifted within flat.
 ---
@@ -4694,7 +4694,7 @@ flat=34790 (+2 SF guard), cseg=659 (+2 VOPEN tail); SF/LK/VFS_PROBE addresses sh
  1 file changed, 14 insertions(+), 14 deletions(-)
 
 diff --git a/docs/KLEDGER-TABLE.md b/docs/KLEDGER-TABLE.md
-index 18238a0..4804731 100644
+index 18238a0a..48047310 100644
 --- a/docs/KLEDGER-TABLE.md
 +++ b/docs/KLEDGER-TABLE.md
 @@ -3,25 +3,25 @@
@@ -4801,10 +4801,10 @@ index 18238a0..4804731 100644
 2.53.0
 
 
-From 676faaa10292d21db60f68f7859112191170350f Mon Sep 17 00:00:00 2001
+From a208be05ef2f9bbba0b9092bb55e522cdaeca8db Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 19:14:53 -0600
-Subject: [PATCH 18/68] gates: wrap SF guard comment to Merlin 64-char limit
+Subject: [PATCH 18/70] gates: wrap SF guard comment to Merlin 64-char limit
  (A2-750)
 
 Comment only; no SYSTEM bytes change.
@@ -4813,7 +4813,7 @@ Comment only; no SYSTEM bytes change.
  1 file changed, 1 insertion(+), 1 deletion(-)
 
 diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
-index 9d4efa6..2cb8df2 100644
+index 9d4efa6f..2cb8df25 100644
 --- a/src/kernel/procdev.s
 +++ b/src/kernel/procdev.s
 @@ -417,7 +417,7 @@ CSEG_SF     lda   #5                ;MSA block bytes
@@ -4829,10 +4829,10 @@ index 9d4efa6..2cb8df2 100644
 2.53.0
 
 
-From c2e5a48ff3dd4674964e55ba80aa0acae8be2bd0 Mon Sep 17 00:00:00 2001
+From 8de0d6154b349ba979daf3883797d63a972bdd6f Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 19:52:05 -0600
-Subject: [PATCH 19/68] kernel: SF stages statfs block in MAIN, COPYOUT to user
+Subject: [PATCH 19/70] kernel: SF stages statfs block in MAIN, COPYOUT to user
  (A2-754)
 
 A2-753 deterministic hang: SF passed df's user-bank outbuf straight to Bank-59 $10 as MXM_BUF, but the engine copy_out hook targets MAIN RAM only (b59_copy_out -> kernel COPYIN windows; guest assumed main). The 24-byte block landed on main memory at the user-bank numeric address, corrupting kernel data -> hang inside the first live statfs. SF now stages in PMLI_XFER_BUF (main) and COPYOUT_ENTRYs to the user pointer (BANKSEL=caller bank, restored by VFS_GO). LK/SA/RN audited clean: their engine guest pointers are probe remainders into PRC_PATHBUF (main). SF/LK error tails shared (SF bras to LK globals after :ret); probe site factored to SF_LK_PROBE. Flat funded by audited stz conversions (next commit): end $A7E7.
@@ -4841,7 +4841,7 @@ A2-753 deterministic hang: SF passed df's user-bank outbuf straight to Bank-59 $
  1 file changed, 31 insertions(+), 22 deletions(-)
 
 diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
-index 2cb8df2..a5cbcc3 100644
+index 2cb8df25..a5cbcc37 100644
 --- a/src/kernel/procdev.s
 +++ b/src/kernel/procdev.s
 @@ -414,24 +414,31 @@ CSEG_SF     lda   #5                ;MSA block bytes
@@ -4941,10 +4941,10 @@ index 2cb8df2..a5cbcc3 100644
 2.53.0
 
 
-From 1e51828e1e08f05dd4202cfc4faa1a743e255fd0 Mon Sep 17 00:00:00 2001
+From 455b3ce5bc4a38accb9302b54a8e9d16ac493e7c Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 19:52:05 -0600
-Subject: [PATCH 20/68] kernel: audited stz conversions + sched annex pair
+Subject: [PATCH 20/70] kernel: audited stz conversions + sched annex pair
  (A2-754 reclaim)
 
 sched SCH_START annex pair (comment-split) -> jsr PCB_ANX_ON (-5); process2 PIPE_USED and procfork FRAME_A and procfd P_TMP2 lda#0/sta -> stz abs,X/abs (-2 ea). Each site verified for post-store A/flag liveness (SET_FDOBJ ignores entry A; FRAME_P reload overwrites; PRC_PIPE rts is kdisp-governed). Skipped: complex-KBSS stz,Y sites (assembler cannot encode), shared-store sites (tty2/tty9), A-return sites (procpool, procfd2 FR_IBF). Funds the SF main-staging copy-out.
@@ -4956,7 +4956,7 @@ sched SCH_START annex pair (comment-split) -> jsr PCB_ANX_ON (-5); process2 PIPE
  4 files changed, 4 insertions(+), 9 deletions(-)
 
 diff --git a/src/kernel/process2.s b/src/kernel/process2.s
-index 92561ce..0f74cfc 100644
+index 92561ce2..0f74cfcd 100644
 --- a/src/kernel/process2.s
 +++ b/src/kernel/process2.s
 @@ -730,8 +730,7 @@ PRC_PIPE
@@ -4970,7 +4970,7 @@ index 92561ce..0f74cfc 100644
  :objrok     sta   P_OBJ
              jsr   PRC_FND_FR_FD
 diff --git a/src/kernel/procfd.s b/src/kernel/procfd.s
-index fdd90ed..54421c5 100644
+index fdd90ed3..54421c57 100644
 --- a/src/kernel/procfd.s
 +++ b/src/kernel/procfd.s
 @@ -455,8 +455,7 @@ PCLS_ONE_FD
@@ -4984,7 +4984,7 @@ index fdd90ed..54421c5 100644
  :done       rts
  
 diff --git a/src/kernel/procfork.s b/src/kernel/procfork.s
-index ded4668..03de111 100644
+index ded46686..03de111a 100644
 --- a/src/kernel/procfork.s
 +++ b/src/kernel/procfork.s
 @@ -282,8 +282,7 @@ FRK_PTCH_FRM
@@ -4998,7 +4998,7 @@ index ded4668..03de111 100644
              and   #$FE                 ;carry CLEAR = success,
              sta   FRAME_P,x            ;every other flag as the
 diff --git a/src/kernel/sched.s b/src/kernel/sched.s
-index dede3f4..88a6262 100644
+index dede3f44..88a62628 100644
 --- a/src/kernel/sched.s
 +++ b/src/kernel/sched.s
 @@ -492,8 +492,7 @@ SCH_CREATE
@@ -5023,10 +5023,10 @@ index dede3f4..88a6262 100644
 2.53.0
 
 
-From 32de515f5225e5a1a51e65d4571d90a97abde9bb Mon Sep 17 00:00:00 2001
+From a5b37df0aa14a762e4d839d2d3170dc741a88d64 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 19:52:13 -0600
-Subject: [PATCH 21/68] docs: regenerate KLEDGER-TABLE for A2-754 SF staging
+Subject: [PATCH 21/70] docs: regenerate KLEDGER-TABLE for A2-754 SF staging
 
 flat=34791 (SF +27 staging/copyout, -18 stz/tails/probe) main-staged statfs; CSEG unchanged 659.
 ---
@@ -5034,7 +5034,7 @@ flat=34791 (SF +27 staging/copyout, -18 stz/tails/probe) main-staged statfs; CSE
  1 file changed, 22 insertions(+), 18 deletions(-)
 
 diff --git a/docs/KLEDGER-TABLE.md b/docs/KLEDGER-TABLE.md
-index 4804731..164086d 100644
+index 48047310..164086da 100644
 --- a/docs/KLEDGER-TABLE.md
 +++ b/docs/KLEDGER-TABLE.md
 @@ -3,25 +3,25 @@
@@ -5172,10 +5172,10 @@ index 4804731..164086d 100644
 2.53.0
 
 
-From 43ea10a9a22fa6fa62c7f58344699a8500bdcd77 Mon Sep 17 00:00:00 2001
+From 416a571195abff19f8e2942bd7196cf89d13843b Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 19:58:01 -0600
-Subject: [PATCH 22/68] gates: wrap COPYOUT comment to 64-char limit (A2-754)
+Subject: [PATCH 22/70] gates: wrap COPYOUT comment to 64-char limit (A2-754)
 
 Comment only; no SYSTEM bytes change.
 ---
@@ -5183,7 +5183,7 @@ Comment only; no SYSTEM bytes change.
  1 file changed, 1 insertion(+), 1 deletion(-)
 
 diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
-index a5cbcc3..dbf482f 100644
+index a5cbcc37..dbf482f5 100644
 --- a/src/kernel/procdev.s
 +++ b/src/kernel/procdev.s
 @@ -434,7 +434,7 @@ CSEG_SF     lda   #5                ;MSA block bytes
@@ -5199,10 +5199,10 @@ index a5cbcc3..dbf482f 100644
 2.53.0
 
 
-From 88b37a22ba13abf419f3863683d8a18b61ad2315 Mon Sep 17 00:00:00 2001
+From 72e4482024eb08bbeced3ec7d4242e420f9c9c75 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 21:33:40 -0600
-Subject: [PATCH 23/68] kernel: force MAIN switches at CUT publish + VPROBE
+Subject: [PATCH 23/70] kernel: force MAIN switches at CUT publish + VPROBE
  stamp read (A2-762)
 
 ---
@@ -5210,7 +5210,7 @@ Subject: [PATCH 23/68] kernel: force MAIN switches at CUT publish + VPROBE
  1 file changed, 3 insertions(+), 1 deletion(-)
 
 diff --git a/src/kernel/cutseg.s b/src/kernel/cutseg.s
-index e9747dc..c9ece64 100644
+index e9747dc8..c9ece645 100644
 --- a/src/kernel/cutseg.s
 +++ b/src/kernel/cutseg.s
 @@ -125,6 +125,7 @@ CSEG_CUT
@@ -5235,17 +5235,17 @@ index e9747dc..c9ece64 100644
 2.53.0
 
 
-From 2abd8dc226990559b88d67cb066d5940ae941d3c Mon Sep 17 00:00:00 2001
+From d00b6cd14b163106317a0a83c3b41c03f2d80a7f Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 21:34:28 -0600
-Subject: [PATCH 24/68] docs: regenerate KLEDGER-TABLE for A2-762 (cseg 665)
+Subject: [PATCH 24/70] docs: regenerate KLEDGER-TABLE for A2-762 (cseg 665)
 
 ---
  docs/KLEDGER-TABLE.md | 18 +++++++++---------
  1 file changed, 9 insertions(+), 9 deletions(-)
 
 diff --git a/docs/KLEDGER-TABLE.md b/docs/KLEDGER-TABLE.md
-index 164086d..0f8534d 100644
+index 164086da..0f8534d5 100644
 --- a/docs/KLEDGER-TABLE.md
 +++ b/docs/KLEDGER-TABLE.md
 @@ -3,7 +3,7 @@
@@ -5320,10 +5320,10 @@ index 164086d..0f8534d 100644
 2.53.0
 
 
-From 2d6f0fcc4905a2bfada321ecf15475249e4d4aa9 Mon Sep 17 00:00:00 2001
+From 05201854f18e063ac7b27aee7d02dec5a22817ec Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 21:39:49 -0600
-Subject: [PATCH 25/68] gates: wrap A2-762 switch-force comments to 64-char
+Subject: [PATCH 25/70] gates: wrap A2-762 switch-force comments to 64-char
  limit
 
 ---
@@ -5331,7 +5331,7 @@ Subject: [PATCH 25/68] gates: wrap A2-762 switch-force comments to 64-char
  1 file changed, 2 insertions(+), 2 deletions(-)
 
 diff --git a/src/kernel/cutseg.s b/src/kernel/cutseg.s
-index c9ece64..ea9f90e 100644
+index c9ece645..ea9f90e1 100644
 --- a/src/kernel/cutseg.s
 +++ b/src/kernel/cutseg.s
 @@ -125,7 +125,7 @@ CSEG_CUT
@@ -5356,17 +5356,17 @@ index c9ece64..ea9f90e 100644
 2.53.0
 
 
-From e7018612da587c602dba07ea6c76416b78c1f971 Mon Sep 17 00:00:00 2001
+From d45d5a6128f6a783effa8e0a4d5b9470d2eb4f59 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 21:40:03 -0600
-Subject: [PATCH 26/68] gates: tighten A2-762 comments under 64-char limit
+Subject: [PATCH 26/70] gates: tighten A2-762 comments under 64-char limit
 
 ---
  src/kernel/cutseg.s | 4 ++--
  1 file changed, 2 insertions(+), 2 deletions(-)
 
 diff --git a/src/kernel/cutseg.s b/src/kernel/cutseg.s
-index ea9f90e..928f7e0 100644
+index ea9f90e1..928f7e0e 100644
 --- a/src/kernel/cutseg.s
 +++ b/src/kernel/cutseg.s
 @@ -125,7 +125,7 @@ CSEG_CUT
@@ -5391,10 +5391,10 @@ index ea9f90e..928f7e0 100644
 2.53.0
 
 
-From 3a080247f71d640dd3e1f63501b404af124d1a33 Mon Sep 17 00:00:00 2001
+From 0710563a05950f55fd06a4d0efb74beb1ecf8f59 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 22:16:05 -0600
-Subject: [PATCH 27/68] kernel: IRQ door preserves syscall door SP (A2-766 Bug
+Subject: [PATCH 27/70] kernel: IRQ door preserves syscall door SP (A2-766 Bug
  A)
 
 ---
@@ -5407,7 +5407,7 @@ Subject: [PATCH 27/68] kernel: IRQ door preserves syscall door SP (A2-766 Bug
  6 files changed, 36 insertions(+), 37 deletions(-)
 
 diff --git a/docs/KLEDGER-TABLE.md b/docs/KLEDGER-TABLE.md
-index 0f8534d..8f1f149 100644
+index 0f8534d5..8f1f1499 100644
 --- a/docs/KLEDGER-TABLE.md
 +++ b/docs/KLEDGER-TABLE.md
 @@ -9,19 +9,19 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 34263 listing rows.  Ev
@@ -5540,7 +5540,7 @@ index 0f8534d..8f1f149 100644
  | 24 | src/kernel/kdevblk.s | PBLK_EOF_CK | code |
  | 108 | src/kernel/kdevblk.s | PBLK_PREP | code |
 diff --git a/src/kernel/entry.s b/src/kernel/entry.s
-index 59c7233..86b557e 100644
+index 59c72335..86b557ef 100644
 --- a/src/kernel/entry.s
 +++ b/src/kernel/entry.s
 @@ -615,12 +615,15 @@ K_EXIT_NOP  rts
@@ -5563,7 +5563,7 @@ index 59c7233..86b557e 100644
              lda   FRAME_P,x
              and   #$10            ;B flag = bit 4
 diff --git a/src/kernel/entry2.s b/src/kernel/entry2.s
-index 6fdf6f1..0b696af 100644
+index 6fdf6f1c..0b696af5 100644
 --- a/src/kernel/entry2.s
 +++ b/src/kernel/entry2.s
 @@ -54,7 +54,7 @@ KRN_IRQ_SW  lda   K_SWITCH            ;PRC_BRK_TRAP joins here
@@ -5585,7 +5585,7 @@ index 6fdf6f1..0b696af 100644
  *-- K_HALT_TMR -- TMR_QUIESCE's address (timer.s fills it in at
  *-- TIMER_PROBE), or 0 in an image with no timer, which is 30 of
 diff --git a/src/kernel/kdevblk.s b/src/kernel/kdevblk.s
-index 2e976e8..5243a6f 100644
+index 2e976e8f..5243a6f5 100644
 --- a/src/kernel/kdevblk.s
 +++ b/src/kernel/kdevblk.s
 @@ -202,8 +202,7 @@ PALOBJ_BLK
@@ -5599,7 +5599,7 @@ index 2e976e8..5243a6f 100644
              sta   OFT_UNIT,x
              stz   OFT_BLKPOS0,x
 diff --git a/src/kernel/procfd2.s b/src/kernel/procfd2.s
-index 86ca24a..5f0c42c 100644
+index 86ca24a1..5f0c42c7 100644
 --- a/src/kernel/procfd2.s
 +++ b/src/kernel/procfd2.s
 @@ -26,12 +26,11 @@ PRC_ALLC_PIPE
@@ -5621,7 +5621,7 @@ index 86ca24a..5f0c42c 100644
              rts
  :none       lda   #ERR_AGAIN
 diff --git a/src/kernel/procmli3.s b/src/kernel/procmli3.s
-index bde505d..28fc825 100644
+index bde505d5..28fc8255 100644
 --- a/src/kernel/procmli3.s
 +++ b/src/kernel/procmli3.s
 @@ -224,8 +224,7 @@ PRC_FAIL_A
@@ -5645,10 +5645,10 @@ index bde505d..28fc825 100644
 2.53.0
 
 
-From 2e1f7f2c2ae00699484aace6b638ca5a7260d267 Mon Sep 17 00:00:00 2001
+From 4702853e226b0dc4f94ba3ed3823009cb2a89a66 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 22:18:06 -0600
-Subject: [PATCH 28/68] docs: regenerate KLEDGER-TABLE for A2-766 (flat 34792)
+Subject: [PATCH 28/70] docs: regenerate KLEDGER-TABLE for A2-766 (flat 34792)
 
 ---
  docs/KLEDGER-TABLE.md | 16 ++++++++--------
@@ -5657,7 +5657,7 @@ Subject: [PATCH 28/68] docs: regenerate KLEDGER-TABLE for A2-766 (flat 34792)
  3 files changed, 12 insertions(+), 11 deletions(-)
 
 diff --git a/docs/KLEDGER-TABLE.md b/docs/KLEDGER-TABLE.md
-index 8f1f149..bafb4fd 100644
+index 8f1f1499..bafb4fdd 100644
 --- a/docs/KLEDGER-TABLE.md
 +++ b/docs/KLEDGER-TABLE.md
 @@ -3,25 +3,25 @@
@@ -5719,7 +5719,7 @@ index 8f1f149..bafb4fd 100644
  | 4 | src/kernel/procfd2.s | PALOBJ_R | code |
  | 2 | src/kernel/procfd2.s | PALOBJ_W | code |
 diff --git a/inc/entry.frame.equ b/inc/entry.frame.equ
-index 9dc63bf..53b4f40 100644
+index 9dc63bfc..53b4f409 100644
 --- a/inc/entry.frame.equ
 +++ b/inc/entry.frame.equ
 @@ -2,6 +2,8 @@
@@ -5732,7 +5732,7 @@ index 9dc63bf..53b4f40 100644
  FRAME_X     equ   $0102
  FRAME_A     equ   $0103
 diff --git a/src/kernel/entry.s b/src/kernel/entry.s
-index 86b557e..919573e 100644
+index 86b557ef..919573e2 100644
 --- a/src/kernel/entry.s
 +++ b/src/kernel/entry.s
 @@ -4,9 +4,8 @@
@@ -5751,17 +5751,17 @@ index 86b557e..919573e 100644
 2.53.0
 
 
-From ffb500ad8b179e203790e029168b1041f5d2452b Mon Sep 17 00:00:00 2001
+From ec210ff0911cd1e3c61953a9d23971bf4d69221c Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 22:28:38 -0600
-Subject: [PATCH 29/68] docs: regenerate KLEDGER-TABLE for A2-766 final sizes
+Subject: [PATCH 29/70] docs: regenerate KLEDGER-TABLE for A2-766 final sizes
 
 ---
  docs/KLEDGER-TABLE.md | 2 +-
  1 file changed, 1 insertion(+), 1 deletion(-)
 
 diff --git a/docs/KLEDGER-TABLE.md b/docs/KLEDGER-TABLE.md
-index bafb4fd..3314531 100644
+index bafb4fdd..3314531e 100644
 --- a/docs/KLEDGER-TABLE.md
 +++ b/docs/KLEDGER-TABLE.md
 @@ -3,7 +3,7 @@
@@ -5777,10 +5777,10 @@ index bafb4fd..3314531 100644
 2.53.0
 
 
-From cbb08dd3bcb0b65ccd5ea111db200875a708b23d Mon Sep 17 00:00:00 2001
+From dbb8fcbc8c84731bf870b4a5a2ee0332ee4e8f73 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 22:51:55 -0600
-Subject: [PATCH 30/68] kernel: K_IRQ_SP main cell replaces K_VEC alias
+Subject: [PATCH 30/70] kernel: K_IRQ_SP main cell replaces K_VEC alias
  (A2-769)
 
 ---
@@ -5793,7 +5793,7 @@ Subject: [PATCH 30/68] kernel: K_IRQ_SP main cell replaces K_VEC alias
  6 files changed, 8 insertions(+), 9 deletions(-)
 
 diff --git a/inc/entry.frame.equ b/inc/entry.frame.equ
-index 53b4f40..22791a6 100644
+index 53b4f409..22791a6b 100644
 --- a/inc/entry.frame.equ
 +++ b/inc/entry.frame.equ
 @@ -3,7 +3,7 @@
@@ -5806,7 +5806,7 @@ index 53b4f40..22791a6 100644
  FRAME_X     equ   $0102
  FRAME_A     equ   $0103
 diff --git a/src/kernel/entry.s b/src/kernel/entry.s
-index 919573e..728aa0c 100644
+index 919573e2..728aa0c1 100644
 --- a/src/kernel/entry.s
 +++ b/src/kernel/entry.s
 @@ -14,6 +14,8 @@ MLI_RANGE_LO equ $65
@@ -5828,7 +5828,7 @@ index 919573e..728aa0c 100644
              bpl   :cont       ;kernel: keep door SP
              stx   K_CALLER_SP   ;guest: capture
 diff --git a/src/kernel/entry2.s b/src/kernel/entry2.s
-index 0b696af..025cf7f 100644
+index 0b696af5..025cf7f5 100644
 --- a/src/kernel/entry2.s
 +++ b/src/kernel/entry2.s
 @@ -54,7 +54,7 @@ KRN_IRQ_SW  lda   K_SWITCH            ;PRC_BRK_TRAP joins here
@@ -5841,7 +5841,7 @@ index 0b696af..025cf7f 100644
                                    ;discipline as KRN_EXIT --
                                    ;no pushes until TXS -- $C073
 diff --git a/src/kernel/procmli.s b/src/kernel/procmli.s
-index 960592f..ada5c65 100644
+index 960592f6..ada5c65a 100644
 --- a/src/kernel/procmli.s
 +++ b/src/kernel/procmli.s
 @@ -468,8 +468,7 @@ PRC_READ
@@ -5855,7 +5855,7 @@ index 960592f..ada5c65 100644
  *---------------------------------------------------------------
  * PRC_RAMDIS -- reads the /RAM aux-ownership protocol (TRM
 diff --git a/src/kernel/procmli3.s b/src/kernel/procmli3.s
-index 28fc825..dd32423 100644
+index 28fc8255..dd324236 100644
 --- a/src/kernel/procmli3.s
 +++ b/src/kernel/procmli3.s
 @@ -217,8 +217,7 @@ PRC_WRITE
@@ -5869,7 +5869,7 @@ index 28fc825..dd32423 100644
  PRC_FAIL_A
              sta   K_RESULT
 diff --git a/src/kernel/tty5.s b/src/kernel/tty5.s
-index a482ddc..2b07a39 100644
+index a482ddc1..2b07a391 100644
 --- a/src/kernel/tty5.s
 +++ b/src/kernel/tty5.s
 @@ -69,8 +69,7 @@ N8_SETUP
@@ -5886,17 +5886,17 @@ index a482ddc..2b07a39 100644
 2.53.0
 
 
-From 320b12f877c90ad3cedf59a362d05f3a5eff43c3 Mon Sep 17 00:00:00 2001
+From 526975bcf12d74871abdf6e20853fbb5dc80baf5 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 22:52:50 -0600
-Subject: [PATCH 31/68] docs: regenerate KLEDGER-TABLE for A2-769 final sizes
+Subject: [PATCH 31/70] docs: regenerate KLEDGER-TABLE for A2-769 final sizes
 
 ---
  docs/KLEDGER-TABLE.md | 39 ++++++++++++++++++++-------------------
  1 file changed, 20 insertions(+), 19 deletions(-)
 
 diff --git a/docs/KLEDGER-TABLE.md b/docs/KLEDGER-TABLE.md
-index 3314531..813ac35 100644
+index 3314531e..813ac35f 100644
 --- a/docs/KLEDGER-TABLE.md
 +++ b/docs/KLEDGER-TABLE.md
 @@ -3,37 +3,37 @@
@@ -6028,10 +6028,10 @@ index 3314531..813ac35 100644
 2.53.0
 
 
-From 707207072cd720963eb9c089d2c747e747a66749 Mon Sep 17 00:00:00 2001
+From 042646a5aae7696db4b20672f886e922bd53b8ae Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 23:19:38 -0600
-Subject: [PATCH 32/68] userland: df MSTATMATH unrolled carry-safe subtract
+Subject: [PATCH 32/70] userland: df MSTATMATH unrolled carry-safe subtract
  (A2-771)
 
 ---
@@ -6039,7 +6039,7 @@ Subject: [PATCH 32/68] userland: df MSTATMATH unrolled carry-safe subtract
  1 file changed, 14 insertions(+), 12 deletions(-)
 
 diff --git a/src/bin/df.s b/src/bin/df.s
-index 5cc49e0..0fc38ad 100644
+index 5cc49e0d..0fc38adc 100644
 --- a/src/bin/df.s
 +++ b/src/bin/df.s
 @@ -325,13 +325,16 @@ MINIXROW    jsr   MSTATMATH         ;MSABUF -> 512-block cells
@@ -6088,10 +6088,10 @@ index 5cc49e0..0fc38ad 100644
 2.53.0
 
 
-From 9e1640d4023f323b492bf065e9c4a6607aa46177 Mon Sep 17 00:00:00 2001
+From 0d85fde7c0387ec8b32f7cd70e2d43e63bb10d77 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 23:48:55 -0600
-Subject: [PATCH 33/68] kernel: CSEG_SF bcs on probe miss (A2-773 df /nope)
+Subject: [PATCH 33/70] kernel: CSEG_SF bcs on probe miss (A2-773 df /nope)
 
 ---
  src/kernel/procdev.s | 1 +
@@ -6099,7 +6099,7 @@ Subject: [PATCH 33/68] kernel: CSEG_SF bcs on probe miss (A2-773 df /nope)
  2 files changed, 2 insertions(+), 2 deletions(-)
 
 diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
-index dbf482f..e53df14 100644
+index dbf482f5..e53df144 100644
 --- a/src/kernel/procdev.s
 +++ b/src/kernel/procdev.s
 @@ -415,6 +415,7 @@ CSEG_SF     lda   #5                ;MSA block bytes
@@ -6111,7 +6111,7 @@ index dbf482f..e53df14 100644
              lda   PRC_PARM+MSA_OUT  ;user outbuf -> K_CPY_PROC
              sta   K_CPY_PROC
 diff --git a/src/kernel/tty3.s b/src/kernel/tty3.s
-index 6634ea6..ece6058 100644
+index 6634ea6a..ece60587 100644
 --- a/src/kernel/tty3.s
 +++ b/src/kernel/tty3.s
 @@ -832,5 +832,4 @@ TTY_WAKE_RDRS
@@ -6125,17 +6125,17 @@ index 6634ea6..ece6058 100644
 2.53.0
 
 
-From 25e43524e86a83c75488a7c8661044a6c7ca1539 Mon Sep 17 00:00:00 2001
+From eb75fa1cba4aa37265ce2998b990a7dd8cf6da06 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 23:49:31 -0600
-Subject: [PATCH 34/68] docs: regenerate KLEDGER-TABLE for A2-773 (flat 34792)
+Subject: [PATCH 34/70] docs: regenerate KLEDGER-TABLE for A2-773 (flat 34792)
 
 ---
  docs/KLEDGER-TABLE.md | 20 ++++++++++----------
  1 file changed, 10 insertions(+), 10 deletions(-)
 
 diff --git a/docs/KLEDGER-TABLE.md b/docs/KLEDGER-TABLE.md
-index 813ac35..f43af8e 100644
+index 813ac35f..f43af8ee 100644
 --- a/docs/KLEDGER-TABLE.md
 +++ b/docs/KLEDGER-TABLE.md
 @@ -9,19 +9,19 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 34262 listing rows.  Ev
@@ -6213,10 +6213,10 @@ index 813ac35..f43af8e 100644
 2.53.0
 
 
-From fc6f0c6f6de2d5c805cb9738a2cdd720f8d0a51d Mon Sep 17 00:00:00 2001
+From 7b55d9c57d65c9dda39ffbc5997deb63dda204ff Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 00:52:36 -0600
-Subject: [PATCH 35/68] kernel: wrap-safe trapframe indexing + flat tail/stz
+Subject: [PATCH 35/70] kernel: wrap-safe trapframe indexing + flat tail/stz
  reclaim (A2-778)
 
 ---
@@ -6244,7 +6244,7 @@ Subject: [PATCH 35/68] kernel: wrap-safe trapframe indexing + flat tail/stz
  21 files changed, 101 insertions(+), 108 deletions(-)
 
 diff --git a/src/kernel/entry.s b/src/kernel/entry.s
-index 728aa0c..6884af6 100644
+index 728aa0c1..6884af67 100644
 --- a/src/kernel/entry.s
 +++ b/src/kernel/entry.s
 @@ -124,13 +124,18 @@ KRN_ENTRY
@@ -6341,7 +6341,7 @@ index 728aa0c..6884af6 100644
              sta   K_ISBRK         ;nonzero = BRK, zero = real
                                    ;hardware IRQ
 diff --git a/src/kernel/mli.s b/src/kernel/mli.s
-index c10b156..ddfca02 100644
+index c10b156e..ddfca02f 100644
 --- a/src/kernel/mli.s
 +++ b/src/kernel/mli.s
 @@ -164,8 +164,7 @@ MOUSE_INIT  lda   #$FF
@@ -6355,7 +6355,7 @@ index c10b156..ddfca02 100644
  
  *---------------------------------------------------------------
 diff --git a/src/kernel/procbye.s b/src/kernel/procbye.s
-index 33f4af4..300e3c4 100644
+index 33f4af40..300e3c4a 100644
 --- a/src/kernel/procbye.s
 +++ b/src/kernel/procbye.s
 @@ -130,10 +130,14 @@ PBY_PATCHFRM
@@ -6377,7 +6377,7 @@ index 33f4af4..300e3c4 100644
              rts
  
 diff --git a/src/kernel/procdevs.s b/src/kernel/procdevs.s
-index 638ad68..4e9247a 100644
+index 638ad68a..4e9247af 100644
 --- a/src/kernel/procdevs.s
 +++ b/src/kernel/procdevs.s
 @@ -56,8 +56,7 @@ PCASE_RENAME
@@ -6411,7 +6411,7 @@ index 638ad68..4e9247a 100644
  * -- PRC_TTYMODE / PRC_TTYGEO -- ERR_NOSYS stubs (2026-10-08).
  * -- Real bodies: segment-resident (kdevblk.s PRC_TTYMD_SEG and
 diff --git a/src/kernel/process.s b/src/kernel/process.s
-index f8ec6b3..1a62d2e 100644
+index f8ec6b3f..1a62d2e6 100644
 --- a/src/kernel/process.s
 +++ b/src/kernel/process.s
 @@ -631,8 +631,7 @@ PRC_BRK
@@ -6425,7 +6425,7 @@ index f8ec6b3..1a62d2e 100644
              bra   :faila              ;A2-735: shared fail tail
  :toolow     lda   #ERR_INVAL
 diff --git a/src/kernel/process2.s b/src/kernel/process2.s
-index 0f74cfc..ec371d9 100644
+index 0f74cfcd..ec371d93 100644
 --- a/src/kernel/process2.s
 +++ b/src/kernel/process2.s
 @@ -196,8 +196,7 @@ PRC_SPAWN
@@ -6479,7 +6479,7 @@ index 0f74cfc..ec371d9 100644
  *---------------------------------------------------------------
  * PRC_ADOPT -- ORPHAN-1. Run AFTER a death event has marked its
 diff --git a/src/kernel/procfd.s b/src/kernel/procfd.s
-index 54421c5..1f068b5 100644
+index 54421c57..1f068b5a 100644
 --- a/src/kernel/procfd.s
 +++ b/src/kernel/procfd.s
 @@ -385,8 +385,7 @@ PRDPAR_FIELD
@@ -6493,7 +6493,7 @@ index 54421c5..1f068b5 100644
  PRC_GET_FDOBJ
              lda   P_PID
 diff --git a/src/kernel/procfile2.s b/src/kernel/procfile2.s
-index be97fdf..5171d9b 100644
+index be97fdfa..5171d9b8 100644
 --- a/src/kernel/procfile2.s
 +++ b/src/kernel/procfile2.s
 @@ -117,8 +117,7 @@ PRC_FILE_READ
@@ -6517,7 +6517,7 @@ index be97fdf..5171d9b 100644
  *---------------------------------------------------------------
  * The spawn fdactions list: PRC_FDA_CHECK (validate, before
 diff --git a/src/kernel/procfile3.s b/src/kernel/procfile3.s
-index 224409e..97972b8 100644
+index 224409e1..97972b88 100644
 --- a/src/kernel/procfile3.s
 +++ b/src/kernel/procfile3.s
 @@ -348,8 +348,7 @@ PRC_SLPUNTIL
@@ -6561,7 +6561,7 @@ index 224409e..97972b8 100644
              sta   PRC_PARM+MLI_OPEN_REF
              lda   P_OBJ
 diff --git a/src/kernel/procfork.s b/src/kernel/procfork.s
-index 03de111..dc975ea 100644
+index 03de111a..dc975ea2 100644
 --- a/src/kernel/procfork.s
 +++ b/src/kernel/procfork.s
 @@ -282,10 +282,14 @@ FRK_PTCH_FRM
@@ -6590,7 +6590,7 @@ index 03de111..dc975ea 100644
 -            rts
 +            jmp   PRC_RET_OK_A
 diff --git a/src/kernel/procmli.s b/src/kernel/procmli.s
-index ada5c65..8c5a22b 100644
+index ada5c65a..8c5a22ba 100644
 --- a/src/kernel/procmli.s
 +++ b/src/kernel/procmli.s
 @@ -324,8 +324,7 @@ PRC_READ
@@ -6619,7 +6619,7 @@ index ada5c65..8c5a22b 100644
  * -- K2 (docs/PROCIO.md sec 3): bulk pipe read. The ring is one
  * -- contiguous 256B page per pipe (PIPE_RNG_SIZE), so RDP/BYTES
 diff --git a/src/kernel/procmli3.s b/src/kernel/procmli3.s
-index dd32423..05d1a50 100644
+index dd324236..05d1a50b 100644
 --- a/src/kernel/procmli3.s
 +++ b/src/kernel/procmli3.s
 @@ -44,8 +44,7 @@ PRC_WRITE
@@ -6653,7 +6653,7 @@ index dd32423..05d1a50 100644
  * -- K2: bulk pipe write, mirror image of PRC_READ's bulk read
  * -- above. "Full" is BYTES=$FF (the 8-bit count's own ceiling,
 diff --git a/src/kernel/procpoll.s b/src/kernel/procpoll.s
-index 1dd8edf..f3406c0 100644
+index 1dd8edfb..f3406c05 100644
 --- a/src/kernel/procpoll.s
 +++ b/src/kernel/procpoll.s
 @@ -119,7 +119,6 @@ POLL_SYSCALL
@@ -6666,7 +6666,7 @@ index 1dd8edf..f3406c0 100644
  :nosys      lda   #ERR_NOSYS
              jmp   PRC_FAIL_A
 diff --git a/src/kernel/procspawn.s b/src/kernel/procspawn.s
-index 19b0d85..eebfb3b 100644
+index 19b0d85b..eebfb3b4 100644
 --- a/src/kernel/procspawn.s
 +++ b/src/kernel/procspawn.s
 @@ -45,13 +45,19 @@ PRC_RWND_FRM
@@ -6694,7 +6694,7 @@ index 19b0d85..eebfb3b 100644
              rts
  
 diff --git a/src/kernel/procspawn2.s b/src/kernel/procspawn2.s
-index 8845ebc..58a6848 100644
+index 8845ebc1..58a6848d 100644
 --- a/src/kernel/procspawn2.s
 +++ b/src/kernel/procspawn2.s
 @@ -188,8 +188,7 @@ PSTG_ENV
@@ -6708,7 +6708,7 @@ index 8845ebc..58a6848 100644
  :toobig     lda   #ERR_2BIG
              jmp   PRC_FAIL_S
 diff --git a/src/kernel/procspawn3.s b/src/kernel/procspawn3.s
-index 9739214..9699d5c 100644
+index 9739214e..9699d5ce 100644
 --- a/src/kernel/procspawn3.s
 +++ b/src/kernel/procspawn3.s
 @@ -296,8 +296,7 @@ PRC_LD_FL_IMG
@@ -6736,7 +6736,7 @@ index 9739214..9699d5c 100644
              sta   $01FD
              lda   #<LOAD_BASE
 diff --git a/src/kernel/sched2.s b/src/kernel/sched2.s
-index b3ae7eb..0114e61 100644
+index b3ae7ebb..0114e614 100644
 --- a/src/kernel/sched2.s
 +++ b/src/kernel/sched2.s
 @@ -31,8 +31,7 @@ SCH_TICK  jsr   KSTAT_TCKT
@@ -6770,7 +6770,7 @@ index b3ae7eb..0114e61 100644
  WSHD_BIAS   equ   256-PCB_COUNT           ;scan index bias
  
 diff --git a/src/kernel/timer.s b/src/kernel/timer.s
-index a415e84..63be533 100644
+index a415e841..63be533d 100644
 --- a/src/kernel/timer.s
 +++ b/src/kernel/timer.s
 @@ -133,8 +133,7 @@ TIMER_PROBE lda   #<TMR_QUIESCE           ;PRC_HALT's "there IS
@@ -6801,7 +6801,7 @@ index a415e84..63be533 100644
  *---------------------------------------------------------------
  * TMR_PRB_MOUSE -- register-readback liveness test at the
 diff --git a/src/kernel/tty.s b/src/kernel/tty.s
-index d2dead5..efe566e 100644
+index d2dead51..efe566e5 100644
 --- a/src/kernel/tty.s
 +++ b/src/kernel/tty.s
 @@ -138,8 +138,7 @@ TTY_READ
@@ -6854,7 +6854,7 @@ index d2dead5..efe566e 100644
  
  *---------------------------------------------------------------
 diff --git a/src/kernel/tty2.s b/src/kernel/tty2.s
-index 8b3fe93..0533f97 100644
+index 8b3fe930..0533f971 100644
 --- a/src/kernel/tty2.s
 +++ b/src/kernel/tty2.s
 @@ -887,8 +887,7 @@ TTY_WR_CELL
@@ -6888,7 +6888,7 @@ index 8b3fe93..0533f97 100644
              jmp   N8_STORE
  :ultra      ldx   VC_ROW
 diff --git a/src/kernel/tty3.s b/src/kernel/tty3.s
-index ece6058..2f070aa 100644
+index ece60587..2f070aa6 100644
 --- a/src/kernel/tty3.s
 +++ b/src/kernel/tty3.s
 @@ -215,8 +215,7 @@ TTY_KEYIN
@@ -6905,17 +6905,17 @@ index ece6058..2f070aa 100644
 2.53.0
 
 
-From aadf668dcd3f24c8d90eac5754249f238de66f02 Mon Sep 17 00:00:00 2001
+From f77a8a91e26ef4dba960f7805d907bd9edba100b Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 01:00:26 -0600
-Subject: [PATCH 36/68] docs: regenerate KLEDGER-TABLE for A2-778 (flat 34784)
+Subject: [PATCH 36/70] docs: regenerate KLEDGER-TABLE for A2-778 (flat 34784)
 
 ---
  docs/KLEDGER-TABLE.md | 118 +++++++++++++++++++++---------------------
  1 file changed, 59 insertions(+), 59 deletions(-)
 
 diff --git a/docs/KLEDGER-TABLE.md b/docs/KLEDGER-TABLE.md
-index f43af8e..38abfa5 100644
+index f43af8ee..38abfa59 100644
 --- a/docs/KLEDGER-TABLE.md
 +++ b/docs/KLEDGER-TABLE.md
 @@ -3,25 +3,25 @@
@@ -7248,10 +7248,10 @@ index f43af8e..38abfa5 100644
 2.53.0
 
 
-From 2008ce39b3f31012cf153c867fca307c08a55938 Mon Sep 17 00:00:00 2001
+From 9324da196f1996bb61176a579c82324554a4ac75 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 09:08:53 -0600
-Subject: [PATCH 37/68] kernel: cutover loads CSEG to scratch, copies
+Subject: [PATCH 37/70] kernel: cutover loads CSEG to scratch, copies
  post-quiesce (A2-782)
 
 ---
@@ -7267,7 +7267,7 @@ Subject: [PATCH 37/68] kernel: cutover loads CSEG to scratch, copies
  9 files changed, 104 insertions(+), 58 deletions(-)
 
 diff --git a/inc/mm.hw.equ b/inc/mm.hw.equ
-index 84f634b..efd154d 100644
+index 84f634b9..efd154d0 100644
 --- a/inc/mm.hw.equ
 +++ b/inc/mm.hw.equ
 @@ -190,6 +190,17 @@ CSEG_ORG    equ   $E000
@@ -7289,7 +7289,7 @@ index 84f634b..efd154d 100644
  * -- assembles at most this many; procdev.s's KSEG_LD3 loads
  * -- at most this many). Lives here rather than in cutseg.s
 diff --git a/src/kernel/cutseg.s b/src/kernel/cutseg.s
-index 928f7e0..8b7783b 100644
+index 928f7e0e..8b7783b3 100644
 --- a/src/kernel/cutseg.s
 +++ b/src/kernel/cutseg.s
 @@ -53,12 +53,17 @@ CSEG_MAGIC  equ   $C5E6         ;head+tail self-magic (verify)
@@ -7385,7 +7385,7 @@ index 928f7e0..8b7783b 100644
              sta   MLI
              lda   #$A9                    ;LDA #imm
 diff --git a/src/kernel/cutstage.s b/src/kernel/cutstage.s
-index f0fa74d..11249f1 100644
+index f0fa74de..11249f12 100644
 --- a/src/kernel/cutstage.s
 +++ b/src/kernel/cutstage.s
 @@ -21,26 +21,29 @@
@@ -7433,7 +7433,7 @@ index f0fa74d..11249f1 100644
 +            sta   CSEG_P_DEC1
 +:pop        rts
 diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
-index e53df14..f16a4e2 100644
+index e53df144..f16a4e23 100644
 --- a/src/kernel/procdev.s
 +++ b/src/kernel/procdev.s
 @@ -325,20 +325,29 @@ KSEG_RELOAD
@@ -7486,7 +7486,7 @@ index e53df14..f16a4e2 100644
  * -- a tail call (lab 0019, A2-603): VSEG_REQ clears
  * -- K_NOSWITCH and returns A/Z itself, so no VFS_GO frame
 diff --git a/src/kernel/procfd2.s b/src/kernel/procfd2.s
-index 5f0c42c..717fbc1 100644
+index 5f0c42c7..717fbc12 100644
 --- a/src/kernel/procfd2.s
 +++ b/src/kernel/procfd2.s
 @@ -311,8 +311,7 @@ PRC_FR_IBF_A
@@ -7500,7 +7500,7 @@ index 5f0c42c..717fbc1 100644
  :done       rts
  
 diff --git a/src/kernel/procmli.s b/src/kernel/procmli.s
-index 8c5a22b..ed98ebc 100644
+index 8c5a22ba..ed98ebc0 100644
 --- a/src/kernel/procmli.s
 +++ b/src/kernel/procmli.s
 @@ -36,8 +36,7 @@
@@ -7514,7 +7514,7 @@ index 8c5a22b..ed98ebc 100644
              jsr   MLI
              dfb   SYS_CREAT
 diff --git a/src/kernel/procmli2.s b/src/kernel/procmli2.s
-index d28ae93..8aa012c 100644
+index d28ae939..8aa012c6 100644
 --- a/src/kernel/procmli2.s
 +++ b/src/kernel/procmli2.s
 @@ -50,8 +50,7 @@ PRC_DUP2_SET
@@ -7528,7 +7528,7 @@ index d28ae93..8aa012c 100644
  *---------------------------------------------------------------
  * PRC_DUP2 -- SYS_DUP2 (9). dup2(oldfd, newfd).
 diff --git a/src/kernel/ser.s b/src/kernel/ser.s
-index b712dfd..2b3f467 100644
+index b712dfd3..2b3f4674 100644
 --- a/src/kernel/ser.s
 +++ b/src/kernel/ser.s
 @@ -216,8 +216,7 @@ SER_WRITE
@@ -7568,7 +7568,7 @@ index b712dfd..2b3f467 100644
  *-- State. SER_RING is plain low main memory, indexed with
  *-- 8-bit wraparound (INC SER_WRP/SER_RDP wraps at 256 for
 diff --git a/src/kernel/ultraterm2.s b/src/kernel/ultraterm2.s
-index efa4734..560a3a4 100644
+index efa47344..560a3a47 100644
 --- a/src/kernel/ultraterm2.s
 +++ b/src/kernel/ultraterm2.s
 @@ -248,8 +248,7 @@ UT_WR_START
@@ -7605,10 +7605,10 @@ index efa4734..560a3a4 100644
 2.53.0
 
 
-From ebd606f5cf0f46cfcb9e979a065f52632da76b8c Mon Sep 17 00:00:00 2001
+From f08263b9f1f7d99bcb49d339bb857869621d61dc Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 09:17:47 -0600
-Subject: [PATCH 38/68] docs: regenerate KLEDGER-TABLE for A2-782 (flat 34789)
+Subject: [PATCH 38/70] docs: regenerate KLEDGER-TABLE for A2-782 (flat 34789)
 
 ---
  docs/KLEDGER-TABLE.md | 76 +++++++++++++++++++++----------------------
@@ -7616,7 +7616,7 @@ Subject: [PATCH 38/68] docs: regenerate KLEDGER-TABLE for A2-782 (flat 34789)
  2 files changed, 39 insertions(+), 39 deletions(-)
 
 diff --git a/docs/KLEDGER-TABLE.md b/docs/KLEDGER-TABLE.md
-index 38abfa5..96efc97 100644
+index 38abfa59..96efc979 100644
 --- a/docs/KLEDGER-TABLE.md
 +++ b/docs/KLEDGER-TABLE.md
 @@ -3,25 +3,25 @@
@@ -7864,7 +7864,7 @@ index 38abfa5..96efc97 100644
  | 33 | src/kernel/cutseg.s | CSEG_DEC1 | code |
  | 17 | src/kernel/cutseg.s | CSEG_IRQWRAP | code |
 diff --git a/src/kernel/cutseg.s b/src/kernel/cutseg.s
-index 8b7783b..22b5e6e 100644
+index 8b7783b3..22b5e6e2 100644
 --- a/src/kernel/cutseg.s
 +++ b/src/kernel/cutseg.s
 @@ -107,7 +107,7 @@ CSEG_CUT
@@ -7880,10 +7880,10 @@ index 8b7783b..22b5e6e 100644
 2.53.0
 
 
-From 8a4f8be1ca46c6c39acf13614e4b40d2112826f9 Mon Sep 17 00:00:00 2001
+From 15487738f5fc6c45683197ee70fe54acad298229 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 09:41:14 -0600
-Subject: [PATCH 39/68] kernel: PC-relative pre-copy refusals in CSEG_CUT
+Subject: [PATCH 39/70] kernel: PC-relative pre-copy refusals in CSEG_CUT
  (A2-784)
 
 ---
@@ -7892,7 +7892,7 @@ Subject: [PATCH 39/68] kernel: PC-relative pre-copy refusals in CSEG_CUT
  2 files changed, 32 insertions(+), 45 deletions(-)
 
 diff --git a/inc/mm.hw.equ b/inc/mm.hw.equ
-index efd154d..72abc08 100644
+index efd154d0..72abc08c 100644
 --- a/inc/mm.hw.equ
 +++ b/inc/mm.hw.equ
 @@ -194,13 +194,13 @@ IPCELL_RW   equ   $DFFF                 ;bit 7 = RAMWRT was aux
@@ -7916,7 +7916,7 @@ index efd154d..72abc08 100644
  * -- assembles at most this many; procdev.s's KSEG_LD3 loads
  * -- at most this many). Lives here rather than in cutseg.s
 diff --git a/src/kernel/cutseg.s b/src/kernel/cutseg.s
-index 22b5e6e..228a89d 100644
+index 22b5e6e2..228a89d6 100644
 --- a/src/kernel/cutseg.s
 +++ b/src/kernel/cutseg.s
 @@ -69,11 +69,7 @@ CSEG_CUT
@@ -8035,17 +8035,17 @@ index 22b5e6e..228a89d 100644
 2.53.0
 
 
-From 43c0953b0d05abe29e58ebabe5f92a378fe916b6 Mon Sep 17 00:00:00 2001
+From 08150d78dc94896ca2385f9b6fe28e9633c98a76 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 09:47:24 -0600
-Subject: [PATCH 40/68] docs: regenerate KLEDGER-TABLE for A2-784 (flat 34789)
+Subject: [PATCH 40/70] docs: regenerate KLEDGER-TABLE for A2-784 (flat 34789)
 
 ---
  docs/KLEDGER-TABLE.md | 18 +++++++++---------
  1 file changed, 9 insertions(+), 9 deletions(-)
 
 diff --git a/docs/KLEDGER-TABLE.md b/docs/KLEDGER-TABLE.md
-index 96efc97..a633fd1 100644
+index 96efc979..a633fd1e 100644
 --- a/docs/KLEDGER-TABLE.md
 +++ b/docs/KLEDGER-TABLE.md
 @@ -3,7 +3,7 @@
@@ -8114,10 +8114,10 @@ index 96efc97..a633fd1 100644
 2.53.0
 
 
-From 5e95fb285a3c4202a5afe1f0af4b6428afd1e0d9 Mon Sep 17 00:00:00 2001
+From 8402d21b8f09c2ace3e543c70137cadbab294b66 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 10:01:26 -0600
-Subject: [PATCH 41/68] kernel: CSEG self-copy uses non-overlapping
+Subject: [PATCH 41/70] kernel: CSEG self-copy uses non-overlapping
  P_PTR1/P_PTR2 (A2-786)
 
 ---
@@ -8125,7 +8125,7 @@ Subject: [PATCH 41/68] kernel: CSEG self-copy uses non-overlapping
  1 file changed, 13 insertions(+), 8 deletions(-)
 
 diff --git a/src/kernel/cutseg.s b/src/kernel/cutseg.s
-index 228a89d..a8ebdd1 100644
+index 228a89d6..a8ebdd19 100644
 --- a/src/kernel/cutseg.s
 +++ b/src/kernel/cutseg.s
 @@ -150,21 +150,26 @@ CSEG_CUT
@@ -8167,17 +8167,17 @@ index 228a89d..a8ebdd1 100644
 2.53.0
 
 
-From 2a2bbd12951c7cd1e5d18047e83995db8eeb0b8e Mon Sep 17 00:00:00 2001
+From 52f5ab68480c7fb8ebe930be0585481aeb6a5218 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 10:06:51 -0600
-Subject: [PATCH 42/68] docs: regenerate KLEDGER-TABLE for A2-786
+Subject: [PATCH 42/70] docs: regenerate KLEDGER-TABLE for A2-786
 
 ---
  docs/KLEDGER-TABLE.md | 2 +-
  1 file changed, 1 insertion(+), 1 deletion(-)
 
 diff --git a/docs/KLEDGER-TABLE.md b/docs/KLEDGER-TABLE.md
-index a633fd1..8bdb851 100644
+index a633fd1e..8bdb851d 100644
 --- a/docs/KLEDGER-TABLE.md
 +++ b/docs/KLEDGER-TABLE.md
 @@ -3,7 +3,7 @@
@@ -8193,10 +8193,10 @@ index a633fd1..8bdb851 100644
 2.53.0
 
 
-From 4279a053d07a19a0a02dd4d4d9d96c2fb812368e Mon Sep 17 00:00:00 2001
+From 6bb684644f3d6bedd7165723fd60c434c130a77a Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 10:21:59 -0600
-Subject: [PATCH 43/68] kernel: caller-aware KSEG_CALL bank restore (A2-788)
+Subject: [PATCH 43/70] kernel: caller-aware KSEG_CALL bank restore (A2-788)
 
 ---
  src/kernel/procdev.s | 23 ++++++++++++++++++-----
@@ -8204,7 +8204,7 @@ Subject: [PATCH 43/68] kernel: caller-aware KSEG_CALL bank restore (A2-788)
  2 files changed, 22 insertions(+), 13 deletions(-)
 
 diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
-index f16a4e2..ae2e3ab 100644
+index f16a4e23..ae2e3ab9 100644
 --- a/src/kernel/procdev.s
 +++ b/src/kernel/procdev.s
 @@ -277,8 +277,23 @@ KSEG_CALL
@@ -8253,7 +8253,7 @@ index f16a4e2..ae2e3ab 100644
              dfb   $81
              da    PML_WRBLK_PRM
 diff --git a/src/kernel/procmli.s b/src/kernel/procmli.s
-index ed98ebc..128322e 100644
+index ed98ebc0..128322eb 100644
 --- a/src/kernel/procmli.s
 +++ b/src/kernel/procmli.s
 @@ -46,8 +46,7 @@ PMLI_CRT_CALL
@@ -8300,17 +8300,17 @@ index ed98ebc..128322e 100644
 2.53.0
 
 
-From a33fb09c9c67d351cdfcbb3fb01fd8cb87b61245 Mon Sep 17 00:00:00 2001
+From 16f774329c82685ab8634ee5f828afea2723a33e Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 10:22:16 -0600
-Subject: [PATCH 44/68] docs: regenerate KLEDGER-TABLE for A2-788
+Subject: [PATCH 44/70] docs: regenerate KLEDGER-TABLE for A2-788
 
 ---
  docs/KLEDGER-TABLE.md | 20 ++++++++++----------
  1 file changed, 10 insertions(+), 10 deletions(-)
 
 diff --git a/docs/KLEDGER-TABLE.md b/docs/KLEDGER-TABLE.md
-index 8bdb851..067e034 100644
+index 8bdb851d..067e0347 100644
 --- a/docs/KLEDGER-TABLE.md
 +++ b/docs/KLEDGER-TABLE.md
 @@ -3,7 +3,7 @@
@@ -8383,10 +8383,10 @@ index 8bdb851..067e034 100644
 2.53.0
 
 
-From 8ed2d5a3464991bfe749394fe136248575af985e Mon Sep 17 00:00:00 2001
+From 9dc133ef4fd71d84a2620c4f7102c1b7206b1dd5 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 10:38:40 -0600
-Subject: [PATCH 45/68] kernel: KSEG_CALL entry-bank restore + _notdev VR_DRY
+Subject: [PATCH 45/70] kernel: KSEG_CALL entry-bank restore + _notdev VR_DRY
  guard (A2-790)
 
 ---
@@ -8397,7 +8397,7 @@ Subject: [PATCH 45/68] kernel: KSEG_CALL entry-bank restore + _notdev VR_DRY
  4 files changed, 46 insertions(+), 25 deletions(-)
 
 diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
-index ae2e3ab..455ff4f 100644
+index ae2e3ab9..455ff4f4 100644
 --- a/src/kernel/procdev.s
 +++ b/src/kernel/procdev.s
 @@ -235,7 +235,8 @@ KL_REF      ds    1
@@ -8468,7 +8468,7 @@ index ae2e3ab..455ff4f 100644
  
  *---------------------------------------------------------------
 diff --git a/src/kernel/procdevs.s b/src/kernel/procdevs.s
-index 4e9247a..4edada5 100644
+index 4e9247af..4edada57 100644
 --- a/src/kernel/procdevs.s
 +++ b/src/kernel/procdevs.s
 @@ -72,6 +72,11 @@ PDEV_TRYBLK_G
@@ -8484,7 +8484,7 @@ index 4e9247a..4edada5 100644
  * -- 2026-09-30): the real body is segment-resident (kdevblk.s
  * -- PRC_DL_BODY), so every image that does NOT carry the
 diff --git a/src/kernel/procfile5.s b/src/kernel/procfile5.s
-index 6195402..4ae7c49 100644
+index 61954024..4ae7c49b 100644
 --- a/src/kernel/procfile5.s
 +++ b/src/kernel/procfile5.s
 @@ -157,7 +157,16 @@ PRC_DEVOPEN
@@ -8506,7 +8506,7 @@ index 6195402..4ae7c49 100644
  :unknown
  * -- docs/DEV-BLOCK.md's /dev/sNdM block devices: PDEV_TRYBLK_G
 diff --git a/src/kernel/procmli.s b/src/kernel/procmli.s
-index 128322e..9dcb5e3 100644
+index 128322eb..9dcb5e3c 100644
 --- a/src/kernel/procmli.s
 +++ b/src/kernel/procmli.s
 @@ -86,8 +86,7 @@ PML_DSTRY_CLL
@@ -8543,17 +8543,17 @@ index 128322e..9dcb5e3 100644
 2.53.0
 
 
-From 742f1794d453fabe223a1a217690280223a9e01a Mon Sep 17 00:00:00 2001
+From 1a843dd1edbc8638fb13655cf24a0c749747069b Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 10:45:47 -0600
-Subject: [PATCH 46/68] scripts: VR_DRY twin in KNOWN_DUPLICATES (A2-790)
+Subject: [PATCH 46/70] scripts: VR_DRY twin in KNOWN_DUPLICATES (A2-790)
 
 ---
  scripts/check_modules.py | 5 +++++
  1 file changed, 5 insertions(+)
 
 diff --git a/scripts/check_modules.py b/scripts/check_modules.py
-index c464867..eac9235 100644
+index c4648676..eac9235b 100644
 --- a/scripts/check_modules.py
 +++ b/scripts/check_modules.py
 @@ -192,6 +192,11 @@ KNOWN_DUPLICATES = {
@@ -8572,17 +8572,17 @@ index c464867..eac9235 100644
 2.53.0
 
 
-From 71c132071e8225858de0e447df9574b28067ecf7 Mon Sep 17 00:00:00 2001
+From 022f59ac142815cc6c6d8e05fef2fde17bc70522 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 10:45:47 -0600
-Subject: [PATCH 47/68] docs: regenerate KLEDGER-TABLE for A2-790
+Subject: [PATCH 47/70] docs: regenerate KLEDGER-TABLE for A2-790
 
 ---
  docs/KLEDGER-TABLE.md | 28 ++++++++++++++--------------
  1 file changed, 14 insertions(+), 14 deletions(-)
 
 diff --git a/docs/KLEDGER-TABLE.md b/docs/KLEDGER-TABLE.md
-index 067e034..b72d953 100644
+index 067e0347..b72d953b 100644
 --- a/docs/KLEDGER-TABLE.md
 +++ b/docs/KLEDGER-TABLE.md
 @@ -3,25 +3,25 @@
@@ -8695,10 +8695,10 @@ index 067e034..b72d953 100644
 2.53.0
 
 
-From 980236df098eb94522274dfdb05a51369ac175b6 Mon Sep 17 00:00:00 2001
+From 564934c6ef1fccccb8858366d29394430e8b9cfd Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 10:52:12 -0600
-Subject: [PATCH 48/68] kernel: wrap two over-long comment lines (A2-790)
+Subject: [PATCH 48/70] kernel: wrap two over-long comment lines (A2-790)
 
 ---
  src/kernel/procdev.s  | 2 +-
@@ -8706,7 +8706,7 @@ Subject: [PATCH 48/68] kernel: wrap two over-long comment lines (A2-790)
  2 files changed, 5 insertions(+), 4 deletions(-)
 
 diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
-index 455ff4f..5522252 100644
+index 455ff4f4..55222523 100644
 --- a/src/kernel/procdev.s
 +++ b/src/kernel/procdev.s
 @@ -275,7 +275,7 @@ KSEG_CALL
@@ -8719,7 +8719,7 @@ index 455ff4f..5522252 100644
                                    ;only answer a transitive
                                    ;KSEG -> flat -> KSEG_CALL
 diff --git a/src/kernel/procdevs.s b/src/kernel/procdevs.s
-index 4edada5..ee90a5b 100644
+index 4edada57..ee90a5bc 100644
 --- a/src/kernel/procdevs.s
 +++ b/src/kernel/procdevs.s
 @@ -72,9 +72,10 @@ PDEV_TRYBLK_G
@@ -8740,10 +8740,10 @@ index 4edada5..ee90a5b 100644
 2.53.0
 
 
-From 03d8d927f6b4e887ec491af7036a53f3f5e048b6 Mon Sep 17 00:00:00 2001
+From deb8165a07e335dace3fdcba8b6e0f9c00d2f938 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 11:07:36 -0600
-Subject: [PATCH 49/68] kernel: KSEG_CALL stack-balance fix, bank byte rides on
+Subject: [PATCH 49/70] kernel: KSEG_CALL stack-balance fix, bank byte rides on
  top (A2-792)
 
 ---
@@ -8752,7 +8752,7 @@ Subject: [PATCH 49/68] kernel: KSEG_CALL stack-balance fix, bank byte rides on
  2 files changed, 31 insertions(+), 25 deletions(-)
 
 diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
-index 5522252..d9db130 100644
+index 55222523..d9db1309 100644
 --- a/src/kernel/procdev.s
 +++ b/src/kernel/procdev.s
 @@ -272,39 +272,47 @@ KSEG_CALL
@@ -8825,7 +8825,7 @@ index 5522252..d9db130 100644
  
  *---------------------------------------------------------------
 diff --git a/src/kernel/procmli.s b/src/kernel/procmli.s
-index 9dcb5e3..9e1ef0e 100644
+index 9dcb5e3c..9e1ef0ef 100644
 --- a/src/kernel/procmli.s
 +++ b/src/kernel/procmli.s
 @@ -176,8 +176,7 @@ PMLI_FLSH_CL
@@ -8852,17 +8852,17 @@ index 9dcb5e3..9e1ef0e 100644
 2.53.0
 
 
-From b11ab4aa33c1e9ed2080757a7e3db7fc1b2c1475 Mon Sep 17 00:00:00 2001
+From 88083b245048ac458114cbf1abe261ccb7086d2d Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 11:08:01 -0600
-Subject: [PATCH 50/68] docs: regenerate KLEDGER-TABLE for A2-792
+Subject: [PATCH 50/70] docs: regenerate KLEDGER-TABLE for A2-792
 
 ---
  docs/KLEDGER-TABLE.md | 22 +++++++++++-----------
  1 file changed, 11 insertions(+), 11 deletions(-)
 
 diff --git a/docs/KLEDGER-TABLE.md b/docs/KLEDGER-TABLE.md
-index b72d953..e894bdf 100644
+index b72d953b..e894bdfd 100644
 --- a/docs/KLEDGER-TABLE.md
 +++ b/docs/KLEDGER-TABLE.md
 @@ -3,25 +3,25 @@
@@ -8950,10 +8950,10 @@ index b72d953..e894bdf 100644
 2.53.0
 
 
-From 2e8d96068ccc7d59880b796bf55b585326799303 Mon Sep 17 00:00:00 2001
+From 55919850bdea9d567aa7aaf8b3a0f6f985f4c9af Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 12:36:59 -0600
-Subject: [PATCH 51/68] kernel: stage CSEG in main bank1, restore caller bank
+Subject: [PATCH 51/70] kernel: stage CSEG in main bank1, restore caller bank
  (A2-797)
 
 ---
@@ -8962,7 +8962,7 @@ Subject: [PATCH 51/68] kernel: stage CSEG in main bank1, restore caller bank
  2 files changed, 25 insertions(+)
 
 diff --git a/src/kernel/cutseg.s b/src/kernel/cutseg.s
-index a8ebdd1..7c09af4 100644
+index a8ebdd19..7c09af46 100644
 --- a/src/kernel/cutseg.s
 +++ b/src/kernel/cutseg.s
 @@ -106,6 +106,11 @@ CSEG_CUT
@@ -9008,7 +9008,7 @@ index a8ebdd1..7c09af4 100644
              jmp   PRC_RET_OK_A
  
 diff --git a/src/kernel/cutstage.s b/src/kernel/cutstage.s
-index 11249f1..df115ff 100644
+index 11249f12..df115ffb 100644
 --- a/src/kernel/cutstage.s
 +++ b/src/kernel/cutstage.s
 @@ -32,6 +32,17 @@ CSEG_STAGE
@@ -9033,17 +9033,17 @@ index 11249f1..df115ff 100644
 2.53.0
 
 
-From 1d2bca2493df08897308698fcdde210bb0ccd657 Mon Sep 17 00:00:00 2001
+From 4ebc91024842fd4148fa2b2c40da935c04642d69 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 12:37:38 -0600
-Subject: [PATCH 52/68] kernel: stz zero-fill in PDEV_GFI (A2-797 KSEG reclaim)
+Subject: [PATCH 52/70] kernel: stz zero-fill in PDEV_GFI (A2-797 KSEG reclaim)
 
 ---
  src/kernel/kdevblk.s | 3 +--
  1 file changed, 1 insertion(+), 2 deletions(-)
 
 diff --git a/src/kernel/kdevblk.s b/src/kernel/kdevblk.s
-index 5243a6f..9d7fcbf 100644
+index 5243a6f5..9d7fcbfe 100644
 --- a/src/kernel/kdevblk.s
 +++ b/src/kernel/kdevblk.s
 @@ -848,8 +848,7 @@ PRC_SG_BODY
@@ -9060,17 +9060,17 @@ index 5243a6f..9d7fcbf 100644
 2.53.0
 
 
-From 64423f84e967bb6f73a183b20a3df45bf8f1386a Mon Sep 17 00:00:00 2001
+From bc007493078be048ed45484009043dd2fc1c2d2f Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 12:37:59 -0600
-Subject: [PATCH 53/68] docs: regenerate KLEDGER-TABLE for A2-797
+Subject: [PATCH 53/70] docs: regenerate KLEDGER-TABLE for A2-797
 
 ---
  docs/KLEDGER-TABLE.md | 34 +++++++++++++++++-----------------
  1 file changed, 17 insertions(+), 17 deletions(-)
 
 diff --git a/docs/KLEDGER-TABLE.md b/docs/KLEDGER-TABLE.md
-index e894bdf..48dc404 100644
+index e894bdfd..48dc4044 100644
 --- a/docs/KLEDGER-TABLE.md
 +++ b/docs/KLEDGER-TABLE.md
 @@ -3,17 +3,17 @@
@@ -9188,10 +9188,10 @@ index e894bdf..48dc404 100644
 2.53.0
 
 
-From 4845d3d9aeb9b03ab0df16464b205770ff1caca9 Mon Sep 17 00:00:00 2001
+From b10934e633fd9f858abf373012f07db9c5233ee5 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 12:58:07 -0600
-Subject: [PATCH 54/68] kernel: CSEG_P_MAG sites +3 for A2-797 verify re-assert
+Subject: [PATCH 54/70] kernel: CSEG_P_MAG sites +3 for A2-797 verify re-assert
  (A2-799)
 
 ---
@@ -9199,7 +9199,7 @@ Subject: [PATCH 54/68] kernel: CSEG_P_MAG sites +3 for A2-797 verify re-assert
  1 file changed, 10 insertions(+), 7 deletions(-)
 
 diff --git a/inc/mm.hw.equ b/inc/mm.hw.equ
-index 72abc08..071a29b 100644
+index 72abc08c..071a29b2 100644
 --- a/inc/mm.hw.equ
 +++ b/inc/mm.hw.equ
 @@ -193,14 +193,17 @@ IPCELL_RW   equ   $DFFF                 ;bit 7 = RAMWRT was aux
@@ -9231,17 +9231,17 @@ index 72abc08..071a29b 100644
 2.53.0
 
 
-From dbf7164b0281e298efcf92f6600488a441270b19 Mon Sep 17 00:00:00 2001
+From ca17fb80ab984f9ce8f525eda6447885b5607e8c Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 13:03:35 -0600
-Subject: [PATCH 55/68] docs: regenerate KLEDGER-TABLE for A2-799
+Subject: [PATCH 55/70] docs: regenerate KLEDGER-TABLE for A2-799
 
 ---
  docs/KLEDGER-TABLE.md | 2 +-
  1 file changed, 1 insertion(+), 1 deletion(-)
 
 diff --git a/docs/KLEDGER-TABLE.md b/docs/KLEDGER-TABLE.md
-index 48dc404..debc505 100644
+index 48dc4044..debc5057 100644
 --- a/docs/KLEDGER-TABLE.md
 +++ b/docs/KLEDGER-TABLE.md
 @@ -3,7 +3,7 @@
@@ -9257,10 +9257,10 @@ index 48dc404..debc505 100644
 2.53.0
 
 
-From a3778c55ef7d4c8795345a6d165486d25122caf6 Mon Sep 17 00:00:00 2001
+From e21cfd6c6c8ed7d42f9613c2f83221d21a7bb52f Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 13:27:24 -0600
-Subject: [PATCH 56/68] A2-801: clamp PRC_FREE_LIST indexing to capacity
+Subject: [PATCH 56/70] A2-801: clamp PRC_FREE_LIST indexing to capacity
  (reverse loop + push)
 
 A2-800 boot2 trace: execution entered the bankprobe reverse loop
@@ -9287,7 +9287,7 @@ whether the clamp alone lets spawn complete.
  3 files changed, 20 insertions(+), 14 deletions(-)
 
 diff --git a/src/kernel/process.s b/src/kernel/process.s
-index 1a62d2e..f3d02da 100644
+index 1a62d2e6..f3d02dad 100644
 --- a/src/kernel/process.s
 +++ b/src/kernel/process.s
 @@ -754,7 +754,15 @@ PRC_BANKPROBE
@@ -9308,7 +9308,7 @@ index 1a62d2e..f3d02da 100644
              cpy   PBP_N
              bcc   :done
 diff --git a/src/kernel/procmli.s b/src/kernel/procmli.s
-index 9e1ef0e..ca15a7f 100644
+index 9e1ef0ef..ca15a7f3 100644
 --- a/src/kernel/procmli.s
 +++ b/src/kernel/procmli.s
 @@ -106,8 +106,7 @@ PMLI_OPN_CALL
@@ -9372,7 +9372,7 @@ index 9e1ef0e..ca15a7f 100644
              jsr   MLI
              dfb   $CE
 diff --git a/src/kernel/procspawn.s b/src/kernel/procspawn.s
-index eebfb3b..5732c5f 100644
+index eebfb3b4..5732c5f7 100644
 --- a/src/kernel/procspawn.s
 +++ b/src/kernel/procspawn.s
 @@ -237,9 +237,13 @@ PRC_FREE_BANK
@@ -9394,17 +9394,17 @@ index eebfb3b..5732c5f 100644
 2.53.0
 
 
-From 4cb05dc3cf80bf344f3b1c798484b39a2a1d0ffe Mon Sep 17 00:00:00 2001
+From 08f08f622aa7a6f6c4bbf2232e4f15b2cae809ae Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 13:33:18 -0600
-Subject: [PATCH 57/68] docs: regenerate KLEDGER-TABLE for A2-801
+Subject: [PATCH 57/70] docs: regenerate KLEDGER-TABLE for A2-801
 
 ---
  docs/KLEDGER-TABLE.md | 36 ++++++++++++++++++------------------
  1 file changed, 18 insertions(+), 18 deletions(-)
 
 diff --git a/docs/KLEDGER-TABLE.md b/docs/KLEDGER-TABLE.md
-index debc505..9121bf2 100644
+index debc5057..9121bf29 100644
 --- a/docs/KLEDGER-TABLE.md
 +++ b/docs/KLEDGER-TABLE.md
 @@ -3,25 +3,25 @@
@@ -9524,10 +9524,10 @@ index debc505..9121bf2 100644
 2.53.0
 
 
-From 90dad9a871aedb0605449fb987583a17558d5fbf Mon Sep 17 00:00:00 2001
+From f1033916363aa743686f63250b448a52710f43bf Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 13:57:57 -0600
-Subject: [PATCH 58/68] A2-803: bank-safe post-cutover IRQ wrapper (select
+Subject: [PATCH 58/70] A2-803: bank-safe post-cutover IRQ wrapper (select
  MAIN, exit restore)
 
 A2-802 trace: post-cutover IRQ in a process/aux bank context
@@ -9556,7 +9556,7 @@ net 0B; CSEG +29B (limit 31 pages).
  3 files changed, 55 insertions(+), 26 deletions(-)
 
 diff --git a/inc/mm.hw.equ b/inc/mm.hw.equ
-index 071a29b..099bd5f 100644
+index 071a29b2..099bd5f1 100644
 --- a/inc/mm.hw.equ
 +++ b/inc/mm.hw.equ
 @@ -190,6 +190,9 @@ CSEG_ORG    equ   $E000
@@ -9570,7 +9570,7 @@ index 071a29b..099bd5f 100644
  * -- bank1 $D000 scratch image that CSEG_STAGE rewrites
  * -- ($E0xx -> $D0xx) so CSEG_CUT runs from scratch pre-copy.
 diff --git a/src/kernel/cutseg.s b/src/kernel/cutseg.s
-index 7c09af4..c946940 100644
+index 7c09af46..c9469404 100644
 --- a/src/kernel/cutseg.s
 +++ b/src/kernel/cutseg.s
 @@ -249,25 +249,46 @@ CSEG_DEC1   lda   OFT_REFCNT,x
@@ -9632,7 +9632,7 @@ index 7c09af4..c946940 100644
              bpl   :rdmain
              sta   RAMRDAUX                ;aux select
 diff --git a/src/kernel/timer.s b/src/kernel/timer.s
-index 63be533..bab7843 100644
+index 63be533d..bab78438 100644
 --- a/src/kernel/timer.s
 +++ b/src/kernel/timer.s
 @@ -420,21 +420,15 @@ MAIN_IRQ_SHIM
@@ -9688,17 +9688,17 @@ index 63be533..bab7843 100644
 2.53.0
 
 
-From 3f1cae1b34779816a6f60e6e0d20331f48026008 Mon Sep 17 00:00:00 2001
+From 8ec3dc08f72107deb2c9873d5a2b6b7203497ccb Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 14:03:21 -0600
-Subject: [PATCH 59/68] docs: regenerate KLEDGER-TABLE for A2-803
+Subject: [PATCH 59/70] docs: regenerate KLEDGER-TABLE for A2-803
 
 ---
  docs/KLEDGER-TABLE.md | 22 +++++++++++-----------
  1 file changed, 11 insertions(+), 11 deletions(-)
 
 diff --git a/docs/KLEDGER-TABLE.md b/docs/KLEDGER-TABLE.md
-index 9121bf2..03e5f9c 100644
+index 9121bf29..03e5f9c6 100644
 --- a/docs/KLEDGER-TABLE.md
 +++ b/docs/KLEDGER-TABLE.md
 @@ -3,7 +3,7 @@
@@ -9780,10 +9780,10 @@ index 9121bf2..03e5f9c 100644
 2.53.0
 
 
-From fbff6fda33cf967b229785685a3a726f08f9dbb9 Mon Sep 17 00:00:00 2001
+From 5e55e70d4cb9f6ca4f30112bce0004808929d455 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 14:31:12 -0600
-Subject: [PATCH 60/68] A2-805: restore BANKSEL on SIG_SND exit and same-bank
+Subject: [PATCH 60/70] A2-805: restore BANKSEL on SIG_SND exit and same-bank
  KRN_EXIT
 
 A2-804 trace: post-cutover SYS_SPAWN ran PRC_SIG_SND, whose
@@ -9807,7 +9807,7 @@ preserved it. Flat +6B.
  2 files changed, 16 insertions(+), 4 deletions(-)
 
 diff --git a/src/kernel/entry.s b/src/kernel/entry.s
-index 6884af6..3789eca 100644
+index 6884af67..3789ecab 100644
 --- a/src/kernel/entry.s
 +++ b/src/kernel/entry.s
 @@ -568,9 +568,15 @@ KRN_EXIT
@@ -9830,7 +9830,7 @@ index 6884af6..3789eca 100644
              txs                   ;**the exit-critical TXS** SP
                                    ;= process's captured value;
 diff --git a/src/kernel/procsig.s b/src/kernel/procsig.s
-index a8047f6..4318035 100644
+index a8047f67..43180356 100644
 --- a/src/kernel/procsig.s
 +++ b/src/kernel/procsig.s
 @@ -117,7 +117,13 @@ PRC_SIG_SND sta   PSG_PID
@@ -9852,17 +9852,17 @@ index a8047f6..4318035 100644
 2.53.0
 
 
-From 78d496ce21bb4626eac76864131cc1bb34a36074 Mon Sep 17 00:00:00 2001
+From 2cbed80d38f3aa3b82f91103195fb1d46da79f04 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 14:36:25 -0600
-Subject: [PATCH 61/68] docs: regenerate KLEDGER-TABLE for A2-805
+Subject: [PATCH 61/70] docs: regenerate KLEDGER-TABLE for A2-805
 
 ---
  docs/KLEDGER-TABLE.md | 20 ++++++++++----------
  1 file changed, 10 insertions(+), 10 deletions(-)
 
 diff --git a/docs/KLEDGER-TABLE.md b/docs/KLEDGER-TABLE.md
-index 03e5f9c..5a7928f 100644
+index 03e5f9c6..5a7928f6 100644
 --- a/docs/KLEDGER-TABLE.md
 +++ b/docs/KLEDGER-TABLE.md
 @@ -3,25 +3,25 @@
@@ -9940,10 +9940,10 @@ index 03e5f9c..5a7928f 100644
 2.53.0
 
 
-From f9112e2fc5cae10aa56222097950a51e75210a32 Mon Sep 17 00:00:00 2001
+From 7d383e8dfee30a41fb10268f757a98bc02407469 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 14:53:42 -0600
-Subject: [PATCH 62/68] A2-807: NODEV stamp skips inline MLI frame (JMP
+Subject: [PATCH 62/70] A2-807: NODEV stamp skips inline MLI frame (JMP
  CSEG_NODEV)
 
 The cutover $BF00 stamp was inline SEC/LDA #MLIE_NODEV/RTS.
@@ -9969,7 +9969,7 @@ shape, and the uniform-inline-frame census.
  create mode 100644 scripts/check_nodev_stamp.py
 
 diff --git a/Makefile b/Makefile
-index 4e9cd81..498801d 100644
+index 4e9cd817..498801d1 100644
 --- a/Makefile
 +++ b/Makefile
 @@ -4679,11 +4679,15 @@ CHECK_HOST_TARGETS = \
@@ -9991,7 +9991,7 @@ index 4e9cd81..498801d 100644
  	for t in $(CHECK_HOST_TARGETS); do \
 diff --git a/scripts/check_nodev_stamp.py b/scripts/check_nodev_stamp.py
 new file mode 100644
-index 0000000..b792a30
+index 00000000..b792a30b
 --- /dev/null
 +++ b/scripts/check_nodev_stamp.py
 @@ -0,0 +1,115 @@
@@ -10111,7 +10111,7 @@ index 0000000..b792a30
 +if __name__ == '__main__':
 +    sys.exit(main())
 diff --git a/src/kernel/cutseg.s b/src/kernel/cutseg.s
-index c946940..52aa930 100644
+index c9469404..52aa9300 100644
 --- a/src/kernel/cutseg.s
 +++ b/src/kernel/cutseg.s
 @@ -145,7 +145,7 @@ CSEG_CUT
@@ -10209,10 +10209,10 @@ index c946940..52aa930 100644
 2.53.0
 
 
-From c2a4adb4c0838152846dcc32dc84cbe692df47a5 Mon Sep 17 00:00:00 2001
+From 31e8ae0e09455957e279b20f6a28b0db2c7c97bb Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 14:54:39 -0600
-Subject: [PATCH 63/68] A2-807: fix check-nodev-stamp listing search + comment
+Subject: [PATCH 63/70] A2-807: fix check-nodev-stamp listing search + comment
  prose
 
 ---
@@ -10220,7 +10220,7 @@ Subject: [PATCH 63/68] A2-807: fix check-nodev-stamp listing search + comment
  1 file changed, 18 insertions(+), 7 deletions(-)
 
 diff --git a/scripts/check_nodev_stamp.py b/scripts/check_nodev_stamp.py
-index b792a30..d000343 100644
+index b792a30b..d0003434 100644
 --- a/scripts/check_nodev_stamp.py
 +++ b/scripts/check_nodev_stamp.py
 @@ -54,10 +54,19 @@ def main():
@@ -10266,17 +10266,17 @@ index b792a30..d000343 100644
 2.53.0
 
 
-From 9010bc0826d695f216b41104a61564ad6f1130ac Mon Sep 17 00:00:00 2001
+From 3d351a8a5b6c3884f0cd12289dece6b9beef8b2d Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 14:59:36 -0600
-Subject: [PATCH 64/68] docs: regenerate KLEDGER-TABLE for A2-807
+Subject: [PATCH 64/70] docs: regenerate KLEDGER-TABLE for A2-807
 
 ---
  docs/KLEDGER-TABLE.md | 19 ++++++++++---------
  1 file changed, 10 insertions(+), 9 deletions(-)
 
 diff --git a/docs/KLEDGER-TABLE.md b/docs/KLEDGER-TABLE.md
-index 5a7928f..18bb70f 100644
+index 5a7928f6..18bb70f6 100644
 --- a/docs/KLEDGER-TABLE.md
 +++ b/docs/KLEDGER-TABLE.md
 @@ -3,7 +3,7 @@
@@ -10352,10 +10352,10 @@ index 5a7928f..18bb70f 100644
 2.53.0
 
 
-From 6f8f4928daa9e082156ee9d8d0a75a90ad0548e0 Mon Sep 17 00:00:00 2001
+From 309950fa6c2282ccc4b0f4748c1a6aa640e4dd5f Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 15:48:31 -0600
-Subject: [PATCH 65/68] A2-809: check-eval-frame gate for msh outermost
+Subject: [PATCH 65/70] A2-809: check-eval-frame gate for msh outermost
  eval_str trampoline
 
 ---
@@ -10365,7 +10365,7 @@ Subject: [PATCH 65/68] A2-809: check-eval-frame gate for msh outermost
  create mode 100644 scripts/check_eval_frame.py
 
 diff --git a/Makefile b/Makefile
-index 498801d..86d3b0e 100644
+index 498801d1..86d3b0e9 100644
 --- a/Makefile
 +++ b/Makefile
 @@ -4680,7 +4680,7 @@ CHECK_HOST_TARGETS = \
@@ -10389,7 +10389,7 @@ index 498801d..86d3b0e 100644
  	for t in $(CHECK_HOST_TARGETS); do \
 diff --git a/scripts/check_eval_frame.py b/scripts/check_eval_frame.py
 new file mode 100644
-index 0000000..0bd24dc
+index 00000000..0bd24dc2
 --- /dev/null
 +++ b/scripts/check_eval_frame.py
 @@ -0,0 +1,204 @@
@@ -10601,17 +10601,17 @@ index 0000000..0bd24dc
 2.53.0
 
 
-From 9a601585e335e7aed2f6dcdb331cb7e38df9afa8 Mon Sep 17 00:00:00 2001
+From b11e47e2100be2dbcae479f3066eb5c1fda74740 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 16:11:50 -0600
-Subject: [PATCH 66/68] A2-811: check-eval-frame covers LC a_prec trampoline
+Subject: [PATCH 66/70] A2-811: check-eval-frame covers LC a_prec trampoline
 
 ---
  scripts/check_eval_frame.py | 46 +++++++++++++++++++++++++++++++++++++
  1 file changed, 46 insertions(+)
 
 diff --git a/scripts/check_eval_frame.py b/scripts/check_eval_frame.py
-index 0bd24dc..45c0608 100644
+index 0bd24dc2..45c06089 100644
 --- a/scripts/check_eval_frame.py
 +++ b/scripts/check_eval_frame.py
 @@ -181,6 +181,48 @@ def main():
@@ -10678,10 +10678,10 @@ index 0bd24dc..45c0608 100644
 2.53.0
 
 
-From 4ed8f144222220b2ea15b421d53dc65fa020c725 Mon Sep 17 00:00:00 2001
+From 7710d261b1f735b1c907fafddfd7ef46478cb4f5 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 16:32:57 -0600
-Subject: [PATCH 67/68] A2-813: check-eval-frame spine trampolines + walker
+Subject: [PATCH 67/70] A2-813: check-eval-frame spine trampolines + walker
  census
 
 ---
@@ -10689,7 +10689,7 @@ Subject: [PATCH 67/68] A2-813: check-eval-frame spine trampolines + walker
  1 file changed, 84 insertions(+)
 
 diff --git a/scripts/check_eval_frame.py b/scripts/check_eval_frame.py
-index 45c0608..c82d303 100644
+index 45c06089..c82d3030 100644
 --- a/scripts/check_eval_frame.py
 +++ b/scripts/check_eval_frame.py
 @@ -223,6 +223,78 @@ def main():
@@ -10794,10 +10794,10 @@ index 45c0608..c82d303 100644
 2.53.0
 
 
-From 759a97c0b82867587aa5ee8452de1e1dea0a0553 Mon Sep 17 00:00:00 2001
+From 975f26067a9e85f67bd17436d976abcaa72715b2 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 16:47:29 -0600
-Subject: [PATCH 68/68] A2-815: check-eval-frame fork-tail-only trampoline
+Subject: [PATCH 68/70] A2-815: check-eval-frame fork-tail-only trampoline
  discipline
 
 ---
@@ -10805,7 +10805,7 @@ Subject: [PATCH 68/68] A2-815: check-eval-frame fork-tail-only trampoline
  1 file changed, 10 insertions(+), 2 deletions(-)
 
 diff --git a/scripts/check_eval_frame.py b/scripts/check_eval_frame.py
-index c82d303..0f8e658 100644
+index c82d3030..0f8e6589 100644
 --- a/scripts/check_eval_frame.py
 +++ b/scripts/check_eval_frame.py
 @@ -227,7 +227,7 @@ def main():
@@ -10837,6 +10837,174 @@ index c82d303..0f8e658 100644
          check('_exit(eval_sub_top(' in text
                and '_exit(exec_cmd_top(' in text
                and '_exit(exec_andor_top(' in text,
+-- 
+2.53.0
+
+
+From ca4dfc73b32c8ff951ca14c74d593c26b4a985d7 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Thu, 10 Dec 2026 17:45:47 -0600
+Subject: [PATCH 69/70] A2-819: VR_MNTCK post-cutover bypass (K_CUTDONE pass)
+
+Post-cutover every MLI ONLINE returns CSEG_NODEV (A2-807), the
+MC_CB name cache is flushed at VROOT mount and can never refill,
+and PRC_PFXSAVE holds the /MAUX/ boot prefix -- so the :flat
+walk always fails MLIE_NOVOL for /mnt paths (A2-818 spawn_ext
+rc126). Pass when K_CUTDONE is set, mirroring the segment-caller
+bypass (merged clc/rts); CSEG_VPROBE still NOVOLs unmounted
+paths downstream. Pre-cutover unchanged (K_CUTDONE=0 falls
+through). LSEG budget: bypass merged (-2 B) and MC_FLUSH
+inlined at its sole call site + routine shed (-4 B).
+---
+ src/kernel/loopseg.s | 18 +++++++++---------
+ src/kernel/procdev.s |  3 ++-
+ 2 files changed, 11 insertions(+), 10 deletions(-)
+
+diff --git a/src/kernel/loopseg.s b/src/kernel/loopseg.s
+index 14c00dfe..31106d5f 100644
+--- a/src/kernel/loopseg.s
++++ b/src/kernel/loopseg.s
+@@ -912,7 +912,7 @@ LP_2IMGP    lda   LP_IDX0
+ * IN:  VR_N = bytes of "/mnt"; PRC_PATH_DST names the slot.
+ * OUT: carry clear = pass; carry set = refused, error posted.
+ * KEEPS VR_N. Clobbers A, X, Y, P_PTR1/2, VR_START/END/LEN.
+-* LSEG, not KSEG: the segment has 18 B free, this is main RAM.
++* LSEG, not KSEG: the segment has 11 B free, this is main RAM.
+ * Stub twin: procdevs.s (clc, rts) for every image without one.
+ *---------------------------------------------------------------
+ MC_T        ds    1                 ;one folded character
+@@ -923,10 +923,13 @@ MC_CN       ds    1                 ;cached name length, 0 none
+ MC_CB       ds    15                ;...its name, 7-bit
+ 
+ VR_MNTCK    lda   RDLCBNK2          ;bit 7: the segment's bank
+-            bpl   :flat
+-            clc                     ;a segment caller: pass
+-            rts
+-:flat       lda   VR_N
++            bmi   :xpass            ;a segment caller: pass
++            lda   K_CUTDONE         ;A2-819: post-cutover ONLINE
++            beq   :go               ;below is dead by design --
++:xpass      clc                     ;CSEG_NODEV (A2-807) always
++            rts                     ;, cache never refills. Pass
++:go         lda   VR_N              ;CSEG_VPROBE still NOVOLs
++                                  ;unmounted paths downstream.
+             clc
+             adc   PRC_PATH_DST
+             adc   #2
+@@ -1028,7 +1031,7 @@ MC_CMP      cmp   VR_LEN
+ *-- (MC_CMP with A = 0 never matches: VR_LEN is 1-15 here.)
+ *-- MC_KEEP -- remember NAME (folded) as the last volume the
+ *-- ON_LINE walk found. A POSITIVE cache only: a miss is never
+-*-- stored. Dropped by MC_FLUSH -- mount, umount and a loop
++*-- stored. Dropped by mount stz MC_CN -- mount, umount, loop
+ *-- attach/detach (every SYS_VROOT op: VR_OTHER) -- and
+ *-- by every `bye` (this segment is reloaded). Not covered, and
+ *-- named: a swapped removable medium keeps its old name
+@@ -1046,9 +1049,6 @@ MC_KEEP     ldx   VR_START
+             sty   MC_CN
+             rts
+ 
+-MC_FLUSH    stz   MC_CN
+-            rts
+-
+ *---------------------------------------------------------------
+ * LP_OP45 -- SYS_VROOT ops 4 and 5 arrive here with the user's
+ * path already copied RAW into slot 0 (PRC_ABSPATH has joined it
+diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
+index d9db1309..34a08d2a 100644
+--- a/src/kernel/procdev.s
++++ b/src/kernel/procdev.s
+@@ -1335,7 +1335,8 @@ VR_OTHER
+ :perr4      rts
+ :bad        lda   #ERR_INVAL
+             jmp   PRC_FAIL_A
+-:mount      jsr   MC_FLUSH          ;VR_MNTCK's name cache
++:mount      stz   MC_CN             ;name cache flush (A2-819:
++                                  ;inlined MC_FLUSH here)
+             ldx   RD_DEVCNT
+ :fu         jsr   PDL_ONE
+             pha
+-- 
+2.53.0
+
+
+From 6d0e62ef58cd05f4099ee609afa2f19779e5745f Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Thu, 10 Dec 2026 17:55:24 -0600
+Subject: [PATCH 70/70] A2-819: regenerate KLEDGER-TABLE (LSEG 2046 B)
+
+---
+ docs/KLEDGER-TABLE.md | 17 ++++++++---------
+ 1 file changed, 8 insertions(+), 9 deletions(-)
+
+diff --git a/docs/KLEDGER-TABLE.md b/docs/KLEDGER-TABLE.md
+index 18bb70f6..b6db9617 100644
+--- a/docs/KLEDGER-TABLE.md
++++ b/docs/KLEDGER-TABLE.md
+@@ -3,7 +3,7 @@
+ GENERATED by `make kledger` (scripts/kledger.py).  Do not edit: `make check-kledger` regenerates it and fails on any difference.
+ A kernel change regenerates it with one command and the diff rides in the commit.
+ 
+-Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 34433 listing rows.  Every emitted byte is attributed; the sums below equal the files on disk (scripts/kledger.py header: the exhaustiveness contract).
++Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 34434 listing rows.  Every emitted byte is attributed; the sums below equal the files on disk (scripts/kledger.py header: the exhaustiveness contract).
+ 
+ ## Sections
+ 
+@@ -12,8 +12,8 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 34433 listing rows.  Ev
+ | flat | 34794 | MAUXPLAY.SYSTEM |
+ | kseg | 3071 | MAUXPLAY_KSEG (3072 B, 256-padded) |
+ | cseg | 768 | MAUXPLAY_CSEG (768 B, 256-padded) |
+-| lseg | 2045 | MAUXPLAY_LSEG (2048 B, 256-padded) |
+-| total | 40678 | |
++| lseg | 2046 | MAUXPLAY_LSEG (2048 B, 256-padded) |
++| total | 40679 | |
+ 
+ ## Section flat: 34794 B
+ 
+@@ -1389,13 +1389,13 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 34433 listing rows.  Ev
+ | 1 | src/kernel/cutseg.s | CSEG_TAIL_HI | data |
+ | 1 | src/kernel/cutseg.s | CSEG_TAIL_LO | data |
+ 
+-## Section lseg: 2045 B
++## Section lseg: 2046 B
+ 
+ ### by kind
+ 
+ | kind | bytes | share |
+ |---|---:|---:|
+-| code | 1969 | 96.3% |
++| code | 1970 | 96.3% |
+ | data | 22 | 1.1% |
+ | storage | 54 | 2.6% |
+ | pad | 0 | 0.0% |
+@@ -1404,13 +1404,13 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 34433 listing rows.  Ev
+ 
+ | family | members | bytes | share |
+ |---|---|---:|---:|
+-| other kernel | every other src/kernel module | 2045 | 100.0% |
++| other kernel | every other src/kernel module | 2046 | 100.0% |
+ 
+ ### by module
+ 
+ | module | bytes | code | data | storage | pad |
+ |---|---:|---:|---:|---:|---:|
+-| src/kernel/loopseg.s | 2045 | 1969 | 22 | 54 | 0 |
++| src/kernel/loopseg.s | 2046 | 1970 | 22 | 54 | 0 |
+ 
+ ### by label (listing order)
+ 
+@@ -1473,10 +1473,9 @@ Source: build/MAUXPLAY.SYSTEM_Output.txt (merlin32 -v1), 34433 listing rows.  Ev
+ | 1 | src/kernel/loopseg.s | MC_PASS | storage |
+ | 1 | src/kernel/loopseg.s | MC_CN | storage |
+ | 15 | src/kernel/loopseg.s | MC_CB | storage |
+-| 169 | src/kernel/loopseg.s | VR_MNTCK | code |
++| 174 | src/kernel/loopseg.s | VR_MNTCK | code |
+ | 40 | src/kernel/loopseg.s | MC_CMP | code |
+ | 25 | src/kernel/loopseg.s | MC_KEEP | code |
+-| 4 | src/kernel/loopseg.s | MC_FLUSH | code |
+ | 16 | src/kernel/loopseg.s | LP_OP45 | code |
+ | 177 | src/kernel/loopseg.s | LP_CLASS | code |
+ 
 -- 
 2.53.0
 
