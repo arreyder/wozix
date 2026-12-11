@@ -321,7 +321,14 @@ static void check_perms(void)
     who(BOB);
     CHECK((ref = opn("/pub/f", 1)) >= 1, "perm: group reads 0640");
     byref(0xCC, 1, ref);
-    CHECK(opn("/pub/f", 0) == -0x4E, "perm: group may not write 0640");
+    CHECK((ref = opn("/pub/f", 0)) >= 1 && io(0xCB, ref, BUF, 1, &done) == 0x4E,
+          "perm: group may not write 0640 (the open is for either)");
+    byref(0xCC, 1, ref);
+    CHECK(opn("/pub/f", 0) >= 1 && opn("/pub/f", 0) >= 1, "perm: open twice");
+    byref(0xCC, 1, 0);
+    mainm[KB_ROI] = KB_OFTF_AP;
+    CHECK(op("/pub/f") == -0x4E, "perm: append intent is for writing");
+    mainm[KB_ROI] = 0;
     who(CAROL);
     CHECK(opn("/pub/f", 1) == -0x4E, "perm: other may not read 0640");
     CHECK(opn("/pub/g", 1) >= 1, "perm: other reads 0604");
@@ -355,7 +362,8 @@ static void check_perms(void)
     CHECK((ref = opn("/pub/d/x", 1)) >= 1, "perm: root walks d");
     byref(0xCC, 1, ref);
     who(BOB);
-    CHECK(opn("/pub/d/x", 1) == -0x4E, "perm: no search on d (cache)");
+    CHECK(opn("/pub/d/x", 1) == -0x4E && opn("/pub/d/x", 0) == -0x4E,
+          "perm: no search on d (cache)");
     CHECK(gfi("/pub/d/x") == 0x4E, "perm: no search on d (info)");
     who(ALICE);
     CHECK((ref = opn("/pub/d/x", 1)) >= 1, "perm: its owner walks d");
@@ -414,7 +422,12 @@ static void check_perms(void)
     who(ALICE);
     CHECK(setattr("/pub/f", 1, 0660, 0, 0) == 0, "perm: alice chmods her own");
     CHECK(setattr("/pub/f", 2, 0, 1001, 0) == 0x4E, "perm: alice cannot give it away");
-    CHECK(setattr("/pub/f", 4, 0, 0, 100) == 0x4E, "perm: nor chgrp, to any group");
+    CHECK(setattr("/pub/f", 4, 0, 0, 100) == 0 && owner_is("/pub/f", 1000, 100),
+          "perm: but a gid (the aux type) is its owner's to set");
+    CHECK(setattr("/pub/f", 6, 0, 1000, 100) == 0x4E, "perm: with a uid, root's");
+    who(BOB);
+    CHECK(setattr("/pub/f", 4, 0, 0, 100) == 0x4E, "perm: and not another's");
+    who(ALICE);
     who(ROOT);
     CHECK(setattr("/pub/f", 2, 0, 1001, 0) == 0 && owner_is("/pub/f", 1001, 100),
           "perm: root gives it away");
@@ -630,8 +643,6 @@ int main(int argc, char **argv)
           "date conversion: %04x %02u:%02u", g16(PARMS + 10),
           mainm[PARMS + 13], mainm[PARMS + 12]);
     mainm[KB_ROI] = 0;
-    CHECK(op("/tmp/prog") == -0x4E, "open a read-only file for writing");
-    mainm[KB_ROI] = KB_OFTF_RO;
     ref = op("/tmp/prog");
     CHECK(io(0xCB, ref, BUF, 1, &done) == 0x4E, "write to read only");
     CHECK(mli_path(0xC1, 1, "/tmp/prog") == 0x4E, "destroy read only");

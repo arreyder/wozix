@@ -7,8 +7,9 @@
 #   /etc   rc, rc.conf, motd, passwd, group, hosts, inetd.conf
 #   users  root (password "root") and apple, uid 1000 (password "apple"); the
 #          console still boots to root's msh. /tmp is 1777, /root 0700,
-#          /home/apple apple's, su and passwd are set-user-ID root, login and
-#          chpasswd are root's alone (A2-893)
+#          /home/apple apple's, su and passwd are set-user-ID root, login,
+#          chpasswd, bye, shutdown, mount, umount and fsck are root's alone
+#          (A2-893)
 #   /usr   the release manual pages
 # It boots to /bin/msh. Needs os/maux/build.sh patched to have run.
 set -euo pipefail
@@ -113,4 +114,5 @@ A2M="$ROOT/build/tools/a2minix"
 "$A2M" chmod "$OUT" /bin/passwd 4755
 "$A2M" chmod "$OUT" /bin/login 0700
 "$A2M" chmod "$OUT" /bin/chpasswd 0700
+for t in bye shutdown mount umount fsck; do "$A2M" chmod "$OUT" /bin/$t 0700; done
 echo "tools in /bin: $("$A2M" ls "$OUT" /bin | wc -l)"

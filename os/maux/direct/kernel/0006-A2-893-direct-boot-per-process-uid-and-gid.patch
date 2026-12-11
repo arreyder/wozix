@@ -6,19 +6,20 @@ Subject: [PATCH] A2-893: direct boot: per-process uid and gid
 SYS_CRED (36) reads the caller's uid (two bytes) and gid and sets them: root
 may set anything, anyone else only what it has (ERR_PERM, $F1). A child has
 its parent's pair from spawn and fork; pid 1 starts as 0/0. The loader's
-set-user-ID pair (K_SUID, written by the VFS bank) replaces the inherited one
-for that spawner's child and is cleared when a spawn starts.
+set-user-ID uid (K_SUID, written by the VFS bank) replaces the inherited one
+for that spawner's child and is cleared when a spawn starts. kill needs
+the caller to be root or the target's user (ERR_PERM).
 
 Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
 ---
- inc/errno.spawn.equ     |  5 +++
- inc/kdisp.equ           |  2 +-
- inc/sc.proc.equ         | 11 +++++
- src/kernel/kdisp.s      |  3 ++
- src/kernel/process2.s   |  4 ++
- src/kernel/procfork.s   |  3 ++
- src/kernel/procspawn2.s | 97 +++++++++++++++++++++++++++++++++++++++++
- 7 files changed, 124 insertions(+), 1 deletion(-)
+ inc/errno.spawn.equ     |   5 ++
+ inc/kdisp.equ           |   2 +-
+ inc/sc.proc.equ         |  11 ++++
+ src/kernel/kdisp.s      |   3 ++
+ src/kernel/process2.s   |   4 ++
+ src/kernel/procfork.s   |   3 ++
+ src/kernel/procspawn2.s | 112 +++++++++++++++++++++++++++++++++++++++-
+ 7 files changed, 138 insertions(+), 2 deletions(-)
 
 diff --git a/inc/errno.spawn.equ b/inc/errno.spawn.equ
 index c85f118..9e1bc90 100644
@@ -126,10 +127,39 @@ index dc975ea..9425f34 100644
  *-- cwd is per-process state that a child inherits, same as
  *-- spawn (a `cd` in the shell moves everything it forks after).
 diff --git a/src/kernel/procspawn2.s b/src/kernel/procspawn2.s
-index 9c1ecb8..247f773 100644
+index 9c1ecb8..d3cb495 100644
 --- a/src/kernel/procspawn2.s
 +++ b/src/kernel/procspawn2.s
-@@ -996,3 +996,100 @@ PRC_KILL
+@@ -904,7 +904,18 @@ PRC_KILL
+             lda   K_PCB_SCRATCH+3 ;parent pid
+             beq   :roottier       ;boot process: refuse
+             sta   PRC_KILL_PAR
+-            lda   PRC_PARM+1      ;signo 0: probe only -- the
++            ldx   K_CURPID        ;A2-893: root signals anyone,
++            lda   K_UID_LO,x      ;anyone else only its own user's
++            ora   K_UID_HI,x
++            beq   :permok
++            ldy   PRC_PARM+0
++            lda   K_UID_LO,y
++            cmp   K_UID_LO,x
++            bne   :noperm
++            lda   K_UID_HI,y
++            cmp   K_UID_HI,x
++            bne   :noperm
++:permok     lda   PRC_PARM+1      ;signo 0: probe only -- the
+             beq   :probed         ;pid just proved live
+ *-- DELIVERY (docs/SIGNALS.md): the TARGET's disposition rules,
+ *-- except 9, which force-kills unconditionally (V7: SIGKILL
+@@ -936,6 +947,8 @@ PRC_KILL
+ :probed     jmp   PRC_RET_OK0
+ :nosuch     lda   #ERR_SRCH
+             jmp   PRC_FAIL_A
++:noperm     lda   #ERR_PERM
++            jmp   PRC_FAIL_A
+ :roottier   lda   #ERR_INVAL
+             jmp   PRC_FAIL_A
+ *-- kill(self) is exit(STATUS_INTR): PRC_EXIT's own tail,
+@@ -996,3 +1009,100 @@ PRC_KILL
              rts
  
  PRC_KILL_PAR ds 1

@@ -26,7 +26,8 @@ with open(sys.argv[2], 'w') as out:
 if len(sys.argv) > 3:
     # name in the C header: symbol in the kernel listing
     PD = [('KB_SUID', 'K_SUID'), ('KB_ROI', 'PRC_ROI'),
-          ('KB_LOADER', 'PML_OPN_PARMS'), ('KB_OFTF_RO', 'OFTF_RO')]
+          ('KB_LOADER', 'PML_OPN_PARMS'), ('KB_OFTF_RO', 'OFTF_RO'),
+          ('KB_OFTF_AP', 'OFTF_AP')]
     val = {}
     for kb, n in PD:
         m = re.search(r'^\s+' + n + r'\s+=\s+(\$[0-9A-Fa-f]+)\s*$', text, re.M)

@@ -23,8 +23,10 @@
 #ifndef PWDB_FILE
 #define PWDB_FILE "/etc/passwd"
 #endif
+#ifndef PWDB_LOCK
 #define PWDB_LOCK PWDB_FILE ".lock"
 #define PWDB_NEW  PWDB_FILE ".new"
+#endif
 #define PWDB_MAX  2000                  /* a file larger than this is refused */
 
 struct pwdb_ent {
@@ -37,10 +39,10 @@ struct pwdb_ent {
 };
 
 static char pwdb_buf[PWDB_MAX + 64];
-static int pwdb_len;
+static __attribute__((unused)) int pwdb_len;
 
 /* the file into pwdb_buf: 0, or -1 (-2 when it is too big to be edited) */
-static int pwdb_load(void)
+static __attribute__((unused)) int pwdb_load(void)
 {
     int fd = open(PWDB_FILE, O_RDONLY), n, got;
 
@@ -61,7 +63,7 @@ static int pwdb_load(void)
     return 0;
 }
 
-static void pwdb_copy(char *dst, int cap, const char *src, int len)
+static __attribute__((unused)) void pwdb_copy(char *dst, int cap, const char *src, int len)
 {
     int i;
 
@@ -70,7 +72,7 @@ static void pwdb_copy(char *dst, int cap, const char *src, int len)
     dst[i] = 0;
 }
 
-static unsigned pwdb_num(const char *p, int len)
+static __attribute__((unused)) unsigned pwdb_num(const char *p, int len)
 {
     unsigned v = 0;
     int i;
@@ -83,7 +85,7 @@ static unsigned pwdb_num(const char *p, int len)
 /* The entry on the line at off, or its absence: returns the offset after the
  * line, or -1 at the end of the file. *ok is 0 for a comment or a damaged
  * line (fewer than 7 fields). */
-static int pwdb_line(int off, struct pwdb_ent *e, int *ok)
+static __attribute__((unused)) int pwdb_line(int off, struct pwdb_ent *e, int *ok)
 {
     int f[8], nf = 0, end = off, i;
 
@@ -112,7 +114,7 @@ static int pwdb_line(int off, struct pwdb_ent *e, int *ok)
 }
 
 /* the entry named `name` in the loaded file: 0, or -1 */
-static int pwdb_find(const char *name, struct pwdb_ent *e)
+static __attribute__((unused)) int pwdb_find(const char *name, struct pwdb_ent *e)
 {
     int off = 0, ok;
 
@@ -126,7 +128,7 @@ static int pwdb_find(const char *name, struct pwdb_ent *e)
 
 /* -- the update: lock, whole new file, rename ---------------------------- */
 
-static int pwdb_lock(void)
+static __attribute__((unused)) int pwdb_lock(void)
 {
     int tries, fd;
 
@@ -143,12 +145,12 @@ static int pwdb_lock(void)
     return -2;                          /* held, or left behind */
 }
 
-static void pwdb_unlock(void) { unlink(PWDB_LOCK); }
+static __attribute__((unused)) void pwdb_unlock(void) { unlink(PWDB_LOCK); }
 
 /* Set the second field of `name` to `field` ("" for no password) in the file
  * as it is under the lock. 0, -1 no such user or unreadable, -2 the file or
  * the lock is in the way, -3 it cannot be written. */
-static int pwdb_set_hash(const char *name, const char *field)
+static __attribute__((unused)) int pwdb_set_hash(const char *name, const char *field)
 {
     struct pwdb_ent e;
     int fd, r, flen = (int)strlen(field), n;
@@ -197,7 +199,7 @@ static int pwdb_set_hash(const char *name, const char *field)
 /* Read a line of at most max-1 characters into buf, without its newline,
  * with the terminal's echo off if echo is 0 and fd 0 is a terminal. 0, or
  * -1 at end of file. A line longer than the buffer is cut, not split. */
-static int pw_readline(char *buf, int max, int echo)
+static __attribute__((unused)) int pw_readline(char *buf, int max, int echo)
 {
     struct termios saved, quiet;
     int tty = isatty(0) && tcgetattr(0, &saved) == 0, n = 0, got, prev = 1;

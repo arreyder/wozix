@@ -43,15 +43,19 @@ static void report(int good, const char *name)
     tf_nl(1);
 }
 
-/* an open for reading or writing: 1 if it worked, else 0 with errno */
-static int can_open(const char *path, int write)
+/* an open for reading, or for writing and a byte written (a ProDOS open is
+ * for either, so a write is refused at the write if the file can be read):
+ * 1 if it worked, else 0 with errno */
+static int can_open(const char *path, int wr)
 {
-    int fd = open(path, write ? O_WRONLY : O_RDONLY);
+    int fd = open(path, wr ? O_WRONLY : O_RDONLY), ok = 1;
 
     if (fd < 0)
         return 0;
+    if (wr && write(fd, "x", 1) != 1)
+        ok = 0;
     close(fd);
-    return 1;
+    return ok;
 }
 
 /* v in decimal into dst (at most 5 digits) */
@@ -139,6 +143,21 @@ static void as_user(unsigned uid, unsigned gid)
     report(setgid(0) == -1 && errno == EPERM, "setgid(0) is refused");
     report(getuid() == uid && getgid() == gid, "and nothing changed");
 
+    /* root's process (credtest's parent) is not theirs to signal */
+    report(kill(getppid(), 0) == -1 && errno == EPERM, "kill: not root's process");
+    report(kill(getpid(), 0) == 0, "kill: but their own");
+
+    /* a child has its parent's ids, from fork and from spawn */
+    {
+        pid_t kid = fork();
+        int status = -1;
+
+        if (kid == 0)
+            _exit(getuid() == uid && getgid() == gid ? 0 : 1);
+        report(kid > 0 && waitpid(kid, &status, 0) == kid &&
+               ((status >> 8) & 0xFF) == 0, "a forked child has the same uid and gid");
+    }
+
     /* rw- r-- r-- */
     report(can_open("/tmp/ct/rw644", 0), "0644: read");
     report(can_open("/tmp/ct/rw644", 1) == owner, "0644: write only for the owner");
@@ -208,6 +227,17 @@ static void as_user(unsigned uid, unsigned gid)
         report(denied(), "chmod: EACCES");
     report(chown("/tmp/ct/rw644", (uid_t)uid, (gid_t)gid) == -1 && denied(),
            "chown: nobody but root");
+    {                                   /* the gid is the aux type: its owner's */
+        struct maux_vsetattr a;
+
+        a.path = "/tmp/ct/rw644";
+        a.mask = VSA_M_GID;
+        a.mode = 0;
+        a.uid = 0;
+        a.gid = 100;
+        a.mtime = 0;
+        report((maux_vsetattr(&a) == 0) == owner, "the gid (aux type): only the owner's");
+    }
 }
 
 int main(int argc, char **argv)

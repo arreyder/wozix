@@ -5,3 +5,4 @@
 #define KB_ROI     0x2D88U
 #define KB_LOADER  0x2E83U
 #define KB_OFTF_RO 0x80U
+#define KB_OFTF_AP 0x20U

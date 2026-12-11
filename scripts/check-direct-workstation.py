@@ -278,7 +278,7 @@ st, sc = run(disk, '--save', saved, *typed(
     'su', 'root',
     '(id; touch /root/y; echo st=$?) >>/tmp/log 2>&1; exit',
     '(id; echo back) >>/tmp/log 2>&1',
-    '(login; echo lg=$?; chpasswd apple x; echo cp=$?) >>/tmp/log 2>&1',
+    '(login; echo lg=$?; chpasswd apple x; echo cp=$?; bye; echo bye=$?) >>/tmp/log 2>&1',
     'passwd', 'apple', 'n3wpass', 'n3wpass',
     'exit',
     'echo E""ND3'), '--until', 'END3')
@@ -291,8 +291,8 @@ check('st=1' in log, 'apple cannot create a file in /root (0700)', log)
 check(log[log.index('st=1') + 1:][:3] ==
       ['uid=0(root) gid=0(root) groups=0(root)', 'st=0', who],
       "su, with root's password: a root shell that can; exit: apple again", log)
-check('lg=126' in log and 'cp=126' in log,
-      "apple cannot run login or chpasswd (0700, root's)", log)
+check('lg=126' in log and 'cp=126' in log and 'bye=126' in log,
+      "apple cannot run login, chpasswd or bye (0700, root's)", log)
 check(any('password updated' in l for l in sc), 'passwd: updated', sc)
 new_apple = passwd_of(saved, 'apple')
 check(new_apple and pw_ok(new_apple, 'n3wpass') and not pw_ok(new_apple, 'apple')

@@ -8,8 +8,8 @@
  * The hash is Davies-Meyer over XTEA: the 64-bit state is encrypted under the
  * 128-bit block (12 password characters, then the salt) and XORed back in,
  * for every block of the password, PW_ROUNDS times (the round number goes
- * into the key). It is a few hundred thousand cycles on a 65C02, small, and
- * salted, so equal passwords differ and a table of hashes is no use; it is
+ * into the key). It is some 80,000 cycles for each 8 rounds on a 65C02 (about
+ * 0.6 s for a password), small, and salted, so equal passwords differ and a table of hashes is no use; it is
  * not a defence against a fast offline guess of a short password, which is
  * what a hash readable in /etc/passwd allows. scripts/a2pw.py is the same
  * function in Python (the card is seeded with it); pwhash_host_test.c holds
@@ -19,7 +19,7 @@
 
 #include <stdint.h>
 
-#define PW_ROUNDS  8
+#define PW_ROUNDS  64
 #define PW_MAXLEN  24                   /* characters used: two blocks */
 #define PW_FIELD   17                   /* the field and its NUL */
 

@@ -66,6 +66,9 @@ echo "== direct: COPYOUT_ENTRY (a2emu65) =="
 python3 -I -B scripts/test-copyout.py build/direct/maux/build/MAUXPLAY.SYSTEM \
     build/direct/obj/kbind.inc
 
+echo "== direct: the password hash and /etc/passwd updates (A2-893) =="
+scripts/test-multiuser-host.sh
+
 echo "== direct: bye / reboot teardown =="
 python3 -I -B scripts/check-direct-reboot.py build/direct/obj \
     build/direct/maux/build/MAUXPLAY.SYSTEM \

@@ -219,11 +219,14 @@ static uint8_t is_root(const char *path) { return path[0] == '/' && !path[1]; }
 /* Whether the caller may do `want` to the file in node: 0, or E_ACCESS.
  * want 1 search or run, 2 write (a file with no write bit at all stays
  * write-protected, root too, as under ProDOS), 4 read, 8 own it (root does),
- * 0 nothing asked. */
+ * 16 read or write (a ProDOS open: it is for both, and each read and write
+ * asks again), 0 nothing asked. */
 static NOINLINE uint8_t allowed(uint8_t want)
 {
     if (want == 8)
         return mx_uid && node.uid != mx_uid ? E_ACCESS : 0;
+    if (want == 16)
+        return mx_perm(&node, 4) && mx_perm(&node, 2) ? E_ACCESS : 0;
     if (want == 2 && !(node.mode & 0222))
         return E_ACCESS;
     return want && mx_perm(&node, want) ? E_ACCESS : 0;
@@ -415,10 +418,11 @@ static uint8_t do_open(void)
     uint8_t i, e, want = 1, intent = 0, run = parms == KB_LOADER;
 
     /* the kernel's own open of a program asks to run it; else it is what the
-     * caller opened it for (the kernel keeps that in PRC_ROI): read or write */
+     * caller opened it for (the kernel keeps that in PRC_ROI): read, append,
+     * or either (ProDOS has no write-only: each read and write asks again) */
     if (!run) {
         pd_cin(&intent, KB_ROI, 1);
-        want = intent & KB_OFTF_RO ? 4 : 2;
+        want = intent & KB_OFTF_RO ? 4 : intent & KB_OFTF_AP ? 2 : 16;
     }
     e = named(1, want);
     if (e)
@@ -761,8 +765,9 @@ static uint8_t do_setattr(void)
     e = named(1, 8);                    /* chmod: its owner */
     if (e)
         return e;
-    if (mx_uid && arg[3] & (MX_SA_UID | MX_SA_GID))
-        return E_ACCESS;                /* chown and chgrp: root */
+    if (mx_uid && arg[3] & MX_SA_UID)
+        return E_ACCESS;                /* chown: root. (A file's gid is also its
+                                         * aux type, so its owner may set that.) */
     return commit(mx_setattr(&pd.fs, path1, arg[3], rd16(arg + 4),
                              rd16(arg + 6), rd16(arg + 8),
                              (uint32_t)rd16(arg + 10) |
