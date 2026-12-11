@@ -520,7 +520,17 @@ extern const u8 __maux_lc_sig_ref[8];
 static const char *self_path = "/bin/msh";
 static NOINLINE void maux_lc_reload(void)
 {
-    int fd = open(self_path, O_RDONLY);
+    /* A2-837: resolve self via PATH (find_cmd), not bare /bin/msh.
+     * Post-cutover /bin/msh boot-prefixes to the retired ProDOS
+     * volume and fails, killing every fork child (subst empty,
+     * rc=126) -- and msh_fork reloads LC in EVERY child. PATH is
+     * /mnt/MINIX/bin post-cutover, /bin pre-cutover; the sig check
+     * below still pins the exact running build. */
+    static char lc_self_path[64];
+    const char *sp = self_path;
+    int fd;
+    if (find_cmd("msh", lc_self_path)) sp = lc_self_path;
+    fd = open(sp, O_RDONLY);
     u16 rem = (u16)__maux_lc_size, off = 0;
     u8 *dst = (u8 *)__maux_lc_vma, i;
     volatile u8 *lc = (volatile u8 *)0xC08B;
@@ -1659,14 +1669,8 @@ static LC_CODE void hist_add(const char *ln)
     hist[hcnt++] = xstrdup(ln);
 }
 
-static struct { const char *pfx; u8 pl, nm; char m[20]; } tctx;
-static NOINLINE void tab_cb(const char *nm)
-{
-    if (!strncmp(nm, tctx.pfx, tctx.pl)) {
-        if (!tctx.nm) { u16 l = (u16)strlen(nm); if (l > 19) l = 19; memcpy(tctx.m, nm, l); tctx.m[l] = 0; }
-        ++tctx.nm;
-    }
-}
+/* A2-837: TAB completion (tab_cb/tctx) removed for BIN+LC budget;
+ * history arrows and line editing remain. TAB is now ignored. */
 
 #ifdef MSH_HOST
 static struct termios saved_t;
@@ -1702,20 +1706,7 @@ static LC_CODE int read_line_ed(const char *pr)
         if (c == '\r' || c == '\n') { outn(1, "\n", 1); break; }
         if (c == 4 && !ed_len) { tty_raw(0); return -1; }
         if (c == 3) { outn(1, "^C\n", 3); ed_len = 0; line_buf[0] = 0; break; }
-        if (c == '\t') {
-            u8 st = ed_len;
-            while (st > 0 && line_buf[st - 1] != ' ' && line_buf[st - 1] != '/') --st;
-            tctx.pfx = line_buf + st; tctx.pl = (u8)(ed_len - st); tctx.nm = 0;
-            dir_walk(".", tab_cb);
-            if (tctx.nm == 1) {
-                u8 ins = (u8)(strlen(tctx.m) - tctx.pl);
-                if (ins && (u16)ed_len + ins < MAX_LINE - 1) {
-                    memcpy(line_buf + ed_len, tctx.m + tctx.pl, ins);
-                    outn(1, tctx.m + tctx.pl, ins);
-                    ed_len = (u8)(ed_len + ins); line_buf[ed_len] = 0;
-                }
-            }
-        } else if (c == 8 || c == 127) {
+        if (c == 8 || c == 127) {
             if (ed_len) { line_buf[--ed_len] = 0; ed_erase(1); }
         } else if (c == 21) { ed_erase(ed_len); ed_len = 0; line_buf[0] = 0; }
         else if (c == 27) {
