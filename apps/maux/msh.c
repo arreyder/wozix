@@ -26,6 +26,52 @@ extern unsigned char maux_path[];
 
 extern char **environ;
 
+#ifndef MSH_HOST
+/* A2-829: never free. The target allocator's FreeChunk::remove splices
+ * the free list through chunk link fields; one corrupted link (bad free
+ * or buffer overrun upstream) makes the splice write chunk pointers
+ * over live code -- in the A2-828 boot2 trace it overwrote sb_s's tail
+ * at $4CC8 in the child bank, the wild-return deaths. msh is a
+ * short-lived shell: leak instead of freeing. malloc-only growth is
+ * bounded by the heap limit and xmalloc aborts cleanly on exhaustion. */
+/* Bump allocator over the linker heap window: no free list, hence no
+ * FreeChunk splice can ever write through a corrupted link. free() is
+ * a no-op (leak); realloc copies. Size rides in a 2-byte header. */
+extern unsigned char __heap_start[];
+extern unsigned char __stack[];
+static unsigned char *msh_heap_cur;
+void *malloc(size_t n)
+{
+    unsigned char *p = msh_heap_cur ? msh_heap_cur : __heap_start;
+    unsigned char *hi = __stack - 0x800;
+    size_t want = ((n + 3) & ~(size_t)1) + 2;
+    if (p + want > hi) return 0;
+    msh_heap_cur = p + want;
+    p[0] = (unsigned char)want;
+    p[1] = (unsigned char)(want >> 8);
+    return p + 2;
+}
+void free(void *p) { (void)p; }
+void *realloc(void *p, size_t n)
+{
+    void *q = malloc(n);
+    size_t old;
+    if (!q) return 0;
+    if (p) {
+        old = (size_t)((unsigned char *)p)[-2] | ((size_t)((unsigned char *)p)[-1] << 8);
+        memcpy(q, p, old - 2 < n ? old - 2 : n);
+    }
+    return q;
+}
+void *calloc(size_t a, size_t b)
+{
+    size_t n = a * b;
+    void *p = malloc(n);
+    if (p) memset(p, 0, n);
+    return p;
+}
+#endif
+
 #ifdef __clang__
 #define NOINLINE __attribute__((noinline))
 #ifdef MSH_USE_LC
