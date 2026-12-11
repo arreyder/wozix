@@ -22,6 +22,7 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 . "$ROOT/scripts/lib/stage-preflight.sh"
+. "$ROOT/scripts/lib/emu-container.sh"
 stage_preflight_env "$ROOT" || exit 1
 
 export GOFLAGS="${GOFLAGS:--buildvcs=false}"
@@ -45,10 +46,7 @@ SLIP_PID=""
 WORK=""
 cleanup() {
     [[ -n $SLIP_PID ]] && kill "$SLIP_PID" 2>/dev/null || true
-    # Full runs only: sweep any MAME container this suite started.
-    if (( ! STAGE )); then
-        docker ps -q --filter ancestor=apple2-lab:dev 2>/dev/null | xargs -r docker kill >/dev/null 2>&1 || true
-    fi
+    emu_container_cleanup   # the MAME containers this run named
     sleep 0.3
 }
 trap cleanup EXIT INT TERM
@@ -119,7 +117,9 @@ guest_log() { # rundir guest-filename outfile
 
 run_boot() {
     local img=$1 out=$2 profile=$3 port=$4 keys=$5 sentinel=$6 secs=$7
-    scripts/emu-run.sh -i "$img" -o "$out" -p "$profile" -N host -P "$port" -d apple2ee \
+    local cname
+    emu_container_new cname
+    scripts/emu-run.sh -n "$cname" -i "$img" -o "$out" -p "$profile" -N host -P "$port" -d apple2ee \
         -t "$secs" -e A2_CAPS=off -e A2_KEY_DELAY=2400 -e A2_LIVE=1 -e "A2_KEYS=${keys}" \
         -e A2_SSC_FOLLOW_BAUD=2 \
         >"$out.emu.log" 2>&1 &
@@ -210,7 +210,7 @@ if [[ $nf -eq 0 ]]; then host_note "no-guest-FAIL-lines" PASS; else host_note "n
 
 cat "$SCORE"
 say "== MAME runs: $MAME_RUNS of 3 =="
-say "== containers left: $(docker ps -q --filter ancestor=apple2-lab:dev 2>/dev/null | wc -l) =="
+say "== containers left from this run: $(emu_container_left) =="
 say "== evidence: $WORK =="
 if ((fail == 0)); then
     say "test-pppnetd-mame: PASS ($pass checks)"

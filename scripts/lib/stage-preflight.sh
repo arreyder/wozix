@@ -127,6 +127,28 @@ stage_preflight_seed_cache() {
     return 0
 }
 
+# stage_build_b59 B59WT PINFILE LOG
+#   Builds B59WT's Bank-59 image through its e2e stage. A2-875: that stage
+#   writes the image and then fails assembling its own loader (B59IMG
+#   overflows MAIN). The card needs only the image, so a failure is accepted
+#   when the image is the one pinned for this patch series; otherwise the
+#   image is removed, so a rerun cannot pick it up.
+stage_build_b59() {
+    _sp_bin="$1/build/m7e2e/bank59_vfs.bin"
+    if ( cd "$1" && GOFLAGS=-buildvcs=false bash scripts/test-m7-vfs-e2e.sh --stage-only ) >>"$3" 2>&1; then
+        return 0
+    fi
+    _sp_want=$(cat "$2" 2>/dev/null)
+    _sp_got=$(sha256sum "$_sp_bin" 2>/dev/null | cut -d' ' -f1)
+    if [ -n "$_sp_want" ] && [ "$_sp_got" = "$_sp_want" ]; then
+        echo "stage-preflight: e2e stage failed after writing the pinned Bank-59 image; continuing" >>"$3"
+        return 0
+    fi
+    rm -f "$_sp_bin"
+    echo "stage-preflight: Bank-59 build failed and left no pinned image (want ${_sp_want:-<no pin>}, got ${_sp_got:-<none>}; see $3)" >&2
+    return 1
+}
+
 # stage_make TARGET
 #   Runs make with TARGET resolved under the repo's build/ directory, i.e. the
 #   absolute spelling $(BIN) demands. One target per call: call it twice for
@@ -134,7 +156,7 @@ stage_preflight_seed_cache() {
 #   A2-640: -C into the root first, so an off-cwd caller cannot silently
 #   no-op: without a makefile GNU make treats an existing absolute target
 #   as up to date and the script would then validate stale binaries.
-#   A2-872: runs -j$(nproc); A2_MAKE_JOBS overrides.
+#   A2-872: runs in parallel, stage_jobs wide.
 stage_make() {
     [ -n "${STAGE_PREFLIGHT_ROOT:-}" ] || {
         echo "stage-preflight: call stage_preflight_env first" >&2
@@ -146,8 +168,16 @@ stage_make() {
         "$STAGE_PREFLIGHT_ROOT/build/$_sp_target" "$@"
 }
 
-# stage_jobs -- parallel make width (A2-872).
-stage_jobs() { echo "${A2_MAKE_JOBS:-$(nproc 2>/dev/null || echo 1)}"; }
+# stage_jobs -- parallel make width. A2-875: nproc-4, at least 1 and at most
+# 12, so cores stay free for MAME's serial pacing and the terminals.
+# A2_MAKE_JOBS overrides.
+stage_jobs() {
+    [ -n "${A2_MAKE_JOBS:-}" ] && { echo "$A2_MAKE_JOBS"; return; }
+    _sp_j=$(($(nproc 2>/dev/null || echo 1) - 4))
+    [ "$_sp_j" -ge 1 ] || _sp_j=1
+    [ "$_sp_j" -le 12 ] || _sp_j=12
+    echo "$_sp_j"
+}
 
 # stage_make_tools NAME...
 #   Builds build/bin/maux-llvm/NAME.bin for every NAME in one parallel make,

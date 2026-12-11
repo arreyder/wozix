@@ -84,6 +84,8 @@ echo "== host-scripts: vfs trampolines + df routing (A2-843) =="
 python3 -I -B scripts/check-vfs-tramp.py
 python3 -I -B scripts/check-df-vfs.py
 python3 -I -B scripts/check-vr-mnt.py
+echo "== host-scripts: lab hygiene (A2-875) =="
+sh scripts/test-lab-hygiene.sh
 echo "== host-scripts: cutover scratch verify (A2-872) =="
 python3 -I -B scripts/check-cseg-verify.py
 echo "== host-scripts: M7 Phase 5 script/checker contract (A2-845) =="

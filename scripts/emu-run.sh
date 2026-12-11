@@ -123,8 +123,9 @@ fi
 MAME_IMAGE="${MAME_IMAGE:-apple2-lab:dev}"
 set +e
 [[ $network == none || $network == host ]] || { echo "emu-run: network must be none or host" >&2; exit 2; }
-name_args=()
-[[ -n $cname ]] && name_args=(--name "$cname")
+# A2-875: always named, so a caller (or we, below) can stop exactly this one.
+cname=${cname:-a2emu-$$-$(date +%s)}
+name_args=(--name "$cname")
 mamecmd=(mame "$driver" -rompath "$ROMPATH" "${debugargs[@]}" "${slots[@]}" "${media[@]}"
   -video none -sound none "${timing[@]}" -skip_gameinfo -nomouse -cfg_directory "$(rel "$cfgdir")" -snapview native -snapsize 560x192
   -seconds_to_run "$secs" -snapshot_directory "$(rel "$out")" -snapname snap
@@ -157,6 +158,10 @@ timeout $((secs + 30)) docker run --rm "${name_args[@]}" --network "$network" "$
   "${mamecmd[@]}" >"$out/mame.log" 2>&1
 rc=$?
 set -e
+# timeout kills the docker client, which can leave MAME running
+if [[ $rc == 124 || $rc == 137 ]]; then
+  docker rm -f "$cname" >/dev/null 2>&1 || true
+fi
 png=$(find "$out" -name '*.png' | head -1)
 [[ -n $png && $png != "$out/snap.png" ]] && mv "$png" "$out/snap.png"
 find "$out" -mindepth 1 -type d -empty -delete

@@ -64,6 +64,7 @@ set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 . "$ROOT/scripts/lib/stage-preflight.sh"
+. "$ROOT/scripts/lib/emu-container.sh"
 stage_preflight_env "$ROOT" || exit 1
 
 export GOFLAGS="${GOFLAGS:--buildvcs=false}"
@@ -109,10 +110,7 @@ EMU_PID=""
 WORK=""
 cleanup() {
     [[ -n $EMU_PID ]] && kill "$EMU_PID" 2>/dev/null || true
-    # any MAME container this suite started
-    if command -v docker >/dev/null 2>&1; then
-        docker ps -q --filter ancestor=apple2-lab:dev 2>/dev/null | xargs -r docker kill >/dev/null 2>&1 || true
-    fi
+    emu_container_cleanup   # the MAME container this run named
 }
 trap cleanup EXIT INT TERM
 
@@ -408,10 +406,17 @@ say "  staged scripts validated (pre $SSZ B / post $PSSZ B, all markers, quotes/
     echo "# card:   $(stat -c %s "$CARD") B sha256 $CARDSHA"
     echo "# unit 1: ProDOS boot volume (card block 0; base: ${BASE_PO:-synthesized})"
     echo "# unit 2: Minix v2 RW copy at card block 65536 ($U2BYTES B sha256 $U2SHA)"
-    echo "# inputs: BASE_PO=${BASE_PO:-} MAUX_KERNEL_SYS=${MAUX_KERNEL_SYS:-} MAUX_KERNEL_NAME=$MAUX_KERNEL_NAME B59_BIN=${B59_BIN:-} MSH_BIN=${MSH_BIN:-}"
-    echo "#         VBOOT_BIN=${VBOOT_BIN:-} VRES_BIN=${VRES_BIN:-}"
-    echo "#         MINIX_ROOT_IMG=$MINIX_ROOT_IMG MINIX_EXTRA_TOOLS=${MINIX_EXTRA_TOOLS:-} MINIX_TOOL_PO=${MINIX_TOOL_PO:-}"
-    echo "#         M7_PHASE5_SELFMAKE=$M7_PHASE5_SELFMAKE SELFMAKE_DIR=$SELFMAKE_DIR"
+    # A2-875: every input, shell-quoted, so the card restages from this file
+    echo "# restage: (set -a; eval \"\$(sed -n 's/^# env //p' MANIFEST)\"; scripts/test-m7-phase5-mame.sh --stage-only)"
+    for v in BASE_PO MAUX_KERNEL_SYS MAUX_KERNEL_NAME CSEG_BIN KSEG_BIN B59_BIN \
+             VBOOT_BIN VRES_BIN MSH_BIN MINIX_ROOT_IMG MINIX_EXTRA_TOOLS \
+             MINIX_TOOL_PO M7_PHASE5_SELFMAKE SELFMAKE_DIR; do
+        printf '# env %s=%q\n' "$v" "${!v}"
+    done
+    for v in BASE_PO MAUX_KERNEL_SYS CSEG_BIN KSEG_BIN B59_BIN VBOOT_BIN \
+             VRES_BIN MSH_BIN MINIX_ROOT_IMG MINIX_TOOL_PO; do
+        [[ -z ${!v} ]] || printf '# sha256 %s %s\n' "$v" "$(sha256sum "${!v}" | cut -d' ' -f1)"
+    done
 } > "$OUT/manifest.txt"
 say "  manifest: $OUT/manifest.txt"
 [ "$FAILED" = 0 ] || { say "test-m7-phase5-mame: HOST verification FAILED"; exit 1; }
@@ -435,7 +440,8 @@ mkdir -p "$ROOT/build/emu"
 WORK=$(mktemp -d "$ROOT/build/emu/m7-phase5.XXXXXX")
 say "  scratch: $WORK"
 cp "$CARD" "$WORK/card.hdv"
-scripts/emu-run.sh -i "$WORK/card.hdv" -o "$WORK/run1" -p target -d apple2ee \
+emu_container_new CNAME
+scripts/emu-run.sh -n "$CNAME" -i "$WORK/card.hdv" -o "$WORK/run1" -p target -d apple2ee \
     -t "$SECS" -e A2_CAPS=off -e A2_KEY_DELAY=2400 -e A2_LIVE=1 \
     ${A2_BANKDUMPS:+-e "A2_BANKDUMPS=$A2_BANKDUMPS"} \
     ${A2_MEMDUMPS:+-m "$A2_MEMDUMPS"} \
@@ -481,8 +487,6 @@ if [[ -f $WORK/run1/disk.hdv ]]; then
     say "  post-run unit 2 extracted to $WORK/run1/unit2.img"
 fi
 say "== evidence: $WORK =="
-if command -v docker >/dev/null 2>&1; then
-    say "== containers left: $(docker ps -q --filter ancestor=apple2-lab:dev 2>/dev/null | wc -l) =="
-fi
+say "== containers left from this run: $(emu_container_left) =="
 say "== MAME runs: $MAME_RUNS of 2 =="
 say "test-m7-phase5-mame: live boot done; verify with scripts/check-m7-phase5-run.py $WORK/run1"

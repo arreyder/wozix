@@ -121,7 +121,7 @@ else
     say "  scratch already at this branch's b59 series ($(git -C "$B59WT" log --oneline -1))"
 fi
 if [ ! -f "$B59WT/build/m7e2e/bank59_vfs.bin" ]; then
-    ( cd "$B59WT" && GOFLAGS=-buildvcs=false bash scripts/test-m7-vfs-e2e.sh --stage-only ) >>"$LOG" 2>&1
+    stage_build_b59 "$B59WT" "$ROOT/os/maux/vfs/b59-patches/bank59_vfs.sha256" "$LOG"
 fi
 B59_IMAGE="${B59_IMAGE:-$B59WT/build/m7e2e/bank59_vfs.bin}"
 [ -f "$B59_IMAGE" ] || { say "  no Bank-59 image at $B59_IMAGE"; exit 1; }
