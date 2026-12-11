@@ -69,7 +69,17 @@ static NOINLINE char *xstrdup(const char *s) { return xstrndup(s, (u16)strlen(s)
 static NOINLINE u8 streq(const char *a, const char *b) { return (u8)(strcmp(a, b) == 0); }
 
 static void sb_init(SB *b) { b->d = 0; b->n = b->c = 0; }
+/* A2-821: sb_n can be entered frameless (sibling jmp) on the
+ * failed-open exit path; its epilogue then pops stack residue.
+ * sb_n is now a NOINLINE trampoline planting a real jsr frame
+ * over sb_n_impl (eval_str_top A2-809 pattern). */
+static NOINLINE void sb_n_impl(SB *b, const char *s, u16 n);
 static NOINLINE void sb_n(SB *b, const char *s, u16 n)
+{
+    sb_n_impl(b, s, n);
+    __asm__ volatile("" ::: "memory");
+}
+static NOINLINE void sb_n_impl(SB *b, const char *s, u16 n)
 {
     if (!n) return;
     if (b->n + n + 1 > b->c) {

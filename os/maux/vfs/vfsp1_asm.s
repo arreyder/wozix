@@ -153,12 +153,11 @@ up_sp_write:
         rts
 .endif
 up_args:
-        lda UP_BLK
-        sta sp_blk
-        lda UP_BLK+1
-        sta sp_blk+1
-        lda UP_BLK+2
-        sta sp_blk+2
+        ldx #2                  ; A2-821: block copy as a loop
+:       lda UP_BLK,x            ; (was 3x lda/sta pairs, 7 B shed
+        sta sp_blk,x            ; for the sp_go retry in spblk.s)
+        dex
+        bpl :-
         lda #<SP_BOUNCE
         sta sp_buf
         lda #>SP_BOUNCE
