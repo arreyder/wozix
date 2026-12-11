@@ -29,6 +29,10 @@
 --                   becomes 2; "end": stop when the run ends; "mark:N"
 --   A2_PROFILE_MEM  "io" (default): watch $C000-$C0FF; "zp": also $0000-$01FF;
 --                   "all": also $0000-$BFFF (slow, large traces)
+--   A2_BANKDUMPS    comma list of bank:start:len hex ranges of aux RAM
+--                   ($0200-$BFFF), written to bank<BB>_<SSSS>.bin when the
+--                   run ends. It moves the memory softswitches, so it never
+--                   runs for a live snapshot.
 --   A2_SSC_IRQ      "on": emu-run.sh sets the Super Serial Card's Interrupts
 --                   jumper via a MAME cfg file; the harness verifies it.
 --   A2_RW_BANKS     N: mask RamWorks bank numbers to N banks (test model)
@@ -74,6 +78,7 @@ local key_delay = tonumber(os.getenv("A2_KEY_DELAY") or "120")
 local post = tonumber(os.getenv("A2_POST_FRAMES") or "300")
 local mailbox = tonumber(os.getenv("A2_MAILBOX") or "0300", 16)
 local memdumps = os.getenv("A2_MEMDUMPS") or ""
+local bankdumps = os.getenv("A2_BANKDUMPS") or ""
 local mark_addr = tonumber(os.getenv("A2_MARK") or "037C", 16)
 -- The Lua API exposes no device clock; MAME 0.285 `-listxml apple2ee`
 -- reports maincpu clock="1021800" (the IIe's average rate, including the
@@ -238,7 +243,9 @@ if prof_path then
     -- global: a collected tap removes itself
     A2_PROF_STOP_TAP = mem:install_write_tap(mailbox + 4, mailbox + 4, "a2lab_prof_stop",
       function(offset, data, mask)
-        if (data & 0xff) == 2 and string.char(mem:read_u8(mailbox)) == "A" then prof_off() end
+        -- all four magic bytes: the maux kernel keeps argv strings here
+        if (data & 0xff) == 2 and mem:read_u8(mailbox) == 0x41 and mem:read_u8(mailbox + 1) == 0x32
+          and mem:read_u8(mailbox + 2) == 0x4c and mem:read_u8(mailbox + 3) == 0x42 then prof_off() end
       end)
   end
 end
@@ -463,7 +470,7 @@ end
 
 local complete = false
 
-local function capture()
+local function capture(final)
   if prof_path then pcall(prof_off) end
   if timeline then timeline:flush() end
   local lines = {}
@@ -526,6 +533,20 @@ local function capture()
   end
 
   machine.video:snapshot()
+  -- last, after result.json holds the guest's own softswitch state
+  if final then
+    for spec in bankdumps:gmatch("[^,]+") do
+      local b, st, len = spec:match("(%x+):(%x+):(%x+)")
+      b, st, len = tonumber(b, 16), tonumber(st, 16), tonumber(len, 16)
+      mem:write_u8(0xc000, 0) -- 80STORE off: RAMRD covers $0400-$07FF too
+      mem:write_u8(0xc073, b)
+      mem:write_u8(0xc003, 0) -- read aux
+      local fh = io.open(string.format("%s/bank%02x_%04x.bin", out, b, st), "wb")
+      for a = st, st + len - 1 do fh:write(string.char(mem:read_u8(a))) end
+      fh:close()
+      mem:write_u8(0xc002, 0) -- read main
+    end
+  end
 end
 
 -- Must be a global: a collected subscription object unsubscribes itself.
@@ -584,7 +605,7 @@ A2_FRAME_SUB = emu.add_machine_frame_notifier(function()
   if frame >= target then
     done = true
     complete = true
-    capture()
+    capture(true)
     machine:exit()
   end
 end)
@@ -595,6 +616,6 @@ end)
 A2_STOP_SUB = emu.add_machine_stop_notifier(function()
   if not done then
     done = true
-    capture()
+    capture(true)
   end
 end)

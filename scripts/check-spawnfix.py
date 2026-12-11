@@ -31,8 +31,10 @@ Checks:
   2. cutseg.s: the :shape..:move span of CSEG_VPROBE contains
      no char-literal compares and carries the numeric set
      2F 64 65 76 6D 6E 74.
-  3. vroot.s: VR_XLATE's :mnt tail re-pends (sta VR_PEND) and
-     returns carry-clear WITHOUT jmp'ing VR_DEL.
+  3. vroot.s: VR_XLATE's :mnt tail strips "/mnt" (jmp VR_DEL)
+     only while K_CUTDONE is clear (A2-849: ProDOS must see
+     /VOL/...); after cutover it re-pends (sta VR_PEND) and the
+     path stays virtual. check-vr-mnt.py runs both arms.
   3. Built MAUXPLAY_CSEG (when present) is exactly 768 B.
 
 Artifact checks SKIP (not FAIL) when the patched build has not
@@ -107,7 +109,7 @@ def main():
             if hx not in span:
                 fail(f"cutseg.s: :shape missing numeric compare {hx}")
 
-    # 3. VR_XLATE :mnt stays virtual (re-pend, no VR_DEL strip).
+    # 3. VR_XLATE :mnt: strip pre-cutover only, else stay virtual.
     vr_text = VR.read_text(errors="replace")
     m = re.search(r"^:mnt\b(.*?)^:noent\b", vr_text, re.M | re.S)
     if not m:
@@ -115,11 +117,16 @@ def main():
     else:
         span = m.group(1)
         code = "\n".join(ln.split(";")[0] for ln in span.splitlines())
-        if re.search(r"\b(jmp|jsr)\s+VR_DEL\b", code):
-            fail("vroot.s: VR_XLATE :mnt still strips via VR_DEL "
-                 "(loader probes then miss: pend=0, mangled path)")
-        if not re.search(r"\bsta\s+VR_PEND\b", code):
-            fail("vroot.s: VR_XLATE :mnt does not re-pend VR_PEND")
+        code = "\n".join(ln for ln in code.splitlines()
+                         if not ln.startswith("*"))
+        guarded = re.search(r"\blda\s+K_CUTDONE\s+bne\s+:virt\s+"
+                            r"lda\s+VR_N\s+jmp\s+VR_DEL\s+"
+                            r":virt\s+lda\s+#1\s+sta\s+VR_PEND\b", code)
+        if not guarded:
+            fail("vroot.s: VR_XLATE :mnt must strip only while K_CUTDONE "
+                 "is clear and otherwise re-pend VR_PEND")
+        if len(re.findall(r"\bVR_DEL\b", code)) != 1:
+            fail("vroot.s: VR_XLATE :mnt has an unguarded VR_DEL")
 
     # 4. Built CSEG size (drop-in 768 B).
     cseg = patched / "build" / "MAUXPLAY_CSEG"
