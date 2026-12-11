@@ -40,4 +40,7 @@ echo "== host-scripts: kernel budget =="
 python3 -W error -B -m unittest discover -s scripts -p 'test_check_kernel_budget.py'
 echo "== host-scripts: spmask (A2-817) =="
 python3 -I -B scripts/check-spmask.py
+echo "== host-scripts: vfs trampolines + df routing (A2-843) =="
+python3 -I -B scripts/check-vfs-tramp.py
+python3 -I -B scripts/check-df-vfs.py
 echo "host-scripts: ALL PASS"
