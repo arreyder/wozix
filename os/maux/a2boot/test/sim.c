@@ -24,6 +24,10 @@
  *     --mli             print every ProDOS-style call made through $BF00
  *     --watch ADDR      print writes to that language-card address
  *     --on +N KEYS      type KEYS N cycles after the last keys were read
+ *     --blocks FILE     log each block the card reads or writes, after the
+ *                       last keys were read ("r 1234")
+ *     --block-cycles N  charge N cycles to each card call (it is instant
+ *                       otherwise); the STATE line adds them up as card=
  *     --profile FILE    cycles spent at each PC after the last keys were read,
  *                       as "context pc cycles": k kernel, v VFS bank, u user
  *
@@ -70,6 +74,9 @@ static unsigned long sp_reads, sp_writes;
 static uint32_t prof[3][65536];
 static int trap_sp;
 static FILE *ssc;
+static FILE *blklog;                    /* --blocks FILE: "r|w block" per card call */
+static unsigned long block_cycles;      /* --block-cycles N: what a card call costs */
+static unsigned long long card_cycles;  /* ... added up, not run */
 static uint8_t ssc_cmd, ssc_ctl;
 static uint8_t via_read(uint16_t a);
 static void via_write(uint16_t a, uint8_t v);
@@ -195,6 +202,9 @@ static void smartport(uint16_t list)
             sp_reads++;
         else
             sp_writes++;
+        card_cycles += block_cycles;
+        if (blklog)
+            fprintf(blklog, "%c %ld\n", sp_cmd == 1 ? 'r' : 'w', at / 512);
         for (i = 0; i < 512; i++)
             if (sp_cmd == 1)
                 wr((uint16_t)(buf + i), volume[at + i]);
@@ -400,6 +410,10 @@ int main(int argc, char **argv)
             save = argv[++i];
         } else if (!strcmp(argv[i], "--dump") && i + 1 < argc) {
             dump = argv[++i];
+        } else if (!strcmp(argv[i], "--blocks") && i + 1 < argc) {
+            blklog = fopen(argv[++i], "w");
+        } else if (!strcmp(argv[i], "--block-cycles") && i + 1 < argc) {
+            block_cycles = strtoul(argv[++i], NULL, 0);
         } else if (!strcmp(argv[i], "--profile") && i + 1 < argc) {
             profile = argv[++i];
         } else if (!strcmp(argv[i], "--stuck") && i + 1 < argc) {
@@ -464,6 +478,9 @@ int main(int argc, char **argv)
             strobe_clear && next) {
             consumed = cycles;
             sp_reads = sp_writes = 0;
+            card_cycles = 0;
+            if (blklog)
+                fprintf(blklog, "k\n");
         }
         if (mli && vrEmu6502GetPC(cpu) == 0xBF00 && !ramrd &&
             vrEmu6502GetPC(cpu) != lastpc) {
@@ -621,10 +638,10 @@ int main(int argc, char **argv)
     screen(s);
     printf("STATE cols=%d rd=%d wr=%d zp=%d bank=%d 80store=%d pc=%04X "
            "cycles=%llu typed=%d/%d rebooted=%d minsp=%02X "
-           "ssc=%02X/%02X consumed=%llu spr=%lu spw=%lu\n", col80 ? 80 : 40, ramrd,
+           "ssc=%02X/%02X consumed=%llu spr=%lu spw=%lu card=%llu\n", col80 ? 80 : 40, ramrd,
            ramwrt, altzp, bank, store80, vrEmu6502GetPC(cpu), cycles, next,
            nonk, rebooted, minsp, ssc_cmd, ssc_ctl, consumed, sp_reads,
-           sp_writes);
+           sp_writes, card_cycles);
     printf("BOOTINFO");
     for (i = 0; i < 100; i++)
         printf(" %02X", mainm[0x300 + i]);

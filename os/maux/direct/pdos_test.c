@@ -320,6 +320,24 @@ int main(int argc, char **argv)
     CHECK(io(0xCA, ref, BUF + 4000, 3, &done) == 0 && done == 3 &&
           mainm[BUF + 4000] == (uint8_t)(2999 * 7) && !mainm[BUF + 4001],
           "read into the hole");
+    {   /* whole zones of hole, from the middle of one (A2-888: a read goes
+         * from the cache slot to the caller, a hole from a cleared stage) */
+        int bad = 0;
+
+        memset(mainm + BUF + 6000, 0xA5, 2000);
+        v = 4100;
+        mark(0xCE, ref, &v);
+        CHECK(io(0xCA, ref, BUF + 6000, 1900, &done) == 0 && done == 1900,
+              "read 1900 across hole zones");
+        for (i = 0; i < 1900; i++)
+            bad += mainm[BUF + 6000 + i] != 0;
+        CHECK(!bad && mainm[BUF + 6000 + 1900] == 0xA5, "the hole reads zero, no further");
+        v = 8999;                               /* the last hole byte, then the data */
+        mark(0xCE, ref, &v);
+        CHECK(io(0xCA, ref, BUF + 6000, 11, &done) == 0 && done == 11 &&
+              !mainm[BUF + 6000] && mainm[BUF + 6001] == (uint8_t)(0 * 7),
+              "from the hole into the data after it");
+    }
     v = 100;
     CHECK(mark(0xD0, ref, &v) == 0, "SET_EOF 100");
     v = 0;

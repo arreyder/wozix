@@ -1,0 +1,109 @@
+A2-888: walk directories in the cached zone
+
+mx_dir_scan (every path lookup scans its directory linearly: 168 entries in
+/bin) and mx_readdir read each 32-byte entry through a full mx_read call,
+about 2,000 cycles an entry. They now look a zone up once and read the
+entries where they sit in the cache slot. mx_read stays out of line: with
+two callers fewer the linker inlined its code into the third.
+
+--- a/os/maux/vfs/minix_ro.c
++++ b/os/maux/vfs/minix_ro.c
+@@ -529,7 +529,8 @@
+     return MX_OK;
+ }
+ 
+-int32_t mx_read(mx_fs_t *fs, const mx_inode_t *ino, uint32_t offset, void *buf, uint32_t len)
++__attribute__((noinline)) int32_t mx_read(mx_fs_t *fs, const mx_inode_t *ino, uint32_t offset,
++                                          void *buf, uint32_t len)
+ {
+     uint8_t *out = (uint8_t *)buf;
+     uint32_t done = 0;
+@@ -583,20 +584,38 @@
+     return (int32_t)done;
+ }
+ 
++/* A2-888: the cached zone holding byte pos of dir (0 for a hole), so the
++ * directory walks read entries in place, not through mx_read's copy. */
++static int mx_dir_zone(mx_fs_t *fs, const mx_inode_t *dir, uint32_t pos, const uint8_t **zp)
++{
++    uint32_t z;
++
++    if (mx_zone_at(fs, dir, pos / MX_ZONE_SIZE, &z) != MX_OK)
++        return MX_EIO;
++    *zp = (const uint8_t *)0;
++    if (z) {
++        *zp = mx_cache_get(fs, z);
++        if (!*zp)
++            return MX_EIO;
++    }
++    return MX_OK;
++}
++
+ int mx_readdir(mx_fs_t *fs, const mx_inode_t *dir, uint32_t *pos, mx_dirent_t *out)
+ {
+     if (!fs || !dir || !pos || !out)
+         return MX_EINVAL;
+     while (*pos <= dir->size && dir->size - *pos >= MX_DIRENT_SIZE) {
+-        uint8_t raw[MX_DIRENT_SIZE];
++        const uint8_t *raw;
+         uint16_t ino;
+         uint8_t i, n;
+-        int32_t r = mx_read(fs, dir, *pos, raw, MX_DIRENT_SIZE);
+-        if (r < 0)
+-            return (int)r;
+-        if (r != (int32_t)MX_DIRENT_SIZE)
++        if (mx_dir_zone(fs, dir, *pos, &raw) != MX_OK)
+             return MX_EIO;
++        if (raw)
++            raw += (unsigned)(*pos % MX_ZONE_SIZE);
+         *pos += MX_DIRENT_SIZE;
++        if (!raw)
++            continue;                           /* a hole holds no entries */
+         ino = rd16(raw);
+         if (ino == 0)
+             continue;
+@@ -632,21 +651,23 @@
+                 uint32_t *pos_out, uint16_t *ino_out)
+ {
+     uint32_t pos = 0;
+-    uint8_t raw[MX_DIRENT_SIZE];
+-    int32_t r;
++    const uint8_t *zone = (const uint8_t *)0;
++    unsigned inz = MX_ZONE_SIZE;                /* entry offset in zone; zone is stale at 1024 */
+     for (;;) {
++        const uint8_t *raw;
+         uint16_t ino;
+-        /* A2-614 proposal: mx_dir_step inlined here (3 B of stack less). */
+-        if (!(pos <= dir->size && dir->size - pos >= MX_DIRENT_SIZE)) {
+-            r = 0;
+-            break;
+-        }
+-        r = mx_read(fs, dir, pos, raw, MX_DIRENT_SIZE);
+-        if (r != (int32_t)MX_DIRENT_SIZE) {
+-            r = r < 0 ? r : MX_EIO;
+-            break;
++        if (!(pos <= dir->size && dir->size - pos >= MX_DIRENT_SIZE))
++            return MX_ENOENT;
++        if (inz >= MX_ZONE_SIZE) {              /* next zone: look it up once */
++            if (mx_dir_zone(fs, dir, pos, &zone) != MX_OK)
++                return MX_EIO;
++            inz = 0;
+         }
++        raw = zone ? zone + inz : (const uint8_t *)0;
++        inz += MX_DIRENT_SIZE;
+         pos += MX_DIRENT_SIZE;
++        if (!raw)
++            continue;                           /* a hole holds no entries */
+         ino = rd16(raw);
+         if (ino != 0) {
+             uint8_t n = 0, i;
+@@ -666,9 +687,6 @@
+             }
+         }
+     }
+-    if (r < 0)
+-        return (int)r;
+-    return MX_ENOENT;
+ }
+ 
+ /* A2-614 proposal: always inline (one hardware-stack frame less, 6 B, on the

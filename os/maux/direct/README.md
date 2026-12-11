@@ -26,8 +26,8 @@ inodes; `lseek` is `SET_MARK`; paths are Minix paths from `/`.
 | `pdos.c`, `pdos.h` | the calls, on `minix_ro`/`minix_rw` (host-testable) |
 | `b59_direct.c` | the bank-59 entry |
 | `direct.s` | `$BF00` glue, reboot, interrupt gap; run-once `__init` and boot messages |
-| `kernel/` | maux patches, applied to a private copy of the patched tree: `0001` boot without ProDOS, `0002` `SYS_POLL` on the console keyboard, `0003` a killed process closes its pipes |
-| `vfs/` | fixes and speedups to the pinned Minix VFS, for this build only: `0001`-`0002` fixes, `0003` free counts a byte at a time, `0004` 128-byte bank copies, `0005` `mx_copy` in assembly |
+| `kernel/` | maux patches, applied to a private copy of the patched tree: `0001` boot without ProDOS, `0002` `SYS_POLL` on the console keyboard, `0003` a killed process closes its pipes, `0004` `^C` stops a program that is still loading |
+| `vfs/` | fixes and speedups to the pinned Minix VFS, for this build only: `0001`-`0002` fixes, `0003` free counts a byte at a time, `0004` 128-byte bank copies, `0005` `mx_copy` in assembly, `0006` `mx_read` once a zone, `0007` directories walked in the cached zone |
 
 ## The workstation card (A2-882)
 
@@ -77,7 +77,11 @@ falls back to sleeping, where only `^C` quits.
 `^C` signals the job the shell declared with `SYS_TCSETFG`; `msh` declares the
 child it waits for, and a `^C`-killed child ends the typed line (so a loop
 stops). The kernel closes a killed process's pipe ends at once, so a shell
-reading `$(...)` sees EOF. The console takes ESC and the next key for a Meta
+reading `$(...)` sees EOF. A `^C` typed while a program is still loading (several
+seconds on a real card) used to be lost, because the job is declared only when
+the spawn returns; the loader now stops at its next chunk and the spawn fails
+with `EINTR` (kernel patch `0004`; the first ~1.5 s, while `msh` parses the line
+and searches `PATH`, is still unprotected). The console takes ESC and the next key for a Meta
 pair, so the first key typed after Esc is dropped, here as at any prompt.
 
 ## Differences from the ProDOS system

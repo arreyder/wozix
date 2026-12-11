@@ -387,6 +387,7 @@ static uint8_t do_read(void)
     eof = eof_of();
     while (xdone < xreq && file->pos < eof) {
         uint16_t n = (uint16_t)(xreq - xdone), off = 0;
+        const uint8_t *src = stage;
 
         if ((uint32_t)n > eof - file->pos)
             n = (uint16_t)(eof - file->pos);
@@ -399,18 +400,27 @@ static uint8_t do_read(void)
                 return e;
             /* make_dirblk used node for the entries */
         } else {
-            int32_t got;
+            /* A2-888: from the cache slot to the caller, a zone at a time,
+             * not through stage: one copy fewer for every byte read */
+            uint32_t z;
+            uint16_t inblk = (uint16_t)file->pos & 1023u;
 
-            if (n > STAGE)
-                n = STAGE;
-            got = mx_read(&pd.fs, &node, file->pos, stage, n);
-            if (got < 0)
-                return errmap((int)got);
-            if (!got)
-                break;
-            n = (uint16_t)got;
+            if (n > 1024u - inblk)
+                n = 1024u - inblk;
+            if (mx_zone_at(&pd.fs, &node, file->pos >> 10, &z) != MX_OK)
+                return errmap(MX_EIO);
+            if (z) {
+                src = mx_cache_get(&pd.fs, z);
+                if (!src)
+                    return errmap(MX_EIO);
+                off = inblk;                    /* src + off, as below */
+            } else {
+                if (n > STAGE)
+                    n = STAGE;
+                clear(stage, n);                /* a hole */
+            }
         }
-        if (pd_cout((uint16_t)(xbuf + xdone), stage + off, n))
+        if (pd_cout((uint16_t)(xbuf + xdone), src + off, n))
             return E_PARAM;
         xdone += n;
         file->pos += n;
