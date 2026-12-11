@@ -137,6 +137,64 @@ check('maux direct boot: kernel from a2boot, no ProDOS' in sc, 'dmesg', sc)
 st, sc = run(IMAGE, *steps('man ls | head -4'))
 check(any(l.startswith('LS(1)') for l in sc), 'man', sc)
 
+print('top: keys')
+CTRL_C = '\x03'
+
+
+def lines_of(sc):
+    return [l.strip() for l in sc]
+
+
+def top_keys(keys, what, lead=''):
+    """Type keys into top, then a marker command. top must have quit (or
+    carried on) for the marker to show, and no key may have leaked to msh.
+    (lead: the console takes ESC and the key after it for a Meta pair, so the
+    first key after an Esc is dropped, here as at any prompt.)"""
+    st, sc = run(IMAGE, '--on', PROMPT, 'top -d 20\\r', '--on', 'COMMAND',
+                 keys, '--on', '+12000000', lead + 'echo E""ND1\\r',
+                 '--until', 'END1')
+    ls = lines_of(sc)
+    check('END1' in ls and not any('not found' in l for l in ls),
+          'top: ' + what, sc)
+    sane(st, sc, 'top: ' + what)
+
+
+top_keys('q', 'q quits at once (the marker follows 12 s on, top sleeps 20)')
+top_keys('Q', 'Q quits')
+top_keys('\\e', 'Esc quits', lead='  ')
+top_keys(CTRL_C, '^C quits')
+top_keys(' p m c q', 'space, p, m, c are read by top, not by msh')
+top_keys('\\e[A\\e[Bq', 'arrow keys are ignored, not taken for Esc')
+
+print('^C stops the foreground job and not the shell')
+
+
+def interrupt(cmd, what, delay=30000000):
+    st, sc = run(IMAGE, '--on', PROMPT, cmd + '\\r', '--on', '+%d' % delay,
+                 CTRL_C, '--on', '+12000000', 'echo E""ND1\\r',
+                 '--until', 'END1')
+    ls = lines_of(sc)
+    check('END1' in ls and '^C' in ls and 'NOPE' not in ls and
+          not any('not found' in l for l in ls), what, sc)
+    sane(st, sc, what)
+
+
+interrupt('sleep 3000', 'a command')
+interrupt('cat', 'a command reading the console')
+interrupt('sleep 3000 | cat', 'a pipeline')
+interrupt('(sleep 3000; echo NO""PE)', 'a subshell, and what it started')
+interrupt('x=$(sleep 3000); echo NO""PE', 'a $( ) it is reading from')
+interrupt('while true; do sleep 3000; done; echo NO""PE',
+          'a loop (the line is dropped)')
+interrupt('msh -c "sleep 3000; echo NO""PE"', 'a script, and what it started')
+
+print('fork reloads the language card with a seek')
+st, sc = run(IMAGE, *steps('echo $(echo sub)'))
+# the reload used to read the whole binary up to the card payload as well
+check('sub' in sc and int(st['spr']) < 160,
+      'echo $(echo sub): %s blocks read (it was 200 before the seek)'
+      % st['spr'], sc)
+
 print('options and shutdown')
 st, sc = run(os.path.join(W, 'cols40.hdv'), '--until', PROMPT)
 check(st['cols'] == '40', 'cols=40 survives /etc/rc', sc)

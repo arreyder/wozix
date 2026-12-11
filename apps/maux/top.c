@@ -5,6 +5,7 @@
  * SYS_KSTAT (patch 0008). Interactive keys: q quit, c/p/m sort, Space refresh. */
 #include <errno.h>
 #include <kstat.h>
+#include <maux.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -67,6 +68,22 @@ static void fmt_time(unsigned long ticks, char *buf)
     unsigned long ds = (ticks * 10UL) / 60UL;
     unsigned long sec = ds / 10UL;
     sprintf(buf, "%2lu:%02u.%u", sec / 60UL, (unsigned)(sec % 60UL), (unsigned)(ds % 10UL));
+}
+
+/* Wait up to `ticks` for a key: the key, -1 for none (or no timer), -2 if
+ * the kernel cannot poll the console (only the direct-boot kernel can). */
+static int key_within(unsigned ticks)
+{
+    struct maux_tickinfo ti;
+    unsigned char c;
+    int r;
+
+    if (maux_tick(&ti) != 0)
+        return -2;
+    r = maux_poll(1, ti.ticks + ticks);
+    if (r > 0 && read(0, &c, 1) == 1)
+        return c;
+    return r < 0 && errno != EINTR ? -2 : -1;
 }
 
 int main(int argc, char *argv[])
@@ -227,10 +244,28 @@ int main(int argc, char *argv[])
         if (count > 0 && iter >= count)
             break;
 
-        sleep((unsigned)delay);
-        if (!batch) {
-            /* Non-blocking check isn't in termios; poll via select/quit on next version
-             * or rely on ^C/count in interactive mode. */
+        if (batch) {
+            sleep((unsigned)delay);
+            continue;
+        }
+        /* q, Esc or ^C quits; c, p, m sort; space refreshes now */
+        {
+            int k = key_within((unsigned)delay * 60u);
+
+            if (k == -2)
+                sleep((unsigned)delay);
+            else if (k == 'q' || k == 'Q' || k == 3)
+                break;
+            else if (k == 27) {         /* an arrow is ESC [ x: ignore it */
+                if (key_within(3) != '[')
+                    break;
+                (void)key_within(3);
+            } else if (k == 'c')
+                sort_by = SORT_CPU;
+            else if (k == 'p')
+                sort_by = SORT_PID;
+            else if (k == 'm')
+                sort_by = SORT_MEM;
         }
     }
 

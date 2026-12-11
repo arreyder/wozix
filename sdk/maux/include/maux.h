@@ -136,8 +136,10 @@ int __fastcall__ maux_get_binary(int fd);
  *   - pipe read end: bytes buffered OR no writer remaining (EOF)
  *   - /dev/ttya0 (SSC): receive ring non-empty
  *   - /dev/null, regular files, block devices, pipe write ends: always ready
- *   - console tty or closed fd: fails with -1, errno = EINVAL
- *     (maux_oserror() == MAUX_ERR_INVAL); no partial result.
+ *   - console tty, direct-boot kernel only (A2-885): the console is on
+ *     screen and a line (one byte when !ICANON) or an EOF is waiting
+ *   - closed fd, or a console on other kernels: fails with -1, errno =
+ *     EINVAL (maux_oserror() == MAUX_ERR_INVAL); no partial result.
  *   - kernel without patch 0010 (or timer disabled with nonzero deadline):
  *     fails with -1, errno = ENOSYS (maux_oserror() == MAUX_ERR_NOSYS).
  *   - held signal while blocked: dispatches signal handlers and returns -1,

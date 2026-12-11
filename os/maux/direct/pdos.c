@@ -239,6 +239,14 @@ static void put_name(uint8_t *e, uint8_t stype, const char *name)
     e[0] = (uint8_t)(stype << 4 | n);
 }
 
+/* Where the entries of block k of directory ino start, so reading its blocks
+ * in order walks it once, not once per block. Opening any file forgets it.
+ * Minix entries do not move, so removals in between are safe. */
+static struct {
+    uint16_t ino, k;
+    uint32_t pos;
+} dircur;
+
 /* Block k of the directory in f as ProDOS would hold it, into stage. */
 static uint8_t make_dirblk(const pd_fd_t *f, uint16_t k)
 {
@@ -253,6 +261,10 @@ static uint8_t make_dirblk(const pd_fd_t *f, uint16_t k)
     if (mx_read_inode(&pd.fs, f->ino, &dir) != MX_OK)
         return E_IO;
     clear(stage, STAGE);
+    if (k && k == dircur.k && f->ino == dircur.ino) {
+        pos = dircur.pos;                       /* carry on where we were */
+        index = first;
+    }
     wr16(stage, k);                             /* previous block */
     wr16(stage + 2, k + 1 < dir_blocks(f->nfiles) ? k + 2 : 0);
     if (!k) {
@@ -284,6 +296,9 @@ static uint8_t make_dirblk(const pd_fd_t *f, uint16_t k)
         wr16(e + 0x25, f->ino);
         slot++;
     }
+    dircur.ino = f->ino;
+    dircur.k = (uint16_t)(k + 1);
+    dircur.pos = pos;
     return 0;
 }
 
@@ -334,6 +349,7 @@ static uint8_t do_open(void)
     f->ino = ino;
     f->pos = 0;
     f->flags = 0;
+    dircur.ino = 0;
     if (mx_is_dir(&node)) {
         f->flags = PD_F_DIR;
         f->nfiles = count_files(&node);

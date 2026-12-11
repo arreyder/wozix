@@ -449,16 +449,6 @@ static NOINLINE void fset(const char *nm, const char *body)
     f->next = funcs; funcs = f;
 }
 
-#ifndef MSH_HOST
-static NOINLINE int msh_seek16(int fd, u16 off)
-{
-    u8 p[5];
-    p[0] = 2; p[1] = (u8)fd;
-    p[2] = (u8)off; p[3] = (u8)(off >> 8); p[4] = 0;
-    return maux_syscall(0xCE, p) == 0 ? 0 : -1;
-}
-#endif
-
 static NOINLINE i8 file_kind(const char *path, u8 *nonempty)
 {
 #ifdef MSH_HOST
@@ -539,12 +529,14 @@ static NOINLINE void maux_lc_reload(void)
     u16 rem = (u16)__maux_lc_size, off = 0;
     u8 *dst = (u8 *)__maux_lc_vma, i;
     volatile u8 *lc = (volatile u8 *)0xC08B;
-    /* A2-839: no seek -- PRC_SETMARK rejects OFT_VFS (ERR_INVAL)
-     * and VFS has no SEEK op, so msh_seek16 on the post-cutover
-     * Minix fd always failed (_exit 126). Read+discard the BIN
-     * prefix sequentially instead (same path the loader uses). */
+    /* A2-885: seek past the BIN prefix where the kernel can (direct boot,
+     * ProDOS). A post-cutover VFS fd cannot (A2-839: PRC_SETMARK rejects
+     * OFT_VFS), so read and discard the prefix there. */
     u16 skip = (u16)__maux_lc_lma - 0x0800;
     if (fd < 0) _exit(126);
+    /* SET_MARK, its parameter block built in fbuf (smaller than a helper) */
+    fbuf[0] = 2; fbuf[1] = (char)fd; fbuf[2] = (char)skip; fbuf[3] = (char)(skip >> 8); fbuf[4] = 0;
+    if (maux_syscall(0xCE, fbuf) == 0) skip = 0;
     while (skip) {
         int n = read(fd, fbuf, skip > 128 ? 128 : skip);
         if (n <= 0) _exit(126);
@@ -635,6 +627,7 @@ static LC_CODE int a_prec_top(u8 minp)
 
 /* ---- Command substitution ---- */
 static NOINLINE int wait_one(pid_t pid);
+static NOINLINE void fg_job(pid_t pid);
 static NOINLINE char *run_cmdsubst(const char *cmd, u16 len)
 {
     int pfd[2]; pid_t pid; char *res; u16 n;
@@ -646,6 +639,7 @@ static NOINLINE char *run_cmdsubst(const char *cmd, u16 len)
         close(pfd[0]); dup2(pfd[1], 1); close(pfd[1]);
         is_tty = 0; _exit(eval_str_top(cp));
     }
+    fg_job(pid);                        /* ^C while we read its output */
     close(pfd[1]); res = slurp_fd(pfd[0]); close(pfd[0]);
     subst_rc = wait_one(pid);
     subst_dirty = 1;
@@ -980,11 +974,30 @@ fail:
 #endif
 }
 
+/* ^C on the console signals only the job the shell has declared
+ * (SYS_TCSETFG: a count and its children's pids). The interactive shell
+ * declares the child it waits for; the kernel forgets reaped pids. In a
+ * pipeline the producers are waited first, and the rest then see EOF. */
+static NOINLINE void fg_job(pid_t pid)
+{
+#ifndef MSH_HOST
+    static u8 job[4] = { 1 };
+    if (!is_tty) return;
+    job[1] = (u8)pid;
+    maux_syscall(17, job);
+#else
+    (void)pid;
+#endif
+}
+
 static NOINLINE int wait_one(pid_t pid)
 {
     int st = 0;
+    fg_job(pid);
     while (waitpid(pid, &st, 0) < 0) if (errno != EINTR) return 127;
-    return WIFEXITED(st) ? WEXITSTATUS(st) : 128;
+    if (WIFEXITED(st)) return WEXITSTATUS(st);
+    if (is_tty && (st & 0x7F) == 2) returning = 1;  /* ^C: drop the line */
+    return 128;
 }
 static NOINLINE void add_job(pid_t pid)
 {
@@ -1826,7 +1839,7 @@ int main(int argc, char **argv)
         while (!exiting) {
             const char *pr = vget("PS1"); reap_jobs();
             if (read_line_ed(pr ? pr : "msh$ ") < 0) break;
-            hist_add(line_buf); eval_str_top(line_buf);
+            hist_add(line_buf); returning = 0; eval_str_top(line_buf);
         }
     }
     return exiting ? exit_code : last_rc;

@@ -26,8 +26,8 @@ inodes; `lseek` is `SET_MARK`; paths are Minix paths from `/`.
 | `pdos.c`, `pdos.h` | the calls, on `minix_ro`/`minix_rw` (host-testable) |
 | `b59_direct.c` | the bank-59 entry |
 | `direct.s` | `$BF00` glue, reboot, interrupt gap; run-once `__init` and boot messages |
-| `kernel/` | maux patch, applied to a private copy of the patched tree |
-| `vfs/` | fixes to the pinned Minix VFS, for this build only |
+| `kernel/` | maux patches, applied to a private copy of the patched tree: `0001` boot without ProDOS, `0002` `SYS_POLL` on the console keyboard, `0003` a killed process closes its pipes |
+| `vfs/` | fixes and speedups to the pinned Minix VFS, for this build only: `0001`-`0002` fixes, `0003` free counts a byte at a time, `0004` 128-byte bank copies, `0005` `mx_copy` in assembly |
 
 ## The workstation card (A2-882)
 
@@ -48,13 +48,37 @@ release tools use maux text (high bit, `CR`). So `cat` of a lab config file
 |---|---|
 | main `$1000-$126F` | resident glue (768 B reserved) |
 | main `$1300-$1AFF` | LSEG, as before |
-| main `$2000-$A4DA` | flat kernel, 34,011 B (ProDOS build: 34,811) |
+| main `$2000-$A52A` | flat kernel, 34,091 B (ProDOS build: 34,811) |
 | main `$A800-$B3FF` | `__init`; the io_buffer pool afterwards |
 | main `$B400-$BFFF` | KSEG staging, gone after boot |
 | main `$BF00-$BFFF` | the global page the kernel expects, built by `__init` |
 | LC bank 2 `$D400-$DFFF` | KSEG, as before |
 | LC bank 1 `$D000-$DFFF`, bank 2 `$D000-$D3FF`, `$E000-$FEFF` | ProDOS's, now **free (about 13 KB), not yet used** |
 | aux bank 59 | Minix library and `pdos.c` (own link script, `b59.ld`) |
+
+## Speed and interrupting (A2-885)
+
+`scripts/bench-direct-workstation.py SIM CARDROM IMAGE [--profile DIR]` times
+shell commands on a cold boot in the CPU harness (`os/maux/a2boot/test/sim.c`),
+from the Return key to the last output, and counts the SmartPort blocks
+moved. The harness card is instant, so the disk is not in the cycle counts:
+the script adds an assumed 12,000 cycles a block for an estimate. `--profile`
+writes a PC histogram per command (`k` kernel, `v` bank 59, `u` user).
+
+Most of a command's time was the file layer: a 512-byte read cost 78,000
+cycles, 150 a byte, in a bit-at-a-time free count (`df`), 32-byte bank
+copies, a compiled `mx_copy`, and a directory read that restarted from the
+first entry for every block.
+
+`top` reads keys with `maux_poll` on the console (`q`, `Q`, Esc, `^C` quit;
+`c`, `p`, `m` sort; Space redraws). Other kernels refuse that poll and `top`
+falls back to sleeping, where only `^C` quits.
+
+`^C` signals the job the shell declared with `SYS_TCSETFG`; `msh` declares the
+child it waits for, and a `^C`-killed child ends the typed line (so a loop
+stops). The kernel closes a killed process's pipe ends at once, so a shell
+reading `$(...)` sees EOF. The console takes ESC and the next key for a Meta
+pair, so the first key typed after Esc is dropped, here as at any prompt.
 
 ## Differences from the ProDOS system
 

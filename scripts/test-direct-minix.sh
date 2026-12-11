@@ -42,6 +42,12 @@ head -c 3000 /dev/zero >"$W/sh"
 "$A2M" put "$W/t.minix" "$W/rc" /etc/rc --mode 0644 >/dev/null
 "$A2M" put "$W/t.minix" "$W/sh" /bin/sh --mode 0755 --gid 0x800 >/dev/null
 "$W/pdos_test" "$W/t.minix"
+for g in "-i 250 -z 20001" "-i 8190 -z 9000" "-i 100 -z 8193" "-i 33 -z 24577"; do
+    # the free counts on bitmaps of other sizes (more map blocks, odd ends)
+    "$A2M" mkfs -2 -n 30 $g "$W/g.minix" >/dev/null
+    "$A2M" mkdir "$W/g.minix" /tmp >/dev/null
+    "$W/pdos_test" "$W/g.minix" count
+done
 "$A2M" fsck "$W/t.minix" >/dev/null
 if command -v fsck.minix >/dev/null; then fsck.minix -f "$W/t.minix" >/dev/null; fi
 

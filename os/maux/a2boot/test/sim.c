@@ -23,6 +23,13 @@
  *     --save FILE       write the disk there when stopping
  *     --mli             print every ProDOS-style call made through $BF00
  *     --watch ADDR      print writes to that language-card address
+ *     --on +N KEYS      type KEYS N cycles after the last keys were read
+ *     --profile FILE    cycles spent at each PC after the last keys were read,
+ *                       as "context pc cycles": k kernel, v VFS bank, u user
+ *
+ * The STATE line also gives typed= the cycle the last keys were consumed and
+ * the SmartPort blocks read and written since then (the card here is instant:
+ * count real disk time from these).
  *     --trap ADDR       after $A800, stop when PC gets there and print how
  *     --trap-sp VAL     likewise when the kernel's stack drops below $01VAL
  *
@@ -59,6 +66,8 @@ static uint8_t via_latch_lo, via_latch_hi, via_ier, via_ifr;
 static uint32_t via_period, via_count;
 #define HIST 4096
 static long watch = -1;
+static unsigned long sp_reads, sp_writes;
+static uint32_t prof[3][65536];
 static int trap_sp;
 static FILE *ssc;
 static uint8_t ssc_cmd, ssc_ctl;
@@ -182,6 +191,10 @@ static void smartport(uint16_t list)
             wr((uint16_t)(buf + 1 + i), (uint8_t)(n >> 8 * i));
         sp_err = 0;
     } else if ((sp_cmd == 1 || sp_cmd == 2) && at + 512 <= volume_len) {
+        if (sp_cmd == 1)
+            sp_reads++;
+        else
+            sp_writes++;
         for (i = 0; i < 512; i++)
             if (sp_cmd == 1)
                 wr((uint16_t)(buf + i), volume[at + i]);
@@ -332,7 +345,8 @@ static long load(const char *path, uint8_t *to, long max)
 int main(int argc, char **argv)
 {
     const char *on[16][2], *until = NULL, *dump = NULL, *save = NULL;
-    const char *bankfile = NULL;
+    const char *bankfile = NULL, *profile = NULL;
+    unsigned long long consumed = 0;
     long poison = -1, poisonlen = 0;
     int dumpbank = 0, reboot = 0;
     unsigned long long settle = 0, typed_at = 0;
@@ -386,6 +400,8 @@ int main(int argc, char **argv)
             save = argv[++i];
         } else if (!strcmp(argv[i], "--dump") && i + 1 < argc) {
             dump = argv[++i];
+        } else if (!strcmp(argv[i], "--profile") && i + 1 < argc) {
+            profile = argv[++i];
         } else if (!strcmp(argv[i], "--stuck") && i + 1 < argc) {
             stuck = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--max") && i + 1 < argc) {
@@ -438,6 +454,17 @@ int main(int argc, char **argv)
     while (cycles < limit) {
         vrEmu6502Tick(cpu);
         cycles++;
+        if (profile && next == nonk && consumed) {
+            uint16_t at = vrEmu6502GetCurrentOpcodeAddr(cpu);
+
+            prof[altzp ? 2 : ramrd && bank == 59 ? 1 : 0][at]++;
+        }
+        /* the moment the last typed keys have been read */
+        if (nonk && next == nonk && !consumed && khead == ktail &&
+            strobe_clear && next) {
+            consumed = cycles;
+            sp_reads = sp_writes = 0;
+        }
         if (mli && vrEmu6502GetPC(cpu) == 0xBF00 && !ramrd &&
             vrEmu6502GetPC(cpu) != lastpc) {
             uint8_t sp = vrEmu6502GetStackPointer(cpu);
@@ -515,8 +542,13 @@ int main(int argc, char **argv)
             typed_at = cycles;
         if (next < nonk && khead == ktail && strobe_clear &&
             cycles - typed_at >= (next ? settle : 0) &&
-            shows(on[next][0])) {
+            (on[next][0][0] == '+'          /* "+N": N cycles later */
+                 ? cycles - typed_at >= strtoull(on[next][0] + 1, NULL, 0)
+                 : shows(on[next][0]))) {
             const char *k = on[next++][1];
+
+            consumed = 0;
+            typed_at = cycles;              /* a lone key may be gone before the next sample */
 
             if (poison >= 0 && next == 1 && poison + poisonlen <= 0xC000)
                 memset(mainm + poison, 0, (size_t)poisonlen);
@@ -568,6 +600,16 @@ int main(int argc, char **argv)
         fwrite(mainm, 1, 0xC000, f);
         fclose(f);
     }
+    if (profile) {
+        FILE *f = fopen(profile, "w");
+        int c;
+
+        for (c = 0; c < 3; c++)
+            for (i = 0; i < 65536; i++)
+                if (prof[c][i])
+                    fprintf(f, "%c %04X %u\n", "kvu"[c], i, prof[c][i]);
+        fclose(f);
+    }
     if (ssc)
         fclose(ssc);
     if (save) {
@@ -579,9 +621,10 @@ int main(int argc, char **argv)
     screen(s);
     printf("STATE cols=%d rd=%d wr=%d zp=%d bank=%d 80store=%d pc=%04X "
            "cycles=%llu typed=%d/%d rebooted=%d minsp=%02X "
-           "ssc=%02X/%02X\n", col80 ? 80 : 40, ramrd,
+           "ssc=%02X/%02X consumed=%llu spr=%lu spw=%lu\n", col80 ? 80 : 40, ramrd,
            ramwrt, altzp, bank, store80, vrEmu6502GetPC(cpu), cycles, next,
-           nonk, rebooted, minsp, ssc_cmd, ssc_ctl);
+           nonk, rebooted, minsp, ssc_cmd, ssc_ctl, consumed, sp_reads,
+           sp_writes);
     printf("BOOTINFO");
     for (i = 0; i < 100; i++)
         printf(" %02X", mainm[0x300 + i]);

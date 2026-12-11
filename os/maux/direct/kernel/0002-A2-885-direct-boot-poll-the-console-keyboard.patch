@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wozix-maintainer <maintainer@wozix.invalid>
+Date: Fri, 11 Dec 2026 11:38:56 -0600
+Subject: [PATCH] A2-885: direct boot: poll the console keyboard
+
+SYS_POLL refused a console descriptor, so a program could not wait for a key
+with a deadline (top could only sleep, and quit on ^C). A console is ready
+when it is on screen and holds a committed line (one byte when !ICANON) or an
+end of file; console reads waking now wake pollers too.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ src/kernel/procpoll.s | 17 ++++++++++++++++-
+ src/kernel/sched2.s   | 10 ++++++----
+ 2 files changed, 22 insertions(+), 5 deletions(-)
+
+diff --git a/src/kernel/procpoll.s b/src/kernel/procpoll.s
+index f3406c0..eec8964 100644
+--- a/src/kernel/procpoll.s
++++ b/src/kernel/procpoll.s
+@@ -51,7 +51,22 @@ POLL_SYSCALL
+             beq   :ser
+             cmp   #FD_NULL
+             beq   :ready
+-            lda   #ERR_INVAL        ;console tty: not in v1
++*-- A2-885: a console is ready when the console on screen is
++*-- this one and holds a committed line (a single byte when
++*-- !ICANON) or an end of file; keys only reach that console.
++            cmp   #FD_TTY3+1
++            bcs   :inval
++            sec
++            sbc   #FD_DEV_BASE
++            cmp   VC_ACTIVE
++            bne   :next
++            lda   VC_IN_POS
++            cmp   VC_IN_LEN
++            bcc   :ready
++            lda   VC_EOF_PEND
++            bne   :ready
++            bra   :next
++:inval      lda   #ERR_INVAL
+             jmp   PRC_FAIL_A
+ :ser        lda   SER_BYTES
+             bne   :ready
+diff --git a/src/kernel/sched2.s b/src/kernel/sched2.s
+index 0114e61..c641dca 100644
+--- a/src/kernel/sched2.s
++++ b/src/kernel/sched2.s
+@@ -146,11 +146,13 @@ WSHD_BIAS   equ   256-PCB_COUNT           ;scan index bias
+ SCH_WAKEUP
+             ldx   K_POLLWANT        ;apple2-lab SYS_POLL: a
+             beq   SCH_WAKE1         ;pipe-read or SSC wake also
+-            cmp   #SER_RD_CHAN      ;wakes the pollers on
+-            beq   :poll             ;SLP_CHAN, once
+-            cmp   #PIPE_RD_CHAN
+-            bcc   SCH_WAKE1
++            cmp   #PIPE_RD_CHAN     ;wakes the pollers on
++            bcc   SCH_WAKE1         ;SLP_CHAN, once
+             cmp   #PIPE_RD_CHAN+PIPE_COUNT
++            bcc   :poll
++            cmp   #TTY_RD_CHAN      ;A2-885: console and
++            bcc   SCH_WAKE1         ;serial reads
++            cmp   #SER_RD_CHAN+1
+             bcs   SCH_WAKE1
+ :poll       stz   K_POLLWANT
+             pha

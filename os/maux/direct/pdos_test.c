@@ -200,6 +200,30 @@ static int listdir(const char *path, char *names, int *blocks)
     return n;
 }
 
+/* STATFS free counts against a plain count of the image's bitmaps */
+static void check_counts(void)
+{
+    mx_statfs_t sf;
+    uint32_t k, imax = pd.fs.s_ninodes, zmax = pd.fs.s_zones - pd.fs.s_firstdatazone;
+    uint32_t ifree = 0, zfree = 0;
+    const uint8_t *imap = img + 2 * 1024u;
+    const uint8_t *zmap = imap + (size_t)pd.fs.s_imap_blocks * 1024u;
+
+    if (imax >= pd.fs.imap_bits)
+        imax = pd.fs.imap_bits - 1;
+    if (zmax >= pd.fs.zmap_bits)
+        zmax = pd.fs.zmap_bits - 1;
+    for (k = 1; k <= imax; k++)
+        ifree += !(imap[k >> 3] >> (k & 7) & 1);
+    for (k = 1; k <= zmax; k++)
+        zfree += !(zmap[k >> 3] >> (k & 7) & 1);
+    CHECK(mx_statfs(&pd.fs, &sf) == MX_OK &&
+          sf.free_inodes == ifree && sf.free_blocks == zfree,
+          "statfs counts %u/%u free, the bitmaps say %u/%u",
+          (unsigned)sf.free_blocks, (unsigned)sf.free_inodes,
+          (unsigned)zfree, (unsigned)ifree);
+}
+
 int main(int argc, char **argv)
 {
     char names[4096];
@@ -208,7 +232,7 @@ int main(int argc, char **argv)
     int ref, ref2, n, blocks, i;
     FILE *f;
 
-    if (argc != 2 || !(f = fopen(argv[1], "rb"))) {
+    if (argc < 2 || argc > 3 || !(f = fopen(argv[1], "rb"))) {
         fprintf(stderr, "usage: pdos_test IMAGE\n");
         return 2;
     }
@@ -226,6 +250,10 @@ int main(int argc, char **argv)
     CHECK(gfi("/") == 0x27, "a call before the mount");
     memset(mainm + PARMS, 0, 4);
     CHECK(pd_call(PD_MOUNT, PARMS) == 0, "mount");
+
+    check_counts();
+    if (argc == 3)                  /* only that, on another geometry */
+        return failed ? 1 : 0;
 
     CHECK(create("/etc/dated", 0x04, 0, 1) == 0, "create /etc/dated");
     CHECK(mx_setattr(&pd.fs, "/etc/dated", MX_SA_MTIME, 0, 0, 0,
@@ -407,6 +435,26 @@ int main(int argc, char **argv)
     n = listdir("/tmp/d", names, &blocks);
     CHECK(n == 40 && blocks == 4 && !strncmp(names, "file00 file01 ", 14) &&
           strstr(names, "file39 "), "40 files: %d in %d blocks", n, blocks);
+    {
+        uint8_t blk2[512];
+        uint32_t at = 1024;
+
+        ref = op("/tmp/d");
+        mark(0xCE, ref, &at);                   /* block 2, cold */
+        io(0xCA, ref, BUF, 512, &done);
+        memcpy(blk2, mainm + BUF, 512);
+        at = 0;
+        mark(0xCE, ref, &at);
+        for (i = 0; i < 3; i++)                 /* 0, 1, 2 in order */
+            io(0xCA, ref, BUF, 512, &done);
+        CHECK(!memcmp(blk2, mainm + BUF, 512), "block 2 either way");
+        at = 512;
+        mark(0xCE, ref, &at);                   /* back to 1 */
+        io(0xCA, ref, BUF, 512, &done);
+        io(0xCA, ref, BUF, 512, &done);
+        CHECK(!memcmp(blk2, mainm + BUF, 512), "block 2 after a re-read");
+        byref(0xCC, 1, ref);
+    }
     CHECK(mli_path(0xC6, 1, "/tmp/d") == 0 &&
           listdir(".", names, &blocks) == 40, "ls . in a subdirectory");
     mli_path(0xC6, 1, "/");
