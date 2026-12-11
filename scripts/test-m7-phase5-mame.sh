@@ -429,6 +429,8 @@ say "  scratch: $WORK"
 cp "$CARD" "$WORK/card.hdv"
 scripts/emu-run.sh -i "$WORK/card.hdv" -o "$WORK/run1" -p target -d apple2ee \
     -t "$SECS" -e A2_CAPS=off -e A2_KEY_DELAY=2400 -e A2_LIVE=1 \
+    ${A2_BANKDUMPS:+-e "A2_BANKDUMPS=$A2_BANKDUMPS"} \
+    ${A2_MEMDUMPS:+-m "$A2_MEMDUMPS"} \
     -e $'A2_KEYS=msh /bin/P5SMOKE\r' >"$WORK/emu.log" 2>&1 &
 EMU_PID=$!
 n=0
