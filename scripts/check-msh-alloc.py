@@ -135,6 +135,16 @@ def main() -> int:
         if needle not in text:
             fails.append(f"source: missing {needle}")
 
+    # 1b. stack census (A2-835): sv arrays sized MAX_REDIR (parser cap)
+    # and the eval_str SP watermark guard present. Boot2 overflowed
+    # the 256 B page-1 stack via 2x16 B sv frames per eval level.
+    if "SvFd sv[8]" in text:
+        fails.append("source: SvFd sv[8] regressed (stack-frame bloat)")
+    if text.count("SvFd sv[MAX_REDIR]") < 2:
+        fails.append("source: SvFd sv[MAX_REDIR] sites missing (exec_simple/exec_cmd)")
+    if "tsx" not in text or "sp < 0x48" not in text:
+        fails.append("source: eval_str SP watermark guard missing")
+
     # 2. binary census
     if not ELF.exists():
         fails.append("binary: msh.bin.elf missing (build msh.bin first)")

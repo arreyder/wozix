@@ -1261,7 +1261,7 @@ static NOINLINE int exec_simple(char *s, i8 in_pipe, pid_t *pipe_pid)
     SCmd *sc = xmalloc(sizeof(SCmd));
     char **av = xmalloc((MAX_ARGS + 1) * sizeof(char *));
     int ac = 0, i, rc = 0; i8 bi;
-    SvFd sv[8]; u8 nsv = 0; Fn *fn;
+    SvFd sv[MAX_REDIR]; u8 nsv = 0; Fn *fn; /* A2-835: was sv[8]; parser caps nr at MAX_REDIR, 8 stack bytes/level back */
 
     if (pipe_pid) *pipe_pid = -1;
     if (parse_scmd(s, sc) < 0) { rc = 2; goto done; }
@@ -1385,7 +1385,7 @@ static LC_CODE int exec_case(char *s, char *end)
 static LC_CODE int exec_cmd(char *s, i8 in_pipe)
 {
     char *en, *end; u8 k, nsv = 0; int rc = 0;
-    SvFd sv[8]; SCmd *rsc = 0; char sv_en;
+    SvFd sv[MAX_REDIR]; SCmd *rsc = 0; char sv_en; /* A2-835: was sv[8], see exec_simple */
 
     s = trim_str(s, &en); if (s >= en) return 0;
     sv_en = *en; *en = 0;
@@ -1575,6 +1575,16 @@ static NOINLINE int exec_andor_top(char *s)
 
 static NOINLINE int eval_str(char *s)
 {
+    /* A2-835: stack-wrap guard. Boot2 trace: 6 nested eval levels at
+     * ~30 B/level walked SP $F1->$39, then the ProDOS/VFS call chain
+     * (~57 B) wrapped SP past $00 and corrupted live frames (wild
+     * return to $2400). Refuse deeper nesting cleanly instead. Floor
+     * $48 leaves 72 B for the deepest measured work chain. */
+#ifndef MSH_HOST
+    u8 sp;
+    __asm__ volatile("tsx\n\ttxa" : "=a"(sp));
+    if (sp < 0x48) return 2; /* silent: BIN+LC budget has no room for the message */
+#endif
     char *p = s, *seg = s; int rc = 0;
     while (!exiting && !returning && !brk_n && !cont_n) {
         u8 bg = 0, sep = 0;
