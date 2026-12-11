@@ -9,7 +9,7 @@ workstation card's /etc/passwd is seeded with it."""
 import sys
 
 ALPHA = './0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz'
-ROUNDS = 64
+ROUNDS = 16
 MAXLEN = 24
 M = 0xFFFFFFFF
 

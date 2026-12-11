@@ -177,8 +177,8 @@ the glue `$1000` grew 35 B, 35 B free).
 
 **Files.** `/etc/passwd` is `name:hash:uid:gid:gecos:dir:shell`; the hash is `$`,
 a 4-character salt and 11 characters of an XTEA Davies-Meyer function stretched
-64 rounds (`apps/maux/pwhash.h`, `scripts/a2pw.py` is the same in Python and
-seeds the card; about 0.6 s on the 65C02). `*` locks an account; empty is no
+16 rounds (`apps/maux/pwhash.h`, `scripts/a2pw.py` is the same in Python and
+seeds the card; 0.7 s to check 12 characters on the 65C02, 1.4 s for 24). `*` locks an account; empty is no
 password. `passwd` and `chpasswd` write the file under `/etc/passwd.lock` (made
 with O_EXCL, five tries a second apart), a whole new file `/etc/passwd.new`, and
 `rename` it over the old: a reader never sees half a file. `login` notes the
