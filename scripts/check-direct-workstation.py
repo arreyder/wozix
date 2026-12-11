@@ -200,9 +200,9 @@ interrupt('while true; do sleep 3000; done; echo NO""PE',
 print('fork reloads the language card with a seek')
 st, sc = run(IMAGE, *steps('echo $(echo sub)'))
 # the reload used to read the whole binary up to the card payload as well
-check('sub' in sc and int(st['spr']) < 160,
-      'echo $(echo sub): %s blocks read (it was 200 before the seek)'
-      % st['spr'], sc)
+check('sub' in sc and int(st['spr']) < 100,
+      'echo $(echo sub): %s blocks read (it was 200 before the seek and the '
+      'path cache)' % st['spr'], sc)
 
 print('options and shutdown')
 st, sc = run(os.path.join(W, 'cols40.hdv'), '--until', PROMPT)

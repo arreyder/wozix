@@ -302,6 +302,29 @@ int main(int argc, char **argv)
     CHECK(mli_path(0xC6, 1, "/") == 0, "SET_PREFIX /");
     CHECK(op("") == -0x40, "empty path");
 
+    /* A2-888: the remembered path must not outlive a change to what it names */
+    {
+        uint8_t e1, e2;
+        int r;
+
+        CHECK(create("/tmp/pc", 0x04, 0, 1) == 0, "path cache: create /tmp/pc");
+        CHECK((r = op("/tmp/pc")) >= 1, "path cache: open it");
+        byref(0xCC, 1, r);
+        CHECK((r = op("/tmp/pc")) >= 1, "path cache: open it again (remembered)");
+        byref(0xCC, 1, r);
+        CHECK(mli_path(0xC1, 1, "/tmp/pc") == 0, "path cache: destroy it");
+        e1 = (uint8_t)-op("/tmp/pc");
+        CHECK(e1 == 0x46, "path cache: gone after the destroy, not found (%02X)", e1);
+        CHECK(create("/tmp/pc", 0x04, 0, 1) == 0, "path cache: create it again");
+        CHECK(rename2("/tmp/pc", "/tmp/pc2") == 0, "path cache: rename it");
+        e1 = (uint8_t)-op("/tmp/pc");
+        e2 = (r = op("/tmp/pc2")) >= 1 ? 0 : (uint8_t)-r;
+        CHECK(e1 == 0x46 && !e2, "path cache: the old name is gone, the new one opens (%02X %02X)", e1, e2);
+        if (r >= 1)
+            byref(0xCC, 1, r);
+        CHECK(mli_path(0xC1, 1, "/tmp/pc2") == 0, "path cache: remove it");
+    }
+
     /* create, write, append, read back */
     CHECK(create("/tmp/new", 0x04, 0, 1) == 0, "create");
     CHECK(create("/tmp/new", 0x04, 0, 1) == 0x47, "create again");

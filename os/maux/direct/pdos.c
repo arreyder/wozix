@@ -170,12 +170,45 @@ static NOINLINE uint8_t path_arg(uint8_t off, char *out)
 static uint16_t ino;            /* what find() found */
 static mx_inode_t node;
 
+/* A2-888: the last path resolved. The shell tests /bin/x, then the kernel's
+ * file info, open and loader walk the same path again, and every walk reads
+ * the root, /bin and the inode zones through a 3-slot cache that keeps
+ * evicting them (the block log of `df` repeats the same five zones). A
+ * remembered path costs one inode read. Any write to the volume (mx_wgen)
+ * forgets it. */
+#define RC_LEN 28
+extern uint16_t mx_wgen;
+static uint16_t rc_ino, rc_gen;
+static char rc_path[RC_LEN];
+
 /* The path at arg[off] into path1, looked up into ino/node. */
 static NOINLINE uint8_t named(uint8_t off)
 {
-    uint8_t e = path_arg(off, path1);
+    uint8_t e = path_arg(off, path1), n = 0;
 
-    return e ? e : errmap(mx_lookup(&pd.fs, path1, &ino, &node));
+    if (e)
+        return e;
+    if (rc_gen != mx_wgen) {
+        rc_ino = 0;
+        rc_gen = mx_wgen;
+    }
+    while (rc_path[n] == path1[n] && path1[n] && n < RC_LEN)
+        n++;
+    if (rc_ino && n < RC_LEN && rc_path[n] == path1[n]) {
+        ino = rc_ino;
+        return errmap(mx_read_inode(&pd.fs, ino, &node));
+    }
+    e = errmap(mx_lookup(&pd.fs, path1, &ino, &node));
+    rc_ino = 0;
+    if (!e) {
+        for (n = 0; n < RC_LEN && path1[n]; n++)
+            rc_path[n] = path1[n];
+        if (n < RC_LEN) {               /* it fits, with its NUL */
+            rc_path[n] = 0;
+            rc_ino = ino;
+        }
+    }
+    return e;
 }
 
 static uint8_t is_root(const char *path) { return path[0] == '/' && !path[1]; }
@@ -729,6 +762,7 @@ static uint8_t do_mount(void)
         pd.fd[i].ino = 0;
     pd.prefix[0] = '/';
     pd.prefix[1] = 0;
+    rc_ino = 0;                                 /* another volume, other inodes */
     pd.mounted = 1;
     return 0;
 }

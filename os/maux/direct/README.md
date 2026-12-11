@@ -27,7 +27,7 @@ inodes; `lseek` is `SET_MARK`; paths are Minix paths from `/`.
 | `b59_direct.c` | the bank-59 entry |
 | `direct.s` | `$BF00` glue, reboot, interrupt gap; run-once `__init` and boot messages |
 | `kernel/` | maux patches, applied to a private copy of the patched tree: `0001` boot without ProDOS, `0002` `SYS_POLL` on the console keyboard, `0003` a killed process closes its pipes, `0004` `^C` stops a program that is still loading |
-| `vfs/` | fixes and speedups to the pinned Minix VFS, for this build only: `0001`-`0002` fixes, `0003` free counts a byte at a time, `0004` 128-byte bank copies, `0005` `mx_copy` in assembly, `0006` `mx_read` once a zone, `0007` directories walked in the cached zone |
+| `vfs/` | fixes and speedups to the pinned Minix VFS, for this build only: `0001`-`0002` fixes, `0003` free counts a byte at a time, `0004` 128-byte bank copies, `0005` `mx_copy` in assembly, `0006` `mx_read` once a zone, `0007` directories walked in the cached zone, `0008` a write counter for `pdos.c`'s remembered path |
 
 ## The workstation card (A2-882)
 
@@ -48,13 +48,13 @@ release tools use maux text (high bit, `CR`). So `cat` of a lab config file
 |---|---|
 | main `$1000-$126F` | resident glue (768 B reserved) |
 | main `$1300-$1AFF` | LSEG, as before |
-| main `$2000-$A52A` | flat kernel, 34,091 B (ProDOS build: 34,811) |
+| main `$2000-$A58E` | flat kernel, 34,191 B (ProDOS build: 34,811; limit `$A7E8`) |
 | main `$A800-$B3FF` | `__init`; the io_buffer pool afterwards |
 | main `$B400-$BFFF` | KSEG staging, gone after boot |
 | main `$BF00-$BFFF` | the global page the kernel expects, built by `__init` |
 | LC bank 2 `$D400-$DFFF` | KSEG, as before |
 | LC bank 1 `$D000-$DFFF`, bank 2 `$D000-$D3FF`, `$E000-$FEFF` | ProDOS's, now **free (about 13 KB), not yet used** |
-| aux bank 59 | Minix library and `pdos.c` (own link script, `b59.ld`) |
+| aux bank 59 | Minix library and `pdos.c` (own link script, `b59.ld`); the image ends `$BB31`, 159 B below the fixed page at `$BBD0` |
 
 ## Speed and interrupting (A2-885)
 
@@ -68,7 +68,12 @@ writes a PC histogram per command (`k` kernel, `v` bank 59, `u` user).
 Most of a command's time was the file layer: a 512-byte read cost 78,000
 cycles, 150 a byte, in a bit-at-a-time free count (`df`), 32-byte bank
 copies, a compiled `mx_copy`, and a directory read that restarted from the
-first entry for every block.
+first entry for every block. Round 2 (A2-888): `mx_read` and the directory
+walks did their 32-bit arithmetic and zone lookup for every 128-byte piece or
+32-byte entry; a read went through a 512-byte stage; and every path lookup
+(the shell's, then the kernel's three) re-read the same five zones through the
+3-slot cache. `--blocks FILE` logs each block the card is asked for, to replay
+against other cache sizes.
 
 `top` reads keys with `maux_poll` on the console (`q`, `Q`, Esc, `^C` quit;
 `c`, `p`, `m` sort; Space redraws). Other kernels refuse that poll and `top`
