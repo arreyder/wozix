@@ -414,6 +414,23 @@ static void check_perms(void)
     CHECK(mli_path(0xC1, 1, "/tmp/bf") == 0, "perm: sticky: bob removes his own");
     who(ROOT);
     CHECK(mli_path(0xC1, 1, "/tmp/af2") == 0, "perm: sticky: root removes any");
+    who(BOB);                           /* a move between directories */
+    CHECK(create("/tmp/bx", 0x04, 0, 1) == 0, "perm: sticky: bob's file to move");
+    who(ALICE);
+    CHECK(rename2("/tmp/bx", "/pub/shared/bx") == 0x4E,
+          "perm: sticky: not move bob's file out");
+    who(BOB);
+    CHECK(rename2("/tmp/bx", "/pub/bx") == 0x4E, "perm: not move into a directory it may not write");
+    CHECK(rename2("/tmp/bx", "/pub/shared/bx") == 0, "perm: but his own into one he may");
+    CHECK(mli_path(0xC1, 1, "/pub/shared/bx") == 0, "perm: and remove it");
+    who(ALICE);
+    CHECK(rename2("/pub/f", "/pub/shared/f2") == 0x4E,
+          "perm: not move her own file out of a directory she may not write");
+    who(BOB);
+    CHECK(create("/pub/shared/bd", 0x0F, 0, 0x0D) == 0 &&
+          owner_is("/pub/shared/bd", 1001, 100), "perm: a directory it makes is its own");
+    CHECK(mli_path(0xC1, 1, "/pub/shared/bd") == 0, "perm: and removes");
+    who(ROOT);
     CHECK(setattr("/tmp", 2, 0, 1000, 0) == 0, "perm: alice owns /tmp");
     who(BOB);
     create("/tmp/bf", 0x04, 0, 1);
