@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""A2-879: boot the ProDOS-free kernel and type at it, in the harness
+os/maux/a2boot/test/sim.c with the card of os/maux/direct/test/sp.S.
+
+usage: check-direct-boot.py SIM CARDROM WORKDIR ROOT
+WORKDIR holds direct.hdv, cols40.hdv, single.hdv, quiet.hdv and serial.hdv
+(scripts/test-direct-minix.sh builds them).
+"""
+import os
+import re
+import subprocess
+import sys
+
+SIM, ROM, W, ROOT = sys.argv[1:5]
+A2M = os.path.join(ROOT, 'build/tools/a2minix')
+B59 = os.path.join(ROOT, 'build/direct/obj/b59.bin')
+STACK_FLOOR = 0x80              # $0180: the page-1 copy windows are below
+fails = []
+
+
+def run(vol, *args, settle=6000000):
+    boot = os.path.join(W, vol + '.boot')
+    with open(os.path.join(W, vol), 'rb') as f, open(boot, 'wb') as g:
+        g.write(f.read(512))
+    r = subprocess.run([SIM, boot, ROM, os.path.join(W, vol), '--mockingboard',
+                        '--settle', str(settle), '--max', '700000000', *args],
+                       capture_output=True, timeout=900)
+    out = r.stdout.decode('latin-1')
+    if r.returncode:
+        raise SystemExit('sim failed: ' + r.stderr.decode('latin-1')[-500:])
+    st = dict(re.findall(r'(\w+)=(\S+)', re.search(r'(?m)^STATE .*$', out)[0]))
+    screen = re.findall(r'(?m)^SCREEN +\d+\|(.*)$', out)
+    return st, screen
+
+
+def steps(*commands):
+    """--on/--until arguments: each line is typed when the one before it has
+    printed its marker."""
+    args, wait = [], '$'
+    for i, c in enumerate(commands, 1):
+        args += ['--on', wait, c + '; echo E""ND%d\\r' % i]
+        wait = 'END%d' % i
+    return args + ['--until', wait]
+
+
+def check(ok, what, screen=()):
+    print('  %s %s' % ('ok ' if ok else 'BAD', what))
+    if not ok:
+        fails.append(what)
+        for line in screen:
+            if line:
+                print('      | ' + line)
+
+
+def sane(st, sc, what):
+    check(int(st['minsp'], 16) >= STACK_FLOOR and st['rebooted'] == '0',
+          '%s: kernel stack stayed above $0180 (lowest $01%s)'
+          % (what, st['minsp']), sc)
+
+
+def has(sc, *lines):
+    return all(l in sc for l in lines)
+
+
+def minix(img, *args):
+    r = subprocess.run([A2M, args[0], img, *args[1:]], capture_output=True)
+    return r.returncode, r.stdout
+
+
+text = lambda s: bytes(0x8D if c == '\n' else ord(c) | 0x80 for c in s)
+
+print('boot')
+st, sc = run('direct.hdv', *steps('ls /'))
+check(has(sc, 'maux direct boot: kernel from a2boot, no ProDOS',
+          'cpu: 65C02, Apple //e enhanced', 'slots: 7:smartport',
+          'disk: SmartPort slot 7 unit 1, 8192 KiB',
+          'root: minix v2 on /, read-write', 'console: 80 columns',
+          'init: /bin/sh'),
+      'boot messages from the boot-info block', sc)
+check('maux on Minix v2, booted by a2boot' in sc and
+      'maux: /etc/rc done' in sc, '/etc/issue and /etc/rc', sc)
+check('bin   boot  dev   etc   mnt   tmp   usr   var' in sc,
+      'ls / lists the Minix root', sc)
+sane(st, sc, 'boot')
+
+print('files, with __init wiped once the shell is up')
+saved = os.path.join(W, 'after.hdv')
+bank = os.path.join(W, 'bank59.bin')
+st, sc = run('direct.hdv', '--poison', '0xA800', '0x0C00', '--save', saved,
+             '--bank', '59', bank,
+             *steps('mkdir /tmp/d; cd /tmp/d; echo one > a; cp a b; mv b c',
+                    'echo two >> c; cat c; ls; pwd',
+                    'cd /; rm /tmp/d/a; chmod 600 /etc/rc'))
+check(has(sc, 'one', 'two', 'a  c', '/tmp/d/'),
+      'mkdir, redirect, cp, mv, append, ls, pwd', sc)
+sane(st, sc, 'files')
+img, mem = open(B59, 'rb').read(), open(bank, 'rb').read()
+check(mem[0x200:0x200 + len(img)] == img, 'the VFS bank is unchanged')
+check(subprocess.run(['fsck.minix', '-f', saved], capture_output=True)
+      .returncode == 0 if __import__('shutil').which('fsck.minix') else True,
+      'fsck.minix after the guest wrote')
+check(minix(saved, 'fsck')[0] == 0, 'a2minix fsck after the guest wrote')
+check(open(saved, 'rb').read(1024) == open(os.path.join(W, 'direct.hdv'),
+                                          'rb').read(1024),
+      'the boot block is untouched')
+check(minix(saved, 'cat', '/tmp/d/c')[1] == text('one\ntwo\n'),
+      '/tmp/d/c on disk: %r' % minix(saved, 'cat', '/tmp/d/c')[1])
+check(minix(saved, 'cat', '/tmp/d/a')[0] != 0, '/tmp/d/a was removed')
+check(b'0600' in minix(saved, 'stat', '/etc/rc')[1],
+      'chmod 600 reached the inode')
+
+print('second boot from that disk')
+st, sc = run('after.hdv', *steps('cat /tmp/d/c; ps'))
+check(has(sc, 'one', 'two') and any(re.match(r' +3 \S +03 +1 sh', l) for l in sc),
+      'the files are still there; ps', sc)
+st, sc = run('after.hdv', *steps('head -2 /var/log/dmesg'))
+check(sc.count('cpu: 65C02, Apple //e enhanced') == 2,
+      'dmesg: the boot log is in /var/log/dmesg', sc)
+
+print('typing ahead of disk I/O')
+st, sc = run('direct.hdv', '--on', '$',
+             'cp /etc/passwd /tmp/p\\rcmp /etc/passwd /tmp/p; echo E""Q$?\\r',
+             '--until', 'EQ0')
+check('EQ0' in sc, 'a line typed during a copy runs intact', sc)
+sane(st, sc, 'type-ahead')
+
+print('boot options')
+st, sc = run('cols40.hdv', *steps('echo ok'))
+check(st['cols'] == '40' and 'console: 40 columns' in sc and 'ok' in sc,
+      'cols=40', sc)
+st, sc = run('single.hdv', *steps('echo ok'))
+check('init: /bin/sh (single user)' in sc and 'maux: /etc/rc done' not in sc and
+      any(l.startswith('map: kernel $2000') for l in sc) and 'ok' in sc,
+      'single verbose: no /etc/rc, the memory map', sc)
+st, sc = run('quiet.hdv', *steps('head -1 /var/log/dmesg'))
+check(sc.count('maux direct boot: kernel from a2boot, no ProDOS') == 1 and
+      not any(l.startswith('cpu: ') for l in sc),
+      'quiet: no messages, still logged', sc)
+out = os.path.join(W, 'serial.out')
+st, sc = run('serial.hdv', '--ssc', out, *steps('echo ok'))
+sent = open(out, 'rb').read().split(b'\r\n')
+check(st['ssc'] == '0B/1E' and
+      sent[0] == b'maux direct boot: kernel from a2boot, no ProDOS' and
+      b'boot log also on serial at 9600 baud' in sent and
+      b'slots: 2:serial 7:smartport' in sent,
+      'console=serial baud=9600: boot log on the SSC (%s)' % st['ssc'], sc)
+
+print('bye')
+st, sc = run('direct.hdv', '--on', '$', 'bye\\r', '--until', 'NEVER')
+check(st['rebooted'] == '1', 'bye goes back through the reset vector', sc)
+
+print('check-direct-boot: ' + ('FAIL' if fails else 'PASS'))
+sys.exit(1 if fails else 0)

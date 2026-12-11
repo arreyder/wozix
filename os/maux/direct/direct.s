@@ -361,6 +361,8 @@ cell_ptr:
 vectors:
         bit $C083
         bit $C083
+        lda #$60                ; RTS where ProDOS left one: card firmware
+        sta $FF58               ; calls it to find its slot, and ROM is out
         lda #<K_MAIN_IRQ_SHIM
         sta $FFFE
         sta $03FE
@@ -693,25 +695,19 @@ ea_done:  rts
 
 ; the kernel's SSC at 8N1 and the boot baud rate, polled
 acia_setup:
-        ldx K_SER_BASELO
-        stx acs+1
-        stx acc+1
-        stx aco+1
-        inx
-        stx act+1
+        lda K_SER_BASELO        ; DATA, then STATUS, COMMAND, CONTROL
+        sta aco+1
+        inc a
+        sta act+1
+        inc a
+        sta acs+1
+        inc a
+        sta acc+1
         lda bi+BI_BAUDCODE
         ora #$10                ; internal receiver clock
-acc:    sta $C0FB               ; CONTROL (+3: patched below)
+acc:    sta $C0FB               ; CONTROL (the operands are patched above)
         lda #$0B                ; DTR, no IRQ, RTS low
 acs:    sta $C0FA               ; COMMAND
-        lda acc+1
-        clc
-        adc #3
-        sta acc+1
-        lda acs+1
-        clc
-        adc #2
-        sta acs+1
         rts
 acia_out:
         pha

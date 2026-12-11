@@ -25,9 +25,15 @@ static int rd(void *ctx, uint32_t blk, uint8_t *buf)
     return 0;
 }
 
+static int boot_writes;
+
 static int wr(void *ctx, uint32_t blk, const uint8_t *buf)
 {
     (void)ctx;
+    if (blk < 2) {
+        boot_writes++;
+        return 0;                   /* count them, keep the pattern */
+    }
     if ((long)(blk + 1) * 512 > img_len)
         return -5;
     memcpy(img + blk * 512, buf, 512);
@@ -212,6 +218,7 @@ int main(int argc, char **argv)
     if (fread(img, 1, (size_t)img_len, f) != (size_t)img_len)
         return 2;
     fclose(f);
+    memset(img, 0xA5, 1024);        /* a boot block: stage 1 lives there */
 
     pd_init(rd, wr);
     pd.slot = 7;
@@ -405,6 +412,8 @@ int main(int argc, char **argv)
     CHECK(mli_path(0xC4, 3, "/etc") == 0x04, "wrong parameter count");
     CHECK(pd_call(0x65, PARMS) == 0x01, "QUIT is not ours");
     CHECK(pd_call(0x80, PARMS) == 0x28, "READ_BLOCK");
+
+    CHECK(!boot_writes, "the boot block was written %d times", boot_writes);
 
     f = fopen(argv[1], "wb");
     fwrite(img, 1, (size_t)img_len, f);

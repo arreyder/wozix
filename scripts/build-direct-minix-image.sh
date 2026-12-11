@@ -57,9 +57,6 @@ done
 
 echo "== VFS bank: pdos.c on the pinned Minix library =="
 "$ROOT/scripts/direct-vfs-src.sh" "$D/vfs-src"
-for p in "$ROOT"/os/maux/direct/vfs/0*.patch; do
-    patch -s -p1 -d "$D/vfs-src" <"$p" || { echo "$p does not apply"; exit 1; }
-done
 (
     cd "$O"
     "$TC/ca65" --cpu 65SC02 -I "$V" -o p1code.o "$V/p1code.s"

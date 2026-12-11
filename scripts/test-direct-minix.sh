@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# test-direct-minix.sh -- A2-879: the ProDOS-free maux kernel. HOST only.
+#   1. the file layer (pdos.c) on the host against a real a2minix volume
+#   2. the image: built twice the same, fsck'd
+#   3. SSC RTS/CTS flow control, the kernel's routines in a2emu65
+#   4. boot, shell commands, boot options and bye in the typing harness
+# SKIPs when the patched maux release volume has not been built
+# (os/maux/build.sh patched).
+set -euo pipefail
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+cd "$ROOT"
+if [ ! -f third_party/src/maux-patched/build/play.po ]; then
+    echo "test-direct-minix: SKIP (run os/maux/build.sh patched first)"
+    exit 0
+fi
+. "$ROOT/scripts/lib/stage-preflight.sh"
+stage_preflight_env "$ROOT" || exit 1
+export PYTHONDONTWRITEBYTECODE=1
+export GOFLAGS="${GOFLAGS:--buildvcs=false}"
+W="$ROOT/build/direct-test"
+L="$ROOT/toolchains/.install/llvm-mos-repaired/bin"
+TC="$ROOT/toolchains/.install/cc65/bin"
+VR="${A2_VRCPU:-$ROOT/tools/vendor/vrEmu6502/src}"
+rm -rf "$W"
+mkdir -p "$W" build/tools
+
+echo "== direct: the file layer on the host =="
+go build -o build/tools/a2minix ./cmd/a2minix
+A2M="$ROOT/build/tools/a2minix"
+scripts/direct-vfs-src.sh "$W/vfs"
+V="$W/vfs/os/maux/vfs"
+gcc -std=gnu99 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+    -I "$V" -I os/maux/direct -o "$W/pdos_test" os/maux/direct/pdos_test.c \
+    os/maux/direct/pdos.c "$V/minix_rw.c" "$V/minix_ro.c"
+"$A2M" mkfs -2 -n 30 -i 256 -z 4096 "$W/t.minix" >/dev/null
+for d in bin etc tmp; do "$A2M" mkdir "$W/t.minix" /$d >/dev/null; done
+printf 'hello world\n' >"$W/motd"
+: >"$W/rc"
+head -c 3000 /dev/zero >"$W/sh"
+"$A2M" put "$W/t.minix" "$W/motd" /etc/motd --mode 0644 >/dev/null
+"$A2M" put "$W/t.minix" "$W/rc" /etc/rc --mode 0644 >/dev/null
+"$A2M" put "$W/t.minix" "$W/sh" /bin/sh --mode 0755 --gid 0x800 >/dev/null
+"$W/pdos_test" "$W/t.minix"
+"$A2M" fsck "$W/t.minix" >/dev/null
+if command -v fsck.minix >/dev/null; then fsck.minix -f "$W/t.minix" >/dev/null; fi
+
+echo "== direct: image =="
+scripts/build-direct-minix-image.sh --out "$W/direct.hdv" >"$W/build.log" 2>&1 ||
+    { tail -30 "$W/build.log"; exit 1; }
+scripts/build-direct-minix-image.sh --out "$W/again.hdv" >>"$W/build.log" 2>&1
+cmp "$W/direct.hdv" "$W/again.hdv" ||
+    { echo "test-direct-minix: volume not reproducible"; exit 1; }
+echo "  built twice, same bytes"
+
+echo "== direct: SSC RTS/CTS =="
+python3 -I -B scripts/check-direct-serial.py build/direct/maux/build/MAUXPLAY.SYSTEM \
+    build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt "$TC"
+
+echo "== direct: boot and shell =="
+if [ ! -f "$VR/vrEmu6502.c" ]; then
+    echo "direct boot: SKIP (no vrEmu6502 at $VR)"
+else
+    gcc -std=gnu99 -O2 -Wall -DVR_EMU_6502_STATIC -I "$VR" -o "$W/sim" \
+        os/maux/a2boot/test/sim.c "$VR/vrEmu6502.c" 2>"$W/sim.log" ||
+        { cat "$W/sim.log"; exit 1; }
+    "$L/mos-common-clang" -mcpu=mos65c02 -nostdlib -T os/maux/direct/test/sp.ld \
+        -o "$W/sp.bin" os/maux/direct/test/sp.S
+    for v in "cols40|cols=40" "single|single verbose" "quiet|quiet" \
+             "serial|console=serial baud=9600"; do
+        scripts/build-direct-minix-image.sh --out "$W/${v%%|*}.hdv" \
+            --cmdline "${v#*|}" >>"$W/build.log" 2>&1
+    done
+    timeout 1800 python3 -I -B scripts/check-direct-boot.py "$W/sim" \
+        "$W/sp.bin" "$W" "$ROOT"
+fi
+echo "test-direct-minix: PASS"

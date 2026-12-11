@@ -1,26 +1,33 @@
-/* sim.c -- A2-878 test fixture: enough of an Apple //e to drive a2boot's
- * menu. a2emu65 cannot type, and does not model 80STORE or PAGE2.
+/* sim.c -- test fixture: enough of an Apple //e to boot a2boot (A2-878) and
+ * the ProDOS-free maux kernel (A2-879) and to type at them. a2emu65 cannot
+ * type, and has no disk, timer, 80STORE or PAGE2.
  *
- *   sim BOOTSECTOR FAKESP VOLUME [options]
- *     --on TEXT KEYS   when TEXT is on the screen, type KEYS (\r \e \b); in
- *                      order, one pair after another
- *     --until TEXT     stop when TEXT is on the screen
- *     --banks N        RamWorks banks (default 64); 0 = no aux memory
- *     --nmos           an NMOS 6502
- *     --stuck N        aux bank N has a stuck bit in page $40
- *     --dump FILE      write main $0000-$BFFF there when stopping
- *     --settle N       wait N cycles after typed keys before the next step
- *     --save FILE      write the disk there when stopping
- *     --mockingboard   a 6522 timer 1 in slot 4, and the //e ROM's IRQ entry
- *     --trap ADDR      stop when PC gets there and print how it did
- *     --mli            print every ProDOS-style call made through $BF00
- *     --watch ADDR     print writes to that language-card address
+ *   sim BOOTSECTOR CARDROM VOLUME [options]
+ *     --on TEXT KEYS    when TEXT is on the screen, type KEYS (\r \e \b); in
+ *                       order, one pair after another
+ *     --until TEXT      stop when TEXT is on the screen
+ *     --settle N        wait N cycles after typed keys before the next step
+ *     --max N           cycle limit
+ *     --banks N         RamWorks banks (default 64); 0 = no aux memory
+ *     --nmos            an NMOS 6502
+ *     --stuck N         aux bank N has a stuck bit in page $40
+ *     --mockingboard    a 6522 timer 1 in slot 4, and the //e ROM's IRQ entry
+ *     --ssc FILE        a Super Serial Card in slot 2: what is sent goes to
+ *                       FILE; COMMAND and CONTROL are printed (STATE line)
+ *     --poison ADDR LEN fill main memory with $00 when the first keys are
+ *                       typed: code that was meant to be discarded
+ *     --dump FILE       write main $0000-$BFFF there when stopping
+ *     --bank N FILE     write aux bank N $0000-$BFFF there when stopping
+ *     --save FILE       write the disk there when stopping
+ *     --mli             print every ProDOS-style call made through $BF00
+ *     --watch ADDR      print writes to that language-card address
+ *     --trap ADDR       after $A800, stop when PC gets there and print how
  *
- * A "card" ROM that stores command, then the parameter-list address, to
- * $C0F0-$C0F2 gets a SmartPort STATUS/READ/WRITE on the volume (result at
- * $C0F3): os/maux/direct/test/sp.S (A2-879).
- *     --max N          cycle limit
- * Prints the screen, the machine state and the boot-info block. */
+ * CARDROM is the slot 7 card at $C700. Two kinds work: os/maux/a2boot/test/
+ * fakesp.S (read only, sectors preloaded where it looks) and os/maux/direct/
+ * test/sp.S, which stores a command and then its parameter-list address to
+ * $C0F0-$C0F2 to get SmartPort STATUS/READ/WRITE here (result at $C0F3).
+ * Prints the machine state, the boot-info block and the screen. */
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -48,18 +55,12 @@ static bool mockingboard;
 static uint8_t via_latch_lo, via_latch_hi, via_ier, via_ifr;
 static uint32_t via_period, via_count;
 #define HIST 4096
-static uint8_t via_read(uint16_t a);
 static long watch = -1;
-static int fire;
+static FILE *ssc;
+static uint8_t ssc_cmd, ssc_ctl;
+static uint8_t via_read(uint16_t a);
 static void via_write(uint16_t a, uint8_t v);
 static VrEmu6502 *cpu;
-
-static uint16_t zp_vec_lo(bool aux)
-{
-    uint8_t *card = aux && banks > 0 ? auxlc[bank % banks] : lc;
-
-    return (uint16_t)(card[0x2FFE] | card[0x2FFF] << 8);
-}
 
 static uint8_t *lccell(uint16_t a)
 {
@@ -120,9 +121,6 @@ static uint8_t switches(uint16_t a)
     if (a == 0xC019)    /* a 60 Hz frame; low during the blanking quarter */
         return cycles % 17030 < 12480 ? 0x80 : 0;
     if (a >= 0xC080 && a <= 0xC08F) {
-        if (getenv("LCLOG"))
-            printf("LC %llu %04X pc=%04X zp=%d rd=%d\n", cycles, a,
-                   vrEmu6502GetCurrentOpcodeAddr(cpu), altzp, ramrd);
         lcbank2 = !(a & 8);
         lcread = (a & 3) == 0 || (a & 3) == 3;
         /* write enable: two reads of an odd address; an even one stops it */
@@ -135,6 +133,8 @@ static uint8_t switches(uint16_t a)
     }
     if (a == 0xC0F3)
         return sp_err;
+    if (ssc && a == 0xC0A9)
+        return 0x10;                    /* transmitter empty, nothing in */
     return 0;
 }
 
@@ -153,7 +153,6 @@ static uint8_t rd(uint16_t a, bool dbg)
     return mainm[a];                            /* motherboard ROM */
 }
 
-static uint8_t rd(uint16_t a, bool dbg);
 static void wr(uint16_t a, uint8_t v);
 
 /* the card of sp.S: parameter list = count, unit, buffer, block or code */
@@ -226,12 +225,6 @@ static void wr(uint16_t a, uint8_t v)
     if (a < 0xC000) {
         uint8_t *to = cell(a, true);
 
-        if (getenv("WATCH59") && to == &auxm[59][a] &&
-            a == strtol(getenv("WATCH59"), NULL, 0) && ++fire)
-            printf("W59 %llu %04X=%02X pc=%04X zp=%d wr=%d sp=%02X\n", cycles,
-                   a, v, vrEmu6502GetCurrentOpcodeAddr(cpu), altzp, ramwrt,
-                   vrEmu6502GetStackPointer(cpu));
-
         if (stuck >= 0 && (a >> 8) == 0x40 && to == &auxm[stuck % 128][a])
             v &= 0xFE;
         *to = v;
@@ -276,6 +269,9 @@ static void wr(uint16_t a, uint8_t v)
         prewrite = 0;
         break;
     case 0xC073: bank = v; break;
+    case 0xC0A8: if (ssc) fputc(v, ssc); break;
+    case 0xC0AA: ssc_cmd = v; break;
+    case 0xC0AB: ssc_ctl = v; break;
     case 0xC0F0: sp_cmd = v; break;
     case 0xC0F1: sp_lo = v; break;
     case 0xC0F2: smartport((uint16_t)(sp_lo | v << 8)); break;
@@ -332,11 +328,12 @@ static long load(const char *path, uint8_t *to, long max)
 int main(int argc, char **argv)
 {
     const char *on[16][2], *until = NULL, *dump = NULL, *save = NULL;
+    const char *bankfile = NULL;
+    long poison = -1, poisonlen = 0;
+    int dumpbank = 0;
     unsigned long long settle = 0, typed_at = 0;
     long trap = -1;
-    int logat[8], nlog = 0;
-    unsigned long long logged = 0;
-    int lastpc = -1, lastop = -1;
+    int lastpc = -1;
     int armed = 0, mli = 0;
     struct { uint16_t pc; uint8_t sp, rd, wr, zp, bank, lc, p; } hist[HIST];
     unsigned nh = 0;
@@ -363,8 +360,14 @@ int main(int argc, char **argv)
             trap = strtol(argv[++i], NULL, 0);
         } else if (!strcmp(argv[i], "--watch") && i + 1 < argc) {
             watch = strtol(argv[++i], NULL, 0);
-        } else if (!strcmp(argv[i], "--log") && i + 1 < argc && nlog < 8) {
-            logat[nlog++] = (int)strtol(argv[++i], NULL, 0);
+        } else if (!strcmp(argv[i], "--ssc") && i + 1 < argc) {
+            ssc = fopen(argv[++i], "wb");
+        } else if (!strcmp(argv[i], "--poison") && i + 2 < argc) {
+            poison = strtol(argv[++i], NULL, 0);
+            poisonlen = strtol(argv[++i], NULL, 0);
+        } else if (!strcmp(argv[i], "--bank") && i + 2 < argc) {
+            dumpbank = atoi(argv[++i]) % 128;
+            bankfile = argv[++i];
         } else if (!strcmp(argv[i], "--mli")) {
             mli = 1;
         } else if (!strcmp(argv[i], "--mockingboard")) {
@@ -384,6 +387,12 @@ int main(int argc, char **argv)
     memset(mainm + 0xC100, 0, 0xF00);
     load(argv[1], mainm + 0x800, 512);
     load(argv[2], mainm + 0xC700, 0x300);
+    if (ssc) {                          /* the SSC's identification bytes */
+        mainm[0xC205] = 0x38;
+        mainm[0xC207] = 0x18;
+        mainm[0xC20B] = 0x01;
+        mainm[0xC20C] = 0x31;
+    }
     volume_len = load(argv[3], volume, sizeof volume);
     mainm[0xFBB3] = 0x06;
     mainm[0xFBC0] = 0xE0;
@@ -443,27 +452,6 @@ int main(int argc, char **argv)
             printf("\n");
         }
         lastpc = vrEmu6502GetPC(cpu);
-        if (getenv("IRQLOG") && vrEmu6502GetCurrentOpcodeAddr(cpu) != lastop) {
-            uint16_t op = vrEmu6502GetCurrentOpcodeAddr(cpu);
-
-            if ((op == 0xFF10 && !lcread) || (lcread && op == 
-                 (uint16_t)((zp_vec_lo(altzp)) )))
-                printf("IRQ %llu rd=%d wr=%d zp=%d lc=%d%d from=%04X vec=%s\n",
-                       cycles, ramrd, ramwrt, altzp, lcread, lcbank2, lastop,
-                       op == 0xFF10 ? "rom" : "ram");
-            lastop = op;
-        }
-        for (i = 0; i < nlog; i++)
-            if (vrEmu6502GetPC(cpu) == logat[i] && cycles != logged)
-                printf("LOG %llu pc=%04X bank=%d zp=%d sp=%02X x=%02X "
-                       "a=%02X pid=%02X out=%02X in=%02X "
-                       "caller=%02X irq=%02X tsp=%02X tbank=%02X sw=%02X\n",
-                       logged = cycles, logat[i], bank, altzp,
-                       vrEmu6502GetStackPointer(cpu), vrEmu6502GetX(cpu),
-                       vrEmu6502GetAcc(cpu), mainm[0x23DB], mainm[0xE9],
-                       mainm[0xEA],
-                       mainm[0x204B], mainm[0x204C], mainm[0x2054],
-                       mainm[0x2053], mainm[0x2052]);
         if (trap >= 0) {
             uint16_t pc = vrEmu6502GetPC(cpu);
 
@@ -476,19 +464,8 @@ int main(int argc, char **argv)
                 hist[nh % HIST].p = vrEmu6502GetStatus(cpu);
                 nh++;
             }
-            if (pc == 0xA800 && !lcread)
-                armed = 1;              /* past the boot loader */
-            if (armed && (fire > 1 || pc == trap && (altzp || !getenv("TRAPUSER")) ||
-                          getenv("TRAPSP") && !altzp && cycles > 4000000 &&
-                              vrEmu6502GetStackPointer(cpu) < 0x80 &&
-                              vrEmu6502GetStackPointer(cpu) > 0x20)) {
+            if (armed && pc == trap) {
                 unsigned k;
-
-                printf("REGS a=%02X x=%02X y=%02X E2=%02X%02X E4=%02X%02X\n",
-                       vrEmu6502GetAcc(cpu), vrEmu6502GetX(cpu),
-                       vrEmu6502GetY(cpu), auxm[bank % 128][0xE3],
-                       auxm[bank % 128][0xE2], auxm[bank % 128][0xE5],
-                       auxm[bank % 128][0xE4]);
 
                 for (k = nh > HIST ? nh - HIST : 0; k < nh; k++)
                     printf("TRACE %04X sp=%02X rd=%d wr=%d zp=%d bank=%d lc=%d p=%02X\n",
@@ -506,9 +483,10 @@ int main(int argc, char **argv)
             *vrEmu6502Int(cpu) = via_ifr & via_ier & 0x40 ? IntRequested
                                                           : IntCleared;
         }
-        /* the kernel's stack: main page 1, from the first handoff on */
-        if (!altzp && vrEmu6502GetStackPointer(cpu) < minsp &&
-            vrEmu6502GetStackPointer(cpu) > 0x40)
+        if (vrEmu6502GetPC(cpu) == 0xA800 && !lcread)
+            armed = 1;                  /* past the boot loader */
+        /* the lowest the kernel's stack (main page 1) went */
+        if (armed && !altzp && vrEmu6502GetStackPointer(cpu) < minsp)
             minsp = vrEmu6502GetStackPointer(cpu);
         if (cycles % 5000)
             continue;
@@ -518,6 +496,9 @@ int main(int argc, char **argv)
             cycles - typed_at >= (next ? settle : 0) &&
             shows(on[next][0])) {
             const char *k = on[next++][1];
+
+            if (poison >= 0 && next == 1 && poison + poisonlen <= 0xC000)
+                memset(mainm + poison, 0, (size_t)poisonlen);
 
             for (; *k; k++) {
                 int c = *k;
@@ -538,10 +519,10 @@ int main(int argc, char **argv)
             cycles - typed_at >= (nonk ? settle : 0) && shows(until))
             break;
     }
-    if (getenv("DUMPB59")) {
-        FILE *f = fopen(getenv("DUMPB59"), "wb");
+    if (bankfile) {
+        FILE *f = fopen(bankfile, "wb");
 
-        fwrite(auxm[59], 1, 0xC000, f);
+        fwrite(auxm[dumpbank], 1, 0xC000, f);
         fclose(f);
     }
     if (dump) {
@@ -550,23 +531,20 @@ int main(int argc, char **argv)
         fwrite(mainm, 1, 0xC000, f);
         fclose(f);
     }
+    if (ssc)
+        fclose(ssc);
     if (save) {
         FILE *f = fopen(save, "wb");
 
         fwrite(volume, 1, (size_t)volume_len, f);
         fclose(f);
     }
-    if (getenv("INITSTATE")) {
-        printf("INIT");
-        for (i = 0x1200; i < 0x1220; i++)
-            printf(" %02X", auxm[1][i]);
-        printf("\n");
-    }
     screen(s);
     printf("STATE cols=%d rd=%d wr=%d zp=%d bank=%d 80store=%d pc=%04X "
-           "cycles=%llu typed=%d/%d rebooted=%d minsp=%02X\n", col80 ? 80 : 40, ramrd,
+           "cycles=%llu typed=%d/%d rebooted=%d minsp=%02X "
+           "ssc=%02X/%02X\n", col80 ? 80 : 40, ramrd,
            ramwrt, altzp, bank, store80, vrEmu6502GetPC(cpu), cycles, next,
-           nonk, rebooted, minsp);
+           nonk, rebooted, minsp, ssc_cmd, ssc_ctl);
     printf("BOOTINFO");
     for (i = 0; i < 100; i++)
         printf(" %02X", mainm[0x300 + i]);

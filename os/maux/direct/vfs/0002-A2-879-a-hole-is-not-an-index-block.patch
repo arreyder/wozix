@@ -1,0 +1,30 @@
+A2-879: freeing a file must not treat zone 0 as its double-indirect block
+
+mx_zone_valid(fs, 0) is true (0 = hole), so rw_drop_masters passed a missing
+double-indirect block (zone[8] == 0) to rw_free_double_children. That reads
+block 0 as an index block: every non-zero word is cleared, written back, and,
+where it happens to name a data zone, that zone is freed. Any unlink or
+truncate of an ordinary file did it. A volume with a blank boot block is
+unharmed; one that boots (a2boot, A2-878) loses its boot sector and can lose
+other files' zones.
+
+--- a/os/maux/vfs/minix_rw.c
++++ b/os/maux/vfs/minix_rw.c
+@@ -432,7 +432,7 @@
+ static int rw_free_double_children(mx_fs_t *fs, uint32_t master)
+ {
+     uint32_t k;
+-    if (!mx_zone_valid(fs, master))
++    if (!master || !mx_zone_valid(fs, master))
+         return MX_OK; /* 0 = hole, or out-of-range: never touch it */
+     for (k = 0; k < MX_INDIRECT_PER; ++k) {
+         const uint8_t *p;
+@@ -496,7 +496,7 @@
+             return MX_EIO;
+     }
+     if (keep <= (uint32_t)MX_DIRECT_ZONES + MX_INDIRECT_PER &&
+-        mx_zone_valid(fs, in->zone[8])) {
++        in->zone[8] && mx_zone_valid(fs, in->zone[8])) {
+         uint32_t z = in->zone[8];
+         if (rw_free_double_children(fs, z) != MX_OK)
+             return MX_EIO;
