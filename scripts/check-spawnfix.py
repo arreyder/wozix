@@ -11,6 +11,13 @@ with its own pid, and the child's SYS_WAIT matched itself,
 slept on its own pid channel, and the machine idled forever.
 :loadfail must fail the spawn (jmp PRC_FAIL_A).
 
+Defect 3 (vroot.s VR_XLATE :mnt, A2-827): XLATE stripped
+"/mnt" and cleared VR_PEND, converting the path to a physical
+"/MINIX/..." form. The spawn loader's VFS probes run AFTER
+the copier's XLATE, so they saw pend=0 + a mangled path and
+missed to the stamped MLI (NODEV). :mnt must stay virtual:
+VR_PEND back on, path intact, carry clear.
+
 Defect 2 (cutseg.s CSEG_VPROBE :shape): the path buffer is
 7-bit folded (procfd AND #$7F), but Merlin char literals carry
 $80 (#"/" assembles to #$AF, measured), so every shape compare
@@ -24,6 +31,8 @@ Checks:
   2. cutseg.s: the :shape..:move span of CSEG_VPROBE contains
      no char-literal compares and carries the numeric set
      2F 64 65 76 6D 6E 74.
+  3. vroot.s: VR_XLATE's :mnt tail re-pends (sta VR_PEND) and
+     returns carry-clear WITHOUT jmp'ing VR_DEL.
   3. Built MAUXPLAY_CSEG (when present) is exactly 768 B.
 
 Artifact checks SKIP (not FAIL) when the patched build has not
@@ -41,6 +50,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 P2 = ROOT / "third_party/src/maux-patched/src/kernel/process2.s"
 CS = ROOT / "third_party/src/maux-patched/src/kernel/cutseg.s"
+VR = ROOT / "third_party/src/maux-patched/src/kernel/vroot.s"
 failures = []
 
 
@@ -62,7 +72,7 @@ def code_lines(text):
 def main():
     patched = (pathlib.Path(sys.argv[1]) if len(sys.argv) > 1
                else ROOT / "third_party/src/maux-patched")
-    for p in (P2, CS):
+    for p in (P2, CS, VR):
         if not p.exists():
             fail(f"source missing at {p}")
     if failures:
@@ -97,7 +107,21 @@ def main():
             if hx not in span:
                 fail(f"cutseg.s: :shape missing numeric compare {hx}")
 
-    # 3. Built CSEG size (drop-in 768 B).
+    # 3. VR_XLATE :mnt stays virtual (re-pend, no VR_DEL strip).
+    vr_text = VR.read_text(errors="replace")
+    m = re.search(r"^:mnt\b(.*?)^:noent\b", vr_text, re.M | re.S)
+    if not m:
+        fail("vroot.s: VR_XLATE :mnt..:noent span not found")
+    else:
+        span = m.group(1)
+        code = "\n".join(ln.split(";")[0] for ln in span.splitlines())
+        if re.search(r"\b(jmp|jsr)\s+VR_DEL\b", code):
+            fail("vroot.s: VR_XLATE :mnt still strips via VR_DEL "
+                 "(loader probes then miss: pend=0, mangled path)")
+        if not re.search(r"\bsta\s+VR_PEND\b", code):
+            fail("vroot.s: VR_XLATE :mnt does not re-pend VR_PEND")
+
+    # 4. Built CSEG size (drop-in 768 B).
     cseg = patched / "build" / "MAUXPLAY_CSEG"
     if cseg.exists():
         size = cseg.stat().st_size
@@ -108,7 +132,8 @@ def main():
         print(f"FAIL check-spawnfix: {len(failures)} failure(s)")
         return 1
     print("PASS check-spawnfix: :loadfail fails the spawn; "
-          "CSEG_VPROBE shape compares are 7-bit numeric")
+          "CSEG_VPROBE shape compares are 7-bit numeric; "
+          "VR_XLATE :mnt stays virtual")
     return 0
 
 
