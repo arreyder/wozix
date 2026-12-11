@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "pdos.h"
+#include "kbind.h"
 
 static uint8_t mainm[0x10000];
 static uint8_t *img;
@@ -224,6 +225,233 @@ static void check_counts(void)
           (unsigned)zfree, (unsigned)ifree);
 }
 
+/* -- who is asking: uid, gid, rwx, sticky, set-user-ID (A2-893) ----------- */
+
+/* the glue's credentials for each caller */
+static uint16_t t_uid[16];
+static uint8_t t_gid[16];
+
+static void as(uint8_t pid, uint16_t uid, uint8_t gid)
+{
+    t_uid[pid] = uid;
+    t_gid[pid] = gid;
+}
+
+static void who(uint8_t pid) { pd_who(pid, t_uid[pid], t_gid[pid]); }
+
+static uint8_t setattr(const char *path, uint8_t mask, uint16_t mode,
+                       uint16_t uid, uint16_t gid)
+{
+    memset(mainm + PARMS, 0, 32);
+    mainm[PARMS] = 6;
+    p16(PARMS + 1, PATH1);
+    pstr(PATH1, path);
+    mainm[PARMS + 3] = mask;
+    p16(PARMS + 4, mode);
+    p16(PARMS + 6, uid);
+    p16(PARMS + 8, gid);
+    return pd_call(0xD8, PARMS);
+}
+
+/* open for reading (the kernel's PRC_ROI says so) or for writing */
+static int opn(const char *path, int ro)
+{
+    mainm[KB_ROI] = ro ? KB_OFTF_RO : 0;
+    return op(path);
+}
+
+/* the loader's open: its own parameter list address */
+static int run(const char *path)
+{
+    uint8_t e;
+
+    memset(mainm + KB_LOADER, 0, 6);
+    mainm[KB_LOADER] = 3;
+    p16(KB_LOADER + 1, PATH1);
+    pstr(PATH1, path);
+    e = pd_call(0xC8, KB_LOADER);
+    return e ? -e : mainm[KB_LOADER + 5];
+}
+
+static int owner_is(const char *path, uint16_t uid, uint16_t gid)
+{
+    uint16_t i;
+    mx_inode_t in;
+    uint16_t ou = mx_uid;
+    uint16_t og = mx_gid;
+    int e;
+
+    mx_uid = 0;                             /* look as root */
+    e = mx_lookup(&pd.fs, path, &i, &in);
+    mx_uid = ou;
+    mx_gid = og;
+    return e == MX_OK && in.uid == uid && in.gid == gid;
+}
+
+static void check_perms(void)
+{
+    enum { ROOT = 1, ALICE = 5, BOB = 6, CAROL = 7 };
+    uint16_t done;
+    int ref;
+
+    as(ROOT, 0, 0);
+    as(ALICE, 1000, 100);
+    as(BOB, 1001, 100);                     /* alice's group */
+    as(CAROL, 1002, 200);                   /* neither */
+    who(ROOT);
+    CHECK(create("/pub", 0x0F, 0, 0x0D) == 0, "perm: mkdir /pub");
+    CHECK(create("/pub/f", 0x04, 0, 1) == 0, "perm: create /pub/f");
+    CHECK(create("/pub/g", 0x04, 0, 1) == 0, "perm: create /pub/g");
+    CHECK(create("/pub/shared", 0x0F, 0, 0x0D) == 0, "perm: mkdir shared");
+    CHECK(create("/pub/d", 0x0F, 0, 0x0D) == 0, "perm: mkdir d");
+    CHECK(create("/pub/d/x", 0x04, 0, 1) == 0, "perm: create d/x");
+    CHECK(owner_is("/pub/f", 0, 0), "perm: root owns what root creates");
+    CHECK(setattr("/pub/f", 7, 0640, 1000, 100) == 0, "perm: chown+chmod f");
+    CHECK(setattr("/pub/g", 7, 0604, 1000, 100) == 0, "perm: chown+chmod g");
+    CHECK(setattr("/pub/shared", 1, 0777, 0, 0) == 0, "perm: shared 0777");
+    CHECK(setattr("/pub/d", 7, 0700, 1000, 100) == 0, "perm: d 0700 alice");
+
+    /* owner, group, other, and root */
+    who(ALICE);
+    CHECK((ref = opn("/pub/f", 1)) >= 1, "perm: owner reads 0640");
+    byref(0xCC, 1, ref);
+    CHECK((ref = opn("/pub/f", 0)) >= 1 &&
+          io(0xCB, ref, BUF, 1, &done) == 0, "perm: owner writes 0640");
+    byref(0xCC, 1, ref);
+    who(BOB);
+    CHECK((ref = opn("/pub/f", 1)) >= 1, "perm: group reads 0640");
+    byref(0xCC, 1, ref);
+    CHECK(opn("/pub/f", 0) == -0x4E, "perm: group may not write 0640");
+    who(CAROL);
+    CHECK(opn("/pub/f", 1) == -0x4E, "perm: other may not read 0640");
+    CHECK(opn("/pub/g", 1) >= 1, "perm: other reads 0604");
+    byref(0xCC, 1, 0);
+    who(BOB);
+    CHECK(opn("/pub/g", 1) == -0x4E, "perm: the group's bits, not other's");
+    who(ROOT);
+    CHECK((ref = opn("/pub/f", 1)) >= 1 && opn("/pub/f", 0) >= 1 &&
+          opn("/pub/g", 0) >= 1, "perm: root opens anything");
+    byref(0xCC, 1, 0);
+
+    /* a write that comes after the mode was taken away */
+    who(ALICE);
+    ref = opn("/pub/f", 0);
+    who(ROOT);
+    setattr("/pub/f", 1, 0440, 0, 0);
+    who(ALICE);
+    CHECK(io(0xCB, ref, BUF, 1, &done) == 0x4E, "perm: write after chmod 0440");
+    CHECK(io(0xCA, ref, BUF, 1, &done) == 0, "perm: still reads");
+    who(ROOT);
+    setattr("/pub/f", 1, 0200, 0, 0);       /* write-only, owner alice */
+    who(ALICE);
+    CHECK(io(0xCA, ref, BUF, 1, &done) == 0x4E, "perm: read after chmod 0200");
+    byref(0xCC, 1, 0);
+    who(ROOT);
+    setattr("/pub/f", 1, 0640, 0, 0);
+
+    /* search permission on the way: the path cache must not hand a root
+     * lookup to someone else */
+    who(ROOT);
+    CHECK((ref = opn("/pub/d/x", 1)) >= 1, "perm: root walks d");
+    byref(0xCC, 1, ref);
+    who(BOB);
+    CHECK(opn("/pub/d/x", 1) == -0x4E, "perm: no search on d (cache)");
+    CHECK(gfi("/pub/d/x") == 0x4E, "perm: no search on d (info)");
+    who(ALICE);
+    CHECK((ref = opn("/pub/d/x", 1)) >= 1, "perm: its owner walks d");
+    byref(0xCC, 1, ref);
+    CHECK(mli_path(0xC6, 1, "/pub/d") == 0, "perm: owner cd d");
+    mli_path(0xC6, 1, "/");
+    who(BOB);
+    CHECK(mli_path(0xC6, 1, "/pub/d") == 0x4E, "perm: no cd d");
+    CHECK(mli_path(0xC6, 1, "/pub") == 0, "perm: cd /pub");
+    mli_path(0xC6, 1, "/");
+
+    /* creating and removing needs write and search in the directory */
+    CHECK(create("/pub/new", 0x04, 0, 1) == 0x4E, "perm: bob cannot create in /pub");
+    CHECK(create("/pub/shared/b", 0x04, 0, 1) == 0, "perm: bob creates in shared");
+    CHECK(owner_is("/pub/shared/b", 1001, 100), "perm: the new file is bob's");
+    CHECK(create("/pub/shared/b2", 0x04, 0x0777, 1) == 0 &&
+          owner_is("/pub/shared/b2", 1001, 100), "perm: aux is a gid for root only");
+    CHECK(create("/pub/d/y", 0x04, 0, 1) == 0x4E, "perm: no create in d");
+    CHECK(mli_path(0xC1, 1, "/pub/d/x") == 0x4E, "perm: no destroy in d");
+    CHECK(rename2("/pub/f", "/pub/h") == 0x4E, "perm: no rename in /pub");
+    who(CAROL);
+    CHECK(mli_path(0xC1, 1, "/pub/shared/b") == 0, "perm: not sticky: anyone removes");
+    who(BOB);
+    CHECK(mli_path(0xC1, 1, "/pub/shared/b2") == 0, "perm: and its owner");
+
+    /* a sticky directory: /tmp is 01777 */
+    who(ROOT);
+    CHECK(setattr("/tmp", 1, 01777, 0, 0) == 0, "perm: /tmp sticky");
+    who(BOB);
+    CHECK(create("/tmp/bf", 0x04, 0, 1) == 0, "perm: bob creates in /tmp");
+    who(ALICE);
+    CHECK(mli_path(0xC1, 1, "/tmp/bf") == 0x4E, "perm: sticky: no destroy of bob's");
+    CHECK(rename2("/tmp/bf", "/tmp/af") == 0x4E, "perm: sticky: no rename of bob's");
+    CHECK(create("/tmp/af", 0x04, 0, 1) == 0, "perm: alice creates in /tmp");
+    CHECK(rename2("/tmp/af", "/tmp/bf") == 0x4E, "perm: sticky: no rename over bob's");
+    CHECK(rename2("/tmp/af", "/tmp/af2") == 0, "perm: sticky: rename her own");
+    who(BOB);
+    CHECK(mli_path(0xC1, 1, "/tmp/af2") == 0x4E, "perm: sticky: bob not alice's");
+    CHECK(mli_path(0xC1, 1, "/tmp/bf") == 0, "perm: sticky: bob removes his own");
+    who(ROOT);
+    CHECK(mli_path(0xC1, 1, "/tmp/af2") == 0, "perm: sticky: root removes any");
+    CHECK(setattr("/tmp", 2, 0, 1000, 0) == 0, "perm: alice owns /tmp");
+    who(BOB);
+    create("/tmp/bf", 0x04, 0, 1);
+    who(ALICE);
+    CHECK(mli_path(0xC1, 1, "/tmp/bf") == 0, "perm: sticky: the directory's owner removes");
+    who(ROOT);
+    setattr("/tmp", 2, 0, 0, 0);
+
+    /* chmod, chown, set file info */
+    who(BOB);
+    CHECK(setattr("/pub/f", 1, 0666, 0, 0) == 0x4E, "perm: bob cannot chmod alice's");
+    CHECK(mli_path(0xC3, 7, "/pub/f") == 0x4E, "perm: bob cannot set its info");
+    who(ALICE);
+    CHECK(setattr("/pub/f", 1, 0660, 0, 0) == 0, "perm: alice chmods her own");
+    CHECK(setattr("/pub/f", 2, 0, 1001, 0) == 0x4E, "perm: alice cannot give it away");
+    CHECK(setattr("/pub/f", 4, 0, 0, 100) == 0x4E, "perm: nor chgrp, to any group");
+    who(ROOT);
+    CHECK(setattr("/pub/f", 2, 0, 1001, 0) == 0 && owner_is("/pub/f", 1001, 100),
+          "perm: root gives it away");
+    CHECK(setattr("/pub/f", 7, 0640, 1000, 100) == 0, "perm: and back");
+
+    /* the loader: x, no r needed; set-user-ID goes to the kernel */
+    CHECK(create("/pub/x", 0x06, 0x0800, 1) == 0, "perm: create /pub/x");
+    CHECK((ref = opn("/pub/x", 0)) >= 1 && io(0xCB, ref, BUF, 4, &done) == 0,
+          "perm: fill /pub/x");
+    byref(0xCC, 1, ref);
+    CHECK(setattr("/pub/x", 7, 0711, 1000, 100) == 0, "perm: x 0711");
+    CHECK(create("/pub/su", 0x06, 0x0800, 1) == 0, "perm: create /pub/su");
+    CHECK(setattr("/pub/su", 7, 04755, 0, 0) == 0, "perm: su 04755");
+    CHECK(create("/pub/sg", 0x06, 0x0800, 1) == 0, "perm: create /pub/sg");
+    CHECK(setattr("/pub/sg", 7, 02755, 0, 5) == 0, "perm: sg 02755");
+    who(CAROL);
+    CHECK(run("/pub/f") == -0x4E, "perm: no x: not run");
+    CHECK((ref = run("/pub/x")) >= 1, "perm: other runs 0711");
+    CHECK(io(0xCA, ref, BUF, 4, &done) == 0 && done == 4,
+          "perm: the loader reads without r (%u)", done);
+    byref(0xCC, 1, ref);
+    CHECK(opn("/pub/x", 1) == -0x4E, "perm: but nobody else reads it");
+    memset(mainm + KB_SUID, 0xEE, 4);
+    CHECK((ref = run("/pub/x")) >= 1 && mainm[KB_SUID] == 0xEE,
+          "perm: a plain program leaves K_SUID alone");
+    byref(0xCC, 1, ref);
+    CHECK((ref = run("/pub/su")) >= 1 && mainm[KB_SUID] == CAROL &&
+          mainm[KB_SUID + 1] == 0 && mainm[KB_SUID + 2] == 0 &&
+          mainm[KB_SUID + 3] == 200, "perm: set-user-ID: root, her own gid");
+    byref(0xCC, 1, ref);
+    CHECK((ref = run("/pub/sg")) >= 1 && mainm[KB_SUID] == CAROL &&
+          mainm[KB_SUID + 1] == (1002 & 255) && mainm[KB_SUID + 2] == (1002 >> 8) &&
+          mainm[KB_SUID + 3] == 5, "perm: set-group-ID: her uid, gid 5");
+    byref(0xCC, 1, 0);
+
+    who(ROOT);
+    byref(0xCC, 1, 0);
+}
+
 int main(int argc, char **argv)
 {
     char names[4096];
@@ -399,6 +627,9 @@ int main(int argc, char **argv)
           mainm[PARMS + 12] == 30 && mainm[PARMS + 13] == 14,
           "date conversion: %04x %02u:%02u", g16(PARMS + 10),
           mainm[PARMS + 13], mainm[PARMS + 12]);
+    mainm[KB_ROI] = 0;
+    CHECK(op("/tmp/prog") == -0x4E, "open a read-only file for writing");
+    mainm[KB_ROI] = KB_OFTF_RO;
     ref = op("/tmp/prog");
     CHECK(io(0xCB, ref, BUF, 1, &done) == 0x4E, "write to read only");
     CHECK(mli_path(0xC1, 1, "/tmp/prog") == 0x4E, "destroy read only");
@@ -536,6 +767,9 @@ int main(int argc, char **argv)
     CHECK(pd_call(0x65, PARMS) == 0x01, "QUIT is not ours");
     CHECK(pd_call(0x80, PARMS) == 0x28, "READ_BLOCK");
 
+    who(0);
+    check_perms();
+    who(0);
     CHECK(!boot_writes, "the boot block was written %d times", boot_writes);
 
     f = fopen(argv[1], "wb");

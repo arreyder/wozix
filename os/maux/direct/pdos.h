@@ -61,6 +61,9 @@ int pd_cout(uint16_t dst, const void *src, uint16_t len);
 
 void pd_init(mx_read_blk512_fn rfn, mx_write_blk512_fn wfn);
 
+/* Who makes the next calls: pid, uid and gid (A2-893). uid 0 is root. */
+void pd_who(uint8_t pid, uint16_t uid, uint8_t gid);
+
 /* One MLI call: parms is the Main address of the parameter list. Returns the
  * ProDOS error code, 0 for success. */
 uint8_t pd_call(uint8_t cmd, uint16_t parms);

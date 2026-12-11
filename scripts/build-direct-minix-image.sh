@@ -74,6 +74,8 @@ for f in MAUXPLAY.SYSTEM MAUXPLAY_KSEG MAUXPLAY_LSEG bye.bin; do
     [ -s "$K/build/$f" ] || { echo "no $f"; exit 1; }
 done
 
+python3 -I scripts/direct-kbind.py "$K/build/MAUXPLAY.SYSTEM_Output.txt" "$O/kbind.inc" "$O/kbind.h"
+
 echo "== VFS bank: pdos.c on the pinned Minix library =="
 "$ROOT/scripts/direct-vfs-src.sh" "$D/vfs-src"
 (
@@ -84,7 +86,7 @@ echo "== VFS bank: pdos.c on the pinned Minix library =="
     "$L/mos-common-clang" -mcpu=mos65c02 -c "$V/b59stub.s" -o b59stub.o
     "$L/mos-common-clang" -mcpu=mos65c02 -c "$ROOT/os/maux/direct/b59asm.s" -o b59asm.o
     "$L/mos-common-clang" -mcpu=mos65c02 -Oz -flto -nostartfiles -I "$V" \
-        -I "$ROOT/os/maux/direct" -T "$ROOT/os/maux/direct/b59.ld" -L "$V" \
+        -I "$ROOT/os/maux/direct" -I "$O" -T "$ROOT/os/maux/direct/b59.ld" -L "$V" \
         -Wl,--gc-sections -Wl,-Map=b59.map -o b59.bin \
         "$ROOT/os/maux/direct/b59_direct.c" "$ROOT/os/maux/direct/pdos.c" \
         "$V/minix_rw.c" "$V/minix_ro.c" b59stub.o b59p1.o b59asm.o \
@@ -92,7 +94,6 @@ echo "== VFS bank: pdos.c on the pinned Minix library =="
 )
 
 echo "== glue and __init =="
-python3 -I scripts/direct-kbind.py "$K/build/MAUXPLAY.SYSTEM_Output.txt" "$O/kbind.inc"
 "$TC/ca65" -g --cpu 65C02 -I "$O" -I "$V" -o "$O/direct.o" os/maux/direct/direct.s
 for m in spblk vfsp1_asm; do
     "$TC/ca65" --cpu 65SC02 -I "$V" -D SP_MASK_IRQ=1 -D 'SP_BOUNCE=$0800' \

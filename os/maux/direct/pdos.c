@@ -5,6 +5,7 @@
  * the Minix library): one global state, helpers kept out of line.
  */
 #include "pdos.h"
+#include "kbind.h"       /* where the kernel keeps what whoami() reads */
 
 /* ProDOS error codes, and the maux-private ones (osmaperrno) at $EC-$EF */
 #define E_CALL      0x01
@@ -28,6 +29,7 @@
 
 #define PD_F_DIR     0x01
 #define PD_F_WRITTEN 0x02
+#define PD_F_EXEC    0x04       /* opened by the loader: read without r */
 
 #define DIR_ENTRY 39            /* one ProDOS directory entry */
 #define DIR_PER   13            /* entries in a 512-byte block */
@@ -87,7 +89,8 @@ static NOINLINE uint8_t errmap(int e)
     case MX_ENOTEMPTY: return E_NOTEMPTY;
     case MX_EROFS:     return E_ROFS;
     case MX_EINVAL:    return E_PARAM;
-    case MX_EPERM:     return E_ACCESS;
+    case MX_EPERM:
+    case MX_EACCES:    return E_ACCESS;
     default:           return E_IO;
     }
 }
@@ -182,7 +185,7 @@ static uint16_t rc_ino, rc_gen;
 static char rc_path[RC_LEN];
 
 /* The path at arg[off] into path1, looked up into ino/node. */
-static NOINLINE uint8_t named(uint8_t off)
+static NOINLINE uint8_t find(uint8_t off)
 {
     uint8_t e = path_arg(off, path1), n = 0;
 
@@ -212,6 +215,43 @@ static NOINLINE uint8_t named(uint8_t off)
 }
 
 static uint8_t is_root(const char *path) { return path[0] == '/' && !path[1]; }
+
+/* Whether the caller may do `want` to the file in node: 0, or E_ACCESS.
+ * want 1 search or run, 2 write (a file with no write bit at all stays
+ * write-protected, root too, as under ProDOS), 4 read, 8 own it (root does),
+ * 0 nothing asked. */
+static NOINLINE uint8_t allowed(uint8_t want)
+{
+    if (want == 8)
+        return mx_uid && node.uid != mx_uid ? E_ACCESS : 0;
+    if (want == 2 && !(node.mode & 0222))
+        return E_ACCESS;
+    return want && mx_perm(&node, want) ? E_ACCESS : 0;
+}
+
+/* find(), then what the caller wants of it */
+static NOINLINE uint8_t named(uint8_t off, uint8_t want)
+{
+    uint8_t e = find(off);
+
+    return e ? e : allowed(want);
+}
+
+/* -- who is asking (A2-893) ---------------------------------------------- */
+
+/* The glue sends the caller's pid, uid and gid with every request (from the
+ * kernel's tables, procspawn2.s). A path remembered for someone else was
+ * walked with their search permission: forget it. */
+static uint8_t caller;                  /* its pid */
+
+void pd_who(uint8_t pid, uint16_t uid, uint8_t gid)
+{
+    if (uid != mx_uid || gid != mx_gid)
+        rc_ino = 0;
+    caller = pid;
+    mx_uid = uid;
+    mx_gid = gid;
+}
 
 /* -- ProDOS attributes of an inode --------------------------------------- */
 
@@ -350,14 +390,17 @@ static NOINLINE uint8_t by_ref(void)
     return 0;
 }
 
-/* by_ref() and its inode */
-static NOINLINE uint8_t ref_node(void)
+/* by_ref() and its inode, and whether the caller may do `want` to it (not
+ * the loader's own, or a directory's: those were asked at the open) */
+static NOINLINE uint8_t ref_node(uint8_t want)
 {
     uint8_t e = by_ref();
 
     if (e)
         return e;
-    return mx_read_inode(&pd.fs, file->ino, &node) != MX_OK ? E_IO : 0;
+    if (mx_read_inode(&pd.fs, file->ino, &node) != MX_OK)
+        return E_IO;
+    return file->flags & (PD_F_DIR | PD_F_EXEC) ? 0 : allowed(want);
 }
 
 static NOINLINE uint32_t eof_of(void)
@@ -369,9 +412,15 @@ static NOINLINE uint32_t eof_of(void)
 static uint8_t do_open(void)
 {
     pd_fd_t *f;
-    uint8_t i, e;
+    uint8_t i, e, want = 1, intent = 0, run = parms == KB_LOADER;
 
-    e = named(1);
+    /* the kernel's own open of a program asks to run it; else it is what the
+     * caller opened it for (the kernel keeps that in PRC_ROI): read or write */
+    if (!run) {
+        pd_cin(&intent, KB_ROI, 1);
+        want = intent & KB_OFTF_RO ? 4 : 2;
+    }
+    e = named(1, want);
     if (e)
         return e;
     for (i = 0; i < PD_MAXFD && pd.fd[i].ino; i++)
@@ -381,11 +430,16 @@ static uint8_t do_open(void)
     f = &pd.fd[i];
     f->ino = ino;
     f->pos = 0;
-    f->flags = 0;
+    f->flags = run ? PD_F_EXEC : 0;
     dircur.ino = 0;
     if (mx_is_dir(&node)) {
         f->flags = PD_F_DIR;
         f->nfiles = count_files(&node);
+    }
+    if (run && node.mode & 06000) {     /* set-user-ID, set-group-ID: K_SUID */
+        pd_cout(KB_SUID, &caller, 1);
+        pd_cout(KB_SUID + 1, node.mode & 04000 ? &node.uid : &mx_uid, 2);
+        pd_cout(KB_SUID + 3, node.mode & 02000 ? &node.gid : &mx_gid, 1);
     }
     i++;
     return reply(5, &i, 1);
@@ -394,9 +448,9 @@ static uint8_t do_open(void)
 /* READ and WRITE parameter lists: ref, buffer, request, transferred. */
 static uint16_t xbuf, xreq, xdone;
 
-static NOINLINE uint8_t xfer_args(void)
+static NOINLINE uint8_t xfer_args(uint8_t want)
 {
-    uint8_t e = ref_node();
+    uint8_t e = ref_node(want);
 
     xbuf = rd16(arg + 2);
     xreq = rd16(arg + 4);
@@ -413,7 +467,7 @@ static NOINLINE uint8_t xfer_done(uint8_t e)
 static uint8_t do_read(void)
 {
     uint32_t eof;
-    uint8_t e = xfer_args();
+    uint8_t e = xfer_args(4);
 
     if (e)
         return e;
@@ -463,11 +517,11 @@ static uint8_t do_read(void)
 
 static uint8_t do_write(void)
 {
-    uint8_t e = xfer_args();
+    uint8_t e = xfer_args(2);
 
     if (e)
         return e;
-    if (file->flags & PD_F_DIR || !(node.mode & 0200))
+    if (file->flags & PD_F_DIR)
         return E_ACCESS;
     while (xdone < xreq) {
         uint16_t n = (uint16_t)(xreq - xdone);
@@ -521,7 +575,7 @@ static uint8_t do_close(uint8_t flush)
 /* SET_MARK, GET_MARK, SET_EOF, GET_EOF: ref, 3 bytes. */
 static uint8_t do_mark(uint8_t cmd)
 {
-    uint8_t e = ref_node();
+    uint8_t e = ref_node(cmd == 0xD0 ? 2 : 0);
     uint32_t v;
     int r;
 
@@ -533,7 +587,7 @@ static uint8_t do_mark(uint8_t cmd)
         return 0;
     }
     if (cmd == 0xD0) {                          /* SET_EOF */
-        if (file->flags & PD_F_DIR || !(node.mode & 0200))
+        if (file->flags & PD_F_DIR)
             return E_ACCESS;
         r = mx_truncate(&pd.fs, file->ino, v);
         if (r != MX_OK)
@@ -551,8 +605,8 @@ static uint8_t do_mark(uint8_t cmd)
 
 static uint8_t do_create(void)
 {
-    uint16_t mode, made = 0;
-    uint8_t e = named(1);
+    uint16_t mode, g = mx_gid, made = 0;
+    uint8_t e = named(1, 0);
     int r;
 
     if (!e)
@@ -560,6 +614,8 @@ static uint8_t do_create(void)
     if (e != E_NOTFOUND)
         return e;
     mode = (uint16_t)(arg[3] & 2 ? 0644 : 0444);
+    if (!mx_uid && rd16(arg + 5))       /* aux is its gid, for root */
+        mx_gid = rd16(arg + 5);
     if (arg[7] == 0x0D || arg[4] == 0x0F) {
         r = mx_mkdir(&pd.fs, path1, (uint16_t)(mode | 0111), &made);
     } else {
@@ -567,14 +623,13 @@ static uint8_t do_create(void)
             mode |= 0111;
         r = mx_create(&pd.fs, path1, mode, &made);
     }
-    if (r == MX_OK && rd16(arg + 5))
-        r = mx_set_gid(&pd.fs, made, rd16(arg + 5));
+    mx_gid = g;                         /* the new inode took the caller's */
     return commit(r);
 }
 
 static uint8_t do_destroy(void)
 {
-    uint8_t e = named(1), i;
+    uint8_t e = named(1, 0), i;
 
     if (e)
         return e;
@@ -599,7 +654,7 @@ static uint8_t do_rename(void)
 static uint8_t do_set_info(void)
 {
     uint16_t mode;
-    uint8_t e = named(1);
+    uint8_t e = named(1, 8);
 
     if (e)
         return e;
@@ -618,7 +673,7 @@ static uint8_t do_set_info(void)
 /* GET_FILE_INFO: parms +3 .. +17 */
 static uint8_t do_get_info(void)
 {
-    uint8_t e = named(1);
+    uint8_t e = named(1, 0);
 
     if (e)
         return e;
@@ -667,7 +722,7 @@ static uint8_t do_online(void)
 
 static uint8_t do_set_prefix(void)
 {
-    uint8_t e = named(1), n;
+    uint8_t e = named(1, 1), n;
 
     if (e)
         return e;
@@ -702,9 +757,11 @@ static uint8_t do_setattr(void)
         return E_PARAM;
     if (arg[0] != 6)
         return E_PCOUNT;
-    e = path_arg(1, path1);
+    e = named(1, 8);                    /* chmod: its owner */
     if (e)
         return e;
+    if (mx_uid && arg[3] & (MX_SA_UID | MX_SA_GID))
+        return E_ACCESS;                /* chown and chgrp: root */
     return commit(mx_setattr(&pd.fs, path1, arg[3], rd16(arg + 4),
                              rd16(arg + 6), rd16(arg + 8),
                              (uint32_t)rd16(arg + 10) |
@@ -793,6 +850,7 @@ uint8_t pd_call(uint8_t cmd, uint16_t list)
         return do_mount();
     if (cmd == 0x82)                            /* GET_TIME: no clock */
         return 0;
+
     if (cmd == PD_SETATTR || cmd == PD_LINK || cmd == PD_STATFS) {
         if (!pd.mounted)
             return E_IO;

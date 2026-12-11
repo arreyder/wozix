@@ -31,7 +31,7 @@ A2M="$ROOT/build/tools/a2minix"
 scripts/direct-vfs-src.sh "$W/vfs"
 V="$W/vfs/os/maux/vfs"
 gcc -std=gnu99 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
-    -I "$V" -I os/maux/direct -o "$W/pdos_test" os/maux/direct/pdos_test.c \
+    -I "$V" -I os/maux/direct -I os/maux/direct/test -o "$W/pdos_test" os/maux/direct/pdos_test.c \
     os/maux/direct/pdos.c "$V/minix_rw.c" "$V/minix_ro.c"
 "$A2M" mkfs -2 -n 30 -i 256 -z 4096 "$W/t.minix" >/dev/null
 for d in bin etc tmp; do "$A2M" mkdir "$W/t.minix" /$d >/dev/null; done

@@ -109,8 +109,9 @@ dv_mli:
         sta dv_req+3
         lda dv_req
         cmp #$65                ; QUIT
-        beq dv_reboot
-        lda K_NOSWITCH
+        bne :+
+        jmp dv_reboot
+:       lda K_NOSWITCH
         sta dv_ns
         inc K_NOSWITCH
         jsr K_SER_GATE
@@ -131,10 +132,19 @@ dv_mli:
 :       clc
         rts
 
-; the request in dv_req to the VFS bank. The mailbox is Main $BF10, ProDOS's
-; device vector table, so its four bytes are put back after.
+; the request in dv_req to the VFS bank, with who is asking: the caller's pid,
+; uid (two bytes) and gid in bytes 4-7 (A2-893). The mailbox is Main $BF10,
+; ProDOS's device vector table, so its eight bytes are put back after.
 dv_send:
-        ldx #3
+        ldx K_CURPID
+        stx dv_req+4
+        lda K_UID_LO,x
+        sta dv_req+5
+        lda K_UID_HI,x
+        sta dv_req+6
+        lda K_GID,x
+        sta dv_req+7
+        ldx #7
 :       lda $BF10,x
         sta dv_save,x
         lda dv_req,x
@@ -145,7 +155,7 @@ dv_send:
         sta vfs_cur_bank
         jsr vfs_call
         sta dv_err
-        ldx #3
+        ldx #7
 :       lda dv_save,x
         sta $BF10,x
         dex
@@ -238,8 +248,8 @@ dv_restore:
         rts
 
         .segment "DATA"
-dv_req:   .byte 0, 0, 0, 0
-dv_save:  .res 4
+dv_req:   .byte 0, 0, 0, 0, 0, 0, 0, 0
+dv_save:  .res 8
 dv_err:   .byte 0
 dv_ns:    .byte 0
 dv_x:     .byte 0

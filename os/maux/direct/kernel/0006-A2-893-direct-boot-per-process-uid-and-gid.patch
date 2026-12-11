@@ -1,0 +1,232 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wozix-maintainer <maintainer@wozix.invalid>
+Date: Fri, 11 Dec 2026 15:34:45 -0600
+Subject: [PATCH] A2-893: direct boot: per-process uid and gid
+
+SYS_CRED (36) reads the caller's uid (two bytes) and gid and sets them: root
+may set anything, anyone else only what it has (ERR_PERM, $F1). A child has
+its parent's pair from spawn and fork; pid 1 starts as 0/0. The loader's
+set-user-ID pair (K_SUID, written by the VFS bank) replaces the inherited one
+for that spawner's child and is cleared when a spawn starts.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ inc/errno.spawn.equ     |  5 +++
+ inc/kdisp.equ           |  2 +-
+ inc/sc.proc.equ         | 11 +++++
+ src/kernel/kdisp.s      |  3 ++
+ src/kernel/process2.s   |  4 ++
+ src/kernel/procfork.s   |  3 ++
+ src/kernel/procspawn2.s | 97 +++++++++++++++++++++++++++++++++++++++++
+ 7 files changed, 124 insertions(+), 1 deletion(-)
+
+diff --git a/inc/errno.spawn.equ b/inc/errno.spawn.equ
+index c85f118..9e1bc90 100644
+--- a/inc/errno.spawn.equ
++++ b/inc/errno.spawn.equ
+@@ -16,6 +16,11 @@
+ * this directly.
+ *---------------------------------------------------------------
+ 
++ERR_PERM          equ   $F1   ;operation not permitted (A2-893): a
++                              ;process that is not root asked
++                              ;for a uid or gid other than its
++                              ;own. V7's EPERM. ($EC-$EF are the
++                              ;VFS gap codes, so not $EC.)
+ ERR_NOEXEC        equ   $EB   ;spawn named a file not
+                               ;BIN ($06) or SYS ($FF): V7's
+                               ;ENOEXEC. Executability is decided
+diff --git a/inc/kdisp.equ b/inc/kdisp.equ
+index a55cd81..2a383ab 100644
+--- a/inc/kdisp.equ
++++ b/inc/kdisp.equ
+@@ -14,7 +14,7 @@
+ * silent and indistinguishable from a handler that ran and
+ * declined (2026-09-21: SYS_HALT's first run printed its own
+ * "kernel refused" line and returned to the prompt).
+-K_DISP_COUNT equ 35     ;27 POOL 28 NET 29 KSTAT 30 POLL
++K_DISP_COUNT equ 36     ;27 POOL 28 NET 29 KSTAT 30 POLL
+                         ;31 CUTOVER (A2-707, docs/CSEG.md)
+                         ;32 VSETATTR 33 VRENAME (A2-721,
+                         ;docs/CSEG.md) 34 VSTATFS 35 VLINK
+diff --git a/inc/sc.proc.equ b/inc/sc.proc.equ
+index b66d4b9..bff94aa 100644
+--- a/inc/sc.proc.equ
++++ b/inc/sc.proc.equ
+@@ -467,6 +467,17 @@ MSA_OUT     equ   3
+ * -- PCPY slot copies work unmodified. A = 0 ok, else the
+ * -- engine errno.
+ SYS_VLINK   equ   35
++* -- SYS_CRED (apple2-lab local, A2-893, procspawn2.s): the
++* -- process credentials. Parm = 3 bytes {op, a, b}:
++* --   op 0-2 CRED_GET  the caller's uid low byte, uid high
++* --                    byte, gid, in A (maux_syscall_a)
++* --   op 3 CRED_SETUID a,b = uid  (root; anyone else only to
++* --                    the uid it has: ERR_PERM)
++* --   op 4 CRED_SETGID a = gid    (same rule)
++SYS_CRED    equ   36
++CRED_GET    equ   0
++CRED_SETUID equ   3
++CRED_SETGID equ   4
+ PCOUNT_MLK  equ   2
+ MLK_OLD     equ   1
+ MLK_NEW     equ   3
+diff --git a/src/kernel/kdisp.s b/src/kernel/kdisp.s
+index 32334ee..a50f8c7 100644
+--- a/src/kernel/kdisp.s
++++ b/src/kernel/kdisp.s
+@@ -108,6 +108,8 @@ K_DISP_LO
+ * -- free. 32/33 above stay trampoline-gated.
+             dfb   <CSEG_SF
+             dfb   <CSEG_LK
++* -- A2-893: 36 is SYS_CRED (procspawn2.s).
++            dfb   <PRC_CRED
+ K_DISP_HI
+             dfb   >PRC_SPAWN
+             dfb   >PRC_EXIT
+@@ -156,3 +158,4 @@ K_DISP_HI
+ * -- CSEG_SF/CSEG_LK, moved from cutseg.s).
+             dfb   >CSEG_SF
+             dfb   >CSEG_LK
++            dfb   >PRC_CRED
+diff --git a/src/kernel/process2.s b/src/kernel/process2.s
+index 6ec6fa6..5742012 100644
+--- a/src/kernel/process2.s
++++ b/src/kernel/process2.s
+@@ -98,6 +98,7 @@ PRC_SPAWN
+             sta   PRC_PAR_PID
+             sta   LDR_RUN                ;A2-885: a ^C now stops this
+             stz   LDR_INT                ;load (procspawn3.s :rdloop)
++            stz   K_SUID                 ;A2-893: no set-user-ID file yet
+ 
+             lda   PRC_CHLD_BANK
+             jsr   PRC_STMP_BANK
+@@ -204,6 +205,9 @@ PRC_SPAWN
+             sta   P_PID
+             lda   PRC_PAR_PID
+             jsr   PPCB_WR_PAR
++            lda   PRC_PAR_PID            ;A2-893: its credentials
++            ldx   PRC_CHILD_PID
++            jsr   PRC_CRED_SPAWN
+ 
+             jsr   PRC_DFLT_FDS
+             jsr   PRC_FDACTIONS
+diff --git a/src/kernel/procfork.s b/src/kernel/procfork.s
+index dc975ea..9425f34 100644
+--- a/src/kernel/procfork.s
++++ b/src/kernel/procfork.s
+@@ -489,6 +489,9 @@ PRC_FORK
+ 
+             lda   PRC_PAR_PID
+             jsr   PPCB_WR_PAR
++            lda   PRC_PAR_PID            ;A2-893: a fork child is
++            ldx   PRC_CHILD_PID          ;the same user
++            jsr   PRC_CRED_INH
+ 
+ *-- cwd is per-process state that a child inherits, same as
+ *-- spawn (a `cd` in the shell moves everything it forks after).
+diff --git a/src/kernel/procspawn2.s b/src/kernel/procspawn2.s
+index 9c1ecb8..247f773 100644
+--- a/src/kernel/procspawn2.s
++++ b/src/kernel/procspawn2.s
+@@ -996,3 +996,100 @@ PRC_KILL
+             rts
+ 
+ PRC_KILL_PAR ds 1
++
++*---------------------------------------------------------------
++* A2-893: process credentials. Main-memory tables, one byte a pid:
++* the uid (16 bits, as in a Minix inode) and the gid (8). A child
++* has its parent's from spawn and fork; pid 1 and the boot image
++* start as 0/0, root. The bank-59 glue (os/maux/direct/direct.s)
++* sends the caller's pair with every file request, and the VFS
++* checks the mode bits against it.
++*   K_SUID  {spawner pid, uid lo, uid hi, gid}: written by the glue
++*           when the loader opened a file with the set-user-ID or
++*           set-group-ID bit, taken by that spawner's child, and
++*           cleared when a spawn starts, so a failed load leaves
++*           nothing behind.
++* The three tables are one block: op 0-2 of SYS_CRED read byte
++* pid + 48 * op.
++*---------------------------------------------------------------
++K_UID_LO    ds    PCB_COUNT
++K_UID_HI    ds    PCB_COUNT
++K_GID       ds    PCB_COUNT
++K_SUID      ds    4
++
++*-- PRC_CRED -- SYS_CRED, parm {op, a, b} (inc/sc.proc.equ). The
++*-- answer to a read comes back in A.
++PRC_CRED    lda   #3
++            jsr   PCPI_CALLPARM
++            bcc   :parmsok
++            rts
++:parmsok    ldx   K_CURPID
++            lda   PRC_PARM
++            cmp   #CRED_SETUID
++            bcc   :get
++            cmp   #CRED_SETGID+1
++            bcs   :bad
++            tay                   ;Y = 3 or 4
++            lda   K_UID_LO,x
++            ora   K_UID_HI,x
++            beq   :priv           ;root may set anything
++            lda   PRC_PARM+1      ;anyone else only what it has
++            cpy   #CRED_SETGID
++            beq   :chkgid
++            cmp   K_UID_LO,x
++            bne   :perm
++            lda   PRC_PARM+2
++            cmp   K_UID_HI,x
++            bne   :perm
++            bra   :priv
++:chkgid     cmp   K_GID,x
++            bne   :perm
++:priv       lda   PRC_PARM+1
++            cpy   #CRED_SETGID
++            beq   :setgid
++            sta   K_UID_LO,x
++            lda   PRC_PARM+2
++            sta   K_UID_HI,x
++            jmp   PRC_RET_OK0
++:setgid     sta   K_GID,x
++            jmp   PRC_RET_OK0
++:bad        lda   #ERR_INVAL
++            jmp   PRC_FAIL_S
++:perm       lda   #ERR_PERM
++            jmp   PRC_FAIL_S
++:get        tay                   ;op 0-2
++            txa
++            clc
++            adc   :off,y
++            tax
++            lda   K_UID_LO,x
++            jmp   PRC_RET_OK_A
++:off        dfb   0,PCB_COUNT,PCB_COUNT*2
++
++*-- PRC_CRED_INH -- A = parent pid, X = child pid: the parent's pair
++PRC_CRED_INH
++            tay
++            lda   K_UID_LO,y
++            sta   K_UID_LO,x
++            lda   K_UID_HI,y
++            sta   K_UID_HI,x
++            lda   K_GID,y
++            sta   K_GID,x
++            rts
++
++*-- PRC_CRED_SPAWN -- the same, then a set-user-ID pair the loader
++*-- found for this parent replaces it (and is used up)
++PRC_CRED_SPAWN
++            jsr   PRC_CRED_INH
++            lda   K_SUID
++            cmp   PRC_PAR_PID
++            bne   :done
++            lda   #0
++            sta   K_SUID
++            lda   K_SUID+1
++            sta   K_UID_LO,x
++            lda   K_SUID+2
++            sta   K_UID_HI,x
++            lda   K_SUID+3
++            sta   K_GID,x
++:done       rts

@@ -4,6 +4,7 @@
  * if it is not zero.
  *
  *   mailbox [0] command   [1] boot slot (PD_MOUNT only)   [2..3] parms
+ *           [4] caller pid  [5..6] its uid  [7] its gid   (A2-893)
  */
 #include <stdint.h>
 
@@ -40,6 +41,9 @@ void __bank59_run(void)
         pd_init(b59_read_blk512, b59_write_blk512);
         pd.slot = bank59_mbox[1];
     }
+    /* [4] the caller's pid, [5..6] its uid, [7] its gid: from the glue */
+    pd_who(bank59_mbox[4],
+           (uint16_t)(bank59_mbox[5] | bank59_mbox[6] << 8), bank59_mbox[7]);
     __bank59_ret = pd_call(bank59_mbox[0],
                            (uint16_t)(bank59_mbox[2] | bank59_mbox[3] << 8));
 }
