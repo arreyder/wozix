@@ -127,6 +127,77 @@ func TestWriteOpsLifecycle(t *testing.T) {
 	}
 }
 
+// TestHardLink: one inode, two names. The link count must be honest (fsck
+// counts it), removing one name must keep the other readable, and a
+// directory or a taken name must be refused (A2-894).
+func TestHardLink(t *testing.T) {
+	dir := t.TempDir()
+	img := filepath.Join(dir, "t.img")
+	mkfsT(t, img, 64, 128)
+	fs, err := Open(img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fs.Close()
+
+	z0, i0 := usedCounts(t, fs)
+	if err := fs.Put("/bye", []byte("bye payload"), 0o755, 0, 0x0800); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Mkdir("/d", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	z1a, i1a := usedCounts(t, fs)
+	if err := fs.Link("/bye", "/reboot"); err != nil {
+		t.Fatalf("Link: %v", err)
+	}
+	z1, i1 := usedCounts(t, fs)
+	if z1 != z1a || i1 != i1a {
+		t.Fatalf("a hard link must not allocate: zones %d -> %d, inodes %d -> %d", z0, z1, i0, i1)
+	}
+	inoA, inA, err := fs.resolve("/bye")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inoB, inB, err := fs.resolve("/reboot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inoA != inoB || inA.Nlinks != 2 || inB.Nlinks != 2 {
+		t.Fatalf("link: inodes %d/%d nlinks %d/%d", inoA, inoB, inA.Nlinks, inB.Nlinks)
+	}
+	if err := fs.Fsck(); err != nil {
+		t.Fatalf("fsck with a hard link: %v", err)
+	}
+	if err := fs.Remove("/reboot"); err != nil {
+		t.Fatal(err)
+	}
+	if _, in, err := fs.resolve("/bye"); err != nil || in.Nlinks != 1 {
+		t.Fatalf("after removing one name: %v (nlinks %d)", err, in.Nlinks)
+	}
+	if err := fs.Link("/bye", "/bye"); err == nil {
+		t.Fatal("expected a taken-name error")
+	}
+	if err := fs.Link("/d", "/d2"); err == nil {
+		t.Fatal("expected a directory error")
+	}
+	if err := fs.Link("/nope", "/n2"); err == nil {
+		t.Fatal("expected a missing-target error")
+	}
+	if err := fs.Remove("/bye"); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Rmdir("/d"); err != nil {
+		t.Fatal(err)
+	}
+	if z2, i2 := usedCounts(t, fs); z2 != z0 || i2 != i0 {
+		t.Fatalf("free-map accounting after hard links: zones %d -> %d, inodes %d -> %d", z0, z2, i0, i2)
+	}
+	if err := fs.Fsck(); err != nil {
+		t.Fatalf("fsck after removal: %v", err)
+	}
+}
+
 func usedCounts(t *testing.T, fs *FS) (uint32, uint32) {
 	t.Helper()
 	uz, _, ui, _ := fs.Usage()

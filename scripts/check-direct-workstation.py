@@ -154,7 +154,28 @@ m = next((re.match(r'/ (\d+) (\d+) (\d+) (\d+)% /$', l) for l in sc
 check(m and int(m[1]) - int(m[2]) == int(m[3]) == zfree,
       'df: %s used, %s free; the volume has %d free zones and %d free inodes'
       % (m and m[2], m and m[3], zfree, ifree), sc)
-check('168' in [l.strip() for l in sc], '168 programs in /bin', sc)
+# A2-894: 168 lab tools plus halt and reboot, which the image builder adds as
+# hard links to shutdown and bye (one inode, two names each), so /bin has 170.
+check('170' in [l.strip() for l in sc], '170 programs in /bin (168 tools + halt/reboot links)', sc)
+# A2-894: halt and reboot are hard links to shutdown and bye (one inode, two
+# names each), which is what makes /bin 170 rather than 168.
+rows = {}
+for line in subprocess.run([A2M, 'ls', '-l', IMAGE, '/bin'],
+                           capture_output=True).stdout.decode('latin-1').splitlines():
+    f = line.split()
+    if len(f) == 4 and f[3] in ('halt', 'shutdown', 'reboot', 'bye'):
+        rows[f[3]] = (f[0], f[1])              # mode, nlink
+ino = {}
+for name in ('halt', 'shutdown', 'reboot', 'bye'):
+    r = subprocess.run([A2M, 'stat', IMAGE, '/bin/' + name], capture_output=True)
+    m = re.search(r'inode: (\d+)', r.stdout.decode('latin-1'))
+    ino[name] = m.group(1) if m else '?'
+check(ino['halt'] == ino['shutdown'] and ino['reboot'] == ino['bye'] and
+      ino['halt'] != ino['reboot'] and
+      rows.get('halt', ('', ''))[1] == '2' and rows.get('reboot', ('', ''))[1] == '2',
+      'halt/reboot are hard links (inode %s = %s, %s = %s; nlinks %s/%s)'
+      % (ino['halt'], ino['shutdown'], ino['reboot'], ino['bye'],
+         rows.get('halt', ('', '?'))[1], rows.get('reboot', ('', '?'))[1]))
 check('uid=0(root) gid=0(root) groups=0(root)' in sc, 'id', sc)
 check('maux direct boot: kernel from a2boot, no ProDOS' in sc, 'dmesg', sc)
 st, sc = run(IMAGE, *steps('man ls | head -4'))

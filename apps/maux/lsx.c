@@ -41,20 +41,51 @@ static struct lsx_opts opts;
 static int rc;
 static int operand_count;
 
+/* A2-894: /etc/passwd and /etc/group are read once per run and parsed once into
+ * these tables; print_owner then never touches the filesystem again. The old
+ * path called getpwuid/getgrgid per entry, which re-walked both files 168
+ * times for `lsx -l /bin`. */
+#define LSX_IDBUF 1024
+static char passwd_buf[LSX_IDBUF];
+static char group_buf[LSX_IDBUF];
+static struct lsx_idtab pw_tab, gr_tab;
+static int pw_tried, gr_tried;
+
+static int slurp(const char *path, char *buf, int cap)
+{
+    int fd, n, off = 0;
+    fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return -1;
+    while (off < cap - 1) {
+        n = (int)read(fd, buf + off, (unsigned)(cap - 1 - off));
+        if (n <= 0)
+            break;
+        off += n;
+    }
+    close(fd);
+    buf[off] = '\0';
+    return off;
+}
+
 static void print_owner(unsigned long id, int is_group)
 {
-    /* SDK pwd/grp lookup (A2-705); NULL (no /etc entry) -> numeric. */
     if (!opts.numeric) {
-        if (is_group) {
-            struct group *gr = getgrgid((gid_t)id);
-            if (gr) {
-                tf_puts(1, gr->gr_name);
-                return;
-            }
-        } else {
-            struct passwd *pw = getpwuid((uid_t)id);
-            if (pw) {
-                tf_puts(1, pw->pw_name);
+        struct lsx_idtab *t = is_group ? &gr_tab : &pw_tab;
+        int *tried = is_group ? &gr_tried : &pw_tried;
+        if (!*tried) {
+            /* first -l lookup for this file: read and parse it once */
+            char *buf = is_group ? group_buf : passwd_buf;
+            int len;
+            *tried = 1;
+            lsx_idtab_init(t);
+            len = slurp(is_group ? "/etc/group" : "/etc/passwd", buf, LSX_IDBUF);
+            lsx_idtab_load(t, buf, len);   /* len<0 -> loaded, empty table */
+        }
+        {
+            const char *nm = lsx_idtab_get(t, id);
+            if (nm) {
+                tf_puts(1, nm);
                 return;
             }
         }
@@ -149,27 +180,22 @@ static void list_dir(const char *path, int depth)
         const char *name = de->d_name;
         int is_dot = name[0] == '.' &&
                      (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'));
-        unsigned k = 0;
         if (is_dot && !opts.all)
             continue;
         if (name[0] == '.' && !is_dot && !opts.all)
             continue;
-        if (count >= LSX_MAX_ENTRIES) {
+        if (!lsx_add_name(names, &count, name)) {
             truncated = 1;
             continue;
         }
-        while (name[k] && k < LSX_NAME_CAP - 1) {
-            names[count][k] = name[k];
-            k++;
-        }
-        names[count][k] = '\0';
-        count++;
     }
     closedir(d);
     if (truncated) {
         tf_puts(2, "lsx: '");
         tf_puts(2, path);
-        tf_puts(2, "': listing truncated at 128 entries\n");
+        tf_puts(2, "': listing truncated at ");
+        tf_u32(2, LSX_MAX_ENTRIES);
+        tf_puts(2, " entries\n");
         rc = 1;
     }
     lsx_sort_names(names, count);

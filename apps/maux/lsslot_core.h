@@ -56,4 +56,58 @@ static inline const char *lss_rom(uint8_t fbb3, uint8_t fbc0)
     return "unknown";
 }
 
+/* ---- A2-894: lsslot -v helpers -----------------------------------------
+ * CRC-16/CCITT-FALSE (poly $1021, init $FFFF, no reflection, no final xor)
+ * over a bus page. The pointer is volatile and the loop only reads, so it is
+ * safe over ROM and slot-ROM space; the host test uses the same function on a
+ * plain buffer ("123456789" must give $29B1, the standard check value). */
+static inline unsigned lss_crc16(const volatile unsigned char *p, int n)
+{
+    unsigned crc = 0xFFFFu;
+    int i, b;
+    for (i = 0; i < n; i++) {
+        crc ^= (unsigned)p[i] << 8;
+        for (b = 0; b < 8; b++)
+            crc = (crc & 0x8000u) ? ((crc << 1) ^ 0x1021u) : (crc << 1);
+        crc &= 0xFFFFu;
+    }
+    return crc;
+}
+
+/* The named //e softswitches in the $C011-$C01F status page, in address
+ * order. `bit` is the status bit and 1 means "selected" for every one of
+ * them; the addresses follow the lab's own probes (RD80STORE = $C018 etc.).
+ * LCBANK2/LCRAM share $C011: bit 7 is the Language Card bank, bit 6 is LC
+ * RAM read. */
+struct lss_sw {
+    unsigned char addr;                 /* low byte: $11 .. $1F */
+    unsigned char bit;
+    const char *name;
+};
+
+static const struct lss_sw lss_switches[] = {
+    { 0x11, 0x80, "LCBANK2" },
+    { 0x11, 0x40, "LCRAM"   },
+    { 0x13, 0x80, "RAMRD"   },
+    { 0x14, 0x80, "RAMWRT"  },
+    { 0x16, 0x80, "ALTZP"   },
+    { 0x18, 0x80, "80STORE" },
+    { 0x1A, 0x80, "TEXT"    },
+    { 0x1B, 0x80, "MIXED"   },
+    { 0x1C, 0x80, "PAGE2"   },
+    { 0x1D, 0x80, "HIRES"   },
+    { 0x1E, 0x80, "ALTCHAR" },
+    { 0x1F, 0x80, "80COL"   },
+};
+
+#define LSS_NSWITCH ((int)(sizeof lss_switches / sizeof lss_switches[0]))
+
+/* One named switch out of a page read from $C011 (sw[0] = $C011). */
+static inline int lss_switch_on(const unsigned char *sw, int i)
+{
+    if (!sw || i < 0 || i >= LSS_NSWITCH)
+        return 0;
+    return (sw[lss_switches[i].addr - 0x11] & lss_switches[i].bit) != 0;
+}
+
 #endif

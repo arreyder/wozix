@@ -573,9 +573,67 @@ static void test_e2e(int pad, const char *tag)
     }
 }
 
+/* A2-894: a dashboard frame packs its requests into one buffer and sends it
+ * with exactly one transport write. The pipe stands in for the gateway
+ * socket: it is a real fd, so tcp_write() writes real bytes. */
+static void test_batch(void)
+{
+    const char *tag = "batch";
+    unsigned char req[300], frame[1024], sink[1024];
+    struct x11_batch b;
+    struct x11_conn c;
+    short rect[4], pts[4];
+    char line[32];
+    int n, i, off = 0, seen = 0, pipefd[2], got;
+
+    x11_batch_init(&b, frame, (int)sizeof frame);
+    check_tag(x11_batch_add(&b, req, 0) == -1, tag, "a zero-length request is refused");
+
+    rect[0] = 0; rect[1] = 0; rect[2] = 319; rect[3] = 119;
+    n = x11_req_poly_rectangle(req, sizeof req, 0x200001, 0x200002, 0, rect, 1);
+    check_tag(n > 0 && x11_batch_add(&b, req, n) == 0, tag, "batch: PolyRectangle");
+    for (i = 0; i < 5; i++) {
+        snprintf(line, sizeof line, "maux xsysmon line %d", i);
+        n = x11_req_image_text8(req, sizeof req, 0x200001, 0x200002, 8, 16 + i * 18, line);
+        check_tag(n > 0 && x11_batch_add(&b, req, n) == 0, tag, "batch: ImageText8");
+    }
+    pts[0] = 0; pts[1] = 0; pts[2] = 319; pts[3] = 100;
+    n = x11_req_poly_line(req, sizeof req, 0x200001, 0x200002, pts, 2);
+    check_tag(n > 0 && x11_batch_add(&b, req, n) == 0, tag, "batch: PolyLine");
+    check_tag(b.count == 7 && b.len > 0 && b.len % 4 == 0, tag,
+              "one frame holds the 7 requests");
+    while (off < b.len) {
+        int rlen = 4 * (int)x11_get16(frame + off + 2);
+        if (rlen < 4 || off + rlen > b.len)
+            break;
+        off += rlen;
+        seen++;
+    }
+    check_tag(off == b.len && seen == 7, tag, "the frame walks as 7 framed requests");
+    check_tag(x11_batch_add(&b, req, (int)sizeof frame) == -1, tag,
+              "an over-long frame is refused");
+
+    if (pipe(pipefd) != 0) {
+        check_tag(0, tag, "pipe()");
+        return;
+    }
+    memset(&c, 0, sizeof c);
+    c.fd = pipefd[1];
+    c.connected = 1;
+    x11_write_calls = 0;
+    check_tag(x11_batch_send(&c, &b) == b.len && x11_write_calls == 1, tag,
+              "the whole frame is exactly one transport write");
+    got = (int)read(pipefd[0], sink, sizeof sink);
+    check_tag(got == b.len && memcmp(sink, frame, (size_t)b.len) == 0, tag,
+              "the bytes on the wire are the packed frame");
+    close(pipefd[0]);
+    close(pipefd[1]);
+}
+
 int main(void)
 {
     test_display();
+    test_batch();
     test_setup();
     test_requests();
     test_events();

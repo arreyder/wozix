@@ -140,6 +140,15 @@ func (fs *FS) Remove(path string) error {
 	if err := fs.writeInode(pino, pin); err != nil {
 		return err
 	}
+	// A hard link (A2-894) only drops one name: the inode and its data go away
+	// when the last name does, which is what fsck counts.
+	if in.Nlinks > 1 {
+		in.Nlinks--
+		if err := fs.writeInode(ino, in); err != nil {
+			return err
+		}
+		return fs.flushMeta()
+	}
 	if err := fs.freeInode(ino, &in); err != nil {
 		return err
 	}
@@ -206,6 +215,39 @@ func (fs *FS) Chown(path string, uid, gid uint16) error {
 	}
 	in.Uid, in.Gid = uid, gid
 	if err := fs.writeInode(ino, in); err != nil {
+		return err
+	}
+	return fs.flushMeta()
+}
+
+// Link creates a hard link at path naming the existing file target: one inode
+// with two names (nlinks + 1), which is what the workstation image wants for
+// halt/shutdown and reboot/bye (A2-894). Directories are refused (Minix v2 has
+// no directory hard links) and so is an existing name, like every other op.
+func (fs *FS) Link(target, path string) error {
+	tino, tin, err := fs.resolve(target)
+	if err != nil {
+		return err
+	}
+	if tin.isDir() {
+		return fmt.Errorf("a2minix: cannot hard-link a directory (%q)", target)
+	}
+	pino, pin, name, err := fs.resolveParent(path)
+	if err != nil {
+		return err
+	}
+	// No new inode, but the directory may need one more zone for the name.
+	if err := fs.room(1, 0); err != nil {
+		return err
+	}
+	if err := fs.addDirent(&pin, tino, name); err != nil {
+		return err
+	}
+	if err := fs.writeInode(pino, pin); err != nil {
+		return err
+	}
+	tin.Nlinks++
+	if err := fs.writeInode(tino, tin); err != nil {
 		return err
 	}
 	return fs.flushMeta()

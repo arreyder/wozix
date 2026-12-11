@@ -1,0 +1,128 @@
+/* lsx_host_test.c -- host unit tests for the lsx core (A2-894).
+ *
+ * Covers the entry cap (A2-704 truncated a listing at 128, which cut /bin's
+ * 168 programs), the once-per-run uid/gid name table and the pure formatters.
+ * lsx_core.h has no I/O, so this links nothing else. */
+#include <stdio.h>
+#include <string.h>
+
+#include "lsx_core.h"
+
+static int failures;
+
+static void check(int ok, const char *what)
+{
+    if (ok) {
+        printf("  ok   %s\n", what);
+    } else {
+        printf("  FAIL %s\n", what);
+        failures++;
+    }
+}
+
+static char names[LSX_MAX_ENTRIES][LSX_NAME_CAP];
+
+int main(void)
+{
+    struct lsx_opts o;
+    struct lsx_idtab t;
+    char nm[LSX_NAME_CAP], perm[11], date[17];
+    int count = 0, trunc = 0, first, i;
+
+    printf("lsx core tests (A2-894)\n");
+
+    /* ---- the entry cap: 128 -> 256 ---- */
+    check(LSX_MAX_ENTRIES == 256, "entry cap raised to 256 (was 128)");
+    for (i = 0; i < 180; i++) {
+        snprintf(nm, sizeof nm, "prog%03d", i);
+        if (!lsx_add_name(names, &count, nm))
+            trunc = 1;
+    }
+    check(count == 180 && !trunc, "180 entries collected, no truncation");
+    for (; i < LSX_MAX_ENTRIES; i++) {
+        snprintf(nm, sizeof nm, "fill%03d", i);
+        if (!lsx_add_name(names, &count, nm))
+            trunc = 1;
+    }
+    check(count == LSX_MAX_ENTRIES && !trunc, "the full cap still fits");
+    check(!lsx_add_name(names, &count, "overflow") && count == LSX_MAX_ENTRIES,
+          "the entry past the cap is refused and reported");
+    {
+        static char one[1][LSX_NAME_CAP];
+        const char *longname = "a-very-long-name-abcdefghijklmnopqrstuvwxyz";
+        int n = 0, len = 0;
+        check(lsx_add_name(one, &n, longname) && n == 1, "a long name is stored");
+        for (i = 0; i < LSX_NAME_CAP; i++)
+            if (one[0][i] == '\0')
+                break;
+        len = i;
+        check(len == LSX_NAME_CAP - 1 &&
+              strncmp(one[0], longname, LSX_NAME_CAP - 1) == 0,
+              "names are copied bounded (31 + NUL)");
+    }
+
+    /* ---- sorting, including past the old 128 boundary ---- */
+    lsx_sort_names(names, count);
+    {
+        int sorted = 1;
+        for (i = 1; i < count; i++)
+            if (strcmp(names[i - 1], names[i]) > 0)
+                sorted = 0;
+        check(sorted, "256 names sort in order");
+        check(strcmp(names[0], "fill180") == 0 &&
+              strcmp(names[count - 1], "prog179") == 0,
+              "sorted ends are the expected names");
+    }
+
+    /* ---- the uid/gid name table ---- */
+    lsx_idtab_init(&t);
+    check(lsx_idtab_get(&t, 0) == NULL, "an unloaded table answers nothing");
+    {
+        static const char pw[] =
+            "root:x:0:0:root:/root:/bin/msh\n"
+            "guest:x:10:10::/root:\n"
+            "#comment:x:99:99::/:\n";
+        lsx_idtab_load(&t, pw, (int)(sizeof pw - 1));
+        check(t.n == 2 && t.loaded, "comment lines are not users");
+        check(lsx_idtab_get(&t, 0) && strcmp(lsx_idtab_get(&t, 0), "root") == 0,
+              "uid 0 -> root");
+        check(lsx_idtab_get(&t, 10) && strcmp(lsx_idtab_get(&t, 10), "guest") == 0,
+              "uid 10 -> guest");
+        check(lsx_idtab_get(&t, 7) == NULL, "an unknown uid has no name");
+    }
+    {
+        static const char gr[] = "root:x:0:\nwheel:x:15:root\n";
+        lsx_idtab_load(&t, gr, (int)(sizeof gr - 1));
+        check(lsx_idtab_get(&t, 15) && strcmp(lsx_idtab_get(&t, 15), "wheel") == 0,
+              "gid 15 -> wheel");
+    }
+    lsx_idtab_load(&t, NULL, -1);
+    check(t.loaded && t.n == 0 && lsx_idtab_get(&t, 0) == NULL,
+          "a missing file loads empty, so misses are not retried");
+
+    /* ---- the formatters ---- */
+    lsx_perm_string(0040755u, perm);
+    check(strcmp(perm, "drwxr-xr-x") == 0, "perm: directory");
+    lsx_perm_string(0104755u, perm);
+    check(strcmp(perm, "-rwsr-xr-x") == 0, "perm: setuid s");
+    lsx_perm_string(0041777u, perm);
+    check(strcmp(perm, "drwxrwxrwt") == 0, "perm: sticky t");
+    lsx_format_date(0, date);
+    check(strcmp(date, "----------------") == 0, "no date -> dashes");
+    lsx_format_date(1700000000UL, date);
+    check(strcmp(date, "2023-11-14 22:13") == 0, "epoch -> YYYY-MM-DD HH:MM");
+
+    /* ---- option parsing ---- */
+    {
+        char *argv[] = { (char *)"lsx", (char *)"-l", (char *)"-n", (char *)"--" };
+        check(lsx_parse(4, argv, &o, &first) == 0 && o.long_fmt && o.numeric &&
+              first == 4, "parse -l -n --");
+    }
+    {
+        char *argv[] = { (char *)"lsx", (char *)"-Z" };
+        check(lsx_parse(2, argv, &o, &first) != 0, "an unknown flag is refused");
+    }
+
+    printf("lsx core tests: %s\n", failures ? "FAIL" : "PASS");
+    return failures ? 1 : 0;
+}

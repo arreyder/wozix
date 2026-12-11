@@ -56,6 +56,14 @@ gcc -std=c99 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -DJQ_TEST_MAIN \
 gcc -std=c99 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -DBC_TEST_MAIN \
     -I apps/maux apps/maux/bc_host_test.c apps/maux/bc.c -o "$REPO_ROOT/build/bc_host_test"
 "$REPO_ROOT/build/bc_host_test"
+echo "== host-scripts: lsx core: entry cap + uid/gid cache (A2-894) =="
+gcc -std=c99 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L \
+    -I apps/maux apps/maux/lsx_host_test.c -o "$REPO_ROOT/build/lsx_host_test"
+"$REPO_ROOT/build/lsx_host_test"
+echo "== host-scripts: lsslot core: CRC-16 + switch decode (A2-894) =="
+gcc -std=c99 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L \
+    -I apps/maux apps/maux/lsslot_host_test.c -o "$REPO_ROOT/build/lsslot_host_test"
+"$REPO_ROOT/build/lsslot_host_test"
 echo "== host-scripts: Native IP-over-Serial cores (A2-661) =="
 bash scripts/test-ip-serial-core.sh --stage-only
 echo "== host-scripts: IP-over-Serial tools (A2-663) =="

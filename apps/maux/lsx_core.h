@@ -11,9 +11,10 @@
 
 #include <string.h>
 
-#define LSX_MAX_ENTRIES 128
+#define LSX_MAX_ENTRIES 256                 /* A2-894: was 128; /bin has 168+ */
 #define LSX_NAME_CAP    32                  /* Minix names are ≤30 chars */
 #define LSX_MAX_DEPTH   4
+#define LSX_IDTAB_MAX   32                  /* users/groups we can name-cache */
 
 struct lsx_opts {
     int long_fmt;                           /* -l */
@@ -162,6 +163,111 @@ void lsx_sort_names(char names[][LSX_NAME_CAP], int n)
 int lsx_depth_ok(int depth)
 {
     return depth >= 0 && depth < LSX_MAX_DEPTH;
+}
+
+/* Collect one name into a listing, enforcing LSX_MAX_ENTRIES. Returns 1 when
+ * the name was stored, 0 when the listing is already full (the caller reports
+ * the truncation). Split out of the CLI so the cap is host-testable (A2-894). */
+int lsx_add_name(char names[][LSX_NAME_CAP], int *count, const char *name)
+{
+    int k = 0;
+    if (!names || !count || !name)
+        return 0;
+    if (*count >= LSX_MAX_ENTRIES)
+        return 0;
+    while (name[k] && k < LSX_NAME_CAP - 1) {
+        names[*count][k] = name[k];
+        k++;
+    }
+    names[*count][k] = '\0';
+    (*count)++;
+    return 1;
+}
+
+/* ---- uid/gid name cache (A2-894) ----------------------------------------
+ * lsx -l used to call the SDK's getpwuid/getgrgid for every entry, so a
+ * 168-entry /bin re-walked /etc/passwd and /etc/group 168 times each. The CLI
+ * slurps each file once into a buffer and parses it once into this table;
+ * entries after that are a short linear scan. A missing file sets loaded=1
+ * with n=0, so a lookup miss is never retried either. */
+struct lsx_idtab {
+    int n;
+    int loaded;
+    unsigned ids[LSX_IDTAB_MAX];
+    char names[LSX_IDTAB_MAX][LSX_NAME_CAP];
+};
+
+void lsx_idtab_init(struct lsx_idtab *t)
+{
+    if (!t)
+        return;
+    t->n = 0;
+    t->loaded = 0;
+}
+
+/* Parse "name:passwd:id:..." lines (passwd or group form; only fields 0 and 2
+ * are read). Extra entries past LSX_IDTAB_MAX and malformed lines are dropped
+ * quietly -- a table miss just falls back to the numeric id. */
+void lsx_idtab_load(struct lsx_idtab *t, const char *text, int len)
+{
+    int i = 0;
+    if (!t)
+        return;
+    t->n = 0;
+    t->loaded = 1;
+    if (!text || len <= 0)
+        return;
+    while (i < len) {
+        int eol = i, f, fs = i, fl = 0, idfs = -1, idfl = 0;
+        unsigned long v = 0;
+        int digits = 0, ok = 1, k;
+        while (eol < len && text[eol] != '\n')
+            eol++;
+        for (f = 0; f <= 2; f++) {
+            int s = fs;
+            while (s < eol && text[s] != ':')
+                s++;
+            if (f == 0)
+                fl = s - fs;
+            else if (f == 2) {
+                idfs = fs;
+                idfl = s - fs;
+            }
+            fs = s + 1;
+        }
+        if (idfs >= 0 && fl > 0 && text[i] != '#' && t->n < LSX_IDTAB_MAX) {
+            for (k = 0; k < idfl; k++) {
+                char c = text[idfs + k];
+                if (c < '0' || c > '9') {
+                    ok = 0;
+                    break;
+                }
+                v = v * 10UL + (unsigned long)(c - '0');
+                digits = 1;
+            }
+            if (ok && digits) {
+                int n = fl < LSX_NAME_CAP - 1 ? fl : LSX_NAME_CAP - 1;
+                for (k = 0; k < n; k++)
+                    t->names[t->n][k] = text[i + k];
+                t->names[t->n][n] = '\0';
+                t->ids[t->n] = (unsigned)v;
+                t->n++;
+            }
+        }
+        i = eol + 1;
+    }
+}
+
+/* The cached name for id, or NULL when the table has none. */
+const char *lsx_idtab_get(const struct lsx_idtab *t, unsigned long id)
+{
+    int i;
+    if (!t || !t->loaded)
+        return (const char *)0;
+    for (i = 0; i < t->n; i++)
+        if ((unsigned long)t->ids[i] == id)
+            return t->names[i];
+    return (const char *)0;
 }
 
 /* Reverse lookup: find the name whose id field (field 2) equals id.

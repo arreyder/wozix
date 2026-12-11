@@ -80,4 +80,10 @@ args=(--out "$OUT" --tools "$W/tools" --etc "$W/etc" --usr
       --mkdir /usr/pkg)
 [ -z "$CMDLINE" ] || args+=(--cmdline "$CMDLINE")
 scripts/build-direct-minix-image.sh "${args[@]}"
-echo "tools in /bin: $("$ROOT/build/tools/a2minix" ls "$OUT" /bin | wc -l)"
+# A2-894: the //e's usual verbs exist as hard links (one inode, two names, so
+# nothing drifts and no extra zone is spent): halt -> shutdown, reboot -> bye.
+A2M="$ROOT/build/tools/a2minix"
+"$A2M" ln "$OUT" /bin/shutdown /bin/halt
+"$A2M" ln "$OUT" /bin/bye /bin/reboot
+"$A2M" ls -l "$OUT" /bin | grep -E ' (halt|reboot)$'
+echo "tools in /bin: $("$A2M" ls "$OUT" /bin | wc -l)"
