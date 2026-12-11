@@ -178,7 +178,10 @@ dv_gap:
         pla
         rts
 
-; BYE and QUIT: close the files, then a cold start, which boots the card.
+; BYE, QUIT and Ctrl-Reset: silence, close the files, put the vectors back,
+; then a cold start, which boots the card. The card's boot code runs with
+; interrupts on (CLI): a source left armed would fire into the dead kernel
+; through ($03FE).
 dv_reboot:
         sei
         cld
@@ -188,19 +191,51 @@ dv_reboot:
         stz $C008               ; ALTZP off
         stz $C002               ; RAMRD main
         stz $C004               ; RAMWRT main
+        stz $C000               ; 80STORE off
+        bit $C082               ; ROM (the mouse firmware may be called)
+        stz vfs_cur_bank
+        stz K_CURBANK
+        inc K_NOSWITCH          ; no switch from a tick
+        jsr dv_quiet            ; before the gap in the call below
         lda #$CC                ; CLOSE, every file
         sta dv_req
         lda #<dv_all
         sta dv_req+2
         lda #>dv_all
         sta dv_req+3
-        stz vfs_cur_bank
-        stz K_CURBANK
-        inc K_NOSWITCH          ; no switch from a tick in the gap
         jsr dv_send
-        bit $C082               ; ROM
+        jsr dv_restore
         stz $03F4               ; not a warm start
         jmp ($FFFC)
+
+; every interrupt source off
+dv_quiet:
+        jsr K_TMR_QUIESCE       ; the kernel's tick: mouse VBL or the 6522's T1
+        lda #$7F                ; IER, bit 7 clear: disable the rest of both
+        sta $C40E               ; VIAs of a Mockingboard in slot 4 (a write to
+        sta $C48E               ; another card's ROM space does nothing)
+        lda K_SER_PRESENT
+        beq @done
+        lda K_SER_BASELO        ; +1 = STATUS: a write there is a programmed
+        inc a                   ; reset (receive interrupt off, DTR off)
+        sta @ssc+1
+@ssc:   stz $C0F9
+@done:  rts
+
+; $03FE and the language card's $FFFE as __init found them
+dv_restore:
+        lda dv_vec
+        sta $03FE
+        lda dv_vec+1
+        sta $03FF
+        bit $C083
+        bit $C083
+        lda dv_vec+2
+        sta $FFFE
+        lda dv_vec+3
+        sta $FFFF
+        bit $C082
+        rts
 
         .segment "DATA"
 dv_req:   .byte 0, 0, 0, 0
@@ -211,6 +246,7 @@ dv_x:     .byte 0
 dv_y:     .byte 0
 dv_p:     .byte 0
 dv_cpy:   .res 6
+dv_vec:   .res 4                ; $03FE and LC $FFFE before the kernel's
 dv_all:   .byte 1, 0            ; CLOSE parameter list: ref 0
 
 ; ---------------------------------------------------------------- __init
@@ -361,8 +397,16 @@ cell_ptr:
 ; IRQs reach the kernel's shim from ROM ($03FE) or from the card ($FFFE);
 ; Ctrl-Reset reboots.
 vectors:
+        lda $03FE               ; kept for dv_restore
+        sta dv_vec
+        lda $03FF
+        sta dv_vec+1
         bit $C083
         bit $C083
+        lda $FFFE
+        sta dv_vec+2
+        lda $FFFF
+        sta dv_vec+3
         lda #$60                ; RTS where ProDOS left one: card firmware
         sta $FF58               ; calls it to find its slot, and ROM is out
         lda #<K_MAIN_IRQ_SHIM

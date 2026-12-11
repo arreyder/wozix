@@ -66,7 +66,10 @@ release tools use maux text (high bit, `CR`). So `cat` of a lab config file
 - No block devices through `/dev/sNdM`, no loop mounts, no `cutover`.
 - `console=serial` copies the boot messages to the SSC at `baud=`; the shell
   stays on the screen.
-- `bye` closes files and cold-starts through the reset vector.
+- `bye` (and Ctrl-Reset) stops the timer, both Mockingboard VIAs and the SSC,
+  closes files, puts `$03FE` and the card `$FFFE` back as the boot found them,
+  and cold-starts through the reset vector. The card ROM runs with interrupts
+  on, so nothing may be left armed (A2-881).
 - The boot log is in `/var/log/dmesg` (the lab `dmesg` reads it).
 
 ## RTS/CTS

@@ -11,6 +11,8 @@
  *     --banks N         RamWorks banks (default 64); 0 = no aux memory
  *     --nmos            an NMOS 6502
  *     --stuck N         aux bank N has a stuck bit in page $40
+ *     --reboot          at the first reset-vector jump, do what the card ROM
+ *                       does then: CLI, and boot block 0 again
  *     --mockingboard    a 6522 timer 1 in slot 4, and the //e ROM's IRQ entry
  *     --ssc FILE        a Super Serial Card in slot 2: what is sent goes to
  *                       FILE; COMMAND and CONTROL are printed (STATE line)
@@ -332,7 +334,7 @@ int main(int argc, char **argv)
     const char *on[16][2], *until = NULL, *dump = NULL, *save = NULL;
     const char *bankfile = NULL;
     long poison = -1, poisonlen = 0;
-    int dumpbank = 0;
+    int dumpbank = 0, reboot = 0;
     unsigned long long settle = 0, typed_at = 0;
     long trap = -1;
     int lastpc = -1;
@@ -356,6 +358,8 @@ int main(int argc, char **argv)
             until = argv[++i];
         } else if (!strcmp(argv[i], "--banks") && i + 1 < argc) {
             banks = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--reboot")) {
+            reboot = 1;
         } else if (!strcmp(argv[i], "--nmos")) {
             nmos = 1;
         } else if (!strcmp(argv[i], "--settle") && i + 1 < argc) {
@@ -530,8 +534,23 @@ int main(int argc, char **argv)
         }
         if (vrEmu6502GetPC(cpu) >= 0xFF00 && vrEmu6502GetPC(cpu) < 0xFF03 &&
             !lcread) {
-            rebooted = 1;
-            break;
+            /* CLI, LDX #$70, JMP $0801: a2sd runs with interrupts on, so
+             * a source the OS left armed fires through ($03FE) */
+            static const uint8_t again[6] = {
+                0x58, 0xA2, 0x70, 0x4C, 0x01, 0x08
+            };
+
+            if (!reboot || rebooted) {
+                rebooted++;
+                break;
+            }
+            rebooted++;
+            col80 = store80 = page2 = false;    /* the ROM's reset, as far */
+            memset(mainm + 0x400, 0xA0, 0x400); /* as the screen goes */
+            memset(auxm[0] + 0x400, 0xA0, 0x400);
+            load(argv[1], mainm + 0x800, 512);
+            memcpy(mainm + 0x220, again, sizeof again);
+            vrEmu6502SetPC(cpu, 0x220);
         }
         if (until && next == nonk && khead == ktail &&
             cycles - typed_at >= (nonk ? settle : 0) && shows(until))

@@ -140,10 +140,13 @@ check(any(l.startswith('LS(1)') for l in sc), 'man', sc)
 print('options and shutdown')
 st, sc = run(os.path.join(W, 'cols40.hdv'), '--until', PROMPT)
 check(st['cols'] == '40', 'cols=40 survives /etc/rc', sc)
-st, sc = run(IMAGE, '--on', PROMPT, 'bye\\r', '--until', 'NEVER',
-             '--max', '600000000')
-check(st['rebooted'] == '1' and any('Rebooting...' in l for l in sc) and
-      not any('for ProDOS' in l for l in sc), 'bye reboots', sc)
+st, sc = run(IMAGE, '--reboot', '--settle', '150000000', '--on', PROMPT,
+             'echo kept >/root/k; bye\\r', '--on', PROMPT,
+             'cat /root/k; echo E""ND1\\r', '--until', 'END1')
+check(st['rebooted'] == '1' and 'kept' in sc and
+      '[ OK ] Starting /bin/msh' in sc and
+      not any('for ProDOS' in l for l in sc),
+      'bye boots the card again into msh; the file is still there', sc)
 
 print('check-direct-workstation: ' + ('FAIL' if fails else 'PASS'))
 sys.exit(1 if fails else 0)

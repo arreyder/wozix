@@ -2,7 +2,8 @@
 # test-direct-minix.sh -- A2-879: the ProDOS-free maux kernel. HOST only.
 #   1. the file layer (pdos.c) on the host against a real a2minix volume
 #   2. the image: built twice the same, fsck'd
-#   3. SSC RTS/CTS flow control, the kernel's routines in a2emu65
+#   3. in a2emu65: bye/reboot teardown (the glue's dv_reboot), and SSC RTS/CTS
+#      flow control (the kernel's routines)
 #   4. boot, shell commands, boot options and bye in the typing harness
 # SKIPs when the patched maux release volume has not been built
 # (os/maux/build.sh patched).
@@ -51,6 +52,11 @@ scripts/build-direct-minix-image.sh --out "$W/again.hdv" >>"$W/build.log" 2>&1
 cmp "$W/direct.hdv" "$W/again.hdv" ||
     { echo "test-direct-minix: volume not reproducible"; exit 1; }
 echo "  built twice, same bytes"
+
+echo "== direct: bye / reboot teardown =="
+python3 -I -B scripts/check-direct-reboot.py build/direct/obj \
+    build/direct/maux/build/MAUXPLAY.SYSTEM \
+    build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt
 
 echo "== direct: SSC RTS/CTS =="
 python3 -I -B scripts/check-direct-serial.py build/direct/maux/build/MAUXPLAY.SYSTEM \

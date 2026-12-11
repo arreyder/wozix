@@ -92,7 +92,7 @@ echo "== VFS bank: pdos.c on the pinned Minix library =="
 
 echo "== glue and __init =="
 python3 -I scripts/direct-kbind.py "$K/build/MAUXPLAY.SYSTEM_Output.txt" "$O/kbind.inc"
-"$TC/ca65" --cpu 65C02 -I "$O" -I "$V" -o "$O/direct.o" os/maux/direct/direct.s
+"$TC/ca65" -g --cpu 65C02 -I "$O" -I "$V" -o "$O/direct.o" os/maux/direct/direct.s
 for m in spblk vfsp1_asm; do
     "$TC/ca65" --cpu 65SC02 -I "$V" -D SP_MASK_IRQ=1 -D 'SP_BOUNCE=$0800' \
         -o "$O/$m.o" "$V/$m.s"

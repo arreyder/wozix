@@ -165,8 +165,13 @@ check('[FAIL] Timer: NONE, the keyboard will not be read' in sc,
       'without a timer card the boot says so', sc)
 
 print('bye')
-st, sc = run('direct.hdv', '--on', '$', 'bye\\r', '--until', 'NEVER')
-check(st['rebooted'] == '1', 'bye goes back through the reset vector', sc)
+# the card ROM runs with interrupts on after a reset: a timer left armed would
+# fire into the dead kernel (A2-881), so the second boot has to get all the way
+st, sc = run('direct.hdv', '--reboot', '--settle', '150000000', '--on', '$',
+             'echo kept >/tmp/k; bye\\r', '--on', '$', 'cat /tmp/k; echo E""ND1\\r',
+             '--until', 'END1', '--max', '1200000000')
+check(st['rebooted'] == '1' and 'kept' in sc,
+      'bye boots the card again, and the file written before is there', sc)
 
 print('check-direct-boot: ' + ('FAIL' if fails else 'PASS'))
 sys.exit(1 if fails else 0)
