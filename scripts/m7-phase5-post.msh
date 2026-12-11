@@ -22,7 +22,7 @@ chk C_DF_ROOT 32768
 run df /mnt/MINIX/x
 chk C_DF_MNT 32768
 run df /dev/tty
-chk C_DF_TTY "cannot stat"
+chk C_DF_TTY "cannot access"
 echo P5DATA2 > /mnt/MINIX/P5D
 echo P5DATA2 > /mnt/MINIX/P5D2
 run ln /P5D /P5E
@@ -38,7 +38,7 @@ echo P5DATA3 > /mnt/MINIX/P5G
 run chmod 644 /mnt/MINIX/P5G
 okr C_CHMOD 0
 run df /xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
-chk C_OVERLONG "cannot stat"
+chk C_OVERLONG "cannot access"
 run ln /P5D2 /P5E2
 okr C_LINK2 0
 run cat /mnt/MINIX/P5E2
