@@ -125,9 +125,17 @@ say() { echo "$@" | tee -a "$LOG"; }
 # cutover; the post script (/bin/P5POST on the Minix root) emits the C
 # markers, the C_SELFMAKE* alternate (per M7_PHASE5_SELFMAKE) and P5-DONE.
 PRE_REQUIRED="DF_MINIX_ROW DF_MINIX_K DF_PRODOS DF_NOPE DF_OVERLONG LN_LINK
-LN_CAT LN_USAGE LN_PRODOS MV_ORDER CHMOD DF_CONSOLE DF_MNT C_CUTOVER"
-POST_REQUIRED="C_DF_ROOT C_DF_MNT C_DF_TTY C_LINK C_LINK_CAT C_MV C_RM
+LN_CAT LN_USAGE LN_PRODOS MV_ORDER DF_CONSOLE DF_MNT C_CUTOVER"
+POST_REQUIRED="C_DF_ROOT C_DF_MNT C_DF_TTY C_MV_HL C_CHMOD_HL
+C_MV_HL_CAT C_LINK C_LINK_CAT C_MV C_RM
 C_CHMOD C_OVERLONG C_LINK2 C_LINK2_CAT C_REPEAT C_MV2 C_RM2"
+
+# A2-845: the VFS glue is bound to one kernel's addresses.
+if [[ -n $VRES_BIN && -n $MAUX_KERNEL_SYS ]]; then
+    python3 -I -B "$ROOT/scripts/check-glue-binding.py" \
+        "$(dirname "$VRES_BIN")/kbind.inc" "${MAUX_KERNEL_SYS}_Output.txt" 2>&1 | tee -a "$LOG"
+    [[ ${PIPESTATUS[0]} == 0 ]] || exit 1
+fi
 
 say "== 1. host tools (a2minix, a2screen) =="
 go build -o "$A2MINIX" ./cmd/a2minix >>"$LOG" 2>&1

@@ -11,11 +11,12 @@ Verifies:
       C_SELFMAKE / C_SELFMAKE_SKIP is PASS;
   (b) unit 2 (card block 65536) extracted from disk.hdv is fsck-clean
       under both a2minix and /sbin/fsck.minix -f, and its post-run state
-      matches the guest script: /P5B + /P5C share one inode (the
-      pre-cutover hardlink survives the mv), contents are the P5DATA*
-      bytes (guest console encoding: high-bit ASCII, CR line ends),
-      /P5C + /P5G carry mode 0644 (guest chmod), /P5A + /P5F + /P5F2 are
-      gone (mv/rm), and no overlong (>54 char) name exists under /.
+      is what the guest scripts leave: CONTENT, LINKED, MODES and ABSENT
+      below, and no overlong (>54 char) name under /.
+Pre-cutover VFS_RENAME / VFS_SETATTR are refused by design (A2-747), so
+pre-cutover mv copies (new inode) and the hard-link-preserving mv and the
+chmods run post-cutover (A2-845). test_m7_phase5_contract.py replays the
+scripts against these tables on the host.
 Prints one line per check and "check-m7-phase5: PASS|FAIL".
 """
 import argparse
@@ -29,8 +30,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # Fixed markers (the staged guest script emits exactly one of the
 # C_SELFMAKE pair, chosen by M7_PHASE5_SELFMAKE at stage time).
 REQUIRED = """DF_MINIX_ROW DF_MINIX_K DF_PRODOS DF_NOPE DF_OVERLONG LN_LINK
-LN_CAT LN_USAGE LN_PRODOS MV_ORDER CHMOD DF_CONSOLE DF_MNT C_CUTOVER
-C_DF_ROOT C_DF_MNT C_DF_TTY C_LINK C_LINK_CAT C_MV C_RM C_CHMOD
+LN_CAT LN_USAGE LN_PRODOS MV_ORDER DF_CONSOLE DF_MNT C_CUTOVER
+C_DF_ROOT C_DF_MNT C_DF_TTY C_MV_HL C_CHMOD_HL C_MV_HL_CAT C_LINK C_LINK_CAT C_MV C_RM C_CHMOD
 C_OVERLONG C_LINK2 C_LINK2_CAT C_REPEAT C_MV2 C_RM2""".split()
 
 # Guest echo bytes after the console transform (strip high bit, CR -> LF).
@@ -39,6 +40,13 @@ P5DATA2 = b'P5DATA2\n'
 P5DATA3 = b'P5DATA3\n'
 
 UNIT2_BLOCK = 65536
+
+# Post-run state of the Minix root.
+CONTENT = (('/P5B', P5DATA), ('/P5C', P5DATA), ('/P5N', P5DATA),
+           ('/P5D', P5DATA2), ('/P5D2', P5DATA2), ('/P5G', P5DATA3))
+LINKED = ('/P5B', '/P5C')
+MODES = (('/P5C', '0644'), ('/P5G', '0600'))
+ABSENT = ('/P5A', '/P5M', '/P5E', '/P5E2', '/P5F', '/P5F2')
 
 
 def guest_bytes(raw):
@@ -141,17 +149,14 @@ def main():
                 d[k] = v
         return rc, d
 
-    for path, want in (('/P5B', P5DATA), ('/P5C', P5DATA),
-                        ('/P5E', P5DATA2), ('/P5E2', P5DATA2),
-                        ('/P5D', P5DATA2), ('/P5D2', P5DATA2),
-                        ('/P5G', P5DATA3)):
+    for path, want in CONTENT:
         rc, b = cat(path)
         ok = rc == 0 and guest_bytes(b) == want
         note('%s bytes=%r %s' % (path, guest_bytes(b)[:12], 'ok' if ok else 'MISMATCH'))
         if not ok:
             bad.append('%s content mismatch' % path)
-    rc_b, st_b = stat('/P5B')
-    rc_c, st_c = stat('/P5C')
+    rc_b, st_b = stat(LINKED[0])
+    rc_c, st_c = stat(LINKED[1])
     linked = (rc_b == 0 and rc_c == 0 and
               st_b.get('inode') == st_c.get('inode') and
               st_b.get('links', '1') != '1')
@@ -160,13 +165,13 @@ def main():
         st_c.get('links'), 'linked' if linked else 'NOT LINKED'))
     if not linked:
         bad.append('/P5B and /P5C are not one hardlinked inode')
-    for path in ('/P5C', '/P5G'):
+    for path, mode in MODES:
         rc, st = stat(path)
-        ok = rc == 0 and st.get('mode') == '0644'
+        ok = rc == 0 and st.get('mode') == mode
         note('%s mode=%s %s' % (path, st.get('mode'), 'ok' if ok else 'MISMATCH'))
         if not ok:
-            bad.append('%s mode is not 0644' % path)
-    for path in ('/P5A', '/P5F', '/P5F2'):
+            bad.append('%s mode is not %s' % (path, mode))
+    for path in ABSENT:
         rc, _ = cat(path)
         note('%s rc=%d (want absent)' % (path, rc))
         if rc == 0:

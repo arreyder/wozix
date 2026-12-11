@@ -83,4 +83,7 @@ python3 -I -B scripts/check-spmask.py
 echo "== host-scripts: vfs trampolines + df routing (A2-843) =="
 python3 -I -B scripts/check-vfs-tramp.py
 python3 -I -B scripts/check-df-vfs.py
+echo "== host-scripts: M7 Phase 5 script/checker contract (A2-845) =="
+python3 -B scripts/test_m7_phase5_contract.py
+python3 -B scripts/test_check_m7_phase5_run.py
 echo "host-scripts: ALL PASS"

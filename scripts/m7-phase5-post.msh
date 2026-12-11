@@ -1,15 +1,6 @@
-# A2-795 Phase 5 MAME qualification -- POST-cutover half (C markers).
-# Staged on the Minix root at /bin/P5POST and invoked after `cutover`
-# retires ProDOS as `msh /mnt/MINIX/bin/P5POST` -- the mount form is the
-# one whose OPEN resolves on the live VFS. (A2-795 boot 1: a bare
-# `/bin/P5POST` open still boot-prefixes to the retired ProDOS volume
-# through vroot.s VR_XLATE_P; probes/execs take the CSEG_VPROBE
-# `/ -> /mnt/MINIX` fallback, but PRC_OPEN translates first.)
-# Every marker ALSO lands in an exported variable, and the script dumps
-# them with the `export` builtin (direct writes, no exec), so the
-# transcript carries the result even if exec of /bin/echo is refused.
-# PATH points at the live VFS for the tool runs. @SELFMAKE@ tokens are
-# substituted by test-m7-phase5-mame.sh. Keep <= 2200 B.
+# M7 Phase 5 qualification, POST-cutover half (C markers). Staged as
+# /bin/P5POST on the Minix root. Markers are also exported so the
+# transcript keeps them. See check-m7-phase5-run.py. Keep <= 2200 B.
 pass=0
 fail=0
 PATH=/mnt/MINIX/bin
@@ -23,6 +14,12 @@ run df /mnt/MINIX/x
 chk C_DF_MNT 32768
 run df /dev/tty
 chk C_DF_TTY "cannot access"
+run mv /mnt/MINIX/P5A /mnt/MINIX/P5C
+okr C_MV_HL 0
+run chmod 644 /mnt/MINIX/P5C
+okr C_CHMOD_HL 0
+run cat /mnt/MINIX/P5C
+chk C_MV_HL_CAT P5DATA
 echo P5DATA2 > /mnt/MINIX/P5D
 echo P5DATA2 > /mnt/MINIX/P5D2
 run ln /P5D /P5E
@@ -35,7 +32,7 @@ okr C_MV 0
 run rm /mnt/MINIX/P5F
 okr C_RM 0
 echo P5DATA3 > /mnt/MINIX/P5G
-run chmod 644 /mnt/MINIX/P5G
+run chmod 600 /mnt/MINIX/P5G
 okr C_CHMOD 0
 run df /xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 chk C_OVERLONG "cannot access"

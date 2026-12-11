@@ -27,11 +27,7 @@ os.environ.setdefault('GOFLAGS', '-buildvcs=false')
 os.environ.setdefault('GOCACHE', os.path.join(REPO, 'build', 'gocache'))
 
 CHECKER = os.path.join(REPO, 'scripts', 'check-m7-phase5-run.py')
-TAGS = ("DF_MINIX_ROW DF_MINIX_K DF_PRODOS DF_NOPE DF_OVERLONG LN_LINK "
-        "LN_CAT LN_USAGE LN_PRODOS MV_ORDER CHMOD DF_CONSOLE DF_MNT "
-        "C_CUTOVER C_DF_ROOT C_DF_MNT C_DF_TTY C_LINK C_LINK_CAT C_MV "
-        "C_RM C_CHMOD C_OVERLONG C_LINK2 C_LINK2_CAT C_REPEAT C_MV2 "
-        "C_RM2").split()
+TAGS = chkmod.REQUIRED
 
 
 def guest_raw(text):
@@ -122,11 +118,10 @@ class Phase5RunTest(unittest.TestCase):
         return {
             '/P5B': (guest_raw('P5DATA'), 0o644),
             '/P5C': (guest_raw('P5DATA'), 0o644),
-            '/P5E': (guest_raw('P5DATA2'), 0o644),
-            '/P5E2': (guest_raw('P5DATA2'), 0o644),
+            '/P5N': (guest_raw('P5DATA'), 0o644),
             '/P5D': (guest_raw('P5DATA2'), 0o644),
             '/P5D2': (guest_raw('P5DATA2'), 0o644),
-            '/P5G': (guest_raw('P5DATA3'), 0o644),
+            '/P5G': (guest_raw('P5DATA3'), 0o600),
         }
 
     def fake_stat(self, inode, links, mode):
@@ -143,14 +138,14 @@ class Phase5RunTest(unittest.TestCase):
     # -- cases ---------------------------------------------------------
     def test_all_pass(self):
         img = self.mkimage(self.std_files())
-        self.fake_stat(4, 2, '0644')
+        self.fake_stat(4, 2, '0600')
         r = self.check(self.mkrun(good_transcript(), img), self.stub)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn('check-m7-phase5: PASS', r.stdout)
 
     def test_selfmake_skip_pass(self):
         img = self.mkimage(self.std_files())
-        self.fake_stat(4, 2, '0644')
+        self.fake_stat(4, 2, '0600')
         r = self.check(self.mkrun(good_transcript(selfmake=False), img),
                        self.stub)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -158,7 +153,7 @@ class Phase5RunTest(unittest.TestCase):
     def test_missing_marker(self):
         t = good_transcript().replace('P5_C_RM=PASS', 'row filler\n')
         img = self.mkimage(self.std_files())
-        self.fake_stat(4, 2, '0644')
+        self.fake_stat(4, 2, '0600')
         r = self.check(self.mkrun(t, img), self.stub)
         self.assertEqual(r.returncode, 1)
         self.assertIn('missing marker P5_C_RM', r.stdout)
@@ -166,7 +161,7 @@ class Phase5RunTest(unittest.TestCase):
     def test_fail_marker(self):
         t = good_transcript().replace('P5_C_MV=PASS', 'P5_C_MV=FAIL')
         img = self.mkimage(self.std_files())
-        self.fake_stat(4, 2, '0644')
+        self.fake_stat(4, 2, '0600')
         r = self.check(self.mkrun(t, img), self.stub)
         self.assertEqual(r.returncode, 1)
         self.assertIn('marker P5_C_MV is FAIL', r.stdout)
@@ -174,7 +169,7 @@ class Phase5RunTest(unittest.TestCase):
     def test_missing_done(self):
         t = good_transcript().replace('P5-DONE', 'P5-ALMOST')
         img = self.mkimage(self.std_files())
-        self.fake_stat(4, 2, '0644')
+        self.fake_stat(4, 2, '0600')
         r = self.check(self.mkrun(t, img), self.stub)
         self.assertEqual(r.returncode, 1)
         self.assertIn('P5-DONE', r.stdout)
@@ -182,7 +177,7 @@ class Phase5RunTest(unittest.TestCase):
     def test_both_selfmake(self):
         t = good_transcript() + 'P5_C_SELFMAKE_SKIP=PASS\n'
         img = self.mkimage(self.std_files())
-        self.fake_stat(4, 2, '0644')
+        self.fake_stat(4, 2, '0600')
         r = self.check(self.mkrun(t, img), self.stub)
         self.assertEqual(r.returncode, 1)
         self.assertIn('exactly one', r.stdout)
