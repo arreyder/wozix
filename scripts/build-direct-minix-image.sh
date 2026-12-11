@@ -57,6 +57,9 @@ done
 
 echo "== VFS bank: pdos.c on the pinned Minix library =="
 "$ROOT/scripts/direct-vfs-src.sh" "$D/vfs-src"
+for p in "$ROOT"/os/maux/direct/vfs/0*.patch; do
+    patch -s -p1 -d "$D/vfs-src" <"$p" || { echo "$p does not apply"; exit 1; }
+done
 (
     cd "$O"
     "$TC/ca65" --cpu 65SC02 -I "$V" -o p1code.o "$V/p1code.s"
@@ -97,16 +100,19 @@ grep -E ' /(bin|etc)/' "$O/root/play.manifest" |
     grep -vE ' /(bin/cutover|etc/rc|etc/issue) ' >"$O/root/manifest"
 printf 'echo "maux: /etc/rc done"\n' >"$O/root/rc"
 printf 'maux on Minix v2, booted by a2boot\n' >"$O/root/issue"
-printf '%s /etc/rc 0644 $0000\n%s /etc/issue 0644 $0000\n' \
-    "$O/root/rc" "$O/root/issue" >>"$O/root/manifest"
-# import-format files are text to the guest: high bit set, CR line ends
-python3 -I - "$O/root/rc" "$O/root/issue" <<'PY'
+cp "$ROOT/etc/passwd" "$ROOT/etc/group" "$O/root/"
+for f in rc issue passwd group; do
+    printf '%s /etc/%s 0644 $0000\n' "$O/root/$f" "$f" >>"$O/root/manifest"
+done
+# maux text: high bit set, CR line ends
+python3 -I - "$O/root/rc" "$O/root/issue" "$O/root/passwd" "$O/root/group" <<'PY'
 import sys
 for path in sys.argv[1:]:
     data = open(path, 'rb').read()
     open(path, 'wb').write(bytes(0x8D if c == 10 else c | 0x80 for c in data))
 PY
-touch -d '2026-01-01T00:00:00Z' "$O/root/rc" "$O/root/issue"
+touch -d '2026-01-01T00:00:00Z' "$O/root/rc" "$O/root/issue" \
+    "$O/root/passwd" "$O/root/group"
 
 echo "== volume =="
 args=(--a2minix "$A2M" --stage1 "$B/stage1.bin" --stage2 "$B/stage2.bin"

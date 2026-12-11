@@ -24,6 +24,9 @@
 #define PD_PATH_MAX 64          /* ProDOS pathname length */
 
 #define PD_MOUNT 0xF0           /* private: parms = u32 device blocks */
+/* private: the kernel's SETATTR syscall (octal chmod, chown): parms = count 6,
+ * path, mask (1 mode, 2 uid, 4 gid, 8 mtime), mode, uid, gid, mtime (u32) */
+#define PD_SETATTR 0xD8
 
 typedef struct {
     uint16_t ino;               /* 0 = free */

@@ -634,6 +634,23 @@ static uint8_t do_get_prefix(void)
     return pd_cout(rd16(arg + 1), stage, (uint16_t)(n + 1)) ? E_PARAM : 0;
 }
 
+static uint8_t do_setattr(void)
+{
+    uint8_t e;
+
+    if (pd_cin(arg, parms, 14))
+        return E_PARAM;
+    if (arg[0] != 6)
+        return E_PCOUNT;
+    e = path_arg(1, path1);
+    if (e)
+        return e;
+    return commit(mx_setattr(&pd.fs, path1, arg[3], rd16(arg + 4),
+                             rd16(arg + 6), rd16(arg + 8),
+                             (uint32_t)rd16(arg + 10) |
+                                 (uint32_t)rd16(arg + 12) << 16));
+}
+
 static uint8_t do_mount(void)
 {
     uint8_t i;
@@ -679,6 +696,8 @@ uint8_t pd_call(uint8_t cmd, uint16_t list)
         return do_mount();
     if (cmd == 0x82)                            /* GET_TIME: no clock */
         return 0;
+    if (cmd == PD_SETATTR)
+        return pd.mounted ? do_setattr() : E_IO;
     if (cmd == 0x80 || cmd == 0x81)             /* READ/WRITE_BLOCK */
         return E_NODEV;
     if (cmd < 0xC0 || cmd > 0xD1)

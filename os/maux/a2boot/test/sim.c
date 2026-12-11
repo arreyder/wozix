@@ -50,6 +50,7 @@ static uint32_t via_period, via_count;
 #define HIST 4096
 static uint8_t via_read(uint16_t a);
 static long watch = -1;
+static int fire;
 static void via_write(uint16_t a, uint8_t v);
 static VrEmu6502 *cpu;
 
@@ -102,6 +103,19 @@ static uint8_t switches(uint16_t a)
         latch &= 0x7F;
         strobe_clear = 1;
         return 0;
+    }
+    if (a >= 0xC011 && a <= 0xC01F && a != 0xC019) {  /* status: bit 7 */
+        switch (a) {
+        case 0xC011: return lcbank2 << 7;
+        case 0xC012: return lcread << 7;
+        case 0xC013: return ramrd << 7;
+        case 0xC014: return ramwrt << 7;
+        case 0xC016: return altzp << 7;
+        case 0xC018: return store80 << 7;
+        case 0xC01C: return page2 << 7;
+        case 0xC01F: return col80 << 7;
+        default: return 0;
+        }
     }
     if (a == 0xC019)    /* a 60 Hz frame; low during the blanking quarter */
         return cycles % 17030 < 12480 ? 0x80 : 0;
@@ -211,6 +225,12 @@ static void wr(uint16_t a, uint8_t v)
 {
     if (a < 0xC000) {
         uint8_t *to = cell(a, true);
+
+        if (getenv("WATCH59") && to == &auxm[59][a] &&
+            a == strtol(getenv("WATCH59"), NULL, 0) && ++fire)
+            printf("W59 %llu %04X=%02X pc=%04X zp=%d wr=%d sp=%02X\n", cycles,
+                   a, v, vrEmu6502GetCurrentOpcodeAddr(cpu), altzp, ramwrt,
+                   vrEmu6502GetStackPointer(cpu));
 
         if (stuck >= 0 && (a >> 8) == 0x40 && to == &auxm[stuck % 128][a])
             v &= 0xFE;
@@ -436,9 +456,12 @@ int main(int argc, char **argv)
         for (i = 0; i < nlog; i++)
             if (vrEmu6502GetPC(cpu) == logat[i] && cycles != logged)
                 printf("LOG %llu pc=%04X bank=%d zp=%d sp=%02X x=%02X "
+                       "a=%02X pid=%02X out=%02X in=%02X "
                        "caller=%02X irq=%02X tsp=%02X tbank=%02X sw=%02X\n",
                        logged = cycles, logat[i], bank, altzp,
                        vrEmu6502GetStackPointer(cpu), vrEmu6502GetX(cpu),
+                       vrEmu6502GetAcc(cpu), mainm[0x23DB], mainm[0xE9],
+                       mainm[0xEA],
                        mainm[0x204B], mainm[0x204C], mainm[0x2054],
                        mainm[0x2053], mainm[0x2052]);
         if (trap >= 0) {
@@ -455,7 +478,10 @@ int main(int argc, char **argv)
             }
             if (pc == 0xA800 && !lcread)
                 armed = 1;              /* past the boot loader */
-            if (armed && pc == trap && (altzp || !getenv("TRAPUSER"))) {
+            if (armed && (fire > 1 || pc == trap && (altzp || !getenv("TRAPUSER")) ||
+                          getenv("TRAPSP") && !altzp && cycles > 4000000 &&
+                              vrEmu6502GetStackPointer(cpu) < 0x80 &&
+                              vrEmu6502GetStackPointer(cpu) > 0x20)) {
                 unsigned k;
 
                 printf("REGS a=%02X x=%02X y=%02X E2=%02X%02X E4=%02X%02X\n",
@@ -511,6 +537,12 @@ int main(int argc, char **argv)
         if (until && next == nonk && khead == ktail &&
             cycles - typed_at >= (nonk ? settle : 0) && shows(until))
             break;
+    }
+    if (getenv("DUMPB59")) {
+        FILE *f = fopen(getenv("DUMPB59"), "wb");
+
+        fwrite(auxm[59], 1, 0xC000, f);
+        fclose(f);
     }
     if (dump) {
         FILE *f = fopen(dump, "wb");

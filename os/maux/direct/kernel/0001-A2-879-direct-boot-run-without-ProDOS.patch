@@ -18,28 +18,146 @@ at the ring's high water (in the interrupt handler) and rises when a read
 drains it; transmit raises it for one byte at a time.
 ---
  inc/direct.equ       |   4 +
- src/kernel/procdev.s |  87 +---------
+ src/kernel/loopseg.s | 109 +++----------
+ src/kernel/procdev.s | 117 ++++----------
  src/kernel/procmli.s |  55 +------
  src/kernel/procnet.s |  14 +-
  src/kernel/ser.s     |  68 +++++++-
  src/kernel/vroot.s   | 122 ++------------
  src/test/playtest.s  |   1 +
  src/test/playtestb.s | 378 +------------------------------------------
- 8 files changed, 102 insertions(+), 627 deletions(-)
+ 9 files changed, 148 insertions(+), 720 deletions(-)
  create mode 100644 inc/direct.equ
 
 diff --git a/inc/direct.equ b/inc/direct.equ
 new file mode 100644
-index 0000000..6a3b840
+index 0000000..8c66e2b
 --- /dev/null
 +++ b/inc/direct.equ
 @@ -0,0 +1,4 @@
 +*-- direct.equ -- fixed addresses shared with the direct-boot glue
 +*-- (os/maux/direct in apple2-lab). A2-879.
-+DV_REBOOT   equ   $1003     ;resident glue: reboot through the card
++DV_REBOOT   equ   $101C     ;resident glue: reboot through the card
 +DV_BOOTMSG  equ   $A803     ;__init: print the boot messages
+diff --git a/src/kernel/loopseg.s b/src/kernel/loopseg.s
+index 31106d5..dd26123 100644
+--- a/src/kernel/loopseg.s
++++ b/src/kernel/loopseg.s
+@@ -1085,90 +1085,25 @@ LP_OP45     lda   PRC_PARM
+ * A joined path past 64 bytes is refused by the copier and an
+ * error comes back; the caller reads that as "ordinary".
+ *---------------------------------------------------------------
+-LP_CLASS    lda   PRC_PATHBUF
+-            bne   :go
+-            jmp   PRC_RET_OK_A      ;empty: A = 0, ordinary
+-:go         stz   P_COUNT           ;depth
+-            stz   P_IDX             ;first component's kind
+-            ldx   #1
+-            lda   PRC_PATHBUF+1
+-            cmp   #"/"+$80
+-            bne   :norel
+-            lda   VR_PEND
+-            bne   :virt
+-*-- A real cwd, joined: VR_REV respells the cwd, and must reach
+-*-- only the cwd. At a volume root it would also look at the
+-*-- first TYPED component (`cd /mnt/MAUX; BIN/../..`), so a
+-*-- root cwd is "/mnt" and the physical names, no VR_REV.
+-            jsr   VR_BVLEN
+-            bcs   :vroot
+-            sta   P_TMP2
+-            lda   K_CWD_BUF         ;the cwd's length
+-            sec
+-            sbc   P_TMP2
+-            cmp   #2                ;"/VOL" or "/VOL/" only
+-            bcc   :vroot
+-            jsr   VR_REV
+-            bcc   :virt
+-            rts                     ;too long to spell: failed
+-:virt       ldx   #2                ;past the leading "/"
+-            bra   :comp
+-:vroot      lda   #1                ;"/mnt" ...
+-            sta   P_COUNT
+-            lda   #VK_MNT
+-            sta   P_IDX
+-            ldx   #2                ;... then VOL, as it is
+-            bra   :comp
+-:norel      lda   #2                ;no cwd: /mnt/MAUX/
+-            sta   P_COUNT
+-            lda   #VK_MNT
+-            sta   P_IDX
+-:comp       ldy   PRC_PATHBUF       ;Y = last index
+-            jsr   VR_LOOK
+-            bcc   :kind
+-            lda   #0
+-:kind       sta   P_TMP
+-            lda   VR_LEN
+-            beq   :next             ;"//" or a trailing "/"
+-            cmp   #3
+-            bcs   :push
+-            ldx   VR_START
+-            lda   PRC_PATHBUF,x
+-            cmp   #'.'
+-            bne   :push
+-            lda   VR_LEN
+-            dec   a
+-            beq   :next             ;"." goes
+-            lda   PRC_PATHBUF+1,x
+-            cmp   #'.'
+-            bne   :push
+-            lda   P_COUNT           ;".." pops, clamped at "/"
+-            beq   :next
+-            dec   P_COUNT
+-            bra   :next
+-:push       inc   P_COUNT
+-            lda   P_COUNT
+-            dec   a
+-            bne   :next
+-            lda   P_TMP
+-            sta   P_IDX
+-:next       ldx   VR_END
+-            cpx   PRC_PATHBUF
+-            bcs   :done
+-            inx                     ;past the "/" that ended it
+-            bra   :comp
+-:done       lda   P_COUNT
+-            beq   :root
+-            dec   a
+-            bne   :ret0
+-            lda   P_IDX
+-            cmp   #VK_DEV
+-            bcc   :ret0
+-            cmp   #VK_MNT+1
+-            bcs   :ret0
+-            adc   #$7F              ;DEV -> $81, MNT -> $82
+-            bra   :ret              ;(carry is clear: A < M)
+-:root       lda   #$80
+-            bra   :ret
+-:ret0       lda   #0
+-:ret        jmp   PRC_RET_OK_A
++LP_CLASS    ldx   PRC_PATHBUF       ;direct: "/" and "/mnt" are
++            cpx   #4                ;  real Minix directories;
++            beq   :cmp              ;  only /dev is made up
++            cpx   #5                ;  ("/dev/" too)
++            bne   :no
++            lda   PRC_PATHBUF+5
++            and   #$7F
++            cmp   #'/'
++            bne   :no
++            ldx   #4
++:cmp        lda   PRC_PATHBUF,x
++            and   #$7F
++            ora   #$20              ;'/' already has the bit
++            cmp   LP_DEVNM-1,x
++            bne   :no
++            dex
++            bne   :cmp
++            lda   #$81
++            jmp   PRC_RET_OK_A
++:no         lda   #0
++            jmp   PRC_RET_OK_A
++LP_DEVNM    asc   '/dev'
 diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
-index 0a56f6d..90d1d25 100644
+index 0a56f6d..4db8e37 100644
 --- a/src/kernel/procdev.s
 +++ b/src/kernel/procdev.s
 @@ -372,15 +372,8 @@ KSEG_RELOAD
@@ -60,7 +178,44 @@ index 0a56f6d..90d1d25 100644
  
  *-- CSEG_SA_TRAMP / CSEG_RN_TRAMP -- the kdisp 32/33 flat
  *-- guards (A2-735 reconciliation of 0024 onto lazy CSEG):
-@@ -598,67 +591,8 @@ KSEG_LD3    sta   KL_DESTHI
+@@ -391,12 +384,30 @@ CSEG_ENTER  jsr   KSEG_CALL
+ *-- is set and KSEG_CALL reaches the bodies under bank 1
+ *-- (their PCPY/VSEG_PATH/VFS_GO calls are bank-independent
+ *-- flat/CSEG code; only loader stores need the select).
+-CSEG_SA_TRAMP
+-            lda   K_CUTDONE
+-            beq   CSEG_REFUSE
+-            jsr   KSEG_CALL
+-            da    CSEG_SA
+-            rts                   ;A2-843: resume here
++CSEG_SA_TRAMP                           ;direct: SETATTR is a call
++            lda   #14                   ;  to the file layer
++            jsr   PCPI_CALLPARM
++            bcs   :ret                  ;posted
++            lda   PRC_PARM
++            cmp   #PCOUNT_VSA
++            bne   :badpc
++            jsr   PCPY_MLI_PATH         ;path -> slot 0
++            bcs   :ret                  ;posted
++            lda   #<PRC_PATHBUF
++            sta   PRC_PARM+MLI_PATHLO
++            lda   #>PRC_PATHBUF
++            sta   PRC_PARM+MLI_PATHHI
++            inc   K_NOSWITCH
++            cli
++            jsr   MLI
++            dfb   $D8                   ;pdos.h PD_SETATTR
++            da    PRC_PARM
++            sei
++            stz   K_NOSWITCH
++            jmp   PRC_RET_MLI_A
++:badpc      lda   #ERR_INVAL
++            jmp   PRC_FAIL_A
++:ret        rts
+ CSEG_RN_TRAMP
+             lda   K_CUTDONE
+             beq   CSEG_REFUSE
+@@ -598,67 +609,8 @@ KSEG_LD3    sta   KL_DESTHI
  * zeroed by the time PRC_INIT reaches this call, so PRC_ALLC_IBF
  * (inside KSEG_LOAD's own PMLI_OPN_CALL bracket) is safe here.
  *---------------------------------------------------------------
@@ -130,7 +285,7 @@ index 0a56f6d..90d1d25 100644
  K_VFSVEC    da    VFS_NO
  K_VFSERR    dfb   0
  VFS_NO      sec
-@@ -1003,18 +937,9 @@ PC_SLOT     ds    1                ;0 create / 65 rename
+@@ -1003,18 +955,9 @@ PC_SLOT     ds    1                ;0 create / 65 rename
  PC_ENT      ds    1                ;1-based entry no. (FCB+6)
  PC_DIR      ds    1                ;0 = the entry is a directory
  

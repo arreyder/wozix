@@ -50,13 +50,34 @@ KSEG_DEST   = $D400
 KSEG_PAGES  = 12
 ENTRY       = $2000
 MIN_BANKS   = 61                ; the VFS lives in bank 59
+PROBE_CELL  = $9000             ; the kernel's RamWorks census signs this byte
+                                ; of every bank (PBP_ADDR), bank 59 included
 
 ; ---------------------------------------------------------------- resident
         .segment "VHDR"
-        jmp dv_mli              ; $1000: from $BF00
-        jmp dv_reboot           ; $1003: inc/direct.equ DV_REBOOT
+; The kernel calls VRES's table by address (VSEG_REQ, VSEG_NEW, VSEG_PATH,
+; VREQ). There is no Bank-59 path mount here, so every probe misses and the
+; kernel takes its MLI lane.
+        jmp dv_novfs            ; $1000 VSEG_REQ
+        rts                     ; $1003 VSEG_NEW
+        nop
+        nop
+        sec                     ; $1006 VSEG_PATH: not a VFS path
+        rts
+        nop
+        .res 16                 ; $1009 VREQ
+        jmp dv_mli              ; $1019: from $BF00
+        jmp dv_reboot           ; $101C: inc/direct.equ DV_REBOOT
+        jmp dv_gap              ; $101F: the page-1 window (vfs patch 0001)
 
         .segment "CODE"
+; VSEG_REQ clears K_NOSWITCH on the way out and returns the error in A/Z/C.
+dv_novfs:
+        stz K_NOSWITCH
+        lda #$45                ; volume not found
+        sec
+        rts
+
 ; ProDOS MLI: in  JSR; command; parameter list address
 ;             out A = 0 and C = 0, or A = error and C = 1; X, Y, I kept
 dv_mli:
@@ -130,6 +151,32 @@ dv_send:
         bpl :-
         rts
 
+; The interrupt gap inside a bank-59 call (Main mapping, I=1). A tick may copy
+; keyboard input to a process, so two things must hold across it:
+;   - $C073 names the current process's bank, not the VFS bank;
+;   - the copy cells $F7-$FC survive: the bank-59 side loads them first and
+;     opens the gap after, so a tick's own copy would redirect the pending one.
+; The caller reselects the VFS bank. Y only; A is kept.
+dv_gap:
+        pha
+        ldy #5
+:       lda K_CPY_PROC,y
+        sta dv_cpy,y
+        dey
+        bpl :-
+        ldy K_CURBANK
+        sty RWBANK
+        cli
+        nop
+        sei
+        ldy #5
+:       lda dv_cpy,y
+        sta K_CPY_PROC,y
+        dey
+        bpl :-
+        pla
+        rts
+
 ; BYE and QUIT: close the files, then a cold start, which boots the card.
 dv_reboot:
         sei
@@ -148,6 +195,7 @@ dv_reboot:
         sta dv_req+3
         stz vfs_cur_bank
         stz K_CURBANK
+        inc K_NOSWITCH          ; no switch from a tick in the gap
         jsr dv_send
         bit $C082               ; ROM
         stz $03F4               ; not a warm start
@@ -161,6 +209,7 @@ dv_ns:    .byte 0
 dv_x:     .byte 0
 dv_y:     .byte 0
 dv_p:     .byte 0
+dv_cpy:   .res 6
 dv_all:   .byte 1, 0            ; CLOSE parameter list: ref 0
 
 ; ---------------------------------------------------------------- __init
@@ -197,6 +246,9 @@ init:
         jsr global_page
         jsr vectors
         jsr vfs_mount
+        jsr cell_ptr            ; the image is loaded before the census, so
+        jsr COPYIN_ENTRY        ; keep the byte it will overwrite
+        stz RWBANK
         jsr console
         lda bi+BI_FLAGS
         and #BIF_SINGLE
@@ -240,9 +292,9 @@ global_page:
         bne :-
         lda #$4C
         sta $BF00
-        lda #<$1000
+        lda #<$1019
         sta $BF01
-        lda #>$1000
+        lda #>$1019
         sta $BF02
         lda #$B2                ; //e, 128K, 80 columns
         sta $BF98
@@ -285,6 +337,23 @@ kseg:
         dex
         bne :-
         bit $C082
+        rts
+
+; the copy stubs' cells for one byte between PROBE_CELL in bank 59 and
+; probe_byte, and bank 59 selected
+cell_ptr:
+        lda #<PROBE_CELL
+        sta K_CPY_PROC
+        lda #>PROBE_CELL
+        sta K_CPY_PROC+1
+        lda #<probe_byte
+        sta K_CPY_MAIN
+        lda #>probe_byte
+        sta K_CPY_MAIN+1
+        lda #1
+        sta K_CPY_LEN
+        lda #RW_VFS_BANK
+        sta RWBANK
         rts
 
 ; IRQs reach the kernel's shim from ROM ($03FE) or from the card ($FFFE);
@@ -377,6 +446,10 @@ console:
 bootmsg:
         phx
         phy
+        jsr cell_ptr            ; the census is done: repair bank 59
+        jsr K_COPYOUT_ENTRY
+        lda K_CURBANK
+        sta RWBANK
         stz len
         stz len+1
         lda #<text
@@ -733,4 +806,5 @@ len:      .res 2
 num:      .res 2
 seen:     .res 1
 mirror:   .res 1
+probe_byte: .res 1
 text:     .res 640

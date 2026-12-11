@@ -327,6 +327,29 @@ int main(int argc, char **argv)
     CHECK(mli_path(0xC1, 1, "/tmp/prog") == 0x4E, "destroy read only");
     byref(0xCC, 1, ref);
 
+    /* SETATTR: mode, owner, group and time at once, by path */
+    memset(mainm + PARMS, 0, 14);
+    mainm[PARMS] = 6;
+    p16(PARMS + 1, PATH1);
+    pstr(PATH1, "/etc/rc");
+    mainm[PARMS + 3] = 7;
+    p16(PARMS + 4, 0600);
+    p16(PARMS + 6, 12);
+    p16(PARMS + 8, 34);
+    CHECK(pd_call(PD_SETATTR, PARMS) == 0, "SETATTR");
+    {
+        uint16_t i2 = 0;
+        mx_inode_t st;
+
+        CHECK(mx_lookup(&pd.fs, "/etc/rc", &i2, &st) == MX_OK &&
+              (st.mode & 07777) == 0600 && st.uid == 12 && st.gid == 34,
+              "mode %o uid %u gid %u", st.mode & 07777, st.uid, st.gid);
+    }
+    pstr(PATH1, "/nope");
+    CHECK(pd_call(PD_SETATTR, PARMS) == 0x46, "SETATTR on a missing file");
+    mainm[PARMS] = 5;
+    CHECK(pd_call(PD_SETATTR, PARMS) == 0x04, "SETATTR parameter count");
+
     /* directories */
     n = listdir("/etc", names, &blocks);
     CHECK(n == 3 && strstr(names, "motd ") && strstr(names, "rc "),
