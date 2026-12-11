@@ -5,6 +5,10 @@
 #   /bin   the patched maux release tools, then the 83 lab tools of the
 #          playground card and the classic //e tools over them
 #   /etc   rc, rc.conf, motd, passwd, group, hosts, inetd.conf
+#   users  root (password "root") and apple, uid 1000 (password "apple"); the
+#          console still boots to root's msh. /tmp is 1777, /root 0700,
+#          /home/apple apple's, su and passwd are set-user-ID root, login and
+#          chpasswd are root's alone (A2-893)
 #   /usr   the release manual pages
 # It boots to /bin/msh. Needs os/maux/build.sh patched to have run.
 set -euo pipefail
@@ -27,7 +31,7 @@ export GOFLAGS="${GOFLAGS:--buildvcs=false}"
 # the playground card's tool set is the one list of "all the tools"
 TOOLS=$(sed -n 's/^TOOLS="\(.*\)"$/\1/p' scripts/build-playground-card.sh)
 [ "$(echo $TOOLS | wc -w)" -ge 83 ] || { echo "no tool list" >&2; exit 1; }
-CLASSIC="stty mem peek poke getty who w"
+CLASSIC="stty mem peek poke getty who w login su passwd chpasswd credtest"
 W="$ROOT/build/workstation"
 rm -rf "$W"
 mkdir -p "$W/tools" "$W/etc" "$ROOT/build/disks"
@@ -40,7 +44,26 @@ for t in $TOOLS $CLASSIC; do
 done
 
 # plain text: the lab tools and msh read it as it is
-cp etc/passwd etc/group etc/hosts etc/inetd.conf "$W/etc/"
+cp etc/hosts etc/inetd.conf "$W/etc/"
+# name:hash:uid:gid:gecos:dir:shell. The hashes are scripts/a2pw.py's, with
+# fixed salts so the card is the same every build.
+ROOT_HASH=$(python3 -I scripts/a2pw.py hash 'rT.0' root)
+APPLE_HASH=$(python3 -I scripts/a2pw.py hash 'aP.1' apple)
+cat >"$W/etc/passwd" <<PW
+# /etc/passwd -- name:hash:uid:gid:gecos:dir:shell. A hash is \$ and 15 characters
+# (apps/maux/pwhash.h); * or x is a locked account; empty, no password.
+# Change one with passwd (yours) or chpasswd (root's).
+root:$ROOT_HASH:0:0:Super User:/root:/bin/msh
+bin:*:1:1:System Binaries:/bin:/bin/false
+apple:$APPLE_HASH:1000:100:Apple User:/home/apple:/bin/msh
+PW
+cat >"$W/etc/group" <<'GR'
+# /etc/group -- name:password:gid:members
+root:x:0:
+bin:x:1:
+wheel:x:10:apple
+users:x:100:apple
+GR
 cat >"$W/etc/rc.conf" <<'RC'
 VIDMODE=
 ENABLE_DMESG=NO
@@ -77,7 +100,17 @@ PY
 
 args=(--out "$OUT" --tools "$W/tools" --etc "$W/etc" --usr
       --zones 16384 --inodes 1024 --mkdir /root --mkdir /usr/log
-      --mkdir /usr/pkg)
+      --mkdir /usr/pkg --mkdir /home --mkdir /home/apple)
 [ -z "$CMDLINE" ] || args+=(--cmdline "$CMDLINE")
 scripts/build-direct-minix-image.sh "${args[@]}"
-echo "tools in /bin: $("$ROOT/build/tools/a2minix" ls "$OUT" /bin | wc -l)"
+# who owns what (A2-893); a tool's gid is its load address, so only chmod
+A2M="$ROOT/build/tools/a2minix"
+"$A2M" chmod "$OUT" /tmp 1777
+"$A2M" chmod "$OUT" /root 0700
+"$A2M" chown "$OUT" /home/apple 1000 100
+"$A2M" chmod "$OUT" /home/apple 0755
+"$A2M" chmod "$OUT" /bin/su 4755
+"$A2M" chmod "$OUT" /bin/passwd 4755
+"$A2M" chmod "$OUT" /bin/login 0700
+"$A2M" chmod "$OUT" /bin/chpasswd 0700
+echo "tools in /bin: $("$A2M" ls "$OUT" /bin | wc -l)"

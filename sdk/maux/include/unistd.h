@@ -90,6 +90,8 @@ int faccessat(int dirfd, const char *name, int mode, int flags);
 pid_t getpid(void);
 pid_t getppid(void);
 uid_t getuid(void);
+int setuid(uid_t uid);                /* A2-893: root, or one's own */
+int setgid(gid_t gid);
 uid_t geteuid(void);
 gid_t getgid(void);
 gid_t getegid(void);

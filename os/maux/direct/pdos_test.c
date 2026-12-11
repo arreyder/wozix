@@ -372,7 +372,9 @@ static void check_perms(void)
     CHECK(create("/pub/shared/b", 0x04, 0, 1) == 0, "perm: bob creates in shared");
     CHECK(owner_is("/pub/shared/b", 1001, 100), "perm: the new file is bob's");
     CHECK(create("/pub/shared/b2", 0x04, 0x0777, 1) == 0 &&
-          owner_is("/pub/shared/b2", 1001, 100), "perm: aux is a gid for root only");
+          owner_is("/pub/shared/b2", 1001, 100), "perm: aux is not a gid for a text file");
+    CHECK(create("/pub/shared/b3", 0x06, 0x0800, 1) == 0 &&
+          owner_is("/pub/shared/b3", 1001, 0x0800), "perm: but a program's load address");
     CHECK(create("/pub/d/y", 0x04, 0, 1) == 0x4E, "perm: no create in d");
     CHECK(mli_path(0xC1, 1, "/pub/d/x") == 0x4E, "perm: no destroy in d");
     CHECK(rename2("/pub/f", "/pub/h") == 0x4E, "perm: no rename in /pub");
@@ -427,7 +429,7 @@ static void check_perms(void)
     CHECK(create("/pub/su", 0x06, 0x0800, 1) == 0, "perm: create /pub/su");
     CHECK(setattr("/pub/su", 7, 04755, 0, 0) == 0, "perm: su 04755");
     CHECK(create("/pub/sg", 0x06, 0x0800, 1) == 0, "perm: create /pub/sg");
-    CHECK(setattr("/pub/sg", 7, 02755, 0, 5) == 0, "perm: sg 02755");
+    CHECK(setattr("/pub/sg", 7, 02755, 0, 5) == 0, "perm: sg 02755 (not honoured: a gid is a load address)");
     who(CAROL);
     CHECK(run("/pub/f") == -0x4E, "perm: no x: not run");
     CHECK((ref = run("/pub/x")) >= 1, "perm: other runs 0711");
@@ -443,9 +445,9 @@ static void check_perms(void)
           mainm[KB_SUID + 1] == 0 && mainm[KB_SUID + 2] == 0 &&
           mainm[KB_SUID + 3] == 200, "perm: set-user-ID: root, her own gid");
     byref(0xCC, 1, ref);
-    CHECK((ref = run("/pub/sg")) >= 1 && mainm[KB_SUID] == CAROL &&
-          mainm[KB_SUID + 1] == (1002 & 255) && mainm[KB_SUID + 2] == (1002 >> 8) &&
-          mainm[KB_SUID + 3] == 5, "perm: set-group-ID: her uid, gid 5");
+    memset(mainm + KB_SUID, 0xEE, 4);
+    CHECK((ref = run("/pub/sg")) >= 1 && mainm[KB_SUID] == 0xEE,
+          "perm: set-group-ID does nothing");
     byref(0xCC, 1, 0);
 
     who(ROOT);

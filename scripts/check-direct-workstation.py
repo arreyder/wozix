@@ -91,7 +91,7 @@ sane(st, sc, 'boot')
 
 print('TAB completion')
 st, sc = run(IMAGE, *steps('head -1 /etc/pass\\t', 'ls /var/l\\t'))
-check(any(l.startswith('# Sample /etc/passwd') for l in sc),
+check(any(l.startswith('# /etc/passwd -- name:hash') for l in sc),
       'a path: /etc/pass<TAB>', sc)
 check('dmesg' in [l.strip() for l in sc], 'a directory: /var/l<TAB>', sc)
 st, sc = run(IMAGE, *steps('echo x >/tmp/Case.Name', 'cat /tmp/Ca\\t',
@@ -154,7 +154,7 @@ m = next((re.match(r'/ (\d+) (\d+) (\d+) (\d+)% /$', l) for l in sc
 check(m and int(m[1]) - int(m[2]) == int(m[3]) == zfree,
       'df: %s used, %s free; the volume has %d free zones and %d free inodes'
       % (m and m[2], m and m[3], zfree, ifree), sc)
-check('168' in [l.strip() for l in sc], '168 programs in /bin', sc)
+check('173' in [l.strip() for l in sc], '173 programs in /bin', sc)
 check('uid=0(root) gid=0(root) groups=0(root)' in sc, 'id', sc)
 check('maux direct boot: kernel from a2boot, no ProDOS' in sc, 'dmesg', sc)
 st, sc = run(IMAGE, *steps('man ls | head -4'))
@@ -226,6 +226,120 @@ st, sc = run(IMAGE, *steps('echo $(echo sub)'))
 check('sub' in sc and int(st['spr']) < 100,
       'echo $(echo sub): %s blocks read (it was 200 before the seek and the '
       'path cache)' % st['spr'], sc)
+
+
+print('users: login, su, passwd, chpasswd, permissions (A2-893)')
+A2PW = os.path.join(ROOT, 'scripts/a2pw.py')
+
+
+def passwd_of(image, user):
+    """The second field of user's /etc/passwd line on a (saved) volume."""
+    r = subprocess.run([A2M, 'cat', image, '/etc/passwd'], capture_output=True,
+                       text=True, check=True)
+    for line in r.stdout.splitlines():
+        f = line.split(':')
+        if len(f) >= 7 and f[0] == user:
+            return f[1]
+    return None
+
+
+def pw_ok(field, pw):
+    return subprocess.run(['python3', '-I', A2PW, 'check', field, pw]).returncode == 0
+
+
+def typed(*lines):
+    """Type each line a settle (12 s) after the one before; the first at the prompt."""
+    args = []
+    for i, c in enumerate(lines):
+        args += ['--on', PROMPT if not i else '+0', c + '\\r']
+    return args
+
+
+# the card's own hashes are the Python function's
+check(pw_ok(passwd_of(IMAGE, 'root'), 'root') and
+      pw_ok(passwd_of(IMAGE, 'apple'), 'apple') and
+      not pw_ok(passwd_of(IMAGE, 'apple'), 'Apple'),
+      'the seeded passwords: root/root and apple/apple, by a2pw.py')
+
+# a session as apple, su to root, apple changes the password; what the session
+# prints goes to /tmp/log, read back from the volume the guest wrote
+def guest_text(image, path):
+    r = subprocess.run([A2M, 'cat', image, path], capture_output=True, check=True)
+    return ''.join('\n' if c in (0x0D, 0x8D) else chr(c & 0x7F)
+                   for c in r.stdout if c != 0x0A).split('\n')
+
+
+disk = os.path.join(W, 'users.hdv')
+shutil.copyfile(IMAGE, disk)
+saved = os.path.join(W, 'users-after.hdv')
+st, sc = run(disk, '--save', saved, *typed(
+    'login apple', 'apple',
+    '(id; whoami; who; touch /root/x; echo st=$?) >>/tmp/log 2>&1',
+    'su', 'root',
+    '(id; touch /root/y; echo st=$?) >>/tmp/log 2>&1; exit',
+    '(id; echo back) >>/tmp/log 2>&1',
+    '(login; echo lg=$?; chpasswd apple x; echo cp=$?) >>/tmp/log 2>&1',
+    'passwd', 'apple', 'n3wpass', 'n3wpass',
+    'exit',
+    'echo E""ND3'), '--until', 'END3')
+log = guest_text(saved, '/tmp/log')
+who = 'uid=1000(apple) gid=100(users) groups=100(users),10(wheel)'
+check(log[:2] == [who, 'apple'], 'login apple: uid 1000, gid 100, whoami', log)
+check(any(l.startswith('apple') and 'tty0' in l for l in log),
+      'who: login noted the session in /var/run/utmp', log)
+check('st=1' in log, 'apple cannot create a file in /root (0700)', log)
+check(log[log.index('st=1') + 1:][:3] ==
+      ['uid=0(root) gid=0(root) groups=0(root)', 'st=0', who],
+      "su, with root's password: a root shell that can; exit: apple again", log)
+check('lg=126' in log and 'cp=126' in log,
+      "apple cannot run login or chpasswd (0700, root's)", log)
+check(any('password updated' in l for l in sc), 'passwd: updated', sc)
+new_apple = passwd_of(saved, 'apple')
+check(new_apple and pw_ok(new_apple, 'n3wpass') and not pw_ok(new_apple, 'apple')
+      and new_apple != passwd_of(IMAGE, 'apple'),
+      'passwd wrote the hash of the new password (checked by a2pw.py)')
+check(passwd_of(saved, 'root') == passwd_of(IMAGE, 'root'),
+      'and left the other lines alone')
+r = subprocess.run([A2M, 'ls', saved, '/etc'], capture_output=True, text=True)
+check('passwd.lock' not in r.stdout and 'passwd.new' not in r.stdout and
+      subprocess.run([A2M, 'fsck', saved], capture_output=True).returncode == 0,
+      'no lock or temporary file left; fsck clean')
+sane(st, sc, 'users')
+
+# wrong passwords; the new one works; the old does not; chpasswd; the lock
+disk = saved
+saved = os.path.join(W, 'users-after2.hdv')
+st, sc = run(disk, '--save', saved, *typed(
+    'login apple', 'apple', '\x04',
+    'echo rc=$?',
+    'login apple', 'n3wpass', 'id; echo E""ND4', 'exit',
+    'chpasswd apple fresh1; echo chp=$?',
+    ': >/etc/passwd.lock; chpasswd apple blocked; echo locked=$?; rm /etc/passwd.lock',
+    'chpasswd nobody x; echo nobody=$?',
+    'echo E""ND5'), '--until', 'END5')
+ls = lines_of(sc)
+check('Login incorrect' in ls, 'login: the old password is refused', sc)
+check('uid=1000(apple) gid=100(users) groups=100(users),10(wheel)' in ls,
+      'login: the new password is taken', sc)
+check('chp=0' in ls and 'locked=1' in ls and 'nobody=1' in ls,
+      'chpasswd: sets, waits for a held lock, and refuses an unknown user', sc)
+fresh = passwd_of(saved, 'apple')
+check(fresh and pw_ok(fresh, 'fresh1'), 'chpasswd wrote fresh1 (blocked was refused)')
+sane(st, sc, 'users, again')
+
+# the permission and credential checks, run on the card as three users
+st, sc = run(IMAGE, *steps('credtest | grep -e FAIL -e checks'))
+ls = lines_of(sc)
+check('credtest: 8 checks, 0 failed' in ls and
+      sum('checks, 0 failed' in l for l in ls) == 4 and
+      not any(l.startswith('FAIL') for l in ls),
+      'credtest: setuid/setgid, rwx for owner/group/other, search, sticky, chmod, chown',
+      sc)
+sane(st, sc, 'credtest')
+
+# the console is still root's msh, and nobody who is not root can run login
+st, sc = run(IMAGE, *steps('id'))
+check('uid=0(root) gid=0(root) groups=0(root)' in sc, 'boot: still root at msh', sc)
 
 print('options and shutdown')
 st, sc = run(os.path.join(W, 'cols40.hdv'), '--until', PROMPT)

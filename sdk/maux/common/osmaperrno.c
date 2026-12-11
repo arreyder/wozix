@@ -22,6 +22,8 @@ int __fastcall__ __osmaperrno(unsigned char oserror)
             return gap[g];
         }
     }
+    if (oserror == 0xF1u)                  /* ERR_PERM (A2-893) */
+        return EPERM;
     switch (oserror) {
     case 0x00: return 0;
     case 0x27: return EIO;

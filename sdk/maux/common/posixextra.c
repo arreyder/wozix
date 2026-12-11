@@ -61,10 +61,48 @@ pid_t getppid(void)
     return 1;
 }
 
-uid_t getuid(void)  { return 0; }
-uid_t geteuid(void) { return 0; }
-gid_t getgid(void)  { return 0; }
-gid_t getegid(void) { return 0; }
+/* A2-893: the process credentials, SYS_CRED of the direct-boot kernel (a
+ * byte a call: uid low, uid high, gid). Any other kernel refuses the call and
+ * everyone is root, as before. There is one id for a process, so the
+ * effective ids are the real ones; a set-user-ID program has its owner's. */
+static unsigned char cred_get(unsigned char op)
+{
+    unsigned char parm[3];
+    unsigned r;
+
+    parm[0] = op;
+    parm[1] = parm[2] = 0;
+    r = maux_syscall_a(SYS_CRED, parm);
+    return r & 0x100 ? 0 : (unsigned char)r;
+}
+
+uid_t getuid(void)  { return (uid_t)(cred_get(0) | (uid_t)cred_get(1) << 8); }
+uid_t geteuid(void) { return getuid(); }
+gid_t getgid(void)  { return cred_get(2); }
+gid_t getegid(void) { return getgid(); }
+
+/* root may become anyone; anyone else only who they are (EPERM) */
+int setuid(uid_t uid)
+{
+    unsigned char parm[3], e;
+
+    parm[0] = 3;
+    parm[1] = (unsigned char)uid;
+    parm[2] = (unsigned char)(uid >> 8);
+    e = maux_syscall(SYS_CRED, parm);
+    return e ? maux_fail(e) : 0;
+}
+
+int setgid(gid_t gid)
+{
+    unsigned char parm[3], e;
+
+    parm[0] = 4;
+    parm[1] = (unsigned char)gid;
+    parm[2] = 0;
+    e = maux_syscall(SYS_CRED, parm);
+    return e ? maux_fail(e) : 0;
+}
 
 int mkstemp(char *tmpl)
 {

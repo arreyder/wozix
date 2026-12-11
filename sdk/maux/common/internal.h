@@ -67,6 +67,8 @@ void maux_env_sync_cc65(void);
 #define SYS_SLPUNTIL 26
 #define SYS_KSTAT   29
 #define SYS_POLL    30
+/* A2-893: process credentials (direct-boot kernel; others refuse the call) */
+#define SYS_CRED    36
 /* Lab patch 0024 (A2-721/A2-732, inc/sc.proc.equ): CSEG handlers in the
  * LC-resident cutseg; stub twins answer ERR_NOSYS ($E2) on kernels whose
  * manifest lacks the segment, and the dispatch entries do not exist at

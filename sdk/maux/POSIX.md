@@ -266,7 +266,7 @@ under LLVM-MOS's stdio (1.2 KB of heap left).
 
 ## Not provided
 
-`mmap`, sockets, `select`/`poll`, `pthread`, per-process uid/gid (the SDK `getuid`/`geteuid`/`getgid`/`getegid` exist but return 0 — single-user until the kernel carries per_process ids, A2-705 note),
+`mmap`, sockets, `select`/`poll`, `pthread`, real/effective uid and gid pairs (the direct-boot kernel carries one uid and gid per process, A2-893: `getuid`/`geteuid` and `getgid`/`getegid` return it, `setuid`/`setgid` work for root or to the same id; other kernels return 0 and refuse the calls),
 links, `setjmp` across processes, locale, wide characters, `long long` on
 cc65 (cc65 has no 64-bit integer type; LLVM-MOS does), floating point on
 cc65 (LLVM-MOS has soft float).

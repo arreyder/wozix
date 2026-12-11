@@ -1,9 +1,12 @@
 /* getty -- a login shell on the serial line (A2-876).
  *
- *   getty [-1] [-F] [-s slot] [BAUD [FRAMING]]      default 9600 8n1
+ *   getty [-1] [-F] [-l] [-s slot] [BAUD [FRAMING]]      default 9600 8n1
  *
  *   -1  one session, then exit (the default waits for the next one)
  *   -F  take the line even if netd or pppnetd is receiving on it
+ *   -l  run /bin/login, which asks who you are, instead of going straight to
+ *       a root msh (A2-893). login cannot hide the password from a terminal
+ *       that echoes locally, and the line is not a terminal to it
  *
  * Programs the Super Serial Card, waits for Return, then runs `msh -i` and
  * relays between it and /dev/ttya0. msh is given pipes, not the port:
@@ -37,6 +40,7 @@
 #define TTY_NAME "ttya0"
 
 static volatile unsigned char stop;
+static unsigned char use_login;         /* -l */
 static struct gt_state gt;
 
 static void on_stop(int sig)
@@ -47,7 +51,7 @@ static void on_stop(int sig)
 
 static void usage(void)
 {
-    tf_puts(2, "usage: getty [-1] [-F] [-s slot] [BAUD [FRAMING]]\n");
+    tf_puts(2, "usage: getty [-1] [-F] [-l] [-s slot] [BAUD [FRAMING]]\n");
 }
 
 static int write_all(int fd, const unsigned char *p, unsigned n)
@@ -98,7 +102,9 @@ static int start_shell(int in, int out)
         "/bin/msh", "/mnt/MINIX/bin/msh"
     };
     static char flag[] = "-i";
-    char *argv[3];
+    static char lflag[] = "-l";
+    static char login[] = "/bin/login";
+    char *argv[4];
     unsigned char act[10];
     int i, pid = -1;
 
@@ -106,6 +112,13 @@ static int start_shell(int in, int out)
     act[3] = MAUX_FDACT_DUP; act[4] = 1; act[5] = (unsigned char)out;
     act[6] = MAUX_FDACT_DUP; act[7] = 2; act[8] = (unsigned char)out;
     act[9] = MAUX_FDACT_END;
+    if (use_login) {
+        argv[0] = login;
+        argv[1] = lflag;
+        argv[2] = (char *)TTY_NAME;
+        argv[3] = 0;
+        return maux_spawn(login, argv, act, maux_environ);
+    }
     for (i = 0; i < 2 && pid < 0; i++) {
         argv[0] = (char *)shells[i];    /* full path: msh reloads from it */
         argv[1] = flag;
@@ -217,6 +230,8 @@ int main(int argc, char **argv)
             once = 1;
         } else if (!strcmp(argv[i], "-F")) {
             force = 1;
+        } else if (!strcmp(argv[i], "-l")) {
+            use_login = 1;
         } else if (!strcmp(argv[i], "-s") && i + 1 < argc &&
                    argv[i + 1][0] >= '1' && argv[i + 1][0] <= '7' &&
                    !argv[i + 1][1]) {

@@ -436,10 +436,11 @@ static uint8_t do_open(void)
         f->flags = PD_F_DIR;
         f->nfiles = count_files(&node);
     }
-    if (run && node.mode & 06000) {     /* set-user-ID, set-group-ID: K_SUID */
+    if (run && node.mode & 04000) {     /* set-user-ID: K_SUID. The group stays the
+                                         * caller's: a file's gid is its load address */
         pd_cout(KB_SUID, &caller, 1);
-        pd_cout(KB_SUID + 1, node.mode & 04000 ? &node.uid : &mx_uid, 2);
-        pd_cout(KB_SUID + 3, node.mode & 02000 ? &node.gid : &mx_gid, 1);
+        pd_cout(KB_SUID + 1, &node.uid, 2);
+        pd_cout(KB_SUID + 3, &mx_gid, 1);
     }
     i++;
     return reply(5, &i, 1);
@@ -614,8 +615,8 @@ static uint8_t do_create(void)
     if (e != E_NOTFOUND)
         return e;
     mode = (uint16_t)(arg[3] & 2 ? 0644 : 0444);
-    if (!mx_uid && rd16(arg + 5))       /* aux is its gid, for root */
-        mx_gid = rd16(arg + 5);
+    if (rd16(arg + 5) && (!mx_uid || arg[4] == 0x06 || arg[4] == 0xFF))
+        mx_gid = rd16(arg + 5);         /* aux is the gid: a program's load address */
     if (arg[7] == 0x0D || arg[4] == 0x0F) {
         r = mx_mkdir(&pd.fs, path1, (uint16_t)(mode | 0111), &made);
     } else {
