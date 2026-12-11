@@ -26,8 +26,8 @@ inodes; `lseek` is `SET_MARK`; paths are Minix paths from `/`.
 | `pdos.c`, `pdos.h` | the calls, on `minix_ro`/`minix_rw` (host-testable) |
 | `b59_direct.c` | the bank-59 entry |
 | `direct.s` | `$BF00` glue, reboot, interrupt gap; run-once `__init` and boot messages |
-| `kernel/` | maux patches, applied to a private copy of the patched tree: `0001` boot without ProDOS, `0002` `SYS_POLL` on the console keyboard, `0003` a killed process closes its pipes, `0004` `^C` stops a program that is still loading, `0005` `COPYOUT_ENTRY` copies four bytes a round |
-| `vfs/` | fixes and speedups to the pinned Minix VFS, for this build only: `0001`-`0002` fixes, `0003` free counts a byte at a time, `0004` 128-byte bank copies, `0005` `mx_copy` in assembly, `0006` `mx_read` once a zone, `0007` directories walked in the cached zone, `0008` a write counter for `pdos.c`'s remembered path, `0009` the free count, directory scan and name copy in assembly |
+| `kernel/` | maux patches, applied to a private copy of the patched tree: `0001` boot without ProDOS, `0002` `SYS_POLL` on the console keyboard, `0003` a killed process closes its pipes, `0004` `^C` stops a program that is still loading, `0005` `COPYOUT_ENTRY` copies four bytes a round, `0006` a uid and gid for every process, `SYS_CRED`, and `kill` between users only for root |
+| `vfs/` | fixes and speedups to the pinned Minix VFS, for this build only: `0001`-`0002` fixes, `0003` free counts a byte at a time, `0004` 128-byte bank copies, `0005` `mx_copy` in assembly, `0006` `mx_read` once a zone, `0007` directories walked in the cached zone, `0008` a write counter for `pdos.c`'s remembered path, `0009` the free count, directory scan and name copy in assembly, `0010` `mx_perm`: rwx, search, sticky and the owner of what is created |
 
 ## The workstation card (A2-882)
 
@@ -138,3 +138,74 @@ read drains it below 64. It is also dropped around each file call, which masks
 interrupts. A byte sent while held raises RTS for that one character (the
 6551 stops its transmitter with RTS high). XON/XOFF still applies to a polled
 port.
+
+## Users and permissions (A2-893)
+
+The console still boots straight to **root's `msh`**. Users are there when asked
+for: `login` (root's, mode 0700) starts a session as a user, `su` and `passwd`
+(set-user-ID root, mode 4755) and `chpasswd` (root's) manage them. The card has
+**root** (password `root`) and **apple**, uid 1000 gid 100 (password `apple`);
+change them with `passwd`, or as root `chpasswd apple newpw`.
+
+**Kernel (patch 0006).** Every process has a uid (16 bits, as a Minix inode) and
+a gid, in three 48-byte tables in the flat image (`K_UID_LO`, `K_UID_HI`,
+`K_GID`), copied from the parent by spawn and by fork; pid 1 is 0/0.
+`SYS_CRED` (36): ops 0-2 read the uid's low byte, high byte and the gid into A,
+3 sets the uid, 4 the gid; root may set anything, anyone else only what they
+have (`ERR_PERM` $F1, `EPERM`). The SDK has `getuid`, `geteuid`, `getgid`,
+`getegid`, `setuid`, `setgid` over it (on a kernel without the call the first
+four are 0, as before). A process has **one** uid: there is no real/effective
+pair. A program whose file mode has the set-user-ID bit gets its owner's uid
+when it is spawned (`K_SUID`, written by the VFS bank while the loader opens
+it, cleared at the start of every spawn). `kill` needs the caller to be root or
+the target's user. Flat kernel: 34,303 B before, 34,673 B after (limit
+`$A7E8`: 489 B spare before, 119 after).
+
+**File checks (library patch 0010, `pdos.c`).** The glue sends the caller's pid,
+uid and gid in mailbox bytes 4-7 (`pd_who`); `mx_perm` takes the owner, group
+or other bits (root passes). Searching a directory needs x on it (`mx_dir_scan`:
+every path walk); adding or removing an entry needs w and x on the directory
+(`rw_prep_parent`, `rw_dir_remove`, both parents of a rename); a sticky directory
+(01000, `/tmp` is 1777) lets only its owner or the entry's owner (or root)
+remove or rename an entry, including when a rename would replace it. A file or
+directory is created owned by the caller. `open`: the kernel's own program load
+asks for x (and read needs no r); a read-only open needs r; append, w; any other
+is for either (ProDOS has no write-only) and each `read` and `write` is checked
+again. `chdir` needs x, `chmod` and set-file-info the owner, `chown` (the uid)
+root. Bank 59: 1,549 B free before, **358 B after** (the image ends at `$BA6A`;
+the glue `$1000` grew 35 B, 35 B free).
+
+**Files.** `/etc/passwd` is `name:hash:uid:gid:gecos:dir:shell`; the hash is `$`,
+a 4-character salt and 11 characters of an XTEA Davies-Meyer function stretched
+64 rounds (`apps/maux/pwhash.h`, `scripts/a2pw.py` is the same in Python and
+seeds the card; about 0.6 s on the 65C02). `*` locks an account; empty is no
+password. `passwd` and `chpasswd` write the file under `/etc/passwd.lock` (made
+with O_EXCL, five tries a second apart), a whole new file `/etc/passwd.new`, and
+`rename` it over the old: a reader never sees half a file. `login` notes the
+session in `/var/run/utmp` for `who` and `w`; `getty -l` runs `login` on the
+serial line. `credtest` runs the permission matrix on the card as three users.
+
+**What it does not do.**
+- `su` and `passwd` cannot tell root from anyone else (one uid per process), so
+  they always ask for the account's password. Root resets a lost one with
+  `chpasswd`, which only root can run (mode 0700, the loader checks x).
+- A file's gid is also its ProDOS aux type (a program's load address), so
+  **set-group-ID is not honoured**, and a file's owner may set its gid; only
+  the primary gid is used (no supplementary groups, though `id` lists them).
+- `stat`, `ls -l` and `lsx` do not show the real mode, owner or group: they
+  read the ProDOS file info. `a2minix stat` and `credtest` do.
+- The hash is in the world-readable `/etc/passwd`, so a short password can be
+  guessed offline; there is no `/etc/shadow`.
+- The kernel shares an open file between processes that open it read-only
+  (`PRC_OPEN`, the `:join` path) without asking the VFS, so a file one process
+  already has open can be opened read-only by anyone while it is.
+- Device files (`/dev`), the console, the serial port and the system calls
+  `SYS_HALT` and `SYS_BYE` have no owner or mode: `bye`, `shutdown`, `mount`,
+  `umount` and `fsck` are mode 0700 on the card, but a program can call the
+  kernel itself. Per-terminal ownership is Phase 2.
+- `login` reads a pipe a byte at a time (the libc line buffer would take the
+  shell's input), and cannot hide the password on a terminal that echoes
+  locally, as `getty` presents the line.
+- The `rename` over `/etc/passwd` removes the old name before the new one
+  appears (library `mx_rename`): a power cut in that instant leaves no
+  `/etc/passwd`, with `/etc/passwd.new` complete.

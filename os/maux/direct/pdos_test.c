@@ -386,6 +386,13 @@ static void check_perms(void)
     CHECK(create("/pub/d/y", 0x04, 0, 1) == 0x4E, "perm: no create in d");
     CHECK(mli_path(0xC1, 1, "/pub/d/x") == 0x4E, "perm: no destroy in d");
     CHECK(rename2("/pub/f", "/pub/h") == 0x4E, "perm: no rename in /pub");
+    who(ROOT);
+    CHECK(create("/pub/rd", 0x0F, 0, 0x0D) == 0, "perm: mkdir /pub/rd");
+    who(BOB);
+    CHECK(mli_path(0xC1, 1, "/pub/rd") == 0x4E, "perm: no rmdir in /pub");
+    who(ROOT);
+    CHECK(mli_path(0xC1, 1, "/pub/rd") == 0, "perm: root removes it");
+    who(BOB);
     who(CAROL);
     CHECK(mli_path(0xC1, 1, "/pub/shared/b") == 0, "perm: not sticky: anyone removes");
     who(BOB);
