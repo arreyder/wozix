@@ -27,40 +27,139 @@ extern unsigned char maux_path[];
 extern char **environ;
 
 #ifndef MSH_HOST
-/* A2-829: never free. The target allocator's FreeChunk::remove splices
- * the free list through chunk link fields; one corrupted link (bad free
- * or buffer overrun upstream) makes the splice write chunk pointers
- * over live code -- in the A2-828 boot2 trace it overwrote sb_s's tail
- * at $4CC8 in the child bank, the wild-return deaths. msh is a
- * short-lived shell: leak instead of freeing. malloc-only growth is
- * bounded by the heap limit and xmalloc aborts cleanly on exhaustion. */
-/* Bump allocator over the linker heap window: no free list, hence no
- * FreeChunk splice can ever write through a corrupted link. free() is
- * a no-op (leak); realloc copies. Size rides in a 2-byte header. */
+/* MSH-ALLOC-BEGIN */
+/* A2-831: guarded freeing allocator over the linker heap window.
+ * A2-829 root cause: the libc allocator's FreeChunk::remove splices
+ * its free list through chunk link fields unchecked; one corrupted
+ * link (upstream bad free/overrun, unlocalized -- host ASan replay
+ * of the Phase 5 scripts is clean, so it is target-only) made the
+ * splice write chunk pointers over live code in the child bank
+ * (boot2 cycle 223875682). A2-829's never-free bump replacement
+ * then OOMed at the first script (A2-830): the parse-before-exec
+ * AST must recycle.
+ *
+ * This allocator keeps recycling (first-fit + split, no coalesce)
+ * but validates before every splice write: each block header
+ * carries size + magic; free() only accepts an in-window pointer
+ * whose header magic/size validate (anything else leaks silently);
+ * malloc only trusts free-list nodes that re-validate, dropping
+ * (leaking) bad nodes. A corrupted link can therefore never make
+ * the allocator write outside the heap window. Header is 4 bytes:
+ * [size_lo][size_hi][magic_lo][magic_hi]; size = total block
+ * (even, >= 6). Free blocks chain via the first 2 data bytes. */
 extern unsigned char __heap_start[];
 extern unsigned char __stack[];
-static unsigned char *msh_heap_cur;
+#define MSH_ALLOC_MAGIC 0xA829u
+#define MSH_FREE_MAGIC  0xF1EEu
+#define MSH_HDR 4u
+#define MSH_MINBLOCK 6u
+static unsigned char *msh_heap_cur;   /* bump frontier */
+static unsigned char *msh_free_head;  /* free-list head */
+static unsigned char *msh_heap_hi(void) { return __stack - 0x800; }
+static unsigned msh_rd16(unsigned char *p)
+{
+    return (unsigned)p[0] | ((unsigned)p[1] << 8);
+}
+static void msh_wr16(unsigned char *blk, unsigned v)
+{
+    blk[0] = (unsigned char)v;
+    blk[1] = (unsigned char)(v >> 8);
+}
+static int msh_blk_ok(unsigned char *blk, unsigned magic)
+{
+    unsigned sz;
+    if (!blk || blk < __heap_start || blk > msh_heap_hi() - MSH_MINBLOCK)
+        return 0;
+    sz = msh_rd16(blk);
+    if (sz < MSH_MINBLOCK || (sz & 1u) || blk + sz > msh_heap_hi())
+        return 0;
+    return msh_rd16(blk + 2) == magic;
+}
+static unsigned char *msh_link_rd(unsigned char *blk)
+{
+    unsigned v = msh_rd16(blk + MSH_HDR);
+    return v == 0xFFFFu ? 0 : __heap_start + v;
+}
+static void msh_link_wr(unsigned char *blk, unsigned char *tgt)
+{
+    msh_wr16(blk + MSH_HDR, tgt ? (unsigned)(tgt - __heap_start) : 0xFFFFu);
+}
 void *malloc(size_t n)
 {
-    unsigned char *p = msh_heap_cur ? msh_heap_cur : __heap_start;
-    unsigned char *hi = __stack - 0x800;
-    size_t want = ((n + 3) & ~(size_t)1) + 2;
-    if (p + want > hi) return 0;
-    msh_heap_cur = p + want;
-    p[0] = (unsigned char)want;
-    p[1] = (unsigned char)(want >> 8);
-    return p + 2;
+    unsigned want = (unsigned)((n + MSH_HDR + 1) & ~(size_t)1);
+    unsigned char *hi = msh_heap_hi();
+    unsigned char *prev = 0, *blk = msh_free_head;
+    unsigned guard = 0;
+    if (want < MSH_MINBLOCK) want = MSH_MINBLOCK;
+    while (blk) {
+        /* hard bound: a corrupted list (cycle) must never hang the
+         * shell; drop the list and fall through to the bump frontier */
+        if (++guard > 4096) { msh_free_head = 0; break; }
+        unsigned char *nx;
+        unsigned sz;
+        if (blk < __heap_start || blk > hi - MSH_MINBLOCK) {
+            /* wild node: drop it and the rest of the list unread */
+            if (prev) msh_link_wr(prev, 0);
+            else msh_free_head = 0;
+            break;
+        }
+        nx = msh_link_rd(blk); /* untrusted until validated */
+        if (!msh_blk_ok(blk, MSH_FREE_MAGIC)) { /* drop bad node */
+            unsigned char *fol =
+                (nx >= __heap_start && nx <= hi - MSH_MINBLOCK) ? nx : 0;
+            if (prev) msh_link_wr(prev, fol);
+            else msh_free_head = fol;
+            blk = fol;
+            continue;
+        }
+        sz = msh_rd16(blk);
+        if (sz >= want) {
+            if (prev) msh_link_wr(prev, nx);
+            else msh_free_head = nx;
+            msh_wr16(blk + 2, MSH_ALLOC_MAGIC);
+            if (sz >= want + MSH_MINBLOCK) { /* split tail back to list */
+                unsigned char *rem = blk + want;
+                msh_wr16(blk, want); /* taken block owns only [blk,rem) */
+                msh_wr16(rem, sz - want);
+                msh_wr16(rem + 2, MSH_FREE_MAGIC);
+                msh_link_wr(rem, msh_free_head);
+                msh_free_head = rem;
+            }
+            return blk + MSH_HDR;
+        }
+        prev = blk;
+        blk = nx;
+    }
+    {
+        unsigned char *p = msh_heap_cur ? msh_heap_cur : __heap_start;
+        if (p + want > hi) return 0;
+        msh_heap_cur = p + want;
+        msh_wr16(p, want);
+        msh_wr16(p + 2, MSH_ALLOC_MAGIC);
+        return p + MSH_HDR;
+    }
 }
-void free(void *p) { (void)p; }
-void *realloc(void *p, size_t n)
+void free(void *ptr)
+{
+    unsigned char *blk;
+    if (!ptr) return;
+    blk = (unsigned char *)ptr - MSH_HDR;
+    if (!msh_blk_ok(blk, MSH_ALLOC_MAGIC)) return; /* leak bad frees */
+    msh_wr16(blk + 2, MSH_FREE_MAGIC);
+    msh_link_wr(blk, msh_free_head);
+    msh_free_head = blk;
+}
+void *realloc(void *ptr, size_t n)
 {
     void *q = malloc(n);
-    size_t old;
+    unsigned char *blk;
+    size_t oldn;
     if (!q) return 0;
-    if (p) {
-        old = (size_t)((unsigned char *)p)[-2] | ((size_t)((unsigned char *)p)[-1] << 8);
-        memcpy(q, p, old - 2 < n ? old - 2 : n);
-    }
+    if (!ptr) return q;
+    blk = (unsigned char *)ptr - MSH_HDR;
+    oldn = msh_blk_ok(blk, MSH_ALLOC_MAGIC) ? (size_t)(msh_rd16(blk) - MSH_HDR) : 0;
+    if (oldn) memcpy(q, ptr, oldn < n ? oldn : n);
+    free(ptr);
     return q;
 }
 void *calloc(size_t a, size_t b)
@@ -70,6 +169,7 @@ void *calloc(size_t a, size_t b)
     if (p) memset(p, 0, n);
     return p;
 }
+/* MSH-ALLOC-END */
 #endif
 
 #ifdef __clang__
