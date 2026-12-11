@@ -8,8 +8,8 @@
  * The hash is Davies-Meyer over XTEA: the 64-bit state is encrypted under the
  * 128-bit block (12 password characters, then the salt) and XORed back in,
  * for every block of the password, PW_ROUNDS times (the round number goes
- * into the key). One block is 42,000 cycles a round on a 65C02, so a password
- * of up to 12 characters takes 0.7 s to check and one of 24 takes 1.4 s; it is
+ * into the key). One block is 49,000 cycles a round on a 65C02, so a password
+ * of up to 12 characters takes 0.8 s to check and one of 24 takes 1.7 s; it is
  * small, and salted, so equal passwords differ and a table of hashes is no use; it is
  * not a defence against a fast offline guess of a short password, which is
  * what a hash readable in /etc/passwd allows. scripts/a2pw.py is the same
