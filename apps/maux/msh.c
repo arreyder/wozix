@@ -366,7 +366,7 @@ static int pos_ac, last_rc, exit_code, ret_code;
 static int subst_rc;
 static u8 subst_dirty;
 static pid_t last_bg;
-static u8 opt_e, is_tty, in_cond;
+static u8 opt_e, opt_i, is_tty, in_cond;
 static u8 exiting, returning, brk_n, cont_n, loop_dep, func_dep, hd_seq;
 static char cmd_path[65];
 static char id_buf[32];
@@ -1688,6 +1688,7 @@ static LC_CODE void hist_add(const char *ln)
 static struct termios saved_t;
 static i8 tty_raw(u8 on)
 {
+    if (opt_i) return 0;       /* -i: the far end of the pipe edits nothing */
     if (on) { struct termios r; if (tcgetattr(0, &saved_t) < 0) return -1; r = saved_t; r.c_lflag &= (tcflag_t)~(ICANON | ECHO); tcsetattr(0, TCSANOW, &r); return 0; }
     tcsetattr(0, TCSANOW, &saved_t); return 0;
 }
@@ -1696,6 +1697,7 @@ static u8 saved_tm = 7;
 static i8 tty_raw(u8 on)
 {
     u8 p[2]; u16 r; p[0] = 0; p[1] = on ? 4 : saved_tm;
+    if (opt_i) return 0;       /* -i (getty): fd 0 is a relay, not a console */
     r = maux_syscall_a(16, p); if (r & 0x100) return -1;
     if (on) saved_tm = (u8)(r & 0xFF);
     return 0;
@@ -1751,6 +1753,7 @@ int main(int argc, char **argv)
     while (i < argc && argv[i][0] == '-' && argv[i][1]) {
         if (streq(argv[i], "-c") && i + 1 < argc) { src = xstrdup(argv[++i]); ++i; break; }
         if (streq(argv[i], "-e")) opt_e = 1;
+        else if (streq(argv[i], "-i")) opt_i = 1;
         else if (streq(argv[i], "--")) { ++i; break; }
         ++i;
     }

@@ -313,6 +313,18 @@ $(A2BOOT)/stub-old.bin: $(A2BOOT_SRC)/stub.S $(A2BOOT_SRC)/stub.ld $(LLVM_STAMP)
 	$(A2BOOT_CC) -DOLD -T $(A2BOOT_SRC)/stub.ld -o $@ $<
 .PHONY: a2boot
 a2boot: $(A2BOOT)/stage1.bin $(A2BOOT)/stage2.bin $(A2BOOT)/stub.bin $(A2BOOT)/stub-old.bin ## Direct Minix Boot loader, Phase A (A2-878)
+# A2-876: mem's access stub is assembly. peek and poke are the same program
+# under another name (it looks at argv[0]).
+$(BIN)/maux-llvm/mem.bin: apps/maux/mem.c apps/maux/mem_asm.S $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/mem.c apps/maux/mem_asm.S
+$(BIN)/maux-llvm/peek.bin $(BIN)/maux-llvm/poke.bin: $(BIN)/maux-llvm/mem.bin
+	cp $< $@
+$(BIN)/maux-llvm/stty.bin $(BIN)/maux-llvm/getty.bin $(BIN)/maux-llvm/who.bin $(BIN)/maux-llvm/w.bin: $(BIN)/maux-llvm/%.bin: apps/maux/%.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
+.PHONY: classic-tools
+classic-tools: $(addprefix $(BIN)/maux-llvm/,$(addsuffix .bin,stty mem peek poke getty who w)) ## Classic //e tools (A2-876)
 
 # A2-666: the remote-display apps link libx11-lite directly (it is not in the SDK).
 X11_SRC := os/maux/x11/x11_proto.c os/maux/x11/x11_client.c

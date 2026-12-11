@@ -1,0 +1,277 @@
+/* getty -- a login shell on the serial line (A2-876).
+ *
+ *   getty [-1] [-F] [-s slot] [BAUD [FRAMING]]      default 9600 8n1
+ *
+ *   -1  one session, then exit (the default waits for the next one)
+ *   -F  take the line even if netd or pppnetd is receiving on it
+ *
+ * Programs the Super Serial Card, waits for Return, then runs `msh -i` and
+ * relays between it and /dev/ttya0. msh is given pipes, not the port:
+ * maux programs write high-bit text with CR newlines, which a terminal
+ * would show as noise, and a serial descriptor cannot be a console, so msh
+ * would not be interactive on it. The session is recorded in utmp for who
+ * and w. ^D at an empty prompt, or `exit`, ends the session.
+ *
+ * Limits: no ^C or ^Z from the line (the kernel raises them for console
+ * keys only), and a program reading stdin cannot be given end-of-file. */
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <maux.h>
+#include <tinyfmt.h>
+
+#include "getty_core.h"
+#include "ssc_core.h"
+#include "ssc_slot.h"
+#include "utmp.h"
+
+#ifndef TTY_PATH                       /* host tests use a pseudo-terminal */
+#define TTY_PATH "/dev/ttya0"
+#endif
+#define TTY_NAME "ttya0"
+
+static volatile unsigned char stop;
+static struct gt_state gt;
+
+static void on_stop(int sig)
+{
+    (void)sig;
+    stop = 1;
+}
+
+static void usage(void)
+{
+    tf_puts(2, "usage: getty [-1] [-F] [-s slot] [BAUD [FRAMING]]\n");
+}
+
+static int write_all(int fd, const unsigned char *p, unsigned n)
+{
+    while (n) {
+        int w = (int)write(fd, p, n);
+
+        if (w <= 0)
+            return -1;
+        p += w;
+        n -= (unsigned)w;
+    }
+    return 0;
+}
+
+/* The serial descriptor is raw: CR LF are ours to send. */
+static int say_line(int tty, const char *s)
+{
+    return write_all(tty, (const unsigned char *)s, (unsigned)strlen(s));
+}
+
+/* Block until the terminal sends Return. -1 if stopped or the read fails. */
+static int wait_return(int tty)
+{
+    unsigned char c;
+
+    while (!stop) {
+        int n = (int)read(tty, &c, 1);
+
+        if (n == 1) {
+            c &= 0x7F;
+            if (c == '\r' || c == '\n') {
+                gt.in_cr = (c == '\r');     /* swallow a following LF */
+                return 0;
+            }
+        } else if (n < 0 && errno == EINTR) {
+            maux_sigdispatch();
+        } else {
+            return -1;
+        }
+    }
+    return -1;
+}
+
+static int start_shell(int in, int out)
+{
+    static const char *const shells[2] = {
+        "/bin/msh", "/mnt/MINIX/bin/msh"
+    };
+    static char flag[] = "-i";
+    char *argv[3];
+    unsigned char act[10];
+    int i, pid = -1;
+
+    act[0] = MAUX_FDACT_DUP; act[1] = 0; act[2] = (unsigned char)in;
+    act[3] = MAUX_FDACT_DUP; act[4] = 1; act[5] = (unsigned char)out;
+    act[6] = MAUX_FDACT_DUP; act[7] = 2; act[8] = (unsigned char)out;
+    act[9] = MAUX_FDACT_END;
+    for (i = 0; i < 2 && pid < 0; i++) {
+        argv[0] = (char *)shells[i];    /* full path: msh reloads from it */
+        argv[1] = flag;
+        argv[2] = 0;
+        pid = maux_spawn(shells[i], argv, act, maux_environ);
+    }
+    return pid;
+}
+
+/* Relay until the shell's output closes or we are told to stop. */
+static void relay(int tty, int to_shell, int from_shell)
+{
+    static unsigned char in[64], out[128], key[32];
+    unsigned char both = (unsigned char)(MAUX_POLL_FD(tty) |
+                                         MAUX_POLL_FD(from_shell));
+
+    while (!stop) {
+        int ready = maux_poll(both, 0);
+        int n;
+
+        if (ready < 0) {
+            if (errno != EINTR)
+                return;
+            continue;               /* poll has run the handler */
+        }
+        if (ready & MAUX_POLL_FD(from_shell)) {
+            n = (int)read(from_shell, in, sizeof in);
+            if (n <= 0)
+                return;             /* the shell and its children are gone */
+            if (write_all(tty, out, gt_to_line(&gt, in, (unsigned)n, out)))
+                return;
+        }
+        if (ready & MAUX_POLL_FD(tty)) {
+            n = (int)read(tty, key, sizeof key);
+            if (n > 0) {
+                n = (int)gt_from_line(&gt, key, (unsigned)n, key);
+                if (n)
+                    write_all(to_shell, key, (unsigned)n);
+            }
+        }
+    }
+}
+
+static void session(int tty)
+{
+    int in[2], out[2], pid, status;
+    struct utmp_ent e;
+    const char *user, *path;
+    time_t now;
+
+    if (maux_pipe(in)) {
+        say_line(tty, "getty: no pipe\r\n");
+        return;
+    }
+    if (maux_pipe(out)) {
+        close(in[0]);
+        close(in[1]);
+        say_line(tty, "getty: no pipe\r\n");
+        return;
+    }
+    pid = start_shell(in[0], out[1]);
+    close(in[0]);                       /* the shell has its own copies */
+    close(out[1]);
+    if (pid < 0) {
+        say_line(tty, "getty: cannot run msh\r\n");
+        close(in[1]);
+        close(out[0]);
+        return;
+    }
+
+    memset(&e, 0, sizeof e);
+    e.type = UT_USER;
+    e.pid = (unsigned char)pid;
+    e.getty = (unsigned char)getpid();
+    strncpy(e.line, TTY_NAME, UT_LINE - 1);
+    user = getenv("USER");
+    strncpy(e.user, user && *user ? user : "root", UT_NAME - 1);
+    now = time(0);
+    e.login = now == (time_t)-1 ? 0 : (unsigned long)now;
+    path = ut_write(&e);
+    if (!path)
+        tf_puts(2, "getty: cannot write utmp\n");
+
+    relay(tty, in[1], out[0]);
+
+    close(in[1]);                       /* end of input ends the shell */
+    close(out[0]);
+    if (stop)
+        kill(pid, SIGHUP);
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+        maux_sigdispatch();
+    if (path)
+        ut_update(path, TTY_NAME, 0);
+}
+
+int main(int argc, char **argv)
+{
+    struct ssc_line line;
+    volatile unsigned char *reg;
+    int i, slot = 0, once = 0, force = 0, code, tty;
+    char banner[48];
+
+    line.baud = 9600;
+    line.bits = 8;
+    line.parity = 'n';
+    line.stop = 1;
+    for (i = 1; i < argc && argv[i][0] == '-' && argv[i][1]; i++) {
+        if (!strcmp(argv[i], "-1")) {
+            once = 1;
+        } else if (!strcmp(argv[i], "-F")) {
+            force = 1;
+        } else if (!strcmp(argv[i], "-s") && i + 1 < argc &&
+                   argv[i + 1][0] >= '1' && argv[i + 1][0] <= '7' &&
+                   !argv[i + 1][1]) {
+            slot = argv[++i][0] - '0';
+        } else {
+            usage();
+            return 2;
+        }
+    }
+    code = ssc_baud_code("9600");
+    if (i < argc && (code = ssc_baud_code(argv[i++])) < 0) {
+        usage();
+        return 2;
+    }
+    if (i < argc && ssc_framing(argv[i++], &line)) {
+        usage();
+        return 2;
+    }
+    if (i < argc || line.bits < 7) {    /* a shell needs 7 data bits */
+        usage();
+        return 2;
+    }
+
+    slot = slot ? (ssc_present(slot) ? slot : 0) : ssc_find();
+    if (!slot) {
+        tf_puts(2, "getty: no Super Serial Card\n");
+        return 1;
+    }
+    reg = ssc_registers(slot);
+    if (!force && ssc_owned_by_network(reg[SSC_REG_COMMAND])) {
+        tf_puts(2, "getty: netd or pppnetd holds the line (-F takes it)\n");
+        return 1;
+    }
+    ssc_write(slot, ssc_control(&line, (unsigned char)code),
+              ssc_command(&line, SSC_CMD_POLLED));
+
+    tty = open(TTY_PATH, O_RDWR);
+    if (tty < 0) {
+        tf_puts(2, "getty: cannot open " TTY_PATH "\n");
+        return 1;
+    }
+    signal(SIGPIPE, SIG_IGN);           /* keys typed as the shell exits */
+    signal(SIGTERM, on_stop);
+    signal(SIGHUP, on_stop);
+    signal(SIGINT, on_stop);
+
+    strcpy(banner, "\r\nmaux " TTY_NAME " -- press Return\r\n");
+    while (!stop) {
+        say_line(tty, banner);
+        if (wait_return(tty))
+            break;
+        session(tty);
+        if (once)
+            break;
+    }
+    close(tty);
+    return 0;
+}
