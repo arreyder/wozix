@@ -330,6 +330,11 @@ PSSZ=$(stat -c %s "$SMOKE_POST")
 say "  BIN/P5SMOKE staged and byte-verified ($SSZ B); /bin/P5POST on the Minix root ($PSSZ B)"
 
 say "== 6. assemble the 2-unit card =="
+# A2-855: acx stamps the wall clock into every entry it writes; fix the dates
+# so the same inputs give the same card.
+go build -o "$ROOT/build/tools/a2disk" ./cmd/a2disk >>"$LOG" 2>&1
+"$ROOT/build/tools/a2disk" normalize "$UNIT1" >>"$LOG" 2>&1 ||
+    { say "  FAIL: a2disk normalize unit 1"; exit 1; }
 cp -f "$UNIT1" "$CARD"
 truncate -s $((65536 * 512)) "$CARD"
 dd if="$UNIT2" of="$CARD" bs=512 seek=65536 conv=notrunc status=none
