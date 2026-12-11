@@ -60,6 +60,7 @@ stage syscalls       1 python3 -I -B scripts/check-syscall-registry.py
 stage kernel-budget  1 python3 -I -B scripts/check-kernel-budget.py
 stage spmask         1 python3 -I -B scripts/check-spmask.py
 stage rstst          1 python3 -I -B scripts/check-rstst.py
+stage spawnfix       1 python3 -I -B scripts/check-spawnfix.py
 stage mem-ledger-prov 1 bash scripts/test-mem-ledger-provenance.sh
 stage build          1 make tools host firmware maux-unix ports maux-system iipix-demo maux-poll-images "$ROOT/build/bin/firmware/a2mon-ssc-streams-s3.bin" "$ROOT/build/disks/maux-netd.po"
 stage host-scripts   1 scripts/test-host-scripts.sh
