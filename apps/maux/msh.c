@@ -49,13 +49,17 @@ extern char **environ;
  * (even, >= 6). Free blocks chain via the first 2 data bytes. */
 extern unsigned char __heap_start[];
 extern unsigned char __stack[];
-#define MSH_ALLOC_MAGIC 0xA829u
-#define MSH_FREE_MAGIC  0xF1EEu
-#define MSH_HDR 4u
-#define MSH_MINBLOCK 6u
+#define MSH_ALLOC_MAGIC 0x4000u /* tag bits in header word (size mask low 14) */
+#define MSH_FREE_MAGIC  0x8000u
+#define MSH_SZMASK 0x3FFFu
+#define MSH_HDR 2u
+#define MSH_MINBLOCK 4u
 static unsigned char *msh_heap_cur;   /* bump frontier */
 static unsigned char *msh_free_head;  /* free-list head */
-static unsigned char *msh_heap_hi(void) { return __stack - 0x800; }
+#define MSH_STACK_GUARD 0x100u /* A2-833: stack is hw page-1 only (crt0
+                               * "stack 100"); heap may run to $BE00,
+                               * just below the $BE00-$BEFF BC_ZPAGE page */
+static unsigned char *msh_heap_hi(void) { return __stack - MSH_STACK_GUARD; }
 static unsigned msh_rd16(unsigned char *p)
 {
     return (unsigned)p[0] | ((unsigned)p[1] << 8);
@@ -67,13 +71,16 @@ static void msh_wr16(unsigned char *blk, unsigned v)
 }
 static int msh_blk_ok(unsigned char *blk, unsigned magic)
 {
-    unsigned sz;
+    unsigned w, sz;
     if (!blk || blk < __heap_start || blk > msh_heap_hi() - MSH_MINBLOCK)
         return 0;
-    sz = msh_rd16(blk);
+    w = msh_rd16(blk);
+    sz = w & MSH_SZMASK;
+    if ((w & ~MSH_SZMASK) != magic)
+        return 0;
     if (sz < MSH_MINBLOCK || (sz & 1u) || blk + sz > msh_heap_hi())
         return 0;
-    return msh_rd16(blk + 2) == magic;
+    return 1;
 }
 static unsigned char *msh_link_rd(unsigned char *blk)
 {
@@ -89,41 +96,26 @@ void *malloc(size_t n)
     unsigned want = (unsigned)((n + MSH_HDR + 1) & ~(size_t)1);
     unsigned char *hi = msh_heap_hi();
     unsigned char *prev = 0, *blk = msh_free_head;
-    unsigned guard = 0;
     if (want < MSH_MINBLOCK) want = MSH_MINBLOCK;
     while (blk) {
-        /* hard bound: a corrupted list (cycle) must never hang the
-         * shell; drop the list and fall through to the bump frontier */
-        if (++guard > 4096) { msh_free_head = 0; break; }
         unsigned char *nx;
         unsigned sz;
-        if (blk < __heap_start || blk > hi - MSH_MINBLOCK) {
-            /* wild node: drop it and the rest of the list unread */
-            if (prev) msh_link_wr(prev, 0);
-            else msh_free_head = 0;
-            break;
-        }
-        nx = msh_link_rd(blk); /* untrusted until validated */
-        if (!msh_blk_ok(blk, MSH_FREE_MAGIC)) { /* drop bad node */
-            unsigned char *fol =
-                (nx >= __heap_start && nx <= hi - MSH_MINBLOCK) ? nx : 0;
-            if (prev) msh_link_wr(prev, fol);
-            else msh_free_head = fol;
-            blk = fol;
-            continue;
-        }
-        sz = msh_rd16(blk);
+        if (blk < __heap_start || blk > hi - MSH_MINBLOCK ||
+            !msh_blk_ok(blk, MSH_FREE_MAGIC))
+            break; /* bad node: abandon list tail, use bump frontier */
+        nx = msh_link_rd(blk); /* untrusted until validated next round */
+        sz = msh_rd16(blk) & MSH_SZMASK;
         if (sz >= want) {
+            unsigned char *rem;
             if (prev) msh_link_wr(prev, nx);
             else msh_free_head = nx;
-            msh_wr16(blk + 2, MSH_ALLOC_MAGIC);
-            if (sz >= want + MSH_MINBLOCK) { /* split tail back to list */
-                unsigned char *rem = blk + want;
-                msh_wr16(blk, want); /* taken block owns only [blk,rem) */
-                msh_wr16(rem, sz - want);
-                msh_wr16(rem + 2, MSH_FREE_MAGIC);
-                msh_link_wr(rem, msh_free_head);
-                msh_free_head = rem;
+            if (sz >= want + 64) { /* split tail back via free */
+                rem = blk + want;
+                msh_wr16(blk, want | MSH_ALLOC_MAGIC); /* owns [blk,rem) */
+                msh_wr16(rem, (sz - want) | MSH_ALLOC_MAGIC);
+                free(rem + MSH_HDR);
+            } else {
+                msh_wr16(blk, sz | MSH_ALLOC_MAGIC);
             }
             return blk + MSH_HDR;
         }
@@ -134,18 +126,38 @@ void *malloc(size_t n)
         unsigned char *p = msh_heap_cur ? msh_heap_cur : __heap_start;
         if (p + want > hi) return 0;
         msh_heap_cur = p + want;
-        msh_wr16(p, want);
-        msh_wr16(p + 2, MSH_ALLOC_MAGIC);
+        msh_wr16(p, want | MSH_ALLOC_MAGIC);
         return p + MSH_HDR;
     }
 }
 void free(void *ptr)
 {
     unsigned char *blk;
+    unsigned sz;
     if (!ptr) return;
     blk = (unsigned char *)ptr - MSH_HDR;
     if (!msh_blk_ok(blk, MSH_ALLOC_MAGIC)) return; /* leak bad frees */
-    msh_wr16(blk + 2, MSH_FREE_MAGIC);
+    sz = msh_rd16(blk) & MSH_SZMASK;
+    /* backward coalesce into a validated free predecessor (already
+     * on the free list; absorb this block's span there) */
+    {
+        unsigned char *cur = __heap_start, *prv = 0;
+        while (cur < blk) {
+            unsigned s;
+            if (!msh_blk_ok(cur, MSH_ALLOC_MAGIC) &&
+                !msh_blk_ok(cur, MSH_FREE_MAGIC))
+                break;
+            s = msh_rd16(cur) & MSH_SZMASK;
+            if (s < MSH_MINBLOCK) break;
+            prv = cur;
+            cur += s;
+        }
+        if (cur == blk && prv && msh_blk_ok(prv, MSH_FREE_MAGIC)) {
+            msh_wr16(prv, ((msh_rd16(prv) & MSH_SZMASK) + sz) | MSH_FREE_MAGIC);
+            return;
+        }
+    }
+    msh_wr16(blk, sz | MSH_FREE_MAGIC);
     msh_link_wr(blk, msh_free_head);
     msh_free_head = blk;
 }
@@ -157,7 +169,7 @@ void *realloc(void *ptr, size_t n)
     if (!q) return 0;
     if (!ptr) return q;
     blk = (unsigned char *)ptr - MSH_HDR;
-    oldn = msh_blk_ok(blk, MSH_ALLOC_MAGIC) ? (size_t)(msh_rd16(blk) - MSH_HDR) : 0;
+    oldn = msh_blk_ok(blk, MSH_ALLOC_MAGIC) ? (size_t)((msh_rd16(blk) & MSH_SZMASK) - MSH_HDR) : 0;
     if (oldn) memcpy(q, ptr, oldn < n ? oldn : n);
     free(ptr);
     return q;
@@ -192,7 +204,9 @@ typedef unsigned int  u16;
 #define QE 0x02
 
 #define MAX_PIPE  9
-#define MAX_ARGS  40
+#define MAX_ARGS  24 /* A2-833: SCmd peak trim (was 40) */
+#define MAX_ASSIGN 4
+#define MAX_REDIR 4
 #define MAX_JOBS  16
 #define MAX_HIST  8
 #define MAX_LINE  255
@@ -818,7 +832,7 @@ static NOINLINE void expand_words(char **words, u8 nw, char **av, int *ac)
 /* ---- Redirections & Spawn ---- */
 typedef struct { u8 kind, fd, hexp; char *word; } Redir;
 typedef struct { i8 fd, sav; } SvFd;
-typedef struct { char *words[MAX_ARGS]; u8 nw; char *assigns[8]; u8 na; Redir redirs[6]; u8 nr; } SCmd;
+typedef struct { char *words[MAX_ARGS]; u8 nw; char *assigns[MAX_ASSIGN]; u8 na; Redir redirs[MAX_REDIR]; u8 nr; } SCmd;
 
 #ifndef MSH_HOST
 static char hd_tmps[4][16];
@@ -1206,7 +1220,7 @@ static NOINLINE i8 parse_scmd(char *s, SCmd *sc)
         if (!*p || *p == '#') break;
         if (*p >= '0' && *p <= '7' && (p[1] == '<' || p[1] == '>')) fd = (i8)(*p++ - '0');
         if (*p == '<' || *p == '>') {
-            Redir *r = &sc->redirs[sc->nr < 6 ? sc->nr++ : 5];
+            Redir *r = &sc->redirs[sc->nr < MAX_REDIR ? sc->nr++ : MAX_REDIR - 1];
             char c = *p++, *w;
             memset(r, 0, sizeof(Redir));
             r->fd = (u8)(fd >= 0 ? fd : (c == '<' ? 0 : 1));
@@ -1225,7 +1239,7 @@ static NOINLINE i8 parse_scmd(char *s, SCmd *sc)
             if (!w) { ++p; continue; }
             if (!sc->nw) {
                 char *eq = strchr(w, '=');
-                if (eq && valid_name(w, eq)) { if (sc->na < 8) sc->assigns[sc->na++] = w; else free(w); continue; }
+                if (eq && valid_name(w, eq)) { if (sc->na < MAX_ASSIGN) sc->assigns[sc->na++] = w; else free(w); continue; }
             }
             if (sc->nw < MAX_ARGS) sc->words[sc->nw++] = w; else free(w);
         }

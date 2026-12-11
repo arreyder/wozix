@@ -14,6 +14,7 @@ Three checks:
 4. ASan script replay (optional, needs ../a2-746 scripts): host msh
    built with ASan runs both Phase 5 scripts clean.
 """
+import re
 import subprocess
 import sys
 import tempfile
@@ -26,10 +27,10 @@ OBJDUMP = ROOT / "toolchains/.install/llvm-mos-repaired.rc1/bin/llvm-objdump"
 SCRIPTS = ROOT.parent / "a2-746/scripts"
 
 HARNESS_TAIL = r'''
-static unsigned char msh_buf[10178 + 2048];
+static unsigned char msh_buf[__WINDOW__ + 3072];
 static unsigned char msh_guard_lo[64], msh_guard_hi[64];
 #define __heap_start msh_buf
-#define __stack (msh_buf + 10178 + 2048)
+#define __stack (msh_buf + __WINDOW__ + __GUARD__)
 ALLOC_TEXT_HERE
 static int msh_fail;
 #define CHK(c) do { if (!(c)) { printf("FAIL %s\n", #c); msh_fail = 1; } } while (0)
@@ -42,23 +43,12 @@ static int guards_ok(void) {
 }
 int main(void)
 {
-    void *live[256]; int nl = 0, i, iter;
+    void *live[256]; size_t live_sz[256];
+    int nl = 0, i, iter;
+    long live_b = 0, peak_b = 0;
     guards_arm();
-    /* churn: AST-like alloc/free with 6 KiB live peak inside the
-     * 10178 B window, many iterations */
-    for (iter = 0; iter < 300; iter++) {
-        while (nl < 200) {
-            size_t want = 16 + ((iter * 37 + nl * 13) % 48) * 8; /* 16..392 */
-            void *p = malloc(want);
-            if (!p) break;
-            memset(p, (int)(iter + nl), want);
-            live[nl++] = p;
-        }
-        while (nl > 0) { free(live[--nl]); }
-    }
-    CHK(guards_ok());
-    /* corrupt free-list link (boot2 shape): freed block's link
-     * points far outside the window; next free+malloc must not
+    /* corrupt-link free (boot2 shape) on a fresh heap: freed block's
+     * link points far outside the window; next free+malloc must not
      * write through it */
     {
         void *a = malloc(64), *b = malloc(64), *c;
@@ -87,6 +77,33 @@ int main(void)
         free((void *)msh_buf); /* window base: header invalid */
         CHK(guards_ok());
     }
+    /* churn: msh-faithful bursts -- parse allocates a run of
+     * command-sized blocks (SCmd ~75 B + words + av), eval then
+     * frees oldest-first while allocating more; the allocator must
+     * never refuse below 8000 B live (A2-832 consumed 7504 B before
+     * its failing alloc) and must actually reach that peak */
+    for (iter = 0; iter < 4000; iter++) {
+        int k;
+        for (k = 0; k < 24 && nl < 256; k++) { /* parse burst */
+            size_t want = 40 + ((iter * 31 + nl * 17) % 40) * 4; /* 40..196 */
+            void *p = malloc(want);
+            if (!p) { if (live_b < 7504) msh_fail = 1; break; }
+            memset(p, (int)(iter + nl), want);
+            live_sz[nl] = want; live[nl++] = p;
+            live_b += (long)want;
+            if (live_b > peak_b) peak_b = live_b;
+        }
+        for (k = 0; k < 18 && nl > 0; k++) { /* eval frees oldest */
+            free(live[0]);
+            live_b -= (long)live_sz[0];
+            for (i = 1; i < nl; i++) { live[i-1] = live[i]; live_sz[i-1] = live_sz[i]; }
+            nl--;
+        }
+    }
+    if (peak_b < 8000) msh_fail = 1; /* peak not actually exercised */
+    while (nl > 0) { free(live[--nl]); }
+    CHK(guards_ok());
+    printf("peak_live=%ld\n", peak_b);
     printf(msh_fail ? "HARNESS FAIL\n" : "HARNESS PASS\n");
     return msh_fail;
 }
@@ -129,13 +146,35 @@ def main() -> int:
         if "msh_free_head" not in out.stdout:
             fails.append("binary: msh_free_head absent (guarded allocator not linked)")
 
-    # 3. host harness over the exact target window
+    # 3. host harness over the exact target window (derived from
+    # msh.map __heap_start/__stack minus the source stack guard)
     alloc = extract_alloc()
+    window = None
+    mg = re.search(r"#define MSH_STACK_GUARD 0x([0-9a-fA-F]+)", text)
+    map_path = ROOT / "build/bin/maux-llvm/msh.map"
+    if mg and map_path.exists():
+        guard = int(mg.group(1), 16)
+        syms = {}
+        for ln in map_path.read_text(errors="replace").splitlines():
+            mm = re.match(r"\s+([0-9a-f]+)\s+[0-9a-f]+\s+0\s+1\s+__heap_start\b", ln)
+            if mm:
+                syms["__heap_start"] = int(mm.group(1), 16)
+            mm = re.search(r"\b__stack\s*=\s*0x([0-9a-f]+)", ln)
+            if mm:
+                syms["__stack"] = int(mm.group(1), 16)
+        if "__heap_start" in syms and "__stack" in syms:
+            window = (syms["__stack"] - guard) - syms["__heap_start"]
+            if window < 9000:
+                fails.append(f"window: derived heap window {window} B < 9000 B comfort floor")
     if not alloc:
         fails.append("harness: extraction failed")
+    elif window is None:
+        fails.append("harness: cannot derive target window from msh.map")
     else:
         harness = "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
-        harness += HARNESS_TAIL.replace("ALLOC_TEXT_HERE", alloc)
+        tail = HARNESS_TAIL.replace("ALLOC_TEXT_HERE", alloc)
+        tail = tail.replace("__WINDOW__", str(window)).replace("__GUARD__", str(guard))
+        harness += tail
         with tempfile.TemporaryDirectory() as td:
             src = Path(td) / "harness.c"
             exe = Path(td) / "harness"
