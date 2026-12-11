@@ -9,7 +9,8 @@ No ProDOS code is on the volume or in memory.
 
 **Needs:** 65C02, at least 61 RamWorks banks (4 MB in practice), a SmartPort
 card, and **a mouse card or Mockingboard**: without a timer the keyboard is
-never read. Not yet run in MAME or on hardware.
+never read (the boot messages say which was found). Not yet run in MAME or on
+hardware.
 
 ## How it works
 

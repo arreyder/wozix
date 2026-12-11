@@ -22,7 +22,9 @@ def run(vol, *args, settle=6000000):
     boot = os.path.join(W, vol + '.boot')
     with open(os.path.join(W, vol), 'rb') as f, open(boot, 'wb') as g:
         g.write(f.read(512))
-    r = subprocess.run([SIM, boot, ROM, os.path.join(W, vol), '--mockingboard',
+    card = [] if '--no-timer' in args else ['--mockingboard']
+    args = [a for a in args if a != '--no-timer']
+    r = subprocess.run([SIM, boot, ROM, os.path.join(W, vol), *card,
                         '--settle', str(settle), '--max', '700000000', *args],
                        capture_output=True, timeout=900)
     out = r.stdout.decode('latin-1')
@@ -73,6 +75,7 @@ print('boot')
 st, sc = run('direct.hdv', *steps('ls /'))
 check(has(sc, 'maux direct boot: kernel from a2boot, no ProDOS',
           'cpu: 65C02, Apple //e enhanced', 'slots: 7:smartport',
+          'timer: Mockingboard',
           'disk: SmartPort slot 7 unit 1, 8192 KiB',
           'root: minix v2 on /, read-write', 'console: 80 columns',
           'init: /bin/sh'),
@@ -144,6 +147,12 @@ check(st['ssc'] == '0B/1E' and
       b'boot log also on serial at 9600 baud' in sent and
       b'slots: 2:serial 7:smartport' in sent,
       'console=serial baud=9600: boot log on the SSC (%s)' % st['ssc'], sc)
+
+print('no timer')
+st, sc = run('direct.hdv', '--no-timer', '--on', '$', 'echo x\\r',
+             '--until', 'NEVER', '--max', '60000000')
+check('timer: NONE, the keyboard will not be read' in sc,
+      'without a timer card the boot says so', sc)
 
 print('bye')
 st, sc = run('direct.hdv', '--on', '$', 'bye\\r', '--until', 'NEVER')

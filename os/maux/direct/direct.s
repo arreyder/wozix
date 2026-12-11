@@ -589,7 +589,18 @@ build:
         cpx #8
         bne @slot
         say m_nl
-        say m_disk
+        say m_timer
+        lda K_TIMER_MODE        ; 1 mouse VBL, 2 Mockingboard, 3 none
+        cmp #1
+        bne :+
+        say m_mouse
+        bra @disk
+:       cmp #2
+        bne :+
+        say m_mb
+        bra @disk
+:       say m_notimer
+@disk:  say m_disk
         lda bi+BI_SLOT
         ora #'0'
         jsr emit
@@ -761,6 +772,10 @@ m_kib:    .byte " KiB aux in ", 0
 m_banks2: .byte " banks, language card", $0D, 0
 m_slots:  .byte "slots:", 0
 m_disk:   .byte "disk: SmartPort slot ", 0
+m_timer:  .byte "timer: ", 0
+m_mouse:  .byte "mouse card", $0D, 0
+m_mb:     .byte "Mockingboard", $0D, 0
+m_notimer: .byte "NONE, the keyboard will not be read", $0D, 0
 m_unit:   .byte " unit ", 0
 m_comma:  .byte ", ", 0
 m_kibnl:  .byte " KiB", $0D, 0
