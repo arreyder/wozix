@@ -205,7 +205,10 @@ sp_go:  sta sp_unit
         ora #$40
 :       sta fsave
         jsr stub                ; -> SmartPort; returns C, A, X/Y
-        sta sp_err
+        beq @ok                 ; A2-821: nonzero status = firmware
+        jsr stub                ; error; an IRQ in the dispatch-entry
+@ok:    sta sp_err              ; window fast-fails $28-class. One
+                                ; re-issue: block ops are idempotent
         stx sp_cnt
         sty sp_cnt+1
         ror sp_cflag            ; bit 7 = firmware carry

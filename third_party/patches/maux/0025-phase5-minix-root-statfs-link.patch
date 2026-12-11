@@ -1,7 +1,7 @@
-From e617ffaafeed09a75b3414f23cc61f50d142b79e Mon Sep 17 00:00:00 2001
+From b412405b5d12ea5e0e7f3c376f432af8b55c45c8 Mon Sep 17 00:00:00 2001
 From: Agent 4 <agent-4@wozix.invalid>
 Date: Wed, 9 Dec 2026 16:20:49 -0600
-Subject: [PATCH 01/70] userland: S5 MAKEFILE squeeze, greedy canonical macros
+Subject: [PATCH 01/71] userland: S5 MAKEFILE squeeze, greedy canonical macros
  (lab A2-730 item 1)
 
 ---
@@ -137,10 +137,10 @@ index 940536c5..22fa1a11 100644
 2.53.0
 
 
-From c4ac38eda32d845605d3eb4eb60ce2229272f22c Mon Sep 17 00:00:00 2001
+From 26b6e6702f9ab8524d62717a414a12da14fd75d4 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 16:36:21 -0600
-Subject: [PATCH 02/70] kernel: syscalls 34/35, CSEG_VPROBE root routing, RN
+Subject: [PATCH 02/71] kernel: syscalls 34/35, CSEG_VPROBE root routing, RN
  order fix (lab A2-730)
 
 A2-739 reconciliation onto lazy CSEG: 34/35 vector at flat
@@ -554,10 +554,10 @@ index 5e9e8fef..a23fb80a 100644
 2.53.0
 
 
-From 8b85546ba6e85d856c050ec78602f3ff6a4d824f Mon Sep 17 00:00:00 2001
+From 80c264b09e3d2ee6e74def998b173af639137cb5 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 16:37:03 -0600
-Subject: [PATCH 03/70] kernel: stz conversions fund 34/35 trampolines (A2-739)
+Subject: [PATCH 03/71] kernel: stz conversions fund 34/35 trampolines (A2-739)
 
 lda #0/sta BANKSEL[/sta RAMWRTAUX] -> stz pairs (17 sites,
 procspawn2/process2/procsig/sched2/tty4): -34 B flat. The
@@ -783,10 +783,10 @@ index 23109b73..0da40351 100644
 2.53.0
 
 
-From 61070a9361e7f3c73cabfdfc40ee48e470d2930e Mon Sep 17 00:00:00 2001
+From 48cd0a813bc7999d552bc3e3d67ff49f048b53c7 Mon Sep 17 00:00:00 2001
 From: Agent 4 <agent-4@wozix.invalid>
 Date: Wed, 9 Dec 2026 16:20:49 -0600
-Subject: [PATCH 04/70] userland: ln(1), df Minix lane, SC_VSTATFS/VLINK (lab
+Subject: [PATCH 04/71] userland: ln(1), df Minix lane, SC_VSTATFS/VLINK (lab
  A2-730)
 
 ---
@@ -1639,10 +1639,10 @@ index d76a61d6..8e959cc6 100644
 2.53.0
 
 
-From 5fe0e8f3ab61b062171ffb9b93d985b659467328 Mon Sep 17 00:00:00 2001
+From b50a2e6aee355b1247e4fcdbcd021d8707915696 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 16:37:55 -0600
-Subject: [PATCH 05/70] gates+docs: rosters, man, ledger, Phase 5 record (lab
+Subject: [PATCH 05/71] gates+docs: rosters, man, ledger, Phase 5 record (lab
  A2-730)
 
 A2-739 reconciliation: KNOWN_DUPLICATES gains CSEG_SF/LK and
@@ -2209,10 +2209,10 @@ index 7522b122..df937b3b 100644
 2.53.0
 
 
-From 0a2ce1092f967adfbf06c0aa1f726badafe2b775 Mon Sep 17 00:00:00 2001
+From fc53c544dc99f0e04ecb50f28c4d40c2b835d183 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 17:00:11 -0600
-Subject: [PATCH 06/70] kernel: audited stz conversions (A2-741 flat funding)
+Subject: [PATCH 06/71] kernel: audited stz conversions (A2-741 flat funding)
 
 16 sites: double-store BANKSEL/RAMWRTAUX pairs, lda-overwrite
 singles, and reload-class (P_IDX/UT_*) where the cell is
@@ -2436,10 +2436,10 @@ index a2f520a8..efa47344 100644
 2.53.0
 
 
-From 6a3802c4e30e670447d0a62d12c493d1b90727a3 Mon Sep 17 00:00:00 2001
+From 26d79164884334dd9bab6f5d7834c6b7a8c98ca4 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 17:00:55 -0600
-Subject: [PATCH 07/70] kernel: K_CUTDONE-gated VPROBE for VFS_DISP tail
+Subject: [PATCH 07/71] kernel: K_CUTDONE-gated VPROBE for VFS_DISP tail
  (A2-741)
 
 VFS_DISP default tail (OPEN/GFI/READDIR/SPAWN probes) now
@@ -2770,10 +2770,10 @@ index df4a3051..b3e903ee 100644
 2.53.0
 
 
-From 16f2635f5b74558619fdf0e79b7de93542ec20ca Mon Sep 17 00:00:00 2001
+From 1e805c60a94cdcf6216463908100a34474ea59b9 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 17:12:26 -0600
-Subject: [PATCH 08/70] kernel: VFS_MOD probes via gated VFS_PROBE (A2-744)
+Subject: [PATCH 08/71] kernel: VFS_MOD probes via gated VFS_PROBE (A2-744)
 
 The now-flat CSEG_MOD body's VH_GFI probe goes through
 VFS_PROBE instead of direct VSEG_PATH: CREATE/UNLINK serve
@@ -2814,10 +2814,10 @@ index b3e903ee..29ad24f3 100644
 2.53.0
 
 
-From 782e9f907928725d07a56b8fc05cf5ba35fd0470 Mon Sep 17 00:00:00 2001
+From 430591842ee9ad6abe382b7a9bb5c36dfbac1a86 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 17:19:50 -0600
-Subject: [PATCH 09/70] docs: regenerate KLEDGER-TABLE for BankCopy/move layout
+Subject: [PATCH 09/71] docs: regenerate KLEDGER-TABLE for BankCopy/move layout
  (A2-744)
 
 ---
@@ -3249,10 +3249,10 @@ index 596b7359..87973fff 100644
 2.53.0
 
 
-From 532586951603f14da1ff6a8d059bd0850d874406 Mon Sep 17 00:00:00 2001
+From 62d8216f0eca14ca89992c61cbd9d11fbea960ef Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 18:19:23 -0600
-Subject: [PATCH 10/70] kernel: CSEG_REFUSE posts ERR_NOSYS, never DEVLIST
+Subject: [PATCH 10/71] kernel: CSEG_REFUSE posts ERR_NOSYS, never DEVLIST
  (A2-747)
 
 The pre-cutover refusal tail jmp'ed PRC_DEVLIST -- the live
@@ -3294,10 +3294,10 @@ index 29ad24f3..48aaabbe 100644
 2.53.0
 
 
-From ce35aa0cdd44b83caf155449238bbc408f44c242 Mon Sep 17 00:00:00 2001
+From 0297426b7744d348059e84f96ea7d5b60a5ca2de Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 9 Dec 2026 18:20:56 -0600
-Subject: [PATCH 11/70] kernel: FAIL_A tail conversions to shared FAIL_S/FAIL_A
+Subject: [PATCH 11/71] kernel: FAIL_A tail conversions to shared FAIL_S/FAIL_A
  (A2-747)
 
 18 sites: lda/jsr/sec/rts -> lda/jmp PRC_FAIL_S (7), jsr/sec/
@@ -3530,10 +3530,10 @@ index 7e8fd7c9..48a5c713 100644
 2.53.0
 
 
-From 507e9d069ffae57caceabade73d725f49deab3ab Mon Sep 17 00:00:00 2001
+From 24e12be1ba7aa4b67a0eac655ffeaf0c66cd5715 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 18:23:44 -0600
-Subject: [PATCH 12/70] kernel: PCB_ANX_ON stub + audited stz conversions
+Subject: [PATCH 12/71] kernel: PCB_ANX_ON stub + audited stz conversions
  (A2-747)
 
 16 flat stz BANKSEL/stz RAMWRTAUX annex-bracket pairs become jsr PCB_ANX_ON (sched.s stub: 7 B, net -41 B); stub ends stz-flag-identical (Z=1,N=0) so no caller flag consumer changes. Singles: bankprobe FREECOUNT and procfd BANKSEL lda#0/sta -> stz (-4 B). stz (zp),y does not exist on 65C02 (stamp triple reverted). Funds the CSEG_SF/CSEG_LK flat move (next commit).
@@ -3792,10 +3792,10 @@ index dd75d425..80cbed26 100644
 2.53.0
 
 
-From 4beaab3fd23859946f7e3febe787b3c461a0d697 Mon Sep 17 00:00:00 2001
+From 20cc887b6786334b274de5d8d453f7eb7a4f0009 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 18:23:44 -0600
-Subject: [PATCH 13/70] kernel: CSEG_SF/CSEG_LK flat via VFS_PROBE gate
+Subject: [PATCH 13/71] kernel: CSEG_SF/CSEG_LK flat via VFS_PROBE gate
  (A2-747)
 
 Root cause (A2-746 df trace): smoke runs df pre-cutover, so syscall 34 hit the CSEG_SF guard trampoline -> CSEG_REFUSE -> jmp PRC_DEVLIST executed the LIVE DEVLIST handler in the play image (false success; device list written into df's 5-byte MSAPARM buffer -> BRK trap). F1 (0950451) made the refuse tail post ERR_NOSYS. This commit removes the refusal path for 34/35 entirely: bodies move cutseg.s -> procdev.s verbatim except jsr CSEG_VPROBE -> jsr VFS_PROBE (same C/Y contract; pre-cutover direct VSEG_PATH, post-cutover CSEG_VPROBE / fallback). kdisp 34/35 point at the flat bodies; SF/LK trampolines deleted; procdevs.s stub twins kept for segment-less images. 32/33 (SA/RN) stay gated: cores (~195 B) exceed the flat window (flat end $A7E4, 4 B slack after this move); pre-cutover /mnt mv/chmod clean-fail ERR_NOSYS to ProDOS, never trap.
@@ -4110,10 +4110,10 @@ index a23fb80a..638ad68a 100644
 2.53.0
 
 
-From 62bf056b1d0a128f8a21bf01ca66d9cffb1b0e69 Mon Sep 17 00:00:00 2001
+From a7734b28d4a45bf3a82db2c4eabcbaeb2507fc52 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 18:23:44 -0600
-Subject: [PATCH 14/70] docs: regenerate KLEDGER-TABLE for flat SF/LK layout
+Subject: [PATCH 14/71] docs: regenerate KLEDGER-TABLE for flat SF/LK layout
  (A2-747)
 
 flat=34788 kseg=3068 cseg=657 lseg=2045 (was cseg 809 pre-move).
@@ -4510,10 +4510,10 @@ index 87973fff..18238a0a 100644
 2.53.0
 
 
-From 8c94faa16e2a04c16fbd3daf3df7925cc11f4939 Mon Sep 17 00:00:00 2001
+From 709e4793dbefbfd36c57fee66aedc4ddf87a7543 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 18:30:14 -0600
-Subject: [PATCH 15/70] gates: drop stale 34/35 TRAMP dupes, wrap sched comment
+Subject: [PATCH 15/71] gates: drop stale 34/35 TRAMP dupes, wrap sched comment
  (A2-747)
 
 check-modules: CSEG_SF_TRAMP/CSEG_LK_TRAMP no longer multiply defined (A2-747 deleted the trampolines; CSEG_SF/LK real/stub split unchanged). sched.s comment line was 66 chars > Merlin 64-char limit; wrapped. Comment/script only -- no SYSTEM bytes change (verified by identical rebuild sha).
@@ -4557,10 +4557,10 @@ index 902c42af..dede3f44 100644
 2.53.0
 
 
-From 87dbf27ac0f2a1bc63250dda156157368ef6c40f Mon Sep 17 00:00:00 2001
+From 9b69555ba3de8cdf8a54805de5e529bca49b7996 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 19:08:41 -0600
-Subject: [PATCH 16/70] kernel: SF/LK stage RAW (virtual) + VFS_GO A/Z contract
+Subject: [PATCH 16/71] kernel: SF/LK stage RAW (virtual) + VFS_GO A/Z contract
  (A2-750)
 
 Bug 1 (A2-749): PCPY_MLI_PATH/PCPY_NEW_PATH end in VR_XLATE_P, which clears VR_PEND and rewrites the slot physical; vfs_path then refuses (@no -> C=1 -> MLIE_NOVOL) on live /mnt/MINIX paths, so df/ln never reached Bank-59 $10/$11 pre-cutover. SF/LK now stage RAW like the OPEN lane (PCPY_VFSP): typed-absolute paths keep VR_PEND set (PRC_ABSPATH :virt), VSEG_PATH matches /mnt/MINIX, and post-cutover CSEG_VPROBE fallback prefixes the still-virtual slot correctly. /nope now NOVOLs at the probe (was XLATE :noent NOFILE). SF keeps a posted STAT error (beq :ret; statfs takes no path so it would otherwise false-succeed); LK proceeds on posted STAT errors (engine revalidates, as before). Bug 2 class: VFS_GO's documented contract is A/Z (glue downcall ora #0 clears carry always); SF/LK/SA/RN tested carry, treating every engine error as success. All four wrappers + CSEG_VOPEN now test A/Z (bne), VOPEN re-asserts carry for its caller. Zero net bytes except SF guard (+2 flat) and VOPEN tail (+2 CSEG).
@@ -4683,10 +4683,10 @@ index bf81a88d..9d4efa6f 100644
 2.53.0
 
 
-From bfa6535d93787d1dce7657d58fcf96dc14a78c21 Mon Sep 17 00:00:00 2001
+From 090d6f2cc5c3533a520e88316a646bf21151a92f Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 19:08:49 -0600
-Subject: [PATCH 17/70] docs: regenerate KLEDGER-TABLE for A2-750 RAW staging
+Subject: [PATCH 17/71] docs: regenerate KLEDGER-TABLE for A2-750 RAW staging
 
 flat=34790 (+2 SF guard), cseg=659 (+2 VOPEN tail); SF/LK/VFS_PROBE addresses shifted within flat.
 ---
@@ -4801,10 +4801,10 @@ index 18238a0a..48047310 100644
 2.53.0
 
 
-From a208be05ef2f9bbba0b9092bb55e522cdaeca8db Mon Sep 17 00:00:00 2001
+From 952128a506bc0c586d2cdfe0cd3dd4a6c5b351fc Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 19:14:53 -0600
-Subject: [PATCH 18/70] gates: wrap SF guard comment to Merlin 64-char limit
+Subject: [PATCH 18/71] gates: wrap SF guard comment to Merlin 64-char limit
  (A2-750)
 
 Comment only; no SYSTEM bytes change.
@@ -4829,10 +4829,10 @@ index 9d4efa6f..2cb8df25 100644
 2.53.0
 
 
-From 8de0d6154b349ba979daf3883797d63a972bdd6f Mon Sep 17 00:00:00 2001
+From 102d2931b359cf3739cf4bb3c85ae8b0fda4b3af Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 19:52:05 -0600
-Subject: [PATCH 19/70] kernel: SF stages statfs block in MAIN, COPYOUT to user
+Subject: [PATCH 19/71] kernel: SF stages statfs block in MAIN, COPYOUT to user
  (A2-754)
 
 A2-753 deterministic hang: SF passed df's user-bank outbuf straight to Bank-59 $10 as MXM_BUF, but the engine copy_out hook targets MAIN RAM only (b59_copy_out -> kernel COPYIN windows; guest assumed main). The 24-byte block landed on main memory at the user-bank numeric address, corrupting kernel data -> hang inside the first live statfs. SF now stages in PMLI_XFER_BUF (main) and COPYOUT_ENTRYs to the user pointer (BANKSEL=caller bank, restored by VFS_GO). LK/SA/RN audited clean: their engine guest pointers are probe remainders into PRC_PATHBUF (main). SF/LK error tails shared (SF bras to LK globals after :ret); probe site factored to SF_LK_PROBE. Flat funded by audited stz conversions (next commit): end $A7E7.
@@ -4941,10 +4941,10 @@ index 2cb8df25..a5cbcc37 100644
 2.53.0
 
 
-From 455b3ce5bc4a38accb9302b54a8e9d16ac493e7c Mon Sep 17 00:00:00 2001
+From f3ddf28ddc6a1a732ac88aed5cff674ad2132d60 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 19:52:05 -0600
-Subject: [PATCH 20/70] kernel: audited stz conversions + sched annex pair
+Subject: [PATCH 20/71] kernel: audited stz conversions + sched annex pair
  (A2-754 reclaim)
 
 sched SCH_START annex pair (comment-split) -> jsr PCB_ANX_ON (-5); process2 PIPE_USED and procfork FRAME_A and procfd P_TMP2 lda#0/sta -> stz abs,X/abs (-2 ea). Each site verified for post-store A/flag liveness (SET_FDOBJ ignores entry A; FRAME_P reload overwrites; PRC_PIPE rts is kdisp-governed). Skipped: complex-KBSS stz,Y sites (assembler cannot encode), shared-store sites (tty2/tty9), A-return sites (procpool, procfd2 FR_IBF). Funds the SF main-staging copy-out.
@@ -5023,10 +5023,10 @@ index dede3f44..88a62628 100644
 2.53.0
 
 
-From a5b37df0aa14a762e4d839d2d3170dc741a88d64 Mon Sep 17 00:00:00 2001
+From 6bf904b1ef23d337a810e4edcbb378ffc8c51eb8 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 19:52:13 -0600
-Subject: [PATCH 21/70] docs: regenerate KLEDGER-TABLE for A2-754 SF staging
+Subject: [PATCH 21/71] docs: regenerate KLEDGER-TABLE for A2-754 SF staging
 
 flat=34791 (SF +27 staging/copyout, -18 stz/tails/probe) main-staged statfs; CSEG unchanged 659.
 ---
@@ -5172,10 +5172,10 @@ index 48047310..164086da 100644
 2.53.0
 
 
-From 416a571195abff19f8e2942bd7196cf89d13843b Mon Sep 17 00:00:00 2001
+From 7563fe20035f5285823ff63da48c2cdff6263539 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 19:58:01 -0600
-Subject: [PATCH 22/70] gates: wrap COPYOUT comment to 64-char limit (A2-754)
+Subject: [PATCH 22/71] gates: wrap COPYOUT comment to 64-char limit (A2-754)
 
 Comment only; no SYSTEM bytes change.
 ---
@@ -5199,10 +5199,10 @@ index a5cbcc37..dbf482f5 100644
 2.53.0
 
 
-From 72e4482024eb08bbeced3ec7d4242e420f9c9c75 Mon Sep 17 00:00:00 2001
+From 6aaf7be32c7b3223789fec2f5564cdd27cddc20a Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 21:33:40 -0600
-Subject: [PATCH 23/70] kernel: force MAIN switches at CUT publish + VPROBE
+Subject: [PATCH 23/71] kernel: force MAIN switches at CUT publish + VPROBE
  stamp read (A2-762)
 
 ---
@@ -5235,10 +5235,10 @@ index e9747dc8..c9ece645 100644
 2.53.0
 
 
-From d00b6cd14b163106317a0a83c3b41c03f2d80a7f Mon Sep 17 00:00:00 2001
+From 0fbfdb6e236e5be2607bf44232d74cd4bf4fd5ae Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 21:34:28 -0600
-Subject: [PATCH 24/70] docs: regenerate KLEDGER-TABLE for A2-762 (cseg 665)
+Subject: [PATCH 24/71] docs: regenerate KLEDGER-TABLE for A2-762 (cseg 665)
 
 ---
  docs/KLEDGER-TABLE.md | 18 +++++++++---------
@@ -5320,10 +5320,10 @@ index 164086da..0f8534d5 100644
 2.53.0
 
 
-From 05201854f18e063ac7b27aee7d02dec5a22817ec Mon Sep 17 00:00:00 2001
+From e8d77dfcf5dc5aa68186d9682e2d604e84f03a36 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 21:39:49 -0600
-Subject: [PATCH 25/70] gates: wrap A2-762 switch-force comments to 64-char
+Subject: [PATCH 25/71] gates: wrap A2-762 switch-force comments to 64-char
  limit
 
 ---
@@ -5356,10 +5356,10 @@ index c9ece645..ea9f90e1 100644
 2.53.0
 
 
-From d45d5a6128f6a783effa8e0a4d5b9470d2eb4f59 Mon Sep 17 00:00:00 2001
+From 18baa386bb2e52c14397714dd4e9347c3278bc65 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 21:40:03 -0600
-Subject: [PATCH 26/70] gates: tighten A2-762 comments under 64-char limit
+Subject: [PATCH 26/71] gates: tighten A2-762 comments under 64-char limit
 
 ---
  src/kernel/cutseg.s | 4 ++--
@@ -5391,10 +5391,10 @@ index ea9f90e1..928f7e0e 100644
 2.53.0
 
 
-From 0710563a05950f55fd06a4d0efb74beb1ecf8f59 Mon Sep 17 00:00:00 2001
+From c445e4d09de4506d3ea8365cb786392e2a139a4b Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 22:16:05 -0600
-Subject: [PATCH 27/70] kernel: IRQ door preserves syscall door SP (A2-766 Bug
+Subject: [PATCH 27/71] kernel: IRQ door preserves syscall door SP (A2-766 Bug
  A)
 
 ---
@@ -5645,10 +5645,10 @@ index bde505d5..28fc8255 100644
 2.53.0
 
 
-From 4702853e226b0dc4f94ba3ed3823009cb2a89a66 Mon Sep 17 00:00:00 2001
+From 9fa1770cb0786d9e74670bc5b966b1b72aacf0a9 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 22:18:06 -0600
-Subject: [PATCH 28/70] docs: regenerate KLEDGER-TABLE for A2-766 (flat 34792)
+Subject: [PATCH 28/71] docs: regenerate KLEDGER-TABLE for A2-766 (flat 34792)
 
 ---
  docs/KLEDGER-TABLE.md | 16 ++++++++--------
@@ -5751,10 +5751,10 @@ index 86b557ef..919573e2 100644
 2.53.0
 
 
-From ec210ff0911cd1e3c61953a9d23971bf4d69221c Mon Sep 17 00:00:00 2001
+From 58cc7f96fe06dab73be7873dae04f28575a9b9e5 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 22:28:38 -0600
-Subject: [PATCH 29/70] docs: regenerate KLEDGER-TABLE for A2-766 final sizes
+Subject: [PATCH 29/71] docs: regenerate KLEDGER-TABLE for A2-766 final sizes
 
 ---
  docs/KLEDGER-TABLE.md | 2 +-
@@ -5777,10 +5777,10 @@ index bafb4fdd..3314531e 100644
 2.53.0
 
 
-From dbb8fcbc8c84731bf870b4a5a2ee0332ee4e8f73 Mon Sep 17 00:00:00 2001
+From f13c08497d29ddc3e168b07fd1eb5c5b92f7108c Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 22:51:55 -0600
-Subject: [PATCH 30/70] kernel: K_IRQ_SP main cell replaces K_VEC alias
+Subject: [PATCH 30/71] kernel: K_IRQ_SP main cell replaces K_VEC alias
  (A2-769)
 
 ---
@@ -5886,10 +5886,10 @@ index a482ddc1..2b07a391 100644
 2.53.0
 
 
-From 526975bcf12d74871abdf6e20853fbb5dc80baf5 Mon Sep 17 00:00:00 2001
+From 555ae17ca7602c131cd3e69bdc373f99d18c584d Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 22:52:50 -0600
-Subject: [PATCH 31/70] docs: regenerate KLEDGER-TABLE for A2-769 final sizes
+Subject: [PATCH 31/71] docs: regenerate KLEDGER-TABLE for A2-769 final sizes
 
 ---
  docs/KLEDGER-TABLE.md | 39 ++++++++++++++++++++-------------------
@@ -6028,10 +6028,10 @@ index 3314531e..813ac35f 100644
 2.53.0
 
 
-From 042646a5aae7696db4b20672f886e922bd53b8ae Mon Sep 17 00:00:00 2001
+From c9e7395e8d96cf8203306bac6dd6bd91d2969ef3 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 23:19:38 -0600
-Subject: [PATCH 32/70] userland: df MSTATMATH unrolled carry-safe subtract
+Subject: [PATCH 32/71] userland: df MSTATMATH unrolled carry-safe subtract
  (A2-771)
 
 ---
@@ -6088,10 +6088,10 @@ index 5cc49e0d..0fc38adc 100644
 2.53.0
 
 
-From 0d85fde7c0387ec8b32f7cd70e2d43e63bb10d77 Mon Sep 17 00:00:00 2001
+From 67880317824b095e2f6078ba63c5cdcd582a3783 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 23:48:55 -0600
-Subject: [PATCH 33/70] kernel: CSEG_SF bcs on probe miss (A2-773 df /nope)
+Subject: [PATCH 33/71] kernel: CSEG_SF bcs on probe miss (A2-773 df /nope)
 
 ---
  src/kernel/procdev.s | 1 +
@@ -6125,10 +6125,10 @@ index 6634ea6a..ece60587 100644
 2.53.0
 
 
-From eb75fa1cba4aa37265ce2998b990a7dd8cf6da06 Mon Sep 17 00:00:00 2001
+From e9cb5940a959d61fb10023f0ee3e5702c99c8e20 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Wed, 9 Dec 2026 23:49:31 -0600
-Subject: [PATCH 34/70] docs: regenerate KLEDGER-TABLE for A2-773 (flat 34792)
+Subject: [PATCH 34/71] docs: regenerate KLEDGER-TABLE for A2-773 (flat 34792)
 
 ---
  docs/KLEDGER-TABLE.md | 20 ++++++++++----------
@@ -6213,10 +6213,10 @@ index 813ac35f..f43af8ee 100644
 2.53.0
 
 
-From 7b55d9c57d65c9dda39ffbc5997deb63dda204ff Mon Sep 17 00:00:00 2001
+From f3662c7cd5924be29866595586b428bb39afd51f Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 00:52:36 -0600
-Subject: [PATCH 35/70] kernel: wrap-safe trapframe indexing + flat tail/stz
+Subject: [PATCH 35/71] kernel: wrap-safe trapframe indexing + flat tail/stz
  reclaim (A2-778)
 
 ---
@@ -6905,10 +6905,10 @@ index ece60587..2f070aa6 100644
 2.53.0
 
 
-From f77a8a91e26ef4dba960f7805d907bd9edba100b Mon Sep 17 00:00:00 2001
+From 3bcd295e3ab0de339de0e1e894072e0f0739d457 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 01:00:26 -0600
-Subject: [PATCH 36/70] docs: regenerate KLEDGER-TABLE for A2-778 (flat 34784)
+Subject: [PATCH 36/71] docs: regenerate KLEDGER-TABLE for A2-778 (flat 34784)
 
 ---
  docs/KLEDGER-TABLE.md | 118 +++++++++++++++++++++---------------------
@@ -7248,10 +7248,10 @@ index f43af8ee..38abfa59 100644
 2.53.0
 
 
-From 9324da196f1996bb61176a579c82324554a4ac75 Mon Sep 17 00:00:00 2001
+From c7f7c3c0cc7a65b783d5db787e1a8a33c773fd77 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 09:08:53 -0600
-Subject: [PATCH 37/70] kernel: cutover loads CSEG to scratch, copies
+Subject: [PATCH 37/71] kernel: cutover loads CSEG to scratch, copies
  post-quiesce (A2-782)
 
 ---
@@ -7605,10 +7605,10 @@ index efa47344..560a3a47 100644
 2.53.0
 
 
-From f08263b9f1f7d99bcb49d339bb857869621d61dc Mon Sep 17 00:00:00 2001
+From 242619ee025bcb4c12d76bf36a6d9365be61c8e4 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 09:17:47 -0600
-Subject: [PATCH 38/70] docs: regenerate KLEDGER-TABLE for A2-782 (flat 34789)
+Subject: [PATCH 38/71] docs: regenerate KLEDGER-TABLE for A2-782 (flat 34789)
 
 ---
  docs/KLEDGER-TABLE.md | 76 +++++++++++++++++++++----------------------
@@ -7880,10 +7880,10 @@ index 8b7783b3..22b5e6e2 100644
 2.53.0
 
 
-From 15487738f5fc6c45683197ee70fe54acad298229 Mon Sep 17 00:00:00 2001
+From 95ec921f6a8789986e481570963314c0d66bae0c Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 09:41:14 -0600
-Subject: [PATCH 39/70] kernel: PC-relative pre-copy refusals in CSEG_CUT
+Subject: [PATCH 39/71] kernel: PC-relative pre-copy refusals in CSEG_CUT
  (A2-784)
 
 ---
@@ -8035,10 +8035,10 @@ index 22b5e6e2..228a89d6 100644
 2.53.0
 
 
-From 08150d78dc94896ca2385f9b6fe28e9633c98a76 Mon Sep 17 00:00:00 2001
+From 45d77ce3684bcdb09ac9687dea4d2f21e603d217 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 09:47:24 -0600
-Subject: [PATCH 40/70] docs: regenerate KLEDGER-TABLE for A2-784 (flat 34789)
+Subject: [PATCH 40/71] docs: regenerate KLEDGER-TABLE for A2-784 (flat 34789)
 
 ---
  docs/KLEDGER-TABLE.md | 18 +++++++++---------
@@ -8114,10 +8114,10 @@ index 96efc979..a633fd1e 100644
 2.53.0
 
 
-From 8402d21b8f09c2ace3e543c70137cadbab294b66 Mon Sep 17 00:00:00 2001
+From 7c6d5684c0572152f088a67955f7171535135de7 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 10:01:26 -0600
-Subject: [PATCH 41/70] kernel: CSEG self-copy uses non-overlapping
+Subject: [PATCH 41/71] kernel: CSEG self-copy uses non-overlapping
  P_PTR1/P_PTR2 (A2-786)
 
 ---
@@ -8167,10 +8167,10 @@ index 228a89d6..a8ebdd19 100644
 2.53.0
 
 
-From 52f5ab68480c7fb8ebe930be0585481aeb6a5218 Mon Sep 17 00:00:00 2001
+From 224a30c88ea00684282ead72a198b8c38c8d50dd Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 10:06:51 -0600
-Subject: [PATCH 42/70] docs: regenerate KLEDGER-TABLE for A2-786
+Subject: [PATCH 42/71] docs: regenerate KLEDGER-TABLE for A2-786
 
 ---
  docs/KLEDGER-TABLE.md | 2 +-
@@ -8193,10 +8193,10 @@ index a633fd1e..8bdb851d 100644
 2.53.0
 
 
-From 6bb684644f3d6bedd7165723fd60c434c130a77a Mon Sep 17 00:00:00 2001
+From 50ff0780710e5311f7dd7a426fb80e49f24d18f3 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 10:21:59 -0600
-Subject: [PATCH 43/70] kernel: caller-aware KSEG_CALL bank restore (A2-788)
+Subject: [PATCH 43/71] kernel: caller-aware KSEG_CALL bank restore (A2-788)
 
 ---
  src/kernel/procdev.s | 23 ++++++++++++++++++-----
@@ -8300,10 +8300,10 @@ index ed98ebc0..128322eb 100644
 2.53.0
 
 
-From 16f774329c82685ab8634ee5f828afea2723a33e Mon Sep 17 00:00:00 2001
+From 638eef5623046b80bf8a01b2445e185c06f5599c Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 10:22:16 -0600
-Subject: [PATCH 44/70] docs: regenerate KLEDGER-TABLE for A2-788
+Subject: [PATCH 44/71] docs: regenerate KLEDGER-TABLE for A2-788
 
 ---
  docs/KLEDGER-TABLE.md | 20 ++++++++++----------
@@ -8383,10 +8383,10 @@ index 8bdb851d..067e0347 100644
 2.53.0
 
 
-From 9dc133ef4fd71d84a2620c4f7102c1b7206b1dd5 Mon Sep 17 00:00:00 2001
+From 5b900a3370a607e37c6973f6097d4451fb25ddb7 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 10:38:40 -0600
-Subject: [PATCH 45/70] kernel: KSEG_CALL entry-bank restore + _notdev VR_DRY
+Subject: [PATCH 45/71] kernel: KSEG_CALL entry-bank restore + _notdev VR_DRY
  guard (A2-790)
 
 ---
@@ -8543,10 +8543,10 @@ index 128322eb..9dcb5e3c 100644
 2.53.0
 
 
-From 1a843dd1edbc8638fb13655cf24a0c749747069b Mon Sep 17 00:00:00 2001
+From c0d7672cdf0e82560b60c2c2d2a3c909d44ec064 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 10:45:47 -0600
-Subject: [PATCH 46/70] scripts: VR_DRY twin in KNOWN_DUPLICATES (A2-790)
+Subject: [PATCH 46/71] scripts: VR_DRY twin in KNOWN_DUPLICATES (A2-790)
 
 ---
  scripts/check_modules.py | 5 +++++
@@ -8572,10 +8572,10 @@ index c4648676..eac9235b 100644
 2.53.0
 
 
-From 022f59ac142815cc6c6d8e05fef2fde17bc70522 Mon Sep 17 00:00:00 2001
+From f88f00f3979c5c0e043cd9ec0d4cebae6b9aba54 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 10:45:47 -0600
-Subject: [PATCH 47/70] docs: regenerate KLEDGER-TABLE for A2-790
+Subject: [PATCH 47/71] docs: regenerate KLEDGER-TABLE for A2-790
 
 ---
  docs/KLEDGER-TABLE.md | 28 ++++++++++++++--------------
@@ -8695,10 +8695,10 @@ index 067e0347..b72d953b 100644
 2.53.0
 
 
-From 564934c6ef1fccccb8858366d29394430e8b9cfd Mon Sep 17 00:00:00 2001
+From 6f1c2c41fee31c8cae60f40c8fc97652324c155c Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 10:52:12 -0600
-Subject: [PATCH 48/70] kernel: wrap two over-long comment lines (A2-790)
+Subject: [PATCH 48/71] kernel: wrap two over-long comment lines (A2-790)
 
 ---
  src/kernel/procdev.s  | 2 +-
@@ -8740,10 +8740,10 @@ index 4edada57..ee90a5bc 100644
 2.53.0
 
 
-From deb8165a07e335dace3fdcba8b6e0f9c00d2f938 Mon Sep 17 00:00:00 2001
+From 3ae42d5cb862c5cc408190db409abd659658499f Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 11:07:36 -0600
-Subject: [PATCH 49/70] kernel: KSEG_CALL stack-balance fix, bank byte rides on
+Subject: [PATCH 49/71] kernel: KSEG_CALL stack-balance fix, bank byte rides on
  top (A2-792)
 
 ---
@@ -8852,10 +8852,10 @@ index 9dcb5e3c..9e1ef0ef 100644
 2.53.0
 
 
-From 88083b245048ac458114cbf1abe261ccb7086d2d Mon Sep 17 00:00:00 2001
+From da9bd3eb8375e86762a2f2a2d6f567296d48810f Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 11:08:01 -0600
-Subject: [PATCH 50/70] docs: regenerate KLEDGER-TABLE for A2-792
+Subject: [PATCH 50/71] docs: regenerate KLEDGER-TABLE for A2-792
 
 ---
  docs/KLEDGER-TABLE.md | 22 +++++++++++-----------
@@ -8950,10 +8950,10 @@ index b72d953b..e894bdfd 100644
 2.53.0
 
 
-From 55919850bdea9d567aa7aaf8b3a0f6f985f4c9af Mon Sep 17 00:00:00 2001
+From ebfb55c1f665e075b18092bdadb410c25bcfee1f Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 12:36:59 -0600
-Subject: [PATCH 51/70] kernel: stage CSEG in main bank1, restore caller bank
+Subject: [PATCH 51/71] kernel: stage CSEG in main bank1, restore caller bank
  (A2-797)
 
 ---
@@ -9033,10 +9033,10 @@ index 11249f12..df115ffb 100644
 2.53.0
 
 
-From 4ebc91024842fd4148fa2b2c40da935c04642d69 Mon Sep 17 00:00:00 2001
+From 767a16af82cc993d252a3385e9b726a1e25c9c67 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 12:37:38 -0600
-Subject: [PATCH 52/70] kernel: stz zero-fill in PDEV_GFI (A2-797 KSEG reclaim)
+Subject: [PATCH 52/71] kernel: stz zero-fill in PDEV_GFI (A2-797 KSEG reclaim)
 
 ---
  src/kernel/kdevblk.s | 3 +--
@@ -9060,10 +9060,10 @@ index 5243a6f5..9d7fcbfe 100644
 2.53.0
 
 
-From bc007493078be048ed45484009043dd2fc1c2d2f Mon Sep 17 00:00:00 2001
+From 6d97eb3e6eb4f2d50c5dea37ea32e610ee80c09f Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 12:37:59 -0600
-Subject: [PATCH 53/70] docs: regenerate KLEDGER-TABLE for A2-797
+Subject: [PATCH 53/71] docs: regenerate KLEDGER-TABLE for A2-797
 
 ---
  docs/KLEDGER-TABLE.md | 34 +++++++++++++++++-----------------
@@ -9188,10 +9188,10 @@ index e894bdfd..48dc4044 100644
 2.53.0
 
 
-From b10934e633fd9f858abf373012f07db9c5233ee5 Mon Sep 17 00:00:00 2001
+From 394e149a2539f1010c9d48f93186f68f68546c3b Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 12:58:07 -0600
-Subject: [PATCH 54/70] kernel: CSEG_P_MAG sites +3 for A2-797 verify re-assert
+Subject: [PATCH 54/71] kernel: CSEG_P_MAG sites +3 for A2-797 verify re-assert
  (A2-799)
 
 ---
@@ -9231,10 +9231,10 @@ index 72abc08c..071a29b2 100644
 2.53.0
 
 
-From ca17fb80ab984f9ce8f525eda6447885b5607e8c Mon Sep 17 00:00:00 2001
+From a5fe496e251ea85f04a5263afe721345316308d4 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 13:03:35 -0600
-Subject: [PATCH 55/70] docs: regenerate KLEDGER-TABLE for A2-799
+Subject: [PATCH 55/71] docs: regenerate KLEDGER-TABLE for A2-799
 
 ---
  docs/KLEDGER-TABLE.md | 2 +-
@@ -9257,10 +9257,10 @@ index 48dc4044..debc5057 100644
 2.53.0
 
 
-From e21cfd6c6c8ed7d42f9613c2f83221d21a7bb52f Mon Sep 17 00:00:00 2001
+From b1f1894bb1da91f46dc04c19835f171ce74a408b Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 13:27:24 -0600
-Subject: [PATCH 56/70] A2-801: clamp PRC_FREE_LIST indexing to capacity
+Subject: [PATCH 56/71] A2-801: clamp PRC_FREE_LIST indexing to capacity
  (reverse loop + push)
 
 A2-800 boot2 trace: execution entered the bankprobe reverse loop
@@ -9394,10 +9394,10 @@ index eebfb3b4..5732c5f7 100644
 2.53.0
 
 
-From 08f08f622aa7a6f6c4bbf2232e4f15b2cae809ae Mon Sep 17 00:00:00 2001
+From 939693e5b3cdc62bc6bca012d8c8e5e7519a0d61 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 13:33:18 -0600
-Subject: [PATCH 57/70] docs: regenerate KLEDGER-TABLE for A2-801
+Subject: [PATCH 57/71] docs: regenerate KLEDGER-TABLE for A2-801
 
 ---
  docs/KLEDGER-TABLE.md | 36 ++++++++++++++++++------------------
@@ -9524,10 +9524,10 @@ index debc5057..9121bf29 100644
 2.53.0
 
 
-From f1033916363aa743686f63250b448a52710f43bf Mon Sep 17 00:00:00 2001
+From e6d9c2e0bd5c30bf3cecfd311602b7cdc24bb8a8 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 13:57:57 -0600
-Subject: [PATCH 58/70] A2-803: bank-safe post-cutover IRQ wrapper (select
+Subject: [PATCH 58/71] A2-803: bank-safe post-cutover IRQ wrapper (select
  MAIN, exit restore)
 
 A2-802 trace: post-cutover IRQ in a process/aux bank context
@@ -9688,10 +9688,10 @@ index 63be533d..bab78438 100644
 2.53.0
 
 
-From 8ec3dc08f72107deb2c9873d5a2b6b7203497ccb Mon Sep 17 00:00:00 2001
+From fc6a0244d48452b1ee545635fbc82c11cf49271a Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 14:03:21 -0600
-Subject: [PATCH 59/70] docs: regenerate KLEDGER-TABLE for A2-803
+Subject: [PATCH 59/71] docs: regenerate KLEDGER-TABLE for A2-803
 
 ---
  docs/KLEDGER-TABLE.md | 22 +++++++++++-----------
@@ -9780,10 +9780,10 @@ index 9121bf29..03e5f9c6 100644
 2.53.0
 
 
-From 5e55e70d4cb9f6ca4f30112bce0004808929d455 Mon Sep 17 00:00:00 2001
+From 84bf8ce9eee3f744076eefd898f565dde3618602 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 14:31:12 -0600
-Subject: [PATCH 60/70] A2-805: restore BANKSEL on SIG_SND exit and same-bank
+Subject: [PATCH 60/71] A2-805: restore BANKSEL on SIG_SND exit and same-bank
  KRN_EXIT
 
 A2-804 trace: post-cutover SYS_SPAWN ran PRC_SIG_SND, whose
@@ -9852,10 +9852,10 @@ index a8047f67..43180356 100644
 2.53.0
 
 
-From 2cbed80d38f3aa3b82f91103195fb1d46da79f04 Mon Sep 17 00:00:00 2001
+From cc12707282012a229037bd9ad6e525c465ec3557 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 14:36:25 -0600
-Subject: [PATCH 61/70] docs: regenerate KLEDGER-TABLE for A2-805
+Subject: [PATCH 61/71] docs: regenerate KLEDGER-TABLE for A2-805
 
 ---
  docs/KLEDGER-TABLE.md | 20 ++++++++++----------
@@ -9940,10 +9940,10 @@ index 03e5f9c6..5a7928f6 100644
 2.53.0
 
 
-From 7d383e8dfee30a41fb10268f757a98bc02407469 Mon Sep 17 00:00:00 2001
+From 46fcda57350411b03597fc37ed4ee0dba739408d Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 14:53:42 -0600
-Subject: [PATCH 62/70] A2-807: NODEV stamp skips inline MLI frame (JMP
+Subject: [PATCH 62/71] A2-807: NODEV stamp skips inline MLI frame (JMP
  CSEG_NODEV)
 
 The cutover $BF00 stamp was inline SEC/LDA #MLIE_NODEV/RTS.
@@ -10209,10 +10209,10 @@ index c9469404..52aa9300 100644
 2.53.0
 
 
-From 31e8ae0e09455957e279b20f6a28b0db2c7c97bb Mon Sep 17 00:00:00 2001
+From 7e8e799c323709b10b6cbcd04bf577703cbdb2af Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 14:54:39 -0600
-Subject: [PATCH 63/70] A2-807: fix check-nodev-stamp listing search + comment
+Subject: [PATCH 63/71] A2-807: fix check-nodev-stamp listing search + comment
  prose
 
 ---
@@ -10266,10 +10266,10 @@ index b792a30b..d0003434 100644
 2.53.0
 
 
-From 3d351a8a5b6c3884f0cd12289dece6b9beef8b2d Mon Sep 17 00:00:00 2001
+From 15c4dfe48a8830f4a7ff91e6bd46d88b738e2996 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 14:59:36 -0600
-Subject: [PATCH 64/70] docs: regenerate KLEDGER-TABLE for A2-807
+Subject: [PATCH 64/71] docs: regenerate KLEDGER-TABLE for A2-807
 
 ---
  docs/KLEDGER-TABLE.md | 19 ++++++++++---------
@@ -10352,10 +10352,10 @@ index 5a7928f6..18bb70f6 100644
 2.53.0
 
 
-From 309950fa6c2282ccc4b0f4748c1a6aa640e4dd5f Mon Sep 17 00:00:00 2001
+From 5b591bd05579bd26ae18fb9ae38184b1e0006ef4 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 15:48:31 -0600
-Subject: [PATCH 65/70] A2-809: check-eval-frame gate for msh outermost
+Subject: [PATCH 65/71] A2-809: check-eval-frame gate for msh outermost
  eval_str trampoline
 
 ---
@@ -10601,10 +10601,10 @@ index 00000000..0bd24dc2
 2.53.0
 
 
-From b11e47e2100be2dbcae479f3066eb5c1fda74740 Mon Sep 17 00:00:00 2001
+From b2925e6c96852a4c6e2213bc26c1d58bc44dd4d5 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 16:11:50 -0600
-Subject: [PATCH 66/70] A2-811: check-eval-frame covers LC a_prec trampoline
+Subject: [PATCH 66/71] A2-811: check-eval-frame covers LC a_prec trampoline
 
 ---
  scripts/check_eval_frame.py | 46 +++++++++++++++++++++++++++++++++++++
@@ -10678,10 +10678,10 @@ index 0bd24dc2..45c06089 100644
 2.53.0
 
 
-From 7710d261b1f735b1c907fafddfd7ef46478cb4f5 Mon Sep 17 00:00:00 2001
+From 315aa452e2a5b55239a967534ef61cbb6296b629 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 16:32:57 -0600
-Subject: [PATCH 67/70] A2-813: check-eval-frame spine trampolines + walker
+Subject: [PATCH 67/71] A2-813: check-eval-frame spine trampolines + walker
  census
 
 ---
@@ -10794,10 +10794,10 @@ index 45c06089..c82d3030 100644
 2.53.0
 
 
-From 975f26067a9e85f67bd17436d976abcaa72715b2 Mon Sep 17 00:00:00 2001
+From 086ac84dae01c0ef83366f805424bc45f501ac9d Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Thu, 10 Dec 2026 16:47:29 -0600
-Subject: [PATCH 68/70] A2-815: check-eval-frame fork-tail-only trampoline
+Subject: [PATCH 68/71] A2-815: check-eval-frame fork-tail-only trampoline
  discipline
 
 ---
@@ -10841,10 +10841,10 @@ index c82d3030..0f8e6589 100644
 2.53.0
 
 
-From ca4dfc73b32c8ff951ca14c74d593c26b4a985d7 Mon Sep 17 00:00:00 2001
+From ea131ccdb56a25eb3ba0193e0a5e97caa224fae1 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Thu, 10 Dec 2026 17:45:47 -0600
-Subject: [PATCH 69/70] A2-819: VR_MNTCK post-cutover bypass (K_CUTDONE pass)
+Subject: [PATCH 69/71] A2-819: VR_MNTCK post-cutover bypass (K_CUTDONE pass)
 
 Post-cutover every MLI ONLINE returns CSEG_NODEV (A2-807), the
 MC_CB name cache is flushed at VROOT mount and can never refill,
@@ -10928,10 +10928,10 @@ index d9db1309..34a08d2a 100644
 2.53.0
 
 
-From 6d0e62ef58cd05f4099ee609afa2f19779e5745f Mon Sep 17 00:00:00 2001
+From 18e072c20f9dbe55ca7d80e088fc0dd5ed1aa631 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Thu, 10 Dec 2026 17:55:24 -0600
-Subject: [PATCH 70/70] A2-819: regenerate KLEDGER-TABLE (LSEG 2046 B)
+Subject: [PATCH 70/71] A2-819: regenerate KLEDGER-TABLE (LSEG 2046 B)
 
 ---
  docs/KLEDGER-TABLE.md | 17 ++++++++---------
@@ -11005,6 +11005,64 @@ index 18bb70f6..b6db9617 100644
  | 16 | src/kernel/loopseg.s | LP_OP45 | code |
  | 177 | src/kernel/loopseg.s | LP_CLASS | code |
  
+-- 
+2.53.0
+
+
+From 4de7a4c3300a42000f6c24171b7c6bc50ad8144a Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Thu, 10 Dec 2026 18:36:51 -0600
+Subject: [PATCH 71/71] A2-821: check-eval-frame sb_n trampoline + census (plx
+ epilogue)
+
+---
+ scripts/check_eval_frame.py | 26 ++++++++++++++++++++++++++
+ 1 file changed, 26 insertions(+)
+
+diff --git a/scripts/check_eval_frame.py b/scripts/check_eval_frame.py
+index 0f8e6589..dfaa7d5b 100644
+--- a/scripts/check_eval_frame.py
++++ b/scripts/check_eval_frame.py
+@@ -242,6 +242,23 @@ def main():
+             check(bool(jsr_f), f'{top_name} contains jsr {fn_name}')
+             check(not jmp_f, f'{top_name} has no sibling jmp {fn_name}')
+ 
++    # 9b. sb_n trampoline (A2-821): frameless jmp entry reached
++    #     sb_n_impl's plx epilogue on the failed-open path and
++    #     popped stack residue. sb_n must jsr sb_n_impl (live
++    #     frame plant), never sibling-jmp it.
++    sb_rng = symbol_range(rows, 'sb_n')
++    sbi_rng = symbol_range(rows, 'sb_n_impl')
++    check(sb_rng is not None and sbi_rng is not None,
++          'sb_n/sb_n_impl symbols in disasm')
++    if sb_rng and sbi_rng:
++        lo, hi = sb_rng[0], sb_rng[1] or sb_rng[0] + 0x100
++        jsr_sb = [a for a, mn, t in insns
++                  if mn == 'jsr' and t == sbi_rng[0] and lo <= a < hi]
++        jmp_sb = [a for a, mn, t in insns
++                  if mn == 'jmp' and t == sbi_rng[0] and lo <= a < hi]
++        check(bool(jsr_sb), 'sb_n contains jsr sb_n_impl (live frame plant)')
++        check(not jmp_sb, 'sb_n has no sibling jmp sb_n_impl')
++
+     # 10. Walker census (A2-813): every function whose epilogue
+     #     is lda $10/rts (llvm-mos frame walker) plus eval_sub
+     #     (ply x3) must have jsr-only entry: no jmp from outside
+@@ -289,6 +306,15 @@ def main():
+             if mn == 'jmp' and t is not None and elo <= t < elo + 0x40 \
+                     and not (elo <= a < ehi):
+                 census_bad.append(f'eval_sub jmp@{hex(a)}->{hex(t)}')
++    # sb_n_impl plx x4 epilogue (A2-821): no lda $10 form either.
++    sbi = symbol_range(rows, 'sb_n_impl')
++    if sbi:
++        covered.add('sb_n_impl')
++        elo, ehi = sbi[0], sbi[1] or sbi[0] + 0x100
++        for a, mn, t in insns:
++            if mn == 'jmp' and t is not None and elo <= t < elo + 0x40 \
++                    and not (elo <= a < ehi):
++                census_bad.append(f'sb_n_impl jmp@{hex(a)}->{hex(t)}')
+     check(len(covered) >= 20,
+           f'walker census covers {len(covered)} functions (>= 20)')
+     check(not census_bad,
 -- 
 2.53.0
 
