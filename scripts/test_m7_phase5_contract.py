@@ -29,6 +29,10 @@ PRE = read('m7-phase5-smoke.msh')
 POST = read('m7-phase5-post.msh')
 MNT = '/mnt/MINIX/'
 SELFMAKE = {'C_SELFMAKE', 'C_SELFMAKE_SKIP'}
+# Measured in EMU (A2-841 boot 3): 56 run/chk/okr/echo lines reached P5-DONE
+# at 798 guest seconds. 64 lines did not finish in 900 (A2-846..854).
+SECONDS_PER_LINE = 798 / 56
+MARGIN = 1.4
 
 
 def markers(script):
@@ -156,6 +160,14 @@ class ContractTest(unittest.TestCase):
         for script in (PRE, POST):
             staged = script.replace('@SELFMAKE_DIR@', '/mnt/MINIX')
             self.assertLessEqual(len(staged.replace('@SELFMAKE@', '0')), 2200)
+
+    def test_time_budget_covers_the_script(self):
+        """A2-855: a run cut off by -t looks exactly like a hang."""
+        lines = sum(len(re.findall(r'^(?:run|chk|okr|echo) ', s, re.M))
+                    for s in (PRE, POST))
+        harness = read('test-m7-phase5-mame.sh')
+        secs = int(re.search(r'^SECS=(\d+)$', harness, re.M).group(1))
+        self.assertGreaterEqual(secs, lines * SECONDS_PER_LINE * MARGIN)
 
     # -- the model must reject the defects it exists for ---------------
     def test_catches_pre_cutover_chmod(self):

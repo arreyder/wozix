@@ -411,8 +411,11 @@ say "  staged scripts validated (pre $SSZ B / post $PSSZ B, all markers, quotes/
 say "  manifest: $OUT/manifest.txt"
 [ "$FAILED" = 0 ] || { say "test-m7-phase5-mame: HOST verification FAILED"; exit 1; }
 
-SECS=900
-[[ $M7_PHASE5_SELFMAKE == 1 ]] && SECS=1800
+# A2-855: emulated seconds. The post-cutover half runs many external commands
+# through the Minix mount at 13-45 guest seconds each; A2-846..854 were cut
+# off at 900 while still working, which looked like a hang.
+SECS=1500
+[[ $M7_PHASE5_SELFMAKE == 1 ]] && SECS=2400
 
 if ((STAGE)); then
     say "== 8. MAME command (not run: --stage-only) =="
@@ -446,7 +449,8 @@ mkdir -p "$WORK/run1/ctl" "$WORK/run1/snaps"
 : > "$WORK/run1/transcript.txt"
 start=$(date +%s)
 while kill -0 "$EMU_PID" 2>/dev/null; do
-    if (( $(date +%s) - start > SECS / 4 + 120 )); then break; fi
+    # host-seconds watchdog, for a MAME that stops advancing
+    if (( $(date +%s) - start > SECS / 2 + 180 )); then break; fi
     mkdir -p "$WORK/run1/ctl" "$WORK/run1/snaps"
     touch "$WORK/run1/ctl/snap"
     i=0

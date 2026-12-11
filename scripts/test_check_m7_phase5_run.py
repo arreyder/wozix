@@ -218,6 +218,16 @@ class Phase5RunTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn('/P5F still exists', r.stdout)
 
+    def test_timeout_is_named(self):
+        """A guest still starting processes at the end was cut off."""
+        marks = [[101, 100.0], [53, 894.1]]
+        active = {'complete': False, 'emu_time': 900.0, 'marks': marks}
+        self.assertIn('time limit', chkmod.check_timeout('', active))
+        quiet = dict(active, marks=[[101, 400.0]])
+        self.assertIsNone(chkmod.check_timeout('', quiet))
+        self.assertIsNone(chkmod.check_timeout('P5-DONE ok=9', active))
+        self.assertIsNone(chkmod.check_timeout('', None))
+
     def test_overlong_names(self):
         self.assertEqual(chkmod.check_names(['P5A', 'bin']), [])
         self.assertEqual(len(chkmod.check_names(['x' * 55])), 1)

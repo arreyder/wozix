@@ -20,6 +20,7 @@ scripts against these tables on the host.
 Prints one line per check and "check-m7-phase5: PASS|FAIL".
 """
 import argparse
+import json
 import os
 import re
 import subprocess
@@ -74,6 +75,22 @@ def check_markers(text):
     return issues
 
 
+def check_timeout(text, result):
+    """Say so when the run was cut off rather than the guest failing.
+
+    The marks in result.json are the guest staging a new process's
+    arguments. One within 60 s of the end of a run with no P5-DONE means
+    commands were still being started when MAME stopped."""
+    if not result or result.get('complete') or 'P5-DONE' in text:
+        return None
+    end, marks = result.get('emu_time'), result.get('marks')
+    if not end or not marks or end - marks[-1][1] > 60:
+        return None
+    return ('time limit: the guest was still starting processes %.0f s before '
+            'the run ended at %.0f s; missing markers are not failed commands'
+            % (end - marks[-1][1], end))
+
+
 def check_names(names):
     """Pure check of unit-2 root names; returns a list of issues."""
     return ['overlong name: %s' % n for n in names if len(n) > 54]
@@ -102,6 +119,14 @@ def main():
         return 1
     for issue in check_markers(text):
         bad.append(issue)
+    try:
+        with open(os.path.join(a.run, 'result.json')) as f:
+            result = json.load(f)
+    except (OSError, ValueError):
+        result = None
+    cut_off = check_timeout(text, result)
+    if cut_off:
+        bad.insert(0, cut_off)
     note('markers: %d required checked' % len(REQUIRED))
 
     hpath = os.path.join(a.run, 'disk.hdv')
