@@ -293,6 +293,27 @@ $(BIN)/maux-llvm/hexdump.bin: apps/maux/hexdump.c $(MAUX_APP_HDRS) $(MAUX_SDK)/l
 $(BIN)/maux-llvm/bsort.bin: apps/maux/bsort.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
+# A2-878: Direct Minix Boot, Phase A. Freestanding NMOS 6502 (stage 2 must be
+# able to say "needs a 65C02"). scripts/build-a2boot-image.sh makes a volume.
+A2BOOT := $(BUILD)/a2boot
+A2BOOT_SRC := os/maux/a2boot
+A2BOOT_CC := $(LLVM)/mos-common-clang -mcpu=mos6502 -Oz -ffreestanding -nostdlib -Wall -Wextra
+$(A2BOOT)/stage1.bin: $(A2BOOT_SRC)/stage1.S $(A2BOOT_SRC)/stage1.ld $(LLVM_STAMP)
+	@mkdir -p $(@D)
+	$(A2BOOT_CC) -T $(A2BOOT_SRC)/stage1.ld -o $@ $<
+$(A2BOOT)/stage2.bin: $(addprefix $(A2BOOT_SRC)/,stage2.S main.c core.c core.h a2boot.h stage2.ld) $(LLVM_STAMP)
+	@mkdir -p $(@D)
+	$(A2BOOT_CC) -T $(A2BOOT_SRC)/stage2.ld -Wl,--gc-sections -Wl,-Map=$(@:.bin=.map) -o $@ \
+	    $(addprefix $(A2BOOT_SRC)/,stage2.S main.c core.c) -lcrt
+$(A2BOOT)/stub.bin: $(A2BOOT_SRC)/stub.S $(A2BOOT_SRC)/stub.ld $(LLVM_STAMP)
+	@mkdir -p $(@D)
+	$(A2BOOT_CC) -T $(A2BOOT_SRC)/stub.ld -o $@ $<
+$(A2BOOT)/stub-old.bin: $(A2BOOT_SRC)/stub.S $(A2BOOT_SRC)/stub.ld $(LLVM_STAMP)
+	@mkdir -p $(@D)
+	$(A2BOOT_CC) -DOLD -T $(A2BOOT_SRC)/stub.ld -o $@ $<
+.PHONY: a2boot
+a2boot: $(A2BOOT)/stage1.bin $(A2BOOT)/stage2.bin $(A2BOOT)/stub.bin $(A2BOOT)/stub-old.bin ## Direct Minix Boot loader, Phase A (A2-878)
+
 # A2-666: the remote-display apps link libx11-lite directly (it is not in the SDK).
 X11_SRC := os/maux/x11/x11_proto.c os/maux/x11/x11_client.c
 $(BIN)/maux-llvm/xhello.bin: apps/maux/xhello.c $(MAUX_APP_HDRS) os/maux/x11/x11_proto.h os/maux/x11/x11_client.h $(X11_SRC) \

@@ -1,0 +1,266 @@
+/* host_test.c -- a2boot's core on the host (A2-878): options, the Minix v2
+ * reader and the kernel loader, against a volume built by a2boot_image.py.
+ *
+ *   host_test VOLUME STUB.a2k STUB-OLD.a2k */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "core.h"
+
+static int fails, checks;
+#define CHECK(c, ...)                                           \
+    do {                                                        \
+        checks++;                                               \
+        if (!(c)) {                                             \
+            fails++;                                            \
+            printf("  FAIL line %d: ", __LINE__);               \
+            printf(__VA_ARGS__);                                \
+            printf("\n");                                       \
+        }                                                       \
+    } while (0)
+
+static u8 *volume;
+static long volume_len;
+static int bad_sector = -1;
+
+u8 a2b_read(u16 sector, u8 *buf)
+{
+    if (sector == bad_sector || (long)(sector + 1) * 512 > volume_len)
+        return 0x27;
+    memcpy(buf, volume + (long)sector * 512, 512);
+    return 0;
+}
+
+static u8 aux[128][65536];
+
+void a2b_copy(u8 bank, u16 dst, const u8 *src, u16 len)
+{
+    memcpy(aux[bank] + dst, src, len);
+}
+
+static u8 *slurp(const char *path, long *len)
+{
+    FILE *f = fopen(path, "rb");
+    u8 *p;
+
+    if (!f) {
+        perror(path);
+        exit(2);
+    }
+    fseek(f, 0, SEEK_END);
+    *len = ftell(f);
+    rewind(f);
+    p = malloc((size_t)*len);
+    if (fread(p, 1, (size_t)*len, f) != (size_t)*len)
+        exit(2);
+    fclose(f);
+    return p;
+}
+
+static struct bootopts opts(const char *line)
+{
+    struct bootopts o = { 0, 0, 14, 0, 9600 };
+
+    opts_parse(line, &o);
+    return o;
+}
+
+static void test_options(void)
+{
+    struct bootopts o;
+
+    o = opts("");
+    CHECK(!o.flags && !o.cols && o.baud == 9600 && !o.unknown, "empty");
+    o = opts("single quiet");
+    CHECK(o.flags == (BIF_SINGLE | BIF_QUIET), "flags %u", o.flags);
+    o = opts("  verbose\t console=serial  baud=19200 cols=40 ");
+    CHECK(o.flags == (BIF_VERBOSE | BIF_SERIAL) && o.baud == 19200 &&
+          o.baud_code == 15 && o.cols == 40 && !o.unknown, "all");
+    o = opts("quiet verbose");
+    CHECK(o.flags == BIF_VERBOSE, "the later of quiet and verbose");
+    o = opts("console=serial console=crt cols=40 cols=80");
+    CHECK(!o.flags && o.cols == 80, "later words win");
+    o = opts("baud=115200");
+    CHECK(o.baud == 115200 && o.baud_code == 0, "115200");
+    o = opts("baud=300 baud=9601 baud= baud=x cols=132 root=/dev/x sing");
+    CHECK(o.baud == 300 && o.baud_code == 6 && o.unknown == 6,
+          "bad words are counted: %u", o.unknown);
+    o = opts("baud=1200000000000");
+    CHECK(o.baud == 9600 && o.unknown == 1, "a huge rate");
+}
+
+static int file_is(const struct mxfile *f, const u8 *want, long len)
+{
+    u8 buf[512], meta[512];
+    u16 s;
+    long sectors = (len + 511) / 512;
+
+    if (f->sectors != sectors || (len && f->last != len - (sectors - 1) * 512))
+        return 0;
+    for (s = 0; s < f->sectors; s++) {
+        long n = s + 1 == f->sectors ? f->last : 512;
+
+        if (mx_sector(f, s, buf, meta) ||
+            memcmp(buf, want + (long)s * 512, (size_t)n))
+            return 0;
+    }
+    return 1;
+}
+
+static void test_minix(const u8 *stub, long stub_len, const u8 *old,
+                       long old_len)
+{
+    struct mxfile f, a;
+    u8 meta[512], buf[512];
+    long sector = -1;
+
+    CHECK(mx_mount(meta) == MX_OK, "mount");
+    CHECK(mx_open("/boot/maux", &f, meta) == MX_OK, "open maux");
+    CHECK(stub_len > 7 * 1024, "the stub must need an indirect block");
+    CHECK(file_is(&f, stub, stub_len), "maux reads back, indirect included");
+    CHECK(mx_open("/boot/maux.old", &f, meta) == MX_OK &&
+          file_is(&f, old, old_len), "maux.old");
+    CHECK(mx_open("/boot/a2boot", &a, meta) == MX_OK && a.sectors <= 16 &&
+          !mx_sector(&a, 0, buf, meta) && !memcmp(buf, "A2S2", 4), "a2boot");
+    CHECK(mx_open("//boot///maux", &f, meta) == MX_OK, "extra slashes");
+    CHECK(mx_open("/boot", &f, meta) == MX_OK, "a directory");
+    CHECK(mx_open("/boot/mau", &f, meta) == MX_ENOENT, "prefix");
+    CHECK(mx_open("/boot/mauxx", &f, meta) == MX_ENOENT, "longer");
+    CHECK(mx_open("/nope/maux", &f, meta) == MX_ENOENT, "no directory");
+    CHECK(mx_open("/boot/maux/x", &f, meta) == MX_ENOTDIR, "not a directory");
+    CHECK(mx_open("/boot/abcdefghijklmnopqrstuvwxyz01234", &f, meta) ==
+          MX_ENOENT, "name too long");
+
+    mx_open("/boot/maux", &f, meta);
+    f.zone[0] = 0;                      /* a hole reads as zeros */
+    memset(buf, 0xFF, sizeof buf);
+    CHECK(!mx_sector(&f, 0, buf, meta) && !buf[0] && !buf[511], "hole");
+    CHECK(mx_sector(&f, (7 + 256) * 2, buf, meta) == MX_ETOOBIG,
+          "double indirect refused");
+
+    sector = (long)f.zone[1] * 2;
+    bad_sector = (int)sector;
+    CHECK(mx_sector(&f, 2, buf, meta) == MX_EREAD, "read error");
+    bad_sector = 2;
+    CHECK(mx_mount(meta) == MX_EREAD, "superblock unreadable");
+    bad_sector = -1;
+    volume[1024 + 16] = 0;              /* not Minix */
+    CHECK(mx_mount(meta) == MX_ENOFS, "magic");
+    volume[1024 + 16] = 0x78;
+    CHECK(mx_mount(meta) == MX_OK, "restored");
+}
+
+static void put16(u8 *p, unsigned v)
+{
+    p[0] = (u8)v;
+    p[1] = (u8)(v >> 8);
+}
+
+/* A header with one main segment and one aux segment. */
+static void header(u8 *h, unsigned addr, unsigned len, unsigned entry,
+                   unsigned bank)
+{
+    memset(h, 0, 512);
+    memcpy(h, "A2K1", 4);
+    h[4] = 1;
+    h[5] = 2;
+    put16(h + 6, entry);
+    put16(h + 16 + 2, addr);
+    put16(h + 16 + 4, len);
+    h[24] = A2K_AUX;
+    h[25] = (u8)bank;
+    put16(h + 24 + 2, 0x4000);
+    put16(h + 24 + 4, 100);
+}
+
+static void test_check(void)
+{
+    u8 h[512];
+
+#define OK(...)  (header(h, __VA_ARGS__), a2k_check(h, 64, 200) == MX_OK)
+    CHECK(OK(0x2000, 0x1000, 0x2000, 1), "plain");
+    CHECK(OK(0x0800, 0x1000, 0x0800, 1), "low main");
+    CHECK(OK(0x2000, 0xA000, 0x2000, 1) == 1 &&
+          !OK(0x2000, 0xA001, 0x2000, 1), "top of main");
+    CHECK(!OK(0x07FF, 16, 0x07FF, 1), "below $0800");
+    CHECK(!OK(0xC000, 16, 0xC000, 1), "I/O");
+    CHECK(!OK(0x2000, 0, 0x2000, 1), "empty segment");
+    CHECK(!OK(0x2000, 0x100, 0x2100, 1), "entry past the segment");
+    CHECK(!OK(0x2000, 0x100, 0x1FFF, 1), "entry before it");
+    CHECK(OK(0x2000, 0x100, 0x2000, 62), "bank 62 of 64");
+    CHECK(!OK(0x2000, 0x100, 0x2000, 63), "the parking bank");
+    CHECK(!OK(0x2000, 0x100, 0x2000, 64), "no such bank");
+    header(h, 0x2000, 0x100, 0x2000, 0);
+    CHECK(a2k_check(h, 1, 200) == MX_EBADK, "one bank: no aux segments");
+    CHECK(a2k_check(h, 0, 200) == MX_EBADK, "no aux memory");
+    CHECK(a2k_check(h, 64, 3) == MX_OK && a2k_check(h, 64, 2) == MX_EBADK,
+          "truncated file");
+    header(h, 0x2000, 0x100, 0x2000, 1);
+    h[0] = 'x';
+    CHECK(a2k_check(h, 64, 200), "magic");
+    header(h, 0x2000, 0x100, 0x2000, 1);
+    h[4] = 2;
+    CHECK(a2k_check(h, 64, 200), "version");
+    header(h, 0x2000, 0x100, 0x2000, 1);
+    h[5] = 0;
+    CHECK(a2k_check(h, 64, 200), "no segments");
+    h[5] = 9;
+    CHECK(a2k_check(h, 64, 200), "too many");
+    header(h, 0x2000, 0x100, 0x2000, 1);
+    h[24] = 2;
+    CHECK(a2k_check(h, 64, 200), "unknown type");
+    {   /* two main segments that together outgrow the parking bank */
+        header(h, 0x0800, 0x7000, 0x0800, 1);
+        h[24] = A2K_MAIN;
+        put16(h + 24 + 2, 0x4000);
+        put16(h + 24 + 4, 0x7000);
+        CHECK(a2k_check(h, 64, 200), "parking bank overflow");
+    }
+#undef OK
+}
+
+static void test_load(const u8 *stub)
+{
+    struct mxfile f;
+    struct a2k_move moves[A2K_MAXSEG + 1];
+    u8 data[512], meta[512];
+    u16 entry = 0;
+
+    memset(aux, 0, sizeof aux);
+    CHECK(mx_open("/boot/maux", &f, meta) == MX_OK, "open");
+    CHECK(a2k_load(&f, 64, &entry, moves, data, meta) == MX_OK, "load");
+    CHECK(entry == 0x2000, "entry %04X", entry);
+    CHECK(moves[0].src == 0x0200 && moves[0].dst == 0x2000 &&
+          moves[0].len == 12288 && !moves[1].len, "one move");
+    CHECK(!memcmp(aux[63] + 0x0200, stub + 512, 12288),
+          "main segment parked in the top bank");
+    CHECK(!memcmp(aux[1] + 0x4000, stub + 512 + 12288, 2048),
+          "aux segment in bank 1");
+    CHECK(!aux[1][0x4000 + 2048] && !aux[63][0x0200 + 12288], "no overrun");
+    mx_open("/boot/a2boot", &f, meta);
+    CHECK(a2k_load(&f, 64, &entry, moves, data, meta) == MX_EBADK,
+          "not a kernel");
+    mx_open("/boot", &f, meta);
+    CHECK(a2k_load(&f, 64, &entry, moves, data, meta) == MX_EBADK,
+          "a directory");
+}
+
+int main(int argc, char **argv)
+{
+    u8 *stub, *old;
+    long stub_len, old_len;
+
+    if (argc != 4)
+        return 2;
+    volume = slurp(argv[1], &volume_len);
+    stub = slurp(argv[2], &stub_len);
+    old = slurp(argv[3], &old_len);
+    test_options();
+    test_minix(stub, stub_len, old, old_len);
+    test_check();
+    test_load(stub);
+    printf("a2boot core: %s (%d checks, %d failed)\n",
+           fails ? "FAIL" : "PASS", checks, fails);
+    return fails != 0;
+}
