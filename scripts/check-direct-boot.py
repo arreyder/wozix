@@ -74,11 +74,11 @@ text = lambda s: bytes(0x8D if c == '\n' else ord(c) | 0x80 for c in s)
 print('boot')
 st, sc = run('direct.hdv', *steps('ls /'))
 check(has(sc, 'maux direct boot: kernel from a2boot, no ProDOS',
-          'cpu: 65C02, Apple //e enhanced', 'slots: 7:smartport',
-          'timer: Mockingboard',
-          'disk: SmartPort slot 7 unit 1, 8192 KiB',
-          'root: minix v2 on /, read-write', 'console: 80 columns',
-          'init: /bin/sh'),
+          '[ OK ] CPU 65C02, Apple //e enhanced', '[ OK ] Slots: 7:smartport',
+          '[ OK ] Timer: Mockingboard',
+          '[ OK ] SmartPort slot 7 unit 1, 8192 KiB',
+          '[ OK ] Mounted / (minix v2, read-write)', '[ OK ] Console: 80 columns',
+          '[ OK ] Starting /bin/sh'),
       'boot messages from the boot-info block', sc)
 check('maux on Minix v2, booted by a2boot' in sc and
       'maux: /etc/rc done' in sc, '/etc/issue and /etc/rc', sc)
@@ -112,12 +112,21 @@ check(minix(saved, 'cat', '/tmp/d/a')[0] != 0, '/tmp/d/a was removed')
 check(b'0600' in minix(saved, 'stat', '/etc/rc')[1],
       'chmod 600 reached the inode')
 
+print('calls the ProDOS build had to refuse')
+st, sc = run('direct.hdv', *steps('echo $HOME:$PATH; df /',
+                                  'ln /etc/passwd /tmp/p; ls /tmp'))
+check('/root:/bin' in sc, 'HOME and PATH for the login shell', sc)
+check(any(re.match(r'/ +16384 +\d+ +\d+ +\d+% +/$', l) for l in sc),
+      'df / (statfs)', sc)
+check('p' in [l.strip() for l in sc] and
+      not any('cannot link' in l for l in sc), 'ln (hard link)', sc)
+
 print('second boot from that disk')
 st, sc = run('after.hdv', *steps('cat /tmp/d/c; ps'))
 check(has(sc, 'one', 'two') and any(re.match(r' +3 \S +03 +1 sh', l) for l in sc),
       'the files are still there; ps', sc)
 st, sc = run('after.hdv', *steps('head -2 /var/log/dmesg'))
-check(sc.count('cpu: 65C02, Apple //e enhanced') == 2,
+check(sc.count('[ OK ] CPU 65C02, Apple //e enhanced') == 2,
       'dmesg: the boot log is in /var/log/dmesg', sc)
 
 print('typing ahead of disk I/O')
@@ -129,29 +138,30 @@ sane(st, sc, 'type-ahead')
 
 print('boot options')
 st, sc = run('cols40.hdv', *steps('echo ok'))
-check(st['cols'] == '40' and 'console: 40 columns' in sc and 'ok' in sc,
+check(st['cols'] == '40' and '[ OK ] Console: 40 columns' in sc and 'ok' in sc,
       'cols=40', sc)
 st, sc = run('single.hdv', *steps('echo ok'))
-check('init: /bin/sh (single user)' in sc and 'maux: /etc/rc done' not in sc and
+check('[ OK ] Starting /bin/sh (single user)' in sc and
+      'maux: /etc/rc done' not in sc and
       any(l.startswith('map: kernel $2000') for l in sc) and 'ok' in sc,
       'single verbose: no /etc/rc, the memory map', sc)
 st, sc = run('quiet.hdv', *steps('head -1 /var/log/dmesg'))
 check(sc.count('maux direct boot: kernel from a2boot, no ProDOS') == 1 and
-      not any(l.startswith('cpu: ') for l in sc),
+      not any(l.startswith('[ OK ] CPU') for l in sc),
       'quiet: no messages, still logged', sc)
 out = os.path.join(W, 'serial.out')
 st, sc = run('serial.hdv', '--ssc', out, *steps('echo ok'))
 sent = open(out, 'rb').read().split(b'\r\n')
 check(st['ssc'] == '0B/1E' and
       sent[0] == b'maux direct boot: kernel from a2boot, no ProDOS' and
-      b'boot log also on serial at 9600 baud' in sent and
-      b'slots: 2:serial 7:smartport' in sent,
+      b'[ OK ] Boot log also on serial at 9600 baud' in sent and
+      b'[ OK ] Slots: 2:serial 7:smartport' in sent,
       'console=serial baud=9600: boot log on the SSC (%s)' % st['ssc'], sc)
 
 print('no timer')
 st, sc = run('direct.hdv', '--no-timer', '--on', '$', 'echo x\\r',
              '--until', 'NEVER', '--max', '60000000')
-check('timer: NONE, the keyboard will not be read' in sc,
+check('[FAIL] Timer: NONE, the keyboard will not be read' in sc,
       'without a timer card the boot says so', sc)
 
 print('bye')

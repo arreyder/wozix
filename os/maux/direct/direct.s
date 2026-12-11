@@ -38,6 +38,7 @@ BI_COLS     = 19
 BI_FLAGS    = 20
 BI_BAUDCODE = 21
 BI_BAUD     = 22
+BI_BADBANK  = 35
 BI_SLOTS    = 26
 BI_SIZE     = 100
 BIF_SINGLE  = $01
@@ -250,6 +251,7 @@ init:
         jsr COPYIN_ENTRY        ; keep the byte it will overwrite
         stz RWBANK
         jsr console
+        jsr shell
         lda bi+BI_FLAGS
         and #BIF_SINGLE
         beq :+
@@ -535,16 +537,31 @@ number:                         ; A = low byte, X = high byte
         stx num+1
         jmp putnum
 
+; a status line starts "[ OK ] " (or "[FAIL] ")
+.macro ok s
+        say m_ok
+        say s
+.endmacro
+
 build:
         say m_head
-        say m_cpu
+        ok m_cpu
         lda bi+BI_MACHINE
         cmp #2
         bne :+
         say m_enh
 :       say m_nl
         ; memory: banks * 64 KiB
-        say m_mem
+        lda bi+BI_HW
+        and #$08                ; a2boot's quick test passed
+        bne :+
+        say m_fail
+        say m_memt
+        lda bi+BI_BADBANK
+        ldx #0
+        jsr number
+        say m_nl
+:       ok m_mem
         lda bi+BI_BANKS
         stz num+1
         ldx #6
@@ -560,7 +577,7 @@ build:
         jsr number
         say m_banks2
         ; slots that hold a card we can name
-        say m_slots
+        ok m_slots
         ldx #1
 @slot:  lda bi+BI_SLOTS,x
         beq @none
@@ -589,18 +606,18 @@ build:
         cpx #8
         bne @slot
         say m_nl
-        say m_timer
         lda K_TIMER_MODE        ; 1 mouse VBL, 2 Mockingboard, 3 none
         cmp #1
         bne :+
-        say m_mouse
+        ok m_mouse
         bra @disk
 :       cmp #2
         bne :+
-        say m_mb
+        ok m_mb
         bra @disk
-:       say m_notimer
-@disk:  say m_disk
+:       say m_fail
+        say m_notimer
+@disk:  ok m_disk
         lda bi+BI_SLOT
         ora #'0'
         jsr emit
@@ -616,19 +633,19 @@ build:
         ror a
         jsr number
         say m_kibnl
-        say m_root
-        say m_cons
+        ok m_root
+        ok m_cons
         lda bi+BI_COLS
         ldx #0
         jsr number
         say m_colsw
         lda K_SER_PRESENT
         beq :+
-        say m_serial
+        ok m_serial
 :       lda bi+BI_FLAGS
         and #BIF_SERIAL
         beq :+
-        say m_mirror
+        ok m_mirror
         lda bi+BI_BAUD+2        ; 65536 and up: 115200 is the only one
         bne @fast
         lda bi+BI_BAUD
@@ -641,12 +658,33 @@ build:
         and #BIF_VERBOSE
         beq :+
         say m_map
-:       say m_init
-        lda bi+BI_FLAGS
+:       ok m_init
+        lda have_msh
+        beq @sh
+        say m_msh
+        bra :+
+@sh:    say m_sh
+:       lda bi+BI_FLAGS
         and #BIF_SINGLE
         beq :+
         say m_single
 :       say m_nl
+        rts
+
+; /bin/msh is the login shell where the volume has one, else /bin/sh
+shell:
+        stz have_msh
+        jsr $BF00
+        .byte $C4               ; GET_FILE_INFO
+        .word p_gfi
+        bcs :+
+        inc have_msh
+        rts
+:       lda #'s' | $80          ; "/bin/msh" -> "/bin/sh", NUL ended
+        sta K_SHBIN_PTH_TXT+5
+        lda #'h' | $80
+        sta K_SHBIN_PTH_TXT+6
+        stz K_SHBIN_PTH_TXT+7
         rts
 
 ; console and serial
@@ -765,29 +803,33 @@ k_ser:    .byte "serial", 0
 k_mouse:  .byte "mouse", 0
 k_other:  .byte "card", 0
 m_head:   .byte "maux direct boot: kernel from a2boot, no ProDOS", $0D, 0
-m_cpu:    .byte "cpu: 65C02, Apple //e", 0
+m_ok:     .byte "[ OK ] ", 0
+m_fail:   .byte "[FAIL] ", 0
+m_cpu:    .byte "CPU 65C02, Apple //e", 0
 m_enh:    .byte " enhanced", 0
-m_mem:    .byte "mem: ", 0
+m_memt:   .byte "Memory test, bank code ", 0
+m_mem:    .byte "Memory ", 0
 m_kib:    .byte " KiB aux in ", 0
 m_banks2: .byte " banks, language card", $0D, 0
-m_slots:  .byte "slots:", 0
-m_disk:   .byte "disk: SmartPort slot ", 0
-m_timer:  .byte "timer: ", 0
-m_mouse:  .byte "mouse card", $0D, 0
-m_mb:     .byte "Mockingboard", $0D, 0
-m_notimer: .byte "NONE, the keyboard will not be read", $0D, 0
+m_slots:  .byte "Slots:", 0
+m_mouse:  .byte "Timer: mouse card", $0D, 0
+m_mb:     .byte "Timer: Mockingboard", $0D, 0
+m_notimer: .byte "Timer: NONE, the keyboard will not be read", $0D, 0
+m_disk:   .byte "SmartPort slot ", 0
 m_unit:   .byte " unit ", 0
 m_comma:  .byte ", ", 0
 m_kibnl:  .byte " KiB", $0D, 0
-m_root:   .byte "root: minix v2 on /, read-write", $0D, 0
-m_cons:   .byte "console: ", 0
+m_root:   .byte "Mounted / (minix v2, read-write)", $0D, 0
+m_cons:   .byte "Console: ", 0
 m_colsw:  .byte " columns", $0D, 0
-m_serial: .byte "serial: slot 2 6551, RTS/CTS in interrupt mode", $0D, 0
-m_mirror: .byte "boot log also on serial at ", 0
+m_serial: .byte "Serial: slot 2 6551, RTS/CTS in interrupt mode", $0D, 0
+m_mirror: .byte "Boot log also on serial at ", 0
 m_115200: .byte "115200", 0
 m_baud:   .byte " baud", $0D, 0
 m_map:    .byte "map: kernel $2000, glue $1000, KSEG LC2 $D400, vfs bank 59", $0D, 0
-m_init:   .byte "init: /bin/sh", 0
+m_init:   .byte "Starting ", 0
+m_msh:    .byte "/bin/msh", 0
+m_sh:     .byte "/bin/sh", 0
 m_single: .byte " (single user)", 0
 m_nl:     .byte $0D, 0
 m_nobi:   .byte "MAUX: NO BOOT INFO", 0
@@ -809,6 +851,10 @@ p_write:   .byte 4, 0
           .word text
           .word 0, 0
 p_close:   .byte 1, 0
+mshp:      .byte 8, "/bin/msh"
+p_gfi:     .byte 10
+          .word mshp
+          .res 15
 
         .segment "IBSS"
 bi:       .res BI_SIZE
@@ -818,4 +864,5 @@ num:      .res 2
 seen:     .res 1
 mirror:   .res 1
 probe_byte: .res 1
-text:     .res 640
+have_msh: .res 1
+text:     .res 720

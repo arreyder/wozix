@@ -273,6 +273,7 @@ static uint8_t make_dirblk(const pd_fd_t *f, uint16_t k)
             return E_IO;
         e = stage + 4 + slot * DIR_ENTRY;
         put_name(e, storage_of(&node), d.name);
+        e[0x1D] = 0x80;             /* case word valid: the name as it is */
         e[0x10] = type_of(&node);
         wr16(e + 0x11, d.ino);
         wr16(e + 0x13, (uint16_t)blocks_of(node.size));
@@ -651,6 +652,42 @@ static uint8_t do_setattr(void)
                                  (uint32_t)rd16(arg + 12) << 16));
 }
 
+/* two paths, as for rename: old from parms +1, new from parms +3 */
+static uint8_t two_paths(void)
+{
+    uint8_t e;
+
+    if (pd_cin(arg, parms, 5))
+        return E_PARAM;
+    if (arg[0] != 2)
+        return E_PCOUNT;
+    e = path_arg(1, path1);
+    return e;
+}
+
+static uint8_t do_link(void)
+{
+    uint8_t e = two_paths();
+
+    if (!e)
+        e = path_arg(3, path2);
+    return e ? e : commit(mx_link(&pd.fs, path1, path2));
+}
+
+static uint8_t do_statfs(void)
+{
+    mx_statfs_t s;
+    uint8_t e = two_paths();
+
+    if (!e)
+        e = errmap(mx_lookup(&pd.fs, path1, &ino, &node));
+    if (e)
+        return e;
+    if (mx_statfs(&pd.fs, &s) != MX_OK)
+        return E_IO;
+    return pd_cout(rd16(arg + 3), &s, PD_STATFS_LEN) ? E_PARAM : 0;
+}
+
 static uint8_t do_mount(void)
 {
     uint8_t i;
@@ -696,8 +733,12 @@ uint8_t pd_call(uint8_t cmd, uint16_t list)
         return do_mount();
     if (cmd == 0x82)                            /* GET_TIME: no clock */
         return 0;
-    if (cmd == PD_SETATTR)
-        return pd.mounted ? do_setattr() : E_IO;
+    if (cmd == PD_SETATTR || cmd == PD_LINK || cmd == PD_STATFS) {
+        if (!pd.mounted)
+            return E_IO;
+        return cmd == PD_LINK ? do_link()
+               : cmd == PD_STATFS ? do_statfs() : do_setattr();
+    }
     if (cmd == 0x80 || cmd == 0x81)             /* READ/WRITE_BLOCK */
         return E_NODEV;
     if (cmd < 0xC0 || cmd > 0xD1)

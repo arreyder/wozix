@@ -8,8 +8,9 @@
  *
  * Differences from ProDOS that callers can see:
  *  - SET_MARK past EOF is allowed (POSIX lseek); a later WRITE leaves a hole.
- *  - a directory reads as synthesized ProDOS directory blocks; names keep
- *    their case and are cut at 15 characters.
+ *  - a directory reads as synthesized ProDOS directory blocks; names are
+ *    verbatim (each entry's case word is marked valid with no bits set) and
+ *    cut at 15 characters.
  *  - there is no clock: SET_FILE_INFO and CREATE do not write dates.
  *  - aux_type is the inode's group id (the a2minix convention); file_type is
  *    $0F for a directory, $06 for an executable file, else $04.
@@ -27,6 +28,12 @@
 /* private: the kernel's SETATTR syscall (octal chmod, chown): parms = count 6,
  * path, mask (1 mode, 2 uid, 4 gid, 8 mtime), mode, uid, gid, mtime (u32) */
 #define PD_SETATTR 0xD8
+/* private: hard link (parms = count 2, old path, new path) and statfs
+ * (count 2, path, address for the 24-byte block: total, free, inodes, free
+ * inodes as u32, block size, state as u16, first data zone u32) */
+#define PD_LINK    0xDA
+#define PD_STATFS  0xDB
+#define PD_STATFS_LEN 24
 
 typedef struct {
     uint16_t ino;               /* 0 = free */

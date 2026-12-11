@@ -192,6 +192,7 @@ static int listdir(const char *path, char *names, int *blocks)
             continue;
         strncat(names, (char *)e + 1, e[0] & 15);
         strcat(names, " ");
+        CHECK(e[0x1D] == 0x80 && !e[0x1C], "case word: verbatim");
         n++;
     }
     CHECK(io(0xCA, ref, BUF, 512, &done) == 0x4C && !done, "directory EOF");
@@ -356,6 +357,39 @@ int main(int argc, char **argv)
     CHECK(pd_call(PD_SETATTR, PARMS) == 0x46, "SETATTR on a missing file");
     mainm[PARMS] = 5;
     CHECK(pd_call(PD_SETATTR, PARMS) == 0x04, "SETATTR parameter count");
+
+    /* hard link and statfs by path */
+    memset(mainm + PARMS, 0, 8);
+    mainm[PARMS] = 2;
+    p16(PARMS + 1, PATH1);
+    p16(PARMS + 3, PATH2);
+    pstr(PATH1, "/etc/motd");
+    pstr(PATH2, "/tmp/motd2");
+    CHECK(pd_call(PD_LINK, PARMS) == 0, "LINK");
+    CHECK(pd_call(PD_LINK, PARMS) == 0x47, "LINK over an existing name");
+    {
+        uint16_t i1 = 0, i2 = 0;
+        mx_inode_t st;
+
+        CHECK(mx_lookup(&pd.fs, "/etc/motd", &i1, &st) == MX_OK &&
+              mx_lookup(&pd.fs, "/tmp/motd2", &i2, &st) == MX_OK &&
+              i1 == i2 && st.nlinks == 2, "one inode, two names");
+    }
+    CHECK(mli_path(0xC1, 1, "/tmp/motd2") == 0, "drop the second name");
+    memset(mainm + PARMS, 0, 8);
+    mainm[PARMS] = 2;
+    p16(PARMS + 1, PATH1);
+    p16(PARMS + 3, BUF);
+    pstr(PATH1, "/tmp");
+    memset(mainm + BUF, 0xEE, 32);
+    CHECK(pd_call(PD_STATFS, PARMS) == 0, "STATFS");
+    CHECK((g16(BUF) | (uint32_t)g16(BUF + 2) << 16) == 4096 &&
+          (g16(BUF + 4) | (uint32_t)g16(BUF + 6) << 16) < 4096 &&
+          g16(BUF + 8) == 256 && g16(BUF + 16) == 1024 &&
+          mainm[BUF + 24] == 0xEE, "statfs block: %u blocks, %u free, %u B",
+          g16(BUF), g16(BUF + 4), g16(BUF + 16));
+    pstr(PATH1, "/nope");
+    CHECK(pd_call(PD_STATFS, PARMS) == 0x46, "STATFS of a missing path");
 
     /* directories */
     n = listdir("/etc", names, &blocks);

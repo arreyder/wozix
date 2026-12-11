@@ -64,7 +64,7 @@ echo "== VFS bank: pdos.c on the pinned Minix library =="
     "$L/mos-common-clang" -mcpu=mos65c02 -c "$V/b59p1.s" -o b59p1.o
     "$L/mos-common-clang" -mcpu=mos65c02 -c "$V/b59stub.s" -o b59stub.o
     "$L/mos-common-clang" -mcpu=mos65c02 -Oz -flto -nostartfiles -I "$V" \
-        -I "$ROOT/os/maux/direct" -T "$V/bank59_raw.ld" -L "$V" \
+        -I "$ROOT/os/maux/direct" -T "$ROOT/os/maux/direct/b59.ld" -L "$V" \
         -Wl,--gc-sections -Wl,-Map=b59.map -o b59.bin \
         "$ROOT/os/maux/direct/b59_direct.c" "$ROOT/os/maux/direct/pdos.c" \
         "$V/minix_rw.c" "$V/minix_ro.c" b59stub.o b59p1.o \

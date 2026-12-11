@@ -18,15 +18,16 @@ at the ring's high water (in the interrupt handler) and rises when a read
 drains it; transmit raises it for one byte at a time.
 ---
  inc/direct.equ       |   4 +
- src/kernel/loopseg.s | 109 +++----------
- src/kernel/procdev.s | 117 ++++----------
- src/kernel/procmli.s |  55 +------
+ src/bin/bye.s        |   4 +-
+ src/kernel/loopseg.s | 109 +++---------
+ src/kernel/procdev.s | 232 ++++++++++---------------
+ src/kernel/procmli.s |  55 +-----
  src/kernel/procnet.s |  14 +-
  src/kernel/ser.s     |  68 +++++++-
- src/kernel/vroot.s   | 122 ++------------
+ src/kernel/vroot.s   | 122 +------------
  src/test/playtest.s  |   1 +
- src/test/playtestb.s | 378 +------------------------------------------
- 9 files changed, 148 insertions(+), 720 deletions(-)
+ src/test/playtestb.s | 401 ++-----------------------------------------
+ 10 files changed, 225 insertions(+), 785 deletions(-)
  create mode 100644 inc/direct.equ
 
 diff --git a/inc/direct.equ b/inc/direct.equ
@@ -39,6 +40,28 @@ index 0000000..8c66e2b
 +*-- (os/maux/direct in apple2-lab). A2-879.
 +DV_REBOOT   equ   $101C     ;resident glue: reboot through the card
 +DV_BOOTMSG  equ   $A803     ;__init: print the boot messages
+diff --git a/src/bin/bye.s b/src/bin/bye.s
+index 0edc83b..2615a89 100644
+--- a/src/bin/bye.s
++++ b/src/bin/bye.s
+@@ -473,7 +473,7 @@ USAGE       lda   #<USAGEMSG
+             lda   #2
+             jmp   EXIT
+ 
+-LEAVEMSG    asc   "Leaving maux for ProDOS..."
++LEAVEMSG    asc   "Rebooting..."
+             dfb   $8D,$00
+ BACKMSG     asc   "Welcome back."
+             dfb   $8D,$00
+@@ -498,7 +498,7 @@ LHEXMSG     asc   "error $"
+             dfb   $00
+ LR46        asc   "no such file"
+             dfb   $8D,$00
+-LR52        asc   "not a ProDOS volume"
++LR52        asc   "not a bootable volume"
+             dfb   $8D,$00
+ LRD1        asc   "sparse image (holes below EOF)"
+             dfb   $8D,$00
 diff --git a/src/kernel/loopseg.s b/src/kernel/loopseg.s
 index 31106d5..dd26123 100644
 --- a/src/kernel/loopseg.s
@@ -157,7 +180,7 @@ index 31106d5..dd26123 100644
 +            jmp   PRC_RET_OK_A
 +LP_DEVNM    asc   '/dev'
 diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
-index 0a56f6d..4db8e37 100644
+index 0a56f6d..2755c10 100644
 --- a/src/kernel/procdev.s
 +++ b/src/kernel/procdev.s
 @@ -372,15 +372,8 @@ KSEG_RELOAD
@@ -215,7 +238,145 @@ index 0a56f6d..4db8e37 100644
  CSEG_RN_TRAMP
              lda   K_CUTDONE
              beq   CSEG_REFUSE
-@@ -598,67 +609,8 @@ KSEG_LD3    sta   KL_DESTHI
+@@ -450,78 +461,81 @@ CSEG_REFUSE lda   #ERR_NOSYS
+ * -- PRC_RET_OK_A); or A = errno (jmp PRC_FAIL_A -- engine
+ * -- bytes pass through; non-VFS path is MLIE_NOVOL, bad
+ * -- pcount ERR_INVAL).
+-CSEG_SF     lda   #5                ;MSA block bytes
+-            jsr   PCPI_CALLPARM
+-            bcs   :ret              ;posted
++CSEG_SF     lda   #5                    ;direct: statfs is a call to
++            jsr   PCPI_CALLPARM         ;  the file layer
++            bcs   :ret                  ;posted
+             lda   PRC_PARM
+             cmp   #PCOUNT_MSA
+             bne   :badpc
+-            jsr   PCPY_MLI_RAW      ;path -> slot 0, VIRTUAL
+-            bcs   :ret              ;posted
+-            jsr   SF_LK_PROBE       ;mount test (or / fallback)
+-            bcs   :ret              ;not ours: NOVOL posted
+-            beq   :ret              ;STAT posted: keep it
+-            lda   PRC_PARM+MSA_OUT  ;user outbuf -> K_CPY_PROC
+-            sta   K_CPY_PROC
++            lda   PRC_PARM+MSA_OUT      ;the user's 24-byte block
++            sta   PRC_PARM+6
+             lda   PRC_PARM+MSA_OUT+1
+-            sta   K_CPY_PROC+1
+-            lda   #<PMLI_XFER_BUF   ;stage in MAIN (copy hooks
+-            sta   VREQ+4             ;target Main only: A2-754)
++            sta   PRC_PARM+7
++            jsr   PCPY_MLI_PATH         ;path -> slot 0
++            bcs   :ret                  ;posted
++            lda   #<PRC_PATHBUF
++            sta   PRC_PARM+1
++            lda   #>PRC_PATHBUF
++            sta   PRC_PARM+2
++            lda   #<PMLI_XFER_BUF       ;staged in Main
++            sta   PRC_PARM+3
+             lda   #>PMLI_XFER_BUF
+-            sta   VREQ+5
+-            lda   #$10              ;VFS_STATFS
+-            sta   VREQ
+-            jsr   VFS_GO
+-            bne   :fail             ;A/Z = error (0019 contract)
+-            lda   #24               ;statfs block bytes
+-            sta   K_CPY_LEN
++            sta   PRC_PARM+4
++            inc   K_NOSWITCH
++            cli
++            jsr   MLI
++            dfb   $DB                   ;pdos.h PD_STATFS
++            da    PRC_PARM
++            sei
++            stz   K_NOSWITCH
++            bcs   :fail
++            lda   PRC_PARM+6
++            sta   K_CPY_PROC
++            lda   PRC_PARM+7
++            sta   K_CPY_PROC+1
+             lda   #<PMLI_XFER_BUF
+             sta   K_CPY_MAIN
+             lda   #>PMLI_XFER_BUF
+             sta   K_CPY_MAIN+1
+-            jsr   COPYOUT_ENTRY     ;len/dst fixed-valid
++            lda   #24
++            sta   K_CPY_LEN
++            jsr   COPYOUT_ENTRY
+             jmp   PRC_RET_OK_A
+-:fail       bra   SF_LK_FAIL
+-:badvfs     bra   SF_LK_BADVFS
+-:badpc      bra   SF_LK_BADPC
++:fail       jmp   PRC_RET_MLI_A
++:badpc      lda   #ERR_INVAL
++            jmp   PRC_FAIL_A
+ :ret        rts
+ 
+-* -- CSEG_LK -- SYS_VLINK (35): VFS-native hard link (old
+-* -- and new Minix paths, Bank-59 VFS_LINK $11 -- old must
+-* -- exist, new must not). IN: A/X = 6-byte MLK parm block
+-* -- (sc.proc.equ: pcount, old, new -- MLI-RENAME-shaped,
+-* -- so both PCPY slot copies work unmodified). Probe order
+-* -- matches CSEG_RN (new first, stashed past the block;
+-* -- old lands in VREQ+2 = MXM_PTR1, new to MXM_PTR2 --
+-* -- the engine takes OLD in PTR1, NEW in PTR2).
+-CSEG_LK     lda   #6                ;MLK block bytes
++CSEG_LK     lda   #5                    ;direct: link(old, new)
+             jsr   PCPI_CALLPARM
+-            bcs   :ret              ;posted
++            bcs   :ret                  ;posted
+             lda   PRC_PARM
+             cmp   #PCOUNT_MLK
+-            bne   SF_LK_BADPC
+-            jsr   PCPY_NEW_RAW      ;new -> slot 1, VIRTUAL
+-            bcs   :ret              ;posted
+-            jsr   SF_LK_PROBE       ;new ptr -> VREQ+2
+-            lda   VREQ+2
+-            sta   PRC_PARM+6        ;stash new past the block
+-            lda   VREQ+3
+-            sta   PRC_PARM+7
+-            jsr   PCPY_MLI_RAW      ;old -> slot 0, VIRTUAL
+-            bcs   :ret              ;posted
+-            jsr   SF_LK_PROBE       ;old -> MXM_PTR1
+-            lda   PRC_PARM+6
+-            sta   VREQ+12           ;new -> MXM_PTR2
+-            lda   PRC_PARM+7
+-            sta   VREQ+13
+-            lda   #$11              ;VFS_LINK
+-            sta   VREQ
+-            jsr   VFS_GO
+-            bne   SF_LK_FAIL      ;A/Z = error (0019 contract)
+-            jmp   PRC_RET_OK_A
++            bne   :badpc
++            jsr   PCPY_NEW_RAW          ;new -> slot 1
++            bcs   :ret                  ;posted
++            jsr   PCPY_MLI_RAW          ;old -> slot 0
++            bcs   :ret                  ;posted
++            lda   #<PRC_PATHBUF
++            sta   PRC_PARM+MLK_OLD
++            lda   #>PRC_PATHBUF
++            sta   PRC_PARM+MLK_OLD+1
++            lda   #<PRC_PATHBUF+PRC_PATH2OFF
++            sta   PRC_PARM+MLK_NEW
++            lda   #>PRC_PATHBUF+PRC_PATH2OFF
++            sta   PRC_PARM+MLK_NEW+1
++            inc   K_NOSWITCH
++            cli
++            jsr   MLI
++            dfb   $DA                   ;pdos.h PD_LINK
++            da    PRC_PARM
++            sei
++            stz   K_NOSWITCH
++            jmp   PRC_RET_MLI_A
++:badpc      lda   #ERR_INVAL
++            jmp   PRC_FAIL_A
+ :ret        rts
+-* -- shared SF/LK error tails (A2-754; SF bras here). AFTER
+-* -- :ret so LK's local scope above stays intact.
++
+ SF_LK_FAIL  jmp   PRC_FAIL_A
+ SF_LK_BADVFS lda  #MLIE_NOVOL       ;no VFS mount serves it
+             jmp   PRC_FAIL_A
+@@ -598,67 +612,8 @@ KSEG_LD3    sta   KL_DESTHI
  * zeroed by the time PRC_INIT reaches this call, so PRC_ALLC_IBF
  * (inside KSEG_LOAD's own PMLI_OPN_CALL bracket) is safe here.
  *---------------------------------------------------------------
@@ -285,7 +446,7 @@ index 0a56f6d..4db8e37 100644
  K_VFSVEC    da    VFS_NO
  K_VFSERR    dfb   0
  VFS_NO      sec
-@@ -1003,18 +955,9 @@ PC_SLOT     ds    1                ;0 create / 65 rename
+@@ -1003,18 +958,9 @@ PC_SLOT     ds    1                ;0 create / 65 rename
  PC_ENT      ds    1                ;1-based entry no. (FCB+6)
  PC_DIR      ds    1                ;0 = the entry is a directory
  
@@ -689,7 +850,7 @@ index 9fc78c1..389adac 100644
              put   ../../inc/sched.zp.equ
              put   ../../inc/bankprobe.equ
 diff --git a/src/test/playtestb.s b/src/test/playtestb.s
-index ad8c4b0..aff9a23 100644
+index ad8c4b0..66ce35c 100644
 --- a/src/test/playtestb.s
 +++ b/src/test/playtestb.s
 @@ -215,9 +215,9 @@ ENTRY       sei
@@ -899,7 +1060,51 @@ index ad8c4b0..aff9a23 100644
  IDLE_PROC
              bra   IDLE_PROC
  IDLE_PROC_LEN equ   *-IDLE_PROC
-@@ -981,197 +803,3 @@ PAR_PROC_LEN equ *-PARENT_PROC
+@@ -495,9 +317,14 @@ PARENT_PROC bra   PT_EQHOP
+ *-- entry at PARENT_PROC; the placement keeps every *_LEN
+ *-- equ defined before its immediate use (S9 EQU burn-down
+ *-- 2026-08-29).
+-SHBIN_PTH_TXT
+-            asc   "/bin/sh"
+-SHBIN_PTH_LEN equ *-SHBIN_PTH_TXT
++SHBIN_PTH_TXT                          ;direct: msh is the login
++            asc   "/bin/msh"           ;  shell (__init shortens it
++SHBIN_PTH_LEN equ *-SHBIN_PTH_TXT      ;  to sh if there is none)
++ENV_HOME    asc   "HOME=/root"
++            dfb   0
++ENV_PATH    asc   "PATH=/bin"
++            dfb   0
++ENVP_ARR    da    ENV_HOME,ENV_PATH,0  ;init's environment
+ RCPTH_TXT
+             dfb   7              ;MLI length byte, then the name
+             asc   "/etc/rc"
+@@ -625,8 +452,10 @@ SPAWN_SH    lda   #<SH_ARG0
+             sta   SPAWN_PARM+3
+             stz   SPAWN_PARM+4
+             stz   SPAWN_PARM+5
+-            stz   SPAWN_PARM+6           ;NULL envp
+-            stz   SPAWN_PARM+7
++            lda   #<ENVP_ARR
++            sta   SPAWN_PARM+6
++            lda   #>ENVP_ARR
++            sta   SPAWN_PARM+7
+             lda   #<SPAWN_PARM
+             ldx   #>SPAWN_PARM
+             ldy   #SYS_SPAWN
+@@ -718,8 +547,10 @@ INIT_RC     ldx   #0
+             sta   SPAWN_PARM+3
+             stz   SPAWN_PARM+4
+             stz   SPAWN_PARM+5
+-            stz   SPAWN_PARM+6
+-            stz   SPAWN_PARM+7
++            lda   #<ENVP_ARR
++            sta   SPAWN_PARM+6
++            lda   #>ENVP_ARR
++            sta   SPAWN_PARM+7
+             lda   #<SPAWN_PARM
+             ldx   #>SPAWN_PARM
+             ldy   #SYS_SPAWN
+@@ -981,197 +812,3 @@ PAR_PROC_LEN equ *-PARENT_PROC
  * carries all 24 rows now (2026-09-03 row-0 reclaim), so this no
  * longer has to dodge a reserved row 0.
  *---------------------------------------------------------------
