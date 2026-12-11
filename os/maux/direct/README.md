@@ -6,6 +6,8 @@ No ProDOS code is on the volume or in memory.
     os/maux/build.sh patched            # once
     scripts/build-direct-minix-image.sh [--out FILE] [--cmdline "..."]
     scripts/test-direct-minix.sh        # HOST tests
+    scripts/build-direct-workstation-image.sh   # the card with everything
+    scripts/test-direct-workstation.sh  # HOST tests of it
 
 **Needs:** 65C02, at least 61 RamWorks banks (4 MB in practice), a SmartPort
 card, and **a mouse card or Mockingboard**: without a timer the keyboard is
@@ -27,33 +29,45 @@ inodes; `lseek` is `SET_MARK`; paths are Minix paths from `/`.
 | `kernel/` | maux patch, applied to a private copy of the patched tree |
 | `vfs/` | fixes to the pinned Minix VFS, for this build only |
 
+## The workstation card (A2-882)
+
+`build/disks/maux-direct-workstation.hdv`, 16 MiB, `play-maux.sh minix-root`:
+the release tools, the 83 lab tools and the classic //e tools (168 programs),
+manual pages, `/root`. It boots to `/bin/msh` (TAB completes) with
+`HOME=/root`, `PATH=/bin`; `/etc/rc` clears `/tmp`, runs `service boot` from
+`/etc/rc.conf` and shows `/etc/motd`. Init uses `/bin/sh` where there is no
+`msh`.
+
+The lab tools parse and write plain `LF` text; `msh` redirections and the
+release tools use maux text (high bit, `CR`). So `cat` of a lab config file
+(`/etc/passwd`, `rc.conf`) shows without carriage returns.
+
 ## Memory
 
 | where | what |
 |---|---|
 | main `$1000-$126F` | resident glue (768 B reserved) |
 | main `$1300-$1AFF` | LSEG, as before |
-| main `$2000-$A4A0` | flat kernel, 33,953 B (ProDOS build: 34,811) |
+| main `$2000-$A4DA` | flat kernel, 34,011 B (ProDOS build: 34,811) |
 | main `$A800-$B3FF` | `__init`; the io_buffer pool afterwards |
 | main `$B400-$BFFF` | KSEG staging, gone after boot |
 | main `$BF00-$BFFF` | the global page the kernel expects, built by `__init` |
 | LC bank 2 `$D400-$DFFF` | KSEG, as before |
 | LC bank 1 `$D000-$DFFF`, bank 2 `$D000-$D3FF`, `$E000-$FEFF` | ProDOS's, now **free (about 13 KB), not yet used** |
-| aux bank 59 | Minix library and `pdos.c`; under 300 B free |
+| aux bank 59 | Minix library and `pdos.c` (own link script, `b59.ld`) |
 
 ## Differences from the ProDOS system
 
-- `df` prints no rows: it lists volumes under `/mnt`, and there are none.
-- `ln` (hard link) is refused. `chown` has no tool.
+- The release `df` lists volumes under `/mnt`, and there are none; `df PATH`
+  and the lab `df` work.
 - There is no clock: new files carry no date.
 - Directory listings show names up to 15 characters.
 - `SET_MARK` past end of file is allowed (POSIX).
 - No block devices through `/dev/sNdM`, no loop mounts, no `cutover`.
 - `console=serial` copies the boot messages to the SSC at `baud=`; the shell
   stays on the screen.
-- `bye` closes files and cold-starts through the reset vector. The `bye`
-  program still says "for ProDOS".
-- The boot log is in `/var/log/dmesg` (`cat` it; there is no `dmesg` command).
+- `bye` closes files and cold-starts through the reset vector.
+- The boot log is in `/var/log/dmesg` (the lab `dmesg` reads it).
 
 ## RTS/CTS
 
