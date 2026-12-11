@@ -87,7 +87,9 @@ go build -o "$A2MINIX" ./cmd/a2minix >>"$LOG" 2>&1 || die "a2minix build failed 
 TOTAL=0
 for t in $TOOLS; do
     [ -f "$ROOT/apps/maux/$t.c" ] || die "no source for tool $t"
-    stage_make "bin/maux-llvm/$t.bin" >>"$LOG" 2>&1 || die "tool build failed: $t (see $LOG)"
+done
+stage_make_tools $TOOLS >>"$LOG" 2>&1 || die "tool build failed (see $LOG)"
+for t in $TOOLS; do
     TOTAL=$((TOTAL + $(stat -c%s "$ROOT/build/bin/maux-llvm/$t.bin")))
 done
 say "  tools built: $TOTAL bytes total"

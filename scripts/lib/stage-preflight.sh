@@ -134,6 +134,7 @@ stage_preflight_seed_cache() {
 #   A2-640: -C into the root first, so an off-cwd caller cannot silently
 #   no-op: without a makefile GNU make treats an existing absolute target
 #   as up to date and the script would then validate stale binaries.
+#   A2-872: runs -j$(nproc); A2_MAKE_JOBS overrides.
 stage_make() {
     [ -n "${STAGE_PREFLIGHT_ROOT:-}" ] || {
         echo "stage-preflight: call stage_preflight_env first" >&2
@@ -141,5 +142,28 @@ stage_make() {
     }
     _sp_target=$1
     shift
-    make -C "$STAGE_PREFLIGHT_ROOT" "$STAGE_PREFLIGHT_ROOT/build/$_sp_target" "$@"
+    make -C "$STAGE_PREFLIGHT_ROOT" -j"$(stage_jobs)" \
+        "$STAGE_PREFLIGHT_ROOT/build/$_sp_target" "$@"
+}
+
+# stage_jobs -- parallel make width (A2-872).
+stage_jobs() { echo "${A2_MAKE_JOBS:-$(nproc 2>/dev/null || echo 1)}"; }
+
+# stage_make_tools NAME...
+#   Builds build/bin/maux-llvm/NAME.bin for every NAME in one parallel make,
+#   after the SDK archive and crt0 every link reads. Fails if any tool fails.
+stage_make_tools() {
+    [ -n "${STAGE_PREFLIGHT_ROOT:-}" ] || {
+        echo "stage-preflight: call stage_preflight_env first" >&2
+        return 1
+    }
+    [ $# -gt 0 ] || { echo "stage-preflight: no tools named" >&2; return 1; }
+    make -C "$STAGE_PREFLIGHT_ROOT" -j"$(stage_jobs)" -Otarget \
+        "$STAGE_PREFLIGHT_ROOT/build/sdk/maux/libmaux.a" \
+        "$STAGE_PREFLIGHT_ROOT/build/sdk/maux/crt0.o" || return 1
+    for _sp_t in "$@"; do   # names -> absolute targets, in place
+        set -- "$@" "$STAGE_PREFLIGHT_ROOT/build/bin/maux-llvm/$_sp_t.bin"
+        shift
+    done
+    make -C "$STAGE_PREFLIGHT_ROOT" -j"$(stage_jobs)" -Otarget "$@"
 }

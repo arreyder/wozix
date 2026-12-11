@@ -177,9 +177,14 @@ say "  unit1: $UNIT1 $(stat -c %s "$UNIT1") B"
 
 say "== 5. tools + etc into unit 1 BIN/ =="
 MISSING=""
+PRESENT=""
 for t in $TOOLS; do
-    if [ ! -f "$ROOT/apps/maux/$t.c" ]; then MISSING="$MISSING $t"; continue; fi
-    stage_make "bin/maux-llvm/$t.bin" >>"$LOG" 2>&1
+    if [ -f "$ROOT/apps/maux/$t.c" ]; then PRESENT="$PRESENT $t"
+    else MISSING="$MISSING $t"; fi
+done
+# A2-872: compile in parallel; the imports below stay serial (one image).
+stage_make_tools $PRESENT >>"$LOG" 2>&1
+for t in $PRESENT; do
     BIN="$ROOT/build/bin/maux-llvm/$t.bin"
     "$ACX" import -f -d "$UNIT1" --raw -t BIN -a 0x0800 --dir=BIN -n "$(echo "$t" | tr a-z A-Z)" "$BIN" >/dev/null
     say "  BIN/$(echo "$t" | tr a-z A-Z): $(stat -c %s "$BIN") B sha256 $(sha256sum "$BIN" | cut -d' ' -f1)"
