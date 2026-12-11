@@ -164,6 +164,19 @@ fi
 cp -f "$MINIX_ROOT_IMG" "$UNIT2"
 chmod u+w "$UNIT2"
 say "  unit 2 base: $MINIX_ROOT_IMG sha256 $(sha256sum "$MINIX_ROOT_IMG" | cut -d' ' -f1)"
+# A2-795: the post-cutover script runs under the lab msh on the Minix
+# root; overwrite the A2-729 image's msh with this tree's pinned build
+# so the split smoke's msh idiom (functions, $((...)), slurp) is the
+# one that executes post-switch. A2-841: stage the msh FIRST -- the
+# image is nearly full, and a2minix put's post-op fsck corrupts the
+# image when a large file lands after the extra tools.
+if [[ -n $MSH_BIN ]]; then
+    [[ -f $MSH_BIN ]] || { say "  FAIL: MSH_BIN=$MSH_BIN not found"; exit 1; }
+    "$A2MINIX" rm "$UNIT2" "/bin/msh" >>"$LOG" 2>&1 || true
+    "$A2MINIX" put "$UNIT2" "$MSH_BIN" "/bin/msh" --mode 0755 >>"$LOG" 2>&1 ||
+        { say "  FAIL: staging /bin/msh into unit 2"; exit 1; }
+    say "  unit 2 /bin/msh <- MSH_BIN ($(stat -c %s "$MSH_BIN") B sha256 $(sha256sum "$MSH_BIN" | cut -c1-16))"
+fi
 # A2-746/A2-795: the A2-729 root image carries the 83-tool card set
 # only, and the post-cutover steps run cat/mv/rm/echo (and make when
 # SELFMAKE=1) -- none of which are in that set. Stage them from the
@@ -185,17 +198,6 @@ if [[ -n $MINIX_EXTRA_TOOLS ]]; then
             { say "  FAIL: staging /bin/$t into unit 2"; exit 1; }
         say "  unit 2 extra tool: /bin/$t <- $MINIX_TOOL_PO BIN/$TU $(sha256sum "$OUT/x-$t.bin" | cut -c1-16)"
     done
-fi
-# A2-795: the post-cutover script runs under the lab msh on the Minix
-# root; overwrite the A2-729 image's msh with this tree's pinned build
-# so the split smoke's msh idiom (functions, $((...)), slurp) is the
-# one that executes post-switch.
-if [[ -n $MSH_BIN ]]; then
-    [[ -f $MSH_BIN ]] || { say "  FAIL: MSH_BIN=$MSH_BIN not found"; exit 1; }
-    "$A2MINIX" rm "$UNIT2" "/bin/msh" >>"$LOG" 2>&1 || true
-    "$A2MINIX" put "$UNIT2" "$MSH_BIN" "/bin/msh" --mode 0755 >>"$LOG" 2>&1 ||
-        { say "  FAIL: staging /bin/msh into unit 2"; exit 1; }
-    say "  unit 2 /bin/msh <- MSH_BIN ($(stat -c %s "$MSH_BIN") B sha256 $(sha256sum "$MSH_BIN" | cut -c1-16))"
 fi
 U2BYTES=$(stat -c %s "$UNIT2")
 U2SHA=$(sha256sum "$UNIT2" | cut -d' ' -f1)
