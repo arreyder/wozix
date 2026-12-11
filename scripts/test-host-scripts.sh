@@ -88,6 +88,8 @@ echo "== host-scripts: a2boot Direct Minix Boot (A2-878) =="
 bash scripts/test-a2boot.sh
 echo "== host-scripts: ProDOS-free maux kernel (A2-879) =="
 bash scripts/test-direct-minix.sh
+echo "== host-scripts: msh TAB and size (A2-882) =="
+bash scripts/test-msh.sh
 echo "== host-scripts: classic //e tools (A2-876) =="
 sh scripts/test-classic-tools.sh
 echo "== host-scripts: lab hygiene (A2-875) =="

@@ -333,12 +333,17 @@ static NOINLINE void dir_walk(const char *dir, void (*cb)(const char *name))
     if (read(fd, blk, 512) != 512 || (blk[4] & 0xF0) < 0xE0) { free(blk); close(fd); return; }
     entlen = blk[0x23]; epb = blk[0x24]; fcnt = (u16)(blk[0x25] | ((u16)blk[0x26] << 8)); slot = 1;
     while (seen < fcnt) {
-        static char dnm[16]; u8 *e, n, i;
+        static char dnm[16]; u8 *e, n, i; u16 cm;
         if (slot >= epb) { if (read(fd, blk, 512) != 512) break; slot = 0; }
         e = blk + 4 + (u16)slot * entlen; ++slot;
         if (!(e[0] & 0xF0)) continue;
         ++seen; n = (u8)(e[0] & 0x0F);
-        for (i = 0; i < n; ++i) { char c = (char)(e[1 + i] & 0x7F); dnm[i] = (c >= 'A' && c <= 'Z') ? (char)(c | 0x20) : c; }
+        /* GS/OS case word (bytes $1C/$1D): bit 15 = valid, then one bit per
+         * character, set = lower case. Without it a name is ProDOS upper case
+         * and is folded; a Minix directory sets it with no bits (verbatim). */
+        cm = (u16)(e[0x1C] | ((u16)e[0x1D] << 8));
+        if (!(cm & 0x8000)) cm = 0xFFFF;
+        for (i = 0; i < n; ++i) { char c = (char)(e[1 + i] & 0x7F); cm <<= 1; dnm[i] = ((cm & 0x8000) && c >= 'A' && c <= 'Z') ? (char)(c | 0x20) : c; }
         dnm[n] = 0; cb(dnm);
     }
     free(blk); close(fd);
@@ -1681,8 +1686,52 @@ static LC_CODE void hist_add(const char *ln)
     hist[hcnt++] = xstrdup(ln);
 }
 
-/* A2-837: TAB completion (tab_cb/tctx) removed for BIN+LC budget;
- * history arrows and line editing remain. TAB is now ignored. */
+/* TAB completion (A2-882): glob "word*" -- a first word with no '/' under
+ * /bin -- and type in what all matches share. glob_field sorts, so that is the
+ * common prefix of the first and last. A full match list (MAX_ARGS) may be a
+ * truncated one, so it completes nothing. */
+/* append a string to the edit line and echo it */
+static NOINLINE void ed_type(const char *a)
+{
+    u8 n = (u8)strlen(a);
+    if (ed_len + n >= MAX_LINE) return;
+    strcpy(line_buf + ed_len, a); outn(1, a, n); ed_len += n;
+}
+
+/* The match list uses the top half of the expansion buffer, which is idle
+ * while a line is typed: no bss, and bss comes out of the heap. The word to
+ * complete therefore has to fit below it. */
+#ifdef MSH_HOST
+static char *TABV[MAX_ARGS + 1];
+#else
+#define TABV ((char **)(void *)(fbuf + 128))
+#endif
+#ifndef MSH_HOST
+_Static_assert(128 + (MAX_ARGS + 1) * sizeof(char *) <= sizeof fbuf, "TABV");
+#endif
+static int tabc;
+static NOINLINE void tab_complete(void)
+{
+    static u8 st, n;                    /* static: much smaller 6502 code */
+    char *a, *z;
+
+    if (ed_len > 120) return;
+    st = ed_len; n = 0;
+    while (st && line_buf[st - 1] != ' ') --st;
+    if (!st && !strchr(line_buf, '/')) { strcpy(fbuf, "/bin/"); n = 5; }
+    strcpy(fbuf + n, line_buf + st);
+    n = (u8)strlen(fbuf);
+    fbuf[n] = '*'; fbuf[n + 1] = 0;
+    tabc = 0;
+    glob_field(fbuf, TABV, &tabc);
+    if (tabc < MAX_ARGS && strcmp(TABV[0], fbuf)) {     /* itself: no match */
+        a = TABV[0] + n; z = TABV[tabc - 1] + n;
+        while (*a && *a == *z) { ++a; ++z; }
+        *a = 0;
+        ed_type(TABV[0] + n);
+    }
+    while (tabc) free(TABV[--tabc]);
+}
 
 #ifdef MSH_HOST
 static struct termios saved_t;
@@ -1720,14 +1769,19 @@ static LC_CODE int read_line_ed(const char *pr)
         if (c == '\r' || c == '\n') { outn(1, "\n", 1); break; }
         if (c == 4 && !ed_len) { tty_raw(0); return -1; }
         if (c == 3) { outn(1, "^C\n", 3); ed_len = 0; line_buf[0] = 0; break; }
-        if (c == 8 || c == 127) {
+        if (c == '\t') {
+            tab_complete();
+        } else if (c == 8 || c == 127) {
             if (ed_len) { line_buf[--ed_len] = 0; ed_erase(1); }
         } else if (c == 21) { ed_erase(ed_len); ed_len = 0; line_buf[0] = 0; }
         else if (c == 27) {
             char s1, s2;
             if (read(0, &s1, 1) <= 0 || s1 != '[' || read(0, &s2, 1) <= 0) continue;
-            if (s2 == 'A' && hi > 0) { ed_erase(ed_len); strcpy(line_buf, hist[--hi]); ed_len = (u8)strlen(line_buf); outn(1, line_buf, ed_len); }
-            else if (s2 == 'B' && hi < hcnt) { ed_erase(ed_len); strcpy(line_buf, ++hi < hcnt ? hist[hi] : ""); ed_len = (u8)strlen(line_buf); outn(1, line_buf, ed_len); }
+            if (s2 == 'A' && hi > 0) --hi;
+            else if (s2 == 'B' && hi < hcnt) ++hi;
+            else continue;
+            ed_erase(ed_len); ed_len = 0; line_buf[0] = 0;
+            if (hi < hcnt) ed_type(hist[hi]);
         } else if ((u8)c >= 32 && ed_len < MAX_LINE - 1) {
             line_buf[ed_len++] = c; line_buf[ed_len] = 0; outn(1, &c, 1);
         }
