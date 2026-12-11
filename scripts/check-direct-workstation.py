@@ -175,7 +175,7 @@ def interrupt(cmd, what, delay=30000000):
                  '--until', 'END1')
     ls = lines_of(sc)
     check('END1' in ls and '^C' in ls and 'NOPE' not in ls and
-          not any('not found' in l for l in ls), what, sc)
+          not any('not found' in l or 'spawn:' in l for l in ls), what, sc)
     sane(st, sc, what)
 
 
@@ -187,6 +187,15 @@ interrupt('x=$(sleep 3000); echo NO""PE', 'a $( ) it is reading from')
 interrupt('while true; do sleep 3000; done; echo NO""PE',
           'a loop (the line is dropped)')
 interrupt('msh -c "sleep 3000; echo NO""PE"', 'a script, and what it started')
+
+# A2-888: a ^C typed while the program is still being loaded used to be lost
+# (the shell declares its job when the spawn returns; loading from a real card
+# takes seconds -- the MAME run of A2-887 typed its ^C 5 s after Return).
+# 4,000,000 cycles after Return is inside the load of sleep and top.
+interrupt('sleep 3000', 'a ^C while sleep loads', delay=4000000)
+interrupt('top -d 20', 'a ^C while top loads', delay=5000000)
+interrupt('while true; do sleep 3000; done; echo NO""PE',
+          'a ^C while the loop starts sleep', delay=4000000)
 
 print('fork reloads the language card with a seek')
 st, sc = run(IMAGE, *steps('echo $(echo sub)'))

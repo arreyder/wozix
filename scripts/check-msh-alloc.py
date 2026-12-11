@@ -146,7 +146,7 @@ def main() -> int:
         fails.append("source: eval_str SP watermark guard missing")
     # 1c. LC reload self-path (A2-837): fork children reload LC via
     # PATH-resolved find_cmd, never bare /bin/msh (dead post-cutover).
-    if 'find_cmd("msh", lc_self_path)' not in text:
+    if 'find_cmd("msh", cmd_path)' not in text:
         fails.append("source: maux_lc_reload PATH self-resolution missing")
     # 1d. reload may seek (A2-885) but must keep the sequential read+discard
     # for fds that cannot (A2-839: PRC_SETMARK rejects OFT_VFS).

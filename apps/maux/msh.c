@@ -521,10 +521,10 @@ static NOINLINE void maux_lc_reload(void)
      * rc=126) -- and msh_fork reloads LC in EVERY child. PATH is
      * /mnt/MINIX/bin post-cutover, /bin pre-cutover; the sig check
      * below still pins the exact running build. */
-    static char lc_self_path[64];
+    /* cmd_path is free here: nothing live in it survives a fork */
     const char *sp = self_path;
     int fd;
-    if (find_cmd("msh", lc_self_path)) sp = lc_self_path;
+    if (find_cmd("msh", cmd_path)) sp = cmd_path;
     fd = open(sp, O_RDONLY);
     u16 rem = (u16)__maux_lc_size, off = 0;
     u8 *dst = (u8 *)__maux_lc_vma, i;
@@ -535,7 +535,7 @@ static NOINLINE void maux_lc_reload(void)
     u16 skip = (u16)__maux_lc_lma - 0x0800;
     if (fd < 0) _exit(126);
     /* SET_MARK, its parameter block built in fbuf (smaller than a helper) */
-    fbuf[0] = 2; fbuf[1] = (char)fd; fbuf[2] = (char)skip; fbuf[3] = (char)(skip >> 8); fbuf[4] = 0;
+    fbuf[0] = 2; fbuf[1] = (char)fd; *(u16 *)(fbuf + 2) = skip; fbuf[4] = 0;
     if (maux_syscall(0xCE, fbuf) == 0) skip = 0;
     while (skip) {
         int n = read(fd, fbuf, skip > 128 ? 128 : skip);
@@ -955,6 +955,7 @@ static NOINLINE pid_t spawn_ext(const char *path, char **argv, char **envp)
     }
     fd_acts[fd_na] = MAUX_FDACT_END;
     pid = maux_spawn(path, argv, fd_na ? fd_acts : 0, envp);
+    if (pid < 0 && errno == EINTR) returning = 1;   /* ^C while it loaded */
     while (no) close(opened[--no]);
     return pid;
 fail:
@@ -981,7 +982,7 @@ fail:
 static NOINLINE void fg_job(pid_t pid)
 {
 #ifndef MSH_HOST
-    static u8 job[4] = { 1 };
+    static u8 job[4] = { 1 };    /* SYS_TCSETFG parm: count, pid0..2 */
     if (!is_tty) return;
     job[1] = (u8)pid;
     maux_syscall(17, job);
@@ -1354,7 +1355,8 @@ static NOINLINE int exec_simple(char *s, i8 in_pipe, pid_t *pipe_pid)
         pid_t p; build_envp();
         sp_ctx.in_fd = sp_ctx.out_fd = sp_ctx.c1 = -1; sp_ctx.rs = sc->redirs; sp_ctx.nr = sc->nr;
         p = spawn_ext(cmd_path, av, env_tab);
-        rc = p < 0 ? (err2("spawn: ", av[0]), 126) : wait_one(p);
+        rc = p >= 0 ? wait_one(p) : 126;
+        if (p < 0 && !returning) err2("spawn: ", av[0]);
         clean_tmps();
     }
 done:
