@@ -1,0 +1,736 @@
+; direct.s -- the ProDOS-free kernel's glue and __init code (A2-879).
+;
+; VRES ($1000, resident): $BF00 jumps here. An MLI call (JSR $BF00, command,
+; parameter pointer) is passed to pdos.c in the VFS bank, with the serial
+; port's RTS held while the disk masks interrupts.
+; INIT ($A800, run once): what ProDOS and its loaders did -- global page,
+; language-card segment, vectors, the VFS mount -- then the boot messages.
+; The area is the kernel's io_buffer pool, so the code is gone after boot.
+;
+; Entered from a2boot (boot-info block at $0300, see os/maux/a2boot).
+        .setcpu "65C02"
+        .include "vfsp1.inc"
+        .include "spblk.inc"
+        .include "kbind.inc"            ; generated from the kernel listing
+
+        .import vfs_call, vfs_p1_install, vfs_cur_bank, sp_vfs_unit
+        .export COPYOUT_ENTRY
+COPYOUT_ENTRY = K_COPYOUT_ENTRY
+
+PD_MOUNT    = $F0
+MLIPTR      = $48               ; ProDOS's own zero page, which the kernel
+                                ; never uses
+RWBANK      = $C073
+KBD_STRB    = $C010
+
+BI          = $0300
+BI_VERSION  = 4
+BI_CPU      = 6
+BI_MACHINE  = 7
+BI_HW       = 8
+BI_BANKS    = 9
+BI_SLOT     = 10
+BI_UNIT     = 11
+BI_SP_ENTRY = 12
+BI_BLK_ENTRY = 14
+BI_FS_START = 16
+BI_COLS     = 19
+BI_FLAGS    = 20
+BI_BAUDCODE = 21
+BI_BAUD     = 22
+BI_SLOTS    = 26
+BI_SIZE     = 100
+BIF_SINGLE  = $01
+BIF_QUIET   = $02
+BIF_VERBOSE = $04
+BIF_SERIAL  = $08
+
+KSEG_STAGE  = $B400             ; the image places KSEG here
+KSEG_DEST   = $D400
+KSEG_PAGES  = 12
+ENTRY       = $2000
+MIN_BANKS   = 61                ; the VFS lives in bank 59
+
+; ---------------------------------------------------------------- resident
+        .segment "VHDR"
+        jmp dv_mli              ; $1000: from $BF00
+        jmp dv_reboot           ; $1003: inc/direct.equ DV_REBOOT
+
+        .segment "CODE"
+; ProDOS MLI: in  JSR; command; parameter list address
+;             out A = 0 and C = 0, or A = error and C = 1; X, Y, I kept
+dv_mli:
+        php
+        sei
+        stx dv_x
+        sty dv_y
+        pla
+        sta dv_p
+        pla                     ; the JSR's last byte
+        sta MLIPTR
+        clc
+        adc #3                  ; return past the three inline bytes
+        tax
+        pla
+        sta MLIPTR+1
+        adc #0
+        pha
+        phx
+        ldy #1
+        lda (MLIPTR),y
+        sta dv_req
+        iny
+        lda (MLIPTR),y
+        sta dv_req+2
+        iny
+        lda (MLIPTR),y
+        sta dv_req+3
+        lda dv_req
+        cmp #$65                ; QUIT
+        beq dv_reboot
+        lda K_NOSWITCH
+        sta dv_ns
+        inc K_NOSWITCH
+        jsr K_SER_GATE
+        jsr dv_send
+        jsr K_SER_UNGATE
+        lda dv_ns
+        sta K_NOSWITCH
+        ldx dv_x
+        ldy dv_y
+        lda dv_p
+        and #$04
+        bne :+
+        cli
+:       lda dv_err
+        beq :+
+        sec
+        rts
+:       clc
+        rts
+
+; the request in dv_req to the VFS bank. The mailbox is Main $BF10, ProDOS's
+; device vector table, so its four bytes are put back after.
+dv_send:
+        ldx #3
+:       lda $BF10,x
+        sta dv_save,x
+        lda dv_req,x
+        sta $BF10,x
+        dex
+        bpl :-
+        lda K_CURBANK
+        sta vfs_cur_bank
+        jsr vfs_call
+        sta dv_err
+        ldx #3
+:       lda dv_save,x
+        sta $BF10,x
+        dex
+        bpl :-
+        rts
+
+; BYE and QUIT: close the files, then a cold start, which boots the card.
+dv_reboot:
+        sei
+        cld
+        ldx #$FF
+        txs
+        stz RWBANK
+        stz $C008               ; ALTZP off
+        stz $C002               ; RAMRD main
+        stz $C004               ; RAMWRT main
+        lda #$CC                ; CLOSE, every file
+        sta dv_req
+        lda #<dv_all
+        sta dv_req+2
+        lda #>dv_all
+        sta dv_req+3
+        stz vfs_cur_bank
+        stz K_CURBANK
+        jsr dv_send
+        bit $C082               ; ROM
+        stz $03F4               ; not a warm start
+        jmp ($FFFC)
+
+        .segment "DATA"
+dv_req:   .byte 0, 0, 0, 0
+dv_save:  .res 4
+dv_err:   .byte 0
+dv_ns:    .byte 0
+dv_x:     .byte 0
+dv_y:     .byte 0
+dv_p:     .byte 0
+dv_all:   .byte 1, 0            ; CLOSE parameter list: ref 0
+
+; ---------------------------------------------------------------- __init
+        .segment "IHDR"
+        jmp init                ; $A800: the A2K1 entry
+        jmp bootmsg             ; $A803: inc/direct.equ DV_BOOTMSG
+
+        .segment "ICODE"
+init:
+        sei
+        cld
+        ldx #$FF
+        txs
+        ldx #BI_SIZE-1
+:       lda BI,x
+        sta bi,x
+        dex
+        bpl :-
+        lda bi
+        cmp #'A'
+        bne no_bi
+        lda bi+BI_VERSION
+        cmp #1
+        bne no_bi
+        lda bi+BI_BANKS
+        cmp #MIN_BANKS
+        bcc few_banks
+        lda bi+BI_FS_START
+        ora bi+BI_FS_START+1
+        ora bi+BI_FS_START+2
+        bne no_bi
+
+        jsr kseg                ; first: it is staged up to $BFFF
+        jsr global_page
+        jsr vectors
+        jsr vfs_mount
+        jsr console
+        lda bi+BI_FLAGS
+        and #BIF_SINGLE
+        beq :+
+        lda #$60                ; RTS: no /etc/rc
+        sta K_INIT_RC
+:       jmp ENTRY
+
+no_bi:
+        ldx #<m_nobi
+        ldy #>m_nobi
+        bra halt
+few_banks:
+        ldx #<m_banks
+        ldy #>m_banks
+        bra halt
+no_root:
+        ldx #<m_noroot
+        ldy #>m_noroot
+; a message on the last line of the 40-column page, as a2boot leaves it
+halt:   stx MLIPTR
+        sty MLIPTR+1
+        bit $C082
+        sta $C00C               ; 40 columns
+        sta $C000               ; 80STORE off
+        bit $C054               ; page 1
+        ldy #0
+:       lda (MLIPTR),y
+        beq :+
+        ora #$80
+        sta $07D0,y
+        iny
+        bne :-
+:       bra :-
+
+; the ProDOS global page, as far as the kernel reads it
+global_page:
+        ldx #0
+:       stz $BF00,x
+        inx
+        bne :-
+        lda #$4C
+        sta $BF00
+        lda #<$1000
+        sta $BF01
+        lda #>$1000
+        sta $BF02
+        lda #$B2                ; //e, 128K, 80 columns
+        sta $BF98
+        lda bi+BI_SLOT          ; DEVCNT = 0: the one device is the card
+        asl a
+        asl a
+        asl a
+        asl a
+        sta $BF32               ; DEVLST[0] = slot, drive 1
+        lsr a
+        lsr a
+        lsr a
+        tax
+        lda bi+BI_BLK_ENTRY
+        sta $BF10,x             ; DEVADR[slot]
+        lda bi+BI_BLK_ENTRY+1
+        sta $BF11,x
+        rts
+
+; KSEG to language-card bank 2 (the kernel's LCBANK1_RAM)
+kseg:
+        bit $C083
+        bit $C083
+        lda #<KSEG_STAGE
+        sta MLIPTR
+        lda #>KSEG_STAGE
+        sta MLIPTR+1
+        lda #<KSEG_DEST
+        sta MLIPTR+2
+        lda #>KSEG_DEST
+        sta MLIPTR+3
+        ldx #KSEG_PAGES
+        ldy #0
+:       lda (MLIPTR),y
+        sta (MLIPTR+2),y
+        iny
+        bne :-
+        inc MLIPTR+1
+        inc MLIPTR+3
+        dex
+        bne :-
+        bit $C082
+        rts
+
+; IRQs reach the kernel's shim from ROM ($03FE) or from the card ($FFFE);
+; Ctrl-Reset reboots.
+vectors:
+        bit $C083
+        bit $C083
+        lda #<K_MAIN_IRQ_SHIM
+        sta $FFFE
+        sta $03FE
+        lda #>K_MAIN_IRQ_SHIM
+        sta $FFFF
+        sta $03FF
+        bit $C082
+        lda #<dv_reboot
+        sta $03F2
+        lda #>dv_reboot
+        sta $03F3
+        eor #$A5
+        sta $03F4
+        rts
+
+vfs_mount:
+        jsr K_INSTALL_COPY      ; page-1 copy stub, needed below
+        stz vfs_cur_bank
+        jsr vfs_p1_install
+        bcs no_root_far
+        lda bi+BI_SLOT          ; the card a2boot used, not a search
+        sta sp_slot
+        lda bi+BI_SP_ENTRY
+        sta sp_entry
+        lda bi+BI_SP_ENTRY+1
+        sta sp_entry+1
+        lda bi+BI_UNIT
+        sta sp_vfs_unit
+        lda #<$0800             ; SmartPort STATUS: the unit's size
+        sta sp_buf
+        lda #>$0800
+        sta sp_buf+1
+        lda bi+BI_UNIT
+        ldx #0
+        jsr sp_status
+        bcs no_root_far
+        lda $0801
+        sta blocks
+        lda $0802
+        sta blocks+1
+        lda $0803
+        sta blocks+2
+        stz blocks+3
+        lda #PD_MOUNT
+        sta dv_req
+        lda bi+BI_SLOT
+        sta dv_req+1
+        lda #<blocks
+        sta dv_req+2
+        lda #>blocks
+        sta dv_req+3
+        stz K_CURBANK
+        jsr dv_send
+        lda dv_err
+        bne no_root_far
+        rts
+no_root_far:
+        jmp no_root
+
+; 80 or 40 columns: the kernel's own boot flags (PT cells, above the image)
+console:
+        ldx #$17
+:       stz K_PT_HOLD,x
+        dex
+        bpl :-
+        lda bi+BI_COLS
+        cmp #80
+        bne :+
+        lda #$E8
+        sta K_PT_N80
+        lda #$1C
+        sta K_PT_N80+1
+        rts
+:       lda #$F4
+        sta K_PT_F40
+        lda #$0A
+        sta K_PT_F40+1
+        rts
+
+; ------------------------------------------------------------ boot messages
+; Built in a buffer, shown on the console (not with "quiet"), copied to the
+; serial port with console=serial, and kept in /var/log/dmesg.
+bootmsg:
+        phx
+        phy
+        stz len
+        stz len+1
+        lda #<text
+        sta tail+1
+        lda #>text
+        sta tail+2
+        jsr build
+        jsr show
+        jsr keep
+        ply
+        plx
+        rts
+
+; append A (7-bit) to the buffer; $0D ends a line
+emit:
+        ora #$80
+tail:   sta text
+        inc tail+1
+        bne :+
+        inc tail+2
+:       inc len
+        bne :+
+        inc len+1
+:       rts
+
+; append the NUL-terminated string at A/X (lo/hi)
+puts:
+        sta str+1
+        stx str+2
+        ldy #0
+str:    lda $FFFF,y
+        beq :+
+        jsr emit
+        iny
+        bne str
+:       rts
+
+.macro say s
+        lda #<s
+        ldx #>s
+        jsr puts
+.endmacro
+
+; append num (16 bits) in decimal
+putnum:
+        stz seen
+        ldx #0                  ; power index * 2
+@digit: ldy #'0'
+@sub:   sec
+        lda num
+        sbc powers,x
+        pha
+        lda num+1
+        sbc powers+1,x
+        bcc @done
+        sta num+1
+        pla
+        sta num
+        iny
+        bra @sub
+@done:  pla
+        cpy #'0'
+        bne @out
+        bit seen
+        bmi @out
+        cpx #8                  ; the last digit always shows
+        bne @next
+@out:   dec seen
+        tya
+        phx
+        jsr emit
+        plx
+@next:  inx
+        inx
+        cpx #10
+        bne @digit
+        rts
+
+number:                         ; A = low byte, X = high byte
+        sta num
+        stx num+1
+        jmp putnum
+
+build:
+        say m_head
+        say m_cpu
+        lda bi+BI_MACHINE
+        cmp #2
+        bne :+
+        say m_enh
+:       say m_nl
+        ; memory: banks * 64 KiB
+        say m_mem
+        lda bi+BI_BANKS
+        stz num+1
+        ldx #6
+:       asl a
+        rol num+1
+        dex
+        bne :-
+        sta num
+        jsr putnum
+        say m_kib
+        lda bi+BI_BANKS
+        ldx #0
+        jsr number
+        say m_banks2
+        ; slots that hold a card we can name
+        say m_slots
+        ldx #1
+@slot:  lda bi+BI_SLOTS,x
+        beq @none
+        cmp #6
+        bcs @none
+        phx
+        pha
+        lda #' '
+        jsr emit
+        txa
+        ora #'0'
+        jsr emit
+        lda #':'
+        jsr emit
+        pla
+        asl a
+        tax
+        lda kinds-2,x
+        pha
+        lda kinds-1,x
+        tax
+        pla
+        jsr puts
+        plx
+@none:  inx
+        cpx #8
+        bne @slot
+        say m_nl
+        say m_disk
+        lda bi+BI_SLOT
+        ora #'0'
+        jsr emit
+        say m_unit
+        lda bi+BI_UNIT
+        ldx #0
+        jsr number
+        say m_comma
+        lda blocks+1            ; KiB = blocks / 2
+        lsr a
+        tax
+        lda blocks
+        ror a
+        jsr number
+        say m_kibnl
+        say m_root
+        say m_cons
+        lda bi+BI_COLS
+        ldx #0
+        jsr number
+        say m_colsw
+        lda K_SER_PRESENT
+        beq :+
+        say m_serial
+:       lda bi+BI_FLAGS
+        and #BIF_SERIAL
+        beq :+
+        say m_mirror
+        lda bi+BI_BAUD+2        ; 65536 and up: 115200 is the only one
+        bne @fast
+        lda bi+BI_BAUD
+        ldx bi+BI_BAUD+1
+        jsr number
+        bra @baud
+@fast:  say m_115200
+@baud:  say m_baud
+:       lda bi+BI_FLAGS
+        and #BIF_VERBOSE
+        beq :+
+        say m_map
+:       say m_init
+        lda bi+BI_FLAGS
+        and #BIF_SINGLE
+        beq :+
+        say m_single
+:       say m_nl
+        rts
+
+; console and serial
+show:
+        lda bi+BI_FLAGS
+        and #BIF_SERIAL
+        sta mirror
+        beq :+
+        lda K_SER_PRESENT
+        bne :+
+        stz mirror
+:       lda mirror
+        beq :+
+        jsr acia_setup
+:       jsr each
+        rts
+
+each:
+        lda #<text
+        sta rd+1
+        lda #>text
+        sta rd+2
+        lda len
+        sta num
+        lda len+1
+        sta num+1
+ea_next:
+        lda num
+        ora num+1
+        beq ea_done
+rd:     lda text
+        inc rd+1
+        bne :+
+        inc rd+2
+:       pha
+        lda bi+BI_FLAGS
+        and #BIF_QUIET
+        bne ea_quiet
+        pla
+        pha
+        jsr K_TTY_PUT_BYTE
+ea_quiet: pla
+        ldx mirror
+        beq ea_count
+        and #$7F
+        jsr acia_out
+        cmp #$0D
+        bne ea_count
+        lda #$0A
+        jsr acia_out
+ea_count: lda num
+        bne :+
+        dec num+1
+:       dec num
+        bra ea_next
+ea_done:  rts
+
+; the kernel's SSC at 8N1 and the boot baud rate, polled
+acia_setup:
+        ldx K_SER_BASELO
+        stx acs+1
+        stx acc+1
+        stx aco+1
+        inx
+        stx act+1
+        lda bi+BI_BAUDCODE
+        ora #$10                ; internal receiver clock
+acc:    sta $C0FB               ; CONTROL (+3: patched below)
+        lda #$0B                ; DTR, no IRQ, RTS low
+acs:    sta $C0FA               ; COMMAND
+        lda acc+1
+        clc
+        adc #3
+        sta acc+1
+        lda acs+1
+        clc
+        adc #2
+        sta acs+1
+        rts
+acia_out:
+        pha
+act:    lda $C0F9               ; STATUS
+        and #$10                ; TDRE
+        beq act
+        pla
+aco:    sta $C0F8               ; DATA
+        rts
+
+; /var/log/dmesg, through the MLI like any file; no error is fatal
+keep:
+        jsr $BF00
+        .byte $C1               ; remove the last boot's
+        .word p_destroy
+        jsr $BF00
+        .byte $C0
+        .word p_create
+        jsr $BF00
+        .byte $C8
+        .word p_open
+        bcs :+
+        lda p_open+5
+        sta p_write+1
+        sta p_close+1
+        lda len
+        sta p_write+4
+        lda len+1
+        sta p_write+5
+        jsr $BF00
+        .byte $CB
+        .word p_write
+        jsr $BF00
+        .byte $CC
+        .word p_close
+:       rts
+
+        .segment "IDATA"
+powers:   .word 10000, 1000, 100, 10, 1
+kinds:    .word k_sp, k_blk, k_ser, k_mouse, k_other
+k_sp:     .byte "smartport", 0
+k_blk:    .byte "disk", 0
+k_ser:    .byte "serial", 0
+k_mouse:  .byte "mouse", 0
+k_other:  .byte "card", 0
+m_head:   .byte "maux direct boot: kernel from a2boot, no ProDOS", $0D, 0
+m_cpu:    .byte "cpu: 65C02, Apple //e", 0
+m_enh:    .byte " enhanced", 0
+m_mem:    .byte "mem: ", 0
+m_kib:    .byte " KiB aux in ", 0
+m_banks2: .byte " banks, language card", $0D, 0
+m_slots:  .byte "slots:", 0
+m_disk:   .byte "disk: SmartPort slot ", 0
+m_unit:   .byte " unit ", 0
+m_comma:  .byte ", ", 0
+m_kibnl:  .byte " KiB", $0D, 0
+m_root:   .byte "root: minix v2 on /, read-write", $0D, 0
+m_cons:   .byte "console: ", 0
+m_colsw:  .byte " columns", $0D, 0
+m_serial: .byte "serial: slot 2 6551, RTS/CTS in interrupt mode", $0D, 0
+m_mirror: .byte "boot log also on serial at ", 0
+m_115200: .byte "115200", 0
+m_baud:   .byte " baud", $0D, 0
+m_map:    .byte "map: kernel $2000, glue $1000, KSEG LC2 $D400, vfs bank 59", $0D, 0
+m_init:   .byte "init: /bin/sh", 0
+m_single: .byte " (single user)", 0
+m_nl:     .byte $0D, 0
+m_nobi:   .byte "MAUX: NO BOOT INFO", 0
+m_banks:  .byte "MAUX: NEEDS 4 MB RAMWORKS", 0
+m_noroot: .byte "MAUX: CANNOT MOUNT ROOT", 0
+dmesg:    .byte 14, "/var/log/dmesg"
+p_destroy: .byte 1
+          .word dmesg
+p_create:  .byte 7
+          .word dmesg
+          .byte $C3, $04
+          .word 0
+          .byte 1, 0, 0, 0, 0
+p_open:    .byte 3
+          .word dmesg
+          .word $A800           ; io_buffer: unused, but a real address
+          .byte 0
+p_write:   .byte 4, 0
+          .word text
+          .word 0, 0
+p_close:   .byte 1, 0
+
+        .segment "IBSS"
+bi:       .res BI_SIZE
+blocks:   .res 4
+len:      .res 2
+num:      .res 2
+seen:     .res 1
+mirror:   .res 1
+text:     .res 640

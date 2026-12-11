@@ -158,8 +158,9 @@ def build(a):
 
     if os.path.exists(a.out):
         os.remove(a.out)
-    minix('mkfs', '-2', '-n', '30', '-i', '128', '-z', str(a.zones), a.out)
-    for d in ('/boot', '/etc'):
+    minix('mkfs', '-2', '-n', '30', '-i', str(a.inodes), '-z', str(a.zones),
+          a.out)
+    for d in ['/boot', '/etc'] + a.mkdir:
         minix('mkdir', a.out, d)
     # first, while free space is still one run
     minix('put', a.out, a.stage2, '/boot/a2boot', '--mode', '0644')
@@ -171,6 +172,8 @@ def build(a):
             t.write(a.cmdline + '\n')
         minix('put', a.out, t.name, '/boot/cmdline', '--mode', '0644')
         os.remove(t.name)
+    if a.manifest:      # a root file system: hostfile path mode aux
+        minix('import', a.manifest, a.out)
     table = install(a.stage1, a.out)
     minix('fsck', a.out)
     return table
@@ -185,6 +188,9 @@ def main():
     b.add_argument('--old')
     b.add_argument('--cmdline')
     b.add_argument('--zones', type=int, default=1024)
+    b.add_argument('--inodes', type=int, default=128)
+    b.add_argument('--mkdir', action='append', default=[])
+    b.add_argument('--manifest')
     i = sub.add_parser('install')
     i.add_argument('--stage1', required=True)
     i.add_argument('--image', required=True)

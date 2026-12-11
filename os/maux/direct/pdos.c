@@ -1,0 +1,710 @@
+/* pdos.c -- ProDOS 8 MLI calls on Minix v2 (A2-879). See pdos.h.
+ *
+ * Runs in the VFS RamWorks bank, or on the host under test: Main memory is
+ * reached only through pd_cin/pd_cout. Size matters here (the bank also holds
+ * the Minix library): one global state, helpers kept out of line.
+ */
+#include "pdos.h"
+
+/* ProDOS error codes, and the maux-private ones (osmaperrno) at $EC-$EF */
+#define E_CALL      0x01
+#define E_PCOUNT    0x04
+#define E_IO        0x27
+#define E_NODEV     0x28
+#define E_PATH      0x40
+#define E_TOOMANY   0x42
+#define E_REFNUM    0x43
+#define E_NOTFOUND  0x46
+#define E_DUPLICATE 0x47
+#define E_FULL      0x48
+#define E_EOF       0x4C
+#define E_ACCESS    0x4E
+#define E_NOTMINIX  0x52
+#define E_PARAM     0x53
+#define E_NOTDIR    0xEC
+#define E_ISDIR     0xED
+#define E_NOTEMPTY  0xEE
+#define E_ROFS      0xEF
+
+#define PD_F_DIR     0x01
+#define PD_F_WRITTEN 0x02
+
+#define DIR_ENTRY 39            /* one ProDOS directory entry */
+#define DIR_PER   13            /* entries in a 512-byte block */
+#define NAME15    15
+#define NOINLINE  __attribute__((noinline))
+#define STAGE     512
+
+pd_t pd;
+
+static uint8_t stage[STAGE];    /* data in transit, or a directory block */
+static uint8_t arg[18];         /* the parameter list */
+static uint16_t parms;          /* its Main address */
+static char path1[2 * PD_PATH_MAX + 2];
+static char path2[2 * PD_PATH_MAX + 2];
+
+static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
+
+static NOINLINE void wr16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+}
+
+static NOINLINE void wr24(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+}
+
+static uint32_t rd24(const uint8_t *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16;
+}
+
+static NOINLINE void clear(uint8_t *p, unsigned n)
+{
+    while (n--)
+        *p++ = 0;
+}
+
+/* write n bytes of the parameter list at off (pd_call has read it into arg) */
+static NOINLINE uint8_t reply(uint8_t off, const void *src, uint8_t n)
+{
+    return pd_cout((uint16_t)(parms + off), src, n) ? E_PARAM : 0;
+}
+
+static NOINLINE uint8_t errmap(int e)
+{
+    switch (e) {
+    case MX_OK:        return 0;
+    case MX_ENOENT:    return E_NOTFOUND;
+    case MX_EEXIST:    return E_DUPLICATE;
+    case MX_ENOSPC:    return E_FULL;
+    case MX_ENOTDIR:   return E_NOTDIR;
+    case MX_EISDIR:    return E_ISDIR;
+    case MX_ENOTEMPTY: return E_NOTEMPTY;
+    case MX_EROFS:     return E_ROFS;
+    case MX_EINVAL:    return E_PARAM;
+    case MX_EPERM:     return E_ACCESS;
+    default:           return E_IO;
+    }
+}
+
+/* -- times: Unix seconds -> ProDOS date and time words ------------------- */
+
+static const uint16_t before_month[12] = {
+    0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334
+};
+
+/* No clock: zero stays zero. Guest writes carry no time, so only this
+ * direction is needed (SET_FILE_INFO and CREATE leave mtime alone). */
+static NOINLINE void to_prodos(uint32_t t, uint8_t *out)
+{
+    uint16_t days, mins, year = 1970, len, before;
+    uint8_t month = 11, leap;
+
+    clear(out, 4);
+    if (!t)
+        return;
+    days = (uint16_t)(t / 86400ul);
+    mins = (uint16_t)((t - days * 86400ul) / 60);
+    for (;;) {
+        leap = (year & 3) == 0;
+        len = (uint16_t)(365 + leap);
+        if (days < len)
+            break;
+        days -= len;
+        year++;
+    }
+    for (;;) {
+        before = before_month[month];
+        if (month > 1)
+            before += leap;
+        if (days >= before)
+            break;
+        month--;
+    }
+    while (year >= 2000)
+        year -= 100;
+    year -= 1900;
+    wr16(out, (uint16_t)(year << 9 | (month + 1) << 5 | (days - before + 1)));
+    out[2] = (uint8_t)(mins % 60);
+    out[3] = (uint8_t)(mins / 60);
+}
+
+/* -- paths --------------------------------------------------------------- */
+
+/* The Pascal string whose address is at arg[off], as an absolute Minix path
+ * in out (at least 2 * PD_PATH_MAX + 2). */
+static NOINLINE uint8_t path_arg(uint8_t off, char *out)
+{
+    uint16_t a = rd16(arg + off);
+    uint8_t len, i, n = 0;
+
+    if (pd_cin(&len, a, 1))
+        return E_PARAM;
+    if (!len || len > PD_PATH_MAX)
+        return E_PATH;
+    if (pd_cin(stage, (uint16_t)(a + 1), len))
+        return E_PARAM;
+    if ((stage[0] & 0x7F) != '/')
+        for (i = 0; pd.prefix[i]; i++)
+            out[n++] = pd.prefix[i];
+    for (i = 0; i < len; i++) {
+        char c = (char)(stage[i] & 0x7F);
+
+        if (!c)
+            return E_PATH;
+        if (c == '/' && n && out[n - 1] == '/')
+            continue;
+        out[n++] = c;
+    }
+    while (n > 1 && out[n - 1] == '/')
+        n--;
+    out[n] = 0;
+    return 0;
+}
+
+static uint16_t ino;            /* what find() found */
+static mx_inode_t node;
+
+/* The path at arg[off] into path1, looked up into ino/node. */
+static NOINLINE uint8_t named(uint8_t off)
+{
+    uint8_t e = path_arg(off, path1);
+
+    return e ? e : errmap(mx_lookup(&pd.fs, path1, &ino, &node));
+}
+
+static uint8_t is_root(const char *path) { return path[0] == '/' && !path[1]; }
+
+/* -- ProDOS attributes of an inode --------------------------------------- */
+
+static uint8_t access_of(const mx_inode_t *in)
+{
+    return in->mode & 0200 ? 0xE3 : 0x21;
+}
+
+static uint8_t type_of(const mx_inode_t *in)
+{
+    if ((in->mode & MX_IFMT) == MX_IFDIR)
+        return 0x0F;
+    return in->mode & 0111 ? 0x06 : 0x04;
+}
+
+static uint32_t blocks_of(uint32_t size)
+{
+    return size ? (size + 511) >> 9 : 1;
+}
+
+static uint8_t storage_of(const mx_inode_t *in)
+{
+    if ((in->mode & MX_IFMT) == MX_IFDIR)
+        return 0x0D;
+    return in->size <= 512 ? 1 : in->size <= 131072ul ? 2 : 3;
+}
+
+/* -- directories --------------------------------------------------------- */
+
+static uint8_t is_dot(const mx_dirent_t *d)
+{
+    return d->name[0] == '.' &&
+           (!d->name[1] || (d->name[1] == '.' && !d->name[2]));
+}
+
+static NOINLINE uint16_t count_files(const mx_inode_t *dir)
+{
+    uint32_t pos = 0;
+    mx_dirent_t d;
+    uint16_t n = 0;
+
+    while (mx_readdir(&pd.fs, dir, &pos, &d) == 1)
+        n += !is_dot(&d);
+    return n;
+}
+
+static NOINLINE uint16_t dir_blocks(uint16_t nfiles)
+{
+    return (uint16_t)((nfiles + DIR_PER) / DIR_PER);    /* + the header */
+}
+
+static void put_name(uint8_t *e, uint8_t stype, const char *name)
+{
+    uint8_t n;
+
+    for (n = 0; n < NAME15 && name[n]; n++)
+        e[1 + n] = (uint8_t)name[n];
+    e[0] = (uint8_t)(stype << 4 | n);
+}
+
+/* Block k of the directory in f as ProDOS would hold it, into stage. */
+static uint8_t make_dirblk(const pd_fd_t *f, uint16_t k)
+{
+    uint16_t first = k ? (uint16_t)(DIR_PER - 1 + (k - 1) * DIR_PER) : 0;
+    uint16_t index = 0;
+    uint8_t slot = k ? 0 : 1;
+    mx_inode_t dir;
+    mx_dirent_t d;
+    uint32_t pos = 0;
+    uint8_t *e;
+
+    if (mx_read_inode(&pd.fs, f->ino, &dir) != MX_OK)
+        return E_IO;
+    clear(stage, STAGE);
+    wr16(stage, k);                             /* previous block */
+    wr16(stage + 2, k + 1 < dir_blocks(f->nfiles) ? k + 2 : 0);
+    if (!k) {
+        e = stage + 4;
+        put_name(e, f->ino == 1 ? 0x0F : 0x0E, f->ino == 1 ? "ROOT" : "DIR");
+        to_prodos(dir.mtime, e + 0x18);
+        e[0x1E] = access_of(&dir);
+        e[0x1F] = DIR_ENTRY;
+        e[0x20] = DIR_PER;
+        wr16(e + 0x21, f->nfiles);
+    }
+    while (slot < DIR_PER && mx_readdir(&pd.fs, &dir, &pos, &d) == 1) {
+        if (is_dot(&d))
+            continue;
+        if (index++ < first)
+            continue;
+        if (mx_read_inode(&pd.fs, d.ino, &node) != MX_OK)
+            return E_IO;
+        e = stage + 4 + slot * DIR_ENTRY;
+        put_name(e, storage_of(&node), d.name);
+        e[0x10] = type_of(&node);
+        wr16(e + 0x11, d.ino);
+        wr16(e + 0x13, (uint16_t)blocks_of(node.size));
+        wr24(e + 0x15, node.size);
+        to_prodos(node.mtime, e + 0x21);
+        e[0x1E] = access_of(&node);
+        wr16(e + 0x1F, node.gid);
+        wr16(e + 0x25, f->ino);
+        slot++;
+    }
+    return 0;
+}
+
+/* -- open files ---------------------------------------------------------- */
+
+static pd_fd_t *file;           /* the file arg[1] names */
+
+static NOINLINE uint8_t by_ref(void)
+{
+    uint8_t ref;
+
+    ref = (uint8_t)(arg[1] - 1);
+    if (ref >= PD_MAXFD || !pd.fd[ref].ino)
+        return E_REFNUM;
+    file = &pd.fd[ref];
+    return 0;
+}
+
+/* by_ref() and its inode */
+static NOINLINE uint8_t ref_node(void)
+{
+    uint8_t e = by_ref();
+
+    if (e)
+        return e;
+    return mx_read_inode(&pd.fs, file->ino, &node) != MX_OK ? E_IO : 0;
+}
+
+static NOINLINE uint32_t eof_of(void)
+{
+    return file->flags & PD_F_DIR ? (uint32_t)dir_blocks(file->nfiles) << 9
+                                  : node.size;
+}
+
+static uint8_t do_open(void)
+{
+    pd_fd_t *f;
+    uint8_t i, e;
+
+    e = named(1);
+    if (e)
+        return e;
+    for (i = 0; i < PD_MAXFD && pd.fd[i].ino; i++)
+        ;
+    if (i == PD_MAXFD)
+        return E_TOOMANY;
+    f = &pd.fd[i];
+    f->ino = ino;
+    f->pos = 0;
+    f->flags = 0;
+    if (mx_is_dir(&node)) {
+        f->flags = PD_F_DIR;
+        f->nfiles = count_files(&node);
+    }
+    i++;
+    return reply(5, &i, 1);
+}
+
+/* READ and WRITE parameter lists: ref, buffer, request, transferred. */
+static uint16_t xbuf, xreq, xdone;
+
+static NOINLINE uint8_t xfer_args(void)
+{
+    uint8_t e = ref_node();
+
+    xbuf = rd16(arg + 2);
+    xreq = rd16(arg + 4);
+    xdone = 0;
+    return e;
+}
+
+static NOINLINE uint8_t xfer_done(uint8_t e)
+{
+    wr16(arg + 6, xdone);
+    return reply(6, arg + 6, 2) ? E_PARAM : e;
+}
+
+static uint8_t do_read(void)
+{
+    uint32_t eof;
+    uint8_t e = xfer_args();
+
+    if (e)
+        return e;
+    eof = eof_of();
+    while (xdone < xreq && file->pos < eof) {
+        uint16_t n = (uint16_t)(xreq - xdone), off = 0;
+
+        if ((uint32_t)n > eof - file->pos)
+            n = (uint16_t)(eof - file->pos);
+        if (file->flags & PD_F_DIR) {
+            off = (uint16_t)file->pos & 511;
+            if (n > STAGE - off)
+                n = (uint16_t)(STAGE - off);
+            e = make_dirblk(file, (uint16_t)(file->pos >> 9));
+            if (e)
+                return e;
+            /* make_dirblk used node for the entries */
+        } else {
+            int32_t got;
+
+            if (n > STAGE)
+                n = STAGE;
+            got = mx_read(&pd.fs, &node, file->pos, stage, n);
+            if (got < 0)
+                return errmap((int)got);
+            if (!got)
+                break;
+            n = (uint16_t)got;
+        }
+        if (pd_cout((uint16_t)(xbuf + xdone), stage + off, n))
+            return E_PARAM;
+        xdone += n;
+        file->pos += n;
+    }
+    return xfer_done(!xdone && xreq ? E_EOF : 0);
+}
+
+static uint8_t do_write(void)
+{
+    uint8_t e = xfer_args();
+
+    if (e)
+        return e;
+    if (file->flags & PD_F_DIR || !(node.mode & 0200))
+        return E_ACCESS;
+    while (xdone < xreq) {
+        uint16_t n = (uint16_t)(xreq - xdone);
+        int32_t put;
+
+        if (n > STAGE)
+            n = STAGE;
+        if (pd_cin(stage, (uint16_t)(xbuf + xdone), n))
+            return E_PARAM;
+        put = mx_write(&pd.fs, file->ino, file->pos, stage, n);
+        if (put < 0) {
+            e = errmap((int)put);
+            break;
+        }
+        file->flags |= PD_F_WRITTEN;
+        xdone += (uint16_t)put;
+        file->pos += (uint32_t)put;
+        if (put < (int32_t)n) {
+            e = E_FULL;
+            break;
+        }
+    }
+    return xfer_done(e);
+}
+
+static NOINLINE uint8_t commit(int r)
+{
+    return r != MX_OK ? errmap(r) : errmap(mx_sync(&pd.fs));
+}
+
+/* CLOSE and FLUSH: ref 0 means every open file. */
+static uint8_t do_close(uint8_t flush)
+{
+    uint8_t i, ref, written = 0, e = by_ref();
+    pd_fd_t *f;
+
+    ref = arg[1];
+    if (e && (ref || e != E_REFNUM))
+        return e;
+    for (i = 0, f = pd.fd; i < PD_MAXFD; i++, f++) {
+        if (!f->ino || (ref && ref != i + 1))
+            continue;
+        written |= f->flags & PD_F_WRITTEN;
+        f->flags &= (uint8_t)~PD_F_WRITTEN;
+        if (!flush)
+            f->ino = 0;
+    }
+    return written ? commit(MX_OK) : 0;
+}
+
+/* SET_MARK, GET_MARK, SET_EOF, GET_EOF: ref, 3 bytes. */
+static uint8_t do_mark(uint8_t cmd)
+{
+    uint8_t e = ref_node();
+    uint32_t v;
+    int r;
+
+    if (e)
+        return e;
+    v = rd24(arg + 2);
+    if (cmd == 0xCE) {                          /* SET_MARK */
+        file->pos = v;
+        return 0;
+    }
+    if (cmd == 0xD0) {                          /* SET_EOF */
+        if (file->flags & PD_F_DIR || !(node.mode & 0200))
+            return E_ACCESS;
+        r = mx_truncate(&pd.fs, file->ino, v);
+        if (r != MX_OK)
+            return errmap(r);
+        file->flags |= PD_F_WRITTEN;
+        if (file->pos > v)
+            file->pos = v;
+        return 0;
+    }
+    wr24(arg + 2, cmd == 0xCF ? file->pos : eof_of());
+    return reply(2, arg + 2, 3);
+}
+
+/* -- names and attributes ------------------------------------------------ */
+
+static uint8_t do_create(void)
+{
+    uint16_t mode, made = 0;
+    uint8_t e = named(1);
+    int r;
+
+    if (!e)
+        return E_DUPLICATE;
+    if (e != E_NOTFOUND)
+        return e;
+    mode = (uint16_t)(arg[3] & 2 ? 0644 : 0444);
+    if (arg[7] == 0x0D || arg[4] == 0x0F) {
+        r = mx_mkdir(&pd.fs, path1, (uint16_t)(mode | 0111), &made);
+    } else {
+        if (arg[4] == 0x06 || arg[4] == 0xFF)   /* BIN, SYS */
+            mode |= 0111;
+        r = mx_create(&pd.fs, path1, mode, &made);
+    }
+    if (r == MX_OK && rd16(arg + 5))
+        r = mx_set_gid(&pd.fs, made, rd16(arg + 5));
+    return commit(r);
+}
+
+static uint8_t do_destroy(void)
+{
+    uint8_t e = named(1), i;
+
+    if (e)
+        return e;
+    if (ino == 1 || !(node.mode & 0200))
+        return E_ACCESS;
+    for (i = 0; i < PD_MAXFD; i++)
+        if (pd.fd[i].ino == ino)
+            return E_ACCESS;            /* ProDOS: file is open */
+    return commit(mx_is_dir(&node) ? mx_rmdir(&pd.fs, path1)
+                                   : mx_unlink(&pd.fs, path1));
+}
+
+static uint8_t do_rename(void)
+{
+    uint8_t e = path_arg(1, path1);
+
+    if (!e)
+        e = path_arg(3, path2);
+    return e ? e : commit(mx_rename(&pd.fs, path1, path2));
+}
+
+static uint8_t do_set_info(void)
+{
+    uint16_t mode;
+    uint8_t e = named(1);
+
+    if (e)
+        return e;
+    mode = node.mode & 07777;
+    mode = (uint16_t)(arg[3] & 2 ? mode | 0200 : mode & ~0222);
+    if (!mx_is_dir(&node)) {
+        if (arg[4] == 0x06)
+            mode |= 0111;
+        else if (arg[4] == 0x04)
+            mode &= (uint16_t)~0111;
+    }
+    return commit(mx_setattr(&pd.fs, path1, MX_SA_MODE | MX_SA_GID, mode, 0,
+                             rd16(arg + 5), 0));
+}
+
+/* GET_FILE_INFO: parms +3 .. +17 */
+static uint8_t do_get_info(void)
+{
+    uint8_t e = named(1);
+
+    if (e)
+        return e;
+    clear(arg, 15);
+    arg[0] = access_of(&node);
+    arg[1] = type_of(&node);
+    wr16(arg + 2, node.gid);
+    arg[4] = storage_of(&node);
+    wr16(arg + 5, (uint16_t)blocks_of(node.size));
+    to_prodos(node.mtime, arg + 7);
+    to_prodos(node.mtime, arg + 11);
+    if (is_root(path1)) {
+        /* the volume: aux = size, blocks = in use, in 512-byte blocks */
+        mx_statfs_t s;
+        uint16_t total;
+
+        if (mx_statfs(&pd.fs, &s) != MX_OK)
+            return E_IO;
+        total = s.total_blocks > 0x7FFF ? 0x7FFF : (uint16_t)s.total_blocks;
+        arg[4] = 0x0F;
+        wr16(arg + 2, (uint16_t)(total * 2));
+        wr16(arg + 5, (uint16_t)((total - (uint16_t)s.free_blocks) * 2));
+    }
+    return reply(3, arg, 15);
+}
+
+/* ON_LINE: the one volume, 16 bytes per record. */
+static uint8_t do_online(void)
+{
+    uint8_t unit = arg[1];
+    uint16_t n = unit ? 16 : 256;
+
+    clear(stage, n);
+    if (unit && (unit >> 4 & 7) != pd.slot) {
+        stage[0] = unit & 0xF0;
+        stage[1] = E_NODEV;
+    } else {
+        stage[0] = (uint8_t)(pd.slot << 4 | 4);
+        stage[1] = 'R';
+        stage[2] = 'O';
+        stage[3] = 'O';
+        stage[4] = 'T';
+    }
+    return pd_cout(rd16(arg + 2), stage, n) ? E_PARAM : 0;
+}
+
+static uint8_t do_set_prefix(void)
+{
+    uint8_t e = named(1), n;
+
+    if (e)
+        return e;
+    if (!mx_is_dir(&node))
+        return E_NOTDIR;
+    for (n = 0; path1[n]; n++) {
+        if (n >= PD_PATH_MAX - 1)
+            return E_PATH;
+        pd.prefix[n] = path1[n];
+    }
+    if (pd.prefix[n - 1] != '/')
+        pd.prefix[n++] = '/';
+    pd.prefix[n] = 0;
+    return 0;
+}
+
+static uint8_t do_get_prefix(void)
+{
+    uint8_t n;
+
+    for (n = 0; pd.prefix[n]; n++)
+        stage[n + 1] = (uint8_t)pd.prefix[n];
+    stage[0] = n;
+    return pd_cout(rd16(arg + 1), stage, (uint16_t)(n + 1)) ? E_PARAM : 0;
+}
+
+static uint8_t do_mount(void)
+{
+    uint8_t i;
+    int r;
+
+    if (pd_cin(arg, parms, 4))
+        return E_PARAM;
+    r = mx_mount_rw(&pd.fs, pd.fs.read_blk512, pd.fs.write_blk512, pd.fs.ctx,
+                    rd24(arg));                 /* device blocks */
+    if (r != MX_OK)
+        return r == MX_EIO ? E_IO : E_NOTMINIX;
+    for (i = 0; i < PD_MAXFD; i++)
+        pd.fd[i].ino = 0;
+    pd.prefix[0] = '/';
+    pd.prefix[1] = 0;
+    pd.mounted = 1;
+    return 0;
+}
+
+void pd_init(mx_read_blk512_fn rfn, mx_write_blk512_fn wfn)
+{
+    pd.fs.read_blk512 = rfn;
+    pd.fs.write_blk512 = wfn;
+    pd.fs.ctx = 0;
+    pd.mounted = 0;
+}
+
+/* per call $C0-$D1: the parameter count, so a wrong list is refused as ProDOS
+ * refuses it, and how many bytes of the list go in */
+static const uint8_t pcounts[0xD2 - 0xC0] = {
+    7, 1, 2, 7, 10, 2, 1, 1, 3, 3, 4, 4, 1, 1, 2, 2, 2, 2
+};
+static const uint8_t plens[0xD2 - 0xC0] = {
+    12, 3, 5, 14, 3, 4, 3, 3, 6, 4, 6, 6, 2, 2, 5, 2, 5, 2
+};
+
+uint8_t pd_call(uint8_t cmd, uint16_t list)
+{
+    uint8_t i;
+
+    parms = list;
+    if (cmd == PD_MOUNT)
+        return do_mount();
+    if (cmd == 0x82)                            /* GET_TIME: no clock */
+        return 0;
+    if (cmd == 0x80 || cmd == 0x81)             /* READ/WRITE_BLOCK */
+        return E_NODEV;
+    if (cmd < 0xC0 || cmd > 0xD1)
+        return E_CALL;
+    if (!pd.mounted)
+        return E_IO;
+    i = (uint8_t)(cmd - 0xC0);
+    if (pd_cin(arg, parms, plens[i]))
+        return E_PARAM;
+    if (arg[0] != pcounts[i])
+        return E_PCOUNT;
+    switch (cmd) {
+    case 0xC0: return do_create();
+    case 0xC1: return do_destroy();
+    case 0xC2: return do_rename();
+    case 0xC3: return do_set_info();
+    case 0xC4: return do_get_info();
+    case 0xC5: return do_online();
+    case 0xC6: return do_set_prefix();
+    case 0xC7: return do_get_prefix();
+    case 0xC8: return do_open();
+    case 0xCA: return do_read();
+    case 0xCB: return do_write();
+    case 0xCC: return do_close(0);
+    case 0xCD: return do_close(1);
+    case 0xC9: return E_CALL;                   /* NEWLINE */
+    default:   return do_mark(cmd);
+    }
+}

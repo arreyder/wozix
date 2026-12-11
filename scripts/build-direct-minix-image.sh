@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+# build-direct-minix-image.sh [--out FILE] [--cmdline "..."] -- A2-879: a
+# Minix v2 volume that boots maux with no ProDOS:
+#   block 0    a2boot stage 1        /boot/a2boot  stage 2
+#   /boot/maux, /boot/maux.old       the direct kernel (A2K1)
+#   /bin /etc  from the patched maux release volume
+# Needs os/maux/build.sh patched to have run (third_party/src/maux-patched).
+set -euo pipefail
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+cd "$ROOT"
+OUT="$ROOT/build/disks/maux-direct.hdv"
+CMDLINE=
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --out) OUT=$2; shift 2 ;;
+        --cmdline) CMDLINE=$2; shift 2 ;;
+        *) echo "usage: $0 [--out FILE] [--cmdline TEXT]" >&2; exit 2 ;;
+    esac
+done
+. "$ROOT/scripts/lib/stage-preflight.sh"
+stage_preflight_env "$ROOT" || exit 1
+
+D="$ROOT/build/direct"
+B="$ROOT/build/a2boot"
+MP="$ROOT/third_party/src/maux-patched"
+K="$D/maux"                         # the direct kernel's own tree
+V="$D/vfs-src/os/maux/vfs"
+O="$D/obj"
+L="$ROOT/toolchains/.install/llvm-mos-repaired/bin"
+TC="$ROOT/toolchains/.install/cc65/bin"
+export PATH="$ROOT/toolchains/.install/maux-tools/bin:$PATH"
+export PYTHONDONTWRITEBYTECODE=1
+export GOFLAGS="${GOFLAGS:--buildvcs=false}"
+[ -f "$MP/build/play.po" ] || {
+    echo "build-direct-minix-image: run os/maux/build.sh patched first" >&2; exit 1; }
+mkdir -p "$O" "$ROOT/build/disks" "$ROOT/build/tools"
+
+echo "== a2boot and a2minix =="
+make -s -j"$(stage_jobs)" "$B/stage1.bin" "$B/stage2.bin"
+go build -o "$ROOT/build/tools/a2minix" ./cmd/a2minix
+A2M="$ROOT/build/tools/a2minix"
+
+echo "== kernel: maux-patched + os/maux/direct/kernel =="
+base=$(git -C "$MP" rev-parse HEAD)
+[ -d "$K/.git" ] || git clone -q "$MP" "$K" 2>/dev/null
+git -C "$K" am --abort >/dev/null 2>&1 || true
+git -C "$K" fetch -q "$MP" HEAD
+git -C "$K" checkout -qf "$base"
+git -C "$K" -c user.name=apple2-lab -c user.email=apple2-lab@wozix.invalid \
+    am -q "$ROOT"/os/maux/direct/kernel/0*.patch
+make -C "$K" build/MAUXPLAY.SYSTEM >"$O/kernel.log" 2>&1 || {
+    tail -20 "$O/kernel.log"; exit 1; }
+git -C "$K" checkout -q -- src/test/error_output.txt 2>/dev/null || true
+for f in MAUXPLAY.SYSTEM MAUXPLAY_KSEG MAUXPLAY_LSEG; do
+    [ -s "$K/build/$f" ] || { echo "no $f"; exit 1; }
+done
+
+echo "== VFS bank: pdos.c on the pinned Minix library =="
+"$ROOT/scripts/direct-vfs-src.sh" "$D/vfs-src"
+(
+    cd "$O"
+    "$TC/ca65" --cpu 65SC02 -I "$V" -o p1code.o "$V/p1code.s"
+    "$TC/ld65" -C "$V/p1code.cfg" -o p1code.bin p1code.o
+    "$L/mos-common-clang" -mcpu=mos65c02 -c "$V/b59p1.s" -o b59p1.o
+    "$L/mos-common-clang" -mcpu=mos65c02 -c "$V/b59stub.s" -o b59stub.o
+    "$L/mos-common-clang" -mcpu=mos65c02 -Oz -flto -nostartfiles -I "$V" \
+        -I "$ROOT/os/maux/direct" -T "$V/bank59_raw.ld" -L "$V" \
+        -Wl,--gc-sections -Wl,-Map=b59.map -o b59.bin \
+        "$ROOT/os/maux/direct/b59_direct.c" "$ROOT/os/maux/direct/pdos.c" \
+        "$V/minix_rw.c" "$V/minix_ro.c" b59stub.o b59p1.o \
+        -Wl,--start-group -lc -Wl,--end-group -linit-stack
+)
+
+echo "== glue and __init =="
+python3 -I scripts/direct-kbind.py "$K/build/MAUXPLAY.SYSTEM_Output.txt" "$O/kbind.inc"
+"$TC/ca65" --cpu 65C02 -I "$O" -I "$V" -o "$O/direct.o" os/maux/direct/direct.s
+for m in spblk vfsp1_asm; do
+    "$TC/ca65" --cpu 65SC02 -I "$V" -D SP_MASK_IRQ=1 -D 'SP_BOUNCE=$0800' \
+        -o "$O/$m.o" "$V/$m.s"
+done
+"$TC/ld65" -C os/maux/direct/direct.cfg -m "$O/direct.map" -Ln "$O/direct.lbl" \
+    -o "$O/direct" "$O/direct.o" "$O/spblk.o" "$O/vfsp1_asm.o"
+
+echo "== /boot/maux =="
+python3 -I scripts/a2boot_image.py kernel --out "$O/maux.a2k" --entry 0xA800 \
+    "main:0x2000:$K/build/MAUXPLAY.SYSTEM" "main:0x1300:$K/build/MAUXPLAY_LSEG" \
+    "main:0x1000:$O/direct.res" "main:0xA800:$O/direct.init" \
+    "main:0xB400:$K/build/MAUXPLAY_KSEG" "aux59:0x0200:$O/b59.bin"
+
+echo "== root file system =="
+rm -rf "$O/root"
+mkdir -p "$O/root"
+"$A2M" import-po --lowercase -i 512 -z 8192 "$MP/build/play.po" "$O/root/play.minix" >/dev/null
+"$A2M" export "$O/root/play.minix" "$O/root/tree" --manifest "$O/root/play.manifest" >/dev/null
+# /bin and /etc, without the ProDOS retirement tool; /etc/rc and motd are ours
+grep -E ' /(bin|etc)/' "$O/root/play.manifest" |
+    grep -vE ' /(bin/cutover|etc/rc|etc/issue) ' >"$O/root/manifest"
+printf 'echo "maux: /etc/rc done"\n' >"$O/root/rc"
+printf 'maux on Minix v2, booted by a2boot\n' >"$O/root/issue"
+printf '%s /etc/rc 0644 $0000\n%s /etc/issue 0644 $0000\n' \
+    "$O/root/rc" "$O/root/issue" >>"$O/root/manifest"
+# import-format files are text to the guest: high bit set, CR line ends
+python3 -I - "$O/root/rc" "$O/root/issue" <<'PY'
+import sys
+for path in sys.argv[1:]:
+    data = open(path, 'rb').read()
+    open(path, 'wb').write(bytes(0x8D if c == 10 else c | 0x80 for c in data))
+PY
+touch -d '2026-01-01T00:00:00Z' "$O/root/rc" "$O/root/issue"
+
+echo "== volume =="
+args=(--a2minix "$A2M" --stage1 "$B/stage1.bin" --stage2 "$B/stage2.bin"
+      --out "$OUT" --kernel "$O/maux.a2k" --old "$O/maux.a2k"
+      --zones 8192 --inodes 512 --manifest "$O/root/manifest"
+      --mkdir /bin --mkdir /dev --mkdir /mnt --mkdir /tmp --mkdir /usr
+      --mkdir /var --mkdir /var/log --mkdir /var/run)
+[ -z "$CMDLINE" ] || args+=(--cmdline "$CMDLINE")
+python3 -I scripts/a2boot_image.py build "${args[@]}"
+if command -v fsck.minix >/dev/null; then
+    fsck.minix -f "$OUT" >/dev/null
+fi
+for f in "$K/build/MAUXPLAY.SYSTEM" "$K/build/MAUXPLAY_KSEG" "$K/build/MAUXPLAY_LSEG" \
+         "$O/b59.bin" "$O/direct.res" "$O/direct.init" "$O/maux.a2k" "$OUT"; do
+    printf '%10d B  %s  %s\n' "$(stat -c %s "$f")" \
+        "$(sha256sum "$f" | cut -d' ' -f1)" "${f#"$ROOT"/}"
+done

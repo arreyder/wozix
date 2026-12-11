@@ -1,0 +1,58 @@
+/* pdos.h -- ProDOS 8 MLI calls served from a Minix v2 file system (A2-879).
+ *
+ * The direct-boot kernel has no ProDOS. Its file code still speaks the MLI
+ * ($BF00: JSR, command, parameter-list pointer), so this layer implements
+ * those calls natively on minix_ro/minix_rw. Paths are Minix paths from "/";
+ * there is no volume name. Files are Minix inodes; a ProDOS refnum is an
+ * index into the table here.
+ *
+ * Differences from ProDOS that callers can see:
+ *  - SET_MARK past EOF is allowed (POSIX lseek); a later WRITE leaves a hole.
+ *  - a directory reads as synthesized ProDOS directory blocks; names keep
+ *    their case and are cut at 15 characters.
+ *  - there is no clock: SET_FILE_INFO and CREATE do not write dates.
+ *  - aux_type is the inode's group id (the a2minix convention); file_type is
+ *    $0F for a directory, $06 for an executable file, else $04.
+ */
+#ifndef PDOS_H
+#define PDOS_H
+
+#include <stdint.h>
+#include "minix_rw.h"
+
+#define PD_MAXFD 8
+#define PD_PATH_MAX 64          /* ProDOS pathname length */
+
+#define PD_MOUNT 0xF0           /* private: parms = u32 device blocks */
+
+typedef struct {
+    uint16_t ino;               /* 0 = free */
+    uint16_t nfiles;            /* directories: entries */
+    uint32_t pos;
+    uint8_t flags;              /* PD_F_* */
+} pd_fd_t;
+
+typedef struct {
+    mx_fs_t fs;
+    uint8_t mounted;
+    uint8_t slot;               /* boot slot, for ON_LINE */
+    pd_fd_t fd[PD_MAXFD];
+    char prefix[PD_PATH_MAX + 2];       /* "/.../", always ends in '/' */
+} pd_t;
+
+/* The one instance: absolute addressing is far smaller 6502 code than a
+ * pointer passed around. */
+extern pd_t pd;
+
+/* Main memory, supplied by the caller (the bank stubs, or a test). Return
+ * nonzero for an address that may not be touched. */
+int pd_cin(void *dst, uint16_t src, uint16_t len);
+int pd_cout(uint16_t dst, const void *src, uint16_t len);
+
+void pd_init(mx_read_blk512_fn rfn, mx_write_blk512_fn wfn);
+
+/* One MLI call: parms is the Main address of the parameter list. Returns the
+ * ProDOS error code, 0 for success. */
+uint8_t pd_call(uint8_t cmd, uint16_t parms);
+
+#endif /* PDOS_H */

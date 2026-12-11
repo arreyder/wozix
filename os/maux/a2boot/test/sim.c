@@ -9,6 +9,16 @@
  *     --nmos           an NMOS 6502
  *     --stuck N        aux bank N has a stuck bit in page $40
  *     --dump FILE      write main $0000-$BFFF there when stopping
+ *     --settle N       wait N cycles after typed keys before the next step
+ *     --save FILE      write the disk there when stopping
+ *     --mockingboard   a 6522 timer 1 in slot 4, and the //e ROM's IRQ entry
+ *     --trap ADDR      stop when PC gets there and print how it did
+ *     --mli            print every ProDOS-style call made through $BF00
+ *     --watch ADDR     print writes to that language-card address
+ *
+ * A "card" ROM that stores command, then the parameter-list address, to
+ * $C0F0-$C0F2 gets a SmartPort STATUS/READ/WRITE on the volume (result at
+ * $C0F3): os/maux/direct/test/sp.S (A2-879).
  *     --max N          cycle limit
  * Prints the screen, the machine state and the boot-info block. */
 #include <stdbool.h>
@@ -23,12 +33,39 @@ static uint8_t mainm[65536], auxm[128][65536];
 static int banks = 64, bank;
 static bool ramrd, ramwrt, altzp, store80, page2, col80, lcread, lcbank2 = true;
 static uint8_t lc[0x4000];
+static uint8_t auxlc[128][0x4000];          /* ALTZP: each bank has its own */
 static int keys[256], khead, ktail, strobe_clear = 1;
 static uint8_t latch;
 static int stuck = -1;
 static unsigned long long cycles;
-static uint8_t volume[4 * 1024 * 1024];     /* the card's disk */
+static uint8_t volume[16 * 1024 * 1024];    /* the card's disk */
+static long volume_len;
+static uint8_t sp_cmd, sp_lo, sp_err;
+static bool lcwrite;
+static int prewrite;
+
+static bool mockingboard;
+static uint8_t via_latch_lo, via_latch_hi, via_ier, via_ifr;
+static uint32_t via_period, via_count;
+#define HIST 4096
+static uint8_t via_read(uint16_t a);
+static long watch = -1;
+static void via_write(uint16_t a, uint8_t v);
 static VrEmu6502 *cpu;
+
+static uint16_t zp_vec_lo(bool aux)
+{
+    uint8_t *card = aux && banks > 0 ? auxlc[bank % banks] : lc;
+
+    return (uint16_t)(card[0x2FFE] | card[0x2FFF] << 8);
+}
+
+static uint8_t *lccell(uint16_t a)
+{
+    uint8_t *card = altzp && banks > 0 ? auxlc[bank % banks] : lc;
+
+    return &card[(a - 0xD000) + (a < 0xE000 && !lcbank2 ? 0x3000 : 0)];
+}
 
 static uint8_t *cell(uint16_t a, bool writing)
 {
@@ -69,9 +106,21 @@ static uint8_t switches(uint16_t a)
     if (a == 0xC019)    /* a 60 Hz frame; low during the blanking quarter */
         return cycles % 17030 < 12480 ? 0x80 : 0;
     if (a >= 0xC080 && a <= 0xC08F) {
+        if (getenv("LCLOG"))
+            printf("LC %llu %04X pc=%04X zp=%d rd=%d\n", cycles, a,
+                   vrEmu6502GetCurrentOpcodeAddr(cpu), altzp, ramrd);
         lcbank2 = !(a & 8);
         lcread = (a & 3) == 0 || (a & 3) == 3;
+        /* write enable: two reads of an odd address; an even one stops it */
+        if (!(a & 1))
+            lcwrite = false, prewrite = 0;
+        else if (prewrite)
+            lcwrite = true;
+        else
+            prewrite = 1;
     }
+    if (a == 0xC0F3)
+        return sp_err;
     return 0;
 }
 
@@ -81,11 +130,81 @@ static uint8_t rd(uint16_t a, bool dbg)
         return *cell(a, false);
     if (a < 0xC100)
         return dbg ? 0 : switches(a);
+    if (mockingboard && a >= 0xC400 && a < 0xC410)
+        return dbg ? 0 : via_read(a);
     if (a < 0xD000)
         return mainm[a];                        /* card ROM */
     if (lcread)
-        return lc[(a - 0xD000) + (a < 0xE000 && !lcbank2 ? 0x3000 : 0)];
+        return *lccell(a);
     return mainm[a];                            /* motherboard ROM */
+}
+
+static uint8_t rd(uint16_t a, bool dbg);
+static void wr(uint16_t a, uint8_t v);
+
+/* the card of sp.S: parameter list = count, unit, buffer, block or code */
+static void smartport(uint16_t list)
+{
+    uint8_t p[7];
+    uint16_t buf;
+    long at;
+    int i;
+
+    for (i = 0; i < 7; i++)
+        p[i] = rd((uint16_t)(list + i), false);
+    buf = (uint16_t)(p[2] | p[3] << 8);
+    at = (long)(p[4] | p[5] << 8 | p[6] << 16) * 512;
+    sp_err = 0x28;
+    if (p[1] != 1)
+        return;
+    if (sp_cmd == 0 && p[4] == 0) {             /* STATUS: size in blocks */
+        long n = volume_len / 512;
+
+        wr(buf, 0xF8);
+        for (i = 0; i < 3; i++)
+            wr((uint16_t)(buf + 1 + i), (uint8_t)(n >> 8 * i));
+        sp_err = 0;
+    } else if ((sp_cmd == 1 || sp_cmd == 2) && at + 512 <= volume_len) {
+        for (i = 0; i < 512; i++)
+            if (sp_cmd == 1)
+                wr((uint16_t)(buf + i), volume[at + i]);
+            else
+                volume[at + i] = rd((uint16_t)(buf + i), false);
+        sp_err = 0;
+    } else {
+        sp_err = 0x27;
+    }
+}
+
+/* slot 4 6522: only timer 1, free running */
+static uint8_t via_read(uint16_t a)
+{
+    switch (a & 15) {
+    case 4: via_ifr &= (uint8_t)~0x40; return (uint8_t)via_count;
+    case 6: return via_latch_lo;
+    case 13: return via_ifr;
+    case 14: return via_ier | 0x80;
+    default: return 0;
+    }
+}
+
+static void via_write(uint16_t a, uint8_t v)
+{
+    switch (a & 15) {
+    case 4: case 6: via_latch_lo = v; break;
+    case 5: case 7:
+        via_latch_hi = v;
+        if ((a & 15) == 5) {
+            via_period = (uint32_t)(via_latch_lo | v << 8) + 2;
+            via_count = via_period;
+            via_ifr &= (uint8_t)~0x40;
+        }
+        break;
+    case 14:
+        via_ier = v & 0x80 ? via_ier | (v & 0x7F) : via_ier & (uint8_t)~v;
+        break;
+    default: break;
+    }
 }
 
 static void wr(uint16_t a, uint8_t v)
@@ -99,7 +218,16 @@ static void wr(uint16_t a, uint8_t v)
         return;
     }
     if (a >= 0xD000) {
-        lc[(a - 0xD000) + (a < 0xE000 && !lcbank2 ? 0x3000 : 0)] = v;
+        if (watch >= 0 && a == watch)
+            printf("WATCH %llu %04X=%02X write=%d zp=%d bank=%d pc=%04X\n",
+                   cycles, a, v, lcwrite, altzp, bank,
+                   vrEmu6502GetCurrentOpcodeAddr(cpu));
+        if (lcwrite)
+            *lccell(a) = v;
+        return;
+    }
+    if (mockingboard && a >= 0xC400 && a < 0xC410) {
+        via_write(a, v);
         return;
     }
     switch (a) {
@@ -116,7 +244,21 @@ static void wr(uint16_t a, uint8_t v)
     case 0xC010: (void)switches(a); break;
     case 0xC054: page2 = false; break;
     case 0xC055: page2 = true; break;
+    case 0xC080: case 0xC081: case 0xC082: case 0xC083:
+    case 0xC084: case 0xC085: case 0xC086: case 0xC087:
+    case 0xC088: case 0xC089: case 0xC08A: case 0xC08B:
+    case 0xC08C: case 0xC08D: case 0xC08E: case 0xC08F:
+        /* a write switches too, but never write-enables */
+        lcbank2 = !(a & 8);
+        lcread = (a & 3) == 0 || (a & 3) == 3;
+        if (!(a & 1))
+            lcwrite = false;
+        prewrite = 0;
+        break;
     case 0xC073: bank = v; break;
+    case 0xC0F0: sp_cmd = v; break;
+    case 0xC0F1: sp_lo = v; break;
+    case 0xC0F2: smartport((uint16_t)(sp_lo | v << 8)); break;
     default: break;
     }
 }
@@ -169,7 +311,16 @@ static long load(const char *path, uint8_t *to, long max)
 
 int main(int argc, char **argv)
 {
-    const char *on[16][2], *until = NULL, *dump = NULL;
+    const char *on[16][2], *until = NULL, *dump = NULL, *save = NULL;
+    unsigned long long settle = 0, typed_at = 0;
+    long trap = -1;
+    int logat[8], nlog = 0;
+    unsigned long long logged = 0;
+    int lastpc = -1, lastop = -1;
+    int armed = 0, mli = 0;
+    struct { uint16_t pc; uint8_t sp, rd, wr, zp, bank, lc, p; } hist[HIST];
+    unsigned nh = 0;
+    int minsp = 0xFF;
     int nonk = 0, next = 0, i, nmos = 0, rebooted = 0;
     unsigned long long limit = 80000000ULL;
     char s[24][81];
@@ -186,6 +337,20 @@ int main(int argc, char **argv)
             banks = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--nmos")) {
             nmos = 1;
+        } else if (!strcmp(argv[i], "--settle") && i + 1 < argc) {
+            settle = strtoull(argv[++i], NULL, 0);
+        } else if (!strcmp(argv[i], "--trap") && i + 1 < argc) {
+            trap = strtol(argv[++i], NULL, 0);
+        } else if (!strcmp(argv[i], "--watch") && i + 1 < argc) {
+            watch = strtol(argv[++i], NULL, 0);
+        } else if (!strcmp(argv[i], "--log") && i + 1 < argc && nlog < 8) {
+            logat[nlog++] = (int)strtol(argv[++i], NULL, 0);
+        } else if (!strcmp(argv[i], "--mli")) {
+            mli = 1;
+        } else if (!strcmp(argv[i], "--mockingboard")) {
+            mockingboard = true;
+        } else if (!strcmp(argv[i], "--save") && i + 1 < argc) {
+            save = argv[++i];
         } else if (!strcmp(argv[i], "--dump") && i + 1 < argc) {
             dump = argv[++i];
         } else if (!strcmp(argv[i], "--stuck") && i + 1 < argc) {
@@ -199,7 +364,7 @@ int main(int argc, char **argv)
     memset(mainm + 0xC100, 0, 0xF00);
     load(argv[1], mainm + 0x800, 512);
     load(argv[2], mainm + 0xC700, 0x300);
-    load(argv[3], volume, sizeof volume);
+    volume_len = load(argv[3], volume, sizeof volume);
     mainm[0xFBB3] = 0x06;
     mainm[0xFBC0] = 0xE0;
     mainm[0xFFFC] = 0x00;                       /* reset: noticed below */
@@ -212,14 +377,119 @@ int main(int argc, char **argv)
     mainm[0xFF00] = 0x4C;
     mainm[0xFF01] = 0x00;
     mainm[0xFF02] = 0xFF;
+    if (mockingboard) {
+        /* what the //e ROM does with an IRQ, as far as a handler sees it:
+         * a frame whose RTI comes back to the ROM, then jmp ($03FE) */
+        static const uint8_t irq[] = {
+            0x48,                       /* FF10  pha            */
+            0xA9, 0xFF, 0x48,           /*       return FF1E    */
+            0xA9, 0x1E, 0x48,
+            0xA9, 0x04, 0x48,           /*       P: I, no B     */
+            0x6C, 0xFE, 0x03,           /*       jmp ($03FE)    */
+            0xEA,                       /* FF1D                 */
+            0x68, 0x40,                 /* FF1E  pla / rti      */
+        };
+
+        memcpy(mainm + 0xFF10, irq, sizeof irq);
+        mainm[0xFFFE] = 0x10;
+        mainm[0xFFFF] = 0xFF;
+    }
     cpu = vrEmu6502New(nmos ? CPU_6502U : CPU_W65C02, rd, wr);
     vrEmu6502SetPC(cpu, 0x220);
     while (cycles < limit) {
         vrEmu6502Tick(cpu);
         cycles++;
+        if (mli && vrEmu6502GetPC(cpu) == 0xBF00 && !ramrd &&
+            vrEmu6502GetPC(cpu) != lastpc) {
+            uint8_t sp = vrEmu6502GetStackPointer(cpu);
+            uint16_t ret = (uint16_t)(mainm[0x101 + sp] |
+                                      mainm[0x102 + sp] << 8);
+            uint8_t cmd = mainm[(uint16_t)(ret + 1)];
+            uint16_t list = (uint16_t)(mainm[(uint16_t)(ret + 2)] |
+                                       mainm[(uint16_t)(ret + 3)] << 8);
+
+            printf("MLI %llu %02X from %04X list %04X:", cycles, cmd, ret, list);
+            for (i = 0; i < 8; i++)
+                printf(" %02X", mainm[(uint16_t)(list + i)]);
+            if (cmd == 0xC0 || cmd == 0xC1 || cmd == 0xC2 || cmd == 0xC4 ||
+                cmd == 0xC6 || cmd == 0xC8) {
+                uint16_t at = (uint16_t)(mainm[(uint16_t)(list + 1)] |
+                                         mainm[(uint16_t)(list + 2)] << 8);
+                printf("  \"");
+                for (i = 1; i <= mainm[at] && i < 65; i++)
+                    putchar(mainm[(uint16_t)(at + i)] & 0x7F);
+                printf("\"");
+            }
+            printf("\n");
+        }
+        lastpc = vrEmu6502GetPC(cpu);
+        if (getenv("IRQLOG") && vrEmu6502GetCurrentOpcodeAddr(cpu) != lastop) {
+            uint16_t op = vrEmu6502GetCurrentOpcodeAddr(cpu);
+
+            if ((op == 0xFF10 && !lcread) || (lcread && op == 
+                 (uint16_t)((zp_vec_lo(altzp)) )))
+                printf("IRQ %llu rd=%d wr=%d zp=%d lc=%d%d from=%04X vec=%s\n",
+                       cycles, ramrd, ramwrt, altzp, lcread, lcbank2, lastop,
+                       op == 0xFF10 ? "rom" : "ram");
+            lastop = op;
+        }
+        for (i = 0; i < nlog; i++)
+            if (vrEmu6502GetPC(cpu) == logat[i] && cycles != logged)
+                printf("LOG %llu pc=%04X bank=%d zp=%d sp=%02X x=%02X "
+                       "caller=%02X irq=%02X tsp=%02X tbank=%02X sw=%02X\n",
+                       logged = cycles, logat[i], bank, altzp,
+                       vrEmu6502GetStackPointer(cpu), vrEmu6502GetX(cpu),
+                       mainm[0x204B], mainm[0x204C], mainm[0x2054],
+                       mainm[0x2053], mainm[0x2052]);
+        if (trap >= 0) {
+            uint16_t pc = vrEmu6502GetPC(cpu);
+
+            if (!nh || hist[(nh - 1) % HIST].pc != pc) {
+                hist[nh % HIST].pc = pc;
+                hist[nh % HIST].sp = vrEmu6502GetStackPointer(cpu);
+                hist[nh % HIST].rd = ramrd, hist[nh % HIST].wr = ramwrt;
+                hist[nh % HIST].zp = altzp, hist[nh % HIST].bank = (uint8_t)bank;
+                hist[nh % HIST].lc = (uint8_t)(lcread * 2 + lcbank2);
+                hist[nh % HIST].p = vrEmu6502GetStatus(cpu);
+                nh++;
+            }
+            if (pc == 0xA800 && !lcread)
+                armed = 1;              /* past the boot loader */
+            if (armed && pc == trap && (altzp || !getenv("TRAPUSER"))) {
+                unsigned k;
+
+                printf("REGS a=%02X x=%02X y=%02X E2=%02X%02X E4=%02X%02X\n",
+                       vrEmu6502GetAcc(cpu), vrEmu6502GetX(cpu),
+                       vrEmu6502GetY(cpu), auxm[bank % 128][0xE3],
+                       auxm[bank % 128][0xE2], auxm[bank % 128][0xE5],
+                       auxm[bank % 128][0xE4]);
+
+                for (k = nh > HIST ? nh - HIST : 0; k < nh; k++)
+                    printf("TRACE %04X sp=%02X rd=%d wr=%d zp=%d bank=%d lc=%d p=%02X\n",
+                           hist[k % HIST].pc, hist[k % HIST].sp, hist[k % HIST].rd,
+                           hist[k % HIST].wr, hist[k % HIST].zp, hist[k % HIST].bank,
+                           hist[k % HIST].lc, hist[k % HIST].p);
+                break;
+            }
+        }
+        if (via_period) {
+            if (!--via_count) {
+                via_count = via_period;
+                via_ifr |= 0x40;
+            }
+            *vrEmu6502Int(cpu) = via_ifr & via_ier & 0x40 ? IntRequested
+                                                          : IntCleared;
+        }
+        /* the kernel's stack: main page 1, from the first handoff on */
+        if (!altzp && vrEmu6502GetStackPointer(cpu) < minsp &&
+            vrEmu6502GetStackPointer(cpu) > 0x40)
+            minsp = vrEmu6502GetStackPointer(cpu);
         if (cycles % 5000)
             continue;
+        if (khead != ktail || !strobe_clear)
+            typed_at = cycles;
         if (next < nonk && khead == ktail && strobe_clear &&
+            cycles - typed_at >= (next ? settle : 0) &&
             shows(on[next][0])) {
             const char *k = on[next++][1];
 
@@ -238,7 +508,8 @@ int main(int argc, char **argv)
             rebooted = 1;
             break;
         }
-        if (until && next == nonk && shows(until))
+        if (until && next == nonk && khead == ktail &&
+            cycles - typed_at >= (nonk ? settle : 0) && shows(until))
             break;
     }
     if (dump) {
@@ -247,11 +518,23 @@ int main(int argc, char **argv)
         fwrite(mainm, 1, 0xC000, f);
         fclose(f);
     }
+    if (save) {
+        FILE *f = fopen(save, "wb");
+
+        fwrite(volume, 1, (size_t)volume_len, f);
+        fclose(f);
+    }
+    if (getenv("INITSTATE")) {
+        printf("INIT");
+        for (i = 0x1200; i < 0x1220; i++)
+            printf(" %02X", auxm[1][i]);
+        printf("\n");
+    }
     screen(s);
     printf("STATE cols=%d rd=%d wr=%d zp=%d bank=%d 80store=%d pc=%04X "
-           "cycles=%llu typed=%d/%d rebooted=%d\n", col80 ? 80 : 40, ramrd,
+           "cycles=%llu typed=%d/%d rebooted=%d minsp=%02X\n", col80 ? 80 : 40, ramrd,
            ramwrt, altzp, bank, store80, vrEmu6502GetPC(cpu), cycles, next,
-           nonk, rebooted);
+           nonk, rebooted, minsp);
     printf("BOOTINFO");
     for (i = 0; i < 100; i++)
         printf(" %02X", mainm[0x300 + i]);

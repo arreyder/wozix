@@ -1,0 +1,392 @@
+/* pdos_test.c -- host test of pdos.c: MLI calls against a real a2minix image,
+ * with a fake 64 KiB Main memory. usage: pdos_test IMAGE (modified in place)
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "pdos.h"
+
+static uint8_t mainm[0x10000];
+static uint8_t *img;
+static long img_len;
+static int checks, failed;
+
+#define CHECK(c, ...) do { checks++; if (!(c)) { failed++; \
+    printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); \
+    printf("\n"); } } while (0)
+
+static int rd(void *ctx, uint32_t blk, uint8_t *buf)
+{
+    (void)ctx;
+    if ((long)(blk + 1) * 512 > img_len)
+        return -5;
+    memcpy(buf, img + blk * 512, 512);
+    return 0;
+}
+
+static int wr(void *ctx, uint32_t blk, const uint8_t *buf)
+{
+    (void)ctx;
+    if ((long)(blk + 1) * 512 > img_len)
+        return -5;
+    memcpy(img + blk * 512, buf, 512);
+    return 0;
+}
+
+/* the 6502 side refuses I/O and language-card pages */
+int pd_cin(void *dst, uint16_t src, uint16_t len)
+{
+    if ((uint32_t)src + len > 0xC000)
+        return -1;
+    memcpy(dst, mainm + src, len);
+    return 0;
+}
+
+int pd_cout(uint16_t dst, const void *src, uint16_t len)
+{
+    if ((uint32_t)dst + len > 0xC000)
+        return -1;
+    memcpy(mainm + dst, src, len);
+    return 0;
+}
+
+/* -- the kernel's side: parameter lists at $1000, paths at $1100 --------- */
+
+#define PARMS 0x1000
+#define PATH1 0x1100
+#define PATH2 0x1180
+#define BUF   0x4000
+
+static void pstr(uint16_t at, const char *s)
+{
+    mainm[at] = (uint8_t)strlen(s);
+    memcpy(mainm + at + 1, s, strlen(s));
+}
+
+static void p16(uint16_t at, uint16_t v)
+{
+    mainm[at] = (uint8_t)v;
+    mainm[at + 1] = (uint8_t)(v >> 8);
+}
+
+static uint16_t g16(uint16_t at)
+{
+    return (uint16_t)(mainm[at] | mainm[at + 1] << 8);
+}
+
+static uint8_t mli_path(uint8_t cmd, uint8_t count, const char *path)
+{
+    memset(mainm + PARMS, 0, 32);
+    mainm[PARMS] = count;
+    p16(PARMS + 1, PATH1);
+    pstr(PATH1, path);
+    return pd_call(cmd, PARMS);
+}
+
+static int op(const char *path)         /* ref, or -error */
+{
+    uint8_t e = mli_path(0xC8, 3, path);
+
+    return e ? -e : mainm[PARMS + 5];
+}
+
+static uint8_t io(uint8_t cmd, int ref, uint16_t buf, uint16_t req,
+                  uint16_t *done)
+{
+    uint8_t e;
+
+    mainm[PARMS] = 4;
+    mainm[PARMS + 1] = (uint8_t)ref;
+    p16(PARMS + 2, buf);
+    p16(PARMS + 4, req);
+    p16(PARMS + 6, 0xAAAA);
+    e = pd_call(cmd, PARMS);
+    if (done)
+        *done = g16(PARMS + 6);
+    return e;
+}
+
+static uint8_t byref(uint8_t cmd, uint8_t count, int ref)
+{
+    mainm[PARMS] = count;
+    mainm[PARMS + 1] = (uint8_t)ref;
+    return pd_call(cmd, PARMS);
+}
+
+static uint8_t mark(uint8_t cmd, int ref, uint32_t *v)
+{
+    uint8_t e;
+
+    mainm[PARMS] = 2;
+    mainm[PARMS + 1] = (uint8_t)ref;
+    mainm[PARMS + 2] = (uint8_t)*v;
+    mainm[PARMS + 3] = (uint8_t)(*v >> 8);
+    mainm[PARMS + 4] = (uint8_t)(*v >> 16);
+    e = pd_call(cmd, PARMS);
+    *v = g16(PARMS + 2) | (uint32_t)mainm[PARMS + 4] << 16;
+    return e;
+}
+
+static uint8_t create(const char *path, uint8_t type, uint16_t aux,
+                      uint8_t storage)
+{
+    memset(mainm + PARMS, 0, 32);
+    mainm[PARMS] = 7;
+    p16(PARMS + 1, PATH1);
+    pstr(PATH1, path);
+    mainm[PARMS + 3] = 0xC3;
+    mainm[PARMS + 4] = type;
+    p16(PARMS + 5, aux);
+    mainm[PARMS + 7] = storage;
+    return pd_call(0xC0, PARMS);
+}
+
+static uint8_t rename2(const char *a, const char *b)
+{
+    mainm[PARMS] = 2;
+    p16(PARMS + 1, PATH1);
+    p16(PARMS + 3, PATH2);
+    pstr(PATH1, a);
+    pstr(PATH2, b);
+    return pd_call(0xC2, PARMS);
+}
+
+static uint8_t gfi(const char *path) { return mli_path(0xC4, 10, path); }
+
+/* A directory as maux's libc reads it: 512 bytes at a time, entry length and
+ * count from the header. Fills names "a b c "; returns the file count. */
+static int listdir(const char *path, char *names, int *blocks)
+{
+    int ref = op(path), n = 0, count, slot = 1;
+    uint16_t done;
+
+    names[0] = 0;
+    *blocks = 0;
+    if (ref < 0)
+        return ref;
+    if (io(0xCA, ref, BUF, 512, &done) || done != 512)
+        return -999;
+    *blocks = 1;
+    count = g16(BUF + 4 + 0x21);
+    CHECK(mainm[BUF + 4 + 0x1F] == 39 && mainm[BUF + 4 + 0x20] == 13,
+          "header geometry %u/%u", mainm[BUF + 4 + 0x1F],
+          mainm[BUF + 4 + 0x20]);
+    while (n < count) {
+        uint8_t *e;
+
+        if (slot == 13) {
+            if (io(0xCA, ref, BUF, 512, &done) || done != 512)
+                return -998;
+            (*blocks)++;
+            slot = 0;
+        }
+        e = mainm + BUF + 4 + 39 * slot++;
+        if (!(e[0] >> 4))
+            continue;
+        strncat(names, (char *)e + 1, e[0] & 15);
+        strcat(names, " ");
+        n++;
+    }
+    CHECK(io(0xCA, ref, BUF, 512, &done) == 0x4C && !done, "directory EOF");
+    byref(0xCC, 1, ref);
+    return n;
+}
+
+int main(int argc, char **argv)
+{
+    char names[4096];
+    uint16_t done;
+    uint32_t v;
+    int ref, ref2, n, blocks, i;
+    FILE *f;
+
+    if (argc != 2 || !(f = fopen(argv[1], "rb"))) {
+        fprintf(stderr, "usage: pdos_test IMAGE\n");
+        return 2;
+    }
+    fseek(f, 0, SEEK_END);
+    img_len = ftell(f);
+    rewind(f);
+    img = malloc((size_t)img_len);
+    if (fread(img, 1, (size_t)img_len, f) != (size_t)img_len)
+        return 2;
+    fclose(f);
+
+    pd_init(rd, wr);
+    pd.slot = 7;
+    CHECK(gfi("/") == 0x27, "a call before the mount");
+    memset(mainm + PARMS, 0, 4);
+    CHECK(pd_call(PD_MOUNT, PARMS) == 0, "mount");
+
+    CHECK(create("/etc/dated", 0x04, 0, 1) == 0, "create /etc/dated");
+    CHECK(mx_setattr(&pd.fs, "/etc/dated", MX_SA_MTIME, 0, 0, 0,
+                     1796999400ul) == MX_OK, "date it");   /* 2026-12-11 14:30 */
+
+    /* open, read, marks */
+    ref = op("/etc/motd");
+    CHECK(ref >= 1, "open /etc/motd: %d", ref);
+    CHECK(io(0xCA, ref, BUF, 5, &done) == 0 && done == 5 &&
+          !memcmp(mainm + BUF, "hello", 5), "read 5");
+    v = 0;
+    CHECK(mark(0xCF, ref, &v) == 0 && v == 5, "GET_MARK %u", (unsigned)v);
+    v = 0;
+    CHECK(mark(0xD1, ref, &v) == 0 && v == 12, "GET_EOF %u", (unsigned)v);
+    v = 6;
+    CHECK(mark(0xCE, ref, &v) == 0, "SET_MARK");
+    CHECK(io(0xCA, ref, BUF, 100, &done) == 0 && done == 6 &&
+          !memcmp(mainm + BUF, "world\n", 6), "read after seek: %u", done);
+    CHECK(io(0xCA, ref, BUF, 100, &done) == 0x4C && done == 0, "EOF");
+    CHECK(io(0xCA, ref, 0xBFFF, 100, &done) == 0x4C, "EOF touches no buffer");
+    v = 0;
+    mark(0xCE, ref, &v);
+    CHECK(io(0xCA, ref, 0xBFFF, 100, &done) == 0x53, "buffer into I/O");
+    CHECK(byref(0xCC, 1, ref) == 0, "close");
+    CHECK(io(0xCA, ref, BUF, 1, &done) == 0x43, "read after close");
+    CHECK(op("/nope") == -0x46, "open missing: %d", op("/nope"));
+    CHECK(op("/etc/motd/x") == -0xEC, "a file as a directory");
+
+    /* paths: high bits, doubled and trailing slashes, the prefix */
+    memset(mainm + PARMS, 0, 8);
+    mainm[PARMS] = 1;
+    p16(PARMS + 1, BUF);
+    CHECK(pd_call(0xC7, PARMS) == 0 && mainm[BUF] == 1 &&
+          mainm[BUF + 1] == '/', "prefix is / after mount");
+    CHECK(mli_path(0xC6, 1, "/etc/") == 0, "SET_PREFIX /etc/");
+    mainm[PARMS] = 1;
+    p16(PARMS + 1, BUF);
+    CHECK(pd_call(0xC7, PARMS) == 0 && mainm[BUF] == 5 &&
+          !memcmp(mainm + BUF + 1, "/etc/", 5), "GET_PREFIX /etc/");
+    CHECK((ref = op("motd")) >= 1, "relative open");
+    byref(0xCC, 1, ref);
+    CHECK((ref = op("\xAF" "etc\xAF\xAF" "motd")) >= 1, "high-bit path");
+    byref(0xCC, 1, ref);
+    CHECK(mli_path(0xC6, 1, "motd") == 0xEC, "SET_PREFIX to a file");
+    CHECK(mli_path(0xC6, 1, "..") == 0, "SET_PREFIX ..");
+    CHECK(mli_path(0xC6, 1, "/") == 0, "SET_PREFIX /");
+    CHECK(op("") == -0x40, "empty path");
+
+    /* create, write, append, read back */
+    CHECK(create("/tmp/new", 0x04, 0, 1) == 0, "create");
+    CHECK(create("/tmp/new", 0x04, 0, 1) == 0x47, "create again");
+    CHECK(create("/nodir/x", 0x04, 0, 1) == 0x46, "create in a missing dir");
+    ref = op("/tmp/new");
+    for (i = 0; i < 3000; i++)
+        mainm[BUF + i] = (uint8_t)(i * 7);
+    CHECK(io(0xCB, ref, BUF, 3000, &done) == 0 && done == 3000, "write 3000");
+    v = 9000;
+    CHECK(mark(0xCE, ref, &v) == 0, "seek past EOF");
+    CHECK(io(0xCB, ref, BUF, 10, &done) == 0 && done == 10, "write after hole");
+    v = 0;
+    CHECK(mark(0xD1, ref, &v) == 0 && v == 9010, "EOF %u", (unsigned)v);
+    v = 2999;
+    mark(0xCE, ref, &v);
+    CHECK(io(0xCA, ref, BUF + 4000, 3, &done) == 0 && done == 3 &&
+          mainm[BUF + 4000] == (uint8_t)(2999 * 7) && !mainm[BUF + 4001],
+          "read into the hole");
+    v = 100;
+    CHECK(mark(0xD0, ref, &v) == 0, "SET_EOF 100");
+    v = 0;
+    mark(0xD1, ref, &v);
+    CHECK(v == 100, "truncated to %u", (unsigned)v);
+    CHECK(byref(0xCD, 1, ref) == 0 && byref(0xCC, 1, ref) == 0,
+          "flush, close");
+    CHECK(gfi("/tmp/new") == 0 && mainm[PARMS + 3] == 0xE3 &&
+          mainm[PARMS + 4] == 0x04 && mainm[PARMS + 7] == 1 &&
+          g16(PARMS + 8) == 1, "GFI of the new file");
+
+    /* attributes: aux is gid, type BIN sets x, no write access = read only */
+    CHECK(create("/tmp/prog", 0x06, 0x0800, 1) == 0, "create BIN");
+    CHECK(gfi("/tmp/prog") == 0 && mainm[PARMS + 4] == 0x06 &&
+          g16(PARMS + 5) == 0x0800, "BIN with aux $0800");
+    CHECK(gfi("/bin/sh") == 0 && g16(PARMS + 5) == 0x0800 &&
+          mainm[PARMS + 4] == 0x06, "/bin/sh loads at $0800");
+    memset(mainm + PARMS, 0, 16);
+    mainm[PARMS] = 7;
+    p16(PARMS + 1, PATH1);
+    pstr(PATH1, "/tmp/prog");
+    mainm[PARMS + 3] = 0x01;                    /* read only */
+    mainm[PARMS + 4] = 0x04;
+    p16(PARMS + 5, 0x1234);
+    p16(PARMS + 10, (26 << 9) | (12 << 5) | 11);
+    mainm[PARMS + 12] = 30;
+    mainm[PARMS + 13] = 14;
+    CHECK(pd_call(0xC3, PARMS) == 0, "SET_FILE_INFO");
+    CHECK(gfi("/tmp/prog") == 0 && mainm[PARMS + 3] == 0x21 &&
+          mainm[PARMS + 4] == 0x04 && g16(PARMS + 5) == 0x1234,
+          "attributes read back");
+    CHECK(!g16(PARMS + 10) && !g16(PARMS + 12), "no clock: dates not written");
+    /* a2minix put with no time: zero; a dated inode converts */
+    CHECK(gfi("/etc/dated") == 0 &&
+          g16(PARMS + 10) == ((26 << 9) | (12 << 5) | 11) &&
+          mainm[PARMS + 12] == 30 && mainm[PARMS + 13] == 14,
+          "date conversion: %04x %02u:%02u", g16(PARMS + 10),
+          mainm[PARMS + 13], mainm[PARMS + 12]);
+    ref = op("/tmp/prog");
+    CHECK(io(0xCB, ref, BUF, 1, &done) == 0x4E, "write to read only");
+    CHECK(mli_path(0xC1, 1, "/tmp/prog") == 0x4E, "destroy read only");
+    byref(0xCC, 1, ref);
+
+    /* directories */
+    n = listdir("/etc", names, &blocks);
+    CHECK(n == 3 && strstr(names, "motd ") && strstr(names, "rc "),
+          "ls /etc: %d '%s'", n, names);
+    CHECK(create("/tmp/d", 0x0F, 0, 0x0D) == 0, "mkdir");
+    n = listdir("/tmp/d", names, &blocks);
+    CHECK(n == 0 && blocks == 1, "empty directory: %d", n);
+    for (i = 0; i < 40; i++) {
+        char p[32];
+
+        sprintf(p, "/tmp/d/file%02d", i);
+        CHECK(create(p, 0x04, 0, 1) == 0, "create %s", p);
+    }
+    n = listdir("/tmp/d", names, &blocks);
+    CHECK(n == 40 && blocks == 4 && !strncmp(names, "file00 file01 ", 14) &&
+          strstr(names, "file39 "), "40 files: %d in %d blocks", n, blocks);
+    CHECK(mli_path(0xC6, 1, "/tmp/d") == 0 &&
+          listdir(".", names, &blocks) == 40, "ls . in a subdirectory");
+    mli_path(0xC6, 1, "/");
+    ref = op("/tmp/d");
+    v = 0;
+    CHECK(mark(0xD1, ref, &v) == 0 && v == 2048, "directory EOF %u",
+          (unsigned)v);
+    CHECK(io(0xCB, ref, BUF, 1, &done) == 0x4E, "write to a directory");
+    byref(0xCC, 1, ref);
+    CHECK(mli_path(0xC1, 1, "/tmp/d") == 0xEE, "destroy a full directory");
+
+    /* rename, destroy, open limit */
+    CHECK(rename2("/tmp/new", "/tmp/renamed") == 0, "rename");
+    CHECK(op("/tmp/new") == -0x46 && (ref = op("/tmp/renamed")) >= 1,
+          "old gone, new there");
+    CHECK(mli_path(0xC1, 1, "/tmp/renamed") == 0x4E, "destroy an open file");
+    byref(0xCC, 1, ref);
+    CHECK(mli_path(0xC1, 1, "/tmp/renamed") == 0, "destroy");
+    CHECK(gfi("/tmp/renamed") == 0x46, "destroyed");
+    CHECK(mli_path(0xC1, 1, "/") == 0x4E, "destroy the root");
+    for (i = 0; i < 8; i++)
+        CHECK((ref2 = op("/etc/motd")) == i + 1, "ref %d", ref2);
+    CHECK(op("/etc/motd") == -0x42, "ninth open");
+    CHECK(byref(0xCC, 1, 0) == 0 && op("/etc/motd") == 1, "close all");
+    byref(0xCC, 1, 0);
+
+    /* the volume, ON_LINE, bad calls */
+    CHECK(gfi("/") == 0 && mainm[PARMS + 4] == 0x0F &&
+          mainm[PARMS + 7] == 0x0F && g16(PARMS + 5) &&
+          g16(PARMS + 8) < g16(PARMS + 5), "volume GFI: %u of %u",
+          g16(PARMS + 8), g16(PARMS + 5));
+    mainm[PARMS] = 2;
+    mainm[PARMS + 1] = 0;
+    p16(PARMS + 2, BUF);
+    CHECK(pd_call(0xC5, PARMS) == 0 && mainm[BUF] == 0x74 &&
+          !memcmp(mainm + BUF + 1, "ROOT", 4) && !mainm[BUF + 16], "ON_LINE");
+    CHECK(mli_path(0xC4, 3, "/etc") == 0x04, "wrong parameter count");
+    CHECK(pd_call(0x65, PARMS) == 0x01, "QUIT is not ours");
+    CHECK(pd_call(0x80, PARMS) == 0x28, "READ_BLOCK");
+
+    f = fopen(argv[1], "wb");
+    fwrite(img, 1, (size_t)img_len, f);
+    fclose(f);
+    printf("pdos: %s (%d checks, %d failed)\n", failed ? "FAIL" : "PASS",
+           checks, failed);
+    return failed != 0;
+}
