@@ -178,6 +178,9 @@ if [[ -n $MINIX_EXTRA_TOOLS ]]; then
         TU=$(echo "$t" | tr a-z A-Z)
         "$ACX" export --raw -d "$MINIX_TOOL_PO" -o "$OUT/x-$t.bin" "BIN/$TU" >/dev/null 2>&1 ||
             { say "  FAIL: BIN/$TU not on $MINIX_TOOL_PO"; exit 1; }
+        # A2-841: df/ln/chmod already exist in the A2-729 image (its
+        # own tools); remove the target first so the maux build lands.
+        "$A2MINIX" rm "$UNIT2" "/bin/$t" >>"$LOG" 2>&1 || true
         "$A2MINIX" put "$UNIT2" "$OUT/x-$t.bin" "/bin/$t" --mode 0755 >>"$LOG" 2>&1 ||
             { say "  FAIL: staging /bin/$t into unit 2"; exit 1; }
         say "  unit 2 extra tool: /bin/$t <- $MINIX_TOOL_PO BIN/$TU $(sha256sum "$OUT/x-$t.bin" | cut -c1-16)"
