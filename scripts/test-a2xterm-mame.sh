@@ -167,7 +167,13 @@ run() {
         --type0 'echo A2921-X11-OK' --type1 'exit' --expect A2921-X11-OK \
         --timeout 1500 >"$OUT/mock-x11.log" 2>&1 &
     MOCK_PID=$!
-    "$A2NETGW" -v -listen "127.0.0.1:$gwport" -allow "127.0.0.1:$mockpx" \
+    # the mock's destination needs a CIDR rule, not a host rule: the
+    # gateway's policy admits a *name* only while it resolves to a public
+    # address, and loopback/private/link-local need an explicit prefix
+    # (internal/netgw/policy.go: AllowAddr).  A host rule here is silently
+    # refused, which is exactly how boot 2's `-allow 127.0.0.1:PORT` behaved:
+    # HELLO answered, OPEN denied, guest "cannot connect".
+    "$A2NETGW" -v -listen "127.0.0.1:$gwport" -allow "127.0.0.1/32:$mockpx" \
         >"$OUT/netgw.log" 2>&1 &
     GW_PID=$!
     sleep 0.5
@@ -188,7 +194,7 @@ run() {
     printf ' %q' "${cmd[@]:1}" >>"$dir/cmd.txt"; printf '\n' >>"$dir/cmd.txt"
     printf '# mock : python3 %s --listen 127.0.0.1:%s --log %s/mock-x11.json\n' "$MOCK" "$mockpx" "$OUT" >>"$dir/cmd.txt"
     printf '# tee  : python3 %s --listen %s --to 127.0.0.1:%s --log %s/tee.log\n' "$TEE" "$teepx" "$gwport" "$OUT" >>"$dir/cmd.txt"
-    printf '# netgw: %s -v -listen 127.0.0.1:%s -allow 127.0.0.1:%s\n' "$A2NETGW" "$gwport" "$mockpx" >>"$dir/cmd.txt"
+    printf '# netgw: %s -v -listen 127.0.0.1:%s -allow 127.0.0.1/32:%s\n' "$A2NETGW" "$gwport" "$mockpx" >>"$dir/cmd.txt"
     "${cmd[@]}" >"$dir/emu.log" 2>&1 &
     local emu=$!
     MAME_RUNS=$((MAME_RUNS + 1))
