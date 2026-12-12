@@ -45,15 +45,9 @@ ppp_fcs16:
     rts
 
 .globl ip_checksum
+; Sum big-endian words with end-around carry. rc4:rc5 holds the word
+; count, rc9 remembers an odd final byte, Y advances through each page.
 ip_checksum:
-    cpx #0
-    bne .Liref
-    cmp #65
-    bcs .Liref
-    bra .Lifast
-.Liref:
-    jmp ip_checksum_ref
-.Lifast:
     sta $04
     stx $05
     stz $06
@@ -61,52 +55,54 @@ ip_checksum:
     ldy #0
     txa
     bmi .Lidone
+    lsr $05
+    ror $04
+    lda #0
+    rol
+    sta $09
+.Licheck:
     lda $04
     ora $05
+    beq .Liodd
+    lda ($02),y
+    sta $08
+    iny
+    bne .Lihigh
+    inc $03
+.Lihigh:
+    lda ($02),y
+    iny
+    bne .Lilow
+    inc $03
+.Lilow:
+    clc
+    adc $06
+    sta $06
+    lda $08
+    adc $07
+    sta $07
+    bcc .Lilen
+    inc $06
+    bne .Lilen
+    inc $07
+.Lilen:
+    lda $04
+    bne .Lidec
+    dec $05
+.Lidec:
+    dec $04
+    bra .Licheck
+.Liodd:
+    lda $09
     beq .Lidone
-.Libyte:
     lda ($02),y
     clc
     adc $07
     sta $07
-    bcc .Lihi
+    bcc .Lidone
     inc $06
-    bne .Lihi
+    bne .Lidone
     inc $07
-.Lihi:
-    iny
-    bne .Liptr1
-    inc $03
-.Liptr1:
-    lda $04
-    bne .Lilen1
-    dec $05
-.Lilen1:
-    dec $04
-    lda $04
-    ora $05
-    beq .Lidone
-    lda ($02),y
-    clc
-    adc $06
-    sta $06
-    bcc .Lilo
-    inc $07
-    bne .Lilo
-    inc $06
-.Lilo:
-    iny
-    bne .Liptr2
-    inc $03
-.Liptr2:
-    lda $04
-    bne .Lilen2
-    dec $05
-.Lilen2:
-    dec $04
-    lda $04
-    ora $05
-    bne .Libyte
 .Lidone:
     lda $07
     eor #$ff
