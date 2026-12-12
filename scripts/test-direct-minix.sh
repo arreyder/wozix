@@ -59,6 +59,10 @@ cmp "$W/direct.hdv" "$W/again.hdv" ||
     { echo "test-direct-minix: volume not reproducible"; exit 1; }
 echo "  built twice, same bytes"
 
+echo "== direct: the VFS bank's soft stack (A2-906) =="
+python3 -I -B scripts/check-b59-stack.py build/direct/obj/b59.bin.elf \
+    toolchains/.install/llvm-mos-repaired/bin/llvm-objdump 800
+
 echo "== direct: the VFS bank's assembly helpers =="
 scripts/test-b59-asm.sh
 

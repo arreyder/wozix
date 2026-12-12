@@ -668,6 +668,25 @@ st, sc = run(disk, '--reboot', '--settle', '150000000', '--on', PROMPT,
 check(st['rebooted'] == '1' and 'y' in sc and not any('WARNING' in l for l in sc),
       'bye: the card boots again and finds the volume clean', sc)
 
+print("the VFS bank's soft stack under a heavy workload (A2-906)")
+# $BC00-$BFFF is the bank's C stack, zero until used; the register save and the
+# mailbox sit just below it. A2-902's card touched 1,009 of the 1,024 bytes in
+# rm -r; the five path-splitting calls now share their buffers.
+bank = os.path.join(W, 'stack-bank59.bin')
+st, sc = run(IMAGE, '--bank', '59', bank, *steps(
+    'mkdir -p /tmp/a/b/c/d/e/f/g/h/i/j; echo x >/tmp/a/b/c/d/e/f/g/h/i/j/file_with_a_long_name_0123456789',
+    'cd /tmp; mkdir d1 d9; i=0; while [ $i -lt 12 ]; do mkdir d1/s$i; echo data$i >d1/s$i/f; i=$((i+1)); done',
+    'cat /bin/[a-m]* >/tmp/huge; cat /tmp/huge /tmp/huge >/tmp/huge2; ln /tmp/huge /tmp/hl',
+    'mv /tmp/d1 /tmp/d9x; mkdir /tmp/e1; mv /tmp/d9x /tmp/e1/d9y; mv /tmp/d9 /tmp/e1/d9z; '
+    'mkdir /tmp/r1 /tmp/r2; echo q >/tmp/r1/f; mv /tmp/r1 /tmp/r2',
+    'rm /tmp/huge2 /tmp/huge /tmp/hl; rm -rf /tmp/e1 /tmp/r2; echo gone'))
+check('gone' in sc, 'the workload ran: deep tree, 600 KB file, mv of directories and files, rm -rf', sc)
+stk = open(bank, 'rb').read()[0xBC00:0xC000]
+low = next((i for i, b in enumerate(stk) if b), 1024)
+used = 1024 - low
+check(used <= 800, "the bank's soft stack touched %d of 1,024 bytes (limit 800; A2-902: 1,009)" % used)
+sane(st, sc, 'stack workload')
+
 print('options and shutdown')
 st, sc = run(os.path.join(W, 'cols40.hdv'), '--until', PROMPT)
 check(st['cols'] == '40', 'cols=40 survives /etc/rc', sc)
