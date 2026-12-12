@@ -1,0 +1,9 @@
+# A2-937 part 3: xsysmon against the host X11 mock over the same gateway.
+# Staged at /root/a2937-3.msh and run as `msh /root/a2937-3.msh`.
+# Two frames: each frame is one write (A2-894 batching) and five ImageText8
+# rows, whose 48-cell padding (xsysmon_pad_rate) the mock records.
+echo X01
+xsysmon -d 127.0.0.1:@XDISP@ -n 2
+echo XSYSMON-RC=$?
+echo X02
+echo A2937-X11-DONE
