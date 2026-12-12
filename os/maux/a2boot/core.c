@@ -74,6 +74,9 @@ void opts_parse(const char *line, struct bootopts *o)
             o->cols = 80;
         else if (word_is(w, n, "cols=40"))
             o->cols = 40;
+        else if (n > 6 && word_is(w, 6, "nodrv="))
+            ;               /* the kernel's: nodrv=NAME or nodrv=all, read from
+                             * the command line in the boot-info block (A2-929) */
         else if (!(n > 5 && word_is(w, 5, "baud=") &&
                    set_baud(w + 5, (u8)(n - 5), o)))
             o->unknown++;

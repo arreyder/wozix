@@ -21,9 +21,22 @@
  *                       shows on the screen, or +N cycles after the last
  *                       input to it; \r \n \e \t \b \xHH as for --on, and
  *                       \h drops the carrier (DCD), \H puts it back
+ *     --nsc "YYYY-MM-DD HH:MM:SS"
+ *                       a No-Slot Clock (DS1216E) under the CD ROM (A2-929):
+ *                       a read of $C304 resets its pattern pointer, 64 reads
+ *                       of $C300/$C301 (A0 = the bit, $5CA33AC55CA33AC5 LSB
+ *                       first) enable it, then 64 reads of $C300 return the
+ *                       clock in D0 (hundredths, seconds, minutes, hours,
+ *                       day of week, date, month, year, BCD, LSB first). Only
+ *                       while $C3xx is the internal ROM (SLOTC3ROM off or
+ *                       INTCXROM on). The NSC line after STATE says what the
+ *                       chip saw. Without it $C3xx is plain ROM: no clock
+ *     --nsc-12h         the clock runs in 12-hour mode (bit 7, AM/PM bit 5)
  *     --poison ADDR LEN fill main memory with $00 when the first keys are
  *                       typed: code that was meant to be discarded
  *     --dump FILE       write main $0000-$BFFF there when stopping
+ *     --lc FILE         write the main language card there when stopping: 16 KiB,
+ *                       $D000-$DFFF bank 2, $E000-$FFFF, then $D000-$DFFF bank 1
  *     --bank N FILE     write aux bank N $0000-$BFFF there when stopping
  *     --save FILE       write the disk there when stopping
  *     --mli             print every ProDOS-style call made through $BF00
@@ -52,6 +65,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "vrEmu6502.h"
 
@@ -88,6 +102,14 @@ static uint8_t ssc_cmd, ssc_ctl;
 static uint8_t sscq[256];               /* --ssc-in: what the receiver holds */
 static unsigned sscqh, sscqt;
 static bool dcd_lost;
+
+/* a No-Slot Clock, the DS1216E under the CD ROM (--nsc, A2-929) */
+static bool nsc_on, nsc_12h;
+static uint8_t nsc_reg[8];
+static int nsc_pos;                     /* 0-63 pattern bits matched, 64-127 data bits out */
+static bool nsc_dead;                   /* a pattern bit missed: dead until a reset */
+static unsigned nsc_resets, nsc_pattern, nsc_data, nsc_open, nsc_miss;
+static bool slotc3rom, intcxrom;        /* $C00A/$C00B and $C006/$C007 */
 static uint8_t via_read(uint16_t a);
 static void via_write(uint16_t a, uint8_t v);
 static VrEmu6502 *cpu;
@@ -140,6 +162,8 @@ static uint8_t switches(uint16_t a)
         case 0xC011: return lcbank2 << 7;
         case 0xC012: return lcread << 7;
         case 0xC013: return ramrd << 7;
+        case 0xC015: return intcxrom << 7;
+        case 0xC017: return slotc3rom << 7;
         case 0xC014: return ramwrt << 7;
         case 0xC016: return altzp << 7;
         case 0xC018: return store80 << 7;
@@ -169,6 +193,37 @@ static uint8_t switches(uint16_t a)
     return 0;
 }
 
+static uint8_t nsc_read(uint16_t a, uint8_t rom)
+{
+    static const uint8_t pat[8] = { 0xC5, 0x3A, 0xA3, 0x5C, 0xC5, 0x3A, 0xA3, 0x5C };
+
+    if (!(vrEmu6502GetStatus(cpu) & FlagI))
+        nsc_open++;                     /* the sequence ran with interrupts open */
+    if (a & 4) {                        /* A2 high: reset the pointer */
+        nsc_resets++;
+        nsc_pos = 0;
+        nsc_dead = false;
+        return rom;
+    }
+    if (nsc_dead || nsc_pos >= 128)
+        return rom;
+    if (nsc_pos < 64) {                 /* pattern: A0 is the bit */
+        nsc_pattern++;
+        if ((a & 1) != ((pat[nsc_pos >> 3] >> (nsc_pos & 7)) & 1)) {
+            nsc_dead = true;
+            nsc_miss++;
+            return rom;
+        }
+        nsc_pos++;
+        return rom;
+    } else {                            /* data: D0 */
+        int i = nsc_pos++ - 64;
+
+        nsc_data++;
+        return (uint8_t)((rom & 0xFE) | ((nsc_reg[i >> 3] >> (i & 7)) & 1));
+    }
+}
+
 static uint8_t rd(uint16_t a, bool dbg)
 {
     if (a < 0xC000)
@@ -179,6 +234,8 @@ static uint8_t rd(uint16_t a, bool dbg)
         return dbg ? 0 : switches(a);
     if (mockingboard && a >= 0xC400 && a < 0xC410)
         return dbg ? 0 : via_read(a);
+    if (nsc_on && !dbg && a >= 0xC300 && a < 0xC400 && (intcxrom || !slotc3rom))
+        return nsc_read(a, mainm[a]);
     if (a < 0xD000)
         return mainm[a];                        /* card ROM */
     if (lcread)
@@ -296,6 +353,10 @@ static void wr(uint16_t a, uint8_t v)
     case 0xC003: ramrd = true; break;
     case 0xC004: ramwrt = false; break;
     case 0xC005: ramwrt = true; break;
+    case 0xC006: intcxrom = false; break;
+    case 0xC007: intcxrom = true; break;
+    case 0xC00A: slotc3rom = false; break;
+    case 0xC00B: slotc3rom = true; break;
     case 0xC008: altzp = false; break;
     case 0xC009: altzp = true; break;
     case 0xC00C: col80 = false; break;
@@ -371,10 +432,46 @@ static long load(const char *path, uint8_t *to, long max)
     return n;
 }
 
+static uint8_t bcd(int n)
+{
+    return (uint8_t)((n / 10) << 4 | n % 10);
+}
+
+/* "YYYY-MM-DD HH:MM:SS" into the chip's eight registers (1970-2069) */
+static void nsc_set(const char *t)
+{
+    struct tm tm;
+    int y, mo, d, h, mi, sec;
+
+    if (sscanf(t, "%d-%d-%d %d:%d:%d", &y, &mo, &d, &h, &mi, &sec) != 6) {
+        fprintf(stderr, "sim: --nsc wants \"YYYY-MM-DD HH:MM:SS\"\n");
+        exit(2);
+    }
+    memset(&tm, 0, sizeof tm);
+    tm.tm_year = y - 1900;
+    tm.tm_mon = mo - 1;
+    tm.tm_mday = d;
+    timegm(&tm);                        /* tm_wday */
+    nsc_reg[0] = 0;                     /* hundredths */
+    nsc_reg[1] = bcd(sec);
+    nsc_reg[2] = bcd(mi);
+    if (nsc_12h) {
+        int h12 = h % 12 ? h % 12 : 12;
+
+        nsc_reg[3] = (uint8_t)(0x80 | (h >= 12 ? 0x20 : 0) | bcd(h12));
+    } else {
+        nsc_reg[3] = bcd(h);
+    }
+    nsc_reg[4] = (uint8_t)(tm.tm_wday + 1);
+    nsc_reg[5] = bcd(d);
+    nsc_reg[6] = bcd(mo);
+    nsc_reg[7] = bcd(y % 100);
+}
+
 int main(int argc, char **argv)
 {
     const char *on[16][2], *until = NULL, *dump = NULL, *save = NULL;
-    const char *bankfile = NULL, *profile = NULL;
+    const char *bankfile = NULL, *profile = NULL, *lcfile = NULL;
     unsigned long long consumed = 0;
     long poison = -1, poisonlen = 0;
     int dumpbank = 0, reboot = 0;
@@ -416,6 +513,11 @@ int main(int argc, char **argv)
             trap = strtol(argv[++i], NULL, 0);
         } else if (!strcmp(argv[i], "--watch") && i + 1 < argc) {
             watch = strtol(argv[++i], NULL, 0);
+        } else if (!strcmp(argv[i], "--nsc") && i + 1 < argc) {
+            nsc_on = true;
+            nsc_set(argv[++i]);
+        } else if (!strcmp(argv[i], "--nsc-12h")) {
+            nsc_12h = true;
         } else if (!strcmp(argv[i], "--ssc") && i + 1 < argc) {
             ssc = fopen(argv[++i], "wb");
         } else if (!strcmp(argv[i], "--ssc-in") && i + 2 < argc && sscnonk < 8) {
@@ -427,6 +529,8 @@ int main(int argc, char **argv)
         } else if (!strcmp(argv[i], "--bank") && i + 2 < argc) {
             dumpbank = atoi(argv[++i]) % 128;
             bankfile = argv[++i];
+        } else if (!strcmp(argv[i], "--lc") && i + 1 < argc) {
+            lcfile = argv[++i];
         } else if (!strcmp(argv[i], "--mli")) {
             mli = 1;
         } else if (!strcmp(argv[i], "--mockingboard")) {
@@ -670,6 +774,12 @@ int main(int argc, char **argv)
         fwrite(auxm[dumpbank], 1, 0xC000, f);
         fclose(f);
     }
+    if (lcfile) {
+        FILE *f = fopen(lcfile, "wb");
+
+        fwrite(lc, 1, sizeof lc, f);
+        fclose(f);
+    }
     if (dump) {
         FILE *f = fopen(dump, "wb");
 
@@ -701,6 +811,9 @@ int main(int argc, char **argv)
            ramwrt, altzp, bank, store80, vrEmu6502GetPC(cpu), cycles, next,
            nonk, rebooted, minsp, ssc_cmd, ssc_ctl, consumed, sp_reads,
            sp_writes, card_cycles);
+    if (nsc_on)
+        printf("NSC resets=%u pattern=%u data=%u miss=%u irqopen=%u c3rom=%d cxrom=%d\n",
+               nsc_resets, nsc_pattern, nsc_data, nsc_miss, nsc_open, slotc3rom, intcxrom);
     printf("BOOTINFO");
     for (i = 0; i < 100; i++)
         printf(" %02X", mainm[0x300 + i]);

@@ -27,8 +27,11 @@ replaced freely.
 | `/boot/cmdline` | optional: one line of default boot options |
 
 Options: `single`, `quiet`, `verbose`, `console=crt|serial`,
-`baud=50..19200|115200`, `cols=80|40`. Later words win. `console=serial` and
-`baud=` are only passed on: a2boot itself talks to the screen.
+`baud=50..19200|115200`, `cols=80|40`, `nodrv=NAME` (repeatable) and
+`nodrv=all`. Later words win. `console=serial` and `baud=` are only passed on:
+a2boot itself talks to the screen. `nodrv=` is the kernel's: `__init` reads it
+from the command line in the boot-info block and does not open
+`/lib/drv/NAME.drv` (`all`: none of them); a2boot only knows it is not a typo.
 
 ## Keys
 

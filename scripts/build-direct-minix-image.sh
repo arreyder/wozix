@@ -9,6 +9,8 @@
 #                  release tool of that name
 #   --etc DIR      likewise for /etc (files go in as they are)
 #   --usr          also copy the release /usr (manual pages)
+#   --drv DIR      every file in DIR installed as /lib/drv/<name>, mode 0644
+#                  (A2-929: boot-time micro-drivers; see os/maux/direct/README.md)
 #   --zones N, --inodes N, --mkdir PATH (repeatable)
 # Needs os/maux/build.sh patched to have run (third_party/src/maux-patched).
 set -euo pipefail
@@ -18,6 +20,7 @@ OUT="$ROOT/build/disks/maux-direct.hdv"
 CMDLINE=
 TOOLS_DIR=
 ETC_DIR=
+DRV_DIR=
 USR=
 ZONES=8192
 INODES=512
@@ -28,11 +31,12 @@ while [ $# -gt 0 ]; do
         --cmdline) CMDLINE=$2; shift 2 ;;
         --tools) TOOLS_DIR=$2; shift 2 ;;
         --etc) ETC_DIR=$2; shift 2 ;;
+        --drv) DRV_DIR=$2; shift 2 ;;
         --usr) USR=1; shift ;;
         --zones) ZONES=$2; shift 2 ;;
         --inodes) INODES=$2; shift 2 ;;
         --mkdir) DIRS+=(--mkdir "$2"); shift 2 ;;
-        *) echo "usage: $0 [--out F] [--cmdline T] [--tools D] [--etc D] [--usr]" \
+        *) echo "usage: $0 [--out F] [--cmdline T] [--tools D] [--etc D] [--drv D] [--usr]" \
                 "[--zones N] [--inodes N] [--mkdir P]..." >&2; exit 2 ;;
     esac
 done
@@ -144,6 +148,12 @@ printf '%s /bin/bye 0755 $0800\n' "$O/root/bye" >>"$O/root/ours"
 if [ -n "$TOOLS_DIR" ]; then
     for f in "$TOOLS_DIR"/*; do
         printf '%s /bin/%s 0755 $0800\n' "$f" "${f##*/}" >>"$O/root/ours"
+    done
+fi
+if [ -n "$DRV_DIR" ]; then
+    DIRS+=(--mkdir /lib --mkdir /lib/drv)
+    for f in "$DRV_DIR"/*.drv; do
+        printf '%s /lib/drv/%s 0644 $0000\n' "$f" "${f##*/}" >>"$O/root/ours"
     done
 fi
 # the last line naming a path wins
