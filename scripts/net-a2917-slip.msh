@@ -29,6 +29,8 @@ echo "A2917-IFCONFIG"
 ifconfig
 echo "A2917-NETSTAT"
 netstat
+echo "A2917-SERIAL"
+dmesg
 echo "A2917-DONE"
 sync
 shutdown

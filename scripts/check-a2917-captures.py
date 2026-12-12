@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """A2-917 scorecard over the retained MAME captures (0 boots to re-run).
 
+A2-943 additions: the netstat counters must read overruns 0 / drops 0, and the
+guest's own `dmesg` (marker A2917-SERIAL) must show the slot 2 6551 link.
+
 A capture is a window, not a log: every value check hangs off the script's
 own output marker, and a marker that appears twice (the screen can repeat a
 line) is taken at its first occurrence.  Nothing is asserted that was not
@@ -185,6 +188,30 @@ else:
         report('ok', 'netstat: the transport is up')
     else:
         report('FAIL', 'netstat: the transport is up')
+    ov = next((m.group(1) for m in (re.search(r'overruns: (\d+)', ln)
+                                    for ln in w) if m), None)
+    dr = next((m.group(1) for m in (re.search(r'drops: (\d+)', ln)
+                                    for ln in w) if m), None)
+    if ov is None or dr is None:
+        report('FAIL', 'netstat: overruns 0 and drops 0',
+               'no overruns/drops counters in netstat')
+    elif ov == '0' and dr == '0':
+        report('ok', 'netstat: overruns 0 and drops 0',
+               'overruns %s, drops %s' % (ov, dr))
+    else:
+        report('FAIL', 'netstat: overruns 0 and drops 0',
+               'overruns %s, drops %s' % (ov, dr))
+
+# ---- the serial link as the guest's own dmesg reports it (A2-943) ----------
+w = between('A2917-SERIAL', 'A2917-DONE')
+if w is None:
+    report('note', 'serial: dmesg shows the slot 2 6551 link',
+           'A2917-SERIAL marker missing (guest script predates A2-943)')
+elif any(re.search(r'\[ OK \] Serial: slot 2 6551', ln) for ln in w):
+    report('ok', 'serial: dmesg shows the slot 2 6551 link')
+else:
+    report('FAIL', 'serial: dmesg shows the slot 2 6551 link',
+           'no "[ OK ] Serial: slot 2 6551" line in the guest dmesg')
 
 # ---- the halt --------------------------------------------------------------
 w = window('A2917-DONE')
