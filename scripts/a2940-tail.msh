@@ -1,0 +1,28 @@
+# A2-940 boot 3: the soak's tail -- the bounded file churn and the bank-59
+# stack + kstat telemetry -- staged at /root/a2940-tail.msh.  One script, so
+# the console types one command and nothing queues in the input ring while a
+# phase runs (boot 2's churn command lost its head that way).
+# Every loop is <=10 iterations in a fresh heap (A2-925) and every count is
+# `ls <dir> | wc -l` (msh caps a command at MAX_ARGS=24).
+log=/root/a2940-tail.log
+echo TAIL-BEGIN
+mkdir /tmp/churn
+i=0; while [ $i -lt 10 ]; do echo "CHUNK-$i" > /tmp/churn/f$i; i=$((i + 1)); done
+echo CHURN-COUNT=$(ls /tmp/churn | wc -l)
+cksum /tmp/churn/f0 /tmp/churn/f5 /tmp/churn/f9
+echo CHURN-CKSUM-DONE
+mv /tmp/churn/f0 /tmp/churn/g0
+cp /tmp/churn/g0 /tmp/churn/h0
+cmp /tmp/churn/g0 /tmp/churn/h0
+echo CMP-RC=$?
+rm -rf /tmp/churn
+echo CHURN-LEFT=$(ls /tmp | wc -l)
+echo CHURN-DONE
+mem -b 59 BCD0 304 > /root/a2940-stack.txt
+echo STACK-RC=$?
+echo "== telemetry after the churn" >> $log
+vmstat >> $log
+iostat >> $log
+free >> $log
+echo TELEM-DONE
+echo SOAK-END

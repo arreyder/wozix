@@ -112,9 +112,51 @@ def build(dirname):
     return dirname
 
 
-def run_checker(dirname):
-    out = subprocess.run([sys.executable, CHECKER, dirname, "--bin-count", str(BIN_COUNT)],
-                         capture_output=True, text=True)
+def build_tail(dirname):
+    """Boot 3's shape: the tail script, the stack dump, the halt."""
+    os.makedirs(dirname, exist_ok=True)
+    tr = []
+    tr.append("[ OK ] Mounted / (minix v2, read-write)\n")
+    tr.append("[ OK ] Starting /bin/msh\n")
+    tr.append("msh$\n")
+    tr.append("TAIL-BEGIN\n")
+    tr.append("CHURN-COUNT=10\n")
+    for n in (0, 5, 9):
+        body = check.enc_console(b"CHUNK-%d\n" % n)
+        tr.append("%d %d /tmp/churn/f%d\n" % (check.posix_cksum(body), len(body), n))
+    tr.append("CHURN-CKSUM-DONE\n")
+    tr.append("CMP-RC=0\n")
+    tr.append("CHURN-LEFT=0\n")
+    tr.append("CHURN-DONE\n")
+    tr.append("STACK-RC=0\n")
+    tr.append("TELEM-DONE\n")
+    tr.append("SOAK-END\n")
+    tr.append("System halted -- it is safe to reset.\n")
+    with open(os.path.join(dirname, "transcript.txt"), "w") as f:
+        f.write("".join(tr))
+    dump = []
+    for i in range(0, 0x130, 16):
+        addr = 0xBCD0 + i
+        if addr < 0xBDC0:
+            dump.append("%04X: %s" % (addr, " ".join(["00"] * 16)))
+        elif addr == 0xBDC0:
+            dump.append("%04X: 01 %s" % (addr, " ".join(["00"] * 15)))
+        else:
+            dump.append("%04X: %s" % (addr, " ".join(["00"] * 16)))
+    with open(os.path.join(dirname, "stack59.txt"), "wb") as f:
+        f.write(check.enc_console(("\n".join(dump) + "\n").encode()))
+    with open(os.path.join(dirname, "summary.txt"), "w") as f:
+        f.write("frames=900 why=halt seen\n")
+    with open(os.path.join(dirname, "postrun.txt"), "w") as f:
+        f.write("fsck.minix rc 0\n")
+        f.write("a2minix fsck rc 0\n")
+        f.write("block0 identical\n")
+    return dirname
+
+
+def run_checker(dirname, mode="full"):
+    out = subprocess.run([sys.executable, CHECKER, dirname, "--bin-count", str(BIN_COUNT),
+                          "--mode", mode], capture_output=True, text=True)
     return out.returncode, out.stdout + out.stderr
 
 
@@ -149,6 +191,20 @@ def main():
             ok = False
         else:
             print("ok   the synthetic clean run passes (%d checks, 0 failed)"
+                  % int(re.search(r"(\d+) checks", text).group(1)))
+    finally:
+        shutil.rmtree(good, ignore_errors=True)
+
+    good = tempfile.mkdtemp(prefix="a2940-tail-good-")
+    try:
+        build_tail(good)
+        rc, text = run_checker(good, "tail")
+        if rc != 0:
+            print("FAIL the synthetic tail run did not pass:")
+            print(text)
+            ok = False
+        else:
+            print("ok   the synthetic tail run passes (%d checks, 0 failed)"
                   % int(re.search(r"(\d+) checks", text).group(1)))
     finally:
         shutil.rmtree(good, ignore_errors=True)
@@ -223,6 +279,35 @@ def main():
     ok &= expect_fail("a run stopped on a cap",
                       mutate_text("summary.txt", "why=halt seen", "why=wall cap"),
                       "stopped on the halt")
+
+    def tail_fail(name, mutate, want):
+        tmp = tempfile.mkdtemp(prefix="a2940-tail-bad-")
+        try:
+            build_tail(tmp)
+            mutate(tmp)
+            rc, text = run_checker(tmp, "tail")
+            fails = [l for l in text.splitlines() if l.startswith("FAIL")]
+            if rc == 0 or not fails:
+                print("FAIL %s: the tail checker still passed: %s" % (name, text.strip().splitlines()[-3:]))
+                return False
+            if want not in "\n".join(fails):
+                print("FAIL %s: failed, but not on the intended check: %s" % (name, fails[:3]))
+                return False
+            print("ok   %s: %s" % (name, fails[0]))
+            return True
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    ok &= tail_fail("a tail without the churn",
+                    mutate_text("transcript.txt", "CHURN-COUNT=10\n", ""),
+                    "ten files were created")
+    ok &= tail_fail("a tail with a corrupted stack dump",
+                    mutate_text("stack59.txt", "", "", binary=True) if False else
+                    (lambda d: open(os.path.join(d, "stack59.txt"), "wb").write(b"")),
+                    "stack dump is readable")
+    ok &= tail_fail("a tail that did not halt",
+                    mutate_text("summary.txt", "why=halt seen", "why=time budget"),
+                    "stopped on the halt")
 
     print("test_check_a2940_captures: %s" % ("PASS" if ok else "FAIL"))
     return 0 if ok else 1

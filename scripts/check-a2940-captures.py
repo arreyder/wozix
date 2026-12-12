@@ -71,10 +71,83 @@ class Score:
         print("note %s%s" % (name, ("  [%s]" % detail) if detail else ""))
 
 
+def tail_checks(sc, tr, last, rd):
+    """The soak's tail (boot 3): the churn, the stack dump and the telemetry."""
+    def find_after(pattern, start):
+        lines = tr.splitlines()
+        for i in range(start + 1, len(lines)):
+            if re.search(pattern, lines[i]):
+                return i
+        return None
+
+    def seq(pattern, name, start):
+        i = find_after(pattern, start)
+        sc.check(i is not None, name, "line %s" % i if i is not None else "not found")
+        return i if i is not None else start
+
+    last = seq(r"^TAIL-BEGIN$", "the tail began", last)
+    last = seq(r"^CHURN-COUNT=10$", "ten files were created", last)
+    host = {n: posix_cksum(enc_console(b"CHUNK-%d\n" % n)) for n in (0, 5, 9)}
+    for n in (0, 5, 9):
+        m = None
+        i = last
+        lines = tr.splitlines()
+        for j in range(last + 1, len(lines)):
+            mm = re.match(r"^(\d+) (\d+) /tmp/churn/f%d$" % n, lines[j])
+            if mm:
+                m, i = mm, j
+                break
+        sc.check(m is not None and int(m.group(1)) == host[n] and int(m.group(2)) == 8,
+                 "churn f%d's cksum matches the host oracle (console-encoded)" % n,
+                 "guest %s host %d" % ((m.group(1), m.group(2)) if m else "missing", host[n]))
+        if i is not None:
+            last = i
+    last = seq(r"^CHURN-CKSUM-DONE$", "the churn cksums were printed", last)
+    last = seq(r"^CMP-RC=0$", "the renamed copy compares equal", last)
+    last = seq(r"^CHURN-LEFT=0$", "rm -rf left /tmp empty", last)
+    last = seq(r"^CHURN-DONE$", "the churn finished", last)
+    last = seq(r"^STACK-RC=0$", "the bank-59 stack dump returned 0", last)
+    last = seq(r"^TELEM-DONE$", "the telemetry ran", last)
+    last = seq(r"^SOAK-END$", "the soak ended", last)
+    last = seq(r"^System halted -- it is safe to reset\.$", "the clean halt", last)
+
+    raw = read(os.path.join(rd, "stack59.txt"), binary=True)
+    dec = dec_console(raw).decode("latin-1")
+    depth = 0
+    found = False
+    rows = re.findall(r"^([0-9A-F]{4}):\s*((?:[0-9A-F]{2} )*[0-9A-F]{2})", dec, re.M)
+    for addr, hexes in rows:
+        for k, h in enumerate(hexes.split()):
+            if int(h, 16):
+                depth = 0xC000 - (int(addr, 16) + k)
+                found = True
+                break
+        if found:
+            break
+    if not rows:
+        sc.check(False, "the bank-59 stack dump is readable", repr(dec[:80]))
+    else:
+        sc.check(depth <= 800, "the bank-59 soft stack stayed within 800 bytes",
+                 "%d of 1024 touched (all zeros in the window: depth 0)" % depth)
+        sc.note("stack depth", "%d bytes (the A2-906 gate is 800)" % depth)
+
+    summary = read(os.path.join(rd, "summary.txt")).strip()
+    sc.check("why=halt seen" in summary, "the run stopped on the halt", summary)
+    post = read(os.path.join(rd, "postrun.txt"))
+    sc.check("fsck.minix rc 0" in post, "fsck.minix -f after the run",
+             [l for l in post.splitlines() if "fsck" in l][:2])
+    sc.check("a2minix fsck rc 0" in post, "a2minix fsck after the run")
+    sc.check("block0 identical" in post, "block 0 unchanged against the pin")
+    print("check-a2940: %d checks, %d failed" % (sc.passed + sc.failed, sc.failed))
+    print("check-a2940: %s" % ("PASS" if sc.failed == 0 else "FAIL"))
+    return 0 if sc.failed == 0 else 1
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("rundir")
     ap.add_argument("--bin-count", type=int, default=184)
+    ap.add_argument("--mode", choices=("full", "tail"), default="full")
     a = ap.parse_args()
     rd = a.rundir
     tr = read(os.path.join(rd, "transcript.txt"))
@@ -95,13 +168,16 @@ def main():
 
     # ------------------------------------------------------- boot + opt-out
     # the order on the glass: countdown -> menu editor -> the boot lines ->
-    # the driver log line (bootmsg puts it on the console) -> the prompt
+    # the driver log line (bootmsg puts it on the console) -> the prompt.
+    # The tail mode (boot 3) has no menu: the countdown auto-boots maux.
     last = -1
-    last = seq(r"^booting 1 in \d s: 1/2 boot, other menu$", "the a2boot countdown", last)
-    last = seq(r"^opts> nodrv=nsc_?$", "the menu's o editor took `nodrv=nsc`", last)
+    if a.mode == "full":
+        last = seq(r"^booting 1 in \d s: 1/2 boot, other menu$", "the a2boot countdown", last)
+        last = seq(r"^opts> nodrv=nsc_?$", "the menu's o editor took `nodrv=nsc`", last)
     last = seq(r"^\[ OK \] Mounted / \(minix v2, read-write\)$", "the mount line", last)
-    last = seq(r"^\[ OK \] Driver nsc: off$",
-               "the boot log shows the skip: [ OK ] Driver nsc: off", last)
+    if a.mode == "full":
+        last = seq(r"^\[ OK \] Driver nsc: off$",
+                   "the boot log shows the skip: [ OK ] Driver nsc: off", last)
     last = seq(r"^\[ OK \] Starting /bin/msh$", "boot reaches msh", last)
     last = seq(r"^msh\$ ?$", "the live prompt", last)
     sc.check(find_after(r"no clock found", 0) is None,
@@ -109,6 +185,9 @@ def main():
     fails = [l for l in tr.splitlines() if l.startswith("[FAIL]")]
     sc.check(not fails, "nothing printed [FAIL]", "; ".join(fails[:3]))
     sc.check(find_after(r"^msh: oom$", 0) is None, "msh never ran out of heap")
+
+    if a.mode == "tail":
+        return tail_checks(sc, tr, last, rd)
 
     # ------------------------------------------------------- the line editor
     last = seq(r"^CDX92Y3$", "C1 Up recall + Left/Right + mid-line insert runs CDX92Y3", last)
