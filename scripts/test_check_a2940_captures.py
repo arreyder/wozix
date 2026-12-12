@@ -126,11 +126,14 @@ def build_tail(dirname):
         tr.append("%d %d /tmp/churn/f%d\n" % (check.posix_cksum(body), len(body), n))
     tr.append("CHURN-CKSUM-DONE\n")
     tr.append("CMP-RC=0\n")
+    tr.append("CHURN-CREATE-DONE\n")
+    tr.append("CHURN-RM-BEGIN\n")
+    tr.append("CHURN-RM-RC=0\n")
     tr.append("CHURN-LEFT=0\n")
-    tr.append("CHURN-DONE\n")
+    tr.append("CHURN-RM-DONE\n")
     tr.append("STACK-RC=0\n")
     tr.append("TELEM-DONE\n")
-    tr.append("SOAK-END\n")
+    tr.append("TAIL-DONE\n")
     tr.append("System halted -- it is safe to reset.\n")
     with open(os.path.join(dirname, "transcript.txt"), "w") as f:
         f.write("".join(tr))
@@ -146,7 +149,7 @@ def build_tail(dirname):
     with open(os.path.join(dirname, "stack59.txt"), "wb") as f:
         f.write(check.enc_console(("\n".join(dump) + "\n").encode()))
     with open(os.path.join(dirname, "summary.txt"), "w") as f:
-        f.write("frames=900 why=halt seen\n")
+        f.write("frames=900 why=halt seen boots=1\n")
     with open(os.path.join(dirname, "postrun.txt"), "w") as f:
         f.write("fsck.minix rc 0\n")
         f.write("a2minix fsck rc 0\n")
@@ -308,6 +311,12 @@ def main():
     ok &= tail_fail("a tail that did not halt",
                     mutate_text("summary.txt", "why=halt seen", "why=time budget"),
                     "stopped on the halt")
+    ok &= tail_fail("an unexpected reboot",
+                    mutate_text("summary.txt", "boots=1", "boots=3"),
+                    "exactly one boot")
+    ok &= tail_fail("a missing rm marker",
+                    mutate_text("transcript.txt", "CHURN-RM-DONE\n", ""),
+                    "rm -rf phase finished")
 
     print("test_check_a2940_captures: %s" % ("PASS" if ok else "FAIL"))
     return 0 if ok else 1

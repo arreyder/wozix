@@ -104,11 +104,14 @@ def tail_checks(sc, tr, last, rd):
             last = i
     last = seq(r"^CHURN-CKSUM-DONE$", "the churn cksums were printed", last)
     last = seq(r"^CMP-RC=0$", "the renamed copy compares equal", last)
+    last = seq(r"^CHURN-CREATE-DONE$", "the create/cksum/cmp phase finished", last)
+    last = seq(r"^CHURN-RM-BEGIN$", "the rm -rf phase began", last)
+    last = seq(r"^CHURN-RM-RC=0$", "rm -rf returned 0", last)
     last = seq(r"^CHURN-LEFT=0$", "rm -rf left /tmp empty", last)
-    last = seq(r"^CHURN-DONE$", "the churn finished", last)
+    last = seq(r"^CHURN-RM-DONE$", "the rm -rf phase finished", last)
     last = seq(r"^STACK-RC=0$", "the bank-59 stack dump returned 0", last)
     last = seq(r"^TELEM-DONE$", "the telemetry ran", last)
-    last = seq(r"^SOAK-END$", "the soak ended", last)
+    last = seq(r"^TAIL-DONE$", "the tail ended", last)
     last = seq(r"^System halted -- it is safe to reset\.$", "the clean halt", last)
 
     raw = read(os.path.join(rd, "stack59.txt"), binary=True)
@@ -133,6 +136,9 @@ def tail_checks(sc, tr, last, rd):
 
     summary = read(os.path.join(rd, "summary.txt")).strip()
     sc.check("why=halt seen" in summary, "the run stopped on the halt", summary)
+    mb = re.search(r"boots=(\d+)", summary)
+    sc.check(mb is not None and int(mb.group(1)) == 1,
+             "exactly one boot: no unexpected reboot", summary)
     post = read(os.path.join(rd, "postrun.txt"))
     sc.check("fsck.minix rc 0" in post, "fsck.minix -f after the run",
              [l for l in post.splitlines() if "fsck" in l][:2])
