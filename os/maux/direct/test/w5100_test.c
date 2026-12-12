@@ -325,6 +325,10 @@ static void extra_tests(void) {
         setup(1); place(st); inject_raw(big,57);
         checkf(call(g_entry,7,true) && word(0x428)==(uint16_t)(st+57) && word(0x426)==0, "TCP drop discards what is pending at %04x", st);
 
+        setup(1); place(st); inject_raw(big,400); inject_raw(big,200);
+        checkf(call(g_entry,7,true) && word(0x428)==(uint16_t)(st+600) && word(0x426)==0,
+               "TCP drop of 600 bytes (a pending count over 255) at %04x", st);
+
         setup(2); place(st); { uint8_t h[8]={10,42,0,1,0,1,0,200}; inject_raw(h,8); inject_raw(big,12); }
         checkf(call(g_entry,7,true) && word(0x428)==(uint16_t)(st+20) && word(0x426)==0, "a header that claims more than there is: drop takes what there is at %04x", st);
     }

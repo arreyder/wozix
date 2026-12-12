@@ -22,8 +22,9 @@ assert {int(a, 16) for a, _ in stores} == {
     0xC084 + 16*slot + reg for slot in range(1, 8) for reg in range(4)
 }, 'utility is missing an absolute slot store'
 assert all(not re.search(r',[xy]', suffix, re.I) for _, suffix in stores), 'indexed I/O store'
-# No instruction of the utility may index into the I/O page, load or store: a read of
-# the data port advances the chip's address as much as a write does.
+# No instruction of the utility may use an absolute-indexed operand in the I/O page, load or
+# store. (The compiler reads the ports with (zp),y loads off a $C0n4 base, one bus read each;
+# check-w5100-boot.py's readback is what shows those land on the right register.)
 idx = re.findall(r'^\s*[0-9a-f]+:\s*(\w+)\s+\$[cC]0[0-9a-fA-F]{2}\s*,\s*[xyXY]', dis, re.M)
 assert not idx, 'indexed access to $C0xx in the utility: %s' % idx
 # The driver: no instruction with an indexed operand in $C080-$C0FF. Disassemble it so a
