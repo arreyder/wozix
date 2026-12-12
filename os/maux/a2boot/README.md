@@ -69,8 +69,8 @@ Copy it before using page 3. Multi-byte fields are little-endian.
 | 9 | 1 | 64 KiB aux banks |
 | 10 | 1 | boot slot |
 | 11 | 1 | SmartPort unit |
-| 12 | 2 | SmartPort dispatch address |
-| 14 | 2 | ProDOS block-driver address |
+| 12 | 2 | SmartPort dispatch address; 0 when booted from a Disk II |
+| 14 | 2 | ProDOS block-driver address; 0 when booted from a Disk II |
 | 16 | 3 | first sector of the file system |
 | 19 | 1 | columns, 40 or 80 |
 | 20 | 1 | `01` single, `02` quiet, `04` verbose, `08` console=serial |
@@ -89,3 +89,49 @@ A quick look, not a diagnostic: every 16th page of main memory and one page
 ## Tests
 
 `scripts/test-a2boot.sh` (HOST). Not yet run on MAME or hardware.
+
+## Booting from a Disk II floppy (A2-932)
+
+`scripts/build-a2boot-floppy.sh` makes a 140 KB `.dsk` (DOS order; also the `.nib` the CPU
+harness reads) that a slot 6 Disk II boots on a //e: its ROM reads track 0 sector 0 to `$0800` and
+enters it with X = `$60`; that and what follows load stage 2 to `$0C00` and enter it at `$0C04`
+as stage 1 does. No ProDOS, no SmartPort: the sectors are read by the code here.
+
+| piece | where | size |
+|---|---|---|
+| `floppy/boot0.s` | track 0, physical sector 0, `$0800` | **249 of 256 B** (7 free): the whole GCR 6-and-2 decoder (the decode table built the way the ROM builds it, address and data fields, the 4-and-4 and 6-and-2 checksums, the two-bit pieces put back), and the reading of boot1; `rdsec` and `nib` are what boot1 calls |
+| `floppy/boot1.s` | physical sectors 2 and 4, `$0900` | **280 of 512 B** (232 free): the load of stage 2 a sector at a time, the stepper seek, the retries, the error message, the check of stage 2's mark, the boot info and the entry |
+| stage 2 | the rest, 8,018 B now (of 8,192) | 32 pages: track 0 physical sectors 6 8 10 12 14 1 3 5 7 9 11 13 15, then tracks 1 and 2 in the order 0 2 4 6 8 10 12 14 1 3 5 7 9 11 13 15 |
+
+Every sector wanted is two sectors after the last, not the next: the decoder is still
+busy after a data field when the next address field goes by, so a sector read straight after
+another waits a turn of the disk (about 210 ms). Measured in the harness on a 27-page stage 2: 0.99 s
+in this order, 6.03 s in the order of the sectors. The whole of stage 2 (32 pages) takes 1.32 s
+(1,349,342 cycles); `scripts/a2floppy.py plan N` prints where the pages are. Unused sectors are
+zero.
+
+**Reading.** `rdsec` looks for D5 AA 96, checks the address field's four 4-and-4 values against
+each other (volume xor track xor sector must be the fourth) and against the track and sector it
+wants, then for D5 AA AD, reads 86 + 256 nibbles with a running xor, takes the checksum nibble, and
+puts the two-bit pieces into the low bits. It gives up (carry set) after 48 address fields that are
+not the one (three turns), and on a checksum that does not come out, and boot1 tries a sector 6
+times before it prints `A2BOOT: DISK II READ ERROR` and stops. boot0 reads boot1's two sectors
+without limit, as the ROM does: a disk without them has nothing to say. The nibble loops are the
+Disk II ROM's: 28 cycles from one nibble to the next, and one comes every 32.
+
+**Seeking** is a half-track at a time: the next phase on, 12 ms, the old one off, 12 ms
+(`seek` in `boot1.s`; two half-tracks a track). The ROM leaves the head on track 0, so that is
+where boot1 starts; stage 2 at 8,018 B ends on track 2, and the head stays there with the motor on.
+
+**Boot info at the handoff** (`$0300`, which stage 2 completes): BI_SLOT 6, BI_UNIT 1 (drive 1),
+BI_SP_ENTRY, BI_BLK_ENTRY and BI_FS_START all 0, X = `$60`. A zero SmartPort entry is how stage 2
+knows it was loaded from a Disk II: it says so (`booted from a Disk II: slot 6 drive 1`) and
+stops. It has no reader for a file system on a floppy yet; this is the loader, not the volume.
+
+**Limits.** 16-sector (P6) Disk II formats only, drive 1, the 35-track 140 KB medium; stage 2 is
+at most 32 pages. boot0 and boot1 run on a plain 6502 (the CPU check is stage 2's). Not verified on
+a real drive: the sector timing and the stepper delays are those of the ROM and of DOS 3.3's, but the
+only Disk II here is `sim.c --disk2`, a model with nibble timing, a one-shot data latch and a
+four-phase stepper. `scripts/test-a2boot-floppy.sh` builds the floppy twice, checks that its nibbles
+are CiderPress II's byte for byte, and boots it in the harness: the load, a try for every sector, the
+seek, retries, a missing sector, the handoff.

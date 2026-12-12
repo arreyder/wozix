@@ -21,6 +21,25 @@
  *                       shows on the screen, or +N cycles after the last
  *                       input to it; \r \n \e \t \b \xHH as for --on, and
  *                       \h drops the carrier (DCD), \H puts it back
+ *     --disk2 FILE.nib  boot from a Disk II in slot 6 (A2-932), as its ROM does: read
+ *                       track 0 sector 0 to $0800 and jump to $0801 with X=$60,
+ *                       the drive spinning and the head on track 0. FILE is 35
+ *                       tracks of 6,656 nibbles (a .nib; scripts/a2floppy.py makes
+ *                       one from a .dsk). The disk turns, one nibble every 32
+ *                       cycles; a read of the data latch gives the nibble under
+ *                       the head with bit 7 set once, and with it clear until the
+ *                       next one. The head moves with the phases ($C0E0-$C0E7,
+ *                       half-tracks; a phase turned on beside the head pulls it).
+ *                       The DISK2 line after STATE says how it went. Give the
+ *                       other three positional arguments as /dev/null.
+ *     --disk2-noise T S N  the first N tries to read sector S of track T see one
+ *                       bad nibble in its data (the checksum fails)
+ *     --disk2-miss T S  the address field of sector S of track T is never there
+ *     --disk2-data LO HI  the code from LO to HI is the one that reads data fields:
+ *                       the tries the DISK2 line counts, and the bad nibble of
+ *                       --disk2-noise, are the passes it reads (without this
+ *                       every read of a nibble is a try)
+ *     --halt ADDR       stop when PC reaches ADDR
  *     --poison ADDR LEN fill main memory with $00 when the first keys are
  *                       typed: code that was meant to be discarded
  *     --dump FILE       write main $0000-$BFFF there when stopping
@@ -88,6 +107,23 @@ static uint8_t ssc_cmd, ssc_ctl;
 static uint8_t sscq[256];               /* --ssc-in: what the receiver holds */
 static unsigned sscqh, sscqt;
 static bool dcd_lost;
+
+/* a Disk II in slot 6 with a drive (--disk2, A2-932) */
+static bool d2_on;
+static uint8_t d2_nib[35][6656];
+static int d2_ht;                       /* the head, in half-tracks: track 2 is 4 */
+static unsigned d2_phase;               /* energized phases, bit mask */
+static bool d2_motor, d2_q7;
+static long d2_last = -1;               /* the nibble last given to the CPU */
+static unsigned long long d2_phase_at;  /* when a phase was last turned on */
+static unsigned d2_steps, d2_min_gap = ~0u, d2_trace_n;
+static int d2_trace[48];
+static unsigned d2_attempts[35][16];
+static int d2_noise_t = -1, d2_noise_s, d2_noise_n, d2_miss_t = -1, d2_miss_s;
+static long d2_data_lo = -1, d2_data_hi = -1;
+#define D2_TRACK    6656
+#define D2_SEC0     20                  /* the first address field */
+#define D2_SECLEN   388                 /* address field, gap, data field, gap */
 static uint8_t via_read(uint16_t a);
 static void via_write(uint16_t a, uint8_t v);
 static VrEmu6502 *cpu;
@@ -169,8 +205,80 @@ static uint8_t switches(uint16_t a)
     return 0;
 }
 
+static uint8_t d2_latch(void)
+{
+    long idx = (long)(cycles / 32);
+    unsigned t = (unsigned)(d2_ht / 2), off = (unsigned)(idx % D2_TRACK), k;
+    uint8_t n;
+
+    if (!d2_motor || (d2_ht & 1) || t >= 35)
+        return 0;                       /* nothing under the head */
+    n = d2_nib[t][off];
+    for (k = 0; k < 16; k++) {
+        unsigned at = D2_SEC0 + D2_SECLEN * k;
+
+        if (off == at + 14 + 5 + 3 && idx != d2_last && (d2_data_lo < 0 ||
+            ((long)vrEmu6502GetCurrentOpcodeAddr(cpu) >= d2_data_lo &&
+             (long)vrEmu6502GetCurrentOpcodeAddr(cpu) < d2_data_hi)))
+            d2_attempts[t][k]++;        /* the first nibble of its data */
+        if ((int)t == d2_miss_t && (int)k == d2_miss_s && off == at)
+            n ^= 0x20;                  /* D5 is not D5 */
+        if ((int)t == d2_noise_t && (int)k == d2_noise_s &&
+            off == at + 14 + 5 + 3 + 100 && (int)d2_attempts[t][k] <= d2_noise_n)
+            n ^= 0x01;
+    }
+    if (idx == d2_last)
+        return (uint8_t)(n & 0x7F);     /* read already: bit 7 is clear until the next */
+    d2_last = idx;
+    return n;
+}
+
+static void d2_phase_on(unsigned p)
+{
+    int dir = 0;
+
+    if (d2_phase_at && cycles - d2_phase_at < d2_min_gap)
+        d2_min_gap = (unsigned)(cycles - d2_phase_at);
+    d2_phase_at = cycles;
+    d2_phase |= 1u << p;
+    if (d2_phase & (1u << ((d2_ht + 1) & 3)))
+        dir++;
+    if (d2_phase & (1u << ((d2_ht + 3) & 3)))
+        dir--;
+    if (dir && d2_ht + dir >= 0 && d2_ht + dir < 70) {
+        d2_ht += dir;
+        d2_steps++;
+        if (d2_trace_n < 48)
+            d2_trace[d2_trace_n++] = d2_ht;
+    }
+}
+
+static uint8_t d2_io(uint16_t a)
+{
+    unsigned r = a & 15;
+
+    if (r < 8) {
+        if (r & 1)
+            d2_phase_on(r >> 1);
+        else
+            d2_phase &= ~(1u << (r >> 1));
+        return 0;
+    }
+    switch (r) {
+    case 8:  d2_motor = false; break;
+    case 9:  d2_motor = true; break;
+    case 12: return d2_q7 ? 0 : d2_latch();
+    case 14: d2_q7 = false; break;
+    case 15: d2_q7 = true; break;
+    default: break;
+    }
+    return 0;
+}
+
 static uint8_t rd(uint16_t a, bool dbg)
 {
+    if (d2_on && a >= 0xC0E0 && a < 0xC0F0)
+        return dbg ? 0 : d2_io(a);
     if (a < 0xC000)
         return *cell(a, false);
     if (a == 0xC0A8 && ssc && !dbg)     /* the receiver's data register */
@@ -285,6 +393,10 @@ static void wr(uint16_t a, uint8_t v)
             *lccell(a) = v;
         return;
     }
+    if (d2_on && a >= 0xC0E0 && a < 0xC0F0) {
+        d2_io(a);
+        return;
+    }
     if (mockingboard && a >= 0xC400 && a < 0xC410) {
         via_write(a, v);
         return;
@@ -371,6 +483,41 @@ static long load(const char *path, uint8_t *to, long max)
     return n;
 }
 
+/* One sector of track `t`, as the ROM reads it (the explicit 6-and-2 table, not boot0's
+ * way of building one). Returns false if the track has no such sector. */
+static bool d2_sector(unsigned t, unsigned sec, uint8_t *out)
+{
+    static const uint8_t tr[64] = {
+        0x96, 0x97, 0x9A, 0x9B, 0x9D, 0x9E, 0x9F, 0xA6, 0xA7, 0xAB, 0xAC, 0xAD, 0xAE,
+        0xAF, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB9, 0xBA, 0xBB, 0xBC, 0xBD, 0xBE,
+        0xBF, 0xCB, 0xCD, 0xCE, 0xCF, 0xD3, 0xD6, 0xD7, 0xD9, 0xDA, 0xDB, 0xDC, 0xDD,
+        0xDE, 0xDF, 0xE5, 0xE6, 0xE7, 0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xEF, 0xF2,
+        0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF9, 0xFA, 0xFB, 0xFC, 0xFD, 0xFE, 0xFF };
+    uint8_t rev[256], aux[86], pri[256], prev = 0;
+    const uint8_t *n = d2_nib[t];
+    unsigned i, at = D2_SEC0 + D2_SECLEN * sec;
+
+    memset(rev, 0, sizeof rev);
+    for (i = 0; i < 64; i++)
+        rev[tr[i]] = (uint8_t)i;
+    if (n[at] != 0xD5 || n[at + 1] != 0xAA || n[at + 2] != 0x96)
+        return false;
+    at += 14 + 5 + 3;
+    for (i = 0; i < 86; i++)
+        prev = aux[i] = (uint8_t)(prev ^ rev[n[at + i]]);
+    for (i = 0; i < 256; i++)
+        prev = pri[i] = (uint8_t)(prev ^ rev[n[at + 86 + i]]);
+    if ((prev ^ rev[n[at + 342]]) != 0)
+        return false;
+    for (i = 0; i < 256; i++) {
+        unsigned shift = 2 * (i / 86);          /* nibble i % 86 holds the low bits of i, i+86, i+172 */
+        uint8_t two = (uint8_t)((aux[i % 86] >> shift) & 3);
+
+        out[i] = (uint8_t)(pri[i] << 2 | (two & 1) << 1 | two >> 1);
+    }
+    return true;
+}
+
 int main(int argc, char **argv)
 {
     const char *on[16][2], *until = NULL, *dump = NULL, *save = NULL;
@@ -379,7 +526,7 @@ int main(int argc, char **argv)
     long poison = -1, poisonlen = 0;
     int dumpbank = 0, reboot = 0;
     unsigned long long settle = 0, typed_at = 0;
-    long trap = -1;
+    long trap = -1, halt = -1;
     int lastpc = -1;
     int armed = 0, mli = 0;
     struct { uint16_t pc; uint8_t sp, rd, wr, zp, bank, lc, p; } hist[HIST];
@@ -427,6 +574,27 @@ int main(int argc, char **argv)
         } else if (!strcmp(argv[i], "--bank") && i + 2 < argc) {
             dumpbank = atoi(argv[++i]) % 128;
             bankfile = argv[++i];
+        } else if (!strcmp(argv[i], "--disk2") && i + 1 < argc) {
+            FILE *f = fopen(argv[++i], "rb");
+
+            if (!f || fread(d2_nib, sizeof d2_nib, 1, f) != 1) {
+                fprintf(stderr, "sim: cannot read 35 x 6656 nibbles from %s\n", argv[i]);
+                return 2;
+            }
+            fclose(f);
+            d2_on = true;
+        } else if (!strcmp(argv[i], "--disk2-noise") && i + 3 < argc) {
+            d2_noise_t = atoi(argv[++i]);
+            d2_noise_s = atoi(argv[++i]);
+            d2_noise_n = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--disk2-miss") && i + 2 < argc) {
+            d2_miss_t = atoi(argv[++i]);
+            d2_miss_s = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--disk2-data") && i + 2 < argc) {
+            d2_data_lo = strtol(argv[++i], NULL, 0);
+            d2_data_hi = strtol(argv[++i], NULL, 0);
+        } else if (!strcmp(argv[i], "--halt") && i + 1 < argc) {
+            halt = strtol(argv[++i], NULL, 0);
         } else if (!strcmp(argv[i], "--mli")) {
             mli = 1;
         } else if (!strcmp(argv[i], "--mockingboard")) {
@@ -476,6 +644,17 @@ int main(int argc, char **argv)
     mainm[0xFF00] = 0x4C;
     mainm[0xFF01] = 0x00;
     mainm[0xFF02] = 0xFF;
+    if (d2_on) {                                /* what the slot 6 ROM does */
+        static const uint8_t go6[5] = { 0xA2, 0x60, 0x4C, 0x01, 0x08 };
+
+        if (!d2_sector(0, 0, mainm + 0x800)) {
+            fprintf(stderr, "sim: no readable track 0 sector 0 in the --disk2 image\n");
+            return 2;
+        }
+        memcpy(mainm + 0x220, go6, sizeof go6);
+        d2_motor = true;
+        d2_ht = 0;
+    }
     if (mockingboard) {
         /* what the //e ROM does with an IRQ, as far as a handler sees it:
          * a frame whose RTI comes back to the ROM, then jmp ($03FE) */
@@ -498,6 +677,8 @@ int main(int argc, char **argv)
     while (cycles < limit) {
         vrEmu6502Tick(cpu);
         cycles++;
+        if (halt >= 0 && vrEmu6502GetPC(cpu) == halt)
+            break;
         if (profile && next == nonk && consumed) {
             uint16_t at = vrEmu6502GetCurrentOpcodeAddr(cpu);
 
@@ -701,6 +882,20 @@ int main(int argc, char **argv)
            ramwrt, altzp, bank, store80, vrEmu6502GetPC(cpu), cycles, next,
            nonk, rebooted, minsp, ssc_cmd, ssc_ctl, consumed, sp_reads,
            sp_writes, card_cycles);
+    if (d2_on) {
+        unsigned t, k;
+
+        printf("DISK2 ht=%d steps=%u mingap=%d motor=%d tries=", d2_ht, d2_steps,
+               d2_steps ? (int)d2_min_gap : -1, d2_motor);
+        for (t = 0; t < 35; t++)
+            for (k = 0; k < 16; k++)
+                if (d2_attempts[t][k])
+                    printf("%u.%u:%u,", t, k, d2_attempts[t][k]);
+        printf(" trace=");
+        for (k = 0; k < d2_trace_n; k++)
+            printf("%d,", d2_trace[k]);
+        printf("\n");
+    }
     printf("BOOTINFO");
     for (i = 0; i < 100; i++)
         printf(" %02X", mainm[0x300 + i]);

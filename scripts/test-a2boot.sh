@@ -30,11 +30,16 @@ echo "  stage 1 $s1 B (<= 512), stage 2 $s2 B (<= 8192)"
 [ "$s1" -le 512 ] && [ "$s2" -le 8192 ] || { echo "test-a2boot: too big"; exit 1; }
 # disassembled as a 6502, a 65C02 opcode reads as unknown. Stage 1: its code
 # ends at msgs; the one unknown is the inline ReadBlock parameters. Stage 2:
-# the one unknown is the CPU probe's $1A.
+# the one unknown is the CPU probe's $1A (INC A).
 msgs=0x$("$L/llvm-nm" "$B/stage1.bin.elf" | awk '/ msgs$/{print $1}')
 u1=$("$L/llvm-objdump" -d --mcpu=mos6502 --stop-address="$msgs" "$B/stage1.bin.elf" | grep -c '<unknown>' || true)
-u2=$("$L/llvm-objdump" -d --mcpu=mos6502 --start-address=0x0c04 -j .text "$B/stage2.bin.elf" | grep -c '<unknown>' || true)
-[ "$u1" = 1 ] && [ "$u2" = 1 ] ||
+# A2-932: stage 2's SmartPort calls have their ReadBlock command and parameter list inline
+# after the jsr, and the address of the list can decode as an opcode a 6502 does not have
+# (a bare $2B as high byte, say): the three bytes after `jsr sp_go` are data, not code
+u2=$("$L/llvm-objdump" -d --mcpu=mos6502 --start-address=0x0c04 -j .text "$B/stage2.bin.elf" |
+     awk '/jsr.*<sp_go>/ { skip = 3; next } skip > 0 { skip--; next }
+          /<unknown>/ { if ($2 == "1a") p++; else c++ } END { print c + 0, p + 0 }')
+[ "$u1" = 1 ] && [ "$u2" = "0 1" ] ||
     { echo "test-a2boot: 65C02 opcodes in the loader (unknown: $u1, $u2)"; exit 1; }
 echo "  NMOS only"
 

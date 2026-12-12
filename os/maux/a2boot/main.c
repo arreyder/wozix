@@ -516,6 +516,15 @@ int main(void)
 {
     u8 hw = 0, banks = 0, bad, s, which, mounted;
 
+    if (!(BI[BI_SP_ENTRY] | BI[BI_SP_ENTRY + 1])) {     /* A2-932: a Disk II loaded us */
+        set_cols(40);
+        print("a2boot 1.0\nbooted from a Disk II: slot ");
+        print_num(BI[BI_SLOT]);
+        print(" drive ");
+        print_num(BI[BI_UNIT]);
+        print("\nthe loader is done; a reader for the\nfile system on it is not here yet\n");
+        return 0;
+    }
     sp_unit = BI[BI_UNIT];
     sp_vec = (u16)(BI[BI_SP_ENTRY] | ((u16)BI[BI_SP_ENTRY + 1] << 8));
     page1_install();
