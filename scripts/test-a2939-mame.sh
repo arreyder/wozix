@@ -170,6 +170,7 @@ PY
     tail -1 "$OUT/test_check_a2939_captures.log"
     # the host oracle for the fixture: the listing line and the extracted bytes
     build/dos33cp-test/host -l "$OUT/fixture.do" >"$OUT/host-listing.txt"
+    rm -f "$OUT/host-hello.bin"        # dos33cp -x refuses an existing output
     build/dos33cp-test/host -x "$OUT/fixture.do" HELLO "$OUT/host-hello.bin"
     cmp "$OUT/host-hello.bin" <(python3 -c 'import sys; sys.stdout.buffer.write(bytes(range(200)))') ||
         { echo "  the host dos33cp oracle does not match the payload"; exit 1; }
