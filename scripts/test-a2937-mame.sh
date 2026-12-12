@@ -360,6 +360,7 @@ run() {
     done
     cp "$OUT/fixtures/x11.json" "$dir/x11.json" 2>/dev/null || true
     cp "$OUT/fixtures/ports.json" "$dir/ports.json" 2>/dev/null || true
+    cp "$OUT/fixtures/fixtures.log" "$dir/fixtures.log" 2>/dev/null || true
     if [ -f "$dir/disk.hdv" ]; then
         "$A2M" cat "$dir/disk.hdv" /root/a2937-dl1.bin >"$dir/dl1.bin" 2>/dev/null || true
         "$A2M" cat "$dir/disk.hdv" /root/a2937-dl2.bin >"$dir/dl2.bin" 2>/dev/null || true

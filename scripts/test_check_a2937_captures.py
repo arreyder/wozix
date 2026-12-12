@@ -87,7 +87,7 @@ def build(dirname):
     tr.append(" 1  0 229376  16384 262144  16384     4    2    0    0   16   110     2  4  0 96\n")
     tr.append("maux 65C02  (ProDOS block devices: /dev/s7d1)\n")
     tr.append("avg-cpu(meas):  %user   2   %sys   4   %idle  94  (10442 ticks)\n")
-    tr.append(" up 5 min, 12 sec\n")
+    tr.append(" up 00:01:36,  5 procs (3 runnable),  timer: mb-via,  cpu(meas): 61% us, 0% sy,\n")
     tr.append("BIN=184\n")
     tr.append("[ OK ] Driver nsc: no clock found\n")
     tr.append("PIPE=3\n")
@@ -130,11 +130,13 @@ def build(dirname):
     with open(os.path.join(dirname, "transcript.txt"), "w") as f:
         f.write("".join(tr))
 
-    with open(os.path.join(dirname, "guest-dmesg.txt"), "w") as f:
-        f.write("maux direct boot: kernel from a2boot, no ProDOS\n")
-        f.write("[ OK ] Mounted / (minix v2, read-write)\n")
-        f.write("[ OK ] Driver nsc: no clock found\n")
-        f.write("[ OK ] Cleared /tmp and /var/run\n")
+    dmesg = ("maux direct boot: kernel from a2boot, no ProDOS\n"
+             "[ OK ] Mounted / (minix v2, read-write)\n"
+             "[ OK ] Driver nsc: no clock found\n"
+             "[ OK ] Cleared /tmp and /var/run\n")
+    with open(os.path.join(dirname, "guest-dmesg.txt"), "wb") as f:
+        # the guest's log is maux text: LF -> CR, bit 7 on every byte
+        f.write(bytes((0x0D if b == 0x0A else b) | 0x80 for b in dmesg.encode()))
 
     with open(os.path.join(dirname, "netgw.log"), "w") as f:
         f.write("2026/12/12 20:00:00 a2netgw listening on 127.0.0.1:28123\n")
@@ -250,7 +252,7 @@ def main():
         b[500] ^= 0xFF
         open(p, "wb").write(b)
     ok &= expect_fail("a corrupted download", corrupt_dl2,
-                      "download 2 is the mock payload byte-exact")
+                      "download 2 (shell redirect) is the mock payload in neither form")
     ok &= expect_fail("a wrong guest cksum",
                       mutate_text("transcript.txt", " 960 /root/a2937-dl1.bin",
                                   " 961 /root/a2937-dl1.bin"),
@@ -286,9 +288,14 @@ def main():
                       "X11 mock recorded")
     ok &= expect_fail("fsck not clean", mutate_text("postrun.txt", "fsck.minix rc 0", "fsck.minix rc 1"),
                       "fsck.minix -f after the run")
-    ok &= expect_fail("a rejected driver",
-                      mutate_text("guest-dmesg.txt", "[ OK ] Driver nsc: no clock found",
-                                  "[FAIL] Driver nsc: rejected, code 2"),
+    def reject_driver(d):
+        p = os.path.join(d, "guest-dmesg.txt")
+        b = open(p, "rb").read()
+        old = bytes((0x0D if c == 0x0A else c) | 0x80 for c in b"[ OK ] Driver nsc: no clock found")
+        new = bytes((0x0D if c == 0x0A else c) | 0x80 for c in b"[FAIL] Driver nsc: rejected, code 2")
+        assert old in b, "driver line not found in the maux-text dmesg"
+        open(p, "wb").write(b.replace(old, new, 1))
+    ok &= expect_fail("a rejected driver", reject_driver,
                       "nsc.drv loaded by __init")
 
     print("test_check_a2937_captures: %s" % ("PASS" if ok else "FAIL"))

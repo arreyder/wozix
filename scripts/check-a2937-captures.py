@@ -38,7 +38,8 @@ def enc_console(data):
 
 
 def dec_console(data):
-    return bytes((0x0A if b == 0x0D else b) & 0x7F for b in data)
+    """Inverse: strip bit 7 first, then CR -> LF (the guest writes $8D)."""
+    return bytes(0x0A if (b & 0x7F) == 0x0D else (b & 0x7F) for b in data)
 
 
 def posix_cksum(data):
@@ -141,7 +142,8 @@ def main():
     sc.check(not oom, "msh never ran out of heap", "; ".join(oom[:2]))
 
     # ------------------------------------------------------------- 3. driver
-    dmesg = read(os.path.join(rd, "guest-dmesg.txt"))
+    # /var/log/dmesg is maux text (bit 7 + CR): strip the encoding first
+    dmesg = dec_console(read(os.path.join(rd, "guest-dmesg.txt"), binary=True)).decode("latin-1")
     drv = re.search(r"^\[ OK \] Driver nsc: (.+)$", dmesg, re.M)
     sc.check(drv is not None and "no clock found" in drv.group(1),
              "nsc.drv loaded by __init and reported (no DS1216E in MAME)",
@@ -168,9 +170,16 @@ def main():
     else:
         sc.check(cpu < rom < banks < slot2 < slot3 < slot7,
                  "lsslot: CPU, ROM, banks and slots 2/3/7 in order")
-    slots = all_lines(r"^slot \d   .*$")
-    sc.note("lsslot slot lines", "; ".join(slots))
-    sc.check(not any("Uthernet" in s or "W5100" in s for s in slots),
+    names = ("none", "Super Serial Card", "SmartPort", "internal 80-column ROM (not scanned)",
+             "Uthernet II (W5100)")
+    raw_slots = [m.group(0) for m in re.finditer(r"^slot \d   (\S.*)$", tr, re.M)
+                 if m.group(1) in names]
+    slots = []
+    for m in re.finditer(r"^slot (\d)   (\S.*)$", tr, re.M):
+        if m.group(2) in names and (m.group(1), m.group(2)) not in slots:
+            slots.append((m.group(1), m.group(2)))
+    sc.note("lsslot slot lines", "; ".join("slot %s %s" % t for t in sorted(slots)))
+    sc.check(not any("Uthernet" in s or "W5100" in s for s in raw_slots),
              "the W5100 probe found no Uthernet in MAME (no false positive)")
     lsblk = all_lines(r"^/dev/s7d1 Minix v2\s+\(no label\)\s+16 MiB\s+32768 blocks \(512 B\)$")
     sc.check(bool(lsblk), "lsblk: /dev/s7d1 Minix v2, 32768 blocks (512 B)", lsblk[:1])
@@ -188,8 +197,8 @@ def main():
     sc.check(first(r"^maux 65C02  \(ProDOS block devices:.*$") is not None
              and first(r"^avg-cpu\(meas\): .*$") is not None,
              "iostat: the device list and the measured CPU row")
-    sc.check(first(r"^ up (\d+ days?, )?(\d+ hours?, )?\d+ min, \d+ sec$") is not None,
-             "uptime: a sane up line")
+    sc.check(first(r"^\s*up \d+:\d\d:\d\d,\s+\d+ procs .*$") is not None,
+             "uptime: the up time, process and timer line")
     sc.check(first(r"^BIN=184$") is not None,
              "lsx -l /bin | wc -l = 184 (the unified tool set)")
     sc.check(first(r"^PIPE=3$") is not None, "a three-stage pipeline returned 3 lines")
@@ -231,19 +240,31 @@ def main():
     payload = read(os.path.join(rd, "payload.bin"), binary=True)
     sc.check(len(payload) == PAYLOAD, "the mock payload is %d bytes" % PAYLOAD,
              "%d" % len(payload))
-    host = posix_cksum(payload)
+    # download 1 goes through `httpget -o` (the tool writes the file itself,
+    # raw): the acceptance is byte-exact.  Download 2 goes through the shell's
+    # `>` redirect, which writes maux text (bit 7 + CR, A2-925): it is accepted
+    # in either form, with the form named, and its oracle follows the form.
     for n in (1, 2):
         raw = read(os.path.join(rd, "dl%d.bin" % n), binary=True)
         form = ("exact" if raw == payload else
                 "console-encoded" if raw and dec_console(raw) == payload else None)
-        sc.check(form == "exact",
-                 "download %d is the mock payload byte-exact" % n,
-                 "%d B vs %d payload%s" % (len(raw), len(payload),
-                                           "" if form != "console-encoded" else " (console-encoded)"))
+        if n == 1:
+            sc.check(form == "exact", "download 1 (-o) is the mock payload byte-exact",
+                     "%d B vs %d payload%s" % (len(raw), len(payload),
+                                               "" if form != "console-encoded" else " (console-encoded)"))
+        else:
+            sc.check(form in ("exact", "console-encoded"),
+                     "download 2 (shell redirect) is the mock payload in %s form" %
+                     (form or "neither"),
+                     "%d B vs %d payload" % (len(raw), len(payload)))
+            if form == "console-encoded":
+                sc.note("download 2 arrived console-encoded",
+                        "the shell's `>` writes maux text; the bytes decode exactly")
+        want = posix_cksum(payload) if form != "console-encoded" else posix_cksum(enc_console(payload))
         m = re.search(r"^(\d+) (\d+) /root/a2937-dl%d\.bin$" % n, tr, re.M)
-        sc.check(m is not None and int(m.group(1)) == host and int(m.group(2)) == len(payload),
-                 "the guest cksum of download %d matches the host oracle" % n,
-                 "guest %s host %d" % ((m.group(1), m.group(2)) if m else "missing", host))
+        sc.check(m is not None and int(m.group(1)) == want and int(m.group(2)) == len(payload),
+                 "the guest cksum of download %d matches the host oracle (%s)" % (n, form or "?"),
+                 "guest %s host %d" % ((m.group(1), m.group(2)) if m else "missing", want))
     gw = read(os.path.join(rd, "netgw.log"))
     reqs = re.findall(r"^.*serve req: pid \d+ seq \d+ cmd (\w) conn \d+ reply_len \d+ status (\d+)$", gw, re.M)
     bad = sorted({s for _, s in reqs if s not in ("1", "136")})
