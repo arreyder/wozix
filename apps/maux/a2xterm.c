@@ -21,11 +21,13 @@ static int draw(struct x11_conn *c,uint32_t w,uint32_t gc,uint32_t bg) {
     short r[4]={0,0,640,384};
     if(send_req(c,x11_req_poly_rectangle(req,sizeof req,w,bg,1,r,1))) return -1;
     for(y=0;y<XT_ROWS;y++) {
-        memcpy(row,grid.cells[y],XT_COLS); row[XT_COLS]=0;
+        memcpy(row,xt_line(&grid,y),XT_COLS); row[XT_COLS]=0;
         if(send_req(c,x11_req_image_text8(req,sizeof req,w,gc,0,13+y*16,row))) return -1;
     }
-    return send_req(c,x11_req_image_text8(req,sizeof req,w,gc,
-                    grid.x*8,13+grid.y*16,"_"));
+    if(!grid.view)
+        return send_req(c,x11_req_image_text8(req,sizeof req,w,gc,
+                        grid.x*8,13+grid.y*16,"_"));
+    return 0;
 }
 int main(int argc,char **argv) {
     struct x11_conn c; struct net_status st; struct x11_event ev;
@@ -57,6 +59,7 @@ int main(int argc,char **argv) {
         if(maux_poll(MAUX_POLL_FD(from[0]),(unsigned long)clock()+1UL)>0) {
             n=read(from[0],req,sizeof req);
             if(n<=0) break;
+            grid.view=0;
             for(i=0;i<n;i++) xt_feed(&grid,req[i]&127);
             dirty=1;
         }
@@ -64,6 +67,11 @@ int main(int argc,char **argv) {
         if(st.avail>=32 && x11_read_event(&c,&ev,0)>0) {
             if(ev.type==X11_EV_Expose) dirty=1;
             if(ev.type==X11_EV_KeyPress) {
+                if(ev.detail==112 || ev.detail==117) {
+                    if(ev.detail==112 && grid.view<grid.count) grid.view++;
+                    if(ev.detail==117 && grid.view) grid.view--;
+                    dirty=1; continue;
+                }
                 char ch=(char)key(ev.detail,ev.state);
                 if(ch) (void)write(to[1],&ch,1);
                 else {

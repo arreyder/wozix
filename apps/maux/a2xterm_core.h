@@ -5,14 +5,27 @@
 #define XT_ROWS 24
 struct xt_grid {
     char cells[XT_ROWS][XT_COLS];
-    unsigned char x,y,state,param[2],which;
+    char history[XT_ROWS][XT_COLS];
+    unsigned char x,y,state,param[2],which,head,count,view;
 };
 static void xt_init(struct xt_grid *g) {
     memset(g,0,sizeof *g); memset(g->cells,' ',sizeof g->cells);
 }
 static void xt_scroll(struct xt_grid *g) {
+    memcpy(g->history[g->head],g->cells[0],XT_COLS);
+    if (++g->head == XT_ROWS) g->head=0;
+    if (g->count<XT_ROWS) ++g->count;
     memmove(g->cells[0],g->cells[1],(XT_ROWS-1)*XT_COLS);
     memset(g->cells[XT_ROWS-1],' ',XT_COLS);
+}
+static const char *xt_line(const struct xt_grid *g,unsigned y) {
+    unsigned index=g->count-g->view+y;
+    if(index<g->count) {
+        unsigned slot=g->head+XT_ROWS-g->count+index;
+        if(slot>=XT_ROWS) slot-=XT_ROWS;
+        return g->history[slot];
+    }
+    return g->cells[index-g->count];
 }
 static void xt_newline(struct xt_grid *g) {
     if (++g->y >= XT_ROWS) { g->y=XT_ROWS-1; xt_scroll(g); }

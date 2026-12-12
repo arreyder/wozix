@@ -12,6 +12,9 @@ int main(void) {
  assert(g.x==3 && g.y==1 && g.cells[1][3]==' ');
  feed("\033[2J\033[24;80H@Z");
  assert(g.y==23 && g.x==1 && g.cells[22][79]=='@' && g.cells[23][0]=='Z');
+ assert(g.count==1);
+ g.view=1; assert(xt_line(&g,0)==g.history[0]);
+ g.view=0; assert(xt_line(&g,22)==g.cells[22]);
  feed("\033[1;1H\033[99A\033[99D");
  assert(g.x==0 && g.y==0);
  assert(key(38,0)=='a' && key(38,1)=='A' && key(38,4)==1 && key(36,0)==10);

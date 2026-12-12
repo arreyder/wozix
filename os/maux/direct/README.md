@@ -44,7 +44,8 @@ resident entry at `$101F` calls the same guard in either build.
 
 `a2xterm [-d DISPLAY] [-e command]` is a preliminary remote X11
 terminal. It defaults to an interactive `/bin/msh` child and supports
-basic cursor controls and scrolling. The current keyboard mapping assumes
+basic cursor controls and 24 lines of scrollback via Page Up and Page Down.
+The current keyboard mapping assumes
 Xorg US evdev keycodes and its display assumes 8-by-16 font metrics.
 Its HOST tests do not establish live-X11 or physical qualification.
 
