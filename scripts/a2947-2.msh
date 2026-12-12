@@ -1,0 +1,24 @@
+# A2-947 boot 2: the resident X11 terminal's interactive latency.  Staged at
+# /root/a2947-2.msh, run as `msh /root/a2947-2.msh`.
+#
+# @XDISP@ is replaced by test-a2947-mame.sh with the mock X11 server's display
+# number; the guest reaches it the way the card reaches anything, through the
+# slot-2 6551 and a2netgw (scripts/test-a2xterm-mame.sh, A2-921).  The mock
+# types `echo A2947-T0` and then `echo A2947-T1` into the session, so the
+# window covers one connect, the keyboard-map and font requests, the first
+# full 24-row paint, two round trips of typing and the row redraws they
+# cause, and the clean exit.
+#
+#   1 -> 2   the whole a2xterm session
+#
+# a2prof's per-window report then ranks the client's own functions (setup,
+# font, row redraw) against the kernel/syscall cost of the socket reads and
+# writes that drive them.
+echo A2947-2-START
+mkmark 1
+a2xterm -d 127.0.0.1:@XDISP@
+echo A2947-XTERM-RC=$?
+mkmark 2
+echo A2947-2-DONE
+sync
+shutdown
