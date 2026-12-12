@@ -96,7 +96,7 @@ else:
 # ---- identity and tools ----------------------------------------------------
 check('id: root before any tool ran', 'A2917-BEGIN', 'A2917-TOOLS',
       r'^\s*uid=0\(root\) gid=0\(root\) groups=0\(root\)\s*$')
-w = between('A2917-TOOLS', 'A2917-PPPNETD-PROBE')
+w = between('A2917-TOOLS', 'A2917-DAEMON-PROBE')
 if w is None:
     report('FAIL', 'tools: lsx -l of the networking binaries')
 else:
@@ -214,7 +214,8 @@ else:
            'no "[ OK ] Serial: slot 2 6551" line in the guest dmesg')
 
 # ---- the halt --------------------------------------------------------------
-w = window('A2917-DONE')
+i_done = pos('A2917-DONE')
+w = lines[i_done + 1:] if i_done >= 0 else None
 if w is not None and any(re.match(r'^\s*System halted -- it is safe to reset\.\s*$', ln) for ln in w):
     report('ok', 'halt: sync then shutdown', 'System halted -- it is safe to reset.')
 else:

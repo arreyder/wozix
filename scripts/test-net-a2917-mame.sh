@@ -50,11 +50,13 @@ for a in "$@"; do
         *) echo "test-net-a2917-mame: unknown argument '$a'" >&2; exit 2 ;;
     esac
 done
-# A2-917: --slip runs netd (SLIP) instead of pppnetd.  The PPP branch of
-# this candidate is dead by construction: pppnetd.c's real xport_poll still
-# carries the inverted 'if (dev_fd < 8) return 0;' guard A2-731 fixed as
-# 0aa8d9e, so the daemon never reads /dev/ttya0 (guest netd.stat rx_bytes 0
-# in every run).  netd's loop has the mirror-correct guard.
+# A2-917: --slip runs netd (SLIP) instead of pppnetd.  The old "dead by
+# construction" note is stale: A2-922 (5e669bd) landed the xport_poll fix in
+# this tree and the card's /bin/pppnetd matches the current build.  A2-943
+# adds A2_SSC_FLOW=2:rts: the 6551's RTS/CTS is what gates a burst peer like
+# a2slipd -- without it the single-byte 6551 overruns and frames arrive
+# CRC-broken (the launcher scripts/play-maux.sh passes exactly this flag;
+# direct-ssc.lua does the same job for its interactive session).
 if [[ $MODE == slip ]]; then
     GUEST="$ROOT/scripts/net-a2917-slip.msh"
     DIR="$WORK/run-slip"
@@ -115,7 +117,7 @@ KEYS="msh /root/$GUEST_NAME"$'\r'
 MAMECMD=(scripts/emu-run.sh -n '<cname>' -i "$WORK/card.hdv" -o "$DIR" -p live
          -N host -P "$PORT" -d apple2ee -t 600 -T 1
          -e A2_CAPS=off -e A2_KEY_DELAY=6000 -e A2_LIVE=1 -e "A2_KEYS=$KEYS"
-         -e A2_SSC_IRQ=on -e A2_SSC_FOLLOW_BAUD=2 -e A2_DEBUG_SSC=2)
+         -e A2_SSC_IRQ=on -e A2_SSC_FOLLOW_BAUD=2 -e A2_SSC_FLOW=2:rts -e A2_DEBUG_SSC=2)
 if ((STAGE)); then
     say "== 2. MAME command (not run: --stage-only) =="
     say "  MAME_ROMPATH=$MAME_ROMPATH ${MAMECMD[*]}"

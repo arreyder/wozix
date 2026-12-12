@@ -129,6 +129,7 @@ postrun() {  # $1 = mode
 run_mode() {  # $1 = mode
     local m="$1" dir="$NETDIR/run-$m" rc t0 t1
     say "== run: --$m (1 MAME boot) =="
+    rm -f "$OUT/card-post-$m.hdv" "$OUT/slipd-$m.log"
     t0=$(date +%s)
     set +e
     "$RUNNER" --"$m" >"$OUT/runner-$m.log" 2>&1
