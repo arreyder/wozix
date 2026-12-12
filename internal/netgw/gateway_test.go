@@ -855,3 +855,47 @@ func TestServeWindowFrames(t *testing.T) {
 		})
 	}
 }
+
+type partialWriteConn struct{ net.Conn }
+
+func (c partialWriteConn) Write(p []byte) (int, error) {
+	if len(p) > 2 {
+		p = p[:2]
+	}
+	return c.Conn.Write(p)
+}
+
+func TestServeWindowPartialWrites(t *testing.T) {
+	g := newGW(t, Config{Policy: local, MaxCredit: 8})
+	apple, gw := net.Pipe()
+	done := make(chan struct{})
+	go func() { defer close(done); _ = g.Serve(partialWriteConn{gw}) }()
+	defer func() { apple.Close(); <-done }()
+	if _, err := apple.Write(Encode(Frame{Svc: SvcNet, Pid: 1, Seq: 1, Cmd: CmdHello})); err != nil {
+		t.Fatal(err)
+	}
+	var d Decoder
+	var frame *Frame
+	left := 0
+	for frame == nil {
+		if left == 0 {
+			if _, err := apple.Write(bytes.Repeat([]byte{Credit}, 8)); err != nil {
+				t.Fatal(err)
+			}
+			left = 8
+		}
+		var b [1]byte
+		if _, err := io.ReadFull(apple, b[:]); err != nil {
+			t.Fatal(err)
+		}
+		left--
+		var err error
+		frame, err = d.Feed(b[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if frame.Cmd != CmdHello|0x80 || frame.Pid != 1 {
+		t.Fatalf("bad frame %+v", frame)
+	}
+}
