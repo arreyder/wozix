@@ -180,8 +180,9 @@ def main():
                    "the boot log shows the skip: [ OK ] Driver nsc: off", last)
     last = seq(r"^\[ OK \] Starting /bin/msh$", "boot reaches msh", last)
     last = seq(r"^msh\$ ?$", "the live prompt", last)
-    sc.check(find_after(r"no clock found", 0) is None,
-             "no `no clock found` line: the driver really was not opened")
+    if a.mode == "full":
+        sc.check(find_after(r"no clock found", 0) is None,
+                 "no `no clock found` line: the driver really was not opened")
     fails = [l for l in tr.splitlines() if l.startswith("[FAIL]")]
     sc.check(not fails, "nothing printed [FAIL]", "; ".join(fails[:3]))
     sc.check(find_after(r"^msh: oom$", 0) is None, "msh never ran out of heap")
