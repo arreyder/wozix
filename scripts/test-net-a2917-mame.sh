@@ -59,13 +59,29 @@ done
 # direct-ssc.lua does the same job for its interactive session).
 if [[ $MODE == slip ]]; then
     GUEST="$ROOT/scripts/net-a2917-slip.msh"
-    DIR="$WORK/run-slip"
     PEER_ARGS=()
 else
     GUEST="$ROOT/scripts/net-a2917.msh"
-    DIR="$WORK/run-ppp"
     PEER_ARGS=(-ppp)
 fi
+# A2-946: the caller may swap in another guest script and/or scorecard and
+# tag the run dir; A2917_DIRTAG keeps the default run-slip/run-ppp names.
+GUEST="${A2917_GUEST:-$GUEST}"
+CHECK="${A2917_CHECK:-$CHECK}"
+DIR="$WORK/run-${A2917_DIRTAG:-$MODE}"
+# A2-946: the SSC Interrupts jumper is the card's own switch, not the
+# runner's.  scripts/play-maux.sh boots every session with it Off, so the
+# default here is now Off too; A2_SSC_IRQ=on opts back in (A2-917/A2-943 ran
+# with it hard-on, which is exactly what A2-946 is testing).
+SSC_IRQ_ENV=()
+[[ ${A2_SSC_IRQ:-} == on ]] && SSC_IRQ_ENV=(-e A2_SSC_IRQ=on)
+DBG_SSC="${A2_DEBUG_SSC:-2}"
+# A2-946: the launcher's RTS flow control (the direct kernel raises RTS via
+# the 6551 COMMAND register); let the caller turn it off to isolate it.
+SSC_FLOW="${A2_SSC_FLOW:-2:rts}"
+# A2-946: a diagnostic guest script is deliberately short, but the snapshot
+# loop costs ~2x emulated time; let the caller raise the wall stop.
+WALL_CAP="${A2917_WALL_CAP:-540}"
 
 PEER_PID=""; EMU_PID=""
 cleanup() {
@@ -117,7 +133,7 @@ KEYS="msh /root/$GUEST_NAME"$'\r'
 MAMECMD=(scripts/emu-run.sh -n '<cname>' -i "$WORK/card.hdv" -o "$DIR" -p live
          -N host -P "$PORT" -d apple2ee -t 600 -T 1
          -e A2_CAPS=off -e A2_KEY_DELAY=6000 -e A2_LIVE=1 -e "A2_KEYS=$KEYS"
-         -e A2_SSC_IRQ=on -e A2_SSC_FOLLOW_BAUD=2 -e A2_SSC_FLOW=2:rts -e A2_DEBUG_SSC=2)
+         "${SSC_IRQ_ENV[@]}" -e A2_SSC_FOLLOW_BAUD=2 -e "A2_SSC_FLOW=$SSC_FLOW" -e "A2_DEBUG_SSC=$DBG_SSC")
 if ((STAGE)); then
     say "== 2. MAME command (not run: --stage-only) =="
     say "  MAME_ROMPATH=$MAME_ROMPATH ${MAMECMD[*]}"
@@ -139,13 +155,13 @@ emu_container_new cname
 MAMECMD[2]=$cname   # MAMECMD = (emu-run.sh -n <cname> ...)
 printf '%s' "MAME_ROMPATH=$MAME_ROMPATH " >"$WORK/cmd.txt"
 printf '%q ' "${MAMECMD[@]}" >>"$WORK/cmd.txt"; printf '\n' >>"$WORK/cmd.txt"
-"${MAMECMD[@]}" >"$WORK/emu.log" 2>&1 &
+"${MAMECMD[@]}" >"$WORK/emu-$MODE.log" 2>&1 &
 EMU_PID=$!
 # emu-run.sh wipes and re-creates $DIR at startup, so every path below is
 # (re)made inside the loop -- a mkdir before the background job races it.
 frame=0; start=$(date +%s); seen=0; why=""
 while kill -0 "$EMU_PID" 2>/dev/null; do
-    if (( $(date +%s) - start > 540 )); then why="wall cap"; break; fi
+    if (( $(date +%s) - start > WALL_CAP )); then why="wall cap"; break; fi
     mkdir -p "$DIR/ctl" "$DIR/snaps" 2>/dev/null || true
     : >>"$DIR/transcript.txt" 2>/dev/null || true
     : >>"$DIR/markers.log" 2>/dev/null || true
@@ -179,6 +195,10 @@ kill -TERM "$PEER_PID" 2>/dev/null || true
 wait "$PEER_PID" 2>/dev/null || true
 PEER_PID=""
 say "  captures: $(ls "$DIR/snaps"/*.txt 2>/dev/null | wc -l), stop: $why"
+# A2-946: emu-run.sh already sends MAME's own stdout to $DIR/mame.log (the SSC
+# taps -- CMD/OVRN/RD -- land there).  $WORK/emu-$MODE.log only carries
+# emu-run.sh's own stderr, so fill mame.log from it solely if it is empty.
+[[ -s $DIR/mame.log ]] || cp "$WORK/emu-$MODE.log" "$DIR/mame.log" 2>/dev/null || true
 
 # ---------------------------------------------------------------- 4. score
 say "== 4. scorecard =="

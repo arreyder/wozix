@@ -42,7 +42,11 @@
 --                   result.json "baud_changes" lists [rate, emu_time]
 --   A2_SSC_FLOW     "N:rts": slot N's null modem honours the 6551 RTS line
 --   A2_DEBUG_SSC    "1": print slot 3 6551 command writes and status reads
---                   showing OVRN (emulated cycle, PC) to the MAME log
+--                   showing OVRN (emulated cycle, PC) to the MAME log;
+--                   "2": print every received byte the program reads;
+--                   "3": both (A2-946: with the SSC Interrupts jumper off
+--                   the guest's own overrun counter never moves, so the
+--                   MAME-side OVRN line is the only overrun witness)
 --   A2_CAPS         "off": release the IIe Caps Lock (a TOGGLE field that
 --                   MAME powers up engaged) with a simulated key press
 --   A2_MARK         hex address of the timing-mark byte (default 037C). Every
@@ -86,10 +90,22 @@ local mark_addr = tonumber(os.getenv("A2_MARK") or "037C", 16)
 local live = os.getenv("A2_LIVE") == "1"
 -- A2_SSC_IRQ=on is applied by emu-run.sh as a MAME cfg file (the card
 -- latches the jumper at reset); here we only verify it took effect.
-if os.getenv("A2_SSC_IRQ") == "on" then
+-- A2-946: always report the card's Interrupts jumper (SW2-6).  value 0 is
+-- the "Interrupts On" position (the cfg A2_SSC_IRQ=on writes); anything with
+-- bit 2 set is Off.  The old code only looked when A2_SSC_IRQ=on, so a run
+-- could not say which posture it actually booted.
+do
   local port = manager.machine.ioport.ports[":sl2:ssc:DSWX"]
-  if not port then error("A2_SSC_IRQ=on but no SSC in slot 2") end
-  if (port:read() & 4) ~= 0 then error("A2_SSC_IRQ=on but the SSC Interrupts jumper is still Off") end
+  if port then
+    local v = port:read()
+    print(string.format("a2lab: SSC Interrupts DSWX=%d, IRQ forwarding %s",
+                        v, (v & 4) == 0 and "ON" or "OFF"))
+    if os.getenv("A2_SSC_IRQ") == "on" and (v & 4) ~= 0 then
+      error("A2_SSC_IRQ=on but the SSC Interrupts jumper is still Off")
+    end
+  elseif os.getenv("A2_SSC_IRQ") == "on" then
+    error("A2_SSC_IRQ=on but no SSC in slot 2")
+  end
 end
 local caps = os.getenv("A2_CAPS") or ""
 local caps_field = nil
@@ -590,13 +606,22 @@ if follow_slot then
   end
   local txf, rxf = field(tx), field(rx)
   local by_rate = {}
-  for value, name in pairs(txf.settings) do by_rate[tonumber(name)] = value end
+  local names = {}
+  for value, name in pairs(txf.settings) do by_rate[tonumber(name)] = value; names[#names + 1] = name end
+  table.sort(names)
   local rates = { [0x0] = 115200, [0xE] = 9600, [0xF] = 19200 }
   local ctrl = 0xC08B + follow_slot * 16
+  -- A2-946: the tap only logged a *change*, so a run at the device default
+  -- could not say what that default was.  Report the map and the live value.
+  print(string.format("a2lab: follow baud slot %d, CONTROL tap at $%04X, " ..
+                      "null modem rates [%s], current %d",
+                      follow_slot, ctrl, table.concat(names, " "), txf.user_value))
   A2_FOLLOW_TAP = mem:install_write_tap(ctrl, ctrl, "a2lab_follow_baud",
     function(offset, data, mask)
       local rate = rates[data & 0x0F]
       local v = rate and by_rate[rate]
+      print(string.format("a2lab: CONTROL write %02X -> %s baud (setting %s)",
+                          data & 0xFF, tostring(rate), tostring(v)))
       if v and txf.user_value ~= v then
         txf.user_value, rxf.user_value = v, v
         baud_log[#baud_log + 1] = string.format("[%d,%.9f]", rate, machine.time:as_double())
@@ -618,16 +643,23 @@ if flow and flow ~= "" then
   print(string.format("a2lab: flow control %s -> user_value %d, port %d", flow, field.user_value, port:read()))
 end
 
-if os.getenv("A2_DEBUG_SSC") == "1" then
+local dbg_ssc = os.getenv("A2_DEBUG_SSC") or ""
+-- A2-946: the taps used to be pinned to a slot-3 SSC ($C0B8-$C0BA); the
+-- live profile's card is in slot 2 ($C0A8-$C0AB), so every tap missed and the
+-- log stayed silent.  Follow the slot the caller names (A2_SSC_SLOT, else
+-- A2_SSC_FOLLOW_BAUD, else the historical slot 3).
+local ssc_slot = tonumber(os.getenv("A2_SSC_SLOT") or os.getenv("A2_SSC_FOLLOW_BAUD") or "3")
+local ssc_data = 0xC088 + ssc_slot * 16
+if dbg_ssc == "1" or dbg_ssc == "3" then
   local cyc = function() return math.floor(machine.time:as_double() * 1021800) end
-  A2_DBG_W = mem:install_write_tap(0xC0BA, 0xC0BA, "dbg_cmd", function(o, d, m)
+  A2_DBG_W = mem:install_write_tap(ssc_data + 2, ssc_data + 2, "dbg_cmd", function(o, d, m)
     print(string.format("CMD %02X @%d pc=%04X", d & 0xff, cyc(), cpu.state["PC"].value)) end)
-  A2_DBG_R = mem:install_read_tap(0xC0B9, 0xC0B9, "dbg_stat", function(o, d, m)
+  A2_DBG_R = mem:install_read_tap(ssc_data + 1, ssc_data + 1, "dbg_stat", function(o, d, m)
     if (d & 0x04) ~= 0 then print(string.format("OVRN stat=%02X @%d pc=%04X", d & 0xff, cyc(), cpu.state["PC"].value)) end end)
 end
-if os.getenv("A2_DEBUG_SSC") == "2" then -- every received byte the program reads
+if dbg_ssc == "2" or dbg_ssc == "3" then -- every received byte the program reads
   local cyc = function() return math.floor(machine.time:as_double() * 1021800) end
-  A2_DBG_D = mem:install_read_tap(0xC0B8, 0xC0B8, "dbg_data", function(o, d, m)
+  A2_DBG_D = mem:install_read_tap(ssc_data, ssc_data, "dbg_data", function(o, d, m)
     print(string.format("RD %02X @%d pc=%04X", d & 0xff, cyc(), cpu.state["PC"].value)) end)
 end
 -- Must be global: a collected tap/subscription handle removes itself.
