@@ -96,6 +96,10 @@ python3 -I -B scripts/check-vr-mnt.py
 echo "== host-scripts: a2boot Direct Minix Boot (A2-878) =="
 bash scripts/test-dos33cp.sh
 bash scripts/test-a2boot.sh
+
+# A2-932: a2boot's Disk II floppy bootstrap and its GCR 6-and-2 decoder
+echo "== a2boot Disk II floppy =="
+bash scripts/test-a2boot-floppy.sh
 echo "== host-scripts: ProDOS-free maux kernel (A2-879) =="
 bash scripts/test-direct-minix.sh
 echo "== host-scripts: ProDOS-free workstation card (A2-882) =="

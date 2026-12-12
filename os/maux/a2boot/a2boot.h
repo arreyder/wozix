@@ -24,8 +24,8 @@ typedef unsigned long u32;
 #define BI_BANKS      9     /* 64 KiB aux banks found, 1..128 */
 #define BI_SLOT       10    /* boot slot 1..7 */
 #define BI_UNIT       11    /* SmartPort unit */
-#define BI_SP_ENTRY   12    /* u16: SmartPort dispatch */
-#define BI_BLK_ENTRY  14    /* u16: ProDOS block-driver entry */
+#define BI_SP_ENTRY   12    /* u16: SmartPort dispatch; 0: booted from a Disk II (A2-932) */
+#define BI_BLK_ENTRY  14    /* u16: ProDOS block-driver entry; 0 from a Disk II */
 #define BI_FS_START   16    /* u24: first sector of the Minix file system */
 #define BI_COLS       19    /* 40 or 80, the mode the screen is in */
 #define BI_FLAGS      20    /* BIF_* bits */

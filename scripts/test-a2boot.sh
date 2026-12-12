@@ -30,7 +30,7 @@ echo "  stage 1 $s1 B (<= 512), stage 2 $s2 B (<= 8192)"
 [ "$s1" -le 512 ] && [ "$s2" -le 8192 ] || { echo "test-a2boot: too big"; exit 1; }
 # disassembled as a 6502, a 65C02 opcode reads as unknown. Stage 1: its code
 # ends at msgs; the one unknown is the inline ReadBlock parameters. Stage 2:
-# the one unknown is the CPU probe's $1A.
+# the one unknown is the CPU probe's $1A (INC A).
 msgs=0x$("$L/llvm-nm" "$B/stage1.bin.elf" | awk '/ msgs$/{print $1}')
 u1=$("$L/llvm-objdump" -d --mcpu=mos6502 --stop-address="$msgs" "$B/stage1.bin.elf" | grep -c '<unknown>' || true)
 inline=0x$("$L/llvm-nm" "$B/stage2.bin.elf" | awk '/ sp_inline$/{print $1}')
