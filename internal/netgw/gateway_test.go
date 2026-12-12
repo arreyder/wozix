@@ -899,3 +899,69 @@ func TestServeWindowPartialWrites(t *testing.T) {
 		t.Fatalf("bad frame %+v", frame)
 	}
 }
+
+// A streamed response spans many escaped READ frames and window refills.
+func TestServeWindowEightLargeReply(t *testing.T) {
+	body := make([]byte, 8320)
+	for i := range body {
+		body[i] = byte(i)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(body) }))
+	defer srv.Close()
+	g := newGW(t, Config{Policy: local, MaxCredit: 8})
+	c := &client{t: t, g: g, pid: 7}
+	c.hello()
+	st, id := c.open(srv.URL)
+	if st != StSuccess {
+		t.Fatalf("open %d", st)
+	}
+	apple, gw := net.Pipe()
+	done := make(chan struct{})
+	go func() { defer close(done); _ = g.Serve(gw) }()
+	defer func() { apple.Close(); <-done }()
+	var out []byte
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		c.seq++
+		request := Encode(Frame{Svc: SvcNet, Pid: c.pid, Seq: c.seq, Cmd: CmdRead, Conn: id, Epoch: c.epoch, Payload: []byte{MaxRead}})
+		if _, err := apple.Write(request); err != nil {
+			t.Fatal(err)
+		}
+		var d Decoder
+		var response *Frame
+		remaining := 0
+		for response == nil {
+			if remaining == 0 {
+				if _, err := apple.Write(bytes.Repeat([]byte{Credit}, 8)); err != nil {
+					t.Fatal(err)
+				}
+				remaining = 8
+			}
+			var one [1]byte
+			_ = apple.SetReadDeadline(time.Now().Add(2 * time.Second))
+			if _, err := io.ReadFull(apple, one[:]); err != nil {
+				t.Fatal(err)
+			}
+			remaining--
+			var err error
+			response, err = d.Feed(one[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if response.Seq != c.seq || response.Cmd != CmdRead|0x80 || len(response.Payload) < 2 {
+			t.Fatalf("reply %+v", response)
+		}
+		out = append(out, response.Payload[2:]...)
+		if response.Payload[1]&RdEOF != 0 {
+			if !bytes.HasSuffix(out, body) || !bytes.HasPrefix(out, []byte("HTTP/")) {
+				t.Fatalf("stream mismatch: got %d bytes", len(out))
+			}
+			return
+		}
+		if len(response.Payload) == 2 {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	t.Fatalf("stream timed out after %d bytes", len(out))
+}
