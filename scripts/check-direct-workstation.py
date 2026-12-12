@@ -759,6 +759,60 @@ check(bytes([0xC0, 0x21, 0x02, 0x37]) in wire,
       'pppnetd reads the line: the peer\'s Configure-Request (id $37) is answered with a Configure-Ack', sc)
 sane(st, sc, 'pppnetd')
 
+# fsck (A2-924) had a 1,115-byte main() frame (the superblock rewrite buffer, inlined)
+# and 14 bytes of room, and recursed one 244-byte frame per directory level with no
+# room at all. Two small Minix images ride on the card: a chain of 16 directories
+# (the deepest this fsck walks) and one of 17 (it reports that, and never repairs it).
+def deep_image(n):
+    img = os.path.join(W, 'deep%d.img' % n)
+    if os.path.exists(img):
+        os.remove(img)
+    subprocess.run([A2M, 'mkfs', '-2', '-n', '30', '-i', '64', '-z', '160', img],
+                   check=True, capture_output=True)
+    path = ''
+    for _ in range(n):
+        path += '/d'
+        subprocess.run([A2M, 'mkdir', img, path], check=True, capture_output=True)
+    return img
+
+
+disk = os.path.join(W, 'fsck.hdv')
+shutil.copyfile(IMAGE, disk)
+imgs = {n: deep_image(n) for n in (16, 17)}
+for n, img in imgs.items():
+    subprocess.run([A2M, 'put', disk, img, '/root/deep%d.img' % n],
+                   check=True, capture_output=True)
+# the screen holds the last 24 lines, so the read-only runs and the -p runs are two boots
+st, sc = run(disk, *steps(
+    'fsck /root/deep16.img; echo "rc=$?"',
+    'fsck /root/deep17.img; echo "rc=$?"'))
+rcs = [l.strip() for l in sc if re.fullmatch(r'\s*rc=\d+', l)]
+check(any(re.fullmatch(r'/root/deep16.img: clean, 17 inodes, 17 zones used, s_state=1', l.strip()) for l in sc),
+      'fsck walks 16 nested directories and counts every inode and zone', sc)
+check(rcs[:1] == ['rc=0'], 'and exits 0', sc)
+check(any('fsck: directory chain too deep for this fsck' in l for l in sc)
+      and any(re.search(r'/root/deep17.img: \d+ problem\(s\) found', l) for l in sc)
+      and rcs[1:2] == ['rc=4'],
+      'a 17th level is reported (its own fault class, with the count and bitmap '
+      'mismatches that not walking it leaves) and exits 4', sc)
+sane(st, sc, 'fsck')
+st2, sc2 = run(disk, *steps(
+    'fsck -p /root/deep17.img; echo "rc=$?"',
+    'fsck -p /root/deep16.img; echo "rc=$?"',
+    'fsck /nonexistent; echo "rc=$?"'))
+rcs = [l.strip() for l in sc2 if re.fullmatch(r'\s*rc=\d+', l)]
+check(any('fsck: directory chain too deep for this fsck' in l for l in sc2)
+      and any('unrepairable (no changes marked clean)' in l for l in sc2) and rcs[:1] == ['rc=4'],
+      'fsck -p on it fails closed: unrepairable, exit 4', sc2)
+check(any(l.strip() == '/root/deep16.img: clean' for l in sc2) and rcs[1:2] == ['rc=0'],
+      'fsck -p on the clean 16-deep chain: clean, exit 0', sc2)
+check(rcs[2:3] == ['rc=8'], 'fsck on a missing image exits 8', sc2)
+for n, img in imgs.items():
+    now = subprocess.run([A2M, 'cat', disk, '/root/deep%d.img' % n], capture_output=True).stdout
+    check(now == open(img, 'rb').read(),
+          'deep%d.img is byte-identical after fsck and fsck -p (no writes)' % n)
+sane(st2, sc2, 'fsck -p')
+
 print('options and shutdown')
 st, sc = run(os.path.join(W, 'cols40.hdv'), '--until', PROMPT)
 check(st['cols'] == '40', 'cols=40 survives /etc/rc', sc)

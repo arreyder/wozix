@@ -18,6 +18,12 @@ largest, and requires it to fit in (__stack - __heap_start) with HEADROOM bytes
 left for the frames below it. Tools that are over by design are listed in EXCEPT
 with the reason; a tool not in the list that fails stops the gate.
 
+A function that calls itself costs one frame per level, which a largest-single-
+frame rule cannot see. RECURSIVE names those (fsck's fc_walk, one level per
+directory): the gate adds main and the frames above it, (depth cap + 1) frames of
+the recursive function and HEADROOM, with the cap read from the #define in the
+tool's source, and requires the sum to fit the room (A2-924).
+
   python3 -I -B scripts/check-tool-stack.py [--selftest] [ELF ...]
 """
 import re
@@ -27,15 +33,17 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 HEADROOM = 256
-# tool -> why it is allowed to stay over. Both were found by this gate (A2-922) and
-# are OPEN: they print on every run so they cannot be forgotten, and a third tool
-# over the line stops the gate. Fixing one means taking its frame (or its statics)
-# down, as netd's was: remove the entry in the same commit.
-EXCEPT = {
-    'fsck': "main() frame 1,115 B in 14 B of room (OPEN: root-only, so it runs rarely; "
-            "its .bss, .data save area and runtime tables are under the stack)",
-    'httpget': "main() frame 1,768 B in 1,822 B of room: 54 B for every frame below main "
-               "(OPEN: the callees almost certainly need more)",
+# tool -> why it is allowed to stay over. Empty since A2-924 fixed the last two
+# (fsck, httpget) the gate found in A2-922. An entry prints on every run so it
+# cannot be forgotten, and a tool over the line that is not listed stops the gate.
+# Fixing one means taking its frame (or its statics) down, as netd's, fsck's and
+# httpget's were: remove the entry in the same commit.
+EXCEPT = {}
+
+# tool -> (recursive function, source file, #define holding its depth cap,
+#          frames that sit above the first level of the recursion)
+RECURSIVE = {
+    'fsck': ('fc_walk', 'apps/maux/fsck.c', 'FSCK_MAX_DEPTH', ('main', 'fsck_run')),
 }
 
 
@@ -116,7 +124,21 @@ def check(elf):
                          capture_output=True, text=True).stdout
     fr = parse(dis)
     worst = max(fr.items(), key=lambda kv: kv[1]) if fr else ('-', 0)
-    return room, worst
+    return room, worst, fr
+
+
+def depth_cap(src_text, define):
+    m = re.search(r'^[ \t]*#[ \t]*define[ \t]+%s[ \t]+(\d+)' % re.escape(define), src_text, re.M)
+    return int(m.group(1)) if m else None
+
+
+def recursion_need(frames, rec, cap, above):
+    """Bytes of soft stack a recursion of cap+1 levels needs, or None when a frame
+    the sum depends on is not in the ELF (the gate must not pass on a guess)."""
+    chain = [frames.get(f) for f in above]
+    if rec not in frames or any(c is None for c in chain):
+        return None
+    return sum(chain) + (cap + 1) * frames[rec] + HEADROOM
 
 
 def selftest():
@@ -133,7 +155,16 @@ def selftest():
     assert parse(prologue) == {'main': 0x374}, parse(prologue)
     sub = prologue.replace('adc\t#$8c', 'sbc\t#$00').replace('adc\t#$fc', 'sbc\t#$04')
     assert parse(sub) == {'main': 0x400}, parse(sub)
-    print("check-tool-stack: selftest PASS (adc/sbc prologues decode)")
+    assert depth_cap("#define FSCK_MAX_DEPTH 16\n", "FSCK_MAX_DEPTH") == 16
+    assert depth_cap("  #  define FSCK_MAX_DEPTH 7 /* c */\n", "FSCK_MAX_DEPTH") == 7
+    assert depth_cap("// #define FSCK_MAX_DEPTH 16\n", "FSCK_MAX_DEPTH") is None
+    assert depth_cap("#define OTHER 16\n", "FSCK_MAX_DEPTH") is None
+    fr = {'main': 91, 'fsck_run': 105, 'fc_walk': 244}
+    assert recursion_need(fr, 'fc_walk', 16, ('main', 'fsck_run')) == 91 + 105 + 17 * 244 + HEADROOM
+    assert recursion_need(fr, 'fc_walk', 32, ('main', 'fsck_run')) > 8000
+    assert recursion_need({'main': 91}, 'fc_walk', 16, ('main',)) is None
+    assert recursion_need(fr, 'fc_walk', 16, ('main', 'gone')) is None
+    print("check-tool-stack: selftest PASS (adc/sbc prologues decode; recursion sum and cap parse)")
 
 
 def main():
@@ -152,9 +183,28 @@ def main():
         if r is None:
             continue
         n += 1
-        room, (fn, size) = r
+        room, (fn, size), frames = r
         name = elf.name.replace('.bin.elf', '')
         need = size + HEADROOM
+        if name in RECURSIVE:
+            rec, src, define, above = RECURSIVE[name]
+            cap = depth_cap((ROOT / src).read_text(), define)
+            rneed = recursion_need(frames, rec, cap, above) if cap is not None else None
+            if rneed is None:
+                bad += 1
+                print("check-tool-stack: FAIL %s: cannot size the %s recursion (%s in %s, frames %s)"
+                      % (name, rec, define, src, ", ".join(above + (rec,))))
+                continue
+            if rneed > room:
+                bad += 1
+                print("check-tool-stack: FAIL %s: %s recurses %d levels (%s=%d) at %d bytes a level: "
+                      "%d bytes needed with the frames above it and %d headroom, %d bytes of room"
+                      % (name, rec, cap + 1, define, cap, frames[rec], rneed, HEADROOM, room))
+                continue
+            print("  recursion: %-10s %s x%d at %d B + %s = %d, %d to spare in room %d"
+                  % (name, rec, cap + 1, frames[rec],
+                     "+".join(str(frames[f]) for f in above), rneed, room - rneed, room))
+            need = max(need, rneed)
         if need > room:
             if name in EXCEPT:
                 print("check-tool-stack: KNOWN-OVER %s: %s" % (name, EXCEPT[name]))

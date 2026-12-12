@@ -22,6 +22,15 @@
 #include <unistd.h>
 #include "tinyfmt.h"
 
+/* A2-924: fc_walk() recurses once per directory level with a 244-byte frame on
+ * the soft stack, and everything between __heap_start and $BF00 is that stack.
+ * 17 levels (the root and 16 below it) is 4,148 bytes of the 5,536 the link
+ * leaves; the default 32 would be 8,052 and run down over .bss. A deeper chain
+ * is reported (FSCK_F_DEPTH, never repaired) rather than walked into the data.
+ * scripts/check-tool-stack.py reads this number and checks it against the
+ * frames and the room of the built ELF, so raising it fails the gate. */
+#define FSCK_MAX_DEPTH 16
+
 #include "fsck_core.h"
 
 static struct fsck_ctx ctx;
@@ -91,6 +100,7 @@ static void report_all(unsigned long mask, int fd)
     report_class("s_state not clean", FSCK_F_STATE, mask, fd);
     report_class("volume too large for this fsck build", FSCK_F_TOO_LARGE, mask, fd);
     report_class("image read failed", FSCK_F_IO, mask, fd);
+    report_class("directory chain too deep for this fsck", FSCK_F_DEPTH, mask, fd);
 }
 
 int main(int argc, char **argv)

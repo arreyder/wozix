@@ -26,7 +26,13 @@
 
 #define FSCK_MAX_INODES 8192u
 #define FSCK_MAX_ZONES  8192u
+/* How deep a directory chain fc_walk() follows. fc_walk recurses with a
+ * 244-byte soft-stack frame per level, so the depth is a stack budget, not a
+ * format limit: the host build keeps 32, the 65C02 build sets its own in fsck.c
+ * (A2-924) and scripts/check-tool-stack.py proves it fits the room. */
+#ifndef FSCK_MAX_DEPTH
 #define FSCK_MAX_DEPTH  32
+#endif
 
 /* Fault classes (result mask bits). Verdict: mask != 0 means dirty. */
 #define FSCK_F_MAGIC     0x0001u  /* superblock magic != 0x2478 */
@@ -47,6 +53,7 @@
 #define FSCK_F_STATE     0x8000u  /* s_state != clean (1) */
 #define FSCK_F_TOO_LARGE 0x10000u /* volume beyond this build's fixed bounds */
 #define FSCK_F_IO        0x20000u /* zone read callback failed */
+#define FSCK_F_DEPTH     0x40000u /* directory chain deeper than FSCK_MAX_DEPTH */
 
 struct fsck_inode {
     unsigned mode, nlinks, uid, gid;
@@ -78,7 +85,12 @@ struct fsck_ctx {
     unsigned char imap[FSCK_MAX_INODES / 8];
     unsigned char zmap[FSCK_MAX_ZONES / 8];
     unsigned char refs[FSCK_MAX_INODES];       /* saturating, 255 max */
-    unsigned char zone_refs[FSCK_MAX_ZONES];   /* saturating */
+    /* How many inodes reference each zone, in two bitsets: zone_ref1 = at
+     * least once, zone_ref2 = more than once. The checks only ever ask for 0,
+     * exactly 1, or more (dup), so this is the old saturating byte per zone
+     * (8,192 B) in 2,048 B: A2-924 took the 6,144 B back for the soft stack. */
+    unsigned char zone_ref1[FSCK_MAX_ZONES / 8];
+    unsigned char zone_ref2[FSCK_MAX_ZONES / 8];
     unsigned char seen[FSCK_MAX_INODES / 8];   /* bitset */
     unsigned char zone_buf[1024];
     unsigned char dir_buf[1024];
@@ -192,8 +204,10 @@ static void fc_count_zone(struct fsck_ctx *c, unsigned long z)
         fc_fault(c, FSCK_F_ZONE);
         return;
     }
-    if (c->zone_refs[z] < 255)
-        c->zone_refs[z]++;
+    if (fc_bit(c->zone_ref1, z))
+        fc_set_bit(c->zone_ref2, z);
+    else
+        fc_set_bit(c->zone_ref1, z);
 }
 
 /* Tally every zone an inode references (Go countInodeZones, plus the
@@ -335,7 +349,7 @@ static void fc_walk(struct fsck_ctx *c, unsigned long ino, int depth)
                 }
                 if ((ch.mode & 0170000u) == 0040000u) {
                     if (depth >= FSCK_MAX_DEPTH) {
-                        fc_fault(c, FSCK_F_DIRSIZE);
+                        fc_fault(c, FSCK_F_DEPTH);
                         fc_set_bit(c->seen, child);
                         c->res.inodes_seen++;
                         continue;
@@ -373,7 +387,8 @@ int fsck_run(struct fsck_ctx *c, fsck_read_zone_fn read_zone, void *io_ctx,
         for (i = 0; i < (int)sizeof c->imap; i++) c->imap[i] = 0;
         for (i = 0; i < (int)sizeof c->zmap; i++) c->zmap[i] = 0;
         for (i = 0; i < (int)sizeof c->refs; i++) c->refs[i] = 0;
-        for (i = 0; i < (int)sizeof c->zone_refs; i++) c->zone_refs[i] = 0;
+        for (i = 0; i < (int)sizeof c->zone_ref1; i++) c->zone_ref1[i] = 0;
+        for (i = 0; i < (int)sizeof c->zone_ref2; i++) c->zone_ref2[i] = 0;
         for (i = 0; i < (int)sizeof c->seen; i++) c->seen[i] = 0;
     }
     c->read_zone = read_zone;
@@ -473,7 +488,8 @@ int fsck_run(struct fsck_ctx *c, fsck_read_zone_fn read_zone, void *io_ctx,
         for (bit = 1; bit <= max_bit; bit++) {
             unsigned long abs_zone = c->sb.firstdatazone + bit - 1;
             int marked = fc_bit(c->zmap, bit);
-            unsigned n = c->zone_refs[abs_zone];
+            unsigned n = fc_bit(c->zone_ref2, abs_zone) ? 2u
+                       : (unsigned)fc_bit(c->zone_ref1, abs_zone);
             if (n > 1)
                 fc_fault(c, FSCK_F_ZONEDUP);
             if (n == 1 && !marked)
@@ -591,7 +607,8 @@ static int fc_repair_bitmap(struct fsck_ctx *c, int is_zmap, unsigned *repaired)
                     continue;             /* padding bits: leave as-is */
                 } else if (is_zmap) {
                     unsigned long abs_zone = c->sb.firstdatazone + bit - 1;
-                    want = c->zone_refs[abs_zone] == 1;
+                    want = fc_bit(c->zone_ref1, abs_zone) &&
+                           !fc_bit(c->zone_ref2, abs_zone);
                 } else {
                     want = fc_bit(c->seen, bit) != 0;
                 }
@@ -629,7 +646,12 @@ int fsck_repair(struct fsck_ctx *c, fsck_read_zone_fn read_zone, void *io_ctx,
 {
     struct fsck_result first, again;
     unsigned repaired = 0;
-    unsigned char sb2[1024];
+    /* The rewritten superblock is built in c->zone_buf (A2-924: it was a
+     * 1,024-byte array on the soft stack, inlined into fsck's main()). Both
+     * passes are over by the time it is filled, so nothing else holds the
+     * buffer; sb_bytes is the caller's own copy and must not alias it, as
+     * fsck_run() already requires while it reads zones through zone_buf. */
+    unsigned char *sb2 = c->zone_buf;
     int i;
 
     if (!c || !read_zone || !write_zone || !sb_bytes || !out || !repaired_out)

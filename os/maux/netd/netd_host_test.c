@@ -552,9 +552,72 @@ static void test_fd_pollable(void)
           "netd_fd_pollable: 8 and up do not fit SYS_POLL's one-byte mask");
 }
 
+/* A2-924: netd_tcp_reply_parse used to copy the "data" field into a 4,112-byte
+ * static before decoding it; it now decodes in place. These pin the behaviour
+ * the copy provided: the field cap, the NUL stop, and the fields after "data". */
+static void test_reply_parse_in_place(void)
+{
+    static netd_tcp_reply rep;
+    static char big[NETD_TCP_RX_MAX * 2 + 256];
+    unsigned char o[8];
+    int i, n;
+
+    check(netd_hex_decode_n("cafe0011", 8, o, 8) == 4 && o[0] == 0xCA && o[3] == 0x11,
+          "hex_decode_n: a whole field");
+    check(netd_hex_decode_n("cafe0011", 4, o, 8) == 2 && o[1] == 0xFE,
+          "hex_decode_n: only `len` characters are read");
+    check(netd_hex_decode_n("cafe0011", 3, o, 8) == -1,
+          "hex_decode_n: a cut in the middle of a byte is odd, so rejected");
+    check(netd_hex_decode_n("ca\0fe", 6, o, 8) == 1,
+          "hex_decode_n: stops at a NUL like the terminated copy did");
+    check(netd_hex_decode_n(" ca fe\r\n", 9, o, 8) == 2,
+          "hex_decode_n: blanks are skipped");
+    check(netd_hex_decode_n("cafe0011", 8, o, 3) == -1,
+          "hex_decode_n: more bytes than the cap is rejected");
+    check(netd_hex_decode_n("zz", 2, o, 8) == -1, "hex_decode_n: a non-hex digit is rejected");
+    check(netd_hex_decode("cafe", o, 8) == 2, "hex_decode: the NUL-terminated form still works");
+
+    /* The largest legal reply: 2,048 bytes = 4,096 hex characters. */
+    memset(&rep, 0, sizeof rep);
+    rep.dlen = NETD_TCP_RX_MAX;
+    for (i = 0; i < NETD_TCP_RX_MAX; i++)
+        rep.data[i] = (unsigned char)(i * 7 + 3);
+    {
+        static netd_tcp_reply back;
+        n = netd_tcp_reply_format(&rep, big, (int)sizeof big);
+        check(n > 4096 && netd_tcp_reply_parse(big, n, &back) == 1 && back.dlen == NETD_TCP_RX_MAX &&
+              memcmp(back.data, rep.data, NETD_TCP_RX_MAX) == 0,
+              "reply parse: a full 2,048-byte reply decodes in place");
+    }
+    /* A data field past the cap the copy had (4,111 characters) was cut there,
+     * left an odd count and was refused. It still is. */
+    {
+        int k = snprintf(big, sizeof big, "status 0\nerrno 0\nbytes 2100\ndata ");
+        for (i = 0; i < 2100; i++)
+            k += snprintf(big + k, sizeof big - (size_t)k, "%02x", i & 0xFF);
+        k += snprintf(big + k, sizeof big - (size_t)k, "\n");
+        check(k > 4200 && netd_tcp_reply_parse(big, k, &rep) == 0,
+              "reply parse: a data field past the 4,111-character cap is refused");
+    }
+    /* Lines after "data" still parse (the field is no longer copied out). */
+    {
+        const char *t = "status 0\nbytes 2\ndata cafe\nerrno 111\n";
+        check(netd_tcp_reply_parse(t, (int)strlen(t), &rep) == 1 && rep.dlen == 2 &&
+              rep.err == 111 && rep.data[0] == 0xCA && rep.data[1] == 0xFE,
+              "reply parse: the lines after data are still read");
+        t = "status 0\nbytes 2\ndata ca";
+        check(netd_tcp_reply_parse(t, (int)strlen(t), &rep) == 0,
+              "reply parse: a data field cut short is refused");
+        t = "status 0\nbytes 2\ndata cafe";
+        check(netd_tcp_reply_parse(t, (int)strlen(t), &rep) == 1 && rep.dlen == 2,
+              "reply parse: the last line needs no newline");
+    }
+}
+
 int main(void)
 {
     test_fd_pollable();
+    test_reply_parse_in_place();
     test_ipc();
     test_ifconfig();
     test_dns();
