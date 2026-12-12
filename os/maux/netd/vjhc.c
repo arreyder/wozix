@@ -6,6 +6,7 @@
  */
 #include "vjhc.h"
 
+#ifndef A2_CHECKSUM_ASM
 uint16_t ip_checksum(const unsigned char *p, int len)
 {
     uint32_t s = 0;
@@ -19,6 +20,7 @@ uint16_t ip_checksum(const unsigned char *p, int len)
         s = (s & 0xFFFFu) + (s >> 16);
     return (uint16_t)~s;
 }
+#endif
 
 static uint16_t be16(const unsigned char *p)
 {

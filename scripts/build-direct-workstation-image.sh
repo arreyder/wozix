@@ -43,6 +43,14 @@ stage_make_tools $TOOLS $CLASSIC >"$W/tools.log" 2>&1 || {
 for t in $TOOLS $CLASSIC; do
     cp "build/bin/maux-llvm/$t.bin" "$W/tools/$t"
 done
+# The shared list supplies both serial stacks. Keep a list edit from
+# silently dropping one while still meeting the tool count above.
+for t in netd pppnetd service ifconfig route nslookup ping nc httpget; do
+    [ -s "$W/tools/$t" ] || { echo "workstation: missing /bin/$t" >&2; exit 1; }
+done
+# The two peers run on the host. Keep them beside this checkout's card.
+stage_make tools/a2netgw "$ROOT/build/tools/a2slipd" >>"$W/tools.log" 2>&1 ||
+    { tail -30 "$W/tools.log"; exit 1; }
 
 # plain text: the lab tools and msh read it as it is
 cp etc/hosts etc/inetd.conf "$W/etc/"

@@ -34,6 +34,29 @@
 #define NETD_FRAME_MAX 600
 #define NETD_TAP_KEEP  64
 
+/* A2-922: ONE text scratch for everything that formats or reads a line, and
+ * nothing else of this size: the soft stack. The linker script gives a program
+ * everything between __bss_end and $BF00 for its soft stack (the heap start is
+ * the guard), and netd's image left 636 bytes of it while main()'s frame alone
+ * was 1,415 (a 512-byte text[] and every function LTO folded into main): the
+ * frame ran down over .bss, _errno, the environment table and the .data save
+ * area. A cold start survived by luck (the stat text landed on dead bytes). A
+ * warm respawn -- the kernel's lazyfree restarts a program in its old bank --
+ * restores .data from that save area, so netd_state_dir()'s cached directory
+ * index and the tap fd came back as ASCII ("re", "ss"): every state file open
+ * failed with no message, and `netd -t -n 1` followed by `service netd start`
+ * left a daemon that polled and never wrote (A2-917's SLIP failure).
+ *
+ * Who uses it, and why no two live at once: main() reads netd.conf into it at
+ * start and formats netd.stat from it at the bottom of each round; publish_conf
+ * runs once at start; send_request reads netd.req and is done with the text by
+ * the time it has built its packet; tap_write formats its line, writes it and
+ * returns. None calls another while its own text is live (the round's order is
+ * the for-loop of service()/tap_write, send_request, stat). */
+static char scratch[2048];
+#define NETD_TEXT_CAP 512
+_Static_assert(NETD_TAP_MAXLEN <= sizeof scratch, "tap line fits the scratch");
+
 static slip_rx rx;
 static vjhc_comp comp;
 static vjhc_decomp decomp;
@@ -167,11 +190,11 @@ static void write_dbg(void)
  * always wins. */
 static void publish_conf(void)
 {
-    char text[512];
+    char *const text = scratch;
     int n;
-    if (read_file(NETD_CONF_PATH, text, sizeof text) > 0)
+    if (read_file(NETD_CONF_PATH, text, NETD_TEXT_CAP) > 0)
         return;
-    n = netd_conf_format(&conf, text, sizeof text);
+    n = netd_conf_format(&conf, text, NETD_TEXT_CAP);
     if (n > 0)
         write_file(NETD_CONF_PATH, text, n);
 }
@@ -184,12 +207,12 @@ static int tap_fd = -1;
 
 static void tap_write(int tx, const unsigned char *pkt, int len)
 {
-    static char line[NETD_TAP_MAXLEN];
+    char *const line = scratch;
     int n, fd;
 
     if (!tap_lines)
         return;
-    n = netd_tap_line(tx, pkt, len, line, sizeof line);
+    n = netd_tap_line(tx, pkt, len, line, NETD_TAP_MAXLEN);
     if (n <= 0)
         return;
     /* No O_APPEND and no lseek (see stat_write's comment): the record stream
@@ -260,9 +283,9 @@ static void service(int tx_dev, unsigned char type, const unsigned char *body, i
 
 static int send_request(int dev)
 {
-    static char text[2048];
+    char *const text = scratch;
     static unsigned char pkt[NETD_FRAME_MAX];
-    int n = read_file(NETD_REQ_PATH, text, sizeof text);
+    int n = read_file(NETD_REQ_PATH, text, (int)sizeof scratch);
     netd_req r;
     int plen;
 
@@ -296,7 +319,7 @@ int main(int argc, char **argv)
 {
     const char *dev = "/dev/ttya0";
     int fd, i, rounds = -1, round = 0, tap = 0;
-    char text[512];
+    char *const text = scratch;
     int n;
 
     for (i = 1; i < argc; i++) {
@@ -314,7 +337,7 @@ int main(int argc, char **argv)
 
     netd_conf_default(&conf);
     ensure_run_dir();
-    if ((n = read_file(NETD_CONF_PATH, text, sizeof text)) > 0)
+    if ((n = read_file(NETD_CONF_PATH, text, NETD_TEXT_CAP)) > 0)
         (void)netd_conf_parse(text, n, &conf);
     publish_conf();
     netd_stat_zero(&nstat);
@@ -352,7 +375,7 @@ int main(int argc, char **argv)
          * with a short deadline instead and stay a service loop. */
         dbg_loops++;
         (void)maux_tick(&tick);
-        if (fd < 8) {
+        if (netd_fd_pollable(fd)) {
             dbg_polls++;
             readymask = maux_poll((unsigned char)(1u << fd), tick.ticks + 6);
             if (readymask > 0)
@@ -389,7 +412,7 @@ int main(int argc, char **argv)
             }
         }
         (void)send_request(fd);
-        n = netd_stat_format(&nstat, text, sizeof text);
+        n = netd_stat_format(&nstat, text, NETD_TEXT_CAP);
         if (n > 0)
             stat_write(text, n);
         write_dbg();

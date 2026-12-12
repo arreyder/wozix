@@ -43,6 +43,17 @@ for t in netd ifconfig route nslookup a2dump; do
     say "  $t.bin: $(stat -c %s "$BIN") B, image end \$$(echo "$end" | tr a-f A-F), headroom to \$BE00: $((0xBE00 - 0x$end)) B"
 done
 
+# A2-922: the daemons' poll guard is the one shared predicate, and netd's soft stack
+# fits between its image and $BF00 (a 1,415-byte main() frame in 636 bytes of room
+# restored garbage into .data on a warm respawn)
+python3 -I -B "$ROOT/scripts/check-net-fd-guard.py" --selftest >>"$LOG" 2>&1 ||
+    { tail -5 "$LOG"; say "test-ip-serial-tools: the poll guard check failed"; exit 1; }
+say "  $(tail -1 "$LOG")"
+python3 -I -B "$ROOT/scripts/check-tool-stack.py" --selftest \
+    "$ROOT/build/bin/maux-llvm/netd.bin.elf" >>"$LOG" 2>&1 ||
+    { tail -5 "$LOG"; say "test-ip-serial-tools: netd's soft stack does not fit"; exit 1; }
+say "  $(tail -1 "$LOG")"
+
 if [ "$STAGE" = 1 ]; then
     say "test-ip-serial-tools: --stage-only PASS (0 MAME invocations; Batch C owns the emulator run)"
     exit 0

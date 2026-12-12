@@ -77,6 +77,18 @@ static inline const char *netd_state_dir(void)
     return dirs[cached];
 }
 
+/* A2-922: SYS_POLL waits on a one-byte mask of descriptors 0..7, so a device fd
+ * is pollable when it is in that range; every real open() returns 3..7 and an
+ * open that failed returns -1. pppnetd carried `if (dev_fd < 8) return 0;`
+ * (A2-731 fixed the same line on the playground as 0aa8d9e): the inverted test
+ * refused every fd it could be given, and the daemon never read /dev/ttya0.
+ * One predicate, unit-tested (netd_host_test.c) and the only form xport_poll
+ * and netd's loop may use (scripts/check-net-fd-guard.py). */
+static inline int netd_fd_pollable(int fd)
+{
+    return fd >= 0 && fd < 8;
+}
+
 /* One path rebuilt per call. Every caller uses it inside a single statement,
  * so the one static buffer is safe. */
 static inline const char *netd_state_path(const char *name)
@@ -320,11 +332,17 @@ typedef struct {
 #endif
 } netd_req;
 
-static inline int netd_hex_decode(const char *s, unsigned char *out, int cap)
+/* Decode at most `len` characters of `s` (stopping at a NUL, as the old
+ * NUL-terminated form did). netd_tcp_reply_parse used to copy the "data" field
+ * into a 4 KiB static just to NUL-terminate it; decoding it in place from the
+ * text it already holds takes that 4,112 bytes out of every tool that links the
+ * parser (A2-924: httpget's .bss was 226 bytes over its soft-stack allowance). */
+static inline int netd_hex_decode_n(const char *s, int len, unsigned char *out,
+                                    int cap)
 {
     int n = 0, hi = -1;
 
-    for (; *s; s++) {
+    for (; len > 0 && *s; s++, len--) {
         int v;
         if (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')
             continue;
@@ -340,6 +358,11 @@ static inline int netd_hex_decode(const char *s, unsigned char *out, int cap)
         }
     }
     return hi < 0 ? n : -1;
+}
+
+static inline int netd_hex_decode(const char *s, unsigned char *out, int cap)
+{
+    return netd_hex_decode_n(s, 0x7FFF, out, cap);
 }
 
 /* Decimal, digits only; returns 0 when the field is empty or malformed. */
@@ -574,7 +597,6 @@ static inline int netd_tcp_reply_format(const netd_tcp_reply *r, char *out,
 static inline int netd_tcp_reply_parse(const char *text, int len,
                                        netd_tcp_reply *r)
 {
-    static char hexbuf[NETD_TCP_RX_MAX * 2 + 16];
     int i = 0, have_status = 0, have_bytes = 0, declared = -1;
     char key[24];
 
@@ -594,11 +616,14 @@ static inline int netd_tcp_reply_parse(const char *text, int len,
         while (i < eol && (text[i] == ' ' || text[i] == '\t'))
             i++;
         if (strcmp(key, "data") == 0) {
-            int hl = 0;
-            while (i < eol && hl < (int)sizeof hexbuf - 1)
-                hexbuf[hl++] = text[i++];
-            hexbuf[hl] = '\0';
-            r->dlen = netd_hex_decode(hexbuf, r->data, NETD_TCP_RX_MAX);
+            /* The field is decoded where it sits. The old code copied at most
+             * NETD_TCP_RX_MAX * 2 + 15 characters of it into a static buffer
+             * first, so a longer field was cut at that point: keep that cap. */
+            int hl = eol - i;
+            if (hl > NETD_TCP_RX_MAX * 2 + 15)
+                hl = NETD_TCP_RX_MAX * 2 + 15;
+            r->dlen = netd_hex_decode_n(text + i, hl, r->data, NETD_TCP_RX_MAX);
+            i = eol;
             if (r->dlen < 0)
                 return 0;
         } else {

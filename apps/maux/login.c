@@ -1,6 +1,6 @@
 /* login -- start a session as a user (A2-893).
  *
- *   login [-f] [-l LINE] [user]
+ *   login [-f] [-r] [-l LINE] [user]
  *
  * Asks for the name and the password (the password is not echoed on a
  * terminal), checks it against /etc/passwd, and, as root, drops to the user's
@@ -13,7 +13,8 @@
  *
  * Only root can drop to another user, so login is installed 0700, root's:
  * getty starts it (getty -l) and root types it at the console. Boot still goes
- * straight to root's msh; nothing runs login unless asked. */
+ * straight to root's msh; nothing runs login unless asked. The -r option
+ * gives the authenticated shell interactive input when stdin is a pipe. */
 #include <errno.h>
 #include <stdlib.h>
 #include <signal.h>
@@ -36,10 +37,11 @@ static char env_path[] = "PATH=/bin";
 static char *envp[7];
 
 static sess_id_t sid;                   /* the session login leads, 0 if getty does */
+static int remote_input;                 /* interactive shell over inetd's pipe */
 
 static int run_shell(const struct pwdb_ent *e)
 {
-    char *argv[2];
+    char *argv[3];
     int pid, status, n = 0;
 
     if (setgid((gid_t)e->gid) || setuid((uid_t)e->uid)) {
@@ -63,7 +65,8 @@ static int run_shell(const struct pwdb_ent *e)
     envp[n++] = env_path;
     envp[n] = 0;
     argv[0] = (char *)e->shell;
-    argv[1] = 0;
+    argv[1] = remote_input ? (char *)"-i" : 0;
+    argv[2] = 0;
     pid = maux_spawn(e->shell, argv, 0, envp);
     if (pid < 0) {
         tf_puts(2, "login: cannot run ");
@@ -109,13 +112,15 @@ int main(int argc, char **argv)
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-f")) {
             force = 1;
+        } else if (!strcmp(argv[i], "-r")) {
+            remote_input = 1;
         } else if (!strcmp(argv[i], "-l") && i + 1 < argc) {
             line = argv[++i];
             lopt = 1;
         } else if (argv[i][0] != '-' && !want) {
             want = argv[i];
         } else {
-            tf_puts(2, "usage: login [-f] [-l line] [user]\n");
+            tf_puts(2, "usage: login [-f] [-r] [-l line] [user]\n");
             return 2;
         }
     }

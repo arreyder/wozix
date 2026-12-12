@@ -137,6 +137,8 @@ static int run_ram(unsigned long *mask_out)
     return (int)r.faults;
 }
 
+static void test_depth(void);
+
 static void test_units(void)
 {
     struct fsck_inode in;
@@ -315,6 +317,7 @@ static void test_units(void)
               "repair: out-of-range zone fails closed, zero writes");
     }
 
+    test_depth();
     printf("%d checks, %d failures\n", checks, fails);
 }
 
@@ -347,6 +350,72 @@ static int file_write_zone(void *v, unsigned long zone, const unsigned char *buf
         done += (unsigned)r;
     }
     return 0;
+}
+
+/* A2-924: a chain of n directories under the root (inode k+1 lives in zone
+ * 7+k, entry "D" -> the next one). fc_walk recurses one level per directory,
+ * on a 244-byte soft stack frame on the 65C02, so the depth it follows is a cap
+ * (FSCK_MAX_DEPTH; fsck.c sets its own) and a chain past it is reported, never
+ * repaired and never walked. */
+static void build_dir_chain(int n)
+{
+    unsigned char *sb, *imap, *zmap, *itab;
+    int k, b;
+    memset(ram, 0, sizeof ram);
+    sb = ram + 1024;
+    put16(sb, 0, 48);
+    put16(sb, 4, 1);
+    put16(sb, 6, 1);
+    put16(sb, 8, 7);
+    put16(sb, 10, 0);
+    put16(sb, 16, 0x2478);
+    put16(sb, 18, 1);
+    put32(sb, 20, 64);
+    imap = ram + 2 * 1024;
+    zmap = ram + 3 * 1024;
+    for (b = 0; b <= n + 1; b++) {          /* bit 0 + inodes 1..n+1 / zones 7..7+n */
+        imap[b / 8] |= (unsigned char)(1u << (b % 8));
+        zmap[b / 8] |= (unsigned char)(1u << (b % 8));
+    }
+    itab = ram + 4 * 1024;
+    for (k = 0; k <= n; k++) {              /* k = 0 is the root */
+        unsigned char *in = itab + 64 * k;
+        unsigned char *dir = ram + (7 + k) * 1024;
+        int haschild = k < n;
+        put16(in, 0, 0040755);
+        put16(in, 2, (k == 0 || haschild) ? (haschild ? 3 : 2) : 2);
+        put32(in, 8, haschild ? 96 : 64);
+        put32(in, 24, 7 + k);
+        put16(dir, 0, (unsigned)(k + 1));
+        memcpy(dir + 2, ".", 1);
+        put16(dir, 32, (unsigned)(k == 0 ? 1 : k));
+        memcpy(dir + 34, "..", 2);
+        if (haschild) {
+            put16(dir, 64, (unsigned)(k + 2));
+            memcpy(dir + 66, "D", 1);
+        }
+    }
+}
+
+static void test_depth(void)
+{
+    unsigned long mask = 0;
+    unsigned rep = 0;
+    struct fsck_result res;
+
+    build_dir_chain(FSCK_MAX_DEPTH);
+    check(run_ram(&mask) == 0 && mask == 0,
+          "depth: a chain of exactly FSCK_MAX_DEPTH directories is clean");
+    build_dir_chain(FSCK_MAX_DEPTH + 1);
+    check(run_ram(&mask) > 0 && (mask & FSCK_F_DEPTH) != 0,
+          "depth: one directory past FSCK_MAX_DEPTH is FSCK_F_DEPTH");
+    check((mask & FSCK_F_DIRSIZE) == 0,
+          "depth: and no longer reported as a malformed directory size");
+    ram_snap();
+    check(run_ram_repair(&rep, &res) == FSCK_RC_UNFIX && rep == 0 && ram_unchanged(),
+          "depth: a too-deep chain is never repaired, zero writes");
+    check((FSCK_REPAIRABLE_MASK & FSCK_F_DEPTH) == 0,
+          "depth: FSCK_F_DEPTH is outside the repairable set");
 }
 
 int main(int argc, char **argv)
