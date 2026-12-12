@@ -13,7 +13,7 @@
 #
 # Everything is built from the merged branch: the kernel from
 # third_party/patches/maux (0001..), the Bank-59 image from the VFS lineage
-# with b59-patches 0001..0009 (see B59WT below), VRES/VBOOT from the tree, and
+# with the complete b59-patches series (see B59WT below), VRES/VBOOT from the tree, and
 # the tools with the maux-llvm pattern rule. HOST only: it never runs MAME.
 #
 # The card is byte-reproducible: the only large payload (unit 2's

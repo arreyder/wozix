@@ -4,7 +4,7 @@
 ; (patch 0018) loads at boot:
 ;
 ;   VRES  -> Main $1000-$12FF, resident. Jump table + request block first,
-;            then vfs_call / up_sp_* (vfsp1_asm.s CODE+DATA) and the
+;            then vfs_req / up_sp_* (vfsp1_asm.s CODE+DATA) and the
 ;            SmartPort call path (spblk.s CODE+DATA).
 ;   VBOOT -> Main $0800-$09FF, boot only (the reserved VFS bounce/boot area,
 ;            patch 0016). Runs once from the kernel's VFS_BOOT, before the
@@ -96,6 +96,10 @@ VSEG_REQ:  jmp vfs_req
 VSEG_NEW:  jmp vfs_new
 VSEG_PATH: jmp vfs_path
 VREQ:      .res 16
+gap_cpy:   .res 6              ; scratch after the fixed request block
+gap_bank = vfs_cur_bank        ; VSEG_REQ saves the process bank before entry
+        .assert * = $101F, lderror, "page-1 gap address"
+        .include "../irq-gap.inc"
 
         .segment "CODE"
 ; vfs_req does vfs_call's job inline (A2-603): the kernel always calls with

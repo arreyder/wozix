@@ -34,7 +34,11 @@ remain disabled. The private MLI scratch area occupies `$BF04-$BF0F`.
 | `b59_direct.c` | the bank-59 entry |
 | `direct.s` | `$BF00` glue, reboot, interrupt gap; run-once `__init` and boot messages |
 | `kernel/` | maux patches, applied to a private copy of the patched tree: `0001` boot without ProDOS, `0002` `SYS_POLL` on the console keyboard, `0003` a killed process closes its pipes, `0004` `^C` stops a program that is still loading, `0005` `COPYOUT_ENTRY` copies four bytes a round, `0006` preserves block I/O status across LC bank selection |
-| `vfs/` | fixes and speedups to the pinned Minix VFS, for this build only: `0001`-`0002` fixes, `0003` free counts a byte at a time, `0004` 128-byte bank copies, `0005` `mx_copy` in assembly, `0006` `mx_read` once a zone, `0007` directories walked in the cached zone, `0008` a write counter for `pdos.c`'s remembered path, `0009` the free count, directory scan and name copy in assembly |
+| `vfs/` | direct-only speedups to the pinned Minix VFS, `0003` free counts a byte at a time, `0004` 128-byte bank copies, `0005` `mx_copy` in assembly, `0006` `mx_read` once a zone, `0007` directories walked in the cached zone, `0008` a write counter for `pdos.c`'s remembered path, `0009` the free count, directory scan and name copy in assembly |
+
+Both builds use the [shared series](../vfs/b59-patches/README.md) for
+the missing double-indirect zone check and the page-1 IRQ window. The
+resident entry at `$101F` calls the same guard in either build.
 
 ## The workstation card (A2-882)
 

@@ -1,0 +1,61 @@
+From 43a693b827a9985b4c538c2c2d7c223d6e015b25 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Fri, 11 Dec 2026 18:17:35 -0600
+Subject: [PATCH] VFS: check both boot sectors survive truncate and unlink
+
+---
+ os/maux/vfs/minix_rw_host_test.c | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/os/maux/vfs/minix_rw_host_test.c b/os/maux/vfs/minix_rw_host_test.c
+index b093003..2c3625d 100644
+--- a/os/maux/vfs/minix_rw_host_test.c
++++ b/os/maux/vfs/minix_rw_host_test.c
+@@ -33,12 +33,15 @@ static int g_checks, g_fails;
+ typedef struct { int fd; } blkctx_t;
+
+ static uint32_t g_img_blocks512; /* set per hostile fixture */
++static unsigned boot_io;        /* no zone-zero I/O, even through a hole */
+ static uint32_t g_oob;           /* block requests past the image */
+
+ static int file_read_blk(void *vctx, uint32_t blk, uint8_t *buf)
+ {
+     blkctx_t *c = (blkctx_t *)vctx;
+     ssize_t n;
++    if (blk < 2)
++        ++boot_io;
+     if (g_img_blocks512 && blk >= g_img_blocks512)
+         g_oob++;
+     n = pread(c->fd, buf, MX_BLOCK512, (off_t)blk * (off_t)MX_BLOCK512);
+@@ -48,6 +51,8 @@ static int file_write_blk(void *vctx, uint32_t blk, const uint8_t *buf)
+ {
+     blkctx_t *c = (blkctx_t *)vctx;
+     ssize_t n;
++    if (blk < 2)
++        ++boot_io;
+     if (g_img_blocks512 && blk >= g_img_blocks512)
+         g_oob++;
+     n = pwrite(c->fd, buf, MX_BLOCK512, (off_t)blk * (off_t)MX_BLOCK512);
+@@ -123,6 +128,12 @@ static void workload(const char *img, const char *a2minix, const char *tag)
+     CHECK(ctx.fd >= 0, "%s: open %s", tag, img);
+     if (ctx.fd < 0)
+         return;
++    /* Seed both sectors of zone 0. A blank boot sector hides a walk
++     * through a missing double-indirect master on truncate or unlink. */
++    uint8_t boot[1024], after[1024];
++    memset(boot, 0xA5, sizeof boot);
++    CHECK(pwrite(ctx.fd, boot, sizeof boot, 0) == sizeof boot, "%s: seed boot zone", tag);
++    boot_io = 0;
+     e = mx_mount_rw(&fs, file_read_blk, file_write_blk, &ctx, 0);
+     CHECK(e == MX_OK, "%s: mx_mount_rw", tag);
+     if (e != MX_OK) { close(ctx.fd); return; }
+@@ -270,6 +281,9 @@ static void workload(const char *img, const char *a2minix, const char *tag)
+     CHECK(fs.cache_hits > 0 && fs.cache_misses > 0,
+           "%s: cache hits=%lu misses=%lu", tag,
+           (unsigned long)fs.cache_hits, (unsigned long)fs.cache_misses);
++    CHECK(boot_io == 0, "%s: no boot I/O on truncate and unlink (%u)", tag, boot_io);
++    CHECK(pread(ctx.fd, after, sizeof after, 0) == sizeof after &&
++          !memcmp(boot, after, sizeof boot), "%s: boot zone preserved", tag);
+     close(ctx.fd);
+
+     /* both fscks must agree the image is clean */

@@ -68,7 +68,8 @@ PROBE_CELL  = $9000             ; the kernel's RamWorks census signs this byte
         .res 16                 ; $1009 VREQ
         jmp dv_mli              ; $1019: from $BF00
         jmp dv_reboot           ; $101C: inc/direct.equ DV_REBOOT
-        jmp dv_gap              ; $101F: the page-1 window (vfs patch 0001)
+        .assert * = VFS_IRQ_GAP, lderror, "page-1 gap address"
+        jmp vfs_irq_gap         ; $101F, shared Bank-59 template
 
         .segment "CODE"
 ; VSEG_REQ clears K_NOSWITCH on the way out and returns the error in A/Z/C.
@@ -129,31 +130,8 @@ dv_mli:
 :       clc
         rts
 
-; The interrupt gap inside a bank-59 call (Main mapping, I=1). A tick may copy
-; keyboard input to a process, so two things must hold across it:
-;   - $C073 names the current process's bank, not the VFS bank;
-;   - the copy cells $F7-$FC survive: the bank-59 side loads them first and
-;     opens the gap after, so a tick's own copy would redirect the pending one.
-; The caller reselects the VFS bank. Y only; A is kept.
-dv_gap:
-        pha
-        ldy #5
-:       lda K_CPY_PROC,y
-        sta dv_cpy,y
-        dey
-        bpl :-
-        ldy K_CURBANK
-        sty RWBANK
-        cli
-        nop
-        sei
-        ldy #5
-:       lda dv_cpy,y
-        sta K_CPY_PROC,y
-        dey
-        bpl :-
-        pla
-        rts
+gap_bank = K_CURBANK
+        .include "../vfs/irq-gap.inc"
 
 ; BYE, QUIT and Ctrl-Reset: silence, close the files, put the vectors back,
 ; then a cold start, which boots the card. The card's boot code runs with
@@ -290,7 +268,7 @@ dv_err  = $BF0C
 dv_p    = $BF0D
 dv_x    = $BF0E
 dv_y    = $BF0F
-dv_cpy:   .res 6
+gap_cpy:   .res 6
 dv_vec:   .res 4                ; $03FE and LC $FFFE before the kernel's
 dv_all:   .byte 1, 0            ; CLOSE parameter list: ref 0
 

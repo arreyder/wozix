@@ -1,4 +1,5 @@
-# Bank-59 VFS patches (A2-609, A2-614, A2-622, A2-625, A2-632 prep, A2-669, A2-681, A2-696)
+# Bank-59 VFS patches
+
 
 These patches apply in order with `git am` on the VFS tree at `ef320bdc` (A2-584). They produce the Bank-59 image that `scripts/build-maux-vfs.sh` pins.
 
@@ -41,12 +42,38 @@ These patches apply in order with `git am` on the VFS tree at `ef320bdc` (A2-584
 
 12. `0012` adds `VFS_SETATTR` (opcode `0x0F`: mode/uid/gid/mtime on an existing Minix v2 inode — unblocks `chmod`, `chown`, `touch`, `+x` on new binaries) and `VFS_RENAME` (strict A2-681 crash order: write new dirent, flush, remove old dirent, flush; same-dir, cross-dir file moves, and overwrite; cross-directory *directory* moves return `MX_EINVAL` — the subtree walk does not fit the `$B7D0` ceiling), and fixes the `mx_sync` spurious `EIO` wart (return code only; `s_state` VALID handling was already correct). Host crash-injection oracle (164 cuts over CREATE/WRITE/TRUNC/UNLINK/SETATTR/RENAME, `fsck.minix -f` on every image): zero corruption, 86 cuts with cleanable leaks (the accepted worst case). Bank-59 `.text` grows ~1.5 KiB vs 0011, image end `$B075` to `$B77C` with 84 B free below `$B7D0`. Linked soft-stack frames: `op_rename` 137 B, `op_setattr` 176 B — both below qualified siblings `mx_write` 179 B and `mx_read` 225 B measured the same way. Tightest passing C-stack room is 2456 B (sim differential) / 2764 B (p13), above `$0184`. All 7 VFS HOST/mos-sim suites + oracle + `test-host-scripts.sh` PASS (p13 33/33 byte-identical; e2e `--stage-only` still stops at the pre-existing loader MAIN overflow, Flash-owned).
 
-To rebuild:
+## Shared safety guards (A2-899)
 
-    git worktree add --detach ../a2-632-vfs ef320bdc
-    git -C ../a2-632-vfs am os/maux/vfs/b59-patches/*.patch
-    (cd ../a2-632-vfs && bash scripts/test-m7-vfs-e2e.sh --stage-only)
+`0015` checks for a missing double-indirect master before freeing its
+children. A zero zone denotes a hole. Treating it as an index would let
+truncate and unlink overwrite the boot sectors. `0017` seeds both sectors
+and checks for any reads or writes to them on two filesystem fixtures.
 
-scripts/build-maux-vfs.sh looks for that sibling by default; set `B59WT` (or `B59_IMAGE`) to use another checkout.
+`0016` replaces the unguarded page-1 interrupt window with a call to
+`$101F`. Both maux builds provide that entry in VRES and use
+`os/maux/vfs/irq-gap.inc`. The guard selects the current process for
+type-ahead and preserves the six copy cells. The page-1 caller reselects
+bank 59 before dispatch. SmartPort upcalls stay masked. The standalone
+fixture has no maux scheduler and disables the call at install time.
+
+Rebuild B59VFS, VRES and VBOOT together. From a checkout with the lab
+toolchain installed, use a fresh scratch directory.
+
+    . scripts/lib/stage-preflight.sh
+    stage_preflight_env "$PWD"
+    git worktree add --detach build/b59wt ef320bdc
+    git -C build/b59wt am "$PWD"/os/maux/vfs/b59-patches/*.patch
+    stage_preflight_link_toolchain "$PWD/build/b59wt"
+    (cd build/b59wt && bash scripts/test-minix-rw-vfs.sh && bash scripts/test-m7-bank59-link.sh)
+    export B59_IMAGE="$PWD/build/b59wt/build/b59link/bank59_nolc.bin"
+
+The raw image is 40,938 bytes and its SHA-256 is in `bank59_vfs.sha256`.
+The linked end is `$B383`, leaving 1,101 bytes free before `$B7D0`.
+With the patched kernel, a2disk and a Minix unit-2 fixture available,
+set `MINIX_IMAGE` and run `scripts/build-maux-vfs.sh`. After building
+the direct card too, run `scripts/check-b59-gap.py "$B59_IMAGE"` for
+an injected IRQ in each linked image.
+
+## Historical pins
 
 Expected `build/m7e2e/bank59_vfs.bin` with all nine patches: sha256 `c5d41ff73bbddf07d9d82d93530397fe8bab091f09cfe1d924f7aba6da9624fc`, 35977 B. Its end is `$A3E5`, which leaves 5099 B of headroom below `$B7D0`. Eight patches: `bf8a5464…`, 36122 B, end `$A476`. A2-609 had two patches: `c05024e8…`, 35509 B, 5556 B free. With all ten patches: sha256 `2365ae2816d7cf37de2b4e12a4bd20fa3b1b83bb88f743896b6b8b537eccf0b4`, 36975 B, linked end `$A7D2`, 4094 B of headroom below `$B7D0`. With all eleven patches: sha256 `b015488fc1692cef759bd5167f3eff8154b4e5e6ff923c02557e5ecf4fb8`, 39186 B, linked end `$B075`, 1883 B of headroom below `$B7D0`. With all twelve patches: sha256 `af1130333807f37eabcc9f0c287d15bccc114a6486c6c5446e35f5b60fbe638f`, 40667 B, linked end `$B77C`, 84 B of headroom below `$B7D0`.

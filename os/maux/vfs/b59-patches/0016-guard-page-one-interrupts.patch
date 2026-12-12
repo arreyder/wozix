@@ -1,0 +1,100 @@
+From 6ec68b81b97e62d87ea05b928cbd636b723899e7 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Fri, 11 Dec 2026 18:16:12 -0600
+Subject: [PATCH] VFS: route page-1 interrupts through the resident maux guard
+ (A2-879)
+
+---
+ os/maux/vfs/e2e/vfse2e.s | 3 +++
+ os/maux/vfs/p1code.s     | 8 +++-----
+ os/maux/vfs/vfsp1.inc    | 4 +++-
+ os/maux/vfs/vfsp1_asm.s  | 6 +-----
+ 4 files changed, 10 insertions(+), 11 deletions(-)
+
+diff --git a/os/maux/vfs/e2e/vfse2e.s b/os/maux/vfs/e2e/vfse2e.s
+index 5e979c2..7c64dfa 100644
+--- a/os/maux/vfs/e2e/vfse2e.s
++++ b/os/maux/vfs/e2e/vfse2e.s
+@@ -191,6 +191,9 @@ start:  sei
+         bne @ldimg
+         SETW rw_len, 1024
+         jsr vfs_p1_install      ; page-1 code from the Bank-59 image
++        ; Standalone fixture has no maux VRES or scheduler. Keep I set.
++        lda #$2C                ; JSR abs -> BIT abs (ordinary Main RAM)
++        sta P1_GAP_CALL
+         lda #2
+         sta MBOX_MARK
+
+diff --git a/os/maux/vfs/p1code.s b/os/maux/vfs/p1code.s
+index fc67d48..ee7257d 100644
+--- a/os/maux/vfs/p1code.s
++++ b/os/maux/vfs/p1code.s
+@@ -2,8 +2,7 @@
+ ; Built into a raw binary (p1code.cfg) that the Bank-59 image carries at
+ ; BANK59_P1TPL; vfs_p1_install copies it to page 1 at boot. Every byte
+ ; here executes with RAMRD/RAMWRT in either state, which only page 1
+-; (ALTZP=0) allows. No flat-kernel symbol is referenced: only page-1
+-; addresses, $0200 and soft switches.
++; (ALTZP=0) allows. Both maux resident glues provide the IRQ gap at $101F.
+
+         .setcpu "65SC02"
+         .include "vfsp1.inc"
+@@ -20,9 +19,8 @@ p1_start:
+ p1_maincall:
+         sta RAMRDOFF            ; Main mapping (A is not disturbed)
+         sta RAMWRTOFF
+-        cli                     ; interrupt gap: the maux ISR survives
+-        nop                     ; only the Main mapping, which this is
+-        sei
++        .assert * = P1_GAP_CALL, lderror, "standalone gap patch site"
++        jsr VFS_IRQ_GAP         ; select process bank and protect copy cells
+         ldy #RW_VFS_BANK        ; a gap interrupt may have moved $C073
+         sty RWBANK
+         jsr p1_jmp
+diff --git a/os/maux/vfs/vfsp1.inc b/os/maux/vfs/vfsp1.inc
+index 7aac0a3..25a0736 100644
+--- a/os/maux/vfs/vfsp1.inc
++++ b/os/maux/vfs/vfsp1.inc
+@@ -15,7 +15,7 @@
+ ; RAMWRT, and RAMWRT never affects instruction fetch.
+ ;
+ ; P1_MAINCALL  from Bank-59 context (RAMRD=RAMWRT=aux, I=1), X = vector
+-;              index: flip to Main, interrupt gap (CLI/NOP/SEI), $C073=59,
++;              index: flip to Main, guarded interrupt gap, $C073=59,
+ ;              JMP (P1_VTAB,X) as a subroutine, $C073=59, flip back, RTS.
+ ;              A/X/C from the Main routine come back unchanged; Y clobbered.
+ ; P1_AUXCALL   from Main context with $C073 = 59 already: flip to aux,
+@@ -31,6 +31,8 @@ VFSP1_INC = 1
+ P1_BASE      = $0140
+ P1_VTAB      = P1_BASE           ; 8 B vector table
+ P1_MAINCALL  = P1_BASE + 8
++P1_GAP_CALL  = P1_MAINCALL + 6   ; after the two absolute Main switches
++VFS_IRQ_GAP  = $101F             ; shared VRES entry
+ P1_AUXCALL   = P1_BASE + 8 + 32
+ P1_CODE      = P1_MAINCALL       ; 48 B of code (MAINCALL + AUXCALL)
+ P1_CODE_LEN  = 48
+diff --git a/os/maux/vfs/vfsp1_asm.s b/os/maux/vfs/vfsp1_asm.s
+index 2676860..54e96a4 100644
+--- a/os/maux/vfs/vfsp1_asm.s
++++ b/os/maux/vfs/vfsp1_asm.s
+@@ -119,19 +119,15 @@ vfs_call:
+
+ ; SmartPort upcall targets (P1_MAINCALL X=4/6), Main mapping, I=1.
+ ; Block number in rc8..rc10 ($08-$0A), data in the bounce buffer. The
+-; firmware runs with interrupts enabled (Main mapping, K_NOSWITCH held).
++; firmware stays masked. Only the protected page-1 gap admits ticks.
+ ; out: C/A from the driver.
+ up_sp_read:
+         jsr up_args
+-        cli
+         jsr sp_read_blk512
+-        sei
+         rts
+ up_sp_write:
+         jsr up_args
+-        cli
+         jsr sp_write_blk512
+-        sei
+         rts
+ up_args:
+         lda UP_BLK

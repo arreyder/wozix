@@ -1,16 +1,18 @@
-A2-879: freeing a file must not treat zone 0 as its double-indirect block
+From c0f9ea1e6cdb610a78ec34cba5c5afeb88af55b1 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Fri, 11 Dec 2026 18:16:12 -0600
+Subject: [PATCH] VFS: skip a missing double-indirect master before freeing
+ zones (A2-879)
 
-mx_zone_valid(fs, 0) is true (0 = hole), so rw_drop_masters passed a missing
-double-indirect block (zone[8] == 0) to rw_free_double_children. That reads
-block 0 as an index block: every non-zero word is cleared, written back, and,
-where it happens to name a data zone, that zone is freed. Any unlink or
-truncate of an ordinary file did it. A volume with a blank boot block is
-unharmed; one that boots (a2boot, A2-878) loses its boot sector and can lose
-other files' zones.
+---
+ os/maux/vfs/minix_rw.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
 
+diff --git a/os/maux/vfs/minix_rw.c b/os/maux/vfs/minix_rw.c
+index 434e436..fc63d3c 100644
 --- a/os/maux/vfs/minix_rw.c
 +++ b/os/maux/vfs/minix_rw.c
-@@ -432,7 +432,7 @@
+@@ -432,7 +432,7 @@ int32_t mx_write(mx_fs_t *fs, uint16_t ino, uint32_t offset, const void *buf, ui
  static int rw_free_double_children(mx_fs_t *fs, uint32_t master)
  {
      uint32_t k;
@@ -19,7 +21,7 @@ other files' zones.
          return MX_OK; /* 0 = hole, or out-of-range: never touch it */
      for (k = 0; k < MX_INDIRECT_PER; ++k) {
          const uint8_t *p;
-@@ -496,7 +496,7 @@
+@@ -496,7 +496,7 @@ static __attribute__((noinline)) int rw_drop_masters(mx_fs_t *fs, mx_inode_t *in
              return MX_EIO;
      }
      if (keep <= (uint32_t)MX_DIRECT_ZONES + MX_INDIRECT_PER &&

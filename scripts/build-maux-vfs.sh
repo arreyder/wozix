@@ -47,7 +47,7 @@ GLUE_ONLY="${GLUE_ONLY:-}"
 B59WT="${B59WT:-$ROOT/build/b59wt}"
 B59_IMAGE="${B59_IMAGE:-$B59WT/build/m7e2e/bank59_vfs.bin}"
 MINIX_IMAGE="${MINIX_IMAGE:-}"
-B59_SHA="${B59_SHA:-c5d41ff73bbddf07d9d82d93530397fe8bab091f09cfe1d924f7aba6da9624fc}"
+B59_SHA="${B59_SHA:-$(cat "$ROOT/os/maux/vfs/b59-patches/bank59_vfs.sha256")}"
 CARD="$ROOT/build/disks/maux-minix-card.hdv"
 
 [[ -f $LST ]] || { echo "build-maux-vfs: run os/maux/build.sh patched first" >&2; exit 1; }
@@ -107,7 +107,7 @@ cat "$O/kbind.inc"
 
 V="$ROOT/os/maux/vfs"
 for m in spblk vfsp1_asm; do
-  "$TC/ca65" --cpu 65SC02 -D 'SP_BOUNCE=$0800' -D SP_MASK_IRQ=1 -l "$O/$m.lst" -o "$O/$m.o" "$V/$m.s"
+  "$TC/ca65" --cpu 65SC02 -D 'SP_BOUNCE=$0800' -D SP_MASK_IRQ=1 -D VFS_INLINE_REQ=1 -l "$O/$m.lst" -o "$O/$m.o" "$V/$m.s"
 done
 "$TC/ca65" --cpu 65SC02 -I "$V" -I "$O" -l "$O/vfsmaux.lst" -o "$O/vfsmaux.o" "$V/maux/vfsmaux.s"
 ( cd "$O" && "$TC/ld65" -C "$V/maux/vfsmaux.cfg" -m vfsmaux.map -Ln vfsmaux.lbl \
