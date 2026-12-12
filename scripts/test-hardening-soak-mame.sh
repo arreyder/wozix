@@ -105,18 +105,25 @@ stage() {
     mport=$((20000 + RANDOM % 20000))
     gport=$((20000 + RANDOM % 20000))
     printf '%s %s\n' "$mport" "$gport" > "$OUT/a2925.ports"
-    sed "s/@MOCKPORT@/$mport/" scripts/soak-a2925.msh > "$OUT/soak-a2925.staged.msh"
-    grep -q "127.0.0.1:$mport/a2925.bin" "$OUT/soak-a2925.staged.msh" || { echo "  mock port substitution failed"; exit 1; }
+    local f
+    for f in soak-a2925.msh soak-a2925-p2.msh soak-a2925-p3.msh soak-a2925-p4.msh; do
+        sed "s/@MOCKPORT@/$mport/" "scripts/$f" > "$OUT/$f.staged"
+    done
+    grep -q "127.0.0.1:$mport/a2925.bin" "$OUT/soak-a2925-p3.msh.staged" || { echo "  mock port substitution failed"; exit 1; }
 
     # the pristine copy is the pin of record; the run uses a second copy that
     # only ever differs from it by the staged /root scripts
     cp "$IMG" "$PRESTAGE.tmp"; mv "$PRESTAGE.tmp" "$PRESTAGE"
     cp "$PRESTAGE" "$CARD.tmp"; mv "$CARD.tmp" "$CARD"
-    "$A2M" put "$CARD" "$OUT/soak-a2925.staged.msh" /root/soak-a2925.msh --mode 0755 >/dev/null
-    "$A2M" put "$CARD" scripts/soak-a2925-n1.msh /root/soak-a2925-n1.msh --mode 0755 >/dev/null
-    "$A2M" put "$CARD" scripts/soak-a2925-n2.msh /root/soak-a2925-n2.msh --mode 0755 >/dev/null
-    "$A2M" put "$CARD" scripts/soak-a2925-n3.msh /root/soak-a2925-n3.msh --mode 0755 >/dev/null
-    say "  staged /root/soak-a2925{,-n1,-n2,-n3}.msh on $(basename "$CARD")"
+    for f in soak-a2925.msh soak-a2925-p2.msh soak-a2925-p3.msh soak-a2925-p4.msh \
+             soak-a2925-n1.msh soak-a2925-n2.msh soak-a2925-n3.msh; do
+        if [ -f "$OUT/$f.staged" ]; then
+            "$A2M" put "$CARD" "$OUT/$f.staged" "/root/$f" --mode 0755 >/dev/null
+        else
+            "$A2M" put "$CARD" "scripts/$f" "/root/$f" --mode 0755 >/dev/null
+        fi
+    done
+    say "  staged /root/soak-a2925{,-p2,-p3,-p4,-n1,-n2,-n3}.msh on $(basename "$CARD")"
     "$A2M" cat "$CARD" /root/soak-a2925.msh | grep -q 'SOAK-BEGIN' || { echo "  staged script not readable"; exit 1; }
     say "  pristine  $(sha256sum "$PRESTAGE" | cut -d' ' -f1)"
     say "  staged    $(sha256sum "$CARD" | cut -d' ' -f1)"

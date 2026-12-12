@@ -1,8 +1,8 @@
 # A2-925 hardening soak driver.  Staged at /root/soak-a2925.msh and run as
-# `msh /root/soak-a2925.msh`; the detailed sections go to /root/soak-a2925.log
-# (extracted host-side after the run) so a fast-scrolling list can never be
-# lost between screen captures.  Keep this file well under 4 KiB: msh slurps
-# it into its ~9.7 KiB heap, so a bigger file dies with `msh: oom`.
+# `msh /root/soak-a2925.msh`; the phases live in p2/p3/p4 so that no single
+# script approaches the guest's script ceiling (A2-905: 1865 B worked, 703 B
+# chunks worked, ~2.5 KiB is the cap; a 2874 B driver died with `msh: oom`
+# on this card's first boot).  Keep every staged script under ~2 KiB.
 log=/root/soak-a2925.log
 echo SOAK-BEGIN
 echo BASE-PB=$(free | grep ProcBanks)
@@ -32,65 +32,12 @@ echo NEST-AFTER-PB=$(free | grep ProcBanks)
 echo NEST-AFTER-PS=$(ps | grep -c msh)
 echo NEST-DONE
 echo CHURN-BEGIN
-mkdir /tmp/soak
-i=0
-while [ $i -lt 50 ]; do
-    echo v$i > /tmp/soak/f$i
-    i=$((i+1))
-done
-echo CHURN-CREATED=$i
-mkdir /tmp/soak/sub
-mv /tmp/soak/f[0-9] /tmp/soak/sub/
-mv /tmp/soak/f1[0-9] /tmp/soak/sub/
-mv /tmp/soak/f2[0-9] /tmp/soak/sub/
-mv /tmp/soak/f3[0-9] /tmp/soak/sub/
-mv /tmp/soak/f4[0-9] /tmp/soak/sub/
-mv /tmp/soak/sub/f0 /tmp/soak/sub/renamed0
-echo CHURN-RENAMED=$(ls /tmp/soak/sub | wc -l)
-mkdir /tmp/soak/dir1
-cp -r /tmp/soak/sub /tmp/soak/dir1/copy
-echo CHURN-COPIED=$(ls /tmp/soak/dir1/copy | wc -l)
-echo "== churn cksums (50 files + the rename, host-verified)" >> $log
-cksum /tmp/soak/sub/f[0-9] >> $log
-cksum /tmp/soak/sub/f1[0-9] >> $log
-cksum /tmp/soak/sub/f2[0-9] >> $log
-cksum /tmp/soak/sub/f3[0-9] >> $log
-cksum /tmp/soak/sub/f4[0-9] >> $log
-cksum /tmp/soak/sub/renamed0 >> $log
-echo CHURN-LEFT=$(ls /tmp/soak | wc -l)
-rm -rf /tmp/soak
-echo CHURN-DONE
-echo CHURN-AFTER-DFB=$(df / | head -2 | tail -1)
-echo CHURN-AFTER-DFI=$(df / | tail -1)
+msh /root/soak-a2925-p2.msh
+echo P2-RC=$?
 echo NET-BEGIN
-ping -c 4 127.0.0.1
-echo PING-RC=$?
-httpget -o /tmp/dl1 http://127.0.0.1:@MOCKPORT@/a2925.bin
-echo HTTP1-RC=$?
-echo DL1-CK=$(cksum /tmp/dl1)
-cp /bin/msh /tmp/msh.copy
-echo MSH-CK=$(cksum /bin/msh)
-echo COPY-CK=$(cksum /tmp/msh.copy)
-cmp /bin/msh /tmp/msh.copy && echo COPY-OK || echo COPY-BAD
-httpget -o /tmp/dl2 http://127.0.0.1:@MOCKPORT@/a2925.bin
-echo HTTP2-RC=$?
-echo DL2-CK=$(cksum /tmp/dl2)
-echo LSX-COUNT=$(lsx -l /bin | wc -l)
-rm /tmp/dl1 /tmp/dl2 /tmp/msh.copy
-echo NET-DONE
-sscstat
-echo SSC-DONE
-echo STACK-BEGIN
-mem -b 59 BC00 400 > /root/stack59.txt
-echo STACK-RC=$?
-echo STACK-DONE
-echo TELEM-BEGIN
-echo "== telemetry after the soak" >> $log
-vmstat >> $log
-iostat >> $log
-free >> $log
-vmstat
-iostat
-echo TELEM-DONE
+msh /root/soak-a2925-p3.msh
+echo P3-RC=$?
+msh /root/soak-a2925-p4.msh
+echo P4-RC=$?
 sync
 echo SOAK-END

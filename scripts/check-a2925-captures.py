@@ -116,7 +116,7 @@ def main():
     seq = ["NEST-LEVEL-1", "NEST-LEVEL-2", "NEST-LEVEL-3", "N3-C7-RC=7",
            "NEST-LEVEL-3-DONE", "N3-RC=0", "NEST-LEVEL-2-DONE", "N2-RC=0",
            "NEST-LEVEL-1-DONE", "N1-RC=0", "C3-RC=3", "CMD-RC=0",
-           "NEST-VAR=soakenv", "NEST-DONE"]
+           "NEST-VAR=soakenv", "NEST-DONE", "P2-RC=0", "P3-RC=0", "P4-RC=0"]
     p = 0
     missing = []
     for s in seq:
@@ -128,6 +128,10 @@ def main():
     sc.check(not missing, "the nested-msh levels ran in order with their exit codes",
              ",".join(missing) if missing else "levels 1-3, -c rc 7/3/0, var propagated")
     sc.check(not re.search(r"^NEST-.*-BAD$", tr, re.M), "no nested BAD line")
+    missing_rc = [rc for rc in ("P2-RC=0", "P3-RC=0", "P4-RC=0")
+                  if first(r"^%s$" % re.escape(rc), tr)[1] is None]
+    sc.check(not missing_rc, "every soak phase script exited 0",
+             ",".join(missing_rc) if missing_rc else "churn/net/stack phases")
 
     oenv, nenv = val(r"^OUTER-ENVC=(\d+)$", cast=int), val(r"^NEST-ENVC=(\d+)$", cast=int)
     sc.check(oenv is not None and oenv == nenv,

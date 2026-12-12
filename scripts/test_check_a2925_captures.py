@@ -98,6 +98,7 @@ def synthetic(rd, irqs=1234, overruns=0, drops=0, used=576):
         "CHURN-LEFT=2", "CHURN-DONE",
         "CHURN-AFTER-DFB=/ 16384 2864 13520 18% /",
         "CHURN-AFTER-DFI=/ 1024 367 657 36%",
+        "P2-RC=0",
         "NET-BEGIN",
         "PING 127.0.0.1", "64 bytes: seq=1 time=1 ms", "64 bytes: seq=2 time=1 ms",
         "PING-RC=0", "HTTP1-RC=0",
@@ -106,6 +107,7 @@ def synthetic(rd, irqs=1234, overruns=0, drops=0, used=576):
         "COPY-CK=%d %d /tmp/msh.copy" % ms,
         "COPY-OK", "HTTP2-RC=0", "DL2-CK=%d %d /tmp/dl2" % dl,
         "LSX-COUNT=182", "NET-DONE",
+        "P3-RC=0",
         "SSCSTAT slot 2 base $C0A8",
         "  control $1E: 19200 baud, 8 data bits, 1 stop bit, internal clock",
         "  command $09: DTR on, RxIRQ on, TxIRQ off, echo off, parity disabled",
@@ -113,7 +115,7 @@ def synthetic(rd, irqs=1234, overruns=0, drops=0, used=576):
         "  serial  irqs=%d overruns=%d drops=%d" % (irqs, overruns, drops),
         "SSC-DONE",
         "STACK-BEGIN", "STACK-RC=0", "STACK-DONE",
-        "TELEM-BEGIN", "TELEM-DONE", "SOAK-END",
+        "TELEM-BEGIN", "TELEM-DONE", "P4-RC=0", "SOAK-END",
         "System halted -- it is safe to reset.",
     ]
     write(rd, "transcript.txt", "\n".join(tr) + "\n")
