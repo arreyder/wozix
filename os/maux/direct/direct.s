@@ -50,7 +50,9 @@ BIF_TIMER_OFF = $10
 KSEG_STAGE  = $B400             ; the image places KSEG here
 KSEG_DEST   = $D400
 KSEG_PAGES  = 12
-LC_LEN      = 192               ; COPYIN_LC (copyin.s): the build stages it at text
+LC_LEN      = 192               ; COPYIN_LC (copyin.s), staged by the image at LC_STAGE
+LC_STAGE    = $0A00             ; ... in a segment of its own (A2-933): the init buffer it
+                                ; used to be staged in moved up with the BSS (A2-929)
 ENTRY       = $2000
 MIN_BANKS   = 61                ; the VFS lives in bank 59
 PROBE_CELL  = $9000             ; the kernel's RamWorks census signs this byte
@@ -295,7 +297,8 @@ init:
         cld
         ldx #$FF
         txs
-        ldx #BI_SIZE-1
+        jsr kseg                ; first: it is staged up to $BFFF, where the
+        ldx #BI_SIZE-1          ; BSS below is (A2-929), and bi is copied after
 :       lda BI,x
         sta bi,x
         dex
@@ -314,7 +317,6 @@ init:
         ora bi+BI_FS_START+2
         bne no_bi
 
-        jsr kseg                ; first: it is staged up to $BFFF
         jsr lc_copyin
         jsr global_page
         jsr vectors
@@ -324,6 +326,7 @@ init:
         stz RWBANK
         jsr console
         jsr shell
+        jsr drvload
         lda bi+BI_FLAGS
         and #BIF_SINGLE
         beq :+
@@ -407,12 +410,13 @@ kseg:
         rts
 
 ; COPYIN_LC, the long copy of COPYIN_ENTRY, into the card's common half (A2-909):
-; before anything calls COPYIN_ENTRY with the card reading RAM
+; before anything calls COPYIN_ENTRY with the card reading RAM. From $0A00, where the
+; image has put it (free until the kernel runs and not the SmartPort's $0800 buffer).
 lc_copyin:
         bit $C083
         bit $C083
         ldy #0
-:       lda text,y
+:       lda LC_STAGE,y
         sta K_COPYIN_LC,y
         iny
         cpy #LC_LEN
@@ -819,7 +823,8 @@ build:
         and #BIF_VERBOSE
         beq :+
         say m_map
-:       ok m_init
+:       jsr drvlines
+        ok m_init
         lda have_msh
         beq @sh
         say m_msh
@@ -847,6 +852,380 @@ shell:
         sta K_SHBIN_PTH_TXT+6
         stz K_SHBIN_PTH_TXT+7
         rts
+
+
+; ----------------------------------------------------------- micro-drivers
+; /lib/drv/*.drv (A2-929; os/maux/direct/drv/drv.inc and the README): a file
+; has a header (magic, load address, size, init) and is copied, a page at a
+; time, to its link address (on a page boundary) in the card's free RAM
+; ($E000-$FEFF) with the card write-enabled, then its init is called. Read through the MLI like any file, so before the kernel
+; runs. Only the first directory block (12 files) is looked at. A file named in
+; a nodrv= word of the command line (nodrv=nsc, nodrv=all) is not opened.
+; What happened goes in drvlog, which bootmsg copies into the boot log.
+DRV_PAGE    = $E1               ; the first page of the arena, above COPYIN_LC ($E000-$E0BF);
+                                ; it ends at $FF00
+DRV_HDR     = 24
+LOGMAX      = 200
+DP          = MLIPTR+4          ; the directory entry
+DD          = MLIPTR+2          ; a string, or where the next byte goes in the card
+
+drvload:
+        stz drvn
+        lda #DRV_PAGE
+        sta dnext
+        jsr $BF00
+        .byte $C8               ; OPEN /lib/drv: no such directory, no drivers
+        .word p_odir
+        bcs @out
+        lda p_odir+5
+        sta p_rdir+1
+        sta p_close+1
+        jsr $BF00
+        .byte $CA               ; READ its first block
+        .word p_rdir
+        php
+        jsr $BF00
+        .byte $CC
+        .word p_close
+        plp
+        bcs @out
+        lda #<(dirbuf+4+39)     ; the entries, after the directory's own header
+        sta dent
+        lda #>(dirbuf+4+39)
+        sta dent+1
+        lda #12
+        sta dcount
+@next:  lda dent                ; DP is not kept across the MLI calls
+        sta DP
+        lda dent+1
+        sta DP+1
+        jsr drventry
+        clc
+        lda dent
+        adc #39
+        sta dent
+        bcc :+
+        inc dent+1
+:       dec dcount
+        bne @next
+@out:   rts
+
+; the file at DP: "NAME.drv" (a directory of that name is opened, read and
+; refused as having no header); then nodrv=, load, init, log
+drventry:
+        ldy #0
+        lda (DP),y              ; storage type and name length; 0: a free slot
+        and #$0F
+        sta dn
+        cmp #5
+        bcc @skip               ; at least one character and ".drv"
+        sbc #3                  ; carry set: the "." of the suffix
+        sta dn3
+        tay
+        ldx #0
+@suf:   lda (DP),y
+        cmp suffix,x
+        bne @skip
+        iny
+        inx
+        cpx #4
+        bne @suf
+        bra @named
+@skip:  rts
+@named: ldx #5                  ; pat = "nodrv=" and the name before ".drv"
+:       lda nodrv_all,x
+        sta pat,x
+        dex
+        bpl :-
+        ldy #1
+        ldx #6
+:       lda (DP),y
+        sta pat,x
+        inx
+        iny
+        cpy dn3
+        bne :-
+        stz pat,x
+        lda #<pat
+        ldx #>pat
+        jsr hasword
+        bcs @off
+        lda #<nodrv_all
+        ldx #>nodrv_all
+        jsr hasword
+        bcc @load
+@off:   jsr dok
+        lda #<m_off
+        ldx #>m_off
+        jmp dend_line
+@load:  ldx #8                  ; path = "/lib/drv/" and the whole name
+:       lda drvdir,x
+        sta path+1,x
+        dex
+        bpl :-
+        ldy dn
+:       lda (DP),y
+        sta path+9,y
+        dey
+        bne :-
+        lda dn
+        clc
+        adc #9
+        sta path
+        jsr drvfile
+        bne @bad
+        jmp drvrun
+@bad:   pha
+        jsr dfail
+        lda #<m_rej
+        ldx #>m_rej
+        jsr dputs
+        pla
+        ora #'0'
+        jsr dput
+        lda #$0D
+        jmp dput
+
+; "[ OK ] Driver NAME: " or "[FAIL] Driver NAME: " into the log
+dok:    lda #<m_ok
+        ldx #>m_ok
+        bra dpre
+dfail:  lda #<m_fail
+        ldx #>m_fail
+dpre:   jsr dputs
+        lda #<m_drv
+        ldx #>m_drv
+        jsr dputs
+        lda #<(pat+6)
+        ldx #>(pat+6)
+        jsr dputs
+        lda #<m_colon
+        ldx #>m_colon
+        jmp dputs
+
+; the string at A/X, then the end of the line
+dend_line:
+        jsr dputs
+        lda #$0D
+        ; fall through
+
+; append A to drvlog; X, Y kept
+dput:   phx
+        ldx drvn
+        cpx #LOGMAX
+        bcs @full
+        sta drvlog,x
+        inc drvn
+@full:  plx
+        rts
+
+; append the NUL ended string at A/X (lo/hi), or from (DD),y
+dputs:
+        sta DD
+        stx DD+1
+        ldy #0
+dputz:  lda (DD),y
+        beq @done
+        jsr dput
+        iny
+        bne dputz
+@done:  rts
+
+; C set if the command line has the word at A/X (lo/hi, NUL ended): the text
+; there, then a blank or the end of the line
+hasword:
+        sta DD
+        stx DD+1
+        ldx #$FF
+@pos:   inx
+        lda BI_CMDLINE,x
+        beq @no
+        phx
+        ldy #0
+@cmp:   lda (DD),y
+        beq @end
+        cmp BI_CMDLINE,x
+        bne @miss
+        inx
+        iny
+        bne @cmp
+@end:   lda BI_CMDLINE,x
+        beq @yes
+        cmp #$21
+        bcc @yes
+@miss:  plx
+        bra @pos
+@yes:   plx
+        sec
+        rts
+@no:    clc
+        rts
+
+; open, check and load the file at path; A = 0, or why not: 1 no room in the
+; card, 2 bad header, 3 file shorter than it says, 4 I/O error
+drvfile:
+        jsr $BF00
+        .byte $C8
+        .word p_ofile
+        bcs @io
+        lda p_ofile+5
+        sta p_rfile+1
+        sta p_close+1
+        jsr drvimg
+        pha
+        jsr $BF00
+        .byte $CC
+        .word p_close
+        pla
+        rts
+@io:    lda #4
+        rts
+
+; the next 256 bytes of the file into filbuf; C set if none came
+rdchunk:
+        jsr $BF00
+        .byte $CA
+        .word p_rfile
+        bcs @e
+        lda p_rfile+6
+        ora p_rfile+7
+        beq @e
+        clc
+        rts
+@e:     sec
+        rts
+
+drvimg:
+        jsr rdchunk
+        bcs @io
+        lda p_rfile+7
+        bne @big
+        lda p_rfile+6
+        cmp #DRV_HDR
+        bcc @bad                ; not even a header
+@big:   ldx #3
+:       lda filbuf,x
+        cmp magic,x
+        bne @bad
+        dex
+        bpl :-
+        lda filbuf+4
+        cmp #1
+        bne @bad
+        bra @begin
+@io:    lda #4
+        rts
+@room:  lda #1
+        rts
+@bad:   lda #2
+        rts
+@begin: ldx #8                  ; flags, type, -, load, size, init
+:       lda filbuf+5,x
+        sta dflags,x
+        dex
+        bpl :-
+        lda dload               ; on a page boundary
+        bne @bad
+        lda dload+1
+        cmp dnext               ; above what is taken
+        bcc @room
+        ldx dsize+1             ; pages = ceil(size / 256), at least one
+        lda dsize
+        beq :+
+        inx
+:       stx dpages
+        txa
+        beq @bad
+        clc
+        adc dload+1             ; end page: no carry, and no more than $FF
+        bcs @room
+        sta dend
+        lda dinit+1             ; init within the pages
+        cmp dload+1
+        bcc @bad
+        cmp dend
+        bcs @bad
+        lda dload+1
+        sta DD+1
+        stz DD
+@chunk: bit $C083               ; read and write RAM, bank 2
+        bit $C083
+        ldy #0
+@cp:    lda filbuf,y
+        sta (DD),y
+        iny
+        cpy p_rfile+6
+        bne @cp
+        bit $C082
+        inc DD+1
+        dec dpages
+        beq @done
+        jsr rdchunk
+        bcc @chunk
+        lda #3
+        rts
+@done:  lda dflags              ; resident: the next driver goes above it
+        and #1
+        beq :+
+        lda dend
+        sta dnext
+:       lda #0
+        rts
+
+; call init (the card's RAM readable and writable), log what it said, and set
+; the clock from an RTC driver's seconds
+drvrun:
+        bit $C083
+        bit $C083
+        jsr callinit
+        sta dres
+        stx dres+1
+        lda #0                  ; C set: the driver failed
+        rol a
+        beq :+
+        jsr dfail
+        bra :++
+:       jsr dok
+:       lda dres
+        sta DD
+        lda dres+1
+        sta DD+1
+        ldy #0                  ; its text; an RTC's follows its seconds
+        lda dtype
+        cmp #1
+        bne :+
+        ldy #3
+@sec:   lda (DD),y
+        sta p_clock+10,y
+        dey
+        bpl @sec
+        ldy #4
+:       jsr dputz
+        bit $C082
+        lda #$0D
+        jsr dput
+        lda dtype
+        cmp #1
+        bne @rts
+        lda p_clock+13          ; a nonzero top byte: a clock was read
+        beq @rts
+        jsr $BF00
+        .byte $D8               ; PD_SETATTR whose mask is PD_SA_CLOCK (A2-902)
+        .word p_clock
+@rts:   rts
+callinit:
+        jmp (dinit)
+
+; the driver lines of the boot log, into the message being built
+drvlines:
+        ldx #0
+:       cpx drvn
+        beq @done
+        lda drvlog,x
+        jsr emit
+        inx
+        bne :-
+@done:  rts
 
 ; console and serial
 show:
@@ -997,6 +1376,36 @@ m_nl:     .byte $0D, 0
 m_nobi:   .byte "MAUX: NO BOOT INFO", 0
 m_banks:  .byte "MAUX: NEEDS 4 MB RAMWORKS", 0
 m_noroot: .byte "MAUX: CANNOT MOUNT ROOT", 0
+m_drv:    .byte "Driver ", 0
+m_colon:  .byte ": ", 0
+m_off:    .byte "off by nodrv=", 0
+m_rej:    .byte "rejected, code ", 0
+suffix:   .byte ".drv"
+magic:    .byte "A2DV"
+nodrv_all: .byte "nodrv=all", 0
+dirname:  .byte 8               ; the name is the first 8 characters of
+drvdir:   .byte "/lib/drv/"     ; this, and the path to a file starts with it
+p_odir:    .byte 3
+          .word dirname
+          .word $A800           ; io_buffer: unused, but a real address
+          .byte 0
+p_rdir:    .byte 4, 0
+          .word dirbuf
+          .word 512
+          .word 0
+p_ofile:   .byte 3
+          .word path
+          .word $A800
+          .byte 0
+p_rfile:   .byte 4, 0
+          .word filbuf
+          .word 256
+          .word 0
+p_clock:   .byte 6              ; the clock, whose mask is PD_SA_CLOCK
+          .word dirname         ; (the path is not looked at)
+          .byte $80
+          .word 0, 0, 0         ; mode, uid, gid
+          .dword 0              ; Unix seconds
 dmesg:    .byte 14, "/var/log/dmesg"
 p_destroy: .byte 1
           .word dmesg
@@ -1018,6 +1427,10 @@ p_gfi:     .byte 10
           .word mshp
           .res 15
 
+; the BSS is in the kernel's fourth io_buffer ($B400-$B7FF, where KSEG is
+; staged until `kseg` has copied it out) and lives until the kernel is done with
+; the boot log; the driver loader's buffers are above it and only until the
+; kernel starts (its own tables are there)
         .segment "IBSS"
 bi:       .res BI_SIZE
 blocks:   .res 4
@@ -1027,4 +1440,27 @@ seen:     .res 1
 mirror:   .res 1
 probe_byte: .res 1
 have_msh: .res 1
+drvn:     .res 1
+drvlog:   .res LOGMAX
 text:     .res 720
+
+        .segment "IBUF"
+dirbuf:   .res 512
+filbuf:   .res 256
+path:     .res 32
+pat:      .res 24
+dent:     .res 2                ; the directory entry, kept across the MLI calls
+dnext:    .res 1                ; the first free page of the arena
+dcount:   .res 1
+dn:       .res 1
+dn3:      .res 1
+dws:      .res 1
+dflags:   .res 1                ; the header's flags, type, (0), load, size, init
+dtype:    .res 1
+          .res 1
+dload:    .res 2
+dsize:    .res 2
+dinit:    .res 2
+dend:     .res 1
+dpages:   .res 1
+dres:     .res 2

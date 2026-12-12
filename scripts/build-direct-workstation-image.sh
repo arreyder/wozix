@@ -107,7 +107,9 @@ data = open(sys.argv[1], 'rb').read()
 open(sys.argv[1], 'wb').write(bytes(0x8D if c == 10 else c | 0x80 for c in data))
 PY
 
-args=(--out "$OUT" --tools "$W/tools" --etc "$W/etc" --usr
+# A2-929: the boot-time micro-drivers, in /lib/drv
+scripts/build-direct-drivers.sh "$W/drv" >"$W/drv.log"
+args=(--out "$OUT" --tools "$W/tools" --etc "$W/etc" --drv "$W/drv" --usr
       --zones 16384 --inodes 1024 --mkdir /root --mkdir /usr/log
       --mkdir /usr/pkg --mkdir /home --mkdir /home/apple)
 [ -z "$CMDLINE" ] || args+=(--cmdline "$CMDLINE")

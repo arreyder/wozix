@@ -27,13 +27,13 @@ replaced freely.
 | `/boot/cmdline` | optional: one line of default boot options |
 
 Options: `single`, `quiet`, `verbose`, `console=crt|serial`,
-`baud=50..19200|115200`, `cols=80|40`, `timer=off|auto`, and
-`nodrv=<comma-separated-names>`. Later recognized settings win. The original
-options line is available at boot-info offset 36 for early initialization and
-future driver selection. There is no micro-driver loader yet, so `nodrv=` does
-not disable a driver today. `console=serial` and `baud=` are only passed on;
-a2boot itself talks to the screen. `timer=off` prevents timer initialization
-in direct maux, which also leaves its keyboard unreadable.
+`baud=50..19200|115200`, `cols=80|40`, `timer=off|auto`, `nodrv=NAME` (repeatable)
+and `nodrv=all`. Later recognized settings win. The original options line is
+available at boot-info offset 36 for early initialization: `__init`'s driver
+loader reads `nodrv=` there and does not open `/lib/drv/NAME.drv` (`all`: none of
+them); a2boot only knows it is not a typo. `console=serial` and `baud=` are only
+passed on; a2boot itself talks to the screen. `timer=off` prevents timer
+initialization in direct maux, which also leaves its keyboard unreadable.
 
 ## Keys
 

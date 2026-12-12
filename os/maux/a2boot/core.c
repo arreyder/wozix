@@ -79,7 +79,8 @@ void opts_parse(const char *line, struct bootopts *o)
         else if (word_is(w, n, "timer=auto"))
             o->flags &= (u8)~BIF_TIMER_OFF;
         else if (n > 6 && word_is(w, 6, "nodrv="))
-            ; /* The bounded original list travels in BI_CMDLINE. */
+            ; /* the kernel's (__init's loader): nodrv=NAME, nodrv=all; the line
+               * travels in BI_CMDLINE (A2-928, A2-929) */
         else if (!(n > 5 && word_is(w, 5, "baud=") &&
                    set_baud(w + 5, (u8)(n - 5), o)))
             o->unknown++;

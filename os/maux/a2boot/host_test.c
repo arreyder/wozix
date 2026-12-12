@@ -92,6 +92,11 @@ static void test_options(void)
           "bad words are counted: %u", o.unknown);
     o = opts("baud=1200000000000");
     CHECK(o.baud == 9600 && o.unknown == 1, "a huge rate");
+    o = opts("nodrv=nsc quiet nodrv=all cols=40");
+    CHECK(o.flags == BIF_QUIET && o.cols == 40 && o.baud == 9600 && !o.unknown,
+          "nodrv=NAME is the kernel's, not an unknown word");
+    o = opts("nodrv= nodrv nodrvx=nsc");
+    CHECK(o.unknown == 3 && !o.flags, "nodrv= with no name, nodrv, nodrvx=: unknown");
 }
 
 static int file_is(const struct mxfile *f, const u8 *want, long len)

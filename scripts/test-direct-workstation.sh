@@ -46,4 +46,14 @@ gcc -std=gnu99 -O2 -DVR_EMU_6502_STATIC -I "$VR" -o "$W/sim" \
     os/maux/direct/test/sp.S
 timeout 2400 python3 -I -B scripts/check-direct-workstation.py "$W/sim" \
     "$W/sp.bin" "$W" "$W/ws.hdv" "$ROOT"
+
+# A2-929: the boot-time micro-drivers (/lib/drv): nsc.drv on its own against a
+# DS1216E model, then the loader and the clock through the real boot
+echo "== workstation: micro-drivers =="
+gcc -std=gnu99 -O2 -Wall -DVR_EMU_6502_STATIC -I "$VR" -o "$W/drv_test" \
+    os/maux/direct/test/drv_test.c "$VR/vrEmu6502.c" 2>"$W/drv_test.log" ||
+    { cat "$W/drv_test.log"; exit 1; }
+"$W/drv_test" build/workstation/drv/nsc.drv | tail -3
+timeout 1800 python3 -I -B scripts/check-direct-drv.py "$W/sim" "$W/sp.bin" \
+    "$W/drv" "$W/ws.hdv" "$ROOT"
 echo "test-direct-workstation: PASS"

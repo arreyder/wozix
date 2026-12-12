@@ -9,6 +9,8 @@
 #                  release tool of that name
 #   --etc DIR      likewise for /etc (files go in as they are)
 #   --usr          also copy the release /usr (manual pages)
+#   --drv DIR      every file in DIR installed as /lib/drv/<name>, mode 0644
+#                  (A2-929: boot-time micro-drivers; see os/maux/direct/README.md)
 #   --zones N, --inodes N, --mkdir PATH (repeatable)
 # Needs os/maux/build.sh patched to have run (third_party/src/maux-patched).
 set -euo pipefail
@@ -18,6 +20,7 @@ OUT="$ROOT/build/disks/maux-direct.hdv"
 CMDLINE=
 TOOLS_DIR=
 ETC_DIR=
+DRV_DIR=
 USR=
 ZONES=8192
 INODES=512
@@ -28,11 +31,12 @@ while [ $# -gt 0 ]; do
         --cmdline) CMDLINE=$2; shift 2 ;;
         --tools) TOOLS_DIR=$2; shift 2 ;;
         --etc) ETC_DIR=$2; shift 2 ;;
+        --drv) DRV_DIR=$2; shift 2 ;;
         --usr) USR=1; shift ;;
         --zones) ZONES=$2; shift 2 ;;
         --inodes) INODES=$2; shift 2 ;;
         --mkdir) DIRS+=(--mkdir "$2"); shift 2 ;;
-        *) echo "usage: $0 [--out F] [--cmdline T] [--tools D] [--etc D] [--usr]" \
+        *) echo "usage: $0 [--out F] [--cmdline T] [--tools D] [--etc D] [--drv D] [--usr]" \
                 "[--zones N] [--inodes N] [--mkdir P]..." >&2; exit 2 ;;
     esac
 done
@@ -77,8 +81,8 @@ done
 python3 -I scripts/direct-kbind.py "$K/build/MAUXPLAY.SYSTEM_Output.txt" "$O/kbind.inc" "$O/kbind.h"
 
 # A2-909: COPYIN_ENTRY lives in the Language Card ($E000). Its 192 bytes are
-# staged in the text buffer of the init segment (zero in direct.init, and not
-# written until the boot log is: __init copies them to the card first).
+# staged at $0A00 by a segment of their own (A2-933; they were in the init segment's
+# text buffer until the BSS moved): __init copies them to the card first thing.
 echo "== COPYIN_LC =="
 "$TC/ca65" --cpu 65C02 -o "$O/copyin.o" os/maux/direct/copyin.s
 "$TC/ld65" -C os/maux/direct/copyin.cfg -o "$O/copyin.lc" "$O/copyin.o"
@@ -109,28 +113,28 @@ done
 "$TC/ld65" -C os/maux/direct/direct.cfg -m "$O/direct.map" -Ln "$O/direct.lbl" \
     -o "$O/direct" "$O/direct.o" "$O/spblk.o" "$O/vfsp1_asm.o"
 
-python3 -I - "$O/direct.init" "$O/direct.lbl" "$O/copyin.lc" "$O/kbind.inc" <<'PY'
+python3 -I - "$O/copyin.lc" "$O/kbind.inc" <<'PY'
 import re, sys
-init, lbl, lc, kbind = sys.argv[1:5]
-text = int(re.search(r'al ([0-9A-F]+) \.text\b', open(lbl).read())[1], 16)
+lc, kbind = sys.argv[1:3]
 at = int(re.search(r'K_COPYIN_LC\s*= \$([0-9A-Fa-f]+)', open(kbind).read())[1], 16)
 cfg = open('os/maux/direct/copyin.cfg').read()
 assert at == int(re.search(r'start = \$([0-9A-Fa-f]+)', cfg)[1], 16), 'copyin.cfg is not at COPYIN_LC'
-body, d = open(lc, 'rb').read(), bytearray(open(init, 'rb').read())
 src = open('os/maux/direct/direct.s').read()
 n = int(re.search(r'^LC_LEN\s*= (\d+)', src, re.M)[1])
-off = text - 0xA800
-assert len(body) <= n <= 255 and off + n <= len(d) and not any(d[off:off + n]), 'no room for COPYIN_LC'
-d[off:off + len(body)] = body
-open(init, 'wb').write(d)
-print('  copyin_lc: %d bytes for $%04X, staged at $%04X in direct.init' % (len(body), at, text))
+stage = int(re.search(r'^LC_STAGE\s*= \$([0-9A-Fa-f]+)', src, re.M)[1], 16)
+body = open(lc, 'rb').read()
+assert 0 < len(body) <= n <= 255, 'COPYIN_LC is %d bytes, LC_LEN %d' % (len(body), n)
+build = open('scripts/build-direct-minix-image.sh').read()
+assert 'main:0x%04X:$O/copyin.lc' % stage in build, 'the image does not stage copyin.lc at LC_STAGE'
+print('  copyin_lc: %d bytes for $%04X, staged at $%04X' % (len(body), at, stage))
 PY
 
 echo "== /boot/maux =="
 python3 -I scripts/a2boot_image.py kernel --out "$O/maux.a2k" --entry 0xA800 \
     "main:0x2000:$K/build/MAUXPLAY.SYSTEM" "main:0x1300:$K/build/MAUXPLAY_LSEG" \
     "main:0x1000:$O/direct.res" "main:0xA800:$O/direct.init" \
-    "main:0xB400:$K/build/MAUXPLAY_KSEG" "aux59:0x0200:$O/b59.bin"
+    "main:0xB400:$K/build/MAUXPLAY_KSEG" "main:0x0A00:$O/copyin.lc" \
+    "aux59:0x0200:$O/b59.bin"
 
 echo "== root file system =="
 rm -rf "$O/root"
@@ -168,6 +172,12 @@ printf '%s /bin/bye 0755 $0800\n' "$O/root/bye" >>"$O/root/ours"
 if [ -n "$TOOLS_DIR" ]; then
     for f in "$TOOLS_DIR"/*; do
         printf '%s /bin/%s 0755 $0800\n' "$f" "${f##*/}" >>"$O/root/ours"
+    done
+fi
+if [ -n "$DRV_DIR" ]; then
+    DIRS+=(--mkdir /lib --mkdir /lib/drv)
+    for f in "$DRV_DIR"/*.drv; do
+        printf '%s /lib/drv/%s 0644 $0000\n' "$f" "${f##*/}" >>"$O/root/ours"
     done
 fi
 # the last line naming a path wins

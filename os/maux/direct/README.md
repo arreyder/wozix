@@ -34,14 +34,15 @@ DOS-order `.do` or `.dsk` image, or a seekable raw block device exposing those
 same bytes in DOS order. Binary and BASIC files have their DOS headers removed
 and are truncated to the stored payload length. Other file types retain their
 sector bytes, including padding. `timer=off` disables timer setup and makes
-the direct system's keyboard unavailable. `nodrv=` is retained in the boot
-options for a future driver loader and does not select drivers today.
+the direct system's keyboard unavailable. `nodrv=NAME` and `nodrv=all` are read
+by `__init`'s driver loader (see "Micro-drivers" below).
 
 | file | what |
 |---|---|
 | `pdos.c`, `pdos.h` | the calls, on `minix_ro`/`minix_rw` (host-testable) |
 | `b59_direct.c` | the bank-59 entry |
-| `direct.s` | `$BF00` glue, reboot, interrupt gap; run-once `__init` and boot messages |
+| `direct.s` | `$BF00` glue, reboot, interrupt gap; run-once `__init`, the micro-driver loader and boot messages |
+| `drv/` | boot-time micro-drivers (`drv.inc`, `drv.cfg`, `nsc.s`: the No-Slot Clock) loaded from `/lib/drv` into the card's free RAM at boot (A2-929) |
 | `kernel/` | maux patches, applied to a private copy of the patched tree: `0001` boot without ProDOS, `0002` `SYS_POLL` on the console keyboard, `0003` a killed process closes its pipes, `0004` `^C` stops a program that is still loading, `0005` `COPYOUT_ENTRY` copies four bytes a round, `0006` a uid and gid for every process, `SYS_CRED`, and `kill` between users only for root, `0007` a session id for every process, and the x bit asked of a warm spawn, `0008` banks and file slots kept for root, and a console wake at the front of the run queue, `0009` preserves block I/O status across LC bank selection, `0010` `COPYIN_ENTRY` runs in the Language Card |
 | `vfs/` | direct-only fixes and speedups to the pinned Minix VFS: `0003` free counts a byte at a time, `0004` 128-byte bank copies, `0005` `mx_copy` in assembly, `0006` `mx_read` once a zone, `0007` directories walked in the cached zone, `0008` a write counter for `pdos.c`'s remembered path, `0009` the free count, directory scan and name copy in assembly, `0010` `mx_perm`: rwx, search, sticky and the owner of what is created, `0011` a clock for the inodes and a volume that stays dirty once mounted |
 
@@ -93,11 +94,14 @@ qualification of these network modes remains open.
 | main `$1000-$12F9` | resident glue (768 B reserved, 6 B spare) |
 | main `$1300-$1AFF` | LSEG, as before |
 | main `$2000-$A5F8` | flat kernel, 34,297 B with 495 B free below `$A7E8` |
-| main `$A800-$B3FF` | `__init`; the io_buffer pool afterwards |
-| main `$B400-$BFFF` | KSEG staging, gone after boot |
+| main `$A800-$B3FF` | `__init` (code and strings to `$B3FE`: **1 byte free**); the io_buffer pool afterwards |
+| main `$B400-$B7FF` | KSEG staging until `kseg` has copied it; then `__init`'s BSS (`bi`, the boot log buffer, the driver log: to `$B7C8`) until `bootmsg` has written `/var/log/dmesg` |
+| main `$B800-$BBFF` | the rest of KSEG staging; then the driver loader's buffers (the directory block, a 256-byte file chunk, a path: to `$BB4B`), dead when the kernel starts |
+| main `$BC00-$BFFF` | KSEG staging, gone after boot |
 | main `$BF00-$BFFF` | the global page the kernel expects, built by `__init` |
 | LC bank 2 `$D400-$DFFF` | KSEG, as before |
-| LC bank 1 `$D000-$DFFF`, bank 2 `$D000-$D3FF`, `$E000-$FEFF` | ProDOS's, now **free (about 13 KB), not yet used** |
+| LC `$E000-$FEFF` | the **driver arena** (7,936 B): `/lib/drv/*.drv` images, below; nothing stays there unless a driver says it is resident |
+| LC bank 1 `$D000-$DFFF`, bank 2 `$D000-$D3FF` | ProDOS's, now **free (about 5 KB), not yet used** |
 | aux bank 59 | Minix library and `pdos.c` (own link script, `b59.ld`); the image ends `$B5C3`, 1,549 B below the fixed page at `$BBD0` |
 
 ## Speed and interrupting (A2-885)
@@ -512,3 +516,109 @@ new keys cost 21 bytes, and 165 came from `memmove`. The editor's insert and del
 called libc's `memmove` (162 bytes of the map, linked for the first time by them);
 two byte loops over `line_buf` (`u8` indexes, `lda abs,y / sta abs,y`) do the same in
 a few bytes. The heap window `check-msh-alloc.py` replays its churn in is 9,822.
+
+## Micro-drivers: `/lib/drv/*.drv`, and the No-Slot Clock (A2-929)
+
+Hardware the kernel does not need to know about is a **driver**: a file in
+`/lib/drv` that `__init` copies into the Language Card's free RAM and calls once,
+before the kernel runs. The flat kernel, the glue and bank 59 are unchanged
+byte for byte (`MAUXPLAY.SYSTEM`, `KSEG`, `LSEG`, `b59.bin` and `direct.res`
+hash the same as before); what grew is `__init`, which is thrown away after boot.
+
+**Loading** (`drvload` in `direct.s`). After the root is mounted, `__init` opens
+`/lib/drv` (no such directory: nothing happens, nothing is said), reads its first
+block through the MLI (**12 files**; a later one is not looked at) and takes each
+file named `NAME.drv` (lowercase; anything else is ignored; a directory of that
+name is opened, found to have no header and refused). A file named by the command
+line is not opened: `nodrv=NAME` once per driver, or `nodrv=all`
+(`/boot/cmdline`, or `o` at the a2boot menu). The match is the text `nodrv=NAME`
+followed by a blank or the end of the line, anywhere in the line, so `nodrv=ns`
+does not stop `nsc` and `nodrv=nscx` does not either. a2boot passes the whole
+line in the boot-info block and does not call a `nodrv=` word a typo. The file is
+read 256 bytes at a time, its header checked, and the image copied a page at a
+time to its link address with the card write-enabled (`bit $C083` twice, as
+`kseg` does; `bit $C082` after: the card read-protected, ROM visible).
+
+| header | |
+|---|---|
+| +0 | `A2DV` |
+| +4 | version, 1 |
+| +5 | flags: `1` resident (the image stays; the next driver goes above it). Otherwise its pages are free again for the next file |
+| +6 | type: 0 generic, 1 RTC |
+| +8 | u16 **load**: where byte 0 of the file is linked; a page boundary in `$E100-$FEFF` |
+| +10 | u16 size of the file, header included (the pages copied are `ceil(size / 256)`) |
+| +12 | u16 **init**, inside the image |
+| +14 | u16 entry, or 0: for the driver's own later use, never called by the loader |
+| +16 | name, 8 bytes NUL padded (informational: the file name decides) |
+
+`drv/drv.inc` has the header as a ca65 macro; `scripts/build-direct-drivers.sh`
+assembles every `drv/NAME.s` at `$E100` (`drv.cfg`) into `NAME.drv`, and
+`scripts/build-direct-minix-image.sh --drv DIR` installs a directory of them as
+`/lib/drv/` (mode 0644). **Refused** (nothing is run; the line is `[FAIL] Driver
+NAME: rejected, code N`, and the next file is still tried): 2 not a header (under
+24 bytes, wrong magic or version, a load not on a page boundary, no pages, an
+init outside the pages); 1 no room (below the first free page, above `$FF00`, or
+more pages than are left); 3 the file ends before the pages do; 4 it cannot be
+read or opened (an empty file). Files are loaded in directory order (creation
+order), so a driver at the arena's start that is resident leaves later ones
+above it, and one that overlaps it is refused.
+
+**init**: called with `JSR`, interrupts masked, decimal clear, main memory, zero
+page and stack, the card's RAM readable and writable. It may use A, X, Y, ten or
+so bytes of stack and its own image (variables in it are fine: the card is
+writable). It must not call the MLI (the card's read state is not restored by it)
+or touch other memory, and returns with `RTS`: **A:X** the address of a result
+record in its image, **C clear** it did its job (including "no hardware here"),
+**C set** it failed. The record is a NUL-ended text, preceded for type 1 by the
+Unix seconds (4 bytes, little-endian; a top byte of 0 means "no clock"). The
+loader logs `[ OK ] Driver NAME: text` (`[FAIL]` if C was set) into `/var/log/dmesg`
+(at most 200 bytes of it), and for an RTC driver whose seconds are set it makes
+the call `settime` makes (`PD_SETATTR` whose mask is `PD_SA_CLOCK`), before the kernel's tick counter has started, so the clock reads
+the chip's time plus the uptime. A later RTC driver overrides an earlier one.
+Zero page `$48/$49` are `dv_mli`'s: the loader keeps what it needs in its BSS
+across calls and so should a driver.
+
+**`/lib/drv/nsc.drv`** (`drv/nsc.s`, 956 bytes): the No-Slot Clock (Dallas
+DS1216E "SmartWatch"), the chip that sits between a //e's CD ROM and its socket
+and answers on D0 to what is read at `$C300`: a read of `$C304` resets it, 64
+reads of `$C300`/`$C301` spell `$5CA33AC55CA33AC5` (LSB first, A0 the bit), and 64
+reads of `$C300` return hundredths, seconds, minutes, hours, day of week, date,
+month and year in BCD, LSB first. The driver forces slot 3's ROM off for those
+reads (`$C017` read, `$C00A`, `$C00B` after) and masks interrupts for the 129
+reads only (2,896 cycles); the card is not touched (it runs from card RAM). What it
+read is checked (BCD digits, seconds and minutes under 60, hours 0-23 or 1-12 with
+AM/PM, a day of the week, the month, the days that month has in that year); a
+machine without the chip reads the ROM's own bit 64 times, which is not a time:
+`[ OK ] Driver nsc: no clock found`, the clock stays unset. The time is taken as
+UTC (as `settime` does; the chip has no zone) and two-digit years 70-99 are
+1970-1999, 00-69 are 2000-2069. `date`, `ls -l` and the times files get are as
+after `settime`: the boot log has `[ OK ] Driver nsc: No-Slot Clock 2026-12-12
+14:03:05`, `date` shows the minute, a file made at boot carries the second.
+`nodrv=nsc` leaves the chip alone (not one read).
+
+**Not verified on hardware.** The access protocol is from the DS1216E data sheet
+and the drivers Apple II users have long run, and is modelled in the CPU
+harness (`sim.c --nsc`, `test/drv_test.c`); it has not run on a real chip.
+It assumes the chip is under the CD ROM, which is where it sits in a //e and an
+enhanced //e; one under the EF ROM would need reads at `$F8xx` with the card
+read-protected, from a copy of the sequence in main RAM. Reading `$C3xx` with
+slot 3's ROM off also sets the //e's INTC8ROM, as its 80-column firmware does.
+
+**Space.** The arena is `$E100-$FEFF`, 7,680 bytes. `nsc.drv` is not resident:
+it asks nothing of the card once it has run (its image is overwritten by the next
+file or left to be). `__init` has **1 byte free** below `$B400`: its code and
+strings are 3,071 of 3,072 bytes, after the BSS moved out into the io_buffer
+above (`direct.cfg`). `direct.s` is read before the kernel runs, so an ordinary
+bug in it is a boot failure: `scripts/check-direct-drv.py` boots 27 cards.
+
+**Tests (HOST).** `test/drv_test.c` runs `nsc.drv` on the vrEmu6502 W65C02 against a
+DS1216E model, 6,528 checks: every month's first and last day of 1970-2069, leap
+days, 12-hour mode around noon and midnight, 4,000 random times, each against
+`timegm(3)`; the stack pointer, I flag and SLOTC3ROM as they were; no byte
+changed outside the image and the stack; only `$C017`, `$C00A/B` and `$C300-$C304`
+touched; interrupts masked at every access; 23 kinds of bad register and a chip
+that is absent, answers zeros or ones. `scripts/check-direct-drv.py` boots the
+card (`sim.c --nsc`, `--lc`): the clock in 24- and 12-hour mode, without a chip,
+after `bye`; `nodrv=` in eight spellings; thirteen bad files; one-shot and resident
+drivers, overlap, a failing init, an RTC driver of another kind, names that are
+not drivers, the 12 entries, and no `/lib/drv`.
