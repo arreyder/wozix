@@ -18,15 +18,19 @@ int main(void) {
  g.view=0; assert(xt_line(&g,22)==g.cells[22]);
  feed("\033[1;1H\033[99A\033[99D");
  assert(g.x==0 && g.y==0);
- assert(key(38,0)=='a' && key(38,1)=='A' && key(38,4)==1 && key(36,0)==10);
+ {
+ char bytes[3]; assert(xt_key('a',0,bytes)==1 && bytes[0]=='a');
+ assert(xt_key('A',4,bytes)==1 && bytes[0]==1);
+ assert(xt_key(0xff52,0,bytes)==3 && bytes[2]=='A');
+ }
  {
  unsigned char event[32]={0}, input=0;
  struct x11_event e;
- int fds[2];
+ int fds[2]; char bytes[3];
  event[0]=X11_EV_KeyPress; event[1]=38;
  assert(x11_decode_event(event,sizeof event,&e)==X11_EV_KeyPress);
  assert(pipe(fds)==0);
- input=(unsigned char)key(e.detail,e.state);
+ assert(xt_key('a',e.state,bytes)==1); input=bytes[0];
  assert(write(fds[1],&input,1)==1); input=0;
  assert(read(fds[0],&input,1)==1 && input=='a');
  close(fds[0]); close(fds[1]);

@@ -65,20 +65,22 @@ static void xt_feed(struct xt_grid *g,unsigned char c) {
         if(++g->x>=XT_COLS) {g->x=0;xt_newline(g);}
     }
 }
-/* Xorg evdev US keycodes. Other server keymaps need GetKeyboardMapping. */
-static const char keys[] =
-"\0\0331234567890-=\177\tqwertyuiop[]\n\0asdfghjkl;'\x60\0\\zxcvbnm,./";
-static const char shifted[] =
-"\0\033!@#$%^&*()_+\177\tQWERTYUIOP{}\n\0ASDFGHJKL:\"~\0|ZXCVBNM<>?";
-static int key(unsigned code,unsigned state) {
-    unsigned shift=state&1, ctrl=state&4;
-    char c;
-    if (code==65) return ' ';
-    if (code<9 || code-8>=sizeof(keys)-1) return 0;
-    c=(shift?shifted:keys)[code-8];
-    if(ctrl && c>='a' && c<='z') c-=96;
-    else if(ctrl && c>='A' && c<='Z') c-=64;
-    return (unsigned char)c;
+/* Translate one core keysym to terminal input. Zero means no input. */
+static int xt_key(unsigned sym,unsigned state,char out[3]) {
+    if(sym>=32 && sym<=126) {
+        char ch=(char)sym;
+        if((state&4) && ch>='a' && ch<='z') ch-=96;
+        else if((state&4) && ch>='A' && ch<='Z') ch-=64;
+        out[0]=ch;return 1;
+    }
+    if(sym==0xff08) out[0]=127;
+    else if(sym==0xff09) out[0]=9;
+    else if(sym==0xff0d) out[0]=10;
+    else if(sym==0xff1b) out[0]=27;
+    else if(sym>=0xff51 && sym<=0xff54) {
+        static const char dirs[]="DACB";
+        out[0]=27;out[1]='[';out[2]=dirs[sym-0xff51];return 3;
+    } else return 0;
+    return 1;
 }
-
 #endif
