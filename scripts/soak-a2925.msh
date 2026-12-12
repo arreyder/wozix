@@ -1,8 +1,8 @@
-# A2-925 hardening soak driver.  Staged at /root/soak-a2925.msh and run as
-# `msh /root/soak-a2925.msh`; the phases live in p2/p3/p4 so that no single
-# script approaches the guest's script ceiling (A2-905: 1865 B worked, 703 B
-# chunks worked, ~2.5 KiB is the cap; a 2874 B driver died with `msh: oom`
-# on this card's first boot).  Keep every staged script under ~2 KiB.
+# A2-926 phase A: baseline + nested msh.  Staged at /root/soak-a2925.msh.
+# The harness runs each phase as its own console command, so the prompt-level
+# measurements that follow a phase (free/ps here, sync/df after the churn) are
+# taken after msh has reaped that phase's children -- the A2-925 lesson.
+# Keep every staged script well under 2 KiB and every loop <=10 iterations.
 log=/root/soak-a2925.log
 echo SOAK-BEGIN
 echo BASE-PB=$(free | grep ProcBanks)
@@ -28,19 +28,7 @@ echo OUTER-PATH=$PATH
 echo NEST-PATH=$(msh -c 'echo $PATH')
 echo OUTER-HOME=$HOME
 echo NEST-HOME=$(msh -c 'echo $HOME')
-echo NEST-AFTER-PB=$(free | grep ProcBanks)
-echo NEST-AFTER-PS=$(ps | grep -c msh)
 echo "== after the nested mshes" >> $log
 free >> $log
 ps >> $log
 echo NEST-DONE
-echo CHURN-BEGIN
-msh /root/soak-a2925-p2.msh
-echo P2-RC=$?
-echo NET-BEGIN
-msh /root/soak-a2925-p3.msh
-echo P3-RC=$?
-msh /root/soak-a2925-p4.msh
-echo P4-RC=$?
-sync
-echo SOAK-END

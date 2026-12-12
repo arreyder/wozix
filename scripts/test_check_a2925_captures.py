@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Host test for scripts/check-a2925-captures.py (A2-925).
+"""Host test for scripts/check-a2925-captures.py (A2-926).
 
 Builds a synthetic run directory in the shape a real soak run leaves behind
-(transcript + extracted guest log + stack dump + download copies + peer logs)
-and asserts the checker passes it; then mutates values and asserts the checker
-fails them.  This is the "fix checks at 0 MAME boots" rule made executable:
-the synthetic transcript carries the exact strings the guest prints, and the
-churn oracle uses the same bit-7/CR console encoding the card was observed to
-write.
+(transcript with the prompt-level windows, extracted guest log, stack dump,
+download copies, peer logs) and asserts the checker passes it; then mutates
+values and asserts the checker fails them.  This is the "fix checks at 0 MAME
+boots" rule made executable: the churn oracle uses the same bit-7/CR console
+encoding the card was observed to write, and the df settlement is exercised
+with an in-script delta that the prompt-level sync+df clears.
 
 usage: python3 scripts/test_check_a2925_captures.py
 """
@@ -39,13 +39,13 @@ def write(rd, name, data):
 
 
 def synthetic(rd, irqs=1234, overruns=0, drops=0, extra_msh=False, corrupt=False,
-              used=576):
+              used=576, prompt_df_bad=False):
     payload = b"".join(b"A2-925-SOAK-%04d\n" % i for i in range(64))
-    msh = b"#!/x\n" + bytes(range(256)) * 181        # 46,337 B stand-in
+    hostname = b"#!/x\n" + bytes(range(256)) * 12        # 3,079 B stand-in
     write(rd, "a2925-payload.bin", payload)
-    write(rd, "msh.bin", msh)
-    write(rd, "dl1.bin", payload)                    # cp-copied, raw
-    write(rd, "dl2.bin", enc(payload))               # and the encoded variant
+    write(rd, "hostname.bin", hostname)
+    write(rd, "dl1.bin", payload)                        # cp-copied, raw
+    write(rd, "dl2.bin", enc(payload))                   # and the encoded variant
 
     lines = []
     for i in range(1, 50):
@@ -66,6 +66,8 @@ def synthetic(rd, irqs=1234, overruns=0, drops=0, extra_msh=False, corrupt=False
           " PID S BANK PPID COMMAND\n   1 S   01    0 [init]\n   2 R   02    0 [idle]\n"
           "   3 S   03    1 msh\n   9 R   09    3 msh /root/soak-a2925.msh\n"
           "  13 R   0D    9 ps\n"
+          "== after the nested mshes\n"
+          "ProcBanks:      3072        320       2368        384       2752  (5/48 banks)\n"
           "== churn cksums (50 files + the rename, host-verified)\n"
           + "\n".join(lines) + "\n"
           "== telemetry after the soak\n"
@@ -73,9 +75,8 @@ def synthetic(rd, irqs=1234, overruns=0, drops=0, extra_msh=False, corrupt=False
           " r  b   free  cache   pool   used    rd   wr  prd  pwr   in    cs    sy us sy id\n"
           " 1  0   8192      0   3072   5056     0    0    0    0    0     0     0  0  0  0\n"
           "maux 65C02  (ProDOS block devices: /dev/s2d1)\n"
-          "ProcBanks:      3072        320       2368        384       2752  (5/48 banks)\n")
+          "ProcBanks:      3072        448       1920        704       2624  (7/48 banks)\n")
 
-    # mem -b 59 BCE0 288: only the top `used` bytes are nonzero (used <= 800)
     out = []
     for row in range(19):
         base = 0xBCD0 + row * 16
@@ -85,8 +86,11 @@ def synthetic(rd, irqs=1234, overruns=0, drops=0, extra_msh=False, corrupt=False
         out.append("%04X: %s %s" % (base, " ".join("%02X" % b for b in bs), text))
     write(rd, "stack59.txt", "\n".join(out) + "\n")
 
+    hn = host_cksum(hostname)
     dl = host_cksum(payload)
-    ms = host_cksum(msh)
+    dfb, dfi = "/ 16384 2864 13520 18% /", "/ 1024 367 657 36%"
+    # the baseline stays clean; only the prompt-level row can fail to settle
+    prompt_dfb = "/ 16384 2882 13502 18% /" if prompt_df_bad else dfb
     tr = [
         "               Apple //e", "",
         "maux direct boot: kernel from a2boot, no ProDOS",
@@ -97,8 +101,8 @@ def synthetic(rd, irqs=1234, overruns=0, drops=0, extra_msh=False, corrupt=False
         "SOAK-BEGIN",
         "BASE-PB=ProcBanks:      3072        384       1984        704       2688  (6/48 banks)",
         "BASE-PS=2",
-        "BASE-DFB=/ 16384 2864 13520 18% /",
-        "BASE-DFI=/ 1024 367 657 36%",
+        "BASE-DFB=" + dfb,
+        "BASE-DFI=" + dfi,
         "BASE-SSC=  serial  irqs=0 overruns=0 drops=0",
         "NEST-BEGIN",
         "NEST-LEVEL-1", "NEST-LEVEL-2", "NEST-LEVEL-3",
@@ -106,37 +110,9 @@ def synthetic(rd, irqs=1234, overruns=0, drops=0, extra_msh=False, corrupt=False
         "N2-RC=0", "NEST-LEVEL-1-DONE", "N1-RC=0", "C3-RC=3", "CMD-RC=0",
         "NEST-VAR=soakenv", "OUTER-ENVC=12", "NEST-ENVC=12",
         "OUTER-PATH=/bin", "NEST-PATH=/bin", "OUTER-HOME=/root", "NEST-HOME=/root",
-        "NEST-AFTER-PB=ProcBanks: 3072 448 1920 704 2624 (7/48 banks)",
-        "NEST-AFTER-PS=3", "NEST-DONE",
-        "CHURN-BEGIN", "CHUNK-0=10", "CHUNK-1=10", "CHUNK-2=10", "CHUNK-3=10",
-        "CHUNK-4=10", "P20-RC=0", "P21-RC=0", "P22-RC=0", "P23-RC=0", "P24-RC=0",
-        "CHURN-CREATED=50", "CHURN-RENAMED=50", "CHURN-COPIED=50",
-        "CHURN-LEFT=2", "CHURN-DONE",
-        "CHURN-AFTER-DFB=/ 16384 2864 13520 18% /",
-        "CHURN-AFTER-DFI=/ 1024 367 657 36%",
-        "P2-RC=0",
-        "NET-BEGIN",
-        "PING 127.0.0.1", "64 bytes: seq=1 time=1 ms", "64 bytes: seq=2 time=1 ms",
-        "PING-RC=0", "HTTP1-RC=0",
-        "DL1-CK=%d %d /tmp/dl1" % dl,
-        "MSH-CK=%d %d /bin/msh" % ms,
-        "COPY-CK=%d %d /tmp/msh.copy" % ms,
-        "COPY-OK", "HTTP2-RC=0", "DL2-CK=%d %d /tmp/dl2" % dl,
-        "LSX-COUNT=182",
-        "REN-BEGIN", "REN-MV-RC=0", "ren", "HTTP3-RC=0", "REN3-RC=0",
-        "NET-DONE",
-        "SSCSTAT slot 2 base $C0A8",
-        "  control $1E: 9600 baud, 8 data bits, 1 stop bit, internal clock",
-        "  command $09: DTR asserted, RxIRQ off, TxIRQ off, echo on, parity disabled",
-        "  raw     cmd $09 ctrl $1E (status not read: --raw-status)",
-        "  serial  irqs=%d overruns=%d drops=%d" % (irqs, overruns, drops),
-        "SSC-DONE", "P3-RC=0",
-        "STACK-BEGIN", "STACK-RC=0", "STACK-DONE",
-        "TELEM-BEGIN",
-        "                   total       used       free     cached  available",
-        "ProcBanks:      3072        448       1920        704       2624  (7/48 banks)",
-        "TELEM-DONE", "P4-RC=0", "SOAK-END",
-        "msh$ sync", "msh$ free",
+        "NEST-DONE",
+        # prompt-level window after the nested phase
+        "msh$ free",
         "                   total       used       free     cached  available",
         "ProcBanks:      3072        320       2368        384       2752  (5/48 banks)",
         "DataPool:       5056          0       5056          0       5056  (0/79 banks)",
@@ -147,15 +123,50 @@ def synthetic(rd, irqs=1234, overruns=0, drops=0, extra_msh=False, corrupt=False
         "   3 S   03    1 msh",
     ] + (["   4 Z   04    3 msh"] if extra_msh else []) + [
         "  13 R   0D    9 ps",
-        "msh$ shutdown",
+        "msh$ msh /root/soak-a2925-p2.msh",
+        "CHURN-BEGIN", "CHUNK-0=10", "CHUNK-1=10", "CHUNK-2=10", "CHUNK-3=10",
+        "CHUNK-4=10", "P20-RC=0", "P21-RC=0", "P22-RC=0", "P23-RC=0", "P24-RC=0",
+        "CHURN-CREATED=50", "CHURN-RENAMED=50", "CHURN-COPIED=50",
+        "CHURN-LEFT=2", "CHURN-DONE",
+        "CHURN-AFTER-DFB=/ 16384 2882 13502 18% /",     # in-script: delta
+        "CHURN-AFTER-DFI=/ 1024 380 644 38%",
+        "P2-RC=0",
+        # prompt-level window after the churn
+        "msh$ sync", "msh$ df /",
+        "Filesystem 1K-blocks Used Available Use% Mounted-on",
+        prompt_dfb,
+        "MINIX2-inodes Inodes IUsed IFree IUse%",
+        dfi,
+        "msh$ msh /root/soak-a2925-p3.msh",
+        "NET-BEGIN",
+        "PING 127.0.0.1", "64 bytes: seq=1 time=1 ms", "64 bytes: seq=2 time=1 ms",
+        "PING-RC=0", "HTTP1-RC=0",
+        "DL1-CK=%d %d /tmp/dl1" % dl,
+        "HOST-CK=%d %d /bin/hostname" % hn,
+        "COPY-CK=%d %d /tmp/hostname.copy" % hn,
+        "COPY-OK", "HTTP2-RC=0", "DL2-CK=%d %d /tmp/dl2" % dl,
+        "BIN-COUNT=182", "HTTP3-RC=0", "REN3-RC=0",
+        "NET-DONE",
+        "SSCSTAT slot 2 base $C0A8",
+        "  control $1E: 9600 baud, 8 data bits, 1 stop bit, internal clock",
+        "  command $09: DTR asserted, RxIRQ off, TxIRQ off, echo on, parity disabled",
+        "  raw     cmd $09 ctrl $1E (status not read: --raw-status)",
+        "  serial  irqs=%d overruns=%d drops=%d" % (irqs, overruns, drops),
+        "SSC-DONE",
+        "msh$ msh /root/soak-a2925-p4.msh",
+        "STACK-RC=0", "STACK-DONE",
+        "TELEM-BEGIN",
+        "                   total       used       free     cached  available",
+        "ProcBanks:      3072        448       1920        704       2624  (7/48 banks)",
+        "TELEM-DONE", "SOAK-END",
+        "msh$ sync", "msh$ shutdown",
         "System halted -- it is safe to reset.",
     ]
     write(rd, "transcript.txt", "\n".join(tr) + "\n")
     write(rd, "netgw.log",
           "".join("2026/12/12 00:00:0%d serve req: pid 3 seq %d cmd O conn 1 reply_len 5 status 1\n"
                   % (i, i) for i in range(6)))
-    write(rd, "mock.log", "GET /a2925.bin 200 %d\n" % len(payload) +
-          "GET /a2925.bin 200 %d\n" % len(payload))
+    write(rd, "mock.log", "GET /a2925.bin 200 %d\n" % len(payload) * 3)
     write(rd, "summary.txt", "frames=2000 markers=14 why=all markers seen\n")
 
 
@@ -181,6 +192,11 @@ def main():
         else:
             bad += 1
             print("FAIL stack math missing from the scorecard")
+        if "note the in-script df after the churn differs from the baseline" in out:
+            print("ok   the in-script df delta is reported, and the prompt-level df settles it")
+        else:
+            bad += 1
+            print("FAIL the df settlement note is missing")
         if "note download 1 arrived exact" in out and "note download 2 arrived console-encoded" in out:
             print("ok   both download byte forms are recognised and reported")
         else:
@@ -192,6 +208,8 @@ def main():
             ("zero serial irqs", dict(irqs=0), "irqs > 0"),
             ("a leaked msh process", dict(extra_msh=True), "no leaked/zombie processes"),
             ("a corrupted churn file", dict(corrupt=True), "matches the host oracle"),
+            ("a prompt-level df that never settled", dict(prompt_df_bad=True),
+             "blocks back to the baseline"),
         ):
             shutil.rmtree(rd); os.makedirs(rd)
             synthetic(rd, **kwargs)

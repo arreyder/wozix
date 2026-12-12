@@ -1,7 +1,11 @@
-# A2-925 phase 2: 50x Minix churn.  Staged at /root/soak-a2925-p2.msh.
+# A2-926 phase B: 50x Minix churn.  Staged at /root/soak-a2925-p2.msh.
+# Every count is `ls <dir> | wc -l`: msh caps a command at MAX_ARGS=24, so a
+# glob over 50 files is silently truncated (the A2-925 `CHURN-CREATED=23`).
+# The five creation chunks each run ten iterations in their own fresh heap
+# (a 50-iteration loop in one heap dies with `msh: oom` around iteration 30).
 log=/root/soak-a2925.log
 mkdir /tmp/soak
-mkdir /tmp/soak/sub
+echo CHURN-BEGIN
 msh /root/soak-a2925-p20.msh
 echo P20-RC=$?
 msh /root/soak-a2925-p21.msh
@@ -12,7 +16,8 @@ msh /root/soak-a2925-p23.msh
 echo P23-RC=$?
 msh /root/soak-a2925-p24.msh
 echo P24-RC=$?
-echo CHURN-CREATED=$(ls /tmp/soak/f* | wc -l)
+echo CHURN-CREATED=$(ls /tmp/soak | wc -l)
+mkdir /tmp/soak/sub
 mv /tmp/soak/f[0-9] /tmp/soak/sub/
 mv /tmp/soak/f1[0-9] /tmp/soak/sub/
 mv /tmp/soak/f2[0-9] /tmp/soak/sub/

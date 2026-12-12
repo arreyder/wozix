@@ -135,17 +135,23 @@ stage() {
 }
 
 # The workload.  A2_KEY_DELAY (4000 frames ~ 66 s) covers the boot, so the
-# script is typed at an already-running `msh$'.  The suite ends with its own
-# sync; the sync+shutdown typed after it run when the script returns.
+# first command is typed at an already-running `msh$'.  Each phase is its own
+# console command, and the free/ps and sync/df typed between them are the
+# prompt-level measurements A2-925 could not take from inside a script: by the
+# time they run, msh has reaped the phase's children.  The waits only pace the
+# typing; keys typed while a phase runs wait in the console buffer.
 build_keys() {
     local k=""
     k+=$'\r{w:300}\r{w:300}'
-    k+=$'msh /root/soak-a2925.msh\r{w:52000}'
-    k+=$'sync\r{w:1500}'
-    # the leak check is authoritative at the prompt: by now msh has reaped
-    # the script's children, so free/ps show the true steady state
-    k+=$'free\r{w:800}'
-    k+=$'ps\r{w:800}'
+    k+=$'msh /root/soak-a2925.msh\r{w:11000}'
+    k+=$'free\r{w:700}'
+    k+=$'ps\r{w:900}'
+    k+=$'msh /root/soak-a2925-p2.msh\r{w:52000}'
+    k+=$'sync\r{w:900}'
+    k+=$'df /\r{w:900}'
+    k+=$'msh /root/soak-a2925-p3.msh\r{w:13000}'
+    k+=$'msh /root/soak-a2925-p4.msh\r{w:5000}'
+    k+=$'sync\r{w:900}'
     k+=$'shutdown\r{w:2000}'
     printf '%s' "$k"
 }
@@ -160,7 +166,7 @@ run() {
     # the `live' profile wires the SSC to this peer: the a2netgw speaks the
     # maux protocol for the ping/httpget phase, and its replies are the
     # serial IRQs that run while the guest writes to disk
-    "$A2GW" -listen "127.0.0.1:$gport" -allow-ping -allow "127.0.0.1/32" \
+    "$A2GW" -v -listen "127.0.0.1:$gport" -allow-ping -allow "127.0.0.1/32" \
         >"$OUT/netgw.log" 2>&1 &
     local gwpid=$!
     python3 scripts/a2925-mock-http.py --port "$mport" \
@@ -172,7 +178,7 @@ run() {
     kill -0 "$mockpid" 2>/dev/null || { echo "test-hardening-soak-mame: mock http exited" >&2; cat "$OUT/mock.out" >&2; exit 1; }
     local keys; keys=$(build_keys)
     local cmd=(scripts/emu-run.sh -n "$cname" -i "$CARD" -o "$dir" -p live
-               -N host -P "$gport" -d apple2ee -t 1500 -T 1
+               -N host -P "$gport" -d apple2ee -t 1800 -T 1
                -e A2_CAPS=off -e A2_KEY_DELAY=4000 -e A2_LIVE=1 -e A2_SSC_IRQ=on
                -e "A2_KEYS=$keys")
     say "== hardening soak run: $CARD =="
@@ -193,7 +199,7 @@ run() {
     for i in "${!MARK_NAMES[@]}"; do mframe[$i]=0; done
     start=$(date +%s)
     while kill -0 "$emu" 2>/dev/null; do
-        if [ $(( $(date +%s) - start )) -gt 1750 ]; then why="wall cap"; break; fi
+        if [ $(( $(date +%s) - start )) -gt 2100 ]; then why="wall cap"; break; fi
         mkdir -p "$dir/ctl" "$dir/snaps"
         touch "$dir/ctl/snap"
         i=0
@@ -254,6 +260,7 @@ run() {
         "$A2M" cat "$dir/disk.hdv" /root/dl1.bin >"$dir/dl1.bin" 2>/dev/null || true
         "$A2M" cat "$dir/disk.hdv" /root/dl2.bin >"$dir/dl2.bin" 2>/dev/null || true
         "$A2M" cat "$dir/disk.hdv" /bin/msh >"$dir/msh.bin" 2>/dev/null || true
+        "$A2M" cat "$dir/disk.hdv" /bin/hostname >"$dir/hostname.bin" 2>/dev/null || true
     fi
     cp "$OUT/a2925-payload.bin" "$dir/" 2>/dev/null || true
     cp "$OUT/netgw.log" "$OUT/mock.log" "$dir/" 2>/dev/null || true

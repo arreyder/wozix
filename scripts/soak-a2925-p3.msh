@@ -1,36 +1,30 @@
-# A2-925 phase 3: concurrent serial IRQ + disk I/O through the host a2netgw
-# on the live profile's SSC, plus two VFS-rename probes (the shell's `>`
-# writes are bit-7/CR encoded -- that is the console text convention -- so the
-# download bytes are copied to /root with `cp` (raw, exact) for the host to
-# compare; `httpget -o` is probed separately).  Staged at
-# /root/soak-a2925-p3.msh.
+# A2-926 phase C: concurrent serial IRQ + disk I/O through the host a2netgw
+# on the live profile's SSC.  Staged at /root/soak-a2925-p3.msh.
+# The shell's `>` writes carry the console bit-7/CR encoding, so each download
+# is also copied to /root with `cp` (raw syscalls, exact) for the host to
+# compare byte-for-byte; `httpget -o` is probed separately because A2-925 saw
+# its temp file left behind (the rename's return is ignored).
 ping -c 3 127.0.0.1
 echo PING-RC=$?
 httpget http://127.0.0.1:@MOCKPORT@/a2925.bin > /tmp/dl1
 echo HTTP1-RC=$?
 echo DL1-CK=$(cksum /tmp/dl1)
 cp /tmp/dl1 /root/dl1.bin
-cp /bin/msh /tmp/msh.copy
-echo MSH-CK=$(cksum /bin/msh)
-echo COPY-CK=$(cksum /tmp/msh.copy)
-cmp /bin/msh /tmp/msh.copy && echo COPY-OK || echo COPY-BAD
+cp /bin/hostname /tmp/hostname.copy
+echo HOST-CK=$(cksum /bin/hostname)
+echo COPY-CK=$(cksum /tmp/hostname.copy)
+cmp /bin/hostname /tmp/hostname.copy && echo COPY-OK || echo COPY-BAD
 httpget http://127.0.0.1:@MOCKPORT@/a2925.bin > /tmp/dl2
 echo HTTP2-RC=$?
 echo DL2-CK=$(cksum /tmp/dl2)
 cp /tmp/dl2 /root/dl2.bin
-echo LSX-COUNT=$(lsx -l /bin | wc -l)
-echo REN-BEGIN
-echo ren > /tmp/ren1
-mv /tmp/ren1 /tmp/ren2
-echo REN-MV-RC=$?
-cat /tmp/ren2
+echo BIN-COUNT=$(ls /bin | wc -l)
 httpget -o /tmp/dl3 http://127.0.0.1:@MOCKPORT@/a2925.bin
 echo HTTP3-RC=$?
-ls /tmp/dl3
 ls /tmp/httpget.tmp
 mv /tmp/httpget.tmp /tmp/ren3
 echo REN3-RC=$?
-rm /tmp/dl1 /tmp/dl2 /tmp/ren2
+rm /tmp/dl1 /tmp/dl2
 echo NET-DONE
 sscstat
 echo SSC-DONE

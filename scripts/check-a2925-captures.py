@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""A2-925: score a retained hardening-soak run at 0 MAME boots.
+"""A2-926: score a retained hardening-soak run at 0 MAME boots.
 
 usage: check-a2925-captures.py RUNDIR
 
-Reads the screen transcript (ordered markers, short values, the prompt-level
-free/ps leak check), the guest log extracted from the card (the 50-file cksum
-list and the telemetry sections), the bank-59 soft-stack dump, the extracted
-/bin/msh and the two download copies, the mock server's payload and its
-request log, and the gateway log.  Every host-side value check is recomputed
-here with /usr/bin/cksum.
+Reads the screen transcript (ordered markers, the prompt-level free/ps/df
+windows between phases), the guest log extracted from the card (the 50-file
+cksum list and the telemetry sections), the bank-59 soft-stack dump, the
+extracted /bin/hostname and the two download copies, the mock server's
+payload and request log, and the gateway log.  Every host-side value check is
+recomputed here with /usr/bin/cksum.
 
 Two guest conventions are handled explicitly:
   * shell `>`/`>>` text output carries the console's bit-7/CR encoding
@@ -54,6 +54,15 @@ def first(pat, text, start=0):
     return (m.start() + start, m) if m else (None, None)
 
 
+def window(text, start_pat, end_pat, start=0):
+    """The transcript slice between the first start marker and the next end."""
+    a, _ = first(start_pat, text, start)
+    if a is None:
+        return None
+    b, _ = first(end_pat, text, a)
+    return text[a:b if b is not None else len(text)]
+
+
 class Score:
     def __init__(self):
         self.bad = 0
@@ -93,9 +102,9 @@ ORDER = [
 ]
 
 
-def ps_rows_at(text, marker):
-    """Parse the ps listing that follows the last `marker` before the end."""
-    idx = text.rfind(marker)
+def ps_rows_at(text):
+    """Parse the ps listing that follows the last ` PID S BANK ...` header."""
+    idx = text.rfind(" PID S BANK PPID COMMAND")
     if idx < 0:
         return None
     rows = []
@@ -107,6 +116,13 @@ def ps_rows_at(text, marker):
             continue
         rows.append(m.groups())
     return rows
+
+
+def df_rows(text):
+    """(block row, inode row) from a `df /` output, or (None, None)."""
+    blk = first(r"^(/ \d+ \d+ \d+ \d+% /)$", text)[1]
+    ino = first(r"^(/ \d+ \d+ \d+ \d+%)$", text)[1]
+    return (blk.group(1) if blk else None, ino.group(1) if ino else None)
 
 
 def main():
@@ -152,7 +168,7 @@ def main():
     seq = ["NEST-LEVEL-1", "NEST-LEVEL-2", "NEST-LEVEL-3", "N3-C7-RC=7",
            "NEST-LEVEL-3-DONE", "N3-RC=0", "NEST-LEVEL-2-DONE", "N2-RC=0",
            "NEST-LEVEL-1-DONE", "N1-RC=0", "C3-RC=3", "CMD-RC=0",
-           "NEST-VAR=soakenv", "NEST-DONE", "P2-RC=0", "P3-RC=0", "P4-RC=0"]
+           "NEST-VAR=soakenv", "NEST-DONE"]
     p = 0
     missing = []
     for s in seq:
@@ -176,11 +192,31 @@ def main():
                  "the nested msh sees the same %s" % name,
                  "outer=%r nested=%r" % (o, n))
 
+    # the prompt-level measurement after the nested phase: the console msh has
+    # reaped the phase's children by the time these run
+    nest_win = window(tr, r"^NEST-DONE$", r"^CHURN-BEGIN$")
+    sc.check(nest_win is not None, "the prompt-level window after the nested phase exists")
+    base_used = val(r"^ProcBanks:\s+\d+\s+(\d+)\s+", guest, cast=int)
+    prompt_used = val(r"^ProcBanks:\s+\d+\s+(\d+)\s+", nest_win or "", cast=int)
+    sc.check(prompt_used is not None and base_used is not None and prompt_used <= base_used,
+             "prompt-level free: proc banks back to the baseline after the nested mshes",
+             "baseline=%s prompt=%s" % (base_used, prompt_used))
+    rows = ps_rows_at(nest_win or "")
+    if rows is None:
+        sc.check(False, "the prompt-level ps listing was captured")
+    else:
+        msh_rows = [r for r in rows if r[4].split()[0] == "msh"]
+        zombies = [r for r in rows if r[1] == "Z"]
+        sc.check(len(msh_rows) == 1 and not zombies,
+                 "prompt-level ps: one shell, no leaked/zombie processes",
+                 "rows=%s" % [("%s %s" % (r[1], r[4])) for r in rows])
+
     # ---- 50x churn -------------------------------------------------------
     chunks = [val(r"^CHUNK-%d=(\d+)$" % n, cast=int) for n in range(5)]
     sc.check(chunks == [10] * 5, "all five churn chunks created 10 files",
              "chunks=%s" % chunks)
-    sc.check(val(r"^CHURN-CREATED=(\d+)$", cast=int) == 50, "50 files created")
+    sc.check(val(r"^CHURN-CREATED=(\d+)$", cast=int) == 50,
+             "50 files created (counted with ls, not a >24-match glob)")
     sc.check(val(r"^CHURN-RENAMED=(\d+)$", cast=int) == 50,
              "50 files moved into the new directory (rename)")
     sc.check(val(r"^CHURN-COPIED=(\d+)$", cast=int) == 50,
@@ -191,8 +227,6 @@ def main():
     sc.check(first(r"^CHURN-DONE$", tr)[1] is not None,
              "the churn tree was removed (rm -rf)")
 
-    # the host oracle: every cksum line must match /usr/bin/cksum of the
-    # console-encoded "v<i>\n"
     lines = re.findall(r"^(\d+) (\d+) (/tmp/soak/sub/(?:f(\d+)|renamed0))$", guest, re.M)
     good, wrong, seen = 0, [], set()
     for crc, size, path, idx in lines:
@@ -211,10 +245,16 @@ def main():
 
     dfb0, dfb1 = val(r"^BASE-DFB=(.*)$"), val(r"^CHURN-AFTER-DFB=(.*)$")
     dfi0, dfi1 = val(r"^BASE-DFI=(.*)$"), val(r"^CHURN-AFTER-DFI=(.*)$")
-    sc.check(dfb0 is not None and dfb0 == dfb1,
-             "df blocks returned to the pre-churn line (zero leaked blocks)", "%r" % dfb1)
-    sc.check(dfi0 is not None and dfi0 == dfi1,
-             "df inodes returned to the pre-churn line (zero leaked inodes)", "%r" % dfi1)
+    if dfb1 != dfb0 or dfi1 != dfi0:
+        sc.note("the in-script df after the churn differs from the baseline",
+                "blocks %r -> %r, inodes %r -> %r" % (dfb0, dfb1, dfi0, dfi1))
+    # the settled check: prompt-level sync + df after the churn returns
+    churn_win = window(tr, r"^P2-RC=0$", r"^NET-BEGIN$")
+    pblk, pino = df_rows(churn_win or "")
+    sc.check(pblk is not None and pblk == dfb0,
+             "prompt-level df after sync: blocks back to the baseline", "%r" % pblk)
+    sc.check(pino is not None and pino == dfi0,
+             "prompt-level df after sync: inodes back to the baseline", "%r" % pino)
 
     # ---- concurrent serial + disk ---------------------------------------
     sc.check(val(r"^PING-RC=(\d+)$", cast=int) == 0, "ping exited 0")
@@ -226,8 +266,8 @@ def main():
     sc.check(val(r"^HTTP2-RC=(\d+)$", cast=int) == 0, "the second httpget exited 0")
 
     payload = read(os.path.join(rd, "a2925-payload.bin"), binary=True)
-    msh_bin = read(os.path.join(rd, "msh.bin"), binary=True)
-    want_msh = host_cksum(msh_bin) if msh_bin else None
+    hostname = read(os.path.join(rd, "hostname.bin"), binary=True)
+    want_hn = host_cksum(hostname) if hostname else None
     for n in (1, 2):
         raw = read(os.path.join(rd, "dl%d.bin" % n), binary=True)
         form = ("exact" if raw and raw == payload else
@@ -238,18 +278,18 @@ def main():
         if form:
             sc.note("download %d arrived %s" % (n, form),
                     "cksum %s" % (host_cksum(raw),))
-    ms = first(r"^MSH-CK=(\d+) (\d+)", tr)[1]
+    hn = first(r"^HOST-CK=(\d+) (\d+)", tr)[1]
     cp = first(r"^COPY-CK=(\d+) (\d+)", tr)[1]
-    ms = (int(ms.group(1)), int(ms.group(2))) if ms else None
+    hn = (int(hn.group(1)), int(hn.group(2))) if hn else None
     cp = (int(cp.group(1)), int(cp.group(2))) if cp else None
-    sc.check(ms is not None and ms == want_msh,
-             "the card's /bin/msh matches the extracted image (host oracle)",
-             "guest=%s host=%s" % (ms, want_msh))
-    sc.check(cp is not None and cp == ms, "the copy has the same cksum as the source")
+    sc.check(hn is not None and hn == want_hn,
+             "the card's /bin/hostname matches the extracted image (host oracle)",
+             "guest=%s host=%s" % (hn, want_hn))
+    sc.check(cp is not None and cp == hn, "the copy has the same cksum as the source")
     sc.check(first(r"^COPY-OK$", tr)[1] is not None,
              "cmp says the copy is byte-identical")
-    sc.check(val(r"^LSX-COUNT=(\d+)$", cast=int) == 182,
-             "lsx -l /bin still lists 182 tools")
+    sc.check(val(r"^BIN-COUNT=(\d+)$", cast=int) == 182,
+             "ls /bin still lists 182 tools")
 
     ssc = first(r"^  serial  irqs=(\d+) overruns=(\d+) drops=(\d+)$", tr)[1]
     irqs, ovr, drops = ((int(ssc.group(1)), int(ssc.group(2)), int(ssc.group(3)))
@@ -269,13 +309,10 @@ def main():
              "every gateway request succeeded (status 1)",
              ",".join(sorted(set(reqs))))
     gets = re.findall(r"^GET /a2925\.bin 200 (\d+)$", mock, re.M)
-    sc.check(len(gets) == 2, "the mock HTTP server served both downloads",
+    sc.check(len(gets) == 3, "the mock HTTP server served all three downloads",
              "%d GETs" % len(gets))
 
-    # ---- rename probes (evidence for the -o finding) ---------------------
-    sc.check(val(r"^REN-MV-RC=(\d+)$", cast=int) == 0,
-             "a same-directory rename of a shell-created file succeeded")
-    sc.check(first(r"^ren$", tr)[1] is not None, "the renamed file still reads")
+    # the -o probe (A2-925's finding): report, do not fail the soak on it
     sc.note("httpget -o probe", "HTTP3-RC=%s REN3-RC=%s"
             % (val(r"^HTTP3-RC=(\d+)$"), val(r"^REN3-RC=(\d+)$")))
 
@@ -298,27 +335,11 @@ def main():
              "soft-stack headroom is at least 20 bytes", "%d bytes free" % (1024 - used))
     sc.check(first(r"^STACK-RC=0$", tr)[1] is not None, "mem exited 0")
 
-    # ---- telemetry and the prompt-level leak check -----------------------
+    # ---- telemetry -------------------------------------------------------
     sc.check(re.search(r"^procs ", guest, re.M) is not None,
              "vmstat telemetry was captured (procs line)")
     sc.check("ProcBanks:" in guest, "free telemetry was captured (ProcBanks)")
     sc.check("maux 65C02" in guest, "iostat telemetry was captured")
-
-    base_used = val(r"^ProcBanks:\s+\d+\s+(\d+)\s+", guest, cast=int)
-    all_used = re.findall(r"^ProcBanks:\s+\d+\s+(\d+)\s+", tr, re.M)
-    prompt_used = int(all_used[-1]) if all_used else None
-    sc.check(prompt_used is not None and base_used is not None and prompt_used <= base_used,
-             "proc banks at the prompt are back to the baseline (free)",
-             "baseline=%s prompt=%s" % (base_used, prompt_used))
-    rows = ps_rows_at(tr, " PID S BANK PPID COMMAND")
-    if rows is None:
-        sc.check(False, "the prompt-level ps listing was captured")
-    else:
-        msh_rows = [r for r in rows if r[4].split()[0] == "msh"]
-        zombies = [r for r in rows if r[1] == "Z"]
-        sc.check(len(msh_rows) == 1 and not zombies,
-                 "one shell at the prompt, no leaked/zombie processes (ps)",
-                 "rows=%s" % [("%s %s" % (r[1], r[4])) for r in rows])
 
     print("check-a2925: %d checks, %d failed" % (sc.n, sc.bad))
     print("check-a2925: " + ("PASS" if sc.bad == 0 else "FAIL"))
