@@ -320,11 +320,11 @@ $(BIN)/maux-llvm/mem.bin: apps/maux/mem.c apps/maux/mem_asm.S $(MAUX_APP_HDRS) $
 	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/mem.c apps/maux/mem_asm.S
 $(BIN)/maux-llvm/peek.bin $(BIN)/maux-llvm/poke.bin: $(BIN)/maux-llvm/mem.bin
 	cp $< $@
-$(BIN)/maux-llvm/stty.bin $(BIN)/maux-llvm/getty.bin $(BIN)/maux-llvm/who.bin $(BIN)/maux-llvm/w.bin $(BIN)/maux-llvm/login.bin $(BIN)/maux-llvm/su.bin $(BIN)/maux-llvm/passwd.bin $(BIN)/maux-llvm/chpasswd.bin $(BIN)/maux-llvm/credtest.bin $(BIN)/maux-llvm/sesstest.bin $(BIN)/maux-llvm/write.bin $(BIN)/maux-llvm/wall.bin $(BIN)/maux-llvm/mesg.bin: $(BIN)/maux-llvm/%.bin: apps/maux/%.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+$(BIN)/maux-llvm/stty.bin $(BIN)/maux-llvm/getty.bin $(BIN)/maux-llvm/who.bin $(BIN)/maux-llvm/w.bin $(BIN)/maux-llvm/login.bin $(BIN)/maux-llvm/su.bin $(BIN)/maux-llvm/passwd.bin $(BIN)/maux-llvm/chpasswd.bin $(BIN)/maux-llvm/credtest.bin $(BIN)/maux-llvm/sesstest.bin $(BIN)/maux-llvm/settime.bin $(BIN)/maux-llvm/resvtest.bin $(BIN)/maux-llvm/lattest.bin $(BIN)/maux-llvm/write.bin $(BIN)/maux-llvm/wall.bin $(BIN)/maux-llvm/mesg.bin: $(BIN)/maux-llvm/%.bin: apps/maux/%.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
 .PHONY: classic-tools
-classic-tools: $(addprefix $(BIN)/maux-llvm/,$(addsuffix .bin,stty mem peek poke getty who w login su passwd chpasswd credtest sesstest write wall mesg)) ## Classic //e tools (A2-876)
+classic-tools: $(addprefix $(BIN)/maux-llvm/,$(addsuffix .bin,stty mem peek poke getty who w login su passwd chpasswd credtest sesstest settime resvtest lattest write wall mesg)) ## Classic //e tools (A2-876)
 
 # A2-666: the remote-display apps link libx11-lite directly (it is not in the SDK).
 X11_SRC := os/maux/x11/x11_proto.c os/maux/x11/x11_client.c

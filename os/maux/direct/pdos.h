@@ -34,6 +34,13 @@
 #define PD_LINK    0xDA
 #define PD_STATFS  0xDB
 #define PD_STATFS_LEN 24
+/* PD_SETATTR with this as its whole mask is not a file: it sets the clock to
+ * mtime (root only; the path is not looked at), the kernel passing it on as it
+ * does any other. PD_MOUNT answers E_DIRTY (0xDD) when the volume was not
+ * clean. */
+#define PD_SA_CLOCK 0x80
+/* ... and this alone is a sync: flush everything and write VALID back (anyone). */
+#define PD_SA_SYNC  0x40
 
 typedef struct {
     uint16_t ino;               /* 0 = free */

@@ -1,0 +1,109 @@
+A2-902: the library stamps inodes with a clock, and a mounted volume stays dirty
+
+mx_now (Unix seconds, set by the caller before each call; top byte 0 = no
+clock) stamps the three times of a new file or directory and the mtime/ctime
+of anything written, truncated or changed -- directory entries go through
+mx_write, so a parent directory's mtime moves with them.
+
+rw_mark_dirty is exported and does nothing once the volume is already
+dirty (its own comment said it did): the mount marks the volume dirty,
+the operations after it skip the superblock write, and only mx_sync
+(sync, bye, shutdown) writes VALID back.
+
+--- a/os/maux/vfs/minix_rw.c
++++ b/os/maux/vfs/minix_rw.c
+@@ -40,6 +40,23 @@
+         in->zone[k] = 0;
+ }
+ 
++/* A2-902: the clock, Unix seconds, set by the caller before each call (its
++ * top byte 0 = none: the times of a new or changed inode stay as they were).
++ * rw_touch stamps from byte `from` of the inode: 12 atime, mtime and ctime
++ * (new), 16 mtime and ctime (written), 20 ctime alone. */
++uint32_t mx_now;
++
++static __attribute__((noinline)) void rw_touch(mx_inode_t *in, uint8_t from)
++{
++    const uint8_t *n = (const uint8_t *)&mx_now;
++    uint8_t *p = (uint8_t *)in;
++
++    if (!n[3])
++        return;
++    for (; from < 24; from++)
++        p[from] = n[from & 3];
++}
++
+ /* --- bitmaps ------------------------------------------------------------- */
+ 
+ /* Bitmap bit helpers shared by the inode and zone allocators (A2-572). */
+@@ -100,9 +117,12 @@
+  * truncate/unlink/rmdir/rename/set-gid): once per generation is enough,
+  * since later calls see s_state == 0 and skip the superblock write. Kept
+  * in this TU so mx_cache_get_mut stays byte-identical to 0009. */
+-static int rw_mark_dirty(mx_fs_t *fs)
++int rw_mark_dirty(mx_fs_t *fs)
+ {
+-    uint8_t *sb = mx_cache_get_mut(fs, (uint32_t)1);
++    uint8_t *sb;
++    if (!fs->s_state)
++        return MX_OK;           /* A2-902: already dirty on the volume */
++    sb = mx_cache_get_mut(fs, (uint32_t)1);
+     if (!sb)
+         return MX_EIO;
+     sb[18] = 0;
+@@ -419,6 +439,7 @@
+     r = rw_write_data(fs, &in, offset, (const uint8_t *)buf, len);
+     if (r < 0)
+         return r;
++    rw_touch(&in, 16);
+     if (rw_write_inode(fs, ino, &in) != MX_OK)
+         return MX_EIO;
+     return r;
+@@ -715,7 +736,8 @@
+          * is the change, so ctime follows it; other setattr calls leave
+          * ctime alone rather than inventing a timestamp. */
+         in.ctime = mtime;
+-    }
++    } else
++        rw_touch(&in, 20);          /* A2-902: a metadata change is a change */
+     return rw_write_inode(fs, ino, &in);
+ }
+ 
+@@ -813,6 +835,7 @@
+      * halves under the 5,500-cycle interrupt window. */
+     mx_irq_gap();
+     inode_zero(&ni);
++    rw_touch(&ni, 12);
+     ni.mode = (uint16_t)(MX_IFREG | (mode & 07777u));
+     ni.uid = mx_uid;
+     ni.gid = mx_gid;
+@@ -850,6 +873,7 @@
+         return MX_ENOSPC;
+     }
+     inode_zero(&ni);
++    rw_touch(&ni, 12);
+     ni.mode = (uint16_t)(MX_IFDIR | (mode & 07777u));
+     ni.uid = mx_uid;
+     ni.gid = mx_gid;
+@@ -936,6 +960,7 @@
+      * above runs ~3-4 K cycles, so one gap here keeps both halves under
+      * the 5,500-cycle interrupt window. */
+     mx_irq_gap();
++    rw_touch(&in, 16);
+     if (rw_write_inode(fs, ino, &in) != MX_OK)
+         return MX_EIO;
+     return MX_OK;
+--- a/os/maux/vfs/minix_rw.h
++++ b/os/maux/vfs/minix_rw.h
+@@ -68,6 +68,11 @@
+ 
+ /* Flush every dirty zone and mark the superblock clean (s_state = 1). */
+ int mx_sync(mx_fs_t *fs);
++/* A2-902: the clock (Unix seconds; the top byte 0 = none) stamps created and
++ * changed inodes; rw_mark_dirty clears VALID on the volume (once) -- the mount
++ * does it, so a volume that is not synced and unmounted shows as dirty. */
++extern uint32_t mx_now;
++int rw_mark_dirty(mx_fs_t *fs);
+ int mx_set_gid(mx_fs_t *fs, uint16_t ino, uint16_t gid); /* A2-625 */
+ 
+ #endif /* MAUX_MINIX_RW_H */

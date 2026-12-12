@@ -221,6 +221,37 @@ static void test_vsetattr_wire(void)
           "vsetattr NULL path -> EINVAL, no syscall");
 }
 
+static void test_settime_wire(void)
+{
+    static const unsigned char ok[] = {0};
+    const unsigned char *b;
+
+    mock_reset(ok, 1);
+    check(maux_settime(0x6B9A0F2FUL) == 0, "settime ok returns 0");
+    check(g_ncalls == 1 && g_calls[0].nr == SYS_VSETATTR, "settime is a SETATTR (32)");
+    b = g_calls[0].bytes;
+    check(b[0] == VSA_PCOUNT && path_at(b, 1, "/"), "settime: the path is /, its value is not looked at");
+    check(b[VSA_OFF_MASK] == VSA_M_CLOCK && VSA_M_CLOCK == 0x80,
+          "settime: the clock bit is the whole mask");
+    check(rd32(b + VSA_OFF_MTIME) == 0x6B9A0F2FUL, "settime: the time is mtime, LE");
+}
+
+static void test_syncfs_wire(void)
+{
+    static const unsigned char ok[] = {0};
+    const unsigned char *b;
+
+    mock_reset(ok, 1);
+    check(maux_syncfs() == 0 && g_ncalls == 1 && g_calls[0].nr == SYS_VSETATTR,
+          "syncfs is a SETATTR with the sync bit as the whole mask");
+    b = g_calls[0].bytes;
+    check(b[VSA_OFF_MASK] == VSA_M_SYNC && VSA_M_SYNC == 0x40 && path_at(b, 1, "/"),
+          "syncfs: mask 0x40, path /");
+    mock_reset(ok, 1);
+    sync();
+    check(g_ncalls == 1 && g_calls[0].bytes[VSA_OFF_MASK] == VSA_M_SYNC, "sync() is that");
+}
+
 static void test_vsetattr_enosys(void)
 {
     static const unsigned char e[] = {MAUX_ERR_NOSYS};
@@ -502,6 +533,8 @@ int main(void)
 {
     test_vsetattr_wire();
     test_vsetattr_enosys();
+    test_settime_wire();
+    test_syncfs_wire();
     test_vrename_wire();
     test_vstatfs_wire();
     test_vstatfs_fill();

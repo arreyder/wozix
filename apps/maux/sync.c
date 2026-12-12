@@ -2,8 +2,8 @@
  *
  *   sync
  *
- * Calls the SDK sync(2) stub (A2-701: no-op until a kernel sync lands),
- * then best-effort fsync(2) on the "/" and
+ * Calls sync(2): on the ProDOS-free kernel a flush of the file layer that
+ * leaves the volume clean (A2-902), elsewhere a no-op (A2-701), then best-effort fsync(2) on the "/" and
  * "/mnt/MINIX" roots so dirty VFS/RamWorks cache blocks reach the device
  * even on kernels where sync(2) is not wired yet. Prints nothing on
  * success. Exit 0 ok, 2 usage. A root that cannot be opened is skipped

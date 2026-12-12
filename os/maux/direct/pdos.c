@@ -26,6 +26,7 @@
 #define E_ISDIR     0xED
 #define E_NOTEMPTY  0xEE
 #define E_ROFS      0xEF
+#define E_DIRTY     0xDD        /* PD_MOUNT: mounted, but not clean */
 
 #define PD_F_DIR     0x01
 #define PD_F_WRITTEN 0x02
@@ -101,18 +102,20 @@ static const uint16_t before_month[12] = {
     0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334
 };
 
-/* No clock: zero stays zero. Guest writes carry no time, so only this
+/* No clock set: zero stays zero. Guest writes carry no time, so only this
  * direction is needed (SET_FILE_INFO and CREATE leave mtime alone). */
 static NOINLINE void to_prodos(uint32_t t, uint8_t *out)
 {
     uint16_t days, mins, year = 1970, len, before;
     uint8_t month = 11, leap;
+    uint32_t m;
 
     clear(out, 4);
     if (!t)
         return;
-    days = (uint16_t)(t / 86400ul);
-    mins = (uint16_t)((t - days * 86400ul) / 60);
+    m = t / 60;                         /* minutes: days and a minute of the day */
+    days = (uint16_t)(m / 1440);
+    mins = (uint16_t)((uint16_t)m - days * 1440);
     for (;;) {
         leap = (year & 3) == 0;
         len = (uint16_t)(365 + leap);
@@ -133,8 +136,38 @@ static NOINLINE void to_prodos(uint32_t t, uint8_t *out)
         year -= 100;
     year -= 1900;
     wr16(out, (uint16_t)(year << 9 | (month + 1) << 5 | (days - before + 1)));
-    out[2] = (uint8_t)(mins % 60);
-    out[3] = (uint8_t)(mins / 60);
+    for (days = 0; mins >= 60; days++)  /* hours: no 16-bit division in the bank */
+        mins -= 60;
+    out[2] = (uint8_t)mins;
+    out[3] = (uint8_t)days;
+}
+
+/* -- the clock (A2-902) ---------------------------------------------------
+ * The kernel counts 60 Hz ticks from boot; PD_SETTIME says what the second
+ * is, and from then mx_now (the library's clock) is that plus the ticks.
+ * ProDOS refreshes its Global Page date and time only at GET_TIME, CLOSE and
+ * FLUSH; so does this, which is where SYS_CLOCK (date) reads them. */
+
+static uint32_t clk_base;       /* Unix seconds at tick 0; top byte 0 = not set */
+static uint8_t gp[4];
+
+static NOINLINE uint32_t secs_up(void)
+{
+    uint32_t t;
+
+    pd_cin(&t, KB_TICKS, 4);
+    return t / 60;
+}
+
+static NOINLINE void clock_now(void)
+{
+    mx_now = ((uint8_t *)&clk_base)[3] ? clk_base + secs_up() : 0;
+}
+
+static NOINLINE void gpage(void)
+{
+    to_prodos(mx_now, gp);
+    pd_cout(0xBF90, gp, 4);
 }
 
 /* -- paths --------------------------------------------------------------- */
@@ -560,7 +593,7 @@ static uint8_t do_write(void)
 
 static NOINLINE uint8_t commit(int r)
 {
-    return r != MX_OK ? errmap(r) : errmap(mx_sync(&pd.fs));
+    return r != MX_OK ? errmap(r) : errmap(mx_flush(&pd.fs));
 }
 
 /* CLOSE and FLUSH: ref 0 means every open file. */
@@ -580,6 +613,8 @@ static uint8_t do_close(uint8_t flush)
         if (!flush)
             f->ino = 0;
     }
+    if (!ref)                   /* all of them: a sync, bye, shutdown -- the volume is clean */
+        return errmap(mx_sync(&pd.fs));
     return written ? commit(MX_OK) : 0;
 }
 
@@ -775,6 +810,15 @@ static uint8_t do_setattr(void)
         return E_PARAM;
     if (arg[0] != 6)
         return E_PCOUNT;
+    if (arg[3] == PD_SA_CLOCK) {        /* not a file: the clock, to mtime */
+        if (mx_uid)
+            return E_ACCESS;
+        clk_base = ((uint32_t)rd16(arg + 10) | (uint32_t)rd16(arg + 12) << 16) -
+                   secs_up();
+        return 0;
+    }
+    if (arg[3] == PD_SA_SYNC)           /* sync(2): the volume is clean */
+        return errmap(mx_sync(&pd.fs));
     e = named(1, 8);                    /* chmod: its owner */
     if (e)
         return e;
@@ -840,7 +884,10 @@ static uint8_t do_mount(void)
     pd.prefix[1] = 0;
     rc_ino = 0;                                 /* another volume, other inodes */
     pd.mounted = 1;
-    return 0;
+    i = pd.fs.s_state == MINIX_VALID_FS;
+    if (rw_mark_dirty(&pd.fs) != MX_OK)         /* clean again only at a sync */
+        return E_IO;
+    return i ? 0 : E_DIRTY;
 }
 
 void pd_init(mx_read_blk512_fn rfn, mx_write_blk512_fn wfn)
@@ -867,8 +914,13 @@ uint8_t pd_call(uint8_t cmd, uint16_t list)
     parms = list;
     if (cmd == PD_MOUNT)
         return do_mount();
-    if (cmd == 0x82)                            /* GET_TIME: no clock */
-        return 0;
+    if (cmd != 0xCA)                            /* all but READ may stamp */
+        clock_now();
+    if (cmd == 0x82 || cmd == 0xCC || cmd == 0xCD) {
+        gpage();
+        if (cmd == 0x82)                        /* GET_TIME */
+            return 0;
+    }
 
     if (cmd == PD_SETATTR || cmd == PD_LINK || cmd == PD_STATFS) {
         if (!pd.mounted)

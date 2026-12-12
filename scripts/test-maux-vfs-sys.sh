@@ -27,6 +27,6 @@ cc -std=c99 -Wall -Wextra -Wno-pointer-to-int-cast -Wno-sign-compare -O0 -no-pie
     -o "$OUT" sdk/maux/common/vfs_sys_host_test.c \
     sdk/maux/common/vfs_sys.c sdk/maux/common/fs.c \
     sdk/maux/common/stub_chown.c sdk/maux/common/stub_utime.c \
-    sdk/maux/common/stub_link.c \
+    sdk/maux/common/stub_link.c sdk/maux/common/stub_sync.c \
     sdk/maux/common/osmaperrno.c
 "$OUT"

@@ -503,6 +503,137 @@ static void check_perms(void)
     byref(0xCC, 1, 0);
 }
 
+
+/* -- the clock and the volume's state (A2-902) ---------------------------- */
+
+static uint16_t sb_state(void)          /* VALID, as the volume has it */
+{
+    return (uint16_t)(img[1024 + 18] | img[1024 + 19] << 8);
+}
+
+static void set_ticks(uint32_t t)
+{
+    for (int i = 0; i < 4; i++)
+        mainm[KB_TICKS + i] = (uint8_t)(t >> (8 * i));
+}
+
+static uint8_t set_clock(uint32_t t)    /* SETATTR with the clock bit alone */
+{
+    memset(mainm + PARMS, 0, 32);
+    mainm[PARMS] = 6;
+    p16(PARMS + 1, PATH1);
+    pstr(PATH1, "/");
+    mainm[PARMS + 3] = PD_SA_CLOCK;
+    p16(PARMS + 10, (uint16_t)t);
+    p16(PARMS + 12, (uint16_t)(t >> 16));
+    return pd_call(PD_SETATTR, PARMS);
+}
+
+static uint32_t times_of(const char *path, uint32_t *a, uint32_t *c)
+{
+    uint16_t i;
+    mx_inode_t n;
+
+    if (mx_lookup(&pd.fs, path, &i, &n) != MX_OK)
+        return 0xFFFFFFFFu;
+    if (a)
+        *a = n.atime;
+    if (c)
+        *c = n.ctime;
+    return n.mtime;
+}
+
+static void check_clock(void)
+{
+    const uint32_t T = 1797017455ul;     /* 2026-12-11 19:30:55 UTC */
+    uint32_t a, c, m;
+    uint16_t done;
+    int ref;
+
+    who(0);
+    set_ticks(6000);                     /* 100 s since boot */
+    CHECK(create("/tmp/c0", 0x04, 0, 1) == 0, "create before the clock");
+    CHECK(times_of("/tmp/c0", &a, &c) == 0 && a == 0 && c == 0,
+          "no clock: the times stay 0");
+    CHECK(pd_call(0x82, PARMS) == 0 && !g16(0xBF90) && !g16(0xBF92),
+          "no clock: GET_TIME leaves the global page empty");
+
+    as(5, 1000, 100);
+    who(5);
+    CHECK(set_clock(T) == 0x4E, "an ordinary user may not set the clock");
+    who(0);
+    CHECK(set_clock(T) == 0, "root sets it");
+    CHECK(create("/tmp/c1", 0x04, 0, 1) == 0, "create after the clock");
+    m = times_of("/tmp/c1", &a, &c);
+    CHECK(m == T && a == T && c == T, "a new file: all three times are now (%lu %lu %lu)",
+          (unsigned long)a, (unsigned long)m, (unsigned long)c);
+    CHECK(times_of("/tmp", 0, 0) == T, "its directory's mtime moved with the entry");
+
+    set_ticks(6000 + 60 * 7);            /* 7 s later */
+    ref = op("/tmp/c1");
+    CHECK(ref >= 1, "open c1");
+    memcpy(mainm + BUF, "x", 1);
+    CHECK(io(0xCB, ref, BUF, 1, &done) == 0 && done == 1, "write one byte");
+    byref(0xCC, 1, ref);
+    m = times_of("/tmp/c1", &a, &c);
+    CHECK(m == T + 7 && c == T + 7 && a == T, "a write: mtime and ctime move, atime stays (%lu %lu %lu)",
+          (unsigned long)a, (unsigned long)m, (unsigned long)c);
+    CHECK(g16(0xBF90) == (26 << 9 | 12 << 5 | 11) && mainm[0xBF92] == 31 && mainm[0xBF93] == 19,
+          "CLOSE refreshed the global page: 2026-12-11 19:31 (%04X %u:%u)", g16(0xBF90),
+          mainm[0xBF93], mainm[0xBF92]);
+
+    set_ticks(6000 + 60 * 70);           /* a minute and a bit on */
+    CHECK(setattr("/tmp/c1", 1, 0600, 0, 0) == 0, "chmod");
+    m = times_of("/tmp/c1", &a, &c);
+    CHECK(m == T + 7 && c == T + 70 && a == T, "chmod: ctime only (%lu %lu)", (unsigned long)m, (unsigned long)c);
+    CHECK(pd_call(0x82, PARMS) == 0 && mainm[0xBF92] == 32,
+          "GET_TIME: now 19:32");
+    CHECK(gfi("/tmp/c1") == 0 && g16(PARMS + 10) == (26 << 9 | 12 << 5 | 11) &&
+          mainm[PARMS + 12] == 31 && mainm[PARMS + 13] == 19,
+          "GET_FILE_INFO shows it: modified 19:31");
+    CHECK(mx_setattr(&pd.fs, "/tmp/c1", MX_SA_MTIME, 0, 0, 0, 1000000000ul) == MX_OK &&
+          times_of("/tmp/c1", &a, &c) == 1000000000ul && c == 1000000000ul,
+          "an explicit mtime (touch) still wins");
+}
+
+static void check_state(void)
+{
+    int ref;
+
+    CHECK(sb_state() == 0, "mounted: the volume is dirty (%u)", sb_state());
+    CHECK(create("/tmp/s1", 0x04, 0, 1) == 0 && sb_state() == 0,
+          "a change leaves it dirty (not marked clean after every call)");
+    ref = op("/tmp/s1");
+    CHECK(ref >= 1, "open s1");
+    CHECK(byref(0xCD, 1, ref) == 0 && sb_state() == 0, "FLUSH of one file: still dirty");
+    CHECK(byref(0xCD, 1, 0) == 0 && sb_state() == 1, "FLUSH of all (sync): clean");
+    CHECK(create("/tmp/s2", 0x04, 0, 1) == 0 && sb_state() == 0, "a change after it: dirty again");
+    as(5, 1000, 100);
+    who(5);
+    memset(mainm + PARMS, 0, 32);               /* sync(2): SETATTR, the sync bit alone */
+    mainm[PARMS] = 6;
+    mainm[PARMS + 3] = PD_SA_SYNC;
+    CHECK(pd_call(PD_SETATTR, PARMS) == 0 && sb_state() == 1, "sync(2), by anyone: clean");
+    who(0);
+    CHECK(create("/tmp/s2b", 0x04, 0, 1) == 0 && sb_state() == 0, "and dirty by the next change");
+    CHECK(byref(0xCC, 1, 0) == 0 && sb_state() == 1, "CLOSE of all (bye, shutdown): clean");
+
+    /* a volume left dirty is reported at the mount, a clean one is not */
+    CHECK(create("/tmp/s3", 0x04, 0, 1) == 0 && sb_state() == 0, "dirty once more");
+    pd_init(rd, wr);
+    pd.slot = 7;
+    memset(mainm + PARMS, 0, 4);
+    CHECK(pd_call(PD_MOUNT, PARMS) == 0xDD && pd.mounted && sb_state() == 0,
+          "mounting a dirty volume: mounted, and says so (E_DIRTY)");
+    CHECK(gfi("/tmp/s3") == 0, "and it works");
+    CHECK(byref(0xCC, 1, 0) == 0 && sb_state() == 1, "synced");
+    pd_init(rd, wr);
+    pd.slot = 7;
+    CHECK(pd_call(PD_MOUNT, PARMS) == 0 && sb_state() == 0,
+          "mounting a clean one: no word, and dirty from then on");
+    CHECK(byref(0xCC, 1, 0) == 0 && sb_state() == 1, "and clean at the end (the fsck below wants it)");
+}
+
 int main(int argc, char **argv)
 {
     char names[4096];
@@ -819,6 +950,8 @@ int main(int argc, char **argv)
     who(0);
     check_perms();
     who(0);
+    check_clock();
+    check_state();
     CHECK(!boot_writes, "the boot block was written %d times", boot_writes);
 
     f = fopen(argv[1], "wb");

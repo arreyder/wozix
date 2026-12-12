@@ -40,6 +40,14 @@ EXPECT = ['arith 35', 'for abc', 'function z', 'case ok', 'sub-5',
           'args 2 q', 'while 3', 'q-9', '/root/', 'or ok']
 
 
+def fsck_ok(img):
+    """a2minix fsck. A volume the guest mounted and never synced is dirty (A2-902)
+    -- that one finding is the volume's honest state, anything else is not."""
+    r = subprocess.run([A2M, 'fsck', img], capture_output=True, text=True)
+    out = r.stdout + r.stderr
+    return r.returncode == 0 or ('found 1 problem' in out and 's_state=0' in out)
+
+
 def run(img, *args):
     boot = os.path.join(W, 'ws.boot')
     with open(img, 'rb') as f, open(boot, 'wb') as g:
@@ -113,8 +121,7 @@ missing = [e for e in EXPECT if e not in sc]
 check(not missing, 'variables, loops, functions, substitution, redirects, '
       'here-doc, glob (missing: %s)' % missing, sc)
 sane(st, sc, 'shell features')
-check(subprocess.run([A2M, 'fsck', saved], capture_output=True).returncode == 0,
-      'a2minix fsck after the guest wrote')
+check(fsck_ok(saved), 'a2minix fsck after the guest wrote')
 if shutil.which('fsck.minix'):
     check(subprocess.run(['fsck.minix', '-f', saved],
                          capture_output=True).returncode == 0,
@@ -154,7 +161,7 @@ m = next((re.match(r'/ (\d+) (\d+) (\d+) (\d+)% /$', l) for l in sc
 check(m and int(m[1]) - int(m[2]) == int(m[3]) == zfree,
       'df: %s used, %s free; the volume has %d free zones and %d free inodes'
       % (m and m[2], m and m[3], zfree, ifree), sc)
-check('177' in [l.strip() for l in sc], '177 programs in /bin', sc)
+check('180' in [l.strip() for l in sc], '180 programs in /bin', sc)
 check('uid=0(root) gid=0(root) groups=0(root)' in sc, 'id', sc)
 check('maux direct boot: kernel from a2boot, no ProDOS' in sc, 'dmesg', sc)
 st, sc = run(IMAGE, *steps('man ls | head -4'))
@@ -302,7 +309,7 @@ check(passwd_of(saved, 'root') == passwd_of(IMAGE, 'root'),
       'and left the other lines alone')
 r = subprocess.run([A2M, 'ls', saved, '/etc'], capture_output=True, text=True)
 check('passwd.lock' not in r.stdout and 'passwd.new' not in r.stdout and
-      subprocess.run([A2M, 'fsck', saved], capture_output=True).returncode == 0,
+      fsck_ok(saved),
       'no lock or temporary file left; fsck clean')
 sane(st, sc, 'users')
 
@@ -519,6 +526,102 @@ rec = subprocess.run([A2M, 'cat', saved, '/var/run/utmp'], capture_output=True).
 check(len(rec) >= 32 and rec[0] == 0xA2 and rec[30] == 0,
       'the utmp flag is back to "messages allowed"')
 sane(st, sc, 'mesg')
+
+print('root keeps a way in, the keyboard is not stuck behind a hog, the clock, the volume (A2-902)')
+
+# the kernel keeps three banks and three file slots for uid 0: a user takes all
+# it can get (it is refused before the last), and root still spawns, opens, pipes
+st, sc = run(IMAGE, *steps('resvtest'))
+ls = lines_of(sc)
+check('resvtest: 8 checks, 0 failed' in ls and not any(l.startswith('FAIL') for l in ls),
+      'resvtest: root spawns three, opens three and makes a pipe with the user holding the rest', sc)
+hog = next((l for l in ls if l.startswith('hog: ')), '')
+m = re.match(r'hog: (\d+) processes \(errno 12\), (\d+) files \(errno (\d+)\)', hog)
+check(m and int(m[1]) > 8 and m[3] in ('23', '24'),
+      'the user was refused: %s' % hog, sc)
+sane(st, sc, 'resvtest')
+
+
+def latency(n):
+    """Cycles from the key consumed to GOT, with n processes that never block."""
+    st, sc = run(IMAGE, '--settle', '2000', '--on', PROMPT, 'lattest %d\\r' % n,
+                 '--on', 'READY', 'x\\r', '--until', 'GOT')
+    return int(st['cycles']) - int(st['consumed']), sc
+
+
+lat0, sc0 = latency(0)
+lat6, sc6 = latency(6)
+check(0 < lat0 < 60000 and 0 < lat6 < 60000 and lat6 < lat0 + 30000,
+      'a console wake runs first: a line typed over 6 CPU hogs answers in %d cycles '
+      '(alone: %d; behind the hogs it was 348,465)' % (lat6, lat0), sc6)
+
+# the clock: a file made before it is set has no time, then every change has
+disk = os.path.join(W, 'clock.hdv')
+shutil.copyfile(IMAGE, disk)
+saved = os.path.join(W, 'clock-after.hdv')
+T = 1797017455                                       # 2026-12-11 19:30:55 UTC
+st, sc = run(disk, '--save', saved, *steps(
+    'echo a >/tmp/before',
+    'settime 2026-12-11 19:30:55; echo st=$? >/tmp/s1',
+    'echo b >/tmp/after; mkdir /tmp/dir',
+    'sleep 10; echo c >>/tmp/after; date >/tmp/d1; ls -l /tmp >/tmp/l1; touch /tmp/t1',
+    'settime junk 2>/dev/null; echo st=$? >>/tmp/s1',
+    "echo 'settime 2030-01-01 2>/tmp/e2; echo st=$? >/tmp/s2' >/tmp/cmds; login -f apple </tmp/cmds",
+    'sync'))
+sane(st, sc, 'clock')
+
+
+def times_on(img, path):
+    r = subprocess.run([A2M, 'stat', img, path], capture_output=True, text=True)
+    m = re.search(r'atime: (\d+)\s+mtime: (\d+)\s+ctime: (\d+)', r.stdout)
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+tb, ta, td = (times_on(saved, '/tmp/' + n) for n in ('before', 'after', 'dir'))
+check(tb == (0, 0, 0), 'a file made before the clock is set has no time: %s' % (tb,))
+check(ta and T <= ta[0] <= T + 120 and ta[1] - ta[0] >= 9 and ta[2] == ta[1],
+      'a file made after has the time; the write ten seconds later moved mtime and '
+      'ctime, not atime: %s (set at %d)' % (ta, T))
+check(td and T <= td[0] == td[1] == td[2] <= T + 120, 'a directory the same: %s' % (td,))
+d1, l1 = guest_text(saved, '/tmp/d1'), guest_text(saved, '/tmp/l1')
+check(any(l.startswith('2026-12-11 19:3') or l.startswith('2026-12-11 19:4') for l in d1),
+      'date shows the clock', d1)
+check(any('2026-12-11 19:3' in l and l.endswith('after') for l in l1),
+      'ls -l shows the file times', l1)
+s1, s2, e2 = (guest_text(saved, '/tmp/' + n) for n in ('s1', 's2', 'e2'))
+check(s1[:2] == ['st=0', 'st=2'], 'settime: root sets it; junk is a usage error', s1)
+check(s2[:1] == ['st=1'] and any('only root' in l for l in e2),
+      'settime as apple is refused', s2 + e2)
+check(fsck_ok(saved), 'the volume is consistent with the times in it')
+
+# the volume's state: dirty from the mount, clean at sync, shutdown and bye
+disk = os.path.join(W, 'state.hdv')
+shutil.copyfile(IMAGE, disk)
+saved = os.path.join(W, 'state-after.hdv')
+st, sc = run(disk, '--save', saved, *steps('echo x >/root/y'))
+r = subprocess.run([A2M, 'fsck', saved], capture_output=True, text=True)
+check(r.returncode != 0 and 's_state=0' in r.stdout + r.stderr,
+      'never synced: the volume is dirty (the guest holds it mounted)')
+check(not any('WARNING' in l for l in sc), 'a clean volume mounts without a word', sc)
+st, sc = run(saved, *steps('ls /tmp'))
+check('WARNING: / was not unmounted cleanly' in sc,
+      'booting that dirty volume says so', sc)
+sane(st, sc, 'dirty mount')
+st, sc = run(disk, '--save', saved, *steps('echo x >/root/y; sync'))
+r = subprocess.run([A2M, 'fsck', saved], capture_output=True, text=True)
+check(r.returncode == 0, 'after sync: clean (%s)' % (r.stdout + r.stderr).strip()[-60:])
+st, sc = run(saved, *steps('ls /root'))
+check(not any('WARNING' in l for l in sc) and 'y' in sc, 'and it mounts without a word', sc)
+st, sc = run(disk, '--save', saved, '--on', PROMPT, 'echo x >/root/y; shutdown\\r',
+             '--until', 'safe to reset')
+r = subprocess.run([A2M, 'fsck', saved], capture_output=True, text=True)
+check(r.returncode == 0 and not any('WARNING' in l for l in sc),
+      'shutdown: halted with the volume clean', sc)
+st, sc = run(disk, '--reboot', '--settle', '150000000', '--on', PROMPT,
+             'echo x >/root/y; bye\\r', '--on', PROMPT, 'ls /root; echo E""ND1\\r',
+             '--until', 'END1')
+check(st['rebooted'] == '1' and 'y' in sc and not any('WARNING' in l for l in sc),
+      'bye: the card boots again and finds the volume clean', sc)
 
 print('options and shutdown')
 st, sc = run(os.path.join(W, 'cols40.hdv'), '--until', PROMPT)

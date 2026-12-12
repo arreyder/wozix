@@ -274,3 +274,69 @@ their password buffers (and the hash function its key) before they return.
   cycles); only what these tools hold is wiped.
 - The CPU harness checks the line with a modelled 6551 (`sim.c --ssc-in`:
   bytes in, carrier drop); a real adapter's DCD and break are MAME or hardware.
+
+## Root's way in, the keyboard first, the clock, the volume's state (A2-902)
+
+**Banks and file slots kept for root.** The kernel leaves `ROOT_RESV` (3) process
+banks free to uid 0: any other user is refused (`ENOMEM`) when the free list is
+that low, though it may still reclaim a bank a freed program holds. The top
+three of the 16 open-file slots (`OFT_COUNT-ROOT_RESV` and up) go to root alone
+(`ENFILE`). One routine, `PRC_RESV`, says what the caller may not take; one
+scan, `OFT_SCAN`, serves both slot allocators (it replaced two copies). The
+caller is `K_CURPID`'s uid, so a set-user-ID program counts as root. `resvtest`
+(root) starts a copy of itself that drops to uid 1000 and takes every bank and
+slot it is allowed (39 processes on the 64-bank harness), then, with all of it
+held, root spawns three processes, opens three files and makes a pipe. With
+`ROOT_RESV` 0 the same test fails on all three, and the user gets 42 processes.
+
+**A console wake runs first.** A process woken from a console or serial read
+(`TTY_RD_CHAN`..`SER_RD_CHAN`) is put at the *front* of the run queue
+(`RUNQ_PUSHF`), not behind every CPU hog; the wake-preempt that already ran it
+"next tick" then really does. `lattest` starts N processes that never block and
+times a typed line: with 6 hogs it is answered in 8,464 cycles (alone: 11,796);
+without the boost it was 144,180 for 3 hogs and 348,465 for 6, a quantum
+(about 66 ms) per hog.
+
+**The clock.** There was none: `pdos` returned no time, so every inode had time
+0. Now `settime YYYY-MM-DD[ HH:MM:SS]` (or Unix seconds; root only) and
+`timesync -s HOST` (RFC 868) set it. It is carried to the file layer as a
+SETATTR whose whole mask is `PD_SA_CLOCK` (0x80; the path is not looked at),
+which the kernel already passes through, so the kernel needed no new call.
+`pdos` keeps `clk_base = time - uptime` and adds the kernel's 60 Hz tick
+counter (`K_VBL_TICKS`) divided by 60 on every call but READ; the library's
+`mx_now` then stamps a new file or directory (atime, mtime, ctime), a write or
+truncate (mtime, ctime; a directory's with each entry added or removed), and a
+chmod or chown (ctime). `GET_TIME`, `CLOSE` and `FLUSH` refresh the Global Page
+at `$BF90` as ProDOS does, which is where `date` and `time()` read: `date`,
+`ls -l` and `stat` show the time of the last such call, to the minute. The
+clock is not kept across a boot (set it from `/etc/rc` with `timesync -s`).
+
+**The volume's state.** The mount marks the volume dirty (`s_state` 0) and it
+stays so: a call no longer marks it clean when it finishes. `sync` (the SDK's
+`sync()`, which was a no-op: a SETATTR with `PD_SA_SYNC`, 0x40, as its whole mask,
+for anyone), `bye` and `shutdown` (a CLOSE or FLUSH of all files) flush and
+write VALID back; the next
+change clears it again, once (`rw_mark_dirty` now does nothing on a volume that
+is already dirty, as its comment said it did, so a change costs one
+superblock write fewer than before). A volume left mounted - power off - is dirty at the next
+boot, which says `WARNING: / was not unmounted cleanly` under the `Mounted /`
+line (PD_MOUNT answers `E_DIRTY`, 0xDD, "mounted, but not clean"). Nothing
+repairs it: run `fsck`. a2minix's `fsck` reports the state; the host checks of
+a guest-written volume now accept that one finding.
+
+**What it does not do.**
+- The reserve is by uid 0, not a privilege: a set-user-ID program or a `su` to
+  root (A2-893's single uid) is root for it. The process table (48 slots) has no
+  reserve of its own: on a machine with more than 48 free banks a user can fill
+  the table; the harness's 64 banks run out first.
+- `touch`, `date` and `ls -l` have the minute the Global Page has; the library
+  stamps whole seconds (`a2minix stat` shows them). Times before 1970-07-14 are
+  taken to mean "no clock".
+- The kernel is full: 0 bytes spare under `$A7E8` (was 48). Bank 59 has 138
+  bytes free (was 241): the clock, `to_prodos` and the sync cost about 100 net
+  after dropping the 16-bit division helpers and `__mulsi3` from `to_prodos`.
+- The VFS bank's soft stack ($BC00-$BFFF) is nearly all used: `rm -r` reached
+  $BC0F (1,009 of 1,024 bytes) on this card, and the static worst case of the
+  call graph (`__bank59_run` 464, `mx_rmdir` 427, `rw_dir_remove` 78,
+  `rw_dir_write_ent` 40, `mx_write` 78 ...) is 1,183. This task added no frame
+  to that chain; it is a risk from A2-882 that is written down here.

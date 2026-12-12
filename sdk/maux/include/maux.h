@@ -45,6 +45,14 @@ struct maux_vsetattr {
     unsigned long mtime;  /* VSA_M_MTIME, seconds */
 };
 int maux_vsetattr(const struct maux_vsetattr *a);
+/* Set the system clock to Unix seconds (root only; the direct kernel's pdos
+ * takes it as a setattr with this as its whole mask and no file). */
+#define VSA_M_CLOCK 0x80
+int maux_settime(unsigned long secs);
+/* Flush the file layer and mark the volume clean (anyone; the same way, with
+ * VSA_M_SYNC as the whole mask). sync(2) is this. */
+#define VSA_M_SYNC 0x40
+int maux_syncfs(void);
 /* Cross-directory VFS rename (Bank-59 VFS_RENAME $0A). */
 int maux_vrename(const char *from, const char *to);
 /* VFS statfs (Bank-59 VFS_STATFS $10, SYS_VSTATFS 34): the mounted

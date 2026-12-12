@@ -161,6 +161,23 @@ int main(void)
     check(fmt_is(2208988800UL + 1767225600UL, 1, "2026-01-01 00:00:00 UTC"), "RFC 868 2026");
     check(lan_format_unix(2208988799UL, 1, host, sizeof host) == -1, "RFC 868 pre-1970 rejected");
 
+    /* settime's parser: digits, or a UTC civil date */
+    {
+        unsigned long u = 0;
+
+        check(lan_parse_unix("1767225600", &u) == 0 && u == 1767225600UL, "parse digits");
+        check(lan_parse_unix("2026-01-01 00:00:00", &u) == 0 && u == 1767225600UL, "parse 2026-01-01");
+        check(lan_parse_unix("2026-12-11T19:30:05", &u) == 0 && u == 1797017405UL, "parse with a T");
+        check(lan_parse_unix("1970-01-01", &u) == 0 && u == 0, "parse a date alone");
+        check(lan_parse_unix("2024-02-29 23:59:59", &u) == 0 && u == 1709251199UL, "parse a leap day");
+        check(lan_parse_unix("2026-13-01", &u) == -1 && lan_parse_unix("2026-01", &u) == -1 &&
+              lan_parse_unix("junk", &u) == -1 && lan_parse_unix("", &u) == -1 &&
+              lan_parse_unix("2026-01-01 25:00:00", &u) == -1 && lan_parse_unix("1969-12-31", &u) == -1,
+              "parse refuses what is not a time");
+        check(lan_format_unix(1797017405UL, 0, host, sizeof host) == 0 &&
+              strcmp(host, "2026-12-11 19:30:05 UTC") == 0, "format agrees with parse");
+    }
+
     /* SNTP build/parse roundtrip + fixed packet */
     lan_sntp_build(pkt, 0x12345678UL);
     check(pkt[0] == 0x1B, "SNTP client mode byte 0x1B");

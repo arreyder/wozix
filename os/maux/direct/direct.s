@@ -473,8 +473,11 @@ vfs_mount:
         stz K_CURBANK
         jsr dv_send
         lda dv_err
+        beq :+
+        cmp #$DD                ; mounted, but the volume was not clean (A2-902)
         bne no_root_far
-        rts
+        sta blocks+3            ; the boot log says so
+:       rts
 no_root_far:
         jmp no_root
 
@@ -688,7 +691,10 @@ build:
         jsr number
         say m_kibnl
         ok m_root
-        ok m_cons
+        lda blocks+3
+        beq :+
+        say m_dirty
+:       ok m_cons
         lda bi+BI_COLS
         ldx #0
         jsr number
@@ -874,6 +880,7 @@ m_unit:   .byte " unit ", 0
 m_comma:  .byte ", ", 0
 m_kibnl:  .byte " KiB", $0D, 0
 m_root:   .byte "Mounted / (minix v2, read-write)", $0D, 0
+m_dirty:  .byte "WARNING: / was not unmounted cleanly", $0D, 0
 m_cons:   .byte "Console: ", 0
 m_colsw:  .byte " columns", $0D, 0
 m_serial: .byte "Serial: slot 2 6551, RTS/CTS in interrupt mode", $0D, 0

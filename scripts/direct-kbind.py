@@ -2,7 +2,7 @@
 """direct-kbind.py LISTING OUT [HEADER] -- the kernel symbols os/maux/direct/direct.s
 binds to, as a ca65 include (A2-879); with HEADER, the few addresses pdos.c
 reads and writes in Main (the set-user-ID cell, the open intent, the loader's parameter
-list), as a C header (A2-893)."""
+list, the tick counter), as a C header (A2-893)."""
 import re
 import sys
 
@@ -27,7 +27,8 @@ if len(sys.argv) > 3:
     # name in the C header: symbol in the kernel listing
     PD = [('KB_SUID', 'K_SUID'), ('KB_ROI', 'PRC_ROI'),
           ('KB_LOADER', 'PML_OPN_PARMS'), ('KB_OFTF_RO', 'OFTF_RO'),
-          ('KB_OFTF_AP', 'OFTF_AP'), ('KB_XGFI', 'K_XGFI')]
+          ('KB_OFTF_AP', 'OFTF_AP'), ('KB_XGFI', 'K_XGFI'),
+          ('KB_TICKS', 'K_VBL_TICKS')]
     val = {}
     for kb, n in PD:
         m = re.search(r'^\s+' + n + r'\s+=\s+(\$[0-9A-Fa-f]+)\s*$', text, re.M)

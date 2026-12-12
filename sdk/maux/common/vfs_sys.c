@@ -76,6 +76,28 @@ int maux_vsetattr(const struct maux_vsetattr *a)
     return e ? maux_fail(e) : 0;
 }
 
+int maux_settime(unsigned long secs)
+{
+    struct maux_vsetattr a;
+
+    a.path = "/";
+    a.mask = VSA_M_CLOCK;
+    a.mode = a.uid = a.gid = 0;
+    a.mtime = secs;
+    return maux_vsetattr(&a);
+}
+
+int maux_syncfs(void)
+{
+    struct maux_vsetattr a;
+
+    a.path = "/";
+    a.mask = VSA_M_SYNC;
+    a.mode = a.uid = a.gid = 0;
+    a.mtime = 0;
+    return maux_vsetattr(&a);
+}
+
 int maux_vrename(const char *from, const char *to)
 {
     unsigned char blk[VRN_BLOCK_LEN];

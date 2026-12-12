@@ -1,6 +1,7 @@
 /* timesync -- RFC 868 time client (and SNTP query builder) for maux.
  *
- *   timesync [-p port] <host>        RFC 868 Time Protocol over TCP (default 37)
+ *   timesync [-s] [-p port] <host>   RFC 868 Time Protocol over TCP (default 37);
+ *                                    -s sets the system clock to it (root)
  *   timesync --sntp-query <host>     print a 48-byte SNTP client request (hex)
  *
  * RFC 868 returns 4 big-endian bytes = seconds since 1900-01-01 UTC; it works
@@ -11,6 +12,7 @@
  * to set the maux clock from /etc/rc; maux has no RT clock syscall to call.
  */
 #include <errno.h>
+#include <maux.h>
 #include <net.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,14 +24,14 @@
 
 static void usage(void)
 {
-    fprintf(stderr, "usage: timesync [-p port] <host>\n"
+    fprintf(stderr, "usage: timesync [-s] [-p port] <host>\n"
                     "       timesync --sntp-query <host>\n");
 }
 
 int main(int argc, char *argv[])
 {
     const char *host = 0;
-    int port = 37, want_sntp = 0, i;
+    int port = 37, want_sntp = 0, set = 0, i;
     char spec[LAN_HOST_MAX + 16], out[40];
     unsigned char buf[48];
 
@@ -37,6 +39,8 @@ int main(int argc, char *argv[])
         char *a = argv[i];
         if (strcmp(a, "--sntp-query") == 0)
             want_sntp = 1;
+        else if (strcmp(a, "-s") == 0)
+            set = 1;
         else if (strcmp(a, "-p") == 0 && i + 1 < argc)
             port = atoi(argv[++i]);
         else if (a[0] == '-' && a[1] != '\0') {
@@ -99,6 +103,10 @@ int main(int argc, char *argv[])
             return 1;
         }
         printf("%s\n", out);
+        if (set && maux_settime(secs1900 - RFC868_1970_1900) != 0) {
+            fprintf(stderr, "timesync: cannot set the clock (%s)\n", strerror(errno));
+            return 1;
+        }
     }
     return 0;
 }

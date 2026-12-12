@@ -269,6 +269,61 @@ static inline int lan_format_unix(unsigned long secs, int from1900, char *out, u
     return 0;
 }
 
+/* Days since 1970-01-01 of a civil date (the inverse of lan_civil_from_days). */
+static inline long lan_days_from_civil(long y, unsigned m, unsigned d)
+{
+    long era, yoe, doy, doe;
+
+    y -= m <= 2;
+    era = (y >= 0 ? y : y - 399) / 400;
+    yoe = y - era * 400;
+    doy = (153 * (long)(m > 2 ? m - 3 : m + 9) + 2) / 5 + (long)d - 1;
+    doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097L + doe - 719468L;
+}
+
+/* A time for settime: Unix seconds as digits, or "YYYY-MM-DD HH:MM:SS" (UTC,
+ * the T of ISO 8601 for the space, the time optional). 0 and *out, or -1. */
+static inline int lan_parse_unix(const char *s, unsigned long *out)
+{
+    long v[6] = {0, 0, 0, 0, 0, 0};
+    int n = 0, k;
+    const char *p = s;
+    unsigned long u = 0;
+
+    if (!*p)
+        return -1;
+    for (k = 0; p[k] >= '0' && p[k] <= '9'; ++k)
+        u = u * 10 + (unsigned long)(p[k] - '0');
+    if (!p[k]) {                              /* all digits */
+        *out = u;
+        return k ? 0 : -1;
+    }
+    while (n < 6) {
+        int digits = 0;
+        v[n] = 0;
+        while (*p >= '0' && *p <= '9') {
+            v[n] = v[n] * 10 + (*p++ - '0');
+            ++digits;
+        }
+        if (!digits)
+            return -1;
+        ++n;
+        if (!*p)
+            break;
+        if (!((n < 3 && *p == '-') || (n == 3 && (*p == ' ' || *p == 'T')) ||
+              (n > 3 && *p == ':')))
+            return -1;
+        ++p;
+    }
+    if (*p || (n != 3 && n != 6) || v[1] < 1 || v[1] > 12 || v[2] < 1 || v[2] > 31 ||
+        v[3] > 23 || v[4] > 59 || v[5] > 60 || v[0] < 1970)
+        return -1;
+    *out = (unsigned long)lan_days_from_civil(v[0], (unsigned)v[1], (unsigned)v[2]) * 86400UL +
+           (unsigned long)(v[3] * 3600 + v[4] * 60 + v[5]);
+    return 0;
+}
+
 /* SNTP/NTP 48-byte request builder + transmit-timestamp parser (RFC 5905).
  * Ready for the future Uthernet II UDP/123 path; timesync uses RFC 868 (TCP/37)
  * today because the maux gateway is TCP-only. */
