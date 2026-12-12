@@ -16,8 +16,15 @@ Three inputs, all written by test-a2xterm-mame.sh:
   <netgw.log>               a2netgw -v: `conn N tcp://HOST:PORT` proves the
                             gateway opened the destination the guest asked
                             for, and no `denied by policy` may appear.
+  <tee.log>                 a2xterm-serial-tee.py's hex log of the wire, one
+                            direction per line: `>` is the guest's frames on
+                            their way to the gateway, `<` the gateway's
+                            replies.  The guest must have put bytes on the
+                            line at all -- that is what separates "the guest
+                            never transmitted" from "the gateway never
+                            answered".
 
-    check-a2921-captures.py <rundir> <mock.json> <netgw.log>
+    check-a2921-captures.py <rundir> <mock.json> <netgw.log> [tee.log]
 """
 import glob
 import json
@@ -40,6 +47,7 @@ def main():
     rundir = sys.argv[1] if len(sys.argv) > 1 else "."
     mock_path = sys.argv[2] if len(sys.argv) > 2 else ""
     netgw_path = sys.argv[3] if len(sys.argv) > 3 else ""
+    tee_path = sys.argv[4] if len(sys.argv) > 4 else ""
     files = sorted(glob.glob(os.path.join(rundir, "snaps", "*.txt")))
     if not files:
         print("  FAIL no captures under %s/snaps" % rundir)
@@ -198,6 +206,29 @@ def main():
             bad("a2netgw log is empty")
     else:
         bad("no a2netgw log at %s" % netgw_path)
+
+    # --- 5. the wire witness ------------------------------------------------
+    if tee_path and os.path.exists(tee_path):
+        tx = rx = 0
+        for line in open(tee_path, errors="replace"):
+            m = re.match(r"([<>]) ([0-9a-f]{4})  ((?:[0-9a-f]{2} ?)+?)  ", line)
+            if not m:
+                continue
+            n = len(m.group(3).split())
+            if m.group(1) == ">":
+                tx += n
+            else:
+                rx += n
+        if tx:
+            ok("the guest put %d bytes on the wire (tee log)" % tx)
+        else:
+            bad("the guest never transmitted (tee log has no '>' bytes)")
+        if rx:
+            ok("the gateway answered %d bytes (tee log)" % rx)
+        else:
+            bad("the gateway never answered on the wire")
+    else:
+        note("no tee log at %s" % tee_path)
 
     print("== A2-921 scorecard: %d checks failed ==" % bad_n)
     return 1 if bad_n else 0

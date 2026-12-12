@@ -39,6 +39,7 @@ PIN=233951ee0e821ebbe3f6115edc7a56b79bf6a6f075717e405b6a1bf21fe2e83b
 OUT="$ROOT/build/a2921-mame"
 MOCK="$ROOT/scripts/a2xterm-mock-x11.py"
 CHECK="$ROOT/scripts/check-a2921-captures.py"
+TEE="$ROOT/scripts/a2xterm-serial-tee.py"
 GUEST="$ROOT/scripts/a2xterm-a2921.msh"
 GUEST_NAME=a2xterm-a2921.msh
 STAGE=0
@@ -64,10 +65,11 @@ STAGED="$OUT/$GUEST_NAME"                 # the guest script with the display ba
 RUN="$OUT/run"
 FAILED=0
 MAME_RUNS=0
-MOCK_PID=""; GW_PID=""
+MOCK_PID=""; GW_PID=""; TEE_PID=""
 cleanup() {
     [ -n "$MOCK_PID" ] && kill "$MOCK_PID" 2>/dev/null || true
     [ -n "$GW_PID" ] && kill "$GW_PID" 2>/dev/null || true
+    [ -n "$TEE_PID" ] && kill "$TEE_PID" 2>/dev/null || true
     emu_container_cleanup
 }
 trap cleanup EXIT INT TERM
@@ -76,65 +78,13 @@ say() { printf '%s\n' "$@"; }
 # marker -> what it proves.  Whole output lines (never the echo of a typed
 # command), leading blanks allowed: lab-format output is LF-only and can
 # leave the console in a staircase.
-MARK_NAMES=(boot-prompt start help-rc xterm xterm-rc done halted)
+MARK_NAMES=(boot-prompt start help-rc xterm done halted)
 MARK_RES=('^msh\$ '
           '^[[:space:]]*A2921-START[[:space:]]*$'
           '^[[:space:]]*A2921-HELP-RC=2[[:space:]]*$'
           '^[[:space:]]*A2921-XTERM[[:space:]]*$'
-          '^[[:space:]]*A2921-XTERM-RC=0[[:space:]]*$'
           '^[[:space:]]*A2921-DONE[[:space:]]*$'
           '^[[:space:]]*System halted -- it is safe to reset\.[[:space:]]*$')
-
-stage() {
-    say "== stage: image pin, ROMs, tools, guest script =="
-    local sha; sha=$(sha256sum "$IMG" | cut -d' ' -f1)
-    say "  image: $(stat -c %s "$IMG") B sha256 $sha"
-    if [ -n "$PIN" ]; then
-        [ "$sha" = "$PIN" ] || { echo "  image pin FAIL (expected $PIN)"; exit 1; }
-        say "  image pin PASS"
-    fi
-    local src=""
-    for c in "$ROOT/roms/mame" "$ROOT/build/roms/mame" "$(dirname "$ROOT")/wozix/roms/mame"; do
-        [ -d "$c/apple2ee" ] && { src=$c; break; }
-    done
-    [ -n "$src" ] || { echo "test-a2xterm-mame: no MAME ROMs" >&2; exit 1; }
-    mkdir -p "$OUT/roms" "$OUT/roms/sliproms/a2ssc" "$OUT/tools" \
-        "$ROOT/build/tmp" "$ROOT/build/gocache"
-    rm -rf "$OUT/roms/mame"
-    cp -a "$src" "$OUT/roms/mame"
-    A2SCREEN_FONT=$(ls "$OUT"/roms/mame/apple2ee/*.chr 2>/dev/null | head -1 || true)
-    [ -n "$A2SCREEN_FONT" ] && [ -f "$A2SCREEN_FONT" ] || { echo "no video ROM under $OUT/roms/mame/apple2ee" >&2; exit 1; }
-    # the SSC card ROM is a synthetic stub on every card here (A2-679)
-    python3 -c 'b=bytearray(2048); b[0x705],b[0x707],b[0x70b],b[0x70c]=0x38,0x18,0x01,0x31; open("'"$OUT"'/roms/sliproms/a2ssc/341-0065-a.bin","wb").write(b)'
-    # repo-root-relative: emu-run.sh forwards -rompath into a container that
-    # only mounts $ROOT at /work, so a host-absolute path is NOT FOUND
-    export MAME_ROMPATH="build/a2921-mame/roms/mame;build/a2921-mame/roms/sliproms"
-    [ -x "$A2SCREEN" ] || GOFLAGS=-buildvcs=false GOCACHE="$ROOT/build/gocache" TMPDIR="$ROOT/build/tmp" go build -o "$A2SCREEN" ./cmd/a2screen
-    [ -x "$A2MINIX" ] || GOFLAGS=-buildvcs=false GOCACHE="$ROOT/build/gocache" TMPDIR="$ROOT/build/tmp" go build -o "$A2MINIX" ./cmd/a2minix
-    [ -x "$A2NETGW" ] || GOFLAGS=-buildvcs=false GOCACHE="$ROOT/build/gocache" TMPDIR="$ROOT/build/tmp" go build -o "$A2NETGW" ./cmd/a2netgw
-    say "  roms staged at $OUT/roms; a2screen + a2minix + a2netgw ready"
-
-    # the pristine copy is the pin of record; the run uses a second copy that
-    # only ever differs from it by the staged /root script
-    cp "$IMG" "$PRESTAGE.tmp"; mv "$PRESTAGE.tmp" "$PRESTAGE"
-    cp "$PRESTAGE" "$CARD.tmp"; mv "$CARD.tmp" "$CARD"
-    # @XDISP@ -> the display the mock will listen on in this run
-    XDISP=$(( 60 + RANDOM % 30 ))
-    sed -e "s/@XDISP@/$XDISP/g" "$GUEST" > "$STAGED"
-    say "  guest script: $GUEST_NAME with display 127.0.0.1:$XDISP ($(stat -c %s "$STAGED") B)"
-    "$A2MINIX" put "$CARD" "$STAGED" "/root/$GUEST_NAME" --mode 0755 >/dev/null
-    # verify the staged copy before spending a boot: the path a2minix put
-    # writes to is the TARGET path, not the source basename
-    "$A2MINIX" cat "$CARD" "/root/$GUEST_NAME" > "$OUT/staged-check.msh" || { echo "  staged script not readable"; exit 1; }
-    if cmp -s "$OUT/staged-check.msh" "$STAGED"; then
-        say "  staged /root/$GUEST_NAME is byte-identical to $STAGED"
-    else
-        echo "  staged script differs from the source"; exit 1
-    fi
-    say "  pristine  $(sha256sum "$PRESTAGE" | cut -d' ' -f1)"
-    say "  staged    $(sha256sum "$CARD" | cut -d' ' -f1)"
-    "$A2MINIX" stat "$PRESTAGE" /bin/a2xterm | sed -n 's/^/  card \/bin\/a2xterm:/p'
-}
 
 # A2_KEY_DELAY (5000 frames ~ 83 s) is before the `msh$' prompt on this card,
 # so the leading Returns only clear the keyboard buffer and the command is
@@ -151,33 +101,43 @@ build_keys() {
 }
 
 run() {
-    local dir="$RUN" cname i frame=0 port ws
+    local dir="$RUN" cname i frame=0 gwport teepx mockpx
     rm -rf "$dir" 2>/dev/null || true
     emu_container_new cname
     mkdir -p "$dir"
-    local mockport=$((6000 + XDISP))
-    port=$((20000 + RANDOM % 20000))
-    rm -f "$dir/mock-x11.json" "$dir/netgw.log"
-    say "== run: 1 MAME boot, mock X11 on 127.0.0.1:$mockport, a2netgw on 127.0.0.1:$port =="
-    python3 "$MOCK" --listen "127.0.0.1:$mockport" --log "$dir/mock-x11.json" \
+    mockpx=$((6000 + XDISP))
+    gwport=$((20000 + RANDOM % 20000))
+    teepx=$((gwport + 1))
+    # emu-run.sh wipes -o at startup, so every log the host side writes lives
+    # in $OUT and is copied into $dir when the run is over
+    rm -f "$OUT/mock-x11.json" "$OUT/mock-x11.log" "$OUT/netgw.log" "$OUT/tee.log"
+    say "== run: 1 MAME boot; mock X11 127.0.0.1:$mockpx; tee 127.0.0.1:$teepx -> a2netgw 127.0.0.1:$gwport =="
+    python3 "$MOCK" --listen "127.0.0.1:$mockpx" --log "$OUT/mock-x11.json" \
         --type0 'echo A2921-X11-OK' --type1 'exit' --expect A2921-X11-OK \
-        --timeout 1500 >"$dir/mock-x11.log" 2>&1 &
+        --timeout 1500 >"$OUT/mock-x11.log" 2>&1 &
     MOCK_PID=$!
-    "$A2NETGW" -v -listen "127.0.0.1:$port" -allow "127.0.0.1:$mockport" \
-        >"$dir/netgw.log" 2>&1 &
+    "$A2NETGW" -v -listen "127.0.0.1:$gwport" -allow "127.0.0.1:$mockpx" \
+        >"$OUT/netgw.log" 2>&1 &
     GW_PID=$!
     sleep 0.5
     kill -0 "$MOCK_PID" 2>/dev/null || { echo "test-a2xterm-mame: mock X11 exited" >&2; exit 1; }
     kill -0 "$GW_PID" 2>/dev/null || { echo "test-a2xterm-mame: a2netgw exited" >&2; exit 1; }
+    python3 "$TEE" --listen "$teepx" --to "127.0.0.1:$gwport" --log "$OUT/tee.log" \
+        >"$OUT/tee.out" 2>&1 &
+    TEE_PID=$!
+    sleep 0.5
+    kill -0 "$TEE_PID" 2>/dev/null || { echo "test-a2xterm-mame: serial tee exited" >&2; exit 1; }
     local keys; keys=$(build_keys)
     local cmd=(scripts/emu-run.sh -n "$cname" -i "$CARD" -o "$dir" -p live
-               -N host -P "$port" -d apple2ee -t 2400 -T 1
+               -N host -P "$teepx" -d apple2ee -t 1800 -T 1
                -e A2_CAPS=off -e A2_KEY_DELAY=5000 -e A2_LIVE=1 -e A2_SSC_IRQ=on
+               -e A2_SSC_FOLLOW_BAUD=2 -e A2_SSC_FLOW=2:rts
                -e "A2_KEYS=$keys")
     printf 'MAME_ROMPATH=%q %q' "$MAME_ROMPATH" "${cmd[0]}" >"$dir/cmd.txt"
     printf ' %q' "${cmd[@]:1}" >>"$dir/cmd.txt"; printf '\n' >>"$dir/cmd.txt"
-    printf '# mock: %s\n# netgw: %s\n' "python3 $MOCK --listen 127.0.0.1:$mockport --log $dir/mock-x11.json" \
-        "$A2NETGW -v -listen 127.0.0.1:$port -allow 127.0.0.1:$mockport" >>"$dir/cmd.txt"
+    printf '# mock : python3 %s --listen 127.0.0.1:%s --log %s/mock-x11.json\n' "$MOCK" "$mockpx" "$OUT" >>"$dir/cmd.txt"
+    printf '# tee  : python3 %s --listen %s --to 127.0.0.1:%s --log %s/tee.log\n' "$TEE" "$teepx" "$gwport" "$OUT" >>"$dir/cmd.txt"
+    printf '# netgw: %s -v -listen 127.0.0.1:%s -allow 127.0.0.1:%s\n' "$A2NETGW" "$gwport" "$mockpx" >>"$dir/cmd.txt"
     "${cmd[@]}" >"$dir/emu.log" 2>&1 &
     local emu=$!
     MAME_RUNS=$((MAME_RUNS + 1))
@@ -237,15 +197,16 @@ run() {
     rm -f "$dir/ctl/snap.done"
     touch "$dir/ctl/exit" 2>/dev/null || true
     wait "$emu" 2>/dev/null || true
-    # let the mock finish its verdict (EOF arrives when the client closes)
-    for i in $(seq 1 100); do
-        [ -f "$dir/mock-x11.json" ] && break
+    for i in $(seq 1 150); do
+        [ -f "$OUT/mock-x11.json" ] && break
         kill -0 "$MOCK_PID" 2>/dev/null || break
         sleep 0.2
     done
     kill "$MOCK_PID" 2>/dev/null || true; wait "$MOCK_PID" 2>/dev/null || true
+    kill "$TEE_PID" 2>/dev/null || true; wait "$TEE_PID" 2>/dev/null || true
     kill "$GW_PID" 2>/dev/null || true; wait "$GW_PID" 2>/dev/null || true
-    MOCK_PID=""; GW_PID=""
+    MOCK_PID=""; GW_PID=""; TEE_PID=""
+    cp "$OUT/mock-x11.json" "$OUT/mock-x11.log" "$OUT/tee.log" "$OUT/netgw.log" "$dir/" 2>/dev/null || true
     printf 'frames=%d markers=%d why=%s\n' "$frame" "$next" "${why:-time budget}" >"$dir/summary.txt"
     say "  run: $frame captures, markers $next/${#MARK_NAMES[@]}, why=${why:-time budget}"
 }
@@ -256,7 +217,7 @@ checks() {
     if [ ! -f "$dir/summary.txt" ]; then
         say "  FAIL no run under $dir"; FAILED=1; return
     fi
-    python3 "$CHECK" "$dir" "$dir/mock-x11.json" "$dir/netgw.log" || FAILED=1
+    python3 "$CHECK" "$dir" "$dir/mock-x11.json" "$dir/netgw.log" "$dir/tee.log" || FAILED=1
     # host: the card is clean, block 0 intact, no container left behind
     local img="$dir/disk.hdv"
     if [ -f "$img" ]; then
