@@ -293,7 +293,8 @@ post() {
     else
         say "  no post-run card"; FAILED=1
     fi
-    local left; left=$(docker ps -aq --filter ancestor=apple2-lab:dev | wc -l)
+    # only this run's containers (emu-container.sh): an image-wide count is other agents' boots too
+    local left; left=$(emu_container_left)
     say "  lab containers: $left"
     [ "$left" = 0 ] || FAILED=1
 }
