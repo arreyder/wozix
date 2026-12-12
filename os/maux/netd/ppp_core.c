@@ -24,6 +24,7 @@ static uint32_t rd32(const unsigned char *p)
 
 /* ---- FCS-16 ---- */
 
+#ifndef A2_CHECKSUM_ASM
 uint16_t ppp_fcs16(uint16_t fcs, const unsigned char *p, int len)
 {
     int i;
@@ -35,6 +36,8 @@ uint16_t ppp_fcs16(uint16_t fcs, const unsigned char *p, int len)
     }
     return fcs;
 }
+#endif
+
 
 int ppp_fcs_good(const unsigned char *body, int len)
 {

@@ -53,6 +53,14 @@ The lab tools parse and write plain `LF` text; `msh` redirections and the
 release tools use maux text (high bit, `CR`). So `cat` of a lab config file
 (`/etc/passwd`, `rc.conf`) shows without carriage returns.
 
+The checkout-local `scripts/play-maux.sh minix-root` accepts `--netgw`,
+`--slip` or `--ppp`. The gateway permits LAN and Internet destinations.
+For SLIP, start `service netd start` at the prompt. For PPP, start
+`pppnetd -b 9600 -t &`. The card keeps both daemons off by default and
+provides `/var/run` for their state. The launcher uses a scratch card and
+`--keep` preserves it. HOST checks cover wiring and contents. MAME
+qualification of these network modes remains open.
+
 ## Memory
 
 | where | what |

@@ -341,13 +341,13 @@ $(BIN)/maux-llvm/xsysmon.bin: apps/maux/xsysmon.c $(MAUX_APP_HDRS) os/maux/x11/x
 	$(MAUX_LLVM) -Os -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/xsysmon.c $(X11_SRC)
 # A2-663: netd links Batch A's cores directly (they are not in the SDK).
 $(BIN)/maux-llvm/netd.bin: apps/maux/netd.c $(MAUX_APP_HDRS) $(MAUX_NETD_HDRS) \
-    os/maux/netd/slip_crc.c os/maux/netd/vjhc.c os/maux/netd/ipv4_core.c \
+    os/maux/netd/slip_crc.c os/maux/netd/vjhc.c os/maux/netd/ipv4_core.c os/maux/netd/checksum65.s \
     $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 # A2-723: NETD_NO_TCP keeps this TU on the pre-A2-715 netd_req layout
 # (payload[256], no tag) so netd.bin stays byte-identical to the EMU pin.
-	$(MAUX_LLVM) -Os -DNETD_NO_TCP -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/netd.c \
-	    os/maux/netd/slip_crc.c os/maux/netd/vjhc.c os/maux/netd/ipv4_core.c
+	$(MAUX_LLVM) -Os -DA2_CHECKSUM_ASM -DNETD_NO_TCP -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/netd.c \
+	    os/maux/netd/slip_crc.c os/maux/netd/vjhc.c os/maux/netd/ipv4_core.c os/maux/netd/checksum65.s
 # A2-715: native PPP+TCP file-IPC daemon (PPP core + TCP core + IPv4 + VJHC;
 # no slip_crc). Same single-bank link as netd.bin above. Slim 65C02 build
 # (A2-720): -Oz with TCP_MAX_CONNS=1/-DTCP_TX_FLIGHT=64/-DTCP_RX_RING=128,
@@ -359,12 +359,12 @@ $(BIN)/maux-llvm/netd.bin: apps/maux/netd.c $(MAUX_APP_HDRS) $(MAUX_NETD_HDRS) \
 # (2,473 B spare at A2-720). The HOST_SIM e2e compiles the same defines.
 $(BIN)/maux-llvm/pppnetd.bin: apps/maux/pppnetd.c $(MAUX_APP_HDRS) $(MAUX_NETD_HDRS) \
     os/maux/netd/ppp_core.c os/maux/netd/tcp_core.c os/maux/netd/ipv4_core.c \
-    os/maux/netd/vjhc.c \
+    os/maux/netd/vjhc.c os/maux/netd/checksum65.s \
     $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
-	$(MAUX_LLVM) -Oz -DTCP_MAX_CONNS=1 -DTCP_TX_FLIGHT=64 -DTCP_RX_RING=128 -DPPPNETD_NO_VJHC -DTCP_CLIENT_ONLY -DPPP_SLIM -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/pppnetd.c \
+	$(MAUX_LLVM) -Oz -DA2_CHECKSUM_ASM -DTCP_MAX_CONNS=1 -DTCP_TX_FLIGHT=64 -DTCP_RX_RING=128 -DPPPNETD_NO_VJHC -DTCP_CLIENT_ONLY -DPPP_SLIM -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/pppnetd.c \
 	    os/maux/netd/ppp_core.c os/maux/netd/tcp_core.c os/maux/netd/ipv4_core.c \
-	    os/maux/netd/vjhc.c
+	    os/maux/netd/vjhc.c os/maux/netd/checksum65.s
 # A2-677: the live link dashboard formats through tinyfmt.h only, so it links
 # with MAUX_NOSTDIO=1 and no printf; -Oz keeps it well under the $0800-$BE00
 # user window.
