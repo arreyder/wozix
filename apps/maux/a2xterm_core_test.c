@@ -1,5 +1,6 @@
 #include <assert.h>
 #include <stdio.h>
+#include <unistd.h>
 #include "a2xterm_core.h"
 #include "../../os/maux/x11/x11_proto.h"
 static struct xt_grid g;
@@ -18,6 +19,18 @@ int main(void) {
  feed("\033[1;1H\033[99A\033[99D");
  assert(g.x==0 && g.y==0);
  assert(key(38,0)=='a' && key(38,1)=='A' && key(38,4)==1 && key(36,0)==10);
+ {
+ unsigned char event[32]={0}, input=0;
+ struct x11_event e;
+ int fds[2];
+ event[0]=X11_EV_KeyPress; event[1]=38;
+ assert(x11_decode_event(event,sizeof event,&e)==X11_EV_KeyPress);
+ assert(pipe(fds)==0);
+ input=(unsigned char)key(e.detail,e.state);
+ assert(write(fds[1],&input,1)==1); input=0;
+ assert(read(fds[0],&input,1)==1 && input=='a');
+ close(fds[0]); close(fds[1]);
+ }
  {
  unsigned char req[128]; uint32_t v[2]={0, X11_EV_MASK_Exposure|X11_EV_MASK_KeyPress};
  short rect[4]={0,0,640,384}; int n;
