@@ -139,7 +139,6 @@ def synthetic(rd, irqs=1234, overruns=0, drops=0, extra_msh=False, corrupt=False
         "MINIX2-inodes Inodes IUsed IFree IUse%",
         prompt_dfi,
         "msh$ msh /root/soak-a2925-p3.msh",
-        "NET-BEGIN",
         "PING 127.0.0.1", "64 bytes: seq=1 time=1 ms", "64 bytes: seq=2 time=1 ms",
         "PING-RC=0", "HTTP1-RC=0",
         "DL1-CK=%d %d /tmp/dl1" % dl,
@@ -163,7 +162,8 @@ def synthetic(rd, irqs=1234, overruns=0, drops=0, extra_msh=False, corrupt=False
     write(rd, "transcript.txt", "\n".join(tr) + "\n")
     write(rd, "netgw.log",
           "".join("2026/12/12 00:00:0%d serve req: pid 3 seq %d cmd O conn 1 reply_len 5 status 1\n"
-                  % (i, i) for i in range(6)))
+                  % (i, i) for i in range(5)) +
+          "2026/12/12 00:00:06 serve req: pid 3 seq 6 cmd R conn 1 reply_len 16 status 136\n")
     write(rd, "mock.log", "GET /a2925.bin 200 %d\n" % len(payload) * 2)
     write(rd, "summary.txt", "frames=2000 markers=14 why=all markers seen\n")
 

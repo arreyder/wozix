@@ -93,7 +93,7 @@ ORDER = [
     ("churn begin", r"^CHURN-BEGIN$"),
     ("churn created", r"^CHURN-CREATED=50$"),
     ("churn done", r"^CHURN-DONE$"),
-    ("net begin", r"^NET-BEGIN$"),
+    ("net ping", r"^PING 127\.0\.0\.1$"),
     ("net done", r"^NET-DONE$"),
     ("stack done", r"^STACK-DONE$"),
     ("telem done", r"^TELEM-DONE$"),
@@ -306,9 +306,13 @@ def main():
     reqs = re.findall(r"^.*serve req:.*status (\d+)$", netgw, re.M)
     sc.check(len(reqs) >= 4, "the gateway served the soak's requests",
              "%d requests" % len(reqs))
-    sc.check(reqs and all(s == "1" for s in reqs),
-             "every gateway request succeeded (status 1)",
-             ",".join(sorted(set(reqs))))
+    # 1 = success; 136 = StEOF, the normal end of a download's body.  Anything
+    # else (165 StInvalidDevspec, 167 StAccessDenied, 200 StConnRefused, ...)
+    # is a failure.
+    bad_reqs = sorted({s for s in reqs if s not in ("1", "136")})
+    sc.check(reqs and not bad_reqs,
+             "every gateway request succeeded (1, or 136 at end of body)",
+             ",".join(bad_reqs) if bad_reqs else "statuses=%s" % ",".join(sorted(set(reqs))))
     gets = re.findall(r"^GET /a2925\.bin 200 (\d+)$", mock, re.M)
     sc.check(len(gets) == 2, "the mock HTTP server served both downloads",
              "%d GETs" % len(gets))
