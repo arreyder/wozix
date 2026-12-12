@@ -1,0 +1,118 @@
+/* a2xterm prototype: remote X11 terminal with pipe-connected msh. */
+#ifdef A2XTERM_HOST
+#include "../../scripts/a2xterm-host/shim.h"
+#else
+#include <maux.h>
+#include <net.h>
+#endif
+#include <stdio.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+#include "../../os/maux/x11/x11_client.h"
+#include "a2xterm_core.h"
+
+static struct xt_grid grid;
+static unsigned char req[128];
+static char row[XT_COLS+1];
+static char previous[XT_ROWS][XT_COLS];
+static int previous_cursor = -1, first_frame = 1;
+static uint16_t keymap[256][2];
+static unsigned cell_w,cell_h,font_ascent;
+
+static int send_req(struct x11_conn *c,int n) {
+    return n<0 || x11_send_buf(c,req,n)<0 ? -1:0;
+}
+static int draw(struct x11_conn *c,uint32_t w,uint32_t gc,uint32_t bg) {
+    int y, cursor=grid.view ? -1 : grid.y;
+    for(y=0;y<XT_ROWS;y++) {
+        const char *line=xt_line(&grid,y);
+        short r[4]={0,(short)(y*cell_h),(short)(XT_COLS*cell_w),(short)cell_h};
+        if(!first_frame && y!=cursor && y!=previous_cursor &&
+           !memcmp(previous[y],line,XT_COLS)) continue;
+        if(send_req(c,x11_req_poly_rectangle(req,sizeof req,w,bg,1,r,1))) return -1;
+        memcpy(row,line,XT_COLS); row[XT_COLS]=0;
+        if(send_req(c,x11_req_image_text8(req,sizeof req,w,gc,0,font_ascent+y*cell_h,row))) return -1;
+        memcpy(previous[y],line,XT_COLS);
+    }
+    first_frame=0; previous_cursor=cursor;
+    if(cursor>=0)
+        return send_req(c,x11_req_image_text8(req,sizeof req,w,gc,grid.x*cell_w,font_ascent+cursor*cell_h,"_"));
+    return 0;
+}
+
+int main(int argc,char **argv) {
+    struct x11_conn c; struct net_status st; struct x11_event ev;
+    uint32_t win,gc,bg,font,cw[2]; int to[2],from[2],pid,n,i,dirty=1,status;
+    char *av[4],err[128]; const char *display=0,*cmd=0;
+    for(i=1;i<argc;i++) {
+        if(!strcmp(argv[i],"-d") && i+1<argc) display=argv[++i];
+        else if(!strcmp(argv[i],"-e") && i+1<argc) cmd=argv[++i];
+        else {fputs("usage: a2xterm [-d display] [-e command]\n",stderr); return 2;}
+    }
+    if(x11_connect(&c,display,0,0,0,err,sizeof err)) {fprintf(stderr,"a2xterm: %s\n",err);return 1;}
+#ifdef A2XTERM_HOST
+    host_xfd=c.fd;
+#endif
+    font=x11_new_id(&c);
+    if(x11_keyboard_map(&c,keymap) || x11_fixed_font(&c,font,&cell_w,&cell_h,&font_ascent)) {
+        fputs("a2xterm: keyboard or fixed font query failed\n",stderr); x11_close(&c); return 1;
+    }
+    win=x11_new_id(&c);gc=x11_new_id(&c);bg=x11_new_id(&c);
+    cw[0]=c.setup.black_pixel;cw[1]=X11_EV_MASK_Exposure|X11_EV_MASK_KeyPress;
+    if(send_req(&c,x11_req_create_window(req,sizeof req,win,c.setup.root,10,10,XT_COLS*cell_w,XT_ROWS*cell_h,1,X11_CopyFromParent,0,X11_CW_BackPixel|X11_CW_EventMask,cw)) ||
+       send_req(&c,x11_req_create_gc(req,sizeof req,gc,win,X11_GC_Foreground|X11_GC_Background,c.setup.white_pixel,c.setup.black_pixel,1)) ||
+       send_req(&c,x11_req_create_gc(req,sizeof req,bg,win,X11_GC_Foreground,c.setup.black_pixel,0,1)) ||
+       send_req(&c,x11_req_change_gc(req,sizeof req,gc,X11_GC_Font,font)) ||
+       send_req(&c,x11_req_map_window(req,sizeof req,win))) {x11_close(&c);return 1;}
+    if(pipe(to)<0 || pipe(from)<0) {x11_close(&c);return 1;}
+    pid=fork();
+    if(pid<0) {x11_close(&c);return 1;}
+    if(!pid) {
+        dup2(to[0],0);dup2(from[1],1);dup2(from[1],2);
+        close(to[0]);close(to[1]);close(from[0]);close(from[1]);
+        #ifdef A2XTERM_HOST
+        av[0]="/bin/sh";
+#else
+        av[0]="/bin/msh";
+#endif
+        av[1]=cmd?"-c":"-i"; av[2]=(char *)cmd; av[3]=0;
+        execv(av[0],av);_exit(127);
+    }
+    close(to[0]);close(from[1]);xt_init(&grid);
+    for(;;) {
+        int ready=maux_poll(MAUX_POLL_FD(from[0]),(unsigned long)clock()+1UL);
+        if(ready<0) break;
+        if(ready>0) {
+            n=read(from[0],req,sizeof req);
+            if(n<=0) break;
+            grid.view=0;
+            for(i=0;i<n;i++) xt_feed(&grid,req[i]&127);
+            dirty=1;
+        }
+        if(net_status(&st)<0 || !st.connected) break;
+        if(st.avail>=32 && x11_read_event(&c,&ev,0)>0) {
+            if(ev.type==0) break;
+            if(ev.type==X11_EV_Expose) { first_frame=1; dirty=1; }
+            if(ev.type==X11_EV_KeyPress) {
+                unsigned sym=keymap[ev.detail][(ev.state&1)?1:0];
+                if(!sym) sym=keymap[ev.detail][0];
+                if(sym==0xff55 || sym==0xff56) {
+                    if(sym==0xff55 && grid.view<grid.count) grid.view++;
+                    if(sym==0xff56 && grid.view) grid.view--;
+                    dirty=1; continue;
+                }
+                {
+                    char out[3]; int len=xt_key(sym,ev.state,out);
+                    if(len && write(to[1],out,len)!=len) break;
+                }
+            }
+        }
+        if(dirty) { if(draw(&c,win,gc,bg)) break; dirty=0; }
+        (void)maux_poll(0,(unsigned long)clock()+1UL);
+    }
+    close(to[1]);close(from[0]);x11_close(&c);
+    (void)waitpid(pid,&status,0);
+    return 0;
+}

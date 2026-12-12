@@ -5,7 +5,9 @@
 #include <string.h>
 
 #ifdef X11_HOST
+#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
@@ -337,6 +339,55 @@ int x11_read_event(struct x11_conn *c, struct x11_event *ev, int timeout_ms)
         }
         return x11_decode_event(buf, X11_MAX_EVENT, ev) >= 0 ? 1 : -1;
     }
+}
+
+/* Setup-time replies are read before any events can be generated. */
+int x11_keyboard_map(struct x11_conn *c, uint16_t map[256][2])
+{
+    unsigned char q[8], h[32], word[4];
+    unsigned first, count, i, k, per;
+    uint32_t words;
+    memset(map, 0, 256u * 2u * sizeof(uint16_t));
+    if (c->setup.min_keycode > c->setup.max_keycode) return -1;
+    for (first=c->setup.min_keycode; first<=c->setup.max_keycode; first+=count) {
+        count=(unsigned)c->setup.max_keycode-first+1;
+        if(count>16) count=16;
+        memset(q,0,sizeof q); q[0]=101; q[2]=2; q[4]=(unsigned char)first; q[5]=(unsigned char)count;
+        if(x11_write(c,q,8)!=8 || read_full(c->fd,h,32,3000)!=32 || h[0]!=1) return -1;
+        per=h[1]; words=x11_get32(h+4);
+        if(!per || per>32 || words != (uint32_t)count*per) return -1;
+        for(i=0;i<count;i++) for(k=0;k<per;k++) {
+            uint32_t v;
+            if(read_full(c->fd,word,4,3000)!=4) return -1;
+            v=x11_get32(word);
+            if(k<2 && v<=0xffffu) map[first+i][k]=(uint16_t)v;
+        }
+    }
+    return 0;
+}
+
+int x11_fixed_font(struct x11_conn *c, uint32_t font, unsigned *width,
+                   unsigned *height, unsigned *ascent)
+{
+    unsigned char q[20], h[60];
+    uint32_t words;
+    int extra;
+    memset(q,0,sizeof q); q[0]=45; q[2]=4; x11_put32(q+4,font);
+    x11_put16(q+8,5); memcpy(q+12,"fixed",5);
+    /* "fixed" needs 8 padded bytes after the 12-byte OpenFont header. */
+    q[2]=5;
+    if(x11_write(c,q,20)!=20) return -1;
+    memset(q,0,8); q[0]=47; q[2]=2; x11_put32(q+4,font);
+    if(x11_write(c,q,8)!=8 || read_full(c->fd,h,60,3000)!=60 || h[0]!=1) return -1;
+    words=x11_get32(h+4);
+    if(words<7 || words>8000) return -1;
+    extra=(int)((words-7)*4);
+    if(extra && drain(c->fd,extra,3000)) return -1;
+    *width=x11_get16(h+12); *ascent=x11_get16(h+52);
+    *height=*ascent+x11_get16(h+54);
+    if(!*width || *width>32 || !*height || *height>64 ||
+       *ascent>*height || x11_get16(h+28)!=*width) return -1;
+    return 0;
 }
 
 void x11_close(struct x11_conn *c)

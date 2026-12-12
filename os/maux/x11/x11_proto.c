@@ -134,6 +134,7 @@ int x11_parse_setup(const unsigned char *p, int len, struct x11_setup *out,
     out->motion_buffer = (unsigned short)x11_get16(p + 20);
     out->vendor_len = (unsigned short)x11_get16(p + 24);
     out->max_request_len = (unsigned short)x11_get16(p + 26);
+    out->min_keycode = p[34]; out->max_keycode = p[35];
     out->nscreens = p[28];
     nformats = p[29];
     out->nformats = (unsigned char)nformats;

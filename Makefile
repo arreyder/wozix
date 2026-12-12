@@ -339,6 +339,10 @@ $(BIN)/maux-llvm/xsysmon.bin: apps/maux/xsysmon.c $(MAUX_APP_HDRS) os/maux/x11/x
     $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Os -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/xsysmon.c $(X11_SRC)
+$(BIN)/maux-llvm/a2xterm.bin: apps/maux/a2xterm.c apps/maux/a2xterm_core.h $(MAUX_APP_HDRS) os/maux/x11/x11_proto.h os/maux/x11/x11_client.h $(X11_SRC) \
+    $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	$(MAUX_LLVM) -Os -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/a2xterm.c $(X11_SRC)
 # A2-663: netd links Batch A's cores directly (they are not in the SDK).
 $(BIN)/maux-llvm/netd.bin: apps/maux/netd.c $(MAUX_APP_HDRS) $(MAUX_NETD_HDRS) \
     os/maux/netd/slip_crc.c os/maux/netd/vjhc.c os/maux/netd/ipv4_core.c \

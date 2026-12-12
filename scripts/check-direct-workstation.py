@@ -187,7 +187,7 @@ check(m and int(m[1]) - int(m[2]) == int(m[3]) == zfree,
 # A2-894: the lab tools plus halt and reboot, which the image builder adds as
 # hard links to shutdown and bye (one inode, two names each); A2-902 added
 # settime, resvtest and lattest.
-check('182' in [l.strip() for l in sc], '182 programs in /bin (180 tools + halt/reboot links)', sc)
+check('183' in [l.strip() for l in sc], '183 programs in /bin (181 tools + halt/reboot links)', sc)
 # A2-894: halt and reboot are hard links to shutdown and bye (one inode, two
 # names each), which is what makes /bin 170 rather than 168.
 rows = {}

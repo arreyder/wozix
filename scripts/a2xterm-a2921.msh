@@ -1,0 +1,30 @@
+# A2-921: a2xterm over a2netgw, staged at /root/a2xterm-a2921.msh and run as
+# `msh /root/a2xterm-a2921.msh` (the harness types that after the boot).
+#
+# @XDISP@ is replaced by test-a2xterm-mame.sh with the display number of the
+# mock X11 server it starts on the host; the guest never talks to it directly:
+# a2xterm -> x11_client -> net_open("tcp://127.0.0.1:6000+XDISP@") -> the
+# kernel's SYS_NET -> slot-2 6551 -> a2netgw, whose policy allows exactly that
+# one destination.  The mock types `echo A2921-X11-OK` and then `exit`, so the
+# child msh below is driven over X11, not over this console.
+#
+# What the console can see: the usage path (`-h` is not an option, so a2xterm
+# prints usage and exits 2), the binary's size, the exit code of the session
+# (0 = the client closed cleanly), and the kernel's own view of the SSC link
+# before and after -- netstat prints "inactive (no SSC initialized via
+# NETOP_INIT)", "unavailable (kernel error 0x..)" or the irq/overrun/drop
+# counters, and sscstat decodes the 6551.  Those two are the A2-921 wire
+# witnesses if the session fails.
+echo A2921-START
+a2xterm -h
+echo A2921-HELP-RC=$?
+ls -l /bin/a2xterm
+echo A2921-PRE
+netstat
+echo A2921-XTERM
+a2xterm -d 127.0.0.1:@XDISP@
+echo A2921-XTERM-RC=$?
+echo A2921-POST
+sscstat
+netstat
+echo A2921-DONE

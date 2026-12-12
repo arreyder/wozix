@@ -1,0 +1,50 @@
+#include <assert.h>
+#include <stdio.h>
+#include <unistd.h>
+#include "a2xterm_core.h"
+#include "../../os/maux/x11/x11_proto.h"
+static struct xt_grid g;
+static void feed(const char *s) {while(*s) xt_feed(&g,(unsigned char)*s++);}
+int main(void) {
+ xt_init(&g);
+ feed("abc\bZ\rQ\nX");
+ assert(g.cells[0][0]=='Q' && g.cells[0][2]=='Z' && g.cells[1][1]=='X');
+ feed("\033[2;3H!\033[2K");
+ assert(g.x==3 && g.y==1 && g.cells[1][3]==' ');
+ feed("\033[2J\033[24;80H@Z");
+ assert(g.y==23 && g.x==1 && g.cells[22][79]=='@' && g.cells[23][0]=='Z');
+ assert(g.count==1);
+ g.view=1; assert(xt_line(&g,0)==g.history[0]);
+ g.view=0; assert(xt_line(&g,22)==g.cells[22]);
+ feed("\033[1;1H\033[99A\033[99D");
+ assert(g.x==0 && g.y==0);
+ {
+ char bytes[3]; assert(xt_key('a',0,bytes)==1 && bytes[0]=='a');
+ assert(xt_key('A',4,bytes)==1 && bytes[0]==1);
+ assert(xt_key(0xff52,0,bytes)==3 && bytes[2]=='A');
+ }
+ {
+ unsigned char event[32]={0}, input=0;
+ struct x11_event e;
+ int fds[2]; char bytes[3];
+ event[0]=X11_EV_KeyPress; event[1]=38;
+ assert(x11_decode_event(event,sizeof event,&e)==X11_EV_KeyPress);
+ assert(pipe(fds)==0);
+ assert(xt_key('a',e.state,bytes)==1); input=bytes[0];
+ assert(write(fds[1],&input,1)==1); input=0;
+ assert(read(fds[0],&input,1)==1 && input=='a');
+ close(fds[0]); close(fds[1]);
+ }
+ {
+ unsigned char req[128]; uint32_t v[2]={0, X11_EV_MASK_Exposure|X11_EV_MASK_KeyPress};
+ short rect[4]={0,0,640,384}; int n;
+ n=x11_req_create_window(req,sizeof req,2,1,0,0,640,384,1,0,0,X11_CW_BackPixel|X11_CW_EventMask,v);
+ assert(n>0 && req[0]==X11_CreateWindow);
+ n=x11_req_poly_rectangle(req,sizeof req,2,3,1,rect,1);
+ assert(n>0 && req[0]==X11_PolyFillRect);
+ n=x11_req_image_text8(req,sizeof req,2,3,0,13,"abc");
+ assert(n>0 && req[0]==X11_ImageText8 && req[1]==3);
+ }
+ puts("a2xterm core: PASS");
+ return 0;
+}

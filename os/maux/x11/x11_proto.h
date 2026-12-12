@@ -92,6 +92,7 @@ struct x11_setup {
     uint32_t id_mask;
     unsigned short motion_buffer;
     unsigned short max_request_len;   /* in 4-byte units */
+    unsigned char min_keycode, max_keycode;
     unsigned char nformats;
     unsigned char nscreens;
     unsigned short vendor_len;
