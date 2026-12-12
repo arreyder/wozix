@@ -1,7 +1,10 @@
 # A2-925 phase 4: the bank-59 soft stack after the workload, then telemetry.
+# The dump starts one step below $BCE0: a first nonzero at or above $BCE0
+# proves the touched region is <= 800 bytes (the A2-906 gate) and gives the
+# exact count; a nonzero at $BCD0 means it is deeper and the gate fails.
 # Staged at /root/soak-a2925-p4.msh.
 log=/root/soak-a2925.log
-mem -b 59 BC00 400 > /root/stack59.txt
+mem -b 59 BCD0 304 > /root/stack59.txt
 echo STACK-RC=$?
 echo STACK-DONE
 echo "== telemetry after the soak" >> $log

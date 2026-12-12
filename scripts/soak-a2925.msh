@@ -30,6 +30,9 @@ echo OUTER-HOME=$HOME
 echo NEST-HOME=$(msh -c 'echo $HOME')
 echo NEST-AFTER-PB=$(free | grep ProcBanks)
 echo NEST-AFTER-PS=$(ps | grep -c msh)
+echo "== after the nested mshes" >> $log
+free >> $log
+ps >> $log
 echo NEST-DONE
 echo CHURN-BEGIN
 msh /root/soak-a2925-p2.msh

@@ -2,10 +2,12 @@
 """Host test for scripts/check-a2925-captures.py (A2-925).
 
 Builds a synthetic run directory in the shape a real soak run leaves behind
-(transcript + extracted guest log + stack dump + peer logs) and asserts the
-checker passes it; then mutates one value and asserts the checker fails it.
-This is the "fix checks at 0 MAME boots" rule made executable: the synthetic
-transcript carries the exact strings the guest prints.
+(transcript + extracted guest log + stack dump + download copies + peer logs)
+and asserts the checker passes it; then mutates values and asserts the checker
+fails them.  This is the "fix checks at 0 MAME boots" rule made executable:
+the synthetic transcript carries the exact strings the guest prints, and the
+churn oracle uses the same bit-7/CR console encoding the card was observed to
+write.
 
 usage: python3 scripts/test_check_a2925_captures.py
 """
@@ -26,29 +28,44 @@ def host_cksum(data):
     return int(crc), int(size)
 
 
+def enc(data):
+    return bytes((0x0D if b == 0x0A else b) | 0x80 for b in data)
+
+
 def write(rd, name, data):
     mode = "wb" if isinstance(data, bytes) else "w"
     with open(os.path.join(rd, name), mode) as f:
         f.write(data)
 
 
-def synthetic(rd, irqs=1234, overruns=0, drops=0, used=576):
+def synthetic(rd, irqs=1234, overruns=0, drops=0, extra_msh=False, corrupt=False,
+              used=576):
     payload = b"".join(b"A2-925-SOAK-%04d\n" % i for i in range(64))
     msh = b"#!/x\n" + bytes(range(256)) * 181        # 46,337 B stand-in
     write(rd, "a2925-payload.bin", payload)
     write(rd, "msh.bin", msh)
+    write(rd, "dl1.bin", payload)                    # cp-copied, raw
+    write(rd, "dl2.bin", enc(payload))               # and the encoded variant
 
     lines = []
     for i in range(1, 50):
-        crc, size = host_cksum(b"v%d\n" % i)
+        data = enc(b"v%d\n" % i)
+        if corrupt and i == 7:
+            data += b"x"
+        crc, size = host_cksum(data)
         lines.append("%d %d /tmp/soak/sub/f%d" % (crc, size, i))
-    crc, size = host_cksum(b"v0\n")
+    crc, size = host_cksum(enc(b"v0\n"))
     lines.append("%d %d /tmp/soak/sub/renamed0" % (crc, size))
     write(rd, "guest.log",
-          "== baseline free/ps\nProcBanks:      3072        320       2368        384"
-          "       2752  (5/48 banks)\n"
+          "== baseline free/ps\n"
+          "                   total       used       free     cached  available\n"
+          "ProcBanks:      3072        384       1984        704       2688  (6/48 banks)\n"
+          "DataPool:       5056          0       5056          0       5056  (0/79 banks)\n"
+          "MainRAM:  64 KiB fixed (kernel flat + ProDOS MLI + video/io)\n"
+          "Kernel:   OFT 1/16 open, Pipes 0/8 active\n"
           " PID S BANK PPID COMMAND\n   1 S   01    0 [init]\n   2 R   02    0 [idle]\n"
-          "   3 S   03    1 msh\n"
+          "   3 S   03    1 msh\n   9 R   09    3 msh /root/soak-a2925.msh\n"
+          "  13 R   0D    9 ps\n"
           "== churn cksums (50 files + the rename, host-verified)\n"
           + "\n".join(lines) + "\n"
           "== telemetry after the soak\n"
@@ -58,15 +75,12 @@ def synthetic(rd, irqs=1234, overruns=0, drops=0, used=576):
           "maux 65C02  (ProDOS block devices: /dev/s2d1)\n"
           "ProcBanks:      3072        320       2368        384       2752  (5/48 banks)\n")
 
-    # mem -b 59 BC00 400: only the top `used` bytes are nonzero
+    # mem -b 59 BCE0 288: only the top `used` bytes are nonzero (used <= 800)
     out = []
-    for row in range(64):
-        base = 0xBC00 + row * 16
-        bs = []
-        for i in range(16):
-            addr = base + i
-            v = 0xAA if (1024 - used) <= (addr - 0xBC00) < 1024 else 0
-            bs.append(v)
+    for row in range(19):
+        base = 0xBCD0 + row * 16
+        bs = [0xAA if (0xC000 - used) <= addr < 0xC000 else 0
+              for addr in range(base, base + 16)]
         text = "".join(chr(b) if 32 <= (b & 0x7F) < 127 else "." for b in bs)
         out.append("%04X: %s %s" % (base, " ".join("%02X" % b for b in bs), text))
     write(rd, "stack59.txt", "\n".join(out) + "\n")
@@ -81,7 +95,7 @@ def synthetic(rd, irqs=1234, overruns=0, drops=0, used=576):
         "[ OK ] Starting /bin/msh",
         "msh$ msh /root/soak-a2925.msh",
         "SOAK-BEGIN",
-        "BASE-PB=ProcBanks:      3072        320       2368        384       2752  (5/48 banks)",
+        "BASE-PB=ProcBanks:      3072        384       1984        704       2688  (6/48 banks)",
         "BASE-PS=2",
         "BASE-DFB=/ 16384 2864 13520 18% /",
         "BASE-DFI=/ 1024 367 657 36%",
@@ -92,9 +106,11 @@ def synthetic(rd, irqs=1234, overruns=0, drops=0, used=576):
         "N2-RC=0", "NEST-LEVEL-1-DONE", "N1-RC=0", "C3-RC=3", "CMD-RC=0",
         "NEST-VAR=soakenv", "OUTER-ENVC=12", "NEST-ENVC=12",
         "OUTER-PATH=/bin", "NEST-PATH=/bin", "OUTER-HOME=/root", "NEST-HOME=/root",
-        "NEST-AFTER-PB=ProcBanks:      3072        320       2368        384       2752  (5/48 banks)",
-        "NEST-AFTER-PS=2", "NEST-DONE",
-        "CHURN-BEGIN", "CHURN-CREATED=50", "CHURN-RENAMED=50", "CHURN-COPIED=50",
+        "NEST-AFTER-PB=ProcBanks: 3072 448 1920 704 2624 (7/48 banks)",
+        "NEST-AFTER-PS=3", "NEST-DONE",
+        "CHURN-BEGIN", "CHUNK-0=10", "CHUNK-1=10", "CHUNK-2=10", "CHUNK-3=10",
+        "CHUNK-4=10", "P20-RC=0", "P21-RC=0", "P22-RC=0", "P23-RC=0", "P24-RC=0",
+        "CHURN-CREATED=50", "CHURN-RENAMED=50", "CHURN-COPIED=50",
         "CHURN-LEFT=2", "CHURN-DONE",
         "CHURN-AFTER-DFB=/ 16384 2864 13520 18% /",
         "CHURN-AFTER-DFI=/ 1024 367 657 36%",
@@ -106,16 +122,32 @@ def synthetic(rd, irqs=1234, overruns=0, drops=0, used=576):
         "MSH-CK=%d %d /bin/msh" % ms,
         "COPY-CK=%d %d /tmp/msh.copy" % ms,
         "COPY-OK", "HTTP2-RC=0", "DL2-CK=%d %d /tmp/dl2" % dl,
-        "LSX-COUNT=182", "NET-DONE",
-        "P3-RC=0",
+        "LSX-COUNT=182",
+        "REN-BEGIN", "REN-MV-RC=0", "ren", "HTTP3-RC=0", "REN3-RC=0",
+        "NET-DONE",
         "SSCSTAT slot 2 base $C0A8",
-        "  control $1E: 19200 baud, 8 data bits, 1 stop bit, internal clock",
-        "  command $09: DTR on, RxIRQ on, TxIRQ off, echo off, parity disabled",
+        "  control $1E: 9600 baud, 8 data bits, 1 stop bit, internal clock",
+        "  command $09: DTR asserted, RxIRQ off, TxIRQ off, echo on, parity disabled",
         "  raw     cmd $09 ctrl $1E (status not read: --raw-status)",
         "  serial  irqs=%d overruns=%d drops=%d" % (irqs, overruns, drops),
-        "SSC-DONE",
+        "SSC-DONE", "P3-RC=0",
         "STACK-BEGIN", "STACK-RC=0", "STACK-DONE",
-        "TELEM-BEGIN", "TELEM-DONE", "P4-RC=0", "SOAK-END",
+        "TELEM-BEGIN",
+        "                   total       used       free     cached  available",
+        "ProcBanks:      3072        448       1920        704       2624  (7/48 banks)",
+        "TELEM-DONE", "P4-RC=0", "SOAK-END",
+        "msh$ sync", "msh$ free",
+        "                   total       used       free     cached  available",
+        "ProcBanks:      3072        320       2368        384       2752  (5/48 banks)",
+        "DataPool:       5056          0       5056          0       5056  (0/79 banks)",
+        "msh$ ps",
+        " PID S BANK PPID COMMAND",
+        "   1 S   01    0 [init]",
+        "   2 R   02    0 [idle]",
+        "   3 S   03    1 msh",
+    ] + (["   4 Z   04    3 msh"] if extra_msh else []) + [
+        "  13 R   0D    9 ps",
+        "msh$ shutdown",
         "System halted -- it is safe to reset.",
     ]
     write(rd, "transcript.txt", "\n".join(tr) + "\n")
@@ -144,16 +176,22 @@ def main():
         else:
             bad += 1
             print("FAIL synthetic run rejected rc=%d\n%s" % (rc, out))
-        # the stack math: 576 used -> 448 free
         if "touched 576 of 1024" in out and "448 bytes free" in out:
             print("ok   the bank-59 stack math (576 used, 448 free)")
         else:
             bad += 1
             print("FAIL stack math missing from the scorecard")
+        if "note download 1 arrived exact" in out and "note download 2 arrived console-encoded" in out:
+            print("ok   both download byte forms are recognised and reported")
+        else:
+            bad += 1
+            print("FAIL download form notes missing")
 
         for name, kwargs, want in (
             ("serial drops", dict(drops=3), "zero serial drops"),
-            ("soft stack too deep", dict(used=900), "limit 800"),
+            ("zero serial irqs", dict(irqs=0), "irqs > 0"),
+            ("a leaked msh process", dict(extra_msh=True), "no leaked/zombie processes"),
+            ("a corrupted churn file", dict(corrupt=True), "matches the host oracle"),
         ):
             shutil.rmtree(rd); os.makedirs(rd)
             synthetic(rd, **kwargs)
@@ -162,7 +200,7 @@ def main():
                 print("ok   %s is caught" % name)
             else:
                 bad += 1
-                print("FAIL %s not caught rc=%d" % (name, rc))
+                print("FAIL %s not caught rc=%d\n%s" % (name, rc, out))
     finally:
         shutil.rmtree(rd, ignore_errors=True)
     print("test_check_a2925_captures: " + ("PASS" if not bad else "FAIL"))

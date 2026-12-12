@@ -106,7 +106,9 @@ stage() {
     gport=$((20000 + RANDOM % 20000))
     printf '%s %s\n' "$mport" "$gport" > "$OUT/a2925.ports"
     local f
-    for f in soak-a2925.msh soak-a2925-p2.msh soak-a2925-p3.msh soak-a2925-p4.msh; do
+    for f in soak-a2925.msh soak-a2925-p2.msh soak-a2925-p20.msh soak-a2925-p21.msh \
+             soak-a2925-p22.msh soak-a2925-p23.msh soak-a2925-p24.msh \
+             soak-a2925-p3.msh soak-a2925-p4.msh; do
         sed "s/@MOCKPORT@/$mport/" "scripts/$f" > "$OUT/$f.staged"
     done
     grep -q "127.0.0.1:$mport/a2925.bin" "$OUT/soak-a2925-p3.msh.staged" || { echo "  mock port substitution failed"; exit 1; }
@@ -115,7 +117,9 @@ stage() {
     # only ever differs from it by the staged /root scripts
     cp "$IMG" "$PRESTAGE.tmp"; mv "$PRESTAGE.tmp" "$PRESTAGE"
     cp "$PRESTAGE" "$CARD.tmp"; mv "$CARD.tmp" "$CARD"
-    for f in soak-a2925.msh soak-a2925-p2.msh soak-a2925-p3.msh soak-a2925-p4.msh \
+    for f in soak-a2925.msh soak-a2925-p2.msh soak-a2925-p20.msh soak-a2925-p21.msh \
+             soak-a2925-p22.msh soak-a2925-p23.msh soak-a2925-p24.msh \
+             soak-a2925-p3.msh soak-a2925-p4.msh \
              soak-a2925-n1.msh soak-a2925-n2.msh soak-a2925-n3.msh; do
         if [ -f "$OUT/$f.staged" ]; then
             "$A2M" put "$CARD" "$OUT/$f.staged" "/root/$f" --mode 0755 >/dev/null
@@ -123,7 +127,7 @@ stage() {
             "$A2M" put "$CARD" "scripts/$f" "/root/$f" --mode 0755 >/dev/null
         fi
     done
-    say "  staged /root/soak-a2925{,-p2,-p3,-p4,-n1,-n2,-n3}.msh on $(basename "$CARD")"
+    say "  staged /root/soak-a2925{,-p2,-p20..24,-p3,-p4,-n1..3}.msh on $(basename "$CARD")"
     "$A2M" cat "$CARD" /root/soak-a2925.msh | grep -q 'SOAK-BEGIN' || { echo "  staged script not readable"; exit 1; }
     say "  pristine  $(sha256sum "$PRESTAGE" | cut -d' ' -f1)"
     say "  staged    $(sha256sum "$CARD" | cut -d' ' -f1)"
@@ -136,8 +140,12 @@ stage() {
 build_keys() {
     local k=""
     k+=$'\r{w:300}\r{w:300}'
-    k+=$'msh /root/soak-a2925.msh\r{w:42000}'
+    k+=$'msh /root/soak-a2925.msh\r{w:52000}'
     k+=$'sync\r{w:1500}'
+    # the leak check is authoritative at the prompt: by now msh has reaped
+    # the script's children, so free/ps show the true steady state
+    k+=$'free\r{w:800}'
+    k+=$'ps\r{w:800}'
     k+=$'shutdown\r{w:2000}'
     printf '%s' "$k"
 }
@@ -152,7 +160,7 @@ run() {
     # the `live' profile wires the SSC to this peer: the a2netgw speaks the
     # maux protocol for the ping/httpget phase, and its replies are the
     # serial IRQs that run while the guest writes to disk
-    "$A2GW" -listen "127.0.0.1:$gport" -allow-ping -allow "127.0.0.1/32:$mport" \
+    "$A2GW" -listen "127.0.0.1:$gport" -allow-ping -allow "127.0.0.1/32" \
         >"$OUT/netgw.log" 2>&1 &
     local gwpid=$!
     python3 scripts/a2925-mock-http.py --port "$mport" \
@@ -164,7 +172,7 @@ run() {
     kill -0 "$mockpid" 2>/dev/null || { echo "test-hardening-soak-mame: mock http exited" >&2; cat "$OUT/mock.out" >&2; exit 1; }
     local keys; keys=$(build_keys)
     local cmd=(scripts/emu-run.sh -n "$cname" -i "$CARD" -o "$dir" -p live
-               -N host -P "$gport" -d apple2ee -t 1100 -T 1
+               -N host -P "$gport" -d apple2ee -t 1500 -T 1
                -e A2_CAPS=off -e A2_KEY_DELAY=4000 -e A2_LIVE=1 -e A2_SSC_IRQ=on
                -e "A2_KEYS=$keys")
     say "== hardening soak run: $CARD =="
@@ -185,7 +193,7 @@ run() {
     for i in "${!MARK_NAMES[@]}"; do mframe[$i]=0; done
     start=$(date +%s)
     while kill -0 "$emu" 2>/dev/null; do
-        if [ $(( $(date +%s) - start )) -gt 1500 ]; then why="wall cap"; break; fi
+        if [ $(( $(date +%s) - start )) -gt 1750 ]; then why="wall cap"; break; fi
         mkdir -p "$dir/ctl" "$dir/snaps"
         touch "$dir/ctl/snap"
         i=0
@@ -236,8 +244,15 @@ run() {
     # host-side logs in (emu-run.sh wipes its own -o dir at start, so the
     # peers log outside it)
     if [ -f "$dir/disk.hdv" ]; then
-        "$A2M" cat "$dir/disk.hdv" /root/soak-a2925.log >"$dir/guest.log" 2>"$dir/guest.log.err" || true
-        "$A2M" cat "$dir/disk.hdv" /root/stack59.txt >"$dir/stack59.txt" 2>/dev/null || true
+        # guest text files carry the console's bit-7/CR encoding (A2-716):
+        # strip both before anything parses them
+        "$A2M" cat "$dir/disk.hdv" /root/soak-a2925.log 2>"$dir/guest.log.err" \
+            | tr '\200-\377' '\000-\177' | tr '\r' '\n' >"$dir/guest.log" || true
+        "$A2M" cat "$dir/disk.hdv" /root/stack59.txt 2>/dev/null \
+            | tr '\200-\377' '\000-\177' | tr '\r' '\n' >"$dir/stack59.txt" || true
+        # the downloads are copied with cp (raw syscalls, exact bytes)
+        "$A2M" cat "$dir/disk.hdv" /root/dl1.bin >"$dir/dl1.bin" 2>/dev/null || true
+        "$A2M" cat "$dir/disk.hdv" /root/dl2.bin >"$dir/dl2.bin" 2>/dev/null || true
         "$A2M" cat "$dir/disk.hdv" /bin/msh >"$dir/msh.bin" 2>/dev/null || true
     fi
     cp "$OUT/a2925-payload.bin" "$dir/" 2>/dev/null || true

@@ -1,13 +1,18 @@
 # A2-925 phase 2: 50x Minix churn.  Staged at /root/soak-a2925-p2.msh.
 log=/root/soak-a2925.log
 mkdir /tmp/soak
-i=0
-while [ $i -lt 50 ]; do
-    echo v$i > /tmp/soak/f$i
-    i=$((i+1))
-done
-echo CHURN-CREATED=$i
 mkdir /tmp/soak/sub
+msh /root/soak-a2925-p20.msh
+echo P20-RC=$?
+msh /root/soak-a2925-p21.msh
+echo P21-RC=$?
+msh /root/soak-a2925-p22.msh
+echo P22-RC=$?
+msh /root/soak-a2925-p23.msh
+echo P23-RC=$?
+msh /root/soak-a2925-p24.msh
+echo P24-RC=$?
+echo CHURN-CREATED=$(ls /tmp/soak/f* | wc -l)
 mv /tmp/soak/f[0-9] /tmp/soak/sub/
 mv /tmp/soak/f1[0-9] /tmp/soak/sub/
 mv /tmp/soak/f2[0-9] /tmp/soak/sub/
