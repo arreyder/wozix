@@ -301,14 +301,14 @@ static LC_CODE int sdm(int l, int r, u8 rem)
 }
 static NOINLINE void int_str(int v, char *buf)
 {
-    static const u16 pw[4] = { 10000, 1000, 100, 10 };
+    static const u16 pw[5] = { 10000, 1000, 100, 10, 1 };
     u8 p = 0, i, d, any = 0; u16 u;
     if (v < 0) { buf[p++] = '-'; u = (u16)(-(v + 1)) + 1; } else u = (u16)v;
-    for (i = 0; i < 4; ++i) {           /* subtract the powers of ten: no divide */
+    for (i = 0; i < 5; ++i) {           /* subtract the powers of ten: no divide */
         for (d = 0; u >= pw[i]; ++d) u -= pw[i];
-        if (d || any) { buf[p++] = (char)('0' + d); any = 1; }
+        if (d || any || i == 4) { buf[p++] = (char)('0' + d); any = 1; }
     }
-    buf[p++] = (char)('0' + (u8)u); buf[p] = 0;
+    buf[p] = 0;
 }
 
 static NOINLINE u8 pmatch(const char *p, const char *s)
@@ -1721,6 +1721,8 @@ static NOINLINE int eval_str_top(char *s)
  * a VT100 and the //e's 40 or 80 columns show the same). Keys:
  *   ESC [ A / B   history up / down     $0B (the //e's Up arrow): up
  *   ESC [ D / C   cursor left / right   ^A start of line   ^E end of line
+ *   Home: ESC [ H, ESC [ 1 ~, ESC O H    End: ESC [ F, ESC [ 4 ~, ESC O F
+ *   Delete (forward): ESC [ 3 ~          any other ESC [ ... final, ESC O x: ignored
  *   $08 or $7F    delete before the cursor     ^U   kill the line
  *   $0D or $0A    enter                  TAB  complete (cursor at the end)
  * $08, $0A and $15 are also the //e's Left, Down and Right arrows: Left, Down and
@@ -1802,20 +1804,24 @@ static i8 tty_raw(u8 on)
 }
 #endif
 
+/* n times the character c to the terminal */
+static NOINLINE void rep(char c, u8 n)
+{
+    while (n--) outn(1, &c, 1);
+}
 /* the cursor to column `to`: BS to go left, the text again to go right */
 static NOINLINE void ed_go(u8 to)
 {
-    while (ed_pos > to) { outn(1, "\b", 1); --ed_pos; }
+    if (ed_pos > to) { rep('\b', (u8)(ed_pos - to)); ed_pos = to; }
     if (ed_pos < to) { outn(1, line_buf + ed_pos, (u16)(to - ed_pos)); ed_pos = to; }
 }
 /* what changed: the text from column `from` (where the terminal's cursor is),
  * `blanks` spaces over what a delete left, then BS back to ed_pos */
 static NOINLINE void ed_fix(u8 from, u8 blanks)
 {
-    u8 k;
     outn(1, line_buf + from, (u16)(ed_len - from));
-    for (k = blanks; k; --k) outn(1, " ", 1);
-    for (k = (u8)(ed_len + blanks); k > ed_pos; --k) outn(1, "\b", 1);
+    rep(' ', blanks);
+    rep('\b', (u8)(ed_len + blanks - ed_pos));
 }
 /* the whole line is `a` now, the cursor at its end */
 static NOINLINE void ed_set(const char *a)
@@ -1824,6 +1830,21 @@ static NOINLINE void ed_set(const char *a)
     ed_go(0);
     memcpy(line_buf, a, n); line_buf[n] = 0; ed_len = ed_pos = n;
     ed_fix(0, old > n ? (u8)(old - n) : 0);
+}
+
+/* the next byte of a key sequence; 0 at the end of input (not a key: the next read of the line ends it) */
+static NOINLINE char rd1(void)
+{
+    char c;
+    return read(0, &c, 1) > 0 ? c : 0;
+}
+
+/* delete the character at the cursor: the tail moves up, a blank covers the last */
+static LC_CODE void ed_del(void)
+{
+    u8 i;
+    for (i = ed_pos; i < ed_len; ++i) line_buf[i] = line_buf[i + 1];    /* the NUL too */
+    --ed_len; ed_fix(ed_pos, 1);
 }
 
 static LC_CODE int read_line_ed(const char *pr)
@@ -1840,31 +1861,36 @@ static LC_CODE int read_line_ed(const char *pr)
         if (c == '\t') {
             if (ed_pos == ed_len) tab_complete();
         } else if (c == 8 || c == 127) {
-            if (ed_pos) {
-                ed_go((u8)(ed_pos - 1));
-                memmove(line_buf + ed_pos, line_buf + ed_pos + 1, (u16)(ed_len - ed_pos));
-                --ed_len; ed_fix(ed_pos, 1);
-            }
+            if (ed_pos) { ed_go((u8)(ed_pos - 1)); ed_del(); }
         } else if (c == 21) ed_set("");
         else if (c == 1) ed_go(0);
         else if (c == 5) ed_go(ed_len);
         else if (c == 27 || c == 11) {
-            char s2 = 'A';
-            if (c == 27) {
-                char s1;
-                if (read(0, &s1, 1) <= 0 || s1 != '[' || read(0, &s2, 1) <= 0) continue;
+            char s2 = 'A'; u8 t;
+            if (c == 27) {              /* ESC [ params final, or ESC O final: the final decides */
+                char s1; u8 p = 0;
+                s1 = rd1();
+                if (s1 != '[' && s1 != 'O') continue;
+                while ((s2 = rd1()) >= '0' && s2 <= ';')        /* digits and ;: n is the key of ESC [ n ~ */
+                    if (s2 <= '9') p = (u8)(p * 10 + (u8)(s2 - '0'));
+                if (s2 == '~') s2 = p == 1 ? 'H' : p == 4 ? 'F' : p == 3 ? 'd' : 0;
             }
             if (s2 == 'A' && hi > 0) --hi;
             else if (s2 == 'B' && hi < hcnt) ++hi;
             else {
-                if (s2 == 'C' && ed_pos < ed_len) ed_go((u8)(ed_pos + 1));
-                else if (s2 == 'D' && ed_pos) ed_go((u8)(ed_pos - 1));
+                if (s2 == 'C' && ed_pos < ed_len) t = (u8)(ed_pos + 1);
+                else if (s2 == 'D' && ed_pos) t = (u8)(ed_pos - 1);
+                else if (s2 == 'H') t = 0;
+                else if (s2 == 'F') t = ed_len;
+                else if (s2 == 'd' && ed_pos < ed_len) { ed_del(); continue; }
+                else continue;
+                ed_go(t);
                 continue;
             }
             ed_set(hi < hcnt ? hist[hi] : "");
         } else if ((u8)c >= 32 && ed_len < MAX_LINE - 1) {
-            u8 from = ed_pos;
-            memmove(line_buf + from + 1, line_buf + from, (u16)(ed_len - from + 1));
+            u8 from = ed_pos, i;
+            for (i = (u8)(ed_len + 1); i > from; --i) line_buf[i] = line_buf[i - 1];   /* the NUL too */
             line_buf[from] = c; ++ed_len; ++ed_pos; ed_fix(from, 0);
         }
     }

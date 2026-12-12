@@ -189,6 +189,30 @@ def main():
         run(b'\x0b\n', b'bife', 'the //e up arrow ($0B) is up')
         edit(b'\x0b\x0b', 'echo bbb', 8, 'twice')
         edit(b'echo hello\x01\t', 'echo hello', 0, 'TAB with the cursor not at the end does nothing')
+        # Home, End and Delete as VT100 and xterm send them (A2-919)
+        for name, home, end in (('ESC [ H / ESC [ F', b'\x1b[H', b'\x1b[F'),
+                                ('ESC [ 1 ~ / ESC [ 4 ~', b'\x1b[1~', b'\x1b[4~'),
+                                ('ESC O H / ESC O F', b'\x1bOH', b'\x1bOF')):
+            edit(b'ho hi' + home + b'ec', 'echo hi', 2, 'Home, ' + name)
+            edit(b'echo ab' + home + end + b'c', 'echo abc', 8, 'End, ' + name)
+            run(b'ho hi' + home + b'ec\n', b'hi', 'and the line that runs, ' + name)
+        edit(b'echo hi\x1b[H\x1b[H' + b'x', 'xecho hi', 1, 'Home twice, then a character')
+        edit(b'echo ab\x1b[F\x1b[F' + b'c', 'echo abc', 8, 'End twice')
+        edit(b'\x1b[H\x1b[F', '', 0, 'Home and End on an empty line')
+        edit(b'echo axbc' + L * 3 + b'\x1b[3~', 'echo abc', 6, 'Delete (ESC [ 3 ~) removes the character at the cursor')
+        run(b'echo axbc' + L * 3 + b'\x1b[3~\n', b'abc', 'and what runs')
+        edit(b'echo hi\x1b[H\x1b[3~', 'cho hi', 0, 'Delete at the start')
+        edit(b'echo hi\x1b[3~', 'echo hi', 7, 'Delete at the end does nothing')
+        edit(b'echo hi' + L * 2 + b'\x1b[3~\x1b[3~', 'echo ', 5, 'Delete to the end of the line')
+        # what is not a key is swallowed whole, and the line is as it was
+        for name, seq in (('ESC [ 2 ~ (Insert)', b'\x1b[2~'), ('ESC [ 5 ~ (PgUp)', b'\x1b[5~'),
+                          ('ESC [ 15 ~ (F5)', b'\x1b[15~'), ('ESC [ 3 ; 5 ~', b'\x1b[3;5~'),
+                          ('ESC [ Z', b'\x1b[Z'), ('ESC O P (F1)', b'\x1bOP'), ('ESC [ 1 ; 5 C', b'\x1b[1;5C'),
+                          ('ESC [ 99 ~', b'\x1b[99~'), ('ESC [ ~', b'\x1b[~')):
+            if b'C' not in seq:             # a right with a modifier is a right: it moves
+                edit(b'echo abc' + L + seq, 'echo abc', 7, 'ignored, the cursor mid-line: ' + name)
+            edit(b'echo ab' + seq + b'c', 'echo abc', 8, 'ignored, the line goes on: ' + name)
+        edit(b'echo ab\x1b[1;5D' + b'X', 'echo aXb', 7, 'ESC [ 1 ; 5 D: a left with a modifier is a left')
         os.write(fd, b'exit\n')
         os.waitpid(pid, 0)
     print('test-msh-tab: ' + ('FAIL' if fails else 'PASS'))

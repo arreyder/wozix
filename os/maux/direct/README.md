@@ -395,11 +395,13 @@ VT100 send them:
 |---|---|
 | `ESC [ D` / `ESC [ C` | cursor left / right in the line; typing inserts there, backspace deletes before it |
 | `ESC [ A` / `ESC [ B`, and `$0B` (the //e's Up arrow) | history up / down: the 8 latest lines, a line equal to the one before is not kept twice; a history line can be edited; down past the newest is an empty line |
-| `^A` / `^E` | start / end of the line |
+| `^A` / `^E`, Home / End: `ESC [ H` / `ESC [ F`, `ESC [ 1 ~` / `ESC [ 4 ~`, `ESC O H` / `ESC O F` | start / end of the line |
+| Delete: `ESC [ 3 ~` | delete the character at the cursor |
 | `$08` or `$7F` | delete before the cursor |
 | `^U` | kill the line |
 | `$0D` or `$0A` | enter (whatever the cursor is at) |
 | TAB | complete the word (with the cursor at the end of the line) |
+| any other `ESC [ ... final` or `ESC O x` | swallowed whole (Insert, Page Up/Down, F1-F12, `ESC [ 1 ; 5 C` is a right): the line is as it was; a modifier on an arrow does not change it |
 | `^C` | abandon the line; `^D` on an empty line ends the shell |
 
 Only the text, BS (to go left) and the text again (to go right) go to the terminal,
@@ -427,3 +429,11 @@ overlays): the window `check-msh-alloc.py` replays its churn in is 9,750 bytes, 
 9,461. `test-msh-tab.py` checks 341 divisions, remainders and decimal outputs against C (every
 sign combination, the edges of 16 bits), and the workstation check 48 more on the
 16-bit target, as compiled.
+
+**Home, End and Delete (A2-919)** are the VT100, xterm and rxvt-less set above;
+the parameters of `ESC [ n ; m ~` are read to the final byte, and only `n` 1, 3 and 4
+mean anything. `msh.bin` is **46,443 bytes, `$BD6B`, 149 free** (A2-915 had 122): the
+new keys cost 21 bytes, and 165 came from `memmove`. The editor's insert and delete
+called libc's `memmove` (162 bytes of the map, linked for the first time by them);
+two byte loops over `line_buf` (`u8` indexes, `lda abs,y / sta abs,y`) do the same in
+a few bytes. The heap window `check-msh-alloc.py` replays its churn in is 9,822.

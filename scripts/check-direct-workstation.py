@@ -687,12 +687,12 @@ used = 1024 - low
 check(used <= 800, "the bank's soft stack touched %d of 1,024 bytes (limit 800; A2-902: 1,009)" % used)
 sane(st, sc, 'stack workload')
 
-print('msh line editing on the real kernel (A2-915)')
+print('msh line editing on the real kernel (A2-915, A2-919)')
 # The //e's four arrows are ^H ^U ^J ^K, which the kernel's TTY_KEYIN turns into
 # ESC [ D C B A before msh reads (tty3.s), so Left/Right/Up/Down reach the editor as
 # ANSI; the Delete key is $7F. The sim types $08 as the left arrow, $15 as the right
 # arrow, $0B as the up arrow (\b, \x15, \x0b); the single bytes themselves (and ^U,
-# which needs Option) are the host test's.
+# which needs Option) are the host test's. Two runs: the screen holds 24 lines.
 st, sc = run(IMAGE, *on_items([
     (PROMPT, 'echo ac\\e[Db'),
     ('+0', 'echo ac\\bb'),
@@ -711,6 +711,20 @@ check('aXb' in out, 'the right arrow and a character in the middle', sc)
 check('hi' in out and 'abcd' in out, '^A and ^E', sc)
 check(out.count('up2') >= 3, 'ESC [ A and the up arrow run the line before', sc)
 sane(st, sc, 'line editing')
+# Home, End and Delete as a VT100 or xterm sends them (A2-919)
+st, sc = run(IMAGE, *on_items([
+    (PROMPT, 'ho hi\\e[Hec'),
+    ('+0', 'cho ab\\eOHe\\e[F!'),
+    ('+0', 'echo axbc\\b\\b\\b\\e[3~'),
+    ('+0', 'cho up\\e[1~e\\e[4~!'),
+    ('+0', 'echo ok\\e[2~\\e[5~\\e[15~\\e[Z'),
+    ('+0', 'echo E""NDED')]), '--until', 'ENDED')
+out = lines_of(sc)
+check('hi' in out and 'ab!' in out, 'Home (ESC [ H, ESC O H) and End (ESC [ F)', sc)
+check('abc' in out, 'Delete (ESC [ 3 ~) in the middle', sc)
+check('up!' in out, 'Home and End as ESC [ 1 ~ and ESC [ 4 ~', sc)
+check('ok' in out, 'Insert, Page Up, F5 and Shift-Tab are swallowed whole', sc)
+sane(st, sc, 'home and end')
 
 # $(( )) and decimal output on the 16-bit target: msh divides by its own routine
 # (A2-915; the five libgcc ones were 802 bytes), so check it as compiled, against C's
