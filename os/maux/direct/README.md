@@ -626,3 +626,34 @@ card (`sim.c --nsc`, `--lc`): the clock in 24- and 12-hour mode, without a chip,
 after `bye`; `nodrv=` in eight spellings; thirteen bad files; one-shot and resident
 drivers, overlap, a failing init, an RTC driver of another kind, names that are
 not drivers, the 12 entries, and no `/lib/drv`.
+
+## Booting from slot 5, the softSP and the Uthernet II in `lsslot` (A2-934)
+
+**The bench's boot device is the A2Pico softSP in slot 5.** Nothing in the OS is tied to slot 7:
+stage 1 takes the slot from X (or `$43`), stage 2 and the kernel mount the card they were
+booted from (`BI_SLOT`/`BI_UNIT`), and `lsblk` lists every SmartPort unit as `/dev/sNdM`. What
+was tied to slot 7 was the test harness, so it no longer is: `sim.c --slot N` puts the SmartPort
+card in slot N (ROM at `$CN00`, I/O at `$C080 + 16 * N`, boot with X = `16 * N`),
+`scripts/build-sp-card.sh [--softsp] N OUT` builds that card from `test/sp.S` (`--softsp`: the
+softSP's layout, entry `$CN0A`, SmartPort `$CN0D`, `"6ASoftSP"` in the page's tail; slot 7
+without it is byte for byte the card of every earlier test). `scripts/check-direct-slot5.py`
+boots the workstation card from slot 5 (`/dev/s5d1`, no `/dev/s7d1`) and from slot 7.
+
+**`lsslot`.** A SmartPort card whose page carries `SoftSP` is named `SmartPort (A2Pico softSP)`;
+`-v` adds its entry points (`$CnFF` is the low byte of the block entry). The tag is read only
+after the `$20 $00 $03 $00` signature matched. *The tag's position in the real card's page was
+not available to this work; any place from `$08` to `$FF` counts, which is the bench card's
+`6ASoftSP` and is to be confirmed on it.*
+
+A slot whose ROM is not recognised is probed for a **Uthernet II** (a WIZnet W5100: no ROM, four
+registers at `$C080 + 16 * slot + 4` to `+ 7`: MR, the indirect address pair, the data port),
+slot 3 included, where the //e's 80-column ROM hides the card. The probe reads MR and the address
+pair, sets MR to `$03` (indirect, auto-increment), reads RTR (`$0017-$0018`, `$07D0` after a reset)
+and RCR (`$0019`, `$08`), and puts MR and the address back: six writes to `+4` to `+6`, six reads,
+never the data port, never MR's reset bit. A bus that floats, reads zero or only remembers what
+was written is not a W5100; a W5100 whose driver changed RTR or RCR is not found either (the
+registers it read are shown by `-v` only for a card that was found). **It does write to a slot
+that holds an unrecognised card:** the bench's SSC (slot 2) and the softSP (slot 5) are
+recognised and never touched, and a Mockingboard does not decode `$C0n4-$C0n7`, but a card
+with unknown registers there would see those six writes. Running `lsslot` on the bench is
+therefore the first poke of `$C0B4-$C0B7` the runbook asks to wait for.
