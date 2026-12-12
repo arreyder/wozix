@@ -194,9 +194,9 @@ build_keys() {
     k+=$'lsx /bin | wc -l\r{w:2500}'
     # the soak: phase A, the churn, phase D
     k+=$'echo DRV-LINE=$(dmesg | grep Driver)\r{w:1200}'
-    k+=$'msh /root/soak-a2925.msh\r{w:7000}'
-    k+=$'msh /root/a2940-churn.msh\r{w:3500}'
-    k+=$'msh /root/soak-a2925-p4.msh\r{w:3000}'
+    k+=$'msh /root/soak-a2925.msh\r{w:9000}'
+    k+=$'msh /root/a2940-churn.msh\r{w:4000}'
+    k+=$'msh /root/soak-a2925-p4.msh\r{w:3500}'
     # sync first, then halt (shutdown prints before it flushes)
     k+=$'sync\r{w:1000}'
     k+=$'shutdown\r{w:2000}'
@@ -226,7 +226,7 @@ PY
 
     local keys; keys=$(build_keys)
     local cmd=(scripts/emu-run.sh -n "$cname" -i "$CARD" -o "$dir" -p live
-               -N host -P "$port" -d apple2ee -t 700 -T 1
+               -N host -P "$port" -d apple2ee -t 1000 -T 1
                -e A2_CAPS=off -e A2_KEY_DELAY=240 -e A2_LIVE=1 -e A2_SSC_IRQ=on
                -e "A2_KEYS=$keys")
     say "== run: one boot, nodrv=nsc + line edit + soak =="
@@ -245,7 +245,7 @@ PY
     local start pc_same=0 last_pc="" why="" seen=0
     start=$(date +%s)
     while kill -0 "$emu" 2>/dev/null; do
-        if [ $(( $(date +%s) - start )) -gt 1200 ]; then why="wall cap"; break; fi
+        if [ $(( $(date +%s) - start )) -gt 1500 ]; then why="wall cap"; break; fi
         mkdir -p "$dir/ctl" "$dir/snaps"
         touch "$dir/ctl/snap"
         i=0

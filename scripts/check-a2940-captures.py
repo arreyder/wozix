@@ -94,12 +94,16 @@ def main():
         return i if i is not None else start
 
     # ------------------------------------------------------- boot + opt-out
+    # the order on the glass: countdown -> menu editor -> the boot lines ->
+    # the driver log line (bootmsg puts it on the console) -> the prompt
     last = -1
-    last = seq(r"^\[ OK \] Starting /bin/msh$", "boot reaches msh", last)
-    last = seq(r"^msh\$ $", "the live prompt", last)
+    last = seq(r"^booting 1 in \d s: 1/2 boot, other menu$", "the a2boot countdown", last)
     last = seq(r"^opts> nodrv=nsc_?$", "the menu's o editor took `nodrv=nsc`", last)
-    last = seq(r"^DRV-LINE=\[ OK \] Driver nsc: off$",
-               "the driver loader logged the skip: [ OK ] Driver nsc: off", last)
+    last = seq(r"^\[ OK \] Mounted / \(minix v2, read-write\)$", "the mount line", last)
+    last = seq(r"^\[ OK \] Driver nsc: off$",
+               "the boot log shows the skip: [ OK ] Driver nsc: off", last)
+    last = seq(r"^\[ OK \] Starting /bin/msh$", "boot reaches msh", last)
+    last = seq(r"^msh\$ ?$", "the live prompt", last)
     sc.check(find_after(r"no clock found", 0) is None,
              "no `no clock found` line: the driver really was not opened")
     fails = [l for l in tr.splitlines() if l.startswith("[FAIL]")]
@@ -126,6 +130,8 @@ def main():
     last = seq(r"^Filesystem 1K-blocks Used Available Use% Mounted-on$", "C11 df header", last)
     last = seq(r"^/ +16384 ", "C11 df row for / (16 MiB card)", last)
     last = seq(r"^%d$" % a.bin_count, "C11 lsx /bin | wc -l = %d" % a.bin_count, last)
+    last = seq(r"^DRV-LINE=\[ OK \] Driver nsc: off$",
+               "the guest's own `dmesg | grep Driver` shows the skip", last)
 
     # ------------------------------------------------------- the soak
     last = seq(r"^SOAK-BEGIN$", "the soak's phase A began", last)
