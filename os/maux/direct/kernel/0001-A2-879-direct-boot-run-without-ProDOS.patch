@@ -26,8 +26,8 @@ drains it; transmit raises it for one byte at a time.
  src/kernel/ser.s     |  68 +++++++-
  src/kernel/vroot.s   | 122 +------------
  src/test/playtest.s  |   1 +
- src/test/playtestb.s | 401 ++-----------------------------------------
- 10 files changed, 225 insertions(+), 785 deletions(-)
+ src/test/playtestb.s | 392 ++-----------------------------------------
+ 10 files changed, 225 insertions(+), 776 deletions(-)
  create mode 100644 inc/direct.equ
 
 diff --git a/inc/direct.equ b/inc/direct.equ
@@ -850,7 +850,7 @@ index 9fc78c1..389adac 100644
              put   ../../inc/sched.zp.equ
              put   ../../inc/bankprobe.equ
 diff --git a/src/test/playtestb.s b/src/test/playtestb.s
-index ad8c4b0..66ce35c 100644
+index d2520d1..66ce35c 100644
 --- a/src/test/playtestb.s
 +++ b/src/test/playtestb.s
 @@ -215,9 +215,9 @@ ENTRY       sei
@@ -1104,7 +1104,7 @@ index ad8c4b0..66ce35c 100644
              lda   #<SPAWN_PARM
              ldx   #>SPAWN_PARM
              ldy   #SYS_SPAWN
-@@ -981,197 +812,3 @@ PAR_PROC_LEN equ *-PARENT_PROC
+@@ -981,188 +812,3 @@ PAR_PROC_LEN equ *-PARENT_PROC
  * carries all 24 rows now (2026-09-03 row-0 reclaim), so this no
  * longer has to dodge a reserved row 0.
  *---------------------------------------------------------------
@@ -1164,7 +1164,6 @@ index ad8c4b0..66ce35c 100644
 -            ;-- moment, not a struct/save defect).
 -            stz   VC_CRSR_VIS
 -            jsr   VC_CKSUM
--            lda   R_VC_CK
 -            sta   R_VC_CKA
 -            lda   R_VC_CK+1
 -            sta   R_VC_CKA+1
@@ -1222,7 +1221,6 @@ index ad8c4b0..66ce35c 100644
 -            jsr   VCS_GETMARK        ;THE TEETH: restored glass
 -            bne   :f3
 -            jsr   VC_CKSUM
--            lda   R_VC_CK
 -            cmp   R_VC_CKA
 -            bne   :f3
 -            lda   R_VC_CK+1
@@ -1274,31 +1272,24 @@ index ad8c4b0..66ce35c 100644
 -            sta   R_VC_DONE
 -            rts
 -
--* VC_CKSUM -- 16-bit additive checksum of the active VC struct
--* (290 bytes: one 256-byte indexed pass plus the 34-byte tail).
+-* VC_CKSUM -- sum VC_ST_SIZE bytes modulo 65536 into R_VC_CK.
+-* Return the low byte in A. X wraps to zero for the tail.
 -VC_CKSUM
 -            lda   #0
--            sta   R_VC_CK
--            sta   R_VC_CK+1
--            ldx   #0
--:pass1      lda   VC_STATE,x
--            clc
--            adc   R_VC_CK
--            sta   R_VC_CK
--            lda   R_VC_CK+1
--            adc   #0
--            sta   R_VC_CK+1
--            inx
+-            tax
+-            stz   R_VC_CK+1
+-:pass1      clc
+-            adc   VC_STATE,x
+-            bcc   :next1
+-            inc   R_VC_CK+1
+-:next1      inx
 -            bne   :pass1
--            ldx   #0
--:pass2      lda   VC_STATE+256,x
--            clc
--            adc   R_VC_CK
--            sta   R_VC_CK
--            lda   R_VC_CK+1
--            adc   #0
--            sta   R_VC_CK+1
--            inx
+-:pass2      clc
+-            adc   VC_STATE+256,x
+-            bcc   :next2
+-            inc   R_VC_CK+1
+-:next2      inx
 -            cpx   #VC_ST_SIZE-256
 -            bne   :pass2
+-            sta   R_VC_CK
 -            rts
