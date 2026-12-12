@@ -232,7 +232,7 @@ for label, cmd, loaded in (
         check(r['drv'] == ['[ OK ] Driver nsc: No-Slot Clock 2026-12-12 14:03:05'] and n.get('data') == 64,
               '"%s": nsc loads and reads the chip' % cmd, r['drv'] or r['log'])
     else:
-        check(r['drv'] == ['[ OK ] Driver nsc: off by nodrv='] and n.get('data') == 0 and n.get('pattern') == 0,
+        check(r['drv'] == ['[ OK ] Driver nsc: off'] and n.get('data') == 0 and n.get('pattern') == 0,
               '"%s": nsc is not opened, the chip is never read' % cmd, [r['drv'], n])
         check(r['lc'][0x100:0x118] != open(os.path.join(ROOT, 'build/workstation/drv/nsc.drv'), 'rb').read()[:24],
               '"%s": and nothing is copied to the card' % cmd)
@@ -246,13 +246,13 @@ good_body = b'\x60' * 40                # an RTS and more RTSes: init is at $E01
 
 
 def refused(label, files, codes):
-    """files: [(name, blob)]; codes: the expected `rejected, code N` of each, in order."""
+    """files: [(name, blob)]; codes: the expected `refused N` of each, in order."""
     def mutate(disk):
         for name, blob in files:
             put(disk, name, blob)
     r = boot(label, mutate=mutate, nsc='2026-12-12 14:03:05')
-    got = [l for l in r['drv'] if 'rejected' in l]
-    want = ['[FAIL] Driver %s: rejected, code %d' % (name[:-4], code)
+    got = [l for l in r['drv'] if 'refused' in l]
+    want = ['[FAIL] Driver %s: refused %d' % (name[:-4], code)
             for (name, _), code in zip(files, codes)]
     # sorted by path, so "a_" before "nsc"; the log keeps directory order
     check(got == want, '%s' % label, [r['drv'], want])
@@ -284,9 +284,9 @@ def mk_dir_and_empty(disk):
 refused('bad6', [('bc.drv', header(load=0xE000, body=good_body))], [1])   # on top of COPYIN_LC
 refused('bad5', [('bx.drv', header(size=0xFFFF, body=good_body))], [2])   # 256 pages: wraps to 0
 r = boot('bad4', mutate=mk_dir_and_empty, nsc='2026-12-12 14:03:05')
-want = ['[FAIL] Driver be: rejected, code 4', '[FAIL] Driver bw: rejected, code 1',
-        '[FAIL] Driver bd: rejected, code 2']
-got = sorted(l for l in r['drv'] if 'rejected' in l)
+want = ['[FAIL] Driver be: refused 4', '[FAIL] Driver bw: refused 1',
+        '[FAIL] Driver bd: refused 2']
+got = sorted(l for l in r['drv'] if 'refused' in l)
 check(got == sorted(want), 'an empty file (4), a size past the arena (1), a directory named x.drv (2)', [r['drv'], want])
 check(any('No-Slot Clock 2026-12-12 14:03:05' in l for l in r['drv']), 'bad4: nsc, after them, still loads', r['drv'])
 
@@ -307,7 +307,7 @@ def stack(disk):
 
 r = boot('stack', mutate=stack, nsc='2026-12-12 14:03:05')
 want = ['[ OK ] Driver a1: one', '[ OK ] Driver b1: stays',
-        '[FAIL] Driver c1: rejected, code 1', '[ OK ] Driver d1: above',
+        '[FAIL] Driver c1: refused 1', '[ OK ] Driver d1: above',
         '[FAIL] Driver e1: it failed']
 check([l for l in r['drv'] if 'nsc' not in l] == want, 'one-shot, resident, an overlap refused, a second resident, a failing init', [r['drv'], want])
 check(any('No-Slot Clock' in l for l in r['drv']), 'nsc, the first entry, loaded too', r['drv'])

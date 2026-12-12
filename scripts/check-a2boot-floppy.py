@@ -160,8 +160,8 @@ check(r['pc'] != 0x0C04 and any('A2BOOT: NO STAGE 2' in l for l in r['screen']),
 print('stage 2 runs')
 r = boot(nib, 'run', '--until', 'drive 1', halt=None, limit=200000000)
 screen = ' '.join(r['screen'])
-check('a2boot 1.0' in screen and 'booted from a Disk II: slot 6 drive 1' in screen,
-      'stage 2 prints "booted from a Disk II: slot 6 drive 1"', r['screen'][:6])
+check('a2boot 1.0' in screen and 'Disk II boot: slot 6 drive 1' in screen,
+      'stage 2 prints "Disk II boot: slot 6 drive 1"', r['screen'][:6])
 
 print('check-a2boot-floppy: ' + ('FAIL' if fails else 'PASS'))
 sys.exit(1 if fails else 0)

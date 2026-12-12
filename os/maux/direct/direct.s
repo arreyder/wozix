@@ -384,19 +384,32 @@ global_page:
         sta dv_all
         rts
 
-; KSEG to language-card bank 2 (the kernel's LCBANK1_RAM)
-kseg:
-        bit $C083
-        bit $C083
-        lda #<KSEG_STAGE
-        sta MLIPTR
+; KSEG to language-card bank 2 (the kernel's LCBANK1_RAM), and COPYIN_LC (A2-909, the long
+; copy of COPYIN_ENTRY) to the card's common half, before anything calls COPYIN_ENTRY with the
+; card reading RAM: one copy of X pages from (MLIPTR) to (MLIPTR+2). COPYIN_LC is staged at
+; $0A00 by a segment of its own (A2-933; free until the kernel runs and not the SmartPort's
+; $0800 buffer) and is one page here: its 192 bytes, and 64 of whatever follows them, into
+; $E000-$E0FF, which the driver arena (from $E100) leaves alone.
+        .assert (<KSEG_STAGE | <KSEG_DEST | <LC_STAGE | <K_COPYIN_LC) = 0, error, "the copy keeps page-aligned addresses"
+kseg:   stz MLIPTR
         lda #>KSEG_STAGE
         sta MLIPTR+1
-        lda #<KSEG_DEST
-        sta MLIPTR+2
+        stz MLIPTR+2
         lda #>KSEG_DEST
         sta MLIPTR+3
         ldx #KSEG_PAGES
+        bra copy_lc
+lc_copyin:
+        stz MLIPTR
+        lda #>LC_STAGE
+        sta MLIPTR+1
+        stz MLIPTR+2
+        lda #>K_COPYIN_LC
+        sta MLIPTR+3
+        ldx #1
+copy_lc:
+        bit $C083
+        bit $C083
         ldy #0
 :       lda (MLIPTR),y
         sta (MLIPTR+2),y
@@ -405,21 +418,6 @@ kseg:
         inc MLIPTR+1
         inc MLIPTR+3
         dex
-        bne :-
-        bit $C082
-        rts
-
-; COPYIN_LC, the long copy of COPYIN_ENTRY, into the card's common half (A2-909):
-; before anything calls COPYIN_ENTRY with the card reading RAM. From $0A00, where the
-; image has put it (free until the kernel runs and not the SmartPort's $0800 buffer).
-lc_copyin:
-        bit $C083
-        bit $C083
-        ldy #0
-:       lda LC_STAGE,y
-        sta K_COPYIN_LC,y
-        iny
-        cpy #LC_LEN
         bne :-
         bit $C082
         rts
@@ -893,12 +891,12 @@ drvload:
         sta dent
         lda #>(dirbuf+4+39)
         sta dent+1
-        lda #12
-        sta dcount
 @next:  lda dent                ; DP is not kept across the MLI calls
         sta DP
         lda dent+1
         sta DP+1
+        lda (DP)                ; a free slot ends the list, and the byte after the
+        beq @out                ; 12th (the block's last) is one
         jsr drventry
         clc
         lda dent
@@ -906,15 +904,13 @@ drvload:
         sta dent
         bcc :+
         inc dent+1
-:       dec dcount
-        bne @next
+:       bra @next
 @out:   rts
 
 ; the file at DP: "NAME.drv" (a directory of that name is opened, read and
 ; refused as having no header); then nodrv=, load, init, log
 drventry:
-        ldy #0
-        lda (DP),y              ; storage type and name length; 0: a free slot
+        lda (DP)                ; storage type and name length; 0: a free slot
         and #$0F
         sta dn
         cmp #5
@@ -957,7 +953,7 @@ drventry:
 @off:   jsr dok
         lda #<m_off
         ldx #>m_off
-        jmp dend_line
+        bra dend_line
 @load:  ldx #8                  ; path = "/lib/drv/" and the whole name
 :       lda drvdir,x
         sta path+1,x
@@ -1206,9 +1202,7 @@ drvrun:
         jsr dput
         lda dtype
         cmp #1
-        bne @rts
-        lda p_clock+13          ; a nonzero top byte: a clock was read
-        beq @rts
+        bne @rts                ; (seconds of 0: clk_base 0 is "not set" to pdos, a no-op)
         jsr $BF00
         .byte $D8               ; PD_SETATTR whose mask is PD_SA_CLOCK (A2-902)
         .word p_clock
@@ -1378,8 +1372,8 @@ m_banks:  .byte "MAUX: NEEDS 4 MB RAMWORKS", 0
 m_noroot: .byte "MAUX: CANNOT MOUNT ROOT", 0
 m_drv:    .byte "Driver ", 0
 m_colon:  .byte ": ", 0
-m_off:    .byte "off by nodrv=", 0
-m_rej:    .byte "rejected, code ", 0
+m_off:    .byte "off", 0
+m_rej:    .byte "refused ", 0
 suffix:   .byte ".drv"
 magic:    .byte "A2DV"
 nodrv_all: .byte "nodrv=all", 0
@@ -1451,7 +1445,6 @@ path:     .res 32
 pat:      .res 24
 dent:     .res 2                ; the directory entry, kept across the MLI calls
 dnext:    .res 1                ; the first free page of the arena
-dcount:   .res 1
 dn:       .res 1
 dn3:      .res 1
 dws:      .res 1

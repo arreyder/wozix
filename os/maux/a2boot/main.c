@@ -520,11 +520,11 @@ int main(void)
 
     if (!(BI[BI_SP_ENTRY] | BI[BI_SP_ENTRY + 1])) {     /* A2-932: a Disk II loaded us */
         set_cols(40);
-        print("a2boot 1.0\nbooted from a Disk II: slot ");
+        print("a2boot 1.0\nDisk II boot: slot ");
         print_num(BI[BI_SLOT]);
         print(" drive ");
         print_num(BI[BI_UNIT]);
-        print("\nthe loader is done; a reader for the\nfile system on it is not here yet\n");
+        print("\nno file system reader yet\n");
         return 0;
     }
     sp_unit = BI[BI_UNIT];

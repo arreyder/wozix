@@ -132,7 +132,7 @@ where boot1 starts; stage 2 at 8,018 B ends on track 2, and the head stays there
 
 **Boot info at the handoff** (`$0300`, which stage 2 completes): BI_SLOT 6, BI_UNIT 1 (drive 1),
 BI_SP_ENTRY, BI_BLK_ENTRY and BI_FS_START all 0, X = `$60`. A zero SmartPort entry is how stage 2
-knows it was loaded from a Disk II: it says so (`booted from a Disk II: slot 6 drive 1`) and
+knows it was loaded from a Disk II: it says so (`Disk II boot: slot 6 drive 1`) and
 stops. It has no reader for a file system on a floppy yet; this is the loader, not the volume.
 
 **Limits.** 16-sector (P6) Disk II formats only, drive 1, the 35-track 140 KB medium; stage 2 is
