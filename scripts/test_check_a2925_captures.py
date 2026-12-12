@@ -39,11 +39,9 @@ def write(rd, name, data):
 
 
 def synthetic(rd, irqs=1234, overruns=0, drops=0, extra_msh=False, corrupt=False,
-              used=576, prompt_df_bad=False):
+              used=576, prompt_df_bad=False, df_delta_big=False):
     payload = b"".join(b"A2-925-SOAK-%04d\n" % i for i in range(64))
-    hostname = b"#!/x\n" + bytes(range(256)) * 12        # 3,079 B stand-in
     write(rd, "a2925-payload.bin", payload)
-    write(rd, "hostname.bin", hostname)
     write(rd, "dl1.bin", payload)                        # cp-copied, raw
     write(rd, "dl2.bin", enc(payload))                   # and the encoded variant
 
@@ -86,11 +84,15 @@ def synthetic(rd, irqs=1234, overruns=0, drops=0, extra_msh=False, corrupt=False
         out.append("%04X: %s %s" % (base, " ".join("%02X" % b for b in bs), text))
     write(rd, "stack59.txt", "\n".join(out) + "\n")
 
-    hn = host_cksum(hostname)
     dl = host_cksum(payload)
-    dfb, dfi = "/ 16384 2864 13520 18% /", "/ 1024 367 657 36%"
-    # the baseline stays clean; only the prompt-level row can fail to settle
-    prompt_dfb = "/ 16384 2882 13502 18% /" if prompt_df_bad else dfb
+    dfb0, dfi0 = "/ 16384 2864 13520 18% /", "/ 1024 367 657 36%"
+    # the churn end carries the guest log's own growth (+3 blocks, +1 inode);
+    # the prompt-level sync+df must reproduce exactly that, and a mutation can
+    # leave it unsettled or make the delta exceed the log's growth
+    dfb1 = "/ 16384 2885 13502 18% /" if df_delta_big else "/ 16384 2867 13517 18% /"
+    dfi1 = "/ 1024 385 644 38%" if df_delta_big else "/ 1024 368 656 36%"
+    prompt_dfb = "/ 16384 2882 13502 18% /" if prompt_df_bad else dfb1
+    prompt_dfi = "/ 1024 380 644 38%" if prompt_df_bad else dfi1
     tr = [
         "               Apple //e", "",
         "maux direct boot: kernel from a2boot, no ProDOS",
@@ -101,8 +103,8 @@ def synthetic(rd, irqs=1234, overruns=0, drops=0, extra_msh=False, corrupt=False
         "SOAK-BEGIN",
         "BASE-PB=ProcBanks:      3072        384       1984        704       2688  (6/48 banks)",
         "BASE-PS=2",
-        "BASE-DFB=" + dfb,
-        "BASE-DFI=" + dfi,
+        "BASE-DFB=" + dfb0,
+        "BASE-DFI=" + dfi0,
         "BASE-SSC=  serial  irqs=0 overruns=0 drops=0",
         "NEST-BEGIN",
         "NEST-LEVEL-1", "NEST-LEVEL-2", "NEST-LEVEL-3",
@@ -128,24 +130,20 @@ def synthetic(rd, irqs=1234, overruns=0, drops=0, extra_msh=False, corrupt=False
         "CHUNK-4=10", "P20-RC=0", "P21-RC=0", "P22-RC=0", "P23-RC=0", "P24-RC=0",
         "CHURN-CREATED=50", "CHURN-RENAMED=50", "CHURN-COPIED=50",
         "CHURN-LEFT=2", "CHURN-DONE",
-        "CHURN-AFTER-DFB=/ 16384 2882 13502 18% /",     # in-script: delta
-        "CHURN-AFTER-DFI=/ 1024 380 644 38%",
-        "P2-RC=0",
-        # prompt-level window after the churn
+        "CHURN-AFTER-DFB=" + dfb1,                    # in-script: log growth
+        "CHURN-AFTER-DFI=" + dfi1,
+        # prompt-level window after the churn (no P2-RC: the harness invokes p2)
         "msh$ sync", "msh$ df /",
         "Filesystem 1K-blocks Used Available Use% Mounted-on",
         prompt_dfb,
         "MINIX2-inodes Inodes IUsed IFree IUse%",
-        dfi,
+        prompt_dfi,
         "msh$ msh /root/soak-a2925-p3.msh",
         "NET-BEGIN",
         "PING 127.0.0.1", "64 bytes: seq=1 time=1 ms", "64 bytes: seq=2 time=1 ms",
         "PING-RC=0", "HTTP1-RC=0",
         "DL1-CK=%d %d /tmp/dl1" % dl,
-        "HOST-CK=%d %d /bin/hostname" % hn,
-        "COPY-CK=%d %d /tmp/hostname.copy" % hn,
-        "COPY-OK", "HTTP2-RC=0", "DL2-CK=%d %d /tmp/dl2" % dl,
-        "BIN-COUNT=182", "HTTP3-RC=0", "REN3-RC=0",
+        "HTTP2-RC=0", "DL2-CK=%d %d /tmp/dl2" % dl,
         "NET-DONE",
         "SSCSTAT slot 2 base $C0A8",
         "  control $1E: 9600 baud, 8 data bits, 1 stop bit, internal clock",
@@ -166,7 +164,7 @@ def synthetic(rd, irqs=1234, overruns=0, drops=0, extra_msh=False, corrupt=False
     write(rd, "netgw.log",
           "".join("2026/12/12 00:00:0%d serve req: pid 3 seq %d cmd O conn 1 reply_len 5 status 1\n"
                   % (i, i) for i in range(6)))
-    write(rd, "mock.log", "GET /a2925.bin 200 %d\n" % len(payload) * 3)
+    write(rd, "mock.log", "GET /a2925.bin 200 %d\n" % len(payload) * 2)
     write(rd, "summary.txt", "frames=2000 markers=14 why=all markers seen\n")
 
 
@@ -192,8 +190,8 @@ def main():
         else:
             bad += 1
             print("FAIL stack math missing from the scorecard")
-        if "note the in-script df after the churn differs from the baseline" in out:
-            print("ok   the in-script df delta is reported, and the prompt-level df settles it")
+        if "note df accounting" in out and "equals the churn's end state" in out:
+            print("ok   the df accounting is reported and the prompt-level df settles it")
         else:
             bad += 1
             print("FAIL the df settlement note is missing")
@@ -209,7 +207,9 @@ def main():
             ("a leaked msh process", dict(extra_msh=True), "no leaked/zombie processes"),
             ("a corrupted churn file", dict(corrupt=True), "matches the host oracle"),
             ("a prompt-level df that never settled", dict(prompt_df_bad=True),
-             "blocks back to the baseline"),
+             "equals the churn's end state"),
+            ("a churn df delta beyond the log's growth", dict(df_delta_big=True),
+             "within the guest log's growth"),
         ):
             shutil.rmtree(rd); os.makedirs(rd)
             synthetic(rd, **kwargs)

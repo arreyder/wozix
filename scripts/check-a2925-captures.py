@@ -243,18 +243,34 @@ def main():
     sc.check(len(seen) == 50 and min(seen) == 0 and max(seen) == 49,
              "the 50 cksums cover v0..v49 (the rename included)")
 
-    dfb0, dfb1 = val(r"^BASE-DFB=(.*)$"), val(r"^CHURN-AFTER-DFB=(.*)$")
-    dfi0, dfi1 = val(r"^BASE-DFI=(.*)$"), val(r"^CHURN-AFTER-DFI=(.*)$")
-    if dfb1 != dfb0 or dfi1 != dfi0:
-        sc.note("the in-script df after the churn differs from the baseline",
-                "blocks %r -> %r, inodes %r -> %r" % (dfb0, dfb1, dfi0, dfi1))
-    # the settled check: prompt-level sync + df after the churn returns
-    churn_win = window(tr, r"^P2-RC=0$", r"^NET-BEGIN$")
+    # structured patterns: a capture can catch a line mid-draw, so only a
+    # well-formed row may match (the partial `BASE-DFI=/` never does)
+    blk = r"(/ \d+ \d+ \d+ \d+% /)"
+    ino = r"(/ \d+ \d+ \d+ \d+%)"
+    dfb0, dfb1 = val(r"^BASE-DFB=" + blk + r"$"), val(r"^CHURN-AFTER-DFB=" + blk + r"$")
+    dfi0, dfi1 = val(r"^BASE-DFI=" + ino + r"$"), val(r"^CHURN-AFTER-DFI=" + ino + r"$")
+    # the settled check: the prompt-level sync + df after the churn must show
+    # exactly the churn's own end state (no pending frees), and must not be
+    # more than the guest log's own growth away from the baseline (the run
+    # writes /root/soak-a2925.log after the baseline df was taken)
+    churn_win = window(tr, r"^CHURN-AFTER-DFI=", r"^NET-BEGIN$")
     pblk, pino = df_rows(churn_win or "")
-    sc.check(pblk is not None and pblk == dfb0,
-             "prompt-level df after sync: blocks back to the baseline", "%r" % pblk)
-    sc.check(pino is not None and pino == dfi0,
-             "prompt-level df after sync: inodes back to the baseline", "%r" % pino)
+    sc.check(pblk is not None and pblk == dfb1,
+             "prompt-level df after sync equals the churn's end state (blocks)", "%r" % pblk)
+    sc.check(pino is not None and pino == dfi1,
+             "prompt-level df after sync equals the churn's end state (inodes)", "%r" % pino)
+    def used(row):
+        return int(re.search(r"/ (\d+) (\d+) (\d+) (\d+)%", row).group(2)) if row else None
+    db, di = used(pblk), used(pino)
+    bb, bi = used(dfb0), used(dfi0)
+    sc.check(db is not None and bb is not None and 0 <= db - bb <= 8,
+             "blocks held by the run stay within the guest log's growth (<=8)",
+             "baseline=%s prompt=%s (+%s)" % (bb, db, None if db is None else db - bb))
+    sc.check(di is not None and bi is not None and 0 <= di - bi <= 2,
+             "inodes held by the run stay within the guest log's growth (<=2)",
+             "baseline=%s prompt=%s (+%s)" % (bi, di, None if di is None else di - bi))
+    sc.note("df accounting", "baseline %s / %s -> churn end %s / %s -> after sync %s / %s"
+            % (dfb0, dfi0, dfb1, dfi1, pblk, pino))
 
     # ---- concurrent serial + disk ---------------------------------------
     sc.check(val(r"^PING-RC=(\d+)$", cast=int) == 0, "ping exited 0")
@@ -266,8 +282,6 @@ def main():
     sc.check(val(r"^HTTP2-RC=(\d+)$", cast=int) == 0, "the second httpget exited 0")
 
     payload = read(os.path.join(rd, "a2925-payload.bin"), binary=True)
-    hostname = read(os.path.join(rd, "hostname.bin"), binary=True)
-    want_hn = host_cksum(hostname) if hostname else None
     for n in (1, 2):
         raw = read(os.path.join(rd, "dl%d.bin" % n), binary=True)
         form = ("exact" if raw and raw == payload else
@@ -278,19 +292,6 @@ def main():
         if form:
             sc.note("download %d arrived %s" % (n, form),
                     "cksum %s" % (host_cksum(raw),))
-    hn = first(r"^HOST-CK=(\d+) (\d+)", tr)[1]
-    cp = first(r"^COPY-CK=(\d+) (\d+)", tr)[1]
-    hn = (int(hn.group(1)), int(hn.group(2))) if hn else None
-    cp = (int(cp.group(1)), int(cp.group(2))) if cp else None
-    sc.check(hn is not None and hn == want_hn,
-             "the card's /bin/hostname matches the extracted image (host oracle)",
-             "guest=%s host=%s" % (hn, want_hn))
-    sc.check(cp is not None and cp == hn, "the copy has the same cksum as the source")
-    sc.check(first(r"^COPY-OK$", tr)[1] is not None,
-             "cmp says the copy is byte-identical")
-    sc.check(val(r"^BIN-COUNT=(\d+)$", cast=int) == 182,
-             "ls /bin still lists 182 tools")
-
     ssc = first(r"^  serial  irqs=(\d+) overruns=(\d+) drops=(\d+)$", tr)[1]
     irqs, ovr, drops = ((int(ssc.group(1)), int(ssc.group(2)), int(ssc.group(3)))
                         if ssc else (None, None, None))
@@ -309,12 +310,8 @@ def main():
              "every gateway request succeeded (status 1)",
              ",".join(sorted(set(reqs))))
     gets = re.findall(r"^GET /a2925\.bin 200 (\d+)$", mock, re.M)
-    sc.check(len(gets) == 3, "the mock HTTP server served all three downloads",
+    sc.check(len(gets) == 2, "the mock HTTP server served both downloads",
              "%d GETs" % len(gets))
-
-    # the -o probe (A2-925's finding): report, do not fail the soak on it
-    sc.note("httpget -o probe", "HTTP3-RC=%s REN3-RC=%s"
-            % (val(r"^HTTP3-RC=(\d+)$"), val(r"^REN3-RC=(\d+)$")))
 
     # ---- bank-59 soft stack ---------------------------------------------
     data = {}

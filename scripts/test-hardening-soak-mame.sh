@@ -102,7 +102,10 @@ stage() {
     # the mock HTTP port goes into the staged guest script, so it must be
     # chosen before staging and recorded for the run
     local mport gport
-    mport=$((20000 + RANDOM % 20000))
+    # < 32768: httpget keeps its port in a 16-bit int (llvm-mos), so a
+    # larger port formats negative into the URL and the gateway refuses it
+    # with StInvalidDevspec (A2-926 boot 1: 35870 -> "-29666", status 165)
+    mport=$((20000 + RANDOM % 11000))
     gport=$((20000 + RANDOM % 20000))
     printf '%s %s\n' "$mport" "$gport" > "$OUT/a2925.ports"
     local f
@@ -169,6 +172,7 @@ run() {
     "$A2GW" -v -listen "127.0.0.1:$gport" -allow-ping -allow "127.0.0.1/32" \
         >"$OUT/netgw.log" 2>&1 &
     local gwpid=$!
+    : > "$OUT/mock.log"
     python3 scripts/a2925-mock-http.py --port "$mport" \
         --payload-out "$OUT/a2925-payload.bin" --log "$OUT/mock.log" \
         >"$OUT/mock.out" 2>&1 &
