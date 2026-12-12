@@ -15,6 +15,13 @@
  * CRC-16, the live $C011-$C01F softswitch page, and a SmartPort signature
  * summary. The default output is unchanged, byte for byte.
  *
+ * A2-934: a SmartPort card whose ROM page carries "SoftSP" is the A2Pico softSP ("slot 5
+ * SmartPort (A2Pico softSP)"), and a Uthernet II (a WIZnet W5100: no ROM, four registers at
+ * $C080 + 16 * slot + 4 to + 7) is found by its registers, in the slots whose ROM was not
+ * recognised -- slot 3 included, where the //e's internal 80-column ROM hides whatever is
+ * plugged in. The probe is lss_w5100 in lsslot_core.h: six writes to +4 to +6, put back.
+ * -v adds the card's registers and softSP's entry points.
+ *
  * 0 kernel bytes: a userland probe of documented soft switches. */
 #include <string.h>
 
@@ -145,29 +152,41 @@ int main(int argc, char **argv)
 
     for (slot = 1; slot <= 7; ++slot) {
         volatile unsigned char *p = (volatile unsigned char *)(0xC000u + (slot << 8));
-        unsigned char b01 = 0, b03 = 0, b05, b07, b0b, b0c;
-        unsigned type;
+        volatile unsigned char *io = (volatile unsigned char *)(0xC080u + (slot << 4));
+        unsigned char b01 = 0, b03 = 0, b05 = 0, b07 = 0, b0b = 0, b0c = 0;
+        unsigned type = LSS_NONE, rtr = 0, rcr = 0;
+        int internal = 0, softsp = 0, w5100 = 0;
 
         if (slot == 3 && (C017 & 0x80) == 0) {
-            tf_puts(1, "slot ");
-            tf_u32(1, slot);
-            tf_puts(1, "   internal 80-column ROM (not scanned)\n");
-            continue;
+            internal = 1;               /* $C3xx is the //e's 80-column ROM: not the card's */
+        } else {
+            b05 = slot_rd(p, 5);        /* pure reads: no store cycles */
+            b07 = slot_rd(p, 7);
+            b0b = slot_rd(p, 0x0B);
+            b0c = slot_rd(p, 0x0C);
+            type = lss_classify(0, 0, b05, b07, b0b, b0c);
+            if (type == LSS_NONE && b05 == 0x03 && (b07 == 0x00 || b07 == 0x3C)) {
+                b03 = slot_rd(p, 3);
+                b01 = slot_rd(p, 1);    /* only inside the matched pattern */
+                type = lss_classify(b01, b03, b05, b07, b0b, b0c);
+            }
+            if (type == LSS_SMARTPORT)
+                softsp = lss_softsp(p);
         }
-        b05 = slot_rd(p, 5);            /* pure reads: no store cycles */
-        b07 = slot_rd(p, 7);
-        b0b = slot_rd(p, 0x0B);
-        b0c = slot_rd(p, 0x0C);
-        type = lss_classify(0, 0, b05, b07, b0b, b0c);
-        if (type == LSS_NONE && b05 == 0x03 && (b07 == 0x00 || b07 == 0x3C)) {
-            b03 = slot_rd(p, 3);
-            b01 = slot_rd(p, 1);        /* only inside the matched pattern */
-            type = lss_classify(b01, b03, b05, b07, b0b, b0c);
-        }
+        if (type == LSS_NONE)           /* a card with no ROM we know: look at its registers */
+            w5100 = lss_w5100(io, &rtr, &rcr);
         tf_puts(1, "slot ");
         tf_u32(1, slot);
         tf_puts(1, "   ");
-        tf_puts(1, lss_name(type));
+        if (internal) {
+            tf_puts(1, "internal 80-column ROM (not scanned)");
+            if (w5100)
+                tf_puts(1, " + Uthernet II (W5100)");
+        } else {
+            tf_puts(1, w5100 ? "Uthernet II (W5100)" : lss_name(type));
+            if (softsp)
+                tf_puts(1, " (A2Pico softSP)");
+        }
         tf_nl(1);
         if (verbose && type != LSS_NONE) {
             /* The slot's own $Cn00-$CnFF page. These are reads of the card's
@@ -192,6 +211,30 @@ int main(int argc, char **argv)
             tf_hex8u(1, b0b); tf_putc(1, ' ');
             tf_hex8u(1, b0c);
             tf_puts(1, " (no MLI probe: active I/O left alone)\n");
+        }
+        if (verbose && softsp) {
+            unsigned entry = 0xC000u + (slot << 8) + slot_rd(p, 0xFF);
+
+            tf_puts(1, "softsp   slot ");
+            tf_u32(1, slot);
+            tf_puts(1, "  block entry ");
+            hex16(1, entry);
+            tf_puts(1, ", SmartPort ");
+            hex16(1, entry + 3);
+            tf_nl(1);
+        }
+        if (verbose && w5100) {
+            tf_puts(1, "w5100    slot ");
+            tf_u32(1, slot);
+            tf_puts(1, "  registers ");
+            hex16(1, 0xC084u + (slot << 4));
+            tf_puts(1, "-");
+            hex16(1, 0xC087u + (slot << 4));
+            tf_puts(1, "  RTR=");
+            hex16(1, rtr);
+            tf_puts(1, " RCR=");
+            tf_hex8u(1, (unsigned char)rcr);
+            tf_nl(1);
         }
     }
     (void)CLRROM;                       /* any $CFFF access (even a read)

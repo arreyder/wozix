@@ -47,6 +47,78 @@ static inline unsigned lss_classify(uint8_t b01, uint8_t b03, uint8_t b05, uint8
     return LSS_NONE;
 }
 
+/* ---- A2-934: the A2Pico softSP and the Uthernet II -------------------------
+ *
+ * softSP is a SmartPort card ($Cn01/03/05/07 = $20 $00 $03 $00 like any other) whose
+ * ROM page carries "6ASoftSP" in its tail; its block entry is $Cn00 + [$CnFF] ($0A on
+ * the bench card, so $C50A, and the SmartPort dispatch three bytes on, $C50D). Only
+ * pure reads of the card's own ROM page, and only once the SmartPort signature matched:
+ * lsslot -v reads that page for its CRC anyway. */
+static inline int lss_softsp(const volatile unsigned char *page)
+{
+    static const char tag[] = "SoftSP";
+    unsigned i, k = 0;
+
+    for (i = 8; i < 256; i++) {
+        unsigned char c = page[i];
+
+        if (c == (unsigned char)tag[k]) {
+            if (++k == 6)
+                return 1;
+        } else {
+            k = (c == (unsigned char)tag[0]) ? 1 : 0;
+        }
+    }
+    return 0;
+}
+
+/* The Uthernet II is a WIZnet W5100 behind four registers in the slot's device-select page,
+ * $C080 + 16 * slot + 4 to + 7: the mode register MR (bit 0 IND, bit 1 AI, bit 7 RST), the
+ * indirect address pair IDM_AR0/IDM_AR1 and the data port IDM_DR. The card has no ROM, so
+ * the ROM scan shows nothing there (and in slot 3 the //e's internal 80-column ROM answers
+ * at $C3xx whatever is plugged in): the registers are all there is to look at.
+ *
+ * lss_w5100 reads the three it will change, sets MR to IND|AI, reads the retry time RTR
+ * ($0017-$0018) and the retry count RCR ($0019) through the address pair, and puts MR and
+ * the address back (MR without bit 7, the chip's reset: it never reads as set on a W5100, and
+ * is never written): six writes to + 4 to + 6 and nothing else, no access outside the four
+ * registers. A reset chip has RTR = $07D0 and RCR = $08; anything else (including a W5100
+ * whose driver changed them) is "not seen", and so is a bus that floats or a card that
+ * merely remembers what is written to it. The caller does not call this for a slot whose
+ * ROM it recognised: a Disk II's phases, an SSC's registers and the rest are not ours to
+ * write. The access macros are the test's hook. */
+#ifndef LSS_IO_RD
+#define LSS_IO_RD(io, r)    ((io)[(r)])
+#define LSS_IO_WR(io, r, v) ((io)[(r)] = (unsigned char)(v))
+#endif
+#define LSS_W5100_MR   4
+#define LSS_W5100_AR0  5
+#define LSS_W5100_AR1  6
+#define LSS_W5100_DR   7
+#define LSS_W5100_RTR  0x07D0u
+#define LSS_W5100_RCR  0x08u
+
+static inline int lss_w5100(volatile unsigned char *io, unsigned *rtr, unsigned *rcr)
+{
+    unsigned char mr = LSS_IO_RD(io, LSS_W5100_MR);
+    unsigned char a0 = LSS_IO_RD(io, LSS_W5100_AR0);
+    unsigned char a1 = LSS_IO_RD(io, LSS_W5100_AR1);
+    unsigned char hi, lo, rc;
+
+    LSS_IO_WR(io, LSS_W5100_MR, 0x03);          /* indirect bus, address auto-increment */
+    LSS_IO_WR(io, LSS_W5100_AR0, 0x00);
+    LSS_IO_WR(io, LSS_W5100_AR1, 0x17);         /* RTR */
+    hi = LSS_IO_RD(io, LSS_W5100_DR);
+    lo = LSS_IO_RD(io, LSS_W5100_DR);
+    rc = LSS_IO_RD(io, LSS_W5100_DR);           /* RCR, $0019 */
+    LSS_IO_WR(io, LSS_W5100_AR0, a0);
+    LSS_IO_WR(io, LSS_W5100_AR1, a1);
+    LSS_IO_WR(io, LSS_W5100_MR, mr & 0x7F);     /* RST (bit 7) reads 0 on a W5100: never send it */
+    *rtr = (unsigned)((hi << 8) | lo);
+    *rcr = rc;
+    return *rtr == LSS_W5100_RTR && *rcr == LSS_W5100_RCR;
+}
+
 /* $FBB3/$FBC0 = the //e ROM bytes: $06 and $E0 are the enhanced pair. */
 static inline const char *lss_rom(uint8_t fbb3, uint8_t fbc0)
 {

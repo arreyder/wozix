@@ -58,4 +58,8 @@ gcc -std=gnu99 -O2 -Wall -DVR_EMU_6502_STATIC -I "$VR" -o "$W/drv_test" \
 "$W/drv_test" build/workstation/drv/nsc.drv | tail -3
 timeout 1800 python3 -I -B scripts/check-direct-drv.py "$W/sim" "$W/sp.bin" \
     "$W/drv" "$W/ws.hdv" "$ROOT"
+# A2-934: booted from the A2Pico softSP in slot 5 (/dev/s5d1), lsslot's softSP and Uthernet II
+# (W5100) detection, and the cards that must not be taken for one
+echo "== workstation: slot 5 softSP, Uthernet II =="
+timeout 1800 python3 -I -B scripts/check-direct-slot5.py "$W/sim" "$W/slot5" "$W/ws.hdv" "$ROOT"
 echo "test-direct-workstation: PASS"

@@ -51,6 +51,19 @@
  *                       --disk2-noise, are the passes it reads (without this
  *                       every read of a nibble is a try)
  *     --halt ADDR       stop when PC reaches ADDR
+ *     --slot N          the SmartPort card (CARDROM) is in slot N, 1-7 (A2-934; default
+ *                       7): its ROM at $CN00, its I/O at $C080 + 16 * N, the boot
+ *                       entered with X = 16 * N. Build the card with
+ *                       scripts/build-sp-card.sh N
+ *     --w5100 SLOT [MR AR]  a Uthernet II in SLOT: a WIZnet W5100 behind four registers,
+ *                       $C084+16*SLOT mode (MR), address high and low (IDM_AR0/1) and the
+ *                       data port (IDM_DR), with RTR = $07D0 and RCR = $08 as after a
+ *                       reset; MR and AR start as given (hex), to see them put back
+ *     --echo-io SLOT    a card in SLOT that is not a W5100: its four registers at +4 to +7
+ *                       read back the last byte written to each
+ *     --ff-io SLOT      a slot whose I/O reads $FF (a floating bus)
+ *                       The IO line after STATE gives the writes each slot's +4 to +7 saw,
+ *                       and the W5100's mode and address at the end
  *     --poison ADDR LEN fill main memory with $00 when the first keys are
  *                       typed: code that was meant to be discarded
  *     --dump FILE       write main $0000-$BFFF there when stopping
@@ -128,6 +141,12 @@ static int nsc_pos;                     /* 0-63 pattern bits matched, 64-127 dat
 static bool nsc_dead;                   /* a pattern bit missed: dead until a reset */
 static unsigned nsc_resets, nsc_pattern, nsc_data, nsc_open, nsc_miss;
 static bool slotc3rom, intcxrom;        /* $C00A/$C00B and $C006/$C007 */
+
+/* the card in --slot, and slot I/O of other cards (A2-934) */
+static int spslot = 7;
+static int w5_slot, echo_slot, ff_slot;                 /* 0: none */
+static uint8_t w5_mr, w5_ar0, w5_ar1, w5_mem[0x8000], echo_reg[4];
+static unsigned w5_reads, w5_writes, io_w47[8];         /* writes to +4..+7, by slot */
 /* a Disk II in slot 6 with a drive (--disk2, A2-932) */
 static bool d2_on;
 static uint8_t d2_nib[35][6656];
@@ -170,7 +189,7 @@ static uint8_t *cell(uint16_t a, bool writing)
     if (aux && !writing && a >= 0x4000 && bank >= 2) {
         uint16_t pc = vrEmu6502GetPC(cpu);
 
-        if (pc >= 0xC700 && pc < 0xCA00)
+        if (pc >= 0xC000 + spslot * 0x100u && pc < 0xC000 + spslot * 0x100u + 0x300u)
             return &volume[((long)(bank - 2) * 0x8000 + a - 0x4000) %
                            (long)sizeof volume];
     }
@@ -219,7 +238,7 @@ static uint8_t switches(uint16_t a)
         else
             prewrite = 1;
     }
-    if (a == 0xC0F3)
+    if (a == 0xC083 + 16 * (unsigned)spslot)
         return sp_err;
     if (ssc && a == 0xC0A9)             /* transmitter empty; a byte in; no carrier */
         return (uint8_t)(0x10 | (sscqh != sscqt ? 0x08 : 0) |
@@ -328,8 +347,74 @@ static uint8_t d2_io(uint16_t a)
     return 0;
 }
 
+/* Slot I/O $C090-$C0FF of the cards --w5100, --echo-io and --ff-io make. Returns true if one
+ * of them answers. */
+static bool slot_dev(uint16_t a, bool writing, uint8_t v, uint8_t *out)
+{
+    int slot = (a - 0xC080) >> 4, reg = a & 15;
+
+    if (slot < 1 || slot > 7 || reg < 4 || reg > 7)
+        return false;
+    if (writing)
+        io_w47[slot]++;
+    if (slot == w5_slot) {
+        unsigned at = (unsigned)(w5_ar0 << 8 | w5_ar1) & 0x7FFF;
+
+        if (writing)
+            w5_writes++;
+        else
+            w5_reads++;
+        switch (reg) {
+        case 4:
+            if (writing) {
+                if (v & 0x80) {             /* reset: the registers as after power on */
+                    memset(w5_mem, 0, sizeof w5_mem);
+                    w5_mem[0x17] = 0x07;
+                    w5_mem[0x18] = 0xD0;
+                    w5_mem[0x19] = 0x08;
+                    v &= 0x7F;
+                }
+                w5_mr = v;
+            } else {
+                *out = w5_mr;
+            }
+            break;
+        case 5: if (writing) w5_ar0 = v; else *out = w5_ar0; break;
+        case 6: if (writing) w5_ar1 = v; else *out = w5_ar1; break;
+        default:                            /* IDM_DR, the data port, auto-increment on MR bit 1 */
+            if (writing)
+                w5_mem[at] = v;
+            else
+                *out = w5_mem[at];
+            if (w5_mr & 2) {
+                at = (at + 1) & 0x7FFF;
+                w5_ar0 = (uint8_t)(at >> 8);
+                w5_ar1 = (uint8_t)at;
+            }
+            break;
+        }
+        return true;
+    }
+    if (slot == echo_slot) {
+        if (writing)
+            echo_reg[reg - 4] = v;
+        else
+            *out = echo_reg[reg - 4];
+        return true;
+    }
+    if (slot == ff_slot && !writing) {
+        *out = 0xFF;
+        return true;
+    }
+    return false;
+}
+
 static uint8_t rd(uint16_t a, bool dbg)
 {
+    uint8_t dev = 0;
+
+    if (!dbg && a >= 0xC090 && a < 0xC100 && slot_dev(a, false, 0, &dev))
+        return dev;
     if (d2_on && a >= 0xC0E0 && a < 0xC0F0)
         return dbg ? 0 : d2_io(a);
     if (a < 0xC000)
@@ -448,6 +533,12 @@ static void wr(uint16_t a, uint8_t v)
             *lccell(a) = v;
         return;
     }
+    if (a >= 0xC090 && a < 0xC100) {
+        uint8_t ignored;
+
+        if (slot_dev(a, true, v, &ignored))
+            return;
+    }
     if (d2_on && a >= 0xC0E0 && a < 0xC0F0) {
         d2_io(a);
         return;
@@ -489,10 +580,14 @@ static void wr(uint16_t a, uint8_t v)
     case 0xC0A8: if (ssc) fputc(v, ssc); break;
     case 0xC0AA: ssc_cmd = v; break;
     case 0xC0AB: ssc_ctl = v; break;
-    case 0xC0F0: sp_cmd = v; break;
-    case 0xC0F1: sp_lo = v; break;
-    case 0xC0F2: smartport((uint16_t)(sp_lo | v << 8)); break;
-    default: break;
+    default:
+        if (a == 0x0C080u + 16u * (unsigned)spslot)
+            sp_cmd = v;
+        else if (a == 0x0C081u + 16u * (unsigned)spslot)
+            sp_lo = v;
+        else if (a == 0x0C082u + 16u * (unsigned)spslot)
+            smartport((uint16_t)(sp_lo | v << 8));
+        break;
     }
 }
 
@@ -697,6 +792,26 @@ int main(int argc, char **argv)
             d2_data_hi = strtol(argv[++i], NULL, 0);
         } else if (!strcmp(argv[i], "--halt") && i + 1 < argc) {
             halt = strtol(argv[++i], NULL, 0);
+        } else if (!strcmp(argv[i], "--slot") && i + 1 < argc) {
+            spslot = atoi(argv[++i]);
+            if (spslot < 1 || spslot > 7)
+                return 2;
+        } else if (!strcmp(argv[i], "--w5100") && i + 1 < argc) {
+            w5_slot = atoi(argv[++i]);
+            w5_mem[0x17] = 0x07;
+            w5_mem[0x18] = 0xD0;
+            w5_mem[0x19] = 0x08;
+            if (i + 2 < argc && argv[i + 1][0] != '-') {
+                w5_mr = (uint8_t)strtol(argv[++i], NULL, 16);
+                unsigned ar = (unsigned)strtol(argv[++i], NULL, 16);
+
+                w5_ar0 = (uint8_t)(ar >> 8);
+                w5_ar1 = (uint8_t)ar;
+            }
+        } else if (!strcmp(argv[i], "--echo-io") && i + 1 < argc) {
+            echo_slot = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--ff-io") && i + 1 < argc) {
+            ff_slot = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--mli")) {
             mli = 1;
         } else if (!strcmp(argv[i], "--mockingboard")) {
@@ -726,7 +841,7 @@ int main(int argc, char **argv)
     }
     memset(mainm + 0xC100, 0, 0xF00);
     load(argv[1], mainm + 0x800, 512);
-    load(argv[2], mainm + 0xC700, 0x300);
+    load(argv[2], mainm + 0xC000 + spslot * 0x100, 0x400);
     if (ssc) {                          /* the SSC's identification bytes */
         mainm[0xC205] = 0x38;
         mainm[0xC207] = 0x18;
@@ -739,8 +854,9 @@ int main(int argc, char **argv)
     mainm[0xFFFC] = 0x00;                       /* reset: noticed below */
     mainm[0xFFFD] = 0xFF;
     {                                           /* ldx #$70 / jmp $0801 */
-        static const uint8_t go[5] = { 0xA2, 0x70, 0x4C, 0x01, 0x08 };
+        uint8_t go[5] = { 0xA2, 0x70, 0x4C, 0x01, 0x08 };
 
+        go[1] = (uint8_t)(16 * spslot);
         memcpy(mainm + 0x220, go, sizeof go);
     }
     mainm[0xFF00] = 0x4C;
@@ -933,9 +1049,11 @@ int main(int argc, char **argv)
             !lcread) {
             /* CLI, LDX #$70, JMP $0801: a2sd runs with interrupts on, so
              * a source the OS left armed fires through ($03FE) */
-            static const uint8_t again[6] = {
+            uint8_t again[6] = {
                 0x58, 0xA2, 0x70, 0x4C, 0x01, 0x08
             };
+
+            again[2] = (uint8_t)(16 * spslot);
 
             if (!reboot || rebooted) {
                 rebooted++;
@@ -1012,6 +1130,15 @@ int main(int argc, char **argv)
         for (k = 0; k < d2_trace_n; k++)
             printf("%d,", d2_trace[k]);
         printf("\n");
+    }
+    if (w5_slot || echo_slot || ff_slot) {
+        int sl;
+
+        printf("IO w47");
+        for (sl = 1; sl <= 7; sl++)
+            printf(" %d:%u", sl, io_w47[sl]);
+        printf(" w5100 mr=%02X ar=%02X%02X reads=%u writes=%u\n", w5_mr, w5_ar0, w5_ar1,
+               w5_reads, w5_writes);
     }
     printf("BOOTINFO");
     for (i = 0; i < 100; i++)

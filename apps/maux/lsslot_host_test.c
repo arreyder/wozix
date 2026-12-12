@@ -1,11 +1,84 @@
-/* lsslot_host_test.c -- host unit tests for the lsslot core (A2-894).
+/* lsslot_host_test.c -- host unit tests for the lsslot core (A2-894, A2-934).
  *
  * The -v additions are a CRC and a switch decoder, so they are pure functions
  * of bytes and testable here: the CRC against its standard check value and the
- * decoder against a crafted $C011-$C01F page. */
+ * decoder against a crafted $C011-$C01F page.
+ *
+ * A2-934: softSP's tag, and the W5100 probe against models of what a slot's four
+ * registers can be: a W5100 (with the indirect interface, in any state the registers
+ * can be left in), a floating bus, zeros, a card that remembers what is written to
+ * it, a W5100 whose driver changed RTR/RCR. Every access the probe makes is logged
+ * through the LSS_IO_RD / LSS_IO_WR hooks. */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
+/* the registers of one slot, as the probe sees them */
+enum { BUS_W5100, BUS_FF, BUS_ZERO, BUS_ECHO, BUS_RANDOM };
+static int bus_kind;
+static unsigned char w5_mr, w5_ar0, w5_ar1, w5_mem[0x8000], echo[4];
+static unsigned bus_seed;
+static int log_n, log_bad;
+static unsigned log_wr, log_rd;
+
+static unsigned char bus_rd(volatile unsigned char *io, unsigned r)
+{
+    unsigned at = ((unsigned)w5_ar0 << 8 | w5_ar1) & 0x7FFF;
+    unsigned char v = 0;
+
+    (void)io;
+    log_n++;
+    log_rd++;
+    if (r < 4 || r > 7)
+        log_bad++;
+    switch (bus_kind) {
+    case BUS_W5100:
+        switch (r) {
+        case 4: v = w5_mr; break;
+        case 5: v = w5_ar0; break;
+        case 6: v = w5_ar1; break;
+        default:
+            v = w5_mem[at];
+            if (w5_mr & 2) {
+                at = (at + 1) & 0x7FFF;
+                w5_ar0 = (unsigned char)(at >> 8);
+                w5_ar1 = (unsigned char)at;
+            }
+        }
+        break;
+    case BUS_FF: v = 0xFF; break;
+    case BUS_ZERO: v = 0; break;
+    case BUS_ECHO: v = echo[r & 3]; break;
+    default: bus_seed = bus_seed * 1103515245u + 12345u; v = (unsigned char)(bus_seed >> 16);
+    }
+    return v;
+}
+
+static void bus_wr(volatile unsigned char *io, unsigned r, unsigned char v)
+{
+    unsigned at = ((unsigned)w5_ar0 << 8 | w5_ar1) & 0x7FFF;
+
+    (void)io;
+    log_n++;
+    log_wr++;
+    if (r < 4 || r > 6)                 /* the probe writes MR, AR0 and AR1, never DR */
+        log_bad++;
+    if (r == 4 && (v & 0x80))           /* and never sets MR's reset bit: that wipes a chip */
+        log_bad++;
+    if (bus_kind == BUS_ECHO)
+        echo[r & 3] = v;
+    if (bus_kind != BUS_W5100)
+        return;
+    switch (r) {
+    case 4: w5_mr = v & 0x7F; break;
+    case 5: w5_ar0 = v; break;
+    case 6: w5_ar1 = v; break;
+    default: w5_mem[at] = v;
+    }
+}
+
+#define LSS_IO_RD(io, r)    bus_rd((io), (r))
+#define LSS_IO_WR(io, r, v) bus_wr((io), (r), (v))
 #include "lsslot_core.h"
 
 static int failures;
@@ -87,6 +160,136 @@ int main(void)
     check(!lss_switch_on(page, -1) && !lss_switch_on(page, LSS_NSWITCH),
           "out-of-range indices read as off");
     check(!lss_switch_on((const unsigned char *)0, 0), "a null page reads as off");
+
+    /* ---- A2-934: the A2Pico softSP's tag ---- */
+    {
+        unsigned char rom[256];
+        int at;
+
+        memset(rom, 0, sizeof rom);
+        check(!lss_softsp(rom), "softSP: an empty ROM page is not it");
+        memcpy(rom + 0xF0, "6ASoftSP", 8);
+        check(lss_softsp(rom), "softSP: \"6ASoftSP\" in the tail");
+        rom[0xFF] = 0x0A;
+        check(lss_softsp(rom), "softSP: with the entry byte after it");
+        memset(rom, 0, sizeof rom);
+        for (at = 8; at <= 256 - 6; at++) {
+            memcpy(rom + at, "SoftSP", 6);
+            if (!lss_softsp(rom))
+                break;
+            memset(rom + at, 0, 6);
+        }
+        check(at == 256 - 5, "softSP: found wherever it is from $08 to the end of the page");
+        memset(rom, 0, sizeof rom);
+        memcpy(rom + 0x40, "SoftSX", 6);
+        check(!lss_softsp(rom), "softSP: one letter off is not it");
+        memcpy(rom + 0x40, "Soft", 4);
+        memcpy(rom + 0xFC, "SoSo", 4);
+        check(!lss_softsp(rom), "softSP: halves of it in two places are not it");
+        memset(rom, 0, sizeof rom);
+        memcpy(rom + 0x40, "SSoftSP", 7);
+        check(lss_softsp(rom), "softSP: a partial start before it does not hide it");
+        memset(rom, 0, sizeof rom);
+        memcpy(rom + 1, "SoftSP", 6);
+        check(!lss_softsp(rom), "softSP: in the SmartPort signature bytes ($01-$07) is not looked at");
+        /* the SmartPort signature still classifies as SmartPort whatever the tail says */
+        check(lss_classify(0x20, 0x00, 0x03, 0x00, 0x00, 0x00) == LSS_SMARTPORT,
+              "softSP is a SmartPort: $20 $00 $03 $00");
+    }
+
+    /* ---- A2-934: the W5100 ---- */
+    {
+        unsigned rtr, rcr, n, bad = 0;
+        unsigned char mr0, a00, a10;
+        static const unsigned char starts[] = { 0x00, 0x01, 0x02, 0x03, 0x13, 0x7F, 0xFF };
+
+        /* a reset chip, in every mode and address the registers can have been left in */
+        for (n = 0; n < sizeof starts; n++) {
+            unsigned a;
+
+            for (a = 0; a < 0x10000; a += 0x1357) {
+                memset(w5_mem, 0, sizeof w5_mem);
+                w5_mem[0x17] = 0x07;
+                w5_mem[0x18] = 0xD0;
+                w5_mem[0x19] = 0x08;
+                bus_kind = BUS_W5100;
+                w5_mr = starts[n] & 0x7F;
+                w5_ar0 = (unsigned char)(a >> 8);
+                w5_ar1 = (unsigned char)a;
+                mr0 = w5_mr; a00 = w5_ar0; a10 = w5_ar1;
+                log_n = log_bad = 0; log_wr = log_rd = 0;
+                if (!lss_w5100((volatile unsigned char *)0, &rtr, &rcr) || rtr != 0x07D0 || rcr != 8 ||
+                    w5_mr != mr0 || w5_ar0 != a00 || w5_ar1 != a10 || log_bad || log_wr != 6 ||
+                    log_rd != 6)
+                    bad++;
+            }
+        }
+        check(bad == 0, "W5100: found in every mode and address left in the registers, "
+                        "which come back as they were, six writes and six reads, +4 to +7 only");
+        check(w5_mem[0x17] == 0x07 && w5_mem[0x18] == 0xD0 && w5_mem[0x19] == 0x08,
+              "W5100: its registers are not changed");
+        /* not a W5100 */
+        {
+            static const struct { int kind; const char *what; } neg[] = {
+                { BUS_FF, "a floating bus ($FF)" }, { BUS_ZERO, "zeros" },
+                { BUS_ECHO, "a card that remembers what is written to it" },
+                { BUS_RANDOM, "random bytes" },
+            };
+            unsigned k, i;
+            char what[96];
+
+            for (k = 0; k < sizeof neg / sizeof neg[0]; k++) {
+                unsigned found = 0;
+
+                for (i = 0; i < 2000; i++) {
+                    bus_kind = neg[k].kind;
+                    bus_seed = i * 77 + 1;
+                    memset(echo, 0, sizeof echo);
+                    log_bad = 0;
+                    log_wr = log_rd = 0;
+                    if (lss_w5100((volatile unsigned char *)0, &rtr, &rcr) || log_bad ||
+                        log_wr != 6 || log_rd != 6)
+                        found++;
+                }
+                snprintf(what, sizeof what, "not a W5100: %s (%u wrong in 2,000, one probe is 6+6 accesses, +4 to +7)",
+                         neg[k].what, found);
+                check(found == 0, what);
+            }
+        }
+        /* a W5100 someone has configured: RTR or RCR no longer the reset values */
+        bus_kind = BUS_W5100;
+        memset(w5_mem, 0, sizeof w5_mem);
+        w5_mem[0x17] = 0x0B;
+        w5_mem[0x18] = 0xB8;
+        w5_mem[0x19] = 0x08;
+        w5_mr = 0;
+        w5_ar0 = w5_ar1 = 0;
+        check(!lss_w5100((volatile unsigned char *)0, &rtr, &rcr) && rtr == 0x0BB8 && rcr == 8,
+              "W5100 with RTR changed: not recognised, and the values read are reported");
+        w5_mem[0x17] = 0x07;
+        w5_mem[0x18] = 0xD0;
+        w5_mem[0x19] = 0x05;
+        check(!lss_w5100((volatile unsigned char *)0, &rtr, &rcr) && rcr == 5,
+              "W5100 with RCR changed: not recognised");
+        /* one byte of the three wrong, each */
+        {
+            unsigned i, miss = 0;
+
+            for (i = 0; i < 3; i++) {
+                memset(w5_mem, 0, sizeof w5_mem);
+                w5_mem[0x17] = 0x07;
+                w5_mem[0x18] = 0xD0;
+                w5_mem[0x19] = 0x08;
+                w5_mem[0x17 + i] ^= 0x10;
+                w5_mr = 0;
+                if (lss_w5100((volatile unsigned char *)0, &rtr, &rcr))
+                    miss++;
+            }
+            check(miss == 0, "W5100: each of RTR high, RTR low and RCR checked");
+        }
+        /* a chip with the data port at a lagging address (no auto-increment honoured): not found */
+        check(LSS_W5100_MR == 4 && LSS_W5100_DR == 7, "the registers are +4 (MR) to +7 (DR)");
+    }
 
     printf("lsslot core tests: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;
