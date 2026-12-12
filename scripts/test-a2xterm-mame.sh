@@ -86,6 +86,57 @@ MARK_RES=('^msh\$ '
           '^[[:space:]]*A2921-DONE[[:space:]]*$'
           '^[[:space:]]*System halted -- it is safe to reset\.[[:space:]]*$')
 
+stage() {
+    say "== stage: image pin, ROMs, tools, guest script =="
+    local sha; sha=$(sha256sum "$IMG" | cut -d' ' -f1)
+    say "  image: $(stat -c %s "$IMG") B sha256 $sha"
+    if [ -n "$PIN" ]; then
+        [ "$sha" = "$PIN" ] || { echo "  image pin FAIL (expected $PIN)"; exit 1; }
+        say "  image pin PASS"
+    fi
+    local src=""
+    for c in "$ROOT/roms/mame" "$ROOT/build/roms/mame" "$(dirname "$ROOT")/wozix/roms/mame"; do
+        [ -d "$c/apple2ee" ] && { src=$c; break; }
+    done
+    [ -n "$src" ] || { echo "test-a2xterm-mame: no MAME ROMs" >&2; exit 1; }
+    mkdir -p "$OUT/roms" "$OUT/roms/sliproms/a2ssc" "$OUT/tools" \
+        "$ROOT/build/tmp" "$ROOT/build/gocache"
+    rm -rf "$OUT/roms/mame"
+    cp -a "$src" "$OUT/roms/mame"
+    A2SCREEN_FONT=$(ls "$OUT"/roms/mame/apple2ee/*.chr 2>/dev/null | head -1 || true)
+    [ -n "$A2SCREEN_FONT" ] && [ -f "$A2SCREEN_FONT" ] || { echo "no video ROM under $OUT/roms/mame/apple2ee" >&2; exit 1; }
+    # the SSC card ROM is a synthetic stub on every card here (A2-679)
+    python3 -c 'b=bytearray(2048); b[0x705],b[0x707],b[0x70b],b[0x70c]=0x38,0x18,0x01,0x31; open("'"$OUT"'/roms/sliproms/a2ssc/341-0065-a.bin","wb").write(b)'
+    # repo-root-relative: emu-run.sh forwards -rompath into a container that
+    # only mounts $ROOT at /work, so a host-absolute path is NOT FOUND
+    export MAME_ROMPATH="build/a2921-mame/roms/mame;build/a2921-mame/roms/sliproms"
+    [ -x "$A2SCREEN" ] || GOFLAGS=-buildvcs=false GOCACHE="$ROOT/build/gocache" TMPDIR="$ROOT/build/tmp" go build -o "$A2SCREEN" ./cmd/a2screen
+    [ -x "$A2MINIX" ] || GOFLAGS=-buildvcs=false GOCACHE="$ROOT/build/gocache" TMPDIR="$ROOT/build/tmp" go build -o "$A2MINIX" ./cmd/a2minix
+    [ -x "$A2NETGW" ] || GOFLAGS=-buildvcs=false GOCACHE="$ROOT/build/gocache" TMPDIR="$ROOT/build/tmp" go build -o "$A2NETGW" ./cmd/a2netgw
+    say "  roms staged at $OUT/roms; a2screen + a2minix + a2netgw ready"
+
+    # the pristine copy is the pin of record; the run uses a second copy that
+    # only ever differs from it by the staged /root script
+    cp "$IMG" "$PRESTAGE.tmp"; mv "$PRESTAGE.tmp" "$PRESTAGE"
+    cp "$PRESTAGE" "$CARD.tmp"; mv "$CARD.tmp" "$CARD"
+    # @XDISP@ -> the display the mock will listen on in this run
+    XDISP=$(( 60 + RANDOM % 30 ))
+    sed -e "s/@XDISP@/$XDISP/g" "$GUEST" > "$STAGED"
+    say "  guest script: $GUEST_NAME with display 127.0.0.1:$XDISP ($(stat -c %s "$STAGED") B)"
+    "$A2MINIX" put "$CARD" "$STAGED" "/root/$GUEST_NAME" --mode 0755 >/dev/null
+    # verify the staged copy before spending a boot: the path a2minix put
+    # writes to is the TARGET path, not the source basename
+    "$A2MINIX" cat "$CARD" "/root/$GUEST_NAME" > "$OUT/staged-check.msh" || { echo "  staged script not readable"; exit 1; }
+    if cmp -s "$OUT/staged-check.msh" "$STAGED"; then
+        say "  staged /root/$GUEST_NAME is byte-identical to $STAGED"
+    else
+        echo "  staged script differs from the source"; exit 1
+    fi
+    say "  pristine  $(sha256sum "$PRESTAGE" | cut -d' ' -f1)"
+    say "  staged    $(sha256sum "$CARD" | cut -d' ' -f1)"
+    "$A2MINIX" stat "$PRESTAGE" /bin/a2xterm | sed -n 's/^/  card \/bin\/a2xterm:/p'
+}
+
 # A2_KEY_DELAY (5000 frames ~ 83 s) is before the `msh$' prompt on this card,
 # so the leading Returns only clear the keyboard buffer and the command is
 # read the moment msh is live.  The sync/shutdown keys typed while the script
