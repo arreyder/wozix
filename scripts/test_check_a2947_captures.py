@@ -20,12 +20,11 @@ CHECK = os.path.join(HERE, "check-a2947-captures.py")
 SHA = "ab4f16062f5c4a66962c0efd2ec77d54d6dc9d90d9d157b7afaadd129279d23f"
 
 GUEST = {
-    "run1": "A2947-1-START\nA2947-1-DONE\nSystem halted -- it is safe to reset.\n",
-    "run2": "A2947-2-START\nA2947-XTERM-RC=0\nA2947-2-DONE\n"
+    "run1": "A2947-ALL-START\nA2947-VFS-DONE\nA2947-XTERM-RC=0\nA2947-ALL-DONE\n"
             "System halted -- it is safe to reset.\n",
 }
-MARKS = {"run1": list(range(1, 11)), "run2": [1, 2]}
-WINDOWS = {"run1": [0, 1, 2, 3, 4], "run2": [0]}   # a2prof numbers windows 0-based
+MARKS = {"run1": list(range(1, 13))}
+WINDOWS = {"run1": [0, 1, 2, 3, 4, 5]}   # a2prof numbers windows 0-based
 
 
 def build(root, which):
@@ -50,11 +49,10 @@ def build(root, which):
                           for k in WINDOWS[which]]}
     with open(os.path.join(run, "windows", "ranked.json"), "w") as fh:
         json.dump(ranked, fh)
-    if which == "run2":
-        with open(os.path.join(run, "mock-x11.json"), "w") as fh:
-            json.dump({"checks": {"typed_all": True, "output_seen": True}}, fh)
-        open(os.path.join(run, "netgw.log"), "w").write("a2netgw listening on x\n")
-        open(os.path.join(run, "tee.log"), "w").write("c2b 0000 0010\n")
+    with open(os.path.join(run, "mock-x11.json"), "w") as fh:
+        json.dump({"checks": {"typed_all": True, "output_seen": True}}, fh)
+    open(os.path.join(run, "netgw.log"), "w").write("a2netgw listening on x\n")
+    open(os.path.join(run, "tee.log"), "w").write("c2b 0000 0010\n")
     return run
 
 
@@ -71,7 +69,7 @@ def main():
     cases = 0
     bad = 0
     try:
-        for which in ("run1", "run2"):
+        for which in ("run1",):
             build(root, which)
             rc, out = score(root, which)
             cases += 1
@@ -90,12 +88,10 @@ def main():
                  "a changed promoted image"),
                 ("trace", "@W 1000 37C 1", "@W 1000 37C 9", "a wrong mark"),
             ]
-            if which == "run1":
-                faults.append(("transcript.txt", "A2947-1-DONE", "A2947-1-DONE-X",
-                               "a missing end marker"))
-            else:
-                faults.append(("mock-x11.json", '"typed_all": true', '"typed_all": false',
-                               "the mock failing to type"))
+            faults.append(("transcript.txt", "A2947-ALL-DONE", "A2947-ALL-DONE-X",
+                           "a missing end marker"))
+            faults.append(("mock-x11.json", '"typed_all": true', '"typed_all": false',
+                           "the mock failing to type"))
             for fname, old, new, what in faults:
                 path = os.path.join(root, which, fname)
                 orig = open(path).read()

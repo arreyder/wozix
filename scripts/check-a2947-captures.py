@@ -21,16 +21,12 @@ MARK_ADDR = 0x037C
 # the command is not the command's output (A2-905).
 EXPECT = {
     "run1": {
-        "lines": [r"^A2947-1-START$", r"^A2947-1-DONE$",
+        "lines": [r"^A2947-ALL-START$", r"^A2947-VFS-DONE$", r"^A2947-XTERM-RC=0$",
+                  r"^A2947-ALL-DONE$",
                   r"^System halted -- it is safe to reset\.$"],
-        "windows": [0, 1, 2, 3, 4],  # a2prof numbers windows 0-based
-        "marks": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
-    },
-    "run2": {
-        "lines": [r"^A2947-2-START$", r"^A2947-XTERM-RC=0$", r"^A2947-2-DONE$",
-                  r"^System halted -- it is safe to reset\.$"],
-        "windows": [0],
-        "marks": [1, 2],
+        "windows": [0, 1, 2, 3, 4, 5],   # a2prof numbers windows 0-based
+        "marks": list(range(1, 13)),
+        "mock": True,
     },
 }
 
@@ -131,7 +127,7 @@ def main():
     else:
         c.check(False, "windows/ranked.json exists (run a2947-analyze.py)")
 
-    if a.run == "run2":
+    if exp.get("mock"):
         mock = read(os.path.join(run, "mock-x11.json"))
         try:
             mj = json.loads(mock)

@@ -45,9 +45,7 @@ WINDOWS = {
         (2, "stat x10", "stat"),
         (3, "cksum motd+lsx", "cksum"),
         (4, "msh -c dispatch", "msh"),
-    ],
-    "run2": [
-        (0, "a2xterm session", "a2xterm"),
+        (5, "a2xterm session", "a2xterm"),
     ],
 }
 

@@ -696,7 +696,11 @@ end
 local complete = false
 
 local function capture(final)
-  if prof_path then pcall(prof_off) end
+  -- A2-947: only the *final* capture may stop a running profile.  A live
+  -- snapshot (A2_LIVE=1, ctl/snap) calls capture(false) every few wall
+  -- seconds, and the old unconditional prof_off stopped the trace at the
+  -- first one -- the first A2-947 boot traced 0.15 s of a 180 s workload.
+  if prof_path and final then pcall(prof_off) end
   if timeline then timeline:flush() end
   local lines = {}
   for r = 0, 23 do

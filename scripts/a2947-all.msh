@@ -1,0 +1,53 @@
+# A2-947: the workstation + Minix VFS hot paths and the resident X11 terminal
+# in ONE boot, one a2prof mark window per phase.  Staged at /root/a2947-all.msh
+# and run as `msh /root/a2947-all.msh` by scripts/test-a2947-mame.sh.
+#
+# Windows are mark pairs: an odd mark (2k+1) opens window k and the next even
+# mark (2k+2) closes it (docs/profiling.md, a2prof).  mkmark is the A2-947
+# profiling fixture (tests/prof/mkmark.c): the card's `poke` refuses main
+# memory, so no shipped tool can drop a mark from an msh script.
+#
+#   1 -> 2   lsx /                       readdir + name formatting, 11 entries
+#   3 -> 4   lsx /bin > /tmp/...         readdir of 184 entries
+#   5 -> 6   stat x10 > /tmp/...         path lookup + inode reads
+#   7 -> 8   cksum /etc/motd /bin/lsx    small, medium and repeat reads
+#   9 -> 10  msh -c 'echo ...'           command dispatch: spawn, exec, wait
+#  11 -> 12  a2xterm -d 127.0.0.1:@XDISP@ one whole X11 session
+#
+# The VFS redirects keep the console out of those windows; the console and
+# socket path is window 5.  /dev is empty on this card (no /dev/null), so the
+# sink is a file in /tmp -- a real write, disclosed: it costs VFS write cycles
+# inside the window, which is why the read-only window uses cksum (2 output
+# lines) rather than cat.  @XDISP@ is replaced by the runner with the mock X11
+# server's display number; the guest reaches it through the slot-2 6551 and
+# a2netgw (scripts/test-a2xterm-mame.sh, A2-921), which types `echo
+# A2947-T0` and then `exit` into the session.
+#
+# One command per run: the console ring keeps only the newest characters, so
+# everything is inside this script and nothing is typed while it runs.
+echo A2947-ALL-START
+ps
+mkmark 1
+lsx /
+mkmark 2
+mkmark 3
+lsx /bin >/tmp/a2947-w1.txt
+mkmark 4
+mkmark 5
+stat /bin/msh /bin/lsx /bin/cat /bin/httpd /bin/awk /bin/msh /bin/lsx /bin/cat /bin/httpd /bin/awk >/tmp/a2947-w2.txt
+mkmark 6
+mkmark 7
+cksum /etc/motd /bin/lsx /etc/motd >/tmp/a2947-w3.txt
+mkmark 8
+mkmark 9
+msh -c 'echo A2947-DISPATCH' >/tmp/a2947-w4.txt
+mkmark 10
+echo A2947-VFS-DONE
+mkmark 11
+a2xterm -d 127.0.0.1:@XDISP@
+echo A2947-XTERM-RC=$?
+mkmark 12
+ps
+echo A2947-ALL-DONE
+sync
+shutdown
