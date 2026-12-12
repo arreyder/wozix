@@ -3,7 +3,7 @@
  * type, and has no disk, timer, 80STORE or PAGE2.
  *
  *   sim BOOTSECTOR CARDROM VOLUME [options]
- *     --on TEXT KEYS    when TEXT is on the screen, type KEYS (\r \e \b \t); in
+ *     --on TEXT KEYS    when TEXT is on the screen, type KEYS (\r \e \b \t \xHH); in
  *                       order, one pair after another
  *     --until TEXT      stop when TEXT is on the screen
  *     --settle N        wait N cycles after typed keys before the next step
@@ -634,8 +634,14 @@ int main(int argc, char **argv)
 
                 if (c == '\\' && k[1]) {
                     k++;
-                    c = *k == 'r' ? 13 : *k == 'e' ? 27 : *k == 'b' ? 8 :
-                        *k == 't' ? 9 : *k;
+                    if (*k == 'x' && k[1] && k[2]) {        /* \xHH: ^A is \x01 */
+                        char hex[3] = { k[1], k[2], 0 };
+
+                        c = (int)strtol(hex, NULL, 16);
+                        k += 2;
+                    } else
+                        c = *k == 'r' ? 13 : *k == 'e' ? 27 : *k == 'b' ? 8 :
+                            *k == 't' ? 9 : *k;
                 }
                 keys[ktail++ % 256] = c;
             }
