@@ -71,6 +71,12 @@ git -C "$K" fetch -q "$MP" HEAD
 git -C "$K" checkout -qf "$base"
 git -C "$K" -c user.name=apple2-lab -c user.email=apple2-lab@wozix.invalid \
     am -q "$ROOT"/os/maux/direct/kernel/0*.patch
+# Use this checkout's dependency tree even when the patch stack records a
+# symlink from a different worktree.
+if [ -L "$K/.deps" ]; then
+    rm "$K/.deps"
+    ln -s "$(readlink -f "$MP/.deps")" "$K/.deps"
+fi
 make -C "$K" build/MAUXPLAY.SYSTEM build/bye.bin >"$O/kernel.log" 2>&1 || {
     tail -20 "$O/kernel.log"; exit 1; }
 git -C "$K" checkout -q -- src/test/error_output.txt 2>/dev/null || true

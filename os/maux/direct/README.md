@@ -619,8 +619,9 @@ above it, and one that overlaps it is refused.
 **init**: called with `JSR`, interrupts masked, decimal clear, main memory, zero
 page and stack, the card's RAM readable and writable. It may use A, X, Y, ten or
 so bytes of stack and its own image (variables in it are fine: the card is
-writable). It must not call the MLI (the card's read state is not restored by it)
-or touch other memory, and returns with `RTS`: **A:X** the address of a result
+writable). It may read the a2boot information block at `$0300` but must not
+write other memory or call the MLI (the card's read state is not restored by it).
+It returns with `RTS`: **A:X** the address of a result
 record in its image, **C clear** it did its job (including "no hardware here"),
 **C set** it failed. The record is a NUL-ended text, preceded for type 1 by the
 Unix seconds (4 bytes, little-endian; a top byte of 0 means "no clock"). The
@@ -659,10 +660,21 @@ slot 3's ROM off also sets the //e's INTC8ROM, as its 80-column firmware does.
 
 **Space.** The arena is `$E100-$FEFF`, 7,680 bytes. `nsc.drv` is not resident:
 it asks nothing of the card once it has run (its image is overwritten by the next
-file or left to be). `__init` has **1 byte free** below `$B400`: its code and
-strings are 3,071 of 3,072 bytes, after the BSS moved out into the io_buffer
+file or left to be). `__init` has **2 bytes free** below `$B400`: its code and
+strings are 3,070 of 3,072 bytes, after the BSS moved out into the io_buffer
 above (`direct.cfg`). `direct.s` is read before the kernel runs, so an ordinary
 bug in it is a boot failure: `scripts/check-direct-drv.py` boots 27 cards.
+
+`w5100.drv` is resident and probes the Uthernet II's indirect registers,
+starting with slot 3 without accessing `$C300`. It configures the documented
+bench IP, mask, gateway and MAC. `nodrv=w5100` skips it. The driver provides a
+serialized kernel-call interface for socket 0 TCP and UDP. No userland syscall
+exposes that interface yet. `/bin/w5100ctl` reads the selected slot from the
+boot log, accepts an explicit `--slot` override, and requires root for changes. The
+[driver ABI and probe limitations](drv/w5100-abi.md) describe the mailbox,
+buffer bounds, interrupt behavior and the risk of probing unrecognized ROM-less
+cards. `__init` now restores the destination page after every MLI read, so a
+driver longer than 1 KiB is copied correctly across the file boundary.
 
 **Tests (HOST).** `test/drv_test.c` runs `nsc.drv` on the vrEmu6502 W65C02 against a
 DS1216E model, 6,528 checks: every month's first and last day of 1970-2069, leap
