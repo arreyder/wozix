@@ -687,6 +687,30 @@ used = 1024 - low
 check(used <= 800, "the bank's soft stack touched %d of 1,024 bytes (limit 800; A2-902: 1,009)" % used)
 sane(st, sc, 'stack workload')
 
+print('COPYIN_ENTRY in the Language Card (A2-909)')
+# page 1 holds the entry (CPILC_SRC, installed at $0100); __init put the rest at
+# $E000 and the card reads RAM, so every copy of 32 bytes or more, which is most of
+# the bytes the kernel moves, goes through it
+lcdump, maindump = os.path.join(W, 'lc.bin'), os.path.join(W, 'main.bin')
+st, sc = run(IMAGE, '--dumplc', lcdump, '--dump', maindump, *steps('cat /etc/passwd | wc -c'))
+check('367' in [l.strip() for l in sc], 'a command runs on it (cat /etc/passwd | wc -c)', sc)
+sane(st, sc, 'copyin')
+want = open(os.path.join(ROOT, 'build/direct/obj/copyin.lc'), 'rb').read()
+got = open(lcdump, 'rb').read()
+# the routine patches the 16 operand bytes of its four lda/sta pairs (zero in the
+# file) on every long call, so those may differ; nothing else may
+diff = [i for i in range(len(want)) if got[i] != want[i]]
+check(len(want) > 100 and len(diff) <= 16 and all(want[i] == 0 for i in diff),
+      '__init copied copyin.s to $E000 (%d bytes; %d operands patched since)' % (len(want), len(diff)))
+listing = open(os.path.join(ROOT, 'build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt'),
+               errors='replace').read()
+lo, hi = (int(re.search(r'^\s+%s\s+=\s+\$([0-9A-Fa-f]+)' % n, listing, re.M)[1], 16)
+          for n in ('CPILC_SRC', 'CPILC_SRC_END'))
+tmpl = open(os.path.join(ROOT, 'build/direct/maux/build/MAUXPLAY.SYSTEM'), 'rb').read()[lo - 0x2000:hi - 0x2000]
+mem = open(maindump, 'rb').read()
+check(mem[0x100:0x100 + len(tmpl)] == tmpl and len(tmpl) <= 64,
+      'and the entry is in page 1 (%d of 64 bytes)' % len(tmpl))
+
 print('options and shutdown')
 st, sc = run(os.path.join(W, 'cols40.hdv'), '--until', PROMPT)
 check(st['cols'] == '40', 'cols=40 survives /etc/rc', sc)

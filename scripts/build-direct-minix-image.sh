@@ -76,6 +76,13 @@ done
 
 python3 -I scripts/direct-kbind.py "$K/build/MAUXPLAY.SYSTEM_Output.txt" "$O/kbind.inc" "$O/kbind.h"
 
+# A2-909: COPYIN_ENTRY lives in the Language Card ($E000). Its 192 bytes are
+# staged in the text buffer of the init segment (zero in direct.init, and not
+# written until the boot log is: __init copies them to the card first).
+echo "== COPYIN_LC =="
+"$TC/ca65" --cpu 65C02 -o "$O/copyin.o" os/maux/direct/copyin.s
+"$TC/ld65" -C os/maux/direct/copyin.cfg -o "$O/copyin.lc" "$O/copyin.o"
+
 echo "== VFS bank: pdos.c on the pinned Minix library =="
 "$ROOT/scripts/direct-vfs-src.sh" "$D/vfs-src"
 (
@@ -101,6 +108,23 @@ for m in spblk vfsp1_asm; do
 done
 "$TC/ld65" -C os/maux/direct/direct.cfg -m "$O/direct.map" -Ln "$O/direct.lbl" \
     -o "$O/direct" "$O/direct.o" "$O/spblk.o" "$O/vfsp1_asm.o"
+
+python3 -I - "$O/direct.init" "$O/direct.lbl" "$O/copyin.lc" "$O/kbind.inc" <<'PY'
+import re, sys
+init, lbl, lc, kbind = sys.argv[1:5]
+text = int(re.search(r'al ([0-9A-F]+) \.text\b', open(lbl).read())[1], 16)
+at = int(re.search(r'K_COPYIN_LC\s*= \$([0-9A-Fa-f]+)', open(kbind).read())[1], 16)
+cfg = open('os/maux/direct/copyin.cfg').read()
+assert at == int(re.search(r'start = \$([0-9A-Fa-f]+)', cfg)[1], 16), 'copyin.cfg is not at COPYIN_LC'
+body, d = open(lc, 'rb').read(), bytearray(open(init, 'rb').read())
+src = open('os/maux/direct/direct.s').read()
+n = int(re.search(r'^LC_LEN\s*= (\d+)', src, re.M)[1])
+off = text - 0xA800
+assert len(body) <= n <= 255 and off + n <= len(d) and not any(d[off:off + n]), 'no room for COPYIN_LC'
+d[off:off + len(body)] = body
+open(init, 'wb').write(d)
+print('  copyin_lc: %d bytes for $%04X, staged at $%04X in direct.init' % (len(body), at, text))
+PY
 
 echo "== /boot/maux =="
 python3 -I scripts/a2boot_image.py kernel --out "$O/maux.a2k" --entry 0xA800 \
@@ -163,7 +187,7 @@ if command -v fsck.minix >/dev/null; then
     fsck.minix -f "$OUT" >/dev/null
 fi
 for f in "$K/build/MAUXPLAY.SYSTEM" "$K/build/MAUXPLAY_KSEG" "$K/build/MAUXPLAY_LSEG" \
-         "$O/b59.bin" "$O/direct.res" "$O/direct.init" "$O/maux.a2k" "$OUT"; do
+         "$O/copyin.lc" "$O/b59.bin" "$O/direct.res" "$O/direct.init" "$O/maux.a2k" "$OUT"; do
     printf '%10d B  %s  %s\n' "$(stat -c %s "$f")" \
         "$(sha256sum "$f" | cut -d' ' -f1)" "${f#"$ROOT"/}"
 done

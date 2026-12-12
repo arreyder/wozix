@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Fri, 11 Dec 2026 23:31:20 -0600
+Subject: [PATCH] A2-909: direct boot: COPYIN_ENTRY runs in the Language Card
+
+The page-1 slot (64 bytes) held a 2x loop. With the card reading RAM, the entry
+now jumps to COPYIN_LC ($E000, the card's common half; __init puts
+os/maux/direct/copyin.s there), which does the whole call: a 2x loop under 32
+bytes as before, and from 32 four lda/sta abs,y pairs with patched operands,
+four bytes a round, as COPYOUT_ENTRY does (A2-890). With the card on ROM
+(__init, the SmartPort windows) page 1 keeps a plain loop.
+---
+ inc/direct.equ      |  2 ++
+ src/kernel/entry2.s | 36 +++++++++++++-----------------------
+ 2 files changed, 15 insertions(+), 23 deletions(-)
+
+diff --git a/inc/direct.equ b/inc/direct.equ
+index 8c66e2b..117c711 100644
+--- a/inc/direct.equ
++++ b/inc/direct.equ
+@@ -2,3 +2,5 @@
+ *-- (os/maux/direct in apple2-lab). A2-879.
+ DV_REBOOT   equ   $101C     ;resident glue: reboot through the card
+ DV_BOOTMSG  equ   $A803     ;__init: print the boot messages
++COPYIN_LC   equ   $E000     ;A2-909: COPYIN_ENTRY's long copy, in the card
++                              ;(os/maux/direct/copyin.s; __init puts it there)
+diff --git a/src/kernel/entry2.s b/src/kernel/entry2.s
+index 6f34aac..5e8cc9b 100644
+--- a/src/kernel/entry2.s
++++ b/src/kernel/entry2.s
+@@ -204,7 +204,15 @@ INSTALL_COPY
+             ;-- in the flat image -- see its header below)
+             rts
+ CPILC_SRC
+-            lda   K_CPY_PROC+1
++            bit   RDLCRAM         ;A2-909: bit 7 = the card reads
++            bpl   :rom            ;RAM, so COPYIN_LC is there --
++            jmp   COPYIN_LC       ;the whole call (it patches its
++                                  ;operands: the card is write-
++                                  ;enabled whenever it reads RAM,
++                                  ;check-lc). The card on ROM
++                                  ;(__init, the SmartPort windows)
++                                  ;is the plain loop below
++:rom        lda   K_CPY_PROC+1
+             cmp   #$C0
+             bcc   :inrange        ;< $C0 -> ordinary $0200-$BFFF
+                                   ;flat range
+@@ -226,41 +234,23 @@ CPILC_SRC
+             rts
+ :inrange    lda   K_CPY_LEN       ;hoist the length BEFORE the
+                                   ;RAMRD flip (KERNEL-DATA-READ
+-                                  ;DISCIPLINE) -- pair count and
+-                                  ;odd bit both derive from it
+-                                  ;pre-flip
++                                  ;DISCIPLINE)
+             beq   :emptyok        ;len=0 -> nothing to copy,
+                                   ;still success
++            tax
+             ldy   #0
+-            lsr                   ;A = pair count, C = odd byte
+-            tax                   ;X = pair count (N/Z only --
+-                                  ;C survives into the bcc)
+             sta   RAMRDAUX        ;flip (A irrelevant to the
+                                   ;switch trigger)
+-            bcc   :pairs
+-            lda   (K_CPY_PROC),y  ;the odd byte first, so the
+-            sta   (K_CPY_MAIN),y  ;2x loop below is exact pairs
+-            iny
+-:pairs      txa                   ;pair count 0 (len was 1) --
+-            beq   :done           ;the odd byte was everything
+ :lp         lda   (K_CPY_PROC),y  ;process's aux memory
+                                   ;(RAMRD=aux governs this
+                                   ;(ptr),y read -- intentional)
+             sta   (K_CPY_MAIN),y  ;main (RAMWRT unaffected,
+                                   ;still main)
+             iny
+-            lda   (K_CPY_PROC),y  ;2x unroll: 15.5 cyc/byte vs
+-            sta   (K_CPY_MAIN),y  ;18 un-unrolled (PERF-PLAN
+-            iny                   ;step 3). 2x is what the 64-
+-                                  ;byte template slot allows:
+-                                  ;this template is 63 bytes,
+-                                  ;and P1_VFS_BASE is $0140
+-            dex                   ;count down pairs in X --
++            dex
+             bne   :lp             ;zero memory reads of kernel
+                                   ;state in this whole bracket
+-:done       sta   RAMRDMAIN
+-            stz   K_CPY_ERR
+-            rts
++            sta   RAMRDMAIN
+ :emptyok    stz   K_CPY_ERR
+             rts
+ CPILC_SRC_END
