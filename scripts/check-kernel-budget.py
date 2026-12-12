@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Fail if the patched maux flat kernel image runs into PT_HOLD.
 
-The play kernel loads at $2000; its end is $2000 + file size. 0008 moved
-PT_HOLD to $A3E8 and the build does not check the boundary (a draft
-scheduler change ended at $A3EB and still built).
+The play kernel loads at $2000. Its exclusive end is $2000 + file size.
+os/maux/build.sh checks the listing's PT_HOLD before copying play.po.
 
 Usage: check-kernel-budget.py [--check-kledger] [PATCHED_MAUX_DIR]
 

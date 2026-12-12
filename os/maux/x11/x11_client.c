@@ -252,10 +252,17 @@ int x11_connect(struct x11_conn *c, const char *display, const char *authname,
     return 0;
 }
 
+#ifdef X11_HOST
+int x11_write_calls;   /* host tests count transport writes (A2-894) */
+#endif
+
 int x11_write(struct x11_conn *c, const unsigned char *req, int len)
 {
     if (!c || !c->connected || len <= 0)
         return -1;
+#ifdef X11_HOST
+    x11_write_calls++;
+#endif
     return tcp_write(c->fd, req, len) == len ? len : -1;
 }
 
@@ -264,6 +271,33 @@ int x11_send_buf(struct x11_conn *c, const unsigned char *req, int len)
     if (!c || !req)
         return -1;
     return x11_write(c, req, len);
+}
+
+void x11_batch_init(struct x11_batch *b, unsigned char *buf, int cap)
+{
+    if (!b)
+        return;
+    b->buf = buf;
+    b->cap = cap > 0 ? cap : 0;
+    b->len = 0;
+    b->count = 0;
+}
+
+int x11_batch_add(struct x11_batch *b, const unsigned char *req, int len)
+{
+    if (!b || !req || len <= 0 || b->len + len > b->cap)
+        return -1;
+    memcpy(b->buf + b->len, req, (size_t)len);
+    b->len += len;
+    b->count++;
+    return 0;
+}
+
+int x11_batch_send(struct x11_conn *c, struct x11_batch *b)
+{
+    if (!b || b->len <= 0)
+        return -1;
+    return x11_send_buf(c, b->buf, b->len);   /* one transport write per frame */
 }
 
 uint32_t x11_new_id(struct x11_conn *c)

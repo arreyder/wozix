@@ -242,12 +242,13 @@ func cmdLn(args []string) {
 		rest = append(rest, a)
 	}
 	if len(rest) != 3 {
-		die("ln needs -s <image> <target> <path>")
+		die("ln needs [-s] <image> <target> <path>")
 	}
-	if !sym {
-		die("ln: only -s (symlink) is supported")
+	if sym {
+		withFS(rest[0], func(fs *a2minix.FS) error { return fs.Symlink(rest[2], rest[1]) })
+		return
 	}
-	withFS(rest[0], func(fs *a2minix.FS) error { return fs.Symlink(rest[2], rest[1]) })
+	withFS(rest[0], func(fs *a2minix.FS) error { return fs.Link(rest[1], rest[2]) })
 }
 
 func cmdTruncate(args []string) {

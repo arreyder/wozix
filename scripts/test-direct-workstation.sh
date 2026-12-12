@@ -27,6 +27,9 @@ cmp "$W/ws.hdv" "$W/again.hdv" ||
 build/tools/a2minix fsck "$W/ws.hdv" >/dev/null
 if command -v fsck.minix >/dev/null; then fsck.minix -f "$W/ws.hdv" >/dev/null; fi
 echo "  built twice, same bytes; fsck clean"
+if command -v a2emu65 >/dev/null; then
+    python3 -I -B scripts/check-lsslot-rom.py
+fi
 scripts/build-direct-workstation-image.sh --out "$W/cols40.hdv" \
     --cmdline cols=40 >>"$W/build.log" 2>&1
 

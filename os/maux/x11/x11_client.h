@@ -41,4 +41,27 @@ uint32_t x11_new_id(struct x11_conn *c);
 /* A convenience: build+send one request in one call. */
 int x11_send_buf(struct x11_conn *c, const unsigned char *req, int len);
 
+/* ---- batched frames (A2-894) ----
+ * A dashboard frame is several requests (a rectangle, some text lines, a
+ * sparkline). Building each one into its own buffer and sending it on its own
+ * costs one gateway round-trip per request; appending them to one contiguous
+ * buffer and sending that once costs one round-trip per frame. */
+struct x11_batch {
+    unsigned char *buf;
+    int cap;
+    int len;
+    int count;                  /* requests packed so far */
+};
+
+void x11_batch_init(struct x11_batch *b, unsigned char *buf, int cap);
+/* Append one built request. Returns 0, or -1 when it would not fit. */
+int x11_batch_add(struct x11_batch *b, const unsigned char *req, int len);
+/* Send the whole frame with a single transport write. Returns the bytes sent. */
+int x11_batch_send(struct x11_conn *c, struct x11_batch *b);
+
+#ifdef X11_HOST
+/* The host suite counts transport writes to prove batching (A2-894). */
+extern int x11_write_calls;
+#endif
+
 #endif /* MAUX_X11_CLIENT_H */

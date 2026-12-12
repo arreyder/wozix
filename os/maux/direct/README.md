@@ -19,15 +19,26 @@ hardware.
 The maux kernel reaches storage only through the ProDOS 8 MLI. Here `$BF00`
 jumps to glue at `$1000` which hands the call to `pdos.c`, an implementation
 of those calls on the Minix library, in RamWorks bank 59. FDs are Minix
-inodes; `lseek` is `SET_MARK`; paths are Minix paths from `/`.
+inodes, `lseek` is `SET_MARK` and paths are Minix paths from `/`.
+
+For raw reads, `__init` queries units 1 and 2 on each SmartPort identified by
+a2boot. It publishes online readable disks in DEVLST and saves their dispatch
+addresses in DEVADR. The kernel already uses that list for `SYS_DEVLIST` and
+`/dev/sNdM`. The resident glue handles the kernel's `READ_BLOCK` directly,
+using its fixed parameter list, then restores the root dispatch. Raw writes
+remain disabled. The private MLI scratch area occupies `$BF04-$BF0F`.
 
 | file | what |
 |---|---|
 | `pdos.c`, `pdos.h` | the calls, on `minix_ro`/`minix_rw` (host-testable) |
 | `b59_direct.c` | the bank-59 entry |
 | `direct.s` | `$BF00` glue, reboot, interrupt gap; run-once `__init` and boot messages |
-| `kernel/` | maux patches, applied to a private copy of the patched tree: `0001` boot without ProDOS, `0002` `SYS_POLL` on the console keyboard, `0003` a killed process closes its pipes, `0004` `^C` stops a program that is still loading, `0005` `COPYOUT_ENTRY` copies four bytes a round, `0006` a uid and gid for every process, `SYS_CRED`, and `kill` between users only for root, `0007` a session id for every process, and the x bit asked of a warm spawn |
-| `vfs/` | fixes and speedups to the pinned Minix VFS, for this build only: `0001`-`0002` fixes, `0003` free counts a byte at a time, `0004` 128-byte bank copies, `0005` `mx_copy` in assembly, `0006` `mx_read` once a zone, `0007` directories walked in the cached zone, `0008` a write counter for `pdos.c`'s remembered path, `0009` the free count, directory scan and name copy in assembly, `0010` `mx_perm`: rwx, search, sticky and the owner of what is created |
+| `kernel/` | maux patches, applied to a private copy of the patched tree: `0001` boot without ProDOS, `0002` `SYS_POLL` on the console keyboard, `0003` a killed process closes its pipes, `0004` `^C` stops a program that is still loading, `0005` `COPYOUT_ENTRY` copies four bytes a round, `0006` a uid and gid for every process, `SYS_CRED`, and `kill` between users only for root, `0007` a session id for every process, and the x bit asked of a warm spawn, `0008` banks and file slots kept for root, and a console wake at the front of the run queue, `0009` preserves block I/O status across LC bank selection |
+| `vfs/` | direct-only fixes and speedups to the pinned Minix VFS: `0003` free counts a byte at a time, `0004` 128-byte bank copies, `0005` `mx_copy` in assembly, `0006` `mx_read` once a zone, `0007` directories walked in the cached zone, `0008` a write counter for `pdos.c`'s remembered path, `0009` the free count, directory scan and name copy in assembly, `0010` `mx_perm`: rwx, search, sticky and the owner of what is created, `0011` a clock for the inodes and a volume that stays dirty once mounted |
+
+Both builds use the [shared series](../vfs/b59-patches/README.md) for
+the missing double-indirect zone check and the page-1 IRQ window. The
+resident entry at `$101F` calls the same guard in either build.
 
 ## The workstation card (A2-882)
 
@@ -46,9 +57,9 @@ release tools use maux text (high bit, `CR`). So `cat` of a lab config file
 
 | where | what |
 |---|---|
-| main `$1000-$126F` | resident glue (768 B reserved) |
+| main `$1000-$12F9` | resident glue (768 B reserved, 6 B spare) |
 | main `$1300-$1AFF` | LSEG, as before |
-| main `$2000-$A5FE` | flat kernel, 34,303 B (ProDOS build: 34,811; limit `$A7E8`) |
+| main `$2000-$A5F8` | flat kernel, 34,297 B with 495 B free below `$A7E8` |
 | main `$A800-$B3FF` | `__init`; the io_buffer pool afterwards |
 | main `$B400-$BFFF` | KSEG staging, gone after boot |
 | main `$BF00-$BFFF` | the global page the kernel expects, built by `__init` |
@@ -118,10 +129,10 @@ a target page in `$C0-$CF` and `$D0+`. `COPYIN_ENTRY` (bank to main) lives in th
 
 - The release `df` lists volumes under `/mnt`, and there are none; `df PATH`
   and the lab `df` work.
-- There is no clock: new files carry no date.
+- There is no clock until `settime` or `timesync -s` sets one (A2-902); files made before it carry no date.
 - Directory listings show names up to 15 characters.
 - `SET_MARK` past end of file is allowed (POSIX).
-- No block devices through `/dev/sNdM`, no loop mounts, no `cutover`.
+- Read-only `/dev/sNdM` for SmartPort disks present at boot. No loop mounts or `cutover`.
 - `console=serial` copies the boot messages to the SSC at `baud=`; the shell
   stays on the screen.
 - `bye` (and Ctrl-Reset) stops the timer, both Mockingboard VIAs and the SSC,
@@ -340,3 +351,37 @@ a guest-written volume now accept that one finding.
   call graph (`__bank59_run` 464, `mx_rmdir` 427, `rw_dir_remove` 78,
   `rw_dir_write_ent` 40, `mx_write` 78 ...) is 1,183. This task added no frame
   to that chain; it is a risk from A2-882 that is written down here.
+
+## One card: A2-900 and A2-902 together, and the bank's stack (A2-906)
+
+`a2-900` (`lsslot` reading the motherboard ROM safely, `/dev/sNdM` and `lsblk`,
+`lsx` past 255 entries, `xsysmon` batching, `halt` and `reboot` as links, the
+shared Bank-59 safety series, the hosted console checksum below `PT_HOLD`) and
+`a2-902` (users, sessions, the clock, root's reserve) were built apart from the
+same base (`61eb087`) and are merged here. Both patch series keep their numbers
+(kernel `0009` is a2-900's block status, which was `0006` there and touches only
+`procdev.s`). The hosted ProDOS kernel is a2-900's: `MAUXPLAY.SYSTEM`
+`bd0c8ddd`, `play.po` `cc14a86a`, with its 8 spare bytes below `PT_HOLD`.
+
+**Space, and where the glue's bytes went.** a2-900 had 6 bytes free in the
+resident glue (`$1000-$12FF`); the identity of the caller (A2-893) and the
+eight-byte mailbox cost 24 more. They are paid for by one routine, `dv_swap`,
+that exchanges the request with the device vectors the mailbox overlays and is
+run again to put them back (it replaces two loops and the 8-byte save area), and
+by the cells that need no initial value or one byte of it - the interrupt-gap
+copy, the saved vectors, the CLOSE-all list - which live at `$BFE0-$BFEB`, the
+top of the global page, where nothing of ProDOS's interrupt code is. The glue
+now ends exactly at `$12FF` (0 bytes free). The init code has 42 free below
+`$B400`; `ok` is a call instead of two (63 bytes).
+
+**The bank's soft stack.** The 1 KiB below `$C000` is shared by the longest
+call chain; `__bank59_run -> mx_rmdir -> rw_dir_remove -> rw_dir_write_ent ->
+mx_write -> ...` came to 1,183 bytes by the call graph and `rm -r` had touched
+1,009, with the register save and the mailbox at `$BBD0` just below. The five
+operations that split a path (create, mkdir, link, unlink, rmdir) carried a
+256-byte parent path and a 31-byte name each; they now share one pair of 130 and
+31 bytes (pdos's paths are at most 129; `mx_rename` already had its own, and
+calls unlink and rmdir, so it is separate). The worst chain is **607** bytes, and
+the same workload (a ten-deep tree, a 600 KB file, `mv` of directories and
+files across directories, `rm -rf`) now touches **576**. The bank has 518 bytes
+free (was 128) because the frames and the 256-byte path buffer went.

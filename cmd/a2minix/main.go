@@ -34,7 +34,7 @@ func usage() {
   a2minix rmdir  <image> <path>
   a2minix chmod  <image> <path> <mode>
   a2minix chown  <image> <path> <uid> <gid>
-  a2minix ln     -s <image> <target> <path>
+  a2minix ln     [-s] <image> <target> <path>
   a2minix truncate <image> <path> <size>
 Every write op verifies the image with fsck before it exits.
 `)

@@ -71,7 +71,8 @@ def run(mode):
         ('main', 0x03FE, b'\x34\x12'),
         ('lchi', 0xFFFE, b'\xAD\xDE'),
         # what __init saved at boot
-        ('main', labels['dv_vec'], b'\x78\x56\xBC\x9A'),
+        ('main', 0xBFE6, b'\x78\x56\xBC\x9A'),      # dv_vec, in the global page (A2-906)
+        ('main', 0xBFEA, b'\x01\x00'),                # dv_all: CLOSE, ref 0
         ('main', sym('K_TIMER_MODE'), bytes([mode])),
         ('main', sym('SER_PRESENT'), b'\x01'),
         ('main', sym('SER_BASELO'), b'\xA8'),

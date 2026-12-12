@@ -1,7 +1,7 @@
 /* lsblk_core.h -- classify a volume from its first 2 KiB (A2-648).
  *
  * Two on-disk formats matter here and both identify themselves near offset
- * 1024: Minix v2 puts its 0x2478 superblock there (magic first, LE), and
+ * 1024: Minix v2 puts its superblock there (magic at +16, LE), and
  * ProDOS puts its volume directory at blocks 2..4, whose header block starts
  * at the same offset. The ProDOS offsets are the ones os/maux/vfs/prodos_ro.c
  * uses: entry length at +4+0x1F ($27), bitmap block at +4+0x23, total blocks
@@ -39,14 +39,14 @@ static inline int lsblk_classify(const uint8_t *b, unsigned len, struct lsblk_in
     o->blocks = 0;
     o->kind = LSBK_UNKNOWN;
 
-    if (len >= 1024 + 8 && b[1024] == 0x78 && b[1025] == 0x24) {
+    if (len >= 1024 + 24 && lsbk_u16(b + 1024 + 16) == 0x2478) {
         /* Minix v2: magic 0x2478, 1 KiB zones; s_zones is at +20 (v2). */
         uint32_t zones = lsbk_u32(b + 1024 + 20);
         o->kind = LSBK_MINIX;
         o->blocks = zones * 2u;
         return 1;
     }
-    if (len >= 1024 + 0x27 + 1 && (b[1028] & 0xF0u) == 0xF0u && b[1028 + 0x1F] == 0x27u) {
+    if (len >= 1028 + 0x27 && (b[1028] & 0xF0u) == 0xF0u && b[1028 + 0x1F] == 0x27u) {
         unsigned nl = b[1028] & 0x0Fu;
         o->kind = LSBK_PRODOS;
         o->blocks = lsbk_u16(b + 1028 + 0x25);

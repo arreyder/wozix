@@ -74,6 +74,8 @@ patched() {
   local m=(make -C "$PATCHED")
   [[ -f $PATCHED/.deps/dependencies.mk ]] || PATH="$TOOLS/bin:$PATH" "${m[@]}" bootstrap-deps TIER=build
   PATH="$TOOLS/bin:$PATH" "${m[@]}" vendor-prodos vendor-merlin image play-image
+  # The boot harness uses PT_HOLD below the first ProDOS I/O buffer.
+  python3 -I "$ROOT/scripts/check-kernel-budget.py" "$PATCHED"
   mkdir -p "$ROOT/build/disks"
   cp "$PATCHED/build/play.po" "$ROOT/build/disks/maux-patched.po"
   log "patched play image: build/disks/maux-patched.po ($(git -C "$PATCHED" log --oneline "$MAUX_COMMIT"..HEAD | wc -l) local patches)"

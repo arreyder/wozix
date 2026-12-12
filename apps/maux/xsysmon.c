@@ -36,17 +36,24 @@ static int note_error(const struct x11_event *ev)
     return 0;
 }
 
-static void text(struct x11_conn *c, uint32_t win, uint32_t gc, int x, int y, const char *s)
+static void text_add(struct x11_batch *b, uint32_t win, uint32_t gc, int x, int y, const char *s)
 {
     unsigned char req[300];
     int n = x11_req_image_text8(req, sizeof req, win, gc, x, y, s);
     if (n > 0)
-        (void)x11_send_buf(c, req, n);
+        (void)x11_batch_add(b, req, n);
 }
 
 struct rates {
     unsigned long syscalls, switches, mli_reads, mli_writes, pipe_reads, pipe_writes;
 };
+
+/* A2-894: the frame is one write. The old draw() sent 7 requests (the
+ * PolyRectangle, 5 ImageText8 lines and the PolyLine) as 7 separate
+ * x11_send_buf() calls, so over --netgw a frame cost 7 round-trips; they are
+ * packed into one buffer here and sent once. The buffer is static: a 1 KB
+ * frame does not belong on the maux stack. */
+static unsigned char frame_buf[1024];
 
 static void draw(struct x11_conn *c, uint32_t win, uint32_t gc,
                  const struct maux_kstat_sys *k, const struct rates *r,
@@ -54,33 +61,39 @@ static void draw(struct x11_conn *c, uint32_t win, uint32_t gc,
 {
     char line[64];
     unsigned char req[600];
+    struct x11_batch b;
     short rect[4];
     int n, i;
 
+    x11_batch_init(&b, frame_buf, (int)sizeof frame_buf);
+
     rect[0] = 0; rect[1] = 0; rect[2] = WIN_W - 1; rect[3] = WIN_H - 1;
     n = x11_req_poly_rectangle(req, sizeof req, win, gc, 0, rect, 1);
-    (void)x11_send_buf(c, req, n);
+    if (n > 0)
+        (void)x11_batch_add(&b, req, n);
 
     snprintf(line, sizeof line, "maux xsysmon  uptime %lus", k->ticks / 60UL);
-    text(c, win, gc, 8, 16, line);
+    text_add(&b, win, gc, 8, 16, line);
     snprintf(line, sizeof line, "RamWorks banks  %u used  %u free",
              (unsigned)(k->banks_total - k->banks_free), (unsigned)k->banks_free);
-    text(c, win, gc, 8, 34, line);
+    text_add(&b, win, gc, 8, 34, line);
     snprintf(line, sizeof line, "syscalls %lu/s   switches %lu/s",
              r->syscalls, r->switches);
-    text(c, win, gc, 8, 52, line);
+    text_add(&b, win, gc, 8, 52, line);
     snprintf(line, sizeof line, "disk r/w %lu/%lu   pipe r/w %lu/%lu",
              r->mli_reads, r->mli_writes, r->pipe_reads, r->pipe_writes);
-    text(c, win, gc, 8, 70, line);
+    text_add(&b, win, gc, 8, 70, line);
     snprintf(line, sizeof line, "pool %u/%u free   OFT %u/%u",
              (unsigned)k->pool_free, (unsigned)k->pool_total,
              (unsigned)k->oft_used, (unsigned)k->oft_max);
-    text(c, win, gc, 8, 88, line);
+    text_add(&b, win, gc, 8, 88, line);
 
     /* the sparkline: a PolyLine across the width */
     n = x11_req_poly_line(req, sizeof req, win, gc, spark, nspark);
     if (n > 0)
-        (void)x11_send_buf(c, req, n);
+        (void)x11_batch_add(&b, req, n);
+
+    (void)x11_batch_send(c, &b);        /* the whole frame, one round-trip */
     for (i = 0; i < 1; i++)
         (void)i;
 }

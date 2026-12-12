@@ -97,6 +97,29 @@ check(PROMPT in [l.strip() for l in sc], 'the msh prompt', sc)
 check(not any('[FAIL]' in l for l in sc), 'nothing failed', sc)
 sane(st, sc, 'boot')
 
+print('motherboard and SmartPort')
+st, sc = run(IMAGE, *steps('lsblk', 'lsslot -v'))
+units = [line.split() for line in sc if line.startswith('/dev/s')]
+check(units == ['/dev/s7d1 Minix v2 (no label) 16 MiB 32768 blocks (512 B)'.split()],
+      'only the populated drive, with the workstation volume size', sc)
+check(any('IIe enhanced ($FBB3=06 $FBC0=E0)' in line for line in sc),
+      'motherboard ROM identification under maux', sc)
+sane(st, sc, 'lsblk and lsslot')
+play = os.path.join(ROOT, 'third_party/src/maux-patched/build/play.po')
+st, sc = run(IMAGE, '--unit2', play, *steps('lsblk', 'head -1 /etc/passwd'))
+check([line.split() for line in sc if line.startswith('/dev/s')] ==
+      units + ['/dev/s7d2 ProDOS MAUX 4 MiB 8192 blocks (512 B)'.split()],
+      'unit 2 reads its own ProDOS header', sc)
+check(any(line.startswith('# /etc/passwd -- name:hash') for line in sc),
+      'still reading files from the Minix root', sc)
+sane(st, sc, 'two drives')
+short = os.path.join(W, 'short.po')
+with open(play, 'rb') as source, open(short, 'wb') as target:
+    target.write(source.read(512))
+st, sc = run(IMAGE, '--unit2', short, *steps('lsblk'))
+check(any(line.startswith('/dev/s7d2') and 'Input/output error' in line for line in sc),
+      'a failed block read survives the LC bank switch', sc)
+
 print('TAB completion')
 st, sc = run(IMAGE, *steps('head -1 /etc/pass\\t', 'ls /var/l\\t'))
 check(any(l.startswith('# /etc/passwd -- name:hash') for l in sc),
@@ -161,7 +184,29 @@ m = next((re.match(r'/ (\d+) (\d+) (\d+) (\d+)% /$', l) for l in sc
 check(m and int(m[1]) - int(m[2]) == int(m[3]) == zfree,
       'df: %s used, %s free; the volume has %d free zones and %d free inodes'
       % (m and m[2], m and m[3], zfree, ifree), sc)
-check('180' in [l.strip() for l in sc], '180 programs in /bin', sc)
+# A2-894: the lab tools plus halt and reboot, which the image builder adds as
+# hard links to shutdown and bye (one inode, two names each); A2-902 added
+# settime, resvtest and lattest.
+check('182' in [l.strip() for l in sc], '182 programs in /bin (180 tools + halt/reboot links)', sc)
+# A2-894: halt and reboot are hard links to shutdown and bye (one inode, two
+# names each), which is what makes /bin 170 rather than 168.
+rows = {}
+for line in subprocess.run([A2M, 'ls', '-l', IMAGE, '/bin'],
+                           capture_output=True).stdout.decode('latin-1').splitlines():
+    f = line.split()
+    if len(f) == 4 and f[3] in ('halt', 'shutdown', 'reboot', 'bye'):
+        rows[f[3]] = (f[0], f[1])              # mode, nlink
+ino = {}
+for name in ('halt', 'shutdown', 'reboot', 'bye'):
+    r = subprocess.run([A2M, 'stat', IMAGE, '/bin/' + name], capture_output=True)
+    m = re.search(r'inode: (\d+)', r.stdout.decode('latin-1'))
+    ino[name] = m.group(1) if m else '?'
+check(ino['halt'] == ino['shutdown'] and ino['reboot'] == ino['bye'] and
+      ino['halt'] != ino['reboot'] and
+      rows.get('halt', ('', ''))[1] == '2' and rows.get('reboot', ('', ''))[1] == '2',
+      'halt/reboot are hard links (inode %s = %s, %s = %s; nlinks %s/%s)'
+      % (ino['halt'], ino['shutdown'], ino['reboot'], ino['bye'],
+         rows.get('halt', ('', '?'))[1], rows.get('reboot', ('', '?'))[1]))
 check('uid=0(root) gid=0(root) groups=0(root)' in sc, 'id', sc)
 check('maux direct boot: kernel from a2boot, no ProDOS' in sc, 'dmesg', sc)
 st, sc = run(IMAGE, *steps('man ls | head -4'))

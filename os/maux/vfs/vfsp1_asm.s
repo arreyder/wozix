@@ -11,7 +11,7 @@
         .include "vfsp1.inc"
         .include "spblk.inc"
 
-        .export vfs_call, vfs_p1_install, up_sp_read, up_sp_write
+        .export vfs_p1_install, up_sp_read, up_sp_write
         .export vfs_cur_bank, sp_vfs_unit, p1_vtab_src
 
 RWBANK     = $C073
@@ -64,6 +64,10 @@ p1_vtab_src:                    ; installed at P1_VTAB ($0140)
         .word up_sp_read        ; X=4
         .word up_sp_write       ; X=6
 
+; ProDOS-hosted maux inlines the downcall in vfs_req. Omit the unused
+; second copy there so the IRQ guard fits the resident window.
+.ifndef VFS_INLINE_REQ
+        .export vfs_call
 ; vfs_call: one VFS request. The kernel has filled Main $BF10-$BF1F and
 ; holds K_NOSWITCH; ALTZP/RAMRD/RAMWRT are Main. The Bank-59 entry copies
 ; the mailbox in and the reply back out itself (through the stubs) and
@@ -116,6 +120,8 @@ vfs_call:
 @state: lda #$F2
         sec
         rts
+
+.endif
 
 ; SmartPort upcall targets (P1_MAINCALL X=4/6), Main mapping, I=1.
 ; Block number in rc8..rc10 ($08-$0A), data in the bounce buffer. The

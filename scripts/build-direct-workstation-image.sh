@@ -104,8 +104,15 @@ args=(--out "$OUT" --tools "$W/tools" --etc "$W/etc" --usr
       --mkdir /usr/pkg --mkdir /home --mkdir /home/apple)
 [ -z "$CMDLINE" ] || args+=(--cmdline "$CMDLINE")
 scripts/build-direct-minix-image.sh "${args[@]}"
-# who owns what (A2-893); a tool's gid is its load address, so only chmod
+# A2-894: the //e's usual verbs exist as hard links (one inode, two names, so
+# nothing drifts and no extra zone is spent): halt -> shutdown, reboot -> bye.
+# Made before the modes below: the inode is root's 0700 under both names.
 A2M="$ROOT/build/tools/a2minix"
+"$A2M" ln "$OUT" /bin/shutdown /bin/halt
+"$A2M" ln "$OUT" /bin/bye /bin/reboot
+"$A2M" ls -l "$OUT" /bin | grep -E ' (halt|reboot)$'
+
+# who owns what (A2-893); a tool's gid is its load address, so only chmod
 "$A2M" chmod "$OUT" /tmp 1777
 "$A2M" chmod "$OUT" /root 0700
 "$A2M" chown "$OUT" /home/apple 1000 100

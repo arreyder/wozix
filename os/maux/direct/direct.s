@@ -32,7 +32,6 @@ BI_BANKS    = 9
 BI_SLOT     = 10
 BI_UNIT     = 11
 BI_SP_ENTRY = 12
-BI_BLK_ENTRY = 14
 BI_FS_START = 16
 BI_COLS     = 19
 BI_FLAGS    = 20
@@ -40,7 +39,7 @@ BI_BAUDCODE = 21
 BI_BAUD     = 22
 BI_BADBANK  = 35
 BI_SLOTS    = 26
-BI_SIZE     = 100
+BI_SIZE     = BI_BADBANK+1      ; last field used, omit the command line
 BIF_SINGLE  = $01
 BIF_QUIET   = $02
 BIF_VERBOSE = $04
@@ -69,7 +68,8 @@ PROBE_CELL  = $9000             ; the kernel's RamWorks census signs this byte
         .res 16                 ; $1009 VREQ
         jmp dv_mli              ; $1019: from $BF00
         jmp dv_reboot           ; $101C: inc/direct.equ DV_REBOOT
-        jmp dv_gap              ; $101F: the page-1 window (vfs patch 0001)
+        .assert * = VFS_IRQ_GAP, lderror, "page-1 gap address"
+        jmp vfs_irq_gap         ; $101F, shared Bank-59 template
 
         .segment "CODE"
 ; VSEG_REQ clears K_NOSWITCH on the way out and returns the error in A/Z/C.
@@ -98,26 +98,24 @@ dv_mli:
         adc #0
         pha
         phx
-        ldy #1
-        lda (MLIPTR),y
-        sta dv_req
-        iny
-        lda (MLIPTR),y
-        sta dv_req+2
-        iny
+        ldy #3
         lda (MLIPTR),y
         sta dv_req+3
-        lda dv_req
+        dey
+        lda (MLIPTR),y
+        sta dv_req+2
+        dey
+        lda (MLIPTR),y
+        sta dv_req
         cmp #$65                ; QUIT
-        bne :+
-        jmp dv_reboot
-:       lda K_NOSWITCH
-        sta dv_ns
+        beq dv_reboot
+        lda K_NOSWITCH
+        pha
         inc K_NOSWITCH
         jsr K_SER_GATE
         jsr dv_send
         jsr K_SER_UNGATE
-        lda dv_ns
+        pla
         sta K_NOSWITCH
         ldx dv_x
         ldy dv_y
@@ -132,61 +130,8 @@ dv_mli:
 :       clc
         rts
 
-; the request in dv_req to the VFS bank, with who is asking: the caller's pid,
-; uid (two bytes) and gid in bytes 4-7 (A2-893). The mailbox is Main $BF10,
-; ProDOS's device vector table, so its eight bytes are put back after.
-dv_send:
-        ldx K_CURPID
-        stx dv_req+4
-        lda K_UID_LO,x
-        sta dv_req+5
-        lda K_UID_HI,x
-        sta dv_req+6
-        lda K_GID,x
-        sta dv_req+7
-        ldx #7
-:       lda $BF10,x
-        sta dv_save,x
-        lda dv_req,x
-        sta $BF10,x
-        dex
-        bpl :-
-        lda K_CURBANK
-        sta vfs_cur_bank
-        jsr vfs_call
-        sta dv_err
-        ldx #7
-:       lda dv_save,x
-        sta $BF10,x
-        dex
-        bpl :-
-        rts
-
-; The interrupt gap inside a bank-59 call (Main mapping, I=1). A tick may copy
-; keyboard input to a process, so two things must hold across it:
-;   - $C073 names the current process's bank, not the VFS bank;
-;   - the copy cells $F7-$FC survive: the bank-59 side loads them first and
-;     opens the gap after, so a tick's own copy would redirect the pending one.
-; The caller reselects the VFS bank. Y only; A is kept.
-dv_gap:
-        pha
-        ldy #5
-:       lda K_CPY_PROC,y
-        sta dv_cpy,y
-        dey
-        bpl :-
-        ldy K_CURBANK
-        sty RWBANK
-        cli
-        nop
-        sei
-        ldy #5
-:       lda dv_cpy,y
-        sta K_CPY_PROC,y
-        dey
-        bpl :-
-        pla
-        rts
+gap_bank = K_CURBANK
+        .include "../vfs/irq-gap.inc"
 
 ; BYE, QUIT and Ctrl-Reset: silence, close the files, put the vectors back,
 ; then a cold start, which boots the card. The card's boot code runs with
@@ -247,17 +192,94 @@ dv_restore:
         bit $C082
         rts
 
+; the request in dv_req to the VFS bank, with who is asking: the caller's pid,
+; uid (two bytes) and gid in bytes 4-7 (A2-893). The mailbox is Main $BF10,
+; ProDOS's device vector table, so its eight bytes are exchanged with the
+; request and exchanged back after.
+dv_send:
+        lda dv_req
+        cmp #$80
+        beq dv_read
+        ldx K_CURPID
+        stx dv_req+4
+        lda K_UID_LO,x
+        sta dv_req+5
+        lda K_UID_HI,x
+        sta dv_req+6
+        lda K_GID,x
+        sta dv_req+7
+        jsr dv_swap
+        lda K_CURBANK
+        sta vfs_cur_bank
+        jsr vfs_call
+        sta dv_err
+dv_swap:
+        ldx #7
+:       lda $BF10,x
+        tay
+        lda dv_req,x
+        sta $BF10,x
+        tya
+        sta dv_req,x
+        dex
+        bpl :-
+        rts
+
+; READ_BLOCK from the kernel's fixed block list. Only published units
+; may select a vector. sp_buf and sp_blk form the contiguous SmartPort
+; parameters. Restore the root dispatch before any filesystem operation.
+; WRITE_BLOCK still takes the normal E_NODEV path through pdos.c.
+dv_read:
+        .assert sp_blk = sp_buf + 2, lderror, "SmartPort list layout"
+        lda K_PML_RDBLK_PRM+1
+        ldx $BF31
+@find:  cmp $BF32,x
+        beq @found
+        dex
+        bpl @find
+        lda #$28
+        bra @done
+@found: lsr a
+        lsr a
+        lsr a
+        tax                     ; DSSS * 2
+        ldy #3
+@args:  lda K_PML_RDBLK_PRM+2,y
+        sta sp_buf,y
+        dey
+        bpl @args
+        stz sp_blk+2
+        lda sp_entry
+        pha
+        lda sp_entry+1
+        pha
+        lda $BF10,x
+        sta sp_entry
+        lda $BF11,x
+        sta sp_entry+1
+        cpx #16
+        lda #1
+        adc #0                  ; D=0/1 -> unit 1/2
+        jsr sp_read_blk512
+        plx
+        stx sp_entry+1
+        plx
+        stx sp_entry
+@done:  sta dv_err
+        rts
+
         .segment "DATA"
-dv_req:   .byte 0, 0, 0, 0, 0, 0, 0, 0
-dv_save:  .res 8
-dv_err:   .byte 0
-dv_ns:    .byte 0
-dv_x:     .byte 0
-dv_y:     .byte 0
-dv_p:     .byte 0
-dv_cpy:   .res 6
-dv_vec:   .res 4                ; $03FE and LC $FFFE before the kernel's
-dv_all:   .byte 1, 0            ; CLOSE parameter list: ref 0
+; Private scratch between the MLI jump and device vectors, and at the top of
+; the page (no ProDOS interrupt code lives there here). Cleared by global_page
+; before the first call; the request is eight bytes now (A2-893).
+dv_req  = $BF04
+dv_err  = $BF0C
+dv_p    = $BF0D
+dv_x    = $BF0E
+dv_y    = $BF0F
+gap_cpy = $BFE0                 ; 6 bytes
+dv_vec  = $BFE6                 ; 4: $03FE and LC $FFFE before the kernel's
+dv_all  = $BFEA                 ; 2: CLOSE parameter list, 1, 0 (ref 0)
 
 ; ---------------------------------------------------------------- __init
         .segment "IHDR"
@@ -346,20 +368,8 @@ global_page:
         sta $BF02
         lda #$B2                ; //e, 128K, 80 columns
         sta $BF98
-        lda bi+BI_SLOT          ; DEVCNT = 0: the one device is the card
-        asl a
-        asl a
-        asl a
-        asl a
-        sta $BF32               ; DEVLST[0] = slot, drive 1
-        lsr a
-        lsr a
-        lsr a
-        tax
-        lda bi+BI_BLK_ENTRY
-        sta $BF10,x             ; DEVADR[slot]
-        lda bi+BI_BLK_ENTRY+1
-        sta $BF11,x
+        lda #1
+        sta dv_all
         rts
 
 ; KSEG to language-card bank 2 (the kernel's LCBANK1_RAM)
@@ -439,7 +449,14 @@ vfs_mount:
         stz vfs_cur_bank
         jsr vfs_p1_install
         bcs no_root_far
-        lda bi+BI_SLOT          ; the card a2boot used, not a search
+        lda #<$0800
+        sta sp_buf
+        lda #>$0800
+        sta sp_buf+1
+        jsr devices
+        lda $BF31
+        bmi no_root_far         ; DEVCNT must name a valid last entry
+        lda bi+BI_SLOT          ; mount the card a2boot used
         sta sp_slot
         lda bi+BI_SP_ENTRY
         sta sp_entry
@@ -447,10 +464,6 @@ vfs_mount:
         sta sp_entry+1
         lda bi+BI_UNIT
         sta sp_vfs_unit
-        lda #<$0800             ; SmartPort STATUS: the unit's size
-        sta sp_buf
-        lda #>$0800
-        sta sp_buf+1
         lda bi+BI_UNIT
         ldx #0
         jsr sp_status
@@ -480,6 +493,61 @@ vfs_mount:
 :       rts
 no_root_far:
         jmp no_root
+
+; a2boot already classified the slots. Ask each SmartPort about the two
+; drives representable by /dev/sNdM. DEVCNT holds the last list index.
+devices:
+        dec $BF31
+        ldx #7
+@slot:  lda bi+BI_SLOTS,x
+        cmp #1                  ; BIS_SMARTPORT
+        bne @next
+        stx sp_slot
+        txa
+        ora #$C0
+        sta sp_entry+1
+        sta @entry+2
+@entry: lda $C7FF
+        clc
+        adc #3
+        bcs @next
+        sta sp_entry
+        txa
+        asl a
+        asl a
+        asl a
+        asl a
+@drive: pha                     ; DSSS0000, firmware clobbers registers
+        asl a
+        lda #1
+        adc #0
+        ldx #0
+        jsr sp_status
+        bcs @skip
+        lda $0800
+        and #$B0                ; block, readable, online
+        cmp #$B0
+        bne @skip
+        pla
+        inc $BF31
+        ldx $BF31
+        sta $BF32,x
+        pha
+        lsr a
+        lsr a
+        lsr a
+        tax
+        lda sp_entry
+        sta $BF10,x
+        lda sp_entry+1
+        sta $BF11,x
+@skip:  pla
+        eor #$80
+        bmi @drive
+        ldx sp_slot
+@next:  dex
+        bne @slot
+        rts
 
 ; 80 or 40 columns: the kernel's own boot flags (PT cells, above the image)
 console:
@@ -554,6 +622,15 @@ str:    lda $FFFF,y
         jsr puts
 .endmacro
 
+; "[ OK ] " and the string at A/X: a call is 7 bytes, the two says were 14
+okmsg:
+        pha
+        phx
+        say m_ok
+        plx
+        pla
+        jmp puts
+
 ; append num (16 bits) in decimal
 putnum:
         stz seen
@@ -596,8 +673,9 @@ number:                         ; A = low byte, X = high byte
 
 ; a status line starts "[ OK ] " (or "[FAIL] ")
 .macro ok s
-        say m_ok
-        say s
+        lda #<s
+        ldx #>s
+        jsr okmsg
 .endmacro
 
 build:
