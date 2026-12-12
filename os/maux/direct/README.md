@@ -428,3 +428,54 @@ programs -0.6%, `ls -l /bin` -0.2%, `true` -0.2%.
 **What it does not do.** The page-1 loop with the card on ROM is 1x (18 cycles a
 byte). `K_CPY_LEN` is one byte, so 256-byte copies are two calls. The init has 16
 bytes free.
+## msh: line editing, and 800 bytes found (A2-915)
+
+`msh` reads its line in raw mode and edits it itself. Keys, as the keyboard and a
+VT100 send them:
+
+| key | does |
+|---|---|
+| `ESC [ D` / `ESC [ C` | cursor left / right in the line; typing inserts there, backspace deletes before it |
+| `ESC [ A` / `ESC [ B`, and `$0B` (the //e's Up arrow) | history up / down: the 8 latest lines, a line equal to the one before is not kept twice; a history line can be edited; down past the newest is an empty line |
+| `^A` / `^E`, Home / End: `ESC [ H` / `ESC [ F`, `ESC [ 1 ~` / `ESC [ 4 ~`, `ESC O H` / `ESC O F` | start / end of the line |
+| Delete: `ESC [ 3 ~` | delete the character at the cursor |
+| `$08` or `$7F` | delete before the cursor |
+| `^U` | kill the line |
+| `$0D` or `$0A` | enter (whatever the cursor is at) |
+| TAB | complete the word (with the cursor at the end of the line) |
+| any other `ESC [ ... final` or `ESC O x` | swallowed whole (Insert, Page Up/Down, F1-F12, `ESC [ 1 ; 5 C` is a right): the line is as it was; a modifier on an arrow does not change it |
+| `^C` | abandon the line; `^D` on an empty line ends the shell |
+
+Only the text, BS (to go left) and the text again (to go right) go to the terminal,
+so the //e's 40 and 80 columns and a VT100 show the same. `$08`, `$0A` and `$15`
+are both what the //e's Left, Down and Right arrows send and Backspace, Enter and
+`^U`, and the editor cannot tell them apart: **the //e's Left, Down and Right
+arrows are not keys** (use `^A`/`^E`, or a terminal that sends ANSI); and `^K` is
+the //e's Up arrow, so there is no kill-to-end. `scripts/test-msh-tab.py` types
+every one of these at a host build of msh through a pty and also feeds what msh
+sends to a small model of a terminal, checking the line it *shows* and the cursor
+column before the line is entered; `check-direct-workstation.py` does the same keys
+on the real kernel.
+
+**Where the room came from.** The editor is +667 bytes and `msh` had 167 free, so
+two earlier tries ended 694 and 228 bytes over `$BE00`. llvm-mos links five libgcc
+routines for a 16-bit `/` or `%` (`__udivmodhi4`, `__udivhi3`, `__umodhi3`,
+`__divhi3`, `__modhi3`: **802 bytes**), and msh divides in exactly two places, the
+decimal output of `int_str` and `$(( a / b ))`. `int_str` now subtracts powers of
+ten; the arithmetic uses one shift-and-subtract `udm` and a signed wrapper `sdm`
+(toward zero, as C), in the Language Card section: 263 bytes together, all in the
+card. 802 + the old `int_str` out, 622 bytes net. The result is `msh.bin` 46,470
+bytes (was 46,425; limit 46,592), loaded end `$BD86`, 122 bytes free, and 289 more
+bytes of heap than before (the code in the card is not in the low copy the heap
+overlays): the window `check-msh-alloc.py` replays its churn in is 9,750 bytes, was
+9,461. `test-msh-tab.py` checks 341 divisions, remainders and decimal outputs against C (every
+sign combination, the edges of 16 bits), and the workstation check 48 more on the
+16-bit target, as compiled.
+
+**Home, End and Delete (A2-919)** are the VT100, xterm and rxvt-less set above;
+the parameters of `ESC [ n ; m ~` are read to the final byte, and only `n` 1, 3 and 4
+mean anything. `msh.bin` is **46,443 bytes, `$BD6B`, 149 free** (A2-915 had 122): the
+new keys cost 21 bytes, and 165 came from `memmove`. The editor's insert and delete
+called libc's `memmove` (162 bytes of the map, linked for the first time by them);
+two byte loops over `line_buf` (`u8` indexes, `lda abs,y / sta abs,y`) do the same in
+a few bytes. The heap window `check-msh-alloc.py` replays its churn in is 9,822.

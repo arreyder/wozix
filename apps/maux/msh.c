@@ -277,12 +277,37 @@ static NOINLINE int parse_int(const char *s)
     while (*s >= '0' && *s <= '9') v = v * 10 + (*s++ - '0');
     return neg ? -v : v;
 }
+/* A2-915: the one 16-bit divide. llvm-mos links five libgcc routines for `/`
+ * and `%` on 16 bits (__udivmodhi4, __udivhi3, __umodhi3, __divhi3, __modhi3:
+ * 802 bytes of the 46 KB); the arithmetic of $(( )) is all that needs them (the
+ * decimal output subtracts powers of ten). Shift and subtract: n / d, and the
+ * remainder in *r (d != 0). unsigned short, not u16: 16 bits on the host too. */
+typedef unsigned short u16s;
+static LC_CODE u16s udm(u16s n, u16s d, u16s *r)
+{
+    u16s q = 0, m = 0; u8 i;
+    for (i = 16; i; --i) {
+        m = (u16s)(m << 1 | n >> 15); n = (u16s)(n << 1); q = (u16s)(q << 1);
+        if (m >= d) { m = (u16s)(m - d); ++q; }
+    }
+    *r = m; return q;
+}
+/* C's signed / and %: toward zero, the remainder has the dividend's sign */
+static LC_CODE int sdm(int l, int r, u8 rem)
+{
+    u16s m, q = udm(l < 0 ? (u16s)-l : (u16s)l, r < 0 ? (u16s)-r : (u16s)r, &m);
+    if (rem) return l < 0 ? -(int)m : (int)m;
+    return (l < 0) != (r < 0) ? -(int)q : (int)q;
+}
 static NOINLINE void int_str(int v, char *buf)
 {
-    char t[8]; u8 n = 0, p = 0; u16 u;
+    static const u16 pw[5] = { 10000, 1000, 100, 10, 1 };
+    u8 p = 0, i, d, any = 0; u16 u;
     if (v < 0) { buf[p++] = '-'; u = (u16)(-(v + 1)) + 1; } else u = (u16)v;
-    do { t[n++] = (char)('0' + (u % 10)); u /= 10; } while (u);
-    while (n) buf[p++] = t[--n];
+    for (i = 0; i < 5; ++i) {           /* subtract the powers of ten: no divide */
+        for (d = 0; u >= pw[i]; ++d) u -= pw[i];
+        if (d || any || i == 4) { buf[p++] = (char)('0' + d); any = 1; }
+    }
     buf[p] = 0;
 }
 
@@ -600,8 +625,7 @@ static LC_CODE int a_prec(u8 minp)
         else if (op == 5) l = (l < r);  else if (op == 6) l = (l > r);
         else if (op == 7) l += r;       else if (op == 8) l -= r;
         else if (op == 9) l *= r;
-        else if (op == 10) l = r ? l / r : 0;
-        else l = r ? l % r : 0;
+        else l = r ? sdm(l, r, op == 11) : 0;
     }
     return l;
 }
@@ -1691,8 +1715,20 @@ static NOINLINE int eval_str_top(char *s)
     return rc;
 }
 
-/* ---- Interactive line editor + history + Tab completion (LC) ---- */
-static u8 ed_len;
+/* ---- Interactive line editor + history + Tab completion (LC) ----
+ * line_buf[0..ed_len) is the line, ed_pos the cursor (the terminal's, too: the
+ * editor sends nothing but the text, BS to go left and a retype to go right, so
+ * a VT100 and the //e's 40 or 80 columns show the same). Keys:
+ *   ESC [ A / B   history up / down     $0B (the //e's Up arrow): up
+ *   ESC [ D / C   cursor left / right   ^A start of line   ^E end of line
+ *   Home: ESC [ H, ESC [ 1 ~, ESC O H    End: ESC [ F, ESC [ 4 ~, ESC O F
+ *   Delete (forward): ESC [ 3 ~          any other ESC [ ... final, ESC O x: ignored
+ *   $08 or $7F    delete before the cursor     ^U   kill the line
+ *   $0D or $0A    enter                  TAB  complete (cursor at the end)
+ * $08, $0A and $15 are also the //e's Left, Down and Right arrows: Left, Down and
+ * Right of the //e are therefore not keys here (ANSI sequences are), and ^K is
+ * the //e's Up arrow, so there is no kill-to-end. */
+static u8 ed_len, ed_pos;
 
 static LC_CODE void hist_add(const char *ln)
 {
@@ -1710,7 +1746,7 @@ static NOINLINE void ed_type(const char *a)
 {
     u8 n = (u8)strlen(a);
     if (ed_len + n >= MAX_LINE) return;
-    strcpy(line_buf + ed_len, a); outn(1, a, n); ed_len += n;
+    strcpy(line_buf + ed_len, a); outn(1, a, n); ed_len += n; ed_pos = ed_len;
 }
 
 /* The match list uses the top half of the expansion buffer, which is idle
@@ -1768,15 +1804,53 @@ static i8 tty_raw(u8 on)
 }
 #endif
 
-static LC_CODE void ed_erase(u8 n)
+/* n times the character c to the terminal */
+static NOINLINE void rep(char c, u8 n)
 {
-    while (n--) outs(1, "\b \b");
+    while (n--) outn(1, &c, 1);
+}
+/* the cursor to column `to`: BS to go left, the text again to go right */
+static NOINLINE void ed_go(u8 to)
+{
+    if (ed_pos > to) { rep('\b', (u8)(ed_pos - to)); ed_pos = to; }
+    if (ed_pos < to) { outn(1, line_buf + ed_pos, (u16)(to - ed_pos)); ed_pos = to; }
+}
+/* what changed: the text from column `from` (where the terminal's cursor is),
+ * `blanks` spaces over what a delete left, then BS back to ed_pos */
+static NOINLINE void ed_fix(u8 from, u8 blanks)
+{
+    outn(1, line_buf + from, (u16)(ed_len - from));
+    rep(' ', blanks);
+    rep('\b', (u8)(ed_len + blanks - ed_pos));
+}
+/* the whole line is `a` now, the cursor at its end */
+static NOINLINE void ed_set(const char *a)
+{
+    u8 old = ed_len, n = (u8)strlen(a);
+    ed_go(0);
+    memcpy(line_buf, a, n); line_buf[n] = 0; ed_len = ed_pos = n;
+    ed_fix(0, old > n ? (u8)(old - n) : 0);
+}
+
+/* the next byte of a key sequence; 0 at the end of input (not a key: the next read of the line ends it) */
+static NOINLINE char rd1(void)
+{
+    char c;
+    return read(0, &c, 1) > 0 ? c : 0;
+}
+
+/* delete the character at the cursor: the tail moves up, a blank covers the last */
+static LC_CODE void ed_del(void)
+{
+    u8 i;
+    for (i = ed_pos; i < ed_len; ++i) line_buf[i] = line_buf[i + 1];    /* the NUL too */
+    --ed_len; ed_fix(ed_pos, 1);
 }
 
 static LC_CODE int read_line_ed(const char *pr)
 {
     u8 hi = hcnt; char c;
-    ed_len = 0; line_buf[0] = 0;
+    ed_len = ed_pos = 0; line_buf[0] = 0;
     outs(1, pr);
     if (tty_raw(1) < 0) return -1;
     for (;;) {
@@ -1785,20 +1859,39 @@ static LC_CODE int read_line_ed(const char *pr)
         if (c == 4 && !ed_len) { tty_raw(0); return -1; }
         if (c == 3) { outn(1, "^C\n", 3); ed_len = 0; line_buf[0] = 0; break; }
         if (c == '\t') {
-            tab_complete();
+            if (ed_pos == ed_len) tab_complete();
         } else if (c == 8 || c == 127) {
-            if (ed_len) { line_buf[--ed_len] = 0; ed_erase(1); }
-        } else if (c == 21) { ed_erase(ed_len); ed_len = 0; line_buf[0] = 0; }
-        else if (c == 27) {
-            char s1, s2;
-            if (read(0, &s1, 1) <= 0 || s1 != '[' || read(0, &s2, 1) <= 0) continue;
+            if (ed_pos) { ed_go((u8)(ed_pos - 1)); ed_del(); }
+        } else if (c == 21) ed_set("");
+        else if (c == 1) ed_go(0);
+        else if (c == 5) ed_go(ed_len);
+        else if (c == 27 || c == 11) {
+            char s2 = 'A'; u8 t;
+            if (c == 27) {              /* ESC [ params final, or ESC O final: the final decides */
+                char s1; u8 p = 0;
+                s1 = rd1();
+                if (s1 != '[' && s1 != 'O') continue;
+                while ((s2 = rd1()) >= '0' && s2 <= ';')        /* digits and ;: n is the key of ESC [ n ~ */
+                    if (s2 <= '9') p = (u8)(p * 10 + (u8)(s2 - '0'));
+                if (s2 == '~') s2 = p == 1 ? 'H' : p == 4 ? 'F' : p == 3 ? 'd' : 0;
+            }
             if (s2 == 'A' && hi > 0) --hi;
             else if (s2 == 'B' && hi < hcnt) ++hi;
-            else continue;
-            ed_erase(ed_len); ed_len = 0; line_buf[0] = 0;
-            if (hi < hcnt) ed_type(hist[hi]);
+            else {
+                if (s2 == 'C' && ed_pos < ed_len) t = (u8)(ed_pos + 1);
+                else if (s2 == 'D' && ed_pos) t = (u8)(ed_pos - 1);
+                else if (s2 == 'H') t = 0;
+                else if (s2 == 'F') t = ed_len;
+                else if (s2 == 'd' && ed_pos < ed_len) { ed_del(); continue; }
+                else continue;
+                ed_go(t);
+                continue;
+            }
+            ed_set(hi < hcnt ? hist[hi] : "");
         } else if ((u8)c >= 32 && ed_len < MAX_LINE - 1) {
-            line_buf[ed_len++] = c; line_buf[ed_len] = 0; outn(1, &c, 1);
+            u8 from = ed_pos, i;
+            for (i = (u8)(ed_len + 1); i > from; --i) line_buf[i] = line_buf[i - 1];   /* the NUL too */
+            line_buf[from] = c; ++ed_len; ++ed_pos; ed_fix(from, 0);
         }
     }
     tty_raw(0); line_buf[ed_len] = 0; return ed_len;

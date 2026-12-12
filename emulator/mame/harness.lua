@@ -122,6 +122,199 @@ if nmos_fixture then stage_nmos(nmos_fixture, 0x1000, 0x2000) end
 local frame = 0
 local marks = {}
 
+-- ---------------------------------------------------------------- keyboard
+-- A2-923: the //e's own keys.  natkeyboard types characters; the arrows,
+-- DELETE and the modifiers are ioport fields.  A2_KEY_MODE=fields types
+-- everything through the fields instead -- one press, one guest keystroke,
+-- whatever the press length (no-disk probes: A held 8 frames, B 2, C 1 ->
+-- "]ABC"; and the suite's characters, shifted ones included, echo exactly).
+-- A2-923's own first attempt at this block had `{ assert(f, msg) }` in a
+-- table constructor: assert() returns ALL its arguments, so the error
+-- message string became a second "field", set_value() threw inside the
+-- frame notifier every frame, and every field the block touched stayed
+-- pressed -- which the guest read as a flood of the last typed character.
+-- Keep the field alone in the table.
+--
+-- A2_KEYS may carry {k:NAME} tokens: up/down/left/right/delete/return/esc,
+-- ctrl-a..ctrl-z, opt-a..opt-z.  opt- is Solid Apple: on this keyboard
+-- Control+^H/^U/^J/^K IS the arrow wire ($88/$95/$8A/$8B) and the kernel
+-- folds it to a CSI, while Solid Apple takes the non-CSI path and the
+-- reader gets the control code (docs/CONSOLE.md sec 4b -- "a real ^U is
+-- typed OPTION+U").  In fields mode every character is one field press:
+-- shifted characters hold Left Shift (the field names are "c  C", "4  $").
+local key_actions = {}
+local key_act = nil
+local key_ports = { ":X0", ":X1", ":X2", ":X3", ":X4", ":X5", ":X6", ":X7" }
+local function key_field(tag, name)
+  local p = manager.machine.ioport.ports[tag]
+  return p and p.fields[name] or nil
+end
+local key_fields = {
+  up = key_field(":X6", "\226\134\145"),        -- U+2191
+  down = key_field(":X7", "\226\134\147"),      -- U+2193
+  left = key_field(":X7", "\226\134\144"),      -- U+2190
+  right = key_field(":X7", "\226\134\146"),     -- U+2192
+  delete = key_field(":X7", "Delete"),
+  ["return"] = key_field(":X6", "Return"),
+  esc = key_field(":X0", "Esc"),
+}
+local key_special = manager.machine.ioport.ports[":keyb_special"]
+local key_mod = {
+  ctrl = key_special and key_special.fields["Control"] or nil,
+  opt = key_special and key_special.fields["Solid Apple"] or nil,
+  shift = key_special and key_special.fields["Left Shift"] or nil,
+}
+local function key_letter(ch)
+  local want = ch .. "  " .. string.upper(ch)
+  for _, tag in ipairs(key_ports) do
+    local f = key_field(tag, want)
+    if f then return f end
+  end
+  return nil
+end
+-- every character the keyboard can send, from the field names: "c  C" is
+-- the c key (unshifted c, shifted C), "4  $" is 4/$, and so on
+local key_chars = {}
+for _, tag in ipairs(key_ports) do
+  local p = manager.machine.ioport.ports[tag]
+  if p then
+    for name, f in pairs(p.fields) do
+      local lo, hi = name:match("^(.)  (.)$")
+      if lo then
+        key_chars[lo] = { field = f, shift = false }
+        key_chars[hi] = { field = f, shift = true }
+      end
+    end
+  end
+end
+for ch, name in pairs({ [" "] = "Space", ["\r"] = "Return", ["\n"] = "Return",
+                        ["\t"] = "Tab", ["\27"] = "Esc" }) do
+  for _, tag in ipairs(key_ports) do
+    local f = key_field(tag, name)
+    if f then key_chars[ch] = { field = f, shift = false } break end
+  end
+end
+-- one key action is a list of steps: set fields to value, then wait `wait`
+-- frames.  A plain key: press, 8, release, 4.  A shifted character or a
+-- modified key: modifier down, 4, key down, 8, key up, 4, modifier up, 4.
+local function build_steps(text)
+  local steps = {}
+  local function add(wait, fields, value)
+    if fields and fields[1] then
+      steps[#steps + 1] = { wait = wait, fields = fields, value = value }
+    end
+  end
+  local function add_key(fields)
+    add(4, fields, 1); add(8, fields, 0)
+  end
+  local function add_mod(mod, key)
+    add(4, { mod }, 1); add(4, { key }, 1); add(8, { key }, 0); add(4, { mod }, 0)
+  end
+  local i = 1
+  while i <= #text do
+    local token = text:match("^%{k:([%a%-]+)%}", i)
+    if token then
+      if key_fields[token] then
+        -- assert() returns ALL its arguments: keep the field alone in the
+        -- table or the message string would be pressed too
+        local f = assert(key_fields[token], "A2_KEYS: no field for {" .. token .. "}")
+        add_key({ f })
+      else
+        local mod, ch = token:match("^(%a+)-(%a)$")
+        local m = mod and key_mod[mod]
+        local f = ch and key_letter(ch)
+        assert(m and f, "A2_KEYS: no field for {" .. token .. "}")
+        add_mod(m, f)
+      end
+      i = i + #token + 4
+    else
+      local b = text:byte(i)
+      local ch = text:sub(i, i)
+      local cf = (b >= 1 and b <= 26 and b ~= 9 and b ~= 10 and b ~= 13)
+        and key_letter(string.char(96 + b)) or nil
+      if cf and key_mod.ctrl then
+        add_mod(key_mod.ctrl, cf)
+      else
+        local m = key_chars[ch]
+        assert(m and m.field, "A2_KEYS: no key field for " .. string.format("%q", ch))
+        if m.shift and key_mod.shift then
+          add(4, { key_mod.shift }, 1); add(8, { m.field }, 1)
+          add(4, { m.field }, 0); add(4, { key_mod.shift }, 0)
+        else
+          add(8, { m.field }, 1); add(4, { m.field }, 0)
+        end
+      end
+      i = i + 1
+    end
+  end
+  return steps
+end
+-- default mode: natkeyboard posts plain runs (A2-889/A2-891 semantics),
+-- control bytes through Control+letter, {k:...} tokens through the fields.
+-- A chunk that uses field presses and a later natkeyboard post in the same
+-- run do not mix (see the header), so the A2-923 suite sets
+-- A2_KEY_MODE=fields.
+local function post_keys(text)
+  if (os.getenv("A2_KEY_MODE") or "natkeyboard") == "fields" then
+    key_actions[#key_actions + 1] = { steps = build_steps(text) }
+    return
+  end
+  local i, plain = 1, {}
+  local function flush()
+    if #plain > 0 then
+      key_actions[#key_actions + 1] = { text = table.concat(plain) }
+      plain = {}
+    end
+  end
+  while i <= #text do
+    local token = text:match("^%{k:([%a%-]+)%}", i)
+    if token then
+      flush()
+      key_actions[#key_actions + 1] = { steps = build_steps(text:sub(i, i + #token + 3)) }
+      i = i + #token + 4
+    else
+      local b = text:byte(i)
+      local cf = (b >= 1 and b <= 26) and key_letter(string.char(96 + b)) or nil
+      if cf and key_mod.ctrl and b < 32 and b ~= 9 and b ~= 10 and b ~= 13 then
+        flush()
+        key_actions[#key_actions + 1] = { steps = build_steps(text:sub(i, i)) }
+      else
+        plain[#plain + 1] = text:sub(i, i)
+      end
+      i = i + 1
+    end
+  end
+  flush()
+end
+-- A2-923 debug aid: A2_KBD_DEBUG=<path> dumps the resolved fields once.
+local kbd_debug_path = os.getenv("A2_KBD_DEBUG")
+if kbd_debug_path then
+  local fh = assert(io.open(kbd_debug_path, "w"))
+  for ch, m in pairs(key_chars) do fh:write(string.format("char %q -> %s shift=%s\n", ch, tostring(m.field), tostring(m.shift))) end
+  for k, v in pairs(key_fields) do fh:write(string.format("key %s -> %s\n", k, tostring(v))) end
+  for k, v in pairs(key_mod) do fh:write(string.format("mod %s -> %s\n", k, tostring(v))) end
+  fh:close()
+end
+local function key_action_step()
+  if key_act then
+    if frame < key_act.at then return end
+    local s = key_act.steps[key_act.i]
+    for _, f in ipairs(s.fields) do f:set_value(s.value) end
+    key_act.i = key_act.i + 1
+    key_act.at = frame + s.wait
+    if key_act.i > #key_act.steps then key_act = nil end
+    return
+  end
+  if machine.natkeyboard.is_posting then return end
+  local a = table.remove(key_actions, 1)
+  if not a then return end
+  if a.text then
+    machine.natkeyboard:post(a.text)
+  else
+    key_act = { steps = a.steps, i = 1, at = frame }
+  end
+end
+
 -- ---------------------------------------------------------------- profiling
 local prof_path = os.getenv("A2_PROFILE")
 if prof_path == "" then prof_path = nil end
@@ -561,15 +754,16 @@ A2_FRAME_SUB = emu.add_machine_frame_notifier(function()
     if frame == 3 then caps_field:set_value(1) end
     if frame == 6 then caps_field:clear_value() end
   end
+  key_action_step()
   if keys and frame >= key_delay and chunk_i < #chunks then
-    if machine.natkeyboard.is_posting then
+    if machine.natkeyboard.is_posting or key_act or #key_actions > 0 then
       idle_since = nil
     else
       idle_since = idle_since or frame
       local c = chunks[chunk_i + 1]
       if chunk_i == 0 or frame - idle_since >= c.wait then
         chunk_i = chunk_i + 1
-        if c.text ~= "" then machine.natkeyboard:post(c.text) end
+        if c.text ~= "" then post_keys(c.text) end
         typed_at, idle_since = frame, nil
       end
     end
@@ -597,7 +791,7 @@ A2_FRAME_SUB = emu.add_machine_frame_notifier(function()
   end
   local target = frames
   if keys then
-    if chunk_i < #chunks or machine.natkeyboard.is_posting then return end
+    if chunk_i < #chunks or machine.natkeyboard.is_posting or key_act or #key_actions > 0 then return end
     -- post frames count from when the last chunk started typing (for
     -- single-chunk input: from A2_KEY_DELAY, as emu-run budgets it)
     target = math.max(frames, key_delay + post, typed_at + post)

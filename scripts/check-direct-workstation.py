@@ -710,6 +710,71 @@ tmpl = open(os.path.join(ROOT, 'build/direct/maux/build/MAUXPLAY.SYSTEM'), 'rb')
 mem = open(maindump, 'rb').read()
 check(mem[0x100:0x100 + len(tmpl)] == tmpl and len(tmpl) <= 64,
       'and the entry is in page 1 (%d of 64 bytes)' % len(tmpl))
+print('msh line editing on the real kernel (A2-915, A2-919)')
+# The //e's four arrows are ^H ^U ^J ^K, which the kernel's TTY_KEYIN turns into
+# ESC [ D C B A before msh reads (tty3.s), so Left/Right/Up/Down reach the editor as
+# ANSI; the Delete key is $7F. The sim types $08 as the left arrow, $15 as the right
+# arrow, $0B as the up arrow (\b, \x15, \x0b); the single bytes themselves (and ^U,
+# which needs Option) are the host test's. Two runs: the screen holds 24 lines.
+st, sc = run(IMAGE, *on_items([
+    (PROMPT, 'echo ac\\e[Db'),
+    ('+0', 'echo ac\\bb'),
+    ('+0', 'echo abxc\\b\\x7f'),
+    ('+0', 'echo ab\\b\\b\\x15X'),
+    ('+0', 'ho hi\\x01ec'),
+    ('+0', 'echo abc\\x01\\x05d'),
+    ('+0', 'echo up1'),
+    ('+0', 'echo up2'),
+    ('+0', '\\e[A'),
+    ('+0', '\\x0b'),
+    ('+0', 'echo E""NDED')]), '--until', 'ENDED')
+out = lines_of(sc)
+check(out.count('abc') >= 3, 'insert and delete in the middle: ESC [ D, the left arrow, Delete', sc)
+check('aXb' in out, 'the right arrow and a character in the middle', sc)
+check('hi' in out and 'abcd' in out, '^A and ^E', sc)
+check(out.count('up2') >= 3, 'ESC [ A and the up arrow run the line before', sc)
+sane(st, sc, 'line editing')
+# Home, End and Delete as a VT100 or xterm sends them (A2-919)
+st, sc = run(IMAGE, *on_items([
+    (PROMPT, 'ho hi\\e[Hec'),
+    ('+0', 'cho ab\\eOHe\\e[F!'),
+    ('+0', 'echo axbc\\b\\b\\b\\e[3~'),
+    ('+0', 'cho up\\e[1~e\\e[4~!'),
+    ('+0', 'echo ok\\e[2~\\e[5~\\e[15~\\e[Z'),
+    ('+0', 'echo E""NDED')]), '--until', 'ENDED')
+out = lines_of(sc)
+check('hi' in out and 'ab!' in out, 'Home (ESC [ H, ESC O H) and End (ESC [ F)', sc)
+check('abc' in out, 'Delete (ESC [ 3 ~) in the middle', sc)
+check('up!' in out, 'Home and End as ESC [ 1 ~ and ESC [ 4 ~', sc)
+check('ok' in out, 'Insert, Page Up, F5 and Shift-Tab are swallowed whole', sc)
+sane(st, sc, 'home and end')
+
+# $(( )) and decimal output on the 16-bit target: msh divides by its own routine
+# (A2-915; the five libgcc ones were 802 bytes), so check it as compiled, against C's
+# / and % (toward zero), read back from the volume the guest wrote
+def c_div(a, b):
+    q = abs(a) // abs(b)
+    return q if (a < 0) == (b < 0) else -q
+
+
+disk = os.path.join(W, 'arith.hdv')
+shutil.copyfile(IMAGE, disk)
+saved = os.path.join(W, 'arith-after.hdv')
+avals = [0, 1, 7, -7, 12345, -12345, 32767, -32768]
+bvals = [1, 3, 10, 100, -3, 32767]
+cases = [(a, b) for a in avals for b in bvals]
+lines = []
+for i in range(0, len(cases), 5):       # sim.c takes 16 typed steps at most
+    lines.append('(' + '; '.join('echo $((%d / %d)) $((%d %% %d))' % (a, b, a, b)
+                                 for a, b in cases[i:i + 5]) + ') >>/tmp/arith')
+lines.append('echo $((0)) $((9)) $((10)) $((99)) $((100)) $((9999)) $((10000)) $((32767)) $((-32768)) >>/tmp/arith')
+st, sc = run(disk, '--save', saved, *steps(*lines))
+got = guest_text(saved, '/tmp/arith')
+want = ['%d %d' % (c_div(a, b), a - b * c_div(a, b)) for a, b in cases]
+want.append('0 9 10 99 100 9999 10000 32767 -32768')
+check(got[:len(want)] == want,
+      '$(( )): %d divisions and remainders and the decimal output, as C does them' % len(cases),
+      ['first difference: %r vs %r' % (g, w) for g, w in zip(got, want) if g != w][:3])
 
 print('options and shutdown')
 st, sc = run(os.path.join(W, 'cols40.hdv'), '--until', PROMPT)
