@@ -26,6 +26,8 @@ cmp "$W/ws.hdv" "$W/again.hdv" ||
     { echo "test-direct-workstation: volume not reproducible"; exit 1; }
 # A2-922: every tool's largest soft-stack frame fits between its image and $BF00
 python3 -I -B scripts/check-tool-stack.py
+# A2-933: COPYIN_LC, the driver arena and KSEG share the card's $D400-$FFFF and must not meet
+python3 -I -B scripts/check-lc-map.py
 build/tools/a2minix fsck "$W/ws.hdv" >/dev/null
 if command -v fsck.minix >/dev/null; then fsck.minix -f "$W/ws.hdv" >/dev/null; fi
 echo "  built twice, same bytes; fsck clean"

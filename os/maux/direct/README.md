@@ -94,13 +94,15 @@ qualification of these network modes remains open.
 | main `$1000-$12F9` | resident glue (768 B reserved, 6 B spare) |
 | main `$1300-$1AFF` | LSEG, as before |
 | main `$2000-$A5F8` | flat kernel, 34,297 B with 495 B free below `$A7E8` |
-| main `$A800-$B3FF` | `__init` (code and strings to `$B3FE`: **1 byte free**); the io_buffer pool afterwards |
+| main `$0A00-$0ABF` | `COPYIN_LC` as the image stages it (a segment of its own, A2-933): copied to the card first thing, free after |
+| main `$A800-$B3FF` | `__init` (code and strings to `$B3FC`: **3 bytes free**); the io_buffer pool afterwards |
 | main `$B400-$B7FF` | KSEG staging until `kseg` has copied it; then `__init`'s BSS (`bi`, the boot log buffer, the driver log: to `$B7C8`) until `bootmsg` has written `/var/log/dmesg` |
 | main `$B800-$BBFF` | the rest of KSEG staging; then the driver loader's buffers (the directory block, a 256-byte file chunk, a path: to `$BB4B`), dead when the kernel starts |
 | main `$BC00-$BFFF` | KSEG staging, gone after boot |
 | main `$BF00-$BFFF` | the global page the kernel expects, built by `__init` |
 | LC bank 2 `$D400-$DFFF` | KSEG, as before |
-| LC `$E000-$FEFF` | the **driver arena** (7,936 B): `/lib/drv/*.drv` images, below; nothing stays there unless a driver says it is resident |
+| LC `$E000-$E0FF` | `COPYIN_LC` (A2-909): 172 bytes of code, which patches its own operands, in the card's common half; `__init` copies the whole page, so `$E0C0-$E0FF` is whatever followed it at `$0AC0`, and nothing uses it |
+| LC `$E100-$FEFF` | the **driver arena** (7,680 B): `/lib/drv/*.drv` images, below; nothing stays there unless a driver says it is resident. `$FF00-$FFFF` is the vectors and the `RTS` at `$FF58` |
 | LC bank 1 `$D000-$DFFF`, bank 2 `$D000-$D3FF` | ProDOS's, now **free (about 5 KB), not yet used** |
 | aux bank 59 | Minix library and `pdos.c` (own link script, `b59.ld`); the image ends `$B5C3`, 1,549 B below the fixed page at `$BBD0` |
 
@@ -438,9 +440,11 @@ patched in (as `COPYOUT_ENTRY` has done since A2-890), 12.46 cycles a byte again
 15.47 on a 128-255 byte call; the 0-3 past the groups go through the pointers.
 
 `__init` copies it first, before anything can call with the card on RAM. The 172
-bytes travel in `direct.init`'s text buffer (zero in the file, not written until the
-boot log is: `build-direct-minix-image.sh` puts them there) and cost 26 bytes of
-init code. The kernel gains 11 bytes of room (17 spare, was 6).
+bytes travel in a segment of the `/boot/maux` image of their own, at `$0A00`
+(`build-direct-minix-image.sh`; in A2-909 they were zeros in `direct.init`'s text
+buffer, which the driver loader's BSS of A2-929 moved out of the file: A2-933), and
+`__init` copies them with the routine that copies KSEG (`copy_lc`). The kernel
+gains 11 bytes of room (17 spare, was 6).
 
 **Why it is safe to patch the card.** The card must be write-enabled, and it is
 whenever it reads RAM: the only maux code that selects RAM is `$C083` / `$C08B`,

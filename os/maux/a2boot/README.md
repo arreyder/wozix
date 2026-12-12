@@ -108,7 +108,7 @@ as stage 1 does. No ProDOS, no SmartPort: the sectors are read by the code here.
 |---|---|---|
 | `floppy/boot0.s` | track 0, physical sector 0, `$0800` | **249 of 256 B** (7 free): the whole GCR 6-and-2 decoder (the decode table built the way the ROM builds it, address and data fields, the 4-and-4 and 6-and-2 checksums, the two-bit pieces put back), and the reading of boot1; `rdsec` and `nib` are what boot1 calls |
 | `floppy/boot1.s` | physical sectors 2 and 4, `$0900` | **280 of 512 B** (232 free): the load of stage 2 a sector at a time, the stepper seek, the retries, the error message, the check of stage 2's mark, the boot info and the entry |
-| stage 2 | the rest, 8,018 B now (of 8,192) | 32 pages: track 0 physical sectors 6 8 10 12 14 1 3 5 7 9 11 13 15, then tracks 1 and 2 in the order 0 2 4 6 8 10 12 14 1 3 5 7 9 11 13 15 |
+| stage 2 | the rest, 8,150 B now (of 8,192) | 32 pages: track 0 physical sectors 6 8 10 12 14 1 3 5 7 9 11 13 15, then tracks 1 and 2 in the order 0 2 4 6 8 10 12 14 1 3 5 7 9 11 13 15 |
 
 Every sector wanted is two sectors after the last, not the next: the decoder is still
 busy after a data field when the next address field goes by, so a sector read straight after
@@ -128,7 +128,7 @@ Disk II ROM's: 28 cycles from one nibble to the next, and one comes every 32.
 
 **Seeking** is a half-track at a time: the next phase on, 12 ms, the old one off, 12 ms
 (`seek` in `boot1.s`; two half-tracks a track). The ROM leaves the head on track 0, so that is
-where boot1 starts; stage 2 at 8,018 B ends on track 2, and the head stays there with the motor on.
+where boot1 starts; stage 2 at 8,150 B ends on track 2, and the head stays there with the motor on.
 
 **Boot info at the handoff** (`$0300`, which stage 2 completes): BI_SLOT 6, BI_UNIT 1 (drive 1),
 BI_SP_ENTRY, BI_BLK_ENTRY and BI_FS_START all 0, X = `$60`. A zero SmartPort entry is how stage 2
