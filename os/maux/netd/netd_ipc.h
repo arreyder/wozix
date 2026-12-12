@@ -77,6 +77,18 @@ static inline const char *netd_state_dir(void)
     return dirs[cached];
 }
 
+/* A2-922: SYS_POLL waits on a one-byte mask of descriptors 0..7, so a device fd
+ * is pollable when it is in that range; every real open() returns 3..7 and an
+ * open that failed returns -1. pppnetd carried `if (dev_fd < 8) return 0;`
+ * (A2-731 fixed the same line on the playground as 0aa8d9e): the inverted test
+ * refused every fd it could be given, and the daemon never read /dev/ttya0.
+ * One predicate, unit-tested (netd_host_test.c) and the only form xport_poll
+ * and netd's loop may use (scripts/check-net-fd-guard.py). */
+static inline int netd_fd_pollable(int fd)
+{
+    return fd >= 0 && fd < 8;
+}
+
 /* One path rebuilt per call. Every caller uses it inside a single statement,
  * so the one static buffer is safe. */
 static inline const char *netd_state_path(const char *name)

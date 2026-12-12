@@ -687,6 +687,78 @@ used = 1024 - low
 check(used <= 800, "the bank's soft stack touched %d of 1,024 bytes (limit 800; A2-902: 1,009)" % used)
 sane(st, sc, 'stack workload')
 
+print('network daemons (A2-922)')
+
+
+def ppp_frame(proto, payload):
+    """One PPP frame as a peer sends it: 7E, FF 03, protocol, payload, FCS-16, 7E,
+    with the default ACCM (every byte under $20, $7D and $7E escaped)."""
+    body = bytes([0xFF, 0x03, proto >> 8, proto & 255]) + payload
+    fcs = 0xFFFF
+    for b in body:
+        fcs ^= b
+        for _ in range(8):
+            fcs = (fcs >> 1) ^ 0x8408 if fcs & 1 else fcs >> 1
+    fcs ^= 0xFFFF
+    body += bytes([fcs & 255, fcs >> 8])
+    out = bytearray([0x7E])
+    for b in body:
+        out += bytes([0x7D, b ^ 0x20]) if b < 0x20 or b in (0x7D, 0x7E) else bytes([b])
+    return bytes(out + b'\x7e')
+
+
+# A program the kernel restarts in its old bank (lazyfree) restores .data from a
+# save area that sits just past .bss. netd's soft stack (a 1,415-byte main()
+# frame, 636 bytes of room) ran over that area, so a warm start came back with
+# ASCII in netd_state_dir()'s cached index and the tap fd: every state file open
+# failed, with no message. The A2-917 run was `netd -t -n 1` and then
+# `service netd start`: a daemon that polled and wrote nothing.
+disk = os.path.join(W, 'netd.hdv')
+shutil.copyfile(IMAGE, disk)
+ssc = os.path.join(W, 'ssc.out')
+st, sc = run(disk, '--ssc', ssc, *steps(
+    'netd -t -n 1 >/dev/null 2>&1; cat /var/run/netd.dbg',
+    'netd -t -n 3 >/dev/null 2>&1; cat /var/run/netd.dbg',
+    'service netd start; sleep 3; cat /var/run/netd.dbg',
+    'ping -c 1 10.77.0.1 >/dev/null 2>&1 &',
+    'sleep 4; cat /var/run/netd.req; echo [req]; ls -l /var/run | grep netd.dbg'))
+dbgs = [l for l in sc if re.match(r'l\d+ p\d+ ', l)]
+loops = [int(re.match(r'l(\d+)', l)[1]) for l in dbgs]
+check(len(loops) >= 3 and loops[0] == 1, 'netd -t -n 1: a cold start writes netd.dbg', sc)
+check(len(loops) >= 3 and loops[1] == 3,
+      'netd -t -n 3 again (a warm respawn): its own state files are written (l3, not the first run\'s l1)', sc)
+check(len(loops) >= 3 and loops[2] >= 2,
+      'service netd start after the probes: the daemon loops and writes netd.dbg (l%s)'
+      % (loops[2] if len(loops) >= 3 else '?'), sc)
+wire = open(ssc, 'rb').read()
+check(bytes.fromhex('450000') in wire and bytes.fromhex('0a4d00020a4d0001') in wire
+      and bytes.fromhex('0800') in wire,
+      'and it serves ping\'s request: the echo request 10.77.0.2 -> 10.77.0.1 goes out as a SLIP frame', sc)
+check('[req]' in sc and not any(re.match(r'ping \\d+\\.\\d+\\.\\d+\\.\\d+ \\d+ \\d+', l.strip()) for l in sc),
+      'netd.req was consumed (the request line is not left in the file)', sc)
+sane(st, sc, 'netd')
+
+# pppnetd's target xport_poll refused every fd open() hands out (`dev_fd < 8`), so it
+# never read /dev/ttya0: the peer's LCP Configure-Request got no answer. The peer
+# here sends one (id $37) once the daemon is up and the Ack is on the wire.
+disk = os.path.join(W, 'ppp.hdv')
+shutil.copyfile(IMAGE, disk)
+ssc = os.path.join(W, 'ppp-ssc.out')
+conf_req = ppp_frame(0xC021, bytes([1, 0x37, 0, 4]))
+st, sc = run(disk, '--ssc', ssc, *(on_items([
+    (PROMPT, 'pppnetd -t -n 2 >/dev/null 2>&1; service pppnetd start'),
+    ('+0', 'pppnetd -t -n 150 >/dev/null 2>&1; echo PP""DONE')]) + [
+    '--ssc-in', 'n 150 >/dev', '',
+    '--ssc-in', '+6000000', ''.join('\\x%02x' % b for b in conf_req),
+    '--until', 'PPDONE']))
+wire = open(ssc, 'rb').read()
+check(bytes([0xC0, 0x21, 0x01]) in wire, 'pppnetd opens LCP: its own Configure-Request is on the wire', sc)
+check("service: unknown service 'pppnetd'" in sc,
+      'pppnetd is not a service (it is started by hand): service has no pppnetd to start', sc)
+check(bytes([0xC0, 0x21, 0x02, 0x37]) in wire,
+      'pppnetd reads the line: the peer\'s Configure-Request (id $37) is answered with a Configure-Ack', sc)
+sane(st, sc, 'pppnetd')
+
 print('options and shutdown')
 st, sc = run(os.path.join(W, 'cols40.hdv'), '--until', PROMPT)
 check(st['cols'] == '40', 'cols=40 survives /etc/rc', sc)

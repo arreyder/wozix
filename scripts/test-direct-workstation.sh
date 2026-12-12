@@ -24,6 +24,8 @@ scripts/build-direct-workstation-image.sh --out "$W/ws.hdv" >"$W/build.log" 2>&1
 scripts/build-direct-workstation-image.sh --out "$W/again.hdv" >>"$W/build.log" 2>&1
 cmp "$W/ws.hdv" "$W/again.hdv" ||
     { echo "test-direct-workstation: volume not reproducible"; exit 1; }
+# A2-922: every tool's largest soft-stack frame fits between its image and $BF00
+python3 -I -B scripts/check-tool-stack.py
 build/tools/a2minix fsck "$W/ws.hdv" >/dev/null
 if command -v fsck.minix >/dev/null; then fsck.minix -f "$W/ws.hdv" >/dev/null; fi
 echo "  built twice, same bytes; fsck clean"

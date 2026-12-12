@@ -142,7 +142,7 @@ static int xport_poll(void)
 {
     struct maux_tickinfo tick;
     unsigned long deadline;
-    if (dev_fd < 8)
+    if (!netd_fd_pollable(dev_fd))
         return 0;
     if (maux_tick(&tick) != 0)
         return 0;

@@ -538,8 +538,23 @@ static void test_nslookup_tap(void)
     remove(path);
 }
 
+/* A2-922: the fds SYS_POLL can wait on. The pppnetd bug this guards was
+ * `if (dev_fd < 8) return 0;`: every fd open() hands back (3..7) was refused. */
+static void test_fd_pollable(void)
+{
+    int fd;
+    for (fd = 0; fd <= 7; fd++)
+        check(netd_fd_pollable(fd), "netd_fd_pollable: fd 0..7 can be polled");
+    check(netd_fd_pollable(3) && netd_fd_pollable(7),
+          "netd_fd_pollable: the fds open() returns for a device (3..7)");
+    check(!netd_fd_pollable(-1), "netd_fd_pollable: -1 (open failed) cannot");
+    check(!netd_fd_pollable(8) && !netd_fd_pollable(9) && !netd_fd_pollable(255),
+          "netd_fd_pollable: 8 and up do not fit SYS_POLL's one-byte mask");
+}
+
 int main(void)
 {
+    test_fd_pollable();
     test_ipc();
     test_ifconfig();
     test_dns();
