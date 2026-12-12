@@ -23,9 +23,21 @@
 #include "lsslot_core.h"
 #include "tinyfmt.h"
 
-#define FBB3 (*(volatile unsigned char *)0xFBB3)
-#define FBC0 (*(volatile unsigned char *)0xFBC0)
-#define FBBF (*(volatile unsigned char *)0xFBBF)
+extern void lss_read_page(unsigned char page);
+extern unsigned char lss_page[256];
+
+/* CRC work runs with the normal interrupt state and LC mapping. */
+__attribute__((noinline, used))
+unsigned lss_rom_crc(void)
+{
+    unsigned page, crc = 0xFFFF;
+    for (page = 0xD0; page <= 0xFF; ++page) {
+        lss_read_page((unsigned char)page);
+        crc = lss_crc_update(crc, lss_page, 256);
+    }
+    return crc;
+}
+
 #define C017 (*(volatile unsigned char *)0xC017)
 #define CLRROM (*(volatile unsigned char *)0xCFFF)
 
@@ -73,6 +85,7 @@ static void sw_summary(const unsigned char *sw)
 int main(int argc, char **argv)
 {
     unsigned slot;
+    unsigned char id, revision, model;
     int verbose = 0, i;
 
     for (i = 1; i < argc; i++) {
@@ -84,27 +97,28 @@ int main(int argc, char **argv)
         }
     }
 
+    lss_read_page(0xFB);
+    id = lss_page[0xB3];
+    revision = lss_page[0xC0];
+    model = lss_page[0xBF];
     tf_puts(1, "CPU      65C02 (required by this maux build)\n");
     tf_puts(1, "ROM      ");
-    tf_puts(1, lss_rom(FBB3, FBC0));
+    tf_puts(1, lss_rom(id, revision));
     tf_puts(1, " ($FBB3=");
-    tf_hex8u(1, FBB3);
+    tf_hex8u(1, id);
     tf_puts(1, " $FBC0=");
-    tf_hex8u(1, FBC0);
+    tf_hex8u(1, revision);
     tf_puts(1, ")\n");
     if (verbose) {
-        /* The motherboard ROM, as currently mapped: with the Language Card's
-         * RAM bank selected, $D000-$FFFF shows that RAM, and the CRC says so
-         * rather than pretending to be the ROM. */
         tf_puts(1, "rom crc  D000-FFFF ");
-        hex16(1, lss_crc16((volatile unsigned char *)0xD000u, 0x3000));
-        tf_puts(1, " (CRC-16/CCITT-FALSE, as mapped)\n");
+        hex16(1, lss_rom_crc());
+        tf_puts(1, " (CRC-16/CCITT-FALSE)\n");
         tf_puts(1, "rom id   FBB3=");
-        tf_hex8u(1, FBB3);
+        tf_hex8u(1, id);
         tf_puts(1, " FBC0=");
-        tf_hex8u(1, FBC0);
+        tf_hex8u(1, revision);
         tf_puts(1, " FBBF=");
-        tf_hex8u(1, FBBF);
+        tf_hex8u(1, model);
         tf_nl(1);
     }
     {

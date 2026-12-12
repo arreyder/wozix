@@ -63,10 +63,12 @@ int main(void)
         check(lss_switches[i].bit != 0, "a switch has a status bit");
         check(!lss_switch_on(page, i), "a zero page reads every switch off");
     }
-    /* bit 7 of $C011 = LCBANK2 (index 0), bit 6 = LCRAM (index 1) */
+    /* Low status bits can contain keyboard data. */
     page[0x11 - 0x11] = 0xC0;
+    check(lss_switch_on(page, 0) && !lss_switch_on(page, 1), "LC bank only");
+    page[0x12 - 0x11] = 0x80;
     check(lss_switch_on(page, 0) && lss_switch_on(page, 1),
-          "LCBANK2 and LCRAM share $C011 (bits 7 and 6)");
+          "LCBANK2 and LCRAM use bit 7 of $C011 and $C012");
     check(!lss_switch_on(page, 2), "a set byte does not turn others on");
     /* the video/status bits the summary prints */
     page[0x13 - 0x11] = 0x80;   /* RAMRD */

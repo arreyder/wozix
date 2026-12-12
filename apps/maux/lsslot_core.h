@@ -61,9 +61,8 @@ static inline const char *lss_rom(uint8_t fbb3, uint8_t fbc0)
  * over a bus page. The pointer is volatile and the loop only reads, so it is
  * safe over ROM and slot-ROM space; the host test uses the same function on a
  * plain buffer ("123456789" must give $29B1, the standard check value). */
-static inline unsigned lss_crc16(const volatile unsigned char *p, int n)
+static inline unsigned lss_crc_update(unsigned crc, const volatile unsigned char *p, int n)
 {
-    unsigned crc = 0xFFFFu;
     int i, b;
     for (i = 0; i < n; i++) {
         crc ^= (unsigned)p[i] << 8;
@@ -74,11 +73,15 @@ static inline unsigned lss_crc16(const volatile unsigned char *p, int n)
     return crc;
 }
 
+static inline unsigned lss_crc16(const volatile unsigned char *p, int n)
+{
+    return lss_crc_update(0xFFFFu, p, n);
+}
+
 /* The named //e softswitches in the $C011-$C01F status page, in address
  * order. `bit` is the status bit and 1 means "selected" for every one of
  * them; the addresses follow the lab's own probes (RD80STORE = $C018 etc.).
- * LCBANK2/LCRAM share $C011: bit 7 is the Language Card bank, bit 6 is LC
- * RAM read. */
+ * LCBANK2 and LCRAM are bit 7 of $C011 and $C012 respectively. */
 struct lss_sw {
     unsigned char addr;                 /* low byte: $11 .. $1F */
     unsigned char bit;
@@ -87,7 +90,7 @@ struct lss_sw {
 
 static const struct lss_sw lss_switches[] = {
     { 0x11, 0x80, "LCBANK2" },
-    { 0x11, 0x40, "LCRAM"   },
+    { 0x12, 0x80, "LCRAM"   },
     { 0x13, 0x80, "RAMRD"   },
     { 0x14, 0x80, "RAMWRT"  },
     { 0x16, 0x80, "ALTZP"   },

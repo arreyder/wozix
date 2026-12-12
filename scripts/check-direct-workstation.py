@@ -89,6 +89,29 @@ check(PROMPT in [l.strip() for l in sc], 'the msh prompt', sc)
 check(not any('[FAIL]' in l for l in sc), 'nothing failed', sc)
 sane(st, sc, 'boot')
 
+print('motherboard and SmartPort')
+st, sc = run(IMAGE, *steps('lsblk', 'lsslot -v'))
+units = [line.split() for line in sc if line.startswith('/dev/s')]
+check(units == ['/dev/s7d1 Minix v2 (no label) 16 MiB 32768 blocks (512 B)'.split()],
+      'only the populated drive, with the workstation volume size', sc)
+check(any('IIe enhanced ($FBB3=06 $FBC0=E0)' in line for line in sc),
+      'motherboard ROM identification under maux', sc)
+sane(st, sc, 'lsblk and lsslot')
+play = os.path.join(ROOT, 'third_party/src/maux-patched/build/play.po')
+st, sc = run(IMAGE, '--unit2', play, *steps('lsblk', 'head -1 /etc/passwd'))
+check([line.split() for line in sc if line.startswith('/dev/s')] ==
+      units + ['/dev/s7d2 ProDOS MAUX 4 MiB 8192 blocks (512 B)'.split()],
+      'unit 2 reads its own ProDOS header', sc)
+check(any(line.startswith('# Sample /etc/passwd') for line in sc),
+      'still reading files from the Minix root', sc)
+sane(st, sc, 'two drives')
+short = os.path.join(W, 'short.po')
+with open(play, 'rb') as source, open(short, 'wb') as target:
+    target.write(source.read(512))
+st, sc = run(IMAGE, '--unit2', short, *steps('lsblk'))
+check(any(line.startswith('/dev/s7d2') and 'Input/output error' in line for line in sc),
+      'a failed block read survives the LC bank switch', sc)
+
 print('TAB completion')
 st, sc = run(IMAGE, *steps('head -1 /etc/pass\\t', 'ls /var/l\\t'))
 check(any(l.startswith('# Sample /etc/passwd') for l in sc),

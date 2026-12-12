@@ -14,6 +14,7 @@
  *     --reboot          at the first reset-vector jump, do what the card ROM
  *                       does then: CLI, and boot block 0 again
  *     --mockingboard    a 6522 timer 1 in slot 4, and the //e ROM's IRQ entry
+ *     --unit2 FILE      a second, read-only SmartPort disk (up to 16 MiB)
  *     --ssc FILE        a Super Serial Card in slot 2: what is sent goes to
  *                       FILE; COMMAND and CONTROL are printed (STATE line)
  *     --poison ADDR LEN fill main memory with $00 when the first keys are
@@ -61,6 +62,8 @@ static int stuck = -1;
 static unsigned long long cycles;
 static uint8_t volume[16 * 1024 * 1024];    /* the card's disk */
 static long volume_len;
+static uint8_t *unit2;
+static long unit2_len;
 static uint8_t sp_cmd, sp_lo, sp_err;
 static bool lcwrite;
 static int prewrite;
@@ -178,6 +181,8 @@ static void wr(uint16_t a, uint8_t v);
 /* the card of sp.S: parameter list = count, unit, buffer, block or code */
 static void smartport(uint16_t list)
 {
+    uint8_t *disk = volume;
+    long length = volume_len;
     uint8_t p[7];
     uint16_t buf;
     long at;
@@ -188,16 +193,20 @@ static void smartport(uint16_t list)
     buf = (uint16_t)(p[2] | p[3] << 8);
     at = (long)(p[4] | p[5] << 8 | p[6] << 16) * 512;
     sp_err = 0x28;
-    if (p[1] != 1)
+    if (p[1] == 2 && unit2) {
+        disk = unit2;
+        length = unit2_len;
+    } else if (p[1] != 1) {
         return;
+    }
     if (sp_cmd == 0 && p[4] == 0) {             /* STATUS: size in blocks */
-        long n = volume_len / 512;
+        long n = length / 512;
 
-        wr(buf, 0xF8);
+        wr(buf, p[1] == 1 ? 0xF8 : 0xB0);
         for (i = 0; i < 3; i++)
             wr((uint16_t)(buf + 1 + i), (uint8_t)(n >> 8 * i));
         sp_err = 0;
-    } else if ((sp_cmd == 1 || sp_cmd == 2) && at + 512 <= volume_len) {
+    } else if ((sp_cmd == 1 || (sp_cmd == 2 && p[1] == 1)) && at + 512 <= length) {
         if (sp_cmd == 1)
             sp_reads++;
         else
@@ -207,7 +216,7 @@ static void smartport(uint16_t list)
             fprintf(blklog, "%c %ld\n", sp_cmd == 1 ? 'r' : 'w', at / 512);
         for (i = 0; i < 512; i++)
             if (sp_cmd == 1)
-                wr((uint16_t)(buf + i), volume[at + i]);
+                wr((uint16_t)(buf + i), disk[at + i]);
             else
                 volume[at + i] = rd((uint16_t)(buf + i), false);
         sp_err = 0;
@@ -406,6 +415,11 @@ int main(int argc, char **argv)
             mli = 1;
         } else if (!strcmp(argv[i], "--mockingboard")) {
             mockingboard = true;
+        } else if (!strcmp(argv[i], "--unit2") && i + 1 < argc) {
+            unit2 = malloc(sizeof volume);
+            if (!unit2)
+                return 2;
+            unit2_len = load(argv[++i], unit2, sizeof volume);
         } else if (!strcmp(argv[i], "--save") && i + 1 < argc) {
             save = argv[++i];
         } else if (!strcmp(argv[i], "--dump") && i + 1 < argc) {

@@ -19,14 +19,21 @@ hardware.
 The maux kernel reaches storage only through the ProDOS 8 MLI. Here `$BF00`
 jumps to glue at `$1000` which hands the call to `pdos.c`, an implementation
 of those calls on the Minix library, in RamWorks bank 59. FDs are Minix
-inodes; `lseek` is `SET_MARK`; paths are Minix paths from `/`.
+inodes, `lseek` is `SET_MARK` and paths are Minix paths from `/`.
+
+For raw reads, `__init` queries units 1 and 2 on each SmartPort identified by
+a2boot. It publishes online readable disks in DEVLST and saves their dispatch
+addresses in DEVADR. The kernel already uses that list for `SYS_DEVLIST` and
+`/dev/sNdM`. The resident glue handles the kernel's `READ_BLOCK` directly,
+using its fixed parameter list, then restores the root dispatch. Raw writes
+remain disabled. The private MLI scratch area occupies `$BF04-$BF0F`.
 
 | file | what |
 |---|---|
 | `pdos.c`, `pdos.h` | the calls, on `minix_ro`/`minix_rw` (host-testable) |
 | `b59_direct.c` | the bank-59 entry |
 | `direct.s` | `$BF00` glue, reboot, interrupt gap; run-once `__init` and boot messages |
-| `kernel/` | maux patches, applied to a private copy of the patched tree: `0001` boot without ProDOS, `0002` `SYS_POLL` on the console keyboard, `0003` a killed process closes its pipes, `0004` `^C` stops a program that is still loading, `0005` `COPYOUT_ENTRY` copies four bytes a round |
+| `kernel/` | maux patches, applied to a private copy of the patched tree: `0001` boot without ProDOS, `0002` `SYS_POLL` on the console keyboard, `0003` a killed process closes its pipes, `0004` `^C` stops a program that is still loading, `0005` `COPYOUT_ENTRY` copies four bytes a round, `0006` preserves block I/O status across LC bank selection |
 | `vfs/` | fixes and speedups to the pinned Minix VFS, for this build only: `0001`-`0002` fixes, `0003` free counts a byte at a time, `0004` 128-byte bank copies, `0005` `mx_copy` in assembly, `0006` `mx_read` once a zone, `0007` directories walked in the cached zone, `0008` a write counter for `pdos.c`'s remembered path, `0009` the free count, directory scan and name copy in assembly |
 
 ## The workstation card (A2-882)
@@ -46,9 +53,9 @@ release tools use maux text (high bit, `CR`). So `cat` of a lab config file
 
 | where | what |
 |---|---|
-| main `$1000-$126F` | resident glue (768 B reserved) |
+| main `$1000-$12F9` | resident glue (768 B reserved, 6 B spare) |
 | main `$1300-$1AFF` | LSEG, as before |
-| main `$2000-$A5FE` | flat kernel, 34,303 B (ProDOS build: 34,811; limit `$A7E8`) |
+| main `$2000-$A5F8` | flat kernel, 34,297 B with 495 B free below `$A7E8` |
 | main `$A800-$B3FF` | `__init`; the io_buffer pool afterwards |
 | main `$B400-$BFFF` | KSEG staging, gone after boot |
 | main `$BF00-$BFFF` | the global page the kernel expects, built by `__init` |
@@ -121,7 +128,7 @@ a target page in `$C0-$CF` and `$D0+`. `COPYIN_ENTRY` (bank to main) lives in th
 - There is no clock: new files carry no date.
 - Directory listings show names up to 15 characters.
 - `SET_MARK` past end of file is allowed (POSIX).
-- No block devices through `/dev/sNdM`, no loop mounts, no `cutover`.
+- Read-only `/dev/sNdM` for SmartPort disks present at boot. No loop mounts or `cutover`.
 - `console=serial` copies the boot messages to the SSC at `baud=`; the shell
   stays on the screen.
 - `bye` (and Ctrl-Reset) stops the timer, both Mockingboard VIAs and the SSC,

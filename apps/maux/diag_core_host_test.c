@@ -80,8 +80,12 @@ static void test_lsblk(void)
     check(lsblk_classify(b, (unsigned)sizeof b, &info) == 0, "lsblk: blank volume unknown");
     check(info.kind == LSBK_UNKNOWN && info.blocks == 0, "lsblk: unknown has no size");
 
-    /* Minix v2: magic at 1024, s_zones at +20 (little-endian). */
+    /* s_ninodes can look like the magic. Only s_magic at +16 counts. */
     b[1024] = 0x78; b[1025] = 0x24;
+    check(!lsblk_classify(b, sizeof b, &info), "lsblk: inode count is not magic");
+    b[1024] = 0; b[1025] = 4;
+    b[1040] = 0x78; b[1041] = 0x24;
+    check(!lsblk_classify(b, 1047, &info), "lsblk: truncated s_zones");
     b[1044] = 0x00; b[1045] = 0x20;             /* 8192 zones */
     check(lsblk_classify(b, (unsigned)sizeof b, &info) == 1 && info.kind == LSBK_MINIX,
           "lsblk: Minix magic");
@@ -95,6 +99,7 @@ static void test_lsblk(void)
     memcpy(b + 1029, "PLAYGRD", 7);
     b[1028 + 0x1F] = 0x27;
     b[1028 + 0x25] = 0x00; b[1028 + 0x26] = 0x08;   /* 2048 blocks = 1 MiB */
+    check(!lsblk_classify(b, 1066, &info), "lsblk: truncated ProDOS size");
     check(lsblk_classify(b, (unsigned)sizeof b, &info) == 1 && info.kind == LSBK_PRODOS,
           "lsblk: ProDOS volume header");
     check(strcmp(info.name, "PLAYGRD") == 0, "lsblk: ProDOS volume name");

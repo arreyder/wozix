@@ -313,6 +313,9 @@ $(A2BOOT)/stub-old.bin: $(A2BOOT_SRC)/stub.S $(A2BOOT_SRC)/stub.ld $(LLVM_STAMP)
 	$(A2BOOT_CC) -DOLD -T $(A2BOOT_SRC)/stub.ld -o $@ $<
 .PHONY: a2boot
 a2boot: $(A2BOOT)/stage1.bin $(A2BOOT)/stage2.bin $(A2BOOT)/stub.bin $(A2BOOT)/stub-old.bin ## Direct Minix Boot loader, Phase A (A2-878)
+$(BIN)/maux-llvm/lsslot.bin: apps/maux/lsslot.c apps/maux/lsslot_rom.S $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	$(MAUX_LLVM) -Os -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/lsslot.c apps/maux/lsslot_rom.S
 # A2-876: mem's access stub is assembly. peek and poke are the same program
 # under another name (it looks at argv[0]).
 $(BIN)/maux-llvm/mem.bin: apps/maux/mem.c apps/maux/mem_asm.S $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
