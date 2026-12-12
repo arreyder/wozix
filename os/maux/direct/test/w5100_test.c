@@ -2,6 +2,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 #include "vrEmu6502.h"
@@ -9,7 +10,7 @@
 static uint8_t ram[65536], chip[32768], mode, arhi, arlo;
 static int card_slot, bad_io, c3_access, checks, failures, hold_command;
 static unsigned slot_writes[8];
-static unsigned inject_at, max_masked;
+static unsigned inject_at, max_masked, last_ticks, ar_writes, dat_ops;
 static bool decimal_enabled;
 static uint16_t txread, rxwrite, rxread;
 static VrEmu6502 *cpu;
@@ -46,6 +47,7 @@ static uint8_t readmem(uint16_t a, bool dbg) {
     slot=(a-0xC080)>>4; reg=a&15;
     if (reg<4 || reg>7) { bad_io++; return 0; }
     if ((int)slot != card_slot) return 0;
+    if (reg==7) dat_ops++;
     if (reg==4) return mode;
     if (reg==5) return arhi;
     if (reg==6) return arlo;
@@ -61,8 +63,9 @@ static void writemem(uint16_t a, uint8_t v) {
     slot_writes[slot]++;
     if ((int)slot != card_slot) return;
     if (reg==4) { mode=v; return; }
-    if (reg==5) { arhi=v; return; }
-    if (reg==6) { arlo=v; return; }
+    if (reg==5) { arhi=v; ar_writes++; return; }
+    if (reg==6) { arlo=v; ar_writes++; return; }
+    dat_ops++;
     at=((unsigned)arhi<<8|arlo)&0x7fff;
     if (at==0x401) command(v);
     else if (at==0x402) chip[at]&=(uint8_t)~v;
@@ -72,6 +75,16 @@ static void writemem(uint16_t a, uint8_t v) {
 static void check(bool ok, const char *s) {
     checks++;
     if (!ok) { fprintf(stderr,"FAIL %s\n",s); failures++; }
+}
+static void checkf(bool ok, const char *fmt, ...) {
+    va_list ap;
+    checks++;
+    if (ok) return;
+    failures++;
+    if (failures > 40) return;
+    fprintf(stderr, "FAIL ");
+    va_start(ap, fmt); vfprintf(stderr, fmt, ap); va_end(ap);
+    fputc('\n', stderr);
 }
 static bool call(uint16_t addr, uint8_t op, bool irq_enabled) {
     /* Set a known stack and I flag, call, and stop before changing flags. */
@@ -99,6 +112,7 @@ static bool call(uint16_t addr, uint8_t op, bool irq_enabled) {
         if (irq_enabled && (vrEmu6502GetStatus(cpu)&FlagI)) masked++;
     }
     *vrEmu6502Int(cpu)=IntCleared;
+    last_ticks=ticks;
     if (irq_enabled && masked>max_masked) max_masked=masked;
     check(ticks<2000000,"bounded driver call");
     check(vrEmu6502GetStackPointer(cpu)==0xF0,"stack restored");
@@ -114,6 +128,248 @@ static void reset_chip(void) {
     bad_io=c3_access=hold_command=0;
     memset(slot_writes,0,sizeof slot_writes);
 }
+
+/* ---- A2-948: the streamed copy loops, the reason codes, drop, and the slot patching ---- */
+#define BUF 0x3000
+#ifndef STREAM_SEND_MAX
+#define STREAM_SEND_MAX 5600
+#define STREAM_RECV_MAX 6100
+#endif
+static uint16_t g_init, g_entry, g_mb;
+static uint8_t snap[sizeof chip];
+static unsigned rsn(void) { return ram[g_mb+42]; }
+static void place(unsigned off) {
+    txread=rxread=rxwrite=(uint16_t)off;
+    putword(0x424,(uint16_t)off); putword(0x428,(uint16_t)off);
+    putword(0x426,0); putword(0x420,0x0800);
+}
+static void inject_raw(const uint8_t *d, unsigned n) {
+    for (unsigned i=0;i<n;i++) rxbyte(d[i]);
+    putword(0x426,(uint16_t)(rxwrite-rxread));
+}
+static void inject_udp(const uint8_t *d, unsigned n) {
+    uint8_t h[8]={10,42,0,1,0x12,0x34,(uint8_t)(n>>8),(uint8_t)n};
+    for (unsigned i=0;i<8;i++) rxbyte(h[i]);
+    inject_raw(d,n);
+}
+static void setbuffer_(unsigned a, unsigned len) {
+    ram[g_mb+28]=(uint8_t)a; ram[g_mb+29]=(uint8_t)(a>>8); ram[g_mb+30]=(uint8_t)len;
+}
+/* A fresh chip with socket 0 open in the given mode (1 TCP, 2 UDP) on slot 3. */
+static void setup(int protocol) {
+    reset_chip(); card_slot=3; inject_at=0;
+    call(g_init,0,false);
+    ram[g_mb+19]=(uint8_t)protocol;
+    ram[g_mb+20]=0x23; ram[g_mb+21]=0x45;
+    memcpy(ram+g_mb+22,"\x0a\x2a\x00\x01\x12\x34",6);
+    call(g_entry,1,true);
+    if (protocol==1) call(g_entry,2,true);
+}
+/* Where a transfer may change the chip: the socket registers, and (for a send) the TX ring
+ * bytes it was asked to write. Everything else must come out as it went in. */
+static bool untouched(unsigned txoff, unsigned txlen, bool is_send) {
+    for (unsigned a=0;a<sizeof chip;a++) {
+        if (a>=0x400 && a<0x500) continue;
+        if (is_send && a>=0x4000 && a<0x4800) {
+            unsigned rel=((a-0x4000)-txoff)&0x7FF;
+            if (rel<txlen) continue;
+        }
+        if (is_send && a>=0x6000 && a<0x6800) continue;   /* the model's own loopback */
+        if (chip[a]!=snap[a]) return false;
+    }
+    return true;
+}
+static void sweep(int protocol) {
+    static uint8_t pat[256];
+    setup(protocol);
+    for (unsigned L=1; L<=255; L++) {
+        unsigned ks[]={1,2,3,4,5,6,7,8,9,L-1,L,L+1,L+7,L+8,L+9,L/2+1,L/2+9,255,256};
+        unsigned offs[32], no=0;
+        offs[no++]=0; offs[no++]=0x123;
+        for (unsigned j=0;j<sizeof ks/sizeof *ks;j++)
+            if (ks[j]>=1 && ks[j]<=0x7FF) offs[no++]=(0x800-ks[j])&0x7FF;
+        for (unsigned j=0;j<no;j++) {
+            unsigned off=offs[j], i; bool ok; uint16_t exp;
+            for (i=0;i<L;i++) pat[i]=(uint8_t)(i*37+L*5+off*3+1);
+            place(off);
+            memset(chip+0x4000,0xA5,0x800);
+            memcpy(ram+0x2000,pat,L); setbuffer_(0x2000,L);
+            memcpy(snap,chip,sizeof chip);
+            ok=call(g_entry,4,true);
+            checkf(ok && word(0x424)==(uint16_t)(off+L) && rsn()==0,
+                   "send proto=%d L=%u off=%u", protocol, L, off);
+            for (i=0;i<L;i++)
+                if (chip[0x4000+((off+i)&0x7FF)]!=pat[i]) break;
+            checkf(i==L && untouched(off,L,true),
+                   "TX ring bytes/neighbours proto=%d L=%u off=%u (byte %u)", protocol, L, off, i);
+            memset(ram+BUF,0xEE,300); ram[BUF-1]=0x77; setbuffer_(BUF,L);
+            memcpy(snap,chip,sizeof chip);
+            ok=call(g_entry,5,true);
+            exp=(uint16_t)(off+L+(protocol==2?8:0));
+            checkf(ok && ram[g_mb+31]==L && !memcmp(ram+BUF,pat,L) && ram[BUF+L]==0xEE &&
+                   ram[BUF-1]==0x77 && word(0x428)==exp && word(0x426)==0 && untouched(0,0,false),
+                   "recv proto=%d L=%u off=%u (got %u, RX_RD %04x want %04x)", protocol, L, off,
+                   ram[g_mb+31], word(0x428), exp);
+        }
+    }
+}
+static void extra_tests(void) {
+    unsigned i, k;
+    static uint8_t big[400];
+    for (i=0;i<sizeof big;i++) big[i]=(uint8_t)(i*11+3);
+
+    /* every length against every ring phase, both protocols */
+    sweep(1); sweep(2);
+
+    /* the whole path on every slot: the loops' own I/O operands are patched too, so a miss
+     * would hit slot 3 (or the wrong slot) rather than the card */
+    for (int slot=1;slot<=7;slot++) {
+        for (int s=1;s<=7;s++) ram[0x31A+s]=1;
+        ram[0x31A+slot]=0;
+        reset_chip(); card_slot=slot; inject_at=0;
+        checkf(call(g_init,0,false) && ram[g_mb]==slot, "slot %d discovered", slot);
+        ram[g_mb+19]=2; ram[g_mb+20]=0x23; ram[g_mb+21]=0x45;
+        memcpy(ram+g_mb+22,"\x0a\x2a\x00\x01\x12\x34",6);
+        memset(slot_writes,0,sizeof slot_writes); dat_ops=0;
+        checkf(call(g_entry,1,true), "slot %d open", slot);
+        place(0x7F9);
+        for (i=0;i<77;i++) ram[0x2000+i]=(uint8_t)(i*3+slot);
+        setbuffer_(0x2000,77);
+        checkf(call(g_entry,4,true), "slot %d send", slot);
+        memset(ram+BUF,0,100); setbuffer_(BUF,100);
+        checkf(call(g_entry,5,true) && ram[g_mb+31]==77 && !memcmp(ram+BUF,ram+0x2000,77),
+               "slot %d receive", slot);
+        for (int s=1;s<=7;s++)
+            if (s!=slot) checkf(slot_writes[s]==0, "slot %d transfer wrote to slot %d", slot, s);
+        checkf(dat_ops>=154 && bad_io==0 && c3_access==0, "slot %d: data port seen on the card", slot);
+    }
+
+    /* MR left in another state by someone else: the driver puts back indirect+auto-increment */
+    setup(2); place(5);
+    for (i=0;i<5;i++) {
+        static const uint8_t mrs[]={0,1,2,0x11,0x13};
+        mode=mrs[i]; arhi=0x55; arlo=0x55;
+        memcpy(ram+0x2000,"mrmr!",5); setbuffer_(0x2000,5);
+        checkf(call(g_entry,4,true) && mode==3, "send with MR=%02x", mrs[i]);
+        setbuffer_(BUF,5); memset(ram+BUF,0,8);
+        checkf(call(g_entry,5,true) && !memcmp(ram+BUF,"mrmr!",5), "receive with MR=%02x", mrs[i]);
+    }
+
+    /* the reason byte: 0 after a success, and the right code for each refusal */
+    setup(2);
+    checkf(call(g_entry,6,true) && rsn()==0, "status ok, reason 0");
+    ram[g_mb+42]=0x99;
+    checkf(call(g_entry,6,true) && rsn()==0, "a success clears an old reason");
+    checkf(!call(g_entry,8,true) && rsn()==2, "operation 8: R_BADOP");
+    checkf(!call(g_entry,255,true) && rsn()==2, "operation 255: R_BADOP");
+    place(0); memset(ram+0xB000,0x5A,0x1000);
+    static const struct { unsigned a, n; bool ok; } bufs[] = {
+        {0x0100,1,false},{0x01FF,1,false},{0x0200,1,true},{0xBF01,255,true},{0xBF02,255,false},
+        {0xBFFF,1,true},{0xBFFF,2,false},{0xBFFE,2,true},{0xC000,1,false},{0xC300,4,false},
+        {0xD000,1,false},{0xFF00,200,false},{0xBEFF,255,true}};
+    for (i=0;i<sizeof bufs/sizeof *bufs;i++) {
+        place(0); setbuffer_(bufs[i].a,bufs[i].n);
+        memcpy(snap,chip,sizeof chip);
+        bool ok=call(g_entry,4,true);
+        checkf(ok==bufs[i].ok && rsn()==(bufs[i].ok?0u:3u) && (bufs[i].ok || word(0x424)==0),
+               "send buffer %04x+%u: %s reason %u", bufs[i].a, bufs[i].n, ok?"ok":"refused", rsn());
+        place(0); inject_udp(big,1); setbuffer_(bufs[i].a,bufs[i].n);
+        ok=call(g_entry,5,true);
+        checkf(ok==bufs[i].ok && rsn()==(bufs[i].ok?0u:3u),
+               "recv buffer %04x+%u: %s reason %u", bufs[i].a, bufs[i].n, ok?"ok":"refused", rsn());
+    }
+    ram[g_mb+19]=3;
+    checkf(!call(g_entry,1,true) && rsn()==4, "open with mode 3: R_STATE");
+    ram[g_mb+19]=0;
+    checkf(!call(g_entry,1,true) && rsn()==4, "open with mode 0: R_STATE");
+    setup(1); { ram[g_mb+19]=1; }
+    reset_chip(); card_slot=3; call(g_init,0,false);
+    ram[g_mb+19]=1; call(g_entry,1,true);               /* TCP in SOCK_INIT: not connected */
+    place(0); setbuffer_(0x2000,5);
+    checkf(!call(g_entry,4,true) && rsn()==4 && word(0x424)==0, "TCP send before connect: R_STATE");
+    setup(2); place(0); putword(0x420,2); setbuffer_(0x2000,5);
+    checkf(!call(g_entry,4,true) && rsn()==5 && word(0x424)==0, "full TX ring: R_NOSPACE");
+    putword(0x420,5);
+    checkf(call(g_entry,4,true) && rsn()==0, "exactly enough TX room is enough");
+    putword(0x420,0x800); hold_command=1;
+    checkf(!call(g_entry,3,true) && rsn()==6, "stuck command: R_TIMEOUT");
+    hold_command=0;
+    setup(2); place(0x40); setbuffer_(BUF,5); inject_udp(big,20);
+    checkf(!call(g_entry,5,true) && rsn()==7 && word(0x428)==0x40, "UDP too big for the buffer: R_REFUSED, still pending");
+    place(0x40); inject_raw(big,3); setbuffer_(BUF,5);
+    checkf(!call(g_entry,5,true) && rsn()==7 && word(0x428)==0x40, "UDP shorter than a header: R_REFUSED");
+    place(0x40); inject_udp(big,255); { uint8_t h[8]={10,42,0,1,0,1,1,0x2C}; place(0x80);
+        inject_raw(h,8); inject_raw(big,300); setbuffer_(BUF,255); }
+    checkf(!call(g_entry,5,true) && rsn()==7, "UDP over 255 bytes: R_REFUSED");
+    ram[g_mb+19]=0; ram[0x31A]=0;
+    checkf(!call(g_entry,5,true) && rsn()==4, "receive with nothing open and data pending: R_STATE");
+    reset_chip(); card_slot=0; call(g_init,0,false);
+    for (i=0;i<=7;i++)
+        checkf(!call(g_entry,(uint8_t)i,true) && rsn()==1, "absent driver, op %u: R_ABSENT", i);
+
+    /* drop: the way out for a datagram that will never fit */
+    static const unsigned starts[]={0,0x7F0,0x7F8,0x7FF,0x123,0x7A0};
+    for (k=0;k<sizeof starts/sizeof *starts;k++) {
+        unsigned st=starts[k]; uint16_t want;
+        setup(2); place(st); setbuffer_(BUF,5);
+        inject_udp(big,100); inject_udp((const uint8_t*)"hello",5);
+        checkf(!call(g_entry,5,true) && rsn()==7 && word(0x428)==(uint16_t)st, "head datagram refused at %04x", st);
+        checkf(call(g_entry,7,true) && rsn()==0, "drop at %04x", st);
+        want=(uint16_t)(st+108);
+        checkf(word(0x428)==want && word(0x426)==13, "drop moves RX_RD past one datagram at %04x (%04x)", st, word(0x428));
+        memset(ram+BUF,0,16);
+        checkf(call(g_entry,5,true) && ram[g_mb+31]==5 && !memcmp(ram+BUF,"hello",5), "the next datagram arrives at %04x", st);
+        checkf(word(0x428)==(uint16_t)(want+13), "and RX_RD ends at %04x", want+13);
+        checkf(call(g_entry,7,true) && word(0x428)==(uint16_t)(want+13), "drop with nothing pending changes nothing");
+
+        setup(1); place(st); inject_raw(big,57);
+        checkf(call(g_entry,7,true) && word(0x428)==(uint16_t)(st+57) && word(0x426)==0, "TCP drop discards what is pending at %04x", st);
+
+        setup(2); place(st); { uint8_t h[8]={10,42,0,1,0,1,0,200}; inject_raw(h,8); inject_raw(big,12); }
+        checkf(call(g_entry,7,true) && word(0x428)==(uint16_t)(st+20) && word(0x426)==0, "a header that claims more than there is: drop takes what there is at %04x", st);
+    }
+    setup(2); place(0x30); inject_raw(big,40); ram[g_mb+19]=0;
+    checkf(!call(g_entry,7,true) && rsn()==4 && word(0x428)==0x30, "drop with nothing open: R_STATE");
+
+    /* an interrupt at every cycle-phase of a wrapped 255-byte send and receive */
+    unsigned fired=0;
+    for (int protocol=1;protocol<=2;protocol++) {
+        for (unsigned at=3; at<7000; at+=47) {
+            setup(protocol); place(0x7F0);
+            for (i=0;i<255;i++) ram[0x2000+i]=(uint8_t)(i*13+at);
+            setbuffer_(0x2000,255); ram[0x48]=0x91; ram[0x49]=0x92;
+            inject_at=at;
+            bool ok=call(g_entry,4,true);
+            fired+=ram[0x70];
+            inject_at=0;
+            memset(ram+BUF,0,260); setbuffer_(BUF,255);
+            inject_at=at;
+            ok = ok && call(g_entry,5,true);
+            fired+=ram[0x70];
+            inject_at=0;
+            checkf(ok && ram[g_mb+31]==255 && !memcmp(ram+BUF,ram+0x2000,255) &&
+                   ram[0x48]==0x91 && ram[0x49]==0x92,
+                   "IRQ at cycle %u of a wrapped 255-byte round trip (proto %d)", at, protocol);
+        }
+    }
+    checkf(fired>150, "the interrupt really did arrive during the transfers (%u)", fired);
+
+    /* cost: one address setting per ring segment, then the data port alone */
+    setup(2); place(0x100);
+    for (i=0;i<255;i++) ram[0x2000+i]=(uint8_t)i;
+    setbuffer_(0x2000,255); ar_writes=0; dat_ops=0;
+    checkf(call(g_entry,4,true), "255-byte send for the count");
+    unsigned send_ticks=last_ticks, send_ar=ar_writes;
+    setbuffer_(BUF,255); ar_writes=0;
+    checkf(call(g_entry,5,true), "255-byte receive for the count");
+    unsigned recv_ticks=last_ticks, recv_ar=ar_writes;
+    printf("w5100: 255-byte UDP send %u cycles (%u address writes), receive %u cycles (%u address writes)\n",
+           send_ticks, send_ar, recv_ticks, recv_ar);
+    checkf(send_ticks<STREAM_SEND_MAX, "255-byte send under %u cycles (%u)", STREAM_SEND_MAX, send_ticks);
+    checkf(recv_ticks<STREAM_RECV_MAX, "255-byte receive under %u cycles (%u)", STREAM_RECV_MAX, recv_ticks);
+    checkf(send_ar<=40 && recv_ar<=40, "the address registers are not rewritten per byte (%u, %u)", send_ar, recv_ar);
+}
+
 int main(int argc, char **argv) {
     FILE *f; size_t n; uint16_t init, entry, mb;
     static const uint8_t profile[]={10,42,0,1,255,255,255,0,2,0xA2,0x2E,0x19,0x83,1,10,42,0,2};
@@ -124,6 +380,7 @@ int main(int argc, char **argv) {
     mb=ram[0xE118]|ram[0xE119]<<8;
     cpu=vrEmu6502New(CPU_W65C02,readmem,writemem);
     if(!cpu) return 2;
+    g_init=init; g_entry=entry; g_mb=mb;
     for(int s=1;s<=7;s++) ram[0x31A+s]=1; /* recognized slots are skipped */
     card_slot=3; reset_chip();
     check(call(init,0,false),"slot 3 init");
@@ -195,6 +452,7 @@ int main(int argc, char **argv) {
         for(int s=1;s<=7;s++)
             if(s!=slot && s!=3) check(slot_writes[s]==0,"recognized slot left untouched");
     }
+    extra_tests();
     check(c3_access==0 && bad_io==0,"slot 3 ROM never touched");
     check(max_masked<100,"no long interrupt-masked transfer");
     printf("w5100: %d checks, %d failed; max simulated masked cycles %u\n",checks,failures,max_masked);

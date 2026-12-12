@@ -46,6 +46,25 @@ assert any('slot 3 ip 10.42.0.2 mask 255.255.255.0' in s for s in sc), sc
 assert any('slot 3 ip 203.0.113.3 mask 255.255.255.0' in s for s in sc), sc
 assert any('gw 203.0.113.1 mac 02:a2:2e:19:83:02' in s for s in sc), sc
 assert io and int(io[4]) > 0 and int(io[5]) > 0, io
+# The utility puts the chip's mode and address back as the driver left them (indirect mode
+# with auto-increment, the address register just past the profile it wrote).
+assert io[2].lower() == '03' and io[3].lower() == '0013', io.groups()
+
+# A bad slot is refused out loud, a slot with no card reads back nothing, and a bad address
+# changes nothing: the profile read back afterwards is still the one the driver wrote.
+sc, log, io = boot('w5100-args', commands=(
+    'w5100ctl --slot 9; echo rc=$?',
+    'w5100ctl --slot 5; echo rc=$?',
+    'w5100ctl set 10.1.2 255.255.255.0 203.0.113.1 02:a2:2e:19:83:02; echo rc=$?',
+    'w5100ctl set 203.0.113.4 255.255.255.0 203.0.113.1 02:a2:2e:19:83; echo rc=$?',
+    'w5100ctl --slot 3; echo rc=$?'))
+assert any('w5100ctl: slot must be 1..7' in s for s in sc), sc
+assert sum('rc=2' in s for s in sc) == 3, sc
+assert sum('w5100ctl: invalid address' in s for s in sc) == 2, sc
+assert any('w5100ctl: device absent or readback failed' in s for s in sc), sc
+assert sum('rc=1' in s for s in sc) == 1 and sum('rc=0' in s for s in sc) == 1, sc
+assert any('slot 3 ip 10.42.0.2 mask 255.255.255.0 gw 10.42.0.1' in s for s in sc), sc
+assert not any(s.startswith('slot ') and '203.0.113.4' in s for s in sc), sc
 
 sc, log, io = boot('w5100-slot4', chip=4, commands=('w5100ctl',))
 assert 'Driver w5100: W5100 slot 4' in log, log

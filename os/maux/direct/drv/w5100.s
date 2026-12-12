@@ -2,6 +2,15 @@
         .setcpu "65C02"
         .include "drv.inc"
 
+; Why a call fails (mailbox reason byte; 0 after a success)
+R_ABSENT  = 1                   ; no W5100 was found at boot
+R_BADOP   = 2                   ; no such operation
+R_BADBUF  = 3                   ; the buffer is not main memory below $C000, or does not fit there
+R_STATE   = 4                   ; the socket is not in a state that allows it (mode, OPEN, connection)
+R_NOSPACE = 5                   ; the TX ring has less room than the send needs
+R_TIMEOUT = 6                   ; a command was not accepted, or a register would not hold still
+R_REFUSED = 7                   ; a receive that stays pending: too big for the buffer or malformed
+
         .segment "CODE"
         drv_header "w5100", DRVT_GENERIC, DRVF_RESIDENT, init, entry
         .word mailbox           ; discoverable at header + 24
@@ -44,6 +53,8 @@ patch_io:
         inc a
         sta get_dat+1
         sta put_dat+1
+        sta tx_dat+1            ; the streaming loops' own data-port accesses
+        sta rx_dat+1
         rts
 
 ; Probe without resetting the chip, restoring its mode and address even on a
@@ -167,12 +178,18 @@ writereg:
 
 ; A=operation. Caller keeps LC main RAM mapped and holds exclusive W5100
 ; ownership. No zero page is borrowed; IRQs retain their incoming state.
-; Result A=0/C clear on success, A=1/C set on an error or timeout.
+; Result A=0/C clear on success, A=1/C set on an error or timeout, and the
+; mailbox's reason byte says which.
 entry:  sta operation
         php
         cld
+        stz reason
         lda mailbox
-        beq @fail
+        bne :+
+        lda #R_ABSENT
+        bra @fails
+:       lda #3                  ; indirect bus with auto-increment, whatever MR was left as
+        jsr put_mr
         lda operation
         beq @config
         cmp #1
@@ -187,7 +204,11 @@ entry:  sta operation
         beq @recv
         cmp #6
         beq @status
-@fail:  sec
+        cmp #7
+        beq @drop
+        lda #R_BADOP
+@fails: sta reason
+        sec
         bra @finish
 @config: jsr configure
         clc
@@ -203,6 +224,8 @@ entry:  sta operation
 @send:  jsr socket_send
         bra @finish
 @recv:  jsr socket_recv
+        bra @finish
+@drop:  jsr socket_drop
         bra @finish
 @status: lda #3               ; Sn_SR, then Sn_IR
         jsr sockaddr
@@ -244,6 +267,8 @@ command:
         beq @ok
         dex
         bne @poll
+        lda #R_TIMEOUT
+        sta reason
         sec
         rts
 @ok:    clc
@@ -257,7 +282,7 @@ socket_open:
         bne @bad
 @valid: lda #$10
         jsr command
-        bcs @bad
+        bcs @out
         lda #0
         jsr sockaddr
         lda mode
@@ -280,7 +305,7 @@ socket_open:
         bne @remote
         lda #1
         jsr command
-        bcs @bad
+        bcs @out
         lda #3
         jsr sockaddr
         jsr readreg
@@ -292,8 +317,10 @@ socket_open:
         bra @bad
 @udp:   cmp #$22               ; SOCK_UDP
         beq @ok
-@bad:   sec
-        rts
+@bad:   lda #R_STATE
+        sta reason
+        sec
+@out:   rts
 @ok:    clc
         rts
 
@@ -316,10 +343,10 @@ stable16:
         dec al
         cmp lo1
         beq @ok
-        bra @retry2
-@retry: ; al already points to the high byte
-@retry2: dex
+@retry: dex
         bne @again
+        lda #R_TIMEOUT
+        sta reason
         sec
         rts
 @ok:    clc
@@ -332,22 +359,22 @@ bufcheck:
         bcc @bad
         cmp #$C0
         bcs @bad
-        clc
+        clc                     ; the end, one past the last byte, may be $C000 itself
         lda buffer
         adc length
+        tax
         lda buffer+1
         adc #0
         cmp #$C0
-        bcs @bad
-        lda buffer
-        sta loadbuf+1
-        sta storebuf+1
-        lda buffer+1
-        sta loadbuf+2
-        sta storebuf+2
-        clc
+        bcc @ok
+        bne @bad
+        cpx #0
+        bne @bad
+@ok:    clc
         rts
-@bad:   sec
+@bad:   lda #R_BADBUF
+        sta reason
+        sec
         rts
 
 ; Read the host-owned pointer at register A into ptrhi:ptrlo.
@@ -367,26 +394,113 @@ putptr: jsr sockaddr
         lda ptrlo
         jmp put_dat
 
-incptr: inc ptrlo
-        bne :+
+; ptr += cnt
+addptr: clc
+        lda ptrlo
+        adc cnt
+        sta ptrlo
+        bcc :+
         inc ptrhi
 :       rts
 
-; Translate the logical ring pointer to socket 0's 2 KiB TX or RX ring.
-ringaddr:
+; Point the chip's address register at socket 0's ring (ringbase $40 TX, $60 RX)
+; at the logical pointer ptrhi:ptrlo, and say in X how many of cnt bytes (1..255)
+; come before the 2 KiB ring ends: the rest wraps to its start.
+ring_seek:
         lda ptrhi
         and #7
+        sta tmp                 ; the offset's high byte
         ora ringbase
-        sta ah
+        jsr put_hi
         lda ptrlo
-        sta al
+        jsr put_lo
+        sec                     ; room = $800 - offset
+        lda #0
+        sbc ptrlo
+        tax                     ; room's low byte
+        lda #8
+        sbc tmp                 ; room's high byte, 1..8, or 0 if less than 256 remain
+        bne @all
+        cpx cnt                 ; fewer than 256 left: the shorter of that and cnt
+        bcc @x
+@all:   ldx cnt
+@x:     rts
+
+; The next segment of a transfer starts at the ring's start. X = what is left.
+ring_wrap:
+        lda ringbase
+        jsr put_hi
+        lda #0
+        jsr put_lo
+        tya                     ; X = cnt - Y
+        eor #$FF
+        sec
+        adc cnt
+        tax
         rts
-ringread:
-        jsr ringaddr
+
+; cnt bytes from the main-memory buffer to the TX ring at ptr, advancing ptr. One address
+; setting a segment, then the data port alone: the chip's address register counts up.
+tx_copy:
+        lda buffer
+        sta tx_load+1
+        lda buffer+1
+        sta tx_load+2
+        jsr ring_seek
+        ldy #0
+tx_seg:
+tx_load: lda $FFFF,y            ; patched to the checked buffer
+tx_dat:  sta $C0B7              ; patched to the data port
+        iny
+        dex
+        bne tx_seg
+        cpy cnt
+        beq tx_done
+        jsr ring_wrap
+        bra tx_seg
+tx_done: jmp addptr
+
+; cnt bytes from the RX ring at ptr to the memory at dst, advancing ptr.
+rx_copy:
+        lda dst
+        sta rx_store+1
+        lda dst+1
+        sta rx_store+2
+        jsr ring_seek
+        ldy #0
+rx_seg:
+rx_dat: lda $C0B7               ; patched to the data port
+rx_store: sta $FFFF,y           ; patched to the destination
+        iny
+        dex
+        bne rx_seg
+        cpy cnt
+        beq rx_done
+        jsr ring_wrap
+        bra rx_seg
+rx_done: jmp addptr
+
+; The socket may send: a TCP connection is established (or the peer has closed its side),
+; a UDP socket is open.
+sendable:
+        lda #3
+        jsr sockaddr
         jsr readreg
-        pha
-        jsr incptr
-        pla
+        ldx mode
+        cpx #2
+        beq @udp
+        cmp #$17                ; SOCK_ESTABLISHED
+        beq @yes
+        cmp #$1C                ; SOCK_CLOSE_WAIT
+        beq @yes
+        bra @no
+@udp:   cmp #$22
+        beq @yes
+@no:    lda #R_STATE
+        sta reason
+        sec
+        rts
+@yes:   clc
         rts
 
 socket_send:
@@ -394,6 +508,8 @@ socket_send:
         bcs send_bad
         lda length
         beq send_ok
+        jsr sendable
+        bcs send_bad
         lda #$20               ; Sn_TX_FSR
         jsr stable16
         bcs send_bad
@@ -401,19 +517,17 @@ socket_send:
         bne send_space
         lda lo1
         cmp length
-        bcc send_bad
-send_space: lda #$24               ; Sn_TX_WR
+        bcs send_space
+        lda #R_NOSPACE
+        sta reason
+        bra send_bad
+send_space: lda #$24           ; Sn_TX_WR
         jsr getptr
         lda #$40               ; socket 0 TX starts at $4000
         sta ringbase
-        ldy #0
-send_copy:  jsr ringaddr
-loadbuf: lda $FFFF,y            ; patched to a checked main-memory buffer
-        jsr writereg
-        jsr incptr
-        iny
-        cpy length
-        bne send_copy
+        lda length
+        sta cnt
+        jsr tx_copy
         lda #$24
         jsr putptr
         lda #2                 ; clear prior SEND_OK and TIMEOUT bits
@@ -454,8 +568,9 @@ socket_recv:
         cmp #2
         beq recv_udp
         cmp #1
-        bne recv_bad
-        lda length             ; TCP: min(available, caller's capacity)
+        beq :+
+        jmp recv_state
+:       lda length             ; TCP: min(available, caller's capacity)
         ldx hi1
         bne recv_setlen
         cmp lo1
@@ -468,12 +583,13 @@ recv_udp:   lda hi1                ; UDP header: IP(4), port(2), length(2)
         lda lo1
         cmp #8
         bcc recv_bad
-recv_hdr:   ldx #0
-recv_header: jsr ringread
-        sta peer,x
-        inx
-        cpx #8
-        bne recv_header
+recv_hdr:   lda #8
+        sta cnt
+        lda #<peer
+        sta dst
+        lda #>peer
+        sta dst+1
+        jsr rx_copy
         lda peer+6             ; mailbox supports packets up to 255 bytes
         bne recv_bad
         lda peer+7
@@ -495,20 +611,97 @@ recv_header: jsr ringread
         bcc recv_bad
 recv_copy:  lda actual
         beq recv_ack               ; zero-length UDP datagram still consumes header
-        ldy #0
-recv_bytes: jsr ringread
-storebuf: sta $FFFF,y           ; patched to a checked main-memory buffer
-        iny
-        cpy actual
-        bne recv_bytes
+        sta cnt
+        lda buffer
+        sta dst
+        lda buffer+1
+        sta dst+1
+        jsr rx_copy
 recv_ack:   lda #$28
         jsr putptr
         lda #$40               ; RECV commits the new read pointer
         jmp command
-recv_ok:    clc
+recv_state: lda #R_STATE       ; no socket is open
+        sta reason
+        sec
         rts
-recv_bad:   sec
+recv_bad:   lda #R_REFUSED
+        sta reason
+        sec
         rts
+
+; Throw away what is at the head of the receive ring: the UDP datagram that is there (the
+; one a receive refused as too big), or everything pending on a TCP socket. The way out for
+; a datagram that would otherwise stay pending for ever.
+socket_drop:
+        lda #$26               ; Sn_RX_RSR
+        jsr stable16
+        bcc :+
+        sec
+        rts
+:       lda hi1
+        ora lo1
+        bne :+
+        clc                    ; nothing pending: nothing to do
+        rts
+:       lda #$28
+        jsr getptr
+        lda #$60
+        sta ringbase
+        lda mode
+        cmp #2
+        beq @udp
+        cmp #1
+        bne recv_state
+        lda ptrlo              ; TCP: the pointer to the end of what is there
+        clc
+        adc lo1
+        sta ptrlo
+        lda ptrhi
+        adc hi1
+        sta ptrhi
+        bra @commit
+@udp:   lda #8                 ; the datagram is IP(4), port(2), length(2) and its data
+        sta cnt
+        lda ptrhi
+        pha
+        lda ptrlo
+        pha
+        lda #<peer
+        sta dst
+        lda #>peer
+        sta dst+1
+        jsr rx_copy            ; ptr is past the header
+        pla
+        sta needlo             ; the pointer before it
+        pla
+        sta needhi
+        clc                    ; total = 8 + length, at most what the chip has
+        lda peer+7
+        adc #8
+        tay
+        lda peer+6
+        adc #0
+        tax                    ; X:Y = total
+        cpx hi1
+        bcc @fits
+        bne @all
+        cpy lo1
+        bcc @fits
+        beq @fits
+@all:   ldx hi1                ; a damaged header: all there is
+        ldy lo1
+@fits:  clc
+        tya
+        adc needlo
+        sta ptrlo
+        txa
+        adc needhi
+        sta ptrhi
+@commit: lda #$28
+        jsr putptr
+        lda #$40
+        jmp command
 
 found:  .byte "W5100 slot "
 found_slot: .byte '0',0
@@ -530,6 +723,10 @@ ptrhi:  .byte 0
 ptrlo:  .byte 0
 ringbase: .byte 0
 needlo: .byte 0
+needhi: .byte 0
+cnt:    .byte 0
+tmp:    .byte 0
+dst:    .word 0
 ; mailbox layout begins with slot, followed by the default bench profile.
 mailbox: .byte 0
 config: .byte 10,42,0,1, 255,255,255,0, 2,$A2,$2E,$19,$83,$01, 10,42,0,2
@@ -542,4 +739,5 @@ actual: .byte 0                 ; bytes received
 peer:   .res 8                  ; UDP source IP, port and length
 socket_state: .byte 0           ; opcode 6: Sn_SR
 socket_irq:   .byte 0           ; opcode 6: Sn_IR
+reason: .byte 0                 ; why the last call failed (R_*), 0 after a success
 drv_end:

@@ -88,10 +88,12 @@ static int detected_slot(void) {
     return 0;
 }
 int main(int argc,char **argv) {
-    unsigned char slot=0, mr, hi, lo, a,b,c, cfg[18], check[18];
+    unsigned char slot=0, mr, hi, lo, a,b,c, flags, cfg[18], check[18];
     int i, set=0, ok;
     if(argc>=3 && !strcmp(argv[1],"--slot")) {
-        if(strlen(argv[2])!=1 || argv[2][0]<'1' || argv[2][0]>'7') return 2;
+        if(strlen(argv[2])!=1 || argv[2][0]<'1' || argv[2][0]>'7') {
+            fputs("w5100ctl: slot must be 1..7\n",stderr); return 2;
+        }
         slot=(unsigned char)(argv[2][0]-'0'); argv+=2; argc-=2;
     }
     if(argc==6 && !strcmp(argv[1],"set")) {
@@ -106,8 +108,10 @@ int main(int argc,char **argv) {
     if(!slot) slot=(unsigned char)detected_slot();
     if(!slot) { fputs("w5100ctl: device absent or readback failed\n",stderr); return 1; }
     /* The driver and utility share the indirect address registers. Prevent a
-     * timer-driven context switch until the saved registers are restored. */
-    __asm__ volatile("php\n\tsei" ::: "memory");
+     * timer-driven context switch until the saved registers are restored. The
+     * flags travel in a variable, so no compiler spill can interleave with a
+     * byte this code left on the hardware stack. */
+    __asm__ volatile("php\n\tpla\n\tsei" : "=a"(flags) :: "cc", "memory");
     mr=rd(slot,0)&0x7f; hi=rd(slot,1); lo=rd(slot,2);
     wr(slot,0,3); wr(slot,1,0); wr(slot,2,0x17);
     a=rd(slot,3); b=rd(slot,3); c=rd(slot,3);
@@ -120,7 +124,7 @@ int main(int argc,char **argv) {
         if(set && memcmp(cfg,check,18)) ok=0;
     }
     wr(slot,1,hi); wr(slot,2,lo); wr(slot,0,mr);
-    __asm__ volatile("plp" ::: "memory");
+    __asm__ volatile("pha\n\tplp" :: "a"(flags) : "cc", "memory");
     if(!ok) { fputs("w5100ctl: device absent or readback failed\n",stderr); return 1; }
     printf("slot %u ip ",slot); print_ip(check+14);
     fputs(" mask ",stdout); print_ip(check+4);

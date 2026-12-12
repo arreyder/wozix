@@ -668,8 +668,11 @@ bug in it is a boot failure: `scripts/check-direct-drv.py` boots 27 cards.
 `w5100.drv` is resident and probes the Uthernet II's indirect registers,
 starting with slot 3 without accessing `$C300`. It configures the documented
 bench IP, mask, gateway and MAC. `nodrv=w5100` skips it. The driver provides a
-serialized kernel-call interface for socket 0 TCP and UDP. No userland syscall
-exposes that interface yet. `/bin/w5100ctl` reads the selected slot from the
+serialized kernel-call interface for socket 0 TCP and UDP: a transfer sets the
+chip's address once per ring stretch and streams through the data port (5,100
+cycles for 255 bytes, 7 times faster than addressing each byte), a refused call
+says why in the mailbox, and operation 7 discards a datagram that can never be
+received. No userland syscall exposes that interface yet. `/bin/w5100ctl` reads the selected slot from the
 boot log, accepts an explicit `--slot` override, and requires root for changes. The
 [driver ABI and probe limitations](drv/w5100-abi.md) describe the mailbox,
 buffer bounds, interrupt behavior and the risk of probing unrecognized ROM-less
