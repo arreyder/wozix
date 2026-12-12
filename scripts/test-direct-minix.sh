@@ -66,6 +66,10 @@ python3 -I -B scripts/check-b59-stack.py build/direct/obj/b59.bin.elf \
 echo "== direct: the VFS bank's assembly helpers =="
 scripts/test-b59-asm.sh
 
+echo "== direct: COPYIN_ENTRY, in the Language Card (a2emu65, A2-909) =="
+python3 -I -B scripts/test-copyin.py build/direct/maux/build/MAUXPLAY.SYSTEM \
+    build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt build/direct/obj/copyin.lc
+
 echo "== direct: COPYOUT_ENTRY (a2emu65) =="
 python3 -I -B scripts/test-copyout.py build/direct/maux/build/MAUXPLAY.SYSTEM \
     build/direct/obj/kbind.inc

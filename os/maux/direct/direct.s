@@ -48,6 +48,7 @@ BIF_SERIAL  = $08
 KSEG_STAGE  = $B400             ; the image places KSEG here
 KSEG_DEST   = $D400
 KSEG_PAGES  = 12
+LC_LEN      = 192               ; COPYIN_LC (copyin.s): the build stages it at text
 ENTRY       = $2000
 MIN_BANKS   = 61                ; the VFS lives in bank 59
 PROBE_CELL  = $9000             ; the kernel's RamWorks census signs this byte
@@ -312,6 +313,7 @@ init:
         bne no_bi
 
         jsr kseg                ; first: it is staged up to $BFFF
+        jsr lc_copyin
         jsr global_page
         jsr vectors
         jsr vfs_mount
@@ -393,6 +395,20 @@ kseg:
         inc MLIPTR+1
         inc MLIPTR+3
         dex
+        bne :-
+        bit $C082
+        rts
+
+; COPYIN_LC, the long copy of COPYIN_ENTRY, into the card's common half (A2-909):
+; before anything calls COPYIN_ENTRY with the card reading RAM
+lc_copyin:
+        bit $C083
+        bit $C083
+        ldy #0
+:       lda text,y
+        sta K_COPYIN_LC,y
+        iny
+        cpy #LC_LEN
         bne :-
         bit $C082
         rts

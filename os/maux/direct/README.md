@@ -33,7 +33,7 @@ remain disabled. The private MLI scratch area occupies `$BF04-$BF0F`.
 | `pdos.c`, `pdos.h` | the calls, on `minix_ro`/`minix_rw` (host-testable) |
 | `b59_direct.c` | the bank-59 entry |
 | `direct.s` | `$BF00` glue, reboot, interrupt gap; run-once `__init` and boot messages |
-| `kernel/` | maux patches, applied to a private copy of the patched tree: `0001` boot without ProDOS, `0002` `SYS_POLL` on the console keyboard, `0003` a killed process closes its pipes, `0004` `^C` stops a program that is still loading, `0005` `COPYOUT_ENTRY` copies four bytes a round, `0006` a uid and gid for every process, `SYS_CRED`, and `kill` between users only for root, `0007` a session id for every process, and the x bit asked of a warm spawn, `0008` banks and file slots kept for root, and a console wake at the front of the run queue, `0009` preserves block I/O status across LC bank selection |
+| `kernel/` | maux patches, applied to a private copy of the patched tree: `0001` boot without ProDOS, `0002` `SYS_POLL` on the console keyboard, `0003` a killed process closes its pipes, `0004` `^C` stops a program that is still loading, `0005` `COPYOUT_ENTRY` copies four bytes a round, `0006` a uid and gid for every process, `SYS_CRED`, and `kill` between users only for root, `0007` a session id for every process, and the x bit asked of a warm spawn, `0008` banks and file slots kept for root, and a console wake at the front of the run queue, `0009` preserves block I/O status across LC bank selection, `0010` `COPYIN_ENTRY` runs in the Language Card |
 | `vfs/` | direct-only fixes and speedups to the pinned Minix VFS: `0003` free counts a byte at a time, `0004` 128-byte bank copies, `0005` `mx_copy` in assembly, `0006` `mx_read` once a zone, `0007` directories walked in the cached zone, `0008` a write counter for `pdos.c`'s remembered path, `0009` the free count, directory scan and name copy in assembly, `0010` `mx_perm`: rwx, search, sticky and the owner of what is created, `0011` a clock for the inodes and a volume that stays dirty once mounted |
 
 Both builds use the [shared series](../vfs/b59-patches/README.md) for
@@ -385,3 +385,46 @@ calls unlink and rmdir, so it is separate). The worst chain is **607** bytes, an
 the same workload (a ten-deep tree, a 600 KB file, `mv` of directories and
 files across directories, `rm -rf`) now touches **576**. The bank has 518 bytes
 free (was 128) because the frames and the 256-byte path buffer went.
+
+## COPYIN_ENTRY in the Language Card (A2-909)
+
+`COPYIN_ENTRY` (a process's aux memory to Main: every file read, every syscall
+buffer) must run with RAMRD on, and RAMRD governs the fetch of every instruction
+in `$0200-$BFFF`, so its code can only be in page 1 or in the Language Card; page 1
+has 64 bytes for it. The entry stays at `$0100` (50 bytes, kernel patch `0010`):
+if the card reads RAM (`RDLCRAM`) it jumps to `COPYIN_LC` (`copyin.s`, 172 bytes
+at `$E000`, the card's common half, which both `$D000` banks show), and with the
+card on ROM (`__init`, the SmartPort windows: 0.4% of the bytes) it does a plain
+loop itself. `COPYIN_LC` does the whole call: under 32 bytes the 2x `(zp),y` loop
+it replaces, from 32 four `lda abs,y` / `sta abs,y` pairs with the two addresses
+patched in (as `COPYOUT_ENTRY` has done since A2-890), 12.46 cycles a byte against
+15.47 on a 128-255 byte call; the 0-3 past the groups go through the pointers.
+
+`__init` copies it first, before anything can call with the card on RAM. The 172
+bytes travel in `direct.init`'s text buffer (zero in the file, not written until the
+boot log is: `build-direct-minix-image.sh` puts them there) and cost 26 bytes of
+init code. The kernel gains 11 bytes of room (17 spare, was 6).
+
+**Why it is safe to patch the card.** The card must be write-enabled, and it is
+whenever it reads RAM: the only maux code that selects RAM is `$C083` / `$C08B`,
+each of which write-enables (`check-lc` bans the rest), and the glue's ROM windows
+read ROM. `sim.c` (instrumented) saw 338,000 calls and none with the card reading
+RAM and write-protected. `test-copyin.py` runs the real entry and routine under
+`a2emu65`: 5,771 checks over 29 lengths (0, 1, 2, 3, 4, 5, 15, 16, 31-36, 63-65,
+127-129, 200, 252-257, 510, 512 in chunks of 255, as the bank stubs call), 7 source
+and target alignments including page crossings, both banks of the card on RAM and
+ROM, an IRQ injected mid-copy (held off by I), refused source pages, RAMRD, RAMWRT,
+ALTZP, the card's state and the copy cells afterwards. `sim.c` has `--dumplc FILE`
+(the card's `$E000-$FFFF`), and the workstation check finds the routine there after
+a boot.
+
+**What it buys.** The instrumented harness spends 13.6% of a boot and `true` in the
+COPYIN code. The calls are small (121,000 with 1.86 MB in a boot and six commands;
+13,000 are 64 bytes or more), so the gain is in the long ones: 12.46 against 15.47
+cycles a byte on 128-255 (-17% of a 255-byte call), +13 cycles on a short one
+(the jump). End to end: `cat /bin/[a-m]* >/dev/null` -1.8%, `wc -c` of four
+programs -0.6%, `ls -l /bin` -0.2%, `true` -0.2%.
+
+**What it does not do.** The page-1 loop with the card on ROM is 1x (18 cycles a
+byte). `K_CPY_LEN` is one byte, so 256-byte copies are two calls. The init has 16
+bytes free.

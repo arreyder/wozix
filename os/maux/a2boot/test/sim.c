@@ -25,6 +25,7 @@
  *                       typed: code that was meant to be discarded
  *     --dump FILE       write main $0000-$BFFF there when stopping
  *     --bank N FILE     write aux bank N $0000-$BFFF there when stopping
+ *     --dumplc FILE     write main's Language Card $E000-$FFFF there when stopping
  *     --save FILE       write the disk there when stopping
  *     --mli             print every ProDOS-style call made through $BF00
  *     --watch ADDR      print writes to that language-card address
@@ -373,7 +374,7 @@ static long load(const char *path, uint8_t *to, long max)
 
 int main(int argc, char **argv)
 {
-    const char *on[16][2], *until = NULL, *dump = NULL, *save = NULL;
+    const char *on[16][2], *until = NULL, *dump = NULL, *save = NULL, *lcfile = NULL;
     const char *bankfile = NULL, *profile = NULL;
     unsigned long long consumed = 0;
     long poison = -1, poisonlen = 0;
@@ -427,6 +428,8 @@ int main(int argc, char **argv)
         } else if (!strcmp(argv[i], "--bank") && i + 2 < argc) {
             dumpbank = atoi(argv[++i]) % 128;
             bankfile = argv[++i];
+        } else if (!strcmp(argv[i], "--dumplc") && i + 1 < argc) {
+            lcfile = argv[++i];
         } else if (!strcmp(argv[i], "--mli")) {
             mli = 1;
         } else if (!strcmp(argv[i], "--mockingboard")) {
@@ -663,6 +666,12 @@ int main(int argc, char **argv)
         if (until && next == nonk && khead == ktail &&
             cycles - typed_at >= (nonk ? settle : 0) && shows(until))
             break;
+    }
+    if (lcfile) {                       /* the card's common half, $E000-$FFFF, main */
+        FILE *f = fopen(lcfile, "wb");
+
+        fwrite(lc + 0x1000, 1, 0x2000, f);
+        fclose(f);
     }
     if (bankfile) {
         FILE *f = fopen(bankfile, "wb");
