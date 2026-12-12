@@ -42,6 +42,12 @@ resident entry at `$101F` calls the same guard in either build.
 
 ## The workstation card (A2-882)
 
+`a2xterm [-d DISPLAY] [-e command]` is a preliminary remote X11
+terminal. It defaults to an interactive `/bin/msh` child and supports
+basic cursor controls and scrolling. The current keyboard mapping assumes
+Xorg US evdev keycodes and its display assumes 8-by-16 font metrics.
+Its HOST tests do not establish live-X11 or physical qualification.
+
 `build/disks/maux-direct-workstation.hdv`, 16 MiB, `play-maux.sh minix-root`:
 the release tools, the 83 lab tools and the classic //e tools (168 programs),
 manual pages, `/root`. It boots to `/bin/msh` (TAB completes) with

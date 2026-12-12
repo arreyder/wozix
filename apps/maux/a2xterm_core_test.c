@@ -1,0 +1,30 @@
+#include <assert.h>
+#include <stdio.h>
+#include "a2xterm_core.h"
+#include "../../os/maux/x11/x11_proto.h"
+static struct xt_grid g;
+static void feed(const char *s) {while(*s) xt_feed(&g,(unsigned char)*s++);}
+int main(void) {
+ xt_init(&g);
+ feed("abc\bZ\rQ\nX");
+ assert(g.cells[0][0]=='Q' && g.cells[0][2]=='Z' && g.cells[1][1]=='X');
+ feed("\033[2;3H!\033[2K");
+ assert(g.x==3 && g.y==1 && g.cells[1][3]==' ');
+ feed("\033[2J\033[24;80H@Z");
+ assert(g.y==23 && g.x==1 && g.cells[22][79]=='@' && g.cells[23][0]=='Z');
+ feed("\033[1;1H\033[99A\033[99D");
+ assert(g.x==0 && g.y==0);
+ assert(key(38,0)=='a' && key(38,1)=='A' && key(38,4)==1 && key(36,0)==10);
+ {
+ unsigned char req[128]; uint32_t v[2]={0, X11_EV_MASK_Exposure|X11_EV_MASK_KeyPress};
+ short rect[4]={0,0,640,384}; int n;
+ n=x11_req_create_window(req,sizeof req,2,1,0,0,640,384,1,0,0,X11_CW_BackPixel|X11_CW_EventMask,v);
+ assert(n>0 && req[0]==X11_CreateWindow);
+ n=x11_req_poly_rectangle(req,sizeof req,2,3,1,rect,1);
+ assert(n>0 && req[0]==X11_PolyFillRect);
+ n=x11_req_image_text8(req,sizeof req,2,3,0,13,"abc");
+ assert(n>0 && req[0]==X11_ImageText8 && req[1]==3);
+ }
+ puts("a2xterm core: PASS");
+ return 0;
+}
