@@ -27,14 +27,21 @@ replaced freely.
 | `/boot/cmdline` | optional: one line of default boot options |
 
 Options: `single`, `quiet`, `verbose`, `console=crt|serial`,
-`baud=50..19200|115200`, `cols=80|40`. Later words win. `console=serial` and
-`baud=` are only passed on: a2boot itself talks to the screen.
+`baud=50..19200|115200`, `cols=80|40`, `timer=off|auto`, and
+`nodrv=<comma-separated-names>`. Later recognized settings win. The original
+options line is available at boot-info offset 36 for early initialization and
+future driver selection. There is no micro-driver loader yet, so `nodrv=` does
+not disable a driver today. `console=serial` and `baud=` are only passed on;
+a2boot itself talks to the screen. `timer=off` prevents timer initialization
+in direct maux, which also leaves its keyboard unreadable.
 
 ## Keys
 
 Countdown (3 s): `1` or Return boots `maux`, `2` boots `maux.old`, any other
-key opens the menu. Menu: `1`, `2`, `o` (edit options; Return keeps, Esc
-drops), `r` (reboot).
+key opens the menu. `6` selects the Slot 6 Disk II ROM from the countdown or
+menu. Menu: `1`, `2`, `6`, `o` (edit options; Return keeps, Esc drops),
+`r` (reboot). The Disk II transfer restores main memory, motherboard ROM,
+slot ROM, text page 1 and a clean stack before jumping to `$C600`.
 
 ## Kernel image ("A2K1")
 
@@ -73,7 +80,7 @@ Copy it before using page 3. Multi-byte fields are little-endian.
 | 14 | 2 | ProDOS block-driver address |
 | 16 | 3 | first sector of the file system |
 | 19 | 1 | columns, 40 or 80 |
-| 20 | 1 | `01` single, `02` quiet, `04` verbose, `08` console=serial |
+| 20 | 1 | `01` single, `02` quiet, `04` verbose, `08` console=serial, `10` timer off |
 | 21 | 1 | 6551 baud code |
 | 22 | 4 | baud |
 | 26 | 8 | slots 0–7: 0 empty/unknown, 1 SmartPort, 2 block, 3 serial, 4 mouse, 6 slot 3 (not probed) |

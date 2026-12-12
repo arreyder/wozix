@@ -167,6 +167,9 @@ check(st['ssc'] == '0B/1E' and
       'console=serial baud=9600: boot log on the SSC (%s)' % st['ssc'], sc)
 
 print('no timer')
+st, sc = run('timeroff.hdv', '--until', 'keyboard will not be read', '--max', '120000000')
+check('[FAIL] Timer: NONE, the keyboard will not be read' in sc,
+      'timer=off suppresses a present Mockingboard timer', sc)
 st, sc = run('direct.hdv', '--no-timer', '--on', '$', 'echo x\\r',
              '--until', 'NEVER', '--max', '60000000')
 check('[FAIL] Timer: NONE, the keyboard will not be read' in sc,

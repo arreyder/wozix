@@ -39,11 +39,13 @@ BI_BAUDCODE = 21
 BI_BAUD     = 22
 BI_BADBANK  = 35
 BI_SLOTS    = 26
-BI_SIZE     = BI_BADBANK+1      ; last field used, omit the command line
+BI_SIZE     = BI_BADBANK+1      ; fixed fields copied to init-local storage
+BI_CMDLINE  = BI+36            ; 64 bytes remain in the original boot info
 BIF_SINGLE  = $01
 BIF_QUIET   = $02
 BIF_VERBOSE = $04
 BIF_SERIAL  = $08
+BIF_TIMER_OFF = $10
 
 KSEG_STAGE  = $B400             ; the image places KSEG here
 KSEG_DEST   = $D400
@@ -325,6 +327,11 @@ init:
         beq :+
         lda #$60                ; RTS: no /etc/rc
         sta K_INIT_RC
+:       lda bi+BI_FLAGS
+        and #BIF_TIMER_OFF
+        beq :+
+        lda #3                  ; cooperative mode, no timer source
+        sta K_TIMER_FORCE
 :       jmp ENTRY
 
 no_bi:

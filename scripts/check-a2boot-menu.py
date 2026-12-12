@@ -83,6 +83,10 @@ st, bi, sc = run('full.hdv', '--on', DOWN, 'x', '--on', 'o options', 'r')
 check(st['rebooted'] == '1', 'r reboots through the reset vector', sc)
 
 st, bi, sc = run('cmdline.hdv', '--until', OK_TEXT)
+optst, optbi, optsc = run('optout.hdv', '--until', OK_TEXT)
+check(handed_over(optst, optbi) and optbi[20] & 0x10 and
+      cmdline(optbi) == 'timer=off nodrv=mouse,ssc',
+      'timer flag and driver list pass in boot info', optsc)
 check(handed_over(st, bi) and st['cols'] == '40' and bi[19] == 40 and
       bi[20] == 0x0A and bi[21] == 6 and
       cmdline(bi) == 'cols=40 quiet console=serial baud=300',

@@ -28,6 +28,15 @@ addresses in DEVADR. The kernel already uses that list for `SYS_DEVLIST` and
 using its fixed parameter list, then restores the root dispatch. Raw writes
 remain disabled. The private MLI scratch area occupies `$BF04-$BF0F`.
 
+`dos33cp -l IMAGE` lists a DOS 3.3 catalog, and `dos33cp -x IMAGE NAME OUT`
+extracts a file without overwriting an existing output. IMAGE is a 140 KiB
+DOS-order `.do` or `.dsk` image, or a seekable raw block device exposing those
+same bytes in DOS order. Binary and BASIC files have their DOS headers removed
+and are truncated to the stored payload length. Other file types retain their
+sector bytes, including padding. `timer=off` disables timer setup and makes
+the direct system's keyboard unavailable. `nodrv=` is retained in the boot
+options for a future driver loader and does not select drivers today.
+
 | file | what |
 |---|---|
 | `pdos.c`, `pdos.h` | the calls, on `minix_ro`/`minix_rw` (host-testable) |
