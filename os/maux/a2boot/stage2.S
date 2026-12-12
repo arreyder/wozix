@@ -65,6 +65,26 @@ zp_c:   .zero   2
 ; ReadBlock of sector sp_lba into sp_buf through sp_vec; sp_err = 0 or the
 ; firmware's error. The unit is sp_unit.
         .section .text.sp_call,"ax",@progbits
+; Cold transfer to the slot-6 controller ROM. Main memory and page 1 are
+; selected before resetting the hardware stack. No interrupt source is armed.
+        .globl disk2_boot
+disk2_boot:
+        sei
+        cld
+        sta $C002               ; RAMRD main
+        sta $C004               ; RAMWRT main
+        sta $C008               ; ALTZP main
+        sta $C006               ; slot ROMs, not internal Cx ROM
+        sta $C000               ; 80STORE off
+        sta $C00C               ; 40 columns
+        bit $C051               ; text mode
+        bit $C054               ; page 1
+        bit $C082               ; motherboard ROM above $D000
+        ldx #$FF
+        txs
+        ldx #$60
+        jmp $C600
+
         .globl  sp_call
 sp_call:
         ldx     #ZP_COUNT-1
@@ -84,6 +104,8 @@ save_zp:
         lda     sp_unit
         sta     sp_prm_unit
         jsr     sp_go                   ; the firmware takes the three bytes
+        .globl  sp_inline
+sp_inline:
         .byte   $01                     ; ReadBlock
         .word   sp_params
         bcs     sp_failed

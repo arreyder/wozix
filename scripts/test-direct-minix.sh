@@ -96,7 +96,7 @@ else
     "$L/mos-common-clang" -mcpu=mos65c02 -nostdlib -T os/maux/direct/test/sp.ld \
         -o "$W/sp.bin" os/maux/direct/test/sp.S
     for v in "cols40|cols=40" "single|single verbose" "quiet|quiet" \
-             "serial|console=serial baud=9600"; do
+             "serial|console=serial baud=9600" "timeroff|timer=off nodrv=mouse,ssc"; do
         scripts/build-direct-minix-image.sh --out "$W/${v%%|*}.hdv" \
             --cmdline "${v#*|}" >>"$W/build.log" 2>&1
     done

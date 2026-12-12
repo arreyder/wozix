@@ -33,7 +33,12 @@ echo "  stage 1 $s1 B (<= 512), stage 2 $s2 B (<= 8192)"
 # the one unknown is the CPU probe's $1A.
 msgs=0x$("$L/llvm-nm" "$B/stage1.bin.elf" | awk '/ msgs$/{print $1}')
 u1=$("$L/llvm-objdump" -d --mcpu=mos6502 --stop-address="$msgs" "$B/stage1.bin.elf" | grep -c '<unknown>' || true)
-u2=$("$L/llvm-objdump" -d --mcpu=mos6502 --start-address=0x0c04 -j .text "$B/stage2.bin.elf" | grep -c '<unknown>' || true)
+inline=0x$("$L/llvm-nm" "$B/stage2.bin.elf" | awk '/ sp_inline$/{print $1}')
+u2=$("$L/llvm-objdump" -d --mcpu=mos6502 --start-address=0x0c04 -j .text "$B/stage2.bin.elf" |
+    python3 -c 'import re,sys
+start=int(sys.argv[1],16)
+print(sum(1 for line in sys.stdin if "<unknown>" in line and
+          (lambda m: not m or not start <= int(m.group(1),16) < start+3)(re.match(r"\s*([0-9a-f]+):",line))))' "$inline")
 [ "$u1" = 1 ] && [ "$u2" = 1 ] ||
     { echo "test-a2boot: 65C02 opcodes in the loader (unknown: $u1, $u2)"; exit 1; }
 echo "  NMOS only"
@@ -45,6 +50,7 @@ gcc -std=gnu99 -Wall -Wextra -Werror -DA2BOOT_HOST -I os/maux/a2boot \
 
 echo "== a2boot: block 0 to the stub in a2emu65 =="
 timeout 600 python3 -I -B scripts/check-a2boot-emu.py "$W/full.hdv"
+python3 -I scripts/check-a2boot-disk2.py
 
 echo "== a2boot: menu and failure paths =="
 if [ ! -f "$VR/vrEmu6502.c" ]; then
@@ -61,6 +67,7 @@ else
             --stage2 "$B/stage2.bin" --out "$W/$name" "$@" >>"$W/build.log"
     }
     image cmdline.hdv --kernel "$B/stub.a2k" --cmdline "cols=40 quiet console=serial baud=300"
+    image optout.hdv --kernel "$B/stub.a2k" --cmdline "timer=off nodrv=mouse,ssc"
     image noold.hdv --kernel "$B/stub.a2k"
     { printf 'XXXX'; tail -c +5 "$B/stub.a2k"; } > "$W/bad.a2k"
     image badk.hdv --kernel "$W/bad.a2k"

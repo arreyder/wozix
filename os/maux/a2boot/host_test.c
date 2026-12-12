@@ -83,6 +83,10 @@ static void test_options(void)
     CHECK(!o.flags && o.cols == 80, "later words win");
     o = opts("baud=115200");
     CHECK(o.baud == 115200 && o.baud_code == 0, "115200");
+    o = opts("timer=off nodrv=ssc,mouse");
+    CHECK((o.flags & BIF_TIMER_OFF) && !o.unknown, "timer off and driver list");
+    o = opts("timer=off timer=auto");
+    CHECK(!(o.flags & BIF_TIMER_OFF) && !o.unknown, "timer later option wins");
     o = opts("baud=300 baud=9601 baud= baud=x cols=132 root=/dev/x sing");
     CHECK(o.baud == 300 && o.baud_code == 6 && o.unknown == 6,
           "bad words are counted: %u", o.unknown);

@@ -51,6 +51,7 @@ typedef unsigned long u32;
 #define BIF_QUIET     0x02
 #define BIF_VERBOSE   0x04
 #define BIF_SERIAL    0x08  /* console=serial */
+#define BIF_TIMER_OFF 0x10  /* timer=off */
 
 #define BIS_EMPTY     0
 #define BIS_SMARTPORT 1

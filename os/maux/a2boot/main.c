@@ -30,6 +30,7 @@ void aux_copy(void);
 void test_page(void);
 void page1_install(void);
 __attribute__((noreturn)) void jump_kernel(void);
+__attribute__((noreturn)) void disk2_boot(void);
 
 u8 a2b_read(u16 sector, u8 *buf)
 {
@@ -403,7 +404,7 @@ static void show_menu(void)
     for (y = MENU_ROW; y < 24; y++)
         clear_line(y);
     at(0, MENU_ROW);
-    print(" 1  /boot/maux (default)\n 2  /boot/maux.old\n\n opts: ");
+    print(" 1  /boot/maux (default)\n 2  /boot/maux.old\n 6  Disk II slot 6\n opts: ");
     print(cmdline);
 }
 
@@ -445,7 +446,7 @@ static void edit_cmdline(void)
     }
 }
 
-/* Count down; returns the kernel to boot, or 2 for the menu. */
+/* Count down; returns 0/1 for a kernel, 2 for menu, 3 for Disk II. */
 static u8 countdown(void)
 {
     u8 s, f, k;
@@ -459,7 +460,7 @@ static u8 countdown(void)
             frame();
             k = key();
             if (k)
-                return k == '2' ? 1 : (k == '1' || k == 13) ? 0 : 2;
+                return k == '2' ? 1 : (k == '1' || k == 13) ? 0 : k == '6' ? 3 : 2;
         }
     }
     return 0;
@@ -472,7 +473,7 @@ static void menu(void)
 
         show_menu();
         at(0, 15);
-        print("1/2 boot  o options  r reboot");
+        print("1/2/6 boot  o options  r reboot");
         while (!(k = key()))
             ;
         if (k == 'o' || k == 'O') {
@@ -488,6 +489,7 @@ static void menu(void)
             (void)IO(0xC082);
             __asm__ volatile("jmp ($fffc)");
         }
+        if (k == '6') disk2_boot();
         if (k != '1' && k != '2' && k != 13)
             continue;
         which = k == '2';
@@ -606,6 +608,7 @@ int main(void)
 
     show_menu();
     which = countdown();
+    if (which == 3) disk2_boot();
     if (which < 2) {
         clear_line(18);
         boot(which);

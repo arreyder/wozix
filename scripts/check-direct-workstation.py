@@ -132,6 +132,43 @@ check('x' in sc and any('cat /tmp/Case.Name' in l for l in sc),
 check('log' in sc, 'a command name: basen<TAB>', sc)
 
 print('shell features')
+print('DOS 3.3 image reader')
+dosdisk = os.path.join(W, 'dos-test.hdv')
+shutil.copyfile(IMAGE, dosdisk)
+dosimage = os.path.join(W, 'fixture.do')
+raw = bytearray(35 * 16 * 256)
+v = 17 * 16 * 256
+raw[v+1:v+3] = bytes([17, 15])
+raw[v+0x34:v+0x38] = bytes([35, 16, 0, 1])
+c = v + 15 * 256
+e = c + 11
+raw[e:e+3] = bytes([18, 0, 4])
+raw[e+3:e+33] = b'HELLO'.ljust(30, b' ')
+raw[e+33] = 2
+t = 18 * 16 * 256
+raw[t+12:t+14] = bytes([18, 1])
+raw[t+256:t+263] = b'\x00\x20\x03\x00ABC'
+with open(dosimage, 'wb') as f:
+    f.write(raw)
+subprocess.run([A2M, 'put', dosdisk, dosimage, '/root/fixture.do', '--mode',
+                '0644'], check=True, capture_output=True)
+dossaved = os.path.join(W, 'dos-saved.hdv')
+st, sc = run(dosdisk, '--save', dossaved, *steps(
+    'dos33cp -l /root/fixture.do',
+    'dos33cp -x /root/fixture.do HELLO /tmp/dosfile'))
+check(any('HELLO' in line for line in sc), 'DOS catalog listing', sc)
+out = subprocess.run([A2M, 'cat', dossaved, '/tmp/dosfile'], capture_output=True)
+check(out.returncode == 0 and out.stdout == b'ABC', 'DOS binary payload extraction', sc)
+sane(st, sc, 'DOS image reader')
+rawsaved = os.path.join(W, 'dos-raw-saved.hdv')
+st, sc = run(dosdisk, '--unit2', dosimage, '--save', rawsaved, *steps(
+    'dos33cp -l /dev/s7d2',
+    'dos33cp -x /dev/s7d2 HELLO /tmp/rawfile'))
+check(any('HELLO' in line for line in sc), 'DOS raw block catalog listing', sc)
+out = subprocess.run([A2M, 'cat', rawsaved, '/tmp/rawfile'], capture_output=True)
+check(out.returncode == 0 and out.stdout == b'ABC', 'DOS raw block extraction', sc)
+sane(st, sc, 'DOS raw block reader')
+
 disk = os.path.join(W, 'self.hdv')
 shutil.copyfile(IMAGE, disk)
 script = os.path.join(W, 'selftest.msh')
