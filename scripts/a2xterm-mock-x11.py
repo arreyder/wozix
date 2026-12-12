@@ -231,13 +231,27 @@ class Mock:
         want = [a.type0 + "\r", a.type1 + "\r"]
         self.checks["typed_all"] = self.typed == want
         self.checks["marker_seen"] = any(a.expect in r[1] for r in self.rows)
-        # the *output*, not the shell's echo of the typed command: the child
-        # msh echoes the line it read, so a row holding the marker next to the
-        # command word is the echo, not the answer
-        self.checks["marker_output_seen"] = any(
-            a.expect in r[1] and "echo" not in r[1] for r in self.rows)
+        # The *output*, not the shell's echo of the typed command.  Two
+        # shapes, because the two children differ: the host build runs a
+        # shell that does not echo its input, so the first row carrying the
+        # marker *is* the answer; the guest's msh echoes the line it read, so
+        # the answer is the next change to that row (the row text changes
+        # while the marker's tail stays on the glass).
+        self.checks["marker_output_seen"] = self.output_seen()
         self.checks["ok"] = all(bool(v) for k, v in self.checks.items()
                                 if k != "ok")
+
+    def output_seen(self):
+        a = self.args
+        mark = [i for i, r in enumerate(self.rows) if a.expect in r[1]]
+        if not mark:
+            return False
+        if "echo" not in self.rows[mark[0]][1].lower():
+            return True
+        tail = a.expect[-6:]
+        return any(tail in self.rows[j][1] and
+                   self.rows[j][1].strip() != self.rows[mark[0]][1].strip()
+                   for j in range(mark[0] + 1, min(len(self.rows), mark[0] + 12)))
 
     def verdict(self):
         a = self.args

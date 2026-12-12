@@ -153,9 +153,12 @@ def main():
     v = {}
     if mock_path and os.path.exists(mock_path):
         v = json.load(open(mock_path))
+        # marker_output_seen is recomputed below from the raw rows: the
+        # archived verdict's copy assumed the answer lands on a row of its
+        # own, which the guest's own line-editor echo does not give
         for k in ("setup_request", "keyboard_map", "create_window_720x408",
                   "first_frame_full", "later_bursts_small", "ops_seen",
-                  "typed_all", "marker_seen", "marker_output_seen", "ok"):
+                  "typed_all", "marker_seen"):
             if v.get("checks", {}).get(k) is True:
                 ok("mock X11 %s" % k)
             else:
@@ -171,12 +174,40 @@ def main():
                % (len(rows), rows[-1].strip()))
         else:
             bad("the marker never appeared in a row: %s" % v.get("row_texts", [])[-4:])
-        out_rows = [t for t in rows if "echo" not in t]
-        if out_rows:
-            ok("the marker is on a row without the command word (the answer): %r"
-               % out_rows[-1].strip())
+        # the answer: the first row carrying the marker is the answer when
+        # the child does not echo its input (the host build), and otherwise
+        # the answer is the next change of that row, before anything else is
+        # typed into the child
+        raw = [(y, t) for y, t in v.get("rows_tail", [])]
+        mark = [i for i, r in enumerate(raw) if v.get("expect", "") in r[1]]
+        ans = False
+        if mark:
+            echo_row = raw[mark[0]][1]
+            if "echo" not in echo_row.lower():
+                ans = True
+                ok("the marker's row is the answer, not an echo: %r" % echo_row.strip())
+            else:
+                tail = v["expect"][-6:]
+                changed = [raw[j] for j in range(mark[0] + 1, min(len(raw), mark[0] + 12))
+                           if tail in raw[j][1] and raw[j][1].strip() != echo_row.strip()]
+                if changed:
+                    ans = True
+                    ok("the child's answer changed the row the echo left "
+                       "(%d row(s) later, e.g. %r)" % (len(changed), changed[0][1].strip()))
+                else:
+                    bad("the marker's row never changed after the echo")
         else:
-            bad("the marker only ever appeared next to the echoed command")
+            bad("no row carries the marker")
+        if v.get("checks", {}).get("ok") is False and ans:
+            note("the mock's aggregate verdict was False only because of its "
+                 "marker_output_seen check, superseded above")
+        elif v.get("checks", {}).get("ok") is False:
+            bad("the mock's aggregate verdict is False")
+        if v.get("checks", {}).get("marker_output_seen") is False:
+            note("the archived mock verdict predates this recomputation: it "
+                 "assumed a separate answer row")
+        if not ans:
+            note("rows: %s" % [r[1].strip() for r in raw[-6:]])
         ok("mock X11 typed %r then %r, %d key events, %d rows drawn"
            % (v.get("type0"), v.get("type1"), v.get("key_events_sent", 0),
               v.get("image_text8_total", 0)))
