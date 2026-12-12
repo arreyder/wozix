@@ -1,0 +1,6 @@
+# A2-925 nested level 3: run by level 2; one `msh -c` deep, whose exit code
+# must come back as level 3's own.
+echo NEST-LEVEL-3
+msh -c 'exit 7'
+echo N3-C7-RC=$?
+echo NEST-LEVEL-3-DONE
