@@ -155,7 +155,18 @@ stage() {
 build_keys() {
     local which=$1 k=""
     k+=$'\r{w:300}\r{w:300}'
-    k+=$'msh /root/a2947-'"$which"'.msh\r'
+    # A2-947: the first attempt typed a literal backslash-r here -- a stray
+    # single-quoted '\r' beside a $'...' string -- and the guest sat at the
+    # prompt for 780 emulated seconds.  The guard below is why this costs no
+    # second boot: a literal backslash-r or a missing Return fails the stage.
+    k+="msh /root/a2947-$which.msh"$'\r'
+    case "$k" in
+        *'\r'*) echo "build_keys: literal backslash-r in the keys" >&2; return 1 ;;
+    esac
+    case "$k" in
+        *$'\r'*) ;;
+        *) echo "build_keys: no Return in the keys" >&2; return 1 ;;
+    esac
     printf '%s' "$k"
 }
 
