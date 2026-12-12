@@ -98,6 +98,10 @@ if name.startswith('a2'):
             assert peer[peer.index('-pcap') + 1] == 'capture file'
     for pair in [('--netgw', '--slip'), ('--ppp', '--netgw'), ('--slip', '--ppp'), ('--typo',)]:
         assert not run('minix-root', *pair, fail=True)
+    calls = run('minix-root', '--netgw', A2_NETGW_CREDITS='8')
+    peer = calls['a2netgw']
+    assert peer[peer.index('-max-credit') + 1] == '8'
+    assert not run('minix-root', '--netgw', fail=True, A2_NETGW_CREDITS='9')
     run('--ppp', 'minix-root', fail=True, FAIL_PEER='1')
     assert card.read_bytes() == b'pristine'
     print('launcher: PASS (default, keep, gateway, SLIP, PPP, conflicts, failed peer, cleanup)')

@@ -1110,13 +1110,21 @@ func (g *Gateway) Serve(rw io.ReadWriteCloser) error {
 				creditCount = 0
 				break
 			}
-			if _, err := rw.Write(pending[:1]); err != nil {
+			n := creditCount
+			if n > len(pending) {
+				n = len(pending)
+			}
+			written, err := rw.Write(pending[:n])
+			if err != nil {
 				return err
 			}
-			g.replyBytes.Add(1)
-			txWritten++
-			pending = pending[1:]
-			creditCount--
+			if written <= 0 || written > n {
+				return io.ErrShortWrite
+			}
+			g.replyBytes.Add(uint64(written))
+			txWritten += written
+			pending = pending[written:]
+			creditCount -= written
 			g.inFlight.Store(uint64(len(pending)))
 			if len(pending) == 0 && pendingReq != nil {
 				g.logf("serve done: pid %d seq %d cmd %c conn %d sent %d/%d credits %d",

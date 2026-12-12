@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -75,15 +76,16 @@ func (a *allowFlag) Set(v string) error {
 // out so unit tests can check defaults and overrides without launching a
 // listener (flag parsing has no side effects).
 type serverOptions struct {
-	addr     string
-	stdio    bool
-	device   string
-	cfgPath  string
-	caPath   string
-	idle     time.Duration
-	verbose  bool
+	addr      string
+	stdio     bool
+	device    string
+	cfgPath   string
+	caPath    string
+	idle      time.Duration
+	verbose   bool
 	allowPing bool
-	allow    allowFlag
+	maxCredit int
+	allow     allowFlag
 }
 
 func parseOptions(args []string) (serverOptions, error) {
@@ -97,9 +99,13 @@ func parseOptions(args []string) (serverOptions, error) {
 	fs.DurationVar(&o.idle, "idle", 120*time.Second, "close connections idle this long")
 	fs.BoolVar(&o.verbose, "v", false, "log requests")
 	fs.BoolVar(&o.allowPing, "allow-ping", false, "answer gateway ping probes (CmdPing); default refuses them")
+	fs.IntVar(&o.maxCredit, "max-credit", 1, "maximum outstanding reply credits (1..8)")
 	fs.Var(&o.allow, "allow", "allowed destination HOST[:PORTS] or CIDR[:PORTS] (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return o, err
+	}
+	if o.maxCredit < 1 || o.maxCredit > 8 {
+		return o, fmt.Errorf("max-credit must be 1..8")
 	}
 	if o.stdio && o.device != "" {
 		return o, errBothTransports
@@ -119,7 +125,7 @@ func main() {
 	idle, verbose := o.idle, o.verbose
 	allow := o.allow
 
-	cfg := netgw.Config{IdleTimeout: idle, AllowPing: o.allowPing}
+	cfg := netgw.Config{IdleTimeout: idle, AllowPing: o.allowPing, MaxCredit: o.maxCredit}
 	if cfgPath != "" {
 		b, err := os.ReadFile(cfgPath)
 		if err != nil {

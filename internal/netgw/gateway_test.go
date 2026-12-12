@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -797,4 +798,170 @@ func TestServeSequentialOddLengthReplyNoBleed(t *testing.T) {
 		t.Fatal(err)
 	}
 	drainBytes(t, apple, 1)
+}
+
+// An opted-in receiver grants eight bytes while paused. Resume releases no
+// more than eight, including when extra credits are offered.
+func TestServeWindowEightBounded(t *testing.T) {
+	apple := servePipe(t, Config{Policy: local, MaxCredit: 8})
+	if _, err := apple.Write(Encode(Frame{Svc: SvcNet, Pid: 1, Seq: 1, Cmd: CmdHello})); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := apple.Write(append([]byte{XOFF}, bytes.Repeat([]byte{Credit}, 12)...)); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(60 * time.Millisecond)
+	assertNoByte(t, apple, 40*time.Millisecond)
+	if _, err := apple.Write([]byte{XON}); err != nil {
+		t.Fatal(err)
+	}
+	drainBytes(t, apple, 8)
+	assertNoByte(t, apple, 40*time.Millisecond)
+}
+
+// Each window reconstructs a complete escaped frame without dropping bytes.
+// Credits never exceed the configured window and the decoder checks its CRC.
+func TestServeWindowFrames(t *testing.T) {
+	for _, window := range []int{1, 2, 8} {
+		t.Run(fmt.Sprintf("window-%d", window), func(t *testing.T) {
+			apple := servePipe(t, Config{Policy: local, MaxCredit: window})
+			if _, err := apple.Write(Encode(Frame{Svc: SvcNet, Pid: 1, Seq: 1, Cmd: CmdHello})); err != nil {
+				t.Fatal(err)
+			}
+			var decoder Decoder
+			var frame *Frame
+			remaining := 0
+			for frame == nil {
+				if remaining == 0 {
+					if _, err := apple.Write(bytes.Repeat([]byte{Credit}, window)); err != nil {
+						t.Fatal(err)
+					}
+					remaining = window
+				}
+				var one [1]byte
+				if _, err := io.ReadFull(apple, one[:]); err != nil {
+					t.Fatal(err)
+				}
+				remaining--
+				var err error
+				frame, err = decoder.Feed(one[0])
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if frame.Cmd != CmdHello|0x80 || frame.Pid != 1 || len(frame.Payload) == 0 {
+				t.Fatalf("bad reply %+v", frame)
+			}
+		})
+	}
+}
+
+type partialWriteConn struct{ net.Conn }
+
+func (c partialWriteConn) Write(p []byte) (int, error) {
+	if len(p) > 2 {
+		p = p[:2]
+	}
+	return c.Conn.Write(p)
+}
+
+func TestServeWindowPartialWrites(t *testing.T) {
+	g := newGW(t, Config{Policy: local, MaxCredit: 8})
+	apple, gw := net.Pipe()
+	done := make(chan struct{})
+	go func() { defer close(done); _ = g.Serve(partialWriteConn{gw}) }()
+	defer func() { apple.Close(); <-done }()
+	if _, err := apple.Write(Encode(Frame{Svc: SvcNet, Pid: 1, Seq: 1, Cmd: CmdHello})); err != nil {
+		t.Fatal(err)
+	}
+	var d Decoder
+	var frame *Frame
+	left := 0
+	for frame == nil {
+		if left == 0 {
+			if _, err := apple.Write(bytes.Repeat([]byte{Credit}, 8)); err != nil {
+				t.Fatal(err)
+			}
+			left = 8
+		}
+		var b [1]byte
+		if _, err := io.ReadFull(apple, b[:]); err != nil {
+			t.Fatal(err)
+		}
+		left--
+		var err error
+		frame, err = d.Feed(b[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if frame.Cmd != CmdHello|0x80 || frame.Pid != 1 {
+		t.Fatalf("bad frame %+v", frame)
+	}
+}
+
+// A streamed response spans many escaped READ frames and window refills.
+func TestServeWindowEightLargeReply(t *testing.T) {
+	body := make([]byte, 8320)
+	for i := range body {
+		body[i] = byte(i)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(body) }))
+	defer srv.Close()
+	g := newGW(t, Config{Policy: local, MaxCredit: 8})
+	c := &client{t: t, g: g, pid: 7}
+	c.hello()
+	st, id := c.open(srv.URL)
+	if st != StSuccess {
+		t.Fatalf("open %d", st)
+	}
+	apple, gw := net.Pipe()
+	done := make(chan struct{})
+	go func() { defer close(done); _ = g.Serve(gw) }()
+	defer func() { apple.Close(); <-done }()
+	var out []byte
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		c.seq++
+		request := Encode(Frame{Svc: SvcNet, Pid: c.pid, Seq: c.seq, Cmd: CmdRead, Conn: id, Epoch: c.epoch, Payload: []byte{MaxRead}})
+		if _, err := apple.Write(request); err != nil {
+			t.Fatal(err)
+		}
+		var d Decoder
+		var response *Frame
+		remaining := 0
+		for response == nil {
+			if remaining == 0 {
+				if _, err := apple.Write(bytes.Repeat([]byte{Credit}, 8)); err != nil {
+					t.Fatal(err)
+				}
+				remaining = 8
+			}
+			var one [1]byte
+			_ = apple.SetReadDeadline(time.Now().Add(2 * time.Second))
+			if _, err := io.ReadFull(apple, one[:]); err != nil {
+				t.Fatal(err)
+			}
+			remaining--
+			var err error
+			response, err = d.Feed(one[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if response.Seq != c.seq || response.Cmd != CmdRead|0x80 || len(response.Payload) < 2 {
+			t.Fatalf("reply %+v", response)
+		}
+		out = append(out, response.Payload[2:]...)
+		if response.Payload[1]&RdEOF != 0 {
+			if !bytes.HasSuffix(out, body) || !bytes.HasPrefix(out, []byte("HTTP/")) {
+				t.Fatalf("stream mismatch: got %d bytes", len(out))
+			}
+			return
+		}
+		if len(response.Payload) == 2 {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	t.Fatalf("stream timed out after %d bytes", len(out))
 }

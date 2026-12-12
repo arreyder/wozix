@@ -49,6 +49,15 @@ It queries the server keyboard map and fixed-font metrics. Its HOST
 tests include a mock X server and a pipe-connected child. They do not
 establish live-X11 or physical qualification.
 
+The gateway receive window defaults to one wire byte. For an explicitly
+qualified flow-controlled direct-boot experiment, start the checkout-local
+launcher with `A2_NETGW_CREDITS=8` and set `NET_REPLY_WINDOW=8` for
+the guest application. Both settings must agree. Values 1 through 8 are
+accepted. The guest retries with a one-byte window after a frame timeout.
+Larger windows remain HOST-tested only and need bounded EMU and physical
+qualification before routine use.
+
+
 `build/disks/maux-direct-workstation.hdv`, 16 MiB, `play-maux.sh minix-root`:
 the release tools, the 83 lab tools and the classic //e tools (168 programs),
 manual pages, `/root`. It boots to `/bin/msh` (TAB completes) with

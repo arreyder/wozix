@@ -93,3 +93,18 @@ func TestParseOptionsCIDRPortsStillWork(t *testing.T) {
 		t.Fatalf("CIDR:ports lost: %+v", o.allow)
 	}
 }
+
+func TestMaxCreditOptions(t *testing.T) {
+	for _, tc := range []struct {
+		input string
+		ok    bool
+		want  int
+	}{
+		{"0", false, 0}, {"1", true, 1}, {"2", true, 2}, {"8", true, 8}, {"9", false, 0}, {"-1", false, 0},
+	} {
+		o, err := parseOptions([]string{"-max-credit", tc.input})
+		if (err == nil) != tc.ok || (tc.ok && o.maxCredit != tc.want) {
+			t.Fatalf("%s: %+v %v", tc.input, o, err)
+		}
+	}
+}
