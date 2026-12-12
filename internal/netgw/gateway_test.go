@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -797,4 +798,60 @@ func TestServeSequentialOddLengthReplyNoBleed(t *testing.T) {
 		t.Fatal(err)
 	}
 	drainBytes(t, apple, 1)
+}
+
+// An opted-in receiver grants eight bytes while paused. Resume releases no
+// more than eight, including when extra credits are offered.
+func TestServeWindowEightBounded(t *testing.T) {
+	apple := servePipe(t, Config{Policy: local, MaxCredit: 8})
+	if _, err := apple.Write(Encode(Frame{Svc: SvcNet, Pid: 1, Seq: 1, Cmd: CmdHello})); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := apple.Write(append([]byte{XOFF}, bytes.Repeat([]byte{Credit}, 12)...)); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(60 * time.Millisecond)
+	assertNoByte(t, apple, 40*time.Millisecond)
+	if _, err := apple.Write([]byte{XON}); err != nil {
+		t.Fatal(err)
+	}
+	drainBytes(t, apple, 8)
+	assertNoByte(t, apple, 40*time.Millisecond)
+}
+
+// Each window reconstructs a complete escaped frame without dropping bytes.
+// Credits never exceed the configured window and the decoder checks its CRC.
+func TestServeWindowFrames(t *testing.T) {
+	for _, window := range []int{1, 2, 8} {
+		t.Run(fmt.Sprintf("window-%d", window), func(t *testing.T) {
+			apple := servePipe(t, Config{Policy: local, MaxCredit: window})
+			if _, err := apple.Write(Encode(Frame{Svc: SvcNet, Pid: 1, Seq: 1, Cmd: CmdHello})); err != nil {
+				t.Fatal(err)
+			}
+			var decoder Decoder
+			var frame *Frame
+			remaining := 0
+			for frame == nil {
+				if remaining == 0 {
+					if _, err := apple.Write(bytes.Repeat([]byte{Credit}, window)); err != nil {
+						t.Fatal(err)
+					}
+					remaining = window
+				}
+				var one [1]byte
+				if _, err := io.ReadFull(apple, one[:]); err != nil {
+					t.Fatal(err)
+				}
+				remaining--
+				var err error
+				frame, err = decoder.Feed(one[0])
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if frame.Cmd != CmdHello|0x80 || frame.Pid != 1 || len(frame.Payload) == 0 {
+				t.Fatalf("bad reply %+v", frame)
+			}
+		})
+	}
 }

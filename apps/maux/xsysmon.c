@@ -13,6 +13,7 @@
 #include <string.h>
 
 #include "../../os/maux/x11/x11_client.h"
+#include "xsysmon_pad.h"
 
 #define WIN_W 400
 #define XSYSMON_WM_NAME "Apple IIe - xsysmon"
@@ -79,9 +80,11 @@ static void draw(struct x11_conn *c, uint32_t win, uint32_t gc,
     text_add(&b, win, gc, 8, 34, line);
     snprintf(line, sizeof line, "syscalls %lu/s   switches %lu/s",
              r->syscalls, r->switches);
+    xsysmon_pad_rate(line, sizeof line);
     text_add(&b, win, gc, 8, 52, line);
     snprintf(line, sizeof line, "disk r/w %lu/%lu   pipe r/w %lu/%lu",
              r->mli_reads, r->mli_writes, r->pipe_reads, r->pipe_writes);
+    xsysmon_pad_rate(line, sizeof line);
     text_add(&b, win, gc, 8, 70, line);
     snprintf(line, sizeof line, "pool %u/%u free   OFT %u/%u",
              (unsigned)k->pool_free, (unsigned)k->pool_total,

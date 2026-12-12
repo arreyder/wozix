@@ -6,6 +6,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "internal.h"
+#include "net_window.h"
 #include "../include/net.h"
 
 #define SYS_NET 28
@@ -50,8 +51,8 @@ static unsigned char synced;
  * emit contiguous reply bytes with no inter-byte gap, and the 6551's shift
  * register is wire-clocked -- a kernel SEI stretch (measured to 9.6 ms in
  * ProDOS) loses a byte mid-burst. window = 1 keeps at most one byte in flight
- * for 0 overruns. net_set_reply_window still clamps to 1..2 so callers may
- * experiment explicitly. */
+ * for 0 overruns. Explicit windows up to 8 are experimental and require
+ * a matching gateway credit limit and verified receive flow control. */
 static unsigned char reply_window = 1;
 static unsigned char read_limit = MAX_READ;
 static unsigned stream_timeout = STREAM_TIMEOUT;
@@ -471,7 +472,7 @@ void net_set_timeout(unsigned ticks)
 
 int net_set_reply_window(unsigned char credits)
 {
-    if (!credits || credits > 2) { /* <= the gateway's MaxCredit (6551 tolerance) */
+    if (!credits || credits > MAX_REPLY_WINDOW) {
         errno = EINVAL;
         return -1;
     }
@@ -574,6 +575,14 @@ int net_open(const char *spec)
     if (pid == BANK_ID && conn && net_close() < 0)
         return -1;
     read_limit = MAX_READ;
+    {
+        const char *setting = getenv("NET_REPLY_WINDOW");
+        if (setting) {
+            int w = net_window_parse(setting);
+            if (!w) { errno = EINVAL; return -1; }
+            reply_window = (unsigned char)w;
+        }
+    }
     p[0] = 4;                   /* read (HTTP GET) */
     memcpy(p + 1, spec, n);
     if (xact('O', 0, p, (unsigned char)(n + 1)) < 0)

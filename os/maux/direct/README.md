@@ -42,6 +42,14 @@ resident entry at `$101F` calls the same guard in either build.
 
 ## The workstation card (A2-882)
 
+The gateway receive window defaults to one wire byte. For an explicitly
+qualified flow-controlled direct-boot experiment, start the checkout-local
+launcher with `A2_NETGW_CREDITS=8` and set `NET_REPLY_WINDOW=8` for
+the guest application. Both settings must agree. Values 1 through 8 are
+accepted. The guest retries with a one-byte window after a frame timeout.
+Larger windows remain HOST-tested only and need bounded EMU and physical
+qualification before routine use.
+
 `build/disks/maux-direct-workstation.hdv`, 16 MiB, `play-maux.sh minix-root`:
 the release tools, the 83 lab tools and the classic //e tools (168 programs),
 manual pages, `/root`. It boots to `/bin/msh` (TAB completes) with
