@@ -27,6 +27,18 @@
 static const char pw_alpha[] =
     "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
+/* A password lives in a process's memory, and a freed bank keeps what it
+ * held (a warm respawn, or the next process that gets it, reads it as
+ * uncleared): whoever has had one in a buffer wipes it. volatile, so the
+ * stores are not optimised away. */
+static void pw_wipe(void *p, unsigned n)
+{
+    volatile uint8_t *q = (volatile uint8_t *)p;
+
+    while (n--)
+        *q++ = 0;
+}
+
 static void pw_xtea(uint32_t *v, const uint32_t *k)
 {
     uint32_t v0 = v[0], v1 = v[1], sum = 0;
@@ -90,6 +102,9 @@ static void pw_hash(const char *pw, const char *salt, char *out)
         out[5 + i] = pw_alpha[c];
     }
     out[16] = 0;
+    pw_wipe(blk, sizeof blk);           /* what the key was made of */
+    pw_wipe(k, sizeof k);
+    pw_wipe(h, sizeof h);
 }
 
 /* 1 if the stored field accepts pw: a hash it reproduces, or no password at

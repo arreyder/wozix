@@ -285,7 +285,7 @@ st, sc = run(disk, '--save', saved, *typed(
 log = guest_text(saved, '/tmp/log')
 who = 'uid=1000(apple) gid=100(users) groups=100(users),10(wheel)'
 check(log[:2] == [who, 'apple'], 'login apple: uid 1000, gid 100, whoami', log)
-check(any(l.startswith('apple') and 'tty0' in l for l in log),
+check(any(l.startswith('apple') and 'tty1' in l for l in log),
       'who: login noted the session in /var/run/utmp', log)
 check('st=1' in log, 'apple cannot create a file in /root (0700)', log)
 check(log[log.index('st=1') + 1:][:3] ==
@@ -305,6 +305,28 @@ check('passwd.lock' not in r.stdout and 'passwd.new' not in r.stdout and
       subprocess.run([A2M, 'fsck', saved], capture_output=True).returncode == 0,
       'no lock or temporary file left; fsck clean')
 sane(st, sc, 'users')
+
+# a warm respawn (a freed bank still holding the program, reused with no OPEN)
+# must still ask for x and still honour set-user-ID
+disk3 = os.path.join(W, 'warm.hdv')
+shutil.copyfile(IMAGE, disk3)
+saved3 = os.path.join(W, 'warm-after.hdv')
+st, sc = run(disk3, '--save', saved3, *typed(
+    ': >/tmp/ww; chmod 666 /tmp/ww; (chpasswd; echo c0=$?; su </dev/null; echo s0=$?) >>/tmp/ww 2>&1',
+    'login -f apple',
+    '(chpasswd apple warm; echo c1=$?) >>/tmp/ww 2>&1',
+    'su', 'root',
+    'id >>/tmp/ww; exit',
+    'exit',
+    'echo E""ND7'), '--until', 'END7')
+ww = guest_text(saved3, '/tmp/ww')
+check('c0=2' in ww, 'root runs chpasswd once (a usage error): its bank is kept', ww)
+check('c1=126' in ww, 'apple runs it again, warm: still refused (0700)', ww)
+check(any(l.startswith('uid=0(root)') for l in ww),
+      'su, run once by root and again by apple, warm: still root (set-user-ID)', ww)
+check(passwd_of(saved3, 'apple') == passwd_of(IMAGE, 'apple'),
+      'and the password apple tried to set was not set')
+sane(st, sc, 'warm respawn')
 
 # wrong passwords; the new one works; the old does not; chpasswd; the lock
 disk = saved
@@ -340,6 +362,163 @@ sane(st, sc, 'credtest')
 # the console is still root's msh, and nobody who is not root can run login
 st, sc = run(IMAGE, *steps('id'))
 check('uid=0(root) gid=0(root) groups=0(root)' in sc, 'boot: still root at msh', sc)
+
+
+print('sessions: per-terminal ^C, hangup, write and wall (A2-896)')
+
+
+def on_items(items):
+    """--on pairs: (trigger, keys) typed in order; '+0' is a settle after the last."""
+    args = []
+    for t, k in items:
+        args += ['--on', t, k if k == CTRL_C else k + '\\r']
+    return args
+
+
+def ps_rows(image, path):
+    """The process rows saved by `ps >PATH` in the guest: (pid, state, ppid, command)."""
+    rows = []
+    for l in guest_text(image, path):
+        f = l.split(None, 4)
+        if len(f) >= 5 and f[0].isdigit():
+            rows.append((int(f[0]), f[1], int(f[3]), f[4]))
+    return rows
+
+
+def has_cmd(rows, cmd):
+    return any(r[3] == cmd or r[3].endswith('/' + cmd) for r in rows)
+
+
+def show(rows):
+    return ['%3d %s %3d %s' % r for r in rows]
+
+
+# the kernel's session ids: fork and spawn hand them on, an orphan keeps its own,
+# and a hangup takes every member and leaves the table as it was
+st, sc = run(IMAGE, *steps('sesstest | grep -e FAIL -e checks'))
+check('sesstest: 11 checks, 0 failed' in lines_of(sc) and
+      not any(l.startswith('FAIL') for l in lines_of(sc)),
+      'sesstest: session ids through fork, spawn, orphaning, hangup', sc)
+sane(st, sc, 'sesstest')
+
+# ^C on one console stops that console's job and no other: a shell on tty2, a
+# sleep running on tty1 and another on tty2, a ^C typed on each in turn
+disk = os.path.join(W, 'vc.hdv')
+shutil.copyfile(IMAGE, disk)
+saved = os.path.join(W, 'vc-after.hdv')
+st, sc = run(disk, '--save', saved, *on_items([
+    (PROMPT, '(echo TTY2-RE""ADY; msh -i) </dev/tty2 >/dev/tty2 2>&1 &'),
+    ('+0', '(sleep 8; chvt 2) & sleep 3000'),                  # tty1's job; the glass moves
+    ('TTY2-READY', 'ps >/tmp/q0'),                              # tty2's shell is at its prompt
+    ('+0', 'sleep 3001'),
+    ('+0', CTRL_C),                                             # on tty2
+    ('+0', 'echo st=$? >/tmp/s1; ps >/tmp/q1; chvt 1'),
+    ('+0', CTRL_C),                                             # on tty1
+    ('+0', 'echo st=$? >/tmp/s2; ps >/tmp/q2; echo ZZ""DONE')]), '--until', 'ZZDONE')
+q0, q1, q2 = (ps_rows(saved, '/tmp/q%d' % i) for i in range(3))
+check(has_cmd(q0, 'sleep 3000') and not has_cmd(q0, 'sleep 3001'),
+      'tty2 shell is up; tty1 has its job', show(q0))
+check(has_cmd(q1, 'sleep 3000') and not has_cmd(q1, 'sleep 3001') and
+      guest_text(saved, '/tmp/s1')[0] not in ('st=0', ''),
+      '^C on tty2 stopped its sleep (status %s) and left the one on tty1' %
+      guest_text(saved, '/tmp/s1')[0], show(q1))
+check(not has_cmd(q2, 'sleep 3000') and has_cmd(q2, 'msh -i'),
+      '^C on tty1 stopped its sleep; the tty2 shell is still there', show(q2))
+sane(st, sc, 'two consoles')
+
+# a getty session on the serial line: ^C from the line stops its job only; a ^C
+# on the console stops nothing of it; then the line drops carrier
+disk = os.path.join(W, 'getty.hdv')
+shutil.copyfile(IMAGE, disk)
+saved = os.path.join(W, 'getty-after.hdv')
+ssc = os.path.join(W, 'ssc.out')
+st, sc = run(disk, '--save', saved, '--ssc', ssc, *(on_items([
+    (PROMPT, 'ps >/tmp/p0'),
+    ('+0', 'getty -1 -h &'),
+    ('+70000000', 'ps >/tmp/p1'),
+    ('+12000000', CTRL_C),
+    ('+0', 'ps >/tmp/p2'),
+    ('+90000000', 'ps >/tmp/p3'),
+    ('+50000000', 'ps >/tmp/p4'),
+    ('+12000000', 'ps >/tmp/p5; echo ZZ""DONE')]) + [
+    '--ssc-in', '+83000000', '\\r',
+    '--ssc-in', '+30000000', 'sleep 3000\\r',
+    '--ssc-in', '+70000000', '\\x03',
+    '--ssc-in', '+15000000', 'echo SER""OK; sleep 3002 &\\r',
+    '--ssc-in', '+15000000', 'echo BG""OK\\r',
+    '--ssc-in', '+40000000', '\\h',
+    '--until', 'ZZDONE']))
+wire = open(ssc, 'rb').read().decode('latin-1')
+p0, p1, p2, p3, p4, p5 = (ps_rows(saved, '/tmp/p%d' % i) for i in range(6))
+check('press Return' in wire and wire.count('msh$ ') >= 3 and 'SEROK' in wire and 'BGOK' in wire,
+      'the serial session: banner, prompt, ^C leaves the shell, it goes on', wire)
+check(has_cmd(p1, 'sleep 3000') and has_cmd(p1, 'msh -i') and
+      any(r[3].startswith('getty') for r in p1),
+      'the session\'s shell and job are there', show(p1))
+check(has_cmd(p2, 'sleep 3000'), 'a ^C on the console does not stop the serial job', show(p2))
+check(not has_cmd(p3, 'sleep 3000') and has_cmd(p3, 'msh -i') and has_cmd(p3, 'sleep 3002'),
+      'a ^C from the line stops the serial job; the shell stays; a background job runs', show(p3))
+check(len(p4) <= len(p0) + 1 and not has_cmd(p4, 'sleep 3002') and
+      not has_cmd(p4, 'msh -i') and not any(r[3].startswith('getty') for r in p4),
+      'carrier lost (-h): the session is hung up: shell, job and getty are gone', show(p4))
+check(len(p5) == len(p0) and all(r[1] != 'Z' for r in p5),
+      'and the process table is as it was before getty (%d rows, then %d)' % (len(p0), len(p5)), show(p5))
+sane(st, sc, 'getty session')
+
+# login on a console: what it leaves running when the shell exits is hung up
+disk = os.path.join(W, 'lg.hdv')
+shutil.copyfile(IMAGE, disk)
+saved = os.path.join(W, 'lg-after.hdv')
+st, sc = run(disk, '--save', saved, *on_items([
+    (PROMPT, 'ps >/tmp/r0'),
+    ('+0', 'login -f apple'),
+    ('+0', 'sleep 3003 &'),
+    ('+0', 'sleep 1'),
+    ('+0', 'exit'),
+    ('+0', 'sleep 2; ps >/tmp/r1; echo ZZ""DONE')]), '--until', 'ZZDONE')
+r0, r1 = ps_rows(saved, '/tmp/r0'), ps_rows(saved, '/tmp/r1')
+check(not has_cmd(r1, 'sleep 3003') and len(r1) <= len(r0) + 1,
+      'logout hangs up the background job login\'s session left (%d rows, was %d)' % (len(r1), len(r0)), show(r1))
+sane(st, sc, 'login logout')
+
+# write and wall between two consoles: apple logs in on tty2, root writes from tty1
+disk = os.path.join(W, 'wr.hdv')
+shutil.copyfile(IMAGE, disk)
+saved = os.path.join(W, 'wr-after.hdv')
+st, sc = run(disk, '--save', saved, *on_items([
+    (PROMPT, '(echo TTY2-RE""ADY; login -f apple) </dev/tty2 >/dev/tty2 2>&1 &'),
+    ('+0', 'who >/tmp/w1; echo "ping from root" | write apple; echo wr=$? >/tmp/w2'),
+    ('+0', 'wall everybody listen; echo wl=$? >>/tmp/w2'),
+    ('+0', 'echo hi | write nobody 2>/dev/null; echo wn=$? >>/tmp/w2'),
+    ('+0', 'chvt 2'),
+    ('TTY2-READY', 'echo ZZ""DONE')]), '--until', 'ZZDONE')
+w1, w2 = (guest_text(saved, '/tmp/w%d' % i) for i in (1, 2))
+check(any(l.startswith('apple') and 'tty2' in l for l in w1), 'who: apple on tty2', w1)
+check('wr=0' in w2 and 'wl=0' in w2 and 'wn=1' in w2,
+      'write and wall deliver; write to nobody is refused', w2)
+check(any('Message from root@tty1' in l for l in sc) and any('ping from root' in l for l in sc) and
+      any('everybody listen' in l for l in sc),
+      'what write and wall sent is on the tty2 screen', sc)
+sane(st, sc, 'write and wall')
+
+# mesg: apple's own session turns messages off (only root may write then), and on
+disk = os.path.join(W, 'mesg.hdv')
+shutil.copyfile(IMAGE, disk)
+saved = os.path.join(W, 'mesg-after.hdv')
+st, sc = run(disk, '--save', saved, *on_items([
+    (PROMPT, '(echo TTY2-RE""ADY; login -f apple) </dev/tty2 >/dev/tty2 2>&1 &'),
+    ('+0', 'chvt 2'),
+    ('TTY2-READY', 'mesg n; echo mesg=$? >/tmp/w3; echo hi | write apple 2>/tmp/w4; echo wd=$? >>/tmp/w3'),
+    ('+0', 'mesg y; echo mesg=$? >>/tmp/w3; echo self | write apple; echo wy=$? >>/tmp/w3'),
+    ('+0', 'echo ZZ""DONE')]), '--until', 'ZZDONE')
+w3, w4 = (guest_text(saved, '/tmp/w%d' % i) for i in (3, 4))
+check('mesg=1' in w3 and 'wd=1' in w3 and 'mesg=0' in w3 and 'wy=0' in w3,
+      'mesg n: apple\'s own write is refused; mesg y: it goes', w3)
+check(any('turned off' in l for l in w4), 'and says why', w4)
+rec = subprocess.run([A2M, 'cat', saved, '/var/run/utmp'], capture_output=True).stdout
+check(len(rec) >= 32 and rec[0] == 0xA2 and rec[30] == 0,
+      'the utmp flag is back to "messages allowed"')
+sane(st, sc, 'mesg')
 
 print('options and shutdown')
 st, sc = run(os.path.join(W, 'cols40.hdv'), '--until', PROMPT)

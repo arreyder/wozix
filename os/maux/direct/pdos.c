@@ -412,6 +412,16 @@ static NOINLINE uint32_t eof_of(void)
                                   : node.size;
 }
 
+/* The program in node is set-user-ID: its owner is who the child will be (K_SUID,
+ * which spawn takes for the caller's child). The group stays the caller's: a
+ * file's gid is its load address. */
+static NOINLINE void note_suid(void)
+{
+    pd_cout(KB_SUID, &caller, 1);
+    pd_cout(KB_SUID + 1, &node.uid, 2);
+    pd_cout(KB_SUID + 3, &mx_gid, 1);
+}
+
 static uint8_t do_open(void)
 {
     pd_fd_t *f;
@@ -440,12 +450,8 @@ static uint8_t do_open(void)
         f->flags = PD_F_DIR;
         f->nfiles = count_files(&node);
     }
-    if (run && node.mode & 04000) {     /* set-user-ID: K_SUID. The group stays the
-                                         * caller's: a file's gid is its load address */
-        pd_cout(KB_SUID, &caller, 1);
-        pd_cout(KB_SUID + 1, &node.uid, 2);
-        pd_cout(KB_SUID + 3, &mx_gid, 1);
-    }
+    if (run && node.mode & 04000)
+        note_suid();
     i++;
     return reply(5, &i, 1);
 }
@@ -678,10 +684,17 @@ static uint8_t do_set_info(void)
 /* GET_FILE_INFO: parms +3 .. +17 */
 static uint8_t do_get_info(void)
 {
-    uint8_t e = named(1, 0);
+    uint8_t e, run = 0;
 
+    /* the kernel's own look at a program it is about to run (the loader's, or
+     * the warm-spawn probe that reuses a bank and never opens the file): ask
+     * for x, and note a set-user-ID owner, as the open would */
+    pd_cin(&run, KB_XGFI, 1);
+    e = named(1, run ? 1 : 0);
     if (e)
         return e;
+    if (run && node.mode & 04000)
+        note_suid();
     clear(arg, 15);
     arg[0] = access_of(&node);
     arg[1] = type_of(&node);

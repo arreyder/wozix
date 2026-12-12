@@ -92,6 +92,8 @@ pid_t getppid(void);
 uid_t getuid(void);
 int setuid(uid_t uid);                /* A2-893: root, or one's own */
 int setgid(gid_t gid);
+pid_t setsid(void);                   /* A2-896: the direct-boot kernel only */
+pid_t getsid(pid_t pid);
 uid_t geteuid(void);
 gid_t getgid(void);
 gid_t getegid(void);

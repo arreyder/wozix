@@ -14,9 +14,11 @@
 
 #include "pwdb.h"
 
-int main(int argc, char **argv)
+static char one[PW_MAXLEN + 2], two[PW_MAXLEN + 2];
+
+static int change(int argc, char **argv)
 {
-    char one[PW_MAXLEN + 2], two[PW_MAXLEN + 2], field[PW_FIELD], salt[5];
+    char field[PW_FIELD], salt[5];
     struct maux_tickinfo ti;
     const char *pass = argc > 2 ? argv[2] : 0;
     unsigned long v;
@@ -62,4 +64,13 @@ int main(int argc, char **argv)
         return 1;
     }
     return 0;
+}
+
+int main(int argc, char **argv)
+{
+    int r = change(argc, argv);
+
+    pw_wipe(one, sizeof one);
+    pw_wipe(two, sizeof two);
+    return r;
 }

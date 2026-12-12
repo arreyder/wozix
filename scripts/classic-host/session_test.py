@@ -44,7 +44,8 @@ subprocess.run(['gcc', '-std=gnu99', '-O1', '-DMSH_HOST', '-I',
                 os.path.join(ROOT, 'apps/maux'), '-o', msh,
                 os.path.join(ROOT, 'apps/maux/msh.c')], check=True,
                stderr=subprocess.DEVNULL)
-cc(getty, 'apps/maux/getty.c', '-DTTY_PATH="%s"' % os.ttyname(slave))
+cc(getty, 'apps/maux/getty.c', '-DTTY_PATH="%s"' % os.ttyname(slave),
+   '-DSESS_HOST', '-DSESS_SPINE_EXTRA=1')
 cc(stty, 'apps/maux/stty.c')
 env = dict(os.environ, A2_SHELL=os.path.join(HERE, 'maux_text.py'),
            A2_MSH_HOST=msh, A2_REGS=REGS, USER='owner')
@@ -145,6 +146,54 @@ finally:
         g.kill()
 check(not records(), 'SIGTERM removes the record')
 check(open(REGS).read().split() == ['AA', '55', '6B', '3F'], '19200 7e1')
+
+print('getty: ^C from the line, and hanging up a session with a job in it')
+
+
+def session_members(sid):
+    """Command lines of the live processes in session sid (getty's pid)."""
+    out = subprocess.run(['ps', '-eo', 'pid=,sid=,stat=,args='],
+                         capture_output=True, text=True).stdout
+    found = []
+    for line in out.splitlines():
+        f = line.split(None, 3)
+        if len(f) == 4 and f[1] == str(sid) and 'Z' not in f[2]:
+            found.append(f[3])
+    return found
+
+
+wire.clear()
+mark = 0
+g = start('9600')
+try:
+    check(expect(b'press Return\r\n'), 'banner')
+    send(b'\r')
+    check(expect(b'msh$ '), 'prompt')
+    send(b'sleep 31\r')
+    time.sleep(0.5)
+    check(any(m == 'sleep 31' for m in session_members(g.pid)), 'the job is in getty\'s session')
+    send(b'\x03')
+    check(expect(b'msh$ ', 10), '^C stops the job and the shell prompts again')
+    check(g.poll() is None, 'and getty is still there')
+    check(not any(m == 'sleep 31' for m in session_members(g.pid)), 'the job is gone')
+    send(b'echo alive\r')
+    check(expect(b'alive\r\nmsh$ '), 'the session goes on')
+    send(b'sleep 41 &\r')
+    check(expect(b'msh$ '), 'a background job')
+    time.sleep(0.3)
+    check(any(m == 'sleep 41' for m in session_members(g.pid)), 'it is running, in the session')
+    g.send_signal(signal.SIGTERM)
+    check(g.wait(15) == 0, 'SIGTERM ends getty')
+    time.sleep(0.5)
+    left = [m for m in session_members(g.pid) if m.startswith('sleep')]
+    check(not left, 'the session was hung up: the background job is gone (%s)' % left)
+finally:
+    if g.poll() is None:
+        g.kill()
+    try:
+        os.killpg(g.pid, signal.SIGKILL)       # what is left of the session, if anything
+    except OSError:
+        pass
 
 print('getty: a line the network holds')
 g = start('-1', A2_CMD='09', A2_CTL='1E')

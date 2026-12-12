@@ -6,8 +6,10 @@
  * terminal), checks it against /etc/passwd, and, as root, drops to the user's
  * gid and uid, goes to the home directory and runs the login shell with
  * HOME, USER, LOGNAME, SHELL and PATH set. When the shell ends so does login.
- * The session is noted in /var/run/utmp for who and w. Three tries, then it
- * gives up. -f (no password) is for the script that already knows who it is.
+ * The session is noted in /var/run/utmp (as the console it is typed at, tty1-tty4) for who and w. Three tries, then it
+ * gives up. Unless getty started it (it is in getty's session already), login
+ * leads a session of its own (A2-896): when the shell ends, what it left
+ * running -- a job in the background -- gets SIGHUP, then SIGKILL. -f (no password) is for the script that already knows who it is.
  *
  * Only root can drop to another user, so login is installed 0700, root's:
  * getty starts it (getty -l) and root types it at the console. Boot still goes
@@ -20,15 +22,20 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <kstat.h>
 #include <maux.h>
 #include <tinyfmt.h>
 
 #include "pwdb.h"
+#include "session.h"
+#include "ttyname.h"
 #include "utmp.h"
 
 static char env_home[64], env_user[40], env_logname[40], env_shell[44];
 static char env_path[] = "PATH=/bin";
 static char *envp[7];
+
+static sess_id_t sid;                   /* the session login leads, 0 if getty does */
 
 static int run_shell(const struct pwdb_ent *e)
 {
@@ -66,6 +73,8 @@ static int run_shell(const struct pwdb_ent *e)
     }
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
         maux_sigdispatch();
+    if (sid)
+        sess_hangup(sid, (sess_id_t)getpid());
     return (status >> 8) & 0xFF;
 }
 
@@ -79,7 +88,9 @@ static void note_session(const struct pwdb_ent *e, const char *line)
     memset(&u, 0, sizeof u);
     u.type = UT_USER;
     u.pid = (unsigned char)getpid();
-    u.getty = 0;
+    /* the session id, which is who `mesg` and `write` know a session by:
+     * getty's if getty started login, else login's own pid (run_shell starts it) */
+    u.getty = (unsigned char)(getsid(getpid()) ? getsid(getpid()) : getpid());
     strncpy(u.line, line, UT_LINE - 1);
     strncpy(u.user, e->name, UT_NAME - 1);
     now = time(0);
@@ -91,14 +102,16 @@ int main(int argc, char **argv)
 {
     static struct pwdb_ent e;
     char name[24], pass[PW_MAXLEN + 2];
-    const char *line = "tty0", *want = 0;
-    int i, force = 0, tries, known;
+    char ttybuf[8];
+    const char *line = "tty1", *want = 0;
+    int i, force = 0, tries, known, lopt = 0;
 
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-f")) {
             force = 1;
         } else if (!strcmp(argv[i], "-l") && i + 1 < argc) {
             line = argv[++i];
+            lopt = 1;
         } else if (argv[i][0] != '-' && !want) {
             want = argv[i];
         } else {
@@ -110,6 +123,9 @@ int main(int argc, char **argv)
         tf_puts(2, "login: only root can log anyone in\n");
         return 1;
     }
+    tty_of_fd(0, ttybuf);                       /* the console it is typed at */
+    if (ttybuf[0] != '?' && line[0] == 't' && !lopt)
+        line = ttybuf;
     for (tries = 0; tries < 3; tries++) {
         if (want && !tries) {
             strncpy(name, want, sizeof name - 1);
@@ -130,9 +146,13 @@ int main(int argc, char **argv)
             tf_nl(1);
         }
         if (known && (force || pw_check(e.hash, pass))) {
+            pw_wipe(pass, sizeof pass);
             note_session(&e, line);
+            if (!getsid(getpid()))      /* not in getty's: a session of its own */
+                sid = (sess_id_t)(setsid() > 0 ? getpid() : 0);
             return run_shell(&e);
         }
+        pw_wipe(pass, sizeof pass);
         sleep(1);
         tf_puts(1, "Login incorrect\n");
     }

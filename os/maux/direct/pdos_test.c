@@ -474,6 +474,18 @@ static void check_perms(void)
           "perm: the loader reads without r (%u)", done);
     byref(0xCC, 1, ref);
     CHECK(opn("/pub/x", 1) == -0x4E, "perm: but nobody else reads it");
+    /* the kernel's look at a program (the loader's, and the warm-spawn probe that
+     * never opens the file): the same x, the same set-user-ID note */
+    mainm[KB_XGFI] = 1;
+    memset(mainm + KB_SUID, 0xEE, 4);
+    CHECK(gfi("/pub/f") == 0x4E, "perm: a look at a program asks for x");
+    CHECK(gfi("/pub/x") == 0 && mainm[KB_SUID] == 0xEE, "perm: x for other: ok, no note");
+    CHECK(gfi("/pub/su") == 0 && mainm[KB_SUID] == CAROL && mainm[KB_SUID + 1] == 0 &&
+          mainm[KB_SUID + 3] == 200, "perm: set-user-ID is noted by the look too");
+    mainm[KB_XGFI] = 0;
+    memset(mainm + KB_SUID, 0xEE, 4);
+    CHECK(gfi("/pub/f") == 0 && gfi("/pub/su") == 0 && mainm[KB_SUID] == 0xEE,
+          "perm: an ordinary stat asks for neither");
     memset(mainm + KB_SUID, 0xEE, 4);
     CHECK((ref = run("/pub/x")) >= 1 && mainm[KB_SUID] == 0xEE,
           "perm: a plain program leaves K_SUID alone");

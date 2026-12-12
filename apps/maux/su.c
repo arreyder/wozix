@@ -43,10 +43,12 @@ int main(int argc, char **argv)
         return 1;
     tf_nl(1);
     if (pwdb_load() || pwdb_find(who, &e) || !pw_check(e.hash, pass)) {
+        pw_wipe(pass, sizeof pass);
         sleep(1);
         tf_puts(2, "su: Authentication failure\n");
         return 1;
     }
+    pw_wipe(pass, sizeof pass);
     if (setgid((gid_t)e.gid) || setuid((uid_t)e.uid)) {
         tf_puts(2, "su: cannot change to that user\n");
         return 1;

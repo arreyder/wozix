@@ -16,6 +16,10 @@
  *     --mockingboard    a 6522 timer 1 in slot 4, and the //e ROM's IRQ entry
  *     --ssc FILE        a Super Serial Card in slot 2: what is sent goes to
  *                       FILE; COMMAND and CONTROL are printed (STATE line)
+ *     --ssc-in WHEN BYTES  (up to 8) send BYTES to the SSC's receiver when WHEN
+ *                       shows on the screen, or +N cycles after the last
+ *                       input to it; \r \n \e \t \b \xHH as for --on, and
+ *                       \h drops the carrier (DCD), \H puts it back
  *     --poison ADDR LEN fill main memory with $00 when the first keys are
  *                       typed: code that was meant to be discarded
  *     --dump FILE       write main $0000-$BFFF there when stopping
@@ -78,6 +82,9 @@ static FILE *blklog;                    /* --blocks FILE: "r|w block" per card c
 static unsigned long block_cycles;      /* --block-cycles N: what a card call costs */
 static unsigned long long card_cycles;  /* ... added up, not run */
 static uint8_t ssc_cmd, ssc_ctl;
+static uint8_t sscq[256];               /* --ssc-in: what the receiver holds */
+static unsigned sscqh, sscqt;
+static bool dcd_lost;
 static uint8_t via_read(uint16_t a);
 static void via_write(uint16_t a, uint8_t v);
 static VrEmu6502 *cpu;
@@ -153,8 +160,9 @@ static uint8_t switches(uint16_t a)
     }
     if (a == 0xC0F3)
         return sp_err;
-    if (ssc && a == 0xC0A9)
-        return 0x10;                    /* transmitter empty, nothing in */
+    if (ssc && a == 0xC0A9)             /* transmitter empty; a byte in; no carrier */
+        return (uint8_t)(0x10 | (sscqh != sscqt ? 0x08 : 0) |
+                         (dcd_lost ? 0x20 : 0));
     return 0;
 }
 
@@ -162,6 +170,8 @@ static uint8_t rd(uint16_t a, bool dbg)
 {
     if (a < 0xC000)
         return *cell(a, false);
+    if (a == 0xC0A8 && ssc && !dbg)     /* the receiver's data register */
+        return sscqh != sscqt ? sscq[sscqh++ % 256] : 0;
     if (a < 0xC100)
         return dbg ? 0 : switches(a);
     if (mockingboard && a >= 0xC400 && a < 0xC410)
@@ -369,6 +379,9 @@ int main(int argc, char **argv)
     uint8_t was_sp = 0xFF;
     bool was_zp = false, pushed = false;
     int nonk = 0, next = 0, i, nmos = 0, rebooted = 0;
+    const char *sscon[8][2];
+    int sscnonk = 0, sscnext = 0;
+    unsigned long long ssc_typed_at = 0;
     unsigned long long limit = 80000000ULL;
     char s[24][81];
 
@@ -396,6 +409,9 @@ int main(int argc, char **argv)
             watch = strtol(argv[++i], NULL, 0);
         } else if (!strcmp(argv[i], "--ssc") && i + 1 < argc) {
             ssc = fopen(argv[++i], "wb");
+        } else if (!strcmp(argv[i], "--ssc-in") && i + 2 < argc && sscnonk < 8) {
+            sscon[sscnonk][0] = argv[++i];
+            sscon[sscnonk++][1] = argv[++i];
         } else if (!strcmp(argv[i], "--poison") && i + 2 < argc) {
             poison = strtol(argv[++i], NULL, 0);
             poisonlen = strtol(argv[++i], NULL, 0);
@@ -557,6 +573,35 @@ int main(int argc, char **argv)
             continue;
         if (khead != ktail || !strobe_clear)
             typed_at = cycles;
+        if (sscnext < sscnonk && sscqh == sscqt &&
+            (sscon[sscnext][0][0] == '+'
+                 ? cycles - ssc_typed_at >= strtoull(sscon[sscnext][0] + 1, NULL, 0)
+                 : shows(sscon[sscnext][0]))) {
+            const char *k = sscon[sscnext++][1];
+
+            ssc_typed_at = cycles;
+            for (; *k; k++) {
+                int c = *k;
+
+                if (c == '\\' && k[1]) {
+                    k++;
+                    if (*k == 'h' || *k == 'H') {
+                        dcd_lost = *k == 'h';
+                        continue;
+                    }
+                    if (*k == 'x' && k[1] && k[2]) {
+                        char hex[3] = { k[1], k[2], 0 };
+
+                        c = (int)strtol(hex, NULL, 16);
+                        k += 2;
+                    } else {
+                        c = *k == 'r' ? 13 : *k == 'n' ? 10 : *k == 'e' ? 27 :
+                            *k == 'b' ? 8 : *k == 't' ? 9 : *k;
+                    }
+                }
+                sscq[sscqt++ % 256] = (uint8_t)c;
+            }
+        }
         if (next < nonk && khead == ktail && strobe_clear &&
             cycles - typed_at >= (next ? settle : 0) &&
             (on[next][0][0] == '+'          /* "+N": N cycles later */

@@ -3,10 +3,15 @@
 around a host build of msh. Input: bit 7 cleared, CR becomes LF. Output:
 LF becomes CR, bit 7 set."""
 import os
+import signal
 import subprocess
 import sys
 import threading
 
+# a ^C from getty (A2-896) reaches every process of the session; the shell
+# catches it, as msh does, and this wrapper must not die of it. A handler,
+# not SIG_IGN: the host msh and its jobs are started with the default.
+signal.signal(signal.SIGINT, lambda *args: None)
 shell = subprocess.Popen([os.environ['A2_MSH_HOST']] + sys.argv[1:],
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, bufsize=0)

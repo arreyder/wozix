@@ -33,6 +33,7 @@ struct utmp_ent {
     char line[UT_LINE];             /* "ttya0", NUL padded */
     char user[UT_NAME];
     unsigned long login;            /* seconds since 1970; 0 = no clock */
+    unsigned char nomsg;            /* mesg n: write and wall leave it alone (A2-896) */
 };
 
 static void ut_encode(const struct utmp_ent *e, unsigned char *r)
@@ -48,6 +49,7 @@ static void ut_encode(const struct utmp_ent *e, unsigned char *r)
     memcpy(r + 4 + UT_LINE, e->user, UT_NAME);
     for (i = 0; i < 4; i++)
         r[26 + i] = (unsigned char)(e->login >> (8 * i));
+    r[30] = e->nomsg;
 }
 
 /* 0 for a record that holds a session, -1 for anything else. */
@@ -64,12 +66,13 @@ static int ut_decode(const unsigned char *r, struct utmp_ent *e)
     e->user[UT_NAME - 1] = 0;
     e->login = (unsigned long)r[26] | ((unsigned long)r[27] << 8) |
                ((unsigned long)r[28] << 16) | ((unsigned long)r[29] << 24);
+    e->nomsg = r[30] == 1;
     return 0;
 }
 
 /* The records in `path`, at most max. 0 for an empty or unreadable file;
  * -1 only when it cannot be opened. A short tail is ignored. */
-static int ut_read(const char *path, struct utmp_ent *out, int max)
+static __attribute__((noinline)) int ut_read(const char *path, struct utmp_ent *out, int max)
 {
     unsigned char r[UT_SIZE];
     int fd = open(path, O_RDONLY);
@@ -94,7 +97,7 @@ static int ut_read(const char *path, struct utmp_ent *out, int max)
 
 /* The records of the first utmp that has any: 0 if the files are empty,
  * -1 if there is none. */
-static int ut_read_any(struct utmp_ent *out, int max)
+static __attribute__((noinline)) int ut_read_any(struct utmp_ent *out, int max)
 {
     int i, n, found = -1;
 

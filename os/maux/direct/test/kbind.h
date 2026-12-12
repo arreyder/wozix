@@ -6,3 +6,4 @@
 #define KB_LOADER  0x2E83U
 #define KB_OFTF_RO 0x80U
 #define KB_OFTF_AP 0x20U
+#define KB_XGFI    0x7ED6U

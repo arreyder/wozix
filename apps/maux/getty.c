@@ -1,12 +1,14 @@
 /* getty -- a login shell on the serial line (A2-876).
  *
- *   getty [-1] [-F] [-l] [-s slot] [BAUD [FRAMING]]      default 9600 8n1
+ *   getty [-1] [-F] [-l] [-h] [-s slot] [BAUD [FRAMING]]      default 9600 8n1
  *
  *   -1  one session, then exit (the default waits for the next one)
  *   -F  take the line even if netd or pppnetd is receiving on it
  *   -l  run /bin/login, which asks who you are, instead of going straight to
  *       a root msh (A2-893). login cannot hide the password from a terminal
  *       that echoes locally, and the line is not a terminal to it
+ *   -h  the session also ends when the line drops carrier (DCD, status bit 5
+ *       of the 6551), as a modem hangs up; not every cable carries it
  *
  * Programs the Super Serial Card, waits for Return, then runs `msh -i` and
  * relays between it and /dev/ttya0. msh is given pipes, not the port:
@@ -15,8 +17,18 @@
  * would not be interactive on it. The session is recorded in utmp for who
  * and w. ^D at an empty prompt, or `exit`, ends the session.
  *
- * Limits: no ^C or ^Z from the line (the kernel raises them for console
- * keys only), and a program reading stdin cannot be given end-of-file. */
+ * Sessions (A2-896): getty starts a session of its own (setsid), so every
+ * process the shell makes, orphans included, is its to find. ^C from the line
+ * is SIGINT to the session's jobs -- every member but getty and the shells that
+ * read the line (msh, or login and the user's shell): the shell stays and
+ * prompts again, a job dies, and so does a background job (there is no job
+ * table to ask). When the session ends -- the shell exits, ^D, a signal to
+ * getty, -h and the carrier gone -- whatever is left in it gets SIGHUP, then
+ * SIGKILL, so a dropped line leaves no process and no bank behind. It also
+ * ends when the shell is gone but a background job still holds its output.
+ *
+ * Limits: no ^Z from the line, an interrupted line is not cleared in the
+ * shell, and a program reading stdin cannot be given end-of-file. */
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -26,10 +38,12 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <kstat.h>
 #include <maux.h>
 #include <tinyfmt.h>
 
 #include "getty_core.h"
+#include "session.h"
 #include "ssc_core.h"
 #include "ssc_slot.h"
 #include "utmp.h"
@@ -38,10 +52,19 @@
 #define TTY_PATH "/dev/ttya0"
 #endif
 #define TTY_NAME "ttya0"
+#ifndef SESS_SPINE_EXTRA                /* the host tests put a wrapper above msh */
+#define SESS_SPINE_EXTRA 0
+#endif
 
 static volatile unsigned char stop;
 static unsigned char use_login;         /* -l */
+static unsigned char watch_carrier;     /* -h */
+static sess_id_t sid;                   /* the session getty leads, 0 for none */
+static sess_id_t top;                   /* what getty started in it: msh or login */
+static volatile unsigned char *sscreg;  /* the card's registers */
 static struct gt_state gt;
+
+#define SSC_STATUS_DCD 0x20             /* 6551 status bit 5: no carrier */
 
 static void on_stop(int sig)
 {
@@ -51,7 +74,7 @@ static void on_stop(int sig)
 
 static void usage(void)
 {
-    tf_puts(2, "usage: getty [-1] [-F] [-l] [-s slot] [BAUD [FRAMING]]\n");
+    tf_puts(2, "usage: getty [-1] [-F] [-l] [-h] [-s slot] [BAUD [FRAMING]]\n");
 }
 
 static int write_all(int fd, const unsigned char *p, unsigned n)
@@ -128,21 +151,51 @@ static int start_shell(int in, int out)
     return pid;
 }
 
-/* Relay until the shell's output closes or we are told to stop. */
-static void relay(int tty, int to_shell, int from_shell)
+/* The line's ^C (0x03) taken out of the keys: each one is SIGINT to the
+ * session. The count of what is left is returned. */
+static int take_interrupts(unsigned char *key, int n)
+{
+    int i, k = 0;
+
+    for (i = 0; i < n; i++) {
+        if (key[i] == 0x03 && sid)
+            sess_interrupt(sid, (sess_id_t)getpid(), top,
+                           (use_login ? 1 : 0) + SESS_SPINE_EXTRA);
+        else
+            key[k++] = key[i];
+    }
+    return k;
+}
+
+/* Relay until the shell's output closes, the shell is gone, the carrier
+ * drops (-h) or we are told to stop. A second a poll is a look at the shell
+ * (a background job can hold the pipe open after it has gone) and at DCD. */
+static void relay(int tty, int to_shell, int from_shell, int pid, int *status,
+                  int *reaped)
 {
     static unsigned char in[64], out[128], key[32];
     unsigned char both = (unsigned char)(MAUX_POLL_FD(tty) |
                                          MAUX_POLL_FD(from_shell));
+    struct maux_tickinfo ti;
 
     while (!stop) {
-        int ready = maux_poll(both, 0);
+        unsigned long deadline = maux_tick(&ti) ? 0 : ti.ticks + 60;
+        int ready = maux_poll(both, deadline);
         int n;
 
         if (ready < 0) {
             if (errno != EINTR)
                 return;
             continue;               /* poll has run the handler */
+        }
+        if (!ready) {
+            if (waitpid(pid, status, WNOHANG) == pid) {
+                *reaped = 1;
+                return;
+            }
+            if (watch_carrier && sscreg && (sscreg[1] & SSC_STATUS_DCD))
+                return;
+            continue;
         }
         if (ready & MAUX_POLL_FD(from_shell)) {
             n = (int)read(from_shell, in, sizeof in);
@@ -154,6 +207,7 @@ static void relay(int tty, int to_shell, int from_shell)
         if (ready & MAUX_POLL_FD(tty)) {
             n = (int)read(tty, key, sizeof key);
             if (n > 0) {
+                n = take_interrupts(key, n);
                 n = (int)gt_from_line(&gt, key, (unsigned)n, key);
                 if (n)
                     write_all(to_shell, key, (unsigned)n);
@@ -164,7 +218,7 @@ static void relay(int tty, int to_shell, int from_shell)
 
 static void session(int tty)
 {
-    int in[2], out[2], pid, status;
+    int in[2], out[2], pid, status = 0, reaped = 0;
     struct utmp_ent e;
     const char *user, *path;
     time_t now;
@@ -180,6 +234,7 @@ static void session(int tty)
         return;
     }
     pid = start_shell(in[0], out[1]);
+    top = (sess_id_t)pid;
     close(in[0]);                       /* the shell has its own copies */
     close(out[1]);
     if (pid < 0) {
@@ -202,13 +257,15 @@ static void session(int tty)
     if (!path)
         tf_puts(2, "getty: cannot write utmp\n");
 
-    relay(tty, in[1], out[0]);
+    relay(tty, in[1], out[0], pid, &status, &reaped);
 
     close(in[1]);                       /* end of input ends the shell */
     close(out[0]);
-    if (stop)
+    if (sid)                            /* the shell, and what it left running */
+        sess_hangup(sid, (sess_id_t)getpid());
+    else if (stop)
         kill(pid, SIGHUP);
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+    while (!reaped && waitpid(pid, &status, 0) < 0 && errno == EINTR)
         maux_sigdispatch();
     if (path)
         ut_update(path, TTY_NAME, 0);
@@ -218,7 +275,7 @@ int main(int argc, char **argv)
 {
     struct ssc_line line;
     volatile unsigned char *reg;
-    int i, slot = 0, once = 0, force = 0, code, tty;
+    int i, slot = 0, once = 0, force = 0, code, tty, made;
     char banner[48];
 
     line.baud = 9600;
@@ -232,6 +289,8 @@ int main(int argc, char **argv)
             force = 1;
         } else if (!strcmp(argv[i], "-l")) {
             use_login = 1;
+        } else if (!strcmp(argv[i], "-h")) {
+            watch_carrier = 1;
         } else if (!strcmp(argv[i], "-s") && i + 1 < argc &&
                    argv[i + 1][0] >= '1' && argv[i + 1][0] <= '7' &&
                    !argv[i + 1][1]) {
@@ -261,6 +320,7 @@ int main(int argc, char **argv)
         return 1;
     }
     reg = ssc_registers(slot);
+    sscreg = reg;
     if (!force && ssc_owned_by_network(reg[SSC_REG_COMMAND])) {
         tf_puts(2, "getty: netd or pppnetd holds the line (-F takes it)\n");
         return 1;
@@ -277,6 +337,8 @@ int main(int argc, char **argv)
     signal(SIGTERM, on_stop);
     signal(SIGHUP, on_stop);
     signal(SIGINT, on_stop);
+    made = setsid();                    /* a session of getty's own (A2-896) */
+    sid = made > 0 ? (sess_id_t)made : 0;
 
     strcpy(banner, "\r\nmaux " TTY_NAME " -- press Return\r\n");
     while (!stop) {

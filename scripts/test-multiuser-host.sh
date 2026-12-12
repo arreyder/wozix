@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# test-multiuser-host.sh -- A2-893, HOST: the password hash in C against the
-# Python one that seeds the card, and pwdb.h's reading and atomic update.
+# test-multiuser-host.sh -- A2-893/A2-896, HOST: the password hash in C against the
+# Python one that seeds the card, pwdb.h's reading and atomic update, and the
+# session and message cores (which processes a ^C or a hangup reaches; write, wall).
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
@@ -40,4 +41,6 @@ done
 echo "pwhash: C and Python agree on $n values"
 mkdir "$W/d"
 "$W/db" "$W/d"
+gcc $CFLAGS -o "$W/sess" apps/maux/sess_host_test.c
+"$W/sess"
 echo "test-multiuser-host: PASS"

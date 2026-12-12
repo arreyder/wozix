@@ -93,6 +93,33 @@ int setuid(uid_t uid)
     return e ? maux_fail(e) : 0;
 }
 
+/* A2-896: sessions. A process belongs to the session whose leader's pid it
+ * carries (0 = none); spawn and fork hand it on, and it stays with a process
+ * init has adopted, so a getty or login can find every process of a session
+ * it ends. setsid starts a session with the caller as its leader. */
+pid_t setsid(void)
+{
+    unsigned char parm[3];
+    unsigned r;
+
+    parm[0] = 5;
+    parm[1] = parm[2] = 0;
+    r = maux_syscall_a(SYS_CRED, parm);
+    return r & 0x100 ? maux_fail((unsigned char)r) : (pid_t)(r & 0xFF);
+}
+
+pid_t getsid(pid_t pid)
+{
+    unsigned char parm[3];
+    unsigned r;
+
+    parm[0] = 6;
+    parm[1] = (unsigned char)pid;
+    parm[2] = 0;
+    r = maux_syscall_a(SYS_CRED, parm);
+    return r & 0x100 ? maux_fail((unsigned char)r) : (pid_t)(r & 0xFF);
+}
+
 int setgid(gid_t gid)
 {
     unsigned char parm[3], e;

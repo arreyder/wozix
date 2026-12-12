@@ -32,7 +32,7 @@ export GOFLAGS="${GOFLAGS:--buildvcs=false}"
 # the playground card's tool set is the one list of "all the tools"
 TOOLS=$(sed -n 's/^TOOLS="\(.*\)"$/\1/p' scripts/build-playground-card.sh)
 [ "$(echo $TOOLS | wc -w)" -ge 83 ] || { echo "no tool list" >&2; exit 1; }
-CLASSIC="stty mem peek poke getty who w login su passwd chpasswd credtest"
+CLASSIC="stty mem peek poke getty who w login su passwd chpasswd credtest sesstest write wall mesg"
 W="$ROOT/build/workstation"
 rm -rf "$W"
 mkdir -p "$W/tools" "$W/etc" "$ROOT/build/disks"
@@ -112,6 +112,7 @@ A2M="$ROOT/build/tools/a2minix"
 "$A2M" chmod "$OUT" /home/apple 0755
 "$A2M" chmod "$OUT" /bin/su 4755
 "$A2M" chmod "$OUT" /bin/passwd 4755
+"$A2M" chmod "$OUT" /bin/mesg 4755
 "$A2M" chmod "$OUT" /bin/login 0700
 "$A2M" chmod "$OUT" /bin/chpasswd 0700
 for t in bye shutdown mount umount fsck; do "$A2M" chmod "$OUT" /bin/$t 0700; done

@@ -26,7 +26,7 @@ inodes; `lseek` is `SET_MARK`; paths are Minix paths from `/`.
 | `pdos.c`, `pdos.h` | the calls, on `minix_ro`/`minix_rw` (host-testable) |
 | `b59_direct.c` | the bank-59 entry |
 | `direct.s` | `$BF00` glue, reboot, interrupt gap; run-once `__init` and boot messages |
-| `kernel/` | maux patches, applied to a private copy of the patched tree: `0001` boot without ProDOS, `0002` `SYS_POLL` on the console keyboard, `0003` a killed process closes its pipes, `0004` `^C` stops a program that is still loading, `0005` `COPYOUT_ENTRY` copies four bytes a round, `0006` a uid and gid for every process, `SYS_CRED`, and `kill` between users only for root |
+| `kernel/` | maux patches, applied to a private copy of the patched tree: `0001` boot without ProDOS, `0002` `SYS_POLL` on the console keyboard, `0003` a killed process closes its pipes, `0004` `^C` stops a program that is still loading, `0005` `COPYOUT_ENTRY` copies four bytes a round, `0006` a uid and gid for every process, `SYS_CRED`, and `kill` between users only for root, `0007` a session id for every process, and the x bit asked of a warm spawn |
 | `vfs/` | fixes and speedups to the pinned Minix VFS, for this build only: `0001`-`0002` fixes, `0003` free counts a byte at a time, `0004` 128-byte bank copies, `0005` `mx_copy` in assembly, `0006` `mx_read` once a zone, `0007` directories walked in the cached zone, `0008` a write counter for `pdos.c`'s remembered path, `0009` the free count, directory scan and name copy in assembly, `0010` `mx_perm`: rwx, search, sticky and the owner of what is created |
 
 ## The workstation card (A2-882)
@@ -209,3 +209,68 @@ serial line. `credtest` runs the permission matrix on the card as three users.
 - The `rename` over `/etc/passwd` removes the old name before the new one
   appears (library `mx_rename`): a power cut in that instant leaves no
   `/etc/passwd`, with `/etc/passwd.new` complete.
+
+## Terminals, sessions, hangup, write and wall (A2-896)
+
+**Per-terminal `^C`.** The kernel already kept a foreground job per console
+(`VC_FGJOB[console]`, `SYS_TCSETFG`): `^C` typed on one of `tty1`-`tty4` stops
+that console's job and no other. A2-896 tests it (a shell on `tty2` started with
+`msh -i </dev/tty2 >/dev/tty2`, a `sleep` on each console, `^C` on each in turn).
+A serial line has no console and no `SYS_TCSETFG`, so **getty** does it: it asks
+for a **session** (below), and a `^C` (0x03) from the line is SIGINT to the
+session's jobs (every member but getty and the shells that read the line: msh,
+or login and the user's shell). `^C` on the console touches nothing of a getty
+session and the reverse. Background jobs die with a `^C` (there is no job
+table to ask); an interrupted half-typed line stays in the shell; no `^Z`.
+
+**Sessions (kernel patch 0007).** The spare byte 6 of each pid's signal row
+(`SIG_TBL`) holds a session id, the pid of the process that started it: spawn
+and fork copy it, `SYS_CRED` op 5 (`setsid()`) starts one with the caller as
+leader, op 6 (`getsid(pid)`) reads any pid's. A process init adopts keeps it,
+so a leader that has exited, or a shell that `exit`ed with a job running,
+does not hide the rest. getty leads a session of its own; login leads one
+unless getty started it.
+
+**`SIGHUP` on disconnect.** When a getty session ends -- the shell exits, `^D`,
+getty is signalled, or with `-h` the 6551's DCD (status bit 5) shows the carrier
+gone -- everything left in the session gets SIGHUP, a few seconds to go, then
+SIGKILL; init reaps them (it already adopts and reaps), so no process, bank or
+slot is left. The session also ends when the shell has gone but a background
+job still holds its output pipe (getty looks every second). login does the same
+at logout for what the user's shell left running. `sesstest` runs it on the card:
+fork and spawn children, an orphan found by its session after init adopted it,
+SIGHUP, and no slot of the session left, zombies included.
+
+**`write`, `wall`, `mesg`.** `write user [tty]` sends what is typed on standard
+input to the user's terminal; `wall [message]` to every live session in
+`/var/run/utmp` and to each console with no session on it; `mesg [y|n]` turns
+messages off for the caller's own session, in the record's byte 30 (so `mesg`
+is set-user-ID root, mode 4755, and finds its record by the caller's session).
+A session with messages off is skipped, unless root writes. Root's boot
+console has no login record: `write root tty1` names it. login now records the
+console it is typed at (`tty1`-`tty4`; SYS_FDSTAT says which) and its session
+id; `who` and `w` show them.
+
+**A hole this found in A2-893: the warm spawn.** The kernel keeps a freed bank
+tagged with the program it held and gives it to the next spawn of the same
+program, with no OPEN (`lazyfree.s`). The freshness probe was a GET_FILE_INFO
+and nothing else, so **neither x nor set-user-ID was ever asked** of a warm
+hit: anyone could run a root-only program (`chpasswd`, mode 0700) that someone
+had run a moment before, and a second `mesg` or `su` lost its set-user-ID. The
+loader's GET_FILE_INFO and the probe now go through `PMLI_GFI_EXEC`, which sets
+`K_XGFI`; the VFS bank asks for x and notes set-user-ID for those. The same
+reuse leaves a freed bank's memory uncleared: login, su, passwd and chpasswd wipe
+their password buffers (and the hash function its key) before they return.
+
+**What it does not do.**
+- The line's `^C` cannot tell a foreground job from a background one, and does
+  not clear a half-typed line.
+- `-h` needs a cable that carries DCD; without `-h` a dropped line is noticed
+  only when the shell or getty ends.
+- Writing to a terminal is courtesy: a device has no owner or mode, so any
+  program may open `/dev/ttyN` itself; the kernel `SYS_HALT`, `SYS_BYE` and the
+  console are still anyone's.
+- A freed bank's memory is not cleared by the kernel (a 46 KB wipe costs 1.8 M
+  cycles); only what these tools hold is wiped.
+- The CPU harness checks the line with a modelled 6551 (`sim.c --ssc-in`:
+  bytes in, carrier drop); a real adapter's DCD and break are MAME or hardware.

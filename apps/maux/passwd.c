@@ -21,10 +21,11 @@
 
 #define PW_MIN 4
 
-int main(int argc, char **argv)
+static char old[PW_MAXLEN + 2], one[PW_MAXLEN + 2], two[PW_MAXLEN + 2];
+
+static int change(int argc, char **argv)
 {
     static struct pwdb_ent e;
-    char old[PW_MAXLEN + 2], one[PW_MAXLEN + 2], two[PW_MAXLEN + 2];
     char field[PW_FIELD], salt[5];
     struct maux_tickinfo ti;
     const char *who = argc > 1 ? argv[1] : getenv("LOGNAME");
@@ -90,4 +91,14 @@ int main(int argc, char **argv)
     }
     tf_puts(1, "passwd: password updated\n");
     return 0;
+}
+
+int main(int argc, char **argv)
+{
+    int r = change(argc, argv);
+
+    pw_wipe(old, sizeof old);
+    pw_wipe(one, sizeof one);
+    pw_wipe(two, sizeof two);
+    return r;
 }
