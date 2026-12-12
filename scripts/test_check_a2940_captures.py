@@ -29,11 +29,12 @@ BIN_COUNT = 184
 def build(dirname):
     os.makedirs(dirname, exist_ok=True)
     tr = []
-    tr.append("[ OK ] Mounted / (minix v2, read-write)\n")
-    tr.append("[ OK ] Starting /bin/msh\n")
-    tr.append("msh$ \n")
+    tr.append("booting 1 in 3 s: 1/2 boot, other menu\n")
     tr.append("opts> nodrv=nsc_\n")
-    tr.append("DRV-LINE=[ OK ] Driver nsc: off\n")
+    tr.append("[ OK ] Mounted / (minix v2, read-write)\n")
+    tr.append("[ OK ] Driver nsc: off\n")
+    tr.append("[ OK ] Starting /bin/msh\n")
+    tr.append("msh$\n")
     tr.append("CDX92Y3\n")
     tr.append("CDX2Y\n")
     tr.append("CT923Y\n")
@@ -52,6 +53,7 @@ def build(dirname):
     tr.append("Filesystem 1K-blocks Used Available Use% Mounted-on\n")
     tr.append("/ 16384 2866 13518 18% /\n")
     tr.append("%d\n" % BIN_COUNT)
+    tr.append("DRV-LINE=[ OK ] Driver nsc: off\n")
     tr.append("SOAK-BEGIN\n")
     tr.append("BASE-PB=  ProcBanks: ...\n")
     tr.append("BASE-PS=2\n")
@@ -170,9 +172,9 @@ def main():
                       mutate_text("transcript.txt", "opts> nodrv=nsc_\n", ""),
                       "editor took")
     ok &= expect_fail("a driver that was not skipped",
-                      mutate_text("transcript.txt", "DRV-LINE=[ OK ] Driver nsc: off",
-                                  "DRV-LINE=[ OK ] Driver nsc: no clock found"),
-                      "driver loader logged the skip")
+                      mutate_text("transcript.txt", "[ OK ] Driver nsc: off\n",
+                                  "[ OK ] Driver nsc: no clock found\n"),
+                      "boot log shows the skip")
     ok &= expect_fail("a wrong line-edit result",
                       mutate_text("transcript.txt", "CDX92Y3\n", "CDX92Y4\n"),
                       "C1 Up recall")
