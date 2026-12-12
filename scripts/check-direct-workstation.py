@@ -154,7 +154,7 @@ m = next((re.match(r'/ (\d+) (\d+) (\d+) (\d+)% /$', l) for l in sc
 check(m and int(m[1]) - int(m[2]) == int(m[3]) == zfree,
       'df: %s used, %s free; the volume has %d free zones and %d free inodes'
       % (m and m[2], m and m[3], zfree, ifree), sc)
-check('173' in [l.strip() for l in sc], '173 programs in /bin', sc)
+check('177' in [l.strip() for l in sc], '177 programs in /bin', sc)
 check('uid=0(root) gid=0(root) groups=0(root)' in sc, 'id', sc)
 check('maux direct boot: kernel from a2boot, no ProDOS' in sc, 'dmesg', sc)
 st, sc = run(IMAGE, *steps('man ls | head -4'))
