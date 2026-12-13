@@ -51,6 +51,22 @@ WINDOWS = {
 
 MARK_RE = re.compile(r"^@W (\d+) ([0-9A-Fa-f]+) ([0-9A-Fa-f]+)$")
 CTX_RE = re.compile(r"^(aux\.b[0-9A-Fa-f]{2}):")
+CTX_PC = re.compile(r"^(aux\.b[0-9A-Fa-f]{2}):\$([0-9A-Fa-f]+)$")
+
+# The Bank-59 VFS image: the direct kernel stages its Minix VFS dispatcher into
+# a RamWorks pool bank (bank 59 on this card) and runs it there, so its cycles
+# land in an aux context that is not any process.  scripts/build-direct-minix-
+# image.sh links it with os/maux/direct/b59.ld, which leaves the ELF beside it.
+B59_ELF = os.path.join(ROOT, "build", "direct", "obj", "b59.bin.elf")
+
+# Banks whose role the guest's own `ps` names (transcript) or whose image is a
+# kernel-side image, not a process.  Everything else in a window is the
+# window's tool.  The VFS bank is verified against the image before binding.
+ROLES = {
+    "aux.b02": ("idle", None),                       # ps: "2 R 02 0 [idle]"
+    "aux.b03": ("msh", os.path.join(TOOL_DIR, "msh.bin.elf")),   # ps: "3 S 03 1 msh"
+    "aux.b09": ("msh", os.path.join(TOOL_DIR, "msh.bin.elf")),   # the script's shell
+}
 
 
 def kernel_binds():
@@ -58,6 +74,47 @@ def kernel_binds():
     for ctx in ("lc.b1.main", "lc.b2.main", "lc.b1.aux", "lc.b2.aux", "lc.main"):
         b.append((ctx, KERNEL_LBL))
     return b
+
+
+def elf_funcs(path):
+    """[(addr, addr+size)] for an LLVM-MOS ELF's STT_FUNC symbols."""
+    import struct
+    out = []
+    with open(path, "rb") as fh:
+        b = fh.read()
+    if b[:4] != b"\x7fELF":
+        return out
+    # enough of ELF64/32 to walk the section headers
+    is64 = b[4] == 2
+    if is64:
+        e_shoff, = struct.unpack_from("<Q", b, 0x28)
+        e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", b, 0x3A)
+    else:
+        e_shoff, = struct.unpack_from("<I", b, 0x20)
+        e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", b, 0x2E)
+    secs = []
+    for i in range(e_shnum):
+        off = e_shoff + i * e_shentsize
+        if is64:
+            name, typ, _fl, _ad, shoff, size, link, _inf = struct.unpack_from("<IIQQQQII", b, off)
+        else:
+            name, typ, _fl, _ad, shoff, size, link, _inf = struct.unpack_from("<IIIIIIII", b, off)
+        secs.append((name, typ, shoff, size, link))
+    for name, typ, shoff, size, link in secs:
+        if typ != 2:      # SHT_SYMTAB
+            continue
+        strtab = secs[link][2]
+        entsize = 24 if is64 else 16
+        for j in range(size // entsize):
+            o = shoff + j * entsize
+            if is64:
+                nm, info, _other, shndx, value, sz = struct.unpack_from("<IBBHQQ", b, o)
+            else:
+                nm, value, sz, info, _other, shndx = struct.unpack_from("<IIIBBH", b, o)
+            if info & 0xF != 2 or not sz:      # STT_FUNC with a size
+                continue
+            out.append((value, value + sz))
+    return out
 
 
 def a2prof(trace, out, binds, extra=()):
@@ -68,6 +125,10 @@ def a2prof(trace, out, binds, extra=()):
     cmd += list(extra)
     cmd += ["-json", out, "-annotate", out[:-5] + ".annotated.txt",
             "-pprof", out[:-5] + ".pb.gz"]
+    if "--force" not in sys.argv and os.path.exists(out) and \
+            os.path.getmtime(out) > os.path.getmtime(trace):
+        with open(out) as fh:
+            return json.load(fh)
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
         raise SystemExit("a2prof failed (%d): %s" % (r.returncode, r.stderr[-2000:]))
@@ -151,31 +212,64 @@ def main():
              "trace %d B, %d windows; symbols: kernel `build/prof/a2947-kernel.lbl`"
              % (os.path.getsize(trace), len(slices)), ""]
 
+    # banks present in every window are the persistent ones (the shells, the
+    # idle process, the VFS bank); a window's tool gets a fresh bank
+    probes = {}
+    for k, c0, c1, path in slices:
+        probes[k] = a2prof(path, os.path.join(wdir, "w%02d.probe.json" % k),
+                           kernel_binds())
+    auxsets = [set(b for b in ctx_cycles(p).keys() if b.startswith("aux.b"))
+               for p in probes.values()]
+    common = set.intersection(*auxsets) if auxsets else set()
+
+    b59 = elf_funcs(B59_ELF) if os.path.exists(B59_ELF) else []
+    roles = dict(ROLES)
+    # at most one persistent bank is the Bank-59 VFS image: the one whose own
+    # code addresses land inside that image's functions
+    if b59:
+        best, best_hits = None, 0
+        for b in sorted(common):
+            if b in roles:
+                continue
+            hits = 0
+            for pr in probes.values():
+                for f in (pr.get("functions") or []):
+                    m = CTX_PC.match(f["name"])
+                    if not m or m.group(1) != b:
+                        continue
+                    pc = int(m.group(2), 16)
+                    if any(lo <= pc < hi for lo, hi in b59):
+                        hits += f["flat_cycles"]
+            if hits > best_hits:
+                best, best_hits = b, hits
+        if best:
+            roles[best] = ("vfs-b59", B59_ELF)
+    for b in sorted(common):
+        roles.setdefault(b, ("other", None))
+
     for k, c0, c1, path in slices:
         name, tool = spec.get(k, ("window %d" % k, None))
-        probe = a2prof(path, os.path.join(wdir, "w%02d.probe.json" % k), kernel_binds())
+        probe = probes[k]
         ctx = ctx_cycles(probe)
         aux = {b: n for b, n in ctx.items() if b.startswith("aux.b")}
-        bank = max(aux, key=lambda b: aux[b]) if aux else None
+        cand = [b for b in aux if b not in roles]
+        bank = max(cand, key=lambda b: aux[b]) if cand else None
         binds = kernel_binds()
         bound = {}
         if bank and tool and os.path.exists(os.path.join(TOOL_DIR, tool + ".bin.elf")):
             binds.append((bank, os.path.join(TOOL_DIR, tool + ".bin.elf")))
             bound[bank] = tool
-        # when the window's target is the shell, the other banks are its
-        # children (msh -c) or the idle process; name the shell's bank too
-        if tool == "msh":
-            for b in sorted(aux):
-                if b not in bound and os.path.exists(os.path.join(TOOL_DIR, "msh.bin.elf")):
-                    binds.append((b, os.path.join(TOOL_DIR, "msh.bin.elf")))
-                    bound[b] = "msh"
+        for b, (role, elf) in sorted(roles.items()):
+            if elf and os.path.exists(elf) and b not in bound:
+                binds.append((b, elf))
+                bound[b] = role
         s = a2prof(path, os.path.join(wdir, "w%02d.json" % k), binds)
         report["bound"].update(bound)
         if bank and tool:
             report["bank_tool"][bank] = tool
         fns = sorted(s.get("functions") or [], key=lambda f: -f["flat_cycles"])
         cum = sorted(s.get("functions") or [], key=lambda f: -f["cum_cycles"])
-        rep = {"kernel": k, "name": name, "tool": tool,
+        rep = {"kernel": k, "name": name, "tool": tool, "closed": c1 > c0,
                "start_cycle": c0, "end_cycle": c1, "span_cycles": c1 - c0,
                "cycles": s.get("cycles"), "instructions": s.get("instructions"),
                "interrupts": s.get("interrupts"),
@@ -187,7 +281,7 @@ def main():
                "by_class": {kk: vv.get("Cycles", vv.get("cycles", 0))
                             for kk, vv in (s.get("by_class") or {}).items()},
                "top_flat": fns[:a.top], "top_cum": cum[:a.top],
-               "bank": bank, "aux_banks": aux}
+               "bank": bank, "aux_banks": aux, "roles": roles}
         report["windows"].append(rep)
         lines.append("## window %d -- %s (target `%s`, ran in %s)"
                      % (k, name, tool, bank or "?"))
@@ -201,8 +295,9 @@ def main():
         lines.append("contexts: " + ", ".join("%s %s" % kv for kv in
                      sorted(rep["by_context"].items(), key=lambda kv: -kv[1])))
         lines.append("")
-        lines.append("classes: " + ", ".join("%s %s" % kv for kv in
-                     sorted(rep["by_class"].items(), key=lambda kv: -kv[1])))
+        lines.append("banks: " + ", ".join(
+            "%s %s%s" % (b, n, " (%s)" % roles[b][0] if b in roles else " (tool)")
+            for b, n in sorted(aux.items(), key=lambda kv: -kv[1])))
         lines.append("")
         lines.append("| self cycles | inclusive | calls | function |")
         lines.append("|---|---|---|---|")

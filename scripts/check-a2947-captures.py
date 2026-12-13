@@ -136,7 +136,11 @@ def main():
         checks = mj.get("checks") or {}
         c.check(bool(checks), "the mock X11 wrote its verdict")
         c.check(checks.get("typed_all") is True, "the mock typed both lines into the session")
-        c.check(checks.get("output_seen") is True, "the guest's output reached the X11 window")
+        c.check(checks.get("marker_output_seen") is True,
+                "the guest's output reached the X11 window")
+        c.check(mj.get("ok") is True, "the mock X11's own verdict is PASS")
+        c.check((mj.get("image_text8_total") or 0) > 0,
+                "a2xterm drew text into the window (%s ImageText8)" % mj.get("image_text8_total"))
         gw = read(os.path.join(run, "netgw.log"))
         c.check("listening on" in gw, "a2netgw was listening")
         tee = read(os.path.join(run, "tee.log"))

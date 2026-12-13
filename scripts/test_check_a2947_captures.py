@@ -50,7 +50,8 @@ def build(root, which):
     with open(os.path.join(run, "windows", "ranked.json"), "w") as fh:
         json.dump(ranked, fh)
     with open(os.path.join(run, "mock-x11.json"), "w") as fh:
-        json.dump({"checks": {"typed_all": True, "output_seen": True}}, fh)
+        json.dump({"checks": {"typed_all": True, "marker_output_seen": True},
+                   "ok": True, "image_text8_total": 65}, fh)
     open(os.path.join(run, "netgw.log"), "w").write("a2netgw listening on x\n")
     open(os.path.join(run, "tee.log"), "w").write("c2b 0000 0010\n")
     return run
