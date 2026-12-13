@@ -167,8 +167,18 @@ stage() {
     # the guest script carries the mock X11 display number
     local xdisp
     xdisp=$(( 60 + RANDOM % 30 ))
-    sed -e "s/@XDISP@/$xdisp/g" "scripts/$SCRIPT" > "$OUT/$SCRIPT.staged"
+    # The guest heap is small and msh slurps the whole script into it
+    # (apps/maux/msh.c: slurp_fd reads it 128 B at a time into one string
+    # buffer), so the staged copy drops the comment lines and is size-guarded.
+    # A2-953 boot 1: a 3,461 B staged script made msh exit `msh: oom` at the
+    # prompt before the first mark; the same script stripped to 603 B ran.
+    grep -v '^[[:space:]]*#' "scripts/$SCRIPT" | sed -e "s/@XDISP@/$xdisp/g" > "$OUT/$SCRIPT.staged"
     grep -q "127.0.0.1:$xdisp" "$OUT/$SCRIPT.staged" || { echo "  xdisp substitution failed"; exit 1; }
+    local sbytes
+    sbytes=$(stat -c %s "$OUT/$SCRIPT.staged")
+    say "  staged script: $sbytes B (comments stripped)"
+    [ "$sbytes" -le 2048 ] || \
+        { echo "  staged script is $sbytes B; msh slurps it into a small heap and exits 'msh: oom' (A2-953)" >&2; exit 1; }
     printf '%s\n' "$xdisp" > "$OUT/xdisp.txt"
     "$A2M" put "$CARD" "$OUT/$SCRIPT.staged" "/root/$SCRIPT" --mode 0755 >/dev/null
     "$A2M" cat "$CARD" "/root/$SCRIPT" | grep -q "$SCRIPT_DONE" || { echo "  staged script not readable"; exit 1; }
