@@ -46,6 +46,7 @@ bash scripts/test-llvm-compiler-stamp.sh
 echo "== host-scripts: maux SDK header parity =="
 bash scripts/test-maux-sdk-headers.sh
 bash scripts/test-maux-slab.sh
+bash scripts/test-maux-reentrancy.sh
 echo "== host-scripts: maux errno mapping (A2-595) =="
 bash scripts/test-maux-osmaperrno.sh
 echo "== host-scripts: net.c reply offsets for ping/resolve (A2-678) =="
