@@ -167,7 +167,8 @@ static void stat_write(const char *text, int len)
 }
 
 /* Write netd.dbg when something happened, not once a round: it is an open, a write and a
- * close (A2-960). The round counters alone do not count; FORCE writes them anyway. */
+ * close (A2-960). The round counters alone do not count; FORCE writes them anyway: at the
+ * start and the end, and on rounds 1, 2, 4, 8 ... so that an idle daemon is seen to loop. */
 static void write_dbg(int force)
 {
     static unsigned seen;
@@ -439,7 +440,7 @@ int main(int argc, char **argv)
         n = netd_stat_format(&nstat, text, NETD_TEXT_CAP);
         if (n > 0)
             stat_write(text, n);
-        write_dbg(dbg_loops == 1);
+        write_dbg(!(dbg_loops & (dbg_loops - 1)));
         if (nread <= 0) {
             /* Count a round whenever no byte moved -- a poll timeout, or a
              * read that returned 0. The latter would otherwise spin: a
