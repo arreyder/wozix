@@ -81,7 +81,18 @@ static vjhc_decomp decomp;
 static netd_stat nstat;
 static netd_conf conf;
 static ppp_rx prx;
-static unsigned char fbuf[PPPNETD_FRAME_MAX];
+/* A2-983: the serialized PPP frame is consumed by xport_write before
+ * tap_write formats text. No request text survives parsing or a send.
+ * In contrast, the receive chunk stays live across packet dispatch,
+ * but is dead by the time send_request decodes the next request. */
+static union {
+    unsigned char frame[PPPNETD_FRAME_MAX];
+    char text[1248];
+} output;
+static union {
+    unsigned char chunk[255];
+    netd_req request;
+} input;
 static unsigned long tap_lines;
 static unsigned dbg_bad, dbg_reqs;
 static int dev_fd = -1;
@@ -461,12 +472,11 @@ static void stat_write(char *buf, int len)
 /* Startup publishes configuration before the loop. Within each round
  * request parsing is consumed before a send can tap, and status formatting
  * follows all packet, tap and reply work. No text survives its write. */
-static char big_scratch[1248];
-#define PPP_TEXT_CAP 512
 
+#define PPP_TEXT_CAP 512
 static void publish_conf(void)
 {
-    char *const text = big_scratch;
+    char *const text = output.text;
     int n;
     if (read_file(NETD_CONF_PATH, text, PPP_TEXT_CAP) > 0)
         return;
@@ -482,11 +492,11 @@ static int tap_fd = -1;
 
 static void tap_write(int tx, const unsigned char *pkt, int len)
 {
-    char *line = big_scratch;
+    char *line = output.text;
     int n;
     if (!tap_lines)
         return;
-    n = tap_line_local(tx, pkt, len, line, (int)sizeof big_scratch);
+    n = tap_line_local(tx, pkt, len, line, (int)sizeof output.text);
     if (n <= 0)
         return;
     if (tap_bytes + (unsigned long)n >
@@ -511,10 +521,10 @@ static void tap_write(int tx, const unsigned char *pkt, int len)
 
 static void send_ip_packet(unsigned proto, const unsigned char *pkt, int len)
 {
-    int n = ppp_send(&ppp, proto, pkt, len, fbuf, (int)sizeof(fbuf));
+    int n = ppp_send(&ppp, proto, pkt, len, output.frame, (int)sizeof(output.frame));
     if (n <= 0)
         return;
-    xport_write(fbuf, n);
+    xport_write(output.frame, n);
     nstat.tx_packets++;
     nstat.tx_bytes += (unsigned long)(len >= 0 ? len : 0);
     tap_write(1, pkt, len);
@@ -682,9 +692,9 @@ static void dispatch_ip(const unsigned char *pkt, int len)
 static void handle_frame(unsigned proto, const unsigned char *info, int len)
 {
     if (proto == PPP_PROTO_LCP || proto == PPP_PROTO_IPCP) {
-        int n = ppp_input(&ppp, proto, info, len, fbuf, (int)sizeof(fbuf));
+        int n = ppp_input(&ppp, proto, info, len, output.frame, (int)sizeof(output.frame));
         if (n > 0)
-            xport_write(fbuf, n);
+            xport_write(output.frame, n);
         return;
     }
     if (proto == PPP_PROTO_IP) {
@@ -718,35 +728,35 @@ static void handle_frame(unsigned proto, const unsigned char *info, int len)
 
 static void send_request(void)
 {
-    char *text = big_scratch;
+    char *text = output.text;
     unsigned char *pkt = frame_pkt;
-    netd_req r;
-    int n = read_file(NETD_REQ_PATH, text, (int)sizeof big_scratch); /* text aliases big_scratch */
+    netd_req *r = &input.request;
+    int n = read_file(NETD_REQ_PATH, text, (int)sizeof output.text);
     int plen;
 
     if (n <= 0)
         return;
-    if (!netd_req_parse_mut(text, n, &r)) {
+    if (!netd_req_parse_mut(text, n, r)) {
         dbg_bad++;
         write_file(NETD_REQ_PATH, "", 0);
         return;
     }
     write_file(NETD_REQ_PATH, "", 0);
     dbg_reqs++;
-    if (r.kind == NETD_REQ_TCP) {
+    if (r->kind == NETD_REQ_TCP) {
         if (txn.active) {
-            write_reply(reply_path_local(r.tag), NETD_TCP_ERR_BUSY, 0, 0, 0);
+            write_reply(reply_path_local(r->tag), NETD_TCP_ERR_BUSY, 0, 0, 0);
             return;
         }
-        txn_start(&r);
+        txn_start(r);
         return;
     }
-    if (r.kind == NETD_REQ_PING)
-        plen = icmp_echo_request(&ip, r.dst, (unsigned short)r.id,
-                                  (unsigned short)r.seq, 0, 0, pkt, sizeof frame_pkt);
+    if (r->kind == NETD_REQ_PING)
+        plen = icmp_echo_request(&ip, r->dst, (unsigned short)r->id,
+                                  (unsigned short)r->seq, 0, 0, pkt, sizeof frame_pkt);
     else
-        plen = ip4_send_udp(&ip, r.dst, (unsigned short)r.sport,
-                            (unsigned short)r.dport, r.payload, r.plen,
+        plen = ip4_send_udp(&ip, r->dst, (unsigned short)r->sport,
+                            (unsigned short)r->dport, r->payload, r->plen,
                             pkt, sizeof frame_pkt);
     if (plen > 0)
         send_ip_packet(PPP_PROTO_IP, pkt, plen);
@@ -758,16 +768,16 @@ static unsigned long last_open_send;
 
 static void open_step(void)
 {
-    unsigned char *frame = fbuf;
+    unsigned char *frame = output.frame;
     int fl;
     if (ppp.up)
         return;
     if (tick_now() - last_open_send < PPPNETD_OPEN_RETRY)
         return;
     if (ppp.lcp_open)
-        fl = ppp_ipcp_open(&ppp, frame, (int)sizeof fbuf);
+        fl = ppp_ipcp_open(&ppp, frame, (int)sizeof output.frame);
     else
-        fl = ppp_lcp_open(&ppp, frame, (int)sizeof fbuf);
+        fl = ppp_lcp_open(&ppp, frame, (int)sizeof output.frame);
     if (fl > 0)
         xport_write(frame, fl);
     last_open_send = tick_now();
@@ -826,8 +836,7 @@ int main(int argc, char **argv)
 {
     const char *dev = "/dev/ttya0";
     unsigned baud_ctl = 0x1E; /* 9600 8N1 */
-    static unsigned char in[255]; /* one read's worth of the kernel's ring; ppp_rx_byte streams bytes */
-    char *const text = big_scratch;
+    char *const text = output.text;
     int rounds = -1, round = 0, tap = 0, i, nread;
     tcp_cfg tcfg;
     ppp_cfg pcfg;
@@ -916,9 +925,9 @@ int main(int argc, char **argv)
     }
 #endif
     {
-        int fl = ppp_lcp_open(&ppp, fbuf, (int)sizeof(fbuf));
+        int fl = ppp_lcp_open(&ppp, output.frame, (int)sizeof(output.frame));
         if (fl > 0)
-            xport_write(fbuf, fl);
+            xport_write(output.frame, fl);
     }
     last_open_send = tick_now();
 
@@ -931,7 +940,7 @@ int main(int argc, char **argv)
          * with its data already here. Bounded, so that a peer that never stops cannot starve
          * the timers (16 passes are under a second at 9600 baud). */
         for (pass = 0; ready && pass < 16; ++pass) {
-            nread = xport_read(in, (int)sizeof(in));
+            nread = xport_read(input.chunk, (int)sizeof input.chunk);
             if (nread < 0) {
                 gone = rounds >= 0;
                 /* socket EOF in sim: nothing more can arrive */
@@ -944,7 +953,7 @@ int main(int argc, char **argv)
                 idle = 0;
                 n = nread;
                 for (j = 0; j < nread; j++) {
-                    if (ppp_rx_byte(&prx, in[j]) == 1)
+                    if (ppp_rx_byte(&prx, input.chunk[j]) == 1)
                         handle_frame(prx.proto, ppp_rx_info(&prx),
                                      prx.plen);
                     else if (prx.crc_errors) {
