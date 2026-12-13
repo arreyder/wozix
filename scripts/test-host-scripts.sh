@@ -79,6 +79,7 @@ echo "== host-scripts: libx11-lite remote display (A2-666) =="
 bash scripts/test-x11.sh --stage-only
 echo "== host-scripts: Fun & Demo tools (A2-670) =="
 bash scripts/test-maux-demo.sh --stage-only
+bash scripts/test-httpd-24x7.sh
 echo "== host-scripts: Minix userland pack (A2-697) =="
 bash scripts/test-maux-minix-userland.sh --stage-only
 echo "== host-scripts: bench-media suites =="
