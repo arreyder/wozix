@@ -30,7 +30,10 @@ cd "$ROOT"
 . "$ROOT/scripts/lib/emu-container.sh"
 stage_preflight_env "$ROOT" || exit 1
 
-CARD="$ROOT/build/disks/maux-direct-workstation.hdv"
+# A2-957: the card under test is not always this tree's own build.  The
+# wrapper pins the source (a candidate card from another worktree, copied to
+# scratch) and names it here; the default is unchanged.
+CARD="${A2917_CARD:-$ROOT/build/disks/maux-direct-workstation.hdv}"
 CHECK="$ROOT/scripts/check-a2917-captures.py"
 WORK="$ROOT/build/a2917-mame"
 A2SLIPD="$ROOT/build/tools/a2slipd"
