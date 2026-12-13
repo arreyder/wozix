@@ -143,7 +143,11 @@ int __fastcall__ maux_get_binary(int fd);
  * Ready conditions (kernel v1, procpoll.s):
  *   - pipe read end: bytes buffered OR no writer remaining (EOF)
  *   - /dev/ttya0 (SSC): receive ring non-empty
- *   - /dev/null, regular files, block devices, pipe write ends: always ready
+ *   - /dev/null, regular files, block devices: always ready
+ *   - pipe write end: always ready; on the direct-boot kernel with patch
+ *     0013 (A2-961), only with PIPE_BUF (128) bytes of room, or no reader
+ * <poll.h> has POSIX poll() over this (POLLIN/OUT/ERR/HUP/NVAL, timeouts in
+ * milliseconds, gateway connections).
  *   - console tty, direct-boot kernel only (A2-885): the console is on
  *     screen and a line (one byte when !ICANON) or an EOF is waiting
  *   - closed fd, or a console on other kernels: fails with -1, errno =

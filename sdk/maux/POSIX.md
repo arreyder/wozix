@@ -192,8 +192,16 @@ loop in `write()` on blocking descriptors (both raw fds 3+/binary fds and
 translated text fds 0–2) until all `count` bytes are written or an error
 occurs; on error after partial progress, `write()` returns the byte count
 already transferred and reports `-1`/`errno` (e.g. `EPIPE`) on the next call.
-maux has no kernel `O_NONBLOCK` support (`O_NONBLOCK` in `fcntl.h` is a
-compile-time flag only). The N19 kernel patch
+**`O_NONBLOCK` (A2-961, direct-boot kernel).** `fcntl(fd, F_SETFL,
+O_NONBLOCK)` makes `read` and `write` on a pipe, a console or `/dev/ttya0`
+fail `EAGAIN` where they would wait; a write of up to `PIPE_BUF` is all or
+`EAGAIN`, a longer one takes the room there is. The SDK keeps the flag (the
+kernel is told with each call, and does the check and the transfer in one
+masked body), so it follows `dup`/`dup2` but **not** a `spawn`ed program, and
+it is not shared between processes holding the same pipe. On other kernels
+`F_SETFL` with `O_NONBLOCK` fails `ENOSYS`; a direct-boot kernel older than
+patch `0013` accepts it and still waits. A count above 32,767 is cut to that.
+The N19 kernel patch
 (`third_party/patches/maux/0015-kernel-pipe-atomic-128.patch`) makes a write
 of `1..PIPE_BUF` bytes atomic: `PRC_WRITE` blocks on `PIPE_WR_CHAN` until
 `room >= req` (or returns `ERR_PIPE` if the last reader closes) and then
@@ -222,6 +230,21 @@ Closed descriptors and console ttys fail atomically with `-1` / `EINVAL`
 cooperative timer mode with a nonzero deadline) fail with `-1` / `ENOSYS`
 (`MAUX_ERR_NOSYS`); held signals dispatch registered handlers via
 `maux_fail()` and return `-1` / `EINTR` (`MAUX_ERR_INTR`).
+
+**`poll()` (`<poll.h>`, A2-961).** `POLLIN`, `POLLOUT`, `POLLHUP`,
+`POLLERR`, `POLLNVAL`; timeout in milliseconds, rounded up to 60 Hz ticks
+(0 looks, negative waits). On the direct-boot kernel with patch `0013`: a
+pipe read end reports `POLLIN` for bytes or end of file and `POLLHUP` with no
+writer (both at end of file, as BSD); a write end reports `POLLOUT` with
+`PIPE_BUF` bytes of room and `POLLERR` with no reader. Gateway connections and
+listeners (`<net.h>`) are `NET_FD(id)` (LLVM-MOS; `POLLNVAL` under cc65):
+with one in the set, `poll` asks the gateway over the serial line and sleeps
+2 to 16 ticks between asks. With `O_NONBLOCK` on `NET_FD(id)`, `net_read`,
+`net_write` and `net_accept` fail `EAGAIN` instead of waiting (or returning
+0); `net_open` still waits for the connection. There are no receiving UDP
+sockets (`net_send_udp` only sends), so there is nothing to poll for UDP.
+A pipe read end asked about without `POLLIN` while it holds data is looked at
+every other tick.
 
 **Text and binary modes on fds 0-2.** By default, fds 0-2 carry maux text
 (bit 7 set and `$8D` line ends: `write` maps `\n` to `$8D` and sets bit 7;
@@ -266,7 +289,7 @@ under LLVM-MOS's stdio (1.2 KB of heap left).
 
 ## Not provided
 
-`mmap`, sockets, `select`/`poll`, `pthread`, real/effective uid and gid pairs (the direct-boot kernel carries one uid and gid per process, A2-893: `getuid`/`geteuid` and `getgid`/`getegid` return it, `setuid`/`setgid` work for root or to the same id; other kernels return 0 and refuse the calls),
+`mmap`, BSD sockets (the gateway API of `<net.h>` instead), `select`, `pthread`, real/effective uid and gid pairs (the direct-boot kernel carries one uid and gid per process, A2-893: `getuid`/`geteuid` and `getgid`/`getegid` return it, `setuid`/`setgid` work for root or to the same id; other kernels return 0 and refuse the calls),
 links, `setjmp` across processes, locale, wide characters, `long long` on
 cc65 (cc65 has no 64-bit integer type; LLVM-MOS does), floating point on
 cc65 (LLVM-MOS has soft float).

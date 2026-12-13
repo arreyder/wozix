@@ -1,0 +1,237 @@
+From 773ae257bb51fb5a2e292c85ff6192d53b06c964 Mon Sep 17 00:00:00 2001
+From: wozix-maintainer <maintainer@wozix.invalid>
+Date: Sat, 12 Dec 2026 23:00:32 -0600
+Subject: [PATCH] Direct kernel: non-blocking reads and writes, pipe readiness
+ in poll (A2-961)
+
+A read or write whose requested count has bit 15 set fails ERR_AGAIN where it
+would sleep (pipes, console, serial): O_NONBLOCK, with no kernel state. A
+pipe's write end is ready to SYS_POLL only with PIPE_ATOMIC bytes of room or
+no reader, pollers are woken when a pipe drains, and a ready result brings
+back the mask of descriptors that hung up.
+---
+ src/kernel/pollnb.s   | 73 +++++++++++++++++++++++++++++++++++++++++++
+ src/kernel/procmli.s  |  4 +--
+ src/kernel/procmli3.s |  4 +--
+ src/kernel/procpoll.s | 14 +++------
+ src/kernel/sched2.s   |  2 +-
+ src/kernel/ser.s      |  2 +-
+ src/kernel/tty.s      |  2 +-
+ src/test/playtest.s   |  1 +
+ 8 files changed, 85 insertions(+), 17 deletions(-)
+ create mode 100644 src/kernel/pollnb.s
+
+diff --git a/src/kernel/pollnb.s b/src/kernel/pollnb.s
+new file mode 100644
+index 0000000..7b95489
+--- /dev/null
++++ b/src/kernel/pollnb.s
+@@ -0,0 +1,73 @@
++*---------------------------------------------------------------
++* pollnb.s -- A2-961: O_NONBLOCK and pipe readiness for the
++* direct kernel (in LSEG, plain main RAM).
++*
++* A read or a write whose requested count has bit 15 set does
++* not wait: where it would sleep it fails ERR_AGAIN. The check
++* and the refusal are the same masked kernel body as the
++* transfer, so no other process can come between them. The SDK
++* sets the bit for a descriptor with O_NONBLOCK; the kernel
++* keeps nothing per descriptor.
++*
++* SYS_POLL: a pipe's write end is ready when PIPE_ATOMIC bytes
++* of room are left (or no reader is); and with a ready result,
++* parameter byte 0 comes back as the requested mask exclusive-or
++* those that hung up (a read end with no writer, a write end with
++* no reader), so a kernel that leaves it says none did.
++*---------------------------------------------------------------
++NB_FLAG     ds    1               ;$80: this call does not wait
++PL_HUP      ds    1               ;SYS_POLL's hung-up mask
++
++* PRC_READ's and PRC_WRITE's parameter copy.
++NB_CALLPARM jsr   PCPI_CALLPARM
++            bcs   :out
++            lda   PRC_PARM+MLI_REQHI
++            and   #$80
++            sta   NB_FLAG
++            eor   PRC_PARM+MLI_REQHI
++            sta   PRC_PARM+MLI_REQHI
++            clc
++:out        rts
++
++* Where a read or a write would sleep: A = the channel.
++NB_BLCK     ldx   NB_FLAG
++            bne   :again
++            jmp   PRC_BLCK_RTRY
++:again      lda   #ERR_AGAIN
++            jmp   PRC_FAIL_A
++
++* SYS_POLL, an open-file descriptor: A = its OFT index. Carry
++* set when it is ready.
++PIPE_POLL   tax
++            ldy   OFT_PIPE,x
++            lda   OFT_TYPE,x
++            cmp   #OFT_PIPE_W
++            beq   :write
++            cmp   #OFT_PIPE_R
++            bne   :yes            ;a file, a block device
++            lda   PIPE_WREFS,y
++            beq   :hup            ;end of file
++            lda   PIPE_BYTES,y
++            bne   :yes
++            clc
++            rts
++:write      lda   PIPE_RREFS,y
++            beq   :hup            ;EPIPE
++            lda   PIPE_BYTES,y    ;under 128 queued: a PIPE_ATOMIC
++            bpl   :yes            ;  write will not wait
++            clc
++            rts
++:hup        ldx   PL_FD
++            lda   PL_BIT,x
++            tsb   PL_HUP
++:yes        sec
++            rts
++
++* SYS_POLL with something ready: the hung-up mask goes back.
++PL_DONE     lda   PL_HUP
++            eor   PRC_PARM
++            sta   PRC_PARM
++            lda   #1
++            jsr   PCPO_PARM_LEN
++            lda   PL_READY
++            jmp   PRC_RET_OK_A
+diff --git a/src/kernel/procmli.s b/src/kernel/procmli.s
+index eab8967..8f964e7 100644
+--- a/src/kernel/procmli.s
++++ b/src/kernel/procmli.s
+@@ -263,7 +263,7 @@ PMLI_SFI_CALL
+ 
+ PRC_READ
+             lda   #8
+-            jsr   PCPI_CALLPARM
++            jsr   NB_CALLPARM
+             bcc   :parmsok
+             rts
+ :parmsok    lda   PRC_PARM+MLI_REF
+@@ -317,7 +317,7 @@ PRC_READ
+             lda   P_PIPE
+             clc
+             adc   #PIPE_RD_CHAN
+-            jmp   PRC_BLCK_RTRY
++            jmp   NB_BLCK
+ :eof        stz   PRC_PARM+MLI_TRANSLO
+             stz   PRC_PARM+MLI_TRANSHI
+             jmp   PCPO_MLIPARM
+diff --git a/src/kernel/procmli3.s b/src/kernel/procmli3.s
+index 05d1a50..b2422ad 100644
+--- a/src/kernel/procmli3.s
++++ b/src/kernel/procmli3.s
+@@ -14,7 +14,7 @@
+ PIPE_ATOMIC equ   128       ;N19 max atomic pipe write (<=255)
+ PRC_WRITE
+             lda   #8
+-            jsr   PCPI_CALLPARM
++            jsr   NB_CALLPARM
+             bcc   :parmsok
+             rts
+ :parmsok    lda   PRC_PARM+MLI_REF
+@@ -91,7 +91,7 @@ PRC_WRITE
+ :wblock     lda   P_PIPE
+             clc
+             adc   #PIPE_WR_CHAN
+-            jmp   PRC_BLCK_RTRY
++            jmp   NB_BLCK
+ 
+ * -- K2: bulk pipe write, mirror image of PRC_READ's bulk read
+ * -- above. "Full" is BYTES=$FF (the 8-bit count's own ceiling,
+diff --git a/src/kernel/procpoll.s b/src/kernel/procpoll.s
+index eec8964..200eb72 100644
+--- a/src/kernel/procpoll.s
++++ b/src/kernel/procpoll.s
+@@ -36,6 +36,7 @@ POLL_SYSCALL
+             bcc   :parmok
+             rts
+ :parmok     stz   PL_READY
++            stz   PL_HUP
+             stz   PL_FD
+ :loop       ldx   PL_FD
+             lda   PRC_PARM
+@@ -71,15 +72,8 @@ POLL_SYSCALL
+ :ser        lda   SER_BYTES
+             bne   :ready
+             bra   :next
+-:oft        tax
+-            lda   OFT_TYPE,x
+-            cmp   #OFT_PIPE_R
+-            bne   :ready            ;file, blk, pipe write end
+-            ldy   OFT_PIPE,x
+-            lda   PIPE_BYTES,y
+-            bne   :ready
+-            lda   PIPE_WREFS,y
+-            bne   :next             ;writers left, no data
++:oft        jsr   PIPE_POLL          ;A2-961 (pollnb.s): carry = ready
++            bcc   :next
+ :ready      ldx   PL_FD
+             lda   PL_BIT,x
+             ora   PL_READY
+@@ -90,7 +84,7 @@ POLL_SYSCALL
+             bne   :loop
+             lda   PL_READY
+             beq   :none
+-            jmp   PRC_RET_OK_A
++            jmp   PL_DONE
+ :none       lda   PRC_PARM+1
+             ora   PRC_PARM+2
+             ora   PRC_PARM+3
+diff --git a/src/kernel/sched2.s b/src/kernel/sched2.s
+index 890c2a2..4684957 100644
+--- a/src/kernel/sched2.s
++++ b/src/kernel/sched2.s
+@@ -148,7 +148,7 @@ SCH_WAKEUP
+             beq   SCH_WAKE1         ;pipe-read or SSC wake also
+             cmp   #PIPE_RD_CHAN     ;wakes the pollers on
+             bcc   SCH_WAKE1         ;SLP_CHAN, once
+-            cmp   #PIPE_RD_CHAN+PIPE_COUNT
++            cmp   #PIPE_WR_CHAN+PIPE_COUNT   ;A2-961: writers too
+             bcc   :poll
+             cmp   #TTY_RD_CHAN      ;A2-885: console and
+             bcc   SCH_WAKE1         ;serial reads
+diff --git a/src/kernel/ser.s b/src/kernel/ser.s
+index 37253fa..b83e01d 100644
+--- a/src/kernel/ser.s
++++ b/src/kernel/ser.s
+@@ -253,7 +253,7 @@ SER_READ
+ :want       lda   SER_BYTES
+             bne   :havedata
+             lda   #SER_RD_CHAN
+-            jmp   PRC_BLCK_RTRY
++            jmp   NB_BLCK
+ :havedata   jsr   PPP_REQ_LIMIT     ;P_COUNT = min(request,255)
+             lda   SER_BYTES
+             cmp   P_COUNT
+diff --git a/src/kernel/tty.s b/src/kernel/tty.s
+index efe566e..967ba33 100644
+--- a/src/kernel/tty.s
++++ b/src/kernel/tty.s
+@@ -186,7 +186,7 @@ TTY_READ
+ :block      clc
+             lda   #TTY_RD_CHAN
+             adc   TTY_TARGET
+-            jmp   PRC_BLCK_RTRY
++            jmp   NB_BLCK
+ :buffered   sec
+             lda   VC_IN_LEN
+             sbc   VC_IN_POS
+diff --git a/src/test/playtest.s b/src/test/playtest.s
+index 389adac..2a8fee3 100644
+--- a/src/test/playtest.s
++++ b/src/test/playtest.s
+@@ -214,4 +214,5 @@ CSEG_END
+ LSEG_LOW
+             org   LSEG_ORG
+             put   ../kernel/loopseg.s
++            put   ../kernel/pollnb.s
+ LSEG_END
+-- 
+2.53.0
+

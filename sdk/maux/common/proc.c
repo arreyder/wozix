@@ -104,6 +104,8 @@ int maux_pipe(int fds[2])
         return -1;
     fds[0] = out[0];
     fds[1] = out[1];
+    maux_nb_set(out[0], 0);
+    maux_nb_set(out[1], 0);
     return 0;
 }
 
@@ -118,7 +120,9 @@ int maux_dup2(int oldfd, int newfd)
     parm[0] = (unsigned char)oldfd;
     parm[1] = (unsigned char)newfd;
     r = result(maux_syscall_a(SYS_DUP2, parm));
-    if (r >= 0)
+    if (r >= 0) {
         maux_rw_reset(newfd);
+        maux_nb_set(newfd, maux_nb_get(oldfd));     /* the flag follows the file (A2-961) */
+    }
     return r;
 }

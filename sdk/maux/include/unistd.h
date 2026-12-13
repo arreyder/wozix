@@ -118,6 +118,12 @@ char *realpath(const char *path, char *resolved);
 #define F_GETFL 3
 #define F_SETFL 4
 #endif
+/* A2-961: fcntl(fd, F_SETFL, O_NONBLOCK): read and write fail EAGAIN where they would
+ * wait (pipes, consoles, /dev/ttya0; the direct-boot kernel). F_GETFL reports it. The flag is
+ * this program's: dup and dup2 copy it, a spawned program starts without it. */
+#ifndef O_NONBLOCK
+#define O_NONBLOCK 0x0400
+#endif
 int fcntl(int fd, int cmd, ...);
 
 /* time (common/time.c) */

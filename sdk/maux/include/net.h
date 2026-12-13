@@ -35,6 +35,11 @@ int net_poll(void);                         /* readiness bits, or -1 */
 #define NET_POLL_ERR 0x08
 #define NET_POLL_FIN 0x10                          /* queued transmit drained and FIN sent */
 #define NET_POLL_NVAL 0x80
+/* A2-961: a connection or listener id as a descriptor for poll() (<poll.h>) and fcntl().
+ * With O_NONBLOCK, net_read, net_write and net_accept fail EAGAIN where they would wait (or
+ * return 0); net_open and the rest are unchanged. */
+#define NET_FD_BASE 0x100
+#define NET_FD(id) (NET_FD_BASE + (int)(id))
 void net_set_timeout(unsigned ticks);       /* connect/read progress, 0 restores default */
 /* Experimental serial reply credits. 1 is the default. A timed-out
  * frame falls back to 1 for retries and subsequent frames. */

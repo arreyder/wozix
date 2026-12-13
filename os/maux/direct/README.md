@@ -43,7 +43,7 @@ by `__init`'s driver loader (see "Micro-drivers" below).
 | `b59_direct.c` | the bank-59 entry |
 | `direct.s` | `$BF00` glue, reboot, interrupt gap; run-once `__init`, the micro-driver loader and boot messages |
 | `drv/` | boot-time micro-drivers (`drv.inc`, `drv.cfg`, `nsc.s`: the No-Slot Clock) loaded from `/lib/drv` into the card's free RAM at boot (A2-929) |
-| `kernel/` | maux patches, applied to a private copy of the patched tree: `0001` boot without ProDOS, `0002` `SYS_POLL` on the console keyboard, `0003` a killed process closes its pipes, `0004` `^C` stops a program that is still loading, `0005` `COPYOUT_ENTRY` copies four bytes a round, `0006` a uid and gid for every process, `SYS_CRED`, and `kill` between users only for root, `0007` a session id for every process, and the x bit asked of a warm spawn, `0008` banks and file slots kept for root, and a console wake at the front of the run queue, `0009` preserves block I/O status across LC bank selection, `0010` `COPYIN_ENTRY` runs in the Language Card |
+| `kernel/` | maux patches, applied to a private copy of the patched tree: `0001` boot without ProDOS, `0002` `SYS_POLL` on the console keyboard, `0003` a killed process closes its pipes, `0004` `^C` stops a program that is still loading, `0005` `COPYOUT_ENTRY` copies four bytes a round, `0006` a uid and gid for every process, `SYS_CRED`, and `kill` between users only for root, `0007` a session id for every process, and the x bit asked of a warm spawn, `0008` banks and file slots kept for root, and a console wake at the front of the run queue, `0009` preserves block I/O status across LC bank selection, `0010` `COPYIN_ENTRY` runs in the Language Card, `0013` a read or write with bit 15 of its count set fails `EAGAIN` instead of waiting (`O_NONBLOCK`), `SYS_POLL` reports a pipe's room and hang-ups, and a drained pipe wakes pollers (its code is in LSEG, `src/kernel/pollnb.s`; `0011`/`0012` are A2-952's and A2-960's) |
 | `vfs/` | direct-only fixes and speedups to the pinned Minix VFS: `0003` free counts a byte at a time, `0004` 128-byte bank copies, `0005` `mx_copy` in assembly, `0006` `mx_read` once a zone, `0007` directories walked in the cached zone, `0008` a write counter for `pdos.c`'s remembered path, `0009` the free count, directory scan and name copy in assembly, `0010` `mx_perm`: rwx, search, sticky and the owner of what is created, `0011` a clock for the inodes and a volume that stays dirty once mounted |
 
 Both builds use the [shared series](../vfs/b59-patches/README.md) for
@@ -92,7 +92,7 @@ qualification of these network modes remains open.
 | where | what |
 |---|---|
 | main `$1000-$12F9` | resident glue (768 B reserved, 6 B spare) |
-| main `$1300-$1AFF` | LSEG, as before |
+| main `$1300-$1AFF` | LSEG; 22 B free after A2-961's `0013`. A2-960's `0012` also lives here and the two do not both fit (2,144 B of 2,048) |
 | main `$2000-$A5F8` | flat kernel, 34,297 B with 495 B free below `$A7E8` |
 | main `$0A00-$0ABF` | `COPYIN_LC` as the image stages it (a segment of its own, A2-933): copied to the card first thing, free after |
 | main `$A800-$B3FF` | `__init` (code and strings to `$B3FC`: **3 bytes free**); the io_buffer pool afterwards |

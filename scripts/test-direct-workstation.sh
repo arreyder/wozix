@@ -62,4 +62,9 @@ timeout 1800 python3 -I -B scripts/check-direct-drv.py "$W/sim" "$W/sp.bin" \
 # (W5100) detection, and the cards that must not be taken for one
 echo "== workstation: slot 5 softSP, Uthernet II =="
 timeout 1800 python3 -I -B scripts/check-direct-slot5.py "$W/sim" "$W/slot5" "$W/ws.hdv" "$ROOT"
+# A2-961: poll() and O_NONBLOCK: pipes, the console, /dev/ttya0, and gateway connections (the
+# last need Go, for scripts/pollgw)
+echo "== workstation: poll() and O_NONBLOCK =="
+mkdir -p "$W/poll"
+timeout 2400 python3 -I -B scripts/check-direct-poll.py "$W/sim" "$W/sp.bin" "$W/poll" "$W/ws.hdv" "$ROOT"
 echo "test-direct-workstation: PASS"

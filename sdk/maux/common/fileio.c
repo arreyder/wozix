@@ -164,6 +164,7 @@ int open(const char *name, int flags, ...)
         return fail(e);
     {
         int fd = parm[5];
+        maux_nb_set(fd, (flags & O_NONBLOCK) != 0);
         if ((flags & O_TRUNC) && (flags & O_WRONLY)) {
             parm[0] = 2;
             parm[1] = fd;
@@ -186,6 +187,7 @@ int __fastcall__ close(int fd)
         return -1;
     }
     maux_rw_reset(fd);
+    maux_nb_set(fd, 0);
     parm[0] = 1;
     parm[1] = fd;
     if ((e = maux_syscall(SYS_CLOSE, parm)) != 0)

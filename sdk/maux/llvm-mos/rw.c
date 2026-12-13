@@ -5,10 +5,7 @@
  * Other fds (3+) always pass bytes verbatim. */
 #include <errno.h>
 #include <unistd.h>
-
-unsigned char maux_syscall(unsigned char call, void *parm);
-extern unsigned char __oserror;
-int __osmaperrno(unsigned char oserror);
+#include "../common/internal.h"   /* maux_nbmask (A2-961) */
 
 #define SYS_EXIT  2
 #define SYS_READ  0xCA
@@ -27,7 +24,6 @@ static unsigned llen, lpos;
 static unsigned char binmask;     /* bit 0..2: raw binary mode for fd 0..2 */
 static const unsigned char fdbit[3] = { 1, 2, 4 };
 
-int maux_fail(unsigned char code);
 #define fail maux_fail
 
 void maux_rw_reset(int fd)
@@ -73,6 +69,11 @@ static unsigned char call(unsigned char c, int fd, void *buf, unsigned n)
     rw.count = 4;
     rw.ref = (unsigned char)fd;
     rw.buf = buf;
+    /* A2-961: bit 15 of the count asks the kernel not to wait (O_NONBLOCK) */
+    if (n > 0x7FFF)
+        n = 0x7FFF;
+    if (maux_nbmask && maux_nb_get(fd))
+        n |= 0x8000;
     rw.req = n;
     rw.trans = 0;
     return maux_syscall(c, &rw);

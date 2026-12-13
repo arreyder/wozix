@@ -9,6 +9,7 @@
 ; maux_set_binary(fd, 1) enables raw pass-through for binary stdin/stdout.
 ; fds 3+ always pass bytes verbatim.
 
+        .import         _maux_nbmask
         .export         exit, _read, _write
         .export         _maux_syscall, _maux_syscall_a
         .export         _maux_set_binary, _maux_get_binary, _maux_rw_reset
@@ -115,6 +116,7 @@ _maux_set_binary:
         jmp     ___mappederrno
 
 bitmask: .byte  1, 2, 4
+nbbit:  .byte   1, 2, 4, 8, 16, 32, 64, 128
 
 ; unsigned char __fastcall__ maux_syscall (unsigned char call, void* parm)
 ; returns 0 on success, else the maux/MLI error code.
@@ -149,8 +151,20 @@ _maux_syscall_a:
 ; set up parm for fd (tmp3), buffer ptr2, length A/X; Y = call; do it.
 ; Returns carry/A as the kernel did; transferred count in parm+6.
 dosys:  sta     parm+4
-        stx     parm+5
-        lda     #4
+        cpx     #$80            ; A2-961: bit 15 of the count asks the kernel not to
+        bcc     :+              ; wait (O_NONBLOCK), so a count is at most $7FFF
+        lda     #$FF
+        sta     parm+4
+        ldx     #$7F
+:       stx     parm+5
+        ldx     tmp3
+        lda     nbbit,x
+        and     _maux_nbmask
+        beq     :+
+        lda     parm+5
+        ora     #$80
+        sta     parm+5
+:       lda     #4
         sta     parm
         lda     tmp3
         sta     parm+1

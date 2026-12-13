@@ -21,6 +21,10 @@
  *                       shows on the screen, or +N cycles after the last
  *                       input to it; \r \n \e \t \b \xHH as for --on, and
  *                       \h drops the carrier (DCD), \H puts it back
+ *     --ssc-fd IN OUT   the SSC's far end is a program (A2-961): what it writes to
+ *                       descriptor IN is received, what the card sends goes to
+ *                       OUT; while nothing comes the CPU is slowed to the far
+ *                       end's pace
  *     --nsc "YYYY-MM-DD HH:MM:SS"
  *                       a No-Slot Clock (DS1216E) under the CD ROM (A2-929):
  *                       a read of $C304 resets its pattern pointer, 64 reads
@@ -97,6 +101,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <poll.h>
+#include <unistd.h>
 
 #include "vrEmu6502.h"
 
@@ -131,6 +137,7 @@ static unsigned long block_cycles;      /* --block-cycles N: what a card call co
 static unsigned long long card_cycles;  /* ... added up, not run */
 static uint8_t ssc_cmd, ssc_ctl;
 static uint8_t sscq[256];               /* --ssc-in: what the receiver holds */
+static int ssc_in_fd = -1;              /* --ssc-fd: where more of it comes from */
 static unsigned sscqh, sscqt;
 static bool dcd_lost;
 
@@ -760,6 +767,12 @@ int main(int argc, char **argv)
             nsc_12h = true;
         } else if (!strcmp(argv[i], "--ssc") && i + 1 < argc) {
             ssc = fopen(argv[++i], "wb");
+        } else if (!strcmp(argv[i], "--ssc-fd") && i + 2 < argc) {
+            ssc_in_fd = atoi(argv[++i]);
+            ssc = fdopen(atoi(argv[++i]), "wb");
+            if (!ssc)
+                return 2;
+            setvbuf(ssc, NULL, _IONBF, 0);
         } else if (!strcmp(argv[i], "--ssc-in") && i + 2 < argc && sscnonk < 8) {
             sscon[sscnonk][0] = argv[++i];
             sscon[sscnonk++][1] = argv[++i];
@@ -893,6 +906,20 @@ int main(int argc, char **argv)
     cpu = vrEmu6502New(nmos ? CPU_6502U : CPU_W65C02, rd, wr);
     vrEmu6502SetPC(cpu, 0x220);
     while (cycles < limit) {
+        if (ssc_in_fd >= 0 && sscqh == sscqt && !(cycles % 2000)) {
+            struct pollfd pf = { ssc_in_fd, POLLIN, 0 };
+
+            /* a millisecond's wait every 20,000 cycles: the far end answers in real time */
+            if (poll(&pf, 1, cycles % 20000 ? 0 : 1) > 0) {
+                uint8_t in[128];
+                ssize_t n = read(ssc_in_fd, in, sizeof in);
+
+                if (n <= 0)
+                    ssc_in_fd = -1;
+                for (ssize_t k = 0; k < n; k++)
+                    sscq[sscqt++ % 256] = in[k];
+            }
+        }
         vrEmu6502Tick(cpu);
         cycles++;
         if (halt >= 0 && vrEmu6502GetPC(cpu) == halt)

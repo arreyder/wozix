@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <net.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <kstat.h>
@@ -21,10 +22,62 @@
 #define F_SETFL 4
 #endif
 
+/* O_NONBLOCK needs the direct-boot kernel (patch 0013). SYS_CRED tells that kernel from
+ * the others; one built before 0013 would take the flag and still wait. */
+static int can_not_wait(void)
+{
+    unsigned char parm[3];
+    parm[0] = parm[1] = parm[2] = 0;
+    return !(maux_syscall_a(SYS_CRED, parm) & 0x100);
+}
+
+#ifndef __CC65__
+extern int maux_sock_nonblock(unsigned char id, int set) MAUX_WEAK;
+#endif
+
+/* F_GETFL / F_SETFL of NET_FD(id); -1 = no connections in this program */
+static int sock_flags(int fd, int set)
+{
+#ifndef __CC65__
+    if (maux_sock_nonblock)
+        return maux_sock_nonblock((unsigned char)fd, set);
+#endif
+    (void)fd;
+    (void)set;
+    return -1;
+}
+
 int fcntl(int fd, int cmd, ...)
 {
     va_list ap;
     int arg, n;
+    if (cmd == F_SETFL || cmd == F_GETFL) {
+        unsigned char sock = fd >= NET_FD_BASE;
+        va_start(ap, cmd);
+        arg = cmd == F_SETFL ? va_arg(ap, int) : 0;
+        va_end(ap);
+        n = (arg & O_NONBLOCK) != 0;
+        if (sock) {
+            n = sock_flags(fd, cmd == F_GETFL ? -1 : n);
+            if (n < 0) {
+                errno = EBADF;
+                return -1;
+            }
+            return cmd == F_GETFL && n ? O_RDWR | O_NONBLOCK : cmd == F_GETFL ? O_RDWR : 0;
+        }
+        if (maux_fdstat(fd) < 0) {
+            errno = EBADF;
+            return -1;
+        }
+        if (cmd == F_GETFL)
+            return maux_nb_get(fd) ? O_RDWR | O_NONBLOCK : O_RDWR;
+        if (n && !can_not_wait()) {
+            errno = ENOSYS;
+            return -1;
+        } else
+            maux_nb_set(fd, n);
+        return 0;
+    }
     if (maux_fdstat(fd) < 0)
         return -1;
     switch (cmd) {
@@ -43,10 +96,7 @@ int fcntl(int fd, int cmd, ...)
         return -1;
     case F_GETFD:
     case F_SETFD:
-    case F_SETFL:
         return 0;
-    case F_GETFL:
-        return O_RDWR;
     default:
         errno = EINVAL;
         return -1;

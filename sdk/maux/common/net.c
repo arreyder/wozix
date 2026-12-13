@@ -465,6 +465,17 @@ unsigned char maux_get_conn(void)
     return conn;
 }
 
+/* net_poll() of ID, leaving the active connection as it was (poll(), A2-961) */
+int maux_sock_poll(unsigned char id)
+{
+    unsigned char prev = conn;
+    int r;
+    conn = id;
+    r = net_poll();
+    conn = prev;
+    return r;
+}
+
 void net_set_timeout(unsigned ticks)
 {
     stream_timeout = ticks ? ticks : STREAM_TIMEOUT;
@@ -608,6 +619,28 @@ int net_open(const char *spec)
     return operation_failed();
 }
 
+/* A2-961: O_NONBLOCK, a bit for each connection or listener id (fcntl(NET_FD(id), ...)).
+ * poll() reaches these two by weak reference, so a program that uses neither poll() nor
+ * fcntl() links neither. */
+static unsigned char nbset[32];
+
+int maux_sock_nonblock(unsigned char id, int set)
+{
+    unsigned char b = (unsigned char)(1u << (id & 7)), i = id >> 3;
+    if (set > 0)
+        nbset[i] |= b;
+    else if (!set)
+        nbset[i] &= (unsigned char)~b;
+    return (nbset[i] & b) != 0;
+}
+
+/* would have to wait, and the caller asked not to */
+static int would_block(void)
+{
+    errno = EAGAIN;
+    return -1;
+}
+
 int net_read(void *buf, unsigned n)
 {
     unsigned char want = n > read_limit ? read_limit : (unsigned char)n;
@@ -629,6 +662,8 @@ int net_read(void *buf, unsigned n)
             memcpy(buf, rx + FRAME_HEADER + 2, rlen - 2u);
             return rlen - 2;
         }
+        if (maux_sock_nonblock(conn, -1))
+            return would_block();
     } while (pause_until(start, stream_timeout) == 0);
     return operation_failed();
 }
@@ -646,6 +681,8 @@ int net_write(const void *buf, unsigned n)
         return status_error();
     if (rlen != 2 || rx[FRAME_HEADER + 1] > count)
         return invalid_reply();
+    if (!rx[FRAME_HEADER + 1] && maux_sock_nonblock(conn, -1))
+        return would_block();
     return rx[FRAME_HEADER + 1];
 }
 
@@ -678,6 +715,7 @@ int net_close(void)
     if (!conn || pid != BANK_ID)
         return 0;
     conn = 0;
+    maux_sock_nonblock(id, 0);
     if (xact('C', id, 0, 0) < 0) {
         synced = 0;
         return -1;

@@ -61,6 +61,10 @@ int net_accept(unsigned int listener_id)
         errno = EIO;
         return -1;
     }
+    if (!reply[0] && maux_sock_nonblock((unsigned char)listener_id, -1)) {
+        errno = EAGAIN;                 /* A2-961: O_NONBLOCK and nothing queued */
+        return -1;
+    }
     return (int)reply[0];               /* new conn id, 0 = nothing queued */
 }
 
@@ -70,6 +74,7 @@ int net_listen_close(unsigned int listener_id)
         errno = EINVAL;
         return -1;
     }
+    maux_sock_nonblock((unsigned char)listener_id, 0);
     if (maux_xact('C', (unsigned char)listener_id, 0, 0) < 0)
         return maux_status_error();
     if (maux_lasterr() != NL_ST_OK)

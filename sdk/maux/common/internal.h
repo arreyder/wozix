@@ -119,6 +119,22 @@ void maux_env_sync_cc65(void);
 #define MLK_OFF_NEW   3
 #define MLK_BLOCK_LEN 6
 
+/* nonblock.c (A2-961) */
+extern unsigned char maux_nbmask;       /* bit n: fd n has O_NONBLOCK */
+void maux_nb_set(int fd, int on);
+int maux_nb_get(int fd);
+/* net.c: NET_POLL_* bits of a connection or listener, or -1; its O_NONBLOCK (set < 0 asks).
+ * pollfd.c and posixextra.c take them weakly (LLVM-MOS; cc65 has no sockets in poll). */
+int maux_sock_nonblock(unsigned char id, int set);
+int maux_sock_poll(unsigned char id);
+#ifdef __CC65__
+#define MAUX_HAS_SOCKETS 0
+#define MAUX_WEAK
+#else
+#define MAUX_HAS_SOCKETS (maux_sock_poll != 0)
+#define MAUX_WEAK __attribute__((weak))
+#endif
+
 #define FDST_PIPE_R 1
 #define FDST_PIPE_W 2
 #define FDST_FILE   3
