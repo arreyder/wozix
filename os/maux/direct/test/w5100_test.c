@@ -213,6 +213,39 @@ static void sweep(int protocol) {
         }
     }
 }
+/* The mailbox length is one byte. Time a TCP stream across successive
+ * calls, including command overhead and the short final chunk. */
+static void streams(void) {
+    const unsigned lengths[]={1,2,3,4,5,7,255,512,1024};
+    for (unsigned off=2045;off<=2048;off++) {
+        for (unsigned k=0;k<sizeof lengths/sizeof *lengths;k++) {
+            unsigned len=lengths[k];
+            setup(1);
+            place(off);
+            for (unsigned i=0;i<len;i++) ram[BUF+i]=(uint8_t)(i*73+i/256+17);
+            memset(ram+BUF+2048,0xCC,len+1);
+            for (unsigned op=4;op<=5;op++) {
+                unsigned ticks=0;
+                for (unsigned pos=0;pos<len;) {
+                    unsigned n=len-pos>255 ? 255 : len-pos;
+                    setbuffer_(BUF+(op-4)*2048+pos,n);
+                    bool ok=call(g_entry,op,true);
+                    ticks+=last_ticks;
+                    pos+=n;
+                    checkf(ok && word(op==4?0x424:0x428)==off+pos &&
+                           (op==4 || ram[g_mb+31]==n),
+                           "stream op=%u off=%u pos=%u",op,off,pos);
+                }
+                if (off==2048 && len>=512)
+                    printf("w5100: TCP %s %u B %u cycles %.3f cycles/B %.2f kB/s @1.023 MHz\n",
+                           op==4?"TX":"RX",len,ticks,(double)ticks/len,1023.0*len/ticks);
+            }
+            checkf(!memcmp(ram+BUF,ram+BUF+2048,len) && ram[BUF+2048+len]==0xCC &&
+                   !word(0x426),"stream payload off=%u len=%u",off,len);
+        }
+    }
+}
+
 static void extra_tests(void) {
     unsigned i, k;
     static uint8_t big[400];
@@ -456,6 +489,7 @@ int main(int argc, char **argv) {
         for(int s=1;s<=7;s++)
             if(s!=slot && s!=3) check(slot_writes[s]==0,"recognized slot left untouched");
     }
+    streams();
     extra_tests();
     check(c3_access==0 && bad_io==0,"slot 3 ROM never touched");
     check(max_masked<100,"no long interrupt-masked transfer");

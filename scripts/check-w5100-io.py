@@ -36,7 +36,7 @@ if da65:
     lines = [l for l in out.stdout.splitlines() if re.search(r'\$C0[89A-F][0-9A-F]\s*,\s*[XYxy]', l)]
     assert not lines, 'indexed I/O in the driver: %s' % lines[:3]
 # The streaming loops patch their data-port operand along with the stubs: each is an
-# absolute load or store of $C0B7 (slot 3's, rewritten for another slot at init), once.
-assert code.count(bytes((0xB9, 0xFF, 0xFF, 0x8D, 0xB7, 0xC0))) == 1, 'TX loop is not lda buf,y / sta data-port'
-assert code.count(bytes((0xAD, 0xB7, 0xC0, 0x99, 0xFF, 0xFF))) == 1, 'RX loop is not lda data-port / sta buf,y'
+# absolute load or store of $C0B7 (slot 3's, rewritten for another slot at init), four times.
+assert code.count(bytes((0xB9, 0xFF, 0xFF, 0x8D, 0xB7, 0xC0))) == 4, 'TX loop is not lda buf,y / sta data-port'
+assert code.count(bytes((0xAD, 0xB7, 0xC0, 0x99, 0xFF, 0xFF))) == 4, 'RX loop is not lda data-port / sta buf,y'
 print('check-w5100-io: PASS (absolute I/O writers in driver and utility, no indexed I/O)')

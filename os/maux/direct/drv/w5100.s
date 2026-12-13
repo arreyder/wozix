@@ -53,8 +53,14 @@ patch_io:
         inc a
         sta get_dat+1
         sta put_dat+1
-        sta tx_dat+1            ; the streaming loops' own data-port accesses
-        sta rx_dat+1
+        sta tx_dat0+1
+        sta tx_dat1+1
+        sta tx_dat2+1
+        sta tx_dat3+1
+        sta rx_dat0+1
+        sta rx_dat1+1
+        sta rx_dat2+1
+        sta rx_dat3+1
         rts
 
 ; Probe without resetting the chip, restoring its mode and address even on a
@@ -439,46 +445,70 @@ ring_wrap:
         tax
         rts
 
-; cnt bytes from the main-memory buffer to the TX ring at ptr, advancing ptr. One address
+; Copy cnt bytes between memory and the ring at ptr, advancing ptr. One address
 ; setting a segment, then the data port alone: the chip's address register counts up.
-tx_copy:
-        lda buffer
-        sta tx_load+1
-        lda buffer+1
-        sta tx_load+2
+; Each nonempty segment enters a four-byte loop partway through its
+; first group. X = ceil(span/4), Y stays cumulative across ring_wrap.
+; Use (span-1) so a 255-byte span cannot overflow during rounding.
+.macro burst buffer_addr, transmit
+        .local segment, loop, three, two, one, done
+        lda buffer_addr
+        .repeat 4, i
+        sta .ident(.sprintf("mem%d_%d", transmit, i))+1
+        .endrepeat
+        lda buffer_addr+1
+        .repeat 4, i
+        sta .ident(.sprintf("mem%d_%d", transmit, i))+2
+        .endrepeat
         jsr ring_seek
         ldy #0
-tx_seg:
-tx_load: lda $FFFF,y            ; patched to the checked buffer
-tx_dat:  sta $C0B7              ; patched to the data port
-        iny
+segment:
         dex
-        bne tx_seg
+        txa
+        lsr
+        lsr
+        pha
+        txa
+        and #3
+        plx
+        inx
+        cmp #1
+        bcc one
+        beq two
+        cmp #2
+        beq three
+loop:
+        .repeat 4, i
+        .if i = 1
+three:
+        .elseif i = 2
+two:
+        .elseif i = 3
+one:
+        .endif
+        .if transmit
+.ident(.sprintf("mem%d_%d", transmit, i)): lda $FFFF,y
+.ident(.sprintf("tx_dat%d", i)): sta $C0B7
+        .else
+.ident(.sprintf("rx_dat%d", i)): lda $C0B7
+.ident(.sprintf("mem%d_%d", transmit, i)): sta $FFFF,y
+        .endif
+        iny
+        .endrepeat
+        dex
+        bne loop
         cpy cnt
-        beq tx_done
+        beq done
         jsr ring_wrap
-        bra tx_seg
-tx_done: jmp addptr
+        bra segment
+done:   jmp addptr
+.endmacro
 
-; cnt bytes from the RX ring at ptr to the memory at dst, advancing ptr.
+tx_copy:
+        burst buffer, 1
+
 rx_copy:
-        lda dst
-        sta rx_store+1
-        lda dst+1
-        sta rx_store+2
-        jsr ring_seek
-        ldy #0
-rx_seg:
-rx_dat: lda $C0B7               ; patched to the data port
-rx_store: sta $FFFF,y           ; patched to the destination
-        iny
-        dex
-        bne rx_seg
-        cpy cnt
-        beq rx_done
-        jsr ring_wrap
-        bra rx_seg
-rx_done: jmp addptr
+        burst dst, 0
 
 ; The socket may send: a TCP connection is established (or the peer has closed its side),
 ; a UDP socket is open.
