@@ -169,8 +169,11 @@ def main():
         # The no-hardware path is the expected one in MAME: no W5100 chip in
         # the live profile, so w5100ctl must say so and exit 1 -- without
         # taking the guest down (the A2953-ALL-DONE line proves the run went on).
-        rc = re.findall(r"^A2953-W5100-RC=(\d)$", transcript, re.M)
-        c.check(rc == ["1"], "w5100ctl exited 1 with no hardware -- %s" % rc)
+        # the transcript is a concatenation of many OCR captures, so every
+        # line appears once per capture that caught it -- a set, not a list
+        rc = set(re.findall(r"^A2953-W5100-RC=(\d)$", transcript, re.M))
+        c.check(rc == {"1"}, "w5100ctl exited 1 with no hardware -- %s"
+                % (sorted(rc) or "no rc line"))
         c.check(re.search(r"^w5100ctl: device absent or readback failed$", transcript, re.M)
                 is not None, "w5100ctl reported the absent device")
         c.check(re.search(r"^slot \d ip \d+\.\d+\.\d+\.\d+ mask ", transcript, re.M) is None,

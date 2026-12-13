@@ -163,6 +163,20 @@ def main():
             case(rc != 0, "%s: a missing ranked.json is caught" % variant)
             open(rj, "w").write(orig)
 
+        # the transcript repeats every line once per capture: a check must
+        # read a set, not demand a single occurrence (A2-953 boot 2 found the
+        # w5100ctl rc line 17 times and the old check called it a failure)
+        path = os.path.join(root, "run1", "transcript.txt")
+        orig = open(path).read()
+        open(path, "w").write(orig + orig + orig)
+        rc, out = score(root, "a2953", "run1")
+        case(rc == 0, "a transcript with every line repeated still passes%s"
+             % ("" if rc == 0 else ":\n" + out))
+        open(path, "w").write(orig.replace("A2953-W5100-RC=1", "A2953-W5100-RC=0", 1) + orig)
+        rc, _ = score(root, "a2953", "run1")
+        case(rc != 0, "one repeated line disagreeing is caught")
+        open(path, "w").write(orig)
+
         # the variant is not optional: a2953's glass must not score as a2947
         rc, _ = score(root, "a2947", "run1")
         case(rc != 0, "the a2953 glass does not pass as a2947")
