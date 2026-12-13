@@ -7,7 +7,7 @@ a2emu65 returns RAM for registers it does not model, so a preloaded status
 byte stands in for a 6551 with a character always waiting, and the COMMAND
 register keeps what the driver writes. The routines under test are the ones in
 the kernel image: NET_ISR, SER_POLL, SER_GATE, SER_UNGATE, SER_TXBYTE (and
-what they call in LSEG, which is loaded beside the flat image).
+what they call in LSEG and, through KSEG_CALL, in LSEG2 (A2-964), which are loaded beside the flat image).
 """
 import os
 import re
@@ -97,6 +97,7 @@ with tempfile.TemporaryDirectory() as t:
     r = subprocess.run(
         [emu, '--load', 'main:0x2000:' + KERNEL,
          '--load', 'main:0x1300:' + os.path.join(os.path.dirname(KERNEL), 'MAUXPLAY_LSEG'),
+         '--load', 'lcb2:0xD000:' + os.path.join(os.path.dirname(KERNEL), 'MAUXPLAY_LSEG2'),
          '--load', 'main:0x0300:' + path('d.bin'),
          '--load', 'main:0xC0A8:' + path('acia'), '--pc', '0x0300',
          '--halt-pc', '0x%04X' % halt, '--max-cycles', '2000000',
