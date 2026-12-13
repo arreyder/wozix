@@ -86,6 +86,10 @@ echo "== direct: SSC RTS/CTS =="
 python3 -I -B scripts/check-direct-serial.py build/direct/maux/build/MAUXPLAY.SYSTEM \
     build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt "$TC"
 
+echo "== direct: LSEG2, \$D000 below KSEG (a2emu65, A2-964) =="
+python3 -I -B scripts/check-direct-lseg2.py build/direct/maux/build/MAUXPLAY.SYSTEM \
+    build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt "$TC"
+
 echo "== direct: boot and shell =="
 if [ ! -f "$VR/vrEmu6502.c" ]; then
     echo "direct boot: SKIP (no vrEmu6502 at $VR)"

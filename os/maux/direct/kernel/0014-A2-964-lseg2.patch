@@ -1,0 +1,632 @@
+From 1cdc648b3746a475300be64c80075a1f66109f4f Mon Sep 17 00:00:00 2001
+From: wozix-maintainer <maintainer@wozix.invalid>
+Date: Sun, 13 Dec 2026 00:09:46 -0600
+Subject: [PATCH] Direct kernel: LSEG2, a segment at $D000 below KSEG (A2-964)
+
+LSEG and the flat image had no room for both the polled SSC receive (A2-960)
+and poll/O_NONBLOCK (A2-961). LSEG2 is $D000-$D3FF of KSEG's Language Card
+bank (free in the direct kernel), reached through KSEG_CALL, copied there by
+__init. It takes the cold code of those two, SER_DETECT and SER_DLY.
+---
+ inc/mm.hw.equ         |   1 +
+ scripts/split_kseg.py |  29 ++++++-
+ src/kernel/lseg2.s    | 187 ++++++++++++++++++++++++++++++++++++++++++
+ src/kernel/pollnb.s   |  47 -----------
+ src/kernel/process.s  |   3 +-
+ src/kernel/procmli.s  |   4 +-
+ src/kernel/procmli3.s |   4 +-
+ src/kernel/procnet.s  |   3 +-
+ src/kernel/procpoll.s |  12 ++-
+ src/kernel/ser.s      |  59 ++-----------
+ src/kernel/serlseg.s  |  67 +--------------
+ src/test/playtest.s   |   6 ++
+ 12 files changed, 247 insertions(+), 175 deletions(-)
+ create mode 100644 src/kernel/lseg2.s
+
+diff --git a/inc/mm.hw.equ b/inc/mm.hw.equ
+index 0ec76f2..4fa851c 100644
+--- a/inc/mm.hw.equ
++++ b/inc/mm.hw.equ
+@@ -175,6 +175,7 @@ DSK2_LC_HI  equ   $D6          ;DEVADR hi byte, exclusive upper
+ * -- KSEG_ORG: cold segment base, LC bank 2 $D400-$DFFF -- docs/
+ * -- KSEG.md "Cells and equates".
+ KSEG_ORG    equ   $D400
++LSEG2_ORG   equ   $D000        ;A2-964: below KSEG, same bank (lseg2.s)
+ * -- CSEG_ORG: cutover segment base, LC COMMON $E000-$FEFF --
+ * -- docs/CSEG.md. Common (unbanked) so the IRQ wrapper the
+ * -- hardware $FFFE vector points at executes identically under
+diff --git a/scripts/split_kseg.py b/scripts/split_kseg.py
+index da080f2..ee41eae 100644
+--- a/scripts/split_kseg.py
++++ b/scripts/split_kseg.py
+@@ -49,6 +49,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ BUILD = os.path.join(ROOT, 'build')
+ 
+ SYM_RE_TEMPLATE = r'^\s*{name}\s*=\s*\$([0-9A-Fa-f]+)\s*$'
++LSEG2_MAXPG = 4  # inc/mm.hw.equ LSEG2_ORG -- $D000-$D3FF (A2-964).
+ LSEG_MAXPG = 8   # inc/mm.lseg.equ LSEG_MAXPG -- $1300-$1AFF.
+ KSEG_MAXPG = 12  # inc/mm.hw.equ KSEG_MAXPG -- 3072 B, the hardware
+                  # ceiling ($D400-$DFFF).
+@@ -175,11 +176,24 @@ def split_one(sys_path, manifest_path):
+                   f'LSEG_END=${lseg_end:04X}) -- must be > 0 and <= '
+                   f'{LSEG_MAXPG * 256} B ($1300-$1AFF)')
+             sys.exit(1)
+-    if len(raw) != cut + seg_len + cseg_len + lseg_len:
++    # -- LSEG2 (A2-964): LSEG2_ORG..LSEG2_END, the last thing laid down,
++    # -- below KSEG in its Language Card bank. Always written as its whole
++    # -- four pages, so that what __init copies is all from this file.
++    l2_org = _read_symbol(output_txt, 'LSEG2_ORG')
++    l2_end = _read_symbol(output_txt, 'LSEG2_END')
++    l2_len = 0
++    if l2_org is not None and l2_end is not None:
++        l2_len = l2_end - l2_org
++        if l2_len <= 0 or l2_len > LSEG2_MAXPG * 256:
++            print(f'[split-kseg] FAIL {os.path.basename(sys_path)}: LSEG2 is '
++                  f'{l2_len} B (LSEG2_ORG=${l2_org:04X} LSEG2_END=${l2_end:04X}) '
++                  f'-- must be > 0 and <= {LSEG2_MAXPG * 256} B ($D000-$D3FF)')
++            sys.exit(1)
++    if len(raw) != cut + seg_len + cseg_len + lseg_len + l2_len:
+         print(f'[split-kseg] FAIL {os.path.basename(sys_path)}: built '
+               f'file is {len(raw)} B, expected flat {cut} + segment '
+-              f'{seg_len} + cutover segment {cseg_len} + low segment '
+-              f'{lseg_len} = {cut + seg_len + cseg_len + lseg_len} -- '
++              f'{seg_len} + cutover segment {cseg_len} + LSEG2 {l2_len} + low segment '
++              f'{lseg_len} = {cut + seg_len + cseg_len + lseg_len + l2_len} -- '
+               f'something followed the segments in the manifest '
+               f'(docs/KSEG.md: the segments must be the LAST things put)')
+         sys.exit(1)
+@@ -187,7 +201,14 @@ def split_one(sys_path, manifest_path):
+     flat_bytes = raw[:cut]
+     seg_bytes = raw[cut:cut + seg_len]
+     cseg_bytes = raw[cut + seg_len:cut + seg_len + cseg_len]
+-    lseg_bytes = raw[cut + seg_len + cseg_len:]
++    lseg_bytes = raw[cut + seg_len + cseg_len:cut + seg_len + cseg_len + lseg_len]
++    l2_bytes = raw[cut + seg_len + cseg_len + lseg_len:]
++    if l2_len:
++        with open(os.path.join(os.path.dirname(sys_path),
++                               os.path.basename(sys_path).split('.')[0] + '_LSEG2'), 'wb') as fh:
++            fh.write(l2_bytes + b'\0' * (LSEG2_MAXPG * 256 - l2_len))
++        print(f'[split-kseg] {os.path.basename(sys_path).split(".")[0]}_LSEG2: '
++              f'$D000 segment {l2_len} B of {LSEG2_MAXPG * 256}')
+ 
+     # PAD to a 256-byte boundary (docs/KSEG.md "The loader", coordinator
+     # review 2026-09-27 "ONE loader"): KSEG_LOAD's read loop assumes every
+diff --git a/src/kernel/lseg2.s b/src/kernel/lseg2.s
+new file mode 100644
+index 0000000..1e6ea41
+--- /dev/null
++++ b/src/kernel/lseg2.s
+@@ -0,0 +1,187 @@
++*---------------------------------------------------------------
++* lseg2.s -- A2-964: LSEG2, $D000-$D3FF of the Language Card
++* bank that holds KSEG (the one KSEG_CALL selects), below it.
++* __init copies it there. Cold code that flat and LSEG had no
++* room for.
++*
++* RULES. A caller outside the bank comes in through KSEG_CALL /
++* da: it clobbers P_TMP/P_TMP2 and Y, and X on the way out, and
++* passes no A or Y in; A, carry and X (in) survive. Nothing here
++* is written: the bank is selected to read. Nothing here leaves
++* except by rts (a jmp out would leave KSEG_CALL's frame on the
++* stack). Data stays in main.
++*
++* INTERRUPTS. The tick calls in here (SER_TICK, the serial
++* window), and KSEG_CALL patches its own jsr: so it must never
++* be interrupted by code that uses it too. Every KSEG_CALL runs
++* with interrupts masked today (syscalls and the tick; the cli
++* stretches of chmod, statfs and link run only the MLI path).
++* Code that enables interrupts around a KSEG_CALL must change
++* KSEG_CALL first.
++*---------------------------------------------------------------
++* PRC_READ's and PRC_WRITE's parameter copy (A2-961): the eight
++* bytes, and bit 15 of the requested count, which asks for no
++* wait (O_NONBLOCK), taken out before anything looks at it.
++NB_CALLPARM lda   #8
++            jsr   PCPI_CALLPARM
++            bcs   :out
++            lda   PRC_PARM+MLI_REQHI
++            and   #$80
++            sta   NB_FLAG
++            eor   PRC_PARM+MLI_REQHI
++            sta   PRC_PARM+MLI_REQHI
++            clc
++:out        rts
++
++* SYS_POLL, an open-file descriptor: X = its OFT index. Carry
++* set when it is ready.
++PIPE_POLL   ldy   OFT_PIPE,x      ;X = the OFT index
++            lda   OFT_TYPE,x
++            cmp   #OFT_PIPE_W
++            beq   :write
++            cmp   #OFT_PIPE_R
++            bne   :yes            ;a file, a block device
++            lda   PIPE_WREFS,y
++            beq   :hup            ;end of file
++            lda   PIPE_BYTES,y
++            bne   :yes
++            clc
++            rts
++:write      lda   PIPE_RREFS,y
++            beq   :hup            ;EPIPE
++            lda   PIPE_BYTES,y    ;under 128 queued: a PIPE_ATOMIC
++            bpl   :yes            ;  write will not wait
++            clc
++            rts
++:hup        ldx   PL_FD
++            lda   PL_BIT,x
++            tsb   PL_HUP
++:yes        sec
++            rts
++
++* SYS_POLL with something ready: parameter byte 0 goes back
++* as the requested mask exclusive-or the hung-up ones.
++PL_BACK     lda   PL_HUP
++            eor   PRC_PARM
++            sta   PRC_PARM
++            lda   #1
++            jmp   PCPO_PARM_LEN
++
++*---------------------------------------------------------------
++* The serial line (A2-879, A2-960; data in serlseg.s).
++*---------------------------------------------------------------
++SER_DETECT
++            stz   SER_PRESENT
++            lda   #1
++            sta   SER_SLOT
++:slp        stz   K_PCB_PTR
++            lda   #$C0
++            clc
++            adc   SER_SLOT
++            sta   K_PCB_PTR+1      ;ptr = $C000 + slot*$100
++            ldy   #5
++            lda   (K_PCB_PTR),y
++            cmp   #$38
++            bne   :next
++            ldy   #7
++            lda   (K_PCB_PTR),y
++            cmp   #$18
++            bne   :next
++            ldy   #$0B
++            lda   (K_PCB_PTR),y
++            cmp   #$01
++            bne   :next
++            ldy   #$0C
++            lda   (K_PCB_PTR),y
++            cmp   #$31
++            bne   :next
++            lda   SER_SLOT         ;found -- base lo = $88 +
++            asl   a                ;slot*16 (slot 1..7 -> lo
++            asl   a                ;<= $F8, stays on page $C0
++            asl   a                ;through CONTROL at +3)
++            asl   a
++            clc
++            adc   #$88
++            sta   SER_BASELO
++            lda   #1
++            sta   SER_PRESENT
++            stz   SER_FLOW
++            stz   SER_HELD
++            rts
++:next       inc   SER_SLOT
++            lda   SER_SLOT
++            cmp   #8
++            bne   :slp
++            rts
++
++*-- units of 1280 cycles (1.25 ms) for 10 bits, per 6551 rate code
++SER_DLY     dfb   1,160,107,73,60,54,27,14,7,5,4,3,2,2,1,1
++
++* SYS_NET INIT, after the port is set. The third parameter byte,
++* exclusive-or SER_NETSTOP, is the release threshold: 0 keeps the
++* old one, SER_NETSTOP asks for idle mode.
++SERI_INIT   stz   SER_WAIT
++            lda   PRC_PARM+2
++            eor   #SER_NETSTOP
++            sta   SER_FREEAT
++            bne   SER_DONE
++            jsr   SER_HOLD
++            jmp   SER_SPAN
++
++* A read or a poll: A = the ring's bytes, Z when none. In idle
++* mode an empty ring gets a window first. (SYS_NET avail stays a
++* look at the ring: a program with a backlog asks it that.)
++SERI_POLL   lda   SER_BYTES
++            bne   :out
++            lda   SER_FREEAT
++            bne   :out
++            jsr   SER_WINDOW
++            sec
++            ror   SER_WAIT
++:out        lda   SER_BYTES
++            rts
++
++* Open the line, take what comes, close it.
++SER_WINDOW  lda   SER_BYTES
++            cmp   #SER_WINMAX
++            bcs   SER_DONE
++            lda   #SER_CMD_ON
++            jsr   SER_CMD
++:more       lda   SER_BYTES
++            pha
++            jsr   SER_SPAN
++            pla
++            cmp   SER_BYTES       ;a span with nothing new
++            beq   SER_CLOSE
++            lda   SER_BYTES
++            cmp   #SER_WINMAX
++            bcc   :more
++SER_CLOSE   lda   #SER_CMD_OFF    ;RTS high, then one span for
++            jsr   SER_CMD         ;what was already on the way
++* One span: SER_DLY[rate] times 256 polls (3,328 cycles at 9600),
++* taking every byte. SER_PART starts with a part span of Y polls:
++* SER_TXBYTE's wait for the shift register.
++SER_SPAN    ldy   #0
++SER_PART    lda   SER_CTL
++            and   #$0F
++            tax
++            lda   SER_DLY,x
++            sta   SER_SPANS
++            ldx   SER_BASELO
++:poll       lda   SER_ACIA_PG+1,x
++            and   #SER_RDRF
++            beq   :none
++            phy
++            jsr   SER_TAKE        ;keeps X
++            ply
++:none       dey
++            bne   :poll
++            dec   SER_SPANS
++            bne   :poll
++SER_DONE    rts
++
++* SER_TXBYTE's end, while held: wait out the shift register, then
++* close. (KSEG_CALL passes no Y, so the count is set here.)
++SER_TXEND   ldy   #96             ;1.2 characters at 9600
++            jsr   SER_PART
++            jmp   SER_CLOSE
+diff --git a/src/kernel/pollnb.s b/src/kernel/pollnb.s
+index 7b95489..0a4f11b 100644
+--- a/src/kernel/pollnb.s
++++ b/src/kernel/pollnb.s
+@@ -18,56 +18,9 @@
+ NB_FLAG     ds    1               ;$80: this call does not wait
+ PL_HUP      ds    1               ;SYS_POLL's hung-up mask
+ 
+-* PRC_READ's and PRC_WRITE's parameter copy.
+-NB_CALLPARM jsr   PCPI_CALLPARM
+-            bcs   :out
+-            lda   PRC_PARM+MLI_REQHI
+-            and   #$80
+-            sta   NB_FLAG
+-            eor   PRC_PARM+MLI_REQHI
+-            sta   PRC_PARM+MLI_REQHI
+-            clc
+-:out        rts
+-
+ * Where a read or a write would sleep: A = the channel.
+ NB_BLCK     ldx   NB_FLAG
+             bne   :again
+             jmp   PRC_BLCK_RTRY
+ :again      lda   #ERR_AGAIN
+             jmp   PRC_FAIL_A
+-
+-* SYS_POLL, an open-file descriptor: A = its OFT index. Carry
+-* set when it is ready.
+-PIPE_POLL   tax
+-            ldy   OFT_PIPE,x
+-            lda   OFT_TYPE,x
+-            cmp   #OFT_PIPE_W
+-            beq   :write
+-            cmp   #OFT_PIPE_R
+-            bne   :yes            ;a file, a block device
+-            lda   PIPE_WREFS,y
+-            beq   :hup            ;end of file
+-            lda   PIPE_BYTES,y
+-            bne   :yes
+-            clc
+-            rts
+-:write      lda   PIPE_RREFS,y
+-            beq   :hup            ;EPIPE
+-            lda   PIPE_BYTES,y    ;under 128 queued: a PIPE_ATOMIC
+-            bpl   :yes            ;  write will not wait
+-            clc
+-            rts
+-:hup        ldx   PL_FD
+-            lda   PL_BIT,x
+-            tsb   PL_HUP
+-:yes        sec
+-            rts
+-
+-* SYS_POLL with something ready: the hung-up mask goes back.
+-PL_DONE     lda   PL_HUP
+-            eor   PRC_PARM
+-            sta   PRC_PARM
+-            lda   #1
+-            jsr   PCPO_PARM_LEN
+-            lda   PL_READY
+-            jmp   PRC_RET_OK_A
+diff --git a/src/kernel/process.s b/src/kernel/process.s
+index 76f764e..5a1f478 100644
+--- a/src/kernel/process.s
++++ b/src/kernel/process.s
+@@ -519,7 +519,8 @@ PRC_INIT
+             cpx   #ANX_CLR_END
+             bne   :anxpg
+             sta   RAMWRTMAIN
+-            jsr   SER_DETECT                   ;ser.s: SSC slot
++            jsr   KSEG_CALL
++            da    SER_DETECT                   ;lseg2.s: SSC slot
+                                               ;scan, before the
+                                               ;tick hook can
+                                               ;ever poll it
+diff --git a/src/kernel/procmli.s b/src/kernel/procmli.s
+index 8f964e7..042ae80 100644
+--- a/src/kernel/procmli.s
++++ b/src/kernel/procmli.s
+@@ -262,8 +262,8 @@ PMLI_SFI_CALL
+ * -- left this file with the room they used to occupy.
+ 
+ PRC_READ
+-            lda   #8
+-            jsr   NB_CALLPARM
++            jsr   KSEG_CALL
++            da    NB_CALLPARM
+             bcc   :parmsok
+             rts
+ :parmsok    lda   PRC_PARM+MLI_REF
+diff --git a/src/kernel/procmli3.s b/src/kernel/procmli3.s
+index b2422ad..d675489 100644
+--- a/src/kernel/procmli3.s
++++ b/src/kernel/procmli3.s
+@@ -13,8 +13,8 @@
+ *---------------------------------------------------------------
+ PIPE_ATOMIC equ   128       ;N19 max atomic pipe write (<=255)
+ PRC_WRITE
+-            lda   #8
+-            jsr   NB_CALLPARM
++            jsr   KSEG_CALL
++            da    NB_CALLPARM
+             bcc   :parmsok
+             rts
+ :parmsok    lda   PRC_PARM+MLI_REF
+diff --git a/src/kernel/procnet.s b/src/kernel/procnet.s
+index 5caba64..880a732 100644
+--- a/src/kernel/procnet.s
++++ b/src/kernel/procnet.s
+@@ -190,7 +190,8 @@ NET_SYSCALL lda   #6
+             lda   NET_ACIA,x     ;drop a stale byte
+             lda   #1
+             sta   NET_ON
+-            jsr   SERI_INIT         ;A2-960: idle mode, if asked
++            jsr   KSEG_CALL         ;A2-960: idle mode, if asked
++            da    SERI_INIT
+             lda   SER_SLOT
+             jmp   PRC_RET_OK_A
+ :avail      lda   SER_BYTES
+diff --git a/src/kernel/procpoll.s b/src/kernel/procpoll.s
+index 7ecc287..20a3625 100644
+--- a/src/kernel/procpoll.s
++++ b/src/kernel/procpoll.s
+@@ -69,10 +69,13 @@ POLL_SYSCALL
+             bra   :next
+ :inval      lda   #ERR_INVAL
+             jmp   PRC_FAIL_A
+-:ser        jsr   SERI_POLL          ;A2-960: looks first
++:ser        jsr   KSEG_CALL
++            da    SERI_POLL          ;A2-960: looks first
+             bne   :ready
+             bra   :next
+-:oft        jsr   PIPE_POLL          ;A2-961 (pollnb.s): carry = ready
++:oft        tax                       ;A2-961 (lseg2.s): carry = ready
++            jsr   KSEG_CALL
++            da    PIPE_POLL
+             bcc   :next
+ :ready      ldx   PL_FD
+             lda   PL_BIT,x
+@@ -84,7 +87,10 @@ POLL_SYSCALL
+             bne   :loop
+             lda   PL_READY
+             beq   :none
+-            jmp   PL_DONE
++            jsr   KSEG_CALL
++            da    PL_BACK
++            lda   PL_READY
++            jmp   PRC_RET_OK_A
+ :none       lda   PRC_PARM+1
+             ora   PRC_PARM+2
+             ora   PRC_PARM+3
+diff --git a/src/kernel/ser.s b/src/kernel/ser.s
+index 595821e..b4903b4 100644
+--- a/src/kernel/ser.s
++++ b/src/kernel/ser.s
+@@ -39,49 +39,7 @@ SER_NETSTOP equ   16     ;reserve space for full-duplex replies
+ * scheduler exists, the same precondition PRC_RAMDIS's own
+ * global-page reuse leans on.
+ *---------------------------------------------------------------
+-SER_DETECT
+-            stz   SER_PRESENT
+-            lda   #1
+-            sta   SER_SLOT
+-:slp        stz   K_PCB_PTR
+-            lda   #$C0
+-            clc
+-            adc   SER_SLOT
+-            sta   K_PCB_PTR+1      ;ptr = $C000 + slot*$100
+-            ldy   #5
+-            lda   (K_PCB_PTR),y
+-            cmp   #$38
+-            bne   :next
+-            ldy   #7
+-            lda   (K_PCB_PTR),y
+-            cmp   #$18
+-            bne   :next
+-            ldy   #$0B
+-            lda   (K_PCB_PTR),y
+-            cmp   #$01
+-            bne   :next
+-            ldy   #$0C
+-            lda   (K_PCB_PTR),y
+-            cmp   #$31
+-            bne   :next
+-            lda   SER_SLOT         ;found -- base lo = $88 +
+-            asl   a                ;slot*16 (slot 1..7 -> lo
+-            asl   a                ;<= $F8, stays on page $C0
+-            asl   a                ;through CONTROL at +3)
+-            asl   a
+-            clc
+-            adc   #$88
+-            sta   SER_BASELO
+-            lda   #1
+-            sta   SER_PRESENT
+-            stz   SER_FLOW
+-            stz   SER_HELD
+-            rts
+-:next       inc   SER_SLOT
+-            lda   SER_SLOT
+-            cmp   #8
+-            bne   :slp
+-            rts
++* SER_DETECT: lseg2.s (A2-964)
+ 
+ *---------------------------------------------------------------
+ * SER_POLL -- per-tick drain: a LOOP while RDRF (2026-09-11,
+@@ -110,7 +68,8 @@ SER_TICK    lda   SER_WAIT
+             lda   K_VBL_TICKS
+             and   #7
+             bne   SER_POLL
+-            jsr   SER_WINDOW
++            jsr   KSEG_CALL
++            da    SER_WINDOW
+ SER_POLL
+             lda   SER_PRESENT
+             beq   :done
+@@ -171,9 +130,9 @@ SER_TXBYTE  pha
+             cmp   P_COUNT
+             bcc   :done
+             jsr   SER_TXWAIT       ;out of the data register, then
+-            ldy   #96              ;  the shift register (A2-960:
+-            jsr   SER_PART         ;  1.2 characters, taking what
+-            jmp   SER_CLOSE        ;  the peer sends meanwhile)
++            jsr   KSEG_CALL        ;  the shift register (lseg2.s),
++            da    SER_TXEND        ;  taking what the peer sends
++            rts
+ :done
+             rts
+ 
+@@ -263,7 +222,8 @@ SER_READ
+             stz   PRC_PARM+MLI_TRANSLO
+             stz   PRC_PARM+MLI_TRANSHI
+             jmp   PCPO_MLIPARM
+-:want       jsr   SERI_POLL          ;A2-960: looks first
++:want       jsr   KSEG_CALL          ;A2-960: looks first
++            da    SERI_POLL
+             bne   :havedata
+             lda   #SER_RD_CHAN
+             jmp   NB_BLCK
+@@ -349,8 +309,7 @@ SER_UNGATE  lda   SER_HELD
+             bcs   :no
+             bra   SER_FREE
+ :no         rts
+-*-- units of 1280 cycles (1.25 ms) for 10 bits, per 6551 rate code
+-SER_DLY     dfb   1,160,107,73,60,54,27,14,7,5,4,3,2,2,1,1
++*-- SER_DLY: lseg2.s
+ SER_HELD    ds    1        ;1 = RTS is high
+ SER_CTL     ds    1        ;CONTROL byte NET set
+ SER_PRESENT ds    1
+diff --git a/src/kernel/serlseg.s b/src/kernel/serlseg.s
+index 040fa93..ac51a74 100644
+--- a/src/kernel/serlseg.s
++++ b/src/kernel/serlseg.s
+@@ -1,6 +1,6 @@
+ *---------------------------------------------------------------
+-* serlseg.s -- A2-960: the direct kernel's polled receive (in
+-* LSEG, plain main RAM: ser.s and the tick reach it directly).
++* serlseg.s -- A2-960: the direct kernel's polled receive: its
++* data, in LSEG (plain main RAM). The code is in lseg2.s.
+ *
+ * With the SSC's IRQ jumper off a byte is taken only when the
+ * kernel looks, and the 6551 holds one. A daemon that asks for
+@@ -22,66 +22,3 @@ SER_FREEAT  dfb   SER_NETSTOP     ;SER_UNGATE releases below this
+                                   ;many ring bytes; 0 = idle mode
+ SER_WAIT    ds    1               ;not 0: a reader has waited
+ SER_SPANS   ds    1
+-
+-* SYS_NET INIT, after the port is set. The third parameter byte,
+-* exclusive-or SER_NETSTOP, is the release threshold: 0 keeps the
+-* old one, SER_NETSTOP asks for idle mode.
+-SERI_INIT   stz   SER_WAIT
+-            lda   PRC_PARM+2
+-            eor   #SER_NETSTOP
+-            sta   SER_FREEAT
+-            bne   SER_DONE
+-            jsr   SER_HOLD
+-            jmp   SER_SPAN
+-
+-* A read or a poll: A = the ring's bytes, Z when none. In idle
+-* mode an empty ring gets a window first. (SYS_NET avail stays a
+-* look at the ring: a program with a backlog asks it that.)
+-SERI_POLL   lda   SER_BYTES
+-            bne   :out
+-            lda   SER_FREEAT
+-            bne   :out
+-            jsr   SER_WINDOW
+-            sec
+-            ror   SER_WAIT
+-:out        lda   SER_BYTES
+-            rts
+-
+-* Open the line, take what comes, close it.
+-SER_WINDOW  lda   SER_BYTES
+-            cmp   #SER_WINMAX
+-            bcs   SER_DONE
+-            lda   #SER_CMD_ON
+-            jsr   SER_CMD
+-:more       lda   SER_BYTES
+-            pha
+-            jsr   SER_SPAN
+-            pla
+-            cmp   SER_BYTES       ;a span with nothing new
+-            beq   SER_CLOSE
+-            lda   SER_BYTES
+-            cmp   #SER_WINMAX
+-            bcc   :more
+-SER_CLOSE   lda   #SER_CMD_OFF    ;RTS high, then one span for
+-            jsr   SER_CMD         ;what was already on the way
+-* One span: SER_DLY[rate] times 256 polls (3,328 cycles at 9600),
+-* taking every byte. SER_PART starts with a part span of Y polls:
+-* SER_TXBYTE's wait for the shift register.
+-SER_SPAN    ldy   #0
+-SER_PART    lda   SER_CTL
+-            and   #$0F
+-            tax
+-            lda   SER_DLY,x
+-            sta   SER_SPANS
+-            ldx   SER_BASELO
+-:poll       lda   SER_ACIA_PG+1,x
+-            and   #SER_RDRF
+-            beq   :none
+-            phy
+-            jsr   SER_TAKE        ;keeps X
+-            ply
+-:none       dey
+-            bne   :poll
+-            dec   SER_SPANS
+-            bne   :poll
+-SER_DONE    rts
+diff --git a/src/test/playtest.s b/src/test/playtest.s
+index af6e2b7..ffa21af 100644
+--- a/src/test/playtest.s
++++ b/src/test/playtest.s
+@@ -217,3 +217,9 @@ LSEG_LOW
+             put   ../kernel/serlseg.s
+             put   ../kernel/pollnb.s
+ LSEG_END
++* -- LSEG2 (A2-964): $D000-$D3FF, KSEG's Language Card bank, cut
++* -- off by split_kseg.py into MAUXPLAY_LSEG2; __init copies it.
++LSEG2_LOW
++            org   LSEG2_ORG
++            put   ../kernel/lseg2.s
++LSEG2_END
+-- 
+2.53.0
+

@@ -43,7 +43,7 @@ by `__init`'s driver loader (see "Micro-drivers" below).
 | `b59_direct.c` | the bank-59 entry |
 | `direct.s` | `$BF00` glue, reboot, interrupt gap; run-once `__init`, the micro-driver loader and boot messages |
 | `drv/` | boot-time micro-drivers (`drv.inc`, `drv.cfg`, `nsc.s`: the No-Slot Clock) loaded from `/lib/drv` into the card's free RAM at boot (A2-929) |
-| `kernel/` | maux patches, applied to a private copy of the patched tree: `0001` boot without ProDOS, `0002` `SYS_POLL` on the console keyboard, `0003` a killed process closes its pipes, `0004` `^C` stops a program that is still loading, `0005` `COPYOUT_ENTRY` copies four bytes a round, `0006` a uid and gid for every process, `SYS_CRED`, and `kill` between users only for root, `0007` a session id for every process, and the x bit asked of a warm spawn, `0008` banks and file slots kept for root, and a console wake at the front of the run queue, `0009` preserves block I/O status across LC bank selection, `0010` `COPYIN_ENTRY` runs in the Language Card, `0013` a read or write with bit 15 of its count set fails `EAGAIN` instead of waiting (`O_NONBLOCK`), `SYS_POLL` reports a pipe's room and hang-ups, and a drained pipe wakes pollers (its code is in LSEG, `src/kernel/pollnb.s`; `0011`/`0012` are A2-952's and A2-960's) |
+| `kernel/` | maux patches, applied to a private copy of the patched tree: `0001` boot without ProDOS, `0002` `SYS_POLL` on the console keyboard, `0003` a killed process closes its pipes, `0004` `^C` stops a program that is still loading, `0005` `COPYOUT_ENTRY` copies four bytes a round, `0006` a uid and gid for every process, `SYS_CRED`, and `kill` between users only for root, `0007` a session id for every process, and the x bit asked of a warm spawn, `0008` banks and file slots kept for root, and a console wake at the front of the run queue, `0009` preserves block I/O status across LC bank selection, `0010` `COPYIN_ENTRY` runs in the Language Card, `0011` and `0012` pace the serial line and add the idle receive mode, `0013` a read or write with bit 15 of its count set fails `EAGAIN` instead of waiting (`O_NONBLOCK`), `SYS_POLL` reports a pipe's room and hang-ups, and a drained pipe wakes pollers `0014` LSEG2, where the cold code of `0012`, `0013` and `SER_DETECT` live (the boot image now has the loader's maximum of 8 segments) |
 | `vfs/` | direct-only fixes and speedups to the pinned Minix VFS: `0003` free counts a byte at a time, `0004` 128-byte bank copies, `0005` `mx_copy` in assembly, `0006` `mx_read` once a zone, `0007` directories walked in the cached zone, `0008` a write counter for `pdos.c`'s remembered path, `0009` the free count, directory scan and name copy in assembly, `0010` `mx_perm`: rwx, search, sticky and the owner of what is created, `0011` a clock for the inodes and a volume that stays dirty once mounted |
 
 Both builds use the [shared series](../vfs/b59-patches/README.md) for
@@ -92,8 +92,8 @@ qualification of these network modes remains open.
 | where | what |
 |---|---|
 | main `$1000-$12F9` | resident glue (768 B reserved, 6 B spare) |
-| main `$1300-$1AFF` | LSEG; 22 B free after A2-961's `0013`. A2-960's `0012` also lives here and the two do not both fit (2,144 B of 2,048) |
-| main `$2000-$A5F8` | flat kernel, 34,297 B with 495 B free below `$A7E8` |
+| main `$1300-$1AFF` | LSEG: 110 B free |
+| main `$2000-$A778` | flat kernel; 111 B free below `$A7E8` |
 | main `$0A00-$0ABF` | `COPYIN_LC` as the image stages it (a segment of its own, A2-933): copied to the card first thing, free after |
 | main `$A800-$B3FF` | `__init` (code and strings to `$B3FC`: **3 bytes free**); the io_buffer pool afterwards |
 | main `$B400-$B7FF` | KSEG staging until `kseg` has copied it; then `__init`'s BSS (`bi`, the boot log buffer, the driver log: to `$B7C8`) until `bootmsg` has written `/var/log/dmesg` |
@@ -101,9 +101,10 @@ qualification of these network modes remains open.
 | main `$BC00-$BFFF` | KSEG staging, gone after boot |
 | main `$BF00-$BFFF` | the global page the kernel expects, built by `__init` |
 | LC bank 2 `$D400-$DFFF` | KSEG, as before |
+| LC bank 2 `$D000-$D3FF` | **LSEG2** (A2-964, `0014`, `src/kernel/lseg2.s`): cold code reached through `KSEG_CALL`; staged at main `$1B00` and copied by `__init` with KSEG; 311 B used of 1,024 |
 | LC `$E000-$E0FF` | `COPYIN_LC` (A2-909): 172 bytes of code, which patches its own operands, in the card's common half; `__init` copies the whole page, so `$E0C0-$E0FF` is whatever followed it at `$0AC0`, and nothing uses it |
 | LC `$E100-$FEFF` | the **driver arena** (7,680 B): `/lib/drv/*.drv` images, below; nothing stays there unless a driver says it is resident. `$FF00-$FFFF` is the vectors and the `RTS` at `$FF58` |
-| LC bank 1 `$D000-$DFFF`, bank 2 `$D000-$D3FF` | ProDOS's, now **free (about 5 KB), not yet used** |
+| LC bank 1 `$D000-$DFFF` | ProDOS's, now **free (4 KB), not yet used**; `KSEG_CALL` does not reach it |
 | aux bank 59 | Minix library and `pdos.c` (own link script, `b59.ld`); the image ends `$B5C3`, 1,549 B below the fixed page at `$BBD0` |
 
 ## Speed and interrupting (A2-885)
@@ -198,8 +199,8 @@ eighth tick once a reader has waited (that serves a blocking read with no
 deadline). A window ends when about three character times bring nothing or 48
 bytes are queued; it raises RTS and reads three more, for what was on the way.
 `SYS_NET` avail only looks at the ring. The next `INIT` without the 16 puts the
-default back. The code is in LSEG (`0012`, `src/kernel/serlseg.s`), which has
-10 bytes free after it.
+default back. The code is in LSEG2 (`src/kernel/lseg2.s`), its data in LSEG
+(`serlseg.s`).
 
 TX stays enabled across a write and samples RX while waiting for TDRE and, for
 about 1.2 characters, the last byte. So a peer can send while we do: the ring

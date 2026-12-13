@@ -74,7 +74,7 @@ git -C "$K" -c user.name=apple2-lab -c user.email=apple2-lab@wozix.invalid \
 make -C "$K" build/MAUXPLAY.SYSTEM build/bye.bin >"$O/kernel.log" 2>&1 || {
     tail -20 "$O/kernel.log"; exit 1; }
 git -C "$K" checkout -q -- src/test/error_output.txt 2>/dev/null || true
-for f in MAUXPLAY.SYSTEM MAUXPLAY_KSEG MAUXPLAY_LSEG bye.bin; do
+for f in MAUXPLAY.SYSTEM MAUXPLAY_KSEG MAUXPLAY_LSEG MAUXPLAY_LSEG2 bye.bin; do
     [ -s "$K/build/$f" ] || { echo "no $f"; exit 1; }
 done
 
@@ -133,7 +133,8 @@ echo "== /boot/maux =="
 python3 -I scripts/a2boot_image.py kernel --out "$O/maux.a2k" --entry 0xA800 \
     "main:0x2000:$K/build/MAUXPLAY.SYSTEM" "main:0x1300:$K/build/MAUXPLAY_LSEG" \
     "main:0x1000:$O/direct.res" "main:0xA800:$O/direct.init" \
-    "main:0xB400:$K/build/MAUXPLAY_KSEG" "main:0x0A00:$O/copyin.lc" \
+    "main:0xB400:$K/build/MAUXPLAY_KSEG" "main:0x1B00:$K/build/MAUXPLAY_LSEG2" \
+    "main:0x0A00:$O/copyin.lc" \
     "aux59:0x0200:$O/b59.bin"
 
 echo "== root file system =="
@@ -196,7 +197,7 @@ python3 -I scripts/a2boot_image.py build "${args[@]}"
 if command -v fsck.minix >/dev/null; then
     fsck.minix -f "$OUT" >/dev/null
 fi
-for f in "$K/build/MAUXPLAY.SYSTEM" "$K/build/MAUXPLAY_KSEG" "$K/build/MAUXPLAY_LSEG" \
+for f in "$K/build/MAUXPLAY.SYSTEM" "$K/build/MAUXPLAY_KSEG" "$K/build/MAUXPLAY_LSEG" "$K/build/MAUXPLAY_LSEG2" \
          "$O/copyin.lc" "$O/b59.bin" "$O/direct.res" "$O/direct.init" "$O/maux.a2k" "$OUT"; do
     printf '%10d B  %s  %s\n' "$(stat -c %s "$f")" \
         "$(sha256sum "$f" | cut -d' ' -f1)" "${f#"$ROOT"/}"

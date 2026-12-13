@@ -5,6 +5,7 @@
               operands: __init copies one page of it (copy_lc), so it owns [K_COPYIN_LC, +$100)
   the arena   /lib/drv images (A2-929): DRV_PAGE in direct.s, DRV_BASE in drv/drv.inc, the start
               in drv/drv.cfg, up to DRV_TOP
+  LSEG2       $D000-$D3FF in bank 2 (A2-964, below KSEG)
   KSEG        $D400-$DFFF in bank 2 (below $E000)
 
 and the vectors at $FFFA and the RTS at $FF58 that __init writes are above the arena's $FF00.
@@ -62,6 +63,22 @@ if drv_base < copyin_end:
     errs.append('the driver arena ($%04X) starts inside COPYIN_LC\'s page (to $%04X)' % (drv_base, copyin_end))
 if drv_top > 0xFF00:
     errs.append('the arena ($%04X) runs into the vectors at $FF00' % drv_top)
+# A2-964: LSEG2 sits below KSEG in the same bank. Its staging is above LSEG ($1300-$1AFF) and
+# below the flat kernel ($2000); the kernel was assembled for the address __init copies it to.
+l2_stage = num(direct, 'LSEG2_STAGE', 'direct.s')
+l2_dest = num(direct, 'LSEG2_DEST', 'direct.s')
+l2_pages = num(direct, 'LSEG2_PAGES', 'direct.s')
+if l2_dest != 0xD000:
+    errs.append('LSEG2 goes to $%04X, not the start of the bank' % l2_dest)
+if l2_dest + l2_pages * 256 > kseg_dest:
+    errs.append('LSEG2 ($%04X + %d pages) reaches KSEG ($%04X)' % (l2_dest, l2_pages, kseg_dest))
+if l2_stage < 0x1B00 or l2_stage + l2_pages * 256 > 0x2000:
+    errs.append('LSEG2 is staged at $%04X + %d pages: not between LSEG and the kernel' % (l2_stage, l2_pages))
+hw = ROOT / 'build/direct/maux/inc/mm.hw.equ'
+if hw.exists():
+    org = int(re.search(r'^LSEG2_ORG\s+equ\s+\$([0-9A-Fa-f]+)', hw.read_text(), re.M)[1], 16)
+    if org != l2_dest:
+        errs.append('the kernel is assembled for LSEG2 at $%04X, __init copies it to $%04X' % (org, l2_dest))
 if kseg_dest + kseg_pages * 256 > lc_at:
     errs.append('KSEG ($%04X + %d pages) reaches COPYIN_LC ($%04X)' % (kseg_dest, kseg_pages, lc_at))
 if errs:
@@ -69,6 +86,6 @@ if errs:
     for e in errs:
         print('  ' + e)
     sys.exit(1)
-print('check-lc-map: PASS  KSEG $%04X-$%04X | COPYIN_LC $%04X (%d B, page to $%04X) | arena $%04X-$%04X (%d B) | vectors $FF00-$FFFF'
-      % (kseg_dest, kseg_dest + kseg_pages * 256 - 1, lc_at, lc_len, copyin_end - 1, drv_base, drv_top - 1,
+print('check-lc-map: PASS  LSEG2 $%04X-$%04X | KSEG $%04X-$%04X | COPYIN_LC $%04X (%d B, page to $%04X) | arena $%04X-$%04X (%d B) | vectors $FF00-$FFFF'
+      % (l2_dest, l2_dest + l2_pages * 256 - 1, kseg_dest, kseg_dest + kseg_pages * 256 - 1, lc_at, lc_len, copyin_end - 1, drv_base, drv_top - 1,
          drv_top - drv_base))

@@ -1,4 +1,4 @@
-From 773ae257bb51fb5a2e292c85ff6192d53b06c964 Mon Sep 17 00:00:00 2001
+From 97d9d788b11a2785ee604ff0f2b739e940a74cfa Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Sat, 12 Dec 2026 23:00:32 -0600
 Subject: [PATCH] Direct kernel: non-blocking reads and writes, pipe readiness
@@ -145,7 +145,7 @@ index 05d1a50..b2422ad 100644
  * -- K2: bulk pipe write, mirror image of PRC_READ's bulk read
  * -- above. "Full" is BYTES=$FF (the 8-bit count's own ceiling,
 diff --git a/src/kernel/procpoll.s b/src/kernel/procpoll.s
-index eec8964..200eb72 100644
+index 8dbed3e..7ecc287 100644
 --- a/src/kernel/procpoll.s
 +++ b/src/kernel/procpoll.s
 @@ -36,6 +36,7 @@ POLL_SYSCALL
@@ -157,7 +157,7 @@ index eec8964..200eb72 100644
  :loop       ldx   PL_FD
              lda   PRC_PARM
 @@ -71,15 +72,8 @@ POLL_SYSCALL
- :ser        lda   SER_BYTES
+ :ser        jsr   SERI_POLL          ;A2-960: looks first
              bne   :ready
              bra   :next
 -:oft        tax
@@ -197,11 +197,11 @@ index 890c2a2..4684957 100644
              cmp   #TTY_RD_CHAN      ;A2-885: console and
              bcc   SCH_WAKE1         ;serial reads
 diff --git a/src/kernel/ser.s b/src/kernel/ser.s
-index 37253fa..b83e01d 100644
+index 4dc8efd..595821e 100644
 --- a/src/kernel/ser.s
 +++ b/src/kernel/ser.s
-@@ -253,7 +253,7 @@ SER_READ
- :want       lda   SER_BYTES
+@@ -266,7 +266,7 @@ SER_READ
+ :want       jsr   SERI_POLL          ;A2-960: looks first
              bne   :havedata
              lda   #SER_RD_CHAN
 -            jmp   PRC_BLCK_RTRY
@@ -210,7 +210,7 @@ index 37253fa..b83e01d 100644
              lda   SER_BYTES
              cmp   P_COUNT
 diff --git a/src/kernel/tty.s b/src/kernel/tty.s
-index efe566e..967ba33 100644
+index 57dd1ac..421a2b2 100644
 --- a/src/kernel/tty.s
 +++ b/src/kernel/tty.s
 @@ -186,7 +186,7 @@ TTY_READ
@@ -223,13 +223,13 @@ index efe566e..967ba33 100644
              lda   VC_IN_LEN
              sbc   VC_IN_POS
 diff --git a/src/test/playtest.s b/src/test/playtest.s
-index 389adac..2a8fee3 100644
+index 003981a..af6e2b7 100644
 --- a/src/test/playtest.s
 +++ b/src/test/playtest.s
-@@ -214,4 +214,5 @@ CSEG_END
- LSEG_LOW
+@@ -215,4 +215,5 @@ LSEG_LOW
              org   LSEG_ORG
              put   ../kernel/loopseg.s
+             put   ../kernel/serlseg.s
 +            put   ../kernel/pollnb.s
  LSEG_END
 -- 

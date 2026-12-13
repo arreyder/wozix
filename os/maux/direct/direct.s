@@ -50,6 +50,9 @@ BIF_TIMER_OFF = $10
 KSEG_STAGE  = $B400             ; the image places KSEG here
 KSEG_DEST   = $D400
 KSEG_PAGES  = 12
+LSEG2_STAGE = $1B00             ; LSEG2 (A2-964): staged in the loop-mount buffers, which the
+LSEG2_DEST  = $D000             ; direct kernel does not use before __init is done; it goes
+LSEG2_PAGES = 4                 ; below KSEG, in the same bank
 LC_LEN      = 192               ; COPYIN_LC (copyin.s), staged by the image at LC_STAGE
 LC_STAGE    = $0A00             ; ... in a segment of its own (A2-933): the init buffer it
                                 ; used to be staged in moved up with the BSS (A2-929)
@@ -297,7 +300,14 @@ init:
         cld
         ldx #$FF
         txs
-        jsr kseg                ; first: it is staged up to $BFFF, where the
+        lda #>KSEG_STAGE        ; first: it is staged up to $BFFF, where the
+        ldy #>KSEG_DEST
+        ldx #KSEG_PAGES
+        jsr lc_copy
+        lda #>LSEG2_STAGE       ; and LSEG2, before anything uses $1B00
+        ldy #>LSEG2_DEST
+        ldx #LSEG2_PAGES
+        jsr lc_copy
         ldx #BI_SIZE-1          ; BSS below is (A2-929), and bi is copied after
 :       lda BI,x
         sta bi,x
@@ -317,7 +327,10 @@ init:
         ora bi+BI_FS_START+2
         bne no_bi
 
-        jsr lc_copyin
+        lda #>LC_STAGE
+        ldy #>K_COPYIN_LC
+        ldx #1
+        jsr lc_copy
         jsr global_page
         jsr vectors
         jsr vfs_mount
@@ -384,29 +397,18 @@ global_page:
         sta dv_all
         rts
 
-; KSEG to language-card bank 2 (the kernel's LCBANK1_RAM), and COPYIN_LC (A2-909, the long
-; copy of COPYIN_ENTRY) to the card's common half, before anything calls COPYIN_ENTRY with the
-; card reading RAM: one copy of X pages from (MLIPTR) to (MLIPTR+2). COPYIN_LC is staged at
-; $0A00 by a segment of its own (A2-933; free until the kernel runs and not the SmartPort's
-; $0800 buffer) and is one page here: its 192 bytes, and 64 of whatever follows them, into
-; $E000-$E0FF, which the driver arena (from $E100) leaves alone.
-        .assert (<KSEG_STAGE | <KSEG_DEST | <LC_STAGE | <K_COPYIN_LC) = 0, error, "the copy keeps page-aligned addresses"
-kseg:   stz MLIPTR
-        lda #>KSEG_STAGE
-        sta MLIPTR+1
-        stz MLIPTR+2
-        lda #>KSEG_DEST
-        sta MLIPTR+3
-        ldx #KSEG_PAGES
-        bra copy_lc
-lc_copyin:
+; KSEG and LSEG2 to language-card bank 2 (the kernel's LCBANK1_RAM), and COPYIN_LC (A2-909,
+; the long copy of COPYIN_ENTRY) to the card's common half, before anything calls COPYIN_ENTRY
+; with the card reading RAM. COPYIN_LC is staged at $0A00 by a segment of its own (A2-933; free
+; until the kernel runs and not the SmartPort's $0800 buffer) and is one page here: its 192
+; bytes, and 64 of whatever follows them, into $E000-$E0FF, which the driver arena (from
+; $E100) leaves alone. lc_copy: X pages from page A to page Y of the card.
+        .assert (<KSEG_STAGE | <KSEG_DEST | <LC_STAGE | <K_COPYIN_LC | <LSEG2_STAGE | <LSEG2_DEST) = 0, error, "the copy keeps page-aligned addresses"
+lc_copy:
         stz MLIPTR
-        lda #>LC_STAGE
         sta MLIPTR+1
         stz MLIPTR+2
-        lda #>K_COPYIN_LC
-        sta MLIPTR+3
-        ldx #1
+        sty MLIPTR+3
 copy_lc:
         bit $C083
         bit $C083
@@ -1361,7 +1363,7 @@ m_serial: .byte "Serial: slot 2 6551, RTS/CTS in interrupt mode", $0D, 0
 m_mirror: .byte "Boot log also on serial at ", 0
 m_115200: .byte "115200", 0
 m_baud:   .byte " baud", $0D, 0
-m_map:    .byte "map: kernel $2000, glue $1000, KSEG LC2 $D400, vfs bank 59", $0D, 0
+m_map:    .byte "map: kernel $2000, glue $1000, KSEG LC2 $D000, vfs bank 59", $0D, 0
 m_init:   .byte "Starting ", 0
 m_msh:    .byte "/bin/msh", 0
 m_sh:     .byte "/bin/sh", 0
