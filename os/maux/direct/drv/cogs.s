@@ -1,8 +1,9 @@
 ; A2CoGS micro-driver: the card's frame protocol over its two FIFOs, linked in the shared LC
 ; RAM above w5100.drv. See cogs-abi.md; the contract is the card's Technical Reference.
-; link: $E800
+; link: $F000
         .setcpu "65C02"
         .include "drv.inc"
+        .include "sock.inc"
 
 ; Why a call fails (mailbox reason byte; 0 after a success)
 R_ABSENT  = 1                   ; no CoGS was found at boot
@@ -141,6 +142,7 @@ in_skip:
         clc                     ; absence is not a loader error
         rts
 in_found:
+        jsr claim
         lda scan
         sta mailbox
         ora #'0'
@@ -172,6 +174,23 @@ in_mute:
         lda #<msg_mute
         ldx #>msg_mute
         clc
+        rts
+
+; The shared socket hook (drv/sock-abi.md): the first socket driver that finds its hardware
+; keeps it. w5100.drv loads first, so a machine with both uses the W5100.
+claim:  lda SK_HOOK+1
+        bne :+
+        lda #<sk_entry
+        sta SK_HOOK
+        lda #>sk_entry
+        sta SK_HOOK+1
+:       rts
+
+; No socket operations yet: the card has client sockets only (no listen or accept), and what
+; arrives is pushed on one FIFO for all four. Every call says so.
+sk_entry:
+        lda #SKE_NOSYS
+        sec
         rts
 
 ; A in decimal at msg_fw,X, no leading zeros. Advances X.

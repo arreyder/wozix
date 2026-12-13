@@ -8,7 +8,15 @@
  * (512 bytes at most), a read takes one and drops what does not fit. O_NONBLOCK works. The
  * descriptor closes with the process, and a TCP connection with it gets its FIN.
  *
- * ENODEV: no socket driver, or no chip. EMFILE: all four sockets (or descriptors) in use.
+ * ksock_listen() returns a listening descriptor: poll() reports POLLIN when a connection
+ * waits, and ksock_accept() returns it on a new descriptor. accept waits unless the listener
+ * is O_NONBLOCK (EAGAIN). There is no queue: each connection takes one of the chip's four
+ * sockets and the listener takes another, so with a listener at most three connections are
+ * open and listening, and a fourth leaves the listener deaf until a socket is free (clients
+ * are refused meanwhile).
+ *
+ * ENODEV: no socket driver, or no chip. ENOSYS: a CoGS, whose driver has no sockets yet.
+ * EMFILE: all four sockets (or descriptors) in use.
  * A connection refused or timed out reads and writes as EIO; ksock_status() tells which. */
 #ifndef MAUX_KSOCK_H
 #define MAUX_KSOCK_H
@@ -27,5 +35,7 @@
 /* addr: the peer's IPv4 address, four bytes as on the wire. lport 0 picks a port. */
 int ksock_open(int type, const unsigned char *addr, unsigned port, unsigned lport);
 int ksock_status(int fd);
+int ksock_listen(unsigned port);
+int ksock_accept(int fd);
 
 #endif

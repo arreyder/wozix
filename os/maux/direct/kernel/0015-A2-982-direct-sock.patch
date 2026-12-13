@@ -1,18 +1,18 @@
-From 125a7f3b03d136fdeb2600e94473a8d870ed2d2d Mon Sep 17 00:00:00 2001
+From ded7e73eacc0f94f6b01d7687d229cb50107188f Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Sun, 13 Dec 2026 09:09:29 -0600
 Subject: [PATCH] Direct kernel: socket descriptors on a driver hook (A2-982)
 
 ---
  inc/mm.annex2.equ     |   1 +
- inc/sc.proc.equ       |   2 +
- src/kernel/lseg2.s    | 251 ++++++++++++++++++++++++++++++++++++++++++
+ inc/sc.proc.equ       |   4 +
+ src/kernel/lseg2.s    | 285 ++++++++++++++++++++++++++++++++++++++++++
  src/kernel/pollnb.s   |  12 ++
  src/kernel/procfd2.s  |   6 +
  src/kernel/procmli.s  |   4 +
  src/kernel/procmli3.s |   4 +
  src/kernel/procnet.s  |  10 +-
- 8 files changed, 289 insertions(+), 1 deletion(-)
+ 8 files changed, 325 insertions(+), 1 deletion(-)
 
 diff --git a/inc/mm.annex2.equ b/inc/mm.annex2.equ
 index d0442a5..eb789a1 100644
@@ -27,20 +27,22 @@ index d0442a5..eb789a1 100644
                                     ;+$80, EOF in the slot's mark
  OFT_BLK     equ   4                ;OFT_TYPE tag: /dev/sNdM
 diff --git a/inc/sc.proc.equ b/inc/sc.proc.equ
-index 8787349..5553c0a 100644
+index 8787349..ccddb8d 100644
 --- a/inc/sc.proc.equ
 +++ b/inc/sc.proc.equ
-@@ -400,6 +400,8 @@ NETOP_UNLOCK equ   3
+@@ -400,6 +400,10 @@ NETOP_UNLOCK equ   3
  NETOP_FLUSH equ   4
  NETOP_STATS equ   5
  NETOP_UNWAIT equ  6         ;withdraw a lock wait or handoff
 +NETOP_SOCK equ  7          ;A2-982: open a socket (lseg2.s)
 +NETOP_SSTAT equ 8          ;A2-982: a socket's readiness
++NETOP_LISTEN equ 9         ;A2-986: a listening socket
++NETOP_ACCEPT equ 10        ;A2-986: a connection from one (never waits)
  * -- SYS_KSTAT (apple2-lab local, patch 0008, prockstat.s):
  * -- measured system and per-PID resource accounting.
  SYS_KSTAT   equ   29
 diff --git a/src/kernel/lseg2.s b/src/kernel/lseg2.s
-index 51ce819..2e22264 100644
+index 51ce819..d3fd7b2 100644
 --- a/src/kernel/lseg2.s
 +++ b/src/kernel/lseg2.s
 @@ -23,6 +23,8 @@
@@ -52,7 +54,7 @@ index 51ce819..2e22264 100644
              cmp   #OFT_PIPE_W
              beq   :write
              cmp   #OFT_PIPE_R
-@@ -45,6 +47,255 @@ PIPE_POLL   ldy   OFT_PIPE,x      ;X = the OFT index
+@@ -45,6 +47,289 @@ PIPE_POLL   ldy   OFT_PIPE,x      ;X = the OFT index
  :yes        sec
              rts
  
@@ -93,13 +95,15 @@ index 51ce819..2e22264 100644
 +SK_PROTO    equ   $E0ED
 +SK_N        equ   $E0EE           ;the socket in hand
 +SK_SLOT     equ   $E0EF           ;the OFT entry being made
-+SK_BACK     equ   $E0F0           ;4: each socket's backoff, ticks
++SK_BACK     equ   $E0F0           ;8: each handle's backoff, ticks
 +SK_HOOK     equ   $E0FE           ;the driver's entry, 0 = none
 +SKOP_STAT   equ   0
 +SKOP_OPEN   equ   1
 +SKOP_READ   equ   2
 +SKOP_WRITE  equ   3
 +SKOP_CLOSE  equ   4
++SKOP_LISTEN equ   5               ;A2-986
++SKOP_ACCEPT equ   6
 +SKS_READY   equ   $0D             ;IN, HUP, ERR
 +SK_ENODEV   equ   $2F             ;device offline: ENODEV
 +
@@ -116,36 +120,42 @@ index 51ce819..2e22264 100644
 +SK_SYS      lda   PRC_PARM
 +            cmp   #NETOP_SOCK
 +            beq   SK_OPEN
++            cmp   #NETOP_LISTEN
++            beq   SK_OPEN
 +            cmp   #NETOP_SSTAT
 +            beq   SK_SSTAT
++            cmp   #NETOP_ACCEPT
++            beq   SK_ACCEPT
 +SK_INVAL    lda   #ERR_INVAL
 +            sec
 +            rts
 +
 +* NETOP_SSTAT: arg = fd. A = the driver's status bits.
-+SK_SSTAT    lda   PRC_PARM+1
-+            cmp   #8
++SK_SSTAT    jsr   SK_FDSOCK
 +            bcs   SK_INVAL
-+            sta   P_FD
-+            lda   K_CURPID
-+            sta   P_PID
-+            jsr   PRC_GET_FDOBJ     ;0 = closed
-+            beq   SK_INVAL
-+            cmp   #FD_DEV_BASE
-+            bcs   SK_INVAL
-+            tax
-+            lda   OFT_TYPE,x
-+            cmp   #OFT_SOCK
-+            bne   SK_INVAL
-+            lda   OFT_PIPE,x
-+            tax
 +            lda   #SKOP_STAT
 +            jmp   SK_DRV
 +
++* NETOP_ACCEPT: arg = a listener's fd. A = a new fd for a waiting
++* connection, else ERR_AGAIN: the SDK waits, with poll().
++SK_ACCEPT   jsr   SK_FDSOCK
++            bcs   SK_INVAL
++            stx   SK_N
++            jsr   SK_SLOTS          ;before the driver gives one up
++            bcc   :room
++            jmp   SK_FULL
++:room       ldx   SK_N
++            lda   #SKOP_ACCEPT
++            jsr   SK_DRV            ;not a listener: ERR_INVAL
++            bcc   :got
++            rts
++:got        jmp   SK_BIND
++
 +* NETOP_SOCK: arg = 1 TCP or 2 UDP, buf = local port, peer
-+* address, peer port (8 bytes, network order). A = the new fd.
++* address, peer port (8 bytes, network order). NETOP_LISTEN: arg
++* = 1, the local port only is used. A = the new fd.
 +SK_OPEN     lda   SK_HOOK+1
-+            beq   :nodev
++            beq   SK_NODEV
 +            lda   PRC_PARM+1
 +            sta   SK_PROTO
 +            jsr   PRC_SEL_CRBNK
@@ -162,25 +172,19 @@ index 51ce819..2e22264 100644
 +            jsr   COPYIN_ENTRY
 +            lda   K_CPY_ERR
 +            bne   SK_INVAL
-+            jsr   PRC_FND_FR_FD     ;P_FD
-+            bcs   :full
-+            jsr   OFT_SCAN          ;X = a free entry
-+            bcs   :full
-+            stx   SK_SLOT
-+            lda   #0                ;the sockets held
-+            ldx   #OFT_COUNT-1
-+:held       ldy   OFT_TYPE,x
-+            cpy   #OFT_SOCK
-+            bne   :next
-+            ldy   OFT_PIPE,x
-+            ora   PL_BIT,y
-+:next       dex
-+            bne   :held
-+            tax
-+            lda   #SKOP_OPEN
++            jsr   SK_SLOTS
++            bcc   :room
++            jmp   SK_FULL
++:room       ldy   #SKOP_OPEN
++            lda   PRC_PARM
++            cmp   #NETOP_LISTEN
++            bne   :op
++            ldy   #SKOP_LISTEN
++:op         tya
 +            jsr   SK_DRV
-+            bcs   :out
-+            ldx   SK_SLOT
++            bcs   SK_NONE
++* A = the driver's handle: give it the entry and the descriptor
++SK_BIND     ldx   SK_SLOT
 +            sta   OFT_PIPE,x
 +            tay
 +            lda   #0
@@ -195,12 +199,44 @@ index 51ce819..2e22264 100644
 +            jsr   PRC_SET_FDOBJ
 +            lda   P_FD
 +            clc
-+:out        rts
-+:full       lda   #ERR_NFILE
++SK_NONE     rts
++SK_NODEV    lda   #SK_ENODEV
 +            sec
 +            rts
-+:nodev      lda   #SK_ENODEV
++
++* A free descriptor (P_FD) and open-file entry (SK_SLOT), or set
++* carry and SK_FULL's error.
++SK_SLOTS    jsr   PRC_FND_FR_FD     ;P_FD
++            bcs   SK_FULL
++            jsr   OFT_SCAN          ;X = a free entry
++            bcs   SK_FULL
++            stx   SK_SLOT
++            rts
++SK_FULL     lda   #ERR_NFILE
 +            sec
++            rts
++
++* X = the handle of the socket PRC_PARM+1 names. Carry set: it
++* names none.
++SK_FDSOCK   lda   PRC_PARM+1
++            cmp   #8
++            bcs   :no
++            sta   P_FD
++            lda   K_CURPID
++            sta   P_PID
++            jsr   PRC_GET_FDOBJ     ;0 = closed
++            beq   :no
++            cmp   #FD_DEV_BASE
++            bcs   :no
++            tax
++            lda   OFT_TYPE,x
++            cmp   #OFT_SOCK
++            bne   :no
++            lda   OFT_PIPE,x
++            tax
++            clc
++            rts
++:no         sec
 +            rts
 +
 +* PRC_READ's and PRC_WRITE's socket arm. X = the OFT entry, carry

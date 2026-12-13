@@ -144,6 +144,8 @@ int maux_sock_poll(unsigned char id);
 #define SYS_NET     28
 #define NETOP_SOCK  7           /* open one: protocol, then the 8-byte address block */
 #define NETOP_SSTAT 8           /* its KSOCK_* bits */
+#define NETOP_LISTEN 9          /* a listener: the address block's local port */
+#define NETOP_ACCEPT 10         /* a connection from one: EAGAIN when none waits */
 #define FD_DEV_BASE 0x80
 
 #define BANK_ID (*(volatile unsigned char *)0xFF2E)   /* this process's bank = pid */

@@ -29,7 +29,7 @@ assert tx * 8 in code, 'TX is not unrolled eight times'
 assert rx * 8 in code, 'RX is not unrolled eight times'
 da65 = shutil.which('da65')
 if da65:
-    out = subprocess.run([da65, '--cpu', '65C02', '-S', '0xE800', str(driver)],
+    out = subprocess.run([da65, '--cpu', '65C02', '-S', '0xF000', str(driver)],
                          capture_output=True, text=True, check=True).stdout
     bad = [l for l in out.splitlines() if re.search(r'\$C0[89A-F][0-9A-F]\s*,\s*[XYxy]', l)]
     assert not bad, 'indexed I/O in the driver: %s' % bad[:3]

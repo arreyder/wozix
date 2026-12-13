@@ -1,6 +1,6 @@
 # A2CoGS micro-driver interface
 
-`cogs.drv` is linked at `$E800`, above `w5100.drv`, and requests resident space. Its header's
+`cogs.drv` is linked at `$F000`, above `w5100.drv`, and requests resident space. Its header's
 entry field is a kernel-call entry; the word after the 24-byte header points to its mailbox in
 the same LC image. No userland syscall exposes the entry. A kernel caller maps main LC RAM for
 reading and writing, holds exclusive access to the card and provides main-memory buffers. Calls
@@ -84,6 +84,14 @@ A = operation. A=0 and carry clear: success. A=1 and carry set: failure, byte 1 
 Commands whose answer comes as an event (CONNECT, SEND, CLOSE, HTTP) name it in byte 8;
 everything before it, including the data events, is skipped, so a caller that wants a stream
 uses operation 2 after sending. Matching on the socket or handle byte is the caller's.
+
+## The kernel's socket hook
+
+If it finds a card and the [socket hook](sock-abi.md) is free, `init` takes it.
+Every socket operation answers `ENOSYS`; nothing goes to the card. A data path
+needs two things this driver does not have: the card has four client sockets and
+no listen or accept, and what arrives is pushed as `DATA` frames on one FIFO for
+all of them, so a read of one socket must park the others' bytes somewhere.
 
 ## Speed
 

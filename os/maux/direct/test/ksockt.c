@@ -2,7 +2,9 @@
  * by port. A HOST test program, not installed on any card.
  *
  *   ksockt test N     the checks; the source port sends N bytes
+ *   ksockt server     the listener checks; sim.c --w5100-clients 7
  *   ksockt nodev      without a chip: opening says ENODEV
+ *   ksockt nosys      with only a CoGS: its driver answers ENOSYS
  *   ksockt rx|tx N    move N bytes through a socket, between two cycle marks
  *   ksockt brx|btx N  the same through a broker process and a pipe */
 #include <errno.h>
@@ -254,6 +256,167 @@ static void t_limits(void)
         close(fd[i]);
 }
 
+/* ---------------------------------------------------------------- listeners (A2-986) */
+
+/* what client k sends (sim.c): read it, check it, send it back; then it closes */
+static int serve(int fd, unsigned k)
+{
+    unsigned len = 40 + 10 * (k % 8), got = 0, i, wrong = 0;
+    int n;
+    while (got < len && (n = read(fd, buf + got, len - got)) > 0)
+        got += (unsigned)n;
+    for (i = 0; i < got; ++i)
+        if (buf[i] != (unsigned char)(k * 31u + i * 7u))
+            ++wrong;
+    if (write(fd, buf, got) != (int)got)
+        return 0;
+    return got == len && !wrong && read(fd, buf, 1) == 0;
+}
+
+static int four_free(const char *name)
+{
+    int fd[4], i, n = 0;
+    for (i = 0; i < 4; ++i)
+        n += (fd[i] = connected(7)) >= 0;
+    ok(n == 4, name);
+    for (i = 0; i < 4; ++i)
+        close(fd[i]);
+    return n == 4;
+}
+
+static void t_listen(void)
+{
+    int l, fd, c[3], i, n;
+    unsigned got;
+    ok(ksock_listen(0) == -1 && errno == EINVAL, "no port 0");
+    l = ksock_listen(7777);
+    ok(l >= 3, "listen");
+    nonblock(l, 1);
+    fd = ksock_accept(l);
+    ok(fd == -1 && errno == EAGAIN, "accept EAGAIN");
+    nonblock(l, 0);
+    n = read(l, buf, 1);
+    ok(n == -1 && errno == EINVAL, "no read on a listener");
+    n = write(l, buf, 1);
+    ok(n == -1 && errno == EINVAL, "no write on a listener");
+    ok(wait_for(l, POLLIN, 3000) == POLLIN, "poll listener");
+    c[0] = ksock_accept(l);
+    ok(c[0] >= 3 && c[0] != l, "accept");
+    ok(ksock_status(c[0]) & KSOCK_CONN, "accepted is connected");
+    fd = ksock_accept(c[0]);
+    ok(fd == -1 && errno == EINVAL, "no accept on a connection");
+    ok(serve(c[0], 0), "client 0");
+    close(c[0]);
+    c[0] = ksock_accept(l);                 /* has to wait for it */
+    ok(c[0] >= 3 && serve(c[0], 1), "blocking accept");
+    close(c[0]);
+    /* three held and the listener: all four sockets */
+    for (i = 0; i < 3; ++i)
+        c[i] = ksock_accept(l);
+    ok(c[0] >= 0 && c[1] >= 0 && c[2] >= 0, "three at once");
+    fd = tcp(7);
+    ok(fd == -1 && errno == EMFILE, "the listener holds the fourth");
+    fd = ksock_accept(l);                   /* which now becomes a connection */
+    ok(fd >= 0, "fourth connection");
+    ok(wait_for(l, POLLIN, 500) == 0, "deaf with four open");
+    ok(serve(c[0], 2), "client 2");
+    close(c[0]);
+    ok(wait_for(l, POLLIN, 3000) == POLLIN, "listening again");
+    c[0] = ksock_accept(l);
+    ok(c[0] >= 0, "accept after a close");
+    ok(serve(c[1], 3), "client 3");
+    ok(serve(c[2], 4), "client 4");
+    ok(serve(fd, 5), "client 5");
+    ok(serve(c[0], 6), "client 6");
+    close(fd);
+    for (i = 0; i < 3; ++i)
+        close(c[i]);
+    ok(close(l) == 0, "close listener");
+    fd = ksock_accept(l);
+    ok(fd == -1 && errno == EINVAL, "closed listener");
+
+    l = ksock_listen(7778);                 /* the first attempt dies in its handshake */
+    fd = ksock_accept(l);
+    ok(fd >= 0 && serve(fd, 7), "after a failed handshake");
+    close(fd);
+    close(l);
+
+    l = ksock_listen(7779);                 /* a client that sends and is gone */
+    ok(wait_for(l, POLLIN, 3000) == POLLIN, "came and left");
+    fd = ksock_accept(l);
+    for (got = 0; (n = read(fd, buf + got, sizeof buf - got)) > 0; got += (unsigned)n)
+        ;
+    ok(n == 0 && got == 40 && buf[1] == (unsigned char)(8u * 31u + 7u), "its bytes");
+    close(fd);
+    close(l);
+    l = ksock_listen(7779);
+    ok(l >= 0, "the port again");
+    close(l);
+}
+
+static void t_listeners(void)
+{
+    int l[4], i, fd, status = 0;
+    pid_t pid;
+    for (i = 0; i < 4; ++i)
+        l[i] = ksock_listen(7800 + i);
+    ok(l[0] >= 0 && l[1] >= 0 && l[2] >= 0 && l[3] >= 0, "four listeners");
+    fd = ksock_listen(7805);
+    ok(fd == -1 && errno == EMFILE, "no fifth listener");
+    for (i = 0; i < 4; ++i)
+        close(l[i]);
+    pid = fork();
+    if (pid == 0) {                         /* exits holding two */
+        _exit(ksock_listen(7800) < 0 || ksock_listen(7801) < 0);
+    }
+    reap(pid);
+    four_free("listeners reclaimed at exit");
+    pid = fork();
+    if (pid == 0) {
+        ksock_accept(ksock_listen(7800));   /* nobody will come */
+        _exit(3);
+    }
+    sleep(2);
+    ok(kill(pid, SIGKILL) == 0, "kill");
+    ok(waitpid(pid, &status, 0) == pid && status != 0 && status != (3 << 8), "killed in accept");
+    four_free("listener reclaimed after kill");
+}
+
+/* With 80STORE on, $0400-$07FF follows PAGE2, not RAMRD and RAMWRT: a copy that did not turn
+ * it off would move the screen's bytes. $0600 of this process's bank is free memory. */
+static void t_80store(void)
+{
+    volatile unsigned char *low = (volatile unsigned char *)0x0600;
+    unsigned char on;
+    int fd = connected(7), n;
+    unsigned i, wrong = 0;
+    for (i = 0; i < 100; ++i)
+        low[i] = pattern(i);                /* 80STORE off: this bank's */
+    *(volatile unsigned char *)0xC001 = 0;
+    n = write(fd, (const void *)low, 100);
+    on = *(volatile unsigned char *)0xC018;
+    *(volatile unsigned char *)0xC000 = 0;
+    ok(n == 100 && (on & 0x80), "80STORE write");
+    n = read(fd, buf, sizeof buf);
+    for (i = 0; i < 100; ++i)
+        wrong += buf[i] != pattern(i);
+    ok(n == 100 && !wrong, "80STORE write moved this bank's bytes");
+    for (i = 0; i < 100; ++i) {
+        low[i] = 0xEE;
+        buf[i] = pattern(i + 3);
+    }
+    ok(write(fd, buf, 100) == 100, "80STORE echo");
+    *(volatile unsigned char *)0xC001 = 0;
+    n = read(fd, (void *)low, 100);
+    on = *(volatile unsigned char *)0xC018;
+    *(volatile unsigned char *)0xC000 = 0;
+    ok(n == 100 && (on & 0x80), "80STORE read, and left on");
+    for (i = 0, wrong = 0; i < 100; ++i)
+        wrong += low[i] != pattern(i + 3);
+    ok(!wrong, "80STORE read filled this bank");
+    close(fd);
+}
+
 static void rx(unsigned total, int broker)
 {
     int p[2], fd, n;
@@ -341,8 +504,16 @@ int main(int argc, char **argv)
         t_send();
         t_udp();
         t_limits();
+    } else if (!strcmp(what, "server")) {
+        t_listen();
+        t_listeners();
+        t_80store();
     } else if (!strcmp(what, "nodev")) {
         ok(tcp(7) == -1 && errno == ENODEV, "no chip");
+        ok(ksock_listen(80) == -1 && errno == ENODEV, "no chip, no listener");
+    } else if (!strcmp(what, "nosys")) {
+        ok(tcp(7) == -1 && errno == ENOSYS, "cogs open");
+        ok(ksock_listen(80) == -1 && errno == ENOSYS, "cogs listen");
     } else if (!strcmp(what, "rx") || !strcmp(what, "brx")) {
         rx(n, what[0] == 'b');
     } else if (!strcmp(what, "tx") || !strcmp(what, "btx")) {

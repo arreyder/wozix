@@ -11,37 +11,7 @@ R_NOSPACE = 5                   ; the TX ring has less room than the send needs
 R_TIMEOUT = 6                   ; a command was not accepted, or a register would not hold still
 R_REFUSED = 7                   ; a receive that stays pending: too big for the buffer or malformed
 
-; The socket driver ABI (A2-982, sock-abi.md). The kernel and a socket driver share this
-; page, which every boot clears: a parameter block and the driver's entry.
-SK_PB     = $E0E0
-SK_BUF    = SK_PB+0             ; the caller's address
-SK_BANK   = SK_PB+2             ; the caller's RamWorks bank
-SK_LEN    = SK_PB+3             ; 16 bits: bytes asked for; bytes moved on return
-SK_LPORT  = SK_PB+5             ; network byte order, 0 = the driver picks one
-SK_RADDR  = SK_PB+7
-SK_RPORT  = SK_PB+11
-SK_PROTO  = SK_PB+13            ; 1 TCP, 2 UDP
-SK_HOOK   = $E0FE               ; the entry of the socket driver, 0 = none
-
-SKOP_STAT  = 0                  ; X = socket: A = SKS_* bits
-SKOP_OPEN  = 1                  ; X = mask of sockets in use: A = the new socket
-SKOP_READ  = 2                  ; X = socket
-SKOP_WRITE = 3
-SKOP_CLOSE = 4
-
-SKS_IN    = $01                 ; a read would not wait: data, or the end
-SKS_OUT   = $02                 ; a write would not wait
-SKS_HUP   = $04                 ; the peer has closed
-SKS_ERR   = $08                 ; the connection failed
-SKS_CONN  = $10                 ; connected
-SKS_TIMEO = $20                 ; ... it failed by timing out
-
-; carry set: A is the maux error byte the system call returns
-SKE_IO    = $27
-SKE_INVAL = $E1
-SKE_AGAIN = $E4
-SKE_PIPE  = $E5
-SKE_NFILE = $E9
+        .include "sock.inc"
 
 SK_SOCKETS = 4
 SK_CAP     = 512                ; bytes one call moves: bounds the time interrupts stay off
@@ -786,9 +756,9 @@ socket_drop:
         jmp command
 
 ; ---------------------------------------------------------------- kernel sockets (A2-982)
-; A = SKOP_*, X = the socket (OPEN: the sockets in use). The kernel calls with interrupts
-; masked, ALTZP, RAMRD and RAMWRT main, the card reading and writing this LC bank. Carry
-; clear: success. Carry set: A = the error byte.
+; A = SKOP_*, X = the handle. The kernel calls with interrupts masked, ALTZP, RAMRD and
+; RAMWRT main, the card reading and writing this LC bank. Carry clear: success. Carry set:
+; A = the error byte.
 sk_entry:
         php
         cld
@@ -801,13 +771,12 @@ sk_entry:
         lda sk_op
         cmp #SKOP_OPEN
         beq @open
+        cmp #SKOP_LISTEN
+        beq @listen
         ldx sk_n
         cpx #SK_SOCKETS
-        bcs @inval
-        txa
-        clc
-        adc #4
-        sta sockpage
+        bcs @server
+        jsr sk_page
         lda sk_op
         beq @stat
         cmp #SKOP_READ
@@ -822,7 +791,30 @@ sk_entry:
 @fail:  plp
         sec
         rts
+@server: cpx #2*SK_SOCKETS
+        bcs @inval
+        txa
+        sec
+        sbc #SK_SOCKETS
+        sta sk_l
+        tax
+        lda ls_live,x
+        beq @inval
+        lda sk_op
+        beq @lstat
+        cmp #SKOP_ACCEPT
+        beq @accept
+        cmp #SKOP_CLOSE
+        bne @inval              ; a listener is not read or written
+        jsr ls_close
+        bra @done
 @open:  jsr sk_open
+        bra @done
+@listen: jsr ls_listen
+        bra @done
+@lstat: jsr ls_stat
+        bra @done
+@accept: jsr ls_accept
         bra @done
 @stat:  jsr sk_stat
         bra @done
@@ -836,59 +828,84 @@ sk_entry:
         clc
         rts
 
-; X = mask of the sockets the kernel holds. A closed one is preferred: one still sending
-; its FIN is left to finish while another is free.
-sk_open:
-        lda SK_PROTO
-        beq @inval
-        cmp #3
-        bcs @inval
-        lda sk_n                ; (sk_entry left X there)
-        sta sk_busy
-        stz sk_n
-        lda #$FF
-        sta sk_pick
-@scan:  ldx sk_n
-        lda sk_bit,x
-        and sk_busy
-        bne @next               ; held
+; The register page of socket X.
+sk_page:
         txa
         clc
         adc #4
         sta sockpage
+        rts
+
+; A socket nobody holds, in X and sk_n with its page set. A closed one is preferred, then
+; one whose data has all been acknowledged (closing it loses nothing), and then, for
+; A = 0, any. Carry set: none.
+sk_find:
+        sta sk_strict
+        stz sk_n
+        lda #$FF
+        sta sk_pick
+        sta sk_any
+@scan:  ldx sk_n
+        lda sk_used,x
+        bne @next
+        jsr sk_page
         lda #3                  ; Sn_SR
         jsr sockaddr
         jsr readreg
-        beq @take               ; closed: this one
-        lda sk_pick
-        bpl @next
-        stx sk_pick             ; busy closing: the one to take if there is no better
+        beq @take
+        ldx sk_n
+        stx sk_any
+        lda #$20                ; Sn_TX_FSR: all 2 KiB free is all acknowledged
+        jsr sk_size
+        bcs @next
+        lda lo1
+        bne @next
+        lda hi1
+        cmp #8
+        bne @next
+        lda sk_n
+        sta sk_pick
 @next:  inc sk_n
         lda sk_n
         cmp #SK_SOCKETS
         bcc @scan
         ldx sk_pick
-        bpl @take
-        lda #SKE_NFILE
-        sec
+        bpl @got
+        lda sk_strict
+        bne @none
+        ldx sk_any
+        bpl @got
+@none:  sec
         rts
-@inval: lda #SKE_INVAL
-        sec
-        rts
-@take:  stx sk_n
-        txa
+@got:   stx sk_n
+@take:  ldx sk_n
+        jsr sk_page
         clc
-        adc #4
-        sta sockpage
-        lda #2                  ; forget old events
+        rts
+
+; Forget the socket's old events and set it up: mode A (1 TCP, 2 UDP), nothing pending.
+sk_fresh:
+        sta mode
+        lda #2                  ; Sn_IR
         jsr sockaddr
         lda #$1F
         jsr writereg
         ldx sk_n
         stz sk_flags,x
-        lda SK_PROTO
-        sta mode
+        lda mode
         sta sk_proto,x
+        rts
+
+sk_open:
+        lda SK_PROTO
+        beq @inval
+        cmp #3
+        bcs @inval
+        lda #0
+        jsr sk_find
+        bcs @nfile
+        lda SK_PROTO
+        jsr sk_fresh
         lda SK_LPORT
         ora SK_LPORT+1
         bne @port
@@ -921,13 +938,160 @@ sk_open:
         lda #4                  ; CONNECT: the caller sees it through poll
         jsr command
         bcs @io
-@ok:    lda sk_n
+@ok:    ldx sk_n
+        inc sk_used,x
+        txa
         clc
         rts
 @io:    lda #$10
         jsr command
         lda #SKE_IO
         sec
+        rts
+@inval: lda #SKE_INVAL
+        sec
+        rts
+@nfile: lda #SKE_NFILE
+        sec
+        rts
+
+; ---------------------------------------------------------------- listeners (A2-986)
+; The chip has no accept queue: a socket in LISTEN becomes the connection. So a listener is
+; the driver's own: a port and whichever socket is listening for it (ls_sock, $FF: none).
+; accept() hands that socket to the caller and listens on another. With none to be had the
+; listener is deaf until one is free; poll and accept try again.
+
+; Give listener sk_l a socket and listen on it. A as for sk_find. Carry set: none.
+ls_arm: jsr sk_find
+        bcs @out
+        lda #1
+        jsr sk_fresh
+        ldx sk_l
+        lda ls_hi,x
+        sta local_port
+        lda ls_lo,x
+        sta local_port+1
+        ldx #5
+:       stz remote,x
+        dex
+        bpl :-
+        jsr socket_open         ; to SOCK_INIT
+        bcs @fail
+        lda #2                  ; LISTEN
+        jsr command
+        bcs @fail
+        ldx sk_n
+        inc sk_used,x
+        txa
+        ldx sk_l
+        sta ls_sock,x
+        clc
+@out:   rts
+@fail:  lda #$10
+        jsr command
+        sec
+        rts
+
+ls_listen:
+        lda SK_LPORT
+        ora SK_LPORT+1
+        beq @inval
+        ldx #SK_SOCKETS-1
+@slot:  lda ls_live,x
+        beq @got
+        dex
+        bpl @slot
+@nfile: lda #SKE_NFILE
+        sec
+        rts
+@inval: lda #SKE_INVAL
+        sec
+        rts
+@got:   stx sk_l
+        lda SK_LPORT
+        sta ls_hi,x
+        lda SK_LPORT+1
+        sta ls_lo,x
+        lda #$FF
+        sta ls_sock,x
+        lda #0
+        jsr ls_arm
+        bcs @nfile
+        ldx sk_l
+        inc ls_live,x
+        txa
+        clc
+        adc #SK_SOCKETS
+        rts
+
+; Is a connection waiting on listener sk_l? Carry clear: yes, on socket sk_n. A socket
+; whose handshake failed is put back to listening, and a deaf listener looks for one.
+ls_pending:
+        ldx sk_l
+        lda ls_sock,x
+        bmi @arm
+        sta sk_n
+        tax
+        jsr sk_page
+        jsr sk_look
+        lda sk_sr
+        cmp #$17                ; ESTABLISHED
+        beq @yes
+        cmp #$1C                ; CLOSE_WAIT: it came, spoke and left
+        beq @yes
+        cmp #$14                ; LISTEN, SYNSENT, SYNRECV: not yet
+        bcc @again
+        cmp #$17
+        bcc @no
+@again: ldx sk_n
+        stz sk_used,x
+        ldx sk_l
+        lda #$FF
+        sta ls_sock,x
+@arm:   lda #1                  ; only a socket that loses nothing
+        jsr ls_arm
+@no:    sec
+        rts
+@yes:   clc
+        rts
+
+ls_stat:
+        jsr ls_pending
+        lda #0
+        bcs :+
+        lda #SKS_IN
+:       clc
+        rts
+
+ls_accept:
+        jsr ls_pending
+        bcc @take
+        lda #SKE_AGAIN
+        rts                     ; (the carry is still set)
+@take:  ldx sk_l
+        lda #$FF
+        sta ls_sock,x           ; the socket is the connection's now
+        lda sk_n
+        sta sk_new
+        lda #1
+        jsr ls_arm              ; listen again at once, if there is a socket for it
+        lda sk_new
+        clc
+        rts
+
+ls_close:
+        ldx sk_l
+        stz ls_live,x
+        lda ls_sock,x
+        bmi @done
+        sta sk_n
+        tax
+        jsr sk_page
+        jsr sk_close            ; a connection nobody accepted gets its FIN
+        ldx sk_l
+        lda #$FF
+        sta ls_sock,x
+@done:  clc
         rts
 
 ; Sn_SR in sk_sr, Sn_IR in sk_ir; SEND_OK acknowledged. Notes that the socket was up.
@@ -1399,6 +1563,7 @@ sk_sent:
 sk_close:
         jsr sk_look
         ldx sk_n
+        stz sk_used,x
         stz sk_flags,x
         lda sk_proto,x
         stz sk_proto,x
@@ -1457,7 +1622,15 @@ sockpage: .byte 4               ; the register page of the socket in hand
 sk_op:  .byte 0
 sk_n:   .byte 0
 sk_pick: .byte 0
-sk_busy: .byte 0
+sk_any: .byte 0
+sk_strict: .byte 0
+sk_new: .byte 0
+sk_l:   .byte 0                 ; the listener in hand
+sk_used: .res SK_SOCKETS        ; held by a connection or a listener
+ls_live: .res SK_SOCKETS
+ls_sock: .res SK_SOCKETS
+ls_hi:  .res SK_SOCKETS         ; the port, network byte order
+ls_lo:  .res SK_SOCKETS
 sk_sr:  .byte 0
 sk_ir:  .byte 0
 sk_st:  .byte 0

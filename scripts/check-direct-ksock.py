@@ -30,8 +30,11 @@ def run(tmp, sim, sprom, card, command, chip):
     screen = '\n'.join(m[1].rstrip() for m in re.finditer(r'(?m)^SCREEN +\d+\|(.*)$', out))
     sinks = [(int(a), int(b)) for a, b in re.findall(r'(?m)^W5NET \d .*sunk=(\d+) sum=(\d+)', out)]
     marks = {int(a): int(b) for a, b in re.findall(r'(?m)^MARK (\d+) @(\d+)', out)}
+    clients = re.search(r'(?m)^W5NET clients=(\d+) served=(\d+) left=([\d,]+)', out)
+    served = ' '.join(clients.groups()) if clients else ''
+
     fins = sum(int(f) for f in re.findall(r'(?m)^W5NET \d .*fins=(\d+)', out))
-    return screen, sum(a for a, _ in sinks), sum(b for _, b in sinks), marks, fins
+    return screen, sum(a for a, _ in sinks), sum(b for _, b in sinks), marks, fins, served
 
 
 class Scratch(type(Path())):
@@ -55,7 +58,7 @@ def main():
         with base.open('rb') as f:
             (tmp / 'boot').write_bytes(f.read(512))
 
-        screen, sunk, total, _, fins = run(tmp, sim, sprom, base, f'ksockt test {SOURCE}',
+        screen, sunk, total, _, fins, _ = run(tmp, sim, sprom, base, f'ksockt test {SOURCE}',
                                            ['--w5100', '3', '--w5100-net', str(SOURCE)])
         result = re.search(r'KSOCKT (\d+)/(\d+)', screen)
         want = pattern(100) * 2 + pattern(4096)
@@ -67,16 +70,34 @@ def main():
             print(screen)
         good &= bool(passed)
 
-        screen = run(tmp, sim, sprom, base, 'ksockt nodev', [])[0]
-        passed = 'KSOCKT 1/1' in screen
-        print(f'ksock without a chip: {"ENODEV" if passed else "FAIL"}')
+        # A2-986: listeners, against sim.c's scripted clients
+        screen, *_, served = run(tmp, sim, sprom, base, 'ksockt server',
+                                 ['--w5100', '3', '--w5100-net', '--w5100-clients', '7'])
+        result = re.search(r'KSOCKT (\d+)/(\d+)', screen)
+        # nine connections: the one to 7779 sends and leaves, so eight take an echo
+        passed = bool(result) and result[1] == result[2] and served == '9 8 0,0,0'
+        print(f'ksock listeners: {result[0] if result else "no result"}, clients {served}: '
+              f'{"ok" if passed else "FAIL"}')
         if not passed:
             print(screen)
         good &= passed
 
+        # the hook's owner: none, a CoGS alone, and a W5100 beside a CoGS
+        for what, command, chip, count in (
+                ('without a chip', 'ksockt nodev', [], 2),
+                ('a CoGS alone', 'ksockt nosys', ['--cogs', '5'], 2),
+                ('a W5100 and a CoGS', f'ksockt test {SOURCE}',
+                 ['--w5100', '3', '--w5100-net', str(SOURCE), '--cogs', '5'], 55)):
+            screen = run(tmp, sim, sprom, base, command, chip)[0]
+            passed = f'KSOCKT {count}/{count}' in screen
+            print(f'ksock {what}: {"ok" if passed else "FAIL"}')
+            if not passed:
+                print(screen)
+            good &= passed
+
         for mode, what in (('rx', 'direct receive'), ('brx', 'brokered receive'),
                            ('tx', 'direct send'), ('btx', 'brokered send')) if bench else ():
-            screen, sunk, total, marks, _ = run(
+            screen, sunk, total, marks, *_ = run(
                 tmp, sim, sprom, base, f'ksockt {mode} {bench}',
                 ['--w5100', '3', '--w5100-net', str(bench)])
             passed = f'moved {bench}' in screen and 1 in marks and 2 in marks

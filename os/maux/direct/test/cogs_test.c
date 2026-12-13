@@ -11,7 +11,7 @@
 #include <string.h>
 #include "vrEmu6502.h"
 
-#define BASE 0xE800
+#define BASE 0xF000
 #define RXSIZE 65536
 #ifndef ECHO_MAX
 #define ECHO_MAX 52000
@@ -260,7 +260,7 @@ int main(int argc, char **argv) {
     g_init = ram[BASE + 12] | ram[BASE + 13] << 8;
     g_entry = ram[BASE + 14] | ram[BASE + 15] << 8;
     g_mb = ram[BASE + 24] | ram[BASE + 25] << 8;
-    checkf(ram[BASE + 8] == (BASE & 0xFF) && ram[BASE + 9] == BASE >> 8, "linked at $E800");
+    checkf(ram[BASE + 8] == (BASE & 0xFF) && ram[BASE + 9] == BASE >> 8, "linked at $F000");
     checkf((ram[BASE + 10] | ram[BASE + 11] << 8) == (int)n && (ram[BASE + 5] & 1), "resident, size in the header");
     cpu = vrEmu6502New(CPU_W65C02, readmem, writemem);
     if (!cpu) return 2;
@@ -283,6 +283,23 @@ int main(int argc, char **argv) {
                 }
         checkf(ctrl_writes == 0 && pops == 7, "slot %d: init only PINGs (%u pops)", slot, pops);
     }
+    /* ---- the shared socket hook (A2-986, drv/sock-abi.md) ---- */
+    ram[0xE0FE] = ram[0xE0FF] = 0;
+    checkf(boot_card(3), "hook: init");
+    {
+        uint16_t hook = (uint16_t)(ram[0xE0FE] | ram[0xE0FF] << 8);
+        checkf(hook >= BASE && hook < BASE + image_len, "a free hook is taken ($%04X)", hook);
+        for (unsigned op = 0; op <= 6; op++) {
+            bool done = call(hook, (uint8_t)op, false);
+            checkf(!done && last_a == 0xE2, "socket op %u says ENOSYS (%02X)", op, last_a);
+        }
+        checkf(pops == 7 && pushes == 3 && ctrl_writes == 0, "a socket call leaves the card alone");
+    }
+    ram[0xE0FE] = 0x34; ram[0xE0FF] = 0xE1;     /* w5100.drv got there first */
+    checkf(boot_card(3) && ram[0xE0FE] == 0x34 && ram[0xE0FF] == 0xE1, "a taken hook is left alone");
+    ram[0xE0FE] = ram[0xE0FF] = 0;
+    checkf(boot_card(0) && !ram[0xE0FF], "no card, no hook");
+
     /* only slot 3 and SmartPort slots are ever read, and another SmartPort card only +1 +5 +6 */
     reset_card(); card_slot = 6;
     for (int s = 1; s <= 7; s++) ram[0x31A + s] = (uint8_t[]){0, 1, 2, 6, 3, 4, 1, 5}[s];

@@ -416,7 +416,12 @@ static uint8_t d2_io(uint16_t a)
 /* --w5100-net [N]: sockets behind the W5100's registers (A2-982). The destination port picks
  * the peer: 1 refuses, 2 never answers, 3 acknowledges a send 300 ms late, 7 echoes, 9 takes
  * everything and sums it, 19 sends N bytes (16384) and closes; any other accepts and says
- * nothing. The network is far faster than the CPU: what fits the ring is there. */
+ * nothing. The network is far faster than the CPU: what fits the ring is there.
+ *
+ * --w5100-clients N (A2-986): clients for sockets in LISTEN, 100 ms after they get there.
+ * Port 7777: N of them; 7778: one, whose first handshake fails; 7779: one that sends and
+ * closes at once. Client k (counted over all ports) sends 40 + 10 * (k % 8) bytes of
+ * k * 31 + i * 7, takes its echo, checks it and closes. */
 static bool w5_net;
 static unsigned long w5_src_len = 16384, w5_src_total;
 static struct w5sock {
@@ -426,7 +431,13 @@ static struct w5sock {
     unsigned sum, opens, fins, recvs, sends;
     uint8_t q[8192];
     unsigned qh, qt;
+    int client;                 /* 1 + the client on this socket, 0 = none */
+    unsigned got, wrong;
+    bool leaves;
+    unsigned long long client_at, client_close_at;
 } w5s[4];
+static unsigned w5_clients[3], w5_next_client, w5_served;   /* left for 7777, 7778, 7779 */
+static bool w5_failed_one;
 
 #define W5R(n, r)  (0x400 + 0x100 * (n) + (r))
 static uint16_t w5_get16(unsigned at) { return (uint16_t)(w5_mem[at] << 8 | w5_mem[at + 1]); }
@@ -441,6 +452,38 @@ static void w5_sizes(int n)
 static void w5_rx(int n, uint8_t v) { w5_mem[0x6000 + 0x800 * n + (w5s[n].rx_wr++ & 2047)] = v; }
 static unsigned w5_room(int n) { return 2048u - (uint16_t)(w5s[n].rx_wr - w5_get16(W5R(n, 0x28))); }
 
+static unsigned *w5_waiting(uint16_t port)
+{
+    return port >= 7777 && port <= 7779 && w5_clients[port - 7777] ? &w5_clients[port - 7777] : 0;
+}
+
+static unsigned w5_len(unsigned k) { return 40 + 10 * (k % 8); }
+
+/* the client's SYN reaches the socket listening on port */
+static void w5_arrive(int n, uint16_t port)
+{
+    struct w5sock *s = &w5s[n];
+    unsigned *left = w5_waiting(port), k, i;
+
+    if (!left)
+        return;
+    if (port == 7778 && !w5_failed_one) {       /* reset in the handshake */
+        w5_failed_one = true;
+        w5_mem[W5R(n, 3)] = 0;
+        return;
+    }
+    (*left)--;
+    k = w5_next_client++;
+    w5_mem[W5R(n, 3)] = 0x17;
+    w5_mem[W5R(n, 2)] |= 0x01;
+    s->client = (int)k + 1;
+    s->got = s->wrong = 0;
+    s->dport = 0;
+    s->leaves = port == 7779;
+    for (i = 0; i < w5_len(k); i++)
+        s->q[s->qt++ % sizeof s->q] = (uint8_t)(k * 31 + i * 7);
+}
+
 static void w5_command(int n, uint8_t cmd)
 {
     struct w5sock *s = &w5s[n];
@@ -454,8 +497,13 @@ static void w5_command(int n, uint8_t cmd)
         w5_put16(W5R(n, 0x22), 0); w5_put16(W5R(n, 0x24), 0); w5_put16(W5R(n, 0x28), 0);
         w5_mem[W5R(n, 2)] = 0;
         s->qh = s->qt = 0; s->src_left = 0; s->connect_at = s->close_at = s->ack_at = 0;
+        s->client = 0; s->leaves = false; s->client_at = s->client_close_at = 0;
         s->dport = w5_get16(W5R(n, 0x10));
         s->opens++;
+        break;
+    case 0x02:                                          /* LISTEN */
+        if (*sr == 0x13)
+            *sr = 0x14;
         break;
     case 0x04:                                          /* CONNECT */
         s->dport = w5_get16(W5R(n, 0x10));
@@ -472,6 +520,7 @@ static void w5_command(int n, uint8_t cmd)
     case 0x10:                                          /* CLOSE */
         *sr = 0;
         s->connect_at = s->close_at = s->ack_at = 0;
+        s->client = 0; s->client_at = s->client_close_at = 0;
         break;
     case 0x20: {                                        /* SEND */
         uint16_t end = w5_get16(W5R(n, 0x24)), at = s->tx_sent, len = (uint16_t)(end - at), i;
@@ -484,7 +533,15 @@ static void w5_command(int n, uint8_t cmd)
         }
         for (i = 0; i < len; i++) {
             uint8_t v = w5_mem[0x4000 + 0x800 * n + ((at + i) & 2047)];
-            if (udp && s->dport == 7) w5_rx(n, v);
+            if (s->client) {                            /* its echo */
+                unsigned k = (unsigned)s->client - 1;
+                if (v != (uint8_t)(k * 31 + s->got * 7))
+                    s->wrong++;
+                if (++s->got == w5_len(k) && !s->wrong) {
+                    w5_served++;
+                    s->client_close_at = cycles + 5000;
+                }
+            } else if (udp && s->dport == 7) w5_rx(n, v);
             else if (s->dport == 7) s->q[s->qt++ % sizeof s->q] = v;
             else { s->sunk++; s->sum += v; }
         }
@@ -518,6 +575,19 @@ static void w5_pump(void)
             }
         }
         if (s->close_at && cycles >= s->close_at) { s->close_at = 0; *sr = 0; }
+        if (*sr == 0x14) {                              /* LISTEN */
+            uint16_t port = w5_get16(W5R(n, 4));
+            if (!s->client_at && w5_waiting(port))
+                s->client_at = cycles + 100000;
+            else if (s->client_at && cycles >= s->client_at) {
+                s->client_at = 0;
+                w5_arrive(n, port);
+            }
+        }
+        if (s->client_close_at && cycles >= s->client_close_at) {
+            s->client_close_at = 0;
+            if (*sr == 0x17) { *sr = 0x1C; *ir |= 0x02; }
+        }
         if (s->ack_at && cycles >= s->ack_at) {
             s->ack_at = 0; s->tx_ack = s->tx_sent; *ir |= 0x10;
             w5_sizes(n);
@@ -531,6 +601,7 @@ static void w5_pump(void)
                 }
                 if (!s->src_left) { *sr = 0x1C; *ir |= 0x02; }
             }
+            if (s->leaves && s->qh == s->qt) { s->leaves = false; *sr = 0x1C; *ir |= 0x02; }
             w5_sizes(n);
         }
     }
@@ -1152,6 +1223,9 @@ int main(int argc, char **argv)
                 w5_ar0 = (uint8_t)(ar >> 8);
                 w5_ar1 = (uint8_t)ar;
             }
+        } else if (!strcmp(argv[i], "--w5100-clients") && i + 1 < argc) {
+            w5_clients[0] = (unsigned)atoi(argv[++i]);
+            w5_clients[1] = w5_clients[2] = 1;
         } else if (!strcmp(argv[i], "--w5100-net")) {
             w5_net = true;
             w5_src_total = i + 1 < argc && argv[i + 1][0] != '-' ? strtoul(argv[++i], NULL, 0)
@@ -1578,6 +1652,9 @@ int main(int argc, char **argv)
         printf(" w5100 mr=%02X ar=%02X%02X reads=%u writes=%u\n", w5_mr, w5_ar0, w5_ar1,
                w5_reads, w5_writes);
     }
+    if (w5_next_client || w5_clients[0])
+        printf("W5NET clients=%u served=%u left=%u,%u,%u\n", w5_next_client, w5_served,
+               w5_clients[0], w5_clients[1], w5_clients[2]);
     for (i = 0; w5_net && i < 4; i++)
         printf("W5NET %d opens=%u sr=%02X sends=%u recvs=%u fins=%u sunk=%lu sum=%u left=%lu\n",
                i, w5s[i].opens, w5_mem[W5R(i, 3)], w5s[i].sends, w5s[i].recvs, w5s[i].fins,

@@ -101,7 +101,7 @@ qualification of these network modes remains open.
 | main `$BC00-$BFFF` | KSEG staging, gone after boot |
 | main `$BF00-$BFFF` | the global page the kernel expects, built by `__init` |
 | LC bank 2 `$D400-$DFFF` | KSEG, as before |
-| LC bank 2 `$D000-$D3FF` | **LSEG2** (A2-964, `0014`, `src/kernel/lseg2.s`): cold code reached through `KSEG_CALL` (112 cycles more than a `jsr`, so nothing on the read or write path); staged at main `$1B00` and copied by `__init` with KSEG; 730 B used of 1,024 |
+| LC bank 2 `$D000-$D3FF` | **LSEG2** (A2-964, `0014`, `src/kernel/lseg2.s`): cold code reached through `KSEG_CALL` (112 cycles more than a `jsr`, so nothing on the read or write path); staged at main `$1B00` and copied by `__init` with KSEG; 775 B used of 1,024 |
 | LC `$E000-$E0FF` | `COPYIN_LC` (A2-909): 172 bytes of code, which patches its own operands, in the card's common half. `__init` copies the whole page, staged zero-padded, so `$E0C0-$E0FF` is clear at every boot: the [socket driver ABI's page](drv/sock-abi.md) (A2-982) |
 | LC `$E100-$FEFF` | the **driver arena** (7,680 B): `/lib/drv/*.drv` images, below; nothing stays there unless a driver says it is resident. `$FF00-$FFFF` is the vectors and the `RTS` at `$FF58` |
 | LC bank 1 `$D000-$DFFF` | ProDOS's, now **free (4 KB), not yet used**; `KSEG_CALL` does not reach it |
@@ -620,7 +620,7 @@ above it, and one that overlaps it is refused.
 `; link: $XXXX` (`build-direct-drivers.sh`). A resident driver refuses every
 later one linked below its end, so the image builder creates `/lib/drv` by load
 address, a non-resident driver before the resident one at the same address:
-`nsc.drv` (`$E100`), `w5100.drv` (`$E100`, resident), then `cogs.drv` (`$E800`).
+`nsc.drv` (`$E100`), `w5100.drv` (`$E100`, resident), then `cogs.drv` (`$F000`).
 A driver added to a running system goes at the end of the directory, so it must
 be linked above everything resident.
 
@@ -688,14 +688,16 @@ buffer bounds, interrupt behavior and the risk of probing unrecognized ROM-less
 cards. `__init` now restores the destination page after every MLI read, so a
 driver longer than 1 KiB is copied correctly across the file boundary.
 
-`cogs.drv` (A2-949) is resident too, at `$E800`. It finds an A2CoGS by reading
+`cogs.drv` (A2-949) is resident too, at `$F000`. It finds an A2CoGS by reading
 three of its registers (slot 3 and SmartPort slots only, nothing written), asks
 its firmware version and offers a kernel-call interface for the card's frame
 protocol: a command and its reply, a pending event, resynchronize. The kernel's
 AppleMouse probe writes to `$C0D0`, which on a CoGS in slot 5 is its DATA port,
 so the driver and `/bin/cogsctl` resynchronize before their first command.
 `nodrv=cogs` skips it. `/bin/cogsctl` shows registers, PING and status and sends
-one command. See [the ABI](drv/cogs-abi.md). No CoGS has been on the bench.
+one command. See [the ABI](drv/cogs-abi.md). It takes the kernel's socket hook
+if no W5100 did, and answers `ENOSYS`: it has no socket operations yet (A2-986).
+No CoGS has been on the bench.
 
 **Tests (HOST).** `test/drv_test.c` runs `nsc.drv` on the vrEmu6502 W65C02 against a
 DS1216E model, 6,528 checks: every month's first and last day of 1970-2069, leap
@@ -728,8 +730,17 @@ and cleans up (`0015`, `src/kernel/lseg2.s`).
 - A blocking call retries on a timer (1 to 16 ticks, doubling while nothing
   happens). It needs a tick source (Mockingboard or mouse card). No interrupt
   handler touches the chip.
-- No `listen`/`accept` yet, and no BSD `socket()`: those names are the serial
+- `ksock_listen(port)` and `ksock_accept(fd)` make a server: `poll` reports
+  `POLLIN` on the listener when a connection waits; `accept` waits for one, or
+  answers `EAGAIN` with `O_NONBLOCK`. The chip has no accept queue, so each
+  connection takes a socket and the listener takes another: with a listener, the
+  fourth connection leaves none to listen on, and clients are refused until one
+  closes. A client also meets a refusal in the moment between `accept` finding no
+  free socket and a later `poll` or `accept` getting one.
+- No BSD `socket()`, `bind()` or `listen()`: those names are the serial
   gateway's.
+- A CoGS has no `listen`, and its driver has no socket operations yet: with only
+  a CoGS, opening says `ENOSYS`. With both cards, the W5100 has the hook.
 - A socket on descriptor 0-2 is treated as text by the SDK; call
   `maux_set_binary(fd, 1)` first.
 
@@ -744,11 +755,14 @@ About 3,600 cycles of each call are overhead: a 1,024-byte bound reads 17.7
 cycles/byte and 2,048 reads 15.6, but hold interrupts off past a 60 Hz tick.
 
 `scripts/check-direct-ksock.py` (in the workstation suite) boots the card with
-`sim.c --w5100-net` and runs `test/ksockt.c`: 55 checks over connect, data both
-ways, `poll`, `EAGAIN`, refusal and timeout, UDP, the four-socket limit, a
-shared descriptor and reclaim at exit and after a kill; `--bench N` prints the
-table. Not run in
-MAME or on the chip.
+`sim.c --w5100-net` and runs `test/ksockt.c`: 55 client checks (connect, data
+both ways, `poll`, `EAGAIN`, refusal and timeout, UDP, the four-socket limit, a
+shared descriptor, reclaim at exit and after a kill), 42 server checks against
+scripted clients (`--w5100-clients`: accept blocking and not, three and four
+held, listening again, a failed handshake, a client gone before `accept`,
+listener reclaim, `80STORE` on across a read and a write), and who owns the
+hook: no card, a CoGS, both. `--bench N` prints the table. Not run in MAME or on
+either card.
 
 ## Booting from slot 5, the softSP and the Uthernet II in `lsslot` (A2-934)
 
