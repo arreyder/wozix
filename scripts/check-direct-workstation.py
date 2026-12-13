@@ -571,15 +571,16 @@ check(not has_cmd(r1, 'sleep 3003') and len(r1) <= len(r0) + 1,
 sane(st, sc, 'login logout')
 
 # write and wall between two consoles: apple logs in on tty2, root writes from tty1
+# Wait for each command to finish before typing the next on the shared keyboard.
 disk = os.path.join(W, 'wr.hdv')
 shutil.copyfile(IMAGE, disk)
 saved = os.path.join(W, 'wr-after.hdv')
 st, sc = run(disk, '--save', saved, *on_items([
     (PROMPT, '(echo TTY2-RE""ADY; login -f apple) </dev/tty2 >/dev/tty2 2>&1 &'),
-    ('+0', 'who >/tmp/w1; echo "ping from root" | write apple; echo wr=$? >/tmp/w2'),
-    ('+0', 'wall everybody listen; echo wl=$? >>/tmp/w2'),
-    ('+0', 'echo hi | write nobody 2>/dev/null; echo wn=$? >>/tmp/w2'),
-    ('+0', 'chvt 2'),
+    ('+0', 'who >/tmp/w1; echo "ping from root" | write apple; echo wr=$? >/tmp/w2; echo MSG""WR'),
+    ('MSGWR', 'wall everybody listen; echo wl=$? >>/tmp/w2; echo MSG""WL'),
+    ('MSGWL', 'echo hi | write nobody 2>/dev/null; echo wn=$? >>/tmp/w2; echo MSG""WN'),
+    ('MSGWN', 'chvt 2'),
     ('TTY2-READY', 'echo ZZ""DONE')]), '--until', 'ZZDONE')
 w1, w2 = (guest_text(saved, '/tmp/w%d' % i) for i in (1, 2))
 check(any(l.startswith('apple') and 'tty2' in l for l in w1), 'who: apple on tty2', w1)

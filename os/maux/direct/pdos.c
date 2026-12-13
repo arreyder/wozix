@@ -206,45 +206,80 @@ static NOINLINE uint8_t path_arg(uint8_t off, char *out)
 static uint16_t ino;            /* what find() found */
 static mx_inode_t node;
 
-/* A2-888: the last path resolved. The shell tests /bin/x, then the kernel's
- * file info, open and loader walk the same path again, and every walk reads
- * the root, /bin and the inode zones through a 3-slot cache that keeps
- * evicting them (the block log of `df` repeats the same five zones). A
- * remembered path costs one inode read. Any write to the volume (mx_wgen)
- * forgets it. */
+/* Short resolved paths share the caller's search permissions. Replacement is
+ * round robin so hits do not need to update an age or a generation. */
 #define RC_LEN 28
-extern uint16_t mx_wgen;
-static uint16_t rc_ino, rc_gen;
-static char rc_path[RC_LEN];
+#define RC_SLOTS 4
+struct resolved_path {
+    uint16_t ino;
+    char path[RC_LEN];
+};
+static struct resolved_path resolved[RC_SLOTS];
+static uint8_t rc_next;
+
+/* The last inode read through an open descriptor. Keep it resident while
+ * sequential reads rotate file data through the three full-zone slots. */
+static uint16_t ref_ino;
+static mx_inode_t ref_inode;
+
+/* The directory scan can resume at the next synthetic ProDOS block. */
+static struct {
+    uint16_t ino, k;
+    uint32_t pos;
+} dircur;
+
+static NOINLINE void drop_paths(void)
+{
+    uint8_t i;
+
+    for (i = 0; i < RC_SLOTS; i++)
+        resolved[i].ino = 0;
+    rc_next = 0;
+}
+
+static NOINLINE void drop_lookup(void)
+{
+    drop_paths();
+    ref_ino = 0;
+    dircur.ino = 0;
+    mx_lookup_dirty = 0;
+}
 
 /* The path at arg[off] into path1, looked up into ino/node. */
 static NOINLINE uint8_t find(uint8_t off)
 {
-    uint8_t e = path_arg(off, path1), n = 0;
+    uint8_t e = path_arg(off, path1), n;
+    struct resolved_path *entry;
 
     if (e)
         return e;
-    if (rc_gen != mx_wgen) {
-        rc_ino = 0;
-        rc_gen = mx_wgen;
-    }
-    while (rc_path[n] == path1[n] && path1[n] && n < RC_LEN)
-        n++;
-    if (rc_ino && n < RC_LEN && rc_path[n] == path1[n]) {
-        ino = rc_ino;
-        return errmap(mx_read_inode(&pd.fs, ino, &node));
-    }
-    e = errmap(mx_lookup(&pd.fs, path1, &ino, &node));
-    rc_ino = 0;
-    if (!e) {
-        for (n = 0; n < RC_LEN && path1[n]; n++)
-            rc_path[n] = path1[n];
-        if (n < RC_LEN) {               /* it fits, with its NUL */
-            rc_path[n] = 0;
-            rc_ino = ino;
+    for (entry = resolved; entry < resolved + RC_SLOTS; entry++) {
+        if (!entry->ino)
+            continue;
+        for (n = 0; n < RC_LEN && entry->path[n] == path1[n]; n++) {
+            if (!path1[n]) {
+                ino = entry->ino;
+                if (ino == ref_ino) {
+                    mx_irq_gap();
+                    mx_copy64(&node, &ref_inode);
+                    return 0;
+                }
+                return errmap(mx_read_inode(&pd.fs, ino, &node));
+            }
         }
     }
-    return e;
+    e = errmap(mx_lookup(&pd.fs, path1, &ino, &node));
+    if (e)
+        return e;
+    for (n = 0; n < RC_LEN && path1[n]; n++)
+        ;
+    if (n < RC_LEN) {
+        entry = &resolved[rc_next];
+        mx_copy(entry->path, path1, n + 1);
+        entry->ino = ino;
+        rc_next = (rc_next + 1) % RC_SLOTS;
+    }
+    return 0;
 }
 
 static uint8_t is_root(const char *path) { return path[0] == '/' && !path[1]; }
@@ -254,15 +289,15 @@ static uint8_t is_root(const char *path) { return path[0] == '/' && !path[1]; }
  * write-protected, root too, as under ProDOS), 4 read, 8 own it (root does),
  * 16 read or write (a ProDOS open: it is for both, and each read and write
  * asks again), 0 nothing asked. */
-static NOINLINE uint8_t allowed(uint8_t want)
+static NOINLINE uint8_t allowed(const mx_inode_t *in, uint8_t want)
 {
     if (want == 8)
-        return mx_uid && node.uid != mx_uid ? E_ACCESS : 0;
+        return mx_uid && in->uid != mx_uid ? E_ACCESS : 0;
     if (want == 16)
-        return mx_perm(&node, 4) && mx_perm(&node, 2) ? E_ACCESS : 0;
-    if (want == 2 && !(node.mode & 0222))
+        return mx_perm(in, 4) && mx_perm(in, 2) ? E_ACCESS : 0;
+    if (want == 2 && !(in->mode & 0222))
         return E_ACCESS;
-    return want && mx_perm(&node, want) ? E_ACCESS : 0;
+    return want && mx_perm(in, want) ? E_ACCESS : 0;
 }
 
 /* find(), then what the caller wants of it */
@@ -270,7 +305,7 @@ static NOINLINE uint8_t named(uint8_t off, uint8_t want)
 {
     uint8_t e = find(off);
 
-    return e ? e : allowed(want);
+    return e ? e : allowed(&node, want);
 }
 
 /* -- who is asking (A2-893) ---------------------------------------------- */
@@ -283,7 +318,7 @@ static uint8_t caller;                  /* its pid */
 void pd_who(uint8_t pid, uint16_t uid, uint8_t gid)
 {
     if (uid != mx_uid || gid != mx_gid)
-        rc_ino = 0;
+        drop_paths();
     caller = pid;
     mx_uid = uid;
     mx_gid = gid;
@@ -348,27 +383,16 @@ static void put_name(uint8_t *e, uint8_t stype, const char *name)
     e[0] = (uint8_t)(stype << 4 | n);
 }
 
-/* Where the entries of block k of directory ino start, so reading its blocks
- * in order walks it once, not once per block. Opening any file forgets it.
- * Minix entries do not move, so removals in between are safe. */
-static struct {
-    uint16_t ino, k;
-    uint32_t pos;
-} dircur;
-
-/* Block k of the directory in f as ProDOS would hold it, into stage. */
+/* Synthesize block k into stage. ref_node has loaded this directory inode. */
 static uint8_t make_dirblk(const pd_fd_t *f, uint16_t k)
 {
     uint16_t first = k ? (uint16_t)(DIR_PER - 1 + (k - 1) * DIR_PER) : 0;
     uint16_t index = 0;
     uint8_t slot = k ? 0 : 1;
-    mx_inode_t dir;
     mx_dirent_t d;
     uint32_t pos = 0;
     uint8_t *e;
 
-    if (mx_read_inode(&pd.fs, f->ino, &dir) != MX_OK)
-        return E_IO;
     clear(stage, STAGE);
     if (k && k == dircur.k && f->ino == dircur.ino) {
         pos = dircur.pos;                       /* carry on where we were */
@@ -379,13 +403,13 @@ static uint8_t make_dirblk(const pd_fd_t *f, uint16_t k)
     if (!k) {
         e = stage + 4;
         put_name(e, f->ino == 1 ? 0x0F : 0x0E, f->ino == 1 ? "ROOT" : "DIR");
-        to_prodos(dir.mtime, e + 0x18);
-        e[0x1E] = access_of(&dir);
+        to_prodos(ref_inode.mtime, e + 0x18);
+        e[0x1E] = access_of(&ref_inode);
         e[0x1F] = DIR_ENTRY;
         e[0x20] = DIR_PER;
         wr16(e + 0x21, f->nfiles);
     }
-    while (slot < DIR_PER && mx_readdir(&pd.fs, &dir, &pos, &d) == 1) {
+    while (slot < DIR_PER && mx_readdir(&pd.fs, &ref_inode, &pos, &d) == 1) {
         if (is_dot(&d))
             continue;
         if (index++ < first)
@@ -434,15 +458,20 @@ static NOINLINE uint8_t ref_node(uint8_t want)
 
     if (e)
         return e;
-    if (mx_read_inode(&pd.fs, file->ino, &node) != MX_OK)
-        return E_IO;
-    return file->flags & (PD_F_DIR | PD_F_EXEC) ? 0 : allowed(want);
+    if (file->ino != ref_ino) {
+        if (mx_read_inode(&pd.fs, file->ino, &ref_inode) != MX_OK) {
+            ref_ino = 0;
+            return E_IO;
+        }
+        ref_ino = file->ino;
+    }
+    return file->flags & (PD_F_DIR | PD_F_EXEC) ? 0 : allowed(&ref_inode, want);
 }
 
 static NOINLINE uint32_t eof_of(void)
 {
     return file->flags & PD_F_DIR ? (uint32_t)dir_blocks(file->nfiles) << 9
-                                  : node.size;
+                                  : ref_inode.size;
 }
 
 /* The program in node is set-user-ID: its owner is who the child will be (K_SUID,
@@ -529,7 +558,6 @@ static uint8_t do_read(void)
             e = make_dirblk(file, (uint16_t)(file->pos >> 9));
             if (e)
                 return e;
-            /* make_dirblk used node for the entries */
         } else {
             /* A2-888: from the cache slot to the caller, a zone at a time,
              * not through stage: one copy fewer for every byte read */
@@ -538,7 +566,7 @@ static uint8_t do_read(void)
 
             if (n > 1024u - inblk)
                 n = 1024u - inblk;
-            if (mx_zone_at(&pd.fs, &node, file->pos >> 10, &z) != MX_OK)
+            if (mx_zone_at(&pd.fs, &ref_inode, file->pos >> 10, &z) != MX_OK)
                 return errmap(MX_EIO);
             if (z) {
                 src = mx_cache_get(&pd.fs, z);
@@ -882,7 +910,6 @@ static uint8_t do_mount(void)
         pd.fd[i].ino = 0;
     pd.prefix[0] = '/';
     pd.prefix[1] = 0;
-    rc_ino = 0;                                 /* another volume, other inodes */
     pd.mounted = 1;
     i = pd.fs.s_state == MINIX_VALID_FS;
     if (rw_mark_dirty(&pd.fs) != MX_OK)         /* clean again only at a sync */
@@ -896,6 +923,7 @@ void pd_init(mx_read_blk512_fn rfn, mx_write_blk512_fn wfn)
     pd.fs.write_blk512 = wfn;
     pd.fs.ctx = 0;
     pd.mounted = 0;
+    drop_lookup();
 }
 
 /* per call $C0-$D1: the parameter count, so a wrong list is refused as ProDOS
@@ -912,6 +940,9 @@ uint8_t pd_call(uint8_t cmd, uint16_t list)
     uint8_t i;
 
     parms = list;
+    /* A call can fail after changing a zone. Invalidate even in that case. */
+    if (mx_lookup_dirty || cmd == PD_MOUNT)
+        drop_lookup();
     if (cmd == PD_MOUNT)
         return do_mount();
     if (cmd != 0xCA)                            /* all but READ may stamp */

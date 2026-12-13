@@ -12,6 +12,7 @@ static uint8_t mainm[0x10000];
 static uint8_t *img;
 static long img_len;
 static int checks, failed;
+static unsigned block_reads;
 
 #define CHECK(c, ...) do { checks++; if (!(c)) { failed++; \
     printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); \
@@ -22,6 +23,7 @@ static int rd(void *ctx, uint32_t blk, uint8_t *buf)
     (void)ctx;
     if ((long)(blk + 1) * 512 > img_len)
         return -5;
+    block_reads++;
     memcpy(buf, img + blk * 512, 512);
     return 0;
 }
@@ -160,6 +162,56 @@ static uint8_t rename2(const char *a, const char *b)
 }
 
 static uint8_t gfi(const char *path) { return mli_path(0xC4, 10, path); }
+
+/* Force the ordinary zone cache cold without changing file metadata. */
+static void evict_zones(void)
+{
+    for (unsigned i = 1; i <= MX_CACHE_SLOTS; i++)
+        CHECK(mx_cache_get(&pd.fs, pd.fs.s_zones - i), "read unrelated zone");
+    block_reads = 0;
+}
+
+static void check_lookup_cache(void)
+{
+    const char *old = "/tmp/cache-old", *new = "/tmp/cache-new";
+    const char *dir = "/tmp/cache-dir";
+    uint32_t size;
+    uint16_t done;
+    int fd;
+
+    CHECK(gfi("/etc/motd") == 0 && gfi("/etc/rc") == 0, "warm alternating paths");
+    evict_zones();
+    CHECK(gfi("/etc/motd") == 0 && gfi("/etc/rc") == 0 && block_reads == 2,
+          "two cached paths only read their shared inode zone: %u blocks", block_reads);
+
+    fd = op("/etc/motd");
+    CHECK(fd > 0 && io(0xCA, fd, BUF, 1, &done) == 0 && done == 1,
+          "warm descriptor inode");
+    evict_zones();
+    CHECK(io(0xCA, fd, BUF, 1, &done) == 0 && done == 1 &&
+          mainm[BUF] == 'e' && block_reads == 2,
+          "cached inode only reads file data: %u blocks", block_reads);
+    CHECK(byref(0xCC, 1, fd) == 0, "close warm descriptor");
+
+    CHECK(create(old, 0x04, 0, 1) == 0, "create cached test file");
+    fd = op(old);
+    size = 99;
+    CHECK(fd > 0 && mark(0xD1, fd, &size) == 0 && size == 0, "cache zero EOF");
+    mainm[BUF] = 'x';
+    CHECK(io(0xCB, fd, BUF, 1, &done) == 0 && done == 1, "extend via write");
+    CHECK(mark(0xD1, fd, &size) == 0 && size == 1, "EOF refreshed after write");
+    size = 0;
+    CHECK(mark(0xD0, fd, &size) == 0, "truncate warm inode");
+    CHECK(mark(0xD1, fd, &size) == 0 && size == 0, "EOF refreshed after truncate");
+    CHECK(byref(0xCC, 1, fd) == 0, "close cache test file");
+
+    CHECK(gfi(old) == 0 && gfi("/etc/rc") == 0, "warm source, then another path");
+    CHECK(rename2(old, new) == 0 && gfi(old) == 0x46 && gfi(new) == 0,
+          "rename invalidates non-last path");
+    CHECK(mli_path(0xC1, 1, new) == 0 && gfi(new) == 0x46, "unlink invalidates path");
+    CHECK(create(dir, 0x0F, 0, 0x0D) == 0 && gfi(dir) == 0, "mkdir visible");
+    CHECK(mli_path(0xC1, 1, dir) == 0 && gfi(dir) == 0x46, "rmdir invalidates path");
+}
 
 /* A directory as maux's libc reads it: 512 bytes at a time, entry length and
  * count from the header. Fills names "a b c "; returns the file count. */
@@ -361,6 +413,7 @@ static void check_perms(void)
     who(ROOT);
     CHECK((ref = opn("/pub/d/x", 1)) >= 1, "perm: root walks d");
     byref(0xCC, 1, ref);
+    CHECK(gfi("/etc/motd") == 0, "perm: warm another root path before changing caller");
     who(BOB);
     CHECK(opn("/pub/d/x", 1) == -0x4E && opn("/pub/d/x", 0) == -0x4E,
           "perm: no search on d (cache)");
@@ -664,6 +717,8 @@ int main(int argc, char **argv)
     check_counts();
     if (argc == 3)                  /* only that, on another geometry */
         return failed ? 1 : 0;
+
+    check_lookup_cache();
 
     CHECK(create("/etc/dated", 0x04, 0, 1) == 0, "create /etc/dated");
     CHECK(mx_setattr(&pd.fs, "/etc/dated", MX_SA_MTIME, 0, 0, 0,
