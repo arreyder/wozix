@@ -93,7 +93,7 @@ static int resolv_server(ip4_addr *out)
 int main(int argc, char **argv)
 {
     static char req[512], text[NS_FILE_MAX];
-    unsigned char q[512], pkt[1200];
+    unsigned char pkt[1200];
     netd_conf conf;
     netd_req r;
     ip4_addr server;
@@ -131,20 +131,18 @@ int main(int argc, char **argv)
         id = r & 0xFFFFu;
         sport = 49152u + (r % 16384u);   /* ephemeral range, never 0 */
     }
-    qn = dns_build_query(argv[1], id, q, sizeof q);
+    memset(&r, 0, sizeof r);
+    qn = dns_build_query(argv[1], id, r.payload, 512);
     if (qn < 0) {
         fprintf(stderr, "nslookup: cannot encode %s\n", argv[1]);
         return 1;
     }
 
     /* Queue the query for netd (udp <server> <sport> 53 <hex>). */
-    memset(&r, 0, sizeof r);
     r.kind = NETD_REQ_UDP;
     r.dst = server;
     r.sport = sport;
     r.dport = 53;
-    for (i = 0; i < qn; i++)
-        r.payload[i] = q[i];
     r.plen = qn;
     n = netd_req_format(&r, req, sizeof req);
     write_file(NETD_REQ_PATH, req, n);

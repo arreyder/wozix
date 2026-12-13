@@ -248,6 +248,9 @@ static void tap_write(int tx, const unsigned char *pkt, int len)
     tap_bytes += (unsigned long)n;
 }
 
+/* The daemon services RX and queued requests serially. */
+static unsigned char pkt[NETD_FRAME_MAX];
+
 static void service(int tx_dev, unsigned char type, const unsigned char *body, int blen)
 {
     int reply;
@@ -256,7 +259,6 @@ static void service(int tx_dev, unsigned char type, const unsigned char *body, i
         return;
     if (type == SLIP_T_IPV4 || type == SLIP_T_COMPRESSED_TCP ||
         type == SLIP_T_UNCOMPRESSED_TCP) {
-        static unsigned char pkt[NETD_FRAME_MAX];
         static unsigned char obody[NETD_FRAME_MAX];
         int plen = blen;
         nstat.rx_packets++;
@@ -296,14 +298,13 @@ static void service(int tx_dev, unsigned char type, const unsigned char *body, i
 static int send_request(int dev)
 {
     char *const text = scratch;
-    static unsigned char pkt[NETD_FRAME_MAX];
     int n = read_file(NETD_REQ_PATH, text, (int)sizeof scratch);
     netd_req r;
     int plen;
 
     if (n <= 0)
         return 0;
-    if (!netd_req_parse(text, n, &r)) {
+    if (!netd_req_parse_inplace(text, n, &r)) {
         dbg_bad++;
         write_file(NETD_REQ_PATH, "", 0);
         return 0;

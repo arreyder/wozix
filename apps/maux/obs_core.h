@@ -437,22 +437,11 @@ static inline unsigned obs_proc_row(char *buf, unsigned cap, const obs_proc *p, 
     return len;
 }
 
-/* The table: a header, the busiest `maxrows` processes, and a footer naming
- * how many were hidden. Returns the text length. */
-static inline unsigned obs_proc_table(char *buf, unsigned cap, const obs_proc *tab, unsigned n,
-                                      uint32_t window_ticks, unsigned maxrows)
-{
-    unsigned len = 0, i, shown = n;
+#define OBS_PROC_HEADER "  pid st bk  %cpu cpu      d_cpu   fds brk wchan\n"
 
-    if (maxrows && shown > maxrows)
-        shown = maxrows;
-    len = obs_app(buf, len, cap, "  pid st bk  %cpu cpu      d_cpu   fds brk wchan\n");
-    for (i = 0; i < shown; ++i) {
-        char row[96];
-        unsigned rn = obs_proc_row(row, sizeof row, &tab[i], window_ticks), k = 0;
-        while (k < rn && len + 1u < cap)
-            buf[len++] = row[k++];
-    }
+static inline unsigned obs_proc_footer(char *buf, unsigned len, unsigned cap,
+                                       unsigned n, unsigned shown)
+{
     if (shown < n) {
         len = obs_app(buf, len, cap, "  ... ");
         len = obs_app_u32(buf, len, cap, n - shown);
@@ -464,6 +453,25 @@ static inline unsigned obs_proc_table(char *buf, unsigned cap, const obs_proc *t
                                  "op 1 has no per-process syscall counter\n");
     buf[len < cap ? len : (cap ? cap - 1u : 0u)] = '\0';
     return len;
+}
+
+/* The table: a header, the busiest `maxrows` processes, and a footer naming
+ * how many were hidden. Returns the text length. */
+static inline unsigned obs_proc_table(char *buf, unsigned cap, const obs_proc *tab, unsigned n,
+                                      uint32_t window_ticks, unsigned maxrows)
+{
+    unsigned len = 0, i, shown = n;
+
+    if (maxrows && shown > maxrows)
+        shown = maxrows;
+    len = obs_app(buf, len, cap, OBS_PROC_HEADER);
+    for (i = 0; i < shown; ++i) {
+        char row[96];
+        unsigned rn = obs_proc_row(row, sizeof row, &tab[i], window_ticks), k = 0;
+        while (k < rn && len + 1u < cap)
+            buf[len++] = row[k++];
+    }
+    return obs_proc_footer(buf, len, cap, n, shown);
 }
 
 

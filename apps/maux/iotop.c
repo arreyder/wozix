@@ -171,8 +171,8 @@ int iotop_run(int argc, char *argv[])
         fputs("\033[2J\033[H", stdout);
 
     for (;;) {
-        /* fputs consumes the row before the table is formatted. */
-        char table[4096];
+        /* Reuse the sample buffer for process rows and the footer. */
+        char table[640];
         uint32_t window;
 
         if (iter > 0) {
@@ -191,7 +191,7 @@ int iotop_run(int argc, char *argv[])
             return obs_snap_gone(errno);
 
         window = (iter == 0) ? cur.ticks : obs_delta(cur.ticks, prev.ticks);
-        obs_sample_row(table, 640, &prev, &cur, iter == 0 ? 1 : 0);
+        obs_sample_row(table, sizeof table, &prev, &cur, iter == 0 ? 1 : 0);
         if (batch || iter == 0) {
             fputs(table, stdout);
         } else {
@@ -203,12 +203,23 @@ int iotop_run(int argc, char *argv[])
             unsigned ncur = obs_proc_sample(sample);
 
             if (ncur > 0) {
+                unsigned i, shown;
+                /* Preserve the original table's output limit. */
+                unsigned remaining = 4096u - sizeof OBS_PROC_HEADER;
                 nproc = obs_proc_diff(procs, nproc, sample, ncur);
                 obs_proc_sort(procs, nproc);
-                /* Interactive keeps the frame inside 24 lines; -b prints all. */
-                obs_proc_table(table, sizeof table, procs, nproc, window,
-                               batch ? 0u : PROCS_INTERACTIVE);
-                fputs(table, stdout);
+                shown = !batch && nproc > PROCS_INTERACTIVE ? PROCS_INTERACTIVE : nproc;
+                fputs(OBS_PROC_HEADER, stdout);
+                for (i = 0; i < shown && remaining; ++i) {
+                    unsigned cap = remaining < 95u ? remaining + 1u : 96u;
+                    remaining -= obs_proc_row(table, cap, &procs[i], window);
+                    fputs(table, stdout);
+                }
+                if (remaining) {
+                    unsigned cap = remaining < sizeof table ? remaining + 1u : sizeof table;
+                    obs_proc_footer(table, 0, cap, nproc, shown);
+                    fputs(table, stdout);
+                }
             } else {
                 fputs("  (SYS_KSTAT op 1 unavailable: no per-process table)\n", stdout);
             }

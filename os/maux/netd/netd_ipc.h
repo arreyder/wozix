@@ -469,16 +469,14 @@ static inline int netd_req_parse_mut(char *buf, int len, netd_req *r)
 #endif
 
 
-static inline int netd_req_parse(const char *line, int len, netd_req *r)
+/* The writable input must have room for a trailing NUL. */
+static inline int netd_req_parse_inplace(char *buf, int len, netd_req *r)
 {
-    char buf[512];
     char *tok[8];
-    int ntok = 0, i;
+    int ntok = 0;
 
-    if (len <= 0 || len >= (int)sizeof buf)
+    if (len <= 0 || len >= 512)
         return 0;
-    for (i = 0; i < len; i++)
-        buf[i] = line[i];
     buf[len] = '\0';
     while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r' ||
                        buf[len - 1] == ' ' || buf[len - 1] == '\t'))
@@ -518,6 +516,18 @@ static inline int netd_req_parse(const char *line, int len, netd_req *r)
         return 1;
     }
     return 0;
+}
+
+static inline int netd_req_parse(const char *line, int len, netd_req *r)
+{
+    char buf[512];
+    int i;
+
+    if (len <= 0 || len >= (int)sizeof buf)
+        return 0;
+    for (i = 0; i < len; i++)
+        buf[i] = line[i];
+    return netd_req_parse_inplace(buf, len, r);
 }
 
 static inline int netd_req_format(const netd_req *r, char *out, int cap)
@@ -751,12 +761,10 @@ static inline int netd_tap_next(const char *text, int len, int *off, int *tx,
         while (i < eol && (text[i] == ' ' || text[i] == '\t'))
             i++;
         {
-            char hexbuf[NETD_TAP_MAXLEN];
-            int hl = 0, n;
-            while (i < eol && hl < (int)sizeof hexbuf - 1)
-                hexbuf[hl++] = text[i++];
-            hexbuf[hl] = '\0';
-            n = netd_hex_decode(hexbuf, pkt, *plen > 0 ? *plen : 1200);
+            int hl = eol - i, n;
+            if (hl >= NETD_TAP_MAXLEN)
+                hl = NETD_TAP_MAXLEN - 1;
+            n = netd_hex_decode_n(text + i, hl, pkt, *plen > 0 ? *plen : 1200);
             if (n < 0)
                 return -1;
             *plen = n;
