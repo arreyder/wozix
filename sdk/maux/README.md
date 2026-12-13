@@ -145,3 +145,22 @@ Tests: `a2test emu -only maux-sdk,maux-sdk-llvm` (one per toolchain) cover argv 
 runs CPROC and LCPROC (apps/maux/cproc.c). It checks an exported `FOO`, `argv[argc]`, spawn/wait
 with a status of 7, ECHILD, spawning a missing program, pipes from a C child and from `/bin/echo`,
 dup2 and readdir of `/bin`.
+
+### Fixed-block pools
+
+Include `<slab.h>` with either SDK. For four 512-byte byte buffers declare
+`static unsigned char arena[4 * (512 + 1)];` and a separate
+`static maux_slab pool;`. Call
+`maux_slab_init(&pool, arena, sizeof arena, 512, 1)` once before use.
+For stricter alignment supply suitably aligned storage and pass the
+required power of two as the final argument. Init takes linear time.
+Allocation and free do constant work independent of occupancy.
+
+Check `maux_slab_alloc(&pool)` for NULL and release the exact returned
+pointer with `maux_slab_free(&pool, ptr)`. Keep the pool and storage in
+the same mapping throughout use and serialize access. The 10-byte target
+descriptor and one private byte per block cover up to 254 blocks.
+Use `maux_slab_stats(&pool, &info)` with a `maux_slab_info` to inspect
+capacity, block size, current use and peak use. See the header for lifetime
+rules. Run `bash scripts/test-maux-slab.sh --target` for both compiler
+probes with `A2EMU65` pointing to the host emulator.

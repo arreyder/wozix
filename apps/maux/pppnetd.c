@@ -435,45 +435,46 @@ static void write_file(const char *path, const char *buf, int len)
 }
 
 
-static void stat_write(const char *text, int len)
+/* The caller is done with the formatted text. Pad the record in
+ * place in the 512-byte scratch instead of copying it onto the stack. */
+static void stat_write(char *buf, int len)
 {
     static char prev[256];
-    char buf[256];
     int fd;
-    if (len <= 0 || len > (int)sizeof buf)
+    if (len <= 0 || len > (int)sizeof prev)
         return;
-    memcpy(buf, text, (size_t)len);
-    memset(buf + len, ' ', sizeof buf - (size_t)len);
+    memset(buf + len, ' ', sizeof prev - (size_t)len);
     /* only a changed record is written (A2-960), as netd does */
-    if (memcmp(buf, prev, sizeof buf) == 0)
+    if (memcmp(buf, prev, sizeof prev) == 0)
         return;
-    memcpy(prev, buf, sizeof buf);
+    memcpy(prev, buf, sizeof prev);
     fd = open(NETD_STAT_PATH, O_WRONLY | O_CREAT, 0644);
     if (fd < 0)
         return;
     {
-        ssize_t wr = write(fd, buf, sizeof buf);
+        ssize_t wr = write(fd, buf, sizeof prev);
         (void)wr;
     }
     close(fd);
 }
 
+/* Startup publishes configuration before the loop. Within each round
+ * request parsing is consumed before a send can tap, and status formatting
+ * follows all packet, tap and reply work. No text survives its write. */
+static char big_scratch[1248];
+#define PPP_TEXT_CAP 512
+
 static void publish_conf(void)
 {
-    char text[512];
+    char *const text = big_scratch;
     int n;
-    if (read_file(NETD_CONF_PATH, text, sizeof text) > 0)
+    if (read_file(NETD_CONF_PATH, text, PPP_TEXT_CAP) > 0)
         return;
-    n = fmt_conf_local(&conf, text, sizeof text);
+    n = fmt_conf_local(&conf, text, PPP_TEXT_CAP);
     if (n > 0)
         write_file(NETD_CONF_PATH, text, n);
 }
 
-/* One shared scratch for the three large text users (TCP reply format,
- * request-file parse, tap line): call chains never nest them (tap runs
- * inside send paths after any parse is consumed; reply format runs from
- * txn_step after tick/drain returns). */
-static char big_scratch[1248]; /* req-line + tap-line scratch (see write_reply) */
 static unsigned char frame_pkt[PPPNETD_FRAME_MAX];
 
 static unsigned long tap_bytes;
@@ -826,7 +827,7 @@ int main(int argc, char **argv)
     const char *dev = "/dev/ttya0";
     unsigned baud_ctl = 0x1E; /* 9600 8N1 */
     static unsigned char in[255]; /* one read's worth of the kernel's ring; ppp_rx_byte streams bytes */
-    char text[512];
+    char *const text = big_scratch;
     int rounds = -1, round = 0, tap = 0, i, nread;
     tcp_cfg tcfg;
     ppp_cfg pcfg;
@@ -964,7 +965,7 @@ int main(int argc, char **argv)
         send_request();
         tcp_tick(&tcp, (uint32_t)tick_now());
         txn_step();
-        n = fmt_stat_local(&nstat, text, sizeof text);
+        n = fmt_stat_local(&nstat, text, PPP_TEXT_CAP);
         if (n > 0)
             stat_write(text, n);
         if (idle) {

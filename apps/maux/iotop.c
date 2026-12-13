@@ -171,7 +171,8 @@ int iotop_run(int argc, char *argv[])
         fputs("\033[2J\033[H", stdout);
 
     for (;;) {
-        char row[640], table[4096];
+        /* fputs consumes the row before the table is formatted. */
+        char table[4096];
         uint32_t window;
 
         if (iter > 0) {
@@ -190,12 +191,12 @@ int iotop_run(int argc, char *argv[])
             return obs_snap_gone(errno);
 
         window = (iter == 0) ? cur.ticks : obs_delta(cur.ticks, prev.ticks);
-        obs_sample_row(row, sizeof row, &prev, &cur, iter == 0 ? 1 : 0);
+        obs_sample_row(table, 640, &prev, &cur, iter == 0 ? 1 : 0);
         if (batch || iter == 0) {
-            fputs(row, stdout);
+            fputs(table, stdout);
         } else {
             fputs(ROW_HOME, stdout);
-            fputs(row, stdout);
+            fputs(table, stdout);
         }
 
         if (!no_proc) {

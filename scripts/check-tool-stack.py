@@ -33,6 +33,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 HEADROOM = 256
+# Minimum spare bytes *after* HEADROOM. Preserve the gains from reusing
+# the row/table and config/status buffers, allowing small link-size shifts.
+MIN_SPARE = {'iotop': 12800, 'pppnetd': 1800}
 # tool -> why it is allowed to stay over. Empty since A2-924 fixed the last two
 # (fsck, httpget) the gate found in A2-922. An entry prints on every run so it
 # cannot be forgotten, and a tool over the line that is not listed stops the gate.
@@ -212,6 +215,10 @@ def main():
             bad += 1
             print("check-tool-stack: FAIL %s: %s allocates %d bytes of soft stack, %d bytes of room "
                   "between __heap_start and $BF00 (+%d headroom wanted)" % (name, fn, size, room, HEADROOM))
+        elif room - need < MIN_SPARE.get(name, 0):
+            bad += 1
+            print("check-tool-stack: FAIL %s: %d spare after %d headroom, minimum %d"
+                  % (name, room - need, HEADROOM, MIN_SPARE[name]))
         else:
             tight.append((room - need, name, fn, size, room))
     tight.sort()
