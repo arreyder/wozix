@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Run netd and pppnetd against a paced, one-byte SSC on a booted HOST card."""
+"""Run netd and pppnetd against a paced, one-byte SSC on a booted HOST card, with the card's
+IRQ jumper off (A2-960: the daemons' own work between polls is the gap that loses bytes) and on."""
 import binascii
 from pathlib import Path
 import re
@@ -62,7 +63,18 @@ def replies(wire, is_ppp):
             yield ip[27]
 
 
-def run(work, card, stats, tmp, name, delay):
+# A2-957's posture and A2-952's: the SSC's IRQ jumper off (only polling takes a byte; the peer
+# may deliver two more characters after RTS goes high) and on.
+# "late": the peer also takes two character times to start again after RTS goes low.
+POSTURES = {'jumper-off': ['--ssc-noirq', '--ssc-inflight', '2'],
+            'jumper-off-late': ['--ssc-noirq', '--ssc-inflight', '2', '--ssc-resume', '2126'],
+            'jumper-on': []}
+
+
+CHARACTER = 1063        # cycles a byte at 9600: RTS is never low and unread that long (A2-960)
+
+
+def run(work, card, stats, tmp, name, delay, posture):
     ids = list(range(55, 115))
     is_ppp = name == 'ppp'
     payload = b''.join(map(ppp if is_ppp else slip, ids))
@@ -72,19 +84,39 @@ def run(work, card, stats, tmp, name, delay):
     result = subprocess.run([work / 'sim', tmp / 'boot', work / 'sp.bin', card,
                              '--mockingboard', '--max', '240000000', '--on', 'msh$', cmd,
                              '--until', 'FINISH', '--dump', tmp / 'mem', '--ssc', tmp / 'tx',
-                             '--ssc-wire', tmp / 'rx', str(delay)],
+                             '--ssc-wire', tmp / 'rx', str(delay), *POSTURES[posture]],
                             capture_output=True, check=True, timeout=120)
     out = result.stdout.decode('latin1')
     wire = re.search(r'^WIRE .*$', out, re.M)[0]
     counters = dict(re.findall(r'(\w+)=(\d+)', wire))
     irqs, errors, drops = struct.unpack_from('<HHH', (tmp / 'mem').read_bytes(), stats)
     received = list(replies((tmp / 'tx').read_bytes(), is_ppp))
-    print(f'{name} delay={delay} {wire} irqs={irqs} errors={errors} drops={drops} '
+    print(f'{posture} {name} delay={delay} {wire} irqs={irqs} errors={errors} drops={drops} '
           f'replies={len(received)}/{len(ids)}', flush=True)
     return (re.search(r'^SCREEN.*FINISH', out, re.M) and '/1E ' in out and
             int(counters['arrived']) == int(counters['taken']) == len(payload) and
-            int(counters['holds']) and irqs and not int(counters['overruns']) and
+            int(counters['holds']) and not int(counters['overruns']) and
+            int(counters['unwatched']) < CHARACTER and
             not errors and not drops and received == ids)
+
+
+def run_read(work, card, tmp, posture):
+    """A blocking read with no deadline: netd -n 1 leaves the port in idle mode, head sleeps in
+    read(2), and the peer starts long after. Only the tick's windows can bring the bytes in."""
+    payload = b'ABCDEFGHIJKLMNOPQRSTUVWXYZ012345'
+    (tmp / 'rx').write_bytes(payload)
+    cmd = r'netd -n 1 >/dev/null 2>&1; head -c 32 /dev/ttya0; echo; echo FI""NISH' + r'\r'
+    out = subprocess.run([work / 'sim', tmp / 'boot', work / 'sp.bin', card,
+                          '--mockingboard', '--max', '200000000', '--on', 'msh$', cmd,
+                          '--until', 'FINISH', '--ssc', tmp / 'tx',
+                          '--ssc-wire', tmp / 'rx', '30000000', *POSTURES[posture]],
+                         capture_output=True, check=True, timeout=120).stdout.decode('latin1')
+    wire = re.search(r'^WIRE .*$', out, re.M)[0]
+    counters = dict(re.findall(r'(\w+)=(\d+)', wire))
+    shown = bool(re.search(r'^SCREEN.*' + payload.decode(), out, re.M))
+    print(f'{posture} blocking-read {wire} read={shown}', flush=True)
+    return (shown and int(counters['arrived']) == int(counters['taken']) == len(payload) and
+            not int(counters['overruns']))
 
 
 if __name__ == '__main__':
@@ -95,8 +127,10 @@ if __name__ == '__main__':
         tmp = Path(directory)
         with card.open('rb') as f:
             (tmp / 'boot').write_bytes(f.read(512))
-        results = [run(work, card, stats, tmp, name, delay)
-                   for name in ('slip', 'ppp') for delay in (0, 25000, 340000, 1000000, 3000000)]
+        results = [run(work, card, stats, tmp, name, delay, posture)
+                   for posture in POSTURES for name in ('slip', 'ppp')
+                   for delay in (0, 25000, 340000, 1000000, 3000000)]
+        results += [run_read(work, card, tmp, posture) for posture in POSTURES]
     if not all(results):
         sys.exit('check-direct-ssc-burst: FAIL')
     print('check-direct-ssc-burst: PASS')

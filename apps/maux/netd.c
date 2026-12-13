@@ -104,6 +104,9 @@ static int net_serial_init(void)
     unsigned r;
     parm[0] = NET_OP_INIT;
     parm[1] = NET_BAUD_9600_8N1;
+    /* A2-960: RTS high except while the kernel is reading the line. With the SSC's IRQ
+     * jumper off nothing else takes a byte while this program runs. */
+    parm[2] = 16;               /* the release threshold, exclusive-or 16: none */
     r = maux_syscall_a(SYS_NET, parm);
     return (r & 0x100) ? -1 : (int)r;
 }
@@ -163,11 +166,19 @@ static void stat_write(const char *text, int len)
     close(fd);
 }
 
-static void write_dbg(void)
+/* Write netd.dbg when something happened, not once a round: it is an open, a write and a
+ * close (A2-960). The round counters alone do not count; FORCE writes them anyway. */
+static void write_dbg(int force)
 {
+    static unsigned seen;
     char text[192];
     char hex[40];
     int n, i;
+    /* each of these only grows, so their sum changes when one of them does */
+    unsigned now = dbg_ready + dbg_perr + dbg_reads + dbg_reqs + dbg_bad + dbg_sent + dbg_rbytes;
+    if (!force && now == seen)
+        return;
+    seen = now;
     for (i = 0; i < dbg_rhex_n; i++)
         snprintf(hex + i * 2, 3, "%02x", dbg_rhex[i]);
     if (dbg_rhex_n == 0)
@@ -360,7 +371,7 @@ int main(int argc, char **argv)
         return 1;
     }
     dbg_fd = fd;
-    write_dbg();
+    write_dbg(1);
 
     for (;;) {
         static unsigned char in[NETD_FRAME_MAX];
@@ -428,7 +439,7 @@ int main(int argc, char **argv)
         n = netd_stat_format(&nstat, text, NETD_TEXT_CAP);
         if (n > 0)
             stat_write(text, n);
-        write_dbg();
+        write_dbg(dbg_loops == 1);
         if (nread <= 0) {
             /* Count a round whenever no byte moved -- a poll timeout, or a
              * read that returned 0. The latter would otherwise spin: a
@@ -442,6 +453,7 @@ int main(int argc, char **argv)
                 break;
         }
     }
+    write_dbg(1);
     close(fd);
     return 0;
 }

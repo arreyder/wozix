@@ -185,21 +185,42 @@ a target page in `$C0-$CF` and `$D0+`. `COPYIN_ENTRY` (bank to main) lives in th
 With `SYS_NET` enabled the direct kernel pauses the sender on syscall
 entry and before a timer tick. Filesystem calls keep the enclosing hold.
 The return to user code releases RTS when fewer than 16 bytes remain in
-the 256-byte ring. This leaves room for incoming data during a reply,
-since the 6551 needs RTS asserted to transmit. TX stays enabled across
-a write and samples RX while waiting for TDRE and the last character.
-A STATUS read acknowledges IRQ, so the poll also handles RDRF without
-IRQ. The polled terminal path keeps its 192/64 XOFF/XON thresholds.
-On the SSC, netd processes up to 128 bytes between polls and uses
-the rest of its existing buffer to absorb input during replies. With
-buffered input pending it polls against the current tick.
+the 256-byte ring. That is the default, and a program that writes the 6551
+itself (the gateway client) needs it: with RTS high the chip does not send.
+The polled terminal path keeps its 192/64 XOFF/XON thresholds.
+
+**Idle mode (A2-960): `netd` and `pppnetd`.** With the SSC's IRQ jumper off a
+byte is taken only when the kernel looks, the 6551 holds one, and a daemon is
+busy or asleep far longer than a character time. A daemon that passes 16 as
+`SYS_NET INIT`'s third parameter byte keeps RTS high except while the kernel
+is reading the line: in a read or a poll that found the ring empty, and every
+eighth tick once a reader has waited (that serves a blocking read with no
+deadline). A window ends when about three character times bring nothing or 48
+bytes are queued; it raises RTS and reads three more, for what was on the way.
+`SYS_NET` avail only looks at the ring. The next `INIT` without the 16 puts the
+default back. The code is in LSEG (`0012`, `src/kernel/serlseg.s`), which has
+10 bytes free after it.
+
+TX stays enabled across a write and samples RX while waiting for TDRE and, for
+about 1.2 characters, the last byte. So a peer can send while we do: the ring
+takes it. A STATUS read acknowledges IRQ, so `irqs` in the serial statistics
+stays 0 on a line the kernel polls. On the SSC, netd processes up to 128 bytes
+between polls and uses the rest of its existing buffer to absorb input during
+replies. With buffered input pending it polls against the current tick.
 
 `scripts/check-direct-serial.py` exercises the linked routines in a2emu65.
 The workstation suite runs `scripts/check-direct-ssc-burst.py` against
-netd and pppnetd with a one-byte receiver, an RTS-aware 9600 8N1 peer
-and one character allowed to finish after a pause. It checks both loss
-counters and the sequenced, checksummed replies. This HOST model assumes
-the peer honors RTS and does not model physical adapters or MAME timing.
+netd and pppnetd with a one-byte receiver and an RTS-aware 9600 8N1 peer,
+with the card's IRQ jumper off (the peer may finish two characters after a
+pause, and in one posture takes two character times to start again) and on,
+and a blocking read in each. It checks loss counters, the sequenced,
+checksummed replies, and that RTS is never low and unread for a character
+time. Limits: a peer that streams without waiting for replies gets ahead of
+the daemon and overflows the ring (230 frames back to back: ring drops, no
+overruns; 60: none). After the daemons stop, idle mode and its tick windows
+stay until the next `INIT` (up to about 10% of the CPU if nothing reads).
+The model assumes the peer honors RTS; it does not model physical adapters or
+MAME's timing.
 
 ## Users and permissions (A2-893)
 

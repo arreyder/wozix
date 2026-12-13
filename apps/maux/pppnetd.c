@@ -418,12 +418,17 @@ static void write_file(const char *path, const char *buf, int len)
 
 static void stat_write(const char *text, int len)
 {
+    static char prev[256];
     char buf[256];
     int fd;
     if (len <= 0 || len > (int)sizeof buf)
         return;
     memcpy(buf, text, (size_t)len);
     memset(buf + len, ' ', sizeof buf - (size_t)len);
+    /* only a changed record is written (A2-960), as netd does */
+    if (memcmp(buf, prev, sizeof buf) == 0)
+        return;
+    memcpy(prev, buf, sizeof buf);
     fd = open(NETD_STAT_PATH, O_WRONLY | O_CREAT, 0644);
     if (fd < 0)
         return;
@@ -744,6 +749,8 @@ static int net_serial_init(unsigned baud_ctl)
     unsigned r;
     parm[0] = SYS_NET_OP_INIT;
     parm[1] = (unsigned char)baud_ctl;
+    /* A2-960: RTS high except while the kernel is reading the line (netd.c does the same) */
+    parm[2] = 16;               /* the release threshold, exclusive-or 16: none */
     r = maux_syscall_a(28, parm);
     return (r & 0x100) ? -1 : (int)r;
 }

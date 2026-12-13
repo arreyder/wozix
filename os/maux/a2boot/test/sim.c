@@ -18,6 +18,15 @@
  *     --ssc FILE        a Super Serial Card in slot 2: what is sent goes to
  *                       FILE; COMMAND and CONTROL are printed (STATE line)
  *     --ssc-wire FILE DELAY  9600 8N1 peer, DELAY cycles after RX IRQ enabled
+ *     --ssc-noirq       (A2-960) the card's IRQ jumper is off: status bit 7 is set as ever,
+ *                       the CPU is not interrupted, so only polling takes a byte
+ *     --ssc-inflight N  (A2-960) characters a sending peer may still deliver after RTS goes
+ *                       high, the one being shifted included (it always arrives; default 1,
+ *                       as MAME's null modem)
+ *     --ssc-resume N    (A2-960) cycles the peer takes to start sending again after RTS
+ *                       goes low (default 0)
+ *                       "WIRE ... unwatched=N": the longest RTS stayed low with the peer
+ *                       sending and nothing reading the status register, in cycles
  *     --ssc-in WHEN BYTES  (up to 8) send BYTES to the SSC's receiver when WHEN
  *                       shows on the screen, or +N cycles after the last
  *                       input to it; \r \n \e \t \b \xHH as for --on, and
@@ -144,6 +153,10 @@ static FILE *wire;
 static unsigned long long start_rx, end_rx, tx_ready, tx_end;
 static unsigned delay_rx, arrived, taken, overruns, holds;
 static bool rx_full, rx_irq, rx_over, wire_done;
+static bool ssc_noirq;
+static unsigned ssc_inflight = 1, ssc_extra, unwatched;
+static unsigned long long watched_at, low_since;
+static unsigned ssc_resume;
 static uint8_t rx_byte;
 static uint8_t sscq[256];               /* --ssc-in: what the receiver holds */
 static int ssc_in_fd = -1;              /* --ssc-fd: where more of it comes from */
@@ -439,6 +452,7 @@ static uint8_t rd(uint16_t a, bool dbg)
         uint8_t status = (cycles >= tx_ready ? 0x10 : 0) | (rx_full ? 8 : 0) |
                          (rx_irq ? 0x80 : 0) | (rx_over ? 4 : 0);
         rx_irq = false;
+        watched_at = cycles;
         return status;
     }
     if (wire && !dbg && a == 0xC0A8) {
@@ -616,6 +630,11 @@ static void wr(uint16_t a, uint8_t v)
     case 0xC0AA:
         if (wire && v == 9 && !start_rx) start_rx = cycles + delay_rx;
         if (wire && ssc_cmd == 9 && v == 1 && arrived && !wire_done) holds++;
+        if (wire && ssc_cmd == 9 && v != 9)
+            /* only a peer that is sending has anything on the way */
+            ssc_extra = end_rx && ssc_inflight ? ssc_inflight - 1 : 0;
+        if (wire && ssc_cmd != 9 && v == 9)
+            watched_at = low_since = cycles;
         ssc_cmd = v;
         break;
     case 0xC0AB: ssc_ctl = v; break;
@@ -809,6 +828,12 @@ int main(int argc, char **argv)
             wire = fopen(argv[++i], "rb");
             if (!wire) return 2;
             delay_rx = strtoul(argv[++i], NULL, 0);
+        } else if (!strcmp(argv[i], "--ssc-noirq")) {
+            ssc_noirq = true;
+        } else if (!strcmp(argv[i], "--ssc-resume") && i + 1 < argc) {
+            ssc_resume = (unsigned)strtoul(argv[++i], NULL, 0);
+        } else if (!strcmp(argv[i], "--ssc-inflight") && i + 1 < argc) {
+            ssc_inflight = (unsigned)strtoul(argv[++i], NULL, 0);
         } else if (!strcmp(argv[i], "--ssc-in") && i + 2 < argc && sscnonk < 8) {
             sscon[sscnonk][0] = argv[++i];
             sscon[sscnonk++][1] = argv[++i];
@@ -1054,14 +1079,20 @@ int main(int argc, char **argv)
                     rx_irq = (ssc_cmd & 3) == 1;
                 }
             }
-            if (!end_rx && ssc_cmd == 9) end_rx = cycles + SSC_CHAR;
+            if (ssc_cmd == 9) {
+                if (!end_rx && cycles - low_since >= ssc_resume) end_rx = cycles + SSC_CHAR;
+                if (!wire_done && cycles - watched_at > unwatched) unwatched = (unsigned)(cycles - watched_at);
+            } else if (!end_rx && ssc_extra && !wire_done) {
+                end_rx = cycles + SSC_CHAR;
+                ssc_extra--;
+            }
         }
         if (via_period) {
             if (!--via_count) {
                 via_count = via_period;
                 via_ifr |= 0x40;
             }
-            *vrEmu6502Int(cpu) = (via_ifr & via_ier & 0x40) || rx_irq ? IntRequested
+            *vrEmu6502Int(cpu) = (via_ifr & via_ier & 0x40) || (rx_irq && !ssc_noirq) ? IntRequested
                                                           : IntCleared;
         }
         if (vrEmu6502GetPC(cpu) == 0xA800 && !lcread)
@@ -1184,7 +1215,8 @@ int main(int argc, char **argv)
         fclose(f);
     }
     if (wire) {
-        printf("WIRE arrived=%u taken=%u overruns=%u holds=%u\n", arrived, taken, overruns, holds);
+        printf("WIRE arrived=%u taken=%u overruns=%u holds=%u unwatched=%u\n", arrived, taken, overruns, holds,
+               unwatched);
         fclose(wire);
     }
     if (ssc)
