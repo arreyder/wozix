@@ -616,6 +616,14 @@ read or opened (an empty file). Files are loaded in directory order (creation
 order), so a driver at the arena's start that is resident leaves later ones
 above it, and one that overlaps it is refused.
 
+**Link addresses and order.** A driver links at `$E100` unless its source says
+`; link: $XXXX` (`build-direct-drivers.sh`). A resident driver refuses every
+later one linked below its end, so the image builder creates `/lib/drv` by load
+address, a non-resident driver before the resident one at the same address:
+`nsc.drv` (`$E100`), `w5100.drv` (`$E100`, resident), then `cogs.drv` (`$E800`).
+A driver added to a running system goes at the end of the directory, so it must
+be linked above everything resident.
+
 **init**: called with `JSR`, interrupts masked, decimal clear, main memory, zero
 page and stack, the card's RAM readable and writable. It may use A, X, Y, ten or
 so bytes of stack and its own image (variables in it are fine: the card is
@@ -679,6 +687,15 @@ boot log, accepts an explicit `--slot` override, and requires root for changes. 
 buffer bounds, interrupt behavior and the risk of probing unrecognized ROM-less
 cards. `__init` now restores the destination page after every MLI read, so a
 driver longer than 1 KiB is copied correctly across the file boundary.
+
+`cogs.drv` (A2-949) is resident too, at `$E800`. It finds an A2CoGS by reading
+three of its registers (slot 3 and SmartPort slots only, nothing written), asks
+its firmware version and offers a kernel-call interface for the card's frame
+protocol: a command and its reply, a pending event, resynchronize. The kernel's
+AppleMouse probe writes to `$C0D0`, which on a CoGS in slot 5 is its DATA port,
+so the driver and `/bin/cogsctl` resynchronize before their first command.
+`nodrv=cogs` skips it. `/bin/cogsctl` shows registers, PING and status and sends
+one command. See [the ABI](drv/cogs-abi.md). No CoGS has been on the bench.
 
 **Tests (HOST).** `test/drv_test.c` runs `nsc.drv` on the vrEmu6502 W65C02 against a
 DS1216E model, 6,528 checks: every month's first and last day of 1970-2069, leap

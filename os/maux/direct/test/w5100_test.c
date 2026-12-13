@@ -8,7 +8,7 @@
 #include "vrEmu6502.h"
 
 static uint8_t ram[65536], chip[32768], mode, arhi, arlo;
-static int card_slot, bad_io, c3_access, checks, failures, hold_command;
+static int card_slot, bad_io, c3_access, checks, failures, hold_command, cogs3;
 static unsigned slot_writes[8];
 static unsigned inject_at, max_masked, last_ticks, ar_writes, dat_ops;
 static bool decimal_enabled;
@@ -45,6 +45,7 @@ static uint8_t readmem(uint16_t a, bool dbg) {
     if (!dbg && a >= 0xC300 && a < 0xC400) c3_access++;
     if (a < 0xC090 || a >= 0xC100 || dbg) return ram[a];
     slot=(a-0xC080)>>4; reg=a&15;
+    if (cogs3 && slot==3 && reg==5) return 0xA2;    /* an A2CoGS in slot 3: its ID */
     if (reg<4 || reg>7) { bad_io++; return 0; }
     if ((int)slot != card_slot) return 0;
     if (reg==7) dat_ops++;
@@ -478,6 +479,12 @@ int main(int argc, char **argv) {
             check(ram[0x2000+i]==(uint8_t)(i*73+19),"255-byte wrapped payload");
         check(ram[mb+31]==255,"maximum receive length");
     }
+    /* A2-949: a CoGS in slot 3 answers $A2 at +5; +4 there is its CONTROL register */
+    card_slot=0; reset_chip(); cogs3=1;
+    for(int s=1;s<=7;s++) ram[0x31A+s]=1;
+    check(call(init,0,false) && ram[mb]==0,"a CoGS in slot 3 is not taken for a W5100");
+    check(slot_writes[3]==0,"and nothing is written to it");
+    cogs3=0;
     card_slot=0; reset_chip();
     check(call(init,0,false) && ram[mb]==0,"empty slot is absent");
     check(!call(entry,1,true),"absent driver rejects calls");

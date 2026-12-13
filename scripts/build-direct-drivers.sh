@@ -14,8 +14,9 @@ mkdir -p "$OUT"
 rm -f "$OUT"/*.drv "$OUT"/*.o
 for src in "$D"/*.s; do
     name=$(basename "$src" .s)
+    base=$(sed -n 's/^; link: \$\([0-9A-F]\{4\}\)$/\1/p' "$src")
     "$TC/ca65" --cpu 65C02 -I "$D" -o "$OUT/$name.o" "$src"
-    "$TC/ld65" -C "$D/drv.cfg" -o "$OUT/$name.drv" "$OUT/$name.o"
+    "$TC/ld65" -C "$D/drv.cfg" -S "0x${base:-E100}" -o "$OUT/$name.drv" "$OUT/$name.o"
     rm -f "$OUT/$name.o"
     printf '%6d B  %s  %s.drv\n' "$(stat -c %s "$OUT/$name.drv")" \
         "$(sha256sum "$OUT/$name.drv" | cut -d' ' -f1)" "$name"

@@ -205,6 +205,14 @@ static int spslot = 7;
 static int w5_slot, echo_slot, ff_slot;                 /* 0: none */
 static uint8_t w5_mr, w5_ar0, w5_ar1, w5_mem[0x8000], echo_reg[4];
 static unsigned w5_reads, w5_writes, io_w47[8];         /* writes to +4..+7, by slot */
+/* an A2CoGS in SLOT (--cogs, A2-949): its sixteen registers, a frame parser and a few replies
+ * from the Technical Reference. --cogs-events puts a WIFI_STATE event ahead of every reply.
+ * Opcode $30 answers with the payload it was sent (a stand-in for a round trip, not SHA-256).
+ * The slot ROM holds only the SmartPort signature a2boot reads. */
+static int cogs_slot;
+static bool cogs_events;
+static uint8_t cogs_rx[65536], cogs_tx[4200], cogs_hi, cogs_sync;
+static unsigned cogs_head, cogs_tail, cogs_txn, cogs_pops, cogs_empty, cogs_pushes, cogs_ctrl;
 /* a Disk II in slot 6 with a drive (--disk2, A2-932) */
 static bool d2_on;
 static uint8_t d2_nib[35][6656];
@@ -528,12 +536,98 @@ static void w5_pump(void)
     }
 }
 
+static void cogs_push(uint8_t b) { cogs_rx[cogs_tail++ % sizeof cogs_rx] = b; }
+static void cogs_frame(uint8_t op, const uint8_t *p, unsigned n)
+{
+    unsigned i;
+
+    cogs_push(op);
+    cogs_push((uint8_t)n);
+    cogs_push((uint8_t)(n >> 8));
+    for (i = 0; i < n; i++)
+        cogs_push(p[i]);
+}
+
+static void cogs_command(void)
+{
+    static const uint8_t pong[] = {1, 36, 4, 0xFF}, wifi[] = {2};
+    static const uint8_t status[] = {2, 10, 42, 0, 7, 0xD0, 0x38, 0x01, 1, 0x3B, 0x01, 0x94, 0x13,
+                                     0x10, 0x0E, 0x00, 0x00};
+    static const uint8_t refused[] = {0xFF, 11, 4, 'n', 'o', 'p', 'e'};
+    uint8_t op = cogs_tx[0];
+    unsigned n = cogs_tx[1] | cogs_tx[2] << 8;
+
+    if (cogs_events)
+        cogs_frame(0x94, wifi, sizeof wifi);
+    if (op == 0x00 && n == 0)
+        cogs_frame(0x80, pong, sizeof pong);
+    else if (op == 0x01 && n == 0)
+        cogs_frame(0x81, status, sizeof status);
+    else if (op == 0x30)
+        cogs_frame(0xB0, cogs_tx + 3, n);
+    else
+        cogs_frame(0x93, refused, sizeof refused);
+}
+
+static uint8_t cogs_io(int reg, bool writing, uint8_t v)
+{
+    unsigned avail = cogs_tail - cogs_head;
+
+    if (writing) {
+        if (reg == 0) {
+            cogs_pushes++;
+            if (cogs_txn < sizeof cogs_tx)
+                cogs_tx[cogs_txn++] = v;
+            if (cogs_txn >= 3 && cogs_txn == 3u + (cogs_tx[1] | cogs_tx[2] << 8)) {
+                cogs_command();
+                cogs_txn = 0;
+            }
+        } else if (reg == 4) {
+            cogs_ctrl++;
+            if (v & 0x08) {
+                cogs_txn = 0;
+                cogs_sync++;
+            }
+            if (v & 0x04)
+                cogs_head = cogs_tail;
+        }
+        return 0;
+    }
+    switch (reg) {
+    case 0:
+        if (!avail) {
+            cogs_empty++;
+            return 0;
+        }
+        cogs_pops++;
+        return cogs_rx[cogs_head++ % sizeof cogs_rx];
+    case 1: return (uint8_t)((avail ? 0x80 : 0) | 0x50);
+    case 2: cogs_hi = (uint8_t)(avail >> 8); return (uint8_t)avail;
+    case 3: return cogs_hi;
+    case 5: return 0xA2;
+    case 6: return 4;
+    case 7: return avail >= 512 ? 0xFF : 0;
+    case 10: return cogs_sync;
+    default: return 0;
+    }
+}
+
 /* Slot I/O $C090-$C0FF of the cards --w5100, --echo-io and --ff-io make. Returns true if one
  * of them answers. */
 static bool slot_dev(uint16_t a, bool writing, uint8_t v, uint8_t *out)
 {
     int slot = (a - 0xC080) >> 4, reg = a & 15;
 
+    if (slot >= 1 && slot <= 7 && slot == cogs_slot) {
+        uint8_t got;
+
+        if (writing && reg >= 4 && reg <= 7)
+            io_w47[slot]++;
+        got = cogs_io(reg, writing, v);
+        if (!writing)
+            *out = got;
+        return true;
+    }
     if (slot < 1 || slot > 7 || reg < 4 || reg > 7)
         return false;
     if (writing)
@@ -1062,6 +1156,10 @@ int main(int argc, char **argv)
             w5_net = true;
             w5_src_total = i + 1 < argc && argv[i + 1][0] != '-' ? strtoul(argv[++i], NULL, 0)
                                                                  : w5_src_len;
+        } else if (!strcmp(argv[i], "--cogs") && i + 1 < argc) {
+            cogs_slot = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--cogs-events")) {
+            cogs_events = true;
         } else if (!strcmp(argv[i], "--echo-io") && i + 1 < argc) {
             echo_slot = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--ff-io") && i + 1 < argc) {
@@ -1101,6 +1199,24 @@ int main(int argc, char **argv)
         mainm[0xC207] = 0x18;
         mainm[0xC20B] = 0x01;
         mainm[0xC20C] = 0x31;
+    }
+    if (cogs_slot && cogs_slot != 3) {  /* slot 3's ROM is the 80-column firmware */
+        uint8_t *rom = mainm + 0xC000 + cogs_slot * 0x100;
+        uint8_t hi = (uint8_t)(0xC0 + cogs_slot);
+        /* $Cn80 ProDOS, $Cn83 SmartPort: both answer "no device connected" ($28); the
+         * SmartPort one steps over the caller's three inline bytes first */
+        const uint8_t entry[] = {0x4C, 0x90, hi, 0x4C, 0xA0, hi};
+        static const uint8_t none[] = {0x38, 0xA9, 0x28, 0x60};
+        static const uint8_t sp_none[] = {0x68, 0x18, 0x69, 0x03, 0xAA, 0x68, 0x69, 0x00, 0x48,
+                                          0x8A, 0x48, 0xA9, 0x28, 0x38, 0x60};
+
+        rom[0x01] = 0x20;
+        rom[0x05] = 0x03;               /* $Cn03 and $Cn07 stay 0: SmartPort */
+        rom[0xFE] = 0x17;
+        rom[0xFF] = 0x80;
+        memcpy(rom + 0x80, entry, sizeof entry);
+        memcpy(rom + 0x90, none, sizeof none);
+        memcpy(rom + 0xA0, sp_none, sizeof sp_none);
     }
     volume_len = load(argv[3], volume, sizeof volume);
     mainm[0xFBB3] = 0x06;
@@ -1466,8 +1582,9 @@ int main(int argc, char **argv)
         printf("W5NET %d opens=%u sr=%02X sends=%u recvs=%u fins=%u sunk=%lu sum=%u left=%lu\n",
                i, w5s[i].opens, w5_mem[W5R(i, 3)], w5s[i].sends, w5s[i].recvs, w5s[i].fins,
                w5s[i].sunk, w5s[i].sum, w5s[i].src_left);
-    {
-    }
+    if (cogs_slot)
+        printf("IO cogs pops=%u empty=%u pushes=%u ctrl=%u\n", cogs_pops, cogs_empty,
+               cogs_pushes, cogs_ctrl);
     printf("BOOTINFO");
     for (i = 0; i < 100; i++)
         printf(" %02X", mainm[0x300 + i]);

@@ -35,6 +35,8 @@ python3 -I -B scripts/test-direct-network.py "$W/ws.hdv"
 build/tools/a2minix cat "$W/ws.hdv" /bin/dos33cp | cmp - build/bin/maux-llvm/dos33cp.bin
 build/tools/a2minix cat "$W/ws.hdv" /bin/w5100ctl | cmp - build/bin/maux-llvm/w5100ctl.bin
 python3 -I -B scripts/check-w5100-io.py build/workstation/drv/w5100.drv build/bin/maux-llvm/w5100ctl.bin.elf
+build/tools/a2minix cat "$W/ws.hdv" /bin/cogsctl | cmp - build/bin/maux-llvm/cogsctl.bin
+python3 -I -B scripts/check-cogs-io.py build/workstation/drv/cogs.drv build/bin/maux-llvm/cogsctl.bin.elf
 if command -v a2emu65 >/dev/null; then
     python3 -I -B scripts/check-lsslot-rom.py
 fi
@@ -69,7 +71,12 @@ gcc -std=gnu99 -O2 -Wall -Wextra -Werror -Wno-error=maybe-uninitialized \
     -DVR_EMU_6502_STATIC -I "$VR" -o "$W/w5100_test" \
     os/maux/direct/test/w5100_test.c "$VR/vrEmu6502.c" 2>"$W/w5100_test.log"
 "$W/w5100_test" build/workstation/drv/w5100.drv
+gcc -std=gnu99 -O2 -Wall -Wextra -Werror -Wno-error=maybe-uninitialized \
+    -DVR_EMU_6502_STATIC -I "$VR" -o "$W/cogs_test" \
+    os/maux/direct/test/cogs_test.c "$VR/vrEmu6502.c" 2>"$W/cogs_test.log"
+"$W/cogs_test" build/workstation/drv/cogs.drv
 timeout 600 python3 -I -B scripts/check-w5100-boot.py "$W/sim" "$W/sp.bin" "$W" "$W/ws.hdv" "$ROOT"
+timeout 900 python3 -I -B scripts/check-cogs-boot.py "$W/sim" "$W/sp.bin" "$W/cogs" "$W/ws.hdv" "$ROOT"
 # The original loader and slot-probe suites test a one-driver card and exact
 # I/O counts. Keep that fixture while testing the combined card above.
 cp "$W/ws.hdv" "$W/nsc-only.hdv"

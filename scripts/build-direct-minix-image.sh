@@ -194,6 +194,28 @@ fi
 # the last line naming a path wins
 awk '{ line[$2] = $0 } END { for (p in line) print line[p] }' \
     "$O/root/release" "$O/root/ours" | LC_ALL=C sort -k2 >"$O/root/manifest"
+# __init loads /lib/drv in directory (creation) order and refuses a driver below what is
+# already resident, so create them by load address (header byte 8), the one that is not
+# resident (flag bit 0 of byte 5) before the resident one at the same address.
+if [ -n "$DRV_DIR" ]; then
+    python3 -I - "$O/root/manifest" <<'PY'
+import sys
+
+manifest = sys.argv[1]
+lines = open(manifest).read().splitlines()
+
+
+def key(line):
+    host, path = line.split()[:2]
+    head = open(host, 'rb').read(24)
+    return head[8] | head[9] << 8, head[5] & 1, path
+
+
+drivers = [l for l in lines if l.split()[1].startswith('/lib/drv/')]
+others = [l for l in lines if l not in drivers]
+open(manifest, 'w').write(''.join(l + '\n' for l in others + sorted(drivers, key=key)))
+PY
+fi
 find "$O/root" -type f -exec touch -d '2026-01-01T00:00:00Z' {} +
 
 echo "== volume =="

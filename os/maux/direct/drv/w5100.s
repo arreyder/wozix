@@ -103,7 +103,13 @@ patch_io:
 
 ; Probe without resetting the chip, restoring its mode and address even on a
 ; miss. The reset retry registers discriminate floating and echo-only buses.
-probe:  jsr get_mr
+; A card that reads $A2 at +5 is an A2CoGS (its ID), where +4 is CONTROL and a write of the
+; mode byte below would soft-reset it: nothing is written to it. (A W5100 has its address
+; high byte there, $00 after a reset and never $A2 in its 32 KB of registers and buffers.)
+probe:  jsr get_hi
+        cmp #$A2
+        beq @miss
+        jsr get_mr
         and #$7F               ; never write the reset bit
         sta oldmr
         jsr get_hi
