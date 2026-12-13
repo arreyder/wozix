@@ -5,6 +5,8 @@
  *   ksockt server     the listener checks; sim.c --w5100-clients 7
  *   ksockt nodev      without a chip: opening says ENODEV
  *   ksockt nosys      with only a CoGS: its driver answers ENOSYS
+ *   ksockt free       all four chip sockets can be opened (nothing was left behind)
+ *   ksockt kill CMD.. run CMD, kill it after 3 s, then "free" (A2-989)
  *   ksockt rx|tx N    move N bytes through a socket, between two cycle marks
  *   ksockt brx|btx N  the same through a broker process and a pipe */
 #include <errno.h>
@@ -508,6 +510,19 @@ int main(int argc, char **argv)
         t_listen();
         t_listeners();
         t_80store();
+    } else if (!strcmp(what, "free")) {
+        four_free("sockets free");
+    } else if (!strcmp(what, "kill") && argc > 2) {
+        int status = 0;
+        pid_t pid = fork();
+        if (pid == 0) {
+            execv(argv[2], argv + 2);
+            _exit(127);
+        }
+        sleep(3);
+        ok(kill(pid, SIGKILL) == 0, "kill");
+        ok(waitpid(pid, &status, 0) == pid && status != 0 && status != (127 << 8), "killed");
+        four_free("sockets free after the kill");
     } else if (!strcmp(what, "nodev")) {
         ok(tcp(7) == -1 && errno == ENODEV, "no chip");
         ok(ksock_listen(80) == -1 && errno == ENODEV, "no chip, no listener");

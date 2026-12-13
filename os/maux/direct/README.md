@@ -764,6 +764,28 @@ listener reclaim, `80STORE` on across a read and a write), and who owns the
 hook: no card, a CoGS, both. `--bench N` prints the table. Not run in MAME or on
 either card.
 
+### `httpd` on them (A2-989)
+
+`httpd -p PORT` serves on the chip's sockets when there are any, else on the
+serial gateway as before (`ksock_listen` says `ENODEV`, `ENOSYS` or `EINVAL`).
+`--direct` and `--netd` force one; `--netd` is the gateway (`netd` has no server
+calls). `-r DIR` also serves the files under `DIR`; `-n COUNT` exits after that
+many connections. On the chip it holds two connections and the listener (three
+sockets), reads and writes without waiting, and drops a connection that moves
+nothing for 10 s, so a silent client holds up no other. It waits with
+`maux_poll` and asks `ksock_status` about writing: `poll()` is 3 KB.
+
+| one 8 KiB file (HOST) | cycles/byte | kB/s | first byte |
+|---|---|---|---|
+| chip sockets | 152 | 6.7 | 320 ms |
+| serial gateway, 9600 | 2,526 | 0.40 | 960 ms |
+
+Reading the file from disk is 87 of the 152, the socket about 21. The first
+byte waits for the listener's timer: its retry backs off to 16 ticks (267 ms)
+while nothing happens. `scripts/check-direct-httpd.py` (in the workstation
+suite; the gateway half needs `go`) checks both paths against scripted clients
+and `scripts/pollgw` on a paced line.
+
 ## Booting from slot 5, the softSP and the Uthernet II in `lsslot` (A2-934)
 
 **The bench's boot device is the A2Pico softSP in slot 5.** Nothing in the OS is tied to slot 7:

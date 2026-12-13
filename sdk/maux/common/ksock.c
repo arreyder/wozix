@@ -1,6 +1,5 @@
 /* <ksock.h> (A2-982): SYS_NET operations 7 and 8 of the direct-boot kernel. */
 #include <errno.h>
-#include <poll.h>
 #include <string.h>
 #include "../include/ksock.h"
 #include "internal.h"
@@ -47,7 +46,6 @@ int ksock_listen(unsigned port)
 int ksock_accept(int fd)
 {
     unsigned char parm[6];
-    struct pollfd p;
     unsigned r;
     for (;;) {
         parm[0] = NETOP_ACCEPT;
@@ -56,12 +54,12 @@ int ksock_accept(int fd)
         r = maux_syscall_a(SYS_NET, parm);
         if (!(r & 0x100u))
             return (int)(r & 0xFFu);
-        /* 0xE4: nothing waits. The kernel never sleeps here; poll() does. */
+        /* 0xE4: nothing waits. The kernel never sleeps here; SYS_POLL does, and a listener
+         * is readable to it when a connection waits. (Not poll(): that is 3 KB a server
+         * need not carry.) */
         if ((r & 0xFFu) != 0xE4u || maux_nb_get(fd))
             return maux_fail((unsigned char)r);
-        p.fd = fd;
-        p.events = POLLIN;
-        if (poll(&p, 1, -1) < 0)
+        if (maux_poll((unsigned char)(1u << fd), 0) < 0)
             return -1;
     }
 }

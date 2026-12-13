@@ -421,9 +421,26 @@ static uint8_t d2_io(uint16_t a)
  * --w5100-clients N (A2-986): clients for sockets in LISTEN, 100 ms after they get there.
  * Port 7777: N of them; 7778: one, whose first handshake fails; 7779: one that sends and
  * closes at once. Client k (counted over all ports) sends 40 + 10 * (k % 8) bytes of
- * k * 31 + i * 7, takes its echo, checks it and closes. */
+ * k * 31 + i * 7, takes its echo, checks it and closes.
+ *
+ * --w5100-http PORT REQUEST RESPONSE (A2-989, up to 16): a client for a socket in LISTEN
+ * on PORT. It sends the file REQUEST (empty: it says nothing) and writes what comes back to
+ * RESPONSE until the server closes. --w5100-hangup PORT REQUEST sends and closes at once.
+ * --w5100-slow PORT REQUEST RESPONSE is a client that acknowledges 100 ms late.
+ * Clients of one port arrive in the order given. A W5HTTP line each gives the cycles of
+ * its connection, first byte back and close. */
 static bool w5_net;
 static unsigned long w5_src_len = 16384, w5_src_total;
+static struct w5http {
+    uint16_t port;
+    const char *request;
+    FILE *response;
+    bool hangup, started;
+    unsigned long ack;          /* cycles before what it is sent is acknowledged */
+    unsigned long long connected, first, closed;
+    unsigned long bytes;
+} w5_http[16];
+static unsigned w5_nhttp;
 static struct w5sock {
     uint16_t rx_wr, tx_ack, tx_sent, dport;
     unsigned long long connect_at, close_at, ack_at, data_at;
@@ -432,6 +449,7 @@ static struct w5sock {
     uint8_t q[8192];
     unsigned qh, qt;
     int client;                 /* 1 + the client on this socket, 0 = none */
+    struct w5http *http;
     unsigned got, wrong;
     bool leaves;
     unsigned long long client_at, client_close_at;
@@ -457,6 +475,21 @@ static unsigned *w5_waiting(uint16_t port)
     return port >= 7777 && port <= 7779 && w5_clients[port - 7777] ? &w5_clients[port - 7777] : 0;
 }
 
+static struct w5http *w5_next_http(uint16_t port)
+{
+    unsigned i;
+    for (i = 0; i < w5_nhttp; i++)
+        if (w5_http[i].port == port && !w5_http[i].started)
+            return &w5_http[i];
+    return 0;
+}
+
+static void w5_http_gone(int n)
+{
+    if (w5s[n].http && !w5s[n].http->closed)
+        w5s[n].http->closed = cycles;
+}
+
 static unsigned w5_len(unsigned k) { return 40 + 10 * (k % 8); }
 
 /* the client's SYN reaches the socket listening on port */
@@ -464,7 +497,26 @@ static void w5_arrive(int n, uint16_t port)
 {
     struct w5sock *s = &w5s[n];
     unsigned *left = w5_waiting(port), k, i;
+    struct w5http *h = w5_next_http(port);
 
+    if (h) {
+        FILE *f = fopen(h->request, "rb");
+        int c;
+
+        h->started = true;
+        h->connected = cycles;
+        w5_mem[W5R(n, 3)] = 0x17;
+        w5_mem[W5R(n, 2)] |= 0x01;
+        s->http = h;
+        s->client = 0;
+        s->dport = 0;
+        s->leaves = h->hangup;
+        while (f && (c = fgetc(f)) != EOF)
+            s->q[s->qt++ % sizeof s->q] = (uint8_t)c;
+        if (f)
+            fclose(f);
+        return;
+    }
     if (!left)
         return;
     if (port == 7778 && !w5_failed_one) {       /* reset in the handshake */
@@ -498,6 +550,8 @@ static void w5_command(int n, uint8_t cmd)
         w5_mem[W5R(n, 2)] = 0;
         s->qh = s->qt = 0; s->src_left = 0; s->connect_at = s->close_at = s->ack_at = 0;
         s->client = 0; s->leaves = false; s->client_at = s->client_close_at = 0;
+        w5_http_gone(n);
+        s->http = 0;
         s->dport = w5_get16(W5R(n, 0x10));
         s->opens++;
         break;
@@ -512,6 +566,7 @@ static void w5_command(int n, uint8_t cmd)
         break;
     case 0x08:                                          /* DISCON: a FIN */
         if (*sr == 0x17 || *sr == 0x1C) {
+            w5_http_gone(n);
             s->fins++;
             *sr = 0x18;
             s->close_at = cycles + 5000;
@@ -521,6 +576,8 @@ static void w5_command(int n, uint8_t cmd)
         *sr = 0;
         s->connect_at = s->close_at = s->ack_at = 0;
         s->client = 0; s->client_at = s->client_close_at = 0;
+        w5_http_gone(n);
+        s->http = 0;
         break;
     case 0x20: {                                        /* SEND */
         uint16_t end = w5_get16(W5R(n, 0x24)), at = s->tx_sent, len = (uint16_t)(end - at), i;
@@ -533,7 +590,13 @@ static void w5_command(int n, uint8_t cmd)
         }
         for (i = 0; i < len; i++) {
             uint8_t v = w5_mem[0x4000 + 0x800 * n + ((at + i) & 2047)];
-            if (s->client) {                            /* its echo */
+            if (s->http) {
+                if (!s->http->first)
+                    s->http->first = cycles;
+                s->http->bytes++;
+                if (s->http->response)
+                    fputc(v, s->http->response);
+            } else if (s->client) {                     /* its echo */
                 unsigned k = (unsigned)s->client - 1;
                 if (v != (uint8_t)(k * 31 + s->got * 7))
                     s->wrong++;
@@ -547,7 +610,7 @@ static void w5_command(int n, uint8_t cmd)
         }
         s->tx_sent = end;
         s->sends++;
-        s->ack_at = cycles + (s->dport == 3 ? 300000 : 200);
+        s->ack_at = cycles + (s->http ? s->http->ack : s->dport == 3 ? 300000 : 200);
         break;
     }
     case 0x40:                                          /* RECV */
@@ -577,7 +640,7 @@ static void w5_pump(void)
         if (s->close_at && cycles >= s->close_at) { s->close_at = 0; *sr = 0; }
         if (*sr == 0x14) {                              /* LISTEN */
             uint16_t port = w5_get16(W5R(n, 4));
-            if (!s->client_at && w5_waiting(port))
+            if (!s->client_at && (w5_waiting(port) || w5_next_http(port)))
                 s->client_at = cycles + 100000;
             else if (s->client_at && cycles >= s->client_at) {
                 s->client_at = 0;
@@ -1223,6 +1286,17 @@ int main(int argc, char **argv)
                 w5_ar0 = (uint8_t)(ar >> 8);
                 w5_ar1 = (uint8_t)ar;
             }
+        } else if (((!strcmp(argv[i], "--w5100-http") || !strcmp(argv[i], "--w5100-slow")) &&
+                    i + 3 < argc) ||
+                   (!strcmp(argv[i], "--w5100-hangup") && i + 2 < argc)) {
+            struct w5http *h = &w5_http[w5_nhttp++ % 16];
+
+            h->hangup = !strcmp(argv[i], "--w5100-hangup");
+            h->ack = strcmp(argv[i], "--w5100-slow") ? 200 : 100000;
+            h->port = (uint16_t)atoi(argv[++i]);
+            h->request = argv[++i];
+            if (!h->hangup)
+                h->response = fopen(argv[++i], "wb");
         } else if (!strcmp(argv[i], "--w5100-clients") && i + 1 < argc) {
             w5_clients[0] = (unsigned)atoi(argv[++i]);
             w5_clients[1] = w5_clients[2] = 1;
@@ -1651,6 +1725,13 @@ int main(int argc, char **argv)
             printf(" %d:%u", sl, io_w47[sl]);
         printf(" w5100 mr=%02X ar=%02X%02X reads=%u writes=%u\n", w5_mr, w5_ar0, w5_ar1,
                w5_reads, w5_writes);
+    }
+    for (i = 0; (unsigned)i < w5_nhttp; i++) {
+        struct w5http *h = &w5_http[i];
+        if (h->response)
+            fclose(h->response);
+        printf("W5HTTP %d port=%u connect=%llu first=%llu close=%llu bytes=%lu\n", i, h->port,
+               h->connected, h->first, h->closed, h->bytes);
     }
     if (w5_next_client || w5_clients[0])
         printf("W5NET clients=%u served=%u left=%u,%u,%u\n", w5_next_client, w5_served,

@@ -117,11 +117,12 @@ static const char *httpd_reason(int code)
     }
 }
 
-/* "HTTP/1.0 200 OK\r\nContent-Type: ...\r\nContent-Length: n\r\n\r\n" */
-int httpd_head(int code, const char *ctype, int bodylen, char *out, int cap)
+/* "HTTP/1.0 200 OK\r\nContent-Type: ...\r\nContent-Length: n\r\n\r\n"
+ * The length is a long: a served file can pass int's 32767 on the target (A2-989). */
+int httpd_head(int code, const char *ctype, long bodylen, char *out, int cap)
 {
     int n = snprintf(out, (size_t)cap,
-                     "HTTP/1.0 %d %s\r\nContent-Type: %s\r\nContent-Length: %d\r\n"
+                     "HTTP/1.0 %d %s\r\nContent-Type: %s\r\nContent-Length: %ld\r\n"
                      "Connection: close\r\n\r\n",
                      code, httpd_reason(code), ctype ? ctype : "text/plain", bodylen);
     return n > 0 ? n : 0;
@@ -141,28 +142,43 @@ int httpd_error(int code, char *out, int cap)
     return n + bl;
 }
 
-/* /metrics in the Prometheus text exposition format. */
+/* /metrics in the Prometheus text exposition format. (The names are a table and the values
+ * an array: assigning them one by one cost the target half a kilobyte of code.) */
 int httpd_metrics(const struct httpd_snap *s, char *out, int cap)
 {
-    struct { const char *name; const char *help; const char *type; unsigned long v; } m[12];
+    static const char *const m[12][3] = {
+        {"apple2_uptime_seconds", "Seconds since boot", "gauge"},
+        {"apple2_ramworks_banks_total", "RamWorks banks present", "gauge"},
+        {"apple2_ramworks_banks_used", "RamWorks banks in use", "gauge"},
+        {"apple2_ramworks_banks_free", "RamWorks banks free", "gauge"},
+        {"apple2_syscalls_total", "Syscall entries", "counter"},
+        {"apple2_context_switches_total", "Scheduler switches", "counter"},
+        {"apple2_disk_reads_total", "ProDOS MLI READ calls", "counter"},
+        {"apple2_disk_writes_total", "ProDOS MLI WRITE calls", "counter"},
+        {"apple2_pipe_reads_total", "Pipe reads", "counter"},
+        {"apple2_pipe_writes_total", "Pipe writes", "counter"},
+        {"apple2_procs_active", "Processes not unused", "gauge"},
+        {"apple2_serial_overruns_total", "Gateway serial overruns", "counter"},
+    };
+    unsigned long v[12];
     int i, n = 0;
 
-    m[0].name = "apple2_uptime_seconds";        m[0].help = "Seconds since boot";             m[0].type = "gauge";   m[0].v = s->ticks / 60UL;
-    m[1].name = "apple2_ramworks_banks_total";  m[1].help = "RamWorks banks present";          m[1].type = "gauge";   m[1].v = s->banks_total;
-    m[2].name = "apple2_ramworks_banks_used";   m[2].help = "RamWorks banks in use";           m[2].type = "gauge";   m[2].v = s->banks_total - s->banks_free;
-    m[3].name = "apple2_ramworks_banks_free";   m[3].help = "RamWorks banks free";             m[3].type = "gauge";   m[3].v = s->banks_free;
-    m[4].name = "apple2_syscalls_total";        m[4].help = "Syscall entries";                 m[4].type = "counter"; m[4].v = s->syscalls;
-    m[5].name = "apple2_context_switches_total";m[5].help = "Scheduler switches";              m[5].type = "counter"; m[5].v = s->switches;
-    m[6].name = "apple2_disk_reads_total";      m[6].help = "ProDOS MLI READ calls";           m[6].type = "counter"; m[6].v = s->mli_reads;
-    m[7].name = "apple2_disk_writes_total";     m[7].help = "ProDOS MLI WRITE calls";          m[7].type = "counter"; m[7].v = s->mli_writes;
-    m[8].name = "apple2_pipe_reads_total";      m[8].help = "Pipe reads";                      m[8].type = "counter"; m[8].v = s->pipe_reads;
-    m[9].name = "apple2_pipe_writes_total";     m[9].help = "Pipe writes";                     m[9].type = "counter"; m[9].v = s->pipe_writes;
-    m[10].name = "apple2_procs_active";         m[10].help = "Processes not unused";           m[10].type = "gauge";  m[10].v = s->procs;
-    m[11].name = "apple2_serial_overruns_total";m[11].help = "Gateway serial overruns";        m[11].type = "counter";m[11].v = s->serial_overruns;
+    v[0] = s->ticks / 60UL;
+    v[1] = s->banks_total;
+    v[2] = s->banks_total - s->banks_free;
+    v[3] = s->banks_free;
+    v[4] = s->syscalls;
+    v[5] = s->switches;
+    v[6] = s->mli_reads;
+    v[7] = s->mli_writes;
+    v[8] = s->pipe_reads;
+    v[9] = s->pipe_writes;
+    v[10] = s->procs;
+    v[11] = s->serial_overruns;
 
     for (i = 0; i < 12; i++) {
         int r = snprintf(out + n, (size_t)(cap - n), "# HELP %s %s\n# TYPE %s %s\n%s %lu\n",
-                         m[i].name, m[i].help, m[i].name, m[i].type, m[i].name, m[i].v);
+                         m[i][0], m[i][1], m[i][0], m[i][2], m[i][0], v[i]);
         if (r < 0 || r >= cap - n)
             return -1;
         n += r;
