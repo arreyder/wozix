@@ -47,6 +47,27 @@ int main(void)
     int nl = 0, i, iter;
     long live_b = 0, peak_b = 0;
     guards_arm();
+#ifdef TEST_PREDECESSORS
+    /* A2-983: a valid predecessor must absorb its neighbor. An invalid
+     * earlier header stops the walk, even with a free predecessor. */
+    {
+        unsigned bad[] = {0, 8, 0xc008, 0x4002, 0x4007, 0x4030};
+        unsigned j;
+        for (j = 0; j <= sizeof bad / sizeof bad[0]; ++j) {
+            unsigned char *a, *b, *c;
+            msh_heap_cur = msh_free_head = 0;
+            a = malloc(6); b = malloc(6); c = malloc(6);
+            CHK(a && b && c);
+            free(b);
+            if (j) msh_wr16(a - MSH_HDR, bad[j - 1]);
+            free(c);
+            CHK(msh_rd16(b - MSH_HDR) == (MSH_FREE_MAGIC | (j ? 8u : 16u)));
+            CHK(msh_free_head == (j ? c : b) - MSH_HDR);
+        }
+        msh_heap_cur = msh_free_head = 0;
+    }
+    return msh_fail;
+#endif
     /* corrupt-link free (boot2 shape) on a fresh heap: freed block's
      * link points far outside the window; next free+malloc must not
      * write through it */
@@ -211,6 +232,12 @@ def main() -> int:
                                      env={"PATH": "/usr/bin:/bin"})
                 if "HARNESS PASS" not in run.stdout or run.returncode != 0:
                     fails.append(f"harness: FAIL out={run.stdout[:200]} err={run.stderr[:300]}")
+
+            # Exercise the malformed headers separately. Disable builtins
+            # so GCC cannot remove the intentional post-free inspections.
+            subprocess.run(["gcc", "-g", "-O1", "-fno-builtin", "-DTEST_PREDECESSORS",
+                            "-o", str(exe), str(src)], check=True)
+            subprocess.run([str(exe)], check=True)
 
     # 4. ASan script replay when the sibling scripts exist (optional)
     smoke = SCRIPTS / "m7-phase5-smoke.msh"

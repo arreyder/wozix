@@ -38,15 +38,15 @@ extern char **environ;
  * then OOMed at the first script (A2-830): the parse-before-exec
  * AST must recycle.
  *
- * This allocator keeps recycling (first-fit + split, no coalesce)
- * but validates before every splice write: each block header
+ * This allocator keeps recycling (first-fit + split, backward
+ * coalesce) but validates before every splice write: each block header
  * carries size + magic; free() only accepts an in-window pointer
  * whose header magic/size validate (anything else leaks silently);
  * malloc only trusts free-list nodes that re-validate, dropping
  * (leaking) bad nodes. A corrupted link can therefore never make
- * the allocator write outside the heap window. Header is 4 bytes:
- * [size_lo][size_hi][magic_lo][magic_hi]; size = total block
- * (even, >= 6). Free blocks chain via the first 2 data bytes. */
+ * the allocator write outside the heap window. Header is 2 bytes:
+ * tag in the top two bits, even total block size (>= 4) below. Free blocks
+ * chain via the first 2 data bytes. */
 extern unsigned char __heap_start[];
 extern unsigned char __stack[];
 #define MSH_ALLOC_MAGIC 0x4000u /* tag bits in header word (size mask low 14) */
@@ -100,8 +100,7 @@ void *malloc(size_t n)
     while (blk) {
         unsigned char *nx;
         unsigned sz;
-        if (blk < __heap_start || blk > hi - MSH_MINBLOCK ||
-            !msh_blk_ok(blk, MSH_FREE_MAGIC))
+        if (!msh_blk_ok(blk, MSH_FREE_MAGIC))
             break; /* bad node: abandon list tail, use bump frontier */
         nx = msh_link_rd(blk); /* untrusted until validated next round */
         sz = msh_rd16(blk) & MSH_SZMASK;
@@ -138,23 +137,23 @@ void free(void *ptr)
     blk = (unsigned char *)ptr - MSH_HDR;
     if (!msh_blk_ok(blk, MSH_ALLOC_MAGIC)) return; /* leak bad frees */
     sz = msh_rd16(blk) & MSH_SZMASK;
-    /* backward coalesce into a validated free predecessor (already
-     * on the free list; absorb this block's span there) */
-    {
-        unsigned char *cur = __heap_start, *prv = 0;
+    /* Walk only as far as blk. A complete predecessor must end at
+     * or before this already validated header. Read and check each
+     * header once, retaining the tag for the coalescing decision. */
+    if (msh_free_head) {
+        unsigned char *cur = __heap_start;
         while (cur < blk) {
-            unsigned s;
-            if (!msh_blk_ok(cur, MSH_ALLOC_MAGIC) &&
-                !msh_blk_ok(cur, MSH_FREE_MAGIC))
+            unsigned w = msh_rd16(cur);
+            unsigned s = w & MSH_SZMASK;
+            unsigned tag = w & ~MSH_SZMASK;
+            if ((tag != MSH_ALLOC_MAGIC && tag != MSH_FREE_MAGIC) ||
+                s < MSH_MINBLOCK || (s & 1u) || s > (unsigned)(blk - cur))
                 break;
-            s = msh_rd16(cur) & MSH_SZMASK;
-            if (s < MSH_MINBLOCK) break;
-            prv = cur;
+            if (cur + s == blk && tag == MSH_FREE_MAGIC) {
+                msh_wr16(cur, (s + sz) | MSH_FREE_MAGIC);
+                return;
+            }
             cur += s;
-        }
-        if (cur == blk && prv && msh_blk_ok(prv, MSH_FREE_MAGIC)) {
-            msh_wr16(prv, ((msh_rd16(prv) & MSH_SZMASK) + sz) | MSH_FREE_MAGIC);
-            return;
         }
     }
     msh_wr16(blk, sz | MSH_FREE_MAGIC);
