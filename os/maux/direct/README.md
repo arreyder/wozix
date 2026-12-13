@@ -91,11 +91,11 @@ qualification of these network modes remains open.
 
 | where | what |
 |---|---|
-| main `$1000-$12F9` | resident glue (768 B reserved, 6 B spare) |
+| main `$1000-$12FC` | resident glue (768 B reserved, 3 B spare) |
 | main `$1300-$1AFF` | LSEG: 110 B free |
 | main `$2000-$A778` | flat kernel; 111 B free below `$A7E8` |
 | main `$0A00-$0ABF` | `COPYIN_LC` as the image stages it (a segment of its own, A2-933): copied to the card first thing, free after |
-| main `$A800-$B3FF` | `__init` (code and strings to `$B3FC`: **3 bytes free**); the io_buffer pool afterwards |
+| main `$A800-$B3FF` | `__init` (code and strings to `$B3FB`: **4 bytes free**); the io_buffer pool afterwards |
 | main `$B400-$B7FF` | KSEG staging until `kseg` has copied it; then `__init`'s BSS (`bi`, the boot log buffer, the driver log: to `$B7C8`) until `bootmsg` has written `/var/log/dmesg` |
 | main `$B800-$BBFF` | the rest of KSEG staging; then the driver loader's buffers (the directory block, a 256-byte file chunk, a path: to `$BB4B`), dead when the kernel starts |
 | main `$BC00-$BFFF` | KSEG staging, gone after boot |
