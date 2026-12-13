@@ -1,4 +1,4 @@
-From 1cdc648b3746a475300be64c80075a1f66109f4f Mon Sep 17 00:00:00 2001
+From d591aeeb5ab72f98317a95f2a38b34e4d0aaa816 Mon Sep 17 00:00:00 2001
 From: wozix-maintainer <maintainer@wozix.invalid>
 Date: Sun, 13 Dec 2026 00:09:46 -0600
 Subject: [PATCH] Direct kernel: LSEG2, a segment at $D000 below KSEG (A2-964)
@@ -10,17 +10,15 @@ __init. It takes the cold code of those two, SER_DETECT and SER_DLY.
 ---
  inc/mm.hw.equ         |   1 +
  scripts/split_kseg.py |  29 ++++++-
- src/kernel/lseg2.s    | 187 ++++++++++++++++++++++++++++++++++++++++++
- src/kernel/pollnb.s   |  47 -----------
+ src/kernel/lseg2.s    | 173 ++++++++++++++++++++++++++++++++++++++++++
+ src/kernel/pollnb.s   |  39 +---------
  src/kernel/process.s  |   3 +-
- src/kernel/procmli.s  |   4 +-
- src/kernel/procmli3.s |   4 +-
  src/kernel/procnet.s  |   3 +-
  src/kernel/procpoll.s |  12 ++-
- src/kernel/ser.s      |  59 ++-----------
- src/kernel/serlseg.s  |  67 +--------------
+ src/kernel/ser.s      |  59 +++-----------
+ src/kernel/serlseg.s  |  67 +---------------
  src/test/playtest.s   |   6 ++
- 12 files changed, 247 insertions(+), 175 deletions(-)
+ 10 files changed, 231 insertions(+), 161 deletions(-)
  create mode 100644 src/kernel/lseg2.s
 
 diff --git a/inc/mm.hw.equ b/inc/mm.hw.equ
@@ -93,10 +91,10 @@ index da080f2..ee41eae 100644
      # review 2026-09-27 "ONE loader"): KSEG_LOAD's read loop assumes every
 diff --git a/src/kernel/lseg2.s b/src/kernel/lseg2.s
 new file mode 100644
-index 0000000..1e6ea41
+index 0000000..51ce819
 --- /dev/null
 +++ b/src/kernel/lseg2.s
-@@ -0,0 +1,187 @@
+@@ -0,0 +1,173 @@
 +*---------------------------------------------------------------
 +* lseg2.s -- A2-964: LSEG2, $D000-$D3FF of the Language Card
 +* bank that holds KSEG (the one KSEG_CALL selects), below it.
@@ -118,20 +116,6 @@ index 0000000..1e6ea41
 +* Code that enables interrupts around a KSEG_CALL must change
 +* KSEG_CALL first.
 +*---------------------------------------------------------------
-+* PRC_READ's and PRC_WRITE's parameter copy (A2-961): the eight
-+* bytes, and bit 15 of the requested count, which asks for no
-+* wait (O_NONBLOCK), taken out before anything looks at it.
-+NB_CALLPARM lda   #8
-+            jsr   PCPI_CALLPARM
-+            bcs   :out
-+            lda   PRC_PARM+MLI_REQHI
-+            and   #$80
-+            sta   NB_FLAG
-+            eor   PRC_PARM+MLI_REQHI
-+            sta   PRC_PARM+MLI_REQHI
-+            clc
-+:out        rts
-+
 +* SYS_POLL, an open-file descriptor: X = its OFT index. Carry
 +* set when it is ready.
 +PIPE_POLL   ldy   OFT_PIPE,x      ;X = the OFT index
@@ -285,27 +269,20 @@ index 0000000..1e6ea41
 +            jsr   SER_PART
 +            jmp   SER_CLOSE
 diff --git a/src/kernel/pollnb.s b/src/kernel/pollnb.s
-index 7b95489..0a4f11b 100644
+index 7b95489..6c60159 100644
 --- a/src/kernel/pollnb.s
 +++ b/src/kernel/pollnb.s
-@@ -18,56 +18,9 @@
+@@ -18,7 +18,8 @@
  NB_FLAG     ds    1               ;$80: this call does not wait
  PL_HUP      ds    1               ;SYS_POLL's hung-up mask
  
 -* PRC_READ's and PRC_WRITE's parameter copy.
--NB_CALLPARM jsr   PCPI_CALLPARM
--            bcs   :out
--            lda   PRC_PARM+MLI_REQHI
--            and   #$80
--            sta   NB_FLAG
--            eor   PRC_PARM+MLI_REQHI
--            sta   PRC_PARM+MLI_REQHI
--            clc
--:out        rts
--
- * Where a read or a write would sleep: A = the channel.
- NB_BLCK     ldx   NB_FLAG
-             bne   :again
++* PRC_READ's and PRC_WRITE's parameter copy. Every read and write comes here, so it stays in
++* LSEG: no KSEG_CALL (A2-964).
+ NB_CALLPARM jsr   PCPI_CALLPARM
+             bcs   :out
+             lda   PRC_PARM+MLI_REQHI
+@@ -35,39 +36,3 @@ NB_BLCK     ldx   NB_FLAG
              jmp   PRC_BLCK_RTRY
  :again      lda   #ERR_AGAIN
              jmp   PRC_FAIL_A
@@ -359,36 +336,6 @@ index 76f764e..5a1f478 100644
                                                ;scan, before the
                                                ;tick hook can
                                                ;ever poll it
-diff --git a/src/kernel/procmli.s b/src/kernel/procmli.s
-index 8f964e7..042ae80 100644
---- a/src/kernel/procmli.s
-+++ b/src/kernel/procmli.s
-@@ -262,8 +262,8 @@ PMLI_SFI_CALL
- * -- left this file with the room they used to occupy.
- 
- PRC_READ
--            lda   #8
--            jsr   NB_CALLPARM
-+            jsr   KSEG_CALL
-+            da    NB_CALLPARM
-             bcc   :parmsok
-             rts
- :parmsok    lda   PRC_PARM+MLI_REF
-diff --git a/src/kernel/procmli3.s b/src/kernel/procmli3.s
-index b2422ad..d675489 100644
---- a/src/kernel/procmli3.s
-+++ b/src/kernel/procmli3.s
-@@ -13,8 +13,8 @@
- *---------------------------------------------------------------
- PIPE_ATOMIC equ   128       ;N19 max atomic pipe write (<=255)
- PRC_WRITE
--            lda   #8
--            jsr   NB_CALLPARM
-+            jsr   KSEG_CALL
-+            da    NB_CALLPARM
-             bcc   :parmsok
-             rts
- :parmsok    lda   PRC_PARM+MLI_REF
 diff --git a/src/kernel/procnet.s b/src/kernel/procnet.s
 index 5caba64..880a732 100644
 --- a/src/kernel/procnet.s

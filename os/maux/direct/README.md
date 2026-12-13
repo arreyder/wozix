@@ -92,7 +92,7 @@ qualification of these network modes remains open.
 | where | what |
 |---|---|
 | main `$1000-$12FC` | resident glue (768 B reserved, 3 B spare) |
-| main `$1300-$1AFF` | LSEG: 110 B free |
+| main `$1300-$1AFF` | LSEG: 89 B free |
 | main `$2000-$A778` | flat kernel; 111 B free below `$A7E8` |
 | main `$0A00-$0ABF` | `COPYIN_LC` as the image stages it (a segment of its own, A2-933): copied to the card first thing, free after |
 | main `$A800-$B3FF` | `__init` (code and strings to `$B3FB`: **4 bytes free**); the io_buffer pool afterwards |
@@ -101,7 +101,7 @@ qualification of these network modes remains open.
 | main `$BC00-$BFFF` | KSEG staging, gone after boot |
 | main `$BF00-$BFFF` | the global page the kernel expects, built by `__init` |
 | LC bank 2 `$D400-$DFFF` | KSEG, as before |
-| LC bank 2 `$D000-$D3FF` | **LSEG2** (A2-964, `0014`, `src/kernel/lseg2.s`): cold code reached through `KSEG_CALL`; staged at main `$1B00` and copied by `__init` with KSEG; 311 B used of 1,024 |
+| LC bank 2 `$D000-$D3FF` | **LSEG2** (A2-964, `0014`, `src/kernel/lseg2.s`): cold code reached through `KSEG_CALL` (112 cycles more than a `jsr`, so nothing on the read or write path); staged at main `$1B00` and copied by `__init` with KSEG; 288 B used of 1,024 |
 | LC `$E000-$E0FF` | `COPYIN_LC` (A2-909): 172 bytes of code, which patches its own operands, in the card's common half; `__init` copies the whole page, so `$E0C0-$E0FF` is whatever followed it at `$0AC0`, and nothing uses it |
 | LC `$E100-$FEFF` | the **driver arena** (7,680 B): `/lib/drv/*.drv` images, below; nothing stays there unless a driver says it is resident. `$FF00-$FFFF` is the vectors and the `RTS` at `$FF58` |
 | LC bank 1 `$D000-$DFFF` | ProDOS's, now **free (4 KB), not yet used**; `KSEG_CALL` does not reach it |
