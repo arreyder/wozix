@@ -26,8 +26,7 @@ NAMES = ['KSEG_CALL', 'PIPE_POLL', 'SERI_POLL', 'SER_WINDOW', 'SER_FREEAT', 'SER
 
 emu = shutil.which('a2emu65')
 if not emu:
-    print('check-direct-lseg2: SKIP (needs a2emu65)')
-    sys.exit(0)
+    sys.exit('check-direct-lseg2: a2emu65 required for the banked ABI gate')
 text = open(LISTING, errors='replace').read()
 sym = {}
 for n in NAMES:
@@ -47,7 +46,8 @@ IRQS  = $0840                   ; interrupts taken
 INSIDE= $0841                   ; ... of them in LSEG2
 BAD   = $0842                   ; a nested call that came back wrong
 BANKAT= $0843
-start:  ldx #$FF
+start:  sei
+        ldx #$FF
         txs
         stz IRQS
         stz INSIDE
@@ -139,6 +139,8 @@ start:  ldx #$FF
         sta $C0A9
         stz P_TMP
         stz P_TMP2
+        ; Diagnostic only: IRQ nesting is allowed inside the target, never
+        ; reenter the self-modifying trampoline while it patches its JSR.
         cli
         jsr KSEG_CALL
         .word SERI_POLL
@@ -243,22 +245,42 @@ with tempfile.TemporaryDirectory() as t:
     open(path('vec'), 'wb').write(labels['irq'].to_bytes(2, 'little'))
     open(path('acia'), 'wb').write(bytes([ord('x'), 0x10]))
 
-    def run(irq_at=None):
+    # Distinct values expose scribbles outside the trampoline scratch.
+    zp = bytes(range(0xd0, 0x100))
+    open(path('zp'), 'wb').write(zp)
+
+    def run(irq_at=None, trace=False):
         args = [emu, '--lc-ram', '--load', 'main:0x2000:' + KERNEL,
                 '--load', 'main:0x1300:' + os.path.join(build, 'MAUXPLAY_LSEG'),
                 '--load', 'lcb2:0xD000:' + os.path.join(build, 'MAUXPLAY_LSEG2'),
                 '--load', 'lcb2:0xD400:' + os.path.join(build, 'MAUXPLAY_KSEG'),
+                '--load', 'main:0xd0:' + path('zp'), '--dump', 'main:0xd0:48',
                 '--load', 'main:0x0300:' + path('h.bin'), '--load', 'main:0xC0A8:' + path('acia'),
                 '--load', 'lchi:0xFFFE:' + path('vec'), '--pc', '0x0300',
                 '--halt-pc', '0x%04X' % labels['halt'], '--max-cycles', '4000000', '--dump', 'main:0x0800:20']
         if irq_at is not None:
             args += ['--irq-at', str(irq_at)]
+        if trace:
+            args.append('--trace')
         r = subprocess.run(args, capture_output=True, text=True, timeout=60)
         m = re.search(r'(?m)^main:\$0800:((?: [0-9A-F]{2})+)', r.stdout)
         cycles = re.search(r'HALT=HALT_PC cycles=(\d+)', r.stdout)
         if not m or not cycles:
             sys.exit('check-direct-lseg2: a2emu65 did not halt:\n' + r.stdout[-600:] + r.stderr[-300:])
-        return bytes.fromhex(m[1]), int(cycles[1])
+        dumped = re.search(r'(?m)^main:\$00D0:((?: [0-9A-F]{2})+)', r.stdout)
+        if not dumped:
+            sys.exit('missing kernel ZP dump')
+        actual = bytes.fromhex(dumped[1])
+        if actual[:6] + actual[8:] != zp[:6] + zp[8:]:
+            sys.exit('kernel ZP changed outside P_TMP/P_TMP2: ' + actual.hex())
+        if trace:
+            # From the first TXS (SP=$FF), excluding the emulator's start state.
+            body = r.stdout.split('txs ', 1)[1].split('\n', 1)[1]
+            low = min(int(x, 16) for x in re.findall(r'SP=([0-9A-F]{2})', body))
+            print('  nested IRQ sample: lowest S=$%02X (%d bytes used)' % (low, 255-low))
+            if low < 0x80:
+                sys.exit('kernel hardware stack crossed $0180')
+        return bytes.fromhex(m[1]) + actual[6:8], int(cycles[1])
 
     alone, total = run()
     checks = bad = 0
@@ -286,7 +308,9 @@ with tempfile.TemporaryDirectory() as t:
         got, _ = run(at)
         taken += got[17] > 0
         inside += got[18] > 0
-        if got[13:17] != good or got[19]:
+        if got[18] and inside == 1:
+            run(at, trace=True)
+        if got[13:17] != good or got[19] or got[20:] != alone[20:]:
             check(False, 'interrupt at cycle %d (in LSEG2 %d): %s, nested bad %d' % (at, got[18], got[13:17].hex(), got[19]))
     check(inside >= 100, 'interrupts delivered inside LSEG2: %d of %d' % (inside, taken))
     print('  %d interrupts taken, %d of them in LSEG2 with a nested KSEG_CALL from both banks' % (taken, inside))

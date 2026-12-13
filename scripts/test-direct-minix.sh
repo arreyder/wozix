@@ -87,6 +87,7 @@ python3 -I -B scripts/check-direct-serial.py build/direct/maux/build/MAUXPLAY.SY
     build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt "$TC"
 
 echo "== direct: LSEG2, \$D000 below KSEG (a2emu65, A2-964) =="
+python3 -I -B scripts/check-banked-kernel-abi.py
 python3 -I -B scripts/check-direct-lseg2.py build/direct/maux/build/MAUXPLAY.SYSTEM \
     build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt "$TC"
 
