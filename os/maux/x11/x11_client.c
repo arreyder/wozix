@@ -344,23 +344,52 @@ int x11_read_event(struct x11_conn *c, struct x11_event *ev, int timeout_ms)
 /* Setup-time replies are read before any events can be generated. */
 int x11_keyboard_map(struct x11_conn *c, uint16_t map[256][2])
 {
-    unsigned char q[8], h[32], word[4];
-    unsigned first, count, i, k, per;
+    unsigned char q[8], reply[128];
+    unsigned first, count, per;
     uint32_t words;
+
     memset(map, 0, 256u * 2u * sizeof(uint16_t));
-    if (c->setup.min_keycode > c->setup.max_keycode) return -1;
-    for (first=c->setup.min_keycode; first<=c->setup.max_keycode; first+=count) {
-        count=(unsigned)c->setup.max_keycode-first+1;
-        if(count>16) count=16;
-        memset(q,0,sizeof q); q[0]=101; q[2]=2; q[4]=(unsigned char)first; q[5]=(unsigned char)count;
-        if(x11_write(c,q,8)!=8 || read_full(c->fd,h,32,3000)!=32 || h[0]!=1) return -1;
-        per=h[1]; words=x11_get32(h+4);
-        if(!per || per>32 || words != (uint32_t)count*per) return -1;
-        for(i=0;i<count;i++) for(k=0;k<per;k++) {
-            uint32_t v;
-            if(read_full(c->fd,word,4,3000)!=4) return -1;
-            v=x11_get32(word);
-            if(k<2 && v<=0xffffu) map[first+i][k]=(uint16_t)v;
+    if (c->setup.min_keycode > c->setup.max_keycode)
+        return -1;
+    for (first = c->setup.min_keycode; first <= c->setup.max_keycode; first += count) {
+        unsigned key = first, column = 0;
+
+        count = (unsigned)c->setup.max_keycode - first + 1;
+        if (count > 16)
+            count = 16;
+        memset(q, 0, sizeof q);
+        q[0] = 101;
+        q[2] = 2;
+        q[4] = (unsigned char)first;
+        q[5] = (unsigned char)count;
+        if (x11_write(c, q, sizeof q) != sizeof q ||
+            read_full(c->fd, reply, 32, 3000) != 32 || reply[0] != 1)
+            return -1;
+        per = reply[1];
+        words = x11_get32(reply + 4);
+        if (!per || per > 32 || words != (uint32_t)count * per)
+            return -1;
+
+        /* Read whole keysyms in batches. Keep the key/column cursor across
+         * batches because the server's row width need not divide 32. */
+        while (words) {
+            unsigned batch = words > sizeof reply / 4 ? sizeof reply / 4 : (unsigned)words;
+            unsigned i;
+
+            if (read_full(c->fd, reply, batch * 4, 3000) != (int)(batch * 4))
+                return -1;
+            for (i = 0; i < batch; i++) {
+                if (column < 2) {
+                    uint32_t value = x11_get32(reply + i * 4);
+                    if (value <= 0xffffu)
+                        map[key][column] = (uint16_t)value;
+                }
+                if (++column == per) {
+                    column = 0;
+                    key++;
+                }
+            }
+            words -= batch;
         }
     }
     return 0;

@@ -1,6 +1,6 @@
 /* netd -- userland IP-over-Serial daemon (A2-663).
  *
- *   netd [-d <dev>] [-n <rounds>] [-t]
+ *   netd [-b 9600|19200] [-d <dev>] [-n <rounds>] [-t]
  *
  * Runs in one RamWorks bank over /dev/ttya0 (or any byte device/FIFO via -d),
  * linking the A2-661 cores (slip_crc + vjhc + ipv4_core) and reading/writing
@@ -33,6 +33,7 @@
 
 #define NETD_FRAME_MAX 600
 #define NETD_TAP_KEEP  64
+#define NETD_RX_CAP    5120
 
 /* A2-922: ONE text scratch for everything that formats or reads a line, and
  * nothing else of this size: the soft stack. The linker script gives a program
@@ -64,6 +65,8 @@ static ip4_core ip;
 static netd_stat nstat;
 static netd_conf conf;
 static unsigned char fbuf[NETD_FRAME_MAX];
+static unsigned char input[NETD_RX_CAP];
+static unsigned rx_first, rx_end;
 static unsigned long tap_lines;
 static unsigned dbg_loops, dbg_polls, dbg_ready, dbg_ptimo, dbg_perr;
 static unsigned dbg_reads, dbg_reqs, dbg_bad, dbg_sent;
@@ -88,7 +91,7 @@ static void ensure_run_dir(void)
     (void)netd_state_dir();
 }
 
-/* SYS_NET op 0 (INIT): program the 6551 CONTROL register for 9600 8N1 and
+/* SYS_NET op 0 (INIT): program the 6551 CONTROL register for 8N1 and
  * enable the kernel's serial receive path. This is the exact call the gateway
  * client makes in sdk/maux/common/net.c's init_line(); netd opened
  * /dev/ttya0 without it, so the ACIA stayed at its power-up divisor 0000 --
@@ -97,18 +100,81 @@ static void ensure_run_dir(void)
  * the SSC gets this; a -d FIFO/pipe loopback never touches the ACIA. */
 #define SYS_NET           28
 #define NET_OP_INIT       0
+#define NET_OP_AVAIL      1
 #define NET_BAUD_9600_8N1 0x1E
-static int net_serial_init(void)
+#define NET_BAUD_19200_8N1 0x1F
+#define NETD_DRAIN_PASSES 16
+#define NETD_TX_CHUNK      128
+#define NETD_SERVICE_INTERVAL 16
+static int net_serial_init(unsigned char baud_ctl)
 {
     unsigned char parm[6] = {0};
     unsigned r;
     parm[0] = NET_OP_INIT;
-    parm[1] = NET_BAUD_9600_8N1;
+    parm[1] = baud_ctl;
     /* A2-960: RTS high except while the kernel is reading the line. With the SSC's IRQ
      * jumper off nothing else takes a byte while this program runs. */
     parm[2] = 16;               /* the release threshold, exclusive-or 16: none */
     r = maux_syscall_a(SYS_NET, parm);
     return (r & 0x100) ? -1 : (int)r;
+}
+
+/* Query only bytes already in the SSC ring. Unlike poll, this never
+ * opens a new receive window while a backlog is waiting to be framed. */
+static int serial_pending(void)
+{
+    unsigned char parm[6] = {NET_OP_AVAIL};
+    unsigned result = maux_syscall_a(SYS_NET, parm);
+    return (result & 0x100) ? -1 : (int)result;
+}
+
+static int receive(int fd, unsigned cap)
+{
+    unsigned room;
+    int i, n;
+
+    if (rx_end == sizeof input) {
+        if (!rx_first)
+            return 0;
+        rx_end -= rx_first;
+        memmove(input, input + rx_first, rx_end);
+        rx_first = 0;
+    }
+    room = sizeof input - rx_end;
+    n = read(fd, input + rx_end, room < cap ? room : cap);
+    if (n <= 0)
+        return 0;
+    dbg_reads++;
+    dbg_rbytes += (unsigned)n;
+    dbg_rlast = n;
+    if (n > dbg_rmax)
+        dbg_rmax = n;
+    for (i = 0; i < n && dbg_rhex_n < (int)sizeof dbg_rhex; i++)
+        dbg_rhex[dbg_rhex_n++] = input[rx_end + i];
+    rx_end += (unsigned)n;
+    return 1;
+}
+
+/* A long SSC write can itself receive a whole ring of data. Give the
+ * receiver a chance between writes without opening fresh receive windows. */
+static int transmit(int fd, int len, int serial)
+{
+    int sent = 0;
+
+    if (!serial)
+        return write(fd, fbuf, (unsigned)len) == len;
+    while (sent < len) {
+        int n = len - sent;
+
+        if (serial_pending() > 0)
+            (void)receive(fd, sizeof input);
+        if (n > NETD_TX_CHUNK)
+            n = NETD_TX_CHUNK;
+        if (write(fd, fbuf + sent, (unsigned)n) != n)
+            return 0;
+        sent += n;
+    }
+    return 1;
 }
 
 static int read_file(const char *path, char *buf, int cap)
@@ -251,7 +317,7 @@ static void tap_write(int tx, const unsigned char *pkt, int len)
 /* The daemon services RX and queued requests serially. */
 static unsigned char pkt[NETD_FRAME_MAX];
 
-static void service(int tx_dev, unsigned char type, const unsigned char *body, int blen)
+static void service(int tx_dev, unsigned char type, const unsigned char *body, int blen, int serial)
 {
     int reply;
 
@@ -285,8 +351,7 @@ static void service(int tx_dev, unsigned char type, const unsigned char *body, i
         if (reply > 0) {
             int olen = 0;
             olen = slip_encode(SLIP_T_IPV4, obody, reply, fbuf, sizeof fbuf);
-            if (olen > 0) {
-                (void)write(tx_dev, fbuf, (unsigned)olen);
+            if (olen > 0 && transmit(tx_dev, olen, serial)) {
                 nstat.tx_packets++;
                 nstat.tx_bytes += (unsigned long)olen;
                 tap_write(1, obody, reply);
@@ -295,7 +360,7 @@ static void service(int tx_dev, unsigned char type, const unsigned char *body, i
     }
 }
 
-static int send_request(int dev)
+static int send_request(int dev, int serial)
 {
     char *const text = scratch;
     int n = read_file(NETD_REQ_PATH, text, (int)sizeof scratch);
@@ -317,8 +382,7 @@ static int send_request(int dev)
         plen = ip4_send_udp(&ip, r.dst, (unsigned short)r.sport, (unsigned short)r.dport, r.payload, r.plen, pkt, sizeof pkt);
     if (plen > 0) {
         int olen = slip_encode(SLIP_T_IPV4, pkt, plen, fbuf, sizeof fbuf);
-        if (olen > 0) {
-            (void)write(dev, fbuf, (unsigned)olen);
+        if (olen > 0 && transmit(dev, olen, serial)) {
             dbg_sent++;
             nstat.tx_packets++;
             nstat.tx_bytes += (unsigned long)olen;
@@ -332,19 +396,23 @@ int main(int argc, char **argv)
 {
     const char *dev = "/dev/ttya0";
     int serial;
+    unsigned char baud_ctl = NET_BAUD_9600_8N1;
     int fd, i, rounds = -1, round = 0, tap = 0;
     char *const text = scratch;
     int n;
 
     for (i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "-d") == 0 && i + 1 < argc)
+        if (strcmp(argv[i], "-b") == 0 && i + 1 < argc &&
+            (strcmp(argv[i + 1], "9600") == 0 || strcmp(argv[i + 1], "19200") == 0))
+            baud_ctl = argv[++i][0] == '9' ? NET_BAUD_9600_8N1 : NET_BAUD_19200_8N1;
+        else if (strcmp(argv[i], "-d") == 0 && i + 1 < argc)
             dev = argv[++i];
         else if (strcmp(argv[i], "-n") == 0 && i + 1 < argc)
             rounds = atoi(argv[++i]);
         else if (strcmp(argv[i], "-t") == 0)
             tap = 1;
         else {
-            fprintf(stderr, "usage: netd [-d <dev>] [-n <rounds>] [-t]\n");
+            fprintf(stderr, "usage: netd [-b 9600|19200] [-d <dev>] [-n <rounds>] [-t]\n");
             return 2;
         }
     }
@@ -362,7 +430,7 @@ int main(int argc, char **argv)
     tap_lines = (unsigned long)tap;
 
     serial = strcmp(dev, "/dev/ttya0") == 0;
-    if (serial && net_serial_init() < 0) {
+    if (serial && net_serial_init(baud_ctl) < 0) {
         fprintf(stderr, "netd: cannot initialize %s\n", dev);
         return 1;
     }
@@ -376,25 +444,19 @@ int main(int argc, char **argv)
     write_dbg(1);
 
     for (;;) {
-        static unsigned char in[NETD_FRAME_MAX];
-        static unsigned queued;
         struct maux_tickinfo tick;
         int readymask = -1;
-        int nread = 0;
-        int j;
+        int pass, progress, frame = 0;
 
-        /* SYS_POLL (30) is the only readiness primitive that works here: a
-         * blocking read() on /dev/ttya0 does not return until a byte arrives
-         * (ser.s SER_READ), so the loop never reached the request file and
-         * netd starved -- the tools wrote /var/run/netd.req and waited for a
-         * reply that netd was not awake to send (A2-683). Poll the serial fd
-         * with a short deadline instead and stay a service loop. */
+        /* A blocking read would starve queued TX requests. Use a short
+         * poll deadline when idle and check only queued bytes in a burst. */
         dbg_loops++;
-        (void)maux_tick(&tick);
         if (netd_fd_pollable(fd)) {
             dbg_polls++;
-            readymask = maux_poll((unsigned char)(1u << fd),
-                                  queued ? (tick.ticks ? tick.ticks : 1) : tick.ticks + 6);
+            if (serial && rx_first != rx_end)
+                readymask = serial_pending();
+            else if (maux_tick(&tick) == 0)
+                readymask = maux_poll((unsigned char)(1u << fd), tick.ticks + 6);
             if (readymask > 0)
                 dbg_ready++;
             else if (readymask == 0)
@@ -404,29 +466,25 @@ int main(int argc, char **argv)
                 dbg_errno = errno;
             }
         }
-        if (readymask > 0) {
-            nread = read(fd, in + queued, sizeof in - queued);
-            if (nread > 0) {
-                int q;
-                dbg_reads++;
-                dbg_rbytes += (unsigned)nread;
-                dbg_rlast = nread;
-                if (nread > dbg_rmax)
-                    dbg_rmax = nread;
-                for (q = 0; q < nread && dbg_rhex_n < (int)sizeof dbg_rhex; q++)
-                    dbg_rhex[dbg_rhex_n++] = in[queued + q];
-            }
+        /* Drain queued ring bytes before framing. With bytes already
+         * staged, do not open a fresh SSC receive window just to prefetch. */
+        for (pass = 0; readymask > 0 && pass < NETD_DRAIN_PASSES; pass++) {
+            if (!receive(fd, serial ? sizeof input : NETD_FRAME_MAX) || !serial)
+                break;
+            readymask = serial_pending();
         }
-        /* A full ring may contain several requests. Consume a bounded
-         * batch before polling again, so full-duplex replies cannot fill
-         * the SSC ring while we still have room in the existing buffer. */
-        if (nread > 0)
-            queued += (unsigned)nread;
-        nread = serial && queued > 128 ? 128 : (int)queued;
-        for (j = 0; j < nread; j++) {
-            int rc = slip_rx_byte(&rx, in[j]);
+
+        /* Sending a reply can admit more wire bytes. Drain again between
+         * replies and bound how long a sustained burst delays requests. */
+        progress = rx_first != rx_end;
+        while (rx_first != rx_end) {
+            int rc = slip_rx_byte(&rx, input[rx_first++]);
             if (rc == 1) {
-                service(fd, rx.type, slip_rx_payload(&rx), slip_rx_payload_len(&rx));
+                if (serial) {
+                    frame = 1;
+                    break;
+                }
+                service(fd, rx.type, slip_rx_payload(&rx), slip_rx_payload_len(&rx), 0);
             } else if (rc == -1) {
                 vjhc_link_error(&decomp);
                 nstat.crc_errors++;
@@ -434,15 +492,21 @@ int main(int argc, char **argv)
                     nstat.oversize = rx.oversize;
             }
         }
-        queued -= (unsigned)nread;
-        if (queued)
-            memmove(in, in + nread, queued);
-        (void)send_request(fd);
+        if (rx_first == rx_end)
+            rx_first = rx_end = 0;
+        if (frame)
+            service(fd, rx.type, slip_rx_payload(&rx), slip_rx_payload_len(&rx), 1);
+        /* A reply can put new bytes in the SSC ring. Return to RX before
+         * sending the next reply or doing filesystem work. Bound the delay
+         * to outbound requests and diagnostics under sustained traffic. */
+        if (serial && rx_first != rx_end && dbg_loops % NETD_SERVICE_INTERVAL)
+            continue;
+        (void)send_request(fd, serial);
         n = netd_stat_format(&nstat, text, NETD_TEXT_CAP);
         if (n > 0)
             stat_write(text, n);
         write_dbg(!(dbg_loops & (dbg_loops - 1)));
-        if (nread <= 0) {
+        if (!progress && rx_first == rx_end) {
             /* Count a round whenever no byte moved -- a poll timeout, or a
              * read that returned 0. The latter would otherwise spin: a
              * readable fd that keeps returning 0 never lets -n finish. */

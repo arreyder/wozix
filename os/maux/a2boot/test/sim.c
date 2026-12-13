@@ -17,7 +17,7 @@
  *     --unit2 FILE      a second, read-only SmartPort disk (up to 16 MiB)
  *     --ssc FILE        a Super Serial Card in slot 2: what is sent goes to
  *                       FILE; COMMAND and CONTROL are printed (STATE line)
- *     --ssc-wire FILE DELAY  9600 8N1 peer, DELAY cycles after RX IRQ enabled
+ *     --ssc-wire FILE DELAY  paced 9600/19200 8N1 peer, DELAY cycles after RX IRQ enabled
  *     --ssc-noirq       (A2-960) the card's IRQ jumper is off: status bit 7 is set as ever,
  *                       the CPU is not interrupted, so only polling takes a byte
  *     --ssc-inflight N  (A2-960) characters a sending peer may still deliver after RTS goes
@@ -156,7 +156,9 @@ static unsigned long long card_cycles;  /* ... added up, not run */
 static uint8_t ssc_cmd, ssc_ctl;
 /* Optional 6551 model. A character already shifting finishes after RTS
  * changes. A STATUS read clears the IRQ latch, DATA empties the receiver. */
-#define SSC_CHAR 1063u             /* 10 bits at 9600 baud, 1.020484 MHz */
+#define SSC_CHAR_9600 1063u        /* 10 bits at 1.020484 MHz */
+#define SSC_CHAR_19200 532u
+#define SSC_CHAR ((ssc_ctl & 15) == 15 ? SSC_CHAR_19200 : SSC_CHAR_9600)
 static FILE *wire;
 static unsigned long long start_rx, end_rx, tx_ready, tx_end;
 static unsigned delay_rx, arrived, taken, overruns, holds;

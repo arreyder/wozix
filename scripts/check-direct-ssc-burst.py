@@ -17,10 +17,11 @@ def checksum(data):
     return struct.pack('!H', total ^ 65535)
 
 
-def slip(i):
-    body = bytes([8, 0, 0, 0, 70, 71, 0, i]) + bytes(range(16))
+def slip(i, size=16):
+    body = bytes([8, 0, 0, 0, 70, 71, 0, i]) + bytes(range(size))
     body = body[:2] + checksum(body) + body[4:]
-    hdr = bytes.fromhex('4500002c00010000400100000a4d00010a4d0002')
+    hdr = bytes.fromhex('4500') + struct.pack('!H', 20 + len(body))
+    hdr += bytes.fromhex('00010000400100000a4d00010a4d0002')
     raw = b'@' + hdr[:10] + checksum(hdr) + hdr[12:] + body
     raw += struct.pack('!H', binascii.crc_hqx(raw, 65535))
     return b'~' + b''.join(bytes([125, c ^ 32]) if c in (125, 126, 17, 19, 22)
@@ -43,7 +44,7 @@ def ppp(i):
                            else bytes([c]) for c in body) + b'~'
 
 
-def replies(wire, is_ppp):
+def replies(wire, is_ppp, size=16):
     for frame in wire.split(b'~'):
         if not frame:
             continue
@@ -59,7 +60,7 @@ def replies(wire, is_ppp):
             assert ip[12:20] == bytes.fromhex('0a4d00020a4d0001')
             assert checksum(ip[:20]) == checksum(ip[20:]) == b'\0\0'
             assert ip[20:22] == b'\0\0' and ip[24:27] == b'FG\0'
-            assert ip[28:] == bytes(range(16))
+            assert ip[28:] == bytes(range(size))
             yield ip[27]
 
 
@@ -75,15 +76,18 @@ PROMPTLY = 1500000      # cycles: the whole of run_read's chain measures 0.94 M
 CHARACTER = 1063        # cycles a byte at 9600: RTS is never low and unread that long (A2-960)
 
 
-def run(work, card, stats, tmp, name, delay, posture):
+def run(work, card, stats, tmp, name, delay, posture, baud=9600, size=16):
     ids = list(range(55, 115))
     is_ppp = name == 'ppp'
-    payload = b''.join(map(ppp if is_ppp else slip, ids))
+    payload = b''.join(ppp(i) if is_ppp else slip(i, size) for i in ids)
     (tmp / 'rx').write_bytes(payload)
     cmd = ('pppnetd -t -n 20' if is_ppp else 'netd -t -n 6')
+    if baud != 9600 or size != 16:
+        cmd += f' -b {baud}'
     cmd += r' >/dev/null 2>&1; echo FI""NISH\r'
+    max_cycles = '400000000' if size > 16 else '240000000'
     result = subprocess.run([work / 'sim', tmp / 'boot', work / 'sp.bin', card,
-                             '--mockingboard', '--max', '240000000', '--on', 'msh$', cmd,
+                             '--mockingboard', '--max', max_cycles, '--on', 'msh$', cmd,
                              '--until', 'FINISH', '--dump', tmp / 'mem', '--ssc', tmp / 'tx',
                              '--ssc-wire', tmp / 'rx', str(delay), *POSTURES[posture]],
                             capture_output=True, check=True, timeout=120)
@@ -91,13 +95,13 @@ def run(work, card, stats, tmp, name, delay, posture):
     wire = re.search(r'^WIRE .*$', out, re.M)[0]
     counters = dict(re.findall(r'(\w+)=(\d+)', wire))
     irqs, errors, drops = struct.unpack_from('<HHH', (tmp / 'mem').read_bytes(), stats)
-    received = list(replies((tmp / 'tx').read_bytes(), is_ppp))
-    print(f'{posture} {name} delay={delay} {wire} irqs={irqs} errors={errors} drops={drops} '
+    received = list(replies((tmp / 'tx').read_bytes(), is_ppp, size))
+    print(f'{posture} {name} {baud} baud payload={size} delay={delay} {wire} irqs={irqs} errors={errors} drops={drops} '
           f'replies={len(received)}/{len(ids)}', flush=True)
-    return (re.search(r'^SCREEN.*FINISH', out, re.M) and '/1E ' in out and
+    return (re.search(r'^SCREEN.*FINISH', out, re.M) and ('/1E ' if baud == 9600 else '/1F ') in out and
             int(counters['arrived']) == int(counters['taken']) == len(payload) and
             int(counters['holds']) and not int(counters['overruns']) and
-            int(counters['unwatched']) < CHARACTER and
+            int(counters['unwatched']) < (CHARACTER if baud == 9600 else 532) and
             not errors and not drops and received == ids)
 
 
@@ -135,6 +139,10 @@ if __name__ == '__main__':
         results = [run(work, card, stats, tmp, name, delay, posture)
                    for posture in POSTURES for name in ('slip', 'ppp')
                    for delay in (0, 25000, 340000, 1000000, 3000000)]
+        # Exercise simultaneous input/replies across the kernel ring and
+        # force multiple writes per reply with the larger datagrams.
+        results += [run(work, card, stats, tmp, 'slip', 340000, posture, baud, size)
+                    for baud in (9600, 19200) for posture in POSTURES for size in (64, 176)]
         results += [run_read(work, card, tmp, posture) for posture in POSTURES]
     if not all(results):
         sys.exit('check-direct-ssc-burst: FAIL')
