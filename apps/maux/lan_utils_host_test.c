@@ -116,7 +116,7 @@ static int loopback_http(const char *resp, char *body, unsigned bodycap, int *st
 int main(void)
 {
     char host[LAN_HOST_MAX], path[LAN_PATH_MAX];
-    int port;
+    unsigned port;
     char body[256];
     int status;
     unsigned char pkt[48];
@@ -140,6 +140,8 @@ int main(void)
           "empty host rejected");
     check(lan_parse_url("http://h:8x/", host, sizeof host, &port, path, sizeof path) != 0,
           "bad port rejected");
+    check(lan_parse_url("http://h:65535/", host, sizeof host, &port, path, sizeof path) == 0 &&
+              port == 65535u, "the last port");
 
     /* CRLFCRLF split across arbitrary chunk boundaries */
     he = lan_head_end(resp200, (unsigned)strlen(resp200));

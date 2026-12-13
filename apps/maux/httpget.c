@@ -1,6 +1,10 @@
-/* httpget -- curl-lite: one HTTP/1.0 GET through the maux FujiNet gateway.
+/* httpget -- curl-lite: one HTTP/1.0 GET.
  *
- *   httpget [-I] [-o outfile] http://<host>[:port][/path]
+ *   httpget [-I] [-o outfile] [--direct|--netd] http://<host>[:port][/path]
+ *
+ * To a dotted IPv4 host on a machine with chip sockets (<ksock.h>) it goes straight to the
+ * chip (A2-992). Otherwise, and with --netd, netd when one is running and the host is an
+ * IPv4 literal, else the FujiNet gateway. --direct fails where the chip cannot be used.
  *
  * net_open() hands the whole "HTTP://..." devicespec to the coprocessor, which
  * performs the GET (sdk/maux/common/net.c); this program splits the reply's
@@ -16,18 +20,21 @@
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <ksock.h>
 #include <kstat.h>
 #include <maux.h>
 #include <net.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "../../os/maux/netd/netd_ipc.h"
 
+#include "ksockcli.h"
 #include "lanfmt.h"
 
-#define BUF_MAX 256
+#define BUF_MAX 512             /* what one read from a chip socket gives */
 
 /* ---- netd native-TCP path (A2-715) ---- */
 
@@ -55,18 +62,18 @@ static int netd_present(void)
  * Phase 4b SDK wrappers its rename() now pulls in. */
 static netd_tcp_reply rep;
 
+/* The netd path's request line and reply buffer are live in disjoint phases (write, then
+ * read), and the chip and gateway paths use neither: their read buffer shares it too. */
+static union {
+    char line[1400];
+    char rbuf[4300];
+    unsigned char chunk[BUF_MAX];
+} nbuf;
+
 static int netd_tcp_once(const char *ip, unsigned port,
                          const unsigned char *tx, int txlen,
                          unsigned char *rx, int *rxlen, int *status, int *err)
 {
-    /* Request line and reply buffer are live in disjoint phases
-     * (write-then-read), so they share storage (A2-728: httpget was
-     * 30 B under the bank ceiling; this reclaims 1,400 B for the
-     * streaming scanner). */
-    static union {
-        char line[1400];
-        char rbuf[4300];
-    } nbuf;
     static unsigned tagseq;
     netd_req r;
     char tag[16], rpath[128];
@@ -154,7 +161,42 @@ static void diag_status(int status, const char *hdr, unsigned hlen)
 
 static void usage(void)
 {
-    fprintf(stderr, "usage: httpget [-I] [-o outfile] http://host[:port][/path]\n");
+    fprintf(stderr, "usage: httpget [-I] [-o outfile] [--direct|--netd] http://host[:port][/path]\n");
+}
+
+/* The reply goes out with write(), not stdio: the full stdio a program like this links
+ * writes stdout one byte a system call, 540 cycles each (A2-992: 8 KiB took 4.4 M cycles
+ * of them). A failed write is noted and reported at the end. */
+static int out_failed;
+
+static void put(int fd, const void *data, unsigned n)
+{
+    const char *p = data;
+    while (n && !out_failed) {
+        int k = write(fd, p, n);
+        if (k <= 0)
+            out_failed = 1;
+        else {
+            p += k;
+            n -= (unsigned)k;
+        }
+    }
+}
+
+/* The reply comes from a chip socket, or (-1) from the gateway connection. */
+static int chip = -1;
+
+static int reply_read(void *buf, unsigned n)
+{
+    return chip >= 0 ? kc_read(chip, buf, n) : net_read(buf, n);
+}
+
+static void reply_close(void)
+{
+    if (chip >= 0)
+        close(chip);
+    else
+        net_close();
 }
 
 int main(int argc, char *argv[])
@@ -165,9 +207,10 @@ int main(int argc, char *argv[])
     char host[LAN_HOST_MAX], path[LAN_PATH_MAX];
     char spec[LAN_URL_MAX + 8], tmp[LAN_PATH_MAX + 8], hdr[LAN_HDR_MAX];
     unsigned hlen = 0;
-    unsigned char buf[BUF_MAX];
-    FILE *out = stdout;
-    int port;
+    unsigned char *const buf = nbuf.chunk;
+    int out = 1;                /* stdout, or -o's temporary file */
+    unsigned port;
+    int only = 0;               /* 'd' --direct, 'n' --netd */
 
     for (i = 1; i < argc; ++i) {
         char *a = argv[i];
@@ -175,6 +218,10 @@ int main(int argc, char *argv[])
             headers_only = 1;
         else if (strcmp(a, "-o") == 0 && i + 1 < argc)
             outfile = argv[++i];
+        else if (strcmp(a, "--direct") == 0)
+            only = 'd';
+        else if (strcmp(a, "--netd") == 0)
+            only = 'n';
         else if (a[0] == '-' && a[1] != '\0') {
             usage();
             return 2;
@@ -199,9 +246,27 @@ int main(int argc, char *argv[])
         fprintf(stderr, "httpget: bad URL '%s'\n", url);
         return 2;
     }
-    /* Native netd path first (A2-715): one NETD_REQ_TCP transaction
-     * when a daemon is present and the host is an IPv4 literal. */
-    {
+    /* The chip first (A2-992): a stream of any length, straight into this program. */
+    if (only != 'n') {
+        chip = kc_open(KSOCK_TCP, host, port);
+        if (chip == -1 || (chip == KC_NONE && only == 'd')) {
+            fprintf(stderr, "httpget: connect %s:%u failed (errno %d)\n", host, port,
+                    chip == -1 ? errno : ENODEV);
+            return 1;
+        }
+    }
+    if (chip >= 0) {
+        int n = snprintf((char *)buf, BUF_MAX, "GET %s HTTP/1.0\r\nHost: %s\r\n\r\n",
+                         path, host);
+        if (n <= 0 || n >= BUF_MAX || write(chip, buf, (unsigned)n) != n) {
+            fprintf(stderr, "httpget: transport error\n");
+            close(chip);
+            return 1;
+        }
+    }
+    /* Else the netd path (A2-715): one NETD_REQ_TCP transaction when a
+     * daemon is present and the host is an IPv4 literal. */
+    if (chip < 0) {
         char req[NETD_TCP_TX_MAX + 1];
         int resplen = 0, st = 0, er = 0, rc, txlen;
 
@@ -212,7 +277,7 @@ int main(int argc, char *argv[])
                                (const unsigned char *)req, txlen,
                                rep.data, &resplen, &st, &er);
             if (rc < 0) {
-                fprintf(stderr, "httpget: connect %s:%d failed (%d)\n",
+                fprintf(stderr, "httpget: connect %s:%u failed (%d)\n",
                         host, port, er);
                 return 1;
             }
@@ -232,22 +297,24 @@ int main(int argc, char *argv[])
                         return 1;
                     }
                     (void)remove(tmp);
-                    out = fopen(tmp, "wb");
-                    if (!out) {
+                    out = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                    if (out < 0) {
                         fprintf(stderr, "httpget: cannot write %s\n", tmp);
                         return 1;
                     }
                 }
                 if (hs == 1) {
                     if (headers_only)
-                        fwrite(hdr, 1, hlen, out);
+                        put(out, hdr, hlen);
                     else if (used < (unsigned)resplen)
-                        fwrite(rep.data + used, 1, (unsigned)resplen - used, out);
+                        put(out, rep.data + used, (unsigned)resplen - used);
                 } else {
                     err = 1; /* header exceeds the one-shot IPC reply (2048 B) */
                 }
-                if (out != stdout) {
-                    fclose(out);
+                if (out_failed)
+                    err = 1;
+                if (out != 1) {
+                    close(out);
                     if (!err && status >= 0) {
                         (void)remove(outfile);
                         rename(tmp, outfile);
@@ -267,26 +334,28 @@ int main(int argc, char *argv[])
             }
         }
     }
-    if (port == 80)
-        snprintf(spec, sizeof spec, "HTTP://%s%s", host, path);
-    else
-        snprintf(spec, sizeof spec, "HTTP://%s:%d%s", host, port, path);
-    if (net_open(spec) < 0) {
-        fprintf(stderr, "httpget: connect %s:%d failed (%u)\n", host, port, net_error());
-        return 1;
+    if (chip < 0) {             /* the gateway performs the request itself */
+        if (port == 80)
+            snprintf(spec, sizeof spec, "HTTP://%s%s", host, path);
+        else
+            snprintf(spec, sizeof spec, "HTTP://%s:%u%s", host, port, path);
+        if (net_open(spec) < 0) {
+            fprintf(stderr, "httpget: connect %s:%u failed (%u)\n", host, port, net_error());
+            return 1;
+        }
     }
 
     if (outfile) {
         if (lan_temp_path(outfile, tmp, sizeof tmp) != 0) {
             fprintf(stderr, "httpget: output path too long\n");
-            net_close();
+            reply_close();
             return 1;
         }
         (void)remove(tmp);              /* clear any stale temp */
-        out = fopen(tmp, "wb");
-        if (!out) {
+        out = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (out < 0) {
             fprintf(stderr, "httpget: cannot write %s\n", tmp);
-            net_close();
+            reply_close();
             return 1;
         }
     }
@@ -299,7 +368,7 @@ int main(int argc, char *argv[])
         lan_hdrscan_t scan;
         lan_hdrscan_init(&scan, hdr, sizeof hdr - 1);
         while (!err && !scan.done) {
-            int r = net_read(buf, sizeof buf);
+            int r = reply_read(buf, BUF_MAX);
             unsigned used = 0;
             if (r < 0) {
                 err = 1;
@@ -312,9 +381,9 @@ int main(int argc, char *argv[])
                 hdr[hlen] = '\0';
                 status = lan_http_status(hdr);
                 if (headers_only)
-                    fwrite(hdr, 1, hlen, out);
+                    put(out, hdr, hlen);
                 else if (used < (unsigned)r)     /* body bytes already in this read */
-                    fwrite(buf + used, 1, (unsigned)r - used, out);
+                    put(out, buf + used, (unsigned)r - used);
             }
         }
         if (!scan.done)
@@ -326,18 +395,20 @@ int main(int argc, char *argv[])
     /* Phase 2: stream the rest of the body (unless -I or already failed). */
     if (!headers_only && !err && status >= 0) {
         for (;;) {
-            int r = net_read(buf, sizeof buf);
+            int r = reply_read(buf, BUF_MAX);
             if (r < 0) {
                 err = 1;
                 break;
             }
             if (r == 0)
                 break;
-            fwrite(buf, 1, (unsigned)r, out);
+            put(out, buf, (unsigned)r);
         }
     }
-    if (out != stdout) {
-        fclose(out);
+    if (out_failed)
+        err = 1;
+    if (out != 1) {
+        close(out);
         if (!err && status >= 0) {
             (void)remove(outfile);      /* ProDOS MLI_RENAME fails EEXIST if it exists */
             rename(tmp, outfile);
@@ -345,7 +416,7 @@ int main(int argc, char *argv[])
             (void)remove(tmp);
         }
     }
-    net_close();
+    reply_close();
 
     if (err || status < 0) {
         fprintf(stderr, "httpget: transport error\n");

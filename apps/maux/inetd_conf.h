@@ -23,7 +23,7 @@
 #define INETD_LINE_MAX     200
 
 struct inetd_service {
-    int  port;
+    unsigned port;                      /* int is 16 bits on the target (A2-992) */
     char proto[8];
     char prog[INETD_PROG_MAX];
     char args[INETD_MAX_ARGS][INETD_ARG_MAX];   /* args[0] == prog */
@@ -127,12 +127,12 @@ static int inetd_parse(const char *text, struct inetd_conf *cfg, const char **er
                 return -1;
             }
             for (i = 0; i < cfg->n; ++i)
-                if (cfg->svc[i].port == (int)port) {
+                if (cfg->svc[i].port == (unsigned)port) {
                     if (err) *err = "duplicate port";
                     return -1;
                 }
             s = &cfg->svc[cfg->n];
-            s->port = (int)port;
+            s->port = (unsigned)port;
             strcpy(s->proto, "tcp");
             if (strlen(tok[2]) >= INETD_PROG_MAX) {
                 if (err) *err = "program path too long";

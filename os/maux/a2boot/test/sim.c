@@ -427,6 +427,11 @@ static uint8_t d2_io(uint16_t a)
  * on PORT. It sends the file REQUEST (empty: it says nothing) and writes what comes back to
  * RESPONSE until the server closes. --w5100-hangup PORT REQUEST sends and closes at once.
  * --w5100-slow PORT REQUEST RESPONSE is a client that acknowledges 100 ms late.
+ * --w5100-serve PORT FILE LOG, --w5100-greet PORT FILE, --w5100-echo PORT (A2-992, up to 8)
+ * are peers for sockets that CONNECT to PORT: serve sends FILE once a blank line has come
+ * (what came goes to LOG) and closes; greet sends FILE at once and closes; echo returns
+ * what it gets, and stops acknowledging while 4 KiB of it is still to go back, as a TCP
+ * window does. A W5PEER line each: connect and close cycles, bytes received.
  * Clients of one port arrive in the order given. A W5HTTP line each gives the cycles of
  * its connection, first byte back and close. */
 static bool w5_net;
@@ -441,6 +446,18 @@ static struct w5http {
     unsigned long bytes;
 } w5_http[16];
 static unsigned w5_nhttp;
+static struct w5peer {
+    uint16_t port;
+    char kind;                  /* 's'erve, 'g'reet, 'e'cho */
+    const char *path;
+    FILE *log;
+    uint8_t *data;
+    size_t len;
+    unsigned long long connected, closed;
+    unsigned long received;
+    unsigned uses;
+} w5_peers[8];
+static unsigned w5_npeers;
 static struct w5sock {
     uint16_t rx_wr, tx_ack, tx_sent, dport;
     unsigned long long connect_at, close_at, ack_at, data_at;
@@ -450,6 +467,10 @@ static struct w5sock {
     unsigned qh, qt;
     int client;                 /* 1 + the client on this socket, 0 = none */
     struct w5http *http;
+    struct w5peer *peer;
+    size_t sent;                /* of the peer's file */
+    bool sending;
+    unsigned end_seen;          /* how much of CR LF CR LF the request has shown */
     unsigned got, wrong;
     bool leaves;
     unsigned long long client_at, client_close_at;
@@ -482,6 +503,49 @@ static struct w5http *w5_next_http(uint16_t port)
         if (w5_http[i].port == port && !w5_http[i].started)
             return &w5_http[i];
     return 0;
+}
+
+static void w5_peer_gone(int n)
+{
+    if (w5s[n].peer && !w5s[n].peer->closed)
+        w5s[n].peer->closed = cycles;
+}
+
+/* a CONNECT has been answered: is there a peer for the port? */
+static void w5_meet(int n)
+{
+    struct w5sock *s = &w5s[n];
+    unsigned i;
+
+    s->peer = 0;
+    for (i = 0; i < w5_npeers; i++)
+        if (w5_peers[i].port == s->dport) {
+            s->peer = &w5_peers[i];
+            s->peer->connected = cycles;
+            s->peer->closed = 0;
+            s->peer->uses++;
+            s->sent = 0;
+            s->end_seen = 0;
+            s->sending = s->peer->kind == 'g';
+        }
+}
+
+/* a byte from the program to its peer */
+static void w5_to_peer(int n, uint8_t v)
+{
+    struct w5sock *s = &w5s[n];
+
+    s->peer->received++;
+    if (s->peer->kind == 'e') {
+        s->q[s->qt++ % sizeof s->q] = v;
+    } else if (s->peer->kind == 's') {
+        static const char blank[] = "\r\n\r\n";
+        if (s->peer->log)
+            fputc(v, s->peer->log);
+        s->end_seen = v == blank[s->end_seen] ? s->end_seen + 1 : v == '\r';
+        if (s->end_seen == 4)
+            s->sending = true;
+    }
 }
 
 static void w5_http_gone(int n)
@@ -552,6 +616,8 @@ static void w5_command(int n, uint8_t cmd)
         s->client = 0; s->leaves = false; s->client_at = s->client_close_at = 0;
         w5_http_gone(n);
         s->http = 0;
+        w5_peer_gone(n);
+        s->peer = 0;
         s->dport = w5_get16(W5R(n, 0x10));
         s->opens++;
         break;
@@ -567,6 +633,7 @@ static void w5_command(int n, uint8_t cmd)
     case 0x08:                                          /* DISCON: a FIN */
         if (*sr == 0x17 || *sr == 0x1C) {
             w5_http_gone(n);
+            w5_peer_gone(n);
             s->fins++;
             *sr = 0x18;
             s->close_at = cycles + 5000;
@@ -578,6 +645,8 @@ static void w5_command(int n, uint8_t cmd)
         s->client = 0; s->client_at = s->client_close_at = 0;
         w5_http_gone(n);
         s->http = 0;
+        w5_peer_gone(n);
+        s->peer = 0;
         break;
     case 0x20: {                                        /* SEND */
         uint16_t end = w5_get16(W5R(n, 0x24)), at = s->tx_sent, len = (uint16_t)(end - at), i;
@@ -590,7 +659,9 @@ static void w5_command(int n, uint8_t cmd)
         }
         for (i = 0; i < len; i++) {
             uint8_t v = w5_mem[0x4000 + 0x800 * n + ((at + i) & 2047)];
-            if (s->http) {
+            if (s->peer) {
+                w5_to_peer(n, v);
+            } else if (s->http) {
                 if (!s->http->first)
                     s->http->first = cycles;
                 s->http->bytes++;
@@ -632,6 +703,7 @@ static void w5_pump(void)
             else if (s->dport == 2) { *sr = 0; *ir |= 0x08; }
             else {
                 *sr = 0x17; *ir |= 0x01;
+                w5_meet(n);
                 if (s->dport == 19) {
                     s->src_left = w5_src_total; s->src_pos = 0; s->data_at = cycles + 50000;
                 }
@@ -651,7 +723,8 @@ static void w5_pump(void)
             s->client_close_at = 0;
             if (*sr == 0x17) { *sr = 0x1C; *ir |= 0x02; }
         }
-        if (s->ack_at && cycles >= s->ack_at) {
+        if (s->ack_at && cycles >= s->ack_at &&
+            !(s->peer && s->peer->kind == 'e' && s->qt - s->qh > 4096)) {
             s->ack_at = 0; s->tx_ack = s->tx_sent; *ir |= 0x10;
             w5_sizes(n);
         }
@@ -663,6 +736,11 @@ static void w5_pump(void)
                     s->src_pos++; s->src_left--;
                 }
                 if (!s->src_left) { *sr = 0x1C; *ir |= 0x02; }
+            }
+            if (s->peer && s->sending) {
+                while (s->sent < s->peer->len && w5_room(n))
+                    w5_rx(n, s->peer->data[s->sent++]);
+                if (s->sent == s->peer->len) { s->sending = false; *sr = 0x1C; *ir |= 0x02; }
             }
             if (s->leaves && s->qh == s->qt) { s->leaves = false; *sr = 0x1C; *ir |= 0x02; }
             w5_sizes(n);
@@ -967,7 +1045,7 @@ static void wr(uint16_t a, uint8_t v)
     if (a >= 0xC090 && a < 0xC100) {
         uint8_t ignored;
 
-        if (w5_net && a == 0xC0FF) {            /* a program's cycle mark (A2-982) */
+        if ((w5_net || peer_fd >= 0) && a == 0xC0FF) {  /* a program's cycle mark (A2-982) */
             printf("MARK %u @%llu\n", v, cycles);
             return;
         }
@@ -1286,6 +1364,25 @@ int main(int argc, char **argv)
                 w5_ar0 = (uint8_t)(ar >> 8);
                 w5_ar1 = (uint8_t)ar;
             }
+        } else if ((!strcmp(argv[i], "--w5100-serve") && i + 3 < argc) ||
+                   (!strcmp(argv[i], "--w5100-greet") && i + 2 < argc) ||
+                   (!strcmp(argv[i], "--w5100-echo") && i + 1 < argc)) {
+            struct w5peer *p = &w5_peers[w5_npeers++ % 8];
+
+            p->kind = argv[i][8];
+            p->port = (uint16_t)atoi(argv[++i]);
+            if (p->kind != 'e') {
+                FILE *f = fopen(argv[++i], "rb");
+                if (!f) {
+                    perror(argv[i]);
+                    return 2;
+                }
+                p->data = malloc(1 << 20);
+                p->len = fread(p->data, 1, 1 << 20, f);
+                fclose(f);
+            }
+            if (p->kind == 's')
+                p->log = fopen(argv[++i], "wb");
         } else if (((!strcmp(argv[i], "--w5100-http") || !strcmp(argv[i], "--w5100-slow")) &&
                     i + 3 < argc) ||
                    (!strcmp(argv[i], "--w5100-hangup") && i + 2 < argc)) {
@@ -1725,6 +1822,13 @@ int main(int argc, char **argv)
             printf(" %d:%u", sl, io_w47[sl]);
         printf(" w5100 mr=%02X ar=%02X%02X reads=%u writes=%u\n", w5_mr, w5_ar0, w5_ar1,
                w5_reads, w5_writes);
+    }
+    for (i = 0; (unsigned)i < w5_npeers; i++) {
+        struct w5peer *p = &w5_peers[i];
+        if (p->log)
+            fclose(p->log);
+        printf("W5PEER port=%u uses=%u connect=%llu close=%llu received=%lu\n", p->port,
+               p->uses, p->connected, p->closed, p->received);
     }
     for (i = 0; (unsigned)i < w5_nhttp; i++) {
         struct w5http *h = &w5_http[i];

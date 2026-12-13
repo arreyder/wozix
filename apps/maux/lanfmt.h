@@ -21,7 +21,7 @@
  * 80) and path (default "/"). Returns 0 on success, -1 on a non-http scheme,
  * empty host, bad port, or overflow. */
 static inline int lan_parse_url(const char *url, char *host, unsigned hostcap,
-                                int *port, char *path, unsigned pathcap)
+                                unsigned *port, char *path, unsigned pathcap)
 {
     const char *p, *slash, *colon;
     unsigned n;
@@ -53,7 +53,7 @@ static inline int lan_parse_url(const char *url, char *host, unsigned hostcap,
                 return -1;
             ++q;
         }
-        *port = (int)v;
+        *port = (unsigned)v;     /* to 65535: int is 16 bits on the target (A2-992) */
     }
     if (slash) {
         if (strlen(slash) >= pathcap)

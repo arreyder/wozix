@@ -7,6 +7,7 @@
  *   ksockt nosys      with only a CoGS: its driver answers ENOSYS
  *   ksockt free       all four chip sockets can be opened (nothing was left behind)
  *   ksockt kill CMD.. run CMD, kill it after 3 s, then "free" (A2-989)
+ *   ksockt mark N     a cycle mark, around a command a script times (A2-992)
  *   ksockt rx|tx N    move N bytes through a socket, between two cycle marks
  *   ksockt brx|btx N  the same through a broker process and a pipe */
 #include <errno.h>
@@ -510,6 +511,9 @@ int main(int argc, char **argv)
         t_listen();
         t_listeners();
         t_80store();
+    } else if (!strcmp(what, "mark")) {
+        MARK(n);
+        return 0;
     } else if (!strcmp(what, "free")) {
         four_free("sockets free");
     } else if (!strcmp(what, "kill") && argc > 2) {

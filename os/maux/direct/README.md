@@ -786,6 +786,27 @@ while nothing happens. `scripts/check-direct-httpd.py` (in the workstation
 suite; the gateway half needs `go`) checks both paths against scripted clients
 and `scripts/pollgw` on a paced line.
 
+### `httpget` and `nc` on them (A2-992)
+
+To a dotted IPv4 host, both go straight to the chip when it can be used
+(`ksock_open` does not say `ENODEV`, `ENOSYS` or `EINVAL`); names, and `--netd`,
+take the old path (netd, else the gateway). `--direct` fails where the chip
+cannot be used. With a W5100 present the chip is preferred even if netd could
+reach the host by serial: say `--netd` then. `nc` sends stdin while it reads,
+and once stdin ends leaves when the peer closes, or after 3 s of quiet (30 s if
+nothing came).
+
+| 8 KiB received, to `/dev/null` (HOST) | command, cycles | connection open |
+|---|---|---|
+| `httpget`, chip / gateway 9600 | 4.7 M / 85 M | 98 cyc/B |
+| `nc`, chip / gateway 9600 | 4.7 M / 85 M | 92 cyc/B |
+
+A command's time includes the shell starting it, and a first run adds about
+5 M cycles to load it from disk. Write large output with `write()`: the full
+stdio writes stdout one byte a system call (`httpget` did; it cost 540 cycles a
+byte). `scripts/check-direct-clients.py` (in the workstation suite; `--bench`
+prints the table) checks both paths.
+
 ## Booting from slot 5, the softSP and the Uthernet II in `lsslot` (A2-934)
 
 **The bench's boot device is the A2Pico softSP in slot 5.** Nothing in the OS is tied to slot 7:

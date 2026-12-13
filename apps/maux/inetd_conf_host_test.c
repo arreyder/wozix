@@ -52,6 +52,8 @@ int main(void)
     /* rejects */
     check(inetd_parse("0 tcp /bin/x\n", &c, &err) != 0, "port 0 rejected");
     check(inetd_parse("65536 tcp /bin/x\n", &c, &err) != 0, "port 65536 rejected");
+    check(inetd_parse("40000 tcp /bin/x\n", &c, &err) == 0 && c.svc[0].port == 40000u,
+          "a port above 32767");
     check(inetd_parse("x tcp /bin/x\n", &c, &err) != 0, "non-numeric port rejected");
     check(inetd_parse("23 udp /bin/x\n", &c, &err) != 0, "udp proto rejected");
     check(inetd_parse("23 tcp bin/x\n", &c, &err) != 0, "relative program rejected");

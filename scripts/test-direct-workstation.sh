@@ -59,6 +59,8 @@ python3 -I -B scripts/check-direct-ssc-burst.py "$W" "$W/ws.hdv" \
 timeout 900 python3 -I -B scripts/check-direct-ksock.py "$W/sim" "$W/sp.bin" "$W/ws.hdv" "$ROOT"
 # A2-989: httpd on those sockets and, without a chip, on the serial gateway (about 2 minutes)
 timeout 1800 python3 -I -B scripts/check-direct-httpd.py "$W/sim" "$W/sp.bin" "$W/ws.hdv" "$ROOT"
+# A2-992: httpget and nc as clients on those sockets, and through the gateway without a chip
+timeout 1800 python3 -I -B scripts/check-direct-clients.py "$W/sim" "$W/sp.bin" "$W/ws.hdv" "$ROOT"
 # A2-977: pppnetd, nc and httpget against the real a2slipd (live peer, about a minute)
 timeout 900 python3 -I -B scripts/check-direct-ppp.py "$W/sim" "$W/sp.bin" "$W/ws.hdv" "$ROOT"
 
