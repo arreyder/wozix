@@ -174,7 +174,11 @@ final() {
     say "  containers left: $left"
     [[ $left = 0 ]] || FAILED=1
     say "== MAME boots: $total (target 2, budget 3) =="
-    if [[ $FAILED = 0 ]]; then say "test-a2946-mame: PASS"; else say "test-a2946-mame: FAIL"; fi
+    # A2-957: return the verdict.  `final | tee` runs this in a subshell, so
+    # FAILED could not reach the caller and the wrapper exited 0 on a FAIL;
+    # the caller reads PIPESTATUS[0].
+    if [[ $FAILED = 0 ]]; then say "test-a2946-mame: PASS"; return 0
+    else say "test-a2946-mame: FAIL"; return 1; fi
 }
 
 if (( CHECKONLY )); then
@@ -190,10 +194,9 @@ if (( CHECKONLY )); then
         fi
     done
     final | tee "$OUT/summary.txt"
-    [[ $FAILED = 0 ]]
-    exit $?
+    exit "${PIPESTATUS[0]}"
 fi
 
 for m in "${MODES[@]}"; do run_mode "$m"; done
 final | tee "$OUT/summary.txt"
-[[ $FAILED = 0 ]]
+exit "${PIPESTATUS[0]}"
