@@ -6,7 +6,8 @@ usage: check-direct-serial.py KERNEL LISTING TOOLCHAIN_BIN
 a2emu65 returns RAM for registers it does not model, so a preloaded status
 byte stands in for a 6551 with a character always waiting, and the COMMAND
 register keeps what the driver writes. The routines under test are the ones in
-the kernel image: NET_ISR, SER_POLL, SER_GATE, SER_UNGATE, SER_TXBYTE.
+the kernel image: NET_ISR, SER_POLL, SER_GATE, SER_UNGATE, SER_TXBYTE (and
+what they call in LSEG, which is loaded beside the flat image).
 """
 import os
 import re
@@ -20,7 +21,8 @@ CMD, DATA = 0xC0AA, 0xC0A8
 ON, OFF = 0x09, 0x01            # DTR + RX IRQ, RTS low / high
 NAMES = ['NET_ISR', 'SER_POLL', 'SER_GATE', 'SER_UNGATE', 'SER_TXBYTE',
          'SER_BASELO', 'NET_ON', 'SER_PRESENT', 'SER_HELD', 'SER_BYTES',
-         'SER_SAMPLE', 'SER_WRP', 'SER_RDP', 'SER_NEW', 'SER_CTL', 'K_TIMER_MODE']
+         'SER_SAMPLE', 'SER_WRP', 'SER_RDP', 'SER_NEW', 'SER_CTL', 'K_TIMER_MODE',
+         'SER_FREEAT', 'SER_WAIT']
 
 emu = shutil.which('a2emu65')
 if not emu:
@@ -44,6 +46,9 @@ steps = [
      'a drained ring is'),
     ('jsr SER_GATE', OFF, 'a masked kernel call raises RTS'),
     ('jsr SER_UNGATE', ON, 'and lowers it again'),
+    ('jsr SER_GATE\n   stz SER_FREEAT\n   stz SER_BYTES\n   jsr SER_UNGATE', OFF,
+     'idle mode (A2-960): a drained ring is not released'),
+    ('lda #16\n   sta SER_FREEAT\n   jsr SER_UNGATE', ON, 'and is again without it'),
     ('stz NET_ON\n   jsr SER_GATE\n   lda #1\n   sta NET_ON', ON,
      'a polled port is left alone'),
     ('lda #200\n   sta SER_BYTES\n   stz SER_NEW\n   jsr SER_POLL', OFF,
@@ -55,7 +60,7 @@ src = ['.setcpu "65C02"'] + ['%s = $%04X' % kv for kv in sym.items()]
 src += ['RES = $0600', 'start:', '   lda #$A8', '   sta SER_BASELO',
         '   lda #1', '   sta NET_ON', '   sta SER_PRESENT']
 src += ['   stz %s' % n for n in ('SER_HELD', 'SER_BYTES', 'SER_WRP',
-                                  'SER_RDP', 'SER_NEW', 'K_TIMER_MODE')]
+                                  'SER_RDP', 'SER_NEW', 'K_TIMER_MODE', 'SER_WAIT')]
 src += ['   lda #$1F', '   sta SER_CTL', '   lda #%d' % ON,
         '   sta $%04X' % CMD]
 for i, (asm, _, _) in enumerate(steps):
@@ -91,6 +96,7 @@ with tempfile.TemporaryDirectory() as t:
                16)
     r = subprocess.run(
         [emu, '--load', 'main:0x2000:' + KERNEL,
+         '--load', 'main:0x1300:' + os.path.join(os.path.dirname(KERNEL), 'MAUXPLAY_LSEG'),
          '--load', 'main:0x0300:' + path('d.bin'),
          '--load', 'main:0xC0A8:' + path('acia'), '--pc', '0x0300',
          '--halt-pc', '0x%04X' % halt, '--max-cycles', '2000000',
