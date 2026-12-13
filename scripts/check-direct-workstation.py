@@ -34,6 +34,7 @@ while [ $x -gt 3 ]; do x=$((x - 1)); done; echo "while $x"
 printf '%s-%d\n' q 9
 cd; pwd
 true && false || echo "or ok"
+awk 'BEGIN { p = "cat; exit 7"; print "awk pipe" | p; print "awk close", close(p); print "awk system", system("exit 9") }'
 '''
 EXPECT = ['arith 35', 'for abc', 'function z', 'case ok', 'sub-5',
           'read [one] [two three]', 'test ok', 'MixedCase', '1', 'here 5',
@@ -180,6 +181,8 @@ st, sc = run(disk, '--save', saved, *steps('msh /root/selftest.msh'))
 missing = [e for e in EXPECT if e not in sc]
 check(not missing, 'variables, loops, functions, substitution, redirects, '
       'here-doc, glob (missing: %s)' % missing, sc)
+check({'awk pipe', 'awk close 1792', 'awk system 9'}.issubset(line.strip() for line in sc),
+      'awk passes data through the child pipe and reports close/system status', sc)
 sane(st, sc, 'shell features')
 check(fsck_ok(saved), 'a2minix fsck after the guest wrote')
 if shutil.which('fsck.minix'):

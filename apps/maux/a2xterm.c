@@ -1,10 +1,13 @@
 /* a2xterm prototype: remote X11 terminal with pipe-connected msh. */
 #ifdef A2XTERM_HOST
+#define _GNU_SOURCE
 #include "../../scripts/a2xterm-host/shim.h"
+#include "../../scripts/spawn-host/shim.h"
 #else
 #include <maux.h>
 #include <net.h>
 #endif
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/wait.h>
@@ -50,6 +53,7 @@ static int draw(struct x11_conn *c,uint32_t w,uint32_t gc,uint32_t bg) {
 int main(int argc,char **argv) {
     struct x11_conn c; struct net_status st; struct x11_event ev;
     uint32_t win,gc,bg,font,cw[2]; int to[2],from[2],pid,n,i,dirty=1,status;
+    unsigned char actions[11];
     char *av[4],err[128]; const char *display=0,*cmd=0;
     for(i=1;i<argc;i++) {
         if(!strcmp(argv[i],"-d") && i+1<argc) display=argv[++i];
@@ -71,21 +75,26 @@ int main(int argc,char **argv) {
        send_req(&c,x11_req_create_gc(req,sizeof req,bg,win,X11_GC_Foreground,c.setup.black_pixel,0,1)) ||
        send_req(&c,x11_req_change_gc(req,sizeof req,gc,X11_GC_Font,font)) ||
        send_req(&c,x11_req_map_window(req,sizeof req,win))) {x11_close(&c);return 1;}
-    if(pipe(to)<0 || pipe(from)<0) {x11_close(&c);return 1;}
-    pid=fork();
-    if(pid<0) {x11_close(&c);return 1;}
-    if(!pid) {
-        dup2(to[0],0);dup2(from[1],1);dup2(from[1],2);
-        close(to[0]);close(to[1]);close(from[0]);close(from[1]);
-        #ifdef A2XTERM_HOST
-        av[0]="/bin/sh";
-#else
-        av[0]="/bin/msh";
-#endif
-        av[1]=cmd?"-c":"-i"; av[2]=(char *)cmd; av[3]=0;
-        execv(av[0],av);_exit(127);
+    if(maux_pipe(to)<0) {x11_close(&c);return 1;}
+    if(maux_pipe(from)<0) {
+        close(to[0]);close(to[1]);x11_close(&c);return 1;
     }
-    close(to[0]);close(from[1]);xt_init(&grid);
+#ifdef A2XTERM_HOST
+    av[0]="/bin/sh";
+#else
+    av[0]="/bin/msh";
+#endif
+    av[1]=cmd?"-c":"-i"; av[2]=(char *)cmd; av[3]=0;
+    actions[0]=MAUX_FDACT_DUP; actions[1]=0; actions[2]=to[0];
+    actions[3]=MAUX_FDACT_DUP; actions[4]=1; actions[5]=from[1];
+    actions[6]=MAUX_FDACT_DUP; actions[7]=2; actions[8]=from[1];
+    actions[9]=MAUX_FDACT_END; actions[10]=0;
+    pid=maux_spawn(av[0],av,actions,maux_environ);
+    close(to[0]);close(from[1]);
+    if(pid<0) {
+        close(to[1]);close(from[0]);x11_close(&c);return 1;
+    }
+    xt_init(&grid);
     for(;;) {
         int ready=maux_poll(MAUX_POLL_FD(from[0]),(unsigned long)clock()+1UL);
         if(ready<0) break;

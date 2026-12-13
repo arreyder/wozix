@@ -19,6 +19,11 @@
  * integers (no floating point: 7/2 == 3, %f/%e/%g print integers); no
  * user-defined functions; no getline; records/printf pieces are limited to
  * 511 bytes; at most 64 fields per record. */
+#if !defined(__mos__) && !defined(__CC65__)
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#endif
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -28,6 +33,8 @@
 #include <unistd.h>
 #if defined(__mos__) || defined(__CC65__)
 #include <maux.h>
+#else
+#include "../../scripts/spawn-host/shim.h"
 #endif
 #ifdef AWK_USE_LC
 #define LC_FN __attribute__((section(".lc.text"), noinline))
@@ -1761,52 +1768,40 @@ static struct { char *name; int fd; int pid; } outs[MAXOUT];
 
 static int run_sh(const char *cmd, const unsigned char *act)
 {
-#if defined(__mos__) || defined(__CC65__)
     char *av[4];
     int pid;
     av[0] = (char *)"/bin/msh"; av[1] = (char *)"-c"; av[2] = (char *)cmd; av[3] = 0;
-    pid = maux_spawn("/bin/msh", av, act, environ);
+    pid = maux_spawn(av[0], av, act, maux_environ);
     if (pid < 0) {
         av[0] = (char *)"/bin/sh";
-        pid = maux_spawn("/bin/sh", av, act, environ);
+        pid = maux_spawn(av[0], av, act, maux_environ);
     }
     return pid;
-#else
-    int pid = fork();
-    (void)act;
-    if (pid == 0) {
-        execl("/bin/sh", "sh", "-c", cmd, (char *)0);
-        _exit(127);
-    }
-    return pid;
-#endif
+}
+
+static int wait_sh(int pid)
+{
+    int st, r;
+    do {
+        r = waitpid(pid, &st, 0);
+    } while (r < 0 && errno == EINTR);
+    return r < 0 ? -1 : st;
 }
 
 static int spawn_pipe_w(const char *cmd, int *pid_out)
 {
     int fds[2], pid;
-    if (pipe(fds) < 0)
+    unsigned char act[5];
+    if (maux_pipe(fds) < 0)
         return -1;
-#if defined(__mos__) || defined(__CC65__)
-    {
-        unsigned char act[10];
-        act[0] = MAUX_FDACT_DUP;   act[1] = 0; act[2] = (unsigned char)fds[0];
-        act[3] = MAUX_FDACT_CLOSE; act[4] = (unsigned char)fds[0]; act[5] = 0;
-        act[6] = MAUX_FDACT_CLOSE; act[7] = (unsigned char)fds[1]; act[8] = 0;
-        act[9] = MAUX_FDACT_END;
-        pid = run_sh(cmd, act);
-    }
-#else
-    pid = fork();
-    if (pid == 0) {
-        dup2(fds[0], 0);
-        close(fds[0]); close(fds[1]);
-        execl("/bin/sh", "sh", "-c", cmd, (char *)0);
-        _exit(127);
-    }
-#endif
+    /* Only the redirected stdin is inherited from the pipe. */
+    act[0] = MAUX_FDACT_DUP; act[1] = 0; act[2] = (unsigned char)fds[0];
+    act[3] = MAUX_FDACT_END; act[4] = 0;
+    pid = run_sh(cmd, act);
     if (pid < 0) {
+        int saved = errno;
         close(fds[0]); close(fds[1]);
+        errno = saved;
         return -1;
     }
     close(fds[0]);
@@ -1850,11 +1845,8 @@ static int closeout(const char *name)
     for (i = 0; i < MAXOUT; ++i)
         if (outs[i].name && (!name || !strcmp(outs[i].name, name))) {
             r = close(outs[i].fd);
-            if (outs[i].pid > 0) {
-                int st = 0;
-                waitpid(outs[i].pid, &st, 0);
-                r = st;
-            }
+            if (outs[i].pid > 0)
+                r = wait_sh(outs[i].pid);
             free(outs[i].name);
             outs[i].name = 0;
         }
@@ -2150,7 +2142,7 @@ static LC_FN void builtin_run(u8 b, Val *a, u8 n, Val *r)
         if (pid < 0)
             r->n = -1;
         else {
-            waitpid(pid, &st, 0);
+            st = wait_sh(pid);
             r->n = st > 255 ? st >> 8 : st;
         }
         break;

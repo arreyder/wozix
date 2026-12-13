@@ -4,7 +4,7 @@
  *   service [-f /etc/rc.conf] list
  *   service [-f /etc/rc.conf] boot     (single-pass: start enabled services)
  *
- * Strictly POSIX/maux syscalls (open/read/write/unlink/fork/execv/kill/
+ * Strictly POSIX/maux syscalls (open/read/write/unlink/spawn/kill/
  * waitpid/stat/access) -- zero direct ProDOS MLI calls (M7+ Minix v2
  * portability rule). PID files live under SVC_RUN_DIR (/tmp, ProDOS-legal and
  * auto-cleared on cold boot; trivially switchable to /var/run under M7+).
@@ -15,11 +15,13 @@
  * `status` exits 0 (running) or 3 (stopped), the LSB/BSD convention.
  */
 #if !defined(__MOS__) && !defined(__llvm_mos__)
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #endif
 #include <errno.h>
 #include <fcntl.h>
-#ifndef SERVICE_HOST
+#ifdef SERVICE_HOST
+#include "../../scripts/spawn-host/shim.h"
+#else
 #include <maux.h>
 #endif
 #include <signal.h>
@@ -91,120 +93,34 @@ static int proc_alive(int pid)
     return kill(pid, 0) == 0;
 }
 
-/* Best-effort start/stop event via /bin/logger; non-fatal if absent. */
-/* ---- process launch (A2-602) ----
- *
- * maux has no exec(): execve spawns a child and waits, so fork+execv can
- * neither background a daemon (the stub is what gets the pid) nor deliver
- * SIGTERM to the real program. Daemons therefore launch with the
- * SYS_SPAWN primitive maux_spawn(), which returns the real pid
- * synchronously and reports spawn errors directly. The host build keeps a
- * fork()+execv() path behind SERVICE_HOST with the exec-status pipe
- * (EOF = launched, one errno byte = exec failed; close-on-exec holds on
- * Linux, and EOF can never arrive early because the daemon inherits no
- * write end). No /bin/sh is spawned on either target.
- */
-#ifdef SERVICE_HOST
+/* SYS_SPAWN returns the daemon's own PID for the pidfile and SIGTERM. */
 static int spawn_prog(const char *path, char *const argv[], int detach, pid_t *out)
 {
-    int pfd[2];
-    pid_t c;
-    char eb;
-    int r;
-    (void)detach; /* host daemons inherit stdio (short-lived test use) */
-    if (pipe(pfd) < 0)
-        return -1;
-    if (fcntl(pfd[1], F_SETFD, FD_CLOEXEC) < 0) {
-        close(pfd[0]);
-        close(pfd[1]);
-        return -1;
-    }
-    c = fork();
-    if (c < 0) {
-        close(pfd[0]);
-        close(pfd[1]);
-        return -1;
-    }
-    if (c == 0) {
-        close(pfd[0]);
-        execv(path, argv);
-        eb = (char)errno;
-        /* Best effort: report why exec failed. If even this write
-         * fails the parent still sees EOF once we exit below. */
-        if (write(pfd[1], &eb, 1) != 1) {
-        }
-        close(pfd[1]);
-        _exit(127);
-    }
-    close(pfd[1]);
-    /* A2-610 F2: retry on EINTR. Any other r < 0 is a launch failure,
-     * not a silent success. */
-    do {
-        r = read(pfd[0], &eb, 1);
-    } while (r < 0 && errno == EINTR);
-    close(pfd[0]);
-    if (r != 0) {
-        int st;
-        while (waitpid(c, &st, 0) < 0 && errno == EINTR) {
-        }
-        if (r > 0)
-            errno = (int)(unsigned char)eb;   /* exec failed */
-        return -1;
-    }
-    if (out)
-        *out = c;
-    return 0;
-}
-
-static int run_wait(const char *path, char *const argv[])
-{
-    pid_t c = fork();
-    int st;
-    if (c < 0)
-        return -1;
-    if (c == 0) {
-        execv(path, argv);
-        _exit(127);
-    }
-    while (waitpid(c, &st, 0) < 0 && errno == EINTR) {
-    }
-    if (!WIFEXITED(st))
-        return 1;
-    return WEXITSTATUS(st);
-}
-#else
-static int spawn_prog(const char *path, char *const argv[], int detach, pid_t *out)
-{
-    /* A daemon must not hold the caller's terminal fds open: give it
-     * /dev/null for 0/1/2 and close the spare descriptor in the child.
-     * One-shots inherit 0-2 (fdact NULL) so dmesg etc. keep working.
-     * Failing closed when /dev/null is missing: silently inheriting the
-     * terminal would reintroduce exactly what this detaches. */
     int nullfd = -1;
-    unsigned char acts[16];
-    int ai = 0;
+    unsigned char acts[11];
     pid_t p;
     if (detach) {
-        nullfd = open("/dev/null", O_RDONLY);
-        if (nullfd < 0 || nullfd > 250)
+        /* Keep terminal references out of the daemon. Failing to open
+         * /dev/null is a launch error. */
+        nullfd = open("/dev/null", O_RDWR);
+        if (nullfd < 0)
             return -1;
-        acts[ai++] = MAUX_FDACT_DUP;
-        acts[ai++] = 0;
-        acts[ai++] = (unsigned char)nullfd;
-        acts[ai++] = MAUX_FDACT_DUP;
-        acts[ai++] = 1;
-        acts[ai++] = (unsigned char)nullfd;
-        acts[ai++] = MAUX_FDACT_DUP;
-        acts[ai++] = 2;
-        acts[ai++] = (unsigned char)nullfd;
-        acts[ai++] = MAUX_FDACT_CLOSE;
-        acts[ai++] = (unsigned char)nullfd;
-        acts[ai++] = 0;
-        acts[ai++] = MAUX_FDACT_END;
+        if (nullfd > 255) {
+            close(nullfd);
+            errno = EBADF;
+            return -1;
+        }
+        acts[0] = MAUX_FDACT_DUP; acts[1] = 0; acts[2] = nullfd;
+        acts[3] = MAUX_FDACT_DUP; acts[4] = 1; acts[5] = nullfd;
+        acts[6] = MAUX_FDACT_DUP; acts[7] = 2; acts[8] = nullfd;
+        acts[9] = MAUX_FDACT_END; acts[10] = 0;
     }
     p = maux_spawn(path, argv, detach ? acts : 0, maux_environ);
-    if (nullfd >= 0)
+    if (nullfd >= 0) {
+        int saved = errno;
         close(nullfd);
+        errno = saved;
+    }
     if (p < 0)
         return -1;
     if (out)
@@ -214,16 +130,19 @@ static int spawn_prog(const char *path, char *const argv[], int detach, pid_t *o
 
 static int run_wait(const char *path, char *const argv[])
 {
-    unsigned char st = 0;
-    pid_t p = maux_spawn(path, argv, 0, maux_environ);
-    if (p < 0)
+    int st;
+    pid_t r, p;
+    if (spawn_prog(path, argv, 0, &p) < 0)
         return -1;
-    if (maux_wait(&st) < 0)
+    do {
+        r = waitpid(p, &st, 0);
+    } while (r < 0 && errno == EINTR);
+    if (r < 0)
         return -1;
-    return (int)st;
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 128 | WTERMSIG(st);
 }
-#endif
 
+/* Best-effort start/stop event via /bin/logger. */
 static void svc_log(const struct rc_conf *c, const char *name, const char *ev)
 {
     char msg[64];

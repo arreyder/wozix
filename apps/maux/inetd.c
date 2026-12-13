@@ -16,7 +16,6 @@
  * bridge; the child owns nothing on the gateway.
  */
 #include <errno.h>
-#include <fcntl.h>
 #include <maux.h>
 #include <net.h>
 #include <signal.h>
@@ -79,40 +78,39 @@ static void serve(int conn, const struct inetd_service *svc)
 {
     int to_child[2], from_child[2];
     char *argv[INETD_MAX_ARGS + 1];
+    unsigned char actions[11];
     unsigned char buf[128], out[2], rpy[4];
     struct td_iac iac;
     pid_t pid;
     int i, telnet = is_telnet(svc);
 
-    if (pipe(to_child) < 0 || pipe(from_child) < 0) {
+    if (pipe(to_child) < 0) {
         fprintf(stderr, "inetd: pipe failed\n");
-        return;
+        goto close_conn;
     }
-    pid = fork();
-    if (pid < 0) {
+    if (pipe(from_child) < 0) {
         close(to_child[0]);
         close(to_child[1]);
-        close(from_child[0]);
-        close(from_child[1]);
-        fprintf(stderr, "inetd: fork failed\n");
-        return;
+        fprintf(stderr, "inetd: pipe failed\n");
+        goto close_conn;
     }
-    if (pid == 0) {
-        dup2(to_child[0], 0);
-        dup2(from_child[1], 1);
-        dup2(from_child[1], 2);
-        close(to_child[0]);
-        close(to_child[1]);
-        close(from_child[0]);
-        close(from_child[1]);
-        for (i = 0; i < svc->nargs; ++i)
-            argv[i] = (char *)svc->args[i];
-        argv[svc->nargs] = 0;
-        execv(svc->prog, argv);
-        _exit(127);
-    }
+    for (i = 0; i < svc->nargs; ++i)
+        argv[i] = (char *)svc->args[i];
+    argv[svc->nargs] = 0;
+    /* Spawn inherits fds 0-2 only. The gateway connection stays here. */
+    actions[0] = MAUX_FDACT_DUP; actions[1] = 0; actions[2] = to_child[0];
+    actions[3] = MAUX_FDACT_DUP; actions[4] = 1; actions[5] = from_child[1];
+    actions[6] = MAUX_FDACT_DUP; actions[7] = 2; actions[8] = from_child[1];
+    actions[9] = MAUX_FDACT_END; actions[10] = 0;
+    pid = maux_spawn(svc->prog, argv, actions, maux_environ);
     close(to_child[0]);
     close(from_child[1]);
+    if (pid < 0) {
+        close(to_child[1]);
+        close(from_child[0]);
+        fprintf(stderr, "inetd: cannot spawn %s\n", svc->prog);
+        goto close_conn;
+    }
     net_set_conn((unsigned)conn);
     td_init(&iac);
     if (telnet) {
@@ -169,7 +167,9 @@ static void serve(int conn, const struct inetd_service *svc)
 session_end:
     close(to_child[1]);
     close(from_child[0]);
-    waitpid(pid, 0, 0);
+    while (waitpid(pid, 0, 0) < 0 && errno == EINTR) {
+    }
+close_conn:
     net_set_conn((unsigned)conn);
     net_close();
 }
