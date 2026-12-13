@@ -109,6 +109,11 @@ echo "== a2boot Disk II floppy =="
 bash scripts/test-a2boot-floppy.sh
 echo "== host-scripts: ProDOS-free maux kernel (A2-879) =="
 bash scripts/test-direct-minix.sh
+# The direct gate may skip when its upstream release fixture is absent.
+if [ -f third_party/src/maux-patched/build/play.po ]; then
+    echo "== host-scripts: direct memory attribution =="
+    python3 -I -B scripts/report-memory-attribution.py --kernel-only
+fi
 echo "== host-scripts: ProDOS-free workstation card (A2-882) =="
 bash scripts/test-direct-workstation.sh
 echo "== host-scripts: msh TAB and size (A2-882) =="
