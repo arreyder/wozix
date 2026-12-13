@@ -30,6 +30,15 @@ def run(tmp, sim, sprom, card, command, chip):
     screen = '\n'.join(m[1].rstrip() for m in re.finditer(r'(?m)^SCREEN +\d+\|(.*)$', out))
     sinks = [(int(a), int(b)) for a, b in re.findall(r'(?m)^W5NET \d .*sunk=(\d+) sum=(\d+)', out)]
     marks = {int(a): int(b) for a, b in re.findall(r'(?m)^MARK (\d+) @(\d+)', out)}
+    if '--bulk-irq' in chip:
+        results = re.findall(r'(?m)^BULK IRQ path=(\d+) entry=(\d+) latency=(\d+) mapped=(\d+)$', out)
+        print('bulk IRQ paths (request to vector/SSC DATA, cycles):',
+              ', '.join(f'{path}={entry}/{latency}' for path, entry, latency, _ in sorted(results)))
+        if (sorted(int(path) for path, _, _, _ in results) != list(range(6)) or
+                any(not 0 < int(entry) <= 40 or int(latency) > 150 or mapped != '1'
+                    for _, entry, latency, mapped in results) or
+                'WIRE arrived=6 taken=6 overruns=0' not in out):
+            raise SystemExit('bulk IRQ timing or byte delivery failed:\n' + out)
     clients = re.search(r'(?m)^W5NET clients=(\d+) served=(\d+) left=([\d,]+)', out)
     served = ' '.join(clients.groups()) if clients else ''
 
@@ -69,6 +78,15 @@ def main():
         if not passed:
             print(screen)
         good &= bool(passed)
+
+        screen = run(tmp, sim, sprom, base, 'ksockt bulkirq',
+                     ['--w5100', '3', '--w5100-net', str(SOURCE), '--ssc', '/dev/null',
+                      '--ssc-wire', '/dev/null', '0', '--bulk-irq'])[0]
+        passed = 'KSOCKT 6/6' in screen
+        print('bulk IRQ disk, chip and serial payloads:', 'ok' if passed else 'FAIL')
+        if not passed:
+            print(screen)
+        good &= passed
 
         # A2-986: listeners, against sim.c's scripted clients
         screen, *_, served = run(tmp, sim, sprom, base, 'ksockt server',

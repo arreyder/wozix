@@ -39,12 +39,12 @@ def measure(tmp, labels, tx, length):
         fields = {'cnt': min(255, length-pos), 'ptrlo': pos & 255, 'ptrhi': pos >> 8,
                   'ringbase': 0x40 if tx else 0x60}
         for key, value in fields.items():
-            data[labels[key]-0xE100] = value
-        addr = labels['buffer' if tx else 'dst'] - 0xE100
+            data[labels[key]-0xE200] = value
+        addr = labels['buffer' if tx else 'dst'] - 0xE200
         data[addr:addr+2] = buf.to_bytes(2, 'little')
         (tmp / 'chunk').write_bytes(data)
         out = subprocess.check_output(
-            ['a2emu65', '--load', 'lchi:0xE100:chunk', '--load', 'main:0x300:call',
+            ['a2emu65', '--load', 'lchi:0xE200:chunk', '--load', 'main:0x300:call',
              '--lc-ram', '--pc', '0x300', '--halt-pc', '0x303'], cwd=tmp, text=True)
         match = re.search(r'HALT=HALT_PC cycles=(\d+)', out)
         if not match:

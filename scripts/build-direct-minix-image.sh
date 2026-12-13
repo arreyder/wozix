@@ -96,12 +96,16 @@ echo "== COPYIN_LC =="
 # (A2-982): $E0C0-$E0FF, the socket driver ABI's page, is clear at every boot.
 cp "$O/copyin.lc" "$O/copyin.page"
 truncate -s 256 "$O/copyin.page"
+"$TC/ca65" --cpu 65C02 -I "$O" -o "$O/bulkio.o" os/maux/direct/bulkio.s
+"$TC/ld65" -C os/maux/direct/bulkio.cfg -o "$O/bulkio.lc" "$O/bulkio.o"
+cat "$O/bulkio.lc" >>"$O/copyin.page"
+truncate -s 512 "$O/copyin.page"
 
 echo "== VFS bank: pdos.c on the pinned Minix library =="
 "$ROOT/scripts/direct-vfs-src.sh" "$D/vfs-src"
 (
     cd "$O"
-    "$TC/ca65" --cpu 65SC02 -I "$V" -o p1code.o "$V/p1code.s"
+    "$TC/ca65" --cpu 65SC02 -I "$V" -I "$ROOT/os/maux/direct" -o p1code.o "$V/p1code.s"
     "$TC/ld65" -C "$V/p1code.cfg" -o p1code.bin p1code.o
     "$L/mos-common-clang" -mcpu=mos65c02 -c "$V/b59p1.s" -o b59p1.o
     "$L/mos-common-clang" -mcpu=mos65c02 -c "$V/b59stub.s" -o b59stub.o

@@ -164,6 +164,12 @@ static unsigned long long start_rx, end_rx, tx_ready, tx_end;
 static unsigned delay_rx, arrived, taken, overruns, holds;
 static bool rx_full, rx_irq, rx_over, wire_done;
 static bool ssc_noirq;
+/* --bulk-irq injects one in-flight SSC byte per transfer direction at the
+ * first mapped cycle, and makes a timer tick pending at the same time. */
+static bool bulk_irq, bulk_armed;
+static unsigned bulk_case;
+static unsigned long bulk_serviced;
+static unsigned long long bulk_at, bulk_vector;
 static unsigned ssc_inflight = 1, ssc_extra, unwatched;
 static unsigned long long watched_at, low_since;
 static unsigned ssc_resume;
@@ -925,6 +931,13 @@ static uint8_t rd(uint16_t a, bool dbg)
     if (wire && !dbg && a == 0xC0A8) {
         if (rx_full)
             taken++;
+        if (rx_full && bulk_at) {
+            printf("BULK IRQ path=%u entry=%llu latency=%llu mapped=%u\n", bulk_case,
+                   bulk_vector ? bulk_vector - bulk_at : 0, cycles - bulk_at,
+                   lcread && *lccell(0xE0F9) != 0);
+            bulk_at = 0;
+            bulk_serviced |= 1u << bulk_case;
+        }
         if (tapf && rx_full)
             fprintf(tapf, "RD %02X @%llu pc=%04X\n", rx_byte, cycles, vrEmu6502GetPC(cpu));
         rx_over = rx_full = false;
@@ -1049,6 +1062,8 @@ static void wr(uint16_t a, uint8_t v)
 
         if ((w5_net || peer_fd >= 0) && a == 0xC0FF) {  /* a program's cycle mark (A2-982) */
             printf("MARK %u @%llu\n", v, cycles);
+            if (bulk_irq && v == 3)
+                bulk_armed = true;
             return;
         }
         if (slot_dev(a, true, v, &ignored))
@@ -1305,6 +1320,8 @@ int main(int argc, char **argv)
             wire = fopen(argv[++i], "rb");
             if (!wire) return 2;
             delay_rx = strtoul(argv[++i], NULL, 0);
+        } else if (!strcmp(argv[i], "--bulk-irq")) {
+            bulk_irq = true;
         } else if (!strcmp(argv[i], "--ssc-noirq")) {
             ssc_noirq = true;
         } else if (!strcmp(argv[i], "--ssc-peer") && i + 1 < argc) {
@@ -1651,6 +1668,25 @@ int main(int argc, char **argv)
             ahead = (double)(cycles - c0) / 1.020484 - ((t.tv_sec - t0.tv_sec) * 1e6 + (t.tv_nsec - t0.tv_nsec) / 1e3);
             if (ahead > 2000)
                 usleep((useconds_t)ahead);
+        }
+        if (bulk_at && !bulk_vector && vrEmu6502GetPC(cpu) == 0xE100)
+            bulk_vector = cycles;
+        if (bulk_armed && wire && ssc_ctl == 0x10 && lcread && !altzp &&
+            (ramrd || ramwrt) && !rx_full && *lccell(0xE0F9)) {
+            unsigned pc = vrEmu6502GetPC(cpu);
+            unsigned kind = pc >= 0xE200 ? 4u : bank == 59 ? 0u : 2u;
+            unsigned which = kind | (ramrd ? 1u : 0u);
+            bool bounce = mainm[0xFA] == 8 || mainm[0xFA] == 9; /* K_CPY_MAIN */
+            if (pc >= 0xE100 && pc < 0xF000 && (kind || bounce) &&
+                !(bulk_serviced & (1u << which))) {
+                bulk_case = which;
+                bulk_at = cycles;
+                bulk_vector = 0;
+                rx_byte = (uint8_t)(0xA0 + which);
+                rx_full = rx_irq = true;
+                arrived++;
+                via_ifr |= 0x40;
+            }
         }
         if (via_period) {
             if (!--via_count) {

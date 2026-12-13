@@ -353,7 +353,7 @@ int main(int argc, char **argv)
     size = (uint16_t)(drv[10] | drv[11] << 8);
     init_at = (uint16_t)(drv[12] | drv[13] << 8);
     check(drv[6] == 1 && drv[5] == 0, "header: an RTC driver, not resident");
-    check(base == 0xE100 && size == drv_len, "header: linked at $E100, size is the file's");
+    check(base == 0xE200 && size == drv_len, "header: linked at $E200, size is the file's");
     check(init_at >= base + 24 && init_at < base + size, "header: init inside the image");
     check(!memcmp(drv + 16, "nsc\0\0\0\0\0", 8), "header: name nsc");
     memcpy(ram + base, drv, drv_len);

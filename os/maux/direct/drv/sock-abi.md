@@ -7,7 +7,7 @@ the same hook and implements nothing yet.
 ## The page
 
 `$E0C0-$E0FF` of main Language Card RAM. Every boot clears it (`__init` copies
-a zero-padded page with `COPYIN_LC`), so a hook left by an earlier boot cannot
+the staged page with `COPYIN_LC`), so a hook left by an earlier boot cannot
 survive.
 
 | address | bytes | meaning |
@@ -20,6 +20,7 @@ survive.
 | `$E0EB` | 2 | peer port, network order |
 | `$E0ED` | 1 | 1 TCP, 2 UDP |
 | `$E0EE-$E0F7` | 10 | the kernel's (handle in hand, OFT entry, a backoff per handle) |
+| `$E0F8-$E0F9` | 2 | active bulk IRQ window: auxiliary bank and mapping |
 | `$E0FE` | 2 | **the hook**: the driver's entry, 0 = none |
 
 A driver's init stores its entry at `$E0FE` if it found its hardware and the
@@ -59,8 +60,11 @@ With no driver the kernel answers `$2F` (`ENODEV`).
 - The buffer must lie in `$0200-$BFFF`. Copy straight into the caller's bank:
   bank in `$C073`, `80STORE` off, `RAMWRT` or `RAMRD` auxiliary only around the
   copy. Code and variables stay in the Language Card, which neither moves.
-- Bound a call. `w5100.drv` moves at most 512 bytes (about 11 ms with
-  interrupts off).
+- Bound a call. `w5100.drv` moves at most 512 bytes. It keeps exclusive
+  ownership of its indirect pointer and scratch across each call. IRQs run
+  during the copy through the Main IRQ path, which defers task switches and
+  restores the active bank and mapping. The socket and diagnostic entries
+  share the ownership guard.
 - Never block: answer "would wait". The kernel retries on a timer (1, 2, 4 ...
   16 ticks); no interrupt handler calls the driver.
 - CLOSE must free the socket whatever the chip says. The kernel calls it from
@@ -72,7 +76,7 @@ With no driver the kernel answers `$2F` (`ENODEV`).
 ## Who has the hook
 
 Drivers load in link-address order, and the first that finds its hardware takes
-a free hook: `w5100.drv` (`$E100`) before `cogs.drv` (`$F000`). A machine with
+a free hook: `w5100.drv` (`$E200`) before `cogs.drv` (`$F000`). A machine with
 both uses the W5100. There is no second table: a socket belongs to one driver,
 and `cogs.drv` has no socket operations yet (it answers `ENOSYS`).
 

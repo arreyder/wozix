@@ -103,7 +103,8 @@ qualification of these network modes remains open.
 | LC bank 2 `$D400-$DFFF` | KSEG, as before |
 | LC bank 2 `$D000-$D3FF` | **LSEG2** (A2-964, `0014`, `src/kernel/lseg2.s`): cold code reached through `KSEG_CALL` (112 cycles more than a `jsr`, so nothing on the read or write path); staged at main `$1B00` and copied by `__init` with KSEG; 775 B used of 1,024 |
 | LC `$E000-$E0FF` | `COPYIN_LC` (A2-909): 172 bytes of code, which patches its own operands, in the card's common half. `__init` copies the whole page, staged zero-padded, so `$E0C0-$E0FF` is clear at every boot: the [socket driver ABI's page](drv/sock-abi.md) (A2-982) |
-| LC `$E100-$FEFF` | the **driver arena** (7,680 B): `/lib/drv/*.drv` images, below; nothing stays there unless a driver says it is resident. `$FF00-$FFFF` is the vectors and the `RTS` at `$FF58` |
+| LC `$E100-$E1FF` | Main IRQ entry and shared VFS/file bulk copy (A2-1003) |
+| LC `$E200-$FEFF` | the **driver arena** (7,424 B): `/lib/drv/*.drv` images, below; nothing stays there unless a driver says it is resident. `$FF00-$FFFF` is the vectors and the `RTS` at `$FF58` |
 | LC bank 1 `$D000-$DFFF` | ProDOS's, now **free (4 KB), not yet used**; `KSEG_CALL` does not reach it |
 | aux bank 59 | Minix library and `pdos.c` (own link script, `b59.ld`); the image ends `$B5C3`, 1,549 B below the fixed page at `$BBD0` |
 
@@ -570,6 +571,22 @@ called libc's `memmove` (162 bytes of the map, linked for the first time by them
 two byte loops over `line_buf` (`u8` indexes, `lda abs,y / sta abs,y`) do the same in
 a few bytes. The heap window `check-msh-alloc.py` replays its churn in is 9,822.
 
+## Bulk I/O and the SSC
+
+Direct file buffers must fit in `$0200-$BFFF`. The file layer stages at
+most 512 bytes per call through the main disk buffer. Bank-59 copies use
+the same Language Card loop in pieces of up to 32 bytes. The W5100 driver
+streams to or from the caller's auxiliary bank while it owns the chip's
+indirect address register. The Main IRQ path services the SSC and timer
+while deferring task switches to the syscall boundary. It restores the
+transfer bank and mapping before resuming the interrupted copy.
+
+A SmartPort ROM command still runs with IRQs masked and SSC receive flow
+held. The IRQ-enabled copies start after the firmware has handed off its
+bounce buffer, or finish before firmware consumes it. CoGS exposes its
+diagnostic FIFO interface with the caller's IRQ policy. Its socket hook
+returns `ENOSYS`.
+
 ## Micro-drivers: `/lib/drv/*.drv`, and the No-Slot Clock (A2-929)
 
 Hardware the kernel does not need to know about is a **driver**: a file in
@@ -598,14 +615,14 @@ time to its link address with the card write-enabled (`bit $C083` twice, as
 | +4 | version, 1 |
 | +5 | flags: `1` resident (the image stays; the next driver goes above it). Otherwise its pages are free again for the next file |
 | +6 | type: 0 generic, 1 RTC |
-| +8 | u16 **load**: where byte 0 of the file is linked; a page boundary in `$E100-$FEFF` |
+| +8 | u16 **load**: where byte 0 of the file is linked; a page boundary in `$E200-$FEFF` |
 | +10 | u16 size of the file, header included (the pages copied are `ceil(size / 256)`) |
 | +12 | u16 **init**, inside the image |
 | +14 | u16 entry, or 0: for the driver's own later use, never called by the loader |
 | +16 | name, 8 bytes NUL padded (informational: the file name decides) |
 
 `drv/drv.inc` has the header as a ca65 macro; `scripts/build-direct-drivers.sh`
-assembles every `drv/NAME.s` at `$E100` (`drv.cfg`) into `NAME.drv`, and
+assembles every `drv/NAME.s` at `$E200` (`drv.cfg`) into `NAME.drv`, and
 `scripts/build-direct-minix-image.sh --drv DIR` installs a directory of them as
 `/lib/drv/` (mode 0644). **Refused** (nothing is run; the line is `[FAIL] Driver
 NAME: rejected, code N`, and the next file is still tried): 2 not a header (under
@@ -616,11 +633,11 @@ read or opened (an empty file). Files are loaded in directory order (creation
 order), so a driver at the arena's start that is resident leaves later ones
 above it, and one that overlaps it is refused.
 
-**Link addresses and order.** A driver links at `$E100` unless its source says
+**Link addresses and order.** A driver links at `$E200` unless its source says
 `; link: $XXXX` (`build-direct-drivers.sh`). A resident driver refuses every
 later one linked below its end, so the image builder creates `/lib/drv` by load
 address, a non-resident driver before the resident one at the same address:
-`nsc.drv` (`$E100`), `w5100.drv` (`$E100`, resident), then `cogs.drv` (`$F000`).
+`nsc.drv` (`$E200`), `w5100.drv` (`$E200`, resident), then `cogs.drv` (`$F000`).
 A driver added to a running system goes at the end of the directory, so it must
 be linked above everything resident.
 
@@ -666,7 +683,7 @@ enhanced //e; one under the EF ROM would need reads at `$F8xx` with the card
 read-protected, from a copy of the sequence in main RAM. Reading `$C3xx` with
 slot 3's ROM off also sets the //e's INTC8ROM, as its 80-column firmware does.
 
-**Space.** The arena is `$E100-$FEFF`, 7,680 bytes. `nsc.drv` is not resident:
+**Space.** The arena is `$E200-$FEFF`, 7,424 bytes. `nsc.drv` is not resident:
 it asks nothing of the card once it has run (its image is overwritten by the next
 file or left to be). `__init` has **3 bytes free** below `$B400`: its code and
 strings are 3,069 of 3,072 bytes, after the BSS moved out into the io_buffer

@@ -31,7 +31,7 @@ assert not idx, 'indexed access to $C0xx in the utility: %s' % idx
 # data byte cannot be mistaken for an opcode.
 da65 = shutil.which('da65')
 if da65:
-    out = subprocess.run([da65, '--cpu', '65C02', '-S', '0xE100', '--start-addr', '0xE100',
+    out = subprocess.run([da65, '--cpu', '65C02', '-S', '0xE200', '--start-addr', '0xE200',
                           driver], capture_output=True, text=True)
     lines = [l for l in out.stdout.splitlines() if re.search(r'\$C0[89A-F][0-9A-F]\s*,\s*[XYxy]', l)]
     assert not lines, 'indexed I/O in the driver: %s' % lines[:3]

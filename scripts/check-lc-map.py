@@ -59,7 +59,14 @@ direct_top = re.search(r'^DRV_TOP\s*=\s*\$([0-9A-Fa-f]+)', direct, re.M)
 errs = []
 if lc_at != lc_cfg:
     errs.append('copyin.cfg starts at $%04X, the kernel says COPYIN_LC is $%04X' % (lc_cfg, lc_at))
-copyin_end = (lc_at & 0xFF00) + 0x100               # __init copies the whole page
+bulk_inc = (ROOT / 'os/maux/direct/bulkio.inc').read_text()
+bulk_cfg = (ROOT / 'os/maux/direct/bulkio.cfg').read_text()
+bulk_at = int(re.search(r'start = \$([0-9A-Fa-f]+)', bulk_cfg)[1], 16)
+if bulk_at != lc_at + 0x100 or num(bulk_inc, 'BULK_IRQ', 'bulkio.inc') != bulk_at:
+    errs.append('bulk I/O does not start at the second staged LC page')
+if num(bulk_inc, 'BULK_VFS', 'bulkio.inc') != bulk_at + 3:
+    errs.append('bulk VFS entry is not the second jump in the bulk I/O page')
+copyin_end = bulk_at + 0x100               # __init copies the whole page
 if not 0 < lc_len <= 0x100:
     errs.append('LC_LEN %d does not fit the page copy_lc moves' % lc_len)
 if drv_page != drv_base or drv_cfg != drv_base:

@@ -11,7 +11,8 @@ static uint8_t ram[65536], chip[32768], mode, arhi, arlo;
 static int card_slot, bad_io, c3_access, checks, failures, hold_command, cogs3;
 static unsigned slot_writes[8];
 static unsigned inject_at, max_masked, last_ticks, ar_writes, dat_ops;
-static bool decimal_enabled;
+static bool decimal_enabled, contend;
+static uint16_t g_init, g_entry, g_mb;
 static uint16_t txread, rxwrite, rxread;
 static VrEmu6502 *cpu;
 static uint16_t word(unsigned a) { return (uint16_t)(chip[a] << 8 | chip[a+1]); }
@@ -101,6 +102,17 @@ static bool call(uint16_t addr, uint8_t op, bool irq_enabled) {
         0x7A,0xFA,0x68,0x40        /* PLY, PLX, PLA, RTI */
     };
     memcpy(ram+0x400,isr,sizeof isr);
+    if (contend) {
+        /* An IRQ caller tries STATUS while the interrupted SEND owns the
+         * indirect pointer. Store returned carry in $71. */
+        const uint8_t nested[] = {
+            0xA9,6,0x20,(uint8_t)g_entry,(uint8_t)(g_entry>>8),
+            0xA9,0,0x69,0,0x85,0x71,
+            0x7A,0xFA,0x68,0x40
+        };
+        memcpy(ram+0x405,nested,sizeof nested);
+        ram[0x71]=0;
+    }
     ram[0xFFFE]=0; ram[0xFFFF]=4; ram[0x70]=0;
     memcpy(ram+0x300,stub,sizeof stub);
     vrEmu6502Reset(cpu);
@@ -136,7 +148,6 @@ static void reset_chip(void) {
 #define STREAM_SEND_MAX 5600
 #define STREAM_RECV_MAX 6100
 #endif
-static uint16_t g_init, g_entry, g_mb;
 static uint8_t snap[sizeof chip];
 static unsigned rsn(void) { return ram[g_mb+42]; }
 static void place(unsigned off) {
@@ -392,6 +403,22 @@ static void extra_tests(void) {
     }
     checkf(fired>150, "the interrupt really did arrive during the transfers (%u)", fired);
 
+    /* Interrupt a live wrapped ring transaction with a second entry. */
+    setup(2); place(0x7F0);
+    memcpy(ram+0x2000,big,255); setbuffer_(0x2000,255);
+    inject_at=1200; contend=true; ar_writes=0;
+    bool sent=call(g_entry,4,true);
+    unsigned contested_writes=ar_writes;
+    checkf(sent && ram[0x70]==1 && ram[0x71]==1, "nested STATUS is refused during SEND");
+    contend=false; inject_at=0;
+    setbuffer_(BUF,255);
+    checkf(call(g_entry,5,true) && !memcmp(ram+BUF,big,255),
+           "all 255 bytes survive the competing pointer access");
+    setup(2); place(0x7F0); setbuffer_(0x2000,255); ar_writes=0;
+    checkf(call(g_entry,4,true) && ar_writes==contested_writes,
+           "competitor caused zero extra address writes (%u vs %u)",
+           contested_writes, ar_writes);
+
     /* cost: one address setting per ring segment, then the data port alone */
     setup(2); place(0x100);
     for (i=0;i<255;i++) ram[0x2000+i]=(uint8_t)i;
@@ -412,10 +439,10 @@ int main(int argc, char **argv) {
     FILE *f; size_t n; uint16_t init, entry, mb;
     static const uint8_t profile[]={10,42,0,1,255,255,255,0,2,0xA2,0x2E,0x19,0x83,1,10,42,0,2};
     if (argc!=2 || !(f=fopen(argv[1],"rb"))) return 2;
-    n=fread(ram+0xE100,1,0x1E00,f); fclose(f);
-    if(n<40 || memcmp(ram+0xE100,"A2DV",4)) return 2;
-    init=ram[0xE10C]|ram[0xE10D]<<8; entry=ram[0xE10E]|ram[0xE10F]<<8;
-    mb=ram[0xE118]|ram[0xE119]<<8;
+    n=fread(ram+0xE200,1,0x1D00,f); fclose(f);
+    if(n<40 || memcmp(ram+0xE200,"A2DV",4)) return 2;
+    init=ram[0xE20C]|ram[0xE20D]<<8; entry=ram[0xE20E]|ram[0xE20F]<<8;
+    mb=ram[0xE218]|ram[0xE219]<<8;
     cpu=vrEmu6502New(CPU_W65C02,readmem,writemem);
     if(!cpu) return 2;
     g_init=init; g_entry=entry; g_mb=mb;

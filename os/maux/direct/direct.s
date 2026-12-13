@@ -11,6 +11,7 @@
         .setcpu "65C02"
         .include "vfsp1.inc"
         .include "spblk.inc"
+        .include "bulkio.inc"
         .include "kbind.inc"            ; generated from the kernel listing
 
         .import vfs_call, vfs_p1_install, vfs_cur_bank, sp_vfs_unit
@@ -329,7 +330,7 @@ init:
 
         lda #>LC_STAGE
         ldy #>K_COPYIN_LC
-        ldx #1
+        ldx #2
         jsr lc_copy
         jsr global_page
         jsr vectors
@@ -400,9 +401,8 @@ global_page:
 ; KSEG and LSEG2 to language-card bank 2 (the kernel's LCBANK1_RAM), and COPYIN_LC (A2-909,
 ; the long copy of COPYIN_ENTRY) to the card's common half, before anything calls COPYIN_ENTRY
 ; with the card reading RAM. COPYIN_LC is staged at $0A00 by a segment of its own (A2-933; free
-; until the kernel runs and not the SmartPort's $0800 buffer) and is one page here: its 192
-; bytes, and 64 of whatever follows them, into $E000-$E0FF, which the driver arena (from
-; $E100) leaves alone. lc_copy: X pages from page A to page Y of the card.
+; until the kernel runs and outside the SmartPort buffer). Its page and
+; the bulk I/O page go to $E000-$E1FF, below the driver arena. lc_copy: X pages from page A to page Y of the card.
         .assert (<KSEG_STAGE | <KSEG_DEST | <LC_STAGE | <K_COPYIN_LC | <LSEG2_STAGE | <LSEG2_DEST) = 0, error, "the copy keeps page-aligned addresses"
 lc_copy:
         stz MLIPTR
@@ -444,23 +444,24 @@ cell_ptr:
 ; IRQs reach the kernel's shim from ROM ($03FE) or from the card ($FFFE);
 ; Ctrl-Reset reboots.
 vectors:
-        lda $03FE               ; kept for dv_restore
-        sta dv_vec
-        lda $03FF
-        sta dv_vec+1
         bit $C083
         bit $C083
-        lda $FFFE
-        sta dv_vec+2
-        lda $FFFF
-        sta dv_vec+3
+        ldx #1
+:       lda $03FE,x             ; kept for dv_restore
+        sta dv_vec,x
+        lda $FFFE,x
+        sta dv_vec+2,x
+        dex
+        bpl :-
         lda #$60                ; RTS where ProDOS left one: card firmware
         sta $FF58               ; calls it to find its slot, and ROM is out
-        lda #<K_MAIN_IRQ_SHIM
+        lda #<BULK_IRQ
         sta $FFFE
+        lda #>BULK_IRQ
+        sta $FFFF
+        lda #<K_MAIN_IRQ_SHIM
         sta $03FE
         lda #>K_MAIN_IRQ_SHIM
-        sta $FFFF
         sta $03FF
         bit $C082
         lda #<dv_reboot
@@ -862,7 +863,7 @@ shell:
 ; runs. Only the first directory block (12 files) is looked at. A file named in
 ; a nodrv= word of the command line (nodrv=nsc, nodrv=all) is not opened.
 ; What happened goes in drvlog, which bootmsg copies into the boot log.
-DRV_PAGE    = $E1               ; the first page of the arena, above COPYIN_LC ($E000-$E0BF);
+DRV_PAGE    = $E2               ; the first page of the arena, above COPYIN_LC ($E000-$E0BF);
                                 ; it ends at $FF00
 DRV_HDR     = 24
 LOGMAX      = 200

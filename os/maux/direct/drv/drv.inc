@@ -1,7 +1,7 @@
 ; drv.inc -- the layout of a boot-time micro-driver, /lib/drv/NAME.drv (A2-929).
 ;
 ; A .drv file is a flat image linked for an address in the language card's
-; free high RAM ($E100-$FEFF) and starts with the 24-byte header below. __init
+; free high RAM ($E200-$FEFF) and starts with the 24-byte header below. __init
 ; (os/maux/direct/direct.s) reads /lib/drv at boot, checks each header, copies
 ; the image to its link address and calls its init with the card read- and
 ; write-enabled. See "Micro-drivers" in os/maux/direct/README.md for the
@@ -19,7 +19,7 @@
 ;   +16  name       8 bytes, NUL padded (the file's name before ".drv")
 DRV_HDRLEN    = 24
 DRV_VERSION   = 1
-DRV_BASE      = $E100                   ; the arena: $E100-$FEFF ($E000-$E0BF is COPYIN_LC)
+DRV_BASE      = $E200                   ; the arena: $E200-$FEFF ($E000-$E0BF is COPYIN_LC)
 DRV_TOP       = $FF00
 
 DRVF_RESIDENT = $01

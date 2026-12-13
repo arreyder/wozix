@@ -132,9 +132,9 @@ def bank59(sym):
     # Bind the disassembly to the loaded image. Keep the only mapping
     # transitions in the separately reviewed page-one template.
     image = (OBJ / 'b59.bin').read_bytes()
-    template = bytes.fromhex('8d02c0 8d04c0 201f10 a03b 8c73c0 206501 a03b 8c73c0 '
-                             '8d03c0 8d05c0 60 7c4001 8d03c0 8d05c0 200002 8d02c0 8d04c0 60')
-    require(image[8:56] == template == (OBJ / 'p1code.bin').read_bytes(), 'page-one bank flips')
+    template = bytes.fromhex('8d02c0 8d04c0 201f10 a03b 8c73c0 207801 a03b 8c73c0 '
+                             '8d03c0 8d05c0 60 7c4001 8d03c0 8d05c0 200002 8d02c0 8d04c0 60 2c12c0 10e8 4c03e1')
+    require(image[8:64] == template == (OBJ / 'p1code.bin').read_bytes(), 'page-one bank flips')
     res = (OBJ / 'direct.res').read_bytes()
     labels = {n: int(a, 16) for a, n in re.findall(r'al (\w+) \.(\w+)', (OBJ / 'direct.lbl').read_text())}
     pc = labels['vfs_call'] - 0x1000

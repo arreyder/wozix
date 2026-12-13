@@ -1,6 +1,7 @@
 ; W5100 indirect-bus driver, linked in shared LC RAM. See w5100-abi.md.
         .setcpu "65C02"
         .include "drv.inc"
+        .include "../bulkio.inc"
 
 ; Why a call fails (mailbox reason byte; 0 after a success)
 R_ABSENT  = 1                   ; no W5100 was found at boot
@@ -14,7 +15,7 @@ R_REFUSED = 7                   ; a receive that stays pending: too big for the 
         .include "sock.inc"
 
 SK_SOCKETS = 4
-SK_CAP     = 512                ; bytes one call moves: bounds the time interrupts stay off
+SK_CAP     = 512                ; bytes one call moves: bounds time to the next syscall exit
 
 SKF_WASUP = $01                 ; the socket has been connected
 SKF_PEND  = $02                 ; a SEND is not yet acknowledged
@@ -206,8 +207,18 @@ writereg:
 ; ownership. No zero page is borrowed; IRQs retain their incoming state.
 ; Result A=0/C clear on success, A=1/C set on an error or timeout, and the
 ; mailbox's reason byte says which.
-entry:  sta operation
+entry:  php
+        sei
+        ldx sk_busy
+        beq :+
+        plp
+        lda #1
+        sec
+        rts
+:       inc sk_busy
+        plp                     ; keep the diagnostic caller's IRQ policy
         php
+        sta operation
         cld
         ldx #4                  ; the mailbox's operations are socket 0's
         stx sockpage
@@ -267,9 +278,9 @@ entry:  sta operation
 @finish:
         lda #0
         adc #0                  ; carry from operation becomes 0/1
-        sta err
+        stz sk_busy
         plp                     ; restore caller's I and decimal flags
-        lda err
+        cmp #0
         beq @ok
         sec
         rts
@@ -761,9 +772,18 @@ socket_drop:
 ; A = the error byte.
 sk_entry:
         php
+        sei
+        ldy sk_busy
+        beq :+
+        plp
+        lda #SKE_AGAIN
+        sec
+        rts
+:       inc sk_busy
         cld
         sta sk_op
         stx sk_n
+        cli                     ; main IRQs service devices and defer task switches
         lda mailbox
         beq @nochip
         lda #3                  ; indirect bus with auto-increment
@@ -788,7 +808,8 @@ sk_entry:
 @inval: lda #SKE_INVAL
         bra @fail
 @nochip: lda #SKE_IO
-@fail:  plp
+@fail:  stz sk_busy
+        plp
         sec
         rts
 @server: cpx #2*SK_SOCKETS
@@ -824,6 +845,7 @@ sk_entry:
         bra @done
 @close: jsr sk_close
 @done:  bcs @fail
+        stz sk_busy
         plp
         clc
         rts
@@ -1369,9 +1391,11 @@ sk_fill:
 @more:  jsr sk_chunk
         beq @done
         jsr sk_map
-        sta $C005               ; RAMWRT aux
+        lda #BULK_WRITE_AUX
+        sta BULK_MODE
+        sta $C005
+        cli
         jsr rx_copy
-        sta $C004
         jsr sk_unmap
         clc
         lda dst
@@ -1404,13 +1428,20 @@ sk_chunk:
 
 ; The caller's bank for the burst. 80STORE off: with it on, RAMRD and RAMWRT do not govern
 ; the text and hi-res pages.
-sk_map: lda $C018
+sk_map: sei
+        lda $C018
         sta sk_80
         sta $C000
         lda SK_BANK
+        sta BULK_BANK
         sta $C073
         rts
 sk_unmap:
+        sei
+        sta $C002
+        sta $C004
+        stz BULK_MODE
+        cli
         bit sk_80
         bpl :+
         sta $C001
@@ -1504,9 +1535,11 @@ sk_write:
 @more:  jsr sk_chunk
         beq @send
         jsr sk_map
-        sta $C003               ; RAMRD aux: this code is in the card, which it does not move
+        lda #BULK_READ_AUX
+        sta BULK_MODE
+        sta $C003
+        cli
         jsr tx_copy
-        sta $C002
         jsr sk_unmap
         clc
         lda buffer
@@ -1594,7 +1627,6 @@ scan:   .byte 0
 ah:     .byte 0
 al:     .byte 0
 operation: .byte 0
-err:    .byte 0
 hi1:    .byte 0
 lo1:    .byte 0
 ptrhi:  .byte 0
@@ -1619,6 +1651,7 @@ socket_state: .byte 0           ; opcode 6: Sn_SR
 socket_irq:   .byte 0           ; opcode 6: Sn_IR
 reason: .byte 0                 ; why the last call failed (R_*), 0 after a success
 sockpage: .byte 4               ; the register page of the socket in hand
+sk_busy: .byte 0                ; shared indirect bus and driver scratch
 sk_op:  .byte 0
 sk_n:   .byte 0
 sk_pick: .byte 0

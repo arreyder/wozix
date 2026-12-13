@@ -72,7 +72,7 @@ def put(disk, name, blob):
     a2m_ok('put', disk, drv_file(name, blob), '/lib/drv/' + name, '--mode', '0644')
 
 
-def header(load=0xE100, size=None, init=None, flags=0, typ=0, magic=b'A2DV', ver=1,
+def header(load=0xE200, size=None, init=None, flags=0, typ=0, magic=b'A2DV', ver=1,
           name=b'x', body=b''):
     """A .drv file: the 24-byte header and a body."""
     total = 24 + len(body)
@@ -187,8 +187,8 @@ check(n.get('pattern') == 64 and n.get('data') == 64 and n.get('miss') == 0,
       'the chip saw its 64 pattern bits, answered 64 data bits, missed none', [n])
 check(n.get('irqopen') == 0, 'interrupts were masked at every access to the chip', [n])
 check(n.get('c3rom') == 0 and n.get('cxrom') == 0, 'SLOTC3ROM and INTCXROM as they were', [n])
-check(r['lc'][0x100:0x118] == open(os.path.join(ROOT, 'build/workstation/drv/nsc.drv'), 'rb').read()[:24],
-      'nsc.drv was copied to $E100 in the language card (header intact)')
+check(r['lc'][0x200:0x218] == open(os.path.join(ROOT, 'build/workstation/drv/nsc.drv'), 'rb').read()[:24],
+      'nsc.drv was copied to $E200 in the language card (header intact)')
 
 r = boot('nsc12', nsc='2026-07-04 22:15:10', h12=True, steps=['date'])
 check(r['drv'] == ['[ OK ] Driver nsc: No-Slot Clock 2026-07-04 22:15:10'] and
@@ -207,7 +207,7 @@ check(r['drv'] == ['[ OK ] Driver nsc: no clock found'],
       'no chip: the boot log says so and boots on', r['log'])
 check(any('no valid clock reading' in l for l in r['screen']) and mtime_of(r['save'], '/var/log/dmesg') == 0,
       'no chip: the clock is not set (date has no reading, files have time 0)', r['screen'])
-check(r['lc'][0x100:0x118] == open(os.path.join(ROOT, 'build/workstation/drv/nsc.drv'), 'rb').read()[:24],
+check(r['lc'][0x200:0x218] == open(os.path.join(ROOT, 'build/workstation/drv/nsc.drv'), 'rb').read()[:24],
       'no chip: the driver still ran (its image is in the card)')
 
 disk_after = None
@@ -234,7 +234,7 @@ for label, cmd, loaded in (
     else:
         check(r['drv'] == ['[ OK ] Driver nsc: off'] and n.get('data') == 0 and n.get('pattern') == 0,
               '"%s": nsc is not opened, the chip is never read' % cmd, [r['drv'], n])
-        check(r['lc'][0x100:0x118] != open(os.path.join(ROOT, 'build/workstation/drv/nsc.drv'), 'rb').read()[:24],
+        check(r['lc'][0x200:0x218] != open(os.path.join(ROOT, 'build/workstation/drv/nsc.drv'), 'rb').read()[:24],
               '"%s": and nothing is copied to the card' % cmd)
 # quiet hides the boot messages on the screen, not the log; a2boot does not call nodrv= a typo
 r = boot('nodrv_typo', cmdline='nodrv=nsc')
@@ -264,12 +264,12 @@ def refused(label, files, codes):
 r = refused('bad1', [('bm.drv', header(magic=b'A2DX', body=good_body)),
                      ('bv.drv', header(ver=2, body=good_body)),
                      ('bt.drv', b'A2DV\x01\0\0\0')], [2, 2, 2])
-check(r['lc'][0x100:0x104] != b'A2DX', 'bad magic: not copied to the card')
+check(r['lc'][0x200:0x204] != b'A2DX', 'bad magic: not copied to the card')
 refused('bad2', [('bs.drv', header(size=600, body=good_body)),
                  ('bl.drv', header(load=0xD000, body=good_body)),
                  ('bh.drv', header(load=0xFE00, size=1000, init=0xFE18, body=good_body[:40]))],
         [3, 1, 1])
-refused('bad3', [('ba.drv', header(load=0xE180, body=good_body)),
+refused('bad3', [('ba.drv', header(load=0xE280, body=good_body)),
                  ('bi.drv', header(init=0xE500, body=good_body)),
                  ('bz.drv', header(size=0, body=good_body))], [2, 2, 2])
 os.makedirs(os.path.join(W, 'x'), exist_ok=True)
@@ -281,7 +281,8 @@ def mk_dir_and_empty(disk):
     put(disk, 'bw.drv', header(size=0x3000, body=good_body))
 
 
-refused('bad6', [('bc.drv', header(load=0xE000, body=good_body))], [1])   # on top of COPYIN_LC
+refused('bad6', [('bc.drv', header(load=0xE000, body=good_body)),
+                 ('bu.drv', header(load=0xE100, body=good_body))], [1, 1])  # resident LC pages
 refused('bad5', [('bx.drv', header(size=0xFFFF, body=good_body))], [2])   # 256 pages: wraps to 0
 r = boot('bad4', mutate=mk_dir_and_empty, nsc='2026-12-12 14:03:05')
 want = ['[FAIL] Driver be: refused 4', '[FAIL] Driver bw: refused 1',
@@ -292,10 +293,10 @@ check(any('No-Slot Clock 2026-12-12 14:03:05' in l for l in r['drv']), 'bad4: ns
 
 print('the loader: what stays and what goes')
 files = {
-    'a1.drv': assemble('a1', 0xE100, 0, 0, 'one'),
-    'b1.drv': assemble('b1', 0xE100, 1, 0, 'stays'),
-    'c1.drv': assemble('c1', 0xE100, 1, 0, 'overlaps'),
-    'd1.drv': assemble('d1', 0xE200, 1, 0, 'above'),
+    'a1.drv': assemble('a1', 0xE200, 0, 0, 'one'),
+    'b1.drv': assemble('b1', 0xE200, 1, 0, 'stays'),
+    'c1.drv': assemble('c1', 0xE200, 1, 0, 'overlaps'),
+    'd1.drv': assemble('d1', 0xE300, 1, 0, 'above'),
     'e1.drv': assemble('e1', 0xE400, 0, 0, 'it failed', fail=True),
 }
 
@@ -313,16 +314,16 @@ check([l for l in r['drv'] if 'nsc' not in l] == want, 'one-shot, resident, an o
 check(any('No-Slot Clock' in l for l in r['drv']), 'nsc, the first entry, loaded too', r['drv'])
 b = files['b1.drv']
 at_count = len(b) - len(b'stays\0') - 1             # init counts in its own image
-check(r['lc'][0x100:0x100 + at_count] == b[:at_count], 'the resident driver is in the card at its address')
+check(r['lc'][0x200:0x200 + at_count] == b[:at_count], 'the resident driver is in the card at its address')
 d = files['d1.drv']
 at_d = len(d) - len(b'above\0') - 1
-check(r['lc'][0x200:0x200 + at_d] == d[:at_d], 'and a second one above it')
+check(r['lc'][0x300:0x300 + at_d] == d[:at_d], 'and a second one above it')
 # b_res ran and counted in its own image
-check(r['lc'][0x100 + at_count] == 1 and r['lc'][0x200 + at_d] == 1,
+check(r['lc'][0x200 + at_count] == 1 and r['lc'][0x300 + at_d] == 1,
       'init ran with the card writable (a counter in its own image is 1)')
 
 print('the loader: an RTC driver that is not the nsc')
-fake = assemble('r1', 0xE100, 0, 1, 'fake clock', secs=999999900)
+fake = assemble('r1', 0xE200, 0, 1, 'fake clock', secs=999999900)
 r = boot('rtc', mutate=lambda disk: put(disk, 'r1.drv', fake), steps=['date'])
 check(any('Driver r1: fake clock' in l for l in r['drv']), 'an RTC driver logs its own text', r['drv'])
 check(any(l.strip() == '2001-09-09 01:45' for l in r['screen']),
@@ -330,7 +331,7 @@ check(any(l.strip() == '2001-09-09 01:45' for l in r['screen']),
 r = boot('rtc2', mutate=lambda disk: put(disk, 'r1.drv', fake), nsc='2026-12-12 14:03:05', steps=['date'])
 check(any(l.strip() == '2001-09-09 01:45' for l in r['screen']),
       'with the nsc as well, the later one in the directory (r1, after nsc) has the last word', r['screen'])
-none = assemble('r0', 0xE100, 0, 1, 'zero secs', secs=0)
+none = assemble('r0', 0xE200, 0, 1, 'zero secs', secs=0)
 r = boot('rtc0', mutate=lambda disk: put(disk, 'r0.drv', none), steps=['date'])
 check(any('no valid clock reading' in l for l in r['screen']), 'an RTC driver with 0 seconds leaves the clock unset', r['screen'])
 
@@ -348,7 +349,7 @@ def twelve(disk):
     nsc = a2m_ok('cat', disk, '/lib/drv/nsc.drv')
     a2m_ok('rm', disk, '/lib/drv/nsc.drv')
     for i in range(12):
-        put(disk, 'a%02d.drv' % i, assemble('t%02d' % i, 0xE100, 0, 0, ''))
+        put(disk, 'a%02d.drv' % i, assemble('t%02d' % i, 0xE200, 0, 0, ''))
     put(disk, 'nsc.drv', nsc)
 
 

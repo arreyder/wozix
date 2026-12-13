@@ -13,6 +13,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <ksock.h>
+#include <maux.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -495,6 +496,54 @@ static void tx(unsigned total, int broker)
     printf("moved %u\n", total - left);
 }
 
+static void bulk_irq_test(void)
+{
+    /* Divisor zero, 8N1. The simulator injects one byte already in flight
+     * into each SmartPort↔VFS and W5100↔user transfer direction. */
+    unsigned char parm[6] = {0, 0x10, 16};
+    unsigned n, seen = 0;
+    int fd, ser;
+
+    if (maux_syscall_a(28, parm) & 0x100)
+        exit(1);
+    ser = open("/dev/ttya0", O_RDONLY | O_NONBLOCK);
+    if (ser < 0)
+        exit(1);
+    MARK(3);
+    for (n = 0; n < 512; ++n)
+        buf[n] = pattern(n);
+    fd = open("/tmp/bi", O_CREAT | O_TRUNC | O_RDWR, 0600);
+    if (fd < 0)
+        exit(1);
+    ok(write(fd, buf, 512) == 512, "disk write");
+    close(fd);
+    fd = open("/tmp/bi", O_RDONLY);
+    if (fd < 0)
+        exit(1);
+    ok(read(fd, buf + 512, 512) == 512 && !memcmp(buf, buf + 512, 512), "disk read");
+    close(fd);
+
+    fd = connected(7);
+    if (fd < 0)
+        exit(1);
+    ok(write_all(fd, buf, 512) == 0, "chip write");
+    for (n = 0; n < 512;) {
+        int k = read(fd, buf + 512 + n, 512 - n);
+        if (k <= 0)
+            break;
+        n += (unsigned)k;
+    }
+    ok(n == 512 && !memcmp(buf, buf + 512, 512), "chip read");
+    close(fd);
+
+    ok(read(ser, buf, 6) == 6, "six SSC bytes");
+    for (n = 0; n < 6; ++n)
+        if (buf[n] >= 0xA0 && buf[n] <= 0xA5)
+            seen |= 1u << (buf[n] - 0xA0);
+    ok(seen == 63, "one SSC byte per transfer direction");
+    close(ser);
+}
+
 int main(int argc, char **argv)
 {
     unsigned n = argc > 2 ? (unsigned)atoi(argv[2]) : 4096;
@@ -507,6 +556,8 @@ int main(int argc, char **argv)
         t_send();
         t_udp();
         t_limits();
+    } else if (!strcmp(what, "bulkirq")) {
+        bulk_irq_test();
     } else if (!strcmp(what, "server")) {
         t_listen();
         t_listeners();

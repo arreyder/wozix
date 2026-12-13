@@ -1,0 +1,67 @@
+--- a/os/maux/vfs/p1code.s
++++ b/os/maux/vfs/p1code.s
+@@ -23,7 +23,7 @@
+         jsr VFS_IRQ_GAP         ; select process bank and protect copy cells
+         ldy #RW_VFS_BANK        ; a gap interrupt may have moved $C073
+         sty RWBANK
+-        jsr p1_jmp
++        jsr p1_dispatch
+         ldy #RW_VFS_BANK        ; the Main routine may have opened its
+         sty RWBANK              ; own interrupt window
+         sta RAMRDON             ; back to Bank 59
+@@ -39,4 +39,10 @@
+         sta RAMRDOFF
+         sta RAMWRTOFF
+         rts
++p1_dispatch:
++        bit $C012               ; use the masked primitives when ROM is visible
++        bpl p1_jmp
++        jmp BULK_VFS
++        .include "bulkio.inc"
++
+ .assert * - p1_start = P1_CODE_LEN, error, "P1_CODE_LEN out of date"
+--- a/os/maux/vfs/p1code.cfg
++++ b/os/maux/vfs/p1code.cfg
+@@ -1,7 +1,7 @@
+-# ld65 config: A2-568 page-1 code template as a raw 48-byte binary,
++# ld65 config: A2-568 page-1 code template as a raw 56-byte binary,
+ # assembled for its run address P1_CODE = $0148.
+ MEMORY {
+-    P1: file = %O, start = $0148, size = $0030;
++    P1: file = %O, start = $0148, size = $0038;
+ }
+ SEGMENTS {
+     P1CODE: load = P1, type = ro;
+--- a/os/maux/vfs/vfsp1.inc
++++ b/os/maux/vfs/vfsp1.inc
+@@ -10,7 +10,7 @@
+ ;   $0140-$0147  P1_VTAB      4 Main-routine vectors (installed at boot)
+ ;   $0148-$0167  P1_MAINCALL  Bank-59 context -> Main routine -> back
+ ;   $0168-$0177  P1_AUXCALL   Main context -> JSR $0200 in Bank 59 -> back
+-;   $0178-$017F  spare (8 B); kernel stack floor stays at $0180
++;   $0178-$017F  LC bulk dispatch; kernel stack floor stays at $0180
+ ; COPYOUT_ENTRY moves out of page 1 into the flat image: it only flips
+ ; RAMWRT, and RAMWRT never affects instruction fetch.
+ ;
+@@ -20,7 +20,7 @@
+ ;              A/X/C from the Main routine come back unchanged; Y clobbered.
+ ; P1_AUXCALL   from Main context with $C073 = 59 already: flip to aux,
+ ;              JSR $0200, flip to Main, RTS. A/X/Y/flags pass through.
+-; The 48 code bytes ship inside the Bank-59 image at BANK59_P1TPL and are
++; The 56 code bytes ship inside the Bank-59 image at BANK59_P1TPL and are
+ ; copied to $0148 at boot with one COPYIN call (vfs_p1_install), so they
+ ; cost no flat bytes; only the 8-byte vector table comes from the flat
+ ; image (it holds flat addresses).
+@@ -34,9 +34,9 @@
+ P1_GAP_CALL  = P1_MAINCALL + 6   ; after the two absolute Main switches
+ VFS_IRQ_GAP  = $101F             ; shared VRES entry
+ P1_AUXCALL   = P1_BASE + 8 + 32
+-P1_CODE      = P1_MAINCALL       ; 48 B of code (MAINCALL + AUXCALL)
+-P1_CODE_LEN  = 48
+-P1_LEN       = 56                ; vector table + code
++P1_CODE      = P1_MAINCALL       ; 56 B of code and dispatch
++P1_CODE_LEN  = 56
++P1_LEN       = 64                ; vector table + code
+ 
+ P1X_COPYIN   = 0
+ P1X_COPYOUT  = 2
