@@ -49,6 +49,9 @@ gcc -std=gnu99 -O2 -DVR_EMU_6502_STATIC -I "$VR" -o "$W/sim" \
 timeout 2400 python3 -I -B scripts/check-direct-workstation.py "$W/sim" \
     "$W/sp.bin" "$W" "$W/ws.hdv" "$ROOT"
 
+python3 -I -B scripts/check-direct-ssc-burst.py "$W" "$W/ws.hdv" \
+    build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt
+
 # A2-929: the boot-time micro-drivers (/lib/drv): nsc.drv on its own against a
 # DS1216E model, then the loader and the clock through the real boot
 echo "== workstation: micro-drivers =="

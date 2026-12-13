@@ -182,12 +182,24 @@ a target page in `$C0-$CF` and `$D0+`. `COPYIN_ENTRY` (bank to main) lives in th
 
 ## RTS/CTS
 
-On while the SSC is interrupt driven (`SYS_NET` init: PPP, SLIP). RTS drops at
-192 bytes in the 256-byte ring, from the interrupt handler, and rises when a
-read drains it below 64. It is also dropped around each file call, which masks
-interrupts. A byte sent while held raises RTS for that one character (the
-6551 stops its transmitter with RTS high). XON/XOFF still applies to a polled
-port.
+With `SYS_NET` enabled the direct kernel pauses the sender on syscall
+entry and before a timer tick. Filesystem calls keep the enclosing hold.
+The return to user code releases RTS when fewer than 16 bytes remain in
+the 256-byte ring. This leaves room for incoming data during a reply,
+since the 6551 needs RTS asserted to transmit. TX stays enabled across
+a write and samples RX while waiting for TDRE and the last character.
+A STATUS read acknowledges IRQ, so the poll also handles RDRF without
+IRQ. The polled terminal path keeps its 192/64 XOFF/XON thresholds.
+On the SSC, netd processes up to 128 bytes between polls and uses
+the rest of its existing buffer to absorb input during replies. With
+buffered input pending it polls against the current tick.
+
+`scripts/check-direct-serial.py` exercises the linked routines in a2emu65.
+The workstation suite runs `scripts/check-direct-ssc-burst.py` against
+netd and pppnetd with a one-byte receiver, an RTS-aware 9600 8N1 peer
+and one character allowed to finish after a pause. It checks both loss
+counters and the sequenced, checksummed replies. This HOST model assumes
+the peer honors RTS and does not model physical adapters or MAME timing.
 
 ## Users and permissions (A2-893)
 

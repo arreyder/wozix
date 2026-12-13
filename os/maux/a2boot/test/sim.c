@@ -17,6 +17,7 @@
  *     --unit2 FILE      a second, read-only SmartPort disk (up to 16 MiB)
  *     --ssc FILE        a Super Serial Card in slot 2: what is sent goes to
  *                       FILE; COMMAND and CONTROL are printed (STATE line)
+ *     --ssc-wire FILE DELAY  9600 8N1 peer, DELAY cycles after RX IRQ enabled
  *     --ssc-in WHEN BYTES  (up to 8) send BYTES to the SSC's receiver when WHEN
  *                       shows on the screen, or +N cycles after the last
  *                       input to it; \r \n \e \t \b \xHH as for --on, and
@@ -136,6 +137,14 @@ static FILE *blklog;                    /* --blocks FILE: "r|w block" per card c
 static unsigned long block_cycles;      /* --block-cycles N: what a card call costs */
 static unsigned long long card_cycles;  /* ... added up, not run */
 static uint8_t ssc_cmd, ssc_ctl;
+/* Optional 6551 model. A character already shifting finishes after RTS
+ * changes. A STATUS read clears the IRQ latch, DATA empties the receiver. */
+#define SSC_CHAR 1063u             /* 10 bits at 9600 baud, 1.020484 MHz */
+static FILE *wire;
+static unsigned long long start_rx, end_rx, tx_ready, tx_end;
+static unsigned delay_rx, arrived, taken, overruns, holds;
+static bool rx_full, rx_irq, rx_over, wire_done;
+static uint8_t rx_byte;
 static uint8_t sscq[256];               /* --ssc-in: what the receiver holds */
 static int ssc_in_fd = -1;              /* --ssc-fd: where more of it comes from */
 static unsigned sscqh, sscqt;
@@ -426,6 +435,18 @@ static uint8_t rd(uint16_t a, bool dbg)
         return dbg ? 0 : d2_io(a);
     if (a < 0xC000)
         return *cell(a, false);
+    if (wire && !dbg && a == 0xC0A9) {
+        uint8_t status = (cycles >= tx_ready ? 0x10 : 0) | (rx_full ? 8 : 0) |
+                         (rx_irq ? 0x80 : 0) | (rx_over ? 4 : 0);
+        rx_irq = false;
+        return status;
+    }
+    if (wire && !dbg && a == 0xC0A8) {
+        if (rx_full)
+            taken++;
+        rx_over = rx_full = false;
+        return rx_byte;
+    }
     if (a == 0xC0A8 && ssc && !dbg)     /* the receiver's data register */
         return sscqh != sscqt ? sscq[sscqh++ % 256] : 0;
     if (a < 0xC100)
@@ -584,8 +605,19 @@ static void wr(uint16_t a, uint8_t v)
         prewrite = 0;
         break;
     case 0xC073: bank = v; break;
-    case 0xC0A8: if (ssc) fputc(v, ssc); break;
-    case 0xC0AA: ssc_cmd = v; break;
+    case 0xC0A8:
+        if (ssc) fputc(v, ssc);
+        if (wire) {
+            /* One byte can wait in the transmit data register behind the shifter. */
+            tx_ready = cycles < tx_end ? tx_end : cycles;
+            tx_end = tx_ready + SSC_CHAR;
+        }
+        break;
+    case 0xC0AA:
+        if (wire && v == 9 && !start_rx) start_rx = cycles + delay_rx;
+        if (wire && ssc_cmd == 9 && v == 1 && arrived && !wire_done) holds++;
+        ssc_cmd = v;
+        break;
     case 0xC0AB: ssc_ctl = v; break;
     default:
         if (a == 0x0C080u + 16u * (unsigned)spslot)
@@ -773,6 +805,10 @@ int main(int argc, char **argv)
             if (!ssc)
                 return 2;
             setvbuf(ssc, NULL, _IONBF, 0);
+        } else if (!strcmp(argv[i], "--ssc-wire") && i + 2 < argc) {
+            wire = fopen(argv[++i], "rb");
+            if (!wire) return 2;
+            delay_rx = strtoul(argv[++i], NULL, 0);
         } else if (!strcmp(argv[i], "--ssc-in") && i + 2 < argc && sscnonk < 8) {
             sscon[sscnonk][0] = argv[++i];
             sscon[sscnonk++][1] = argv[++i];
@@ -999,12 +1035,33 @@ int main(int argc, char **argv)
                 break;
             }
         }
+        if (wire && start_rx && cycles >= start_rx && !wire_done) {
+            if (end_rx && cycles >= end_rx) {
+                int c = fgetc(wire);
+                end_rx = 0;
+                if (c == EOF) wire_done = true;
+                else {
+                    if (rx_full) {
+                        if (++overruns <= 8)
+                            fprintf(stderr, "OVRN byte %u pc=%04x p=%02x cmd=%02x bank=%u\n",
+                                    arrived, vrEmu6502GetPC(cpu), vrEmu6502GetStatus(cpu),
+                                    ssc_cmd, bank);
+                        rx_over = true;
+                    }
+                    rx_byte = (uint8_t)c;
+                    arrived++;
+                    rx_full = true;
+                    rx_irq = (ssc_cmd & 3) == 1;
+                }
+            }
+            if (!end_rx && ssc_cmd == 9) end_rx = cycles + SSC_CHAR;
+        }
         if (via_period) {
             if (!--via_count) {
                 via_count = via_period;
                 via_ifr |= 0x40;
             }
-            *vrEmu6502Int(cpu) = via_ifr & via_ier & 0x40 ? IntRequested
+            *vrEmu6502Int(cpu) = (via_ifr & via_ier & 0x40) || rx_irq ? IntRequested
                                                           : IntCleared;
         }
         if (vrEmu6502GetPC(cpu) == 0xA800 && !lcread)
@@ -1125,6 +1182,10 @@ int main(int argc, char **argv)
                 if (prof[c][i])
                     fprintf(f, "%c %04X %u\n", "kvu"[c], i, prof[c][i]);
         fclose(f);
+    }
+    if (wire) {
+        printf("WIRE arrived=%u taken=%u overruns=%u holds=%u\n", arrived, taken, overruns, holds);
+        fclose(wire);
     }
     if (ssc)
         fclose(ssc);

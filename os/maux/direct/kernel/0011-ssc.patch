@@ -1,0 +1,283 @@
+From: Apple II Lab <apple2-lab@wozix.invalid>
+Subject: [PATCH] Direct kernel: pace SSC input around masked kernel paths
+
+diff --git a/src/kernel/entry.s b/src/kernel/entry.s
+index 3789eca..fbc07b4 100644
+--- a/src/kernel/entry.s
++++ b/src/kernel/entry.s
+@@ -229,6 +229,7 @@ KRN_ENTRY
+             lda   #2
+             jsr   KSTAT_EVTT
+ :kscok
++            jsr   SER_GATE
+             lda   K_CALLNUM
+             beq   :baddisp        ;call# 0 invalid -- FIX (found
+                                   ;by testing): this must be
+@@ -447,6 +448,7 @@ KRN_EXIT
+             lda   K_OUTBANK
+             sta   BANKSEL
+ :samebank
++            jsr   SER_UNGATE
+             ldx   K_CALLER_SP     ;COPYIN_ENTRY clobbers X
+             ;-- FIX (same bug class as the copyin/copyout
+             ;finding, and
+diff --git a/src/kernel/entry2.s b/src/kernel/entry2.s
+index 5e8cc9b..4ce79ae 100644
+--- a/src/kernel/entry2.s
++++ b/src/kernel/entry2.s
+@@ -20,7 +20,8 @@ KRN_IRQ_SVC
+                                   ;resuming a DIFFERENT bank
+                                   ;than -- the one it
+                                   ;interrupted). --
+-KRN_IRQ_SW  lda   K_SWITCH            ;PRC_BRK_TRAP joins here
++KRN_IRQ_SW  jsr   SER_UNGATE
++            lda   K_SWITCH            ;PRC_BRK_TRAP joins here
+             beq   :sameproc
+             stz   K_SWITCH
+             lda   K_TARGETBANK
+@@ -75,6 +76,7 @@ KRN_IRQ_SW  lda   K_SWITCH            ;PRC_BRK_TRAP joins here
+ K_IRQ_CLL_HK
+             jsr   K_SERIRQ_CL ;apple2-lab 0005: the 6551
+             bcs   :mine       ;first; carry = it was the card
++            jsr   SER_GATE
+             jmp   (K_IRQ_HOOK)
+ :mine       rts
+ K_SERIRQ_CL jmp   (K_SERIRQ_V)
+diff --git a/src/kernel/procnet.s b/src/kernel/procnet.s
+index 960e455..8d8d3b5 100644
+--- a/src/kernel/procnet.s
++++ b/src/kernel/procnet.s
+@@ -121,18 +121,9 @@ NET_ISR     lda   NET_ON
+             inc   NET_STATB+3
+ :rd         and   #NET_RDRF
+             beq   :yes              ;DCD/DSR change: just ack
+-            lda   NET_ACIA,x     ;DATA
+-            ldy   SER_BYTES
+-            iny
+-            beq   :drop             ;ring full (255)
+-            sty   SER_BYTES
+-            ldy   SER_WRP
+-            sta   SER_RING,y
+-            inc   SER_WRP
+-            lda   #1
+-            sta   SER_NEW           ;SER_POLL wakes readers
++            jsr   SER_TAKE
+             lda   SER_BYTES
+-            cmp   #SER_HIWATER      ;direct: stop the sender now,
++            cmp   #SER_NETSTOP      ;direct: stop the sender now,
+             bcc   :yes              ;  not at the next tick
+             jsr   SER_HOLD
+ :yes        lda   K_TIMER_MODE
+@@ -143,13 +134,26 @@ NET_ISR     lda   NET_ON
+             bne   :no
+ :onlyser    sec
+             rts
+-:drop       inc   NET_STATB+4
+-            bne   :yes
+-            inc   NET_STATB+5
+-            bra   :yes
+ :no         clc
+             rts
+
++* IRQ and masked TX both consume a full receiver exactly once.
++SER_TAKE
++            lda   NET_ACIA,x     ;DATA
++            ldy   SER_BYTES
++            iny
++            beq   :drop             ;ring full (255)
++            sty   SER_BYTES
++            ldy   SER_WRP
++            sta   SER_RING,y
++            inc   SER_WRP
++            lda   #1
++            sta   SER_NEW           ;SER_POLL wakes readers
++            rts
++:drop       inc   NET_STATB+4
++            bne   :full
++            inc   NET_STATB+5
++:full       rts
+ * SYS_NET parameter block (6 bytes): op, arg, buf(2), r(2).
+ NET_SYSCALL lda   #6
+             jsr   PCPI_CALLPARM
+@@ -221,10 +225,7 @@ NET_SYSCALL lda   #6
+ :flush      lda   SER_WRP
+             sta   SER_RDP
+             stz   SER_BYTES
+-            lda   SER_HELD
+-            beq   :fl1
+-            jsr   SER_FREE
+-:fl1
++* KRN_EXIT resumes hardware flow once the syscall is complete.
+             lda   SER_FLOW
+             beq   :fl0
+             lda   #NET_XON          ;the host was told to pause
+diff --git a/src/kernel/ser.s b/src/kernel/ser.s
+index 37253fa..41d035a 100644
+--- a/src/kernel/ser.s
++++ b/src/kernel/ser.s
+@@ -23,6 +23,7 @@ SER_XON     equ   $11    ;DC1 -- resume (flow control)
+ SER_XOFF    equ   $13    ;DC3 -- pause
+ SER_HIWATER equ   192    ;ring bytes: stop reading, XOFF
+ SER_LOWATER equ   64     ;ring bytes: XON again
++SER_NETSTOP equ   16     ;reserve space for full-duplex replies
+
+ *---------------------------------------------------------------
+ * SER_DETECT -- boot-time slot scan (learning:
+@@ -105,7 +106,6 @@ SER_DETECT
+ SER_POLL
+             lda   SER_PRESENT
+             beq   :done
+-            ldy   #0               ;Y = bytes taken this tick
+ :more       lda   SER_BYTES
+             cmp   #SER_HIWATER
+             bcs   :xoff            ;ring near full: STOP
+@@ -115,15 +115,8 @@ SER_POLL
+             lda   SER_ACIA_PG+1,x   ;STATUS
+             and   #SER_RDRF
+             beq   :took
+-            lda   SER_ACIA_PG,x     ;DATA -- clears RDRF
+-            ldx   SER_WRP
+-            sta   SER_RING,x
+-            inc   SER_WRP
+-            inc   SER_BYTES
+-            iny
+-            bne   :more            ;drain while RDRF: one byte
+-                                  ;per 60 Hz tick would be a
+-                                  ;600-baud ceiling (<=255/tick)
++            jsr   SER_TAKE
++            bra   :more
+ :xoff       lda   NET_ON           ;direct: RTS instead of XOFF
+             beq   :soft            ;  once the port is set up
+             jsr   SER_HOLD
+@@ -136,8 +129,6 @@ SER_POLL
+             sta   SER_FLOW         ;handshake (terminfo `xon`)
+ :took       lda   SER_NEW          ;apple2-lab 0005: bytes the
+             stz   SER_NEW          ;IRQ path queued count too
+-            bne   :wake
+-            cpy   #0
+             beq   :done            ;nothing new: no wake
+ :wake
+             lda   #SER_RD_CHAN
+@@ -159,18 +150,22 @@ SER_POLL
+ SER_TXBYTE  pha
+             lda   SER_HELD         ;RTS high also stops the 6551's
+             beq   :go              ;  transmitter: raise it for
+-            lda   #SER_CMD_ON      ;  this one byte
++            lda   #SER_CMD_ON      ;  the write
+             jsr   SER_CMD
+ :go         jsr   SER_TXWAIT
+-            ldx   SER_BASELO
+             pla
+-            sta   SER_ACIA_PG,x
++            stx   :send+1          ;absolute DATA store: no dummy RX read
++:send       sta   $C0A8
+             lda   SER_HELD
+             beq   :done
++            lda   P_IDX            ;keep TX enabled between bytes of one write
++            inc
++            cmp   P_COUNT
++            bcc   :done
+             jsr   SER_TXWAIT       ;out of the data register, then
+             jsr   SER_CHARTM       ;  out of the shift register
+             lda   #SER_CMD_OFF
+-            jsr   SER_CMD
++            jmp   SER_CMD
+ :done
+             rts
+
+@@ -180,12 +175,22 @@ SER_TXBYTE  pha
+ * documents for the II/II+ with SW2-6 (IRQ forwarding) off
+ * (learning:01M27HT1E4QBBFKGARYWBMMGRE).
+ *---------------------------------------------------------------
+-SER_TXWAIT
+-            ldx   SER_BASELO
+-:wait       lda   SER_ACIA_PG+1,x
++SER_TXWAIT  jsr   SER_SAMPLE
+             and   #SER_TDRE
+-            beq   :wait
++            beq   SER_TXWAIT
+             rts
++* Reading STATUS clears the IRQ latch. During masked TX, move any
++* received byte before polling again, even if TDRE was already set.
++SER_SAMPLE  ldx   SER_BASELO
++            lda   SER_ACIA_PG+1,x
++            bit   #SER_RDRF
++            beq   :done
++            ldy   NET_ON
++            beq   :done
++            pha
++            jsr   SER_TAKE
++            pla
++:done       rts
+
+ *---------------------------------------------------------------
+ * SER_WRITE -- PRC_WRITE's FD_SER0 arm (procmli3.s :isser).
+@@ -293,14 +298,7 @@ SER_READ
+             inc   SER_PTR+1
+ :rnohi      inc   P_IDX
+             bra   :rloop
+-:rdone      lda   SER_HELD
+-            beq   :swflow
+-            lda   SER_BYTES
+-            cmp   #SER_LOWATER
+-            bcs   :noxon
+-            jsr   SER_FREE         ;room again: raise RTS
+-            bra   :noxon
+-:swflow     lda   SER_FLOW
++:rdone      lda   SER_FLOW         ;hardware RTS resumes at KRN_EXIT
+             beq   :noxon
+             lda   SER_BYTES
+             cmp   #SER_LOWATER
+@@ -319,25 +317,27 @@ SER_READ
+ *-- rings' BankCopy-addressed pages (procmli.s/procmli3.s).
+ *-- Hardware flow control (direct kernel, A2-879). RTS follows the
+ *-- receive ring while the port is interrupt driven (NET_ON); the
+-*-- file layer also holds it across disk I/O, which masks IRQs.
++*-- syscall and timer doors hold it across masked work, including MLI.
+ SER_CMD_ON  equ   $09      ;DTR, RX IRQ on, TX IRQ off, RTS low
+ SER_CMD_OFF equ   $01      ;the same with RTS high: stop sending
+ SER_HOLD    lda   #1
+             sta   SER_HELD
+-            lda   #SER_CMD_OFF
+             bra   SER_CMD
+ SER_FREE    stz   SER_HELD
+             lda   #SER_CMD_ON
+ SER_CMD     ldx   SER_BASELO
+-            sta   SER_ACIA_PG+2,x ;COMMAND (a dummy read of it
+-            rts                   ;  has no side effect)
++            inx
++            inx
++            stx   :cmd+1
++:cmd        sta   $C0AA           ;absolute COMMAND store
++            jmp   SER_SAMPLE      ;catch a byte in flight at the gate
+ SER_GATE    lda   NET_ON
+             bne   SER_HOLD
+             rts
+ SER_UNGATE  lda   SER_HELD
+             beq   :no
+             lda   SER_BYTES
+-            cmp   #SER_HIWATER
++            cmp   #SER_NETSTOP
+             bcs   :no
+             bra   SER_FREE
+ :no         rts
+@@ -346,10 +346,16 @@ SER_CHARTM  lda   SER_CTL
+             and   #$0F
+             tax
+             ldy   SER_DLY,x
+-            ldx   #0
+-:in         dex
+-            bne   :in
++:outer      phy
++            jsr   :half
++            jsr   :half
++            ply
+             dey
++            bne   :outer
++            rts
++:half       jsr   SER_SAMPLE
++            ldx   #128
++:in         dex
+             bne   :in
+             rts
+ *-- units of 1280 cycles (1.25 ms) for 10 bits, per 6551 rate code

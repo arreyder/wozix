@@ -20,7 +20,7 @@ CMD, DATA = 0xC0AA, 0xC0A8
 ON, OFF = 0x09, 0x01            # DTR + RX IRQ, RTS low / high
 NAMES = ['NET_ISR', 'SER_POLL', 'SER_GATE', 'SER_UNGATE', 'SER_TXBYTE',
          'SER_BASELO', 'NET_ON', 'SER_PRESENT', 'SER_HELD', 'SER_BYTES',
-         'SER_WRP', 'SER_RDP', 'SER_NEW', 'SER_CTL', 'K_TIMER_MODE']
+         'SER_SAMPLE', 'SER_WRP', 'SER_RDP', 'SER_NEW', 'SER_CTL', 'K_TIMER_MODE']
 
 emu = shutil.which('a2emu65')
 if not emu:
@@ -36,13 +36,13 @@ for n in NAMES:
 
 # (assembly, what the COMMAND register must hold afterwards, or None)
 steps = [
-    ('ldx #191\n:  phx\n   jsr NET_ISR\n   plx\n   dex\n   bne :-', ON,
-     'RTS stays low up to 191 bytes in the ring'),
-    ('jsr NET_ISR', OFF, 'the 192nd byte raises RTS from the interrupt'),
+    ('ldx #15\n:  phx\n   jsr NET_ISR\n   plx\n   dex\n   bne :-', ON,
+     'RTS stays low up to 15 bytes in the ring'),
+    ('jsr NET_ISR', OFF, 'the 16th byte raises RTS from the interrupt'),
     ('jsr SER_UNGATE', OFF, 'a full ring is not released after disk I/O'),
-    ('lda #100\n   sta SER_BYTES\n   jsr SER_UNGATE', ON,
+    ('lda #$10\n   sta $C0A9\n   lda #15\n   sta SER_BYTES\n   jsr SER_UNGATE', ON,
      'a drained ring is'),
-    ('jsr SER_GATE', OFF, 'disk I/O raises RTS'),
+    ('jsr SER_GATE', OFF, 'a masked kernel call raises RTS'),
     ('jsr SER_UNGATE', ON, 'and lowers it again'),
     ('stz NET_ON\n   jsr SER_GATE\n   lda #1\n   sta NET_ON', ON,
      'a polled port is left alone'),
@@ -63,7 +63,15 @@ for i, (asm, _, _) in enumerate(steps):
             '   lda SER_HELD', '   sta RES+16+%d' % i]
     if i == len(steps) - 1:
         src += ['   lda $%04X' % DATA, '   sta RES+32']
-src += ['.export halt', 'halt: jmp halt']
+# TX polling may have cleared IRQ before the receiver was drained.
+# Supply RDRF without bit 7 and verify enqueue across an 8-bit wrap.
+src += ['   stz SER_BYTES', '   lda #$FF', '   sta SER_WRP',
+        '   lda #$18', '   sta $C0A9', '   jsr SER_SAMPLE',
+        '   sta RES+33', '   lda SER_BYTES', '   sta RES+34',
+        '   lda SER_WRP', '   sta RES+35',
+        '   lda #$10', '   sta $C0A9', '   jsr SER_SAMPLE',
+        '   lda SER_BYTES', '   sta RES+36',
+        '.export halt', 'halt: jmp halt']
 
 with tempfile.TemporaryDirectory() as t:
     def path(n):
@@ -101,5 +109,8 @@ for i, (_, want, what) in enumerate(steps):
 ok = res[32] == ord('Z')
 bad += not ok
 print('  %s the held byte was still transmitted' % ('ok ' if ok else 'BAD'))
+ok = res[33:37] == bytes([0x18, 1, 0, 1])
+bad += not ok
+print('  %s TX poll preserves TDRE and queues RDRF once across ring wrap' % ('ok ' if ok else 'BAD'))
 print('check-direct-serial: ' + ('FAIL' if bad else 'PASS'))
 sys.exit(1 if bad else 0)

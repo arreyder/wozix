@@ -119,7 +119,7 @@ dv_mli:
         inc K_NOSWITCH
         jsr K_SER_GATE
         jsr dv_send
-        jsr K_SER_UNGATE
+        ; The enclosing syscall keeps RTS held until KRN_EXIT.
         pla
         sta K_NOSWITCH
         ldx dv_x

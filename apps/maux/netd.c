@@ -318,6 +318,7 @@ static int send_request(int dev)
 int main(int argc, char **argv)
 {
     const char *dev = "/dev/ttya0";
+    int serial;
     int fd, i, rounds = -1, round = 0, tap = 0;
     char *const text = scratch;
     int n;
@@ -347,7 +348,8 @@ int main(int argc, char **argv)
     slip_rx_init(&rx);
     tap_lines = (unsigned long)tap;
 
-    if (strcmp(dev, "/dev/ttya0") == 0 && net_serial_init() < 0) {
+    serial = strcmp(dev, "/dev/ttya0") == 0;
+    if (serial && net_serial_init() < 0) {
         fprintf(stderr, "netd: cannot initialize %s\n", dev);
         return 1;
     }
@@ -362,6 +364,7 @@ int main(int argc, char **argv)
 
     for (;;) {
         static unsigned char in[NETD_FRAME_MAX];
+        static unsigned queued;
         struct maux_tickinfo tick;
         int readymask = -1;
         int nread = 0;
@@ -377,7 +380,8 @@ int main(int argc, char **argv)
         (void)maux_tick(&tick);
         if (netd_fd_pollable(fd)) {
             dbg_polls++;
-            readymask = maux_poll((unsigned char)(1u << fd), tick.ticks + 6);
+            readymask = maux_poll((unsigned char)(1u << fd),
+                                  queued ? (tick.ticks ? tick.ticks : 1) : tick.ticks + 6);
             if (readymask > 0)
                 dbg_ready++;
             else if (readymask == 0)
@@ -388,7 +392,7 @@ int main(int argc, char **argv)
             }
         }
         if (readymask > 0) {
-            nread = read(fd, in, sizeof in);
+            nread = read(fd, in + queued, sizeof in - queued);
             if (nread > 0) {
                 int q;
                 dbg_reads++;
@@ -397,9 +401,15 @@ int main(int argc, char **argv)
                 if (nread > dbg_rmax)
                     dbg_rmax = nread;
                 for (q = 0; q < nread && dbg_rhex_n < (int)sizeof dbg_rhex; q++)
-                    dbg_rhex[dbg_rhex_n++] = in[q];
+                    dbg_rhex[dbg_rhex_n++] = in[queued + q];
             }
         }
+        /* A full ring may contain several requests. Consume a bounded
+         * batch before polling again, so full-duplex replies cannot fill
+         * the SSC ring while we still have room in the existing buffer. */
+        if (nread > 0)
+            queued += (unsigned)nread;
+        nread = serial && queued > 128 ? 128 : (int)queued;
         for (j = 0; j < nread; j++) {
             int rc = slip_rx_byte(&rx, in[j]);
             if (rc == 1) {
@@ -411,6 +421,9 @@ int main(int argc, char **argv)
                     nstat.oversize = rx.oversize;
             }
         }
+        queued -= (unsigned)nread;
+        if (queued)
+            memmove(in, in + nread, queued);
         (void)send_request(fd);
         n = netd_stat_format(&nstat, text, NETD_TEXT_CAP);
         if (n > 0)
