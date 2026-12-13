@@ -209,6 +209,16 @@ stays 0 on a line the kernel polls. On the SSC, netd processes up to 128 bytes
 between polls and uses the rest of its existing buffer to absorb input during
 replies. With buffered input pending it polls against the current tick.
 
+`pppnetd` (A2-977) reads up to 255 bytes at once and, while a poll that does
+not sleep finds more (16 reads at most), goes on reading before it serves
+requests, runs its timers and writes its status. It used to read 32 bytes a
+round, so queued segments waited seconds and `nc` to ports 7 and 13 gave up. A
+TCP request's deadline now moves while bytes move (18 s with nothing new, 28 s
+in all), and after data that filled the window the daemon waits 6 s, not 2, for
+the rest. The kernel's 48 is unchanged: 128 and 208 were tried, and lost
+replies, because less of the ring was left for what arrives while the daemon
+transmits.
+
 `scripts/check-direct-serial.py` exercises the linked routines in a2emu65.
 The workstation suite runs `scripts/check-direct-ssc-burst.py` against
 netd and pppnetd with a one-byte receiver and an RTS-aware 9600 8N1 peer,
@@ -222,6 +232,11 @@ overruns; 60: none). After the daemons stop, idle mode and its tick windows
 stay until the next `INIT` (up to about 10% of the CPU if nothing reads).
 The model assumes the peer honors RTS; it does not model physical adapters or
 MAME's timing.
+
+`scripts/check-direct-ppp.py` runs `pppnetd`, `httpget` and `nc` against the
+real `a2slipd` over a live socket (`sim --ssc-peer`, held to 1.02 MHz of real
+time; about a minute). A 255-byte echo, `nc`'s whole request, is not in it: it
+takes 27 to 29 s of the 30 `nc` waits.
 
 ## Users and permissions (A2-893)
 

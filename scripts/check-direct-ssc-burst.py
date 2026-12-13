@@ -71,6 +71,7 @@ POSTURES = {'jumper-off': ['--ssc-noirq', '--ssc-inflight', '2'],
             'jumper-on': []}
 
 
+PROMPTLY = 1500000      # cycles: the whole of run_read's chain measures 0.94 M
 CHARACTER = 1063        # cycles a byte at 9600: RTS is never low and unread that long (A2-960)
 
 
@@ -109,14 +110,18 @@ def run_read(work, card, tmp, posture):
     out = subprocess.run([work / 'sim', tmp / 'boot', work / 'sp.bin', card,
                           '--mockingboard', '--max', '200000000', '--on', 'msh$', cmd,
                           '--until', 'FINISH', '--ssc', tmp / 'tx',
-                          '--ssc-wire', tmp / 'rx', '30000000', *POSTURES[posture]],
+                          '--ssc-wire', tmp / 'rx', '30000000', '--ssc-tap', tmp / 'tap', *POSTURES[posture]],
                          capture_output=True, check=True, timeout=120).stdout.decode('latin1')
     wire = re.search(r'^WIRE .*$', out, re.M)[0]
     counters = dict(re.findall(r'(\w+)=(\d+)', wire))
     shown = bool(re.search(r'^SCREEN.*' + payload.decode(), out, re.M))
-    print(f'{posture} blocking-read {wire} read={shown}', flush=True)
+    # from the first byte taken off the chip to the reader's 32 on the screen and its echo done:
+    # about 33 ms of line, the windows' cadence, and the program
+    first = re.search(r'^RD \w\w @(\d+)', (tmp / 'tap').read_text(), re.M)
+    took = int(re.search(r'^STATE .*cycles=(\d+)', out, re.M)[1]) - int(first[1]) if first else 10**9
+    print(f'{posture} blocking-read {wire} read={shown} after={took} cycles', flush=True)
     return (shown and int(counters['arrived']) == int(counters['taken']) == len(payload) and
-            not int(counters['overruns']))
+            not int(counters['overruns']) and took < PROMPTLY)
 
 
 if __name__ == '__main__':

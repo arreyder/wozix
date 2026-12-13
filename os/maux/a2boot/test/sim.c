@@ -25,6 +25,13 @@
  *                       as MAME's null modem)
  *     --ssc-resume N    (A2-960) cycles the peer takes to start sending again after RTS
  *                       goes low (default 0)
+ *     --ssc-peer FD     (A2-977) with --ssc: the 9600 baud peer of --ssc-wire is a live
+ *                       program on the socket FD (a2slipd -listen, as MAME's null modem),
+ *                       RTS and pacing as there; what the card sends goes to it. From the
+ *                       first time RTS goes low the machine is held to 1.02 MHz of the
+ *                       host's clock, so the peer's timers mean what they say
+ *     --ssc-tap FILE    (A2-977) write "CMD xx @cycle pc=" for every write of the 6551's
+ *                       command register and "RD xx @cycle pc=" for every byte read
  *                       "WIRE ... unwatched=N": the longest RTS stayed low with the peer
  *                       sending and nothing reading the status register, in cycles
  *     --ssc-in WHEN BYTES  (up to 8) send BYTES to the SSC's receiver when WHEN
@@ -112,6 +119,7 @@
 #include <string.h>
 #include <time.h>
 #include <poll.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include "vrEmu6502.h"
@@ -160,6 +168,27 @@ static unsigned ssc_resume;
 static uint8_t rx_byte;
 static uint8_t sscq[256];               /* --ssc-in: what the receiver holds */
 static int ssc_in_fd = -1;              /* --ssc-fd: where more of it comes from */
+static int peer_fd = -1;                /* --ssc-peer */
+static uint8_t peerq[8192];
+static unsigned peer_head, peer_tail;
+static FILE *tapf;                      /* --ssc-tap */
+
+/* is there a byte from the live peer? (looked for without waiting) */
+static bool peer_ready(void)
+{
+    static unsigned long long looked;
+
+    if (peer_head == peer_tail && cycles - looked >= 500) {
+        ssize_t n = recv(peer_fd, peerq, sizeof peerq, MSG_DONTWAIT);
+
+        looked = cycles;
+        if (n > 0) {
+            peer_head = 0;
+            peer_tail = (unsigned)n;
+        }
+    }
+    return peer_head != peer_tail;
+}
 static unsigned sscqh, sscqt;
 static bool dcd_lost;
 
@@ -458,6 +487,8 @@ static uint8_t rd(uint16_t a, bool dbg)
     if (wire && !dbg && a == 0xC0A8) {
         if (rx_full)
             taken++;
+        if (tapf && rx_full)
+            fprintf(tapf, "RD %02X @%llu pc=%04X\n", rx_byte, cycles, vrEmu6502GetPC(cpu));
         rx_over = rx_full = false;
         return rx_byte;
     }
@@ -625,9 +656,13 @@ static void wr(uint16_t a, uint8_t v)
             /* One byte can wait in the transmit data register behind the shifter. */
             tx_ready = cycles < tx_end ? tx_end : cycles;
             tx_end = tx_ready + SSC_CHAR;
+            if (peer_fd >= 0 && send(peer_fd, &v, 1, MSG_NOSIGNAL) != 1)
+                wire_done = true;
         }
         break;
     case 0xC0AA:
+        if (tapf)
+            fprintf(tapf, "CMD %02X @%llu pc=%04X\n", v, cycles, vrEmu6502GetPC(cpu));
         if (wire && v == 9 && !start_rx) start_rx = cycles + delay_rx;
         if (wire && ssc_cmd == 9 && v == 1 && arrived && !wire_done) holds++;
         if (wire && ssc_cmd == 9 && v != 9)
@@ -830,6 +865,13 @@ int main(int argc, char **argv)
             delay_rx = strtoul(argv[++i], NULL, 0);
         } else if (!strcmp(argv[i], "--ssc-noirq")) {
             ssc_noirq = true;
+        } else if (!strcmp(argv[i], "--ssc-peer") && i + 1 < argc) {
+            peer_fd = atoi(argv[++i]);
+            wire = fopen("/dev/null", "rb");
+            if (!wire) return 2;
+        } else if (!strcmp(argv[i], "--ssc-tap") && i + 1 < argc) {
+            tapf = fopen(argv[++i], "w");
+            if (!tapf) return 2;
         } else if (!strcmp(argv[i], "--ssc-resume") && i + 1 < argc) {
             ssc_resume = (unsigned)strtoul(argv[++i], NULL, 0);
         } else if (!strcmp(argv[i], "--ssc-inflight") && i + 1 < argc) {
@@ -1062,7 +1104,7 @@ int main(int argc, char **argv)
         }
         if (wire && start_rx && cycles >= start_rx && !wire_done) {
             if (end_rx && cycles >= end_rx) {
-                int c = fgetc(wire);
+                int c = peer_fd < 0 ? fgetc(wire) : peer_ready() ? peerq[peer_head++] : EOF;
                 end_rx = 0;
                 if (c == EOF) wire_done = true;
                 else {
@@ -1080,12 +1122,29 @@ int main(int argc, char **argv)
                 }
             }
             if (ssc_cmd == 9) {
-                if (!end_rx && cycles - low_since >= ssc_resume) end_rx = cycles + SSC_CHAR;
+                if (!end_rx && cycles - low_since >= ssc_resume && (peer_fd < 0 || peer_ready()))
+                    end_rx = cycles + SSC_CHAR;
                 if (!wire_done && cycles - watched_at > unwatched) unwatched = (unsigned)(cycles - watched_at);
-            } else if (!end_rx && ssc_extra && !wire_done) {
+            } else if (!end_rx && ssc_extra && !wire_done && (peer_fd < 0 || peer_ready())) {
                 end_rx = cycles + SSC_CHAR;
                 ssc_extra--;
             }
+        }
+        /* the live peer's time is the host's: do not run ahead of it */
+        if (peer_fd >= 0 && start_rx && !(cycles % 4096)) {
+            static struct timespec t0;
+            static unsigned long long c0;
+            struct timespec t;
+            double ahead;
+
+            clock_gettime(CLOCK_MONOTONIC, &t);
+            if (!c0) {
+                t0 = t;
+                c0 = cycles;
+            }
+            ahead = (double)(cycles - c0) / 1.020484 - ((t.tv_sec - t0.tv_sec) * 1e6 + (t.tv_nsec - t0.tv_nsec) / 1e3);
+            if (ahead > 2000)
+                usleep((useconds_t)ahead);
         }
         if (via_period) {
             if (!--via_count) {

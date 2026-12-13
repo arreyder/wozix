@@ -65,8 +65,11 @@
 
 #define PPPNETD_FRAME_MAX 584 /* MRU 576 + PPP overhead */
 #define PPPNETD_TAP_KEEP  64
-#define PPPNETD_TXN_TIMEOUT 1080UL /* 60 Hz ticks: ~18 s per transaction */
+#define PPPNETD_TXN_TIMEOUT 1080UL /* 60 Hz ticks: ~18 s with nothing new (A2-977) */
+#define PPPNETD_TXN_MAX     1680UL /* ... and ~28 s in all: nc and httpget wait 30 */
 #define PPPNETD_TXN_IDLE    120UL /* finish OK after 2 s without new RX data */
+#define PPPNETD_TXN_MORE    360UL /* ... after 6 s when the last data filled the window: the
+                                   * peer has more, and a round trip here takes seconds */
 #define PPPNETD_OPEN_RETRY  180UL  /* resend LCP/IPCP ConfReq every ~3 s */
 
 static ppp_ctx ppp;
@@ -124,6 +127,13 @@ static int xport_read(unsigned char *buf, int cap)
     ssize_t n = recv(dev_fd, buf, (size_t)cap, 0);
     return n > 0 ? (int)n : (n == 0 ? 0 : -2);
 }
+static int xport_more(void)
+{
+    struct pollfd pfd;
+    pfd.fd = dev_fd;
+    pfd.events = POLLIN;
+    return poll(&pfd, 1, 0) > 0 ? 1 : 0;
+}
 static void xport_write(const unsigned char *buf, int len)
 {
     int off = 0;
@@ -153,6 +163,15 @@ static int xport_read(unsigned char *buf, int cap)
 {
     int n = read(dev_fd, buf, (unsigned)cap);
     return n > 0 ? n : (n == 0 ? 0 : -2);
+}
+/* Is there more, or is the peer still sending (A2-977)? A poll that does not sleep: with the
+ * ring empty the kernel looks at the line, for as long as bytes keep coming. */
+static int xport_more(void)
+{
+    unsigned long now = tick_now();
+    if (!netd_fd_pollable(dev_fd))
+        return 0;
+    return maux_poll((unsigned char)(1u << dev_fd), now ? now : 1UL) > 0;
 }
 static void xport_write(const unsigned char *buf, int len)
 {
@@ -519,9 +538,10 @@ typedef struct {
     int rxlen;
     int saw_established;
     int overflow;
-    unsigned long deadline;
+    unsigned long deadline;     /* moves with progress (A2-977) */
+    unsigned long last_deadline; /* and this does not */
     unsigned long last_rx_tick;
-    int rx_seen;
+    int rx_seen, tx_seen, rx_step;  /* rx_step: how much came last */
 } txn_t;
 
 static txn_t txn;
@@ -551,6 +571,7 @@ static void txn_start(const netd_req *r)
     }
     txn.active = 1;
     txn.deadline = tick_now() + PPPNETD_TXN_TIMEOUT;
+    txn.last_deadline = tick_now() + PPPNETD_TXN_MAX;
     txn.last_rx_tick = tick_now();
 }
 
@@ -562,10 +583,6 @@ static void txn_step(void)
     st = tcp_state_of(&tcp, txn.conn_idx);
     if (st == TCP_ESTABLISHED)
         txn.saw_established = 1;
-    if (txn.rxlen != txn.rx_seen) {
-        txn.rx_seen = txn.rxlen;
-        txn.last_rx_tick = tick_now();
-    }
     if (st == TCP_ESTABLISHED || st == TCP_CLOSE_WAIT) {
         while (txn.tx_sent < txn.txlen) {
             n = tcp_send(&tcp, txn.conn_idx, txn.tx + txn.tx_sent,
@@ -573,6 +590,10 @@ static void txn_step(void)
             if (n <= 0)
                 break;
             txn.tx_sent += n;
+        }
+        if (txn.tx_sent != txn.tx_seen) {   /* the peer acknowledged: room for more */
+            txn.tx_seen = txn.tx_sent;
+            txn.deadline = tick_now() + PPPNETD_TXN_TIMEOUT;
         }
         /* No half-close: the A2-714 interop driver proved the go echo
          * peer truncates its reply at the window boundary when the
@@ -608,15 +629,25 @@ static void txn_step(void)
             txn_finish(txn.overflow ? NETD_TCP_ERR_OVERFLOW : NETD_TCP_OK, 0);
         return;
     }
+    /* noted after the drain: before it, the step that brought data still saw the old time and
+     * could call the answer finished at once (A2-977) */
+    if (txn.rxlen != txn.rx_seen) {
+        txn.rx_step = txn.rxlen - txn.rx_seen;
+        txn.rx_seen = txn.rxlen;
+        txn.last_rx_tick = tick_now();
+        txn.deadline = tick_now() + PPPNETD_TXN_TIMEOUT;
+    }
     /* Peer answered but holds the connection open (daytime-style,
      * or echo peer awaiting more input): deliver what arrived after
      * 2 s of quiet instead of waiting for the full deadline. */
     if (txn.saw_established && txn.tx_sent >= txn.txlen && txn.rxlen > 0 &&
-        tick_now() - txn.last_rx_tick >= PPPNETD_TXN_IDLE) {
+        tick_now() - txn.last_rx_tick >=
+            (txn.rx_step >= TCP_RX_RING ? PPPNETD_TXN_MORE : PPPNETD_TXN_IDLE)) {
         txn_finish(txn.overflow ? NETD_TCP_ERR_OVERFLOW : NETD_TCP_OK, 0);
         return;
     }
-    if ((long)(tick_now() - txn.deadline) >= 0)
+    /* A2-977: a transfer that is moving is not timed out for being slow */
+    if ((long)(tick_now() - txn.deadline) >= 0 || (long)(tick_now() - txn.last_deadline) >= 0)
         txn_finish(NETD_TCP_ERR_TIMEOUT, ETIMEDOUT);
 }
 
@@ -794,7 +825,7 @@ int main(int argc, char **argv)
 {
     const char *dev = "/dev/ttya0";
     unsigned baud_ctl = 0x1E; /* 9600 8N1 */
-    static unsigned char in[32]; /* read chunk only; ppp_rx_byte streams bytes */
+    static unsigned char in[255]; /* one read's worth of the kernel's ring; ppp_rx_byte streams bytes */
     char text[512];
     int rounds = -1, round = 0, tap = 0, i, nread;
     tcp_cfg tcfg;
@@ -892,16 +923,21 @@ int main(int argc, char **argv)
 
     for (;;) {
         int ready = xport_poll();
-        int n = 0, j, idle = 1;
-        if (ready) {
+        int n = 0, j, idle = 1, pass, gone = 0;
+        /* A2-977: take everything there is before doing anything else, and follow a frame that
+         * is still arriving. A round also reads the request file and runs the timers: at a
+         * chunk a round the ring stayed full, the peer was held, and a transaction timed out
+         * with its data already here. Bounded, so that a peer that never stops cannot starve
+         * the timers (16 passes are under a second at 9600 baud). */
+        for (pass = 0; ready && pass < 16; ++pass) {
             nread = xport_read(in, (int)sizeof(in));
             if (nread < 0) {
-                if (rounds >= 0)
-                    break;
+                gone = rounds >= 0;
                 /* socket EOF in sim: nothing more can arrive */
 #ifdef PPPNETD_HOST_SIM
-                break;
+                gone = 1;
 #endif
+                break;
             }
             if (nread > 0) {
                 idle = 0;
@@ -920,7 +956,10 @@ int main(int argc, char **argv)
                     }
                 }
             }
+            ready = xport_more();
         }
+        if (gone)
+            break;
         open_step();
         send_request();
         tcp_tick(&tcp, (uint32_t)tick_now());
