@@ -81,6 +81,7 @@ timeout 600 python3 -I -B scripts/check-w5100-boot.py "$W/sim" "$W/sp.bin" "$W" 
 timeout 900 python3 -I -B scripts/check-cogs-boot.py "$W/sim" "$W/sp.bin" "$W/cogs" "$CARD" "$ROOT"
 cp "$CARD" "$W/nsc-only.hdv"
 build/tools/a2minix rm "$W/nsc-only.hdv" /lib/drv/w5100.drv
+build/tools/a2minix rm "$W/nsc-only.hdv" /lib/drv/cogs.drv
 timeout 1800 python3 -I -B scripts/check-direct-drv.py "$W/sim" "$W/sp.bin" \
     "$W/boot" "$W/nsc-only.hdv" "$ROOT"
 echo "test-direct-drv: PASS"

@@ -14,7 +14,7 @@ A2M = ROOT / 'build/tools/a2minix'
 W.mkdir(parents=True, exist_ok=True)
 
 
-def boot(name, slot=None, extra=(), cmdline=None, commands=()):
+def boot(name, slot=None, extra=(), cmdline=None, commands=(), other=()):
     disk = W / (name + '.hdv')
     bootfile, saved = W / (name + '.boot'), W / (name + '.save')
     shutil.copyfile(IMAGE, disk)
@@ -27,6 +27,7 @@ def boot(name, slot=None, extra=(), cmdline=None, commands=()):
             '--max', '3000000000', '--save', saved]
     if slot:
         args += ['--cogs', str(slot), *extra]
+    args += other
     wait = 'msh$'
     for i, command in enumerate(commands, 1):
         args += ['--on', wait, command + '; echo E""ND%d\\r' % i]
@@ -35,11 +36,14 @@ def boot(name, slot=None, extra=(), cmdline=None, commands=()):
     p = subprocess.run(args, capture_output=True, text=True, timeout=600, check=True)
     screen = re.findall(r'(?m)^SCREEN +\d+\|(.*)$', p.stdout)
     io = re.search(r'(?m)^IO cogs pops=(\d+) empty=(\d+) pushes=(\d+) ctrl=(\d+)$', p.stdout)
+    w5 = re.search(r'(?m)^IO w47 .* w5100 mr=\w\w ar=\w{4} reads=(\d+) writes=(\d+)$', p.stdout)
     raw = subprocess.run([A2M, 'cat', saved, '/var/log/dmesg'], capture_output=True, check=True).stdout
     log = ''.join('\n' if (b & 127) == 13 else chr(b & 127) for b in raw)
     assert any(wait in s for s in screen), (name, screen)
     disk.unlink()
     saved.unlink()
+    if other:
+        return screen, log, tuple(map(int, w5.groups()))
     return screen, log, tuple(map(int, io.groups())) if io else None
 
 
@@ -97,6 +101,12 @@ sc, log, io = boot('cogs-off', slot=2, cmdline='nodrv=cogs')
 assert 'Driver cogs: off' in log, log
 assert 'Driver w5100: no W5100 found' in log, log
 assert io == (0, 0, 0, 0), io
+
+# A Uthernet II in slot 3, as on the bench: looking for a CoGS there reads one register (the
+# W5100's address high byte, no side effect) and writes none.
+sc, log, w5 = boot('cogs-w5100', cmdline='nodrv=w5100', other=['--w5100', '3', '03', '1234'])
+assert 'Driver w5100: off' in log and 'Driver cogs: no CoGS found' in log, log
+assert w5 == (1, 0), w5
 
 sc, log, _ = boot('cogs-absent', commands=('cogsctl; echo rc=$?',))
 assert 'Driver cogs: no CoGS found' in log, log

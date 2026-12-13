@@ -71,7 +71,8 @@ assert 'Driver w5100: W5100 slot 4' in log, log
 assert any('slot 4 ip 10.42.0.2 mask 255.255.255.0' in s for s in sc), sc
 assert io and int(io[4]) > 0, io
 
-sc, log, io = boot('w5100-off', cmdline='nodrv=nsc nodrv=w5100')
+# (nodrv=cogs too: cogs.drv reads slot 3's +5, on a W5100 its address high byte, once)
+sc, log, io = boot('w5100-off', cmdline='nodrv=nsc nodrv=w5100 nodrv=cogs')
 assert 'Driver w5100: off' in log, log
 assert io and int(io[4]) == 0 and int(io[5]) == 0, io
 

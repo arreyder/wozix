@@ -81,6 +81,7 @@ timeout 900 python3 -I -B scripts/check-cogs-boot.py "$W/sim" "$W/sp.bin" "$W/co
 # I/O counts. Keep that fixture while testing the combined card above.
 cp "$W/ws.hdv" "$W/nsc-only.hdv"
 build/tools/a2minix rm "$W/nsc-only.hdv" /lib/drv/w5100.drv
+build/tools/a2minix rm "$W/nsc-only.hdv" /lib/drv/cogs.drv
 timeout 1800 python3 -I -B scripts/check-direct-drv.py "$W/sim" "$W/sp.bin" \
     "$W/drv" "$W/nsc-only.hdv" "$ROOT"
 # A2-934: booted from the A2Pico softSP in slot 5 (/dev/s5d1), lsslot's softSP and Uthernet II
