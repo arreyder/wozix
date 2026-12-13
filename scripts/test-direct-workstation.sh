@@ -53,6 +53,8 @@ timeout 2400 python3 -I -B scripts/check-direct-workstation.py "$W/sim" \
 
 python3 -I -B scripts/check-direct-ssc-burst.py "$W" "$W/ws.hdv" \
     build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt
+# A2-982: the kernel's chip sockets against sim.c's W5100 socket model
+timeout 900 python3 -I -B scripts/check-direct-ksock.py "$W/sim" "$W/sp.bin" "$W/ws.hdv" "$ROOT"
 # A2-977: pppnetd, nc and httpget against the real a2slipd (live peer, about a minute)
 timeout 900 python3 -I -B scripts/check-direct-ppp.py "$W/sim" "$W/sp.bin" "$W/ws.hdv" "$ROOT"
 

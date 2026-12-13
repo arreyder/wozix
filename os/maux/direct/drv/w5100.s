@@ -11,6 +11,44 @@ R_NOSPACE = 5                   ; the TX ring has less room than the send needs
 R_TIMEOUT = 6                   ; a command was not accepted, or a register would not hold still
 R_REFUSED = 7                   ; a receive that stays pending: too big for the buffer or malformed
 
+; The socket driver ABI (A2-982, sock-abi.md). The kernel and a socket driver share this
+; page, which every boot clears: a parameter block and the driver's entry.
+SK_PB     = $E0E0
+SK_BUF    = SK_PB+0             ; the caller's address
+SK_BANK   = SK_PB+2             ; the caller's RamWorks bank
+SK_LEN    = SK_PB+3             ; 16 bits: bytes asked for; bytes moved on return
+SK_LPORT  = SK_PB+5             ; network byte order, 0 = the driver picks one
+SK_RADDR  = SK_PB+7
+SK_RPORT  = SK_PB+11
+SK_PROTO  = SK_PB+13            ; 1 TCP, 2 UDP
+SK_HOOK   = $E0FE               ; the entry of the socket driver, 0 = none
+
+SKOP_STAT  = 0                  ; X = socket: A = SKS_* bits
+SKOP_OPEN  = 1                  ; X = mask of sockets in use: A = the new socket
+SKOP_READ  = 2                  ; X = socket
+SKOP_WRITE = 3
+SKOP_CLOSE = 4
+
+SKS_IN    = $01                 ; a read would not wait: data, or the end
+SKS_OUT   = $02                 ; a write would not wait
+SKS_HUP   = $04                 ; the peer has closed
+SKS_ERR   = $08                 ; the connection failed
+SKS_CONN  = $10                 ; connected
+SKS_TIMEO = $20                 ; ... it failed by timing out
+
+; carry set: A is the maux error byte the system call returns
+SKE_IO    = $27
+SKE_INVAL = $E1
+SKE_AGAIN = $E4
+SKE_PIPE  = $E5
+SKE_NFILE = $E9
+
+SK_SOCKETS = 4
+SK_CAP     = 512                ; bytes one call moves: bounds the time interrupts stay off
+
+SKF_WASUP = $01                 ; the socket has been connected
+SKF_PEND  = $02                 ; a SEND is not yet acknowledged
+
         .segment "CODE"
         drv_header "w5100", DRVT_GENERIC, DRVF_RESIDENT, init, entry
         .word mailbox           ; discoverable at header + 24
@@ -139,7 +177,13 @@ init:   stz mailbox             ; slot 0 means absent
         jsr put_dat             ; RMSR
         jsr put_dat             ; TMSR
         jsr configure
-        lda scan
+        lda SK_HOOK+1          ; the first socket driver keeps the hook
+        bne :+
+        lda #<sk_entry
+        sta SK_HOOK
+        lda #>sk_entry
+        sta SK_HOOK+1
+:       lda scan
         clc
         adc #'0'
         sta found_slot
@@ -189,6 +233,8 @@ writereg:
 entry:  sta operation
         php
         cld
+        ldx #4                  ; the mailbox's operations are socket 0's
+        stx sockpage
         stz reason
         lda mailbox
         bne :+
@@ -254,10 +300,10 @@ entry:  sta operation
 @ok:    clc
         rts
 
-; Socket 0 registers at $0400. A=register offset in sockaddr.
+; A socket's registers are at $0400 + $100 * n (sockpage = 4 + n). A=register offset.
 sockaddr:
         sta al
-        lda #4
+        lda sockpage
         sta ah
         rts
 
@@ -733,6 +779,637 @@ socket_drop:
         lda #$40
         jmp command
 
+; ---------------------------------------------------------------- kernel sockets (A2-982)
+; A = SKOP_*, X = the socket (OPEN: the sockets in use). The kernel calls with interrupts
+; masked, ALTZP, RAMRD and RAMWRT main, the card reading and writing this LC bank. Carry
+; clear: success. Carry set: A = the error byte.
+sk_entry:
+        php
+        cld
+        sta sk_op
+        stx sk_n
+        lda mailbox
+        beq @nochip
+        lda #3                  ; indirect bus with auto-increment
+        jsr put_mr
+        lda sk_op
+        cmp #SKOP_OPEN
+        beq @open
+        ldx sk_n
+        cpx #SK_SOCKETS
+        bcs @inval
+        txa
+        clc
+        adc #4
+        sta sockpage
+        lda sk_op
+        beq @stat
+        cmp #SKOP_READ
+        beq @read
+        cmp #SKOP_WRITE
+        beq @write
+        cmp #SKOP_CLOSE
+        beq @close
+@inval: lda #SKE_INVAL
+        bra @fail
+@nochip: lda #SKE_IO
+@fail:  plp
+        sec
+        rts
+@open:  jsr sk_open
+        bra @done
+@stat:  jsr sk_stat
+        bra @done
+@read:  jsr sk_read
+        bra @done
+@write: jsr sk_write
+        bra @done
+@close: jsr sk_close
+@done:  bcs @fail
+        plp
+        clc
+        rts
+
+; X = mask of the sockets the kernel holds. A closed one is preferred: one still sending
+; its FIN is left to finish while another is free.
+sk_open:
+        lda SK_PROTO
+        beq @inval
+        cmp #3
+        bcs @inval
+        lda sk_n                ; (sk_entry left X there)
+        sta sk_busy
+        stz sk_n
+        lda #$FF
+        sta sk_pick
+@scan:  ldx sk_n
+        lda sk_bit,x
+        and sk_busy
+        bne @next               ; held
+        txa
+        clc
+        adc #4
+        sta sockpage
+        lda #3                  ; Sn_SR
+        jsr sockaddr
+        jsr readreg
+        beq @take               ; closed: this one
+        lda sk_pick
+        bpl @next
+        stx sk_pick             ; busy closing: the one to take if there is no better
+@next:  inc sk_n
+        lda sk_n
+        cmp #SK_SOCKETS
+        bcc @scan
+        ldx sk_pick
+        bpl @take
+        lda #SKE_NFILE
+        sec
+        rts
+@inval: lda #SKE_INVAL
+        sec
+        rts
+@take:  stx sk_n
+        txa
+        clc
+        adc #4
+        sta sockpage
+        lda #2                  ; forget old events
+        jsr sockaddr
+        lda #$1F
+        jsr writereg
+        ldx sk_n
+        stz sk_flags,x
+        lda SK_PROTO
+        sta mode
+        sta sk_proto,x
+        lda SK_LPORT
+        ora SK_LPORT+1
+        bne @port
+        inc sk_eph+1            ; an ephemeral port, 49152 and up
+        bne :+
+        inc sk_eph
+        bne :+
+        lda #$C0
+        sta sk_eph
+:       lda sk_eph
+        sta local_port
+        lda sk_eph+1
+        sta local_port+1
+        bra @peer
+@port:  lda SK_LPORT
+        sta local_port
+        lda SK_LPORT+1
+        sta local_port+1
+@peer:  ldx #5
+:       lda SK_RADDR,x
+        sta remote,x
+        dex
+        bpl :-
+        jsr socket_open         ; CLOSE, mode, ports, peer, OPEN, and the state checked
+        bcs @io
+        ldx sk_n
+        lda sk_proto,x
+        cmp #1
+        bne @ok
+        lda #4                  ; CONNECT: the caller sees it through poll
+        jsr command
+        bcs @io
+@ok:    lda sk_n
+        clc
+        rts
+@io:    lda #$10
+        jsr command
+        lda #SKE_IO
+        sec
+        rts
+
+; Sn_SR in sk_sr, Sn_IR in sk_ir; SEND_OK acknowledged. Notes that the socket was up.
+sk_look:
+        lda #3
+        jsr sockaddr
+        jsr readreg
+        sta sk_sr
+        lda #2
+        jsr sockaddr
+        jsr readreg
+        sta sk_ir
+        ldx sk_n
+        and #$10                ; SEND_OK: the last send is done
+        beq :+
+        lda sk_flags,x
+        and #<~SKF_PEND
+        sta sk_flags,x
+        lda #$10
+        jsr writereg            ; (the address is still Sn_IR)
+:       lda sk_sr
+        cmp #$17                ; ESTABLISHED
+        beq @up
+        cmp #$1C                ; CLOSE_WAIT
+        bne @out
+@up:    ldx sk_n
+        lda sk_flags,x
+        ora #SKF_WASUP
+        sta sk_flags,x
+@out:   rts
+
+; Sn_RX_RSR (A = $26) or Sn_TX_FSR (A = $20) in hi1:lo1; A = their OR. Carry set: the
+; register would not hold still.
+sk_size:
+        jsr stable16
+        bcs @bad
+        lda hi1
+        ora lo1
+        clc
+        rts
+@bad:   lda #SKE_IO
+        sec
+        rts
+
+sk_stat:
+        jsr sk_look
+        stz sk_st
+        lda #$26
+        jsr sk_size
+        bcc @sized
+        rts
+@sized: beq :+
+        lda #SKS_IN
+        tsb sk_st
+:       ldx sk_n
+        lda sk_proto,x
+        cmp #2
+        beq @udp
+        lda sk_ir
+        and #$08                ; TIMEOUT
+        beq :+
+        lda #SKS_ERR|SKS_TIMEO|SKS_IN
+        tsb sk_st
+:       lda sk_sr
+        cmp #$17
+        beq @open
+        cmp #$1C
+        beq @peerfin
+        cmp #$00
+        beq @closed
+        cmp #$18                ; FIN_WAIT, CLOSING, TIME_WAIT, LAST_ACK: the end
+        bcc @ready              ; INIT, LISTEN, SYNSENT, SYNRECV: not yet
+        lda #SKS_IN|SKS_HUP
+        tsb sk_st
+        bra @ready
+@closed: lda #SKS_IN|SKS_HUP
+        tsb sk_st
+        ldx sk_n
+        lda sk_flags,x
+        and #SKF_WASUP
+        bne @ready
+        lda #SKS_ERR            ; never connected: refused, or timed out
+        tsb sk_st
+        bra @ready
+@peerfin: lda #SKS_IN|SKS_HUP
+        tsb sk_st
+@open:  lda #SKS_CONN
+        tsb sk_st
+        bra @room
+@udp:   lda sk_sr
+        cmp #$22
+        beq @room
+        lda #SKS_ERR|SKS_IN
+        tsb sk_st
+        bra @ready
+@room:  ldx sk_n
+        lda sk_flags,x
+        and #SKF_PEND
+        bne @ready
+        lda #$20
+        jsr sk_size
+        bcs @out
+        beq @ready
+        lda #SKS_OUT
+        tsb sk_st
+@ready: lda sk_st
+        clc
+@out:   rts
+
+; The caller's buffer, SK_LEN bytes, must lie in $0200..$BFFF; sk_want = the lesser of
+; SK_LEN and SK_CAP. Carry set: it does not.
+sk_checkbuf:
+        lda SK_BUF+1
+        cmp #2
+        bcc @bad
+        cmp #$C0
+        bcs @bad
+        clc
+        lda SK_BUF
+        adc SK_LEN
+        tax
+        lda SK_BUF+1
+        adc SK_LEN+1
+        bcs @bad
+        cmp #$C0
+        bcc @ok
+        bne @bad
+        cpx #0
+        bne @bad
+@ok:    lda SK_LEN
+        sta sk_want
+        lda SK_LEN+1
+        sta sk_want+1
+        cmp #>SK_CAP
+        bcc @done
+        bne @cap
+        lda sk_want
+        cmp #<SK_CAP
+        bcc @done
+@cap:   lda #<SK_CAP
+        sta sk_want
+        lda #>SK_CAP
+        sta sk_want+1
+@done:  clc
+        rts
+@bad:   lda #SKE_INVAL
+        sec
+        rts
+
+; sk_want = the lesser of sk_want and hi1:lo1
+sk_min: lda hi1
+        cmp sk_want+1
+        bcc @take
+        bne @out
+        lda lo1
+        cmp sk_want
+        bcs @out
+@take:  lda lo1
+        sta sk_want
+        lda hi1
+        sta sk_want+1
+@out:   rts
+
+sk_nothing:                     ; a read or a write of no bytes, or the end of a stream
+        stz SK_LEN
+        stz SK_LEN+1
+        clc
+        rts
+
+sk_read:
+        lda SK_LEN
+        ora SK_LEN+1
+        beq sk_nothing
+        jsr sk_checkbuf
+        bcs @out
+        jsr sk_look
+        lda #$26
+        jsr sk_size
+        bcs @out
+        bne @data
+        ; nothing buffered: the end, a failure, or wait
+        ldx sk_n
+        lda sk_proto,x
+        cmp #2
+        beq @udpidle
+        lda sk_ir
+        and #$08
+        bne @io
+        lda sk_sr
+        beq @closed
+        cmp #$18
+        bcc @again              ; INIT .. ESTABLISHED ($17): not yet
+        jmp sk_nothing          ; the peer has closed
+@closed: lda sk_flags,x
+        and #SKF_WASUP
+        beq @io
+        jmp sk_nothing
+@udpidle: lda sk_sr
+        cmp #$22
+        bne @io
+@again: lda #SKE_AGAIN
+        sec
+        rts
+@io:    lda #SKE_IO
+        sec
+@out:   rts
+@data:  lda #$28                ; Sn_RX_RD
+        jsr getptr
+        lda sk_n
+        asl a
+        asl a
+        asl a
+        ora #$60
+        sta ringbase
+        lda SK_BUF
+        sta dst
+        lda SK_BUF+1
+        sta dst+1
+        ldx sk_n
+        lda sk_proto,x
+        cmp #2
+        beq @udp
+        jsr sk_min              ; TCP: what is there, up to what was asked
+        jsr sk_fill
+        bra @commit
+@udp:   lda #8                  ; the datagram: IP(4), port(2), length(2), data
+        sta cnt
+        lda dst
+        pha
+        lda dst+1
+        pha
+        lda #<peer
+        sta dst
+        lda #>peer
+        sta dst+1
+        jsr rx_copy
+        pla
+        sta dst+1
+        pla
+        sta dst
+        lda peer+6
+        sta hi1
+        lda peer+7
+        sta lo1
+        jsr sk_min              ; what does not fit is lost, as recv() loses it
+        sec
+        lda lo1
+        sbc sk_want
+        sta sk_skip
+        lda hi1
+        sbc sk_want+1
+        sta sk_skip+1
+        jsr sk_fill
+        clc                     ; past the rest of the datagram
+        lda ptrlo
+        adc sk_skip
+        sta ptrlo
+        lda ptrhi
+        adc sk_skip+1
+        sta ptrhi
+@commit: lda #$28
+        jsr putptr
+        lda #$40                ; RECV
+        jsr command
+        bcc :+
+        lda #SKE_IO             ; (the carry stays set)
+:       rts
+
+; sk_want bytes (0..SK_CAP) from the ring into the caller's bank; SK_LEN = how many.
+sk_fill:
+        lda sk_want
+        sta SK_LEN
+        lda sk_want+1
+        sta SK_LEN+1
+@more:  jsr sk_chunk
+        beq @done
+        jsr sk_map
+        sta $C005               ; RAMWRT aux
+        jsr rx_copy
+        sta $C004
+        jsr sk_unmap
+        clc
+        lda dst
+        adc cnt
+        sta dst
+        bcc @more
+        inc dst+1
+        bra @more
+@done:  rts
+
+; cnt = the next burst of sk_want, at most 255; sk_want less it. Z: nothing left.
+sk_chunk:
+        lda sk_want+1
+        beq @last
+        lda #255
+        sta cnt
+        sec
+        lda sk_want
+        sbc #255
+        sta sk_want
+        bcs :+
+        dec sk_want+1
+:       lda cnt
+        rts
+@last:  lda sk_want
+        sta cnt
+        stz sk_want
+        cmp #0
+        rts
+
+; The caller's bank for the burst. 80STORE off: with it on, RAMRD and RAMWRT do not govern
+; the text and hi-res pages.
+sk_map: lda $C018
+        sta sk_80
+        sta $C000
+        lda SK_BANK
+        sta $C073
+        rts
+sk_unmap:
+        bit sk_80
+        bpl :+
+        sta $C001
+:       rts
+
+sk_write:
+        lda SK_LEN
+        ora SK_LEN+1
+        bne :+
+        jmp sk_nothing
+:       jsr sk_checkbuf
+        bcc :+
+        rts
+:       jsr sk_look
+        ldx sk_n
+        lda sk_proto,x
+        cmp #2
+        beq @udp
+        lda sk_ir
+        and #$08
+        bne @io
+        lda sk_sr
+        cmp #$17
+        beq @ready
+        cmp #$1C
+        beq @ready
+        cmp #0
+        beq @closed
+        cmp #$18
+        bcc @again              ; still connecting
+        bra @pipe
+@closed: lda sk_flags,x
+        and #SKF_WASUP
+        beq @io
+@pipe:  lda #SKE_PIPE
+        sec
+        rts
+@udp:   lda sk_sr
+        cmp #$22
+        bne @pipe
+        lda SK_LEN+1            ; a datagram goes whole or not at all
+        cmp sk_want+1
+        bne @inval
+        lda SK_LEN
+        cmp sk_want
+        bne @inval
+@ready: jsr sk_sent             ; the send before this one
+        bcs @out
+        lda #$20
+        jsr sk_size
+        bcs @out
+        beq @again
+        ldx sk_n
+        lda sk_proto,x
+        cmp #2
+        bne @tcp
+        lda hi1                 ; UDP: room for all of it
+        cmp sk_want+1
+        bcc @again
+        bne @copy
+        lda lo1
+        cmp sk_want
+        bcc @again
+        bra @copy
+@inval: lda #SKE_INVAL
+        sec
+        rts
+@again: lda #SKE_AGAIN
+        sec
+        rts
+@io:    lda #SKE_IO
+        sec
+@out:   rts
+@tcp:   jsr sk_min
+@copy:  lda #$24                ; Sn_TX_WR
+        jsr getptr
+        lda sk_n
+        asl a
+        asl a
+        asl a
+        ora #$40
+        sta ringbase
+        lda SK_BUF
+        sta buffer
+        lda SK_BUF+1
+        sta buffer+1
+        lda sk_want
+        sta SK_LEN
+        lda sk_want+1
+        sta SK_LEN+1
+@more:  jsr sk_chunk
+        beq @send
+        jsr sk_map
+        sta $C003               ; RAMRD aux: this code is in the card, which it does not move
+        jsr tx_copy
+        sta $C002
+        jsr sk_unmap
+        clc
+        lda buffer
+        adc cnt
+        sta buffer
+        bcc @more
+        inc buffer+1
+        bra @more
+@send:  lda #$24
+        jsr putptr
+        lda #2                  ; SEND_OK and TIMEOUT from before
+        jsr sockaddr
+        lda #$18
+        jsr writereg
+        lda #$20                ; SEND
+        jsr command
+        bcs @io
+        ldx sk_n
+        lda sk_flags,x
+        ora #SKF_PEND
+        sta sk_flags,x
+        clc
+        rts
+
+; The chip takes one SEND at a time. Wait a little for the last to be acknowledged (a LAN
+; peer answers well inside this); past that the caller sleeps and tries again.
+sk_sent:
+        ldx sk_n
+        lda sk_flags,x
+        and #SKF_PEND
+        beq @ok
+        lda #64
+        sta sk_spin
+@again: jsr sk_look
+        ldx sk_n
+        lda sk_flags,x
+        and #SKF_PEND
+        beq @ok
+        lda sk_ir
+        and #$08
+        bne @io
+        dec sk_spin
+        bne @again
+        lda #SKE_AGAIN
+        sec
+        rts
+@io:    lda #SKE_IO
+        sec
+        rts
+@ok:    clc
+        rts
+
+; A connected stream is closed with a FIN (DISCON); anything else is just closed.
+sk_close:
+        jsr sk_look
+        ldx sk_n
+        stz sk_flags,x
+        lda sk_proto,x
+        stz sk_proto,x
+        cmp #1
+        bne @hard
+        lda sk_sr
+        cmp #$17
+        beq @fin
+        cmp #$1C
+        bne @hard
+@fin:   lda #$08
+        bra :+
+@hard:  lda #$10
+:       jsr command
+        clc                     ; the descriptor is gone whatever the chip said
+        rts
+
 found:  .byte "W5100 slot "
 found_slot: .byte '0',0
 none:   .byte "no W5100 found",0
@@ -770,4 +1447,20 @@ peer:   .res 8                  ; UDP source IP, port and length
 socket_state: .byte 0           ; opcode 6: Sn_SR
 socket_irq:   .byte 0           ; opcode 6: Sn_IR
 reason: .byte 0                 ; why the last call failed (R_*), 0 after a success
+sockpage: .byte 4               ; the register page of the socket in hand
+sk_op:  .byte 0
+sk_n:   .byte 0
+sk_pick: .byte 0
+sk_busy: .byte 0
+sk_sr:  .byte 0
+sk_ir:  .byte 0
+sk_st:  .byte 0
+sk_80:  .byte 0
+sk_spin: .byte 0
+sk_want: .word 0
+sk_skip: .word 0
+sk_eph: .byte $C0, 0            ; network byte order, counting up from 49152
+sk_flags: .res SK_SOCKETS
+sk_proto: .res SK_SOCKETS
+sk_bit: .byte 1, 2, 4, 8
 drv_end:

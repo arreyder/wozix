@@ -405,6 +405,129 @@ static uint8_t d2_io(uint16_t a)
     return 0;
 }
 
+/* --w5100-net [N]: sockets behind the W5100's registers (A2-982). The destination port picks
+ * the peer: 1 refuses, 2 never answers, 3 acknowledges a send 300 ms late, 7 echoes, 9 takes
+ * everything and sums it, 19 sends N bytes (16384) and closes; any other accepts and says
+ * nothing. The network is far faster than the CPU: what fits the ring is there. */
+static bool w5_net;
+static unsigned long w5_src_len = 16384, w5_src_total;
+static struct w5sock {
+    uint16_t rx_wr, tx_ack, tx_sent, dport;
+    unsigned long long connect_at, close_at, ack_at, data_at;
+    unsigned long src_left, src_pos, sunk;
+    unsigned sum, opens, fins, recvs, sends;
+    uint8_t q[8192];
+    unsigned qh, qt;
+} w5s[4];
+
+#define W5R(n, r)  (0x400 + 0x100 * (n) + (r))
+static uint16_t w5_get16(unsigned at) { return (uint16_t)(w5_mem[at] << 8 | w5_mem[at + 1]); }
+static void w5_put16(unsigned at, uint16_t v) { w5_mem[at] = (uint8_t)(v >> 8); w5_mem[at + 1] = (uint8_t)v; }
+
+static void w5_sizes(int n)
+{
+    w5_put16(W5R(n, 0x26), (uint16_t)(w5s[n].rx_wr - w5_get16(W5R(n, 0x28))));
+    w5_put16(W5R(n, 0x20), (uint16_t)(2048 - (uint16_t)(w5_get16(W5R(n, 0x24)) - w5s[n].tx_ack)));
+}
+
+static void w5_rx(int n, uint8_t v) { w5_mem[0x6000 + 0x800 * n + (w5s[n].rx_wr++ & 2047)] = v; }
+static unsigned w5_room(int n) { return 2048u - (uint16_t)(w5s[n].rx_wr - w5_get16(W5R(n, 0x28))); }
+
+static void w5_command(int n, uint8_t cmd)
+{
+    struct w5sock *s = &w5s[n];
+    uint8_t *sr = &w5_mem[W5R(n, 3)];
+    int udp = (w5_mem[W5R(n, 0)] & 15) == 2;
+
+    switch (cmd) {
+    case 0x01:                                          /* OPEN */
+        *sr = udp ? 0x22 : (w5_mem[W5R(n, 0)] & 15) == 1 ? 0x13 : 0;
+        s->rx_wr = s->tx_ack = s->tx_sent = 0;
+        w5_put16(W5R(n, 0x22), 0); w5_put16(W5R(n, 0x24), 0); w5_put16(W5R(n, 0x28), 0);
+        w5_mem[W5R(n, 2)] = 0;
+        s->qh = s->qt = 0; s->src_left = 0; s->connect_at = s->close_at = s->ack_at = 0;
+        s->dport = w5_get16(W5R(n, 0x10));
+        s->opens++;
+        break;
+    case 0x04:                                          /* CONNECT */
+        s->dport = w5_get16(W5R(n, 0x10));
+        *sr = 0x15;
+        s->connect_at = cycles + (s->dport == 2 ? 400000 : 20000);
+        break;
+    case 0x08:                                          /* DISCON: a FIN */
+        if (*sr == 0x17 || *sr == 0x1C) {
+            s->fins++;
+            *sr = 0x18;
+            s->close_at = cycles + 5000;
+        }
+        break;
+    case 0x10:                                          /* CLOSE */
+        *sr = 0;
+        s->connect_at = s->close_at = s->ack_at = 0;
+        break;
+    case 0x20: {                                        /* SEND */
+        uint16_t end = w5_get16(W5R(n, 0x24)), at = s->tx_sent, len = (uint16_t)(end - at), i;
+        if (udp) {
+            s->dport = w5_get16(W5R(n, 0x10));
+            if (s->dport == 7 && w5_room(n) >= 8u + len) {
+                for (i = 0; i < 4; i++) w5_rx(n, w5_mem[W5R(n, 0x0C) + i]);
+                w5_rx(n, 0); w5_rx(n, 7); w5_rx(n, (uint8_t)(len >> 8)); w5_rx(n, (uint8_t)len);
+            }
+        }
+        for (i = 0; i < len; i++) {
+            uint8_t v = w5_mem[0x4000 + 0x800 * n + ((at + i) & 2047)];
+            if (udp && s->dport == 7) w5_rx(n, v);
+            else if (s->dport == 7) s->q[s->qt++ % sizeof s->q] = v;
+            else { s->sunk++; s->sum += v; }
+        }
+        s->tx_sent = end;
+        s->sends++;
+        s->ack_at = cycles + (s->dport == 3 ? 300000 : 200);
+        break;
+    }
+    case 0x40:                                          /* RECV */
+        s->recvs++;
+        break;
+    }
+    w5_sizes(n);
+}
+
+static void w5_pump(void)
+{
+    int n;
+    for (n = 0; n < 4; n++) {
+        struct w5sock *s = &w5s[n];
+        uint8_t *sr = &w5_mem[W5R(n, 3)], *ir = &w5_mem[W5R(n, 2)];
+        if (s->connect_at && cycles >= s->connect_at) {
+            s->connect_at = 0;
+            if (s->dport == 1) { *sr = 0; *ir |= 0x02; }
+            else if (s->dport == 2) { *sr = 0; *ir |= 0x08; }
+            else {
+                *sr = 0x17; *ir |= 0x01;
+                if (s->dport == 19) {
+                    s->src_left = w5_src_total; s->src_pos = 0; s->data_at = cycles + 50000;
+                }
+            }
+        }
+        if (s->close_at && cycles >= s->close_at) { s->close_at = 0; *sr = 0; }
+        if (s->ack_at && cycles >= s->ack_at) {
+            s->ack_at = 0; s->tx_ack = s->tx_sent; *ir |= 0x10;
+            w5_sizes(n);
+        }
+        if (*sr == 0x17) {
+            while (s->qh != s->qt && w5_room(n)) w5_rx(n, s->q[s->qh++ % sizeof s->q]);
+            if (s->dport == 19 && cycles >= s->data_at) {
+                while (s->src_left && w5_room(n)) {
+                    w5_rx(n, (uint8_t)(s->src_pos * 7 + (s->src_pos >> 8)));
+                    s->src_pos++; s->src_left--;
+                }
+                if (!s->src_left) { *sr = 0x1C; *ir |= 0x02; }
+            }
+            w5_sizes(n);
+        }
+    }
+}
+
 /* Slot I/O $C090-$C0FF of the cards --w5100, --echo-io and --ff-io make. Returns true if one
  * of them answers. */
 static bool slot_dev(uint16_t a, bool writing, uint8_t v, uint8_t *out)
@@ -440,9 +563,16 @@ static bool slot_dev(uint16_t a, bool writing, uint8_t v, uint8_t *out)
         case 5: if (writing) w5_ar0 = v; else *out = w5_ar0; break;
         case 6: if (writing) w5_ar1 = v; else *out = w5_ar1; break;
         default:                            /* IDM_DR, the data port, auto-increment on MR bit 1 */
-            if (writing)
+            if (w5_net && at >= 0x400 && at < 0x800 && writing && (at & 0xFF) == 1)
+                w5_command((at >> 8) - 4, v);   /* accepted at once: CR reads 0 */
+            else if (w5_net && at >= 0x400 && at < 0x800 && writing && (at & 0xFF) == 2)
+                w5_mem[at] &= (uint8_t)~v;      /* Sn_IR: a 1 clears */
+            else if (writing) {
                 w5_mem[at] = v;
-            else
+                if (w5_net && at >= 0x400 && at < 0x800 &&
+                    ((at & 0xFF) == 0x29 || (at & 0xFF) == 0x25))
+                    w5_sizes((at >> 8) - 4);
+            } else
                 *out = w5_mem[at];
             if (w5_mr & 2) {
                 at = (at + 1) & 0x7FFF;
@@ -609,6 +739,10 @@ static void wr(uint16_t a, uint8_t v)
     if (a >= 0xC090 && a < 0xC100) {
         uint8_t ignored;
 
+        if (w5_net && a == 0xC0FF) {            /* a program's cycle mark (A2-982) */
+            printf("MARK %u @%llu\n", v, cycles);
+            return;
+        }
         if (slot_dev(a, true, v, &ignored))
             return;
     }
@@ -924,6 +1058,10 @@ int main(int argc, char **argv)
                 w5_ar0 = (uint8_t)(ar >> 8);
                 w5_ar1 = (uint8_t)ar;
             }
+        } else if (!strcmp(argv[i], "--w5100-net")) {
+            w5_net = true;
+            w5_src_total = i + 1 < argc && argv[i + 1][0] != '-' ? strtoul(argv[++i], NULL, 0)
+                                                                 : w5_src_len;
         } else if (!strcmp(argv[i], "--echo-io") && i + 1 < argc) {
             echo_slot = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--ff-io") && i + 1 < argc) {
@@ -1009,6 +1147,11 @@ int main(int argc, char **argv)
     cpu = vrEmu6502New(nmos ? CPU_6502U : CPU_W65C02, rd, wr);
     vrEmu6502SetPC(cpu, 0x220);
     while (cycles < limit) {
+        static unsigned long long w5_next;
+        if (w5_net && cycles >= w5_next) {
+            w5_pump();
+            w5_next = cycles + 64;
+        }
         if (ssc_in_fd >= 0 && sscqh == sscqt && !(cycles % 2000)) {
             struct pollfd pf = { ssc_in_fd, POLLIN, 0 };
 
@@ -1318,6 +1461,12 @@ int main(int argc, char **argv)
             printf(" %d:%u", sl, io_w47[sl]);
         printf(" w5100 mr=%02X ar=%02X%02X reads=%u writes=%u\n", w5_mr, w5_ar0, w5_ar1,
                w5_reads, w5_writes);
+    }
+    for (i = 0; w5_net && i < 4; i++)
+        printf("W5NET %d opens=%u sr=%02X sends=%u recvs=%u fins=%u sunk=%lu sum=%u left=%lu\n",
+               i, w5s[i].opens, w5_mem[W5R(i, 3)], w5s[i].sends, w5s[i].recvs, w5s[i].fins,
+               w5s[i].sunk, w5s[i].sum, w5s[i].src_left);
+    {
     }
     printf("BOOTINFO");
     for (i = 0; i < 100; i++)

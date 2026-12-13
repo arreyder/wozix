@@ -1,6 +1,7 @@
 /* poll() (A2-961): <poll.h>. Descriptors 0-7 go to the kernel (SYS_POLL), gateway
  * connections to the gateway through net.c. */
 #include <errno.h>
+#include <ksock.h>
 #include <poll.h>
 #include "internal.h"
 #include "../include/net.h"
@@ -15,6 +16,7 @@ extern int maux_sock_poll(unsigned char id) MAUX_WEAK;
 #define T_PIPE_W 2
 #define T_READS  3              /* console, serial line: the kernel knows; writes never wait */
 #define T_READY  4              /* files, /dev/null, block devices */
+#define T_SOCK   5              /* a chip socket: the kernel knows "readable", we ask the rest */
 
 static const unsigned char bit[8] = {1, 2, 4, 8, 16, 32, 64, 128};
 
@@ -59,9 +61,34 @@ static unsigned char kind(int fd)
         return T_PIPE_R;
     if (t == FDST_PIPE_W)
         return T_PIPE_W;
+    if (t == FDST_SOCK)
+        return T_SOCK;
     if (t >= FD_DEV_BASE && t != FD_DEV_BASE + 4)       /* + 4 is /dev/null */
         return T_READS;
     return T_READY;
+}
+
+/* a chip socket's events (A2-982): what was asked, the errors and the hang-up */
+static short ksock_events(int fd, short events)
+{
+    unsigned char parm[6];
+    unsigned r;
+    short got = 0;
+    parm[0] = NETOP_SSTAT;
+    parm[1] = (unsigned char)fd;
+    parm[2] = parm[3] = parm[4] = parm[5] = 0;
+    r = maux_syscall_a(SYS_NET, parm);
+    if (r & 0x100u)
+        return POLLERR;
+    if (r & KSOCK_IN)
+        got |= events & POLLIN;
+    if (r & KSOCK_OUT)
+        got |= events & POLLOUT;
+    if (r & KSOCK_HUP)
+        got |= POLLHUP;
+    if (r & KSOCK_ERR)
+        got |= POLLERR;
+    return got;
 }
 
 /* the gateway's bits for NET_FD(id) as poll's, the asked ones and the errors */
@@ -93,7 +120,7 @@ static short sock_events(int fd, short events)
 int poll(struct pollfd *fds, nfds_t nfds, int timeout)
 {
     unsigned char type[8];
-    unsigned char mask = 0, skip = 0, hup = 0, interval = 2, m, sockets = 0;
+    unsigned char mask = 0, skip = 0, hup = 0, interval = 2, m, sockets = 0, chip_out = 0;
     unsigned long now, end = 0, until;
     struct pollfd *p;
     nfds_t i;
@@ -129,6 +156,8 @@ int poll(struct pollfd *fds, nfds_t nfds, int timeout)
                     goto counted;
             }
             mask |= bit[p->fd];                 /* pipes always: hang-ups are asked for or not */
+            if (m == T_SOCK && (p->events & POLLOUT))
+                chip_out |= bit[p->fd];
         }
 counted:
         if (p->revents)
@@ -137,6 +166,16 @@ counted:
 
     for (;;) {
         n = fixed;
+        /* writability is not the kernel's to wake on: ask, and ask again after a while */
+        if (chip_out)
+            for (i = 0; i < nfds; ++i) {
+                p = fds + i;
+                if ((unsigned)p->fd < 8u && (chip_out & bit[p->fd])) {
+                    p->revents = ksock_events(p->fd, p->events);
+                    if (p->revents)
+                        ++n;
+                }
+            }
         if (sockets)
             for (i = 0; i < nfds; ++i) {
                 p = fds + i;
@@ -152,13 +191,13 @@ counted:
         if (n || timeout == 0)
             until = now;
         else {
-            until = sockets || skip ? now + interval : end;
+            until = sockets || skip || chip_out ? now + interval : end;
             if (timeout > 0 && (long)(until - end) > 0)
                 until = end;
-            if (timeout < 0 && !sockets && !skip)
+            if (timeout < 0 && !sockets && !skip && !chip_out)
                 until = 0;                      /* no deadline */
         }
-        if (!until && (n || timeout >= 0 || sockets || skip))
+        if (!until && (n || timeout >= 0 || sockets || skip || chip_out))
             until = 1;
         m = mask & (unsigned char)~skip;
         r = m || !n ? kpoll(m, until, &hup) : 0;
@@ -169,8 +208,12 @@ counted:
         for (i = 0; i < nfds; ++i) {            /* what the kernel's answer means, fd by fd */
             p = fds + i;
             if ((unsigned)p->fd >= 8u || !(r & bit[p->fd]) || (type[p->fd] != T_PIPE_R &&
-                type[p->fd] != T_PIPE_W && type[p->fd] != T_READS))
+                type[p->fd] != T_PIPE_W && type[p->fd] != T_READS && type[p->fd] != T_SOCK))
                 continue;
+            if (type[p->fd] == T_SOCK) {
+                p->revents = ksock_events(p->fd, p->events);
+                continue;
+            }
             if (type[p->fd] == T_PIPE_R) {
                 p->revents = p->events & POLLIN;
                 if (hup & bit[p->fd])
@@ -194,7 +237,7 @@ counted:
             return -1;
         if (timeout > 0 && (long)(now - end) >= 0)
             return 0;
-        if (sockets && interval < 16)
+        if ((sockets || chip_out) && interval < 16)
             interval <<= 1;
     }
 }

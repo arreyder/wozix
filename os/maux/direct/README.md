@@ -43,7 +43,7 @@ by `__init`'s driver loader (see "Micro-drivers" below).
 | `b59_direct.c` | the bank-59 entry |
 | `direct.s` | `$BF00` glue, reboot, interrupt gap; run-once `__init`, the micro-driver loader and boot messages |
 | `drv/` | boot-time micro-drivers (`drv.inc`, `drv.cfg`, `nsc.s`: the No-Slot Clock) loaded from `/lib/drv` into the card's free RAM at boot (A2-929) |
-| `kernel/` | maux patches, applied to a private copy of the patched tree: `0001` boot without ProDOS, `0002` `SYS_POLL` on the console keyboard, `0003` a killed process closes its pipes, `0004` `^C` stops a program that is still loading, `0005` `COPYOUT_ENTRY` copies four bytes a round, `0006` a uid and gid for every process, `SYS_CRED`, and `kill` between users only for root, `0007` a session id for every process, and the x bit asked of a warm spawn, `0008` banks and file slots kept for root, and a console wake at the front of the run queue, `0009` preserves block I/O status across LC bank selection, `0010` `COPYIN_ENTRY` runs in the Language Card, `0011` and `0012` pace the serial line and add the idle receive mode, `0013` a read or write with bit 15 of its count set fails `EAGAIN` instead of waiting (`O_NONBLOCK`), `SYS_POLL` reports a pipe's room and hang-ups, and a drained pipe wakes pollers `0014` LSEG2, where the cold code of `0012`, `0013` and `SER_DETECT` live (the boot image now has the loader's maximum of 8 segments) |
+| `kernel/` | maux patches, applied to a private copy of the patched tree: `0001` boot without ProDOS, `0002` `SYS_POLL` on the console keyboard, `0003` a killed process closes its pipes, `0004` `^C` stops a program that is still loading, `0005` `COPYOUT_ENTRY` copies four bytes a round, `0006` a uid and gid for every process, `SYS_CRED`, and `kill` between users only for root, `0007` a session id for every process, and the x bit asked of a warm spawn, `0008` banks and file slots kept for root, and a console wake at the front of the run queue, `0009` preserves block I/O status across LC bank selection, `0010` `COPYIN_ENTRY` runs in the Language Card, `0011` and `0012` pace the serial line and add the idle receive mode, `0013` a read or write with bit 15 of its count set fails `EAGAIN` instead of waiting (`O_NONBLOCK`), `SYS_POLL` reports a pipe's room and hang-ups, and a drained pipe wakes pollers `0014` LSEG2, where the cold code of `0012`, `0013` and `SER_DETECT` live (the boot image now has the loader's maximum of 8 segments), `0015` socket descriptors on a driver's hook |
 | `vfs/` | direct-only fixes and speedups to the pinned Minix VFS: `0003` free counts a byte at a time, `0004` 128-byte bank copies, `0005` `mx_copy` in assembly, `0006` `mx_read` once a zone, `0007` directories walked in the cached zone, `0008` a write counter for `pdos.c`'s remembered path, `0009` the free count, directory scan and name copy in assembly, `0010` `mx_perm`: rwx, search, sticky and the owner of what is created, `0011` a clock for the inodes and a volume that stays dirty once mounted |
 
 Both builds use the [shared series](../vfs/b59-patches/README.md) for
@@ -92,17 +92,17 @@ qualification of these network modes remains open.
 | where | what |
 |---|---|
 | main `$1000-$12FC` | resident glue (768 B reserved, 3 B spare) |
-| main `$1300-$1AFF` | LSEG: 89 B free |
-| main `$2000-$A778` | flat kernel; 111 B free below `$A7E8` |
+| main `$1300-$1AFF` | LSEG: 67 B free |
+| main `$2000-$A7A8` | flat kernel; 63 B free below `$A7E8` |
 | main `$0A00-$0ABF` | `COPYIN_LC` as the image stages it (a segment of its own, A2-933): copied to the card first thing, free after |
-| main `$A800-$B3FF` | `__init` (code and strings to `$B3FB`: **4 bytes free**); the io_buffer pool afterwards |
+| main `$A800-$B3FF` | `__init` (code and strings to `$B3FC`: **3 bytes free**); the io_buffer pool afterwards |
 | main `$B400-$B7FF` | KSEG staging until `kseg` has copied it; then `__init`'s BSS (`bi`, the boot log buffer, the driver log: to `$B7C8`) until `bootmsg` has written `/var/log/dmesg` |
 | main `$B800-$BBFF` | the rest of KSEG staging; then the driver loader's buffers (the directory block, a 256-byte file chunk, a path: to `$BB4B`), dead when the kernel starts |
 | main `$BC00-$BFFF` | KSEG staging, gone after boot |
 | main `$BF00-$BFFF` | the global page the kernel expects, built by `__init` |
 | LC bank 2 `$D400-$DFFF` | KSEG, as before |
-| LC bank 2 `$D000-$D3FF` | **LSEG2** (A2-964, `0014`, `src/kernel/lseg2.s`): cold code reached through `KSEG_CALL` (112 cycles more than a `jsr`, so nothing on the read or write path); staged at main `$1B00` and copied by `__init` with KSEG; 288 B used of 1,024 |
-| LC `$E000-$E0FF` | `COPYIN_LC` (A2-909): 172 bytes of code, which patches its own operands, in the card's common half; `__init` copies the whole page, so `$E0C0-$E0FF` is whatever followed it at `$0AC0`, and nothing uses it |
+| LC bank 2 `$D000-$D3FF` | **LSEG2** (A2-964, `0014`, `src/kernel/lseg2.s`): cold code reached through `KSEG_CALL` (112 cycles more than a `jsr`, so nothing on the read or write path); staged at main `$1B00` and copied by `__init` with KSEG; 730 B used of 1,024 |
+| LC `$E000-$E0FF` | `COPYIN_LC` (A2-909): 172 bytes of code, which patches its own operands, in the card's common half. `__init` copies the whole page, staged zero-padded, so `$E0C0-$E0FF` is clear at every boot: the [socket driver ABI's page](drv/sock-abi.md) (A2-982) |
 | LC `$E100-$FEFF` | the **driver arena** (7,680 B): `/lib/drv/*.drv` images, below; nothing stays there unless a driver says it is resident. `$FF00-$FFFF` is the vectors and the `RTS` at `$FF58` |
 | LC bank 1 `$D000-$DFFF` | ProDOS's, now **free (4 KB), not yet used**; `KSEG_CALL` does not reach it |
 | aux bank 59 | Minix library and `pdos.c` (own link script, `b59.ld`); the image ends `$B5C3`, 1,549 B below the fixed page at `$BBD0` |
@@ -660,8 +660,8 @@ slot 3's ROM off also sets the //e's INTC8ROM, as its 80-column firmware does.
 
 **Space.** The arena is `$E100-$FEFF`, 7,680 bytes. `nsc.drv` is not resident:
 it asks nothing of the card once it has run (its image is overwritten by the next
-file or left to be). `__init` has **2 bytes free** below `$B400`: its code and
-strings are 3,070 of 3,072 bytes, after the BSS moved out into the io_buffer
+file or left to be). `__init` has **3 bytes free** below `$B400`: its code and
+strings are 3,069 of 3,072 bytes, after the BSS moved out into the io_buffer
 above (`direct.cfg`). `direct.s` is read before the kernel runs, so an ordinary
 bug in it is a boot failure: `scripts/check-direct-drv.py` boots 27 cards.
 
@@ -672,7 +672,8 @@ serialized kernel-call interface for socket 0 TCP and UDP: a transfer sets the
 chip's address once per ring stretch and streams through the data port (5,100
 cycles for 255 bytes, 7 times faster than addressing each byte), a refused call
 says why in the mailbox, and operation 7 discards a datagram that can never be
-received. No userland syscall exposes that interface yet. `/bin/w5100ctl` reads the selected slot from the
+received. No userland syscall exposes that mailbox; programs use the kernel's
+sockets (next section). `/bin/w5100ctl` reads the selected slot from the
 boot log, accepts an explicit `--slot` override, and requires root for changes. The
 [driver ABI and probe limitations](drv/w5100-abi.md) describe the mailbox,
 buffer bounds, interrupt behavior and the risk of probing unrecognized ROM-less
@@ -690,6 +691,47 @@ card (`sim.c --nsc`, `--lc`): the clock in 24- and 12-hour mode, without a chip,
 after `bye`; `nodrv=` in eight spellings; thirteen bad files; one-shot and resident
 drivers, overlap, a failing init, an RTC driver of another kind, names that are
 not drivers, the 12 entries, and no `/lib/drv`.
+
+## Kernel sockets on the chip (A2-982)
+
+`<ksock.h>`: `ksock_open(KSOCK_TCP or KSOCK_UDP, addr, port, lport)` returns a
+descriptor. `read`, `write`, `close`, `poll` and `O_NONBLOCK` work on it, and
+the socket is given back when its last descriptor closes, at `exit` included.
+The bytes go straight between the chip and the caller's memory: no daemon, no
+extra copy. `netd` remains the control plane (addresses, names, the serial
+fallback). The driver does the work, through the hook of
+[`drv/sock-abi.md`](drv/sock-abi.md); the kernel holds the descriptors, sleeps
+and cleans up (`0015`, `src/kernel/lseg2.s`).
+
+- Four sockets (the chip's). `open` does not wait for the connection: `poll`
+  for `POLLOUT`, or write. A refused or timed-out connection is `EIO`;
+  `ksock_status` says which.
+- A call moves at most 512 bytes, about 11 ms with interrupts off. A UDP write
+  is one datagram of up to 512 bytes; a longer one received is cut.
+- A blocking call retries on a timer (1 to 16 ticks, doubling while nothing
+  happens). It needs a tick source (Mockingboard or mouse card). No interrupt
+  handler touches the chip.
+- No `listen`/`accept` yet, and no BSD `socket()`: those names are the serial
+  gateway's.
+- A socket on descriptor 0-2 is treated as text by the SDK; call
+  `maux_set_binary(fd, 1)` first.
+
+**Measured (HOST, `sim.c`'s socket model: the chip and network are instant).**
+
+| 16 KiB | cycles/byte | kB/s at 1.02 MHz |
+|---|---|---|
+| direct receive / send | 21.2 / 21.4 | 48.2 / 47.8 |
+| through a broker process and a pipe | 140 / 130 | 7.3 / 7.9 |
+
+About 3,600 cycles of each call are overhead: a 1,024-byte bound reads 17.7
+cycles/byte and 2,048 reads 15.6, but hold interrupts off past a 60 Hz tick.
+
+`scripts/check-direct-ksock.py` (in the workstation suite) boots the card with
+`sim.c --w5100-net` and runs `test/ksockt.c`: 55 checks over connect, data both
+ways, `poll`, `EAGAIN`, refusal and timeout, UDP, the four-socket limit, a
+shared descriptor and reclaim at exit and after a kill; `--bench N` prints the
+table. Not run in
+MAME or on the chip.
 
 ## Booting from slot 5, the softSP and the Uthernet II in `lsslot` (A2-934)
 

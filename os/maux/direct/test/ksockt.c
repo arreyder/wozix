@@ -1,0 +1,355 @@
+/* ksockt: the kernel's chip sockets (A2-982) against sim.c --w5100-net, which picks the peer
+ * by port. A HOST test program, not installed on any card.
+ *
+ *   ksockt test N     the checks; the source port sends N bytes
+ *   ksockt nodev      without a chip: opening says ENODEV
+ *   ksockt rx|tx N    move N bytes through a socket, between two cycle marks
+ *   ksockt brx|btx N  the same through a broker process and a pipe */
+#include <errno.h>
+#include <fcntl.h>
+#include <ksock.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define MARK(v) (*(volatile unsigned char *)0xC0FF = (v))       /* sim.c prints the cycle */
+
+static const unsigned char peer[4] = {203, 0, 113, 1};
+static unsigned char buf[4096];
+static unsigned checks, bad;
+
+static void ok(int cond, const char *name)
+{
+    ++checks;
+    if (!cond) {
+        ++bad;
+        printf("FAIL %s errno=%d\n", name, errno);
+    }
+}
+
+static short wait_for(int fd, short events, int ms)
+{
+    struct pollfd p;
+    p.fd = fd;
+    p.events = events;
+    p.revents = 0;
+    return poll(&p, 1, ms) > 0 ? p.revents : 0;
+}
+
+static int tcp(unsigned port)
+{
+    return ksock_open(KSOCK_TCP, peer, port, 0);
+}
+
+static int connected(unsigned port)
+{
+    int fd = tcp(port);
+    if (fd >= 0 && !(wait_for(fd, POLLOUT, 3000) & POLLOUT))
+        printf("FAIL no connection to port %u errno=%d\n", port, errno);
+    return fd;
+}
+
+static void nonblock(int fd, int on)
+{
+    ok(fcntl(fd, F_SETFL, on ? O_NONBLOCK : 0) == 0, "fcntl");
+}
+
+static unsigned char pattern(unsigned i)
+{
+    return (unsigned char)(i * 7u + (i >> 8));
+}
+
+static int write_all(int fd, const unsigned char *p, unsigned n)
+{
+    while (n) {
+        int k = write(fd, p, n);
+        if (k <= 0)
+            return -1;
+        p += k;
+        n -= (unsigned)k;
+    }
+    return 0;
+}
+
+static void reap(pid_t pid)
+{
+    int status = -1;
+    ok(pid > 0 && waitpid(pid, &status, 0) == pid && status == 0, "child");
+}
+
+static void t_echo(void)
+{
+    int fd = tcp(7), n;
+    ok(fd >= 3, "open");
+    ok(wait_for(fd, POLLOUT, 3000) & POLLOUT, "connect");
+    ok(ksock_status(fd) & KSOCK_CONN, "connected");
+    nonblock(fd, 1);
+    n = read(fd, buf, 10);
+    ok(n == -1 && errno == EAGAIN, "read EAGAIN");
+    nonblock(fd, 0);
+    ok(write(fd, "hello, chip", 11) == 11, "write");
+    ok(wait_for(fd, POLLIN, 2000) == POLLIN, "poll in");
+    n = read(fd, buf, sizeof buf);
+    ok(n == 11 && !memcmp(buf, "hello, chip", 11), "echo");
+    ok(write(fd, "x", 1) == 1, "write 1");
+    n = read(fd, buf, sizeof buf);      /* has to sleep for it */
+    ok(n == 1 && buf[0] == 'x', "blocking read");
+    ok(wait_for(fd, POLLIN, 200) == 0, "poll times out");
+    ok(wait_for(fd, POLLIN | POLLOUT, 0) == POLLOUT, "poll out only");
+    ok(lseek(fd, 0, SEEK_CUR) == -1, "no seek");
+    ok(close(fd) == 0, "close");
+    ok(ksock_status(fd) == -1, "closed status");
+    ok(ksock_status(1) == -1, "not a socket");
+}
+
+static void t_source(unsigned total)
+{
+    int fd = tcp(19), n, largest = 0;
+    unsigned got = 0, wrong = 0, i;
+    ok(wait_for(fd, POLLIN, 3000) & POLLIN, "source");
+    while ((n = read(fd, buf, sizeof buf)) > 0) {
+        for (i = 0; i < (unsigned)n; ++i)
+            if (buf[i] != pattern(got + i))
+                ++wrong;
+        got += (unsigned)n;
+        if (n > largest)
+            largest = n;
+    }
+    ok(n == 0, "end of stream");
+    ok(got == total, "all of it");
+    ok(!wrong, "byte exact");
+    ok(largest == 512, "bounded read");
+    ok(wait_for(fd, POLLIN, 100) == (POLLIN | POLLHUP), "hang-up");
+    close(fd);
+}
+
+/* the same from a child: the bytes must land in the caller's bank, whichever it is */
+static void t_child_source(unsigned total)
+{
+    pid_t pid = fork();
+    if (pid == 0) {
+        unsigned before = bad;
+        t_source(total);
+        _exit(bad != before);
+    }
+    reap(pid);
+}
+
+static void t_failures(void)
+{
+    int fd = tcp(1), n;
+    ok(wait_for(fd, POLLOUT, 3000) & POLLERR, "refused");
+    n = read(fd, buf, 1);
+    ok(n == -1 && errno == EIO, "refused read");
+    n = write(fd, buf, 1);
+    ok(n == -1 && errno == EIO, "refused write");
+    close(fd);
+    fd = tcp(2);
+    ok(wait_for(fd, POLLOUT, 5000) & POLLERR, "timeout");
+    ok(ksock_status(fd) & KSOCK_TIMEO, "timeout says so");
+    close(fd);
+}
+
+static void t_send(void)
+{
+    int fd = connected(3), n;
+    unsigned i;
+    for (i = 0; i < sizeof buf; ++i)   /* the sim sums what it takes: a known buffer */
+        buf[i] = pattern(i);
+    nonblock(fd, 1);
+    ok(write(fd, buf, 100) == 100, "first send");
+    n = write(fd, buf, 100);
+    ok(n == -1 && errno == EAGAIN, "send not yet acknowledged");
+    ok(!(wait_for(fd, POLLOUT, 0) & POLLOUT), "not writable meanwhile");
+    nonblock(fd, 0);
+    ok(write(fd, buf, 100) == 100, "blocking send");
+    close(fd);
+    fd = connected(9);
+    ok(write(fd, buf, sizeof buf) == (int)sizeof buf, "4 KiB write");
+    close(fd);
+}
+
+static void t_udp(void)
+{
+    int fd = ksock_open(KSOCK_UDP, peer, 7, 1234), n;
+    unsigned i;
+    ok(fd >= 3, "udp open");
+    for (i = 0; i < 600; ++i)
+        buf[i] = pattern(i);
+    ok(write(fd, buf, 100) == 100, "udp send");
+    memset(buf + 1000, 0, 200);
+    n = read(fd, buf + 1000, 500);
+    ok(n == 100 && !memcmp(buf, buf + 1000, 100), "udp echo");
+    ok(write(fd, buf, 200) == 200, "udp send 2");
+    ok(write(fd, buf + 200, 30) == 30, "udp send 3");
+    n = read(fd, buf + 1000, 50);
+    ok(n == 50 && !memcmp(buf, buf + 1000, 50), "udp truncates");
+    n = read(fd, buf + 1000, 500);
+    ok(n == 30 && !memcmp(buf + 200, buf + 1000, 30), "udp next datagram");
+    nonblock(fd, 1);
+    n = read(fd, buf + 1000, 500);
+    ok(n == -1 && errno == EAGAIN, "udp EAGAIN");
+    n = write(fd, buf, 600);
+    ok(n == -1 && errno == EINVAL, "udp too long");
+    close(fd);
+}
+
+static void t_limits(void)
+{
+    int fd[4], i, five;
+    pid_t pid;
+    for (i = 0; i < 4; ++i)
+        fd[i] = connected(7);
+    ok(fd[0] >= 0 && fd[1] >= 0 && fd[2] >= 0 && fd[3] >= 0, "four sockets");
+    five = tcp(7);
+    ok(five == -1 && errno == EMFILE, "no fifth");
+    for (i = 0; i < 4; ++i)
+        close(fd[i]);
+    /* a child's close leaves the parent's descriptor working */
+    fd[0] = connected(7);
+    pid = fork();
+    if (pid == 0) {
+        close(fd[0]);
+        _exit(0);
+    }
+    reap(pid);
+    ok(write(fd[0], "kept", 4) == 4 && read(fd[0], buf, sizeof buf) == 4, "shared socket");
+    close(fd[0]);
+    /* a process that exits without closing gives its sockets back */
+    pid = fork();
+    if (pid == 0) {
+        for (i = 0; i < 4; ++i)
+            if (connected(7) < 0)
+                _exit(1);
+        _exit(0);
+    }
+    reap(pid);
+    for (i = 0; i < 4; ++i)
+        fd[i] = connected(7);
+    ok(fd[0] >= 0 && fd[1] >= 0 && fd[2] >= 0 && fd[3] >= 0, "reclaimed at exit");
+    for (i = 0; i < 4; ++i)
+        close(fd[i]);
+    /* and one killed while it sleeps in a read: the descriptors go at the reap */
+    pid = fork();
+    if (pid == 0) {
+        for (i = 0; i < 4; ++i)
+            fd[i] = connected(7);
+        read(fd[3], buf, 1);            /* nothing will come */
+        _exit(3);
+    }
+    sleep(2);
+    ok(kill(pid, SIGKILL) == 0, "kill");
+    {
+        int status = 0;
+        ok(waitpid(pid, &status, 0) == pid && status != 0 && status != (3 << 8), "killed");
+    }
+    for (i = 0; i < 4; ++i)
+        fd[i] = connected(7);
+    ok(fd[0] >= 0 && fd[1] >= 0 && fd[2] >= 0 && fd[3] >= 0, "reclaimed after kill");
+    for (i = 0; i < 4; ++i)
+        close(fd[i]);
+}
+
+static void rx(unsigned total, int broker)
+{
+    int p[2], fd, n;
+    unsigned got = 0;
+    pid_t pid = 0;
+    if (broker) {
+        if (pipe(p) < 0)
+            exit(1);
+        pid = fork();
+        if (pid != 0) {
+            close(p[1]);
+            while (got < total && (n = read(p[0], buf, sizeof buf)) > 0)
+                got += (unsigned)n;
+            MARK(2);
+            printf("moved %u\n", got);
+            reap(pid);
+            return;
+        }
+        close(p[0]);
+    }
+    fd = tcp(19);
+    wait_for(fd, POLLIN, 3000);
+    MARK(1);
+    if (broker) {
+        while ((n = read(fd, buf, sizeof buf)) > 0)
+            if (write_all(p[1], buf, (unsigned)n))
+                _exit(1);
+        _exit(0);
+    }
+    while (got < total && (n = read(fd, buf, sizeof buf)) > 0)
+        got += (unsigned)n;
+    MARK(2);
+    printf("moved %u\n", got);
+}
+
+static void tx(unsigned total, int broker)
+{
+    int p[2], fd, n;
+    unsigned left, k, i;
+    pid_t pid = 0;
+    for (i = 0; i < sizeof buf; ++i)
+        buf[i] = pattern(i);
+    if (broker) {
+        if (pipe(p) < 0)
+            exit(1);
+        pid = fork();
+        if (pid == 0) {
+            close(p[1]);
+            fd = connected(9);
+            MARK(1);
+            while ((n = read(p[0], buf, sizeof buf)) > 0)
+                if (write_all(fd, buf, (unsigned)n))
+                    _exit(1);
+            MARK(2);
+            _exit(0);
+        }
+        close(p[0]);
+        fd = p[1];
+    } else {
+        fd = connected(9);
+        MARK(1);
+    }
+    for (left = total; left; left -= k) {
+        k = left > sizeof buf ? (unsigned)sizeof buf : left;
+        if (write_all(fd, buf, k))
+            break;
+    }
+    if (broker) {
+        close(fd);
+        reap(pid);
+    } else
+        MARK(2);
+    printf("moved %u\n", total - left);
+}
+
+int main(int argc, char **argv)
+{
+    unsigned n = argc > 2 ? (unsigned)atoi(argv[2]) : 4096;
+    const char *what = argc > 1 ? argv[1] : "test";
+    if (!strcmp(what, "test")) {
+        t_echo();
+        t_source(n);
+        t_child_source(n);
+        t_failures();
+        t_send();
+        t_udp();
+        t_limits();
+    } else if (!strcmp(what, "nodev")) {
+        ok(tcp(7) == -1 && errno == ENODEV, "no chip");
+    } else if (!strcmp(what, "rx") || !strcmp(what, "brx")) {
+        rx(n, what[0] == 'b');
+    } else if (!strcmp(what, "tx") || !strcmp(what, "btx")) {
+        tx(n, what[0] == 'b');
+    } else {
+        return 2;
+    }
+    printf("KSOCKT %u/%u\n", checks - bad, checks);
+    return bad != 0;
+}

@@ -139,6 +139,11 @@ int maux_sock_poll(unsigned char id);
 #define FDST_PIPE_W 2
 #define FDST_FILE   3
 #define FDST_BLK    4
+#define FDST_SOCK   6           /* a socket on the network chip (A2-982, <ksock.h>) */
+
+#define SYS_NET     28
+#define NETOP_SOCK  7           /* open one: protocol, then the 8-byte address block */
+#define NETOP_SSTAT 8           /* its KSOCK_* bits */
 #define FD_DEV_BASE 0x80
 
 #define BANK_ID (*(volatile unsigned char *)0xFF2E)   /* this process's bank = pid */

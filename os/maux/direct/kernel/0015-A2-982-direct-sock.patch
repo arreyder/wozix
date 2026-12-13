@@ -1,0 +1,415 @@
+From 125a7f3b03d136fdeb2600e94473a8d870ed2d2d Mon Sep 17 00:00:00 2001
+From: wozix-maintainer <maintainer@wozix.invalid>
+Date: Sun, 13 Dec 2026 09:09:29 -0600
+Subject: [PATCH] Direct kernel: socket descriptors on a driver hook (A2-982)
+
+---
+ inc/mm.annex2.equ     |   1 +
+ inc/sc.proc.equ       |   2 +
+ src/kernel/lseg2.s    | 251 ++++++++++++++++++++++++++++++++++++++++++
+ src/kernel/pollnb.s   |  12 ++
+ src/kernel/procfd2.s  |   6 +
+ src/kernel/procmli.s  |   4 +
+ src/kernel/procmli3.s |   4 +
+ src/kernel/procnet.s  |  10 +-
+ 8 files changed, 289 insertions(+), 1 deletion(-)
+
+diff --git a/inc/mm.annex2.equ b/inc/mm.annex2.equ
+index d0442a5..eb789a1 100644
+--- a/inc/mm.annex2.equ
++++ b/inc/mm.annex2.equ
+@@ -200,6 +200,7 @@ OFT_PIPE_W  equ   2                ;OFT_TYPE tag: pipe write end
+ OFT_FILE    equ   3                ;OFT_TYPE tag: ProDOS-backed
+                                    ;file
+ OFT_VFS     equ   5                ;OFT_TYPE tag: Minix VFS file
++OFT_SOCK    equ   6                ;OFT_TYPE tag: a chip socket (A2-982)
+                                    ;(lab 0018); REFNUM = VFS ref
+                                    ;+$80, EOF in the slot's mark
+ OFT_BLK     equ   4                ;OFT_TYPE tag: /dev/sNdM
+diff --git a/inc/sc.proc.equ b/inc/sc.proc.equ
+index 8787349..5553c0a 100644
+--- a/inc/sc.proc.equ
++++ b/inc/sc.proc.equ
+@@ -400,6 +400,8 @@ NETOP_UNLOCK equ   3
+ NETOP_FLUSH equ   4
+ NETOP_STATS equ   5
+ NETOP_UNWAIT equ  6         ;withdraw a lock wait or handoff
++NETOP_SOCK equ  7          ;A2-982: open a socket (lseg2.s)
++NETOP_SSTAT equ 8          ;A2-982: a socket's readiness
+ * -- SYS_KSTAT (apple2-lab local, patch 0008, prockstat.s):
+ * -- measured system and per-PID resource accounting.
+ SYS_KSTAT   equ   29
+diff --git a/src/kernel/lseg2.s b/src/kernel/lseg2.s
+index 51ce819..2e22264 100644
+--- a/src/kernel/lseg2.s
++++ b/src/kernel/lseg2.s
+@@ -23,6 +23,8 @@
+ * set when it is ready.
+ PIPE_POLL   ldy   OFT_PIPE,x      ;X = the OFT index
+             lda   OFT_TYPE,x
++            cmp   #OFT_SOCK       ;A2-982
++            beq   SK_POLL
+             cmp   #OFT_PIPE_W
+             beq   :write
+             cmp   #OFT_PIPE_R
+@@ -45,6 +47,255 @@ PIPE_POLL   ldy   OFT_PIPE,x      ;X = the OFT index
+ :yes        sec
+             rts
+ 
++* A socket (Y = its number): ready when a read would not wait.
++* Writability is the SDK's to ask (NETOP_SSTAT): SYS_POLL has one
++* bit a descriptor.
++SK_POLL     sty   SK_N
++            tya
++            tax
++            lda   #SKOP_STAT
++            jsr   SK_DRV
++            bcs   :yes              ;no driver: the read says why
++            and   #SKS_READY
++            bne   :yes
++            jsr   SK_ARM            ;carry set: no tick, so ready
++            rts                     ;rather than a sleep for ever
++:yes        ldx   SK_N
++            stz   SK_BACK,x
++            sec
++            rts
++
++*---------------------------------------------------------------
++* Sockets (A2-982, os/maux/direct/drv/sock-abi.md): an open-file
++* entry of type OFT_SOCK, its socket number in OFT_PIPE. The
++* driver moves the bytes, straight between the chip and the
++* caller's bank; here are the descriptors, the sleeping and the
++* cleanup. The data is in the driver ABI's page, $E0C0-$E0FF,
++* which every boot clears: no driver leaves SK_HOOK 0.
++*
++* A read or write that would wait sleeps on SLP_CHAN with a
++* deadline of 1, 2, 4 ... 16 ticks and retries: no interrupt
++* handler touches the chip.
++*---------------------------------------------------------------
++SK_BUF      equ   $E0E0           ;the ABI's parameter block
++SK_BANK     equ   $E0E2
++SK_LEN      equ   $E0E3
++SK_LPORT    equ   $E0E5           ;lport 2, raddr 4, rport 2
++SK_PROTO    equ   $E0ED
++SK_N        equ   $E0EE           ;the socket in hand
++SK_SLOT     equ   $E0EF           ;the OFT entry being made
++SK_BACK     equ   $E0F0           ;4: each socket's backoff, ticks
++SK_HOOK     equ   $E0FE           ;the driver's entry, 0 = none
++SKOP_STAT   equ   0
++SKOP_OPEN   equ   1
++SKOP_READ   equ   2
++SKOP_WRITE  equ   3
++SKOP_CLOSE  equ   4
++SKS_READY   equ   $0D             ;IN, HUP, ERR
++SK_ENODEV   equ   $2F             ;device offline: ENODEV
++
++* The driver: A = the operation, X = its argument. Carry set: A =
++* the error.
++SK_DRV      ldy   SK_HOOK+1
++            beq   :none
++            jmp   (SK_HOOK)
++:none       lda   #SK_ENODEV
++            sec
++            rts
++
++* SYS_NET ops 7 and up. A = the result; carry set: A = the error.
++SK_SYS      lda   PRC_PARM
++            cmp   #NETOP_SOCK
++            beq   SK_OPEN
++            cmp   #NETOP_SSTAT
++            beq   SK_SSTAT
++SK_INVAL    lda   #ERR_INVAL
++            sec
++            rts
++
++* NETOP_SSTAT: arg = fd. A = the driver's status bits.
++SK_SSTAT    lda   PRC_PARM+1
++            cmp   #8
++            bcs   SK_INVAL
++            sta   P_FD
++            lda   K_CURPID
++            sta   P_PID
++            jsr   PRC_GET_FDOBJ     ;0 = closed
++            beq   SK_INVAL
++            cmp   #FD_DEV_BASE
++            bcs   SK_INVAL
++            tax
++            lda   OFT_TYPE,x
++            cmp   #OFT_SOCK
++            bne   SK_INVAL
++            lda   OFT_PIPE,x
++            tax
++            lda   #SKOP_STAT
++            jmp   SK_DRV
++
++* NETOP_SOCK: arg = 1 TCP or 2 UDP, buf = local port, peer
++* address, peer port (8 bytes, network order). A = the new fd.
++SK_OPEN     lda   SK_HOOK+1
++            beq   :nodev
++            lda   PRC_PARM+1
++            sta   SK_PROTO
++            jsr   PRC_SEL_CRBNK
++            lda   PRC_PARM+2
++            sta   K_CPY_PROC
++            lda   PRC_PARM+3
++            sta   K_CPY_PROC+1
++            lda   #<SK_LPORT
++            sta   K_CPY_MAIN
++            lda   #>SK_LPORT
++            sta   K_CPY_MAIN+1
++            lda   #8
++            sta   K_CPY_LEN
++            jsr   COPYIN_ENTRY
++            lda   K_CPY_ERR
++            bne   SK_INVAL
++            jsr   PRC_FND_FR_FD     ;P_FD
++            bcs   :full
++            jsr   OFT_SCAN          ;X = a free entry
++            bcs   :full
++            stx   SK_SLOT
++            lda   #0                ;the sockets held
++            ldx   #OFT_COUNT-1
++:held       ldy   OFT_TYPE,x
++            cpy   #OFT_SOCK
++            bne   :next
++            ldy   OFT_PIPE,x
++            ora   PL_BIT,y
++:next       dex
++            bne   :held
++            tax
++            lda   #SKOP_OPEN
++            jsr   SK_DRV
++            bcs   :out
++            ldx   SK_SLOT
++            sta   OFT_PIPE,x
++            tay
++            lda   #0
++            sta   SK_BACK,y
++            lda   #OFT_SOCK
++            sta   OFT_TYPE,x
++            lda   #1
++            sta   OFT_REFCNT,x
++            stx   P_TMP2
++            lda   K_CURPID
++            sta   P_PID
++            jsr   PRC_SET_FDOBJ
++            lda   P_FD
++            clc
++:out        rts
++:full       lda   #ERR_NFILE
++            sec
++            rts
++:nodev      lda   #SK_ENODEV
++            sec
++            rts
++
++* PRC_READ's and PRC_WRITE's socket arm. X = the OFT entry, carry
++* = write. The parameter list: buffer and requested count
++* (O_NONBLOCK's bit already off). Carry clear: done, the count
++* moved is in place. Set: A = the error; ERR_AGAIN = sleep and
++* retry (the wake is armed).
++SK_RW       lda   #SKOP_READ
++            bcc   :op
++            lda   #SKOP_WRITE
++:op         pha
++            lda   OFT_PIPE,x
++            sta   SK_N
++            lda   PRC_PARM+MLI_BUFLO
++            sta   SK_BUF
++            lda   PRC_PARM+MLI_BUFHI
++            sta   SK_BUF+1
++            lda   K_CURBANK
++            sta   SK_BANK
++            lda   PRC_PARM+MLI_REQLO
++            sta   SK_LEN
++            lda   PRC_PARM+MLI_REQHI
++            sta   SK_LEN+1
++            ldx   SK_N
++            pla
++            jsr   SK_DRV
++            bcs   :err
++            lda   SK_LEN
++            sta   PRC_PARM+MLI_TRANSLO
++            lda   SK_LEN+1
++            sta   PRC_PARM+MLI_TRANSHI
++            ldx   SK_N
++            stz   SK_BACK,x
++            clc
++            rts
++:err        cmp   #ERR_AGAIN
++            bne   :out
++            jsr   SK_ARM
++            lda   #ERR_AGAIN
++            bcc   :out
++            bit   NB_FLAG           ;no tick: a caller that would
++            bmi   :out              ;sleep for ever is told so
++            lda   #ERR_NOSYS
++:out        sec
++            rts
++
++* A wake for SLP_CHAN in SK_BACK ticks (1, doubling to 16) unless
++* one is armed sooner. Carry set: no tick.
++SK_ARM      lda   K_TIMER_MODE      ;1 mouse, 2 Mockingboard
++            dec   a
++            cmp   #2
++            bcs   :out
++            ldx   SK_N
++            lda   SK_BACK,x
++            bne   :have
++            lda   #1
++:have       pha
++            asl   a
++            cmp   #17
++            bcc   :kept
++            lda   #16
++:kept       sta   SK_BACK,x
++            pla
++            clc
++            adc   K_VBL_TICKS
++            sta   PRC_PARM+8        ;the call's list is 8 bytes
++            lda   K_VBL_TICKS+1
++            adc   #0
++            sta   PRC_PARM+9
++            lda   K_VBL_TICKS+2
++            adc   #0
++            sta   PRC_PARM+10
++            lda   K_VBL_TICKS+3
++            adc   #0
++            sta   PRC_PARM+11
++            lda   K_SLP_ARM
++            beq   :set
++            sec                     ;sooner than the armed one?
++            lda   PRC_PARM+8
++            sbc   K_SLP_DL
++            lda   PRC_PARM+9
++            sbc   K_SLP_DL+1
++            lda   PRC_PARM+10
++            sbc   K_SLP_DL+2
++            lda   PRC_PARM+11
++            sbc   K_SLP_DL+3
++            bpl   :armed
++:set        ldx   #3
++:copy       lda   PRC_PARM+8,x
++            sta   K_SLP_DL,x
++            dex
++            bpl   :copy
++            lda   #1
++            sta   K_SLP_ARM
++:armed      clc
++:out        rts
++
++* The last descriptor of a socket is gone. X = the OFT entry.
++SK_CLOSE    lda   OFT_PIPE,x
++            tax
++            stz   SK_BACK,x
++            lda   #SKOP_CLOSE
++            jmp   SK_DRV
++
+ * SYS_POLL with something ready: parameter byte 0 goes back
+ * as the requested mask exclusive-or the hung-up ones.
+ PL_BACK     lda   PL_HUP
+diff --git a/src/kernel/pollnb.s b/src/kernel/pollnb.s
+index 6c60159..3f27a41 100644
+--- a/src/kernel/pollnb.s
++++ b/src/kernel/pollnb.s
+@@ -30,6 +30,18 @@ NB_CALLPARM jsr   PCPI_CALLPARM
+             clc
+ :out        rts
+ 
++* A2-982: PRC_READ's (carry clear) and PRC_WRITE's (carry set)
++* socket arm; X = the OFT entry. The work is in lseg2.s.
++SK_IO       jsr   KSEG_CALL
++            da    SK_RW
++            bcs   :err
++            jmp   PCPO_MLIPARM
++:err        cmp   #ERR_AGAIN
++            bne   :fail
++            lda   #SLP_CHAN
++            jmp   NB_BLCK          ;or EAGAIN, with O_NONBLOCK
++:fail       jmp   PRC_FAIL_A
++
+ * Where a read or a write would sleep: A = the channel.
+ NB_BLCK     ldx   NB_FLAG
+             bne   :again
+diff --git a/src/kernel/procfd2.s b/src/kernel/procfd2.s
+index 84870a7..c7f03b7 100644
+--- a/src/kernel/procfd2.s
++++ b/src/kernel/procfd2.s
+@@ -207,6 +207,8 @@ PRC_DEC_OBJ
+             lda   OFT_TYPE,x
+             cmp   #OFT_VFS         ;lab 0018: out of line, below
+             beq   :vfscl
++            cmp   #OFT_SOCK        ;A2-982, out of line too
++            beq   :sockcl
+             cmp   #OFT_FILE
+             bne   :clear
+ *-- A PARKED file (OFT_IOBUF 0, see PRC_PARK_ONE) is already
+@@ -260,6 +262,10 @@ PRC_DEC_OBJ
+             jsr   VFS_HOOK
+             ldx   P_OBJ
+             bra   :clear
++* A2-982: the last descriptor of a socket, by close or by exit
++:sockcl     jsr   KSEG_CALL
++            da    SK_CLOSE
++            jmp   :refx
+ 
+ *---------------------------------------------------------------
+ * io_buffer LENDING (2026-09-07, docs/IOBUF-LENDING.md).
+diff --git a/src/kernel/procmli.s b/src/kernel/procmli.s
+index 8f964e7..970514f 100644
+--- a/src/kernel/procmli.s
++++ b/src/kernel/procmli.s
+@@ -296,8 +296,12 @@ PRC_READ
+             beq   :isblk
+             cmp   #OFT_VFS        ;lab 0018: same loop, the read
+             beq   :isfile         ;itself goes to VFS_HOOK
++            cmp   #OFT_SOCK       ;A2-982
++            beq   :issock
+             lda   #ERR_INVAL
+             jmp   PRC_FAIL_A
++:issock     clc
++            jmp   SK_IO
+ :isblk      jsr   PRC_BLK_RD_G
+             rts
+ :isfile     jmp   PRC_FILE_READ
+diff --git a/src/kernel/procmli3.s b/src/kernel/procmli3.s
+index b2422ad..f2fed2d 100644
+--- a/src/kernel/procmli3.s
++++ b/src/kernel/procmli3.s
+@@ -55,8 +55,12 @@ PRC_WRITE
+             beq   :isblk
+             cmp   #OFT_VFS         ;A2-625: the Minix mount is
+             beq   :isfile          ;read-write (0018 said $2B)
++            cmp   #OFT_SOCK       ;A2-982
++            beq   :issock
+             lda   #ERR_INVAL
+             jmp   PRC_FAIL_A
++:issock     sec
++            jmp   SK_IO
+ :isblk      jsr   PRC_BLK_WR_G
+             rts
+ :isfile     jsr   LZ_DIRTY         ;first write: drop the tag
+diff --git a/src/kernel/procnet.s b/src/kernel/procnet.s
+index 880a732..046617e 100644
+--- a/src/kernel/procnet.s
++++ b/src/kernel/procnet.s
+@@ -159,7 +159,15 @@ NET_SYSCALL lda   #6
+             jsr   PCPI_CALLPARM
+             bcc   :ok
+             rts
+-:ok         lda   SER_PRESENT
++:ok         lda   PRC_PARM
++            cmp   #NETOP_SOCK     ;A2-982 (lseg2.s): sockets need
++            bcc   :serial         ;no serial card
++            jsr   KSEG_CALL
++            da    SK_SYS
++            bcs   :serr
++            jmp   PRC_RET_OK_A
++:serr       jmp   PRC_FAIL_A
++:serial     lda   SER_PRESENT
+             beq   :inval
+             lda   PRC_PARM
+             beq   :init
+-- 
+2.53.0
+
