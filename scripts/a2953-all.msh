@@ -1,0 +1,80 @@
+# A2-953: the A2-947 six-window workload plus the w5100 driver smoke, in ONE
+# boot, one a2prof mark window per phase.  Staged at /root/a2953-all.msh and
+# run as `msh /root/a2953-all.msh` by scripts/test-a2947-mame.sh --variant a2953.
+#
+# Windows are mark pairs: an odd mark (2k+1) opens window k and the next even
+# mark (2k+2) closes it (docs/profiling.md, a2prof).  mkmark is the A2-947
+# profiling fixture (tests/prof/mkmark.c): the card's `poke` refuses main
+# memory, so no shipped tool can drop a mark from an msh script.
+#
+#   1 -> 2   lsx /                       readdir + name formatting, 11 entries
+#   3 -> 4   lsx /bin > /tmp/...         readdir of 184 entries
+#   5 -> 6   stat x10 > /tmp/...         path lookup + inode reads
+#   7 -> 8   cksum /etc/motd /bin/lsx    small, medium and repeat reads
+#   9 -> 10  msh -c 'echo ...'           command dispatch: spawn, exec, wait
+#  11 -> 12  a2xterm -d 127.0.0.1:@XDISP@ one whole X11 session
+#  13 -> 14  lsslot                      slot scan + W5100 probe
+#  15 -> 16  w5100ctl 2>&1               W5100 status readback (no hardware)
+#
+# Windows 0-5 are the A2-947 workload: same commands, same order, same
+# redirect sizes.  The only difference is the sink file name (a2953 instead of
+# a2947 -- same length, same directory), so the VFS cost is the same and the
+# two runs' first six windows are directly comparable.  Windows 6-7 are new:
+# they run AFTER the X11 session so they cannot perturb it, and they give each
+# driver-smoke tool its own bank (a2prof's per-bank attribution needs one
+# process per bank to bind a tool ELF).
+#
+# `w5100ctl` with no arguments IS the status form: the CLI is
+# `w5100ctl [--slot 1..7] [set IP MASK GW MAC]`, so `w5100ctl status` would be
+# a usage error (rc 2).  `2>&1` is explicit because the tool writes its
+# no-hardware verdict to stderr.  With no W5100 in the MAME profile the
+# expected glass is `w5100ctl: device absent or readback failed` and rc 1
+# (apps/maux/w5100ctl.c: detected_slot() reads /var/log/dmesg for the driver's
+# `Driver w5100: W5100 slot N` line, which the driver does not write when it
+# finds no chip).
+#
+# The VFS redirects keep the console out of those windows; the console and
+# socket path is window 5.  /dev is empty on this card (no /dev/null), so the
+# sink is a file in /tmp -- a real write, disclosed.  @XDISP@ is replaced by
+# the runner with the mock X11 server's display number; the guest reaches it
+# through the slot-2 6551 and a2netgw (scripts/test-a2xterm-mame.sh, A2-921),
+# which types `echo A2947-T0` and then `exit` into the session (the mock's
+# typed text is deliberately the A2-947 one: the X11 session is the matched
+# workload and must not change between the two runs).
+#
+# One command per run: the console ring keeps only the newest characters, so
+# everything is inside this script and nothing is typed while it runs.
+echo A2953-ALL-START
+ps
+mkmark 1
+lsx /
+mkmark 2
+mkmark 3
+lsx /bin >/tmp/a2953-w1.txt
+mkmark 4
+mkmark 5
+stat /bin/msh /bin/lsx /bin/cat /bin/httpd /bin/awk /bin/msh /bin/lsx /bin/cat /bin/httpd /bin/awk >/tmp/a2953-w2.txt
+mkmark 6
+mkmark 7
+cksum /etc/motd /bin/lsx /etc/motd >/tmp/a2953-w3.txt
+mkmark 8
+mkmark 9
+msh -c 'echo A2953-DISPATCH' >/tmp/a2953-w4.txt
+mkmark 10
+echo A2953-VFS-DONE
+mkmark 11
+a2xterm -d 127.0.0.1:@XDISP@
+echo A2953-XTERM-RC=$?
+mkmark 12
+mkmark 13
+lsslot
+echo A2953-LSS-RC=$?
+mkmark 14
+mkmark 15
+w5100ctl 2>&1
+echo A2953-W5100-RC=$?
+mkmark 16
+ps
+echo A2953-ALL-DONE
+sync
+shutdown

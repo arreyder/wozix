@@ -19,14 +19,35 @@ MARK_ADDR = 0x037C
 
 # What each run must show on the glass.  Anchored whole lines: a typed echo of
 # the command is not the command's output (A2-905).
+#
+# Every expected string here is derived from the tool's own source before the
+# boot (A2-946): lsslot's header/banks/slot lines are apps/maux/lsslot.c, and
+# `w5100ctl: device absent or readback failed` is apps/maux/w5100ctl.c's
+# no-hardware path (detected_slot() reads /var/log/dmesg for the driver's
+# `Driver w5100: W5100 slot N` line, which is absent when no chip is found).
 EXPECT = {
-    "run1": {
-        "lines": [r"^A2947-ALL-START$", r"^A2947-VFS-DONE$", r"^A2947-XTERM-RC=0$",
-                  r"^A2947-ALL-DONE$",
-                  r"^System halted -- it is safe to reset\.$"],
-        "windows": [0, 1, 2, 3, 4, 5],   # a2prof numbers windows 0-based
-        "marks": list(range(1, 13)),
-        "mock": True,
+    "a2947": {
+        "run1": {
+            "lines": [r"^A2947-ALL-START$", r"^A2947-VFS-DONE$", r"^A2947-XTERM-RC=0$",
+                      r"^A2947-ALL-DONE$",
+                      r"^System halted -- it is safe to reset\.$"],
+            "windows": [0, 1, 2, 3, 4, 5],   # a2prof numbers windows 0-based
+            "marks": list(range(1, 13)),
+            "mock": True,
+        },
+    },
+    "a2953": {
+        "run1": {
+            "lines": [r"^A2953-ALL-START$", r"^A2953-VFS-DONE$", r"^A2953-XTERM-RC=0$",
+                      r"^A2953-LSS-RC=0$", r"^A2953-W5100-RC=[01]$",
+                      r"^A2953-ALL-DONE$",
+                      r"^System halted -- it is safe to reset\.$"],
+            "windows": [0, 1, 2, 3, 4, 5, 6, 7],
+            "marks": list(range(1, 17)),
+            "mock": True,
+            "lsslot": True,
+            "w5100": True,
+        },
     },
 }
 
@@ -76,15 +97,19 @@ def trace_marks(path):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("dir")
-    ap.add_argument("--run", required=True, choices=sorted(EXPECT))
+    ap.add_argument("--run", required=True, choices=["run1", "run2"])
+    ap.add_argument("--variant", default="a2947", choices=sorted(EXPECT))
     ap.add_argument("--expect-sha", default="")
     ap.add_argument("--quiet", action="store_true")
     a = ap.parse_args()
     run = os.path.join(a.dir, a.run)
     c = Check()
-    exp = EXPECT[a.run]
+    if a.run not in EXPECT[a.variant]:
+        print("check-a2947: no expectation table for %s/%s" % (a.variant, a.run), file=sys.stderr)
+        return 2
+    exp = EXPECT[a.variant][a.run]
 
-    print("check-a2947: %s" % run)
+    print("check-a2947: %s (%s)" % (run, a.variant))
 
     summary = read(os.path.join(run, "summary.txt"))
     c.check(bool(summary), "summary.txt exists")
@@ -127,6 +152,29 @@ def main():
     else:
         c.check(False, "windows/ranked.json exists (run a2947-analyze.py)")
 
+    if exp.get("lsslot"):
+        # lsslot's own lines (apps/maux/lsslot.c: main writes the CPU/ROM/banks
+        # header, then one `slot N   <name>` line per slot 1..7).
+        c.check(re.search(r"^CPU\s+65C02 \(required by this maux build\)$", transcript, re.M)
+                is not None, "lsslot printed its CPU line")
+        c.check(re.search(r"^ROM\s+\S.*\(\$FBB3=[0-9A-F]{2} \$FBC0=[0-9A-F]{2}\)$",
+                          transcript, re.M) is not None, "lsslot printed the ROM id line")
+        c.check(re.search(r"^banks\s+\d+ total, \d+ free, \d+ lazy \(SYS_KSTAT\)$",
+                          transcript, re.M) is not None, "lsslot printed the bank census")
+        slots = sorted(set(int(m) for m in re.findall(r"^slot (\d)   ", transcript, re.M)))
+        c.check(slots == [1, 2, 3, 4, 5, 6, 7], "lsslot listed slots 1..7 -- %s" % slots)
+        names = re.findall(r"^(slot \d   .*)$", transcript, re.M)
+        c.note("lsslot slot lines: %s" % (sorted(set(names)) or "none"))
+    if exp.get("w5100"):
+        # The no-hardware path is the expected one in MAME: no W5100 chip in
+        # the live profile, so w5100ctl must say so and exit 1 -- without
+        # taking the guest down (the A2953-ALL-DONE line proves the run went on).
+        rc = re.findall(r"^A2953-W5100-RC=(\d)$", transcript, re.M)
+        c.check(rc == ["1"], "w5100ctl exited 1 with no hardware -- %s" % rc)
+        c.check(re.search(r"^w5100ctl: device absent or readback failed$", transcript, re.M)
+                is not None, "w5100ctl reported the absent device")
+        c.check(re.search(r"^slot \d ip \d+\.\d+\.\d+\.\d+ mask ", transcript, re.M) is None,
+                "w5100ctl did not claim a device")
     if exp.get("mock"):
         mock = read(os.path.join(run, "mock-x11.json"))
         try:

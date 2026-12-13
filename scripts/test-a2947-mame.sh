@@ -22,7 +22,21 @@
 # symbol-binding or window fix never costs a boot.
 #
 # usage: test-a2947-mame.sh [--stage-only] [--check-only] [--out DIR]
-#          [--image PATH] [--pin SHA]
+#          [--image PATH] [--pin SHA] [--tree PATH] [--variant a2947|a2953]
+#          [--script NAME] [--windows N] [--wall SECS]
+#
+# A2-953 reuses this runner for a matched A/B against another tree's card:
+#   --tree PATH      the tree whose build/ holds the kernel listing, the tool
+#                    ELFs and the Bank-59 image (default: this worktree).  An
+#                    A/B run MUST use the candidate's own symbols -- its
+#                    Bank-59 image differs even when the kernel listing is
+#                    byte-identical.
+#   --variant NAME   the window table + marker names (a2947 = 6 windows,
+#                    a2953 = 8: the six plus lsslot and w5100ctl).
+#   --script NAME    the guest script under scripts/ (default a2947-all.msh).
+#   --windows N      mark windows in that script -> A2_PROFILE_STOP=mark:2N.
+#   --wall SECS      the runner's own cap (default 4800; the emulator's hard
+#                    cap is emu-run.sh's -t, which this must stay under).
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
@@ -34,6 +48,11 @@ export PYTHONDONTWRITEBYTECODE=1
 IMG="$ROOT/build/disks/maux-direct-workstation.hdv"
 PIN=ab4f16062f5c4a66962c0efd2ec77d54d6dc9d90d9d157b7afaadd129279d23f
 OUT="$ROOT/build/a2947-mame"
+TREE="$ROOT"
+VARIANT=a2947
+SCRIPT=a2947-all.msh
+WINDOWS=6
+WALL=4800
 STAGE=0
 CHECK_ONLY=0
 while [ $# -gt 0 ]; do
@@ -43,9 +62,22 @@ while [ $# -gt 0 ]; do
         --out) OUT=$2; shift 2 ;;
         --image) IMG=$2; shift 2 ;;
         --pin) PIN=$2; shift 2 ;;
-        *) echo "usage: $0 [--stage-only] [--check-only] [--out DIR] [--image PATH] [--pin SHA]" >&2; exit 2 ;;
+        --tree) TREE=$2; shift 2 ;;
+        --variant) VARIANT=$2; shift 2 ;;
+        --script) SCRIPT=$2; shift 2 ;;
+        --windows) WINDOWS=$2; shift 2 ;;
+        --wall) WALL=$2; shift 2 ;;
+        *) echo "usage: $0 [--stage-only] [--check-only] [--out DIR] [--image PATH] [--pin SHA] [--tree PATH] [--variant a2947|a2953] [--script NAME] [--windows N] [--wall SECS]" >&2; exit 2 ;;
     esac
 done
+case "$VARIANT" in
+    a2947) SCRIPT_DONE=A2947-ALL-DONE ;;
+    a2953) SCRIPT_DONE=A2953-ALL-DONE ;;
+    *) echo "test-a2947-mame: unknown --variant $VARIANT" >&2; exit 2 ;;
+
+esac
+[ -d "$TREE" ] || { echo "test-a2947-mame: no --tree $TREE" >&2; exit 2; }
+[ -f "$ROOT/scripts/$SCRIPT" ] || { echo "test-a2947-mame: no --script $SCRIPT" >&2; exit 2; }
 case "$OUT" in "$ROOT"/*) ;; *) echo "test-a2947-mame: --out must be under \$ROOT" >&2; exit 2 ;; esac
 mkdir -p "$OUT"
 A2SCREEN="$OUT/tools/a2screen"
@@ -114,9 +146,13 @@ stage() {
     say "  mkmark: $(stat -c %s "$ROOT/build/prof/mkmark.bin") B"
 
     # the kernel's symbols: the Merlin32 listing is the only symbol record the
-    # direct kernel has, so convert it to the ld65 -Ln form a2prof reads
-    python3 -I -B scripts/a2947-labels.py "$ROOT/build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt" \
-        "$ROOT/build/prof/a2947-kernel.lbl" | tail -1
+    # direct kernel has, so convert it to the ld65 -Ln form a2prof reads.  The
+    # listing comes from --tree: an A/B run must not read the baseline's
+    # addresses, even though A2-953 found the two listings byte-identical.
+    [ -f "$TREE/build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt" ] || \
+        { echo "test-a2947-mame: no kernel listing under $TREE" >&2; exit 1; }
+    python3 -I -B scripts/a2947-labels.py "$TREE/build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt" \
+        "$OUT/kernel.lbl" | tail -1
 
     # the pristine copy is the pin of record; the run uses a second copy that
     # only ever differs from it by the staged /root script and mkmark
@@ -131,12 +167,12 @@ stage() {
     # the guest script carries the mock X11 display number
     local xdisp
     xdisp=$(( 60 + RANDOM % 30 ))
-    sed -e "s/@XDISP@/$xdisp/g" scripts/a2947-all.msh > "$OUT/a2947-all.msh.staged"
-    grep -q "127.0.0.1:$xdisp" "$OUT/a2947-all.msh.staged" || { echo "  xdisp substitution failed"; exit 1; }
+    sed -e "s/@XDISP@/$xdisp/g" "scripts/$SCRIPT" > "$OUT/$SCRIPT.staged"
+    grep -q "127.0.0.1:$xdisp" "$OUT/$SCRIPT.staged" || { echo "  xdisp substitution failed"; exit 1; }
     printf '%s\n' "$xdisp" > "$OUT/xdisp.txt"
-    "$A2M" put "$CARD" "$OUT/a2947-all.msh.staged" /root/a2947-all.msh --mode 0755 >/dev/null
-    "$A2M" cat "$CARD" /root/a2947-all.msh | grep -q 'A2947-ALL-DONE' || { echo "  staged script not readable"; exit 1; }
-    say "  staged /root/a2947-all.msh (mock X11 display 127.0.0.1:$xdisp)"
+    "$A2M" put "$CARD" "$OUT/$SCRIPT.staged" "/root/$SCRIPT" --mode 0755 >/dev/null
+    "$A2M" cat "$CARD" "/root/$SCRIPT" | grep -q "$SCRIPT_DONE" || { echo "  staged script not readable"; exit 1; }
+    say "  staged /root/$SCRIPT (mock X11 display 127.0.0.1:$xdisp)"
     say "  pristine  $(sha256sum "$PRESTAGE" | cut -d' ' -f1)"
     say "  staged    $(sha256sum "$CARD" | cut -d' ' -f1)"
 
@@ -155,7 +191,7 @@ build_keys() {
     # single-quoted '\r' beside a $'...' string -- and the guest sat at the
     # prompt for 780 emulated seconds.  The guard below is why this costs no
     # second boot: a literal backslash-r or a missing Return fails the stage.
-    k+="msh /root/a2947-all.msh"$'\r'
+    k+="msh /root/$SCRIPT"$'\r'
     case "$k" in
         *'\r'*) echo "build_keys: literal backslash-r in the keys" >&2; return 1 ;;
     esac
@@ -200,10 +236,10 @@ run() {
                -e A2_RW_BANKS=64
                -e A2_SSC_FOLLOW_BAUD=2 -e A2_SSC_FLOW=2:rts
                -e "A2_PROFILE=$(rel "$dir")/trace"
-               -e A2_PROFILE_START=mark:1 -e A2_PROFILE_STOP=mark:12
+               -e A2_PROFILE_START=mark:1 -e A2_PROFILE_STOP=mark:$((2 * WINDOWS))
                -e A2_PROFILE_MEM=io
                -e "A2_KEYS=$keys")
-    say "== run: 1 boot, a2prof windows 1..12 =="
+    say "== run: 1 boot, a2prof windows 1..$((2 * WINDOWS)) ($VARIANT) =="
     printf 'MAME_ROMPATH=%q %q' "$MAME_ROMPATH" "${cmd[0]}" >"$OUT/run.cmd.txt"
     printf ' %q' "${cmd[@]:1}" >>"$OUT/run.cmd.txt"; printf '\n' >>"$OUT/run.cmd.txt"
     printf '# mock : python3 scripts/a2xterm-mock-x11.py --listen 127.0.0.1:%s --log %s/peers/mock-x11.json\n' "$mockpx" "$OUT" >>"$OUT/run.cmd.txt"
@@ -221,7 +257,7 @@ run() {
     local start why="" seen=0 boots=0 prev_boot=0
     start=$(date +%s)
     while kill -0 "$emu" 2>/dev/null; do
-        if [ $(( $(date +%s) - start )) -gt 4800 ]; then why="wall cap"; break; fi
+        if [ $(( $(date +%s) - start )) -gt "$WALL" ]; then why="wall cap"; break; fi
         mkdir -p "$dir/ctl" "$dir/snaps"
         touch "$dir/ctl/snap"
         i=0
@@ -308,7 +344,9 @@ analyze() {
     [ -s "$dir/trace" ] || { say "  no trace in $dir"; return 0; }
     say "== a2prof (HOST, 0 boots) =="
     set +e
-    python3 -I -B scripts/a2947-analyze.py --dir "$OUT" --run run1 2>&1 | tail -20
+    python3 -I -B scripts/a2947-analyze.py --dir "$OUT" --run run1 --variant "$VARIANT" \
+        --tree "$TREE" --kernel-lbl "$OUT/kernel.lbl" \
+        --b59-elf "$TREE/build/direct/obj/b59.bin.elf" 2>&1 | tail -20
     set -e
 }
 
@@ -319,7 +357,8 @@ score() {
         say "  FAIL no run under $dir"; FAILED=1; return
     fi
     set +e
-    python3 "$ROOT/scripts/check-a2947-captures.py" "$OUT" --run run1 --expect-sha "$PIN" 2>&1 | tee "$dir/check.log"
+    python3 "$ROOT/scripts/check-a2947-captures.py" "$OUT" --run run1 --variant "$VARIANT" \
+        --expect-sha "$PIN" 2>&1 | tee "$dir/check.log"
     local rc=${PIPESTATUS[0]}
     set -e
     [ "$rc" = 0 ] || FAILED=1
@@ -331,6 +370,8 @@ if [ "$CHECK_ONLY" = 1 ]; then
     A2M="$OUT/tools/a2minix"
     [ -x "$A2M" ] || GOFLAGS=-buildvcs=false GOCACHE="$ROOT/build/gocache" TMPDIR="$ROOT/build/tmp" go build -o "$A2M" ./cmd/a2minix
     [ -f "$OUT/promoted-sha.txt" ] || printf '%s\n' "$PIN" > "$OUT/promoted-sha.txt"
+    [ -f "$OUT/kernel.lbl" ] || python3 -I -B scripts/a2947-labels.py \
+        "$TREE/build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt" "$OUT/kernel.lbl" >/dev/null
     analyze
     postrun
     score

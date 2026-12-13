@@ -49,6 +49,25 @@ WINDOWS = {
     ],
 }
 
+# A2-953: the same six windows, plus the w5100 driver smoke as two windows
+# (lsslot, then w5100ctl) so each tool gets its own bank -- a2prof's per-bank
+# attribution binds one tool ELF per bank, and two tools in one window would
+# leave the second one unnamed.
+WINDOWS_A2953 = {
+    "run1": [
+        (0, "lsx /", "lsx"),
+        (1, "lsx /bin", "lsx"),
+        (2, "stat x10", "stat"),
+        (3, "cksum motd+lsx", "cksum"),
+        (4, "msh -c dispatch", "msh"),
+        (5, "a2xterm session", "a2xterm"),
+        (6, "lsslot", "lsslot"),
+        (7, "w5100ctl status", "w5100ctl"),
+    ],
+}
+
+VARIANTS = {"a2947": WINDOWS, "a2953": WINDOWS_A2953}
+
 MARK_RE = re.compile(r"^@W (\d+) ([0-9A-Fa-f]+) ([0-9A-Fa-f]+)$")
 CTX_RE = re.compile(r"^(aux\.b[0-9A-Fa-f]{2}):")
 CTX_PC = re.compile(r"^(aux\.b[0-9A-Fa-f]{2}):\$([0-9A-Fa-f]+)$")
@@ -62,11 +81,15 @@ B59_ELF = os.path.join(ROOT, "build", "direct", "obj", "b59.bin.elf")
 # Banks whose role the guest's own `ps` names (transcript) or whose image is a
 # kernel-side image, not a process.  Everything else in a window is the
 # window's tool.  The VFS bank is verified against the image before binding.
-ROLES = {
-    "aux.b02": ("idle", None),                       # ps: "2 R 02 0 [idle]"
-    "aux.b03": ("msh", os.path.join(TOOL_DIR, "msh.bin.elf")),   # ps: "3 S 03 1 msh"
-    "aux.b09": ("msh", os.path.join(TOOL_DIR, "msh.bin.elf")),   # the script's shell
-}
+def roles_table():
+    return {
+        "aux.b02": ("idle", None),                   # ps: "2 R 02 0 [idle]"
+        "aux.b03": ("msh", os.path.join(TOOL_DIR, "msh.bin.elf")),   # ps: "3 S 03 1 msh"
+        "aux.b09": ("msh", os.path.join(TOOL_DIR, "msh.bin.elf")),   # the script's shell
+    }
+
+
+ROLES = roles_table()
 
 
 def kernel_binds():
@@ -190,7 +213,26 @@ def main():
     ap.add_argument("--run", required=True, help="run1 or run2")
     ap.add_argument("--top", type=int, default=12)
     ap.add_argument("--quiet", action="store_true")
+    ap.add_argument("--variant", default="a2947", choices=sorted(VARIANTS),
+                    help="the window table: a2947 (6 windows) or a2953 (8)")
+    ap.add_argument("--tree", default=ROOT,
+                    help="the tree whose build/ holds the tool ELFs (A/B: the candidate's)")
+    ap.add_argument("--kernel-lbl", default="",
+                    help="converted kernel labels (default build/prof/a2947-kernel.lbl)")
+    ap.add_argument("--b59-elf", default="",
+                    help="Bank-59 image ELF (default build/direct/obj/b59.bin.elf)")
     a = ap.parse_args()
+
+    # A2-953: an A/B run must read the CANDIDATE's symbols -- its Bank-59
+    # image and tool ELFs differ from the baseline's even when the kernel
+    # listing is byte-identical.
+    global KERNEL_LBL, B59_ELF, TOOL_DIR, ROLES
+    if a.kernel_lbl:
+        KERNEL_LBL = a.kernel_lbl
+    if a.b59_elf:
+        B59_ELF = a.b59_elf
+    TOOL_DIR = os.path.join(a.tree, "build", "bin", "maux-llvm")
+    ROLES = roles_table()
 
     run_dir = os.path.join(a.dir, a.run)
     trace = os.path.join(run_dir, "trace")
@@ -200,17 +242,21 @@ def main():
     wdir = os.path.join(run_dir, "windows")
     os.makedirs(wdir, exist_ok=True)
 
-    spec = {k: (name, tool) for k, name, tool in WINDOWS.get(a.run, [])}
+    spec = {k: (name, tool) for k, name, tool in VARIANTS[a.variant].get(a.run, [])}
     slices = slice_trace(trace, wdir)
     if not a.quiet:
-        print("a2947-analyze: %s, %d bytes, %d windows"
-              % (a.run, os.path.getsize(trace), len(slices)))
+        print("a2947-analyze: %s (%s), %d bytes, %d windows"
+              % (a.run, a.variant, os.path.getsize(trace), len(slices)))
 
-    report = {"run": a.run, "trace_bytes": os.path.getsize(trace),
+    report = {"run": a.run, "variant": a.variant, "tree": a.tree,
+              "trace_bytes": os.path.getsize(trace),
               "bound": {}, "bank_tool": {}, "windows": []}
-    lines = ["# A2-947 a2prof windows -- %s" % a.run, "",
-             "trace %d B, %d windows; symbols: kernel `build/prof/a2947-kernel.lbl`"
-             % (os.path.getsize(trace), len(slices)), ""]
+    lines = ["# A2-953 a2prof windows (%s) -- %s" % (a.variant, a.run), "",
+             "trace %d B, %d windows; kernel `%s`; tools `%s`; Bank-59 `%s`"
+             % (os.path.getsize(trace), len(slices),
+                os.path.relpath(KERNEL_LBL, ROOT) if KERNEL_LBL.startswith(ROOT) else KERNEL_LBL,
+                os.path.relpath(TOOL_DIR, ROOT) if TOOL_DIR.startswith(ROOT) else TOOL_DIR,
+                os.path.relpath(B59_ELF, ROOT) if B59_ELF.startswith(ROOT) else B59_ELF), ""]
 
     # banks present in every window are the persistent ones (the shells, the
     # idle process, the VFS bank); a window's tool gets a fresh bank
