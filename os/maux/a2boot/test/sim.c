@@ -207,6 +207,14 @@ static int spslot = 7;
 static int w5_slot, echo_slot, ff_slot;                 /* 0: none */
 static uint8_t w5_mr, w5_ar0, w5_ar1, w5_mem[0x8000], echo_reg[4];
 static unsigned w5_reads, w5_writes, io_w47[8];         /* writes to +4..+7, by slot */
+/* an A2CoGS in SLOT (--cogs, A2-949): its sixteen registers, a frame parser and a few replies
+ * from the Technical Reference. --cogs-events puts a WIFI_STATE event ahead of every reply.
+ * Opcode $30 answers with the payload it was sent (a stand-in for a round trip, not SHA-256).
+ * The slot ROM holds only the SmartPort signature a2boot reads. */
+static int cogs_slot;
+static bool cogs_events;
+static uint8_t cogs_rx[65536], cogs_tx[4200], cogs_hi, cogs_sync;
+static unsigned cogs_head, cogs_tail, cogs_txn, cogs_pops, cogs_empty, cogs_pushes, cogs_ctrl;
 /* a Disk II in slot 6 with a drive (--disk2, A2-932) */
 static bool d2_on;
 static uint8_t d2_nib[35][6656];
@@ -407,12 +415,433 @@ static uint8_t d2_io(uint16_t a)
     return 0;
 }
 
+/* --w5100-net [N]: sockets behind the W5100's registers (A2-982). The destination port picks
+ * the peer: 1 refuses, 2 never answers, 3 acknowledges a send 300 ms late, 7 echoes, 9 takes
+ * everything and sums it, 19 sends N bytes (16384) and closes; any other accepts and says
+ * nothing. The network is far faster than the CPU: what fits the ring is there.
+ *
+ * --w5100-clients N (A2-986): clients for sockets in LISTEN, 100 ms after they get there.
+ * Port 7777: N of them; 7778: one, whose first handshake fails; 7779: one that sends and
+ * closes at once. Client k (counted over all ports) sends 40 + 10 * (k % 8) bytes of
+ * k * 31 + i * 7, takes its echo, checks it and closes.
+ *
+ * --w5100-http PORT REQUEST RESPONSE (A2-989, up to 16): a client for a socket in LISTEN
+ * on PORT. It sends the file REQUEST (empty: it says nothing) and writes what comes back to
+ * RESPONSE until the server closes. --w5100-hangup PORT REQUEST sends and closes at once.
+ * --w5100-slow PORT REQUEST RESPONSE is a client that acknowledges 100 ms late.
+ * --w5100-serve PORT FILE LOG, --w5100-greet PORT FILE, --w5100-echo PORT (A2-992, up to 8)
+ * are peers for sockets that CONNECT to PORT: serve sends FILE once a blank line has come
+ * (what came goes to LOG) and closes; greet sends FILE at once and closes; echo returns
+ * what it gets, and stops acknowledging while 4 KiB of it is still to go back, as a TCP
+ * window does. A W5PEER line each: connect and close cycles, bytes received.
+ * Clients of one port arrive in the order given. A W5HTTP line each gives the cycles of
+ * its connection, first byte back and close. */
+static bool w5_net;
+static unsigned long w5_src_len = 16384, w5_src_total;
+static struct w5http {
+    uint16_t port;
+    const char *request;
+    FILE *response;
+    bool hangup, started;
+    unsigned long ack;          /* cycles before what it is sent is acknowledged */
+    unsigned long long connected, first, closed;
+    unsigned long bytes;
+} w5_http[16];
+static unsigned w5_nhttp;
+static struct w5peer {
+    uint16_t port;
+    char kind;                  /* 's'erve, 'g'reet, 'e'cho */
+    const char *path;
+    FILE *log;
+    uint8_t *data;
+    size_t len;
+    unsigned long long connected, closed;
+    unsigned long received;
+    unsigned uses;
+} w5_peers[8];
+static unsigned w5_npeers;
+static struct w5sock {
+    uint16_t rx_wr, tx_ack, tx_sent, dport;
+    unsigned long long connect_at, close_at, ack_at, data_at;
+    unsigned long src_left, src_pos, sunk;
+    unsigned sum, opens, fins, recvs, sends;
+    uint8_t q[8192];
+    unsigned qh, qt;
+    int client;                 /* 1 + the client on this socket, 0 = none */
+    struct w5http *http;
+    struct w5peer *peer;
+    size_t sent;                /* of the peer's file */
+    bool sending;
+    unsigned end_seen;          /* how much of CR LF CR LF the request has shown */
+    unsigned got, wrong;
+    bool leaves;
+    unsigned long long client_at, client_close_at;
+} w5s[4];
+static unsigned w5_clients[3], w5_next_client, w5_served;   /* left for 7777, 7778, 7779 */
+static bool w5_failed_one;
+
+#define W5R(n, r)  (0x400 + 0x100 * (n) + (r))
+static uint16_t w5_get16(unsigned at) { return (uint16_t)(w5_mem[at] << 8 | w5_mem[at + 1]); }
+static void w5_put16(unsigned at, uint16_t v) { w5_mem[at] = (uint8_t)(v >> 8); w5_mem[at + 1] = (uint8_t)v; }
+
+static void w5_sizes(int n)
+{
+    w5_put16(W5R(n, 0x26), (uint16_t)(w5s[n].rx_wr - w5_get16(W5R(n, 0x28))));
+    w5_put16(W5R(n, 0x20), (uint16_t)(2048 - (uint16_t)(w5_get16(W5R(n, 0x24)) - w5s[n].tx_ack)));
+}
+
+static void w5_rx(int n, uint8_t v) { w5_mem[0x6000 + 0x800 * n + (w5s[n].rx_wr++ & 2047)] = v; }
+static unsigned w5_room(int n) { return 2048u - (uint16_t)(w5s[n].rx_wr - w5_get16(W5R(n, 0x28))); }
+
+static unsigned *w5_waiting(uint16_t port)
+{
+    return port >= 7777 && port <= 7779 && w5_clients[port - 7777] ? &w5_clients[port - 7777] : 0;
+}
+
+static struct w5http *w5_next_http(uint16_t port)
+{
+    unsigned i;
+    for (i = 0; i < w5_nhttp; i++)
+        if (w5_http[i].port == port && !w5_http[i].started)
+            return &w5_http[i];
+    return 0;
+}
+
+static void w5_peer_gone(int n)
+{
+    if (w5s[n].peer && !w5s[n].peer->closed)
+        w5s[n].peer->closed = cycles;
+}
+
+/* a CONNECT has been answered: is there a peer for the port? */
+static void w5_meet(int n)
+{
+    struct w5sock *s = &w5s[n];
+    unsigned i;
+
+    s->peer = 0;
+    for (i = 0; i < w5_npeers; i++)
+        if (w5_peers[i].port == s->dport) {
+            s->peer = &w5_peers[i];
+            s->peer->connected = cycles;
+            s->peer->closed = 0;
+            s->peer->uses++;
+            s->sent = 0;
+            s->end_seen = 0;
+            s->sending = s->peer->kind == 'g';
+        }
+}
+
+/* a byte from the program to its peer */
+static void w5_to_peer(int n, uint8_t v)
+{
+    struct w5sock *s = &w5s[n];
+
+    s->peer->received++;
+    if (s->peer->kind == 'e') {
+        s->q[s->qt++ % sizeof s->q] = v;
+    } else if (s->peer->kind == 's') {
+        static const char blank[] = "\r\n\r\n";
+        if (s->peer->log)
+            fputc(v, s->peer->log);
+        s->end_seen = v == blank[s->end_seen] ? s->end_seen + 1 : v == '\r';
+        if (s->end_seen == 4)
+            s->sending = true;
+    }
+}
+
+static void w5_http_gone(int n)
+{
+    if (w5s[n].http && !w5s[n].http->closed)
+        w5s[n].http->closed = cycles;
+}
+
+static unsigned w5_len(unsigned k) { return 40 + 10 * (k % 8); }
+
+/* the client's SYN reaches the socket listening on port */
+static void w5_arrive(int n, uint16_t port)
+{
+    struct w5sock *s = &w5s[n];
+    unsigned *left = w5_waiting(port), k, i;
+    struct w5http *h = w5_next_http(port);
+
+    if (h) {
+        FILE *f = fopen(h->request, "rb");
+        int c;
+
+        h->started = true;
+        h->connected = cycles;
+        w5_mem[W5R(n, 3)] = 0x17;
+        w5_mem[W5R(n, 2)] |= 0x01;
+        s->http = h;
+        s->client = 0;
+        s->dport = 0;
+        s->leaves = h->hangup;
+        while (f && (c = fgetc(f)) != EOF)
+            s->q[s->qt++ % sizeof s->q] = (uint8_t)c;
+        if (f)
+            fclose(f);
+        return;
+    }
+    if (!left)
+        return;
+    if (port == 7778 && !w5_failed_one) {       /* reset in the handshake */
+        w5_failed_one = true;
+        w5_mem[W5R(n, 3)] = 0;
+        return;
+    }
+    (*left)--;
+    k = w5_next_client++;
+    w5_mem[W5R(n, 3)] = 0x17;
+    w5_mem[W5R(n, 2)] |= 0x01;
+    s->client = (int)k + 1;
+    s->got = s->wrong = 0;
+    s->dport = 0;
+    s->leaves = port == 7779;
+    for (i = 0; i < w5_len(k); i++)
+        s->q[s->qt++ % sizeof s->q] = (uint8_t)(k * 31 + i * 7);
+}
+
+static void w5_command(int n, uint8_t cmd)
+{
+    struct w5sock *s = &w5s[n];
+    uint8_t *sr = &w5_mem[W5R(n, 3)];
+    int udp = (w5_mem[W5R(n, 0)] & 15) == 2;
+
+    switch (cmd) {
+    case 0x01:                                          /* OPEN */
+        *sr = udp ? 0x22 : (w5_mem[W5R(n, 0)] & 15) == 1 ? 0x13 : 0;
+        s->rx_wr = s->tx_ack = s->tx_sent = 0;
+        w5_put16(W5R(n, 0x22), 0); w5_put16(W5R(n, 0x24), 0); w5_put16(W5R(n, 0x28), 0);
+        w5_mem[W5R(n, 2)] = 0;
+        s->qh = s->qt = 0; s->src_left = 0; s->connect_at = s->close_at = s->ack_at = 0;
+        s->client = 0; s->leaves = false; s->client_at = s->client_close_at = 0;
+        w5_http_gone(n);
+        s->http = 0;
+        w5_peer_gone(n);
+        s->peer = 0;
+        s->dport = w5_get16(W5R(n, 0x10));
+        s->opens++;
+        break;
+    case 0x02:                                          /* LISTEN */
+        if (*sr == 0x13)
+            *sr = 0x14;
+        break;
+    case 0x04:                                          /* CONNECT */
+        s->dport = w5_get16(W5R(n, 0x10));
+        *sr = 0x15;
+        s->connect_at = cycles + (s->dport == 2 ? 400000 : 20000);
+        break;
+    case 0x08:                                          /* DISCON: a FIN */
+        if (*sr == 0x17 || *sr == 0x1C) {
+            w5_http_gone(n);
+            w5_peer_gone(n);
+            s->fins++;
+            *sr = 0x18;
+            s->close_at = cycles + 5000;
+        }
+        break;
+    case 0x10:                                          /* CLOSE */
+        *sr = 0;
+        s->connect_at = s->close_at = s->ack_at = 0;
+        s->client = 0; s->client_at = s->client_close_at = 0;
+        w5_http_gone(n);
+        s->http = 0;
+        w5_peer_gone(n);
+        s->peer = 0;
+        break;
+    case 0x20: {                                        /* SEND */
+        uint16_t end = w5_get16(W5R(n, 0x24)), at = s->tx_sent, len = (uint16_t)(end - at), i;
+        if (udp) {
+            s->dport = w5_get16(W5R(n, 0x10));
+            if (s->dport == 7 && w5_room(n) >= 8u + len) {
+                for (i = 0; i < 4; i++) w5_rx(n, w5_mem[W5R(n, 0x0C) + i]);
+                w5_rx(n, 0); w5_rx(n, 7); w5_rx(n, (uint8_t)(len >> 8)); w5_rx(n, (uint8_t)len);
+            }
+        }
+        for (i = 0; i < len; i++) {
+            uint8_t v = w5_mem[0x4000 + 0x800 * n + ((at + i) & 2047)];
+            if (s->peer) {
+                w5_to_peer(n, v);
+            } else if (s->http) {
+                if (!s->http->first)
+                    s->http->first = cycles;
+                s->http->bytes++;
+                if (s->http->response)
+                    fputc(v, s->http->response);
+            } else if (s->client) {                     /* its echo */
+                unsigned k = (unsigned)s->client - 1;
+                if (v != (uint8_t)(k * 31 + s->got * 7))
+                    s->wrong++;
+                if (++s->got == w5_len(k) && !s->wrong) {
+                    w5_served++;
+                    s->client_close_at = cycles + 5000;
+                }
+            } else if (udp && s->dport == 7) w5_rx(n, v);
+            else if (s->dport == 7) s->q[s->qt++ % sizeof s->q] = v;
+            else { s->sunk++; s->sum += v; }
+        }
+        s->tx_sent = end;
+        s->sends++;
+        s->ack_at = cycles + (s->http ? s->http->ack : s->dport == 3 ? 300000 : 200);
+        break;
+    }
+    case 0x40:                                          /* RECV */
+        s->recvs++;
+        break;
+    }
+    w5_sizes(n);
+}
+
+static void w5_pump(void)
+{
+    int n;
+    for (n = 0; n < 4; n++) {
+        struct w5sock *s = &w5s[n];
+        uint8_t *sr = &w5_mem[W5R(n, 3)], *ir = &w5_mem[W5R(n, 2)];
+        if (s->connect_at && cycles >= s->connect_at) {
+            s->connect_at = 0;
+            if (s->dport == 1) { *sr = 0; *ir |= 0x02; }
+            else if (s->dport == 2) { *sr = 0; *ir |= 0x08; }
+            else {
+                *sr = 0x17; *ir |= 0x01;
+                w5_meet(n);
+                if (s->dport == 19) {
+                    s->src_left = w5_src_total; s->src_pos = 0; s->data_at = cycles + 50000;
+                }
+            }
+        }
+        if (s->close_at && cycles >= s->close_at) { s->close_at = 0; *sr = 0; }
+        if (*sr == 0x14) {                              /* LISTEN */
+            uint16_t port = w5_get16(W5R(n, 4));
+            if (!s->client_at && (w5_waiting(port) || w5_next_http(port)))
+                s->client_at = cycles + 100000;
+            else if (s->client_at && cycles >= s->client_at) {
+                s->client_at = 0;
+                w5_arrive(n, port);
+            }
+        }
+        if (s->client_close_at && cycles >= s->client_close_at) {
+            s->client_close_at = 0;
+            if (*sr == 0x17) { *sr = 0x1C; *ir |= 0x02; }
+        }
+        if (s->ack_at && cycles >= s->ack_at &&
+            !(s->peer && s->peer->kind == 'e' && s->qt - s->qh > 4096)) {
+            s->ack_at = 0; s->tx_ack = s->tx_sent; *ir |= 0x10;
+            w5_sizes(n);
+        }
+        if (*sr == 0x17) {
+            while (s->qh != s->qt && w5_room(n)) w5_rx(n, s->q[s->qh++ % sizeof s->q]);
+            if (s->dport == 19 && cycles >= s->data_at) {
+                while (s->src_left && w5_room(n)) {
+                    w5_rx(n, (uint8_t)(s->src_pos * 7 + (s->src_pos >> 8)));
+                    s->src_pos++; s->src_left--;
+                }
+                if (!s->src_left) { *sr = 0x1C; *ir |= 0x02; }
+            }
+            if (s->peer && s->sending) {
+                while (s->sent < s->peer->len && w5_room(n))
+                    w5_rx(n, s->peer->data[s->sent++]);
+                if (s->sent == s->peer->len) { s->sending = false; *sr = 0x1C; *ir |= 0x02; }
+            }
+            if (s->leaves && s->qh == s->qt) { s->leaves = false; *sr = 0x1C; *ir |= 0x02; }
+            w5_sizes(n);
+        }
+    }
+}
+
+static void cogs_push(uint8_t b) { cogs_rx[cogs_tail++ % sizeof cogs_rx] = b; }
+static void cogs_frame(uint8_t op, const uint8_t *p, unsigned n)
+{
+    unsigned i;
+
+    cogs_push(op);
+    cogs_push((uint8_t)n);
+    cogs_push((uint8_t)(n >> 8));
+    for (i = 0; i < n; i++)
+        cogs_push(p[i]);
+}
+
+static void cogs_command(void)
+{
+    static const uint8_t pong[] = {1, 36, 4, 0xFF}, wifi[] = {2};
+    static const uint8_t status[] = {2, 10, 42, 0, 7, 0xD0, 0x38, 0x01, 1, 0x3B, 0x01, 0x94, 0x13,
+                                     0x10, 0x0E, 0x00, 0x00};
+    static const uint8_t refused[] = {0xFF, 11, 4, 'n', 'o', 'p', 'e'};
+    uint8_t op = cogs_tx[0];
+    unsigned n = cogs_tx[1] | cogs_tx[2] << 8;
+
+    if (cogs_events)
+        cogs_frame(0x94, wifi, sizeof wifi);
+    if (op == 0x00 && n == 0)
+        cogs_frame(0x80, pong, sizeof pong);
+    else if (op == 0x01 && n == 0)
+        cogs_frame(0x81, status, sizeof status);
+    else if (op == 0x30)
+        cogs_frame(0xB0, cogs_tx + 3, n);
+    else
+        cogs_frame(0x93, refused, sizeof refused);
+}
+
+static uint8_t cogs_io(int reg, bool writing, uint8_t v)
+{
+    unsigned avail = cogs_tail - cogs_head;
+
+    if (writing) {
+        if (reg == 0) {
+            cogs_pushes++;
+            if (cogs_txn < sizeof cogs_tx)
+                cogs_tx[cogs_txn++] = v;
+            if (cogs_txn >= 3 && cogs_txn == 3u + (cogs_tx[1] | cogs_tx[2] << 8)) {
+                cogs_command();
+                cogs_txn = 0;
+            }
+        } else if (reg == 4) {
+            cogs_ctrl++;
+            if (v & 0x08) {
+                cogs_txn = 0;
+                cogs_sync++;
+            }
+            if (v & 0x04)
+                cogs_head = cogs_tail;
+        }
+        return 0;
+    }
+    switch (reg) {
+    case 0:
+        if (!avail) {
+            cogs_empty++;
+            return 0;
+        }
+        cogs_pops++;
+        return cogs_rx[cogs_head++ % sizeof cogs_rx];
+    case 1: return (uint8_t)((avail ? 0x80 : 0) | 0x50);
+    case 2: cogs_hi = (uint8_t)(avail >> 8); return (uint8_t)avail;
+    case 3: return cogs_hi;
+    case 5: return 0xA2;
+    case 6: return 4;
+    case 7: return avail >= 512 ? 0xFF : 0;
+    case 10: return cogs_sync;
+    default: return 0;
+    }
+}
+
 /* Slot I/O $C090-$C0FF of the cards --w5100, --echo-io and --ff-io make. Returns true if one
  * of them answers. */
 static bool slot_dev(uint16_t a, bool writing, uint8_t v, uint8_t *out)
 {
     int slot = (a - 0xC080) >> 4, reg = a & 15;
 
+    if (slot >= 1 && slot <= 7 && slot == cogs_slot) {
+        uint8_t got;
+
+        if (writing && reg >= 4 && reg <= 7)
+            io_w47[slot]++;
+        got = cogs_io(reg, writing, v);
+        if (!writing)
+            *out = got;
+        return true;
+    }
     if (slot < 1 || slot > 7 || reg < 4 || reg > 7)
         return false;
     if (writing)
@@ -442,9 +871,16 @@ static bool slot_dev(uint16_t a, bool writing, uint8_t v, uint8_t *out)
         case 5: if (writing) w5_ar0 = v; else *out = w5_ar0; break;
         case 6: if (writing) w5_ar1 = v; else *out = w5_ar1; break;
         default:                            /* IDM_DR, the data port, auto-increment on MR bit 1 */
-            if (writing)
+            if (w5_net && at >= 0x400 && at < 0x800 && writing && (at & 0xFF) == 1)
+                w5_command((at >> 8) - 4, v);   /* accepted at once: CR reads 0 */
+            else if (w5_net && at >= 0x400 && at < 0x800 && writing && (at & 0xFF) == 2)
+                w5_mem[at] &= (uint8_t)~v;      /* Sn_IR: a 1 clears */
+            else if (writing) {
                 w5_mem[at] = v;
-            else
+                if (w5_net && at >= 0x400 && at < 0x800 &&
+                    ((at & 0xFF) == 0x29 || (at & 0xFF) == 0x25))
+                    w5_sizes((at >> 8) - 4);
+            } else
                 *out = w5_mem[at];
             if (w5_mr & 2) {
                 at = (at + 1) & 0x7FFF;
@@ -611,6 +1047,10 @@ static void wr(uint16_t a, uint8_t v)
     if (a >= 0xC090 && a < 0xC100) {
         uint8_t ignored;
 
+        if ((w5_net || peer_fd >= 0) && a == 0xC0FF) {  /* a program's cycle mark (A2-982) */
+            printf("MARK %u @%llu\n", v, cycles);
+            return;
+        }
         if (slot_dev(a, true, v, &ignored))
             return;
     }
@@ -926,6 +1366,47 @@ int main(int argc, char **argv)
                 w5_ar0 = (uint8_t)(ar >> 8);
                 w5_ar1 = (uint8_t)ar;
             }
+        } else if ((!strcmp(argv[i], "--w5100-serve") && i + 3 < argc) ||
+                   (!strcmp(argv[i], "--w5100-greet") && i + 2 < argc) ||
+                   (!strcmp(argv[i], "--w5100-echo") && i + 1 < argc)) {
+            struct w5peer *p = &w5_peers[w5_npeers++ % 8];
+
+            p->kind = argv[i][8];
+            p->port = (uint16_t)atoi(argv[++i]);
+            if (p->kind != 'e') {
+                FILE *f = fopen(argv[++i], "rb");
+                if (!f) {
+                    perror(argv[i]);
+                    return 2;
+                }
+                p->data = malloc(1 << 20);
+                p->len = fread(p->data, 1, 1 << 20, f);
+                fclose(f);
+            }
+            if (p->kind == 's')
+                p->log = fopen(argv[++i], "wb");
+        } else if (((!strcmp(argv[i], "--w5100-http") || !strcmp(argv[i], "--w5100-slow")) &&
+                    i + 3 < argc) ||
+                   (!strcmp(argv[i], "--w5100-hangup") && i + 2 < argc)) {
+            struct w5http *h = &w5_http[w5_nhttp++ % 16];
+
+            h->hangup = !strcmp(argv[i], "--w5100-hangup");
+            h->ack = strcmp(argv[i], "--w5100-slow") ? 200 : 100000;
+            h->port = (uint16_t)atoi(argv[++i]);
+            h->request = argv[++i];
+            if (!h->hangup)
+                h->response = fopen(argv[++i], "wb");
+        } else if (!strcmp(argv[i], "--w5100-clients") && i + 1 < argc) {
+            w5_clients[0] = (unsigned)atoi(argv[++i]);
+            w5_clients[1] = w5_clients[2] = 1;
+        } else if (!strcmp(argv[i], "--w5100-net")) {
+            w5_net = true;
+            w5_src_total = i + 1 < argc && argv[i + 1][0] != '-' ? strtoul(argv[++i], NULL, 0)
+                                                                 : w5_src_len;
+        } else if (!strcmp(argv[i], "--cogs") && i + 1 < argc) {
+            cogs_slot = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--cogs-events")) {
+            cogs_events = true;
         } else if (!strcmp(argv[i], "--echo-io") && i + 1 < argc) {
             echo_slot = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--ff-io") && i + 1 < argc) {
@@ -965,6 +1446,24 @@ int main(int argc, char **argv)
         mainm[0xC207] = 0x18;
         mainm[0xC20B] = 0x01;
         mainm[0xC20C] = 0x31;
+    }
+    if (cogs_slot && cogs_slot != 3) {  /* slot 3's ROM is the 80-column firmware */
+        uint8_t *rom = mainm + 0xC000 + cogs_slot * 0x100;
+        uint8_t hi = (uint8_t)(0xC0 + cogs_slot);
+        /* $Cn80 ProDOS, $Cn83 SmartPort: both answer "no device connected" ($28); the
+         * SmartPort one steps over the caller's three inline bytes first */
+        const uint8_t entry[] = {0x4C, 0x90, hi, 0x4C, 0xA0, hi};
+        static const uint8_t none[] = {0x38, 0xA9, 0x28, 0x60};
+        static const uint8_t sp_none[] = {0x68, 0x18, 0x69, 0x03, 0xAA, 0x68, 0x69, 0x00, 0x48,
+                                          0x8A, 0x48, 0xA9, 0x28, 0x38, 0x60};
+
+        rom[0x01] = 0x20;
+        rom[0x05] = 0x03;               /* $Cn03 and $Cn07 stay 0: SmartPort */
+        rom[0xFE] = 0x17;
+        rom[0xFF] = 0x80;
+        memcpy(rom + 0x80, entry, sizeof entry);
+        memcpy(rom + 0x90, none, sizeof none);
+        memcpy(rom + 0xA0, sp_none, sizeof sp_none);
     }
     volume_len = load(argv[3], volume, sizeof volume);
     mainm[0xFBB3] = 0x06;
@@ -1011,6 +1510,11 @@ int main(int argc, char **argv)
     cpu = vrEmu6502New(nmos ? CPU_6502U : CPU_W65C02, rd, wr);
     vrEmu6502SetPC(cpu, 0x220);
     while (cycles < limit) {
+        static unsigned long long w5_next;
+        if (w5_net && cycles >= w5_next) {
+            w5_pump();
+            w5_next = cycles + 64;
+        }
         if (ssc_in_fd >= 0 && sscqh == sscqt && !(cycles % 2000)) {
             struct pollfd pf = { ssc_in_fd, POLLIN, 0 };
 
@@ -1321,6 +1825,30 @@ int main(int argc, char **argv)
         printf(" w5100 mr=%02X ar=%02X%02X reads=%u writes=%u\n", w5_mr, w5_ar0, w5_ar1,
                w5_reads, w5_writes);
     }
+    for (i = 0; (unsigned)i < w5_npeers; i++) {
+        struct w5peer *p = &w5_peers[i];
+        if (p->log)
+            fclose(p->log);
+        printf("W5PEER port=%u uses=%u connect=%llu close=%llu received=%lu\n", p->port,
+               p->uses, p->connected, p->closed, p->received);
+    }
+    for (i = 0; (unsigned)i < w5_nhttp; i++) {
+        struct w5http *h = &w5_http[i];
+        if (h->response)
+            fclose(h->response);
+        printf("W5HTTP %d port=%u connect=%llu first=%llu close=%llu bytes=%lu\n", i, h->port,
+               h->connected, h->first, h->closed, h->bytes);
+    }
+    if (w5_next_client || w5_clients[0])
+        printf("W5NET clients=%u served=%u left=%u,%u,%u\n", w5_next_client, w5_served,
+               w5_clients[0], w5_clients[1], w5_clients[2]);
+    for (i = 0; w5_net && i < 4; i++)
+        printf("W5NET %d opens=%u sr=%02X sends=%u recvs=%u fins=%u sunk=%lu sum=%u left=%lu\n",
+               i, w5s[i].opens, w5_mem[W5R(i, 3)], w5s[i].sends, w5s[i].recvs, w5s[i].fins,
+               w5s[i].sunk, w5s[i].sum, w5s[i].src_left);
+    if (cogs_slot)
+        printf("IO cogs pops=%u empty=%u pushes=%u ctrl=%u\n", cogs_pops, cogs_empty,
+               cogs_pushes, cogs_ctrl);
     printf("BOOTINFO");
     for (i = 0; i < 100; i++)
         printf(" %02X", mainm[0x300 + i]);

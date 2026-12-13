@@ -237,3 +237,15 @@ Keep console and MCP exclusive while the serial bridge owns the
 port. Retain the `$6000` and `$7000` firmware images and the
 existing maux socket gateway.
 [Native IPv4 runbook](../hardware/native-ipv4.md)
+
+## ADR-0024 Share one httpd connection loop across socket backends (A2-995)
+
+Each client owns one slab slot from accept through close. Chip socket
+descriptors and gateway connection IDs participate in the same poll
+loop. The gateway uses its FIN acknowledgement before dropping the
+connection. The chip driver owns the TCP close.
+
+A chip listener and three clients can occupy four of the five
+allocatable descriptors. File responses wait when those sockets and
+open files fill the table. The idle and lifetime limits also apply
+while a request waits for a file descriptor.

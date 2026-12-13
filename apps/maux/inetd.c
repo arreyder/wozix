@@ -219,7 +219,7 @@ int main(int argc, char *argv[])
         int id = net_listen((unsigned)cfg.svc[i].port, &actual);
         listeners[i] = id;
         if (id < 0) {
-            fprintf(stderr, "inetd: listen :%d failed\n", cfg.svc[i].port);
+            fprintf(stderr, "inetd: listen :%u failed\n", cfg.svc[i].port);
         } else {
             ++bound;
             printf("inetd: %s on port %u (listener %d)\n", cfg.svc[i].prog, actual, id);

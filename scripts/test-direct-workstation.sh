@@ -33,6 +33,10 @@ if command -v fsck.minix >/dev/null; then fsck.minix -f "$W/ws.hdv" >/dev/null; 
 echo "  built twice, same bytes; fsck clean"
 python3 -I -B scripts/test-direct-network.py "$W/ws.hdv"
 build/tools/a2minix cat "$W/ws.hdv" /bin/dos33cp | cmp - build/bin/maux-llvm/dos33cp.bin
+build/tools/a2minix cat "$W/ws.hdv" /bin/w5100ctl | cmp - build/bin/maux-llvm/w5100ctl.bin
+python3 -I -B scripts/check-w5100-io.py build/workstation/drv/w5100.drv build/bin/maux-llvm/w5100ctl.bin.elf
+build/tools/a2minix cat "$W/ws.hdv" /bin/cogsctl | cmp - build/bin/maux-llvm/cogsctl.bin
+python3 -I -B scripts/check-cogs-io.py build/workstation/drv/cogs.drv build/bin/maux-llvm/cogsctl.bin.elf
 if command -v a2emu65 >/dev/null; then
     python3 -I -B scripts/check-lsslot-rom.py
 fi
@@ -51,6 +55,12 @@ timeout 2400 python3 -I -B scripts/check-direct-workstation.py "$W/sim" \
 
 python3 -I -B scripts/check-direct-ssc-burst.py "$W" "$W/ws.hdv" \
     build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt
+# A2-982: the kernel's chip sockets against sim.c's W5100 socket model
+timeout 900 python3 -I -B scripts/check-direct-ksock.py "$W/sim" "$W/sp.bin" "$W/ws.hdv" "$ROOT"
+# A2-989: httpd on those sockets and, without a chip, on the serial gateway (about 2 minutes)
+timeout 1800 python3 -I -B scripts/check-direct-httpd.py "$W/sim" "$W/sp.bin" "$W/ws.hdv" "$ROOT"
+# A2-992: httpget and nc as clients on those sockets, and through the gateway without a chip
+timeout 1800 python3 -I -B scripts/check-direct-clients.py "$W/sim" "$W/sp.bin" "$W/ws.hdv" "$ROOT"
 # A2-977: pppnetd, nc and httpget against the real a2slipd (live peer, about a minute)
 timeout 900 python3 -I -B scripts/check-direct-ppp.py "$W/sim" "$W/sp.bin" "$W/ws.hdv" "$ROOT"
 
@@ -61,12 +71,27 @@ gcc -std=gnu99 -O2 -Wall -DVR_EMU_6502_STATIC -I "$VR" -o "$W/drv_test" \
     os/maux/direct/test/drv_test.c "$VR/vrEmu6502.c" 2>"$W/drv_test.log" ||
     { cat "$W/drv_test.log"; exit 1; }
 "$W/drv_test" build/workstation/drv/nsc.drv | tail -3
+gcc -std=gnu99 -O2 -Wall -Wextra -Werror -Wno-error=maybe-uninitialized \
+    -DVR_EMU_6502_STATIC -I "$VR" -o "$W/w5100_test" \
+    os/maux/direct/test/w5100_test.c "$VR/vrEmu6502.c" 2>"$W/w5100_test.log"
+"$W/w5100_test" build/workstation/drv/w5100.drv
+gcc -std=gnu99 -O2 -Wall -Wextra -Werror -Wno-error=maybe-uninitialized \
+    -DVR_EMU_6502_STATIC -I "$VR" -o "$W/cogs_test" \
+    os/maux/direct/test/cogs_test.c "$VR/vrEmu6502.c" 2>"$W/cogs_test.log"
+"$W/cogs_test" build/workstation/drv/cogs.drv
+timeout 600 python3 -I -B scripts/check-w5100-boot.py "$W/sim" "$W/sp.bin" "$W" "$W/ws.hdv" "$ROOT"
+timeout 900 python3 -I -B scripts/check-cogs-boot.py "$W/sim" "$W/sp.bin" "$W/cogs" "$W/ws.hdv" "$ROOT"
+# The original loader and slot-probe suites test a one-driver card and exact
+# I/O counts. Keep that fixture while testing the combined card above.
+cp "$W/ws.hdv" "$W/nsc-only.hdv"
+build/tools/a2minix rm "$W/nsc-only.hdv" /lib/drv/w5100.drv
+build/tools/a2minix rm "$W/nsc-only.hdv" /lib/drv/cogs.drv
 timeout 1800 python3 -I -B scripts/check-direct-drv.py "$W/sim" "$W/sp.bin" \
-    "$W/drv" "$W/ws.hdv" "$ROOT"
+    "$W/drv" "$W/nsc-only.hdv" "$ROOT"
 # A2-934: booted from the A2Pico softSP in slot 5 (/dev/s5d1), lsslot's softSP and Uthernet II
 # (W5100) detection, and the cards that must not be taken for one
 echo "== workstation: slot 5 softSP, Uthernet II =="
-timeout 1800 python3 -I -B scripts/check-direct-slot5.py "$W/sim" "$W/slot5" "$W/ws.hdv" "$ROOT"
+timeout 1800 python3 -I -B scripts/check-direct-slot5.py "$W/sim" "$W/slot5" "$W/nsc-only.hdv" "$ROOT"
 # A2-961: poll() and O_NONBLOCK: pipes, the console, /dev/ttya0, and gateway connections (the
 # last need Go, for scripts/pollgw)
 echo "== workstation: poll() and O_NONBLOCK =="

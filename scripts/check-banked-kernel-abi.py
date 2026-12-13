@@ -26,8 +26,10 @@ def headroom(sym, flat):
                           RDLCBNK2=0xc011).items():
         require(sym[key] == addr, f'{key} moved')
     require(sym['KSEG_LOW'] == 0x2000 + len(flat), 'flat binary/listing length')
-    budget('flat', sym['PT_HOLD'] - sym['KSEG_LOW'], 111)
-    for seg, limit, floor in [('LSEG', 0x1b00, 89), ('LSEG2', 0xd400, 736),
+    # The socket entry arms occupy flat/LSEG space and their implementations
+    # occupy LSEG2. Reserve the remaining headroom of the socket parent.
+    budget('flat', sym['PT_HOLD'] - sym['KSEG_LOW'], 63)
+    for seg, limit, floor in [('LSEG', 0x1b00, 67), ('LSEG2', 0xd400, 249),
                               ('KSEG', 0xe000, 1)]:
         start, end = sym[seg+'_ORG'], sym[seg+'_END']
         image = (K / ('MAUXPLAY_' + seg)).read_bytes()
@@ -42,7 +44,7 @@ def headroom(sym, flat):
     ends = [b for a, b in segments.values() if 0xa800 <= a < 0xb400]
     require(all(segments[n][1] in ends for n in ('ICODE', 'VFSBOOT', 'IDATA')),
             '__init missing segment')
-    budget('__init', 0xb400 - 1 - max(ends), 4)
+    budget('__init', 0xb400 - 1 - max(ends), 3)
 
 
 def trampoline(sym, flat):
@@ -72,6 +74,10 @@ def audit_listing(sym, text):
     start, end = sym['LSEG2_ORG'], sym['LSEG2_END']
     image = (K / 'MAUXPLAY_LSEG2').read_bytes()
     helpers = {sym[n] for n in ('SER_HOLD', 'SER_CMD', 'SER_TAKE', 'PCPO_PARM_LEN')}
+    socket_calls = {sym[n] for n in ('PRC_SEL_CRBNK', 'COPYIN_ENTRY', 'PRC_SET_FDOBJ',
+                                     'PRC_FND_FR_FD', 'OFT_SCAN', 'PRC_GET_FDOBJ')}
+    driver_jump = bytes.fromhex('6c fe e0')
+    driver_dispatch = False
     require(helpers.isdisjoint({sym['SCH_SLEEP'], sym['SCH_YIELD']}),
             'scheduler alias in LSEG2 helper list')
     instructions = set()
@@ -95,11 +101,16 @@ def audit_listing(sym, text):
         instructions.add(pc)
         covered.update(range(pc, pc+len(raw)))
         op = raw[0]
-        require(op not in (0x00, 0x40, 0x58, 0x6c, 0x7c, 0xcb, 0xdb, 0x28, 0x9a),
+        if op == 0x6c:
+            require(pc == sym['SK_DRV'] + 5 and raw == driver_jump,
+                    f'unapproved LSEG2 indirect jump at {pc:04x}')
+            driver_dispatch = True
+            continue
+        require(op not in (0x00, 0x40, 0x58, 0x7c, 0xcb, 0xdb, 0x28, 0x9a),
                 f'unsafe LSEG2 opcode at {pc:04x}')
         if op in (0x20, 0x4c):
             dest = int.from_bytes(raw[1:], 'little')
-            if dest not in helpers:
+            if dest not in helpers and not (op == 0x20 and dest in socket_calls):
                 edges.add(dest)
         elif op == 0x80 or op & 31 == 16 or op & 15 == 15:
             edges.add(pc + len(raw) + int.from_bytes(raw[-1:], 'little', signed=True))
@@ -110,6 +121,7 @@ def audit_listing(sym, text):
                     f'LSEG2 mapping access at {pc:04x}')
         if op not in (0x60, 0x4c, 0x80):
             edges.add(pc + len(raw))
+    require(driver_dispatch, 'missing socket driver dispatch')
     budget('kernel ZP $D0-$FF', len(holes), 3)
     require(covered == set(range(start, end)), 'unreviewed LSEG2 data or listing gap')
     require(edges <= instructions, f'unapproved LSEG2 targets {edges-instructions}')

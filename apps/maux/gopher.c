@@ -215,8 +215,8 @@ int main(int argc, char **argv)
         } else if (!selarg) {
             selarg = argv[i];
         } else {
-            int p = atoi(argv[i]);
-            port = p > 0 ? (unsigned)p : GOPHER_PORT_DEF;
+            long p = atol(argv[i]);     /* int is 16 bits: 40000 read as the default */
+            port = p > 0 && p <= 65535L ? (unsigned)p : GOPHER_PORT_DEF;
         }
     }
     if (!host) {

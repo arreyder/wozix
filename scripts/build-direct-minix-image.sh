@@ -71,6 +71,12 @@ git -C "$K" fetch -q "$MP" HEAD
 git -C "$K" checkout -qf "$base"
 git -C "$K" -c user.name=apple2-lab -c user.email=apple2-lab@wozix.invalid \
     am -q "$ROOT"/os/maux/direct/kernel/0*.patch
+# Use this checkout's dependency tree even when the patch stack records a
+# symlink from a different worktree.
+if [ -L "$K/.deps" ]; then
+    rm "$K/.deps"
+    ln -s "$(readlink -f "$MP/.deps")" "$K/.deps"
+fi
 make -C "$K" build/MAUXPLAY.SYSTEM build/bye.bin >"$O/kernel.log" 2>&1 || {
     tail -20 "$O/kernel.log"; exit 1; }
 git -C "$K" checkout -q -- src/test/error_output.txt 2>/dev/null || true
@@ -86,6 +92,10 @@ python3 -I scripts/direct-kbind.py "$K/build/MAUXPLAY.SYSTEM_Output.txt" "$O/kbi
 echo "== COPYIN_LC =="
 "$TC/ca65" --cpu 65C02 -o "$O/copyin.o" os/maux/direct/copyin.s
 "$TC/ld65" -C os/maux/direct/copyin.cfg -o "$O/copyin.lc" "$O/copyin.o"
+# __init copies the whole page to $E000, so what follows COPYIN_LC is staged as zeros
+# (A2-982): $E0C0-$E0FF, the socket driver ABI's page, is clear at every boot.
+cp "$O/copyin.lc" "$O/copyin.page"
+truncate -s 256 "$O/copyin.page"
 
 echo "== VFS bank: pdos.c on the pinned Minix library =="
 "$ROOT/scripts/direct-vfs-src.sh" "$D/vfs-src"
@@ -125,7 +135,7 @@ stage = int(re.search(r'^LC_STAGE\s*= \$([0-9A-Fa-f]+)', src, re.M)[1], 16)
 body = open(lc, 'rb').read()
 assert 0 < len(body) <= n <= 255, 'COPYIN_LC is %d bytes, LC_LEN %d' % (len(body), n)
 build = open('scripts/build-direct-minix-image.sh').read()
-assert 'main:0x%04X:$O/copyin.lc' % stage in build, 'the image does not stage copyin.lc at LC_STAGE'
+assert 'main:0x%04X:$O/copyin.page' % stage in build, 'the image does not stage COPYIN_LC at LC_STAGE'
 print('  copyin_lc: %d bytes for $%04X, staged at $%04X' % (len(body), at, stage))
 PY
 
@@ -134,7 +144,7 @@ python3 -I scripts/a2boot_image.py kernel --out "$O/maux.a2k" --entry 0xA800 \
     "main:0x2000:$K/build/MAUXPLAY.SYSTEM" "main:0x1300:$K/build/MAUXPLAY_LSEG" \
     "main:0x1000:$O/direct.res" "main:0xA800:$O/direct.init" \
     "main:0xB400:$K/build/MAUXPLAY_KSEG" "main:0x1B00:$K/build/MAUXPLAY_LSEG2" \
-    "main:0x0A00:$O/copyin.lc" \
+    "main:0x0A00:$O/copyin.page" \
     "aux59:0x0200:$O/b59.bin"
 
 echo "== root file system =="
@@ -184,6 +194,28 @@ fi
 # the last line naming a path wins
 awk '{ line[$2] = $0 } END { for (p in line) print line[p] }' \
     "$O/root/release" "$O/root/ours" | LC_ALL=C sort -k2 >"$O/root/manifest"
+# __init loads /lib/drv in directory (creation) order and refuses a driver below what is
+# already resident, so create them by load address (header byte 8), the one that is not
+# resident (flag bit 0 of byte 5) before the resident one at the same address.
+if [ -n "$DRV_DIR" ]; then
+    python3 -I - "$O/root/manifest" <<'PY'
+import sys
+
+manifest = sys.argv[1]
+lines = open(manifest).read().splitlines()
+
+
+def key(line):
+    host, path = line.split()[:2]
+    head = open(host, 'rb').read(24)
+    return head[8] | head[9] << 8, head[5] & 1, path
+
+
+drivers = [l for l in lines if l.split()[1].startswith('/lib/drv/')]
+others = [l for l in lines if l not in drivers]
+open(manifest, 'w').write(''.join(l + '\n' for l in others + sorted(drivers, key=key)))
+PY
+fi
 find "$O/root" -type f -exec touch -d '2026-01-01T00:00:00Z' {} +
 
 echo "== volume =="

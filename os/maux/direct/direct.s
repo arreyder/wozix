@@ -1143,10 +1143,10 @@ drvimg:
         bcc @bad
         cmp dend
         bcs @bad
-        lda dload+1
+@chunk: lda dload+1             ; MLI reads may clobber DD between chunks
         sta DD+1
         stz DD
-@chunk: bit $C083               ; read and write RAM, bank 2
+        bit $C083               ; read and write RAM, bank 2
         bit $C083
         ldy #0
 @cp:    lda filbuf,y
@@ -1155,7 +1155,7 @@ drvimg:
         cpy p_rfile+6
         bne @cp
         bit $C082
-        inc DD+1
+        inc dload+1             ; keep the destination in BSS across MLI calls
         dec dpages
         beq @done
         jsr rdchunk

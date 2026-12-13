@@ -133,7 +133,7 @@ int main(int argc, char **argv)
     assert(!getsockname(fd, (void *)&addr, &len));
     printf("%u\n", ntohs(addr.sin_port));
     fflush(stdout);
-    serve(fd, 0);
+    serve(fd, -1, 0, 0);
     assert(stop && !maux_slab_stats(&pool, &info));
     printf("opened=%d closed=%d used=%u peak=%u retries=%d drains=%d\n",
            opened, closed, info.used, info.peak, retries, drains);

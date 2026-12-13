@@ -204,19 +204,26 @@ static int serve_conn(void)
 
 int main(int argc, char **argv)
 {
-    int i, port = 0;
+    int i;
+    unsigned port = 0;
+    long given;
 
     for (i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "-p") == 0 && i + 1 < argc)
-            port = atoi(argv[++i]);
-        else {
+        if (strcmp(argv[i], "-p") == 0 && i + 1 < argc) {
+            given = atol(argv[++i]);    /* a port need not fit a 16-bit int (A2-992) */
+            if (given < 1 || given > 65535L) {
+                tf_puts(2, "gopherd: no such port\n");
+                return 2;
+            }
+            port = (unsigned)given;
+        } else {
             tf_puts(2, "usage: gopherd [-p <port>]\n");
             return 2;
         }
     }
-    if (port > 0) {
+    if (port) {
         unsigned actual = 0;
-        int lid = net_listen((unsigned)port, &actual);
+        int lid = net_listen(port, &actual);
         if (lid < 0) {
             tf_puts(2, "gopherd: cannot listen\n");
             return 1;

@@ -31,7 +31,8 @@ static void usage(void)
 int main(int argc, char *argv[])
 {
     const char *host = 0;
-    int port = 37, want_sntp = 0, set = 0, i;
+    unsigned port = 37;
+    int want_sntp = 0, set = 0, i;
     char spec[LAN_HOST_MAX + 16], out[40];
     unsigned char buf[48];
 
@@ -41,8 +42,14 @@ int main(int argc, char *argv[])
             want_sntp = 1;
         else if (strcmp(a, "-s") == 0)
             set = 1;
-        else if (strcmp(a, "-p") == 0 && i + 1 < argc)
-            port = atoi(argv[++i]);
+        else if (strcmp(a, "-p") == 0 && i + 1 < argc) {
+            long given = atol(argv[++i]);       /* int is 16 bits (A2-992) */
+            if (given < 1 || given > 65535L) {
+                usage();
+                return 2;
+            }
+            port = (unsigned)given;
+        }
         else if (a[0] == '-' && a[1] != '\0') {
             usage();
             return 2;
@@ -69,9 +76,9 @@ int main(int argc, char *argv[])
         return 0;
     }
 
-    snprintf(spec, sizeof spec, "tcp://%s:%d", host, port);
+    snprintf(spec, sizeof spec, "tcp://%s:%u", host, port);
     if (net_open(spec) < 0) {
-        fprintf(stderr, "timesync: connect %s:%d failed (%u)\n", host, port, net_error());
+        fprintf(stderr, "timesync: connect %s:%u failed (%u)\n", host, port, net_error());
         return 1;
     }
     {

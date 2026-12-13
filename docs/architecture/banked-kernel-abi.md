@@ -1,6 +1,6 @@
 # Direct kernel banked-call ABI
 
-Applies to the direct build with os/maux/direct/kernel/0014-A2-964-lseg2.patch.
+Applies to the direct build with kernel patches 0014 (LSEG2) and 0015 (socket descriptors).
 Use the generated MAUXPLAY.SYSTEM_Output.txt, direct.map and loaded bytes
 together. The older symbolic bank numbers in the kernel are reversed
 relative to the hardware. Here **Bank 2** always means $C083, bit 7 of
@@ -9,18 +9,18 @@ means $C08B, bit 7 clear, called LCBANK2_RAM.
 
 ## Placement and minimum spare bytes
 
-Numbers measured on 6bf9dbd with the default direct build. Ends are
+The default A2-995 direct build uses the A2-982 socket layout. Ends are
 exclusive. Floors in scripts/check-banked-kernel-abi.py protect the
 current margins. A deliberate spend needs review of both the limit and
 the caller's stack and IRQ paths.
 
 | Area | Start | End | Limit | Free / floor |
 |---|---|---|---|---:|
-| Flat main kernel | $2000 | $A779 | PT_HOLD $A7E8 | 111 |
-| LSEG, main low RAM | $1300 | $1AA7 | $1B00 | 89 |
-| LSEG2, LC Bank 2 | $D000 | $D120 | $D400 | 736 |
+| Flat main kernel | $2000 | $A7A9 | PT_HOLD $A7E8 | 63 |
+| LSEG, main low RAM | $1300 | $1ABD | $1B00 | 67 |
+| LSEG2, LC Bank 2 | $D000 | $D307 | $D400 | 249 |
 | KSEG, LC Bank 2 | $D400 | $DFFF | $E000 | 1 |
-| __init, transient main | $A800 | $B3FC | $B400 | 4 |
+| __init, transient main | $A800 | $B3FD | $B400 | 3 |
 | High kernel ZP | $D0 | $100 | 48 bytes | 3 |
 
 LSEG is ordinary main RAM, callable with JSR/RTS under the main
@@ -55,8 +55,11 @@ $FF belongs to K_LCBANK under the selected process's ALTZP mapping.
    return record of three bytes. Budget nested frames independently.
 3. LSEG2 executes read-only. Return with RTS or tail-jump only to a
    reviewed routine that returns normally and leaves Bank 2 selected.
-   PL_BACK tail-jumps to PCPO_PARM_LEN. The other approved outside
-   helpers are SER_HOLD, SER_CMD and SER_TAKE. No SCH_SLEEP, SCH_YIELD,
+   PL_BACK tail-jumps to PCPO_PARM_LEN. The serial helpers are
+   SER_HOLD, SER_CMD and SER_TAKE. The socket code calls the descriptor
+   and open-file helpers, PRC_SEL_CRBNK and COPYIN_ENTRY. SK_DRV jumps
+   through the driver vector at $E0FE only when its high byte is nonzero.
+   No SCH_SLEEP, SCH_YIELD,
    RTI, CLI, bank changes or transfers to process exit. Record any
    need to wait and unwind to resident code first. This applies even
    when invoked from a tick. A bounded hardware poll is allowed.

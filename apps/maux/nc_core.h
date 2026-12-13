@@ -5,7 +5,8 @@
 /* A TCP port: decimal, 1..65535. 1 ok, 0 not. */
 static inline int nc_port(const char *s, unsigned *out)
 {
-    unsigned v = 0, n = 0;
+    unsigned long v = 0;                /* int is 16 bits on the target: 99999 wrapped */
+    unsigned n = 0;
 
     if (!s || !*s)
         return 0;
@@ -14,9 +15,9 @@ static inline int nc_port(const char *s, unsigned *out)
             return 0;
         v = v * 10u + (unsigned)(*s - '0');
     }
-    if (v == 0 || v > 65535u)
+    if (v == 0 || v > 65535ul)
         return 0;
-    *out = v;
+    *out = (unsigned)v;
     return 1;
 }
 

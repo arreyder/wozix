@@ -42,8 +42,16 @@ lc_len = num(direct, 'LC_LEN', 'direct.s')
 drv_page = num(direct, 'DRV_PAGE', 'direct.s') << 8
 drv_base = num(inc, 'DRV_BASE', 'drv.inc')
 drv_top = num(inc, 'DRV_TOP', 'drv.inc')
-drv_cfg = int(re.search(r'start = \$([0-9A-Fa-f]+)', cfg)[1], 16)
-drv_size = int(re.search(r'size = \$([0-9A-Fa-f]+)', cfg)[1], 16)
+# drv.cfg takes the start from the command line (A2-949): the default is in the build script,
+# a driver's own in its "; link: $XXXX" line, and the arena ends where the cfg says
+builder = (ROOT / 'scripts/build-direct-drivers.sh').read_text()
+drv_cfg = int(re.search(r'\$\{base:-([0-9A-Fa-f]{4})\}', builder)[1], 16)
+m = re.search(r'start = %S, size = \$([0-9A-Fa-f]+) - %S', cfg)
+if not m:
+    sys.exit('check-lc-map: drv.cfg is not "start = %S, size = $XXXX - %S"')
+drv_size = int(m[1], 16) - drv_cfg
+links = {p.stem: int(x, 16) for p in sorted((ROOT / 'os/maux/direct/drv').glob('*.s'))
+         for x in re.findall(r'(?m)^; link: \$([0-9A-Fa-f]{4})$', p.read_text())}
 kseg_dest = num(direct, 'KSEG_DEST', 'direct.s')
 kseg_pages = num(direct, 'KSEG_PAGES', 'direct.s')
 direct_top = re.search(r'^DRV_TOP\s*=\s*\$([0-9A-Fa-f]+)', direct, re.M)
@@ -59,6 +67,9 @@ if drv_page != drv_base or drv_cfg != drv_base:
                 % (drv_page, drv_base, drv_cfg))
 if drv_cfg + drv_size != drv_top:
     errs.append('drv.cfg ends at $%04X, drv.inc says the arena ends at $%04X' % (drv_cfg + drv_size, drv_top))
+for name, at in links.items():
+    if at & 0xFF or not drv_base <= at < drv_top:
+        errs.append('%s.s links at $%04X: not a page of the arena' % (name, at))
 if drv_base < copyin_end:
     errs.append('the driver arena ($%04X) starts inside COPYIN_LC\'s page (to $%04X)' % (drv_base, copyin_end))
 if drv_top > 0xFF00:

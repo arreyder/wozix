@@ -36,12 +36,28 @@ scripts/build-direct-drivers.sh "$W/drv"
 scripts/build-direct-drivers.sh "$W/again" >/dev/null
 cmp "$W/drv/nsc.drv" "$W/again/nsc.drv" ||
     { echo "test-direct-drv: nsc.drv is not reproducible"; exit 1; }
+cmp "$W/drv/w5100.drv" "$W/again/w5100.drv" ||
+    { echo "test-direct-drv: w5100.drv is not reproducible"; exit 1; }
+cmp "$W/drv/cogs.drv" "$W/again/cogs.drv" ||
+    { echo "test-direct-drv: cogs.drv is not reproducible"; exit 1; }
 
 echo "== nsc.drv on the W65C02 =="
 gcc -std=gnu99 -O2 -Wall -DVR_EMU_6502_STATIC -I "$VR" -o "$W/drv_test" \
     os/maux/direct/test/drv_test.c "$VR/vrEmu6502.c" 2>"$W/drv_test.log" ||
     { cat "$W/drv_test.log"; exit 1; }
 "$W/drv_test" "$W/drv/nsc.drv" | tail -4
+
+echo "== w5100.drv on the W65C02 =="
+gcc -std=gnu99 -O2 -Wall -Wextra -Werror -Wno-error=maybe-uninitialized \
+    -DVR_EMU_6502_STATIC -I "$VR" -o "$W/w5100_test" \
+    os/maux/direct/test/w5100_test.c "$VR/vrEmu6502.c" 2>"$W/w5100_test.log"
+"$W/w5100_test" "$W/drv/w5100.drv"
+
+echo "== cogs.drv on the W65C02 =="
+gcc -std=gnu99 -O2 -Wall -Wextra -Werror -Wno-error=maybe-uninitialized \
+    -DVR_EMU_6502_STATIC -I "$VR" -o "$W/cogs_test" \
+    os/maux/direct/test/cogs_test.c "$VR/vrEmu6502.c" 2>"$W/cogs_test.log"
+"$W/cogs_test" "$W/drv/cogs.drv"
 
 echo "== the loader and the clock, through the boot =="
 if [ -z "$CARD" ]; then
@@ -51,12 +67,21 @@ if [ -z "$CARD" ]; then
 fi
 cmp "$W/drv/nsc.drv" <(build/tools/a2minix cat "$CARD" /lib/drv/nsc.drv) ||
     { echo "test-direct-drv: the card's /lib/drv/nsc.drv is not the one built"; exit 1; }
+cmp "$W/drv/w5100.drv" <(build/tools/a2minix cat "$CARD" /lib/drv/w5100.drv) ||
+    { echo "test-direct-drv: the card's /lib/drv/w5100.drv is not the one built"; exit 1; }
+cmp "$W/drv/cogs.drv" <(build/tools/a2minix cat "$CARD" /lib/drv/cogs.drv) ||
+    { echo "test-direct-drv: the card's /lib/drv/cogs.drv is not the one built"; exit 1; }
 gcc -std=gnu99 -O2 -DVR_EMU_6502_STATIC -I "$VR" -o "$W/sim" \
     os/maux/a2boot/test/sim.c "$VR/vrEmu6502.c" 2>"$W/sim.log" ||
     { cat "$W/sim.log"; exit 1; }
 "$ROOT/toolchains/.install/llvm-mos-repaired/bin/mos-common-clang" \
     -mcpu=mos65c02 -nostdlib -T os/maux/direct/test/sp.ld -o "$W/sp.bin" \
     os/maux/direct/test/sp.S
+timeout 600 python3 -I -B scripts/check-w5100-boot.py "$W/sim" "$W/sp.bin" "$W" "$CARD" "$ROOT"
+timeout 900 python3 -I -B scripts/check-cogs-boot.py "$W/sim" "$W/sp.bin" "$W/cogs" "$CARD" "$ROOT"
+cp "$CARD" "$W/nsc-only.hdv"
+build/tools/a2minix rm "$W/nsc-only.hdv" /lib/drv/w5100.drv
+build/tools/a2minix rm "$W/nsc-only.hdv" /lib/drv/cogs.drv
 timeout 1800 python3 -I -B scripts/check-direct-drv.py "$W/sim" "$W/sp.bin" \
-    "$W/boot" "$CARD" "$ROOT"
+    "$W/boot" "$W/nsc-only.hdv" "$ROOT"
 echo "test-direct-drv: PASS"
