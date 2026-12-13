@@ -58,6 +58,7 @@ static int sent;
 static char reply[16];
 static unsigned reply_len;
 
+void net_prefer_ksock(int enabled) { (void)enabled; }
 void net_set_conn(unsigned id) { conn = id; }
 int net_close(void) { assert(conn == 42); ++closed; return 0; }
 int net_poll(void) { return sent ? 0 : NET_POLL_IN; }

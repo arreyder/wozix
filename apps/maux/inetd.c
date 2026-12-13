@@ -214,6 +214,9 @@ int main(int argc, char *argv[])
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
 
+    /* A chip session needs four pipe fds plus its accepted socket.
+     * A single-service configuration can lend the listener's fd to serve(). */
+    net_prefer_ksock(cfg.n == 1);
     for (i = 0; i < cfg.n; ++i) {
         unsigned actual = 0;
         int id = net_listen((unsigned)cfg.svc[i].port, &actual);
@@ -241,10 +244,22 @@ int main(int argc, char *argv[])
             if (fl > 0 && (fl & NET_POLL_IN)) {
                 int conn = net_accept((unsigned)listeners[i]);
                 if (conn > 0) {
+                    int chip = NET_IS_CHIP((unsigned)conn);
+                    if (chip) {
+                        net_listen_close((unsigned)listeners[i]);
+                        listeners[i] = -1;
+                    }
                     serve(conn, &cfg.svc[i]);
                     served = 1;
-                    if (once)
+                    if (once || stop)
                         goto done;
+                    if (chip) {
+                        listeners[i] = net_listen(cfg.svc[i].port, NULL);
+                        if (listeners[i] < 0) {
+                            fprintf(stderr, "inetd: cannot reopen port %u\n", cfg.svc[i].port);
+                            return 1;
+                        }
+                    }
                 }
             } else if (fl < 0 && errno == ENOSYS) {
                 maux_poll(0, (unsigned long)clock() + 1UL);   /* no SYS_POLL */

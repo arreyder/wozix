@@ -176,6 +176,9 @@ int maux_xact(unsigned char cmd, unsigned char id, const void *p, unsigned char 
 int maux_status_error(void);
 int maux_lasterr(void);
 int maux_net_reply(const unsigned char **out);
-void maux_set_conn(unsigned char id);
-unsigned char maux_get_conn(void);
+void maux_set_conn(unsigned id);
+unsigned maux_get_conn(void);
+extern int (*maux_chip_open)(const char *spec, unsigned port, unsigned timeout);
+#define MAUX_CHIP_FALLBACK (-2)
+int maux_ksock_try_accept(int fd);
 #endif

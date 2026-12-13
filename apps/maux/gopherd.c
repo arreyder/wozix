@@ -18,6 +18,7 @@
 #include <fcntl.h>
 #include <kstat.h>
 #include <net.h>
+#include <maux.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -184,9 +185,21 @@ static int serve_conn(void)
     static char out[GOPHERD_OUT_MAX];
     int n, olen, sent = 0, i;
 
-    n = net_read(req, sizeof req - 1);
-    if (n <= 0)
-        return -1;
+    n = 0;
+    do {
+        int got = net_read(req + n, sizeof req - 1 - n);
+        if (got <= 0) {
+            if (got < 0 || !n)
+                return -1;
+            break;
+        }
+        i = n;
+        n += got;
+        for (; i < n && req[i] != '\r' && req[i] != '\n'; ++i)
+            ;
+        if (i < n)
+            break;
+    } while (n < sizeof req - 1);
     req[n] = '\0';
     for (i = 0; req[i] && req[i] != '\r' && req[i] != '\n'; i++)
         ;
@@ -198,7 +211,8 @@ static int serve_conn(void)
             break;
         sent += w;
     }
-    net_shutdown_write();
+    if (!NET_IS_CHIP(net_get_conn()))
+        net_shutdown_write();
     return 0;
 }
 
@@ -221,6 +235,7 @@ int main(int argc, char **argv)
             return 2;
         }
     }
+    net_prefer_ksock(1);
     if (port) {
         unsigned actual = 0;
         int lid = net_listen(port, &actual);
@@ -232,7 +247,11 @@ int main(int argc, char **argv)
         tf_u32(1, actual);
         tf_nl(1);
         for (;;) {
-            int conn = net_accept((unsigned)lid);
+            int conn;
+            if (NET_IS_CHIP((unsigned)lid) &&
+                maux_poll((unsigned char)(1u << NET_FD(lid)), 0) < 0)
+                break;
+            conn = net_accept((unsigned)lid);
             if (conn > 0) {
                 net_set_conn((unsigned)conn);
                 (void)serve_conn();
@@ -240,6 +259,8 @@ int main(int argc, char **argv)
             }
             net_set_conn((unsigned)lid);
         }
+        net_listen_close((unsigned)lid);
+        return 1;
     }
     if (net_get_conn() == 0) {
         tf_puts(2, "gopherd: no connection (run under inetd, or use -p <port>)\n");

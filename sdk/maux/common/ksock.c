@@ -43,22 +43,21 @@ int ksock_listen(unsigned port)
     return open_op(NETOP_LISTEN, KSOCK_TCP);
 }
 
+int maux_ksock_try_accept(int fd)
+{
+    unsigned char parm[6] = {NETOP_ACCEPT, 0, 0, 0, 0, 0};
+    unsigned r;
+    parm[1] = (unsigned char)fd;
+    r = maux_syscall_a(SYS_NET, parm);
+    return r & 0x100u ? maux_fail((unsigned char)r) : (int)(r & 0xFFu);
+}
+
 int ksock_accept(int fd)
 {
-    unsigned char parm[6];
-    unsigned r;
     for (;;) {
-        parm[0] = NETOP_ACCEPT;
-        parm[1] = (unsigned char)fd;
-        parm[2] = parm[3] = parm[4] = parm[5] = 0;
-        r = maux_syscall_a(SYS_NET, parm);
-        if (!(r & 0x100u))
-            return (int)(r & 0xFFu);
-        /* 0xE4: nothing waits. The kernel never sleeps here; SYS_POLL does, and a listener
-         * is readable to it when a connection waits. (Not poll(): that is 3 KB a server
-         * need not carry.) */
-        if ((r & 0xFFu) != 0xE4u || maux_nb_get(fd))
-            return maux_fail((unsigned char)r);
+        int result = maux_ksock_try_accept(fd);
+        if (result >= 0 || errno != EAGAIN || maux_nb_get(fd))
+            return result;
         if (maux_poll((unsigned char)(1u << fd), 0) < 0)
             return -1;
     }

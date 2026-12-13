@@ -8,6 +8,7 @@
 #include "internal.h"
 #include "net_window.h"
 #include "../include/net.h"
+#include "../include/ksock.h"
 
 #define SYS_NET 28
 #define NET_INIT 0
@@ -42,7 +43,10 @@
 
 static volatile unsigned char *acia;
 static int rxfd = -1;
-static unsigned char pid, conn;
+static unsigned char pid;
+static unsigned conn;
+/* Set only by the separately linked opt-in module. */
+int (*maux_chip_open)(const char *spec, unsigned port, unsigned timeout);
 unsigned char lasterr;          /* shared with net_udp.c (see internal.h) */
 static unsigned seq;
 static unsigned char epoch[4];   /* little-endian, all zero before HELLO */
@@ -369,7 +373,9 @@ static int exchange(unsigned char cmd, unsigned char id, const void *p, unsigned
                 memcpy(epoch, rx + 6, sizeof epoch);
                 synced = 1;
             } else if (lasterr == ST_RESET && rlen == 1) {
-                synced = conn = 0;
+                synced = 0;
+                if (!NET_IS_CHIP(conn))
+                    conn = 0;
             }
             return 0;
         }
@@ -407,7 +413,9 @@ int xact(unsigned char cmd, unsigned char id, const void *p, unsigned char n)
     lasterr = 0;
     if (current != pid) {
         pid = current;
-        synced = conn = 0;
+        synced = 0;
+        if (!NET_IS_CHIP(conn))
+            conn = 0;
     }
     if (lock_line() < 0)
         return -1;
@@ -455,12 +463,12 @@ int maux_net_reply(const unsigned char **out)
 
 /* net_listen.c: select the active conn (an accepted connID or a listener id)
  * so net_read/net_write/net_poll/net_close operate on it. */
-void maux_set_conn(unsigned char id)
+void maux_set_conn(unsigned id)
 {
     conn = id;
 }
 
-unsigned char maux_get_conn(void)
+unsigned maux_get_conn(void)
 {
     return conn;
 }
@@ -468,7 +476,7 @@ unsigned char maux_get_conn(void)
 /* net_poll() of ID, leaving the active connection as it was (poll(), A2-961) */
 int maux_sock_poll(unsigned char id)
 {
-    unsigned char prev = conn;
+    unsigned prev = conn;
     int r;
     conn = id;
     r = net_poll();
@@ -514,7 +522,7 @@ static int operation_failed(void)
 
 unsigned char net_error(void)
 {
-    return lasterr;
+    return NET_IS_CHIP(conn) ? 0 : lasterr;
 }
 
 unsigned long net_frames(void)
@@ -555,6 +563,15 @@ static int require_connection(void)
 
 int net_status(struct net_status *st)
 {
+    if (NET_IS_CHIP(conn)) {
+        int flags = ksock_status(NET_FD(conn));
+        if (flags < 0)
+            return -1;
+        st->avail = (flags & KSOCK_IN) != 0;
+        st->connected = (flags & (KSOCK_CONN | KSOCK_IN)) != 0;
+        st->error = flags & KSOCK_ERR ? ST_RESET : ST_OK;
+        return 0;
+    }
     if (require_connection() < 0)
         return -1;
     if (xact('S', conn, 0, 0) < 0)
@@ -583,8 +600,18 @@ int net_open(const char *spec)
         errno = ENAMETOOLONG;
         return -1;
     }
-    if (pid == BANK_ID && conn && net_close() < 0)
+    if (conn && (NET_IS_CHIP(conn) || pid == BANK_ID) && net_close() < 0)
         return -1;
+    if (maux_chip_open) {
+        int fd = maux_chip_open(spec, 0, stream_timeout);
+        if (fd != MAUX_CHIP_FALLBACK) {
+            lasterr = 0;
+            if (fd < 0)
+                return -1;
+            conn = NET_FD(fd);
+            return 0;
+        }
+    }
     read_limit = MAX_READ;
     {
         const char *setting = getenv("NET_REPLY_WINDOW");
@@ -643,12 +670,27 @@ static int would_block(void)
 
 int net_read(void *buf, unsigned n)
 {
-    unsigned char want = n > read_limit ? read_limit : (unsigned char)n;
-    unsigned start = (unsigned)clock();
+    unsigned char want;
+    unsigned start;
     if (!n)
         return 0;
+    if (NET_IS_CHIP(conn)) {
+        int fd = NET_FD(conn);
+        if (!maux_nb_get(fd)) {
+            unsigned long now;
+            int ready;
+            if (now_ticks(&now) < 0)
+                return -1;
+            ready = maux_poll((unsigned char)(1u << fd), now + stream_timeout);
+            if (ready <= 0)
+                return ready < 0 ? -1 : timeout();
+        }
+        return read(fd, buf, n);
+    }
     if (require_connection() < 0)
         return -1;
+    want = n > read_limit ? read_limit : (unsigned char)n;
+    start = (unsigned)clock();
     do {
         if (xact('R', conn, &want, 1) < 0)
             return operation_failed();
@@ -673,6 +715,8 @@ int net_write(const void *buf, unsigned n)
     unsigned char count = n > MAX_PAYLOAD ? MAX_PAYLOAD : (unsigned char)n;
     if (!n)
         return 0;
+    if (NET_IS_CHIP(conn))
+        return write(NET_FD(conn), buf, n);
     if (require_connection() < 0)
         return -1;
     if (xact('W', conn, buf, count) < 0)
@@ -688,7 +732,12 @@ int net_write(const void *buf, unsigned n)
 
 int net_poll(void)
 {
-    unsigned char id = conn;
+    unsigned char id;
+    if (NET_IS_CHIP(conn)) {
+        int flags = ksock_status(NET_FD(conn));
+        return flags < 0 ? -1 : flags & (NET_POLL_IN | NET_POLL_OUT | NET_POLL_HUP | NET_POLL_ERR);
+    }
+    id = (unsigned char)conn;
     if (require_connection() < 0)
         return -1;
     if (xact('P', 0, &id, 1) < 0)
@@ -702,6 +751,10 @@ int net_poll(void)
 
 int net_shutdown_write(void)
 {
+    if (NET_IS_CHIP(conn)) {
+        errno = ENOSYS;
+        return -1;
+    }
     if (require_connection() < 0)
         return -1;
     if (xact('D', conn, 0, 0) < 0)
@@ -711,7 +764,13 @@ int net_shutdown_write(void)
 
 int net_close(void)
 {
-    unsigned char id = conn;
+    unsigned char id;
+    if (NET_IS_CHIP(conn)) {
+        int fd = NET_FD(conn);
+        conn = 0;
+        return close(fd);
+    }
+    id = (unsigned char)conn;
     if (!conn || pid != BANK_ID)
         return 0;
     conn = 0;

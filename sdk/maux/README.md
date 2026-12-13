@@ -164,3 +164,19 @@ Use `maux_slab_stats(&pool, &info)` with a `maux_slab_info` to inspect
 capacity, block size, current use and peak use. See the header for lifetime
 rules. Run `bash scripts/test-maux-slab.sh --target` for both compiler
 probes with `A2EMU65` pointing to the host emulator.
+
+### Raw IPv4 TCP opt-in
+
+Call `net_prefer_ksock(1)` before opening a raw TCP client or fixed-port
+listener. Dotted IPv4 `tcp://` targets can use the chip when its driver
+supports sockets. Hostnames, IPv4 loopback, HTTP(S), ephemeral listeners
+and absent or unsupported drivers use the serial gateway.
+`MAUX_NET_BACKEND=netd` forces the gateway for opted-in callers. The
+existing explicit transport options on httpd, httpget and nc retain
+their behavior.
+
+Use `NET_FD(id)` to obtain a descriptor for fcntl or poll. Chip IDs
+identify process-local kernel descriptors. Chip status reports read
+readiness in `avail`, with values zero and one. Use full close to end
+chip streams. Callers that need write-side shutdown and FIN notification
+should keep the gateway path.

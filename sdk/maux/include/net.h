@@ -10,7 +10,7 @@
  * serializes individual exchanges, so processes may overlap remote I/O.
  * Enable the SSC interrupt jumper. Reserve the card for the gateway.
  *
- * Each process has one connection through this API, separate from its
+ * Each process selects one active connection. Gateway IDs are separate from
  * file descriptors. HTTP(S) supports GET. A tcp://host:port URL opens a
  * byte stream. Errors return -1 with errno and, when available, a FujiNet
  * status from net_error(). SmartPort transport is planned. */
@@ -18,7 +18,7 @@
 #define MAUX_NET_H
 
 struct net_status {
-    unsigned avail;             /* bytes waiting (<= 65535) */
+    unsigned avail;             /* gateway byte count, or 0/1 readiness on a chip */
     unsigned char connected;
     unsigned char error;        /* FujiNet status code; 1 = success, 136 = EOF */
 };
@@ -39,7 +39,13 @@ int net_poll(void);                         /* readiness bits, or -1 */
  * With O_NONBLOCK, net_read, net_write and net_accept fail EAGAIN where they would wait (or
  * return 0); net_open and the rest are unchanged. */
 #define NET_FD_BASE 0x100
-#define NET_FD(id) (NET_FD_BASE + (int)(id))
+#define NET_FD(id) (NET_FD_BASE ^ (int)(id))
+#define NET_IS_CHIP(id) (((unsigned)(id) & ~7u) == NET_FD_BASE)
+/* Opt in to raw TCP on the network chip. Dotted IPv4 and nonzero listen
+ * ports are eligible. Loopback, hostnames, URLs and missing socket drivers
+ * retain the gateway. MAUX_NET_BACKEND=netd forces the gateway.
+ * Chip connections support full close. Write-side shutdown returns ENOSYS. */
+void net_prefer_ksock(int enabled);
 void net_set_timeout(unsigned ticks);       /* connect/read progress, 0 restores default */
 /* Experimental serial reply credits. 1 is the default. A timed-out
  * frame falls back to 1 for retries and subsequent frames. */

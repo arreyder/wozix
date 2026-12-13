@@ -51,6 +51,7 @@ static int tcp_open(const char *host, int port)
     if ((int)strlen(host) + 16 >= (int)sizeof spec)
         return -1;
     sprintf(spec, "tcp://%s:%d", host, port);
+    net_prefer_ksock(1);
     return net_open(spec);
 #endif
 }
@@ -101,6 +102,8 @@ static int tcp_wait(int fd, int timeout_ms, int for_write)
     (void)timeout_ms;
     if (for_write)
         return 1;
+    if (NET_IS_CHIP(net_get_conn()))
+        return -1;                    /* a zero-byte chip read is EOF */
     if (net_status(&st) != 0)
         return -1;
     if (st.avail > 0)

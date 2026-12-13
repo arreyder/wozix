@@ -61,6 +61,8 @@ timeout 900 python3 -I -B scripts/check-direct-ksock.py "$W/sim" "$W/sp.bin" "$W
 timeout 1800 python3 -I -B scripts/check-direct-httpd.py "$W/sim" "$W/sp.bin" "$W/ws.hdv" "$ROOT"
 # A2-992: httpget and nc as clients on those sockets, and through the gateway without a chip
 timeout 1800 python3 -I -B scripts/check-direct-clients.py "$W/sim" "$W/sp.bin" "$W/ws.hdv" "$ROOT"
+# A2-999: SDK opt-in consumers and the legacy gateway contract.
+timeout 900 python3 -I -B scripts/check-net-raw.py "$W/sim" "$W/sp.bin" "$W/ws.hdv" "$ROOT"
 # A2-977: pppnetd, nc and httpget against the real a2slipd (live peer, about a minute)
 timeout 900 python3 -I -B scripts/check-direct-ppp.py "$W/sim" "$W/sp.bin" "$W/ws.hdv" "$ROOT"
 

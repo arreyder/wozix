@@ -38,6 +38,9 @@ int net_write(const void *buf, unsigned n)
     return (int)n;
 }
 
+void net_prefer_ksock(int enabled) { (void)enabled; }
+unsigned net_get_conn(void) { return 1; }
+
 int net_read(void *buf, unsigned n)
 {
     unsigned left = 32 + count * width * 4 - offset;

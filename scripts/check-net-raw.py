@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""HOST card test for SDK raw TCP opt-in and the serial gateway fallback."""
+import re
+import runpy
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+
+def x11_replies():
+    """A setup, one keysym row, fixed-font metrics and an expose event."""
+    setup = bytearray(96)
+    setup[0], setup[2], setup[6] = 1, 11, 22
+    struct.pack_into('<III', setup, 8, 11, 0x400000, 0x3fffff)
+    struct.pack_into('<H', setup, 26, 65535)
+    setup[28:30] = bytes((1, 1))
+    setup[34:36] = bytes((38, 38))
+    setup[40:43] = bytes((24, 32, 32))
+    struct.pack_into('<I', setup, 48, 0x123)
+    struct.pack_into('<I', setup, 56, 0xffffff)
+    struct.pack_into('<HH', setup, 68, 1024, 768)
+    setup[86] = 24
+    keys = bytearray(36)
+    keys[0:2] = bytes((1, 1))
+    struct.pack_into('<I', keys, 4, 1)
+    struct.pack_into('<I', keys, 32, ord('x'))
+    font = bytearray(60)
+    font[0], font[4] = 1, 7
+    for offset, value in ((12, 9), (28, 9), (52, 14), (54, 3)):
+        struct.pack_into('<H', font, offset, value)
+    return setup + keys + font + bytes((12,)) + bytes(31)
+
+
+def main():
+    sim, sprom, image, root = (Path(p).resolve() for p in sys.argv[1:5])
+    suite = runpy.run_path(str(root / 'scripts/check-direct-clients.py'))
+    w5100 = suite['W5100']
+    plain = suite['plain']
+    line = b'TELNET-RAW-OK\r\n'
+    body = b'Gopher raw socket transfer.\r\n' * 32
+    x11 = x11_replies()
+    with tempfile.TemporaryDirectory() as directory:
+        tmp = Path(directory)
+        card = suite['Card'](tmp, sim, sprom, image, root)
+        subprocess.run([root / 'sdk/maux/bin/mos-maux-clang', '-Os', '-o', tmp / 'netrawt',
+                        root / 'os/maux/direct/test/netrawt.c'], check=True)
+        card.put(tmp / 'netrawt', '/bin/netrawt', '--mode', '755', '--gid', '2048')
+        (tmp / 'body').write_bytes(body)
+        card.put(tmp / 'body', '/root/body', '--mode', '644')
+        (tmp / 'inetd.conf').write_text('7071 tcp /bin/echo INETD-RAW-OK\n')
+        card.put(tmp / 'inetd.conf', '/root/inetd.conf', '--mode', '644')
+        for name, data in [('selector', b'/body\r\n'), ('x11', x11), ('line', line),
+                           ('probe', b'A'), ('silent', b'')]:
+            (tmp / name).write_bytes(data)
+        lines = [
+            'netrawt chip >/root/probe', 'echo R1=$? >/root/r',
+            'telnet 203.0.113.1 4023 </dev/null >/root/tel',
+            'echo R2=$? >>/root/r',
+            "a2xterm -d 203.0.113.1:13 -e 'echo RAWX11' >/root/x11 2>&1",
+            'echo R3=$? >>/root/r',
+            'inetd -1 -f /root/inetd.conf >/root/inetd 2>&1',
+            'echo R4=$? >>/root/r',
+            'export GOPHER_ROOT=/root',
+            'gopherd -p 7070 >/root/gd 2>&1 &', 'sleep 20',
+        ]
+        text, out, read = card.run(lines, w5100 + [
+            '--w5100-http', '7020', tmp / 'probe', tmp / 'probe.reply',
+            '--w5100-http', '7071', tmp / 'silent', tmp / 'inetd.reply',
+            '--w5100-http', '7070', tmp / 'selector', tmp / 'gopher.reply',
+            '--w5100-greet', '4023', tmp / 'line', '--w5100-greet', '6013', tmp / 'x11'])
+        assert suite['status'](read) == {'R1': '0', 'R2': '0', 'R3': '0', 'R4': '0'}, (
+            text, read('/root/r'), read('/root/probe'), read('/root/gd'),
+            read('/root/x11'), read('/root/inetd'), out[-3000:])
+        assert b'NETRAWT PASS' in plain(read('/root/probe')), text
+        assert b'TELNET-RAW-OK' in plain(read('/root/tel')), text
+        assert (tmp / 'probe.reply').read_bytes() == b'A'
+        assert b'INETD-RAW-OK' in plain((tmp / 'inetd.reply').read_bytes()), read('/root/inetd')
+        assert (tmp / 'gopher.reply').read_bytes() == body, (read('/root/gd'), out[-3000:])
+        peer = re.search(r'^W5PEER port=6013 uses=1 .* received=(\d+)$', out, re.M)
+        assert peer and int(peer[1]) >= 100, out[-3000:]
+        m = re.search(r'^W5HTTP \d+ port=7070 connect=(\d+) first=\d+ close=(\d+)', out, re.M)
+        assert m and int(m[2]) > int(m[1]), out[-3000:]
+        direct = int(m[2]) - int(m[1])
+        print(f'chip: a2xterm, telnet, gopherd, inetd and SDK fcntl/poll PASS; '
+              f'gopherd {len(body)} bytes in {direct} guest cycles '
+              f'({len(body) * suite["MHZ"] * 1000 / direct:.2f} kB/s)')
+
+        gw = tmp / 'pollgw'
+        subprocess.run(['go', 'build', '-o', gw, './scripts/pollgw'], cwd=root, check=True)
+        for chip, label in (([], 'absent driver'), (['--cogs', '5'], 'CoGS')):
+            text, _, read = suite['gateway'](
+                card, tmp, gw, ['netrawt fallback >/root/probe', 'echo R1=$? >/root/r'],
+                [], chip)
+            assert suite['status'](read) == {'R1': '0'}, text
+            assert b'NETRAWT PASS' in plain(read('/root/probe')), text
+            print(f'{label}: fixed and ephemeral gateway listen PASS')
+
+        tel, telport = suite['listener']()
+        web, webport = suite['listener']()
+        # DISPLAY uses a signed 16-bit port in the guest.
+        for port in range(16000, 16100):
+            xserver = socket.socket()
+            try:
+                xserver.bind(('127.0.0.1', port))
+                break
+            except OSError:
+                xserver.close()
+        else:
+            raise RuntimeError('no X11 fixture port')
+        with xserver:
+            xserver.listen(1)
+            xserver.settimeout(90)
+            reserved, gp = suite['listener']()
+            reserved.close()
+            received = []
+
+            def visit():
+                deadline = time.monotonic() + 90
+                while time.monotonic() < deadline:
+                    try:
+                        conn = socket.create_connection(('127.0.0.1', gp), timeout=2)
+                    except OSError:
+                        time.sleep(0.1)
+                        continue
+                    with conn:
+                        conn.settimeout(30)
+                        start = time.monotonic()
+                        conn.sendall(b'/body\r\n')
+                        with conn.makefile('rb') as stream:
+                            received.append((stream.read(), time.monotonic() - start))
+                    return
+
+            visitor = threading.Thread(target=visit, daemon=True)
+            visitor.start()
+            try:
+                text, _, read = suite['gateway'](card, tmp, gw, [
+                    'netrawt >/root/probe', 'echo R1=$? >/root/r',
+                    f'telnet 127.0.0.1 {telport} </dev/null >/root/tel', 'echo R2=$? >>/root/r',
+                    f"a2xterm -d 127.0.0.1:{port - 6000} -e 'echo RAWX11' >/root/x11 2>&1",
+                    'echo R3=$? >>/root/r',
+                    f'nget -o /root/nget http://127.0.0.1:{webport}/test',
+                    'echo R4=$? >>/root/r', 'export GOPHER_ROOT=/root',
+                    'export MAUX_NET_BACKEND=netd', f'gopherd -p {gp} >/root/gd &', 'sleep 20',
+                ], [(tel, line, b''), (xserver, x11, b'l'),
+                    (web, suite['http'](body), b'\r\n\r\n')], w5100)
+                visitor.join(3)
+            finally:
+                tel.close()
+                web.close()
+            assert suite['status'](read) == {'R1': '0', 'R2': '0', 'R3': '0', 'R4': '0'}, text
+            # nget writes the gateway's reconstructed HTTP response, headers included.
+            raw = read('/root/nget') or b''
+            headers, sep, response = raw.partition(b'\r\n\r\n')
+            assert headers.startswith(b'HTTP/1.0 200 ') and sep and response == body, raw
+            assert b'NETRAWT PASS' in plain(read('/root/probe')), text
+            assert b'TELNET-RAW-OK' in plain(read('/root/tel')), text
+            assert received and received[0][0] == body, (text, received)
+            seconds = received[0][1]
+            print(f'gateway with W5100 loaded: a2xterm, telnet, gopherd, nget HTTP, '
+                  f'loopback and port 0 PASS; '
+                  f'gopherd {len(body)} bytes in {seconds:.3f} host seconds '
+                  f'({len(body)/seconds/1000:.2f} kB/s)')
+    print('check-net-raw: PASS')
+
+
+if __name__ == '__main__':
+    main()

@@ -89,6 +89,7 @@ int main(int argc, char *argv[])
     }
     printf("Trying %s...\n", spec + 8);          /* strip "N:TCP://" */
 
+    net_prefer_ksock(1);
     if (net_open(spec) < 0) {
         fprintf(stderr, "telnet: connect failed (%u)\n", net_error());
         return 1;

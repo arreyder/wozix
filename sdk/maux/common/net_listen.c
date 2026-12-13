@@ -12,7 +12,7 @@
  *   CLOSE  'C' conn = listenerID closes the listener + queued sockets.
  */
 #include <errno.h>
-#include <string.h>
+#include <unistd.h>
 
 #include "internal.h"
 #include "../include/net.h"
@@ -26,6 +26,16 @@ int net_listen(unsigned int port, unsigned int *actual_port)
     const unsigned char *reply;
     int n;
 
+    if (maux_chip_open && port) {
+        int fd = maux_chip_open(0, port, 0);
+        if (fd != MAUX_CHIP_FALLBACK) {
+            if (fd < 0)
+                return -1;
+            if (actual_port)
+                *actual_port = port;
+            return NET_FD(fd);
+        }
+    }
     /* port is 16-bit on both toolchains, so masking is the whole of it. */
     p[0] = (unsigned char)(port & 0xFFu);
     p[1] = (unsigned char)((port >> 8) & 0xFFu);
@@ -48,6 +58,13 @@ int net_accept(unsigned int listener_id)
     const unsigned char *reply;
     int n;
 
+    if (NET_IS_CHIP(listener_id)) {
+        int fd = NET_FD(listener_id);
+        n = maux_ksock_try_accept(fd);
+        if (n >= 0)
+            return NET_FD(n);
+        return errno == EAGAIN && !maux_nb_get(fd) ? 0 : -1;
+    }
     if (listener_id == 0 || listener_id > 255) {
         errno = EINVAL;
         return -1;
@@ -70,6 +87,8 @@ int net_accept(unsigned int listener_id)
 
 int net_listen_close(unsigned int listener_id)
 {
+    if (NET_IS_CHIP(listener_id))
+        return close(NET_FD(listener_id));
     if (listener_id == 0 || listener_id > 255) {
         errno = EINVAL;
         return -1;
@@ -86,7 +105,7 @@ int net_listen_close(unsigned int listener_id)
  * net_read/net_write/net_poll/net_close operate on it. */
 void net_set_conn(unsigned int id)
 {
-    maux_set_conn((unsigned char)(id & 0xFF));
+    maux_set_conn(id);
 }
 
 unsigned int net_get_conn(void)
@@ -98,9 +117,9 @@ unsigned int net_get_conn(void)
  * conn (restores it afterwards). Returns the POLL_* bits, or -1. */
 int net_listen_poll(unsigned int id)
 {
-    unsigned char prev = maux_get_conn();
+    unsigned prev = maux_get_conn();
     int r;
-    maux_set_conn((unsigned char)(id & 0xFF));
+    maux_set_conn(id);
     r = net_poll();
     maux_set_conn(prev);
     return r;

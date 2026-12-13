@@ -249,3 +249,15 @@ A chip listener and three clients can occupy four of the five
 allocatable descriptors. File responses wait when those sockets and
 open files fill the table. The idle and lifetime limits also apply
 while a request waits for a file descriptor.
+
+## ADR-0025 SDK callers opt into raw IPv4 TCP (A2-999)
+
+The SDK preserves the gateway connection contract by default. A caller
+can opt into chip sockets when it uses raw IPv4 and full close. Chip
+IDs map back to kernel descriptors for poll and fcntl. Gateway IDs
+retain their existing frame representation.
+
+A single-service inetd releases the chip listener during a session to
+make four pipe descriptors available, then reopens it. Multi-service
+configurations use the gateway to keep their listeners open while a
+child runs.

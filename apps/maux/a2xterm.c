@@ -96,7 +96,7 @@ int main(int argc,char **argv) {
     }
     xt_init(&grid);
     for(;;) {
-        int ready=maux_poll(MAUX_POLL_FD(from[0]),(unsigned long)clock()+1UL);
+        int has_event, ready=maux_poll(MAUX_POLL_FD(from[0]),(unsigned long)clock()+1UL);
         if(ready<0) break;
         if(ready>0) {
             n=read(from[0],req,sizeof req);
@@ -106,7 +106,14 @@ int main(int argc,char **argv) {
             dirty=1;
         }
         if(net_status(&st)<0 || !st.connected) break;
-        if(st.avail>=32 && x11_read_event(&c,&ev,0)>0) {
+        has_event=st.avail>=32;
+#ifndef A2XTERM_HOST
+        has_event=has_event || (st.avail && NET_IS_CHIP(net_get_conn()));
+#endif
+        if(has_event) {
+            int event = x11_read_event(&c,&ev,0);
+            if(event<0) break;
+            if(!event) continue;
             if(ev.type==0) break;
             if(ev.type==X11_EV_Expose) { first_frame=1; dirty=1; }
             if(ev.type==X11_EV_KeyPress) {
