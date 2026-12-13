@@ -192,11 +192,11 @@ static int init_line(void)
 static unsigned crc16(const unsigned char *p, unsigned char n)
 {
     unsigned crc = 0xFFFF;
-    unsigned char i;
     while (n--) {
-        crc ^= (unsigned)*p++ << 8;
-        for (i = 0; i < 8; ++i)
-            crc = (crc & 0x8000) ? (crc << 1) ^ 0x1021 : crc << 1;
+        unsigned char x = (unsigned char)(crc >> 8) ^ *p++;
+        /* Fold the eight CCITT steps into one byte update (poly $1021). */
+        x ^= x >> 4;
+        crc = (crc << 8) ^ ((unsigned)x << 12) ^ ((unsigned)x << 5) ^ x;
     }
     return crc;
 }

@@ -15,7 +15,6 @@
 
 static struct xt_grid grid;
 static unsigned char req[128];
-static char row[XT_COLS+1];
 static char previous[XT_ROWS][XT_COLS];
 static int previous_cursor = -1, first_frame = 1;
 static uint16_t keymap[256][2];
@@ -31,9 +30,15 @@ static int draw(struct x11_conn *c,uint32_t w,uint32_t gc,uint32_t bg) {
         short r[4]={0,(short)(y*cell_h),(short)(XT_COLS*cell_w),(short)cell_h};
         if(!first_frame && y!=cursor && y!=previous_cursor &&
            !memcmp(previous[y],line,XT_COLS)) continue;
-        if(send_req(c,x11_req_poly_rectangle(req,sizeof req,w,bg,1,r,1))) return -1;
-        memcpy(row,line,XT_COLS); row[XT_COLS]=0;
-        if(send_req(c,x11_req_image_text8(req,sizeof req,w,gc,0,font_ascent+y*cell_h,row))) return -1;
+        /* Keep the clear and text requests in order in one gateway write. */
+        int clear_len = x11_req_poly_rectangle(req, sizeof req, w, bg, 1, r, 1);
+        int text_len;
+        if (clear_len < 0)
+            return -1;
+        text_len = x11_req_image_text8_n(req + clear_len, sizeof req - clear_len,
+                                         w, gc, 0, font_ascent + y * cell_h, line, XT_COLS);
+        if (text_len < 0 || send_req(c, clear_len + text_len))
+            return -1;
         memcpy(previous[y],line,XT_COLS);
     }
     first_frame=0; previous_cursor=cursor;

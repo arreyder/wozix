@@ -143,6 +143,8 @@ int x11_req_poly_rectangle(unsigned char *out, int cap, uint32_t drawable, uint3
                            int fill, const short *rects, int nrects);
 int x11_req_image_text8(unsigned char *out, int cap, uint32_t drawable, uint32_t gc,
                         int x, int y, const char *s);
+int x11_req_image_text8_n(unsigned char *out, int cap, uint32_t drawable, uint32_t gc,
+                          int x, int y, const char *s, int n);
 int x11_req_query_pointer(unsigned char *out, int cap, uint32_t wid);
 int x11_req_get_input_focus(unsigned char *out, int cap);
 

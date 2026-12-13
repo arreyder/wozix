@@ -12,10 +12,16 @@ int main(void) {
  feed("\033[2;3H!\033[2K");
  assert(g.x==3 && g.y==1 && g.cells[1][3]==' ');
  feed("\033[2J\033[24;80H@Z");
- assert(g.y==23 && g.x==1 && g.cells[22][79]=='@' && g.cells[23][0]=='Z');
+ assert(g.y==23 && g.x==1 && xt_line(&g,22)[79]=='@' && xt_line(&g,23)[0]=='Z');
  assert(g.count==1);
  g.view=1; assert(xt_line(&g,0)==g.history[0]);
- g.view=0; assert(xt_line(&g,22)==g.cells[22]);
+ g.view=0; assert(xt_line(&g,22)[79]=='@');
+ for (unsigned i=0;i<2*XT_ROWS;i++) {
+   xt_feed(&g,'\r'); xt_feed(&g,(unsigned char)('A'+i%26)); xt_feed(&g,'\n');
+ }
+ assert(g.count==XT_ROWS && xt_line(&g,22)[0]=='V' && xt_line(&g,23)[0]==' ');
+ g.view=XT_ROWS; assert(xt_line(&g,0)[0]=='B');
+ g.view=0;
  feed("\033[1;1H\033[99A\033[99D");
  assert(g.x==0 && g.y==0);
  {

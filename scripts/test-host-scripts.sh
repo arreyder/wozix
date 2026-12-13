@@ -79,6 +79,7 @@ echo "== host-scripts: libx11-lite remote display (A2-666) =="
 bash scripts/test-x11.sh --stage-only
 bash scripts/test-a2xterm.sh
 bash scripts/test-x11-keyboard-bench.sh
+bash scripts/test-x11-drawing-bench.sh
 echo "== host-scripts: Fun & Demo tools (A2-670) =="
 bash scripts/test-maux-demo.sh --stage-only
 bash scripts/test-httpd-24x7.sh

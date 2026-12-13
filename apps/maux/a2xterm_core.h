@@ -6,17 +6,22 @@
 struct xt_grid {
     char cells[XT_ROWS][XT_COLS];
     char history[XT_ROWS][XT_COLS];
-    unsigned char x,y,state,param[2],which,head,count,view;
+    unsigned char x,y,state,param[2],which,head,count,view,top;
 };
 static void xt_init(struct xt_grid *g) {
     memset(g,0,sizeof *g); memset(g->cells,' ',sizeof g->cells);
 }
+static unsigned xt_slot(const struct xt_grid *g, unsigned y) {
+    unsigned slot = g->top + y;
+    return slot < XT_ROWS ? slot : slot - XT_ROWS;
+}
 static void xt_scroll(struct xt_grid *g) {
-    memcpy(g->history[g->head],g->cells[0],XT_COLS);
+    char *line = g->cells[g->top];
+    memcpy(g->history[g->head],line,XT_COLS);
     if (++g->head == XT_ROWS) g->head=0;
     if (g->count<XT_ROWS) ++g->count;
-    memmove(g->cells[0],g->cells[1],(XT_ROWS-1)*XT_COLS);
-    memset(g->cells[XT_ROWS-1],' ',XT_COLS);
+    memset(line,' ',XT_COLS);
+    if (++g->top == XT_ROWS) g->top=0;
 }
 static const char *xt_line(const struct xt_grid *g,unsigned y) {
     unsigned index=g->count-g->view+y;
@@ -25,7 +30,7 @@ static const char *xt_line(const struct xt_grid *g,unsigned y) {
         if(slot>=XT_ROWS) slot-=XT_ROWS;
         return g->history[slot];
     }
-    return g->cells[index-g->count];
+    return g->cells[xt_slot(g, index-g->count)];
 }
 static void xt_newline(struct xt_grid *g) {
     if (++g->y >= XT_ROWS) { g->y=XT_ROWS-1; xt_scroll(g); }
@@ -49,7 +54,7 @@ static void xt_feed(struct xt_grid *g,unsigned char c) {
         } else if(c=='J' && g->param[0]==2) {
             memset(g->cells,' ',sizeof g->cells);
         } else if(c=='K') {
-            memset(g->cells[g->y]+g->x,' ',XT_COLS-g->x);
+            memset(g->cells[xt_slot(g, g->y)]+g->x,' ',XT_COLS-g->x);
         } else if(c=='A') g->y=(unsigned char)(n>g->y?0:g->y-n);
         else if(c=='B') g->y=(unsigned char)(n+g->y>=XT_ROWS?XT_ROWS-1:g->y+n);
         else if(c=='C') g->x=(unsigned char)(n+g->x>=XT_COLS?XT_COLS-1:g->x+n);
@@ -61,7 +66,7 @@ static void xt_feed(struct xt_grid *g,unsigned char c) {
     if(c=='\n') {xt_newline(g);return;}
     if(c==8) {if(g->x) --g->x;return;}
     if(c>=32 && c<127) {
-        g->cells[g->y][g->x]=c;
+        g->cells[xt_slot(g, g->y)][g->x]=c;
         if(++g->x>=XT_COLS) {g->x=0;xt_newline(g);}
     }
 }

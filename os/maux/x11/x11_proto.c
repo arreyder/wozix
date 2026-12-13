@@ -356,10 +356,16 @@ int x11_req_poly_rectangle(unsigned char *out, int cap, uint32_t drawable, uint3
 int x11_req_image_text8(unsigned char *out, int cap, uint32_t drawable, uint32_t gc,
                         int x, int y, const char *s)
 {
-    int n = s ? (int)strlen(s) : 0;
+    return x11_req_image_text8_n(out, cap, drawable, gc, x, y, s,
+                                s ? (int)strlen(s) : 0);
+}
+
+int x11_req_image_text8_n(unsigned char *out, int cap, uint32_t drawable, uint32_t gc,
+                          int x, int y, const char *s, int n)
+{
     int padded, i;
 
-    if (n < 1 || n > 255)
+    if (!s || n < 1 || n > 255)
         return -1;
     padded = (int)X11_PAD4(4 + 12 + n);
     if (padded > cap)
