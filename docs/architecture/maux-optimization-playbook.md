@@ -26,6 +26,8 @@
 | 18 | **Filter a table sweep on a main-RAM shadow that already exists** | A2-1018 HOST `^C`/`^Z` sweep **−47.7% to −77.7%** cycles with 0-2 foreground processes (14,788 → 3,291 idle), **+12 B** flat, no new write sites. | `PRC_FG_SWP` on `K_PAR_SHD`. | Before adding a shadow array, check whether an existing one already answers the loop's skip test. |
 | 19 | **Per-descriptor columns in the direct kernel** | A2-1023 HOST `PRC_GET_FDOBJ` **221 → 60–62 cycles** with LC RAM mapped. `SK_FDSOCK` saves **57.8–62.1%** across open and closed descriptors. | Direct boot, eight FD columns in aux bank 0. | Keep the small, bank-qualified read helper in common LC RAM. Preserve the page-one copy fallback when ROM is mapped and clear the eight cells on PID reuse. |
 | 20 | **Reuse transfer scratch for Bank 59 pathnames** | A2-1022 HOST reclaimed **262 B** below $BBD0 with three root cache slots. | Direct Minix pathname operations. | Keep both resolved paths live in disjoint ranges for rename and link. |
+| 21 | **Tableless reflected CCITT byte fold in `ppp_fcs16` (ASM)** | A2-1027 HOST (mos-sim, real sources) **57.5–58.5%** fewer cycles at 64/256/576 B (35.7% at 1 B); `ppp_fcs16` **+13 B**. | `os/maux/netd/checksum65.s` (`pppnetd`; `netd` links it unused). | No table: `d = lo^byte; d ^= d<<4`. Exhaustive 65,536-state test. |
+| 22 | **Byte-fold C CRC in `slip_crc16`** | A2-1027 HOST LLVM-MOS `-Oz` **52.8–54.2%** fewer cycles at 64/256/576 B (40.2% at 1 B). | `os/maux/netd/slip_crc.c` (`netd`). | Same algebra as `net.c`. `netd` grows 25 B in total, both CRC changes together. |
 
 ## Rejected / Dead-End Optimizations (Do Not Retry Without New Evidence)
 
@@ -66,6 +68,9 @@ against host expectations, and stack and softswitch state at exit.
 | Full 512 B CRC tables | **91.47–92.91%** fewer cycles against the cc65 byte-fold reference. The linked fixture grows by **467–493 B** after alignment. Reject for constrained resident placement. The nibble variant uses 32 B of tables. The 256 B reference widens the upstream 8-bit count. |
 | Fused CRC and copy | **10.74–11.35%** fewer cycles than the same table CRC after a separate aligned copy. Reject below the 15% threshold. |
 | Device-wait overlap | Defer W5100 overlap until a fixture models completion and accounts for serialized indirect-pointer access. The SmartPort firmware call is synchronous and IRQ-masked, so the caller cannot run payload compute during it. Pipe back-pressure needs a wakeup/scheduler fixture. |
+| Nibble-table `ppp_fcs16` ASM (A2-1019) | **Superseded:** **28–29%** fewer cycles than the bit loop (not 52%, which was against cc65 C), +79 B. The tableless byte fold (#18) is 41% faster again and 66 B smaller. | A2-1027 |
+| CRC ASM in SDK `net.c crc16()` | **Not done:** already a C byte fold. A hand-written CCITT fold may still beat it; unmeasured. | A2-1027 |
+| Fixed-size copy/clear kernels into production (A2-1019) | **Skipped:** the hot generic paths are already unrolled (`COPYIN_LC` 4× at 12.25 cyc/B A2-909, `COPYOUT_ENTRY` A2-890, `w5100.s` 4×, `cogs.s` 8×). The A2-1011 candidates are fixed-address, page-aligned specializations and no production site with that shape was identified. Kernel pipe loops were not separately measured. | A2-1019, A2-1027 |
 
 The generated bank cases assume a controlled caller and fixed buffers.
 Their timing includes the baseline parameter setup and candidate calls.

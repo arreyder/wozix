@@ -20,5 +20,9 @@ int main(void) {
     ppp_fcs16(0x1234,p,n)!=cref(0x1234,p,n)||
     ip_checksum(p,n)!=ip_checksum_ref(p,n)) {printf("FAIL %d %d %d\n",mode,n,off);return 1;}
  }}
- puts("112 cases PASS");return 0;
+ /* one byte from every 16-bit state, the byte stepping through all 256 */
+ uint16_t f=0; do { a[0]=(unsigned char)((f>>8)*7+f);
+  if(ppp_fcs16(f,a,1)!=cref(f,a,1)) {printf("FAIL state %u\n",f);return 1;}
+ } while(++f);
+ puts("112 cases + 65536 states PASS");return 0;
 }

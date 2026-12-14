@@ -2,6 +2,9 @@
 ; Integer return A:X. Scratch rc6..rc9; no shared storage or IRQ changes.
 .text
 .globl ppp_fcs16
+; Reflected CCITT byte fold (poly $8408), tableless. With d = fcs_lo ^ byte,
+; d ^= d << 4; the new fcs is lo = fcs_hi ^ (d >> 4) ^ (d << 3) and
+; hi = d ^ (d >> 5). rc8 ($08) holds d.
 ppp_fcs16:
     sta $06
     stx $07
@@ -12,21 +15,33 @@ ppp_fcs16:
 .Lfbyte:
     lda ($02)
     eor $06
+    sta $08
+    asl
+    asl
+    asl
+    asl
+    eor $08
+    sta $08
+    lsr
+    lsr
+    lsr
+    lsr
+    eor $07
     sta $06
-    ldx #8
-.Lfbit:
-    lsr $07
-    ror $06
-    bcc .Lfnext
-    lda $06
-    eor #$08
+    lda $08
+    asl
+    asl
+    asl
+    eor $06
     sta $06
-    lda $07
-    eor #$84
+    lda $08
+    lsr
+    lsr
+    lsr
+    lsr
+    lsr
+    eor $08
     sta $07
-.Lfnext:
-    dex
-    bne .Lfbit
     inc $02
     bne .Lfptr
     inc $03

@@ -4,13 +4,15 @@
 uint16_t slip_crc16(const unsigned char *p, int len)
 {
     uint16_t crc = 0xFFFF;
-    int i, b;
+    int i;
 
+    /* Byte fold (A2-1019): the eight CCITT steps collapsed into one
+     * update, same algebra as sdk/maux/common/net.c crc16(). */
     for (i = 0; i < len; i++) {
-        crc ^= (uint16_t)p[i] << 8;
-        for (b = 0; b < 8; b++)
-            crc = (crc & 0x8000u) ? (uint16_t)((crc << 1) ^ 0x1021u)
-                                  : (uint16_t)(crc << 1);
+        unsigned char x = (unsigned char)(crc >> 8) ^ p[i];
+        x = (unsigned char)(x ^ (x >> 4));
+        crc = (uint16_t)((crc << 8) ^ ((uint16_t)x << 12) ^
+                         ((uint16_t)x << 5) ^ x);
     }
     return crc;
 }
