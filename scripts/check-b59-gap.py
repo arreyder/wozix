@@ -14,7 +14,7 @@ BUILD = Path(__file__).resolve().parents[1] / 'build'
 COPY = bytes.fromhex('34 12 78 56 09 00')
 
 
-def exercise(name, image, resident, bank_cell):
+def exercise(name, image, resident, bank_cell, template_size=48):
     # Enter from aux 59, with main ZP and I set. The vector at $0142
     # stands in for COPYOUT. Record its inputs before returning to aux.
     driver = bytes.fromhex('78 a2 f0 9a a9 3b 8d 73 c0 8d 03 c0 8d 05 c0 '
@@ -27,7 +27,7 @@ def exercise(name, image, resident, bank_cell):
                         'a9 07 8d 73 c0 68 40')
     loads = [('main', 0x1000, resident.read_bytes()),
              ('main', bank_cell, b'\x03'), ('main', 0xF7, COPY),
-             ('main', 0x148, image.read_bytes()[8:56]),
+             ('main', 0x148, image.read_bytes()[8:8 + template_size]),
              ('main', 0x142, b'\x00\x30'), ('main', 0x3000, copyout),
              ('rom', 0xFFFE, b'\x00\x40'), ('main', 0x4000, irq),
              ('main', 0x6000, driver), ('aux59', 0x6000, driver)]
@@ -63,4 +63,7 @@ if __name__ == '__main__':
     addr = re.search(r'al (\w+) \.vfs_cur_bank', (hosted / 'vfsmaux.lbl').read_text())
     exercise('hosted', image, hosted / 'VRES', int(addr[1], 16))
     addr = re.search(r'K_CURBANK\s*= \$(\w+)', (direct / 'kbind.inc').read_text())
-    exercise('direct', direct / 'b59.bin', direct / 'direct.res', int(addr[1], 16))
+    # The direct template includes an LC dispatch tail above the original
+    # hosted page-one code. Load the whole emitted template even on ROM.
+    exercise('direct', direct / 'b59.bin', direct / 'direct.res', int(addr[1], 16),
+             (direct / 'p1code.bin').stat().st_size)
