@@ -1,0 +1,491 @@
+#!/usr/bin/env python3
+"""Read-only Zero-Page promotion advisor for maux 65C02 artifacts (A2-1007).
+
+Ranks non-ZP data symbols as candidates for promotion into zero page by
+static bytes saved and, when a cycle profile is supplied, dynamic cycles
+saved, each per ZP byte spent. It never modifies code or artifacts.
+
+Inputs (any mix, auto-detected by suffix):
+  *.elf           LLVM-MOS ELF: symbols+sizes via llvm-nm, references via
+                  llvm-objdump -d (both from toolchains/.install, override
+                  with --llvm-dir).
+  *.map           LLD map: symbol addresses.
+  *.lbl           ca65 label file (`al` lines).
+  *_Output.txt    Merlin32 listing (symbol table + asm text).
+  *.lst           listing text (ca65/Merlin style asm lines).
+  *.json          a2emu65 --profile JSON ({"cycles":N,"samples":[...]})
+                  or a2prof-style folded text cycles per `region:$PC`.
+  *.txt           folded profile text lines carrying `region:$ADDR` and a
+                  cycle count (also auto-read when given with --profile).
+
+Safety filters (a candidate with any hit is reported blocked, with reasons):
+  address_taken   symbol used as an immediate/address operand (`#<sym`,
+                  `#>sym`, `#sym`) -- its address escapes to code that a
+                  ZP move would break.
+  indexed         symbol referenced with ,X/,Y -- array/struct or
+                  page-aligned indexed layout a ZP move must rework.
+  code_or_smc     symbol is code (nm type T/t/W) or a known code label --
+                  self-modifying-code targets and every other code symbol
+                  stay absolute.
+  reserved_zp     symbol already lives in a reserved ZP range and is not
+                  ours to move, or the candidate's size fits no free hole
+                  in the allocatable ZP region (see ZP_MAP below).
+  no_allocatable_hole  size exceeds the largest contiguous free hole.
+
+ZP ownership (docs/architecture/reentrant-codegen-abi.md,
+docs/architecture/minix-v2-phase4-cutover-abi.md, kernel skill):
+  llvm target (default): $00-$1F imaginary registers rc0..rc31 (compiler,
+    reserved); $60-$FE linker ZP region (.zp.data/.zp.bss) allocatable;
+    $20-$5F outside the linker region (not granted); $FF kernel's.
+  cc65 target: $80-$BF granted by maux.cfg, $80-$99 runtime (reserved);
+    $9A-$BF allocatable; $FF kernel's.
+  kernel target: $00-$1F shared rc file, $20-$4F and $60-$9F SmartPort
+    clobber zones, $FF kernel LC-bank shadow -- all reserved; the rest of
+    $00-$FE minus existing ZP symbols is the allocatable pool a kernel
+    change would have to negotiate explicitly (still reported, flagged).
+
+Static saving model (65C02): an absolute (3-byte) load/store/compare
+operand becomes zero-page (2 bytes): 1 static byte per absolute reference
+(`$1234` or `$1234,x/y`), including when the operand is written `$4fb3`
+in objdump or a bare symbol in a listing. ZP references (`$12`) save 0.
+Dynamic saving: cycles(profile at the referencing PC/instruction) x 1
+for the same addressing classes (abs 4c -> zp 3c; abs,X 5c -> zp,X 4c
+absent page crossing); immediate/relative/indirect references save 0.
+
+Output: a human table by default plus deterministic JSON with --json
+(sorted keys, stable candidate order: dynamic-per-byte desc, then
+static-per-byte desc, then name -- byte-identical across runs).
+"""
+import argparse
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_LLVM = ROOT / "toolchains/.install/llvm-mos-repaired/bin"
+
+# (allocatable ranges, reserved ranges with reasons); ranges are half-open.
+ZP_MAP = {
+    "llvm": {
+        "allocatable": [(0x60, 0xFF)],
+        "reserved": [(0x00, 0x20, "imaginary registers rc0..rc31 (compiler)"),
+                     (0xFF, 0x100, "kernel $FF (K_LCBANK shadow)")],
+        "ungranted": [(0x20, 0x60, "outside linker ZP region $60-$FE")],
+    },
+    "cc65": {
+        "allocatable": [(0x9A, 0xC0)],
+        "reserved": [(0x80, 0x9A, "cc65 runtime zeropage $80-$99"),
+                     (0xFF, 0x100, "kernel $FF (K_LCBANK shadow)")],
+        "ungranted": [(0x00, 0x80, "not granted by maux.cfg ($80-$BF)"),
+                      (0xC0, 0xFF, "not granted by maux.cfg ($80-$BF)")],
+    },
+    "kernel": {
+        "allocatable": [(0x00, 0xFF)],
+        "reserved": [(0x00, 0x20, "shared rc0..rc31 file"),
+                     (0x20, 0x50, "SmartPort clobber $20-$4F"),
+                     (0x60, 0xA0, "SmartPort clobber $60-$9F"),
+                     (0xFF, 0x100, "kernel $FF (K_LCBANK shadow)")],
+        "ungranted": [],
+    },
+}
+
+MERLIN_RE = re.compile(
+    r"^\s*\d+\s*\|\s*\d+\s+(\S+)\s+(\d+)\s*\|\s*(Code|Data)\s*\|[^|]*\|[^|]*\|[^|]*\|\s*([0-9A-Fa-f]{2})/([0-9A-Fa-f]{4})\s*(?::[^|]*)?\|\s?(.*)$")
+LBL_RE = re.compile(r"^al\s+[0-9A-Fa-f]{2}([0-9A-Fa-f]{4})\s+\.?\s*(\S+)")
+LLD_SYM_RE = re.compile(r"^\s*([0-9A-Fa-f]{4,})\s+[0-9A-Fa-f]{4,}\s+[0-9A-Fa-f]+\s+\d+\s{12,}([A-Za-z_.$][A-Za-z0-9_.$]*)\s*$")
+OBJDUMP_RE = re.compile(r"^\s*([0-9a-f]+):\s+(\S+)(?:\s+(.*?))?\s*$")
+SYM_TOKEN = re.compile(r"^[A-Za-z_.$][A-Za-z0-9_.$]*$")
+PROFILE_LOC_RE = re.compile(r"([A-Za-z0-9_.-]+):\$([0-9A-Fa-f]{1,4})\b")
+INT_RE = re.compile(r"\d+")
+
+DATA_TYPES = set("bBdDsSaAgG")
+CODE_TYPES = set("tTwW")
+
+
+class Symbol:
+    __slots__ = ("name", "addr", "size", "kind")
+
+    def __init__(self, name, addr, size=None, kind="data"):
+        self.name = name
+        self.addr = addr
+        self.size = size
+        self.kind = kind  # "data" | "code"
+
+
+class Ref:
+    __slots__ = ("addr", "indexed", "immediate_addr", "absolute")
+
+    def __init__(self, addr, indexed=False, immediate_addr=False, absolute=True):
+        self.addr = addr
+        self.indexed = indexed
+        self.immediate_addr = immediate_addr
+        self.absolute = absolute
+
+
+def merge_symbol(symbols, sym):
+    old = symbols.get(sym.name)
+    if old is None:
+        symbols[sym.name] = sym
+        return
+    if old.size is None:
+        old.size = sym.size
+    if sym.kind == "code":
+        old.kind = "code"
+
+
+def parse_lbl(path, symbols):
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        m = LBL_RE.match(line.strip())
+        if m:
+            merge_symbol(symbols, Symbol(m.group(2), int(m.group(1), 16)))
+
+
+def parse_map(path, symbols):
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        m = LLD_SYM_RE.match(line)
+        if m:
+            addr = int(m.group(1), 16)
+            if addr <= 0xFFFF:
+                merge_symbol(symbols, Symbol(m.group(2), addr))
+
+
+def parse_merlin(path, symbols):
+    """Returns asm texts (for reference scanning) from a Merlin listing."""
+    texts = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        m = MERLIN_RE.match(line)
+        if not m:
+            continue
+        _src, _lineno, kind, _b, addr_hex, rest = m.groups()
+        addr = int(addr_hex, 16)
+        texts.append((addr, rest))
+        if rest and rest[0] not in (" ", "\t", "*", ";"):
+            tok = rest.split(None, 1)[0]
+            if tok and not tok.startswith(";"):
+                merge_symbol(symbols, Symbol(tok, addr,
+                                             kind="code" if kind == "Code" else "data"))
+    return texts
+
+
+def llvm_tool(llvm_dir, name):
+    p = Path(llvm_dir) / name
+    if not p.is_file():
+        raise ValueError(f"{name} not found under {llvm_dir} "
+                         "(pass --llvm-dir or link toolchains/.install)")
+    return str(p)
+
+
+def parse_elf(path, symbols, refs, llvm_dir):
+    nm = subprocess.run([llvm_tool(llvm_dir, "llvm-nm"), "-S", str(path)],
+                        capture_output=True, text=True)
+    if nm.returncode != 0:
+        raise ValueError(f"llvm-nm failed on {path}: {nm.stderr.strip()[:200]}")
+    nm_re = re.compile(r"^([0-9a-fA-F]+)\s+(?:([0-9a-fA-F]+)\s+)?([A-Za-z])\s+(.+?)\s*$")
+    for line in nm.stdout.splitlines():
+        m = nm_re.match(line.strip())
+        if not m:
+            continue
+        addr = int(m.group(1), 16)
+        size = int(m.group(2), 16) if m.group(2) else None
+        typ = m.group(3)
+        name = m.group(4)
+        if typ in CODE_TYPES:
+            kind = "code"
+        elif typ in DATA_TYPES:
+            kind = "data"
+        else:
+            continue
+        merge_symbol(symbols, Symbol(name, addr, size, kind))
+    dis = subprocess.run([llvm_tool(llvm_dir, "llvm-objdump"), "-d",
+                          "--no-show-raw-insn", str(path)],
+                         capture_output=True, text=True)
+    if dis.returncode != 0:
+        raise ValueError(f"llvm-objdump failed on {path}: {dis.stderr.strip()[:200]}")
+    return [dis.stdout]
+
+
+def parse_objdump_text(text, symbols, refs):
+    for line in text.splitlines():
+        m = OBJDUMP_RE.match(line)
+        if not m:
+            continue
+        pc = int(m.group(1), 16)
+        operand = m.group(3) or ""
+        scan_operand(pc, operand, symbols, refs)
+
+
+def scan_operand(pc, operand, symbols, refs):
+    """Record references to known symbols in one operand string.
+
+    Handles objdump (`$4fb3 <cur>`, `$4fb3 <cur+0x1>`, `#$8`, `label,x`)
+    and listing style (`cur`, `#<cur`, `#>cur`, `cur,x`)."""
+    indexed = bool(re.search(r",\s*[xyXY]\s*(?:<|$)", operand))
+    names = re.findall(r"<([A-Za-z_.$][A-Za-z0-9_.$]*)", operand)
+    for name in names:
+        sym = symbols.get(name)
+        if sym is None:
+            continue
+        imm = bool(re.search(r"#\s*\$?[0-9A-Fa-f]*\s*<%s\b" % re.escape(name), operand)) \
+            or bool(re.search(r"#_?\s*<%s\b" % re.escape(name), operand))
+        absolute = sym.addr >= 0x100
+        refs.setdefault(name, []).append(
+            Ref(pc, indexed=indexed, immediate_addr=imm, absolute=absolute))
+    # Listing style: bare symbol tokens (objdump operands use <sym>, so
+    # this only fires on listing text where tokens are unannotated).
+    if "<" in operand and "$" in operand:
+        return
+    body = operand.split(";", 1)[0]
+    for tok in re.findall(r"[#<>]?[A-Za-z_.$][A-Za-z0-9_.$]*", body):
+        imm = tok.startswith("#")
+        name = tok.lstrip("#<>")
+        if name not in symbols or name in names:
+            continue
+        sym = symbols[name]
+        idx = bool(re.search(r"%s\s*,\s*[xyXY]\b" % re.escape(name), body))
+        refs.setdefault(name, []).append(
+            Ref(pc, indexed=idx, immediate_addr=imm, absolute=sym.addr >= 0x100))
+
+
+def scan_listing(texts, symbols, refs):
+    for pc, line in texts:
+        if not line or line[0] in ("*", ";"):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) < 2:
+            continue
+        scan_operand(pc, parts[1], symbols, refs)
+
+
+def parse_profile(path):
+    """Returns {pc: cycles} from a2emu65 JSON or folded text."""
+    text = path.read_text(encoding="utf-8", errors="replace")
+    cycles_by_pc = {}
+    stripped = text.lstrip()
+    if stripped.startswith("{"):
+        data = json.loads(text)
+        for sample in data.get("samples", []):
+            m = PROFILE_LOC_RE.search(str(sample.get("location", "")))
+            if m:
+                pc = int(m.group(2), 16)
+                cycles_by_pc[pc] = cycles_by_pc.get(pc, 0) + int(sample.get("cycles", 0))
+        return cycles_by_pc
+    for line in text.splitlines():
+        m = PROFILE_LOC_RE.search(line)
+        if not m:
+            continue
+        ints = INT_RE.findall(line)
+        if not ints:
+            continue
+        pc = int(m.group(2), 16)
+        cycles_by_pc[pc] = cycles_by_pc.get(pc, 0) + int(ints[-1])
+    return cycles_by_pc
+
+
+def subtract(ranges, lo, hi):
+    out = []
+    for a, b in ranges:
+        if hi <= a or lo >= b:
+            out.append((a, b))
+            continue
+        if a < lo:
+            out.append((a, lo))
+        if hi < b:
+            out.append((hi, b))
+    return out
+
+
+def zp_layout(symbols, target):
+    cfg = ZP_MAP[target]
+    allocatable = list(cfg["allocatable"])
+    reserved = list(cfg["reserved"])
+    occupied = []
+    for sym in symbols.values():
+        if sym.addr < 0x100:
+            size = sym.size or 1
+            occupied.append((sym.addr, min(0x100, sym.addr + size)))
+    holes = list(allocatable)
+    for lo, hi, _why in reserved:
+        holes = subtract(holes, lo, hi)
+    for lo, hi in sorted(occupied):
+        holes = subtract(holes, lo, hi)
+    total = sum(b - a for a, b in holes)
+    largest = max((b - a for a, b in holes), default=0)
+    return holes, total, largest
+
+
+def infer_sizes(symbols):
+    """Size = distance to the next symbol in the same region class
+    (ZP vs RAM); an isolated symbol gets the minimal size 1. Exact
+    sizes come from ELF symbols when available."""
+    addrs = sorted({s.addr for s in symbols.values()})
+    for sym in symbols.values():
+        if sym.size is not None:
+            continue
+        same = [a for a in addrs if a > sym.addr
+                and (a < 0x100) == (sym.addr < 0x100)]
+        sym.size = (same[0] - sym.addr) if same else 1
+
+
+def in_ranges(addr, ranges):
+    return any(lo <= addr < hi for lo, hi, *_ in ranges)
+
+
+def analyze(symbols, refs, cycles_by_pc, target):
+    infer_sizes(symbols)
+    holes, total_free, largest_hole = zp_layout(symbols, target)
+    cfg = ZP_MAP[target]
+    cands = []
+    for name in sorted(symbols):
+        sym = symbols[name]
+        if sym.kind == "code":
+            continue
+        if name.startswith("__") or name.startswith("."):
+            continue
+        if sym.addr < 0x100:
+            # Already in zero page: fine in the allocatable region, but a
+            # resident of a reserved range is flagged, not promoted.
+            if in_ranges(sym.addr, cfg["reserved"]) and refs.get(name):
+                cands.append({
+                    "name": name, "address": f"${sym.addr:04X}",
+                    "zp_bytes": max(1, sym.size or 1),
+                    "references": len(refs[name]),
+                    "static_bytes_saved": 0, "dynamic_cycles_saved": 0,
+                    "static_per_zp_byte": 0.0, "dynamic_per_zp_byte": 0.0,
+                    "status": "blocked", "reasons": ["reserved_zp"],
+                })
+            continue
+        if 0x100 <= sym.addr < 0x200 or sym.addr >= 0xC000:
+            continue
+        if not sym.size:
+            continue
+        srefs = refs.get(name, [])
+        abs_refs = [r for r in srefs if r.absolute]
+        if not abs_refs:
+            continue
+        reasons = []
+        if any(r.immediate_addr for r in srefs):
+            reasons.append("address_taken")
+        if any(r.indexed for r in srefs if r.absolute):
+            reasons.append("indexed")
+        if sym.size > largest_hole:
+            reasons.append("no_allocatable_hole")
+        if in_ranges(sym.addr, cfg["reserved"]):
+            reasons.append("reserved_zp")
+        static_saved = len(abs_refs)
+        dynamic_saved = sum(cycles_by_pc.get(r.addr, 0) for r in abs_refs)
+        zp_bytes = max(1, sym.size)
+        cands.append({
+            "name": name,
+            "address": f"${sym.addr:04X}",
+            "zp_bytes": zp_bytes,
+            "references": len(abs_refs),
+            "static_bytes_saved": static_saved,
+            "dynamic_cycles_saved": dynamic_saved,
+            "static_per_zp_byte": round(static_saved / zp_bytes, 4),
+            "dynamic_per_zp_byte": round(dynamic_saved / zp_bytes, 4),
+            "status": "blocked" if reasons else "safe",
+            "reasons": sorted(set(reasons)),
+        })
+    cands.sort(key=lambda c: (-c["dynamic_per_zp_byte"],
+                              -c["static_per_zp_byte"], c["name"]))
+    return {
+        "target": target,
+        "zp_headroom_bytes": total_free,
+        "zp_largest_hole_bytes": largest_hole,
+        "zp_holes": [[f"${a:02X}", f"${b - 1:02X}"] for a, b in holes],
+        "profile_pcs": len(cycles_by_pc),
+        "profile_cycles": sum(cycles_by_pc.values()),
+        "candidates": cands,
+    }
+
+
+def render_table(result, top):
+    lines = [
+        "ZP advisor (target=%s): %d B free, largest hole %d B, profile %d PCs / %d cycles"
+        % (result["target"], result["zp_headroom_bytes"],
+           result["zp_largest_hole_bytes"], result["profile_pcs"],
+           result["profile_cycles"]),
+        "%-28s %6s %5s %7s %8s  %s" % ("symbol", "addr", "zpB", "static", "dynamic", "status"),
+    ]
+    for c in result["candidates"][:top]:
+        status = c["status"]
+        if c["reasons"]:
+            status += "(" + ",".join(c["reasons"]) + ")"
+        lines.append("%-28s %6s %5d %7d %8d  %s" % (
+            c["name"], c["address"], c["zp_bytes"], c["static_bytes_saved"],
+            c["dynamic_cycles_saved"], status))
+    return "\n".join(lines) + "\n"
+
+
+def load_artifacts(paths, llvm_dir):
+    symbols = {}
+    refs = {}
+    cycles_by_pc = {}
+    listings = []
+    objdump_texts = []
+    for path in paths:
+        name = path.name
+        suffix = path.suffix.lower()
+        if suffix == ".elf":
+            objdump_texts.extend(parse_elf(path, symbols, refs, llvm_dir))
+        elif suffix == ".map":
+            parse_map(path, symbols)
+        elif suffix == ".lbl":
+            parse_lbl(path, symbols)
+        elif suffix == ".json":
+            cycles_by_pc.update(parse_profile(path))
+        elif name.endswith("_Output.txt") or suffix == ".lst":
+            listings.extend(parse_merlin(path, symbols))
+            raw = path.read_text(encoding="utf-8", errors="replace")
+            if "_Output" not in name:
+                # Plain listing: keep lines for the generic scanner.
+                for line in raw.splitlines():
+                    listings.append((0, line))
+        elif suffix == ".txt":
+            text = path.read_text(encoding="utf-8", errors="replace")
+            if any(OBJDUMP_RE.match(ln) and "<" in ln
+                   for ln in text.splitlines()[:200]):
+                objdump_texts.append(text)
+            else:
+                cycles_by_pc.update(parse_profile(path))
+        else:
+            raise ValueError(f"unsupported artifact: {path}")
+    for text in objdump_texts:
+        parse_objdump_text(text, symbols, refs)
+    scan_listing(listings, symbols, refs)
+    return symbols, refs, cycles_by_pc
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("artifacts", nargs="+", type=Path,
+                    help=".elf/.map/.lbl/*_Output.txt/.lst artifacts, profile .json/.txt")
+    ap.add_argument("--profile", type=Path, help="cycle profile (.json or folded .txt)")
+    ap.add_argument("--target", choices=sorted(ZP_MAP), default="llvm")
+    ap.add_argument("--top", type=int, default=20)
+    ap.add_argument("--json", action="store_true", help="emit JSON only")
+    ap.add_argument("--json-out", type=Path, help="also write JSON to this file")
+    ap.add_argument("--llvm-dir", type=Path, default=DEFAULT_LLVM)
+    args = ap.parse_args(argv)
+    try:
+        symbols, refs, cycles_by_pc = load_artifacts(args.artifacts, args.llvm_dir)
+        if args.profile:
+            for pc, c in parse_profile(args.profile).items():
+                cycles_by_pc[pc] = cycles_by_pc.get(pc, 0) + c
+        result = analyze(symbols, refs, cycles_by_pc, args.target)
+    except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
+        ap.exit(1, f"a2zp-advisor: {exc}\n")
+    payload = json.dumps(result, sort_keys=True, indent=1) + "\n"
+    if args.json_out:
+        args.json_out.write_text(payload, encoding="utf-8")
+    if args.json:
+        sys.stdout.write(payload)
+    else:
+        sys.stdout.write(render_table(result, args.top))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
