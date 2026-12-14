@@ -32,7 +32,7 @@
 | 24 | **Indexed eight-store clear with bounded interrupt gaps** | A2-1037 HOST `mx_zero`: **79.66–80.90%** fewer cycles for 64–256 B tails and **81.07%** for a full 1 KiB zone. Bank 59 reclaimed **72 B** after linking. | Direct Minix Bank 59. | Clear only the requested interval and keep the interrupt gap before each group of up to 128 B. |
 | 25 | **Consume a validated raw frame in place** | A2-1037 HOST `netd`: **56.58–84.77%** fewer cycles for 64–256 B ICMP packets needing no reply and **32.64–44.34%** for UDP packets needing no reply. ICMP echo calls saved **6.44–7.38%** with modeled transmit. The linked binary shrank by **265 B**. | Raw IPv4 receive in `netd`. | Borrow the framer's buffer only until the next byte is fed to it. Keep a separate output buffer for decompression and replies. |
 | 26 | **Outline cache refill and carry the victim pointer** | A2-1039 HOST Bank 59 cache hits saved **26.19–32.68%** across three slots, reads and mutable hits, including low-byte collisions. The infrequent LRU renumber path saved **10.88–11.88%**. Bank 59 reclaimed **56 B**. | Direct Minix Bank 59. | Preserve the full zone key, invalid-slot preference, last-slot age ties, and ordered writeback before the refill. |
-| 27 | **Assumed-standard protocol tables with a query opt-in** | A2-1047 HOST `a2xterm` startup **1,572 → 224 B** incl. setup (−85.8%), keyboard query **3,680 → 0 B**, **1,027,728 → 48,353 cyc** (−95.3%) | `a2xterm` (evdev US-ASCII builtin, fixed 8x13; `-q` live queries) | X11/text clients on standard evdev servers; keep a live-query flag for nonstandard servers. |
+| 27 | **Assumed-standard protocol tables with a query opt-in** | A2-1047 HOST `a2xterm` startup **1,572 → 224 B** incl. setup (−85.8%), keyboard query **3,680 → 0 B**, **1,027,728 → 62,382 cyc** (−93.9%) | `a2xterm` (evdev US-ASCII builtin, fixed 8x13; `-q` live queries) | X11/text clients on standard evdev servers; keep a live-query flag for nonstandard servers. |
 
 ## Rejected / Dead-End Optimizations (Do Not Retry Without New Evidence)
 
@@ -228,7 +228,7 @@ before = `-q`/legacy path):
 |---|---|---:|---:|---:|
 | HOST mock probe, setup reply → MapWindow inclusive (`scripts/a2xterm-host/test.py`) | Startup wire bytes | 1,572 (req 200 + reply 1,372) | 224 (req 128 + setup reply 96) | −85.8% |
 | Keyboard wire bench, keycodes 8..255, 7 keysyms/code (`scripts/test-x11-startup-bench.sh` vs `scripts/test-x11-fast-startup-bench.sh`) | Query wire bytes | 3,680 | 0 | −100% |
-| Same benches, mos-sim `--cmos --cycles` | Cycles | 1,027,728 | 48,353 (table build) | −95.3% |
+| Same benches, mos-sim `--cmos --cycles` | Cycles | 1,027,728 | 62,382 (packed-table build) | −93.9% |
 
 Pipelined `--netgw` default: `-max-credit` defaults to 8
 (`cmd/a2netgw`) and the guest `reply_window` defaults to 8
