@@ -135,12 +135,13 @@ static inline const char *lss_rom(uint8_t fbb3, uint8_t fbc0)
  * plain buffer ("123456789" must give $29B1, the standard check value). */
 static inline unsigned lss_crc_update(unsigned crc, const volatile unsigned char *p, int n)
 {
-    int i, b;
+    int i;
+    /* Byte fold (A2-1050): the eight CCITT steps collapsed into one
+     * update, same algebra as slip_crc16/net.c crc16(). */
     for (i = 0; i < n; i++) {
-        crc ^= (unsigned)p[i] << 8;
-        for (b = 0; b < 8; b++)
-            crc = (crc & 0x8000u) ? ((crc << 1) ^ 0x1021u) : (crc << 1);
-        crc &= 0xFFFFu;
+        unsigned x = (crc >> 8) ^ p[i];
+        x ^= x >> 4;
+        crc = ((crc << 8) ^ (x << 12) ^ (x << 5) ^ x) & 0xFFFFu;
     }
     return crc;
 }
