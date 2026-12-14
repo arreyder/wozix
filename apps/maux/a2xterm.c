@@ -90,7 +90,11 @@ static int draw(struct x11_conn *c,uint32_t w,uint32_t gc,uint32_t bg) {
 }
 
 int main(int argc,char **argv) {
-    struct x11_conn c; struct net_status st; struct x11_event ev;
+    struct x11_conn c; struct net_status st;
+    /* Event scratch reuses req[96..127]: child pipe bytes in req are
+     * already fed to the grid, and draw() rewrites req afterwards.
+     * A stack x11_event cost the last bytes of check-tool-stack room. */
+    struct x11_event *evp = (struct x11_event *)(req + 96);
     uint32_t win,gc,bg,font,cw[2]; int to[2],from[2],pid,n,i,dirty=1,status;
     unsigned char actions[11];
     char *av[4]; const char *display=0,*cmd=0; int query=0;
@@ -165,21 +169,21 @@ int main(int argc,char **argv) {
         has_event=has_event || (st.avail && NET_IS_CHIP(net_get_conn()));
 #endif
         if(has_event) {
-            int event = x11_read_event(&c,&ev,0);
+            int event = x11_read_event(&c,evp,0);
             if(event<0) break;
             if(!event) continue;
-            if(ev.type==0) break;
-            if(ev.type==X11_EV_Expose) { first_frame=1; dirty=1; }
-            if(ev.type==X11_EV_KeyPress) {
-                unsigned sym=keymap[ev.detail][(ev.state&1)?1:0];
-                if(!sym) sym=keymap[ev.detail][0];
+            if(evp->type==0) break;
+            if(evp->type==X11_EV_Expose) { first_frame=1; dirty=1; }
+            if(evp->type==X11_EV_KeyPress) {
+                unsigned sym=keymap[evp->detail][(evp->state&1)?1:0];
+                if(!sym) sym=keymap[evp->detail][0];
                 if(sym==0xff55 || sym==0xff56) {
                     if(sym==0xff55 && grid.view<grid.count) grid.view++;
                     if(sym==0xff56 && grid.view) grid.view--;
                     dirty=1; continue;
                 }
                 {
-                    char out[3]; int len=xt_key(sym,ev.state,out);
+                    char out[3]; int len=xt_key(sym,evp->state,out);
                     if(len && write(to[1],out,len)!=len) break;
                 }
             }
