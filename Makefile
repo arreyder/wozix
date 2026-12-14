@@ -155,17 +155,17 @@ MAUX_SDK_SRC := $(wildcard sdk/maux/cc65/*.s sdk/maux/common/*.c sdk/maux/common
 MAUX_SDK_C := fileio osmaperrno fdstat fdops envinit env proc pid dir stat fs posixproc ptime tty getopt str strerror getline bankmem net net_raw net_txbuf regex fmemopen fnmatch libgen kstat poll pollfd nonblock fileno posixextra at net_udp net_listen net_ping net_resolve ksock tui stub_link stub_symlink stub_readlink stub_chown stub_sync stub_utime pwd grp pwd_parse vfs_sys slab
 MAUX_CC65_INC := -I sdk/maux/include
 MAUX_LLVM_INC := -I sdk/maux/include/llvm -I sdk/maux/include
-$(MAUX_SDK)/maux.lib: $(MAUX_SDK_SRC)
+$(MAUX_SDK)/maux.lib: $(MAUX_SDK_SRC) Makefile
 	@mkdir -p $(MAUX_SDK)/obj
 	# clean rebuild of maux.lib if headers changed
 	cp $(TC)/cc65/share/cc65/lib/none.lib $@.tmp
 	# modules the SDK replaces (fs.c, posixproc.c, str.c, posixextra.c); one exporter each
 	$(TC)/cc65/bin/ar65 d $@.tmp chdir.o getcwd.o mkdir.o rmdir.o rename.o unlink.o signal.o raise.o strerror.o system.o creat.o
 	for s in crt0 mainargs maux; do \
-	  $(TC)/cc65/bin/ca65 --cpu 65SC02 -I $(TC)/cc65/share/cc65/asminc -o $(MAUX_SDK)/obj/$$s.o sdk/maux/cc65/$$s.s || exit 1; done
+	  $(TC)/cc65/bin/ca65 -g --cpu 65SC02 -I $(TC)/cc65/share/cc65/asminc -o $(MAUX_SDK)/obj/$$s.o sdk/maux/cc65/$$s.s || exit 1; done
 	for c in $(MAUX_SDK_C); do \
 	  $(TC)/cc65/bin/cc65 -t none --cpu 65SC02 -Oirs $(MAUX_CC65_INC) -o $(MAUX_SDK)/obj/$$c.s sdk/maux/common/$$c.c || exit 1; \
-	  $(TC)/cc65/bin/ca65 --cpu 65SC02 -o $(MAUX_SDK)/obj/$$c.o $(MAUX_SDK)/obj/$$c.s || exit 1; done
+	  $(TC)/cc65/bin/ca65 -g --cpu 65SC02 -o $(MAUX_SDK)/obj/$$c.o $(MAUX_SDK)/obj/$$c.s || exit 1; done
 	cd $(MAUX_SDK)/obj && $(TC)/cc65/bin/ar65 r $@.tmp crt0.o mainargs.o maux.o $(addsuffix .o,$(MAUX_SDK_C))
 	mv $@.tmp $@
 MAUX_LLVM_CFLAGS := -mcpu=mos65c02 -Os $(MAUX_LLVM_INC)
