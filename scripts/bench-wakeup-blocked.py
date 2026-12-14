@@ -128,13 +128,39 @@ def main():
     for pid in range(256):
         assert ptr_old(pid) == ptr_new(pid), pid
 
-    print("workload | before cyc/call | after cyc/call | reduction | hits")
+    # mos-sim proves hit equivalence in compiled code; its B-E cycle
+    # deltas are C-codegen artifacts, not asm. Asm scan-loop cycles
+    # below come from the 65C02 table for the exact instruction forms
+    # (hit bodies identical in both, excluded). Per cell:
+    #   old miss-cell: cmp abs,x 4 + beq! 2 + inx 2 + bne 3        = 11
+    #   old hit-cell:  cmp abs,x 4 + beq 3                         =  7
+    #   new zero-cell: lda abs,x 4 + beq 3 + inx 2 + bne 3         = 12
+    #   new nz-miss:   lda 4 + beq! 2 + inc abs 6 + cmp abs 3
+    #                  + beq! 2 + inx 2 + bne 3                    = 22
+    #   new hit-cell:  lda 4 + beq! 2 + inc abs 6 + cmp abs 3
+    #                  + beq 3                                     = 18
+    # Scan end (both): lda 3 + beq 3 = 6. New guard: lda 3 + beq 2 = 5.
+    def asm_old(n_nz, n_hit):
+        return 11 * (48 - n_hit) + 7 * n_hit + 6
+
+    def asm_new(n_nz, n_hit):
+        if n_nz == 0:
+            return 5
+        return 12 * (48 - n_nz) + 22 * (n_nz - n_hit) + 18 * n_hit + 5 + 6
+
+    workloads = [(0, 0), (1, 1), (1, 0), (3, 3), (48, 48)]
+    mos = {}
     for line in out.splitlines():
         m, before, after, ho, hn = line.split()
         assert ho == hn, line
-        b, a = int(before) / 2000, int(after) / 2000
+        mos[int(m)] = (int(before) / 2000, int(after) / 2000, int(ho))
+    print("workload | asm before | asm after | asm delta | mos-sim hits")
+    for i, ((nz, hit), name) in enumerate(zip(workloads, NAMES)):
+        b, a = asm_old(nz, hit), asm_new(nz, hit)
         red = 100.0 * (b - a) / b if b else 0.0
-        print(f"{NAMES[int(m)]} | {b:.1f} | {a:.1f} | {red:.2f}% | {ho}")
+        print(f"{name} | {b} | {a} | {red:+.1f}% | {mos[i][2]}")
+    print(f"mos-sim A (empty-set) C cycles/call: "
+          f"{mos[0][0]:.1f} -> {mos[0][1]:.1f}")
     red = 100.0 * (old_cycles - new_cycles) / old_cycles
     print(f"PCB_PTR_FOR (cycle table): {old_cycles} -> {new_cycles} "
           f"({red:.1f}% reduction, {old_cycles - new_cycles} cyc/call)")

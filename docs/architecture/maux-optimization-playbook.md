@@ -447,11 +447,15 @@ Retained (kernel patch 0019, funded by the `PCB_PTR_FOR` shrink):
   skipped incs are indistinguishable from real sleepers between
   scans. Recount-at-scan makes `K_BLK_N >= (# nonzero K_WAIT_SHD
   cells)` hold between scans by construction, so stale-high only
-  costs the old scan. Matched mos-sim bench
-  (`scripts/bench-wakeup-blocked.py`, C transcription of both scans,
-  hit bodies excluded): empty-set miss −93.3%, all non-empty
-  workloads −0.25% (the guard itself). 20,000 random-state hit-list
-  equivalence checks pass. Bytes funded by the `PCB_PTR_FOR` shrink
+  costs the old scan. Bench (`scripts/bench-wakeup-blocked.py`):
+  mos-sim proves hit equivalence (20,000 random states); asm
+  scan-loop cycles from the 65C02 table for the exact instruction
+  forms (hit bodies identical, excluded): empty-set miss
+  534 -> 5 (−99%), sparse-hit/miss +~57 cycles on a ~530-cycle scan
+  (the recount `inc` per nonzero cell plus `lda`/`beq` form change),
+  dense-48 +~530 cycles. The retained trade is the empty-set tick
+  wakeups (ser/tty tick hooks wake constantly with nobody blocked)
+  against a bounded recount tax when sleepers exist. Bytes funded by the `PCB_PTR_FOR` shrink
   plus a `CWD_PTR_FOR` shrink (64-byte stride, same page-aligned
   split on `$6000`; X now preserved, a superset of the old contract)
   and a shared `SCH_WAKECHK` for `SCH_TICK`/`SCH_EXIT_WAKE`.
