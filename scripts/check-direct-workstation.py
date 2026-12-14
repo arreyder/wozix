@@ -198,6 +198,26 @@ check('ICANON ECHO OPOST' in sc and any('Super Serial Card' in l for l in sc),
       'stty', sc)
 check(any('0 users' in l for l in sc), 'who and w', sc)
 
+print('ed: guest line editor')
+eddisk = os.path.join(W, 'ed.hdv')
+shutil.copyfile(IMAGE, eddisk)
+edsaved = os.path.join(W, 'ed-after.hdv')
+edscript = os.path.join(W, 'edtest.msh')
+open(edscript, 'w').write(
+    "printf 'alpha\\nbeta\\n' > /tmp/ed.txt\n"
+    "printf '2s/beta/BETA/\\nw\\nq\\n' | ed /tmp/ed.txt\n"
+    "cat /tmp/ed.txt\n")
+subprocess.run([A2M, 'put', eddisk, edscript, '/root/edtest.msh', '--mode',
+                '0644'], check=True, capture_output=True)
+st, sc = run(eddisk, '--save', edsaved,
+             *steps('msh /root/edtest.msh'))
+check(any('BETA' in l for l in sc), 'guest ed substitutes and writes', sc)
+ed_out = subprocess.run([A2M, 'cat', edsaved, '/tmp/ed.txt'],
+                        capture_output=True)
+check(ed_out.returncode == 0 and ed_out.stdout == b'alpha\nBETA\n',
+      'guest ed file content on the saved card', sc)
+sane(st, sc, 'guest ed')
+
 def free_counts(path):
     """Zero bits 1..max of the inode and zone bitmaps of a Minix v2 volume, as
     fsck counts them: (free inodes, free zones). Superblock at 1024."""
@@ -227,7 +247,7 @@ check(m and int(m[1]) - int(m[2]) == int(m[3]) == zfree,
 # A2-894: the lab tools plus halt and reboot, which the image builder adds as
 # hard links to shutdown and bye (one inode, two names each); A2-902 added
 # settime, resvtest and lattest.
-check('186' in [l.strip() for l in sc], '186 programs in /bin (184 tools + halt/reboot links)', sc)
+check('186' in [l.strip() for l in sc], '186 programs in /bin (lab tools incl. ed replacing the release ed, plus release tools and halt/reboot links)', sc)
 # A2-894: halt and reboot are hard links to shutdown and bye (one inode, two
 # names each), which is what makes /bin 170 rather than 168.
 rows = {}

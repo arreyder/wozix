@@ -118,6 +118,10 @@ echo "== host-scripts: ProDOS-free workstation card (A2-882) =="
 bash scripts/test-direct-workstation.sh
 echo "== host-scripts: msh TAB and size (A2-882) =="
 bash scripts/test-msh.sh
+echo "== host-scripts: msh scripting matrix (A2-1000) =="
+python3 -I -B scripts/test-msh-scripts.py
+echo "== host-scripts: ed line editor (A2-1000) =="
+bash scripts/test-ed.sh
 echo "== host-scripts: classic //e tools (A2-876) =="
 sh scripts/test-classic-tools.sh
 echo "== host-scripts: lab hygiene (A2-875) =="

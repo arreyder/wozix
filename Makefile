@@ -276,6 +276,10 @@ $(BIN)/maux-llvm/cc.bin: apps/maux/cc.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $
 $(BIN)/maux-llvm/evi.bin: apps/maux/evi.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
+# A2-1000: ed, the native serial/SSH-friendly line editor (evi recipe).
+$(BIN)/maux-llvm/ed.bin: apps/maux/ed.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
 # Preserve the measured source-local seq variant's app-local optimization.
 $(BIN)/maux-llvm/seq.bin: apps/maux/seq.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
@@ -433,7 +437,7 @@ cpipeatom: $(BIN)/maux/cpipeatom.bin $(BIN)/maux-llvm/cpipeatom.bin ## N19 pipe-
 	@for t in maux maux-llvm; do f=$(BIN)/$$t/cpipeatom.bin; \
 	  n=$$(stat -c%s $$f); printf 'cpipeatom %-9s %6d B   $$BE00 margin %6d B\n' $$t $$n $$((0xBE00-(0x0800+n))); done
 
-MAUX_APPS := chello cfile cproc cposix cposix2
+MAUX_APPS := chello cfile cproc cposix cposix2 ed
 # programs needing the locally patched kernel (SYS_POOL): maux-pool.po
 MAUX_POOL_APPS := cbank bsort nget rgrep anc ctcp ntperf
 maux-apps: $(foreach a,$(MAUX_APPS),$(BIN)/maux/$(a).bin $(BIN)/maux-llvm/$(a).bin) $(DISKS)/maux-sdk.po
@@ -441,6 +445,8 @@ maux-apps: $(foreach a,$(MAUX_APPS),$(BIN)/maux/$(a).bin $(BIN)/maux-llvm/$(a).b
 $(DISKS)/maux-sdk.po: third_party/cache/maux-1.0.po $(foreach a,$(MAUX_APPS),$(BIN)/maux/$(a).bin $(BIN)/maux-llvm/$(a).bin) $(TOOLS)/a2disk
 	@mkdir -p $(@D)
 	cp $< $@.tmp
+	# A2-1000: the release image already has BIN/ED (upstream asm ed); ours replaces it.
+	$(TC)/bin/acx delete -d $@.tmp BIN/ED >/dev/null 2>&1 || true
 	for a in $(MAUX_APPS); do A=$$(echo $$a | tr a-z A-Z); \
 	  $(TC)/bin/acx import -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n $$A $(BIN)/maux/$$a.bin >/dev/null || exit 1; \
 	  $(TC)/bin/acx import -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n L$$A $(BIN)/maux-llvm/$$a.bin >/dev/null || exit 1; done
@@ -532,11 +538,13 @@ $(DISKS)/maux-ports.po: $(DISKS)/maux-sdk.po $(PORT_BINS) benchmarks/fixtures/ra
 	mv $@.tmp $@
 
 # Unified Unix usability image: patched maux kernel + sbase ports + msh + native Unix utilities
-MAUX_UNIX_APPS := msh bsort rgrep awk tar seq hexdump base64 tac stat less uptime free ups top vmstat iostat netstat cc evi
+MAUX_UNIX_APPS := msh bsort rgrep awk tar seq hexdump base64 tac stat less uptime free ups top vmstat iostat netstat cc evi ed
 MAUX_UNIX_BINS := $(foreach a,$(MAUX_UNIX_APPS),$(BIN)/maux-llvm/$(a).bin)
 maux-unix: $(DISKS)/maux-unix.po ## Unified maux Unix image (patched kernel + msh + ports + native utilities)
 $(DISKS)/maux-unix.po: $(DISKS)/maux-patched.po $(PORT_BINS) $(MAUX_UNIX_BINS) $(TOOLS)/a2disk
 	cp $< $@.tmp
+	# A2-1000: the patched play image already has BIN/ED; ours replaces it.
+	$(TC)/bin/acx delete -d $@.tmp BIN/ED >/dev/null 2>&1 || true
 	for a in $(PORTS_SBASE); do \
 	  $(TC)/bin/acx import -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n $$a $(BIN)/ports/$$a.bin >/dev/null || exit 1; done
 	for a in $(MAUX_UNIX_APPS); do \
