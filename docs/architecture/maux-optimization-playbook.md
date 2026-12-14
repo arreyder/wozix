@@ -435,16 +435,26 @@ Retained (kernel patch 0019, funded by the `PCB_PTR_FOR` shrink):
   splits into an 8-bit `<<4` low byte and a `>>4` high addend. 76 -> 41
   cycles per call (−46.1%, 65C02 cycle table; values identical for all
   256 pid inputs) and 36 B less flat code. Clobbers A only, as before.
-- `K_BLK_N`: saturating `[0,48]` blocked-sleeper count (flat `ds 1`).
-  `SCH_SLEEP` saturating-inc, `SCH_WAKE1` hit saturating-dec,
-  `SCH_INIT` zero. `SCH_WAKE1` early-exits when it is 0, skipping the
-  48-cell scan on the empty-wait-set miss path. Invariant
-  `K_BLK_N >= (# nonzero K_WAIT_SHD cells)`: the signal/kill/stop clear
-  sites never decrement, so stale-high only costs the old scan. Matched
-  mos-sim bench (`scripts/bench-wakeup-blocked.py`, C transcription of
-  both scans, hit bodies excluded): empty-set miss −93.3%, all
-  non-empty workloads −0.25% (the guard itself). 20,000 random-state
-  hit-list equivalence checks pass.
+- `K_BLK_N`: blocked-sleeper count (flat `ds 1`). `SCH_SLEEP`
+  saturating-inc inside an `SEI` window together with the shadow
+  store (a tick wakeup landing between the store and the inc would
+  read the old count and lose the wake); `SCH_WAKE1` early-exits
+  when it is 0 and recounts it exactly in place during every scan.
+  There is deliberately **no decrement path**: the first cut paired
+  saturating-inc at the 48 cap with hit-decrements, and the cap-skip
+  asymmetry ratcheted the count to a false 0 (`check-direct-boot`
+  `cols=40`/`bye` hangs), because stale signal/kill/stop clears and
+  skipped incs are indistinguishable from real sleepers between
+  scans. Recount-at-scan makes `K_BLK_N >= (# nonzero K_WAIT_SHD
+  cells)` hold between scans by construction, so stale-high only
+  costs the old scan. Matched mos-sim bench
+  (`scripts/bench-wakeup-blocked.py`, C transcription of both scans,
+  hit bodies excluded): empty-set miss −93.3%, all non-empty
+  workloads −0.25% (the guard itself). 20,000 random-state hit-list
+  equivalence checks pass. Bytes funded by the `PCB_PTR_FOR` shrink
+  plus a `CWD_PTR_FOR` shrink (64-byte stride, same page-aligned
+  split on `$6000`; X now preserved, a superset of the old contract)
+  and a shared `SCH_WAKECHK` for `SCH_TICK`/`SCH_EXIT_WAKE`.
 
 Deferred: a full 48-bit blocked bitmap walked instead of scanned.
 A2-1039 already rejected the flat readiness bitmap (fixture lookup

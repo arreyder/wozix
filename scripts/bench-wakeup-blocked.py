@@ -37,13 +37,15 @@ __attribute__((noinline)) static int scan_old(void) {
         if (shd[pid] == chan) hits++;
     return hits;
 }
-/* after: A2-1052 guard at SCH_WAKE1 entry, then the identical scan */
+/* after: A2-1052 guard at SCH_WAKE1 entry, then the identical scan
+   recounting blk_n in place (no decrement path exists in the kernel) */
 __attribute__((noinline)) static int scan_new(void) {
     int hits = 0;
     if (chan == 0) return 0;
     if (blk_n == 0) return 0;
+    blk_n = 0;
     for (int pid = 0; pid < 48; pid++)
-        if (shd[pid] == chan) hits++;
+        if (shd[pid]) { blk_n++; if (shd[pid] == chan) hits++; }
     return hits;
 }
 static void setup(int mode) {
