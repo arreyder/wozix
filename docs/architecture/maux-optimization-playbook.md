@@ -23,6 +23,7 @@
 | 15 | **Pipelined I/O + compute overlap** *(65C02 discipline)* | Hides peripheral/serial/SmartPort/W5100 wait latency behind useful CPU work | `a2flash` / `netd` candidates | Compute next-packet CRC, format next response chunk, or prepare next block while hardware/serial settles instead of busy-polling idle. |
 | 16 | **Fixed-address aligned RAM lanes** | A2-1011 HOST copy **26.77–31.87%** fewer cycles, BankCopy clear model **25.27–27.26%**. | Benchmark generator. | Use for disjoint, page-contained RAM at known addresses. The existing generic entry points still handle arbitrary pointers, counts and bank state. |
 | 17 | **Two 16-byte CRC-16/CCITT tables** | A2-1011 HOST **52.13–57.86%** fewer cycles, **95–97 B** linked against **275–301 B** for the standalone cc65 reference. | Benchmark generator. | Consider for fixed-size, size-constrained paths after measuring with the production compiler and linker. |
+| 18 | **Filter a table sweep on a main-RAM shadow that already exists** | A2-1018 HOST `^C`/`^Z` sweep **−47.7% to −77.7%** cycles with 0-2 foreground processes (14,788 → 3,291 idle), **+12 B** flat, no new write sites. | `PRC_FG_SWP` on `K_PAR_SHD`. | Before adding a shadow array, check whether an existing one already answers the loop's skip test. |
 
 ## Rejected / Dead-End Optimizations (Do Not Retry Without New Evidence)
 
@@ -34,6 +35,9 @@
 | **Undocumented NMOS 6502 illegal opcodes** | Incompatible with our Enhanced Apple //e `W65C02S` target (where they are NOPs or different CMOS instructions); strictly banned. | `lest-tooling-ideas-2026-12-13.md` |
 | **Two-copy RamWorks cache hits at a 96 KB/s SmartPort target** | An isolated 512 B guest copy probe using the built primitives measured 7,071 cycles from the disk bounce buffer to Bank 59 and 14,035 cycles via a RamWorks bank and that same bounce buffer. The extra 6,964 cycles exceed the roughly 5,440 cycles available at 96,000 B/s and 1.0205 MHz, before cache lookup overhead. Reject this transport for the fast-device case. | A2-1006 (HOST copy microbenchmark) |
 | **Treat RAM-backed temporary paths as sufficient for a clean root after power loss** | A boot-to-prompt snapshot without shutdown had `s_state=0` and failed `a2minix fsck` on the clean-state check alone. The mount itself marks persistent root dirty. The clean-state policy needs a separate decision. | A2-1006 (HOST boot snapshot) |
+| **6-byte free-PID bitmap / `K_STATE_SHD` to speed spawn** | The kernel has no free-slot scan: PID is the bank number, popped from `PRC_FREE_LIST` in O(1). The A2-1009 29.9x figure measured a synthetic loop. | A2-1018 (source audit) |
+| **Reclaim flat into LC bank 2 `$D400-$DFFF`** | That range is `KSEG` (1 B spare). Bank 2 has only `LSEG2`'s 249 B, which the ABI gate reserves. LC bank 1 is free but needs a second trampoline. | A2-1018 (built headroom) |
+
 
 
 A2-1006 replayed real Bank-59 SmartPort read traces through a hypothetical

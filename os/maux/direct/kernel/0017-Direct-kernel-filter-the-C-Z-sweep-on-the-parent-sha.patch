@@ -1,0 +1,36 @@
+From 6ef0700a3c58c1c38aeda215d9afc32ff355f83c Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Sun, 13 Dec 2026 21:47:26 -0600
+Subject: [PATCH] Direct kernel: filter the ^C/^Z sweep on the parent shadow
+ (A2-1018)
+
+PRC_FG_SWP read four annex bytes for every one of 47 slots, then skipped
+each free or root-tier one. K_PAR_SHD already holds that answer in Main.
+---
+ src/kernel/procspawn2.s | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/src/kernel/procspawn2.s b/src/kernel/procspawn2.s
+index ee55957..99a96be 100644
+--- a/src/kernel/procspawn2.s
++++ b/src/kernel/procspawn2.s
+@@ -310,7 +310,16 @@ PRC_FG_SWP
+ :scan       cpx   #PCB_COUNT
+             bne   :body
+             jmp   :done                  ;loop body outgrew beq
++*-- A2-1018: K_PAR_SHD[48-pid] is 0 for a free slot and for the
++*-- root tier, both skipped below: no annex read for them.
+ :body       txa
++            eor   #$FF                  ;~x+49 = 48-x (PAR_CELL,
++            sec                         ;without losing X)
++            adc   #PCB_COUNT
++            tay
++            lda   K_PAR_SHD,y
++            beq   :skip
++            txa
+             jsr   PCB_PTR_FOR
+             phx
+             stz   BANKSEL
+-- 
+2.53.0
+
