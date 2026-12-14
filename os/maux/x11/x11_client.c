@@ -348,16 +348,27 @@ int x11_read_event(struct x11_conn *c, struct x11_event *ev, int timeout_ms)
 int x11_keyboard_map(struct x11_conn *c, uint16_t map[256][2])
 {
     unsigned char q[8], reply[128];
-    unsigned first, count, per;
+    unsigned first, count, per, last;
     uint32_t words;
 
     memset(map, 0, 256u * 2u * sizeof(uint16_t));
     if (c->setup.min_keycode > c->setup.max_keycode)
         return -1;
-    for (first = c->setup.min_keycode; first <= c->setup.max_keycode; first += count) {
+    /* Narrow the query to keycodes <= 127 when the server range extends
+     * past them (A2-1013). The only consumer, a2xterm, translates just
+     * the keysyms in xt_key (ASCII/control/BackSpace/Tab/Return/Escape,
+     * arrows, Page_Up/Down); on every real evdev/Xwayland/Xorg server
+     * those sit at keycodes 9..117, so keycodes 128+ (media keys etc.)
+     * would only download dead keysyms at keysyms_per_keycode rates.
+     * Entries above the queried range stay zero, as before for
+     * keycodes below min_keycode. */
+    last = c->setup.max_keycode;
+    if (last > 127 && c->setup.min_keycode <= 127)
+        last = 127;
+    for (first = c->setup.min_keycode; first <= last; first += count) {
         unsigned key = first, column = 0;
 
-        count = (unsigned)c->setup.max_keycode - first + 1;
+        count = last - first + 1;
         if (count > 16)
             count = 16;
         memset(q, 0, sizeof q);

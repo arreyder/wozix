@@ -11,7 +11,9 @@ files=(apps/maux/a2xterm.c apps/maux/a2xterm_core.h
        sdk/maux/common/net.c sdk/maux/common/internal.h sdk/maux/common/net_window.h
        os/maux/x11/x11_client.c os/maux/x11/x11_client.h
        os/maux/x11/x11_proto.c os/maux/x11/x11_proto.h)
+DEFS=()
 if [ "$#" -eq 1 ]; then
+    DEFS+=(-DDRAW_BENCH_ANY)
     git archive "$1" "${files[@]}" | tar -x -C "$W"
 elif [ "$#" -eq 0 ]; then
     cp --parents "${files[@]}" "$W/"
@@ -34,7 +36,7 @@ for old, new in [('acia[1]', 'bench_status()'), ('acia[0] = b;', 'bench_put(b);'
 p.write_text('unsigned char bench_status(void);\nvoid bench_put(unsigned char);\n'
              'int bench_read(int, void *, unsigned);\n' + source)
 PY
-"$L/mos-sim-clang" -mcpu=mos65c02 -Os -I "$W" -I sdk/maux/include \
+"$L/mos-sim-clang" -mcpu=mos65c02 -Os "${DEFS[@]}" -I "$W" -I sdk/maux/include \
     -o "$W/draw" scripts/a2xterm-host/drawing-bench.c \
     "$W/os/maux/x11/x11_client.c" "$W/os/maux/x11/x11_proto.c"
 for mode in e d; do
@@ -43,8 +45,8 @@ for mode in e d; do
         exit 1
     }
     printf '%s\n' "$result"
-    if [ "$mode" = d ] && [ "$#" -eq 0 ] && [[ $result != *'WRITE=99 '* ]]; then
-        echo 'expected one gateway WRITE per dirty row plus cursor overlays' >&2
+    if [ "$mode" = d ] && [ "$#" -eq 0 ] && [[ $result != *'WRITE=98 '* ]]; then
+        echo 'expected one gateway WRITE per dirty span plus cursor overlays' >&2
         exit 1
     fi
 done

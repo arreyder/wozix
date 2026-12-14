@@ -99,6 +99,78 @@ These bounds exclude a real open/create path, permissions, and a
 filesystem handler. Close this P1.3 placement with the shared scratch
 and audit retained. The tmpfs trials remain outside the guest build.
 
+## A2-1013 (2026-12-14) — a2xterm fast startup & dirty-span diffing — RETAINED
+
+Two HOST-only changes to the X11 client/terminal (`a2xterm`), measured
+before/after on identical harnesses (mos-sim `--cmos --cycles`, the
+`a2emu65` family runner; baseline sources are `dc9b943`):
+
+1. **Fast startup:** `x11_keyboard_map()` (`os/maux/x11/x11_client.c`)
+   queried the server's full `min_keycode..max_keycode` range in chunks
+   of 16. It now caps the range at keycode 127 when the server range
+   extends past it. The only consumer, `a2xterm`, translates just the
+   `xt_key` keysyms (ASCII/control, BackSpace, Tab, Return, Escape,
+   arrows, Page_Up/Down), which sit at evdev/Xwayland/Xorg keycodes
+   9..117 on every real server; keycodes 128+ are media keys whose
+   keysyms were downloaded at `keysyms_per_keycode` rates and discarded
+   (the client only ever kept columns 0-1 anyway).
+2. **Dirty-span redraw:** `draw()` (`apps/maux/a2xterm.c`) previously
+   re-sent a full-width clear rectangle + 80-char `ImageText8` for every
+   changed row *and* for the cursor row on every frame (the cursor row
+   was redrawn even when only the cursor cell mattered). It now diffs
+   each row against the row as last drawn and emits a clear + text for
+   exactly the first..last changed cell span; the old cursor cell is
+   folded into the span when the cursor moves away, and the `_` overlay
+   is emitted only when the cursor cell was overwritten or moved.
+   Unchanged rows emit 0 bytes, and a frame with no terminal output at
+   all emits 0 bytes. The first frame and every `Expose` still take the
+   full-redraw path (`first_frame`) unchanged.
+
+Matched measurements:
+
+| Harness | Metric | Before (`dc9b943`) | After | Delta |
+|---|---|---:|---:|---:|
+| Startup, keycodes 8..255, 7 keysyms/code, 128 B gateway cap (`scripts/test-x11-startup-bench.sh`, same bench on baseline source) | Queries | 16 | 8 | -50.0% |
+| | Wire bytes (req+reply) | 7,584 (128 + 7,456) | 3,680 (64 + 3,616) | -51.5% |
+| | mos-sim cycles | 2,093,287 | 1,026,450 | -51.0% |
+| Drawing bench (first frame + scroll + view switch + 1-char echo + no-change redraw; `scripts/test-x11-drawing-bench.sh`, baseline via `dc9b943` ref with the same bench source) | X11 bytes | 11,332 (WRITE=101, crc 0671) | 8,524 (WRITE=98, crc 2f65) | -24.8% |
+| | mos-sim cycles | 20,217,094 | 16,433,409 | -18.7% |
+| Keyboard bench, keycodes 8..63 (below the cap; regression check) | mos-sim cycles | 2,554,359 | 2,554,359 | 0 (identical) |
+
+Spot checks inside the drawing bench: the 1-char echo frame drops from
+136 bytes (full 80-cell row clear+text 116 B + cursor overlay 20 B) to
+60 bytes (1-cell span 40 B + overlay 20 B), and the trailing no-change
+redraw drops from 136 bytes to 0 bytes. Scroll-heavy frames keep most of
+their bytes by construction (every row genuinely changed), which bounds
+the bench-level win; interactive prompt echo is the common case the
+span diff optimizes.
+
+Correctness evidence: `scripts/test-x11-keyboard-bench.sh` passes
+unchanged (map contents identical for 8..63 at widths 2/5/32); the new
+startup bench verifies every consumed keysym (Escape/BackSpace/Tab/
+Return/arrows/Page_Up/Page_Down at evdev codes 9..117) against the
+narrowed map; `scripts/test-a2xterm.sh` HOST mock passes (its PolyFill
+rectangle assertion now accepts whole-cell span widths and still
+requires a full-width first frame); `Expose` still sets `first_frame`
+for a full redraw.
+
+Binary size: `a2xterm.bin` grows modestly with the span logic (exact
+before/after sizes in the A2-1013 handback); the workstation card size
+is otherwise unchanged in structure and all HOST gates pass.
+
+Rejected sub-idea: skipping `GetKeyboardMapping` entirely and
+hard-coding an evdev keycode table would take startup wire bytes to 0,
+but it silently breaks non-evdev servers (and the mock-server test,
+whose keycodes are server-assigned). The narrowed server-driven query
+keeps mapping authoritative while halving the download, so the skip was
+not retained.
+
+### A2-1013 rejected
+
+| Idea | Evidence | Disposition |
+|---|---|---|
+| Skip `GetKeyboardMapping` with a hard-coded evdev table (A2-1013) | Startup wire bytes would be 0, but keycode assignment is server-defined; a wrong table loses all input on non-evdev servers with no HOST way to distinguish | Not retained; narrowed query (above) halves bytes while staying server-driven |
+
 ## Maintenance Rule
 - Whenever a new task achieves a verified **≥15% cycle/latency win, ≥2× throughput win, or material stack/headroom win**, add a one-line row to the Proven table (with task ID and measured delta).
 - Whenever an optimization hypothesis is **disproven or rejected**, add a one-line row to the Rejected table so future agents never waste turns retrying dead ends.

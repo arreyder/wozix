@@ -19,33 +19,72 @@
 static struct xt_grid grid;
 static unsigned char req[128];
 static char previous[XT_ROWS][XT_COLS];
-static int previous_cursor = -1, first_frame = 1;
+static int previous_cursor = -1, previous_cursor_x = -1, first_frame = 1;
 static uint16_t keymap[256][2];
 static unsigned cell_w,cell_h,font_ascent;
 
 static int send_req(struct x11_conn *c,int n) {
     return n<0 || x11_send_buf(c,req,n)<0 ? -1:0;
 }
+/* Emit one changed cell span [lo,hi] of row y: a clear rectangle for
+ * exactly the span plus its text, in one gateway write. */
+static int draw_span(struct x11_conn *c,uint32_t w,uint32_t gc,uint32_t bg,
+                     int y,int lo,int hi,const char *line) {
+    short r[4]={(short)(lo*cell_w),(short)(y*cell_h),
+                (short)((hi-lo+1)*cell_w),(short)cell_h};
+    int clear_len = x11_req_poly_rectangle(req, sizeof req, w, bg, 1, r, 1);
+    int text_len;
+    if (clear_len < 0)
+        return -1;
+    text_len = x11_req_image_text8_n(req + clear_len, sizeof req - clear_len,
+                                     w, gc, lo*cell_w, font_ascent + y * cell_h,
+                                     line + lo, hi - lo + 1);
+    if (text_len < 0 || send_req(c, clear_len + text_len))
+        return -1;
+    return 0;
+}
 static int draw(struct x11_conn *c,uint32_t w,uint32_t gc,uint32_t bg) {
     int y, cursor=grid.view ? -1 : grid.y;
+    int full=first_frame, cursor_covered=0;
+    int cursor_moved = previous_cursor!=cursor ||
+        previous_cursor_x != (cursor>=0 ? (int)grid.x : -1);
     for(y=0;y<XT_ROWS;y++) {
         const char *line=xt_line(&grid,y);
-        short r[4]={0,(short)(y*cell_h),(short)(XT_COLS*cell_w),(short)cell_h};
-        if(!first_frame && y!=cursor && y!=previous_cursor &&
-           !memcmp(previous[y],line,XT_COLS)) continue;
-        /* Keep the clear and text requests in order in one gateway write. */
-        int clear_len = x11_req_poly_rectangle(req, sizeof req, w, bg, 1, r, 1);
-        int text_len;
-        if (clear_len < 0)
-            return -1;
-        text_len = x11_req_image_text8_n(req + clear_len, sizeof req - clear_len,
-                                         w, gc, 0, font_ascent + y * cell_h, line, XT_COLS);
-        if (text_len < 0 || send_req(c, clear_len + text_len))
-            return -1;
+        int lo,hi,x;
+        if(full) {
+            if(draw_span(c,w,gc,bg,y,0,XT_COLS-1,line)) return -1;
+            memcpy(previous[y],line,XT_COLS);
+            if(y==cursor) cursor_covered=1;
+            continue;
+        }
+        /* Dirty-cell span: first..last cell that differs from the row
+         * as last drawn. Unchanged spans emit zero bytes. */
+        lo=XT_COLS; hi=-1;
+        for(x=0;x<XT_COLS;x++)
+            if(previous[y][x]!=line[x]) {
+                if(x<lo) lo=x;
+                hi=x;
+            }
+        /* The old cursor cell shows a '_' overlay. If the cursor is no
+         * longer exactly there, that cell must be redrawn with its real
+         * character even when the row text itself is unchanged. */
+        if(y==previous_cursor && previous_cursor_x>=0 &&
+           !(y==cursor && previous_cursor_x==(int)grid.x)) {
+            if(previous_cursor_x<lo) lo=previous_cursor_x;
+            if(previous_cursor_x>hi) hi=previous_cursor_x;
+        }
+        if(hi<0) continue;
+        if(draw_span(c,w,gc,bg,y,lo,hi,line)) return -1;
         memcpy(previous[y],line,XT_COLS);
+        if(y==cursor && (int)grid.x>=lo && (int)grid.x<=hi) cursor_covered=1;
     }
     first_frame=0; previous_cursor=cursor;
-    if(cursor>=0)
+    previous_cursor_x=cursor>=0 ? grid.x : -1;
+    /* The '_' overlay is only needed when this frame overwrote the
+     * cursor cell (full redraw or a span covering it) or the cursor
+     * moved onto a cell no span touched; an untouched cursor cell
+     * already shows it, so an unchanged frame emits nothing. */
+    if(cursor>=0 && (cursor_covered || cursor_moved))
         return send_req(c,x11_req_image_text8(req,sizeof req,w,gc,grid.x*cell_w,font_ascent+cursor*cell_h,"_"));
     return 0;
 }

@@ -39,7 +39,11 @@ try:
   if op==1:
    assert struct.unpack_from('<HH',q,16)==(720,408)
   if op==70:
-   assert struct.unpack_from('<HH',q,16)==(720,17)
+   # A2-1013: clear rectangles now cover only the dirty span
+   # (whole cells, 9 px each); the first frame still clears full rows.
+   w,h=struct.unpack_from('<HH',q,16)
+   assert h==17 and 9<=w<=720 and w%9==0,(w,h)
+   if seen.count(70)==1: assert w==720
   if op==101:
    first,count=q[4],q[5]
    r=bytearray(32);r[0]=1;r[1]=2;u32(r,4,count*2)
