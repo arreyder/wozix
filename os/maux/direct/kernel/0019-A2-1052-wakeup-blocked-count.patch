@@ -1,17 +1,17 @@
-From 21a5f6491403690d6e9d859cd8d3317777a2a23f Mon Sep 17 00:00:00 2001
+From f531754cd71da5a654ff856e05cdc3f413ba472c Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
-Date: Mon, 14 Dec 2026 12:15:03 -0600
+Date: Mon, 14 Dec 2026 12:34:37 -0600
 Subject: [PATCH] A2-1052: blocked-count wakeup early-exit funded by
  PCB_PTR_FOR shrink
 
 ---
- src/kernel/sched.s      | 36 +++++++++++++++++++++---------------
- src/kernel/sched2.s     | 21 +++++++++++++++++++--
+ src/kernel/sched.s      | 59 ++++++++++++++++++++++-------------------
+ src/kernel/sched2.s     | 35 +++++++++++++++++++-----
  src/test/sched.common.s |  3 +++
- 3 files changed, 43 insertions(+), 17 deletions(-)
+ 3 files changed, 64 insertions(+), 33 deletions(-)
 
 diff --git a/src/kernel/sched.s b/src/kernel/sched.s
-index 9499264..545e994 100644
+index 9499264..c4b90bd 100644
 --- a/src/kernel/sched.s
 +++ b/src/kernel/sched.s
 @@ -146,6 +146,15 @@ K_SLP_ARM      ds  1         ;nonzero = K_SLP_DL holds a pending
@@ -72,25 +72,70 @@ index 9499264..545e994 100644
              adc   #>PCB_ARRY_ADDR
              sta   K_PCB_PTR+1
              rts
+@@ -333,19 +339,18 @@ PCB_ANX_ON  stz   BANKSEL
+ * cwd table. Same shape as PCB_PTR_FOR but a 64-byte stride.
+ *---------------------------------------------------------------
+ CWD_PTR_FOR sta   K_CWD_TMP
+-            stz   K_CWD_PTR+1
+-            lda   K_CWD_TMP
+-            sta   K_CWD_PTR
+-            ldx   #6                   ;x64
+-:sh         asl   K_CWD_PTR
+-            rol   K_CWD_PTR+1
+-            dex
+-            bne   :sh
++            lda   K_CWD_TMP               ;A2-1052: CWD_TBL_ADDR is
++            asl   a                       ;$6000 (page-aligned), so
++            asl   a                       ;pid*64 splits into an
++            asl   a                       ;8-bit <<6 (low byte) and
++            asl   a                       ;a >>2 (high addend), as
++            asl   a                       ;in PCB_PTR_FOR. X used to
++            asl   a                       ;be clobbered to 0 here;
++            sta   K_CWD_PTR               ;now preserved (superset
++            lda   K_CWD_TMP               ;of the old contract).
++            lsr   a
++            lsr   a
+             clc
+-            lda   K_CWD_PTR
+-            adc   #<CWD_TBL_ADDR
+-            sta   K_CWD_PTR
+-            lda   K_CWD_PTR+1
+             adc   #>CWD_TBL_ADDR
+             sta   K_CWD_PTR+1
+             rts
 diff --git a/src/kernel/sched2.s b/src/kernel/sched2.s
-index 4684957..565f6f3 100644
+index 4684957..336f0d0 100644
 --- a/src/kernel/sched2.s
 +++ b/src/kernel/sched2.s
-@@ -126,7 +126,12 @@ SCH_SLEEP sta   K_SW_CHAN                      ;ZP -- immune
-             lda   K_SW_CHAN                       ;shadow, main
-             sta   K_WAIT_SHD,x                    ;memory: AFTER
-                                                   ;the bracket
+@@ -122,11 +122,22 @@ SCH_SLEEP sta   K_SW_CHAN                      ;ZP -- immune
+             ldy   #PCB_WCHAN
+             sta   (K_PCB_PTR),y
+             sta   RAMWRTMAIN
+-            ldx   K_CURPID                        ;the wait
+-            lda   K_SW_CHAN                       ;shadow, main
+-            sta   K_WAIT_SHD,x                    ;memory: AFTER
+-                                                  ;the bracket
 -            lda   #0                              ;requeue=0:
-+            lda   K_BLK_N                         ;A2-1052: saturate
-+            cmp   #PCB_COUNT                      ;at PCB_COUNT so
++            php                                   ;A2-1052: the shadow
++            sei                                   ;store and the count
++            ldx   K_CURPID                        ;inc must be atomic
++            lda   K_SW_CHAN                       ;vs a tick-context
++            sta   K_WAIT_SHD,x                    ;SCH_WAKEUP: an IRQ
++                                                  ;wakeup between them
++                                                  ;would read the old
++                                                  ;count 0 and exit,
++                                                  ;losing this wake.
++            lda   K_BLK_N                         ;saturate at
++            cmp   #PCB_COUNT                      ;PCB_COUNT so
 +            bcs   :blkfull                        ;stale-high drift
 +            inc   K_BLK_N                         ;can never wrap
-+:blkfull    lda   #0                              ;to a false 0.
++:blkfull    plp                                   ;to a false 0.
++            lda   #0
 +                                                  ;requeue=0:
                                                    ;blocked, NOT
                                                    ;runnable --
                                                    ;do not
-@@ -166,6 +171,15 @@ SCH_WAKE1
+@@ -166,6 +177,15 @@ SCH_WAKE1
              cmp   #0
              beq   :nowk
              sta   K_SW_CHAN
@@ -106,7 +151,7 @@ index 4684957..565f6f3 100644
              ldx   #WSHD_BIAS
  :scan       cmp   K_WAIT_SHD-WSHD_BIAS,x
              beq   :hit
-@@ -195,7 +209,10 @@ SCH_WAKE1
+@@ -195,7 +215,10 @@ SCH_WAKE1
              sta   K_WAIT_SHD,x                    ;main: after
                                                    ;the bracket
              inc   K_WAKE_COUNT
