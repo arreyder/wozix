@@ -430,7 +430,8 @@ per-pid shadow (WAKE-1), so the remaining P2.3 target was the O(48)
 `SCH_WAKEUP` scan in `sched2.s` plus the `PCB_PTR_FOR` pointer chain in
 `sched.s`.
 
-Retained (kernel patch 0019, funded by the `PCB_PTR_FOR` shrink):
+Retained (kernel patch 0020 after the A2-1065 rebase onto A2-1059's
+0019; funded by the `PCB_PTR_FOR` shrink):
 
 - `PCB_PTR_FOR`: `PCB_ARRY_ADDR` is `$0800` (page-aligned), so pid*16
   splits into an 8-bit `<<4` low byte and a `>>4` high addend. 76 -> 41
@@ -491,3 +492,35 @@ regression under ~32 B. The ×8 variant doubles the patch cost and
 does not fit the 256-byte LC page (nor the LSEG2 249-B ABI floor).
 The baseline microbench and per-case table are retained under
 `internal-logs/`; no production code changed.
+
+### A2-1065 unified scheduler card (HOST, agent-7)
+
+The A2-1059 state column (0019) and the A2-1052 wakeup/PCB_PTR_FOR
+work (0020) are merged on the MAME-qualified `2ce2813` card. The
+only kernel conflict was the `SCH_SLEEP` hunk in `sched2.s`: A2-1052
+rewrote the same lines A2-1059's `K_STATE_SHD=BLOCKED` write touches.
+The rebased 0020 puts the `K_WAIT_SHD` store, the state-column write
+and the `K_BLK_N` saturating inc inside one `php`/`sei` window, so a
+tick-context `SCH_WAKEUP` can neither lose the wake nor push a pid
+that is then marked BLOCKED. `MAUXPLAY.SYSTEM` 34,717 -> 34,670 B;
+flat headroom 122 B (floor 63).
+
+Matched `a2emu65` fixtures (base `2ce2813` vs merged; the base
+SCH_SWITCH numbers reproduce A2-1059 exactly):
+
+| Case | Base | Merged | Delta |
+|---|---:|---:|---:|
+| `SCH_SWITCH` ready / stale / idle / cancel | 867 / 1,146 / 1,259 / 593 | 606 / 684 / 806 / 356 | -30.1 / -40.3 / -36.0 / -40.0% |
+| `SCH_WAKE1` empty scan | 598 | 37 | **-93.8%** |
+| `SCH_WAKE1` hit / stale-high / 8 waiters | 800 / 598 / 2,193 | 843 / 656 / 2,131 | +5.4 / +9.7 / -2.8% |
+| `PCB_PTR_FOR` (any pid) | 86 | 51 | -40.7% |
+
+`SCH_SWITCH` is faster than A2-1059 alone (677/755/877/391) because
+the switch path also pays `PCB_PTR_FOR`; the hit/stale `SCH_WAKE1`
+costs are the documented recount, and the 8-waiter case still wins
+because each wake's `PCB_PTR_FOR` is 35 cycles cheaper. Coherence
+fixtures halt right after each write and read the column back:
+`PRC_ZOMB` -> ZOMBIE, `PRC_STOP` -> STOPPED, `SCH_SLEEP` -> BLOCKED
+with `K_BLK_N=1`. Socket controls unchanged (126/107/119/27). All 7
+HOST gates pass sequentially; `ws.hdv` 2x bit-identical.
+
