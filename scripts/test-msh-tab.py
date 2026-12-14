@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -80,14 +81,20 @@ def main():
 
         def until_prompt(timeout=10):
             """Everything up to the next prompt, which is consumed."""
-            end = time.time() + timeout
+            end = time.monotonic() + timeout
             while PROMPT not in got:
-                if not select.select([fd], [], [], max(0, end - time.time()))[0]:
+                if not select.select([fd], [], [], max(0, end - time.monotonic()))[0]:
                     raise SystemExit('test-msh-tab: no prompt; got %r' % got)
                 got.extend(os.read(fd, 4096))
             at = got.index(PROMPT)
             out = bytes(got[:at])
             del got[:at + len(PROMPT)]
+            # msh prints the prompt before entering raw mode. Wait until the
+            # PTY stops echoing so only msh redraws the next line of input.
+            while termios.tcgetattr(fd)[3] & (termios.ICANON | termios.ECHO):
+                if time.monotonic() >= end:
+                    raise SystemExit('test-msh-tab: terminal stayed in cooked mode after prompt')
+                time.sleep(0.001)
             return out.replace(b'\r', b'')
 
         until_prompt()
