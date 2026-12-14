@@ -31,7 +31,17 @@ static struct entry {
 
 #include "pages.inc"
 
-static uint16_t uid;
+/* A2-1073: zero-page promotions (a2zp-advisor). dispatch() copies the request
+ * into args and sets uid before any reader runs; args is the copy target of
+ * the bounded b59_copy_* hooks ($0200-$C000) so it stays in RAM, while uid is
+ * a plain value and moves. clang-only keeps host builds unchanged. */
+#if defined(__clang__)
+#define B58_ZP __attribute__((section(".zp.bss")))
+#else
+#define B58_ZP
+#endif
+
+static B58_ZP uint16_t uid;   /* A2-1073: 12 refs, set from args before use */
 static uint8_t gid;
 
 static bool allowed(const struct entry *entry, unsigned want)
@@ -46,7 +56,7 @@ static struct handle {
     uint8_t dir, exec;
 } handles[8];
 
-static uint8_t args[18];
+static uint8_t args[18];   /* the request (copy target: stays RAM) */
 static char path[130], second[130];
 static uint8_t dir_block[512];
 static struct entry roots[2] = {

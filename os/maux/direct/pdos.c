@@ -63,7 +63,14 @@ static union {
 #define stage scratch.block
 #define path1 scratch.path.first
 #define path2 scratch.path.second
-static uint8_t arg[18];         /* the parameter list */
+/* A2-1073 wave 2: more pdos scalars into the b59 ZP region. The bank's ZP
+ * is not zeroed at load, so only state written before it is read moves:
+ * drop_lookup() (run by the boot PD_MOUNT) zeroes rc_next/ref_ino/dircur.ino,
+ * find()/pd_who() write before their readers, and the read-before-write
+ * cases (mx_lookup_dirty self-heals; mx_uid only costs a drop_paths) are
+ * benign. Buffers whose address reaches the b59_copy_in/out hooks (arg,
+ * caller, mx_gid) stay in RAM: those hooks require $0200 <= p <= $C000. */
+static uint8_t arg[18];         /* the parameter list (copy target: stays RAM) */
 #ifndef A2_TMPFS
 static
 #endif
@@ -226,7 +233,7 @@ static NOINLINE uint8_t path_arg(uint8_t off, char *out)
     return 0;
 }
 
-static uint16_t ino;            /* what find() found */
+static PD_ZP uint16_t ino;      /* what find() found (A2-1073: set before read) */
 static mx_inode_t node;
 
 /* Short resolved paths share the caller's search permissions. Replacement is
@@ -238,18 +245,18 @@ struct resolved_path {
     char path[RC_LEN];
 };
 static struct resolved_path resolved[RC_SLOTS];
-static uint8_t rc_next;
+static PD_ZP uint8_t rc_next;   /* A2-1073: zeroed by drop_paths at PD_MOUNT */
 
 /* The last inode read through an open descriptor. Keep it resident while
  * sequential reads rotate file data through the three full-zone slots. */
-static uint16_t ref_ino;
+static PD_ZP uint16_t ref_ino;  /* A2-1073: zeroed by drop_lookup before first scan */
 static mx_inode_t ref_inode;
 
 /* The directory scan can resume at the next synthetic ProDOS block. */
-static struct {
+static PD_ZP struct {
     uint16_t ino, k;
     uint32_t pos;
-} dircur;
+} dircur;                       /* A2-1073: dircur.ino zeroed at PD_MOUNT; k/pos guarded */
 
 static NOINLINE void drop_paths(void)
 {
@@ -336,7 +343,7 @@ static NOINLINE uint8_t named(uint8_t off, uint8_t want)
 /* The glue sends the caller's pid, uid and gid with every request (from the
  * kernel's tables, procspawn2.s). A path remembered for someone else was
  * walked with their search permission: forget it. */
-static uint8_t caller;                  /* its pid */
+static uint8_t caller;                  /* its pid (RAM: pd_cout copies from it) */
 
 void pd_who(uint8_t pid, uint16_t uid, uint8_t gid)
 {

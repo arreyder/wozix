@@ -75,10 +75,10 @@ static unsigned char input[NETD_RX_CAP];
 #endif
 static NETD_ZP unsigned rx_first, rx_end;
 static unsigned long tap_lines;
-static unsigned dbg_loops, dbg_polls, dbg_ready, dbg_ptimo, dbg_perr;
+static NETD_ZP unsigned dbg_loops, dbg_polls, dbg_ready, dbg_ptimo, dbg_perr;  /* A2-1073 */
 static unsigned dbg_reads, dbg_reqs, dbg_bad, dbg_sent;
 static int dbg_fd = -1, dbg_errno;
-static unsigned dbg_rbytes;              /* total RX bytes the framer saw */
+static NETD_ZP unsigned dbg_rbytes;      /* total RX bytes the framer saw (A2-1073: 8 refs) */
 static int dbg_rlast, dbg_rmax;          /* last and largest read() */
 static unsigned char dbg_rhex[16];       /* the first bytes, for comparison */
 static int dbg_rhex_n;

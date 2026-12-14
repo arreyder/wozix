@@ -33,6 +33,15 @@
 
 #include "httpd_core.h"
 
+/* A2-1073: zero-page promotions (a2zp-advisor). The SDK crt0 zeroes .zp.bss,
+ * so these keep their .bss semantics; clang-only so HTTPD_HOST builds are
+ * unchanged. */
+#if defined(__clang__)
+#define HTTPD_ZP __attribute__((section(".zp.bss")))
+#else
+#define HTTPD_ZP
+#endif
+
 #define HTTPD_REQ_MAX 2048
 /* One slot covers the 2 KiB request cap and either complete response.
  * The loopback gate checks the metrics formatter at maximum counters. */
@@ -123,10 +132,10 @@ static struct {
     struct client slots[CLIENTS];
     unsigned char links[CLIENTS];
 } arena;
-static maux_slab pool;
-static struct client *active[CLIENTS];
+static HTTPD_ZP maux_slab pool;          /* A2-1073: 40 abs refs through &pool */
+static HTTPD_ZP struct client *active[CLIENTS];   /* A2-1073: 12 refs, indexed */
 
-static const char *docroot;
+static HTTPD_ZP const char *docroot;     /* A2-1073: 4 refs */
 
 static const char *content_type(const char *path)
 {
