@@ -65,10 +65,10 @@ if [[ -n $mode ]]; then
     args=(-listen 127.0.0.1:0)
     if [[ $mode == --netgw ]]; then
         peer=a2netgw
-        credits=${A2_NETGW_CREDITS:-1}
+        credits=${A2_NETGW_CREDITS:-8}
         [[ $credits =~ ^[1-8]$ ]] || die "A2_NETGW_CREDITS must be 1..8"
         args+=(-max-credit "$credits")
-        [[ $credits == 1 ]] || echo "Set NET_REPLY_WINDOW=$credits in the guest for experimental windowed RX."
+        [[ $credits == 8 ]] || echo "Set NET_REPLY_WINDOW=$credits in the guest to match the gateway window."
         args+=(-v -allow-ping -allow 0.0.0.0/0 -allow ::/0)
         echo "Gateway permits LAN and Internet access. Leave netd and pppnetd stopped."
     else

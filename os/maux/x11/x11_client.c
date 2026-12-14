@@ -409,6 +409,14 @@ int x11_keyboard_map(struct x11_conn *c, uint16_t map[256][2])
     return 0;
 }
 
+int x11_open_fixed_font(struct x11_conn *c, uint32_t font)
+{
+    unsigned char q[20];
+    memset(q,0,sizeof q); q[0]=45; q[2]=5; x11_put32(q+4,font);
+    x11_put16(q+8,5); memcpy(q+12,"fixed",5);
+    return x11_write(c,q,20)==20 ? 0 : -1;
+}
+
 int x11_fixed_font(struct x11_conn *c, uint32_t font, unsigned *width,
                    unsigned *height, unsigned *ascent)
 {

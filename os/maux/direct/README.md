@@ -55,17 +55,19 @@ resident entry at `$101F` calls the same guard in either build.
 `a2xterm [-d DISPLAY] [-e command]` is a preliminary remote X11
 terminal. It defaults to an interactive `/bin/msh` child and supports
 basic cursor controls and 24 lines of scrollback via Page Up and Page Down.
-It queries the server keyboard map and fixed-font metrics. Its HOST
-tests include a mock X server and a pipe-connected child. They do not
-establish live-X11 or physical qualification.
+By default it uses a built-in evdev US-ASCII keymap and fixed 8x13
+font metrics with no `GetKeyboardMapping`/`QueryFont` startup queries
+(A2-1047); pass `-q` to query the live server keyboard map and
+fixed-font metrics instead. Its HOST tests include a mock X server and
+a pipe-connected child. They do not establish live-X11 or physical
+qualification.
 
-The gateway receive window defaults to one wire byte. For an explicitly
-qualified flow-controlled direct-boot experiment, start the checkout-local
-launcher with `A2_NETGW_CREDITS=8` and set `NET_REPLY_WINDOW=8` for
-the guest application. Both settings must agree. Values 1 through 8 are
-accepted. The guest retries with a one-byte window after a frame timeout.
-Larger windows remain HOST-tested only and need bounded EMU and physical
-qualification before routine use.
+The gateway receive window defaults to eight wire bytes on both sides
+(`-max-credit 8` / `NET_REPLY_WINDOW=8`); both settings must agree.
+Values 1 through 8 are accepted, and `A2_NETGW_CREDITS` /
+`NET_REPLY_WINDOW` override the default. The guest retries with a
+one-byte window after a frame timeout. Larger windows remain HOST-tested
+only and need bounded EMU and physical qualification before routine use.
 
 
 `build/disks/maux-direct-workstation.hdv`, 16 MiB, `play-maux.sh minix-root`:

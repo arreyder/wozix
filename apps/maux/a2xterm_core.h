@@ -1,6 +1,7 @@
 #ifndef A2XTERM_CORE_H
 #define A2XTERM_CORE_H
 #include <string.h>
+#include <stdint.h>
 #define XT_COLS 80
 #define XT_ROWS 24
 struct xt_grid {
@@ -69,6 +70,63 @@ static void xt_feed(struct xt_grid *g,unsigned char c) {
         g->cells[xt_slot(g, g->y)][g->x]=c;
         if(++g->x>=XT_COLS) {g->x=0;xt_newline(g);}
     }
+}
+/* A2-1047: zero-query fast startup. Default metrics and the standard
+ * X11 evdev US-ASCII keymap (keycode = evdev + 8), so startup needs no
+ * GetKeyboardMapping or QueryFont wire traffic. `-q` in a2xterm opts
+ * back into the live server queries for non-evdev servers. */
+#define XT_CELL_W 8
+#define XT_CELL_H 13
+#define XT_FONT_ASCENT 10
+static void xt_key_put(uint16_t map[256][2], unsigned code,
+                       unsigned lo, unsigned hi) {
+    map[code][0] = (uint16_t)lo;
+    map[code][1] = (uint16_t)hi;
+}
+static void xt_builtin_keymap(uint16_t map[256][2]) {
+    static const char top[] = "qwertyuiop";
+    static const char mid[] = "asdfghjkl";
+    static const char bot[] = "zxcvbnm";
+    static const char dig[] = "1234567890";
+    static const char shd[] = "!@#$%^&*()";
+    unsigned i;
+    memset(map, 0, 256u * 2u * sizeof(uint16_t));
+    xt_key_put(map, 9, 0xff1b, 0xff1b);       /* Escape */
+    for (i = 0; dig[i]; i++)
+        xt_key_put(map, 10 + i, (unsigned char)dig[i], (unsigned char)shd[i]);
+    xt_key_put(map, 20, '-', '_');
+    xt_key_put(map, 21, '=', '+');
+    xt_key_put(map, 22, 0xff08, 0xff08);      /* BackSpace */
+    xt_key_put(map, 23, 0xff09, 0xff09);      /* Tab */
+    for (i = 0; top[i]; i++)
+        xt_key_put(map, 24 + i, (unsigned char)top[i],
+                   (unsigned char)(top[i] - 'a' + 'A'));
+    xt_key_put(map, 34, '[', '{');
+    xt_key_put(map, 35, ']', '}');
+    xt_key_put(map, 36, 0xff0d, 0xff0d);      /* Return */
+    for (i = 0; mid[i]; i++)
+        xt_key_put(map, 38 + i, (unsigned char)mid[i],
+                   (unsigned char)(mid[i] - 'a' + 'A'));
+    xt_key_put(map, 47, ';', ':');
+    xt_key_put(map, 48, '\'', '"');
+    xt_key_put(map, 49, '`', '~');
+    xt_key_put(map, 51, '\\', '|');
+    for (i = 0; bot[i]; i++)
+        xt_key_put(map, 52 + i, (unsigned char)bot[i],
+                   (unsigned char)(bot[i] - 'a' + 'A'));
+    xt_key_put(map, 59, ',', '<');
+    xt_key_put(map, 60, '.', '>');
+    xt_key_put(map, 61, '/', '?');
+    xt_key_put(map, 65, ' ', ' ');            /* space */
+    xt_key_put(map, 110, 0xff50, 0xff50);     /* Home */
+    xt_key_put(map, 111, 0xff52, 0xff52);     /* Up */
+    xt_key_put(map, 112, 0xff55, 0xff55);     /* Prior (Page_Up) */
+    xt_key_put(map, 113, 0xff51, 0xff51);     /* Left */
+    xt_key_put(map, 114, 0xff53, 0xff53);     /* Right */
+    xt_key_put(map, 115, 0xff57, 0xff57);     /* End */
+    xt_key_put(map, 116, 0xff54, 0xff54);     /* Down */
+    xt_key_put(map, 117, 0xff56, 0xff56);     /* Next (Page_Down) */
+    xt_key_put(map, 119, 0xff63, 0xff63);     /* Delete */
 }
 /* Translate one core keysym to terminal input. Zero means no input. */
 static int xt_key(unsigned sym,unsigned state,char out[3]) {

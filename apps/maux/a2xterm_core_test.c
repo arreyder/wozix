@@ -51,6 +51,16 @@ int main(void) {
  n=x11_req_image_text8(req,sizeof req,2,3,0,13,"abc");
  assert(n>0 && req[0]==X11_ImageText8 && req[1]==3);
  }
+ {
+ static uint16_t km[256][2];
+ xt_builtin_keymap(km);
+ assert(km[9][0]==0xff1b && km[22][0]==0xff08 && km[23][0]==0xff09 && km[36][0]==0xff0d);
+ assert(km[24][0]=='q' && km[24][1]=='Q' && km[38][0]=='a' && km[53][0]=='x' && km[53][1]=='X');
+ assert(km[10][0]=='1' && km[10][1]=='!' && km[65][0]==' ' && km[61][1]=='?');
+ assert(km[111][0]==0xff52 && km[113][0]==0xff51 && km[114][0]==0xff53 && km[116][0]==0xff54);
+ assert(km[112][0]==0xff55 && km[117][0]==0xff56);
+ assert(XT_CELL_W==8 && XT_CELL_H==13 && XT_FONT_ASCENT<=XT_CELL_H);
+ }
  puts("a2xterm core: PASS");
  return 0;
 }

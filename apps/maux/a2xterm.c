@@ -93,19 +93,30 @@ int main(int argc,char **argv) {
     struct x11_conn c; struct net_status st; struct x11_event ev;
     uint32_t win,gc,bg,font,cw[2]; int to[2],from[2],pid,n,i,dirty=1,status;
     unsigned char actions[11];
-    char *av[4],err[128]; const char *display=0,*cmd=0;
+    char *av[4],err[128]; const char *display=0,*cmd=0; int query=0;
     for(i=1;i<argc;i++) {
         if(!strcmp(argv[i],"-d") && i+1<argc) display=argv[++i];
         else if(!strcmp(argv[i],"-e") && i+1<argc) cmd=argv[++i];
-        else {fputs("usage: a2xterm [-d display] [-e command]\n",stderr); return 2;}
+        else if(!strcmp(argv[i],"-q")) query=1;
+        else {fputs("usage: a2xterm [-d display] [-e command] [-q]\n",stderr); return 2;}
     }
     if(x11_connect(&c,display,0,0,0,err,sizeof err)) {fprintf(stderr,"a2xterm: %s\n",err);return 1;}
 #ifdef A2XTERM_HOST
     host_xfd=c.fd;
 #endif
     font=x11_new_id(&c);
-    if(x11_keyboard_map(&c,keymap) || x11_fixed_font(&c,font,&cell_w,&cell_h,&font_ascent)) {
-        fputs("a2xterm: keyboard or fixed font query failed\n",stderr); x11_close(&c); return 1;
+    if(query) {
+        if(x11_keyboard_map(&c,keymap) || x11_fixed_font(&c,font,&cell_w,&cell_h,&font_ascent)) {
+            fputs("a2xterm: keyboard or fixed font query failed\n",stderr); x11_close(&c); return 1;
+        }
+    } else {
+        /* A2-1047 zero-query startup: built-in evdev US-ASCII keymap and
+         * fixed 8x13 metrics; OpenFont still loads "fixed" (no reply). */
+        xt_builtin_keymap(keymap);
+        cell_w=XT_CELL_W; cell_h=XT_CELL_H; font_ascent=XT_FONT_ASCENT;
+        if(x11_open_fixed_font(&c,font)) {
+            fputs("a2xterm: fixed font open failed\n",stderr); x11_close(&c); return 1;
+        }
     }
     win=x11_new_id(&c);gc=x11_new_id(&c);bg=x11_new_id(&c);
     cw[0]=c.setup.black_pixel;cw[1]=X11_EV_MASK_Exposure|X11_EV_MASK_KeyPress;

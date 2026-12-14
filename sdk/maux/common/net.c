@@ -64,7 +64,7 @@ static unsigned char synced;
  * ProDOS) loses a byte mid-burst. window = 1 keeps at most one byte in flight
  * for 0 overruns. Explicit windows up to 8 are experimental and require
  * a matching gateway credit limit and verified receive flow control. */
-static unsigned char reply_window = 1;
+static unsigned char reply_window = 8; /* A2-1047 pipelined default; NET_REPLY_WINDOW overrides, timeout falls back to 1 */
 static unsigned char read_limit = MAX_READ;
 static unsigned stream_timeout = STREAM_TIMEOUT;
 static unsigned char tx[FRAME_OVERHEAD + MAX_PAYLOAD];

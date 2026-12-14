@@ -99,7 +99,7 @@ func parseOptions(args []string) (serverOptions, error) {
 	fs.DurationVar(&o.idle, "idle", 120*time.Second, "close connections idle this long")
 	fs.BoolVar(&o.verbose, "v", false, "log requests")
 	fs.BoolVar(&o.allowPing, "allow-ping", false, "answer gateway ping probes (CmdPing); default refuses them")
-	fs.IntVar(&o.maxCredit, "max-credit", 1, "maximum outstanding reply credits (1..8)")
+	fs.IntVar(&o.maxCredit, "max-credit", 8, "maximum outstanding reply credits (1..8)")
 	fs.Var(&o.allow, "allow", "allowed destination HOST[:PORTS] or CIDR[:PORTS] (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return o, err

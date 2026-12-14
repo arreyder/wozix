@@ -32,6 +32,7 @@
 | 24 | **Indexed eight-store clear with bounded interrupt gaps** | A2-1037 HOST `mx_zero`: **79.66–80.90%** fewer cycles for 64–256 B tails and **81.07%** for a full 1 KiB zone. Bank 59 reclaimed **72 B** after linking. | Direct Minix Bank 59. | Clear only the requested interval and keep the interrupt gap before each group of up to 128 B. |
 | 25 | **Consume a validated raw frame in place** | A2-1037 HOST `netd`: **56.58–84.77%** fewer cycles for 64–256 B ICMP packets needing no reply and **32.64–44.34%** for UDP packets needing no reply. ICMP echo calls saved **6.44–7.38%** with modeled transmit. The linked binary shrank by **265 B**. | Raw IPv4 receive in `netd`. | Borrow the framer's buffer only until the next byte is fed to it. Keep a separate output buffer for decompression and replies. |
 | 26 | **Outline cache refill and carry the victim pointer** | A2-1039 HOST Bank 59 cache hits saved **26.19–32.68%** across three slots, reads and mutable hits, including low-byte collisions. The infrequent LRU renumber path saved **10.88–11.88%**. Bank 59 reclaimed **56 B**. | Direct Minix Bank 59. | Preserve the full zone key, invalid-slot preference, last-slot age ties, and ordered writeback before the refill. |
+| 27 | **Assumed-standard protocol tables with a query opt-in** | A2-1047 HOST `a2xterm` startup **1,572 → 224 B** incl. setup (−85.8%), keyboard query **3,680 → 0 B**, **1,027,728 → 48,353 cyc** (−95.3%) | `a2xterm` (evdev US-ASCII builtin, fixed 8x13; `-q` live queries) | X11/text clients on standard evdev servers; keep a live-query flag for nonstandard servers. |
 
 ## Rejected / Dead-End Optimizations (Do Not Retry Without New Evidence)
 
@@ -208,6 +209,32 @@ Traps:
 | Promoting a scalar in a shared SDK file (`net.c`) | Programs with few references can grow: `host` +11, `logger` +10, `ping` +12 B, against 20-50 B saved in most other net tools. `a2zp-advisor.py` scores one ELF at a time, so check every binary that links the file. |
 | Bank 59 ZP at `$60` | SmartPort clobbers `$60-$9F` there; `b59.ld` starts at `$A0`. A process's `$60+` is in its own aux ZP. |
 | Blaming a serial-gateway gate failure on a ZP promotion | A2-1029 suspected the `net.c` promotions. The `httpget`/no-chip and `httpd`/nodev checks then passed 40/40 each on both builds. Measure base and head failure rates before reverting. |
+
+## A2-1047 (2026-12-14) — a2xterm zero-query startup & pipelined netgw default — RETAINED (HOST)
+
+`a2xterm` now defaults to a built-in standard X11 evdev US-ASCII keymap
+(`xt_builtin_keymap`, `apps/maux/a2xterm_core.h`) and fixed 8x13 metrics
+(ascent 10), loading `fixed` with `OpenFont` only — no
+`GetKeyboardMapping`, no `QueryFont`. `-q` restores the legacy live
+queries (`x11_keyboard_map` + `x11_fixed_font`) for non-evdev servers;
+the A2-1013 narrowed query stays the `-q` path. This supersedes the
+A2-1013 rejected-row below: the owner accepted the evdev default with
+the explicit `-q` escape hatch (P2.5b).
+
+Matched measurements at base `11488f5` (same harnesses before/after;
+before = `-q`/legacy path):
+
+| Harness | Metric | Before | After (default) | Delta |
+|---|---|---:|---:|---:|
+| HOST mock probe, setup reply → MapWindow inclusive (`scripts/a2xterm-host/test.py`) | Startup wire bytes | 1,572 (req 200 + reply 1,372) | 224 (req 128 + setup reply 96) | −85.8% |
+| Keyboard wire bench, keycodes 8..255, 7 keysyms/code (`scripts/test-x11-startup-bench.sh` vs `scripts/test-x11-fast-startup-bench.sh`) | Query wire bytes | 3,680 | 0 | −100% |
+| Same benches, mos-sim `--cmos --cycles` | Cycles | 1,027,728 | 48,353 (table build) | −95.3% |
+
+Pipelined `--netgw` default: `-max-credit` defaults to 8
+(`cmd/a2netgw`) and the guest `reply_window` defaults to 8
+(`sdk/maux/common/net.c`); `A2_NETGW_CREDITS` / `NET_REPLY_WINDOW`
+explicit overrides and the on-timeout fallback to a 1-byte window stay
+intact. HOST-only: loopback Go tests + `scripts/test-net-window.sh`.
 
 ## Maintenance Rule
 - Whenever a new task achieves a verified **≥15% cycle/latency win, ≥2× throughput win, or material stack/headroom win**, add a one-line row to the Proven table (with task ID and measured delta).

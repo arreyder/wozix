@@ -21,6 +21,9 @@ func TestParseOptionsDefaults(t *testing.T) {
 	if o.idle != 120*time.Second {
 		t.Fatalf("default idle = %v", o.idle)
 	}
+	if o.maxCredit != 8 {
+		t.Fatalf("default max-credit = %d, want 8 (A2-1047 pipelined default)", o.maxCredit)
+	}
 	if o.stdio || o.verbose || o.device != "" || o.cfgPath != "" || o.caPath != "" {
 		t.Fatal("unrelated options must stay at zero values")
 	}
