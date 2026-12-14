@@ -222,19 +222,36 @@ handler changed BANKSEL before the real bulk IRQ exit restored it.
 The fixture temporarily patches two bank operands and uses controlled
 substitutes for the ordinary Main IRQ work and the page-one gap.
 
-The Bank 58 window available to this transport is `$0200–$BFFF`,
-47.5 KiB before code and metadata. Near-full-bank storage also needs
-access to auxiliary zero page, stack or Language Card RAM, and an
-audit of the ALTZP, LC, vector and IRQ paths that access that space.
-The router and gateway experiments remain outside the production image.
+An isolated a2emu65 round trip reached both auxiliary D banks and the
+common LC area in four-byte slices while restoring Main's vectors, stack
+and mapping. The ordinary Bank 58 window is `$0200–$BFFF`, 47.5 KiB
+before code and metadata. The LC fixture establishes addressability.
+Production allocation and IRQ timing across the whole storage range
+still need qualification.
 
-| Minix lifecycle at `11488f5` | Cycles | SmartPort reads | SmartPort writes |
-| --- | ---: | ---: | ---: |
-| `/tmp/a21042` | 10,692,219 | 172 | 28 |
-| `/var/run/a21042` | 11,374,201 | 192 | 28 |
+An inline reservation subtracts one bank from the pool on both 61- and
+64-bank boots while preserving Bank 59 and 39 free process banks at
+the prompt. It leaves 71 B flat. Joining adjacent LSEG staging segments
+allows a Bank 58 payload within the eight-descriptor A2K1 header.
 
-The workstation simulator measured these commands from Return to the
-completion marker with PC profiling enabled and instantaneous media.
-Each run created a file, checked the readback, obtained file metadata,
-unlinked it and confirmed absence. A mounted tmpfs was unavailable for
-the after measurements.
+The bootable integration fixture preserves 181 B below the Bank 59
+boundary and retains the three root zone slots. It reserves one
+512-byte file slot per directory. References `$10–$17` let the fixture
+use the direct kernel's file operations. The high-bit reference trial
+could create with zero device writes, but failed the readback workload.
+Fixture pathname routing, extent allocation and mode/ownership
+enforcement are incomplete.
+
+| Lifecycle | Minix cycles | Fixture cycles | SmartPort reads (Minix / fixture) | SmartPort writes (Minix / fixture) | Lookup-dirty sets (Minix / fixture) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `/tmp/a21042` | 11,259,262 | 9,521,420 | 178 / 94 | 28 / 0 | 14 / 0 |
+| `/var/run/a21042` | 12,060,270 | 9,967,524 | 200 / 94 | 28 / 0 | 14 / 0 |
+
+The workstation simulator measured identical command sequences from
+Return to the completion marker with PC profiling enabled and
+instantaneous media. Each run created a file, checked readback, obtained
+file metadata, listed the containing directory, unlinked the file and
+confirmed absence. A Bank 59 write watch counted nonzero dirty-flag
+writes in the same window. The fixture kernel was repacked with an
+extra segment. The evidence covers this workload in the isolated
+fixture. The production image still uses Minix for both directories.
