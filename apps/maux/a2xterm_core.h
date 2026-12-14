@@ -78,85 +78,54 @@ static void xt_feed(struct xt_grid *g,unsigned char c) {
 #define XT_CELL_W 8
 #define XT_CELL_H 13
 #define XT_FONT_ASCENT 10
-struct xt_key_entry { unsigned char code; uint16_t lo, hi; };
-static const struct xt_key_entry xt_builtin_entries[] = {
-    {9,0xff1b,0xff1b},
-    {10,'1','!'},
-    {11,'2','@'},
-    {12,'3','#'},
-    {13,'4','$'},
-    {14,'5','%'},
-    {15,'6','^'},
-    {16,'7','&'},
-    {17,'8','*'},
-    {18,'9','('},
-    {19,'0',')'},
-    {20,'-','_'},
-    {21,'=','+'},
-    {22,0xff08,0xff08},
-    {23,0xff09,0xff09},
-    {24,'q','Q'},
-    {25,'w','W'},
-    {26,'e','E'},
-    {27,'r','R'},
-    {28,'t','T'},
-    {29,'y','Y'},
-    {30,'u','U'},
-    {31,'i','I'},
-    {32,'o','O'},
-    {33,'p','P'},
-    {34,'[','{'},
-    {35,']','}'},
-    {36,0xff0d,0xff0d},
-    {38,'a','A'},
-    {39,'s','S'},
-    {40,'d','D'},
-    {41,'f','F'},
-    {42,'g','G'},
-    {43,'h','H'},
-    {44,'j','J'},
-    {45,'k','K'},
-    {46,'l','L'},
-    {47,';',':'},
-    {48,'\'','"'},
-    {49,'`','~'},
-    {51,'\\','|'},
-    {52,'z','Z'},
-    {53,'x','X'},
-    {54,'c','C'},
-    {55,'v','V'},
-    {56,'b','B'},
-    {57,'n','N'},
-    {58,'m','M'},
-    {59,',','<'},
-    {60,'.','>'},
-    {61,'/','?'},
-    {65,' ',' '},
-    {110,0xff50,0xff50},
-    {111,0xff52,0xff52},
-    {112,0xff55,0xff55},
-    {113,0xff51,0xff51},
-    {114,0xff53,0xff53},
-    {115,0xff57,0xff57},
-    {116,0xff54,0xff54},
-    {117,0xff56,0xff56},
-    {119,0xff63,0xff63},
+/* Packed 5 B/entry (code, lo16 LE, hi16 LE): struct entries plus
+ * inlined puts cost ~900 B of .text/.rodata, which shrank a2xterm's
+ * check-tool-stack room below its main frame (A2-1047). Packed bytes
+ * plus a plain zero loop keep the table build near 350 B total. */
+static const unsigned char xt_builtin_data[] = {
+    9,27,255,27,255,10,49,0,33,0,
+    11,50,0,64,0,12,51,0,35,0,
+    13,52,0,36,0,14,53,0,37,0,
+    15,54,0,94,0,16,55,0,38,0,
+    17,56,0,42,0,18,57,0,40,0,
+    19,48,0,41,0,20,45,0,95,0,
+    21,61,0,43,0,22,8,255,8,255,
+    23,9,255,9,255,24,113,0,81,0,
+    25,119,0,87,0,26,101,0,69,0,
+    27,114,0,82,0,28,116,0,84,0,
+    29,121,0,89,0,30,117,0,85,0,
+    31,105,0,73,0,32,111,0,79,0,
+    33,112,0,80,0,34,91,0,123,0,
+    35,93,0,125,0,36,13,255,13,255,
+    38,97,0,65,0,39,115,0,83,0,
+    40,100,0,68,0,41,102,0,70,0,
+    42,103,0,71,0,43,104,0,72,0,
+    44,106,0,74,0,45,107,0,75,0,
+    46,108,0,76,0,47,59,0,58,0,
+    48,39,0,34,0,49,96,0,126,0,
+    51,92,0,124,0,52,122,0,90,0,
+    53,120,0,88,0,54,99,0,67,0,
+    55,118,0,86,0,56,98,0,66,0,
+    57,110,0,78,0,58,109,0,77,0,
+    59,44,0,60,0,60,46,0,62,0,
+    61,47,0,63,0,65,32,0,32,0,
+    111,82,255,82,255,112,85,255,85,255,
+    113,81,255,81,255,114,83,255,83,255,
+    116,84,255,84,255,117,86,255,86,255,
 };
 #if defined(__GNUC__) || defined(__clang__)
 #define XT_NOINLINE __attribute__((noinline))
 #else
 #define XT_NOINLINE
 #endif
-/* noinline + table walk: inlining/unrolling ~70 constant key puts into
- * main grew a2xterm .text ~900 B and broke check-tool-stack room. */
 static XT_NOINLINE void xt_builtin_keymap(uint16_t map[256][2]) {
-    const struct xt_key_entry *p;
-    memset(map, 0, 256u * 2u * sizeof(uint16_t));
-    for (p = xt_builtin_entries;
-         p < xt_builtin_entries + sizeof(xt_builtin_entries) / sizeof(xt_builtin_entries[0]);
-         p++) {
-        map[p->code][0] = p->lo;
-        map[p->code][1] = p->hi;
+    const unsigned char *p;
+    unsigned i;
+    for (i = 0; i < 256; i++)
+        map[i][0] = map[i][1] = 0;
+    for (p = xt_builtin_data; p < xt_builtin_data + sizeof xt_builtin_data; p += 5) {
+        map[p[0]][0] = (uint16_t)(p[1] | (p[2] << 8));
+        map[p[0]][1] = (uint16_t)(p[3] | (p[4] << 8));
     }
 }
 /* Translate one core keysym to terminal input. Zero means no input. */
