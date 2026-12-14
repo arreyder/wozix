@@ -52,6 +52,7 @@
 | **Check the low zone byte before comparing the full cache key** | The linked image added 121 B and left 340 B below the Bank 59 boundary. Ordinary hits ranged from a 4.65% regression to a 6.08% gain. Collisions regressed. | A2-1039 (HOST linked profiles) |
 | **Outline cache refill while retaining the victim index** | Ordinary hits saved over 15%, but linking added 221 B and left 240 B of Bank 59 headroom. Carrying the slot pointer through refill removed the repeated index-to-address calculations and brought the linked image below the base size. | A2-1039 (HOST linked profiles) |
 | **Mirror scheduler readiness in a flat PID bitmap** | A six-byte bitmap reuses the existing poll masks. The fixture-seeded lookup saved 20.88–31.94% and left 69 B flat below `PT_HOLD`. That leaves 6 B for lifecycle code within the 63 B floor. The lookup fixture excludes bitmap maintenance. The existing `LSEG2` call path cannot serve the tick-context writers. | A2-1039 (HOST linked profiles and writer audit) |
+| **Operand-unrolled `bulkio.s` copy loop** | The A2-1033 `_shape` hotspot is 3,267 single-page copies of 91–102 B average (the page-advance `inc` count equals the call count in all five windows). A ×4/×8 self-modified `lda/sta abs,x` unroll needs 16–32 extra operand stores (~64–128 cycles) and 8–16 operand increments per page, so the 12.25–12.75 cyc/B steady state is largely eaten by per-call patching: modeled ≈ 7–12% for the observed sizes (a regression below ~32 B), below the 15% bar. The 256-B LC page cannot hold even the ×4 body without relocating the pre-flip callers, and `LSEG2` is ABI-floor reserved. | A2-1057 (measured 15.0 cyc/B + ~177 cycles/call baseline with `scripts/bench-bulkio-copy.py`; A2-1033 `ranked`/`annotated` windows) |
 
 The A2-1033 `mx_cache_fetch` hotspot is a slot search. Cache hits return a
 pointer and misses refill through the block-read hooks. Neither path
@@ -470,3 +471,23 @@ maintenance at the six `K_WAIT_SHD` writers is roughly +100 B against
 ≥100 B flat reclaim lands; the `K_BLK_N` counter is the self-healing
 subset that fits today. Future candidate with the same shape:
 `CWD_PTR_FOR` (64-byte stride loop) if its X-clobber contract allows.
+### A2-1057 bulk copy hotspot: measured, not retained (HOST, agent-8)
+
+A2-1033's top hotspot `lc.main:_shape` is the A2-1003 bulk copy
+engine (`os/maux/direct/bulkio.s` copy:), not console rendering.
+`scripts/bench-bulkio-copy.py` builds the real page from two git
+revisions, assembles a fixed-address `a2emu65` driver, and measures
+one copy per case with byte-exact `--dump` oracles (2× byte-identical
+profiles). The measured baseline is ~15.0 cycles/byte plus ~177
+cycles/call, matching the MAME trace (413,665 B in 4,035 calls in
+window 0, 91–102 B average in all five windows, and the page-advance
+`inc` count equals the call count everywhere: no multi-page traffic).
+
+Candidate A (copyin-style ×4, one shared Y index + four operand
+pairs) steadies at 12.75 cyc/B but pays 16 operand stores (~64 cycles)
+and 8 operand increments (48 cycles) per call; modeled against the
+measured baseline it lands ≈ 9% at 100 B, ≈ 12% at 255 B and a
+regression under ~32 B. The ×8 variant doubles the patch cost and
+does not fit the 256-byte LC page (nor the LSEG2 249-B ABI floor).
+The baseline microbench and per-case table are retained under
+`internal-logs/`; no production code changed.
