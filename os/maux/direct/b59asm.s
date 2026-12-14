@@ -339,3 +339,80 @@ mx_namecpy:
         sta     ($02),y
         tya
         rts
+
+; void mx_zero(uint8_t *p, unsigned from, unsigned to)
+; p: rc2:rc3, from: A:X, to: rc4:rc5. Keep the 128-byte interrupt gaps
+; from minix_ro.c (MX_GAP_BYTES). mx_irq_gap preserves the rc registers.
+        .section .text.mx_zero,"ax",@progbits
+        .globl  mx_zero
+mx_zero:
+        sta     $06
+        stx     $07
+        lda     $04
+        sec
+        sbc     $06
+        sta     $04
+        lda     $05
+        sbc     $07
+        bcc     .Lzero_done
+        sta     $05
+        ora     $04
+        beq     .Lzero_done
+
+        lda     $06
+        clc
+        adc     $02
+        sta     $02
+        lda     $07
+        adc     $03
+        sta     $03
+.Lzero_chunk:
+        jsr     mx_irq_gap
+        ldy     #128
+        lda     $05
+        bne     .Lzero_full
+        lda     $04
+        bmi     .Lzero_full
+        tay
+.Lzero_full:
+        sty     $06
+        tya
+        and     #7
+        tax
+        lda     #0
+        cpx     #0
+        beq     .Lzero_groups
+.Lzero_tail:
+        dey
+        sta     ($02),y
+        dex
+        bne     .Lzero_tail
+.Lzero_groups:
+        cpy     #0
+        beq     .Lzero_advance
+.Lzero_group:
+        .rept 8
+        dey
+        sta     ($02),y
+        .endr
+        cpy     #0
+        bne     .Lzero_group
+.Lzero_advance:
+        lda     $04
+        sec
+        sbc     $06
+        sta     $04
+        bcs     .Lzero_left
+        dec     $05
+.Lzero_left:
+        ora     $05
+        beq     .Lzero_done
+        lda     $02
+        clc
+        adc     $06
+        sta     $02
+        bcc     .Lzero_chunk
+        inc     $03
+        bra     .Lzero_chunk
+.Lzero_done:
+        rts

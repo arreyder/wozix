@@ -29,6 +29,8 @@
 | 21 | **Tableless reflected CCITT byte fold in `ppp_fcs16` (ASM)** | A2-1027 HOST (mos-sim, real sources) **57.5–58.5%** fewer cycles at 64/256/576 B (35.7% at 1 B); `ppp_fcs16` **+13 B**. | `os/maux/netd/checksum65.s` (`pppnetd`). | No table: `d = lo^byte; d ^= d<<4`. Exhaustive 65,536-state test. |
 | 22 | **CCITT byte fold in ASM: `slip_crc16` and SDK `crc16()`** (replaces the C fold) | A2-1030 HOST mos-sim vs the C fold: `slip_crc16` **48–50%** fewer cycles at 64–576 B (16% at 1 B); `crc16()` (`-Os`) **41–42%** at 64–204 B (32% at 12 B). `netd.bin` +10 B; net tools **−90 to −142 B**. | `os/maux/netd/checksum65.s` (`netd`), `sdk/maux/llvm-mos/crc16.s` (libmaux; cc65 keeps the C). | Declare asm helpers `__attribute__((leaf))`. Without it LLVM-MOS assumes a call-back, moves callers' frames off the static stack, and `netd` lost 574 B of heap. |
 | 23 | **One section per asm function** | A2-1030: `netd.bin` **−79 B** (unused `ppp_fcs16` dropped). | `os/maux/netd/checksum65.s` | `.section .text.<fn>,"ax",@progbits` so `--gc-sections` can work. |
+| 24 | **Indexed eight-store clear with bounded interrupt gaps** | A2-1037 HOST `mx_zero`: **79.66–80.90%** fewer cycles for 64–256 B tails and **81.07%** for a full 1 KiB zone. Bank 59 reclaimed **72 B** after linking. | Direct Minix Bank 59. | Clear only the requested interval and keep the interrupt gap before each group of up to 128 B. |
+| 25 | **Consume a validated raw frame in place** | A2-1037 HOST `netd`: **56.58–84.77%** fewer cycles for 64–256 B receive calls that produce no reply. ICMP echo calls saved **6.44–7.38%** with modeled transmit. The linked binary shrank by **265 B**. | Raw IPv4 receive in `netd`. | Borrow the framer's buffer only until the next byte is fed to it. Keep a separate output buffer for decompression and replies. |
 
 ## Rejected / Dead-End Optimizations (Do Not Retry Without New Evidence)
 
@@ -43,6 +45,14 @@
 | **6-byte free-PID bitmap / `K_STATE_SHD` to speed spawn** | The kernel has no free-slot scan: PID is the bank number, popped from `PRC_FREE_LIST` in O(1). The A2-1009 29.9x figure measured a synthetic loop. | A2-1018 (source audit) |
 | **Reclaim flat into LC bank 2 `$D400-$DFFF`** | That range is `KSEG` (1 B spare). Bank 2 has only `LSEG2`'s 249 B, which the ABI gate reserves. LC bank 1 is free but needs a second trampoline. | A2-1018 (built headroom) |
 | **Flat scheduler state column for the ready-queue pop** | The FIFO already supplies candidate PIDs. A fixture-seeded 49-byte state column skips the annex read and saves 22.95–34.73% across four matched `SCH_SWITCH` cases, but leaves only 36 B flat against the 63 B floor even before adding lifecycle writes. Existing indexed socket lookup stays at 126 cycles for an open socket. | A2-1032 (HOST profiling and linked ABI rejection) |
+| **Widen the W5100 burst from four to eight ways** | The linked driver grew by 166 B. With ring setup and pointer advancement included, 64 B bursts slowed by 1.31–1.47% and 128–256 B improved by only 1.28–2.23%. The device model passed the same 126,351 checks, including ring wrap, slot patching and IRQ contention. | A2-1037 (HOST profiles and device oracle) |
+
+The A2-1033 `mx_cache_fetch` hotspot is a slot search. Cache hits return a
+pointer and misses refill through the block-read hooks. Neither path
+contains a fixed-address RAM copy. The Bank 59 copy helper also accepts
+arbitrary offsets and lengths, with callers bounding their interrupt gaps.
+The A2-1037 clear targets the separate zone initialization and truncate
+paths, using the same interval and interrupt cadence as the C reference.
 
 
 A2-1006 replayed real Bank-59 SmartPort read traces through a hypothetical

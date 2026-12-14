@@ -12,6 +12,7 @@
 int mx_count_free(void *fs, uint32_t map_zone0, uint32_t nbits, uint32_t *out);
 int mx_dirfind(const uint8_t *zone, unsigned first, unsigned end, const uint8_t *name, uint8_t nlen);
 uint8_t mx_namecpy(char *dst, const uint8_t *src);
+void mx_zero(uint8_t *p, unsigned from, unsigned to);
 
 static uint32_t rng = 0x2468ACE1u;
 static uint8_t rnd(void)
@@ -38,6 +39,31 @@ const uint8_t *mx_cache_get(void *fs, uint32_t zone)
     return bitmap + (zone - ZONE0) * 1024u;
 }
 void mx_irq_gap(void) { gaps++; }
+
+static void test_zero(void)
+{
+    static const unsigned bounds[][2] = {
+        {0, 0}, {65, 64}, {63, 64}, {31, 95}, {896, 1024},
+        {895, 1024}, {29, 285}, {1011, 1024}, {0, 1024}
+    };
+    unsigned i;
+
+    for (i = 0; i < sizeof bounds / sizeof *bounds; ++i) {
+        unsigned from = bounds[i][0], to = bounds[i][1];
+        unsigned size = to > from ? to - from : 0;
+        unsigned off;
+
+        memset(bitmap, 0xA5, sizeof zone + 2);
+        gaps = 0;
+        mx_zero(bitmap + 1, from, to);
+        CHECK(gaps == (size + 127u) / 128u, "zero [%u,%u) opened %u gaps", from, to, gaps);
+        CHECK(bitmap[0] == 0xA5 && bitmap[sizeof zone + 1] == 0xA5,
+              "zero [%u,%u) clobbered a guard byte", from, to);
+        for (off = 0; off < sizeof zone; ++off)
+            CHECK(bitmap[off + 1] == (off >= from && off < to ? 0 : 0xA5),
+                  "zero [%u,%u) mismatch at %u", from, to, off);
+    }
+}
 
 /* bits 1..nbits, one at a time */
 static uint32_t ref_count_free(uint32_t nbits)
@@ -158,6 +184,7 @@ static void test_namecpy(void)
 
 int main(void)
 {
+    test_zero();
     test_count_free();
     test_dirfind();
     test_namecpy();

@@ -326,12 +326,13 @@ static void service(int tx_dev, unsigned char type, const unsigned char *body, i
     if (type == SLIP_T_IPV4 || type == SLIP_T_COMPRESSED_TCP ||
         type == SLIP_T_UNCOMPRESSED_TCP) {
         static unsigned char obody[NETD_FRAME_MAX];
+        const unsigned char *packet = body;
         int plen = blen;
         nstat.rx_packets++;
         nstat.rx_bytes += (unsigned long)blen;
-        if (type == SLIP_T_IPV4) {
-            memcpy(pkt, body, (size_t)blen);
-        } else {
+        /* The framer keeps body intact until the next slip_rx_byte().
+         * transmit() can refill input, but does not feed the framer. */
+        if (type != SLIP_T_IPV4) {
             int rc;
             if (type == SLIP_T_UNCOMPRESSED_TCP)
                 nstat.vj_uncompressed++;
@@ -344,10 +345,11 @@ static void service(int tx_dev, unsigned char type, const unsigned char *body, i
             }
             if (rc < 0)
                 return;
+            packet = pkt;
             plen = rc;
         }
-        tap_write(0, pkt, plen);
-        reply = ip4_handle(&ip, pkt, plen, obody, sizeof obody);
+        tap_write(0, packet, plen);
+        reply = ip4_handle(&ip, packet, plen, obody, sizeof obody);
         if (reply > 0) {
             int olen = 0;
             olen = slip_encode(SLIP_T_IPV4, obody, reply, fbuf, sizeof fbuf);
