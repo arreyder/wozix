@@ -1,0 +1,76 @@
+# `maux` Proven Optimization Playbook (Living Reference)
+
+> **Purpose:** Codify every optimization pattern that has produced a verified, high-impact win on `maux` (1.023 MHz 65C02 + RamWorks + SmartPort + Uthernet II/CoGS) so every new or refactored tool, daemon, driver, or kernel path reuses them by default instead of rediscovering them.
+
+## Proven High-Payoff Patterns
+
+| # | Pattern | Measured Win | Where Applied | Where to Reuse |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | **`maux_spawn()` instead of `fork()`+`execv()`** | Cut `a2xterm` longest IRQ-masked stall **1.33 s → 25 ms** (`A2-956`) | `a2xterm`, `msh` | Any tool/daemon launching child processes without needing COW/post-fork state (avoids 64 KB bank copy). |
+| 2 | **Kernel-managed direct sockets (`ksock_*`) + `netd` fallback** | **6.5×** raw throughput (`48.2 / 47.8 KB/s` vs `7.3 / 7.9 KB/s`, `A2-982`); **`httpd` ~17× faster** (`6.66` vs `0.40 KB/s`, `A2-989`) | `w5100.drv`, `cogs.drv`, `httpd`, `httpget`/`nc` (`A2-992`) | Every TCP/UDP client & server (`gopherd`, `inetd`, future SSH/telemetry/tools); keep `netd` for DNS/DHCP/serial fallback. |
+| 3 | **`poll()` + `O_NONBLOCK` + `slab.h` fixed-block pools** | **0 per-request heap allocs**, **183–282 cyc** LLVM alloc (`A2-979`), 240-req 24/7 churn PASS (`A2-984`) | `httpd`, `sdk/maux` (`slab.h`) | Any 24/7 daemon, multi-connection server, or future thread stack/TCB pool inside a 46 KB user bank. |
+| 4 | **`tinyfmt` / direct integer formatters instead of `snprintf`/`printf`** | Cut `httpd /metrics` **674k → 126k cyc** (`A2-956`), trimmed `pppnetd`/`iotop`/daemon stack frames (`A2-979`, `A2-985`) | `httpd`, `tinyfmt.h`, `pppnetd` | Every hot loop, status/metrics formatter, and stack-constrained daemon (keeps 0 `KNOWN-OVER` under `check-tool-stack.py`). |
+| 5 | **4×–8× unrolled 65C02 ASM auto-increment I/O & copy loops** | **`94.2 KB/s` PHYSICAL** W5100 UDP burst (`A2-950`); **11.5 cyc/B** `cogs.drv` (`A2-949`); 4× `COPYIN_LC` (`A2-909`) | `w5100.drv`, `cogs.drv`, `COPYIN_LC` | Bulk hardware MMIO transfers, bank-to-bank/bank-to-main copies, SmartPort & Ethernet burst paths (keep IRQs enabled across bounded windows when SSC is active). |
+| 6 | **Batched IPC / X11 / syscall framing** | `a2xterm` setup **61 → 14 writes**, keystroke **3 → 1** (`A2-956`), X11 keymap READs **2,196 → 100** (**−38.6%** cycles, `A2-990`) | `a2xterm`, `httpd` (status syscalls `50 → 2`) | Any protocol client/server or TUI/X11 tool doing many tiny `read()`/`write()` syscalls; buffer into one syscall per frame/burst. |
+| 7 | **Byte-wise lookup-table CRC / checksums** | `net.c` CRC **64k → 15.5k cyc** (`A2-956`) | `sdk/maux/common/net.c`, `a2pxe` | Any wire protocol, framing, or storage checksum running on 1 MHz 65C02 (avoid bit-at-a-time loops). |
+| 8 | **Small FIFO path / inode caches with explicit dirty invalidation** | **−40.5%** `stat`/`open`/`close` cycles & **−75.2%** SmartPort reads (`A2-951`/`A2-953`/`A2-988`) | Bank-59 VFS (`a2-951`), direct Minix (`a2-988`) | Repeated metadata/path/inode lookups; always benchmark with a bypass path for large sequential reads (96 KB/s SmartPort can beat 2-copy bank hits). |
+| 9 | **Lightweight allocator fast-paths & union-shared buffers** | `msh` `free`/`msh_blk_ok` **−33.2% to −72.8%** cycles + `msh.bin` −323 B (`A2-983`); `pppnetd` union sharing +735 B stack spare (`A2-979`/`A2-983`) | `msh`, `pppnetd`, `netd` | High-churn shell/parser allocators and mutually exclusive scratch buffers in tight 2 KB software stacks. |
+| 10 | **16-bit target hygiene (`uint16_t` ports, bounded `int`)** | Eliminated silent `>32767` signed port wrap in `httpd`/`httpget` (`A2-971`/`A2-989`/`A2-992`) | `httpd`, `httpget`, `nc` | Every network port, block number (`uint32_t`), and X11/protocol ID (`uint32_t`) — never `atoi()` into signed 16-bit `int` for ports or IDs. |
+| 11 | **256-byte page-aligned lookup tables** *(65C02 discipline)* | Eliminates `+1` cycle page-crossing penalty on `LDA table,X` / `,Y` in tight loops | CRC/checksum/scanline tables | Any hot 256-byte lookup table in `w5100.drv`, `cogs.drv`, `net.c`, `tinyfmt`, or TUI/graphics code (align to 256 B in linker/ASM). |
+| 12 | **Dirty-cell / frame-coherence diffing for TUI & X11** *(65C02 discipline)* | Avoids redrawing unchanged 80×24 cells/rows across frames | `a2xterm` row batching (`A2-993`) | `top`, `sysmon`, `a2xterm`, `xsysmon`, and `tui.c` — diff against previous screen buffer and emit only changed runs. |
+| 13 | **Structure-of-Arrays (SoA) for hot tables** *(65C02 discipline)* | Replaces struct-offset math/pointer setup with single-instruction `lda field,x` | Kernel/table design | Scheduler process tables, `ksock_*` socket tables, FD tables, and allocator metadata (`<=256` entries). |
+| 14 | **Ready-bitmaps & generation counters (skip unnecessary work)** | Eliminates full-table scans and redundant bank/cache updates | VFS dirty flags | Scheduler ready-process bitmap, per-device pending-work flags, FD-table generation counters, and VFS dirty-block bitmaps. |
+| 15 | **Pipelined I/O + compute overlap** *(65C02 discipline)* | Hides peripheral/serial/SmartPort/W5100 wait latency behind useful CPU work | `a2flash` / `netd` candidates | Compute next-packet CRC, format next response chunk, or prepare next block while hardware/serial settles instead of busy-polling idle. |
+| 16 | **Fixed-address aligned RAM lanes** | A2-1011 HOST copy **26.77–31.87%** fewer cycles, BankCopy clear model **25.27–27.26%**. | Benchmark generator. | Use for disjoint, page-contained RAM at known addresses. The existing generic entry points still handle arbitrary pointers, counts and bank state. |
+| 17 | **Two 16-byte CRC-16/CCITT tables** | A2-1011 HOST **52.13–57.86%** fewer cycles, **95–97 B** linked against **275–301 B** for the standalone cc65 reference. | Benchmark generator. | Consider for fixed-size, size-constrained paths after measuring with the production compiler and linker. |
+
+## Rejected / Dead-End Optimizations (Do Not Retry Without New Evidence)
+
+| Attempt | Why It Failed / Was Rejected | Task / Evidence |
+| :--- | :--- | :--- |
+| **`--netgw` `reply_window > 1` on 6551 SSC** | Even without ProDOS, MAME 6551 overruns 1 byte on contiguous bursts at `window=2/8`; keep `window=1` on serial and use native W5100/W5500 (`ksock_*`) for speed. | `A2-927` (EMU FAIL) |
+| **Millisecond-scale `SEI` masked Ethernet bursts with active SSC** | At 115,200 baud (86.8 µs/byte), masking IRQs for a 64 B burst (~1.09 ms) drops 12–13 serial bytes; use IRQ-enabled bounded windows with deferred task preemption instead. | `peer-review-2026-12-13.md` |
+| **Blind `-Oz` sub-2 KiB micro-tweaks** | Closed (`N17`): hard floor is ≥2 KiB (≥4 ProDOS blocks) or genuine `$BE00`/stack headroom protection; `-Oz` can also spill >255 B soft-stack frames (`A2-896`). | `OWNER.md`, `A2-896` |
+| **Undocumented NMOS 6502 illegal opcodes** | Incompatible with our Enhanced Apple //e `W65C02S` target (where they are NOPs or different CMOS instructions); strictly banned. | `lest-tooling-ideas-2026-12-13.md` |
+| **Two-copy RamWorks cache hits at a 96 KB/s SmartPort target** | An isolated 512 B guest copy probe using the built primitives measured 7,071 cycles from the disk bounce buffer to Bank 59 and 14,035 cycles via a RamWorks bank and that same bounce buffer. The extra 6,964 cycles exceed the roughly 5,440 cycles available at 96,000 B/s and 1.0205 MHz, before cache lookup overhead. Reject this transport for the fast-device case. | A2-1006 (HOST copy microbenchmark) |
+| **Treat RAM-backed temporary paths as sufficient for a clean root after power loss** | A boot-to-prompt snapshot without shutdown had `s_state=0` and failed `a2minix fsck` on the clean-state check alone. The mount itself marks persistent root dirty. The clean-state policy needs a separate decision. | A2-1006 (HOST boot snapshot) |
+
+
+A2-1006 replayed real Bank-59 SmartPort read traces through a hypothetical
+second-level LRU. After a 128 KiB stream, the metadata trace missed 56 sectors
+with unconditional admission and zero when the 256 stream data sectors
+bypassed the cache. The result held at 95 and 128 slots. This measures policy
+only. Guest copy costs are recorded separately above.
+
+### A2-1011 fixed-size transfer experiments (HOST)
+
+The [generator](../../scripts/gen-microkernels.py) emits ca65 65SC02
+fixtures for 64, 128 and 256 bytes. Build the direct kernel at the pinned
+A2-1005 revision and run `python3 -B scripts/bench-microkernels.py build/microkernels`
+with that build's kernel, listing and binding. The harness rebuilds
+the baseline COPYIN and CRC from the pinned Git tree. It also emits
+sources, binaries, JSON PC profiles and a cycle/size table. All timed
+runs start with matched data, alignment and bank state. The harness
+checks CRC against Python's CCITT oracle, transfer bytes and guards
+against host expectations, and stack and softswitch state at exit.
+
+| Candidate | HOST disposition |
+|---|---|
+| Fixed-address SmartPort bounce and pipe payload legs | Measured **28.14–32.92%** and **27.56–32.76%** fewer cycles against built COPYOUT and paired COPYIN/COPYOUT respectively. The isolated legs omit firmware latency, pipe wrap, capacity, blocking, wakeups and scheduler/IRQ ownership. A 256 B pipe probe is two baseline calls per leg; the live ring holds at most 255 B. Keep these as measurements of payload legs only. |
+| 16-byte W5100 inner burst | The instruction model saves **19.16–21.44%** but grows by **73 B per direction**. RX uses a constant flat port and TX checks the ordered byte trace. An injected IRQ checks a register-neutral ISR during the burst. Actual slot patching, wrap, ownership, pointer restoration and command completion remain unqualified. Reject driver integration on this evidence. |
+| Full 512 B CRC tables | **91.47–92.91%** fewer cycles against the cc65 byte-fold reference. The linked fixture grows by **467–493 B** after alignment. Reject for constrained resident placement. The nibble variant uses 32 B of tables. The 256 B reference widens the upstream 8-bit count. |
+| Fused CRC and copy | **10.74–11.35%** fewer cycles than the same table CRC after a separate aligned copy. Reject below the 15% threshold. |
+| Device-wait overlap | Defer W5100 overlap until a fixture models completion and accounts for serialized indirect-pointer access. The SmartPort firmware call is synchronous and IRQ-masked, so the caller cannot run payload compute during it. Pipe back-pressure needs a wakeup/scheduler fixture. |
+
+The generated bank cases assume a controlled caller and fixed buffers.
+Their timing includes the baseline parameter setup and candidate calls.
+They carry no proof that a live SSC can tolerate their bank windows.
+No generated bytes enter flat RAM, LSEG, KSEG, CSEG or Bank 59 in the
+built system. Retain the benchmark generator and compact measured
+strategies for follow-up. All variants can be regenerated to reproduce
+the rejected results.
+
+## Maintenance Rule
+- Whenever a new task achieves a verified **≥15% cycle/latency win, ≥2× throughput win, or material stack/headroom win**, add a one-line row to the Proven table (with task ID and measured delta).
+- Whenever an optimization hypothesis is **disproven or rejected**, add a one-line row to the Rejected table so future agents never waste turns retrying dead ends.
+- Keep **correctness**, **binary-identity**, and **performance** checks separate, and compare performance against a freshly built reference revision.
