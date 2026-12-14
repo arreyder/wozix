@@ -192,6 +192,23 @@ not retained.
 |---|---|---|
 | Skip `GetKeyboardMapping` with a hard-coded evdev table (A2-1013) | Startup wire bytes would be 0, but keycode assignment is server-defined; a wrong table loses all input on non-evdev servers with no HOST way to distinguish | Not retained; narrowed query (above) halves bytes while staying server-driven |
 
+### A2-1029 / A2-1048 zero-page scalar promotions (HOST)
+
+Proven (material Bank 59 headroom): moving hot, never-address-taken
+scalars to `.zp.bss` takes `b59.bin` **-70 B** and Bank 59 free before
+`$BBD0` from **118 to 198 B** (10 ZP bytes, `$A0-$A9`; the image and
+the 10 B of bss both shrink). `msh` -91 B (8 ZP B), `httpd` -47 B,
+`netd` -22 B (4 ZP B). Cycles are flat (within 1% on whole-card runs):
+this is a size technique.
+
+Traps:
+
+| Trap | Note |
+|---|---|
+| Promoting a scalar in a shared SDK file (`net.c`) | Programs with few references can grow: `host` +11, `logger` +10, `ping` +12 B, against 20-50 B saved in most other net tools. `a2zp-advisor.py` scores one ELF at a time, so check every binary that links the file. |
+| Bank 59 ZP at `$60` | SmartPort clobbers `$60-$9F` there; `b59.ld` starts at `$A0`. A process's `$60+` is in its own aux ZP. |
+| Blaming a serial-gateway gate failure on a ZP promotion | A2-1029 suspected the `net.c` promotions. The `httpget`/no-chip and `httpd`/nodev checks then passed 40/40 each on both builds. Measure base and head failure rates before reverting. |
+
 ## Maintenance Rule
 - Whenever a new task achieves a verified **≥15% cycle/latency win, ≥2× throughput win, or material stack/headroom win**, add a one-line row to the Proven table (with task ID and measured delta).
 - Whenever an optimization hypothesis is **disproven or rejected**, add a one-line row to the Rejected table so future agents never waste turns retrying dead ends.
