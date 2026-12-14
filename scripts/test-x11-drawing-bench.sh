@@ -12,6 +12,11 @@ files=(apps/maux/a2xterm.c apps/maux/a2xterm_core.h
        os/maux/x11/x11_client.c os/maux/x11/x11_client.h
        os/maux/x11/x11_proto.c os/maux/x11/x11_proto.h)
 DEFS=()
+# crc16() is in assembly since A2-1030; an older baseline ref has no such file.
+asm=sdk/maux/llvm-mos/crc16.s
+if [ "$#" -eq 0 ] || { [ "$#" -eq 1 ] && git cat-file -e "$1:$asm" 2>/dev/null; }; then
+    files+=("$asm")
+fi
 if [ "$#" -eq 1 ]; then
     DEFS+=(-DDRAW_BENCH_ANY)
     git archive "$1" "${files[@]}" | tar -x -C "$W"
@@ -38,7 +43,8 @@ p.write_text('unsigned char bench_status(void);\nvoid bench_put(unsigned char);\
 PY
 "$L/mos-sim-clang" -mcpu=mos65c02 -Os "${DEFS[@]}" -I "$W" -I sdk/maux/include \
     -o "$W/draw" scripts/a2xterm-host/drawing-bench.c \
-    "$W/os/maux/x11/x11_client.c" "$W/os/maux/x11/x11_proto.c"
+    "$W/os/maux/x11/x11_client.c" "$W/os/maux/x11/x11_proto.c" \
+    $([ -f "$W/$asm" ] && printf %s "$W/$asm")
 for mode in e d; do
     result=$(printf '%s' "$mode" | "$L/mos-sim" --cmos --cycles "$W/draw" 2>&1) || {
         printf '%s\n' "$result" >&2
