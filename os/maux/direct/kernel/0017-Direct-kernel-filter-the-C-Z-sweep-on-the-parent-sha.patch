@@ -31,6 +31,3 @@ index ee55957..99a96be 100644
              jsr   PCB_PTR_FOR
              phx
              stz   BANKSEL
--- 
-2.53.0
-
