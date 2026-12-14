@@ -362,3 +362,37 @@ Minix image; on the workstation card `/tmp` is Bank 58 RAM, so the
 stamp never reached the image. The stamp now lives at `/root/stamp`.
 Same rule as the two entries above: fixtures that need Minix
 persistence must not use `/tmp` or `/var/run` on the tmpfs card.
+
+### A2-1053 unified card: tmpfs + a2xterm + ZP promotions + lss_crc_update (HOST, agent-7)
+
+One clean HOST card built from the MAME-qualified Bank-58 tmpfs base
+(`a2-1042` @ `5034e63`) by cherry-picking the three verified branches
+(A2-1047 a2xterm/netgw, A2-1048 zero-page promotions, A2-1050
+`lss_crc_update`). The earlier A2-1027/A2-1030 CRC commits were
+already patch-identical in the base; the only merge resolutions were
+the A2-1029 `parms` promotion on the tmpfs-aware `pdos.c` and playbook
+row numbers. No production code was re-authored.
+
+| Metric | Base `5034e63` | Unified | Delta |
+|---|---:|---:|---:|
+| Bank 59 free below `$BBD0` (tmpfs/workstation, `__heap_start`) | 172 B (`$BB24`) | **254 B (`$BAD2`)** | **+82 B** |
+| `b59.bin` (tmpfs) | 42,925 B | 42,853 B | −72 B |
+| `msh.bin` | 46,128 B | 46,037 B | −91 B |
+| `netd.bin` | 30,184 B | 30,158 B | −26 B |
+| `httpd.bin` | 36,370 B | 36,455 B | +85 B |
+| `a2xterm.bin` | 36,445 B | 36,590 B | +145 B |
+
+`httpd` +85 B = the A2-1029 ZP promotion (−47 B, reproduced exactly by
+reverting only that hunk) plus the A2-1047 `reply_window = 8` default
+(+132 B in `exchange`; base + ZP-only and ZP + window-1 rebuilds
+isolate the split, so LLVM-MOS `-Os` codegen is sensitive to the
+window constant). `a2xterm` +145 B is the builtin evdev keymap from
+A2-1047. Every card still passes `check-tool-stack.py` (107 tools,
+0 `KNOWN-OVER`).
+
+The `b59.ld` zero-page region moves `$60-$9F` to `$A0-$FE` (outside
+the SmartPort clobber zone) and `.zp.bss` holds the 10 promoted bytes.
+`lss_crc_update` re-measured on the unified tree: 23,121→11,181 /
+88,735→44,200 / 199,262→96,372 cycles at 64/256/576 B (CRCs
+identical; `$29B1` check value). All 7 HOST gates pass; `ws.hdv`
+`9d914a3d…` (2× bit-identical); ProDOS/hosted pins unchanged.
