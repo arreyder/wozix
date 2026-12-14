@@ -84,11 +84,13 @@ static void xt_key_put(uint16_t map[256][2], unsigned code,
     map[code][1] = (uint16_t)hi;
 }
 static void xt_builtin_keymap(uint16_t map[256][2]) {
-    static const char top[] = "qwertyuiop";
-    static const char mid[] = "asdfghjkl";
-    static const char bot[] = "zxcvbnm";
-    static const char dig[] = "1234567890";
-    static const char shd[] = "!@#$%^&*()";
+    /* String literals (not local arrays): keeps LLVM-MOS from copying
+     * them onto main's soft stack (A2-1047 check-tool-stack). */
+    const char *top = "qwertyuiop";
+    const char *mid = "asdfghjkl";
+    const char *bot = "zxcvbnm";
+    const char *dig = "1234567890";
+    const char *shd = "!@#$%^&*()";
     unsigned i;
     memset(map, 0, 256u * 2u * sizeof(uint16_t));
     xt_key_put(map, 9, 0xff1b, 0xff1b);       /* Escape */
