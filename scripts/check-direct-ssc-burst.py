@@ -81,7 +81,10 @@ def run(work, card, stats, tmp, name, delay, posture, baud=9600, size=16):
     is_ppp = name == 'ppp'
     payload = b''.join(ppp(i) if is_ppp else slip(i, size) for i in ids)
     (tmp / 'rx').write_bytes(payload)
-    cmd = ('pppnetd -t -n 20' if is_ppp else 'netd -t -n 6')
+    # netd -n counts idle poll rounds; Minix stat writes used to stretch
+    # each round over the peer delay, but Bank 58 tmpfs writes are fast
+    # (A2-1044), so scale the rounds with the delay instead.
+    cmd = ('pppnetd -t -n 20' if is_ppp else f'netd -t -n {max(6, delay // 25000)}')
     if baud != 9600 or size != 16:
         cmd += f' -b {baud}'
     cmd += r' >/dev/null 2>&1; echo FI""NISH\r'

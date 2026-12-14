@@ -282,3 +282,18 @@ The early boot span that maps LC ROM uses the original Minix branch.
 The Bank 59 upcall reads the LC status before using the extended
 dispatch. With LC RAM active, the common bulk page occupies 255 B,
 COPYIN still ends at `$E0BD`, and Bank 59 leaves 172 B below `$BBD0`.
+
+### A2-1044 verification (HOST, agent-5)
+
+Re-ran all HOST gates on `f17860c`. Gates 4-6 and the tmpfs guest
+fixture passed as committed; the first unsandboxed run exposed one
+fixture coupling: `check-direct-ssc-burst.py` used `netd -t -n 6`, and
+netd counts idle poll rounds. Minix `/var/run` stat writes used to
+stretch each round past the simulated peer delay; Bank 58 tmpfs
+writes are fast, so at a 3,000,000-cycle delay netd exited after six
+rounds having taken only the first 50-52 wire bytes (parent `b5f7cef`
+passes the same fixture; `-n 60` restores 2943/2943 arrived, 60/60
+replies). The fixture now scales SLIP rounds with the delay
+(`max(6, delay // 25000)`); no production code changed. Lesson: any
+HOST fixture that leans on Minix write latency to stretch a daemon's
+idle rounds must be re-checked when a path moves to tmpfs.
