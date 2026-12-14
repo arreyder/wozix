@@ -196,3 +196,45 @@ not retained.
 - Whenever a new task achieves a verified **≥15% cycle/latency win, ≥2× throughput win, or material stack/headroom win**, add a one-line row to the Proven table (with task ID and measured delta).
 - Whenever an optimization hypothesis is **disproven or rejected**, add a one-line row to the Rejected table so future agents never waste turns retrying dead ends.
 - Keep **correctness**, **binary-identity**, and **performance** checks separate, and compare performance against a freshly built reference revision.
+
+### A2-1042 dedicated tmpfs placement trials (HOST)
+
+The A2-1039 base ends at `$B9CB` in Bank 59 and has 517 B free below
+`$BBD0`. Replaying A2-1022's narrow descriptor and fixture-unlink RPC
+leaves 108 B, 10 B short of the 118 B reserve. Routing the two pathname
+prefixes through the same parameter-copy design exceeds the boundary by
+32 B. Adding the normalized path payload increases the overrun to 78 B.
+
+A compact router ends at `$BB0A`, leaving 198 B. It uses a coarse Bank 59
+prefix check, leaves precise classification to Bank 58, and passes the
+original Main parameter-list address. The linked probe assumes a disjoint
+high-bit reference range and an available backend. Mount activation,
+reference allocation and pathname semantics remain unimplemented.
+
+The fast descriptor reader occupies the old COPYIN extension location.
+The 19-byte A2-1022 extension overflows the three current free bytes by
+16 B. A separate transport probe uses 255 B of the common bulk page
+with stock COPYIN. In a controlled `a2emu65 --profile` fixture it called
+Bank 58 from Bank 59, copied 16 B in each direction between Main and
+Bank 58, and restored Bank 59 selection and its Main hardware stack
+state. At 1,205 injection points, 522 delivered an IRQ. The injected
+handler changed BANKSEL before the real bulk IRQ exit restored it.
+The fixture temporarily patches two bank operands and uses controlled
+substitutes for the ordinary Main IRQ work and the page-one gap.
+
+The Bank 58 window available to this transport is `$0200–$BFFF`,
+47.5 KiB before code and metadata. Near-full-bank storage also needs
+access to auxiliary zero page, stack or Language Card RAM, and an
+audit of the ALTZP, LC, vector and IRQ paths that access that space.
+The router and gateway experiments remain outside the production image.
+
+| Minix lifecycle at `11488f5` | Cycles | SmartPort reads | SmartPort writes |
+| --- | ---: | ---: | ---: |
+| `/tmp/a21042` | 10,692,219 | 172 | 28 |
+| `/var/run/a21042` | 11,374,201 | 192 | 28 |
+
+The workstation simulator measured these commands from Return to the
+completion marker with PC profiling enabled and instantaneous media.
+Each run created a file, checked the readback, obtained file metadata,
+unlinked it and confirmed absence. A mounted tmpfs was unavailable for
+the after measurements.
