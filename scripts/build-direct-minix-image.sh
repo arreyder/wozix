@@ -96,8 +96,8 @@ echo "== COPYIN_LC =="
 # (A2-982): $E0C0-$E0FF, the socket driver ABI's page, is clear at every boot.
 cp "$O/copyin.lc" "$O/copyin.page"
 truncate -s 256 "$O/copyin.page"
-"$TC/ca65" --cpu 65C02 -I "$O" -o "$O/bulkio.o" os/maux/direct/bulkio.s
-"$TC/ld65" -C os/maux/direct/bulkio.cfg -o "$O/bulkio.lc" "$O/bulkio.o"
+"$TC/ca65" -g --cpu 65C02 -I "$O" -o "$O/bulkio.o" os/maux/direct/bulkio.s
+"$TC/ld65" -C os/maux/direct/bulkio.cfg -Ln "$O/bulkio.lbl" -o "$O/bulkio.lc" "$O/bulkio.o"
 cat "$O/bulkio.lc" >>"$O/copyin.page"
 truncate -s 512 "$O/copyin.page"
 
