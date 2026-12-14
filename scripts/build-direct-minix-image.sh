@@ -96,8 +96,13 @@ python3 -I scripts/direct-kbind.py "$K/build/MAUXPLAY.SYSTEM_Output.txt" "$O/kbi
 # staged at $0A00 by a segment of their own (A2-933; they were in the init segment's
 # text buffer until the BSS moved): __init copies them to the card first thing.
 echo "== COPYIN_LC =="
-"$TC/ca65" --cpu 65C02 -I "$O" -o "$O/copyin.o" os/maux/direct/copyin.s
-"$TC/ld65" -C os/maux/direct/copyin.cfg -o "$O/copyin.lc" "$O/copyin.o"
+# A2-1068: emit the exact LC-page labels (-g/-Ln) for both residents so a2prof
+# and a2trace-sym can attribute $E000-$E1FF to copyin.s/bulkio.s instead of the
+# stale cutseg.s labels the Merlin32 listing carries for the same window. The
+# flags are byte-neutral: copyin.lc/bulkio.lc/copyin.page/maux.a2k match the
+# no-label build byte-for-byte, and test-copyin.py runs the linked bytes.
+"$TC/ca65" -g --cpu 65C02 -I "$O" -o "$O/copyin.o" os/maux/direct/copyin.s
+"$TC/ld65" -C os/maux/direct/copyin.cfg -Ln "$O/copyin.lbl" -o "$O/copyin.lc" "$O/copyin.o"
 # __init copies the whole page to $E000, so what follows COPYIN_LC is staged as zeros
 # (A2-982): $E0C0-$E0FF, the socket driver ABI's page, is clear at every boot.
 cp "$O/copyin.lc" "$O/copyin.page"

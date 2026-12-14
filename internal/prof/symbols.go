@@ -16,26 +16,74 @@ type Sym struct {
 	Name string
 	Addr uint16
 	Size uint16 // 0 = unknown (extends to the next symbol, at most MaxGap)
+	// exact marks a symbol loaded by LoadWindow: the caller declared it the
+	// authoritative source for its address range (A2-1068).
+	exact bool
 }
 
 // MaxGap bounds how far an unsized symbol extends.
 const MaxGap = 0x1000
 
+// rng is a half-open address range [lo, hi).
+type rng struct{ lo, hi uint32 }
+
 // Symtab holds symbols per memory context ("main", "rom", "aux.b03", ...).
 type Symtab struct {
 	byCtx   map[string][]Sym
+	exact   map[string][]Sym             // LoadWindow symbols, authoritative in their claims
+	claims  map[string][]rng             // ranges where plain symbols are dropped (A2-1068)
+	merged  map[string][]Sym             // list() cache
 	learned map[string]map[uint16]string // names harvested from MAME's disassembly
 	sorted  map[string]bool
 }
 
 func NewSymtab() *Symtab {
-	return &Symtab{byCtx: map[string][]Sym{}, learned: map[string]map[uint16]string{}, sorted: map[string]bool{}}
+	return &Symtab{byCtx: map[string][]Sym{}, exact: map[string][]Sym{},
+		claims: map[string][]rng{}, merged: map[string][]Sym{},
+		learned: map[string]map[uint16]string{}, sorted: map[string]bool{}}
 }
 
 // Add adds one symbol.
 func (t *Symtab) Add(ctx string, s Sym) {
 	t.byCtx[ctx] = append(t.byCtx[ctx], s)
 	t.sorted[ctx] = false
+}
+
+// Claim declares that [lo, hi) in ctx is described by an exact symbol source
+// (A2-1068): plain symbols already loaded there are ignored, later Add calls
+// cannot reintroduce them, and a symbol inside the range never extends past
+// its end.  LoadWindow claims and fills a range in one step.
+func (t *Symtab) Claim(ctx string, lo, hi uint32) {
+	if lo >= hi {
+		return
+	}
+	t.claims[ctx] = append(t.claims[ctx], rng{lo, hi})
+	t.sorted[ctx] = false
+}
+
+// LoadWindow reads an ld65 -Ln file and claims [lo, hi) for ctx: the file's
+// labels inside the range become the authoritative (exact) source for it, any
+// plain symbol in the range is dropped, and later plain loads cannot add
+// symbols there.  Labels outside the range are ignored.  Use it for code a
+// build stages at a fixed address (e.g. the direct kernel's LC page) so a
+// stale label set for the same addresses cannot win (A2-1068).
+func (t *Symtab) LoadWindow(ctx string, lo, hi uint32, path string) (int, error) {
+	syms, err := parseLabels(path)
+	if err != nil {
+		return 0, err
+	}
+	t.Claim(ctx, lo, hi)
+	n := 0
+	for _, s := range syms {
+		if uint32(s.Addr) < lo || uint32(s.Addr) >= hi {
+			continue
+		}
+		s.exact = true
+		t.exact[ctx] = append(t.exact[ctx], s)
+		n++
+	}
+	t.sorted[ctx] = false
+	return n, nil
 }
 
 // Learn records a name MAME printed for a call/jump target.
@@ -54,14 +102,14 @@ func skipLabel(name string) bool {
 	return strings.HasPrefix(name, "__") || strings.HasPrefix(name, "@") || strings.Contains(name, "::") || name == ""
 }
 
-// LoadLabels reads an ld65 -Ln file ("al 002000 .name").
-func (t *Symtab) LoadLabels(ctx, path string) (int, error) {
+// parseLabels reads an ld65 -Ln file ("al 002000 .name") into symbols.
+func parseLabels(path string) ([]Sym, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	defer f.Close()
-	n := 0
+	var out []Sym
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		fs := strings.Fields(sc.Text())
@@ -73,10 +121,21 @@ func (t *Symtab) LoadLabels(ctx, path string) (int, error) {
 		if err != nil || a > 0xFFFF || skipLabel(name) {
 			continue
 		}
-		t.Add(ctx, Sym{Name: name, Addr: uint16(a)})
-		n++
+		out = append(out, Sym{Name: name, Addr: uint16(a)})
 	}
-	return n, sc.Err()
+	return out, sc.Err()
+}
+
+// LoadLabels reads an ld65 -Ln file ("al 002000 .name").
+func (t *Symtab) LoadLabels(ctx, path string) (int, error) {
+	syms, err := parseLabels(path)
+	if err != nil {
+		return 0, err
+	}
+	for _, s := range syms {
+		t.Add(ctx, s)
+	}
+	return len(syms), nil
 }
 
 // LoadELF reads function symbols (with sizes) from an LLVM-MOS ELF.
@@ -189,15 +248,27 @@ func (t *Symtab) Load(ctx, path string) (int, error) {
 }
 
 func (t *Symtab) list(ctx string) []Sym {
-	l := t.byCtx[ctx]
 	if !t.sorted[ctx] {
+		// plain symbols, minus any claimed range, plus the exact symbols
+		l := make([]Sym, 0, len(t.byCtx[ctx])+len(t.exact[ctx]))
+		for _, s := range t.byCtx[ctx] {
+			if t.claimed(ctx, s.Addr) {
+				continue
+			}
+			l = append(l, s)
+		}
+		l = append(l, t.exact[ctx]...)
 		sort.SliceStable(l, func(i, j int) bool {
 			if l[i].Addr != l[j].Addr {
 				return l[i].Addr < l[j].Addr
 			}
+			if l[i].exact != l[j].exact {
+				return l[i].exact
+			}
 			return l[i].Size > l[j].Size
 		})
-		// keep the first name per address (labels files list aliases)
+		// keep the first name per address (labels files list aliases; an
+		// exact symbol beats a plain one at the same address)
 		out := l[:0]
 		for i, s := range l {
 			if i > 0 && s.Addr == out[len(out)-1].Addr {
@@ -205,10 +276,48 @@ func (t *Symtab) list(ctx string) []Sym {
 			}
 			out = append(out, s)
 		}
-		t.byCtx[ctx], t.sorted[ctx] = out, true
-		l = out
+		t.merged[ctx], t.sorted[ctx] = out, true
 	}
-	return l
+	return t.merged[ctx]
+}
+
+// wildcardMatch reports whether the wildcard context c (e.g. "aux.b*")
+// applies to ctx.
+func wildcardMatch(c, ctx string) bool {
+	return strings.HasSuffix(c, "*") && strings.HasPrefix(ctx, c[:len(c)-1])
+}
+
+// claimed reports whether addr is in a range claimed for ctx (directly or by
+// a wildcard context).
+func (t *Symtab) claimed(ctx string, addr uint16) bool {
+	for c, rs := range t.claims {
+		if c != ctx && !wildcardMatch(c, ctx) {
+			continue
+		}
+		for _, r := range rs {
+			if uint32(addr) >= r.lo && uint32(addr) < r.hi {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// claimEnd is the end of the tightest claimed range containing addr (0x10000
+// when the address is unclaimed); an unsized symbol never extends past it.
+func (t *Symtab) claimEnd(ctx string, addr uint16) uint32 {
+	end := uint32(0x10000)
+	for c, rs := range t.claims {
+		if c != ctx && !wildcardMatch(c, ctx) {
+			continue
+		}
+		for _, r := range rs {
+			if uint32(addr) >= r.lo && uint32(addr) < r.hi && r.hi < end {
+				end = r.hi
+			}
+		}
+	}
+	return end
 }
 
 // Lookup returns the symbol containing pc in ctx. Symbols loaded under a
@@ -219,8 +328,15 @@ func (t *Symtab) Lookup(ctx string, pc uint16) (Sym, bool) {
 	if s, ok := t.lookup(ctx, pc); ok {
 		return s, true
 	}
+	for c := range t.exact {
+		if wildcardMatch(c, ctx) {
+			if s, ok := t.lookup(c, pc); ok {
+				return s, true
+			}
+		}
+	}
 	for c := range t.byCtx {
-		if strings.HasSuffix(c, "*") && strings.HasPrefix(ctx, c[:len(c)-1]) {
+		if wildcardMatch(c, ctx) {
 			if s, ok := t.lookup(c, pc); ok {
 				return s, true
 			}
@@ -241,6 +357,9 @@ func (t *Symtab) lookup(ctx string, pc uint16) (Sym, bool) {
 		end = uint32(s.Addr) + MaxGap
 		if i+1 < len(l) {
 			end = min(end, uint32(l[i+1].Addr))
+		}
+		if ce := t.claimEnd(ctx, s.Addr); ce < end {
+			end = ce
 		}
 	}
 	if uint32(pc) >= end {
