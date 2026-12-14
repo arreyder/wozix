@@ -83,7 +83,14 @@ static void xt_key_put(uint16_t map[256][2], unsigned code,
     map[code][0] = (uint16_t)lo;
     map[code][1] = (uint16_t)hi;
 }
-static void xt_builtin_keymap(uint16_t map[256][2]) {
+#if defined(__GNUC__) || defined(__clang__)
+#define XT_NOINLINE __attribute__((noinline))
+#else
+#define XT_NOINLINE
+#endif
+/* noinline: inlining unrolls ~70 constant key puts into main and grows
+ * a2xterm .text by ~900 B, shrinking its check-tool-stack room. */
+static XT_NOINLINE void xt_builtin_keymap(uint16_t map[256][2]) {
     /* String literals (not local arrays): keeps LLVM-MOS from copying
      * them onto main's soft stack (A2-1047 check-tool-stack). */
     const char *top = "qwertyuiop";
