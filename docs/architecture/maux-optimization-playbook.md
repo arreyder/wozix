@@ -197,7 +197,7 @@ not retained.
 Proven (material Bank 59 headroom): moving hot, never-address-taken
 scalars to `.zp.bss` takes `b59.bin` **-70 B** and Bank 59 free before
 `$BBD0` from **118 to 198 B** (10 ZP bytes, `$A0-$A9`; the image and
-the 10 B of bss both shrink). `msh` -91 B (8 ZP B), `httpd` -47 B,
+the 10 B of bss both shrink). `msh` -91 B (9 ZP B), `httpd` -47 B,
 `netd` -22 B (4 ZP B). Cycles are flat (within 1% on whole-card runs):
 this is a size technique.
 
