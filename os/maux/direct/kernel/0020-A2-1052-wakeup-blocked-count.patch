@@ -1,4 +1,4 @@
-From 47b242997078a17bff98e8534feab02a984b43dc Mon Sep 17 00:00:00 2001
+From 6b78571ab49cfe1dd0d442536d15dacb9e1e7927 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Mon, 14 Dec 2026 12:34:37 -0600
 Subject: [PATCH] A2-1052: blocked-count wakeup early-exit funded by
@@ -6,15 +6,15 @@ Subject: [PATCH] A2-1052: blocked-count wakeup early-exit funded by
 
 ---
  src/kernel/sched.s      | 64 ++++++++++++++++++++++++-----------------
- src/kernel/sched2.s     | 58 ++++++++++++++++++++++++++-----------
+ src/kernel/sched2.s     | 59 +++++++++++++++++++++++++++----------
  src/test/sched.common.s |  3 ++
- 3 files changed, 82 insertions(+), 43 deletions(-)
+ 3 files changed, 84 insertions(+), 42 deletions(-)
 
 diff --git a/src/kernel/sched.s b/src/kernel/sched.s
-index 9499264..f25917f 100644
+index 808bb49..74a3a05 100644
 --- a/src/kernel/sched.s
 +++ b/src/kernel/sched.s
-@@ -146,6 +146,20 @@ K_SLP_ARM      ds  1         ;nonzero = K_SLP_DL holds a pending
+@@ -163,6 +163,20 @@ K_SLP_ARM      ds  1         ;nonzero = K_SLP_DL holds a pending
                               ;sleep deadline (SLEEP-1). Set by
                               ;PRC_SLPUNTIL, cleared by the tick
                               ;hook's wake; zeroed by SCH_INIT
@@ -35,7 +35,7 @@ index 9499264..f25917f 100644
  K_NOSWITCH     ds  1         ;nonzero = a non-reentrant kernel
                               ;critical section is live;
                               ;SCH_TICK must NOT preempt.
-@@ -235,6 +249,7 @@ SCH_INIT  stz   RUNQ_HEAD
+@@ -252,6 +266,7 @@ SCH_INIT  stz   RUNQ_HEAD
              stz   K_INTR_PEND
              stz   K_WAKE_PEND
              stz   K_SLP_ARM
@@ -43,7 +43,7 @@ index 9499264..f25917f 100644
              lda   #<SINTR_HK_NOP
              sta   K_INTR_HOOK
              lda   #>SINTR_HK_NOP
-@@ -296,22 +311,18 @@ PAR_CELL    eor   #$FF                    ;~A + 49 = 48 - A
+@@ -315,22 +330,18 @@ PAR_CELL    eor   #$FF                    ;~A + 49 = 48 - A
  
  * See K.SCHED.TXT: "PCB_PTR_FOR -- A = pid (0-47). Sets"
  PCB_PTR_FOR sta   K_PCB_TMP
@@ -77,7 +77,7 @@ index 9499264..f25917f 100644
              adc   #>PCB_ARRY_ADDR
              sta   K_PCB_PTR+1
              rts
-@@ -333,19 +344,18 @@ PCB_ANX_ON  stz   BANKSEL
+@@ -352,19 +363,18 @@ PCB_ANX_ON  stz   BANKSEL
  * cwd table. Same shape as PCB_PTR_FOR but a 64-byte stride.
  *---------------------------------------------------------------
  CWD_PTR_FOR sta   K_CWD_TMP
@@ -109,7 +109,7 @@ index 9499264..f25917f 100644
              sta   K_CWD_PTR+1
              rts
 diff --git a/src/kernel/sched2.s b/src/kernel/sched2.s
-index 4684957..91b92d2 100644
+index 6185371..4f391d1 100644
 --- a/src/kernel/sched2.s
 +++ b/src/kernel/sched2.s
 @@ -54,10 +54,7 @@ SCH_TICK  jsr   KSTAT_TCKT
@@ -144,35 +144,38 @@ index 4684957..91b92d2 100644
  
  * See K.SCHED.TXT: "SCH_YIELD -- the cooperative-mode syscall"
  SCH_YIELD lda   #1
-@@ -122,11 +124,22 @@ SCH_SLEEP sta   K_SW_CHAN                      ;ZP -- immune
+@@ -122,12 +124,26 @@ SCH_SLEEP sta   K_SW_CHAN                      ;ZP -- immune
              ldy   #PCB_WCHAN
              sta   (K_PCB_PTR),y
              sta   RAMWRTMAIN
 -            ldx   K_CURPID                        ;the wait
 -            lda   K_SW_CHAN                       ;shadow, main
 -            sta   K_WAIT_SHD,x                    ;memory: AFTER
--                                                  ;the bracket
--            lda   #0                              ;requeue=0:
 +            php                                   ;A2-1052: the shadow
-+            sei                                   ;store and the count
-+            ldx   K_CURPID                        ;inc must be atomic
-+            lda   K_SW_CHAN                       ;vs a tick-context
-+            sta   K_WAIT_SHD,x                    ;SCH_WAKEUP: an IRQ
++            sei                                   ;store, the state
++            ldx   K_CURPID                        ;column and the count
++            lda   K_SW_CHAN                       ;inc must be atomic
++            sta   K_WAIT_SHD,x                    ;vs a tick-context
+             lda   #PCB_BLOCKED                    ;A2-1059: state
+             sta   K_STATE_SHD,x                   ;column, X = pid
+-                                                  ;the bracket
++                                                  ;SCH_WAKEUP: an IRQ
 +                                                  ;wakeup between them
 +                                                  ;would read the old
 +                                                  ;count 0 and exit,
-+                                                  ;losing this wake.
++                                                  ;losing this wake, or
++                                                  ;push the pid and then
++                                                  ;be overwritten with
++                                                  ;BLOCKED here.
 +            lda   K_BLK_N                         ;saturate at
 +            cmp   #PCB_COUNT                      ;PCB_COUNT so
 +            bcs   :blkfull                        ;stale-high drift
 +            inc   K_BLK_N                         ;can never wrap
 +:blkfull    plp                                   ;to a false 0.
-+            lda   #0
-+                                                  ;requeue=0:
+             lda   #0                              ;requeue=0:
                                                    ;blocked, NOT
                                                    ;runnable --
-                                                   ;do not
-@@ -166,11 +179,24 @@ SCH_WAKE1
+@@ -168,11 +184,24 @@ SCH_WAKE1
              cmp   #0
              beq   :nowk
              sta   K_SW_CHAN
