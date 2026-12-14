@@ -44,10 +44,17 @@
 static volatile unsigned char *acia;
 static int rxfd = -1;
 static unsigned char pid;
-static unsigned conn;
+/* A2-1029: hot connection id (a2zp-advisor via httpd: 44 refs,
+ * address never taken); clang-only so host tests are unchanged. */
+#if defined(__clang__)
+#define NET_ZP __attribute__((section(".zp.bss")))
+#else
+#define NET_ZP
+#endif
+static NET_ZP unsigned conn;
 /* Set only by the separately linked opt-in module. */
 int (*maux_chip_open)(const char *spec, unsigned port, unsigned timeout);
-unsigned char lasterr;          /* shared with net_udp.c (see internal.h) */
+NET_ZP unsigned char lasterr;   /* shared with net_udp.c (see internal.h); A2-1029: 25 refs in httpd */
 static unsigned seq;
 static unsigned char epoch[4];   /* little-endian, all zero before HELLO */
 static unsigned char synced;

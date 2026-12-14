@@ -11,7 +11,7 @@ INCLUDE imag-regs.ld
 ASSERT(__rc31 == 0x1f, "Inconsistent zero page map.")
 
 MEMORY {
-    zp : ORIGIN = 0x60, LENGTH = 0x9f
+    zp : ORIGIN = 0xa0, LENGTH = 0x5f   /* $A0-$FE: outside SmartPort's $60-$9F clobber zone (A2-1029) */
     ram (rw) : ORIGIN = 0x0200, LENGTH = 0xb9d0   /* $0200-$BBCF */
     abi (rw) : ORIGIN = 0xbbd0, LENGTH = 0x0030
 }

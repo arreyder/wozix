@@ -26,6 +26,14 @@ extern unsigned char maux_path[];
 
 extern char **environ;
 
+/* A2-1029: zero-page promotion for advisor-selected scalars
+ * (a2zp-advisor.py); clang-only and off for MSH_HOST builds. */
+#if defined(__clang__) && !defined(MSH_HOST)
+#define MSH_ZP __attribute__((section(".zp.bss")))
+#else
+#define MSH_ZP
+#endif
+
 #ifndef MSH_HOST
 /* MSH-ALLOC-BEGIN */
 /* A2-831: guarded freeing allocator over the linker heap window.
@@ -386,7 +394,8 @@ static u8 hcnt;
 
 static char *arg0 = "msh";
 static char **pos_av;
-static int pos_ac, last_rc, exit_code, ret_code;
+static MSH_ZP int pos_ac;       /* A2-1029: 20 refs, address never taken */
+static int last_rc, exit_code, ret_code;
 /* A2-780: last command-substitution status + ran flag. An
  * assignment-only statement takes the LAST substitution's status
  * (POSIX), so exec_simple's ac==0 path adopts subst_rc when
@@ -395,8 +404,10 @@ static int pos_ac, last_rc, exit_code, ret_code;
 static int subst_rc;
 static u8 subst_dirty;
 static pid_t last_bg;
-static u8 opt_e, opt_i, is_tty, in_cond;
-static u8 exiting, returning, brk_n, cont_n, loop_dep, func_dep, hd_seq;
+static u8 opt_e, opt_i, is_tty;
+static MSH_ZP u8 in_cond;       /* A2-1029: 13 refs, address never taken */
+static MSH_ZP u8 exiting, returning;   /* A2-1029: 9/11 refs, never taken */
+static u8 brk_n, cont_n, loop_dep, func_dep, hd_seq;
 static char cmd_path[65];
 static char id_buf[32];
 static char line_buf[MAX_LINE + 2];
@@ -592,7 +603,7 @@ static NOINLINE pid_t msh_fork(void)
 #endif
 
 /* ---- Arithmetic $(( ... )) (LC) ---- */
-static const char *ap;
+static MSH_ZP const char *ap;   /* A2-1029: 26 refs, address never taken */
 static int a_prec(u8 minp);
 static int a_prec_top(u8 minp);
 static LC_CODE int a_atom(void)
@@ -1727,7 +1738,7 @@ static NOINLINE int eval_str_top(char *s)
  * $08, $0A and $15 are also the //e's Left, Down and Right arrows: Left, Down and
  * Right of the //e are therefore not keys here (ANSI sequences are), and ^K is
  * the //e's Up arrow, so there is no kill-to-end. */
-static u8 ed_len, ed_pos;
+static MSH_ZP u8 ed_len, ed_pos;   /* A2-1029: 21/14 refs, address never taken */
 
 static LC_CODE void hist_add(const char *ln)
 {

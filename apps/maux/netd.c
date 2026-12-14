@@ -66,7 +66,14 @@ static netd_stat nstat;
 static netd_conf conf;
 static unsigned char fbuf[NETD_FRAME_MAX];
 static unsigned char input[NETD_RX_CAP];
-static unsigned rx_first, rx_end;
+/* A2-1029: RX ring cursors (a2zp-advisor: 20/24 refs, address never
+ * taken); clang-only so the host loopback test build is unchanged. */
+#if defined(__clang__)
+#define NETD_ZP __attribute__((section(".zp.bss")))
+#else
+#define NETD_ZP
+#endif
+static NETD_ZP unsigned rx_first, rx_end;
 static unsigned long tap_lines;
 static unsigned dbg_loops, dbg_polls, dbg_ready, dbg_ptimo, dbg_perr;
 static unsigned dbg_reads, dbg_reqs, dbg_bad, dbg_sent;

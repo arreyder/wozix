@@ -36,6 +36,16 @@
 #define DIR_PER   13            /* entries in a 512-byte block */
 #define NAME15    15
 #define NOINLINE  __attribute__((noinline))
+/* A2-1029: zero-page promotion (proof-first, a2zp-advisor). Only
+ * per-call transient scalars written before read are promoted, into
+ * the $A0-$FE hole of b59.ld (outside the SmartPort $60-$9F clobber
+ * zone); persistent or escaping state stays in RAM. Clang-only so
+ * the host test build is unchanged. */
+#if defined(__clang__)
+#define PD_ZP __attribute__((section(".zp.bss")))
+#else
+#define PD_ZP
+#endif
 #define STAGE     512
 
 pd_t pd;
@@ -57,7 +67,7 @@ static uint8_t arg[18];         /* the parameter list */
 #ifndef A2_TMPFS
 static
 #endif
-uint16_t parms;          /* its Main address */
+PD_ZP uint16_t parms;    /* its Main address (set in pd_call) */
 
 static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
 
@@ -450,7 +460,7 @@ static uint8_t make_dirblk(const pd_fd_t *f, uint16_t k)
 
 /* -- open files ---------------------------------------------------------- */
 
-static pd_fd_t *file;           /* the file arg[1] names */
+static PD_ZP pd_fd_t *file;     /* the file arg[1] names (by_ref sets it) */
 
 static NOINLINE uint8_t by_ref(void)
 {
@@ -532,7 +542,7 @@ static uint8_t do_open(void)
 }
 
 /* READ and WRITE parameter lists: ref, buffer, request, transferred. */
-static uint16_t xbuf, xreq, xdone;
+static PD_ZP uint16_t xbuf, xreq, xdone;   /* set by xfer_args each call */
 
 static NOINLINE uint8_t xfer_args(uint8_t want)
 {
