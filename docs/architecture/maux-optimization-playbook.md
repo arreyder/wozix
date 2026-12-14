@@ -255,3 +255,30 @@ confirmed absence. A Bank 59 write watch counted nonzero dirty-flag
 writes in the same window. The fixture kernel was repacked with an
 extra segment. The evidence covers this workload in the isolated
 fixture. The production image still uses Minix for both directories.
+
+### A2-1043 workstation tmpfs (HOST)
+
+The workstation build stages a Bank 58 backend and reserves that bank
+in the direct process census. The flat table holds 32 regular files.
+Its 137 data pages share 35,072 bytes between both mount roots.
+The ordinary direct-Minix build and hosted build use the disk path.
+Low-bank configurations still face the direct loader's existing
+separate VFS and staging-bank requirement.
+
+| Lifecycle | Minix cycles at `11488f5` | Bank 58 cycles | SmartPort writes (Minix / Bank 58) | Lookup-dirty sets (Minix / Bank 58) |
+| --- | ---: | ---: | ---: | ---: |
+| `/tmp/a21042` | 11,259,262 | 9,815,753 | 28 / 0 | 14 / 0 |
+| `/var/run/a21042` | 12,060,270 | 10,266,684 | 28 / 0 | 14 / 0 |
+
+The disk-backed workstation simulator recorded profiles with matching
+commands, instantaneous media and the same completion-marker window.
+Each workload creates, reads, stats, lists and unlinks the file.
+Separate guest checks exercised a multi-page copy, in-mount rename,
+sticky unlink, concurrent owners, and a non-root create denied under
+`/var/run`. The workstation fixture captures ephemeral bytes before
+saving the Minix card and checks that the source files are absent there.
+
+The early boot span that maps LC ROM uses the original Minix branch.
+The Bank 59 upcall reads the LC status before using the extended
+dispatch. With LC RAM active, the common bulk page occupies 255 B,
+COPYIN still ends at `$E0BD`, and Bank 59 leaves 172 B below `$BBD0`.

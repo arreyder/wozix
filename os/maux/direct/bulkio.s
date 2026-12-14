@@ -46,9 +46,23 @@ irq_return:
 ; P1_MAINCALL supplies X = operation, bank 59 and Main mapping. Its
 ; callers validate the buffer ranges. SmartPort firmware keeps I set.
 vfs_copy:
+        .ifdef A2_TMPFS
+        cpx #58
+        bne :+
+        stx $C073
+        jmp P1_AUXCALL
+:
+        .endif
         cpx #P1X_SPREAD
-        bcs @firmware
+        bcs vfs_firmware
+        .ifdef A2_TMPFS
+        .export tmpfs_bulk_bank
+tmpfs_bulk_bank = * + 1         ; operand overridden inside the Bank 58 call
+        .endif
         lda #RW_VFS_BANK
+        .ifdef A2_TMPFS
+        sta $C073
+        .endif
         sta BULK_BANK
         stz pages
         ldy K_CPY_LEN
@@ -56,7 +70,7 @@ vfs_copy:
         jsr copy
 @finish: stz K_CPY_ERR
         rts
-@firmware:
+vfs_firmware:
         jmp (P1_VTAB,x)
 
 ; File I/O uses the same engine between the main disk buffer and the user

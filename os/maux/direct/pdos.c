@@ -54,7 +54,10 @@ static union {
 #define path1 scratch.path.first
 #define path2 scratch.path.second
 static uint8_t arg[18];         /* the parameter list */
-static uint16_t parms;          /* its Main address */
+#ifndef A2_TMPFS
+static
+#endif
+uint16_t parms;          /* its Main address */
 
 static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
 
@@ -726,15 +729,6 @@ static uint8_t do_destroy(void)
                                    : mx_unlink(&pd.fs, path1));
 }
 
-static uint8_t do_rename(void)
-{
-    uint8_t e = path_arg(1, path1);
-
-    if (!e)
-        e = path_arg(3, path2);
-    return e ? e : commit(mx_rename(&pd.fs, path1, path2));
-}
-
 static uint8_t do_set_info(void)
 {
     uint16_t mode;
@@ -840,6 +834,10 @@ static uint8_t do_get_prefix(void)
     return pd_cout(rd16(arg + 1), stage, (uint16_t)(n + 1)) ? E_PARAM : 0;
 }
 
+#ifdef A2_TMPFS
+static uint8_t tmpfs_route(uint8_t cmd);
+#endif
+
 static uint8_t do_setattr(void)
 {
     uint8_t e;
@@ -857,6 +855,11 @@ static uint8_t do_setattr(void)
     }
     if (arg[3] == PD_SA_SYNC)           /* sync(2): the volume is clean */
         return errmap(mx_sync(&pd.fs));
+#ifdef A2_TMPFS
+    e = tmpfs_route(PD_SETATTR);
+    if (e != E_CALL)
+        return e;
+#endif
     e = named(1, 8);                    /* chmod: its owner */
     if (e)
         return e;
@@ -882,13 +885,22 @@ static uint8_t two_paths(void)
     return e;
 }
 
-static uint8_t do_link(void)
+static NOINLINE uint8_t do_pair(uint8_t cmd)
 {
     uint8_t e = two_paths();
 
-    if (!e)
-        e = path_arg(3, path2);
-    return e ? e : commit(mx_link(&pd.fs, path1, path2));
+    if (e)
+        return e;
+#ifdef A2_TMPFS
+    e = tmpfs_route(cmd);
+    if (e != E_CALL)
+        return e;
+#endif
+    e = path_arg(3, path2);
+    if (e)
+        return e;
+    return commit(cmd == PD_LINK ? mx_link(&pd.fs, path1, path2)
+                                 : mx_rename(&pd.fs, path1, path2));
 }
 
 static uint8_t do_statfs(void)
@@ -945,6 +957,23 @@ static const uint8_t plens[0xD2 - 0xC0] = {
     12, 3, 5, 14, 3, 4, 3, 3, 6, 4, 6, 6, 2, 2, 5, 2, 5, 2
 };
 
+#ifdef A2_TMPFS
+extern uint8_t tmpfs_execute(uint8_t cmd);
+
+/* Named operations pass the VFS prefix to Bank 58. The backend reads
+ * the same Main parameter list as Minix and decides mount ownership. */
+static NOINLINE uint8_t tmpfs_route(uint8_t cmd)
+{
+    if (cmd >= 0xCA && cmd <= 0xD1)
+        return (uint8_t)(arg[1] - 0x10) < 8 ? tmpfs_execute(cmd) : E_CALL;
+    if (cmd == 0xC5 || cmd == 0xC6 || cmd == 0xC7 || cmd == 0xC9)
+        return E_CALL;
+    if (pd_cout(0x0820, pd.prefix, sizeof pd.prefix))
+        return E_PARAM;
+    return tmpfs_execute(cmd);
+}
+#endif
+
 uint8_t pd_call(uint8_t cmd, uint16_t list)
 {
     uint8_t i;
@@ -966,7 +995,7 @@ uint8_t pd_call(uint8_t cmd, uint16_t list)
     if (cmd == PD_SETATTR || cmd == PD_LINK || cmd == PD_STATFS) {
         if (!pd.mounted)
             return E_IO;
-        return cmd == PD_LINK ? do_link()
+        return cmd == PD_LINK ? do_pair(cmd)
                : cmd == PD_STATFS ? do_statfs() : do_setattr();
     }
     if (cmd == 0x80 || cmd == 0x81)             /* READ/WRITE_BLOCK */
@@ -980,10 +1009,19 @@ uint8_t pd_call(uint8_t cmd, uint16_t list)
         return E_PARAM;
     if (arg[0] != pcounts[i])
         return E_PCOUNT;
+#ifdef A2_TMPFS
+    if (cmd == 0xCC && !arg[1])
+        tmpfs_execute(cmd); /* a volume-wide close still closes the Minix side */
+    if (cmd != 0xC2) {
+        i = tmpfs_route(cmd);
+        if (i != E_CALL)
+            return i;
+    }
+#endif
     switch (cmd) {
     case 0xC0: return do_create();
     case 0xC1: return do_destroy();
-    case 0xC2: return do_rename();
+    case 0xC2: return do_pair(cmd);
     case 0xC3: return do_set_info();
     case 0xC4: return do_get_info();
     case 0xC5: return do_online();

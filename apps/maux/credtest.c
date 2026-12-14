@@ -1,7 +1,7 @@
 /* credtest -- the credential and file permission checks, run on the card
  * (A2-893).
  *
- *   credtest              as root: set up /tmp/ct, run the three tests below
+ *   credtest              as root: set up /var/log/ct, run the three tests below
  *                         as three different users, clean up
  *   credtest as UID GID   drop to UID/GID and try what that user may and may
  *                         not do (the first form starts this)
@@ -21,6 +21,8 @@
 
 #include <maux.h>
 #include <tinyfmt.h>
+
+#define CREDDIR "/var/log/ct"
 
 static int checks, failed;
 
@@ -95,28 +97,28 @@ static int makedir(const char *path, unsigned mode, unsigned uid, unsigned gid)
 
 static int setup(void)
 {
-    return makedir("/tmp/ct", 0755, 0, 0) ||
-           make("/tmp/ct/rw644", 0644, 1000, 100) ||
-           make("/tmp/ct/r600", 0600, 1000, 100) ||
-           make("/tmp/ct/g640", 0640, 1000, 100) ||
-           make("/tmp/ct/o604", 0604, 1000, 100) ||
-           makedir("/tmp/ct/priv", 0700, 1000, 100) ||
-           make("/tmp/ct/priv/x", 0644, 1000, 100) ||
-           makedir("/tmp/ct/shared", 0777, 0, 0) ||
-           makedir("/tmp/ct/sticky", 01777, 0, 0) ||
-           make("/tmp/ct/sticky/bobs", 0666, 1001, 100) ||
-           make("/tmp/ct/sticky/roots", 0666, 0, 0);
+    return makedir(CREDDIR, 0755, 0, 0) ||
+           make(CREDDIR "/rw644", 0644, 1000, 100) ||
+           make(CREDDIR "/r600", 0600, 1000, 100) ||
+           make(CREDDIR "/g640", 0640, 1000, 100) ||
+           make(CREDDIR "/o604", 0604, 1000, 100) ||
+           makedir(CREDDIR "/priv", 0700, 1000, 100) ||
+           make(CREDDIR "/priv/x", 0644, 1000, 100) ||
+           makedir(CREDDIR "/shared", 0777, 0, 0) ||
+           makedir(CREDDIR "/sticky", 01777, 0, 0) ||
+           make(CREDDIR "/sticky/bobs", 0666, 1001, 100) ||
+           make(CREDDIR "/sticky/roots", 0666, 0, 0);
 }
 
 static void cleanup(void)
 {
     static const char *const files[] = {
-        "/tmp/ct/rw644", "/tmp/ct/r600", "/tmp/ct/g640", "/tmp/ct/o604",
-        "/tmp/ct/priv/x", "/tmp/ct/sticky/bobs", "/tmp/ct/sticky/roots",
-        "/tmp/ct/sticky/x", "/tmp/ct/shared/mine", 0
+        CREDDIR "/rw644", CREDDIR "/r600", CREDDIR "/g640", CREDDIR "/o604",
+        CREDDIR "/priv/x", CREDDIR "/sticky/bobs", CREDDIR "/sticky/roots",
+        CREDDIR "/sticky/x", CREDDIR "/shared/mine", 0
     };
     static const char *const dirs[] = {
-        "/tmp/ct/priv", "/tmp/ct/shared", "/tmp/ct/sticky", "/tmp/ct", 0
+        CREDDIR "/priv", CREDDIR "/shared", CREDDIR "/sticky", CREDDIR, 0
     };
     int i;
 
@@ -159,78 +161,78 @@ static void as_user(unsigned uid, unsigned gid)
     }
 
     /* rw- r-- r-- */
-    report(can_open("/tmp/ct/rw644", 0), "0644: read");
-    report(can_open("/tmp/ct/rw644", 1) == owner, "0644: write only for the owner");
+    report(can_open(CREDDIR "/rw644", 0), "0644: read");
+    report(can_open(CREDDIR "/rw644", 1) == owner, "0644: write only for the owner");
     /* rw- --- --- */
-    report(can_open("/tmp/ct/r600", 0) == owner, "0600: read only for the owner");
-    report(can_open("/tmp/ct/r600", 1) == owner, "0600: write only for the owner");
+    report(can_open(CREDDIR "/r600", 0) == owner, "0600: read only for the owner");
+    report(can_open(CREDDIR "/r600", 1) == owner, "0600: write only for the owner");
     if (!owner)
         report(denied(), "0600: EACCES");
     /* rw- r-- --- */
-    report(can_open("/tmp/ct/g640", 0) == (owner || group), "0640: read for owner and group");
-    report(can_open("/tmp/ct/g640", 1) == owner, "0640: write for the owner");
+    report(can_open(CREDDIR "/g640", 0) == (owner || group), "0640: read for owner and group");
+    report(can_open(CREDDIR "/g640", 1) == owner, "0640: write for the owner");
     /* rw- --- r-- */
-    report(can_open("/tmp/ct/o604", 0) == (owner || (!group)),
+    report(can_open(CREDDIR "/o604", 0) == (owner || (!group)),
            "0604: read for owner and other, not the group");
 
     /* a directory nobody else may search */
-    report((chdir("/tmp/ct/priv") == 0) == owner, "0700 directory: chdir");
+    report((chdir(CREDDIR "/priv") == 0) == owner, "0700 directory: chdir");
     chdir("/");
-    report(can_open("/tmp/ct/priv/x", 0) == owner, "0700 directory: open inside");
+    report(can_open(CREDDIR "/priv/x", 0) == owner, "0700 directory: open inside");
     if (!owner)
         report(denied(), "0700 directory: EACCES");
 
     /* a directory they may not write */
-    fd = open("/tmp/ct/new", O_WRONLY | O_CREAT, 0644);
+    fd = open(CREDDIR "/new", O_WRONLY | O_CREAT, 0644);
     report(fd < 0 && denied(), "no create in a 0755 root directory");
     if (fd >= 0) {
         close(fd);
-        unlink("/tmp/ct/new");
+        unlink(CREDDIR "/new");
     }
-    report(mkdir("/tmp/ct/newdir", 0755) == -1 && denied(), "no mkdir there");
-    report(unlink("/tmp/ct/rw644") == -1 && denied(), "no unlink there");
-    report(rename("/tmp/ct/rw644", "/tmp/ct/moved") == -1 && denied(), "no rename there");
+    report(mkdir(CREDDIR "/newdir", 0755) == -1 && denied(), "no mkdir there");
+    report(unlink(CREDDIR "/rw644") == -1 && denied(), "no unlink there");
+    report(rename(CREDDIR "/rw644", CREDDIR "/moved") == -1 && denied(), "no rename there");
 
     /* one they may */
-    fd = open("/tmp/ct/shared/mine", O_WRONLY | O_CREAT, 0644);
+    fd = open(CREDDIR "/shared/mine", O_WRONLY | O_CREAT, 0644);
     report(fd >= 0, "create in a 0777 directory");
     if (fd >= 0) {
         write(fd, "x", 1);
         close(fd);
-        report(unlink("/tmp/ct/shared/mine") == 0, "and they remove it");
+        report(unlink(CREDDIR "/shared/mine") == 0, "and they remove it");
     }
 
     /* a sticky one */
-    report(unlink("/tmp/ct/sticky/roots") == -1 && denied(), "sticky: not root's file");
-    report(rename("/tmp/ct/sticky/roots", "/tmp/ct/sticky/x") == -1 && denied(),
+    report(unlink(CREDDIR "/sticky/roots") == -1 && denied(), "sticky: not root's file");
+    report(rename(CREDDIR "/sticky/roots", CREDDIR "/sticky/x") == -1 && denied(),
            "sticky: not rename root's file");
     if (!bob) {
-        report(unlink("/tmp/ct/sticky/bobs") == -1 && denied(), "sticky: not bob's file");
-        report(rename("/tmp/ct/sticky/bobs", "/tmp/ct/sticky/x") == -1 && denied(),
+        report(unlink(CREDDIR "/sticky/bobs") == -1 && denied(), "sticky: not bob's file");
+        report(rename(CREDDIR "/sticky/bobs", CREDDIR "/sticky/x") == -1 && denied(),
                "sticky: not rename bob's file");
     }
-    fd = open("/tmp/ct/sticky/mine", O_WRONLY | O_CREAT, 0644);
+    fd = open(CREDDIR "/sticky/mine", O_WRONLY | O_CREAT, 0644);
     report(fd >= 0, "sticky: create their own");
     if (fd >= 0) {
         close(fd);
-        report(rename("/tmp/ct/sticky/mine", "/tmp/ct/sticky/x") == 0, "sticky: rename their own");
-        report(unlink("/tmp/ct/sticky/x") == 0, "sticky: remove their own");
+        report(rename(CREDDIR "/sticky/mine", CREDDIR "/sticky/x") == 0, "sticky: rename their own");
+        report(unlink(CREDDIR "/sticky/x") == 0, "sticky: remove their own");
     }
     if (bob)
-        report(unlink("/tmp/ct/sticky/bobs") == 0, "sticky: bob removes bob's file");
+        report(unlink(CREDDIR "/sticky/bobs") == 0, "sticky: bob removes bob's file");
 
     /* mode and owner */
-    report((chmod("/tmp/ct/rw644", 0600) == 0) == owner, "chmod: only the owner");
+    report((chmod(CREDDIR "/rw644", 0600) == 0) == owner, "chmod: only the owner");
     if (owner)
-        chmod("/tmp/ct/rw644", 0644);          /* for the users after */
+        chmod(CREDDIR "/rw644", 0644);          /* for the users after */
     else
         report(denied(), "chmod: EACCES");
-    report(chown("/tmp/ct/rw644", (uid_t)uid, (gid_t)gid) == -1 && denied(),
+    report(chown(CREDDIR "/rw644", (uid_t)uid, (gid_t)gid) == -1 && denied(),
            "chown: nobody but root");
     {                                   /* the gid is the aux type: its owner's */
         struct maux_vsetattr a;
 
-        a.path = "/tmp/ct/rw644";
+        a.path = CREDDIR "/rw644";
         a.mask = VSA_M_GID;
         a.mode = 0;
         a.uid = 0;
@@ -263,7 +265,7 @@ int main(int argc, char **argv)
         return 2;
     }
     report(getuid() == 0 && getgid() == 0, "started as root");
-    report(setup() == 0, "set up /tmp/ct");
+    report(setup() == 0, "set up /var/log/ct");
     for (i = 0; i < 3; i++) {       /* the owner, a stranger, then bob (who removes a file) */
         child[0] = "/bin/credtest";
         child[1] = "as";

@@ -152,6 +152,12 @@ def bank59(sym):
     require(not re.search(r'\b(?:SCH_SLEEP|SCH_YIELD|KSEG_CALL)\b', dis, re.I),
             'B59 references a flat scheduler or LC trampoline')
     count = 0
+    tmpfs_entry = re.search(r'^([0-9a-f]+) <tmpfs_execute>:$', dis, re.M)
+    read_lc_status = int(tmpfs_entry[1], 16) if tmpfs_entry else None
+    if read_lc_status is not None:
+        off = read_lc_status - 512
+        require(image[off:off+8] == bytes.fromhex('2c12c03003a90160'),
+                'Bank 58 guard must return to Minix while LC reads ROM')
     targets = set()
     pcs = set()
     for line in dis.splitlines():
@@ -165,7 +171,9 @@ def bank59(sym):
         require(op not in ('rti', 'cli', 'wai', 'stp'), f'B59 {line}')
         if len(raw) == 3:
             addr = int.from_bytes(raw[1:], 'little')
-            require(not 0xc000 <= addr < 0xc100, f'B59 direct I/O {line}')
+            require(not 0xc000 <= addr < 0xc100 or
+                    (pc == read_lc_status and raw == bytes.fromhex('2c12c0')),
+                    f'B59 direct I/O {line}')
             if raw[0] in (0x20, 0x4c):
                 targets.add(addr)
     require(0x200 in pcs and 0x148 in targets, 'missing B59 entry or upcall')

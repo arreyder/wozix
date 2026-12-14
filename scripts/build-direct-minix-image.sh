@@ -22,6 +22,7 @@ TOOLS_DIR=
 ETC_DIR=
 DRV_DIR=
 USR=
+TMPFS=
 ZONES=8192
 INODES=512
 DIRS=()
@@ -33,6 +34,7 @@ while [ $# -gt 0 ]; do
         --etc) ETC_DIR=$2; shift 2 ;;
         --drv) DRV_DIR=$2; shift 2 ;;
         --usr) USR=1; shift ;;
+        --tmpfs) TMPFS=1; shift ;;
         --zones) ZONES=$2; shift 2 ;;
         --inodes) INODES=$2; shift 2 ;;
         --mkdir) DIRS+=(--mkdir "$2"); shift 2 ;;
@@ -69,8 +71,12 @@ base=$(git -C "$MP" rev-parse HEAD)
 git -C "$K" am --abort >/dev/null 2>&1 || true
 git -C "$K" fetch -q "$MP" HEAD
 git -C "$K" checkout -qf "$base"
+kernel_patches=("$ROOT"/os/maux/direct/kernel/0*.patch)
+if [ -n "$TMPFS" ]; then
+    kernel_patches+=("$ROOT/os/maux/direct/tmpfs/reserve-bank.patch")
+fi
 git -C "$K" -c user.name=apple2-lab -c user.email=apple2-lab@wozix.invalid \
-    am -q "$ROOT"/os/maux/direct/kernel/0*.patch
+    am -q "${kernel_patches[@]}"
 # Use this checkout's dependency tree even when the patch stack records a
 # symlink from a different worktree.
 if [ -L "$K/.deps" ]; then
@@ -96,7 +102,9 @@ echo "== COPYIN_LC =="
 # (A2-982): $E0C0-$E0FF, the socket driver ABI's page, is clear at every boot.
 cp "$O/copyin.lc" "$O/copyin.page"
 truncate -s 256 "$O/copyin.page"
-"$TC/ca65" -g --cpu 65C02 -I "$O" -o "$O/bulkio.o" os/maux/direct/bulkio.s
+bulk_flags=()
+if [ -n "$TMPFS" ]; then bulk_flags=(-D A2_TMPFS=1); fi
+"$TC/ca65" -g --cpu 65C02 -I "$O" "${bulk_flags[@]}" -o "$O/bulkio.o" os/maux/direct/bulkio.s
 "$TC/ld65" -C os/maux/direct/bulkio.cfg -Ln "$O/bulkio.lbl" --dbgfile "$O/bulkio.dbg" -o "$O/bulkio.lc" "$O/bulkio.o"
 cat "$O/bulkio.lc" >>"$O/copyin.page"
 truncate -s 512 "$O/copyin.page"
@@ -110,12 +118,44 @@ echo "== VFS bank: pdos.c on the pinned Minix library =="
     "$L/mos-common-clang" -mcpu=mos65c02 -c "$V/b59p1.s" -o b59p1.o
     "$L/mos-common-clang" -mcpu=mos65c02 -c "$V/b59stub.s" -o b59stub.o
     "$L/mos-common-clang" -mcpu=mos65c02 -c "$ROOT/os/maux/direct/b59asm.s" -o b59asm.o
-    "$L/mos-common-clang" -mcpu=mos65c02 -Oz -flto -nostartfiles -I "$V" \
+    b59_flags=()
+    if [ -n "$TMPFS" ]; then
+        T="$ROOT/os/maux/direct/tmpfs"
+        bank_operand=$(awk '$3 == ".tmpfs_bulk_bank" {print "0x" $2; exit}' bulkio.lbl)
+        test -n "$bank_operand"
+        python3 -I - "$bank_operand" <<'PYCODE'
+from pathlib import Path
+import sys
+
+p1 = Path("p1code.bin").read_bytes()
+assert p1[17:22] == bytes.fromhex("a03b8c73c0"), "page-one restore instruction changed"
+bulk = Path("bulkio.lc").read_bytes()
+operand = int(sys.argv[1], 0) - 0xe100
+assert bulk[operand-1:operand+1] == bytes.fromhex("a93b"), "bulk target-bank instruction changed"
+PYCODE
+        "$L/mos-common-clang" -mcpu=mos65c02 -c "$T/upcall.s" -o tmpfs-upcall.o
+        "$L/mos-common-clang" -mcpu=mos65c02 -DTMPFS_BULK_BANK="$bank_operand" \
+            -c "$T/entry.S" -o tmpfs-entry.o
+        "$L/mos-common-clang" -mcpu=mos65c02 -Oz -flto -nostartfiles -I "$O" -T "$T/bank58.ld" \
+            -Wl,--gc-sections -Wl,-Map=b58.map -o b58.bin tmpfs-entry.o "$T/dispatch.c" b59stub.o \
+            -Wl,--start-group -lc -Wl,--end-group -linit-stack
+        # Initialize all static state, including NOLOAD sections, in the boot payload.
+        b58_end=$(awk '$5 == "__file_pages" {print $1; exit}' b58.map)
+        test "$(stat -c %s b58.bin)" -le "$((16#$b58_end - 0x200))"
+        truncate -s "$((16#$b58_end - 0x200))" b58.bin
+        b59_flags=(-DA2_TMPFS=1 tmpfs-upcall.o)
+    fi
+    "$L/mos-common-clang" -mcpu=mos65c02 -Oz -flto -nostartfiles -I "$V" "${b59_flags[@]}" \
         -I "$ROOT/os/maux/direct" -I "$O" -T "$ROOT/os/maux/direct/b59.ld" -L "$V" \
         -Wl,--gc-sections -Wl,-Map=b59.map -o b59.bin \
         "$ROOT/os/maux/direct/b59_direct.c" "$ROOT/os/maux/direct/pdos.c" \
         "$V/minix_rw.c" "$V/minix_ro.c" b59stub.o b59p1.o b59asm.o \
         -Wl,--start-group -lc -Wl,--end-group -linit-stack
+    if [ -n "$TMPFS" ]; then
+        read -r noinit_addr noinit_size < <(awk '$5 == ".noinit" {print $1, $3}' b59.map)
+        test "$((0xbbd0 - 16#$noinit_addr - 16#$noinit_size))" -ge 118 ||
+            { echo "Bank 59 requires 118 bytes below the fixed page" >&2; exit 1; }
+    fi
 )
 
 echo "== glue and __init =="
@@ -144,12 +184,19 @@ print('  copyin_lc: %d bytes for $%04X, staged at $%04X' % (len(body), at, stage
 PY
 
 echo "== /boot/maux =="
+lseg=("main:0x1300:$K/build/MAUXPLAY_LSEG" "main:0x1B00:$K/build/MAUXPLAY_LSEG2")
+ramfs=()
+if [ -n "$TMPFS" ]; then
+    # Adjacent staging ranges share one descriptor, leaving one for Bank 58.
+    cat "$K/build/MAUXPLAY_LSEG" "$K/build/MAUXPLAY_LSEG2" >"$O/lseg-stage.bin"
+    lseg=("main:0x1300:$O/lseg-stage.bin")
+    ramfs=("aux58:0x0200:$O/b58.bin")
+fi
 python3 -I scripts/a2boot_image.py kernel --out "$O/maux.a2k" --entry 0xA800 \
-    "main:0x2000:$K/build/MAUXPLAY.SYSTEM" "main:0x1300:$K/build/MAUXPLAY_LSEG" \
+    "main:0x2000:$K/build/MAUXPLAY.SYSTEM" "${lseg[@]}" \
     "main:0x1000:$O/direct.res" "main:0xA800:$O/direct.init" \
-    "main:0xB400:$K/build/MAUXPLAY_KSEG" "main:0x1B00:$K/build/MAUXPLAY_LSEG2" \
-    "main:0x0A00:$O/copyin.page" \
-    "aux59:0x0200:$O/b59.bin"
+    "main:0xB400:$K/build/MAUXPLAY_KSEG" "main:0x0A00:$O/copyin.page" \
+    "aux59:0x0200:$O/b59.bin" "${ramfs[@]}"
 python3 -I -B scripts/check-lc-map.py --obj-dir "$O"
 
 echo "== root file system =="

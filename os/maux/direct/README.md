@@ -856,3 +856,26 @@ that holds an unrecognised card:** the bench's SSC (slot 2) and the softSP (slot
 recognised and never touched, and a Mockingboard does not decode `$C0n4-$C0n7`, but a card
 with unknown registers there would see those six writes. Running `lsslot` on the bench is
 therefore the first poke of `$C0B4-$C0B7` the runbook asks to wait for.
+
+### Workstation temporary storage
+
+The direct workstation build reserves RamWorks bank 58 for the flat
+`/tmp` and `/var/run` mounts. Their root ownership is UID/GID 0, with
+modes 01777 and 0755. The file table holds up to 32 regular files across
+the two mounts. The backend allocates 256-byte pages from the ordinary
+auxiliary aperture above its linked state and below its software stack.
+Closing a file releases its reference. Unlink or truncate returns its
+pages. Moving a file within one mount preserves its data and ownership.
+The mount trees are flat and supply synthetic directory records through
+the existing ProDOS-style interface.
+
+Bank 59 keeps its Minix cache and sends named requests to Bank 58 using
+the direct VFS page-one gateway. The backend returns an unclaimed path
+to Minix. Bank 58 uses its own reference range and temporarily selects
+its bank for nested bulk transfers. ROM-mapped calls use Minix because
+the page-one firmware vector table only has the four original entries.
+
+The hosted and ordinary direct-Minix builds omit the RAM backend.
+The direct loader still requires a separate Bank 59 and top staging
+bank, so stock machines use the hosted Minix path. The on-disk mount
+directories remain present for Minix fallback.

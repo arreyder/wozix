@@ -51,7 +51,7 @@ gcc -std=gnu99 -O2 -DVR_EMU_6502_STATIC -I "$VR" -o "$W/sim" \
     -mcpu=mos65c02 -nostdlib -T os/maux/direct/test/sp.ld -o "$W/sp.bin" \
     os/maux/direct/test/sp.S
 timeout 2400 python3 -I -B scripts/check-direct-workstation.py "$W/sim" \
-    "$W/sp.bin" "$W" "$W/ws.hdv" "$ROOT"
+    "$W/sp.bin" "$W" "$W/ws.hdv" "$ROOT" --tmpfs
 
 python3 -I -B scripts/check-direct-ssc-burst.py "$W" "$W/ws.hdv" \
     build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt

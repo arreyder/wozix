@@ -2,7 +2,7 @@
 """A2-882: boot the workstation card to msh and use it, in the harness
 os/maux/a2boot/test/sim.c with the card of os/maux/direct/test/sp.S.
 
-usage: check-direct-workstation.py SIM CARDROM WORKDIR IMAGE ROOT
+usage: check-direct-workstation.py SIM CARDROM WORKDIR IMAGE ROOT [--tmpfs]
 """
 import os
 import re
@@ -11,6 +11,7 @@ import subprocess
 import sys
 
 SIM, ROM, W, IMAGE, ROOT = sys.argv[1:6]
+TMPFS = sys.argv[6:] == ["--tmpfs"]
 A2M = os.path.join(ROOT, 'build/tools/a2minix')
 STACK_FLOOR = 0x80
 PROMPT = 'msh$'
@@ -132,6 +133,19 @@ check('x' in sc and any('cat /tmp/Case.Name' in l for l in sc),
       'case is kept: /tmp/Ca<TAB>', sc)
 check('log' in sc, 'a command name: basen<TAB>', sc)
 
+def capture_cmd(path, destination):
+    """Copy an ephemeral artifact from the guest before taking its disk snapshot."""
+    return f'cp {path} {destination}'
+
+
+def captured_path(image, path, destination):
+    if TMPFS:
+        missing = subprocess.run([A2M, 'stat', image, path], capture_output=True, text=True)
+        check(missing.returncode != 0 and 'not found' in missing.stderr.lower(),
+              f'{path} is absent from the saved Minix image', missing.stderr.splitlines())
+    return destination
+
+
 print('shell features')
 print('DOS 3.3 image reader')
 dosdisk = os.path.join(W, 'dos-test.hdv')
@@ -156,17 +170,23 @@ subprocess.run([A2M, 'put', dosdisk, dosimage, '/root/fixture.do', '--mode',
 dossaved = os.path.join(W, 'dos-saved.hdv')
 st, sc = run(dosdisk, '--save', dossaved, *steps(
     'dos33cp -l /root/fixture.do',
-    'dos33cp -x /root/fixture.do HELLO /tmp/dosfile'))
+    'dos33cp -x /root/fixture.do HELLO /tmp/dosfile',
+    capture_cmd('/tmp/dosfile', '/root/dos-capture')))
 check(any('HELLO' in line for line in sc), 'DOS catalog listing', sc)
-out = subprocess.run([A2M, 'cat', dossaved, '/tmp/dosfile'], capture_output=True)
+out = subprocess.run([A2M, 'cat', dossaved,
+                      captured_path(dossaved, '/tmp/dosfile', '/root/dos-capture')],
+                     capture_output=True)
 check(out.returncode == 0 and out.stdout == b'ABC', 'DOS binary payload extraction', sc)
 sane(st, sc, 'DOS image reader')
 rawsaved = os.path.join(W, 'dos-raw-saved.hdv')
 st, sc = run(dosdisk, '--unit2', dosimage, '--save', rawsaved, *steps(
     'dos33cp -l /dev/s7d2',
-    'dos33cp -x /dev/s7d2 HELLO /tmp/rawfile'))
+    'dos33cp -x /dev/s7d2 HELLO /tmp/rawfile',
+    capture_cmd('/tmp/rawfile', '/root/raw-capture')))
 check(any('HELLO' in line for line in sc), 'DOS raw block catalog listing', sc)
-out = subprocess.run([A2M, 'cat', rawsaved, '/tmp/rawfile'], capture_output=True)
+out = subprocess.run([A2M, 'cat', rawsaved,
+                      captured_path(rawsaved, '/tmp/rawfile', '/root/raw-capture')],
+                     capture_output=True)
 check(out.returncode == 0 and out.stdout == b'ABC', 'DOS raw block extraction', sc)
 sane(st, sc, 'DOS raw block reader')
 
@@ -179,6 +199,9 @@ subprocess.run([A2M, 'put', disk, script, '/root/selftest.msh', '--mode',
 saved = os.path.join(W, 'after.hdv')
 st, sc = run(disk, '--save', saved, *steps('msh /root/selftest.msh'))
 missing = [e for e in EXPECT if e not in sc]
+if TMPFS:
+    for scratch in ('/tmp/w', '/tmp/Mixed.File'):
+        captured_path(saved, scratch, '')
 check(not missing, 'variables, loops, functions, substitution, redirects, '
       'here-doc, glob (missing: %s)' % missing, sc)
 check({'awk pipe', 'awk close 1792', 'awk system 9'}.issubset(line.strip() for line in sc),
@@ -206,16 +229,18 @@ edscript = os.path.join(W, 'edtest.msh')
 open(edscript, 'w').write(
     "printf 'alpha\\nbeta\\n' > /tmp/ed.txt\n"
     "printf '2s/beta/BETA/\\nw\\nq\\n' | ed /tmp/ed.txt\n"
-    "cat /tmp/ed.txt\n")
+    "cat /tmp/ed.txt\n"
+    "cp /tmp/ed.txt /root/ed-capture\n")
 subprocess.run([A2M, 'put', eddisk, edscript, '/root/edtest.msh', '--mode',
                 '0644'], check=True, capture_output=True)
 st, sc = run(eddisk, '--save', edsaved,
              *steps('msh /root/edtest.msh'))
 check(any('BETA' in l for l in sc), 'guest ed substitutes and writes', sc)
-ed_out = subprocess.run([A2M, 'cat', edsaved, '/tmp/ed.txt'],
+ed_out = subprocess.run([A2M, 'cat', edsaved,
+                         captured_path(edsaved, '/tmp/ed.txt', '/root/ed-capture')],
                         capture_output=True)
 check(ed_out.returncode == 0 and ed_out.stdout == b'alpha\nBETA\n',
-      'guest ed file content on the saved card', sc)
+      'guest ed captured file content', sc)
 sane(st, sc, 'guest ed')
 
 def free_counts(path):
@@ -393,8 +418,8 @@ st, sc = run(disk, '--save', saved, *typed(
     '(login; echo lg=$?; chpasswd apple x; echo cp=$?; bye; echo bye=$?) >>/tmp/log 2>&1',
     'passwd', 'apple', 'n3wpass', 'n3wpass',
     'exit',
-    'echo E""ND3'), '--until', 'END3')
-log = guest_text(saved, '/tmp/log')
+    'cp /tmp/log /root/login-capture; echo E""ND3'), '--until', 'END3')
+log = guest_text(saved, captured_path(saved, '/tmp/log', '/root/login-capture'))
 who = 'uid=1000(apple) gid=100(users) groups=100(users),10(wheel)'
 check(log[:2] == [who, 'apple'], 'login apple: uid 1000, gid 100, whoami', log)
 check(any(l.startswith('apple') and 'tty1' in l for l in log),
@@ -418,6 +443,21 @@ check('passwd.lock' not in r.stdout and 'passwd.new' not in r.stdout and
       'no lock or temporary file left; fsck clean')
 sane(st, sc, 'users')
 
+if TMPFS:
+    st, sc = run(IMAGE, *typed(
+        'echo root >/tmp/root-owned; chmod 666 /tmp/root-owned',
+        'login -f apple',
+        'rm /tmp/root-owned; echo sticky=$?',
+        'echo apple >/tmp/apple-owned; cat /tmp/root-owned /tmp/apple-owned',
+        'rm /tmp/apple-owned; echo own=$?',
+        'echo forbidden >/var/run/apple-owned; echo run=$?',
+        'exit',
+        'echo E""NDRAM'), '--until', 'ENDRAM')
+    check('sticky=1' in sc and 'own=0' in sc and 'root' in sc and 'apple' in sc
+          and any(line.startswith('run=') and line != 'run=0' for line in sc),
+          'tmpfs: sticky unlink, concurrent owners, and root-only /var/run creation', sc)
+    sane(st, sc, 'tmpfs permissions')
+
 # a warm respawn (a freed bank still holding the program, reused with no OPEN)
 # must still ask for x and still honour set-user-ID
 disk3 = os.path.join(W, 'warm.hdv')
@@ -430,8 +470,8 @@ st, sc = run(disk3, '--save', saved3, *typed(
     'su', 'root',
     'id >>/tmp/ww; exit',
     'exit',
-    'echo E""ND7'), '--until', 'END7')
-ww = guest_text(saved3, '/tmp/ww')
+    'cp /tmp/ww /root/warm-capture; echo E""ND7'), '--until', 'END7')
+ww = guest_text(saved3, captured_path(saved3, '/tmp/ww', '/root/warm-capture'))
 check('c0=2' in ww, 'root runs chpasswd once (a usage error): its bank is kept', ww)
 check('c1=126' in ww, 'apple runs it again, warm: still refused (0700)', ww)
 check(any(l.startswith('uid=0(root)') for l in ww),
@@ -521,19 +561,19 @@ saved = os.path.join(W, 'vc-after.hdv')
 st, sc = run(disk, '--save', saved, *on_items([
     (PROMPT, '(echo TTY2-RE""ADY; msh -i) </dev/tty2 >/dev/tty2 2>&1 &'),
     ('+0', '(sleep 8; chvt 2) & sleep 3000'),                  # tty1's job; the glass moves
-    ('TTY2-READY', 'ps >/tmp/q0'),                              # tty2's shell is at its prompt
+    ('TTY2-READY', 'ps >/var/log/q0'),                              # tty2's shell is at its prompt
     ('+0', 'sleep 3001'),
     ('+0', CTRL_C),                                             # on tty2
-    ('+0', 'echo st=$? >/tmp/s1; ps >/tmp/q1; chvt 1'),
+    ('+0', 'echo st=$? >/var/log/s1; ps >/var/log/q1; chvt 1'),
     ('+0', CTRL_C),                                             # on tty1
-    ('+0', 'echo st=$? >/tmp/s2; ps >/tmp/q2; echo ZZ""DONE')]), '--until', 'ZZDONE')
-q0, q1, q2 = (ps_rows(saved, '/tmp/q%d' % i) for i in range(3))
+    ('+0', 'echo st=$? >/var/log/s2; ps >/var/log/q2; echo ZZ""DONE')]), '--until', 'ZZDONE')
+q0, q1, q2 = (ps_rows(saved, '/var/log/q%d' % i) for i in range(3))
 check(has_cmd(q0, 'sleep 3000') and not has_cmd(q0, 'sleep 3001'),
       'tty2 shell is up; tty1 has its job', show(q0))
 check(has_cmd(q1, 'sleep 3000') and not has_cmd(q1, 'sleep 3001') and
-      guest_text(saved, '/tmp/s1')[0] not in ('st=0', ''),
+      guest_text(saved, '/var/log/s1')[0] not in ('st=0', ''),
       '^C on tty2 stopped its sleep (status %s) and left the one on tty1' %
-      guest_text(saved, '/tmp/s1')[0], show(q1))
+      guest_text(saved, '/var/log/s1')[0], show(q1))
 check(not has_cmd(q2, 'sleep 3000') and has_cmd(q2, 'msh -i'),
       '^C on tty1 stopped its sleep; the tty2 shell is still there', show(q2))
 sane(st, sc, 'two consoles')
@@ -545,14 +585,14 @@ shutil.copyfile(IMAGE, disk)
 saved = os.path.join(W, 'getty-after.hdv')
 ssc = os.path.join(W, 'ssc.out')
 st, sc = run(disk, '--save', saved, '--ssc', ssc, *(on_items([
-    (PROMPT, 'ps >/tmp/p0'),
+    (PROMPT, 'ps >/var/log/p0'),
     ('+0', 'getty -1 -h &'),
-    ('+70000000', 'ps >/tmp/p1'),
+    ('+70000000', 'ps >/var/log/p1'),
     ('+12000000', CTRL_C),
-    ('+0', 'ps >/tmp/p2'),
-    ('+90000000', 'ps >/tmp/p3'),
-    ('+50000000', 'ps >/tmp/p4'),
-    ('+12000000', 'ps >/tmp/p5; echo ZZ""DONE')]) + [
+    ('+0', 'ps >/var/log/p2'),
+    ('+90000000', 'ps >/var/log/p3'),
+    ('+50000000', 'ps >/var/log/p4'),
+    ('+12000000', 'ps >/var/log/p5; echo ZZ""DONE')]) + [
     '--ssc-in', '+83000000', '\\r',
     '--ssc-in', '+30000000', 'sleep 3000\\r',
     '--ssc-in', '+70000000', '\\x03',
@@ -561,7 +601,7 @@ st, sc = run(disk, '--save', saved, '--ssc', ssc, *(on_items([
     '--ssc-in', '+40000000', '\\h',
     '--until', 'ZZDONE']))
 wire = open(ssc, 'rb').read().decode('latin-1')
-p0, p1, p2, p3, p4, p5 = (ps_rows(saved, '/tmp/p%d' % i) for i in range(6))
+p0, p1, p2, p3, p4, p5 = (ps_rows(saved, '/var/log/p%d' % i) for i in range(6))
 check('press Return' in wire and wire.count('msh$ ') >= 3 and 'SEROK' in wire and 'BGOK' in wire,
       'the serial session: banner, prompt, ^C leaves the shell, it goes on', wire)
 check(has_cmd(p1, 'sleep 3000') and has_cmd(p1, 'msh -i') and
@@ -582,13 +622,13 @@ disk = os.path.join(W, 'lg.hdv')
 shutil.copyfile(IMAGE, disk)
 saved = os.path.join(W, 'lg-after.hdv')
 st, sc = run(disk, '--save', saved, *on_items([
-    (PROMPT, 'ps >/tmp/r0'),
+    (PROMPT, 'ps >/var/log/r0'),
     ('+0', 'login -f apple'),
     ('+0', 'sleep 3003 &'),
     ('+0', 'sleep 1'),
     ('+0', 'exit'),
-    ('+0', 'sleep 2; ps >/tmp/r1; echo ZZ""DONE')]), '--until', 'ZZDONE')
-r0, r1 = ps_rows(saved, '/tmp/r0'), ps_rows(saved, '/tmp/r1')
+    ('+0', 'sleep 2; ps >/var/log/r1; echo ZZ""DONE')]), '--until', 'ZZDONE')
+r0, r1 = ps_rows(saved, '/var/log/r0'), ps_rows(saved, '/var/log/r1')
 check(not has_cmd(r1, 'sleep 3003') and len(r1) <= len(r0) + 1,
       'logout hangs up the background job login\'s session left (%d rows, was %d)' % (len(r1), len(r0)), show(r1))
 sane(st, sc, 'login logout')
@@ -600,12 +640,12 @@ shutil.copyfile(IMAGE, disk)
 saved = os.path.join(W, 'wr-after.hdv')
 st, sc = run(disk, '--save', saved, *on_items([
     (PROMPT, '(echo TTY2-RE""ADY; login -f apple) </dev/tty2 >/dev/tty2 2>&1 &'),
-    ('+0', 'who >/tmp/w1; echo "ping from root" | write apple; echo wr=$? >/tmp/w2; echo MSG""WR'),
-    ('MSGWR', 'wall everybody listen; echo wl=$? >>/tmp/w2; echo MSG""WL'),
-    ('MSGWL', 'echo hi | write nobody 2>/dev/null; echo wn=$? >>/tmp/w2; echo MSG""WN'),
+    ('+0', 'who >/var/log/w1; echo "ping from root" | write apple; echo wr=$? >/var/log/w2; echo MSG""WR'),
+    ('MSGWR', 'wall everybody listen; echo wl=$? >>/var/log/w2; echo MSG""WL'),
+    ('MSGWL', 'echo hi | write nobody 2>/dev/null; echo wn=$? >>/var/log/w2; echo MSG""WN'),
     ('MSGWN', 'chvt 2'),
     ('TTY2-READY', 'echo ZZ""DONE')]), '--until', 'ZZDONE')
-w1, w2 = (guest_text(saved, '/tmp/w%d' % i) for i in (1, 2))
+w1, w2 = (guest_text(saved, '/var/log/w%d' % i) for i in (1, 2))
 check(any(l.startswith('apple') and 'tty2' in l for l in w1), 'who: apple on tty2', w1)
 check('wr=0' in w2 and 'wl=0' in w2 and 'wn=1' in w2,
       'write and wall deliver; write to nobody is refused', w2)
@@ -621,14 +661,14 @@ saved = os.path.join(W, 'mesg-after.hdv')
 st, sc = run(disk, '--save', saved, *on_items([
     (PROMPT, '(echo TTY2-RE""ADY; login -f apple) </dev/tty2 >/dev/tty2 2>&1 &'),
     ('+0', 'chvt 2'),
-    ('TTY2-READY', 'mesg n; echo mesg=$? >/tmp/w3; echo hi | write apple 2>/tmp/w4; echo wd=$? >>/tmp/w3'),
-    ('+0', 'mesg y; echo mesg=$? >>/tmp/w3; echo self | write apple; echo wy=$? >>/tmp/w3'),
-    ('+0', 'echo ZZ""DONE')]), '--until', 'ZZDONE')
-w3, w4 = (guest_text(saved, '/tmp/w%d' % i) for i in (3, 4))
+    ('TTY2-READY', 'mesg n; echo mesg=$? >/home/apple/mesg-status; echo hi | write apple 2>/home/apple/mesg-error; echo wd=$? >>/home/apple/mesg-status'),
+    ('+0', 'mesg y; echo mesg=$? >>/home/apple/mesg-status; echo self | write apple; echo wy=$? >>/home/apple/mesg-status'),
+    ('+0', 'cp /var/run/utmp /home/apple/utmp-capture; echo ZZ""DONE')]), '--until', 'ZZDONE')
+w3, w4 = (guest_text(saved, '/home/apple/' + name) for name in ('mesg-status', 'mesg-error'))
 check('mesg=1' in w3 and 'wd=1' in w3 and 'mesg=0' in w3 and 'wy=0' in w3,
       'mesg n: apple\'s own write is refused; mesg y: it goes', w3)
 check(any('turned off' in l for l in w4), 'and says why', w4)
-rec = subprocess.run([A2M, 'cat', saved, '/var/run/utmp'], capture_output=True).stdout
+rec = subprocess.run([A2M, 'cat', saved, captured_path(saved, '/var/run/utmp', '/home/apple/utmp-capture')], capture_output=True).stdout
 check(len(rec) >= 32 and rec[0] == 0xA2 and rec[30] == 0,
       'the utmp flag is back to "messages allowed"')
 sane(st, sc, 'mesg')
@@ -667,12 +707,12 @@ shutil.copyfile(IMAGE, disk)
 saved = os.path.join(W, 'clock-after.hdv')
 T = 1797017455                                       # 2026-12-11 19:30:55 UTC
 st, sc = run(disk, '--save', saved, *steps(
-    'echo a >/tmp/before',
-    'settime 2026-12-11 19:30:55; echo st=$? >/tmp/s1',
-    'echo b >/tmp/after; mkdir /tmp/dir',
-    'sleep 10; echo c >>/tmp/after; date >/tmp/d1; ls -l /tmp >/tmp/l1; touch /tmp/t1',
-    'settime junk 2>/dev/null; echo st=$? >>/tmp/s1',
-    "echo 'settime 2030-01-01 2>/tmp/e2; echo st=$? >/tmp/s2' >/tmp/cmds; login -f apple </tmp/cmds",
+    'echo a >/var/log/before',
+    'settime 2026-12-11 19:30:55; echo st=$? >/var/log/s1',
+    'echo b >/var/log/after; mkdir /var/log/dir',
+    'sleep 10; echo c >>/var/log/after; date >/var/log/d1; ls -l /var/log >/var/log/l1; touch /var/log/t1',
+    'settime junk 2>/dev/null; echo st=$? >>/var/log/s1',
+    "echo 'settime 2030-01-01 2>/home/apple/e2; echo st=$? >/home/apple/s2' >/var/log/cmds; login -f apple </var/log/cmds",
     'sync'))
 sane(st, sc, 'clock')
 
@@ -683,18 +723,19 @@ def times_on(img, path):
     return tuple(int(x) for x in m.groups()) if m else None
 
 
-tb, ta, td = (times_on(saved, '/tmp/' + n) for n in ('before', 'after', 'dir'))
+tb, ta, td = (times_on(saved, '/var/log/' + n) for n in ('before', 'after', 'dir'))
 check(tb == (0, 0, 0), 'a file made before the clock is set has no time: %s' % (tb,))
 check(ta and T <= ta[0] <= T + 120 and ta[1] - ta[0] >= 9 and ta[2] == ta[1],
       'a file made after has the time; the write ten seconds later moved mtime and '
       'ctime, not atime: %s (set at %d)' % (ta, T))
 check(td and T <= td[0] == td[1] == td[2] <= T + 120, 'a directory the same: %s' % (td,))
-d1, l1 = guest_text(saved, '/tmp/d1'), guest_text(saved, '/tmp/l1')
+d1, l1 = guest_text(saved, '/var/log/d1'), guest_text(saved, '/var/log/l1')
 check(any(l.startswith('2026-12-11 19:3') or l.startswith('2026-12-11 19:4') for l in d1),
       'date shows the clock', d1)
 check(any('2026-12-11 19:3' in l and l.endswith('after') for l in l1),
       'ls -l shows the file times', l1)
-s1, s2, e2 = (guest_text(saved, '/tmp/' + n) for n in ('s1', 's2', 'e2'))
+s1, s2, e2 = (guest_text(saved, name) for name in
+              ('/var/log/s1', '/home/apple/s2', '/home/apple/e2'))
 check(s1[:2] == ['st=0', 'st=2'], 'settime: root sets it; junk is a usage error', s1)
 check(s2[:1] == ['st=1'] and any('only root' in l for l in e2),
       'settime as apple is refused', s2 + e2)
@@ -735,12 +776,13 @@ print("the VFS bank's soft stack under a heavy workload (A2-906)")
 # rm -r; the five path-splitting calls now share their buffers.
 bank = os.path.join(W, 'stack-bank59.bin')
 st, sc = run(IMAGE, '--bank', '59', bank, *steps(
-    'mkdir -p /tmp/a/b/c/d/e/f/g/h/i/j; echo x >/tmp/a/b/c/d/e/f/g/h/i/j/file_with_a_long_name_0123456789',
-    'cd /tmp; mkdir d1 d9; i=0; while [ $i -lt 12 ]; do mkdir d1/s$i; echo data$i >d1/s$i/f; i=$((i+1)); done',
-    'cat /bin/[a-m]* >/tmp/huge; cat /tmp/huge /tmp/huge >/tmp/huge2; ln /tmp/huge /tmp/hl',
-    'mv /tmp/d1 /tmp/d9x; mkdir /tmp/e1; mv /tmp/d9x /tmp/e1/d9y; mv /tmp/d9 /tmp/e1/d9z; '
-    'mkdir /tmp/r1 /tmp/r2; echo q >/tmp/r1/f; mv /tmp/r1 /tmp/r2',
-    'rm /tmp/huge2 /tmp/huge /tmp/hl; rm -rf /tmp/e1 /tmp/r2; echo gone'))
+    'mkdir /root/a2-stack',
+    'mkdir -p /root/a2-stack/a/b/c/d/e/f/g/h/i/j; echo x >/root/a2-stack/a/b/c/d/e/f/g/h/i/j/file_with_a_long_name_0123456789',
+    'cd /root/a2-stack; mkdir d1 d9; i=0; while [ $i -lt 12 ]; do mkdir d1/s$i; echo data$i >d1/s$i/f; i=$((i+1)); done',
+    'cat /bin/[a-m]* >/root/a2-stack/huge; cat /root/a2-stack/huge /root/a2-stack/huge >/root/a2-stack/huge2; ln /root/a2-stack/huge /root/a2-stack/hl',
+    'mv /root/a2-stack/d1 /root/a2-stack/d9x; mkdir /root/a2-stack/e1; mv /root/a2-stack/d9x /root/a2-stack/e1/d9y; mv /root/a2-stack/d9 /root/a2-stack/e1/d9z; '
+    'mkdir /root/a2-stack/r1 /root/a2-stack/r2; echo q >/root/a2-stack/r1/f; mv /root/a2-stack/r1 /root/a2-stack/r2',
+    'rm /root/a2-stack/huge2 /root/a2-stack/huge /root/a2-stack/hl; rm -rf /root/a2-stack/e1 /root/a2-stack/r2; echo gone'))
 check('gone' in sc, 'the workload ran: deep tree, 600 KB file, mv of directories and files, rm -rf', sc)
 stk = open(bank, 'rb').read()[0xBC00:0xC000]
 low = next((i for i, b in enumerate(stk) if b), 1024)
@@ -829,8 +871,9 @@ for i in range(0, len(cases), 5):       # sim.c takes 16 typed steps at most
     lines.append('(' + '; '.join('echo $((%d / %d)) $((%d %% %d))' % (a, b, a, b)
                                  for a, b in cases[i:i + 5]) + ') >>/tmp/arith')
 lines.append('echo $((0)) $((9)) $((10)) $((99)) $((100)) $((9999)) $((10000)) $((32767)) $((-32768)) >>/tmp/arith')
+lines.append(capture_cmd('/tmp/arith', '/root/arith-capture'))
 st, sc = run(disk, '--save', saved, *steps(*lines))
-got = guest_text(saved, '/tmp/arith')
+got = guest_text(saved, captured_path(saved, '/tmp/arith', '/root/arith-capture'))
 want = ['%d %d' % (c_div(a, b), a - b * c_div(a, b)) for a, b in cases]
 want.append('0 9 10 99 100 9999 10000 32767 -32768')
 check(got[:len(want)] == want,

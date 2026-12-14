@@ -110,7 +110,7 @@ PY
 # A2-929: the boot-time micro-drivers, in /lib/drv
 scripts/build-direct-drivers.sh "$W/drv" >"$W/drv.log"
 args=(--out "$OUT" --tools "$W/tools" --etc "$W/etc" --drv "$W/drv" --usr
-      --zones 16384 --inodes 1024 --mkdir /root --mkdir /usr/log
+      --tmpfs --zones 16384 --inodes 1024 --mkdir /root --mkdir /usr/log
       --mkdir /usr/pkg --mkdir /home --mkdir /home/apple)
 [ -z "$CMDLINE" ] || args+=(--cmdline "$CMDLINE")
 scripts/build-direct-minix-image.sh "${args[@]}"
