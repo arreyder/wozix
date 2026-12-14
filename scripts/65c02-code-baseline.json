@@ -30,10 +30,19 @@
         "0xe000"
       ]
     ],
+    "ld65_extensions": [
+      {
+        "name": "LC bulk I/O",
+        "format": "ld65",
+        "binary": "build/direct/obj/bulkio.lc",
+        "debug": "build/direct/obj/bulkio.dbg"
+      }
+    ],
     "hot": [
       "BC_LOOP"
     ],
     "irq": [
+      "bulk_irq_entry",
       "KRN_IRQ_ENTRY",
       "MAIN_IRQ_SHIM",
       "NET_ISR",
@@ -44,11 +53,12 @@
       "Main",
       "LSEG",
       "LSEG2",
-      "KSEG"
+      "KSEG",
+      "LC bulk I/O"
     ],
     "banked_ranges": [
       [
-        "0xe300",
+        "0xe200",
         "0xff00"
       ]
     ],

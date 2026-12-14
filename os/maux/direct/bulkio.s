@@ -5,6 +5,7 @@
         .include "bulkio.inc"
 
         .assert * = BULK_IRQ, lderror, "bulk IRQ address"
+bulk_irq_entry:
         jmp irq
         .assert * = BULK_VFS, lderror, "bulk VFS address"
         jmp vfs_copy

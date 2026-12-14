@@ -448,13 +448,16 @@ def analyze(image, policy, strict_advisories=False):
 def check_irq(image, policy, address):
     if not policy.get("irq"):
         return
+    resident = set(policy["resident"])
     instructions = {}
-    for (_, pc), ins in image.instructions.items():
+    for (region, pc), ins in image.instructions.items():
+        # Cutover artifacts can overlap live LC code at the same address.
+        if region not in resident:
+            continue
         if pc in instructions:
-            raise ValueError(f"ambiguous IRQ address {pc:04X}")
+            raise ValueError(f"ambiguous resident IRQ address {pc:04X}")
         instructions[pc] = ins
     roots = [(address(name), name) for name in policy["irq"]]
-    resident = set(policy["resident"])
     banked = [(int(left, 0), int(right, 0)) for left, right in policy.get("banked_ranges", [])]
     gateways = {(address(site), address(target))
                 for site, target in policy.get("trampolines", {}).items()}
@@ -504,7 +507,8 @@ def check_irq(image, policy, address):
             for destination in targets:
                 if (ins.pc, destination) in gateways:
                     continue
-                region = next((r for r, lo, hi in image.ranges if lo <= destination < hi), None)
+                region = (instructions[destination].region if destination in instructions
+                          else next((r for r, lo, hi in image.ranges if lo <= destination < hi), None))
                 if ((region is not None and region not in resident)
                         or any(lo <= destination < hi for lo, hi in banked)):
                     image.report("irq", f"{name} reaches {ins.region}:{ins.pc:04X} -> "
@@ -525,7 +529,15 @@ def read_image(spec, root):
     if form == "merlin":
         binaries = [(segment, root / path, int(origin, 0))
                     for segment, path, origin in spec["binaries"]]
-        return merlin_image(name, root / spec["listing"], binaries)
+        image = merlin_image(name, root / spec["listing"], binaries)
+        for extension in spec.get("ld65_extensions", []):
+            extra = read_image(extension, root)
+            image.instructions.update(extra.instructions)
+            image.symbols.extend(extra.symbols)
+            image.files.extend(extra.files)
+            image.findings.extend(extra.findings)
+            image.data_references.update(extra.data_references)
+        return image
     if form == "ld65":
         link_map = root / spec["map"] if "map" in spec else None
         return ld65_image(name, root / spec["binary"], root / spec["debug"], link_map,

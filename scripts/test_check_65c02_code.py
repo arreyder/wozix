@@ -104,6 +104,29 @@ class CodeGateTest(unittest.TestCase):
         self.check(spec, "irq")
         self.check(spec | {"trampolines": {"SERVICE": "BANK_FUNC"}})
 
+    def test_irq_walk_uses_live_lc_code_at_cutover_address(self):
+        main = [("IRQ", "4c 00 e1", "Code")]
+        cutover = [("CUTOVER", "4c 00 e2", "Code")]
+        spec = self.merlin([("Main", 0x2000, main), ("CSEG", 0xe100, cutover)])
+        binary = self.root / "lc.bin"
+        binary.write_bytes(bytes.fromhex("40"))
+        (self.root / "lc.dbg").write_text(
+            'seg\tid=0,name="CODE",start=0xe100,size=1,ooffs=0\n'
+            'span\tid=0,seg=0,start=0,size=1\n')
+        spec |= {
+            "irq": ["IRQ"], "resident": ["Main", "bulk"],
+            "banked_ranges": [["0xe200", "0xff00"]],
+            "ld65_extensions": [
+                {"name": "bulk", "format": "ld65", "binary": "lc.bin", "debug": "lc.dbg"}
+            ],
+        }
+        self.check(spec)
+        binary.write_bytes(bytes.fromhex("4c 00 e2"))
+        (self.root / "lc.dbg").write_text(
+            'seg\tid=0,name="CODE",start=0xe100,size=3,ooffs=0\n'
+            'span\tid=0,seg=0,start=0,size=3\n')
+        self.check(spec, "irq")
+
     def test_ld65_data_span_and_unreferenced_static_function_and_data(self):
         # RODATA begins within a containing ca65 macro/proc span.
         (self.root / "cc.bin").write_bytes(b"\xad\x05\x20\x60\x03\x02\x60")

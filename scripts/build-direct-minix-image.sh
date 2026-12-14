@@ -97,7 +97,7 @@ echo "== COPYIN_LC =="
 cp "$O/copyin.lc" "$O/copyin.page"
 truncate -s 256 "$O/copyin.page"
 "$TC/ca65" -g --cpu 65C02 -I "$O" -o "$O/bulkio.o" os/maux/direct/bulkio.s
-"$TC/ld65" -C os/maux/direct/bulkio.cfg -Ln "$O/bulkio.lbl" -o "$O/bulkio.lc" "$O/bulkio.o"
+"$TC/ld65" -C os/maux/direct/bulkio.cfg -Ln "$O/bulkio.lbl" --dbgfile "$O/bulkio.dbg" -o "$O/bulkio.lc" "$O/bulkio.o"
 cat "$O/bulkio.lc" >>"$O/copyin.page"
 truncate -s 512 "$O/copyin.page"
 
