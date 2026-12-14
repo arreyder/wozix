@@ -4,8 +4,10 @@
 Synthetic .lbl + objdump-text + a2emu65-profile fixtures cover
 static-only and profile-guided ranking, the safety exclusions
 (address-taken, indexed layout, code/SMC symbols from a Merlin
-listing, reserved ZP, no allocatable hole), headroom accounting per
-target, and byte-identical JSON across runs. No toolchain needed.
+listing, reserved ZP, no allocatable hole), the deny list (Bank-59 ABI
+page + runtime `_errno`), the kernel-target budget caveat, headroom
+accounting per target, and byte-identical JSON across runs. No
+toolchain needed.
 """
 import json
 import os
@@ -33,6 +35,9 @@ al 002300 .indexed_var
 al 002301 .ix_next
 al 002400 .big_var
 al 002600 .big_next
+al 002500 .bank59_zp_save
+al 002520 .bank59_mbox
+al 002540 ._errno
 """
 
 
@@ -49,6 +54,9 @@ def objdump_text():
     lines.append("    %x:\tlda\t$2400 <big_var>" % (pc + 16))
     lines.append("    %x:\tsta\t$2 <rc_resident>" % (pc + 20))
     lines.append("    %x:\tlda\t$60 <zp_ok>" % (pc + 24))
+    lines.append("    %x:\tlda\t$2500 <bank59_zp_save>" % (pc + 28))
+    lines.append("    %x:\tsta\t$2520 <bank59_mbox>" % (pc + 32))
+    lines.append("    %x:\tlda\t$2540 <_errno>" % (pc + 36))
     return "\n".join(lines) + "\n", pc
 
 
@@ -132,6 +140,22 @@ class TestZpAdvisor(unittest.TestCase):
         # Already-ZP in the allocatable region: neither promoted nor blocked.
         self.assertNotIn("zp_ok", cands)
         self.assertNotIn("cold_next", cands)
+
+    def test_deny_list_and_kernel_caveat(self):
+        result, _ = self.advise_json()
+        cands = self.by_name(result)
+        for name in ("bank59_zp_save", "bank59_mbox", "_errno"):
+            self.assertEqual(cands[name]["status"], "blocked", cands[name])
+            self.assertIn("deny_list", cands[name]["reasons"])
+            self.assertTrue(cands[name]["deny_reason"])
+        self.assertIsNone(result["caveat"])
+        # Kernel target: the pool is negotiated, not a budget, and the
+        # result says so in JSON and in the table.
+        kresult, _ = self.advise_json("--target", "kernel")
+        self.assertIn("$D0-$FF", kresult["caveat"])
+        self.assertIn("3 B", kresult["caveat"])
+        self.assertIn("negotiated", kresult["caveat"])
+        self.assertIn("caveat:", self.advise("--target", "kernel").stdout)
 
     def test_headroom_llvm_and_kernel(self):
         result, _ = self.advise_json()

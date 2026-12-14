@@ -1,5 +1,10 @@
 #!/bin/sh
 # Build and audit the representative emitted W65C02S artifact set.
+#
+# --built skips the direct-minix image rebuild (test-direct-minix.sh already
+# built these exact inputs). It is not read-only: the gate still stages
+# build/bin/maux/* and (re)builds the three drivers into
+# build/65c02-code/drivers/ before auditing them.
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
@@ -7,8 +12,8 @@ cd "$ROOT"
 stage_preflight_env "$ROOT"
 case $#:$* in
     0:) scripts/build-direct-minix-image.sh ;;
-    1:--built) ;;  # test-direct-minix.sh already rebuilt these exact inputs
-    *) echo "usage: $0 [--built]" >&2; exit 2 ;;
+    1:--built) ;;  # skip the image rebuild; still stages build/bin/maux/* and build/65c02-code/drivers/
+    *) echo "usage: $0 [--built]  (--built: skip the direct-minix image rebuild; still stages build/bin/maux/* and builds the drivers into build/65c02-code/drivers/)" >&2; exit 2 ;;
 esac
 python3 -W error -B -m unittest discover -s scripts -p 'test_check_65c02_code.py'
 stage_make bin/maux/cbank.bin "$ROOT/build/bin/maux-llvm/cbank.bin" \

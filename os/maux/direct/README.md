@@ -108,7 +108,7 @@ qualification of these network modes remains open.
 | LC `$E100-$E1FF` | Main IRQ entry and shared VFS/file bulk copy (A2-1003) |
 | LC `$E200-$FEFF` | the **driver arena** (7,424 B): `/lib/drv/*.drv` images, below; nothing stays there unless a driver says it is resident. `$FF00-$FFFF` is the vectors and the `RTS` at `$FF58` |
 | LC bank 1 `$D000-$DFFF` | ProDOS's, now **free (4 KB), not yet used**; `KSEG_CALL` does not reach it |
-| aux bank 59 | Minix library and `pdos.c` (own link script, `b59.ld`); the image ends `$B5C3`, 1,549 B below the fixed page at `$BBD0` |
+| aux bank 59 | Minix library and `pdos.c` (own link script, `b59.ld`); the `-DA2_TMPFS=1` build ends at `$BB24` (`.bss` + `.noinit`), 172 B below the fixed page at `$BBD0` (the pre-tmpfs build ended at `$B5C3`, 1,549 B below); the soft stack `$BC00-$BFFF` is gated at 800 B by `scripts/check-b59-stack.py` |
 
 ## Speed and interrupting (A2-885)
 
@@ -156,7 +156,7 @@ integers after the first take `rc2..` in order, the first integer takes
 `A:X`, an integer result is in `A`/`A:X` and **a pointer result is in
 `rc2:rc3`**. With `mx_dir_step` reading from the cached zone, `mx_read` has no
 caller left here and the linker drops its 1.2 KB: the bank went from 159 B free
-to 1,549 B.
+to 1,549 B (pre-tmpfs).
 
 `COPYOUT_ENTRY` (main to a process bank: the program load, a fork, every disk
 block) patches four `lda/sta abs,y` pairs once per call and copies four bytes a

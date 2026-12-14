@@ -18,6 +18,21 @@ Inputs (any mix, auto-detected by suffix):
   *.txt           folded profile text lines carrying `region:$ADDR` and a
                   cycle count (also auto-read when given with --profile).
 
+Cycle-profile region labels (folded text is `region:$PC cycles`): the
+label is only a tag -- cycles are keyed by PC, so feed the slice whose
+PC space matches the artifact. The lab's `watched-sim` writer picks the
+label from the live softswitches (`prof[altzp ? 2 : ramrd && bank == 59
+? 1 : 0]`):
+  k   main zero page, non-ALTZP -- the flat kernel (and any aux bank
+      other than 59 while ALTZP is off, which can collide with an
+      app's link range)
+  v   bank 59 -- the VFS bank
+  u   ALTZP -- the userland process's own aux zero page; the Bank-58
+      tmpfs backend runs there too
+Produce the audit tables with `k` for the kernel, `v` for Bank 59 and
+`u` for userland/Bank 58: a mismatched slice can silently attribute
+cycles to colliding addresses.
+
 Safety filters (a candidate with any hit is reported blocked, with reasons):
   address_taken   symbol used as an immediate/address operand (`#<sym`,
                   `#>sym`, `#sym`) -- its address escapes to code that a
@@ -43,6 +58,14 @@ docs/architecture/minix-v2-phase4-cutover-abi.md, kernel skill):
     clobber zones, $FF kernel LC-bank shadow -- all reserved; the rest of
     $00-$FE minus existing ZP symbols is the allocatable pool a kernel
     change would have to negotiate explicitly (still reported, flagged).
+    The kernel table carries a `caveat` field: `check-banked-kernel-abi.py`
+    holds the kernel ZP band $D0-$FF at a 3 B floor (holes $F2/$FD/$FE),
+    so the negotiated pool is not a budget.
+
+Deny list (reported `blocked(deny_list)` with a `deny_reason`, whatever
+the reference analysis says): the fixed Bank-59 ABI page (`bank59_zp_save`,
+`bank59_mbox`; the linker's `.bank59_zpsave`/`.bank59_mbox` section names
+are dot-prefixed and already excluded) and runtime-owned `_errno`.
 
 Static saving model (65C02): an absolute (3-byte) load/store/compare
 operand becomes zero-page (2 bytes): 1 static byte per absolute reference
@@ -102,6 +125,26 @@ INT_RE = re.compile(r"\d+")
 
 DATA_TYPES = set("bBdDsSaAgG")
 CODE_TYPES = set("tTwW")
+
+# ABI-fixed blocks and runtime-owned symbols: never promotable into a ZP
+# pool, whatever the reference analysis says. `_errno` belongs to the
+# SDK/libc runtime, not the application; the Bank-59 pair is the fixed
+# $BBD0 page (zero-page save + mailbox). The dotted section aliases are
+# listed for completeness (leading-dot symbols are skipped anyway).
+DENY_LIST = {
+    "bank59_zp_save": "Bank-59 ABI zero-page save page ($BBD0) -- fixed address",
+    "bank59_mbox": "Bank-59 ABI mailbox ($BBF0) -- fixed address",
+    ".bank59_zpsave": "Bank-59 ABI zero-page save page (section alias)",
+    ".bank59_mbox": "Bank-59 ABI mailbox (section alias)",
+    "_errno": "runtime-owned errno (SDK/libc) -- not the app's to move",
+}
+
+KERNEL_ZP_CAVEAT = (
+    "kernel target: the reported pool is the negotiated pool, not a budget. "
+    "check-banked-kernel-abi.py holds the kernel ZP band $D0-$FF at a 3 B "
+    "floor (holes $F2/$FD/$FE), so any promotion there needs a deliberate "
+    "floor revision plus IRQ/bank-shadow review."
+)
 
 
 class Symbol:
@@ -365,6 +408,9 @@ def analyze(symbols, refs, cycles_by_pc, target):
         if not abs_refs:
             continue
         reasons = []
+        deny_reason = DENY_LIST.get(name)
+        if deny_reason:
+            reasons.append("deny_list")
         if any(r.immediate_addr for r in srefs):
             reasons.append("address_taken")
         if any(r.indexed for r in srefs if r.absolute):
@@ -376,7 +422,7 @@ def analyze(symbols, refs, cycles_by_pc, target):
         static_saved = len(abs_refs)
         dynamic_saved = sum(cycles_by_pc.get(r.addr, 0) for r in abs_refs)
         zp_bytes = max(1, sym.size)
-        cands.append({
+        candidate = {
             "name": name,
             "address": f"${sym.addr:04X}",
             "zp_bytes": zp_bytes,
@@ -387,11 +433,15 @@ def analyze(symbols, refs, cycles_by_pc, target):
             "dynamic_per_zp_byte": round(dynamic_saved / zp_bytes, 4),
             "status": "blocked" if reasons else "safe",
             "reasons": sorted(set(reasons)),
-        })
+        }
+        if deny_reason:
+            candidate["deny_reason"] = deny_reason
+        cands.append(candidate)
     cands.sort(key=lambda c: (-c["dynamic_per_zp_byte"],
                               -c["static_per_zp_byte"], c["name"]))
     return {
         "target": target,
+        "caveat": KERNEL_ZP_CAVEAT if target == "kernel" else None,
         "zp_headroom_bytes": total_free,
         "zp_largest_hole_bytes": largest_hole,
         "zp_holes": [[f"${a:02X}", f"${b - 1:02X}"] for a, b in holes],
@@ -409,6 +459,8 @@ def render_table(result, top):
            result["profile_cycles"]),
         "%-28s %6s %5s %7s %8s  %s" % ("symbol", "addr", "zpB", "static", "dynamic", "status"),
     ]
+    if result.get("caveat"):
+        lines.append("caveat: " + result["caveat"])
     for c in result["candidates"][:top]:
         status = c["status"]
         if c["reasons"]:
@@ -462,7 +514,10 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("artifacts", nargs="+", type=Path,
                     help=".elf/.map/.lbl/*_Output.txt/.lst artifacts, profile .json/.txt")
-    ap.add_argument("--profile", type=Path, help="cycle profile (.json or folded .txt)")
+    ap.add_argument("--profile", type=Path,
+                    help="cycle profile (.json or folded 'region:$PC cycles' text; "
+                         "watched-sim labels: k=main-ZP/non-ALTZP, v=bank 59, "
+                         "u=ALTZP userland/Bank-58)")
     ap.add_argument("--target", choices=sorted(ZP_MAP), default="llvm")
     ap.add_argument("--top", type=int, default=20)
     ap.add_argument("--json", action="store_true", help="emit JSON only")
