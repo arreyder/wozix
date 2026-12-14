@@ -90,7 +90,7 @@ python3 -I scripts/direct-kbind.py "$K/build/MAUXPLAY.SYSTEM_Output.txt" "$O/kbi
 # staged at $0A00 by a segment of their own (A2-933; they were in the init segment's
 # text buffer until the BSS moved): __init copies them to the card first thing.
 echo "== COPYIN_LC =="
-"$TC/ca65" --cpu 65C02 -o "$O/copyin.o" os/maux/direct/copyin.s
+"$TC/ca65" --cpu 65C02 -I "$O" -o "$O/copyin.o" os/maux/direct/copyin.s
 "$TC/ld65" -C os/maux/direct/copyin.cfg -o "$O/copyin.lc" "$O/copyin.o"
 # __init copies the whole page to $E000, so what follows COPYIN_LC is staged as zeros
 # (A2-982): $E0C0-$E0FF, the socket driver ABI's page, is clear at every boot.

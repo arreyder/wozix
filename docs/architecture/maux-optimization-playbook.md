@@ -24,6 +24,8 @@
 | 16 | **Fixed-address aligned RAM lanes** | A2-1011 HOST copy **26.77–31.87%** fewer cycles, BankCopy clear model **25.27–27.26%**. | Benchmark generator. | Use for disjoint, page-contained RAM at known addresses. The existing generic entry points still handle arbitrary pointers, counts and bank state. |
 | 17 | **Two 16-byte CRC-16/CCITT tables** | A2-1011 HOST **52.13–57.86%** fewer cycles, **95–97 B** linked against **275–301 B** for the standalone cc65 reference. | Benchmark generator. | Consider for fixed-size, size-constrained paths after measuring with the production compiler and linker. |
 | 18 | **Filter a table sweep on a main-RAM shadow that already exists** | A2-1018 HOST `^C`/`^Z` sweep **−47.7% to −77.7%** cycles with 0-2 foreground processes (14,788 → 3,291 idle), **+12 B** flat, no new write sites. | `PRC_FG_SWP` on `K_PAR_SHD`. | Before adding a shadow array, check whether an existing one already answers the loop's skip test. |
+| 19 | **Per-descriptor columns in the direct kernel** | A2-1023 HOST `PRC_GET_FDOBJ` **221 → 60–62 cycles** with LC RAM mapped. `SK_FDSOCK` saves **57.8–62.1%** across open and closed descriptors. | Direct boot, eight FD columns in aux bank 0. | Keep the small, bank-qualified read helper in common LC RAM. Preserve the page-one copy fallback when ROM is mapped and clear the eight cells on PID reuse. |
+| 20 | **Reuse transfer scratch for Bank 59 pathnames** | A2-1022 HOST reclaimed **262 B** below $BBD0 with three root cache slots. | Direct Minix pathname operations. | Keep both resolved paths live in disjoint ranges for rename and link. |
 
 ## Rejected / Dead-End Optimizations (Do Not Retry Without New Evidence)
 

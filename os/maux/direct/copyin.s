@@ -30,6 +30,7 @@ K_CPY_ERR   = $FC
 RAMRDMAIN   = $C002
 RAMRDAUX    = $C003
 
+        .include "kbind.inc"
         .export copyin_lc
 copyin_lc:
         lda K_CPY_PROC+1
@@ -116,3 +117,17 @@ copyin_lc:
         sta (K_CPY_MAIN),y
         iny
         bra @tail
+
+; FD columns live in aux bank 0. The flat entry selects bank 0
+; with IRQs masked, checks RDLCRAM and passes the index in X.
+        .assert * = K_FD_COL_READ, lderror, "FD lookup entry"
+        .assert <K_FD_COLS = 0, error, "FD columns must be page aligned"
+        sta RAMRDAUX
+        bcc @fdlo
+        lda K_FD_COLS+$100,x
+        bra @fddone
+@fdlo:  lda K_FD_COLS,x
+@fddone:
+        sta RAMRDMAIN
+        rts
+        .assert * <= $E0C0, lderror, "socket mailbox overlap"
