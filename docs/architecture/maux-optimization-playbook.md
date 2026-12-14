@@ -70,6 +70,30 @@ built system. Retain the benchmark generator and compact measured
 strategies for follow-up. All variants can be regenerated to reproduce
 the rejected results.
 
+### A2-1022 Bank 59 scratch reuse and P1.3 closure (HOST)
+
+Bank 59 now reuses its 512-byte transfer block for the input pathname
+and two resolved paths. Rename and link keep both paths live in disjoint
+ranges. The map showed 260 B less BSS and 2 B less linked code, raising
+free space below $BBD0 from 118 to 380 B with all three root cache slots.
+The equal-packing 128 KiB read went from 17,324,869 to 17,317,722 cycles.
+Both images issued 302 SmartPort reads and zero writes during that
+read. The scratch change is independent of tmpfs.
+
+The direct build now audits the LC staging package. The checker binds the
+linked COPYIN prefix and bulk I/O bytes to the staged pages and checks
+that A2K1 embeds those same pages. A 19-byte extension ending at $E0BF
+passed. Moving it one byte later failed at $E0C0, the first byte of the
+socket ABI.
+
+The Bank 58 execution gateway fit with 1 B free at $E100 and 1 B free
+before the socket ABI. The test descriptor route and real banked
+parameter copies consumed all 380 B of Bank 59 space before exposing
+any namespace. Adding a fixture unlink route exceeded $BBD0 by 15 B.
+These bounds exclude a real open/create path, permissions, and a
+filesystem handler. Close this P1.3 placement with the shared scratch
+and audit retained. The tmpfs trials remain outside the guest build.
+
 ## Maintenance Rule
 - Whenever a new task achieves a verified **≥15% cycle/latency win, ≥2× throughput win, or material stack/headroom win**, add a one-line row to the Proven table (with task ID and measured delta).
 - Whenever an optimization hypothesis is **disproven or rejected**, add a one-line row to the Rejected table so future agents never waste turns retrying dead ends.
