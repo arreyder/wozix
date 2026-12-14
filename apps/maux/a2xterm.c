@@ -116,7 +116,9 @@ int main(int argc,char **argv) {
          * fixed 8x13 metrics; OpenFont still loads "fixed" (no reply). */
         xt_builtin_keymap(keymap);
         cell_w=XT_CELL_W; cell_h=XT_CELL_H; font_ascent=XT_FONT_ASCENT;
-        if(x11_open_fixed_font(&c,font)) {
+        memset(req,0,20); req[0]=45; req[2]=5; x11_put32(req+4,font);
+        x11_put16(req+8,5); memcpy(req+12,"fixed",5);
+        if(send_req(&c,20)) {
             fputs("a2xterm: fixed font open failed\n",stderr); x11_close(&c); return 1;
         }
     }

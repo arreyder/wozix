@@ -36,8 +36,6 @@ int x11_read_event(struct x11_conn *c, struct x11_event *ev, int timeout_ms);
 int x11_keyboard_map(struct x11_conn *c, uint16_t map[256][2]);
 int x11_fixed_font(struct x11_conn *c, uint32_t font, unsigned *width,
                    unsigned *height, unsigned *ascent);
-/* OpenFont("fixed") only: no reply, no QueryFont (A2-1047 fast startup). */
-int x11_open_fixed_font(struct x11_conn *c, uint32_t font);
 void x11_close(struct x11_conn *c);
 
 /* The next free resource id, from the server's base/mask. 32-bit: a server
