@@ -536,14 +536,13 @@ what is safe.
 |---|---|---:|---:|
 | Bank 59 `pdos.c` | `ino` 2, `ref_ino` 2, `dircur` 8, `rc_next` 1 | `b59.bin` | **-76 B** |
 | Bank 59 VFS (0017) | `mx_uid` 2, `mx_now` 4, `mx_lookup_dirty` 1 | (same `b59.bin`) | |
-| Bank 58 `dispatch.c` | `uid` 2 | `b58.bin` | -14 B |
 | `msh` | `hcnt` 1, `pos_av` 2, `is_tty` 1, `brk_n` 1, `cont_n` 1, `last_rc` 2 | `msh.bin` | -62 B |
 | `ed` | `nlines` 2, `cur` 2, `dirty` 1, `warned` 1 | `ed.bin` | -86 B |
 | `netd` | `dbg_loops`..`dbg_perr` 10, `dbg_rbytes` 2 | `netd.bin` | -41 B |
 | `httpd` | `pool` 10, `active` 6, `docroot` 2 | `httpd.bin` | -46 B |
 | `a2xterm` | `cell_w` 2, `cell_h` 2 | `a2xterm.bin` | -20 B |
 
-Total **-345 B** over 7 artifacts; no binary grows. Bank 59 free below
+Total **-331 B** over 6 artifacts; no binary grows. Bank 59 free below
 `$BBD0` 262 -> **358 B**; its ZP data sits at `$A0-$BD`, clear of the
 `$F7-$FC` kernel copy scratch. The VFS bytes ride
 `os/maux/direct/vfs/0017-A2-1073-zero-page-promotions.patch`
@@ -560,6 +559,14 @@ reaches the copy hooks (`pd_cin(&t, ...)` soft-stack locals are fine —
 they live in RAM). Also: Bank 59/58 ZP is **not zeroed at load** (no
 crt0 there), so only write-before-read state moves; app `.zp.bss` *is*
 zeroed by the SDK crt0, so app statics keep their `.bss` semantics.
+
+**Rejected in this wave: Bank 58 `dispatch.c` `uid` (2 ZP B, -14 B).**
+Promoted alone it flipped exactly one `check-direct-ssc-burst` case
+(`jumper-off slip 9600 baud payload=176 delay=340000`) from 0 drops /
+60/60 to 8 drops / 59/60 — a real SSC ring overflow, not a check
+tolerance (the identical card without only that 2-byte move passes).
+A timing-marginal candidate worth 14 bytes is not worth a serial-drop
+regression; `dispatch.c` is unchanged.
 
 Matched `sim` runs (same harness/clock; base `8f9e519e` vs head
 `cb8cdca6`): 8 workstation commands -0.74%..+0.22% except `man ls`
