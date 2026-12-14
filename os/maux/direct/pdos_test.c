@@ -13,6 +13,7 @@ static uint8_t *img;
 static long img_len;
 static int checks, failed;
 static unsigned block_reads;
+static uint32_t fail_read_block = UINT32_MAX;
 
 #define CHECK(c, ...) do { checks++; if (!(c)) { failed++; \
     printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); \
@@ -21,7 +22,7 @@ static unsigned block_reads;
 static int rd(void *ctx, uint32_t blk, uint8_t *buf)
 {
     (void)ctx;
-    if ((long)(blk + 1) * 512 > img_len)
+    if (blk == fail_read_block || (long)(blk + 1) * 512 > img_len)
         return -5;
     block_reads++;
     memcpy(buf, img + blk * 512, 512);
@@ -169,6 +170,29 @@ static void evict_zones(void)
     for (unsigned i = 1; i <= MX_CACHE_SLOTS; i++)
         CHECK(mx_cache_get(&pd.fs, pd.fs.s_zones - i), "read unrelated zone");
     block_reads = 0;
+}
+
+static void check_failed_zone_fill(void)
+{
+    uint32_t old = pd.fs.s_zones - MX_CACHE_SLOTS;
+    uint32_t incoming = old - 1;
+    uint8_t *old_data = img + old * 1024;
+    uint8_t *incoming_data = img + incoming * 1024;
+    const uint8_t *data;
+
+    memset(old_data, 0x6a, 1024);
+    memset(incoming_data, 0x95, 1024);
+    for (uint32_t zone = old; zone < pd.fs.s_zones; ++zone)
+        CHECK(mx_cache_get(&pd.fs, zone), "warm zone %u", zone);
+    fail_read_block = incoming * 2 + 1;
+    CHECK(!mx_cache_get(&pd.fs, incoming), "second half read must fail");
+    fail_read_block = UINT32_MAX;
+    data = mx_cache_get(&pd.fs, old);
+    CHECK(data && !memcmp(data, old_data, 1024),
+          "old zone is never served under a partially overwritten cache tag");
+    data = mx_cache_get(&pd.fs, incoming);
+    CHECK(data && !memcmp(data, incoming_data, 1024),
+          "retry loads both halves of the incoming zone");
 }
 
 static void check_lookup_cache(void)
@@ -718,6 +742,7 @@ int main(int argc, char **argv)
     if (argc == 3)                  /* only that, on another geometry */
         return failed ? 1 : 0;
 
+    check_failed_zone_fill();
     check_lookup_cache();
 
     CHECK(create("/etc/dated", 0x04, 0, 1) == 0, "create /etc/dated");

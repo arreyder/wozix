@@ -1,21 +1,28 @@
 #!/usr/bin/env python3
 """HOST direct-boot VFS workloads. Run from the lab root.
 
-Usage: python3 scripts/bench-direct-vfs.py SIM CARDROM IMAGE
+Usage: python3 scripts/bench-direct-vfs.py SIM CARDROM IMAGE [--profile DIR]
 Uses the built SDK and a2minix. Installs fixtures on a temporary copy.
 The cycle and 512-byte I/O window runs from Return consumption to the
 completion marker. The simulated SmartPort does not charge device latency.
 """
+import argparse
 import importlib.util
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import tempfile
 
 
 def main():
-    sim, rom, original = sys.argv[1:]
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('sim')
+    parser.add_argument('rom')
+    parser.add_argument('image')
+    parser.add_argument('--profile', type=Path)
+    args = parser.parse_args()
+    if args.profile:
+        args.profile.mkdir(parents=True, exist_ok=True)
     sibling = Path(__file__).with_name('bench-direct-workstation.py')
     spec = importlib.util.spec_from_file_location('workstation', sibling)
     workstation = importlib.util.module_from_spec(spec)
@@ -25,6 +32,7 @@ def main():
         ('httpd-like 4 KiB', 'vfsread /large.html'),
         ('msh PATH', 'true && test 1 = 1 && true && test 1 = 1 && true'),
         ('lsx scan', 'lsx -l /etc && lsx -l /etc && lsx -l /etc'),
+        ('sequential 128 KiB', 'vfsread /stream.bin'),
     ]
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
@@ -32,21 +40,25 @@ def main():
         program = work / 'vfsread'
         index = work / 'index.html'
         large = work / 'large.html'
-        shutil.copyfile(original, image)
+        stream = work / 'stream.bin'
+        shutil.copyfile(args.image, image)
         subprocess.run(['sdk/maux/bin/mos-maux-clang', '-Oz', '-o', program,
                         'tests/minix-vfs/static-read.c'], check=True)
-        body = bytes(offset // 128 + offset % 128 for offset in range(4096))
+        body = bytes((offset // 128 + offset % 128) & 255
+                     for offset in range(128 * 1024))
         index.write_bytes(body[:3072])
-        large.write_bytes(body)
+        large.write_bytes(body[:4096])
+        stream.write_bytes(body)
         for src, dst, mode, gid in [(program, '/bin/vfsread', '0755', '0x0800'),
                                (index, '/index.html', '0644', '0'),
-                               (large, '/large.html', '0644', '0')]:
+                               (large, '/large.html', '0644', '0'),
+                               (stream, '/stream.bin', '0644', '0')]:
             subprocess.run(['build/tools/a2minix', 'put', image, src, dst,
                             '--mode', mode, '--gid', gid], check=True)
         print('workload\tcycles\treads\twrites', flush=True)
         for name, command in workloads:
             name, cycles, reads, writes, done = workstation.one(
-                sim, rom, image, name, f'{command} || exit', None)
+                args.sim, args.rom, image, name, f'{command} || exit', args.profile)
             if not done:
                 raise SystemExit(f'{name}: did not complete')
             print(f'{name}\t{cycles}\t{reads}\t{writes}', flush=True)
