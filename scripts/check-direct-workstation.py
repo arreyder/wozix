@@ -271,8 +271,8 @@ check(m and int(m[1]) - int(m[2]) == int(m[3]) == zfree,
       % (m and m[2], m and m[3], zfree, ifree), sc)
 # A2-894: the lab tools plus halt and reboot, which the image builder adds as
 # hard links to shutdown and bye (one inode, two names each); A2-902 added
-# settime, resvtest and lattest.
-check('186' in [l.strip() for l in sc], '186 programs in /bin (lab tools incl. ed replacing the release ed, plus release tools and halt/reboot links)', sc)
+# settime, resvtest and lattest; A2-1070 added the 9-tool QoL pack.
+check('195' in [l.strip() for l in sc], '195 programs in /bin (lab tools incl. ed replacing the release ed, plus release tools, the QoL pack and halt/reboot links)', sc)
 # A2-894: halt and reboot are hard links to shutdown and bye (one inode, two
 # names each), which is what makes /bin 170 rather than 168.
 rows = {}
@@ -500,6 +500,27 @@ check('chp=0' in ls and 'locked=1' in ls and 'nobody=1' in ls,
 fresh = passwd_of(saved, 'apple')
 check(fresh and pw_ok(fresh, 'fresh1'), 'chpasswd wrote fresh1 (blocked was refused)')
 sane(st, sc, 'users, again')
+
+# A2-1070: the default /etc/doas.conf permits :wheel (apple) with her
+# password; doas authenticates against the same /etc/passwd hash and runs as
+# root. A bad password must fail, and -n must refuse instead of prompting.
+st, sc = run(IMAGE, *typed(
+    'login -f apple',
+    'doas id',
+    'wrongpass',
+    'echo bad=$?',
+    'doas id',
+    'apple',
+    'echo doas=$?',
+    'doas -n id; echo n=$?',
+    'exit',
+    'echo E""NDDOAS'), '--until', 'ENDDOAS')
+ls = lines_of(sc)
+check('bad=1' in ls and any(l.startswith('uid=0(root)') for l in ls) and
+      'doas=0' in ls,
+      'doas: a bad password fails, then apple authenticates and runs as root', sc)
+check('n=1' in ls, 'doas -n refuses to prompt for a password', sc)
+sane(st, sc, 'doas')
 
 # the permission and credential checks, run on the card as three users
 st, sc = run(IMAGE, *steps('credtest | grep -e FAIL -e checks'))

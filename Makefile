@@ -427,6 +427,13 @@ $(BIN)/maux-llvm/whoami.bin: apps/maux/whoami.c $(MAUX_APP_HDRS) $(MAUX_SDK)/lib
 $(BIN)/maux-llvm/groups.bin: apps/maux/groups.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/groups.c
+# A2-1070: compact Unix daily-driver QoL pack (tinyfmt only, no stdio).
+QOL_TOOLS := doas adduser deluser pgrep pkill which watch tree unzx02
+QOL_BINS := $(foreach a,$(QOL_TOOLS),$(BIN)/maux-llvm/$(a).bin)
+$(QOL_BINS): $(BIN)/maux-llvm/%.bin: apps/maux/%.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
+
 $(BIN)/maux-llvm/%.bin: apps/maux/%.c $(MAUX_APP_HDRS) $(MAUX_NETD_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Os -Wl,-Map=$(@:.bin=.map) -o $@ $<

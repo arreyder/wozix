@@ -60,7 +60,7 @@ static uint32_t pw_le32(const uint8_t *p)
 }
 
 /* out: PW_FIELD bytes. salt: 4 characters. */
-static void pw_hash(const char *pw, const char *salt, char *out)
+static __attribute__((unused)) void pw_hash(const char *pw, const char *salt, char *out)
 {
     uint32_t h[2], k[4];
     uint8_t blk[16], n = 0, round, i, c;
@@ -109,7 +109,7 @@ static void pw_hash(const char *pw, const char *salt, char *out)
 
 /* 1 if the stored field accepts pw: a hash it reproduces, or no password at
  * all. A locked field ("x", "*", short or damaged) accepts nothing. */
-static int pw_check(const char *stored, const char *pw)
+static __attribute__((unused)) int pw_check(const char *stored, const char *pw)
 {
     char again[PW_FIELD];
     uint8_t i, diff = 0;
