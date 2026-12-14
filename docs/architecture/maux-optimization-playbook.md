@@ -47,7 +47,7 @@
 | **Treat RAM-backed temporary paths as sufficient for a clean root after power loss** | A boot-to-prompt snapshot without shutdown had `s_state=0` and failed `a2minix fsck` on the clean-state check alone. The mount itself marks persistent root dirty. The clean-state policy needs a separate decision. | A2-1006 (HOST boot snapshot) |
 | **6-byte free-PID bitmap / `K_STATE_SHD` to speed spawn** | The kernel has no free-slot scan: PID is the bank number, popped from `PRC_FREE_LIST` in O(1). The A2-1009 29.9x figure measured a synthetic loop. | A2-1018 (source audit) |
 | **Reclaim flat into LC bank 2 `$D400-$DFFF`** | That range is `KSEG` (1 B spare). Bank 2 has only `LSEG2`'s 249 B, which the ABI gate reserves. LC bank 1 is free but needs a second trampoline. | A2-1018 (built headroom) |
-| **Flat scheduler state column for the ready-queue pop** | The FIFO already supplies candidate PIDs. A fixture-seeded 49-byte state column skips the annex read and saves 22.95–34.73% across four matched `SCH_SWITCH` cases, but leaves only 36 B flat against the 63 B floor even before adding lifecycle writes. Existing indexed socket lookup stays at 126 cycles for an open socket. | A2-1032 (HOST profiling and linked ABI rejection) |
+| **Flat scheduler state column for the ready-queue pop** | The FIFO already supplies candidate PIDs. A fixture-seeded 49-byte state column skips the annex read and saves 22.95–34.73% across four matched `SCH_SWITCH` cases, but leaves only 36 B flat against the 63 B floor even before adding lifecycle writes. Existing indexed socket lookup stays at 126 cycles for an open socket. **Landed by A2-1059** (below): folded tails paid for the column; with the coherence writes the four cases save 21.9–34.1% at 126 B flat. | A2-1032 (HOST profiling and linked ABI rejection) · A2-1059 (landed) |
 | **Widen the W5100 burst from four to eight ways** | The linked driver grew by 166 B and overlapped the CoGS image at `$F000`. With ring setup and pointer advancement included, 64 B bursts slowed by 1.31–1.47% and 128–256 B improved by only 1.28–2.23%. The device model passed the same 126,351 checks, including ring wrap, slot patching and IRQ contention. | A2-1037 (HOST profiles, device oracle and resident arena guard) |
 | **Check the low zone byte before comparing the full cache key** | The linked image added 121 B and left 340 B below the Bank 59 boundary. Ordinary hits ranged from a 4.65% regression to a 6.08% gain. Collisions regressed. | A2-1039 (HOST linked profiles) |
 | **Outline cache refill while retaining the victim index** | Ordinary hits saved over 15%, but linking added 221 B and left 240 B of Bank 59 headroom. Carrying the slot pointer through refill removed the repeated index-to-address calculations and brought the linked image below the base size. | A2-1039 (HOST linked profiles) |
@@ -396,3 +396,28 @@ the SmartPort clobber zone) and `.zp.bss` holds the 10 promoted bytes.
 88,735→44,200 / 199,262→96,372 cycles at 64/256/576 B (CRCs
 identical; `$29B1` check value). All 7 HOST gates pass; `ws.hdv`
 `9d914a3d…` (2× bit-identical); ProDOS/hosted pins unchanged.
+
+### A2-1059 scheduler state column landed (HOST, agent-7)
+
+A2-1032's flat 49-byte `K_STATE_SHD` column is retained on top of
+the unified `2ce2813` card. The flat budget was paid for by
+folding two repeated instruction tails into shared stubs:
+`PRC_PBUF_PARM` ("point the MLI parms path at `PRC_PATHBUF`", 11
+sites across procfile/procfile3/procdev) and `PRC_BCDST_USER`
+(`BC_SRCHZ` plus the caller-buffer BankCopy destination setup, 4
+sites). The fold reclaims 128 B of code for 15 `jsr`/`rts` pairs
+(+12 cycles per call, file/BankCopy paths only; A, X, Y and the
+flags are unchanged by construction). The column is written by
+`RUNQ_PUSH`/`RUNQ_PUSHF` (RUNNABLE), `PRC_ZOMB` (ZOMBIE),
+`PRC_STOP` and the `PRC_FG_SWP` stop sweep (STOPPED) and
+`SCH_SLEEP` (BLOCKED), and zeroed by `SCH_INIT`; every other
+transition into RUNNABLE pushes through the queue, so it stays
+coherent by construction.
+
+Matched `a2emu65` fixtures (base `2ce2813` vs result `803fef28`):
+`ready` 867→677 (−21.9%), `stale` 1,146→755 (−34.1%),
+`idle_first` 1,259→877 (−30.3%), `cancel` 593→391 (−34.1%); the
+four socket control cases are unchanged (126/107/119/27). Flat
+headroom 75 → **126 B**; `MAUXPLAY.SYSTEM` 34,717 → 34,666 B. All
+7 HOST gates pass; direct `KSEG`/`LSEG`/`LSEG2` hashes change
+because flat symbol addresses moved with the shrink (expected).
