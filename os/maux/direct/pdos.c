@@ -40,11 +40,21 @@
 
 pd_t pd;
 
-static uint8_t stage[STAGE];    /* data in transit, or a directory block */
+/* Path operations do not use the directory block or I/O staging buffer.
+ * path_arg may parse a second path while the first remains live. */
+static union {
+    uint8_t block[STAGE];
+    struct {
+        uint8_t input[PD_PATH_MAX];
+        char first[2 * PD_PATH_MAX + 2];
+        char second[2 * PD_PATH_MAX + 2];
+    } path;
+} scratch;
+#define stage scratch.block
+#define path1 scratch.path.first
+#define path2 scratch.path.second
 static uint8_t arg[18];         /* the parameter list */
 static uint16_t parms;          /* its Main address */
-static char path1[2 * PD_PATH_MAX + 2];
-static char path2[2 * PD_PATH_MAX + 2];
 
 static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
 
@@ -183,13 +193,13 @@ static NOINLINE uint8_t path_arg(uint8_t off, char *out)
         return E_PARAM;
     if (!len || len > PD_PATH_MAX)
         return E_PATH;
-    if (pd_cin(stage, (uint16_t)(a + 1), len))
+    if (pd_cin(scratch.path.input, (uint16_t)(a + 1), len))
         return E_PARAM;
-    if ((stage[0] & 0x7F) != '/')
+    if ((scratch.path.input[0] & 0x7F) != '/')
         for (i = 0; pd.prefix[i]; i++)
             out[n++] = pd.prefix[i];
     for (i = 0; i < len; i++) {
-        char c = (char)(stage[i] & 0x7F);
+        char c = (char)(scratch.path.input[i] & 0x7F);
 
         if (!c)
             return E_PATH;

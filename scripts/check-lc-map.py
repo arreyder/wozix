@@ -9,12 +9,14 @@
   KSEG        $D400-$DFFF in bank 2 (below $E000)
 
 and the vectors at $FFFA and the RTS at $FF58 that __init writes are above the arena's $FF00.
-This reads the sources and the built kbind.inc, so a number changed in one place and not the
-others fails here, before a boot does.
+When built artifacts are present, this also checks the staged COPYIN bytes,
+the zero-initialized socket ABI, and the matching main-memory payload in A2K1.
 
   python3 -I -B scripts/check-lc-map.py
 """
+import argparse
 import re
+import struct
 import sys
 from pathlib import Path
 
@@ -29,10 +31,59 @@ def num(text, name, src):
     return int(v[1:], 16) if v.startswith('$') else int(v)
 
 
+def staged_lc_payload(image, stage, size):
+    """Find the single main segment covering the LC staging range."""
+    if len(image) < 512 or image[:5] != b'A2K1\x01' or not 1 <= image[5] <= 8:
+        raise ValueError('invalid A2K1 header')
+    offset = 512
+    payload = None
+    for index in range(image[5]):
+        kind, _, address, length = struct.unpack_from('<BBHH', image, 16 + 8 * index)
+        if not length or offset + length > len(image):
+            raise ValueError('truncated or empty A2K1 segment')
+        if kind == 0 and address < stage + size and stage < address + length:
+            if payload is not None or not address <= stage <= stage + size <= address + length:
+                raise ValueError('overlapping or partial A2K1 LC staging segment')
+            start = offset + stage - address
+            payload = image[start:start + size]
+        offset += (length + 511) & ~511
+    if payload is None:
+        raise ValueError('no main A2K1 segment covers LC staging')
+    return payload
+
+
+def audit_staged_lc(obj, stage, lc_at, lc_len):
+    page = (obj / 'copyin.page').read_bytes()
+    core = (obj / 'copyin.lc').read_bytes()
+    bulk = (obj / 'bulkio.lc').read_bytes()
+    if len(page) != 512 or not 0 < len(core) <= lc_len or not 0 < len(bulk) <= 256:
+        raise ValueError('invalid COPYIN or bulk I/O staging extent')
+    if not page.startswith(core) or page[256:] != bulk.ljust(256, b'\0'):
+        raise ValueError('staged LC bytes disagree with the linked COPYIN or bulk I/O image')
+    socket_offset = 0xE0C0 - lc_at
+    if not len(core) <= socket_offset < 256:
+        raise ValueError('linked COPYIN reaches the $E0C0 socket ABI')
+    for offset in range(socket_offset, 256):
+        if page[offset]:
+            raise ValueError('staged COPYIN bytes encroach on the socket ABI at $%04X'
+                             % (lc_at + offset))
+    image = (obj / 'maux.a2k').read_bytes()
+    if staged_lc_payload(image, stage, len(page)) != page:
+        raise ValueError('A2K1 LC staging bytes disagree with copyin.page')
+    tail_used = len(page[len(core):socket_offset].rstrip(b'\0'))
+    print('check-lc-map: staged COPYIN tail uses %d of %d bytes; socket ABI clear'
+          % (tail_used, socket_offset - len(core)))
+
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--obj-dir', type=Path, help='audit this built direct object directory')
+args = parser.parse_args()
+obj = args.obj_dir or ROOT / 'build/direct/obj'
+
 direct = (ROOT / 'os/maux/direct/direct.s').read_text()
 inc = (ROOT / 'os/maux/direct/drv/drv.inc').read_text()
 cfg = (ROOT / 'os/maux/direct/drv/drv.cfg').read_text()
-kbind = ROOT / 'build/direct/obj/kbind.inc'
+kbind = obj / 'kbind.inc'
 copyin = (ROOT / 'os/maux/direct/copyin.cfg').read_text()
 
 lc_at = num(kbind.read_text(), 'K_COPYIN_LC', 'kbind.inc') if kbind.exists() else \
@@ -99,6 +150,14 @@ if hw.exists():
         errs.append('the kernel is assembled for LSEG2 at $%04X, __init copies it to $%04X' % (org, l2_dest))
 if kseg_dest + kseg_pages * 256 > lc_at:
     errs.append('KSEG ($%04X + %d pages) reaches COPYIN_LC ($%04X)' % (kseg_dest, kseg_pages, lc_at))
+if args.obj_dir or any((obj / name).exists() for name in
+                       ('copyin.page', 'copyin.lc', 'bulkio.lc', 'maux.a2k')):
+    try:
+        audit_staged_lc(obj, num(direct, 'LC_STAGE', 'direct.s'), lc_at, lc_len)
+    except (OSError, ValueError) as exc:
+        errs.append(str(exc))
+else:
+    print('check-lc-map: layout only (direct LC staging artifacts absent)')
 if errs:
     print('check-lc-map: FAIL')
     for e in errs:

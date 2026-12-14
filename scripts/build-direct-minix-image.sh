@@ -150,6 +150,7 @@ python3 -I scripts/a2boot_image.py kernel --out "$O/maux.a2k" --entry 0xA800 \
     "main:0xB400:$K/build/MAUXPLAY_KSEG" "main:0x1B00:$K/build/MAUXPLAY_LSEG2" \
     "main:0x0A00:$O/copyin.page" \
     "aux59:0x0200:$O/b59.bin"
+python3 -I -B scripts/check-lc-map.py --obj-dir "$O"
 
 echo "== root file system =="
 rm -rf "$O/root"

@@ -108,6 +108,7 @@ bash scripts/test-a2boot.sh
 echo "== a2boot Disk II floppy =="
 bash scripts/test-a2boot-floppy.sh
 echo "== host-scripts: ProDOS-free maux kernel (A2-879) =="
+python3 -W error -B -m unittest discover -s scripts -p 'test_check_lc_map.py'
 bash scripts/test-direct-minix.sh
 # The direct gate may skip when its upstream release fixture is absent.
 if [ -f third_party/src/maux-patched/build/play.po ]; then
