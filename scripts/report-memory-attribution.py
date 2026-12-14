@@ -162,14 +162,16 @@ def direct_glue(direct):
         r"start = \$([0-9A-Fa-f]+), size = \$([0-9A-Fa-f]+)", cfg).groups())
     bulk_end = bulk_start + bulk_size
     stage = (obj / "copyin.page").read_bytes()
+    result.append(summarize("COPYIN LC", (start, abi), [(start, copyin, "code")], banked=True))
+    # The rest of the first page is the socket ABI (os/maux/direct/drv/sock-abi.md).
+    result.append(summarize("LC socket ABI reserve", (abi, bulk_start),
+                            [(abi, bulk_start - abi, "static_ram")], banked=True))
+    if len(stage) == bulk_start - start and not (obj / "bulkio.lc").exists():
+        return result  # Legacy direct image with only the COPYIN page.
     bulk = (obj / "bulkio.lc").read_bytes()
     if len(stage) != bulk_end - start or stage[bulk_start - start:] != bulk.ljust(bulk_size, b"\0"):
         raise ValueError("staged bulk I/O page differs from the linked binary")
     scratch = int(re.search(r"^al ([0-9A-F]{6}) \.pages$", (obj / "bulkio.lbl").read_text(), re.M)[1], 16)
-    result.append(summarize("COPYIN LC", (start, abi), [(start, copyin, "code")], banked=True))
-    # The rest of this page is the socket ABI (os/maux/direct/drv/sock-abi.md).
-    result.append(summarize("LC socket ABI reserve", (abi, bulk_start),
-                            [(abi, bulk_start - abi, "static_ram")], banked=True))
     result.append(summarize("LC bulk I/O", (bulk_start, bulk_end),
                             [(bulk_start, scratch - bulk_start, "code"),
                              (scratch, bulk_start + len(bulk) - scratch, "static_ram")], banked=True))
