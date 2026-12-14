@@ -78,8 +78,8 @@ static void xt_feed(struct xt_grid *g,unsigned char c) {
 #define XT_CELL_W 8
 #define XT_CELL_H 13
 #define XT_FONT_ASCENT 10
-static const struct { unsigned char code; uint16_t lo, hi; }
-xt_builtin_entries[] = {
+struct xt_key_entry { unsigned char code; uint16_t lo, hi; };
+static const struct xt_key_entry xt_builtin_entries[] = {
     {9,0xff1b,0xff1b},
     {10,'1','!'},
     {11,'2','@'},
@@ -150,7 +150,7 @@ xt_builtin_entries[] = {
 /* noinline + table walk: inlining/unrolling ~70 constant key puts into
  * main grew a2xterm .text ~900 B and broke check-tool-stack room. */
 static XT_NOINLINE void xt_builtin_keymap(uint16_t map[256][2]) {
-    const struct { unsigned char code; uint16_t lo, hi; } *p;
+    const struct xt_key_entry *p;
     memset(map, 0, 256u * 2u * sizeof(uint16_t));
     for (p = xt_builtin_entries;
          p < xt_builtin_entries + sizeof(xt_builtin_entries) / sizeof(xt_builtin_entries[0]);
