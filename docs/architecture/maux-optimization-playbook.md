@@ -524,3 +524,47 @@ fixtures halt right after each write and read the column back:
 with `K_BLK_N=1`. Socket controls unchanged (126/107/119/27). All 7
 HOST gates pass sequentially; `ws.hdv` 2x bit-identical.
 
+
+### A2-1073 second-wave zero-page promotions (HOST, agent-7)
+
+Wave 2 on the MAME-qualified `eb0db9fb` card, following the
+A2-1029/A2-1048 discipline: only state whose address never reaches a
+bounded copy hook moves, and each bank's clobber/zeroing rules decide
+what is safe.
+
+| Target | Promoted (ZP bytes) | Artifact | Delta |
+|---|---|---:|---:|
+| Bank 59 `pdos.c` | `ino` 2, `ref_ino` 2, `dircur` 8, `rc_next` 1 | `b59.bin` | **-76 B** |
+| Bank 59 VFS (0017) | `mx_uid` 2, `mx_now` 4, `mx_lookup_dirty` 1 | (same `b59.bin`) | |
+| Bank 58 `dispatch.c` | `uid` 2 | `b58.bin` | -14 B |
+| `msh` | `hcnt` 1, `pos_av` 2, `is_tty` 1, `brk_n` 1, `cont_n` 1, `last_rc` 2 | `msh.bin` | -62 B |
+| `ed` | `nlines` 2, `cur` 2, `dirty` 1, `warned` 1 | `ed.bin` | -86 B |
+| `netd` | `dbg_loops`..`dbg_perr` 10, `dbg_rbytes` 2 | `netd.bin` | -41 B |
+| `httpd` | `pool` 10, `active` 6, `docroot` 2 | `httpd.bin` | -46 B |
+| `a2xterm` | `cell_w` 2, `cell_h` 2 | `a2xterm.bin` | -20 B |
+
+Total **-345 B** over 7 artifacts; no binary grows. Bank 59 free below
+`$BBD0` 262 -> **358 B**; its ZP data sits at `$A0-$BD`, clear of the
+`$F7-$FC` kernel copy scratch. The VFS bytes ride
+`os/maux/direct/vfs/0017-A2-1073-zero-page-promotions.patch`
+(applies on top of 0003-0016 + `b59-patches`).
+
+**Trap this wave found: the bounded copy hooks pin their arguments to
+RAM.** `b59_copy_in/out` (b59stub.s) require `$0200 <= p <= $C000`, so
+any buffer whose address reaches `pd_cin`/`pd_cout` must stay out of ZP.
+The first cut promoted `arg`, `caller`, `mx_gid` (Bank 59) and `args`
+(Bank 58) and died at boot with `MAUX: CANNOT MOUNT ROOT` — the mount's
+`pd_cin(arg, ...)` range-faults. The advisor's static escape check does
+not model that runtime contract: a candidate is only safe if no `&sym`
+reaches the copy hooks (`pd_cin(&t, ...)` soft-stack locals are fine —
+they live in RAM). Also: Bank 59/58 ZP is **not zeroed at load** (no
+crt0 there), so only write-before-read state moves; app `.zp.bss` *is*
+zeroed by the SDK crt0, so app statics keep their `.bss` semantics.
+
+Matched `sim` runs (same harness/clock; base `8f9e519e` vs head
+`cb8cdca6`): 8 workstation commands -0.74%..+0.22% except `man ls`
++32,596 cycles (+0.99%, 78->80 simulated block reads — timing-coupled
+I/O, not code: an `msh`-only rebuild reproduces the baseline at
+3,297,074 cycles, and the b59 CPU cost excluding the two blocks is
++0.26%). 5 VFS workloads -0.74%..+0.15%. All 7 HOST gates pass;
+`ws.hdv` 2x bit-identical.
