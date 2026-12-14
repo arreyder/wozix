@@ -512,12 +512,16 @@ static void bulk_irq_test(void)
     MARK(3);
     for (n = 0; n < 512; ++n)
         buf[n] = pattern(n);
-    fd = open("/tmp/bi", O_CREAT | O_TRUNC | O_RDWR, 0600);
+    /* Minix path on purpose (A2-1044): this phase exercises the
+     * SmartPort bulk windows; /tmp is Bank 58 tmpfs on the workstation
+     * card and never opens a Bank 59 disk window. tmpfs file I/O is
+     * covered by the workstation tmpfs fixture. */
+    fd = open("/root/bi", O_CREAT | O_TRUNC | O_RDWR, 0600);
     if (fd < 0)
         exit(1);
     ok(write(fd, buf, 512) == 512, "disk write");
     close(fd);
-    fd = open("/tmp/bi", O_RDONLY);
+    fd = open("/root/bi", O_RDONLY);
     if (fd < 0)
         exit(1);
     ok(read(fd, buf + 512, 512) == 512 && !memcmp(buf, buf + 512, 512), "disk read");

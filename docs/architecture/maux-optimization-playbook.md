@@ -297,3 +297,16 @@ replies). The fixture now scales SLIP rounds with the delay
 (`max(6, delay // 25000)`); no production code changed. Lesson: any
 HOST fixture that leans on Minix write latency to stretch a daemon's
 idle rounds must be re-checked when a path moves to tmpfs.
+
+Second A2-1044 fixture coupling: `ksockt bulkirq` kept its disk-phase
+scratch file at `/tmp/bi`. On the workstation card that path is now
+Bank 58 tmpfs, so the phase never opened a Bank 59 SmartPort bulk
+window and the simulator's per-direction SSC byte for that direction
+ was injected only during a later bounce window, after the guest read
+had returned five bytes (tap: `A0` taken about 900k cycles late;
+parent `b5f7cef` passes unchanged). The scratch file now lives at
+`/root/bi` (Minix), which is what the phase intends to exercise;
+tmpfs file I/O stays covered by the workstation tmpfs fixture. Two
+kernel-side experiments were tried and rejected with evidence:
+masking IRQs across `backend_entry` ZP save/restore (no change) and
+enabling IRQs across the backend call (card fails at once).
