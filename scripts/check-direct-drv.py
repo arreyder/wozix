@@ -167,13 +167,16 @@ def mtime_of(save, path):
 
 # ---------------------------------------------------------------------------- the clock
 print('the No-Slot Clock, read at boot')
-r = boot('nsc24', nsc='2026-12-12 14:03:05', steps=['date', 'echo >/tmp/stamp', 'ls -l /tmp/stamp'])
+# /root, not /tmp (A2-1044): /tmp is Bank 58 tmpfs on the workstation
+# card, so the stamp would never reach the saved Minix image whose
+# inode time this check reads.
+r = boot('nsc24', nsc='2026-12-12 14:03:05', steps=['date', 'echo >/root/stamp', 'ls -l /root/stamp'])
 check(r['drv'] == ['[ OK ] Driver nsc: No-Slot Clock 2026-12-12 14:03:05'],
       'the boot log says what it read: [ OK ] Driver nsc: No-Slot Clock 2026-12-12 14:03:05', r['log'])
 check(any(l.strip() == '2026-12-12 14:03' for l in r['screen']),
       'date shows that time (the Global Page has the minute)', r['screen'])
 want = epoch('2026-12-12 14:03:05')
-at = mtime_of(r['save'], '/tmp/stamp')
+at = mtime_of(r['save'], '/root/stamp')
 check(want <= at <= want + 120, 'a file made after it carries it (%d, boot read %d)' % (at, want))
 check(want <= mtime_of(r['save'], '/var/log/dmesg') <= want + 120,
       'and so does /var/log/dmesg, written while the kernel started')

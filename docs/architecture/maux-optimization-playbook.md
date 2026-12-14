@@ -310,3 +310,10 @@ tmpfs file I/O stays covered by the workstation tmpfs fixture. Two
 kernel-side experiments were tried and rejected with evidence:
 masking IRQs across `backend_entry` ZP save/restore (no change) and
 enabling IRQs across the backend call (card fails at once).
+
+Third A2-1044 fixture coupling: `check-direct-drv.py` stamped
+`/tmp/stamp` in the guest and read its time back from the saved
+Minix image; on the workstation card `/tmp` is Bank 58 RAM, so the
+stamp never reached the image. The stamp now lives at `/root/stamp`.
+Same rule as the two entries above: fixtures that need Minix
+persistence must not use `/tmp` or `/var/run` on the tmpfs card.
