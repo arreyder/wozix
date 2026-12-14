@@ -60,12 +60,6 @@ verdict('pipes, console, ttya0', screen(r.stdout.decode('latin1')))
 
 
 # ---- connections through the gateway -----------------------------------------
-def free_port(kind=socket.SOCK_STREAM):
-    with socket.socket(socket.AF_INET, kind) as s:
-        s.bind(('127.0.0.1', 0))
-        return s.getsockname()[1]
-
-
 go = shutil.which('go') or os.path.expanduser('~/.local/bin/go')
 if not os.path.exists(go):
     print('check-direct-poll: PASS (sockets SKIPPED: no go to build scripts/pollgw)')
@@ -79,7 +73,9 @@ udp.settimeout(1)
 echo = socket.socket()
 echo.bind(('127.0.0.1', 0))
 echo.listen(1)
-listen_port = free_port()
+reserved = socket.socket()
+reserved.bind(('127.0.0.1', 0))
+listen_port = reserved.getsockname()[1]
 log = []
 
 
@@ -110,7 +106,10 @@ def far_end():
 threading.Thread(target=far_end, daemon=True).start()
 to_sim_r, to_sim_w = os.pipe()
 from_sim_r, from_sim_w = os.pipe()
-gw = subprocess.Popen([gw_bin], stdin=from_sim_r, stdout=to_sim_w)
+with reserved:
+    fd = reserved.fileno()
+    gw = subprocess.Popen([gw_bin, str(fd)], stdin=from_sim_r, stdout=to_sim_w,
+                          pass_fds=(fd,))
 os.close(from_sim_r)
 os.close(to_sim_w)
 try:

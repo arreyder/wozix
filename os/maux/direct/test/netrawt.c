@@ -4,6 +4,7 @@
 #include <net.h>
 #include <poll.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 int main(int argc, char **argv)
@@ -38,10 +39,11 @@ int main(int argc, char **argv)
             net_write(&ch, 1) != 1 || net_close() || net_listen_close(id))
             return 3;
     } else {
-        if (argc > 1 && !strcmp(argv[1], "fallback")) {
+        if (argc == 3 && !strcmp(argv[1], "fallback")) {
+            unsigned requested = (unsigned)strtoul(argv[2], NULL, 10);
             frames = net_frames();
-            id = net_listen(7020, &port);
-            if (id <= 0 || NET_IS_CHIP(id) || port != 7020 ||
+            id = net_listen(requested, &port);
+            if (id <= 0 || NET_IS_CHIP(id) || port != requested ||
                 net_frames() == frames || net_listen_close(id))
                 return 4;
         }

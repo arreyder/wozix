@@ -150,8 +150,7 @@ def high_ports(card, tmp, gw):
     such a port for something else before A2-992"""
     menu, menu_port = listener()
     clock, clock_port = listener()
-    probe, served_port = listener()     # a free port for gopherd: released for the gateway
-    probe.close()
+    reserved, served_port = listener(reserve=True)
     fetched = []
 
     def visit():
@@ -180,16 +179,18 @@ def high_ports(card, tmp, gw):
     try:
         text, _, read = gateway(card, tmp, gw, lines,
                                 [(menu, b'ihigh port menu\t\t\t70\r\n.\r\n', b'\r\n'),
-                                 (clock, b'\xea\x00\x00\x00', b'')], [])
+                                 (clock, b'\xea\x00\x00\x00', b'')], [], reserved=reserved)
         visitor.join(5)
     finally:
+        reserved.close()
         menu.close()
         clock.close()
     check(status(read) == dict(R1='0', R2='0', R3='2'), 'high ports: exit statuses',
           f'{status(read)}\n{text}')
     check(b'high port menu' in plain(read('/root/gp') or b''), 'gopher to a high port')
     check(f'gopherd listening on {served_port}'.encode() in plain(read('/root/gd') or b'') and
-          fetched and fetched[0], 'gopherd on a high port',
+          fetched and fetched[0].startswith(b'Welcome to gopherd on a 1983 Apple IIe'),
+          'gopherd on a high port',
           f'{plain(read("/root/gd") or b"")!r} {fetched[:1]}')
 
 
@@ -219,8 +220,8 @@ def chip_bench(card, tmp):
     return result, open_for
 
 
-def listener():
-    """a host socket on a port above 32767"""
+def listener(*, reserve=False):
+    """Bound loopback socket above 32767. A reservation listens in pollgw."""
     for port in range(40000, 60000):
         s = socket.socket()
         try:
@@ -228,8 +229,9 @@ def listener():
         except OSError:
             s.close()
             continue
-        s.listen(4)
-        s.settimeout(600)
+        if not reserve:
+            s.listen(4)
+            s.settimeout(600)
         return s, port
 
 
@@ -257,11 +259,20 @@ def serve(server, reply, after):
             pass                # the far side left first: the guest's side is what is checked
 
 
-def gateway(card, tmp, gw, lines, servers, chip):
+def start_gateway(gw, far, reserved):
+    args = [gw]
+    fds = ()
+    if reserved is not None:
+        fds = (reserved.fileno(),)
+        args.append(str(fds[0]))
+    return subprocess.Popen(args, stdin=far.fileno(), stdout=far.fileno(),
+                            stderr=None, pass_fds=fds)
+
+
+def gateway(card, tmp, gw, lines, servers, chip, *, reserved=None):
     """run lines with the gateway on the SSC; servers: [(socket, reply, after)]"""
     near, far = socket.socketpair()
-    peer = subprocess.Popen([gw], stdin=far.fileno(), stdout=far.fileno(),
-                            stderr=subprocess.DEVNULL)
+    peer = start_gateway(gw, far, reserved)
     far.close()
     threads = [threading.Thread(target=serve, args=s, daemon=True) for s in servers]
     for t in threads:

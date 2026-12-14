@@ -6,6 +6,7 @@ wire), and what one file costs each way.
 usage: check-direct-httpd.py SIM SPROM CARD ROOT"""
 from pathlib import Path
 import re
+import runpy
 import shutil
 import socket
 import subprocess
@@ -179,17 +180,11 @@ def fetch(port, path, got, deadline):
 
 def gateway(card, tmp, gw, flags, chip, what):
     """httpd -p on the serial gateway: /big.bin then /nope. Returns (cycles, to first byte)."""
-    # a port above 32767: it does not fit the target's int
-    for port in range(40000, 60000):
-        with socket.socket() as s:
-            try:
-                s.bind(('127.0.0.1', port))
-                break
-            except OSError:
-                pass
+    suite = runpy.run_path(str(card.root / 'scripts/check-direct-clients.py'))
+    reserved, port = suite['listener'](reserve=True)
     near, far = socket.socketpair()
-    peer = subprocess.Popen([gw], stdin=far.fileno(), stdout=far.fileno(),
-                            stderr=subprocess.DEVNULL)
+    with reserved:
+        peer = suite['start_gateway'](gw, far, reserved)
     far.close()
     got = []
 

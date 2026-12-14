@@ -155,6 +155,8 @@ type Config struct {
 	AllowListen bool   // default false
 	ListenBind  string // bind address; default "127.0.0.1" (loopback only)
 	ListenMax   int    // max concurrent listeners; default 4 when <= 0
+	// ListenTCP can supply a prebound TCP socket. Nil uses net.Listen.
+	ListenTCP func(address string) (net.Listener, error)
 
 	// Reachability probe (CmdPing). Fail closed: no ping unless AllowPing.
 	AllowPing   bool          // default false
@@ -1208,7 +1210,12 @@ func (g *Gateway) listen(pid byte, p []byte) (byte, byte, int) {
 		return StNoBuffers, 0, 0
 	}
 	g.mu.Unlock()
-	ln, err := net.Listen("tcp", net.JoinHostPort(g.cfg.ListenBind, strconv.Itoa(port)))
+	address := net.JoinHostPort(g.cfg.ListenBind, strconv.Itoa(port))
+	listen := g.cfg.ListenTCP
+	if listen == nil {
+		listen = func(address string) (net.Listener, error) { return net.Listen("tcp", address) }
+	}
+	ln, err := listen(address)
 	if err != nil {
 		return errCode(err), 0, 0
 	}

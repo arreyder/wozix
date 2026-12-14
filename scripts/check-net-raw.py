@@ -93,9 +93,11 @@ def main():
         gw = tmp / 'pollgw'
         subprocess.run(['go', 'build', '-o', gw, './scripts/pollgw'], cwd=root, check=True)
         for chip, label in (([], 'absent driver'), (['--cogs', '5'], 'CoGS')):
-            text, _, read = suite['gateway'](
-                card, tmp, gw, ['netrawt fallback >/root/probe', 'echo R1=$? >/root/r'],
-                [], chip)
+            reserved, port = suite['listener'](reserve=True)
+            with reserved:
+                text, _, read = suite['gateway'](
+                    card, tmp, gw, [f'netrawt fallback {port} >/root/probe', 'echo R1=$? >/root/r'],
+                    [], chip, reserved=reserved)
             assert suite['status'](read) == {'R1': '0'}, text
             assert b'NETRAWT PASS' in plain(read('/root/probe')), text
             print(f'{label}: fixed and ephemeral gateway listen PASS')
@@ -115,8 +117,7 @@ def main():
         with xserver:
             xserver.listen(1)
             xserver.settimeout(90)
-            reserved, gp = suite['listener']()
-            reserved.close()
+            reserved, gp = suite['listener'](reserve=True)
             received = []
 
             def visit():
@@ -147,9 +148,10 @@ def main():
                     'echo R4=$? >>/root/r', 'export GOPHER_ROOT=/root',
                     'export MAUX_NET_BACKEND=netd', f'gopherd -p {gp} >/root/gd &', 'sleep 20',
                 ], [(tel, line, b''), (xserver, x11, b'l'),
-                    (web, suite['http'](body), b'\r\n\r\n')], w5100)
+                    (web, suite['http'](body), b'\r\n\r\n')], w5100, reserved=reserved)
                 visitor.join(3)
             finally:
+                reserved.close()
                 tel.close()
                 web.close()
             assert suite['status'](read) == {'R1': '0', 'R2': '0', 'R3': '0', 'R4': '0'}, text
