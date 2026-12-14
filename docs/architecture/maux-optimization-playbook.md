@@ -421,3 +421,38 @@ four socket control cases are unchanged (126/107/119/27). Flat
 headroom 75 → **126 B**; `MAUXPLAY.SYSTEM` 34,717 → 34,666 B. All
 7 HOST gates pass; direct `KSEG`/`LSEG`/`LSEG2` hashes change
 because flat symbol addresses moved with the shrink (expected).
+### A2-1052 scheduler wakeup scan & PCB_PTR_FOR (HOST, agent-5) — RETAINED (partial)
+
+Audit: the FD table was already SoA-transposed by A2-1023 (kernel patch
+0018, eight 64-byte-stride columns) and `K_WAIT_SHD` is already a SoA
+per-pid shadow (WAKE-1), so the remaining P2.3 target was the O(48)
+`SCH_WAKEUP` scan in `sched2.s` plus the `PCB_PTR_FOR` pointer chain in
+`sched.s`.
+
+Retained (kernel patch 0019, funded by the `PCB_PTR_FOR` shrink):
+
+- `PCB_PTR_FOR`: `PCB_ARRY_ADDR` is `$0800` (page-aligned), so pid*16
+  splits into an 8-bit `<<4` low byte and a `>>4` high addend. 76 -> 41
+  cycles per call (−46.1%, 65C02 cycle table; values identical for all
+  256 pid inputs) and 36 B less flat code. Clobbers A only, as before.
+- `K_BLK_N`: saturating `[0,48]` blocked-sleeper count (flat `ds 1`).
+  `SCH_SLEEP` saturating-inc, `SCH_WAKE1` hit saturating-dec,
+  `SCH_INIT` zero. `SCH_WAKE1` early-exits when it is 0, skipping the
+  48-cell scan on the empty-wait-set miss path. Invariant
+  `K_BLK_N >= (# nonzero K_WAIT_SHD cells)`: the signal/kill/stop clear
+  sites never decrement, so stale-high only costs the old scan. Matched
+  mos-sim bench (`scripts/bench-wakeup-blocked.py`, C transcription of
+  both scans, hit bodies excluded): empty-set miss −93.3%, all
+  non-empty workloads −0.25% (the guard itself). 20,000 random-state
+  hit-list equivalence checks pass.
+
+Deferred: a full 48-bit blocked bitmap walked instead of scanned.
+A2-1039 already rejected the flat readiness bitmap (fixture lookup
+saved 20.88–31.94% but left 69 B flat against the 63 B floor with no
+room for lifecycle writers; `LSEG2` cannot serve tick-context
+writers). A2-1052 re-derives the same wall: bitmap iteration plus
+maintenance at the six `K_WAIT_SHD` writers is roughly +100 B against
+8–12 B of flat slack over the floor. Revisit only after a further
+≥100 B flat reclaim lands; the `K_BLK_N` counter is the self-healing
+subset that fits today. Future candidate with the same shape:
+`CWD_PTR_FOR` (64-byte stride loop) if its X-clobber contract allows.

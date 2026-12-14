@@ -1,0 +1,137 @@
+From 21a5f6491403690d6e9d859cd8d3317777a2a23f Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Mon, 14 Dec 2026 12:15:03 -0600
+Subject: [PATCH] A2-1052: blocked-count wakeup early-exit funded by
+ PCB_PTR_FOR shrink
+
+---
+ src/kernel/sched.s      | 36 +++++++++++++++++++++---------------
+ src/kernel/sched2.s     | 21 +++++++++++++++++++--
+ src/test/sched.common.s |  3 +++
+ 3 files changed, 43 insertions(+), 17 deletions(-)
+
+diff --git a/src/kernel/sched.s b/src/kernel/sched.s
+index 9499264..545e994 100644
+--- a/src/kernel/sched.s
++++ b/src/kernel/sched.s
+@@ -146,6 +146,15 @@ K_SLP_ARM      ds  1         ;nonzero = K_SLP_DL holds a pending
+                              ;sleep deadline (SLEEP-1). Set by
+                              ;PRC_SLPUNTIL, cleared by the tick
+                              ;hook's wake; zeroed by SCH_INIT
++K_BLK_N        ds  1         ;A2-1052: saturating [0,PCB_COUNT] count
++                             ;of SCH_SLEEP/BLOCK_PID sleepers.
++                             ;SCH_WAKE1 early-exits when it is 0.
++                             ;Invariant: K_BLK_N >= (# nonzero
++                             ;K_WAIT_SHD cells) at all times, so a
++                             ;stale-high count (signal/kill/stop
++                             ;clears do not decrement it) only
++                             ;costs the old scan, never a missed
++                             ;wake. Zeroed by SCH_INIT.
+ K_NOSWITCH     ds  1         ;nonzero = a non-reentrant kernel
+                              ;critical section is live;
+                              ;SCH_TICK must NOT preempt.
+@@ -235,6 +244,7 @@ SCH_INIT  stz   RUNQ_HEAD
+             stz   K_INTR_PEND
+             stz   K_WAKE_PEND
+             stz   K_SLP_ARM
++            stz   K_BLK_N
+             lda   #<SINTR_HK_NOP
+             sta   K_INTR_HOOK
+             lda   #>SINTR_HK_NOP
+@@ -296,22 +306,18 @@ PAR_CELL    eor   #$FF                    ;~A + 49 = 48 - A
+ 
+ * See K.SCHED.TXT: "PCB_PTR_FOR -- A = pid (0-47). Sets"
+ PCB_PTR_FOR sta   K_PCB_TMP
+-            stz   K_PCB_PTR+1
+-            lda   K_PCB_TMP
+-            sta   K_PCB_PTR
+-            asl   K_PCB_PTR
+-            rol   K_PCB_PTR+1
+-            asl   K_PCB_PTR
+-            rol   K_PCB_PTR+1
+-            asl   K_PCB_PTR
+-            rol   K_PCB_PTR+1
+-            asl   K_PCB_PTR
+-            rol   K_PCB_PTR+1
++            lda   K_PCB_TMP               ;A2-1052: PCB_ARRY_ADDR is
++            asl   a                       ;$0800 (page-aligned), so
++            asl   a                       ;pid*16 splits into an
++            asl   a                       ;8-bit <<4 (low byte) and
++            asl   a                       ;a >>4 (high addend) --
++            sta   K_PCB_PTR               ;36 B smaller than the
++            lda   K_PCB_TMP               ;16-bit asl/rol chain, same
++            lsr   a                       ;value for every pid < 256.
++            lsr   a                       ;Clobbers A only, as before.
++            lsr   a
++            lsr   a
+             clc
+-            lda   K_PCB_PTR
+-            adc   #<PCB_ARRY_ADDR
+-            sta   K_PCB_PTR
+-            lda   K_PCB_PTR+1
+             adc   #>PCB_ARRY_ADDR
+             sta   K_PCB_PTR+1
+             rts
+diff --git a/src/kernel/sched2.s b/src/kernel/sched2.s
+index 4684957..565f6f3 100644
+--- a/src/kernel/sched2.s
++++ b/src/kernel/sched2.s
+@@ -126,7 +126,12 @@ SCH_SLEEP sta   K_SW_CHAN                      ;ZP -- immune
+             lda   K_SW_CHAN                       ;shadow, main
+             sta   K_WAIT_SHD,x                    ;memory: AFTER
+                                                   ;the bracket
+-            lda   #0                              ;requeue=0:
++            lda   K_BLK_N                         ;A2-1052: saturate
++            cmp   #PCB_COUNT                      ;at PCB_COUNT so
++            bcs   :blkfull                        ;stale-high drift
++            inc   K_BLK_N                         ;can never wrap
++:blkfull    lda   #0                              ;to a false 0.
++                                                  ;requeue=0:
+                                                   ;blocked, NOT
+                                                   ;runnable --
+                                                   ;do not
+@@ -166,6 +171,15 @@ SCH_WAKE1
+             cmp   #0
+             beq   :nowk
+             sta   K_SW_CHAN
++            lda   K_BLK_N                         ;A2-1052: nobody
++            beq   :nowk                           ;is blocked: the
++                                                  ;48-cell scan below
++                                                  ;cannot hit. Skips
++                                                  ;to :nowk with
++                                                  ;BANKSEL already 0
++                                                  ;and K_WAKE_COUNT
++                                                  ;already 0, exactly
++                                                  ;the miss outcome.
+             ldx   #WSHD_BIAS
+ :scan       cmp   K_WAIT_SHD-WSHD_BIAS,x
+             beq   :hit
+@@ -195,7 +209,10 @@ SCH_WAKE1
+             sta   K_WAIT_SHD,x                    ;main: after
+                                                   ;the bracket
+             inc   K_WAKE_COUNT
+-            phx                                   ;RUNQ_PUSH
++            lda   K_BLK_N                         ;A2-1052: saturate
++            beq   :blk0                           ;at 0 (test-only
++            dec   K_BLK_N                         ;BLOCK_PID images
++:blk0       phx                                   ;RUNQ_PUSH
+             txa                                   ;clobbers X
+             ldy   K_SW_CHAN                       ;A2-902: a console
+             cpy   #TTY_RD_CHAN                    ;or serial read
+diff --git a/src/test/sched.common.s b/src/test/sched.common.s
+index 3dc3891..214de55 100644
+--- a/src/test/sched.common.s
++++ b/src/test/sched.common.s
+@@ -157,6 +157,9 @@ BLOCK_PID   pha                          ;pid, for the shadow
+             ply                        ;3rd write (WAKE-1):
+             txa                        ;the wait shadow,
+             sta   K_WAIT_SHD,y         ;main, after bracket
++            inc   K_BLK_N              ;A2-1052: keep the blocked
++                                       ;count SCH_WAKE1 early-exits
++                                       ;on in step with this shadow
+             rts
+ 
+ *---------------------------------------------------------------
+-- 
+2.53.0
+
