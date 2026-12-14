@@ -39,6 +39,11 @@
 #include "vjhc.h"
 
 /* CRC-16/CCITT-FALSE over p[0..len). */
+#if defined(__mos__) && defined(__clang__)
+/* leaf: the asm form never calls back, so LLVM-MOS may keep its callers'
+ * frames on the static stack. */
+__attribute__((leaf))
+#endif
 uint16_t slip_crc16(const unsigned char *p, int len);
 
 /* Encode one frame: FLAG, escaped(type, body, crc hi, crc lo), FLAG.

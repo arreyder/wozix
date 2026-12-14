@@ -193,6 +193,13 @@ static int init_line(void)
     return 0;
 }
 
+#if defined(__mos__) && defined(__clang__)
+/* leaf: the asm form never calls back, so LLVM-MOS may keep its callers'
+ * frames on the static stack. */
+__attribute__((leaf)) unsigned maux__crc16(const unsigned char *p,
+                                          unsigned char n); /* llvm-mos/crc16.s */
+#define crc16 maux__crc16
+#else
 static unsigned crc16(const unsigned char *p, unsigned char n)
 {
     unsigned crc = 0xFFFF;
@@ -204,6 +211,7 @@ static unsigned crc16(const unsigned char *p, unsigned char n)
     }
     return crc;
 }
+#endif
 
 static int putb(unsigned char b)
 {

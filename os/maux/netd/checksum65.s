@@ -1,6 +1,7 @@
 ; 65C02 LLVM-MOS ABI. Pointer rc2:rc3, length A:X for IP, rc4:rc5 for FCS.
 ; Integer return A:X. Scratch rc6..rc9; no shared storage or IRQ changes.
-.text
+; One section per function, so --gc-sections drops what a daemon never calls.
+.section .text.ppp_fcs16,"ax",@progbits
 .globl ppp_fcs16
 ; Reflected CCITT byte fold (poly $8408), tableless. With d = fcs_lo ^ byte,
 ; d ^= d << 4; the new fcs is lo = fcs_hi ^ (d >> 4) ^ (d << 3) and
@@ -59,6 +60,7 @@ ppp_fcs16:
     ldx $07
     rts
 
+.section .text.ip_checksum,"ax",@progbits
 .globl ip_checksum
 ; Sum big-endian words with end-around carry. rc4:rc5 holds the word
 ; count, rc9 remembers an odd final byte, Y advances through each page.
@@ -124,4 +126,63 @@ ip_checksum:
     tax
     lda $06
     eor #$ff
+    rts
+
+.section .text.slip_crc16,"ax",@progbits
+.globl slip_crc16
+; uint16_t slip_crc16(const unsigned char *p, int len): CCITT-FALSE, MSB
+; first. With x = hi ^ byte, x ^= x >> 4, the new crc is
+; hi = lo ^ (x >> 3) ^ (x << 4) and lo = x ^ (x << 5). Uses rc2..rc9.
+slip_crc16:
+    sta $04
+    stx $05
+    ldy #$ff
+    sty $06
+    sty $07
+    txa
+    bmi .Lsdone
+    ora $04
+    beq .Lsdone
+    ldy #0
+    lda $04
+    beq .Lsbyte
+    inc $05
+.Lsbyte:
+    lda ($02),y
+    eor $07
+    sta $08          ; x = hi ^ byte
+    lsr
+    lsr
+    lsr
+    lsr
+    eor $08
+    sta $08          ; x ^= x >> 4
+    lsr
+    lsr
+    lsr
+    eor $06
+    sta $07          ; hi = lo ^ (x >> 3) ...
+    lda $08
+    asl
+    asl
+    asl
+    asl
+    sta $09          ; x << 4
+    eor $07
+    sta $07          ; ... ^ (x << 4)
+    lda $09
+    asl
+    eor $08
+    sta $06          ; lo = x ^ (x << 5)
+    iny
+    bne .Lscount
+    inc $03
+.Lscount:
+    dec $04
+    bne .Lsbyte
+    dec $05
+    bne .Lsbyte
+.Lsdone:
+    lda $06
+    ldx $07
     rts

@@ -1,6 +1,7 @@
 /* slip_crc.c -- SLIP-like CRC-16 framing (A2-661). Freestanding; no allocation. */
 #include "slip_crc.h"
 
+#ifndef A2_CHECKSUM_ASM          /* netd links the checksum65.s form */
 uint16_t slip_crc16(const unsigned char *p, int len)
 {
     uint16_t crc = 0xFFFF;
@@ -16,6 +17,7 @@ uint16_t slip_crc16(const unsigned char *p, int len)
     }
     return crc;
 }
+#endif
 
 static int needs_esc(unsigned char b)
 {
