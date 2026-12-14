@@ -42,6 +42,7 @@
 | **Treat RAM-backed temporary paths as sufficient for a clean root after power loss** | A boot-to-prompt snapshot without shutdown had `s_state=0` and failed `a2minix fsck` on the clean-state check alone. The mount itself marks persistent root dirty. The clean-state policy needs a separate decision. | A2-1006 (HOST boot snapshot) |
 | **6-byte free-PID bitmap / `K_STATE_SHD` to speed spawn** | The kernel has no free-slot scan: PID is the bank number, popped from `PRC_FREE_LIST` in O(1). The A2-1009 29.9x figure measured a synthetic loop. | A2-1018 (source audit) |
 | **Reclaim flat into LC bank 2 `$D400-$DFFF`** | That range is `KSEG` (1 B spare). Bank 2 has only `LSEG2`'s 249 B, which the ABI gate reserves. LC bank 1 is free but needs a second trampoline. | A2-1018 (built headroom) |
+| **Flat scheduler state column for the ready-queue pop** | The FIFO already supplies candidate PIDs. A fixture-seeded 49-byte state column skips the annex read and saves 22.95–34.73% across four matched `SCH_SWITCH` cases, but leaves only 36 B flat against the 63 B floor even before adding lifecycle writes. Existing indexed socket lookup stays at 126 cycles for an open socket. | A2-1032 (HOST profiling and linked ABI rejection) |
 
 
 A2-1006 replayed real Bank-59 SmartPort read traces through a hypothetical
