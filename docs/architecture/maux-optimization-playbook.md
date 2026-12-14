@@ -39,7 +39,6 @@
 | **Reclaim flat into LC bank 2 `$D400-$DFFF`** | That range is `KSEG` (1 B spare). Bank 2 has only `LSEG2`'s 249 B, which the ABI gate reserves. LC bank 1 is free but needs a second trampoline. | A2-1018 (built headroom) |
 
 
-
 A2-1006 replayed real Bank-59 SmartPort read traces through a hypothetical
 second-level LRU. After a 128 KiB stream, the metadata trace missed 56 sectors
 with unconditional admission and zero when the 256 stream data sectors
