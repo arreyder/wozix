@@ -1,5 +1,5 @@
 //! Consolidated campaign runner (A2-1100, ROCK-P2f `#4`): runs all
-//! ten ROCK slices (`copy`, `bank1`, `b1c`, `kstat`, `diff`, `proc`, `vfs`, `net`, `ssc`,
+//! eleven ROCK slices (`copy`, `bank1`, `b1c`, `kstat`, `diff`, `proc`, `vfs`, `net`, `ssc`, `ramworks`,
 //! `perf`) under fixed seeds with bounded case budgets and emits one
 //! machine-readable manifest. HOST/model evidence tier only: every
 //! number comes from the deterministic host drivers (`a2emu65`,
@@ -14,7 +14,7 @@
 
 use crate::case::{
     BASE_SHA, B1Case, B1cCase, CardState, CopyCase, DiffCase, Direction, EPHYRA_REV, KstatCase, NetCase, OpKind,
-    PerfCase, ProcCase, SscCase, Seg, VfsCase, VfsKind, b1_gen, b1c_gen, copy_gen, diff_gen, kstat_gen, net_gen, perf_gen, ssc_gen,
+    PerfCase, ProcCase, RamworksCase, SscCase, Seg, VfsCase, VfsKind, b1_gen, b1c_gen, copy_gen, diff_gen, kstat_gen, net_gen, perf_gen, ramworks_gen, ssc_gen,
     proc_gen, vfs_gen,
 };
 use crate::ticket::FailureRecord;
@@ -609,6 +609,65 @@ fn run_ssc_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     finish("ssc", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
+fn run_ramworks_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<RamworksCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_ramworks", seed, per_seed), ramworks_gen(), |case: RamworksCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            a.coverage.insert(format!(
+                "banks_{}",
+                match case.banks {
+                    4..=7 => "4_7",
+                    8..=15 => "8_15",
+                    16..=47 => "16_47",
+                    48..=63 => "48_63",
+                    _ => "64p",
+                }
+            ));
+            a.coverage.insert(if case.tmpfs_build { "tmpfs_build".into() } else { "no_tmpfs".into() });
+            match crate::ramworks::run_ramworks(&case, false) {
+                Ok(r) => {
+                    if r.passed { a.passed += 1 } else { a.failed += 1 }
+                }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE {
+                s.push(case);
+            }
+        });
+    }
+    let stored = stored.into_inner().unwrap();
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    for c in &stored {
+        kill.attempts += 1;
+        if let Ok(r) = crate::ramworks::run_ramworks(c, true) {
+            if !r.passed {
+                kill.killed = true;
+                kill.signature = r.failure_signature.clone();
+                break;
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::ramworks::run_ramworks(c, false),
+            crate::ramworks::run_ramworks(c, false),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("ramworks", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
 fn run_perf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     let acc = Mutex::new(Acc::default());
     let stored: Mutex<Vec<PerfCase>> = Mutex::new(Vec::new());
@@ -859,6 +918,7 @@ pub fn find_failure(slice: &str, seeds: &[u64], cases: u64, mutate: bool) -> Opt
         "vfs" => find!(vfs_gen(), VfsCase, crate::vfs::run_vfs),
         "net" => find!(net_gen(), NetCase, crate::net::run_net),
         "ssc" => find!(ssc_gen(), SscCase, crate::ssc::run_ssc),
+        "ramworks" => find!(ramworks_gen(), RamworksCase, crate::ramworks::run_ramworks),
         "perf" => find!(perf_gen(), PerfCase, crate::perf::run_perf),
         _ => None,
     }
@@ -932,7 +992,7 @@ pub fn run_campaign_with_force(
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 10] = [
+const SLICES: [(&str, SliceFn); 11] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -942,6 +1002,7 @@ const SLICES: [(&str, SliceFn); 10] = [
     ("vfs", run_vfs_slice),
     ("net", run_net_slice),
     ("ssc", run_ssc_slice),
+    ("ramworks", run_ramworks_slice),
     ("perf", run_perf_slice),
 ];
 

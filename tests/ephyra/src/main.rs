@@ -21,6 +21,8 @@
 //! a2-ephyra kreplay <case.json> [--mutate]     (two identical KSTAT runs or exit 1)
 //! a2-ephyra ssccase <case.json> [--mutate]     (SSC high water, A2-1116)
 //! a2-ephyra sscreplay <case.json> [--mutate]   (two identical SSC runs or exit 1)
+//! a2-ephyra rwcase <case.json> [--mutate]      (RamWorks layout, A2-1121)
+//! a2-ephyra rwreplay <case.json> [--mutate]    (two identical layout runs or exit 1)
 //! a2-ephyra campaign [--cases N] [--smoke] [--seeds a,b] [--out PATH]
 //!     [--failure-ticket PATH|--failure-ticket-dir DIR] [--force-failure SLICE]
 //!     Bounded discovery over all 9 slices; writes campaign-manifest.json
@@ -32,9 +34,10 @@
 
 use a2_ephyra_adapter::b1c::{b1c_artifact_map, run_b1c};
 use a2_ephyra_adapter::bank1::run_b1;
-use a2_ephyra_adapter::case::{B1Case, B1cCase, CopyCase, DiffCase, Direction, KstatCase, NetCase, PerfCase, ProcCase, SscCase, TinyCase, VfsCase, copy_gen};
+use a2_ephyra_adapter::case::{B1Case, B1cCase, CopyCase, DiffCase, Direction, KstatCase, NetCase, PerfCase, ProcCase, RamworksCase, SscCase, TinyCase, VfsCase, copy_gen};
 use a2_ephyra_adapter::kstat::{kstat_artifact_map, run_kstat};
 use a2_ephyra_adapter::ssc::run_ssc;
+use a2_ephyra_adapter::ramworks::run_ramworks;
 use a2_ephyra_adapter::perf::run_perf;
 use a2_ephyra_adapter::net::run_net;
 use a2_ephyra_adapter::vfs::run_vfs;
@@ -78,6 +81,8 @@ fn main() {
         "kreplay" => cmd_kstat(&args, true),
         "ssccase" => cmd_ssc(&args, false),
         "sscreplay" => cmd_ssc(&args, true),
+        "rwcase" => cmd_ramworks(&args, false),
+        "rwreplay" => cmd_ramworks(&args, true),
         "campaign" => cmd_campaign(&args),
         other => {
             eprintln!("unknown command {other:?} (expected run|replay|case)");
@@ -807,6 +812,66 @@ fn cmd_ssc(args: &[String], replay: bool) -> i32 {
             }
             _ => {
                 eprintln!("ssc replay divergence");
+                1
+            }
+        },
+    }
+}
+
+fn cmd_ramworks(args: &[String], replay: bool) -> i32 {
+    let Some(path) = args.get(1) else {
+        eprintln!("usage: a2-ephyra rwcase <case.json> [--mutate]");
+        return 2;
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("read {path}: {e}");
+            return 2;
+        }
+    };
+    let case: RamworksCase = match serde_json::from_str(&text) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("parse {path}: {e}");
+            return 2;
+        }
+    };
+    let mutate = args.iter().any(|a| a == "--mutate");
+    let one = |case: &RamworksCase| match run_ramworks(case, mutate) {
+        Ok(res) => {
+            let mut v = serde_json::to_value(&res).expect("ramworks result serializes");
+            v["case"] = serde_json::to_value(case).expect("ramworks case serializes");
+            v["mutated"] = serde_json::Value::Bool(mutate);
+            println!("{v}");
+            Some(res)
+        }
+        Err(e) => {
+            eprintln!("driver error: {e}");
+            None
+        }
+    };
+    match one(&case) {
+        None => 1,
+        Some(first) if !replay => {
+            if first.passed {
+                0
+            } else {
+                1
+            }
+        }
+        Some(first) => match one(&case) {
+            Some(second)
+                if second.passed == first.passed
+                    && second.failure_signature == first.failure_signature
+                    && second.vfs == first.vfs
+                    && second.tmpfs == first.tmpfs
+                    && second.free_len == first.free_len =>
+            {
+                0
+            }
+            _ => {
+                eprintln!("ramworks replay divergence");
                 1
             }
         },

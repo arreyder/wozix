@@ -1754,3 +1754,72 @@ fn mutate_ssc(c: &SscCase, g: &mut Source) -> SscCase {
 pub fn ssc_gen() -> impl ephyra::Gen<Value = SscCase> {
     gen_ssc.with_shrink(shrink_ssc).with_mutate(mutate_ssc).boxed()
 }
+
+/// RamWorks bank-layout case (A2-1121, P5.2): the probed bank count and
+/// whether the build carries the tmpfs module at all. Edge counts follow
+/// `check-a21122-banks.py` (4/7/8) plus the assignment's 16/64 and
+/// non-power-of-two probes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RamworksCase {
+    pub banks: u16,
+    pub tmpfs_build: bool,
+}
+
+impl RamworksCase {
+    pub fn in_support(&self) -> bool {
+        (crate::ramworks::A2K_MIN_BANKS..=128).contains(&self.banks)
+    }
+
+    /// Strictly-decreasing measure: fewer banks first, then no tmpfs.
+    pub fn size(&self) -> u64 {
+        self.banks as u64 * 2 + if self.tmpfs_build { 1 } else { 0 }
+    }
+}
+
+fn gen_ramworks(g: &mut Source) -> RamworksCase {
+    let banks = if g.bool_with(0.6) {
+        *g.pick(&[4u16, 5, 7, 8, 9, 16, 32, 48, 63, 64, 127, 128, 13, 37])
+    } else {
+        g.int(4u16..=128)
+    };
+    let tmpfs_build = g.bool_with(0.8);
+    RamworksCase { banks, tmpfs_build }
+}
+
+/// One-step shrinker only (see `shrink_case`).
+fn shrink_ramworks(c: &RamworksCase, visitor: &mut dyn FnMut(RamworksCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: RamworksCase, visitor: &mut dyn FnMut(RamworksCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    if c.banks > crate::ramworks::A2K_MIN_BANKS {
+        try_visit(RamworksCase { banks: crate::ramworks::A2K_MIN_BANKS, ..c.clone() }, visitor)?;
+        let mid = (c.banks / 2).max(crate::ramworks::A2K_MIN_BANKS);
+        if mid != c.banks {
+            try_visit(RamworksCase { banks: mid, ..c.clone() }, visitor)?;
+        }
+    }
+    if c.tmpfs_build {
+        try_visit(RamworksCase { tmpfs_build: false, ..c.clone() }, visitor)?;
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_ramworks(c: &RamworksCase, g: &mut Source) -> RamworksCase {
+    let mut m = c.clone();
+    match g.int(0u8..=1) {
+        0 => {
+            let d = g.int(1u16..=16);
+            m.banks = (c.banks + d).min(128).max(crate::ramworks::A2K_MIN_BANKS);
+        }
+        _ => m.tmpfs_build = !c.tmpfs_build,
+    }
+    m
+}
+
+/// Generator for the RamWorks layout slice, shrinker/mutator attached.
+pub fn ramworks_gen() -> impl ephyra::Gen<Value = RamworksCase> {
+    gen_ramworks.with_shrink(shrink_ramworks).with_mutate(mutate_ramworks).boxed()
+}

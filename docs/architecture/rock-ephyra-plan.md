@@ -309,3 +309,26 @@ read (`A2_B1C_*` / `A2_KSTAT_*` env overrides exist for relocation).
   schedule crossing the capacity reproduces the original drop bug
   (`ssc:no_drop`, drops > 0). `run_campaign` is untouched; the slice is
   the 10th entry (`... net, ssc, perf`).
+
+## 11. A2-1121: RamWorks top-relative bank-layout slice (`ramworks`)
+
+- **Contract source (read-only):** `a2-1108` at `6f378b7` (tip
+  `e8f88b1`): `os/maux/a2boot/a2boot.h` (A2K v3, `A2K_MIN_BANKS` 4,
+  `A2K_TMPFS_BANKS` 8, `A2K_TMPFS_NONE`, the `$52`/`$53`/`$54` plane),
+  `os/maux/direct/kernel/0024-A2-1108-top-of-ram-bank-placement.patch`
+  (the bank probe skips bank 0/1, the tmpfs and the VFS; free list below
+  the VFS capped at `PBP_FLCAP` 46, overflow to the pool) and
+  `scripts/check-a21122-banks.py` (N=4 plane `3/$FF/3`, N=7 tmpfs off,
+  N=8 tmpfs on, N<4 refused).
+- **Slice:** `src/ramworks.rs` + `tests/ramworks_slice.rs` (11th entry,
+  `... ssc, ramworks, perf`). Generated cases are the probed bank count
+  (edge-biased: 4/5/7/8/9/13/16/32/37/48/63/64/127/128) plus the tmpfs
+  build flag. Checks: range, disjointness, partition conservation over
+  `0..N`, `vfs == N-1`, the tmpfs rule/auto-disable, the 46-entry free
+  cap, and the `$52-$54` plane; two identical layouts replay byte-equal.
+- **Mutation:** the pre-P5.2 hard-coded Bank-59 VFS / Bank-58 tmpfs
+  placement. On any probed count below 60 the named banks are out of
+  range (`ramworks:in_range`), the shrinker reaches `A2K_MIN_BANKS` (4),
+  and two concrete replays are identical; the 64-bank probe fails the
+  top-relative rule instead, so the control is not vacuous at the top of
+  the range either.

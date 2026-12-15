@@ -5,7 +5,7 @@
 //! bugs. The record emitted per concrete run carries seed/iteration/replay
 //! from Ephyra plus the case, verdict, signature, cycles, and named checks.
 
-use crate::case::{B1Case, B1cCase, KstatCase, SscCase, BASE_SHA, CopyCase, Direction, EPHYRA_REV};
+use crate::case::{B1Case, B1cCase, KstatCase, RamworksCase, SscCase, BASE_SHA, CopyCase, Direction, EPHYRA_REV};
 use crate::driver::{CaseResult, artifact_map};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -251,4 +251,21 @@ pub fn assert_ssc_case(case: &SscCase, mutate: bool) {
     require(r.checks.water_hold, "ssc:water_hold", "no RTS hold at the high water");
     require(r.checks.ring_cap, "ssc:ring_cap", "ring exceeded its 255-byte capacity");
     require(r.replay_identical, "ssc:replay", "two identical replays diverged");
+}
+
+/// RamWorks layout oracle (A2-1121): range/disjointness first, so the
+/// pre-P5.2 hard-coded placement reports `ramworks:in_range` on a
+/// smaller card; then conservation, the top-relative rules, the free-list
+/// cap and the `$52-$54` plane.
+pub fn assert_ramworks_case(case: &RamworksCase, mutate: bool) {
+    let r = crate::ramworks::run_ramworks(case, mutate).expect("ramworks model run");
+    require(r.checks.in_range, "ramworks:in_range", "a named bank is out of range");
+    require(r.checks.disjoint, "ramworks:disjoint", "a bank carries two reservations");
+    require(r.checks.conservation, "ramworks:conservation", "the partition does not cover 0..N");
+    require(r.checks.vfs_top, "ramworks:vfs_top", "the VFS is not the top bank");
+    require(r.checks.tmpfs_rule, "ramworks:tmpfs_rule", "tmpfs placement/auto-disable mismatch");
+    require(r.checks.free_cap, "ramworks:free_cap", "free list exceeds PBP_FLCAP");
+    require(r.checks.plane, "ramworks:plane", "the $52-$54 placement plane is wrong");
+    require(r.checks.min_banks, "ramworks:min_banks", "below the A2K_MIN_BANKS floor");
+    require(r.replay_identical, "ramworks:replay", "two identical placements diverged");
 }

@@ -164,8 +164,17 @@ Knobs: `A2E_TIMEOUT_MS` (per-case driver timeout, default 2000), `A2_ROOT`
   release); the clean sampler must never drop/hold at the water mark and
   the pre-0024 sampler is the mutation control (reports `ssc:no_drop`
   with drops > 0, shrink to a no-drain schedule, 2x identical replay).
+- RamWorks layout slice (`src/ramworks.rs`, `tests/ramworks_slice.rs`,
+  A2-1121, P5.2): models the A2K v3 top-relative placement from the
+  A2-1108 tree (`A2K_VFS_BANK = N-1`, `A2K_TMPFS_BANK = N-3` iff
+  `N >= 8`, `A2K_PARK_BANK = N-2`, `A2K_MIN_BANKS = 4`, the `$52-$54`
+  plane, patch 0024's free-list that skips 0/1/tmpfs/VFS and caps at
+  `PBP_FLCAP` 46) over probed bank counts (4/7/8/16/64 and
+  non-power-of-two). The pre-P5.2 hard-coded Bank-59/Bank-58 placement
+  is the mutation control (`ramworks:in_range`, shrink to N=4, 2x
+  identical replay).
 - Campaign runner (`src/campaign.rs`, `tests/campaign_slice.rs`,
-  ROCK-P2f `#4`, A2-1100): `campaign` runs all 10 slices with bounded
+  ROCK-P2f `#4`, A2-1100): `campaign` runs all 11 slices with bounded
   per-seed budgets (`--cases`, default 150 discovery tier; `--smoke`
   = 10/seed) over >=2 fixed seeds and writes one machine-readable
   `campaign-manifest.json` (default temp dir, never a tracked repo
