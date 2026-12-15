@@ -443,6 +443,16 @@ $(QOL_BINS): $(BIN)/maux-llvm/%.bin: apps/maux/%.c $(MAUX_APP_HDRS) $(MAUX_SDK)/
 	@mkdir -p $(@D)
 	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
 
+# A2-1153: read-only ProDOS and FAT16/FAT32 copy tools (stdio, static
+# buffers; 0 kernel bytes). Built by the generic %.bin rule above.
+FSCP_TOOLS := prodoscp fatcp
+FSCP_BINS := $(foreach a,$(FSCP_TOOLS),$(BIN)/maux-llvm/$(a).bin)
+.PHONY: fscp-tools
+fscp-tools: $(FSCP_BINS) ## ProDOS/FAT read-only copy tools (A2-1153)
+	@for f in $(FSCP_BINS); do n=$$(stat -c%s $$f); \
+	  printf 'fscp %-9s %6d B   $$BE00 margin %6d B\n' \
+	    $$(basename $$f .bin) $$n $$((0xBE00-(0x0800+n))); done
+
 # A2-1076: pkg grew remote-repo support (HTTP fetch, repo config, tracked
 # installs). The cold paths carry PKG_LC (.lc.text) into the Language Card
 # overlay like msh/awk; main-RAM text alone exceeds the $BE00 budget.

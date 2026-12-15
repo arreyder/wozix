@@ -50,6 +50,8 @@ done
 echo "  QoL pack: doas 4755, adduser/deluser 0700, all 9 tools in /bin"
 python3 -I -B scripts/test-direct-network.py "$W/ws.hdv"
 build/tools/a2minix cat "$W/ws.hdv" /bin/dos33cp | cmp - build/bin/maux-llvm/dos33cp.bin
+build/tools/a2minix cat "$W/ws.hdv" /bin/prodoscp | cmp - build/bin/maux-llvm/prodoscp.bin
+build/tools/a2minix cat "$W/ws.hdv" /bin/fatcp | cmp - build/bin/maux-llvm/fatcp.bin
 build/tools/a2minix cat "$W/ws.hdv" /bin/w5100ctl | cmp - build/bin/maux-llvm/w5100ctl.bin
 python3 -I -B scripts/check-w5100-io.py build/workstation/drv/w5100.drv build/bin/maux-llvm/w5100ctl.bin.elf
 build/tools/a2minix cat "$W/ws.hdv" /bin/cogsctl | cmp - build/bin/maux-llvm/cogsctl.bin
