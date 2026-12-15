@@ -36,6 +36,7 @@
 | 28 | **CCITT byte fold in C: `lss_crc_update`** | A2-1050 HOST mos-sim vs the bit loop (`scripts/bench-lsslot-crc.py`, real header extracted from git HEAD): **50.19–51.64%** fewer cycles at 64–576 B; object −100 B; CRCs identical. | `apps/maux/lsslot_core.h` (`lsslot -v` 256 B bus pages) | Same algebra as #22; keep the `volatile` pointer so ROM/slot reads stay ordered. |
 | 29 | **Omit proven-dead hosted subsystems from the direct kernel (0 stubs)** | A2-1081 HOST: flat **122 → 1,042 B free** (+920 B; `MAUXPLAY.SYSTEM` 34,670 → 33,750 B; tmpfs 118 → 1,038). `procdev.s` −813 B, `procbye.s` −107 B, KSEG −1,147 B. | Direct kernel: the hosted KSEG-file loader, post-cutover VFS wrappers, ProDOS case engine, the `bye` round-trip helpers, and the `cutseg.s`/`cutstage.s`/`kbye.s`/`byelaunch.s`/`procbye.s` cluster. | Before stubbing a dead entry, check whether its whole subsystem is unreachable in the direct build; delete its last referrers with it and keep the hosted tree untouched (direct-only patch). |
 | 30 | **Versioned LC bank-1 island + `B1_CALL` trampoline** | A2-1085 HOST: `procdev.s` −110 B (the `procmli2.s` cluster moves to a 119 B island at `$D000-$D077` in the free Apple bank 1); flat **1,042 → 1,088 B** free; a2boot's A2K1 image carries a version-2 `lcb1:` record. | Direct kernel: `os/maux/direct/bank1.s` (ca65) + `B1_CALL` (procdev.s) + the `kdisp.s` vectors; a2boot's versioned LC loader. | When a cold cluster has no IRQ-reachable callers and no LC-bank assumptions, give it a bank-1 island: a versioned loader record, a fixed vector table pinned by the gate, and a trampoline that restores the entry bank. |
+| 31 | **Expand the island: procpool + procsig2 + the procsig subset + PSTAT (A2-1090)** | HOST: 1,173 B of flat code moves to the island (1,317 B total); the moved entries keep flat `jmp (cell)` stubs (register ABI) or use `kdisp` vectors; flat **1,088 → 2,229 B** free and the ABI gate's flat reserve floor rises **63 → 512 B**. | Direct kernel: `bank1_pool.inc`/`bank1_sig.inc`/`bank1_pstat.inc`, `sched.s` `PCB_BANK0`/`PCB_ANX_OFF`, `direct-kbind.py` (+65 symbols), the expanded gates. | Bank-1 relocation pays for itself three ways: dispatch-table entries need no stub, register-passing entries keep a 5-byte `jmp (cell)` stub, and the IRQ rule only keeps the actually-reachable helpers flat. Raise the floor the moment the recovered headroom would otherwise be spent by default. |
 
 ## Rejected / Dead-End Optimizations (Do Not Retry Without New Evidence)
 
@@ -607,3 +608,43 @@ LC bank -- is transparent to it.
   RAMRD/RAMWRT and re-enters the island -- 16 of 141 injections land
   inside it, all clean.
 
+### A2-1090 expanding the bank-1 island and raising the flat floor (HOST, agent-7)
+
+The P4.10c increment on top of A2-1085. Four A2-1077 T1 clusters move --
+`procpool.s`'s code (POOL_INIT/ADDBANK/SYSCALL/CHK/RANGE/RANGES/RD/WR/CP/
+GO/STATOP/RELEASE; POOL_N/BANK/OWNER/T/ST stay flat), `procsig2.s`
+(PRC_SIGNAL/PRC_SIGPEND/PRC_SIG_DSP), the IRQ-clean `procsig.s` subset
+(PRC_SIG_TST/PRC_SIG_ZRO/PRC_SIG_INH) and `PRC_PSTAT` -- 1,173 B of flat
+code. Flat headroom **1,088 -> 2,229 B** (32,563 B plain kernel); the
+island is 1,317 B of the 4,096 B bank.
+
+- **Three reach paths, priced to the caller.** kdisp's SYS_PSTAT/
+  SYS_SIGNAL/SYS_SIGPEND slots hold the island vectors (0 stub bytes; the
+  process traps in bank 1); the register-passing entries (POOL_INIT,
+  PRC_SIG_TST/ZRO/INH/DSP) keep their old addresses as 5-byte
+  `jmp (cell)` stubs, so the callers and the A/X/Y ABI are untouched;
+  `B1_CALL` stays for the no-argument callers. The `B1_CALL` contract
+  clobbers X/Y -- which is why the argument entries do not use it.
+- **The IRQ rule is what keeps the map honest.** `procsig.s`'s helpers
+  (PRC_SIGROW/PRC_SIGBIT/PRC_SIG_RD/PRC_SIGWRB/PRC_SIG_SND) are reachable
+  from the ^C/^Z tick sweeps (`K_INTR_HOOK` -> `PRC_INTR_SWP` ->
+  `PRC_SIG_SND`), so they stay flat; PRC_SIG_TST/ZRO/INH call them
+  absolutely. PSTAT's `stz BANKSEL` and PRC_SIG_ZRO's `sta RAMWRTMAIN`
+  become calls to the new flat `PCB_BANK0`/`PCB_ANX_OFF` helpers so the
+  island carries no `$C0xx` operand.
+- **Conversion.** The Merlin routines were mechanically translated to
+  ca65 (a listing-driven converter; every routine's instruction stream was
+  compared against the pre-move listing -- same mnemonics, lengths,
+  opcodes and non-relocated operand bytes) and bound to the flat kernel
+  by ~65 more `direct-kbind.py` symbols.
+- **Floor.** `check-banked-kernel-abi.py`'s flat reserve floor rises
+  **63 -> 512 B**, so the recovered headroom cannot be consumed silently.
+- **Gates.** `check-bank1-map.py` (11 vectors, the 5 stubs and their
+  cells, callers, A2K1 record, probe order; 10 negative controls),
+  `check-banked-kernel-abi.py` (11 vectors + the bank-1 audit + 5
+  negative controls), `check-direct-bank1.py` (a2emu65: POOL_INIT
+  writes the island addresses into the flat cells, the stubs drive
+  ZRO/TST/INH/DSP against annex state, the SIGNAL/SIGPEND/PSTAT vectors
+  run against SIG/PCB state with results read from K_RESULT, and an
+  injection sweep -- **51 of 376** interrupts land inside the island with
+  the handler's nested calls, all clean).

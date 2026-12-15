@@ -7,36 +7,57 @@ relative to the hardware. Here **Bank 2** always means $C083, bit 7 of
 RDLCBNK2 ($C011) set, called LCBANK1_RAM in the kernel. **Bank 1**
 means $C08B, bit 7 clear, called LCBANK2_RAM.
 
-## B1_CALL and the Apple bank 1 island (A2-1085)
+## B1_CALL and the Apple bank 1 island (A2-1085, expanded by A2-1090)
 
-Apple bank 1 ($D000-$DFFF, $C08B) holds the direct build's first relocated
-cold cluster: the A2-1077 T1 `procmli2.s` set (PRC_DUP2_SET, PRC_DUP2,
-PRC_FDSTAT), assembled separately at $D000 (`os/maux/direct/bank1.s` +
-`bank1.cfg`, 119 B) and staged by a2boot's version-2 `lcb1:` record: the
-`has_lc` probe runs first, the loader latches $C08B with reads, restores
-$C082 before the next sector read and before the jump, and refuses an LC
-record when the probe failed. A version-1 stage 2 rejects the image, so
-`/boot/maux.old` rollback stays clean. The kernel reaches the island two
-ways:
+Apple bank 1 ($D000-$DFFF, $C08B) holds the direct build's relocated cold
+clusters: the A2-1077 T1 `procmli2.s` set (PRC_DUP2_SET, PRC_DUP2,
+PRC_FDSTAT), the `procpool.s` code (POOL_INIT/POOL_ADDBANK/POOL_SYSCALL/
+POOL_CHK/RANGE/RANGES/RD/WR/CP/GO/STATOP/RELEASE; the POOL_N/BANK/OWNER/T/ST
+data stays flat), `procsig2.s` (PRC_SIGNAL, PRC_SIGPEND, PRC_SIG_DSP), the
+IRQ-clean `procsig.s` subset (PRC_SIG_TST, PRC_SIG_ZRO, PRC_SIG_INH) and
+PRC_PSTAT, assembled separately at $D000 (`os/maux/direct/bank1.s` +
+`bank1.cfg` + `bank1_pool.inc`/`bank1_sig.inc`/`bank1_pstat.inc`, 1,317 B)
+and staged by a2boot's version-2 `lcb1:` record: the `has_lc` probe runs
+first, the loader latches $C08B with reads, restores $C082 before the next
+sector read and before the jump, and refuses an LC record when the probe
+failed. A version-1 stage 2 rejects the image, so `/boot/maux.old` rollback
+stays clean. The kernel reaches the island three ways:
 
-- the `kdisp.s` slots for SYS_DUP2/SYS_FDSTAT hold the island's fixed
-  vectors ($D003/$D006). A user process traps with bank 1 already selected
-  (the direct steady state) and the direct IRQ path never touches an LC
-  bank, so an interrupt inside the island is bank-transparent;
-- flat callers use **`B1_CALL`** (procdev.s), the `KSEG_CALL` contract with
-  the bank select swapped: `jsr B1_CALL` + `da <island entry>` saves
-  RDLCBNK2, selects $C08B, calls, restores the entry bank and returns past
-  the inline pointer (X/Y clobbered, A = the callee's return).
+- the `kdisp.s` slots for SYS_DUP2/SYS_FDSTAT/SYS_PSTAT/SYS_SIGNAL/
+  SYS_SIGPEND hold the island's fixed vectors ($D003/$D006/$D009/$D00C/
+  $D00F). A user process traps with bank 1 already selected (the direct
+  steady state) and the direct IRQ path never touches an LC bank, so an
+  interrupt inside the island is bank-transparent;
+- the register-passing flat entries POOL_INIT, PRC_SIG_TST, PRC_SIG_ZRO,
+  PRC_SIG_INH and PRC_SIG_DSP keep their old addresses as 5-byte
+  `jmp (cell)` stubs whose cell holds the island vector: the stub preserves
+  A/X/Y, so the callers (the boot pool init, PRC_BLCK_RTRY's ERR_INTR
+  check, SCH_CREATE's signal-row zero, the spawn/fork inheritance and
+  PRC_KILL's disposition read) and their argument ABIs are unchanged.
+  `check-bank1-map.py` checks the stub bytes and the cell words;
+- flat callers with no argument registers use **`B1_CALL`** (procdev.s),
+  the `KSEG_CALL` contract with the bank select swapped: `jsr B1_CALL` +
+  `da <island entry>` saves RDLCBNK2, selects $C08B, calls, restores the
+  entry bank and returns past the inline pointer (X/Y clobbered, A = the
+  callee's return).
 
-`inc/direct.equ` pins the vectors (B1_DUP2_SET/B1_DUP2/B1_FDSTAT =
-$D000/$D003/$D006); `check-bank1-map.py` checks both ends of that contract,
-the A2K1 record, the callers and the probe order (with negative controls),
-and `check-banked-kernel-abi.py` checks B1_CALL's byte sequence and audits
-the island (no $C0xx operand, no $DFF0-$DFFF, no IRQ opcodes, every byte
-reviewed). The island must not select an LC bank of its own; `KSEG_CALL`
-from it composes because it restores the bank it found. The A2-1085
-`check-direct-bank1.py` gate drives the island through B1_CALL from both
-banks in a2emu65 and injects interrupts inside it.
+`inc/direct.equ` pins the eleven vectors (B1_DUP2_SET/B1_DUP2/B1_FDSTAT =
+$D000/$D003/$D006 through B1_SIG_DSP = $D01E); `check-bank1-map.py`
+checks both ends of that contract, the stubs, the A2K1 record, the callers
+and the probe order (with negative controls), and
+`check-banked-kernel-abi.py` checks B1_CALL's byte sequence, audits the
+island (no $C0xx operand, no $DFF0-$DFFF, no IRQ opcodes, every byte
+reviewed) and enforces the flat reserve floor. The island must not select
+an LC bank of its own; `KSEG_CALL` from it composes because it restores the
+bank it found. The IRQ-reachable `procsig.s` helpers (PRC_SIGROW,
+PRC_SIGBIT, PRC_SIG_RD, PRC_SIGWRB, PRC_SIG_SND -- reached by the ^C/^Z
+tick sweeps) stay flat; PSTAT's `stz BANKSEL` and PRC_SIG_ZRO's
+`sta RAMWRTMAIN` become calls to the flat `PCB_BANK0`/`PCB_ANX_OFF`
+helpers (sched.s) so no island instruction carries a $C0xx operand.
+`check-direct-bank1.py` (a2emu65) drives POOL_INIT, the five stubs and the
+PSTAT/SIGNAL/SIGPEND vectors against annex/SIG/PCB state and sweeps
+interrupt injection across the expanded entry points (51 of 376 land
+inside the island).
 
 ## Placement and minimum spare bytes
 
@@ -47,11 +68,11 @@ the caller's stack and IRQ paths.
 
 | Area | Start | End | Limit | Free / floor |
 |---|---|---|---|---:|
-| Flat main kernel | $2000 | $A7A9 | PT_HOLD $A7E8 | 63 |
+| Flat main kernel | $2000 | $9F32 | PT_HOLD $A7E8 | **512** |
 | LSEG, main low RAM | $1300 | $1ABD | $1B00 | 67 |
 | LSEG2, LC Bank 2 | $D000 | $D307 | $D400 | 249 |
 | KSEG, LC Bank 2 | $D400 | $DFFF | $E000 | 1 |
-| Bank 1 island, LC Bank 1 (A2-1085) | $D000 | $D077 | $E000 | 3,977 |
+| Bank 1 island, LC Bank 1 (A2-1085/1090) | $D000 | $D524 | $E000 | 2,779 |
 | __init, transient main | $A800 | $B3FD | $B400 | 3 |
 | High kernel ZP | $D0 | $100 | 48 bytes | 3 |
 
