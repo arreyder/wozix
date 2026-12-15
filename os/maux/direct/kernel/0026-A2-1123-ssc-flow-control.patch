@@ -1,0 +1,76 @@
+From 9deff3c7a5742241cd6f62d3d865fba6950c1074 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Tue, 15 Dec 2026 03:36:29 -0600
+Subject: [PATCH] Direct kernel: deterministic SSC flow control (A2-1123)
+
+Two halves, both from A2-1114's ssc-tap diagnosis:
+
+1. SER_TXBYTE wrote SER_CMD_ON (RTS LOW, peer released) during every
+   reply byte -- the opposite of its own comment -- while the write
+   loop samples only one receiver byte per TDRE wait. A burst arriving
+   in that window overran the card (the 176 B ssc-burst cases). Hold
+   the peer for the write instead: set SER_HELD and assert
+   SER_CMD_OFF (RTS high, RX IRQ masked, plus the in-flight sample).
+
+2. SER_WINDOW opened the sender (RTS low) without clearing SER_HELD,
+   and SER_UNGATE only clears below SER_FREEAT, which is 0 in the netd
+   mode -- so a hold no KRN_EXIT free window acknowledged stayed set.
+   Open the window through SER_FREE (SER_CMD_ON + clear the flag +
+   sample).
+
+The gating is now deterministic: the peer may send only inside a read
+window (whose span loop polls every ~15 cycles), every other path
+holds RTS high, and the masked-TX sampler still takes any byte in
+flight (A2-1106 0024).
+---
+ src/kernel/lseg2.s |  7 +++++--
+ src/kernel/ser.s   | 14 ++++++++++----
+ 2 files changed, 15 insertions(+), 6 deletions(-)
+
+diff --git a/src/kernel/lseg2.s b/src/kernel/lseg2.s
+index d3fd7b2..0d98852 100644
+--- a/src/kernel/lseg2.s
++++ b/src/kernel/lseg2.s
+@@ -416,8 +416,11 @@ SERI_POLL   lda   SER_BYTES
+ SER_WINDOW  lda   SER_BYTES
+             cmp   #SER_WINMAX
+             bcs   SER_DONE
+-            lda   #SER_CMD_ON
+-            jsr   SER_CMD
++*-- A2-1123: opening the window resumes the sender, so release the RTS
++*-- hold with it (SER_FREE = SER_CMD_ON + clear SER_HELD + sample). A
++*-- hold the window did not acknowledge stayed set: SER_UNGATE clears
++*-- only below SER_FREEAT, which is 0 in the netd mode.
++            jsr   SER_FREE
+ :more       lda   SER_BYTES
+             pha
+             jsr   SER_SPAN
+diff --git a/src/kernel/ser.s b/src/kernel/ser.s
+index fe3701d..2a64f92 100644
+--- a/src/kernel/ser.s
++++ b/src/kernel/ser.s
+@@ -115,11 +115,17 @@ SER_POLL
+ * SER_TXBYTE -- A -> the line (TDRE poll + DATA). Shared by
+ * SER_WRITE and the flow-control bytes.
+ SER_TXBYTE  pha
+-            lda   SER_HELD         ;RTS high also stops the 6551's
+-            beq   :go              ;  transmitter: raise it for
+-            lda   #SER_CMD_ON      ;  the write
++*-- A2-1123: hold the peer for the whole write. The old CMD_ON here
++*-- released RTS during every reply byte while the write loop samples
++*-- only one receiver byte per TDRE wait, so a burst arriving in that
++*-- window overran the card (the ssc-burst 176 B cases). RTS high stops
++*-- the sender; SER_CMD_OFF reasserts the hold and samples the byte in
++*-- flight. A read window releases the hold (SER_FREE, lseg2.s).
++            lda   #1
++            sta   SER_HELD
++            lda   #SER_CMD_OFF
+             jsr   SER_CMD
+-:go         jsr   SER_TXWAIT
++            jsr   SER_TXWAIT
+             pla
+             stx   :send+1          ;absolute DATA store: no dummy RX read
+ :send       sta   $C0A8
+-- 
+2.53.0
+
