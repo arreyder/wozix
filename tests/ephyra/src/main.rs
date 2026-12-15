@@ -1,0 +1,172 @@
+//! CLI: `run` a property search, `replay` one concrete JSON record twice
+//! (the two-replay rule, plan §3.4), or `case` one concrete case.
+//!
+//! ```text
+//! a2-ephyra run    [--seed N] [--tests N] [--direction copyin|copyout] [--mutate]
+//! a2-ephyra replay <record.json>
+//! a2-ephyra case   <case.json> [--mutate]
+//! ```
+
+use a2_ephyra_adapter::case::{CopyCase, Direction, copy_gen};
+use a2_ephyra_adapter::driver::run_case;
+use a2_ephyra_adapter::oracle::{OracleRecord, assert_case};
+use ephyra::{Config, check};
+use std::sync::Mutex;
+use std::time::Duration;
+
+fn arg(args: &[String], flag: &str) -> Option<String> {
+    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cmd = args.first().map(|s| s.as_str()).unwrap_or("run");
+    let code = match cmd {
+        "run" => cmd_run(&args),
+        "replay" => cmd_replay(&args),
+        "case" => cmd_case(&args),
+        other => {
+            eprintln!("unknown command {other:?} (expected run|replay|case)");
+            2
+        }
+    };
+    std::process::exit(code);
+}
+
+fn cmd_run(args: &[String]) -> i32 {
+    let seed: u64 = arg(args, "--seed").and_then(|v| v.parse().ok()).unwrap_or(0xA21088);
+    let tests: u64 = arg(args, "--tests").and_then(|v| v.parse().ok()).unwrap_or(60);
+    let mutate = args.iter().any(|a| a == "--mutate");
+    let direction = match arg(args, "--direction").as_deref() {
+        Some("copyout") => Direction::CopyOut,
+        _ => {
+            if arg(args, "--direction").as_deref() == Some("copyin") || arg(args, "--direction").is_none() {
+                Direction::CopyIn
+            } else {
+                eprintln!("--direction must be copyin or copyout");
+                return 2;
+            }
+        }
+    };
+    let name = if mutate { "copyin_mutation_control" } else if direction == Direction::CopyIn { "copyin_copyout_abi" } else { "copyout_abi" };
+    let last_fail: Mutex<Option<CopyCase>> = Mutex::new(None);
+    let config = Config::default()
+        .name(name)
+        .seed(seed)
+        .tests(tests)
+        .budget(Duration::from_secs(300))
+        .timeout(Duration::from_secs(600))
+        .failures(2)
+        .no_regressions();
+    let report = check(&config, copy_gen(direction), |case: CopyCase| {
+        // Passing cases cost one driver run. On failure, record the case
+        // for the concrete replay record, then re-run through the oracle
+        // assertions so Ephyra shrinks under the named signature.
+        let res = run_case(&case, mutate).expect("driver run");
+        if !res.passed {
+            *last_fail.lock().unwrap() = Some(case.clone());
+            assert_case(&case, mutate);
+        }
+    });
+    println!("{}", report.to_json());
+    if let Some(f) = &report.failure {
+        eprintln!("failure: {}", f.message.clone().unwrap_or_default());
+        if let Some(case) = last_fail.lock().unwrap().clone() {
+            if let Ok(res) = run_case(&case, mutate) {
+                let mut rec = OracleRecord::concrete(name, &case, mutate, &res);
+                rec.seed = report.seed;
+                rec.replay = f
+                    .replay
+                    .as_ref()
+                    .map(|p| format!("{}:{}", p.seed, p.iteration))
+                    .unwrap_or_else(|| format!("{}:{}", report.seed, f.iteration));
+                rec.iteration = f.iteration;
+                println!("{}", rec.to_json());
+            }
+        }
+    }
+    if report.passed() { 0 } else { 1 }
+}
+
+fn cmd_replay(args: &[String]) -> i32 {
+    let Some(path) = args.get(1) else {
+        eprintln!("usage: a2-ephyra replay <record.json>");
+        return 2;
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("read {path}: {e}");
+            return 2;
+        }
+    };
+    let rec: OracleRecord = match serde_json::from_str(&text) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("parse {path}: {e}");
+            return 2;
+        }
+    };
+    let mut verdicts = Vec::new();
+    for _ in 0..2 {
+        match run_case(&rec.case, rec.mutated) {
+            Ok(res) => {
+                let mut r2 = rec.clone();
+                r2.verdict = if res.passed { "pass".into() } else { "fail".into() };
+                r2.failure_signature = res.failure_signature.clone();
+                r2.cycles = res.cycles;
+                r2.checks = res.checks.clone();
+                r2.status_line = res.status_line.clone();
+                println!("{}", r2.to_json());
+                verdicts.push((r2.verdict.clone(), r2.failure_signature.clone(), r2.cycles));
+            }
+            Err(e) => {
+                eprintln!("replay driver error: {e}");
+                return 1;
+            }
+        }
+    }
+    // Two-replay rule: identical verdict, signature, and cycle count.
+    if verdicts.len() == 2 && verdicts[0] == verdicts[1] {
+        0
+    } else {
+        eprintln!("replay divergence: {verdicts:?}");
+        1
+    }
+}
+
+fn cmd_case(args: &[String]) -> i32 {
+    let Some(path) = args.get(1) else {
+        eprintln!("usage: a2-ephyra case <case.json> [--mutate]");
+        return 2;
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("read {path}: {e}");
+            return 2;
+        }
+    };
+    let case: CopyCase = match serde_json::from_str(&text) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("parse {path}: {e}");
+            return 2;
+        }
+    };
+    let mutate = args.iter().any(|a| a == "--mutate");
+    match run_case(&case, mutate) {
+        Ok(res) => {
+            let prop = match case.direction {
+                Direction::CopyIn => "copyin_copyout_abi",
+                Direction::CopyOut => "copyout_abi",
+            };
+            println!("{}", OracleRecord::concrete(prop, &case, mutate, &res).to_json());
+            if res.passed { 0 } else { 1 }
+        }
+        Err(e) => {
+            eprintln!("driver error: {e}");
+            1
+        }
+    }
+}

@@ -1,0 +1,8 @@
+//! ROCK-P1a adapter: isolated Ephyra workspace driving the deterministic
+//! `a2emu65` simulator over COPYIN/COPYOUT + LSEG2/LC-bank ABI cases.
+//! HOST-only and opt-in: nothing here is referenced by default lab gates,
+//! and no guest artifact is ever an output (plan §3.1).
+
+pub mod case;
+pub mod driver;
+pub mod oracle;
