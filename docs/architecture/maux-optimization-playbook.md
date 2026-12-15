@@ -42,6 +42,7 @@ A2-1065 section are HOST microbenchmarks, not MAME measurements.
 | 25 | **Outline cache refill and carry the victim pointer** | HOST | A2-1039 HOST Bank 59 cache hits saved **26.19–32.68%** across three slots, reads and mutable hits, including low-byte collisions. The infrequent LRU renumber path saved **10.88–11.88%**. Bank 59 reclaimed **56 B**. | Direct Minix Bank 59. | Preserve the full zone key, invalid-slot preference, last-slot age ties, and ordered writeback before the refill. |
 | 26 | **Assumed-standard protocol tables with a query opt-in** | HOST + EMU | A2-1047 HOST `a2xterm` startup **1,572 → 224 B** incl. setup (−85.8%), keyboard query **3,680 → 0 B**, **1,027,728 → 62,382 cyc** (−93.9%) | `a2xterm` (evdev US-ASCII builtin, fixed 8x13; `-q` live queries) | X11/text clients on standard evdev servers; keep a live-query flag for nonstandard servers. |
 | 27 | **CCITT byte fold in C: `lss_crc_update`** | HOST + EMU | A2-1050 HOST mos-sim vs the bit loop (`scripts/bench-lsslot-crc.py`, real header extracted from git HEAD): **50.19–51.64%** fewer cycles at 64–576 B; object −100 B; CRCs identical. | `apps/maux/lsslot_core.h` (`lsslot -v` 256 B bus pages) | Same algebra as #21; keep the `volatile` pointer so ROM/slot reads stay ordered. |
+| 28 | **Dirty-row cache for console TUIs (`tui_diff.h`)** | HOST | A2-1082 (`scripts/bench-tui-redraw.py`): top-like 6-frame wire **3,361 → 1,239 B (−63.1%)**, sysmon-like 10-frame wire **3,160 → 1,248 B (−60.5%)** at a fixed origin, `less` pty session **6,669 → 3,354 B (−49.7%)**, `evi` pty session **2,108 → 1,523 B (−27.8%)**, final screens identical (VT-parser compare); `top fmt_time` manual formatter **588,691,407 → 227,709,409 cyc (−61.3%, mos-sim, 12 vals ×2000)** and drops `sprintf` from `top`. Unchanged rows emit 0 bytes; >75% churn falls back to the old full repaint so full-change frames never regress on the wire. Costs ~1.9 KiB BSS per user plus the frame buffer (`top` room 24,334 → 15,720 B, still 0 `KNOWN-OVER`). | `apps/maux/tui_diff.h`, `top.c`, `sysmon.c`, `less.c`, `evi.c` | Cache key must include geometry/origin (sysmon burn-in drift, less rows/cols/`-N`); rows past 24 or cols past 80 stay on the old path or always emit. Batch (`top -b`, non-tty `less`) byte streams are unchanged. |
 
 **Candidate pattern, no retained measurement.** *Pipelined I/O + compute overlap* —
 hide peripheral/serial/SmartPort/W5100 wait latency behind useful CPU work
@@ -66,6 +67,7 @@ IRQ-masked call. Add it to the Proven table only after a matched benchmark.
 | **Check the low zone byte before comparing the full cache key** | HOST | The linked image added 121 B and left 340 B below the Bank 59 boundary. Ordinary hits ranged from a 4.65% regression to a 6.08% gain. Collisions regressed. | A2-1039 (HOST linked profiles) |
 | **Outline cache refill while retaining the victim index** | HOST | Ordinary hits saved over 15%, but linking added 221 B and left 240 B of Bank 59 headroom. Carrying the slot pointer through refill removed the repeated index-to-address calculations and brought the linked image below the base size. | A2-1039 (HOST linked profiles) |
 | **Mirror scheduler readiness in a flat PID bitmap** | HOST | A six-byte bitmap reuses the existing poll masks. The fixture-seeded lookup saved 20.88–31.94% and left 69 B flat below `PT_HOLD`. That leaves 6 B for lifecycle code within the 63 B floor. The lookup fixture excludes bitmap maintenance. The existing `LSEG2` call path cannot serve the tick-context writers. | A2-1039 (HOST linked profiles and writer audit) |
+| **Manual `sysmon_uptime` formatter replacing `snprintf`** | HOST | A2-1082 HOST mos-sim proved the hand-written `%lu:%02u:%02u` **42% slower** than the SDK libc `snprintf` (1,289,240,466 vs 905,493,123 cycles, 12 vals ×20000, identical output): the bounds-checked manual loop loses to the optimized libc formatter on this once-per-frame path. Reverted before commit; do not retry a bounds-checked manual uptime formatter without a leaner design. | A2-1082 (HOST, `scripts/bench-tui-redraw.py` guard row) |
 | **Operand-unrolled `bulkio.s` copy loop** | HOST + EMU | The A2-1033 `_shape` hotspot is 3,267 single-page copies of 91–102 B average (the page-advance `inc` count equals the call count in all five windows). A ×4/×8 self-modified `lda/sta abs,x` unroll needs 16–32 extra operand stores (~64–128 cycles) and 8–16 operand increments per page, so the 12.25–12.75 cyc/B steady state is largely eaten by per-call patching: modeled ≈ 7–12% for the observed sizes (a regression below ~32 B), below the 15% bar. The 256-B LC page cannot hold even the ×4 body without relocating the pre-flip callers, and `LSEG2` is ABI-floor reserved. | A2-1057 (measured 15.0 cyc/B + ~177 cycles/call baseline with `scripts/bench-bulkio-copy.py`; A2-1033 `ranked`/`annotated` windows) |
 
 The A2-1033 `mx_cache_fetch` hotspot is a slot search. Cache hits return a
@@ -657,6 +659,23 @@ over Knuth gaps replacing qsort (inline `cmp`, no function pointer) was
 costs more than qsort's call overhead. **Rejected (awk).** A 256-byte
 `sp_tab` lookup for the default-FS scan was 6.4% slower than the three
 compares. All reverted; no bsort/awk production bytes changed.
+
+## A2-1082 (2026-12-14) — P4.8 Batch B TUI dirty-row diffing & `top` formatter — RETAINED (HOST)
+
+Interactive `top`/`sysmon`/`less` now share `apps/maux/tui_diff.h`: each
+frame is formatted first, unchanged rows emit 0 bytes, and near-total
+churn (>75% rows) falls back to the previous clear+sequential repaint.
+`evi` keeps its buffered renderer but skips exact-repeat cursor-line and
+status emits. `top` drops both `sprintf` calls for a manual padded
+decimal formatter (batch-mode byte stream unchanged).
+
+Evidence: `scripts/bench-tui-redraw.py` (HOST): `fmt_time` −61.3%
+mos-sim cycles; top-like wire −63.1%; sysmon-like wire −60.5%; host pty
+`less` −49.7% and `evi` −27.8% session bytes with VT-parser final-screen
+equality; `apps/maux/tui_diff_host_test.c` ASan/UBSan pass. Rejected in
+the same task: a manual `sysmon_uptime` formatter (42% slower than libc
+`snprintf`; see Rejected table). Stock `/bin/vi` (assembly) was not
+modified; the C editor `evi` carries the `vi`-family win.
 
 These numbers are **HOST** (`a2emu65` fixtures and the sequential gates).
 The card itself is **MAME-qualified (EMU)**: A2-1069 ran three boots
