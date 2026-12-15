@@ -409,6 +409,18 @@ static MSH_ZP u8 in_cond;       /* A2-1029: 13 refs, address never taken */
 static MSH_ZP u8 exiting, returning;   /* A2-1029: 9/11 refs, never taken */
 static u8 brk_n, cont_n, loop_dep, func_dep, hd_seq;
 static char cmd_path[65];
+/* A2-1078: one-entry PATH lookup cache (bash-hash semantics).  The cache
+ * is keyed on path_gen, which bumps on every PATH assignment/unset, so a
+ * PATH change invalidates it stat-safely.  A hit skips the vget scan, the
+ * per-directory mkpath+GFI probes, and the string rebuilds.  Only positive
+ * hits are cached (a command created later in a PATH dir must be found).
+ * Like bash hashing, a hit does not re-stat: if the file vanished, spawn
+ * fails with 126 instead of falling through to the next PATH entry. */
+static u16 path_gen;
+static char fc_name[16];
+static char fc_path[65];
+static u16 fc_gen;
+static u8 fc_valid;
 static char id_buf[32];
 static char line_buf[MAX_LINE + 2];
 static char fbuf[256];
@@ -437,9 +449,15 @@ static NOINLINE const char *vget(const char *nm)
     u16 nl = (u16)strlen(nm); Var *v = vfind_n(nm, nl);
     return v ? v->kv + nl + 1 : 0;
 }
+static NOINLINE void path_touch(const char *nm, u16 nl)
+{
+    if (nl == 4 && !strncmp(nm, "PATH", 4)) ++path_gen;
+}
 static NOINLINE void vset_kv(const char *kv, u16 nl, i8 exp)
 {
-    Var *v = vfind_n(kv, nl);
+    Var *v;
+    path_touch(kv, nl);
+    v = vfind_n(kv, nl);
     if (v) { free(v->kv); v->kv = xstrdup(kv); if (exp) v->exp = (u8)(exp > 0); }
     else { v = xmalloc(sizeof(Var)); v->kv = xstrdup(kv); v->exp = (u8)(exp > 0); v->next = vars; vars = v; }
 }
@@ -458,7 +476,7 @@ static NOINLINE void vunset(const char *nm)
 {
     u16 nl = (u16)strlen(nm); Var **pp = &vars;
     while (*pp) {
-        if (!strncmp((*pp)->kv, nm, nl) && (*pp)->kv[nl] == '=') { Var *v = *pp; *pp = v->next; free(v->kv); free(v); return; }
+        if (!strncmp((*pp)->kv, nm, nl) && (*pp)->kv[nl] == '=') { Var *v = *pp; *pp = v->next; free(v->kv); free(v); path_touch(nm, nl); return; }
         pp = &(*pp)->next;
     }
 }
@@ -510,13 +528,20 @@ static NOINLINE u8 find_cmd(const char *cmd, char *out)
     const char *p;
     if (!cmd || !*cmd) return 0;
     if (strchr(cmd, '/')) { strcpy(out, cmd); return (u8)(file_kind(out, 0) == 1); }
+    if (fc_valid && fc_gen == path_gen && streq(fc_name, cmd)) { strcpy(out, fc_path); return 1; }
     p = vget("PATH"); if (!p || !*p) p = "/bin";
     while (*p) {
         u8 k = 0;
         while (*p && *p != ':' && k < 48) out[k++] = *p++;
         if (k && out[k - 1] != '/') out[k++] = '/';
         strcpy(out + k, cmd);
-        if (file_kind(out, 0) == 1) return 1;
+        if (file_kind(out, 0) == 1) {
+            if (strlen(cmd) < sizeof(fc_name)) {
+                strcpy(fc_name, cmd); strcpy(fc_path, out);
+                fc_gen = path_gen; fc_valid = 1;
+            }
+            return 1;
+        }
         if (*p == ':') ++p;
     }
     return 0;

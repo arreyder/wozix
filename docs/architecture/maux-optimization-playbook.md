@@ -493,6 +493,34 @@ does not fit the 256-byte LC page (nor the LSEG2 249-B ABI floor).
 The baseline microbench and per-case table are retained under
 `internal-logs/`; no production code changed.
 
+### A2-1078 `msh` PATH-cache: retained (HOST, agent-5)
+
+`find_cmd` re-walked `PATH` (vget scan + mkpath + MLI_GET_FILE_INFO per
+directory) on every external command, every `exec`, and every fork-child
+LC reload (`find_cmd("msh")`).  A one-entry cache keyed on `path_gen`
+(bumped by `path_touch` in `vset_kv`/`vunset` when the name is `PATH`)
+skips all of that on a hit; only positive hits are cached, and a hit does
+not re-stat (bash-hash semantics: `PATH` assignment/unset is the
+invalidation; delete-and-recreate at another PATH entry needs a `PATH`
+reset).  Matched `a2emu65` bench (`scripts/bench-msh-findcmd.py`, stubbed
+`$FF00` GFI gate, 200 calls, byte-verified): deep 4-entry `PATH`
+9,791.6 -> 1,270.9 cycles/call (**-87.0%**), single-entry `/bin`
+3,527.6 -> 1,171.7 (**-66.8%**).  `msh.bin` 46,037 -> 46,290 B (302 B
+under the `$BE00` payload limit), 0 kernel bytes changed.  Regression:
+`path-cache-{first,invalidate,unset}` in `scripts/test-msh-scripts.py`
+(43/43 HOST, ASan/UBSan).
+
+80-col console note: the A2-1033 `_shape` hotspot remains the
+`bulkio.s` copy engine, not rendering (A2-1057: ~15.0 cyc/B + ~177
+cyc/call, ×4 unroll rejected <15%).  Source inspection of the true
+console paths: UltraTerm scroll is a CRTC display-start register write
+(`ultraterm.s`, no row copies), and the internal //e 80-col path is a
+jump scroll (`tty.equ` `TTY_JSCROLL`), so neither pays a per-line copy.
+`scripts/bench-bulkio-copy.py` currently FAILs its byte oracle at
+`baseline-file-write-256` on `eb0db9f` (pre-existing, reproduced with
+`--base-rev eb0db9f`); left for the bench owner, no numbers taken from
+the failing run.
+
 ### A2-1065 unified scheduler card (HOST, agent-7)
 
 The A2-1059 state column (0019) and the A2-1052 wakeup/PCB_PTR_FOR
