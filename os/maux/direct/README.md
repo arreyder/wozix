@@ -95,14 +95,14 @@ qualification of these network modes remains open.
 |---|---|
 | main `$1000-$12FC` | resident glue (768 B reserved, 3 B spare) |
 | main `$1300-$1AFF` | LSEG: 67 B free |
-| main `$2000-$A7A8` | flat kernel; 63 B free below `$A7E8` |
+| main `$2000-$A3D6` | flat kernel (33,750 B plain / 33,754 B tmpfs since A2-1081); **1,042 B free** below `$A7E8` (1,038 B tmpfs; floor 63) |
 | main `$0A00-$0ABF` | `COPYIN_LC` as the image stages it (a segment of its own, A2-933): copied to the card first thing, free after |
 | main `$A800-$B3FF` | `__init` (code and strings to `$B3FC`: **3 bytes free**); the io_buffer pool afterwards |
 | main `$B400-$B7FF` | KSEG staging until `kseg` has copied it; then `__init`'s BSS (`bi`, the boot log buffer, the driver log: to `$B7C8`) until `bootmsg` has written `/var/log/dmesg` |
 | main `$B800-$BBFF` | the rest of KSEG staging; then the driver loader's buffers (the directory block, a 256-byte file chunk, a path: to `$BB4B`), dead when the kernel starts |
 | main `$BC00-$BFFF` | KSEG staging, gone after boot |
 | main `$BF00-$BFFF` | the global page the kernel expects, built by `__init` |
-| LC bank 2 `$D400-$DFFF` | KSEG, as before |
+| LC bank 2 `$D400-$DFFF` | KSEG: `kdevblk.s` only since A2-1081 (the hosted KSEG loader, `bye` round-trip and cutover stage are omitted from the direct build; **1,148 B free**). The image is padded to the fixed 12-page window |
 | LC bank 2 `$D000-$D3FF` | **LSEG2** (A2-964, `0014`, `src/kernel/lseg2.s`): cold code reached through `KSEG_CALL` (112 cycles more than a `jsr`, so nothing on the read or write path); staged at main `$1B00` and copied by `__init` with KSEG; 775 B used of 1,024 |
 | LC `$E000-$E0FF` | `COPYIN_LC` (A2-909): 172 bytes of code, which patches its own operands, in the card's common half. `__init` copies the whole page, staged zero-padded, so `$E0C0-$E0FF` is clear at every boot: the [socket driver ABI's page](drv/sock-abi.md) (A2-982) |
 | LC `$E100-$E1FF` | Main IRQ entry and shared VFS/file bulk copy (A2-1003) |

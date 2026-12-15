@@ -34,6 +34,7 @@
 | 26 | **Outline cache refill and carry the victim pointer** | A2-1039 HOST Bank 59 cache hits saved **26.19–32.68%** across three slots, reads and mutable hits, including low-byte collisions. The infrequent LRU renumber path saved **10.88–11.88%**. Bank 59 reclaimed **56 B**. | Direct Minix Bank 59. | Preserve the full zone key, invalid-slot preference, last-slot age ties, and ordered writeback before the refill. |
 | 27 | **Assumed-standard protocol tables with a query opt-in** | A2-1047 HOST `a2xterm` startup **1,572 → 224 B** incl. setup (−85.8%), keyboard query **3,680 → 0 B**, **1,027,728 → 62,382 cyc** (−93.9%) | `a2xterm` (evdev US-ASCII builtin, fixed 8x13; `-q` live queries) | X11/text clients on standard evdev servers; keep a live-query flag for nonstandard servers. |
 | 28 | **CCITT byte fold in C: `lss_crc_update`** | A2-1050 HOST mos-sim vs the bit loop (`scripts/bench-lsslot-crc.py`, real header extracted from git HEAD): **50.19–51.64%** fewer cycles at 64–576 B; object −100 B; CRCs identical. | `apps/maux/lsslot_core.h` (`lsslot -v` 256 B bus pages) | Same algebra as #22; keep the `volatile` pointer so ROM/slot reads stay ordered. |
+| 29 | **Omit proven-dead hosted subsystems from the direct kernel (0 stubs)** | A2-1081 HOST: flat **122 → 1,042 B free** (+920 B; `MAUXPLAY.SYSTEM` 34,670 → 33,750 B; tmpfs 118 → 1,038). `procdev.s` −813 B, `procbye.s` −107 B, KSEG −1,147 B. | Direct kernel: the hosted KSEG-file loader, post-cutover VFS wrappers, ProDOS case engine, the `bye` round-trip helpers, and the `cutseg.s`/`cutstage.s`/`kbye.s`/`byelaunch.s`/`procbye.s` cluster. | Before stubbing a dead entry, check whether its whole subsystem is unreachable in the direct build; delete its last referrers with it and keep the hosted tree untouched (direct-only patch). |
 
 ## Rejected / Dead-End Optimizations (Do Not Retry Without New Evidence)
 
@@ -523,4 +524,48 @@ fixtures halt right after each write and read the column back:
 `PRC_ZOMB` -> ZOMBIE, `PRC_STOP` -> STOPPED, `SCH_SLEEP` -> BLOCKED
 with `K_BLK_N=1`. Socket controls unchanged (126/107/119/27). All 7
 HOST gates pass sequentially; `ws.hdv` 2x bit-identical.
+
+### A2-1081 direct-kernel dead-code omission (HOST, agent-7)
+
+The direct image never cuts over (`CSEG_ENTER` is `ERR_NOSYS`), never loads
+KSEG/LSEG from disk (A2K1 stages them), and wires `SYS_BYE` straight to
+`DV_REBOOT`, so four whole subsystems are unreachable there: the hosted
+KSEG-file loader, the post-cutover VFS wrappers, the ProDOS case-word engine,
+and the `bye` round-trip machinery. A2-1081 removes them and their last
+referrers in the direct build only (hosted `MAUXPLAY.SYSTEM`/`play.po` pins
+byte-identical; the change is `os/maux/direct/kernel/0021-*.patch` plus one
+image-build pad for the fixed 12-page KSEG window).
+
+Reachability proof (HOST): a comment-stripped call graph over the linked
+Merlin listing from the real roots (kdisp dispatch table, IRQ vectors, boot)
+plus the direct glue's references, cross-checked against the A2-1077
+`a2emu65` boot profile (the removed spans execute 0 cycles) and an explicit
+`/dev`/`SYS_DEVLIST`/`bye` audit: `SYS_DEVLIST` -> `PRC_DEVLIST` ->
+`KSEG_CALL PRC_SYN_DISP`, `/dev` opens through `VR_DEVCALL`/`PRC_DEVFS_G`,
+`bye` -> `PRC_BYE_STUB` -> `jmp (K_BYE_VEC)` = `DV_REBOOT` -- none touch the
+removed code, and direct `PCASE_CREAT`/`PCASE_RENAME` were already no-op
+`jmp PRC_RET_MLI_A` stubs.
+
+| Region | Bytes | Why dead in direct |
+|---|---:|---|
+| `procdev.s` `KSEG_LOAD`+`KL_DESTHI/MAXPG/REF` (keeps `KL_PGCNT`) | 162 | KSEG file loader; direct stages KSEG in the image |
+| `K_BOOTPFX` + `KSEG_RELOAD` + `KSEG_LD3` | 22+18+39 | same loader; only callers were `kbye.s`/`cutstage.s`/`VFS_BOOT` |
+| `SF_LK_*` + `VFS_PROBE` | 37 | hosted VFS link helpers; direct `CSEG_LK` is an MLI lane |
+| `K_VFSERR` + `VFS_BNAME` + `VFS_BOOT` + `VFS_DISP` | 1+6+63+52 | hosted VRES loader; `K_VFSVEC` stays `VFS_NO` |
+| `VFS_CLS` + `VFS_EOF/TRNC/MOD/RDCH/WRCH` + `CSEG_XFER` | 144 | post-cutover VFS wrappers (CSEG_CLSA/OPGO/RNEW and VFS_GO/HOOK stay: reachable) |
+| `PC_W/PC_SLOT/PC_ENT/PC_DIR` + `PCASE_DO` + `PCASE_WR` | 261 | ProDOS case engine; direct CREATE/RENAME keep case |
+| `CSEG_RN_TRAMP` simplification | 8 | `K_CUTDONE` is never set in direct |
+| `procbye.s` (whole file) | 107 | `K_BYE_VEC` = `DV_REBOOT`; no caller of `K_BYE_TRAMP`/`PBY_*` |
+| **flat total** | **920** | `MAUXPLAY.SYSTEM` 34,670 -> 33,750 B |
+
+The closure also removed `kdevblk.s`'s `PCASE_MASK` (69 B, KSEG) and the
+`kbye.s`/`byelaunch.s`/`cutstage.s` puts (1,078 B, KSEG). `cutseg.s` stays
+assembled (the image never stages it; its `VFS_SYNC`/`KL_PGCNT` references
+keep those two symbols alive). Headroom (`check-banked-kernel-abi.py`): plain
+**122 -> 1,042 B** free below `$A7E8` (floor 63), tmpfs **118 -> 1,038 B**;
+KSEG 1 -> 1,148 B free. Ledger: `procdev.s` 1,778 -> 965 B, `procbye.s`
+107 -> 0, `kdevblk.s` 1,993 -> 1,924. A2-1077's T0 estimate (691 B) counted
+the live `CSEG_OPGO`/`CSEG_RNEW` fall-through island and a comment-polluted
+edge that kept the 245 B hosted KSEG loader 'live'; this measured 920 B
+supersedes it. A2-1077's T1/T2 clusters remain for future passes.
 

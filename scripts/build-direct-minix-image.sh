@@ -90,6 +90,18 @@ for f in MAUXPLAY.SYSTEM MAUXPLAY_KSEG MAUXPLAY_LSEG MAUXPLAY_LSEG2 bye.bin; do
     [ -s "$K/build/$f" ] || { echo "no $f"; exit 1; }
 done
 
+# A2-1081: the KSEG window is a fixed 12 pages ($D400-$DFFF) and __init
+# copies all of it; pad the segment image to the window so the fixed copy
+# reads staged zeros past the real end (split_kseg.py pads to 256 only, and
+# the A2-1081 dead-code pass left the segment shorter than the window).
+python3 -I - "$K/build/MAUXPLAY_KSEG" <<'PY'
+import sys
+path = sys.argv[1]
+data = open(path, 'rb').read()
+assert 0 < len(data) <= 12 * 256, 'KSEG image is %d bytes' % len(data)
+open(path, 'wb').write(data + b'\0' * (12 * 256 - len(data)))
+PY
+
 python3 -I scripts/direct-kbind.py "$K/build/MAUXPLAY.SYSTEM_Output.txt" "$O/kbind.inc" "$O/kbind.h"
 
 # A2-909: COPYIN_ENTRY lives in the Language Card ($E000). Its 192 bytes are
