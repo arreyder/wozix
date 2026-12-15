@@ -19,7 +19,7 @@
 # results are read from /root/a21119.log on the card and from MAME memory
 # dumps ($0052-$0054, the placement plane) taken when the boot ends.
 #
-# usage: test-a21119-mame.sh [--banks 64|8|4|all] [--stage-only] [--check-only]
+# usage: test-a21119-mame.sh [--banks 64|8|4|all] [--stage-only] [--check-only] [--extract-only]
 #          [--out DIR] [--image PATH] [--pin SHA]
 #          [--frames N] [--wall SECS] [--speed N] [--keys-wait FRAMES]
 set -euo pipefail
@@ -35,6 +35,7 @@ OUT="$ROOT/build/a21119-mame"
 BANKS=all
 STAGE=0
 CHECK_ONLY=0
+EXTRACT_ONLY=0
 PIN=""
 FRAMES=14000
 WALL=600
@@ -45,6 +46,7 @@ while [ $# -gt 0 ]; do
         --banks) BANKS=$2; shift 2 ;;
         --stage-only) STAGE=1; shift ;;
         --check-only) CHECK_ONLY=1; shift ;;
+        --extract-only) EXTRACT_ONLY=1; shift ;;
         --out) OUT=$2; shift 2 ;;
         --image) IMG=$2; shift 2 ;;
         --pin) PIN=$2; shift 2 ;;
@@ -52,7 +54,7 @@ while [ $# -gt 0 ]; do
         --wall) WALL=$2; shift 2 ;;
         --speed) SPEED=$2; shift 2 ;;
         --keys-wait) KEYS_WAIT=$2; shift 2 ;;
-        *) echo "usage: $0 [--banks 64|8|4|all] [--stage-only] [--check-only] [--out DIR] [--image PATH] [--pin SHA] [--frames N] [--wall SECS] [--speed N] [--keys-wait FRAMES]" >&2; exit 2 ;;
+        *) echo "usage: $0 [--banks 64|8|4|all] [--stage-only] [--check-only] [--extract-only] [--out DIR] [--image PATH] [--pin SHA] [--frames N] [--wall SECS] [--speed N] [--keys-wait FRAMES]" >&2; exit 2 ;;
     esac
 done
 case "$BANKS" in all|64|8|4) ;; *) echo "test-a21119-mame: --banks must be all|64|8|4" >&2; exit 2 ;; esac
@@ -60,7 +62,21 @@ case "$OUT" in "$ROOT"/*) ;; *) echo "test-a21119-mame: --out must be under \$RO
 [ -f "$IMG" ] || { echo "test-a21119-mame: no image $IMG" >&2; exit 1; }
 mkdir -p "$OUT"
 A2M="$ROOT/build/tools/a2minix"
-[ -x "$A2M" ] || { mkdir -p "$(dirname "$A2M")"; go build -o "$A2M" ./cmd/a2minix; }
+[ -x "$A2M" ] || { mkdir -p "$(dirname "$A2M")"; GOFLAGS=-buildvcs=false go build -o "$A2M" ./cmd/a2minix; }
+
+# The container mounts $ROOT at /work, so the ROMs must live under it.
+romsrc=""
+for c in "$ROOT/roms/mame" "$ROOT/build/roms/mame" "$(dirname "$ROOT")/wozix/roms/mame"; do
+    [ -d "$c/apple2ee" ] && { romsrc=$c; break; }
+done
+[ -n "$romsrc" ] || { echo "test-a21119-mame: no MAME ROMs (apple2ee) found" >&2; exit 1; }
+if [ ! -d "$OUT/roms/mame/apple2ee" ] || ! cmp -s "$romsrc/apple2ee"/*.chr "$OUT/roms/mame/apple2ee"/*.chr 2>/dev/null; then
+    mkdir -p "$OUT/roms"
+    rm -rf "$OUT/roms/mame"
+    cp -a "$romsrc" "$OUT/roms/mame"
+fi
+export MAME_ROMPATH="$(realpath --relative-to="$ROOT" "$OUT/roms/mame")"
+echo "  roms: $MAME_ROMPATH (from $romsrc)"
 
 if [ "$CHECK_ONLY" = 1 ]; then
     if [ -n "$PIN" ]; then
@@ -115,7 +131,8 @@ run_boot() { # banks
     local args=(-i "$dir/card.hdv" -o "$dir/run" -p target -d apple2ee
                 -f "$FRAMES" -t "$WALL" -m "0052:3,0300:100"
                 -e A2_CAPS=off -e A2_KEY_DELAY=600 -e A2_KEY_MODE=fields
-                -e "A2_RW_BANKS=$b" -e "A2_KEYS=$k")
+                -e "A2_RW_BANKS=$b" -e "A2_KEYS=$k"
+                -e A2_BANKDUMPS=1:1200:20)
     [ -n "$SPEED" ] && args+=(-T "$SPEED")
     printf 'scripts/emu-run.sh' > "$dir/run.cmd.txt"
     printf ' %q' "${args[@]}" >> "$dir/run.cmd.txt"; printf '\n' >> "$dir/run.cmd.txt"
@@ -125,28 +142,42 @@ run_boot() { # banks
     local rc=$?
     emu_container_cleanup
     echo "  emu-run rc=$rc -> $dir/run/result.json"
-    # extract the guest-side artifacts from the post-run card
-    "$A2M" cat "$dir/card.hdv" /root/a21119.log > "$dir/guest.log" 2> "$dir/guest.log.err" || true
-    "$A2M" cat "$dir/card.hdv" /var/log/dmesg > "$dir/dmesg.log" 2>/dev/null || true
-    if "$A2M" cat "$dir/card.hdv" /tmp/a21119-tmp > "$dir/tmpfile.txt" 2> "$dir/tmpfile.err"; then
-        echo "tmpfile-cat rc=0" > "$dir/tmpfile.rc"
-    else
-        rm -f "$dir/tmpfile.txt"
-        echo "tmpfile-cat rc=$?" > "$dir/tmpfile.rc"
-    fi
-    "$A2M" ls "$dir/card.hdv" /tmp > "$dir/tmp-ls.txt" 2>&1 || true
-    if command -v fsck.minix >/dev/null 2>&1; then
-        fsck.minix -f "$dir/card.hdv" > "$dir/fsck-minix.log" 2>&1; echo "fsck.minix rc=$?" >> "$dir/fsck-minix.log"
-    else
-        echo "fsck.minix: absent" > "$dir/fsck-minix.log"
-    fi
-    "$A2M" fsck "$dir/card.hdv" > "$dir/a2minix-fsck.log" 2>&1; echo "a2minix fsck rc=$?" >> "$dir/a2minix-fsck.log"
-    echo "card-after $(sha256sum "$dir/card.hdv" | cut -d' ' -f1)" >> "$dir/pins.txt"
+    extract_boot "$b"
     return 0
 }
 
+extract_boot() { # banks: re-read the booted volume (also used by --extract-only)
+    local b=$1 dir="$OUT/boot-$b" disk="$OUT/boot-$b/run/disk.hdv"
+    [ -f "$disk" ] || return 1
+    "$A2M" cat "$disk" /root/a21119.log > "$dir/guest.log" 2> "$dir/guest.log.err" || true
+    "$A2M" cat "$disk" /var/log/dmesg > "$dir/dmesg.log" 2>/dev/null || true
+    if "$A2M" cat "$disk" /tmp/a21119-tmp > "$dir/tmpfile.txt" 2> "$dir/tmpfile.err"; then
+        echo "tmpfile-cat rc=0" > "$dir/tmpfile.rc"
+    else
+        rm -f "$dir/tmpfile.txt"
+        echo "tmpfile-cat rc!=0" > "$dir/tmpfile.rc"
+    fi
+    "$A2M" ls "$disk" /tmp > "$dir/tmp-ls.txt" 2>&1 || true
+    if command -v fsck.minix >/dev/null 2>&1; then
+        fsck.minix -f "$dir/run/disk.hdv" > "$dir/fsck-minix.log" 2>&1; echo "fsck.minix rc=$?" >> "$dir/fsck-minix.log"
+    else
+        echo "fsck.minix: absent" > "$dir/fsck-minix.log"
+    fi
+    "$A2M" fsck "$dir/run/disk.hdv" > "$dir/a2minix-fsck.log" 2>&1; echo "a2minix fsck rc=$?" >> "$dir/a2minix-fsck.log"
+    echo "booted-after $(sha256sum "$dir/run/disk.hdv" | cut -d' ' -f1)" >> "$dir/pins.txt"
+    return 0
+}
+
+if [ "$EXTRACT_ONLY" = 1 ]; then
+    for b in 64 8 4; do
+        case "$BANKS" in all|"$b") ;; *) continue ;; esac
+        say "== A2-1119 re-extract: $b banks (0 boots) =="
+        extract_boot "$b" || FAILED=1
+    done
+fi
 for b in 64 8 4; do
     case "$BANKS" in all|"$b") ;; *) continue ;; esac
+    [ "$EXTRACT_ONLY" = 1 ] && continue
     say "== A2-1119 boot: $b banks =="
     stage_boot "$b" || { FAILED=1; continue; }
     if [ "$STAGE" = 1 ]; then continue; fi

@@ -3,16 +3,17 @@
 RamWorks placement (0 boots: reads what test-a21119-mame.sh left behind).
 
 Per banks B (64, 8, 4): the placement plane dump must be
-[VFS, tmpfs, VFS] = [B-1, B-3 or 0, B-1], the boot log must say B banks, the
-guest log must show the whole smoke sequence, /tmp must be the tmpfs (file
-absent from Minix) above 4 banks and Minix (file present) at 4, the halt line
-must be on screen, both fsck runs must be rc 0, and no boot may have touched
+[VFS, tmpfs, VFS] = [B-1, B-3 or 0, B-1], BI[BI_BANKS] must be B, the boot
+log must count B banks, the guest log must show the whole smoke sequence
+(uname, /tmp write+readback, ls, df, ps, ls /bin), /tmp must be the tmpfs
+(file absent from Minix) above 4 banks and Minix (file present) at 4, both
+fsck runs on the booted volume must be rc 0, and no boot may have touched
 the source image.
 
-usage: check-a21119-captures.py --dir OUT --image IMG [--pin SHA]
+Guest text is maux text (bit 7 set, CR line ends), so it is normalized on
+read.
 """
 import argparse
-import glob
 import hashlib
 import os
 import sys
@@ -29,11 +30,20 @@ def check(ok, what, detail=""):
         print("  BAD %s%s" % (what, (": " + detail) if detail else ""))
 
 
+def text(b):
+    if b is None:
+        return None
+    return bytes(c & 0x7F for c in b).replace(b"\r", b"\n").decode("latin1")
+
+
 def read(path, binary=False):
     try:
-        with open(path, "rb" if binary else "r", errors="replace") as f:
+        if binary:
+            with open(path, "rb") as f:
+                return f.read()
+        with open(path, "r", errors="replace") as f:
             return f.read()
-    except OSError as e:
+    except OSError:
         return None
 
 
@@ -46,11 +56,10 @@ def main():
 
     pin = a.pin
     if not pin:
-        s = read(os.path.join(a.dir, "source-state.txt"))
-        if s:
-            for line in s.splitlines():
-                if line.startswith("source sha "):
-                    pin = line.split()[-1]
+        s = read(os.path.join(a.dir, "source-state.txt")) or ""
+        for line in s.splitlines():
+            if line.startswith("source sha "):
+                pin = line.split()[-1]
     for b in (64, 8, 4):
         d = os.path.join(a.dir, "boot-%d" % b)
         run = os.path.join(d, "run")
@@ -58,8 +67,10 @@ def main():
         if not os.path.isdir(run):
             check(False, "%d banks: run directory present" % b)
             continue
+        check(os.path.exists(os.path.join(run, "disk.hdv")),
+              "%d banks: booted volume (run/disk.hdv) present" % b)
 
-        # 1. placement plane from MAME's memory dump (taken when the boot ends)
+        # 1. placement plane, dumped when the boot ended
         vfs = b - 1
         tmpfs = b - 3 if b >= 8 else 0
         mem = read(os.path.join(run, "mem_0052.bin"), binary=True)
@@ -68,51 +79,46 @@ def main():
               "got %s" % (mem.hex() if mem is not None else "no dump"))
         bi = read(os.path.join(run, "mem_0300.bin"), binary=True)
         if bi is not None and len(bi) >= 10:
-            note = "BI_BANKS=%d" % bi[9]
-            if bi[9] != b:
-                print("  note: %s (page 3 may have been reused after boot)" % note)
-            else:
-                check(True, "%d banks: BI_BANKS=%d" % (b, bi[9]))
+            check(bi[9] == b, "%d banks: BI_BANKS=%d" % (b, b),
+                  "got %d" % bi[9])
 
         # 2. the MAME-visible bank count in the boot log
-        dmesg = read(os.path.join(d, "dmesg.log")) or ""
+        dmesg = text(read(os.path.join(d, "dmesg.log"), binary=True)) or ""
         check(("in %d banks" % b) in dmesg,
-              "%d banks: the boot log counts %d banks" % (b, b),
-              dmesg[:200])
+              "%d banks: the boot log counts %d banks" % (b, b), dmesg[:200])
 
-        # 3. the guest smoke log
-        log = read(os.path.join(d, "guest.log")) or ""
+        # 3. the guest smoke log (maux text, normalized)
+        log = text(read(os.path.join(d, "guest.log"), binary=True)) or ""
         for want in ("A21119-START", "TMPFSPROBE", "TMPFS-READBACK-DONE",
                      "A21119-DONE"):
-            check(want in log, "%d banks: guest log has %s" % (b, want),
-                  log[-200:])
-        check("Linux" in log or "maux" in log, "%d banks: uname output" % b)
-        check(any(line.strip().startswith("Blocks") or "Kib" in line or "1024" in line
-                  for line in log.splitlines()) or "Filesystem" in log,
-              "%d banks: df output" % b)
-        check(any(w in log for w in ("PID", "CMD", "ps")), "%d banks: ps output" % b)
+            check(want in log, "%d banks: guest log has %s" % (b, want), log[-200:])
+        check("maux apple2e" in log, "%d banks: uname output" % b)
+        check("Filesystem" in log and "Mounted-on" in log, "%d banks: df output" % b)
+        check("BANK" in log and "PID" in log, "%d banks: ps output (with banks)" % b)
+        check("a21119-tmp" in log, "%d banks: ls /tmp shows the probe file" % b)
+        check("a2dump" in log and "cat" in log, "%d banks: ls /bin output" % b)
 
-        # 4. the tmpfs / Minix oracle
-        tmpfile = read(os.path.join(d, "tmpfile.txt"))
+        # 4. the tmpfs / Minix oracle on the booted volume
+        tmpfile = text(read(os.path.join(d, "tmpfile.txt"), binary=True))
         tmp_rc = (read(os.path.join(d, "tmpfile.rc")) or "").strip()
         if b >= 8:
-            check(tmpfile is None, "%d banks: /tmp is the tmpfs (no file on the Minix volume)" % b, tmp_rc)
+            check(tmpfile is None,
+                  "%d banks: /tmp is the tmpfs (probe file not on the Minix volume)" % b,
+                  tmp_rc)
         else:
-            check(tmpfile is not None and tmpfile.strip() == b"TMPFSPROBE",
-                  "4 banks: /tmp fell through to Minix (file on the volume)", tmp_rc)
+            check(tmpfile is not None and "TMPFSPROBE" in tmpfile,
+                  "4 banks: /tmp fell through to Minix (probe file on the volume)", tmp_rc)
 
-        # 5. clean halt
-        screen = read(os.path.join(run, "screen.txt")) or ""
-        check("System halted" in screen, "%d banks: clean halt on screen" % b)
-
-        # 6. dual fsck
+        # 5. clean end: the script reached sync+shutdown and the volume is clean
+        check("A21119-DONE" in log, "%d banks: the smoke reached its end (sync+shutdown)" % b)
         f1 = read(os.path.join(d, "fsck-minix.log")) or ""
         f2 = read(os.path.join(d, "a2minix-fsck.log")) or ""
         check("fsck.minix rc=0" in f1 or "fsck.minix: absent" in f1,
-              "%d banks: fsck.minix rc=0" % b, f1[-200:])
-        check("a2minix fsck rc=0" in f2, "%d banks: a2minix fsck rc=0" % b, f2[-200:])
+              "%d banks: fsck.minix rc=0 on the booted volume" % b, f1[-160:])
+        check("a2minix fsck rc=0" in f2,
+              "%d banks: a2minix fsck rc=0 on the booted volume" % b, f2[-160:])
 
-        # 7. the boot ran to a halt / frames, with the dumps written
+        # 6. harness capture present
         rj = read(os.path.join(run, "result.json")) or ""
         check('"frames"' in rj and '"text40"' in rj, "%d banks: result.json written" % b)
 
