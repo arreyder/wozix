@@ -1276,14 +1276,23 @@ pub const MX_EINVAL: i32 = -22;
 pub const MX_ENOTEMPTY: i32 = -39;
 
 impl VfsModel {
+    /// A2-1145: `/tmp` and `/var/run` are pre-existing Bank-58 mount
+    /// points, so ops inside them resolve even though the volatile tree
+    /// only holds what was created.
+    fn is_mount(path: &str) -> bool {
+        path == "/tmp" || path == "/var/run"
+    }
     pub(crate) fn node(&self, path: &str) -> Option<&VfsNode> {
         if path == "/" {
             return Some(&VfsNode::Dir);
         }
         self.tree.get(path)
     }
+    fn exists(&self, path: &str) -> bool {
+        path == "/" || Self::is_mount(path) || self.tree.contains_key(path)
+    }
     fn is_dir(&self, path: &str) -> bool {
-        matches!(self.node(path), Some(VfsNode::Dir))
+        path == "/" || Self::is_mount(path) || matches!(self.node(path), Some(VfsNode::Dir))
     }
     /// Split into (parent, name); None if name invalid (>30 or empty).
     fn split(path: &str) -> Result<(String, String), i32> {
@@ -1311,7 +1320,7 @@ impl VfsModel {
     /// Lookup a parent path for create-like ops: walk components of
     /// `parent`; missing -> ENOENT, file intermediate -> ENOTDIR.
     fn lookup_dir(&self, parent: &str) -> Result<(), i32> {
-        if parent == "/" {
+        if parent == "/" || Self::is_mount(parent) {
             return Ok(());
         }
         let mut cur = String::new();
@@ -1351,7 +1360,7 @@ impl VfsModel {
                 if let Err(e) = self.lookup_dir(&parent) {
                     return e;
                 }
-                if self.node(&op.path).is_some() {
+                if self.exists(&op.path) {
                     return MX_EEXIST;
                 }
                 self.tree.insert(
@@ -1399,6 +1408,7 @@ impl VfsModel {
                     return e;
                 }
                 match self.node(&op.path) {
+                    None if self.is_dir(&op.path) => MX_EISDIR,
                     None => MX_ENOENT,
                     Some(VfsNode::Dir) => MX_EISDIR,
                     Some(VfsNode::File(_)) => {
@@ -1508,20 +1518,69 @@ pub struct VfsCase {
     /// invalidation).
     #[serde(default)]
     pub tmpfs: bool,
+    /// A2-1145 `#9`: mixed Minix `/` + Bank-58 `/tmp`/`/var/run` case
+    /// (ops are routed by path prefix; mutually exclusive with `tmpfs`).
+    #[serde(default)]
+    pub mixed: bool,
 }
 
 pub const VFS_MAX_OPS: usize = 14;
 
 impl VfsCase {
+    /// Bank-58 namespace routing rule (A2-1145): these prefixes are the
+    /// tmpfs side; everything else is Minix `/`.
+    pub fn is_tmpfs_path(path: &str) -> bool {
+        path.starts_with("/tmp/") || path.starts_with("/var/run/")
+    }
+
     pub fn in_support(&self) -> bool {
-        self.ops.len() <= VFS_MAX_OPS
-            && self.cut.map_or(true, |c| c <= self.ops.len())
-            && self.barrier.map_or(true, |b| b <= self.ops.len())
-            && self.ops.iter().all(|op| op.path.len() <= 40 && op.path2.len() <= 40)
-            && (!self.tmpfs
-                || self.ops.iter().all(|op| {
-                    op.path.starts_with("/tmp/") || op.path.starts_with("/var/run/")
-                }))
+        if self.ops.len() > VFS_MAX_OPS
+            || self.cut.map_or(false, |c| c > self.ops.len())
+            || self.barrier.map_or(false, |b| b > self.ops.len())
+            || (self.tmpfs && self.mixed)
+            || !self.ops.iter().all(|op| op.path.len() <= 40 && op.path2.len() <= 40)
+        {
+            return false;
+        }
+        if self.tmpfs {
+            return self.ops.iter().all(|op| Self::is_tmpfs_path(&op.path));
+        }
+        if self.mixed {
+            // Both namespaces present, and a rename target stays in the
+            // source's namespace (the runner routes per op path).
+            let has_tmpfs = self.ops.iter().any(|op| Self::is_tmpfs_path(&op.path));
+            let has_minix = self.ops.iter().any(|op| !Self::is_tmpfs_path(&op.path));
+            return has_tmpfs
+                && has_minix
+                && self.ops.iter().all(|op| {
+                    op.path2.is_empty()
+                        || Self::is_tmpfs_path(&op.path2) == Self::is_tmpfs_path(&op.path)
+                });
+        }
+        true
+    }
+    /// Minix-side reference model (ops not in the Bank-58 namespace).
+    pub fn minix_model(&self) -> VfsModel {
+        self.minix_model_prefix(self.ops.len())
+    }
+    pub fn minix_model_prefix(&self, n: usize) -> VfsModel {
+        let mut m = VfsModel::default();
+        for op in &self.ops[..n.min(self.ops.len())] {
+            if !Self::is_tmpfs_path(&op.path) {
+                m.apply(op);
+            }
+        }
+        m
+    }
+    /// Bank-58-side reference model (volatile namespace only).
+    pub fn tmpfs_model(&self) -> VfsModel {
+        let mut m = VfsModel::default();
+        for op in &self.ops {
+            if Self::is_tmpfs_path(&op.path) {
+                m.apply(op);
+            }
+        }
+        m
     }
     pub fn size(&self) -> u64 {
         let f = |op: &VfsOp| -> u64 {
@@ -1627,17 +1686,27 @@ fn gen_vfs(g: &mut Source) -> VfsCase {
     };
     let mut ops = (0..n).map(|_| gen_vfs_op(g)).collect::<Vec<_>>();
     let tmpfs = g.bool_with(0.2);
+    // Mixed needs at least one op per namespace.
+    let mixed = !tmpfs && n >= 2 && g.bool_with(0.18);
     if tmpfs {
         for op in &mut ops {
-            let name = op.path.trim_start_matches('/').replace('/', "_");
-            op.path = format!(
-                "{}/{}",
-                if g.bool() { "/tmp" } else { "/var/run" },
-                name
-            );
-            if !op.path2.is_empty() {
-                op.path2 = format!("/tmp/{}", op.path2.trim_start_matches('/').replace('/', "_"));
+            route_vfs_tmpfs(g, op);
+        }
+    } else if mixed {
+        // A2-1145: route a random subset to Bank-58; both namespaces
+        // must survive so the mixed routing stays exercised.
+        for op in &mut ops {
+            if g.bool_with(0.4) {
+                route_vfs_tmpfs(g, op);
             }
+        }
+        let has_tmpfs = ops.iter().any(|op| VfsCase::is_tmpfs_path(&op.path));
+        let has_minix = ops.iter().any(|op| !VfsCase::is_tmpfs_path(&op.path));
+        if !ops.is_empty() && !has_tmpfs {
+            route_vfs_tmpfs(g, &mut ops[0]);
+        }
+        if !ops.is_empty() && !has_minix {
+            unroute_vfs_tmpfs(&mut ops[0]);
         }
     }
     let cut = if g.bool_with(0.5) && n > 0 {
@@ -1657,7 +1726,40 @@ fn gen_vfs(g: &mut Source) -> VfsCase {
     } else {
         None
     };
-    VfsCase { ops, cut, sync, barrier, tmpfs }
+    VfsCase { ops, cut, sync, barrier, tmpfs, mixed }
+}
+
+/// Route one op (and its rename target) into the Bank-58 namespace.
+fn route_vfs_tmpfs(g: &mut Source, op: &mut VfsOp) {
+    let name = op.path.trim_start_matches('/').replace('/', "_");
+    op.path = format!(
+        "{}/{}",
+        if g.bool() { "/tmp" } else { "/var/run" },
+        name
+    );
+    if !op.path2.is_empty() {
+        let name2 = op.path2.trim_start_matches('/').replace('/', "_");
+        op.path2 = format!(
+            "{}/{}",
+            if g.bool() { "/tmp" } else { "/var/run" },
+            name2
+        );
+    }
+}
+
+/// Move one op (and its rename target) back to the Minix namespace.
+fn unroute_vfs_tmpfs(op: &mut VfsOp) {
+    let strip = |p: &str| -> String {
+        let rest = p
+            .strip_prefix("/tmp/")
+            .or_else(|| p.strip_prefix("/var/run/"))
+            .unwrap_or(p);
+        format!("/{rest}")
+    };
+    op.path = strip(&op.path);
+    if !op.path2.is_empty() {
+        op.path2 = strip(&op.path2);
+    }
 }
 
 /// One-step shrinker only (see `shrink_case`): single-op removals and
@@ -1676,7 +1778,10 @@ fn shrink_vfs(c: &VfsCase, visitor: &mut dyn FnMut(VfsCase) -> ControlFlow<()>) 
         ops.remove(i);
         let cut = c.cut.map(|x| x.min(ops.len()));
         let barrier = c.barrier.map(|x| x.min(ops.len()));
-        try_visit(VfsCase { ops, cut, sync: c.sync, barrier, tmpfs: c.tmpfs }, visitor)?;
+        try_visit(
+            VfsCase { ops, cut, sync: c.sync, barrier, tmpfs: c.tmpfs, mixed: c.mixed },
+            visitor,
+        )?;
     }
     for i in 0..c.ops.len() {
         let simp = |ops: Vec<VfsOp>| {
@@ -1749,15 +1854,50 @@ fn mutate_vfs(c: &VfsCase, g: &mut Source) -> VfsCase {
     // support (the generators' paths are all routed through /tmp//var/run).
     if m.tmpfs {
         for op in &mut m.ops {
-            if !op.path.starts_with("/tmp/") && !op.path.starts_with("/var/run/") {
+            if !VfsCase::is_tmpfs_path(&op.path) {
                 op.path = format!("/tmp/{}", op.path.trim_start_matches('/').replace('/', "_"));
             }
-            if !op.path2.is_empty()
-                && !op.path2.starts_with("/tmp/")
-                && !op.path2.starts_with("/var/run/")
-            {
+            if !op.path2.is_empty() && !VfsCase::is_tmpfs_path(&op.path2) {
                 op.path2 = format!("/tmp/{}", op.path2.trim_start_matches('/').replace('/', "_"));
             }
+        }
+    } else if m.mixed && m.ops.len() < 2 {
+        // Too few ops left to hold both namespaces: drop to Minix-only.
+        m.mixed = false;
+        for op in &mut m.ops {
+            if VfsCase::is_tmpfs_path(&op.path) {
+                unroute_vfs_tmpfs(op);
+            }
+        }
+    } else if m.mixed {
+        // A2-1145: keep the mutant namespace-valid and mixed (>=1 op on
+        // each side) so it stays in support.
+        for op in &mut m.ops {
+            if !op.path2.is_empty()
+                && VfsCase::is_tmpfs_path(&op.path2) != VfsCase::is_tmpfs_path(&op.path)
+            {
+                if VfsCase::is_tmpfs_path(&op.path) {
+                    op.path2 = format!(
+                        "/tmp/{}",
+                        op.path2.trim_start_matches('/').replace('/', "_")
+                    );
+                } else {
+                    unroute_vfs_tmpfs(op);
+                }
+            }
+        }
+        let has_tmpfs = m.ops.iter().any(|op| VfsCase::is_tmpfs_path(&op.path));
+        let has_minix = m.ops.iter().any(|op| !VfsCase::is_tmpfs_path(&op.path));
+        if !m.ops.is_empty() && !has_tmpfs {
+            let name = m.ops[0].path.trim_start_matches('/').replace('/', "_");
+            m.ops[0].path = format!("/tmp/{name}");
+            if !m.ops[0].path2.is_empty() {
+                let name2 = m.ops[0].path2.trim_start_matches('/').replace('/', "_");
+                m.ops[0].path2 = format!("/tmp/{name2}");
+            }
+        }
+        if !m.ops.is_empty() && !has_minix {
+            unroute_vfs_tmpfs(&mut m.ops[0]);
         }
     }
     m

@@ -514,3 +514,36 @@ read (`A2_B1C_*` / `A2_KSTAT_*` env overrides exist for relocation).
   least two bytes, and `in_support` accepts `Truncate`/`Flip` only inside
   the encoded stream. 6 `zx02_slice` tests pass and the 100-case campaign
   is all-green at those seeds.
+
+## 19. A2-1145: gate-4b deepening (#9 vfs, #7 perf)
+
+- **#9 `vfs`**: `VfsCase` gained `mixed: true` — Minix `/` and Bank-58
+  `/tmp`+`/var/run` ops in one generated sequence, routed by path prefix.
+  The mixed runner sends only the Minix ops to the real image harness
+  (crash cut + buffered barrier durability as before) and applies the
+  tmpfs ops to a volatile Rust namespace; a crash persists exactly the
+  durable Minix prefix and reboots the tmpfs namespace empty, with exact
+  per-op return values across both namespaces. `/tmp` and `/var/run` are
+  modelled as pre-existing mount points (previously every tmpfs create
+  failed ENOENT, which made the leak mutation vacuous). The tmpfs model
+  now honours an explicit crash `cut`, and the mutation leaks the
+  pre-crash nodes past the reboot and counts them as image writes
+  (`vfs:tmpfs_isolation`). `in_support` requires both namespaces for
+  mixed cases, keeps rename targets in their source namespace, and makes
+  `tmpfs`/`mixed` exclusive. New pinned tests: mixed crash+reboot with
+  exact op rcs, pure-tmpfs crash reset, unsynced rename/unlink/truncate
+  around a barrier, and the mixed support audit.
+- **#7 `perf`**: the slowdown control is now a realistic 65C02 copy loop
+  (`lda $0600,x`/`sta $0700,x`/`inx`/`cpx`/`bne`, `PERF_SLOW_COPY`
+  bytes per 255-byte chunk) injected through the same `$0500` call site;
+  the A2-1137 delay loop stays available as a second control. Both raise
+  real guest cycles, stay deterministic and keep the copy oracle green.
+  `search_comparison` now also reports the (cycles, length) Pareto
+  frontier each search discovers; the equal-budget guided climb must
+  dominate every uniform frontier point and reach ROM/600. A new test
+  pins the `PerfCase::in_support` preconditions (COPYIN only, no IRQ,
+  length <= 600, bank <= 7).
+- **Verified**: `cargo test` 132/132 (24 suites); 2x campaign
+  `--cases 100` at seeds `0xA21110/0xA21111` identical (3,408 cases, 0
+  failures, 0 tickets; vfs kill `vfs:zmap_inconsistent`, perf kill
+  `perf:cycle_bound`); `check-campaign-manifest.py` PASS.

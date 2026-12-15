@@ -34,8 +34,12 @@ pub const PERF_BASE: u64 = 200;
 pub const PERF_PER_BYTE: u64 = 14;
 pub const PERF_PER_CHUNK: u64 = 128;
 pub const PERF_MUTATED_PER_BYTE: u64 = 6;
-/// Delay-loop iterations executed per 255-byte chunk by the slowdown control.
+/// Delay-loop iterations executed per 255-byte chunk by the A2-1137
+/// slowdown control.
 pub const PERF_SLOW_NOPS: usize = 96;
+/// A2-1145 realistic slowdown control: bytes re-copied per 255-byte chunk
+/// by the injected 65C02 copy/branch loop (lda/sta/inx/cpx/bne per byte).
+pub const PERF_SLOW_COPY: usize = 48;
 
 pub fn chunks(len: u16) -> u64 {
     (len as u64).div_ceil(255)
@@ -83,7 +87,8 @@ pub struct PerfResult {
 }
 
 /// Run one perf case twice (determinism replay) under the driver.
-/// `mutate` tightens only the guardrail budget, never the guest.
+/// `mutate` runs the A2-1145 copy-loop slowdown in the guest; the
+/// guardrail budget itself is never tightened.
 pub fn run_perf(case: &PerfCase, mutate: bool) -> Result<PerfResult, String> {
     if !case.in_support() {
         return Err("perf case out of support".into());
@@ -91,8 +96,8 @@ pub fn run_perf(case: &PerfCase, mutate: bool) -> Result<PerfResult, String> {
     let cc = case.to_copy_case();
     let (r1, r2) = if mutate {
         (
-            crate::driver::run_copyin_slow(&cc, PERF_SLOW_NOPS)?,
-            crate::driver::run_copyin_slow(&cc, PERF_SLOW_NOPS)?,
+            crate::driver::run_copyin_slow_copy(&cc, PERF_SLOW_COPY)?,
+            crate::driver::run_copyin_slow_copy(&cc, PERF_SLOW_COPY)?,
         )
     } else {
         (run_case(&cc, false)?, run_case(&cc, false)?)
@@ -135,7 +140,9 @@ pub struct SearchEval {
     pub cycles: u64,
 }
 
-/// Equal-budget uniform vs guided search comparison (A2-1137 `#7`).
+/// Equal-budget uniform vs guided search comparison (A2-1137 `#7`),
+/// extended by A2-1145 with the (cycles, length) Pareto frontier each
+/// search discovers.
 #[derive(Clone, Debug, Serialize)]
 pub struct SearchComparison {
     pub budget: usize,
@@ -143,6 +150,30 @@ pub struct SearchComparison {
     pub guided: Vec<SearchEval>,
     pub uniform_max: u64,
     pub guided_max: u64,
+    /// Non-dominated worst cases (higher cycles and longer length).
+    pub uniform_frontier: Vec<SearchEval>,
+    pub guided_frontier: Vec<SearchEval>,
+}
+
+/// Worst-case Pareto frontier: `a` dominates `b` when it reaches at
+/// least as many cycles at least as long, strictly more on one axis.
+/// The guided search is expected to discover the ROM/600 corner that
+/// dominates every uniform sample (A2-1145 `#7`).
+pub fn pareto_frontier(evals: &[SearchEval]) -> Vec<SearchEval> {
+    let better = |a: &SearchEval, b: &SearchEval| {
+        a.cycles >= b.cycles && a.length >= b.length
+            && (a.cycles > b.cycles || a.length > b.length)
+    };
+    let same = |a: &SearchEval, b: &SearchEval| a.cycles == b.cycles && a.length == b.length;
+    let mut frontier: Vec<SearchEval> = Vec::new();
+    for e in evals {
+        if frontier.iter().any(|f| better(f, e) || same(f, e)) {
+            continue;
+        }
+        frontier.retain(|f| !better(e, f));
+        frontier.push(e.clone());
+    }
+    frontier
 }
 
 fn eval(case: &CopyCase) -> Result<SearchEval, String> {
@@ -240,7 +271,17 @@ pub fn search_comparison(budget: usize) -> Result<SearchComparison, String> {
     }
     let uniform_max = uniform.iter().map(|e| e.cycles).max().unwrap_or(0);
     let guided_max = guided.iter().map(|e| e.cycles).max().unwrap_or(0);
-    Ok(SearchComparison { budget, uniform, guided, uniform_max, guided_max })
+    let uniform_frontier = pareto_frontier(&uniform);
+    let guided_frontier = pareto_frontier(&guided);
+    Ok(SearchComparison {
+        budget,
+        uniform,
+        guided,
+        uniform_max,
+        guided_max,
+        uniform_frontier,
+        guided_frontier,
+    })
 }
 
 fn best_copy(seed: &crate::case::CopyCase) -> crate::case::CopyCase {

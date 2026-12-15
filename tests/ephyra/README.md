@@ -352,14 +352,25 @@ untouched. Run it under `ulimit -v 4194304`.
   readers (`sched:epipe`), a blocking empty non-blocking read
   (`sched:eagain`) and a `dup` that forgets its refcount.
 - **`vfs` (#9)**: `VfsCase` gains `sync: per_op|buffered` + `barrier` +
-  `tmpfs`. Buffered dirty blocks are flushed only at the barrier, so an
-  abrupt crash keeps exactly the barrier prefix (the mutation drops the
-  barrier and fails the crash-state check). `tmpfs: true` cases model
-  Bank-58 `/tmp`+`/var/run` isolation: zero image writes, volatile
-  across reboot, root-cache generation untouched (`vfs:tmpfs_isolation`
-  on leak).
-- **`perf` (#7)**: the mutation is now a realistic guest slowdown (a
-  96-iteration delay loop per 255-byte chunk, bound unchanged) instead of
-  a tightened spreadsheet budget; `search_comparison` runs a uniform
-  sample against a cycle-feedback hill climb at the same evaluation
-  budget and must reach a strictly higher-cycle case (ROM/600).
+  `tmpfs`, deepened by A2-1145 with `mixed: true` (Minix `/` and Bank-58
+  `/tmp`+`/var/run` ops in one sequence, routed by path prefix). Buffered
+  dirty blocks are flushed only at the barrier, so an abrupt crash keeps
+  exactly the barrier prefix (the mutation drops the barrier and fails
+  the crash-state check); the mixed runner persists only the durable
+  Minix prefix and reboots the tmpfs namespace empty. `/tmp` and
+  `/var/run` are modelled as pre-existing mount points, so tmpfs creates
+  really build a tree. `tmpfs: true` cases model Bank-58 isolation: zero
+  image writes, volatile across an explicit crash cut too, root-cache
+  generation untouched (`vfs:tmpfs_isolation` when the mutation keeps
+  the pre-crash nodes past the reboot or counts image writes). New pinned
+  tests: mixed crash+reboot (exact op rcs), tmpfs crash reset, unsynced
+  rename/unlink/truncate around a barrier, and the mixed `in_support`
+  audit.
+- **`perf` (#7)**: the mutation is a realistic guest slowdown — the stub
+  calls a 65C02 copy loop (`lda/sta/inx/cpx/bne` per byte,
+  `PERF_SLOW_COPY` bytes per 255-byte chunk, bound unchanged), with the
+  A2-1137 delay loop kept as a second control; `search_comparison` runs a
+  uniform sample against a cycle-feedback hill climb at the same
+  evaluation budget, must reach a strictly higher-cycle case (ROM/600),
+  and the A2-1145 (cycles, length) Pareto frontier must dominate the
+  uniform frontier. `in_support` rejects COPYOUT/IRQ/length > 600/bank 8.

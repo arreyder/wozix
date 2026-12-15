@@ -853,6 +853,18 @@ fn run_vfs_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
                 return;
             }
             a.coverage.insert(if case.cut.is_some() { "crash_cut".into() } else { "no_cut".into() });
+            a.coverage.insert(if case.mixed {
+                "mixed".into()
+            } else if case.tmpfs {
+                "tmpfs".into()
+            } else {
+                "minix".into()
+            });
+            a.coverage.insert(if case.sync == crate::case::VfsSync::Buffered {
+                "buffered".into()
+            } else {
+                "per_op".into()
+            });
             for op in &case.ops {
                 a.coverage.insert(format!("vfs_{:?}", op.kind).to_lowercase());
             }

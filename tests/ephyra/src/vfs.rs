@@ -13,7 +13,7 @@
 //! `fsck.minix -f -n` when present.
 
 use crate::bank1::run_tool;
-use crate::case::{VfsCase, VfsKind, VfsModel, VfsNode, VfsSync};
+use crate::case::{VfsCase, VfsKind, VfsModel, VfsNode, VfsOp, VfsSync};
 use crate::driver::{TempCase, root};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -743,6 +743,9 @@ pub fn run_vfs(case: &VfsCase, mutate: bool) -> Result<VfsResult, String> {
     if case.tmpfs {
         return run_tmpfs_model(case, mutate);
     }
+    if case.mixed {
+        return run_mixed(case, mutate);
+    }
     let build = vfs_build()?;
     let tmp = TempCase::new("vfs")?;
     let image = tmp.write("img", &std::fs::read(&build.template).map_err(|e| format!("read template: {e}"))?)?;
@@ -870,29 +873,28 @@ pub fn run_vfs(case: &VfsCase, mutate: bool) -> Result<VfsResult, String> {
     })
 }
 
-/// A2-1137 #9: Bank-58 `/tmp`+`/var/run` isolation model. The ops are
-/// applied to a volatile namespace only: no block is written (the minix
-/// image is never opened), a simulated reboot drops every node, and the
-/// root-dir cache generation is untouched. Mutation leaks the nodes into
-/// the image namespace and bumps the root cache (the two failures the
-/// isolation contract forbids).
+/// A2-1137 #9 (deepened by A2-1145): Bank-58 `/tmp`+`/var/run`
+/// isolation model. The ops are applied to a volatile namespace only: no
+/// block is written (the minix image is never opened), a simulated
+/// reboot drops every node — including after an explicit crash `cut` —
+/// and the root-dir cache generation is untouched. Mutation models a
+/// tmpfs that survives the crash: the pre-crash nodes are kept past the
+/// reboot and counted as image writes plus a root-cache bump (the two
+/// failures the isolation contract forbids).
 fn run_tmpfs_model(case: &VfsCase, mutate: bool) -> Result<VfsResult, String> {
     if !case.in_support() {
         return Err("tmpfs case out of support".into());
     }
+    let cut = case.cut.unwrap_or(case.ops.len()).min(case.ops.len());
     let mut m = VfsModel::default();
-    let rcs: Vec<i32> = case.ops.iter().map(|op| m.apply(op)).collect();
-    let nodes = m.tree.len();
-    // Volatile: a reboot starts from the empty (root-only) namespace.
-    let reboot = VfsModel::default();
-    let mut image_writes = 0u32;
-    let mut root_cache_gen = 0u32;
-    if mutate {
-        image_writes = nodes as u32;
-        root_cache_gen += 1;
-    }
+    let rcs: Vec<i32> = case.ops[..cut].iter().map(|op| m.apply(op)).collect();
+    let expected = case.expected_rcs()[..cut].to_vec();
+    let leaked = mutate && !m.tree.is_empty();
+    let reboot = if leaked { m.clone() } else { VfsModel::default() };
+    let image_writes = if mutate { m.tree.len() as u32 } else { 0 };
+    let root_cache_gen = if mutate { 1 } else { 0 };
     let checks = VfsChecks {
-        op_rcs_ok: rcs == case.expected_rcs(),
+        op_rcs_ok: rcs == expected,
         cut_state_ok: true,
         unsynced_ok: true,
         tmpfs_ok: image_writes == 0 && reboot.tree.is_empty() && root_cache_gen == 0,
@@ -916,6 +918,202 @@ fn run_tmpfs_model(case: &VfsCase, mutate: bool) -> Result<VfsResult, String> {
         checks,
         op_rcs: rcs,
         tree_hash: tree_hash(&m),
+    })
+}
+
+/// A2-1145 #9: mixed Minix `/` + Bank-58 `/tmp`/`/var/run` case. The
+/// Minix ops run against the real image harness with the same crash-cut /
+/// barrier durability rules as `run_vfs`; the tmpfs ops are applied to a
+/// volatile Rust namespace. A crash reboots both sides: Minix keeps only
+/// the durable prefix (per-op sync or the last barrier that ran) and the
+/// tmpfs namespace is empty. The mutation leaks the pre-crash tmpfs
+/// nodes past the reboot and counts them as image writes, which the
+/// isolation contract forbids (`vfs:tmpfs_isolation`).
+fn run_mixed(case: &VfsCase, mutate: bool) -> Result<VfsResult, String> {
+    if !case.in_support() {
+        return Err("vfs mixed case out of support".into());
+    }
+    let build = vfs_build()?;
+    let tmp = TempCase::new("vfs")?;
+    let image = tmp.write(
+        "img",
+        &std::fs::read(&build.template).map_err(|e| format!("read template: {e}"))?,
+    )?;
+    let cut = case.cut.unwrap_or(case.ops.len()).min(case.ops.len());
+    let buffered = case.sync == VfsSync::Buffered;
+    let barrier_eff = case.barrier.filter(|b| *b <= cut).unwrap_or(0);
+    let durable_n = if buffered { barrier_eff } else { cut };
+    let is_tmpfs = |op: &VfsOp| VfsCase::is_tmpfs_path(&op.path);
+    let minix_before: Vec<VfsOp> =
+        case.ops[..cut].iter().filter(|op| !is_tmpfs(op)).cloned().collect();
+    let minix_after: Vec<VfsOp> =
+        case.ops[cut..].iter().filter(|op| !is_tmpfs(op)).cloned().collect();
+    let barrier_minix = case.ops[..barrier_eff].iter().filter(|op| !is_tmpfs(op)).count();
+
+    let mut checks = VfsChecks::default();
+    let mut sig: Option<String> = None;
+    let mut minix_rcs: Vec<i32> = Vec::new();
+    if case.cut.is_some() {
+        let crash_mode = if buffered && !mutate { 1 } else { 0 };
+        minix_rcs.extend(run_harness(
+            &build.harness,
+            &image,
+            minix_before.len() as i64,
+            crash_mode,
+            barrier_minix as i64,
+            &ops_to_stdin(&minix_before),
+            "vfs-mixed-cut",
+        )?);
+        let img = std::fs::read(&image).map_err(|e| format!("read cut image: {e}"))?;
+        let (inv, isig) = check_image(&img, &case.minix_model_prefix(durable_n));
+        checks.cut_state_ok = isig.is_none();
+        checks.imap_ok = inv.imap_ok;
+        checks.zmap_ok = inv.zmap_ok;
+        checks.link_counts_ok = inv.link_ok;
+        checks.dir_entries_ok = inv.dir_ok;
+        checks.contents_ok = inv.contents_ok;
+        if sig.is_none() {
+            sig = isig;
+        }
+        minix_rcs.extend(run_harness(
+            &build.harness,
+            &image,
+            -1,
+            0,
+            -1,
+            &ops_to_stdin(&minix_after),
+            "vfs-mixed-continue",
+        )?);
+    } else {
+        let minix_all: Vec<VfsOp> =
+            case.ops.iter().filter(|op| !is_tmpfs(op)).cloned().collect();
+        minix_rcs = run_harness(
+            &build.harness,
+            &image,
+            -1,
+            0,
+            -1,
+            &ops_to_stdin(&minix_all),
+            "vfs-mixed",
+        )?;
+    }
+    checks.unsynced_ok = true;
+
+    // Expected rcs: the running state before the crash, then the durable
+    // Minix state plus a rebooted (empty) tmpfs namespace after it.
+    let mut expected: Vec<i32> = Vec::with_capacity(case.ops.len());
+    {
+        let mut run_minix = VfsModel::default();
+        let mut run_tmpfs = VfsModel::default();
+        for op in &case.ops[..cut] {
+            expected.push(if is_tmpfs(op) {
+                run_tmpfs.apply(op)
+            } else {
+                run_minix.apply(op)
+            });
+        }
+        let mut durable = case.minix_model_prefix(durable_n);
+        let mut reboot_tmpfs = VfsModel::default();
+        for op in &case.ops[cut..] {
+            expected.push(if is_tmpfs(op) {
+                reboot_tmpfs.apply(op)
+            } else {
+                durable.apply(op)
+            });
+        }
+    }
+    // Observed rcs: the harness for Minix ops, the volatile model for
+    // tmpfs ops (Bank-58 has no host C harness).
+    let mut observed: Vec<i32> = Vec::with_capacity(case.ops.len());
+    {
+        let mut run_tmpfs = VfsModel::default();
+        let mut reboot_tmpfs = VfsModel::default();
+        let mut rcs = minix_rcs.into_iter();
+        for (i, op) in case.ops.iter().enumerate() {
+            if is_tmpfs(op) {
+                observed.push(if i < cut {
+                    run_tmpfs.apply(op)
+                } else {
+                    reboot_tmpfs.apply(op)
+                });
+            } else {
+                observed.push(rcs.next().ok_or("mixed rc count mismatch")?);
+            }
+        }
+        if rcs.next().is_some() {
+            return Err("mixed rc count mismatch".into());
+        }
+    }
+    checks.op_rcs_ok = observed == expected;
+    if !checks.op_rcs_ok && sig.is_none() {
+        sig = Some("vfs:op_rc".to_string());
+    }
+
+    // Final image vs the durable Minix model after the continuation.
+    let mut final_model = case.minix_model_prefix(durable_n);
+    for op in &case.ops[cut..] {
+        if !is_tmpfs(op) {
+            final_model.apply(op);
+        }
+    }
+    let img = std::fs::read(&image).map_err(|e| format!("read final image: {e}"))?;
+    let (inv, isig) = check_image(&img, &final_model);
+    if case.cut.is_none() {
+        checks.cut_state_ok = true;
+        checks.imap_ok = inv.imap_ok;
+        checks.zmap_ok = inv.zmap_ok;
+        checks.link_counts_ok = inv.link_ok;
+        checks.dir_entries_ok = inv.dir_ok;
+        checks.contents_ok = inv.contents_ok;
+    } else {
+        checks.imap_ok &= inv.imap_ok;
+        checks.zmap_ok &= inv.zmap_ok;
+        checks.link_counts_ok &= inv.link_ok;
+        checks.dir_entries_ok &= inv.dir_ok;
+        checks.contents_ok &= inv.contents_ok;
+    }
+    if sig.is_none() {
+        sig = isig;
+    }
+    checks.fsck_ok = run_fsck(build, &image);
+    if !checks.fsck_ok && sig.is_none() {
+        sig = Some("vfs:fsck".to_string());
+    }
+
+    // Bank-58 isolation: no image writes from tmpfs ops, the reboot
+    // namespace is empty, and no tmpfs path can leak into the Minix
+    // model. The mutation leaks the pre-crash nodes and counts them.
+    let mut pre = VfsModel::default();
+    for op in &case.ops[..cut] {
+        if is_tmpfs(op) {
+            pre.apply(op);
+        }
+    }
+    let leaked = if mutate { !pre.tree.is_empty() } else { false };
+    let cross = final_model.tree.keys().any(|p| VfsCase::is_tmpfs_path(p));
+    let image_writes = if mutate { pre.tree.len() as u32 } else { 0 };
+    checks.tmpfs_ok = !leaked && !cross && image_writes == 0;
+    if !checks.tmpfs_ok && sig.is_none() {
+        sig = Some("vfs:tmpfs_isolation".to_string());
+    }
+
+    let passed = sig.is_none()
+        && checks.op_rcs_ok
+        && checks.cut_state_ok
+        && checks.unsynced_ok
+        && checks.tmpfs_ok
+        && checks.imap_ok
+        && checks.zmap_ok
+        && checks.link_counts_ok
+        && checks.dir_entries_ok
+        && checks.contents_ok
+        && checks.fsck_ok;
+    Ok(VfsResult {
+        checks,
+        passed,
+        failure_signature: if passed { None } else { sig.or_else(|| Some("vfs:op_rc".to_string())) },
+        op_rcs: observed,
+        tree_hash: tree_hash(&final_model),
     })
 }
 

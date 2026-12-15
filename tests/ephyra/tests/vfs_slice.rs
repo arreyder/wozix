@@ -1,9 +1,12 @@
-//! A2-1095: ROCK-P2c `#9` Minix VFS + simulated-crash slice — generated
-//! create/mkdir/write/truncate/unlink/rmdir/rename sequences against the
-//! production `minix_rw` core (host-gcc build) over a temp
-//! `mkfs.minix -2` image, with a sync-per-op crash cut, an independent
-//! Rust image invariant checker, and `fsck.minix -f -n`.
-//! Mutation control: flip one zmap bit in the temp final image.
+//! A2-1095 (deepened by A2-1145): ROCK-P2c `#9` Minix VFS + simulated-
+//! crash slice — generated create/mkdir/write/truncate/unlink/rmdir/
+//! rename sequences against the production `minix_rw` core (host-gcc
+//! build) over a temp `mkfs.minix -2` image, with a sync-per-op crash
+//! cut, an independent Rust image invariant checker, and `fsck.minix -f
+//! -n`. A2-1145 adds mixed Minix + Bank-58 `/tmp`/`/var/run` cases, a
+//! crash-reset check for the volatile tmpfs namespace, and a leak
+//! mutation (`vfs:tmpfs_isolation`). The Minix mutation control is still
+//! the flipped zmap bit in the temp final image.
 
 use a2_ephyra_adapter::case::{VfsCase, VfsKind, VfsOp, VfsSync, vfs_gen};
 use a2_ephyra_adapter::oracle::assert_vfs_case;
@@ -38,6 +41,7 @@ fn fixed_case() -> VfsCase {
         sync: VfsSync::PerOp,
         barrier: None,
         tmpfs: false,
+        mixed: false,
     }
 }
 
@@ -63,6 +67,7 @@ fn vfs_shrink_candidates_are_bounded_and_smaller() {
         sync: VfsSync::PerOp,
         barrier: None,
         tmpfs: false,
+        mixed: false,
     };
     let cands = vfs_gen().shrink_candidates(&case);
     assert!(!cands.is_empty() && cands.len() <= 80, "candidate count {} must be bounded", cands.len());
@@ -186,6 +191,7 @@ fn vfs_unsynced_crash_durability() {
         sync: VfsSync::Buffered,
         barrier: Some(2),
         tmpfs: false,
+        mixed: false,
     };
     let _ = x;
     let r = run_vfs(&case, false).expect("buffered run");
@@ -219,10 +225,155 @@ fn vfs_bank58_tmpfs_isolation() {
         sync: VfsSync::PerOp,
         barrier: None,
         tmpfs: true,
+        mixed: false,
     };
     let r = run_vfs(&case, false).expect("tmpfs run");
     assert!(r.passed && r.checks.tmpfs_ok, "tmpfs isolation: {r:?}");
     let m = run_vfs(&case, true).expect("tmpfs mutated");
     assert!(!m.passed);
     assert_eq!(m.failure_signature.as_deref(), Some("vfs:tmpfs_isolation"));
+}
+
+/// A2-1145 #9: a pure Bank-58 case that crashes mid-sequence must reset
+/// to an empty namespace on reboot (0 image writes); the mutation keeps
+/// the pre-crash nodes past the reboot (`vfs:tmpfs_isolation`).
+#[test]
+fn vfs_tmpfs_crash_resets_cleanly() {
+    let mut w = op(VfsKind::Write, "/tmp/a");
+    w.data = b"z".to_vec();
+    let case = VfsCase {
+        ops: vec![op(VfsKind::Create, "/tmp/a"), w, op(VfsKind::Unlink, "/tmp/a")],
+        cut: Some(2),
+        sync: VfsSync::PerOp,
+        barrier: None,
+        tmpfs: true,
+        mixed: false,
+    };
+    let r = run_vfs(&case, false).expect("tmpfs crash run");
+    assert!(r.passed && r.checks.tmpfs_ok, "crash must reset tmpfs: {r:?}");
+    let m = run_vfs(&case, true).expect("tmpfs crash mutated");
+    assert!(!m.passed);
+    assert_eq!(m.failure_signature.as_deref(), Some("vfs:tmpfs_isolation"));
+    let r1 = run_vfs(&case, true).expect("replay1");
+    let r2 = run_vfs(&case, true).expect("replay2");
+    assert_eq!(serde_json::to_value(&r1).ok(), serde_json::to_value(&r2).ok());
+}
+
+/// A2-1145 #9: mixed Minix `/` + Bank-58 ops across a crash cut. The
+/// Minix side persists exactly its durable prefix, the tmpfs side
+/// reboots empty, the op return codes stay exact, and the leak mutation
+/// fails `vfs:tmpfs_isolation` deterministically twice.
+#[test]
+fn vfs_mixed_namespace_crash_and_reboot() {
+    let mut w = op(VfsKind::Write, "/a");
+    w.data = b"abc".to_vec();
+    let mut w2 = op(VfsKind::Write, "/tmp/t");
+    w2.data = b"xyz".to_vec();
+    let mut rn = op(VfsKind::Rename, "/a");
+    rn.path2 = "/b".into();
+    let mut rn2 = op(VfsKind::Rename, "/tmp/t");
+    rn2.path2 = "/tmp/u".into();
+    let case = VfsCase {
+        ops: vec![
+            op(VfsKind::Create, "/a"),
+            w,
+            op(VfsKind::Mkdir, "/d"),
+            op(VfsKind::Create, "/tmp/t"),
+            w2,
+            rn,
+            rn2,
+            op(VfsKind::Unlink, "/b"),
+            op(VfsKind::Create, "/var/run/v"),
+            op(VfsKind::Truncate, "/var/run/v"),
+        ],
+        cut: Some(7),
+        sync: VfsSync::PerOp,
+        barrier: None,
+        tmpfs: false,
+        mixed: true,
+    };
+    let r = run_vfs(&case, false).expect("mixed run");
+    assert!(r.passed, "mixed case must pass: {r:?}");
+    assert!(r.checks.op_rcs_ok && r.checks.tmpfs_ok && r.checks.unsynced_ok);
+    assert_eq!(r.op_rcs, case.expected_rcs(), "exact op value contract");
+    let m = run_vfs(&case, true).expect("mixed mutated");
+    assert!(!m.passed, "mixed leak mutation must fail: {m:?}");
+    assert_eq!(m.failure_signature.as_deref(), Some("vfs:tmpfs_isolation"));
+    let r1 = run_vfs(&case, true).expect("replay1");
+    let r2 = run_vfs(&case, true).expect("replay2");
+    assert_eq!(serde_json::to_value(&r1).ok(), serde_json::to_value(&r2).ok());
+}
+
+/// A2-1145 #9: with buffered (unsynced) sync, rename/unlink/truncate
+/// after the last barrier are lost, and the synced prefix is never
+/// corrupted; the missing-barrier mutation fails.
+#[test]
+fn vfs_unsynced_metadata_never_corrupts_synced_prefix() {
+    let mut w = op(VfsKind::Write, "/a");
+    w.data = b"keep".to_vec();
+    let mut rn = op(VfsKind::Rename, "/a");
+    rn.path2 = "/b".into();
+    let mut rn2 = op(VfsKind::Rename, "/b");
+    rn2.path2 = "/c".into();
+    let case = VfsCase {
+        ops: vec![
+            op(VfsKind::Create, "/a"),
+            w,
+            rn,
+            rn2,
+            op(VfsKind::Unlink, "/a"),
+            op(VfsKind::Truncate, "/a"),
+        ],
+        cut: Some(6),
+        sync: VfsSync::Buffered,
+        barrier: Some(2),
+        tmpfs: false,
+        mixed: false,
+    };
+    let r = run_vfs(&case, false).expect("buffered metadata run");
+    assert!(r.passed, "only the barrier prefix may survive: {r:?}");
+    assert!(r.checks.unsynced_ok && r.checks.cut_state_ok);
+    let m = run_vfs(&case, true).expect("mutated");
+    assert!(!m.passed, "missing-barrier mutation must fail: {m:?}");
+    let r1 = run_vfs(&case, true).expect("replay1");
+    let r2 = run_vfs(&case, true).expect("replay2");
+    assert_eq!(serde_json::to_value(&r1).ok(), serde_json::to_value(&r2).ok());
+}
+
+/// A2-1145 #9: `VfsCase::in_support` audit — mixed requires both
+/// namespaces, rename targets must stay in their source namespace, and
+/// `tmpfs`/`mixed` are mutually exclusive.
+#[test]
+fn vfs_mixed_in_support_preconditions() {
+    let mut rn = op(VfsKind::Rename, "/a");
+    rn.path2 = "/tmp/b".into();
+    let cross = VfsCase {
+        ops: vec![op(VfsKind::Create, "/a"), op(VfsKind::Create, "/tmp/t"), rn],
+        cut: None,
+        sync: VfsSync::PerOp,
+        barrier: None,
+        tmpfs: false,
+        mixed: true,
+    };
+    assert!(!cross.in_support(), "cross-namespace rename must be rejected");
+    let only_minix = VfsCase {
+        ops: vec![op(VfsKind::Create, "/a")],
+        cut: None,
+        sync: VfsSync::PerOp,
+        barrier: None,
+        tmpfs: false,
+        mixed: true,
+    };
+    assert!(!only_minix.in_support(), "mixed needs both namespaces");
+    let both = VfsCase {
+        ops: vec![op(VfsKind::Create, "/a"), op(VfsKind::Create, "/tmp/t")],
+        cut: None,
+        sync: VfsSync::PerOp,
+        barrier: None,
+        tmpfs: false,
+        mixed: true,
+    };
+    assert!(both.in_support());
+    let exclusive = VfsCase { tmpfs: true, mixed: true, ..both.clone() };
+    assert!(!exclusive.in_support(), "tmpfs and mixed are exclusive");
 }

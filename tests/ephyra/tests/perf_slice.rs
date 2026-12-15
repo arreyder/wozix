@@ -1,13 +1,17 @@
 //! A2-1098: ROCK-P2e `#7` adversarial guest-cycle Pareto guardrails —
 //! exact a2emu65 cycles for COPYIN under adversarial lengths/offsets/
 //! card/bank, asserted against `BASE + PER_BYTE*len + PER_CHUNK*chunks`.
-//! A2-1137 mutation control: a realistic per-chunk NOP slowdown in the
-//! guest stub (bound unchanged); equal-budget guided-vs-uniform search.
+//! A2-1145 mutation control: a realistic per-chunk 65C02 copy/branch
+//! loop in the guest stub (bound unchanged); equal-budget guided-vs-
+//! uniform search with a (cycles, length) Pareto frontier.
 
 use a2_ephyra_adapter::case::{CardState, CopyCase, Direction, PerfCase, perf_gen};
 use a2_ephyra_adapter::driver::artifacts;
 use a2_ephyra_adapter::oracle::assert_perf_case;
-use a2_ephyra_adapter::perf::{PERF_SLOW_NOPS, cycle_bound, run_perf, search_comparison};
+use a2_ephyra_adapter::perf::{
+    PERF_SLOW_COPY, PERF_SLOW_NOPS, cycle_bound, run_perf, search_comparison,
+};
+use a2_ephyra_adapter::driver::{run_copyin_slow, run_copyin_slow_copy};
 use ephyra::{Config, Gen as _, check, check_mutator, check_shrinker};
 use std::time::Duration;
 
@@ -132,10 +136,10 @@ fn perf_pareto_frontier_sweep() {
     assert!(worst_ratio > 12.0 && worst_ratio <= 14.0, "worst cycles/byte {worst_ratio} outside fitted band");
 }
 
-/// Mandatory negative control: the guest really runs `PERF_SLOW_NOPS`
-/// extra cycles per 255-byte chunk (the bound is unchanged) and must
-/// fail `perf:cycle_bound`, reproduce 2x byte-identically, shrink to a
-/// small length, and pass unmutated at the same case.
+/// Mandatory negative control: the guest really runs the A2-1145 copy
+/// loop per 255-byte chunk (the bound is unchanged) and must fail
+/// `perf:cycle_bound`, reproduce 2x byte-identically, shrink to a small
+/// length, and pass unmutated at the same case.
 #[test]
 fn perf_mutation_negative_control() {
     let case = fixed_case();
@@ -166,7 +170,7 @@ fn perf_mutation_negative_control() {
     assert_eq!(replay1.failure_signature, replay2.failure_signature);
     assert_eq!(replay1.cycles, replay2.cycles);
     assert_eq!(replay1.cycles, mutated.cycles);
-    assert!(PERF_SLOW_NOPS > 0);
+    assert!(PERF_SLOW_COPY > 0);
 
     let config = Config::default()
         .name("perf_mutation_control")
@@ -200,9 +204,45 @@ fn perf_mutation_negative_control() {
     );
 }
 
-/// A2-1137 #7: at an equal evaluation budget, a cycle-feedback hill
-/// climb must find a strictly higher-cycle worst case than uniform
-/// sampling, and it must reach the ROM/600 corner the guardrail covers.
+/// A2-1145 #7: both realistic slowdown controls are real guest work —
+/// they raise cycles over the clean fixture, stay deterministic across
+/// replays, and keep the copy oracle green.
+#[test]
+fn perf_slowdown_controls_are_real_guest_work() {
+    let case = fixed_case();
+    let clean = run_perf(&case, false).expect("clean");
+    let delay = run_copyin_slow(&case.case, PERF_SLOW_NOPS).expect("delay run");
+    let copy = run_copyin_slow_copy(&case.case, PERF_SLOW_COPY).expect("copy run");
+    let copy2 = run_copyin_slow_copy(&case.case, PERF_SLOW_COPY).expect("copy replay");
+    assert!(delay.passed && copy.passed, "slowdown controls must still copy correctly");
+    assert!(delay.cycles > clean.cycles, "delay loop must add guest cycles");
+    assert!(copy.cycles > clean.cycles, "copy loop must add guest cycles");
+    assert_eq!(copy.cycles, copy2.cycles, "copy loop is deterministic");
+    assert!(PERF_SLOW_NOPS > 0 && PERF_SLOW_COPY > 0);
+}
+
+/// A2-1145 #7: `PerfCase::in_support` accepts only the adversarial
+/// COPYIN axis (no IRQ, in-range length/bank) — an explicit audit of the
+/// preconditions the guardrail relies on.
+#[test]
+fn perf_in_support_preconditions() {
+    let base = fixed_case();
+    assert!(base.in_support(), "baseline case must be in support");
+    let out = PerfCase { case: CopyCase { direction: Direction::CopyOut, ..base.case.clone() } };
+    assert!(!out.in_support(), "COPYOUT is not the perf axis");
+    let irq = PerfCase { case: CopyCase { irq_at_cycle: Some(10), ..base.case.clone() } };
+    assert!(!irq.in_support(), "IRQ windows are not the perf axis");
+    let long = PerfCase { case: CopyCase { length: 601, ..base.case.clone() } };
+    assert!(!long.in_support(), "length 601 exceeds the 600-byte cap");
+    let bank = PerfCase { case: CopyCase { bank: 8, ..base.case.clone() } };
+    assert!(!bank.in_support(), "bank 8 exceeds the RamWorks bank table");
+}
+
+/// A2-1137 #7 (extended by A2-1145): at an equal evaluation budget, a
+/// cycle-feedback hill climb must find a strictly higher-cycle worst
+/// case than uniform sampling, reach the ROM/600 corner the guardrail
+/// covers, and dominate every uniform Pareto point (higher cycles and
+/// longer length).
 #[test]
 fn perf_guided_search_beats_uniform() {
     let cmp = search_comparison(16).expect("search comparison runs");
@@ -219,8 +259,22 @@ fn perf_guided_search_beats_uniform() {
         "guided search must reach the ROM/600 corner: {:?}",
         cmp.guided.last()
     );
+    assert!(!cmp.guided_frontier.is_empty() && !cmp.uniform_frontier.is_empty());
+    for u in &cmp.uniform_frontier {
+        assert!(
+            cmp.guided_frontier
+                .iter()
+                .any(|g| g.cycles >= u.cycles && g.length >= u.length),
+            "uniform frontier point {u:?} not dominated by {:?}",
+            cmp.guided_frontier
+        );
+    }
     // Deterministic at fixed budget.
     let again = search_comparison(16).expect("second run");
     assert_eq!(cmp.guided_max, again.guided_max);
     assert_eq!(cmp.uniform_max, again.uniform_max);
+    assert_eq!(
+        serde_json::to_value(&cmp.guided_frontier).ok(),
+        serde_json::to_value(&again.guided_frontier).ok()
+    );
 }

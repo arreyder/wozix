@@ -401,18 +401,30 @@ fn finish_checks(
 /// `stz K_CPY_LEN` (64 FB), so the preset $AA error cell survives every
 /// successful call. The built artifact is never modified.
 pub fn run_copyin(case: &CopyCase, mutate: bool) -> Result<CaseResult, String> {
-    run_copyin_impl(case, mutate, 0)
+    run_copyin_impl(case, mutate, 0, 0)
 }
 
-/// A2-1137 `#7` realistic slowdown control: the same COPYIN fixture with
-/// `slow_nops` dead `NOP`s appended to every 255-byte chunk in the stub
-/// (a deliberate unrolled-loop/per-chunk overhead regression, guest
-/// cycles really rise; the oracle still passes).
+/// A2-1137 `#7` slowdown control: the same COPYIN fixture with a
+/// per-chunk delay routine called from the stub (`slow_nops` decrement
+/// iterations), so guest cycles really rise; the oracle still passes.
 pub fn run_copyin_slow(case: &CopyCase, slow_nops: usize) -> Result<CaseResult, String> {
-    run_copyin_impl(case, false, slow_nops)
+    run_copyin_impl(case, false, slow_nops, 0)
 }
 
-fn run_copyin_impl(case: &CopyCase, mutate: bool, slow_nops: usize) -> Result<CaseResult, String> {
+/// A2-1145 `#7` realistic slowdown control: the stub calls a per-chunk
+/// 65C02 copy loop (lda/sta/inx/cpx/bne per byte, `copy_bytes` per
+/// chunk) instead of a pure delay, so the added work has the shape of a
+/// redundant copy/branch regression rather than a NOP sled.
+pub fn run_copyin_slow_copy(case: &CopyCase, copy_bytes: usize) -> Result<CaseResult, String> {
+    run_copyin_impl(case, false, 0, copy_bytes)
+}
+
+fn run_copyin_impl(
+    case: &CopyCase,
+    mutate: bool,
+    slow_nops: usize,
+    slow_copy: usize,
+) -> Result<CaseResult, String> {
     let arts = artifacts()?;
     let syms = symbols(&arts)?;
     let kernel = std::fs::read(&arts.kernel).map_err(|e| format!("read kernel: {e}"))?;
@@ -453,9 +465,9 @@ fn run_copyin_impl(case: &CopyCase, mutate: bool, slow_nops: usize) -> Result<Ca
             stub.extend([0xA9, val as u8, 0x85, (CELLS + cell) as u8]);
         }
         stub.extend([0x20, (COPYIN_ENTRY & 0xFF) as u8, (COPYIN_ENTRY >> 8) as u8]);
-        if slow_nops > 0 {
-            // Call the per-chunk delay loop at $0500 (keeps the stub
-            // compact and never touches the $0405 IRQ marker cell).
+        if slow_nops > 0 || slow_copy > 0 {
+            // Call the per-chunk slowdown routine at $0500 (keeps the
+            // stub compact and never touches the $0405 IRQ marker cell).
             stub.extend([0x20, 0x00, 0x05]);
         }
     }
@@ -468,11 +480,25 @@ fn run_copyin_impl(case: &CopyCase, mutate: bool, slow_nops: usize) -> Result<Ca
     let f_data = tmp.write("data", &data)?;
     let f_guard = tmp.write("guard", &vec![0xEEu8; total + 2 * GUARD + 8])?;
     let f_irq = tmp.write("irq", &[0xA9, 0x4B, 0x8D, 0x05, 0x04, 0x40])?;
-    // Deliberate slowdown: ~4*slow_nops cycles per chunk when requested.
-    let f_delay = tmp.write(
-        "delay",
-        &[0xA0, slow_nops.min(255) as u8, 0x88, 0xD0, 0xFD, 0x60],
-    )?;
+    // Deliberate slowdown: ~4*slow_nops cycles per chunk for the delay
+    // loop, ~16*slow_copy cycles per chunk for the A2-1145 copy loop.
+    let slow_routine: Vec<u8> = if slow_copy > 0 {
+        let n = slow_copy.clamp(1, 255) as u8;
+        vec![
+            0xA2, 0x00, // ldx #$00
+            0xBD, 0x00, 0x06, // lda $0600,x
+            0x9D, 0x00, 0x07, // sta $0700,x
+            0xE8, // inx
+            0xE0, n, // cpx #n
+            0xD0, 0xF5, // bne $0502
+            0x60, // rts
+        ]
+    } else if slow_nops > 0 {
+        vec![0xA0, slow_nops.min(255) as u8, 0x88, 0xD0, 0xFD, 0x60]
+    } else {
+        vec![0x60]
+    };
+    let f_delay = tmp.write("delay", &slow_routine)?;
     let f_vec = tmp.write("vec", &[0x00, 0x40])?;
     let f_lc = tmp.write("lc", &lc)?;
     let load = |region: &str, addr: u16, p: &Path| format!("{region}:0x{addr:X}:{}", p.display());
