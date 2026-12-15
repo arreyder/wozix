@@ -4640,10 +4640,17 @@ pub enum NfsFault {
     Short { proc: NfsProc },
     /// READ declares `count` but sends `count - 1` data bytes.
     ReadCount { count: u32 },
-    /// READDIR returns the same cookie forever (no progress).
+    /// READDIR page whose cookie repeats the request cookie (`eof=0`),
+    /// so the client's page loop must fail closed with "no progress".
     ReaddirCycle,
-    /// READDIR entry cut mid-record.
+    /// READDIR entry cut mid-record (the cookie is missing).
     ReaddirTrunc,
+    /// READDIR page ends after `value_follows=0` without the RFC 1094
+    /// bool `eof` word.
+    ReaddirNoEof,
+    /// One advancing entry per reply with `eof=0` forever: the client's
+    /// page guard must stop the stream (unit test only, never generated).
+    ReaddirCap,
     /// No reply for the first `times` requests of `proc`.
     Drop { proc: NfsProc, times: u8 },
     /// MOUNT status word non-zero.
@@ -4667,14 +4674,38 @@ pub struct NfsFlowCase {
     pub local: Vec<u8>,
     pub files: Vec<NfsBlob>,
     pub fault: Option<NfsFault>,
+    /// READDIR page limit (0 = the whole directory in one reply); a value
+    /// below the entry count forces `eof=0` pages (A2-1182).
+    pub readdir_page: u8,
     /// Use the portmapper (NFSCP_PMAP_PORT) instead of `-p mnt:nfs`.
     pub use_pmap: bool,
 }
 
-pub const NFS_FLOW_MAX_FILES: usize = 3;
+pub const NFS_FLOW_MAX_FILES: usize = 8;
 pub const NFS_FLOW_MAX_DATA: usize = 4096;
+pub const NFS_FLOW_MAX_PAGE: u8 = 3;
 
 impl NfsFlowCase {
+    fn readdir_fault(&self) -> bool {
+        matches!(
+            self.fault,
+            Some(NfsFault::ReaddirCycle)
+                | Some(NfsFault::ReaddirTrunc)
+                | Some(NfsFault::ReaddirNoEof)
+                | Some(NfsFault::ReaddirCap)
+        )
+    }
+    /// The directory the `ls` would list has at least one entry (the
+    /// mock's fallback name would otherwise fabricate one).
+    fn listed_dir_has_entries(&self) -> bool {
+        if self.path.is_empty() {
+            !self.files.is_empty()
+        } else {
+            self.files
+                .iter()
+                .any(|f| f.path.starts_with(&format!("{}/", self.path)))
+        }
+    }
     pub fn in_support(&self) -> bool {
         self.files.len() <= NFS_FLOW_MAX_FILES
             && self.files.iter().all(|f| {
@@ -4687,6 +4718,9 @@ impl NfsFlowCase {
             && self.local.len() <= NFS_FLOW_MAX_DATA
             && self.path.len() <= 24
             && !self.path.starts_with('/')
+            && self.readdir_page <= NFS_FLOW_MAX_PAGE
+            && (!self.readdir_fault()
+                || (self.cmd == NfsCmd::Ls && self.listed_dir_has_entries()))
             && match &self.fault {
                 None => true,
                 Some(NfsFault::Trunc { at, .. }) => *at <= 600,
@@ -4700,10 +4734,13 @@ impl NfsFlowCase {
         120 + self.local.len() as u64
             + self.files.iter().map(|f| 40 + f.data.len() as u64).sum::<u64>()
             + if self.fault.is_some() { 60 } else { 0 }
+            + if self.readdir_page != 0 { 8 } else { 0 }
     }
 }
 
-const NFS_FLOW_NAMES: &[&str] = &["A.TXT", "B.BIN", "C.DAT"];
+const NFS_FLOW_NAMES: &[&str] = &[
+    "A.TXT", "B.BIN", "C.DAT", "D.LST", "E.TXT", "F.BIN", "G.DAT", "H.LST",
+];
 const NFS_FLOW_SUB: &[&str] = &["SUB/X.TXT", "SUB/Y.BIN"];
 
 fn gen_flow_data(g: &mut Source) -> Vec<u8> {
@@ -4751,20 +4788,22 @@ fn gen_flow_fault(g: &mut Source, cmd: NfsCmd) -> NfsFault {
         (6, 5),    // Denied
         (6, 6),    // Short
         (6, 7),  // Drop
-        (6, 8),    // ReaddirCycle
-        (4, 9),    // ReaddirTrunc
+        (6, 8),    // ReaddirCycle (non-advancing page)
+        (4, 9),    // ReaddirNoEof (missing eof word)
+        (4, 10),    // ReaddirTrunc (missing cookie)
     ]) {
         0 => NfsFault::Stale { proc },
         1 => NfsFault::NfsErr { proc, status: *g.pick(&[2u32, 13, 17, 19, 20, 28, 30]) },
         // `at` stays below the smallest reply (24-byte header + status), so
         // the truncation always actually cuts the datagram.
         2 => NfsFault::Trunc { proc, at: *g.pick(&[4u16, 8, 12, 20]) },
-        3 => NfsFault::ReadCount { count: *g.pick(&[0u32, 1, 100, 383, 384, 385, 500]) },
+        3 => NfsFault::ReadCount { count: *g.pick(&[0u32, 1, 5, 9, 13, 100, 383, 384, 385, 500]) },
         4 => NfsFault::AcceptErr { proc, status: *g.pick(&[1u32, 2, 3]) },
         5 => NfsFault::Denied { proc },
         6 => NfsFault::Short { proc },
         7 => NfsFault::Drop { proc, times: *g.pick(&[1u8, 2, 3, 4]) },
         8 => NfsFault::ReaddirCycle,
+        9 => NfsFault::ReaddirNoEof,
         _ => NfsFault::ReaddirTrunc,
     }
 }
@@ -4800,20 +4839,49 @@ fn gen_flow(g: &mut Source) -> NfsFlowCase {
         }
     };
     let local = gen_flow_data(g);
+    // A page limit below the entry count exercises the `eof=0` continuation
+    // (the multi-datagram READDIR path).
+    let readdir_page = if cmd == NfsCmd::Ls && files.len() > 1 && g.bool_with(0.5) {
+        *g.pick(&[1u8, 2, 3])
+    } else {
+        0
+    };
     let mut fault = if g.bool_with(0.45) { Some(gen_flow_fault(g, cmd)) } else { None };
-    // The bounds-mutation witness only exists on a READ of a multi-chunk file.
+    // The READDIR faults only exist on the `ls` path.
+    if cmd != NfsCmd::Ls
+        && matches!(
+            fault,
+            Some(NfsFault::ReaddirCycle)
+                | Some(NfsFault::ReaddirTrunc)
+                | Some(NfsFault::ReaddirNoEof)
+                | Some(NfsFault::ReaddirCap)
+        )
+    {
+        fault = None;
+    }
+    // The bounds-mutation witness only exists on a READ of an existing
+    // file, and only the `count % 4 == 1` class differs: the client's
+    // remaining-length check counts the XDR padding, so such a count
+    // fails closed cleanly while the length-check mutation clamps and
+    // accepts it. Normalize the draw to that class so the mutation always
+    // has a generator witness.
     if let Some(NfsFault::ReadCount { count }) = fault {
         let ok = match cmd {
-            NfsCmd::Cat | NfsCmd::Get => {
-                files.iter().any(|f| f.path == path) && count <= 384u32
-            }
+            NfsCmd::Cat | NfsCmd::Get => files.iter().any(|f| f.path == path),
             _ => false,
         };
-        if !ok {
+        if ok {
+            let base = count.min(384);
+            let mut c = (base / 4) * 4 + 1;
+            if c > 384 {
+                c -= 4;
+            }
+            fault = Some(NfsFault::ReadCount { count: c });
+        } else {
             fault = None;
         }
     }
-    NfsFlowCase { cmd, path, local, files, fault, use_pmap: g.bool_with(0.3) }
+    NfsFlowCase { cmd, path, local, files, fault, readdir_page, use_pmap: g.bool_with(0.3) }
 }
 
 fn shrink_flow(c: &NfsFlowCase, visitor: &mut dyn FnMut(NfsFlowCase) -> ControlFlow<()>) -> ControlFlow<()> {
@@ -4831,6 +4899,11 @@ fn shrink_flow(c: &NfsFlowCase, visitor: &mut dyn FnMut(NfsFlowCase) -> ControlF
     if c.use_pmap {
         let mut cand = c.clone();
         cand.use_pmap = false;
+        try_visit(cand, visitor)?;
+    }
+    if c.readdir_page != 0 {
+        let mut cand = c.clone();
+        cand.readdir_page = 0;
         try_visit(cand, visitor)?;
     }
     for i in 0..c.files.len() {
@@ -4857,10 +4930,11 @@ fn shrink_flow(c: &NfsFlowCase, visitor: &mut dyn FnMut(NfsFlowCase) -> ControlF
 
 fn mutate_flow(c: &NfsFlowCase, g: &mut Source) -> NfsFlowCase {
     let mut m = c.clone();
-    match g.int(0u8..=3) {
+    match g.int(0u8..=4) {
         0 => m.fault = Some(gen_flow_fault(g, m.cmd)),
         1 => m.fault = None,
         2 => m.files.push(NfsBlob { path: "Z.TXT".into(), data: vec![7; 8] }),
+        3 => m.readdir_page = 0,
         _ => m.use_pmap = !m.use_pmap,
     }
     if !m.in_support() {

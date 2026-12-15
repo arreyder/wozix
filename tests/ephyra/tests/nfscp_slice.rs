@@ -7,7 +7,9 @@
 //! shrink to minimal witnesses.
 
 use a2_ephyra_adapter::case::{NfsBlob, NfsCmd, NfsFault, NfsFlowCase, NfsProc, nfscp_flow_gen};
-use a2_ephyra_adapter::nfscp::{NfsMut, nfscp_c_path, run_nfscp_flow};
+use a2_ephyra_adapter::nfscp::{
+    NFS_CAP_TIMEOUT_MS, NfsMut, nfscp_c_path, run_nfscp_flow, run_nfscp_flow_timeout,
+};
 use ephyra::{Config, Gen as _, check, check_mutator, check_shrinker};
 use std::time::Duration;
 
@@ -22,6 +24,7 @@ fn case(cmd: NfsCmd, path: &str, local: &[u8], files: Vec<NfsBlob>, fault: Optio
         local: local.to_vec(),
         files,
         fault,
+        readdir_page: 0,
         use_pmap: false,
     }
 }
@@ -200,7 +203,7 @@ fn nfscp_mutation_negative_controls() {
     assert_eq!(mutated2.failure_signature.as_deref(), Some("nfscp:rc"), "{mutated2:?}");
 
     // Both mutations must shrink to a witness of the right kind.
-    for mode in [NfsMut::Xid, NfsMut::Bounds] {
+    for mode in [NfsMut::Xid, NfsMut::Bounds, NfsMut::NoEof] {
         let config = Config::default()
             .name(format!("nfscp_mutation_{mode:?}"))
             .seed(0xA217A)
@@ -226,3 +229,102 @@ fn nfscp_mutation_negative_controls() {
         );
     }
 }
+
+// ---- A2-1188: RFC 1094 READDIR eof + multi-datagram pagination ----
+
+fn page_case(files: &[&str], page: u8, fault: Option<NfsFault>) -> NfsFlowCase {
+    NfsFlowCase {
+        cmd: NfsCmd::Ls,
+        path: String::new(),
+        local: Vec::new(),
+        files: files
+            .iter()
+            .map(|p| NfsBlob { path: (*p).into(), data: Vec::new() })
+            .collect(),
+        fault,
+        readdir_page: page,
+        use_pmap: false,
+    }
+}
+
+#[test]
+fn nfscp_readdir_pagination() {
+    // Eight entries, three per page: eof=0, eof=0, eof=1.
+    let eight = ["A.TXT", "B.BIN", "C.DAT", "D.LST", "E.TXT", "F.BIN", "G.DAT", "H.LST"];
+    let r = run_nfscp_flow(&page_case(&eight, 3, None), NfsMut::Clean).expect("run");
+    assert!(r.passed, "8 entries in 3-entry pages: {r:?}");
+    assert!(r.checks.pages_ok, "pagination proof: {r:?}");
+    assert_eq!(r.readdir_calls, 3, "8 entries / 3 per page = 3 READDIR RPCs");
+    assert_eq!((r.rc, r.stdout_len), (0, 8 * 6));
+
+    // One entry per page: eight eof=0 pages then the eof=1 page.
+    let three = ["A.TXT", "B.BIN", "C.DAT"];
+    let r = run_nfscp_flow(&page_case(&three, 1, None), NfsMut::Clean).expect("run");
+    assert!(r.passed, "one-entry pages: {r:?}");
+    assert_eq!(r.readdir_calls, 3);
+
+    // A page larger than the directory is one reply with eof=1.
+    let r = run_nfscp_flow(&page_case(&["A.TXT"], 3, None), NfsMut::Clean).expect("run");
+    assert!(r.passed, "page larger than the dir: {r:?}");
+    assert_eq!(r.readdir_calls, 1);
+
+    // A subdirectory listing paginates the same way.
+    let mut sub = page_case(&["SUB/X.TXT", "SUB/Y.BIN"], 0, None);
+    sub.path = "SUB".into();
+    sub.readdir_page = 1;
+    let r = run_nfscp_flow(&sub, NfsMut::Clean).expect("run");
+    assert!(r.passed, "subdirectory pages: {r:?}");
+    assert_eq!(r.readdir_calls, 2);
+}
+
+#[test]
+fn nfscp_readdir_faults_fail_closed() {
+    // A non-advancing cookie with eof=0: the first entry is written, then
+    // the client refuses to loop ("directory made no progress").
+    let cyc = page_case(&["A.TXT", "B.BIN"], 0, Some(NfsFault::ReaddirCycle));
+    assert_pass(&cyc, NfsMut::Clean);
+    let r = run_nfscp_flow(&cyc, NfsMut::Clean).expect("run");
+    assert_eq!(r.rc, 1, "cycle: {r:?}");
+    assert_eq!(r.stdout_len, 6, "the completed first entry is written");
+
+    // The page ends after value_follows=0 without the eof word: the
+    // entry in it is written, then the list is rejected as truncated.
+    let noe = page_case(&["A.TXT", "B.BIN"], 0, Some(NfsFault::ReaddirNoEof));
+    assert_pass(&noe, NfsMut::Clean);
+    let r = run_nfscp_flow(&noe, NfsMut::Clean).expect("run");
+    assert_eq!((r.rc, r.stdout_len), (1, 6), "missing eof word: {r:?}");
+
+    // An entry cut before its cookie writes nothing.
+    let tr = page_case(&["A.TXT", "B.BIN"], 0, Some(NfsFault::ReaddirTrunc));
+    assert_pass(&tr, NfsMut::Clean);
+    let r = run_nfscp_flow(&tr, NfsMut::Clean).expect("run");
+    assert_eq!((r.rc, r.stdout_len), (1, 0), "truncated entry: {r:?}");
+
+    // One advancing entry per reply with eof=0 forever: the client's page
+    // guard stops the stream after 0x10000 pages.
+    let cap = page_case(&["A.TXT"], 0, Some(NfsFault::ReaddirCap));
+    let r = run_nfscp_flow_timeout(&cap, NfsMut::Clean, NFS_CAP_TIMEOUT_MS).expect("run");
+    assert!(r.passed, "page guard: {r:?}");
+    assert_eq!(r.rc, 1);
+    assert_eq!(r.stdout_len, 0x10001 * 2, "one 'x\\n' per page");
+
+    // The eof mutation (A2-1188): ignoring the eof word stops a two-page
+    // listing after the first page; the clean client reads both.
+    let two = page_case(&["A.TXT", "B.BIN"], 1, None);
+    assert_pass(&two, NfsMut::Clean);
+    let r = run_nfscp_flow(&two, NfsMut::Clean).expect("run");
+    assert_eq!(r.readdir_calls, 2);
+    let mutated = run_nfscp_flow(&two, NfsMut::NoEof).expect("run");
+    assert!(!mutated.passed, "eof mutation must fail: {mutated:?}");
+    assert_eq!(
+        mutated.failure_signature.as_deref(),
+        Some("nfscp:stdout"),
+        "{mutated:?}"
+    );
+    assert_eq!(mutated.stdout_len, 6, "only the first page is listed");
+    let m1 = run_nfscp_flow(&two, NfsMut::NoEof).expect("replay 1");
+    let m2 = run_nfscp_flow(&two, NfsMut::NoEof).expect("replay 2");
+    assert_eq!(m1.failure_signature, m2.failure_signature);
+    assert_eq!((m1.rc, m1.stdout_len), (m2.rc, m2.stdout_len));
+}
+

@@ -348,6 +348,11 @@ fn artifact_hashes() -> BTreeMap<String, String> {
             m.insert("chime:chime_core.h".into(), h);
         }
     }
+    if let Ok(p) = crate::nfscp::nfscp_c_path() {
+        if let Some(h) = sha256_file(&p) {
+            m.insert("nfscp:nfscp.c".into(), h);
+        }
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(h) = sha256_file(&exe) {
             m.insert("binary:a2-ephyra".into(), h);
@@ -2213,9 +2218,12 @@ fn run_nfscp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
                 Some(NfsFault::ReadCount { .. }) => "read_count".into(),
                 Some(NfsFault::ReaddirCycle) => "readdir_cycle".into(),
                 Some(NfsFault::ReaddirTrunc) => "readdir_trunc".into(),
+                Some(NfsFault::ReaddirNoEof) => "readdir_noeof".into(),
+                Some(NfsFault::ReaddirCap) => "readdir_cap".into(),
                 Some(NfsFault::Drop { .. }) => "drop".into(),
                 Some(NfsFault::MountErr { .. }) => "mount_err".into(),
             });
+            a.coverage.insert(format!("page_{}", case.readdir_page));
             a.coverage.insert(format!(
                 "bytes_{}",
                 match case.files.iter().map(|f| f.data.len()).sum::<usize>() {
@@ -2252,6 +2260,7 @@ fn run_nfscp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
             local: Vec::new(),
             files: vec![crate::case::NfsBlob { path: "A.TXT".into(), data: (0..600u32).map(|i| (i % 251) as u8).collect() }],
             fault: Some(NfsFault::Stale { proc: NfsProc::Read }),
+            readdir_page: 0,
             use_pmap: false,
         },
     );
@@ -2263,11 +2272,29 @@ fn run_nfscp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
             local: Vec::new(),
             files: vec![crate::case::NfsBlob { path: "A.TXT".into(), data: (0..600u32).map(|i| (i % 251) as u8).collect() }],
             fault: Some(NfsFault::ReadCount { count: 1 }),
+            readdir_page: 0,
+            use_pmap: false,
+        },
+    );
+    // The READDIR eof mutation witness (A2-1188): two entries read one
+    // per page; a client that ignores `eof` stops after the first entry.
+    stored.insert(
+        2,
+        NfsFlowCase {
+            cmd: NfsCmd::Ls,
+            path: String::new(),
+            local: Vec::new(),
+            files: vec![
+                crate::case::NfsBlob { path: "A.TXT".into(), data: Vec::new() },
+                crate::case::NfsBlob { path: "B.BIN".into(), data: Vec::new() },
+            ],
+            fault: None,
+            readdir_page: 1,
             use_pmap: false,
         },
     );
     let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
-    let (mut xid_kill, mut bounds_kill) = (false, false);
+    let (mut xid_kill, mut bounds_kill, mut noeof_kill) = (false, false, false);
     for c in &stored {
         kill.attempts += 1;
         if !xid_kill {
@@ -2290,11 +2317,21 @@ fn run_nfscp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
                 }
             }
         }
-        if xid_kill && bounds_kill {
+        if !noeof_kill {
+            if let Ok(r) = crate::nfscp::run_nfscp_flow(c, crate::nfscp::NfsMut::NoEof) {
+                if !r.passed {
+                    noeof_kill = true;
+                    if kill.signature.is_none() {
+                        kill.signature = r.failure_signature.clone();
+                    }
+                }
+            }
+        }
+        if xid_kill && bounds_kill && noeof_kill {
             break;
         }
     }
-    kill.killed = xid_kill && bounds_kill;
+    kill.killed = xid_kill && bounds_kill && noeof_kill;
     let replay = match stored.first() {
         Some(c) => match (
             crate::nfscp::run_nfscp_flow(c, crate::nfscp::NfsMut::Clean),

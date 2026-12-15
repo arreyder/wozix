@@ -17,10 +17,22 @@
 //! exact bytes, corrupted ones must fail closed with no hang and no
 //! UBSan report.
 //!
+//! A2-1188 (client A2-1182 `a95bdbc`): READDIR is paginated per RFC
+//! 1094 -- the mock returns at most `readdir_page` entries per reply and
+//! the `value_follows=0` terminator is followed by the bool `eof` word;
+//! the client carries the last entry's cookie into the next call and
+//! stops on `eof=1`. The slice pins the whole failure surface: a
+//! non-advancing cookie (`ReaddirCycle`), a page missing the `eof` word
+//! (`ReaddirNoEof`), an entry missing its cookie (`ReaddirTrunc`) and
+//! the 0x10000-page guard (`ReaddirCap`). Clean multi-page listings
+//! must take exactly `ceil(entries/page)` READDIR RPCs (`pages_ok`), so
+//! an `eof`-ignoring client cannot pass on a truncated first page.
+//!
 //! Named mutations patch a temp copy of the client: `Xid` drops the
 //! reply-xid check (a stale reply is accepted), `Bounds` drops the READ
-//! length check (a short data reply is copied past its payload). Both
-//! must fail and shrink to minimal witnesses.
+//! length check (a short data reply is copied past its payload) and
+//! `NoEof` ignores the READDIR `eof` word (a multi-page listing stops
+//! after the first page). All must fail and shrink to minimal witnesses.
 
 use crate::case::{NfsCmd, NfsFault, NfsFlowCase, NfsProc};
 use serde::{Deserialize, Serialize};
@@ -34,6 +46,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const NFS_TIMEOUT_MS: u64 = 8000;
+/// The READDIR page-guard case answers ~65k RPCs (client guard = 0x10000
+/// pages), so it gets its own watchdog.
+pub const NFS_CAP_TIMEOUT_MS: u64 = 60000;
 pub const NFSCP_IO: usize = 384;
 pub const NFSCP_FH: usize = 32;
 
@@ -71,6 +86,9 @@ pub enum NfsMut {
     Xid,
     /// `nfs_read` clamps a short count instead of failing closed.
     Bounds,
+    /// `nfs_readdir` ignores the RFC 1094 `eof` word and stops after the
+    /// first page (`*eof = 1`), so a multi-page listing is truncated.
+    NoEof,
 }
 
 fn build_dir() -> PathBuf {
@@ -94,6 +112,13 @@ fn patch_source(text: &str, mode: NfsMut) -> Result<String, String> {
             }
             Ok(text.replace(needle, "    if (count > plen - r.n) {\n        count = plen - r.n;\n    }"))
         }
+        NfsMut::NoEof => {
+            let needle = "*eof = done != 0;";
+            if text.matches(needle).count() != 1 {
+                return Err("readdir eof mutation site not unique".into());
+            }
+            Ok(text.replace(needle, "*eof = 1;"))
+        }
     }
 }
 
@@ -107,6 +132,7 @@ fn build_exe(mode: NfsMut) -> Result<PathBuf, String> {
         NfsMut::Clean => "clean",
         NfsMut::Xid => "xid",
         NfsMut::Bounds => "bounds",
+        NfsMut::NoEof => "noeof",
     };
     let csrc = dir.join(format!("nfscp-{tag}.c"));
     std::fs::write(&csrc, text).map_err(|e| format!("write {}: {e}", csrc.display()))?;
@@ -141,10 +167,12 @@ fn exe(mode: NfsMut) -> Result<&'static PathBuf, String> {
     static CLEAN: OnceLock<Result<PathBuf, String>> = OnceLock::new();
     static XID: OnceLock<Result<PathBuf, String>> = OnceLock::new();
     static BOUNDS: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    static NOEOF: OnceLock<Result<PathBuf, String>> = OnceLock::new();
     let cell = match mode {
         NfsMut::Clean => &CLEAN,
         NfsMut::Xid => &XID,
         NfsMut::Bounds => &BOUNDS,
+        NfsMut::NoEof => &NOEOF,
     };
     cell.get_or_init(|| build_exe(mode)).as_ref().map_err(|e| e.clone())
 }
@@ -236,6 +264,12 @@ struct ServerState {
     fault: Option<NfsFault>,
     fired: BTreeSet<u8>,
     drops: BTreeMap<u8, u8>,
+    /// READDIR entries per reply (0 = the whole directory), A2-1182.
+    page: u8,
+    /// One advancing entry per reply with `eof=0` forever (`ReaddirCap`).
+    cap: bool,
+    /// READDIR requests the mock has answered (pagination evidence).
+    readdir_calls: usize,
 }
 
 impl ServerState {
@@ -274,6 +308,9 @@ impl ServerState {
             fault: case.fault.clone(),
             fired: BTreeSet::new(),
             drops: BTreeMap::new(),
+            page: case.readdir_page,
+            cap: matches!(case.fault, Some(NfsFault::ReaddirCap)),
+            readdir_calls: 0,
         };
         st.intern(Ent::Dir(String::new()));
         st
@@ -322,6 +359,7 @@ enum Action {
     ReadCount(u32),
     Cycle,
     ReaddirTrunc,
+    ReaddirNoEof,
 }
 
 fn take_action(state: &mut ServerState, proc: NfsProc) -> Action {
@@ -396,6 +434,13 @@ fn take_action(state: &mut ServerState, proc: NfsProc) -> Action {
         NfsFault::ReaddirCycle if proc == NfsProc::Readdir => {
             if state.fired.insert(code) {
                 Action::Cycle
+            } else {
+                Action::Normal
+            }
+        }
+        NfsFault::ReaddirNoEof if proc == NfsProc::Readdir => {
+            if state.fired.insert(code) {
+                Action::ReaddirNoEof
             } else {
                 Action::Normal
             }
@@ -622,6 +667,9 @@ fn normal_reply(state: &mut ServerState, proc: NfsProc, xid: u32, args: &[u8]) -
                 return None;
             }
             let id = fh_id(&args[n..n + 4]);
+            n += NFSCP_FH;
+            let req_cookie = u32at(args, &mut n)?;
+            let _count = u32at(args, &mut n)?;
             let ent = state.fh.get(&id)?;
             let dir = match ent {
                 Ent::Dir(p) => p.clone(),
@@ -630,27 +678,60 @@ fn normal_reply(state: &mut ServerState, proc: NfsProc, xid: u32, args: &[u8]) -
                     return Some(v);
                 }
             };
-            let names = state.dirs.get(&dir).cloned().unwrap_or_default();
+            state.readdir_calls += 1;
             push_u32(&mut v, 0);
-            for (i, name) in names.iter().enumerate() {
+            if state.cap {
+                // One advancing entry per reply with eof=0 forever: the
+                // client's page guard must stop the stream (A2-1182
+                // readdir-cap).
+                push_u32(&mut v, 1);
+                push_u32(&mut v, req_cookie.wrapping_add(1));
+                push_opaque(&mut v, b"x");
+                push_u32(&mut v, req_cookie.wrapping_add(1));
+                push_u32(&mut v, 0);
+                push_u32(&mut v, 0);
+                return Some(v);
+            }
+            let names = state.dirs.get(&dir).cloned().unwrap_or_default();
+            let start = (req_cookie as usize).min(names.len());
+            let end = if state.page == 0 {
+                names.len()
+            } else {
+                (start + state.page as usize).min(names.len())
+            };
+            for i in start..end {
                 push_u32(&mut v, 1);
                 push_u32(&mut v, (i + 1) as u32);
-                push_opaque(&mut v, name.as_bytes());
+                push_opaque(&mut v, names[i].as_bytes());
                 push_u32(&mut v, (i + 1) as u32);
             }
             push_u32(&mut v, 0);
+            // RFC 1094 bool eof: the directory is done when this page
+            // reached the end (A2-1182).
+            push_u32(&mut v, if end >= names.len() { 1 } else { 0 });
         }
     }
     Some(v)
 }
 
-fn dir_first_name(state: &ServerState, args: &[u8]) -> Option<String> {
+fn dir_req(state: &ServerState, args: &[u8]) -> Option<(String, u32)> {
+    let mut n = 0usize;
     if args.len() < NFSCP_FH {
         return None;
     }
     let id = fh_id(&args[..4]);
+    n += NFSCP_FH;
+    let cookie = u32at(args, &mut n)?;
     match state.fh.get(&id)? {
-        Ent::Dir(p) => state.dirs.get(p)?.first().cloned(),
+        Ent::Dir(p) => {
+            let first = state
+                .dirs
+                .get(p)
+                .and_then(|d| d.first())
+                .cloned()
+                .unwrap_or_else(|| "A".into());
+            Some((first, cookie))
+        }
         Ent::File(_) => None,
     }
 }
@@ -702,17 +783,31 @@ fn handle_nfs(state: &mut ServerState, pkt: &[u8]) -> (Option<Vec<u8>>, Option<V
             (Some(r), None)
         }
         Action::Cycle => {
-            let first = dir_first_name(state, call.args).unwrap_or_else(|| "A".into());
+            let (first, cookie) = dir_req(state, call.args).unwrap_or_else(|| ("A".into(), 0));
             let mut r = reply_header(call.xid, 0, false);
             push_u32(&mut r, 0);
             push_u32(&mut r, 1);
-            push_u32(&mut r, 7);
+            push_u32(&mut r, cookie.wrapping_add(1));
             push_opaque(&mut r, first.as_bytes());
-            push_u32(&mut r, 7); // cookie repeats the request cookie -> no progress
+            push_u32(&mut r, cookie); // repeats the request cookie -> no progress
+            push_u32(&mut r, 0);
+            push_u32(&mut r, 0); // eof=0 promises another page
+            (Some(r), None)
+        }
+        Action::ReaddirNoEof => {
+            let (first, cookie) = dir_req(state, call.args).unwrap_or_else(|| ("A".into(), 0));
+            let mut r = reply_header(call.xid, 0, false);
+            push_u32(&mut r, 0);
+            push_u32(&mut r, 1);
+            push_u32(&mut r, cookie.wrapping_add(1));
+            push_opaque(&mut r, first.as_bytes());
+            push_u32(&mut r, cookie.wrapping_add(1));
+            push_u32(&mut r, 0);
+            // no RFC 1094 bool eof word (A2-1182 readdir-noeof)
             (Some(r), None)
         }
         Action::ReaddirTrunc => {
-            let first = dir_first_name(state, call.args).unwrap_or_else(|| "A".into());
+            let (first, _) = dir_req(state, call.args).unwrap_or_else(|| ("A".into(), 0));
             let mut r = reply_header(call.xid, 0, false);
             push_u32(&mut r, 0);
             push_u32(&mut r, 1);
@@ -850,6 +945,9 @@ impl Mock {
     fn put_content(&self, path: &str) -> Option<Vec<u8>> {
         self.state.lock().unwrap().files.get(path).cloned()
     }
+    fn readdir_calls(&self) -> usize {
+        self.state.lock().unwrap().readdir_calls
+    }
 }
 
 // ---- flow oracle -------------------------------------------------------
@@ -963,7 +1061,12 @@ impl FaultSim {
                     Ok(())
                 }
             }
-            NfsFault::ReaddirCycle | NfsFault::ReaddirTrunc if proc == NfsProc::Readdir => {
+            NfsFault::ReaddirCycle
+            | NfsFault::ReaddirTrunc
+            | NfsFault::ReaddirNoEof
+            | NfsFault::ReaddirCap
+                if proc == NfsProc::Readdir =>
+            {
                 if fires(self) {
                     Err(())
                 } else {
@@ -1034,11 +1137,24 @@ pub fn flow_expect(case: &NfsFlowCase) -> NfsExpect {
             if sim.call(NfsProc::Getattr).is_err() {
                 return fail(stdout, local);
             }
+            if matches!(case.fault, Some(NfsFault::ReaddirCap)) {
+                // The page guard stops after 0x10000 pages; every page
+                // writes its one advancing entry first (A2-1182
+                // readdir-cap).
+                let mut out = Vec::with_capacity(0x10001usize * 2);
+                for _ in 0..=0x10000u32 {
+                    out.extend_from_slice(b"x\n");
+                }
+                return fail(out, local);
+            }
             if sim.call(NfsProc::Readdir).is_err() {
-                // A complete first entry followed by an unterminated list
-                // (cycle/truncation-after-cookie) is written before the
-                // failure; other malformed replies fail before any write.
-                if matches!(case.fault, Some(NfsFault::ReaddirCycle)) {
+                // A page whose first entry is complete (non-advancing
+                // cookie, missing eof word) is written before the failure;
+                // a truncated entry (missing cookie) fails before any write.
+                if matches!(
+                    case.fault,
+                    Some(NfsFault::ReaddirCycle) | Some(NfsFault::ReaddirNoEof)
+                ) {
                     if let Some(first) = dir_entries(case, &case.path).first() {
                         stdout.extend_from_slice(first.as_bytes());
                         stdout.push(b'\n');
@@ -1201,6 +1317,9 @@ pub struct NfsChecks {
     pub rc_ok: bool,
     pub stdout_ok: bool,
     pub effect_ok: bool,
+    /// READDIR pagination proof: a clean multi-page listing must take
+    /// exactly `ceil(entries / page)` READDIR RPCs (A2-1182).
+    pub pages_ok: bool,
     pub replay_identical: bool,
 }
 
@@ -1212,6 +1331,8 @@ pub struct NfsResult {
     pub rc: i32,
     pub rc_expected: i32,
     pub stdout_len: usize,
+    /// READDIR RPCs the mock answered (pagination evidence, A2-1188).
+    pub readdir_calls: usize,
 }
 
 struct RunOut {
@@ -1221,7 +1342,13 @@ struct RunOut {
     timed_out: bool,
 }
 
-fn run_client(exe: &Path, dir: &Path, args: &[String], pmap: Option<u16>) -> Result<RunOut, String> {
+fn run_client(
+    exe: &Path,
+    dir: &Path,
+    args: &[String],
+    pmap: Option<u16>,
+    timeout_ms: u64,
+) -> Result<RunOut, String> {
     let mut cmd = Command::new(exe);
     cmd.args(args)
         .current_dir(dir)
@@ -1249,7 +1376,7 @@ fn run_client(exe: &Path, dir: &Path, args: &[String], pmap: Option<u16>) -> Res
         match child.try_wait().map_err(|e| format!("wait: {e}"))? {
             Some(st) => break Some(st),
             None => {
-                if start.elapsed() > Duration::from_millis(NFS_TIMEOUT_MS) {
+                if start.elapsed() > Duration::from_millis(timeout_ms) {
                     let _ = child.kill();
                     let _ = child.wait();
                     break None;
@@ -1282,9 +1409,10 @@ struct OneRun {
     get_file: Vec<u8>,
     put_file: Vec<u8>,
     put_seen: bool,
+    readdir_calls: usize,
 }
 
-fn one_run(exe: &Path, case: &NfsFlowCase) -> Result<OneRun, String> {
+fn one_run(exe: &Path, case: &NfsFlowCase, timeout_ms: u64) -> Result<OneRun, String> {
     let dir = run_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     std::fs::write(dir.join("local.bin"), &case.local).map_err(|e| format!("write local: {e}"))?;
@@ -1325,7 +1453,7 @@ fn one_run(exe: &Path, case: &NfsFlowCase) -> Result<OneRun, String> {
             args.push(case.path.clone());
         }
     }
-    let out = run_client(exe, &dir, &args, pmap);
+    let out = run_client(exe, &dir, &args, pmap, timeout_ms);
     if std::env::var_os("A2E_NFSCP_DEBUG").is_some() {
         if let Ok(o) = &out {
             eprintln!(
@@ -1339,32 +1467,62 @@ fn one_run(exe: &Path, case: &NfsFlowCase) -> Result<OneRun, String> {
         }
     }
     let put_file = mock.put_content(&case.path);
+    let readdir_calls = mock.readdir_calls();
     mock.stop();
     let get_file = std::fs::read(dir.join("out.bin")).unwrap_or_default();
     let _ = std::fs::remove_dir_all(&dir);
     let out = out?;
-    Ok(OneRun { out, get_file, put_file: put_file.unwrap_or_default(), put_seen: true })
+    Ok(OneRun { out, get_file, put_file: put_file.unwrap_or_default(), put_seen: true, readdir_calls })
 }
 
 /// Differential run: real `nfscp` against the mock server vs the flow oracle.
 pub fn run_nfscp_flow(case: &NfsFlowCase, mode: NfsMut) -> Result<NfsResult, String> {
+    run_nfscp_flow_timeout(case, mode, NFS_TIMEOUT_MS)
+}
+
+/// Number of READDIR RPCs a **clean** listing must take (`None` when the
+/// case carries a fault: retransmits make the count fault-specific).
+fn expected_clean_readdir_calls(case: &NfsFlowCase) -> Option<usize> {
+    if case.cmd != NfsCmd::Ls || case.fault.is_some() {
+        return None;
+    }
+    let n = dir_entries(case, &case.path).len();
+    Some(if n == 0 || case.readdir_page == 0 {
+        1
+    } else {
+        n.div_ceil(case.readdir_page as usize)
+    })
+}
+
+/// `run_nfscp_flow` with an explicit per-run watchdog (the READDIR page
+/// guard case answers ~65k RPCs, so it gets its own budget).
+pub fn run_nfscp_flow_timeout(
+    case: &NfsFlowCase,
+    mode: NfsMut,
+    timeout_ms: u64,
+) -> Result<NfsResult, String> {
     if !case.in_support() {
         return Err("nfscp flow case out of support".into());
     }
     let exe = exe(mode)?;
     let expect = flow_expect(case);
-    let a = one_run(exe, case)?;
-    let b = one_run(exe, case)?;
+    let a = one_run(exe, case, timeout_ms)?;
+    let b = one_run(exe, case, timeout_ms)?;
 
     let replay_identical = a.out.rc == b.out.rc
         && a.out.stdout == b.out.stdout
         && a.get_file == b.get_file
         && a.put_file == b.put_file
-        && a.out.timed_out == b.out.timed_out;
+        && a.out.timed_out == b.out.timed_out
+        && a.readdir_calls == b.readdir_calls;
     let effect_ok = match case.cmd {
         NfsCmd::Get => a.get_file == expect.get_file.clone().unwrap_or_default(),
         NfsCmd::Put => a.put_seen && a.put_file == expect.put_file.clone().unwrap_or_default(),
         _ => true,
+    };
+    let pages_ok = match expected_clean_readdir_calls(case) {
+        Some(k) => a.readdir_calls == k,
+        None => true,
     };
     let checks = NfsChecks {
         no_timeout: !a.out.timed_out && !b.out.timed_out,
@@ -1372,14 +1530,16 @@ pub fn run_nfscp_flow(case: &NfsFlowCase, mode: NfsMut) -> Result<NfsResult, Str
         rc_ok: a.out.rc == expect.rc,
         stdout_ok: a.out.stdout == expect.stdout,
         effect_ok,
+        pages_ok,
         replay_identical,
     };
-    let order: [(&'static str, bool); 6] = [
+    let order: [(&'static str, bool); 7] = [
         ("timeout", checks.no_timeout),
         ("sanitizer", checks.no_sanitizer),
         ("rc", checks.rc_ok),
         ("stdout", checks.stdout_ok),
         ("effect", checks.effect_ok),
+        ("pages", checks.pages_ok),
         ("replay", checks.replay_identical),
     ];
     let sig = order.iter().find(|(_, ok)| !*ok).map(|(n, _)| format!("nfscp:{n}"));
@@ -1390,11 +1550,14 @@ pub fn run_nfscp_flow(case: &NfsFlowCase, mode: NfsMut) -> Result<NfsResult, Str
         rc: a.out.rc,
         rc_expected: expect.rc,
         stdout_len: a.out.stdout.len(),
+        readdir_calls: a.readdir_calls,
     })
 }
 
 /// `find_failure` adapter: `mutate = true` selects the primary mutation
-/// (dropped xid check).
+/// (A2-1188: the READDIR `eof` word is ignored, so a multi-page listing
+/// stops after the first page; A2-1178's `Xid`/`Bounds` stay available
+/// as named mutations).
 pub fn run_nfscp_flow_clean(case: &NfsFlowCase, mutate: bool) -> Result<NfsResult, String> {
-    run_nfscp_flow(case, if mutate { NfsMut::Xid } else { NfsMut::Clean })
+    run_nfscp_flow(case, if mutate { NfsMut::NoEof } else { NfsMut::Clean })
 }
