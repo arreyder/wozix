@@ -8,5 +8,6 @@ pub mod case;
 pub mod diff;
 pub mod driver;
 pub mod oracle;
+pub mod net;
 pub mod proc;
 pub mod vfs;

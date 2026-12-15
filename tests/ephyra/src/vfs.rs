@@ -418,7 +418,7 @@ fn inode_file_bytes(img: &[u8], _p: &Parsed, ino: &ImageInode) -> Result<Vec<u8>
 
 fn collect_ref_zones(img: &[u8], p: &Parsed, live: &BTreeSet<u16>) -> Result<BTreeSet<u32>, String> {
     let mut refs = BTreeSet::new();
-    let mut add = |z: u32, refs: &mut BTreeSet<u32>| -> Result<(), String> {
+    let add = |z: u32, refs: &mut BTreeSet<u32>| -> Result<(), String> {
         if z == 0 {
             return Ok(());
         }

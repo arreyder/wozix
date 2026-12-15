@@ -165,3 +165,12 @@ pub fn assert_vfs_case(case: &crate::case::VfsCase, mutate: bool) {
     require(r.checks.contents_ok, "vfs:contents", "file contents != model");
     require(r.checks.fsck_ok, "vfs:fsck", "fsck.minix -f -n failed");
 }
+
+/// Net/SLIP oracle (A2-1096): encoder bytes first (so the mutated
+/// escape reports `net:encode_mismatch`), then rx events/counters.
+pub fn assert_net_case(case: &crate::case::NetCase, mutate: bool) {
+    let r = crate::net::run_net(case, mutate).expect("net harness run");
+    require(r.checks.encode_ok, "net:encode_mismatch", "slip_encode output != model encoder");
+    require(r.checks.rx_events_ok, "net:rx_event", "receiver events != model receiver");
+    require(r.checks.counters_ok, "net:state_counters", "receiver counters != model counters");
+}

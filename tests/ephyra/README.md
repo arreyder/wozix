@@ -1,4 +1,4 @@
-# tests/ephyra — ROCK-P1a/P1b/P2a/P2b/P2c adapter (opt-in, HOST-only)
+# tests/ephyra — ROCK-P1a/P1b/P2a/P2b/P2c/P2d adapter (opt-in, HOST-only)
 
 Isolated Ephyra workspace driving the deterministic `a2emu65` simulator over
 COPYIN/COPYOUT + LSEG2/LC-bank cases. This directory is **not** referenced by
@@ -42,6 +42,8 @@ CARGO_BUILD_JOBS=6 cargo run -- proccase <proccase.json> [--mutate]  # #10 FD se
 CARGO_BUILD_JOBS=6 cargo run -- propreplay <proccase.json> [--mutate] # two identical FD sequence runs or exit 1
 CARGO_BUILD_JOBS=6 cargo run -- vfscase <vfscase.json> [--mutate]  # #9 Minix VFS case (A2-1095)
 CARGO_BUILD_JOBS=6 cargo run -- vfsreplay <vfscase.json> [--mutate] # two identical VFS runs or exit 1
+CARGO_BUILD_JOBS=6 cargo run -- netcase <netcase.json> [--mutate]  # #8 SLIP case (A2-1096)
+CARGO_BUILD_JOBS=6 cargo run -- netreplay <netcase.json> [--mutate] # two identical SLIP runs or exit 1
 ```
 
 Run `cargo test` under a hard memory cap, e.g. `ulimit -v 4194304`
@@ -110,3 +112,12 @@ Knobs: `A2E_TIMEOUT_MS` (per-case driver timeout, default 2000), `A2_ROOT`
   must fail `vfs:zmap_inconsistent` only, shrink to <=1 op, replay
   byte-identically, and pass unmutated. `A2E_DEBUG=1` dumps checker
   walk state.
+- Net slice (`tests/net_slice.rs`, ROCK-P2d `#8`): generated SLIP wire
+  segments (good/corrupt/truncated/raw/oversize frames) against
+  production `slip_crc.c` (host-gcc build), checked against a Rust
+  port of the encoder and the `slip_rx_byte` receiver (exact event
+  stream + frames/crc_errors/oversize/resyncs counters). Mutation
+  control stops escaping the $16 credit byte in a temp copy; it must
+  fail `net:encode_mismatch` only (rx uses the clean build), shrink
+  to one $16-bearing frame, replay byte-identically, and pass
+  unmutated.

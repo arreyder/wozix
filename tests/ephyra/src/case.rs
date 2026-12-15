@@ -831,7 +831,7 @@ impl VfsModel {
                     .filter(|k| k.as_str() == op.path.as_str() || k.starts_with(&old_prefix))
                     .map(|k| (k.clone(), format!("{}{}", op.path2, &k[op.path.len()..])))
                     .collect();
-                let mut taken: Vec<(String, VfsNode)> = moves
+                let taken: Vec<(String, VfsNode)> = moves
                     .iter()
                     .map(|(o, _)| (o.clone(), self.tree.remove(o).unwrap()))
                     .collect();
@@ -993,7 +993,7 @@ fn shrink_vfs(c: &VfsCase, visitor: &mut dyn FnMut(VfsCase) -> ControlFlow<()>) 
         try_visit(VfsCase { ops, cut }, visitor)?;
     }
     for i in 0..c.ops.len() {
-        let simp = |mut ops: Vec<VfsOp>| {
+        let simp = |ops: Vec<VfsOp>| {
             let _ = &ops[i];
             VfsCase { ops, ..c.clone() }
         };
@@ -1065,4 +1065,231 @@ fn mutate_vfs(c: &VfsCase, g: &mut Source) -> VfsCase {
 /// Generator for the VFS slice, shrinker/mutator attached.
 pub fn vfs_gen() -> impl ephyra::Gen<Value = VfsCase> {
     gen_vfs.with_shrink(shrink_vfs).with_mutate(mutate_vfs).boxed()
+}
+
+/// One wire segment in a SLIP sequence case (A2-1096, ROCK-P2d `#8`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum Seg {
+    /// Correctly encoded frame.
+    Frame { ty: u8, body: Vec<u8> },
+    /// Encoded frame with one wire byte XORed at `flip_at`.
+    Corrupt { ty: u8, body: Vec<u8>, flip_at: usize, xor: u8 },
+    /// First `keep` wire bytes of an encoded frame (truncated).
+    Truncated { ty: u8, body: Vec<u8>, keep: usize },
+    /// Raw wire bytes (garbage, stray FLAG/ESC, partial frames).
+    Raw(Vec<u8>),
+    /// FLAG + 600 plain bytes + FLAG (receiver overflow path).
+    Oversize,
+}
+
+impl Seg {
+    pub fn size(&self) -> u64 {
+        match self {
+            Seg::Frame { body, .. } | Seg::Truncated { body, .. } => 100 + body.len() as u64,
+            Seg::Corrupt { body, .. } => 120 + body.len() as u64,
+            Seg::Raw(b) => b.len() as u64,
+            Seg::Oversize => 50,
+        }
+    }
+    pub fn frame_parts(&self) -> Option<(u8, &[u8])> {
+        match self {
+            Seg::Frame { ty, body } | Seg::Corrupt { ty, body, .. } | Seg::Truncated { ty, body, .. } => {
+                Some((*ty, body))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Net/SLIP sequence case.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetCase {
+    pub segs: Vec<Seg>,
+}
+
+pub const NET_MAX_SEGS: usize = 6;
+
+impl NetCase {
+    pub fn in_support(&self) -> bool {
+        self.segs.len() <= NET_MAX_SEGS
+            && self.segs.iter().all(|s| match s {
+                Seg::Frame { body, .. } | Seg::Corrupt { body, .. } | Seg::Truncated { body, .. } => {
+                    body.len() <= 600
+                }
+                Seg::Raw(b) => b.len() <= 64,
+                Seg::Oversize => true,
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.segs.len() as u64 * 1000 + self.segs.iter().map(|s| s.size()).sum::<u64>()
+    }
+}
+
+const NET_BYTES: &[u8] = &[0x00, 0x11, 0x13, 0x16, 0x41, 0x7D, 0x7E, 0xFF, 0x42];
+
+fn gen_net_body(g: &mut Source) -> Vec<u8> {
+    let len = if g.bool_with(0.35) {
+        *g.pick(&[0usize, 1, 2, 3, 16, 100, 572, 573, 574, 600])
+    } else {
+        g.int(0usize..=64)
+    };
+    (0..len)
+        .map(|_| {
+            if g.bool_with(0.5) {
+                g.int(0u8..=255)
+            } else {
+                *g.pick(NET_BYTES)
+            }
+        })
+        .collect()
+}
+
+fn gen_seg(g: &mut Source) -> Seg {
+    match g.int(0u8..=4) {
+        0 => Seg::Frame { ty: g.int(0u8..=255), body: gen_net_body(g) },
+        1 => Seg::Corrupt {
+            ty: g.int(0u8..=255),
+            body: gen_net_body(g),
+            flip_at: g.int(0usize..=8),
+            xor: if g.bool_with(0.5) { 0xFF } else { g.int(1u8..=255) },
+        },
+        2 => Seg::Truncated {
+            ty: g.int(0u8..=255),
+            body: gen_net_body(g),
+            keep: g.int(0usize..=20),
+        },
+        3 => {
+            let n = g.int(0usize..=20);
+            Seg::Raw(
+                (0..n)
+                    .map(|_| {
+                        if g.bool_with(0.6) {
+                            *g.pick(NET_BYTES)
+                        } else {
+                            g.int(0u8..=255)
+                        }
+                    })
+                    .collect(),
+            )
+        }
+        _ => Seg::Oversize,
+    }
+}
+
+fn gen_net(g: &mut Source) -> NetCase {
+    let n = if g.bool_with(0.3) {
+        *g.pick(&[0usize, 1, 2, 3, 6])
+    } else {
+        g.int(0usize..=NET_MAX_SEGS)
+    };
+    NetCase { segs: (0..n).map(|_| gen_seg(g)).collect() }
+}
+
+/// One-step shrinker only (see `shrink_case`): seg removals and
+/// single-field simplifications (body prefixes incl. a lone $16 byte,
+/// flip/keep to 0, raw truncation).
+fn shrink_net(c: &NetCase, visitor: &mut dyn FnMut(NetCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: NetCase, visitor: &mut dyn FnMut(NetCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.segs.len() {
+        let mut segs = c.segs.clone();
+        segs.remove(i);
+        try_visit(NetCase { segs }, visitor)?;
+    }
+    for i in 0..c.segs.len() {
+        let with = |segs: Vec<Seg>| NetCase { segs };
+        let simp_body = |body: &Vec<u8>| -> Vec<Vec<u8>> {
+            let mut out = vec![vec![], vec![0x16]];
+            if !body.is_empty() {
+                out.push(body[..1].to_vec());
+                out.push(body[..body.len() / 2].to_vec());
+                out.push(body[..body.len() - 1].to_vec());
+            }
+            out.retain(|b| b.len() < body.len());
+            out.sort();
+            out.dedup();
+            out
+        };
+        match &c.segs[i] {
+            Seg::Frame { ty, body } => {
+                for b in simp_body(body) {
+                    let mut segs = c.segs.clone();
+                    segs[i] = Seg::Frame { ty: *ty, body: b };
+                    try_visit(with(segs), visitor)?;
+                }
+            }
+            Seg::Corrupt { ty, body, flip_at, xor } => {
+                for b in simp_body(body) {
+                    let mut segs = c.segs.clone();
+                    segs[i] = Seg::Corrupt { ty: *ty, body: b, flip_at: *flip_at, xor: *xor };
+                    try_visit(with(segs), visitor)?;
+                }
+                if *flip_at != 0 {
+                    let mut segs = c.segs.clone();
+                    segs[i] = Seg::Corrupt { ty: *ty, body: body.clone(), flip_at: 0, xor: *xor };
+                    try_visit(with(segs), visitor)?;
+                }
+            }
+            Seg::Truncated { ty, body, keep } => {
+                for b in simp_body(body) {
+                    let mut segs = c.segs.clone();
+                    segs[i] = Seg::Truncated { ty: *ty, body: b, keep: *keep };
+                    try_visit(with(segs), visitor)?;
+                }
+                if *keep != 0 {
+                    let mut segs = c.segs.clone();
+                    segs[i] = Seg::Truncated { ty: *ty, body: body.clone(), keep: 0 };
+                    try_visit(with(segs), visitor)?;
+                }
+            }
+            Seg::Raw(b) => {
+                if !b.is_empty() {
+                    let mut segs = c.segs.clone();
+                    segs[i] = Seg::Raw(b[..b.len() - 1].to_vec());
+                    try_visit(with(segs), visitor)?;
+                }
+            }
+            Seg::Oversize => {}
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_net(c: &NetCase, g: &mut Source) -> NetCase {
+    let mut m = c.clone();
+    match g.int(0u8..=3) {
+        0 if !m.segs.is_empty() => {
+            let i = g.int(0usize..m.segs.len());
+            m.segs[i] = gen_seg(g);
+        }
+        1 => {
+            if m.segs.len() < NET_MAX_SEGS {
+                let at = g.int(0usize..=m.segs.len());
+                m.segs.insert(at, gen_seg(g));
+            }
+        }
+        2 => {
+            if m.segs.len() > 1 {
+                let i = g.int(0usize..m.segs.len());
+                m.segs.remove(i);
+            }
+        }
+        _ => {
+            if !m.segs.is_empty() {
+                let i = g.int(0usize..m.segs.len());
+                m.segs[i] = gen_seg(g);
+            }
+        }
+    }
+    m
+}
+
+/// Generator for the net/SLIP slice, shrinker/mutator attached.
+pub fn net_gen() -> impl ephyra::Gen<Value = NetCase> {
+    gen_net.with_shrink(shrink_net).with_mutate(mutate_net).boxed()
 }

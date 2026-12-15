@@ -7,6 +7,8 @@
 //! a2-ephyra case   <case.json> [--mutate]
 //! a2-ephyra b1case <case.json> [--mutate]        (Bank-1 slice, A2-1092)
 //! a2-ephyra b1replay <case.json> [--mutate]      (two identical runs or exit 1)
+//! a2-ephyra netcase <case.json> [--mutate]     (#8 SLIP case, A2-1096)
+//! a2-ephyra netreplay <case.json> [--mutate]   (two identical SLIP runs or exit 1)
 //! a2-ephyra diffcase <case.json> [--mutate]    (#6 differential CRC, A2-1093; case = {"data":[...]})
 //! a2-ephyra diffreplay <case.json> [--mutate]  (two identical differential runs or exit 1)
 //! a2-ephyra proccase <case.json> [--mutate]    (#10 FD sequence case, A2-1094)
@@ -14,7 +16,8 @@
 //! ```
 
 use a2_ephyra_adapter::bank1::run_b1;
-use a2_ephyra_adapter::case::{B1Case, CopyCase, DiffCase, Direction, ProcCase, VfsCase, copy_gen};
+use a2_ephyra_adapter::case::{B1Case, CopyCase, DiffCase, Direction, NetCase, ProcCase, VfsCase, copy_gen};
+use a2_ephyra_adapter::net::run_net;
 use a2_ephyra_adapter::vfs::run_vfs;
 use a2_ephyra_adapter::proc::run_proc;
 use a2_ephyra_adapter::diff::run_diff;
@@ -43,6 +46,8 @@ fn main() {
         "propreplay" => cmd_proc(&args, true),
         "vfscase" => cmd_vfs(&args, false),
         "vfsreplay" => cmd_vfs(&args, true),
+        "netcase" => cmd_net(&args, false),
+        "netreplay" => cmd_net(&args, true),
         other => {
             eprintln!("unknown command {other:?} (expected run|replay|case)");
             2
@@ -415,6 +420,66 @@ fn cmd_vfs(args: &[String], replay: bool) -> i32 {
             }
             _ => {
                 eprintln!("vfs replay divergence");
+                1
+            }
+        },
+    }
+}
+
+fn cmd_net(args: &[String], replay: bool) -> i32 {
+    let Some(path) = args.get(1) else {
+        eprintln!("usage: a2-ephyra netcase <case.json> [--mutate]");
+        return 2;
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("read {path}: {e}");
+            return 2;
+        }
+    };
+    let case: NetCase = match serde_json::from_str(&text) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("parse {path}: {e}");
+            return 2;
+        }
+    };
+    let mutate = args.iter().any(|a| a == "--mutate");
+    let one = |case: &NetCase| match run_net(case, mutate) {
+        Ok(res) => {
+            let mut v = serde_json::to_value(&res).expect("net result serializes");
+            v["case"] = serde_json::to_value(case).expect("net case serializes");
+            v["mutated"] = serde_json::Value::Bool(mutate);
+            v["artifacts"] = serde_json::to_value(a2_ephyra_adapter::net::net_artifact_map())
+                .expect("artifact map serializes");
+            println!("{v}");
+            Some(res)
+        }
+        Err(e) => {
+            eprintln!("driver error: {e}");
+            None
+        }
+    };
+    match one(&case) {
+        None => 1,
+        Some(first) if !replay => {
+            if first.passed { 0 } else { 1 }
+        }
+        Some(first) => match one(&case) {
+            Some(second)
+                if second.passed == first.passed
+                    && second.failure_signature == first.failure_signature
+                    && second.wire_len == first.wire_len
+                    && second.frames == first.frames
+                    && second.crc_errors == first.crc_errors
+                    && second.oversize == first.oversize
+                    && second.resyncs == first.resyncs =>
+            {
+                0
+            }
+            _ => {
+                eprintln!("net replay divergence");
                 1
             }
         },
