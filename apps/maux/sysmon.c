@@ -20,6 +20,7 @@
 #include <maux.h>
 
 #include "sysmon_common.h"
+#include "tui_diff.h"
 
 #define BAR_W 40
 #define SCHED_FULL 120          /* switches/sec that fills the sched bar */
@@ -45,7 +46,7 @@ static void render(const struct maux_kstat_sys *a, const struct maux_kstat_sys *
     unsigned long idle0 = a->idle_ticks, tot0 = a->ticks;
     unsigned long idle1 = b->idle_ticks, tot1 = b->ticks;
     unsigned long busy, tot, sw;
-    char bar[BAR_W + 1], up[16], line[80];
+    char bar[BAR_W + 1], up[16];
     int cpu, sched, mem;
 
     tot = tot1 > tot0 ? tot1 - tot0 : 1;
@@ -62,25 +63,33 @@ static void render(const struct maux_kstat_sys *a, const struct maux_kstat_sys *
 
     sysmon_uptime(b->ticks, up, sizeof up);
 
-    printf("\033[%d;%dH", row + 1, col + 1);
-    sysmon_bar(cpu, BAR_W, bar);
-    snprintf(line, sizeof line, "CPU  [%s] %3d%%", bar, cpu);
-    printf("%-72s\n", line);
+    /* A2-1082: format all four rows, then emit only rows whose content (or
+     * the dashboard origin, via tui_diff_begin) changed since the last
+     * frame. An identical frame at the same origin emits 0 bytes; the
+     * %-72s padding still overwrites residue on emitted rows. */
+    {
+        static char rows[4][80];
+        static tui_diff_t diff;
+        int r;
 
-    printf("\033[%d;%dH", row + 2, col + 1);
-    sysmon_bar(sched, BAR_W, bar);
-    snprintf(line, sizeof line, "SCHED[%s] %3lu/s", bar, sw);
-    printf("%-72s\n", line);
+        sysmon_bar(cpu, BAR_W, bar);
+        snprintf(rows[0], sizeof rows[0], "CPU  [%s] %3d%%", bar, cpu);
+        sysmon_bar(sched, BAR_W, bar);
+        snprintf(rows[1], sizeof rows[1], "SCHED[%s] %3lu/s", bar, sw);
+        sysmon_bar(mem, BAR_W, bar);
+        snprintf(rows[2], sizeof rows[2], "MEM  [%s] %d/%d banks (%d KiB free)",
+            bar, b->banks_total - b->banks_free, b->banks_total, (int)b->banks_free * 64);
+        snprintf(rows[3], sizeof rows[3], "PROCS %d   UPTIME %s   (any key exits)", nproc, up);
 
-    printf("\033[%d;%dH", row + 3, col + 1);
-    sysmon_bar(mem, BAR_W, bar);
-    snprintf(line, sizeof line, "MEM  [%s] %d/%d banks (%d KiB free)",
-        bar, b->banks_total - b->banks_free, b->banks_total, (int)b->banks_free * 64);
-    printf("%-72s\n", line);
-
-    printf("\033[%d;%dH", row + 4, col + 1);
-    snprintf(line, sizeof line, "PROCS %d   UPTIME %s   (any key exits)", nproc, up);
-    printf("%-72s\n", line);
+        tui_diff_begin(&diff, row, col);
+        for (r = 0; r < 4; ++r) {
+            if (!tui_diff_take(&diff, r, rows[r]))
+                continue;
+            printf("\033[%d;%dH", row + r + 1, col + 1);
+            printf("%-72s", rows[r]);
+        }
+        (void)tui_diff_end(&diff, 4);
+    }
     fflush(stdout);
 }
 
