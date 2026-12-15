@@ -1,0 +1,35 @@
+From 508349db06de852a823dd552c02ae0429d92a8c7 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Tue, 15 Dec 2026 17:38:40 -0600
+Subject: [PATCH] A2-1205: document FD_COL_INDEX encoding at FD_COLS (comment
+ only)
+
+No emitted bytes change: 6 comment lines in inc/direct.equ
+spelling out index+carry -> (pid, fd) for FD_COL_INDEX
+(procfd.s), per A2-1198 capability feedback.
+---
+ inc/direct.equ | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/inc/direct.equ b/inc/direct.equ
+index 097b36b..4f67a1d 100644
+--- a/inc/direct.equ
++++ b/inc/direct.equ
+@@ -3,6 +3,14 @@
+ DV_REBOOT   equ   $101C     ;resident glue: reboot through the card
+ DV_BOOTMSG  equ   $A803     ;__init: print the boot messages
+ FD_COLS     equ   $B400     ;aux bank 0, eight columns at a 64-byte stride
++                              ;A2-1198: FD_COL_INDEX encoding (procfd.s):
++                              ;index = pid | ((fd&1)<<6) | ((fd&2)<<5)
++                              ;(pid < 64 straight in bits 0-5), and the
++                              ;carry-out (= fd bit2) selects the upper
++                              ;page FD_COLS+$100 vs FD_COLS+$000 in
++                              ;FD_COL_READ / PRC_SET_FDOBJ. Inverse:
++                              ;pid = index & $3F, fd = (index>>6)&1 |
++                              ;((index>>5)&2) | (carry<<2).
+ FD_COL_READ equ   $E0AC     ;common LC, before the socket mailbox
+ COPYIN_LC   equ   $E000     ;A2-909: COPYIN_ENTRY's long copy, in the card
+                               ;(os/maux/direct/copyin.s; __init puts it there)
+-- 
+2.53.0
+
