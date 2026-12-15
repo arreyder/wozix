@@ -98,6 +98,11 @@ echo "== host-scripts: a2trace symbol binding (A2-1068) =="
 python3 -I -B scripts/test_a2trace_sym.py
 echo "== host-scripts: remote static-repo pkg (A2-1076) =="
 bash scripts/test-pkg-remote.sh
+echo "== host-scripts: TUI dirty-row cache (A2-1082) =="
+gcc -O1 -fsanitize=address,undefined -I apps/maux -o build/tui-diff-host-test apps/maux/tui_diff_host_test.c
+build/tui-diff-host-test
+echo "== host-scripts: 24/7 daemons (A2-1083) =="
+bash scripts/test-maux-inetd.sh --stage-only
 echo "== host-scripts: bench-media suites =="
 python3 -I -B scripts/test_check_bench_media.py
 echo "== host-scripts: a2pxe suites =="
