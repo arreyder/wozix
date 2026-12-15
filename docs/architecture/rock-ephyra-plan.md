@@ -1,0 +1,218 @@
+# ROCK-P0 — Ephyra upstream pin, harness inventory, and vertical-slice plan
+
+- **Task:** `A2-1088` (ROCK-P0, `wozix-maintainer/apple2-lab#4`), Agent 5, HOST read-only audit + this plan doc only.
+- **Base:** `eb0db9fb8f50ef709364b52ad1580edca379c04b` (MAME-qualified `a2-1065`). This document changes no production code, no guest bytes, and no default HOST gate.
+- **Mode:** 0 MAME runs, 0 Docker containers, no `/dev/ttyUSB0`, no toolchain installs in this task. Follow-ups (`ROCK-P1`+) need their own assignments; nothing here authorizes a push, tag, or canonical edit.
+
+Ephyra is a Rust property-based testing library from Datadog Labs. A test author writes a generator, a support predicate, a shrinker, and a mutator as ordinary code. The library verifies each of those parts, shrinks a failure while keeping the same failure signature, and replays a failure from its seed and iteration. This plan adapts that model to the lab's existing deterministic host simulator, so a future vertical slice can search kernel-input space without booting an emulator.
+
+## 1. Upstream pin and toolchain spec
+
+| Field | Value (observed 2026-12-15) |
+|---|---|
+| Repository | `https://github.com/datadog-labs/ephyra` |
+| Pinned commit | `d39a4cfd46596fa921cd5526084b44ca78187368` (`HEAD` of `main` at audit time; merge of PR #155, 2026-12-08) |
+| License | MIT, Copyright (c) 2026 Datadog, Inc. (`LICENSE`); third-party inventory in `LICENSE-3rdparty.csv` |
+| Workspace | `resolver = "2"`, `members = ["crates/*"]`, excludes `examples/locate-demo`, `case-studies/*`, and vendored checkouts (`turso`, `cedar`, `bbtree`, `sqlparser`) |
+| Crates | `ephyra` (library, v0.0.1), `ephyra-macros` (proc-macros: `#[ephyra::test]`, `#[derive(Arbitrary)]`, `#[ephyra::shrinker]`, `#[ephyra::generator]`), `ephyra-cli` (binary `ephyra`: `guide`, `check`, `test`, `visualize`), `ephyra-datadog` (optional DogStatsD sink; not used by the lab plan) |
+| Minimum Rust | `rust-version = "1.88"` (`[workspace.package]`), inherited by every crate via `rust-version.workspace = true` |
+| Toolchain file | `rust-toolchain.toml`: `channel = "stable"` (no pinned minor version upstream) |
+| Lockfile | Upstream `Cargo.lock` present (124 `[[package]]` entries); the lab pin must commit its own lock (see §3) |
+| Library features | `default = ["json", "derive"]`; `json` gives JSON reports, config files, and the `.ephyra/regressions/*.jsonl` store; `derive` gives the macros; optional `coverage` needs `-C instrument-coverage` and is out of scope for P1 |
+| Host toolchain observed | `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0` under `~/.cargo/bin` (not on the default `PATH` in a fresh shell; prepend `~/.cargo/bin` or source `~/.cargo/env`). This corrects the assignment note that `rustc`/`cargo` are not yet installed: they are installed, only `PATH` misses them |
+
+Pin command for the follow-up task (recorded here, not run as a lab change in P0):
+
+```bash
+git clone https://github.com/datadog-labs/ephyra.git tests/ephyra/vendor-src  # or a git dependency
+git -C tests/ephyra/vendor-src checkout d39a4cfd46596fa921cd5526084b44ca78187368
+```
+
+Prefer a `git` dependency pinned to that full SHA in `tests/ephyra/Cargo.toml` (`ephyra = { git = "https://github.com/datadog-labs/ephyra", rev = "d39a4cf..." }`) over a vendored checkout, so `cargo` records the pin in `Cargo.lock` and updates stay a one-line diff. Re-audit the SHA before P1 starts, because upstream `HEAD` will have moved; if it moves, record the new SHA in the P1 report rather than silently following `main`.
+
+API surface the plan relies on (upstream `API.md` and `crates/ephyra/README.md` at the pin): `ephyra::prelude::*` (`Gen`, `GenExt`, `Source`, `Config`, `check`, `target`, `assume!`), `gens::*` constructors, `#[ephyra::test]`, `check_shrinker` / `check_generator` / `check_mutator`, `Config::seed(n)` / `.tests(n)` / `.name(...)` / `.no_regressions()`, the `Run` manual loop (`run.draw()`, `run.test(&input)`, `run.keep(...)`, `run.finish()`), `EPHYRA_REPLAY=seed:iteration`, `EPHYRA_REPORT_JSON=path`, and `Report::to_json()` with `report.failure` (`kind`, `message`, `location`, `original`, `shrunk`, `replay`, `seed`), `report.counterexample()`, and `report.assert_passed()`.
+
+Two upstream limits shape the adapter design in §3. First, Ephyra catches panics, `Err`, and `false` verdicts in-process; it does not catch segfaults, aborts, stack overflows, or infinite loops, and its timeout limits a whole run, not one test. Any guest-code execution therefore needs a child process with its own timeout — which the `a2emu65` driver already is. Second, there is no subprocess or server driver upstream (`API.md`, "Things that do not exist"); the lab writes that driver itself. That is the adapter's job, not a blocker.
+
+## 2. Existing harness and oracle inventory (at `eb0db9fb`)
+
+All paths are relative to the worktree root unless marked `~/…` (host-local tools in `~/wozix/tools/`, symlinked into `~/.local/bin/`).
+
+### 2.1 Deterministic guest simulators (the reusable core)
+
+| Harness | Entrypoint | I/O contract | Determinism |
+|---|---|---|---|
+| `a2emu65` | `~/…/tools/a2emu65` (source `tools/a2emu65.c`, engine `tools/vendor/vrEmu6502`), on `PATH` as `a2emu65` | `--load <region>:<addr>:<file>` (`main`, `aux0`–`aux63`, `rom`), `--pc`, `--halt-pc`, `--max-cycles`, `--irq-at <cycles>`, `--dump <region>:<addr>:<len>`, `--trace`, `--profile <out.json\|out.pb.gz>`, `--mockingboard`, `--mb-trace`. Stdout status line plus named dumps (e.g. `aux3:$3000: …`, `main:$00FC: …`) | Fully deterministic: cycle-accurate W65C02 (`vrEmu6502`), 64 KiB Main + 64×64 KiB RamWorks Aux, Main/Aux `$0200`–`$BFFF`, Main/Aux ZP/stack/LC, LC Bank 1/2 state machine (`$C080`–`$C08F`), RamWorks `$C073`. No wall clock, no entropy. Same image + seed bytes ⇒ same cycles, same dumps. Runs in <0.1 s per case |
+| `mos-sim` | `~/.local/bin/mos-sim` (LLVM-MOS simulator); also `toolchains/.install/llvm-mos-repaired/bin/mos-sim-clang` in a seeded worktree | Compiled LLVM-MOS binaries; cycle counts from the simulator | Deterministic for compiled C/asm snippets; used by `bench-*.py` matched before/after pairs |
+| `a2sim65.py` / `a2sim65` | `~/…/tools/a2sim65.py` | Python 65C02 simulation helper | Deterministic; secondary to `a2emu65` |
+
+`a2emu65` is the only harness that models the exact softswitch surface ROCK-P1 needs: `RAMRD`/`RAMWRT` (`$C002`–`$C005`), `ALTZP` (`$C008`/`$C009`), LC bank select and the two-read write-enable state machine, status reads (`$C011`–`$C016`), RamWorks bank select (`$C073`), and cycle-scheduled IRQ injection (`--irq-at`). Its known blind spot (recorded in A2-1086) is that slot-patched bus operands ($C0B4–$C0B7 style) read plain RAM in fixtures, so a fixture can pass while a real slot differs; P1 must either avoid slot-patched code paths or assert patch sites separately.
+
+### 2.2 Focused `a2emu65` oracle scripts (patterns to reuse, not to modify in P0)
+
+| Script | What it proves | Oracle shape |
+|---|---|---|
+| `scripts/test-copyin.py KERNEL_IMAGE KERNEL_LISTING COPYIN_LC` | `COPYIN_ENTRY` (`os/maux/direct/copyin.s`, LC-resident at `$E000`) for every length, alignment, page crossing, and LC card state (`ram1`/`ram2`/`rom` via `$C08B`/`$C083`/`$C082`), chunks of ≤255 bytes as the bank stubs call it, I flag set throughout, IRQ held off | Seeded RNG (`random.Random(0x909)`); guard bytes (`0xEE`) around the target; asserts bytes arrived, guards unmoved, `RAMRD`/`RAMWRT`/`ALTZP` back to Main, LC state as the stub left it, SP preserved, `K_CPY_*` cells unchanged except `K_CPY_ERR == 0`; cycle count vs the old 63-byte page-1 routine |
+| `scripts/test-copyout.py KERNEL_IMAGE KBIND_INC [BASELINE_IMAGE]` | `COPYOUT_ENTRY` (flat kernel, `K_COPYOUT_ENTRY` in `os/maux/direct/direct.s`) main → process bank 3 | Seeded RNG (`random.Random(0x890)`); guard bytes; asserts bytes arrived, surroundings unmoved, `RAMRD`/`RAMWRT` Main again, `K_CPY_ERR` (`$FC`) as promised; optional baseline cycle comparison |
+| `scripts/check-direct-lseg2.py`, `scripts/check-direct-*.py` (boot, drv, ksock, poll, serial, slot5, ssc-burst, workstation, clients, httpd, ppp) | Direct-image subsystem checks, several `a2emu65`-driven | Per-script assertions over dumps/status; exit code is the verdict |
+| `scripts/test-a2emu65-profile.py`, `scripts/symbolize-a2emu65-profile.py` | `--profile` JSON/protobuf capture and symbolization | Profile file schema consumed by `a2trace-sym` |
+
+These two copy scripts are the direct ancestors of the ROCK-P1 slice: they already generate the input space (length × alignment × page crossing × card state × IRQ point) by hand with a fixed seed. P1 replaces the hand enumeration with an Ephyra generator over the same axes and keeps the same oracle assertions.
+
+### 2.3 Matched before/after benches (`bench-*.py`)
+
+`scripts/bench-wakeup-blocked.py` (A2-1052), `bench-w5100-copy.py`, `bench-bulkio-copy.py`, `bench-pipe-copy.py`, `bench-direct-vfs.py`, `bench-direct-workstation.py`, `bench-crc-prod.py`, `bench-lsslot-crc.py`, `bench-microkernels.py`, `bench-msh-parse.py`. Pattern: transcribe old and new algorithms cell-for-cell, compile with LLVM-MOS `-Oz`, measure `mos-sim` or `a2emu65` cycles with an empty-fixture subtraction, assert status bytes, and check host-side equivalence over randomized states (e.g. `bench-wakeup-blocked.py` checks hit-list equivalence including stale-high `blk_n`, and all 256 pid inputs for `PCB_PTR_FOR`). Determinism: seeded hosts, fixed cycle tables; these are measurement oracles, not correctness searches. ROCK-P2's Pareto guardrails (§5) reuse this pattern; P1 does not need it except for cycle budgets on the copy paths.
+
+### 2.4 Static ABI and budget gates (HOST, no execution)
+
+| Gate | Entrypoint | Contract |
+|---|---|---|
+| Banked-kernel ABI | `scripts/check-banked-kernel-abi.py` | Runs after `build-direct-minix-image.sh`; asserts symbol addresses (`PT_HOLD $A7E8`, `KSEG_ORG $D400`, `LSEG_ORG $1300`, `LSEG2_ORG $D000`, `LCBANK1_RAM $C083`, `LCBANK2_RAM $C08B`, `RDLCBNK2 $C011`), flat/LSEG/LSEG2/KSEG/`__init` extents and free-space floors (flat ≥63 B, LSEG ≥67 B, LSEG2 ≥249 B to `$D400`, `__init` ≥3 B), the `KSEG_CALL` trampoline relocation, and the three `KRN_EXIT`/IRQ-tail ZP `$FF` restore sites. Exit 0 = PASS |
+| LC map / budgets | `scripts/check-lc-map.py`, `scripts/check-kernel-budget.py`, `scripts/check-tool-stack.py`, `scripts/check-65c02-code.py` (`--built`, baseline `scripts/65c02-code-baseline.json`) | Static map/budget/warning gates; deterministic text output |
+| Host script suite | `scripts/test-host-scripts.sh` | Aggregates host-side script tests; prints `host-scripts: ALL PASS` |
+
+Kernel-bank-irq discipline (coordination skill `apple2-kernel-bank-irq`) applies to any P1-adjacent kernel read: Main/Aux and ZP softswitch pairs, LC write-enable two-read rule, IRQ/RTI register and stack-wrap invariants (page-1 wrap, ZP `$FF` restore), SmartPort IRQ masking, and 6502 ABI traps (no `PHX`/`PHY` assumptions on NMOS-era paths, decimal-mode and flag preservation). P1 generates inputs that stress exactly these invariants; it does not change kernel code.
+
+### 2.5 Differential fixtures and emulator case lists (guest-side, out of P1 scope but inventoried)
+
+| Fixture | Shape |
+|---|---|
+| `tests/diff/*.json` (`coreutils`, `coreutils-ext`, `native-misc`, `native-extra`, `rgrep`, `checksums`, `bsort`, `sbase-ports`, `unix-tools`) | Guest utility cases: `args`, `stdin`/`input` (text encoding `hicr`), virtual `files`, host GNU reference prefix (`reference_prefix`, `reference_versions`). Compared guest-vs-host output; needs a built disk image and MAME, so P2 material only |
+| `tests/integration/emu-cases.tsv` | `name<TAB>required\|manual<TAB>reason` rows for `scripts/integration-gate.sh`; `manual` rows carry a reason and are not gate-run |
+| `tests/compiler/`, `tests/unix/`, `tests/minix-vfs/`, `tests/vfs-gfi/`, `tests/memory/`, `tests/prof/`, `tests/secondary-emulator/`, `tests/httpd/`, `tests/contend_spawn/` | Guest/HOST test directories for suites above; `tests/README.md` indexes them |
+
+### 2.6 Host utilities
+
+| Tool | Role |
+|---|---|
+| `a2trace-sym [--root <worktree>] [addrs…] [--bin <name>] [--file trace.log]` | Annotates hex PCs / MAME traces against Merlin32 `*_Output.txt`, ca65 `.lbl` (incl. LC-page labels `copyin.lbl`/`bulkio.lbl` for `$E000`–`$E1FF`), and LLVM-MOS LLD `.map`; <0.2 s. P1 failure reports should include `a2trace-sym` output for the faulting PC |
+| `a2build-fast <worktree> [tools…]` | Builds `libmaux.a` once, then LLVM-MOS tools in parallel capped at 12 jobs (`nproc-4`). Relevant only when a slice needs a rebuilt guest binary; oracle-only slices need prebuilt images as inputs |
+| `cp2` | CiderPress II v1.2.0 native CLI for ProDOS/HDV inspection (~15× `acx`); disk-image input/output for differential work, not for P1 |
+| `da65` | 6502/65C02 disassembler for quick static reads of built images |
+| `scripts/test-direct-workstation.sh`, `scripts/test-direct-minix.sh` | Full HOST gates (build + `a2emu65` + checks). Warning from the queue-handback skill: in an unseeded fresh worktree they can exit 0 on `SKIP`; seed `toolchains/.install` and `third_party/src/maux-patched` + `maux-deps` from the base worktree and confirm real `PASS` lines |
+
+**Inventory conclusion.** The lab already has every piece P1 needs except the search driver: a deterministic cycle-accurate simulator with the full softswitch surface (`a2emu65`), hand-seeded generators with strong oracles over exactly the P1 input axes (`test-copyin.py`, `test-copyout.py`), static ABI/budget gates to keep any future mutation honest (`check-banked-kernel-abi.py`), and a symbolizer for failure triage (`a2trace-sym`). Ephyra's added value is systematic randomized search with shrinking and seed replay over those same axes, which hand enumeration cannot do once axes combine (length × alignment × card state × IRQ cycle × bank).
+
+## 3. `tests/ephyra/` adapter design (ROCK-P1 builds this; P0 specifies it)
+
+### 3.1 Isolation rules
+
+- New top-level `tests/ephyra/` is a standalone Cargo workspace. It is excluded from every default HOST gate: no `Makefile` target, no `scripts/test-host-scripts.sh` entry, and no `scripts/test-direct-*.sh` step references it unless a future assignment explicitly adds an opt-in, off-by-default check.
+- The crate depends on Ephyra by the pinned `rev` in §1 and commits its own `Cargo.lock`. `target/` and `.ephyra/` are git-ignored inside `tests/ephyra/`; regression JSONL files under `.ephyra/regressions/` are committed only when a case is promoted to a permanent fixture (see §3.4).
+- The adapter compiles and runs on the host only. It never builds guest code, never touches a disk image, and reads prebuilt kernel images/listings as input files supplied by environment variables (below). Zero guest bytes change because no guest artifact is an output.
+- Layout:
+
+```text
+tests/ephyra/
+  Cargo.toml            # [workspace] + [package] a2-ephyra-adapter; ephyra pinned by rev
+  Cargo.lock            # committed; records the exact upstream SHA transitively
+  README.md             # how to run, seed policy, oracle contract
+  src/
+    main.rs             # CLI: run a property by name, print report JSON + text
+    driver.rs           # a2emu65 child-process driver (timeout, dumps, status parse)
+    case.rs             # CopyCase input type + generator + shrinker + mutator
+    oracle.rs           # post-state assertions ported from test-copyin.py / test-copyout.py
+    report.rs           # JSON-oracle emission (one JSON object per run)
+  cases/                # committed minimized replay fixtures (.json), added explicitly
+  .gitignore            # target/, .ephyra/
+```
+
+### 3.2 Deterministic `a2emu65` driver
+
+One property evaluation = one `a2emu65` child process. The Rust driver:
+
+1. Writes the stub, cells, guard-pattern, data, and IRQ-vector blobs to a per-case temp directory (the same file set `test-copyin.py::run` writes today).
+2. Spawns `a2emu65` with `--load` per region (`main` template at the entry, stub at `$0300`, `aux3` data, guards, `rom` vectors), `--pc 0x0300`, `--halt-pc`, `--max-cycles` derived from the case length (bounded; never unbounded), and `--irq-at <cycle>` when the case carries an IRQ point.
+3. Waits with a wall-clock timeout (default 2 s per case; a timeout is a property failure with signature `driver_timeout`, not a hang). This child-process boundary is what makes guest-code hangs and crashes reportable, per the upstream limit noted in §1.
+4. Parses stdout: first line is the status (halt pc reached / cycles used), `--dump` regions give target bytes, guard regions, softswitch status bytes, and the `K_CPY_ERR` cell. Non-zero exit, missing halt, or unparsable output is a failure with its own signature.
+5. Deletes the temp directory. No case state survives except the JSON oracle record (§3.3).
+
+`a2emu65` binary resolution: `$A2EMU65` env var, else `a2emu65` on `PATH`. Kernel image paths: `$A2_KERNEL_IMAGE`, `$A2_KERNEL_LISTING`, `$A2_COPYIN_LC`, `$A2_KBIND_INC` env vars, defaulting to the `build/direct/…` outputs of a seeded worktree. Missing inputs fail fast with a named error before any search starts; the driver never builds anything itself.
+
+### 3.3 JSON oracle contract
+
+Each run appends one JSON object (to stdout with `--json`, or to `$EPHYRA_REPORT_JSON`) with this stable shape. Field names are the contract; P2+ phases extend by adding fields, never by renaming.
+
+```json
+{
+  "property": "copyin_copyout_abi",
+  "seed": 0,
+  "iteration": 0,
+  "replay": "SEED:ITERATION",
+  "base": "eb0db9fb8f50ef709364b52ad1580edca379c04b",
+  "ephyra_rev": "d39a4cfd46596fa921cd5526084b44ca78187368",
+  "case": {
+    "direction": "copyin",
+    "length": 259, "src_offset": 3, "dst_offset": 5,
+    "card_state": "ram1", "bank": 3,
+    "irq_at_cycle": null, "data_seed": 12345
+  },
+  "verdict": "pass",
+  "failure_signature": null,
+  "cycles": 1823,
+  "checks": {"bytes_arrived": true, "guards_unmoved": true, "err_cell": 0,
+              "softswitches_main": true, "lc_state_preserved": true, "sp_preserved": true},
+  "shrunk": null
+}
+```
+
+Rules: `seed`/`iteration`/`replay` come from Ephyra (`Config::seed`, report fields, `EPHYRA_REPLAY`); the generated data bytes are themselves derived from `data_seed` by a small deterministic PRNG in the adapter (the Rust port of the Python scripts' `random.Random(seed)` streams), so the record plus `replay` fully reconstructs the case; `checks` enumerates each oracle assertion by name so a shrink target stays attributable; `failure_signature` is the Ephyra signature (§3.5) or `null` on pass.
+
+### 3.4 Shrinker, mutator, and the two-replay rule
+
+The case type is a product of small axes, so the shrinker is a hand-written `with_shrink` visitor (or `#[ephyra::shrinker]` eager form) that only ever moves toward smaller: shorter length toward 0/1, offsets toward 0, fewer chunks, `irq_at_cycle` toward `null`, bank toward 3 (the fixture bank; only shrinks if the oracle still fails), data bytes toward the `0x00`/`0xEE` patterns. Every candidate must stay inside the generator's support (valid chunks ≤255 bytes, addresses inside the fixture windows, card states from the closed enum); `check_shrinker` in a P1 unit test verifies support and strict decrease with a measurable `size()` (e.g. `length + 16*card_state_index + (irq.is_some() as usize)`).
+
+The mutator perturbs one axis at a time (length ±, offset ±, flip card state, move IRQ cycle, reseed data) and stays in support; `check_mutator` verifies the same.
+
+**Failure handling is two concrete replays, in this order, before any failure is reported as real:**
+
+1. `EPHYRA_REPLAY=seed:iteration` rerun of the shrunk counterexample in a fresh driver process. If it does not reproduce, the failure is `flaky` (upstream health `flaky`): report it as such with the original JSON record; never shrink or promote it.
+2. A second fresh-process run at the same `seed:iteration` with the shrunk case written to `cases/<signature>.json`. Only a failure that reproduces in both replays is minimized-replay evidence; the promoted fixture then runs first on every subsequent invocation (Ephyra's regressions file does this automatically when `json` is enabled and `EPHYRA_REGRESSIONS` is unset).
+
+### 3.5 Signatures
+
+One `assert!` per oracle check, each on its own line (upstream requirement for stable shrinking), or an explicit `ephyra::signature("copyin:guard_moved")` call per check. Distinct bugs must never share a signature, or shrinking will drift between them.
+
+## 4. ROCK-P1 (`#5`) vertical slice specification
+
+**Slice:** `COPYIN`/`COPYOUT` + `LSEG2`/LC Bank-1 ABI + IRQ timing, under `a2emu65`, against kernel images built at base `eb0db9fb…`.
+
+**Inputs (generator axes).** `CopyCase { direction: CopyIn|CopyOut, length: 0..=4100 (edges 0,1,255,256,257,4096 forced by frequency), src_offset: 0..=255, dst_offset: 0..=255, card_state: Ram1|Ram2|Rom (CopyIn only), bank: 0..=7 (fixture default 3), irq: None | At(cycle in 1..=estimated_cycles), data_seed: u32 }`. Chunking (≤255-byte calls, exactly as the bank stubs issue them) is derived, not generated. CopyIn uses the LC-resident routine at `$E000` loaded from `$COPYIN_LC` with the `$0100` template from `CPILC_SRC..CPILC_SRC_END`; CopyOut uses flat `K_COPYOUT_ENTRY` from `$KBIND_INC`. LSEG2/Bank-1 coverage comes from the `card_state` axis in its Bank-1 forms (`$C08B` read-RAM write-enabled = `ram1`; the Bank-2 twin `$C083` = `ram2` is the control), plus a dedicated `lseg2_stage_copy` case family that replays the `LSEG2_STAGE $1B00 → LSEG2_DEST $D000`, 4-page copy from `direct.s` under generated IRQ points.
+
+**Oracle (pass requires all).** Bytes arrived exactly; guard bytes (`0xEE`) before/after target unmoved; `K_CPY_ERR == 0` (or the documented error for out-of-window cases, which the generator excludes by construction); `RAMRD`/`RAMWRT`/`ALTZP` read back Main; LC read/write state and bank equal the stub's end state (CopyIn promise); SP unchanged; `K_CPY_PROC/MAIN/LEN` cells unchanged; with an IRQ point set, the IRQ is either held off for the whole copy (I-set CopyIn) or taken only at a chunk boundary with registers/stack restored — the case records which promise applies and the oracle checks cycle count ≤ budget (CopyIn LC loop ≤ the A2-909 baseline cycles for the same length, slack 0 for the slice; any regression is a `target()` finding, not a silent pass).
+
+**Mutation negative control (mandatory, proves the harness can fail).** P1 ships one deliberate mutation behind an env flag, never in the kernel image: the driver flips one guard-adjacent byte expectation (equivalently, P1 may patch one byte of a *copy* of the CopyIn LC binary in the temp dir, e.g. the final `K_CPY_ERR` store). Acceptance requires: the mutated run fails with signature `copyin:err_cell` (or the chosen signature), the failure reproduces under both replays of §3.4, the shrunk counterexample is small (length ≤8), and the unmutated run at the same seed passes. A harness that cannot produce this controlled failure does not pass P1. The mutation mechanism is removed or kept flag-gated and default-off in the same change; it never lands in `os/maux/**`.
+
+**Budgets for P1.** ≤2,000 cases per run by default (`EPHYRA_TESTS` overridable), ≤2 s per case driver timeout, whole run ≤120 s (`Config::budget`), `RUST_TEST_THREADS=1` if coverage is ever enabled (out of scope for P1). Determinism check: same `seed` twice ⇒ identical JSON verdict stream (modulo the `cycles` field being asserted equal too — `a2emu65` cycle counts are deterministic, so any divergence is itself a failure).
+
+**Acceptance evidence for P1 handback.** `cargo test` output (or `ephyra test`) showing the property pass at a quoted seed; the mutation-control failure record (both replays); one promoted `cases/*.json` fixture if a real failure is found, with `a2trace-sym` annotation of the faulting PC; `git diff --stat` showing changes only under `tests/ephyra/`; default HOST gates untouched (quote `test-host-scripts.sh` PASS from the same worktree).
+
+## 5. Phased roadmap (P2 and beyond)
+
+Each phase is off the Wozix-release/`P4.10` critical path and needs its own assignment. The order below is dependency order, not priority order.
+
+| Phase | Issue | Slice | Harness reuse | Exit evidence |
+|---|---|---|---|---|
+| ROCK-P2a | `#6` | Differential compiler/SDK: compiled C/asm snippets (LLVM-MOS repaired vs cc65) checked against a host reference oracle over generated inputs | `mos-sim` cycle/output dumps; `tests/diff/*.json` shapes for host-reference comparison; `bench-*.py` transcription pattern | Generated inputs where toolchains disagree shrink to a minimal case; mismatches replay from seed |
+| ROCK-P2b | `#10` | Scheduler/process/FD/pipe model: host-side state-machine model of ready/blocked queues, FD/OFT columns, pipe ring behaviour | Pure-Rust model in the adapter (no `a2emu65` needed for the model itself); oracle = invariants (no lost wakeup, balanced `blk_n` recount, FD table column consistency) ported from A2-1052/A2-1023 findings | Invariant counterexample shrinks to a short op sequence (`Push`/`Pop`/`Wake` style enum, the upstream README's own example shape) |
+| ROCK-P2c | `#9` | Minix VFS/tmpfs + simulated crash: generated op sequences (create/write/fsync/unlink) with crash points; oracle = recovery replays to a consistent state | `a2emu65` VFS-tramp fixtures (`check-vfs-tramp.py`, `check-df-vfs.py`) as the execution substrate, or the P2b model if the slice stays host-side | Crash-at-N property: every generated crash point recovers clean or shrinks to the minimal op sequence that does not |
+| ROCK-P2d | `#8` | Socket/SSC/net: generated W5100 register/command sequences and SSC byte streams; oracle = driver state machine expectations | `bench-w5100-copy.py`/`check-direct-ksock.py` fixtures; mind the A2-1086 slot-patching blind spot — assert `patch_io` sites or use the gate-3 slot model, never plain-RAM fixtures alone | Failing sequence shrinks to ≤ a handful of register ops; real failures cross-checked against gate 3 |
+| ROCK-P2e | `#7` | Adversarial guest-cycle Pareto guardrails: targeted search (`target(score)`) for slow inputs per subsystem, with the `bench-*.py` matched-pair pattern as the measuring oracle | `mos-sim`/`a2emu65` cycle counts; Ephyra `perf_fuzz`-style loop (`ephyra::loops::perf_fuzz`) | A cycle budget table per hot path with worst-case inputs recorded as seeds; regressions fail the property, not a spreadsheet |
+
+Cross-phase rules: every phase keeps the §3 isolation rules (opt-in workspace, pinned lock, 0 default-gate impact), the §3.3 JSON record shape (additive fields only), the two-replay rule, and per-check signatures. A phase that finds a real kernel bug stops at the shrunk replay fixture and hands the bug to the kernel owner under a separate assignment; the Ephyra workspace never carries the fix.
+
+## 6. Risks and open questions for P1
+
+1. **Upstream is pre-1.0 (`0.0.1`) and `main` moves.** The pin in §1 is exact, but P1 should re-check `HEAD` at start and prefer the audited SHA unless a fix is needed. Lock the transitive deps (`Cargo.lock`, 124 packages upstream) and build offline after the first fetch (`cargo test --offline`) so runs are reproducible on `bench-a`.
+2. **`PATH` misses `~/.cargo/bin`.** Documented in §1; the P1 README must state the `PATH` requirement, or the slice fails confusingly in fresh shells.
+3. **`a2emu65` slot-patch blind spot.** Fixtures over slot-patched drivers (`w5100.s` bus operands) can pass while real slots misbehave. P1's copy/LSEG2 slice avoids slot-patched paths; P2d must not.
+4. **Shrinking across a child process is slow.** Each candidate costs one `a2emu65` spawn (~10–100 ms). Budget shrink steps (`Config::shrink.max_steps`) in P1 and keep cases small; the upstream `shrink_budget` health warning is the signal to raise it knowingly.
+5. **No per-test timeout upstream.** The driver's 2 s child timeout (§3.2) is the only bound; `Config::timeout_ms` bounds the run. Both are required settings in P1, not defaults to inherit blindly.
+
+## 7. P0 verification
+
+- This change adds exactly one file, `docs/architecture/rock-ephyra-plan.md`, on branch `docs/a2-1088-rock-p0-plan`, worktree `a2-1088`, from `eb0db9fb8f50ef709364b52ad1580edca379c04b`. `git diff --stat` against the base shows that file only; 0 production files modified.
+- Upstream facts were read from a fresh clone of `datadog-labs/ephyra` at `d39a4cfd46596fa921cd5526084b44ca78187368` (`LICENSE`, `Cargo.toml`, `rust-toolchain.toml`, `API.md`, crate README) on 2026-12-15. Host toolchain versions are observed, not assumed.
+- Harness inventory was read from the `a2-1088` worktree at the base SHA and from `~/…/tools/`; no MAME was run and no gate was executed for this documentation-only task.
+
+
