@@ -491,15 +491,16 @@ fn gen_op(g: &mut Source) -> Op {
         _ => OpKind::Dup2,
     };
     let (a, b) = match kind {
-        // A2-1100 campaign finding (150-case budget, seeds
-        // 0xA21100/0xA21101; concrete shrunk cases in the task
-        // report): `b1_fdstat` can return 0 with err 0 for an open
-        // fd after dup2 sequences involving that fd (e.g.
-        // dup2(2->1), dup2(3->1), fdstat(2) with col2=7), while
-        // dup2 results and final FD columns match the model
-        // exactly. Generation is deliberately NOT restricted around
-        // it: it is recorded as a discovery finding against the
-        // a2-1085 kernel artifacts, not masked.
+        // A2-1100 campaign finding, root-caused in A2-1102 as a
+        // harness bug (verdict A): the driver planted FD columns
+        // referencing OFT slots without planting OFT_REFCNT, so
+        // dup2-overwriting an fd referencing slot s dropped s's
+        // refcount to 0 and PRC_DEC_OBJ freed OFT_TYPE[s]; a later
+        // fdstat on another fd referencing s then returned 0
+        // (dup2(2->1), dup2(3->1), fdstat(2) with col2=7). The
+        // driver now plants consistent refcounts (proc.rs); the
+        // concrete case is a regression test in proc_slice.rs and
+        // generation stays unrestricted.
         OpKind::Fdstat => (gen_fd(g), 0),
         OpKind::Dup2 => (gen_fd(g), gen_fd(g)),
         OpKind::Dup2Set => (g.int(0u8..=7), *g.pick(COL_VALUES)),

@@ -123,7 +123,7 @@ pub fn cc65_bin() -> Result<PathBuf, String> {
 const B1_SYMBOLS: &[&str] = &[
     "B1_CALL", "B1_FDSTAT", "B1_DUP2", "B1_DUP2_SET", "K_CURBANK", "K_CURPID", "K_PARMLO",
     "K_PARMHI", "K_RESULT", "K_RESULT_ERR", "P_TMP", "P_TMP2", "P_FD", "P_OBJ", "K_CLSERR",
-    "OFT_TYPE", "CPILC_SRC", "CPILC_SRC_END", "P_COUNT", "P_PID", "K_CPY_PROC", "K_CPY_MAIN",
+    "OFT_TYPE", "OFT_REFCNT", "CPILC_SRC", "CPILC_SRC_END", "P_COUNT", "P_PID", "K_CPY_PROC", "K_CPY_MAIN",
     "K_CPY_LEN", "K_CPY_ERR",
 ];
 

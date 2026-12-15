@@ -56,6 +56,7 @@ struct Syms {
     k_result: u16,
     k_result_err: u16,
     oft_type: u16,
+    oft_refcnt: u16,
     p_fd: u16,
     p_obj: u16,
     cpilc_src: u16,
@@ -80,6 +81,7 @@ fn syms() -> Result<&'static Syms, String> {
                 k_result: m.get("K_RESULT"),
                 k_result_err: m.get("K_RESULT_ERR"),
                 oft_type: m.get("OFT_TYPE"),
+                oft_refcnt: m.get("OFT_REFCNT"),
                 p_fd: m.get("P_FD"),
                 p_obj: m.get("P_OBJ"),
                 cpilc_src: m.get("CPILC_SRC"),
@@ -191,6 +193,22 @@ pub fn run_proc(case: &ProcCase, mutate: bool) -> Result<ProcResult, String> {
     stub.extend([0xD0, 0x00]);
     let rel2 = oft_loop as i32 - ((0x0300 + bne2_at as u16 + 2) as i32);
     stub[bne2_at + 1] = rel2 as u8;
+    // OFT_REFCNT[0..16] = main:$0908[0..16]. The driver computes each
+    // slot's refcount from the planted FD columns (A2-1102): without
+    // this plant the kernel image's zero refcounts make the first
+    // dup2-overwrite of an fd referencing slot s free slot s
+    // (PRC_DEC_OBJ $8762 -> $87D2 clears OFT_TYPE[s]), so a later
+    // fdstat on another fd referencing s reads type 0.
+    stub.extend([0xA2, 0x00]); // LDX #0
+    let ref_loop = 0x0300 + stub.len() as u16;
+    stub.extend([0xBD, 0x08, 0x09]); // LDA $0908,x
+    stub.extend([0x9D, (s.oft_refcnt & 0xFF) as u8, (s.oft_refcnt >> 8) as u8]); // STA OFT_REFCNT,x
+    stub.extend([0xE8]); // INX
+    stub.extend([0xE0, 0x10]); // CPX #16
+    let bne3_at = stub.len();
+    stub.extend([0xD0, 0x00]);
+    let rel3 = ref_loop as i32 - ((0x0300 + bne3_at as u16 + 2) as i32);
+    stub[bne3_at + 1] = rel3 as u8;
 
     for (i, op) in case.ops.iter().enumerate() {
         let res_base = 0x0800u16 + (i as u16) * 3;
@@ -255,6 +273,16 @@ pub fn run_proc(case: &ProcCase, mutate: bool) -> Result<ProcResult, String> {
     let f_cols = tmp.write("fdcols", &cols_file)?;
     let f_parms = tmp.write("parms", &[0u8, 0])?;
     let f_oft = tmp.write("ofttypes", &case.oft_types)?;
+    // Consistent OFT_REFCNT plant (A2-1102): slot s (<$80) refcount =
+    // number of planted FD columns referencing s; device bytes
+    // (>= $80) are not refcounted by the kernel.
+    let mut refcnts = [0u8; 16];
+    for &col in &case.initial_cols {
+        if col < 0x80 {
+            refcnts[(col as usize) & 0x0F] = refcnts[(col as usize) & 0x0F].saturating_add(1);
+        }
+    }
+    let f_refcnt = tmp.write("oftrefcnts", &refcnts)?;
     let f_zp = tmp.write("zp", &(0xD0u8..=0xFF).collect::<Vec<u8>>())?;
     let res_len = (case.ops.len() * 3).max(1);
     let mut cmd = Command::new(a2emu65_bin());
@@ -270,6 +298,7 @@ pub fn run_proc(case: &ProcCase, mutate: bool) -> Result<ProcResult, String> {
         "--load", &format!("main:0x0300:{}", f_stub.display()),
         "--load", &format!("main:0x01C0:{}", f_helper.display()),
         "--load", &format!("main:0x0900:{}", f_oft.display()),
+        "--load", &format!("main:0x0908:{}", f_refcnt.display()),
         "--load", &format!("main:0x00D0:{}", f_zp.display()),
         "--load", &format!("aux0:0x0400:{}", f_parms.display()),
         "--load", &format!("aux0:0xB400:{}", f_cols.display()),

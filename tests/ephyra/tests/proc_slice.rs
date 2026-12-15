@@ -160,3 +160,32 @@ fn proc_mutation_negative_control() {
         "expected proc:bank_restore signature, got {signatures:?} (report: {report})"
     );
 }
+
+/// A2-1102 regression: the A2-1100 campaign finding. The driver did
+/// not plant OFT_REFCNT, so dup2(2->1) incref'd slot 7 (0->1) and
+/// dup2(3->1) decref'd it back to 0, freeing OFT_TYPE[7] before
+/// fdstat(2) could read it (result 0 instead of oft_types[7]=22).
+/// With consistent refcounts planted this passes cleanly, twice.
+#[test]
+fn proc_fdstat_after_dup2_refcnt_regression() {
+    let case = ProcCase {
+        initial_cols: [129, 128, 7, 255, 128, 2, 128, 3],
+        oft_types: [115, 106, 36, 32, 162, 241, 90, 22],
+        ops: vec![
+            Op { kind: OpKind::Dup2, a: 2, b: 1, bank2: false },
+            Op { kind: OpKind::Dup2, a: 3, b: 1, bank2: false },
+            Op { kind: OpKind::Fdstat, a: 2, b: 0, bank2: false },
+        ],
+    };
+    let r1 = run_proc(&case, false).expect("regression run 1");
+    assert!(r1.passed, "clean regression case must pass: {r1:?}");
+    assert_eq!(r1.op_results[2], [22, 0, 0], "fdstat(2) must return OFT_TYPE[7]");
+    assert_eq!(r1.final_cols, [129, 255, 7, 255, 128, 2, 128, 3]);
+    let r2 = run_proc(&case, false).expect("regression run 2");
+    assert_eq!(
+        (r2.passed, r2.op_results.clone(), r2.final_cols, r2.cycles),
+        (r1.passed, r1.op_results.clone(), r1.final_cols, r1.cycles),
+        "replays must be identical"
+    );
+    assert_proc_case(&case, false);
+}
