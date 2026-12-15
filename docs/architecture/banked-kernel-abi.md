@@ -1,8 +1,11 @@
 # Direct kernel banked-call ABI
 
-Applies to the direct build with kernel patches 0014 (LSEG2) and 0015 (socket descriptors).
+Applies to the direct build with kernel patches 0014 (LSEG2) through
+0027 (top-of-RAM placement).
 Use the generated MAUXPLAY.SYSTEM_Output.txt, direct.map and loaded bytes
-together.
+together. Every budget below is the measurement at the MAME-qualified
+`47e63f2` (`scripts/check-banked-kernel-abi.py`); the consolidated ledger is
+[rc1-memory-map.md](rc1-memory-map.md).
 
 ## Bank naming: Apple hardware vs the kernel symbols
 
@@ -12,7 +15,7 @@ bank claim against this table:
 
 | Apple hardware | Softswitch | RDLCBNK2 ($C011) bit 7 | Kernel symbol | Direct-build contents |
 |---|---|---|---|---|
-| **Bank 1** | $C08B (read RAM + write enable) | 0 | `LCBANK2_RAM` | **free** ($D000-$DFFF; nothing staged) |
+| **Bank 1** | $C08B (read RAM + write enable) | 0 | `LCBANK2_RAM` | `B1_CALL` island $D000-$D524 (1,317 B loaded, A2-1085/1090); 2,779 B free |
 | **Bank 2** | $C083 (read RAM + write enable) | 1 | `LCBANK1_RAM` | LSEG2 $D000-$D3FF, KSEG $D400-$DFFF |
 
 $C082 selects ROM, write-protected, bank 2. The A2-1077 bank-bit probe
@@ -21,13 +24,15 @@ steady state selects **Bank 1** (`timer.s` `TMR_OWN_03FE`), and the kernel's
 `KSEG_CALL` selects Bank 2 for KSEG/LSEG2; the direct IRQ path never
 selects a bank.
 
-**Apple Bank 1 is the direct build's free expansion reserve.** A2-1077
-audited it (Phase-0 GO): with 15-byte flat stubs that keep the current
-symbol addresses, **≈2,387 B** of cold flat code (dead `procdev`/`procbye`
-plus `procfork`/`procpool`/`procsig2`/`procmli2`/`PSTAT`/`procsig`) is
-net-reclaimable. The prerequisites are an a2boot stage-2 Bank-1 load
-record (A2K1 has no `lcb1:` record today) and a `B1_CALL` byte gate; the
-audit summary is in the [optimization playbook](maux-optimization-playbook.md).
+**Apple Bank 1 holds the direct build's relocated cold clusters; its
+remainder is the expansion reserve.** A2-1077 audited it (Phase-0 GO)
+as the reserve for **≈2,387 B** of cold flat code, with 15-byte flat
+stubs keeping the current symbol addresses. A2-1085/A2-1090 then spent
+**1,317 B** of it on the island (the A2K1 `lcb1:` record and the
+`B1_CALL` byte gate are landed, not future work): **2,779 B remain
+free** at `47e63f2` as measured by `check-banked-kernel-abi.py`. The
+audit summary is in the
+[optimization playbook](maux-optimization-playbook.md).
 
 ## B1_CALL and the Apple bank 1 island (A2-1085, expanded by A2-1090)
 
@@ -39,11 +44,11 @@ data stays flat), `procsig2.s` (PRC_SIGNAL, PRC_SIGPEND, PRC_SIG_DSP), the
 IRQ-clean `procsig.s` subset (PRC_SIG_TST, PRC_SIG_ZRO, PRC_SIG_INH) and
 PRC_PSTAT, assembled separately at $D000 (`os/maux/direct/bank1.s` +
 `bank1.cfg` + `bank1_pool.inc`/`bank1_sig.inc`/`bank1_pstat.inc`, 1,317 B)
-and staged by a2boot's version-2 `lcb1:` record: the `has_lc` probe runs
-first, the loader latches $C08B with reads, restores $C082 before the next
-sector read and before the jump, and refuses an LC record when the probe
-failed. A version-1 stage 2 rejects the image, so `/boot/maux.old` rollback
-stays clean. The kernel reaches the island three ways:
+and staged by a2boot's `lcb1:` record (A2K1 v2/v3; v3 only changes the aux
+bank bytes): the `has_lc` probe runs first, the loader latches $C08B with
+reads, restores $C082 before the next sector read and before the jump, and
+refuses an LC record when the probe failed. A version-1 stage 2 rejects the
+image, so `/boot/maux.old` rollback stays clean. The kernel reaches the island three ways:
 
 - the `kdisp.s` slots for SYS_DUP2/SYS_FDSTAT/SYS_PSTAT/SYS_SIGNAL/
   SYS_SIGPEND hold the island's fixed vectors ($D003/$D006/$D009/$D00C/
@@ -84,18 +89,19 @@ inside the island).
 ## Placement and minimum spare bytes
 
 The default A2-995 direct build uses the A2-982 socket layout. Ends are
-exclusive. Floors in scripts/check-banked-kernel-abi.py protect the
-current margins. A deliberate spend needs review of both the limit and
-the caller's stack and IRQ paths.
+exclusive. The Free column is the current headroom at `47e63f2`;
+`scripts/check-banked-kernel-abi.py` enforces the floors (flat 512, LSEG
+67, LSEG2 249, KSEG 1, `__init` 3, ZP 3). A deliberate spend needs review
+of both the limit and the caller's stack and IRQ paths.
 
 | Area | Start | End | Limit | Free / floor |
 |---|---|---|---|---:|
-| Flat main kernel | $2000 | $9F3B | PT_HOLD $A7E8 | **512** |
+| Flat main kernel | $2000 | `KSEG_LOW` $9F5C | PT_HOLD $A7E8 | **2,188** |
 | LSEG, main low RAM | $1300 | $1ABD | $1B00 | 67 |
-| LSEG2, LC Bank 2 | $D000 | $D307 | $D400 | 249 |
-| KSEG, LC Bank 2 | $D400 | $DFFF | $E000 | 1 |
-| Bank 1 island, LC Bank 1 (A2-1085/1090) | $D000 | $D524 | $E000 | 2,779 |
-| __init, transient main | $A800 | $B3FD | $B400 | 3 |
+| LSEG2, LC Bank 2 | $D000 | $D305 | $D400 | 251 |
+| KSEG, LC Bank 2 | $D400 | $DBDE | $E000 | 1,058 |
+| Bank 1 island, LC Bank 1 (A2-1085/1090) | $D000 | $D525 | $E000 | 2,779 |
+| __init, transient main | $A800 | $B3F6 | $B400 | 9 |
 | High kernel ZP | $D0 | $100 | 48 bytes | 3 |
 
 LSEG is ordinary main RAM, callable with JSR/RTS under the main
