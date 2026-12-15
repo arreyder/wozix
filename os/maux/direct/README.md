@@ -95,7 +95,7 @@ qualification of these network modes remains open.
 |---|---|
 | main `$1000-$12FC` | resident glue (768 B reserved, 3 B spare) |
 | main `$1300-$1AFF` | LSEG: 67 B free |
-| main `$2000-$A3D6` | flat kernel (33,750 B plain / 33,754 B tmpfs since A2-1081); **1,042 B free** below `$A7E8` (1,038 B tmpfs; floor 63) |
+| main `$2000-$A3A8` | flat kernel (33,704 B plain since A2-1085; 4 B more tmpfs); **1,088 B free** below `$A7E8` (floor 63) |
 | main `$0A00-$0ABF` | `COPYIN_LC` as the image stages it (a segment of its own, A2-933): copied to the card first thing, free after |
 | main `$A800-$B3FF` | `__init` (code and strings to `$B3FC`: **3 bytes free**); the io_buffer pool afterwards |
 | main `$B400-$B7FF` | KSEG staging until `kseg` has copied it; then `__init`'s BSS (`bi`, the boot log buffer, the driver log: to `$B7C8`) until `bootmsg` has written `/var/log/dmesg` |
@@ -107,8 +107,29 @@ qualification of these network modes remains open.
 | LC `$E000-$E0FF` | `COPYIN_LC` (A2-909): 172 bytes of code, which patches its own operands, in the card's common half. `__init` copies the whole page, staged zero-padded, so `$E0C0-$E0FF` is clear at every boot: the [socket driver ABI's page](drv/sock-abi.md) (A2-982) |
 | LC `$E100-$E1FF` | Main IRQ entry and shared VFS/file bulk copy (A2-1003) |
 | LC `$E200-$FEFF` | the **driver arena** (7,424 B): `/lib/drv/*.drv` images, below; nothing stays there unless a driver says it is resident. `$FF00-$FFFF` is the vectors and the `RTS` at `$FF58` |
-| LC bank 1 `$D000-$DFFF` | ProDOS's, now **free (4 KB), not yet used**; `KSEG_CALL` does not reach it |
+| LC bank 1 `$D000-$DFFF` | the **A2-1085 island**: 119 B at `$D000-$D077` (the `procmli2.s` cluster), staged by a2boot's version-2 `lcb1:` record; the rest free. Reached by `B1_CALL` and the SYS_DUP2/SYS_FDSTAT table slots, not `KSEG_CALL` |
 | aux bank 59 | Minix library and `pdos.c` (own link script, `b59.ld`); the `-DA2_TMPFS=1` build ends at `$BB24` (`.bss` + `.noinit`), 172 B below the fixed page at `$BBD0` (the pre-tmpfs build ended at `$B5C3`, 1,549 B below); the soft stack `$BC00-$BFFF` is gated at 800 B by `scripts/check-b59-stack.py` |
+
+## Apple Language Card bank 1: the island and `B1_CALL` (A2-1085)
+
+The direct build's first relocated cold cluster lives in Apple bank 1
+(`$D000-$DFFF`, `$C08B`, `$C011` bit 7 clear). `os/maux/direct/bank1.s`
+(ca65, `bank1.cfg`, 119 B) holds the A2-1077 T1 `procmli2.s` routines
+(`PRC_DUP2_SET`, `PRC_DUP2`, `PRC_FDSTAT`); a2boot stages it with a
+version-2 `lcb1:` record after the `has_lc` probe (and restores `$C082`
+before the jump). A version-1 image has no LC records, and an old stage 2
+rejects version 2, so `/boot/maux.old` rollback stays clean. The dispatch
+table points SYS_DUP2/SYS_FDSTAT straight at the island's fixed vectors
+(`$D003`/`$D006`): a process traps with bank 1 selected (the steady state)
+and the direct IRQ path never selects a bank. Flat callers use `B1_CALL`
+(procdev.s) -- `jsr B1_CALL` + `da <entry>`, the `KSEG_CALL` contract with
+the bank select swapped (`$C08B` in, entry bank restored). `inc/direct.equ`
+pins `B1_DUP2_SET`/`B1_DUP2`/`B1_FDSTAT` = `$D000`/`$D003`/`$D006`.
+`check-bank1-map.py` checks the island's extent, vectors, A2K1 record,
+callers and probe order (with negative controls), `check-banked-kernel-abi.py`
+checks `B1_CALL`'s bytes and audits the island (no `$C0xx` operand, no
+`$DFF0-$DFFF`, no IRQ opcodes), and `check-direct-bank1.py` (a2emu65) calls
+it through `B1_CALL` from both banks and injects interrupts inside it.
 
 ## Speed and interrupting (A2-885)
 

@@ -35,6 +35,7 @@
 | 27 | **Assumed-standard protocol tables with a query opt-in** | A2-1047 HOST `a2xterm` startup **1,572 → 224 B** incl. setup (−85.8%), keyboard query **3,680 → 0 B**, **1,027,728 → 62,382 cyc** (−93.9%) | `a2xterm` (evdev US-ASCII builtin, fixed 8x13; `-q` live queries) | X11/text clients on standard evdev servers; keep a live-query flag for nonstandard servers. |
 | 28 | **CCITT byte fold in C: `lss_crc_update`** | A2-1050 HOST mos-sim vs the bit loop (`scripts/bench-lsslot-crc.py`, real header extracted from git HEAD): **50.19–51.64%** fewer cycles at 64–576 B; object −100 B; CRCs identical. | `apps/maux/lsslot_core.h` (`lsslot -v` 256 B bus pages) | Same algebra as #22; keep the `volatile` pointer so ROM/slot reads stay ordered. |
 | 29 | **Omit proven-dead hosted subsystems from the direct kernel (0 stubs)** | A2-1081 HOST: flat **122 → 1,042 B free** (+920 B; `MAUXPLAY.SYSTEM` 34,670 → 33,750 B; tmpfs 118 → 1,038). `procdev.s` −813 B, `procbye.s` −107 B, KSEG −1,147 B. | Direct kernel: the hosted KSEG-file loader, post-cutover VFS wrappers, ProDOS case engine, the `bye` round-trip helpers, and the `cutseg.s`/`cutstage.s`/`kbye.s`/`byelaunch.s`/`procbye.s` cluster. | Before stubbing a dead entry, check whether its whole subsystem is unreachable in the direct build; delete its last referrers with it and keep the hosted tree untouched (direct-only patch). |
+| 30 | **Versioned LC bank-1 island + `B1_CALL` trampoline** | A2-1085 HOST: `procdev.s` −110 B (the `procmli2.s` cluster moves to a 119 B island at `$D000-$D077` in the free Apple bank 1); flat **1,042 → 1,088 B** free; a2boot's A2K1 image carries a version-2 `lcb1:` record. | Direct kernel: `os/maux/direct/bank1.s` (ca65) + `B1_CALL` (procdev.s) + the `kdisp.s` vectors; a2boot's versioned LC loader. | When a cold cluster has no IRQ-reachable callers and no LC-bank assumptions, give it a bank-1 island: a versioned loader record, a fixed vector table pinned by the gate, and a trampoline that restores the entry bank. |
 
 ## Rejected / Dead-End Optimizations (Do Not Retry Without New Evidence)
 
@@ -568,4 +569,41 @@ KSEG 1 -> 1,148 B free. Ledger: `procdev.s` 1,778 -> 965 B, `procbye.s`
 the live `CSEG_OPGO`/`CSEG_RNEW` fall-through island and a comment-polluted
 edge that kept the 245 B hosted KSEG loader 'live'; this measured 920 B
 supersedes it. A2-1077's T1/T2 clusters remain for future passes.
+
+### A2-1085 Apple LC bank 1 island and the `B1_CALL` ABI (HOST, agent-7)
+
+The first relocated cold cluster, on top of A2-1081. Apple bank 1
+(`$D000-$DFFF`, `$C08B`) is free in the direct build and is the default
+selected bank (the timer leaves `$C08B` latched), so an island there is
+visible without a switch and the direct IRQ path -- which never touches an
+LC bank -- is transparent to it.
+
+- **Loader.** a2boot's A2K1 format grows a version-2 `lcb1:` record. The
+  `has_lc` probe runs before the load; `core.c` refuses an LC record
+  without it, addresses it inside `$D000-$DFFF`, and `aux_copy` latches
+  `$C08B` with **reads** (a store does not throw the switch) and restores
+  `$C082` before the next sector and the jump. A version-1 image still
+  loads and an old stage 2 rejects version 2, so `/boot/maux.old` rollback
+  stays clean. The stage 2 cap is 17 sectors (the loader grew past 16) and
+  the A2K1 segment cap 12.
+- **ABI.** `B1_CALL` (procdev.s) is `KSEG_CALL` with the bank select
+  swapped: save `RDLCBNK2`, `$C08B`, call the inline pointer, restore the
+  entry bank. The dispatch table points SYS_DUP2/SYS_FDSTAT at the fixed
+  island vectors (`$D003`/`$D006`); `PRC_FDACTIONS` reaches
+  `PRC_DUP2_SET` through `B1_CALL`; `inc/direct.equ` pins
+  `$D000`/`$D003`/`$D006`.
+- **Island.** `os/maux/direct/bank1.s` (ca65, `bank1.cfg`, 119 B) is the
+  A2-1077 T1 `procmli2.s` cluster, bound to the flat kernel through
+  `kbind.inc`. Flat headroom **1,042 -> 1,088 B**; `MAUXPLAY.SYSTEM`
+  33,750 -> 33,704 B.
+- **Gates.** `check-bank1-map.py`: island extent, vector/constant
+  agreement, A2K1 record bytes, caller whitelist, probe order, 9 negative
+  controls. `check-banked-kernel-abi.py`: byte-exact `B1_CALL` and a
+  bank-1 instruction audit (no `$C0xx` operand, no `$DFF0-$DFFF`, no IRQ
+  opcodes, every byte reviewed) + 5 negative controls.
+  `check-direct-bank1.py`: a2emu65 drives the island through `B1_CALL`
+  from bank 1 and bank 2, checks the fd-column write, and injects
+  interrupts while an IRQ handler in the LC common saves/restores
+  RAMRD/RAMWRT and re-enters the island -- 16 of 141 injections land
+  inside it, all clean.
 
