@@ -180,7 +180,6 @@ static HTTPD_LC void snapshot(struct httpd_snap *s, int with_tmpfs)
 {
     struct maux_kstat_sys k;
     struct maux_kstat_proc p;
-    struct maux_kstat_mask m;
     unsigned char slot;
     unsigned irqs = 0, over = 0, drops = 0;
     unsigned i;
@@ -201,17 +200,11 @@ static HTTPD_LC void snapshot(struct httpd_snap *s, int with_tmpfs)
         s->pipe_reads = k.pipe_reads;
         s->pipe_writes = k.pipe_writes;
     }
-    /* A2-1103: one op-2 scan answers what 48 op-1 calls did; keep
-     * the per-slot scan for kernels without the op. */
-    if (maux_kstat_mask(&m) == 0) {
-        s->procs = m.count;
-    } else {
-        for (slot = 0; slot < MAUX_PCB_MAX; slot++) {
-            if (maux_kstat_proc(slot, &p) != 0)
-                break;
-            if (p.state != MAUX_PCB_UNUSED)
-                s->procs++;
-        }
+    for (slot = 0; slot < MAUX_PCB_MAX; slot++) {
+        if (maux_kstat_proc(slot, &p) != 0)
+            break;
+        if (p.state != MAUX_PCB_UNUSED)
+            s->procs++;
     }
     if (net_serial_stats(&irqs, &over, &drops) == 0)
         s->serial_overruns = over;
