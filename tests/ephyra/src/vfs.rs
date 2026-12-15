@@ -192,6 +192,33 @@ struct VfsBuild {
     fsck: Option<String>,
 }
 
+/// Zero the three u32 timestamps (atime/mtime/ctime at +12/+16/+20) of
+/// every Minix v2 inode in the template, in place. The inode table starts
+/// at block `2 + s_imap_blocks + s_zmap_blocks` (1 KiB blocks, 64-byte
+/// inodes); everything else mkfs.minix writes is already deterministic.
+fn zero_minix_inode_times(path: &Path) -> Result<(), String> {
+    let mut data = std::fs::read(path).map_err(|e| format!("read template: {e}"))?;
+    if data.len() < 2 * 1024 {
+        return Err("template shorter than boot+superblock".into());
+    }
+    let g16 = |o: usize| u16::from_le_bytes([data[o], data[o + 1]]) as usize;
+    let ninodes = g16(1024);
+    let imap = g16(1024 + 4);
+    let zmap = g16(1024 + 6);
+    let start = 2 * 1024 + imap * 1024 + zmap * 1024;
+    for i in 0..ninodes {
+        let base = start + i * 64;
+        if base + 24 > data.len() {
+            break;
+        }
+        for off in [12usize, 16, 20] {
+            data[base + off..base + off + 4].fill(0);
+        }
+    }
+    std::fs::write(path, &data).map_err(|e| format!("rewrite template: {e}"))?;
+    Ok(())
+}
+
 fn vfs_build() -> Result<&'static VfsBuild, String> {
     static CACHE: OnceLock<Result<VfsBuild, String>> = OnceLock::new();
     CACHE
@@ -231,6 +258,11 @@ fn vfs_build() -> Result<&'static VfsBuild, String> {
                 Command::new(mkfs_minix_bin()).args(["-2", "-n", "30"]).arg(&template),
                 "mkfs.minix base image",
             )?;
+            // mkfs.minix stamps the root inode with time(NULL) (util-linux
+            // ignores SOURCE_DATE_EPOCH here), which made the A2-1163
+            // manifest's vfs:vfs_template hash vary run to run. Zero every
+            // inode timestamp so the template is byte-deterministic.
+            zero_minix_inode_times(&template)?;
             let fsck = Path::new(&fsck_minix_bin()).exists().then(|| fsck_minix_bin());
             Ok(VfsBuild { harness: exe, template, fsck })
         })

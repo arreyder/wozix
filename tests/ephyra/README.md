@@ -51,7 +51,7 @@ CARGO_BUILD_JOBS=6 cargo run -- perfreplay <perfcase.json> [--mutate] # two iden
 CARGO_BUILD_JOBS=6 cargo run -- tinycase <tinycase.json> [--mutate]  # #6 tinyfmt {"v":i32,"h":u16} (A2-1100)
 CARGO_BUILD_JOBS=6 cargo run -- tinyreplay <tinycase.json> [--mutate] # two identical tinyfmt runs or exit 1
 CARGO_BUILD_JOBS=6 cargo run -- campaign [--cases 150] [--smoke] [--seeds 0xA21100,0xA21101] [--out PATH]
-    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 20 slices; nfscp_xdr|msh_redir (A2-1163)
+    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 21 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169)
 CARGO_BUILD_JOBS=6 cargo run -- guestcov [--slice copy|bank1] [--cases 24] [--out PATH]  # A2-1135 generator comparison
 tests/ephyra/scripts/run-campaign.sh [--cases 150] [--out PATH]  # same, under the 4 GiB cap
 ```
@@ -409,3 +409,29 @@ untouched. Run it under `ulimit -v 4194304`.
   redirection, so intermediate ones are silently dropped) is pinned by
   `msh_redir_gt4_policy_pin` and flagged as a latent lossy-input issue
   in the A2-1163 report.
+
+## A2-1169 slice (`prodoscp_fatcp`)
+
+- **`prodoscp_fatcp` (`src/prodoscp_fatcp.rs`, ROCK-P2)**: read-only
+  ProDOS 8 and FAT16/FAT32 image parsing against the **real**
+  `apps/maux/prodoscp.c` and `apps/maux/fatcp.c` (read-only A2-1153
+  source via `$A2_PRODOSCP_C`/`$A2_FATCP_C`, sibling `a2-1153/apps/maux`
+  default, merged in-repo fallback). Each case builds a deterministic
+  image in Rust (valid volume plus an optional targeted corruption),
+  runs the tool under a hard timeout on the generated file, and compares
+  exit code and full stdout against a Rust oracle that mirrors the
+  tools: ProDOS volume/directory header checks, seedling/sapling/tree
+  chains (sparse zero pointers), FAT16/FAT32 BPB mount math, FAT chain
+  walking with cycle/bad/OOB rejection, 8.3 entries, and partial output
+  before failure. Malformed, truncated, cyclic-chain and out-of-bounds
+  images must fail closed under UBSan with no hang. Mutations
+  `ProdosNoSteps` (directory-walk step guard removed: a cyclic directory
+  hangs) and `FatNoBounds` (cluster bounds removed: an out-of-range
+  chain entry is followed and emits extra data) both shrink to minimal
+  witnesses.
+- **vfs template determinism (A2-1169)**: `mkfs.minix` stamps the root
+  inode with `time(NULL)` (util-linux ignores `SOURCE_DATE_EPOCH` here),
+  which made `artifact_sha256["vfs:vfs_template"]` vary between campaign
+  runs. The vfs build now zeroes every inode timestamp, so two
+  consecutive campaigns produce identical behavioral **and** artifact
+  hash manifests.

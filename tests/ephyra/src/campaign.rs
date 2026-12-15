@@ -18,6 +18,7 @@ use crate::case::{
     CompCase, PerfCase, PkgCase, ProcCase, RamworksCase, RunlevelCase, SchedCase, SscCase, Seg, VfsCase, VfsKind, Zx02End, Zx02Plan, Zx02Tok, b1_edge_gen, b1_gen, b1c_gen, copy_edge_gen, copy_gen, diff_gen, doas_gen, kstat_gen, kstat_mask_gen, net_gen, perf_gen, pkg_gen, comp_gen, ramworks_gen, runlevel_gen, sched_gen, ssc_gen, zx02_gen,
     proc_gen, vfs_gen,
     MshCase, MshRedir, NfsCase, NfsOp, NfsReply, msh_redir_gen, nfscp_xdr_gen,
+    DfsCase, DfsFault, DfsFile, DfsKind, DfsOp, prodoscp_fatcp_gen,
 };
 use crate::guest::{self, CaptureSummary};
 use crate::ticket::FailureRecord;
@@ -1734,6 +1735,7 @@ pub fn find_failure(slice: &str, seeds: &[u64], cases: u64, mutate: bool) -> Opt
         "perf" => find!(perf_gen(), PerfCase, crate::perf::run_perf),
         "nfscp_xdr" => find!(nfscp_xdr_gen(), NfsCase, crate::nfscp_xdr::run_nfscp_xdr_clean),
         "msh_redir" => find!(msh_redir_gen(), MshCase, crate::msh_redir::run_msh_redir_clean),
+        "prodoscp_fatcp" => find!(prodoscp_fatcp_gen(), DfsCase, crate::prodoscp_fatcp::run_prodoscp_fatcp_clean),
         _ => None,
     }
 }
@@ -2055,6 +2057,124 @@ fn run_msh_redir_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     finish("msh_redir", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
+fn run_prodoscp_fatcp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<DfsCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_prodoscp_fatcp", seed, per_seed), prodoscp_fatcp_gen(), |case: DfsCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            a.coverage.insert(case.kind.tool().into());
+            a.coverage.insert(match case.op {
+                DfsOp::Cat => "cat".into(),
+                DfsOp::Ls => "ls".into(),
+            });
+            a.coverage.insert(match &case.fault {
+                None => "clean".into(),
+                Some(DfsFault::TruncateSectors { .. }) => "truncate".into(),
+                Some(DfsFault::ByteFlip { .. }) => "byte_flip".into(),
+                Some(DfsFault::FatCycle { .. }) => "fat_cycle".into(),
+                Some(DfsFault::FatOob { .. }) => "fat_oob".into(),
+                Some(DfsFault::FatEarlyEoc { .. }) => "fat_eoc".into(),
+                Some(DfsFault::BpbByte { .. }) => "bpb_byte".into(),
+                Some(DfsFault::ProdosDirLoop { .. }) => "prodos_dir_loop".into(),
+                Some(DfsFault::ProdosBadHeader) => "prodos_bad_header".into(),
+                Some(DfsFault::ProdosIndexOob { .. }) => "prodos_index_oob".into(),
+            });
+            a.coverage.insert(format!(
+                "bytes_{}",
+                match case.files.iter().map(|f| f.data.len()).sum::<usize>() {
+                    0 => "0",
+                    1..=512 => "1",
+                    513..=4096 => "2",
+                    _ => "3",
+                }
+            ));
+            match crate::prodoscp_fatcp::run_prodoscp_fatcp(&case, crate::prodoscp_fatcp::DfsMut::Clean) {
+                Ok(r) => {
+                    if r.passed {
+                        a.passed += 1
+                    } else {
+                        a.failed += 1
+                    }
+                }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE {
+                s.push(case);
+            }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    // One guaranteed witness per mutation (the killers need a directory walk
+    // for the step guard and a multi-cluster file for the bounds check).
+    stored.insert(
+        0,
+        DfsCase {
+            kind: DfsKind::Prodos,
+            op: DfsOp::Ls,
+            path: String::new(),
+            files: vec![DfsFile::file("A.TXT", b"a".to_vec())],
+            fault: Some(DfsFault::ProdosDirLoop { dir: 0 }),
+        },
+    );
+    stored.insert(
+        1,
+        DfsCase {
+            kind: DfsKind::Fat16,
+            op: DfsOp::Cat,
+            path: "DATA.BIN".into(),
+            files: vec![DfsFile::file("DATA.BIN", (0..600u32).map(|i| (i % 251) as u8).collect())],
+            fault: Some(DfsFault::FatOob { chain: 0, target: 4113 }),
+        },
+    );
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    let (mut prodos_kill, mut fat_kill) = (false, false);
+    for c in &stored {
+        kill.attempts += 1;
+        if !prodos_kill {
+            if let Ok(r) = crate::prodoscp_fatcp::run_prodoscp_fatcp(c, crate::prodoscp_fatcp::DfsMut::ProdosNoSteps) {
+                if !r.passed {
+                    prodos_kill = true;
+                    if kill.signature.is_none() {
+                        kill.signature = r.failure_signature.clone();
+                    }
+                }
+            }
+        }
+        if !fat_kill {
+            if let Ok(r) = crate::prodoscp_fatcp::run_prodoscp_fatcp(c, crate::prodoscp_fatcp::DfsMut::FatNoBounds) {
+                if !r.passed {
+                    fat_kill = true;
+                    if kill.signature.is_none() {
+                        kill.signature = r.failure_signature.clone();
+                    }
+                }
+            }
+        }
+        if prodos_kill && fat_kill {
+            break;
+        }
+    }
+    kill.killed = prodos_kill && fat_kill;
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::prodoscp_fatcp::run_prodoscp_fatcp(c, crate::prodoscp_fatcp::DfsMut::Clean),
+            crate::prodoscp_fatcp::run_prodoscp_fatcp(c, crate::prodoscp_fatcp::DfsMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("prodoscp_fatcp", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
 /// Run the bounded campaign and return the manifest. Timing per slice
 /// is measured around the slice body by re-timing in `run_campaign`
 /// wrapper: the per-slice `wall_seconds` covers only the counting
@@ -2146,7 +2266,7 @@ pub fn run_campaign_with_force(
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 20] = [
+const SLICES: [(&str, SliceFn); 21] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -2167,6 +2287,7 @@ const SLICES: [(&str, SliceFn); 20] = [
     ("comp", run_comp_slice),
     ("nfscp_xdr", run_nfscp_xdr_slice),
     ("msh_redir", run_msh_redir_slice),
+    ("prodoscp_fatcp", run_prodoscp_fatcp_slice),
 ];
 
 // Keep CardState referenced for coverage consumers of copy cases.

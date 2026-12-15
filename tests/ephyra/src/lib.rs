@@ -18,6 +18,7 @@ pub mod msh_redir;
 pub mod oracle;
 pub mod nfscp_xdr;
 pub mod perf;
+pub mod prodoscp_fatcp;
 pub mod ssc;
 pub mod sha256;
 pub mod net;

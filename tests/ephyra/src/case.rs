@@ -4258,3 +4258,341 @@ fn mutate_msh(c: &MshCase, g: &mut Source) -> MshCase {
 pub fn msh_redir_gen() -> impl ephyra::Gen<Value = MshCase> {
     gen_msh.with_shrink(shrink_msh).with_mutate(mutate_msh).boxed()
 }
+
+// ---- prodoscp/fatcp image-parsing slice (A2-1169, ROCK-P2) --------------
+
+/// Read-only image filesystem under test (`apps/maux/prodoscp.c`,
+/// `apps/maux/fatcp.c`, read-only A2-1153).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DfsKind {
+    Prodos,
+    Fat16,
+    Fat32,
+}
+
+impl DfsKind {
+    pub fn tool(self) -> &'static str {
+        match self {
+            DfsKind::Prodos => "prodoscp",
+            DfsKind::Fat16 | DfsKind::Fat32 => "fatcp",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DfsOp {
+    Cat,
+    Ls,
+}
+
+/// One file or subdirectory in the generated volume.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DfsFile {
+    pub name: String,
+    pub data: Vec<u8>,
+    pub dir: bool,
+    pub children: Vec<DfsFile>,
+    /// Block/cluster indices to leave as sparse zero pointers (data reads
+    /// as zeros; ProDOS `leaf(0)` / FAT missing clusters).
+    pub holes: Vec<u16>,
+}
+
+/// A targeted corruption of the built image (`None`-free list).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum DfsFault {
+    /// Cut the image after `sectors` 512-byte sectors.
+    TruncateSectors { sectors: u16 },
+    /// Flip one byte (`xor`).
+    ByteFlip { at: u32, xor: u8 },
+    /// Point the FAT chain `chain` at an earlier cluster (cycle).
+    FatCycle { chain: u8 },
+    /// Point the FAT chain `chain` at an out-of-range `target` cluster.
+    FatOob { chain: u8, target: u16 },
+    /// End the FAT chain `chain` before the file size is consumed.
+    FatEarlyEoc { chain: u8 },
+    /// Overwrite one BPB byte.
+    BpbByte { off: u8, val: u8 },
+    /// Point directory block `dir`'s next-block link at itself.
+    ProdosDirLoop { dir: u8 },
+    /// Break the volume directory header (entry length/count).
+    ProdosBadHeader,
+    /// Retarget one ProDOS index-block slot out of the image.
+    ProdosIndexOob { index: u8, slot: u8 },
+}
+
+/// One `prodoscp`/`fatcp` invocation over a generated image.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DfsCase {
+    pub kind: DfsKind,
+    pub op: DfsOp,
+    pub path: String,
+    pub files: Vec<DfsFile>,
+    pub fault: Option<DfsFault>,
+}
+
+pub const DFS_MAX_FILES: usize = 3;
+pub const DFS_MAX_DATA: usize = 140_000; // pinned ProDOS tree case needs > 128 KiB
+pub const SEC_DFS: usize = 512;
+
+fn dfs_name_ok(kind: DfsKind, name: &str) -> bool {
+    if name.is_empty() || name.len() > 15 {
+        return false;
+    }
+    match kind {
+        DfsKind::Prodos => !name.contains('/'),
+        DfsKind::Fat16 | DfsKind::Fat32 => {
+            let mut parts = name.splitn(2, '.');
+            let base = parts.next().unwrap_or("");
+            let ext = parts.next();
+            if base.is_empty() || base.len() > 8 {
+                return false;
+            }
+            if let Some(e) = ext {
+                if e.is_empty() || e.len() > 3 {
+                    return false;
+                }
+            }
+            name.chars().all(|c| c == '.' || c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        }
+    }
+}
+
+fn dfs_walk<'a>(files: &'a [DfsFile], out: &mut Vec<(String, &'a DfsFile)>) {
+    for f in files {
+        out.push((f.name.clone(), f));
+        if f.dir && !f.children.is_empty() {
+            let mut sub = Vec::new();
+            dfs_walk(&f.children, &mut sub);
+            for (n, ff) in sub {
+                out.push((format!("{}/{}", f.name, n), ff));
+            }
+        }
+    }
+}
+
+impl DfsFile {
+    pub fn file(name: &str, data: Vec<u8>) -> Self {
+        DfsFile { name: name.into(), data, dir: false, children: Vec::new(), holes: Vec::new() }
+    }
+    pub fn dir(name: &str, children: Vec<DfsFile>) -> Self {
+        DfsFile { name: name.into(), data: Vec::new(), dir: true, children, holes: Vec::new() }
+    }
+}
+
+impl DfsCase {
+    pub fn in_support(&self) -> bool {
+        fn files_ok(kind: DfsKind, files: &[DfsFile], depth: usize) -> bool {
+            files.len() <= DFS_MAX_FILES
+                && files.iter().all(|f| {
+                    dfs_name_ok(kind, &f.name)
+                        && f.data.len() <= DFS_MAX_DATA
+                        && f.holes.len() <= 4
+                        && f.holes.iter().all(|h| (*h as usize) < 1024)
+                        && (!f.dir
+                            || (depth < 2
+                                && files_ok(kind, &f.children, depth + 1)
+                                && f.children.iter().all(|c| !c.dir)))
+                        && (f.dir || f.children.is_empty())
+                })
+        }
+        let path_ok = self.path.split('/').all(|c| c.is_empty() || dfs_name_ok(self.kind, c));
+        let fault_ok = match &self.fault {
+            None => true,
+            Some(DfsFault::TruncateSectors { sectors }) => *sectors <= 64,
+            Some(DfsFault::ByteFlip { at, .. }) => *at <= 1 << 20,
+            Some(DfsFault::FatCycle { .. })
+            | Some(DfsFault::FatEarlyEoc { .. })
+            | Some(DfsFault::ProdosDirLoop { .. })
+            | Some(DfsFault::ProdosBadHeader) => true,
+            Some(DfsFault::FatOob { target, .. }) => *target <= 65535,
+            Some(DfsFault::BpbByte { .. }) => true,
+            Some(DfsFault::ProdosIndexOob { .. }) => true,
+        };
+        files_ok(self.kind, &self.files, 0) && path_ok && fault_ok
+    }
+
+    pub fn size(&self) -> u64 {
+        fn sum(files: &[DfsFile]) -> u64 {
+            files
+                .iter()
+                .map(|f| 80 + f.name.len() as u64 + f.data.len() as u64 + f.holes.len() as u64 * 8 + sum(&f.children))
+                .sum()
+        }
+        100 + sum(&self.files) + if self.fault.is_some() { 64 } else { 0 }
+    }
+}
+
+const DFS_PRODOS_NAMES: &[&str] = &["HELLO", "A.TXT", "DATA.BIN", "MYDIR", "X"];
+const DFS_FAT_NAMES: &[&str] = &["HELLO", "A.TXT", "DATA.BIN", "SUB", "X.BIN"];
+
+fn gen_dfs_data(g: &mut Source) -> Vec<u8> {
+    let n = *g.pick(&[0usize, 1, 2, 511, 512, 513, 700, 1024, 1536, 2048, 4096, DFS_MAX_DATA]);
+    (0..n).map(|i| (i % 251) as u8 ^ g.int(0u8..=3)).collect()
+}
+
+fn gen_dfs_file(g: &mut Source, kind: DfsKind, depth: usize) -> DfsFile {
+    let names = match kind {
+        DfsKind::Prodos => DFS_PRODOS_NAMES,
+        _ => DFS_FAT_NAMES,
+    };
+    let name = names[g.int(0..names.len())].to_string();
+    let dir = depth == 0 && g.bool_with(0.25);
+    let children = if dir {
+        let n = g.int(0usize..=2);
+        (0..n).map(|_| gen_dfs_file(g, kind, depth + 1)).collect()
+    } else {
+        Vec::new()
+    };
+    let data = if dir { Vec::new() } else { gen_dfs_data(g) };
+    let holes = if data.len() > SEC_DFS && g.bool_with(0.3) {
+        vec![g.int(0u16..=(data.len() / SEC_DFS).min(2) as u16)]
+    } else {
+        Vec::new()
+    };
+    DfsFile { name, data, dir, children, holes }
+}
+
+fn gen_dfs_fault(g: &mut Source, kind: DfsKind) -> DfsFault {
+    match kind {
+        DfsKind::Prodos => match g.int(0u8..=5) {
+            0 => DfsFault::TruncateSectors { sectors: *g.pick(&[0u16, 1, 2, 4, 8, 16, 32]) },
+            1 => DfsFault::ByteFlip { at: g.int(0u32..=8192), xor: *g.pick(&[1u8, 0x80, 0xff]) },
+            // The step-guard mutation only bites on a directory walk, so
+            // weight the volume-directory loop higher than the other faults.
+            2 | 3 => DfsFault::ProdosDirLoop { dir: 0 },
+            4 => DfsFault::ProdosBadHeader,
+            _ => DfsFault::ProdosIndexOob { index: g.int(0u8..=3), slot: g.int(0u8..=255) },
+        },
+        _ => match g.int(0u8..=5) {
+            // The bounds fault is the only one the FatNoBounds mutation turns
+            // into observable extra output, so it gets half the FAT faults.
+            0 | 1 | 2 => DfsFault::FatOob {
+                chain: 0,
+                // Inside the image padding, past the mounted cluster count
+                // (FAT16 is >= 4110 clusters, FAT32 is exactly 64 for the
+                // generator's small files): clean rejects, the mutation follows.
+                target: if kind == DfsKind::Fat16 { 4113 } else { 67 },
+            },
+            3 => DfsFault::FatCycle { chain: 0 },
+            4 => DfsFault::FatEarlyEoc { chain: 0 },
+            _ => DfsFault::BpbByte { off: *g.pick(&[11u8, 13, 14, 16, 17, 32, 36, 44]), val: *g.pick(&[0u8, 1, 3, 0xff]) },
+        },
+    }
+}
+
+fn gen_dfs(g: &mut Source) -> DfsCase {
+    let kind = *g.weighted(&[(4, DfsKind::Prodos), (3, DfsKind::Fat16), (3, DfsKind::Fat32)]);
+    let nfiles = g.int(0usize..=DFS_MAX_FILES);
+    let mut files: Vec<DfsFile> = (0..nfiles).map(|_| gen_dfs_file(g, kind, 0)).collect();
+    let op = if g.bool_with(0.6) { DfsOp::Cat } else { DfsOp::Ls };
+    let path = if op == DfsOp::Cat {
+        let mut all = Vec::new();
+        dfs_walk(&files, &mut all);
+        let mut file_paths: Vec<String> =
+            all.iter().filter(|(_, f)| !f.dir).map(|(p, _)| p.clone()).collect();
+        if file_paths.is_empty() {
+            files.push(DfsFile {
+                name: "A.TXT".into(),
+                data: gen_dfs_data(g),
+                dir: false,
+                children: Vec::new(),
+                holes: Vec::new(),
+            });
+            file_paths.push(files.last().unwrap().name.clone());
+        }
+        file_paths[g.int(0..file_paths.len())].clone()
+    } else {
+        let mut all = Vec::new();
+        dfs_walk(&files, &mut all);
+        let mut dir_paths: Vec<String> = all.iter().filter(|(_, f)| f.dir).map(|(p, _)| p.clone()).collect();
+        dir_paths.insert(0, String::new());
+        dir_paths[g.int(0..dir_paths.len())].clone()
+    };
+    let mut fault = if g.bool_with(0.45) { Some(gen_dfs_fault(g, kind)) } else { None };
+    let mut op = op;
+    let mut path = path;
+    // FAT chain faults only matter on a `cat` of the file whose chain was
+    // faulted (chain 0 = first top-level non-empty file); anything else
+    // would leave the fault unreachable and the search blind to it.
+    if matches!(
+        fault,
+        Some(DfsFault::FatCycle { .. }) | Some(DfsFault::FatOob { .. }) | Some(DfsFault::FatEarlyEoc { .. })
+    ) {
+        match files.iter().find(|f| !f.dir && !f.data.is_empty()) {
+            Some(f) => {
+                path = f.name.clone();
+                op = DfsOp::Cat;
+            }
+            None => fault = None,
+        }
+    }
+    DfsCase { kind, op, path, files, fault }
+}
+
+fn shrink_dfs(c: &DfsCase, visitor: &mut dyn FnMut(DfsCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: DfsCase, visitor: &mut dyn FnMut(DfsCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    if c.fault.is_some() {
+        let mut cand = c.clone();
+        cand.fault = None;
+        try_visit(cand, visitor)?;
+    }
+    for i in 0..c.files.len() {
+        let mut cand = c.clone();
+        cand.files.remove(i);
+        try_visit(cand, visitor)?;
+    }
+    for i in 0..c.files.len() {
+        if !c.files[i].data.is_empty() {
+            let mut cand = c.clone();
+            cand.files[i].data.truncate(c.files[i].data.len() / 2);
+            try_visit(cand, visitor)?;
+        }
+        if !c.files[i].holes.is_empty() {
+            let mut cand = c.clone();
+            cand.files[i].holes.clear();
+            try_visit(cand, visitor)?;
+        }
+        if c.files[i].dir && !c.files[i].children.is_empty() {
+            let mut cand = c.clone();
+            cand.files[i].children.clear();
+            try_visit(cand, visitor)?;
+        }
+    }
+    if !c.path.is_empty() && c.op == DfsOp::Ls {
+        let mut cand = c.clone();
+        cand.path = String::new();
+        try_visit(cand, visitor)?;
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_dfs(c: &DfsCase, g: &mut Source) -> DfsCase {
+    let mut m = c.clone();
+    match g.int(0u8..=3) {
+        0 => m.fault = Some(gen_dfs_fault(g, m.kind)),
+        1 => m.fault = None,
+        2 => {
+            if let Some(f) = m.files.first_mut() {
+                f.data.push(g.int(0u8..=255));
+            }
+        }
+        _ => m.op = if m.op == DfsOp::Cat { DfsOp::Ls } else { DfsOp::Cat },
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the prodoscp/fatcp slice, shrinker/mutator attached.
+pub fn prodoscp_fatcp_gen() -> impl ephyra::Gen<Value = DfsCase> {
+    gen_dfs.with_shrink(shrink_dfs).with_mutate(mutate_dfs).boxed()
+}
