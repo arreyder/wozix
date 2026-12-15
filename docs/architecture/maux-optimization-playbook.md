@@ -34,7 +34,7 @@
 | 26 | **Outline cache refill and carry the victim pointer** | A2-1039 HOST Bank 59 cache hits saved **26.19–32.68%** across three slots, reads and mutable hits, including low-byte collisions. The infrequent LRU renumber path saved **10.88–11.88%**. Bank 59 reclaimed **56 B**. | Direct Minix Bank 59. | Preserve the full zone key, invalid-slot preference, last-slot age ties, and ordered writeback before the refill. |
 | 27 | **Assumed-standard protocol tables with a query opt-in** | A2-1047 HOST `a2xterm` startup **1,572 → 224 B** incl. setup (−85.8%), keyboard query **3,680 → 0 B**, **1,027,728 → 62,382 cyc** (−93.9%) | `a2xterm` (evdev US-ASCII builtin, fixed 8x13; `-q` live queries) | X11/text clients on standard evdev servers; keep a live-query flag for nonstandard servers. |
 | 28 | **CCITT byte fold in C: `lss_crc_update`** | A2-1050 HOST mos-sim vs the bit loop (`scripts/bench-lsslot-crc.py`, real header extracted from git HEAD): **50.19–51.64%** fewer cycles at 64–576 B; object −100 B; CRCs identical. | `apps/maux/lsslot_core.h` (`lsslot -v` 256 B bus pages) | Same algebra as #22; keep the `volatile` pointer so ROM/slot reads stay ordered. |
-| 29 | **Division-free decimal conversion in hot formatters** | A2-1083 HOST mos-sim (real `gopherd.c`, `git show HEAD` vs tree): `go_u` **9,306 → ~3,000 cyc** (6-digit) and **25,946 → 3,786** (9-digit); `serve_conn` text **−9,798 B** because the 32-bit `%10`//10 sequences were inlined there. Output byte-identical over all 65,536 16-bit values + 60k 32-bit fuzz. | `gopherd.c` (`go_u`; `/status` had ten calls) | Any formatter on 65C02: the LLVM-MOS `__udivsi3`/`__umodsi3` pair costs ~2,000 cyc/digit. Subtract 8/4/2/1 place-value tables (16-bit path for ≤0xFFFF) instead. |
+| 29 | **Division-free decimal conversion in hot formatters** | A2-1083 HOST mos-sim (real `gopherd.c`, `git show HEAD` vs tree): `go_u` **9,306 → ~3,000 cyc** (6-digit) and **25,946 → 3,786** (9-digit); `gopherd.bin` **−8,448 B** because the inlined 32-bit `%10`//10 sequences in `serve_conn` (0x3596 → 0x0f50) vanish. Output byte-identical over all 65,536 16-bit values + 60k 32-bit fuzz. | `gopherd.c` (`go_u`; `/status` had ten calls) | Any formatter on 65C02: the LLVM-MOS `__udivsi3`/`__umodsi3` pair costs ~2,000 cyc/digit. Subtract 8/4/2/1 place-value tables (16-bit path for ≤0xFFFF) instead. |
 | 30 | **Batch a per-byte bridge into per-chunk writes** | A2-1083 HOST mos-sim (real `inetd.c` loops): 128-byte chunk `write()`/`net_write()` calls **128 → 1** (raw) / **13** (telnet text) / **126 → 1** (filtered path); modeled total at 300 cyc/syscall **−76..−90%**, worst CR/IAC-present chunk still **−25..−39%**; outputs byte-identical on 11 cases. | `inetd.c` bridge (`serve`) | 24/7 line-protocol bridges and any loop that writes one syscall per byte. Keep an identity fast path and *collect* the filter's output per flush, or the fallback still pays per byte. |
 
 ## Rejected / Dead-End Optimizations (Do Not Retry Without New Evidence)
@@ -509,8 +509,8 @@ any cycle number is trusted):
 - **gopherd builders** (rows 29): local-pointer append and 8/4/2/1
 table conversion. `mos-sim -Os`: `/` 40,046 → 27,324 (−31.8%), `/status`
 71,517 → 50,379 (−29.6%), `/fortunes` 5,343 → 3,871 (−27.6%), file fetch
-5,544 → 4,951 (−10.7%). `gopherd.bin` 28,810 → 19,987 B (−8,823) and the
-soft-stack room 12,050 → 20,878 B, because the 32-bit divide helpers no
+5,544 → 4,951 (−10.7%). `gopherd.bin` 28,810 → 20,362 B (−8,448) and the
+soft-stack room 12,050 → 20,502 B, because the 32-bit divide helpers no
 longer inline into `serve_conn` (0x3596 → 0x0f50 bytes there). `go_u` is
 exhaustively equivalent (all 16-bit + 60k 32-bit fuzz); the `/status`
 kernel scan stays at 48 `maux_kstat_proc` calls, matching the SDK-wide
