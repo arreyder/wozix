@@ -1293,3 +1293,54 @@ fn mutate_net(c: &NetCase, g: &mut Source) -> NetCase {
 pub fn net_gen() -> impl ephyra::Gen<Value = NetCase> {
     gen_net.with_shrink(shrink_net).with_mutate(mutate_net).boxed()
 }
+
+/// Adversarial guest-cycle case (A2-1098, ROCK-P2e `#7`): a COPYIN
+/// bulk-transfer case with IRQ injection excluded (handler cycles are
+/// not part of the transfer guardrail). Reuses the CopyCase axes —
+/// length, src/dst offsets (page-crossing), card state, bank.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PerfCase {
+    pub case: CopyCase,
+}
+
+impl PerfCase {
+    pub fn in_support(&self) -> bool {
+        self.case.direction == Direction::CopyIn
+            && self.case.irq_at_cycle.is_none()
+            && self.case.in_support()
+    }
+    pub fn size(&self) -> u64 {
+        self.case.size()
+    }
+    pub fn to_copy_case(&self) -> CopyCase {
+        let mut c = self.case.clone();
+        c.irq_at_cycle = None;
+        c
+    }
+}
+
+fn gen_perf(g: &mut Source) -> PerfCase {
+    let mut case = gen_direction(g, Direction::CopyIn);
+    case.irq_at_cycle = None;
+    PerfCase { case }
+}
+
+/// One-step shrinker only (see `shrink_case`): delegate to the CopyCase
+/// shrinker, IRQ always cleared on candidates.
+fn shrink_perf(c: &PerfCase, visitor: &mut dyn FnMut(PerfCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    shrink_case(&c.case, &mut |mut cand| {
+        cand.irq_at_cycle = None;
+        visitor(PerfCase { case: cand })
+    })
+}
+
+fn mutate_perf(c: &PerfCase, g: &mut Source) -> PerfCase {
+    let mut case = mutate_case(&c.case, g);
+    case.irq_at_cycle = None;
+    PerfCase { case }
+}
+
+/// Generator for the adversarial cycle slice, shrinker/mutator attached.
+pub fn perf_gen() -> impl ephyra::Gen<Value = PerfCase> {
+    gen_perf.with_shrink(shrink_perf).with_mutate(mutate_perf).boxed()
+}

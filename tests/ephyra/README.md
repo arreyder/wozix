@@ -1,4 +1,4 @@
-# tests/ephyra — ROCK-P1a/P1b/P2a/P2b/P2c/P2d adapter (opt-in, HOST-only)
+# tests/ephyra — ROCK adapter (opt-in, HOST-only; complete P1+P2)
 
 Isolated Ephyra workspace driving the deterministic `a2emu65` simulator over
 COPYIN/COPYOUT + LSEG2/LC-bank cases. This directory is **not** referenced by
@@ -44,6 +44,8 @@ CARGO_BUILD_JOBS=6 cargo run -- vfscase <vfscase.json> [--mutate]  # #9 Minix VF
 CARGO_BUILD_JOBS=6 cargo run -- vfsreplay <vfscase.json> [--mutate] # two identical VFS runs or exit 1
 CARGO_BUILD_JOBS=6 cargo run -- netcase <netcase.json> [--mutate]  # #8 SLIP case (A2-1096)
 CARGO_BUILD_JOBS=6 cargo run -- netreplay <netcase.json> [--mutate] # two identical SLIP runs or exit 1
+CARGO_BUILD_JOBS=6 cargo run -- percase <perfcase.json> [--mutate]  # #7 cycle guardrail case (A2-1098)
+CARGO_BUILD_JOBS=6 cargo run -- perfreplay <perfcase.json> [--mutate] # two identical cycle runs or exit 1
 ```
 
 Run `cargo test` under a hard memory cap, e.g. `ulimit -v 4194304`
@@ -121,3 +123,11 @@ Knobs: `A2E_TIMEOUT_MS` (per-case driver timeout, default 2000), `A2_ROOT`
   fail `net:encode_mismatch` only (rx uses the clean build), shrink
   to one $16-bearing frame, replay byte-identically, and pass
   unmutated.
+- Perf slice (`tests/perf_slice.rs`, ROCK-P2e `#7`, completes ROCK-P2):
+  adversarial COPYIN lengths/offsets/cards profiled for exact a2emu65
+  cycles against a card-regime guardrail bound (RAM: 200 + 14/byte +
+  128/chunk; ROM template loop: 200 + 20/byte), with a Pareto sweep
+  (monotone in len >= 32, asymptotic ratio band). Mutation control
+  tightens the per-byte budget by 8 in the fixture only; it must fail
+  `perf:cycle_bound` only (guest cycles unchanged), shrink to
+  len <= 64, replay byte-identically, and pass unmutated.

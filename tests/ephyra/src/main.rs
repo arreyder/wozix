@@ -16,7 +16,8 @@
 //! ```
 
 use a2_ephyra_adapter::bank1::run_b1;
-use a2_ephyra_adapter::case::{B1Case, CopyCase, DiffCase, Direction, NetCase, ProcCase, VfsCase, copy_gen};
+use a2_ephyra_adapter::case::{B1Case, CopyCase, DiffCase, Direction, NetCase, PerfCase, ProcCase, VfsCase, copy_gen};
+use a2_ephyra_adapter::perf::run_perf;
 use a2_ephyra_adapter::net::run_net;
 use a2_ephyra_adapter::vfs::run_vfs;
 use a2_ephyra_adapter::proc::run_proc;
@@ -48,6 +49,8 @@ fn main() {
         "vfsreplay" => cmd_vfs(&args, true),
         "netcase" => cmd_net(&args, false),
         "netreplay" => cmd_net(&args, true),
+        "percase" => cmd_perf(&args, false),
+        "perfreplay" => cmd_perf(&args, true),
         other => {
             eprintln!("unknown command {other:?} (expected run|replay|case)");
             2
@@ -480,6 +483,63 @@ fn cmd_net(args: &[String], replay: bool) -> i32 {
             }
             _ => {
                 eprintln!("net replay divergence");
+                1
+            }
+        },
+    }
+}
+
+fn cmd_perf(args: &[String], replay: bool) -> i32 {
+    let Some(path) = args.get(1) else {
+        eprintln!("usage: a2-ephyra percase <case.json> [--mutate]  (JSON: PerfCase wrapping a CopyCase)");
+        return 2;
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("read {path}: {e}");
+            return 2;
+        }
+    };
+    let case: PerfCase = match serde_json::from_str(&text) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("parse {path}: {e}");
+            return 2;
+        }
+    };
+    let mutate = args.iter().any(|a| a == "--mutate");
+    let one = |case: &PerfCase| match run_perf(case, mutate) {
+        Ok(res) => {
+            let mut v = serde_json::to_value(&res).expect("perf result serializes");
+            v["case"] = serde_json::to_value(case).expect("perf case serializes");
+            v["mutated"] = serde_json::Value::Bool(mutate);
+            v["artifacts"] = serde_json::to_value(a2_ephyra_adapter::perf::perf_artifact_map())
+                .expect("artifact map serializes");
+            println!("{v}");
+            Some(res)
+        }
+        Err(e) => {
+            eprintln!("driver error: {e}");
+            None
+        }
+    };
+    match one(&case) {
+        None => 1,
+        Some(first) if !replay => {
+            if first.passed { 0 } else { 1 }
+        }
+        Some(first) => match one(&case) {
+            Some(second)
+                if second.passed == first.passed
+                    && second.failure_signature == first.failure_signature
+                    && second.cycles == first.cycles
+                    && second.bound == first.bound =>
+            {
+                0
+            }
+            _ => {
+                eprintln!("perf replay divergence");
                 1
             }
         },

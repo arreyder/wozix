@@ -174,3 +174,12 @@ pub fn assert_net_case(case: &crate::case::NetCase, mutate: bool) {
     require(r.checks.rx_events_ok, "net:rx_event", "receiver events != model receiver");
     require(r.checks.counters_ok, "net:state_counters", "receiver counters != model counters");
 }
+
+/// Adversarial cycle guardrail oracle (A2-1098): copy correctness,
+/// then exact determinism, then the cycle bound.
+pub fn assert_perf_case(case: &crate::case::PerfCase, mutate: bool) {
+    let r = crate::perf::run_perf(case, mutate).expect("a2emu65 perf run");
+    require(r.checks.copy_ok, "perf:copy_failed", "COPYIN case failed its copy oracle");
+    require(r.checks.deterministic_ok, "perf:nondeterministic", "guest cycles differ across replays");
+    require(r.checks.bound_ok, "perf:cycle_bound", "guest cycles exceed Pareto guardrail bound");
+}
