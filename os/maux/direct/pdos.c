@@ -978,9 +978,17 @@ static const uint8_t plens[0xD2 - 0xC0] = {
 extern uint8_t tmpfs_execute(uint8_t cmd);
 
 /* Named operations pass the VFS prefix to Bank 58. The backend reads
- * the same Main parameter list as Minix and decides mount ownership. */
+ * the same Main parameter list as Minix and decides mount ownership.
+ * A2-1108: the bank lives in main zero page $53; a card with no room for
+ * a tmpfs publishes $FF (A2K_TMPFS_NONE, A2-1122 -- never 0, which the
+ * bulk copy would confuse with the COPYIN vector index), so every route
+ * into Bank 58 is gated on it. */
+#define TMPFS_BANK (*(volatile uint8_t *)0x53)
+#define TMPFS_NONE 0xFF
 static NOINLINE uint8_t tmpfs_route(uint8_t cmd)
 {
+    if (TMPFS_BANK == TMPFS_NONE)
+        return E_CALL;
     if (cmd >= 0xCA && cmd <= 0xD1)
         return (uint8_t)(arg[1] - 0x10) < 8 ? tmpfs_execute(cmd) : E_CALL;
     if (cmd == 0xC5 || cmd == 0xC6 || cmd == 0xC7 || cmd == 0xC9)
@@ -1027,7 +1035,7 @@ uint8_t pd_call(uint8_t cmd, uint16_t list)
     if (arg[0] != pcounts[i])
         return E_PCOUNT;
 #ifdef A2_TMPFS
-    if (cmd == 0xCC && !arg[1])
+    if (TMPFS_BANK != TMPFS_NONE && cmd == 0xCC && !arg[1])
         tmpfs_execute(cmd); /* a volume-wide close still closes the Minix side */
     if (cmd != 0xC2) {
         i = tmpfs_route(cmd);

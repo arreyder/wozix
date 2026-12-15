@@ -1,8 +1,8 @@
-/* P1_MAINCALL uses a fixed immediate when returning to auxiliary RAM.
+/* P1_MAINCALL and the bulk copy read the selected bank from main zero
+ * page: $52 is the live one, $53 the tmpfs and $54 the VFS (A2-1108).
  * The global VFS lock serializes this scoped override. Each nested copy
- * selects Bank 58 in the bulk IRQ shadow before enabling IRQs. Restore
- * both selectors and the Main pseudo-registers before returning. */
-#define TMPFS_P1_BANK 0x015a
+ * selects the tmpfs in the bulk IRQ shadow before enabling IRQs. Restore
+ * the live bank and the Main pseudo-registers before returning. */
         .section .bss.zpsave,"aw",@nobits
 zpsave:
         .skip 32
@@ -20,9 +20,8 @@ backend_entry:
         sta 0
         lda #0xc0
         sta 1
-        ldx #58
-        stx TMPFS_P1_BANK
-        stx TMPFS_BULK_BANK
+        ldx $53
+        stx $52
         tya
         jsr backend_call
         tay
@@ -31,8 +30,7 @@ backend_entry:
         sta 0,x
         dex
         bpl 2b
-        ldx #59
-        stx TMPFS_P1_BANK
-        stx TMPFS_BULK_BANK
+        ldx $54
+        stx $52
         tya
         rts

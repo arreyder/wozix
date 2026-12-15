@@ -9,17 +9,26 @@ No ProDOS code is on the volume or in memory.
     scripts/build-direct-workstation-image.sh   # the card with everything
     scripts/test-direct-workstation.sh  # HOST tests of it
 
-**Needs:** 65C02, at least 61 RamWorks banks (4 MB in practice), a SmartPort
-card, and **a mouse card or Mockingboard**: without a timer the keyboard is
-never read (the boot messages say which was found). MAME-qualified by A2-1069
-(three boots, 163/163 checks on the 64-bank split card, `ws.hdv` `8f9e519e…`);
-physical hardware pending.
+**Needs:** 65C02, a SmartPort card, **at least 7 RamWorks banks (448 KiB)** —
+8 banks (512 KiB) with the tmpfs — and **a mouse card or Mockingboard**:
+without a timer the keyboard is never read (the boot messages say which was
+found). The VFS and the tmpfs place themselves from a2boot's bank probe
+(A2-1108): the VFS is the bank below the parking bank (N-2), the tmpfs the
+one below that, and the tmpfs is left out entirely below 8 banks, so the
+same volume loads on 256 KiB, 512 KiB, 1 MB and 4 MB cards. 4 banks
+(256 KiB) boot but cannot schedule a shell — the idle process, the shell
+and a foreground program each need a pool bank — so 256 KiB is routed to
+Wozix-128's process swapping (A2-1122). Every other bank 1..N-2 is a
+process bank. The `a2-1114` line was MAME-qualified by A2-1125 (2 boots,
+62 + 77 checks, 64-bank split card, `ws.hdv` `bc0d5cf7…`); this merged
+P5.2 line is pending re-qualification.
 
 ## How it works
 
 The maux kernel reaches storage only through the ProDOS 8 MLI. Here `$BF00`
 jumps to glue at `$1000` which hands the call to `pdos.c`, an implementation
-of those calls on the Minix library, in RamWorks bank 59. FDs are Minix
+of those calls on the Minix library, in the card's top banks (A2-1108: the
+VFS bank is banks-2). FDs are Minix
 inodes, `lseek` is `SET_MARK` and paths are Minix paths from `/`.
 
 For raw reads, `__init` queries units 1 and 2 on each SmartPort identified by
@@ -112,8 +121,9 @@ overruns); `--ppp` remains open.
 | LC `$E100-$E1FF` | Main IRQ entry (`$FFFE` → `BULK_IRQ`) and the shared VFS/file bulk copy (A2-1003). The copies run with IRQs enabled in bounded windows and service the SSC/timer ISR inside them; task switches wait for the syscall boundary, W5100 indirect-pointer access is serialized, and SmartPort firmware still runs IRQs masked with SSC flow held |
 | LC `$E200-$FEFF` | the **driver arena** (7,424 B): `/lib/drv/*.drv` images, below; nothing stays there unless a driver says it is resident. `$FF00-$FFFF` is the vectors and the `RTS` at `$FF58` |
 | LC bank 1 `$D000-$DFFF` | the **LC bank 1 island** (A2-1085 + A2-1090): 1,317 B at `$D000-$D524` (procmli2, procpool, procsig2 + the IRQ-clean procsig subset, PSTAT), staged by a2boot's version-2 `lcb1:` record; the rest free. Reached by `B1_CALL`, the `jmp (cell)` stubs and the SYS_PSTAT/SYS_SIGNAL/SYS_SIGPEND/SYS_DUP2/SYS_FDSTAT table slots, not `KSEG_CALL` |
-| aux bank 59 | Minix library and `pdos.c` (own link script, `b59.ld`); the `-DA2_TMPFS=1` build's static image ends at `$BAD2` (`.bss` + `.noinit`), **254 B below the fixed page at `$BBD0`** (the plain build ends at `$B97A`, 598 B below); the soft stack `$BC00-$BFFF` is gated at 800 B by `scripts/check-b59-stack.py` (A2-1042/1073/1079 measured the pre-merge values) |
-| aux bank 58 | the workstation `tmpfs` backend (A2-1042): a flat 64 KiB bank holding the 32-file table and 256-byte pages for `/tmp` and `/var/run`, reached from Bank 59 through the page-one gateway; the plain direct build omits it |
+| main ZP `$52`-`$54` | A2-1108 placement plane, written by a2boot's `jump_kernel`: `$52` the live bulk bank (swapped to the tmpfs for a Bank-58 call), `$53` the tmpfs bank (`$FF` = none), `$54` the VFS bank. The kernel probe, the page-1 windows and `pdos.c` read them |
+| aux bank N-2 (the VFS) | Minix library and `pdos.c` (own link script, `b59.ld`); the `-DA2_TMPFS=1` build ends at `$BB24` (`.bss` + `.noinit`), 172 B below the fixed page at `$BBD0` (the pre-tmpfs build ended at `$B5C3`, 1,549 B below); the soft stack `$BC00-$BFFF` is gated at 800 B by `scripts/check-b59-stack.py` |
+| aux bank N-3 (the tmpfs) | the workstation `tmpfs` backend (A2-1042): a flat 64 KiB bank holding the 32-file table and 256-byte pages for `/tmp` and `/var/run`, reached from the VFS bank through the page-one gateway; the plain direct build omits it |
 
 ## Apple Language Card bank 1: the island and `B1_CALL` (A2-1085, expanded by A2-1090)
 
@@ -169,7 +179,7 @@ shell commands on a cold boot in the CPU harness (`os/maux/a2boot/test/sim.c`),
 from the Return key to the last output, and counts the SmartPort blocks
 moved. The harness card is instant, so the disk is not in the cycle counts:
 the script adds an assumed 12,000 cycles a block for an estimate. `--profile`
-writes a PC histogram per command (`k` kernel, `v` bank 59, `u` user).
+writes a PC histogram per command (`k` kernel, `v` the VFS bank, `u` user).
 
 Most of a command's time was the file layer: a 512-byte read cost 78,000
 cycles, 150 a byte, in a bit-at-a-time free count (`df`), 32-byte bank
@@ -918,7 +928,8 @@ therefore the first poke of `$C0B4-$C0B7` the runbook asks to wait for.
 
 ### Workstation temporary storage
 
-The direct workstation build reserves RamWorks bank 58 for the flat
+The direct workstation build reserves the bank below the VFS (A2-1108:
+the top-of-RAM tmpfs bank, banks-3; bank 58 of a 64-bank card) for the flat
 `/tmp` and `/var/run` mounts. Their root ownership is UID/GID 0, with
 modes 01777 and 0755. The file table holds up to 32 regular files across
 the two mounts. The backend allocates 256-byte pages from the ordinary
@@ -928,13 +939,15 @@ pages. Moving a file within one mount preserves its data and ownership.
 The mount trees are flat and supply synthetic directory records through
 the existing ProDOS-style interface.
 
-Bank 59 keeps its Minix cache and sends named requests to Bank 58 using
-the direct VFS page-one gateway. The backend returns an unclaimed path
+The VFS bank keeps its Minix cache and sends named requests to the tmpfs
+bank using the direct VFS page-one gateway; `$53` is zero on a card with
+fewer than 8 banks and the tmpfs is left out. The backend returns an unclaimed path
 to Minix. Bank 58 uses its own reference range and temporarily selects
 its bank for nested bulk transfers. ROM-mapped calls use Minix because
 the page-one firmware vector table only has the four original entries.
 
 The hosted and ordinary direct-Minix builds omit the RAM backend.
-The direct loader still requires a separate Bank 59 and top staging
-bank, so stock machines use the hosted Minix path. The on-disk mount
+The direct loader still requires a separate VFS bank and the top staging
+bank, so a 1-bank stock machine uses the hosted Minix path (A2-1107's
+Wozix-128 work explores that, not this build). The on-disk mount
 directories remain present for Minix fallback.

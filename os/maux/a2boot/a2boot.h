@@ -83,8 +83,42 @@ typedef unsigned long u32;
  * The entry is jumped to with interrupts off, decimal clear, the stack at
  * $FF, main memory, ZP and stack selected, RamWorks bank 0, ROM at
  * $D000-$FFFF, text mode in BI_COLS columns. */
-#define A2K_VERSION   2
+#define A2K_VERSION   3
 #define A2K_VERSION_1 1     /* accepted: no LC bank 1 segments */
+#define A2K_VERSION_2 2     /* accepted: LC bank 1 segments */
+/* Version 3 adds top-relative aux banks.  An aux segment's bank byte is
+ * 1: the VFS, the top bank (banks-1); or 2: the tmpfs, banks-3 -- left out
+ * entirely, and only there, below A2K_TMPFS_BANKS.  Main segments park in
+ * banks-2 until the jump, so no aux segment may name that bank.  An older
+ * stage refuses a version-3 image, and a version-1/2 image keeps its
+ * literal banks, so /boot/maux.old rollback stays clean. */
+/* A2K_MIN_BANKS is the STRUCTURAL floor: below it the placement (VFS at
+ * banks-1, parking at banks-2, tmpfs at banks-3) has no room for the
+ * annex, the pid bank and the VFS at once.  A card this small loads and
+ * boots, but cannot schedule a shell.  The OPERATIONAL floor is 7 banks
+ * (448 KiB): the VFS + the idle process + a shell + a foreground program;
+ * 8 banks (512 KiB) add the tmpfs (A2-1122).  4 banks / 256 KiB is routed
+ * to Wozix-128's process swapping. */
+#define A2K_MIN_BANKS 4     /* 256 KiB: the structural floor (loads, no shell) */
+#define A2K_TMPFS_BANKS 8   /* 512 KiB: VFS + tmpfs + room for processes */
+/* The loader leaves the placement in main zero page for the kernel: the
+ * VFS bank, the tmpfs bank and the live bulk-copy bank, which a Bank-58
+ * call swaps to the tmpfs bank for its duration (A2-1108).  A missing
+ * tmpfs is A2K_TMPFS_NONE, NOT 0: the bulk copy tests the tmpfs bank with
+ * `cpx $53`, and X=0/2/4/6 are the P1 vector indices -- a 0 there made a
+ * COPYIN upcall jump into bank 0 (A2-1119/A2-1122). */
+#define A2K_ZP_VFS    0x54
+#define A2K_ZP_TMPFS  0x53
+#define A2K_ZP_CUR    0x52
+#define A2K_TMPFS_NONE 0xFF /* no tmpfs: no real bank number, no P1 index */
+/* The placement itself: the VFS is the top bank, the tmpfs two below it
+ * (or none below A2K_TMPFS_BANKS), and the main segments park in banks-2.
+ * Keep these the only copy of the arithmetic. */
+#define A2K_VFS_BANK(banks)   ((u8)((banks) - 1))
+#define A2K_TMPFS_BANK(banks) ((banks) >= A2K_TMPFS_BANKS ? (u8)((banks) - 3) : A2K_TMPFS_NONE)
+#define A2K_PARK_BANK(banks)  ((u8)((banks) - 2))
+#define A2K_AUX_VFS     1   /* version 3 aux bank byte: the VFS */
+#define A2K_AUX_TMPFS   2   /* version 3 aux bank byte: the tmpfs */
 #define A2K_MAXSEG    12    /* 9 used by the direct image; headroom */
 #define A2K_SEGS      16
 #define A2K_SEGSIZE   8

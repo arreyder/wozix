@@ -72,9 +72,6 @@ git -C "$K" am --abort >/dev/null 2>&1 || true
 git -C "$K" fetch -q "$MP" HEAD
 git -C "$K" checkout -qf "$base"
 kernel_patches=("$ROOT"/os/maux/direct/kernel/0*.patch)
-if [ -n "$TMPFS" ]; then
-    kernel_patches+=("$ROOT/os/maux/direct/tmpfs/reserve-bank.patch")
-fi
 git -C "$K" -c user.name=apple2-lab -c user.email=apple2-lab@wozix.invalid \
     am -q "${kernel_patches[@]}"
 # Use this checkout's dependency tree even when the patch stack records a
@@ -138,21 +135,24 @@ echo "== VFS bank: pdos.c on the pinned Minix library =="
     b59_flags=()
     if [ -n "$TMPFS" ]; then
         T="$ROOT/os/maux/direct/tmpfs"
-        bank_operand=$(awk '$3 == ".tmpfs_bulk_bank" {print "0x" $2; exit}' bulkio.lbl)
-        test -n "$bank_operand"
-        python3 -I - "$bank_operand" <<'PYCODE'
+        cpx_operand=$(awk '$3 == ".tmpfs_cpx_bank" {print "0x" $2; exit}' bulkio.lbl)
+        bulk_operand=$(awk '$3 == ".tmpfs_bulk_bank" {print "0x" $2; exit}' bulkio.lbl)
+        test -n "$cpx_operand" -a -n "$bulk_operand"
+        python3 -I - "$cpx_operand" "$bulk_operand" <<'PYCODE'
 from pathlib import Path
 import sys
 
+# A2-1108: the page-1 windows and the bulk copy read the banks from main
+# zero page: $54 the VFS, $52 the live bulk bank.
 p1 = Path("p1code.bin").read_bytes()
-assert p1[17:22] == bytes.fromhex("a03b8c73c0"), "page-one restore instruction changed"
+assert p1[9:11] == bytes.fromhex("a454"), "page-one entry bank instruction changed"
+assert p1[17:19] == bytes.fromhex("a452"), "page-one restore bank instruction changed"
 bulk = Path("bulkio.lc").read_bytes()
-operand = int(sys.argv[1], 0) - 0xe100
-assert bulk[operand-1:operand+1] == bytes.fromhex("a93b"), "bulk target-bank instruction changed"
+assert bulk[int(sys.argv[1], 0) - 0xe100] == 0x53, "bulk tmpfs-bank instruction changed"
+assert bulk[int(sys.argv[2], 0) - 0xe100] == 0x52, "bulk live-bank instruction changed"
 PYCODE
         "$L/mos-common-clang" -mcpu=mos65c02 -c "$T/upcall.s" -o tmpfs-upcall.o
-        "$L/mos-common-clang" -mcpu=mos65c02 -DTMPFS_BULK_BANK="$bank_operand" \
-            -c "$T/entry.S" -o tmpfs-entry.o
+        "$L/mos-common-clang" -mcpu=mos65c02 -c "$T/entry.S" -o tmpfs-entry.o
         "$L/mos-common-clang" -mcpu=mos65c02 -Oz -flto -nostartfiles -I "$O" -T "$T/bank58.ld" \
             -Wl,--gc-sections -Wl,-Map=b58.map -o b58.bin tmpfs-entry.o "$T/dispatch.c" b59stub.o \
             -Wl,--start-group -lc -Wl,--end-group -linit-stack
@@ -213,16 +213,20 @@ echo "== /boot/maux =="
 lseg=("main:0x1300:$K/build/MAUXPLAY_LSEG" "main:0x1B00:$K/build/MAUXPLAY_LSEG2")
 ramfs=()
 if [ -n "$TMPFS" ]; then
-    # Adjacent staging ranges share one descriptor, leaving one for Bank 58.
+    # Adjacent staging ranges share one descriptor, leaving one for the
+    # tmpfs.  A2-1108: the tmpfs is the last segment -- a card below 8 banks
+    # stops before it -- and the banks are top-relative, placed by a2boot
+    # from the $C073 probe (the VFS below the parking bank, the tmpfs below
+    # that).
     cat "$K/build/MAUXPLAY_LSEG" "$K/build/MAUXPLAY_LSEG2" >"$O/lseg-stage.bin"
     lseg=("main:0x1300:$O/lseg-stage.bin")
-    ramfs=("aux58:0x0200:$O/b58.bin")
+    ramfs=("top2:0x0200:$O/b58.bin")
 fi
 python3 -I scripts/a2boot_image.py kernel --out "$O/maux.a2k" --entry 0xA800 \
     "main:0x2000:$K/build/MAUXPLAY.SYSTEM" "${lseg[@]}" \
     "main:0x1000:$O/direct.res" "main:0xA800:$O/direct.init" \
     "main:0xB400:$K/build/MAUXPLAY_KSEG" "main:0x0A00:$O/copyin.page" \
-    "aux59:0x0200:$O/b59.bin" "${ramfs[@]}" "lcb1:0xD000:$O/bank1.bin"
+    "top1:0x0200:$O/b59.bin" "lcb1:0xD000:$O/bank1.bin" "${ramfs[@]}"
 python3 -I -B scripts/check-lc-map.py --obj-dir "$O"
 
 echo "== root file system =="

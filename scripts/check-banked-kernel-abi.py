@@ -208,14 +208,14 @@ def bank59(sym):
     # Bind the disassembly to the loaded image. Keep the only mapping
     # transitions in the separately reviewed page-one template.
     image = (OBJ / 'b59.bin').read_bytes()
-    template = bytes.fromhex('8d02c0 8d04c0 201f10 a03b 8c73c0 207801 a03b 8c73c0 '
+    template = bytes.fromhex('8d02c0 8d04c0 201f10 a454 8c73c0 207801 a452 8c73c0 '
                              '8d03c0 8d05c0 60 7c4001 8d03c0 8d05c0 200002 8d02c0 8d04c0 60 2c12c0 10e8 4c03e1')
     require(image[8:64] == template == (OBJ / 'p1code.bin').read_bytes(), 'page-one bank flips')
     res = (OBJ / 'direct.res').read_bytes()
     labels = {n: int(a, 16) for a, n in re.findall(r'al (\w+) \.(\w+)', (OBJ / 'direct.lbl').read_text())}
     pc = labels['vfs_call'] - 0x1000
     cur = labels['vfs_cur_bank'].to_bytes(2, 'little')
-    require(res[pc+41:pc+49] == bytes.fromhex('a93b 8d73c0 206801') and
+    require(res[pc+41:pc+49] == bytes.fromhex('a554 8d73c0 206801') and
             res[pc+52:pc+58] == b'\xad' + cur + bytes.fromhex('8d73c0'), 'VFS bank select/restore')
     gap = labels['vfs_irq_gap']
     require(res[0x1f:0x22] == b'\x4c' + gap.to_bytes(2, 'little'), 'IRQ gap vector')

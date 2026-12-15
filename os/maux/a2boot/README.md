@@ -7,7 +7,12 @@ Boots a Minix v2 volume on a SmartPort card with no ProDOS.
 | 1 | boot block, run at `$0801` | 512 B | loads stage 2 by SmartPort `READ` |
 | 2 | file `/boot/a2boot`, run at `$0C00` | 8 KiB | machine check, menu, loads a kernel |
 
-Needs a 65C02 (stage 2 says so on a 6502) and auxiliary memory.
+Needs a 65C02 (stage 2 says so on a 6502) and auxiliary memory. **The
+operational floor is 7 RamWorks banks (448 KiB)** — the VFS + the idle
+process + a shell + a foreground program — and **8 banks (512 KiB)** add the
+tmpfs; the loader itself refuses below 4 banks (256 KiB), which boot but
+cannot schedule a shell, so that size is routed to Wozix-128's process
+swapping (A2-1122).
 
 ## Build and install
 

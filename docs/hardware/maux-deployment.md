@@ -15,7 +15,7 @@ Evidence classes follow [maux-architecture.md](../research/maux-architecture.md)
 | **65C02** | about 820 65C02-only instructions in the kernel (549 `STZ`, 247 `BRA`, `PHX`/`PLX`/`TSB`, `(zp)` mode) and about 4,400 in utilities. A port to NMOS would be a rewrite | [M] source count |
 | Enhanced IIe ROM | maux's stated target; no specific ROM dependency was found in this study | [D], [?] |
 | RAMWorks-family aux card with **≥ 3 distinct banks** | bank 0 = annex, bank 1 = shell; the free list needs more; 128 KiB gives zero process banks | [S] `PRC_BANKPROBE` |
-| Practical RAM | 256 KiB runs a few processes (`CONFIG_INIT_IN_BANK0` exists for 4-bank cards); 1 MiB+ for normal use; 4 MiB = 47 processes plus a 16-bank pool | [S][D] |
+| Practical RAM | 256 KiB (4 banks) boots but cannot schedule a shell; **448 KiB (7 banks) is the operational floor** (8 banks / 512 KiB with the tmpfs); 1 MiB+ for normal use; 4 MiB = 47 processes plus a 16-bank pool (A2-1122) | [S][D] |
 | Timer | Mockingboard 6522 **in slot 4**, or AppleMouse in slot 4 or 5; otherwise cooperative scheduling only | [S] `timer.s` (`MB_SLOT 4`) |
 | Boot and storage | ProDOS boot of `MAUX.SYSTEM` from a block device holding the play image (4 MiB, 8,192 blocks) or the release image (32 MiB); 140 KiB floppies are not supported | [D] SUPPORT.md |
 | Serial (optional) | SSC found by its **slot ROM signature**; interrupt receive (0005) needs the SSC IRQ switch ON | [S] `ser.s`, `procnet.s` |

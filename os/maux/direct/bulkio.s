@@ -47,7 +47,10 @@ irq_return:
 ; callers validate the buffer ranges. SmartPort firmware keeps I set.
 vfs_copy:
         .ifdef A2_TMPFS
-        cpx #58
+        .export tmpfs_cpx_bank
+tmpfs_cpx_bank = * + 1          ; the tmpfs bank, zero page $53 (A2-1108);
+        cpx $53                 ; A2K_TMPFS_NONE ($FF) when disabled, so
+                                ; this can never match X=0/2/4/6 (A2-1122)
         bne :+
         stx $C073
         jmp P1_AUXCALL
@@ -57,9 +60,9 @@ vfs_copy:
         bcs vfs_firmware
         .ifdef A2_TMPFS
         .export tmpfs_bulk_bank
-tmpfs_bulk_bank = * + 1         ; operand overridden inside the Bank 58 call
+tmpfs_bulk_bank = * + 1         ; the live bulk bank, zero page $52
         .endif
-        lda #RW_VFS_BANK
+        lda $52                 ; the live bulk bank (A2-1108)
         .ifdef A2_TMPFS
         sta $C073
         .endif

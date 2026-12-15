@@ -331,6 +331,25 @@ jump_kernel:
         sta     RAMWRTOFF
         sta     $C008                   ; main ZP and stack
         sta     $C000                   ; 80STORE off
+        ; A2-1108: publish the placement in main zero page -- $52 the live
+        ; bulk bank, $53 the tmpfs ($FF = none, never 0: X=0 is COPYIN),
+        ; $54 the VFS.  g_val is the
+        ; parking bank, banks-2; the VFS is the top bank (banks-1) and the
+        ; tmpfs banks-3 (A2K_TMPFS_BANKS and up).  The kernel's probe and
+        ; the VFS's page-1 windows read them; ALTZP is main until the
+        ; kernel sets it.
+        lda     g_val
+        clc
+        adc     #1              ; the VFS, banks-1
+        sta     $54
+        sta     $52
+        ldx     #$FF            ; A2K_TMPFS_NONE: never a P1 vector index
+        cmp     #7              ; banks-3 >= 5, i.e. banks >= 8
+        bcc     zp_skip
+        sec
+        sbc     #2
+        tax
+zp_skip:stx     $53
         lda     g_addr                  ; the entry, out of reach of the moves
         sta     zp_n
         lda     g_addr+1
