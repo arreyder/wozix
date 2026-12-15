@@ -1,0 +1,57 @@
+From 9fd90540e25d8c1101cc8c9d0f7c4953422edf80 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Tue, 15 Dec 2026 01:41:13 -0600
+Subject: [PATCH] Direct kernel: the masked-TX serial sampler respects the RX
+ high water (A2-1106)
+
+SER_SAMPLE -- the 6551 receiver probe SER_TXWAIT runs inside every
+transmit window -- called SER_TAKE unconditionally, unlike SER_POLL,
+which stops reading at SER_HIWATER and holds the sender. A burst
+arriving during a long write window could therefore walk SER_BYTES to
+255, where SER_TAKE drops the byte into NET_STATB+4 and the SLIP frame
+loses it.
+
+On the A2-1106 merged P4.10c line the flat layout changed the window
+timing just enough to trip this deterministically: the workstation
+ssc-burst gate lost three bytes and one of sixty replies
+(jumper-off slip 9600/176B, 13/13 runs; both parent branches 16/16
+clean). Guard the sample with the same high-water test SER_POLL uses
+and leave the byte in the card; the next poll sees the high water and
+SER_HOLDs the sender. SER_SAMPLE must not call SER_HOLD itself: SER_HOLD
+reaches SER_SAMPLE through its tail jump.
+
+Cost: +7 flat bytes (flat free 2,229 -> 2,222 B, floor 512).
+---
+ src/kernel/ser.s | 15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/src/kernel/ser.s b/src/kernel/ser.s
+index b4903b4..1f568ab 100644
+--- a/src/kernel/ser.s
++++ b/src/kernel/ser.s
+@@ -154,9 +154,20 @@ SER_SAMPLE  ldx   SER_BASELO
+             beq   :done
+             ldy   NET_ON
+             beq   :done
+-            pha
++            pha                     ;keep the status for the caller
++*-- A2-1106: this masked-TX sampler must respect the ring's high
++*-- water like SER_POLL does. Without the guard a burst arriving
++*-- during a write window walks SER_BYTES to 255 and SER_TAKE
++*-- drops the byte (NET_STATB+4); on the merged P4.10c line the
++*-- layout tipped that window into three drops and one lost SLIP
++*-- frame. Leave the byte in the card instead: the next poll sees
++*-- the high water and SER_HOLDs the sender (SER_SAMPLE is
++*-- reached by SER_HOLD's tail jump, so it must not call it).
++            lda   SER_BYTES
++            cmp   #SER_HIWATER
++            bcs   :out
+             jsr   SER_TAKE
+-            pla
++:out        pla
+ :done       rts
+ 
+ *---------------------------------------------------------------
+-- 
+2.53.0
+
