@@ -17,9 +17,13 @@
 #if defined(HTTPD_USE_LC)
 #define HTTPD_LC __attribute__((noinline, section(".lc.text")))
 #define HTTPD_LC_RO __attribute__((section(".lc.rodata")))
+#define HTTPD_UNUSED
 #else
-#define HTTPD_LC
+/* Host tests include this header without calling every function; keep the
+ * compiler quiet there, and out of the LC build's codegen. */
+#define HTTPD_LC __attribute__((unused))
 #define HTTPD_LC_RO
+#define HTTPD_UNUSED __attribute__((unused))
 #endif
 
 #define HTTPD_OK       200
@@ -40,10 +44,10 @@
  * disk or a response.  The rate window is one minute. */
 #define HTTPD_POST_MAX    512
 #define HTTPD_NAME_MAX    24
-#define HTTPD_MSG_MAX     120
+#define HTTPD_MSG_MAX     64
 #define HTTPD_LINE_MAX    (HTTPD_NAME_MAX + HTTPD_MSG_MAX + 8)
 #define HTTPD_GUEST_MAX   2048      /* the slot buffer caps the book, too */
-#define HTTPD_GUEST_TAIL  256
+#define HTTPD_GUEST_TAIL  192
 #define HTTPD_RATE_LIMIT  6
 
 struct httpd_req {
@@ -58,10 +62,8 @@ struct httpd_req {
 
 /* The new pages' strings (A2-1075) sit in the LC overlay with their code:
  * flat .rodata was the last room the soft stack had. */
-static const char L_TMPFS[] HTTPD_LC_RO = "</li>\n<li>Bank-58 tmpfs ";
+static const char L_TMPFS[] HTTPD_LC_RO = "</li>\n<li>tmpfs ";
 static const char L_DIRS[] HTTPD_LC_RO = " dirs, ";
-static const char L_DIRB[] HTTPD_LC_RO = " dir bytes</li>\n<li>Minix fs ";
-static const char L_FSFREE[] HTTPD_LC_RO = " KiB free of ";
 static const char L_HTTPD[] HTTPD_LC_RO = "</li>\n<li>httpd ";
 static const char L_ENTRIES[] HTTPD_LC_RO = " entries, ";
 static const char L_REQ[] HTTPD_LC_RO = " requests, ";
@@ -69,25 +71,23 @@ static const char L_POSTS[] HTTPD_LC_RO = " posts, ";
 static const char L_REFUSED[] HTTPD_LC_RO = " refused</li>\n<li>guestbook ";
 static const char L_GUESTB[] HTTPD_LC_RO = " bytes</li>\n<li>";
 static const char L_BANKFREE[] HTTPD_LC_RO = " KiB bank RAM free</li>\n</ul>\n"
-    "<p><a href=\"/status\">/status</a> &middot; "
-    "<a href=\"/guestbook\">/guestbook</a> &middot; "
-    "<a href=\"/metrics\">/metrics</a> (Prometheus text format)</p>\n"
+    "<p><a href=/status>/status</a> "
+    "<a href=/guestbook>/guestbook</a> "
+    "<a href=/metrics>/metrics</a></p>\n"
     "</body></html>\n";
-static const char L_GBHEAD[] HTTPD_LC_RO = "<html><body><h1>Guestbook</h1>\n<p>";
-static const char L_GBBYTES[] HTTPD_LC_RO = " bytes. ";
-static const char L_GBTRUNC[] HTTPD_LC_RO = "Older entries not shown. ";
+static const char L_GBHEAD[] HTTPD_LC_RO = "<html><body><h1>Guestbook</h1>";
+static const char L_GBBYTES[] HTTPD_LC_RO = " B. ";
+static const char L_GBTRUNC[] HTTPD_LC_RO = "older entries not shown ";
 static const char L_GBFORM[] HTTPD_LC_RO = "<a href=/>home</a> <a href=/status>status</a></p>\n"
     "<form method=post action=/guestbook>\n"
-    "<input name=name maxlength=24 size=18> "
-    "<input name=message maxlength=120 size=42> "
+    "<input name=name maxlength=24> "
+    "<input name=message maxlength=64> "
     "<input type=submit value=Sign></form>\n<ul>\n";
 static const char L_LI[] HTTPD_LC_RO = "<li>";
-static const char L_B[] HTTPD_LC_RO = "<b>";
-static const char L_BEND[] HTTPD_LC_RO = "</b> ";
 static const char L_LIEND[] HTTPD_LC_RO = "</li>\n";
 static const char L_GBTAIL[] HTTPD_LC_RO = "</ul>\n</body></html>\n";
-static const char L_THANKS[] HTTPD_LC_RO = "<html><body><h1>Signed</h1><p>Thanks, <b>";
-static const char L_THANKSE[] HTTPD_LC_RO = "</b>.</p><p><a href=/guestbook>guestbook</a></p></body></html>\n";
+static const char L_THANKS[] HTTPD_LC_RO =
+    "<html><body>Signed. <a href=/guestbook>guestbook</a></body></html>\n";
 static const char L_AMP[] HTTPD_LC_RO = "&amp;";
 static const char L_LT[] HTTPD_LC_RO = "&lt;";
 static const char L_GT[] HTTPD_LC_RO = "&gt;";
@@ -95,7 +95,7 @@ static const char L_QUOT[] HTTPD_LC_RO = "&quot;";
 static const char L_FORMCT[] HTTPD_LC_RO = "application/x-www-form-urlencoded";
 
 /* Case-insensitive prefix match (a header name). */
-static int httpd_ci(const char *s, int n, const char *lit)
+static HTTPD_UNUSED int httpd_ci(const char *s, int n, const char *lit)
 {
     int i;
 
@@ -117,55 +117,47 @@ static int httpd_ci(const char *s, int n, const char *lit)
  * body_off 0 and the caller reads on. */
 static HTTPD_LC void httpd_headers(struct httpd_req *r, const char *buf, int len, int from)
 {
-    int i = from;
+    const char *p = buf + from, *end = buf + len, *e, *q;
+    unsigned v;
 
     r->body_off = 0;
-    while (i < len && buf[i] != '\n')
-        i++;                                /* the rest of the request line */
-    if (i < len)
-        i++;
-    while (i < len) {
-        int e = i, l;
-        while (e < len && buf[e] != '\n')
+    if (r->method[0] != 'P')                /* only POST carries a body */
+        return;
+    while (p < end && *p != '\n')
+        p++;                                /* the rest of the request line */
+    for (p++; p <= end; ) {
+        e = p;
+        while (e < end && *e != '\n')
             e++;
-        l = e;
-        if (l > i && buf[l - 1] == '\r')
-            l--;
-        if (l == i) {                       /* blank line: the body starts here */
-            if (e < len)
-                r->body_off = e + 1;
+        if (e == p || (e == p + 1 && *p == '\r')) {
+            if (e < end)
+                r->body_off = (int)(e - buf) + 1;
             return;
         }
-        if (httpd_ci(buf + i, l - i, "content-length:")) {
-            int j = i + 15;
-            unsigned long v = 0;
-            while (j < l && buf[j] == ' ')
-                j++;
-            if (j == l)
-                r->body_len = -1;           /* a number is required */
-            while (j < l && buf[j] >= '0' && buf[j] <= '9') {
-                if (v < 0x7FFFFFUL)
-                    v = v * 10 + (unsigned)(buf[j] - '0');
-                j++;
-            }
-            if (r->body_len != -1) {
-                if (j < l && buf[j] != ' ' && buf[j] != '\r')
-                    r->body_len = -1;       /* trailing junk */
-                else
-                    r->body_len = (int)v;
-            }
-        } else if (httpd_ci(buf + i, l - i, "content-type:")) {
-            int j = i + 13, k;
-            while (j < l && (buf[j] == ' ' || buf[j] == '\t'))
-                j++;
-            for (k = 0; k < 33 && j + k < l && buf[j + k] == L_FORMCT[k]; k++)
+        if (httpd_ci(p, e - p, "content-length:")) {
+            q = p + 15;
+            while (q < e && *q == ' ')
+                q++;
+            v = 0;
+            while (q < e && *q >= '0' && *q <= '9')
+                v = v * 10 + (unsigned)(*q++ - '0');
+            if ((q < e && *q != '\r') || v > 0x7FFF)
+                r->body_len = -1;
+            else
+                r->body_len = (int)v;
+        } else if (httpd_ci(p, e - p, "content-type:")) {
+            int k;
+            q = p + 13;
+            while (q < e && (*q == ' ' || *q == '\t'))
+                q++;
+            for (k = 0; k < 33 && q + k < e && q[k] == L_FORMCT[k]; k++)
                 ;
             if (k == 33)
                 r->form_type = 1;
         }
-        if (e >= len)
+        if (e >= end)
             return;
-        i = e + 1;
+        p = e + 1;
     }
 }
 
@@ -255,7 +247,6 @@ struct httpd_snap {
     unsigned long procs;
     unsigned long serial_overruns;
     unsigned long tmpfs_dirs, tmpfs_bytes;      /* /tmp + /var/run on the card */
-    unsigned long fs_total, fs_free;            /* the persistent Minix volume, KiB */
     unsigned long requests, posts, rejects;     /* this httpd's counters */
     unsigned long guest_files, guest_bytes;     /* guests + bytes in the book */
 };
@@ -358,222 +349,6 @@ static int httpd_end(struct httpd_out *o)
     return o->len;
 }
 
-
-static void httpd_putc(struct httpd_out *o, char c)
-{
-    if (o->len < o->cap - 1)
-        o->to[o->len] = c;
-    o->len++;
-}
-
-/* Text from the guest, made safe for HTML and for the Apple: the high bit
- * off, CR/LF/TAB to a space, other controls to '?', and the four special
- * bytes as entities.  Always bounded. */
-static HTTPD_LC void httpd_put_esc(struct httpd_out *o, const char *s, int n)
-{
-    int i;
-
-    for (i = 0; i < n; i++) {
-        unsigned char c = (unsigned char)s[i] & 0x7F;
-        if (c == '\r' || c == '\n' || c == '\t')
-            c = ' ';
-        else if (c < 0x20 || c == 0x7F)
-            c = '?';
-        switch (c) {
-        case '&': httpd_put(o, L_AMP); break;
-        case '<': httpd_put(o, L_LT); break;
-        case '>': httpd_put(o, L_GT); break;
-        case '"': httpd_put(o, L_QUOT); break;
-        default: httpd_putc(o, (char)c); break;
-        }
-    }
-}
-
-/* At most HTTPD_RATE_LIMIT appends per minute; the wall clock is the kernel's
- * 60 Hz tick count, so the window is testable without a clock. */
-static int httpd_rate_allow(struct httpd_rate *r, unsigned long ticks)
-{
-    unsigned long w = ticks / 60UL;
-
-    if (w != r->window) {
-        r->window = w;
-        r->count = 0;
-    }
-    if (r->count >= HTTPD_RATE_LIMIT)
-        return 0;
-    r->count++;
-    return 1;
-}
-
-static int httpd_hex(unsigned char c)
-{
-    if (c >= '0' && c <= '9')
-        return c - '0';
-    if (c >= 'a' && c <= 'f')
-        return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F')
-        return c - 'A' + 10;
-    return -1;
-}
-
-/* One form value: + is a space, %XX a byte, every byte normalized to what the
- * Apple can show.  A value longer than the destination is refused (413),
- * never cut. */
-static HTTPD_LC int httpd_form_value(const char *s, int n, char *out, int cap)
-{
-    int i, o = 0;
-
-    for (i = 0; i < n; i++) {
-        unsigned char c = (unsigned char)s[i];
-        if (c == '+') {
-            c = ' ';
-        } else if (c == '%') {
-            int hi, lo;
-            if (i + 2 >= n || (hi = httpd_hex((unsigned char)s[i + 1])) < 0 ||
-                (lo = httpd_hex((unsigned char)s[i + 2])) < 0)
-                return HTTPD_BADREQ;
-            c = (unsigned char)((hi << 4) | lo);
-            i += 2;
-        }
-        c &= 0x7F;
-        if (c == '\r' || c == '\n' || c == '\t')
-            c = ' ';
-        else if (c < 0x20 || c == 0x7F)
-            c = '?';
-        if (o >= cap - 1)
-            return HTTPD_TOOBIG;
-        out[o++] = (char)c;
-    }
-    out[o] = '\0';
-    return 0;
-}
-
-/* name=<name>&message=<message>: both required and non-empty, each duplicate
- * or malformed field refused, unknown fields ignored. */
-static HTTPD_LC int httpd_form_decode(const char *body, int len, char *name, int namesz,
-                                      char *msg, int msgsz)
-{
-    int i = 0, got_name = 0, got_msg = 0;
-
-    name[0] = msg[0] = '\0';
-    if (len <= 0)
-        return HTTPD_BADREQ;
-    while (i < len) {
-        int end = i, eq = -1, j, rc = 0;
-        char key[8];
-        while (end < len && body[end] != '&')
-            end++;
-        for (j = i; j < end; j++)
-            if (body[j] == '=') {
-                eq = j;
-                break;
-            }
-        if (eq < 0 || eq - i > 7)
-            return HTTPD_BADREQ;
-        for (j = 0; j < eq - i; j++)
-            key[j] = body[i + j];
-        key[eq - i] = '\0';
-        if (key[0] == 'n' && key[1] == 'a' && key[2] == 'm' && key[3] == 'e' && !key[4]) {
-            if (got_name)
-                return HTTPD_BADREQ;
-            rc = httpd_form_value(body + eq + 1, end - eq - 1, name, namesz);
-            got_name = 1;
-        } else if (key[0] == 'm' && key[1] == 'e' && key[2] == 's' && key[3] == 's' &&
-                   key[4] == 'a' && key[5] == 'g' && key[6] == 'e' && !key[7]) {
-            if (got_msg)
-                return HTTPD_BADREQ;
-            rc = httpd_form_value(body + eq + 1, end - eq - 1, msg, msgsz);
-            got_msg = 1;
-        }
-        if (rc)
-            return rc;
-        i = end + 1;
-    }
-    if (!got_name || !got_msg || !name[0] || !msg[0])
-        return HTTPD_BADREQ;
-    return 0;
-}
-
-/* "name: message\n", bounded.  The decoded fields are 7-bit and newline-free,
- * so one line is one entry and the file stays line-oriented.  -1 if it does
- * not fit. */
-static HTTPD_LC int httpd_guest_line(const char *name, const char *msg, char *out, int cap)
-{
-    int n = 0, m = 0, total, i;
-
-    while (name[n])
-        n++;
-    while (msg[m])
-        m++;
-    total = n + 2 + m + 1;
-    if (n < 1 || n > HTTPD_NAME_MAX || m < 1 || m > HTTPD_MSG_MAX ||
-        total > cap || total > HTTPD_GUEST_MAX)
-        return -1;
-    for (i = 0; i < n; i++)
-        out[i] = name[i];
-    out[n] = ':';
-    out[n + 1] = ' ';
-    for (i = 0; i < m; i++)
-        out[n + 2 + i] = msg[i];
-    out[n + 2 + m] = '\n';
-    return total;
-}
-
-/* GET /guestbook: the form, then the entries in raw (the caller hands over the
- * last complete lines of the file).  rawlen is bounded by HTTPD_GUEST_TAIL,
- * so even an all-\"&\" book cannot push the page past its cap. */
-HTTPD_LC int httpd_guest_render(const char *raw, int rawlen, unsigned long entries,
-                                unsigned long bytes, int trunc, char *out, int cap)
-{
-    struct httpd_out o = {out, 0, cap};
-    int i = 0;
-
-    httpd_put(&o, L_GBHEAD);
-    httpd_putu(&o, entries);
-    httpd_put(&o, L_ENTRIES);
-    httpd_putu(&o, bytes);
-    httpd_put(&o, L_GBBYTES);
-    if (trunc)
-        httpd_put(&o, L_GBTRUNC);
-    httpd_put(&o, L_GBFORM);
-    while (i < rawlen) {
-        int end = i, c;
-        while (end < rawlen && raw[end] != '\n')
-            end++;
-        if (end > i) {
-            httpd_put(&o, L_LI);
-            for (c = i; c < end && raw[c] != ':'; c++)
-                ;
-            if (c < end) {
-                httpd_put(&o, L_B);
-                httpd_put_esc(&o, raw + i, c - i);
-                httpd_put(&o, L_BEND);
-                httpd_put_esc(&o, raw + c + 1, end - c - 1);
-            } else {
-                httpd_put_esc(&o, raw + i, end - i);
-            }
-            httpd_put(&o, L_LIEND);
-        }
-        i = end + 1;
-    }
-    httpd_put(&o, L_GBTAIL);
-    return httpd_end(&o) < cap ? o.len : -1;
-}
-
-/* POST /guestbook: the small page after a stored entry. */
-HTTPD_LC int httpd_guest_thanks(const char *name, char *out, int cap)
-{
-    struct httpd_out o = {out, 0, cap};
-    int n = 0;
-
-    while (name[n])
-        n++;
-    httpd_put(&o, L_THANKS);
-    httpd_put_esc(&o, name, n);
-    httpd_put(&o, L_THANKSE);
-    return httpd_end(&o) < cap ? o.len : -1;
-}
-
 /* "HTTP/1.0 200 OK\r\nContent-Type: ...\r\nContent-Length: n\r\n\r\n" */
 int httpd_head(int code, const char *ctype, long bodylen, char *out, int cap)
 {
@@ -591,7 +366,7 @@ int httpd_head(int code, const char *ctype, long bodylen, char *out, int cap)
     return httpd_end(&o);
 }
 
-/* A small error page (used for 400/403/404/405). */
+/* A small error page (used for 400/403/404/405/413/415/429/507). */
 int httpd_error(int code, char *out, int cap)
 {
     char body[160];
@@ -662,7 +437,7 @@ int httpd_metrics(const struct httpd_snap *s, char *out, int cap)
     return httpd_end(&o) < cap ? o.len : -1;
 }
 
-/* GET / : the live status page. */
+/* GET / and /status : the live status page (and this server's counters). */
 int httpd_index(const struct httpd_snap *s, char *out, int cap)
 {
     struct httpd_out o = {out, 0, cap};
@@ -701,10 +476,6 @@ int httpd_index(const struct httpd_snap *s, char *out, int cap)
     httpd_putu(&o, s->tmpfs_dirs);
     httpd_put(&o, L_DIRS);
     httpd_putu(&o, s->tmpfs_bytes);
-    httpd_put(&o, L_DIRB);
-    httpd_putu(&o, s->fs_free);
-    httpd_put(&o, L_FSFREE);
-    httpd_putu(&o, s->fs_total);
     httpd_put(&o, L_HTTPD);
     httpd_putu(&o, s->requests);
     httpd_put(&o, L_REQ);
@@ -721,6 +492,192 @@ int httpd_index(const struct httpd_snap *s, char *out, int cap)
     return httpd_end(&o);
 }
 
+static HTTPD_UNUSED void httpd_putc(struct httpd_out *o, char c)
+{
+    if (o->len < o->cap - 1)
+        o->to[o->len] = c;
+    o->len++;
+}
 
+/* Text from the guest, made safe for HTML and for the Apple: the high bit
+ * off, CR/LF/TAB to a space, other controls to '?', and the four special
+ * bytes as entities.  Always bounded. */
+static HTTPD_LC void httpd_put_esc(struct httpd_out *o, const char *s, int n)
+{
+    int i;
+
+    for (i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i] & 0x7F;
+        if (c == '\r' || c == '\n' || c == '\t')
+            c = ' ';
+        else if (c < 0x20 || c == 0x7F)
+            c = '?';
+        switch (c) {
+        case '&': httpd_put(o, L_AMP); break;
+        case '<': httpd_put(o, L_LT); break;
+        case '>': httpd_put(o, L_GT); break;
+        case '"': httpd_put(o, L_QUOT); break;
+        default: httpd_putc(o, (char)c); break;
+        }
+    }
+}
+
+/* At most HTTPD_RATE_LIMIT appends per minute; the wall clock is the kernel's
+ * 60 Hz tick count, so the window is testable without a clock. */
+static HTTPD_UNUSED int httpd_rate_allow(struct httpd_rate *r, unsigned long ticks)
+{
+    unsigned long w = ticks / 60UL;
+
+    if (w != r->window) {
+        r->window = w;
+        r->count = 0;
+    }
+    if (r->count >= HTTPD_RATE_LIMIT)
+        return 0;
+    r->count++;
+    return 1;
+}
+
+static HTTPD_UNUSED int httpd_hex(unsigned char c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+
+/* name=<name>&message=<message>: both required, bounded and normalized
+ * (high bit off, CR/LF/tab to space, other controls to '?'), and the stored
+ * line "name: message\n" is built here so one function does the whole post.
+ * *linelen is the line length on success. */
+static HTTPD_LC int httpd_form_decode(const char *body, int len, char *name, int namesz,
+                                      char *msg, int msgsz, char *line, int linesz,
+                                      int *linelen)
+{
+    int i = 0, got_name = 0, got_msg = 0, n2, m2, o;
+
+    name[0] = msg[0] = '\0';
+    *linelen = 0;
+    if (len <= 0)
+        return HTTPD_BADREQ;
+    while (i < len) {
+        int end = i, eq = -1, j, which = -1;
+        char key[8];
+
+        while (end < len && body[end] != '&')
+            end++;
+        for (j = i; j < end; j++)
+            if (body[j] == '=') {
+                eq = j;
+                break;
+            }
+        if (eq < 0 || eq - i > 7)
+            return HTTPD_BADREQ;
+        for (j = 0; j < eq - i; j++)
+            key[j] = body[i + j];
+        key[eq - i] = '\0';
+        if (key[0] == 'n' && key[1] == 'a' && key[2] == 'm' && key[3] == 'e' && !key[4]) {
+            if (got_name)
+                return HTTPD_BADREQ;
+            got_name = 1;
+            which = 0;
+        } else if (key[0] == 'm' && key[1] == 'e' && key[2] == 's' && key[3] == 's' &&
+                   key[4] == 'a' && key[5] == 'g' && key[6] == 'e' && !key[7]) {
+            if (got_msg)
+                return HTTPD_BADREQ;
+            got_msg = 1;
+            which = 1;
+        }
+        if (which >= 0) {
+            char *dst = which ? msg : name;
+            int cap = which ? msgsz : namesz, w = 0;
+            for (j = eq + 1; j < end; j++) {
+                unsigned char c = (unsigned char)body[j];
+                if (c == '+') {
+                    c = ' ';
+                } else if (c == '%') {
+                    int hi, lo;
+                    if (j + 2 >= end || (hi = httpd_hex((unsigned char)body[j + 1])) < 0 ||
+                        (lo = httpd_hex((unsigned char)body[j + 2])) < 0)
+                        return HTTPD_BADREQ;
+                    c = (unsigned char)((hi << 4) | lo);
+                    j += 2;
+                }
+                c &= 0x7F;
+                if (c == '\r' || c == '\n' || c == '\t')
+                    c = ' ';
+                else if (c < 0x20 || c == 0x7F)
+                    c = '?';
+                if (w >= cap - 1)
+                    return HTTPD_TOOBIG;
+                dst[w++] = (char)c;
+            }
+            dst[w] = '\0';
+        }
+        i = end + 1;
+    }
+    if (!got_name || !got_msg || !name[0] || !msg[0])
+        return HTTPD_BADREQ;
+    n2 = m2 = 0;
+    while (name[n2])
+        n2++;
+    while (msg[m2])
+        m2++;
+    if (n2 + 2 + m2 + 1 > linesz || n2 + 2 + m2 + 1 > HTTPD_GUEST_MAX)
+        return -1;
+    for (o = 0; o < n2; o++)
+        line[o] = name[o];
+    line[n2] = ':';
+    line[n2 + 1] = ' ';
+    for (o = 0; o < m2; o++)
+        line[n2 + 2 + o] = msg[o];
+    line[n2 + 2 + m2] = '\n';
+    *linelen = n2 + 2 + m2 + 1;
+    return 0;
+}
+
+/* GET /guestbook: the form, then the entries in raw (the caller hands over the
+ * last complete lines of the file).  rawlen is bounded by HTTPD_GUEST_TAIL,
+ * so even an all-\"&\" book cannot push the page past its cap. */
+HTTPD_LC int httpd_guest_render(const char *raw, int rawlen, unsigned long entries,
+                                unsigned long bytes, int trunc, char *out, int cap)
+{
+    struct httpd_out o = {out, 0, cap};
+    int i = 0;
+
+    httpd_put(&o, L_GBHEAD);
+    httpd_putu(&o, entries);
+    httpd_put(&o, L_ENTRIES);
+    httpd_putu(&o, bytes);
+    httpd_put(&o, L_GBBYTES);
+    if (trunc)
+        httpd_put(&o, L_GBTRUNC);
+    httpd_put(&o, L_GBFORM);
+    while (i < rawlen) {
+        int end = i;
+        while (end < rawlen && raw[end] != '\n')
+            end++;
+        if (end > i) {
+            httpd_put(&o, L_LI);
+            httpd_put_esc(&o, raw + i, end - i);
+            httpd_put(&o, L_LIEND);
+        }
+        i = end + 1;
+    }
+    httpd_put(&o, L_GBTAIL);
+    return httpd_end(&o) < cap ? o.len : -1;
+}
+
+/* POST /guestbook: the small page after a stored entry. */
+HTTPD_LC int httpd_guest_thanks(char *out, int cap)
+{
+    struct httpd_out o = {out, 0, cap};
+
+    httpd_put(&o, L_THANKS);
+    return httpd_end(&o) < cap ? o.len : -1;
+}
 
 #endif /* HTTPD_CORE_H */

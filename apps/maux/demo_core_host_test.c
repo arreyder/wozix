@@ -55,7 +55,9 @@ static void test_httpd(void)
           "httpd: the query string is not part of the path");
     check(httpd_parse("HEAD /metrics HTTP/1.1\r\n", 23, &r) == 0 && strcmp(r.method, "HEAD") == 0,
           "httpd: HEAD is accepted");
-    check(httpd_parse("POST / HTTP/1.0\r\n", 17, &r) == HTTPD_METHOD, "httpd: a bad method is 405");
+    check(httpd_parse("PUT / HTTP/1.0\r\n", 16, &r) == HTTPD_METHOD, "httpd: a bad method is 405");
+    check(httpd_parse("POST /guestbook HTTP/1.0\r\n", 26, &r) == 0 && !strcmp(r.method, "POST") &&
+          !strcmp(r.path, "/guestbook"), "httpd: POST parses (the guestbook takes it)");
     check(httpd_parse("GARBAGE\r\n", 9, &r) == HTTPD_BADREQ, "httpd: a malformed request is 400");
     check(httpd_parse("GET ", 4, &r) == HTTPD_BADREQ, "httpd: a truncated request is 400");
     check(httpd_parse("NOLEAD HTTP/1.0\r\n", 16, &r) == HTTPD_BADREQ, "httpd: a path must start with /");

@@ -151,7 +151,7 @@ def direct(card, tmp):
           f'{status} {len(body)}')
     status, length, body = replies[11]
     check(status.endswith('200 OK') and length == len(body) and
-          b'Bank-58 tmpfs' in body and b'Minix fs' in body, 'the status page', status)
+          b'tmpfs' in body and b'bank RAM free' in body, 'the status page', status)
     status, length, body = replies[12]
     check(status.endswith('200 OK') and b'Guestbook' in body and b'method=post' in body,
           'the guestbook page', status)

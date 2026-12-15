@@ -39,8 +39,6 @@ static struct httpd_snap snap(void)
     s.serial_overruns = 1;
     s.tmpfs_dirs = 2;
     s.tmpfs_bytes = 1024;
-    s.fs_total = 16384;
-    s.fs_free = 12000;
     s.requests = 9;
     s.posts = 2;
     s.rejects = 1;
@@ -68,8 +66,8 @@ static void test_parse(void)
 
     check(httpd_parse(get, (int)strlen(get), &r) == 0 && !strcmp(r.method, "GET") &&
           !strcmp(r.path, "/status") && r.major == 1 && r.minor == 0 &&
-          r.body_off == (int)strlen(get) && r.body_len == 0 && !r.form_type,
-          "GET: path/version, no body");
+          r.body_off == 0 && r.body_len == 0 && !r.form_type,
+          "GET: path/version, headers not walked (only POST has a body)");
     check(httpd_parse(post, (int)strlen(post), &r) == 0 && !strcmp(r.method, "POST") &&
           r.body_off == (int)(strstr(post, "\r\n\r\n") - post) + 4 && r.body_len == 12 &&
           r.form_type == 1,
@@ -108,7 +106,8 @@ static void test_route(void)
 
 static void test_form(void)
 {
-    char name[HTTPD_NAME_MAX], msg[HTTPD_MSG_MAX];
+    char name[HTTPD_NAME_MAX], msg[HTTPD_MSG_MAX], line[HTTPD_LINE_MAX];
+    int ln = 0;
     const char *ok = "name=apple&message=hello+world";
     const char *esc = "message=%3Cscript%3Ealert(1)%3C%2Fscript%3E&name=%26%22%3E";
     const char *empty = "name=&message=x";
@@ -121,49 +120,53 @@ static void test_form(void)
     char big[HTTPD_POST_MAX + HTTPD_MSG_MAX];
     int i;
 
-    check(httpd_form_decode(ok, (int)strlen(ok), name, sizeof name, msg, sizeof msg) == 0 &&
+    check(httpd_form_decode(ok, (int)strlen(ok), name, sizeof name, msg, sizeof msg, line, sizeof line, &ln) == 0 &&
           !strcmp(name, "apple") && !strcmp(msg, "hello world"),
           "form: + is space");
-    check(httpd_form_decode(esc, (int)strlen(esc), name, sizeof name, msg, sizeof msg) == 0 &&
+    check(httpd_form_decode(esc, (int)strlen(esc), name, sizeof name, msg, sizeof msg, line, sizeof line, &ln) == 0 &&
           !strcmp(name, "&\">") , "form: %XX in the name");
-    check(httpd_form_decode(esc, (int)strlen(esc), name, sizeof name, msg, sizeof msg) == 0 &&
+    check(httpd_form_decode(esc, (int)strlen(esc), name, sizeof name, msg, sizeof msg, line, sizeof line, &ln) == 0 &&
           !strcmp(msg, "<script>alert(1)</script>"), "form: XSS payload decodes raw (escaped at render)");
-    check(httpd_form_decode(empty, (int)strlen(empty), name, sizeof name, msg, sizeof msg) == HTTPD_BADREQ,
+    check(httpd_form_decode(empty, (int)strlen(empty), name, sizeof name, msg, sizeof msg, line, sizeof line, &ln) == HTTPD_BADREQ,
           "form: empty name refused");
-    check(httpd_form_decode(missing, (int)strlen(missing), name, sizeof name, msg, sizeof msg) == HTTPD_BADREQ,
+    check(httpd_form_decode(missing, (int)strlen(missing), name, sizeof name, msg, sizeof msg, line, sizeof line, &ln) == HTTPD_BADREQ,
           "form: missing message refused");
-    check(httpd_form_decode(dup, (int)strlen(dup), name, sizeof name, msg, sizeof msg) == HTTPD_BADREQ,
+    check(httpd_form_decode(dup, (int)strlen(dup), name, sizeof name, msg, sizeof msg, line, sizeof line, &ln) == HTTPD_BADREQ,
           "form: duplicate field refused");
-    check(httpd_form_decode(badpct, (int)strlen(badpct), name, sizeof name, msg, sizeof msg) == HTTPD_BADREQ,
+    check(httpd_form_decode(badpct, (int)strlen(badpct), name, sizeof name, msg, sizeof msg, line, sizeof line, &ln) == HTTPD_BADREQ,
           "form: bad percent escape refused");
-    check(httpd_form_decode(rawcr, (int)strlen(rawcr), name, sizeof name, msg, sizeof msg) == 0 &&
+    check(httpd_form_decode(rawcr, (int)strlen(rawcr), name, sizeof name, msg, sizeof msg, line, sizeof line, &ln) == 0 &&
           !strcmp(msg, "one  two"), "form: raw CR/LF become spaces (one line stays one entry)");
-    check(httpd_form_decode(highbit, (int)strlen(highbit), name, sizeof name, msg, sizeof msg) == 0 &&
+    check(httpd_form_decode(highbit, (int)strlen(highbit), name, sizeof name, msg, sizeof msg, line, sizeof line, &ln) == 0 &&
           !strcmp(msg, "hAllo?"), "form: high bit stripped, 0x80 to '?'");
-    check(httpd_form_decode(unk, (int)strlen(unk), name, sizeof name, msg, sizeof msg) == 0 &&
+    check(httpd_form_decode(unk, (int)strlen(unk), name, sizeof name, msg, sizeof msg, line, sizeof line, &ln) == 0 &&
           !strcmp(name, "apple") && !strcmp(msg, "hi"), "form: unknown field ignored");
     strcpy(big, "name=apple&message=");
     for (i = 0; i < HTTPD_MSG_MAX + 1; i++)
         strcat(big, "x");
-    check(httpd_form_decode(big, (int)strlen(big), name, sizeof name, msg, sizeof msg) == HTTPD_TOOBIG,
+    check(httpd_form_decode(big, (int)strlen(big), name, sizeof name, msg, sizeof msg, line, sizeof line, &ln) == HTTPD_TOOBIG,
           "form: an over-long value is 413, not cut");
-    check(httpd_form_decode("message=x", 9, name, sizeof name, msg, sizeof msg) == HTTPD_BADREQ,
+    check(httpd_form_decode("message=x", 9, name, sizeof name, msg, sizeof msg, line, sizeof line, &ln) == HTTPD_BADREQ,
           "form: missing name refused");
 }
 
 static void test_guest_line(void)
 {
-    char line[HTTPD_LINE_MAX];
-    char big[HTTPD_MSG_MAX + 2];
-    int n;
+    char name[HTTPD_NAME_MAX], msg[HTTPD_MSG_MAX], line[HTTPD_LINE_MAX], body[192];
+    int ln = 0, i;
 
-    n = httpd_guest_line("apple", "hello", line, sizeof line);
-    check(n == 13 && !memcmp(line, "apple: hello\n", 13), "guest line bytes");
-    check(httpd_guest_line("", "x", line, sizeof line) == -1, "guest line: empty name");
-    check(httpd_guest_line("a", "", line, sizeof line) == -1, "guest line: empty message");
-    memset(big, 'x', sizeof big);
-    big[sizeof big - 1] = '\0';
-    check(httpd_guest_line("a", big, line, sizeof line) == -1, "guest line: over-long message");
+    check(httpd_form_decode("name=apple&message=hello", 24, name, sizeof name,
+                            msg, sizeof msg, line, sizeof line, &ln) == 0 &&
+          ln == 13 && !memcmp(line, "apple: hello\n", 13), "merged decode builds the line");
+    check(httpd_form_decode("name=a&message=", 15, name, sizeof name,
+                            msg, sizeof msg, line, sizeof line, &ln) == HTTPD_BADREQ,
+          "merged decode: empty message");
+    strcpy(body, "name=a&message=");
+    for (i = 0; i < HTTPD_MSG_MAX + 1; i++)
+        strcat(body, "x");
+    check(httpd_form_decode(body, (int)strlen(body), name, sizeof name, msg, sizeof msg,
+                            line, sizeof line, &ln) == HTTPD_TOOBIG,
+          "merged decode: an over-long message is 413");
 }
 
 static void test_render_escape(void)
@@ -183,11 +186,11 @@ static void test_render_escape(void)
     n = httpd_guest_render("apple: <b>x</b>\n", (int)strlen("apple: <b>x</b>\n"), 1, 16, 0, out, sizeof out);
     check(contains(out, "apple</b> &lt;b&gt;x&lt;/b&gt;") || contains(out, "&lt;b&gt;"),
           "guest render: stored text escaped");
-    n = httpd_guest_thanks("<script>", out, sizeof out);
-    check(contains(out, "&lt;script&gt;"), "thanks: name escaped");
+    n = httpd_guest_thanks(out, sizeof out);
+    check(contains(out, "Signed") && contains(out, "/guestbook"), "thanks: the small page");
 
     n = httpd_index(&s, out, sizeof out);
-    check(n > 0 && contains(out, "Bank-58 tmpfs") && contains(out, "Minix fs") &&
+    check(n > 0 && contains(out, "tmpfs") && contains(out, "dirs") &&
           contains(out, "bank RAM free") && contains(out, "/guestbook") &&
           contains(out, "requests"), "index/status: live tmpfs, fs, counters, links");
         n = httpd_metrics(&s, out, sizeof out);

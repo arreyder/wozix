@@ -34,12 +34,11 @@
 
 #include "httpd_core.h"
 
-#define HTTPD_REQ_MAX 2048
-/* One slot covers the 2 KiB request cap and either complete response.
- * The loopback gate checks the metrics formatter at maximum counters.  The
- * 2 KiB slot (was 2304) keeps the arena small enough that the Language Card
- * overlay build (A2-1075) leaves the soft stack its full room. */
-#define HTTPD_OUT_MAX 2048
+#define HTTPD_REQ_MAX 1792
+/* One slot covers the request cap and either complete response (metrics at
+ * maximum counters is 1,626 B, so 1,792 leaves what the arena has room for).
+ * The loopback gate checks the formatter at those maximum counters. */
+#define HTTPD_OUT_MAX 1792
 
 #ifndef HTTPD_HOST
 static const char *host_name(void)
@@ -156,7 +155,6 @@ HTTPD_LC int httpd_guest_append(const char *line, int len, char *buf, int cap)
 static HTTPD_LC void tmpfs_stats(struct httpd_snap *s)
 {
     struct stat st;
-    struct maux_vstatfs v;
 
     if (stat("/tmp", &st) == 0) {
         s->tmpfs_dirs++;
@@ -165,10 +163,6 @@ static HTTPD_LC void tmpfs_stats(struct httpd_snap *s)
     if (stat("/var/run", &st) == 0) {
         s->tmpfs_dirs++;
         s->tmpfs_bytes += (unsigned long)st.st_size;
-    }
-    if (maux_vstatfs("/", &v) == 0 && v.block_size) {
-        s->fs_total = v.total_blocks * v.block_size >> 10;
-        s->fs_free = v.free_blocks * v.block_size >> 10;
     }
 }
 
@@ -328,14 +322,11 @@ static int respond(struct client *c, int code, int direct, unsigned long now)
             int ln = 0, err;
             post = 1;
             err = httpd_form_decode(buf + r.body_off, r.body_len, name, sizeof name,
-                                    msg, sizeof msg);
+                                    msg, sizeof msg, line, sizeof line, &ln);
             if (!err && !httpd_rate_allow(&httpd_stats.rate, now))
                 err = HTTPD_TOOMANY;
             if (!err) {
-                ln = httpd_guest_line(name, msg, line, sizeof line);
-                if (ln < 0)
-                    err = HTTPD_BADREQ;
-                else if (direct && !direct_fd_room())
+                if (direct && !direct_fd_room())
                     err = HTTPD_BUSY;
                 else {
                     int rc = httpd_guest_append(line, ln, buf, HTTPD_OUT_MAX);
@@ -373,7 +364,7 @@ static int respond(struct client *c, int code, int direct, unsigned long now)
     } else {
         char *body = buf + 128;
         if (post) {
-            n = httpd_guest_thanks(name, body, HTTPD_OUT_MAX - 128);
+            n = httpd_guest_thanks(body, HTTPD_OUT_MAX - 128);
         } else if (!strcmp(r.path, "/metrics")) {
             snapshot(&s, 0);
             type = "text/plain; version=0.0.4";

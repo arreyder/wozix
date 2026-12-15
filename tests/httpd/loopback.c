@@ -51,8 +51,6 @@ static void snapshot(struct httpd_snap *s, int with_tmpfs)
     if (with_tmpfs) {
         s->tmpfs_dirs = 2;
         s->tmpfs_bytes = 1024;
-        s->fs_total = 16384;
-        s->fs_free = 12000;
     }
 }
 
