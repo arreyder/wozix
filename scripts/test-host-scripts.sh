@@ -86,6 +86,8 @@ bash scripts/test-maux-demo.sh --stage-only
 bash scripts/test-httpd-24x7.sh
 echo "== host-scripts: Minix userland pack (A2-697) =="
 bash scripts/test-maux-minix-userland.sh --stage-only
+echo "== host-scripts: text/archive tools (A2-1080) =="
+bash scripts/test-tar-equivalence.sh
 echo "== host-scripts: bench-media suites =="
 python3 -I -B scripts/test_check_bench_media.py
 echo "== host-scripts: a2pxe suites =="
