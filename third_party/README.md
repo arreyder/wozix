@@ -1,6 +1,10 @@
 # Third-party inputs
 
-Our code never vendors third-party sources. Everything below is fetched at
+Our code does not vendor third-party sources, with one documented
+exception: the two 6502 decompressors under `third_party/decoders/`
+(LZSA, zlib; zx02/ZX0, MIT/BSD-3) are tracked unmodified for the
+compression benchmark with their licenses kept -- see
+[`decoders/README.md`](decoders/README.md). Everything below is fetched at
 a pinned revision into git-ignored directories (`toolchains/.src`,
 `toolchains/.install`, `third_party/cache`, `third_party/src`).
 
