@@ -81,8 +81,9 @@ fn b1_irq_sweep_inside_island() {
     // not vacuous.
     let mut inside_count = 0;
     // The in-island window is only a few dozen cycles wide (the Python
-    // gate sweeps step 3); a coarse step can miss it entirely.
-    for off in (0u32..=880).step_by(5) {
+    // gate sweeps step 3); use step 2 across 0..=920 so shifted RC1 builds
+    // still land multiple interrupts inside the island.
+    for off in (0u32..=920).step_by(2) {
         let case = B1Case { oft_type: 3, newfd: 8, irq_offset: Some(off) };
         let r = run_b1(&case, false).expect("b1 irq sweep run");
         assert!(r.passed, "irq offset {off} must pass: {r:?}");
