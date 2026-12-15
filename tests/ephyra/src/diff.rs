@@ -184,7 +184,9 @@ fn guests() -> Result<&'static Guests, String> {
             // locals) works around cc65's local-variable limit on
             // slip_encode's 576-byte frame; the CRC body is unchanged.
             run_tool(
+                // current_dir: cl65 drops intermediate .o files in the cwd.
                 Command::new(ccbin.join("cl65"))
+                    .current_dir(&dir)
                     .arg("-t").arg("sim65c02").arg("-Oirs").arg("-Cl")
                     .arg(format!("-I{}", src_dir.display()))
                     .arg(&harness).arg(&slip_c)
