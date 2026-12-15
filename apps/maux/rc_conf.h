@@ -42,15 +42,32 @@
 #define RC_PID_MAX    32767L
 #endif
 
+/* Runlevels (A2-1105, P5.1; 0 kernel bytes): DEFAULT_RUNLEVEL in
+ * /etc/rc.conf picks a preset; an explicit ENABLE_<SVC>=yes/no always
+ * overrides the preset for that service.
+ *   1 = single-user/minimal: vidmode only (low-RAM, no optional daemons)
+ *   2 = local workstation (default): + dmesg; network/background
+ *       daemons (httpd, gopherd, inetd, crond, netd) off
+ *   3 = server/networked: + timesync, inetd, crond, netd, httpd, gopherd
+ * Boot args runlevel=<1|2|3> / single (alias 1) in the /boot/cmdline
+ * file override DEFAULT_RUNLEVEL for that boot (userland-only). */
+#define RC_DEFAULT_RUNLEVEL 2
+
 struct rc_conf {
     char vidmode[RC_VIDMODE_MAX];   /* "40" or "80" */
-    int  enable_dmesg;              /* 0/1 */
+    int  enable_dmesg;              /* 0/1 (resolved: explicit or preset) */
     int  enable_timesync;           /* 0/1 */
     char timesync_host[RC_HOST_MAX];
     int  enable_inetd;              /* 0/1 */
     int  enable_crond;              /* 0/1, default off (A2-665) */
     int  enable_netd;               /* 0/1, default off (A2-687) */
+    int  enable_httpd;              /* 0/1 (A2-1105) */
+    int  enable_gopherd;            /* 0/1 (A2-1105) */
     char syslog_host[RC_HOST_MAX];
+    int  default_runlevel;          /* 1..3, from DEFAULT_RUNLEVEL */
+    /* Explicit ENABLE_* overrides: -1 unset (preset applies), 0, 1. */
+    int  exp_dmesg, exp_timesync, exp_inetd, exp_crond, exp_netd;
+    int  exp_httpd, exp_gopherd;
 };
 
 struct rc_service {
@@ -100,17 +117,115 @@ static int rc_bool(const char *v)
     return -1;
 }
 
+/* Preset enable for a service at a runlevel (before ENABLE_* override).
+ * vidmode is not here: it follows the VIDMODE= value itself. */
+static int rc_runlevel_preset(int level, const char *name)
+{
+    if (strcmp(name, "dmesg") == 0)
+        return level >= 2;
+    /* timesync and every network/background daemon: server level only */
+    return level >= 3;
+}
+
+static int rc_exp_for(const struct rc_conf *c, const char *name)
+{
+    if (strcmp(name, "dmesg") == 0)
+        return c->exp_dmesg;
+    if (strcmp(name, "timesync") == 0)
+        return c->exp_timesync;
+    if (strcmp(name, "inetd") == 0)
+        return c->exp_inetd;
+    if (strcmp(name, "crond") == 0)
+        return c->exp_crond;
+    if (strcmp(name, "netd") == 0)
+        return c->exp_netd;
+    if (strcmp(name, "httpd") == 0)
+        return c->exp_httpd;
+    if (strcmp(name, "gopherd") == 0)
+        return c->exp_gopherd;
+    return -1;
+}
+
+/* Is `name` enabled at `level`? Explicit ENABLE_<NAME> wins over preset. */
+static int rc_enabled_at(const struct rc_conf *c, int level, const char *name)
+{
+    int e = rc_exp_for(c, name);
+    if (e >= 0)
+        return e;
+    return rc_runlevel_preset(level, name);
+}
+
+/* Resolve the enable_* fields from explicit overrides + the preset for
+ * default_runlevel. Called when defaults are set and at end of parse. */
+static void rc_conf_resolve(struct rc_conf *c)
+{
+    int l = c->default_runlevel;
+    c->enable_dmesg = rc_enabled_at(c, l, "dmesg");
+    c->enable_timesync = rc_enabled_at(c, l, "timesync");
+    c->enable_inetd = rc_enabled_at(c, l, "inetd");
+    c->enable_crond = rc_enabled_at(c, l, "crond");
+    c->enable_netd = rc_enabled_at(c, l, "netd");
+    c->enable_httpd = rc_enabled_at(c, l, "httpd");
+    c->enable_gopherd = rc_enabled_at(c, l, "gopherd");
+}
+
 static void rc_conf_defaults(struct rc_conf *c)
 {
     memset(c, 0, sizeof *c);
     strcpy(c->vidmode, "80");
-    c->enable_dmesg = 1;
-    c->enable_timesync = 0;
-    c->enable_inetd = 0;
-    c->enable_crond = 0;
-    c->enable_netd = 0;
+    c->exp_dmesg = c->exp_timesync = c->exp_inetd = c->exp_crond = -1;
+    c->exp_netd = c->exp_httpd = c->exp_gopherd = -1;
+    c->default_runlevel = RC_DEFAULT_RUNLEVEL;
     c->timesync_host[0] = '\0';
     c->syslog_host[0] = '\0';
+    rc_conf_resolve(c);
+}
+
+/* Parse a runlevel value: exactly "1", "2" or "3". 0/-1. */
+static int rc_runlevel_value(const char *v, int *level)
+{
+    if (!v || v[0] < '1' || v[0] > '3' || v[1] != '\0')
+        return -1;
+    *level = v[0] - '0';
+    return 0;
+}
+
+/* Scan a boot cmdline (/boot/cmdline contents) for runlevel words.
+ * `single` = runlevel 1; `runlevel=<1|2|3>` sets that level. Later words
+ * win (a2boot convention). A malformed runlevel= word is an error (-1)
+ * so the caller falls back to DEFAULT_RUNLEVEL rather than guessing.
+ * Returns 0 with *level set, 1 with *level untouched (no word), -1 bad. */
+static int rc_parse_boot_runlevel(const char *text, int *level)
+{
+    int found = 0;
+    const char *p = text;
+
+    while (*p) {
+        const char *w;
+        size_t n;
+        while (*p && (unsigned char)*p <= ' ')
+            ++p;
+        w = p;
+        while (*p && (unsigned char)*p > ' ')
+            ++p;
+        n = (size_t)(p - w);
+        if (!n)
+            break;
+        if (n == 6 && strncmp(w, "single", 6) == 0) {
+            *level = 1;
+            found = 1;
+        } else if (n >= 9 && strncmp(w, "runlevel=", 9) == 0) {
+            char v[4];
+            if (n != 10)
+                return -1;
+            v[0] = w[9];
+            v[1] = '\0';
+            if (rc_runlevel_value(v, level) != 0)
+                return -1;
+            found = 1;
+        }
+    }
+    return found ? 0 : 1;
 }
 
 /* Parse KEY=VALUE lines: blank lines and '#' comments (full-line or inline)
@@ -160,31 +275,44 @@ static int rc_conf_parse(const char *text, struct rc_conf *c)
             if (*val && strcmp(val, "40") != 0 && strcmp(val, "80") != 0)
                 return -1;
             strcpy(c->vidmode, val);
+        } else if (rc_ieq(key, "DEFAULT_RUNLEVEL") || rc_ieq(key, "RUNLEVEL")) {
+            if (rc_runlevel_value(val, &c->default_runlevel) != 0)
+                return -1;
         } else if (rc_ieq(key, "ENABLE_DMESG")) {
             int b = rc_bool(val);
             if (b < 0)
                 return -1;
-            c->enable_dmesg = b;
+            c->exp_dmesg = b;
         } else if (rc_ieq(key, "ENABLE_TIMESYNC")) {
             int b = rc_bool(val);
             if (b < 0)
                 return -1;
-            c->enable_timesync = b;
+            c->exp_timesync = b;
         } else if (rc_ieq(key, "ENABLE_INETD")) {
             int b = rc_bool(val);
             if (b < 0)
                 return -1;
-            c->enable_inetd = b;
+            c->exp_inetd = b;
         } else if (rc_ieq(key, "ENABLE_NETD")) {
             int b = rc_bool(val);
             if (b < 0)
                 return -1;
-            c->enable_netd = b;
+            c->exp_netd = b;
         } else if (rc_ieq(key, "ENABLE_CROND")) {
             int b = rc_bool(val);
             if (b < 0)
                 return -1;
-            c->enable_crond = b;
+            c->exp_crond = b;
+        } else if (rc_ieq(key, "ENABLE_HTTPD")) {
+            int b = rc_bool(val);
+            if (b < 0)
+                return -1;
+            c->exp_httpd = b;
+        } else if (rc_ieq(key, "ENABLE_GOPHERD")) {
+            int b = rc_bool(val);
+            if (b < 0)
+                return -1;
+            c->exp_gopherd = b;
         } else if (rc_ieq(key, "TIMESYNC_HOST")) {
             if (strlen(val) >= sizeof c->timesync_host)
                 return -1;
@@ -196,6 +324,7 @@ static int rc_conf_parse(const char *text, struct rc_conf *c)
         }
         /* else: unknown key, ignore */
     }
+    rc_conf_resolve(c);
     return 0;
 }
 
@@ -229,6 +358,8 @@ static const struct rc_service *rc_service_lookup(const char *name)
          * a kernel spawn that returns the real pid, detaches stdio and
          * reports failure synchronously. -t keeps the tap a2dump reads. */
         { "netd",     "/bin/netd",     1, 0 },
+        { "httpd",    "/bin/httpd",    1, 0 },
+        { "gopherd",  "/bin/gopherd",  1, 0 },
     };
     unsigned i;
 
@@ -425,6 +556,17 @@ static int rc_set_run_dir(const char *dir)
     if (n == 0 || n >= RC_RUNDIR_MAX)
         return -1;
     memcpy(rc_run_dir, dir, n + 1);
+    return 0;
+}
+
+/* Current-runlevel file: "<run_dir>/runlevel" (one digit + NL). The run
+ * dir is SVC_RUN_DIR (/tmp) by default -- the same place pid files live,
+ * ProDOS-legal and auto-cleared on cold boot; on the direct Minix card
+ * /tmp is tmpfs. -p overrides it for host tests. */
+static int rc_runlevel_path(char *out, unsigned cap)
+{
+    if ((unsigned)snprintf(out, cap, "%s/runlevel", rc_run_dir) >= cap)
+        return -1;
     return 0;
 }
 

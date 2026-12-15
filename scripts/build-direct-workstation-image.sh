@@ -74,6 +74,7 @@ wheel:x:10:apple
 users:x:100:apple
 GR
 cat >"$W/etc/rc.conf" <<'RC'
+DEFAULT_RUNLEVEL=2
 VIDMODE=
 ENABLE_DMESG=NO
 ENABLE_TIMESYNC=NO
