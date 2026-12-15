@@ -400,3 +400,34 @@ read (`A2_B1C_*` / `A2_KSTAT_*` env overrides exist for relocation).
   with no `pkg.tmp`), and 2x replay. Named mutations: `NoVerify`
   (`strcmp(hex, e->sha)` branch disabled) and `NoTrack`
   (`track_upsert` skipped).
+
+## 15. A2-1135: DUT pin + non-vacuous guest-PC coverage (peer-review #4)
+
+- **Exact DUT pin.** The `copy`/`bank1`/`b1c`/`kstat` artifact resolvers now
+  prefer the MAME-qualified unified tree `a2-1114` @ `6f540b342bae`
+  (A2-1125) after the per-file env overrides (`$A2_DUT_BUILD_DIR`
+  relocates it), before the historical `a2-1065`/`a2-1085`/`a2-1090`/
+  `a2-1103` fallbacks. The campaign manifest carries `dut_sha` (read-only
+  `git rev-parse`), `dut_pin`, the artifact SHA-256 map, simulator and cc65
+  pins, and explicit `replay_commands`.
+- **Guest-PC capture.** `src/guest.rs` hooks `driver::run_child` so every
+  guest child run under a capture gets `a2emu65 --profile`; the union of
+  executed bank-qualified PCs and `<region>:<$page>` × IRQ-delivery classes
+  is reported as `guest_pcs_distinct` / `guest_classes_distinct` (plus
+  `guest_runs`, `guest_irq_runs`, per-slice rows). The campaign runs the
+  pass over `copy`/`bank1`/`b1c`/`kstat` at `min(--cases, 24)` per slice.
+- **Equal-budget generator comparison.** `guestcov --slice bank1` compares
+  the uniform generator against `b1_edge_gen`, which targets the fixture's
+  protected island-call window (dense lattice over the last 900 cycles)
+  instead of a uniform `0..880` sweep. At 24 cases each the edge generator
+  delivered 19 IRQs / 13 IRQ-window classes vs 6 / 5, 36 vs 28 semantic
+  classes, and 336 vs 334 distinct bank-qualified guest PCs; `copy`
+  (uniform 1..4000 vs length-scaled windows) shows 166 vs 148 PCs at 12
+  cases (its IRQ axis is a masked negative test, so no IRQ class moves). The campaign
+  manifest embeds the `bank1` comparison and `tests/guestcov_slice.rs`
+  asserts the strict IRQ-window gain.
+- **ci v3 template.** `tests/ephyra/ci-v3.yml` (with
+  `tests/ephyra/.ci.yml` as a symlink) uses `apple2-lab:dev`, passes
+  `--manifest-path tests/ephyra/Cargo.toml` explicitly, and runs the nightly
+  `a2-ephyra campaign --cases 300 --failure-ticket-dir …` plus the
+  guest-coverage comparison. No production file changes.

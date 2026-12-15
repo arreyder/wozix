@@ -10,6 +10,7 @@ pub mod case;
 pub mod diff;
 pub mod doas;
 pub mod driver;
+pub mod guest;
 pub mod kstat;
 pub mod kstat_mask;
 pub mod oracle;

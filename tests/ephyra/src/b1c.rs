@@ -52,10 +52,11 @@ fn pick(env: &str, candidates: &[PathBuf]) -> PathBuf {
     candidates[0].clone()
 }
 
-/// Resolve the A2-1090 (P4.10c island) artifacts read-only. Order per
-/// file: matching `A2_B1C_*` env var, this worktree's `build/direct`,
-/// then the sibling `a2-1090/build/direct` tree. `A2_B1C_BUILD_DIR`
-/// overrides the base directory.
+/// Resolve the P4.10c island artifacts read-only. Order per file:
+/// matching `A2_B1C_*` env var, this worktree's `build/direct`, the
+/// MAME-qualified `a2-1114` DUT build (`c6956ef`, A2-1125), then the
+/// sibling `a2-1090/build/direct` tree. `A2_B1C_BUILD_DIR` overrides the
+/// base directory.
 pub fn b1c_artifacts() -> Result<B1cArtifacts, String> {
     let r = root();
     let parent = r.parent().map(|p| p.to_path_buf());
@@ -64,6 +65,9 @@ pub fn b1c_artifacts() -> Result<B1cArtifacts, String> {
         dirs.push(PathBuf::from(d));
     }
     dirs.push(r.join("build/direct"));
+    if let Some(d) = crate::driver::dut_build_dir() {
+        dirs.push(d);
+    }
     if let Some(p) = &parent {
         dirs.push(p.join("a2-1090/build/direct"));
     }

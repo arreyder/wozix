@@ -13,6 +13,10 @@ use std::ops::ControlFlow;
 
 pub const BASE_SHA: &str = "03b763c61e296c1c0bdcaf346f2db3704a5382a5";
 pub const EPHYRA_REV: &str = "d39a4cfd46596fa921cd5526084b44ca78187368";
+/// MAME-qualified DUT (A2-1125): the unified `a2-1114` tree at `c6956ef`.
+/// Slices resolve its read-only `build/direct` blobs when present.
+pub const DUT_TREE: &str = "a2-1114";
+pub const DUT_SHA: &str = "c6956ef4aa2b1028784f09f1d932092ea1a9c14b";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -126,9 +130,76 @@ fn gen_direction(g: &mut Source, direction: Direction) -> CopyCase {
     }
 }
 
+/// Edge-biased COPYIN/COPYOUT generator (A2-1135): same case space and
+/// shrinker/mutator as `copy_gen`, but stratified over the layout edges
+/// (chunk boundaries 0/1/254/255/256/511/600, page-edge offsets) and --
+/// for COPYIN -- over IRQ injection *inside* the fixture's execution
+/// window (derived from the length, not from a blind 1..4000 draw), so
+/// the guest's IRQ handler and its bank-qualified code pages are reached
+/// at a fixed case budget.
+fn gen_direction_edge(g: &mut Source, direction: Direction) -> CopyCase {
+    let lengths: &[u16] = if direction == Direction::CopyIn {
+        &[0, 1, 2, 31, 32, 33, 254, 255, 256, 257, 510, 511, 600]
+    } else {
+        &[0, 1, 2, 31, 32, 33, 254, 255]
+    };
+    let length = if g.bool_with(0.85) {
+        *g.pick(lengths)
+    } else {
+        g.int(0..=CopyCase::max_length(direction))
+    };
+    let card_state = if direction == Direction::CopyIn {
+        match g.int(0u8..=9) {
+            0..=3 => CardState::Ram1,
+            4..=6 => CardState::Ram2,
+            _ => CardState::Rom,
+        }
+    } else {
+        CardState::Ram1
+    };
+    let offs: &[u8] = &[0, 1, 127, 128, 254, 255];
+    let src_offset = if g.bool_with(0.6) { *g.pick(offs) } else { g.int(0u8..=255) };
+    let dst_offset = if g.bool_with(0.6) { *g.pick(offs) } else { g.int(0u8..=255) };
+    let bank = if g.bool_with(0.6) { 3 } else { *g.pick(&[1u8, 2, 4, 7]) };
+    // The COPYIN stub emits one 27-byte call sequence per 255-byte chunk
+    // after a ~40-cycle prologue; the LC routine costs ~12 cycles/byte.
+    // Aim inside that span instead of drawing 1..4000 uniformly.
+    let irq_at_cycle = if direction == Direction::CopyIn && g.bool_with(0.7) {
+        let chunks = (length as u32 / 255) + 1;
+        let est = 60 + 27 * chunks + 12 * length as u32;
+        let at = if g.bool_with(0.5) {
+            est * *g.pick(&[15u32, 30, 50, 75, 95]) / 100
+        } else {
+            *g.pick(&[1u32, 8, 16, 64, 256])
+        };
+        Some(at.clamp(1, 4000))
+    } else {
+        None
+    };
+    CopyCase {
+        direction,
+        length,
+        src_offset,
+        dst_offset,
+        card_state,
+        bank,
+        irq_at_cycle,
+        data_seed: g.int(0u32..=u32::MAX),
+    }
+}
+
 /// Generator for one direction, with shrinker and mutator attached.
 pub fn copy_gen(direction: Direction) -> impl ephyra::Gen<Value = CopyCase> {
     (move |g: &mut Source| gen_direction(g, direction))
+        .with_shrink(shrink_case)
+        .with_mutate(mutate_case)
+        .boxed()
+}
+
+/// Edge-biased variant of [`copy_gen`] used by the A2-1135 guest
+/// coverage pass (`guestcov`), sharing the same shrinker and mutation.
+pub fn copy_edge_gen(direction: Direction) -> impl ephyra::Gen<Value = CopyCase> {
+    (move |g: &mut Source| gen_direction_edge(g, direction))
         .with_shrink(shrink_case)
         .with_mutate(mutate_case)
         .boxed()
@@ -230,6 +301,36 @@ impl B1Case {
     }
 }
 
+/// Edge-biased Bank-1 generator (A2-1135): same fixture axes as
+/// `gen_b1`, but it targets the fixture's protected call window -- the
+/// island call sits in the last 900 cycles, so offsets are drawn from a
+/// dense lattice across that window instead of uniformly over the whole
+/// 0..880 sweep. That raises the fraction of injected IRQs that are
+/// actually delivered inside the window (each delivery is a distinct
+/// guest IRQ-window class) at an identical case budget.
+fn gen_b1_edge(g: &mut Source) -> B1Case {
+    let oft_type = if g.bool_with(0.6) {
+        *g.pick(&[0u8, 1, 2, 3, 4, 0x7F, 0x80, 0xFF])
+    } else {
+        g.int(0u8..=255)
+    };
+    let newfd = if g.bool_with(0.6) {
+        *g.pick(&[8u8, 9, 15, 16, 127, 255])
+    } else {
+        g.int(8u8..=255)
+    };
+    let irq_offset = if g.bool_with(0.85) {
+        static LATTICE: [u32; 21] = [
+            448, 464, 480, 496, 512, 528, 544, 560, 576, 592, 608, 624, 640, 672,
+            704, 736, 768, 800, 832, 864, 880,
+        ];
+        Some(*g.pick(&LATTICE))
+    } else {
+        None
+    };
+    B1Case { oft_type, newfd, irq_offset }
+}
+
 fn gen_b1(g: &mut Source) -> B1Case {
     let oft_type = if g.bool_with(0.3) {
         *g.pick(&[0u8, 1, 2, 3, 4, 0x7F, 0x80, 0xFF])
@@ -284,6 +385,12 @@ fn mutate_b1(c: &B1Case, g: &mut Source) -> B1Case {
 /// Generator for the Bank-1 slice, with shrinker and mutator attached.
 pub fn b1_gen() -> impl ephyra::Gen<Value = B1Case> {
     gen_b1.with_shrink(shrink_b1).with_mutate(mutate_b1).boxed()
+}
+
+/// Edge-biased variant of [`b1_gen`] (A2-1135 guest coverage), sharing
+/// the same shrinker and mutation.
+pub fn b1_edge_gen() -> impl ephyra::Gen<Value = B1Case> {
+    gen_b1_edge.with_shrink(shrink_b1).with_mutate(mutate_b1).boxed()
 }
 
 /// Differential CRC slice case (A2-1093, ROCK-P2a `#6`): raw input bytes

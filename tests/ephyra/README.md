@@ -17,6 +17,8 @@ affecting the lab. Design: `docs/architecture/rock-ephyra-plan.md` §3–§4
   `$A2_KERNEL_LISTING` / `$A2_COPYIN_LC` / `$A2_KBIND_INC` / `$A2_LSEG2_IMAGE`
   env vars, then `<worktree>/build/direct/…`, then the sibling
   `a2-1065/build/direct/…` tree. The driver never builds anything itself.
+  The `b1c`/`kstat` slices additionally prefer the MAME-qualified DUT
+  `a2-1114/build/direct/…` (`6f540b342bae`, A2-1125).
 - Bank-1 slice (A2-1092): `$A2_BANK1_KERNEL` / `$A2_BANK1_LISTING` /
   `$A2_BANK1_LSEG` / `$A2_BANK1_LSEG2` / `$A2_BANK1_KSEG` / `$A2_BANK1_BIN` /
   `$A2_BANK1_COPYIN_PAGE`, or `$A2_BANK1_BUILD_DIR` pointing at a
@@ -50,6 +52,7 @@ CARGO_BUILD_JOBS=6 cargo run -- tinycase <tinycase.json> [--mutate]  # #6 tinyfm
 CARGO_BUILD_JOBS=6 cargo run -- tinyreplay <tinycase.json> [--mutate] # two identical tinyfmt runs or exit 1
 CARGO_BUILD_JOBS=6 cargo run -- campaign [--cases 150] [--smoke] [--seeds 0xA21100,0xA21101] [--out PATH]
     [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]
+CARGO_BUILD_JOBS=6 cargo run -- guestcov [--slice copy|bank1] [--cases 24] [--out PATH]  # A2-1135 generator comparison
 tests/ephyra/scripts/run-campaign.sh [--cases 150] [--out PATH]  # same, under the 4 GiB cap
 ```
 
@@ -244,3 +247,46 @@ Knobs: `A2E_TIMEOUT_MS` (per-case driver timeout, default 2000), `A2_ROOT`
   tightens the per-byte budget by 8 in the fixture only; it must fail
   `perf:cycle_bound` only (guest cycles unchanged), shrink to
   len <= 64, replay byte-identically, and pass unmutated.
+
+## Guest-PC coverage and the DUT pin (A2-1135)
+
+ROCK peer-review `#4` gate 2: the campaign no longer reports only Rust host
+coverage and pass counts. `src/guest.rs` captures **real bank-qualified 65C02
+guest PCs** from the simulator: while a capture is active, every `a2emu65`
+child gets `--profile <json>` and the executed-PC samples
+(`main:$0300`, `lcb1:$D012`, `lchi:$E100`, `aux3:$5000`, …) are unioned.
+Semantic classes are `<region>:<$page>` × IRQ-delivery state, plus delivered
+IRQ-window classes for slices that actually deliver interrupts.
+
+`campaign` now:
+
+- resolves the `b1c`/`kstat` fixtures from the MAME-qualified `a2-1114`
+  DUT (`6f540b342bae`, A2-1125) after the per-file env overrides
+  (`$A2_DUT_BUILD_DIR` relocates it); `copy`/`bank1` keep their
+  historical `a2-1065`/`a2-1090` blobs;
+- runs a bounded guest pass (`min(cases_per_seed, 24)` cases per slice)
+  and records `guest_pcs_distinct`, `guest_classes_distinct`,
+  `guest_runs`, `guest_irq_runs` and per-slice rows in the manifest;
+- records `dut_sha` (read-only `git rev-parse` of the DUT worktree),
+  `dut_pin`, `pins` (a2emu65 + ca65 path/SHA-256/version) and
+  `replay_commands`;
+- records one equal-budget `guest_comparison`: `bank1` uniform `0..880`
+  IRQ sweep vs the targeted lattice (`b1_edge_gen`) — the edge generator
+  delivers strictly more IRQs and IRQ-window classes at the same case
+  budget (24 cases: 19 deliveries / 13 window classes vs 6 / 5; classes
+  36 vs 28; 336 vs 334 distinct PCs — `guestcov --slice bank1 --cases 24`
+  reproduces it standalone). `copy` compares 12-case layouts: 166 vs 148
+  distinct PCs (its IRQ axis is a masked negative test by design, so no
+  IRQ class moves there).
+
+`ssc` is a pure model transcribed from the same A2-1114 tree, so it has no
+blob to pin; its A2-1127 0026 contract is already the qualified one.
+
+## CI (ci v3)
+
+`tests/ephyra/ci-v3.yml` is the reviewed ci v3 template;
+`tests/ephyra/.ci.yml` is a symlink to it. Every step uses
+`apple2-lab:dev` and passes `--manifest-path tests/ephyra/Cargo.toml`
+explicitly (the adapter is a standalone workspace inside the repo); the
+nightly cron runs `a2-ephyra campaign --cases 300 --failure-ticket-dir …`
+plus the guest-coverage comparison.

@@ -13,10 +13,11 @@
 //! stored case twice and compares the whole serialized results.
 
 use crate::case::{
-    BASE_SHA, B1Case, B1cCase, CardState, CopyCase, DiffCase, Direction, DoasCase, EPHYRA_REV, KstatCase, KstatMaskCase, NetCase, OpKind,
-    PerfCase, PkgCase, ProcCase, RamworksCase, RunlevelCase, SscCase, Seg, VfsCase, VfsKind, Zx02End, Zx02Plan, Zx02Tok, b1_gen, b1c_gen, copy_gen, diff_gen, doas_gen, kstat_gen, kstat_mask_gen, net_gen, perf_gen, pkg_gen, ramworks_gen, runlevel_gen, ssc_gen, zx02_gen,
+    BASE_SHA, B1Case, B1cCase, CardState, CopyCase, DiffCase, Direction, DoasCase, DUT_SHA, DUT_TREE, EPHYRA_REV, KstatCase, KstatMaskCase, NetCase, OpKind,
+    PerfCase, PkgCase, ProcCase, RamworksCase, RunlevelCase, SscCase, Seg, VfsCase, VfsKind, Zx02End, Zx02Plan, Zx02Tok, b1_edge_gen, b1_gen, b1c_gen, copy_edge_gen, copy_gen, diff_gen, doas_gen, kstat_gen, kstat_mask_gen, net_gen, perf_gen, pkg_gen, ramworks_gen, runlevel_gen, ssc_gen, zx02_gen,
     proc_gen, vfs_gen,
 };
+use crate::guest::{self, CaptureSummary};
 use crate::ticket::FailureRecord;
 use ephyra::{Config, check};
 use serde::Serialize;
@@ -84,11 +85,60 @@ pub struct CampaignManifest {
     pub baseline_sha: String,
     pub ephyra_rev: String,
     pub rustc_version: String,
+    /// A2-1135: exact device-under-test identity and pins.
+    pub dut_sha: String,
+    pub dut_pin: String,
+    pub dut_build_dir: Option<String>,
+    pub pins: BTreeMap<String, String>,
+    pub replay_commands: Vec<String>,
     pub cases_per_seed: u64,
     pub seeds: Vec<u64>,
     pub total_wall_seconds: f64,
     pub artifact_sha256: BTreeMap<String, String>,
+    /// A2-1135 guest-PC coverage from real `a2emu65 --profile` runs.
+    pub guest_runs: usize,
+    pub guest_pcs_distinct: usize,
+    pub guest_classes_distinct: usize,
+    pub guest_irq_runs: usize,
+    pub guest_slices: Vec<GuestSlice>,
+    pub guest_comparison: Option<GeneratorComparison>,
     pub slices: Vec<SliceReport>,
+}
+
+/// Guest coverage for one slice's real fixture runs.
+#[derive(Clone, Debug, Serialize)]
+pub struct GuestSlice {
+    pub slice: String,
+    pub handler_page: String,
+    pub runs: usize,
+    pub pcs_distinct: usize,
+    /// Bank-qualified page x delivery-state classes plus the delivered
+    /// IRQ-window classes.
+    pub classes_distinct: usize,
+    pub irq_runs: usize,
+    pub irq_windows: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct GuestSummary {
+    pub label: String,
+    pub runs: usize,
+    pub pcs_distinct: usize,
+    pub classes_distinct: usize,
+    pub irq_runs: usize,
+    pub irq_windows: Vec<String>,
+}
+
+/// Equal-budget before/after generator comparison (uniform vs
+/// edge-biased), both measured from the same real a2emu65 profiles.
+#[derive(Clone, Debug, Serialize)]
+pub struct GeneratorComparison {
+    pub slice: String,
+    pub budget: usize,
+    pub uniform: GuestSummary,
+    pub edge: GuestSummary,
+    pub pcs_delta: i64,
+    pub classes_delta: i64,
 }
 
 #[derive(Default)]
@@ -220,6 +270,281 @@ fn rustc_version() -> String {
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_else(|_| "unknown".into())
+}
+
+
+/// Fixed seed for the A2-1135 guest pass; the per-slice generators are
+/// seeded from it so the pass is deterministic and independent of the
+/// campaign seeds.
+const GUEST_SEED: u64 = 0xA2_1135;
+/// Cases per slice in the guest pass (also the per-generator budget of
+/// the equal-budget comparison).
+const GUEST_BUDGET: u64 = 24;
+
+fn which(bin: &str) -> Option<std::path::PathBuf> {
+    if bin.contains('/') {
+        let p = std::path::PathBuf::from(bin);
+        return p.exists().then_some(p);
+    }
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let p = dir.join(bin);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn sha256_of(path: &std::path::Path) -> Option<String> {
+    sha256_file(path)
+}
+
+/// Simulator/toolchain pins for the manifest (path + SHA-256 + version).
+fn tool_pins() -> BTreeMap<String, String> {
+    let mut m = BTreeMap::new();
+    let sim = std::env::var("A2EMU65").unwrap_or_else(|_| "a2emu65".into());
+    m.insert("simulator".into(), sim.clone());
+    if let Some(p) = which(&sim) {
+        m.insert("simulator_path".into(), p.display().to_string());
+        if let Some(h) = sha256_of(&p) {
+            m.insert("simulator_sha256".into(), h);
+        }
+    }
+    if let Ok(cc65) = crate::bank1::cc65_bin() {
+        let ca65 = cc65.join("ca65");
+        m.insert("ca65_path".into(), ca65.display().to_string());
+        if let Some(h) = sha256_of(&ca65) {
+            m.insert("ca65_sha256".into(), h);
+        }
+        if let Ok(out) = std::process::Command::new(&ca65).arg("--version").output() {
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            m.insert(
+                "ca65_version".into(),
+                text.lines().next().unwrap_or("").trim().into(),
+            );
+        }
+    }
+    m
+}
+
+fn replay_commands(cases_per_seed: u64) -> Vec<String> {
+    let mut v = vec![
+        "cargo test --manifest-path tests/ephyra/Cargo.toml".to_string(),
+        format!(
+            "cargo run --manifest-path tests/ephyra/Cargo.toml -- campaign --cases {cases_per_seed} --out /tmp/campaign-manifest.json"
+        ),
+        "cargo run --manifest-path tests/ephyra/Cargo.toml -- guestcov --slice copy --cases 24 --out /tmp/guestcov.json".to_string(),
+        "cargo run --manifest-path tests/ephyra/Cargo.toml -- b1ccase <case.json>   # one concrete island case".to_string(),
+        "cargo run --manifest-path tests/ephyra/Cargo.toml -- kcase <case.json>     # one concrete KSTAT case".to_string(),
+        "A2_DUT_BUILD_DIR=$HOME/wozix/a2-1114/build/direct cargo test --test b1c_slice".to_string(),
+    ];
+    v.shrink_to_fit();
+    v
+}
+
+fn guest_config(name: &str, tests: u64) -> Config {
+    Config::default()
+        .name(name.to_string())
+        .seed(GUEST_SEED)
+        .tests(tests)
+        .budget(Duration::from_secs(3600))
+        .timeout(Duration::from_secs(7200))
+        .failures(1)
+        .no_regressions()
+}
+
+fn guest_profiles_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("a2-ephyra-guest-{}", std::process::id()))
+}
+
+/// One slice's guest pass: `budget` cases from the shipped generator,
+/// each real fixture run captured from `a2emu65 --profile`.
+fn guest_slice<C, G>(
+    name: &str,
+    handler_page: &str,
+    gen: G,
+    run: impl Fn(&C) -> Result<(), String>,
+    irq_at: impl Fn(&C) -> Option<u32>,
+    window_bucket: u32,
+    budget: u64,
+) -> Result<(GuestSlice, CaptureSummary, BTreeSet<String>), String>
+where
+    C: Clone + std::fmt::Debug + 'static,
+    G: ephyra::Gen<Value = C>,
+{
+    guest::begin(&guest_profiles_dir(), handler_page)?;
+    let windows = Mutex::new(BTreeSet::new());
+    check(&guest_config(&format!("guest_{name}"), budget), gen, |case| {
+        let _ = run(&case);
+        if let Some(at) = irq_at(&case) {
+            if guest::last_run_irq() {
+                windows
+                    .lock()
+                    .unwrap()
+                    .insert(guest::irq_window_class_bucket(at, window_bucket));
+            }
+        }
+    });
+    let sum = guest::end();
+    let windows = windows.into_inner().unwrap();
+    Ok((
+        GuestSlice {
+            slice: name.to_string(),
+            handler_page: handler_page.to_string(),
+            runs: sum.runs,
+            pcs_distinct: sum.pcs.len(),
+            classes_distinct: sum.classes.len() + windows.len(),
+            irq_runs: sum.irq_runs,
+            irq_windows: windows.len(),
+        },
+        sum,
+        windows,
+    ))
+}
+
+/// A2-1135 guest pass over the four real-guest slices.
+fn guest_pass(budget: u64) -> (Vec<GuestSlice>, CaptureSummary, BTreeSet<String>) {
+    let mut all = CaptureSummary::default();
+    let mut windows: BTreeSet<String> = BTreeSet::new();
+    let mut out = Vec::new();
+    let mut take = |r: Result<(GuestSlice, CaptureSummary, BTreeSet<String>), String>| {
+        if let Ok((s, sum, w)) = r {
+            all.merge(sum);
+            windows.extend(w);
+            out.push(s);
+        }
+    };
+    take(guest_slice(
+        "copy",
+        "main:$40",
+        copy_edge_gen(Direction::CopyIn),
+        |c: &CopyCase| crate::driver::run_case(c, false).map(|_| ()),
+        |c: &CopyCase| c.irq_at_cycle,
+        128,
+        budget,
+    ));
+    take(guest_slice(
+        "bank1",
+        "lchi:$E1",
+        b1_edge_gen(),
+        |c: &B1Case| crate::bank1::run_b1(c, false).map(|_| ()),
+        |c: &B1Case| c.irq_offset,
+        16,
+        budget,
+    ));
+    take(guest_slice(
+        "b1c",
+        "lchi:$E2",
+        b1c_gen(),
+        |c: &B1cCase| crate::b1c::run_b1c(c, false).map(|_| ()),
+        |c: &B1cCase| c.irq_offset,
+        16,
+        budget,
+    ));
+    take(guest_slice(
+        "kstat",
+        "lchi:$E1",
+        kstat_gen(),
+        |c: &KstatCase| crate::kstat::run_kstat(c, false).map(|_| ()),
+        |c: &KstatCase| c.irq_offset,
+        32,
+        budget,
+    ));
+    let _ = std::fs::remove_dir_all(guest_profiles_dir());
+    (out, all, windows)
+}
+
+fn guest_classes(sum: &CaptureSummary, windows: &BTreeSet<String>) -> usize {
+    sum.classes.len() + windows.len()
+}
+
+fn guest_summary(label: &str, sum: &CaptureSummary, windows: &BTreeSet<String>) -> GuestSummary {
+    GuestSummary {
+        label: label.to_string(),
+        runs: sum.runs,
+        pcs_distinct: sum.pcs.len(),
+        classes_distinct: guest_classes(sum, windows),
+        irq_runs: sum.irq_runs,
+        irq_windows: windows.iter().cloned().collect(),
+    }
+}
+
+/// Run one generator at `budget` cases with profile capture on.
+fn measure_copy<G>(label: &str, gen: G, budget: u64) -> Result<GuestSummary, String>
+where
+    G: ephyra::Gen<Value = CopyCase>,
+{
+    guest::begin(&guest_profiles_dir(), "main:$40")?;
+    let windows = Mutex::new(BTreeSet::new());
+    check(&guest_config(&format!("guestcmp_{label}"), budget), gen, |case| {
+        let _ = crate::driver::run_case(&case, false);
+        if let Some(at) = case.irq_at_cycle {
+            if guest::last_run_irq() {
+                windows.lock().unwrap().insert(guest::irq_window_class(at));
+            }
+        }
+    });
+    let sum = guest::end();
+    let windows = windows.into_inner().unwrap();
+    Ok(guest_summary(label, &sum, &windows))
+}
+
+/// Run one Bank-1 generator at `budget` cases with profile capture on;
+/// a delivered IRQ (handler page executed) is recorded as an IRQ-window
+/// class at the case's sweep offset (16-cycle buckets).
+fn measure_bank1<G>(label: &str, gen: G, budget: u64) -> Result<GuestSummary, String>
+where
+    G: ephyra::Gen<Value = B1Case>,
+{
+    guest::begin(&guest_profiles_dir(), "lchi:$E1")?;
+    let windows = Mutex::new(BTreeSet::new());
+    check(&guest_config(&format!("guestcmp_{label}"), budget), gen, |case| {
+        let _ = crate::bank1::run_b1(&case, false);
+        if let Some(off) = case.irq_offset {
+            if guest::last_run_irq() {
+                windows
+                    .lock()
+                    .unwrap()
+                    .insert(guest::irq_window_class_bucket(off, 16));
+            }
+        }
+    });
+    let sum = guest::end();
+    let windows = windows.into_inner().unwrap();
+    Ok(guest_summary(label, &sum, &windows))
+}
+
+/// A2-1135 equal-budget comparison: the shipped uniform generator vs
+/// the edge-biased/targeted one, both on real `a2emu65` profiles.
+/// `copy` compares COPYIN layouts (uniform 0..4000 IRQ draws vs
+/// length-scaled windows); `bank1` compares the whole 0..880 IRQ sweep
+/// vs the dense lattice across the fixture's protected call window.
+pub fn guest_comparison(slice: &str, budget: u64) -> Result<GeneratorComparison, String> {
+    let (uniform, edge) = match slice {
+        "copy" => (
+            measure_copy("uniform", copy_gen(Direction::CopyIn), budget)?,
+            measure_copy("edge", copy_edge_gen(Direction::CopyIn), budget)?,
+        ),
+        "bank1" => (
+            measure_bank1("uniform", b1_gen(), budget)?,
+            measure_bank1("edge", b1_edge_gen(), budget)?,
+        ),
+        other => return Err(format!("guest_comparison: unsupported slice {other}")),
+    };
+    let _ = std::fs::remove_dir_all(guest_profiles_dir());
+    Ok(GeneratorComparison {
+        slice: slice.to_string(),
+        budget: budget as usize,
+        pcs_delta: edge.pcs_distinct as i64 - uniform.pcs_distinct as i64,
+        classes_delta: edge.classes_distinct as i64 - uniform.classes_distinct as i64,
+        uniform,
+        edge,
+    })
 }
 
 const STORE: usize = 6;
@@ -1352,17 +1677,40 @@ pub fn run_campaign_with_force(
             }
         }
     }
+    // A2-1135: real 65C02 guest coverage (a2emu65 --profile) on the four
+    // slices that drive guest fixtures, plus an equal-budget uniform vs
+    // edge-biased generator comparison. Both passes re-run the shipped
+    // fixtures; the manifest records the exact counts.
+    let guest_budget = cases_per_seed.clamp(4, GUEST_BUDGET);
+    let (guest_slices, guest_all, guest_windows) = guest_pass(guest_budget);
+    let guest_comparison = guest_comparison("bank1", guest_budget).ok();
+    let mut pins = tool_pins();
+    pins.insert("dut_tree".into(), DUT_TREE.into());
+    pins.insert("dut_pin".into(), DUT_SHA.into());
+    pins.insert("base_sha".into(), BASE_SHA.into());
+    pins.insert("ephyra_rev".into(), EPHYRA_REV.into());
     CampaignManifest {
         schema: "a2-ephyra-campaign-v1".into(),
-        task: "A2-1110".into(),
-        evidence_tier: "HOST/model".into(),
+        task: "A2-1135".into(),
+        evidence_tier: "HOST/model+guest-PC".into(),
         baseline_sha: BASE_SHA.into(),
         ephyra_rev: EPHYRA_REV.into(),
         rustc_version: rustc_version(),
+        dut_sha: crate::driver::dut_sha(),
+        dut_pin: DUT_SHA.into(),
+        dut_build_dir: crate::driver::dut_build_dir().map(|p| p.display().to_string()),
+        pins,
+        replay_commands: replay_commands(cases_per_seed),
         cases_per_seed,
         seeds: seeds.to_vec(),
         total_wall_seconds: total_start.elapsed().as_secs_f64(),
         artifact_sha256: artifact_hashes(),
+        guest_runs: guest_all.runs,
+        guest_pcs_distinct: guest_all.pcs.len(),
+        guest_classes_distinct: guest_classes(&guest_all, &guest_windows),
+        guest_irq_runs: guest_all.irq_runs,
+        guest_slices,
+        guest_comparison,
         slices,
     }
 }

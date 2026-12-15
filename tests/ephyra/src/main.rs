@@ -33,6 +33,9 @@
 //! a2-ephyra zxreplay <case.json> [--mutate]    (two identical zx02 runs or exit 1)
 //! a2-ephyra pkcase <case.json> [--mutate]      (P4.7 pkg, A2-1130)
 //! a2-ephyra pkreplay <case.json> [--mutate]    (two identical pkg runs or exit 1)
+//! a2-ephyra guestcov [--slice copy] [--cases N] [--out PATH]
+//!     Equal-budget uniform vs edge-biased COPYIN generator comparison
+//!     over real a2emu65 --profile coverage (A2-1135); JSON to stdout.
 //! a2-ephyra campaign [--cases N] [--smoke] [--seeds a,b] [--out PATH]
 //!     [--failure-ticket PATH|--failure-ticket-dir DIR] [--force-failure SLICE]
 //!     Bounded discovery over all 9 slices; writes campaign-manifest.json
@@ -109,6 +112,7 @@ fn main() {
         "pkcase" => cmd_pkg(&args, false),
         "pkreplay" => cmd_pkg(&args, true),
         "campaign" => cmd_campaign(&args),
+        "guestcov" => cmd_guestcov(&args),
         other => {
             eprintln!("unknown command {other:?} (expected run|replay|case)");
             2
@@ -1262,6 +1266,50 @@ fn cmd_campaign(args: &[String]) -> i32 {
         },
         Err(e) => {
             eprintln!("serialize manifest: {e}");
+            1
+        }
+    }
+}
+
+/// A2-1135: equal-budget generator comparison, printed as JSON.
+fn cmd_guestcov(args: &[String]) -> i32 {
+    let slice = arg(args, "--slice").unwrap_or_else(|| "copy".into());
+    let cases = arg(args, "--cases")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(24);
+    match a2_ephyra_adapter::campaign::guest_comparison(&slice, cases) {
+        Ok(cmp) => match serde_json::to_string_pretty(&cmp) {
+            Ok(text) => {
+                match arg(args, "--out") {
+                    Some(p) => {
+                        let path = std::path::PathBuf::from(p);
+                        if let Some(parent) = path.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        if let Err(e) = std::fs::write(&path, &text) {
+                            eprintln!("write {}: {e}", path.display());
+                            return 1;
+                        }
+                        println!("{}", path.display());
+                    }
+                    None => println!("{text}"),
+                }
+                let ok = cmp.classes_delta >= 0 && cmp.pcs_delta >= 0;
+                if !ok {
+                    eprintln!(
+                        "guestcov: edge generator did not dominate (pcs {:+}, classes {:+})",
+                        cmp.pcs_delta, cmp.classes_delta
+                    );
+                }
+                0
+            }
+            Err(e) => {
+                eprintln!("serialize guestcov: {e}");
+                1
+            }
+        },
+        Err(e) => {
+            eprintln!("guestcov: {e}");
             1
         }
     }

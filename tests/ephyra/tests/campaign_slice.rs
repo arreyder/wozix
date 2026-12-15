@@ -9,8 +9,17 @@ use a2_ephyra_adapter::campaign::run_campaign;
 #[test]
 fn campaign_smoke_manifest_shape() {
     let m = run_campaign(&[0xA21100, 0xA21101], 2);
-    assert_eq!(m.evidence_tier, "HOST/model");
+    assert_eq!(m.evidence_tier, "HOST/model+guest-PC");
     assert_eq!(m.baseline_sha, "03b763c61e296c1c0bdcaf346f2db3704a5382a5");
+    // A2-1135: exact MAME-qualified DUT pin + real guest-PC coverage.
+    assert!(m.dut_sha.starts_with("c6956ef4aa2b"), "dut_sha {}", m.dut_sha);
+    assert_eq!(m.dut_pin, "c6956ef4aa2b1028784f09f1d932092ea1a9c14b");
+    assert!(m.guest_runs > 0, "guest pass must execute real fixtures");
+    assert!(m.guest_pcs_distinct > 0, "bank-qualified guest PCs required");
+    assert!(m.guest_classes_distinct > 0, "guest classes required");
+    assert_eq!(m.guest_slices.len(), 4, "copy/bank1/b1c/kstat guest coverage");
+    assert!(m.pins.contains_key("simulator_sha256"), "simulator pin required");
+    assert!(!m.replay_commands.is_empty());
     assert_eq!(m.ephyra_rev, "d39a4cfd46596fa921cd5526084b44ca78187368");
     assert!(m.seeds.len() >= 2);
     assert_eq!(m.slices.len(), 16, "all 16 ROCK slices must be present");
@@ -28,6 +37,8 @@ fn campaign_smoke_manifest_shape() {
     // Manifest must round-trip as JSON (machine-readable contract).
     let text = serde_json::to_string(&m).expect("manifest serializes");
     let back: serde_json::Value = serde_json::from_str(&text).expect("manifest parses");
-    assert_eq!(back["evidence_tier"], "HOST/model");
+    assert_eq!(back["evidence_tier"], "HOST/model+guest-PC");
     assert_eq!(back["slices"].as_array().map(|a| a.len()), Some(16));
+    assert!(back["guest_pcs_distinct"].as_u64().unwrap_or(0) > 0);
+    assert!(back["guest_comparison"].is_object(), "comparison recorded");
 }

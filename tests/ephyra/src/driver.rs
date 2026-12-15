@@ -55,14 +55,18 @@ fn pick(env: &str, candidates: &[PathBuf]) -> PathBuf {
 }
 
 /// Resolve prebuilt direct-image artifacts. Order: env var, this worktree's
-/// `build/direct/…`, then the sibling `a2-1065` build tree (the MAME-qualified
-/// base worktree this branch was cut from). Missing inputs fail fast with a
+/// `build/direct/…`, then the sibling `a2-1065` build tree (the branch
+/// base). (The A2-1125 `a2-1114` pin covers `b1c`/`kstat`.) Missing inputs fail fast with a
 /// named error; the driver never builds anything itself.
 pub fn artifacts() -> Result<Artifacts, String> {
     let r = root();
     let sibling = r.parent().map(|p| p.join("a2-1065/build/direct"));
     let cands = |rel: &str| -> Vec<PathBuf> {
-        let mut v = vec![r.join("build/direct").join(rel)];
+        let mut v = Vec::new();
+        if let Ok(d) = std::env::var("A2_COPY_BUILD_DIR") {
+            v.push(PathBuf::from(d).join(rel));
+        }
+        v.push(r.join("build/direct").join(rel));
         if let Some(s) = &sibling {
             v.push(s.join(rel));
         }
@@ -207,6 +211,18 @@ pub(crate) fn a2emu65_bin() -> String {
 const MAX_CHILD_OUTPUT: u64 = 1 << 20;
 
 pub(crate) fn run_child(cmd: &mut Command, tag: &str) -> Result<String, String> {
+    // A2-1135 guest-PC coverage: when a capture is active, every a2emu65
+    // child gets `--profile`; assemblers/linkers sharing this helper do
+    // not. The profile is ingested after the child exits (missing files
+    // are ignored, e.g. on timeout).
+    let profile = if crate::guest::active() && is_a2emu65(cmd) {
+        crate::guest::next_profile_path(tag).map(|p| {
+            cmd.arg("--profile").arg(&p);
+            p
+        })
+    } else {
+        None
+    };
     let mut child: Child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -244,15 +260,66 @@ pub(crate) fn run_child(cmd: &mut Command, tag: &str) -> Result<String, String> 
     loop {
         if child.try_wait().map_err(|e| format!("wait a2emu65 ({tag}): {e}"))?.is_some() {
             let bytes = stdout_thread.join().unwrap_or_default();
+            if let Some(p) = &profile {
+                crate::guest::ingest(p);
+            }
             return Ok(String::from_utf8_lossy(&bytes).into_owned());
         }
         if Instant::now() > deadline {
             let _ = child.kill();
             let _ = child.wait();
+            if let Some(p) = &profile {
+                crate::guest::ingest(p);
+            }
             return Err(format!("driver_timeout: a2emu65 ({tag}) exceeded {:?}", timeout()));
         }
         std::thread::sleep(Duration::from_millis(2));
     }
+}
+
+/// True when the command is the 65C02 emulator (the only child that
+/// accepts `--profile`); `ca65`/`ld65` share `run_child`.
+fn is_a2emu65(cmd: &Command) -> bool {
+    Path::new(cmd.get_program())
+        .file_name()
+        .map(|n| n == "a2emu65")
+        .unwrap_or(false)
+}
+
+/// Read-only DUT workspace (the MAME-qualified unified tree, A2-1125).
+pub fn dut_workspace() -> Option<PathBuf> {
+    let r = root();
+    let p = r.parent()?.join(crate::case::DUT_TREE);
+    p.is_dir().then_some(p)
+}
+
+/// Resolved `build/direct` of the DUT workspace; inserted into every
+/// slice's artifact search after the env override.
+pub fn dut_build_dir() -> Option<PathBuf> {
+    if let Ok(d) = std::env::var("A2_DUT_BUILD_DIR") {
+        return Some(PathBuf::from(d));
+    }
+    let d = dut_workspace()?.join("build/direct");
+    d.is_dir().then_some(d)
+}
+
+/// HEAD of the DUT workspace (read-only `git rev-parse`), falling back
+/// to the pinned A2-1125 sha when the tree is absent.
+pub fn dut_sha() -> String {
+    if let Some(ws) = dut_workspace() {
+        if let Ok(out) = Command::new("git")
+            .args(["-C", &ws.display().to_string(), "rev-parse", "HEAD"])
+            .output()
+        {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !s.is_empty() {
+                    return s;
+                }
+            }
+        }
+    }
+    crate::case::DUT_SHA.to_string()
 }
 
 fn field<'a>(status: &'a str, name: &str) -> Option<&'a str> {

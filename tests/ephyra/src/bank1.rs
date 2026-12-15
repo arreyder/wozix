@@ -42,10 +42,11 @@ fn pick(env: &str, candidates: &[PathBuf]) -> PathBuf {
     candidates[0].clone()
 }
 
-/// Resolve A2-1085 Bank-1 artifacts read-only. Order per file: matching
-/// `A2_BANK1_*` env var, then this worktree's `build/direct`, then the
-/// sibling `a2-1085/build/direct`, then sibling `a2-1065/build/direct`.
-/// `A2_BANK1_BUILD_DIR` overrides the base `build/direct` directory.
+/// Resolve Bank-1 artifacts read-only. Order per file: matching
+/// `A2_BANK1_*` env var, this worktree's `build/direct`, then the
+/// sibling `a2-1085`/`a2-1065` builds. `A2_BANK1_BUILD_DIR` overrides
+/// the base `build/direct` directory. (The A2-1125 pin covers
+/// `b1c`/`kstat`; the Bank-1 IRQ sweep stays on the a2-1090 island.)
 pub fn bank1_artifacts() -> Result<Bank1Artifacts, String> {
     let r = root();
     let parent = r.parent().map(|p| p.to_path_buf());

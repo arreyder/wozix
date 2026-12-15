@@ -51,10 +51,11 @@ fn pick(env: &str, candidates: &[PathBuf]) -> PathBuf {
     candidates[0].clone()
 }
 
-/// Resolve the A2-1103 (patch 0023) artifacts read-only. Order per file:
-/// matching `A2_KSTAT_*` env var, this worktree's `build/direct`, then the
-/// sibling `a2-1103/build/direct` tree. `A2_KSTAT_BUILD_DIR` overrides the
-/// base directory; nothing is ever built here.
+/// Resolve the KSTAT artifacts read-only. Order per file: matching
+/// `A2_KSTAT_*` env var, this worktree's `build/direct`, the
+/// MAME-qualified `a2-1114` DUT build (`c6956ef`, A2-1125), then the
+/// sibling `a2-1103/build/direct` tree. `A2_KSTAT_BUILD_DIR` overrides
+/// the base directory; nothing is ever built here.
 pub fn kstat_artifacts() -> Result<KstatArtifacts, String> {
     let r = root();
     let parent = r.parent().map(|p| p.to_path_buf());
@@ -63,6 +64,9 @@ pub fn kstat_artifacts() -> Result<KstatArtifacts, String> {
         dirs.push(PathBuf::from(d));
     }
     dirs.push(r.join("build/direct"));
+    if let Some(d) = crate::driver::dut_build_dir() {
+        dirs.push(d);
+    }
     if let Some(p) = &parent {
         dirs.push(p.join("a2-1103/build/direct"));
     }
