@@ -13,6 +13,12 @@ and the negative controls:
   (timeout, not a hang), pseudo-random garbage, a stale xid (skipped, then
   success) and a bounded fuzz soak.  Every run is checked for sanitizer
   reports; the suite fails on any crash, hang or unexpected exit code.
+
+A2-1182 adds the RFC 1094 READDIR pagination coverage: a 25-entry
+/many directory read three entries per reply (eof=0 pages, then eof=1),
+a non-advancing cookie and a reply missing the trailing eof word (both
+fail closed), and an unbounded one-entry-per-reply stream that the
+client's page guard must stop.
 """
 import json
 import os
@@ -49,10 +55,11 @@ def build():
 
 
 class Mock:
-    def __init__(self, mode="normal", seed=1, fuzz=50, stale=1):
+    def __init__(self, mode="normal", seed=1, fuzz=50, stale=1, page=0, many=0):
         self.proc = subprocess.Popen(
             [sys.executable, "-I", "-B", MOCK, "--mode", mode, "--seed", str(seed),
-             "--fuzz", str(fuzz), "--stale", str(stale)],
+             "--fuzz", str(fuzz), "--stale", str(stale),
+             "--page", str(page), "--many", str(many)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         line = self.proc.stdout.readline()
         if not line:
@@ -130,6 +137,52 @@ def main():
             r = run(ports, ["127.0.0.1:/", "cat", "/sub/deep.bin"])
             check(r.returncode == 0 and r.stdout == b"uploaded bytes\n",
                   "subdirectory upload reads back", (r.returncode, r.stdout, r.stderr))
+    finally:
+        mock.stop()
+
+    print("== nfscp: READDIR pagination (RFC 1094 eof word) ==")
+    mock = Mock(page=3, many=25)
+    try:
+        r = run(mock.ports, ["127.0.0.1:/", "ls", "/many"])
+        names = r.stdout.decode().split()
+        want = ["f%02d.txt" % i for i in range(25)]
+        check(r.returncode == 0 and names == want,
+              "ls /many reads 25 entries over 9 replies (eof=0 pages)",
+              (r.returncode, len(names), names[:3], r.stderr))
+
+        r = run(mock.ports, ["127.0.0.1:/", "ls", "/"])
+        check(r.returncode == 0 and r.stdout.decode().split() ==
+              ["empty.txt", "hello.txt", "many", "sub"],
+              "a root listing larger than one page still completes",
+              (r.returncode, r.stdout, r.stderr))
+    finally:
+        mock.stop()
+
+    mock = Mock(mode="readdir-noadvance")
+    try:
+        r = run(mock.ports, ["-t", "1", "127.0.0.1:/", "ls", "/"])
+        check(r.returncode == 1 and b"no progress" in r.stderr and clean(r)
+              and r.seconds < 8,
+              "a non-advancing READDIR cookie fails closed",
+              (r.returncode, r.seconds, r.stderr))
+    finally:
+        mock.stop()
+
+    mock = Mock(mode="readdir-noeof")
+    try:
+        r = run(mock.ports, ["-t", "1", "127.0.0.1:/", "ls", "/"])
+        check(r.returncode == 1 and clean(r) and r.seconds < 8,
+              "a READDIR reply missing the eof word fails closed",
+              (r.returncode, r.seconds, r.stderr))
+    finally:
+        mock.stop()
+
+    mock = Mock(mode="readdir-cap")
+    try:
+        r = run(mock.ports, ["-t", "1", "127.0.0.1:/", "ls", "/"], timeout=180)
+        check(r.returncode == 1 and b"directory too large" in r.stderr and clean(r),
+              "the page guard stops an unbounded READDIR stream",
+              (r.returncode, round(r.seconds, 1), r.stderr[:120]))
     finally:
         mock.stop()
 

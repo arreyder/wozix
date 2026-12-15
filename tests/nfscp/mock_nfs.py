@@ -17,6 +17,16 @@ work unless mode is "all"):
   fuzz      pseudo-random replies for the first --fuzz NFS requests, then
             normal (a bounded robustness soak; the client may fail, but
             must never crash or hang)
+  readdir-noadvance  READDIR replies repeat the request cookie and set
+            eof=0, so the client's page loop must fail closed
+  readdir-noeof      READDIR replies end after the terminating
+            value_follows=0 without the RFC 1094 bool eof word
+  readdir-cap        one advancing entry per READDIR reply forever; the
+            client's page guard must stop it (A2-1182)
+
+Options:
+  --page N  return at most N READDIR entries per reply (0 = all remaining)
+  --many N  add a /many directory with N deterministic files
 
 Only the standard library is used, and the tree is fixed, so failures are
 reproducible from the printed seed.
@@ -169,6 +179,10 @@ class Mock:
     def __init__(self, args):
         self.args = args
         self.tree = Tree()
+        if args.many > 0:
+            self.tree.nodes["/many"] = ["dir", None]
+            for i in range(args.many):
+                self.tree.nodes["/many/f%02d.txt" % i] = ["file", b"page %d\n" % i]
         self.rng = random.Random(args.seed)
         self.fuzz_left = args.fuzz
         self.stale_left = args.stale
@@ -331,14 +345,31 @@ class Mock:
             c.u32()                                 # count hint
             if self.tree.kind(path) != "dir":
                 return u32(20)                      # not a directory
-            entries = self.tree.children(path)[cookie:]
+            if self.args.mode == "readdir-cap":
+                # One advancing entry per reply, eof=0 forever: the client's
+                # page guard must stop the stream.
+                out = u32(1) + u32(0) + op(b"x") + u32(cookie + 1) + u32(0) + u32(0)
+                return u32(NFS_OK) + out
+            names = self.tree.children(path)
+            if self.args.page > 0:
+                entries = names[cookie:cookie + self.args.page]
+            else:
+                entries = names[cookie:]
             out = b""
             for idx, (child, name) in enumerate(entries, start=cookie):
                 out += u32(1)                       # dirlist: has entry
                 out += u32(zlib.crc32(child.encode()) & 0xFFFF)
                 out += op(name.encode())
-                out += u32(idx + 1)                 # cookie after this entry
+                if self.args.mode == "readdir-noadvance":
+                    out += u32(cookie)              # cookie does not advance
+                else:
+                    out += u32(idx + 1)             # cookie after this entry
             out += u32(0)                           # end of list
+            if self.args.mode != "readdir-noeof":
+                done = cookie + len(entries) >= len(names)
+                if self.args.mode == "readdir-noadvance":
+                    done = False                    # cookie never advances
+                out += u32(1 if done else 0)        # RFC 1094 bool eof
             return u32(NFS_OK) + out
         return b""
 
@@ -358,10 +389,15 @@ class Mock:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", default="normal",
-                    choices=["normal", "truncate", "drop", "garbage", "stale", "fuzz", "all"])
+                    choices=["normal", "truncate", "drop", "garbage", "stale", "fuzz", "all",
+                             "readdir-noadvance", "readdir-noeof", "readdir-cap"])
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--fuzz", type=int, default=50)
     ap.add_argument("--stale", type=int, default=1)
+    ap.add_argument("--page", type=int, default=0,
+                    help="max READDIR entries per reply (0 = all)")
+    ap.add_argument("--many", type=int, default=0,
+                    help="add /many with this many files")
     args = ap.parse_args()
     Mock(args).run()
 

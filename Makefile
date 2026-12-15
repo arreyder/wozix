@@ -454,8 +454,8 @@ fscp-tools: $(FSCP_BINS) ## ProDOS/FAT read-only copy tools (A2-1153)
 	    $$(basename $$f .bin) $$n $$((0xBE00-(0x0800+n))); done
 # A2-1156: nfscp, the stateless RFC 1094 NFSv2 client. It needs the chip's
 # UDP sockets (the serial gateway has no reply-bearing UDP), so it is built
-# with -Oz and no stdio. Measured 2026-12-15: 16,594 B (29,998 B below the
-# $BE00 ceiling), the LLVM-MOS floor for the full RPC/XDR/NFSv2 surface.
+# with -Oz and no stdio. Measured 2026-12-15 after A2-1182 (READDIR eof
+# decoding + pagination): 17,290 B (31,350 B below the $BE00 ceiling).
 $(BIN)/maux-llvm/nfscp.bin: apps/maux/nfscp.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<

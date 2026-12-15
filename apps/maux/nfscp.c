@@ -682,8 +682,11 @@ static int nfs_create(const unsigned char *dir, const char *name,
     return 0;
 }
 
-/* READDIR: one RPC per reply; entries are a linked list with a bool after
- * each cookie. Returns 1 when the directory is done. */
+/* READDIR: one RPC per page. The reply is a linked list of entries, each
+ * preceded by value_follows; the terminating value_follows=0 is followed by
+ * the RFC 1094 bool eof word. *cookie carries the last entry's cookie into
+ * the next call, and *eof is set from that word so a directory larger than
+ * one datagram is read page by page. */
 static int nfs_readdir(const unsigned char *fh, uint32_t *cookie, int *eof)
 {
     const unsigned char *pay;
@@ -709,7 +712,14 @@ static int nfs_readdir(const unsigned char *fh, uint32_t *cookie, int *eof)
             return -1;
         }
         if (!has) {
-            *eof = 1;
+            uint32_t done;
+
+            if (xr_u32(&r, plen, &done) != 0) {
+                proto_why = "truncated directory list";
+                errno = EIO;
+                return -1;
+            }
+            *eof = done != 0;
             return 0;
         }
         if (xr_u32(&r, plen, &id) != 0 || xr_data(&r, plen, &name, &nlen) != 0 ||
