@@ -136,6 +136,15 @@ A2M="$ROOT/build/tools/a2minix"
 "$A2M" ln "$OUT" /bin/bye /bin/reboot
 "$A2M" ls -l "$OUT" /bin | grep -E ' (halt|reboot)$'
 
+# A2-1075: the live guestbook on the persistent Minix volume (Bank 58 holds
+# /tmp and /var/run; this file is on the disk, world-writable so any user's
+# httpd can append to it).  /var already exists in the base volume, so the
+# mkdir is best-effort and then the seed is placed.
+"$A2M" mkdir "$OUT" /var/www 2>/dev/null || true
+printf 'maux: welcome -- sign the guestbook at /guestbook\n' >"$W/guestbook.seed"
+"$A2M" put "$OUT" "$W/guestbook.seed" /var/www/guestbook.txt --mode 0666
+rm -f "$W/guestbook.seed"
+
 # who owns what (A2-893); a tool's gid is its load address, so only chmod
 "$A2M" chmod "$OUT" /tmp 1777
 "$A2M" chmod "$OUT" /root 0700

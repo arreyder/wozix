@@ -55,7 +55,9 @@ static void test_httpd(void)
           "httpd: the query string is not part of the path");
     check(httpd_parse("HEAD /metrics HTTP/1.1\r\n", 23, &r) == 0 && strcmp(r.method, "HEAD") == 0,
           "httpd: HEAD is accepted");
-    check(httpd_parse("POST / HTTP/1.0\r\n", 17, &r) == HTTPD_METHOD, "httpd: a bad method is 405");
+    check(httpd_parse("PUT / HTTP/1.0\r\n", 16, &r) == HTTPD_METHOD, "httpd: a bad method is 405");
+    check(httpd_parse("POST /guestbook HTTP/1.0\r\n", 26, &r) == 0 && !strcmp(r.method, "POST") &&
+          !strcmp(r.path, "/guestbook"), "httpd: POST parses (the guestbook takes it)");
     check(httpd_parse("GARBAGE\r\n", 9, &r) == HTTPD_BADREQ, "httpd: a malformed request is 400");
     check(httpd_parse("GET ", 4, &r) == HTTPD_BADREQ, "httpd: a truncated request is 400");
     check(httpd_parse("NOLEAD HTTP/1.0\r\n", 16, &r) == HTTPD_BADREQ, "httpd: a path must start with /");
@@ -124,7 +126,7 @@ static void test_httpd(void)
     check(!!strstr(buf, "apple2e") && !!strstr(buf, "uptime 2 s") && !!strstr(buf, "2 processes"),
           "httpd: the index shows the host, uptime and processes");
     check(!!strstr(buf, "60 used, 3 free of 63"), "httpd: the index bank line");
-    check(!!strstr(buf, "href=\"/metrics\""), "httpd: the index links to /metrics");
+    check(!!strstr(buf, "<a href=/metrics>"), "httpd: the index links to /metrics");
     check(!!strstr(buf, "disk reads 7") && strstr(buf, "pipe writes 10"),
           "httpd: the index counters");
 }
