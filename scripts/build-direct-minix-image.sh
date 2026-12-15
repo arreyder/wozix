@@ -12,6 +12,8 @@
 #   --drv DIR      every file in DIR installed as /lib/drv/<name>, mode 0644
 #                  (A2-929: boot-time micro-drivers; see os/maux/direct/README.md)
 #   --zones N, --inodes N, --mkdir PATH (repeatable)
+#   --rebuild      ignore the stage stamps and rebuild the kernel and the
+#                  VFS/LC banks (A2-1191); `rm -rf build` is the clean path
 # Needs os/maux/build.sh patched to have run (third_party/src/maux-patched).
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -23,6 +25,7 @@ ETC_DIR=
 DRV_DIR=
 USR=
 TMPFS=
+REBUILD=0
 ZONES=8192
 INODES=512
 DIRS=()
@@ -35,11 +38,12 @@ while [ $# -gt 0 ]; do
         --drv) DRV_DIR=$2; shift 2 ;;
         --usr) USR=1; shift ;;
         --tmpfs) TMPFS=1; shift ;;
+        --rebuild) REBUILD=1; shift ;;
         --zones) ZONES=$2; shift 2 ;;
         --inodes) INODES=$2; shift 2 ;;
         --mkdir) DIRS+=(--mkdir "$2"); shift 2 ;;
         *) echo "usage: $0 [--out F] [--cmdline T] [--tools D] [--etc D] [--drv D] [--usr]" \
-                "[--zones N] [--inodes N] [--mkdir P]..." >&2; exit 2 ;;
+                "[--zones N] [--inodes N] [--mkdir P]... [--rebuild]" >&2; exit 2 ;;
     esac
 done
 . "$ROOT/scripts/lib/stage-preflight.sh"
@@ -60,11 +64,54 @@ export GOFLAGS="${GOFLAGS:--buildvcs=false}"
     echo "build-direct-minix-image: run os/maux/build.sh patched first" >&2; exit 1; }
 mkdir -p "$O" "$ROOT/build/disks" "$ROOT/build/tools"
 
+# A2-1191: stage stamps. The kernel and the VFS/LC-bank builds are pure
+# functions of their sources, the patch stacks and the toolchain binaries;
+# hashing exactly those lets an unchanged rebuild skip the work and restage
+# the volume directly. --rebuild (or `rm -rf build`) forces everything.
+stamp_input() { # stamp_input LABEL PATH...  -> sorted "sha256 path" lines
+    printf '== %s ==\n' "$1"
+    shift
+    for p in "$@"; do
+        if [ -d "$p" ]; then
+            find "$p" -type f -print | LC_ALL=C sort | while IFS= read -r f; do
+                printf '%s %s\n' "$(sha256sum "$f" | cut -d' ' -f1)" "$f"
+            done
+        elif [ -e "$p" ]; then
+            printf '%s %s\n' "$(sha256sum "$p" | cut -d' ' -f1)" "$p"
+        fi
+    done
+}
+
+cache_hit() { # cache_hit STAMPFILE STAMP OUTPUT...
+    [ "$REBUILD" = 0 ] || return 1
+    [ -f "$1" ] || return 1
+    [ "$(cat "$1")" = "$2" ] || return 1
+    shift 2
+    for f in "$@"; do
+        [ -e "$f" ] || return 1
+    done
+    return 0
+}
+
 echo "== a2boot and a2minix =="
 make -s -j"$(stage_jobs)" "$B/stage1.bin" "$B/stage2.bin"
 go build -o "$ROOT/build/tools/a2minix" ./cmd/a2minix
 A2M="$ROOT/build/tools/a2minix"
 
+kernel_stamp=$(
+    {
+        stamp_input "kernel-build" "$ROOT/scripts/build-direct-minix-image.sh"
+        printf 'base %s\n' "$(git -C "$MP" rev-parse HEAD)"
+        merlin=$(command -v merlin32)
+        printf 'merlin32 %s %s\n' "$merlin" "$(sha256sum "$merlin" | cut -d' ' -f1)"
+        stamp_input "kernel-patches" "$ROOT"/os/maux/direct/kernel/0*.patch
+    } | sha256sum | cut -d' ' -f1
+)
+if cache_hit "$O/.stamp-kernel" "$kernel_stamp" \
+        "$K/build/MAUXPLAY.SYSTEM" "$K/build/MAUXPLAY_KSEG" "$K/build/MAUXPLAY_LSEG" \
+        "$K/build/MAUXPLAY_LSEG2" "$K/build/bye.bin" "$O/kbind.inc" "$O/kbind.h"; then
+    echo "== kernel: stamp ${kernel_stamp:0:12} unchanged, reusing the build (A2-1191) =="
+else
 echo "== kernel: maux-patched + os/maux/direct/kernel =="
 base=$(git -C "$MP" rev-parse HEAD)
 [ -d "$K/.git" ] || git clone -q "$MP" "$K" 2>/dev/null
@@ -100,6 +147,26 @@ open(path, 'wb').write(data + b'\0' * (12 * 256 - len(data)))
 PY
 
 python3 -I scripts/direct-kbind.py "$K/build/MAUXPLAY.SYSTEM_Output.txt" "$O/kbind.inc" "$O/kbind.h"
+printf '%s\n' "$kernel_stamp" >"$O/.stamp-kernel"
+fi
+
+vfs_stamp=$(
+    {
+        stamp_input "vfs-build" "$ROOT/scripts/build-direct-minix-image.sh" "$ROOT/scripts/direct-vfs-src.sh"
+        printf 'tmpfs %s\n' "$TMPFS"
+        for t in "$TC/ca65" "$TC/ld65" "$L/mos-common-clang"; do
+            printf 'tool %s %s\n' "$t" "$(sha256sum "$t" | cut -d' ' -f1)"
+        done
+        printf 'kbind %s\n' "$(sha256sum "$O/kbind.inc" | cut -d' ' -f1)"
+        stamp_input "direct-sources" "$ROOT/os/maux/direct" "$ROOT/os/maux/vfs"
+    } | sha256sum | cut -d' ' -f1
+)
+vfs_outputs=("$O/copyin.lc" "$O/copyin.page" "$O/bulkio.lc" "$O/p1code.bin" \
+    "$O/b59.bin" "$O/b59.bin.elf" "$O/direct.res" "$O/direct.init" "$O/bank1.bin" "$O/bank1.lst")
+[ -z "$TMPFS" ] || vfs_outputs+=("$O/b58.bin" "$O/b58.bin.elf")
+if cache_hit "$O/.stamp-vfs" "$vfs_stamp" "${vfs_outputs[@]}"; then
+    echo "== VFS and LC banks: stamp ${vfs_stamp:0:12} unchanged, reusing the build (A2-1191) =="
+else
 
 # A2-909: COPYIN_ENTRY lives in the Language Card ($E000). Its 192 bytes are
 # staged at $0A00 by a segment of their own (A2-933; they were in the init segment's
@@ -208,6 +275,8 @@ build = open('scripts/build-direct-minix-image.sh').read()
 assert 'main:0x%04X:$O/copyin.page' % stage in build, 'the image does not stage COPYIN_LC at LC_STAGE'
 print('  copyin_lc: %d bytes for $%04X, staged at $%04X' % (len(body), at, stage))
 PY
+printf '%s\n' "$vfs_stamp" >"$O/.stamp-vfs"
+fi
 
 echo "== /boot/maux =="
 lseg=("main:0x1300:$K/build/MAUXPLAY_LSEG" "main:0x1B00:$K/build/MAUXPLAY_LSEG2")
@@ -262,11 +331,10 @@ for f in "$O"/root/etc/*; do
     printf '%s /etc/%s 0644 $0000\n' "$f" "${f##*/}" >>"$O/root/ours"
 done
 printf '%s /bin/bye 0755 $0800\n' "$O/root/bye" >>"$O/root/ours"
-if [ -n "$TOOLS_DIR" ]; then
-    for f in "$TOOLS_DIR"/*; do
-        printf '%s /bin/%s 0755 $0800\n' "$f" "${f##*/}" >>"$O/root/ours"
-    done
-fi
+# --tools is staged after the volume with `a2minix populate` (A2-1191): one
+# deterministic tree walk replaces the per-file manifest lines, and the
+# release files it overrides are replaced in place. It stays out of the
+# manifest so the drivers keep their load-address creation order at the end.
 if [ -n "$DRV_DIR" ]; then
     DIRS+=(--mkdir /lib --mkdir /lib/drv)
     for f in "$DRV_DIR"/*.drv; do
@@ -308,6 +376,10 @@ args=(--a2minix "$A2M" --stage1 "$B/stage1.bin" --stage2 "$B/stage2.bin"
       --mkdir /var --mkdir /var/log --mkdir /var/run ${DIRS[@]+"${DIRS[@]}"})
 [ -z "$CMDLINE" ] || args+=(--cmdline "$CMDLINE")
 python3 -I scripts/a2boot_image.py build "${args[@]}"
+if [ -n "$TOOLS_DIR" ]; then
+    echo "== /bin tools: a2minix populate (A2-1191) =="
+    "$A2M" populate "$OUT" "$TOOLS_DIR" --dest /bin --mode 0755 --exec-aux '$0800' --replace
+fi
 if command -v fsck.minix >/dev/null; then
     fsck.minix -f "$OUT" >/dev/null
 fi

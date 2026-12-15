@@ -378,6 +378,22 @@ Every write op refuses **before** it mutates when the image has too few free
 zones or inodes, so a refused write cannot leak an allocated zone (a
 post-op `fsck` stays clean), and every op runs `Fsck` before it exits.
 
+`a2minix populate <image> <dir> [--dest D] [--mode M] [--exec-aux H]
+[--aux H] [--uid U] [--mtime N] [--replace] [-v]` (A2-1191) stages a host
+directory tree in one deterministic pass: the nodes are collected, then
+written in lexicographic **image-path** order, so inode and block allocation
+do not depend on the host directory order, mtimes or ownership. Regular
+files keep their permission bits (setuid/setgid/sticky included) or take
+`--mode`; their `gid` is `--aux`, or `--exec-aux` when they have an execute
+bit (A2-590), and an executable with neither given is refused like `import`
+(A2-593). Directories are created with the tree's own mode, an existing
+directory is reused, an existing file or symlink is refused unless
+`--replace`, symlinks are staged as symlinks, and any other file type (fifo,
+device, socket) is refused by name. Every node gets `--uid`/`--mtime` (0 by
+default) and the image is fsck'd once at the end. The direct-image builders
+use it for `/bin`; the import format still carries the release files'
+per-file aux types.
+
 `export` writes an import-format manifest (one line per regular file:
 `host_path dest_path octal_mode aux`). `mkfs` + `import` of that manifest
 rebuilds the **file set** (paths, contents, sizes, modes and gids) byte for

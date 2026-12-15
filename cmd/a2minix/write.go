@@ -11,6 +11,12 @@ import (
 
 // splitFlags pulls positional arguments apart from `--k v` / `--k=v` flags.
 func splitFlags(args []string, flags map[string]*string) ([]string, error) {
+	return splitBoolFlags(args, flags, nil)
+}
+
+// splitBoolFlags is splitFlags plus switches (`--k`, no value; booleans wins
+// over a same-named value flag). A bare value flag keeps its `""` default.
+func splitBoolFlags(args []string, flags map[string]*string, bools map[string]*bool) ([]string, error) {
 	var pos []string
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -19,10 +25,33 @@ func splitFlags(args []string, flags map[string]*string) ([]string, error) {
 			continue
 		}
 		name := strings.TrimPrefix(a, "--")
-		val := ""
 		if eq := strings.IndexByte(name, '='); eq >= 0 {
-			name, val = name[:eq], name[eq+1:]
-		} else if i+1 < len(args) && !strings.HasPrefix(args[i+1], "--") {
+			val := name[eq+1:]
+			name = name[:eq]
+			if b, ok := bools[name]; ok {
+				switch val {
+				case "1", "true", "yes":
+					*b = true
+				case "0", "false", "no":
+					*b = false
+				default:
+					return nil, fmt.Errorf("flag --%s: bad boolean %q", name, val)
+				}
+				continue
+			}
+			p, ok := flags[name]
+			if !ok {
+				return nil, fmt.Errorf("unknown flag --%s", name)
+			}
+			*p = val
+			continue
+		}
+		if b, ok := bools[name]; ok {
+			*b = true
+			continue
+		}
+		val := ""
+		if i+1 < len(args) && !strings.HasPrefix(args[i+1], "--") {
 			i++
 			val = args[i]
 		}
@@ -173,6 +202,77 @@ func cmdPut(args []string) {
 		die("%v", err)
 	}
 	withFS(pos[0], func(fs *a2minix.FS) error { return fs.Put(pos[2], data, m, u, g) })
+}
+
+func cmdPopulate(args []string) {
+	for i, a := range args {
+		if a == "-v" {
+			args[i] = "--verbose"
+		}
+	}
+	var dest, mode, execAux, aux, uid, mtime string
+	verbose, replace := false, false
+	pos, err := splitBoolFlags(args,
+		map[string]*string{"dest": &dest, "mode": &mode, "exec-aux": &execAux,
+			"aux": &aux, "uid": &uid, "mtime": &mtime},
+		map[string]*bool{"replace": &replace, "verbose": &verbose})
+	if err != nil {
+		die("%v", err)
+	}
+	if len(pos) != 2 {
+		die("populate needs <image> <dir> [--dest D] [--mode M] [--exec-aux H] [--aux H] " +
+			"[--uid U] [--mtime N] [--replace] [-v]")
+	}
+	var opts a2minix.PopulateOptions
+	opts.Dest = dest
+	opts.Replace = replace
+	if verbose {
+		opts.Verbose = os.Stdout
+	}
+	if mode != "" {
+		m, err := parseMode(mode, 0)
+		if err != nil {
+			die("%v", err)
+		}
+		opts.Mode, opts.ModeSet = m, true
+	}
+	if execAux != "" {
+		g, err := parseID(execAux, 0)
+		if err != nil {
+			die("%v", err)
+		}
+		opts.ExecAux, opts.ExecAuxSet = g, true
+	}
+	if aux != "" {
+		g, err := parseID(aux, 0)
+		if err != nil {
+			die("%v", err)
+		}
+		opts.Aux, opts.AuxSet = g, true
+	}
+	if uid != "" {
+		u, err := parseID(uid, 0)
+		if err != nil {
+			die("%v", err)
+		}
+		opts.UID = u
+	}
+	if mtime != "" {
+		n, err := strconv.ParseUint(mtime, 10, 32)
+		if err != nil {
+			die("--mtime %q is not a number", mtime)
+		}
+		opts.Mtime = uint32(n)
+	}
+	fs := openImage(pos[0])
+	defer fs.Close()
+	n, err := fs.Populate(pos[1], opts)
+	if err != nil {
+		die("%v", err)
+	}
+	if verbose {
+		fmt.Printf("populate: %d node(s)\n", n)
+	}
 }
 
 func cmdMkdir(args []string) {

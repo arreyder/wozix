@@ -21,6 +21,8 @@ func usage() {
 	fmt.Fprint(os.Stderr, `usage:
   a2minix mkfs   -2 -n 30 -i <inodes> [-z <zones>] <image>
   a2minix import [-v] <manifest> <image>
+  a2minix populate <image> <dir> [--dest D] [--mode M] [--exec-aux H] [--aux H] [--uid U] [--mtime N] [--replace] [-v]
+                                  deterministic single-pass staging of a host tree
   a2minix import-po [-v] [--lowercase] [--free-pct <n>] [-i <inodes>] [-z <zones>] <volume.po> <image.minix>
   a2minix ls     [-l] <image> <path>
   a2minix cat    <image> <path>
@@ -55,6 +57,8 @@ func main() {
 		cmdMkfs(os.Args[2:])
 	case "import":
 		cmdImport(os.Args[2:])
+	case "populate":
+		cmdPopulate(os.Args[2:])
 	case "import-po":
 		cmdImportPO(os.Args[2:])
 	case "ls":

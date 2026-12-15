@@ -17,11 +17,13 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 OUT="$ROOT/build/disks/maux-direct-workstation.hdv"
 CMDLINE=
+REBUILD=
 while [ $# -gt 0 ]; do
     case "$1" in
         --out) OUT=$2; shift 2 ;;
         --cmdline) CMDLINE=$2; shift 2 ;;
-        *) echo "usage: $0 [--out FILE] [--cmdline TEXT]" >&2; exit 2 ;;
+        --rebuild) REBUILD=--rebuild; shift ;;   # A2-1191: no stage reuse
+        *) echo "usage: $0 [--out FILE] [--cmdline TEXT] [--rebuild]" >&2; exit 2 ;;
     esac
 done
 . "$ROOT/scripts/lib/stage-preflight.sh"
@@ -128,6 +130,7 @@ args=(--out "$OUT" --tools "$W/tools" --etc "$W/etc" --drv "$W/drv" --usr
       --tmpfs --zones 16384 --inodes 1024 --mkdir /root --mkdir /usr/log
       --mkdir /usr/pkg --mkdir /home --mkdir /home/apple)
 [ -z "$CMDLINE" ] || args+=(--cmdline "$CMDLINE")
+[ -z "$REBUILD" ] || args+=("$REBUILD")
 scripts/build-direct-minix-image.sh "${args[@]}"
 # A2-894: the //e's usual verbs exist as hard links (one inode, two names, so
 # nothing drifts and no extra zone is spent): halt -> shutdown, reboot -> bye.

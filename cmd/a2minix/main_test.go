@@ -161,3 +161,59 @@ func TestCLIImportPOFreePct(t *testing.T) {
 		t.Errorf("free-pct 40 image (%d B) not larger than 10 (%d B)", b, a)
 	}
 }
+
+// TestCLIPopulate (A2-1191): a staged tree into an image in one call, with
+// --exec-aux, and the fail-closed no-aux refusal.
+func TestCLIPopulate(t *testing.T) {
+	bin := buildCLI(t)
+	dir := t.TempDir()
+	tree := filepath.Join(dir, "tree")
+	if err := os.MkdirAll(filepath.Join(tree, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string]string{"bin/tool": "TOOL", "rc": "rc\n"} {
+		p := filepath.Join(tree, filepath.FromSlash(name))
+		if err := os.WriteFile(p, []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var shas []string
+	for i := 0; i < 2; i++ {
+		img := filepath.Join(dir, fmt.Sprintf("pop%d.img", i))
+		if code, _, errs := run(t, bin, "mkfs", "-2", "-n", "30", "-i", "64", "-z", "256", img); code != 0 {
+			t.Fatalf("mkfs rc=%d err=%s", code, errs)
+		}
+		code, out, errs := run(t, bin, "populate", "-v", img, tree,
+			"--dest", "/stage", "--mode", "0755", "--exec-aux", "0x2000")
+		if code != 0 {
+			t.Fatalf("populate rc=%d err=%s", code, errs)
+		}
+		if !strings.Contains(out, "aux $2000") {
+			t.Errorf("populate -v missing the stored-aux log:\n%s", out)
+		}
+		code, out, _ = run(t, bin, "stat", img, "/stage/bin/tool")
+		if code != 0 || !strings.Contains(out, "type: file") || !strings.Contains(out, "aux: $2000") {
+			t.Fatalf("stat /stage/bin/tool rc=%d out=%q", code, out)
+		}
+		sha, err := os.ReadFile(img)
+		if err != nil {
+			t.Fatal(err)
+		}
+		shas = append(shas, fmt.Sprintf("%x", sha))
+	}
+	if shas[0] == shas[1] {
+		t.Logf("populate byte-stable: %s", shas[0][:16])
+	} else {
+		t.Fatal("populate produced different images for the same tree")
+	}
+	img := filepath.Join(dir, "refuse.img")
+	if code, _, _ := run(t, bin, "mkfs", "-2", "-n", "30", "-i", "64", "-z", "256", img); code != 0 {
+		t.Fatal("mkfs")
+	}
+	if code, _, errs := run(t, bin, "populate", img, tree); code == 0 || !strings.Contains(errs, "x-bit but no aux") {
+		t.Fatalf("populate without aux: rc=%d err=%q, want the no-aux refusal", code, errs)
+	}
+}

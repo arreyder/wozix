@@ -9,6 +9,13 @@ No ProDOS code is on the volume or in memory.
     scripts/build-direct-workstation-image.sh   # the card with everything
     scripts/test-direct-workstation.sh  # HOST tests of it
 
+**A2-1191:** the image builders cache the kernel and the VFS/LC banks by a
+content stamp over their sources, the patch stacks and the toolchain
+binaries, and stage the `/bin` tool set with `a2minix populate` (one
+deterministic tree walk). An unchanged rebuild skips the kernel `git am` +
+Merlin and the LLVM-MOS/ca65 links and is **byte-identical** to a full
+build; `--rebuild` (or `rm -rf build`) forces every stage.
+
 **Needs:** 65C02, a SmartPort card, **at least 7 RamWorks banks (448 KiB)** —
 8 banks (512 KiB) with the tmpfs — and **a mouse card or Mockingboard**:
 without a timer the keyboard is never read (the boot messages say which was
