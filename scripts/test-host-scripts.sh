@@ -145,6 +145,8 @@ echo "== host-scripts: msh TAB and size (A2-882) =="
 bash scripts/test-msh.sh
 echo "== host-scripts: msh scripting matrix (A2-1000) =="
 python3 -I -B scripts/test-msh-scripts.py
+echo "== host-scripts: msh child fdaction list (A2-1160) =="
+bash scripts/test-msh-redir-host.sh
 echo "== host-scripts: ed line editor (A2-1000) =="
 bash scripts/test-ed.sh
 echo "== host-scripts: Mockingboard boot chime (A2-1074) =="

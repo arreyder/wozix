@@ -991,38 +991,73 @@ static NOINLINE i8 apply_redirs(Redir *rs, u8 nr, SvFd *sv, u8 *nsv)
 }
 
 static struct { i8 in_fd, out_fd, c1; Redir *rs; u8 nr; } sp_ctx;
-#ifndef MSH_HOST
-static u8 fd_acts[37], fd_na;
+#if !defined(MSH_HOST) || defined(MSH_TEST_MAIN)
+#ifdef MSH_TEST_MAIN
+#define MAUX_FDACT_END   0
+#define MAUX_FDACT_DUP   1
+#define MAUX_FDACT_CLOSE 2
+#endif
+static u8 fd_acts[37], fd_na, fd_cmap[8];
+static int fd_opens[6];
+static u8 fd_nopen;
 static NOINLINE void add_act(u8 op, u8 dst, u8 src)
 {
     if (fd_na <= 33) { fd_acts[fd_na++] = op; fd_acts[fd_na++] = dst; fd_acts[fd_na++] = src; }
 }
 static NOINLINE void add_dupclose(u8 dst, u8 src) { add_act(MAUX_FDACT_DUP, dst, src); add_act(MAUX_FDACT_CLOSE, src, 0); }
+
+/* A2-1160: build the child's fdaction list from sp_ctx. The kernel resolves
+ * a FDACT_DUP's SOURCE against the PARENT's table as of spawn() time --
+ * never against a fd an earlier action in the same list just created
+ * (inc/sc.fdact.equ; PRC_FDACTIONS in src/kernel/procfile2.s). A naive
+ * `2>&1` would therefore emit DUP(target=2, source=1) and copy the SHELL's
+ * stdout: `CMD > FILE 2>&1` sent stderr to the console (A2-1158).
+ * fd_cmap[k] tracks the PARENT fd the child's fd k names as of this point
+ * in the left-to-right walk -- sh's CHILDMAP (src/bin/shblt2.s
+ * BLD_FDCTS_STG) -- so `N>&M` emits DUP(target=N, source=fd_cmap[M]).
+ * 0xFF marks a child fd closed by `N>&-`; the kernel then rejects the
+ * spawn, which is the right answer for a dup of a closed fd.
+ * OUT: 0, records in fd_acts[0..fd_na), END at fd_na, opened fds in
+ * fd_opens[]; -1, nothing left open. */
+static NOINLINE i8 build_fdacts(void)
+{
+    u8 k, i;
+    fd_na = 0; fd_nopen = 0;
+    if (sp_ctx.c1 >= 0) add_act(MAUX_FDACT_CLOSE, (u8)sp_ctx.c1, 0);
+    for (k = 0; k < 8; ++k) fd_cmap[k] = k;
+    if (sp_ctx.in_fd >= 0 && sp_ctx.in_fd != 0) { add_dupclose(0, (u8)sp_ctx.in_fd); fd_cmap[0] = (u8)sp_ctx.in_fd; }
+    if (sp_ctx.out_fd >= 0 && sp_ctx.out_fd != 1) { add_dupclose(1, (u8)sp_ctx.out_fd); fd_cmap[1] = (u8)sp_ctx.out_fd; }
+    for (i = 0; i < sp_ctx.nr; ++i) {
+        Redir *r = &sp_ctx.rs[i]; i8 ds = 0; int fd = open_redir(r, &ds);
+        if (fd == -1) goto fail;
+        if (fd == -2) { add_act(MAUX_FDACT_CLOSE, r->fd, 0); if (r->fd < 8) fd_cmap[r->fd] = 0xFF; continue; }
+        if (fd == -3) {
+            u8 src = (ds >= 0 && ds < 8) ? fd_cmap[(u8)ds] : (u8)ds;
+            add_act(MAUX_FDACT_DUP, r->fd, src);
+            if (r->fd < 8) fd_cmap[r->fd] = src;
+            continue;
+        }
+        if (fd_nopen < 6) fd_opens[fd_nopen++] = fd;
+        if (fd != r->fd) add_dupclose(r->fd, (u8)fd);
+        if (r->fd < 8) fd_cmap[r->fd] = (u8)fd;
+    }
+    fd_acts[fd_na] = MAUX_FDACT_END;
+    return 0;
+fail:
+    while (fd_nopen) close(fd_opens[--fd_nopen]);
+    return -1;
+}
 #endif
 
 static NOINLINE pid_t spawn_ext(const char *path, char **argv, char **envp)
 {
 #ifndef MSH_HOST
-    int opened[6]; u8 no = 0, i; pid_t pid; fd_na = 0;
-    if (sp_ctx.c1 >= 0) add_act(MAUX_FDACT_CLOSE, (u8)sp_ctx.c1, 0);
-    if (sp_ctx.in_fd >= 0 && sp_ctx.in_fd != 0) add_dupclose(0, (u8)sp_ctx.in_fd);
-    if (sp_ctx.out_fd >= 0 && sp_ctx.out_fd != 1) add_dupclose(1, (u8)sp_ctx.out_fd);
-    for (i = 0; i < sp_ctx.nr; ++i) {
-        Redir *r = &sp_ctx.rs[i]; i8 ds = 0; int fd = open_redir(r, &ds);
-        if (fd == -1) goto fail;
-        if (fd == -2) { add_act(MAUX_FDACT_CLOSE, r->fd, 0); continue; }
-        if (fd == -3) { add_act(MAUX_FDACT_DUP, r->fd, (u8)ds); continue; }
-        opened[no++] = fd;
-        if (fd != r->fd) add_dupclose(r->fd, (u8)fd);
-    }
-    fd_acts[fd_na] = MAUX_FDACT_END;
+    pid_t pid;
+    if (build_fdacts() < 0) return -1;
     pid = maux_spawn(path, argv, fd_na ? fd_acts : 0, envp);
     if (pid < 0 && errno == EINTR) returning = 1;   /* ^C while it loaded */
-    while (no) close(opened[--no]);
+    while (fd_nopen) close(fd_opens[--fd_nopen]);
     return pid;
-fail:
-    while (no) close(opened[--no]);
-    return -1;
 #else
     pid_t pid = fork();
     if (pid <= 0) {
@@ -1934,6 +1969,31 @@ static LC_CODE int read_line_ed(const char *pr)
     }
     tty_raw(0); line_buf[ed_len] = 0; return ed_len;
 }
+
+#ifdef MSH_TEST_MAIN
+/* A2-1160 host regression hook: parse CMD's redirections, build the child
+ * fdaction list exactly as the guest spawn does, and copy the records
+ * (3 bytes each, no END) into BUF. OUT_FD >= 0 models a pipeline write
+ * end. Returns the record count, or -1 on a parse or open failure. */
+int msh_test_fdacts(const char *cmd, int out_fd, unsigned char *buf, int buflen)
+{
+    SCmd sc; char tmp[256]; u8 i, n;
+    if (strlen(cmd) >= sizeof(tmp)) return -1;
+    strcpy(tmp, cmd);
+    if (parse_scmd(tmp, &sc) < 0) return -1;
+    sp_ctx.in_fd = -1; sp_ctx.out_fd = (i8)out_fd; sp_ctx.c1 = -1;
+    sp_ctx.rs = sc.redirs; sp_ctx.nr = sc.nr;
+    if (build_fdacts() < 0) { free_scmd(&sc); return -1; }
+    n = (u8)(fd_na / 3);
+    for (i = 0; i < n; ++i) {
+        if ((int)(i * 3) + 3 > buflen) break;
+        buf[i * 3] = fd_acts[i * 3]; buf[i * 3 + 1] = fd_acts[i * 3 + 1]; buf[i * 3 + 2] = fd_acts[i * 3 + 2];
+    }
+    while (fd_nopen) close(fd_opens[--fd_nopen]);
+    free_scmd(&sc);
+    return (int)n;
+}
+#endif
 
 int main(int argc, char **argv)
 {
