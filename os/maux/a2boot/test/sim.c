@@ -32,6 +32,12 @@
  *                       host's clock, so the peer's timers mean what they say
  *     --ssc-tap FILE    (A2-977) write "CMD xx @cycle pc=" for every write of the 6551's
  *                       command register and "RD xx @cycle pc=" for every byte read
+ *     --ssc-txc         (A2-1141) model the 6551 transmitter control the way the
+ *                       MAME card does: a COMMAND write with the enable bit clear
+ *                       ($01, RTS high) stops the transmitter, TDRE stays low while
+ *                       a character is pending, and DATA written while stopped never
+ *                       reaches the wire. The default model ignores the bit, which
+ *                       is why the A2-1123 regression passed the old gates
  *                       "WIRE ... unwatched=N": the longest RTS stayed low with the peer
  *                       sending and nothing reading the status register, in cycles
  *     --ssc-in WHEN BYTES  (up to 8) send BYTES to the SSC's receiver when WHEN
@@ -164,6 +170,10 @@ static unsigned long long start_rx, end_rx, tx_ready, tx_end;
 static unsigned delay_rx, arrived, taken, overruns, holds;
 static bool rx_full, rx_irq, rx_over, wire_done;
 static bool ssc_noirq;
+/* --ssc-txc: bit 3 of the COMMAND register (set in $09, clear in $01) is the
+ * transmitter enable/RTS. A clear bit with a character pending aborts the
+ * transfer: the MAME card then never raises TDRE again (A2-1141). */
+static bool ssc_txc, ssc_tx_en = true, ssc_tx_stalled;
 /* --bulk-irq injects one in-flight SSC byte per transfer direction at the
  * first mapped cycle, and makes a timer tick pending at the same time. */
 static bool bulk_irq, bulk_armed;
@@ -922,7 +932,8 @@ static uint8_t rd(uint16_t a, bool dbg)
     if (a < 0xC000)
         return *cell(a, false);
     if (wire && !dbg && a == 0xC0A9) {
-        uint8_t status = (cycles >= tx_ready ? 0x10 : 0) | (rx_full ? 8 : 0) |
+        bool tdre = (!ssc_txc || (ssc_tx_en && !ssc_tx_stalled)) && cycles >= tx_ready;
+        uint8_t status = (tdre ? 0x10 : 0) | (rx_full ? 8 : 0) |
                          (rx_irq ? 0x80 : 0) | (rx_over ? 4 : 0);
         rx_irq = false;
         watched_at = cycles;
@@ -1108,8 +1119,15 @@ static void wr(uint16_t a, uint8_t v)
         break;
     case 0xC073: bank = v; break;
     case 0xC0A8:
+        if (ssc_txc && !ssc_tx_en) {
+            /* MAME's mos6551: with the transmitter stopped the byte stays in
+             * the data register, TDRE never returns, and nothing is sent. */
+            ssc_tx_stalled = true;
+            break;
+        }
         if (ssc) fputc(v, ssc);
         if (wire) {
+            ssc_tx_stalled = false;
             /* One byte can wait in the transmit data register behind the shifter. */
             tx_ready = cycles < tx_end ? tx_end : cycles;
             tx_end = tx_ready + SSC_CHAR;
@@ -1127,6 +1145,15 @@ static void wr(uint16_t a, uint8_t v)
             ssc_extra = end_rx && ssc_inflight ? ssc_inflight - 1 : 0;
         if (wire && ssc_cmd != 9 && v == 9)
             watched_at = low_since = cycles;
+        if (ssc_txc) {
+            if (v & 0x08)
+                ssc_tx_en = true;
+            else {
+                if (cycles < tx_ready)
+                    ssc_tx_stalled = true;
+                ssc_tx_en = false;
+            }
+        }
         ssc_cmd = v;
         break;
     case 0xC0AB: ssc_ctl = v; break;
@@ -1335,6 +1362,8 @@ int main(int argc, char **argv)
             ssc_resume = (unsigned)strtoul(argv[++i], NULL, 0);
         } else if (!strcmp(argv[i], "--ssc-inflight") && i + 1 < argc) {
             ssc_inflight = (unsigned)strtoul(argv[++i], NULL, 0);
+        } else if (!strcmp(argv[i], "--ssc-txc")) {
+            ssc_txc = true;
         } else if (!strcmp(argv[i], "--ssc-in") && i + 2 < argc && sscnonk < 8) {
             sscon[sscnonk][0] = argv[++i];
             sscon[sscnonk++][1] = argv[++i];

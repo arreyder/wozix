@@ -72,6 +72,9 @@ timeout 2400 python3 -I -B scripts/check-direct-workstation.py "$W/sim" \
 
 python3 -I -B scripts/check-direct-ssc-burst.py "$W" "$W/ws.hdv" \
     build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt
+# A2-1141: a write must not stop its own 6551 (the A2-1132 --slip SER_TXWAIT wedge)
+timeout 900 python3 -I -B scripts/check-direct-ssc-tx-enable.py "$W" "$W/ws.hdv" \
+    build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt
 # A2-982: the kernel's chip sockets against sim.c's W5100 socket model
 timeout 900 python3 -I -B scripts/check-direct-ksock.py "$W/sim" "$W/sp.bin" "$W/ws.hdv" "$ROOT"
 # A2-989: httpd on those sockets and, without a chip, on the serial gateway (about 2 minutes)

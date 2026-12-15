@@ -1,0 +1,92 @@
+From 85b25e1bbff6ef093d0dfa2c8bd64c894376ef83 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Tue, 15 Dec 2026 07:32:31 -0600
+Subject: [PATCH] Direct kernel: the masked-TX sampler soaks the receiver
+ (A2-1141)
+
+The A2-1106 high-water hold wrote COMMAND $01 from inside the write
+path. On this card that stops our own transmitter; with a byte pending
+it wedges SER_TXWAIT forever (the A2-1132 --slip frames=0 wedge). It
+also is not enough on the merged layout: one byte per TDRE wait let a
+176 B burst overrun the ACIA six times in the ssc-burst case.
+
+Soak the receiver instead: take every byte that is waiting at each
+sample. SER_TAKE's own 255 limit is the backstop, and no SER_HOLD is
+written from the sampler any more.
+---
+ src/kernel/ser.s | 60 ++++++++++++++++++++++++------------------------
+ 1 file changed, 30 insertions(+), 30 deletions(-)
+
+diff --git a/src/kernel/ser.s b/src/kernel/ser.s
+index fe3701d..3dcfd06 100644
+--- a/src/kernel/ser.s
++++ b/src/kernel/ser.s
+@@ -146,38 +146,38 @@ SER_TXWAIT  jsr   SER_SAMPLE
+             and   #SER_TDRE
+             beq   SER_TXWAIT
+             rts
+-* Reading STATUS clears the IRQ latch. During masked TX, move any
+-* received byte before polling again, even if TDRE was already set.
++* Reading STATUS clears the IRQ latch. During masked TX, take what
++* the ACIA holds AND the character in flight at every sample: the
++* write path's own $09 releases the peer, so a burst can outpace one
++* take per TDRE wait and the ACIA overruns (A2-1141: six bytes lost
++* in the 176 B ssc-burst case on the merged layout, tipping frames
++* into CRC failures). Two is the hardware limit -- a third read would
++* return the stale byte -- and SER_TAKE's 255 is the ring backstop.
++* No SER_HOLD here: on this card COMMAND $01 stops OUR transmitter
++* too, and a hold with a byte pending wedges SER_TXWAIT (the A2-1132
++* --slip frames=0 wedge), so the sampler must never write it.
+ SER_SAMPLE  ldx   SER_BASELO
+-            lda   SER_ACIA_PG+1,x
+-            bit   #SER_RDRF
+-            beq   :done
+-            ldy   NET_ON
+-            beq   :done
+-            pha                     ;keep the status for the caller
+-*-- A2-1106: this masked-TX sampler must respect the ring's high
+-*-- water like SER_POLL does. Without it a burst arriving during a
+-*-- write window walks SER_BYTES to 255 and SER_TAKE drops the byte
+-*-- (NET_STATB+4); on the merged P4.10c line the layout tipped that
+-*-- window into three drops and one lost SLIP frame. At the water
+-*-- mark, hold the sender first (SER_HOLD's body inline, because its
+-*-- tail jump re-enters this probe), then still take: the peer may
+-*-- deliver its in-flight allowance after RTS goes high, and
+-*-- SER_TAKE drops only at 255, sixty-three bytes above here.
+-            lda   SER_BYTES
+-            cmp   #SER_HIWATER
+-            bcc   :take
+-            lda   #1
+-            sta   SER_HELD
+-            ldx   SER_BASELO
+-            inx
+-            inx
+-            stx   :cmd+1
+-            lda   #SER_CMD_OFF
+-:cmd        sta   $C0AA           ;absolute COMMAND store
+-:take       jsr   SER_TAKE
++            lda   SER_ACIA_PG+1,x   ;STATUS
++            pha                     ;keep it while SER_TAKE runs
++            and   #SER_RDRF
++            beq   :out
++            lda   NET_ON
++            beq   :out
++            jsr   SER_TAKE          ;the byte RDRF holds (keeps X)
++            lda   SER_ACIA_PG+1,x   ;STATUS: is one in flight?
++            pha
++            and   #SER_RDRF
++            beq   :out2
++            lda   NET_ON
++            beq   :out2
++            jsr   SER_TAKE          ;the character in flight
++            pla                     ;drop both saved statuses
++            pla
++            lda   SER_ACIA_PG+1,x   ;a fresh status for the caller
++            rts
++:out2       pla
+ :out        pla
+-:done       rts
++            rts
+ 
+ *---------------------------------------------------------------
+ * SER_WRITE -- PRC_WRITE's FD_SER0 arm (procmli3.s :isser).
