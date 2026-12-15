@@ -1,0 +1,109 @@
+From 6a065b661390e695411aca44ed3e2903feb0082f Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Tue, 15 Dec 2026 14:58:19 -0600
+Subject: [PATCH] A2-1184 P2.3 PRC_WAIT_CORE child-count fast path
+
+K_PAR_NCHILD (49B flat, straight-indexed by pid): saturating inc
+in PPCB_WR_PAR (the only nonzero PCB_PARENT writer), exact recount
+at PRC_WAIT_CORE :done. Zero cell proves childlessness (count never
+reads low, mirroring K_BLK_N), so wait() with no children skips the
+47-cell K_PAR_SHD scan: 591.3 -> 74.3 cycles/call in a2emu65 on the
+real binary. ERR_CHILD result unchanged.
+---
+ src/kernel/process2.s | 12 +++++++++++-
+ src/kernel/procfd.s   |  8 +++++++-
+ src/kernel/sched.s    | 20 ++++++++++++++++++++
+ 3 files changed, 38 insertions(+), 2 deletions(-)
+
+diff --git a/src/kernel/process2.s b/src/kernel/process2.s
+index f0febe6..3928804 100644
+--- a/src/kernel/process2.s
++++ b/src/kernel/process2.s
+@@ -356,6 +356,13 @@ PRC_WAIT_CORE
+             sta   PRC_STAT_PTR+1
+             stz   P_COUNT
+             stz   PRC_WLIVE
++            ldx   K_CURPID                        ;A2-1184: proven
++            lda   K_PAR_NCHILD,x                  ;childless (the
++            beq   :nochild                        ;count never reads
++                                                  ;low: PPCB_WR_PAR
++                                                  ;incs are the only
++                                                  ;writers besides
++                                                  ;the :done recount)
+ *-- WAIT-1: the scan reads K_PAR_SHD (47 main bytes), not the
+ *-- annex PCBs. The shadow only FILTERS: a pid whose cell equals
+ *-- K_CURPID is read from the annex at :hit, which re-checks the
+@@ -370,7 +377,10 @@ PRC_WAIT_CORE
+ :next       dex
+             bne   :scan
+ 
+-:done       lda   P_COUNT
++:done       ldx   K_CURPID                        ;A2-1184: recount
++            lda   P_COUNT                         ;the child count
++            sta   K_PAR_NCHILD,x                  ;exactly (scan ran)
++            lda   P_COUNT
+             beq   :nochild
+             lda   PRC_WFLAGS
+             and   #WJ_NOHANG
+diff --git a/src/kernel/procfd.s b/src/kernel/procfd.s
+index d5f6c89..d40a82a 100644
+--- a/src/kernel/procfd.s
++++ b/src/kernel/procfd.s
+@@ -377,7 +377,13 @@ PPCB_WR_PAR
+             jsr   PAR_CELL               ;X = 48 - child
+             lda   P_TMP2
+             sta   K_PAR_SHD,x            ;main (RAMWRT is main)
+-            rts
++            lda   P_TMP2
++            tax
++            lda   K_PAR_NCHILD,x
++            cmp   #PCB_COUNT
++            bcs   :pcfull
++            inc   K_PAR_NCHILD,x
++:pcfull     rts
+ 
+ PRDPAR_FIELD
+             lda   P_PID
+diff --git a/src/kernel/sched.s b/src/kernel/sched.s
+index 20868d3..c0c2f2b 100644
+--- a/src/kernel/sched.s
++++ b/src/kernel/sched.s
+@@ -102,6 +102,24 @@ K_PAR_SHD  ds PCB_COUNT+1    ;per pid: its PCB_PARENT while the
+                              ;Writers: SCH_INIT (zero), PPCB_WR_
+                              ;PAR (spawn, fork), PRC_REAP_ONE
+                              ;(clear). docs/WAIT-1-NOTES.md
++K_PAR_NCHILD ds PCB_COUNT+1 ;A2-1184 P2.3: per pid, a saturating
++                             ;count of children ever parented to
++                             ;it (PPCB_WR_PAR incs, PRC_WAIT_CORE
++                             ;recounts exactly at :done). Main
++                             ;RAM, FLAT, straight-indexed by pid
++                             ;(NOT reversed like K_PAR_SHD).
++                             ;Invariant, mirroring A2-1052's
++                             ;K_BLK_N: the count is NEVER below
++                             ;the true child count between
++                             ;waits -- incs are the only writers
++                             ;besides the recount, and the recount
++                             ;runs only after a full scan, so a
++                             ;zero cell proves childlessness and
++                             ;PRC_WAIT_CORE may skip its 47-cell
++                             ;K_PAR_SHD scan. Stale-high (reap,
++                             ;reparent, pid reuse) only costs the
++                             ;scan that recounts it to exact.
++                             ;Zeroed by SCH_INIT.
+ K_STATE_SHD ds PCB_COUNT+1   ;A2-1059 P3.2: per pid, the last
+                              ;PCB_STATE written for it. The
+                              ;SCH_SWITCH pop filter reads THIS
+@@ -341,8 +359,10 @@ SCH_INIT  stz   RUNQ_HEAD
+             stz   K_PAR_SHD,x             ;no slot has a parent
+             stz   K_STATE_SHD,x           ;A2-1059: no slot is
+                                           ;runnable either
++            stz   K_PAR_NCHILD,x          ;A2-1184: no children
+             dex
+             bne   :zshd
++            stz   K_PAR_NCHILD            ;pid 0's cell
+             rts
+ 
+ *---------------------------------------------------------------
+-- 
+2.53.0
+

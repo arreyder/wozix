@@ -582,6 +582,37 @@ the byte index belonged, so the bit after a miss was tested at
 the wrong pid — the mixed hit/miss bench case and the guest
 boot gate now pin that shape.  (HOST only; no MAME.)
 
+### A2-1184 PRC_WAIT_CORE child-count fast path (HOST, agent-5) — RETAINED
+
+Audit of the remaining linear scans: `PRC_FG_SWP` and
+`PRC_ADOPT` walk `K_PAR_SHD`/annex but are cold
+(job-control stop sweep, orphan adoption on parent death);
+`NET_PASS` is a cold unlock handoff; `SYS_KSTAT` op 1 is the
+retained compat path (op 2/mask already landed).  The one
+repeatable scan left is `PRC_WAIT_CORE`'s 47-cell `K_PAR_SHD`
+filter, paid by every `wait()` return and every `WNOHANG`
+poll even when the caller has no children at all.
+
+Kernel patch `0030`: `K_PAR_NCHILD` (49 B flat, straight-indexed
+by pid) is a saturating child count.  `PPCB_WR_PAR` — the only
+writer of a nonzero `PCB_PARENT` (spawn, fork, adopt) — incs it;
+`PRC_WAIT_CORE` recounts it exactly at `:done` from `P_COUNT`
+after a full scan.  Mirroring `K_BLK_N`, there is no decrement
+path, so the count never reads below the true child count and
+a zero cell proves childlessness: `wait()` then returns
+`ERR_CHILD` without scanning.  Stale-high (reap, reparent,
+pid reuse) only costs the scan that recounts it.  Flat
+1,955 -> 1,871 B (floor 512).
+
+Real-binary `a2emu65` (`scripts/test-waitcore-childcount.py`,
+15 checks: no-child fast `ERR_CHILD`, stale-high recount to
+exact, live-child block path with `P_COUNT`=1/recount=1,
+`PPCB_WR_PAR` inc + saturation at 48): no-child wait
+591.3 -> 76.0 cycles/call (−87%).  All sequential HOST gates
+pass (direct-minix, host-scripts incl. both bitmap gates,
+banked-ABI, dead-code, rc1 doc-drift with Bank-59 ledger rows
+re-measured at `$BA98`/`$B919`).  (HOST only; no MAME.)
+
 ### A2-1057 bulk copy hotspot: measured, not retained (HOST, agent-8)
 
 A2-1033's top hotspot `lc.main:_shape` is the A2-1003 bulk copy
