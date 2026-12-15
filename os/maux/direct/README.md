@@ -99,7 +99,7 @@ overruns); `--ppp` remains open.
 |---|---|
 | main `$1000-$12FC` | resident glue (768 B reserved, 3 B spare) |
 | main `$1300-$1AFF` | LSEG: 67 B free (the ABI floor) |
-| main `$2000-$9F39` | flat kernel (32,570 B plain since A2-1106; 4 B more tmpfs); **2,222 B free** below `$A7E8` (floor **512**) |
+| main `$2000-$9F3B` | flat kernel (32,588 B plain since A2-1106; 4 B more tmpfs); **2,204 B free** below `$A7E8` (floor **512**) |
 | main `$0A00-$0ABF` | `COPYIN_LC` as the image stages it (a segment of its own, A2-933): copied to the card first thing, free after |
 | main `$A800-$B3FF` | `__init` (code and strings to `$B3F9`: **6 bytes free**, 3 B ABI floor); the io_buffer pool afterwards |
 | main `$B400-$B7FF` | KSEG staging until `kseg` has copied it; then `__init`'s BSS (`bi`, the boot log buffer, the driver log: to `$B7C8`) until `bootmsg` has written `/var/log/dmesg` |
@@ -637,10 +637,11 @@ transfer bank and mapping before resuming the interrupted copy.
 
 A SmartPort ROM command still runs with IRQs masked and SSC receive flow
 held. The masked-TX receiver sampler (`SER_SAMPLE`, ser.s) stops taking at
-`SER_HIWATER` exactly as the tick poll does (A2-1106): before the guard a
-burst arriving inside a long write window could walk the RX ring to 255,
-where `SER_TAKE` drops the byte into `NET_STATB+4` and the SLIP frame
-loses it. The IRQ-enabled copies start after the firmware has handed off its
+`SER_HIWATER` exactly as the tick poll does (A2-1106): at the watermark it
+holds the sender (RTS high) and still takes, because the peer may deliver
+its in-flight allowance after the hold; before the guard a burst inside a
+long write window walked the RX ring to 255, where `SER_TAKE` dropped the
+byte into `NET_STATB+4` and the SLIP frame was lost. The IRQ-enabled copies start after the firmware has handed off its
 bounce buffer, or finish before firmware consumes it. CoGS exposes its
 diagnostic FIFO interface with the caller's IRQ policy. Its socket hook
 returns `ENOSYS`.
