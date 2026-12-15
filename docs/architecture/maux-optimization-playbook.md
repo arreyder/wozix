@@ -43,6 +43,8 @@ A2-1065 section are HOST microbenchmarks, not MAME measurements.
 | 26 | **Assumed-standard protocol tables with a query opt-in** | HOST + EMU | A2-1047 HOST `a2xterm` startup **1,572 → 224 B** incl. setup (−85.8%), keyboard query **3,680 → 0 B**, **1,027,728 → 62,382 cyc** (−93.9%) | `a2xterm` (evdev US-ASCII builtin, fixed 8x13; `-q` live queries) | X11/text clients on standard evdev servers; keep a live-query flag for nonstandard servers. |
 | 27 | **CCITT byte fold in C: `lss_crc_update`** | HOST + EMU | A2-1050 HOST mos-sim vs the bit loop (`scripts/bench-lsslot-crc.py`, real header extracted from git HEAD): **50.19–51.64%** fewer cycles at 64–576 B; object −100 B; CRCs identical. | `apps/maux/lsslot_core.h` (`lsslot -v` 256 B bus pages) | Same algebra as #21; keep the `volatile` pointer so ROM/slot reads stay ordered. |
 | 28 | **Dirty-row cache for console TUIs (`tui_diff.h`)** | HOST | A2-1082 (`scripts/bench-tui-redraw.py`): top-like 6-frame wire **3,361 → 1,239 B (−63.1%)**, sysmon-like 10-frame wire **3,160 → 1,248 B (−60.5%)** at a fixed origin, `less` pty session **6,669 → 3,354 B (−49.7%)**, `evi` pty session **2,108 → 1,523 B (−27.8%)**, final screens identical (VT-parser compare); `top fmt_time` manual formatter **588,691,407 → 227,709,409 cyc (−61.3%, mos-sim, 12 vals ×2000)** and drops `sprintf` from `top`. Unchanged rows emit 0 bytes; >75% churn falls back to the old full repaint so full-change frames never regress on the wire. Costs ~1.9 KiB BSS per user plus the frame buffer (`top` room 24,334 → 15,720 B, still 0 `KNOWN-OVER`). | `apps/maux/tui_diff.h`, `top.c`, `sysmon.c`, `less.c`, `evi.c` | Cache key must include geometry/origin (sysmon burn-in drift, less rows/cols/`-N`); rows past 24 or cols past 80 stay on the old path or always emit. Batch (`top -b`, non-tty `less`) byte streams are unchanged. |
+| 29 | **Division-free decimal conversion in hot formatters** | HOST | A2-1083 mos-sim (real `gopherd.c`, `git show HEAD` vs tree): `go_u` **9,306 → ~3,000 cyc** (6-digit) and **25,946 → 3,786** (9-digit); `gopherd.bin` **−8,448 B** because the inlined 32-bit `%10`//10 sequences in `serve_conn` (0x3596 → 0x0f50) vanish. Output byte-identical over all 65,536 16-bit values + 60k 32-bit fuzz. | `gopherd.c` (`go_u`; `/status` had ten calls) | Any formatter on 65C02: the LLVM-MOS `__udivsi3`/`__umodsi3` pair costs ~2,000 cyc/digit. Subtract 8/4/2/1 place-value tables (16-bit path for ≤0xFFFF) instead. |
+| 30 | **Batch a per-byte bridge into per-chunk writes** | HOST | A2-1083 mos-sim (real `inetd.c` loops): 128-byte chunk `write()`/`net_write()` calls **128 → 1** (raw) / **13** (telnet text) / **126 → 1** (filtered path); modeled total at 300 cyc/syscall **−76..−90%**, worst CR/IAC-present chunk still **−25..−39%**; outputs byte-identical on 11 cases. | `inetd.c` bridge (`serve`) | 24/7 line-protocol bridges and any loop that writes one syscall per byte. Keep an identity fast path and *collect* the filter's output per flush, or the fallback still pays per byte. |
 
 **Candidate pattern, no retained measurement.** *Pipelined I/O + compute overlap* —
 hide peripheral/serial/SmartPort/W5100 wait latency behind useful CPU work
@@ -682,6 +684,43 @@ The card itself is **MAME-qualified (EMU)**: A2-1069 ran three boots
 (64-bank split smoke, `--netgw` network, `--slip`) and passed **163/163
 checks** with dual `fsck` rc=0 on `ws.hdv` `8f9e519e…`; the matched
 `a2prof` A/B on the same card is pending (A2-1072, EMU).
+
+### A2-1083 P4.8 Batch C 24/7 daemons (HOST, agent-6)
+
+The P4.8 Batch C inventory found no busy-wait, no heap use (`gopherd`/
+`inetd`/`crond` are static-buffer only, so `slab.h` has nothing to fix),
+no `fork()` (all three use `maux_spawn`), and no `O_NONBLOCK` misuse:
+`gopherd`'s standalone accept loop blocks in `maux_poll(...,0)` (0 =
+no timeout) and `crond` sleeps on an absolute tick deadline. Two real
+wins landed and were proven with `scripts/bench-daemons.py` (the A2-1050
+extract-both-revisions pattern, checked for byte-identical output before
+any cycle number is trusted):
+
+- **gopherd builders** (rows 29): local-pointer append and 8/4/2/1
+table conversion. `mos-sim -Os`: `/` 40,046 → 27,324 (−31.8%), `/status`
+71,517 → 50,379 (−29.6%), `/fortunes` 5,343 → 3,871 (−27.6%), file fetch
+5,544 → 4,951 (−10.7%). `gopherd.bin` 28,810 → 20,362 B (−8,448) and the
+soft-stack room 12,050 → 20,502 B, because the 32-bit divide helpers no
+longer inline into `serve_conn` (0x3596 → 0x0f50 bytes there). `go_u` is
+exhaustively equivalent (all 16-bit + 60k 32-bit fuzz); the `/status`
+kernel scan stays at 48 `maux_kstat_proc` calls, matching the SDK-wide
+`top`/`httpd`/`iotop`/`sysmon` pattern (a count op would be a kernel
+change; 0 kernel bytes is a hard gate).
+
+- **inetd bridge** (row 30): identity chunk → one write; filtered path →
+`td_feed` per byte but collected output flushed per buffer; child→client
+→ run-batched `td_escape`. The syscall counts are exact; the cycle totals
+charge 300 cyc/call (`--syscall-cost`). Binary +1,455 B (33,639), 12,953 B
+`$BE00` margin, `check-tool-stack.py` PASS.
+
+Not retained (measured): `strlen`+`memcpy` appending (33,872 vs 26,329
+cyc for six strings — two passes lose to the local-pointer loop); a
+16-bit `%10`//10 converter (4,397 cyc for five digits — the divide
+routines are the cost, not the width); the first 5/2/1 subtract-powers
+decomposition (wrong for digit 9; caught by the equivalence check — use
+8/4/2/1); runtime `pw*5`/`pw*2` multiplies (precomputed tables). All
+daemon host tests pass under ASan+UBSan; the supplementary 65C02 audit
+(`build/65c02-code/daemons.json`) reports 0 failures for the three tools.
 
 ## Maintenance Rule
 - Whenever a new task achieves a verified **≥15% cycle/latency win, ≥2× throughput win, or material stack/headroom win**, add a one-line row to the Proven table (with task ID and measured delta).
