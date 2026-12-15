@@ -65,14 +65,19 @@ static int obs_snapshot(obs_snap *o)
 }
 
 /* Sample every live PCB slot through SYS_KSTAT op 1. A slot with pid 0 or
- * state UNUSED is not a process. 0 means op 1 is unavailable. */
+ * state UNUSED is not a process. 0 means op 1 is unavailable. A2-1103: the
+ * op-2 mask skips the free slots first; without it every slot is probed. */
 static unsigned obs_proc_sample(obs_proc *out)
 {
+    struct maux_kstat_mask m;
+    int have_mask = (maux_kstat_mask(&m) == 0);
     unsigned n = 0, slot;
 
     for (slot = 0; slot < OBS_PROC_MAX; ++slot) {
         struct maux_kstat_proc k;
 
+        if (have_mask && !maux_kstat_live(&m, (unsigned char)slot))
+            continue;
         if (maux_kstat_proc((unsigned char)slot, &k) < 0)
             return 0;
         if (k.pid == 0 || k.state == MAUX_PCB_UNUSED)

@@ -198,9 +198,15 @@ int main(int argc, char *argv[])
             id_p = (unsigned)((didle * 100UL) / dt);
         }
 
+        /* A2-1103: one op-2 scan skips the free slots; without
+         * the op the loop still probes every slot (the op-1 call
+         * below is unchanged either way). */
+        struct maux_kstat_mask mask;
+        int have_mask = (maux_kstat_mask(&mask) == 0);
         for (slot = 0; slot < MAUX_PCB_MAX; ++slot) {
             struct maux_kstat_proc kp;
-            if (maux_kstat_proc(slot, &kp) < 0 || kp.state == MAUX_PCB_UNUSED) {
+            if ((have_mask && !maux_kstat_live(&mask, slot)) ||
+                maux_kstat_proc(slot, &kp) < 0 || kp.state == MAUX_PCB_UNUSED) {
                 prev_pticks[slot] = 0;
                 continue;
             }

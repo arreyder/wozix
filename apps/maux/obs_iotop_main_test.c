@@ -31,6 +31,8 @@ static struct maux_kstat_proc g_proc[MAX_EPOCH][48];
 static int g_nsys, g_isys;
 static int g_nepoch;
 static long g_nproc_calls;
+static int g_epoch;             /* sample opened by the op-2 mask */
+static int g_mask_unavailable;  /* model a pre-0023 kernel */
 
 static void sys_epoch(int k, unsigned long ticks, unsigned long idle,
                       unsigned long kern, unsigned long switches,
@@ -82,17 +84,43 @@ int maux_kstat_sys(struct maux_kstat_sys *out)
 
 int maux_kstat_proc(unsigned char slot, struct maux_kstat_proc *out)
 {
-    unsigned epoch;
+    int epoch;
 
     if (slot >= 48)
         return -1;
-    epoch = (unsigned)(g_nproc_calls / 48);
     ++g_nproc_calls;
-    if ((int)epoch >= g_nepoch)
+    if (g_mask_unavailable)
+        epoch = (int)((g_nproc_calls - 1) / 48);   /* pre-0023 model */
+    else if (g_epoch > 0)
+        epoch = g_epoch - 1;                       /* the open sample */
+    else
+        return -1;
+    if (epoch >= g_nepoch)
         return -1;
     *out = g_proc[epoch][slot];
     return 0;
 }
+
+/* A2-1103: the op-2 mask opens a sample; op 1 then serves that sample.
+ * g_mask_unavailable models a kernel without the op (ENOSYS), where
+ * iotop keeps its per-slot op-1 scan. */
+int maux_kstat_mask(struct maux_kstat_mask *out)
+{
+    int i;
+
+    if (g_mask_unavailable || g_epoch >= g_nepoch)
+        return -1;
+    memset(out, 0, sizeof *out);
+    for (i = 0; i < 48; i++) {
+        if (g_proc[g_epoch][i].state != MAUX_PCB_UNUSED) {
+            out->bits[i >> 3] |= (uint8_t)(1u << (i & 7));
+            out->count++;
+        }
+    }
+    g_epoch++;
+    return 0;
+}
+
 
 /* Pacing never waits in the test: samples advance back to back. */
 int maux_poll(unsigned char mask, unsigned long deadline)
@@ -173,6 +201,8 @@ static void script_common(void)
     g_nepoch = 1;
     g_isys = 0;
     g_nproc_calls = 0;
+    g_epoch = 0;
+    g_mask_unavailable = 0;
 }
 
 static void expect_run(const char *what, int argc, char *argv[], const char *want)
@@ -208,14 +238,20 @@ int main(void)
     char *av3[] = { a0, a1, a2, a5 };
 
     /* -b -n 1: one totals sample, two new processes. */
-    script_common();
-    expect_run(
-        "main: -b -n 1 exact output", 4, av1,
+    const char *want_n1 =
         "t=2.00s cpu 1% user 0% sys 0% idle  disk r/w 30.00/8.00  pipe r/w 3.00/6.00  syscalls/s 300.00  switches/s 5.00  banks 8/64 free (lazy 2, pool 4/16)  oft 3/16  pipes 1/8\n"
         "  pid st bk  %cpu cpu      d_cpu   fds brk wchan\n"
         "  3* run bk3  75%  cpu 1.50s d 1.50s  fds 3  brk 4  w 0\n"
         "  7* blk bk5  25%  cpu 0.50s d 0.50s  fds 2  brk 0  w 18\n"
-        "  2 process(es); a * marks one that appeared this interval; op 1 has no per-process syscall counter\n");
+        "  2 process(es); a * marks one that appeared this interval; op 1 has no per-process syscall counter\n";
+    script_common();
+    expect_run("main: -b -n 1 exact output", 4, av1, want_n1);
+
+    /* A2-1103: the same run with op 2 unavailable (a pre-0023 kernel)
+     * keeps the per-slot op-1 scan and must print the same bytes. */
+    script_common();
+    g_mask_unavailable = 1;
+    expect_run("main: -b -n 1 fallback (no op 2)", 4, av1, want_n1);
 
     /* -b -n 2: second sample deltas; pid 7 exits, pid 9 appears. */
     script_common();
