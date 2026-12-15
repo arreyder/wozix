@@ -50,6 +50,7 @@ A2-1065 section are HOST microbenchmarks, not MAME measurements.
 | 33 | **Expand the island: procpool + procsig2 + the procsig subset + PSTAT (A2-1090)** | HOST | A2-1090: 1,173 B of flat code moves to the island (1,317 B total); the moved entries keep flat `jmp (cell)` stubs (register ABI) or use `kdisp` vectors; flat **1,088 → 2,229 B** free and the ABI gate's flat reserve floor rises **63 → 512 B**. | Direct kernel: `bank1_pool.inc`/`bank1_sig.inc`/`bank1_pstat.inc`, `sched.s` `PCB_BANK0`/`PCB_ANX_OFF`, `direct-kbind.py` (+65 symbols), the expanded gates. | Bank-1 relocation pays for itself three ways: dispatch-table entries need no stub, register-passing entries keep a 5-byte `jmp (cell)` stub, and the IRQ rule only keeps the actually-reachable helpers flat. Raise the floor the moment the recovered headroom would otherwise be spent by default. |
 | 34 | **Batched annex state scan in the kernel cold segment (`KSTAT_MASK` op 2)** | HOST | A2-1103 HOST a2emu65: op 1 body **2,037 cyc/call** (48 = 97,786) vs op 2 **3,055 cyc once** (**96.9%** less kernel time). Matched mos-sim consumer scans + the measured bodies and a 250 cyc/syscall trap: gopherd `/status` 179,887 → 71,783 (**−60.1%**), httpd `/status` 111,797 → 3,567 (**−96.8%**), top scan 112,085 → 25,667 (**−77.1%**), outputs byte-identical. Flat 1,088 → 1,074 B free; KSEG 1,148 → 1,060 B free. | Direct kernel `src/kernel/kstmask.s` (KSEG) + `prockstat.s` op 2; SDK `maux_kstat_mask`; top/httpd/gopherd/sysmon/iotop/mem. | One 48-slot syscall beats 48 per-slot calls for whole-table scans: keep the caller-copy tail flat, mask the RAMRD window, mask IRQs around `KSEG_CALL`, and keep the per-slot loop as the pre-patch fallback. |
 | 35 | **16× literal unroll of a fixed-address, fixed-length kernel page copy** | HOST | A2-1186 HOST a2emu65 (`scripts/bench-spawn-stamp.py`, production bodies byte-compared to the built listing): `PRC_STMP_BANK` 256 B body **3,655 → 2,935 cycles (19.49% fewer)** / 14.28 → 11.46 cyc/B, routine 3,694 → 2,974, on every spawn and fork-deep copy; +105 B flat (headroom 1,871 → 1,766 B on the combined tree, floor 512 intact). | Direct kernel patch `0031` (`src/kernel/procspawn3.s` `PRC_STMP_BANK`). | Fixed template address + fixed 256 B: the unroll needs no self-modification and no page-advance code, so the patch cost of the A2-1057 copy candidates disappears. Amortise the 2-cycle `iny` over 16 bytes; keep the loop order and the wrap exit. |
+| 36 | **Per-pid occupancy bitmap maintained at the single writer** | HOST | A2-1198 HOST a2emu65 on the built kernel (`scripts/test-fd-bitmap.py`): `PRC_FND_FR_FD` lowest-free-fd 121.8 / 305.8 / 489.8 / 526.8 → **76.9 / 124.9 / 172.9 / 208.9 cyc/call** (free@3/5/7/none, −37% to −65%) by reading `K_FD_BMAP[pid]` bits 3..7 instead of probing `PRC_GET_FDOBJ` per slot (~92 cyc/probe); +112 B flat (1,766 → 1,654 B, floor 512). | Direct kernel patch `0032`: `K_FD_BMAP` in `sched.s`, maintained in `PRC_SET_FDOBJ` (`procfd.s`, the only runtime FDOBJ writer), zeroed in `SCH_CREATE`. | When every mutation funnels through one writer, a bitmap maintained there (plus zeroing at pid birth) replaces repeated indirect probes with one indexed load — the same shape as `K_BLK_N`/`K_PAR_NCHILD`, with the writer case as the completeness pin. |
 
 **Candidate pattern, no retained measurement.** *Pipelined I/O + compute overlap* —
 hide peripheral/serial/SmartPort/W5100 wait latency behind useful CPU work
@@ -613,6 +614,38 @@ exact, live-child block path with `P_COUNT`=1/recount=1,
 pass (direct-minix, host-scripts incl. both bitmap gates,
 banked-ABI, dead-code, rc1 doc-drift with Bank-59 ledger rows
 re-measured at `$BA98`/`$B919`).  (HOST only; no MAME.)
+
+### A2-1198 `ksock_*` / FD-table audit + per-pid FD bitmap (HOST, agent-5) — RETAINED
+
+Audit at `0fa2e394`: per-process FDOBJ columns are already SoA
+(patch `0018`, `FD_COL_INDEX` + LC `FD_COL_READ`, O(1) indexed);
+`ksock_*` is SDK wrappers over `SYS_NET` with `SK_FDSOCK` indexed
+by OFT entry and `NET_WAITERS` pid-indexed; the global OFT scan
+(`OFT_SCAN`) is bounded by `OFT_COUNT`=16 with early exit; pipe
+entries are SoA columns (`PIPE_RREFS` etc. indexed by pipe id).
+Rejected without prototyping: an OFT free-slot bitmap (≤16-entry
+early-exit scan inside multi-thousand-cycle open paths — no
+routine clears 15%), pipe-entry SoA conversion (stride is a
+4×`asl` at lookup, already columnised), and `NET_PASS` (cold
+unlock handoff).
+
+The one proportional cost was `PRC_FND_FR_FD`: up to five
+`PRC_GET_FDOBJ` probes (fd 3..7) at ~92 cycles each, paid by
+every file open, socket and pipe allocation. Patch `0032` adds
+`K_FD_BMAP` (49 B flat): bit fd set iff `FDOBJ[pid][fd] != 0`.
+`PRC_SET_FDOBJ` is the only runtime FDOBJ writer (open, close,
+dup, fork-dup, spawn defaults and socket bind all funnel
+through it — audited callers in `lseg2`/`process2`/`procfile3`/
+`procfork`/`procspawn2`), so the bitmap is maintained there with
+an 8-entry mask table; `SCH_CREATE` zeroes the pid's byte beside
+its `FD_COLS` zeroing (pid birth incl. reuse is the only other
+writer). `PRC_FND_FR_FD` then walks bits 3..7 of one indexed
+load. Real-binary `a2emu65` (`scripts/test-fd-bitmap.py`, 18
+checks): 121.8/305.8/489.8/526.8 → 76.9/124.9/172.9/208.9
+cyc/call for free@3/5/7/none (ERR_INVAL preserved); writer
+set/clear, the bitmap-authority negative control, and
+`P_TMP2` preservation across the allocator (the dev-open path
+holds its handle there) are pinned. Flat 1,766 → 1,654 B. (HOST only; no MAME.)
 
 ### A2-1057 bulk copy hotspot: measured, not retained (HOST, agent-8)
 

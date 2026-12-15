@@ -19,7 +19,7 @@ free byte), matching the gates.
     python3 -I -B scripts/check-lc-map.py
 
 All three PASS at `8af099c`; the first prints the free-byte budgets
-quoted below (`flat: 1766 B free (floor 512)`, `LSEG: 67`, `LSEG2: 249`,
+quoted below (`flat: 1654 B free (floor 512)`, `LSEG: 67`, `LSEG2: 249`,
 `KSEG: 1058`, `__init: 9`, `kernel ZP: 3`).
 
 ## Main RAM
@@ -30,8 +30,8 @@ quoted below (`flat: 1766 B free (floor 512)`, `LSEG: 67`, `LSEG2: 249`,
 | Resident glue | `$1000-$12FC` | 768 B reserved, 3 B spare |
 | LSEG | `$1300-$1ABD` | **67 B free** to `$1B00` (floor 67); ordinary main RAM, callable with JSR/RTS |
 | LSEG2 staging | `$1B00` | copied to LC Bank 2 by `__init`, then reused |
-| Flat kernel | `$2000-$A102` | 33,026 B (`KSEG_LOW`; the `--tmpfs` card build, the plain variant is a few bytes smaller); **1,766 B free** to `PT_HOLD` `$A7E8` |
-| Flat reserve | `$A102-$A7E7` | the **≥512 B** flat reserve gate's protected headroom (1,766 B now) |
+| Flat kernel | `$2000-$A172` | 33,138 B (`KSEG_LOW`; the `--tmpfs` card build, the plain variant is a few bytes smaller); **1,654 B free** to `PT_HOLD` `$A7E8` |
+| Flat reserve | `$A172-$A7E7` | the **≥512 B** flat reserve gate's protected headroom (1,654 B now) |
 | `__init` | `$A800-$B3F6` | **9 B free** to `$B400` (floor 3) |
 | Kernel staging + global page | `$B400-$BFFF` | `$B400-$B7FF` KSEG staging then `__init` BSS (`$B7C8`); `$B800-$BBFF` staging then driver-loader buffers (`$BB4B`); `$BC00-$BFFF` staging, `$BF00-$BFFF` the global page |
 | Kernel high ZP | `$D0-$100` | **3 B free** (`$F2`, `$FD`, `$FE`); process `$D0-$DF`, scheduler `$E0-$EE`, cwd `$EF-$F1`, calls `$F3-$FC` |

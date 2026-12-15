@@ -138,6 +138,8 @@ echo "== host-scripts: SCH_WAKE1 bitmap real-binary gate (A2-1181) =="
 python3 -I -B scripts/test-wakeup-bitmap.py
 echo "== host-scripts: PRC_WAIT_CORE child-count gate (A2-1184) =="
 python3 -I -B scripts/test-waitcore-childcount.py
+echo "== host-scripts: per-pid FD bitmap gate (A2-1198) =="
+python3 -I -B scripts/test-fd-bitmap.py
 echo "== host-scripts: direct kernel static dead-code audit (A2-1154) =="
 python3 -I -B scripts/check-dead-code.py --self-test
 python3 -I -B scripts/check-dead-code.py
