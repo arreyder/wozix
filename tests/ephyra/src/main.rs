@@ -33,6 +33,8 @@
 //! a2-ephyra zxreplay <case.json> [--mutate]    (two identical zx02 runs or exit 1)
 //! a2-ephyra pkcase <case.json> [--mutate]      (P4.7 pkg, A2-1130)
 //! a2-ephyra pkreplay <case.json> [--mutate]    (two identical pkg runs or exit 1)
+//! a2-ephyra schedcase <case.json> [--mutate]  (#10 spawn/wait/pipe/EAGAIN model, A2-1137)
+//! a2-ephyra schedreplay <case.json> [--mutate] (two identical sched runs or exit 1)
 //! a2-ephyra guestcov [--slice copy] [--cases N] [--out PATH]
 //!     Equal-budget uniform vs edge-biased COPYIN generator comparison
 //!     over real a2emu65 --profile coverage (A2-1135); JSON to stdout.
@@ -47,11 +49,13 @@
 
 use a2_ephyra_adapter::b1c::{b1c_artifact_map, run_b1c};
 use a2_ephyra_adapter::bank1::run_b1;
-use a2_ephyra_adapter::case::{B1Case, B1cCase, CopyCase, DiffCase, Direction, DoasCase, KstatCase, KstatMaskCase, NetCase, PerfCase, PkgCase, ProcCase, RamworksCase, RunlevelCase, SscCase, TinyCase, VfsCase, Zx02Plan, copy_gen};
+use a2_ephyra_adapter::case::{B1Case, B1cCase, CopyCase, DiffCase, Direction, DoasCase, KstatCase, KstatMaskCase, NetCase, PerfCase, PkgCase, ProcCase, RamworksCase, RunlevelCase, SchedCase, CompCase, SscCase, TinyCase, VfsCase, Zx02Plan, copy_gen};
 use a2_ephyra_adapter::kstat::{kstat_artifact_map, run_kstat};
 use a2_ephyra_adapter::ssc::run_ssc;
 use a2_ephyra_adapter::ramworks::run_ramworks;
 use a2_ephyra_adapter::runlevel::run_runlevel;
+use a2_ephyra_adapter::sched::run_sched;
+use a2_ephyra_adapter::comp::run_comp;
 use a2_ephyra_adapter::kstat_mask::run_kstat_mask;
 use a2_ephyra_adapter::doas::run_doas;
 use a2_ephyra_adapter::zx02::run_zx02;
@@ -111,6 +115,10 @@ fn main() {
         "zxreplay" => cmd_zx02(&args, true),
         "pkcase" => cmd_pkg(&args, false),
         "pkreplay" => cmd_pkg(&args, true),
+        "schedcase" => cmd_sched(&args, false),
+        "schedreplay" => cmd_sched(&args, true),
+        "compcase" => cmd_comp(&args, false),
+        "compreplay" => cmd_comp(&args, true),
         "campaign" => cmd_campaign(&args),
         "guestcov" => cmd_guestcov(&args),
         other => {
@@ -1312,5 +1320,94 @@ fn cmd_guestcov(args: &[String]) -> i32 {
             eprintln!("guestcov: {e}");
             1
         }
+    }
+}
+
+/// A2-1137 #10: one scheduler/pipe case (or two identical replays).
+fn cmd_sched(args: &[String], replay: bool) -> i32 {
+    let Some(path) = args.get(1) else {
+        eprintln!("usage: a2-ephyra schedcase <case.json> [--mutate]");
+        return 2;
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("read {path}: {e}");
+            return 2;
+        }
+    };
+    let case: SchedCase = match serde_json::from_str(&text) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("parse {path}: {e}");
+            return 2;
+        }
+    };
+    let mutate = args.iter().any(|a| a == "--mutate");
+    let one = |case: &SchedCase| match run_sched(case, mutate) {
+        Ok(res) => {
+            let mut v = serde_json::to_value(&res).expect("sched result serializes");
+            v["case"] = serde_json::to_value(case).expect("sched case serializes");
+            v["mutated"] = serde_json::Value::Bool(mutate);
+            println!("{v}");
+            Some(res)
+        }
+        Err(e) => {
+            eprintln!("driver error: {e}");
+            None
+        }
+    };
+    match one(&case) {
+        None => 1,
+        Some(first) if !replay => {
+            if first.passed {
+                0
+            } else {
+                1
+            }
+        }
+        Some(first) => match one(&case) {
+            Some(second) if serde_json::to_value(&second).ok() == serde_json::to_value(&first).ok() => {
+                if first.passed { 0 } else { 1 }
+            }
+            _ => 1,
+        },
+    }
+}
+
+/// A2-1137 #6: one typed-C AST case (or two identical replays).
+fn cmd_comp(args: &[String], replay: bool) -> i32 {
+    let Some(path) = args.get(1) else {
+        eprintln!("usage: a2-ephyra compcase <case.json> [--mutate]");
+        return 2;
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => { eprintln!("read {path}: {e}"); return 2; }
+    };
+    let case: CompCase = match serde_json::from_str(&text) {
+        Ok(c) => c,
+        Err(e) => { eprintln!("parse {path}: {e}"); return 2; }
+    };
+    let mutate = args.iter().any(|a| a == "--mutate");
+    let one = |case: &CompCase| match run_comp(case, mutate) {
+        Ok(res) => {
+            let mut v = serde_json::to_value(&res).expect("comp result serializes");
+            v["case"] = serde_json::to_value(case).expect("comp case serializes");
+            v["mutated"] = serde_json::Value::Bool(mutate);
+            println!("{v}");
+            Some(res)
+        }
+        Err(e) => { eprintln!("driver error: {e}"); None }
+    };
+    match one(&case) {
+        None => 1,
+        Some(first) if !replay => if first.passed { 0 } else { 1 },
+        Some(first) => match one(&case) {
+            Some(second) if serde_json::to_value(&second).ok() == serde_json::to_value(&first).ok() => {
+                if first.passed { 0 } else { 1 }
+            }
+            _ => 1,
+        },
     }
 }

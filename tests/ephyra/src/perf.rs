@@ -15,11 +15,17 @@
 //! rom: 600→11391 (≈19 cyc/B — always the template short loop).
 //! Bounds carry ~8% margin over the worst measured ratio per regime.
 //!
-//! Mutation control (brief-sanctioned): the per-byte budget is
-//! tightened by 8 cycles/byte in the fixture only — a deliberate
-//! regression budget that the unmutated guest must violate.
+//! A2-1137 `#7` deepening:
+//! * realistic deliberate slowdown control: the mutation calls a
+//!   `PERF_SLOW_NOPS`-iteration delay loop after every 255-byte chunk in
+//!   the guest stub (`driver::run_copyin_slow`), so the same passing
+//!   fixture really burns more cycles and trips the unchanged guardrail
+//!   — not a tightened spreadsheet bound;
+//! * equal-budget search comparison: `search_comparison` measures a
+//!   uniform sample against a cycle-feedback hill climb (card -> ROM,
+//!   length -> 600, offsets -> 0), both at the same eval budget.
 
-use crate::case::PerfCase;
+use crate::case::{CopyCase, PerfCase};
 use crate::driver::{artifact_map, run_case};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -28,6 +34,8 @@ pub const PERF_BASE: u64 = 200;
 pub const PERF_PER_BYTE: u64 = 14;
 pub const PERF_PER_CHUNK: u64 = 128;
 pub const PERF_MUTATED_PER_BYTE: u64 = 6;
+/// Delay-loop iterations executed per 255-byte chunk by the slowdown control.
+pub const PERF_SLOW_NOPS: usize = 96;
 
 pub fn chunks(len: u16) -> u64 {
     (len as u64).div_ceil(255)
@@ -81,9 +89,16 @@ pub fn run_perf(case: &PerfCase, mutate: bool) -> Result<PerfResult, String> {
         return Err("perf case out of support".into());
     }
     let cc = case.to_copy_case();
-    let r1 = run_case(&cc, false)?;
-    let r2 = run_case(&cc, false)?;
-    let bound = cycle_bound_for(&cc, mutate);
+    let (r1, r2) = if mutate {
+        (
+            crate::driver::run_copyin_slow(&cc, PERF_SLOW_NOPS)?,
+            crate::driver::run_copyin_slow(&cc, PERF_SLOW_NOPS)?,
+        )
+    } else {
+        (run_case(&cc, false)?, run_case(&cc, false)?)
+    };
+    // The guardrail stays the fitted one; the mutation changes the guest.
+    let bound = cycle_bound_for(&cc, false);
     let checks = PerfChecks {
         copy_ok: r1.passed && r2.passed,
         bound_ok: r1.cycles <= bound,
@@ -110,6 +125,135 @@ pub fn run_perf(case: &PerfCase, mutate: bool) -> Result<PerfResult, String> {
         failure_signature: sig,
         len: cc.length,
     })
+}
+
+/// One evaluated search candidate.
+#[derive(Clone, Debug, Serialize)]
+pub struct SearchEval {
+    pub length: u16,
+    pub card: String,
+    pub cycles: u64,
+}
+
+/// Equal-budget uniform vs guided search comparison (A2-1137 `#7`).
+#[derive(Clone, Debug, Serialize)]
+pub struct SearchComparison {
+    pub budget: usize,
+    pub uniform: Vec<SearchEval>,
+    pub guided: Vec<SearchEval>,
+    pub uniform_max: u64,
+    pub guided_max: u64,
+}
+
+fn eval(case: &CopyCase) -> Result<SearchEval, String> {
+    let r = run_case(case, false)?;
+    if !r.passed {
+        return Err(format!("search candidate failed: {:?}", r.failure_signature));
+    }
+    Ok(SearchEval {
+        length: case.length,
+        card: format!("{:?}", case.card_state).to_lowercase(),
+        cycles: r.cycles,
+    })
+}
+
+/// Coordinate-ascent guided search and a uniform LCG sample at the same
+/// evaluation budget. The guided path only uses measured cycles (no
+/// hidden knowledge of the bound), stepping one axis toward the slowest
+/// corner per evaluation and keeping any improvement.
+pub fn search_comparison(budget: usize) -> Result<SearchComparison, String> {
+    use crate::case::{CardState, Direction};
+    if budget < 4 {
+        return Err("search budget must be >= 4".into());
+    }
+    // Deterministic uniform sample over the adversarial axis space.
+    let mut state: u64 = 0xA21137_0000_0001;
+    let mut next = || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (state >> 33) as u32
+    };
+    let mut uniform = Vec::with_capacity(budget);
+    for _ in 0..budget {
+        let card = match next() % 3 {
+            0 => CardState::Ram1,
+            1 => CardState::Ram2,
+            _ => CardState::Rom,
+        };
+        let case = CopyCase {
+            direction: Direction::CopyIn,
+            length: (next() % 601) as u16,
+            src_offset: (next() % 256) as u8,
+            dst_offset: (next() % 256) as u8,
+            card_state: card,
+            bank: (next() % 8) as u8,
+            irq_at_cycle: None,
+            data_seed: next(),
+        };
+        uniform.push(eval(&case)?);
+    }
+
+    // Guided: start from the same layout family, climb card -> ROM,
+    // length -> 600, then offsets -> 0, keeping the best measured case.
+    let mut cur = CopyCase {
+        direction: Direction::CopyIn,
+        length: 1,
+        src_offset: 0,
+        dst_offset: 0,
+        card_state: CardState::Ram1,
+        bank: 3,
+        irq_at_cycle: None,
+        data_seed: 7,
+    };
+    let mut guided = Vec::with_capacity(budget);
+    let first = eval(&cur)?;
+    let mut best = first.clone();
+    guided.push(first);
+    for step in 1..budget {
+        let mut cand = cur.clone();
+        match step % 4 {
+            0 => cand.card_state = CardState::Rom,
+            1 => cand.length = 600,
+            2 => {
+                cand.src_offset = 0;
+                cand.dst_offset = 0;
+                cand.bank = 3;
+                if step >= 8 {
+                    cand.data_seed = (step as u32) * 7919;
+                }
+            }
+            _ => {
+                // Perturb around the current best for the slowest regime.
+                cand = if best.card == "rom" {
+                    CopyCase { length: 600, card_state: CardState::Rom, ..best_copy(&cur) }
+                } else {
+                    best_copy(&cur)
+                };
+                cand.data_seed = (step as u32) * 104_729;
+            }
+        }
+        let e = eval(&cand)?;
+        if e.cycles >= best.cycles {
+            best = e.clone();
+            cur = cand;
+        }
+        guided.push(e);
+    }
+    let uniform_max = uniform.iter().map(|e| e.cycles).max().unwrap_or(0);
+    let guided_max = guided.iter().map(|e| e.cycles).max().unwrap_or(0);
+    Ok(SearchComparison { budget, uniform, guided, uniform_max, guided_max })
+}
+
+fn best_copy(seed: &crate::case::CopyCase) -> crate::case::CopyCase {
+    crate::case::CopyCase {
+        direction: crate::case::Direction::CopyIn,
+        length: 600,
+        src_offset: 0,
+        dst_offset: 0,
+        card_state: crate::case::CardState::Rom,
+        bank: 3,
+        irq_at_cycle: None,
+        data_seed: seed.data_seed,
+    }
 }
 
 /// Artifact paths actually used (for the JSON record).

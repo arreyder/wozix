@@ -5,7 +5,7 @@
 //! Rust image invariant checker, and `fsck.minix -f -n`.
 //! Mutation control: flip one zmap bit in the temp final image.
 
-use a2_ephyra_adapter::case::{VfsCase, VfsKind, VfsOp, vfs_gen};
+use a2_ephyra_adapter::case::{VfsCase, VfsKind, VfsOp, VfsSync, vfs_gen};
 use a2_ephyra_adapter::oracle::assert_vfs_case;
 use a2_ephyra_adapter::vfs::{run_vfs, vfs_artifact_map};
 use ephyra::{Config, Gen as _, check, check_mutator, check_shrinker};
@@ -35,6 +35,9 @@ fn fixed_case() -> VfsCase {
             op(VfsKind::Truncate, "/b"),
         ],
         cut: Some(4),
+        sync: VfsSync::PerOp,
+        barrier: None,
+        tmpfs: false,
     }
 }
 
@@ -57,6 +60,9 @@ fn vfs_shrink_candidates_are_bounded_and_smaller() {
             })
             .collect(),
         cut: Some(7),
+        sync: VfsSync::PerOp,
+        barrier: None,
+        tmpfs: false,
     };
     let cands = vfs_gen().shrink_candidates(&case);
     assert!(!cands.is_empty() && cands.len() <= 80, "candidate count {} must be bounded", cands.len());
@@ -161,4 +167,62 @@ fn vfs_mutation_negative_control() {
         signatures.contains(&"vfs:zmap_inconsistent"),
         "expected vfs:zmap_inconsistent signature, got {signatures:?} (report: {report})"
     );
+}
+
+/// A2-1137 #9: buffered (unsynced) crash loses the dirty tail; the
+/// mutation is the missing barrier (crash flushes the tail anyway).
+#[test]
+fn vfs_unsynced_crash_durability() {
+    let mut x = op(VfsKind::Create, "/a");
+    x.data = b"first".to_vec();
+    let case = VfsCase {
+        ops: vec![
+            op(VfsKind::Create, "/a"),
+            op(VfsKind::Mkdir, "/d"),
+            op(VfsKind::Create, "/d/b"),
+            op(VfsKind::Write, "/a"),
+        ],
+        cut: Some(4),
+        sync: VfsSync::Buffered,
+        barrier: Some(2),
+        tmpfs: false,
+    };
+    let _ = x;
+    let r = run_vfs(&case, false).expect("buffered run");
+    assert!(r.passed, "unsynced buffered crash must keep only the barrier prefix: {r:?}");
+    assert!(r.checks.unsynced_ok && r.checks.cut_state_ok);
+    let m = run_vfs(&case, true).expect("mutated buffered run");
+    assert!(!m.passed, "missing-barrier mutation must fail: {m:?}");
+    assert!(
+        m.failure_signature.as_deref().map_or(false, |s| s.starts_with("vfs:")),
+        "missing-barrier mutation signature: {:?}",
+        m.failure_signature
+    );
+    let r1 = run_vfs(&case, true).expect("replay1");
+    let r2 = run_vfs(&case, true).expect("replay2");
+    assert_eq!(serde_json::to_value(&r1).ok(), serde_json::to_value(&r2).ok());
+}
+
+/// A2-1137 #9: Bank-58 /tmp & /var/run isolation (no image writes,
+/// volatile across reboot, root cache untouched) + leak mutation.
+#[test]
+fn vfs_bank58_tmpfs_isolation() {
+    let case = VfsCase {
+        ops: vec![
+            op(VfsKind::Create, "/tmp/a"),
+            op(VfsKind::Write, "/tmp/a"),
+            op(VfsKind::Create, "/var/run/b"),
+            op(VfsKind::Truncate, "/var/run/b"),
+            op(VfsKind::Unlink, "/tmp/a"),
+        ],
+        cut: None,
+        sync: VfsSync::PerOp,
+        barrier: None,
+        tmpfs: true,
+    };
+    let r = run_vfs(&case, false).expect("tmpfs run");
+    assert!(r.passed && r.checks.tmpfs_ok, "tmpfs isolation: {r:?}");
+    let m = run_vfs(&case, true).expect("tmpfs mutated");
+    assert!(!m.passed);
+    assert_eq!(m.failure_signature.as_deref(), Some("vfs:tmpfs_isolation"));
 }

@@ -431,3 +431,25 @@ read (`A2_B1C_*` / `A2_KSTAT_*` env overrides exist for relocation).
   `--manifest-path tests/ephyra/Cargo.toml` explicitly, and runs the nightly
   `a2-ephyra campaign --cases 300 --failure-ticket-dir …` plus the
   guest-coverage comparison. No production file changes.
+
+## 16. A2-1137: gate-4 deepening (#6 comp, #10 sched, #9 vfs, #7 perf)
+
+- **#6 `comp`**: typed-C AST generator (signed/unsigned 8/16-bit
+  variables, branches, bounded loops, array, struct, pointer) with a
+  Rust interpreter, host gcc and LLVM-MOS (`mos-sim`) as three oracles;
+  the `-DA2COMP_MUTATE` build truncates 16-bit adds through `uint8_t`
+  (ABI leak) and must diverge and shrink. Each case is a real compile,
+  so the campaign budget is capped at 4 cases/seed.
+- **#10 `sched`**: pure-Rust spawn/wait/pipe state machine with an
+  independent oracle for exit codes, pipe FIFO/capacity, EAGAIN on
+  full/empty non-blocking ends, EOF after the last writer closes, and
+  EBADF/ECHILD/EMFILE; three model bugs form the mutation control.
+- **#9 `vfs`**: buffered-dirty-block crash mode (`sync: buffered` +
+  `barrier`; only the barrier prefix survives an abrupt exit) and
+  Bank-58 `/tmp`+`/var/run` tmpfs isolation (0 image writes, volatile
+  reboot, unchanged root-cache generation), each with a mutation.
+- **#7 `perf`**: the negative control is a real guest slowdown (96
+  delay-loop iterations per chunk, guardrail unchanged), and
+  `search_comparison` shows a cycle-feedback hill climb finding a
+  strictly higher-cycle worst case than uniform sampling at an equal
+  evaluation budget.

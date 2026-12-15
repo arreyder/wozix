@@ -14,7 +14,7 @@
 
 use crate::case::{
     BASE_SHA, B1Case, B1cCase, CardState, CopyCase, DiffCase, Direction, DoasCase, DUT_SHA, DUT_TREE, EPHYRA_REV, KstatCase, KstatMaskCase, NetCase, OpKind,
-    PerfCase, PkgCase, ProcCase, RamworksCase, RunlevelCase, SscCase, Seg, VfsCase, VfsKind, Zx02End, Zx02Plan, Zx02Tok, b1_edge_gen, b1_gen, b1c_gen, copy_edge_gen, copy_gen, diff_gen, doas_gen, kstat_gen, kstat_mask_gen, net_gen, perf_gen, pkg_gen, ramworks_gen, runlevel_gen, ssc_gen, zx02_gen,
+    CompCase, PerfCase, PkgCase, ProcCase, RamworksCase, RunlevelCase, SchedCase, SscCase, Seg, VfsCase, VfsKind, Zx02End, Zx02Plan, Zx02Tok, b1_edge_gen, b1_gen, b1c_gen, copy_edge_gen, copy_gen, diff_gen, doas_gen, kstat_gen, kstat_mask_gen, net_gen, perf_gen, pkg_gen, comp_gen, ramworks_gen, runlevel_gen, sched_gen, ssc_gen, zx02_gen,
     proc_gen, vfs_gen,
 };
 use crate::guest::{self, CaptureSummary};
@@ -1625,6 +1625,127 @@ pub fn find_failure(slice: &str, seeds: &[u64], cases: u64, mutate: bool) -> Opt
     }
 }
 
+fn run_comp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    // Each case compiles host gcc + LLVM-MOS (+ mutated MOS), so the
+    // slice keeps its own small cap even at the discovery tier.
+    let budget = per_seed.clamp(1, 4);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<CompCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_comp", seed, budget), comp_gen(), |case: CompCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            a.coverage.insert(len_bucket(case.body.len() as u64));
+            a.coverage.insert(if case.has_wide_op() { "wide_op".into() } else { "narrow".into() });
+            match crate::comp::run_comp(&case, false) {
+                Ok(r) => {
+                    if r.passed { a.passed += 1 } else { a.failed += 1 }
+                }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE {
+                s.push(case);
+            }
+        });
+    }
+    let stored = stored.into_inner().unwrap();
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    for c in &stored {
+        kill.attempts += 1;
+        if let Ok(r) = crate::comp::run_comp(c, true) {
+            if !r.passed && r.checks.mutation_bites {
+                kill.killed = true;
+                kill.signature = r.failure_signature.clone();
+                break;
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (crate::comp::run_comp(c, false), crate::comp::run_comp(c, false)) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    let mut report = finish("comp", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None);
+    report.cases_per_seed = budget;
+    report
+}
+
+fn run_sched_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<SchedCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_sched", seed, per_seed), sched_gen(), |case: SchedCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            a.coverage.insert(len_bucket(case.ops.len() as u64));
+            a.coverage.insert(if case.ops.iter().any(|o| matches!(o, crate::case::SchedOp::Spawn { .. })) { "spawn".into() } else { "no_spawn".into() });
+            a.coverage.insert(if case.ops.iter().any(|o| matches!(o, crate::case::SchedOp::Pipe { .. })) { "pipe".into() } else { "no_pipe".into() });
+            a.coverage.insert(if case.ops.iter().any(|o| matches!(o, crate::case::SchedOp::Write { nb: true, .. } | crate::case::SchedOp::Read { nb: true, .. })) { "nonblock".into() } else { "blocking".into() });
+            match crate::sched::run_sched(&case, false) {
+                Ok(r) => {
+                    a.has_cycles = false;
+                    if r.passed { a.passed += 1 } else { a.failed += 1 }
+                }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE {
+                s.push(case);
+            }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    // The mutation only bites cases with a spawned+waited child or a
+    // full/empty non-blocking end; pin one such stored case.
+    if !stored.is_empty() {
+        stored[0] = SchedCase {
+            ops: vec![
+                crate::case::SchedOp::Spawn { child: 0, code: 7 },
+                crate::case::SchedOp::Wait { child: 0 },
+                crate::case::SchedOp::Pipe { cap: 1 },
+                crate::case::SchedOp::Write { fd: 4, byte: 1, nb: false },
+                crate::case::SchedOp::Write { fd: 4, byte: 2, nb: true },
+                crate::case::SchedOp::Close { fd: 4 },
+                crate::case::SchedOp::Read { fd: 3, nb: false },
+                crate::case::SchedOp::Read { fd: 3, nb: true },
+            ],
+        };
+    }
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    for c in &stored {
+        kill.attempts += 1;
+        if let Ok(r) = crate::sched::run_sched(c, true) {
+            if !r.passed {
+                kill.killed = true;
+                kill.signature = r.failure_signature.clone();
+                break;
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::sched::run_sched(c, false),
+            crate::sched::run_sched(c, false),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("sched", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
 /// Run the bounded campaign and return the manifest. Timing per slice
 /// is measured around the slice body by re-timing in `run_campaign`
 /// wrapper: the per-slice `wall_seconds` covers only the counting
@@ -1691,7 +1812,7 @@ pub fn run_campaign_with_force(
     pins.insert("ephyra_rev".into(), EPHYRA_REV.into());
     CampaignManifest {
         schema: "a2-ephyra-campaign-v1".into(),
-        task: "A2-1135".into(),
+        task: "A2-1137".into(),
         evidence_tier: "HOST/model+guest-PC".into(),
         baseline_sha: BASE_SHA.into(),
         ephyra_rev: EPHYRA_REV.into(),
@@ -1716,7 +1837,7 @@ pub fn run_campaign_with_force(
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 16] = [
+const SLICES: [(&str, SliceFn); 18] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -1733,6 +1854,8 @@ const SLICES: [(&str, SliceFn); 16] = [
     ("zx02", run_zx02_slice),
     ("pkg", run_pkg_slice),
     ("perf", run_perf_slice),
+    ("sched", run_sched_slice),
+    ("comp", run_comp_slice),
 ];
 
 // Keep CardState referenced for coverage consumers of copy cases.

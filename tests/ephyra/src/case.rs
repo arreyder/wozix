@@ -393,6 +393,340 @@ pub fn b1_edge_gen() -> impl ephyra::Gen<Value = B1Case> {
     gen_b1_edge.with_shrink(shrink_b1).with_mutate(mutate_b1).boxed()
 }
 
+/// Typed-C AST case (A2-1137, ROCK-P2a `#6`): four typed variables
+/// (i8/u8/i16/u16), one `u8 a[4]`, one `struct { i16 y; u8 z; }`, and a
+/// `u8 *p` alias; statements are typed assignments, if/branch trees and
+/// bounded loops. Compiled by host gcc and LLVM-MOS (mos-sim) and
+/// checked against the Rust interpreter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CTy {
+    I8,
+    U8,
+    I16,
+    U16,
+}
+
+impl CTy {
+    pub fn c(self) -> &'static str {
+        match self {
+            CTy::I8 => "int8_t",
+            CTy::U8 => "uint8_t",
+            CTy::I16 => "int16_t",
+            CTy::U16 => "uint16_t",
+        }
+    }
+    pub fn wrap(self, v: i32) -> i32 {
+        match self {
+            CTy::I8 => (v as i8) as i32,
+            CTy::U8 => (v as u8) as i32,
+            CTy::I16 => (v as i16) as i32,
+            CTy::U16 => (v as u16) as i32,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "e", rename_all = "snake_case")]
+pub enum CExpr {
+    Var { v: u8 },
+    Const { c: i16 },
+    Add { a: Box<CExpr>, b: Box<CExpr> },
+    Sub { a: Box<CExpr>, b: Box<CExpr> },
+    Shl { a: Box<CExpr>, n: u8 },
+    Array { i: u8 },
+    FieldY,
+    FieldZ,
+    Deref,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "s", rename_all = "snake_case")]
+pub enum CStmt {
+    Set { v: u8, e: CExpr },
+    Store { i: u8, e: CExpr },
+    StoreP { e: CExpr },
+    SetFieldY { e: CExpr },
+    SetFieldZ { e: CExpr },
+    If { cond: CExpr, t: Vec<CStmt>, e: Vec<CStmt> },
+    Loop { n: u8, body: Vec<CStmt> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompCase {
+    pub types: [CTy; 4],
+    pub body: Vec<CStmt>,
+}
+
+pub const COMP_MAX_STMTS: usize = 12;
+
+fn expr_size(e: &CExpr) -> u64 {
+    match e {
+        CExpr::Var { v } => 1 + *v as u64,
+        CExpr::Const { c } => 1 + (*c as i64).unsigned_abs().min(64),
+        CExpr::Add { a, b } | CExpr::Sub { a, b } => 4 + expr_size(a) + expr_size(b),
+        CExpr::Shl { a, .. } => 2 + expr_size(a),
+        CExpr::Array { i } => 1 + *i as u64,
+        CExpr::FieldY | CExpr::FieldZ | CExpr::Deref => 1,
+    }
+}
+
+fn stmts_size(body: &[CStmt]) -> u64 {
+    body.iter()
+        .map(|s| match s {
+            CStmt::Set { v, e } => 3 + *v as u64 + expr_size(e),
+            CStmt::Store { i, e } => 3 + *i as u64 + expr_size(e),
+            CStmt::StoreP { e } => 3 + expr_size(e),
+            CStmt::SetFieldY { e } | CStmt::SetFieldZ { e } => 3 + expr_size(e),
+            CStmt::If { cond, t, e } => 5 + expr_size(cond) + stmts_size(t) + stmts_size(e),
+            CStmt::Loop { n, body } => 4 + *n as u64 + stmts_size(body),
+        })
+        .sum()
+}
+
+impl CompCase {
+    pub fn in_support(&self) -> bool {
+        self.body.len() <= COMP_MAX_STMTS && stmts_size(&self.body) < 100_000
+    }
+    pub fn size(&self) -> u64 {
+        self.body.len() as u64 * 1000 + stmts_size(&self.body)
+    }
+    /// Every generated case injects a wide arithmetic site at index 0.
+    pub fn has_wide_op(&self) -> bool {
+        true
+    }
+}
+
+fn gen_cexpr(g: &mut Source, depth: u8) -> CExpr {
+    if depth == 0 || g.bool_with(0.45) {
+        return match g.int(0u8..=6) {
+            0 => CExpr::Var { v: g.int(0u8..=3) },
+            1 => CExpr::Array { i: g.int(0u8..=3) },
+            2 => CExpr::FieldY,
+            3 => CExpr::FieldZ,
+            4 => CExpr::Deref,
+            _ => CExpr::Const { c: *g.pick(&[-128i16, -1, 0, 1, 7, 100, 255, 1000]) },
+        };
+    }
+    match g.int(0u8..=3) {
+        0 => CExpr::Add { a: Box::new(gen_cexpr(g, depth - 1)), b: Box::new(gen_cexpr(g, depth - 1)) },
+        1 => CExpr::Sub { a: Box::new(gen_cexpr(g, depth - 1)), b: Box::new(gen_cexpr(g, depth - 1)) },
+        2 => CExpr::Shl { a: Box::new(gen_cexpr(g, depth - 1)), n: g.int(0u8..=3) },
+        _ => CExpr::Add {
+            a: Box::new(CExpr::Var { v: 2 }),
+            b: Box::new(CExpr::Const { c: *g.pick(&[1i16, 300, -2, 1000]) }),
+        },
+    }
+}
+
+fn gen_cstmt(g: &mut Source) -> CStmt {
+    match g.int(0u8..=9) {
+        0..=3 => CStmt::Set { v: g.int(0u8..=3), e: gen_cexpr(g, 2) },
+        4 => CStmt::Store { i: g.int(0u8..=3), e: gen_cexpr(g, 1) },
+        5 => CStmt::StoreP { e: gen_cexpr(g, 1) },
+        6 => CStmt::SetFieldY { e: gen_cexpr(g, 1) },
+        7 => CStmt::SetFieldZ { e: gen_cexpr(g, 1) },
+        8 => CStmt::If {
+            cond: gen_cexpr(g, 2),
+            t: vec![CStmt::Set { v: 1, e: gen_cexpr(g, 1) }],
+            e: vec![CStmt::Set { v: 3, e: gen_cexpr(g, 1) }],
+        },
+        _ => CStmt::Loop {
+            n: g.int(1u8..=4),
+            body: vec![CStmt::Set { v: 2, e: CExpr::Add { a: Box::new(CExpr::Var { v: 2 }), b: Box::new(CExpr::Var { v: 1 }) } }],
+        },
+    }
+}
+
+fn gen_comp(g: &mut Source) -> CompCase {
+    let types = std::array::from_fn(|_| match g.int(0u8..=3) {
+        0 => CTy::I8,
+        1 => CTy::U8,
+        2 => CTy::I16,
+        _ => CTy::U16,
+    });
+    let n = if g.bool_with(0.4) {
+        *g.pick(&[1usize, 2, 3, 4, 6])
+    } else {
+        g.int(1usize..=COMP_MAX_STMTS)
+    };
+    let mut body: Vec<CStmt> = (0..n).map(|_| gen_cstmt(g)).collect();
+    // Guarantee a wide arithmetic site for the ABI mutation.
+    body.insert(
+        0,
+        CStmt::Set {
+            v: 2,
+            e: CExpr::Add { a: Box::new(CExpr::Var { v: 0 }), b: Box::new(CExpr::Const { c: 1000 }) },
+        },
+    );
+    CompCase { types, body }
+}
+
+fn shrink_comp(c: &CompCase, visitor: &mut dyn FnMut(CompCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: CompCase, visitor: &mut dyn FnMut(CompCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.body.len() {
+        let mut body = c.body.clone();
+        body.remove(i);
+        try_visit(CompCase { types: c.types, body }, visitor)?;
+    }
+    for i in 0..c.body.len() {
+        let mut body = c.body.clone();
+        body[i] = match body[i].clone() {
+            CStmt::If { cond, .. } => CStmt::Set { v: 1, e: cond },
+            CStmt::Loop { .. } => CStmt::Set { v: 2, e: CExpr::Const { c: 0 } },
+            other => other,
+        };
+        try_visit(CompCase { types: c.types, body }, visitor)?;
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_comp(c: &CompCase, g: &mut Source) -> CompCase {
+    let mut m = c.clone();
+    if m.body.is_empty() {
+        m.body.push(CStmt::Set { v: 0, e: CExpr::Const { c: 1 } });
+        return m;
+    }
+    let i = g.int(0u64..m.body.len() as u64) as usize;
+    m.body[i] = match m.body[i].clone() {
+        CStmt::Set { v, .. } => CStmt::Set { v, e: gen_cexpr(g, 1) },
+        CStmt::Store { i, .. } => CStmt::Store { i, e: gen_cexpr(g, 1) },
+        CStmt::StoreP { .. } => CStmt::StoreP { e: gen_cexpr(g, 1) },
+        CStmt::SetFieldY { .. } => CStmt::SetFieldY { e: gen_cexpr(g, 1) },
+        CStmt::SetFieldZ { .. } => CStmt::SetFieldZ { e: gen_cexpr(g, 1) },
+        CStmt::If { cond: _, t, e } => CStmt::If { cond: gen_cexpr(g, 1), t, e },
+        CStmt::Loop { n, body } => CStmt::Loop { n, body },
+    };
+    m
+}
+
+pub fn comp_gen() -> impl ephyra::Gen<Value = CompCase> {
+    gen_comp.with_shrink(shrink_comp).with_mutate(mutate_comp).boxed()
+}
+
+/// Scheduler/process/pipe slice case (A2-1137, ROCK-P2b `#10`): a
+/// sequence of spawn/wait/pipe/write/read/close ops for the pure-Rust
+/// scheduler state machine (`src/sched.rs`). FDs 3..=7 are the logical
+/// process table; pipes are created in pairs (read, write). The model
+/// covers exit codes, pipe capacity/fill, EAGAIN on non-blocking ends,
+/// EOF after the last write end closes, and closed-fd errors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum SchedOp {
+    Spawn { child: u8, code: u8 },
+    Wait { child: u8 },
+    Pipe { cap: u8 },
+    Write { fd: u8, byte: u8, nb: bool },
+    Read { fd: u8, nb: bool },
+    Close { fd: u8 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchedCase {
+    pub ops: Vec<SchedOp>,
+}
+
+pub const SCHED_MAX_OPS: usize = 20;
+pub const SCHED_MAX_CHILD: u8 = 3;
+
+impl SchedCase {
+    pub fn in_support(&self) -> bool {
+        self.ops.len() <= SCHED_MAX_OPS
+            && self.ops.iter().all(|op| match op {
+                SchedOp::Spawn { child, .. } | SchedOp::Wait { child } => *child <= SCHED_MAX_CHILD,
+                SchedOp::Pipe { cap } => (1..=8).contains(cap),
+                SchedOp::Write { fd, .. } | SchedOp::Read { fd, .. } | SchedOp::Close { fd } => *fd <= 7,
+            })
+    }
+    pub fn size(&self) -> u64 {
+        let w = |op: &SchedOp| -> u64 {
+            match op {
+                SchedOp::Spawn { child, code } => 8 + *child as u64 + *code as u64,
+                SchedOp::Wait { child } => 4 + *child as u64,
+                SchedOp::Pipe { cap } => 2 + *cap as u64,
+                SchedOp::Write { byte, nb, .. } => 3 + *byte as u64 + u64::from(*nb),
+                SchedOp::Read { nb, .. } => 2 + u64::from(*nb),
+                SchedOp::Close { fd } => 1 + *fd as u64,
+            }
+        };
+        self.ops.len() as u64 * 1000 + self.ops.iter().map(w).sum::<u64>()
+    }
+}
+
+fn gen_sched_op(g: &mut Source) -> SchedOp {
+    let fd = *g.pick(&[3u8, 4, 5, 6, 7]);
+    match g.int(0u8..=5) {
+        0 => SchedOp::Spawn { child: g.int(0u8..=SCHED_MAX_CHILD), code: g.int(0u8..=3) },
+        1 => SchedOp::Wait { child: g.int(0u8..=SCHED_MAX_CHILD) },
+        2 => SchedOp::Pipe { cap: *g.pick(&[1u8, 2, 3, 4, 8]) },
+        3 => SchedOp::Write { fd, byte: g.int(0u8..=255), nb: g.bool() },
+        4 => SchedOp::Read { fd, nb: g.bool() },
+        _ => SchedOp::Close { fd },
+    }
+}
+
+fn gen_sched(g: &mut Source) -> SchedCase {
+    let n = if g.bool_with(0.3) {
+        *g.pick(&[0usize, 1, 2, 4, 8, 12, SCHED_MAX_OPS])
+    } else {
+        g.int(0usize..=SCHED_MAX_OPS)
+    };
+    SchedCase { ops: (0..n).map(|_| gen_sched_op(g)).collect() }
+}
+
+fn shrink_sched(c: &SchedCase, visitor: &mut dyn FnMut(SchedCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: SchedCase, visitor: &mut dyn FnMut(SchedCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.ops.len() {
+        let mut ops = c.ops.clone();
+        ops.remove(i);
+        try_visit(SchedCase { ops }, visitor)?;
+    }
+    for i in 0..c.ops.len() {
+        let mut v = c.clone();
+        v.ops[i] = match v.ops[i] {
+            SchedOp::Spawn { child, .. } => SchedOp::Spawn { child, code: 0 },
+            SchedOp::Wait { child: _ } => SchedOp::Wait { child: 0 },
+            SchedOp::Pipe { .. } => SchedOp::Pipe { cap: 1 },
+            SchedOp::Write { fd, .. } => SchedOp::Write { fd, byte: 0, nb: false },
+            SchedOp::Read { fd, .. } => SchedOp::Read { fd, nb: false },
+            SchedOp::Close { fd } => SchedOp::Close { fd },
+        };
+        try_visit(v, visitor)?;
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_sched(c: &SchedCase, g: &mut Source) -> SchedCase {
+    let mut m = c.clone();
+    if m.ops.is_empty() {
+        return m;
+    }
+    let i = g.int(0u64..m.ops.len() as u64) as usize;
+    m.ops[i] = match m.ops[i] {
+        SchedOp::Spawn { child, .. } => SchedOp::Spawn { child, code: g.int(0u8..=3) },
+        SchedOp::Wait { child } => SchedOp::Wait { child: g.int(0u8..=SCHED_MAX_CHILD).min(child) },
+        SchedOp::Pipe { .. } => SchedOp::Pipe { cap: *g.pick(&[1u8, 2, 8]) },
+        SchedOp::Write { fd, .. } => SchedOp::Write { fd, byte: g.int(0u8..=255), nb: g.bool() },
+        SchedOp::Read { fd, .. } => SchedOp::Read { fd, nb: g.bool() },
+        SchedOp::Close { fd } => SchedOp::Close { fd },
+    };
+    m
+}
+
+pub fn sched_gen() -> impl ephyra::Gen<Value = SchedCase> {
+    gen_sched.with_shrink(shrink_sched).with_mutate(mutate_sched).boxed()
+}
+
 /// Differential CRC slice case (A2-1093, ROCK-P2a `#6`): raw input bytes
 /// fed to the guest harness on stdin. Lengths are edge-biased around the
 /// sizes the lab's own CRC tests use (0, 1, powers/powers±1, frame caps).
@@ -972,14 +1306,33 @@ impl VfsModel {
     }
 }
 
-/// VFS property case: op sequence + optional crash-cut point
-/// (apply `cut` ops, sync-per-op durable, abrupt exit, verify prefix
-/// state, then continue with the rest on a fresh mount).
+/// Crash-durability mode (A2-1137 `#9`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VfsSync {
+    /// `mx_sync` + block flush after every op (durable prefix = cut).
+    #[default]
+    PerOp,
+    /// Buffered dirty blocks: only `barrier` (and the clean end) flush;
+    /// an abrupt exit loses everything written after the barrier.
+    Buffered,
+}
+
+/// VFS property case: op sequence + optional crash-cut point.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VfsCase {
     pub ops: Vec<VfsOp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cut: Option<usize>,
+    #[serde(default)]
+    pub sync: VfsSync,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub barrier: Option<usize>,
+    /// A2-1137 `#9`: Bank-58 `/tmp`+`/var/run` isolation case (pure
+    /// model: no image writes, volatile across reboot, no root-cache
+    /// invalidation).
+    #[serde(default)]
+    pub tmpfs: bool,
 }
 
 pub const VFS_MAX_OPS: usize = 14;
@@ -988,7 +1341,12 @@ impl VfsCase {
     pub fn in_support(&self) -> bool {
         self.ops.len() <= VFS_MAX_OPS
             && self.cut.map_or(true, |c| c <= self.ops.len())
+            && self.barrier.map_or(true, |b| b <= self.ops.len())
             && self.ops.iter().all(|op| op.path.len() <= 40 && op.path2.len() <= 40)
+            && (!self.tmpfs
+                || self.ops.iter().all(|op| {
+                    op.path.starts_with("/tmp/") || op.path.starts_with("/var/run/")
+                }))
     }
     pub fn size(&self) -> u64 {
         let f = |op: &VfsOp| -> u64 {
@@ -1092,13 +1450,39 @@ fn gen_vfs(g: &mut Source) -> VfsCase {
     } else {
         g.int(0usize..=VFS_MAX_OPS)
     };
-    let ops = (0..n).map(|_| gen_vfs_op(g)).collect::<Vec<_>>();
+    let mut ops = (0..n).map(|_| gen_vfs_op(g)).collect::<Vec<_>>();
+    let tmpfs = g.bool_with(0.2);
+    if tmpfs {
+        for op in &mut ops {
+            let name = op.path.trim_start_matches('/').replace('/', "_");
+            op.path = format!(
+                "{}/{}",
+                if g.bool() { "/tmp" } else { "/var/run" },
+                name
+            );
+            if !op.path2.is_empty() {
+                op.path2 = format!("/tmp/{}", op.path2.trim_start_matches('/').replace('/', "_"));
+            }
+        }
+    }
     let cut = if g.bool_with(0.5) && n > 0 {
         Some(g.int(0usize..=n))
     } else {
         None
     };
-    VfsCase { ops, cut }
+    // Buffered durability only pairs with an explicit crash cut
+    // (the no-crash path keeps the per-op-sync model).
+    let sync = if !tmpfs && cut.is_some() && g.bool_with(0.25) {
+        VfsSync::Buffered
+    } else {
+        VfsSync::PerOp
+    };
+    let barrier = if sync == VfsSync::Buffered {
+        Some(g.int(0usize..=cut.unwrap_or(0)))
+    } else {
+        None
+    };
+    VfsCase { ops, cut, sync, barrier, tmpfs }
 }
 
 /// One-step shrinker only (see `shrink_case`): single-op removals and
@@ -1116,7 +1500,8 @@ fn shrink_vfs(c: &VfsCase, visitor: &mut dyn FnMut(VfsCase) -> ControlFlow<()>) 
         let mut ops = c.ops.clone();
         ops.remove(i);
         let cut = c.cut.map(|x| x.min(ops.len()));
-        try_visit(VfsCase { ops, cut }, visitor)?;
+        let barrier = c.barrier.map(|x| x.min(ops.len()));
+        try_visit(VfsCase { ops, cut, sync: c.sync, barrier, tmpfs: c.tmpfs }, visitor)?;
     }
     for i in 0..c.ops.len() {
         let simp = |ops: Vec<VfsOp>| {
@@ -1184,6 +1569,21 @@ fn mutate_vfs(c: &VfsCase, g: &mut Source) -> VfsCase {
     }
     if let Some(c) = m.cut {
         m.cut = Some(c.min(m.ops.len()));
+    }
+    // Keep tmpfs mutants in the Bank-58 namespace so every mutant is in
+    // support (the generators' paths are all routed through /tmp//var/run).
+    if m.tmpfs {
+        for op in &mut m.ops {
+            if !op.path.starts_with("/tmp/") && !op.path.starts_with("/var/run/") {
+                op.path = format!("/tmp/{}", op.path.trim_start_matches('/').replace('/', "_"));
+            }
+            if !op.path2.is_empty()
+                && !op.path2.starts_with("/tmp/")
+                && !op.path2.starts_with("/var/run/")
+            {
+                op.path2 = format!("/tmp/{}", op.path2.trim_start_matches('/').replace('/', "_"));
+            }
+        }
     }
     m
 }

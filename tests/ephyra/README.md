@@ -290,3 +290,32 @@ blob to pin; its A2-1127 0026 contract is already the qualified one.
 explicitly (the adapter is a standalone workspace inside the repo); the
 nightly cron runs `a2-ephyra campaign --cases 300 --failure-ticket-dir …`
 plus the guest-coverage comparison.
+
+## A2-1137 deepening (peer-review #4 gate 4)
+
+- **`comp` (#6)**: new typed-C AST slice (`src/comp.rs`, `compcase`/
+  `compreplay`): generated i8/u8/i16/u16 statements with branches,
+  bounded loops, a `u8 a[4]` array, a struct and a pointer, executed by
+  the Rust interpreter, host gcc `-O1` and LLVM-MOS `mos-sim-clang -Os`
+  under `mos-sim`. The mutation builds the target with
+  `-DA2COMP_MUTATE` (16-bit `A2ADD` truncated through `uint8_t`) and must
+  diverge (`comp:abi_mutation`); the slice caps its campaign budget at 4
+  cases/seed because each case is a real compile+run.
+- **`sched` (#10)**: new pure-Rust spawn/wait/pipe state machine
+  (`src/sched.rs`, `schedcase`/`schedreplay`) checked by an independent
+  oracle: exit codes, pipe FIFO/capacity, `EAGAIN` on full/empty
+  `O_NONBLOCK` ends, EOF after the last write end closes, EBADF/ECHILD/
+  EMFILE. Three deliberate model bugs (full-pipe overwrite, EOF as
+  EAGAIN, `wait` code+1) are the mutation control.
+- **`vfs` (#9)**: `VfsCase` gains `sync: per_op|buffered` + `barrier` +
+  `tmpfs`. Buffered dirty blocks are flushed only at the barrier, so an
+  abrupt crash keeps exactly the barrier prefix (the mutation drops the
+  barrier and fails the crash-state check). `tmpfs: true` cases model
+  Bank-58 `/tmp`+`/var/run` isolation: zero image writes, volatile
+  across reboot, root-cache generation untouched (`vfs:tmpfs_isolation`
+  on leak).
+- **`perf` (#7)**: the mutation is now a realistic guest slowdown (a
+  96-iteration delay loop per 255-byte chunk, bound unchanged) instead of
+  a tightened spreadsheet budget; `search_comparison` runs a uniform
+  sample against a cycle-feedback hill climb at the same evaluation
+  budget and must reach a strictly higher-cycle case (ROM/600).

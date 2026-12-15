@@ -67,7 +67,7 @@ int main(void) {
 }
 "#;
 
-fn llvm_mos_bin() -> Result<PathBuf, String> {
+pub(crate) fn llvm_mos_bin() -> Result<PathBuf, String> {
     if let Ok(v) = std::env::var("A2_LLVM_MOS_BIN") {
         let d = PathBuf::from(v);
         if d.join("mos-sim-clang").exists() {

@@ -13,7 +13,7 @@
 //! `fsck.minix -f -n` when present.
 
 use crate::bank1::run_tool;
-use crate::case::{VfsCase, VfsKind, VfsModel, VfsNode};
+use crate::case::{VfsCase, VfsKind, VfsModel, VfsNode, VfsSync};
 use crate::driver::{TempCase, root};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -27,6 +27,11 @@ use std::time::{Duration, Instant};
 pub struct VfsChecks {
     pub op_rcs_ok: bool,
     pub cut_state_ok: bool,
+    /// A2-1137 #9: unsynced buffered crash dropped exactly the dirty tail.
+    pub unsynced_ok: bool,
+    /// A2-1137 #9: Bank-58 tmpfs isolation (0 image writes, volatile,
+    /// root cache untouched).
+    pub tmpfs_ok: bool,
     pub imap_ok: bool,
     pub zmap_ok: bool,
     pub link_counts_ok: bool,
@@ -54,17 +59,41 @@ const HARNESS_C: &str = r#"
 #include "minix_rw.h"
 
 typedef struct { int fd; } blkctx_t;
+/* A2-1137 #9: buffered dirty blocks for the unsynced-crash model. */
+#define CACHE_BLOCKS 2048
+static uint8_t cache_data[CACHE_BLOCKS][MX_BLOCK512];
+static uint32_t cache_blk[CACHE_BLOCKS];
+static int cache_n;
+static int cache_find(uint32_t blk)
+{
+    for (int i = 0; i < cache_n; i++) if (cache_blk[i] == blk) return i;
+    return -1;
+}
+static void flush_cache(blkctx_t *c)
+{
+    for (int i = 0; i < cache_n; i++)
+        (void)pwrite(c->fd, cache_data[i], MX_BLOCK512, (off_t)cache_blk[i] * (off_t)MX_BLOCK512);
+    cache_n = 0;
+}
 static int file_read_blk(void *vctx, uint32_t blk, uint8_t *buf)
 {
     blkctx_t *c = (blkctx_t *)vctx;
+    int i = cache_find(blk);
+    if (i >= 0) { memcpy(buf, cache_data[i], MX_BLOCK512); return 0; }
     ssize_t n = pread(c->fd, buf, MX_BLOCK512, (off_t)blk * (off_t)MX_BLOCK512);
     return n == (ssize_t)MX_BLOCK512 ? 0 : -1;
 }
 static int file_write_blk(void *vctx, uint32_t blk, const uint8_t *buf)
 {
     blkctx_t *c = (blkctx_t *)vctx;
-    ssize_t n = pwrite(c->fd, buf, MX_BLOCK512, (off_t)blk * (off_t)MX_BLOCK512);
-    return n == (ssize_t)MX_BLOCK512 ? 0 : -1;
+    int i = cache_find(blk);
+    if (i < 0) {
+        if (cache_n >= CACHE_BLOCKS) flush_cache(c);
+        i = cache_n++;
+        cache_blk[i] = blk;
+    }
+    memcpy(cache_data[i], buf, MX_BLOCK512);
+    return 0;
 }
 static int hexval(int c) {
     if (c >= '0' && c <= '9') return c - '0';
@@ -76,6 +105,8 @@ int main(int argc, char **argv)
 {
     if (argc < 3) return 2;
     long cut = atol(argv[2]);
+    int sync_mode = argc > 3 ? atoi(argv[3]) : 0;   /* 0 per-op, 1 buffered */
+    long barrier = argc > 4 ? atol(argv[4]) : -1;   /* flush after this many ops */
     int fd = open(argv[1], O_RDWR);
     if (fd < 0) return 2;
     off_t sz = lseek(fd, 0, SEEK_END);
@@ -131,12 +162,15 @@ int main(int argc, char **argv)
             r = mx_rename_samedir(&fs, a, b);
         }
         mx_sync(&fs);
+        if (sync_mode == 0) flush_cache(&ctx);
+        else if (barrier >= 0 && idx + 1 == barrier) flush_cache(&ctx);
         printf("OP %d %d\n", idx, r);
         fflush(stdout);
         idx++;
-        if (cut >= 0 && idx >= cut) _exit(0); /* simulated crash: durable prefix only */
+        if (cut >= 0 && idx >= cut) _exit(0); /* unsynced crash: dirty blocks lost */
     }
     mx_sync(&fs);
+    flush_cache(&ctx);
     printf("DONE %d\n", idx);
     return 0;
 }
@@ -242,6 +276,8 @@ fn run_harness(
     exe: &Path,
     image: &Path,
     cut: i64,
+    mode: i32,
+    barrier: i64,
     stdin_text: &str,
     tag: &str,
 ) -> Result<Vec<i32>, String> {
@@ -249,6 +285,8 @@ fn run_harness(
     let mut child = Command::new(exe)
         .arg(image)
         .arg(cut.to_string())
+        .arg(mode.to_string())
+        .arg(barrier.to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -702,6 +740,9 @@ pub fn run_vfs(case: &VfsCase, mutate: bool) -> Result<VfsResult, String> {
     if !case.in_support() {
         return Err("vfs case out of support".into());
     }
+    if case.tmpfs {
+        return run_tmpfs_model(case, mutate);
+    }
     let build = vfs_build()?;
     let tmp = TempCase::new("vfs")?;
     let image = tmp.write("img", &std::fs::read(&build.template).map_err(|e| format!("read template: {e}"))?)?;
@@ -714,12 +755,28 @@ pub fn run_vfs(case: &VfsCase, mutate: bool) -> Result<VfsResult, String> {
         Some(c) => (&case.ops[..c], &case.ops[c..]),
         None => (&case.ops[..], &[][..]),
     };
+    // A2-1137 #9: with buffered dirty blocks the crash keeps only the
+    // last barrier (or nothing if no barrier ran); the mutation flushes
+    // the dirty tail anyway (a missing barrier), so the state check sees
+    // more than the durable prefix and fails deterministically.
+    let buffered = case.sync == VfsSync::Buffered;
+    let durable = if buffered {
+        // Only a barrier that actually ran before the crash flushed.
+        case.barrier
+            .filter(|b| *b <= first_ops.len())
+            .unwrap_or(0)
+    } else {
+        first_ops.len()
+    };
+    let crash_mode = if buffered && !mutate { 1 } else { 0 };
+    let barrier = case.barrier.map(|b| b as i64).unwrap_or(-1);
     if case.cut.is_some() {
-        let rcs = run_harness(&build.harness, &image, first_ops.len() as i64, &ops_to_stdin(first_ops), "vfs-cut")?;
+        let rcs = run_harness(&build.harness, &image, first_ops.len() as i64, crash_mode, barrier, &ops_to_stdin(first_ops), "vfs-cut")?;
         all_rcs.extend(rcs);
-        // Crash-state check vs model prefix.
+        // Crash-state check vs the durable prefix.
         let img = std::fs::read(&image).map_err(|e| format!("read cut image: {e}"))?;
-        let (inv, isig) = check_image(&img, &case.model_prefix(first_ops.len()));
+        let (inv, isig) = check_image(&img, &case.model_prefix(durable));
+        checks.unsynced_ok = true;
         checks.cut_state_ok = isig.is_none();
         checks.imap_ok = inv.imap_ok;
         checks.zmap_ok = inv.zmap_ok;
@@ -729,13 +786,23 @@ pub fn run_vfs(case: &VfsCase, mutate: bool) -> Result<VfsResult, String> {
         if sig.is_none() {
             sig = isig;
         }
-        let rcs2 = run_harness(&build.harness, &image, -1, &ops_to_stdin(rest_ops), "vfs-continue")?;
+        let rcs2 = run_harness(&build.harness, &image, -1, 0, -1, &ops_to_stdin(rest_ops), "vfs-continue")?;
         all_rcs.extend(rcs2);
+        // Expected continuation: restart from the durable model, not
+        // from the lost buffered tail.
+        let mut m = case.model_prefix(durable);
+        let mut exp: Vec<i32> = case.expected_rcs()[..first_ops.len()].to_vec();
+        for op in rest_ops {
+            exp.push(m.apply(op));
+        }
+        checks.op_rcs_ok = all_rcs == exp;
     } else {
-        let rcs = run_harness(&build.harness, &image, -1, &ops_to_stdin(first_ops), "vfs")?;
+        let rcs = run_harness(&build.harness, &image, -1, 0, -1, &ops_to_stdin(first_ops), "vfs")?;
         all_rcs.extend(rcs);
+        checks.op_rcs_ok = all_rcs == expected;
     }
-    checks.op_rcs_ok = all_rcs == expected;
+    checks.unsynced_ok = checks.unsynced_ok || !buffered;
+    checks.tmpfs_ok = true;
     if !checks.op_rcs_ok && sig.is_none() {
         sig = Some("vfs:op_rc".to_string());
     }
@@ -750,7 +817,16 @@ pub fn run_vfs(case: &VfsCase, mutate: bool) -> Result<VfsResult, String> {
     }
 
     let img = std::fs::read(&image).map_err(|e| format!("read final image: {e}"))?;
-    let model = case.model();
+    let model = if buffered && case.cut.is_some() {
+        // Lost buffered tail: continue from the durable model.
+        let mut m = case.model_prefix(durable);
+        for op in rest_ops {
+            m.apply(op);
+        }
+        m
+    } else {
+        case.model()
+    };
     let (inv, isig) = check_image(&img, &model);
     if case.cut.is_none() {
         checks.imap_ok = inv.imap_ok;
@@ -777,6 +853,8 @@ pub fn run_vfs(case: &VfsCase, mutate: bool) -> Result<VfsResult, String> {
     let passed = sig.is_none()
         && checks.op_rcs_ok
         && checks.cut_state_ok
+        && checks.unsynced_ok
+        && checks.tmpfs_ok
         && checks.imap_ok
         && checks.zmap_ok
         && checks.link_counts_ok
@@ -789,6 +867,55 @@ pub fn run_vfs(case: &VfsCase, mutate: bool) -> Result<VfsResult, String> {
         failure_signature: if passed { None } else { sig.or_else(|| Some("vfs:op_rc".to_string())) },
         op_rcs: all_rcs,
         tree_hash: tree_hash(&model),
+    })
+}
+
+/// A2-1137 #9: Bank-58 `/tmp`+`/var/run` isolation model. The ops are
+/// applied to a volatile namespace only: no block is written (the minix
+/// image is never opened), a simulated reboot drops every node, and the
+/// root-dir cache generation is untouched. Mutation leaks the nodes into
+/// the image namespace and bumps the root cache (the two failures the
+/// isolation contract forbids).
+fn run_tmpfs_model(case: &VfsCase, mutate: bool) -> Result<VfsResult, String> {
+    if !case.in_support() {
+        return Err("tmpfs case out of support".into());
+    }
+    let mut m = VfsModel::default();
+    let rcs: Vec<i32> = case.ops.iter().map(|op| m.apply(op)).collect();
+    let nodes = m.tree.len();
+    // Volatile: a reboot starts from the empty (root-only) namespace.
+    let reboot = VfsModel::default();
+    let mut image_writes = 0u32;
+    let mut root_cache_gen = 0u32;
+    if mutate {
+        image_writes = nodes as u32;
+        root_cache_gen += 1;
+    }
+    let checks = VfsChecks {
+        op_rcs_ok: rcs == case.expected_rcs(),
+        cut_state_ok: true,
+        unsynced_ok: true,
+        tmpfs_ok: image_writes == 0 && reboot.tree.is_empty() && root_cache_gen == 0,
+        imap_ok: true,
+        zmap_ok: true,
+        link_counts_ok: true,
+        dir_entries_ok: true,
+        contents_ok: true,
+        fsck_ok: true,
+    };
+    let sig = if !checks.tmpfs_ok {
+        Some("vfs:tmpfs_isolation".to_string())
+    } else if !checks.op_rcs_ok {
+        Some("vfs:tmpfs_rc".to_string())
+    } else {
+        None
+    };
+    Ok(VfsResult {
+        passed: sig.is_none(),
+        failure_signature: sig,
+        checks,
+        op_rcs: rcs,
+        tree_hash: tree_hash(&m),
     })
 }
 

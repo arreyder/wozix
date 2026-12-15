@@ -1,12 +1,13 @@
 //! A2-1098: ROCK-P2e `#7` adversarial guest-cycle Pareto guardrails —
 //! exact a2emu65 cycles for COPYIN under adversarial lengths/offsets/
 //! card/bank, asserted against `BASE + PER_BYTE*len + PER_CHUNK*chunks`.
-//! Mutation control: guardrail per-byte budget tightened 14 → 6.
+//! A2-1137 mutation control: a realistic per-chunk NOP slowdown in the
+//! guest stub (bound unchanged); equal-budget guided-vs-uniform search.
 
 use a2_ephyra_adapter::case::{CardState, CopyCase, Direction, PerfCase, perf_gen};
 use a2_ephyra_adapter::driver::artifacts;
 use a2_ephyra_adapter::oracle::assert_perf_case;
-use a2_ephyra_adapter::perf::{cycle_bound, run_perf};
+use a2_ephyra_adapter::perf::{PERF_SLOW_NOPS, cycle_bound, run_perf, search_comparison};
 use ephyra::{Config, Gen as _, check, check_mutator, check_shrinker};
 use std::time::Duration;
 
@@ -131,9 +132,10 @@ fn perf_pareto_frontier_sweep() {
     assert!(worst_ratio > 12.0 && worst_ratio <= 14.0, "worst cycles/byte {worst_ratio} outside fitted band");
 }
 
-/// Mandatory negative control: tightened per-byte budget (14 → 6) must
-/// fail `perf:cycle_bound`, reproduce 2x byte-identically (cycles),
-/// shrink to a small length, and pass unmutated at the same case.
+/// Mandatory negative control: the guest really runs `PERF_SLOW_NOPS`
+/// extra cycles per 255-byte chunk (the bound is unchanged) and must
+/// fail `perf:cycle_bound`, reproduce 2x byte-identically, shrink to a
+/// small length, and pass unmutated at the same case.
 #[test]
 fn perf_mutation_negative_control() {
     let case = fixed_case();
@@ -149,7 +151,13 @@ fn perf_mutation_negative_control() {
         Some("perf:cycle_bound"),
         "mutated signature: {mutated:?}"
     );
-    assert_eq!(mutated.cycles, clean.cycles, "mutation tightens only the budget, guest cycles unchanged");
+    assert!(
+        mutated.cycles > clean.cycles,
+        "slowdown control must raise guest cycles ({} vs {})",
+        mutated.cycles,
+        clean.cycles
+    );
+    assert_eq!(mutated.bound, clean.bound, "guardrail bound is unchanged");
     assert!(mutated.checks.copy_ok && mutated.checks.deterministic_ok);
 
     let replay1 = run_perf(&case, true).expect("replay 1");
@@ -157,7 +165,8 @@ fn perf_mutation_negative_control() {
     assert_eq!(replay1.failure_signature, mutated.failure_signature);
     assert_eq!(replay1.failure_signature, replay2.failure_signature);
     assert_eq!(replay1.cycles, replay2.cycles);
-    assert_eq!(replay1.cycles, clean.cycles);
+    assert_eq!(replay1.cycles, mutated.cycles);
+    assert!(PERF_SLOW_NOPS > 0);
 
     let config = Config::default()
         .name("perf_mutation_control")
@@ -189,4 +198,29 @@ fn perf_mutation_negative_control() {
         signatures.contains(&"perf:cycle_bound"),
         "expected perf:cycle_bound signature, got {signatures:?} (report: {report})"
     );
+}
+
+/// A2-1137 #7: at an equal evaluation budget, a cycle-feedback hill
+/// climb must find a strictly higher-cycle worst case than uniform
+/// sampling, and it must reach the ROM/600 corner the guardrail covers.
+#[test]
+fn perf_guided_search_beats_uniform() {
+    let cmp = search_comparison(16).expect("search comparison runs");
+    assert_eq!(cmp.uniform.len(), 16);
+    assert_eq!(cmp.guided.len(), 16);
+    assert!(
+        cmp.guided_max > cmp.uniform_max,
+        "guided max {} must exceed uniform max {}",
+        cmp.guided_max,
+        cmp.uniform_max
+    );
+    assert!(
+        cmp.guided.iter().any(|e| e.card == "rom" && e.length == 600),
+        "guided search must reach the ROM/600 corner: {:?}",
+        cmp.guided.last()
+    );
+    // Deterministic at fixed budget.
+    let again = search_comparison(16).expect("second run");
+    assert_eq!(cmp.guided_max, again.guided_max);
+    assert_eq!(cmp.uniform_max, again.uniform_max);
 }

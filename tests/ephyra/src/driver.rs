@@ -401,6 +401,18 @@ fn finish_checks(
 /// `stz K_CPY_LEN` (64 FB), so the preset $AA error cell survives every
 /// successful call. The built artifact is never modified.
 pub fn run_copyin(case: &CopyCase, mutate: bool) -> Result<CaseResult, String> {
+    run_copyin_impl(case, mutate, 0)
+}
+
+/// A2-1137 `#7` realistic slowdown control: the same COPYIN fixture with
+/// `slow_nops` dead `NOP`s appended to every 255-byte chunk in the stub
+/// (a deliberate unrolled-loop/per-chunk overhead regression, guest
+/// cycles really rise; the oracle still passes).
+pub fn run_copyin_slow(case: &CopyCase, slow_nops: usize) -> Result<CaseResult, String> {
+    run_copyin_impl(case, false, slow_nops)
+}
+
+fn run_copyin_impl(case: &CopyCase, mutate: bool, slow_nops: usize) -> Result<CaseResult, String> {
     let arts = artifacts()?;
     let syms = symbols(&arts)?;
     let kernel = std::fs::read(&arts.kernel).map_err(|e| format!("read kernel: {e}"))?;
@@ -441,8 +453,14 @@ pub fn run_copyin(case: &CopyCase, mutate: bool) -> Result<CaseResult, String> {
             stub.extend([0xA9, val as u8, 0x85, (CELLS + cell) as u8]);
         }
         stub.extend([0x20, (COPYIN_ENTRY & 0xFF) as u8, (COPYIN_ENTRY >> 8) as u8]);
+        if slow_nops > 0 {
+            // Call the per-chunk delay loop at $0500 (keeps the stub
+            // compact and never touches the $0405 IRQ marker cell).
+            stub.extend([0x20, 0x00, 0x05]);
+        }
     }
-    stub.extend([0xA9, 0x00, 0x8D, 0x73, 0xC0, 0x4C, 0x80, 0x03]);
+    let halt: u16 = 0x0380;
+    stub.extend([0xA9, 0x00, 0x8D, 0x73, 0xC0, 0x4C, (halt & 0xFF) as u8, (halt >> 8) as u8]);
 
     let tmp = TempCase::new("copyin")?;
     let f_tmpl = tmp.write("tmpl", &template)?;
@@ -450,6 +468,11 @@ pub fn run_copyin(case: &CopyCase, mutate: bool) -> Result<CaseResult, String> {
     let f_data = tmp.write("data", &data)?;
     let f_guard = tmp.write("guard", &vec![0xEEu8; total + 2 * GUARD + 8])?;
     let f_irq = tmp.write("irq", &[0xA9, 0x4B, 0x8D, 0x05, 0x04, 0x40])?;
+    // Deliberate slowdown: ~4*slow_nops cycles per chunk when requested.
+    let f_delay = tmp.write(
+        "delay",
+        &[0xA0, slow_nops.min(255) as u8, 0x88, 0xD0, 0xFD, 0x60],
+    )?;
     let f_vec = tmp.write("vec", &[0x00, 0x40])?;
     let f_lc = tmp.write("lc", &lc)?;
     let load = |region: &str, addr: u16, p: &Path| format!("{region}:0x{addr:X}:{}", p.display());
@@ -460,10 +483,11 @@ pub fn run_copyin(case: &CopyCase, mutate: bool) -> Result<CaseResult, String> {
         "--load", &format!("aux{}:0x{:X}:{}", case.bank, SRC as u32 + case.src_offset as u32, f_data.display()),
         "--load", &load("main", DST + case.dst_offset as u16 - GUARD as u16, &f_guard),
         "--load", &load("main", 0x4000, &f_irq),
+        "--load", &load("main", 0x0500, &f_delay),
         "--load", &load("rom", 0xFFFE, &f_vec),
         "--load", &load("lchi", 0xFFFE, &f_vec),
         "--load", &load("lchi", 0xE000, &f_lc),
-        "--pc", "0x0300", "--halt-pc", "0x0380", "--max-cycles", "400000",
+        "--pc", "0x0300", "--halt-pc", &format!("0x{halt:04X}"), "--max-cycles", "400000",
         "--dump", &format!("main:0x{:X}:{}", DST as u32 + case.dst_offset as u32 - GUARD as u32, total + 2 * GUARD),
         "--dump", &format!("main:0x{:X}:6", CELLS),
         "--dump", "main:0x0405:1",

@@ -6,6 +6,7 @@
 pub mod b1c;
 pub mod bank1;
 pub mod campaign;
+pub mod comp;
 pub mod case;
 pub mod diff;
 pub mod doas;
@@ -22,6 +23,7 @@ pub mod proc;
 pub mod pkg;
 pub mod ramworks;
 pub mod runlevel;
+pub mod sched;
 pub mod ticket;
 pub mod vfs;
 pub mod zx02;
