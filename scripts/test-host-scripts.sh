@@ -92,6 +92,8 @@ echo "== host-scripts: Minix userland pack (A2-697) =="
 bash scripts/test-maux-minix-userland.sh --stage-only
 echo "== host-scripts: Unix QoL pack (A2-1070) =="
 bash scripts/test-unix-qol.sh
+echo "== host-scripts: text/archive tools (A2-1080) =="
+bash scripts/test-tar-equivalence.sh
 echo "== host-scripts: bench-media suites =="
 python3 -I -B scripts/test_check_bench_media.py
 echo "== host-scripts: a2pxe suites =="

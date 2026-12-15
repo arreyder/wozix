@@ -615,6 +615,49 @@ I/O, not code: an `msh`-only rebuild reproduces the baseline at
 +0.26%). 5 VFS workloads -0.74%..+0.15%. All 7 HOST gates pass;
 `ws.hdv` 2x bit-identical.
 
+### A2-1080 P4.8 Batch A (text & archive tools) — tar header/block path RETAINED (HOST, agent-8)
+
+`scripts/bench-core-cycles.py` compiles the base commit's source and the
+working tree's source with the same appended workload (statics stay
+callable, production codegen preserved), runs each in `a2emu65` with
+`--halt-pc $0780`, and compares both the exact cycle count and the
+byte-exact accumulator/fixture dumps between builds. Baselines at 16
+rounds (matched base == working tree where no change was retained):
+
+| Tool | Workload (tool-owned code) | Base cycles | Final | Delta |
+| :--- | :--- | ---: | ---: | ---: |
+| tar | per-member checksum + zero-check + octal + fill, per-block zeroing | 4,010,495 | 2,252,377 | **-43.8%** |
+| bsort | `cmp` + `qsort` over 256 bounded lines | 12,424,794 | 12,424,794 | 0% |
+| rgrep | `regexec` (`REG_NOSUB`) + fixed scan over 24 lines | 22,945,036 | 22,945,036 | 0% |
+| awk | `dosplit` (default + comma FS) + `str2num`/`looksnum` | 1,901,504 | 1,901,504 | 0% |
+
+Symbol profiles (`a2emu65 --profile` JSON aggregated by ELF range):
+tar `header_checksum` 65%, `is_zero_block` 15%, per-block `memset` 15%;
+bsort `memcmp` 28%, `cmp` 23%, qsort-in-`main` 42%; rgrep
+`addthread_nosub` 51%, regexec-in-`main` 38%; awk `dosplit` 46%,
+`memcpy` 46% (the per-record copy `setrec` also does).
+
+**Retained (tar).** Three changes, host-differential tested by
+`scripts/test-tar-equivalence.sh` (base vs new gcc builds on one fixture
+tree; archives, `-t`/`-t -v` listings and extracted trees byte-identical,
+plus a Python oracle re-deriving every ustar checksum):
+1. `header_checksum` sums even/odd bytes into two 16-bit accumulators
+   (max 256x255 = 65,280 fits) and fixes up the width-8 checksum field
+   once, instead of a 32-bit accumulator with a per-byte range branch.
+2. `is_zero_block` ORs four bytes per branch instead of one.
+3. The data loop zeroes only the short tail of the last block
+   (`zero_tail`) instead of `memset`-ing all 512 bytes before every read.
+
+**Rejected (bsort).** An in-place byte loop in `cmp` was 60% slower —
+LLVM-MOS's hand-written ZP `memcmp` beats C codegen here. A first-byte
+fast path before `memcmp` saved only 6.3% (below the 15% bar; qsort's
+correlated comparisons tie more often than random data). A Shell sort
+over Knuth gaps replacing qsort (inline `cmp`, no function pointer) was
+57% slower: the 16-bit index/pointer arithmetic in the C inner loop
+costs more than qsort's call overhead. **Rejected (awk).** A 256-byte
+`sp_tab` lookup for the default-FS scan was 6.4% slower than the three
+compares. All reverted; no bsort/awk production bytes changed.
+
 These numbers are **HOST** (`a2emu65` fixtures and the sequential gates).
 The card itself is **MAME-qualified (EMU)**: A2-1069 ran three boots
 (64-bank split smoke, `--netgw` network, `--slip`) and passed **163/163
