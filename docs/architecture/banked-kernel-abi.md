@@ -2,10 +2,32 @@
 
 Applies to the direct build with kernel patches 0014 (LSEG2) and 0015 (socket descriptors).
 Use the generated MAUXPLAY.SYSTEM_Output.txt, direct.map and loaded bytes
-together. The older symbolic bank numbers in the kernel are reversed
-relative to the hardware. Here **Bank 2** always means $C083, bit 7 of
-RDLCBNK2 ($C011) set, called LCBANK1_RAM in the kernel. **Bank 1**
-means $C08B, bit 7 clear, called LCBANK2_RAM.
+together.
+
+## Bank naming: Apple hardware vs the kernel symbols
+
+The kernel's older symbolic bank numbers are **reversed** relative to Apple
+hardware (maux's `docs/KSEG.md` F2 documents the same inversion). Read every
+bank claim against this table:
+
+| Apple hardware | Softswitch | RDLCBNK2 ($C011) bit 7 | Kernel symbol | Direct-build contents |
+|---|---|---|---|---|
+| **Bank 1** | $C08B (read RAM + write enable) | 0 | `LCBANK2_RAM` | **free** ($D000-$DFFF; nothing staged) |
+| **Bank 2** | $C083 (read RAM + write enable) | 1 | `LCBANK1_RAM` | LSEG2 $D000-$D3FF, KSEG $D400-$DFFF |
+
+$C082 selects ROM, write-protected, bank 2. The A2-1077 bank-bit probe
+(a2emu65) and the A2FPGA IIgs MMU model agree with this table. The direct
+steady state selects **Bank 1** (`timer.s` `TMR_OWN_03FE`), and the kernel's
+`KSEG_CALL` selects Bank 2 for KSEG/LSEG2; the direct IRQ path never
+selects a bank.
+
+**Apple Bank 1 is the direct build's free expansion reserve.** A2-1077
+audited it (Phase-0 GO): with 15-byte flat stubs that keep the current
+symbol addresses, **≈2,387 B** of cold flat code (dead `procdev`/`procbye`
+plus `procfork`/`procpool`/`procsig2`/`procmli2`/`PSTAT`/`procsig`) is
+net-reclaimable. The prerequisites are an a2boot stage-2 Bank-1 load
+record (A2K1 has no `lcb1:` record today) and a `B1_CALL` byte gate; the
+audit summary is in the [optimization playbook](maux-optimization-playbook.md).
 
 ## Placement and minimum spare bytes
 
