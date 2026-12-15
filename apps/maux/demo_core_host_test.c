@@ -126,7 +126,7 @@ static void test_httpd(void)
     check(!!strstr(buf, "apple2e") && !!strstr(buf, "uptime 2 s") && !!strstr(buf, "2 processes"),
           "httpd: the index shows the host, uptime and processes");
     check(!!strstr(buf, "60 used, 3 free of 63"), "httpd: the index bank line");
-    check(!!strstr(buf, "href=\"/metrics\""), "httpd: the index links to /metrics");
+    check(!!strstr(buf, "<a href=/metrics>"), "httpd: the index links to /metrics");
     check(!!strstr(buf, "disk reads 7") && strstr(buf, "pipe writes 10"),
           "httpd: the index counters");
 }
