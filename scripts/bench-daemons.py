@@ -20,6 +20,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+BASE = "03b763c61e296c1c0bdcaf346f2db3704a5382a5"   # A2-1083 branch base (a2-1065)
 CC = ROOT / "toolchains/.install/llvm-mos-repaired/bin/mos-sim-clang"
 SIM = ROOT / "toolchains/.install/llvm-mos-repaired/bin/mos-sim"
 WORK = ROOT / "build/daemon-bench"
@@ -193,7 +194,7 @@ def extract_gopher(src: str) -> str:
 
 def gopher_variant(tag: str) -> dict:
     if tag == "before":
-        src = subprocess.check_output(["git", "show", "HEAD:apps/maux/gopherd.c"],
+        src = subprocess.check_output(["git", "show", f"{BASE}:apps/maux/gopherd.c"],
                                       cwd=ROOT, text=True)
     else:
         src = (ROOT / "apps/maux/gopherd.c").read_text()
@@ -288,7 +289,7 @@ int main(void)
 
 
 def verify_go_u() -> bool:
-    before = subprocess.check_output(["git", "show", "HEAD:apps/maux/gopherd.c"],
+    before = subprocess.check_output(["git", "show", f"{BASE}:apps/maux/gopherd.c"],
                                      cwd=ROOT, text=True)
     after = (ROOT / "apps/maux/gopherd.c").read_text()
     cfile = WORK / "go_u-verify.c"
@@ -486,7 +487,7 @@ def extract_inetd_blocks(src: str):
 
 def inetd_variant(tag: str):
     if tag == "before":
-        src = subprocess.check_output(["git", "show", "HEAD:apps/maux/inetd.c"],
+        src = subprocess.check_output(["git", "show", f"{BASE}:apps/maux/inetd.c"],
                                       cwd=ROOT, text=True)
     else:
         src = (ROOT / "apps/maux/inetd.c").read_text()
