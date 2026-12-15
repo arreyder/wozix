@@ -14,7 +14,8 @@
 //! ```
 
 use a2_ephyra_adapter::bank1::run_b1;
-use a2_ephyra_adapter::case::{B1Case, CopyCase, DiffCase, Direction, ProcCase, copy_gen};
+use a2_ephyra_adapter::case::{B1Case, CopyCase, DiffCase, Direction, ProcCase, VfsCase, copy_gen};
+use a2_ephyra_adapter::vfs::run_vfs;
 use a2_ephyra_adapter::proc::run_proc;
 use a2_ephyra_adapter::diff::run_diff;
 use a2_ephyra_adapter::driver::run_case;
@@ -40,6 +41,8 @@ fn main() {
         "diffreplay" => cmd_diff(&args, true),
         "proccase" => cmd_proc(&args, false),
         "propreplay" => cmd_proc(&args, true),
+        "vfscase" => cmd_vfs(&args, false),
+        "vfsreplay" => cmd_vfs(&args, true),
         other => {
             eprintln!("unknown command {other:?} (expected run|replay|case)");
             2
@@ -355,6 +358,63 @@ fn cmd_proc(args: &[String], replay: bool) -> i32 {
             }
             _ => {
                 eprintln!("proc replay divergence");
+                1
+            }
+        },
+    }
+}
+
+fn cmd_vfs(args: &[String], replay: bool) -> i32 {
+    let Some(path) = args.get(1) else {
+        eprintln!("usage: a2-ephyra vfscase <case.json> [--mutate]");
+        return 2;
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("read {path}: {e}");
+            return 2;
+        }
+    };
+    let case: VfsCase = match serde_json::from_str(&text) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("parse {path}: {e}");
+            return 2;
+        }
+    };
+    let mutate = args.iter().any(|a| a == "--mutate");
+    let one = |case: &VfsCase| match run_vfs(case, mutate) {
+        Ok(res) => {
+            let mut v = serde_json::to_value(&res).expect("vfs result serializes");
+            v["case"] = serde_json::to_value(case).expect("vfs case serializes");
+            v["mutated"] = serde_json::Value::Bool(mutate);
+            v["artifacts"] = serde_json::to_value(a2_ephyra_adapter::vfs::vfs_artifact_map())
+                .expect("artifact map serializes");
+            println!("{v}");
+            Some(res)
+        }
+        Err(e) => {
+            eprintln!("driver error: {e}");
+            None
+        }
+    };
+    match one(&case) {
+        None => 1,
+        Some(first) if !replay => {
+            if first.passed { 0 } else { 1 }
+        }
+        Some(first) => match one(&case) {
+            Some(second)
+                if second.passed == first.passed
+                    && second.failure_signature == first.failure_signature
+                    && second.op_rcs == first.op_rcs
+                    && second.tree_hash == first.tree_hash =>
+            {
+                0
+            }
+            _ => {
+                eprintln!("vfs replay divergence");
                 1
             }
         },

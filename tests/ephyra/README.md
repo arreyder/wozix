@@ -1,4 +1,4 @@
-# tests/ephyra — ROCK-P1a/P1b/P2a/P2b adapter (opt-in, HOST-only)
+# tests/ephyra — ROCK-P1a/P1b/P2a/P2b/P2c adapter (opt-in, HOST-only)
 
 Isolated Ephyra workspace driving the deterministic `a2emu65` simulator over
 COPYIN/COPYOUT + LSEG2/LC-bank cases. This directory is **not** referenced by
@@ -40,6 +40,8 @@ CARGO_BUILD_JOBS=6 cargo run -- diffcase <diffcase.json> [--mutate]  # {"data":[
 CARGO_BUILD_JOBS=6 cargo run -- diffreplay <diffcase.json> [--mutate] # two identical differential runs or exit 1
 CARGO_BUILD_JOBS=6 cargo run -- proccase <proccase.json> [--mutate]  # #10 FD sequence case (A2-1094)
 CARGO_BUILD_JOBS=6 cargo run -- propreplay <proccase.json> [--mutate] # two identical FD sequence runs or exit 1
+CARGO_BUILD_JOBS=6 cargo run -- vfscase <vfscase.json> [--mutate]  # #9 Minix VFS case (A2-1095)
+CARGO_BUILD_JOBS=6 cargo run -- vfsreplay <vfscase.json> [--mutate] # two identical VFS runs or exit 1
 ```
 
 Run `cargo test` under a hard memory cap, e.g. `ulimit -v 4194304`
@@ -97,3 +99,14 @@ Knobs: `A2E_TIMEOUT_MS` (per-case driver timeout, default 2000), `A2_ROOT`
   control clobbers `B1_CALL`'s bank-2 restore in a temp kernel copy;
   it must fail `proc:bank_restore` only, shrink to one bank2 op,
   replay byte-identically, and pass unmutated.
+- VFS slice (`tests/vfs_slice.rs`, ROCK-P2c `#9`): generated
+  create/mkdir/write/truncate/unlink/rmdir/rename sequences against
+  the production `minix_rw` core (host-gcc build) over a temp
+  `mkfs.minix -2` image, with a sync-per-op crash cut (abrupt exit,
+  prefix-state check, fresh-mount continue). Invariants come from an
+  independent Rust image parser (imap/zmap vs reachable set, double
+  zones, nlinks, exact tree/contents) plus `fsck.minix -f`.
+  Mutation control flips one zmap bit in the temp final image; it
+  must fail `vfs:zmap_inconsistent` only, shrink to <=1 op, replay
+  byte-identically, and pass unmutated. `A2E_DEBUG=1` dumps checker
+  walk state.

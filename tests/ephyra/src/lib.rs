@@ -9,3 +9,4 @@ pub mod diff;
 pub mod driver;
 pub mod oracle;
 pub mod proc;
+pub mod vfs;

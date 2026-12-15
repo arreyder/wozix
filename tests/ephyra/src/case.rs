@@ -598,3 +598,471 @@ pub fn data_bytes(seed: u32, n: usize) -> Vec<u8> {
     }
     out
 }
+
+/// One Minix VFS op (A2-1095, ROCK-P2c `#9`). Paths are absolute;
+/// `data` is used by Write, `size` by Truncate, `path2` by Rename.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VfsKind {
+    Create,
+    Mkdir,
+    Write,
+    Truncate,
+    Unlink,
+    Rmdir,
+    Rename,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VfsOp {
+    pub kind: VfsKind,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub path2: String,
+    #[serde(default)]
+    pub offset: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub data: Vec<u8>,
+    #[serde(default)]
+    pub size: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VfsNode {
+    Dir,
+    File(Vec<u8>),
+}
+
+/// Rust reference model of the production `minix_rw.c` semantics.
+/// Paths are full ("a" is "/a"); the root "/" always exists as a dir.
+#[derive(Clone, Debug, Default)]
+pub struct VfsModel {
+    pub tree: std::collections::BTreeMap<String, VfsNode>,
+}
+
+pub const MX_ENOENT: i32 = -2;
+pub const MX_EEXIST: i32 = -17;
+pub const MX_ENOTDIR: i32 = -20;
+pub const MX_EISDIR: i32 = -21;
+pub const MX_EINVAL: i32 = -22;
+pub const MX_ENOTEMPTY: i32 = -39;
+
+impl VfsModel {
+    pub(crate) fn node(&self, path: &str) -> Option<&VfsNode> {
+        if path == "/" {
+            return Some(&VfsNode::Dir);
+        }
+        self.tree.get(path)
+    }
+    fn is_dir(&self, path: &str) -> bool {
+        matches!(self.node(path), Some(VfsNode::Dir))
+    }
+    /// Split into (parent, name); None if name invalid (>30 or empty).
+    fn split(path: &str) -> Result<(String, String), i32> {
+        if path == "/" {
+            return Err(MX_EINVAL);
+        }
+        match path.rfind('/') {
+            Some(0) => {
+                let name = &path[1..];
+                if name.is_empty() || name.len() > 30 || name.contains('/') {
+                    return Err(MX_EINVAL);
+                }
+                Ok(("/".to_string(), name.to_string()))
+            }
+            Some(i) => {
+                let name = &path[i + 1..];
+                if name.is_empty() || name.len() > 30 {
+                    return Err(MX_EINVAL);
+                }
+                Ok((path[..i].to_string(), name.to_string()))
+            }
+            None => Err(MX_EINVAL),
+        }
+    }
+    /// Lookup a parent path for create-like ops: walk components of
+    /// `parent`; missing -> ENOENT, file intermediate -> ENOTDIR.
+    fn lookup_dir(&self, parent: &str) -> Result<(), i32> {
+        if parent == "/" {
+            return Ok(());
+        }
+        let mut cur = String::new();
+        for comp in parent.split('/').filter(|c| !c.is_empty()) {
+            cur.push('/');
+            cur.push_str(comp);
+            match self.node(&cur) {
+                None => return Err(MX_ENOENT),
+                Some(VfsNode::File(_)) => return Err(MX_ENOTDIR),
+                Some(VfsNode::Dir) => {}
+            }
+        }
+        Ok(())
+    }
+    fn lookup_full(&self, path: &str) -> Result<(), i32> {
+        if path == "/" {
+            return Ok(());
+        }
+        // Walk all but last as dirs, then existence of last.
+        let parent = path.rsplit_once('/').map(|(p, _)| if p.is_empty() { "/" } else { p }).unwrap_or("/");
+        self.lookup_dir(parent)?;
+        if self.node(path).is_none() {
+            return Err(MX_ENOENT);
+        }
+        Ok(())
+    }
+
+    /// Apply one op; returns the production-style rc (0 / bytes for
+    /// Write / negative MX_E*). Mutates the model on success.
+    pub fn apply(&mut self, op: &VfsOp) -> i32 {
+        match op.kind {
+            VfsKind::Create | VfsKind::Mkdir => {
+                let (parent, _) = match Self::split(&op.path) {
+                    Ok(x) => x,
+                    Err(e) => return e,
+                };
+                if let Err(e) = self.lookup_dir(&parent) {
+                    return e;
+                }
+                if self.node(&op.path).is_some() {
+                    return MX_EEXIST;
+                }
+                self.tree.insert(
+                    op.path.clone(),
+                    if op.kind == VfsKind::Create { VfsNode::File(vec![]) } else { VfsNode::Dir },
+                );
+                0
+            }
+            VfsKind::Write => {
+                if let Err(e) = self.lookup_full(&op.path) {
+                    return e;
+                }
+                match self.tree.get_mut(&op.path) {
+                    Some(VfsNode::Dir) => MX_EISDIR,
+                    Some(VfsNode::File(data)) => {
+                        let end = op.offset as usize + op.data.len();
+                        if data.len() < end {
+                            data.resize(end, 0);
+                        }
+                        data[op.offset as usize..end].copy_from_slice(&op.data);
+                        op.data.len() as i32
+                    }
+                    None => MX_ENOENT,
+                }
+            }
+            VfsKind::Truncate => {
+                if let Err(e) = self.lookup_full(&op.path) {
+                    return e;
+                }
+                match self.tree.get_mut(&op.path) {
+                    Some(VfsNode::Dir) => MX_EISDIR,
+                    Some(VfsNode::File(data)) => {
+                        data.resize(op.size as usize, 0);
+                        0
+                    }
+                    None => MX_ENOENT,
+                }
+            }
+            VfsKind::Unlink => {
+                let (parent, _) = match Self::split(&op.path) {
+                    Ok(x) => x,
+                    Err(e) => return e,
+                };
+                if let Err(e) = self.lookup_dir(&parent) {
+                    return e;
+                }
+                match self.node(&op.path) {
+                    None => MX_ENOENT,
+                    Some(VfsNode::Dir) => MX_EISDIR,
+                    Some(VfsNode::File(_)) => {
+                        self.tree.remove(&op.path);
+                        0
+                    }
+                }
+            }
+            VfsKind::Rmdir => {
+                if op.path == "/" {
+                    return MX_EINVAL;
+                }
+                if let Err(e) = self.lookup_full(&op.path) {
+                    return e;
+                }
+                if !self.is_dir(&op.path) {
+                    return MX_ENOTDIR;
+                }
+                let prefix = format!("{}/", op.path);
+                if self.tree.keys().any(|k| k.starts_with(&prefix)) {
+                    return MX_ENOTEMPTY;
+                }
+                self.tree.remove(&op.path);
+                0
+            }
+            VfsKind::Rename => {
+                let (oparent, _) = match Self::split(&op.path) {
+                    Ok(x) => x,
+                    Err(e) => return e,
+                };
+                let (nparent, _) = match Self::split(&op.path2) {
+                    Ok(x) => x,
+                    Err(e) => return e,
+                };
+                if let Err(e) = self.lookup_dir(&oparent) {
+                    return e;
+                }
+                if let Err(e) = self.lookup_dir(&nparent) {
+                    return e;
+                }
+                if oparent != nparent {
+                    return MX_EINVAL;
+                }
+                if !self.is_dir(&oparent) {
+                    return MX_ENOTDIR;
+                }
+                if self.node(&op.path2).is_some() {
+                    return MX_EEXIST;
+                }
+                if self.node(&op.path).is_none() {
+                    return MX_ENOENT;
+                }
+                // Re-key the node and any subtree (dir rename).
+                let old_prefix = format!("{}/", op.path);
+                let moves: Vec<(String, String)> = self
+                    .tree
+                    .keys()
+                    .filter(|k| k.as_str() == op.path.as_str() || k.starts_with(&old_prefix))
+                    .map(|k| (k.clone(), format!("{}{}", op.path2, &k[op.path.len()..])))
+                    .collect();
+                let mut taken: Vec<(String, VfsNode)> = moves
+                    .iter()
+                    .map(|(o, _)| (o.clone(), self.tree.remove(o).unwrap()))
+                    .collect();
+                for (o, n) in moves {
+                    let v = taken.iter().find(|(k, _)| *k == o).unwrap().1.clone();
+                    let _ = &v;
+                    self.tree.insert(n, v);
+                }
+                0
+            }
+        }
+    }
+}
+
+/// VFS property case: op sequence + optional crash-cut point
+/// (apply `cut` ops, sync-per-op durable, abrupt exit, verify prefix
+/// state, then continue with the rest on a fresh mount).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VfsCase {
+    pub ops: Vec<VfsOp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut: Option<usize>,
+}
+
+pub const VFS_MAX_OPS: usize = 14;
+
+impl VfsCase {
+    pub fn in_support(&self) -> bool {
+        self.ops.len() <= VFS_MAX_OPS
+            && self.cut.map_or(true, |c| c <= self.ops.len())
+            && self.ops.iter().all(|op| op.path.len() <= 40 && op.path2.len() <= 40)
+    }
+    pub fn size(&self) -> u64 {
+        let f = |op: &VfsOp| -> u64 {
+            op.data.len() as u64 * 4
+                + (op.offset / 64) as u64
+                + (op.size / 64) as u64
+                + if op.path == "/a" { 0 } else { 8 }
+        };
+        self.ops.len() as u64 * 10000 + self.ops.iter().map(f).sum::<u64>()
+            + if self.cut.is_some() { 500 } else { 0 }
+    }
+    pub fn model(&self) -> VfsModel {
+        let mut m = VfsModel::default();
+        for op in &self.ops {
+            m.apply(op);
+        }
+        m
+    }
+    pub fn model_prefix(&self, n: usize) -> VfsModel {
+        let mut m = VfsModel::default();
+        for op in &self.ops[..n.min(self.ops.len())] {
+            m.apply(op);
+        }
+        m
+    }
+    pub fn expected_rcs(&self) -> Vec<i32> {
+        let mut m = VfsModel::default();
+        self.ops.iter().map(|op| m.apply(op)).collect()
+    }
+}
+
+const VFS_NAMES: &[&str] = &["a", "b", "c", "dd", "longname01"];
+const VFS_DIRS: &[&str] = &["", "d1", "d2"];
+
+fn gen_vfs_path(g: &mut Source) -> String {
+    let dir = g.pick(VFS_DIRS);
+    let name = if g.bool_with(0.04) {
+        "x".repeat(31) // over-long name: EINVAL path
+    } else {
+        g.pick(VFS_NAMES).to_string()
+    };
+    if dir.is_empty() {
+        format!("/{name}")
+    } else {
+        format!("/{dir}/{name}")
+    }
+}
+
+fn gen_vfs_op(g: &mut Source) -> VfsOp {
+    let kind = match g.int(0u8..=6) {
+        0 => VfsKind::Create,
+        1 => VfsKind::Mkdir,
+        2 => VfsKind::Write,
+        3 => VfsKind::Truncate,
+        4 => VfsKind::Unlink,
+        5 => VfsKind::Rmdir,
+        _ => VfsKind::Rename,
+    };
+    let path = gen_vfs_path(g);
+    let mut op = VfsOp { kind, path, path2: String::new(), offset: 0, data: vec![], size: 0 };
+    match kind {
+        VfsKind::Write => {
+            op.offset = if g.bool_with(0.5) { 0 } else { g.int(0u32..=4096) };
+            let len = if g.bool_with(0.4) {
+                *g.pick(&[0usize, 1, 5, 100, 1024, 2048])
+            } else {
+                g.int(0usize..=512)
+            };
+            op.data = (0..len).map(|_| g.int(0u8..=255)).collect();
+        }
+        VfsKind::Truncate => {
+            op.size = if g.bool_with(0.4) {
+                *g.pick(&[0u32, 1, 100, 1024, 4096])
+            } else {
+                g.int(0u32..=4096)
+            };
+        }
+        VfsKind::Rename => {
+            // Same-parent rename target (cross-dir EINVAL is in the model
+            // via parent compare; generate it occasionally).
+            let parent = match op.path.rfind('/') {
+                Some(0) | None => "".to_string(),
+                Some(i) => op.path[..i].to_string(),
+            };
+            let other_dir = if g.bool_with(0.7) { parent.clone() } else { format!("/{}", g.pick(VFS_DIRS)) };
+            let name = g.pick(VFS_NAMES);
+            op.path2 = if other_dir.is_empty() || other_dir == "/" {
+                format!("/{name}")
+            } else {
+                format!("{other_dir}/{name}")
+            };
+        }
+        _ => {}
+    }
+    op
+}
+
+fn gen_vfs(g: &mut Source) -> VfsCase {
+    let n = if g.bool_with(0.3) {
+        *g.pick(&[0usize, 1, 2, 3, 5, 8, 14])
+    } else {
+        g.int(0usize..=VFS_MAX_OPS)
+    };
+    let ops = (0..n).map(|_| gen_vfs_op(g)).collect::<Vec<_>>();
+    let cut = if g.bool_with(0.5) && n > 0 {
+        Some(g.int(0usize..=n))
+    } else {
+        None
+    };
+    VfsCase { ops, cut }
+}
+
+/// One-step shrinker only (see `shrink_case`): single-op removals and
+/// single-field simplifications toward the minimal op.
+fn shrink_vfs(c: &VfsCase, visitor: &mut dyn FnMut(VfsCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: VfsCase, visitor: &mut dyn FnMut(VfsCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    // Removing an op before the cut shifts the cut; that is fine (the
+    // cut index is clamped by in_support/model_prefix).
+    for i in 0..c.ops.len() {
+        let mut ops = c.ops.clone();
+        ops.remove(i);
+        let cut = c.cut.map(|x| x.min(ops.len()));
+        try_visit(VfsCase { ops, cut }, visitor)?;
+    }
+    for i in 0..c.ops.len() {
+        let simp = |mut ops: Vec<VfsOp>| {
+            let op = &mut ops[i];
+            VfsCase { ops, ..c.clone() }
+        };
+        let mut v = c.ops.clone();
+        if v[i].path != "/a" {
+            v[i].path = "/a".into();
+            try_visit(simp(v.clone()), visitor)?;
+        }
+        let mut v = c.ops.clone();
+        if v[i].offset != 0 {
+            v[i].offset = 0;
+            try_visit(simp(v.clone()), visitor)?;
+        }
+        let mut v = c.ops.clone();
+        if !v[i].data.is_empty() {
+            v[i].data.clear();
+            try_visit(simp(v.clone()), visitor)?;
+        }
+        let mut v = c.ops.clone();
+        if v[i].size != 0 {
+            v[i].size = 0;
+            try_visit(simp(v.clone()), visitor)?;
+        }
+        let mut v = c.ops.clone();
+        if !v[i].path2.is_empty() && v[i].path2 != "/b" {
+            v[i].path2 = "/b".into();
+            try_visit(simp(v), visitor)?;
+        }
+    }
+    if c.cut.is_some() {
+        try_visit(VfsCase { cut: None, ..c.clone() }, visitor)?;
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_vfs(c: &VfsCase, g: &mut Source) -> VfsCase {
+    let mut m = c.clone();
+    match g.int(0u8..=3) {
+        0 if !m.ops.is_empty() => {
+            let i = g.int(0usize..m.ops.len());
+            m.ops[i] = gen_vfs_op(g);
+        }
+        1 => {
+            if m.ops.len() < VFS_MAX_OPS {
+                let at = g.int(0usize..=m.ops.len());
+                m.ops.insert(at, gen_vfs_op(g));
+            }
+        }
+        2 => {
+            if m.ops.len() > 1 {
+                let i = g.int(0usize..m.ops.len());
+                m.ops.remove(i);
+            }
+        }
+        _ => {
+            m.cut = if g.bool() && !m.ops.is_empty() {
+                Some(g.int(0usize..=m.ops.len()))
+            } else {
+                None
+            };
+        }
+    }
+    if let Some(c) = m.cut {
+        m.cut = Some(c.min(m.ops.len()));
+    }
+    m
+}
+
+/// Generator for the VFS slice, shrinker/mutator attached.
+pub fn vfs_gen() -> impl ephyra::Gen<Value = VfsCase> {
+    gen_vfs.with_shrink(shrink_vfs).with_mutate(mutate_vfs).boxed()
+}

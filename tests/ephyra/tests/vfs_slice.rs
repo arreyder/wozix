@@ -1,0 +1,164 @@
+//! A2-1095: ROCK-P2c `#9` Minix VFS + simulated-crash slice — generated
+//! create/mkdir/write/truncate/unlink/rmdir/rename sequences against the
+//! production `minix_rw` core (host-gcc build) over a temp
+//! `mkfs.minix -2` image, with a sync-per-op crash cut, an independent
+//! Rust image invariant checker, and `fsck.minix -f -n`.
+//! Mutation control: flip one zmap bit in the temp final image.
+
+use a2_ephyra_adapter::case::{VfsCase, VfsKind, VfsOp, vfs_gen};
+use a2_ephyra_adapter::oracle::assert_vfs_case;
+use a2_ephyra_adapter::vfs::{run_vfs, vfs_artifact_map};
+use ephyra::{Config, Gen as _, check, check_mutator, check_shrinker};
+use std::time::Duration;
+
+fn op(kind: VfsKind, path: &str) -> VfsOp {
+    VfsOp { kind, path: path.into(), path2: String::new(), offset: 0, data: vec![], size: 0 }
+}
+
+fn fixed_case() -> VfsCase {
+    let mut w = op(VfsKind::Write, "/d1/a");
+    w.offset = 0;
+    w.data = b"123456789".to_vec();
+    let mut w2 = op(VfsKind::Write, "/a");
+    w2.offset = 3;
+    w2.data = b"XY".to_vec();
+    let mut rn = op(VfsKind::Rename, "/a");
+    rn.path2 = "/b".into();
+    VfsCase {
+        ops: vec![
+            op(VfsKind::Mkdir, "/d1"),
+            op(VfsKind::Create, "/a"),
+            op(VfsKind::Create, "/d1/a"),
+            w,
+            w2,
+            rn,
+            op(VfsKind::Truncate, "/b"),
+        ],
+        cut: Some(4),
+    }
+}
+
+#[test]
+fn vfs_artifacts_resolve() {
+    let m = vfs_artifact_map();
+    assert!(m.contains_key("vfs_harness"), "gcc harness build must resolve: {m:?}");
+    assert!(m.contains_key("vfs_template"), "mkfs.minix template must build: {m:?}");
+}
+
+#[test]
+fn vfs_shrink_candidates_are_bounded_and_smaller() {
+    let case = VfsCase {
+        ops: (0..14)
+            .map(|i| {
+                let mut o = op(VfsKind::Write, "/a");
+                o.offset = 100 + i;
+                o.data = vec![7; 50];
+                o
+            })
+            .collect(),
+        cut: Some(7),
+    };
+    let cands = vfs_gen().shrink_candidates(&case);
+    assert!(!cands.is_empty() && cands.len() <= 80, "candidate count {} must be bounded", cands.len());
+    for c in &cands {
+        assert!(c.size() < case.size(), "candidate not smaller");
+        assert!(c.in_support(), "candidate out of support");
+    }
+}
+
+#[test]
+fn vfs_shrinker_and_mutator_verified() {
+    let config = Config::default()
+        .seed(0xA2109B)
+        .tests(150)
+        .budget(Duration::from_secs(120))
+        .no_regressions();
+    let shrunk = check_shrinker(
+        &config.clone().name("vfs_shrink"),
+        vfs_gen(),
+        |c: &VfsCase| c.in_support(),
+        |c: &VfsCase| c.size(),
+    );
+    assert!(shrunk.passed(), "check_shrinker failed:\n{shrunk}");
+    let mutated = check_mutator(
+        &config.clone().name("vfs_mutate"),
+        vfs_gen(),
+        |c: &VfsCase| c.in_support(),
+    );
+    assert!(mutated.passed(), "check_mutator failed:\n{mutated}");
+}
+
+#[test]
+fn vfs_property() {
+    let config = Config::default()
+        .name("minix_vfs_sequences")
+        .seed(0xA2109C)
+        .tests(25)
+        .budget(Duration::from_secs(600))
+        .timeout(Duration::from_secs(900))
+        .no_regressions();
+    let report = check(&config, vfs_gen(), |case: VfsCase| {
+        assert_vfs_case(&case, false);
+    });
+    assert!(report.passed(), "VFS property failed:\n{report}");
+}
+
+#[test]
+fn vfs_fixed_case_with_crash_cut() {
+    let case = fixed_case();
+    let r = run_vfs(&case, false).expect("fixed vfs run");
+    assert!(r.passed, "fixed case must pass: {r:?}");
+    assert_eq!(r.op_rcs, vec![0, 0, 0, 9, 2, 0, 0]);
+}
+
+/// Mandatory negative control: flipped zmap bit must fail
+/// `vfs:zmap_inconsistent`, reproduce 2x byte-identically (rcs,
+/// signature, tree hash), shrink to <=1 op, pass unmutated same case.
+#[test]
+fn vfs_mutation_negative_control() {
+    let case = fixed_case();
+
+    let clean = run_vfs(&case, false).expect("clean vfs run");
+    assert!(clean.passed, "unmutated case must pass: {clean:?}");
+
+    let mutated = run_vfs(&case, true).expect("mutated vfs run");
+    assert!(!mutated.passed, "mutated case must fail");
+    assert_eq!(
+        mutated.failure_signature.as_deref(),
+        Some("vfs:zmap_inconsistent"),
+        "mutated signature: {mutated:?}"
+    );
+    assert!(mutated.checks.op_rcs_ok, "mutation is post-run; op rcs must still match: {mutated:?}");
+
+    let replay1 = run_vfs(&case, true).expect("replay 1");
+    let replay2 = run_vfs(&case, true).expect("replay 2");
+    assert_eq!(replay1.failure_signature, mutated.failure_signature);
+    assert_eq!(replay1.failure_signature, replay2.failure_signature);
+    assert_eq!(replay1.op_rcs, replay2.op_rcs);
+    assert_eq!(replay1.tree_hash, replay2.tree_hash);
+
+    let config = Config::default()
+        .name("vfs_mutation_control")
+        .seed(0xA2109D)
+        .tests(20)
+        .budget(Duration::from_secs(600))
+        .timeout(Duration::from_secs(900))
+        .failures(2)
+        .no_regressions();
+    let report = check(&config, vfs_gen(), |c: VfsCase| {
+        let res = run_vfs(&c, true).expect("driver run");
+        if !res.passed {
+            assert_vfs_case(&c, true);
+        }
+    });
+    assert!(!report.passed(), "mutated search must fail");
+    let failure = report.failure.as_ref().expect("search must report a failure");
+    let debug = failure.counterexample().debug.clone();
+    let n_ops = debug.matches("kind:").count();
+    assert!(n_ops <= 1, "shrunk counterexample must have <=1 op, got {n_ops}: {debug}");
+    let signatures: Vec<&str> = report.failures.iter().map(|f| f.signature.as_str()).collect();
+    assert!(
+        signatures.contains(&"vfs:zmap_inconsistent"),
+        "expected vfs:zmap_inconsistent signature, got {signatures:?} (report: {report})"
+    );
+}

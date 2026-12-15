@@ -151,3 +151,17 @@ pub fn assert_proc_case(case: &crate::case::ProcCase, mutate: bool) {
         "a2emu65 did not halt at the halt pc",
     );
 }
+
+/// VFS slice oracle (A2-1095): per-op rc's first (in sequence order via
+/// the driver checks), then image invariants in checker order.
+pub fn assert_vfs_case(case: &crate::case::VfsCase, mutate: bool) {
+    let r = crate::vfs::run_vfs(case, mutate).expect("vfs harness run");
+    require(r.checks.op_rcs_ok, "vfs:op_rc", "op return codes != model");
+    require(r.checks.cut_state_ok, "vfs:cut_state", "crash-cut prefix state != model prefix");
+    require(r.checks.imap_ok, "vfs:imap_inconsistent", "imap bits != reachable inodes");
+    require(r.checks.zmap_ok, "vfs:zmap_inconsistent", "zmap bits != referenced zones (or double-allocated)");
+    require(r.checks.link_counts_ok, "vfs:link_count", "inode nlinks != dir entry counts");
+    require(r.checks.dir_entries_ok, "vfs:dir_entry", "image tree != model tree");
+    require(r.checks.contents_ok, "vfs:contents", "file contents != model");
+    require(r.checks.fsck_ok, "vfs:fsck", "fsck.minix -f -n failed");
+}
