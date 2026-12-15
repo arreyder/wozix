@@ -17,6 +17,7 @@ use crate::case::{
     CExpr, CStmt,
     CompCase, PerfCase, PkgCase, ProcCase, RamworksCase, RunlevelCase, SchedCase, SscCase, Seg, VfsCase, VfsKind, Zx02End, Zx02Plan, Zx02Tok, b1_edge_gen, b1_gen, b1c_gen, copy_edge_gen, copy_gen, diff_gen, doas_gen, kstat_gen, kstat_mask_gen, net_gen, perf_gen, pkg_gen, comp_gen, ramworks_gen, runlevel_gen, sched_gen, ssc_gen, zx02_gen,
     proc_gen, vfs_gen,
+    MshCase, MshRedir, NfsCase, NfsOp, NfsReply, msh_redir_gen, nfscp_xdr_gen,
 };
 use crate::guest::{self, CaptureSummary};
 use crate::ticket::FailureRecord;
@@ -1690,12 +1691,27 @@ pub fn find_failure(slice: &str, seeds: &[u64], cases: u64, mutate: bool) -> Opt
                 .rev()
                 .find(|(d, ..)| Some(d.as_str()) == debug.as_deref())
                 .or_else(|| captured.last());
-            pick.map(|(d, case, sig, rep)| FailureRecord {
-                signature: sig.clone(),
-                seed: failing_seed,
-                shrunk_case: case.clone(),
-                shrunk_debug: d.clone(),
-                replay_identical: *rep,
+            pick.map(|(d, case, sig, _rep)| {
+                // Recompute the 2x replay status on the delivered case: the
+                // capture-budget shortcut above only covers the first 8
+                // failures, and the picked counterexample may be a later one.
+                let replay_identical = serde_json::from_value::<$ty>(case.clone())
+                    .ok()
+                    .map(|c: $ty| {
+                        let a = $run(&c, mutate)
+                            .map(|x| (x.passed, x.failure_signature.clone()));
+                        let b = $run(&c, mutate)
+                            .map(|x| (x.passed, x.failure_signature.clone()));
+                        matches!((&a, &b), (Ok(x), Ok(y)) if x == y)
+                    })
+                    .unwrap_or(false);
+                FailureRecord {
+                    signature: sig.clone(),
+                    seed: failing_seed,
+                    shrunk_case: case.clone(),
+                    shrunk_debug: d.clone(),
+                    replay_identical,
+                }
             })
         }};
     }
@@ -1716,6 +1732,8 @@ pub fn find_failure(slice: &str, seeds: &[u64], cases: u64, mutate: bool) -> Opt
         "zx02" => find!(zx02_gen(), Zx02Plan, crate::zx02::run_zx02),
         "pkg" => find!(pkg_gen(), PkgCase, crate::pkg::run_pkg),
         "perf" => find!(perf_gen(), PerfCase, crate::perf::run_perf),
+        "nfscp_xdr" => find!(nfscp_xdr_gen(), NfsCase, crate::nfscp_xdr::run_nfscp_xdr_clean),
+        "msh_redir" => find!(msh_redir_gen(), MshCase, crate::msh_redir::run_msh_redir_clean),
         _ => None,
     }
 }
@@ -1850,6 +1868,193 @@ fn run_sched_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     finish("sched", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
+fn pinned_nfs_case(op: NfsOp, replies: Vec<NfsReply>) -> NfsCase {
+    NfsCase {
+        op,
+        auth: false,
+        fh: vec![0x5a; 32],
+        name: "a".into(),
+        dir: "/e".into(),
+        prog: 100005,
+        vers: 1,
+        port: 2049,
+        offset: 0,
+        data: Vec::new(),
+        read_count: 8,
+        replies,
+    }
+}
+
+fn run_nfscp_xdr_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<NfsCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_nfscp_xdr", seed, per_seed), nfscp_xdr_gen(), |case: NfsCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            a.coverage.insert(case.op.name().into());
+            a.coverage.insert(if case.auth { "auth_unix".into() } else { "auth_null".into() });
+            a.coverage.insert(format!("replies_{}", case.replies.len()));
+            for r in &case.replies {
+                let tag = match r {
+                    NfsReply::Valid => "valid",
+                    NfsReply::NfsErr { .. } => "nfs_err",
+                    NfsReply::Stale => "stale",
+                    NfsReply::Denied => "denied",
+                    NfsReply::AcceptErr { .. } => "accept_err",
+                    NfsReply::BadVerifier => "bad_verifier",
+                    NfsReply::Trunc { .. } => "truncated",
+                    NfsReply::Garbage { .. } => "garbage",
+                    NfsReply::Oversize => "oversize",
+                    NfsReply::ShortData { .. } => "short_data",
+                    NfsReply::Silent => "silent",
+                };
+                a.coverage.insert(tag.into());
+            }
+            match crate::nfscp_xdr::run_nfscp_xdr(&case, crate::nfscp_xdr::NfsMut::Clean) {
+                Ok(r) => {
+                    if r.passed {
+                        a.passed += 1
+                    } else {
+                        a.failed += 1
+                    }
+                }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE {
+                s.push(case);
+            }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    // One guaranteed witness per mutation so the kill probe is never
+    // vacuous: stale-first portmap (xid check) and short READ (clamp).
+    stored.insert(0, pinned_nfs_case(NfsOp::Portmap, vec![NfsReply::Stale, NfsReply::Valid]));
+    stored.insert(1, pinned_nfs_case(NfsOp::Read, vec![NfsReply::ShortData { count: 8 }]));
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    let (mut xid_kill, mut trunc_kill) = (false, false);
+    for c in &stored {
+        kill.attempts += 1;
+        if !xid_kill {
+            if let Ok(r) = crate::nfscp_xdr::run_nfscp_xdr(c, crate::nfscp_xdr::NfsMut::Xid) {
+                if !r.passed {
+                    xid_kill = true;
+                    if kill.signature.is_none() {
+                        kill.signature = r.failure_signature.clone();
+                    }
+                }
+            }
+        }
+        if !trunc_kill {
+            if let Ok(r) = crate::nfscp_xdr::run_nfscp_xdr(c, crate::nfscp_xdr::NfsMut::Trunc) {
+                if !r.passed {
+                    trunc_kill = true;
+                    if kill.signature.is_none() {
+                        kill.signature = r.failure_signature.clone();
+                    }
+                }
+            }
+        }
+        if xid_kill && trunc_kill {
+            break;
+        }
+    }
+    kill.killed = xid_kill && trunc_kill;
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::nfscp_xdr::run_nfscp_xdr(c, crate::nfscp_xdr::NfsMut::Clean),
+            crate::nfscp_xdr::run_nfscp_xdr(c, crate::nfscp_xdr::NfsMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("nfscp_xdr", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_msh_redir_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<MshCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_msh_redir", seed, per_seed), msh_redir_gen(), |case: MshCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            a.coverage.insert(format!("redirs_{}", case.redirs.len()));
+            if case.out_fd >= 0 {
+                a.coverage.insert("pipeline_out_fd".into());
+            }
+            for r in &case.redirs {
+                let tag = match r {
+                    MshRedir::In { .. } => "in",
+                    MshRedir::Out { append: false, .. } => "out",
+                    MshRedir::Out { append: true, .. } => "append",
+                    MshRedir::FdOut { append: false, .. } => "fdout",
+                    MshRedir::FdOut { append: true, .. } => "fdappend",
+                    MshRedir::Dup { .. } => "dup",
+                    MshRedir::DupIn { .. } => "dupin",
+                    MshRedir::Close { .. } => "close",
+                };
+                a.coverage.insert(tag.into());
+            }
+            match crate::msh_redir::run_msh_redir(&case, crate::msh_redir::MshMut::Clean) {
+                Ok(r) => {
+                    if r.passed {
+                        a.passed += 1
+                    } else {
+                        a.failed += 1
+                    }
+                }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE {
+                s.push(case);
+            }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    // Guaranteed witness for the fd_cmap mutation: the A2-1158 shape.
+    stored.insert(
+        0,
+        MshCase {
+            redirs: vec![MshRedir::Out { file: 0, append: true }, MshRedir::Dup { fd: 2, src: 1 }],
+            out_fd: -1,
+        },
+    );
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    for c in &stored {
+        kill.attempts += 1;
+        if let Ok(r) = crate::msh_redir::run_msh_redir(c, crate::msh_redir::MshMut::NoCmap) {
+            if !r.passed {
+                kill.killed = true;
+                kill.signature = r.failure_signature.clone();
+                break;
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::msh_redir::run_msh_redir(c, crate::msh_redir::MshMut::Clean),
+            crate::msh_redir::run_msh_redir(c, crate::msh_redir::MshMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("msh_redir", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
 /// Run the bounded campaign and return the manifest. Timing per slice
 /// is measured around the slice body by re-timing in `run_campaign`
 /// wrapper: the per-slice `wall_seconds` covers only the counting
@@ -1941,7 +2146,7 @@ pub fn run_campaign_with_force(
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 18] = [
+const SLICES: [(&str, SliceFn); 20] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -1960,6 +2165,8 @@ const SLICES: [(&str, SliceFn); 18] = [
     ("perf", run_perf_slice),
     ("sched", run_sched_slice),
     ("comp", run_comp_slice),
+    ("nfscp_xdr", run_nfscp_xdr_slice),
+    ("msh_redir", run_msh_redir_slice),
 ];
 
 // Keep CardState referenced for coverage consumers of copy cases.

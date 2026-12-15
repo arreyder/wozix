@@ -35,7 +35,8 @@ def check(path):
 
     for required in ("copy", "bank1", "b1c", "kstat", "diff", "proc", "vfs",
                      "net", "ssc", "ramworks", "runlevel", "kstat_mask",
-                     "doas", "zx02", "pkg", "perf", "sched", "comp"):
+                     "doas", "zx02", "pkg", "perf", "sched", "comp",
+                     "nfscp_xdr", "msh_redir"):
         if required not in {s.get("slice") for s in slices}:
             errors.append("slice missing: %s" % required)
 

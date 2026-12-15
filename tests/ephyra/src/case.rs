@@ -3796,3 +3796,465 @@ fn mutate_pkg(c: &PkgCase, g: &mut Source) -> PkgCase {
 pub fn pkg_gen() -> impl ephyra::Gen<Value = PkgCase> {
     gen_pkg.with_shrink(shrink_pkg).with_mutate(mutate_pkg).boxed()
 }
+
+// ---- nfscp XDR/RPC slice (A2-1163, ROCK-P2 `nfscp_xdr`) ----------------
+
+pub const NFSCP_FH_LEN: usize = 32;
+pub const NFSCP_IO: usize = 384;
+pub const NFSCP_BUF: usize = 512;
+pub const NFSCP_XDR_MAX_REPLIES: usize = 4;
+
+/// NFSv2 client call under test (`apps/maux/nfscp.c`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NfsOp {
+    Portmap,
+    Mount,
+    Getattr,
+    Lookup,
+    Read,
+    Write,
+    Create,
+}
+
+impl NfsOp {
+    pub fn name(self) -> &'static str {
+        match self {
+            NfsOp::Portmap => "portmap",
+            NfsOp::Mount => "mount",
+            NfsOp::Getattr => "getattr",
+            NfsOp::Lookup => "lookup",
+            NfsOp::Read => "read",
+            NfsOp::Write => "write",
+            NfsOp::Create => "create",
+        }
+    }
+}
+
+/// One scripted reply datagram in a call's receive sequence.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum NfsReply {
+    /// Op-appropriate success reply (status 0, full body).
+    Valid,
+    /// Reply whose NFS/program status word is non-zero.
+    NfsErr { st: u32 },
+    /// Otherwise valid reply answering a different xid.
+    Stale,
+    /// `reply_stat = MSG_DENIED`.
+    Denied,
+    /// `accept_stat` non-zero.
+    AcceptErr { st: u32 },
+    /// Verifier length that overruns the datagram.
+    BadVerifier,
+    /// Prefix of a valid reply (truncation).
+    Trunc { at: u16 },
+    /// Deterministic garbage bytes.
+    Garbage { seed: u8, len: u16 },
+    /// Valid reply plus trailing bytes (the 512 B datagram caps it).
+    Oversize,
+    /// READ: declared count exceeds the bytes present.
+    ShortData { count: u16 },
+    /// No datagram arrives (timeout).
+    Silent,
+}
+
+/// One NFSv2 call plus its scripted reply sequence.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NfsCase {
+    pub op: NfsOp,
+    pub auth: bool,
+    pub fh: Vec<u8>,
+    pub name: String,
+    pub dir: String,
+    pub prog: u32,
+    pub vers: u32,
+    pub port: u16,
+    pub offset: u32,
+    pub data: Vec<u8>,
+    pub read_count: u16,
+    pub replies: Vec<NfsReply>,
+}
+
+impl NfsCase {
+    pub fn in_support(&self) -> bool {
+        self.fh.len() == NFSCP_FH_LEN
+            && self.name.len() <= 128
+            && self.dir.len() <= 600
+            && self.data.len() <= NFSCP_BUF
+            && self.read_count <= 600
+            && self.replies.len() <= NFSCP_XDR_MAX_REPLIES
+            && self.replies.iter().all(|r| match r {
+                NfsReply::Trunc { at } => *at <= 600,
+                NfsReply::Garbage { len, .. } => *len <= 600,
+                NfsReply::ShortData { count } => *count <= 600,
+                _ => true,
+            })
+    }
+
+    pub fn size(&self) -> u64 {
+        200 + self.replies.len() as u64 * 1000
+            + self.data.len() as u64
+            + self.name.len() as u64
+            + self.dir.len() as u64
+    }
+}
+
+const NFS_ST: &[u32] = &[2, 13, 17, 19, 20, 28, 30];
+const NFS_ACC: &[u32] = &[1, 2, 3, 4];
+const NFS_RPL_BYTES: &[u8] = &[0x00, 0x01, 0x02, 0x41, 0x7f, 0x80, 0xff];
+
+fn gen_nfs_fh(g: &mut Source) -> Vec<u8> {
+    (0..NFSCP_FH_LEN)
+        .map(|_| if g.bool_with(0.6) { g.int(0u8..=255) } else { *g.pick(NFS_RPL_BYTES) })
+        .collect()
+}
+
+fn gen_nfs_name(g: &mut Source) -> String {
+    if g.bool_with(0.1) {
+        "n".repeat(128)
+    } else if g.bool_with(0.7) {
+        g.pick(&["a", "b", "file.txt", "sub", "x_y", "dir.1"]).to_string()
+    } else {
+        let n = g.int(1usize..=12);
+        (0..n).map(|_| (b'a' + g.int(0u8..26)) as char).collect()
+    }
+}
+
+fn gen_nfs_dir(g: &mut Source) -> String {
+    if g.bool_with(0.12) {
+        format!("/{}", "d".repeat(599))
+    } else {
+        g.pick(&["/export", "/a/b", "/pub", "/very/deep/dir"]).to_string()
+    }
+}
+
+fn gen_nfs_reply(g: &mut Source) -> NfsReply {
+    match g.weighted(&[
+        (30, 0u8),
+        (6, 1),
+        (10, 2),
+        (4, 3),
+        (4, 4),
+        (4, 5),
+        (10, 6),
+        (8, 7),
+        (6, 8),
+        (6, 9),
+        (4, 10),
+    ]) {
+        0 => NfsReply::Valid,
+        1 => NfsReply::NfsErr { st: *g.pick(NFS_ST) },
+        2 => NfsReply::Stale,
+        3 => NfsReply::Denied,
+        4 => NfsReply::AcceptErr { st: *g.pick(NFS_ACC) },
+        5 => NfsReply::BadVerifier,
+        6 => NfsReply::Trunc { at: *g.pick(&[0u16, 1, 2, 4, 8, 16, 40, 76, 100, 600]) },
+        7 => NfsReply::Garbage { seed: g.int(0u8..=255), len: g.int(0u16..=64) },
+        8 => NfsReply::Oversize,
+        9 => NfsReply::ShortData { count: *g.pick(&[1u16, 4, 5, 100, 384, 500]) },
+        _ => NfsReply::Silent,
+    }
+}
+
+fn gen_nfs(g: &mut Source) -> NfsCase {
+    let op = *g.weighted(&[
+        (3, NfsOp::Portmap),
+        (2, NfsOp::Mount),
+        (2, NfsOp::Getattr),
+        (3, NfsOp::Lookup),
+        (3, NfsOp::Read),
+        (3, NfsOp::Write),
+        (2, NfsOp::Create),
+    ]);
+    let nr = if g.bool_with(0.25) {
+        *g.pick(&[0usize, 1, 2, 4])
+    } else {
+        g.int(0usize..=NFSCP_XDR_MAX_REPLIES)
+    };
+    let data_len = if g.bool_with(0.4) {
+        *g.pick(&[0usize, 1, 4, 64, 383, 384])
+    } else {
+        g.int(0usize..=200)
+    };
+    NfsCase {
+        op,
+        auth: g.bool_with(0.2),
+        fh: gen_nfs_fh(g),
+        name: gen_nfs_name(g),
+        dir: gen_nfs_dir(g),
+        prog: *g.pick(&[100000u32, 100003, 100005]),
+        vers: g.int(1u32..=3),
+        port: g.int(0u16..=65535),
+        offset: if g.bool_with(0.5) {
+            *g.pick(&[0u32, 1, 383, 384, 0xffff_ffff])
+        } else {
+            g.int(0u32..=4096)
+        },
+        data: (0..data_len)
+            .map(|i| if g.bool_with(0.5) { i as u8 } else { g.int(0u8..=255) })
+            .collect(),
+        read_count: *g.pick(&[0u16, 1, 3, 4, 380, 383, 384, 500]),
+        replies: (0..nr).map(|_| gen_nfs_reply(g)).collect(),
+    }
+}
+
+fn shrink_nfs(c: &NfsCase, visitor: &mut dyn FnMut(NfsCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: NfsCase, visitor: &mut dyn FnMut(NfsCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.replies.len() {
+        let mut cand = c.clone();
+        cand.replies.remove(i);
+        try_visit(cand, visitor)?;
+    }
+    for i in 0..c.replies.len() {
+        let simp = match &c.replies[i] {
+            NfsReply::Trunc { at } if *at != 0 => Some(NfsReply::Trunc { at: 0 }),
+            NfsReply::Garbage { seed, .. } => Some(NfsReply::Garbage { seed: *seed, len: 0 }),
+            NfsReply::ShortData { .. } => Some(NfsReply::ShortData { count: 1 }),
+            NfsReply::Silent | NfsReply::Stale | NfsReply::Denied | NfsReply::BadVerifier | NfsReply::Oversize => {
+                Some(NfsReply::Valid)
+            }
+            NfsReply::NfsErr { .. } | NfsReply::AcceptErr { .. } | NfsReply::Valid | NfsReply::Trunc { .. } => None,
+        };
+        if let Some(r) = simp {
+            let mut cand = c.clone();
+            cand.replies[i] = r;
+            try_visit(cand, visitor)?;
+        }
+    }
+    if !c.data.is_empty() {
+        let mut cand = c.clone();
+        cand.data.truncate(c.data.len() / 2);
+        try_visit(cand, visitor)?;
+        let mut cand = c.clone();
+        cand.data.clear();
+        try_visit(cand, visitor)?;
+    }
+    if c.name.len() > 1 {
+        let mut cand = c.clone();
+        cand.name = c.name[..1].to_string();
+        try_visit(cand, visitor)?;
+    }
+    if c.dir.len() > 2 {
+        let mut cand = c.clone();
+        cand.dir = "/e".to_string();
+        try_visit(cand, visitor)?;
+    }
+    if c.offset != 0 {
+        let mut cand = c.clone();
+        cand.offset = 0;
+        try_visit(cand, visitor)?;
+    }
+    if c.read_count != 0 {
+        let mut cand = c.clone();
+        cand.read_count = 0;
+        try_visit(cand, visitor)?;
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_nfs(c: &NfsCase, g: &mut Source) -> NfsCase {
+    let mut m = c.clone();
+    match g.int(0u8..=3) {
+        0 => {
+            if !m.replies.is_empty() {
+                let i = g.int(0..m.replies.len());
+                m.replies[i] = match g.int(0u8..=2) {
+                    0 => NfsReply::Stale,
+                    1 => NfsReply::Trunc { at: 1 },
+                    _ => NfsReply::Silent,
+                };
+            }
+        }
+        1 => {
+            if !m.replies.is_empty() {
+                let i = g.int(0..m.replies.len());
+                m.replies[i] = NfsReply::Valid;
+            }
+        }
+        2 => {
+            m.data.push(0x5a);
+        }
+        _ => {
+            m.offset = m.offset.wrapping_add(1);
+        }
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the nfscp XDR slice, shrinker/mutator attached.
+pub fn nfscp_xdr_gen() -> impl ephyra::Gen<Value = NfsCase> {
+    gen_nfs.with_shrink(shrink_nfs).with_mutate(mutate_nfs).boxed()
+}
+
+// ---- msh redirection slice (A2-1163, ROCK-P2 `msh_redir`) ----------------
+
+/// One redirection token in a child command line (`msh` grammar).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum MshRedir {
+    /// `< file` (fd 0).
+    In { file: u8 },
+    /// `> file` / `>> file` (fd 1).
+    Out { file: u8, append: bool },
+    /// `N> file` / `N>> file`.
+    FdOut { fd: u8, file: u8, append: bool },
+    /// `N>&M`.
+    Dup { fd: u8, src: u8 },
+    /// `N<&M`.
+    DupIn { fd: u8, src: u8 },
+    /// `N>&-`.
+    Close { fd: u8 },
+}
+
+/// A simple command word plus an ordered redirection list, and the
+/// pipeline write end the child was spawned with (`out_fd`, -1 none).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MshCase {
+    pub redirs: Vec<MshRedir>,
+    pub out_fd: i8,
+}
+
+/// `msh` keeps at most `MAX_REDIR` (4) redirections in its parser; the
+/// slice stays inside that supported arity (the >4 overwrite policy is
+/// pinned separately and flagged in the A2-1163 report).
+pub const MSH_MAX_REDIRS: usize = 4;
+pub const MSH_FILES: usize = 4;
+
+impl MshCase {
+    pub fn in_support(&self) -> bool {
+        self.redirs.len() <= MSH_MAX_REDIRS
+            && self.out_fd >= -1
+            && self.out_fd < 8
+            && self.redirs.iter().all(|r| match r {
+                MshRedir::In { file } | MshRedir::Out { file, .. } | MshRedir::FdOut { file, .. } => {
+                    (*file as usize) < MSH_FILES
+                }
+                MshRedir::Dup { fd, src } | MshRedir::DupIn { fd, src } => *fd < 8 && *src < 8,
+                MshRedir::Close { fd } => *fd < 8,
+            })
+    }
+
+    pub fn size(&self) -> u64 {
+        100 + self.redirs.len() as u64 * 50
+    }
+}
+
+fn gen_msh_redir(g: &mut Source) -> MshRedir {
+    match g.weighted(&[(4, 0u8), (6, 1), (4, 2), (7, 3), (2, 4), (3, 5)]) {
+        0 => MshRedir::In { file: g.int(0u8..MSH_FILES as u8) },
+        1 => MshRedir::Out { file: g.int(0u8..MSH_FILES as u8), append: g.bool() },
+        2 => MshRedir::FdOut {
+            fd: *g.pick(&[1u8, 2, 3]),
+            file: g.int(0u8..MSH_FILES as u8),
+            append: g.bool(),
+        },
+        3 => MshRedir::Dup { fd: g.int(0u8..=7), src: g.int(0u8..=7) },
+        4 => MshRedir::DupIn { fd: g.int(0u8..=7), src: g.int(0u8..=7) },
+        _ => MshRedir::Close { fd: g.int(0u8..=7) },
+    }
+}
+
+fn gen_msh(g: &mut Source) -> MshCase {
+    let n = if g.bool_with(0.3) {
+        *g.pick(&[0usize, 1, 2, MSH_MAX_REDIRS])
+    } else {
+        g.int(0usize..=MSH_MAX_REDIRS)
+    };
+    let mut redirs: Vec<MshRedir> = (0..n).map(|_| gen_msh_redir(g)).collect();
+    // Bias toward the A2-1158/A2-1160 shape: a file redirection followed by
+    // `2>&1` (the dup must see the file, not the shell's stdout).
+    if g.bool_with(0.35) {
+        redirs = vec![
+            MshRedir::Out { file: g.int(0u8..MSH_FILES as u8), append: g.bool() },
+            MshRedir::Dup { fd: 2, src: 1 },
+        ];
+    }
+    MshCase {
+        redirs,
+        out_fd: if g.bool_with(0.25) {
+            *g.pick(&[-1i8, 0, 2, 3, 4])
+        } else {
+            -1
+        },
+    }
+}
+
+fn shrink_msh(c: &MshCase, visitor: &mut dyn FnMut(MshCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: MshCase, visitor: &mut dyn FnMut(MshCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.redirs.len() {
+        let mut cand = c.clone();
+        cand.redirs.remove(i);
+        try_visit(cand, visitor)?;
+    }
+    for i in 0..c.redirs.len() {
+        let simp = match c.redirs[i] {
+            MshRedir::Out { file, append: true } => Some(MshRedir::Out { file, append: false }),
+            MshRedir::FdOut { fd, file, append: true } => Some(MshRedir::FdOut { fd, file, append: false }),
+            MshRedir::FdOut { file, append, .. } => Some(MshRedir::Out { file, append }),
+            MshRedir::Dup { fd, .. } => Some(MshRedir::Dup { fd, src: 1 }),
+            MshRedir::DupIn { fd, .. } => Some(MshRedir::Dup { fd, src: 1 }),
+            MshRedir::Close { fd } => Some(MshRedir::Dup { fd, src: 1 }),
+            MshRedir::In { .. } | MshRedir::Out { .. } => None,
+        };
+        if let Some(r) = simp {
+            let mut cand = c.clone();
+            cand.redirs[i] = r;
+            try_visit(cand, visitor)?;
+        }
+    }
+    if c.out_fd != -1 {
+        let mut cand = c.clone();
+        cand.out_fd = -1;
+        try_visit(cand, visitor)?;
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_msh(c: &MshCase, g: &mut Source) -> MshCase {
+    let mut m = c.clone();
+    match g.int(0u8..=3) {
+        0 => {
+            if !m.redirs.is_empty() {
+                let i = g.int(0..m.redirs.len());
+                m.redirs[i] = MshRedir::Dup { fd: 2, src: 1 };
+            }
+        }
+        1 => {
+            if m.redirs.len() < MSH_MAX_REDIRS {
+                m.redirs.push(MshRedir::Out { file: g.int(0u8..MSH_FILES as u8), append: g.bool() });
+            }
+        }
+        2 => {
+            if !m.redirs.is_empty() {
+                let i = g.int(0..m.redirs.len());
+                m.redirs[i] = MshRedir::Out { file: g.int(0u8..MSH_FILES as u8), append: false };
+            }
+        }
+        _ => {
+            m.out_fd = if m.out_fd == -1 { 3 } else { -1 };
+        }
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the msh redirection slice, shrinker/mutator attached.
+pub fn msh_redir_gen() -> impl ephyra::Gen<Value = MshCase> {
+    gen_msh.with_shrink(shrink_msh).with_mutate(mutate_msh).boxed()
+}

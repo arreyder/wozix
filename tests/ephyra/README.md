@@ -51,7 +51,7 @@ CARGO_BUILD_JOBS=6 cargo run -- perfreplay <perfcase.json> [--mutate] # two iden
 CARGO_BUILD_JOBS=6 cargo run -- tinycase <tinycase.json> [--mutate]  # #6 tinyfmt {"v":i32,"h":u16} (A2-1100)
 CARGO_BUILD_JOBS=6 cargo run -- tinyreplay <tinycase.json> [--mutate] # two identical tinyfmt runs or exit 1
 CARGO_BUILD_JOBS=6 cargo run -- campaign [--cases 150] [--smoke] [--seeds 0xA21100,0xA21101] [--out PATH]
-    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]
+    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 20 slices; nfscp_xdr|msh_redir (A2-1163)
 CARGO_BUILD_JOBS=6 cargo run -- guestcov [--slice copy|bank1] [--cases 24] [--out PATH]  # A2-1135 generator comparison
 tests/ephyra/scripts/run-campaign.sh [--cases 150] [--out PATH]  # same, under the 4 GiB cap
 ```
@@ -374,3 +374,38 @@ untouched. Run it under `ulimit -v 4194304`.
   evaluation budget, must reach a strictly higher-cycle case (ROM/600),
   and the A2-1145 (cycles, length) Pareto frontier must dominate the
   uniform frontier. `in_support` rejects COPYOUT/IRQ/length > 600/bank 8.
+
+## A2-1163 slices (`nfscp_xdr`, `msh_redir`)
+
+- **`nfscp_xdr` (`src/nfscp_xdr.rs`, ROCK-P2)**: RFC 1057 SunRPC v2 /
+  RFC 1094 NFSv2 framing and reply oracle against the **real**
+  `apps/maux/nfscp.c` host build (read-only A2-1156 source via
+  `$A2_NFSCP_C`, sibling `a2-1156/apps/maux/nfscp.c` default, merged
+  in-repo `apps/maux/nfscp.c` fallback). The harness interposes the POSIX
+  UDP transport (`send`/`recv`/`poll`/`socket`/`connect`/`close`) so a
+  scripted datagram sequence drives the real `rpc_begin`/`rpc_check`/
+  `rpc_finish` and every op decoder without a socket; a Rust
+  transcription materializes the same packets and predicts the exact
+  request bytes (AUTH_NULL/AUTH_UNIX), xid matching (stale replies
+  skipped and retransmitted), malformed/truncated/garbage/denied
+  rejection, the 512 B request/datagram bound (E2BIG before send, replies
+  read truncated), op results and the `NFSCP_RETRY` timeout path.
+  Mutations: `Xid` drops the `if (v != xid)` check (`nfscp_xdr:verdict`)
+  and `Trunc` clamps a short READ instead of failing `short read data`;
+  both shrink to minimal counterexamples.
+- **`msh_redir` (`src/msh_redir.rs`, ROCK-P2)**: arbitrary `<`, `>`,
+  `>>`, `N>`, `N>&M`, `N<&M`, `N>&-` sequences and the pipeline
+  `out_fd` against the **real** `apps/maux/msh.c` host build
+  (`$A2_MSH_C`, sibling `a2-1160/apps/maux/msh.c` default) calling its
+  `msh_test_fdacts()` hook (`parse_scmd` + `build_fdacts`,
+  `-DMSH_HOST -DMSH_TEST_MAIN`). The ordered POSIX model resolves every
+  `N>&M` through the parent fd map (`fd_cmap[8]`) as of that point and
+  checks the emitted DUP/CLOSE records act-for-act plus the host
+  `open()` flags through the file sizes (`>` truncates, `>>` keeps).
+  Mutation `NoCmap` drops the `fd_cmap` lookup — the A2-1158/A2-1160
+  `CMD >> FILE 2>&1` bug — and shrinks to the minimal dup shape.
+  The slice stays inside msh's supported `MAX_REDIR` (4) arity; the
+  observed `>4` redirection policy (slot 3 overwritten by the last
+  redirection, so intermediate ones are silently dropped) is pinned by
+  `msh_redir_gt4_policy_pin` and flagged as a latent lossy-input issue
+  in the A2-1163 report.
