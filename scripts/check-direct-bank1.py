@@ -27,7 +27,15 @@ NAMES = ['B1_CALL', 'B1_FDSTAT', 'B1_DUP2', 'B1_DUP2_SET',
          'K_CURBANK', 'K_CURPID', 'K_PARMLO', 'K_PARMHI', 'K_RESULT',
          'K_RESULT_ERR', 'P_TMP', 'P_TMP2', 'P_FD', 'P_OBJ', 'K_CLSERR',
          'OFT_TYPE', 'CPILC_SRC', 'CPILC_SRC_END', 'P_COUNT', 'P_PID',
-         'K_CPY_PROC', 'K_CPY_MAIN', 'K_CPY_LEN', 'K_CPY_ERR']
+         'K_CPY_PROC', 'K_CPY_MAIN', 'K_CPY_LEN', 'K_CPY_ERR',
+         # A2-1090: the expanded entries
+         'B1_PSTAT', 'B1_SIGNAL', 'B1_SIGPEND', 'B1_POOL_INIT', 'B1_SIG_TST',
+         'B1_SIG_ZRO', 'B1_SIG_INH', 'B1_SIG_DSP', 'POOL_INIT', 'K_POOL_ADD',
+         'K_POOL_REL', 'K_POOL_SYS', 'PRC_PARM', 'K_PCB_SCRATCH', 'PSG_OLD',
+         'K_SIGB_LO', 'K_SIGB_HI',
+         'PRC_SIG_TST', 'PRC_SIG_ZRO', 'PRC_SIG_INH', 'PRC_SIG_DSP',
+         'PSG_NLO', 'PSG_NHI', 'PSG_PID', 'PSG_TGT', 'PSG_MODE',
+         'K_PCB_TMP2', 'K_PCB_PTR']
 
 emu = shutil.which('a2emu65')
 if not emu:
@@ -48,7 +56,7 @@ HARNESS = r'''
 .setcpu "65C02"
 RES    = $0800
 IRQS   = $0840
-PAGE1_STAGE = $0500
+PAGE1_STAGE = $0600
 INSIDE = $0841
 BAD    = $0842
 BANKAT = $0843
@@ -59,6 +67,7 @@ start:  sei
         stz $C002               ; RAMRD main
         stz $C004               ; RAMWRT main
         stz $C000               ; 80STORE off
+        stz $C073               ; BANKSEL = 0 (the annex bank)
         ldx #$FF
         txs
         ; a2emu65 plants sentinels at $0101/$0102 after --load, so install
@@ -147,6 +156,155 @@ start:  sei
         sta RES+12
         lda BAD
         sta RES+13
+; ---------- A2-1090: the expanded island entries ----------
+; 6: POOL_INIT through its flat jmp (cell) stub. The three vector cells
+;    must become the island entries (from bank1.lbl) and bank 1 stays.
+        lda #$EE
+        sta K_POOL_ADD
+        sta K_POOL_REL
+        sta K_POOL_SYS
+        bit BANK1
+        bit BANK1
+        lda #$55
+        jsr POOL_INIT
+        lda K_POOL_ADD
+        sta RES+14
+        lda K_POOL_ADD+1
+        sta RES+15
+        lda K_POOL_REL
+        sta RES+16
+        lda K_POOL_REL+1
+        sta RES+17
+        lda K_POOL_SYS+1
+        sta RES+18
+        lda $C011
+        and #$80
+        sta RES+19
+
+; 7: PRC_SIG_ZRO through its stub: fills row 3 with $FF first, then
+;    zeroes it (the fixture reads the annex dump).
+        cli
+        lda #3
+        jsr PRC_SIG_ZRO
+        sei
+
+; 8: PRC_SIG_TST: carry clear on a zero row (4), set with catch+pend.
+        lda #4
+        sta K_CURPID
+        lda #4
+        jsr PRC_SIG_TST
+        bcs :+
+        lda #$C0                ; carry clear: bit 7 = 0, bit 6 = 1
+        sta RES+20
+        bra :++
+:       lda #$FF
+        sta RES+20
+:       sta $C005               ; RAMWRT aux: set catch+pend on row 4
+        lda #1
+        sta SIG_TBL+32          ; row 4, CATCH byte 0 (signo 1)
+        sta SIG_TBL+36          ; row 4, PEND byte 4
+        sta $C004               ; RAMWRT main
+        cli
+        lda #4
+        jsr PRC_SIG_TST
+        sei
+        bcc :+
+        lda RES+20
+        ora #$01
+        sta RES+20
+:       cli
+        lda #4
+        jsr PRC_SIG_TST
+        clc                     ; third call: carry must be clear again
+        sei
+        bcc :+
+        lda RES+20
+        ora #$02                ; carry stuck set (bad)
+        sta RES+20
+:
+; 9: PRC_SIG_DSP: row 5 zero -> DFL (0), IGN bit -> 1, CATCH bit -> 2.
+        cli
+        lda #1
+        sta PRC_PARM+1          ; signo 1
+        lda #5
+        jsr PRC_SIG_DSP
+        sta RES+21
+        sta $C005               ; RAMWRT aux
+        lda #1
+        sta SIG_TBL+42          ; row 5, IGN byte 2 (signo 1)
+        sta $C004               ; RAMWRT main
+        lda #5
+        jsr PRC_SIG_DSP
+        sta RES+22
+        sta $C005
+        lda #0
+        sta SIG_TBL+42          ; clear the IGN bit first
+        lda #1
+        sta SIG_TBL+40          ; row 5, CATCH byte 0
+        sta $C004
+        lda #5
+        jsr PRC_SIG_DSP
+        sei
+        sta RES+23
+
+; 10: PRC_SIGPEND through the island vector: row 6 has pend bit 1.
+        cli
+        lda #6
+        sta K_CURPID
+        jsr B1_SIGPEND
+        sei
+        lda K_RESULT
+        sta RES+24
+
+; 11: PRC_SIGNAL through the island vector: catch signo 1, previous DFL.
+        cli
+        lda #7
+        sta K_CURPID
+        sta $C005               ; the parm page lives in the process's aux
+        lda #1
+        sta PARMS+0             ; signo 1
+        lda #2                  ; SIGA_CATCH
+        sta PARMS+1
+        sta $C004
+        jsr B1_SIGNAL
+        sei
+        lda K_RESULT
+        sta RES+25
+
+; 12: PRC_SIG_INH through its stub: child 9 inherits parent 8's IGN.
+        cli
+        lda #8
+        ldx #9
+        ldy #0
+        jsr PRC_SIG_INH
+        sei
+
+; 13: PRC_PSTAT through the island vector: mode 0 record -> $0200.
+        cli
+        sta $C005               ; parm page (aux): slot 0 mode 0, buf $0200
+        lda #0
+        sta PARMS+0
+        sta PARMS+1
+        lda #$02
+        sta PARMS+2
+        sta $C004
+        jsr B1_PSTAT
+        sei
+        lda $0200
+        sta RES+26
+        lda $0201
+        sta RES+27
+        lda $0205
+        sta RES+28
+        lda K_RESULT_ERR
+        sta RES+29
+        lda IRQS
+        sta RES+30
+        lda INSIDE
+        sta RES+31
+        lda BAD
+        sta RES+32
+
         .export halt
 halt:   jmp halt
 
@@ -197,11 +355,48 @@ irq:    pha
         pha
         lda K_CPY_ERR
         pha
+        lda K_RESULT
+        pha
+        lda K_RESULT_ERR
+        pha
+        ; A2-1090: the annex/SIG/parm scratch the new entries share.
+        lda K_PCB_PTR
+        pha
+        lda K_PCB_TMP2
+        pha
+        ldx #6
+@svb:   lda K_PCB_SCRATCH,x
+        pha
+        dex
+        bpl @svb
+        lda K_SIGB_LO
+        pha
+        lda K_SIGB_HI
+        pha
+        lda PSG_OLD
+        pha
+        lda PSG_NLO
+        pha
+        lda PSG_NHI
+        pha
+        lda PSG_PID
+        pha
+        lda PSG_TGT
+        pha
+        lda PSG_MODE
+        pha
+        ldx #8
+@svp:   lda PRC_PARM,x
+        pha
+        dex
+        bpl @svp
         tsx
-        lda $0112,x             ; the interrupted address, high byte
+        lda IRQ_PCHI,x          ; the interrupted address, high byte
+                                ; (IRQ_PCHI is computed from the pushes
+                                ; above; see build_harness)
         cmp #$D0
         bcc @restore
-        cmp #$D1
+        cmp #$D6                ; A2-1090: the island runs to ~$D5xx
         bcs @restore
         inc INSIDE
         lda BANKAT
@@ -225,6 +420,42 @@ irq:    pha
         bit BANK1
         bit BANK1
 @restore:
+        ldx #0
+@rsp:   pla
+        sta PRC_PARM,x
+        inx
+        cpx #9
+        bne @rsp
+        pla
+        sta PSG_MODE
+        pla
+        sta PSG_TGT
+        pla
+        sta PSG_PID
+        pla
+        sta PSG_NHI
+        pla
+        sta PSG_NLO
+        pla
+        sta PSG_OLD
+        pla
+        sta K_SIGB_HI
+        pla
+        sta K_SIGB_LO
+        ldx #0
+@rsb:   pla
+        sta K_PCB_SCRATCH,x
+        inx
+        cpx #7
+        bne @rsb
+        pla
+        sta K_PCB_TMP2
+        pla
+        sta K_PCB_PTR
+        pla
+        sta K_RESULT_ERR
+        pla
+        sta K_RESULT
         pla
         sta K_CPY_ERR
         pla
@@ -259,23 +490,53 @@ irq:    pha
 '''
 
 
-def build_harness(tmp, bank1, copyin, page1):
+def build_harness(tmp, bank1, copyin, page1, isl_labels):
     def path(n):
         return os.path.join(tmp, n)
     open(path('bank1'), 'wb').write(bank1)
     open(path('copyin'), 'wb').write(copyin)
     open(path('page1'), 'wb').write(page1)
+    # The annex page the fixture loads at SIG_TBL: row 3 $FF (ZRO clears
+    # it), row 0 the PSTAT record (PID 7, STATE 2, the rest 0), row 8 the
+    # INH parent's IGN bytes.
+    annex = bytearray(96)
+    annex[3 * 8:3 * 8 + 8] = b'\xff' * 8
+    annex[0:8] = bytes([7, 2, 0, 0, 0, 0, 0, 0])
+    annex[6 * 8 + 4] = 1          # row 6: pending signo 1 (SIGPEND)
+    annex[8 * 8 + 2] = 0xA5
+    annex[8 * 8 + 3] = 0x5A
+    open(path('annex'), 'wb').write(bytes(annex))
+    # The PCB array (ANNEX_STRCT_A) at $0800, 16-byte stride: slot 0's
+    # PID/STATE/WCHAN/BANK/PARENT/SAVEDSP/EXITSTAT for the PSTAT read.
+    pcb = bytearray(32)
+    pcb[0:7] = bytes([7, 2, 0, 0, 0, 0, 0])
+    open(path('pcb'), 'wb').write(bytes(pcb))
+    # Runtime pushes before tsx: the static pha/phx/phy count, plus the two
+    # save loops' extra pushes (K_PCB_SCRATCH x7, PRC_PARM x9; each loop's
+    # source shows one push).
+    head = HARNESS.split('irq:')[1].split('tsx')[0]
+    pushes = len(re.findall(r'ph[axy]', head)) - 2 + 7 + 9   # the two save loops
     src = ['%s = $%04X' % kv for kv in sym.items()] + \
-        ['BANK1 = $%04X' % BANK1, 'BANK2 = $%04X' % BANK2,
+        ['IRQ_PCHI = $%04X' % (0x0100 + 3 + pushes),   # PC_hi in the IRQ frame
+         'SIG_TBL = $7500',
+         'POOL_ADDBANK_X = $%04X' % isl_labels['b1_pool_addbank'],
+         'POOL_RELEASE_X = $%04X' % isl_labels['b1_pool_release'],
+         'POOL_SYSCALL_X = $%04X' % isl_labels['b1_pool_syscall'],
+         'BANK1 = $%04X' % BANK1, 'BANK2 = $%04X' % BANK2,
          'PAGE1_LEN = %d' % len(page1)]
     open(path('h.s'), 'w').write('\n'.join(src) + '\n' + HARNESS)
     open(path('h.cfg'), 'w').write(
-        'MEMORY { M: start=$0300, size=$400, file="%O.code";\n'
-        '         IRQ: start=$E100, size=$100, file="%O.irq"; }\n'
+        'MEMORY { M: start=$0300, size=$300, file="%O.code";\n'
+        '         IRQ: start=$E200, size=$200, file="%O.irq"; }\n'
         'SEGMENTS { CODE: load=M, type=rw; IRQ: load=IRQ, type=rw; }\n')
-    subprocess.run([os.path.join(TC, 'ca65'), '-o', path('h.o'), path('h.s')], check=True)
-    subprocess.run([os.path.join(TC, 'ld65'), '-C', path('h.cfg'), '-o', path('h.bin'),
-                    '-Ln', path('h.lbl'), path('h.o')], check=True)
+    r = subprocess.run([os.path.join(TC, 'ca65'), '-o', path('h.o'), path('h.s')],
+                       capture_output=True, text=True)
+    if r.returncode:
+        sys.exit('check-direct-bank1: the fixture did not assemble:\n' + r.stderr[-1200:])
+    r = subprocess.run([os.path.join(TC, 'ld65'), '-C', path('h.cfg'), '-o', path('h.bin'),
+                        '-Ln', path('h.lbl'), path('h.o')], capture_output=True, text=True)
+    if r.returncode:
+        sys.exit('check-direct-bank1: the fixture did not link:\n' + r.stderr[-800:])
     labels = dict((m[2], int(m[1], 16)) for m in
                   re.finditer(r'al ([0-9A-F]+) \.(\w+)', open(path('h.lbl')).read()))
     open(path('vec'), 'wb').write(labels['irq'].to_bytes(2, 'little'))
@@ -292,10 +553,12 @@ def main():
     # The kernel's page-1 COPYIN trampoline (entry2.s CPILC_SRC), which a
     # real boot installs at $0100: the fixture has no boot, so copy it in.
     page1 = kernel[sym['CPILC_SRC'] - 0x2000:sym['CPILC_SRC_END'] - 0x2000]
+    isl_labels = dict((m[2], int(m[1], 16)) for m in re.finditer(
+        r'al ([0-9A-F]+) \.(\w+)', open(os.path.join(OBJ, 'bank1.lbl')).read()))
     with tempfile.TemporaryDirectory() as tmp:
-        path, labels = build_harness(tmp, bank1, copyin, page1)
+        path, labels = build_harness(tmp, bank1, copyin, page1, isl_labels)
 
-        def run(irq_at=None, trace=False):
+        def args_for(irq_at=None, trace=False):
             args = [emu, '--lc-ram',
                     '--load', 'main:0x2000:' + KERNEL,
                     '--load', 'main:0x1300:' + os.path.join(build, 'MAUXPLAY_LSEG'),
@@ -303,23 +566,34 @@ def main():
                     '--load', 'lcb2:0xD400:' + os.path.join(build, 'MAUXPLAY_KSEG'),
                     '--load', 'lcb1:0xD000:' + path('bank1'),
                     '--load', 'lchi:0xE000:' + path('copyin'),
-                    '--load', 'main:0x0500:' + path('page1'),
+                    '--load', 'main:0x0600:' + path('page1'),
                     '--load', 'main:0x0300:' + path('h.bin.code'),
-                    '--load', 'lchi:0xE100:' + path('h.bin.irq'),
+                    '--load', 'lchi:0xE200:' + path('h.bin.irq'),
                     '--load', 'main:0xd0:' + path('zp'), '--dump', 'main:0xd0:48',
                     '--load', 'aux0:0x0400:' + path('parms'),
+                    '--load', 'aux0:0x7500:' + path('annex'),
+                    '--load', 'aux0:0x0800:' + path('pcb'),
                     '--load', 'aux0:0xB400:' + path('fdcols'),
                     '--load', 'lchi:0xFFFE:' + path('vec'),
                     '--pc', '0x0300', '--halt-pc', '0x%04X' % labels['halt'],
                     '--max-cycles', '2000000',
-                    '--dump', 'main:0x0800:20', '--dump', 'aux0:0xB400:8']
+                    '--dump', 'main:0x0800:40', '--dump', 'aux0:0xB400:8',
+                    '--dump', 'aux0:0x7500:96', '--dump', 'aux0:0x0200:8']
             if irq_at is not None:
                 args += ['--irq-at', str(irq_at)]
             if trace:
                 args.append('--trace')
-            r = subprocess.run(args, capture_output=True, text=True, timeout=120)
+            return args
+
+        def run(irq_at=None, trace=False):
+            r = subprocess.run(args_for(irq_at, trace), capture_output=True, text=True,
+                               timeout=120)
             m = re.search(r'(?m)^main:\$0800:((?: [0-9A-F]{2})+)', r.stdout)
             a = re.search(r'(?m)^aux0:\$B400:((?: [0-9A-F]{2})+)', r.stdout)
+            an = re.search(r'(?m)^aux0:\$7500:((?: [0-9A-F]{2})+)', r.stdout)
+            pb = re.search(r'(?m)^aux0:\$0200:((?: [0-9A-F]{2})+)', r.stdout)
+            annex = bytes.fromhex(an[1]) if an else b''
+            pbuf = bytes.fromhex(pb[1]) if pb else b''
             cycles = re.search(r'HALT=HALT_PC cycles=(\d+)', r.stdout)
             if not m or not a or not cycles:
                 sys.exit('check-direct-bank1: a2emu65 did not halt:\n' +
@@ -327,9 +601,9 @@ def main():
             dumped = re.search(r'(?m)^main:\$00D0:((?: [0-9A-F]{2})+)', r.stdout)
             zp = bytes.fromhex(dumped[1]) if dumped else b''
             return (bytes.fromhex(m[1]), bytes.fromhex(a[1]), zp,
-                    int(cycles[1]))
+                    int(cycles[1]), annex, pbuf)
 
-        res, col, zp, total = run()
+        res, col, zp, total, annex, pbuf = run()
         checks = bad = 0
 
         def check(ok, what):
@@ -350,20 +624,57 @@ def main():
               'the interrupt window, alone: type, bank, stack (%s)' % res[8:11].hex())
         check(res[11] == 0, 'no interrupts without --irq-at (%d)' % res[11])
 
+        # -- A2-1090: the expanded entries
+        pa = isl_labels['b1_pool_addbank']
+        pr = isl_labels['b1_pool_release']
+        ps = isl_labels['b1_pool_syscall']
+        check(res[14] | (res[15] << 8) == pa, 'POOL_INIT stub wrote ADDBANK $%04X' % pa)
+        check(res[16] | (res[17] << 8) == pr, 'POOL_INIT stub wrote RELEASE $%04X' % pr)
+        check(res[18] == (ps >> 8), 'POOL_INIT stub wrote SYSCALL $%04X' % ps)
+        check(res[19] == 0, 'POOL_INIT left bank 1 selected')
+        check(annex[3 * 8:4 * 8] == bytes(8), 'PRC_SIG_ZRO zeroed row 3')
+        check(res[20] == 0xC1, 'PRC_SIG_TST carry: clear, set, clear (flags %02X)' % res[20])
+        check(res[21] == 0 and res[22] == 1 and res[23] == 2,
+              'PRC_SIG_DSP DFL/IGN/CATCH (%s)' % res[21:24].hex())
+        check(res[24] == 1 and annex[6 * 8 + 4] == 0,
+              'PRC_SIGPEND: A=%d row6+4=%d' % (res[24], annex[6 * 8 + 4]))
+        check(res[25] == 0 and annex[7 * 8 + 0] == 1,
+              'PRC_SIGNAL: A=%d row7+0=%d' % (res[25], annex[7 * 8 + 0]))
+        check(annex[9 * 8 + 2:9 * 8 + 4] == bytes([0xA5, 0x5A]),
+              'PRC_SIG_INH copied the IGN bytes to the child')
+        check(pbuf[0:6] == bytes([7, 2, 0, 0, 0, 0]) and res[29] == 0,
+              'PRC_PSTAT: buf %s err %d' % (pbuf[0:6].hex(), res[29]))
+        check(res[32] == 0, 'no nested-call violations (%d)' % res[32])
+
         good = res[8:11]
         taken = inside = 0
-        step = 3
-        for at in range(total - 900, total - 10, step):
-            got, _, got_zp, _ = run(at)
+        # Locate the cycles spent in the island so the sweep is dense there
+        # (most injections outside a cli window are deferred to the next one).
+        tr = subprocess.run(args_for(trace=True), capture_output=True, text=True,
+                            timeout=120).stdout
+        cyc = []
+        for m in re.finditer(r'(?m)^\s*(\d+)\s+\$D[0-5][0-9A-F]{2}\s+.*P=([0-9A-F]{2})\b', tr):
+            if not (int(m.group(2), 16) & 4):   # I=0 (P is hex): an injection can land
+                cyc.append(int(m.group(1)))
+        lo = min(cyc) if cyc else total - 1200
+        hi = max(cyc) if cyc else total - 100
+        print('  island window with I=0: cycles %d-%d (%d traced)' % (lo, hi, len(cyc)))
+        step = 1
+        for at in range(max(50, lo - 40), min(hi + 10, lo + 1400), step):
+            got, _, got_zp, _, _, _ = run(at)
             taken += got[11] > 0
             inside += got[12] > 0
             if got[12] and inside == 1:
                 run(at, trace=True)
             if got[12] and (got[8:11] != good or got[13] or got[11] != 1
-                            or got_zp != zp):
-                check(False, 'interrupt at cycle %d (in island %d): %s bad %d zp %s' %
+                            or got_zp != zp or got[14:30] != res[14:30]
+                            or got[32] or got[4] != res[4]):
+                diff = [14 + i for i in range(16)
+                        if got[14 + i] != res[14 + i]]
+                check(False, 'interrupt at cycle %d (in island %d): %s bad %d '
+                             'zp %s resdiff %s' %
                       (at, got[12], got[8:11].hex(), got[13],
-                       'differs' if got_zp != zp else 'ok'))
+                       'differs' if got_zp != zp else 'ok', diff))
         check(inside >= 10, 'interrupts delivered inside the island: %d of %d' %
               (inside, taken))
         print('  %d interrupts taken, %d of them in the bank 1 island with a '

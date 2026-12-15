@@ -183,7 +183,8 @@ echo "== Apple LC bank 1 island (A2-1085) =="
 # The island binds the flat kernel symbols kbind.inc just resolved; a2boot
 # stages it with a version-2 lcb1: record and the kernel reaches it through
 # B1_CALL / the kdisp table (fixed $D000/$D003/$D006 vectors).
-"$TC/ca65" -g --cpu 65C02 -l "$O/bank1.lst" -I "$O" -o "$O/bank1.o" os/maux/direct/bank1.s
+"$TC/ca65" -g --cpu 65C02 -l "$O/bank1.lst" -I "$O" -I os/maux/direct \
+    -o "$O/bank1.o" os/maux/direct/bank1.s
 "$TC/ld65" -C os/maux/direct/bank1.cfg -m "$O/bank1.map" -Ln "$O/bank1.lbl" \
     -o "$O/bank1.bin" "$O/bank1.o"
 

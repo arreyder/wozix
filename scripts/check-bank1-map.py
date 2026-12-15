@@ -72,7 +72,8 @@ def parse_listing(text):
         if len(cols) < 8 or ' : ' not in cols[6]:
             continue
         src = cols[7]
-        if re.search(r'\bB1_(DUP2_SET|DUP2|FDSTAT)\b', src):
+        if re.search(r'\bB1_(DUP2_SET|DUP2|FDSTAT|PSTAT|SIGNAL|SIGPEND'
+                     r'|POOL_INIT|SIG_TST|SIG_ZRO|SIG_INH|SIG_DSP)\b', src):
             refs.append((cols[2].strip(), src.strip()))
     return syms, refs
 
@@ -87,10 +88,16 @@ def check_extent(isl):
         raise Bad('island uses the $DFFB-$DFFF IRQ cells')
 
 
+VECTORS = [('B1_DUP2_SET', 'b1_dup2_set'), ('B1_DUP2', 'b1_dup2'),
+           ('B1_FDSTAT', 'b1_fdstat'), ('B1_PSTAT', 'b1_pstat'),
+           ('B1_SIGNAL', 'b1_signal'), ('B1_SIGPEND', 'b1_sigpend'),
+           ('B1_POOL_INIT', 'b1_pool_init'), ('B1_SIG_TST', 'b1_sig_tst'),
+           ('B1_SIG_ZRO', 'b1_sig_zro'), ('B1_SIG_INH', 'b1_sig_inh'),
+           ('B1_SIG_DSP', 'b1_sig_dsp')]
+
+
 def check_vectors(isl, labels, syms):
-    for i, (name, entry) in enumerate([('B1_DUP2_SET', 'b1_dup2_set'),
-                                       ('B1_DUP2', 'b1_dup2'),
-                                       ('B1_FDSTAT', 'b1_fdstat')]):
+    for i, (name, entry) in enumerate(VECTORS):
         vec = 0xD000 + 3 * i
         if entry not in labels:
             raise Bad('%s missing from the island labels' % entry)
@@ -107,8 +114,30 @@ def check_vectors(isl, labels, syms):
 def check_callers(refs):
     for where, src in refs:
         if not (where.endswith('kdisp.s') or where.endswith('procfile2.s')
-                or where.endswith('direct.equ')):
+                or where.endswith('procpool.s') or where.endswith('procsig.s')
+                or where.endswith('procsig2.s') or where.endswith('direct.equ')):
             raise Bad('island referenced from %s: %s' % (where, src[:60]))
+
+
+def check_stubs(flat, syms):
+    """A2-1090: the flat `jmp (cell)` stubs that keep the moved entries'
+    register ABI (A2-1090 feedback: B1_CALL clobbers A/X/Y, so the
+    register-passing entries use indirect jumps that preserve them)."""
+    stubs = [('POOL_INIT', 'B1_POOL_INIT'), ('PRC_SIG_TST', 'B1_SIG_TST'),
+             ('PRC_SIG_ZRO', 'B1_SIG_ZRO'), ('PRC_SIG_INH', 'B1_SIG_INH'),
+             ('PRC_SIG_DSP', 'B1_SIG_DSP')]
+    for stub, target in stubs:
+        if stub not in syms or target not in syms:
+            raise Bad('%s/%s missing from the kernel symbols' % (stub, target))
+        off = syms[stub] - 0x2000
+        code = flat[off:off+5]
+        if code[:1] != b'\x6c':
+            raise Bad('%s is not a jmp (cell): %s' % (stub, code.hex()))
+        cell = int.from_bytes(code[1:3], 'little')
+        word = flat[cell - 0x2000:cell - 0x2000 + 2]
+        if int.from_bytes(word, 'little') != syms[target]:
+            raise Bad('%s cell $%04X is $%04X, want $%04X' %
+                      (stub, cell, int.from_bytes(word, 'little'), syms[target]))
 
 
 def check_record(isl, version, recs):
@@ -147,6 +176,7 @@ def run(root, obj, k, a2boot):
     labels = parse_labels((obj / 'bank1.lbl').read_text())
     listing = (k / 'MAUXPLAY.SYSTEM_Output.txt').read_text()
     syms, refs = parse_listing(listing)
+    check_stubs((k / 'MAUXPLAY.SYSTEM').read_bytes(), syms)
     version, recs = parse_a2k((obj / 'maux.a2k').read_bytes())
     main_c = (a2boot / 'main.c').read_text()
     core_c = (a2boot / 'core.c').read_text()
@@ -180,6 +210,10 @@ def self_test():
     cases.append(('constant', lambda: check_vectors(isl, labels,
                                                     dict(syms, B1_FDSTAT=0xD009))))
     cases.append(('extent', lambda: check_extent(isl + bytes(0x1000 - len(isl) + 1))))
+    flat = (K / 'MAUXPLAY.SYSTEM').read_bytes()
+    bad_flat = bytearray(flat)
+    bad_flat[syms['PRC_SIG_TST'] - 0x2000] = 0x4C      # jmp (cell) -> jmp abs
+    cases.append(('stub', lambda: check_stubs(bytes(bad_flat), syms)))
     cases.append(('probe', lambda: check_probe(main_c, core_c.replace('!lc', 'lc'))))
     cases.append(('probe order', lambda: check_probe(
         main_c.replace('if (has_lc())', 'if (0)'), core_c)))
@@ -197,7 +231,7 @@ def main():
         self_test()
         return 0
     isl = run(ROOT, OBJ, K, A2BOOT)
-    print('  island: %d B at $D000-$%04X, vectors + record + callers checked' %
+    print('  island: %d B at $D000-$%04X, vectors + stubs + record + callers checked' %
           (len(isl), 0xD000 + len(isl) - 1))
     print('check-bank1-map: PASS')
     return 0

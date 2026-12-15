@@ -21,13 +21,16 @@
 ;   - flat callees run from main RAM and are bank-independent;
 ;   - the island must not be IRQ-reachable (the syscall path is not).
 ;
-; The vector table is first so the kernel's fixed B1_* addresses
-; ($D000/$D003/$D006) stay put; check-bank1-map.py verifies that the vectors
-; jump to the three entries below and that direct.equ's constants agree.
+; The vector table is first so the kernel's fixed B1_* addresses stay put;
+; check-bank1-map.py verifies that the vectors jump to the entries below and
+; that direct.equ's constants agree. A2-1090 appended the PSTAT, SIGNAL,
+; SIGPEND, POOL_INIT, SIG_TST, SIG_ZRO, SIG_INH and SIG_DSP vectors after
+; the A2-1085 three ($D000/$D003/$D006) without moving them.
 ;
-; The three routines are the A2-1077 T1 procmli2.s cluster, moved verbatim
-; except for the K_-prefixed flat symbols from kbind.inc. The hosted build
-; keeps src/kernel/procmli2.s; the direct kernel patch removes it.
+; The routines are the A2-1077 T1 clusters, moved verbatim except for the
+; K_-prefixed flat symbols from kbind.inc (and the two softswitch operands
+; that became calls to flat sched.s helpers, A2-1090). The hosted build
+; keeps the src/kernel/ modules; the direct kernel patch removes them.
 
         .include "kbind.inc"
 
@@ -37,9 +40,24 @@ b1_vec:
         jmp     b1_dup2_set            ; $D000 = B1_DUP2_SET
         jmp     b1_dup2                ; $D003 = B1_DUP2
         jmp     b1_fdstat              ; $D006 = B1_FDSTAT
+        jmp     b1_pstat               ; $D009 = B1_PSTAT
+        jmp     b1_signal              ; $D00C = B1_SIGNAL
+        jmp     b1_sigpend             ; $D00F = B1_SIGPEND
+        jmp     b1_pool_init           ; $D012 = B1_POOL_INIT
+        jmp     b1_sig_tst             ; $D015 = B1_SIG_TST
+        jmp     b1_sig_zro             ; $D018 = B1_SIG_ZRO
+        jmp     b1_sig_inh             ; $D01B = B1_SIG_INH
+        jmp     b1_sig_dsp             ; $D01E = B1_SIG_DSP
 
         .segment "CODE"
         .export b1_dup2_set, b1_dup2, b1_fdstat
+        .export b1_pstat, b1_signal, b1_sigpend, b1_pool_init
+        .export b1_sig_tst, b1_sig_zro, b1_sig_inh, b1_sig_dsp
+        .export b1_pool_addbank, b1_pool_release, b1_pool_syscall
+
+        .include "bank1_pool.inc"
+        .include "bank1_sig.inc"
+        .include "bank1_pstat.inc"
 
 ; PRC_DUP2_SET -- point one fd slot at an already-open object.
 ; IN: K_P_PID / K_P_FD = the destination, K_P_OBJ = the OFT object.

@@ -29,7 +29,9 @@ def headroom(sym, flat):
     require(sym['KSEG_LOW'] == 0x2000 + len(flat), 'flat binary/listing length')
     # The socket entry arms occupy flat/LSEG space and their implementations
     # occupy LSEG2. Reserve the remaining headroom of the socket parent.
-    budget('flat', sym['PT_HOLD'] - sym['KSEG_LOW'], 63)
+    # A2-1090 (P4.10c): the flat reserve floor is 512 B, not 63 -- the
+    # recovered P4.10 headroom is a budget future features must not eat.
+    budget('flat', sym['PT_HOLD'] - sym['KSEG_LOW'], 512)
     for seg, limit, floor in [('LSEG', 0x1b00, 67), ('LSEG2', 0xd400, 249),
                               ('KSEG', 0xe000, 1)]:
         start, end = sym[seg+'_ORG'], sym[seg+'_END']
@@ -155,7 +157,10 @@ def bank1(sym, image, listing):
     end = start + len(image)
     require(end <= 0xE000, 'bank1 island past $DFFF')
     require(end <= 0xDFFB, 'bank1 island uses the KSEG $DFFB-$DFFF cells')
-    for i, name in enumerate(('B1_DUP2_SET', 'B1_DUP2', 'B1_FDSTAT')):
+    vectors = ('B1_DUP2_SET', 'B1_DUP2', 'B1_FDSTAT', 'B1_PSTAT',
+               'B1_SIGNAL', 'B1_SIGPEND', 'B1_POOL_INIT', 'B1_SIG_TST',
+               'B1_SIG_ZRO', 'B1_SIG_INH', 'B1_SIG_DSP')
+    for i, name in enumerate(vectors):
         require(sym[name] == start + 3 * i, 'bank1 vector ' + name)
         require(image[3 * i] == 0x4C, 'bank1 vector opcode ' + name)
     pc = start
@@ -163,7 +168,7 @@ def bank1(sym, image, listing):
     instructions = 0
     for line in listing.splitlines():
         if line.startswith('.segment "CODE"'):
-            pc = start + 9          # VEC is the first 9 bytes of the image
+            pc = start + 33         # VEC is the first 33 bytes (11 x jmp)
             continue
         m = re.match(r'^[0-9A-F]{6}r\s+\d+\s+'
                      r'(?:((?:[0-9A-F]{2}|rr)(?: (?:[0-9A-F]{2}|rr))*)\s+)?'
