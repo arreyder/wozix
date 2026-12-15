@@ -134,6 +134,9 @@ bash scripts/test-a2boot-floppy.sh
 echo "== host-scripts: ProDOS-free maux kernel (A2-879) =="
 python3 -W error -B -m unittest discover -s scripts -p 'test_check_lc_map.py'
 bash scripts/test-direct-minix.sh
+echo "== host-scripts: direct kernel static dead-code audit (A2-1154) =="
+python3 -I -B scripts/check-dead-code.py --self-test
+python3 -I -B scripts/check-dead-code.py
 # The direct gate may skip when its upstream release fixture is absent.
 if [ -f third_party/src/maux-patched/build/play.po ]; then
     echo "== host-scripts: direct memory attribution =="
