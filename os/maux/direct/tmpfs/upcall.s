@@ -16,7 +16,7 @@ tmpfs_execute:
         stx $f7
         ldx parms+1
         stx $f8
-        ldx #58
+        ldx $53
         jsr $0148
         plx
         stx $f8

@@ -59,7 +59,9 @@ struct a2k_move {
 
 /* Check the header in sector 0 of an image of `sectors` sectors on a machine
  * with `banks` aux banks and (lc) a Language Card. Version 1 images carry no
- * LC bank 1 segments; version 2 may. MX_OK or MX_EBADK. */
+ * LC bank 1 segments; version 2 may; version 3 aux banks are top-relative
+ * (a k = 2 tmpfs segment is left out below A2K_TMPFS_BANKS). MX_OK or
+ * MX_EBADK. */
 u8 a2k_check(const u8 *hdr, u8 banks, u16 sectors, u8 lc);
 
 /* Load every segment of an open image: aux segments into place, LC bank 1

@@ -10,7 +10,9 @@ installing again (this script's `install`).
                         --kernel F [--old F] [--cmdline TEXT] [--zones N]
   a2boot_image.py install --stage1 F --image IMG
   a2boot_image.py kernel --out F --entry ADDR SEGMENT...
-      SEGMENT is main:ADDR:FILE, auxN:ADDR:FILE or lcb1:ADDR:FILE (Apple
+      SEGMENT is main:ADDR:FILE, auxN:ADDR:FILE, top1/top2:ADDR:FILE
+      (version-3 top-relative: top1 the VFS, top2 the tmpfs, which must be
+      the last segment) or lcb1:ADDR:FILE (Apple
       LC bank 1, $D000-$DFFF; makes the image version 2)
 """
 import argparse
@@ -120,12 +122,20 @@ def install(stage1, image):
 
 # ---------------------------------------------------------------- kernel image
 def kernel(out, entry, segments):
-    """segments: [(type, bank, addr, bytes)]"""
+    """segments: [(type, bank, addr, bytes)]; type 3 = a version-3 aux
+    segment whose bank is top-relative (1 the VFS, 2 the tmpfs)."""
     if not 0 < len(segments) <= 12:
         die('1 to 12 segments')
-    # Version 2 is exactly "carries an LC bank 1 segment": a version-1 image
-    # stays loadable by an old stage 2 (and by /boot/maux.old's rollback).
-    version = 2 if any(kind == 2 for kind, _, _, _ in segments) else 1
+    top2 = [i for i, s in enumerate(segments) if s[0] == 3 and s[1] == 2]
+    if len(top2) > 1 or (top2 and top2[0] != len(segments) - 1) or \
+       len([s for s in segments if s[0] == 3 and s[1] == 1]) > 1 or \
+       any(s[0] == 3 and s[1] not in (1, 2) for s in segments):
+        die('top-relative aux segments: one VFS, one tmpfs, tmpfs last')
+    # Version 3 carries top-relative aux banks; version 2 an LC bank 1
+    # segment; version 1 neither, and it stays loadable by an old stage 2
+    # (the /boot/maux.old rollback).
+    version = 3 if any(kind == 3 for kind, _, _, _ in segments) else \
+              2 if any(kind == 2 for kind, _, _, _ in segments) else 1
     head = bytearray(SECTOR)
     head[0:4] = b'A2K1'
     head[4] = version
@@ -133,6 +143,8 @@ def kernel(out, entry, segments):
     struct.pack_into('<H', head, 6, entry)
     body = bytearray()
     for i, (kind, bank, addr, blob) in enumerate(segments):
+        if kind == 3:
+            kind = 1                 # on the image: an aux segment
         lo, hi = (0xD000, 0xE000) if kind == 2 else (0, 0xC000)
         if not blob or addr < lo or addr + len(blob) > hi:
             die('segment %d does not fit' % i)
@@ -150,6 +162,8 @@ def segment(spec):
             kind, bank = 0, 0
         elif where.startswith('aux'):
             kind, bank = 1, int(where[3:])
+        elif where.startswith('top'):
+            kind, bank = 3, int(where[3:])     # version-3 top-relative
         elif where == 'lcb1':
             kind, bank = 2, 0
         else:

@@ -16,7 +16,8 @@ Checks:
      kernel's fixed B1_* constants name exactly those addresses;
   3. callers: the only kernel references to the island are the kdisp.s table
      slots and procfile2.s's `da B1_DUP2_SET` (the IRQ path never sees it);
-  4. record: maux.a2k is version 2, carries exactly one LC bank 1 record at
+  4. record: maux.a2k is version 2 or 3 (A2-1108), carries exactly one LC
+   bank 1 record at
      $D000 with the island's bytes, and no other record overlaps the window;
   5. probe: a2boot probes the Language Card before loading and refuses an LC
      record when the probe failed.
@@ -49,7 +50,7 @@ def parse_labels(text):
 
 
 def parse_a2k(image):
-    if len(image) < 512 or image[:4] != b'A2K1' or image[4] not in (1, 2):
+    if len(image) < 512 or image[:4] != b'A2K1' or image[4] not in (1, 2, 3):
         raise Bad('A2K1 header')
     recs = []
     offset = 512
@@ -141,8 +142,8 @@ def check_stubs(flat, syms):
 
 
 def check_record(isl, version, recs):
-    if version != 2:
-        raise Bad('image version %d, want 2' % version)
+    if version not in (2, 3):
+        raise Bad('image version %d, want 2 or 3' % version)
     lc = [(kind, bank, addr, length, blob) for kind, bank, addr, length, blob in recs
           if kind == 2]
     if len(lc) != 1:

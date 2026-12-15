@@ -134,10 +134,15 @@ check('memtest FAILED in bank 40' in sc and bi[35] == 41 and
       not bi[8] & 0x08 and handed_over(st, bi),
       'a stuck bit is found, reported and passed on', sc)
 st, bi, sc = run('full.hdv', '--banks', '0', '--on', DOWN, '1',
-                 '--until', 'needs aux memory')
-check(st['cols'] == '40' and 'maux needs aux memory' in sc and
+                 '--until', '4 banks')
+check(st['cols'] == '40' and '4 banks' in sc and
       bi[9] == 0 and not bi[8] & 0x03,
       'no aux memory: 40 columns, and says why it cannot boot', sc)
+st, bi, sc = run('full.hdv', '--banks', '3', '--on', DOWN, '1',
+                 '--until', '4 banks')
+check('RAM 192 KiB aux (3 banks)' in sc and '4 banks' in sc and
+      bi[9] == 3 and not handed_over(st, bi),
+      '3 banks: refused with the count it needs', sc)
 st, bi, sc = run('full.hdv', '--nmos', '--until', 'needs a 65C02')
 check('maux needs a 65C02' in sc, 'an NMOS 6502 is told', sc)
 

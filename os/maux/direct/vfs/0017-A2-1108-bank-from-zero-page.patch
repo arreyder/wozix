@@ -1,0 +1,40 @@
+A2-1108: the VFS bank is the boot placement, not a fixed 59.
+a2boot leaves the VFS bank in main zero page $54 (and the live bulk bank in
+$52); the page-1 windows and the resident vfs_call read those cells.  See
+os/maux/direct/kernel/0024-A2-1108-top-of-ram-bank-placement.patch.
+
+--- a/os/maux/vfs/p1code.s
++++ b/os/maux/vfs/p1code.s
+@@ -21,10 +21,10 @@
+         sta RAMWRTOFF
+         .assert * = P1_GAP_CALL, lderror, "standalone gap patch site"
+         jsr VFS_IRQ_GAP         ; select process bank and protect copy cells
+-        ldy #RW_VFS_BANK        ; a gap interrupt may have moved $C073
++        ldy $54                 ; the VFS bank (zero page, A2-1108)
+         sty RWBANK
+         jsr p1_dispatch
+-        ldy #RW_VFS_BANK        ; the Main routine may have opened its
++        ldy $52                 ; the live bulk bank (A2-1108)
+         sty RWBANK              ; own interrupt window
+         sta RAMRDON             ; back to Bank 59
+         sta RAMWRTON
+--- a/os/maux/vfs/vfsp1_asm.s
++++ b/os/maux/vfs/vfsp1_asm.s
+@@ -42,7 +42,7 @@
+         sta K_CPY_MAIN+1
+         lda #P1_CODE_LEN
+         sta K_CPY_LEN
+-        lda #RW_VFS_BANK
++        lda $54                 ; the VFS bank (zero page, A2-1108)
+         sta RWBANK
+         jsr COPYIN_ENTRY
+         lda vfs_cur_bank
+@@ -93,7 +93,7 @@
+         sta PAGE2OFF            ; memory select only (80STORE on)
+ :       pha
+         sta CLR80STORE          ; (harmless if already off)
+-        lda #RW_VFS_BANK
++        lda $54                 ; the VFS bank (zero page, A2-1108)
+         sta RWBANK
+         jsr P1_AUXCALL
+         sta vfs_err             ; A2-580: keep the translated error byte

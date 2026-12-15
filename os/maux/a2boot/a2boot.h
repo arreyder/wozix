@@ -83,8 +83,30 @@ typedef unsigned long u32;
  * The entry is jumped to with interrupts off, decimal clear, the stack at
  * $FF, main memory, ZP and stack selected, RamWorks bank 0, ROM at
  * $D000-$FFFF, text mode in BI_COLS columns. */
-#define A2K_VERSION   2
+#define A2K_VERSION   3
 #define A2K_VERSION_1 1     /* accepted: no LC bank 1 segments */
+#define A2K_VERSION_2 2     /* accepted: LC bank 1 segments */
+/* Version 3 adds top-relative aux banks.  An aux segment's bank byte is
+ * 1: the VFS, physical bank banks-2 (never the top bank, which parks the
+ * main segments until the jump); or 2: the tmpfs, banks-3 -- left out
+ * entirely, and only there, below A2K_TMPFS_BANKS.  An older stage refuses
+ * a version-3 image, and a version-1/2 image keeps its literal banks, so
+ * /boot/maux.old rollback stays clean. */
+#define A2K_MIN_BANKS 4     /* 256 KiB: VFS + a shell + a foreground program */
+#define A2K_TMPFS_BANKS 8   /* 512 KiB: VFS + tmpfs + room for processes */
+/* The loader leaves the placement in main zero page for the kernel: the
+ * VFS bank, the tmpfs bank (0 = none) and the live bulk-copy bank, which a
+ * Bank-58 call swaps to the tmpfs bank for its duration (A2-1108). */
+#define A2K_ZP_VFS    0x54
+#define A2K_ZP_TMPFS  0x53
+#define A2K_ZP_CUR    0x52
+/* The placement itself: the VFS is the bank below the parking bank and the
+ * tmpfs the one below that, or none below A2K_TMPFS_BANKS.  Keep these the
+ * only copy of the arithmetic. */
+#define A2K_VFS_BANK(banks)   ((u8)((banks) - 2))
+#define A2K_TMPFS_BANK(banks) ((banks) >= A2K_TMPFS_BANKS ? (u8)((banks) - 3) : 0)
+#define A2K_AUX_VFS     1   /* version 3 aux bank byte: the VFS */
+#define A2K_AUX_TMPFS   2   /* version 3 aux bank byte: the tmpfs */
 #define A2K_MAXSEG    12    /* 9 used by the direct image; headroom */
 #define A2K_SEGS      16
 #define A2K_SEGSIZE   8

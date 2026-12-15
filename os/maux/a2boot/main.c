@@ -357,8 +357,8 @@ static void boot(u8 which)
     u8 e, i;
     const u8 *baud = (const u8 *)&opts.baud;     /* little-endian */
 
-    if (!BI[BI_BANKS]) {
-        print("maux needs aux memory\n");
+    if (BI[BI_BANKS] < A2K_MIN_BANKS) {
+        print("4 banks\n");
         return;
     }
     print("loading ");
@@ -389,6 +389,7 @@ static void boot(u8 which)
     BI[BI_VERSION] = 1;
     BI[BI_LENGTH] = BI_SIZE;
     print("ok\n");
+    /* A2-1108: jump_kernel publishes the placement plane in zero page. */
     g_addr = entry;
     g_val = (u8)(BI[BI_BANKS] - 1);              /* the parking bank */
     jump_kernel();

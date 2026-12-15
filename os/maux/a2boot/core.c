@@ -236,8 +236,8 @@ u8 a2k_check(const u8 *hdr, u8 banks, u16 sectors, u8 lc)
     u8 n = hdr[5], inside = 0;
 
     if (hdr[0] != 'A' || hdr[1] != '2' || hdr[2] != 'K' || hdr[3] != '1' ||
-        (hdr[4] != A2K_VERSION_1 && hdr[4] != A2K_VERSION) ||
-        !n || n > A2K_MAXSEG || !banks)
+        hdr[4] < A2K_VERSION_1 || hdr[4] > A2K_VERSION ||
+        !n || n > A2K_MAXSEG || banks < A2K_MIN_BANKS)
         return MX_EBADK;
     for (; n; n--, s += A2K_SEGSIZE) {
         u16 addr = get16(s + 2), len = get16(s + 4);
@@ -247,7 +247,7 @@ u8 a2k_check(const u8 *hdr, u8 banks, u16 sectors, u8 lc)
         if (s[0] == A2K_LC1) {
             /* Apple bank 1, $D000-$DFFF: version 2 only, bank byte 0, and
              * the has_lc probe must have found the card (probe -> load). */
-            if (hdr[4] < A2K_VERSION || !lc || s[1] ||
+            if (hdr[4] < A2K_VERSION_2 || !lc || s[1] ||
                 addr < A2K_LC_LO || len > (u16)(A2K_LC_HI - addr))
                 return MX_EBADK;
         } else if (addr >= A2K_HI || len > (u16)(A2K_HI - addr)) {
@@ -259,8 +259,14 @@ u8 a2k_check(const u8 *hdr, u8 banks, u16 sectors, u8 lc)
             parked += len;
             if (entry >= addr && entry < (u16)(addr + len))
                 inside = 1;
-        } else if (s[0] != A2K_AUX || addr < A2K_AUX_LO ||
-                   s[1] >= (u8)(banks - 1)) {
+        } else if (s[0] != A2K_AUX || addr < A2K_AUX_LO) {
+            return MX_EBADK;
+        } else if (s[0] != A2K_AUX ||
+                   (hdr[4] >= A2K_VERSION ?
+                        ((u8)(s[1] - A2K_AUX_VFS) > 1 ||
+                         (s[1] == A2K_AUX_TMPFS && banks < A2K_TMPFS_BANKS &&
+                          n != 1)) :
+                        s[1] >= (u8)(banks - 1))) {
             return MX_EBADK;
         }
         need += (len + 511) >> 9;
@@ -300,6 +306,12 @@ u8 a2k_load(const struct mxfile *f, u8 banks, u16 *entry,
             park += left;
         } else if (s[0] == A2K_LC1) {
             bank = 0xFF;            /* aux_copy latches $C08B */
+        } else if (head[4] >= A2K_VERSION) {
+            /* Top-relative (A2-1108): 1 the VFS, 2 the tmpfs.  The tmpfs
+             * is the last segment, so a card without room stops here. */
+            if (banks < A2K_TMPFS_BANKS && s[1] == A2K_AUX_TMPFS)
+                break;   /* the tmpfs is last: nothing after it to load */
+            bank = (u8)(banks - 1 - s[1]);
         }
         while (left) {
             u16 now = left < 512 ? left : 512;

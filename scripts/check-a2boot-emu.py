@@ -64,6 +64,7 @@ def main():
         # a few of the banks whose page $40 the memory test borrowed
         spot = [5, 9, 17, 33]
         dumps = [('main', 0x0300, 100), ('main', 0x0400, 1024),
+                 ('main', 0x0052, 3),
                  ('aux0', 0x0400, 1024), ('main', 0x2000, len(stub)),
                  ('aux1', 0x4000, len(auxseg)), ('lcb1', 0xD000, len(lc1seg))]
         dumps += [('aux%d' % b, 0x4000, 256) for b in spot]
@@ -132,6 +133,11 @@ def main():
                  'MAUX STUB RUNNING'):
         if line not in text:
             bad.append('screen lacks %r' % line)
+    # A2-1108: the placement plane, published by jump_kernel: $52 the live
+    # bulk bank, $53 the tmpfs, $54 the VFS -- 62/61/62 of 64 banks here.
+    if mem['main', 0x0052] != bytes([62, 61, 62]):
+        bad.append('placement zero page is %s, want 62/61/62' %
+                   mem['main', 0x0052].hex())
     if mem['main', 0x2000] != stub:
         bad.append('main segment differs from the image')
     if mem['aux1', 0x4000] != auxseg:
