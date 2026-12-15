@@ -5,7 +5,7 @@
 //! bugs. The record emitted per concrete run carries seed/iteration/replay
 //! from Ephyra plus the case, verdict, signature, cycles, and named checks.
 
-use crate::case::{B1Case, B1cCase, KstatCase, RamworksCase, RunlevelCase, SscCase, BASE_SHA, CopyCase, Direction, EPHYRA_REV};
+use crate::case::{B1Case, B1cCase, DoasCase, KstatCase, KstatMaskCase, RamworksCase, RunlevelCase, SscCase, BASE_SHA, CopyCase, Direction, EPHYRA_REV};
 use crate::driver::{CaseResult, artifact_map};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -283,4 +283,31 @@ pub fn assert_runlevel_case(case: &RunlevelCase, mutate: bool) {
     require(r.checks.boot_level, "runlevel:boot_level", "boot runlevel resolution != model");
     require(r.checks.enables, "runlevel:enables", "boot-effective ENABLE_* != model");
     require(r.checks.replay_identical, "runlevel:replay", "two identical driver runs diverged");
+}
+
+/// P4.11a kstat_mask oracle (A2-1128): the batched `SYS_KSTAT` op 2 mask
+/// must equal a full 48-slot scan, keep slot 0 / slot 47 on the patch's
+/// bit order, count exactly the live slots, and replay identically. The
+/// mutation is the off-by-one rotation (`kstat_mask:equivalent`).
+pub fn assert_kstat_mask_case(case: &KstatMaskCase, mutate: bool) {
+    let r = crate::kstat_mask::run_kstat_mask(case, mutate).expect("kstat_mask model run");
+    require(r.checks.equivalent, "kstat_mask:equivalent", "batched mask != 48-slot reference scan");
+    require(r.checks.slot0, "kstat_mask:slot0", "slot 0 is not bit 0 of byte 0");
+    require(r.checks.top_byte, "kstat_mask:top_byte", "slot 47 is not bit 7 of byte 5");
+    require(r.checks.count, "kstat_mask:count", "live count != popcount(mask)");
+    require(r.checks.replay_identical, "kstat_mask:replay", "two identical model runs diverged");
+}
+
+/// P4.6 doas oracle (A2-1128): the real `doas_core.h` parser/matcher must
+/// agree with the transcription per line, per rule, on the first match
+/// and the resulting decision, and on the total match count. The
+/// mutation flips `doas_first` to last-match (`doas:first_match`).
+pub fn assert_doas_case(case: &DoasCase, mutate: bool) {
+    let r = crate::doas::run_doas(case, mutate).expect("doas driver run");
+    require(r.checks.parse_lines, "doas:parse", "per-line parse result != model");
+    require(r.checks.rule_fields, "doas:fields", "parsed rule fields != model");
+    require(r.checks.first_match, "doas:first_match", "first matching rule != model");
+    require(r.checks.decision, "doas:decision", "action/nopass decision != model");
+    require(r.checks.nmatch, "doas:nmatch", "matching rule count != model");
+    require(r.checks.replay_identical, "doas:replay", "two identical driver runs diverged");
 }

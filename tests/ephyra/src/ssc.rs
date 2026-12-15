@@ -212,10 +212,7 @@ pub fn run_ssc(case: &SscCase, mutate: bool) -> Result<SscResult, String> {
     }
     let run = simulate(case, mutate);
     let replay = simulate(case, mutate);
-    // Bytes the peer could deliver inside the write windows if released
-    // (the pre-0026 bug's exposure) and inside a read-only schedule.
-    let deliverable = (case.burst as u32)
-        .min(1 + (case.write_windows as u32 * case.write_cycles) / CHARACTER);
+    // Bytes the peer could deliver inside a read-only schedule.
     let read_only = case.write_windows == 0;
     let read_deliverable =
         (case.burst as u32).min(1 + (case.read_windows as u32 * case.read_cycles) / CHARACTER);

@@ -184,8 +184,24 @@ Knobs: `A2E_TIMEOUT_MS` (per-case driver timeout, default 2000), `A2_ROOT`
   the service-manager rules. Mutation patches a temp `rc_conf.h`
   (`return level >= 2` -> `>= 3`, the dmesg preset) so level 2 diverges
   (`runlevel:enables`, shrink to the minimal case, 2x identical replay).
+- kstat_mask slice (`src/kstat_mask.rs`, `tests/kstat_mask_slice.rs`,
+  A2-1128, P4.11a): transcribes the `kstmask.s` op-2 pass (A2-1114 patch
+  0025) and checks the 6-byte 48-bit active-PID mask against a full
+  48-slot scan over generated spawn/zombie/reap/reuse schedules, with
+  slot 0/47 and every byte boundary pinned. Mutations: an off-by-one
+  rotation (`kstat_mask:equivalent`) and a dropped top byte (`TopByte`,
+  slots 40-47); both kill, shrink to the minimal spawn, and replay 2x.
+- doas slice (`src/doas.rs`, `tests/doas_slice.rs`, A2-1128, P4.6):
+  compiles the real a2-1114 `apps/maux/doas_core.h` with the host gcc
+  (`$A2_DOAS_CORE` override, sibling default) and drives `doas_parse` /
+  `doas_match` / `doas_first` over generated `/etc/doas.conf` cases:
+  per-line parse (comments/blanks skipped, malformed rejected), subject
+  (user/group), target and cmd (full path or base name) matching,
+  first-match precedence (the shipping contract), nmatch and a 2x
+  identical replay. Mutation flips `doas_first` to last-match in a temp
+  header (`doas:first_match`, shrinks to the two matching rules).
 - Campaign runner (`src/campaign.rs`, `tests/campaign_slice.rs`,
-  ROCK-P2f `#4`, A2-1100): `campaign` runs all 12 slices with bounded
+  ROCK-P2f `#4`, A2-1100): `campaign` runs all 14 slices with bounded
   per-seed budgets (`--cases`, default 150 discovery tier; `--smoke`
   = 10/seed) over >=2 fixed seeds and writes one machine-readable
   `campaign-manifest.json` (default temp dir, never a tracked repo

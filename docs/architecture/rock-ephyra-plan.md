@@ -356,3 +356,26 @@ read (`A2_B1C_*` / `A2_KSTAT_*` env overrides exist for relocation).
   patches a temp header copy (dmesg preset `>= 2` -> `>= 3`); the level-2
   case diverges (`runlevel:enables`) and shrinks to the minimal
   no-override case with 2x identical replay.
+
+## 13. A2-1128: `kstat_mask` and `doas` slices (13th and 14th)
+
+- **`kstat_mask` (P4.11a, A2-1114 patch 0025):** `src/kstat_mask.rs`
+  transcribes `kstmask.s`'s one ascending pass over the 48 annex PCB
+  state bytes plus the op-1 reference scan. Checks: byte-for-byte
+  `equivalent`, `slot0` (slot 0 is bit 0), `top_byte` (slot 47 is bit 7
+  of byte 5), `count` (popcount == live slots), replay. The schedule
+  model (`PcbOp::Spawn/SpawnNext/Zombie/Reap`) exercises slot reuse and
+  zombie/stopped liveness. Mutations: `Shift` (reversed per-group bit
+  order -> `kstat_mask:equivalent`) and `TopByte` (mask[5] dropped;
+  kills only when slots 40-47 are live). Campaign kill is `Shift` on a
+  pinned slot-0 + slot-47 case; the search shrinks to a single minimal
+  spawn.
+- **`doas` (P4.6):** `src/doas.rs` compiles the real `doas_core.h` and
+  parses each rendered conf line, then compares per-line rc and fields,
+  the first-match index, the resulting action/nopass, the total match
+  count and two identical replays against the Rust transcription. The
+  shipping contract is FIRST match wins (doas_core.h, `doas.c`,
+  `doas_host_test.c`); the A2-1128 dispatch wording "last-match-wins" is
+  exercised as the mutation (reverse `doas_first` loop in a temp header),
+  which kills on any two matching rules (`doas:first_match`) and shrinks
+  to exactly those two rules.

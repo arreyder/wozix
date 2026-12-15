@@ -25,6 +25,10 @@
 //! a2-ephyra rwreplay <case.json> [--mutate]    (two identical layout runs or exit 1)
 //! a2-ephyra rcase <case.json> [--mutate]       (P5.1 runlevels, A2-1127)
 //! a2-ephyra rreplay <case.json> [--mutate]     (two identical runlevel runs or exit 1)
+//! a2-ephyra kmcase <case.json> [--mutate]      (P4.11a kstat_mask, A2-1128)
+//! a2-ephyra kmreplay <case.json> [--mutate]    (two identical mask runs or exit 1)
+//! a2-ephyra doascase <case.json> [--mutate]    (P4.6 doas rules, A2-1128)
+//! a2-ephyra doasreplay <case.json> [--mutate]  (two identical doas runs or exit 1)
 //! a2-ephyra campaign [--cases N] [--smoke] [--seeds a,b] [--out PATH]
 //!     [--failure-ticket PATH|--failure-ticket-dir DIR] [--force-failure SLICE]
 //!     Bounded discovery over all 9 slices; writes campaign-manifest.json
@@ -36,11 +40,13 @@
 
 use a2_ephyra_adapter::b1c::{b1c_artifact_map, run_b1c};
 use a2_ephyra_adapter::bank1::run_b1;
-use a2_ephyra_adapter::case::{B1Case, B1cCase, CopyCase, DiffCase, Direction, KstatCase, NetCase, PerfCase, ProcCase, RamworksCase, RunlevelCase, SscCase, TinyCase, VfsCase, copy_gen};
+use a2_ephyra_adapter::case::{B1Case, B1cCase, CopyCase, DiffCase, Direction, DoasCase, KstatCase, KstatMaskCase, NetCase, PerfCase, ProcCase, RamworksCase, RunlevelCase, SscCase, TinyCase, VfsCase, copy_gen};
 use a2_ephyra_adapter::kstat::{kstat_artifact_map, run_kstat};
 use a2_ephyra_adapter::ssc::run_ssc;
 use a2_ephyra_adapter::ramworks::run_ramworks;
 use a2_ephyra_adapter::runlevel::run_runlevel;
+use a2_ephyra_adapter::kstat_mask::run_kstat_mask;
+use a2_ephyra_adapter::doas::run_doas;
 use a2_ephyra_adapter::perf::run_perf;
 use a2_ephyra_adapter::net::run_net;
 use a2_ephyra_adapter::vfs::run_vfs;
@@ -88,6 +94,10 @@ fn main() {
         "rwreplay" => cmd_ramworks(&args, true),
         "rcase" => cmd_runlevel(&args, false),
         "rreplay" => cmd_runlevel(&args, true),
+        "kmcase" => cmd_kstat_mask(&args, false),
+        "kmreplay" => cmd_kstat_mask(&args, true),
+        "doascase" => cmd_doas(&args, false),
+        "doasreplay" => cmd_doas(&args, true),
         "campaign" => cmd_campaign(&args),
         other => {
             eprintln!("unknown command {other:?} (expected run|replay|case)");
@@ -936,6 +946,118 @@ fn cmd_runlevel(args: &[String], replay: bool) -> i32 {
             }
             _ => {
                 eprintln!("runlevel replay divergence");
+                1
+            }
+        },
+    }
+}
+
+fn cmd_kstat_mask(args: &[String], replay: bool) -> i32 {
+    let Some(path) = args.get(1) else {
+        eprintln!("usage: a2-ephyra kmcase <case.json> [--mutate]");
+        return 2;
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("read {path}: {e}");
+            return 2;
+        }
+    };
+    let case: KstatMaskCase = match serde_json::from_str(&text) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("parse {path}: {e}");
+            return 2;
+        }
+    };
+    let mutate = args.iter().any(|a| a == "--mutate");
+    let one = |case: &KstatMaskCase| match run_kstat_mask(case, mutate) {
+        Ok(res) => {
+            let mut v = serde_json::to_value(&res).expect("kstat_mask result serializes");
+            v["case"] = serde_json::to_value(case).expect("kstat_mask case serializes");
+            v["mutated"] = serde_json::Value::Bool(mutate);
+            println!("{v}");
+            Some(res)
+        }
+        Err(e) => {
+            eprintln!("model error: {e}");
+            None
+        }
+    };
+    match one(&case) {
+        None => 1,
+        Some(first) if !replay => {
+            if first.passed {
+                0
+            } else {
+                1
+            }
+        }
+        Some(first) => match one(&case) {
+            Some(second)
+                if serde_json::to_value(&second).ok() == serde_json::to_value(&first).ok() =>
+            {
+                0
+            }
+            _ => {
+                eprintln!("kstat_mask replay divergence");
+                1
+            }
+        },
+    }
+}
+
+fn cmd_doas(args: &[String], replay: bool) -> i32 {
+    let Some(path) = args.get(1) else {
+        eprintln!("usage: a2-ephyra doascase <case.json> [--mutate]");
+        return 2;
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("read {path}: {e}");
+            return 2;
+        }
+    };
+    let case: DoasCase = match serde_json::from_str(&text) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("parse {path}: {e}");
+            return 2;
+        }
+    };
+    let mutate = args.iter().any(|a| a == "--mutate");
+    let one = |case: &DoasCase| match run_doas(case, mutate) {
+        Ok(res) => {
+            let mut v = serde_json::to_value(&res).expect("doas result serializes");
+            v["case"] = serde_json::to_value(case).expect("doas case serializes");
+            v["mutated"] = serde_json::Value::Bool(mutate);
+            println!("{v}");
+            Some(res)
+        }
+        Err(e) => {
+            eprintln!("driver error: {e}");
+            None
+        }
+    };
+    match one(&case) {
+        None => 1,
+        Some(first) if !replay => {
+            if first.passed {
+                0
+            } else {
+                1
+            }
+        }
+        Some(first) => match one(&case) {
+            Some(second)
+                if serde_json::to_value(&second).ok() == serde_json::to_value(&first).ok() =>
+            {
+                0
+            }
+            _ => {
+                eprintln!("doas replay divergence");
                 1
             }
         },

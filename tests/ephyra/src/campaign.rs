@@ -1,5 +1,5 @@
 //! Consolidated campaign runner (A2-1100, ROCK-P2f `#4`): runs all
-//! twelve ROCK slices (`copy`, `bank1`, `b1c`, `kstat`, `diff`, `proc`, `vfs`, `net`, `ssc`, `ramworks`, `runlevel`,
+//! fourteen ROCK slices (`copy`, `bank1`, `b1c`, `kstat`, `diff`, `proc`, `vfs`, `net`, `ssc`, `ramworks`, `runlevel`, `kstat_mask`, `doas`,
 //! `perf`) under fixed seeds with bounded case budgets and emits one
 //! machine-readable manifest. HOST/model evidence tier only: every
 //! number comes from the deterministic host drivers (`a2emu65`,
@@ -13,8 +13,8 @@
 //! stored case twice and compares the whole serialized results.
 
 use crate::case::{
-    BASE_SHA, B1Case, B1cCase, CardState, CopyCase, DiffCase, Direction, EPHYRA_REV, KstatCase, NetCase, OpKind,
-    PerfCase, ProcCase, RamworksCase, RunlevelCase, SscCase, Seg, VfsCase, VfsKind, b1_gen, b1c_gen, copy_gen, diff_gen, kstat_gen, net_gen, perf_gen, ramworks_gen, runlevel_gen, ssc_gen,
+    BASE_SHA, B1Case, B1cCase, CardState, CopyCase, DiffCase, Direction, DoasCase, EPHYRA_REV, KstatCase, KstatMaskCase, NetCase, OpKind,
+    PerfCase, ProcCase, RamworksCase, RunlevelCase, SscCase, Seg, VfsCase, VfsKind, b1_gen, b1c_gen, copy_gen, diff_gen, doas_gen, kstat_gen, kstat_mask_gen, net_gen, perf_gen, ramworks_gen, runlevel_gen, ssc_gen,
     proc_gen, vfs_gen,
 };
 use crate::ticket::FailureRecord;
@@ -724,6 +724,175 @@ fn run_runlevel_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     finish("runlevel", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
+fn run_kstat_mask_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<KstatMaskCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_kstat_mask", seed, per_seed), kstat_mask_gen(), |case: KstatMaskCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            let live = crate::kstat_mask::live_slots(&case);
+            for s in [0u8, 7, 8, 39, 40, 47] {
+                if live.contains(&s) {
+                    a.coverage.insert(format!("slot_{s}"));
+                }
+            }
+            if live.len() == crate::kstat_mask::PCB_SLOTS {
+                a.coverage.insert("full_table".into());
+            }
+            if case.ops.iter().any(|op| matches!(op, crate::case::PcbOp::SpawnNext { .. })) {
+                a.coverage.insert("spawn_next".into());
+            }
+            if case.ops.iter().any(|op| matches!(op, crate::case::PcbOp::Reap { .. })) {
+                a.coverage.insert("reap".into());
+            }
+            if case.ops.iter().any(|op| matches!(op, crate::case::PcbOp::Zombie { .. })) {
+                a.coverage.insert("zombie".into());
+            }
+            match crate::kstat_mask::run_kstat_mask(&case, false) {
+                Ok(r) => {
+                    if r.passed { a.passed += 1 } else { a.failed += 1 }
+                }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE {
+                s.push(case);
+            }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    // The mutation kills whenever any slot is live; pin slot 0 + slot 47
+    // so both boundary bits and the top byte are exercised.
+    if !stored.is_empty() {
+        stored[0] = KstatMaskCase {
+            ops: vec![
+                crate::case::PcbOp::Spawn { slot: 0, state: 1 },
+                crate::case::PcbOp::Spawn { slot: 47, state: 1 },
+            ],
+        };
+    }
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    for c in &stored {
+        kill.attempts += 1;
+        if let Ok(r) = crate::kstat_mask::run_kstat_mask(c, true) {
+            if !r.passed {
+                kill.killed = true;
+                kill.signature = r.failure_signature.clone();
+                break;
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::kstat_mask::run_kstat_mask(c, false),
+            crate::kstat_mask::run_kstat_mask(c, false),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("kstat_mask", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_doas_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<DoasCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_doas", seed, per_seed), doas_gen(), |case: DoasCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            let model = crate::doas::model(&case);
+            a.coverage.insert(match model.matched {
+                Some(_) => "match".into(),
+                None => "no_match".into(),
+            });
+            if model.nmatch >= 2 {
+                a.coverage.insert("precedence".into());
+            }
+            if model.nopass {
+                a.coverage.insert("nopass".into());
+            }
+            if model.rules.iter().any(|r| r.is_group) {
+                a.coverage.insert("group".into());
+            }
+            if model.rules.iter().any(|r| !r.cmd.is_empty()) {
+                a.coverage.insert("cmd".into());
+            }
+            if case.lines.iter().any(|l| matches!(l, crate::case::DoasLine::Bad(_))) {
+                a.coverage.insert("malformed".into());
+            }
+            match crate::doas::run_doas(&case, false) {
+                Ok(r) => {
+                    if r.passed { a.passed += 1 } else { a.failed += 1 }
+                }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE {
+                s.push(case);
+            }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    // Precedence pin: two matching rules with opposite actions; the
+    // last-match mutation must flip the decision.
+    if !stored.is_empty() {
+        stored[0] = DoasCase {
+            lines: vec![
+                crate::case::DoasLine::Rule(crate::case::DoasRuleCase {
+                    action: 1,
+                    nopass: true,
+                    is_group: false,
+                    subject: "alice".into(),
+                    target: String::new(),
+                    cmd: String::new(),
+                }),
+                crate::case::DoasLine::Rule(crate::case::DoasRuleCase {
+                    action: 0,
+                    nopass: false,
+                    is_group: false,
+                    subject: "alice".into(),
+                    target: String::new(),
+                    cmd: String::new(),
+                }),
+            ],
+            user: "alice".into(),
+            groups: Vec::new(),
+            target: "root".into(),
+            cmd: "/bin/ls".into(),
+        };
+    }
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    for c in &stored {
+        kill.attempts += 1;
+        if let Ok(r) = crate::doas::run_doas(c, true) {
+            if !r.passed {
+                kill.killed = true;
+                kill.signature = r.failure_signature.clone();
+                break;
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (crate::doas::run_doas(c, false), crate::doas::run_doas(c, false)) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("doas", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
 fn run_perf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     let acc = Mutex::new(Acc::default());
     let stored: Mutex<Vec<PerfCase>> = Mutex::new(Vec::new());
@@ -976,6 +1145,8 @@ pub fn find_failure(slice: &str, seeds: &[u64], cases: u64, mutate: bool) -> Opt
         "ssc" => find!(ssc_gen(), SscCase, crate::ssc::run_ssc),
         "ramworks" => find!(ramworks_gen(), RamworksCase, crate::ramworks::run_ramworks),
         "runlevel" => find!(runlevel_gen(), RunlevelCase, crate::runlevel::run_runlevel),
+        "kstat_mask" => find!(kstat_mask_gen(), KstatMaskCase, crate::kstat_mask::run_kstat_mask),
+        "doas" => find!(doas_gen(), DoasCase, crate::doas::run_doas),
         "perf" => find!(perf_gen(), PerfCase, crate::perf::run_perf),
         _ => None,
     }
@@ -1049,7 +1220,7 @@ pub fn run_campaign_with_force(
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 12] = [
+const SLICES: [(&str, SliceFn); 14] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -1061,6 +1232,8 @@ const SLICES: [(&str, SliceFn); 12] = [
     ("ssc", run_ssc_slice),
     ("ramworks", run_ramworks_slice),
     ("runlevel", run_runlevel_slice),
+    ("kstat_mask", run_kstat_mask_slice),
+    ("doas", run_doas_slice),
     ("perf", run_perf_slice),
 ];
 

@@ -2001,3 +2001,413 @@ fn mutate_runlevel(c: &RunlevelCase, g: &mut Source) -> RunlevelCase {
 pub fn runlevel_gen() -> impl ephyra::Gen<Value = RunlevelCase> {
     gen_runlevel.with_shrink(shrink_runlevel).with_mutate(mutate_runlevel).boxed()
 }
+
+// ------------------------------------------------------------------
+// A2-1128: kstat_mask slice (P4.11a) + doas slice (P4.6)
+// ------------------------------------------------------------------
+
+/// One scheduling operation on the 48-slot annex PCB table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum PcbOp {
+    /// Spawn into an explicit slot; a no-op unless the slot is UNUSED.
+    Spawn { slot: u8, state: u8 },
+    /// Spawn into the lowest UNUSED slot (the kernel allocator's order).
+    SpawnNext { state: u8 },
+    /// Live slot -> zombie.
+    Zombie { slot: u8 },
+    /// Zombie -> UNUSED (the wait() reap).
+    Reap { slot: u8 },
+}
+
+/// A spawn/exit/zombie/reap/slot-reuse schedule; the oracle applies it to
+/// an empty table and compares the batched mask with a 48-slot scan.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KstatMaskCase {
+    pub ops: Vec<PcbOp>,
+}
+
+const KSTAT_MASK_MAX_OPS: usize = 64;
+
+fn pcb_live_state(g: &mut Source) -> u8 {
+    *g.pick(&[1u8, 2, 3, 5]) // RUNNABLE/RUNNING/BLOCKED/STOPPED
+}
+
+fn pcb_slot(g: &mut Source) -> u8 {
+    if g.int(0u8..2) == 0 {
+        *g.pick(&[0u8, 7, 8, 39, 40, 47])
+    } else {
+        g.int(0u8..48)
+    }
+}
+
+impl KstatMaskCase {
+    pub fn in_support(&self) -> bool {
+        self.ops.len() <= KSTAT_MASK_MAX_OPS
+            && self.ops.iter().all(|op| match op {
+                PcbOp::Spawn { slot, state } => *slot < 48 && (1..=5).contains(state),
+                PcbOp::SpawnNext { state } => (1..=5).contains(state),
+                PcbOp::Zombie { slot } | PcbOp::Reap { slot } => *slot < 48,
+            })
+    }
+
+    /// Strictly-decreasing measure: prefer few ops, low slots, RUNNABLE.
+    pub fn size(&self) -> u64 {
+        self.ops
+            .iter()
+            .map(|op| match op {
+                PcbOp::Spawn { slot, state } => 1 + *slot as u64 + (*state as u64).saturating_sub(1),
+                PcbOp::SpawnNext { state } => 8 + (*state as u64).saturating_sub(1),
+                PcbOp::Zombie { slot } | PcbOp::Reap { slot } => 1 + *slot as u64,
+            })
+            .sum()
+    }
+}
+
+fn gen_kstat_mask(g: &mut Source) -> KstatMaskCase {
+    let n = g.int(1usize..=20);
+    let mut ops = Vec::new();
+    for _ in 0..n {
+        ops.push(match g.int(0u8..=7) {
+            0 | 1 | 2 => PcbOp::Spawn { slot: pcb_slot(g), state: pcb_live_state(g) },
+            3 => PcbOp::SpawnNext { state: pcb_live_state(g) },
+            4 | 5 => PcbOp::Zombie { slot: pcb_slot(g) },
+            _ => PcbOp::Reap { slot: pcb_slot(g) },
+        });
+    }
+    KstatMaskCase { ops }
+}
+
+fn shrink_kstat_mask(
+    c: &KstatMaskCase,
+    visitor: &mut dyn FnMut(KstatMaskCase) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    let try_visit = |cand: KstatMaskCase, visitor: &mut dyn FnMut(KstatMaskCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    let n = c.ops.len();
+    if n > 1 {
+        for i in 0..n.min(3) {
+            let mut ops = c.ops.clone();
+            ops.remove(i);
+            try_visit(KstatMaskCase { ops }, visitor)?;
+        }
+        if n > 2 {
+            try_visit(KstatMaskCase { ops: c.ops[..n / 2].to_vec() }, visitor)?;
+        }
+    }
+    for i in 0..n.min(2) {
+        let variant = |op: PcbOp| -> KstatMaskCase {
+            let mut ops = c.ops.clone();
+            ops[i] = op;
+            KstatMaskCase { ops }
+        };
+        match c.ops[i] {
+            PcbOp::Spawn { slot, state } => {
+                if slot > 0 {
+                    try_visit(variant(PcbOp::Spawn { slot: 0, state }), visitor)?;
+                }
+                if state > 1 {
+                    try_visit(variant(PcbOp::Spawn { slot, state: 1 }), visitor)?;
+                }
+            }
+            PcbOp::SpawnNext { state } => {
+                try_visit(variant(PcbOp::Spawn { slot: 0, state }), visitor)?;
+            }
+            PcbOp::Zombie { slot } if slot > 0 => {
+                try_visit(variant(PcbOp::Zombie { slot: 0 }), visitor)?;
+            }
+            PcbOp::Reap { slot } if slot > 0 => {
+                try_visit(variant(PcbOp::Reap { slot: 0 }), visitor)?;
+            }
+            _ => {}
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_kstat_mask(c: &KstatMaskCase, g: &mut Source) -> KstatMaskCase {
+    let mut m = c.clone();
+    if m.ops.is_empty() {
+        m.ops.push(PcbOp::Spawn { slot: pcb_slot(g), state: pcb_live_state(g) });
+        return m;
+    }
+    match g.int(0u8..=3) {
+        0 => {
+            let i = g.int(0..m.ops.len());
+            m.ops.remove(i);
+        }
+        1 => {
+            let i = g.int(0..m.ops.len());
+            m.ops[i] = PcbOp::Spawn { slot: pcb_slot(g), state: pcb_live_state(g) };
+        }
+        2 => {
+            let i = g.int(0..m.ops.len());
+            m.ops[i] = PcbOp::Zombie { slot: pcb_slot(g) };
+        }
+        _ => {
+            if m.ops.len() < 24 {
+                m.ops.push(PcbOp::SpawnNext { state: pcb_live_state(g) });
+            }
+        }
+    }
+    if m.ops.len() > 24 {
+        m.ops.truncate(24);
+    }
+    m
+}
+
+/// Generator for the kstat_mask slice, shrinker/mutator attached.
+pub fn kstat_mask_gen() -> impl ephyra::Gen<Value = KstatMaskCase> {
+    gen_kstat_mask.with_shrink(shrink_kstat_mask).with_mutate(mutate_kstat_mask).boxed()
+}
+
+// ---- doas ----------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoasRuleCase {
+    pub action: u8, // 0 deny, 1 permit
+    pub nopass: bool,
+    pub is_group: bool,
+    pub subject: String,
+    pub target: String, // "" = any target
+    pub cmd: String,    // "" = any command
+}
+
+/// One rendered conf line.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DoasLine {
+    Rule(DoasRuleCase),
+    /// One of `crate::doas::BAD_LINES`.
+    Bad(u8),
+    /// A blank line (comment/blank must be skipped by the parser).
+    Skip,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoasCase {
+    pub lines: Vec<DoasLine>,
+    pub user: String,
+    pub groups: Vec<String>,
+    pub target: String,
+    pub cmd: String,
+}
+
+const DOAS_USERS: [&str; 4] = ["alice", "bob", "carol", "dave"];
+const DOAS_GROUPS: [&str; 3] = ["wheel", "staff", "users"];
+const DOAS_PATHS: [&str; 4] = ["/bin/ls", "/usr/bin/cat", "/bin/echo", "/opt/tool"];
+
+impl DoasCase {
+    pub fn in_support(&self) -> bool {
+        let rules = self.lines.iter().filter(|l| matches!(l, DoasLine::Rule(_))).count();
+        let bad = self.lines.iter().filter(|l| matches!(l, DoasLine::Bad(_))).count();
+        rules <= 8
+            && bad <= 6
+            && self.lines.len() <= 20
+            && !self.user.is_empty()
+            && self.user.len() < 24
+            && self.groups.len() <= 4
+            && self.groups.iter().all(|g| !g.is_empty() && g.len() < 24)
+            && !self.target.is_empty()
+            && self.target.len() < 24
+            && !self.cmd.is_empty()
+            && self.cmd.len() < 72
+            && self.lines.iter().all(|l| match l {
+                DoasLine::Rule(r) => {
+                    !r.subject.is_empty()
+                        && r.subject.len() < 24
+                        && r.target.len() < 24
+                        && r.cmd.len() < 72
+                        && r.action <= 1
+                        && (!r.nopass || r.action == 1)
+                }
+                DoasLine::Bad(id) => (*id as usize) < crate::doas::BAD_LINES.len(),
+                DoasLine::Skip => true,
+            })
+    }
+
+    /// Strictly-decreasing measure: rendered conf + request size.
+    pub fn size(&self) -> u64 {
+        let conf: usize = self
+            .lines
+            .iter()
+            .map(|l| match l {
+                DoasLine::Rule(r) => {
+                    8 + r.subject.len()
+                        + r.target.len()
+                        + r.cmd.len()
+                        + (r.is_group as usize)
+                        + (r.nopass as usize) * 7
+                }
+                DoasLine::Bad(_) => 12,
+                DoasLine::Skip => 1,
+            })
+            .sum();
+        (conf
+            + self.user.len()
+            + self.target.len()
+            + self.cmd.len()
+            + self.groups.iter().map(|g| g.len() + 1).sum::<usize>()) as u64
+    }
+}
+
+fn gen_doas(g: &mut Source) -> DoasCase {
+    let user = DOAS_USERS[g.int(0usize..4)].to_string();
+    let mut groups = Vec::new();
+    for gr in DOAS_GROUPS {
+        if g.int(0u8..2) == 0 {
+            groups.push(gr.to_string());
+        }
+    }
+    let target = DOAS_USERS[g.int(0usize..4)].to_string();
+    let cmd = DOAS_PATHS[g.int(0usize..4)].to_string();
+    let n = g.int(0usize..=8);
+    let mut lines = Vec::new();
+    for _ in 0..n {
+        lines.push(match g.int(0u8..=9) {
+            0 => DoasLine::Bad(g.int(0u8..10)),
+            1 => DoasLine::Skip,
+            _ => {
+                let action = if g.int(0u8..4) == 0 { 0 } else { 1 };
+                let nopass = action == 1 && g.int(0u8..2) == 0;
+                let is_group = g.int(0u8..3) == 0;
+                let subject = if is_group {
+                    DOAS_GROUPS[g.int(0usize..3)].to_string()
+                } else {
+                    DOAS_USERS[g.int(0usize..4)].to_string()
+                };
+                let rtarget = if g.int(0u8..2) == 0 {
+                    String::new()
+                } else {
+                    DOAS_USERS[g.int(0usize..4)].to_string()
+                };
+                let rcmd = if g.int(0u8..2) == 0 {
+                    String::new()
+                } else {
+                    DOAS_PATHS[g.int(0usize..4)].to_string()
+                };
+                DoasLine::Rule(DoasRuleCase { action, nopass, is_group, subject, target: rtarget, cmd: rcmd })
+            }
+        });
+    }
+    // A precedence pair (two matching rules, opposite actions): first
+    // match and last match must disagree.
+    if g.int(0u8..2) == 0 {
+        lines.push(DoasLine::Rule(DoasRuleCase {
+            action: 1,
+            nopass: false,
+            is_group: false,
+            subject: user.clone(),
+            target: String::new(),
+            cmd: String::new(),
+        }));
+        lines.push(DoasLine::Rule(DoasRuleCase {
+            action: 0,
+            nopass: false,
+            is_group: false,
+            subject: user.clone(),
+            target: String::new(),
+            cmd: String::new(),
+        }));
+    }
+    DoasCase { lines, user, groups, target, cmd }
+}
+
+fn shrink_doas(
+    c: &DoasCase,
+    visitor: &mut dyn FnMut(DoasCase) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    let try_visit = |cand: DoasCase, visitor: &mut dyn FnMut(DoasCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    let n = c.lines.len();
+    if n > 2 {
+        for i in 0..n.min(3) {
+            let mut lines = c.lines.clone();
+            lines.remove(i);
+            try_visit(DoasCase { lines, ..c.clone() }, visitor)?;
+        }
+        if n > 4 {
+            try_visit(DoasCase { lines: c.lines[..n / 2].to_vec(), ..c.clone() }, visitor)?;
+        }
+    }
+    for i in 0..n.min(2) {
+        if let DoasLine::Rule(r) = &c.lines[i] {
+            if !r.target.is_empty() {
+                let mut lines = c.lines.clone();
+                if let DoasLine::Rule(r2) = &mut lines[i] {
+                    r2.target.clear();
+                }
+                try_visit(DoasCase { lines, ..c.clone() }, visitor)?;
+            }
+            if !r.cmd.is_empty() {
+                let mut lines = c.lines.clone();
+                if let DoasLine::Rule(r2) = &mut lines[i] {
+                    r2.cmd.clear();
+                }
+                try_visit(DoasCase { lines, ..c.clone() }, visitor)?;
+            }
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_doas(c: &DoasCase, g: &mut Source) -> DoasCase {
+    let mut m = c.clone();
+    match g.int(0u8..=3) {
+        0 => {
+            if m.lines.len() < 20 {
+                m.lines.push(DoasLine::Bad(g.int(0u8..10)));
+            }
+        }
+        1 => {
+            if m.lines.len() < 20 {
+                m.lines.push(DoasLine::Skip);
+            }
+        }
+        2 => {
+            if !m.lines.is_empty() {
+                let i = g.int(0..m.lines.len());
+                if let DoasLine::Rule(r) = &mut m.lines[i] {
+                    if !r.target.is_empty() {
+                        r.target.clear();
+                    } else if !r.cmd.is_empty() {
+                        r.cmd.clear();
+                    } else {
+                        r.action ^= 1;
+                        if r.action == 0 {
+                            r.nopass = false;
+                        }
+                    }
+                }
+            }
+        }
+        _ => {
+            if !m.lines.is_empty() {
+                let i = g.int(0..m.lines.len());
+                if let DoasLine::Rule(r) = &mut m.lines[i] {
+                    r.action ^= 1;
+                    if r.action == 0 {
+                        r.nopass = false;
+                    }
+                }
+            }
+        }
+    }
+    if m.lines.len() > 20 {
+        m.lines.truncate(20);
+    }
+    m
+}
+
+/// Generator for the doas slice, shrinker/mutator attached.
+pub fn doas_gen() -> impl ephyra::Gen<Value = DoasCase> {
+    gen_doas.with_shrink(shrink_doas).with_mutate(mutate_doas).boxed()
+}
