@@ -14,4 +14,5 @@ pub mod oracle;
 pub mod perf;
 pub mod net;
 pub mod proc;
+pub mod ticket;
 pub mod vfs;

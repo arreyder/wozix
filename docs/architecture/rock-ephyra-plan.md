@@ -257,3 +257,31 @@ with signatures `b1c:pstat_model` / `kstat:mask_parity`, and
 `replay_2x_identical` true for every slice, in 24.2 s total wall time.
 No production kernel/userland file was touched; artifacts are only
 read (`A2_B1C_*` / `A2_KSTAT_*` env overrides exist for relocation).
+
+## 9. A2-1110: NUC-CI failure tickets and the Tier-3 campaign
+
+- **Ticket contract** (`src/ticket.rs`, `tests/ticket_slice.rs`):
+  `a2-ephyra campaign --failure-ticket <file>` or
+  `--failure-ticket-dir <dir>` writes one `a2-ci-failure-v1` JSON ticket
+  per failing slice — `schema`, `utc` (RFC 3339, no new deps), `repo_sha`
+  (`git rev-parse HEAD`), `failing_slice`, `seed`, `shrunk_case` (the
+  typed counterexample JSON), `replay_identical` (two fresh replays agree)
+  and `log_tail` (per-slice summaries + the failure line). The writer is
+  atomic (unique temp file in the destination directory + `rename`); a
+  green campaign writes **zero** files and does not create the directory.
+  Real failures are captured by `find_failure()`, which re-runs the
+  failing slice (mutate=false) and selects the counterexample matching
+  Ephyra's reported debug string.
+- **Negative-control mode:** `--force-failure <slice>` runs that slice
+  under its mutation control, marks it failed (+1 synthetic case) and
+  attaches the captured shrunk counterexample, so the CI contract is
+  testable without a real regression. Exit status is nonzero whenever any
+  slice failed (forced or real).
+- **Tier-3 evidence (2026-12-15, HOST, `ulimit -v 4194304`):**
+  `cargo test` 65/65; `a2-ephyra campaign --cases 300` over seeds
+  `0xA21100/1` ran **5,400 cases (9 slices × 2 seeds × 300)** with
+  **0 failures and 0 tickets** in **43.1 s**; mutation-kill and 2x
+  replay were true for every slice. The forced run
+  (`--cases 2 --force-failure b1c`) exited 1 and wrote
+  `a2-ci-failure-<utc>-b1c.json` with `replay_identical: true` and the
+  shrunk `B1cCase` JSON.

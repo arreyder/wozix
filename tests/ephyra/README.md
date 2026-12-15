@@ -49,6 +49,7 @@ CARGO_BUILD_JOBS=6 cargo run -- perfreplay <perfcase.json> [--mutate] # two iden
 CARGO_BUILD_JOBS=6 cargo run -- tinycase <tinycase.json> [--mutate]  # #6 tinyfmt {"v":i32,"h":u16} (A2-1100)
 CARGO_BUILD_JOBS=6 cargo run -- tinyreplay <tinycase.json> [--mutate] # two identical tinyfmt runs or exit 1
 CARGO_BUILD_JOBS=6 cargo run -- campaign [--cases 150] [--smoke] [--seeds 0xA21100,0xA21101] [--out PATH]
+    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]
 tests/ephyra/scripts/run-campaign.sh [--cases 150] [--out PATH]  # same, under the 4 GiB cap
 ```
 
@@ -141,6 +142,15 @@ Knobs: `A2E_TIMEOUT_MS` (per-case driver timeout, default 2000), `A2_ROOT`
   fail `net:encode_mismatch` only (rx uses the clean build), shrink
   to one $16-bearing frame, replay byte-identically, and pass
   unmutated.
+- CI failure tickets (`src/ticket.rs`, `tests/ticket_slice.rs`, A2-1110):
+  `--failure-ticket PATH` / `--failure-ticket-dir DIR` atomically writes
+  one `a2-ci-failure-v1` JSON ticket per failing slice (`utc`, `repo_sha`,
+  `failing_slice`, `seed`, `shrunk_case`, `replay_identical`, `log_tail`)
+  via temp-file + rename, and **0 files** on a green campaign.
+  `--force-failure SLICE` is the deliberate negative-control mode: the
+  slice is re-run under its mutation control, marked failed and given the
+  captured shrunk counterexample, so `coordination/ci-failures/` `inotify`
+  consumers can be exercised on demand (0 extra runs on green).
 - Campaign runner (`src/campaign.rs`, `tests/campaign_slice.rs`,
   ROCK-P2f `#4`, A2-1100): `campaign` runs all 9 slices with bounded
   per-seed budgets (`--cases`, default 150 discovery tier; `--smoke`

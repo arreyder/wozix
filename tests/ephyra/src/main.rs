@@ -20,8 +20,12 @@
 //! a2-ephyra kcase <case.json> [--mutate]       (KSTAT_MASK IRQ safety, A2-1109)
 //! a2-ephyra kreplay <case.json> [--mutate]     (two identical KSTAT runs or exit 1)
 //! a2-ephyra campaign [--cases N] [--smoke] [--seeds a,b] [--out PATH]
+//!     [--failure-ticket PATH|--failure-ticket-dir DIR] [--force-failure SLICE]
 //!     Bounded discovery over all 9 slices; writes campaign-manifest.json
 //!     (default temp dir, never a tracked repo file) and prints its path.
+//!     On a failing slice it atomically writes `a2-ci-failure-v1` tickets
+//!     (0 files on a green campaign); --force-failure runs one slice under
+//!     its mutation control as a deliberate negative control.
 //! ```
 
 use a2_ephyra_adapter::b1c::{b1c_artifact_map, run_b1c};
@@ -34,6 +38,7 @@ use a2_ephyra_adapter::vfs::run_vfs;
 use a2_ephyra_adapter::proc::run_proc;
 use a2_ephyra_adapter::diff::{run_diff, run_tiny};
 use a2_ephyra_adapter::driver::run_case;
+use a2_ephyra_adapter::ticket::{TicketTarget, emit_failure_tickets};
 use a2_ephyra_adapter::oracle::{OracleRecord, assert_case};
 use ephyra::{Config, check};
 use std::sync::Mutex;
@@ -768,7 +773,33 @@ fn cmd_campaign(args: &[String]) -> i32 {
         eprintln!("campaign requires >=2 seeds (got {:?})", seeds);
         return 2;
     }
-    let manifest = a2_ephyra_adapter::campaign::run_campaign(&seeds, cases);
+    let force = arg(args, "--force-failure");
+    let ticket = if let Some(p) = arg(args, "--failure-ticket") {
+        Some(TicketTarget::File(std::path::PathBuf::from(p)))
+    } else {
+        arg(args, "--failure-ticket-dir").map(|d| TicketTarget::Dir(std::path::PathBuf::from(d)))
+    };
+    let manifest = a2_ephyra_adapter::campaign::run_campaign_with_force(
+        &seeds,
+        cases,
+        force.as_deref(),
+    );
+    if let Some(target) = &ticket {
+        match emit_failure_tickets(&manifest, target) {
+            Ok(paths) => {
+                for p in &paths {
+                    println!("failure-ticket {}", p.display());
+                }
+                if paths.is_empty() {
+                    eprintln!("failure-ticket: no failures, 0 tickets written");
+                }
+            }
+            Err(e) => {
+                eprintln!("failure-ticket: {e}");
+                return 1;
+            }
+        }
+    }
     let out_path = match arg(args, "--out") {
         Some(p) => std::path::PathBuf::from(p),
         None => std::env::temp_dir()

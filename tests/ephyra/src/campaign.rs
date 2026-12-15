@@ -17,6 +17,7 @@ use crate::case::{
     PerfCase, ProcCase, Seg, VfsCase, VfsKind, b1_gen, b1c_gen, copy_gen, diff_gen, kstat_gen, net_gen, perf_gen,
     proc_gen, vfs_gen,
 };
+use crate::ticket::FailureRecord;
 use ephyra::{Config, check};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -68,6 +69,11 @@ pub struct SliceReport {
     pub coverage_classes: Vec<String>,
     pub mutation_kill: Option<MutationKill>,
     pub replay_2x_identical: bool,
+    /// Captured failure (shrunk counterexample + 2x replay) when this
+    /// slice recorded one; absent on green slices and in the manifest of
+    /// a clean campaign.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<FailureRecord>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -140,6 +146,7 @@ fn finish(
     acc: Acc,
     mutation: Option<MutationKill>,
     replay: bool,
+    failure: Option<FailureRecord>,
 ) -> SliceReport {
     let wall = start.elapsed().as_secs_f64();
     let run = acc.run;
@@ -157,6 +164,7 @@ fn finish(
         coverage_classes: acc.coverage.into_iter().collect(),
         mutation_kill: mutation,
         replay_2x_identical: replay,
+        failure,
     }
 }
 
@@ -267,7 +275,7 @@ fn run_copy(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     let _ = start;
-    finish("copy", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay)
+    finish("copy", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 fn run_bank1(seeds: &[u64], per_seed: u64) -> SliceReport {
@@ -317,7 +325,7 @@ fn run_bank1(seeds: &[u64], per_seed: u64) -> SliceReport {
         },
         None => false,
     };
-    finish("bank1", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay)
+    finish("bank1", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 fn run_diff_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
@@ -363,7 +371,7 @@ fn run_diff_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         },
         None => false,
     };
-    finish("diff", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay)
+    finish("diff", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 fn run_proc_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
@@ -422,7 +430,7 @@ fn run_proc_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         },
         None => false,
     };
-    finish("proc", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay)
+    finish("proc", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 fn run_vfs_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
@@ -471,7 +479,7 @@ fn run_vfs_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         },
         None => false,
     };
-    finish("vfs", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay)
+    finish("vfs", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 fn run_net_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
@@ -525,7 +533,7 @@ fn run_net_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         },
         None => false,
     };
-    finish("net", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay)
+    finish("net", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 fn run_perf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
@@ -573,7 +581,7 @@ fn run_perf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         },
         None => false,
     };
-    finish("perf", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay)
+    finish("perf", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 fn run_b1c_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
@@ -642,7 +650,7 @@ fn run_b1c_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         },
         None => false,
     };
-    finish("b1c", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay)
+    finish("b1c", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 fn run_kstat_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
@@ -704,7 +712,82 @@ fn run_kstat_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         },
         None => false,
     };
-    finish("kstat", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay)
+    finish("kstat", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+/// Run one slice under its mutation control and capture the shrunk
+/// counterexample + 2x replay status (A2-1110). Used for real failures
+/// (`mutate=false`) and for the `--force-failure` negative-control mode
+/// (`mutate=true`); only the failure path pays the extra runs.
+pub fn find_failure(slice: &str, seeds: &[u64], cases: u64, mutate: bool) -> Option<FailureRecord> {
+    macro_rules! find {
+        ($gen:expr, $ty:ty, $run:path) => {{
+            let captured: Mutex<Vec<(String, serde_json::Value, Option<String>, bool)>> =
+                Mutex::new(Vec::new());
+            let report_debug: Mutex<Option<String>> = Mutex::new(None);
+            let mut failing_seed = *seeds.first().unwrap_or(&0);
+            for &seed in seeds {
+                let cfg = config(&format!("ticket_{}", slice), seed, cases);
+                let report = check(&cfg, $gen, |case: $ty| {
+                    if let Ok(r) = $run(&case, mutate) {
+                        if !r.passed {
+                            let rep = if captured.lock().unwrap().len() < 8 {
+                                let a = $run(&case, mutate)
+                                    .map(|x| (x.passed, x.failure_signature.clone()));
+                                let b = $run(&case, mutate)
+                                    .map(|x| (x.passed, x.failure_signature.clone()));
+                                matches!((&a, &b), (Ok(x), Ok(y)) if x == y)
+                            } else {
+                                false
+                            };
+                            captured.lock().unwrap().push((
+                                format!("{case:?}"),
+                                serde_json::to_value(&case).unwrap_or(serde_json::Value::Null),
+                                r.failure_signature.clone(),
+                                rep,
+                            ));
+                        }
+                    }
+                });
+                if let Some(f) = &report.failure {
+                    let mut rd = report_debug.lock().unwrap();
+                    if rd.is_none() {
+                        *rd = Some(f.counterexample().debug.clone());
+                    }
+                    failing_seed = seed;
+                }
+                if report_debug.lock().unwrap().is_some() {
+                    break;
+                }
+            }
+            let captured = captured.into_inner().unwrap();
+            let debug = report_debug.into_inner().unwrap();
+            let pick = captured
+                .iter()
+                .rev()
+                .find(|(d, ..)| Some(d.as_str()) == debug.as_deref())
+                .or_else(|| captured.last());
+            pick.map(|(d, case, sig, rep)| FailureRecord {
+                signature: sig.clone(),
+                seed: failing_seed,
+                shrunk_case: case.clone(),
+                shrunk_debug: d.clone(),
+                replay_identical: *rep,
+            })
+        }};
+    }
+    match slice {
+        "copy" => find!(copy_gen(Direction::CopyIn), CopyCase, crate::driver::run_case),
+        "bank1" => find!(b1_gen(), B1Case, crate::bank1::run_b1),
+        "b1c" => find!(b1c_gen(), B1cCase, crate::b1c::run_b1c),
+        "kstat" => find!(kstat_gen(), KstatCase, crate::kstat::run_kstat),
+        "diff" => find!(diff_gen(), DiffCase, crate::diff::run_diff),
+        "proc" => find!(proc_gen(), ProcCase, crate::proc::run_proc),
+        "vfs" => find!(vfs_gen(), VfsCase, crate::vfs::run_vfs),
+        "net" => find!(net_gen(), NetCase, crate::net::run_net),
+        "perf" => find!(perf_gen(), PerfCase, crate::perf::run_perf),
+        _ => None,
+    }
 }
 
 /// Run the bounded campaign and return the manifest. Timing per slice
@@ -712,11 +795,21 @@ fn run_kstat_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 /// wrapper: the per-slice `wall_seconds` covers only the counting
 /// loop's own elapsed time as recorded by each runner's start point.
 pub fn run_campaign(seeds: &[u64], cases_per_seed: u64) -> CampaignManifest {
+    run_campaign_with_force(seeds, cases_per_seed, None)
+}
+
+/// `run_campaign` plus the deliberate negative-control mode: when
+/// `force_failure` names a slice, that slice is re-run under its mutation
+/// control, marked failed (one synthetic case) and given the captured
+/// shrunk counterexample so the CI ticket contract can be exercised on
+/// demand. Real failures always get their counterexample captured too.
+pub fn run_campaign_with_force(
+    seeds: &[u64],
+    cases_per_seed: u64,
+    force_failure: Option<&str>,
+) -> CampaignManifest {
     let total_start = Instant::now();
     let mut slices = Vec::new();
-    // Wall time per slice is taken from the runner-to-runner delta so
-    // the manifest stays honest even though runners stamp their own
-    // finish instant; the delta includes mutation+replay probes.
     for (name, f) in SLICES.iter() {
         let t = Instant::now();
         let mut r = f(seeds, cases_per_seed);
@@ -733,9 +826,25 @@ pub fn run_campaign(seeds: &[u64], cases_per_seed: u64) -> CampaignManifest {
         );
         slices.push(r);
     }
+    // Real failures: capture the shrunk counterexample + replay status.
+    for r in slices.iter_mut() {
+        if r.failed > 0 && r.failure.is_none() {
+            let name = r.slice.clone();
+            r.failure = find_failure(&name, seeds, cases_per_seed, false);
+        }
+    }
+    if let Some(name) = force_failure {
+        if let Some(r) = slices.iter_mut().find(|r| r.slice == name) {
+            if let Some(rec) = find_failure(name, seeds, cases_per_seed, true) {
+                r.failed += 1;
+                r.cases_run += 1;
+                r.failure = Some(rec);
+            }
+        }
+    }
     CampaignManifest {
         schema: "a2-ephyra-campaign-v1".into(),
-        task: "A2-1100".into(),
+        task: "A2-1110".into(),
         evidence_tier: "HOST/model".into(),
         baseline_sha: BASE_SHA.into(),
         ephyra_rev: EPHYRA_REV.into(),
