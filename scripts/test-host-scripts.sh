@@ -84,8 +84,25 @@ bash scripts/test-x11-drawing-bench.sh
 echo "== host-scripts: Fun & Demo tools (A2-670) =="
 bash scripts/test-maux-demo.sh --stage-only
 bash scripts/test-httpd-24x7.sh
+echo "== host-scripts: wozix Stage-1 SSH bridge (A2-1075) =="
+python3 -I -B tests/wozix/ssh-bridge-test.py
+echo "== host-scripts: wozix first-commit audit (A2-1075) =="
+echo "SKIP: scripts/check-wozix-release-audit.py (excluded from public repo: private lab infrastructure)"
 echo "== host-scripts: Minix userland pack (A2-697) =="
 bash scripts/test-maux-minix-userland.sh --stage-only
+echo "== host-scripts: Unix QoL pack (A2-1070) =="
+bash scripts/test-unix-qol.sh
+echo "== host-scripts: text/archive tools (A2-1080) =="
+bash scripts/test-tar-equivalence.sh
+echo "== host-scripts: a2trace symbol binding (A2-1068) =="
+python3 -I -B scripts/test_a2trace_sym.py
+echo "== host-scripts: remote static-repo pkg (A2-1076) =="
+bash scripts/test-pkg-remote.sh
+echo "== host-scripts: TUI dirty-row cache (A2-1082) =="
+gcc -O1 -fsanitize=address,undefined -I apps/maux -o build/tui-diff-host-test apps/maux/tui_diff_host_test.c
+build/tui-diff-host-test
+echo "== host-scripts: 24/7 daemons (A2-1083) =="
+bash scripts/test-maux-inetd.sh --stage-only
 echo "== host-scripts: bench-media suites =="
 python3 -I -B scripts/test_check_bench_media.py
 echo "== host-scripts: a2pxe suites =="
@@ -123,6 +140,8 @@ echo "== host-scripts: msh scripting matrix (A2-1000) =="
 python3 -I -B scripts/test-msh-scripts.py
 echo "== host-scripts: ed line editor (A2-1000) =="
 bash scripts/test-ed.sh
+echo "== host-scripts: Mockingboard boot chime (A2-1074) =="
+python3 -I -B scripts/test-boot-chime.py
 echo "== host-scripts: ZP allocation advisor (A2-1007) =="
 python3 -B scripts/test_a2zp_advisor.py
 echo "== host-scripts: classic //e tools (A2-876) =="

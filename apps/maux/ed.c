@@ -49,12 +49,21 @@
 #define ED_NAME_MAX  127
 #define ED_OLD_MAX   127
 
+/* A2-1073: zero-page promotions (a2zp-advisor). The SDK crt0 zeroes .zp.bss,
+ * so these keep their .bss semantics; clang-only so the host build and the
+ * cc65 variant are unchanged. */
+#if defined(__clang__)
+#define ED_ZP __attribute__((section(".zp.bss")))
+#else
+#define ED_ZP
+#endif
+
 static char *lines[ED_MAX_LINES];
-static int nlines;
-static int cur;            /* 1-based current line, 0 when empty */
+static ED_ZP int nlines;   /* A2-1073: 52 abs refs */
+static ED_ZP int cur;      /* A2-1073: 44 refs, address never taken */
 static char fname[ED_NAME_MAX + 1];
-static int dirty;
-static int warned;         /* dirty-q warning already issued */
+static ED_ZP int dirty;    /* A2-1073: 7 refs */
+static ED_ZP int warned;   /* dirty-q warning already issued (A2-1073: 6 refs) */
 static int had_error;
 static int stdin_eof;
 

@@ -77,24 +77,39 @@ static unsigned long parse_oct(const char *src, int width)
 
 static int is_zero_block(const unsigned char *blk)
 {
+    /* Four bytes an OR at a time: one branch per 4 bytes instead of one
+     * per byte, and the early exit still catches non-zero blocks fast. */
     int i;
-    for (i = 0; i < 512; ++i)
-        if (blk[i] != 0)
+    for (i = 0; i < 512; i += 4)
+        if (blk[i] | blk[i + 1] | blk[i + 2] | blk[i + 3])
             return 0;
     return 1;
 }
 
+/* Zero the padding of the last, short block of a file.  Full blocks are
+ * written by the read above, so this is a no-op for them (A2-1080: the
+ * old loop zeroed every 512-byte block before every read). */
+static void zero_tail(unsigned char *blk, unsigned got)
+{
+    if (got < 512)
+        memset(blk + got, 0, 512 - got);
+}
+
 static unsigned long header_checksum(const unsigned char *hdr)
 {
-    unsigned long sum = 0;
+    /* Two 16-bit partial sums (even/odd bytes) keep the inner loop off the
+     * 32-bit add path; the width-8 checksum field counts as spaces, so
+     * subtract its content and add back its 8 spaces once at the end.
+     * Max partial sum is 256*255 = 65280, which fits 16 bits. */
+    unsigned lo = 0, hi = 0, skip = 0;
     int i;
-    for (i = 0; i < 512; ++i) {
-        if (i >= 148 && i < 156)
-            sum += ' ';
-        else
-            sum += hdr[i];
+    for (i = 0; i < 512; i += 2) {
+        lo += hdr[i];
+        hi += hdr[i + 1];
     }
-    return sum;
+    for (i = 148; i < 156; ++i)
+        skip += hdr[i];
+    return (unsigned long)lo + (unsigned long)hi - (unsigned long)skip + 8UL * (unsigned long)' ';
 }
 
 static int fill_header(unsigned char *hdr, const char *name, int isdir,
@@ -225,13 +240,13 @@ static int archive_path(int outfd, const char *path, unsigned char depth)
         while (rem > 0) {
             unsigned want = rem > 512 ? 512U : (unsigned)rem;
             int got;
-            memset(tar_blk, 0, 512);
             got = read_full(fd, tar_blk, want);
             if (got < 0) {
                 fprintf(stderr, "tar: read %s: %s\n", path, strerror(errno));
                 close(fd);
                 return 1;
             }
+            zero_tail(tar_blk, (unsigned)got);
             if (write_full(outfd, tar_blk, 512) < 0) {
                 fprintf(stderr, "tar: write error\n");
                 close(fd);

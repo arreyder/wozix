@@ -11,8 +11,9 @@ No ProDOS code is on the volume or in memory.
 
 **Needs:** 65C02, at least 61 RamWorks banks (4 MB in practice), a SmartPort
 card, and **a mouse card or Mockingboard**: without a timer the keyboard is
-never read (the boot messages say which was found). Not yet run in MAME or on
-hardware.
+never read (the boot messages say which was found). MAME-qualified by A2-1069
+(three boots, 163/163 checks on the 64-bank split card, `ws.hdv` `8f9e519e…`);
+physical hardware pending.
 
 ## How it works
 
@@ -59,19 +60,21 @@ By default it uses a built-in evdev US-ASCII keymap and fixed 8x13
 font metrics with no `GetKeyboardMapping`/`QueryFont` startup queries
 (A2-1047); pass `-q` to query the live server keyboard map and
 fixed-font metrics instead. Its HOST tests include a mock X server and
-a pipe-connected child. They do not establish live-X11 or physical
-qualification.
+a pipe-connected child. A2-1069 exercised the zero-query and `-q` sessions
+in MAME (224 B / 248 B startup wire); physical X11 remains unqualified.
 
 The gateway receive window defaults to eight wire bytes on both sides
 (`-max-credit 8` / `NET_REPLY_WINDOW=8`); both settings must agree.
 Values 1 through 8 are accepted, and `A2_NETGW_CREDITS` /
 `NET_REPLY_WINDOW` override the default. The guest retries with a
-one-byte window after a frame timeout. Larger windows remain HOST-tested
-only and need bounded EMU and physical qualification before routine use.
+one-byte window after a frame timeout. The default window 8 is
+EMU-qualified (A2-1069: 66/66 `httpd` replies, multi-credit bursts);
+non-default larger windows and physical qualification remain open.
 
 
 `build/disks/maux-direct-workstation.hdv`, 16 MiB, `play-maux.sh minix-root`:
-the release tools, the 83 lab tools and the classic //e tools (168 programs),
+the release tools, the playground card's 84 tools and the classic //e tools
+(186 programs in `/bin`),
 manual pages, `/root`. It boots to `/bin/msh` (TAB completes) with
 `HOME=/root`, `PATH=/bin`; `/etc/rc` clears `/tmp`, runs `service boot` from
 `/etc/rc.conf` and shows `/etc/motd`. Init uses `/bin/sh` where there is no
@@ -87,28 +90,30 @@ For SLIP, start `service netd start` at the prompt. For PPP, start
 `pppnetd -b 9600 -t &`. The card keeps both daemons off by default and
 provides `/var/run` for their state. The launcher uses a scratch card and
 `--keep` preserves it. HOST checks cover wiring and contents. MAME
-qualification of these network modes remains open.
+qualification: `--slip` passed A2-1069 (6/6 checks, `ping` 2/2, 0
+overruns); `--ppp` remains open.
 
 ## Memory
 
 | where | what |
 |---|---|
 | main `$1000-$12FC` | resident glue (768 B reserved, 3 B spare) |
-| main `$1300-$1AFF` | LSEG: 67 B free |
+| main `$1300-$1AFF` | LSEG: 67 B free (the ABI floor) |
 | main `$2000-$9F32` | flat kernel (32,563 B plain since A2-1090; 4 B more tmpfs); **2,229 B free** below `$A7E8` (floor **512**) |
 | main `$0A00-$0ABF` | `COPYIN_LC` as the image stages it (a segment of its own, A2-933): copied to the card first thing, free after |
-| main `$A800-$B3FF` | `__init` (code and strings to `$B3FC`: **3 bytes free**); the io_buffer pool afterwards |
+| main `$A800-$B3FF` | `__init` (code and strings to `$B3F9`: **6 bytes free**, 3 B ABI floor); the io_buffer pool afterwards |
 | main `$B400-$B7FF` | KSEG staging until `kseg` has copied it; then `__init`'s BSS (`bi`, the boot log buffer, the driver log: to `$B7C8`) until `bootmsg` has written `/var/log/dmesg` |
 | main `$B800-$BBFF` | the rest of KSEG staging; then the driver loader's buffers (the directory block, a 256-byte file chunk, a path: to `$BB4B`), dead when the kernel starts |
 | main `$BC00-$BFFF` | KSEG staging, gone after boot |
 | main `$BF00-$BFFF` | the global page the kernel expects, built by `__init` |
 | LC bank 2 `$D400-$DFFF` | KSEG: `kdevblk.s` only since A2-1081 (the hosted KSEG loader, `bye` round-trip and cutover stage are omitted from the direct build; **1,148 B free**). The image is padded to the fixed 12-page window |
-| LC bank 2 `$D000-$D3FF` | **LSEG2** (A2-964, `0014`, `src/kernel/lseg2.s`): cold code reached through `KSEG_CALL` (112 cycles more than a `jsr`, so nothing on the read or write path); staged at main `$1B00` and copied by `__init` with KSEG; 775 B used of 1,024 |
-| LC `$E000-$E0FF` | `COPYIN_LC` (A2-909): 172 bytes of code, which patches its own operands, in the card's common half. `__init` copies the whole page, staged zero-padded, so `$E0C0-$E0FF` is clear at every boot: the [socket driver ABI's page](drv/sock-abi.md) (A2-982) |
-| LC `$E100-$E1FF` | Main IRQ entry and shared VFS/file bulk copy (A2-1003) |
+| LC bank 2 `$D000-$D3FF` | **LSEG2** (A2-964, `0014`, `src/kernel/lseg2.s`): cold code reached through `KSEG_CALL` (112 cycles more than a `jsr`, so nothing on the read or write path); staged at main `$1B00` and copied by `__init` with KSEG; 775 B used of 1,024 (**249 B free**, the ABI floor) |
+| LC `$E000-$E0FF` | `COPYIN_LC` (A2-909): 189 bytes of code (192 B staged, `LC_LEN`), which patches its own operands, in the card's common half. `__init` copies the whole page, staged zero-padded, so `$E0C0-$E0FF` is clear at every boot: the [socket driver ABI's page](drv/sock-abi.md) (A2-982) |
+| LC `$E100-$E1FF` | Main IRQ entry (`$FFFE` → `BULK_IRQ`) and the shared VFS/file bulk copy (A2-1003). The copies run with IRQs enabled in bounded windows and service the SSC/timer ISR inside them; task switches wait for the syscall boundary, W5100 indirect-pointer access is serialized, and SmartPort firmware still runs IRQs masked with SSC flow held |
 | LC `$E200-$FEFF` | the **driver arena** (7,424 B): `/lib/drv/*.drv` images, below; nothing stays there unless a driver says it is resident. `$FF00-$FFFF` is the vectors and the `RTS` at `$FF58` |
 | LC bank 1 `$D000-$DFFF` | the **LC bank 1 island** (A2-1085 + A2-1090): 1,317 B at `$D000-$D524` (procmli2, procpool, procsig2 + the IRQ-clean procsig subset, PSTAT), staged by a2boot's version-2 `lcb1:` record; the rest free. Reached by `B1_CALL`, the `jmp (cell)` stubs and the SYS_PSTAT/SYS_SIGNAL/SYS_SIGPEND/SYS_DUP2/SYS_FDSTAT table slots, not `KSEG_CALL` |
-| aux bank 59 | Minix library and `pdos.c` (own link script, `b59.ld`); the `-DA2_TMPFS=1` build ends at `$BB24` (`.bss` + `.noinit`), 172 B below the fixed page at `$BBD0` (the pre-tmpfs build ended at `$B5C3`, 1,549 B below); the soft stack `$BC00-$BFFF` is gated at 800 B by `scripts/check-b59-stack.py` |
+| aux bank 59 | Minix library and `pdos.c` (own link script, `b59.ld`); the `-DA2_TMPFS=1` build's static image ends at `$BAD2` (`.bss` + `.noinit`), **254 B below the fixed page at `$BBD0`** (the plain build ends at `$B97A`, 598 B below); the soft stack `$BC00-$BFFF` is gated at 800 B by `scripts/check-b59-stack.py` (A2-1042/1073/1079 measured the pre-merge values) |
+| aux bank 58 | the workstation `tmpfs` backend (A2-1042): a flat 64 KiB bank holding the 32-file table and 256-byte pages for `/tmp` and `/var/run`, reached from Bank 59 through the page-one gateway; the plain direct build omits it |
 
 ## Apple Language Card bank 1: the island and `B1_CALL` (A2-1085, expanded by A2-1090)
 
@@ -530,7 +535,7 @@ free (was 128) because the frames and the 256-byte path buffer went.
 buffer) must run with RAMRD on, and RAMRD governs the fetch of every instruction
 in `$0200-$BFFF`, so its code can only be in page 1 or in the Language Card; page 1
 has 64 bytes for it. The entry stays at `$0100` (50 bytes, kernel patch `0010`):
-if the card reads RAM (`RDLCRAM`) it jumps to `COPYIN_LC` (`copyin.s`, 172 bytes
+if the card reads RAM (`RDLCRAM`) it jumps to `COPYIN_LC` (`copyin.s`, 189 bytes
 at `$E000`, the card's common half, which both `$D000` banks show), and with the
 card on ROM (`__init`, the SmartPort windows: 0.4% of the bytes) it does a plain
 loop itself. `COPYIN_LC` does the whole call: under 32 bytes the 2x `(zp),y` loop
@@ -538,7 +543,7 @@ it replaces, from 32 four `lda abs,y` / `sta abs,y` pairs with the two addresses
 patched in (as `COPYOUT_ENTRY` has done since A2-890), 12.46 cycles a byte against
 15.47 on a 128-255 byte call; the 0-3 past the groups go through the pointers.
 
-`__init` copies it first, before anything can call with the card on RAM. The 172
+`__init` copies it first, before anything can call with the card on RAM. The 189
 bytes travel in a segment of the `/boot/maux` image of their own, at `$0A00`
 (`build-direct-minix-image.sh`; in A2-909 they were zeros in `direct.init`'s text
 buffer, which the driver loader's BSS of A2-929 moved out of the file: A2-933), and

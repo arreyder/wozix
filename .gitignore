@@ -31,3 +31,7 @@ __pycache__/
 *.local.json
 /state/
 *.log
+internal-logs/
+internal-logs/
+internal-logs/
+internal-logs/

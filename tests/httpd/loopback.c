@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdlib.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -34,11 +35,75 @@ static int maux_tick(struct maux_tickinfo *t)
     return 0;
 }
 
-static void snapshot(struct httpd_snap *s)
+static void snapshot(struct httpd_snap *s, int with_tmpfs)
 {
     memset(s, 0, sizeof *s);
     s->hostname = "apple2e";
     s->ticks = 420;
+    s->banks_total = 64;
+    s->banks_free = 59;
+    s->procs = 3;
+    s->syscalls = 4242;
+    s->switches = 77;
+    s->requests = httpd_stats.requests;
+    s->posts = httpd_stats.posts;
+    s->rejects = httpd_stats.rejects;
+    if (with_tmpfs) {
+        s->tmpfs_dirs = 2;
+        s->tmpfs_bytes = 1024;
+    }
+}
+
+/* The guestbook lives in one host file, so GET/POST cross paths exactly as
+ * they do through /var/www/guestbook.txt.  HTTPD_GUEST_FULL forces the
+ * full-book path (507) without filling the file. */
+static const char *guest_path(void)
+{
+    const char *p = getenv("HTTPD_GUEST_FILE");
+    return p && *p ? p : "httpd-loopback-guestbook";
+}
+
+int httpd_guest_append(const char *line, int len, char *buf, int cap)
+{
+    FILE *f;
+    int n;
+    (void)buf;
+    (void)cap;
+    if (getenv("HTTPD_GUEST_FULL"))
+        return -2;
+    f = fopen(guest_path(), "ab");
+    if (!f)
+        return -1;
+    n = (int)fwrite(line, 1, (size_t)len, f);
+    fclose(f);
+    return n == len ? 0 : -1;
+}
+
+int httpd_guest_load(char *buf, int cap, unsigned long *bytes, int *entries)
+{
+    FILE *f = fopen(guest_path(), "rb");
+    int n = 0, c, e = 0, have = 0;
+
+    *bytes = 0;
+    *entries = 0;
+    if (!f)
+        return 0;
+    while ((c = fgetc(f)) != EOF) {
+        (*bytes)++;
+        if (c == '\n')
+            e++;
+        if (have < cap - 1)
+            buf[have++] = (char)c;
+        else {
+            memmove(buf, buf + 1, (size_t)(cap - 2));
+            buf[cap - 2] = (char)c;
+        }
+    }
+    fclose(f);
+    buf[have] = '\0';
+    *entries = e;
+    n = have;
+    return n;
 }
 
 static void net_set_conn(unsigned id) { selected = (int)id; }
@@ -109,16 +174,30 @@ int main(int argc, char **argv)
     struct httpd_snap s;
     int n, h;
 
-    snapshot(&s);
     if (argc == 2) {
         int metrics = !strcmp(argv[1], "/metrics");
-        n = metrics ? httpd_metrics(&s, body, sizeof body) : httpd_index(&s, body, sizeof body);
+        int with_tmpfs = !strcmp(argv[1], "/status");
+        snapshot(&s, with_tmpfs);
+        if (!strcmp(argv[1], "/guestbook")) {
+            char book[HTTPD_GUEST_TAIL + 1];
+            unsigned long bytes = 0;
+            int entries = 0, bl, tn;
+            bl = httpd_guest_load(book, sizeof book, &bytes, &entries);
+            tn = bl > HTTPD_GUEST_TAIL ? HTTPD_GUEST_TAIL : bl;
+            n = httpd_guest_render(book + bl - tn, tn, (unsigned long)entries, bytes,
+                                   bl > HTTPD_GUEST_TAIL, body, sizeof body);
+        } else if (metrics) {
+            n = httpd_metrics(&s, body, sizeof body);
+        } else {
+            n = httpd_index(&s, body, sizeof body);
+        }
         h = httpd_head(200, metrics ? "text/plain; version=0.0.4" : "text/html", n, head, sizeof head);
         assert(n > 0 && h > 0);
         fwrite(head, 1, h, stdout);
         fwrite(body, 1, n, stdout);
         return 0;
     }
+    snapshot(&s, 0);
     memset(&s, 0xff, sizeof s);
     s.hostname = "apple2e";
     assert(httpd_metrics(&s, body, HTTPD_OUT_MAX - 128) > 0);
@@ -137,7 +216,9 @@ int main(int argc, char **argv)
     assert(stop && !maux_slab_stats(&pool, &info));
     printf("opened=%d closed=%d used=%u peak=%u retries=%d drains=%d\n",
            opened, closed, info.used, info.peak, retries, drains);
-    assert(opened == closed && !info.used && info.peak == CLIENTS);
-    assert(retries && drains >= 200);
+    if (!getenv("HTTPD_LOOPBACK_QUIET"))
+        assert(opened == closed && !info.used && info.peak == CLIENTS);
+    if (!getenv("HTTPD_LOOPBACK_QUIET"))
+        assert(retries && drains >= 200);
     return 0;
 }

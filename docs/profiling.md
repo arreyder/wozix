@@ -108,6 +108,16 @@ Stop modes:
     the other libcalls.
   - Firmware names: names MAME prints as the target of a JSR or JMP
     (`F8ROM:COUT`) are learned for that target.
+  - Exact overlay labels: `-sym-window ctx=LO-HI=path` loads an ld65 `-Ln`
+    file as the authoritative source for `[LO,HI)` -- symbols already loaded
+    there are dropped, later loads cannot add symbols inside, and a symbol in
+    the range never extends past its end. `-sym-drop ctx=LO-HI` claims a
+    range without loading labels. The direct kernel uses this for the
+    Language Card page: `copyin.s` + `bulkio.s` are staged at `$E000-$E1FF`
+    (A2-1068), while the Merlin32 listing's `$E000+` labels are the
+    non-resident `cutseg.s` segment (`_shape` at `$E1B2`), so the canonical
+    binds load `build/direct/obj/copyin.lbl` + `bulkio.lbl` as windows and
+    drop the stale `$E200+` tail.
   - Anything else is named by context and page, e.g. `lc.main:$E600`.
 - **Mark windows**: an odd mark (2k+1) opens window k and the next even mark
   (2k+2) closes it. Each window reports cycles, instructions, hardware stack

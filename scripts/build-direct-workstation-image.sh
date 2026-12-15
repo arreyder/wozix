@@ -4,12 +4,12 @@
 #   a2boot and the direct kernel (build-direct-minix-image.sh)
 #   /bin   the patched maux release tools, then the 83 lab tools of the
 #          playground card and the classic //e tools over them
-#   /etc   rc, rc.conf, motd, passwd, group, hosts, inetd.conf
+#   /etc   rc, rc.conf, motd, passwd, group, doas.conf, hosts, inetd.conf
 #   users  root (password "root") and apple, uid 1000 (password "apple"); the
 #          console still boots to root's msh. /tmp is 1777, /root 0700,
-#          /home/apple apple's, su and passwd are set-user-ID root, login,
-#          chpasswd, bye, shutdown, mount, umount and fsck are root's alone
-#          (A2-893)
+#          /home/apple apple's, su, passwd and doas are set-user-ID root,
+#          login, chpasswd, adduser, deluser, bye, shutdown, mount, umount
+#          and fsck are root's alone (A2-893, A2-1070)
 #   /usr   the release manual pages
 # It boots to /bin/msh. Needs os/maux/build.sh patched to have run.
 set -euo pipefail
@@ -73,6 +73,15 @@ bin:x:1:
 wheel:x:10:apple
 users:x:100:apple
 GR
+# A2-1070: the default doas policy -- apple is in wheel and root is named,
+# so either may doas after typing their own password. maux has one id per
+# process, so a set-user-ID doas cannot tell who ran it; nopass would trust
+# $LOGNAME, and this card does not use it. First matching rule wins.
+cat >"$W/etc/doas.conf" <<'DOAS'
+# /etc/doas.conf -- first matching rule wins; anything else is denied.
+permit :wheel
+permit root
+DOAS
 cat >"$W/etc/rc.conf" <<'RC'
 VIDMODE=
 ENABLE_DMESG=NO
@@ -90,6 +99,11 @@ ok() { echo "[ OK ] $*"; echo "[ OK ] $*" >>/var/log/dmesg; }
 fail() { echo "[FAIL] $*"; echo "[FAIL] $*" >>/var/log/dmesg; }
 rm -rf /tmp/* /var/run/*
 ok "Cleared /tmp and /var/run"
+# P4.2: the Buddy Holly boot chime. Silent and instant when slot 4 is
+# empty, and skipped when /boot/cmdline (which chime reads itself) says
+# nochime; the kernel's timer probe uses the same card, so there is
+# nothing to start.
+chime
 if service boot; then ok "Services (/etc/rc.conf)"; else fail "Services"; fi
 motd
 RC
@@ -122,6 +136,15 @@ A2M="$ROOT/build/tools/a2minix"
 "$A2M" ln "$OUT" /bin/bye /bin/reboot
 "$A2M" ls -l "$OUT" /bin | grep -E ' (halt|reboot)$'
 
+# A2-1075: the live guestbook on the persistent Minix volume (Bank 58 holds
+# /tmp and /var/run; this file is on the disk, world-writable so any user's
+# httpd can append to it).  /var already exists in the base volume, so the
+# mkdir is best-effort and then the seed is placed.
+"$A2M" mkdir "$OUT" /var/www 2>/dev/null || true
+printf 'maux: welcome -- sign the guestbook at /guestbook\n' >"$W/guestbook.seed"
+"$A2M" put "$OUT" "$W/guestbook.seed" /var/www/guestbook.txt --mode 0666
+rm -f "$W/guestbook.seed"
+
 # who owns what (A2-893); a tool's gid is its load address, so only chmod
 "$A2M" chmod "$OUT" /tmp 1777
 "$A2M" chmod "$OUT" /root 0700
@@ -132,5 +155,8 @@ A2M="$ROOT/build/tools/a2minix"
 "$A2M" chmod "$OUT" /bin/mesg 4755
 "$A2M" chmod "$OUT" /bin/login 0700
 "$A2M" chmod "$OUT" /bin/chpasswd 0700
+# A2-1070: doas is set-user-ID root; the account editors are root's alone
+"$A2M" chmod "$OUT" /bin/doas 4755
+for t in adduser deluser; do "$A2M" chmod "$OUT" /bin/$t 0700; done
 for t in bye shutdown mount umount fsck; do "$A2M" chmod "$OUT" /bin/$t 0700; done
 echo "tools in /bin: $("$A2M" ls "$OUT" /bin | wc -l)"

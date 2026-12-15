@@ -68,9 +68,16 @@ def write_trace(path, nwindows=2):
     open(path, "w").write("".join(out))
 
 
+# The synthetic kernel loop's symbols: a hermetic label file, so the test does
+# not depend on the tree's own build (A2-1068).  $9163/$9166 are the trace's
+# main-RAM kernel PCs.
+KERNEL_LBL = "al 9163 .SER_POLL\nal 9166 .SER_TXBYTE\n"
+
+
 def run_analyze(run, extra=()):
     return subprocess.run([sys.executable, "-I", "-B", ANALYZE, "--dir", DIR,
-                           "--run", run, "--quiet"] + list(extra),
+                           "--run", run, "--quiet",
+                           "--kernel-lbl", os.path.join(DIR, "kernel.lbl")] + list(extra),
                           capture_output=True, text=True)
 
 
@@ -83,6 +90,7 @@ def main():
     shutil.rmtree(DIR, ignore_errors=True)
     run = os.path.join(DIR, "run1")
     os.makedirs(run)
+    open(os.path.join(DIR, "kernel.lbl"), "w").write(KERNEL_LBL)
     write_trace(os.path.join(run, "trace"))
     cases = 0
     bad = 0

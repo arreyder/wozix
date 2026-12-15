@@ -14,6 +14,8 @@
 #include <termios.h>
 #include <unistd.h>
 
+#include "tui_diff.h"
+
 static volatile sig_atomic_t got_quit = 0;
 static void on_sigint(int sig) { (void)sig; got_quit = 1; }
 
@@ -63,11 +65,40 @@ static void sort_rows(struct prow *rows, int n, int sort_by)
     }
 }
 
+/* Decimal into buf, space/zero padded to width: the "%2lu"/"%02u" forms
+ * of the old sprintf, without pulling in sprintf (A2-1082). */
+static char *fmt_u(char *p, unsigned long v, int width, char pad)
+{
+    char tmp[12];
+    int i = 0;
+
+    if (v == 0)
+        tmp[i++] = '0';
+    while (v > 0) {
+        tmp[i++] = (char)('0' + (int)(v % 10UL));
+        v /= 10UL;
+    }
+    while (i < width) {
+        *p++ = pad;
+        width--;
+    }
+    while (i > 0)
+        *p++ = tmp[--i];
+    return p;
+}
+
 static void fmt_time(unsigned long ticks, char *buf)
 {
     unsigned long ds = (ticks * 10UL) / 60UL;
     unsigned long sec = ds / 10UL;
-    sprintf(buf, "%2lu:%02u.%u", sec / 60UL, (unsigned)(sec % 60UL), (unsigned)(ds % 10UL));
+    char *p = buf;
+
+    p = fmt_u(p, sec / 60UL, 2, ' ');
+    *p++ = ':';
+    p = fmt_u(p, sec % 60UL, 2, '0');
+    *p++ = '.';
+    p = fmt_u(p, ds % 10UL, 1, '0');
+    *p = '\0';
 }
 
 /* Wait up to `ticks` for a key: the key, -1 for none (or no timer), -2 if
@@ -196,47 +227,111 @@ int main(int argc, char *argv[])
 
         sort_rows(list, nlist, sort_by);
 
-        if (!batch)
-            fputs("\033[2J\033[H", stdout);
-
-        sec = cur_sys.ticks / 60UL;
-        printf("top - up %02lu:%02lu:%02lu | procs: %d (%u run, %u slp, %u stp, %u zmb)\n",
-               sec / 3600UL, (sec % 3600UL) / 60UL, sec % 60UL,
-               nlist, nrun, nslp, nstp, nzmb);
-        printf("CPU(meas): %3u%% us, %3u%% sy, %3u%% id | cs:%lu sys:%lu io:%lu/%lu\n",
-               us_p, sy_p, id_p, dsw, dsys,
-               cur_sys.mli_reads, cur_sys.mli_writes);
-
-        proc_tot = (cur_sys.banks_total > cur_sys.pool_total)
-                       ? (unsigned)(cur_sys.banks_total - cur_sys.pool_total) : 0;
-        proc_used = (proc_tot > (unsigned)cur_sys.banks_free + (unsigned)cur_sys.banks_lazy)
-                        ? (proc_tot - cur_sys.banks_free - cur_sys.banks_lazy) : 0;
-        printf("Mem(banks): %u/%u proc (%u free, %u cache) | pool %u/%u free | oft %u/%u pip %u/%u\n",
-               proc_used, proc_tot,
-               (unsigned)cur_sys.banks_free, (unsigned)cur_sys.banks_lazy,
-               (unsigned)cur_sys.pool_free, (unsigned)cur_sys.pool_total,
-               (unsigned)cur_sys.oft_used, (unsigned)cur_sys.oft_max,
-               (unsigned)cur_sys.pipes_used, (unsigned)cur_sys.pipes_max);
-        printf("%3s %3s %2s %3s %4s %2s %7s %4s %s\n",
-               "PID", "PPID", "ST", "BNK", "BRK", "FD", "TIME", "%CPU", "COMMAND");
-
         show = nlist;
         if (!batch && show > rows_max - 5)
             show = rows_max - 5;
-        for (i = 0; i < show; ++i) {
-            char tbuf[16], brkbuf[8];
-            unsigned pct = dt > 0 ? (unsigned)((list[i].delta_ticks * 100UL) / dt) : 0;
-            fmt_time(list[i].cpu_ticks, tbuf);
-            if (list[i].brk > 8)
-                sprintf(brkbuf, "%uK", (unsigned)((list[i].brk - 8 + 3) / 4));
-            else
-                strcpy(brkbuf, "-");
-            printf("%3u %3u  %c %3u %4s %2u %7s %3u%% %.35s\n",
-                   (unsigned)list[i].pid, (unsigned)list[i].ppid,
-                   state_ch(list[i].state), (unsigned)list[i].bank,
-                   brkbuf, (unsigned)list[i].fds, tbuf, pct, list[i].cmd);
+
+        /* Format the whole frame first (A2-1082). Batch mode writes the
+         * same byte stream as the old printf block. Interactive mode runs
+         * the dirty-row cache: unchanged rows emit 0 bytes, and when more
+         * than three quarters of the rows changed (first frame, resort,
+         * big churn) it falls back to the old clear + sequential repaint,
+         * so a full-change frame is never slower on the wire. */
+        {
+            static char frame[4 + MAUX_PCB_MAX][TUI_DIFF_MAXCOLS + 1];
+            static tui_diff_t diff;
+            unsigned char flags[4 + MAUX_PCB_MAX];
+            int nrows = 0, changed = 0, r, prev_rows;
+
+            sec = cur_sys.ticks / 60UL;
+            snprintf(frame[nrows], sizeof frame[nrows],
+                     "top - up %02lu:%02lu:%02lu | procs: %d (%u run, %u slp, %u stp, %u zmb)",
+                     sec / 3600UL, (sec % 3600UL) / 60UL, sec % 60UL,
+                     nlist, nrun, nslp, nstp, nzmb);
+            nrows++;
+            snprintf(frame[nrows], sizeof frame[nrows],
+                     "CPU(meas): %3u%% us, %3u%% sy, %3u%% id | cs:%lu sys:%lu io:%lu/%lu",
+                     us_p, sy_p, id_p, dsw, dsys,
+                     cur_sys.mli_reads, cur_sys.mli_writes);
+            nrows++;
+
+            proc_tot = (cur_sys.banks_total > cur_sys.pool_total)
+                           ? (unsigned)(cur_sys.banks_total - cur_sys.pool_total) : 0;
+            proc_used = (proc_tot > (unsigned)cur_sys.banks_free + (unsigned)cur_sys.banks_lazy)
+                            ? (proc_tot - cur_sys.banks_free - cur_sys.banks_lazy) : 0;
+            snprintf(frame[nrows], sizeof frame[nrows],
+                     "Mem(banks): %u/%u proc (%u free, %u cache) | pool %u/%u free | oft %u/%u pip %u/%u",
+                     proc_used, proc_tot,
+                     (unsigned)cur_sys.banks_free, (unsigned)cur_sys.banks_lazy,
+                     (unsigned)cur_sys.pool_free, (unsigned)cur_sys.pool_total,
+                     (unsigned)cur_sys.oft_used, (unsigned)cur_sys.oft_max,
+                     (unsigned)cur_sys.pipes_used, (unsigned)cur_sys.pipes_max);
+            nrows++;
+            snprintf(frame[nrows], sizeof frame[nrows],
+                     "%3s %3s %2s %3s %4s %2s %7s %4s %s",
+                     "PID", "PPID", "ST", "BNK", "BRK", "FD", "TIME", "%CPU", "COMMAND");
+            nrows++;
+
+            for (i = 0; i < show; ++i) {
+                char tbuf[16], brkbuf[8];
+                unsigned pct = dt > 0 ? (unsigned)((list[i].delta_ticks * 100UL) / dt) : 0;
+                fmt_time(list[i].cpu_ticks, tbuf);
+                if (list[i].brk > 8) {
+                    char *p = fmt_u(brkbuf, (list[i].brk - 8 + 3) / 4, 1, '0');
+                    *p++ = 'K';
+                    *p = '\0';
+                } else {
+                    strcpy(brkbuf, "-");
+                }
+                snprintf(frame[nrows], sizeof frame[nrows],
+                         "%3u %3u  %c %3u %4s %2u %7s %3u%% %.35s",
+                         (unsigned)list[i].pid, (unsigned)list[i].ppid,
+                         state_ch(list[i].state), (unsigned)list[i].bank,
+                         brkbuf, (unsigned)list[i].fds, tbuf, pct, list[i].cmd);
+                nrows++;
+            }
+
+            if (batch) {
+                for (r = 0; r < nrows; ++r) {
+                    fputs(frame[r], stdout);
+                    putchar('\n');
+                }
+                fflush(stdout);
+                goto frame_done;
+            }
+
+            tui_diff_begin(&diff, 0, 0);
+            for (r = 0; r < nrows; ++r) {
+                flags[r] = (unsigned char)tui_diff_take(&diff, r, frame[r]);
+                changed += flags[r];
+            }
+            prev_rows = tui_diff_end(&diff, nrows);
+
+            if (changed * 4 > nrows * 3) {
+                /* First frame or near-total churn: old full repaint. */
+                fputs("\033[2J\033[H", stdout);
+                for (r = 0; r < nrows; ++r) {
+                    fputs(frame[r], stdout);
+                    putchar('\n');
+                }
+            } else {
+                for (r = 0; r < nrows; ++r) {
+                    if (!flags[r])
+                        continue;
+                    /* Rows past the cache always take() as changed. */
+                    printf("\033[%d;1H%s\033[K", r + 1, frame[r]);
+                }
+                for (r = nrows; r < prev_rows && r < TUI_DIFF_MAXROWS; ++r)
+                    printf("\033[%d;1H\033[K", r + 1);
+                /* Park the cursor at column 0 below the table, where the
+                 * old newline-terminated repaint left it: when top quits,
+                 * the shell prompt and echo start on their own line
+                 * instead of appending to the last emitted row. */
+                printf("\033[%d;1H", nrows + 1);
+            }
+            fflush(stdout);
         }
-        fflush(stdout);
+frame_done:
 
         prev_sys = cur_sys;
         have_prev = 1;

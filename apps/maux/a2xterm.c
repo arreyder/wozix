@@ -16,12 +16,21 @@
 #include "../../os/maux/x11/x11_client.h"
 #include "a2xterm_core.h"
 
+/* A2-1073: cell metrics are read in every drawing loop; clang-only so the
+ * host tests are unchanged (.zp.bss is zeroed by the SDK crt0). */
+#if defined(__clang__)
+#define XT_ZP __attribute__((section(".zp.bss")))
+#else
+#define XT_ZP
+#endif
+
 static struct xt_grid grid;
 static unsigned char req[128];
 static char previous[XT_ROWS][XT_COLS];
 static int previous_cursor = -1, previous_cursor_x = -1, first_frame = 1;
 static uint16_t keymap[256][2];
-static unsigned cell_w,cell_h,font_ascent;
+static XT_ZP unsigned cell_w, cell_h;   /* A2-1073: 10/10 refs, never address-taken */
+static unsigned font_ascent;
 
 static int send_req(struct x11_conn *c,int n) {
     return n<0 || x11_send_buf(c,req,n)<0 ? -1:0;

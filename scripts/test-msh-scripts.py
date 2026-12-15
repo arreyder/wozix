@@ -125,6 +125,25 @@ def main():
             fails.append(("limit-no-local", "local ...", "not found in stderr",
                           (r.returncode, r.stdout, r.stderr[:200]), ""))
 
+        # A2-1078: PATH lookup cache must invalidate on PATH change/unset.
+        for d, tag in (("d1", "one"), ("d2", "two")):
+            os.mkdir(os.path.join(workdir, d))
+            probe = os.path.join(workdir, d, "probe")
+            with open(probe, "w") as fh:
+                fh.write("#!/bin/sh\necho from-%s\n" % tag)
+            os.chmod(probe, 0o755)
+        check("path-cache-first",
+              "PATH=%s/d1:/usr/bin:/bin; probe; probe" % workdir,
+              "from-one\nfrom-one\n")
+        check("path-cache-invalidate",
+              "PATH=%s/d1:/usr/bin:/bin; probe; "
+              "PATH=%s/d2:/usr/bin:/bin; probe" % (workdir, workdir),
+              "from-one\nfrom-two\n")
+        check("path-cache-unset",
+              "PATH=%s/d1:/usr/bin:/bin; probe; unset PATH; "
+              "probe; echo rc=$?" % workdir,
+              "from-one\nrc=127\n")
+
         # whole script file, run as `msh script.sh`
         spath = os.path.join(workdir, "admin.sh")
         with open(spath, "w") as fh:

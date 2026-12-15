@@ -31,6 +31,23 @@ python3 -I -B scripts/check-lc-map.py
 build/tools/a2minix fsck "$W/ws.hdv" >/dev/null
 if command -v fsck.minix >/dev/null; then fsck.minix -f "$W/ws.hdv" >/dev/null; fi
 echo "  built twice, same bytes; fsck clean"
+# A2-1070: the QoL pack is installed; doas is set-user-ID root, the account
+# editors are root's alone
+for t in doas adduser deluser pgrep pkill which watch tree unzx02; do
+    build/tools/a2minix stat "$W/ws.hdv" /bin/$t >/dev/null 2>&1 ||
+        { echo "test-direct-workstation: /bin/$t is missing"; exit 1; }
+done
+mode=$(build/tools/a2minix stat "$W/ws.hdv" /bin/doas |
+       sed -n 's/.*mode: \([0-9]*\).*/\1/p')
+[ "$mode" = "4755" ] ||
+    { echo "test-direct-workstation: /bin/doas mode $mode, want 4755"; exit 1; }
+for t in adduser deluser; do
+    mode=$(build/tools/a2minix stat "$W/ws.hdv" /bin/$t |
+           sed -n 's/.*mode: \([0-9]*\).*/\1/p')
+    [ "$mode" = "0700" ] ||
+        { echo "test-direct-workstation: /bin/$t mode $mode, want 0700"; exit 1; }
+done
+echo "  QoL pack: doas 4755, adduser/deluser 0700, all 9 tools in /bin"
 python3 -I -B scripts/test-direct-network.py "$W/ws.hdv"
 build/tools/a2minix cat "$W/ws.hdv" /bin/dos33cp | cmp - build/bin/maux-llvm/dos33cp.bin
 build/tools/a2minix cat "$W/ws.hdv" /bin/w5100ctl | cmp - build/bin/maux-llvm/w5100ctl.bin

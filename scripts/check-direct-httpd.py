@@ -95,6 +95,12 @@ def answer(data):
 
 def direct(card, tmp):
     get = lambda path, how=b'GET': how + b' ' + path + b' HTTP/1.0\r\nHost: a2\r\n\r\n'
+
+    def post(body, ctype=b'application/x-www-form-urlencoded'):
+        return (b'POST /guestbook HTTP/1.0\r\nHost: a2\r\nContent-Type: '
+                + ctype + b'\r\nContent-Length: ' + str(len(body)).encode()
+                + b'\r\n\r\n' + body)
+
     requests = [(b'', 'http'),                          # 0: connects and says nothing
                 (get(b'/'), 'http'),                    # 1
                 (get(b'/metrics'), 'http'),             # 2
@@ -143,6 +149,45 @@ def direct(card, tmp):
     check(9 < idle < 15, 'a silent client is dropped after 10 s', f'{idle:.1f} s')
     check(all(times[i][2] < times[0][2] for i in range(1, len(requests))),
           'the silent client held up no other', str(times))
+
+
+def direct_wozix(card, tmp):
+    """The status page and the guestbook on the chip's sockets (A2-1075).
+    A second boot: the sim takes at most 16 scripted clients per run."""
+    get = lambda path, how=b'GET': how + b' ' + path + b' HTTP/1.0\r\nHost: a2\r\n\r\n'
+
+    def post(body, ctype=b'application/x-www-form-urlencoded'):
+        return (b'POST /guestbook HTTP/1.0\r\nHost: a2\r\nContent-Type: '
+                + ctype + b'\r\nContent-Length: ' + str(len(body)).encode()
+                + b'\r\n\r\n' + body)
+
+    requests = [(get(b'/status'), 'http'),                                      # 0
+                (get(b'/guestbook'), 'http'),                                   # 1
+                (post(b'name=sim&message=hello%20from%20the%20card'), 'http'),  # 2
+                (get(b'/guestbook'), 'http'),                                   # 3
+                (post(b'name=sim&message=' + b'x' * 200), 'http'),              # 4
+                (post(b'name=sim&message=x', ctype=b'text/plain'), 'http')]     # 5
+    out = card.run(f'httpd -p 80 --direct -r /www -n {len(requests)}\necho rc=$?\n'
+                   'ksockt free', W5100 + clients(tmp, requests))
+    text = screen(out)
+    check('rc=0' in text and 'KSOCKT 1/1' in text, 'wozix pages: server exit', text)
+    if FAILED:
+        return
+    replies = {i: answer((tmp / f'res{i}').read_bytes()) for i in range(len(requests))}
+    status, length, body = replies[0]
+    check(status.endswith('200 OK') and length == len(body) and
+          b'tmpfs' in body and b'bank RAM free' in body, 'the status page', status)
+    status, length, body = replies[1]
+    check(status.endswith('200 OK') and b'Guestbook' in body and b'method=post' in body,
+          'the guestbook page', status)
+    status, length, body = replies[2]
+    check(status.endswith('200 OK') and b'Signed' in body, 'a guestbook post', status)
+    status, length, body = replies[3]
+    check(status.endswith('200 OK') and b'sim' in body and b'hello from the card' in body,
+          'the entry on disk, rendered', status)
+    check(replies[4][0].endswith('413 Payload Too Large'), 'an oversized post', replies[4][0])
+    check(replies[5][0].endswith('415 Unsupported Media Type'), 'a wrong content type',
+          replies[5][0])
 
 
 def direct_cycles(card, tmp):
@@ -229,6 +274,7 @@ def main():
         tmp = Path(directory)
         card = Card(tmp, sim, sprom, image, root)
         direct(card, tmp)
+        direct_wozix(card, tmp)
         print(f'httpd on chip sockets: {"ok" if not FAILED else "FAIL"}')
 
         before = len(FAILED)

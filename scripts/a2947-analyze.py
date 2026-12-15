@@ -31,6 +31,7 @@ from collections import Counter
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 A2PROF = os.path.join(ROOT, "build", "tools", "a2prof")
 KERNEL_LBL = os.path.join(ROOT, "build", "prof", "a2947-kernel.lbl")
+LC_DIR = os.path.join(ROOT, "build", "direct", "obj")  # copyin.lbl + bulkio.lbl (A2-1068)
 TOOL_DIR = os.path.join(ROOT, "build", "bin", "maux-llvm")
 MARK_ADDR = 0x037C
 SWITCH_LO, SWITCH_HI = 0xC000, 0xC0FF
@@ -93,9 +94,22 @@ ROLES = roles_table()
 
 
 def kernel_binds():
-    b = [("main", KERNEL_LBL)]
+    b = [("-sym", "main=%s" % KERNEL_LBL)]
     for ctx in ("lc.b1.main", "lc.b2.main", "lc.b1.aux", "lc.b2.aux", "lc.main"):
-        b.append((ctx, KERNEL_LBL))
+        b.append(("-sym", "%s=%s" % (ctx, KERNEL_LBL)))
+    # A2-1068: the direct kernel stages copyin.s + bulkio.s at the Language
+    # Card's $E000-$E1FF; the listing's $E000+ labels are the non-resident
+    # cutseg.s segment (e.g. _shape at $E1B2), so the exact ca65 labels claim
+    # the page and the stale tail is dropped.
+    copyin = os.path.join(LC_DIR, "copyin.lbl")
+    bulkio = os.path.join(LC_DIR, "bulkio.lbl")
+    if os.path.exists(copyin) or os.path.exists(bulkio):
+        for ctx in ("lc.main", "lc.aux.b*"):
+            if os.path.exists(copyin):
+                b.append(("-sym-window", "%s=E000-E200=%s" % (ctx, copyin)))
+            if os.path.exists(bulkio):
+                b.append(("-sym-window", "%s=E000-E200=%s" % (ctx, bulkio)))
+            b.append(("-sym-drop", "%s=E200-10000" % ctx))
     return b
 
 
@@ -143,8 +157,8 @@ def elf_funcs(path):
 def a2prof(trace, out, binds, extra=()):
     cmd = [A2PROF, "-cpu", "65C02", "-trace", trace, "-mem", "io",
            "-annotate-funcs", "80"]
-    for ctx, path in binds:
-        cmd += ["-sym", "%s=%s" % (ctx, path)]
+    for flag, value in binds:
+        cmd += [flag, value]
     cmd += list(extra)
     cmd += ["-json", out, "-annotate", out[:-5] + ".annotated.txt",
             "-pprof", out[:-5] + ".pb.gz"]
@@ -221,16 +235,19 @@ def main():
                     help="converted kernel labels (default build/prof/a2947-kernel.lbl)")
     ap.add_argument("--b59-elf", default="",
                     help="Bank-59 image ELF (default build/direct/obj/b59.bin.elf)")
+    ap.add_argument("--lc-dir", default="",
+                    help="exact LC page labels (default <tree>/build/direct/obj)")
     a = ap.parse_args()
 
     # A2-953: an A/B run must read the CANDIDATE's symbols -- its Bank-59
     # image and tool ELFs differ from the baseline's even when the kernel
     # listing is byte-identical.
-    global KERNEL_LBL, B59_ELF, TOOL_DIR, ROLES
+    global KERNEL_LBL, LC_DIR, B59_ELF, TOOL_DIR, ROLES
     if a.kernel_lbl:
         KERNEL_LBL = a.kernel_lbl
     if a.b59_elf:
         B59_ELF = a.b59_elf
+    LC_DIR = a.lc_dir or os.path.join(a.tree, "build", "direct", "obj")
     TOOL_DIR = os.path.join(a.tree, "build", "bin", "maux-llvm")
     ROLES = roles_table()
 
@@ -303,11 +320,11 @@ def main():
         binds = kernel_binds()
         bound = {}
         if bank and tool and os.path.exists(os.path.join(TOOL_DIR, tool + ".bin.elf")):
-            binds.append((bank, os.path.join(TOOL_DIR, tool + ".bin.elf")))
+            binds.append(("-sym", "%s=%s" % (bank, os.path.join(TOOL_DIR, tool + ".bin.elf"))))
             bound[bank] = tool
         for b, (role, elf) in sorted(roles.items()):
             if elf and os.path.exists(elf) and b not in bound:
-                binds.append((b, elf))
+                binds.append(("-sym", "%s=%s" % (b, elf)))
                 bound[b] = role
         s = a2prof(path, os.path.join(wdir, "w%02d.json" % k), binds)
         report["bound"].update(bound)

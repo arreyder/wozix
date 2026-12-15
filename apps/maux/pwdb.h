@@ -147,13 +147,37 @@ static __attribute__((unused)) int pwdb_lock(void)
 
 static __attribute__((unused)) void pwdb_unlock(void) { unlink(PWDB_LOCK); }
 
+/* Write the loaded buffer to PWDB_NEW and rename it over PWDB_FILE (the
+ * caller holds the lock). 0, or -3 when it cannot be written. adduser and
+ * deluser rewrite the file through this too (A2-1070). */
+static __attribute__((unused)) int pwdb_commit(void)
+{
+    int fd, n, r = -3;
+
+    fd = open(PWDB_NEW, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) {
+        for (n = 0; n < pwdb_len; ) {
+            int w = (int)write(fd, pwdb_buf + n, (unsigned)(pwdb_len - n));
+
+            if (w <= 0)
+                break;
+            n += w;
+        }
+        if (close(fd) == 0 && n == pwdb_len && rename(PWDB_NEW, PWDB_FILE) == 0)
+            r = 0;
+        else
+            unlink(PWDB_NEW);
+    }
+    return r;
+}
+
 /* Set the second field of `name` to `field` ("" for no password) in the file
  * as it is under the lock. 0, -1 no such user or unreadable, -2 the file or
  * the lock is in the way, -3 it cannot be written. */
 static __attribute__((unused)) int pwdb_set_hash(const char *name, const char *field)
 {
     struct pwdb_ent e;
-    int fd, r, flen = (int)strlen(field), n;
+    int r, flen = (int)strlen(field);
 
     r = pwdb_lock();
     if (r)
@@ -175,21 +199,7 @@ static __attribute__((unused)) int pwdb_set_hash(const char *name, const char *f
             (unsigned)(pwdb_len - e.hash_at - e.hash_len));
     memcpy(pwdb_buf + e.hash_at, field, (unsigned)flen);
     pwdb_len += flen - e.hash_len;
-    r = -3;
-    fd = open(PWDB_NEW, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd >= 0) {
-        for (n = 0; n < pwdb_len; ) {
-            int w = (int)write(fd, pwdb_buf + n, (unsigned)(pwdb_len - n));
-
-            if (w <= 0)
-                break;
-            n += w;
-        }
-        if (close(fd) == 0 && n == pwdb_len && rename(PWDB_NEW, PWDB_FILE) == 0)
-            r = 0;
-        else
-            unlink(PWDB_NEW);
-    }
+    r = pwdb_commit();
     pwdb_unlock();
     return r;
 }

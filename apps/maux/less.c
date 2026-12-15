@@ -20,6 +20,8 @@
 #include <termios.h>
 #include <unistd.h>
 
+#include "tui_diff.h"
+
 static char *buf = NULL;
 static size_t blen = 0, bcap = 0;
 static size_t *lines = NULL;
@@ -81,10 +83,88 @@ static int slurp_input(int fd)
     return 0;
 }
 
+/* Build one screen row (without newline) into out[cap]. Returns length. */
+static int build_row(size_t top, int r, int cols, char *out, int cap)
+{
+    size_t idx = top + (size_t)r;
+    int pos = 0;
+
+    if (idx < nlines) {
+        const char *s = buf + lines[idx];
+        int maxc = cols - 1;
+        int w = 0;
+        if (show_nums) {
+            int n = snprintf(out, (size_t)cap, "%4lu ", (unsigned long)(idx + 1));
+            if (n > 0)
+                pos = n < cap ? n : cap - 1;
+            maxc -= 5;
+        }
+        while (s[w] && w < maxc && pos + 1 < cap)
+            out[pos++] = s[w++];
+    } else {
+        if (cap > 1)
+            out[pos++] = '~';
+    }
+    out[pos] = '\0';
+    return pos;
+}
+
 static void draw_page(size_t top, int rows, int cols, const char *name, const char *msg)
 {
     int r, w, maxc;
     size_t idx;
+    /* A2-1082 dirty-row path, only inside the proven 80x24-class envelope:
+     * rows<=24 and cols<=80 (the cache contract). Wider/taller terminals
+     * keep the exact old full-repaint stream. */
+    if (rows >= 4 && rows <= TUI_DIFF_MAXROWS && cols >= 20 && cols <= TUI_DIFF_MAXCOLS) {
+        static tui_diff_t diff;
+        static char page[TUI_DIFF_MAXROWS][TUI_DIFF_MAXCOLS + 1];
+        static int drawn_rows = -1, drawn_cols = -1, drawn_nums = -1;
+        unsigned char flags[TUI_DIFF_MAXROWS];
+        int total = rows, changed = 0;
+
+        for (r = 0; r < rows - 1; ++r)
+            build_row(top, r, cols, page[r], (int)sizeof page[r]);
+        if (msg && *msg) {
+            snprintf(page[rows - 1], sizeof page[rows - 1], ":%s", msg);
+        } else if (top + (size_t)(rows - 1) >= nlines) {
+            snprintf(page[rows - 1], sizeof page[rows - 1], "%s (END)", name);
+        } else {
+            snprintf(page[rows - 1], sizeof page[rows - 1],
+                     "%s lines %lu-%lu/%lu", name,
+                     (unsigned long)(top + 1),
+                     (unsigned long)(top + (size_t)(rows - 1)),
+                     (unsigned long)nlines);
+        }
+
+        if (drawn_rows == rows && drawn_cols == cols && drawn_nums == show_nums) {
+            tui_diff_begin(&diff, 0, 0);
+            for (r = 0; r < total; ++r) {
+                flags[r] = (unsigned char)tui_diff_take(&diff, r, page[r]);
+                changed += flags[r];
+            }
+            (void)tui_diff_end(&diff, total);
+            if (changed * 4 <= total * 3) {
+                for (r = 0; r < total; ++r) {
+                    if (!flags[r])
+                        continue;
+                    printf("\033[%d;1H%s\033[K", r + 1, page[r]);
+                }
+                fflush(stdout);
+                return;
+            }
+            /* Near-total churn (page jump): fall through to full repaint. */
+        } else {
+            tui_diff_reset(&diff);
+            tui_diff_begin(&diff, 0, 0);
+            for (r = 0; r < total; ++r)
+                (void)tui_diff_take(&diff, r, page[r]);
+            (void)tui_diff_end(&diff, total);
+            drawn_rows = rows;
+            drawn_cols = cols;
+            drawn_nums = show_nums;
+        }
+    }
     /* Emit clear/home on ANSI or simple separator */
     fputs("\033[2J\033[H", stdout);
     for (r = 0; r < rows - 1; ++r) {

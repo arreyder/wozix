@@ -58,9 +58,11 @@ static char  u_text[MAX_LINE + 1];
 /* Buffered VT100 output to minimize write() syscalls per repaint */
 static char  obuf[OUT_CAP];
 static u16   olen;
+static unsigned oflush_seq;     /* bumped by o_flush: cache validity guard */
 
 static void o_flush(void)
 {
+    oflush_seq++;
     u16 off = 0;
     while (off < olen) {
         u16 ch = (olen - off) > 255 ? 255 : (u16)(olen - off);
@@ -242,32 +244,82 @@ static void adjust_scroll(void)
     if (cx >= (u16)(col_off + scr_cols)) col_off = (u16)(cx - scr_cols + 1);
 }
 
+/* A2-1082: last emitted screen line. redraw_cur() runs on every keystroke;
+ * a cursor move within an unchanged line re-emitted the whole line plus
+ * ESC[K. Cache the exact emitted slice (srow, idx, col_off, bytes) and
+ * skip the emit on an exact hit. One entry only: the common case is the
+ * cursor line repeated, and it costs 80 B of BSS. */
+static char dl_cache[80];
+static u8   dl_cache_srow;
+static u16  dl_cache_idx, dl_cache_coloff, dl_cache_len;
+static u8   dl_cache_valid;
+
 static void draw_line(u8 srow, u16 idx)
 {
-    o_cup((u8)(srow + 1), 1);
+    const char *s = NULL;
+    u16 l = 0, w = 0;
+
     if (idx < nlines) {
-        const char *s = lines[idx];
-        u16 l = (u16)strlen(s);
+        s = lines[idx];
+        l = (u16)strlen(s);
         if (col_off < l) {
             u16 avail = (u16)(l - col_off);
-            u16 w = avail < scr_cols ? avail : scr_cols;
+            w = avail < scr_cols ? avail : scr_cols;
+        }
+    }
+    if (dl_cache_valid && dl_cache_srow == srow && dl_cache_idx == idx &&
+        dl_cache_coloff == col_off && (!s || w <= sizeof dl_cache) &&
+        dl_cache_len == (s ? w : 1) &&
+        (s ? (w == 0 || memcmp(dl_cache, s + col_off, w) == 0)
+           : dl_cache[0] == '~'))
+        return;
+
+    o_cup((u8)(srow + 1), 1);
+    if (s) {
+        if (w) {
             o_mem(s + col_off, w);
+            if (w <= sizeof dl_cache)
+                memcpy(dl_cache, s + col_off, w);
         }
     } else {
         o_ch('~');
+        dl_cache[0] = '~';
     }
+    dl_cache_srow = srow;
+    dl_cache_idx = idx;
+    dl_cache_coloff = col_off;
+    dl_cache_len = s ? w : 1;
+    dl_cache_valid = 1;
     o_str("\033[K");
 }
+
+static char st_cache[96];
+static u16  st_cache_len;
+static u8   st_cache_valid;
 
 static void draw_status(void)
 {
     u8 maxw = scr_cols;
+    u16 start = olen;
+    unsigned seq0 = oflush_seq;
     o_cup(scr_rows, 1);
     o_str("\033[K");
     if (msg[0]) {
         u16 ml = (u16)strlen(msg);
         if (ml > maxw) ml = maxw;
         o_mem(msg, ml);
+        /* A2-1082: suppress an identical status emit (no flush mid-build). */
+        if (oflush_seq == seq0 && (u16)(olen - start) <= sizeof st_cache) {
+            u16 n = (u16)(olen - start);
+            if (st_cache_valid && st_cache_len == n &&
+                memcmp(st_cache, obuf + start, n) == 0)
+                olen = start;
+            else {
+                memcpy(st_cache, obuf + start, n);
+                st_cache_len = n;
+                st_cache_valid = 1;
+            }
+        }
         return;
     }
     if (mode == M_INS) o_str("--INSERT-- ");
@@ -282,6 +334,17 @@ static void draw_status(void)
     }
     o_u16((u16)(cy + 1)); o_ch(':'); o_u16((u16)(cx + 1));
     o_ch('/'); o_u16(nlines);
+    if (oflush_seq == seq0 && (u16)(olen - start) <= sizeof st_cache) {
+        u16 n = (u16)(olen - start);
+        if (st_cache_valid && st_cache_len == n &&
+            memcmp(st_cache, obuf + start, n) == 0)
+            olen = start;
+        else {
+            memcpy(st_cache, obuf + start, n);
+            st_cache_len = n;
+            st_cache_valid = 1;
+        }
+    }
 }
 
 static void redraw_all(void)

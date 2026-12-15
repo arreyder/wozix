@@ -204,6 +204,15 @@ $(BIN)/maux-llvm/awk.bin: apps/maux/awk.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a
 	@mkdir -p $(@D)
 	bid=$$($(MAUX_LC_BID) --flags "MAUX_NOSTDIO=1 MAUX_LC=1 -mcpu=mos65c02 -Oz -DAWK_USE_LC"); \
 	MAUX_NOSTDIO=1 MAUX_LC=1 $(MAUX_LLVM) -Oz -DAWK_USE_LC -Wl,--defsym=__maux_lc_build_id=0x$$bid -Wl,-Map=$(@:.bin=.map) -o $@ $<
+# A2-1075: httpd's /status and /guestbook pages need more code than the flat
+# RAM region holds (it was ~1.3 KiB from full), so httpd joins msh/awk in the
+# Language Card overlay: the new pages live in .lc.text at $D000+ and the
+# flat layout keeps its old size.  -DHTTPD_USE_LC selects the LC_CODE
+# attribute in httpd.c/httpd_core.h.
+$(BIN)/maux-llvm/httpd.bin: apps/maux/httpd.c apps/maux/httpd_core.h $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0-lc.o sdk/maux/llvm-mos/link-lc.ld $(MAUX_LLVM) scripts/lc-build-id.py
+	@mkdir -p $(@D)
+	bid=$$($(MAUX_LC_BID) --flags "MAUX_NOSTDIO=1 MAUX_LC=1 -mcpu=mos65c02 -Oz -fno-inline -DHTTPD_USE_LC"); \
+	MAUX_NOSTDIO=1 MAUX_LC=1 $(MAUX_LLVM) -Oz -fno-inline -DHTTPD_USE_LC -Wl,--defsym=__maux_lc_build_id=0x$$bid -Wl,-Map=$(@:.bin=.map) -o $@ $<
 $(BIN)/maux-llvm/rgrep.bin: apps/maux/rgrep.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
@@ -427,6 +436,21 @@ $(BIN)/maux-llvm/whoami.bin: apps/maux/whoami.c $(MAUX_APP_HDRS) $(MAUX_SDK)/lib
 $(BIN)/maux-llvm/groups.bin: apps/maux/groups.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/groups.c
+# A2-1070: compact Unix daily-driver QoL pack (tinyfmt only, no stdio).
+QOL_TOOLS := doas adduser deluser pgrep pkill which watch tree unzx02
+QOL_BINS := $(foreach a,$(QOL_TOOLS),$(BIN)/maux-llvm/$(a).bin)
+$(QOL_BINS): $(BIN)/maux-llvm/%.bin: apps/maux/%.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
+
+# A2-1076: pkg grew remote-repo support (HTTP fetch, repo config, tracked
+# installs). The cold paths carry PKG_LC (.lc.text) into the Language Card
+# overlay like msh/awk; main-RAM text alone exceeds the $BE00 budget.
+$(BIN)/maux-llvm/pkg.bin: apps/maux/pkg.c $(MAUX_APP_HDRS) $(MAUX_NETD_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0-lc.o sdk/maux/llvm-mos/link-lc.ld $(MAUX_LLVM) scripts/lc-build-id.py
+	@mkdir -p $(@D)
+	bid=$$($(MAUX_LC_BID) --flags "MAUX_LC=1 -mcpu=mos65c02 -Oz -DPKG_USE_LC"); \
+	MAUX_LC=1 $(MAUX_LLVM) -Oz -DPKG_USE_LC -Wl,--defsym=__maux_lc_build_id=0x$$bid -Wl,-Map=$(@:.bin=.map) -o $@ $<
+
 $(BIN)/maux-llvm/%.bin: apps/maux/%.c $(MAUX_APP_HDRS) $(MAUX_NETD_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Os -Wl,-Map=$(@:.bin=.map) -o $@ $<
