@@ -90,6 +90,11 @@ ok() { echo "[ OK ] $*"; echo "[ OK ] $*" >>/var/log/dmesg; }
 fail() { echo "[FAIL] $*"; echo "[FAIL] $*" >>/var/log/dmesg; }
 rm -rf /tmp/* /var/run/*
 ok "Cleared /tmp and /var/run"
+# P4.2: the Buddy Holly boot chime. Silent and instant when slot 4 is
+# empty, and skipped when /boot/cmdline (which chime reads itself) says
+# nochime; the kernel's timer probe uses the same card, so there is
+# nothing to start.
+chime
 if service boot; then ok "Services (/etc/rc.conf)"; else fail "Services"; fi
 motd
 RC

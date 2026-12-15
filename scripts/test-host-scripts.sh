@@ -123,6 +123,8 @@ echo "== host-scripts: msh scripting matrix (A2-1000) =="
 python3 -I -B scripts/test-msh-scripts.py
 echo "== host-scripts: ed line editor (A2-1000) =="
 bash scripts/test-ed.sh
+echo "== host-scripts: Mockingboard boot chime (A2-1074) =="
+python3 -I -B scripts/test-boot-chime.py
 echo "== host-scripts: ZP allocation advisor (A2-1007) =="
 python3 -B scripts/test_a2zp_advisor.py
 echo "== host-scripts: classic //e tools (A2-876) =="
