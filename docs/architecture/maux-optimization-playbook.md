@@ -34,6 +34,8 @@
 | 26 | **Outline cache refill and carry the victim pointer** | A2-1039 HOST Bank 59 cache hits saved **26.19–32.68%** across three slots, reads and mutable hits, including low-byte collisions. The infrequent LRU renumber path saved **10.88–11.88%**. Bank 59 reclaimed **56 B**. | Direct Minix Bank 59. | Preserve the full zone key, invalid-slot preference, last-slot age ties, and ordered writeback before the refill. |
 | 27 | **Assumed-standard protocol tables with a query opt-in** | A2-1047 HOST `a2xterm` startup **1,572 → 224 B** incl. setup (−85.8%), keyboard query **3,680 → 0 B**, **1,027,728 → 62,382 cyc** (−93.9%) | `a2xterm` (evdev US-ASCII builtin, fixed 8x13; `-q` live queries) | X11/text clients on standard evdev servers; keep a live-query flag for nonstandard servers. |
 | 28 | **CCITT byte fold in C: `lss_crc_update`** | A2-1050 HOST mos-sim vs the bit loop (`scripts/bench-lsslot-crc.py`, real header extracted from git HEAD): **50.19–51.64%** fewer cycles at 64–576 B; object −100 B; CRCs identical. | `apps/maux/lsslot_core.h` (`lsslot -v` 256 B bus pages) | Same algebra as #22; keep the `volatile` pointer so ROM/slot reads stay ordered. |
+| 29 | **Division-free decimal conversion in hot formatters** | A2-1083 HOST mos-sim (real `gopherd.c`, `git show HEAD` vs tree): `go_u` **9,306 → ~3,000 cyc** (6-digit) and **25,946 → 3,786** (9-digit); `serve_conn` text **−9,798 B** because the 32-bit `%10`//10 sequences were inlined there. Output byte-identical over all 65,536 16-bit values + 60k 32-bit fuzz. | `gopherd.c` (`go_u`; `/status` had ten calls) | Any formatter on 65C02: the LLVM-MOS `__udivsi3`/`__umodsi3` pair costs ~2,000 cyc/digit. Subtract 8/4/2/1 place-value tables (16-bit path for ≤0xFFFF) instead. |
+| 30 | **Batch a per-byte bridge into per-chunk writes** | A2-1083 HOST mos-sim (real `inetd.c` loops): 128-byte chunk `write()`/`net_write()` calls **128 → 1** (raw) / **13** (telnet text) / **126 → 1** (filtered path); modeled total at 300 cyc/syscall **−76..−90%**, worst CR/IAC-present chunk still **−25..−39%**; outputs byte-identical on 11 cases. | `inetd.c` bridge (`serve`) | 24/7 line-protocol bridges and any loop that writes one syscall per byte. Keep an identity fast path and *collect* the filter's output per flush, or the fallback still pays per byte. |
 
 ## Rejected / Dead-End Optimizations (Do Not Retry Without New Evidence)
 
@@ -492,6 +494,43 @@ regression under ~32 B. The ×8 variant doubles the patch cost and
 does not fit the 256-byte LC page (nor the LSEG2 249-B ABI floor).
 The baseline microbench and per-case table are retained under
 `internal-logs/`; no production code changed.
+
+### A2-1083 P4.8 Batch C 24/7 daemons (HOST, agent-6)
+
+The P4.8 Batch C inventory found no busy-wait, no heap use (`gopherd`/
+`inetd`/`crond` are static-buffer only, so `slab.h` has nothing to fix),
+no `fork()` (all three use `maux_spawn`), and no `O_NONBLOCK` misuse:
+`gopherd`'s standalone accept loop blocks in `maux_poll(...,0)` (0 =
+no timeout) and `crond` sleeps on an absolute tick deadline. Two real
+wins landed and were proven with `scripts/bench-daemons.py` (the A2-1050
+extract-both-revisions pattern, checked for byte-identical output before
+any cycle number is trusted):
+
+- **gopherd builders** (rows 29): local-pointer append and 8/4/2/1
+table conversion. `mos-sim -Os`: `/` 40,046 → 27,324 (−31.8%), `/status`
+71,517 → 50,379 (−29.6%), `/fortunes` 5,343 → 3,871 (−27.6%), file fetch
+5,544 → 4,951 (−10.7%). `gopherd.bin` 28,810 → 19,987 B (−8,823) and the
+soft-stack room 12,050 → 20,878 B, because the 32-bit divide helpers no
+longer inline into `serve_conn` (0x3596 → 0x0f50 bytes there). `go_u` is
+exhaustively equivalent (all 16-bit + 60k 32-bit fuzz); the `/status`
+kernel scan stays at 48 `maux_kstat_proc` calls, matching the SDK-wide
+`top`/`httpd`/`iotop`/`sysmon` pattern (a count op would be a kernel
+change; 0 kernel bytes is a hard gate).
+
+- **inetd bridge** (row 30): identity chunk → one write; filtered path →
+`td_feed` per byte but collected output flushed per buffer; child→client
+→ run-batched `td_escape`. The syscall counts are exact; the cycle totals
+charge 300 cyc/call (`--syscall-cost`). Binary +1,455 B (33,639), 12,953 B
+`$BE00` margin, `check-tool-stack.py` PASS.
+
+Not retained (measured): `strlen`+`memcpy` appending (33,872 vs 26,329
+cyc for six strings — two passes lose to the local-pointer loop); a
+16-bit `%10`//10 converter (4,397 cyc for five digits — the divide
+routines are the cost, not the width); the first 5/2/1 subtract-powers
+decomposition (wrong for digit 9; caught by the equivalence check — use
+8/4/2/1); runtime `pw*5`/`pw*2` multiplies (precomputed tables). All
+daemon host tests pass under ASan+UBSan; the supplementary 65C02 audit
+(`build/65c02-code/daemons.json`) reports 0 failures for the three tools.
 
 ### A2-1065 unified scheduler card (HOST, agent-7)
 
