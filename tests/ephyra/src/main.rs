@@ -29,6 +29,10 @@
 //! a2-ephyra kmreplay <case.json> [--mutate]    (two identical mask runs or exit 1)
 //! a2-ephyra doascase <case.json> [--mutate]    (P4.6 doas rules, A2-1128)
 //! a2-ephyra doasreplay <case.json> [--mutate]  (two identical doas runs or exit 1)
+//! a2-ephyra zxcase <case.json> [--mutate]      (P3.3/P4.6 ZX02, A2-1130)
+//! a2-ephyra zxreplay <case.json> [--mutate]    (two identical zx02 runs or exit 1)
+//! a2-ephyra pkcase <case.json> [--mutate]      (P4.7 pkg, A2-1130)
+//! a2-ephyra pkreplay <case.json> [--mutate]    (two identical pkg runs or exit 1)
 //! a2-ephyra campaign [--cases N] [--smoke] [--seeds a,b] [--out PATH]
 //!     [--failure-ticket PATH|--failure-ticket-dir DIR] [--force-failure SLICE]
 //!     Bounded discovery over all 9 slices; writes campaign-manifest.json
@@ -40,13 +44,15 @@
 
 use a2_ephyra_adapter::b1c::{b1c_artifact_map, run_b1c};
 use a2_ephyra_adapter::bank1::run_b1;
-use a2_ephyra_adapter::case::{B1Case, B1cCase, CopyCase, DiffCase, Direction, DoasCase, KstatCase, KstatMaskCase, NetCase, PerfCase, ProcCase, RamworksCase, RunlevelCase, SscCase, TinyCase, VfsCase, copy_gen};
+use a2_ephyra_adapter::case::{B1Case, B1cCase, CopyCase, DiffCase, Direction, DoasCase, KstatCase, KstatMaskCase, NetCase, PerfCase, PkgCase, ProcCase, RamworksCase, RunlevelCase, SscCase, TinyCase, VfsCase, Zx02Plan, copy_gen};
 use a2_ephyra_adapter::kstat::{kstat_artifact_map, run_kstat};
 use a2_ephyra_adapter::ssc::run_ssc;
 use a2_ephyra_adapter::ramworks::run_ramworks;
 use a2_ephyra_adapter::runlevel::run_runlevel;
 use a2_ephyra_adapter::kstat_mask::run_kstat_mask;
 use a2_ephyra_adapter::doas::run_doas;
+use a2_ephyra_adapter::zx02::run_zx02;
+use a2_ephyra_adapter::pkg::run_pkg;
 use a2_ephyra_adapter::perf::run_perf;
 use a2_ephyra_adapter::net::run_net;
 use a2_ephyra_adapter::vfs::run_vfs;
@@ -98,6 +104,10 @@ fn main() {
         "kmreplay" => cmd_kstat_mask(&args, true),
         "doascase" => cmd_doas(&args, false),
         "doasreplay" => cmd_doas(&args, true),
+        "zxcase" => cmd_zx02(&args, false),
+        "zxreplay" => cmd_zx02(&args, true),
+        "pkcase" => cmd_pkg(&args, false),
+        "pkreplay" => cmd_pkg(&args, true),
         "campaign" => cmd_campaign(&args),
         other => {
             eprintln!("unknown command {other:?} (expected run|replay|case)");
@@ -1058,6 +1068,118 @@ fn cmd_doas(args: &[String], replay: bool) -> i32 {
             }
             _ => {
                 eprintln!("doas replay divergence");
+                1
+            }
+        },
+    }
+}
+
+fn cmd_zx02(args: &[String], replay: bool) -> i32 {
+    let Some(path) = args.get(1) else {
+        eprintln!("usage: a2-ephyra zxcase <case.json> [--mutate]");
+        return 2;
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("read {path}: {e}");
+            return 2;
+        }
+    };
+    let case: Zx02Plan = match serde_json::from_str(&text) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("parse {path}: {e}");
+            return 2;
+        }
+    };
+    let mutate = args.iter().any(|a| a == "--mutate");
+    let one = |case: &Zx02Plan| match run_zx02(case, mutate) {
+        Ok(res) => {
+            let mut v = serde_json::to_value(&res).expect("zx02 result serializes");
+            v["case"] = serde_json::to_value(case).expect("zx02 case serializes");
+            v["mutated"] = serde_json::Value::Bool(mutate);
+            println!("{v}");
+            Some(res)
+        }
+        Err(e) => {
+            eprintln!("driver error: {e}");
+            None
+        }
+    };
+    match one(&case) {
+        None => 1,
+        Some(first) if !replay => {
+            if first.passed {
+                0
+            } else {
+                1
+            }
+        }
+        Some(first) => match one(&case) {
+            Some(second)
+                if serde_json::to_value(&second).ok() == serde_json::to_value(&first).ok() =>
+            {
+                0
+            }
+            _ => {
+                eprintln!("zx02 replay divergence");
+                1
+            }
+        },
+    }
+}
+
+fn cmd_pkg(args: &[String], replay: bool) -> i32 {
+    let Some(path) = args.get(1) else {
+        eprintln!("usage: a2-ephyra pkcase <case.json> [--mutate]");
+        return 2;
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("read {path}: {e}");
+            return 2;
+        }
+    };
+    let case: PkgCase = match serde_json::from_str(&text) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("parse {path}: {e}");
+            return 2;
+        }
+    };
+    let mutate = args.iter().any(|a| a == "--mutate");
+    let one = |case: &PkgCase| match run_pkg(case, mutate) {
+        Ok(res) => {
+            let mut v = serde_json::to_value(&res).expect("pkg result serializes");
+            v["case"] = serde_json::to_value(case).expect("pkg case serializes");
+            v["mutated"] = serde_json::Value::Bool(mutate);
+            println!("{v}");
+            Some(res)
+        }
+        Err(e) => {
+            eprintln!("driver error: {e}");
+            None
+        }
+    };
+    match one(&case) {
+        None => 1,
+        Some(first) if !replay => {
+            if first.passed {
+                0
+            } else {
+                1
+            }
+        }
+        Some(first) => match one(&case) {
+            Some(second)
+                if serde_json::to_value(&second).ok() == serde_json::to_value(&first).ok() =>
+            {
+                0
+            }
+            _ => {
+                eprintln!("pkg replay divergence");
                 1
             }
         },

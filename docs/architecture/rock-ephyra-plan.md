@@ -379,3 +379,24 @@ read (`A2_B1C_*` / `A2_KSTAT_*` env overrides exist for relocation).
   exercised as the mutation (reverse `doas_first` loop in a temp header),
   which kills on any two matching rules (`doas:first_match`) and shrinks
   to exactly those two rules.
+
+## 14. A2-1130: `zx02` and `pkg` slices (15th and 16th)
+
+- **`zx02` (P3.3/P4.6):** `src/zx02.rs` compiles the real
+  `unzx02_core.h` and drives `uz_decode`; cases are token plans
+  (`Lit`/`Rep`/`New` + `Eos`/`Truncate`/`Flip`) emitted by a port of the
+  lab encoder (`internal/zx02`) with the interlaced Elias-gamma encoding
+  and the lit/rep/new state transitions. Checks: `roundtrip` (clean EOS
+  plans reproduce the intended payload), `model` (driver == exact
+  transcription on every stream, including truncated/corrupt ones), and
+  2x replay. Named mutations: `Offset` (`+ 1` -> `+ 0` back-reference)
+  and `DropLastLiteral` (`while (cnt--)` -> `while (--cnt)`).
+- **`pkg` (P4.7):** `src/pkg.rs` compiles the real `pkg.c` (host path,
+  `main` renamed) and drives `read_index_path` per cache file,
+  `load_cached_all` for the merge, then `cmd_upgrade` with temp
+  origins/db/bindir. Checks: `parse` (per line, exact error messages),
+  `merge` (files + order + origins), `rc`, `db` (tracking upserts),
+  `bin` (fail-closed leaves the prior binary; successes land lowercase
+  with no `pkg.tmp`), and 2x replay. Named mutations: `NoVerify`
+  (`strcmp(hex, e->sha)` branch disabled) and `NoTrack`
+  (`track_upsert` skipped).

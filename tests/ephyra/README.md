@@ -200,8 +200,26 @@ Knobs: `A2E_TIMEOUT_MS` (per-case driver timeout, default 2000), `A2_ROOT`
   first-match precedence (the shipping contract), nmatch and a 2x
   identical replay. Mutation flips `doas_first` to last-match in a temp
   header (`doas:first_match`, shrinks to the two matching rules).
+- zx02 slice (`src/zx02.rs`, `tests/zx02_slice.rs`, A2-1130,
+  P3.3/P4.6): compiles the real a2-1114 `apps/maux/unzx02_core.h` with
+  the host gcc and drives `uz_decode` over emitted token plans (1-byte
+  payloads, 256-byte literal runs, same-offset repeats, >=256-byte
+  matches, window-edge offsets, truncated and bit-flipped streams),
+  against an exact decoder transcription. Mutations: off-by-one
+  back-reference offset (`zx02:roundtrip`/`zx02:model`) and a dropped
+  literal byte (`while (--cnt)`), shrinker + 2x replay.
+- pkg slice (`src/pkg.rs`, `tests/pkg_slice.rs`, A2-1130, P4.7): compiles
+  the real a2-1114 `apps/maux/pkg.c` with the host gcc (`#define main
+  pkg_main`) and drives `read_index_path` / `load_cached_all` /
+  `cmd_upgrade`: per-line index parsing with whole-file fail-closed,
+  multi-repo `repoN.txt` merge order + origin sidecars, `installed.txt`
+  current/upgrade selection, the size + SHA-256 fail-closed verify with
+  atomic rename, lowercase targets and the tracking upsert. Mutations:
+  `NoVerify` (checksum branch disabled -> corrupt payloads install,
+  `pkg:rc`) and `NoTrack` (database update skipped, `pkg:db`); shrinker
+  + 2x replay. A tiny SHA-256 helper (`src/sha256.rs`) predicts digests.
 - Campaign runner (`src/campaign.rs`, `tests/campaign_slice.rs`,
-  ROCK-P2f `#4`, A2-1100): `campaign` runs all 14 slices with bounded
+  ROCK-P2f `#4`, A2-1100): `campaign` runs all 16 slices with bounded
   per-seed budgets (`--cases`, default 150 discovery tier; `--smoke`
   = 10/seed) over >=2 fixed seeds and writes one machine-readable
   `campaign-manifest.json` (default temp dir, never a tracked repo

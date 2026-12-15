@@ -1,5 +1,5 @@
 //! Consolidated campaign runner (A2-1100, ROCK-P2f `#4`): runs all
-//! fourteen ROCK slices (`copy`, `bank1`, `b1c`, `kstat`, `diff`, `proc`, `vfs`, `net`, `ssc`, `ramworks`, `runlevel`, `kstat_mask`, `doas`,
+//! sixteen ROCK slices (`copy`, `bank1`, `b1c`, `kstat`, `diff`, `proc`, `vfs`, `net`, `ssc`, `ramworks`, `runlevel`, `kstat_mask`, `doas`, `zx02`, `pkg`,
 //! `perf`) under fixed seeds with bounded case budgets and emits one
 //! machine-readable manifest. HOST/model evidence tier only: every
 //! number comes from the deterministic host drivers (`a2emu65`,
@@ -14,7 +14,7 @@
 
 use crate::case::{
     BASE_SHA, B1Case, B1cCase, CardState, CopyCase, DiffCase, Direction, DoasCase, EPHYRA_REV, KstatCase, KstatMaskCase, NetCase, OpKind,
-    PerfCase, ProcCase, RamworksCase, RunlevelCase, SscCase, Seg, VfsCase, VfsKind, b1_gen, b1c_gen, copy_gen, diff_gen, doas_gen, kstat_gen, kstat_mask_gen, net_gen, perf_gen, ramworks_gen, runlevel_gen, ssc_gen,
+    PerfCase, PkgCase, ProcCase, RamworksCase, RunlevelCase, SscCase, Seg, VfsCase, VfsKind, Zx02End, Zx02Plan, Zx02Tok, b1_gen, b1c_gen, copy_gen, diff_gen, doas_gen, kstat_gen, kstat_mask_gen, net_gen, perf_gen, pkg_gen, ramworks_gen, runlevel_gen, ssc_gen, zx02_gen,
     proc_gen, vfs_gen,
 };
 use crate::ticket::FailureRecord;
@@ -893,6 +893,152 @@ fn run_doas_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     finish("doas", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
+fn run_zx02_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<Zx02Plan>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_zx02", seed, per_seed), zx02_gen(), |case: Zx02Plan| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            a.coverage.insert(match case.end {
+                Zx02End::Eos => "eos".into(),
+                Zx02End::Truncate(_) => "truncated".into(),
+                Zx02End::Flip { .. } => "flipped".into(),
+            });
+            if case.toks.iter().any(|t| matches!(t, Zx02Tok::Lit { bytes } if bytes.len() >= 256)) {
+                a.coverage.insert("lit256".into());
+            }
+            if case.toks.iter().any(|t| matches!(t, Zx02Tok::Rep { .. })) {
+                a.coverage.insert("repeat".into());
+            }
+            if case.toks.iter().any(|t| matches!(t, Zx02Tok::New { offset, .. } if *offset > 1)) {
+                a.coverage.insert("new_offset".into());
+            }
+            if case.toks.len() >= 3 {
+                a.coverage.insert("multi_token".into());
+            }
+            match crate::zx02::run_zx02(&case, false) {
+                Ok(r) => {
+                    if r.passed { a.passed += 1 } else { a.failed += 1 }
+                }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE {
+                s.push(case);
+            }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    // The offset mutation needs a back-reference; pin a literal + a
+    // 3-byte-offset match so both a copy and the top of the window run.
+    if !stored.is_empty() {
+        stored[0] = Zx02Plan {
+            toks: vec![
+                Zx02Tok::Lit { bytes: b"abc".to_vec() },
+                Zx02Tok::New { len: 8, offset: 3 },
+            ],
+            end: Zx02End::Eos,
+        };
+    }
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    for c in &stored {
+        kill.attempts += 1;
+        if let Ok(r) = crate::zx02::run_zx02(c, true) {
+            if !r.passed {
+                kill.killed = true;
+                kill.signature = r.failure_signature.clone();
+                break;
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (crate::zx02::run_zx02(c, false), crate::zx02::run_zx02(c, false)) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("zx02", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_pkg_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<PkgCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_pkg", seed, per_seed), pkg_gen(), |case: PkgCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            a.coverage.insert(if case.repos.len() > 1 { "multi_repo".into() } else { "one_repo".into() });
+            if case.repos.iter().any(|r| r.origin.is_some()) {
+                a.coverage.insert("with_origin".into());
+            }
+            if case.repos.iter().any(|r| r.lines.iter().any(|l| l.starts_with('#') || crate::pkg::parse_index(std::slice::from_ref(l)).is_err())) {
+                a.coverage.insert("malformed_or_comment".into());
+            }
+            if case.installed.iter().any(|l| l.matches('|').count() != 2) {
+                a.coverage.insert("installed_malformed".into());
+            }
+            match crate::pkg::run_pkg(&case, false) {
+                Ok(r) => {
+                    a.coverage.insert(if r.rc == 0 { "rc_ok".into() } else { "rc_err".into() });
+                    if r.passed { a.passed += 1 } else { a.failed += 1 }
+                }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE {
+                s.push(case);
+            }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    // The NoVerify mutation needs a payload whose SHA-256 disagrees with
+    // the index: clean must refuse, mutated must install.
+    if !stored.is_empty() {
+        let zeros = "0".repeat(64);
+        stored[0] = PkgCase {
+            origins: vec![crate::case::PkgOrigin {
+                label: "o0".into(),
+                files: vec![("files/app.bin".into(), b"hi".to_vec())],
+            }],
+            repos: vec![crate::case::PkgRepo {
+                origin: Some("o0".into()),
+                lines: vec![format!("app|1.0|2|{zeros}|files/app.bin|s")],
+            }],
+            installed: vec![format!("app|0.0|{zeros}")],
+            prior: Vec::new(),
+        };
+    }
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    for c in &stored {
+        kill.attempts += 1;
+        if let Ok(r) = crate::pkg::run_pkg(c, true) {
+            if !r.passed {
+                kill.killed = true;
+                kill.signature = r.failure_signature.clone();
+                break;
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (crate::pkg::run_pkg(c, false), crate::pkg::run_pkg(c, false)) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("pkg", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
 fn run_perf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     let acc = Mutex::new(Acc::default());
     let stored: Mutex<Vec<PerfCase>> = Mutex::new(Vec::new());
@@ -1147,6 +1293,8 @@ pub fn find_failure(slice: &str, seeds: &[u64], cases: u64, mutate: bool) -> Opt
         "runlevel" => find!(runlevel_gen(), RunlevelCase, crate::runlevel::run_runlevel),
         "kstat_mask" => find!(kstat_mask_gen(), KstatMaskCase, crate::kstat_mask::run_kstat_mask),
         "doas" => find!(doas_gen(), DoasCase, crate::doas::run_doas),
+        "zx02" => find!(zx02_gen(), Zx02Plan, crate::zx02::run_zx02),
+        "pkg" => find!(pkg_gen(), PkgCase, crate::pkg::run_pkg),
         "perf" => find!(perf_gen(), PerfCase, crate::perf::run_perf),
         _ => None,
     }
@@ -1220,7 +1368,7 @@ pub fn run_campaign_with_force(
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 14] = [
+const SLICES: [(&str, SliceFn); 16] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -1234,6 +1382,8 @@ const SLICES: [(&str, SliceFn); 14] = [
     ("runlevel", run_runlevel_slice),
     ("kstat_mask", run_kstat_mask_slice),
     ("doas", run_doas_slice),
+    ("zx02", run_zx02_slice),
+    ("pkg", run_pkg_slice),
     ("perf", run_perf_slice),
 ];
 

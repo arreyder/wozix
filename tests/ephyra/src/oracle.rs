@@ -5,7 +5,7 @@
 //! bugs. The record emitted per concrete run carries seed/iteration/replay
 //! from Ephyra plus the case, verdict, signature, cycles, and named checks.
 
-use crate::case::{B1Case, B1cCase, DoasCase, KstatCase, KstatMaskCase, RamworksCase, RunlevelCase, SscCase, BASE_SHA, CopyCase, Direction, EPHYRA_REV};
+use crate::case::{B1Case, B1cCase, DoasCase, KstatCase, KstatMaskCase, PkgCase, RamworksCase, RunlevelCase, SscCase, Zx02Plan, BASE_SHA, CopyCase, Direction, EPHYRA_REV};
 use crate::driver::{CaseResult, artifact_map};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -310,4 +310,29 @@ pub fn assert_doas_case(case: &DoasCase, mutate: bool) {
     require(r.checks.decision, "doas:decision", "action/nopass decision != model");
     require(r.checks.nmatch, "doas:nmatch", "matching rule count != model");
     require(r.checks.replay_identical, "doas:replay", "two identical driver runs diverged");
+}
+
+/// P3.3/P4.6 zx02 oracle (A2-1130): the real `unzx02_core.h` decoder must
+/// round-trip every EOS plan byte-for-byte and agree with the transcription
+/// on every stream (including truncated/corrupt ones). The mutation is the
+/// off-by-one back-reference offset (`zx02:model`).
+pub fn assert_zx02_case(plan: &Zx02Plan, mutate: bool) {
+    let r = crate::zx02::run_zx02(plan, mutate).expect("zx02 driver run");
+    require(r.checks.roundtrip, "zx02:roundtrip", "clean decoder did not reproduce the intended payload");
+    require(r.checks.model, "zx02:model", "driver decode != reference decode");
+    require(r.checks.replay_identical, "zx02:replay", "two identical driver runs diverged");
+}
+
+/// P4.7 pkg oracle (A2-1130): the real `pkg.c` must parse each cache file,
+/// merge them in order, and upgrade `installed.txt` exactly as the
+/// transcription predicts (rc, final database, final bindir). The primary
+/// mutation disables the SHA-256 verify (`pkg:rc`/`pkg:bin`/`pkg:db`).
+pub fn assert_pkg_case(case: &PkgCase, mutate: bool) {
+    let r = crate::pkg::run_pkg(case, mutate).expect("pkg driver run");
+    require(r.checks.parse, "pkg:parse", "per-file index parse != model");
+    require(r.checks.merge, "pkg:merge", "merged cache entries != model");
+    require(r.checks.rc, "pkg:rc", "cmd_upgrade exit status != model");
+    require(r.checks.db, "pkg:db", "final installed.txt != model");
+    require(r.checks.bin, "pkg:bin", "final bindir contents != model");
+    require(r.checks.replay_identical, "pkg:replay", "two identical driver runs diverged");
 }

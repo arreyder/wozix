@@ -2411,3 +2411,543 @@ fn mutate_doas(c: &DoasCase, g: &mut Source) -> DoasCase {
 pub fn doas_gen() -> impl ephyra::Gen<Value = DoasCase> {
     gen_doas.with_shrink(shrink_doas).with_mutate(mutate_doas).boxed()
 }
+
+// ------------------------------------------------------------------
+// A2-1130: zx02 plan slice + pkg slice
+// ------------------------------------------------------------------
+
+/// One ZX02 token. `Lit` writes raw bytes, `Rep` copies from the current
+/// offset, `New` copies after re-encoding the offset (>= 2 bytes).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "tok", rename_all = "snake_case")]
+pub enum Zx02Tok {
+    Lit { bytes: Vec<u8> },
+    Rep { len: u16 },
+    New { len: u16, offset: u16 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Zx02End {
+    /// A clean end-of-stream marker.
+    Eos,
+    /// Drop the last `k` stream bytes (truncation).
+    Truncate(u16),
+    /// Flip bit `bit` of stream byte `index`.
+    Flip { index: u16, bit: u8 },
+}
+
+/// A token plan: it fixes both the intended payload and the exact stream
+/// (the encoder in `crate::zx02::emit` serializes it).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Zx02Plan {
+    pub toks: Vec<Zx02Tok>,
+    pub end: Zx02End,
+}
+
+impl Zx02Plan {
+    pub fn in_support(&self) -> bool {
+        if self.toks.is_empty() || self.toks.len() > 16 {
+            return false;
+        }
+        let shapes_ok = self.toks.iter().all(|t| match t {
+            Zx02Tok::Lit { bytes } => !bytes.is_empty() && bytes.len() <= 256,
+            Zx02Tok::Rep { len } => (1..=256).contains(len),
+            Zx02Tok::New { len, offset } => (2..=256).contains(len) && (1..=4096).contains(offset),
+        });
+        if !shapes_ok {
+            return false;
+        }
+        // The state machine is representable only when the stream starts
+        // with a literal and never has two literal or two repeat tokens in
+        // a row (the encoder cannot transition between those states).
+        let mut prev: Option<u8> = None;
+        for t in &self.toks {
+            let kind = match t {
+                Zx02Tok::Lit { .. } => 0u8,
+                Zx02Tok::Rep { .. } => 1,
+                Zx02Tok::New { .. } => 2,
+            };
+            match prev {
+                None if kind != 0 => return false,
+                Some(0) if kind == 0 => return false,
+                Some(1) if kind == 1 => return false,
+                Some(2) if kind == 1 => return false,
+                _ => {}
+            }
+            prev = Some(kind);
+        }
+        match self.end {
+            Zx02End::Eos => true,
+            Zx02End::Truncate(k) => k >= 1 && k <= 16,
+            Zx02End::Flip { index, bit } => index <= 64 && bit <= 7,
+        }
+    }
+
+    /// Strictly-decreasing measure: fewer tokens, shorter literals, and
+    /// an EOS end before the corrupt ends.
+    pub fn size(&self) -> u64 {
+        let toks: u64 = self
+            .toks
+            .iter()
+            .map(|t| match t {
+                Zx02Tok::Lit { bytes } => 4 + bytes.len() as u64,
+                Zx02Tok::Rep { len } => 8 + *len as u64,
+                Zx02Tok::New { len, offset } => 16 + *len as u64 + *offset as u64,
+            })
+            .sum();
+        toks + match self.end {
+            Zx02End::Eos => 0,
+            Zx02End::Truncate(k) => 4 + k as u64,
+            Zx02End::Flip { index, .. } => 8 + index as u64,
+        }
+    }
+}
+
+fn zx02_lit_bytes(g: &mut Source, len: usize) -> Vec<u8> {
+    (0..len).map(|_| g.int(b'a'..=b'd')).collect()
+}
+
+fn zx02_lens(g: &mut Source) -> u16 {
+    *g.pick(&[1u16, 2, 3, 8, 16, 64, 255, 256])
+}
+
+fn gen_zx02(g: &mut Source) -> Zx02Plan {
+    let mut toks: Vec<Zx02Tok> = Vec::new();
+    let mut dpos: usize;
+    let lit_len = if g.int(0u8..4) == 0 { *g.pick(&[1usize, 256]) } else { g.int(1usize..=64) };
+    let first = zx02_lit_bytes(g, lit_len);
+    let mut off = 1usize;
+    toks.push(Zx02Tok::Lit { bytes: first });
+    dpos = lit_len;
+
+    let extra = g.int(0usize..=3);
+    for _ in 0..extra {
+        let last_is_lit = matches!(toks.last(), Some(Zx02Tok::Lit { .. }));
+        let last_is_rep = matches!(toks.last(), Some(Zx02Tok::Rep { .. }));
+        let kind = g.int(0u8..=3);
+        let last_is_new = matches!(toks.last(), Some(Zx02Tok::New { .. }));
+        if kind == 0 || (kind == 3 && last_is_lit) {
+            let len = zx02_lens(g);
+            if last_is_rep {
+                // Rep -> Rep is unrepresentable; a New at the current
+                // offset (1) is equivalent for the first match.
+                toks.push(Zx02Tok::New { len, offset: 1 });
+                off = 1;
+                dpos += len as usize;
+            } else if last_is_new {
+                // New -> Rep has no state transition; emit literals.
+                let bytes = zx02_lit_bytes(g, len.min(32) as usize);
+                dpos += bytes.len();
+                toks.push(Zx02Tok::Lit { bytes });
+            } else {
+                toks.push(Zx02Tok::Rep { len });
+                dpos += len as usize;
+            }
+        } else if kind == 1 || kind == 2 {
+            let maxoff = dpos.min(4096).max(1);
+            let offset = if g.int(0u8..4) == 0 {
+                (*g.pick(&[1u16, 2, 3, 255, 256, 512, 4096])).min(maxoff as u16)
+            } else {
+                g.int(1..=maxoff as u16)
+            };
+            let len = zx02_lens(g);
+            toks.push(Zx02Tok::New { len, offset });
+            off = offset as usize;
+            dpos += len as usize;
+        } else {
+            let len = g.int(1usize..=32);
+            let bytes = zx02_lit_bytes(g, len);
+            toks.push(Zx02Tok::Lit { bytes });
+            dpos += len;
+        }
+    }
+    let _ = off;
+
+    // Choose the end after emitting, so truncate/flip always land in range.
+    let draft = Zx02Plan { toks, end: Zx02End::Eos };
+    let stream_len = crate::zx02::emit(&draft).map(|s| s.len()).unwrap_or(1);
+    let end = match g.int(0u8..=9) {
+        0..=6 => Zx02End::Eos,
+        7 => Zx02End::Truncate(g.int(1..=stream_len.min(4) as u16)),
+        8 => Zx02End::Flip {
+            index: g.int(0..stream_len.min(48) as u16),
+            bit: g.int(0u8..=7),
+        },
+        _ => Zx02End::Flip {
+            index: g.int(0..stream_len.min(48) as u16),
+            bit: g.int(0u8..=7),
+        },
+    };
+    Zx02Plan { toks: draft.toks, end }
+}
+
+fn shrink_zx02(c: &Zx02Plan, visitor: &mut dyn FnMut(Zx02Plan) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: Zx02Plan, visitor: &mut dyn FnMut(Zx02Plan) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    let n = c.toks.len();
+    if n > 1 {
+        for i in 0..n.min(2) {
+            let mut toks = c.toks.clone();
+            toks.remove(i);
+            try_visit(Zx02Plan { toks, end: c.end }, visitor)?;
+        }
+    }
+    for i in 0..n.min(2) {
+        match c.toks[i] {
+            Zx02Tok::Lit { ref bytes } if bytes.len() > 1 => {
+                let mut toks = c.toks.clone();
+                toks[i] = Zx02Tok::Lit { bytes: bytes[..1].to_vec() };
+                try_visit(Zx02Plan { toks, end: c.end }, visitor)?;
+            }
+            Zx02Tok::Rep { len } if len > 1 => {
+                let mut toks = c.toks.clone();
+                toks[i] = Zx02Tok::Rep { len: 1 };
+                try_visit(Zx02Plan { toks, end: c.end }, visitor)?;
+            }
+            Zx02Tok::New { len, offset } => {
+                if len > 2 {
+                    let mut toks = c.toks.clone();
+                    toks[i] = Zx02Tok::New { len: 2, offset };
+                    try_visit(Zx02Plan { toks, end: c.end }, visitor)?;
+                }
+                if offset > 1 {
+                    let mut toks = c.toks.clone();
+                    toks[i] = Zx02Tok::New { len, offset: 1 };
+                    try_visit(Zx02Plan { toks, end: c.end }, visitor)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    if c.end != Zx02End::Eos {
+        try_visit(Zx02Plan { toks: c.toks.clone(), end: Zx02End::Eos }, visitor)?;
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_zx02(c: &Zx02Plan, g: &mut Source) -> Zx02Plan {
+    let mut m = c.clone();
+    match g.int(0u8..=3) {
+        0 => {
+            if !m.toks.is_empty() {
+                let i = g.int(0..m.toks.len());
+                m.toks[i] = Zx02Tok::Rep { len: zx02_lens(g) };
+            }
+        }
+        1 => {
+            if m.toks.len() < 16 {
+                m.toks.push(Zx02Tok::New { len: zx02_lens(g), offset: 1 });
+            }
+        }
+        2 => {
+            m.end = match g.int(0u8..=3) {
+                0 => Zx02End::Eos,
+                1 => Zx02End::Truncate(1),
+                2 => Zx02End::Truncate(2),
+                _ => Zx02End::Flip { index: 0, bit: g.int(0u8..=7) },
+            };
+        }
+        _ => {
+            if let Some(Zx02Tok::Rep { len }) = m.toks.last().cloned() {
+                m.toks.pop();
+                m.toks.push(Zx02Tok::Lit { bytes: zx02_lit_bytes(g, len.min(32) as usize) });
+            }
+        }
+    }
+    if !m.in_support() {
+        m = Zx02Plan { toks: c.toks.clone(), end: Zx02End::Eos };
+    }
+    m
+}
+
+/// Generator for the zx02 slice, shrinker/mutator attached.
+pub fn zx02_gen() -> impl ephyra::Gen<Value = Zx02Plan> {
+    gen_zx02.with_shrink(shrink_zx02).with_mutate(mutate_zx02).boxed()
+}
+// ---- pkg -----------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PkgOrigin {
+    pub label: String,
+    /// `(relpath, bytes)` files under the origin directory.
+    pub files: Vec<(String, Vec<u8>)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PkgRepo {
+    /// Sidecar `#pkg-repo` origin label (None: no origin sidecar).
+    pub origin: Option<String>,
+    /// Raw index lines (already newline-free).
+    pub lines: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PkgCase {
+    pub origins: Vec<PkgOrigin>,
+    pub repos: Vec<PkgRepo>,
+    /// Raw `/var/db/pkg/installed.txt` lines.
+    pub installed: Vec<String>,
+    /// Pre-existing bindir files `(name, bytes)`.
+    pub prior: Vec<(String, Vec<u8>)>,
+}
+
+impl PkgCase {
+    pub fn in_support(&self) -> bool {
+        self.origins.len() <= 3
+            && self.repos.len() <= 4
+            && self.installed.len() <= 8
+            && self.prior.len() <= 4
+            && self.origins.iter().all(|o| {
+                !o.label.is_empty()
+                    && o.label.len() <= 8
+                    && o.files.len() <= 4
+                    && o.files.iter().all(|(rel, data)| {
+                        !rel.is_empty() && rel.len() <= 200 && !rel.contains('\n') && data.len() <= 64
+                    })
+            })
+            && self.repos.iter().all(|r| {
+                r.lines.len() <= 8
+                    && r.lines.iter().all(|l| l.len() <= 300 && !l.contains('\n'))
+                    && r.origin.as_ref().map(|o| !o.is_empty() && o.len() <= 8).unwrap_or(true)
+            })
+            && self.installed.iter().all(|l| l.len() <= 300 && !l.contains('\n'))
+            && self.prior.iter().all(|(n, d)| {
+                !n.is_empty() && n.len() <= 32 && !n.contains('/') && !n.contains('\n') && d.len() <= 64
+            })
+    }
+
+    pub fn size(&self) -> u64 {
+        let mut s: u64 = (self.origins.len() + self.repos.len() + self.installed.len() + self.prior.len()) as u64 * 64;
+        for o in &self.origins {
+            s += o.label.len() as u64;
+            for (rel, d) in &o.files {
+                s += 16 + rel.len() as u64 + d.len() as u64;
+            }
+        }
+        for r in &self.repos {
+            s += 8 * r.lines.len() as u64;
+            for l in &r.lines {
+                s += l.len() as u64;
+            }
+        }
+        for l in &self.installed {
+            s += l.len() as u64;
+        }
+        for (n, d) in &self.prior {
+            s += n.len() as u64 + d.len() as u64;
+        }
+        s
+    }
+}
+
+const PKG_NAMES: [&str; 6] = ["app", "tool", "alpha", "beta7", "nine", "app.one"];
+const PKG_VERS: [&str; 4] = ["1.0", "0.1.0", "2", "9.9"];
+
+fn pkg_bad_line(g: &mut Source) -> String {
+    let sha = "0".repeat(64);
+    match g.int(0u8..=8) {
+        0 => "short|1.0|3".into(),
+        1 => format!("tool|1.0|3|{sha}|files/x|sum|extra"),
+        2 => format!("../evil|1.0|3|{sha}|files/x|sum"),
+        3 => format!("tool|1.0|3|{sha}|../x|sum"),
+        4 => format!("tool|1.0|3|{sha}|/abs/x|sum"),
+        5 => format!("tool|1.0|x|{sha}|files/x|sum"),
+        6 => "tool|1.0|3|shortsha|files/x|sum".into(),
+        7 => format!("tool|1.0|3|{sha}|files/x|sum with | pipe"),
+        _ => format!(
+            "{}|1.0|3|{sha}|files/x|s",
+            "averyveryverylongpackagenamethatislongerthansixtyfourcharacters"
+        ),
+    }
+}
+
+fn gen_pkg(g: &mut Source) -> PkgCase {
+    let npkg = g.int(1usize..=2);
+    let name_base = g.int(0usize..6);
+    let mut pkgs: Vec<(String, String, String, Vec<u8>)> = Vec::new();
+    for i in 0..npkg {
+        let name = PKG_NAMES[(name_base + i) % 6].to_string();
+        let version = PKG_VERS[g.int(0usize..4)].to_string();
+        let relpath = format!("files/{}.bin", name.to_lowercase());
+        let len = g.int(1usize..=24);
+        let payload: Vec<u8> = (0..len).map(|_| g.int(b'a'..=b'z')).collect();
+        pkgs.push((name, version, relpath, payload));
+    }
+    let mut origins = vec![PkgOrigin {
+        label: "o0".into(),
+        files: pkgs.iter().map(|(_, _, rp, p)| (rp.clone(), p.clone())).collect(),
+    }];
+    if g.int(0u8..3) == 0 {
+        origins.push(PkgOrigin {
+            label: "o1".into(),
+            files: pkgs.iter().take(1).map(|(_, _, rp, p)| (rp.clone(), p.clone())).collect(),
+        });
+    }
+    let nrepos = g.int(1usize..=3);
+    let mut repos = Vec::new();
+    for _ in 0..nrepos {
+        let origin = match g.int(0u8..=9) {
+            0 => None,
+            1 | 2 => Some("o1".to_string()),
+            _ => Some("o0".to_string()),
+        };
+        let nl = g.int(0usize..=3);
+        let mut lines = Vec::new();
+        for _ in 0..nl {
+            if g.int(0u8..3) == 0 {
+                lines.push(pkg_bad_line(g));
+                continue;
+            }
+            let (name, version, relpath, payload) = pkgs[g.int(0usize..pkgs.len())].clone();
+            let good = crate::sha256::sha256_hex(&payload);
+            let (size, sha) = match g.int(0u8..=5) {
+                0 => (payload.len() as u64 + 1, good),
+                1 => (payload.len() as u64, "0".repeat(64)),
+                _ => (payload.len() as u64, good),
+            };
+            let summary = match g.int(0u8..4) {
+                0 => String::new(),
+                1 => "a package".into(),
+                2 => "with spaces".into(),
+                _ => "sum".into(),
+            };
+            lines.push(format!("{name}|{version}|{size}|{sha}|{relpath}|{summary}"));
+        }
+        if g.int(0u8..3) == 0 {
+            lines.push("# note".to_string());
+        }
+        repos.push(PkgRepo { origin, lines });
+    }
+    let ninst = g.int(0usize..=4);
+    let mut installed = Vec::new();
+    for _ in 0..ninst {
+        let (name, version, _rp, payload) = pkgs[g.int(0usize..pkgs.len())].clone();
+        match g.int(0u8..=6) {
+            0 => installed.push(String::new()),
+            1 => installed.push("garbage".into()),
+            2 => installed.push("name|1.0".into()),
+            3 => installed.push(format!("{name}|1.0|short")),
+            4 => installed.push(format!("{name}|{version}|{}", crate::sha256::sha256_hex(&payload))),
+            5 => installed.push(format!("{name}|0.0|{}", crate::sha256::sha256_hex(&payload))),
+            _ => installed.push(format!("{name}|{version}|{}", "0".repeat(64))),
+        }
+    }
+    // Cover the hash-mismatch install path: a zero-SHA entry (first for
+    // its name) plus an installed line that attempts the reinstall.
+    if g.int(0u8..2) == 0 {
+        if let Some(r) = repos.first_mut() {
+            r.lines.insert(
+                0,
+                format!("zq|9.9|{}|{}|{}|s", pkgs[0].3.len(), "0".repeat(64), pkgs[0].2),
+            );
+        }
+        installed.push(format!("zq|0.0|{}", "0".repeat(64)));
+    }
+    let nprior = g.int(0usize..=2);
+    let mut prior = Vec::new();
+    for _ in 0..nprior {
+        let name = match g.int(0u8..3) {
+            0 => pkgs[0].0.clone(),
+            1 => "Old".to_string(),
+            _ => "keep".to_string(),
+        };
+        let content: Vec<u8> = (0..g.int(1usize..=8)).map(|_| g.int(b'A'..=b'Z')).collect();
+        prior.push((name, content));
+    }
+    PkgCase { origins, repos, installed, prior }
+}
+
+fn shrink_pkg(c: &PkgCase, visitor: &mut dyn FnMut(PkgCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: PkgCase, visitor: &mut dyn FnMut(PkgCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    if !c.repos.is_empty() {
+        let mut m = c.clone();
+        m.repos.pop();
+        try_visit(m, visitor)?;
+    }
+    if let Some(r) = c.repos.first() {
+        if !r.lines.is_empty() {
+            let mut m = c.clone();
+            m.repos[0].lines.pop();
+            try_visit(m, visitor)?;
+        }
+        if r.origin.is_some() {
+            let mut m = c.clone();
+            m.repos[0].origin = None;
+            try_visit(m, visitor)?;
+        }
+    }
+    if !c.installed.is_empty() {
+        let mut m = c.clone();
+        m.installed.pop();
+        try_visit(m, visitor)?;
+    }
+    if !c.prior.is_empty() {
+        let mut m = c.clone();
+        m.prior.pop();
+        try_visit(m, visitor)?;
+    }
+    if let Some(o) = c.origins.first() {
+        if !o.files.is_empty() {
+            let mut m = c.clone();
+            m.origins[0].files.pop();
+            try_visit(m, visitor)?;
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_pkg(c: &PkgCase, g: &mut Source) -> PkgCase {
+    let mut m = c.clone();
+    match g.int(0u8..=4) {
+        0 => {
+            if let Some(r) = m.repos.first_mut() {
+                if r.lines.len() < 8 {
+                    r.lines.push(pkg_bad_line(g));
+                }
+            }
+        }
+        1 => {
+            if m.repos.len() < 4 {
+                m.repos.push(PkgRepo { origin: Some("o0".into()), lines: Vec::new() });
+            } else if let Some(r) = m.repos.first_mut() {
+                r.origin = if r.origin.is_some() { None } else { Some("o0".into()) };
+            }
+        }
+        2 => {
+            if m.installed.len() < 8 {
+                m.installed.push("garbage".into());
+            }
+        }
+        3 => {
+            if m.prior.len() < 4 {
+                m.prior.push(("extra".into(), vec![b'x']));
+            }
+        }
+        _ => {
+            if let Some(r) = m.repos.last_mut() {
+                if !r.lines.is_empty() {
+                    r.lines.pop();
+                }
+            }
+        }
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the pkg slice, shrinker/mutator attached.
+pub fn pkg_gen() -> impl ephyra::Gen<Value = PkgCase> {
+    gen_pkg.with_shrink(shrink_pkg).with_mutate(mutate_pkg).boxed()
+}
