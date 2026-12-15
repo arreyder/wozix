@@ -14,7 +14,12 @@
  * mockingboard.sv (`.BDIR(pb_l_o[1]), .BC(pb_l_o[0]), .RESET(~pb_l_o[2])`)
  * exactly.  An AY register write is the AY bus's latch cycle (BDIR=1,
  * BC1=1: the register number), then its write cycle (BDIR=1, BC1=0: the
- * data), with ORB back to idle between operations.
+ * data).  The AY latches on the FALLING edge of each cycle, so ORB must
+ * return to idle -- and port A must hold -- between the two: the exact
+ * order is IDLE -> ORA(reg) -> LATCH -> IDLE -> ORA(val) -> WRITE ->
+ * IDLE (A2-1161: with ORA changed inside the latch window, the real
+ * Slot 4 A2FPGA AY latched the data byte as the register address and
+ * emitted static).
  *
  * The music is docs/BRANDING.md's "Boot Chime Sequence Spec" (121 BPM,
  * eighth note = 15 ticks at 60 Hz): the period table, the +2 semitone
@@ -71,13 +76,19 @@ static inline void chime_io_write(uint8_t reg, uint8_t val)
  * coded in here) */
 void chime_delay_ticks(uint16_t ticks);
 
-/* ---- the 6522 -> AY register write ---- */
-
+/* ---- the 6522 -> AY register write ----
+ *
+ * One operation is exactly IDLE -> ORA(reg) -> LATCH -> IDLE -> ORA(val)
+ * -> WRITE -> IDLE: the IDLE between LATCH and ORA(val) is the address
+ * latch edge (the AY samples the register number when BDIR:BC1 leaves
+ * 11), and the WRITE-to-IDLE is the data latch edge.  Port A must not
+ * change inside either window (A2-1161). */
 static void chime_ay_write(uint8_t reg, uint8_t val)
 {
     chime_io_write(CHIME_ORB, CHIME_CTRL_IDLE);
     chime_io_write(CHIME_ORA, reg);
     chime_io_write(CHIME_ORB, CHIME_CTRL_LATCH);
+    chime_io_write(CHIME_ORB, CHIME_CTRL_IDLE);
     chime_io_write(CHIME_ORA, val);
     chime_io_write(CHIME_ORB, CHIME_CTRL_WRITE);
     chime_io_write(CHIME_ORB, CHIME_CTRL_IDLE);

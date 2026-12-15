@@ -13,8 +13,12 @@ latch, write and tick events -- and the test asserts the docs/BRANDING.md
 nine-note sequence, its tick grouping (15, 15, 15, 15, 15, 15, 15, 15,
 60), the clean teardown, the floating-slot-4 skip (the probe must fail
 before anything is written) and the nochime boot option in every
-position.  The tool (/bin/chime) is this same core with a sleep and a
-/boot/cmdline read; /etc/rc runs it.
+position.  A2-1161 adds the strict bus-cycle ordering assertion: every
+write must follow IDLE -> ORA(reg) -> LATCH -> IDLE -> ORA(val) -> WRITE
+-> IDLE, and a control build of the pre-fix header proves the assertion
+rejects the ordering that made a real Slot 4 AY latch the data byte as
+the register address.  The tool (/bin/chime) is this same core with a
+sleep and a /boot/cmdline read; /etc/rc runs it.
 
 usage: scripts/test-boot-chime.py
 """
@@ -111,7 +115,86 @@ def decode(events):
     return out
 
 
+# ---- A2-1161: the strict AY bus-cycle order ----
+#
+# The AY-3-8910 latches the register number on the falling edge of the
+# latch cycle (BDIR:BC1 leaving 11) and the data byte on the falling edge
+# of the write cycle.  Port A must therefore hold the register number for
+# the whole latch window and must not change until the control bus is
+# back in idle.  chime_ay_write() used to write ORA = val while ORB was
+# still LATCH; on the real Slot 4 A2FPGA card (2026-12-15) the AY then
+# latched the DATA byte as the register address and emitted static.  The
+# required order, one operation:
+#
+#   IDLE -> ORA(reg) -> LATCH -> IDLE -> ORA(val) -> WRITE -> IDLE
+#
+# order_violations() walks the raw write stream and returns one entry per
+# deviation, so an empty list is the strict assertion.
+
+AY_ORDER = 'IDLE -> ORA(reg) -> LATCH -> IDLE -> ORA(val) -> WRITE -> IDLE'
+
+
+def order_violations(events):
+    """every AY write must follow AY_ORDER; returns the deviations"""
+    bad = []
+    st = 'idle'
+
+    def note(what, at):
+        bad.append('%s at %s (state %s)' % (what, at, st))
+
+    for ev in events:
+        if ev[0] != 'W':
+            continue
+        _, reg, val = ev
+        if reg == 0x00:
+            ctrl = val & 0x07
+            if not ctrl & 0x04:              # /RESET low: the AY is held
+                st = 'idle'
+            elif ctrl & 0x03 == 0x03:        # the latch cycle
+                if st != 'reg':
+                    note('LATCH', 'ORB=%02X' % val)
+                st = 'latch'
+            elif ctrl & 0x03 == 0x02:        # the write cycle
+                if st != 'val':
+                    note('WRITE', 'ORB=%02X' % val)
+                st = 'write'
+            elif st == 'latch':              # the address latch edge
+                st = 'latched'
+            elif st == 'write':              # the data latch edge
+                st = 'idle'
+            elif st not in ('idle', 'latched'):
+                note('IDLE', 'ORB=%02X' % val)
+                st = 'idle'
+        elif reg == 0x01:                    # port A: the AY data bus
+            if st == 'idle':
+                st = 'reg'                   # the register number
+            elif st == 'latched':
+                st = 'val'                   # the data byte
+            else:
+                note('ORA', 'ORA=%02X' % val)
+    if st != 'idle':
+        note('END', 'the stream ended')
+    return bad
+
+
+def parse_host_log(text):
+    """the host rig's stdout -> {scenario: raw events}"""
+    scen = {}
+    name = None
+    for line in text.splitlines():
+        if line.startswith('== '):
+            name = line.split()[1]
+            scen[name] = []
+        elif line.startswith('T '):
+            scen[name].append(('T', int(line.split()[1])))
+        elif line[:1] in ('R', 'W'):
+            _, reg, val = line.split()
+            scen[name].append((line[0], int(reg, 16), int(val, 16)))
+    return scen
+
+
 # ---- the host leg ----
+
 
 def host_leg():
     exe = os.path.join(BUILD, 'chime-host')
@@ -125,17 +208,7 @@ def host_leg():
         return
     r = subprocess.run([exe], capture_output=True, text=True, check=True)
 
-    scen = {}
-    name = None
-    for line in r.stdout.splitlines():
-        if line.startswith('== '):
-            name = line.split()[1]
-            scen[name] = []
-        elif line.startswith('T '):
-            scen[name].append(('T', int(line.split()[1])))
-        elif line[:1] in ('R', 'W'):
-            _, reg, val = line.split()
-            scen[name].append((line[0], int(reg, 16), int(val, 16)))
+    scen = parse_host_log(r.stdout)
 
     expect = expected_present()
     check(sum(1 for e in expect if e == ('T',)) == TICKS,
@@ -154,6 +227,46 @@ def host_leg():
     for quiet in ('present-nochime', 'present-word'):
         check(decode(scen[quiet]) == [],
               'host: %s opts out of the chime' % quiet)
+    for name in sorted(scen):
+        viol = order_violations(scen[name])
+        check(not viol,
+              'host: %s follows %s%s' % (name, AY_ORDER,
+                                         '' if not viol else ' -- ' + viol[0]))
+
+
+def prefix_control():
+    """A2-1161: the ordering assertion must reject the pre-fix header"""
+    needle = ('    chime_io_write(CHIME_ORB, CHIME_CTRL_LATCH);\n'
+              '    chime_io_write(CHIME_ORB, CHIME_CTRL_IDLE);\n'
+              '    chime_io_write(CHIME_ORA, val);\n')
+    stale = ('    chime_io_write(CHIME_ORB, CHIME_CTRL_LATCH);\n'
+             '    chime_io_write(CHIME_ORA, val);\n')
+    src = open(os.path.join(ROOT, 'apps/maux/chime_core.h')).read()
+    check(needle in src, 'control: chime_ay_write() carries the A2-1161 idle')
+    if needle not in src:
+        return
+    exe = os.path.join(BUILD, 'chime-host-prefix')
+    with tempfile.TemporaryDirectory() as tmp:
+        # the test's quoted #include resolves against its own directory
+        # first, so the mutated header and the rig move together
+        with open(os.path.join(tmp, 'chime_core.h'), 'w') as f:
+            f.write(src.replace(needle, stale))
+        shutil.copy(os.path.join(ROOT, 'apps/maux/chime_core_test.c'),
+                    os.path.join(tmp, 'chime_core_test.c'))
+        r = subprocess.run([CC, '-std=c99', '-Wall', '-Wextra', '-Werror', '-O2',
+                            '-I', tmp, '-I', os.path.join(ROOT, 'apps/maux'),
+                            '-o', exe,
+                            os.path.join(tmp, 'chime_core_test.c')],
+                           capture_output=True, text=True)
+        check(r.returncode == 0, 'control: the pre-fix header builds')
+        if r.returncode:
+            print(r.stderr[-2000:])
+            return
+    r = subprocess.run([exe], capture_output=True, text=True, check=True)
+    viol = order_violations(parse_host_log(r.stdout).get('present', []))
+    check(bool(viol),
+          'control: the assertion rejects the pre-fix ordering (%d deviations, first: %s)'
+          % (len(viol), viol[0] if viol else '-'))
 
 
 # ---- the a2emu65 leg ----
@@ -207,6 +320,10 @@ def target_leg():
         check(halt == 'BRK' and decode(events) == expected_present(),
               'target: the 65C02 build writes the exact nine-note sequence')
         check(cycles < 200000, 'target: the present-card run halts (%d cycles)' % cycles)
+        check(not order_violations(events),
+              'target: the 65C02 build follows %s%s'
+              % (AY_ORDER, '' if not order_violations(events)
+                 else ' -- ' + order_violations(events)[0]))
 
         halt, cycles, events = run('absent', False, b'')
         check(halt == 'BRK' and cycles < 2000 and decode(events) == [],
@@ -226,6 +343,7 @@ def target_leg():
 def main():
     os.makedirs(BUILD, exist_ok=True)
     host_leg()
+    prefix_control()
     target_leg()
     if failures:
         print('test-boot-chime: FAIL (%d)' % len(failures))
