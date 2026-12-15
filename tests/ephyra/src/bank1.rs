@@ -396,7 +396,7 @@ struct Harness {
     halt: u16,
 }
 
-fn run_tool(cmd: &mut Command, tag: &str) -> Result<String, String> {
+pub(crate) fn run_tool(cmd: &mut Command, tag: &str) -> Result<String, String> {
     let out = cmd
         .stdin(std::process::Stdio::null())
         .output()

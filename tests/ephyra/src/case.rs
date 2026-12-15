@@ -286,6 +286,94 @@ pub fn b1_gen() -> impl ephyra::Gen<Value = B1Case> {
     gen_b1.with_shrink(shrink_b1).with_mutate(mutate_b1).boxed()
 }
 
+/// Differential CRC slice case (A2-1093, ROCK-P2a `#6`): raw input bytes
+/// fed to the guest harness on stdin. Lengths are edge-biased around the
+/// sizes the lab's own CRC tests use (0, 1, powers/powers±1, frame caps).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffCase {
+    pub data: Vec<u8>,
+}
+
+pub const DIFF_MAX_LEN: usize = 576; // SLIP_MAX_FRAME / guest buffer cap
+
+impl DiffCase {
+    pub fn in_support(&self) -> bool {
+        self.data.len() <= DIFF_MAX_LEN
+    }
+    pub fn size(&self) -> u64 {
+        self.data.len() as u64
+    }
+}
+
+fn gen_diff(g: &mut Source) -> DiffCase {
+    let len = if g.bool_with(0.35) {
+        *g.pick(&[0usize, 1, 2, 3, 7, 8, 9, 15, 16, 31, 32, 33, 63, 64, 65, 255, 256, 257, 575, 576])
+    } else {
+        g.int(0usize..=DIFF_MAX_LEN)
+    };
+    let mode = g.int(0u8..=3);
+    let data = (0..len)
+        .map(|i| match mode {
+            0 => 0,
+            1 => 0xFF,
+            2 => (i as u8).wrapping_mul(73).wrapping_add(37),
+            _ => g.int(0u8..=255),
+        })
+        .collect();
+    DiffCase { data }
+}
+
+/// One-step shrinker only (see `shrink_case`): prefix truncations.
+fn shrink_diff(c: &DiffCase, visitor: &mut dyn FnMut(DiffCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: DiffCase, visitor: &mut dyn FnMut(DiffCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    let n = c.data.len();
+    let mut lens = vec![0usize, 1, 2, n / 2, n.saturating_sub(1)];
+    lens.retain(|&l| l <= n);
+    lens.sort_unstable();
+    lens.dedup();
+    for l in lens {
+        if l != n {
+            try_visit(DiffCase { data: c.data[..l].to_vec() }, visitor)?;
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_diff(c: &DiffCase, g: &mut Source) -> DiffCase {
+    let mut m = c.clone();
+    match g.int(0u8..=3) {
+        0 => {
+            let l = g.int(0usize..=DIFF_MAX_LEN);
+            m.data.resize(l, 0);
+        }
+        1 if !m.data.is_empty() => {
+            let i = g.int(0usize..m.data.len());
+            m.data[i] = g.int(0u8..=255);
+        }
+        2 if !m.data.is_empty() => {
+            let i = g.int(0usize..m.data.len());
+            m.data[i] = *g.pick(&[0u8, 0xFF, 0x7E, 0x7D, 0x11, 0x13, 0x16]);
+        }
+        _ => {
+            if !m.data.is_empty() {
+                let i = g.int(0usize..m.data.len());
+                m.data[i] ^= 1 << g.int(0u8..=7);
+            }
+        }
+    }
+    m
+}
+
+/// Generator for the differential CRC slice, shrinker/mutator attached.
+pub fn diff_gen() -> impl ephyra::Gen<Value = DiffCase> {
+    gen_diff.with_shrink(shrink_diff).with_mutate(mutate_diff).boxed()
+}
+
 /// Deterministic data bytes for a case (the Rust port of the Python
 /// scripts' seeded `random.Random(seed)` byte streams; xorshift64*).
 pub fn data_bytes(seed: u32, n: usize) -> Vec<u8> {

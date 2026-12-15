@@ -1,4 +1,4 @@
-# tests/ephyra — ROCK-P1a/P1b adapter (opt-in, HOST-only)
+# tests/ephyra — ROCK-P1a/P1b/P2a adapter (opt-in, HOST-only)
 
 Isolated Ephyra workspace driving the deterministic `a2emu65` simulator over
 COPYIN/COPYOUT + LSEG2/LC-bank cases. This directory is **not** referenced by
@@ -36,6 +36,8 @@ CARGO_BUILD_JOBS=6 cargo run -- case <case.json> [--mutate]   # one concrete cas
 CARGO_BUILD_JOBS=6 cargo run -- replay <record.json>         # two-replay rule, exits nonzero on divergence
 CARGO_BUILD_JOBS=6 cargo run -- b1case <b1case.json> [--mutate]  # Bank-1 B1_CALL case (A2-1092)
 CARGO_BUILD_JOBS=6 cargo run -- b1replay <b1case.json> [--mutate] # two identical Bank-1 runs or exit 1
+CARGO_BUILD_JOBS=6 cargo run -- diffcase <diffcase.json> [--mutate]  # {"data":[...]} differential CRC case (A2-1093)
+CARGO_BUILD_JOBS=6 cargo run -- diffreplay <diffcase.json> [--mutate] # two identical differential runs or exit 1
 ```
 
 Run `cargo test` under a hard memory cap, e.g. `ulimit -v 4194304`
@@ -71,3 +73,12 @@ Knobs: `A2E_TIMEOUT_MS` (per-case driver timeout, default 2000), `A2_ROOT`
   `B1_CALL+$36` in a temp kernel copy; it must fail `b1:bank2_restore`,
   reproduce twice byte-identically (verdict/signature/cycles/RES),
   shrink to oft_type 3 / newfd 8, and pass unmutated at the same case.
+- Differential CRC slice (`tests/diff_slice.rs`, ROCK-P2a `#6`): Rust host
+  references (CCITT-FALSE bitwise, reflected FCS) vs production
+  `slip_crc16`/`ppp_fcs16` built three ways from the repo's real sources
+  (LLVM-MOS C fold and `checksum65.s` asm under mos-sim; cc65 C form
+  under sim65, `-Cl` for its local limit). Cases arrive on guest stdin
+  via `getchar()` (mos-sim `fread` fills the buffer — do not use it).
+  Mutation control flips the fold shift (`<< 5` → `<< 4`) in a temp copy
+  of `slip_crc.c`; it must fail `diff:slip_crc16_llvm_c` only, shrink to
+  ≤2 bytes, replay byte-identically (all CRCs), and pass unmutated.

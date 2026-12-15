@@ -109,3 +109,14 @@ pub fn assert_b1_case(case: &B1Case, mutate: bool) {
         "a2emu65 did not halt at the halt pc",
     );
 }
+
+/// Differential CRC oracle (A2-1093 signatures, `diff:*`):
+/// LLVM-MOS C form first, so the mutated-fold build reports
+/// `diff:slip_crc16_llvm_c`.
+pub fn assert_diff_case(case: &crate::case::DiffCase, mutate: bool) {
+    let r = crate::diff::run_diff(case, mutate).expect("differential guest run");
+    require(r.checks.llvm_c, "diff:slip_crc16_llvm_c", "LLVM-MOS C slip_crc16 != host CCITT-FALSE");
+    require(r.checks.llvm_asm, "diff:slip_crc16_llvm_asm", "LLVM-MOS asm slip_crc16 != host CCITT-FALSE");
+    require(r.checks.cc65, "diff:slip_crc16_cc65", "cc65 slip_crc16 != host CCITT-FALSE");
+    require(r.checks.ppp_asm, "diff:ppp_fcs16_asm", "asm ppp_fcs16 != host reflected FCS");
+}

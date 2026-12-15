@@ -5,5 +5,6 @@
 
 pub mod bank1;
 pub mod case;
+pub mod diff;
 pub mod driver;
 pub mod oracle;
