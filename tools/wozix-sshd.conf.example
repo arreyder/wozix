@@ -1,0 +1,51 @@
+# /etc/ssh/sshd_config.d/wozix.conf on bench-a (A2-1075, Stage 1)
+#
+# SSH terminates here; this Match block turns an authenticated session into
+# the bridge to the Apple IIe's terminal.  No credentials live in this file or
+# in the bridge: the user's key authenticates the SSH side, the card's
+# /bin/login authenticates the guest side exactly as it does on the console.
+#
+# Install:
+#   install -m 0644 tools/wozix-ssh-bridge.py /opt/wozix/wozix-ssh-bridge.py
+#   install -m 0644 tools/wozix-sshd.conf.example /etc/ssh/sshd_config.d/wozix.conf
+#   systemctl reload ssh        # Debian/Ubuntu; sshd on others
+#
+# Users: add an entry for the //e in ~/.ssh/config:
+#   Host apple2e
+#       HostName bench-a            # or bench-a.lan on the LAN
+#       User wozix
+#       IdentityFile ~/.ssh/id_ed25519
+# then `ssh apple2e` lands on the Wozix login prompt.
+
+Match User wozix
+    # The ForceCommand runs with the session's PTY on stdin/stdout; the bridge
+    # hangs up after 10 idle minutes and never outlives an hour.
+    ForceCommand /opt/wozix/wozix-ssh-bridge.py --host 192.0.2.2 --port 23 --idle-timeout 600 --max-session 3600 --crlf --strip-iac
+    PermitTTY yes
+    PasswordAuthentication no
+    KbdInteractiveAuthentication no
+    X11Forwarding no
+    AllowTcpForwarding no
+    AllowAgentForwarding no
+    PermitTunnel no
+    PermitOpen none
+    # The card's inetd speaks RFC 854 on port 23 (its own filter does the
+    # negotiation); --strip-iac only keeps stray control bytes out of the tty.
+
+# Optional systemd front door: if you would rather have one long-lived bridge
+# per connection managed by systemd (socket activation on a loopback port,
+# sshd ForceCommand then points at 127.0.0.1:<port>), drop this unit next to
+# the bridge and use `socat`-style ExecStart with your own supervision:
+#
+# [Unit]
+# Description=wozix Stage-1 bridge (Apple IIe terminal)
+# After=network-online.target
+#
+# [Service]
+# ExecStart=/opt/wozix/wozix-ssh-bridge.py --host 192.0.2.2 --port 23 --idle-timeout 600 --max-session 3600 --crlf --strip-iac
+# Restart=no
+# StandardInput=socket
+# StandardOutput=socket
+#
+# NOTE: ForceCommand (above) is the supported path; a systemd unit is only
+# useful when another supervisor owns the socket.  Do not run both.

@@ -95,6 +95,12 @@ def answer(data):
 
 def direct(card, tmp):
     get = lambda path, how=b'GET': how + b' ' + path + b' HTTP/1.0\r\nHost: a2\r\n\r\n'
+
+    def post(body, ctype=b'application/x-www-form-urlencoded'):
+        return (b'POST /guestbook HTTP/1.0\r\nHost: a2\r\nContent-Type: '
+                + ctype + b'\r\nContent-Length: ' + str(len(body)).encode()
+                + b'\r\n\r\n' + body)
+
     requests = [(b'', 'http'),                          # 0: connects and says nothing
                 (get(b'/'), 'http'),                    # 1
                 (get(b'/metrics'), 'http'),             # 2
@@ -105,7 +111,13 @@ def direct(card, tmp):
                 (get(b'/../etc/passwd'), 'http'),       # 7
                 (get(b'/small.txt'), 'http'),           # 8
                 (get(b'/', b'POST'), 'http'),           # 9
-                (get(b'/big.bin'), 'slow')]             # 10: the server has to ask again
+                (get(b'/big.bin'), 'slow'),             # 10: the server has to ask again
+                (get(b'/status'), 'http'),              # 11
+                (get(b'/guestbook'), 'http'),           # 12
+                (post(b'name=sim&message=hello%20from%20the%20card'), 'http'),  # 13
+                (get(b'/guestbook'), 'http'),           # 14
+                (post(b'name=sim&message=' + b'x' * 200), 'http'),              # 15
+                (post(b'name=sim&message=x', ctype=b'text/plain'), 'http')]     # 16
     out = card.run(f'httpd -p 80 --direct -r /www -n {len(requests)}\necho rc=$?\n'
                    'ksockt free', W5100 + clients(tmp, requests))
     text, times = screen(out), served(out)
@@ -137,6 +149,21 @@ def direct(card, tmp):
     status, length, body = replies[10]
     check(status.endswith('200 OK') and body == BIG, 'the file to a slow client',
           f'{status} {len(body)}')
+    status, length, body = replies[11]
+    check(status.endswith('200 OK') and length == len(body) and
+          b'Bank-58 tmpfs' in body and b'Minix fs' in body, 'the status page', status)
+    status, length, body = replies[12]
+    check(status.endswith('200 OK') and b'Guestbook' in body and b'method=post' in body,
+          'the guestbook page', status)
+    status, length, body = replies[13]
+    check(status.endswith('200 OK') and b'Signed' in body, 'a guestbook post', status)
+    status, length, body = replies[14]
+    check(status.endswith('200 OK') and b'sim' in body and b'hello from the card' in body,
+          'the entry on disk, rendered', status)
+    check(replies[15][0].endswith('413 Payload Too Large'), 'an oversized post',
+          replies[15][0])
+    check(replies[16][0].endswith('415 Unsupported Media Type'), 'a wrong content type',
+          replies[16][0])
     check(times[10][2] - times[10][0] > 300000, 'the slow client was slow', str(times[10]))
     check(times[0][3] == 0 and times[6][3] == 0, 'nothing for a silent or a departed client')
     idle = (times[0][2] - times[0][0]) / MHZ / 1e6

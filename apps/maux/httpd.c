@@ -16,6 +16,7 @@
  */
 #include <fcntl.h>
 #include <errno.h>
+#include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <poll.h>
@@ -35,8 +36,10 @@
 
 #define HTTPD_REQ_MAX 2048
 /* One slot covers the 2 KiB request cap and either complete response.
- * The loopback gate checks the metrics formatter at maximum counters. */
-#define HTTPD_OUT_MAX 2304
+ * The loopback gate checks the metrics formatter at maximum counters.  The
+ * 2 KiB slot (was 2304) keeps the arena small enough that the Language Card
+ * overlay build (A2-1075) leaves the soft stack its full room. */
+#define HTTPD_OUT_MAX 2048
 
 #ifndef HTTPD_HOST
 static const char *host_name(void)
@@ -69,14 +72,116 @@ static const char *host_name(void)
     return buf;
 }
 
-static void snapshot(struct httpd_snap *s)
+/* The guestbook's file (A2-1075): a small, line-oriented text file on the
+ * persistent Minix volume.  Appends are a bounded read-rewrite with O_TRUNC,
+ * not O_APPEND or lseek: the kernel's seek family has no VFS arm (netd.c
+ * documents the daemons O_APPEND killed), so a fresh fd written from offset 0
+ * is the only safe way to grow it.  The rate and size caps bound the work. */
+#define GUESTBOOK_FILE "/var/www/guestbook.txt"
+
+/* The whole file, but only the last cap-1 bytes of it in buf (counts are of
+ * the whole file).  A single forward pass, no seek: the kernel has no VFS
+ * seek arm. */
+HTTPD_LC int httpd_guest_load(char *buf, int cap, unsigned long *bytes, int *entries)
+{
+    int fd = open(GUESTBOOK_FILE, O_RDONLY), n, i, e = 0, have = 0;
+    unsigned long total = 0;
+    char chunk[64];
+
+    *bytes = 0;
+    *entries = 0;
+    if (fd < 0)
+        return 0;
+    while ((n = read(fd, chunk, sizeof chunk)) > 0) {
+        total += (unsigned long)n;
+        for (i = 0; i < n; i++)
+            if (chunk[i] == '\n')
+                e++;
+        if (have + n > cap - 1) {
+            int drop = have + n - (cap - 1), k;
+            for (k = 0; k < have - drop; k++)
+                buf[k] = buf[k + drop];
+            have -= drop;
+        }
+        for (i = 0; i < n; i++)
+            buf[have + i] = chunk[i];
+        have += n;
+    }
+    close(fd);
+    buf[have] = '\0';
+    *bytes = total;
+    *entries = e;
+    return have;
+}
+
+/* Read the whole book (bounded by buf) and write it back with the new line,
+ * from a fresh fd at offset 0: no O_APPEND and no lseek, which the kernel's
+ * VFS does not support (see netd.c).  buf is the caller's scratch (the
+ * response buffer, free until the reply is built). */
+HTTPD_LC int httpd_guest_append(const char *line, int len, char *buf, int cap)
+{
+    int fd, n = 0, e;
+
+    if (len <= 0 || len > HTTPD_LINE_MAX || len > cap)
+        return -1;
+    if (cap > HTTPD_GUEST_MAX)
+        cap = HTTPD_GUEST_MAX;
+    fd = open(GUESTBOOK_FILE, O_RDONLY);
+    if (fd >= 0) {
+        n = read(fd, buf, (unsigned)cap);
+        close(fd);
+        if (n < 0)
+            return -1;
+    }
+    if (n + len > cap)
+        return -2;
+    for (e = 0; e < len; e++)
+        buf[n + e] = line[e];
+    n += len;
+    fd = open(GUESTBOOK_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0)
+        return -1;
+    e = write(fd, buf, (unsigned)n);
+    close(fd);
+    return e == n ? 0 : -1;
+}
+
+/* Files and bytes under one tmpfs directory, bounded at 48 entries. */
+/* Bank-58 tmpfs stats without a directory walk: walking /tmp pulls the
+ * whole dir.o/readdir/malloc chain into the overlay (~4 KiB, A2-1075), so the
+ * page reports what the tmpfs itself computes -- each mounted directory's
+ * live block size (dispatch.c dir_size: 512 B per 13 names, so it moves with
+ * the file count) -- plus the persistent Minix volume's free space for the
+ * guestbook.  The tmpfs has no stats syscall; this is its live accounting. */
+static HTTPD_LC void tmpfs_stats(struct httpd_snap *s)
+{
+    struct stat st;
+    struct maux_vstatfs v;
+
+    if (stat("/tmp", &st) == 0) {
+        s->tmpfs_dirs++;
+        s->tmpfs_bytes += (unsigned long)st.st_size;
+    }
+    if (stat("/var/run", &st) == 0) {
+        s->tmpfs_dirs++;
+        s->tmpfs_bytes += (unsigned long)st.st_size;
+    }
+    if (maux_vstatfs("/", &v) == 0 && v.block_size) {
+        s->fs_total = v.total_blocks * v.block_size >> 10;
+        s->fs_free = v.free_blocks * v.block_size >> 10;
+    }
+}
+
+static HTTPD_LC void snapshot(struct httpd_snap *s, int with_tmpfs)
 {
     struct maux_kstat_sys k;
     struct maux_kstat_proc p;
     unsigned char slot;
     unsigned irqs = 0, over = 0, drops = 0;
+    unsigned i;
 
-    memset(s, 0, sizeof *s);
+    for (i = 0; i < sizeof *s; i++)
+        ((char *)s)[i] = 0;
     s->hostname = host_name();
     if (maux_kstat_sys(&k) == 0) {
         s->ticks = k.ticks;
@@ -84,6 +189,8 @@ static void snapshot(struct httpd_snap *s)
         s->banks_free = k.banks_free;
         s->syscalls = k.syscalls;
         s->switches = k.switches;
+        s->spawns = k.spawns;
+        s->forks = k.forks;
         s->mli_reads = k.mli_reads;
         s->mli_writes = k.mli_writes;
         s->pipe_reads = k.pipe_reads;
@@ -97,6 +204,16 @@ static void snapshot(struct httpd_snap *s)
     }
     if (net_serial_stats(&irqs, &over, &drops) == 0)
         s->serial_overruns = over;
+    s->requests = httpd_stats.requests;
+    s->posts = httpd_stats.posts;
+    s->rejects = httpd_stats.rejects;
+    if (with_tmpfs) {
+        char tiny[2];
+        int entries;
+        tmpfs_stats(s);
+        httpd_guest_load(tiny, sizeof tiny, &s->guest_bytes, &entries);
+        s->guest_files = (unsigned long)entries;
+    }
 }
 
 #endif
@@ -115,7 +232,7 @@ struct client {
     long left;
     unsigned long started, progress;
     enum phase phase;
-    int len, sent;
+    int len, sent, need;      /* need: the body end a POST is waiting for */
     char buf[HTTPD_OUT_MAX];  /* headers, then the formatted response */
 };
 
@@ -173,19 +290,66 @@ static int direct_fd_room(void)
     return used < 5;
 }
 
-static int respond(struct client *c, int code, int direct)
+static int respond(struct client *c, int code, int direct, unsigned long now)
 {
     static struct httpd_req r;
     struct httpd_snap s;
-    int n, h;
+    char name[HTTPD_NAME_MAX] = {0}, msg[HTTPD_MSG_MAX] = {0},
+         line[HTTPD_LINE_MAX] = {0};
     char *buf = c->buf;
     const char *type = "text/html";
+    int n, h, post = 0;
 
     memset(&r, 0, sizeof r);
     if (!code)
         code = httpd_parse(buf, c->len, &r);
+    if (!code && r.body_len < 0)
+        code = HTTPD_BADREQ;
+    if (!code && !strcmp(r.method, "POST")) {
+        if (!r.body_off)
+            return 0;                   /* the head is still arriving */
+        if (r.body_len > HTTPD_POST_MAX || r.body_off + r.body_len > HTTPD_REQ_MAX)
+            code = HTTPD_TOOBIG;
+        else if (c->len < r.body_off + r.body_len) {
+            c->need = r.body_off + r.body_len;  /* wait for the rest */
+            return 0;
+        }
+    }
     if (!code)
         code = httpd_route(r.path);
+    if (code == HTTPD_OK && !strcmp(r.method, "POST")) {
+        if (strcmp(r.path, "/guestbook")) {
+            code = HTTPD_METHOD;
+        } else if (!r.form_type) {
+            code = HTTPD_CTYPE;
+        } else if (!r.body_len) {
+            code = HTTPD_BADREQ;
+        } else {
+            int ln = 0, err;
+            post = 1;
+            err = httpd_form_decode(buf + r.body_off, r.body_len, name, sizeof name,
+                                    msg, sizeof msg);
+            if (!err && !httpd_rate_allow(&httpd_stats.rate, now))
+                err = HTTPD_TOOMANY;
+            if (!err) {
+                ln = httpd_guest_line(name, msg, line, sizeof line);
+                if (ln < 0)
+                    err = HTTPD_BADREQ;
+                else if (direct && !direct_fd_room())
+                    err = HTTPD_BUSY;
+                else {
+                    int rc = httpd_guest_append(line, ln, buf, HTTPD_OUT_MAX);
+                    if (rc == -2)
+                        err = HTTPD_FULL;
+                    else if (rc < 0)
+                        err = HTTPD_ERROR;
+                }
+            }
+            if (err)
+                code = err;     /* code stays 200 on success */
+        }
+    }
+    c->need = 0;
     if (code == HTTPD_NOTFOUND && docroot) {
         if (direct && !direct_fd_room()) {
             c->phase = PREPARING;
@@ -197,17 +361,48 @@ static int respond(struct client *c, int code, int direct)
             return 0;
         }
     }
+    httpd_stats.requests++;
+    if (post && !code)
+        httpd_stats.posts++;
+    if (code)
+        httpd_stats.rejects++;
     if (c->file >= 0) {
         n = httpd_head(HTTPD_OK, content_type(r.path), c->left, buf, HTTPD_OUT_MAX);
     } else if (code != HTTPD_OK) {
         n = httpd_error(code, buf, HTTPD_OUT_MAX);
     } else {
-        snapshot(&s);
-        if (!strcmp(r.path, "/metrics")) {
+        char *body = buf + 128;
+        if (post) {
+            n = httpd_guest_thanks(name, body, HTTPD_OUT_MAX - 128);
+        } else if (!strcmp(r.path, "/metrics")) {
+            snapshot(&s, 0);
             type = "text/plain; version=0.0.4";
-            n = httpd_metrics(&s, buf + 128, HTTPD_OUT_MAX - 128);
+            n = httpd_metrics(&s, body, HTTPD_OUT_MAX - 128);
+        } else if (!strcmp(r.path, "/guestbook")) {
+            const char *tail;
+            char tailbuf[HTTPD_GUEST_TAIL + 1];
+            int bl, be = 0, tn;
+            unsigned long bytes = 0;
+            bl = httpd_guest_load(tailbuf, sizeof tailbuf, &bytes, &be);
+            s.guest_bytes = bytes;
+            s.guest_files = (unsigned long)be;
+            tn = bl > HTTPD_GUEST_TAIL ? HTTPD_GUEST_TAIL : bl;
+            tail = tailbuf + bl - tn;
+            if (bl > HTTPD_GUEST_TAIL) {
+                while (tn > 0 && *tail != '\n') {
+                    tail++;
+                    tn--;
+                }
+                if (tn) {
+                    tail++;
+                    tn--;
+                }
+            }
+            n = httpd_guest_render(tail, tn, (unsigned long)be, bytes,
+                                   bl > HTTPD_GUEST_TAIL, body, HTTPD_OUT_MAX - 128);
         } else {
-            n = httpd_index(&s, buf + 128, HTTPD_OUT_MAX - 128);
+            snapshot(&s, !strcmp(r.path, "/status"));
+            n = httpd_index(&s, body, HTTPD_OUT_MAX - 128);
         }
         if (n <= 0 || n >= HTTPD_OUT_MAX - 128)
             return -1;
@@ -265,7 +460,7 @@ static int add_client(int slot, int fd, int direct, unsigned long now)
     c->left = 0;
     c->started = c->progress = now;
     c->phase = READING;
-    c->len = c->sent = 0;
+    c->len = c->sent = c->need = 0;
     return 0;
 }
 
@@ -288,7 +483,7 @@ static int step(struct client *c, short events, int direct, unsigned long now)
         (events & (POLLERR | POLLNVAL)))
         return -1;
     if (c->phase == PREPARING)
-        return respond(c, 0, direct);
+        return respond(c, 0, direct, now);
     if (!direct)
         net_set_conn((unsigned)c->fd);
     if (c->phase == DRAINING) {
@@ -340,9 +535,11 @@ static int step(struct client *c, short events, int direct, unsigned long now)
                 if (c->buf[i] == '\n' &&
                     ((i && c->buf[i-1] == '\n') ||
                      (i >= 3 && !memcmp(c->buf + i - 3, "\r\n\r\n", 4))))
-                    return respond(c, 0, direct);
+                    return respond(c, 0, direct, now);
             }
-            return c->len == HTTPD_REQ_MAX ? respond(c, HTTPD_BADREQ, direct) : 0;
+            if (c->need && c->len >= c->need)
+                return respond(c, 0, direct, now);
+            return c->len == HTTPD_REQ_MAX ? respond(c, HTTPD_BADREQ, direct, now) : 0;
         }
     }
     return n < 0 && (errno == EAGAIN || errno == EINTR) ? 0 : -1;
