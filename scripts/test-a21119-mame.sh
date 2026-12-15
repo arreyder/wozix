@@ -158,11 +158,13 @@ extract_boot() { # banks: re-read the booted volume (also used by --extract-only
     fi
     "$A2M" ls "$disk" /tmp > "$dir/tmp-ls.txt" 2>&1 || true
     if command -v fsck.minix >/dev/null 2>&1; then
-        fsck.minix -f "$dir/run/disk.hdv" > "$dir/fsck-minix.log" 2>&1; echo "fsck.minix rc=$?" >> "$dir/fsck-minix.log"
+        fsck.minix -f "$dir/run/disk.hdv" > "$dir/fsck-minix.log" 2>&1 || true
+        echo "fsck.minix rc=$?" >> "$dir/fsck-minix.log"
     else
         echo "fsck.minix: absent" > "$dir/fsck-minix.log"
     fi
-    "$A2M" fsck "$dir/run/disk.hdv" > "$dir/a2minix-fsck.log" 2>&1; echo "a2minix fsck rc=$?" >> "$dir/a2minix-fsck.log"
+    "$A2M" fsck "$dir/run/disk.hdv" > "$dir/a2minix-fsck.log" 2>&1 || true
+    echo "a2minix fsck rc=$?" >> "$dir/a2minix-fsck.log"
     echo "booted-after $(sha256sum "$dir/run/disk.hdv" | cut -d' ' -f1)" >> "$dir/pins.txt"
     return 0
 }
