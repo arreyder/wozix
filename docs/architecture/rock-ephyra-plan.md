@@ -547,3 +547,42 @@ read (`A2_B1C_*` / `A2_KSTAT_*` env overrides exist for relocation).
   `--cases 100` at seeds `0xA21110/0xA21111` identical (3,408 cases, 0
   failures, 0 tickets; vfs kill `vfs:zmap_inconsistent`, perf kill
   `perf:cycle_bound`); `check-campaign-manifest.py` PASS.
+
+## Issue #4 Closeout Evidence Manifest
+
+Final closeout evidence for the four `OWNER.md` Issue `#4` gates on
+`feat/a2-1088-rock-ephyra`. All numbers are HOST-only (0 MAME, 0 Docker,
+0 production guest/ASM/build bytes) and reproducible from the listed
+commands.
+
+| Gate | Status | Evidence | Commits |
+|---|---|---|---|
+| 1 — immutable DUT pin | **PASS** | `b1c`/`kstat` resolve to the MAME-qualified `a2-1114` DUT `6f540b342bae`; every manifest carries `dut_pin`/`dut_sha` + 46 artifact SHA-256s and the `a2emu65` `da755252…` / `ca65 cd5e2412…` tool pins. `campaign` reports `dut_sha == dut_pin == 6f540b342bae…`. | `dbe5d60` (A2-1135) |
+| 2 — bank-qualified PC/edge coverage + equal-budget generator proof | **PASS** | `src/guest.rs` captures real `a2emu65 --profile` PCs at the `driver::run_child` choke point: **147 runs / 1,437 distinct bank-qualified PCs / 89 classes / 22 IRQ deliveries** (identical at `--cases 100` and `--cases 300`). Equal-budget comparison: `bank1` uniform 334→336 PCs and 6→19 IRQs (edge generator), `copy` 148→166 PCs; `guestcov --slice bank1 --cases 24` reproduces standalone. | `dbe5d60` (A2-1135) |
+| 3 — ci v3 CI + closed loop | **PASS** | Repo-root `.ci.yml` (v3.21 on `ci.invalid`, `apple2-lab:dev`): Tier 1 push/PR (build + ABI/flat-reserve/stack gates + `check-ci-pipeline.py` + `cargo test` with `CARGO_HOME` cache + explicit `tests/ephyra/campaign-manifest.json` smoke), Tier 3 cron `campaign --cases 300`, and a `when: status: [failure]` step emitting the A2-1111-schema ticket atomically. `tests/ephyra/scripts/verify-ci-ticket-loop.py`: green 0 tickets, `--force-failure b1c` shrunk ticket, live inotify `IN_MOVED_TO` in dry-run mode, clean exit, `coordination/ci-failures/` untouched. | `8175ab2` (A2-1140) |
+| 4 — deepened `#6`/`#7`/`#9`/`#10` + Tier-3 soak | **PASS** | `#6` typed-C AST (mul/bitwise/shifts/compare/index, nested control flow, UB-free unsigned-intermediate macros, `comp:abi_mutation`); `#10` spawn/wait/wait-any/pipe/dup refcounts + `EAGAIN`/EOF/`EPIPE` (`sched:exit_code/eof/epipe`); `#9` mixed Minix + Bank-58 `/tmp`/`/var/run` crash/recovery with exact op rcs and a `tmpfs_isolation` leak mutation; `#7` real per-chunk 65C02 copy-loop slowdown (clean 8303 vs mutated 10646 cycles, bound 8984) + (cycles, length) Pareto search (guided 11391 > uniform 10760, frontier dominance). Tier-3 soak below. | `cfcf8d2` (A2-1137), `fb0f376` (A2-1143), `37346e6` (A2-1145) |
+
+**Tier-3 soak (A2-1149, HEAD `37346e6`)** — `a2-ephyra campaign --cases 300
+--seeds 0xA21110,0xA21111` under `ulimit -v 4194304`, temp
+`--failure-ticket-dir`:
+
+- **10,208 cases / 0 failures / 134 discarded / 0 tickets in 102.45 s**
+  (18 slices; `comp` capped at 8 compile-heavy cases; per-slice counts
+  600, `ssc` 39 discarded, `zx02` 60, `doas` 26, `vfs` 9).
+- Guest coverage: **147 runs / 1,437 distinct PCs / 89 classes / 22 IRQ
+deliveries**; `bank1` equal-budget comparison still 336 vs 334 PCs and
+  19 vs 6 IRQs.
+- Mutation kills: **18/18 slices killed on attempt 1** (e.g.
+  `copyin:err_cell`, `b1:bank2_restore`, `b1c:pstat_model`,
+  `kstat:mask_parity`, `vfs:zmap_inconsistent`, `perf:cycle_bound`,
+  `sched:exit_code`, `comp:abi_mutation`, `zx02:roundtrip`).
+- `check-campaign-manifest.py` **PASS** (18 slices, 10,208 cases, 0
+  failures, 147 guest runs, `dut_pin 6f540b342bae`).
+- `cargo test --offline -- --test-threads=2`: **24 suites / 132 passed /
+  0 failed** (4m22s); `verify-ci-ticket-loop.py`: **PASS** (0 leftover
+  files).
+
+Commands: `cargo test --offline -- --test-threads=2`;
+`./tests/ephyra/target/debug/a2-ephyra campaign --cases 300 --seeds 0xA21110,0xA21111`;
+`python3 -I -B tests/ephyra/scripts/check-campaign-manifest.py <manifest>`;
+`python3 -I -B tests/ephyra/scripts/verify-ci-ticket-loop.py`.
