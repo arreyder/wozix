@@ -49,6 +49,7 @@ A2-1065 section are HOST microbenchmarks, not MAME measurements.
 | 32 | **Versioned LC bank-1 island + `B1_CALL` trampoline** | HOST | A2-1085: `procdev.s` −110 B (the `procmli2.s` cluster moves to a 119 B island at `$D000-$D077` in the free Apple bank 1); flat **1,042 → 1,088 B** free; a2boot's A2K1 image carries a version-2 `lcb1:` record. | Direct kernel: `os/maux/direct/bank1.s` (ca65) + `B1_CALL` (procdev.s) + the `kdisp.s` vectors; a2boot's versioned LC loader. | When a cold cluster has no IRQ-reachable callers and no LC-bank assumptions, give it a bank-1 island: a versioned loader record, a fixed vector table pinned by the gate, and a trampoline that restores the entry bank. |
 | 33 | **Expand the island: procpool + procsig2 + the procsig subset + PSTAT (A2-1090)** | HOST | A2-1090: 1,173 B of flat code moves to the island (1,317 B total); the moved entries keep flat `jmp (cell)` stubs (register ABI) or use `kdisp` vectors; flat **1,088 → 2,229 B** free and the ABI gate's flat reserve floor rises **63 → 512 B**. | Direct kernel: `bank1_pool.inc`/`bank1_sig.inc`/`bank1_pstat.inc`, `sched.s` `PCB_BANK0`/`PCB_ANX_OFF`, `direct-kbind.py` (+65 symbols), the expanded gates. | Bank-1 relocation pays for itself three ways: dispatch-table entries need no stub, register-passing entries keep a 5-byte `jmp (cell)` stub, and the IRQ rule only keeps the actually-reachable helpers flat. Raise the floor the moment the recovered headroom would otherwise be spent by default. |
 | 34 | **Batched annex state scan in the kernel cold segment (`KSTAT_MASK` op 2)** | HOST | A2-1103 HOST a2emu65: op 1 body **2,037 cyc/call** (48 = 97,786) vs op 2 **3,055 cyc once** (**96.9%** less kernel time). Matched mos-sim consumer scans + the measured bodies and a 250 cyc/syscall trap: gopherd `/status` 179,887 → 71,783 (**−60.1%**), httpd `/status` 111,797 → 3,567 (**−96.8%**), top scan 112,085 → 25,667 (**−77.1%**), outputs byte-identical. Flat 1,088 → 1,074 B free; KSEG 1,148 → 1,060 B free. | Direct kernel `src/kernel/kstmask.s` (KSEG) + `prockstat.s` op 2; SDK `maux_kstat_mask`; top/httpd/gopherd/sysmon/iotop/mem. | One 48-slot syscall beats 48 per-slot calls for whole-table scans: keep the caller-copy tail flat, mask the RAMRD window, mask IRQs around `KSEG_CALL`, and keep the per-slot loop as the pre-patch fallback. |
+| 35 | **16× literal unroll of a fixed-address, fixed-length kernel page copy** | HOST | A2-1186 HOST a2emu65 (`scripts/bench-spawn-stamp.py`, production bodies byte-compared to the built listing): `PRC_STMP_BANK` 256 B body **3,655 → 2,935 cycles (19.49% fewer)** / 14.28 → 11.46 cyc/B, routine 3,694 → 2,974, on every spawn and fork-deep copy; +105 B flat (headroom 1,871 → 1,766 B on the combined tree, floor 512 intact). | Direct kernel patch `0031` (`src/kernel/procspawn3.s` `PRC_STMP_BANK`). | Fixed template address + fixed 256 B: the unroll needs no self-modification and no page-advance code, so the patch cost of the A2-1057 copy candidates disappears. Amortise the 2-cycle `iny` over 16 bytes; keep the loop order and the wrap exit. |
 
 **Candidate pattern, no retained measurement.** *Pipelined I/O + compute overlap* —
 hide peripheral/serial/SmartPort/W5100 wait latency behind useful CPU work
@@ -112,7 +113,7 @@ against host expectations, and stack and softswitch state at exit.
 | Fused CRC and copy | **10.74–11.35%** fewer cycles than the same table CRC after a separate aligned copy. Reject below the 15% threshold. |
 | Device-wait overlap | Defer W5100 overlap until a fixture models completion and accounts for serialized indirect-pointer access. The SmartPort firmware call is synchronous and IRQ-masked, so the caller cannot run payload compute during it. Pipe back-pressure needs a wakeup/scheduler fixture. |
 | Nibble-table `ppp_fcs16` ASM (A2-1019) | **Superseded:** **28–29%** fewer cycles than the bit loop (not 52%, which was against cc65 C), +79 B. The tableless byte fold (#20) is 41% faster again and 66 B smaller. | A2-1027 |
-| Fixed-size copy/clear kernels into production (A2-1019) | **Skipped:** the hot generic paths are already unrolled (`COPYIN_LC` 4× at 12.25 cyc/B A2-909, `COPYOUT_ENTRY` A2-890, `w5100.s` 4×, `cogs.s` 8×). The A2-1011 candidates are fixed-address, page-aligned specializations and no production site with that shape was identified. Pipe loops: next row. | A2-1019, A2-1027 |
+| Fixed-size copy/clear kernels into production (A2-1019) | **Skipped:** the hot generic paths are already unrolled (`COPYIN_LC` 4× at 12.25 cyc/B A2-909, `COPYOUT_ENTRY` A2-890, `w5100.s` 4×, `cogs.s` 8×). The A2-1011 candidates are fixed-address, page-aligned specializations and no production site with that shape was identified. Pipe loops: next row. **Update (A2-1186):** `PRC_STMP_BANK` *is* such a site — fixed `FFP_SYSC_ENT` template (`$2348`), fixed 256 B — and the 16× literal unroll kept the loop order and saved **19.49%** of the routine on every spawn/fork-deep copy without any self-modification (Proven row #35). | A2-1019, A2-1027 |
 | Wider unroll of the kernel pipe copies (A2-1030) | **Skipped:** pipes move through `BankCopy` (`COPYIN` then `COPYOUT` via a Main bounce buffer), both already 4×. `a2emu65` on the built direct kernel, JSR to RTS: `COPYIN` 14.23 / 13.24 / 12.82 and `COPYOUT` 14.47 / 13.48 / 13.06 cyc/B at 64 / 128 / 254 B. 8× would save about 0.6 cyc/B (under 5%, below the 15% bar) and needs new flat/LC bytes. | `scripts/bench-pipe-copy.py` |
 
 The generated bank cases assume a controlled caller and fixed buffers.
@@ -968,6 +969,42 @@ island is 1,317 B of the 4,096 B bank.
   run against SIG/PCB state with results read from K_RESULT, and an
   injection sweep -- **51 of 376** interrupts land inside the island with
   the handler's nested calls, all clean).
+
+### A2-1186 `PRC_STMP_BANK` 16× page-copy unroll (HOST, agent-8)
+
+`PRC_STMP_BANK` (`third_party/src/maux-patched/src/kernel/procspawn3.s`)
+stamps the new spawn's (and fork-deep copy's) `$FF00` syscall page from the
+kernel's 256-byte `FFP_SYSC_ENT` template at `$2348`, with the child's
+RamWorks bank selected and ALTZP aux; it runs on every spawn (`process2.s`
+after `PRC_ALLC_BANK`) and every `procfork.s` copy. The shipped loop is
+`lda FFP_SYSC_ENT,y / sta $FF00,y / iny / bne` — 14.28 cyc/B, 3,655 cycles
+for the body, 3,694 for the routine.
+
+The direct kernel patch `0031-A2-1186-spawn-bank-stamp-unroll.patch`
+unrolls the body 16× with **assembly-time base operands**:
+`lda FFP_SYSC_ENT+15,y / sta $FF00+15,y`, sixteen `iny`s, one `bne`. Both
+bases are constants in the instruction stream, so unlike the A2-1057
+`bulkio` candidates there is no self-modification and no page-advance path
+to pay for; the only cost is **+105 flat bytes**. The loop order, the
+256-byte length and the `bne` exit when Y wraps are unchanged, and
+`procfork.s`'s copy gets the same bodies.
+
+`scripts/bench-spawn-stamp.py` assembles
+`os/maux/direct/test/spawn_stamp_bench.s` (the production prologue and
+epilogue plus either body; the driver re-reads the copied page through the
+child bank's `$FF00` window for a 16-bit sum oracle and runs under
+`a2emu65`), runs both variants twice, sums the profile cycles per routine,
+and byte-compares each measured body with the built Merlin listing
+(`--baseline-listing` pre-patch, `--candidate-listing` post-patch):
+
+| variant | routine cyc | body cyc | cyc/B | body sha256 |
+|---|---:|---:|---:|---|
+| baseline | 3,694 | 3,655 | 14.28 | `be162126…` |
+| 16× unroll | 2,974 | 2,935 | 11.46 | `152b9be4…` |
+
+Reduction **19.49%** for the routine (every spawn and fork-deep copy).
+`check-banked-kernel-abi.py` reports flat **1,766 B free (floor 512)** on the combined `0029`+`0030`+`0031` tree;
+the built `MAUXPLAY.SYSTEM` is 33,026 B (was 32,921 B).
 
 ## Maintenance Rule
 - Whenever a new task achieves a verified **≥15% cycle/latency win, ≥2× throughput win, or material stack/headroom win**, add a one-line row to the Proven table (with task ID and measured delta).
