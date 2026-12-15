@@ -5,7 +5,7 @@
 //! bugs. The record emitted per concrete run carries seed/iteration/replay
 //! from Ephyra plus the case, verdict, signature, cycles, and named checks.
 
-use crate::case::{B1Case, B1cCase, KstatCase, RamworksCase, SscCase, BASE_SHA, CopyCase, Direction, EPHYRA_REV};
+use crate::case::{B1Case, B1cCase, KstatCase, RamworksCase, RunlevelCase, SscCase, BASE_SHA, CopyCase, Direction, EPHYRA_REV};
 use crate::driver::{CaseResult, artifact_map};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -241,15 +241,18 @@ pub fn assert_b1c_case(case: &B1cCase, mutate: bool) {
     );
 }
 
-/// SSC masked-TX high-water oracle (A2-1116): drops first, so the
-/// pre-0024 sampler mutation reports `ssc:no_drop`, then conservation,
-/// the water hold and the ring capacity.
+/// SSC flow-control oracle (A2-1116, 0026 update A2-1127): drops first,
+/// so the pre-0026 mutation reports `ssc:no_drop`; then conservation, the
+/// ring capacity, the write-window hold and read-window release, the
+/// A2-1106 water rule, and 2x identical replay.
 pub fn assert_ssc_case(case: &SscCase, mutate: bool) {
     let r = crate::ssc::run_ssc(case, mutate).expect("ssc model run");
     require(r.checks.no_drop, "ssc:no_drop", "a byte was dropped (NET_STATB+4)");
     require(r.checks.conservation, "ssc:conservation", "taken + drops != delivered");
-    require(r.checks.water_hold, "ssc:water_hold", "no RTS hold at the high water");
     require(r.checks.ring_cap, "ssc:ring_cap", "ring exceeded its 255-byte capacity");
+    require(r.checks.tx_hold, "ssc:tx_hold", "a masked write window did not hold the sender");
+    require(r.checks.window_release, "ssc:window_release", "a read window did not release via SER_FREE");
+    require(r.checks.water_hold, "ssc:water_hold", "no RTS hold at the high water");
     require(r.replay_identical, "ssc:replay", "two identical replays diverged");
 }
 
@@ -268,4 +271,16 @@ pub fn assert_ramworks_case(case: &RamworksCase, mutate: bool) {
     require(r.checks.plane, "ramworks:plane", "the $52-$54 placement plane is wrong");
     require(r.checks.min_banks, "ramworks:min_banks", "below the A2K_MIN_BANKS floor");
     require(r.replay_identical, "ramworks:replay", "two identical placements diverged");
+}
+
+/// P5.1 runlevel oracle (A2-1127): the real `rc_conf.h` must parse the
+/// rendered conf, resolve the boot level the way `service.c` does, and
+/// agree with the model on every boot-effective ENABLE_*; the mutated
+/// preset header reports `runlevel:enables`.
+pub fn assert_runlevel_case(case: &RunlevelCase, mutate: bool) {
+    let r = crate::runlevel::run_runlevel(case, mutate).expect("runlevel driver run");
+    require(r.checks.rc_ok, "runlevel:rc_ok", "rc_conf_parse rejected the rendered rc.conf");
+    require(r.checks.boot_level, "runlevel:boot_level", "boot runlevel resolution != model");
+    require(r.checks.enables, "runlevel:enables", "boot-effective ENABLE_* != model");
+    require(r.checks.replay_identical, "runlevel:replay", "two identical driver runs diverged");
 }

@@ -332,3 +332,27 @@ read (`A2_B1C_*` / `A2_KSTAT_*` env overrides exist for relocation).
   and two concrete replays are identical; the 64-bank probe fails the
   top-relative rule instead, so the control is not vacuous at the top of
   the range either.
+
+## 12. A2-1127: ssc 0026 flow-control update and the `runlevel` slice
+
+- **`ssc` update (patch 0026 from `a2-1114` @ `6f540b3`):** `SER_TXBYTE`
+  now holds the peer for the whole masked write (`SER_HELD = 1` +
+  `SER_CMD_OFF`, RTS high, sampling the in-flight byte) and `SER_WINDOW`
+  opens through `SER_FREE` (RTS low + clear the hold + sample). The model
+  gained read/write window schedules; checks are `no_drop`,
+  `conservation`, `ring_cap`, `tx_hold` (every write window holds),
+  `window_release` (every read window frees) and the A2-1106
+  `water_hold`. `mutate = true` is the pre-0026 behaviour (released
+  during writes + sticky hold): a write-window burst overruns the ring
+  (`ssc:no_drop`), shrinks to one write window, and replays identically.
+- **`runlevel` slice (12th entry):** `src/runlevel.rs` +
+  `tests/runlevel_slice.rs` compile the real `apps/maux/rc_conf.h` from
+  the read-only `a2-1114` tree (`$A2_RUNLEVEL_RC_CONF` override, sibling
+  default) and drive its parser/registry: preset table (1 = vidmode
+  only, 2 = + dmesg, 3 = + timesync/network daemons), explicit
+  `ENABLE_*` overrides, `/boot/cmdline` `single` / `runlevel=N` (later
+  wins, malformed word falls back to `DEFAULT_RUNLEVEL`), and the
+  boot-effective enable set the service manager computes. Mutation
+  patches a temp header copy (dmesg preset `>= 2` -> `>= 3`); the level-2
+  case diverges (`runlevel:enables`) and shrinks to the minimal
+  no-override case with 2x identical replay.

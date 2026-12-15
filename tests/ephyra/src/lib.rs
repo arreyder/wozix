@@ -16,5 +16,6 @@ pub mod ssc;
 pub mod net;
 pub mod proc;
 pub mod ramworks;
+pub mod runlevel;
 pub mod ticket;
 pub mod vfs;

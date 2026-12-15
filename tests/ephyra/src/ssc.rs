@@ -1,28 +1,28 @@
-//! SSC masked-TX `SER_SAMPLE` high-water slice (A2-1116, ROCK-P2 `#8`).
+//! SSC flow-control slice (A2-1116; updated for A2-1127 / patch 0026).
 //!
-//! A deterministic model of the direct kernel's serial ring and RTS flow
-//! control, transcribed from `src/kernel/ser.s` in the A2-1106 tree
-//! (`9d05179`, patch `0024-A2-1106-serial-tx-sample-highwater`):
+//! Deterministic model of the direct kernel's serial ring, RTS flow
+//! control and window gating, transcribed from the A2-1114 tree
+//! (`c6956ef`, `0026-A2-1123-ssc-flow-control.patch`) on top of the
+//! A2-1106 high-water fix:
 //!
-//! * `SER_HIWATER = 192`, `SER_LOWATER = 64`; `SER_TAKE` drops a byte
-//!   (`NET_STATB+4`) only when the ring already holds 255.
-//! * `SER_POLL` stops reading at `SER_HIWATER` and asserts the RTS hold
-//!   (`SER_HOLD`, command `$01`); the pre-0024 `SER_SAMPLE` -- the probe
-//!   `SER_TXWAIT` runs inside every masked transmit window -- took a byte
-//!   unconditionally, so a burst arriving during a long write window
-//!   walked the ring to 255 and `SER_TAKE` dropped it.
-//! * The A2-1106 fix: at the water mark the sampler asserts the same RTS
-//!   hold first, then still takes, because the peer may deliver its
-//!   in-flight allowance (a2-1106's gate models two characters) after RTS
-//!   goes high; the ring can only reach `HIWATER + inflight` (< 255).
+//! * Ring constants (A2-1106 `ser.s`): `SER_HIWATER = 192`,
+//!   `SER_LOWATER = 64`, `SER_TAKE` drops only at 255, 1,063-cycle
+//!   character time; the masked-TX sampler holds at the water mark and
+//!   still takes the peer's in-flight allowance.
+//! * **0026 write gating:** `SER_TXBYTE` now holds the peer for the
+//!   whole reply (`SER_HELD = 1` + `SER_CMD_OFF`, RTS high) and lets
+//!   `SER_CMD` sample the byte in flight; the pre-0026 code wrote
+//!   `SER_CMD_ON` (RTS low) during every reply byte, releasing the sender
+//!   while the write loop samples only one byte per TDRE wait, so a burst
+//!   arriving in the write window overran the card.
+//! * **0026 read windows:** `SER_WINDOW` opens through `SER_FREE`
+//!   (`SER_CMD_ON` + clear `SER_HELD` + sample); pre-0026 it left
+//!   `SER_HELD` set, and `SER_UNGATE` only clears below `SER_FREEAT`
+//!   (0 in the netd mode), so a hold could stay sticky.
 //!
-//! The two sampler variants are the slice's clean and mutation behaviour:
-//! `mutate = true` selects the pre-fix sampler, so a schedule that crosses
-//! the ring capacity reproduces the original drop bug deterministically
-//! (signature `ssc:hiwater_drop`), with 2x identical replay.
-//!
-//! Byte timing uses the a2-1106 gate's 9600-baud character time
-//! (1,063 cycles/byte); the sampler ticks at a 37-cycle transmit poll.
+//! `mutate = true` selects the pre-0026 behaviour (release during writes
+//! + sticky hold across read windows); a write-window burst then walks
+//! the ring to 255 and drops (`ssc:no_drop`), deterministically.
 
 use crate::case::SscCase;
 use serde::{Deserialize, Serialize};
@@ -39,11 +39,15 @@ pub struct SscChecks {
     pub no_drop: bool,
     /// Every delivered byte was either taken or counted as a drop.
     pub conservation: bool,
-    /// The fixed sampler held the sender at the high water (schedules
-    /// without mid-window drains that cross the mark).
-    pub water_hold: bool,
     /// The ring never exceeded its 255-byte capacity.
     pub ring_cap: bool,
+    /// Every masked write window held the sender (0026).
+    pub tx_hold: bool,
+    /// Every read window released the hold through `SER_FREE` (0026).
+    pub window_release: bool,
+    /// A read-only schedule that can cross the water mark held at 192
+    /// (the A2-1106 sampler rule).
+    pub water_hold: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -55,6 +59,7 @@ pub struct SscResult {
     pub taken: u32,
     pub drops: u32,
     pub holds: u32,
+    pub frees_in_read: u32,
     pub max_ring: u16,
     /// Order-sensitive event hash; two clean runs must match.
     pub trace_hash: u64,
@@ -67,8 +72,10 @@ pub struct Run {
     pub taken: u32,
     pub drops: u32,
     pub holds: u32,
+    pub frees_in_read: u32,
     pub max_ring: u16,
     pub hash: u64,
+    pub held_at_end: bool,
 }
 
 impl Run {
@@ -80,8 +87,34 @@ impl Run {
     }
 }
 
-/// One deterministic schedule. `prefix` selects the pre-0024 sampler (the
-/// mutation control): no high-water check before `SER_TAKE`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Win {
+    Read,
+    Write,
+}
+
+/// The window schedule: read, then write, repeating (the netd loop polls,
+/// then replies); extra windows of either kind append in order.
+fn schedule(case: &SscCase) -> Vec<Win> {
+    let mut v = Vec::new();
+    let mut r = case.read_windows;
+    let mut w = case.write_windows;
+    while r > 0 || w > 0 {
+        if r > 0 {
+            v.push(Win::Read);
+            r -= 1;
+        }
+        if w > 0 {
+            v.push(Win::Write);
+            w -= 1;
+        }
+    }
+    v
+}
+
+/// One deterministic schedule. `prefix` selects the pre-0026 behaviour:
+/// write windows release the sender (`SER_CMD_ON`) and read windows do
+/// not clear a hold (`SER_FREE` missing).
 fn simulate(case: &SscCase, prefix: bool) -> Run {
     let mut run = Run {
         max_ring: case.initial_bytes,
@@ -90,69 +123,85 @@ fn simulate(case: &SscCase, prefix: bool) -> Run {
     };
     let mut ring = case.initial_bytes;
     let mut held = false;
-    let mut held_at: u32 = 0;
     let mut inflight_left = case.inflight as u32;
     let mut resumed_at: u32 = 0;
     let mut to_deliver = case.burst as u32;
     let mut next_delivery: u32 = 0;
     let mut pending = false;
-    let mut poll_idx: u32 = 0;
-
-    // Drains are spread across the window; the sampler runs every tick.
-    let polls = case.polls as u32;
-    let poll_period = if polls > 0 { case.window_cycles / (polls + 1) } else { u32::MAX };
-
     let mut t: u32 = 0;
-    while t <= case.window_cycles {
-        // A poll (reader) drains the ring; below the release level the
-        // hold clears and the peer may resume after its pause.
-        if polls > 0 && poll_idx < polls && t >= poll_period * (poll_idx + 1) {
-            poll_idx += 1;
-            let take = (case.drain_per_poll as u32).min(ring as u32);
-            ring -= take as u16;
-            if held && ring < case.release_level as u16 && t > held_at {
-                held = false;
-                resumed_at = t + case.resume_cycles;
+
+    for win in schedule(case) {
+        let cycles = match win {
+            Win::Read => case.read_cycles,
+            Win::Write => case.write_cycles,
+        };
+        match win {
+            Win::Write => {
+                if prefix {
+                    // Pre-0026: SER_TXBYTE writes SER_CMD_ON -> RTS low,
+                    // the sender runs free through the whole write.
+                    held = false;
+                    inflight_left = 0;
+                } else {
+                    // 0026: hold the peer for the whole write.
+                    held = true;
+                    inflight_left = case.inflight as u32;
+                    run.holds += 1;
+                }
+            }
+            Win::Read => {
+                if !prefix {
+                    // 0026: SER_WINDOW opens through SER_FREE.
+                    if held {
+                        held = false;
+                        resumed_at = t + case.resume_cycles;
+                    }
+                    run.frees_in_read += 1;
+                }
+                // Pre-0026: sticky SER_HELD, no release here.
             }
         }
-        // Peer delivery: one character per CHARACTER cycles while the
-        // sender is allowed to run; after the hold it may deliver at
-        // most `inflight` more bytes, then pauses until released.
-        if to_deliver > 0 && t >= next_delivery && (!held || inflight_left > 0) && t >= resumed_at {
-            if held {
-                inflight_left -= 1;
+        let end = t + cycles;
+        while t <= end {
+            // Peer delivery, one character at a time while released; after
+            // a hold at most the in-flight allowance.
+            if to_deliver > 0
+                && t >= next_delivery
+                && (!held || inflight_left > 0)
+                && t >= resumed_at
+            {
+                if held {
+                    inflight_left -= 1;
+                }
+                run.delivered += 1;
+                to_deliver -= 1;
+                pending = true;
+                next_delivery = t + CHARACTER;
             }
-            run.delivered += 1;
-            to_deliver -= 1;
-            pending = true;
-            next_delivery = t + CHARACTER;
+            // The masked-TX/read sampler: take the card's byte, holding
+            // the sender first at the A2-1106 water mark.
+            if pending {
+                pending = false;
+                if !prefix && ring >= SER_HIWATER && !held {
+                    held = true;
+                    inflight_left = case.inflight as u32;
+                    run.holds += 1;
+                }
+                if ring == RING_CAP {
+                    run.drops += 1;
+                } else {
+                    ring += 1;
+                    run.taken += 1;
+                }
+                if ring > run.max_ring {
+                    run.max_ring = ring;
+                }
+            }
+            run.fold(t, ring, held, pending);
+            t += SAMPLE_PERIOD;
         }
-        // The sampler: take the card's byte (one per sample).
-        if pending {
-            pending = false;
-            if !prefix && ring >= SER_HIWATER && !held {
-                held = true;
-                held_at = t;
-                inflight_left = case.inflight as u32;
-                run.holds += 1;
-            }
-            if ring == RING_CAP {
-                run.drops += 1;
-            } else {
-                ring += 1;
-                run.taken += 1;
-            }
-            if ring > run.max_ring {
-                run.max_ring = ring;
-            }
-        }
-        run.fold(t, ring, held, pending);
-        t += SAMPLE_PERIOD;
     }
-    // `taken` counts card->ring transfers (`SER_TAKE`); the reader's own
-    // post-window drain only lowers the ring and is not part of the
-    // delivered/accepted conservation identity.
-    let _ = (&mut ring, &mut held);
+    run.held_at_end = held;
     run.fold(t, ring, held, false);
     run
 }
@@ -163,24 +212,30 @@ pub fn run_ssc(case: &SscCase, mutate: bool) -> Result<SscResult, String> {
     }
     let run = simulate(case, mutate);
     let replay = simulate(case, mutate);
-    // Bytes the peer can actually deliver inside the window: bounded by
-    // the burst, the first at t=0 and one per character time after.
-    let deliverable = (case.burst as u32).min(1 + case.window_cycles / CHARACTER);
+    // Bytes the peer could deliver inside the write windows if released
+    // (the pre-0026 bug's exposure) and inside a read-only schedule.
+    let deliverable = (case.burst as u32)
+        .min(1 + (case.write_windows as u32 * case.write_cycles) / CHARACTER);
+    let read_only = case.write_windows == 0;
+    let read_deliverable =
+        (case.burst as u32).min(1 + (case.read_windows as u32 * case.read_cycles) / CHARACTER);
     let checks = SscChecks {
         no_drop: run.drops == 0,
         conservation: run.taken + run.drops == run.delivered,
-        // Without mid-window drains, a schedule that can drive the ring
-        // past the water mark must have held the sender.
-        water_hold: !(case.polls == 0
-            && case.initial_bytes as u32 + deliverable > SER_HIWATER as u32)
-            || run.holds >= 1,
         ring_cap: run.max_ring <= RING_CAP,
+        tx_hold: run.holds >= case.write_windows as u32,
+        window_release: run.frees_in_read >= case.read_windows as u32,
+        water_hold: !(read_only
+            && case.initial_bytes as u32 + read_deliverable > SER_HIWATER as u32)
+            || run.holds >= 1,
     };
-    let order: [(&'static str, bool); 4] = [
+    let order: [(&'static str, bool); 6] = [
         ("no_drop", checks.no_drop),
         ("conservation", checks.conservation),
-        ("water_hold", checks.water_hold),
         ("ring_cap", checks.ring_cap),
+        ("tx_hold", checks.tx_hold),
+        ("window_release", checks.window_release),
+        ("water_hold", checks.water_hold),
     ];
     let sig = order
         .iter()
@@ -194,6 +249,7 @@ pub fn run_ssc(case: &SscCase, mutate: bool) -> Result<SscResult, String> {
         taken: run.taken,
         drops: run.drops,
         holds: run.holds,
+        frees_in_read: run.frees_in_read,
         max_ring: run.max_ring,
         trace_hash: run.hash,
         replay_identical: replay.hash == run.hash
@@ -203,12 +259,12 @@ pub fn run_ssc(case: &SscCase, mutate: bool) -> Result<SscResult, String> {
     })
 }
 
-/// The clean (post-0024) simulation, for differential tests.
+/// The clean (post-0026) simulation, for differential tests.
 pub fn simulate_clean(case: &SscCase) -> Run {
     simulate(case, false)
 }
 
-/// The pre-fix simulation (the mutation control), for differential tests.
+/// The pre-0026 simulation (the mutation control), for differential tests.
 pub fn simulate_prefix(case: &SscCase) -> Run {
     simulate(case, true)
 }

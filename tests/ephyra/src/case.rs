@@ -1636,45 +1636,48 @@ pub fn b1c_gen() -> impl ephyra::Gen<Value = B1cCase> {
     gen_b1c.with_shrink(shrink_b1c).with_mutate(mutate_b1c).boxed()
 }
 
-/// SSC masked-TX `SER_SAMPLE` high-water case (A2-1116, ROCK-P2 `#8`): the
-/// ring occupancy when the write window starts, the peer burst (bytes at
-/// the 9600-baud character time), the masked window length, the peer's
-/// in-flight allowance after RTS goes high, and optional mid-window
-/// drains plus the RTS release settings.
+/// SSC flow-control case (A2-1127, patch 0026): ring occupancy when the
+/// first window opens, the peer burst (bytes at the 9600-baud character
+/// time), the peer's in-flight allowance after RTS goes high, and the
+/// read/write window schedule the netd loop exercises.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SscCase {
     pub initial_bytes: u16,
     pub burst: u16,
-    pub window_cycles: u32,
     pub inflight: u8,
-    pub polls: u8,
-    pub drain_per_poll: u8,
+    pub write_windows: u8,
+    pub write_cycles: u32,
+    pub read_windows: u8,
+    pub read_cycles: u32,
     pub resume_cycles: u32,
-    pub release_level: u8,
 }
 
 impl SscCase {
     pub fn in_support(&self) -> bool {
+        let windows = self.write_windows as u32 + self.read_windows as u32;
         self.initial_bytes <= 250
-            && self.initial_bytes as u32 + self.inflight as u32 + 1
-                <= crate::ssc::RING_CAP as u32
             && (1..=200).contains(&self.burst)
-            && (1_000..=600_000).contains(&self.window_cycles)
             && self.inflight <= 4
-            && self.polls <= 8
-            && self.drain_per_poll <= 64
+            && (1..=8).contains(&windows)
+            && self.write_windows <= 6
+            && self.read_windows <= 6
+            && (1_000..=300_000).contains(&self.write_cycles)
+            && (1_000..=300_000).contains(&self.read_cycles)
             && self.resume_cycles <= 5_000
-            && self.release_level <= crate::ssc::SER_LOWATER as u8
+            // The clean model holds at 192 + inflight per release cycle,
+            // so this bound keeps it drop-free by construction.
+            && self.initial_bytes as u32
+                + windows * (self.inflight as u32 + 1)
+                + 1
+                <= crate::ssc::RING_CAP as u32
     }
 
-    /// Strictly-decreasing measure: smaller rings/bursts/windows and no
-    /// drains shrink first. Minimal = a tiny ring, one byte, no drains.
+    /// Strictly-decreasing measure: fewer banks/bytes first, then windows.
     pub fn size(&self) -> u64 {
         self.initial_bytes as u64
-            + self.burst as u64
-            + self.window_cycles as u64 / 1_000
-            + self.polls as u64 * 32
-            + self.drain_per_poll as u64
+            + self.burst as u64 * 2
+            + (self.write_windows as u64 + self.read_windows as u64) * 64
+            + (self.write_cycles as u64 + self.read_cycles as u64) / 1_000
             + self.inflight as u64 * 8
             + self.resume_cycles as u64 / 100
     }
@@ -1682,22 +1685,35 @@ impl SscCase {
 
 fn gen_ssc(g: &mut Source) -> SscCase {
     let initial_bytes = if g.bool_with(0.5) {
-        *g.pick(&[0u16, 64, 128, 190, 192, 200, 240, 250])
+        *g.pick(&[0u16, 64, 128, 180, 190, 200, 240])
     } else {
         g.int(0u16..=250)
     };
     let burst = if g.bool_with(0.5) {
-        *g.pick(&[1u16, 2, 64, 63, 128, 160, 200])
+        *g.pick(&[1u16, 2, 63, 64, 128, 160, 200])
     } else {
         g.int(1u16..=200)
     };
-    let window_cycles = *g.pick(&[1_000u32, 10_000, 37_000, 100_000, 400_000, 600_000]);
+    let write_windows = *g.pick(&[0u8, 1, 2, 3, 6]);
+    let read_windows = if write_windows == 0 {
+        *g.pick(&[1u8, 2, 3])
+    } else {
+        g.int(0u8..=(8 - write_windows))
+    };
+    let write_cycles = *g.pick(&[1_000u32, 10_000, 37_000, 100_000, 300_000]);
+    let read_cycles = *g.pick(&[1_000u32, 10_000, 37_000, 100_000, 300_000]);
     let inflight = *g.pick(&[0u8, 1, 2, 3, 4]);
-    let polls = if g.bool_with(0.3) { g.int(0u8..=8) } else { 0 };
-    let drain_per_poll = if polls == 0 { 0 } else { g.int(1u8..=64) };
     let resume_cycles = *g.pick(&[0u32, 1_063, 2_126, 5_000]);
-    let release_level = *g.pick(&[0u8, 64]);
-    SscCase { initial_bytes, burst, window_cycles, inflight, polls, drain_per_poll, resume_cycles, release_level }
+    SscCase {
+        initial_bytes,
+        burst,
+        inflight,
+        write_windows,
+        write_cycles,
+        read_windows,
+        read_cycles,
+        resume_cycles,
+    }
 }
 
 /// One-step shrinker only (see `shrink_case`).
@@ -1714,17 +1730,23 @@ fn shrink_ssc(c: &SscCase, visitor: &mut dyn FnMut(SscCase) -> ControlFlow<()>) 
     if c.burst > 1 {
         try_visit(SscCase { burst: (c.burst / 2).max(1), ..c.clone() }, visitor)?;
     }
-    if c.window_cycles > 1_000 {
-        try_visit(SscCase { window_cycles: 1_000, ..c.clone() }, visitor)?;
+    if c.write_windows > 1 {
+        try_visit(SscCase { write_windows: 1, ..c.clone() }, visitor)?;
+    }
+    if c.read_windows > 1 {
+        try_visit(SscCase { read_windows: 1, ..c.clone() }, visitor)?;
+    }
+    if c.read_windows > 0 {
+        try_visit(SscCase { read_windows: 0, ..c.clone() }, visitor)?;
+    }
+    if c.write_cycles > 1_000 {
+        try_visit(SscCase { write_cycles: 1_000, ..c.clone() }, visitor)?;
+    }
+    if c.read_cycles > 1_000 {
+        try_visit(SscCase { read_cycles: 1_000, ..c.clone() }, visitor)?;
     }
     if c.inflight > 0 {
         try_visit(SscCase { inflight: 0, ..c.clone() }, visitor)?;
-    }
-    if c.polls > 0 {
-        try_visit(SscCase { polls: 0, drain_per_poll: 0, ..c.clone() }, visitor)?;
-    }
-    if c.drain_per_poll > 0 {
-        try_visit(SscCase { drain_per_poll: 0, ..c.clone() }, visitor)?;
     }
     if c.resume_cycles > 0 {
         try_visit(SscCase { resume_cycles: 0, ..c.clone() }, visitor)?;
@@ -1732,25 +1754,63 @@ fn shrink_ssc(c: &SscCase, visitor: &mut dyn FnMut(SscCase) -> ControlFlow<()>) 
     ControlFlow::Continue(())
 }
 
+/// Clamp a mutated case back into support (Ephyra's `check_mutator`
+/// treats an out-of-support mutant as a failure).
+fn repair_ssc(mut m: SscCase) -> SscCase {
+    m.burst = m.burst.clamp(1, 200);
+    m.inflight = m.inflight.min(4);
+    m.write_windows = m.write_windows.min(6);
+    m.read_windows = m.read_windows.min(6);
+    while m.write_windows as u32 + m.read_windows as u32 > 8 {
+        if m.read_windows > 0 {
+            m.read_windows -= 1;
+        } else {
+            m.write_windows -= 1;
+        }
+    }
+    let windows = m.write_windows as u32 + m.read_windows as u32;
+    while m.initial_bytes as u32 + windows * (m.inflight as u32 + 1) + 1
+        > crate::ssc::RING_CAP as u32
+    {
+        if m.initial_bytes > 0 {
+            m.initial_bytes -= 1;
+        } else if m.inflight > 0 {
+            m.inflight -= 1;
+        } else if m.read_windows > 0 {
+            m.read_windows -= 1;
+        } else {
+            m.write_windows = m.write_windows.max(1);
+            break;
+        }
+    }
+    m.write_cycles = m.write_cycles.clamp(1_000, 300_000);
+    m.read_cycles = m.read_cycles.clamp(1_000, 300_000);
+    m.resume_cycles = m.resume_cycles.min(5_000);
+    m
+}
+
 fn mutate_ssc(c: &SscCase, g: &mut Source) -> SscCase {
     let mut m = c.clone();
     match g.int(0u8..=4) {
         0 => m.initial_bytes = g.int(0u16..=250),
         1 => m.burst = g.int(1u16..=200),
-        2 => m.window_cycles = *g.pick(&[1_000u32, 10_000, 100_000, 400_000, 600_000]),
+        2 => {
+            m.write_windows = g.int(0u8..=6);
+            m.read_windows = if m.write_windows == 0 { 1 } else { g.int(0u8..=6) };
+        }
         3 => {
-            m.polls = g.int(0u8..=8);
-            m.drain_per_poll = if m.polls == 0 { 0 } else { g.int(1u8..=64) };
+            m.write_cycles = *g.pick(&[1_000u32, 10_000, 100_000, 300_000]);
+            m.read_cycles = *g.pick(&[1_000u32, 10_000, 100_000, 300_000]);
         }
         _ => {
             m.inflight = g.int(0u8..=4);
-            m.release_level = *g.pick(&[0u8, 64]);
+            m.resume_cycles = *g.pick(&[0u32, 1_063, 5_000]);
         }
     }
-    m
+    repair_ssc(m)
 }
 
-/// Generator for the SSC high-water slice, shrinker/mutator attached.
+/// Generator for the SSC flow-control slice, shrinker/mutator attached.
 pub fn ssc_gen() -> impl ephyra::Gen<Value = SscCase> {
     gen_ssc.with_shrink(shrink_ssc).with_mutate(mutate_ssc).boxed()
 }
@@ -1822,4 +1882,122 @@ fn mutate_ramworks(c: &RamworksCase, g: &mut Source) -> RamworksCase {
 /// Generator for the RamWorks layout slice, shrinker/mutator attached.
 pub fn ramworks_gen() -> impl ephyra::Gen<Value = RamworksCase> {
     gen_ramworks.with_shrink(shrink_ramworks).with_mutate(mutate_ramworks).boxed()
+}
+
+/// One `/boot/cmdline` word in a runlevel case.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Cmd {
+    Single,
+    Runlevel(u8),
+    /// A malformed `runlevel=` word (`runlevel=x`): the parser errors and
+    /// the caller falls back to DEFAULT_RUNLEVEL.
+    Bad,
+    Other,
+}
+
+/// P5.1 runlevel case (A2-1127): DEFAULT_RUNLEVEL, per-service explicit
+/// overrides (-1 unset / 0 no / 1 yes for dmesg, timesync, inetd, crond,
+/// netd, httpd, gopherd) and the boot cmdline words.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunlevelCase {
+    pub default_runlevel: u8,
+    pub enable: [i8; 7],
+    pub cmdline: Vec<Cmd>,
+}
+
+impl RunlevelCase {
+    pub fn in_support(&self) -> bool {
+        (1..=3).contains(&self.default_runlevel)
+            && self.enable.iter().all(|e| (-1..=1).contains(e))
+            && self.cmdline.len() <= 8
+    }
+
+    /// Strictly-decreasing measure: level 2 first, then no overrides and
+    /// no cmdline words (the minimal default workstation).
+    pub fn size(&self) -> u64 {
+        (self.default_runlevel as i64 - 2).unsigned_abs()
+            + self.enable.iter().filter(|e| **e != -1).count() as u64 * 4
+            + self.cmdline.len() as u64 * 8
+    }
+}
+
+fn gen_runlevel(g: &mut Source) -> RunlevelCase {
+    let default_runlevel = *g.pick(&[1u8, 2, 3]);
+    let mut enable = [-1i8; 7];
+    for e in enable.iter_mut() {
+        *e = match g.int(0u8..=4) {
+            0 => -1,
+            1 => 0,
+            2 => 1,
+            _ => -1,
+        };
+    }
+    let n = g.int(0usize..=3);
+    let cmdline = (0..n)
+        .map(|_| match g.int(0u8..=4) {
+            0 => Cmd::Single,
+            1 => Cmd::Runlevel(1),
+            2 => Cmd::Runlevel(3),
+            3 => Cmd::Bad,
+            _ => Cmd::Other,
+        })
+        .collect();
+    RunlevelCase { default_runlevel, enable, cmdline }
+}
+
+/// One-step shrinker only (see `shrink_case`).
+fn shrink_runlevel(c: &RunlevelCase, visitor: &mut dyn FnMut(RunlevelCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: RunlevelCase, visitor: &mut dyn FnMut(RunlevelCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    if c.default_runlevel != 2 {
+        try_visit(RunlevelCase { default_runlevel: 2, ..c.clone() }, visitor)?;
+    }
+    if c.enable.iter().any(|e| *e != -1) {
+        try_visit(RunlevelCase { enable: [-1; 7], ..c.clone() }, visitor)?;
+    }
+    if !c.cmdline.is_empty() {
+        try_visit(RunlevelCase { cmdline: Vec::new(), ..c.clone() }, visitor)?;
+        let half = c.cmdline.len() / 2;
+        if half < c.cmdline.len() {
+            try_visit(RunlevelCase { cmdline: c.cmdline[..half].to_vec(), ..c.clone() }, visitor)?;
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_runlevel(c: &RunlevelCase, g: &mut Source) -> RunlevelCase {
+    let mut m = c.clone();
+    match g.int(0u8..=3) {
+        0 => m.default_runlevel = *g.pick(&[1u8, 2, 3]),
+        1 => {
+            let i = g.int(0usize..7);
+            m.enable[i] = *g.pick(&[-1i8, 0, 1]);
+        }
+        2 => {
+            m.enable = [-1; 7];
+            m.default_runlevel = 2;
+        }
+        _ => {
+            if m.cmdline.len() < 8 {
+                m.cmdline.push(match g.int(0u8..=4) {
+                    0 => Cmd::Single,
+                    1 => Cmd::Runlevel(2),
+                    2 => Cmd::Runlevel(3),
+                    3 => Cmd::Bad,
+                    _ => Cmd::Other,
+                });
+            }
+        }
+    }
+    m
+}
+
+/// Generator for the runlevel slice, shrinker/mutator attached.
+pub fn runlevel_gen() -> impl ephyra::Gen<Value = RunlevelCase> {
+    gen_runlevel.with_shrink(shrink_runlevel).with_mutate(mutate_runlevel).boxed()
 }

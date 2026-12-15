@@ -157,13 +157,15 @@ Knobs: `A2E_TIMEOUT_MS` (per-case driver timeout, default 2000), `A2_ROOT`
   `tests/ticket_slice.rs` through the real
   `a2-1111/scripts/ci-failure-watcher.py --once` (processed, never
   quarantined).
-- SSC masked-TX slice (`src/ssc.rs`, `tests/ssc_slice.rs`, A2-1116, `#8`):
-  a deterministic model of `ser.s`'s ring + RTS flow control
-  (`SER_HIWATER` 192, drop at 255, character time 1063 cycles, in-flight
-  allowance) over generated schedules (window length, burst, drains,
-  release); the clean sampler must never drop/hold at the water mark and
-  the pre-0024 sampler is the mutation control (reports `ssc:no_drop`
-  with drops > 0, shrink to a no-drain schedule, 2x identical replay).
+- SSC flow-control slice (`src/ssc.rs`, `tests/ssc_slice.rs`, A2-1116;
+  updated for A2-1127 / patch 0026, `#8`): a deterministic model of
+  `ser.s`'s ring + RTS gating (`SER_HIWATER` 192, drop at 255, character
+  time 1063 cycles, in-flight allowance) over generated read/write window
+  schedules. 0026 holds the peer for the whole masked write
+  (`SER_CMD_OFF` + `SER_HELD`) and opens read windows through `SER_FREE`;
+  the pre-0026 behaviour (released during writes + sticky hold) is the
+  mutation control (`ssc:no_drop`, shrink to one write window, 2x
+  identical replay).
 - RamWorks layout slice (`src/ramworks.rs`, `tests/ramworks_slice.rs`,
   A2-1121, P5.2): models the A2K v3 top-relative placement from the
   A2-1108 tree (`A2K_VFS_BANK = N-1`, `A2K_TMPFS_BANK = N-3` iff
@@ -173,8 +175,17 @@ Knobs: `A2E_TIMEOUT_MS` (per-case driver timeout, default 2000), `A2_ROOT`
   non-power-of-two). The pre-P5.2 hard-coded Bank-59/Bank-58 placement
   is the mutation control (`ramworks:in_range`, shrink to N=4, 2x
   identical replay).
+- Runlevel slice (`src/runlevel.rs`, `tests/runlevel_slice.rs`,
+  A2-1127, P5.1): compiles the **real** a2-1114 `apps/maux/rc_conf.h`
+  with the host gcc and drives `rc_conf_parse` / `rc_parse_boot_runlevel`
+  / `rc_enabled_at` over generated `DEFAULT_RUNLEVEL` (1/2/3),
+  `ENABLE_<SVC>` override and `/boot/cmdline` (`single`, `runlevel=N`,
+  malformed, later-wins) cases, checked against a Rust transcription of
+  the service-manager rules. Mutation patches a temp `rc_conf.h`
+  (`return level >= 2` -> `>= 3`, the dmesg preset) so level 2 diverges
+  (`runlevel:enables`, shrink to the minimal case, 2x identical replay).
 - Campaign runner (`src/campaign.rs`, `tests/campaign_slice.rs`,
-  ROCK-P2f `#4`, A2-1100): `campaign` runs all 11 slices with bounded
+  ROCK-P2f `#4`, A2-1100): `campaign` runs all 12 slices with bounded
   per-seed budgets (`--cases`, default 150 discovery tier; `--smoke`
   = 10/seed) over >=2 fixed seeds and writes one machine-readable
   `campaign-manifest.json` (default temp dir, never a tracked repo
