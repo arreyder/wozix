@@ -426,11 +426,11 @@ read (`A2_B1C_*` / `A2_KSTAT_*` env overrides exist for relocation).
   cases (its IRQ axis is a masked negative test, so no IRQ class moves). The campaign
   manifest embeds the `bank1` comparison and `tests/guestcov_slice.rs`
   asserts the strict IRQ-window gain.
-- **ci v3 template.** `tests/ephyra/ci-v3.yml` (with
-  `tests/ephyra/.ci.yml` as a symlink) uses `apple2-lab:dev`, passes
-  `--manifest-path tests/ephyra/Cargo.toml` explicitly, and runs the nightly
-  `a2-ephyra campaign --cases 300 --failure-ticket-dir …` plus the
-  guest-coverage comparison. No production file changes.
+- **ci v3 template (superseded by §17).** The A2-1135 template
+  (`tests/ephyra/ci-v3.yml` + `.ci.yml` symlink) used
+  `apple2-lab:dev` and passed `--manifest-path tests/ephyra/Cargo.toml`
+  explicitly; A2-1140 reconciled it into the repo-root `.ci.yml`
+  and removed the now-duplicated template.
 
 ## 16. A2-1137: gate-4 deepening (#6 comp, #10 sched, #9 vfs, #7 perf)
 
@@ -453,3 +453,29 @@ read (`A2_B1C_*` / `A2_KSTAT_*` env overrides exist for relocation).
   `search_comparison` shows a cycle-feedback hill climb finding a
   strictly higher-cycle worst case than uniform sampling at an equal
   evaluation budget.
+
+## 17. A2-1140: ci v3 wiring and the closed-loop ticket proof
+
+- **Pipeline.** The repo-root `.ci.yml` (ci v3.21 on
+  `ci.invalid`) reconciles the A2-1135 template: Tier 1 on push/PR (direct
+  build, `check-banked-kernel-abi.py` / `check-lc-map.py` /
+  `check-tool-stack.py`, `check-ci-pipeline.py`, `cargo test --offline`
+  with `CARGO_HOME` as the Cargo cache, and the explicit
+  `tests/ephyra/campaign-manifest.json` smoke with
+  `check-campaign-manifest.py`); Tier 3 on the nightly cron
+  (`campaign --cases 300 --failure-ticket-dir /tmp/wozix-ci-failures`); and a
+  `when: status: [failure]` step that promotes the rich campaign tickets
+  or synthesizes an A2-1111-schema v1 ticket atomically into
+  `coordination/ci-failures/`. `clone.disable: true` keeps the agent on
+  the host checkout; every step runs in `apple2-lab:dev`.
+- **Closed loop.** `tests/ephyra/scripts/verify-ci-ticket-loop.py` (HOST,
+  0 Docker) runs a green campaign (0 tickets), a `--force-failure b1c`
+  negative control that shrinks a counterexample and renames a valid
+  ticket into a temp watch dir, and the bounded
+  `ci-failure-watcher.py` (the A2-1111 watcher core plus `--exit-after`)
+  live on that dir: it detects the `IN_MOVED_TO`, validates the schema v1
+  fields (SHA == HEAD, failing step, shrunk case, log tail), logs the
+  dry-run wake, archives under `processed/` and exits 0 with no polling
+  fallback, no quarantine and no temp residue. The real
+  `coordination/ci-failures/` stays untouched. The emitter itself is
+  exercised for both the synthetic and the promote paths.

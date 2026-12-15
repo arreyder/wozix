@@ -282,14 +282,35 @@ IRQ-window classes for slices that actually deliver interrupts.
 `ssc` is a pure model transcribed from the same A2-1114 tree, so it has no
 blob to pin; its A2-1127 0026 contract is already the qualified one.
 
-## CI (ci v3)
+## CI (ci v3, A2-1140)
 
-`tests/ephyra/ci-v3.yml` is the reviewed ci v3 template;
-`tests/ephyra/.ci.yml` is a symlink to it. Every step uses
-`apple2-lab:dev` and passes `--manifest-path tests/ephyra/Cargo.toml`
-explicitly (the adapter is a standalone workspace inside the repo); the
-nightly cron runs `a2-ephyra campaign --cases 300 --failure-ticket-dir …`
-plus the guest-coverage comparison.
+The repo-root `.ci.yml` is the pipeline (ci v3 on
+`ci.invalid`, `apple2-lab:dev`; `tests/ephyra` is a standalone workspace, so
+every cargo invocation passes `--manifest-path tests/ephyra/Cargo.toml`):
+
+- **Tier 1 (push/PR)**: direct-image build, ABI / `>=512 B` flat-reserve /
+  tool-stack gates, `check-ci-pipeline.py`, the `cargo test --offline`
+  ROCK smoke with the persistent `CARGO_HOME` as cache, and the explicit
+  manifest smoke: `campaign --cases 2 --out
+  tests/ephyra/campaign-manifest.json` checked by
+  `scripts/check-campaign-manifest.py` (the file is gitignored — the
+  campaign never writes a tracked file).
+- **Tier 3 (cron)**: `a2-ephyra campaign --cases 300
+  --failure-ticket-dir /tmp/wozix-ci-failures`; a failing slice leaves the
+  rich `a2-ci-failure-v1` tickets there.
+- **Failure step** (`when: status: [failure]`):
+  `scripts/ci-failure-ticket.py` promotes those campaign tickets (shrunk
+  counterexample included) or synthesizes a compact A2-1111-schema v1
+  ticket, atomically, into `coordination/ci-failures/` for the zero-poll
+  inotify watcher.
+
+`scripts/verify-ci-ticket-loop.py` proves the HOST loop without the live
+CI: a green campaign writes 0 tickets, `--force-failure b1c` shrinks a
+counterexample and renames a ticket into a temp watch dir, the bounded
+`scripts/ci-failure-watcher.py` (the A2-1111 core plus `--exit-after`)
+detects the `IN_MOVED_TO` with 0% polling in dry-run mode, validates the
+schema v1 fields and exits cleanly, and `coordination/ci-failures/` stays
+untouched. Run it under `ulimit -v 4194304`.
 
 ## A2-1137 deepening (peer-review #4 gate 4)
 
