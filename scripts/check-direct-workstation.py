@@ -774,8 +774,8 @@ print("the VFS bank's soft stack under a heavy workload (A2-906)")
 # $BC00-$BFFF is the bank's C stack, zero until used; the register save and the
 # mailbox sit just below it. A2-902's card touched 1,009 of the 1,024 bytes in
 # rm -r; the five path-splitting calls now share their buffers.
-bank = os.path.join(W, 'stack-bank59.bin')
-st, sc = run(IMAGE, '--bank', '59', bank, *steps(
+bank = os.path.join(W, 'stack-banktop.bin')
+st, sc = run(IMAGE, '--bank', '63', bank, *steps(
     'mkdir /root/a2-stack',
     'mkdir -p /root/a2-stack/a/b/c/d/e/f/g/h/i/j; echo x >/root/a2-stack/a/b/c/d/e/f/g/h/i/j/file_with_a_long_name_0123456789',
     'cd /root/a2-stack; mkdir d1 d9; i=0; while [ $i -lt 12 ]; do mkdir d1/s$i; echo data$i >d1/s$i/f; i=$((i+1)); done',

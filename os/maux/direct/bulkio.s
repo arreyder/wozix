@@ -61,7 +61,7 @@ tmpfs_cpx_bank = * + 1          ; the tmpfs bank, zero page $53 (A2-1108)
         .export tmpfs_bulk_bank
 tmpfs_bulk_bank = * + 1         ; the live bulk bank, zero page $52
         .endif
-        lda $54                 ; the VFS, zero page $54 (A2-1108)
+        lda $52                 ; the live bulk bank (A2-1108)
         .ifdef A2_TMPFS
         sta $C073
         .endif

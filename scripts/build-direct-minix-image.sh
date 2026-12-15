@@ -144,7 +144,7 @@ assert p1[9:11] == bytes.fromhex("a454"), "page-one entry bank instruction chang
 assert p1[17:19] == bytes.fromhex("a452"), "page-one restore bank instruction changed"
 bulk = Path("bulkio.lc").read_bytes()
 assert bulk[int(sys.argv[1], 0) - 0xe100] == 0x53, "bulk tmpfs-bank instruction changed"
-assert bulk[int(sys.argv[2], 0) - 0xe100] == 0x54, "bulk VFS-bank instruction changed"
+assert bulk[int(sys.argv[2], 0) - 0xe100] == 0x52, "bulk live-bank instruction changed"
 PYCODE
         "$L/mos-common-clang" -mcpu=mos65c02 -c "$T/upcall.s" -o tmpfs-upcall.o
         "$L/mos-common-clang" -mcpu=mos65c02 -c "$T/entry.S" -o tmpfs-entry.o

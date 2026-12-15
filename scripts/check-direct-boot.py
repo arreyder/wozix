@@ -96,9 +96,9 @@ sane(st, sc, 'boot')
 
 print('files, with __init wiped once the shell is up')
 saved = os.path.join(W, 'after.hdv')
-bank = os.path.join(W, 'bank59.bin')
+bank = os.path.join(W, 'bank-top.bin')
 st, sc = run('direct.hdv', '--poison', '0xA800', '0x0C00', '--save', saved,
-             '--bank', '59', bank,
+             '--bank', '63', bank,  # A2-1108: the VFS is the top bank
              *steps('mkdir /tmp/d; cd /tmp/d; echo one > a; cp a b; mv b c',
                     'echo two >> c; cat c; ls; pwd',
                     'cd /; rm /tmp/d/a; chmod 600 /etc/rc'))
