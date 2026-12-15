@@ -3,6 +3,7 @@
 from pathlib import Path
 import re
 import subprocess
+import sys
 
 DIRECT = Path('build/direct')
 K = DIRECT / 'maux/build'
@@ -128,6 +129,73 @@ def audit_listing(sym, text):
     print(f'  LSEG2: {len(instructions)} instructions, direct transfers checked')
 
 
+def b1call(sym, flat):
+    """A2-1085: B1_CALL, the Apple LC bank 1 trampoline. Byte-exact: save the
+    entry bank, select $C08B (Apple bank 1; the tree name is LCBANK2_RAM),
+    call the inline pointer, restore the entry bank. The two inline-JSR
+    operands are relocated, like KSEG_CALL's check."""
+    pc = sym['B1_CALL']
+    lo = (pc + 0x2D).to_bytes(2, 'little')   # the jsr's operand slot
+    hi = (pc + 0x2E).to_bytes(2, 'little')
+    code = bytes.fromhex('68 85 d6 68 85 d7 e6 d6 d0 02 e6 d7 a0 00 b1 d6 8d')
+    code += lo + bytes.fromhex('c8 b1 d6 8d') + hi
+    code += bytes.fromhex('e6 d6 d0 02 e6 d7 a5 d7 48 a5 d6 48 ad 11 c0 48 '
+                          'ad 8b c0 20 00 00 48 ba bd 02 01 10 03 ad 83 c0 '
+                          '68 7a 09 00 60')
+    off = pc - 0x2000
+    require(flat[off:off+len(code)] == code, 'B1_CALL dispatch/bank/stack sequence')
+
+
+def bank1(sym, image, listing):
+    """A2-1085: the Apple LC bank 1 island. Vectors, extent, an instruction
+    walk bound to the linked bytes, no I/O or KSEG-tail operands, no IRQ
+    opcodes, and every byte reviewed."""
+    start = 0xD000
+    require(0 < len(image) <= 0x1000, 'bank1 island size')
+    end = start + len(image)
+    require(end <= 0xE000, 'bank1 island past $DFFF')
+    require(end <= 0xDFFB, 'bank1 island uses the KSEG $DFFB-$DFFF cells')
+    for i, name in enumerate(('B1_DUP2_SET', 'B1_DUP2', 'B1_FDSTAT')):
+        require(sym[name] == start + 3 * i, 'bank1 vector ' + name)
+        require(image[3 * i] == 0x4C, 'bank1 vector opcode ' + name)
+    pc = start
+    covered = set()
+    instructions = 0
+    for line in listing.splitlines():
+        if line.startswith('.segment "CODE"'):
+            pc = start + 9          # VEC is the first 9 bytes of the image
+            continue
+        m = re.match(r'^[0-9A-F]{6}r\s+\d+\s+'
+                     r'(?:((?:[0-9A-F]{2}|rr)(?: (?:[0-9A-F]{2}|rr))*)\s+)?'
+                     r'(?:[\w@]+:\s+)?([a-z]{3})(?:\s+(.*?))?\s*$', line)
+        if not m or not m.group(1):
+            continue
+        toks = m.group(1).split()
+        raw = bytes.fromhex(''.join(t if t != 'rr' else '00' for t in toks))
+        op = m.group(2)
+        got = image[pc - start:pc - start + len(raw)]
+        for i, t in enumerate(toks):
+            if t != 'rr':
+                require(got[i] == raw[i],
+                        'bank1 listing mismatch at $%04X' % (pc + i))
+        instructions += 1
+        covered.update(range(pc, pc + len(raw)))
+        require(op not in ('sei', 'cli', 'rti', 'brk', 'wai', 'stp'),
+                'bank1 IRQ opcode %s at $%04X' % (op, pc))
+        if len(raw) == 3 and 'rr' not in toks[1:]:
+            target = int.from_bytes(raw[1:3], 'little')
+            require(not 0xC000 <= target < 0xC100,
+                    'bank1 I/O operand at $%04X' % pc)
+            require(not 0xDFF0 <= target <= 0xDFFF,
+                    'bank1 KSEG-tail operand at $%04X' % pc)
+            require(target < start or start <= target < end or target >= 0xE000,
+                    'bank1 operand $%04X leaves flat/island at $%04X' % (target, pc))
+        pc += len(raw)
+    require(covered == set(range(start, end)), 'bank1 unreviewed byte')
+    print('  bank1: %d instructions, %d B island, no I/O/IRQ ops' %
+          (instructions, len(image)))
+
+
 def bank59(sym):
     # Bind the disassembly to the loaded image. Keep the only mapping
     # transitions in the separately reviewed page-one template.
@@ -181,14 +249,47 @@ def bank59(sym):
     print(f'  B59: {count} disassembly rows, page-one switches and resident IRQ gap checked')
 
 
+def self_test(sym, flat, image, listing):
+    """A2-1085 negative controls: each mutation must fail its gate."""
+    def expect_fail(fn, label):
+        try:
+            fn()
+        except SystemExit:
+            return
+        raise SystemExit('banked ABI: self-test %s did not fail' % label)
+
+    bad = bytearray(flat)
+    bad[sym['B1_CALL'] - 0x2000 + 0x2A] ^= 0xFF     # the $C08B select
+    expect_fail(lambda: b1call(sym, bytes(bad)), 'B1_CALL bank select')
+    bad = bytearray(flat)
+    bad[sym['B1_CALL'] - 0x2000 + 0x3A] ^= 0x80     # bpl -> bmi
+    expect_fail(lambda: b1call(sym, bytes(bad)), 'B1_CALL restore branch')
+    bad = bytearray(image)
+    bad[0] = 0x60                                   # vector -> rts
+    expect_fail(lambda: bank1(sym, bytes(bad), listing), 'bank1 vector')
+    bad = bytearray(image)
+    bad[0x30] = 0xAD                                # lda $C08B
+    bad[0x31] = 0x8B
+    bad[0x32] = 0xC0
+    expect_fail(lambda: bank1(sym, bytes(bad), listing), 'bank1 I/O operand')
+    expect_fail(lambda: bank1(dict(sym, B1_FDSTAT=0xD009), image, listing),
+                'bank1 constant')
+    print('  self-test: 5 negative controls rejected')
+
+
 def main():
     text = (K / 'MAUXPLAY.SYSTEM_Output.txt').read_text()
     sym = {n: int(x, 16) for n, x in re.findall(r'^ *(\w+) += +\$([0-9A-F]+) *$', text, re.M)}
     flat = (K / 'MAUXPLAY.SYSTEM').read_bytes()
     headroom(sym, flat)
     trampoline(sym, flat)
+    b1call(sym, flat)
     audit_listing(sym, text)
+    bank1(sym, (OBJ / 'bank1.bin').read_bytes(), (OBJ / 'bank1.lst').read_text())
     bank59(sym)
+    if '--self-test' in sys.argv:
+        self_test(sym, flat, (OBJ / 'bank1.bin').read_bytes(),
+                  (OBJ / 'bank1.lst').read_text())
     print('check-banked-kernel-abi: PASS')
 
 

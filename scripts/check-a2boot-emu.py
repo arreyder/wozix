@@ -35,6 +35,7 @@ def main():
     halt = int(re.search(r'(?m)^([0-9a-f]+) \w stub_halt$', nm).group(1), 16)
     stub = open(os.path.join(B, 'stub.main'), 'rb').read()
     auxseg = open(os.path.join(B, 'aux.seg'), 'rb').read()
+    lc1seg = open(os.path.join(B, 'lc1.seg'), 'rb').read()
 
     with tempfile.TemporaryDirectory() as tmp:
         def blob(name, data):
@@ -64,7 +65,7 @@ def main():
         spot = [5, 9, 17, 33]
         dumps = [('main', 0x0300, 100), ('main', 0x0400, 1024),
                  ('aux0', 0x0400, 1024), ('main', 0x2000, len(stub)),
-                 ('aux1', 0x4000, len(auxseg))]
+                 ('aux1', 0x4000, len(auxseg)), ('lcb1', 0xD000, len(lc1seg))]
         dumps += [('aux%d' % b, 0x4000, 256) for b in spot]
         for d in dumps:
             args += ['--dump', '%s:0x%04X:%d' % d]
@@ -135,6 +136,8 @@ def main():
         bad.append('main segment differs from the image')
     if mem['aux1', 0x4000] != auxseg:
         bad.append('aux segment differs from the image')
+    if mem['lcb1', 0xD000] != lc1seg:
+        bad.append('LC bank 1 segment differs from the image')
     for b in spot:
         at = (b - BANK0) * PER_BANK * 512
         if mem['aux%d' % b, 0x4000] != image[at:at + 256]:

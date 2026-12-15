@@ -229,21 +229,30 @@ u8 mx_open(const char *path, struct mxfile *f, u8 *meta)
 
 /* ---- kernel images ------------------------------------------------------ */
 
-u8 a2k_check(const u8 *hdr, u8 banks, u16 sectors)
+u8 a2k_check(const u8 *hdr, u8 banks, u16 sectors, u8 lc)
 {
     const u8 *s = hdr + A2K_SEGS;
     u16 entry = get16(hdr + 6), need = 1, parked = 0;
     u8 n = hdr[5], inside = 0;
 
     if (hdr[0] != 'A' || hdr[1] != '2' || hdr[2] != 'K' || hdr[3] != '1' ||
-        hdr[4] != A2K_VERSION || !n || n > A2K_MAXSEG || !banks)
+        (hdr[4] != A2K_VERSION_1 && hdr[4] != A2K_VERSION) ||
+        !n || n > A2K_MAXSEG || !banks)
         return MX_EBADK;
     for (; n; n--, s += A2K_SEGSIZE) {
         u16 addr = get16(s + 2), len = get16(s + 4);
 
-        if (!len || addr >= A2K_HI || len > (u16)(A2K_HI - addr))
+        if (!len)
             return MX_EBADK;
-        if (s[0] == A2K_MAIN) {
+        if (s[0] == A2K_LC1) {
+            /* Apple bank 1, $D000-$DFFF: version 2 only, bank byte 0, and
+             * the has_lc probe must have found the card (probe -> load). */
+            if (hdr[4] < A2K_VERSION || !lc || s[1] ||
+                addr < A2K_LC_LO || len > (u16)(A2K_LC_HI - addr))
+                return MX_EBADK;
+        } else if (addr >= A2K_HI || len > (u16)(A2K_HI - addr)) {
+            return MX_EBADK;
+        } else if (s[0] == A2K_MAIN) {
             if (addr < A2K_MAIN_LO ||
                 len > (u16)(A2K_HI - A2K_STAGE_LO - parked))
                 return MX_EBADK;
@@ -260,7 +269,7 @@ u8 a2k_check(const u8 *hdr, u8 banks, u16 sectors)
 }
 
 u8 a2k_load(const struct mxfile *f, u8 banks, u16 *entry,
-            struct a2k_move *moves, u8 *data, u8 *meta)
+            struct a2k_move *moves, u8 *data, u8 *meta, u8 lc)
 {
     static u8 head[A2K_SEGS + A2K_MAXSEG * A2K_SEGSIZE];
     u16 sector = 1, park = A2K_STAGE_LO;
@@ -271,7 +280,7 @@ u8 a2k_load(const struct mxfile *f, u8 banks, u16 *entry,
     e = mx_sector(f, 0, data, meta);
     if (e)
         return e;
-    if (a2k_check(data, banks, f->sectors))
+    if (a2k_check(data, banks, f->sectors, lc))
         return MX_EBADK;
     for (i = 0; i < sizeof head; i++)
         head[i] = data[i];
@@ -289,6 +298,8 @@ u8 a2k_load(const struct mxfile *f, u8 banks, u16 *entry,
             bank = (u8)(banks - 1);
             addr = park;
             park += left;
+        } else if (s[0] == A2K_LC1) {
+            bank = 0xFF;            /* aux_copy latches $C08B */
         }
         while (left) {
             u16 now = left < 512 ? left : 512;

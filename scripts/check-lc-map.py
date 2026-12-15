@@ -33,7 +33,10 @@ def num(text, name, src):
 
 def staged_lc_payload(image, stage, size):
     """Find the single main segment covering the LC staging range."""
-    if len(image) < 512 or image[:5] != b'A2K1\x01' or not 1 <= image[5] <= 8:
+    # Version 1 = main/aux only; version 2 may carry LC bank 1 segments
+    # (A2-1085), which this function ignores: it wants the main LC staging.
+    if len(image) < 512 or image[:4] != b'A2K1' or image[4] not in (1, 2) \
+            or not 1 <= image[5] <= 12:
         raise ValueError('invalid A2K1 header')
     offset = 512
     payload = None

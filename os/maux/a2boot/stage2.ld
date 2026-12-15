@@ -25,6 +25,6 @@ SECTIONS {
 }
 __stack = 0x3000;
 __bss_end = ADDR(.bss) + SIZEOF(.bss);
-ASSERT(ADDR(.data) + SIZEOF(.data) <= 0x2C00, "a2boot stage 2 exceeds 8 KiB")
+ASSERT(ADDR(.data) + SIZEOF(.data) <= 0x2D00, "a2boot stage 2 exceeds 8.5 KiB")
 ASSERT(__bss_end <= 0x2F00, "a2boot stage 2 leaves no room for its stack")
 OUTPUT_FORMAT { TRIM(ram) }

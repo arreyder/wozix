@@ -367,7 +367,8 @@ static void boot(u8 which)
     e = mx_open(paths[which], &file, META_BUF);
     if (!e)
         e = a2k_load(&file, BI[BI_BANKS], &entry,
-                     (struct a2k_move *)MOVES_ADDR, DATA_BUF, META_BUF);
+                     (struct a2k_move *)MOVES_ADDR, DATA_BUF, META_BUF,
+                     (u8)((BI[BI_HW] & BIH_LC) != 0));
     if (e) {
         print(e == MX_ENOENT ? "not found\n" :
               e == MX_EBADK ? "not a kernel image\n" : "read error\n");

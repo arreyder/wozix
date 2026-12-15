@@ -26,8 +26,8 @@ cmp "$W/full.hdv" "$W/again.hdv" || { echo "test-a2boot: volume not reproducible
 echo "== a2boot: sizes and instruction set =="
 s1=$(stat -c %s "$B/stage1.bin")
 s2=$(stat -c %s "$B/stage2.bin")
-echo "  stage 1 $s1 B (<= 512), stage 2 $s2 B (<= 8192)"
-[ "$s1" -le 512 ] && [ "$s2" -le 8192 ] || { echo "test-a2boot: too big"; exit 1; }
+echo "  stage 1 $s1 B (<= 512), stage 2 $s2 B (<= 8704)"
+[ "$s1" -le 512 ] && [ "$s2" -le 8704 ] || { echo "test-a2boot: too big"; exit 1; }
 # disassembled as a 6502, a 65C02 opcode reads as unknown. Stage 1: its code
 # ends at msgs; the one unknown is the inline ReadBlock parameters. Stage 2:
 # the one unknown is the CPU probe's $1A (INC A).

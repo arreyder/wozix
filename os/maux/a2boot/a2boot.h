@@ -65,26 +65,36 @@ typedef unsigned long u32;
  * Sector 0 is the header; the segments follow in order from sector 1, each
  * padded to 512 bytes.
  *   0  'A' '2' 'K' '1'
- *   4  version, 1
+ *   4  version, 1 or 2 (2 = the image carries an LC bank 1 segment)
  *   5  segment count, 1..A2K_MAXSEG
  *   6  u16 entry address (main)
- *  16  segments, 8 bytes each: type (0 main, 1 aux), bank, u16 load address,
- *      u16 length, 2 reserved
+ *  16  segments, 8 bytes each: type (0 main, 1 aux, 2 LC bank 1), bank, u16
+ *      load address, u16 length, 2 reserved
  * Main segments may lie anywhere in $0800-$BFFF: a2boot parks them in the
  * highest aux bank and a page-1 stub moves them into place just before the
  * jump, so no aux segment may use that bank and together they must fit it.
+ * An LC bank 1 segment (type 2, version 2 only, bank byte 0) must lie in
+ * $D000-$DFFF and is written with the Language Card selected to Apple bank
+ * 1 ($C08B, $C011 bit 7 clear). The loader needs the has_lc probe first
+ * (BIH_LC) and restores ROM ($C082) before the next read and before the
+ * jump. An old stage 2 accepts version 1 only, so a version-2 image fails
+ * cleanly there and /boot/maux.old still loads.
  *
  * The entry is jumped to with interrupts off, decimal clear, the stack at
  * $FF, main memory, ZP and stack selected, RamWorks bank 0, ROM at
  * $D000-$FFFF, text mode in BI_COLS columns. */
-#define A2K_VERSION   1
-#define A2K_MAXSEG    8
+#define A2K_VERSION   2
+#define A2K_VERSION_1 1     /* accepted: no LC bank 1 segments */
+#define A2K_MAXSEG    12    /* 9 used by the direct image; headroom */
 #define A2K_SEGS      16
 #define A2K_SEGSIZE   8
 #define A2K_MAIN      0
 #define A2K_AUX       1
+#define A2K_LC1       2
 #define A2K_MAIN_LO   0x0800    /* below: stack, boot-info, screen */
 #define A2K_AUX_LO    0x0200
+#define A2K_LC_LO     0xD000    /* Apple bank 1 window ($C08B) */
+#define A2K_LC_HI     0xE000
 #define A2K_HI        0xC000
 
 #define A2K_STAGE_LO  0x0200    /* the parking bank holds $0200-$BFFF */
@@ -94,6 +104,6 @@ typedef unsigned long u32;
 
 /* Stage 2 starts with 'A' '2' 'S' '2' and is entered four bytes in. */
 #define STAGE2_ADDR   0x0C00
-#define STAGE2_MAX    0x2000    /* bytes of image: 16 sectors */
+#define STAGE2_MAX    0x2200    /* bytes of image: 17 sectors */
 
 #endif

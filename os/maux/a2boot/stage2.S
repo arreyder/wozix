@@ -192,7 +192,18 @@ aux_copy:
         lda     g_len+1
         sta     zp_n+1
         lda     g_val
+        cmp     #$FF
+        bne     copy_bank
+        ; $FF = the Apple Language Card bank 1 window ($D000-$DFFF):
+        ; $C08B reads RAM and enables writes. RAMWRT governs $0200-$BFFF
+        ; only, so the loop's stores reach the card either way; restore ROM
+        ; at the end. The loader runs with interrupts off.
+        lda     $C08B           ; READ: a store does not throw the switch
+        lda     $C08B
+        jmp     copy_go
+copy_bank:
         sta     RWBANK
+copy_go:
         ldy     #0
 copy_loop:
         lda     zp_n
@@ -217,6 +228,11 @@ copy_dec:
         dec     zp_n
         jmp     copy_loop
 copy_done:
+        lda     g_val
+        cmp     #$FF
+        bne     copy_out
+        lda     $C082           ; READ: back to ROM
+copy_out:
         lda     #0
         sta     RWBANK
         rts

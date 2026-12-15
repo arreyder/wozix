@@ -6,7 +6,7 @@
 STAGE2     = $0C00
 STAGE2_RUN = STAGE2 + 4
 BOOTINFO   = $0300
-MAXSECT    = 16                 ; stage 2 is at most 8 KiB
+MAXSECT    = 17                 ; stage 2 is at most 8.5 KiB
 SCRLINE    = $07D0              ; row 23 of text page 1
 
 ptr        = $06                ; two zero-page bytes no firmware claims

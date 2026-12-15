@@ -10,7 +10,8 @@ installing again (this script's `install`).
                         --kernel F [--old F] [--cmdline TEXT] [--zones N]
   a2boot_image.py install --stage1 F --image IMG
   a2boot_image.py kernel --out F --entry ADDR SEGMENT...
-      SEGMENT is main:ADDR:FILE or auxN:ADDR:FILE
+      SEGMENT is main:ADDR:FILE, auxN:ADDR:FILE or lcb1:ADDR:FILE (Apple
+      LC bank 1, $D000-$DFFF; makes the image version 2)
 """
 import argparse
 import os
@@ -21,7 +22,7 @@ import tempfile
 
 SECTOR, ZONE = 512, 1024
 MARK = b'S2@'
-MAX_SECTORS = 16          # 8 KiB of stage 2
+MAX_SECTORS = 17          # 8.5 KiB of stage 2
 EXTENTS = 3
 
 
@@ -120,16 +121,20 @@ def install(stage1, image):
 # ---------------------------------------------------------------- kernel image
 def kernel(out, entry, segments):
     """segments: [(type, bank, addr, bytes)]"""
-    if not 0 < len(segments) <= 8:
-        die('1 to 8 segments')
+    if not 0 < len(segments) <= 12:
+        die('1 to 12 segments')
+    # Version 2 is exactly "carries an LC bank 1 segment": a version-1 image
+    # stays loadable by an old stage 2 (and by /boot/maux.old's rollback).
+    version = 2 if any(kind == 2 for kind, _, _, _ in segments) else 1
     head = bytearray(SECTOR)
     head[0:4] = b'A2K1'
-    head[4] = 1
+    head[4] = version
     head[5] = len(segments)
     struct.pack_into('<H', head, 6, entry)
     body = bytearray()
     for i, (kind, bank, addr, blob) in enumerate(segments):
-        if not blob or addr + len(blob) > 0xC000:
+        lo, hi = (0xD000, 0xE000) if kind == 2 else (0, 0xC000)
+        if not blob or addr < lo or addr + len(blob) > hi:
             die('segment %d does not fit' % i)
         struct.pack_into('<BBHHH', head, 16 + 8 * i, kind, bank, addr,
                          len(blob), 0)
@@ -141,8 +146,13 @@ def kernel(out, entry, segments):
 def segment(spec):
     try:
         where, addr, path = spec.split(':', 2)
-        kind, bank = (0, 0) if where == 'main' else (1, int(where[3:]))
-        if kind and not where.startswith('aux'):
+        if where == 'main':
+            kind, bank = 0, 0
+        elif where.startswith('aux'):
+            kind, bank = 1, int(where[3:])
+        elif where == 'lcb1':
+            kind, bank = 2, 0
+        else:
             raise ValueError
         return kind, bank, int(addr, 0), open(path, 'rb').read()
     except (ValueError, OSError) as e:

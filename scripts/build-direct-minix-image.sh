@@ -179,6 +179,14 @@ done
 "$TC/ld65" -C os/maux/direct/direct.cfg -m "$O/direct.map" -Ln "$O/direct.lbl" \
     -o "$O/direct" "$O/direct.o" "$O/spblk.o" "$O/vfsp1_asm.o"
 
+echo "== Apple LC bank 1 island (A2-1085) =="
+# The island binds the flat kernel symbols kbind.inc just resolved; a2boot
+# stages it with a version-2 lcb1: record and the kernel reaches it through
+# B1_CALL / the kdisp table (fixed $D000/$D003/$D006 vectors).
+"$TC/ca65" -g --cpu 65C02 -l "$O/bank1.lst" -I "$O" -o "$O/bank1.o" os/maux/direct/bank1.s
+"$TC/ld65" -C os/maux/direct/bank1.cfg -m "$O/bank1.map" -Ln "$O/bank1.lbl" \
+    -o "$O/bank1.bin" "$O/bank1.o"
+
 python3 -I - "$O/copyin.lc" "$O/kbind.inc" <<'PY'
 import re, sys
 lc, kbind = sys.argv[1:3]
@@ -208,7 +216,7 @@ python3 -I scripts/a2boot_image.py kernel --out "$O/maux.a2k" --entry 0xA800 \
     "main:0x2000:$K/build/MAUXPLAY.SYSTEM" "${lseg[@]}" \
     "main:0x1000:$O/direct.res" "main:0xA800:$O/direct.init" \
     "main:0xB400:$K/build/MAUXPLAY_KSEG" "main:0x0A00:$O/copyin.page" \
-    "aux59:0x0200:$O/b59.bin" "${ramfs[@]}"
+    "aux59:0x0200:$O/b59.bin" "${ramfs[@]}" "lcb1:0xD000:$O/bank1.bin"
 python3 -I -B scripts/check-lc-map.py --obj-dir "$O"
 
 echo "== root file system =="

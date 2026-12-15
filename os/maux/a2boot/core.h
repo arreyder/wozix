@@ -46,7 +46,9 @@ u8 mx_sector(const struct mxfile *f, u16 n, u8 *buf, u8 *meta);
 
 /* ---- kernel images ------------------------------------------------------ */
 
-/* Copy len bytes at src (main) into aux bank at dst. */
+/* Copy len bytes at src (main) into aux bank at dst. bank $FF instead
+ * selects the Apple Language Card bank 1 window: $C08B (read RAM + write
+ * enable) is latched for the copy and $C082 (ROM) restored at the end. */
 void a2b_copy(u8 bank, u16 dst, const u8 *src, u16 len);
 
 /* One main segment parked in aux, to be moved before the jump. len 0 ends
@@ -56,13 +58,15 @@ struct a2k_move {
 };
 
 /* Check the header in sector 0 of an image of `sectors` sectors on a machine
- * with `banks` aux banks. MX_OK or MX_EBADK. */
-u8 a2k_check(const u8 *hdr, u8 banks, u16 sectors);
+ * with `banks` aux banks and (lc) a Language Card. Version 1 images carry no
+ * LC bank 1 segments; version 2 may. MX_OK or MX_EBADK. */
+u8 a2k_check(const u8 *hdr, u8 banks, u16 sectors, u8 lc);
 
-/* Load every segment of an open image: aux segments into place, main
- * segments into bank banks-1, listed in moves[A2K_MAXSEG+1]. *entry receives
- * the entry address. data and meta are 512-byte buffers. */
+/* Load every segment of an open image: aux segments into place, LC bank 1
+ * segments into $D000-$DFFF with $C08B selected, main segments into bank
+ * banks-1, listed in moves[A2K_MAXSEG+1]. *entry receives the entry address.
+ * data and meta are 512-byte buffers. */
 u8 a2k_load(const struct mxfile *f, u8 banks, u16 *entry,
-            struct a2k_move *moves, u8 *data, u8 *meta);
+            struct a2k_move *moves, u8 *data, u8 *meta, u8 lc);
 
 #endif

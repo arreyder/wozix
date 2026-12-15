@@ -91,6 +91,12 @@ python3 -I -B scripts/check-banked-kernel-abi.py
 python3 -I -B scripts/check-direct-lseg2.py build/direct/maux/build/MAUXPLAY.SYSTEM \
     build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt "$TC"
 
+echo "== direct: Apple LC bank 1 island (A2-1085) =="
+python3 -I -B scripts/check-bank1-map.py
+python3 -I -B scripts/check-banked-kernel-abi.py --self-test
+python3 -I -B scripts/check-direct-bank1.py build/direct/maux/build/MAUXPLAY.SYSTEM \
+    build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt "$TC"
+
 echo "== direct: boot and shell =="
 if [ ! -f "$VR/vrEmu6502.c" ]; then
     echo "direct boot: SKIP (no vrEmu6502 at $VR)"

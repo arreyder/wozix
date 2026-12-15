@@ -6,8 +6,10 @@
 # A Minix v2 volume that boots by itself: stage 1 in the boot block,
 # /boot/a2boot (stage 2), and a stand-in kernel as /boot/maux and
 # /boot/maux.old. Each kernel has a 12 KiB main segment at $2000 and a 2 KiB
-# segment in aux bank 1, so that loading is exercised. HOST only: it writes a
-# file and checks it; it boots nothing.
+# segment in aux bank 1, so that loading is exercised; /boot/maux also has an
+# Apple LC bank-1 segment at $D000 ($C08B, version 2) while /boot/maux.old is
+# version 1, so the new loader's old-image path is exercised too. HOST only:
+# it writes a file and checks it; it boots nothing.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
@@ -40,10 +42,13 @@ for name in ('stub', 'stub-old'):
     code = open('%s/%s.bin' % (b, name), 'rb').read()
     open('%s/%s.main' % (b, name), 'wb').write(code + pad[len(code):])
 open(b + '/aux.seg', 'wb').write(bytes((i * 5 + 1) & 255 for i in range(2048)))
+open(b + '/lc1.seg', 'wb').write(bytes((i * 11 + 7) & 255 for i in range(256)))
 PY
 for name in stub stub-old; do
+    segs=("main:0x2000:$B/$name.main" "aux1:0x4000:$B/aux.seg")
+    [ "$name" = stub-old ] || segs+=("lcb1:0xD000:$B/lc1.seg")
     python3 -I -B scripts/a2boot_image.py kernel --out "$B/$name.a2k" --entry 0x2000 \
-        "main:0x2000:$B/$name.main" "aux1:0x4000:$B/aux.seg"
+        "${segs[@]}"
 done
 
 # a2minix stamps files with the host's mtime; fix it so volumes repeat

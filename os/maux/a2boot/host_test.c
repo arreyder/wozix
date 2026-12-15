@@ -33,10 +33,14 @@ u8 a2b_read(u16 sector, u8 *buf)
 }
 
 static u8 aux[128][65536];
+static u8 lc1[4096];
 
 void a2b_copy(u8 bank, u16 dst, const u8 *src, u16 len)
 {
-    memcpy(aux[bank] + dst, src, len);
+    if (bank == 0xFF)
+        memcpy(lc1 + dst - A2K_LC_LO, src, len);
+    else
+        memcpy(aux[bank] + dst, src, len);
 }
 
 static u8 *slurp(const char *path, long *len)
@@ -130,7 +134,7 @@ static void test_minix(const u8 *stub, long stub_len, const u8 *old,
     CHECK(file_is(&f, stub, stub_len), "maux reads back, indirect included");
     CHECK(mx_open("/boot/maux.old", &f, meta) == MX_OK &&
           file_is(&f, old, old_len), "maux.old");
-    CHECK(mx_open("/boot/a2boot", &a, meta) == MX_OK && a.sectors <= 16 &&
+    CHECK(mx_open("/boot/a2boot", &a, meta) == MX_OK && a.sectors <= 17 &&
           !mx_sector(&a, 0, buf, meta) && !memcmp(buf, "A2S2", 4), "a2boot");
     CHECK(mx_open("//boot///maux", &f, meta) == MX_OK, "extra slashes");
     CHECK(mx_open("/boot", &f, meta) == MX_OK, "a directory");
@@ -183,11 +187,31 @@ static void header(u8 *h, unsigned addr, unsigned len, unsigned entry,
     put16(h + 24 + 4, 100);
 }
 
+/* A version-2 header with main + LC bank 1 + aux segments. */
+static void lc1_header(u8 *h, unsigned addr, unsigned len, unsigned version)
+{
+    memset(h, 0, 512);
+    memcpy(h, "A2K1", 4);
+    h[4] = (u8)version;
+    h[5] = 3;
+    put16(h + 6, 0x2000);
+    put16(h + 16 + 2, 0x2000);
+    put16(h + 16 + 4, 0x100);
+    h[24] = A2K_LC1;
+    h[25] = 0;
+    put16(h + 24 + 2, addr);
+    put16(h + 24 + 4, len);
+    h[32] = A2K_AUX;
+    h[33] = 1;
+    put16(h + 32 + 2, 0x4000);
+    put16(h + 32 + 4, 0x100);
+}
+
 static void test_check(void)
 {
     u8 h[512];
 
-#define OK(...)  (header(h, __VA_ARGS__), a2k_check(h, 64, 200) == MX_OK)
+#define OK(...)  (header(h, __VA_ARGS__), a2k_check(h, 64, 200, 1) == MX_OK)
     CHECK(OK(0x2000, 0x1000, 0x2000, 1), "plain");
     CHECK(OK(0x0800, 0x1000, 0x0800, 1), "low main");
     CHECK(OK(0x2000, 0xA000, 0x2000, 1) == 1 &&
@@ -201,32 +225,49 @@ static void test_check(void)
     CHECK(!OK(0x2000, 0x100, 0x2000, 63), "the parking bank");
     CHECK(!OK(0x2000, 0x100, 0x2000, 64), "no such bank");
     header(h, 0x2000, 0x100, 0x2000, 0);
-    CHECK(a2k_check(h, 1, 200) == MX_EBADK, "one bank: no aux segments");
-    CHECK(a2k_check(h, 0, 200) == MX_EBADK, "no aux memory");
-    CHECK(a2k_check(h, 64, 3) == MX_OK && a2k_check(h, 64, 2) == MX_EBADK,
-          "truncated file");
+    CHECK(a2k_check(h, 1, 200, 1) == MX_EBADK, "one bank: no aux segments");
+    CHECK(a2k_check(h, 0, 200, 1) == MX_EBADK, "no aux memory");
+    CHECK(a2k_check(h, 64, 3, 1) == MX_OK &&
+          a2k_check(h, 64, 2, 1) == MX_EBADK, "truncated file");
     header(h, 0x2000, 0x100, 0x2000, 1);
     h[0] = 'x';
-    CHECK(a2k_check(h, 64, 200), "magic");
+    CHECK(a2k_check(h, 64, 200, 1), "magic");
     header(h, 0x2000, 0x100, 0x2000, 1);
-    h[4] = 2;
-    CHECK(a2k_check(h, 64, 200), "version");
+    h[4] = 2;                       /* version 2 without LC segments: fine */
+    CHECK(a2k_check(h, 64, 200, 1) == MX_OK, "version 2");
+    h[4] = 3;
+    CHECK(a2k_check(h, 64, 200, 1), "version 3");
     header(h, 0x2000, 0x100, 0x2000, 1);
     h[5] = 0;
-    CHECK(a2k_check(h, 64, 200), "no segments");
-    h[5] = 9;
-    CHECK(a2k_check(h, 64, 200), "too many");
+    CHECK(a2k_check(h, 64, 200, 1), "no segments");
+    h[5] = 13;
+    CHECK(a2k_check(h, 64, 200, 1), "too many");
     header(h, 0x2000, 0x100, 0x2000, 1);
-    h[24] = 2;
-    CHECK(a2k_check(h, 64, 200), "unknown type");
+    h[24] = 3;
+    CHECK(a2k_check(h, 64, 200, 1), "unknown type");
     {   /* two main segments that together outgrow the parking bank */
         header(h, 0x0800, 0x7000, 0x0800, 1);
         h[24] = A2K_MAIN;
         put16(h + 24 + 2, 0x4000);
         put16(h + 24 + 4, 0x7000);
-        CHECK(a2k_check(h, 64, 200), "parking bank overflow");
+        CHECK(a2k_check(h, 64, 200, 1), "parking bank overflow");
     }
 #undef OK
+    /* ---- LC bank 1 (type 2): version 2 only, probe first, $D000-$DFFF */
+    lc1_header(h, 0xD000, 0x1000, 2);
+    CHECK(a2k_check(h, 64, 200, 1) == MX_OK, "LC bank 1");
+    CHECK(a2k_check(h, 64, 200, 0) == MX_EBADK, "LC segment without the probe");
+    lc1_header(h, 0xD000, 0x1000, 1);
+    CHECK(a2k_check(h, 64, 200, 1) == MX_EBADK, "LC segment in version 1");
+    lc1_header(h, 0xCFFF, 0x1000, 2);
+    CHECK(a2k_check(h, 64, 200, 1) == MX_EBADK, "LC segment below $D000");
+    lc1_header(h, 0xE000, 0x100, 2);
+    CHECK(a2k_check(h, 64, 200, 1) == MX_EBADK, "LC segment at $E000");
+    lc1_header(h, 0xDF00, 0x200, 2);
+    CHECK(a2k_check(h, 64, 200, 1) == MX_EBADK, "LC segment past $DFFF");
+    lc1_header(h, 0xD000, 0x100, 2);
+    h[25] = 1;
+    CHECK(a2k_check(h, 64, 200, 1) == MX_EBADK, "LC segment with a bank byte");
 }
 
 static void test_load(const u8 *stub)
@@ -237,8 +278,9 @@ static void test_load(const u8 *stub)
     u16 entry = 0;
 
     memset(aux, 0, sizeof aux);
+    memset(lc1, 0, sizeof lc1);
     CHECK(mx_open("/boot/maux", &f, meta) == MX_OK, "open");
-    CHECK(a2k_load(&f, 64, &entry, moves, data, meta) == MX_OK, "load");
+    CHECK(a2k_load(&f, 64, &entry, moves, data, meta, 1) == MX_OK, "load");
     CHECK(entry == 0x2000, "entry %04X", entry);
     CHECK(moves[0].src == 0x0200 && moves[0].dst == 0x2000 &&
           moves[0].len == 12288 && !moves[1].len, "one move");
@@ -246,13 +288,20 @@ static void test_load(const u8 *stub)
           "main segment parked in the top bank");
     CHECK(!memcmp(aux[1] + 0x4000, stub + 512 + 12288, 2048),
           "aux segment in bank 1");
-    CHECK(!aux[1][0x4000 + 2048] && !aux[63][0x0200 + 12288], "no overrun");
+    CHECK(!memcmp(lc1, stub + 512 + 12288 + 2048, 256),
+          "LC bank 1 segment");
+    CHECK(!aux[1][0x4000 + 2048] && !aux[63][0x0200 + 12288] &&
+          !lc1[256], "no overrun");
     mx_open("/boot/a2boot", &f, meta);
-    CHECK(a2k_load(&f, 64, &entry, moves, data, meta) == MX_EBADK,
+    CHECK(a2k_load(&f, 64, &entry, moves, data, meta, 1) == MX_EBADK,
           "not a kernel");
     mx_open("/boot", &f, meta);
-    CHECK(a2k_load(&f, 64, &entry, moves, data, meta) == MX_EBADK,
+    CHECK(a2k_load(&f, 64, &entry, moves, data, meta, 1) == MX_EBADK,
           "a directory");
+    /* the probe must gate the load, not just the check */
+    mx_open("/boot/maux", &f, meta);
+    CHECK(a2k_load(&f, 64, &entry, moves, data, meta, 0) == MX_EBADK,
+          "LC segment without the probe at load");
 }
 
 int main(int argc, char **argv)
