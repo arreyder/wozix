@@ -76,7 +76,10 @@ def audit_listing(sym, text):
     holes = {0xf2, 0xfd, 0xfe}
     start, end = sym['LSEG2_ORG'], sym['LSEG2_END']
     image = (K / 'MAUXPLAY_LSEG2').read_bytes()
-    helpers = {sym[n] for n in ('SER_HOLD', 'SER_CMD', 'SER_TAKE', 'PCPO_PARM_LEN')}
+    # A2-1123: SER_FREE joined the LSEG2 window opener (it clears the
+    # RTS-hold flag and asserts CMD_ON); same reviewed helper family.
+    helpers = {sym[n] for n in ('SER_HOLD', 'SER_FREE', 'SER_CMD', 'SER_TAKE',
+                                'PCPO_PARM_LEN')}
     socket_calls = {sym[n] for n in ('PRC_SEL_CRBNK', 'COPYIN_ENTRY', 'PRC_SET_FDOBJ',
                                      'PRC_FND_FR_FD', 'OFT_SCAN', 'PRC_GET_FDOBJ')}
     driver_jump = bytes.fromhex('6c fe e0')
