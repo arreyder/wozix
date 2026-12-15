@@ -479,3 +479,38 @@ read (`A2_B1C_*` / `A2_KSTAT_*` env overrides exist for relocation).
   fallback, no quarantine and no temp residue. The real
   `coordination/ci-failures/` stays untouched. The emitter itself is
   exercised for both the synthetic and the promote paths.
+
+## 18. A2-1143: gate-4a deepening (#6 comp, #10 sched)
+
+- **#6 `comp`**: the typed-C AST grew mul/and/or/xor, left and
+  logical-right shifts, negate, unsigned compare, variable array
+  indexing (read and store) and nested if/loop bodies. All clean macros
+  cast operands through `uint16_t` (32-bit for `A2SHL`) before the result
+  cast, so the previously UB-risky signed 16-bit adds/subtracts and
+  over-wide shifts are defined on both host gcc and LLVM-MOS; the Rust
+  interpreter mirrors the macros node for node. The generator forces one
+  16-bit variable so the wide site is always present, the shrinker
+  rewrites expressions and branch/loop bodies, and the
+  `-DA2COMP_MUTATE` build truncates every wide op through `uint8_t`
+  (`comp:abi_mutation`, still killed on the first stored case). New
+  pinned tests cover the promotion/bitwise/index case and a wide
+  mul/shift mutation, both with 2x replay.
+- **#10 `sched`**: the model gained `wait_any` (reaps the lowest unwaited
+  slot, exact exit codes), `dup` (lowest free fd, shared pipe end),
+  per-pipe read/write reference counts, `EPIPE` after the last reader
+  closes, and a `truncate`-style check that wait values are part of the
+  contract. Six model bugs form the mutation control and each names a
+  signature: full-pipe overwrite (`sched:eagain`), EOF as EAGAIN
+  (`sched:eof`), `wait` code+1 (`sched:exit_code`), buffered write with
+  no readers (`sched:epipe`), blocking empty non-blocking read
+  (`sched:eagain`), and a `dup` that forgets its refcount. The campaign
+  kill probe pins a case with spawn/wait/wait-any/dup/refcount/EPIPE ops
+  (killed on attempt 1).
+- **Latent zx02 fix (found by this task's regression)**: at seeds
+  `0xA21110/0xA21111` the zx02 generator could draw `Truncate(k)` with
+  `k == stream_len`, which `apply_end` rejects (`truncate beyond
+  stream`), and `in_support` did not bound the corrupt ends. The
+  generator now draws `1..=stream_len-1` only when the stream has at
+  least two bytes, and `in_support` accepts `Truncate`/`Flip` only inside
+  the encoded stream. 6 `zx02_slice` tests pass and the 100-case campaign
+  is all-green at those seeds.

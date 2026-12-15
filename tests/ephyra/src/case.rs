@@ -393,11 +393,14 @@ pub fn b1_edge_gen() -> impl ephyra::Gen<Value = B1Case> {
     gen_b1_edge.with_shrink(shrink_b1).with_mutate(mutate_b1).boxed()
 }
 
-/// Typed-C AST case (A2-1137, ROCK-P2a `#6`): four typed variables
-/// (i8/u8/i16/u16), one `u8 a[4]`, one `struct { i16 y; u8 z; }`, and a
-/// `u8 *p` alias; statements are typed assignments, if/branch trees and
-/// bounded loops. Compiled by host gcc and LLVM-MOS (mos-sim) and
-/// checked against the Rust interpreter.
+/// Typed-C AST case (A2-1137, deepened by A2-1143, ROCK-P2a `#6`): four
+/// typed variables (i8/u8/i16/u16), one `u8 a[4]`, one
+/// `struct { i16 y; u8 z; }`, and a `u8 *p` alias; expressions cover
+/// add/sub/mul, bitwise and/or/xor, left/logical-right shifts, negate,
+/// unsigned compare and constant/variable array indexing; statements are
+/// typed assignments, if/branch trees and bounded (possibly nested)
+/// loops. Compiled by host gcc and LLVM-MOS (mos-sim) and checked against
+/// the Rust interpreter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CTy {
@@ -433,8 +436,16 @@ pub enum CExpr {
     Const { c: i16 },
     Add { a: Box<CExpr>, b: Box<CExpr> },
     Sub { a: Box<CExpr>, b: Box<CExpr> },
+    Mul { a: Box<CExpr>, b: Box<CExpr> },
+    And { a: Box<CExpr>, b: Box<CExpr> },
+    Or { a: Box<CExpr>, b: Box<CExpr> },
+    Xor { a: Box<CExpr>, b: Box<CExpr> },
     Shl { a: Box<CExpr>, n: u8 },
+    Rsh { a: Box<CExpr>, n: u8 },
+    Neg { a: Box<CExpr> },
+    Lt { a: Box<CExpr>, b: Box<CExpr> },
     Array { i: u8 },
+    ArrayV { i: Box<CExpr> },
     FieldY,
     FieldZ,
     Deref,
@@ -445,6 +456,7 @@ pub enum CExpr {
 pub enum CStmt {
     Set { v: u8, e: CExpr },
     Store { i: u8, e: CExpr },
+    StoreV { i: CExpr, e: CExpr },
     StoreP { e: CExpr },
     SetFieldY { e: CExpr },
     SetFieldZ { e: CExpr },
@@ -464,9 +476,13 @@ fn expr_size(e: &CExpr) -> u64 {
     match e {
         CExpr::Var { v } => 1 + *v as u64,
         CExpr::Const { c } => 1 + (*c as i64).unsigned_abs().min(64),
-        CExpr::Add { a, b } | CExpr::Sub { a, b } => 4 + expr_size(a) + expr_size(b),
-        CExpr::Shl { a, .. } => 2 + expr_size(a),
+        CExpr::Add { a, b } | CExpr::Sub { a, b } | CExpr::Mul { a, b }
+        | CExpr::And { a, b } | CExpr::Or { a, b } | CExpr::Xor { a, b }
+        | CExpr::Lt { a, b } => 4 + expr_size(a) + expr_size(b),
+        CExpr::Shl { a, .. } | CExpr::Rsh { a, .. } => 2 + expr_size(a),
+        CExpr::Neg { a } => 2 + expr_size(a),
         CExpr::Array { i } => 1 + *i as u64,
+        CExpr::ArrayV { i } => 2 + expr_size(i),
         CExpr::FieldY | CExpr::FieldZ | CExpr::Deref => 1,
     }
 }
@@ -476,6 +492,7 @@ fn stmts_size(body: &[CStmt]) -> u64 {
         .map(|s| match s {
             CStmt::Set { v, e } => 3 + *v as u64 + expr_size(e),
             CStmt::Store { i, e } => 3 + *i as u64 + expr_size(e),
+            CStmt::StoreV { i, e } => 3 + expr_size(i) + expr_size(e),
             CStmt::StoreP { e } => 3 + expr_size(e),
             CStmt::SetFieldY { e } | CStmt::SetFieldZ { e } => 3 + expr_size(e),
             CStmt::If { cond, t, e } => 5 + expr_size(cond) + stmts_size(t) + stmts_size(e),
@@ -499,19 +516,28 @@ impl CompCase {
 
 fn gen_cexpr(g: &mut Source, depth: u8) -> CExpr {
     if depth == 0 || g.bool_with(0.45) {
-        return match g.int(0u8..=6) {
+        return match g.int(0u8..=8) {
             0 => CExpr::Var { v: g.int(0u8..=3) },
             1 => CExpr::Array { i: g.int(0u8..=3) },
-            2 => CExpr::FieldY,
-            3 => CExpr::FieldZ,
-            4 => CExpr::Deref,
-            _ => CExpr::Const { c: *g.pick(&[-128i16, -1, 0, 1, 7, 100, 255, 1000]) },
+            2 => CExpr::ArrayV { i: Box::new(CExpr::Var { v: g.int(0u8..=3) }) },
+            3 => CExpr::FieldY,
+            4 => CExpr::FieldZ,
+            5 => CExpr::Deref,
+            _ => CExpr::Const { c: *g.pick(&[-128i16, -1, 0, 1, 7, 100, 255, 1000, -300]) },
         };
     }
-    match g.int(0u8..=3) {
+    match g.int(0u8..=11) {
         0 => CExpr::Add { a: Box::new(gen_cexpr(g, depth - 1)), b: Box::new(gen_cexpr(g, depth - 1)) },
         1 => CExpr::Sub { a: Box::new(gen_cexpr(g, depth - 1)), b: Box::new(gen_cexpr(g, depth - 1)) },
-        2 => CExpr::Shl { a: Box::new(gen_cexpr(g, depth - 1)), n: g.int(0u8..=3) },
+        2 => CExpr::Mul { a: Box::new(gen_cexpr(g, depth - 1)), b: Box::new(gen_cexpr(g, depth - 1)) },
+        3 => CExpr::And { a: Box::new(gen_cexpr(g, depth - 1)), b: Box::new(gen_cexpr(g, depth - 1)) },
+        4 => CExpr::Or { a: Box::new(gen_cexpr(g, depth - 1)), b: Box::new(gen_cexpr(g, depth - 1)) },
+        5 => CExpr::Xor { a: Box::new(gen_cexpr(g, depth - 1)), b: Box::new(gen_cexpr(g, depth - 1)) },
+        6 => CExpr::Shl { a: Box::new(gen_cexpr(g, depth - 1)), n: g.int(0u8..=3) },
+        7 => CExpr::Rsh { a: Box::new(gen_cexpr(g, depth - 1)), n: g.int(0u8..=7) },
+        8 => CExpr::Neg { a: Box::new(gen_cexpr(g, depth - 1)) },
+        9 => CExpr::Lt { a: Box::new(gen_cexpr(g, depth - 1)), b: Box::new(gen_cexpr(g, depth - 1)) },
+        10 => CExpr::ArrayV { i: Box::new(gen_cexpr(g, depth - 1)) },
         _ => CExpr::Add {
             a: Box::new(CExpr::Var { v: 2 }),
             b: Box::new(CExpr::Const { c: *g.pick(&[1i16, 300, -2, 1000]) }),
@@ -520,30 +546,49 @@ fn gen_cexpr(g: &mut Source, depth: u8) -> CExpr {
 }
 
 fn gen_cstmt(g: &mut Source) -> CStmt {
-    match g.int(0u8..=9) {
+    gen_cstmt_depth(g, 1)
+}
+
+/// `depth` bounds nested control flow: 1 generates if/loop bodies from
+/// depth-0 statements, so the AST stays finite and shrinkable.
+fn gen_cstmt_depth(g: &mut Source, depth: u8) -> CStmt {
+    match g.int(0u8..=11) {
         0..=3 => CStmt::Set { v: g.int(0u8..=3), e: gen_cexpr(g, 2) },
         4 => CStmt::Store { i: g.int(0u8..=3), e: gen_cexpr(g, 1) },
-        5 => CStmt::StoreP { e: gen_cexpr(g, 1) },
-        6 => CStmt::SetFieldY { e: gen_cexpr(g, 1) },
-        7 => CStmt::SetFieldZ { e: gen_cexpr(g, 1) },
-        8 => CStmt::If {
+        5 => CStmt::StoreV { i: gen_cexpr(g, 1), e: gen_cexpr(g, 1) },
+        6 => CStmt::StoreP { e: gen_cexpr(g, 1) },
+        7 => CStmt::SetFieldY { e: gen_cexpr(g, 1) },
+        8 => CStmt::SetFieldZ { e: gen_cexpr(g, 1) },
+        9 if depth > 0 => CStmt::If {
             cond: gen_cexpr(g, 2),
-            t: vec![CStmt::Set { v: 1, e: gen_cexpr(g, 1) }],
-            e: vec![CStmt::Set { v: 3, e: gen_cexpr(g, 1) }],
+            t: (0..g.int(1u8..=2)).map(|_| gen_cstmt_depth(g, depth - 1)).collect(),
+            e: (0..g.int(1u8..=2)).map(|_| gen_cstmt_depth(g, depth - 1)).collect(),
         },
-        _ => CStmt::Loop {
+        10 if depth > 0 => CStmt::Loop {
             n: g.int(1u8..=4),
-            body: vec![CStmt::Set { v: 2, e: CExpr::Add { a: Box::new(CExpr::Var { v: 2 }), b: Box::new(CExpr::Var { v: 1 }) } }],
+            body: (0..g.int(1u8..=2)).map(|_| gen_cstmt_depth(g, depth - 1)).collect(),
         },
+        _ => CStmt::Set { v: g.int(0u8..=3), e: gen_cexpr(g, 3) },
     }
 }
 
 fn gen_comp(g: &mut Source) -> CompCase {
-    let types = std::array::from_fn(|_| match g.int(0u8..=3) {
-        0 => CTy::I8,
-        1 => CTy::U8,
-        2 => CTy::I16,
-        _ => CTy::U16,
+    let types = std::array::from_fn(|i| {
+        if i == 2 {
+            // One guaranteed 16-bit result type keeps the wide site (and
+            // the 8-bit-truncating ABI mutation) reachable.
+            match g.int(0u8..=1) {
+                0 => CTy::I16,
+                _ => CTy::U16,
+            }
+        } else {
+            match g.int(0u8..=3) {
+                0 => CTy::I8,
+                1 => CTy::U8,
+                2 => CTy::I16,
+                _ => CTy::U16,
+            }
+        }
     });
     let n = if g.bool_with(0.4) {
         *g.pick(&[1usize, 2, 3, 4, 6])
@@ -562,6 +607,122 @@ fn gen_comp(g: &mut Source) -> CompCase {
     CompCase { types, body }
 }
 
+/// Smaller replacements for one expression: operands replace binary
+/// nodes, shift counts drop to zero, negate/index collapse to their
+/// operand, comparisons to a constant.
+fn expr_shrink_candidates(e: &CExpr) -> Vec<CExpr> {
+    let mut out = Vec::new();
+    match e {
+        CExpr::Add { a, b } | CExpr::Sub { a, b } | CExpr::Mul { a, b }
+        | CExpr::And { a, b } | CExpr::Or { a, b } | CExpr::Xor { a, b }
+        | CExpr::Lt { a, b } => {
+            out.push((**a).clone());
+            out.push((**b).clone());
+            out.push(CExpr::Const { c: 0 });
+        }
+        CExpr::Shl { a, n } => {
+            out.push((**a).clone());
+            if *n != 0 {
+                out.push(CExpr::Shl { a: a.clone(), n: 0 });
+            }
+        }
+        CExpr::Rsh { a, n } => {
+            out.push((**a).clone());
+            if *n != 0 {
+                out.push(CExpr::Rsh { a: a.clone(), n: 0 });
+            }
+        }
+        CExpr::Neg { a } => out.push((**a).clone()),
+        CExpr::ArrayV { i } => {
+            out.push((**i).clone());
+            out.push(CExpr::Const { c: 0 });
+        }
+        CExpr::Var { .. } | CExpr::Const { .. } | CExpr::Array { .. }
+        | CExpr::FieldY | CExpr::FieldZ | CExpr::Deref => {}
+    }
+    out
+}
+
+/// Smaller replacements for one statement: expression rewrites plus
+/// branch/loop truncations. `try_visit` keeps the overall size strictly
+/// decreasing, so this list may over-approximate.
+fn stmt_shrink_candidates(s: &CStmt) -> Vec<CStmt> {
+    let mut out = Vec::new();
+    match s {
+        CStmt::Set { v, e } => {
+            out.push(CStmt::Set { v: *v, e: CExpr::Const { c: 0 } });
+            for c in expr_shrink_candidates(e) {
+                out.push(CStmt::Set { v: *v, e: c });
+            }
+        }
+        CStmt::Store { i, e } => {
+            out.push(CStmt::Store { i: *i, e: CExpr::Const { c: 0 } });
+            for c in expr_shrink_candidates(e) {
+                out.push(CStmt::Store { i: *i, e: c });
+            }
+        }
+        CStmt::StoreV { i, e } => {
+            out.push(CStmt::StoreV { i: CExpr::Const { c: 0 }, e: CExpr::Const { c: 0 } });
+            for c in expr_shrink_candidates(i) {
+                out.push(CStmt::StoreV { i: c, e: e.clone() });
+            }
+            for c in expr_shrink_candidates(e) {
+                out.push(CStmt::StoreV { i: i.clone(), e: c });
+            }
+        }
+        CStmt::StoreP { e } => {
+            out.push(CStmt::StoreP { e: CExpr::Const { c: 0 } });
+            for c in expr_shrink_candidates(e) {
+                out.push(CStmt::StoreP { e: c });
+            }
+        }
+        CStmt::SetFieldY { e } => {
+            out.push(CStmt::SetFieldY { e: CExpr::Const { c: 0 } });
+            for c in expr_shrink_candidates(e) {
+                out.push(CStmt::SetFieldY { e: c });
+            }
+        }
+        CStmt::SetFieldZ { e } => {
+            out.push(CStmt::SetFieldZ { e: CExpr::Const { c: 0 } });
+            for c in expr_shrink_candidates(e) {
+                out.push(CStmt::SetFieldZ { e: c });
+            }
+        }
+        CStmt::If { cond, t, e } => {
+            out.push(CStmt::Set { v: 1, e: cond.clone() });
+            out.push(CStmt::If { cond: CExpr::Const { c: 0 }, t: t.clone(), e: e.clone() });
+            if !t.is_empty() {
+                out.push(CStmt::If { cond: cond.clone(), t: vec![t[0].clone()], e: Vec::new() });
+            }
+            if !e.is_empty() {
+                out.push(CStmt::If { cond: cond.clone(), t: Vec::new(), e: vec![e[0].clone()] });
+            }
+            for k in 1..t.len() {
+                out.push(CStmt::If { cond: cond.clone(), t: t[..k].to_vec(), e: e.clone() });
+            }
+            for k in 1..e.len() {
+                out.push(CStmt::If { cond: cond.clone(), t: t.clone(), e: e[..k].to_vec() });
+            }
+            for c in expr_shrink_candidates(cond) {
+                out.push(CStmt::If { cond: c, t: t.clone(), e: e.clone() });
+            }
+        }
+        CStmt::Loop { n, body } => {
+            out.push(CStmt::Set { v: 2, e: CExpr::Const { c: 0 } });
+            if *n > 1 {
+                out.push(CStmt::Loop { n: 1, body: body.clone() });
+            }
+            if !body.is_empty() {
+                out.push(CStmt::Loop { n: *n, body: vec![body[0].clone()] });
+            }
+            for k in 1..body.len() {
+                out.push(CStmt::Loop { n: *n, body: body[..k].to_vec() });
+            }
+        }
+    }
+    out
+}
+
 fn shrink_comp(c: &CompCase, visitor: &mut dyn FnMut(CompCase) -> ControlFlow<()>) -> ControlFlow<()> {
     let try_visit = |cand: CompCase, visitor: &mut dyn FnMut(CompCase) -> ControlFlow<()>| -> ControlFlow<()> {
         if cand.size() < c.size() && cand.in_support() {
@@ -575,13 +736,11 @@ fn shrink_comp(c: &CompCase, visitor: &mut dyn FnMut(CompCase) -> ControlFlow<()
         try_visit(CompCase { types: c.types, body }, visitor)?;
     }
     for i in 0..c.body.len() {
-        let mut body = c.body.clone();
-        body[i] = match body[i].clone() {
-            CStmt::If { cond, .. } => CStmt::Set { v: 1, e: cond },
-            CStmt::Loop { .. } => CStmt::Set { v: 2, e: CExpr::Const { c: 0 } },
-            other => other,
-        };
-        try_visit(CompCase { types: c.types, body }, visitor)?;
+        for cand in stmt_shrink_candidates(&c.body[i]) {
+            let mut body = c.body.clone();
+            body[i] = cand;
+            try_visit(CompCase { types: c.types, body }, visitor)?;
+        }
     }
     ControlFlow::Continue(())
 }
@@ -596,6 +755,7 @@ fn mutate_comp(c: &CompCase, g: &mut Source) -> CompCase {
     m.body[i] = match m.body[i].clone() {
         CStmt::Set { v, .. } => CStmt::Set { v, e: gen_cexpr(g, 1) },
         CStmt::Store { i, .. } => CStmt::Store { i, e: gen_cexpr(g, 1) },
+        CStmt::StoreV { i, .. } => CStmt::StoreV { i, e: gen_cexpr(g, 1) },
         CStmt::StoreP { .. } => CStmt::StoreP { e: gen_cexpr(g, 1) },
         CStmt::SetFieldY { .. } => CStmt::SetFieldY { e: gen_cexpr(g, 1) },
         CStmt::SetFieldZ { .. } => CStmt::SetFieldZ { e: gen_cexpr(g, 1) },
@@ -609,18 +769,23 @@ pub fn comp_gen() -> impl ephyra::Gen<Value = CompCase> {
     gen_comp.with_shrink(shrink_comp).with_mutate(mutate_comp).boxed()
 }
 
-/// Scheduler/process/pipe slice case (A2-1137, ROCK-P2b `#10`): a
-/// sequence of spawn/wait/pipe/write/read/close ops for the pure-Rust
-/// scheduler state machine (`src/sched.rs`). FDs 3..=7 are the logical
-/// process table; pipes are created in pairs (read, write). The model
-/// covers exit codes, pipe capacity/fill, EAGAIN on non-blocking ends,
-/// EOF after the last write end closes, and closed-fd errors.
+/// Scheduler/process/pipe slice case (A2-1137, deepened by A2-1143,
+/// ROCK-P2b `#10`): a sequence of spawn/wait/wait-any/pipe/dup/write/
+/// read/close ops for the pure-Rust scheduler state machine
+/// (`src/sched.rs`). FDs 3..=7 are the logical process table; pipes are
+/// created in pairs (read, write) and `dup` shares an end, so the model
+/// covers exit codes (including wait-any reaping), pipe capacity/fill,
+/// EAGAIN on non-blocking ends, EOF after the last write ref closes,
+/// EPIPE after the last read ref closes, fd refcounts and closed-fd
+/// errors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum SchedOp {
     Spawn { child: u8, code: u8 },
     Wait { child: u8 },
+    WaitAny,
     Pipe { cap: u8 },
+    Dup { fd: u8 },
     Write { fd: u8, byte: u8, nb: bool },
     Read { fd: u8, nb: bool },
     Close { fd: u8 },
@@ -640,7 +805,9 @@ impl SchedCase {
             && self.ops.iter().all(|op| match op {
                 SchedOp::Spawn { child, .. } | SchedOp::Wait { child } => *child <= SCHED_MAX_CHILD,
                 SchedOp::Pipe { cap } => (1..=8).contains(cap),
-                SchedOp::Write { fd, .. } | SchedOp::Read { fd, .. } | SchedOp::Close { fd } => *fd <= 7,
+                SchedOp::Dup { fd } | SchedOp::Write { fd, .. }
+                | SchedOp::Read { fd, .. } | SchedOp::Close { fd } => *fd <= 7,
+                SchedOp::WaitAny => true,
             })
     }
     pub fn size(&self) -> u64 {
@@ -648,7 +815,9 @@ impl SchedCase {
             match op {
                 SchedOp::Spawn { child, code } => 8 + *child as u64 + *code as u64,
                 SchedOp::Wait { child } => 4 + *child as u64,
+                SchedOp::WaitAny => 1,
                 SchedOp::Pipe { cap } => 2 + *cap as u64,
+                SchedOp::Dup { fd } => 2 + *fd as u64,
                 SchedOp::Write { byte, nb, .. } => 3 + *byte as u64 + u64::from(*nb),
                 SchedOp::Read { nb, .. } => 2 + u64::from(*nb),
                 SchedOp::Close { fd } => 1 + *fd as u64,
@@ -660,12 +829,14 @@ impl SchedCase {
 
 fn gen_sched_op(g: &mut Source) -> SchedOp {
     let fd = *g.pick(&[3u8, 4, 5, 6, 7]);
-    match g.int(0u8..=5) {
+    match g.int(0u8..=7) {
         0 => SchedOp::Spawn { child: g.int(0u8..=SCHED_MAX_CHILD), code: g.int(0u8..=3) },
         1 => SchedOp::Wait { child: g.int(0u8..=SCHED_MAX_CHILD) },
-        2 => SchedOp::Pipe { cap: *g.pick(&[1u8, 2, 3, 4, 8]) },
-        3 => SchedOp::Write { fd, byte: g.int(0u8..=255), nb: g.bool() },
-        4 => SchedOp::Read { fd, nb: g.bool() },
+        2 => SchedOp::WaitAny,
+        3 => SchedOp::Pipe { cap: *g.pick(&[1u8, 2, 3, 4, 8]) },
+        4 => SchedOp::Dup { fd },
+        5 => SchedOp::Write { fd, byte: g.int(0u8..=255), nb: g.bool() },
+        6 => SchedOp::Read { fd, nb: g.bool() },
         _ => SchedOp::Close { fd },
     }
 }
@@ -696,7 +867,9 @@ fn shrink_sched(c: &SchedCase, visitor: &mut dyn FnMut(SchedCase) -> ControlFlow
         v.ops[i] = match v.ops[i] {
             SchedOp::Spawn { child, .. } => SchedOp::Spawn { child, code: 0 },
             SchedOp::Wait { child: _ } => SchedOp::Wait { child: 0 },
+            SchedOp::WaitAny => SchedOp::WaitAny,
             SchedOp::Pipe { .. } => SchedOp::Pipe { cap: 1 },
+            SchedOp::Dup { fd } => SchedOp::Dup { fd },
             SchedOp::Write { fd, .. } => SchedOp::Write { fd, byte: 0, nb: false },
             SchedOp::Read { fd, .. } => SchedOp::Read { fd, nb: false },
             SchedOp::Close { fd } => SchedOp::Close { fd },
@@ -715,7 +888,9 @@ fn mutate_sched(c: &SchedCase, g: &mut Source) -> SchedCase {
     m.ops[i] = match m.ops[i] {
         SchedOp::Spawn { child, .. } => SchedOp::Spawn { child, code: g.int(0u8..=3) },
         SchedOp::Wait { child } => SchedOp::Wait { child: g.int(0u8..=SCHED_MAX_CHILD).min(child) },
+        SchedOp::WaitAny => SchedOp::WaitAny,
         SchedOp::Pipe { .. } => SchedOp::Pipe { cap: *g.pick(&[1u8, 2, 8]) },
+        SchedOp::Dup { fd } => SchedOp::Dup { fd },
         SchedOp::Write { fd, .. } => SchedOp::Write { fd, byte: g.int(0u8..=255), nb: g.bool() },
         SchedOp::Read { fd, .. } => SchedOp::Read { fd, nb: g.bool() },
         SchedOp::Close { fd } => SchedOp::Close { fd },
@@ -2952,6 +3127,14 @@ pub struct Zx02Plan {
     pub end: Zx02End,
 }
 
+/// Encoded length of a plan's token stream (EOS end), i.e. the byte
+/// length `apply_end` bounds `Truncate`/`Flip` against.
+fn zx02_encoded_len(plan: &Zx02Plan) -> usize {
+    crate::zx02::emit(&Zx02Plan { toks: plan.toks.clone(), end: Zx02End::Eos })
+        .map(|s| s.len())
+        .unwrap_or(0)
+}
+
 impl Zx02Plan {
     pub fn in_support(&self) -> bool {
         if self.toks.is_empty() || self.toks.len() > 16 {
@@ -2984,10 +3167,21 @@ impl Zx02Plan {
             }
             prev = Some(kind);
         }
+        // A2-1143: the corrupt ends are only in support when they land
+        // inside the encoded stream, exactly as `apply_end` requires
+        // (`Truncate(k)` drops the last k bytes, `Flip` patches a byte).
+        // Without this the generator can hand `run_zx02` a plan it
+        // rejects (`truncate beyond stream` / `flip out of range`).
         match self.end {
             Zx02End::Eos => true,
-            Zx02End::Truncate(k) => k >= 1 && k <= 16,
-            Zx02End::Flip { index, bit } => index <= 64 && bit <= 7,
+            Zx02End::Truncate(k) => {
+                let len = zx02_encoded_len(self);
+                k >= 1 && (k as usize) < len
+            }
+            Zx02End::Flip { index, bit } => {
+                let len = zx02_encoded_len(self);
+                (index as usize) < len && bit <= 7
+            }
         }
     }
 
@@ -3073,10 +3267,14 @@ fn gen_zx02(g: &mut Source) -> Zx02Plan {
 
     // Choose the end after emitting, so truncate/flip always land in range.
     let draft = Zx02Plan { toks, end: Zx02End::Eos };
-    let stream_len = crate::zx02::emit(&draft).map(|s| s.len()).unwrap_or(1);
+    let stream_len = zx02_encoded_len(&draft).max(1);
     let end = match g.int(0u8..=9) {
         0..=6 => Zx02End::Eos,
-        7 => Zx02End::Truncate(g.int(1..=stream_len.min(4) as u16)),
+        // `apply_end` rejects `k >= stream_len`; only 1..=stream_len-1
+        // is representable (A2-1143).
+        7 if stream_len >= 2 => {
+            Zx02End::Truncate(g.int(1..=(stream_len - 1).min(4) as u16))
+        }
         8 => Zx02End::Flip {
             index: g.int(0..stream_len.min(48) as u16),
             bit: g.int(0u8..=7),

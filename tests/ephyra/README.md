@@ -282,6 +282,17 @@ IRQ-window classes for slices that actually deliver interrupts.
 `ssc` is a pure model transcribed from the same A2-1114 tree, so it has no
 blob to pin; its A2-1127 0026 contract is already the qualified one.
 
+### A2-1143 regression note (zx02)
+
+The A2-1143 `campaign --cases 100` runs at seeds `0xA21110/0xA21111`
+exposed a latent zx02 generator bug: `Truncate(k)` could be drawn as
+`k == stream_len`, which `apply_end` rejects (`truncate beyond stream`),
+and `in_support` did not bound the corrupt ends. The generator now draws
+`1..=stream_len-1` (only when the stream has >= 2 bytes) and
+`in_support` accepts `Truncate`/`Flip` only inside the encoded stream
+(6 `zx02_slice` tests still pass; the slice went 176 passed / 0 failed at
+those seeds).
+
 ## CI (ci v3, A2-1140)
 
 The repo-root `.ci.yml` is the pipeline (ci v3 on
@@ -314,20 +325,32 @@ untouched. Run it under `ulimit -v 4194304`.
 
 ## A2-1137 deepening (peer-review #4 gate 4)
 
-- **`comp` (#6)**: new typed-C AST slice (`src/comp.rs`, `compcase`/
-  `compreplay`): generated i8/u8/i16/u16 statements with branches,
-  bounded loops, a `u8 a[4]` array, a struct and a pointer, executed by
-  the Rust interpreter, host gcc `-O1` and LLVM-MOS `mos-sim-clang -Os`
-  under `mos-sim`. The mutation builds the target with
-  `-DA2COMP_MUTATE` (16-bit `A2ADD` truncated through `uint8_t`) and must
-  diverge (`comp:abi_mutation`); the slice caps its campaign budget at 4
-  cases/seed because each case is a real compile+run.
-- **`sched` (#10)**: new pure-Rust spawn/wait/pipe state machine
-  (`src/sched.rs`, `schedcase`/`schedreplay`) checked by an independent
-  oracle: exit codes, pipe FIFO/capacity, `EAGAIN` on full/empty
-  `O_NONBLOCK` ends, EOF after the last write end closes, EBADF/ECHILD/
-  EMFILE. Three deliberate model bugs (full-pipe overwrite, EOF as
-  EAGAIN, `wait` code+1) are the mutation control.
+- **`comp` (#6)**: typed-C AST slice (`src/comp.rs`, `compcase`/
+  `compreplay`), deepened by A2-1143: generated i8/u8/i16/u16 statements
+  with branches, nested bounded loops, a `u8 a[4]` array, a struct and a
+  pointer; expressions cover add/sub/mul, bitwise and/or/xor, left and
+  logical-right shifts, negate, unsigned compare and constant/variable
+  indexing. Every op casts through `uint16_t` (32-bit for the left
+  shift) before the result cast, so the clean macros are UB-free on both
+  host gcc `-O1` and LLVM-MOS `mos-sim-clang -Os` under `mos-sim`, and
+  the Rust interpreter mirrors them node for node. `-DA2COMP_MUTATE`
+  truncates every wide op through `uint8_t` (`comp:abi_mutation`); the
+  generator guarantees a 16-bit `v2` wide site, the shrinker now
+  rewrites expressions and branch/loop bodies, and the slice caps its
+  campaign budget at 4 cases/seed because each case is a real
+  compile+run.
+- **`sched` (#10)**: pure-Rust spawn/wait/wait-any/pipe/dup state machine
+  (`src/sched.rs`, `schedcase`/`schedreplay`), deepened by A2-1143,
+  checked by an independent oracle: exit codes (including wait-any
+  reaping in slot order and exact wait values), pipe FIFO/capacity,
+  `EAGAIN` on full/empty `O_NONBLOCK` ends, EOF after the last write
+  reference closes, `EPIPE` after the last read reference closes, `dup`
+  refcounts, and EBADF/ECHILD/EMFILE. Six deliberate model bugs are the
+  mutation control: full-pipe overwrite (`sched:eagain`), EOF as EAGAIN
+  (`sched:eof`), `wait` code+1 (`sched:exit_code`, only observable now
+  that wait values are part of the contract), a buffered write with no
+  readers (`sched:epipe`), a blocking empty non-blocking read
+  (`sched:eagain`) and a `dup` that forgets its refcount.
 - **`vfs` (#9)**: `VfsCase` gains `sync: per_op|buffered` + `barrier` +
   `tmpfs`. Buffered dirty blocks are flushed only at the barrier, so an
   abrupt crash keeps exactly the barrier prefix (the mutation drops the

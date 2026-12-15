@@ -14,6 +14,7 @@
 
 use crate::case::{
     BASE_SHA, B1Case, B1cCase, CardState, CopyCase, DiffCase, Direction, DoasCase, DUT_SHA, DUT_TREE, EPHYRA_REV, KstatCase, KstatMaskCase, NetCase, OpKind,
+    CExpr, CStmt,
     CompCase, PerfCase, PkgCase, ProcCase, RamworksCase, RunlevelCase, SchedCase, SscCase, Seg, VfsCase, VfsKind, Zx02End, Zx02Plan, Zx02Tok, b1_edge_gen, b1_gen, b1c_gen, copy_edge_gen, copy_gen, diff_gen, doas_gen, kstat_gen, kstat_mask_gen, net_gen, perf_gen, pkg_gen, comp_gen, ramworks_gen, runlevel_gen, sched_gen, ssc_gen, zx02_gen,
     proc_gen, vfs_gen,
 };
@@ -150,6 +151,88 @@ struct Acc {
     cycles: CycleStats,
     has_cycles: bool,
     coverage: BTreeSet<String>,
+}
+
+/// A2-1143: which typed-C features a `comp` case exercises (manifest
+/// coverage only).
+fn comp_features(c: &CompCase) -> Vec<&'static str> {
+    fn ex(e: &CExpr, out: &mut Vec<&'static str>) {
+        match e {
+            CExpr::Mul { a, b } => {
+                out.push("mul");
+                ex(a, out);
+                ex(b, out);
+            }
+            CExpr::And { a, b } | CExpr::Or { a, b } | CExpr::Xor { a, b } => {
+                out.push("bitwise");
+                ex(a, out);
+                ex(b, out);
+            }
+            CExpr::Rsh { a, .. } => {
+                out.push("rsh");
+                ex(a, out);
+            }
+            CExpr::Shl { a, .. } => {
+                out.push("shl");
+                ex(a, out);
+            }
+            CExpr::Neg { a } => {
+                out.push("neg");
+                ex(a, out);
+            }
+            CExpr::Lt { a, b } => {
+                out.push("cmp");
+                ex(a, out);
+                ex(b, out);
+            }
+            CExpr::ArrayV { i } => {
+                out.push("index_v");
+                ex(i, out);
+            }
+            CExpr::Add { a, b } | CExpr::Sub { a, b } => {
+                ex(a, out);
+                ex(b, out);
+            }
+            _ => {}
+        }
+    }
+    fn st(s: &CStmt, out: &mut Vec<&'static str>) {
+        match s {
+            CStmt::Set { e, .. }
+            | CStmt::Store { e, .. }
+            | CStmt::StoreP { e }
+            | CStmt::SetFieldY { e }
+            | CStmt::SetFieldZ { e } => ex(e, out),
+            CStmt::StoreV { i, e } => {
+                out.push("store_v");
+                ex(i, out);
+                ex(e, out);
+            }
+            CStmt::If { cond, t, e } => {
+                out.push("if");
+                ex(cond, out);
+                for s in t {
+                    st(s, out);
+                }
+                for s in e {
+                    st(s, out);
+                }
+            }
+            CStmt::Loop { body, .. } => {
+                out.push("loop");
+                for s in body {
+                    st(s, out);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for s in &c.body {
+        st(s, &mut out);
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 fn len_bucket(len: u64) -> String {
@@ -1641,6 +1724,9 @@ fn run_comp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
             }
             a.coverage.insert(len_bucket(case.body.len() as u64));
             a.coverage.insert(if case.has_wide_op() { "wide_op".into() } else { "narrow".into() });
+            for f in comp_features(&case) {
+                a.coverage.insert(format!("feat_{f}"));
+            }
             match crate::comp::run_comp(&case, false) {
                 Ok(r) => {
                     if r.passed { a.passed += 1 } else { a.failed += 1 }
@@ -1691,6 +1777,8 @@ fn run_sched_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
             a.coverage.insert(len_bucket(case.ops.len() as u64));
             a.coverage.insert(if case.ops.iter().any(|o| matches!(o, crate::case::SchedOp::Spawn { .. })) { "spawn".into() } else { "no_spawn".into() });
             a.coverage.insert(if case.ops.iter().any(|o| matches!(o, crate::case::SchedOp::Pipe { .. })) { "pipe".into() } else { "no_pipe".into() });
+            a.coverage.insert(if case.ops.iter().any(|o| matches!(o, crate::case::SchedOp::Dup { .. })) { "dup".into() } else { "no_dup".into() });
+            a.coverage.insert(if case.ops.iter().any(|o| matches!(o, crate::case::SchedOp::WaitAny)) { "waitany".into() } else { "no_waitany".into() });
             a.coverage.insert(if case.ops.iter().any(|o| matches!(o, crate::case::SchedOp::Write { nb: true, .. } | crate::case::SchedOp::Read { nb: true, .. })) { "nonblock".into() } else { "blocking".into() });
             match crate::sched::run_sched(&case, false) {
                 Ok(r) => {
@@ -1713,11 +1801,15 @@ fn run_sched_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
             ops: vec![
                 crate::case::SchedOp::Spawn { child: 0, code: 7 },
                 crate::case::SchedOp::Wait { child: 0 },
+                crate::case::SchedOp::WaitAny,
                 crate::case::SchedOp::Pipe { cap: 1 },
                 crate::case::SchedOp::Write { fd: 4, byte: 1, nb: false },
                 crate::case::SchedOp::Write { fd: 4, byte: 2, nb: true },
-                crate::case::SchedOp::Close { fd: 4 },
+                crate::case::SchedOp::Dup { fd: 4 },
+                crate::case::SchedOp::Close { fd: 5 },
                 crate::case::SchedOp::Read { fd: 3, nb: false },
+                crate::case::SchedOp::Close { fd: 3 },
+                crate::case::SchedOp::Write { fd: 4, byte: 9, nb: false },
                 crate::case::SchedOp::Read { fd: 3, nb: true },
             ],
         };

@@ -43,6 +43,9 @@ fn wrap(ty: CTy, v: i32) -> i32 {
     ty.wrap(v)
 }
 
+/// Mirror of the generated C macros exactly: every arithmetic node casts
+/// its operands to `uint16_t` (defined wrap, no signed overflow), applies
+/// the op in 16-bit space and casts the result back to the node's type.
 fn eval(types: &[CTy; 4], vm: &mut Vm, e: &CExpr, ty: CTy) -> i32 {
     let v = match e {
         CExpr::Var { v } => vm.vars[*v as usize],
@@ -50,18 +53,55 @@ fn eval(types: &[CTy; 4], vm: &mut Vm, e: &CExpr, ty: CTy) -> i32 {
         CExpr::Add { a, b } => {
             let x = eval(types, vm, a, ty);
             let y = eval(types, vm, b, ty);
-            wrap(ty, x + y)
+            wrap(ty, (x as u16).wrapping_add(y as u16) as i32)
         }
         CExpr::Sub { a, b } => {
             let x = eval(types, vm, a, ty);
             let y = eval(types, vm, b, ty);
-            wrap(ty, x - y)
+            wrap(ty, (x as u16).wrapping_sub(y as u16) as i32)
+        }
+        CExpr::Mul { a, b } => {
+            let x = eval(types, vm, a, ty) as u16 as u32;
+            let y = eval(types, vm, b, ty) as u16 as u32;
+            wrap(ty, (x.wrapping_mul(y) & 0xFFFF) as i32)
+        }
+        CExpr::And { a, b } => {
+            let x = eval(types, vm, a, ty) as u16;
+            let y = eval(types, vm, b, ty) as u16;
+            wrap(ty, (x & y) as i32)
+        }
+        CExpr::Or { a, b } => {
+            let x = eval(types, vm, a, ty) as u16;
+            let y = eval(types, vm, b, ty) as u16;
+            wrap(ty, (x | y) as i32)
+        }
+        CExpr::Xor { a, b } => {
+            let x = eval(types, vm, a, ty) as u16;
+            let y = eval(types, vm, b, ty) as u16;
+            wrap(ty, (x ^ y) as i32)
         }
         CExpr::Shl { a, n } => {
-            let x = eval(types, vm, a, ty);
-            wrap(ty, x << n)
+            let x = eval(types, vm, a, ty) as u16 as u32;
+            wrap(ty, ((x << n) & 0xFFFF) as i32)
+        }
+        CExpr::Rsh { a, n } => {
+            let x = eval(types, vm, a, ty) as u16;
+            wrap(ty, (x >> n) as i32)
+        }
+        CExpr::Neg { a } => {
+            let x = eval(types, vm, a, ty) as u16;
+            wrap(ty, 0u16.wrapping_sub(x) as i32)
+        }
+        CExpr::Lt { a, b } => {
+            let x = eval(types, vm, a, CTy::U16) as u16;
+            let y = eval(types, vm, b, CTy::U16) as u16;
+            i32::from(x < y)
         }
         CExpr::Array { i } => vm.a[*i as usize] as i32,
+        CExpr::ArrayV { i } => {
+            let idx = eval(types, vm, i, CTy::U16) as u16;
+            vm.a[(idx & 3) as usize] as i32
+        }
         CExpr::FieldY => vm.y as i32,
         CExpr::FieldZ => vm.z as i32,
         CExpr::Deref => vm.a[1] as i32,
@@ -84,6 +124,10 @@ fn run_stmt(types: &[CTy; 4], vm: &mut Vm, s: &CStmt) {
             vm.vars[*v as usize] = wrap(ty, eval(types, vm, e, ty));
         }
         CStmt::Store { i, e } => vm.a[*i as usize] = eval(types, vm, e, CTy::U8) as u8,
+        CStmt::StoreV { i, e } => {
+            let idx = eval(types, vm, i, CTy::U16) as u16;
+            vm.a[(idx & 3) as usize] = eval(types, vm, e, CTy::U8) as u8;
+        }
         CStmt::StoreP { e } => vm.a[1] = eval(types, vm, e, CTy::U8) as u8,
         CStmt::SetFieldY { e } => vm.y = eval(types, vm, e, CTy::I16) as i16,
         CStmt::SetFieldZ { e } => vm.z = eval(types, vm, e, CTy::U8) as u8,
@@ -138,8 +182,16 @@ fn expr_c(e: &CExpr, ty: &str) -> String {
         CExpr::Const { c } => format!("({ty})({c})"),
         CExpr::Add { a, b } => format!("A2ADD({ty},{},{})", expr_c(a, ty), expr_c(b, ty)),
         CExpr::Sub { a, b } => format!("A2SUB({ty},{},{})", expr_c(a, ty), expr_c(b, ty)),
-        CExpr::Shl { a, n } => format!("(({ty})(({}) << {n}))", expr_c(a, ty)),
+        CExpr::Mul { a, b } => format!("A2MUL({ty},{},{})", expr_c(a, ty), expr_c(b, ty)),
+        CExpr::And { a, b } => format!("A2AND({ty},{},{})", expr_c(a, ty), expr_c(b, ty)),
+        CExpr::Or { a, b } => format!("A2OR({ty},{},{})", expr_c(a, ty), expr_c(b, ty)),
+        CExpr::Xor { a, b } => format!("A2XOR({ty},{},{})", expr_c(a, ty), expr_c(b, ty)),
+        CExpr::Shl { a, n } => format!("A2SHL({ty},{},{n})", expr_c(a, ty)),
+        CExpr::Rsh { a, n } => format!("A2RSH({ty},{},{n})", expr_c(a, ty)),
+        CExpr::Neg { a } => format!("A2NEG({ty},{})", expr_c(a, ty)),
+        CExpr::Lt { a, b } => format!("A2LT({},{})", expr_c(a, "uint16_t"), expr_c(b, "uint16_t")),
         CExpr::Array { i } => format!("a[{i}]"),
+        CExpr::ArrayV { i } => format!("a[A2IDX({})]", expr_c(i, "uint16_t")),
         CExpr::FieldY => "s.y".into(),
         CExpr::FieldZ => "s.z".into(),
         CExpr::Deref => "(*p)".into(),
@@ -154,6 +206,7 @@ fn stmt_c(s: &CStmt, ind: &str, out: &mut String) {
             out.push_str(&format!("{ind}v{v} = ({});\n", expr_c(e, &format!("T{v}"))));
         }
         CStmt::Store { i, e } => out.push_str(&format!("{ind}a[{i}] = (uint8_t)({});\n", expr_c(e, "uint8_t"))),
+        CStmt::StoreV { i, e } => out.push_str(&format!("{ind}a[A2IDX({})] = (uint8_t)({});\n", expr_c(i, "uint16_t"), expr_c(e, "uint8_t"))),
         CStmt::StoreP { e } => out.push_str(&format!("{ind}(*p) = (uint8_t)({});\n", expr_c(e, "uint8_t"))),
         CStmt::SetFieldY { e } => out.push_str(&format!("{ind}s.y = (int16_t)({});\n", expr_c(e, "int16_t"))),
         CStmt::SetFieldZ { e } => out.push_str(&format!("{ind}s.z = (uint8_t)({});\n", expr_c(e, "uint8_t"))),
@@ -182,13 +235,33 @@ fn stmt_c(s: &CStmt, ind: &str, out: &mut String) {
 pub fn source(case: &CompCase) -> String {
     let mut s = String::new();
     s.push_str("#include <stdio.h>\n#include <stdint.h>\n");
+    s.push_str("/* Every op is defined: operands go through uint16_t (and\n");
+    s.push_str("   32 bits for the left shift) before the result is cast back,\n");
+    s.push_str("   so no signed overflow or over-wide shift is UB. */\n");
     s.push_str("#ifdef A2COMP_MUTATE\n");
-    s.push_str("#define A2ADD(t,a,b) ((t)((uint8_t)((a) + (b))))\n");
-    s.push_str("#define A2SUB(t,a,b) ((t)((uint8_t)((a) - (b))))\n");
+    s.push_str("/* Negative control: the same ops truncate through uint8_t. */\n");
+    s.push_str("#define A2ADD(t,a,b) ((t)((uint8_t)((uint16_t)(a) + (uint16_t)(b))))\n");
+    s.push_str("#define A2SUB(t,a,b) ((t)((uint8_t)((uint16_t)(a) - (uint16_t)(b))))\n");
+    s.push_str("#define A2MUL(t,a,b) ((t)((uint8_t)((uint16_t)(a) * (uint16_t)(b))))\n");
+    s.push_str("#define A2AND(t,a,b) ((t)((uint8_t)((uint16_t)(a) & (uint16_t)(b))))\n");
+    s.push_str("#define A2OR(t,a,b) ((t)((uint8_t)((uint16_t)(a) | (uint16_t)(b))))\n");
+    s.push_str("#define A2XOR(t,a,b) ((t)((uint8_t)((uint16_t)(a) ^ (uint16_t)(b))))\n");
+    s.push_str("#define A2SHL(t,a,n) ((t)((uint8_t)((uint32_t)(uint16_t)(a) << (n))))\n");
+    s.push_str("#define A2RSH(t,a,n) ((t)((uint8_t)((uint16_t)(a) >> (n))))\n");
+    s.push_str("#define A2NEG(t,a) ((t)((uint8_t)(0u - (uint16_t)(a))))\n");
     s.push_str("#else\n");
-    s.push_str("#define A2ADD(t,a,b) ((t)((t)(a) + (t)(b)))\n");
-    s.push_str("#define A2SUB(t,a,b) ((t)((t)(a) - (t)(b)))\n");
+    s.push_str("#define A2ADD(t,a,b) ((t)((uint16_t)(a) + (uint16_t)(b)))\n");
+    s.push_str("#define A2SUB(t,a,b) ((t)((uint16_t)(a) - (uint16_t)(b)))\n");
+    s.push_str("#define A2MUL(t,a,b) ((t)((uint16_t)((uint16_t)(a) * (uint16_t)(b))))\n");
+    s.push_str("#define A2AND(t,a,b) ((t)((uint16_t)(a) & (uint16_t)(b)))\n");
+    s.push_str("#define A2OR(t,a,b) ((t)((uint16_t)(a) | (uint16_t)(b)))\n");
+    s.push_str("#define A2XOR(t,a,b) ((t)((uint16_t)(a) ^ (uint16_t)(b)))\n");
+    s.push_str("#define A2SHL(t,a,n) ((t)((uint32_t)(uint16_t)(a) << (n)))\n");
+    s.push_str("#define A2RSH(t,a,n) ((t)((uint16_t)(a) >> (n)))\n");
+    s.push_str("#define A2NEG(t,a) ((t)(0u - (uint16_t)(a)))\n");
     s.push_str("#endif\n");
+    s.push_str("#define A2LT(a,b) ((uint16_t)((uint16_t)(a) < (uint16_t)(b)))\n");
+    s.push_str("#define A2IDX(v) ((uint16_t)(v) & 3u)\n");
     s.push_str("typedef struct { int16_t y; uint8_t z; } S;\n");
     s.push_str("int main(void) {\n");
     for i in 0..4 {
