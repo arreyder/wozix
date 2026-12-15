@@ -443,6 +443,14 @@ $(QOL_BINS): $(BIN)/maux-llvm/%.bin: apps/maux/%.c $(MAUX_APP_HDRS) $(MAUX_SDK)/
 	@mkdir -p $(@D)
 	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
 
+# A2-1076: pkg grew remote-repo support (HTTP fetch, repo config, tracked
+# installs). The cold paths carry PKG_LC (.lc.text) into the Language Card
+# overlay like msh/awk; main-RAM text alone exceeds the $BE00 budget.
+$(BIN)/maux-llvm/pkg.bin: apps/maux/pkg.c $(MAUX_APP_HDRS) $(MAUX_NETD_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0-lc.o sdk/maux/llvm-mos/link-lc.ld $(MAUX_LLVM) scripts/lc-build-id.py
+	@mkdir -p $(@D)
+	bid=$$($(MAUX_LC_BID) --flags "MAUX_LC=1 -mcpu=mos65c02 -Oz -DPKG_USE_LC"); \
+	MAUX_LC=1 $(MAUX_LLVM) -Oz -DPKG_USE_LC -Wl,--defsym=__maux_lc_build_id=0x$$bid -Wl,-Map=$(@:.bin=.map) -o $@ $<
+
 $(BIN)/maux-llvm/%.bin: apps/maux/%.c $(MAUX_APP_HDRS) $(MAUX_NETD_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Os -Wl,-Map=$(@:.bin=.map) -o $@ $<
