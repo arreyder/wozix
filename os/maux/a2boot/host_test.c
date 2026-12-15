@@ -221,8 +221,9 @@ static void test_check(void)
     CHECK(!OK(0x2000, 0, 0x2000, 1), "empty segment");
     CHECK(!OK(0x2000, 0x100, 0x2100, 1), "entry past the segment");
     CHECK(!OK(0x2000, 0x100, 0x1FFF, 1), "entry before it");
-    CHECK(OK(0x2000, 0x100, 0x2000, 62), "bank 62 of 64");
-    CHECK(!OK(0x2000, 0x100, 0x2000, 63), "the parking bank");
+    CHECK(OK(0x2000, 0x100, 0x2000, 61), "bank 61 of 64");
+    CHECK(!OK(0x2000, 0x100, 0x2000, 62), "the parking bank");
+    CHECK(!OK(0x2000, 0x100, 0x2000, 63), "the VFS bank, top of RAM");
     CHECK(!OK(0x2000, 0x100, 0x2000, 64), "no such bank");
     header(h, 0x2000, 0x100, 0x2000, 0);
     CHECK(a2k_check(h, 1, 200, 1) == MX_EBADK, "one bank: no aux segments");
@@ -277,13 +278,15 @@ static void test_banks(void)
 {
     u8 h[512];
 
-    CHECK(A2K_VFS_BANK(64) == 62 && A2K_TMPFS_BANK(64) == 61,
-          "64 banks: VFS 62, tmpfs 61");
-    CHECK(A2K_VFS_BANK(16) == 14 && A2K_TMPFS_BANK(16) == 13, "16 banks");
-    CHECK(A2K_VFS_BANK(8) == 6 && A2K_TMPFS_BANK(8) == 5, "8 banks");
-    CHECK(A2K_VFS_BANK(4) == 2 && A2K_TMPFS_BANK(4) == 0,
-          "4 banks: VFS 2, no tmpfs");
-    CHECK(A2K_VFS_BANK(6) == 4 && A2K_TMPFS_BANK(6) == 0,
+    CHECK(A2K_VFS_BANK(64) == 63 && A2K_TMPFS_BANK(64) == 61 &&
+          A2K_PARK_BANK(64) == 62, "64 banks: VFS 63, tmpfs 61, park 62");
+    CHECK(A2K_VFS_BANK(16) == 15 && A2K_TMPFS_BANK(16) == 13 &&
+          A2K_PARK_BANK(16) == 14, "16 banks");
+    CHECK(A2K_VFS_BANK(8) == 7 && A2K_TMPFS_BANK(8) == 5 &&
+          A2K_PARK_BANK(8) == 6, "8 banks");
+    CHECK(A2K_VFS_BANK(4) == 3 && A2K_TMPFS_BANK(4) == 0 &&
+          A2K_PARK_BANK(4) == 2, "4 banks: VFS 3, no tmpfs, park 2");
+    CHECK(A2K_VFS_BANK(6) == 5 && A2K_TMPFS_BANK(6) == 0,
           "6 banks: no tmpfs");
 
     header(h, 0x2000, 0x100, 0x2000, 0);
@@ -303,23 +306,17 @@ static void test_banks(void)
     CHECK(a2k_check(h, 64, 200, 1) == MX_EBADK, "v3 code 3");
     h[33] = 0;
     CHECK(a2k_check(h, 64, 200, 1) == MX_EBADK, "v3 code 0");
-    header(h, 0x2000, 0x100, 0x2000, 62);
+    header(h, 0x2000, 0x100, 0x2000, 61);
     h[4] = 2;                               /* version 2 keeps literal banks */
-    CHECK(a2k_check(h, 64, 200, 1) == MX_OK, "v2 literal bank 62");
+    CHECK(a2k_check(h, 64, 200, 1) == MX_OK, "v2 literal bank 61");
+    header(h, 0x2000, 0x100, 0x2000, 63);
+    h[4] = 2;
+    CHECK(a2k_check(h, 64, 200, 1) == MX_EBADK, "v2 literal bank 63");
+    header(h, 0x2000, 0x100, 0x2000, 62);
     h[4] = A2K_VERSION;
     CHECK(a2k_check(h, 64, 200, 1) == MX_EBADK, "v3 code 62");
-    /* the tmpfs is last: a version-3 image may not put an aux segment after it */
-    header(h, 0x2000, 0x100, 0x2000, 0);
-    h[4] = A2K_VERSION;
-    h[5] = 3;
-    h[24] = A2K_AUX;
-    h[25] = A2K_AUX_TMPFS;
-    h[32] = A2K_AUX;
-    h[33] = A2K_AUX_VFS;
-    put16(h + 32 + 2, 0x4000);
-    put16(h + 32 + 4, 0x100);
-    CHECK(a2k_check(h, 4, 300, 1) == MX_EBADK, "tmpfs before the VFS");
-    CHECK(a2k_check(h, 64, 300, 1) == MX_OK, "tmpfs order is fine with room");
+    /* the tmpfs is last: a2boot_image.py rejects any segment after it, so
+     * the loader only ever sees a tmpfs it can stop at */
 }
 
 /* Version 3 loading into a private volume.  zone[k] = k+1 maps file sector
@@ -369,19 +366,19 @@ static void test_top_load(void)
     CHECK(a2k_check(h, 8, 4, 1) == MX_OK, "v3 header checks");
     memset(aux, 0, sizeof aux);
     CHECK(a2k_load(&f, 8, &entry, moves, data, meta, 1) == MX_OK, "8-bank load");
-    CHECK(aux[6][0x0200] == 0x22 && aux[6][0x02FF] == 0x22 && !aux[6][0x0300],
-          "VFS in bank 6 of 8");
+    CHECK(aux[7][0x0200] == 0x22 && aux[7][0x02FF] == 0x22 && !aux[7][0x0300],
+          "VFS in the top bank of 8");
     CHECK(aux[5][0x0400] == 0x33 && aux[5][0x04FF] == 0x33 && !aux[5][0x0500],
           "tmpfs in bank 5 of 8");
-    CHECK(aux[7][0x0200] == 0x11, "main parked in bank 7");
+    CHECK(aux[6][0x0200] == 0x11, "main parked in bank 6");
     memset(aux, 0, sizeof aux);
     CHECK(a2k_load(&f, 64, &entry, moves, data, meta, 1) == MX_OK, "64-bank load");
-    CHECK(aux[62][0x0200] == 0x22 && aux[61][0x0400] == 0x33,
-          "VFS 62 and tmpfs 61 of 64");
+    CHECK(aux[63][0x0200] == 0x22 && aux[61][0x0400] == 0x33,
+          "VFS 63 and tmpfs 61 of 64");
     memset(aux, 0, sizeof aux);
     CHECK(a2k_load(&f, 4, &entry, moves, data, meta, 1) == MX_OK, "4-bank load");
-    CHECK(aux[2][0x0200] == 0x22, "VFS in bank 2 of 4");
-    CHECK(!aux[1][0x0400] && !aux[3][0x0400], "tmpfs left out on 4 banks");
+    CHECK(aux[3][0x0200] == 0x22, "VFS in the top bank of 4");
+    CHECK(!aux[1][0x0400] && !aux[2][0x0400], "tmpfs left out on 4 banks");
     volume = save;
     volume_len = save_len;
 }
@@ -400,13 +397,13 @@ static void test_load(const u8 *stub)
     CHECK(entry == 0x2000, "entry %04X", entry);
     CHECK(moves[0].src == 0x0200 && moves[0].dst == 0x2000 &&
           moves[0].len == 12288 && !moves[1].len, "one move");
-    CHECK(!memcmp(aux[63] + 0x0200, stub + 512, 12288),
-          "main segment parked in the top bank");
+    CHECK(!memcmp(aux[62] + 0x0200, stub + 512, 12288),
+          "main segment parked below the VFS");
     CHECK(!memcmp(aux[1] + 0x4000, stub + 512 + 12288, 2048),
           "aux segment in bank 1");
     CHECK(!memcmp(lc1, stub + 512 + 12288 + 2048, 256),
           "LC bank 1 segment");
-    CHECK(!aux[1][0x4000 + 2048] && !aux[63][0x0200 + 12288] &&
+    CHECK(!aux[1][0x4000 + 2048] && !aux[62][0x0200 + 12288] &&
           !lc1[256], "no overrun");
     mx_open("/boot/a2boot", &f, meta);
     CHECK(a2k_load(&f, 64, &entry, moves, data, meta, 1) == MX_EBADK,

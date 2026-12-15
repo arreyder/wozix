@@ -87,11 +87,11 @@ typedef unsigned long u32;
 #define A2K_VERSION_1 1     /* accepted: no LC bank 1 segments */
 #define A2K_VERSION_2 2     /* accepted: LC bank 1 segments */
 /* Version 3 adds top-relative aux banks.  An aux segment's bank byte is
- * 1: the VFS, physical bank banks-2 (never the top bank, which parks the
- * main segments until the jump); or 2: the tmpfs, banks-3 -- left out
- * entirely, and only there, below A2K_TMPFS_BANKS.  An older stage refuses
- * a version-3 image, and a version-1/2 image keeps its literal banks, so
- * /boot/maux.old rollback stays clean. */
+ * 1: the VFS, the top bank (banks-1); or 2: the tmpfs, banks-3 -- left out
+ * entirely, and only there, below A2K_TMPFS_BANKS.  Main segments park in
+ * banks-2 until the jump, so no aux segment may name that bank.  An older
+ * stage refuses a version-3 image, and a version-1/2 image keeps its
+ * literal banks, so /boot/maux.old rollback stays clean. */
 #define A2K_MIN_BANKS 4     /* 256 KiB: VFS + a shell + a foreground program */
 #define A2K_TMPFS_BANKS 8   /* 512 KiB: VFS + tmpfs + room for processes */
 /* The loader leaves the placement in main zero page for the kernel: the
@@ -100,11 +100,12 @@ typedef unsigned long u32;
 #define A2K_ZP_VFS    0x54
 #define A2K_ZP_TMPFS  0x53
 #define A2K_ZP_CUR    0x52
-/* The placement itself: the VFS is the bank below the parking bank and the
- * tmpfs the one below that, or none below A2K_TMPFS_BANKS.  Keep these the
- * only copy of the arithmetic. */
-#define A2K_VFS_BANK(banks)   ((u8)((banks) - 2))
+/* The placement itself: the VFS is the top bank, the tmpfs two below it
+ * (or none below A2K_TMPFS_BANKS), and the main segments park in banks-2.
+ * Keep these the only copy of the arithmetic. */
+#define A2K_VFS_BANK(banks)   ((u8)((banks) - 1))
 #define A2K_TMPFS_BANK(banks) ((banks) >= A2K_TMPFS_BANKS ? (u8)((banks) - 3) : 0)
+#define A2K_PARK_BANK(banks)  ((u8)((banks) - 2))
 #define A2K_AUX_VFS     1   /* version 3 aux bank byte: the VFS */
 #define A2K_AUX_TMPFS   2   /* version 3 aux bank byte: the tmpfs */
 #define A2K_MAXSEG    12    /* 9 used by the direct image; headroom */

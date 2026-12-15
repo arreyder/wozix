@@ -333,19 +333,20 @@ jump_kernel:
         sta     $C000                   ; 80STORE off
         ; A2-1108: publish the placement in main zero page -- $52 the live
         ; bulk bank, $53 the tmpfs (0 = none), $54 the VFS.  g_val is the
-        ; parking bank, banks-1; the VFS is banks-2 and the tmpfs banks-3
-        ; (A2K_TMPFS_BANKS and up).  The kernel's probe and the VFS's
-        ; page-1 windows read them; ALTZP is main until the kernel sets it.
+        ; parking bank, banks-2; the VFS is the top bank (banks-1) and the
+        ; tmpfs banks-3 (A2K_TMPFS_BANKS and up).  The kernel's probe and
+        ; the VFS's page-1 windows read them; ALTZP is main until the
+        ; kernel sets it.
         lda     g_val
-        sec
-        sbc     #1              ; the VFS, banks-2
+        clc
+        adc     #1              ; the VFS, banks-1
         sta     $54
         sta     $52
         ldx     #0
-        cmp     #6              ; banks-3 >= 5, i.e. banks >= 8
+        cmp     #7              ; banks-3 >= 5, i.e. banks >= 8
         bcc     zp_skip
         sec
-        sbc     #1
+        sbc     #2
         tax
 zp_skip:stx     $53
         lda     g_addr                  ; the entry, out of reach of the moves

@@ -1,19 +1,20 @@
-From 9d2d221b6c7896fe698b9b1c8bcee93f2ac1166d Mon Sep 17 00:00:00 2001
+From 27f72e9eb4d251ff02e94a853742e6253fe384b7 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
-Date: Tue, 15 Dec 2026 01:32:33 -0600
+Date: Tue, 15 Dec 2026 01:49:32 -0600
 Subject: [PATCH] Direct kernel: A2-1108 top-of-RAM VFS/tmpfs bank placement
 
 The boot probe no longer hard-codes bank 59 (VFS) or 58 (tmpfs): a2boot
 computes the placement from BI[BI_BANKS] and leaves it in main zero page,
-$54 (the VFS, banks-2), $53 (the tmpfs, banks-3 or 0) and $52 (the live
-bulk bank).  The probe skips those two banks and, for 256 KiB cards, bank
-0 only -- bank 1 is a process bank again.
+$54 (the VFS, the top bank), $53 (the tmpfs, banks-3 or 0) and $52 (the
+live bulk bank).  The probe skips those two banks; bank 1 stays reserved
+for pid 1 and bank 0 for the annex, so the free list is every bank below
+the VFS.
 ---
- src/kernel/process.s | 12 ++++++------
- 1 file changed, 6 insertions(+), 6 deletions(-)
+ src/kernel/process.s | 10 +++++-----
+ 1 file changed, 5 insertions(+), 5 deletions(-)
 
 diff --git a/src/kernel/process.s b/src/kernel/process.s
-index 5a1f478..2907d2a 100644
+index 5a1f478..b02edd9 100644
 --- a/src/kernel/process.s
 +++ b/src/kernel/process.s
 @@ -730,12 +730,12 @@ PRC_BANKPROBE
@@ -21,16 +22,15 @@ index 5a1f478..2907d2a 100644
              cpx   PBP_BYTE
              bne   :next
 -            cpx   #2
--            bcc   :next
++            cpx   #2               ;bank 1 keeps pid 1 (playtestb.s)
+             bcc   :next
 -            cpx   #VFS_BANK        ;lab 0018: a real bank $3B is
 -            bne   :norm            ;the Minix VFS's, never a
 -            stx   K_VFSBANK        ;process's or the pool's
 -            bra   :next
-+            cpx   #1               ;A2-1108: bank 1 is a process bank
-+            bcc   :next            ;again (0 is the annex)
 +            cpx   $53              ;the tmpfs placement, 0 = none
 +            beq   :next
-+            cpx   $54              ;the VFS placement
++            cpx   $54              ;the VFS placement (A2-1108)
 +            beq   :next
  :norm       ldy   PRC_FREE_CNT
              cpy   #PBP_FLCAP

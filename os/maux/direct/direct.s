@@ -1364,7 +1364,7 @@ m_serial: .byte "Serial: slot 2 6551, RTS/CTS in interrupt mode", $0D, 0
 m_mirror: .byte "Boot log also on serial at ", 0
 m_115200: .byte "115200", 0
 m_baud:   .byte " baud", $0D, 0
-m_map:    .byte "map: kernel $2000, glue $1000, KSEG LC2 $D000, vfs bank 59", $0D, 0
+m_map:    .byte "map: kernel $2000, glue $1000, KSEG LC2 $D000, vfs top of RAM", $0D, 0
 m_init:   .byte "Starting ", 0
 m_msh:    .byte "/bin/msh", 0
 m_sh:     .byte "/bin/sh", 0

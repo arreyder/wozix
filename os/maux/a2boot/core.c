@@ -263,10 +263,8 @@ u8 a2k_check(const u8 *hdr, u8 banks, u16 sectors, u8 lc)
             return MX_EBADK;
         } else if (s[0] != A2K_AUX ||
                    (hdr[4] >= A2K_VERSION ?
-                        ((u8)(s[1] - A2K_AUX_VFS) > 1 ||
-                         (s[1] == A2K_AUX_TMPFS && banks < A2K_TMPFS_BANKS &&
-                          n != 1)) :
-                        s[1] >= (u8)(banks - 1))) {
+                        (u8)(s[1] - A2K_AUX_VFS) > 1 :
+                        s[1] >= A2K_PARK_BANK(banks))) {
             return MX_EBADK;
         }
         need += (len + 511) >> 9;
@@ -301,17 +299,18 @@ u8 a2k_load(const struct mxfile *f, u8 banks, u16 *entry,
             moves[m].dst = addr;
             moves[m].len = left;
             m++;
-            bank = (u8)(banks - 1);
+            bank = A2K_PARK_BANK(banks);
             addr = park;
             park += left;
         } else if (s[0] == A2K_LC1) {
             bank = 0xFF;            /* aux_copy latches $C08B */
         } else if (head[4] >= A2K_VERSION) {
-            /* Top-relative (A2-1108): 1 the VFS, 2 the tmpfs.  The tmpfs
-             * is the last segment, so a card without room stops here. */
+            /* Top-relative (A2-1108): 1 the VFS (the top bank, banks-1),
+             * 2 the tmpfs (banks-3).  The tmpfs is the last segment, so a
+             * card without room simply stops here. */
             if (banks < A2K_TMPFS_BANKS && s[1] == A2K_AUX_TMPFS)
-                break;   /* the tmpfs is last: nothing after it to load */
-            bank = (u8)(banks - 1 - s[1]);
+                break;
+            bank = (u8)(banks - 1 - (s[1] == A2K_AUX_TMPFS ? 2 : 0));
         }
         while (left) {
             u16 now = left < 512 ? left : 512;

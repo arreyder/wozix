@@ -391,7 +391,7 @@ static void boot(u8 which)
     print("ok\n");
     /* A2-1108: jump_kernel publishes the placement plane in zero page. */
     g_addr = entry;
-    g_val = (u8)(BI[BI_BANKS] - 1);              /* the parking bank */
+    g_val = A2K_PARK_BANK(BI[BI_BANKS]);         /* the parking bank */
     jump_kernel();
 }
 

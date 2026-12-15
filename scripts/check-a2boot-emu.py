@@ -134,9 +134,9 @@ def main():
         if line not in text:
             bad.append('screen lacks %r' % line)
     # A2-1108: the placement plane, published by jump_kernel: $52 the live
-    # bulk bank, $53 the tmpfs, $54 the VFS -- 62/61/62 of 64 banks here.
-    if mem['main', 0x0052] != bytes([62, 61, 62]):
-        bad.append('placement zero page is %s, want 62/61/62' %
+    # bulk bank, $53 the tmpfs, $54 the VFS -- 63/61/63 of 64 banks here.
+    if mem['main', 0x0052] != bytes([63, 61, 63]):
+        bad.append('placement zero page is %s, want 63/61/63' %
                    mem['main', 0x0052].hex())
     if mem['main', 0x2000] != stub:
         bad.append('main segment differs from the image')
