@@ -150,9 +150,22 @@ Knobs: `A2E_TIMEOUT_MS` (per-case driver timeout, default 2000), `A2_ROOT`
   `--force-failure SLICE` is the deliberate negative-control mode: the
   slice is re-run under its mutation control, marked failed and given the
   captured shrunk counterexample, so `coordination/ci-failures/` `inotify`
-  consumers can be exercised on demand (0 extra runs on green).
+  consumers can be exercised on demand (0 extra runs on green). Tickets
+  also carry the A2-1111 watcher-required fields (`schema_version` 1,
+  `sha`, `branch`, `pipeline_id`, `failing_step`, `timestamp_utc`,
+  `counterexample_summary`, `log_tail`) and are validated end-to-end by
+  `tests/ticket_slice.rs` through the real
+  `a2-1111/scripts/ci-failure-watcher.py --once` (processed, never
+  quarantined).
+- SSC masked-TX slice (`src/ssc.rs`, `tests/ssc_slice.rs`, A2-1116, `#8`):
+  a deterministic model of `ser.s`'s ring + RTS flow control
+  (`SER_HIWATER` 192, drop at 255, character time 1063 cycles, in-flight
+  allowance) over generated schedules (window length, burst, drains,
+  release); the clean sampler must never drop/hold at the water mark and
+  the pre-0024 sampler is the mutation control (reports `ssc:no_drop`
+  with drops > 0, shrink to a no-drain schedule, 2x identical replay).
 - Campaign runner (`src/campaign.rs`, `tests/campaign_slice.rs`,
-  ROCK-P2f `#4`, A2-1100): `campaign` runs all 9 slices with bounded
+  ROCK-P2f `#4`, A2-1100): `campaign` runs all 10 slices with bounded
   per-seed budgets (`--cases`, default 150 discovery tier; `--smoke`
   = 10/seed) over >=2 fixed seeds and writes one machine-readable
   `campaign-manifest.json` (default temp dir, never a tracked repo

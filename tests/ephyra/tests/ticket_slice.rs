@@ -1,11 +1,14 @@
-//! A2-1110: NUC-CI failure-ticket contract — 0 tickets on a green
-//! campaign, and a valid atomic `a2-ci-failure-v1` ticket (with the exact
-//! shrunk counterexample and 2x replay confirmation) on the deliberate
-//! `--force-failure` negative control.
+//! A2-1110/A2-1116: NUC-CI failure-ticket contract — 0 tickets on a
+//! green campaign, a valid atomic `a2-ci-failure-v1` ticket (with the
+//! exact shrunk counterexample and 2x replay confirmation) on the
+//! deliberate `--force-failure` negative control, and an exact
+//! compatibility run through the real a2-1111
+//! `scripts/ci-failure-watcher.py --once` (no quarantine).
 
 use a2_ephyra_adapter::campaign::{run_campaign, run_campaign_with_force};
 use a2_ephyra_adapter::ticket::{TICKET_SCHEMA, TicketTarget, emit_failure_tickets};
 use std::path::PathBuf;
+use std::process::Command;
 
 fn temp_dir(tag: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!("a2ephyra-ticket-{}-{tag}", std::process::id()));
@@ -72,7 +75,19 @@ fn forced_failure_writes_valid_atomic_ticket() {
         "repo_sha: {}",
         v["repo_sha"]
     );
-    assert!(!v["log_tail"].as_array().unwrap_or(&vec![]).is_empty());
+    assert!(!v["log_tail"].as_str().unwrap_or("").is_empty());
+    // A2-1111 watcher-required fields, all present and non-empty.
+    for f in [
+        "schema_version", "sha", "branch", "pipeline_id", "failing_step",
+        "timestamp_utc", "counterexample_summary", "log_tail",
+    ] {
+        assert!(
+            !v[f].is_null() && v[f] != "",
+            "required A2-1111 field {f} missing/empty: {v}"
+        );
+    }
+    assert_eq!(v["schema_version"], 1);
+    assert_eq!(v["failing_step"], "a2-ephyra-campaign:b1c");
 
     // Atomic: no temp-file residue in the destination directory.
     let leftovers: Vec<String> = std::fs::read_dir(&dir)
@@ -96,5 +111,67 @@ fn forced_failure_writes_valid_atomic_ticket() {
     assert_eq!(rec2.shrunk_case, rec.shrunk_case);
     assert_eq!(rec2.signature, rec.signature);
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The tickets this adapter emits must pass the real A2-1111 watcher's
+/// validation and routing: `--once` over a temp watch dir moves the file
+/// into `processed/` and never creates `quarantine/`.
+#[test]
+fn watcher_accepts_ticket_without_quarantine() {
+    let watcher = std::env::var("A2_CI_WATCHER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../a2-1111/scripts/ci-failure-watcher.py")
+        });
+    let watcher = watcher.canonicalize().unwrap_or(watcher);
+    assert!(
+        watcher.exists(),
+        "ci-failure-watcher.py not found at {} (set A2_CI_WATCHER)",
+        watcher.display()
+    );
+
+    let m = run_campaign_with_force(&[0xA21112, 0xA21113], 2, Some("b1c"));
+    let dir = temp_dir("watcher");
+    let paths = emit_failure_tickets(&m, &TicketTarget::Dir(dir.clone())).expect("emit");
+    assert_eq!(paths.len(), 1, "one ticket: {paths:?}");
+
+    let out = Command::new("python3")
+        .arg(&watcher)
+        .args(["--watch-dir"])
+        .arg(&dir)
+        .arg("--once")
+        .output()
+        .expect("run watcher");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "watcher failed: {stdout}\n{stderr}");
+    assert!(
+        stdout.contains("processed"),
+        "watcher did not process the ticket: {stdout}"
+    );
+    assert!(!dir.join("quarantine").exists(), "ticket was quarantined: {stdout}");
+    let processed: Vec<_> = std::fs::read_dir(dir.join("processed"))
+        .expect("processed dir")
+        .filter_map(|e| e.ok())
+        .collect();
+    assert_eq!(processed.len(), 1, "exactly one processed ticket: {processed:?}");
+    assert!(dir.join("processed").is_dir());
+    // A second delivery of the same (sha, failing_step) is a dedup, not a
+    // quarantine: still no quarantine directory afterwards.
+    let again = emit_failure_tickets(&m, &TicketTarget::Dir(dir.clone())).expect("emit again");
+    assert_eq!(again.len(), 1);
+    let out2 = Command::new("python3")
+        .arg(&watcher)
+        .args(["--watch-dir"])
+        .arg(&dir)
+        .arg("--once")
+        .output()
+        .expect("run watcher 2");
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    assert!(out2.status.success() && stdout2.contains("duplicate"),
+            "second ticket must dedup: {stdout2}");
+    assert!(!dir.join("quarantine").exists(), "dedup must not quarantine");
     let _ = std::fs::remove_dir_all(&dir);
 }

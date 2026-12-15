@@ -1,5 +1,5 @@
 //! Consolidated campaign runner (A2-1100, ROCK-P2f `#4`): runs all
-//! nine ROCK slices (`copy`, `bank1`, `b1c`, `kstat`, `diff`, `proc`, `vfs`, `net`,
+//! ten ROCK slices (`copy`, `bank1`, `b1c`, `kstat`, `diff`, `proc`, `vfs`, `net`, `ssc`,
 //! `perf`) under fixed seeds with bounded case budgets and emits one
 //! machine-readable manifest. HOST/model evidence tier only: every
 //! number comes from the deterministic host drivers (`a2emu65`,
@@ -14,7 +14,7 @@
 
 use crate::case::{
     BASE_SHA, B1Case, B1cCase, CardState, CopyCase, DiffCase, Direction, EPHYRA_REV, KstatCase, NetCase, OpKind,
-    PerfCase, ProcCase, Seg, VfsCase, VfsKind, b1_gen, b1c_gen, copy_gen, diff_gen, kstat_gen, net_gen, perf_gen,
+    PerfCase, ProcCase, SscCase, Seg, VfsCase, VfsKind, b1_gen, b1c_gen, copy_gen, diff_gen, kstat_gen, net_gen, perf_gen, ssc_gen,
     proc_gen, vfs_gen,
 };
 use crate::ticket::FailureRecord;
@@ -536,6 +536,79 @@ fn run_net_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     finish("net", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
+/// A schedule that the pre-0024 sampler must drop from (the mandatory
+/// mutation-kill probe is never vacuous).
+fn ssc_killable() -> SscCase {
+    SscCase {
+        initial_bytes: 200,
+        burst: 100,
+        window_cycles: 400_000,
+        inflight: 0,
+        polls: 0,
+        drain_per_poll: 0,
+        resume_cycles: 0,
+        release_level: 0,
+    }
+}
+
+fn run_ssc_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<SscCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_ssc", seed, per_seed), ssc_gen(), |case: SscCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            a.coverage.insert(format!(
+                "window_{}",
+                if case.window_cycles <= 10_000 { "short" } else if case.window_cycles <= 100_000 { "mid" } else { "long" }
+            ));
+            a.coverage.insert(format!("inflight_{}", case.inflight));
+            a.coverage.insert(if case.polls == 0 { "no_poll".into() } else { "poll".into() });
+            match crate::ssc::run_ssc(&case, false) {
+                Ok(r) => {
+                    if r.passed { a.passed += 1 } else { a.failed += 1 }
+                }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE {
+                s.push(case);
+            }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    // The first stored case is the mandatory probe target: make it the
+    // schedule the pre-0024 sampler drops from, so the mutation kill
+    // reports the original bug (`ssc:no_drop`) rather than a softer
+    // water-hold miss.
+    if !stored.is_empty() {
+        stored[0] = ssc_killable();
+    }
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    for c in &stored {
+        kill.attempts += 1;
+        if let Ok(r) = crate::ssc::run_ssc(c, true) {
+            if !r.passed {
+                kill.killed = true;
+                kill.signature = r.failure_signature.clone();
+                break;
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (crate::ssc::run_ssc(c, false), crate::ssc::run_ssc(c, false)) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("ssc", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
 fn run_perf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     let acc = Mutex::new(Acc::default());
     let stored: Mutex<Vec<PerfCase>> = Mutex::new(Vec::new());
@@ -785,6 +858,7 @@ pub fn find_failure(slice: &str, seeds: &[u64], cases: u64, mutate: bool) -> Opt
         "proc" => find!(proc_gen(), ProcCase, crate::proc::run_proc),
         "vfs" => find!(vfs_gen(), VfsCase, crate::vfs::run_vfs),
         "net" => find!(net_gen(), NetCase, crate::net::run_net),
+        "ssc" => find!(ssc_gen(), SscCase, crate::ssc::run_ssc),
         "perf" => find!(perf_gen(), PerfCase, crate::perf::run_perf),
         _ => None,
     }
@@ -858,7 +932,7 @@ pub fn run_campaign_with_force(
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 9] = [
+const SLICES: [(&str, SliceFn); 10] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -867,6 +941,7 @@ const SLICES: [(&str, SliceFn); 9] = [
     ("proc", run_proc_slice),
     ("vfs", run_vfs_slice),
     ("net", run_net_slice),
+    ("ssc", run_ssc_slice),
     ("perf", run_perf_slice),
 ];
 

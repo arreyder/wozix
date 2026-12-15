@@ -1635,3 +1635,122 @@ fn mutate_b1c(c: &B1cCase, g: &mut Source) -> B1cCase {
 pub fn b1c_gen() -> impl ephyra::Gen<Value = B1cCase> {
     gen_b1c.with_shrink(shrink_b1c).with_mutate(mutate_b1c).boxed()
 }
+
+/// SSC masked-TX `SER_SAMPLE` high-water case (A2-1116, ROCK-P2 `#8`): the
+/// ring occupancy when the write window starts, the peer burst (bytes at
+/// the 9600-baud character time), the masked window length, the peer's
+/// in-flight allowance after RTS goes high, and optional mid-window
+/// drains plus the RTS release settings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SscCase {
+    pub initial_bytes: u16,
+    pub burst: u16,
+    pub window_cycles: u32,
+    pub inflight: u8,
+    pub polls: u8,
+    pub drain_per_poll: u8,
+    pub resume_cycles: u32,
+    pub release_level: u8,
+}
+
+impl SscCase {
+    pub fn in_support(&self) -> bool {
+        self.initial_bytes <= 250
+            && self.initial_bytes as u32 + self.inflight as u32 + 1
+                <= crate::ssc::RING_CAP as u32
+            && (1..=200).contains(&self.burst)
+            && (1_000..=600_000).contains(&self.window_cycles)
+            && self.inflight <= 4
+            && self.polls <= 8
+            && self.drain_per_poll <= 64
+            && self.resume_cycles <= 5_000
+            && self.release_level <= crate::ssc::SER_LOWATER as u8
+    }
+
+    /// Strictly-decreasing measure: smaller rings/bursts/windows and no
+    /// drains shrink first. Minimal = a tiny ring, one byte, no drains.
+    pub fn size(&self) -> u64 {
+        self.initial_bytes as u64
+            + self.burst as u64
+            + self.window_cycles as u64 / 1_000
+            + self.polls as u64 * 32
+            + self.drain_per_poll as u64
+            + self.inflight as u64 * 8
+            + self.resume_cycles as u64 / 100
+    }
+}
+
+fn gen_ssc(g: &mut Source) -> SscCase {
+    let initial_bytes = if g.bool_with(0.5) {
+        *g.pick(&[0u16, 64, 128, 190, 192, 200, 240, 250])
+    } else {
+        g.int(0u16..=250)
+    };
+    let burst = if g.bool_with(0.5) {
+        *g.pick(&[1u16, 2, 64, 63, 128, 160, 200])
+    } else {
+        g.int(1u16..=200)
+    };
+    let window_cycles = *g.pick(&[1_000u32, 10_000, 37_000, 100_000, 400_000, 600_000]);
+    let inflight = *g.pick(&[0u8, 1, 2, 3, 4]);
+    let polls = if g.bool_with(0.3) { g.int(0u8..=8) } else { 0 };
+    let drain_per_poll = if polls == 0 { 0 } else { g.int(1u8..=64) };
+    let resume_cycles = *g.pick(&[0u32, 1_063, 2_126, 5_000]);
+    let release_level = *g.pick(&[0u8, 64]);
+    SscCase { initial_bytes, burst, window_cycles, inflight, polls, drain_per_poll, resume_cycles, release_level }
+}
+
+/// One-step shrinker only (see `shrink_case`).
+fn shrink_ssc(c: &SscCase, visitor: &mut dyn FnMut(SscCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: SscCase, visitor: &mut dyn FnMut(SscCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    if c.initial_bytes > 0 {
+        try_visit(SscCase { initial_bytes: c.initial_bytes / 2, ..c.clone() }, visitor)?;
+    }
+    if c.burst > 1 {
+        try_visit(SscCase { burst: (c.burst / 2).max(1), ..c.clone() }, visitor)?;
+    }
+    if c.window_cycles > 1_000 {
+        try_visit(SscCase { window_cycles: 1_000, ..c.clone() }, visitor)?;
+    }
+    if c.inflight > 0 {
+        try_visit(SscCase { inflight: 0, ..c.clone() }, visitor)?;
+    }
+    if c.polls > 0 {
+        try_visit(SscCase { polls: 0, drain_per_poll: 0, ..c.clone() }, visitor)?;
+    }
+    if c.drain_per_poll > 0 {
+        try_visit(SscCase { drain_per_poll: 0, ..c.clone() }, visitor)?;
+    }
+    if c.resume_cycles > 0 {
+        try_visit(SscCase { resume_cycles: 0, ..c.clone() }, visitor)?;
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_ssc(c: &SscCase, g: &mut Source) -> SscCase {
+    let mut m = c.clone();
+    match g.int(0u8..=4) {
+        0 => m.initial_bytes = g.int(0u16..=250),
+        1 => m.burst = g.int(1u16..=200),
+        2 => m.window_cycles = *g.pick(&[1_000u32, 10_000, 100_000, 400_000, 600_000]),
+        3 => {
+            m.polls = g.int(0u8..=8);
+            m.drain_per_poll = if m.polls == 0 { 0 } else { g.int(1u8..=64) };
+        }
+        _ => {
+            m.inflight = g.int(0u8..=4);
+            m.release_level = *g.pick(&[0u8, 64]);
+        }
+    }
+    m
+}
+
+/// Generator for the SSC high-water slice, shrinker/mutator attached.
+pub fn ssc_gen() -> impl ephyra::Gen<Value = SscCase> {
+    gen_ssc.with_shrink(shrink_ssc).with_mutate(mutate_ssc).boxed()
+}

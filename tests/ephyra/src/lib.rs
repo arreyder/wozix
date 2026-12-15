@@ -12,6 +12,7 @@ pub mod driver;
 pub mod kstat;
 pub mod oracle;
 pub mod perf;
+pub mod ssc;
 pub mod net;
 pub mod proc;
 pub mod ticket;

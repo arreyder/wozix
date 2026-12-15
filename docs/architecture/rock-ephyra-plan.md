@@ -285,3 +285,27 @@ read (`A2_B1C_*` / `A2_KSTAT_*` env overrides exist for relocation).
   (`--cases 2 --force-failure b1c`) exited 1 and wrote
   `a2-ci-failure-<utc>-b1c.json` with `replay_identical: true` and the
   shrunk `B1cCase` JSON.
+
+## 10. A2-1116: watcher compatibility and the `ssc` high-water slice
+
+- **NUC-CI compatibility:** `src/ticket.rs` now emits the A2-1111
+  `ci-failure-ticket` schema v1 fields the watcher requires
+  (`schema_version` 1, `sha`, `branch`, `pipeline_id`, `failing_step`,
+  `timestamp_utc`, `counterexample_summary`, `log_tail` as a string) in
+  addition to the `a2-ci-failure-v1` extras. `tests/ticket_slice.rs`
+  drives the real `a2-1111/scripts/ci-failure-watcher.py --once` over a
+  temp watch dir: the ticket is moved to `processed/`, no `quarantine/`
+  is created, and a second delivery of the same `(sha, failing_step)`
+  dedups rather than quarantines.
+- **`ssc` slice (`src/ssc.rs`, `tests/ssc_slice.rs`, ROCK-P2 `#8`):** a
+  deterministic model of the direct kernel's serial ring and RTS flow
+  control, transcribed from `ser.s` (A2-1106 `2d96620`, patch 0024):
+  `SER_HIWATER` 192, `SER_TAKE` drops only at 255, 1,063-cycle character
+  time, RTS hold at the water mark plus the peer's in-flight allowance.
+  Generated schedules vary the ring occupancy, burst, masked-window
+  length, mid-window drains and release levels; the clean property is
+  `no_drop` + `conservation` + `water_hold` + `ring_cap` with 2x
+  identical replay, and `mutate = true` selects the pre-0024 sampler so a
+  schedule crossing the capacity reproduces the original drop bug
+  (`ssc:no_drop`, drops > 0). `run_campaign` is untouched; the slice is
+  the 10th entry (`... net, ssc, perf`).

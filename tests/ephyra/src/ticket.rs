@@ -1,11 +1,21 @@
-//! NUC-CI failure tickets (A2-1110): compact, atomically-written JSON
-//! files for `coordination/ci-failures/` `inotify` pickup.
+//! NUC-CI failure tickets (A2-1110; watcher-compatible per A2-1116):
+//! compact, atomically-written JSON files for `coordination/ci-failures/`
+//! `inotify` pickup.
+//!
+//! The ticket carries the **A2-1111 `ci-failure-ticket` schema v1** fields
+//! that `scripts/ci-failure-watcher.py` requires and validates
+//! (`schema_version` 1, `sha`, `branch`, `pipeline_id`, `failing_step`,
+//! `timestamp_utc`, `counterexample_summary`, `log_tail`), plus the
+//! richer `a2-ci-failure-v1` extras (`schema`, `utc`, `repo_sha`,
+//! `failing_slice`, `seed`, `shrunk_case`, `replay_identical`,
+//! `log_lines`) that the watcher ignores. Any ticket this module writes
+//! must pass `validate_ticket()` without quarantine.
 //!
 //! `a2-ephyra campaign --failure-ticket <file>` (or
-//! `--failure-ticket-dir <dir>`) writes one `a2-ci-failure-v1` ticket per
-//! failing slice and **zero** files when every slice passes. The writer
-//! uses a unique temp file in the destination directory plus `rename`, so
-//! a watcher never sees a partial JSON document.
+//! `--failure-ticket-dir <dir>`) writes one ticket per failing slice and
+//! **zero** files when every slice passes. The writer uses a unique temp
+//! file in the destination directory plus `rename`, so a watcher never
+//! sees a partial JSON document.
 //!
 //! `--force-failure <slice>` is the deliberate negative-control mode: the
 //! campaign re-runs that slice under its mutation control, marks it failed
@@ -38,8 +48,22 @@ pub struct FailureRecord {
 }
 
 /// The machine contract consumed by the coordination failure watcher.
+///
+/// Field order/documentation mirrors `ci-failure-ticket.py`
+/// (`SCHEMA_VERSION = 1`, `REQUIRED_FIELDS`); the a2-ephyra extras follow
+/// and are ignored by the watcher.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FailureTicket {
+    // -- A2-1111 `ci-failure-ticket` schema v1 (watcher-required) --
+    pub schema_version: u32,
+    pub sha: String,
+    pub branch: String,
+    pub pipeline_id: String,
+    pub failing_step: String,
+    pub timestamp_utc: String,
+    pub counterexample_summary: String,
+    pub log_tail: String,
+    // -- a2-ci-failure-v1 extras (watcher ignores; richer CI data) --
     pub schema: String,
     pub utc: String,
     pub repo_sha: String,
@@ -47,7 +71,7 @@ pub struct FailureTicket {
     pub seed: u64,
     pub shrunk_case: Value,
     pub replay_identical: bool,
-    pub log_tail: Vec<String>,
+    pub log_lines: Vec<String>,
 }
 
 /// Where tickets go: one exact file (first failing slice) or one file per
@@ -130,17 +154,49 @@ pub fn log_tail(manifest: &CampaignManifest, max: usize) -> Vec<String> {
     lines
 }
 
+pub fn branch_name(root: &Path) -> String {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".into())
+}
+
 fn ticket_for(slice: &crate::campaign::SliceReport, tail: &[String]) -> FailureTicket {
     let rec = slice.failure.clone().unwrap_or_default();
+    let utc = utc_now_rfc3339();
+    let root = crate::driver::root();
+    let sha = repo_sha(&root);
+    let signature = rec.signature.as_deref().unwrap_or("failure");
+    let case_brief: String = rec.shrunk_debug.chars().take(200).collect();
     FailureTicket {
+        // A2-1111 required fields (all non-empty; schema_version == 1).
+        schema_version: 1,
+        sha: sha.clone(),
+        branch: branch_name(&root),
+        pipeline_id: std::env::var("CI_PIPELINE_NUMBER").unwrap_or_else(|_| "local".into()),
+        failing_step: std::env::var("CI_STEP_NAME")
+            .unwrap_or_else(|_| format!("a2-ephyra-campaign:{}", slice.slice)),
+        timestamp_utc: utc.clone(),
+        counterexample_summary: format!(
+            "{} {} at seed {}; replay_identical={}; case={}",
+            slice.slice, signature, rec.seed, rec.replay_identical, case_brief
+        ),
+        log_tail: tail.join("\n"),
+        // a2-ci-failure-v1 extras.
         schema: TICKET_SCHEMA.into(),
-        utc: utc_now_rfc3339(),
-        repo_sha: repo_sha(&crate::driver::root()),
+        utc,
+        repo_sha: sha,
         failing_slice: slice.slice.clone(),
         seed: rec.seed,
         shrunk_case: rec.shrunk_case,
         replay_identical: rec.replay_identical,
-        log_tail: tail.to_vec(),
+        log_lines: tail.to_vec(),
     }
 }
 

@@ -5,7 +5,7 @@
 //! bugs. The record emitted per concrete run carries seed/iteration/replay
 //! from Ephyra plus the case, verdict, signature, cycles, and named checks.
 
-use crate::case::{B1Case, B1cCase, KstatCase, BASE_SHA, CopyCase, Direction, EPHYRA_REV};
+use crate::case::{B1Case, B1cCase, KstatCase, SscCase, BASE_SHA, CopyCase, Direction, EPHYRA_REV};
 use crate::driver::{CaseResult, artifact_map};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -239,4 +239,16 @@ pub fn assert_b1c_case(case: &B1cCase, mutate: bool) {
         "b1c:driver_halt",
         "a2emu65 did not halt at the halt pc",
     );
+}
+
+/// SSC masked-TX high-water oracle (A2-1116): drops first, so the
+/// pre-0024 sampler mutation reports `ssc:no_drop`, then conservation,
+/// the water hold and the ring capacity.
+pub fn assert_ssc_case(case: &SscCase, mutate: bool) {
+    let r = crate::ssc::run_ssc(case, mutate).expect("ssc model run");
+    require(r.checks.no_drop, "ssc:no_drop", "a byte was dropped (NET_STATB+4)");
+    require(r.checks.conservation, "ssc:conservation", "taken + drops != delivered");
+    require(r.checks.water_hold, "ssc:water_hold", "no RTS hold at the high water");
+    require(r.checks.ring_cap, "ssc:ring_cap", "ring exceeded its 255-byte capacity");
+    require(r.replay_identical, "ssc:replay", "two identical replays diverged");
 }
