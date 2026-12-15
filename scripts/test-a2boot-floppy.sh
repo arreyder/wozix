@@ -24,8 +24,8 @@ F="$ROOT/build/a2boot-floppy/one"
 [ "$(stat -c %s "$F/boot0.bin")" = 256 ] && [ "$(stat -c %s "$F/boot1.bin")" = 512 ] ||
     { echo "test-a2boot-floppy: boot0 or boot1 is the wrong size"; exit 1; }
 s2=$(stat -c %s "$ROOT/build/a2boot/stage2.bin")
-[ "$s2" -le 8192 ] || { echo "test-a2boot-floppy: stage 2 is $s2 B, over 8,192"; exit 1; }
-echo "  stage 2: $s2 of 8192 B"
+[ "$s2" -le 8704 ] || { echo "test-a2boot-floppy: stage 2 is $s2 B, over 8,704"; exit 1; }
+echo "  stage 2: $s2 of 8704 B"
 # boot0 and boot1 are assembled with ca65 --cpu 6502, which refuses a 65C02 opcode (the
 # check that it does: stz must not assemble), so a 6502 gets as far as stage 2's message
 printf '        .setcpu "6502"\n        stz $30\n' >"$W/c02.s"

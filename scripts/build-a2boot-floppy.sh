@@ -4,7 +4,7 @@
 #   scripts/build-a2boot-floppy.sh [--out FILE.dsk]
 #
 # Track 0 sector 0 (boot0, 256 B, the whole GCR 6-and-2 decoder), boot1 (physical
-# sectors 2 and 4: seek, retry, handoff) and stage 2 (stage2.bin, up to 8 KiB) in the
+# sectors 2 and 4: seek, retry, handoff) and stage 2 (stage2.bin, up to 8.5 KiB) in the
 # layout scripts/a2floppy.py documents. Writes FILE.dsk (DOS order, 143,360 B) and
 # FILE.nib (35 x 6,656 nibbles, for the CPU harness), builds both twice and requires the
 # same bytes. HOST only: it writes files and checks them; it boots nothing.
