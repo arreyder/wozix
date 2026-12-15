@@ -1,4 +1,4 @@
-# tests/ephyra — ROCK-P1a adapter (opt-in, HOST-only)
+# tests/ephyra — ROCK-P1a/P1b adapter (opt-in, HOST-only)
 
 Isolated Ephyra workspace driving the deterministic `a2emu65` simulator over
 COPYIN/COPYOUT + LSEG2/LC-bank cases. This directory is **not** referenced by
@@ -17,6 +17,13 @@ affecting the lab. Design: `docs/architecture/rock-ephyra-plan.md` §3–§4
   `$A2_KERNEL_LISTING` / `$A2_COPYIN_LC` / `$A2_KBIND_INC` / `$A2_LSEG2_IMAGE`
   env vars, then `<worktree>/build/direct/…`, then the sibling
   `a2-1065/build/direct/…` tree. The driver never builds anything itself.
+- Bank-1 slice (A2-1092): `$A2_BANK1_KERNEL` / `$A2_BANK1_LISTING` /
+  `$A2_BANK1_LSEG` / `$A2_BANK1_LSEG2` / `$A2_BANK1_KSEG` / `$A2_BANK1_BIN` /
+  `$A2_BANK1_COPYIN_PAGE`, or `$A2_BANK1_BUILD_DIR` pointing at a
+  `build/direct` tree; fallback is this worktree, then sibling
+  `a2-1085/build/direct` (read-only), then `a2-1065`. The harness fixture
+  is assembled with cc65 from `$A2_CC65_BIN` or a sibling
+  `toolchains/.install/cc65/bin` (same as `check-direct-bank1.py`).
 
 ## Run
 
@@ -27,7 +34,12 @@ CARGO_BUILD_JOBS=6 cargo run -- run --seed 0xA21088 --tests 60 --direction copyi
 CARGO_BUILD_JOBS=6 cargo run -- run --seed 1 --tests 40 --direction copyin --mutate   # negative control search
 CARGO_BUILD_JOBS=6 cargo run -- case <case.json> [--mutate]   # one concrete case as JSON
 CARGO_BUILD_JOBS=6 cargo run -- replay <record.json>         # two-replay rule, exits nonzero on divergence
+CARGO_BUILD_JOBS=6 cargo run -- b1case <b1case.json> [--mutate]  # Bank-1 B1_CALL case (A2-1092)
+CARGO_BUILD_JOBS=6 cargo run -- b1replay <b1case.json> [--mutate] # two identical Bank-1 runs or exit 1
 ```
+
+Run `cargo test` under a hard memory cap, e.g. `ulimit -v 4194304`
+(4 GiB), so any runaway allocation aborts in-process.
 
 Knobs: `A2E_TIMEOUT_MS` (per-case driver timeout, default 2000), `A2_ROOT`
 (worktree root override). Search knobs are Ephyra's (`EPHYRA_TESTS`,
@@ -51,3 +63,11 @@ Knobs: `A2E_TIMEOUT_MS` (per-case driver timeout, default 2000), `A2_ROOT`
   (`stz $FC` → `stz $FB`) so the preset `$AA` error cell survives; it must
   fail `copyin:err_cell`, shrink to ≤8 bytes, and pass unmutated at the
   same case. It never modifies the built artifact.
+- Bank-1 slice (`tests/bank1_slice.rs`, port of `check-direct-bank1.py`):
+  `b1_fdstat`/`b1_dup2`/`b1_dup2_set` through `B1_CALL` from both entry
+  banks (result, err, bank restore), plus an IRQ-window call whose
+  in-island interrupt must end exactly as the uninterrupted baseline.
+  Its mutation control patches `lda $C083` → `lda $C08B` at
+  `B1_CALL+$36` in a temp kernel copy; it must fail `b1:bank2_restore`,
+  reproduce twice byte-identically (verdict/signature/cycles/RES),
+  shrink to oft_type 3 / newfd 8, and pass unmutated at the same case.

@@ -202,6 +202,90 @@ fn mutate_case(c: &CopyCase, g: &mut Source) -> CopyCase {
     m
 }
 
+/// LC Bank-1 `B1_CALL` slice case (A2-1092): the `check-direct-bank1.py`
+/// fixture axes — the OFT type byte `b1_fdstat` returns for fd 1, `dup2`'s
+/// newfd (the fixture exercises the ERR_INVAL path at newfd ≥ 8), and the
+/// IRQ injection offset within the last 900 cycles of the fixture run
+/// (the driver converts it to an absolute cycle from a baseline run).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct B1Case {
+    pub oft_type: u8,
+    pub newfd: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub irq_offset: Option<u32>,
+}
+
+impl B1Case {
+    pub fn in_support(&self) -> bool {
+        self.newfd >= 8 && self.irq_offset.map_or(true, |o| o <= 880)
+    }
+
+    /// Strictly-decreasing measure for the shrinker (minimal case = 0:
+    /// oft_type 3, newfd 8, no IRQ — the Python fixture's fixed inputs).
+    pub fn size(&self) -> u64 {
+        (self.oft_type as i64 - 3).unsigned_abs()
+            + (self.newfd as u64 - 8)
+            + if self.irq_offset.is_some() { 16 } else { 0 }
+            + self.irq_offset.map_or(0, |o| o as u64 / 64)
+    }
+}
+
+fn gen_b1(g: &mut Source) -> B1Case {
+    let oft_type = if g.bool_with(0.3) {
+        *g.pick(&[0u8, 1, 2, 3, 4, 0x7F, 0x80, 0xFF])
+    } else {
+        g.int(0u8..=255)
+    };
+    let newfd = if g.bool_with(0.3) {
+        *g.pick(&[8u8, 9, 255])
+    } else {
+        g.int(8u8..=255)
+    };
+    let irq_offset = if g.bool_with(0.75) { Some(g.int(0u32..=880)) } else { None };
+    B1Case { oft_type, newfd, irq_offset }
+}
+
+/// One-step shrinker only (see `shrink_case`): Ephyra's verifier collects
+/// every visited candidate, so recursion here grows without bound.
+fn shrink_b1(c: &B1Case, visitor: &mut dyn FnMut(B1Case) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: B1Case, visitor: &mut dyn FnMut(B1Case) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    if c.oft_type != 3 {
+        try_visit(B1Case { oft_type: 3, ..c.clone() }, visitor)?;
+    }
+    if c.newfd != 8 {
+        try_visit(B1Case { newfd: 8, ..c.clone() }, visitor)?;
+    }
+    if c.irq_offset.is_some() {
+        try_visit(B1Case { irq_offset: None, ..c.clone() }, visitor)?;
+    }
+    if c.irq_offset.map_or(false, |o| o != 0) {
+        try_visit(B1Case { irq_offset: Some(0), ..c.clone() }, visitor)?;
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_b1(c: &B1Case, g: &mut Source) -> B1Case {
+    let mut m = c.clone();
+    match g.int(0u8..=2) {
+        0 => m.oft_type = g.int(0u8..=255),
+        1 => m.newfd = g.int(8u8..=255),
+        _ => {
+            m.irq_offset = if g.bool() { Some(g.int(0u32..=880)) } else { None };
+        }
+    }
+    m
+}
+
+/// Generator for the Bank-1 slice, with shrinker and mutator attached.
+pub fn b1_gen() -> impl ephyra::Gen<Value = B1Case> {
+    gen_b1.with_shrink(shrink_b1).with_mutate(mutate_b1).boxed()
+}
+
 /// Deterministic data bytes for a case (the Rust port of the Python
 /// scripts' seeded `random.Random(seed)` byte streams; xorshift64*).
 pub fn data_bytes(seed: u32, n: usize) -> Vec<u8> {

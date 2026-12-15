@@ -3,6 +3,7 @@
 //! HOST-only and opt-in: nothing here is referenced by default lab gates,
 //! and no guest artifact is ever an output (plan §3.1).
 
+pub mod bank1;
 pub mod case;
 pub mod driver;
 pub mod oracle;

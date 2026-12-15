@@ -32,7 +32,7 @@ pub struct Artifacts {
     pub lseg2: PathBuf,
 }
 
-fn root() -> PathBuf {
+pub(crate) fn root() -> PathBuf {
     if let Ok(r) = std::env::var("A2_ROOT") {
         return PathBuf::from(r);
     }
@@ -95,7 +95,7 @@ pub fn artifacts() -> Result<Artifacts, String> {
     Ok(a)
 }
 
-fn parse_equ(text: &str, name: &str) -> Result<u16, String> {
+pub(crate) fn parse_equ(text: &str, name: &str) -> Result<u16, String> {
     // Port of the Python scripts' listing/kbind symbol scrape.
     for line in text.lines() {
         let t = line.trim_start();
@@ -168,9 +168,9 @@ fn timeout() -> Duration {
     Duration::from_millis(ms.max(50))
 }
 
-struct TempCase(PathBuf);
+pub(crate) struct TempCase(pub(crate) PathBuf);
 impl TempCase {
-    fn new(tag: &str) -> Result<TempCase, String> {
+    pub(crate) fn new(tag: &str) -> Result<TempCase, String> {
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
@@ -180,7 +180,7 @@ impl TempCase {
         std::fs::create_dir_all(&dir).map_err(|e| format!("tempdir {}: {e}", dir.display()))?;
         Ok(TempCase(dir))
     }
-    fn write(&self, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    pub(crate) fn write(&self, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
         let p = self.0.join(name);
         let mut f = std::fs::File::create(&p).map_err(|e| format!("write {}: {e}", p.display()))?;
         f.write_all(bytes).map_err(|e| format!("write {}: {e}", p.display()))?;
@@ -193,7 +193,7 @@ impl Drop for TempCase {
     }
 }
 
-fn a2emu65_bin() -> String {
+pub(crate) fn a2emu65_bin() -> String {
     std::env::var("A2EMU65").unwrap_or_else(|_| "a2emu65".to_string())
 }
 
@@ -204,7 +204,7 @@ fn a2emu65_bin() -> String {
 /// a runaway child, not evidence. Prevents unbounded buffering (A2-1089).
 const MAX_CHILD_OUTPUT: u64 = 1 << 20;
 
-fn run_child(cmd: &mut Command, tag: &str) -> Result<String, String> {
+pub(crate) fn run_child(cmd: &mut Command, tag: &str) -> Result<String, String> {
     let mut child: Child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

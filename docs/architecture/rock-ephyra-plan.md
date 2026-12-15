@@ -208,6 +208,7 @@ Cross-phase rules: every phase keeps the §3 isolation rules (opt-in workspace, 
 3. **`a2emu65` slot-patch blind spot.** Fixtures over slot-patched drivers (`w5100.s` bus operands) can pass while real slots misbehave. P1's copy/LSEG2 slice avoids slot-patched paths; P2d must not.
 4. **Shrinking across a child process is slow.** Each candidate costs one `a2emu65` spawn (~10–100 ms). Budget shrink steps (`Config::shrink.max_steps`) in P1 and keep cases small; the upstream `shrink_budget` health warning is the signal to raise it knowingly.
 5. **No per-test timeout upstream.** The driver's 2 s child timeout (§3.2) is the only bound; `Config::timeout_ms` bounds the run. Both are required settings in P1, not defaults to inherit blindly.
+6. **Shrinkers must be one-step; Ephyra's verifier collects all candidates** (A2-1089: a recursive shrinker OOM-killed at 49 GiB RSS because `check_shrinker` accumulates every visited candidate in a Vec; the driver re-invokes the shrinker per accepted candidate, so emit immediate candidates only and regression-test the count).
 
 ## 7. P0 verification
 

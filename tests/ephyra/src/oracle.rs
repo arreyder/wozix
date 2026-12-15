@@ -5,7 +5,7 @@
 //! bugs. The record emitted per concrete run carries seed/iteration/replay
 //! from Ephyra plus the case, verdict, signature, cycles, and named checks.
 
-use crate::case::{BASE_SHA, CopyCase, Direction, EPHYRA_REV};
+use crate::case::{B1Case, BASE_SHA, CopyCase, Direction, EPHYRA_REV};
 use crate::driver::{CaseResult, artifact_map};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -87,4 +87,25 @@ impl OracleRecord {
     pub fn to_json(&self) -> String {
         serde_json::to_string(self).expect("oracle record serializes")
     }
+}
+
+/// Bank-1 slice oracle (A2-1092): one signature per check, in driver
+/// order (`bank2_restore` before the dup2 checks, so the deliberate
+/// mutation reports `b1:bank2_restore`).
+pub fn assert_b1_case(case: &B1Case, mutate: bool) {
+    let r = crate::bank1::run_b1(case, mutate).expect("a2emu65 bank1 driver run");
+    require(r.checks.fdstat_result, "b1:fdstat_result", "b1_fdstat result/err mismatch");
+    require(r.checks.bank1_restore, "b1:bank1_restore", "entry bank 1 not restored");
+    require(r.checks.fdstat_bank2_result, "b1:fdstat_bank2_result", "b1_fdstat from bank 2 result mismatch");
+    require(r.checks.bank2_restore, "b1:bank2_restore", "entry bank 2 not restored after B1_CALL");
+    require(r.checks.dup2_result, "b1:dup2_result", "b1_dup2 ERR_INVAL path mismatch");
+    require(r.checks.dup2_bank_restore, "b1:dup2_bank_restore", "entry bank 1 not restored after dup2");
+    require(r.checks.dup2set_col, "b1:dup2set_col", "b1_dup2_set fd column write missing");
+    require(r.checks.irq_window_ok, "b1:irq_window_ok", "IRQ-window call differs from uninterrupted baseline");
+    require(r.checks.irq_bad_clear, "b1:irq_bad_clear", "IRQ handler BAD flag set");
+    require(
+        r.status_line.starts_with("HALT="),
+        "b1:driver_halt",
+        "a2emu65 did not halt at the halt pc",
+    );
 }

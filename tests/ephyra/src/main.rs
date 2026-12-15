@@ -5,9 +5,12 @@
 //! a2-ephyra run    [--seed N] [--tests N] [--direction copyin|copyout] [--mutate]
 //! a2-ephyra replay <record.json>
 //! a2-ephyra case   <case.json> [--mutate]
+//! a2-ephyra b1case <case.json> [--mutate]        (Bank-1 slice, A2-1092)
+//! a2-ephyra b1replay <case.json> [--mutate]      (two identical runs or exit 1)
 //! ```
 
-use a2_ephyra_adapter::case::{CopyCase, Direction, copy_gen};
+use a2_ephyra_adapter::bank1::run_b1;
+use a2_ephyra_adapter::case::{B1Case, CopyCase, Direction, copy_gen};
 use a2_ephyra_adapter::driver::run_case;
 use a2_ephyra_adapter::oracle::{OracleRecord, assert_case};
 use ephyra::{Config, check};
@@ -25,6 +28,8 @@ fn main() {
         "run" => cmd_run(&args),
         "replay" => cmd_replay(&args),
         "case" => cmd_case(&args),
+        "b1case" => cmd_b1(&args, false),
+        "b1replay" => cmd_b1(&args, true),
         other => {
             eprintln!("unknown command {other:?} (expected run|replay|case)");
             2
@@ -168,5 +173,62 @@ fn cmd_case(args: &[String]) -> i32 {
             eprintln!("driver error: {e}");
             1
         }
+    }
+}
+
+fn cmd_b1(args: &[String], replay: bool) -> i32 {
+    let Some(path) = args.get(1) else {
+        eprintln!("usage: a2-ephyra b1case <case.json> [--mutate]");
+        return 2;
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("read {path}: {e}");
+            return 2;
+        }
+    };
+    let case: B1Case = match serde_json::from_str(&text) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("parse {path}: {e}");
+            return 2;
+        }
+    };
+    let mutate = args.iter().any(|a| a == "--mutate");
+    let one = |case: &B1Case| match run_b1(case, mutate) {
+        Ok(res) => {
+            let mut v = serde_json::to_value(&res).expect("b1 result serializes");
+            v["case"] = serde_json::to_value(case).expect("b1 case serializes");
+            v["mutated"] = serde_json::Value::Bool(mutate);
+            v["artifacts"] = serde_json::to_value(a2_ephyra_adapter::bank1::bank1_artifact_map())
+                .expect("artifact map serializes");
+            println!("{v}");
+            Some(res)
+        }
+        Err(e) => {
+            eprintln!("driver error: {e}");
+            None
+        }
+    };
+    match one(&case) {
+        None => 1,
+        Some(first) if !replay => {
+            if first.passed { 0 } else { 1 }
+        }
+        Some(first) => match one(&case) {
+            Some(second)
+                if second.passed == first.passed
+                    && second.failure_signature == first.failure_signature
+                    && second.cycles == first.cycles
+                    && second.res == first.res =>
+            {
+                0
+            }
+            _ => {
+                eprintln!("b1 replay divergence");
+                1
+            }
+        },
     }
 }
