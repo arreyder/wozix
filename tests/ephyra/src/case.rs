@@ -994,7 +994,7 @@ fn shrink_vfs(c: &VfsCase, visitor: &mut dyn FnMut(VfsCase) -> ControlFlow<()>) 
     }
     for i in 0..c.ops.len() {
         let simp = |mut ops: Vec<VfsOp>| {
-            let op = &mut ops[i];
+            let _ = &ops[i];
             VfsCase { ops, ..c.clone() }
         };
         let mut v = c.ops.clone();
