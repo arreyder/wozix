@@ -3,6 +3,7 @@
 //! HOST-only and opt-in: nothing here is referenced by default lab gates,
 //! and no guest artifact is ever an output (plan §3.1).
 
+pub mod a2minix_populate;
 pub mod b1c;
 pub mod bank1;
 pub mod campaign;

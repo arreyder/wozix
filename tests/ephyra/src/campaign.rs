@@ -21,6 +21,7 @@ use crate::case::{
     DfsCase, DfsFault, DfsFile, DfsKind, DfsOp, prodoscp_fatcp_gen,
     NfsCmd, NfsFault, NfsFlowCase, NfsProc, nfscp_flow_gen,
     ChimeAyCase, ChimeAyOp, chime_ay_gen,
+    AmnCase, AmnKind, AmnNode, a2minix_populate_gen,
 };
 use crate::guest::{self, CaptureSummary};
 use crate::ticket::FailureRecord;
@@ -351,6 +352,16 @@ fn artifact_hashes() -> BTreeMap<String, String> {
     if let Ok(p) = crate::nfscp::nfscp_c_path() {
         if let Some(h) = sha256_file(&p) {
             m.insert("nfscp:nfscp.c".into(), h);
+        }
+    }
+    if let Ok(p) = crate::a2minix_populate::a2minix_bin() {
+        if let Some(h) = sha256_file(&p) {
+            m.insert("a2minix:a2minix".into(), h);
+        }
+    }
+    if let Ok(s) = crate::a2minix_populate::a2minix_src() {
+        if let Some(h) = sha256_file(&s.join("internal/a2minix/populate.go")) {
+            m.insert("a2minix:populate.go".into(), h);
         }
     }
     if let Ok(exe) = std::env::current_exe() {
@@ -1656,26 +1667,46 @@ fn run_kstat_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 /// counterexample + 2x replay status (A2-1110). Used for real failures
 /// (`mutate=false`) and for the `--force-failure` negative-control mode
 /// (`mutate=true`); only the failure path pays the extra runs.
-pub fn find_failure(slice: &str, seeds: &[u64], cases: u64, mutate: bool) -> Option<FailureRecord> {
-    macro_rules! find {
-        ($gen:expr, $ty:ty, $run:path) => {{
+/// One `find_failure` arm per registered slice; the const is generated
+/// from the same list, so the completeness test (A2-1202) cannot drift.
+macro_rules! find_arms {
+    ($($name:literal => $gen:expr, $ty:ty, $run:path;)*) => {
+        /// Every registered campaign slice that has a real `find_failure`
+        /// arm (A2-1202 completeness gate).
+        pub const FIND_FAILURE_SLICES: &[&str] = &[$($name),*];
+        fn find_failure_dispatch(
+            slice: &str,
+            seeds: &[u64],
+            cases: u64,
+            mutate: bool,
+        ) -> Option<FailureRecord> {
+            $(if slice == $name {
+                return find_one!($gen, $ty, $run, seeds, cases, mutate, slice);
+            })*
+            None
+        }
+    };
+}
+
+macro_rules! find_one {
+    ($gen:expr, $ty:ty, $run:path, $seeds:expr, $cases:expr, $mutate:expr, $slice:expr) => {{
             let captured: Mutex<Vec<(String, serde_json::Value, Option<String>, bool)>> =
                 Mutex::new(Vec::new());
             let report_debug: Mutex<Option<String>> = Mutex::new(None);
-            let mut failing_seed = *seeds.first().unwrap_or(&0);
-            for &seed in seeds {
-                let cfg = config(&format!("ticket_{}", slice), seed, cases);
+            let mut failing_seed = *$seeds.first().unwrap_or(&0);
+            for &seed in $seeds {
+                let cfg = config(&format!("ticket_{}", $slice), seed, $cases);
                 let report = check(&cfg, $gen, |case: $ty| {
-                    if let Ok(r) = $run(&case, mutate) {
+                    if let Ok(r) = $run(&case, $mutate) {
                         if !r.passed {
                             let sig = r
                                 .failure_signature
                                 .clone()
-                                .unwrap_or_else(|| format!("{slice}:unknown"));
+                                .unwrap_or_else(|| format!("{}:unknown", $slice));
                             let rep = if captured.lock().unwrap().len() < 8 {
-                                let a = $run(&case, mutate)
+                                let a = $run(&case, $mutate)
                                     .map(|x| (x.passed, x.failure_signature.clone()));
-                                let b = $run(&case, mutate)
+                                let b = $run(&case, $mutate)
                                     .map(|x| (x.passed, x.failure_signature.clone()));
                                 matches!((&a, &b), (Ok(x), Ok(y)) if x == y)
                             } else {
@@ -1701,7 +1732,7 @@ pub fn find_failure(slice: &str, seeds: &[u64], cases: u64, mutate: bool) -> Opt
                             // signature groups candidates, so the shrinker
                             // minimizes within this failure class (A2-1195).
                             ephyra::signature(sig);
-                            panic!("{} counterexample", slice);
+                            panic!("{} counterexample", $slice);
                         }
                     }
                 });
@@ -1730,9 +1761,9 @@ pub fn find_failure(slice: &str, seeds: &[u64], cases: u64, mutate: bool) -> Opt
                 let replay_identical = serde_json::from_value::<$ty>(case.clone())
                     .ok()
                     .map(|c: $ty| {
-                        let a = $run(&c, mutate)
+                        let a = $run(&c, $mutate)
                             .map(|x| (x.passed, x.failure_signature.clone()));
-                        let b = $run(&c, mutate)
+                        let b = $run(&c, $mutate)
                             .map(|x| (x.passed, x.failure_signature.clone()));
                         matches!((&a, &b), (Ok(x), Ok(y)) if x == y)
                     })
@@ -1746,32 +1777,46 @@ pub fn find_failure(slice: &str, seeds: &[u64], cases: u64, mutate: bool) -> Opt
                 }
             })
         }};
-    }
-    match slice {
-        "copy" => find!(copy_gen(Direction::CopyIn), CopyCase, crate::driver::run_case),
-        "bank1" => find!(b1_gen(), B1Case, crate::bank1::run_b1),
-        "b1c" => find!(b1c_gen(), B1cCase, crate::b1c::run_b1c),
-        "kstat" => find!(kstat_gen(), KstatCase, crate::kstat::run_kstat),
-        "diff" => find!(diff_gen(), DiffCase, crate::diff::run_diff),
-        "proc" => find!(proc_gen(), ProcCase, crate::proc::run_proc),
-        "vfs" => find!(vfs_gen(), VfsCase, crate::vfs::run_vfs),
-        "net" => find!(net_gen(), NetCase, crate::net::run_net),
-        "ssc" => find!(ssc_gen(), SscCase, crate::ssc::run_ssc),
-        "ramworks" => find!(ramworks_gen(), RamworksCase, crate::ramworks::run_ramworks),
-        "runlevel" => find!(runlevel_gen(), RunlevelCase, crate::runlevel::run_runlevel),
-        "kstat_mask" => find!(kstat_mask_gen(), KstatMaskCase, crate::kstat_mask::run_kstat_mask),
-        "doas" => find!(doas_gen(), DoasCase, crate::doas::run_doas),
-        "zx02" => find!(zx02_gen(), Zx02Plan, crate::zx02::run_zx02),
-        "pkg" => find!(pkg_gen(), PkgCase, crate::pkg::run_pkg),
-        "perf" => find!(perf_gen(), PerfCase, crate::perf::run_perf),
-        "nfscp_xdr" => find!(nfscp_xdr_gen(), NfsCase, crate::nfscp_xdr::run_nfscp_xdr_clean),
-        "msh_redir" => find!(msh_redir_gen(), MshCase, crate::msh_redir::run_msh_redir_clean),
-        "prodoscp_fatcp" => find!(prodoscp_fatcp_gen(), DfsCase, crate::prodoscp_fatcp::run_prodoscp_fatcp_clean),
-        "nfscp" => find!(nfscp_flow_gen(), NfsFlowCase, crate::nfscp::run_nfscp_flow_clean),
-        "chime_ay" => find!(chime_ay_gen(), ChimeAyCase, crate::chime_ay::run_chime_ay_clean),
-        "sched" => find!(sched_gen(), SchedCase, crate::sched::run_sched),
-        _ => None,
-    }
+}
+
+find_arms! {
+    "copy" => copy_gen(Direction::CopyIn), CopyCase, crate::driver::run_case;
+    "bank1" => b1_gen(), B1Case, crate::bank1::run_b1;
+    "b1c" => b1c_gen(), B1cCase, crate::b1c::run_b1c;
+    "kstat" => kstat_gen(), KstatCase, crate::kstat::run_kstat;
+    "diff" => diff_gen(), DiffCase, crate::diff::run_diff;
+    "proc" => proc_gen(), ProcCase, crate::proc::run_proc;
+    "vfs" => vfs_gen(), VfsCase, crate::vfs::run_vfs;
+    "net" => net_gen(), NetCase, crate::net::run_net;
+    "ssc" => ssc_gen(), SscCase, crate::ssc::run_ssc;
+    "ramworks" => ramworks_gen(), RamworksCase, crate::ramworks::run_ramworks;
+    "runlevel" => runlevel_gen(), RunlevelCase, crate::runlevel::run_runlevel;
+    "kstat_mask" => kstat_mask_gen(), KstatMaskCase, crate::kstat_mask::run_kstat_mask;
+    "doas" => doas_gen(), DoasCase, crate::doas::run_doas;
+    "zx02" => zx02_gen(), Zx02Plan, crate::zx02::run_zx02;
+    "pkg" => pkg_gen(), PkgCase, crate::pkg::run_pkg;
+    "perf" => perf_gen(), PerfCase, crate::perf::run_perf;
+    "nfscp_xdr" => nfscp_xdr_gen(), NfsCase, crate::nfscp_xdr::run_nfscp_xdr_clean;
+    "msh_redir" => msh_redir_gen(), MshCase, crate::msh_redir::run_msh_redir_clean;
+    "prodoscp_fatcp" => prodoscp_fatcp_gen(), DfsCase, crate::prodoscp_fatcp::run_prodoscp_fatcp_clean;
+    "nfscp" => nfscp_flow_gen(), NfsFlowCase, crate::nfscp::run_nfscp_flow_clean;
+    "chime_ay" => chime_ay_gen(), ChimeAyCase, crate::chime_ay::run_chime_ay_clean;
+    "sched" => sched_gen(), SchedCase, crate::sched::run_sched;
+    "comp" => comp_gen(), CompCase, crate::comp::run_comp;
+    "a2minix_populate" => a2minix_populate_gen(), AmnCase, crate::a2minix_populate::run_amn_clean;
+}
+
+/// Run one slice under its mutation control and capture the shrunk
+/// counterexample + 2x replay status (A2-1110). Used for real failures
+/// (`mutate=false`) and for the `--force-failure` negative-control mode
+/// (`mutate=true`); only the failure path pays the extra runs.
+pub fn find_failure(slice: &str, seeds: &[u64], cases: u64, mutate: bool) -> Option<FailureRecord> {
+    find_failure_dispatch(slice, seeds, cases, mutate)
+}
+
+/// The registered campaign slice names, in run order (A2-1202).
+pub fn registered_slice_names() -> Vec<&'static str> {
+    SLICES.iter().map(|(n, _)| *n).collect()
 }
 
 fn run_comp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
@@ -2459,6 +2504,114 @@ fn run_chime_ay_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     finish("chime_ay", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
+fn run_a2minix_populate_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<AmnCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(
+            &config("campaign_a2minix_populate", seed, per_seed),
+            a2minix_populate_gen(),
+            |case: AmnCase| {
+                let mut a = acc.lock().unwrap();
+                a.run += 1;
+                if !case.in_support() {
+                    a.discarded += 1;
+                    return;
+                }
+                a.coverage.insert(len_bucket(case.nodes.len() as u64));
+                a.coverage.insert(if case.nodes.iter().any(|n| n.kind == AmnKind::File) {
+                    "file".into()
+                } else {
+                    "no_file".into()
+                });
+                a.coverage.insert(if case.nodes.iter().any(|n| n.kind == AmnKind::Dir) {
+                    "dir".into()
+                } else {
+                    "no_dir".into()
+                });
+                a.coverage.insert(if case.nodes.iter().any(|n| n.kind == AmnKind::Symlink) {
+                    "symlink".into()
+                } else {
+                    "no_symlink".into()
+                });
+                a.coverage.insert(if case.nodes.iter().any(|n| n.path.contains('/')) {
+                    "nested".into()
+                } else {
+                    "flat".into()
+                });
+                // The walk-order != path-order shape (A2-1191's sort).
+                let order_shape = case.nodes.iter().any(|d| {
+                    d.kind == AmnKind::Dir
+                        && case
+                            .nodes
+                            .iter()
+                            .any(|s| s.path.starts_with(&format!("{}!", d.path)))
+                        && case.nodes.iter().any(|c| c.path.starts_with(&format!("{}/", d.path)))
+                });
+                a.coverage.insert(if order_shape { "order_shape".into() } else { "plain".into() });
+                a.coverage.insert(if case.dest.is_empty() { "root".into() } else { "dest".into() });
+                a.coverage.insert(if case.mode_override.is_some() { "mode".into() } else { "host_mode".into() });
+                a.coverage.insert(if case.uid != 0 || case.mtime != 0 { "meta".into() } else { "meta0".into() });
+                match crate::a2minix_populate::run_amn(&case, crate::a2minix_populate::AmnMut::Clean) {
+                    Ok(r) => {
+                        if r.passed {
+                            a.passed += 1
+                        } else {
+                            a.failed += 1
+                        }
+                    }
+                    Err(_) => a.failed += 1,
+                }
+                let mut s = stored.lock().unwrap();
+                if s.len() < STORE {
+                    s.push(case);
+                }
+            },
+        );
+    }
+    let mut stored = stored.into_inner().unwrap();
+    // The primary mutation (path sort dropped) needs the ordering shape:
+    // `d` sorts before `d!` before `d/x`, but a depth-first walk visits
+    // `d/x` before `d!`.
+    if !stored.is_empty() {
+        stored[0] = AmnCase {
+            nodes: vec![
+                AmnNode { path: "d".into(), kind: AmnKind::Dir, data: Vec::new(), mode: 0o755, link: String::new() },
+                AmnNode { path: "d/x".into(), kind: AmnKind::File, data: vec![1], mode: 0o644, link: String::new() },
+                AmnNode { path: "d!".into(), kind: AmnKind::File, data: vec![2], mode: 0o644, link: String::new() },
+            ],
+            dest: String::new(),
+            mode_override: None,
+            exec_aux: None,
+            aux: None,
+            uid: 0,
+            mtime: 0,
+        };
+    }
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    for c in &stored {
+        kill.attempts += 1;
+        if let Ok(r) = crate::a2minix_populate::run_amn(c, crate::a2minix_populate::AmnMut::SortDropped) {
+            if !r.passed {
+                kill.killed = true;
+                kill.signature = r.failure_signature.clone();
+                break;
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::a2minix_populate::run_amn(c, crate::a2minix_populate::AmnMut::Clean),
+            crate::a2minix_populate::run_amn(c, crate::a2minix_populate::AmnMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("a2minix_populate", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
 /// Run the bounded campaign and return the manifest. Timing per slice
 /// is measured around the slice body by re-timing in `run_campaign`
 /// wrapper: the per-slice `wall_seconds` covers only the counting
@@ -2550,7 +2703,7 @@ pub fn run_campaign_with_force(
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 23] = [
+const SLICES: [(&str, SliceFn); 24] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -2574,6 +2727,7 @@ const SLICES: [(&str, SliceFn); 23] = [
     ("prodoscp_fatcp", run_prodoscp_fatcp_slice),
     ("nfscp", run_nfscp_slice),
     ("chime_ay", run_chime_ay_slice),
+    ("a2minix_populate", run_a2minix_populate_slice),
 ];
 
 // Keep CardState referenced for coverage consumers of copy cases.

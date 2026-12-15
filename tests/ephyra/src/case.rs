@@ -5187,3 +5187,389 @@ fn mutate_chime_ay(c: &ChimeAyCase, g: &mut Source) -> ChimeAyCase {
 pub fn chime_ay_gen() -> impl ephyra::Gen<Value = ChimeAyCase> {
     gen_chime_ay.with_shrink(shrink_chime_ay).with_mutate(mutate_chime_ay).boxed()
 }
+
+// ---- A2-1202: a2minix_populate (deterministic Minix v2 staging) ----
+
+/// One staged host-tree node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AmnKind {
+    Dir,
+    File,
+    Symlink,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AmnNode {
+    /// Slash-relative image path under the staged directory.
+    pub path: String,
+    pub kind: AmnKind,
+    /// Regular-file content.
+    pub data: Vec<u8>,
+    /// POSIX permission bits (files and directories; symlinks are 0777).
+    pub mode: u16,
+    /// Symlink target.
+    pub link: String,
+}
+
+/// One `a2minix populate` invocation: a bounded host tree plus the
+/// staging flags that fix its image metadata.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AmnCase {
+    pub nodes: Vec<AmnNode>,
+    /// `--dest` ("" = the image root).
+    pub dest: String,
+    /// `--mode`: every regular file gets this mode.
+    pub mode_override: Option<u16>,
+    /// `--exec-aux`: gid/load address for files with an x-bit.
+    pub exec_aux: Option<u16>,
+    /// `--aux`: gid/load address for the rest.
+    pub aux: Option<u16>,
+    /// `--uid` for every node.
+    pub uid: u16,
+    /// `--mtime` for every node.
+    pub mtime: u32,
+}
+
+pub const AMN_MAX_NODES: usize = 8;
+pub const AMN_MAX_DATA: usize = 4096;
+pub const AMN_NAME_MAX: usize = 30;
+
+impl AmnCase {
+    /// Every parent directory must be an explicit node, so the staged host
+    /// tree and the image tree are exactly the case's nodes.
+    pub fn parents_ok(&self) -> bool {
+        self.nodes.iter().all(|n| {
+            let parts: Vec<&str> = n.path.split('/').collect();
+            (1..parts.len()).all(|i| {
+                let parent = parts[..i].join("/");
+                self.nodes
+                    .iter()
+                    .any(|m| m.path == parent && m.kind == AmnKind::Dir)
+            })
+        })
+    }
+    pub fn in_support(&self) -> bool {
+        let n = self.nodes.len();
+        if n == 0 || n > AMN_MAX_NODES {
+            return false;
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let node_ok = self.nodes.iter().all(|m| {
+            let parts: Vec<&str> = m.path.split('/').collect();
+            let name_ok = |s: &str| {
+                !s.is_empty()
+                    && s.len() <= AMN_NAME_MAX
+                    && s != "."
+                    && s != ".."
+                    && s.bytes().all(|b| (0x21..=0x7e).contains(&b))
+            };
+            if parts.is_empty() || parts.len() > 3 || !parts.iter().all(|p| name_ok(p)) {
+                return false;
+            }
+            if !seen.insert(m.path.clone()) {
+                return false;
+            }
+            match m.kind {
+                AmnKind::Dir => m.data.is_empty() && m.link.is_empty() && m.mode <= 0o7777,
+                AmnKind::File => m.link.is_empty() && m.data.len() <= AMN_MAX_DATA && m.mode <= 0o7777,
+                AmnKind::Symlink => {
+                    !m.link.is_empty()
+                        && m.link.len() <= 60
+                        && m.link.bytes().all(|b| b != 0 && b != b'\n')
+                        && m.mode <= 0o7777
+                }
+            }
+        });
+        if !node_ok || !self.parents_ok() {
+            return false;
+        }
+        if !matches!(self.dest.as_str(), "" | "/opt/app" | "/a/b") {
+            return false;
+        }
+        if let Some(m) = self.mode_override {
+            if m > 0o7777 {
+                return false;
+            }
+        }
+        // The A2-593 rule: an executable file needs an explicit load
+        // address, unless --mode clears the x-bit.
+        let aux_ok = self.exec_aux.is_some() || self.aux.is_some();
+        self.nodes.iter().all(|m| {
+            if m.kind != AmnKind::File {
+                return true;
+            }
+            let mode = self.mode_override.unwrap_or(m.mode);
+            mode & 0o111 == 0 || aux_ok
+        })
+    }
+    /// The write order the tool sorts to (image-path lexicographic).
+    pub fn sorted_nodes(&self) -> Vec<&AmnNode> {
+        let mut v: Vec<&AmnNode> = self.nodes.iter().collect();
+        v.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+        v
+    }
+    /// Effective mode of a regular file (`--mode` overrides the host bits).
+    pub fn file_mode(&self, m: &AmnNode) -> u16 {
+        self.mode_override.unwrap_or(m.mode)
+    }
+    /// Expected gid/aux for a node.
+    pub fn aux_of(&self, m: &AmnNode) -> u16 {
+        match m.kind {
+            AmnKind::File if self.file_mode(m) & 0o111 != 0 => {
+                if let Some(a) = self.exec_aux {
+                    a
+                } else {
+                    self.aux.unwrap_or(0)
+                }
+            }
+            AmnKind::File => self.aux.unwrap_or(0),
+            _ => 0,
+        }
+    }
+    pub fn size(&self) -> u64 {
+        80 + self.nodes.iter().map(|m| 40 + m.data.len() as u64 + m.link.len() as u64).sum::<u64>()
+            + if self.mode_override.is_some() { 8 } else { 0 }
+            + if self.exec_aux.is_some() { 8 } else { 0 }
+            + if self.aux.is_some() { 8 } else { 0 }
+            + if self.uid != 0 { 4 } else { 0 }
+            + if self.mtime != 0 { 4 } else { 0 }
+    }
+}
+
+const AMN_FILE_NAMES: &[&str] = &["a", "a!", "b", "b-", "c", "x.txt", "y.bin", "z~"];
+const AMN_DIR_NAMES: &[&str] = &["d", "e", "sub"];
+
+fn gen_amn_data(g: &mut Source) -> Vec<u8> {
+    let n = *g.pick(&[0usize, 1, 5, 17, 100, 511, 512, 1023, 1024, 1025, 2048, AMN_MAX_DATA]);
+    (0..n).map(|i| (i % 251) as u8).collect()
+}
+
+fn gen_amn_file(g: &mut Source, path: String) -> AmnNode {
+    AmnNode {
+        path,
+        kind: AmnKind::File,
+        data: gen_amn_data(g),
+        mode: *g.pick(&[0o600u16, 0o644, 0o444, 0o755, 0o4755, 0o2755]),
+        link: String::new(),
+    }
+}
+
+fn gen_amn_dir(g: &mut Source, path: String) -> AmnNode {
+    AmnNode {
+        path,
+        kind: AmnKind::Dir,
+        data: Vec::new(),
+        mode: *g.pick(&[0o700u16, 0o755, 0o1777]),
+        link: String::new(),
+    }
+}
+
+fn gen_amn(g: &mut Source) -> AmnCase {
+    let mut nodes: Vec<AmnNode> = Vec::new();
+    match g.int(0u8..=2) {
+        // The ordering-sensitive shape: `d` sorts before `d!` before
+        // `d/x` by image path, but a depth-first walk visits `d/x` before
+        // `d!` (A2-1191's sort fixes the allocation order).
+        0 => {
+            nodes.push(gen_amn_dir(g, "d".into()));
+            nodes.push(gen_amn_file(g, "d/x".into()));
+            nodes.push(gen_amn_file(g, "d!".into()));
+        }
+        1 => {
+            nodes.push(gen_amn_dir(g, "d".into()));
+            nodes.push(gen_amn_dir(g, "d/sub".into()));
+            nodes.push(gen_amn_file(g, "d/sub/f".into()));
+            if g.bool_with(0.5) {
+                let name = AMN_FILE_NAMES[g.int(0..AMN_FILE_NAMES.len())];
+                nodes.push(gen_amn_file(g, format!("d/{name}")));
+            }
+        }
+        _ => {
+            for name in ["a", "a!", "b"] {
+                if g.bool_with(0.8) {
+                    nodes.push(gen_amn_file(g, name.into()));
+                }
+            }
+        }
+    }
+    // Optional extras, still parent-consistent.
+    if g.bool_with(0.35) && nodes.len() < AMN_MAX_NODES {
+        let dir = if g.bool_with(0.5) {
+            AMN_DIR_NAMES[g.int(0..AMN_DIR_NAMES.len())].to_string()
+        } else {
+            nodes
+                .iter()
+                .find(|m| m.kind == AmnKind::Dir)
+                .map(|m| m.path.clone())
+                .unwrap_or_else(|| AMN_DIR_NAMES[g.int(0..AMN_DIR_NAMES.len())].to_string())
+        };
+        if !nodes.iter().any(|m| m.path == dir) && nodes.len() + 1 <= AMN_MAX_NODES {
+            nodes.push(gen_amn_dir(g, dir.clone()));
+        }
+        if nodes.len() < AMN_MAX_NODES {
+            let name = AMN_FILE_NAMES[g.int(0..AMN_FILE_NAMES.len())];
+            nodes.push(gen_amn_file(g, format!("{dir}/{name}")));
+        }
+    }
+    if g.bool_with(0.2) && nodes.len() < AMN_MAX_NODES {
+        let dir = nodes
+            .iter()
+            .find(|m| m.kind == AmnKind::Dir)
+            .map(|m| m.path.clone());
+        if let Some(dir) = dir {
+            nodes.push(AmnNode {
+                path: format!("{dir}/lnk"),
+                kind: AmnKind::Symlink,
+                data: Vec::new(),
+                mode: 0o777,
+                link: format!("../{dir}"),
+            });
+        }
+    }
+    nodes.sort_by(|a, b| a.path.cmp(&b.path));
+    nodes.dedup_by(|a, b| a.path == b.path);
+    let mut mode_override = if g.bool_with(0.3) {
+        Some(*g.pick(&[0o600u16, 0o644, 0o755]))
+    } else {
+        None
+    };
+    let mut exec_aux = if g.bool_with(0.5) {
+        Some(*g.pick(&[0x2000u16, 0x0800, 0x0000]))
+    } else {
+        None
+    };
+    let aux = if g.bool_with(0.4) { Some(*g.pick(&[0u16, 0x1234, 0xFFFF])) } else { None };
+    // Keep the A2-593 rule satisfiable: if any effective file mode has an
+    // x-bit and no aux was drawn, make it explicit.
+    if exec_aux.is_none() && aux.is_none() {
+        let needs = nodes.iter().any(|m| {
+            m.kind == AmnKind::File && m.mode & 0o111 != 0 && mode_override.unwrap_or(m.mode) & 0o111 != 0
+        });
+        if needs {
+            exec_aux = Some(0x2000);
+        }
+    }
+    if mode_override == Some(0o600) && exec_aux.is_none() && aux.is_none() {
+        mode_override = Some(0o644);
+    }
+    AmnCase {
+        nodes,
+        dest: (*g.pick(&["", "", "/opt/app", "/a/b"])).to_string(),
+        mode_override,
+        exec_aux,
+        aux,
+        uid: *g.pick(&[0u16, 0, 3, 7, 1000, 0xFFFF]),
+        mtime: *g.pick(&[0u32, 0, 77, 1_000_000, 0xFFFF_FFFF]),
+    }
+}
+
+fn shrink_amn(c: &AmnCase, visitor: &mut dyn FnMut(AmnCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: AmnCase,
+                     visitor: &mut dyn FnMut(AmnCase) -> ControlFlow<()>|
+     -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    // Drop a leaf (or the last node), then simplify data/modes/flags.
+    for i in 0..c.nodes.len() {
+        let candidate_is_empty = c.nodes[i].kind == AmnKind::Dir
+            && c.nodes.iter().any(|m| m.path.starts_with(&format!("{}/", c.nodes[i].path)));
+        if candidate_is_empty {
+            continue;
+        }
+        let mut cand = c.clone();
+        cand.nodes.remove(i);
+        try_visit(cand, visitor)?;
+    }
+    for i in 0..c.nodes.len() {
+        if !c.nodes[i].data.is_empty() {
+            let mut cand = c.clone();
+            let half = cand.nodes[i].data.len() / 2;
+            cand.nodes[i].data.truncate(half);
+            try_visit(cand, visitor)?;
+        }
+    }
+    for i in 0..c.nodes.len() {
+        let canonical = if c.nodes[i].kind == AmnKind::Dir { 0o755 } else { 0o644 };
+        if c.nodes[i].mode != canonical && c.nodes[i].kind != AmnKind::Symlink {
+            let mut cand = c.clone();
+            cand.nodes[i].mode = canonical;
+            try_visit(cand, visitor)?;
+        }
+    }
+    for (set, cand) in [
+        (c.mode_override.is_some(), {
+            let mut cand = c.clone();
+            cand.mode_override = None;
+            cand
+        }),
+        (c.exec_aux.is_some(), {
+            let mut cand = c.clone();
+            cand.exec_aux = None;
+            cand
+        }),
+        (c.aux.is_some(), {
+            let mut cand = c.clone();
+            cand.aux = None;
+            cand
+        }),
+        (c.uid != 0, {
+            let mut cand = c.clone();
+            cand.uid = 0;
+            cand
+        }),
+        (c.mtime != 0, {
+            let mut cand = c.clone();
+            cand.mtime = 0;
+            cand
+        }),
+        (!c.dest.is_empty(), {
+            let mut cand = c.clone();
+            cand.dest = String::new();
+            cand
+        }),
+    ] {
+        if set {
+            try_visit(cand, visitor)?;
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_amn(c: &AmnCase, g: &mut Source) -> AmnCase {
+    let mut m = c.clone();
+    match g.int(0u8..=5) {
+        0 => m.uid = g.int(0u16..=0xFFFF),
+        1 => m.mtime = g.int(0u32..=0xFFFF_FFFF),
+        2 => {
+            m.exec_aux = Some(g.int(0u16..=0xFFFF));
+            m.aux = Some(g.int(0u16..=0xFFFF));
+        }
+        3 => {
+            if let Some(n) = m.nodes.iter_mut().find(|n| n.kind == AmnKind::File) {
+                n.mode = *g.pick(&[0o600u16, 0o644, 0o755]);
+            }
+        }
+        4 => {
+            if !m.nodes.is_empty() {
+                let i = g.int(0..m.nodes.len());
+                if !m.nodes[i].data.is_empty() {
+                    m.nodes[i].data[0] = g.int(0u8..=255);
+                }
+            }
+        }
+        _ => m.dest = (*g.pick(&["", "/opt/app", "/a/b"])).to_string(),
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the a2minix_populate slice, shrinker/mutator attached.
+pub fn a2minix_populate_gen() -> impl ephyra::Gen<Value = AmnCase> {
+    gen_amn.with_shrink(shrink_amn).with_mutate(mutate_amn).boxed()
+}
