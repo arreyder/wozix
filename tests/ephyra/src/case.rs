@@ -769,15 +769,16 @@ pub fn comp_gen() -> impl ephyra::Gen<Value = CompCase> {
     gen_comp.with_shrink(shrink_comp).with_mutate(mutate_comp).boxed()
 }
 
-/// Scheduler/process/pipe slice case (A2-1137, deepened by A2-1143,
-/// ROCK-P2b `#10`): a sequence of spawn/wait/wait-any/pipe/dup/write/
-/// read/close ops for the pure-Rust scheduler state machine
-/// (`src/sched.rs`). FDs 3..=7 are the logical process table; pipes are
-/// created in pairs (read, write) and `dup` shares an end, so the model
-/// covers exit codes (including wait-any reaping), pipe capacity/fill,
-/// EAGAIN on non-blocking ends, EOF after the last write ref closes,
-/// EPIPE after the last read ref closes, fd refcounts and closed-fd
-/// errors.
+/// Scheduler/process/pipe slice case (A2-1137, deepened by A2-1143 and
+/// A2-1195, ROCK-P2b `#10`): a sequence of spawn/wait/wait-any/pipe/
+/// dup/dup2/write/read/poll/close ops for the pure-Rust scheduler state
+/// machine (`src/sched.rs`). FDs 3..=7 are the logical process table;
+/// pipes are created in pairs (read, write) and `dup`/`dup2` share an
+/// end, so the model covers exit codes (including wait-any reaping),
+/// pipe capacity/fill, EAGAIN on non-blocking ends, EOF after the last
+/// write ref closes, EPIPE after the last read ref closes, dup2's
+/// overwritten-target refcount drop, poll readiness (POLLIN/POLLOUT/
+/// POLLERR/POLLHUP), fd refcounts and closed-fd errors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum SchedOp {
@@ -786,8 +787,13 @@ pub enum SchedOp {
     WaitAny,
     Pipe { cap: u8 },
     Dup { fd: u8 },
+    /// `dup2(from, to)`: close `to` if open (dropping its reference) and
+    /// make it a second alias of `from`'s end; returns `to`.
+    Dup2 { from: u8, to: u8 },
     Write { fd: u8, byte: u8, nb: bool },
     Read { fd: u8, nb: bool },
+    /// Readiness mask for one end (A2-1195).
+    Poll { fd: u8 },
     Close { fd: u8 },
 }
 
@@ -806,7 +812,8 @@ impl SchedCase {
                 SchedOp::Spawn { child, .. } | SchedOp::Wait { child } => *child <= SCHED_MAX_CHILD,
                 SchedOp::Pipe { cap } => (1..=8).contains(cap),
                 SchedOp::Dup { fd } | SchedOp::Write { fd, .. }
-                | SchedOp::Read { fd, .. } | SchedOp::Close { fd } => *fd <= 7,
+                | SchedOp::Read { fd, .. } | SchedOp::Close { fd } | SchedOp::Poll { fd } => *fd <= 7,
+                SchedOp::Dup2 { from, to } => *from <= 7 && *to <= 7,
                 SchedOp::WaitAny => true,
             })
     }
@@ -818,8 +825,10 @@ impl SchedCase {
                 SchedOp::WaitAny => 1,
                 SchedOp::Pipe { cap } => 2 + *cap as u64,
                 SchedOp::Dup { fd } => 2 + *fd as u64,
+                SchedOp::Dup2 { from, to } => 3 + *from as u64 + *to as u64,
                 SchedOp::Write { byte, nb, .. } => 3 + *byte as u64 + u64::from(*nb),
                 SchedOp::Read { nb, .. } => 2 + u64::from(*nb),
+                SchedOp::Poll { fd } => 2 + *fd as u64,
                 SchedOp::Close { fd } => 1 + *fd as u64,
             }
         };
@@ -829,14 +838,28 @@ impl SchedCase {
 
 fn gen_sched_op(g: &mut Source) -> SchedOp {
     let fd = *g.pick(&[3u8, 4, 5, 6, 7]);
-    match g.int(0u8..=7) {
-        0 => SchedOp::Spawn { child: g.int(0u8..=SCHED_MAX_CHILD), code: g.int(0u8..=3) },
+    let other = *g.pick(&[3u8, 4, 5, 6, 7]);
+    match g.weighted(&[
+        (2u32, 0), // spawn
+        (2, 1),   // wait
+        (2, 2),   // wait_any
+        (3, 3),   // pipe
+        (2, 4),   // dup
+        (2, 5),   // dup2
+        (3, 6),   // write
+        (3, 7),   // read
+        (2, 8),   // poll
+        (2, 9),   // close
+    ]) {
+        0 => SchedOp::Spawn { child: g.int(0u8..=SCHED_MAX_CHILD), code: *g.pick(&[0u8, 1, 2, 3, 7, 42, 127, 255]) },
         1 => SchedOp::Wait { child: g.int(0u8..=SCHED_MAX_CHILD) },
         2 => SchedOp::WaitAny,
         3 => SchedOp::Pipe { cap: *g.pick(&[1u8, 2, 3, 4, 8]) },
         4 => SchedOp::Dup { fd },
-        5 => SchedOp::Write { fd, byte: g.int(0u8..=255), nb: g.bool() },
-        6 => SchedOp::Read { fd, nb: g.bool() },
+        5 => SchedOp::Dup2 { from: fd, to: other },
+        6 => SchedOp::Write { fd, byte: g.int(0u8..=255), nb: g.bool() },
+        7 => SchedOp::Read { fd, nb: g.bool() },
+        8 => SchedOp::Poll { fd },
         _ => SchedOp::Close { fd },
     }
 }
@@ -870,8 +893,10 @@ fn shrink_sched(c: &SchedCase, visitor: &mut dyn FnMut(SchedCase) -> ControlFlow
             SchedOp::WaitAny => SchedOp::WaitAny,
             SchedOp::Pipe { .. } => SchedOp::Pipe { cap: 1 },
             SchedOp::Dup { fd } => SchedOp::Dup { fd },
+            SchedOp::Dup2 { from, to } => SchedOp::Dup2 { from, to },
             SchedOp::Write { fd, .. } => SchedOp::Write { fd, byte: 0, nb: false },
             SchedOp::Read { fd, .. } => SchedOp::Read { fd, nb: false },
+            SchedOp::Poll { fd } => SchedOp::Poll { fd },
             SchedOp::Close { fd } => SchedOp::Close { fd },
         };
         try_visit(v, visitor)?;
@@ -886,13 +911,15 @@ fn mutate_sched(c: &SchedCase, g: &mut Source) -> SchedCase {
     }
     let i = g.int(0u64..m.ops.len() as u64) as usize;
     m.ops[i] = match m.ops[i] {
-        SchedOp::Spawn { child, .. } => SchedOp::Spawn { child, code: g.int(0u8..=3) },
+        SchedOp::Spawn { child, .. } => SchedOp::Spawn { child, code: *g.pick(&[0u8, 1, 2, 3, 7, 42, 127, 255]) },
         SchedOp::Wait { child } => SchedOp::Wait { child: g.int(0u8..=SCHED_MAX_CHILD).min(child) },
         SchedOp::WaitAny => SchedOp::WaitAny,
         SchedOp::Pipe { .. } => SchedOp::Pipe { cap: *g.pick(&[1u8, 2, 8]) },
         SchedOp::Dup { fd } => SchedOp::Dup { fd },
+        SchedOp::Dup2 { .. } => SchedOp::Dup2 { from: g.int(3u8..=7), to: g.int(3u8..=7) },
         SchedOp::Write { fd, .. } => SchedOp::Write { fd, byte: g.int(0u8..=255), nb: g.bool() },
         SchedOp::Read { fd, .. } => SchedOp::Read { fd, nb: g.bool() },
+        SchedOp::Poll { fd } => SchedOp::Poll { fd },
         SchedOp::Close { fd } => SchedOp::Close { fd },
     };
     m

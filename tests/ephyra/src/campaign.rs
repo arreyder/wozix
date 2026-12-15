@@ -1668,6 +1668,10 @@ pub fn find_failure(slice: &str, seeds: &[u64], cases: u64, mutate: bool) -> Opt
                 let report = check(&cfg, $gen, |case: $ty| {
                     if let Ok(r) = $run(&case, mutate) {
                         if !r.passed {
+                            let sig = r
+                                .failure_signature
+                                .clone()
+                                .unwrap_or_else(|| format!("{slice}:unknown"));
                             let rep = if captured.lock().unwrap().len() < 8 {
                                 let a = $run(&case, mutate)
                                     .map(|x| (x.passed, x.failure_signature.clone()));
@@ -1677,12 +1681,27 @@ pub fn find_failure(slice: &str, seeds: &[u64], cases: u64, mutate: bool) -> Opt
                             } else {
                                 false
                             };
-                            captured.lock().unwrap().push((
-                                format!("{case:?}"),
-                                serde_json::to_value(&case).unwrap_or(serde_json::Value::Null),
-                                r.failure_signature.clone(),
-                                rep,
-                            ));
+                            {
+                                let mut cap = captured.lock().unwrap();
+                                // The list also collects the shrinker's
+                                // evaluations; keep the tail so the
+                                // minimal counterexample survives while
+                                // the memory stays bounded.
+                                if cap.len() >= 1024 {
+                                    cap.drain(..512);
+                                }
+                                cap.push((
+                                    format!("{case:?}"),
+                                    serde_json::to_value(&case).unwrap_or(serde_json::Value::Null),
+                                    r.failure_signature.clone(),
+                                    rep,
+                                ));
+                            }
+                            // Fail the property for Ephyra: the custom
+                            // signature groups candidates, so the shrinker
+                            // minimizes within this failure class (A2-1195).
+                            ephyra::signature(sig);
+                            panic!("{} counterexample", slice);
                         }
                     }
                 });
@@ -1750,6 +1769,7 @@ pub fn find_failure(slice: &str, seeds: &[u64], cases: u64, mutate: bool) -> Opt
         "prodoscp_fatcp" => find!(prodoscp_fatcp_gen(), DfsCase, crate::prodoscp_fatcp::run_prodoscp_fatcp_clean),
         "nfscp" => find!(nfscp_flow_gen(), NfsFlowCase, crate::nfscp::run_nfscp_flow_clean),
         "chime_ay" => find!(chime_ay_gen(), ChimeAyCase, crate::chime_ay::run_chime_ay_clean),
+        "sched" => find!(sched_gen(), SchedCase, crate::sched::run_sched),
         _ => None,
     }
 }
@@ -1824,6 +1844,8 @@ fn run_sched_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
             a.coverage.insert(if case.ops.iter().any(|o| matches!(o, crate::case::SchedOp::Spawn { .. })) { "spawn".into() } else { "no_spawn".into() });
             a.coverage.insert(if case.ops.iter().any(|o| matches!(o, crate::case::SchedOp::Pipe { .. })) { "pipe".into() } else { "no_pipe".into() });
             a.coverage.insert(if case.ops.iter().any(|o| matches!(o, crate::case::SchedOp::Dup { .. })) { "dup".into() } else { "no_dup".into() });
+            a.coverage.insert(if case.ops.iter().any(|o| matches!(o, crate::case::SchedOp::Dup2 { .. })) { "dup2".into() } else { "no_dup2".into() });
+            a.coverage.insert(if case.ops.iter().any(|o| matches!(o, crate::case::SchedOp::Poll { .. })) { "poll".into() } else { "no_poll".into() });
             a.coverage.insert(if case.ops.iter().any(|o| matches!(o, crate::case::SchedOp::WaitAny)) { "waitany".into() } else { "no_waitany".into() });
             a.coverage.insert(if case.ops.iter().any(|o| matches!(o, crate::case::SchedOp::Write { nb: true, .. } | crate::case::SchedOp::Read { nb: true, .. })) { "nonblock".into() } else { "blocking".into() });
             match crate::sched::run_sched(&case, false) {
@@ -1852,11 +1874,13 @@ fn run_sched_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
                 crate::case::SchedOp::Write { fd: 4, byte: 1, nb: false },
                 crate::case::SchedOp::Write { fd: 4, byte: 2, nb: true },
                 crate::case::SchedOp::Dup { fd: 4 },
-                crate::case::SchedOp::Close { fd: 5 },
+                crate::case::SchedOp::Dup2 { from: 3, to: 5 },
+                crate::case::SchedOp::Write { fd: 4, byte: 9, nb: false },
                 crate::case::SchedOp::Read { fd: 3, nb: false },
                 crate::case::SchedOp::Close { fd: 3 },
-                crate::case::SchedOp::Write { fd: 4, byte: 9, nb: false },
-                crate::case::SchedOp::Read { fd: 3, nb: true },
+                crate::case::SchedOp::Read { fd: 5, nb: true },
+                crate::case::SchedOp::Poll { fd: 4 },
+                crate::case::SchedOp::Poll { fd: 5 },
             ],
         };
     }

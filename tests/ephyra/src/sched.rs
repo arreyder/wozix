@@ -1,21 +1,26 @@
-//! Scheduler/process/pipe slice (A2-1137, deepened by A2-1143, ROCK-P2b
-//! `#10`): a pure-Rust state machine for `spawn`/`wait`/`wait_any`/
-//! `pipe`/`dup`/`EAGAIN` non-blocking semantics, checked by an
-//! independent oracle that re-derives every outcome from the same op
-//! sequence (exit codes including wait-any reaping, pipe levels/FIFO,
-//! EAGAIN on full/empty O_NONBLOCK ends, EOF after the last write
-//! reference closes, EPIPE after the last read reference closes,
-//! refcounted fd-table invariants, EBADF/ECHILD/EMFILE propagation).
+//! Scheduler/process/pipe slice (A2-1137, deepened by A2-1143 and
+//! A2-1195, ROCK-P2b `#10`): a pure-Rust state machine for `spawn`/
+//! `wait`/`wait_any`/`pipe`/`dup`/`dup2`/`EAGAIN`/`poll` semantics,
+//! checked by an independent oracle that re-derives every outcome from
+//! the same op sequence (exit codes including wait-any reaping, pipe
+//! levels/FIFO, EAGAIN on full/empty O_NONBLOCK ends, EOF after the last
+//! write reference closes, EPIPE after the last read reference closes,
+//! `dup2`'s overwritten-target reference drop, poll readiness
+//! (`POLLIN`/`POLLOUT`/`POLLERR`/`POLLHUP`), refcounted fd-table
+//! invariants, EBADF/ECHILD/EMFILE propagation).
 //!
 //! The model under test (`Model`) keeps fd kinds, per-pipe FIFOs and
 //! read/write reference counts, and child slots. `mutate = true` enables
-//! six deliberate scheduler bugs -- a full non-blocking write overwrites
+//! nine deliberate scheduler bugs -- a full non-blocking write overwrites
 //! the oldest byte instead of EAGAIN, a drained pipe after the writer
 //! closed returns EAGAIN instead of EOF, `wait` returns `code + 1`, a
 //! write with no readers is buffered instead of EPIPE, an empty
-//! non-blocking read blocks instead of EAGAIN, and `dup` forgets the
-//! reference count -- so the oracle fails deterministically and Ephyra
-//! shrinks to a minimal op sequence.
+//! non-blocking read blocks instead of EAGAIN, `dup` forgets the
+//! reference count, `dup2` leaks the overwritten target's reference,
+//! `poll` reports bare `POLLIN`/`POLLOUT` readiness without the level or
+//! hangup/error bits, and `close` leaks the closed fd's reference -- so
+//! the oracle fails deterministically and Ephyra shrinks to a minimal op
+//! sequence.
 
 use crate::case::{SchedCase, SchedOp};
 use serde::{Deserialize, Serialize};
@@ -26,9 +31,17 @@ pub const EAGAIN: i32 = 11;
 pub const EMFILE: i32 = 24;
 pub const EPIPE: i32 = 32;
 
+/// Poll readiness bits (A2-1195): data available, space available, the
+/// write end has no readers, the read end has no writers.
+pub const POLLIN: u8 = 0x01;
+pub const POLLOUT: u8 = 0x04;
+pub const POLLERR: u8 = 0x08;
+pub const POLLHUP: u8 = 0x10;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchedOutcome {
-    /// Return value on success (read byte / 0 for EOF, Spawn/Wait code).
+    /// Return value on success (read byte / 0 for EOF, Spawn/Wait code,
+    /// dup2 target fd, poll mask).
     pub value: i32,
     /// errno when `ok` is false.
     pub err: i32,
@@ -37,20 +50,25 @@ pub struct SchedOutcome {
     pub blocked: bool,
     /// Read drained a pipe whose last write end is closed.
     pub eof: bool,
+    /// Poll readiness mask (0 for every other op).
+    pub mask: u8,
 }
 
 impl SchedOutcome {
     fn ok(value: i32) -> Self {
-        Self { value, err: 0, ok: true, blocked: false, eof: false }
+        Self { value, err: 0, ok: true, blocked: false, eof: false, mask: 0 }
     }
     fn err(err: i32) -> Self {
-        Self { value: -1, err, ok: false, blocked: false, eof: false }
+        Self { value: -1, err, ok: false, blocked: false, eof: false, mask: 0 }
     }
     fn blocked() -> Self {
-        Self { value: -1, err: 0, ok: false, blocked: true, eof: false }
+        Self { value: -1, err: 0, ok: false, blocked: true, eof: false, mask: 0 }
     }
     fn eof() -> Self {
-        Self { value: 0, err: 0, ok: true, blocked: false, eof: true }
+        Self { value: 0, err: 0, ok: true, blocked: false, eof: true, mask: 0 }
+    }
+    fn poll(mask: u8) -> Self {
+        Self { value: mask as i32, err: 0, ok: true, blocked: false, eof: false, mask }
     }
 }
 
@@ -62,6 +80,13 @@ pub struct SchedChecks {
     pub epipe_ok: bool,
     pub fd_ok: bool,
     pub conservation_ok: bool,
+    /// A2-1195: every poll mask matched the oracle.
+    pub poll_ok: bool,
+    /// A2-1195: every dup2 return/errno matched.
+    pub dup2_ok: bool,
+    /// A2-1195: each pipe's read/write counters equal the open fds that
+    /// reference it (catches leaked references that no later op observes).
+    pub refcount_ok: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -135,6 +160,15 @@ impl Model {
                 Some(v)
             }
             _ => None,
+        }
+    }
+
+    /// Drop one reference held by `fd` (a no-op when it is closed).
+    fn drop_ref(&mut self, fd: usize) {
+        match self.fds[fd] {
+            Fd::Closed => {}
+            Fd::Read(i) => self.pipes[i].read_refs = self.pipes[i].read_refs.saturating_sub(1),
+            Fd::Write(i) => self.pipes[i].write_refs = self.pipes[i].write_refs.saturating_sub(1),
         }
     }
 
@@ -256,18 +290,73 @@ impl Model {
                 }
                 match self.fds[fd as usize] {
                     Fd::Closed => SchedOutcome::err(EBADF),
-                    Fd::Write(i) => {
-                        let p = &mut self.pipes[i];
-                        p.write_refs = p.write_refs.saturating_sub(1);
+                    _ => {
+                        if !self.bug {
+                            // Bug J: the closed fd keeps its reference.
+                            self.drop_ref(fd as usize);
+                        }
                         self.fds[fd as usize] = Fd::Closed;
                         SchedOutcome::ok(0)
                     }
+                }
+            }
+            SchedOp::Dup2 { from, to } => {
+                if from >= 8 || to >= 8 {
+                    return SchedOutcome::err(EBADF);
+                }
+                let kind = self.fds[from as usize];
+                if matches!(kind, Fd::Closed) {
+                    return SchedOutcome::err(EBADF);
+                }
+                if from == to {
+                    return SchedOutcome::ok(to as i32);
+                }
+                if !self.bug {
+                    // Bug G: the overwritten target's reference is leaked.
+                    self.drop_ref(to as usize);
+                }
+                self.fds[to as usize] = kind;
+                match kind {
+                    Fd::Read(i) => self.pipes[i].read_refs += 1,
+                    Fd::Write(i) => self.pipes[i].write_refs += 1,
+                    Fd::Closed => unreachable!(),
+                }
+                SchedOutcome::ok(to as i32)
+            }
+            SchedOp::Poll { fd } => {
+                if fd >= 8 {
+                    return SchedOutcome::err(EBADF);
+                }
+                match self.fds[fd as usize] {
+                    Fd::Closed => SchedOutcome::err(EBADF),
                     Fd::Read(i) => {
-                        let p = &mut self.pipes[i];
-                        p.read_refs = p.read_refs.saturating_sub(1);
-                        p.buf.clear();
-                        self.fds[fd as usize] = Fd::Closed;
-                        SchedOutcome::ok(0)
+                        let p = &self.pipes[i];
+                        let mut mask = 0u8;
+                        if !p.buf.is_empty() {
+                            mask |= POLLIN;
+                        }
+                        if p.write_refs == 0 {
+                            mask |= POLLHUP;
+                        }
+                        if self.bug {
+                            // Bug H: readiness ignores level/hangup state.
+                            mask = POLLIN;
+                        }
+                        SchedOutcome::poll(mask)
+                    }
+                    Fd::Write(i) => {
+                        let p = &self.pipes[i];
+                        let mut mask = 0u8;
+                        if p.buf.len() < p.cap as usize {
+                            mask |= POLLOUT;
+                        }
+                        if p.read_refs == 0 {
+                            mask |= POLLERR;
+                        }
+                        if self.bug {
+                            mask = POLLOUT;
+                        }
+                        SchedOutcome::poll(mask)
                     }
                 }
             }
@@ -391,6 +480,61 @@ fn oracle(case: &SchedCase) -> Vec<SchedOutcome> {
                 }
                 _ => SchedOutcome::err(EBADF),
             },
+            SchedOp::Dup2 { from, to } => {
+                if from >= 8 || to >= 8 {
+                    SchedOutcome::err(EBADF)
+                } else {
+                    match fds[from as usize] {
+                        Ofd::Closed => SchedOutcome::err(EBADF),
+                        _ if from == to => SchedOutcome::ok(to as i32),
+                        Ofd::Read(i) => {
+                            match fds[to as usize] {
+                                Ofd::Read(j) => rrefs[j] = rrefs[j].saturating_sub(1),
+                                Ofd::Write(j) => wrefs[j] = wrefs[j].saturating_sub(1),
+                                Ofd::Closed => {}
+                            }
+                            fds[to as usize] = Ofd::Read(i);
+                            rrefs[i] += 1;
+                            SchedOutcome::ok(to as i32)
+                        }
+                        Ofd::Write(i) => {
+                            match fds[to as usize] {
+                                Ofd::Read(j) => rrefs[j] = rrefs[j].saturating_sub(1),
+                                Ofd::Write(j) => wrefs[j] = wrefs[j].saturating_sub(1),
+                                Ofd::Closed => {}
+                            }
+                            fds[to as usize] = Ofd::Write(i);
+                            wrefs[i] += 1;
+                            SchedOutcome::ok(to as i32)
+                        }
+                    }
+                }
+            }
+            SchedOp::Poll { fd } => match fds.get(fd as usize) {
+                Some(Ofd::Read(i)) => {
+                    let i = *i;
+                    let mut mask = 0u8;
+                    if !fifos[i].is_empty() {
+                        mask |= POLLIN;
+                    }
+                    if wrefs[i] == 0 {
+                        mask |= POLLHUP;
+                    }
+                    SchedOutcome::poll(mask)
+                }
+                Some(Ofd::Write(i)) => {
+                    let i = *i;
+                    let mut mask = 0u8;
+                    if fifos[i].len() < caps[i] as usize {
+                        mask |= POLLOUT;
+                    }
+                    if rrefs[i] == 0 {
+                        mask |= POLLERR;
+                    }
+                    SchedOutcome::poll(mask)
+                }
+                _ => SchedOutcome::err(EBADF),
+            },
             SchedOp::Close { fd } => match fds.get(fd as usize) {
                 Some(Ofd::Write(i)) => {
                     wrefs[*i] = wrefs[*i].saturating_sub(1);
@@ -399,7 +543,6 @@ fn oracle(case: &SchedCase) -> Vec<SchedOutcome> {
                 }
                 Some(Ofd::Read(i)) => {
                     rrefs[*i] = rrefs[*i].saturating_sub(1);
-                    fifos[*i].clear();
                     fds[fd as usize] = Ofd::Closed;
                     SchedOutcome::ok(0)
                 }
@@ -430,6 +573,8 @@ pub fn run_sched(case: &SchedCase, mutate: bool) -> Result<SchedResult, String> 
     let mut epipe_ok = true;
     let mut fd_ok = true;
     let mut conservation_ok = true;
+    let mut poll_ok = true;
+    let mut dup2_ok = true;
     for (op, (g, w)) in case.ops.iter().zip(got.iter().zip(want.iter())) {
         if classify(g) != classify(w) {
             match *op {
@@ -448,8 +593,15 @@ pub fn run_sched(case: &SchedCase, mutate: bool) -> Result<SchedResult, String> 
                         eagain_ok = false
                     }
                 }
+                SchedOp::Poll { .. } => poll_ok = false,
+                SchedOp::Dup2 { .. } => dup2_ok = false,
                 _ => fd_ok = false,
             }
+        }
+        // Poll masks are part of the contract even when both sides
+        // succeeded (the clean oracle reports the exact readiness bits).
+        if matches!(op, SchedOp::Poll { .. }) && g.mask != w.mask {
+            poll_ok = false;
         }
         // Wait/wait-any values are part of the contract even when both
         // sides succeeded (the clean oracle returns the exact exit code).
@@ -476,7 +628,28 @@ pub fn run_sched(case: &SchedCase, mutate: bool) -> Result<SchedResult, String> 
         }
     }
 
-    let checks = SchedChecks { exit_codes_ok, eagain_ok, eof_ok, epipe_ok, fd_ok, conservation_ok };
+    // Refcounted-endpoint invariant: every pipe's counters must equal
+    // the number of open fds that still reference that end (A2-1195).
+    let mut refcount_ok = true;
+    for (i, p) in m.pipes.iter().enumerate() {
+        let r = m.fds.iter().filter(|f| matches!(**f, Fd::Read(j) if j == i)).count() as u8;
+        let w = m.fds.iter().filter(|f| matches!(**f, Fd::Write(j) if j == i)).count() as u8;
+        if r != p.read_refs || w != p.write_refs {
+            refcount_ok = false;
+        }
+    }
+
+    let checks = SchedChecks {
+        exit_codes_ok,
+        eagain_ok,
+        eof_ok,
+        epipe_ok,
+        fd_ok,
+        conservation_ok,
+        poll_ok,
+        dup2_ok,
+        refcount_ok,
+    };
     let sig = if !checks.exit_codes_ok {
         Some("sched:exit_code".to_string())
     } else if !checks.eof_ok {
@@ -485,6 +658,12 @@ pub fn run_sched(case: &SchedCase, mutate: bool) -> Result<SchedResult, String> 
         Some("sched:epipe".to_string())
     } else if !checks.eagain_ok {
         Some("sched:eagain".to_string())
+    } else if !checks.poll_ok {
+        Some("sched:poll".to_string())
+    } else if !checks.dup2_ok {
+        Some("sched:dup2".to_string())
+    } else if !checks.refcount_ok {
+        Some("sched:refcount".to_string())
     } else if !checks.conservation_ok {
         Some("sched:conservation".to_string())
     } else if !checks.fd_ok {
