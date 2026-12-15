@@ -137,8 +137,7 @@ run_boot() { # banks
     printf 'scripts/emu-run.sh' > "$dir/run.cmd.txt"
     printf ' %q' "${args[@]}" >> "$dir/run.cmd.txt"; printf '\n' >> "$dir/run.cmd.txt"
     emu_container_new CNAME
-    args+=(-n "$CNAME")
-    scripts/emu-run.sh "${args[@]}" > "$dir/runner.log" 2>&1
+    scripts/emu-run.sh -n "$CNAME" "${args[@]}" > "$dir/runner.log" 2>&1
     local rc=$?
     emu_container_cleanup
     echo "  emu-run rc=$rc -> $dir/run/result.json"
