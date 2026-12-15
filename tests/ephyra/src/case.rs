@@ -4873,3 +4873,216 @@ fn mutate_flow(c: &NfsFlowCase, g: &mut Source) -> NfsFlowCase {
 pub fn nfscp_flow_gen() -> impl ephyra::Gen<Value = NfsFlowCase> {
     gen_flow.with_shrink(shrink_flow).with_mutate(mutate_flow).boxed()
 }
+
+// ---- A2-1183: chime_ay (the 6522 VIA -> AY-3-8910 bus-cycle oracle) ----
+
+/// Which chime_core.h entry point one case drives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChimeAyOp {
+    /// `chime_probe()` (the T1L-L presence probe).
+    Probe,
+    /// `chime_play()` (the docs/BRANDING.md nine-note sequence).
+    Play,
+    /// A generated `chime_ay_write(reg, val)` sequence.
+    WriteSeq,
+    /// `chime_boot(cmdline)` (probe + play unless the line says no).
+    Boot,
+    /// `chime_nochime(cmdline)` (the boot-option word matcher).
+    Nochime,
+}
+
+pub const CHIME_AY_MAX_WRITES: usize = 4;
+pub const CHIME_AY_CMDLINE_MAX: usize = 40;
+
+/// One chime_ay scenario: the bus state it starts from, what runs, and
+/// the randomized register/value or boot-line inputs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChimeAyCase {
+    pub op: ChimeAyOp,
+    /// Slot 4 present (Mockingboard) or floating.
+    pub card: bool,
+    /// The T1L-L byte the kernel armed T1 with (the probe restores it).
+    pub t1_saved: u8,
+    /// The AY control bus at entry: in reset (`0x00`) or idle (`0x04`).
+    pub init_orb: u8,
+    /// Port A (the AY data bus) at entry.
+    pub init_ora: u8,
+    /// The generated AY register number / value pairs (`WriteSeq`).
+    pub writes: Vec<AyWrite>,
+    /// The boot option line (`Boot`/`Nochime`).
+    pub cmdline: String,
+}
+
+pub type AyWrite = (u8, u8);
+
+impl ChimeAyCase {
+    pub fn in_support(&self) -> bool {
+        self.writes.len() <= CHIME_AY_MAX_WRITES
+            && self.cmdline.len() <= CHIME_AY_CMDLINE_MAX
+            && self
+                .cmdline
+                .bytes()
+                .all(|b| b == b'\t' || (b' '..=b'~').contains(&b))
+            && (self.init_orb == 0x00 || self.init_orb == 0x04)
+    }
+
+    pub fn size(&self) -> u64 {
+        40 + self.writes.len() as u64 * 24
+            + self.cmdline.len() as u64
+            + if self.card { 4 } else { 0 }
+            + if self.t1_saved != 0 { 2 } else { 0 }
+            + if self.init_ora != 0 { 2 } else { 0 }
+    }
+}
+
+/// The word pool the boot-line generator draws from: the option itself,
+/// a realistic neighbour, and the near misses a substring check would
+/// wrongly accept.
+const CHIME_WORDS: &[&str] = &[
+    "nochime",
+    "nodrv=ssc",
+    "timer=auto",
+    "verbose",
+    "quiet",
+    "nochimex",
+    "xnochime",
+    "NOCHIME",
+    "nochem",
+    "nochime!",
+];
+
+fn gen_chime_cmdline(g: &mut Source) -> String {
+    let n = g.int(0usize..=4);
+    let mut words: Vec<&str> = Vec::new();
+    let mut placed = false;
+    for i in 0..n {
+        let w = if !placed && (i == n - 1 || g.bool_with(0.55)) {
+            placed = true;
+            "nochime"
+        } else {
+            CHIME_WORDS[g.int(0..CHIME_WORDS.len())]
+        };
+        words.push(w);
+    }
+    let sep = if g.bool_with(0.2) { "\t" } else { " " };
+    let mut s = words.join(sep);
+    if !s.is_empty() {
+        if g.bool_with(0.15) {
+            s.insert(0, ' ');
+        }
+        if g.bool_with(0.15) {
+            s.push(' ');
+        }
+    }
+    s.truncate(CHIME_AY_CMDLINE_MAX);
+    s
+}
+
+fn gen_chime_ay(g: &mut Source) -> ChimeAyCase {
+    let op = *g.weighted(&[
+        (2, ChimeAyOp::Probe),
+        (3, ChimeAyOp::Play),
+        (3, ChimeAyOp::WriteSeq),
+        (2, ChimeAyOp::Boot),
+        (2, ChimeAyOp::Nochime),
+    ]);
+    let writes = if op == ChimeAyOp::WriteSeq {
+        let n = g.int(1usize..=CHIME_AY_MAX_WRITES);
+        (0..n)
+            .map(|_| (g.int(0u8..=0x0F), g.int(0u8..=0xFF)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let cmdline = if matches!(op, ChimeAyOp::Boot | ChimeAyOp::Nochime) {
+        gen_chime_cmdline(g)
+    } else {
+        String::new()
+    };
+    ChimeAyCase {
+        op,
+        card: g.bool_with(0.6),
+        t1_saved: *g.pick(&[0u8, 0xA5, 0x5A, 0xFF, 0x80, 0x01]),
+        init_orb: *g.pick(&[0x00u8, 0x04]),
+        init_ora: *g.pick(&[0u8, 0xFF, 0x80, 0x55, 0xAA]),
+        writes,
+        cmdline,
+    }
+}
+
+fn shrink_chime_ay(
+    c: &ChimeAyCase,
+    visitor: &mut dyn FnMut(ChimeAyCase) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    let try_visit = |cand: ChimeAyCase,
+                     visitor: &mut dyn FnMut(ChimeAyCase) -> ControlFlow<()>|
+     -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    if !c.writes.is_empty() {
+        let mut cand = c.clone();
+        cand.writes.pop();
+        try_visit(cand, visitor)?;
+    }
+    if !c.cmdline.is_empty() {
+        let mut cand = c.clone();
+        if let Some(cut) = cand.cmdline.rfind([' ', '\t']) {
+            cand.cmdline.truncate(cut);
+        } else {
+            cand.cmdline.clear();
+        }
+        try_visit(cand, visitor)?;
+        if c.cmdline.contains("nochime") {
+            let mut cand = c.clone();
+            cand.cmdline = "nochime".into();
+            try_visit(cand, visitor)?;
+        }
+    }
+    if c.t1_saved != 0 {
+        let mut cand = c.clone();
+        cand.t1_saved = 0;
+        try_visit(cand, visitor)?;
+    }
+    if c.init_ora != 0 {
+        let mut cand = c.clone();
+        cand.init_ora = 0;
+        try_visit(cand, visitor)?;
+    }
+    if c.card {
+        let mut cand = c.clone();
+        cand.card = false;
+        try_visit(cand, visitor)?;
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_chime_ay(c: &ChimeAyCase, g: &mut Source) -> ChimeAyCase {
+    let mut m = c.clone();
+    match g.int(0u8..=4) {
+        0 => m.card = !m.card,
+        1 => m.t1_saved = g.int(0u8..=0xFF),
+        2 => m.init_ora = g.int(0u8..=0xFF),
+        3 => {
+            if m.op == ChimeAyOp::WriteSeq && !m.writes.is_empty() {
+                let i = g.int(0..m.writes.len());
+                m.writes[i] = (g.int(0u8..=0x0F), g.int(0u8..=0xFF));
+            } else {
+                m.cmdline = gen_chime_cmdline(g);
+            }
+        }
+        _ => m.cmdline = gen_chime_cmdline(g),
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the chime_ay slice, shrinker/mutator attached.
+pub fn chime_ay_gen() -> impl ephyra::Gen<Value = ChimeAyCase> {
+    gen_chime_ay.with_shrink(shrink_chime_ay).with_mutate(mutate_chime_ay).boxed()
+}

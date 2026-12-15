@@ -6,6 +6,7 @@
 pub mod b1c;
 pub mod bank1;
 pub mod campaign;
+pub mod chime_ay;
 pub mod comp;
 pub mod case;
 pub mod diff;

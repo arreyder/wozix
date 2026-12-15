@@ -20,6 +20,7 @@ use crate::case::{
     MshCase, MshRedir, NfsCase, NfsOp, NfsReply, msh_redir_gen, nfscp_xdr_gen,
     DfsCase, DfsFault, DfsFile, DfsKind, DfsOp, prodoscp_fatcp_gen,
     NfsCmd, NfsFault, NfsFlowCase, NfsProc, nfscp_flow_gen,
+    ChimeAyCase, ChimeAyOp, chime_ay_gen,
 };
 use crate::guest::{self, CaptureSummary};
 use crate::ticket::FailureRecord;
@@ -342,6 +343,11 @@ fn artifact_hashes() -> BTreeMap<String, String> {
     add("vfs", crate::vfs::vfs_artifact_map(), &mut m);
     add("net", crate::net::net_artifact_map(), &mut m);
     add("perf", crate::perf::perf_artifact_map(), &mut m);
+    if let Ok(p) = crate::chime_ay::chime_h_path() {
+        if let Some(h) = sha256_file(&p) {
+            m.insert("chime:chime_core.h".into(), h);
+        }
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(h) = sha256_file(&exe) {
             m.insert("binary:a2-ephyra".into(), h);
@@ -1738,6 +1744,7 @@ pub fn find_failure(slice: &str, seeds: &[u64], cases: u64, mutate: bool) -> Opt
         "msh_redir" => find!(msh_redir_gen(), MshCase, crate::msh_redir::run_msh_redir_clean),
         "prodoscp_fatcp" => find!(prodoscp_fatcp_gen(), DfsCase, crate::prodoscp_fatcp::run_prodoscp_fatcp_clean),
         "nfscp" => find!(nfscp_flow_gen(), NfsFlowCase, crate::nfscp::run_nfscp_flow_clean),
+        "chime_ay" => find!(chime_ay_gen(), ChimeAyCase, crate::chime_ay::run_chime_ay_clean),
         _ => None,
     }
 }
@@ -2301,6 +2308,96 @@ fn run_nfscp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     finish("nfscp", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
+fn chime_ay_op_tag(op: ChimeAyOp) -> &'static str {
+    match op {
+        ChimeAyOp::Probe => "probe",
+        ChimeAyOp::Play => "play",
+        ChimeAyOp::WriteSeq => "write",
+        ChimeAyOp::Boot => "boot",
+        ChimeAyOp::Nochime => "nochime",
+    }
+}
+
+fn run_chime_ay_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<ChimeAyCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_chime_ay", seed, per_seed), chime_ay_gen(), |case: ChimeAyCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            a.coverage.insert(format!("op_{}", chime_ay_op_tag(case.op)));
+            a.coverage.insert(if case.card { "card".into() } else { "floating".into() });
+            a.coverage.insert(format!("writes_{}", case.writes.len()));
+            if matches!(case.op, ChimeAyOp::Nochime | ChimeAyOp::Boot) {
+                a.coverage.insert(
+                    if crate::chime_ay::ref_nochime(&case.cmdline) {
+                        "nochime"
+                    } else {
+                        "options"
+                    }
+                    .into(),
+                );
+            }
+            match crate::chime_ay::run_chime_ay(&case, crate::chime_ay::ChimeMut::Clean) {
+                Ok(r) => {
+                    if r.passed {
+                        a.passed += 1
+                    } else {
+                        a.failed += 1
+                    }
+                }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE {
+                s.push(case);
+            }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    // Guaranteed witness for the MissingLatchIdle mutation: one AY
+    // register write is enough for the pre-fix order to latch the data
+    // byte as the register address (the A2-1161 real-Slot-4 static).
+    stored.insert(
+        0,
+        ChimeAyCase {
+            op: ChimeAyOp::WriteSeq,
+            card: true,
+            t1_saved: 0,
+            init_orb: 0x04,
+            init_ora: 0,
+            writes: vec![(0x08, 12)],
+            cmdline: String::new(),
+        },
+    );
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    for c in &stored {
+        kill.attempts += 1;
+        if let Ok(r) = crate::chime_ay::run_chime_ay(c, crate::chime_ay::ChimeMut::MissingLatchIdle) {
+            if !r.passed {
+                kill.killed = true;
+                kill.signature = r.failure_signature.clone();
+                break;
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::chime_ay::run_chime_ay(c, crate::chime_ay::ChimeMut::Clean),
+            crate::chime_ay::run_chime_ay(c, crate::chime_ay::ChimeMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("chime_ay", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
 /// Run the bounded campaign and return the manifest. Timing per slice
 /// is measured around the slice body by re-timing in `run_campaign`
 /// wrapper: the per-slice `wall_seconds` covers only the counting
@@ -2392,7 +2489,7 @@ pub fn run_campaign_with_force(
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 22] = [
+const SLICES: [(&str, SliceFn); 23] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -2415,6 +2512,7 @@ const SLICES: [(&str, SliceFn); 22] = [
     ("msh_redir", run_msh_redir_slice),
     ("prodoscp_fatcp", run_prodoscp_fatcp_slice),
     ("nfscp", run_nfscp_slice),
+    ("chime_ay", run_chime_ay_slice),
 ];
 
 // Keep CardState referenced for coverage consumers of copy cases.
