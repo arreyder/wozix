@@ -9,6 +9,16 @@
  *   pkg [-d DIR] install <name>  fetch + SHA-256 verify + atomic install to /bin
  *   pkg [-d DIR] remove <name>   uninstall from /bin
  *
+ * Remote/static repos (A2-1076): with no -d, the commands above operate on
+ * the merged cache that `pkg update` refreshes from every repo listed in
+ * /etc/pkg.repos (http:// URL or local directory, one per line) into
+ * /var/cache/pkg/repo<N>.txt. `pkg repo {list,add,remove}` edits that file,
+ * `pkg upgrade` reinstalls tracked packages (/var/db/pkg/installed.txt)
+ * whose index entry changed, and installs land lowercase + chmod 0755.
+ * Fetching streams over a chip socket (dotted IPv4; the FujiNet gateway
+ * fallback did not fit the $BE00 image — see docs/packages.md); sizes and
+ * SHA-256 are verified fail-closed before the target is replaced.
+ *
  * Pure ISO C: no maux-specific headers, so the same file compiles for the
  * 6502 target and for the host unit test (which #includes it with main
  * renamed). main() only returns (never exit()s) so the host test can drive
@@ -17,6 +27,10 @@
  * Exit codes: 0 ok, 1 operational error (missing package, I/O, checksum
  * mismatch, corrupt index), 2 usage error.
  */
+#ifndef __mos__
+#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE 1
+#endif
 #include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -24,7 +38,16 @@
 #include <string.h>
 
 #if defined(__mos__) || defined(__CC65__)
+#include <fcntl.h>
+#include <ksock.h>
+#include <kstat.h>
 #include <maux.h> /* maux_syscall prototype (correct __fastcall__) */
+#include <net.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include "../../os/maux/netd/netd_ipc.h"
+#include "ksockcli.h"
+#include "lanfmt.h"
 /* ProDOS MLI call numbers (cf. sdk/maux/common/internal.h) and the libc
  * length-prefixed path converter (sdk/maux/common/fileio.c); declared
  * locally so pkg.c stays a single file. Host builds never see this. */
@@ -55,14 +78,59 @@ static int stamp_bin(const char *tmp)
         return e;
     return 0;
 }
+
+/* chmod 0755 via SYS_VSETATTR directly: pulling the SDK chmod() (vfs_sys.o)
+ * into this link trips the LLVM-MOS register allocator ("ran out of
+ * registers in function 'chmod'"). ProDOS has no mode bits; there the
+ * $C3 access byte from stamp_bin is the executable marker. */
+static void pkg_chmod0755(const char *path)
+{
+    struct maux_vsetattr a;
+    a.path = path;
+    a.mask = VSA_M_MODE;
+    a.mode = 0755;
+    a.uid = 0;
+    a.gid = 0;
+    a.mtime = 0;
+    (void)maux_vsetattr(&a);
+}
+#else
+#include <netdb.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include "lanfmt.h"
 #endif
 
 #define REPO_DIR_DEFAULT "/usr/pkg"
+#define REPOS_FILE_DEFAULT "/etc/pkg.repos"
+#define CACHE_DIR_DEFAULT "/var/cache/pkg"
+#define DB_FILE_DEFAULT "/var/db/pkg/installed.txt"
+/* Test-overridable paths (the host test points these at temp dirs). */
+static const char *pkg_repos_file = REPOS_FILE_DEFAULT;
+static const char *pkg_cache_dir = CACHE_DIR_DEFAULT;
+static const char *pkg_db_file = DB_FILE_DEFAULT;
 #define BIN_DIR "/bin"
 #define TEMP_NAME "pkg.tmp"
-#define MAX_LINE 2048
+#define MAX_LINE 1024
 #define COPY_CHUNK 4096
 #define PATH_MAX_LOCAL 512
+/* Cold-path functions live in the Language Card overlay (.lc.text, 12 KiB
+ * at $D000) when built with -DPKG_USE_LC (see the pkg.bin Makefile rule);
+ * the $BE00 main-RAM budget cannot hold text + SHA-256 + HTTP fetch +
+ * repo/tracking logic at -Os/-Oz alone. Empty on host builds. */
+#if defined(PKG_USE_LC) && (defined(__mos__) || defined(__CC65__))
+#define PKG_LC __attribute__((noinline, section(".lc.text")))
+#else
+#define PKG_LC
+#endif
+#define PKG_NOINLINE __attribute__((noinline))
+/* Shared scratch (the image budget is tight: $BE00 ceiling). Each buffer
+ * has exactly one live user at a time; see the call sites. */
+static char pkg_line[MAX_LINE];       /* one text line (index/repos/db) */
+static char pkg_scratch[PATH_MAX_LOCAL]; /* ensure_dir working copy */
+static char pkg_tmpp[PATH_MAX_LOCAL];    /* "<path>.tmp" for atomic rewrites */
+static unsigned char pkg_chunk[256];     /* stream copy / HTTP read chunk */
 
 #define PKG_OK 0
 #define PKG_ERR 1
@@ -189,9 +257,10 @@ struct pkg_entry {
     char sha[65];
     char *relpath;
     char *summary;
+    char *origin; /* repo base from the cache sidecar, or NULL */
 };
 
-static int is_safe_name(const char *n)
+static PKG_NOINLINE int is_safe_name(const char *n)
 {
     size_t i, len = strlen(n);
     if (len == 0 || len > 64)
@@ -258,6 +327,7 @@ static void free_entries(struct pkg_entry *ents, int n)
         free(ents[i].version);
         free(ents[i].relpath);
         free(ents[i].summary);
+        free(ents[i].origin);
     }
     free(ents);
 }
@@ -296,17 +366,26 @@ static long parse_size(const char *s, int *ok)
     return v;
 }
 
-static struct pkg_entry *read_index(const char *repo, int *count_out, char *errbuf, size_t errlen)
+static PKG_NOINLINE void set_err(char *errbuf, size_t errlen, const char *msg)
 {
-    static char line[MAX_LINE];
-    char path[PATH_MAX_LOCAL];
+    size_t m = strlen(msg);
+    if (m >= errlen)
+        m = errlen - 1;
+    memcpy(errbuf, msg, m);
+    errbuf[m] = '\0';
+}
+
+/* Read one index file at an explicit path. Comment lines (starting '#') are
+ * skipped; a "#pkg-repo <base>" comment (written by `pkg update` into the
+ * cache) stamps every entry's origin so installs know where to fetch. */
+static struct pkg_entry *read_index_path(const char *path, int *count_out, char *errbuf, size_t errlen)
+{
+    char *line = pkg_line;
+    static char originbuf[256]; /* sidecar base cap; longer fails closed */
     FILE *fp;
     struct pkg_entry *ents = NULL;
     int n = 0, cap = 0;
-    if (snprintf(path, sizeof(path), "%s/index.txt", repo) >= (int)sizeof(path)) {
-        snprintf(errbuf, errlen, "repo path too long");
-        return NULL;
-    }
+    originbuf[0] = '\0';
     fp = fopen(path, "r");
     if (!fp) {
         /* errbuf is 256 B at every call site while path can be 511 B:
@@ -314,7 +393,7 @@ static struct pkg_entry *read_index(const char *repo, int *count_out, char *errb
         snprintf(errbuf, errlen, "cannot open index %.200s", path);
         return NULL;
     }
-    while (fgets(line, sizeof(line), fp)) {
+    while (fgets(line, sizeof(pkg_line), fp)) {
         char *f[6], *nl;
         struct pkg_entry *e;
         int ok;
@@ -326,47 +405,57 @@ static struct pkg_entry *read_index(const char *repo, int *count_out, char *errb
             *nl = '\0';
         if (line[0] == '\0')
             continue;
+        if (line[0] == '#') {
+            if (strncmp(line, "#pkg-repo ", 10) == 0) {
+                const char *o = line + 10;
+                size_t m = strlen(o);
+                if (m >= sizeof(originbuf))
+                    m = sizeof(originbuf) - 1;
+                memcpy(originbuf, o, m);
+                originbuf[m] = '\0';
+            }
+            continue;
+        }
         if (split_fields(line, f) != 0) {
-            snprintf(errbuf, errlen, "malformed index line (want 6 fields)");
+            set_err(errbuf, errlen, "malformed index line");
             goto fail;
         }
         if (!is_safe_name(f[0]) || !is_safe_relpath(f[4])) {
-            snprintf(errbuf, errlen, "unsafe name or path in index");
+            set_err(errbuf, errlen, "unsafe name/path in index");
             goto fail;
         }
-        if (n == cap) {
-            int ncap = cap ? cap * 2 : 8;
-            struct pkg_entry *nn = (struct pkg_entry *)realloc(ents, (size_t)ncap * sizeof(*nn));
-            if (!nn) {
-                snprintf(errbuf, errlen, "out of memory");
+        {
+            long sz = parse_size(f[2], &ok);
+            if (!ok || strlen(f[3]) != 64) {
+                set_err(errbuf, errlen, "bad size/sha256 in index");
                 goto fail;
             }
-            ents = nn;
-            cap = ncap;
+            if (n == cap) {
+                int ncap = cap ? cap * 2 : 8;
+                struct pkg_entry *nn = (struct pkg_entry *)realloc(ents, (size_t)ncap * sizeof(*nn));
+                if (!nn) {
+                    set_err(errbuf, errlen, "out of memory");
+                    goto fail;
+                }
+                ents = nn;
+                cap = ncap;
+            }
+            e = &ents[n];
+            e->size = sz;
+            memcpy(e->sha, f[3], 64);
+            e->sha[64] = '\0';
+            e->name = xstrdup(f[0]);
+            e->version = xstrdup(f[1]);
+            e->relpath = xstrdup(f[4]);
+            e->summary = xstrdup(f[5]);
+            e->origin = originbuf[0] ? xstrdup(originbuf) : NULL;
+            n++; /* fail: free_entries() releases this partial entry too */
+            if (!e->name || !e->version || !e->relpath || !e->summary ||
+                (originbuf[0] && !e->origin)) {
+                set_err(errbuf, errlen, "out of memory");
+                goto fail;
+            }
         }
-        e = &ents[n];
-        e->name = xstrdup(f[0]);
-        e->version = xstrdup(f[1]);
-        e->size = parse_size(f[2], &ok);
-        if (!ok || strlen(f[3]) != 64) {
-            free(e->name);
-            free(e->version);
-            snprintf(errbuf, errlen, "bad size or sha256 in index");
-            goto fail;
-        }
-        memcpy(e->sha, f[3], 64);
-        e->sha[64] = '\0';
-        e->relpath = xstrdup(f[4]);
-        e->summary = xstrdup(f[5]);
-        if (!e->name || !e->version || !e->relpath || !e->summary) {
-            free(e->name);
-            free(e->version);
-            free(e->relpath);
-            free(e->summary);
-            snprintf(errbuf, errlen, "out of memory");
-            goto fail;
-        }
-        n++;
     }
     fclose(fp);
     *count_out = n;
@@ -378,6 +467,16 @@ fail:
     return NULL;
 }
 
+static struct pkg_entry *read_index(const char *repo, int *count_out, char *errbuf, size_t errlen)
+{
+    char *path = pkg_tmpp;
+    if (snprintf(path, PATH_MAX_LOCAL, "%s/index.txt", repo) >= (int)PATH_MAX_LOCAL) {
+        set_err(errbuf, errlen, "repo path too long");
+        return NULL;
+    }
+    return read_index_path(path, count_out, errbuf, errlen);
+}
+
 static const struct pkg_entry *find_entry(const struct pkg_entry *ents, int n, const char *name)
 {
     int i;
@@ -387,40 +486,738 @@ static const struct pkg_entry *find_entry(const struct pkg_entry *ents, int n, c
     return NULL;
 }
 
-static int cmd_list(const char *repo)
+/* ---- remote fetch, repo config, cache, installed tracking ---- */
+
+static PKG_NOINLINE int is_http_url(const char *s)
 {
-    struct pkg_entry *ents;
-    int n, i;
-    char err[256] = {0};
-    ents = read_index(repo, &n, err, sizeof(err));
-    if (!ents && n == 0 && err[0] == '\0') {
-        /* Empty index: valid, nothing to list. read_index returns NULL
-         * with no error when the file has no entries. */
+    return strncmp(s, "http://", 7) == 0;
+}
+
+/* Join base + "/" + rel with exactly one slash. Returns 0 on success. */
+static PKG_NOINLINE int join_base(const char *base, const char *rel, char *out, size_t cap)
+{
+    size_t bl = strlen(base), rl = strlen(rel), pos = bl;
+    int slash = !(bl > 0 && base[bl - 1] == '/');
+    if (pos + (slash ? 1 : 0) + rl + 1 > cap)
+        return -1;
+    memcpy(out, base, bl);
+    if (slash)
+        out[pos++] = '/';
+    memcpy(out + pos, rel, rl + 1);
+    return 0;
+}
+
+static PKG_NOINLINE void lower_name(const char *in, char *out, size_t cap)
+{
+    size_t i;
+    for (i = 0; in[i] && i + 1 < cap; i++)
+        out[i] = (in[i] >= 'A' && in[i] <= 'Z') ? (char)(in[i] - 'A' + 'a') : in[i];
+    out[i] = '\0';
+}
+
+/* mkdir -p (best effort; EEXIST is fine). Returns void by design:
+ * callers proceed and surface the real error at file-create time. */
+static PKG_NOINLINE void ensure_dir(const char *path)
+{
+    char *buf = pkg_scratch;
+    size_t i, len = strlen(path);
+    if (len == 0 || len >= PATH_MAX_LOCAL)
+        return;
+    memcpy(buf, path, len + 1);
+    for (i = 1; i < len; i++) {
+        if (buf[i] == '/') {
+            buf[i] = '\0';
+            (void)mkdir(buf, 0755);
+            buf[i] = '/';
+        }
     }
-    if (!ents && (n != 0 || err[0] != '\0')) {
-        fprintf(stderr, "pkg: %s\n", err[0] ? err : "cannot read index");
-        return PKG_ERR;
+    (void)mkdir(buf, 0755);
+}
+
+static PKG_NOINLINE void ensure_parent_dir(const char *filepath)
+{
+    char *buf = pkg_scratch;
+    char *slash;
+    size_t len = strlen(filepath);
+    if (len == 0 || len >= PATH_MAX_LOCAL)
+        return;
+    memcpy(buf, filepath, len + 1);
+    slash = strrchr(buf, '/');
+    if (!slash || slash == buf)
+        return;
+    *slash = '\0';
+    ensure_dir(buf);
+}
+
+/* Stream-copy src to dst, hashing and counting along the way. 0 ok, -1 on
+ * any error (partial dst removed). */
+static PKG_NOINLINE int stream_copy(const char *src, const char *dst, PkgSha256 *sha, long *total_out, int append)
+{
+    unsigned char *chunk = pkg_chunk;
+    FILE *in = fopen(src, "rb");
+    FILE *out;
+    long total = 0;
+    int bad = 0;
+    if (!in)
+        return -1;
+    out = fopen(dst, append ? "ab" : "wb");
+    if (!out) {
+        fclose(in);
+        return -1;
     }
+    if (sha)
+        sha_init(sha);
+    for (;;) {
+        size_t got = fread(chunk, 1, sizeof(pkg_chunk), in);
+        if (got > 0) {
+            if (sha)
+                sha_update(sha, chunk, got);
+            total += (long)got;
+            if (fwrite(chunk, 1, got, out) != got) {
+                bad = 1;
+                break;
+            }
+        }
+        if (got < sizeof(pkg_chunk)) {
+            if (ferror(in))
+                bad = 1;
+            break;
+        }
+    }
+    fclose(in);
+    if (fclose(out) != 0)
+        bad = 1;
+    if (bad) {
+        remove(dst);
+        return -1;
+    }
+    if (total_out)
+        *total_out = total;
+    return 0;
+}
+
+static PKG_NOINLINE int fetch_emit(FILE *out, PkgSha256 *sha, long *total, const unsigned char *buf, unsigned n)
+{
+    if (n == 0)
+        return 0;
+    if (fwrite(buf, 1, n, out) != n)
+        return -1;
+    if (sha)
+        sha_update(sha, buf, n);
+    *total += (long)n;
+    return 0;
+}
+
+static PKG_NOINLINE int write_all_fd(int fd, const char *buf, unsigned n)
+{
+    unsigned off = 0;
+    while (off < n) {
+        int w = (int)write(fd, buf + off, n - off);
+        if (w <= 0)
+            return -1;
+        off += (unsigned)w;
+    }
+    return 0;
+}
+
+#if defined(__mos__) || defined(__CC65__)
+static int pkg_ipv4(const char *s, unsigned char ip[4])
+{
+    int part;
+    for (part = 0; part < 4; part++) {
+        unsigned v = 0;
+        int ndig = 0;
+        if (*s < '0' || *s > '9')
+            return 0;
+        while (*s >= '0' && *s <= '9') {
+            v = v * 10 + (unsigned)(*s - '0');
+            s++;
+            if (++ndig > 3 || v > 255)
+                return 0;
+        }
+        ip[part] = (unsigned char)v;
+        if (part < 3) {
+            if (*s != '.')
+                return 0;
+            s++;
+        }
+    }
+    return *s == '\0';
+}
+#endif
+
+/* One HTTP/1.0 GET of url into dst (streamed; hand-rolled header scan).
+ * On success returns 0 and (optionally) the body's SHA-256 context (already
+ * updated; caller sha_final()s it) and byte count. A non-2xx status, EOF
+ * before the header terminator, or a transport error removes the partial
+ * dst and returns -1. Transport: a chip socket for dotted IPv4 hosts on
+ * the guest (the gateway fallback did not fit the image budget); on the
+ * host, a plain POSIX socket so host tests exercise this same code over
+ * loopback. */
+static PKG_LC int http_fetch_to_file(const char *url, const char *dst, PkgSha256 *sha, long *total_out)
+{
+    static char host[LAN_HOST_MAX];
+    static char path[272]; /* URL path: '/' + a <=256-char relpath */
+    static char hdr[192]; /* status line lives in the first bytes */
+    unsigned char *chunk = pkg_chunk;
+    static union { char req[384]; char spec[384]; } reqspec;
+    unsigned port;
+    FILE *out = NULL;
+    unsigned hlen = 0, used = 0;
+    unsigned char hm = 0, prevlf = 0;
+    int hdone = 0;
+    int status = -1, err = 1, fd = -1;
+    long total = 0;
+
+    if (lan_parse_url(url, host, sizeof(host), &port, path, sizeof(path)) != 0)
+        return -1;
+#if defined(__mos__) || defined(__CC65__)
+    {
+        unsigned char ipb[4];
+        int st, tries;
+        if (!pkg_ipv4(host, ipb))
+            return -1; /* guest fetch needs a dotted IPv4 literal */
+        fd = ksock_open(KSOCK_TCP, ipb, (unsigned short)port, 0);
+        if (fd < 0)
+            return -1;
+        for (tries = 0; tries < 1800; tries++) {
+            st = ksock_status(fd);
+            if (st >= 0 && !(st & KSOCK_ERR) && (st & (KSOCK_CONN | KSOCK_HUP)))
+                break;
+            if (st < 0 || (st & KSOCK_ERR)) {
+                close(fd);
+                return -1;
+            }
+            (void)maux_poll(0, kc_now() + 2);
+        }
+        if (tries == 1800) {
+            close(fd);
+            return -1;
+        }
+    }
+    {
+        int n = snprintf(reqspec.req, sizeof(reqspec.req), "GET %s HTTP/1.0\r\nHost: %s\r\n\r\n", path, host);
+        if (n <= 0 || n >= (int)sizeof(reqspec.req) || write_all_fd(fd, reqspec.req, (unsigned)n) != 0)
+            goto done;
+    }
+#else
+    {
+        struct addrinfo hints, *res = NULL, *ai;
+        char portstr[8];
+        int n;
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_socktype = SOCK_STREAM;
+        hints.ai_family = AF_UNSPEC;
+        snprintf(portstr, sizeof(portstr), "%u", port);
+        if (getaddrinfo(host, portstr, &hints, &res) != 0)
+            return -1;
+        for (ai = res; ai; ai = ai->ai_next) {
+            fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+            if (fd >= 0 && connect(fd, ai->ai_addr, ai->ai_addrlen) == 0)
+                break;
+            if (fd >= 0)
+                close(fd);
+            fd = -1;
+        }
+        freeaddrinfo(res);
+        if (fd < 0)
+            return -1;
+        n = snprintf(reqspec.req, sizeof(reqspec.req), "GET %s HTTP/1.0\r\nHost: %s\r\n\r\n", path, host);
+        if (n <= 0 || n >= (int)sizeof(reqspec.req) || write_all_fd(fd, reqspec.req, (unsigned)n) != 0)
+            goto done;
+    }
+#endif
+    out = fopen(dst, "wb");
+    if (!out)
+        goto done;
+    if (sha)
+        sha_init(sha);
+    err = 0;
+    for (;;) {
+        int r = (int)read(fd, chunk, sizeof(pkg_chunk));
+        if (r < 0) {
+            err = 1;
+            break;
+        }
+        if (r == 0)
+            break;
+        if (!hdone) {
+            unsigned i;
+            for (i = 0; i < (unsigned)r; i++) {
+                unsigned char ch = chunk[i];
+                if (hlen < sizeof(hdr) - 1)
+                    hdr[hlen++] = (char)ch;
+                if ((ch == '\n' && prevlf) || (hm == 3 && ch == '\n')) {
+                    hdone = 1;
+                    used = i + 1;
+                    break;
+                }
+                prevlf = (unsigned char)(ch == '\n');
+                switch (hm) {
+                case 0: hm = (unsigned char)(ch == '\r' ? 1 : 0); break;
+                case 1: hm = (unsigned char)(ch == '\n' ? 2 : (ch == '\r' ? 1 : 0)); break;
+                case 2: hm = (unsigned char)(ch == '\r' ? 3 : 0); break;
+                default: hm = (unsigned char)(ch == '\r' ? 1 : 0); break;
+                }
+            }
+            if (hdone) {
+                hdr[hlen] = '\0';
+                status = lan_http_status(hdr);
+                if (status < 200 || status > 299) {
+                    err = 1;
+                    break;
+                }
+                if (used < (unsigned)r &&
+                    fetch_emit(out, sha, &total, chunk + used, (unsigned)r - used) != 0) {
+                    err = 1;
+                    break;
+                }
+            }
+        } else {
+            if (fetch_emit(out, sha, &total, chunk, (unsigned)r) != 0) {
+                err = 1;
+                break;
+            }
+        }
+    }
+    if (!hdone)
+        err = 1;
+    if (out) {
+        if (fclose(out) != 0)
+            err = 1;
+        out = NULL;
+        if (err)
+            remove(dst);
+    }
+done:
+    if (out) {
+        fclose(out);
+        remove(dst);
+    }
+#if defined(__mos__) || defined(__CC65__)
+    if (fd >= 0)
+        close(fd);
+#else
+    if (fd >= 0)
+        close(fd);
+#endif
+    if (err)
+        return -1;
+    if (total_out)
+        *total_out = total;
+    return 0;
+}
+
+/* ---- /etc/pkg.repos ---- */
+
+static PKG_NOINLINE void free_strs(char **arr, int n)
+{
+    int i;
+    if (!arr)
+        return;
     for (i = 0; i < n; i++)
-        printf("%-10s %-7s %6ld B  %s\n", ents[i].name, ents[i].version, ents[i].size, ents[i].summary);
-    free_entries(ents, n);
+        free(arr[i]);
+    free(arr);
+}
+
+/* Load configured repos (one per line; '#' comments and blanks ignored).
+ * A missing file is not an error: it yields zero repos. */
+/* Raw line reader shared by the repos file and installed.txt: lines with
+ * CR/LF stripped, blank lines skipped. A missing file yields zero lines. */
+static PKG_LC char **read_lines(const char *path, int *n_out)
+{
+    char *line = pkg_line;
+    FILE *f = fopen(path, "r");
+    char **arr = NULL;
+    int n = 0, cap = 0;
+    *n_out = 0;
+    if (!f)
+        return NULL;
+    while (fgets(line, sizeof(pkg_line), f)) {
+        char *nl = strchr(line, '\n');
+        char *cr;
+        if (nl)
+            *nl = '\0';
+        cr = strchr(line, '\r');
+        if (cr)
+            *cr = '\0';
+        if (line[0] == '\0')
+            continue;
+        if (n == cap) {
+            int ncap = cap ? cap * 2 : 4;
+            char **na = (char **)realloc(arr, (size_t)ncap * sizeof(char *));
+            if (!na)
+                break;
+            arr = na;
+            cap = ncap;
+        }
+        arr[n] = xstrdup(line);
+        if (!arr[n])
+            break;
+        n++;
+    }
+    fclose(f);
+    *n_out = n;
+    return arr;
+}
+
+static PKG_LC char **load_repos(int *n_out)
+{
+    char **arr = read_lines(pkg_repos_file, n_out);
+    int i, n = *n_out;
+    for (i = 0; i < n; i++) {
+        if (arr[i][0] == '#') {
+            free(arr[i]);
+            memmove(&arr[i], &arr[i + 1], (size_t)(n - i - 1) * sizeof(char *));
+            n--;
+            i--;
+        }
+    }
+    *n_out = n;
+    return arr;
+}
+
+static PKG_LC int write_lines(const char *path, char **arr, int n)
+{
+    char *tmpp = pkg_tmpp;
+    FILE *f;
+    int i, bad = 0;
+    if (snprintf(tmpp, PATH_MAX_LOCAL, "%s.tmp", path) >= (int)PATH_MAX_LOCAL)
+        return -1;
+    ensure_parent_dir(path);
+    (void)remove(tmpp); /* ProDOS CREATE fails if the temp already exists */
+    f = fopen(tmpp, "w");
+    if (!f)
+        return -1;
+    for (i = 0; i < n; i++)
+        if (fprintf(f, "%s\n", arr[i]) < 0)
+            bad = 1;
+    if (fclose(f) != 0)
+        bad = 1;
+    if (bad) {
+        remove(tmpp);
+        return -1;
+    }
+    (void)remove(path);
+    if (rename(tmpp, path) != 0) {
+        remove(tmpp);
+        return -1;
+    }
+    return 0;
+}
+
+static PKG_LC int save_repos(char **arr, int n)
+{
+    return write_lines(pkg_repos_file, arr, n);
+}
+
+static int cmd_repo_list(void)
+{
+    char **repos;
+    int n, i;
+    repos = load_repos(&n);
+    for (i = 0; i < n; i++)
+        printf("%s\n", repos[i]);
+    free_strs(repos, n);
     return PKG_OK;
 }
 
-static int cmd_info(const char *repo, const char *name)
+static PKG_LC int cmd_repo_add(const char *url)
 {
-    struct pkg_entry *ents;
-    int n;
-    const struct pkg_entry *e;
-    char err[256] = {0};
-    (void)err;
-    if (!is_safe_name(name)) {
-        fprintf(stderr, "pkg: bad package name\n");
+    char **repos;
+    int n, i;
+    size_t len = strlen(url);
+    if (len == 0 || len >= PATH_MAX_LOCAL || url[0] == '#')
+        return PKG_USAGE;
+    repos = load_repos(&n);
+    for (i = 0; i < n; i++) {
+        if (strcmp(repos[i], url) == 0) {
+            printf("pkg: repo already present: %s\n", url);
+            free_strs(repos, n);
+            return PKG_OK;
+        }
+    }
+    {
+        char **na = (char **)realloc(repos, (size_t)(n + 1) * sizeof(char *));
+        if (!na) {
+            free_strs(repos, n);
+            return PKG_ERR;
+        }
+        repos = na;
+    }
+    repos[n] = xstrdup(url);
+    if (!repos[n] || save_repos(repos, n + 1) != 0) {
+        fprintf(stderr, "pkg: cannot write %s\n", pkg_repos_file);
+        free(repos[n]);
+        free_strs(repos, n);
         return PKG_ERR;
     }
-    ents = read_index(repo, &n, err, sizeof(err));
-    if (!ents && (n != 0 || err[0] != '\0')) {
-        fprintf(stderr, "pkg: %s\n", err[0] ? err : "cannot read index");
+    free_strs(repos, n + 1);
+    printf("Added repo %s\n", url);
+    return PKG_OK;
+}
+
+static PKG_LC int cmd_repo_remove(const char *url)
+{
+    char **repos;
+    int n, i, found = 0;
+    repos = load_repos(&n);
+    for (i = 0; i < n; i++) {
+        if (strcmp(repos[i], url) == 0) {
+            free(repos[i]);
+            memmove(&repos[i], &repos[i + 1], (size_t)(n - i - 1) * sizeof(char *));
+            n--;
+            found = 1;
+            break;
+        }
+    }
+    if (!found) {
+        fprintf(stderr, "pkg: no such repo: %s\n", url);
+        free_strs(repos, n);
+        return PKG_ERR;
+    }
+    if (save_repos(repos, n) != 0) {
+        fprintf(stderr, "pkg: cannot write %s\n", pkg_repos_file);
+        free_strs(repos, n);
+        return PKG_ERR;
+    }
+    free_strs(repos, n);
+    printf("Removed repo %s\n", url);
+    return PKG_OK;
+}
+
+/* ---- /var/cache/pkg index cache ---- */
+
+static PKG_LC int fetch_repo_index(const char *base, const char *cachepath)
+{
+    char *tmp = pkg_tmpp, *src = pkg_scratch;
+    int bad = 0;
+    FILE *out;
+    ensure_dir(pkg_cache_dir);
+    if (snprintf(tmp, PATH_MAX_LOCAL, "%s.tmp", cachepath) >= (int)PATH_MAX_LOCAL)
+        return -1;
+    if (join_base(base, "index.txt", src, PATH_MAX_LOCAL) != 0)
+        return -1;
+    if (is_http_url(base)) {
+        if (http_fetch_to_file(src, tmp, NULL, NULL) != 0)
+            return -1;
+    } else {
+        if (stream_copy(src, tmp, NULL, NULL, 0) != 0)
+            return -1;
+    }
+    out = fopen(cachepath, "wb");
+    if (!out) {
+        remove(tmp);
+        return -1;
+    }
+    if (fprintf(out, "#pkg-repo %s\n", base) < 0)
+        bad = 1;
+    if (fclose(out) != 0)
+        bad = 1;
+    if (!bad && stream_copy(tmp, cachepath, NULL, NULL, 1) != 0)
+        bad = 1;
+    remove(tmp);
+    if (bad) {
+        remove(cachepath);
+        return -1;
+    }
+    /* Fail closed: never keep an index pkg itself cannot parse. */
+    {
+        int n = 0;
+        char err[256] = {0};
+        struct pkg_entry *ents = read_index_path(cachepath, &n, err, sizeof(err));
+        if (!ents && err[0]) {
+            fprintf(stderr, "pkg: %s\n", err);
+            remove(cachepath);
+            return -1;
+        }
+        free_entries(ents, n);
+    }
+    return 0;
+}
+
+static PKG_LC int cmd_update(void)
+{
+    char **repos;
+    int n, i, fails = 0;
+    static char cachepath[288];
+    repos = load_repos(&n);
+    if (n == 0) {
+        fprintf(stderr, "pkg: no repos in %s\n",
+                pkg_repos_file);
+        free_strs(repos, n);
+        return PKG_ERR;
+    }
+    for (i = 0; i < n; i++) {
+        if (snprintf(cachepath, sizeof(cachepath), "%s/repo%d.txt", pkg_cache_dir, i) >=
+            (int)sizeof(cachepath)) {
+            fails++;
+            continue;
+        }
+        if (fetch_repo_index(repos[i], cachepath) != 0) {
+            fprintf(stderr, "pkg: update failed for %s\n", repos[i]);
+            fails++;
+        } else {
+            printf("Updated %s\n", repos[i]);
+        }
+    }
+    free_strs(repos, n);
+    return fails ? PKG_ERR : PKG_OK;
+}
+
+/* Merge every cached index (repo0.txt, repo1.txt, ...). *files_out counts
+ * cache files seen. Entries carry their origin base. */
+static PKG_LC struct pkg_entry *load_cached_all(int *n_out, int *files_out)
+{
+    char *path = pkg_tmpp;
+    struct pkg_entry *ents = NULL;
+    int n = 0, cap = 0, files = 0, i;
+    for (i = 0;; i++) {
+        FILE *f;
+        int cn = 0, j;
+        char err[256] = {0};
+        struct pkg_entry *ce;
+        if (snprintf(path, PATH_MAX_LOCAL, "%s/repo%d.txt", pkg_cache_dir, i) >= (int)PATH_MAX_LOCAL)
+            break;
+        f = fopen(path, "rb");
+        if (!f)
+            break;
+        fclose(f);
+        files++;
+        ce = read_index_path(path, &cn, err, sizeof(err));
+        if (!ce && err[0]) {
+            fprintf(stderr, "pkg: %s: %s (skipped)\n", path, err);
+            continue;
+        }
+        if (n + cn > cap) {
+            int ncap = cap ? cap : 8;
+            struct pkg_entry *ne;
+            while (ncap < n + cn)
+                ncap *= 2;
+            ne = (struct pkg_entry *)realloc(ents, (size_t)ncap * sizeof(struct pkg_entry));
+            if (!ne) {
+                free_entries(ce, cn);
+                break;
+            }
+            ents = ne;
+            cap = ncap;
+        }
+        for (j = 0; j < cn; j++)
+            ents[n++] = ce[j];
+        free(ce);
+    }
+    *n_out = n;
+    *files_out = files;
+    return ents;
+}
+
+/* ---- /var/db/pkg/installed.txt (name|version|sha256 lines) ---- */
+
+static PKG_LC char **track_read(int *n_out)
+{
+    return read_lines(pkg_db_file, n_out);
+}
+
+static PKG_LC int track_write(char **arr, int n)
+{
+    return write_lines(pkg_db_file, arr, n);
+}
+
+/* Best-effort tracking: a db write failure warns but never fails the
+ * install/remove that already succeeded on disk. track_apply rewrites
+ * installed.txt dropping any line for name, then appending newline when
+ * non-NULL (upsert); track_remove passes NULL. */
+static PKG_LC void track_apply(const char *name, const char *newline)
+{
+    char **lines;
+    int n, i, j = 0;
+    size_t nl = strlen(name);
+    lines = track_read(&n);
+    for (i = 0; i < n; i++) {
+        if (strncmp(lines[i], name, nl) == 0 && lines[i][nl] == '|') {
+            free(lines[i]);
+            continue;
+        }
+        lines[j++] = lines[i];
+    }
+    if (newline) {
+        char **na = (char **)realloc(lines, (size_t)(n + 1) * sizeof(char *));
+        if (!na) {
+            free_strs(lines, j);
+            return;
+        }
+        lines = na;
+        lines[j] = xstrdup(newline);
+        if (lines[j])
+            j++;
+    }
+    if (track_write(lines, j) != 0)
+        fprintf(stderr, "pkg: warning: cannot update %s\n", pkg_db_file);
+    free_strs(lines, j);
+}
+
+static PKG_LC void track_upsert(const char *name, const char *version, const char *sha)
+{
+    char *newline = pkg_scratch;
+    if (strlen(name) > 200 || strlen(version) > 200 || strlen(sha) > 200) {
+        fprintf(stderr, "pkg: warning: %s not recorded (too long)\n", name);
+        return;
+    }
+    snprintf(newline, PATH_MAX_LOCAL, "%s|%s|%s", name, version, sha);
+    track_apply(name, newline);
+}
+
+static void track_remove(const char *name) /* RAM: balances LC budget */
+{
+    track_apply(name, NULL);
+}
+
+/* Index source shared by the -d (legacy) and cache (default) modes.
+ * Returns entries (NULL with *n_out >= 0 means a valid empty index) or
+ * NULL with *n_out = -1 after printing the error. */
+static int pkg_cached_mode;
+static const char *pkg_legacy_repo;
+
+static struct pkg_entry *load_pkg_index(int *n_out)
+{
+    if (!pkg_cached_mode) {
+        char err[256] = {0};
+        struct pkg_entry *e = read_index(pkg_legacy_repo, n_out, err, sizeof(err));
+        if (!e && (*n_out != 0 || err[0])) {
+            fprintf(stderr, "pkg: %s\n", err[0] ? err : "cannot read index");
+            *n_out = -1;
+        }
+        return e;
+    }
+    {
+        int files;
+        struct pkg_entry *e = load_cached_all(n_out, &files);
+        if (files == 0) {
+            fprintf(stderr, "pkg: no cached index; run pkg update\n");
+            *n_out = -1;
+        }
+        return e;
+    }
+}
+
+/* name == NULL: list; otherwise info for name. */
+static int cmd_show_any(const char *name)
+{
+    struct pkg_entry *ents;
+    int n, i;
+    const struct pkg_entry *e;
+    ents = load_pkg_index(&n);
+    if (n < 0)
+        return PKG_ERR;
+    if (!name) {
+        for (i = 0; i < n; i++)
+            printf("%-10s %-7s %6ld B  %s\n", ents[i].name, ents[i].version, ents[i].size, ents[i].summary);
+        free_entries(ents, n);
+        return PKG_OK;
+    }
+    if (!is_safe_name(name)) {
+        fprintf(stderr, "pkg: bad package name\n");
+        free_entries(ents, n);
         return PKG_ERR;
     }
     e = find_entry(ents, n, name);
@@ -435,83 +1232,61 @@ static int cmd_info(const char *repo, const char *name)
     return PKG_OK;
 }
 
-static int cmd_install(const char *repo, const char *bindir, const char *name)
+static int cmd_list(const char *repo)
 {
-    static unsigned char chunk[COPY_CHUNK];
-    char src[PATH_MAX_LOCAL], tmp[PATH_MAX_LOCAL], dst[PATH_MAX_LOCAL];
-    struct pkg_entry *ents;
-    int n, r = PKG_ERR;
-    const struct pkg_entry *e;
-    FILE *in = NULL, *out = NULL;
+    pkg_cached_mode = 0;
+    pkg_legacy_repo = repo;
+    return cmd_show_any(NULL);
+}
+
+static int cmd_info(const char *repo, const char *name)
+{
+    pkg_cached_mode = 0;
+    pkg_legacy_repo = repo;
+    return cmd_show_any(name);
+}
+
+/* Install one already-located entry from src (a local path, or an http://
+ * URL when src_is_url). Streams to <bindir>/pkg.tmp hashing as it goes,
+ * verifies size + SHA-256 fail-closed, stamps BIN/$0800 on target, then
+ * renames over <bindir>/<lowercase name>. A failed verify leaves any
+ * previously installed binary untouched. */
+static int install_entry(const struct pkg_entry *e, const char *src, int src_is_url,
+                         const char *bindir)
+{
+    char tmp[PATH_MAX_LOCAL], dst[PATH_MAX_LOCAL], lname[64];
     PkgSha256 sh;
     char hex[65];
     long total = 0;
-    static const char hexd[] = "0123456789abcdef";
-    char err[256] = {0};
     int i;
+    static const char hexd[] = "0123456789abcdef";
 
-    if (!is_safe_name(name)) {
-        fprintf(stderr, "pkg: bad package name\n");
-        return PKG_ERR;
-    }
-    ents = read_index(repo, &n, err, sizeof(err));
-    if (!ents && (n != 0 || err[0] != '\0')) {
-        fprintf(stderr, "pkg: %s\n", err[0] ? err : "cannot read index");
-        return PKG_ERR;
-    }
-    e = find_entry(ents, n, name);
-    if (!e) {
-        fprintf(stderr, "pkg: no such package: %s\n", name);
-        free_entries(ents, n);
-        return PKG_ERR;
-    }
     if (!is_prodos_name(e->name)) {
-        fprintf(stderr, "pkg: package name not ProDOS-legal: %s\n", e->name);
-        free_entries(ents, n);
+        fprintf(stderr, "pkg: not ProDOS-legal: %s\n", e->name);
         return PKG_ERR;
     }
-    if (snprintf(src, sizeof(src), "%s/%s", repo, e->relpath) >= (int)sizeof(src) ||
-        snprintf(tmp, sizeof(tmp), "%s/%s", bindir, TEMP_NAME) >= (int)sizeof(tmp) ||
-        snprintf(dst, sizeof(dst), "%s/%s", bindir, e->name) >= (int)sizeof(dst)) {
+    lower_name(e->name, lname, sizeof(lname));
+    if (snprintf(tmp, PATH_MAX_LOCAL, "%s/%s", bindir, TEMP_NAME) >= (int)PATH_MAX_LOCAL ||
+        snprintf(dst, sizeof(dst), "%s/%s", bindir, lname) >= (int)sizeof(dst)) {
         fprintf(stderr, "pkg: path too long\n");
-        free_entries(ents, n);
         return PKG_ERR;
     }
     /* A stale temp file (interrupted install) must not block creation:
      * ProDOS MLI CREATE fails if the file already exists. */
     (void)remove(tmp);
-    in = fopen(src, "rb");
-    if (!in) {
+    if (src_is_url) {
+        if (http_fetch_to_file(src, tmp, &sh, &total) != 0) {
+            fprintf(stderr, "pkg: cannot fetch %s\n", src);
+            return PKG_ERR;
+        }
+    } else if (stream_copy(src, tmp, &sh, &total, 0) != 0) {
         fprintf(stderr, "pkg: cannot open %s\n", src);
-        goto done;
-    }
-    out = fopen(tmp, "wb");
-    if (!out) {
-        fprintf(stderr, "pkg: cannot write %s\n", tmp);
-        goto done;
-    }
-    sha_init(&sh);
-    for (;;) {
-        size_t got = fread(chunk, 1, sizeof(chunk), in);
-        if (got > 0) {
-            sha_update(&sh, chunk, got);
-            if (fwrite(chunk, 1, got, out) != got) {
-                fprintf(stderr, "pkg: write failed\n");
-                goto done;
-            }
-            total += (long)got;
-        }
-        if (got < sizeof(chunk)) {
-            if (ferror(in)) {
-                fprintf(stderr, "pkg: read failed\n");
-                goto done;
-            }
-            break;
-        }
+        return PKG_ERR;
     }
     if (total != e->size) {
         fprintf(stderr, "pkg: size mismatch (got %ld, want %ld)\n", total, e->size);
-        goto done;
+        remove(tmp);
+        return PKG_ERR;
     }
     {
         unsigned char raw[32];
@@ -523,19 +1298,16 @@ static int cmd_install(const char *repo, const char *bindir, const char *name)
         hex[64] = '\0';
     }
     if (strcmp(hex, e->sha) != 0) {
-        fprintf(stderr, "pkg: checksum mismatch for %s\n", name);
-        goto done;
+        fprintf(stderr, "pkg: checksum mismatch for %s\n", e->name);
+        remove(tmp);
+        return PKG_ERR;
     }
-    fclose(in);
-    in = NULL;
-    fclose(out);
-    out = NULL;
 #if defined(__mos__) || defined(__CC65__)
     /* fopen creates ProDOS TXT ($04); SYS_SPAWN needs BIN ($06/$0800). */
     if (stamp_bin(tmp) != 0) {
         fprintf(stderr, "pkg: cannot stamp %s as BIN\n", tmp);
         remove(tmp);
-        goto done;
+        return PKG_ERR;
     }
 #endif
     /* ProDOS MLI_RENAME fails if dst exists: clear it only after tmp has
@@ -544,79 +1316,212 @@ static int cmd_install(const char *repo, const char *bindir, const char *name)
     (void)remove(dst);
     if (rename(tmp, dst) != 0) {
         fprintf(stderr, "pkg: cannot install to %s\n", dst);
-        goto done;
-    }
-    printf("Installed %s %s\n", e->name, e->version);
-    r = PKG_OK;
-done:
-    if (in)
-        fclose(in);
-    if (out) {
-        fclose(out);
         remove(tmp);
+        return PKG_ERR;
     }
+#if defined(__mos__) || defined(__CC65__)
+    pkg_chmod0755(dst); /* Minix-native lowercase + executable */
+#else
+    (void)chmod(dst, 0755);
+#endif
+    printf("Installed %s %s\n", lname, e->version);
+    return PKG_OK;
+}
+
+/* Install e from base (its origin repo, or the legacy -d repo). */
+static int install_found(const struct pkg_entry *e, const char *base, const char *bindir)
+{
+    char *src = pkg_scratch; /* dead once install_entry returns */
+    int r;
+    if (!base || join_base(base, e->relpath, src, PATH_MAX_LOCAL) != 0) {
+        fprintf(stderr, "pkg: %s: no origin; run pkg update\n", e->name);
+        return PKG_ERR;
+    }
+    r = install_entry(e, src, is_http_url(base), bindir);
+    if (r == PKG_OK)
+        track_upsert(e->name, e->version, e->sha);
+    return r;
+}
+
+static int cmd_install_any(const char *bindir, const char *name)
+{
+    struct pkg_entry *ents;
+    int n, r;
+    const struct pkg_entry *e;
+
+    if (!is_safe_name(name)) {
+        fprintf(stderr, "pkg: bad package name\n");
+        return PKG_ERR;
+    }
+    ents = load_pkg_index(&n);
+    if (n < 0)
+        return PKG_ERR;
+    e = find_entry(ents, n, name);
+    if (!e) {
+        fprintf(stderr, "pkg: no such package: %s\n", name);
+        free_entries(ents, n);
+        return PKG_ERR;
+    }
+    r = install_found(e, e->origin ? e->origin : pkg_legacy_repo, bindir);
+    free_entries(ents, n);
+    return r;
+}
+
+/* Legacy single-repo install (repo is a local directory). */
+static int cmd_install(const char *repo, const char *bindir, const char *name)
+{
+    pkg_cached_mode = 0;
+    pkg_legacy_repo = repo;
+    return cmd_install_any(bindir, name);
+}
+
+/* Install from the merged `pkg update` cache, fetching from the entry's
+ * origin repo (http URL or local dir). */
+static int cmd_install_cached(const char *bindir, const char *name)
+{
+    pkg_cached_mode = 1;
+    return cmd_install_any(bindir, name);
+}
+
+/* Upgrade every tracked package whose cached index entry differs (version
+ * or SHA-256) from what /var/db/pkg/installed.txt records. */
+static PKG_LC int cmd_upgrade(const char *bindir)
+{
+    struct pkg_entry *ents;
+    char **lines;
+    int n, ni, i, r = PKG_OK;
+    pkg_cached_mode = 1;
+    ents = load_pkg_index(&n);
+    if (n < 0)
+        return PKG_ERR;
+    lines = read_lines(pkg_db_file, &ni);
+    if (ni == 0)
+        printf("pkg: nothing installed\n");
+    for (i = 0; i < ni; i++) {
+        char *line = lines[i], *p1, *p2;
+        const struct pkg_entry *e;
+        p1 = strchr(line, '|');
+        if (!p1)
+            continue;
+        p2 = strchr(p1 + 1, '|');
+        if (!p2 || strlen(p2 + 1) != 64)
+            continue;
+        *p1 = '\0';
+        *p2 = '\0';
+        e = find_entry(ents, n, line);
+        if (!e) {
+            printf("pkg: %s: skipped\n", line);
+            continue;
+        }
+        if (strcmp(e->sha, p2 + 1) == 0 && strcmp(e->version, p1 + 1) == 0) {
+            printf("%s %s already current\n", line, p1 + 1);
+            continue;
+        }
+        if (install_found(e, e->origin, bindir) != PKG_OK)
+            r = PKG_ERR;
+    }
+    free_strs(lines, ni);
     free_entries(ents, n);
     return r;
 }
 
 static int cmd_remove(const char *bindir, const char *name)
 {
-    char dst[PATH_MAX_LOCAL];
+    char dst[PATH_MAX_LOCAL], lname[64];
     if (!is_safe_name(name)) {
         fprintf(stderr, "pkg: bad package name\n");
         return PKG_ERR;
     }
-    if (snprintf(dst, sizeof(dst), "%s/%s", bindir, name) >= (int)sizeof(dst)) {
+    lower_name(name, lname, sizeof(lname));
+    if (snprintf(dst, sizeof(dst), "%s/%s", bindir, lname) >= (int)sizeof(dst)) {
         fprintf(stderr, "pkg: path too long\n");
         return PKG_ERR;
     }
     if (remove(dst) != 0) {
-        fprintf(stderr, "pkg: not installed: %s\n", name);
-        return PKG_ERR;
+        /* Fall back to the name as typed (pre-lowercase installs). */
+        if (snprintf(dst, sizeof(dst), "%s/%s", bindir, name) >= (int)sizeof(dst) ||
+            remove(dst) != 0) {
+            fprintf(stderr, "pkg: not installed: %s\n", name);
+            return PKG_ERR;
+        }
     }
+    track_remove(name);
     return PKG_OK;
 }
 
 static int usage(void)
 {
-    fprintf(stderr, "usage: pkg [-d repo] {list|info|install|remove} [name]\n");
+    fprintf(stderr,
+        "usage: pkg [-d repo] {list|info|install|remove|upgrade|update|repo}\n");
     return PKG_USAGE;
 }
 
 int main(int argc, char **argv)
 {
     const char *repo = REPO_DIR_DEFAULT;
-    const char *cmd, *arg = NULL;
-    int i = 1;
+    const char *cmd, *a1 = NULL, *a2 = NULL;
+    int have_d = 0, i = 1;
     if (i < argc && strcmp(argv[i], "-d") == 0) {
         if (i + 1 >= argc)
             return usage();
         repo = argv[i + 1];
+        have_d = 1;
         i += 2;
     }
     if (i >= argc)
         return usage();
     cmd = argv[i++];
     if (i < argc)
-        arg = argv[i++];
+        a1 = argv[i++];
+    if (i < argc)
+        a2 = argv[i++];
     if (i < argc)
         return usage();
-    if (strcmp(cmd, "list") == 0) {
-        if (arg)
+    pkg_cached_mode = !have_d;
+    pkg_legacy_repo = repo;
+    switch (cmd[0]) {
+    case 'l':
+        if (a1 || strcmp(cmd, "list") != 0)
             return usage();
-        return cmd_list(repo);
-    } else if (strcmp(cmd, "info") == 0) {
-        if (!arg)
+        return cmd_show_any(NULL);
+    case 'i':
+        if (!a1 || a2)
             return usage();
-        return cmd_info(repo, arg);
-    } else if (strcmp(cmd, "install") == 0) {
-        if (!arg)
+        if (strcmp(cmd, "info") == 0)
+            return cmd_show_any(a1);
+        if (strcmp(cmd, "install") == 0)
+            return cmd_install_any(BIN_DIR, a1);
+        return usage();
+    case 'r':
+        if (strcmp(cmd, "remove") == 0) {
+            if (!a1 || a2)
+                return usage();
+            return cmd_remove(BIN_DIR, a1);
+        }
+        if (strcmp(cmd, "repo") == 0) {
+            if (!a1)
+                return usage();
+            if (a1[0] == 'l' && strcmp(a1, "list") == 0) {
+                if (a2)
+                    return usage();
+                return cmd_repo_list();
+            }
+            if (!a2)
+                return usage();
+            if (a1[0] == 'a' && strcmp(a1, "add") == 0)
+                return cmd_repo_add(a2);
+            if (a1[0] == 'r' && strcmp(a1, "remove") == 0)
+                return cmd_repo_remove(a2);
+        }
+        return usage();
+    case 'u':
+        if (a1)
             return usage();
-        return cmd_install(repo, BIN_DIR, arg);
-    } else if (strcmp(cmd, "remove") == 0) {
-        if (!arg)
-            return usage();
-        return cmd_remove(BIN_DIR, arg);
+        if (strcmp(cmd, "upgrade") == 0)
+            return cmd_upgrade(BIN_DIR);
+        if (strcmp(cmd, "update") == 0)
+            return cmd_update();
+        return usage();
     }
     return usage();
 }

@@ -12,6 +12,7 @@ package main
 import (
 	"bufio"
 	"crypto/sha256"
+	"io"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -109,6 +110,10 @@ func main() {
 				MinBankBytes: minBytes}
 			j, _ := json.MarshalIndent(m, "", "  ")
 			check(os.WriteFile(filepath.Join(out, p.Name+"-"+p.Version+".json"), append(j, '\n'), 0o644))
+			// Copy the payload into the output repo at its index relpath
+			// so `out` is a servable static repo: index.txt plus, for each
+			// package, the binary at <repo>/<relpath> (A2-1076).
+			check(copyIntoRepo(bin, filepath.Join(out, p.Binary)))
 			index = append(index, m)
 		}
 		sort.Slice(index, func(i, j int) bool { return index[i].Name < index[j].Name })
@@ -140,6 +145,22 @@ func main() {
 		fmt.Fprintln(os.Stderr, "usage: a2pkg build|list|info NAME")
 		os.Exit(2)
 	}
+}
+
+// copyIntoRepo writes data to dst (creating parent dirs) with mode 0755.
+func copyIntoRepo(data []byte, dst string) error {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	f, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	if _, err := io.WriteString(f, string(data)); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 func check(err error) {
