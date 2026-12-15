@@ -187,7 +187,9 @@ done
 
 SRC_AFTER=$(sha256sum "$IMG" | cut -d' ' -f1)
 [ "$SRC_BEFORE" = "$SRC_AFTER" ] || { say "SOURCE CARD CHANGED: $SRC_BEFORE -> $SRC_AFTER"; FAILED=1; }
-{ echo "source sha $SRC_BEFORE"; echo "source after $SRC_AFTER"; echo "pinned $PIN"; } > "$OUT/source-state.txt"
+{ echo "source sha $SRC_BEFORE"; echo "source after $SRC_AFTER"; echo "pinned $PIN"
+  if [ "$SRC_BEFORE" = "$SRC_AFTER" ]; then echo "source state: byte-identical"; else echo "source state: CHANGED"; fi
+} > "$OUT/source-state.txt"
 say "  source card $( [ "$SRC_BEFORE" = "$SRC_AFTER" ] && echo byte-identical || echo CHANGED )"
 
 if [ "$RUNS" -gt 0 ]; then
