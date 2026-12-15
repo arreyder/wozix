@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Run netd and pppnetd against a paced, one-byte SSC on a booted HOST card, with the card's
-IRQ jumper off (A2-960: the daemons' own work between polls is the gap that loses bytes) and on."""
+IRQ jumper off (A2-960: the daemons' own work between polls is the gap that loses bytes) and on.
+
+A2-1165: each daemon starts after a one second settle, so the burst's phase against the
+kernel's tick does not depend on how long the boot took (see run())."""
 import binascii
 from pathlib import Path
 import re
@@ -84,7 +87,17 @@ def run(work, card, stats, tmp, name, delay, posture, baud=9600, size=16):
     # netd -n counts idle poll rounds; Minix stat writes used to stretch
     # each round over the peer delay, but Bank 58 tmpfs writes are fast
     # (A2-1044), so scale the rounds with the delay instead.
-    cmd = ('pppnetd -t -n 20' if is_ppp else f'netd -t -n {max(6, delay // 25000)}')
+    #
+    # A2-1165: settle first. The peer starts DELAY cycles after the daemon
+    # enables RX, so the burst's phase against the kernel's tick is set by
+    # however long the boot and the command typing took -- and the 9600 /
+    # payload=176 / jumper-off case sits on a knife-edge there: a /bin/chime
+    # that boots ~29 k cycles later (A2-1161) flips it from 0 to 8 ring
+    # drops, and a hardware-free volatile boot pad does the same. A one
+    # second settle puts the daemon in the same tick regime on every boot,
+    # which removes that sensitivity without touching what is asserted.
+    cmd = 'sleep 1; ' + ('pppnetd -t -n 20' if is_ppp
+                         else f'netd -t -n {max(6, delay // 25000)}')
     if baud != 9600 or size != 16:
         cmd += f' -b {baud}'
     cmd += r' >/dev/null 2>&1; echo FI""NISH\r'
