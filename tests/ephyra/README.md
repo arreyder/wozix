@@ -46,6 +46,10 @@ CARGO_BUILD_JOBS=6 cargo run -- netcase <netcase.json> [--mutate]  # #8 SLIP cas
 CARGO_BUILD_JOBS=6 cargo run -- netreplay <netcase.json> [--mutate] # two identical SLIP runs or exit 1
 CARGO_BUILD_JOBS=6 cargo run -- percase <perfcase.json> [--mutate]  # #7 cycle guardrail case (A2-1098)
 CARGO_BUILD_JOBS=6 cargo run -- perfreplay <perfcase.json> [--mutate] # two identical cycle runs or exit 1
+CARGO_BUILD_JOBS=6 cargo run -- tinycase <tinycase.json> [--mutate]  # #6 tinyfmt {"v":i32,"h":u16} (A2-1100)
+CARGO_BUILD_JOBS=6 cargo run -- tinyreplay <tinycase.json> [--mutate] # two identical tinyfmt runs or exit 1
+CARGO_BUILD_JOBS=6 cargo run -- campaign [--cases 150] [--smoke] [--seeds 0xA21100,0xA21101] [--out PATH]
+tests/ephyra/scripts/run-campaign.sh [--cases 150] [--out PATH]  # same, under the 4 GiB cap
 ```
 
 Run `cargo test` under a hard memory cap, e.g. `ulimit -v 4194304`
@@ -123,6 +127,24 @@ Knobs: `A2E_TIMEOUT_MS` (per-case driver timeout, default 2000), `A2_ROOT`
   fail `net:encode_mismatch` only (rx uses the clean build), shrink
   to one $16-bearing frame, replay byte-identically, and pass
   unmutated.
+- Campaign runner (`src/campaign.rs`, `tests/campaign_slice.rs`,
+  ROCK-P2f `#4`, A2-1100): `campaign` runs all 7 slices with bounded
+  per-seed budgets (`--cases`, default 150 discovery tier; `--smoke`
+  = 10/seed) over >=2 fixed seeds and writes one machine-readable
+  `campaign-manifest.json` (default temp dir, never a tracked repo
+  file) with baseline/ephyra pins, rustc version, artifact SHA-256s,
+  per-slice run/pass/fail/discard counts, wall time, throughput,
+  guest-cycle stats where applicable, coverage classes hit,
+  mutation-kill probes, 2x replay status, and an explicit
+  `HOST/model` evidence-tier label. Exit code is nonzero iff any
+  slice recorded a failure.
+- tinyfmt differential (`tests/diff_slice.rs`, `#6` expansion,
+  A2-1100): Rust host reference vs production
+  `sdk/maux/include/tinyfmt.h` (`tf_i32`/`tf_hex16`/`tf_hex8u`)
+  built LLVM-MOS (mos-sim, `putchar`-backed `write` shim) and cc65
+  (sim65). Mutation control changes `% 10UL` to `% 9UL` in a temp
+  header copy; it must fail `tiny:tinyfmt_llvm_c` only, shrink to
+  |v| <= 10, replay byte-identically, and pass unmutated.
 - Perf slice (`tests/perf_slice.rs`, ROCK-P2e `#7`, completes ROCK-P2):
   adversarial COPYIN lengths/offsets/cards profiled for exact a2emu65
   cycles against a card-regime guardrail bound (RAM: 200 + 14/byte +

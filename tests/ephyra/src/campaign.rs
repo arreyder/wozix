@@ -1,0 +1,637 @@
+//! Consolidated campaign runner (A2-1100, ROCK-P2f `#4`): runs all
+//! seven ROCK slices (`copy`, `bank1`, `diff`, `proc`, `vfs`, `net`,
+//! `perf`) under fixed seeds with bounded case budgets and emits one
+//! machine-readable manifest. HOST/model evidence tier only: every
+//! number comes from the deterministic host drivers (`a2emu65`,
+//! mos-sim/sim65 guests, host-gcc harnesses), never from hardware.
+//!
+//! Counting is done in-process around each slice's direct `run_*`
+//! entry point (one driver run per case); the Ephyra `check` driver
+//! supplies generation/shrinking infrastructure per seed. Mutation
+//! kill is probed on up to 6 stored clean cases per slice with that
+//! slice's own mutation control. The 2x replay re-runs the first
+//! stored case twice and compares the whole serialized results.
+
+use crate::case::{
+    BASE_SHA, B1Case, CardState, CopyCase, DiffCase, Direction, EPHYRA_REV, NetCase, OpKind,
+    PerfCase, ProcCase, Seg, VfsCase, VfsKind, b1_gen, copy_gen, diff_gen, net_gen, perf_gen,
+    proc_gen, vfs_gen,
+};
+use ephyra::{Config, check};
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct CycleStats {
+    pub count: usize,
+    pub total: u64,
+    pub min: u64,
+    pub max: u64,
+}
+
+impl CycleStats {
+    fn add(&mut self, c: u64) {
+        if self.count == 0 {
+            self.min = c;
+            self.max = c;
+        } else {
+            self.min = self.min.min(c);
+            self.max = self.max.max(c);
+        }
+        self.count += 1;
+        self.total += c;
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct MutationKill {
+    pub killed: bool,
+    pub signature: Option<String>,
+    pub attempts: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SliceReport {
+    pub slice: String,
+    pub seeds: Vec<u64>,
+    /// Cases requested per seed (`--cases`); seeds share the budget.
+    pub cases_per_seed: u64,
+    pub cases_run: usize,
+    pub passed: usize,
+    pub failed: usize,
+    pub discarded: usize,
+    pub wall_seconds: f64,
+    pub cases_per_second: f64,
+    pub guest_cycles: Option<CycleStats>,
+    pub coverage_classes: Vec<String>,
+    pub mutation_kill: Option<MutationKill>,
+    pub replay_2x_identical: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CampaignManifest {
+    pub schema: String,
+    pub task: String,
+    pub evidence_tier: String,
+    pub baseline_sha: String,
+    pub ephyra_rev: String,
+    pub rustc_version: String,
+    pub cases_per_seed: u64,
+    pub seeds: Vec<u64>,
+    pub total_wall_seconds: f64,
+    pub artifact_sha256: BTreeMap<String, String>,
+    pub slices: Vec<SliceReport>,
+}
+
+#[derive(Default)]
+struct Acc {
+    run: usize,
+    passed: usize,
+    failed: usize,
+    discarded: usize,
+    cycles: CycleStats,
+    has_cycles: bool,
+    coverage: BTreeSet<String>,
+}
+
+fn len_bucket(len: u64) -> String {
+    match len {
+        0 => "len0".into(),
+        1..=31 => "len1_31".into(),
+        32..=254 => "len32_254".into(),
+        255 => "len255".into(),
+        256..=511 => "len256_511".into(),
+        _ => "len512p".into(),
+    }
+}
+
+fn copy_coverage(c: &CopyCase, cov: &mut BTreeSet<String>) {
+    cov.insert(len_bucket(c.length as u64));
+    cov.insert(format!("card_{:?}", c.card_state).to_lowercase());
+    cov.insert(if c.bank == 3 { "bank3".into() } else { "bank_other".into() });
+    cov.insert(if c.irq_at_cycle.is_some() { "irq".into() } else { "no_irq".into() });
+    cov.insert(match c.direction {
+        Direction::CopyIn => "copyin".into(),
+        Direction::CopyOut => "copyout".into(),
+    });
+    if c.src_offset == 0 && c.dst_offset == 0 {
+        cov.insert("aligned0".into());
+    }
+}
+
+fn config(name: &str, seed: u64, tests: u64) -> Config {
+    Config::default()
+        .name(name.to_string())
+        .seed(seed)
+        .tests(tests)
+        .budget(Duration::from_secs(3600))
+        .timeout(Duration::from_secs(7200))
+        .failures(2)
+        .no_regressions()
+}
+
+fn finish(
+    name: &str,
+    seeds: &[u64],
+    per_seed: u64,
+    start: Instant,
+    acc: Acc,
+    mutation: Option<MutationKill>,
+    replay: bool,
+) -> SliceReport {
+    let wall = start.elapsed().as_secs_f64();
+    let run = acc.run;
+    SliceReport {
+        slice: name.to_string(),
+        seeds: seeds.to_vec(),
+        cases_per_seed: per_seed,
+        cases_run: run,
+        passed: acc.passed,
+        failed: acc.failed,
+        discarded: acc.discarded,
+        wall_seconds: wall,
+        cases_per_second: if wall > 0.0 { run as f64 / wall } else { 0.0 },
+        guest_cycles: if acc.has_cycles { Some(acc.cycles) } else { None },
+        coverage_classes: acc.coverage.into_iter().collect(),
+        mutation_kill: mutation,
+        replay_2x_identical: replay,
+    }
+}
+
+fn replay_ok<T: Serialize>(a: &T, b: &T) -> bool {
+    serde_json::to_value(a).ok() == serde_json::to_value(b).ok()
+        && serde_json::to_value(a).is_ok()
+}
+
+fn sha256_file(path: &std::path::Path) -> Option<String> {
+    let out = std::process::Command::new("sha256sum")
+        .arg(path)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.split_whitespace().next().map(|s| s.to_string())
+}
+
+fn artifact_hashes() -> BTreeMap<String, String> {
+    let mut m = BTreeMap::new();
+    let add = |prefix: &str, map: BTreeMap<String, String>, m: &mut BTreeMap<String, String>| {
+        for (k, v) in map {
+            let p = std::path::Path::new(&v);
+            if p.is_file() {
+                if let Some(h) = sha256_file(p) {
+                    m.insert(format!("{prefix}:{k}"), h);
+                }
+            }
+        }
+    };
+    add("copy", crate::driver::artifact_map(), &mut m);
+    add("bank1", crate::bank1::bank1_artifact_map(), &mut m);
+    add("diff", crate::diff::diff_artifact_map(), &mut m);
+    add("proc", crate::proc::proc_artifact_map(), &mut m);
+    add("vfs", crate::vfs::vfs_artifact_map(), &mut m);
+    add("net", crate::net::net_artifact_map(), &mut m);
+    add("perf", crate::perf::perf_artifact_map(), &mut m);
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(h) = sha256_file(&exe) {
+            m.insert("binary:a2-ephyra".into(), h);
+        }
+    }
+    m
+}
+
+fn rustc_version() -> String {
+    std::process::Command::new("rustc")
+        .arg("--version")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_else(|_| "unknown".into())
+}
+
+const STORE: usize = 6;
+
+fn run_copy(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<CopyCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(
+            &config("campaign_copy", seed, per_seed),
+            copy_gen(Direction::CopyIn),
+            |case: CopyCase| {
+                let mut a = acc.lock().unwrap();
+                a.run += 1;
+                if !case.in_support() {
+                    a.discarded += 1;
+                    return;
+                }
+                copy_coverage(&case, &mut a.coverage);
+                match crate::driver::run_case(&case, false) {
+                    Ok(r) => {
+                        a.has_cycles = true;
+                        a.cycles.add(r.cycles);
+                        if r.passed { a.passed += 1 } else { a.failed += 1 }
+                    }
+                    Err(_) => a.failed += 1,
+                }
+                let mut s = stored.lock().unwrap();
+                if s.len() < STORE {
+                    s.push(case);
+                }
+            },
+        );
+    }
+    let stored = stored.into_inner().unwrap();
+    let start = Instant::now();
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    for c in &stored {
+        kill.attempts += 1;
+        if let Ok(r) = crate::driver::run_case(c, true) {
+            if !r.passed {
+                kill.killed = true;
+                kill.signature = r.failure_signature.clone();
+                break;
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (crate::driver::run_case(c, false), crate::driver::run_case(c, false)) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    let _ = start;
+    finish("copy", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay)
+}
+
+fn run_bank1(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<B1Case>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_bank1", seed, per_seed), b1_gen(), |case: B1Case| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            a.coverage.insert("newfd_ge8".into());
+            a.coverage.insert(if case.irq_offset.is_some() { "irq".into() } else { "no_irq".into() });
+            a.coverage.insert(format!("oft_{:02x}", case.oft_type));
+            match crate::bank1::run_b1(&case, false) {
+                Ok(r) => {
+                    a.has_cycles = true;
+                    a.cycles.add(r.cycles);
+                    if r.passed { a.passed += 1 } else { a.failed += 1 }
+                }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE {
+                s.push(case);
+            }
+        });
+    }
+    let stored = stored.into_inner().unwrap();
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    for c in &stored {
+        kill.attempts += 1;
+        if let Ok(r) = crate::bank1::run_b1(c, true) {
+            if !r.passed {
+                kill.killed = true;
+                kill.signature = r.failure_signature.clone();
+                break;
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (crate::bank1::run_b1(c, false), crate::bank1::run_b1(c, false)) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("bank1", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay)
+}
+
+fn run_diff_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<DiffCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_diff", seed, per_seed), diff_gen(), |case: DiffCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            a.coverage.insert(len_bucket(case.data.len() as u64));
+            match crate::diff::run_diff(&case, false) {
+                Ok(r) => {
+                    if r.passed { a.passed += 1 } else { a.failed += 1 }
+                }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE {
+                s.push(case);
+            }
+        });
+    }
+    let stored = stored.into_inner().unwrap();
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    for c in &stored {
+        kill.attempts += 1;
+        if let Ok(r) = crate::diff::run_diff(c, true) {
+            if !r.passed {
+                kill.killed = true;
+                kill.signature = r.failure_signature.clone();
+                break;
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (crate::diff::run_diff(c, false), crate::diff::run_diff(c, false)) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("diff", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay)
+}
+
+fn run_proc_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<ProcCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_proc", seed, per_seed), proc_gen(), |case: ProcCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            a.coverage.insert(match case.ops.len() {
+                0 => "ops0".into(),
+                1..=7 => "ops1_7".into(),
+                8..=23 => "ops8_23".into(),
+                _ => "ops24".into(),
+            });
+            for op in &case.ops {
+                a.coverage.insert(format!("op_{:?}", op.kind).to_lowercase());
+                if op.bank2 {
+                    a.coverage.insert("bank2_entry".into());
+                }
+            }
+            match crate::proc::run_proc(&case, false) {
+                Ok(r) => {
+                    a.has_cycles = true;
+                    a.cycles.add(r.cycles);
+                    if r.passed { a.passed += 1 } else { a.failed += 1 }
+                }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE {
+                s.push(case);
+            }
+        });
+    }
+    let stored = stored.into_inner().unwrap();
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    for c in &stored {
+        kill.attempts += 1;
+        if let Ok(r) = crate::proc::run_proc(c, true) {
+            if !r.passed {
+                kill.killed = true;
+                kill.signature = r.failure_signature.clone();
+                break;
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (crate::proc::run_proc(c, false), crate::proc::run_proc(c, false)) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("proc", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay)
+}
+
+fn run_vfs_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<VfsCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_vfs", seed, per_seed), vfs_gen(), |case: VfsCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            a.coverage.insert(if case.cut.is_some() { "crash_cut".into() } else { "no_cut".into() });
+            for op in &case.ops {
+                a.coverage.insert(format!("vfs_{:?}", op.kind).to_lowercase());
+            }
+            match crate::vfs::run_vfs(&case, false) {
+                Ok(r) => {
+                    if r.passed { a.passed += 1 } else { a.failed += 1 }
+                }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE {
+                s.push(case);
+            }
+        });
+    }
+    let stored = stored.into_inner().unwrap();
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    for c in &stored {
+        kill.attempts += 1;
+        if let Ok(r) = crate::vfs::run_vfs(c, true) {
+            if !r.passed {
+                kill.killed = true;
+                kill.signature = r.failure_signature.clone();
+                break;
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (crate::vfs::run_vfs(c, false), crate::vfs::run_vfs(c, false)) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("vfs", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay)
+}
+
+fn run_net_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<NetCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_net", seed, per_seed), net_gen(), |case: NetCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            for seg in &case.segs {
+                a.coverage.insert(match seg {
+                    Seg::Frame { .. } => "seg_frame".into(),
+                    Seg::Corrupt { .. } => "seg_corrupt".into(),
+                    Seg::Truncated { .. } => "seg_truncated".into(),
+                    Seg::Raw(_) => "seg_raw".into(),
+                    Seg::Oversize => "seg_oversize".into(),
+                });
+            }
+            match crate::net::run_net(&case, false) {
+                Ok(r) => {
+                    if r.passed { a.passed += 1 } else { a.failed += 1 }
+                }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE {
+                s.push(case);
+            }
+        });
+    }
+    let stored = stored.into_inner().unwrap();
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    for c in &stored {
+        kill.attempts += 1;
+        if let Ok(r) = crate::net::run_net(c, true) {
+            if !r.passed {
+                kill.killed = true;
+                kill.signature = r.failure_signature.clone();
+                break;
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (crate::net::run_net(c, false), crate::net::run_net(c, false)) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("net", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay)
+}
+
+fn run_perf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<PerfCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_perf", seed, per_seed), perf_gen(), |case: PerfCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            copy_coverage(&case.case, &mut a.coverage);
+            match crate::perf::run_perf(&case, false) {
+                Ok(r) => {
+                    a.has_cycles = true;
+                    a.cycles.add(r.cycles);
+                    if r.passed { a.passed += 1 } else { a.failed += 1 }
+                }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE {
+                s.push(case);
+            }
+        });
+    }
+    let stored = stored.into_inner().unwrap();
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    for c in &stored {
+        kill.attempts += 1;
+        if let Ok(r) = crate::perf::run_perf(c, true) {
+            if !r.passed {
+                kill.killed = true;
+                kill.signature = r.failure_signature.clone();
+                break;
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (crate::perf::run_perf(c, false), crate::perf::run_perf(c, false)) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("perf", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay)
+}
+
+/// Run the bounded campaign and return the manifest. Timing per slice
+/// is measured around the slice body by re-timing in `run_campaign`
+/// wrapper: the per-slice `wall_seconds` covers only the counting
+/// loop's own elapsed time as recorded by each runner's start point.
+pub fn run_campaign(seeds: &[u64], cases_per_seed: u64) -> CampaignManifest {
+    let total_start = Instant::now();
+    let mut slices = Vec::new();
+    // Wall time per slice is taken from the runner-to-runner delta so
+    // the manifest stays honest even though runners stamp their own
+    // finish instant; the delta includes mutation+replay probes.
+    for (name, f) in SLICES.iter() {
+        let t = Instant::now();
+        let mut r = f(seeds, cases_per_seed);
+        let _ = name;
+        r.wall_seconds = t.elapsed().as_secs_f64();
+        r.cases_per_second = if r.wall_seconds > 0.0 {
+            r.cases_run as f64 / r.wall_seconds
+        } else {
+            0.0
+        };
+        eprintln!(
+            "campaign slice {}: run={} passed={} failed={} discarded={} {:.2}s",
+            r.slice, r.cases_run, r.passed, r.failed, r.discarded, r.wall_seconds
+        );
+        slices.push(r);
+    }
+    CampaignManifest {
+        schema: "a2-ephyra-campaign-v1".into(),
+        task: "A2-1100".into(),
+        evidence_tier: "HOST/model".into(),
+        baseline_sha: BASE_SHA.into(),
+        ephyra_rev: EPHYRA_REV.into(),
+        rustc_version: rustc_version(),
+        cases_per_seed,
+        seeds: seeds.to_vec(),
+        total_wall_seconds: total_start.elapsed().as_secs_f64(),
+        artifact_sha256: artifact_hashes(),
+        slices,
+    }
+}
+
+type SliceFn = fn(&[u64], u64) -> SliceReport;
+const SLICES: [(&str, SliceFn); 7] = [
+    ("copy", run_copy),
+    ("bank1", run_bank1),
+    ("diff", run_diff_slice),
+    ("proc", run_proc_slice),
+    ("vfs", run_vfs_slice),
+    ("net", run_net_slice),
+    ("perf", run_perf_slice),
+];
+
+// Keep CardState referenced for coverage consumers of copy cases.
+#[allow(dead_code)]
+fn _card(card: CardState) -> u64 {
+    card.index()
+}
+#[allow(dead_code)]
+fn _kinds(k: VfsKind, o: OpKind) -> (VfsKind, OpKind) {
+    (k, o)
+}

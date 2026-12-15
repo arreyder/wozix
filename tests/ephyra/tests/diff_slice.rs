@@ -4,9 +4,9 @@
 //! Guest binaries are built once per process into a temp dir from the
 //! repo's real sources (read-only); cases arrive on guest stdin.
 
-use a2_ephyra_adapter::case::{DiffCase, diff_gen};
-use a2_ephyra_adapter::diff::{ccitt_false, diff_artifact_map, fcs_reflected, run_diff};
-use a2_ephyra_adapter::oracle::assert_diff_case;
+use a2_ephyra_adapter::case::{DiffCase, TinyCase, diff_gen, tiny_gen};
+use a2_ephyra_adapter::diff::{ccitt_false, diff_artifact_map, fcs_reflected, run_diff, run_tiny, tiny_artifact_map, tiny_expected};
+use a2_ephyra_adapter::oracle::{assert_diff_case, assert_tiny_case};
 use ephyra::{Config, Gen as _, check, check_mutator, check_shrinker};
 use std::time::Duration;
 
@@ -140,5 +140,137 @@ fn diff_mutation_negative_control() {
     assert!(
         signatures.contains(&"diff:slip_crc16_llvm_c"),
         "expected diff:slip_crc16_llvm_c signature, got {signatures:?} (report: {report})"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// tinyfmt expansion (A2-1100, `#6`): host reference vs production
+// `sdk/maux/include/tinyfmt.h` built LLVM-MOS (mos-sim) and cc65
+// (sim65). Mutation: `% 10UL` -> `% 9UL` in a temp header copy.
+
+#[test]
+fn tiny_host_reference_known_vectors() {
+    assert_eq!(tiny_expected(&TinyCase { v: 0, h: 0 }), "0|0000|00");
+    assert_eq!(tiny_expected(&TinyCase { v: 12345, h: 0xABCD }), "12345|abcd|CD");
+    assert_eq!(tiny_expected(&TinyCase { v: -1, h: 0xFF }), "-1|00ff|FF");
+    assert_eq!(tiny_expected(&TinyCase { v: i32::MIN, h: 0x8000 }), "-2147483648|8000|00");
+    assert_eq!(tiny_expected(&TinyCase { v: i32::MAX, h: 0xFFFF }), "2147483647|ffff|FF");
+}
+
+#[test]
+fn tiny_artifacts_resolve() {
+    let m = tiny_artifact_map();
+    assert!(!m.is_empty(), "tinyfmt guest builds must resolve");
+}
+
+#[test]
+fn tiny_shrink_candidates_are_bounded_and_smaller() {
+    let case = TinyCase { v: -123_456, h: 0xBEEF };
+    let cands = tiny_gen().shrink_candidates(&case);
+    assert!(!cands.is_empty() && cands.len() <= 10, "candidate count {} must be bounded", cands.len());
+    for c in &cands {
+        assert!(c.size() < case.size(), "candidate not smaller");
+        assert!(c.in_support());
+    }
+}
+
+#[test]
+fn tiny_shrinker_and_mutator_verified() {
+    let config = Config::default()
+        .seed(0xA21102)
+        .tests(150)
+        .budget(Duration::from_secs(120))
+        .no_regressions();
+    let shrunk = check_shrinker(
+        &config.clone().name("tiny_shrink"),
+        tiny_gen(),
+        |c: &TinyCase| c.in_support(),
+        |c: &TinyCase| c.size(),
+    );
+    assert!(shrunk.passed(), "check_shrinker failed:\n{shrunk}");
+    let mutated = check_mutator(
+        &config.clone().name("tiny_mutate"),
+        tiny_gen(),
+        |c: &TinyCase| c.in_support(),
+    );
+    assert!(mutated.passed(), "check_mutator failed:\n{mutated}");
+}
+
+#[test]
+fn tiny_property() {
+    let config = Config::default()
+        .name("tinyfmt_integer")
+        .seed(0xA21103)
+        .tests(30)
+        .budget(Duration::from_secs(600))
+        .timeout(Duration::from_secs(900))
+        .no_regressions();
+    let report = check(&config, tiny_gen(), |case: TinyCase| {
+        assert_tiny_case(&case, false);
+    });
+    assert!(report.passed(), "tinyfmt differential property failed:\n{report}");
+}
+
+fn debug_tiny_v(debug: &str) -> i64 {
+    // Counterexample Debug renders `TinyCase { v: -9, h: 0 }`.
+    let Some(start) = debug.find("v: ") else { return i64::MAX };
+    let rest = &debug[start + 3..];
+    let tok = rest.split(|c: char| !c.is_ascii_digit() && c != '-').next().unwrap_or("");
+    tok.parse().unwrap_or(i64::MAX)
+}
+
+/// Mandatory negative control: mutated `% 9UL` header must fail
+/// `tiny:tinyfmt_llvm_c` only, reproduce identically 2x, shrink to
+/// |v| <= 10, and pass unmutated at the same case.
+#[test]
+fn tiny_mutation_negative_control() {
+    let case = TinyCase { v: 12345, h: 0xABCD };
+
+    let clean = run_tiny(&case, false).expect("clean tiny run");
+    assert!(clean.passed, "unmutated case must pass: {clean:?}");
+    assert_eq!(clean.expected, "12345|abcd|CD");
+
+    let mutated = run_tiny(&case, true).expect("mutated tiny run");
+    assert!(!mutated.passed, "mutated case must fail");
+    assert_eq!(
+        mutated.failure_signature.as_deref(),
+        Some("tiny:tinyfmt_llvm_c"),
+        "mutated signature: {mutated:?}"
+    );
+    assert!(mutated.checks.cc65, "only the mutated variant may fail: {mutated:?}");
+
+    let replay1 = run_tiny(&case, true).expect("replay 1");
+    let replay2 = run_tiny(&case, true).expect("replay 2");
+    assert_eq!(replay1.failure_signature, mutated.failure_signature);
+    assert_eq!(replay1.failure_signature, replay2.failure_signature);
+    assert_eq!(
+        (replay1.out_llvm.clone(), replay1.out_cc65.clone(), replay1.expected.clone()),
+        (replay2.out_llvm.clone(), replay2.out_cc65.clone(), replay2.expected.clone()),
+        "replays must be identical in every reported output"
+    );
+
+    let config = Config::default()
+        .name("tiny_mutation_control")
+        .seed(0xA21104)
+        .tests(25)
+        .budget(Duration::from_secs(600))
+        .timeout(Duration::from_secs(900))
+        .failures(2)
+        .no_regressions();
+    let report = check(&config, tiny_gen(), |c: TinyCase| {
+        let res = run_tiny(&c, true).expect("driver run");
+        if !res.passed {
+            assert_tiny_case(&c, true);
+        }
+    });
+    assert!(!report.passed(), "mutated search must fail");
+    let failure = report.failure.as_ref().expect("search must report a failure");
+    let debug = failure.counterexample().debug.clone();
+    let v = debug_tiny_v(&debug);
+    assert!(v.abs() <= 10, "shrunk counterexample |v| must be <= 10, got {v} from {debug}");
+    let signatures: Vec<&str> = report.failures.iter().map(|f| f.signature.as_str()).collect();
+    assert!(
+        signatures.contains(&"tiny:tinyfmt_llvm_c"),
+        "expected tiny:tinyfmt_llvm_c signature, got {signatures:?} (report: {report})"
     );
 }

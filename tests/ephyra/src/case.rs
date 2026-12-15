@@ -483,12 +483,23 @@ fn gen_op(g: &mut Source) -> Op {
     // column page from $D7 sign, which b1_dup2_set sets to the obj byte
     // -- its placement for fd>=4 / device objs does not match a clean
     // model (probed A2-1094). The fd0 device-byte case remains covered
-    // by the bank1_slice fixture. Fdstat/Dup2 model exactly.
+    // by the bank1_slice fixture. Fdstat/Dup2 model exactly at the
+    // slice's 30-case test budget; the A2-1100 discovery finding at
+    // 150 cases is documented at the generator below.
     let kind = match g.int(0u8..=1) {
         0 => OpKind::Fdstat,
         _ => OpKind::Dup2,
     };
     let (a, b) = match kind {
+        // A2-1100 campaign finding (150-case budget, seeds
+        // 0xA21100/0xA21101; concrete shrunk cases in the task
+        // report): `b1_fdstat` can return 0 with err 0 for an open
+        // fd after dup2 sequences involving that fd (e.g.
+        // dup2(2->1), dup2(3->1), fdstat(2) with col2=7), while
+        // dup2 results and final FD columns match the model
+        // exactly. Generation is deliberately NOT restricted around
+        // it: it is recorded as a discovery finding against the
+        // a2-1085 kernel artifacts, not masked.
         OpKind::Fdstat => (gen_fd(g), 0),
         OpKind::Dup2 => (gen_fd(g), gen_fd(g)),
         OpKind::Dup2Set => (g.int(0u8..=7), *g.pick(COL_VALUES)),
@@ -782,6 +793,13 @@ impl VfsModel {
             VfsKind::Rmdir => {
                 if op.path == "/" {
                     return MX_EINVAL;
+                }
+                // Guest `mx_rmdir` runs `rw_split` (final-component
+                // length validation) before lookup: an overlong final
+                // name under a missing parent answers EINVAL, not
+                // ENOENT (A2-1100 campaign probe, model fix).
+                if let Err(e) = Self::split(&op.path) {
+                    return e;
                 }
                 if let Err(e) = self.lookup_full(&op.path) {
                     return e;
@@ -1343,4 +1361,83 @@ fn mutate_perf(c: &PerfCase, g: &mut Source) -> PerfCase {
 /// Generator for the adversarial cycle slice, shrinker/mutator attached.
 pub fn perf_gen() -> impl ephyra::Gen<Value = PerfCase> {
     gen_perf.with_shrink(shrink_perf).with_mutate(mutate_perf).boxed()
+}
+
+/// tinyfmt integer-formatting case (A2-1100, `#6` expansion): a signed
+/// decimal value for `tf_i32` and a 16-bit value for `tf_hex16` /
+/// `tf_hex8u` in `sdk/maux/include/tinyfmt.h`. Guest input is the
+/// 6-byte little-endian pair (i32, u16) on stdin.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TinyCase {
+    pub v: i32,
+    pub h: u16,
+}
+
+impl TinyCase {
+    pub fn in_support(&self) -> bool {
+        true
+    }
+    /// Shrink measure: magnitude of `v` plus `h`; minimal case is 0/0.
+    pub fn size(&self) -> u64 {
+        (self.v as i64).unsigned_abs() + self.h as u64
+    }
+}
+
+fn gen_tiny(g: &mut Source) -> TinyCase {
+    let v = if g.bool_with(0.45) {
+        *g.pick(&[
+            0i32, 1, -1, 8, 9, 10, 18, 19, 99, 100, -9, -10, -99, 255, 256, 4095, 65535,
+            -65536, 1_000_000, i32::MAX, i32::MIN,
+        ])
+    } else {
+        g.int(-1_000_000i32..=1_000_000)
+    };
+    let h = if g.bool_with(0.35) {
+        *g.pick(&[0u16, 1, 0xFF, 0x100, 0xAB, 0xCD, 0x7FFF, 0x8000, 0xFFFF])
+    } else {
+        g.int(0u16..=0xFFFF)
+    };
+    TinyCase { v, h }
+}
+
+/// One-step shrinker only (see `shrink_case`): candidates toward 0 and
+/// toward the single-digit mutation boundary (9/10 with sign).
+fn shrink_tiny(c: &TinyCase, visitor: &mut dyn FnMut(TinyCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: TinyCase, visitor: &mut dyn FnMut(TinyCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    let sign = if c.v < 0 { -1 } else { 1 };
+    for cand_v in [0i32, c.v / 2, sign * 9, sign * 10, c.v - sign] {
+        if cand_v != c.v {
+            try_visit(TinyCase { v: cand_v, ..c.clone() }, visitor)?;
+        }
+    }
+    if c.h != 0 {
+        try_visit(TinyCase { h: 0, ..c.clone() }, visitor)?;
+    }
+    if c.h / 2 != c.h {
+        try_visit(TinyCase { h: c.h / 2, ..c.clone() }, visitor)?;
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_tiny(c: &TinyCase, g: &mut Source) -> TinyCase {
+    let mut m = c.clone();
+    match g.int(0u8..=2) {
+        0 => m.v = g.int(-1_000_000i32..=1_000_000),
+        1 => m.h = g.int(0u16..=0xFFFF),
+        _ => {
+            m.v = c.v.wrapping_add(g.int(-100i32..=100));
+            m.h = c.h.wrapping_add(g.int(0u16..=255));
+        }
+    }
+    m
+}
+
+/// Generator for the tinyfmt differential slice, shrinker/mutator attached.
+pub fn tiny_gen() -> impl ephyra::Gen<Value = TinyCase> {
+    gen_tiny.with_shrink(shrink_tiny).with_mutate(mutate_tiny).boxed()
 }

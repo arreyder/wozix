@@ -121,6 +121,14 @@ pub fn assert_diff_case(case: &crate::case::DiffCase, mutate: bool) {
     require(r.checks.ppp_asm, "diff:ppp_fcs16_asm", "asm ppp_fcs16 != host reflected FCS");
 }
 
+/// tinyfmt differential oracle (A2-1100): LLVM-MOS form first, so the
+/// mutated-header build reports `tiny:tinyfmt_llvm_c`.
+pub fn assert_tiny_case(case: &crate::case::TinyCase, mutate: bool) {
+    let r = crate::diff::run_tiny(case, mutate).expect("tinyfmt guest run");
+    require(r.checks.llvm_c, "tiny:tinyfmt_llvm_c", "LLVM-MOS tinyfmt output != host reference");
+    require(r.checks.cc65, "tiny:tinyfmt_cc65", "cc65 tinyfmt output != host reference");
+}
+
 /// FD/proc sequence oracle (A2-1094): per-op result/err/bank signatures
 /// in sequence order, then final columns.
 pub fn assert_proc_case(case: &crate::case::ProcCase, mutate: bool) {

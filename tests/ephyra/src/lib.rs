@@ -4,6 +4,7 @@
 //! and no guest artifact is ever an output (plan §3.1).
 
 pub mod bank1;
+pub mod campaign;
 pub mod case;
 pub mod diff;
 pub mod driver;

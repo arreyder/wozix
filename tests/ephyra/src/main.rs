@@ -13,15 +13,20 @@
 //! a2-ephyra diffreplay <case.json> [--mutate]  (two identical differential runs or exit 1)
 //! a2-ephyra proccase <case.json> [--mutate]    (#10 FD sequence case, A2-1094)
 //! a2-ephyra propreplay <case.json> [--mutate]  (two identical FD sequence runs or exit 1)
+//! a2-ephyra tinycase <case.json> [--mutate]   (#6 tinyfmt {"v":i32,"h":u16}, A2-1100)
+//! a2-ephyra tinyreplay <case.json> [--mutate] (two identical tinyfmt runs or exit 1)
+//! a2-ephyra campaign [--cases N] [--smoke] [--seeds a,b] [--out PATH]
+//!     Bounded discovery over all 7 slices; writes campaign-manifest.json
+//!     (default temp dir, never a tracked repo file) and prints its path.
 //! ```
 
 use a2_ephyra_adapter::bank1::run_b1;
-use a2_ephyra_adapter::case::{B1Case, CopyCase, DiffCase, Direction, NetCase, PerfCase, ProcCase, VfsCase, copy_gen};
+use a2_ephyra_adapter::case::{B1Case, CopyCase, DiffCase, Direction, NetCase, PerfCase, ProcCase, TinyCase, VfsCase, copy_gen};
 use a2_ephyra_adapter::perf::run_perf;
 use a2_ephyra_adapter::net::run_net;
 use a2_ephyra_adapter::vfs::run_vfs;
 use a2_ephyra_adapter::proc::run_proc;
-use a2_ephyra_adapter::diff::run_diff;
+use a2_ephyra_adapter::diff::{run_diff, run_tiny};
 use a2_ephyra_adapter::driver::run_case;
 use a2_ephyra_adapter::oracle::{OracleRecord, assert_case};
 use ephyra::{Config, check};
@@ -51,6 +56,9 @@ fn main() {
         "netreplay" => cmd_net(&args, true),
         "percase" => cmd_perf(&args, false),
         "perfreplay" => cmd_perf(&args, true),
+        "tinycase" => cmd_tiny(&args, false),
+        "tinyreplay" => cmd_tiny(&args, true),
+        "campaign" => cmd_campaign(&args),
         other => {
             eprintln!("unknown command {other:?} (expected run|replay|case)");
             2
@@ -543,5 +551,118 @@ fn cmd_perf(args: &[String], replay: bool) -> i32 {
                 1
             }
         },
+    }
+}
+
+fn cmd_tiny(args: &[String], replay: bool) -> i32 {
+    let Some(path) = args.get(1) else {
+        eprintln!("usage: a2-ephyra tinycase <case.json> [--mutate]");
+        return 2;
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("read {path}: {e}");
+            return 2;
+        }
+    };
+    let case: TinyCase = match serde_json::from_str(&text) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("parse {path}: {e}");
+            return 2;
+        }
+    };
+    let mutate = args.iter().any(|a| a == "--mutate");
+    let one = |case: &TinyCase| match run_tiny(case, mutate) {
+        Ok(res) => {
+            let mut v = serde_json::to_value(&res).expect("tiny result serializes");
+            v["case"] = serde_json::to_value(case).expect("tiny case serializes");
+            v["mutated"] = serde_json::Value::Bool(mutate);
+            v["artifacts"] = serde_json::to_value(a2_ephyra_adapter::diff::tiny_artifact_map())
+                .expect("artifact map serializes");
+            println!("{v}");
+            Some(res)
+        }
+        Err(e) => {
+            eprintln!("driver error: {e}");
+            None
+        }
+    };
+    match one(&case) {
+        None => 1,
+        Some(first) if !replay => {
+            if first.passed { 0 } else { 1 }
+        }
+        Some(first) => match one(&case) {
+            Some(second)
+                if second.passed == first.passed
+                    && second.failure_signature == first.failure_signature
+                    && second.out_llvm == first.out_llvm
+                    && second.out_cc65 == first.out_cc65
+                    && second.expected == first.expected =>
+            {
+                0
+            }
+            _ => {
+                eprintln!("tiny replay divergence");
+                1
+            }
+        },
+    }
+}
+
+fn cmd_campaign(args: &[String]) -> i32 {
+    let smoke = args.iter().any(|a| a == "--smoke");
+    let cases: u64 = if smoke {
+        10
+    } else {
+        arg(args, "--cases").and_then(|v| v.parse().ok()).unwrap_or(150)
+    };
+    let seeds: Vec<u64> = match arg(args, "--seeds") {
+        Some(list) => list
+            .split(',')
+            .filter_map(|s| {
+                let s = s.trim();
+                u64::from_str_radix(s.strip_prefix("0x").unwrap_or(s), 16)
+                    .ok()
+                    .or_else(|| s.parse().ok())
+            })
+            .collect(),
+        None => vec![0xA21100, 0xA21101],
+    };
+    if seeds.len() < 2 {
+        eprintln!("campaign requires >=2 seeds (got {:?})", seeds);
+        return 2;
+    }
+    let manifest = a2_ephyra_adapter::campaign::run_campaign(&seeds, cases);
+    let out_path = match arg(args, "--out") {
+        Some(p) => std::path::PathBuf::from(p),
+        None => std::env::temp_dir()
+            .join(format!("a2ephyra-campaign-{}", std::process::id()))
+            .join("campaign-manifest.json"),
+    };
+    if let Some(parent) = out_path.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            eprintln!("create {}: {e}", parent.display());
+            return 1;
+        }
+    }
+    match serde_json::to_string_pretty(&manifest) {
+        Ok(text) => match std::fs::write(&out_path, text) {
+            Ok(()) => {
+                println!("{}", out_path.display());
+                let failed: usize = manifest.slices.iter().map(|s| s.failed).sum();
+                if failed == 0 { 0 } else { 1 }
+            }
+            Err(e) => {
+                eprintln!("write {}: {e}", out_path.display());
+                1
+            }
+        },
+        Err(e) => {
+            eprintln!("serialize manifest: {e}");
+            1
+        }
     }
 }
