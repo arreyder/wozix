@@ -15,13 +15,19 @@
 //! a2-ephyra propreplay <case.json> [--mutate]  (two identical FD sequence runs or exit 1)
 //! a2-ephyra tinycase <case.json> [--mutate]   (#6 tinyfmt {"v":i32,"h":u16}, A2-1100)
 //! a2-ephyra tinyreplay <case.json> [--mutate] (two identical tinyfmt runs or exit 1)
+//! a2-ephyra b1ccase <case.json> [--mutate]    (P4.10c island, A2-1109)
+//! a2-ephyra b1creplay <case.json> [--mutate]   (two identical island runs or exit 1)
+//! a2-ephyra kcase <case.json> [--mutate]       (KSTAT_MASK IRQ safety, A2-1109)
+//! a2-ephyra kreplay <case.json> [--mutate]     (two identical KSTAT runs or exit 1)
 //! a2-ephyra campaign [--cases N] [--smoke] [--seeds a,b] [--out PATH]
-//!     Bounded discovery over all 7 slices; writes campaign-manifest.json
+//!     Bounded discovery over all 9 slices; writes campaign-manifest.json
 //!     (default temp dir, never a tracked repo file) and prints its path.
 //! ```
 
+use a2_ephyra_adapter::b1c::{b1c_artifact_map, run_b1c};
 use a2_ephyra_adapter::bank1::run_b1;
-use a2_ephyra_adapter::case::{B1Case, CopyCase, DiffCase, Direction, NetCase, PerfCase, ProcCase, TinyCase, VfsCase, copy_gen};
+use a2_ephyra_adapter::case::{B1Case, B1cCase, CopyCase, DiffCase, Direction, KstatCase, NetCase, PerfCase, ProcCase, TinyCase, VfsCase, copy_gen};
+use a2_ephyra_adapter::kstat::{kstat_artifact_map, run_kstat};
 use a2_ephyra_adapter::perf::run_perf;
 use a2_ephyra_adapter::net::run_net;
 use a2_ephyra_adapter::vfs::run_vfs;
@@ -58,6 +64,10 @@ fn main() {
         "perfreplay" => cmd_perf(&args, true),
         "tinycase" => cmd_tiny(&args, false),
         "tinyreplay" => cmd_tiny(&args, true),
+        "b1ccase" => cmd_b1c(&args, false),
+        "b1creplay" => cmd_b1c(&args, true),
+        "kcase" => cmd_kstat(&args, false),
+        "kreplay" => cmd_kstat(&args, true),
         "campaign" => cmd_campaign(&args),
         other => {
             eprintln!("unknown command {other:?} (expected run|replay|case)");
@@ -606,6 +616,129 @@ fn cmd_tiny(args: &[String], replay: bool) -> i32 {
             }
             _ => {
                 eprintln!("tiny replay divergence");
+                1
+            }
+        },
+    }
+}
+
+fn cmd_b1c(args: &[String], replay: bool) -> i32 {
+    let Some(path) = args.get(1) else {
+        eprintln!("usage: a2-ephyra b1ccase <case.json> [--mutate]");
+        return 2;
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("read {path}: {e}");
+            return 2;
+        }
+    };
+    let case: B1cCase = match serde_json::from_str(&text) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("parse {path}: {e}");
+            return 2;
+        }
+    };
+    let mutate = args.iter().any(|a| a == "--mutate");
+    let one = |case: &B1cCase| match run_b1c(case, mutate) {
+        Ok(res) => {
+            let mut v = serde_json::to_value(&res).expect("b1c result serializes");
+            v["case"] = serde_json::to_value(case).expect("b1c case serializes");
+            v["mutated"] = serde_json::Value::Bool(mutate);
+            v["artifacts"] = serde_json::to_value(b1c_artifact_map()).expect("artifact map serializes");
+            println!("{v}");
+            Some(res)
+        }
+        Err(e) => {
+            eprintln!("driver error: {e}");
+            None
+        }
+    };
+    match one(&case) {
+        None => 1,
+        Some(first) if !replay => {
+            if first.passed {
+                0
+            } else {
+                1
+            }
+        }
+        Some(first) => match one(&case) {
+            Some(second)
+                if second.passed == first.passed
+                    && second.failure_signature == first.failure_signature
+                    && second.cycles == first.cycles
+                    && second.res == first.res
+                    && second.annex == first.annex
+                    && second.pstat_buf == first.pstat_buf =>
+            {
+                0
+            }
+            _ => {
+                eprintln!("b1c replay divergence");
+                1
+            }
+        },
+    }
+}
+
+fn cmd_kstat(args: &[String], replay: bool) -> i32 {
+    let Some(path) = args.get(1) else {
+        eprintln!("usage: a2-ephyra kcase <case.json> [--mutate]");
+        return 2;
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("read {path}: {e}");
+            return 2;
+        }
+    };
+    let case: KstatCase = match serde_json::from_str(&text) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("parse {path}: {e}");
+            return 2;
+        }
+    };
+    let mutate = args.iter().any(|a| a == "--mutate");
+    let one = |case: &KstatCase| match run_kstat(case, mutate) {
+        Ok(res) => {
+            let mut v = serde_json::to_value(&res).expect("kstat result serializes");
+            v["case"] = serde_json::to_value(case).expect("kstat case serializes");
+            v["mutated"] = serde_json::Value::Bool(mutate);
+            v["artifacts"] = serde_json::to_value(kstat_artifact_map()).expect("artifact map serializes");
+            println!("{v}");
+            Some(res)
+        }
+        Err(e) => {
+            eprintln!("driver error: {e}");
+            None
+        }
+    };
+    match one(&case) {
+        None => 1,
+        Some(first) if !replay => {
+            if first.passed {
+                0
+            } else {
+                1
+            }
+        }
+        Some(first) => match one(&case) {
+            Some(second)
+                if second.passed == first.passed
+                    && second.failure_signature == first.failure_signature
+                    && second.cycles == first.cycles
+                    && second.mask == first.mask
+                    && second.op1 == first.op1 =>
+            {
+                0
+            }
+            _ => {
+                eprintln!("kstat replay divergence");
                 1
             }
         },

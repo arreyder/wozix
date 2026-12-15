@@ -5,7 +5,7 @@
 //! bugs. The record emitted per concrete run carries seed/iteration/replay
 //! from Ephyra plus the case, verdict, signature, cycles, and named checks.
 
-use crate::case::{B1Case, BASE_SHA, CopyCase, Direction, EPHYRA_REV};
+use crate::case::{B1Case, B1cCase, KstatCase, BASE_SHA, CopyCase, Direction, EPHYRA_REV};
 use crate::driver::{CaseResult, artifact_map};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -190,4 +190,53 @@ pub fn assert_perf_case(case: &crate::case::PerfCase, mutate: bool) {
     require(r.checks.copy_ok, "perf:copy_failed", "COPYIN case failed its copy oracle");
     require(r.checks.deterministic_ok, "perf:nondeterministic", "guest cycles differ across replays");
     require(r.checks.bound_ok, "perf:cycle_bound", "guest cycles exceed Pareto guardrail bound");
+}
+
+/// `KSEG_CALL` / `KSTAT_MASK` oracle (A2-1109). The op-1 records are
+/// checked first (a corrupted flat path reports `kstat:op1_state`), then
+/// the op-2 mask parities; the IRQ leg reports `kstat:irq_ramrd_main`
+/// when the handler ever sees RAMRD aux.
+pub fn assert_kstat_case(case: &KstatCase, mutate: bool) {
+    let r = crate::kstat::run_kstat(case, mutate).expect("a2emu65 kstat driver run");
+    require(r.checks.op1_state, "kstat:op1_state", "op-1 records != case table");
+    require(r.checks.mask_parity, "kstat:mask_parity", "op-2 mask != case table in kernel bit order");
+    require(r.checks.count_popcount, "kstat:count_popcount", "op-2 count != popcount(mask)");
+    require(r.checks.reserved_zero, "kstat:reserved_zero", "op-2 reserved byte nonzero");
+    require(r.checks.op3_inval, "kstat:op3_inval", "op 3 did not report ERR_INVAL");
+    require(r.checks.irq_result, "kstat:irq_result", "IRQ run op-2 result != baseline");
+    require(r.checks.irq_ramrd_main, "kstat:irq_ramrd_main", "IRQ handler observed RAMRD aux");
+    require(
+        r.status_line.starts_with("HALT="),
+        "kstat:driver_halt",
+        "a2emu65 did not halt at the halt pc",
+    );
+}
+
+/// P4.10c expanded island oracle (A2-1109): the A2-1085 base entries,
+/// then the expanded entries in fixture order, then the interrupt window.
+/// The deliberate mutation retargets the PSTAT vector, so the first
+/// failing signature is `b1c:pstat_model`.
+pub fn assert_b1c_case(case: &B1cCase, mutate: bool) {
+    let r = crate::b1c::run_b1c(case, mutate).expect("a2emu65 b1c driver run");
+    require(r.checks.fdstat_bank1, "b1c:fdstat_bank1", "fdstat from bank 1 result/err mismatch");
+    require(r.checks.fdstat_bank2_restore, "b1c:fdstat_bank2_restore", "fdstat from bank 2 result/bank mismatch");
+    require(r.checks.dup2_inval, "b1c:dup2_inval", "dup2 ERR_INVAL path mismatch");
+    require(r.checks.dup2_bank_restore, "b1c:dup2_bank_restore", "dup2 entry bank not restored");
+    require(r.checks.dup2set_col, "b1c:dup2set_col", "dup2_set fd column write missing");
+    require(r.checks.pool_init_cells, "b1c:pool_init_cells", "POOL_INIT vector cells != island entries");
+    require(r.checks.pool_init_bank, "b1c:pool_init_bank", "POOL_INIT entry bank not restored");
+    require(r.checks.sig_zro_row, "b1c:sig_zro_row", "PRC_SIG_ZRO did not zero its row");
+    require(r.checks.sig_tst_flags, "b1c:sig_tst_flags", "PRC_SIG_TST carry sequence != clear/set/clear");
+    require(r.checks.sig_dsp_actions, "b1c:sig_dsp_actions", "PRC_SIG_DSP DFL/IGN/CATCH mismatch");
+    require(r.checks.sigpend_result, "b1c:sigpend_result", "PRC_SIGPEND result/pending mismatch");
+    require(r.checks.signal_model, "b1c:signal_model", "PRC_SIGNAL previous action / row bits != model");
+    require(r.checks.sig_inh_copy, "b1c:sig_inh_copy", "PRC_SIG_INH did not copy the IGN bytes");
+    require(r.checks.pstat_model, "b1c:pstat_model", "PRC_PSTAT buffer != planted PCB record");
+    require(r.checks.irq_window_ok, "b1c:irq_window_ok", "IRQ-window run differs from the uninterrupted baseline");
+    require(r.checks.irq_bad_clear, "b1c:irq_bad_clear", "IRQ handler BAD flag set");
+    require(
+        r.status_line.starts_with("HALT="),
+        "b1c:driver_halt",
+        "a2emu65 did not halt at the halt pc",
+    );
 }

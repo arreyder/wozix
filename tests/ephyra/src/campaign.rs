@@ -1,5 +1,5 @@
 //! Consolidated campaign runner (A2-1100, ROCK-P2f `#4`): runs all
-//! seven ROCK slices (`copy`, `bank1`, `diff`, `proc`, `vfs`, `net`,
+//! nine ROCK slices (`copy`, `bank1`, `b1c`, `kstat`, `diff`, `proc`, `vfs`, `net`,
 //! `perf`) under fixed seeds with bounded case budgets and emits one
 //! machine-readable manifest. HOST/model evidence tier only: every
 //! number comes from the deterministic host drivers (`a2emu65`,
@@ -13,8 +13,8 @@
 //! stored case twice and compares the whole serialized results.
 
 use crate::case::{
-    BASE_SHA, B1Case, CardState, CopyCase, DiffCase, Direction, EPHYRA_REV, NetCase, OpKind,
-    PerfCase, ProcCase, Seg, VfsCase, VfsKind, b1_gen, copy_gen, diff_gen, net_gen, perf_gen,
+    BASE_SHA, B1Case, B1cCase, CardState, CopyCase, DiffCase, Direction, EPHYRA_REV, KstatCase, NetCase, OpKind,
+    PerfCase, ProcCase, Seg, VfsCase, VfsKind, b1_gen, b1c_gen, copy_gen, diff_gen, kstat_gen, net_gen, perf_gen,
     proc_gen, vfs_gen,
 };
 use ephyra::{Config, check};
@@ -191,6 +191,8 @@ fn artifact_hashes() -> BTreeMap<String, String> {
     };
     add("copy", crate::driver::artifact_map(), &mut m);
     add("bank1", crate::bank1::bank1_artifact_map(), &mut m);
+    add("b1c", crate::b1c::b1c_artifact_map(), &mut m);
+    add("kstat", crate::kstat::kstat_artifact_map(), &mut m);
     add("diff", crate::diff::diff_artifact_map(), &mut m);
     add("proc", crate::proc::proc_artifact_map(), &mut m);
     add("vfs", crate::vfs::vfs_artifact_map(), &mut m);
@@ -574,6 +576,137 @@ fn run_perf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     finish("perf", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay)
 }
 
+fn run_b1c_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<B1cCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_b1c", seed, per_seed), b1c_gen(), |case: B1cCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            a.coverage.insert(if case.pstat_slot >= 48 {
+                "pstat_inval".into()
+            } else {
+                "pstat_mode0".into()
+            });
+            a.coverage.insert(match case.action {
+                0 => "action_dfl".into(),
+                1 => "action_ign".into(),
+                _ => "action_catch".into(),
+            });
+            a.coverage
+                .insert(if case.irq_offset.is_some() { "irq".into() } else { "no_irq".into() });
+            match crate::b1c::run_b1c(&case, false) {
+                Ok(r) => {
+                    a.has_cycles = true;
+                    a.cycles.add(r.cycles);
+                    if r.passed {
+                        a.passed += 1
+                    } else {
+                        a.failed += 1
+                    }
+                }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE {
+                s.push(case);
+            }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    // The PSTAT-vector mutation only kills a valid-slot case; keep one
+    // stored so the mandatory probe is not vacuous.
+    if !stored.iter().any(|c| c.pstat_slot < 48) && !stored.is_empty() {
+        let last = stored.len() - 1;
+        stored[last] = B1cCase { pstat_slot: 0, signo: 1, action: 2, irq_offset: None };
+    }
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    for c in &stored {
+        kill.attempts += 1;
+        if let Ok(r) = crate::b1c::run_b1c(c, true) {
+            if !r.passed {
+                kill.killed = true;
+                kill.signature = r.failure_signature.clone();
+                break;
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (crate::b1c::run_b1c(c, false), crate::b1c::run_b1c(c, false)) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("b1c", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay)
+}
+
+fn run_kstat_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<KstatCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_kstat", seed, per_seed), kstat_gen(), |case: KstatCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            let live = case.states.iter().filter(|&&s| s != 0).count();
+            a.coverage.insert(format!("live_{}", if live == 0 { "0" } else if live <= 8 { "1_8" } else if live <= 32 { "9_32" } else { "33_48" }));
+            a.coverage
+                .insert(if case.irq_offset.is_some() { "irq".into() } else { "no_irq".into() });
+            match crate::kstat::run_kstat(&case, false) {
+                Ok(r) => {
+                    a.has_cycles = true;
+                    a.cycles.add(r.cycles);
+                    if r.passed {
+                        a.passed += 1
+                    } else {
+                        a.failed += 1
+                    }
+                }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE {
+                s.push(case);
+            }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    // The ROR->LSR mutation only kills a case with a live slot.
+    if !stored.iter().any(|c| c.states.iter().any(|&s| s != 0)) && !stored.is_empty() {
+        let last = stored.len() - 1;
+        let mut states = vec![0u8; 48];
+        states[1] = 1;
+        stored[last] = KstatCase { states, irq_offset: None };
+    }
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    for c in &stored {
+        kill.attempts += 1;
+        if let Ok(r) = crate::kstat::run_kstat(c, true) {
+            if !r.passed {
+                kill.killed = true;
+                kill.signature = r.failure_signature.clone();
+                break;
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (crate::kstat::run_kstat(c, false), crate::kstat::run_kstat(c, false)) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("kstat", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay)
+}
+
 /// Run the bounded campaign and return the manifest. Timing per slice
 /// is measured around the slice body by re-timing in `run_campaign`
 /// wrapper: the per-slice `wall_seconds` covers only the counting
@@ -616,9 +749,11 @@ pub fn run_campaign(seeds: &[u64], cases_per_seed: u64) -> CampaignManifest {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 7] = [
+const SLICES: [(&str, SliceFn); 9] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
+    ("b1c", run_b1c_slice),
+    ("kstat", run_kstat_slice),
     ("diff", run_diff_slice),
     ("proc", run_proc_slice),
     ("vfs", run_vfs_slice),

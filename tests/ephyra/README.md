@@ -77,6 +77,20 @@ Knobs: `A2E_TIMEOUT_MS` (per-case driver timeout, default 2000), `A2_ROOT`
   (`stz $FC` → `stz $FB`) so the preset `$AA` error cell survives; it must
   fail `copyin:err_cell`, shrink to ≤8 bytes, and pass unmutated at the
   same case. It never modifies the built artifact.
+- P4.10c island slice (`tests/b1c_slice.rs`, A2-1109, port of the A2-1090
+  `check-direct-bank1.py` fixture against the read-only sibling `a2-1090`
+  build): the A2-1085 entries plus `POOL_INIT`, the `procsig.s` primitives
+  and `SIGPEND`/`SIGNAL`/`PSTAT` through the expanded `$D000-$D524` island;
+  parm axes `pstat_slot`/`signo`/`action`; in-island IRQ sweep; mutation
+  control retargets the `B1_PSTAT` vector at `B1_FDSTAT` in a temp island
+  copy and must fail `b1c:pstat_model` (shrink + 2x replay).
+- `KSEG_CALL`/`KSTAT_MASK` slice (`tests/kstat_slice.rs`, A2-1109, port of
+  the A2-1103 `check-direct-kstat-mask.py` fixture against the read-only
+  sibling `a2-1103` build): op-1 records vs the case table, op-2 mask
+  parity/popcount in the kernel shift order, the op-3 `ERR_INVAL` tail,
+  and an IRQ sweep whose LC-common handler must never observe RAMRD aux;
+  mutation control flips the KSEG active-path `ror` to `lsr` in a temp
+  KSEG copy and must fail `kstat:mask_parity` (shrink + 2x replay).
 - Bank-1 slice (`tests/bank1_slice.rs`, port of `check-direct-bank1.py`):
   `b1_fdstat`/`b1_dup2`/`b1_dup2_set` through `B1_CALL` from both entry
   banks (result, err, bank restore), plus an IRQ-window call whose
@@ -128,7 +142,7 @@ Knobs: `A2E_TIMEOUT_MS` (per-case driver timeout, default 2000), `A2_ROOT`
   to one $16-bearing frame, replay byte-identically, and pass
   unmutated.
 - Campaign runner (`src/campaign.rs`, `tests/campaign_slice.rs`,
-  ROCK-P2f `#4`, A2-1100): `campaign` runs all 7 slices with bounded
+  ROCK-P2f `#4`, A2-1100): `campaign` runs all 9 slices with bounded
   per-seed budgets (`--cases`, default 150 discovery tier; `--smoke`
   = 10/seed) over >=2 fixed seeds and writes one machine-readable
   `campaign-manifest.json` (default temp dir, never a tracked repo

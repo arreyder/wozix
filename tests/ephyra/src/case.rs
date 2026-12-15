@@ -1442,3 +1442,196 @@ fn mutate_tiny(c: &TinyCase, g: &mut Source) -> TinyCase {
 pub fn tiny_gen() -> impl ephyra::Gen<Value = TinyCase> {
     gen_tiny.with_shrink(shrink_tiny).with_mutate(mutate_tiny).boxed()
 }
+
+/// `KSEG_CALL` / `KSTAT_MASK` case (A2-1109, port of the A2-1103
+/// `check-direct-kstat-mask.py` fixture): the 48 annex PCB state bytes
+/// planted in aux bank 0, plus an optional IRQ offset in the last 3000
+/// cycles of the fixture (the op-2 window).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KstatCase {
+    pub states: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub irq_offset: Option<u32>,
+}
+
+impl KstatCase {
+    pub fn in_support(&self) -> bool {
+        self.states.len() == 48 && self.irq_offset.map_or(true, |o| o <= 2999)
+    }
+
+    /// Strictly-decreasing measure: fewer live slots, no IRQ, early IRQ
+    /// offset. Minimal case = all UNUSED, no IRQ.
+    pub fn size(&self) -> u64 {
+        self.states.iter().filter(|&&s| s != 0).count() as u64
+            + if self.irq_offset.is_some() { 16 } else { 0 }
+            + self.irq_offset.map_or(0, |o| o as u64 / 64)
+    }
+}
+
+fn gen_kstat(g: &mut Source) -> KstatCase {
+    let mode = g.int(0u8..=4);
+    let states = (0..48)
+        .map(|i| match mode {
+            0 => 0,                                   // empty
+            1 => *g.pick(&[0u8, 1, 2, 3, 4, 5]),      // sparse-ish
+            2 => 1,                                   // full
+            3 => {
+                if i % 2 == 0 { 1 } else { 0 }        // alternating
+            }
+            _ => {
+                if g.bool_with(0.3) {
+                    0
+                } else {
+                    *g.pick(&[1u8, 2, 3, 4, 5, 0xFF])
+                }
+            }
+        })
+        .collect();
+    let irq_offset = if g.bool_with(0.4) { Some(g.int(0u32..=2999)) } else { None };
+    KstatCase { states, irq_offset }
+}
+
+/// One-step shrinker only: clear one stretch of states, or drop/clamp the
+/// IRQ offset. Candidates stay under a small bound (A2-1089 OOM lesson).
+fn shrink_kstat(c: &KstatCase, visitor: &mut dyn FnMut(KstatCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: KstatCase, visitor: &mut dyn FnMut(KstatCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    // Clear the first live half (or a single live byte when small).
+    let live: Vec<usize> = c.states.iter().enumerate().filter(|(_, &s)| s != 0).map(|(i, _)| i).collect();
+    if !live.is_empty() {
+        let mut cand = c.states.clone();
+        for &i in live.iter().take((live.len() + 1) / 2) {
+            cand[i] = 0;
+        }
+        try_visit(KstatCase { states: cand, ..c.clone() }, visitor)?;
+    }
+    if c.irq_offset.is_some() {
+        try_visit(KstatCase { irq_offset: None, ..c.clone() }, visitor)?;
+    }
+    if c.irq_offset.map_or(false, |o| o != 0) {
+        try_visit(KstatCase { irq_offset: Some(0), ..c.clone() }, visitor)?;
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_kstat(c: &KstatCase, g: &mut Source) -> KstatCase {
+    let mut m = c.clone();
+    match g.int(0u8..=3) {
+        0 => {
+            let i = g.int(0usize..48);
+            m.states[i] = *g.pick(&[0u8, 1, 2, 3, 4, 5, 0xFF]);
+        }
+        1 => {
+            let i = g.int(0usize..48);
+            m.states[i] = 0;
+        }
+        2 => {
+            m.irq_offset = if g.bool() { Some(g.int(0u32..=2999)) } else { None };
+        }
+        _ => {
+            let n = g.int(1usize..=8);
+            for _ in 0..n {
+                let i = g.int(0usize..48);
+                m.states[i] = *g.pick(&[0u8, 1, 3, 5]);
+            }
+        }
+    }
+    m
+}
+
+/// Generator for the KSTAT_MASK slice, shrinker/mutator attached.
+pub fn kstat_gen() -> impl ephyra::Gen<Value = KstatCase> {
+    gen_kstat.with_shrink(shrink_kstat).with_mutate(mutate_kstat).boxed()
+}
+
+/// P4.10c expanded LC bank-1 island case (A2-1109): the fixture's parm
+/// axes for the new entries (PSTAT slot/mode-0 target, SIGNAL signo and
+/// action) plus an optional IRQ offset in the island window. The rest of
+/// the `check-direct-bank1.py` sequence is fixed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct B1cCase {
+    pub pstat_slot: u8,   // 0..=63; 48..=63 -> ERR_INVAL
+    pub signo: u8,        // 1..=15 (SIGNAL/SIGPEND)
+    pub action: u8,       // 0=DFL, 1=IGN, 2=CATCH
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub irq_offset: Option<u32>, // 0..=1300 (the traced island window)
+}
+
+impl B1cCase {
+    pub fn in_support(&self) -> bool {
+        self.pstat_slot <= 63
+            && (1..=15).contains(&self.signo)
+            && self.action <= 2
+            && self.irq_offset.map_or(true, |o| o <= 1300)
+    }
+
+    /// Minimal case: slot 0, signo 1, action CATCH, no IRQ.
+    pub fn size(&self) -> u64 {
+        (self.pstat_slot as u64)
+            + (self.signo as u64 - 1)
+            + (self.action as u64).abs_diff(2)
+            + if self.irq_offset.is_some() { 32 } else { 0 }
+            + self.irq_offset.map_or(0, |o| o as u64 / 64)
+    }
+}
+
+fn gen_b1c(g: &mut Source) -> B1cCase {
+    let pstat_slot = if g.bool_with(0.25) {
+        *g.pick(&[0u8, 1, 7, 47, 48, 63])
+    } else {
+        g.int(0u8..=63)
+    };
+    let signo = if g.bool_with(0.25) {
+        *g.pick(&[1u8, 2, 8, 9, 15])
+    } else {
+        g.int(1u8..=15)
+    };
+    let action = *g.pick(&[0u8, 1, 2]);
+    let irq_offset = if g.bool_with(0.5) { Some(g.int(0u32..=1300)) } else { None };
+    B1cCase { pstat_slot, signo, action, irq_offset }
+}
+
+fn shrink_b1c(c: &B1cCase, visitor: &mut dyn FnMut(B1cCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: B1cCase, visitor: &mut dyn FnMut(B1cCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    if c.pstat_slot > 0 {
+        try_visit(B1cCase { pstat_slot: if c.pstat_slot >= 48 { 48 } else { 0 }, ..c.clone() }, visitor)?;
+    }
+    if c.signo > 1 {
+        try_visit(B1cCase { signo: 1, ..c.clone() }, visitor)?;
+    }
+    if c.action != 2 {
+        try_visit(B1cCase { action: 2, ..c.clone() }, visitor)?;
+    }
+    if c.irq_offset.is_some() {
+        try_visit(B1cCase { irq_offset: None, ..c.clone() }, visitor)?;
+    }
+    if c.irq_offset.map_or(false, |o| o != 0) {
+        try_visit(B1cCase { irq_offset: Some(0), ..c.clone() }, visitor)?;
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_b1c(c: &B1cCase, g: &mut Source) -> B1cCase {
+    let mut m = c.clone();
+    match g.int(0u8..=3) {
+        0 => m.pstat_slot = g.int(0u8..=63),
+        1 => m.signo = g.int(1u8..=15),
+        2 => m.action = g.int(0u8..=2),
+        _ => m.irq_offset = if g.bool() { Some(g.int(0u32..=1300)) } else { None },
+    }
+    m
+}
+
+/// Generator for the P4.10c island slice, shrinker/mutator attached.
+pub fn b1c_gen() -> impl ephyra::Gen<Value = B1cCase> {
+    gen_b1c.with_shrink(shrink_b1c).with_mutate(mutate_b1c).boxed()
+}

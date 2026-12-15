@@ -217,3 +217,43 @@ Cross-phase rules: every phase keeps the §3 isolation rules (opt-in workspace, 
 - Harness inventory was read from the `a2-1088` worktree at the base SHA and from `~/…/tools/`; no MAME was run and no gate was executed for this documentation-only task.
 
 
+
+## 8. A2-1109 additions (ROCK-P2): P4.10c island + `KSTAT_MASK` slices
+
+Two slices were added to the adapter, both read-only consumers of other
+worktrees' built artifacts and both wired into `a2-ephyra-campaign-v1`:
+
+- **`b1c` — P4.10c expanded LC bank-1 island** (`src/b1c.rs`,
+  `tests/b1c_slice.rs`), against `a2-1090` @ `0be9cb2` (`build/direct`):
+  the A2-1085 entries plus `POOL_INIT`, the `procsig.s` primitives
+  (`PRC_SIG_ZRO`/`PRC_SIG_TST`/`PRC_SIG_DSP`/`PRC_SIG_INH`) and
+  `B1_SIGPEND`/`B1_SIGNAL`/`B1_PSTAT` through the expanded
+  `$D000-$D524` island. Parm axes: PSTAT slot (mode-0 record vs the
+  planter PCB, or `ERR_INVAL` for slots 48-63), SIGNAL signo/action
+  (row-bit model, signo 9 rejected), optional IRQ offset in the traced
+  in-island `cli` window. Checks cover both entry banks' restore, the
+  pool vector cells (island labels from `bank1.lbl`), the signal
+  primitives' fixed flags, and IRQ-window equality with the
+  uninterrupted baseline (LC-common handler, `BAD` clear). Mutation:
+  the `B1_PSTAT` vector in a temp island copy is retargeted at
+  `B1_FDSTAT`; the property must fail `b1c:pstat_model`, shrink to the
+  minimal parm axes and replay byte-identically.
+- **`kstat` — `KSEG_CALL`/`KSTAT_MASK` IRQ safety** (`src/kstat.rs`,
+  `tests/kstat_slice.rs`), against `a2-1103` @ `51e1447`
+  (`build/direct`): one harness run drives the real flat
+  `KSTAT_SYSCALL` handler — op 1 over all 48 annex slots, one op 2
+  (`KST_MASK_K` in the KSEG), op 3 (the `ERR_INVAL` tail) — and the
+  oracle anchors both paths to the case's 48-state table (bit order =
+  the kernel shift loop, count = popcount), plus an IRQ sweep whose
+  LC-common handler must never observe RAMRD aux. Mutation: the KSEG
+  active-path `ror` in a temp copy becomes `lsr`; the property must
+  fail `kstat:mask_parity`, shrink to the minimal live-slot case and
+  replay byte-identically.
+
+Evidence (2026-12-15, HOST): `cargo test` 63/63 under `ulimit -v
+4194304`; `a2-ephyra campaign --cases 100` over seeds `0xA21100/1`
+ran 200 cases per slice (9 slices), 0 failures, `mutation_kill` true
+with signatures `b1c:pstat_model` / `kstat:mask_parity`, and
+`replay_2x_identical` true for every slice, in 24.2 s total wall time.
+No production kernel/userland file was touched; artifacts are only
+read (`A2_B1C_*` / `A2_KSTAT_*` env overrides exist for relocation).

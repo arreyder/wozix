@@ -100,8 +100,10 @@ pub(crate) fn parse_equ(text: &str, name: &str) -> Result<u16, String> {
     for line in text.lines() {
         let t = line.trim_start();
         if let Some(rest) = t.strip_prefix(name) {
-            // Listing format: `NAME =   $2265` (see test-copyin.py regex).
+            // Listing format: `NAME =   $2265` (see test-copyin.py regex);
+            // Merlin prints equates as `NAME = {$2265}` (A2-1109).
             let rest = rest.trim_start().strip_prefix('=').map(str::trim_start).unwrap_or(rest);
+            let rest = rest.strip_prefix('{').unwrap_or(rest);
             if let Some(hex) = rest.strip_prefix('$') {
                 let hex: String = hex.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
                 return u16::from_str_radix(&hex, 16)
