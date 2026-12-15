@@ -111,7 +111,7 @@ PY
 scripts/build-direct-drivers.sh "$W/drv" >"$W/drv.log"
 args=(--out "$OUT" --tools "$W/tools" --etc "$W/etc" --drv "$W/drv" --usr
       --tmpfs --zones 16384 --inodes 1024 --mkdir /root --mkdir /usr/log
-      --mkdir /usr/pkg --mkdir /home --mkdir /home/apple --mkdir /var --mkdir /var/www)
+      --mkdir /usr/pkg --mkdir /home --mkdir /home/apple)
 [ -z "$CMDLINE" ] || args+=(--cmdline "$CMDLINE")
 scripts/build-direct-minix-image.sh "${args[@]}"
 # A2-894: the //e's usual verbs exist as hard links (one inode, two names, so
@@ -124,7 +124,9 @@ A2M="$ROOT/build/tools/a2minix"
 
 # A2-1075: the live guestbook on the persistent Minix volume (Bank 58 holds
 # /tmp and /var/run; this file is on the disk, world-writable so any user's
-# httpd can append to it).
+# httpd can append to it).  /var already exists in the base volume, so the
+# mkdir is best-effort and then the seed is placed.
+"$A2M" mkdir "$OUT" /var/www 2>/dev/null || true
 printf 'maux: welcome -- sign the guestbook at /guestbook\n' >"$W/guestbook.seed"
 "$A2M" put "$OUT" "$W/guestbook.seed" /var/www/guestbook.txt --mode 0666
 rm -f "$W/guestbook.seed"
