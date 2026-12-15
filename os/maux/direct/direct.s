@@ -58,7 +58,9 @@ LC_LEN      = 192               ; COPYIN_LC (copyin.s), staged by the image at L
 LC_STAGE    = $0A00             ; ... in a segment of its own (A2-933): the init buffer it
                                 ; used to be staged in moved up with the BSS (A2-929)
 ENTRY       = $2000
-MIN_BANKS   = 4                 ; A2-1108: VFS + shell + a program
+MIN_BANKS   = 4                 ; A2-1108/A2-1122: the STRUCTURAL floor
+                                ; (annex + pid + parking + VFS).  A shell
+                                ; needs 7 banks; 8 add the tmpfs.
 PROBE_CELL  = $9000             ; the kernel's RamWorks census signs this byte
                                 ; of every bank (PBP_ADDR), bank 59 included
 
@@ -1371,7 +1373,8 @@ m_sh:     .byte "/bin/sh", 0
 m_single: .byte " (single user)", 0
 m_nl:     .byte $0D, 0
 m_nobi:   .byte "MAUX: NO BOOT INFO", 0
-m_banks:  .byte "MAUX: NEEDS 4 BANKS", 0
+m_banks:  .byte "MAUX: NEEDS 4 BANKS", 0 ; the structural floor; a shell
+                                ; needs 7 banks (A2-1122)
 m_noroot: .byte "MAUX: CANNOT MOUNT ROOT", 0
 m_drv:    .byte "Driver ", 0
 m_colon:  .byte ": ", 0

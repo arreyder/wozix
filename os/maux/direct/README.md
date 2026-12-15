@@ -9,14 +9,17 @@ No ProDOS code is on the volume or in memory.
     scripts/build-direct-workstation-image.sh   # the card with everything
     scripts/test-direct-workstation.sh  # HOST tests of it
 
-**Needs:** 65C02, at least 4 RamWorks banks (256 KiB), a SmartPort card, and
-**a mouse card or Mockingboard**: without a timer the keyboard is never read
-(the boot messages say which was found). The VFS and the tmpfs place
-themselves from a2boot's bank probe (A2-1108): the VFS is the bank below the
-parking bank (N-2), the tmpfs the one below that, and the tmpfs is left out
-entirely below 8 banks, so the same volume boots 256 KiB, 512 KiB, 1 MB and
-4 MB cards. Every other bank 1..N-2 is a process bank. Not yet run in MAME or
-on hardware.
+**Needs:** 65C02, a SmartPort card, **at least 7 RamWorks banks (448 KiB)** —
+8 banks (512 KiB) with the tmpfs — and **a mouse card or Mockingboard**:
+without a timer the keyboard is never read (the boot messages say which was
+found). The VFS and the tmpfs place themselves from a2boot's bank probe
+(A2-1108): the VFS is the bank below the parking bank (N-2), the tmpfs the
+one below that, and the tmpfs is left out entirely below 8 banks, so the
+same volume loads on 256 KiB, 512 KiB, 1 MB and 4 MB cards. 4 banks
+(256 KiB) boot but cannot schedule a shell — the idle process, the shell
+and a foreground program each need a pool bank — so 256 KiB is routed to
+Wozix-128's process swapping (A2-1122). Every other bank 1..N-2 is a
+process bank. Not yet run in MAME or on hardware.
 
 ## How it works
 

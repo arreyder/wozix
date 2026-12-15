@@ -273,7 +273,10 @@ static void test_check(void)
 
 /* Version 3's top-relative aux banks and the placement a2boot publishes
  * (A2-1108): the VFS in banks-2, the tmpfs in banks-3 or left out below
- * 8 banks, and everything below 4 banks refused. */
+ * 8 banks, and everything below 4 banks refused.  That 4 is the
+ * STRUCTURAL floor: such a card loads but cannot schedule a shell -- the
+ * OPERATIONAL floor is 7 banks (448 KiB), 8 (512 KiB) with the tmpfs
+ * (A2-1122). */
 static void test_banks(void)
 {
     u8 h[512];
@@ -307,6 +310,7 @@ static void test_banks(void)
     CHECK(a2k_check(h, 16, 300, 1) == MX_OK, "v3 on 16 banks");
     CHECK(a2k_check(h, 8, 300, 1) == MX_OK, "v3 on 8 banks");
     CHECK(a2k_check(h, 4, 300, 1) == MX_OK, "v3 tmpfs skipped on 4 banks");
+    CHECK(a2k_check(h, 7, 300, 1) == MX_OK, "v3 on 7 banks (operational floor)");
     CHECK(a2k_check(h, 3, 200, 1) == MX_EBADK, "v3 needs 4 banks");
     h[33] = 3;
     CHECK(a2k_check(h, 64, 200, 1) == MX_EBADK, "v3 code 3");
