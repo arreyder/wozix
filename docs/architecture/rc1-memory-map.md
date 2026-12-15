@@ -1,24 +1,25 @@
-# RC1 memory-map ledger (a2-1134 @ `47e63f2`)
+# RC1 memory-map ledger (a2-1134 @ `8af099c`)
 
 One authoritative, gate-measured view of the direct (no-ProDOS) Minix
-image's memory budget at the MAME-qualified RC1 candidate
-`47e63f2066664060bc546a8b601ac934f65689df` (`feat/a2-1134-unified-p52`,
-the unified P4 + P5.1 + P5.2 line). The detailed contracts stay in
+image's memory budget at the RC1 candidate
+`8af099c8c467cb8d154ed887064795cd344a7312` (`feat/a2-1134-unified-p52`,
+the unified P4 + P5.1 + P5.2 line, with the A2-1141 `--slip` fix and the
+A2-1148 RC1 docs merged in A2-1152). The detailed contracts stay in
 [banked-kernel-abi.md](banked-kernel-abi.md) and
 `os/maux/direct/README.md`; this file is the single place to compare
-budgets and pins. A2-1148, HOST-only; every number below is the
-`47e63f2` gate output, and end addresses are exclusive (the first free
-byte), matching the gates.
+budgets and pins. A2-1148, re-measured by A2-1152; every number below
+is the `8af099c` gate output, and end addresses are exclusive (the first
+free byte), matching the gates.
 
 ## Reproduce
 
-    cd ~/wozix/a2-1148
+    cd ~/wozix/a2-1134
     python3 -I -B scripts/check-banked-kernel-abi.py
     python3 -I -B scripts/check-bank1-map.py
     python3 -I -B scripts/check-lc-map.py
 
-All three PASS at `47e63f2`; the first prints the free-byte budgets
-quoted below (`flat: 2188 B free (floor 512)`, `LSEG: 67`, `LSEG2: 251`,
+All three PASS at `8af099c`; the first prints the free-byte budgets
+quoted below (`flat: 2190 B free (floor 512)`, `LSEG: 67`, `LSEG2: 249`,
 `KSEG: 1058`, `__init: 9`, `kernel ZP: 3`).
 
 ## Main RAM
@@ -29,8 +30,8 @@ quoted below (`flat: 2188 B free (floor 512)`, `LSEG: 67`, `LSEG2: 251`,
 | Resident glue | `$1000-$12FC` | 768 B reserved, 3 B spare |
 | LSEG | `$1300-$1ABD` | **67 B free** to `$1B00` (floor 67); ordinary main RAM, callable with JSR/RTS |
 | LSEG2 staging | `$1B00` | copied to LC Bank 2 by `__init`, then reused |
-| Flat kernel | `$2000-$9F5C` | 32,604 B (`KSEG_LOW`; the `--tmpfs` card build, the plain variant is a few bytes smaller); **2,188 B free** to `PT_HOLD` `$A7E8` |
-| Flat reserve | `$9F5C-$A7E7` | the **≥512 B** flat reserve gate's protected headroom (2,188 B now) |
+| Flat kernel | `$2000-$9F5A` | 32,602 B (`KSEG_LOW`; the `--tmpfs` card build, the plain variant is a few bytes smaller); **2,190 B free** to `PT_HOLD` `$A7E8` |
+| Flat reserve | `$9F5A-$A7E7` | the **≥512 B** flat reserve gate's protected headroom (2,190 B now) |
 | `__init` | `$A800-$B3F6` | **9 B free** to `$B400` (floor 3) |
 | Kernel staging + global page | `$B400-$BFFF` | `$B400-$B7FF` KSEG staging then `__init` BSS (`$B7C8`); `$B800-$BBFF` staging then driver-loader buffers (`$BB4B`); `$BC00-$BFFF` staging, `$BF00-$BFFF` the global page |
 | Kernel high ZP | `$D0-$100` | **3 B free** (`$F2`, `$FD`, `$FE`); process `$D0-$DF`, scheduler `$E0-$EE`, cwd `$EF-$F1`, calls `$F3-$FC` |
@@ -39,7 +40,7 @@ quoted below (`flat: 2188 B free (floor 512)`, `LSEG: 67`, `LSEG2: 251`,
 
 | Window | Range | Budget |
 |---|---|---|
-| Bank 2 LSEG2 | `$D000-$D305` | 773 B used of 1,024; **251 B free** to `$D400` (floor 249) |
+| Bank 2 LSEG2 | `$D000-$D307` | 775 B used of 1,024; **249 B free** to `$D400` (floor 249) |
 | Bank 2 KSEG | `$D400-$DBDE` | **1,058 B free** to `$E000` (floor 1; `kdevblk.s` + `kstmask.s` since 0025); image padded to the fixed 12-page window |
 | Bank 1 island | `$D000-$D525` | 1,317 B loaded (`bank1.bin`, 537 instructions; `B1_CALL` + stubs + vectors); **2,779 B free** to `$E000` |
 | `COPYIN_LC` | `$E000-$E100` | 192 B staged (189 B code, `LC_LEN`); socket-ABI page `$E0C0-$E0FF` clear at boot |
@@ -68,7 +69,7 @@ but cannot schedule a shell, and the boot ends with the Minix volume
 `unclean` (`s_state=0`) because it never reaches a clean shutdown
 (A2-1122/A2-1144); 256 KiB is routed to Wozix-128.
 
-| Bank | Role | Layout at `47e63f2` |
+| Bank | Role | Layout at `8af099c` |
 |---|---|---|
 | N-1 | VFS / `pdos.c` Minix library | linked image (`.bss` + `.noinit`, merged `--tmpfs`) ends `$BA9B`, **309 B** below the fixed page `$BBD0`; the plain build ends `$B922` (686 B below); ZP save `$BBD0`, mailbox `$BBF0`; soft stack `$BC00-$BFFF` gated at 800 B by `scripts/check-b59-stack.py` |
 | N-2 | main-segment parking | a2boot's `$0200-$BFFF` staging for the segments it moves before the jump |
@@ -78,19 +79,19 @@ but cannot schedule a shell, and the boot ends with the Minix volume
 
 | Item | Evidence |
 |---|---|
-| Card | `build/workstation-test/ws.hdv` `324d4c31f9be8739d4be0bdda3f85478c508aeafadd33fd60ef720628ddb7332` |
-| MAME qualification (A2-1144) | 64-bank and 8-bank PASS — probe-driven placement 63/61 and 7/5, full userland suite, `top`/`ps` live-count cross-check, `service runlevel` 2, tmpfs probes, clean sync+shutdown, dual `fsck` 0/0 (113 checks); the 4-bank run is the structural floor above |
-| `--slip` (A2-1136) | the `frames=0` failure bisects to the kernel/serial stack (patches `0024`/`0026`), not the `netd` binary; `A2SLIPD_TRACE=1` triages a "SLIP dead" symptom in one boot. Open — the fix is A2-1141 |
+| Card | `build/workstation-test/ws.hdv` `837686e50b6dc0eb3f1f87db8dc8309316ecd9b758b37dcfdff3dc403beb2679` |
+| MAME qualification (A2-1144, `47e63f2` card) | 64-bank and 8-bank PASS — probe-driven placement 63/61 and 7/5, full userland suite, `top`/`ps` live-count cross-check, `service runlevel` 2, tmpfs probes, clean sync+shutdown, dual `fsck` 0/0 (113 checks); the 4-bank run is the structural floor above. A2-1151 MAME-qualified the A2-1141 `--slip` fix on its own card; this merged card's MAME re-qualification is pending |
+| `--slip` (A2-1136 → A2-1141) | **Fixed**: A2-1141 retired patch `0026` (its `$01` write stopped the card's own transmitter and wedged `SER_TXWAIT`) and added the two-take soak as kernel patch `0028`; MAME PASS in A2-1151 (`frames>0`, ping 2/2, 0 OVRN). `A2SLIPD_TRACE=1` triages a "SLIP dead" symptom in one boot |
 
 ## Pins (hosted invariance)
 
-The direct-only kernel/VFS patch series (`os/maux/direct/kernel/0001..0027`,
-`os/maux/direct/vfs/`) is applied to a private clone. It does not rebuild
-the hosted ProDOS kernel; the hosted pin is invariant across the direct
-work.
+The direct-only kernel/VFS patch series (`os/maux/direct/kernel/0001..0028`,
+`0026` retired by A2-1141; `os/maux/direct/vfs/`) is applied to a private
+clone. It does not rebuild the hosted ProDOS kernel; the hosted pin is
+invariant across the direct work.
 
 | Pin | SHA-256 (prefix) | Provenance |
 |---|---|---|
 | hosted `MAUXPLAY.SYSTEM` | `bd0c8ddd…` | `third_party/src/maux-patched/build/MAUXPLAY.SYSTEM` (invariant since A2-1139) |
-| direct `MAUXPLAY.SYSTEM` | `b2ee777b…` | `build/direct/maux/build/MAUXPLAY.SYSTEM` (32,604 B) |
-| MAME-qualified card `ws.hdv` (A2-1144) | `324d4c31…` | `build/workstation-test/ws.hdv` |
+| direct `MAUXPLAY.SYSTEM` | `a854b784…` | `build/direct/maux/build/MAUXPLAY.SYSTEM` (32,602 B) |
+| Card `ws.hdv` (A2-1152) | `837686e5…` | `build/workstation-test/ws.hdv` |

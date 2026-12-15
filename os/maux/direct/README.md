@@ -109,7 +109,7 @@ overruns); `--ppp` remains open.
 |---|---|
 | main `$1000-$12FC` | resident glue (768 B reserved, 3 B spare) |
 | main `$1300-$1AFF` | LSEG: 67 B free (the ABI floor) |
-| main `$2000-$9F5C` | flat kernel (32,604 B, the `--tmpfs` card build; the plain variant is a few bytes smaller); **2,188 B free** below `$A7E8` (floor **512**) |
+| main `$2000-$9F5A` | flat kernel (32,602 B, the `--tmpfs` card build; the plain variant is a few bytes smaller); **2,190 B free** below `$A7E8` (floor **512**) |
 | main `$0A00-$0ABF` | `COPYIN_LC` as the image stages it (a segment of its own, A2-933): copied to the card first thing, free after |
 | main `$A800-$B3FF` | `__init` (code and strings to `$B3F9`: **6 bytes free**, 3 B ABI floor); the io_buffer pool afterwards |
 | main `$B400-$B7FF` | KSEG staging until `kseg` has copied it; then `__init`'s BSS (`bi`, the boot log buffer, the driver log: to `$B7C8`) until `bootmsg` has written `/var/log/dmesg` |
@@ -117,7 +117,7 @@ overruns); `--ppp` remains open.
 | main `$BC00-$BFFF` | KSEG staging, gone after boot |
 | main `$BF00-$BFFF` | the global page the kernel expects, built by `__init` |
 | LC bank 2 `$D400-$DFFF` | KSEG: `kdevblk.s` only since A2-1081 (the hosted KSEG loader, `bye` round-trip and cutover stage are omitted from the direct build; **1,058 B free**). The image is padded to the fixed 12-page window |
-| LC bank 2 `$D000-$D3FF` | **LSEG2** (A2-964, `0014`, `src/kernel/lseg2.s`): cold code reached through `KSEG_CALL` (112 cycles more than a `jsr`, so nothing on the read or write path); staged at main `$1B00` and copied by `__init` with KSEG; 773 B used of 1,024 (**251 B free**, 2 B over the ABI floor) |
+| LC bank 2 `$D000-$D3FF` | **LSEG2** (A2-964, `0014`, `src/kernel/lseg2.s`): cold code reached through `KSEG_CALL` (112 cycles more than a `jsr`, so nothing on the read or write path); staged at main `$1B00` and copied by `__init` with KSEG; 775 B used of 1,024 (**249 B free**, at the ABI floor) |
 | LC `$E000-$E0FF` | `COPYIN_LC` (A2-909): 189 bytes of code (192 B staged, `LC_LEN`), which patches its own operands, in the card's common half. `__init` copies the whole page, staged zero-padded, so `$E0C0-$E0FF` is clear at every boot: the [socket driver ABI's page](drv/sock-abi.md) (A2-982) |
 | LC `$E100-$E1FF` | Main IRQ entry (`$FFFE` → `BULK_IRQ`) and the shared VFS/file bulk copy (A2-1003). The copies run with IRQs enabled in bounded windows and service the SSC/timer ISR inside them; task switches wait for the syscall boundary, W5100 indirect-pointer access is serialized, and SmartPort firmware still runs IRQs masked with SSC flow held |
 | LC `$E200-$FEFF` | the **driver arena** (7,424 B): `/lib/drv/*.drv` images, below; nothing stays there unless a driver says it is resident. `$FF00-$FFFF` is the vectors and the `RTS` at `$FF58` |
@@ -128,7 +128,7 @@ overruns); `--ppp` remains open.
 
 The consolidated gate-measured ledger is
 [`docs/architecture/rc1-memory-map.md`](../../../docs/architecture/rc1-memory-map.md)
-(`47e63f2`).
+(`8af099c`).
 
 ## Apple Language Card bank 1: the island and `B1_CALL` (A2-1085, expanded by A2-1090)
 
@@ -509,7 +509,7 @@ a guest-written volume now accept that one finding.
 - `touch`, `date` and `ls -l` have the minute the Global Page has; the library
   stamps whole seconds (`a2minix stat` shows them). Times before 1970-07-14 are
   taken to mean "no clock".
-- The kernel is no longer full: 2,188 B spare under `$A7E8` at `47e63f2`
+- The kernel is no longer full: 2,190 B spare under `$A7E8` at `8af099c`
   (the gate floor is 512 B). Bank 59's merged `--tmpfs` image ends at
   `$BA9B`, 309 B below the fixed `$BBD0` page (the plain build ends at
   `$B922`, 686 B below).
