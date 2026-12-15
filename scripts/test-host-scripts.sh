@@ -94,6 +94,8 @@ echo "== host-scripts: Unix QoL pack (A2-1070) =="
 bash scripts/test-unix-qol.sh
 echo "== host-scripts: text/archive tools (A2-1080) =="
 bash scripts/test-tar-equivalence.sh
+echo "== host-scripts: nfscp NFSv2 client (A2-1156) =="
+python3 -I -B scripts/test-nfscp.py
 echo "== host-scripts: a2trace symbol binding (A2-1068) =="
 python3 -I -B scripts/test_a2trace_sym.py
 echo "== host-scripts: remote static-repo pkg (A2-1076) =="
