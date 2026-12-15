@@ -1,0 +1,251 @@
+From ba817d11189ae0b7abee3cfe5cd14c36b557bde5 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Tue, 15 Dec 2026 13:23:06 -0600
+Subject: [PATCH] A2-1176 P2.3 blocked-sleeper bitmap for SCH_WAKE1
+
+Six-byte K_BLK_BMAP (pid = byte pid>>3, bit pid&7), set by SCH_SLEEP
+inside its existing SEI window and cleared by SCH_WAKE1 on each hit.
+SCH_WAKE1 walks set bits instead of scanning all 48 K_WAIT_SHD cells
+when fewer than 24 sleepers are blocked; the A2-1052 scan is retained
+verbatim for the dense case.  Stale bits from signal/kill shadow
+clears fail the cell test and are dropped by the in-place K_BLK_N
+recount, preserving the A2-1052 invariant.
+---
+ src/kernel/sched.s  |  27 ++++++++
+ src/kernel/sched2.s | 146 ++++++++++++++++++++++++++++++++++++++------
+ 2 files changed, 156 insertions(+), 17 deletions(-)
+
+diff --git a/src/kernel/sched.s b/src/kernel/sched.s
+index 4296654..20868d3 100644
+--- a/src/kernel/sched.s
++++ b/src/kernel/sched.s
+@@ -177,6 +177,28 @@ K_BLK_N        ds  1         ;A2-1052: blocked-sleeper count.
+                              ;stale-high (signal/kill/stop clears)
+                              ;only costs the old scan. Zeroed by
+                              ;SCH_INIT.
++K_WALKING      ds  1         ;A2-1176: SCH_WAKE1 bitmap-walk
++                             ;reentry guard.  The walk keeps its
++                             ;state in K_PCB_SCRATCH+3/+5/+6 (main
++                             ;RAM, not saved by the IRQ entry), so
++                             ;a tick-context SCH_WAKEUP nesting
++                             ;inside a walk must defer: SCH_WAKE1
++                             ;returns at once and the tick poll
++                             ;re-wakes on the next tick (SER_POLL
++                             ;re-drains every tick).  Zeroed by
++                             ;SCH_INIT.
++K_BLK_BMAP     ds  6         ;A2-1176 P2.3: blocked-sleeper bitmap,
++                             ;pid p = bit p&7 of byte p>>3.  Set by
++                             ;SCH_SLEEP inside its SEI window (the
++                             ;only nonzero K_WAIT_SHD writer),
++                             ;cleared by SCH_WAKE1 on each hit.
++                             ;Signal/kill/stop clears of the shadow
++                             ;leave stale bits; SCH_WAKE1's cell
++                             ;test skips them and its recount drops
++                             ;them from K_BLK_N, so stale-set is
++                             ;self-healing and stale-clear cannot
++                             ;happen (SCH_SLEEP is the sole setter).
++                             ;Zeroed by SCH_INIT.
+ K_NOSWITCH     ds  1         ;nonzero = a non-reentrant kernel
+                              ;critical section is live;
+                              ;SCH_TICK must NOT preempt.
+@@ -267,6 +289,11 @@ SCH_INIT  stz   RUNQ_HEAD
+             stz   K_WAKE_PEND
+             stz   K_SLP_ARM
+             stz   K_BLK_N
++            stz   K_WALKING
++            ldx   #5
++:zbmap      stz   K_BLK_BMAP,x
++            dex
++            bpl   :zbmap
+             lda   #<SINTR_HK_NOP
+             sta   K_INTR_HOOK
+             lda   #>SINTR_HK_NOP
+diff --git a/src/kernel/sched2.s b/src/kernel/sched2.s
+index 4f391d1..6b58e29 100644
+--- a/src/kernel/sched2.s
++++ b/src/kernel/sched2.s
+@@ -143,7 +143,24 @@ SCH_SLEEP sta   K_SW_CHAN                      ;ZP -- immune
+             cmp   #PCB_COUNT                      ;PCB_COUNT so
+             bcs   :blkfull                        ;stale-high drift
+             inc   K_BLK_N                         ;can never wrap
+-:blkfull    plp                                   ;to a false 0.
++:blkfull    txa                                   ;A2-1176: set the
++            pha                                   ;pid's bit in the
++            lsr   a                               ;blocked bitmap,
++            lsr   a                               ;inside the same
++            lsr   a                               ;SEI window (X =
++            tax                                 ;pid on entry, so a
++            pla                                   ;tick-context
++            and   #7                              ;SCH_WAKE1 can
++            tay                                   ;never see the
++            lda   #1                              ;shadow without
++:bmloop     cpy   #0                              ;its bit)
++            beq   :bmset
++            asl   a
++            dey
++            bra   :bmloop
++:bmset      ora   K_BLK_BMAP,x
++            sta   K_BLK_BMAP,x
++            plp                                   ;to a false 0.
+             lda   #0                              ;requeue=0:
+                                                   ;blocked, NOT
+                                                   ;runnable --
+@@ -178,6 +195,12 @@ SCH_WAKEUP
+             jsr   SCH_WAKE1
+             pla
+ SCH_WAKE1
++            pha                                     ;A2-1176: nested
++            lda   K_WALKING                         ;tick-context
++            beq   :wgo                              ;wakeup: defer
++            pla
++            rts
++:wgo        pla                                     ;(A = channel)
+             stz   K_WAKE_COUNT
+             stz   BANKSEL                  ;annex, as ever:
+                                            ;callers restore
+@@ -193,21 +216,110 @@ SCH_WAKE1
+                                                   ;and K_WAKE_COUNT
+                                                   ;already 0, exactly
+                                                   ;the miss outcome.
+-            ldx   #WSHD_BIAS
++            cmp   #24                              ;A2-1176 P2.3: the
++            bcs   :lgo                              ;bitmap walk wins
++            bra   :bmap                             ;sparse (the tick
++:lgo        jmp   :legacy                           ;case); >=24
++:nowk       jmp   :wnowk                            ;sleepers keep the
++:bmap       lda   #1
++            sta   K_WALKING
++            stz   K_BLK_N                           ;A2-1052 scan
++            ldx   #0
++:byte       cpx   #6
++            bcs   :done
++            lda   K_BLK_BMAP,x
++            beq   :nbyte
++            sta   K_PCB_SCRATCH+5
++            ldy   #0
++:bit        lda   K_PCB_SCRATCH+5
++            beq   :nbyte
++            lsr   a
++            sta   K_PCB_SCRATCH+5
++            sty   K_PCB_SCRATCH+6
++            bcs   :test
++            iny
++            bra   :bit
++:test       stx   K_PCB_SCRATCH+3
++            txa
++            asl   a
++            asl   a
++            asl   a
++            clc
++            adc   K_PCB_SCRATCH+6
++            tax
++            lda   K_WAIT_SHD,x
++            beq   :resume
++            inc   K_BLK_N
++            cmp   K_SW_CHAN
++            beq   :hit
++:resume     ldx   K_PCB_SCRATCH+3
++            ldy   K_PCB_SCRATCH+6
++            iny
++            bra   :bit
++:nbyte      inx
++            bra   :byte
++:done       lda   K_WAKE_COUNT
++            beq   :wnowk
++            sta   K_WAKE_PEND
++:wnowk      stz   K_WALKING
++            rts
++:hit        phx                                   ;save pid; clear
++            ldx   K_PCB_SCRATCH+3                 ;its bitmap bit
++            lda   #1                              ;(Y = bitpos)
++:mloop      cpy   #0
++            beq   :mdone
++            asl   a
++            dey
++            bra   :mloop
++:mdone      eor   #$FF
++            and   K_BLK_BMAP,x
++            sta   K_BLK_BMAP,x
++            pla
++            pha
++            jsr   PCB_PTR_FOR              ;clobbers A only
++            sta   RAMWRTAUX                       ;write-only
++                                                  ;bracket, safe
++                                                  ;inline
++            lda   #PCB_RUNNABLE
++            ldy   #PCB_STATE
++            sta   (K_PCB_PTR),y
++            lda   #0
++            ldy   #PCB_WCHAN
++            sta   (K_PCB_PTR),y
++            sta   RAMWRTMAIN                      ;A=0 here
++            plx                                   ;X = pid
++            sta   K_WAIT_SHD,x                    ;main: after
++                                                  ;the bracket
++            inc   K_WAKE_COUNT
++            phx                                   ;RUNQ_PUSH
++            txa                                   ;clobbers X
++            ldy   K_SW_CHAN                       ;A2-902: a console
++            cpy   #TTY_RD_CHAN                    ;or serial read
++            bcc   :tail                           ;wake goes to the
++            cpy   #SER_RD_CHAN+1                  ;FRONT of the run
++            bcs   :tail                           ;queue: the user
++            jsr   RUNQ_PUSHF                      ;at the keyboard
++            bra   :queued                           ;is not stuck
++:tail       jsr   RUNQ_PUSH                       ;behind a CPU hog
++:queued     pla
++            ldx   K_PCB_SCRATCH+3
++            ldy   K_PCB_SCRATCH+6
++            iny
++            jmp   :bit
++:legacy     ldx   #WSHD_BIAS
+             stz   K_BLK_N                        ;A2-1052: recount
+-:scan       lda   K_WAIT_SHD-WSHD_BIAS,x         ;blocked cells in
+-            beq   :next                          ;place as the scan
++:lscan      lda   K_WAIT_SHD-WSHD_BIAS,x         ;blocked cells in
++            beq   :lnext                         ;place as the scan
+             inc   K_BLK_N                        ;passes them (the
+             cmp   K_SW_CHAN                      ;channel is already
+-            beq   :hit                           ;in K_SW_CHAN). No
+-:next       inx                                  ;decrement path
+-            bne   :scan                          ;exists: between
++            beq   :hitl                          ;in K_SW_CHAN). No
++:lnext      inx                                  ;decrement path
++            bne   :lscan                         ;exists: between
+             lda   K_WAKE_COUNT             ;woke >=1: ask
+-            beq   :nowk                    ;SCH_TICK to run a
++            beq   :lret                    ;SCH_TICK to run a
+             sta   K_WAKE_PEND              ;woken process next
+-:nowk       rts                            ;tick (wake preempt)
+-
+-:hit        txa
++:lret       rts                            ;tick (wake preempt)
++:hitl       txa
+             clc
+             adc   #PCB_COUNT                      ;X -> pid
+             pha
+@@ -230,15 +342,15 @@ SCH_WAKE1
+             txa                                   ;clobbers X
+             ldy   K_SW_CHAN                       ;A2-902: a console
+             cpy   #TTY_RD_CHAN                    ;or serial read
+-            bcc   :tail                           ;wake goes to the
++            bcc   :taill                           ;wake goes to the
+             cpy   #SER_RD_CHAN+1                  ;FRONT of the run
+-            bcs   :tail                           ;queue: the user
++            bcs   :taill                           ;queue: the user
+             jsr   RUNQ_PUSHF                      ;at the keyboard
+-            bra   :queued                         ;is not stuck
+-:tail       jsr   RUNQ_PUSH                       ;behind a CPU hog
+-:queued     pla
++            bra   :queuedl                           ;is not stuck
++:taill       jsr   RUNQ_PUSH                       ;behind a CPU hog
++:queuedl    pla
+             clc
+             adc   #WSHD_BIAS               ;pid -> biased X
+             tax
+             lda   K_SW_CHAN
+-            bra   :next
++            bra   :lnext
+-- 
+2.53.0
+

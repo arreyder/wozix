@@ -531,6 +531,57 @@ maintenance at the six `K_WAIT_SHD` writers is roughly +100 B against
 subset that fits today. Future candidate with the same shape:
 `CWD_PTR_FOR` (64-byte stride loop) if its X-clobber contract allows.
 
+### A2-1176 blocked-sleeper bitmap for SCH_WAKE1 (HOST, agent-5) — RETAINED
+
+The deferred A2-1052 bitmap lands now that flat headroom is
+~2,190 B (floor 512).  Audit first: the FD table is already SoA
+(0018), `SCH_SWITCH` already reads the `K_STATE_SHD` column
+(0019), `KSTAT_MASK` is in KSEG (0025), and the `ksock_*` lookup
+is already indexed (126 cycles, A2-1032); the one remaining O(48)
+hot scan was `SCH_WAKE1` whenever `K_BLK_N > 0` but no sleeper
+sits on the woken channel (the per-tick SER/TTY wakeups).
+
+Kernel patch `0029`: a 6-byte `K_BLK_BMAP` (pid = byte pid>>3,
+bit pid&7).  `SCH_SLEEP` — the only writer of a nonzero
+`K_WAIT_SHD` cell — sets the bit inside its existing SEI window;
+`SCH_WAKE1` clears it on each hit and walks set bits in ascending
+pid order (the documented wake order).  Signal/kill/stop shadow
+clears leave stale bits; the cell test skips them and the
+in-place `K_BLK_N` recount drops them, preserving the A2-1052
+invariant (`K_BLK_N >= #nonzero cells`; recount-at-scan, no
+decrement path).  A `K_WALKING` guard defers a tick-context
+`SCH_WAKEUP` nesting inside a walk (walk state lives in
+`K_PCB_SCRATCH+3/+5/+6`, which IRQ entry does not save); the
+tick poll re-wakes next tick.  At >=24 blocked sleepers the
+A2-1052 scan runs verbatim, bounding the dense worst case at
+baseline cost.  Flat headroom 2,190 -> 1,955 B (floor 512);
+`MAUXPLAY.SYSTEM` 32,602 -> 32,837 B.
+
+Matched `a2emu65` bench (`scripts/bench-wakeup-bitmap.py`, both
+scan bodies transcribed from `sched2.s`, 200 seeded calls per
+case, hit lists identical including the new mixed hit/miss and
+stale-bit cases; the empty case is the seed+early-exit cost both
+sides share, subtracted for the scan-only column):
+
+| Case | Base (incl. seed) | Cand (incl. seed) | Scan-only delta |
+|---|---:|---:|---:|
+| sparse-hit (1 sleeper) | 1,599 | 1,282 | −47.6% |
+| sparse-miss | 1,571 | 1,242 | −51.6% |
+| sparse3-hit | 1,675 | 1,418 | −34.6% |
+| sparse3-miss | 1,591 | 1,265 | −49.5% |
+| mixed hit/miss | 1,647 | 1,483 | −23.0% |
+| dense48-hit (legacy) | 3,385 | 3,390 | +0.1% |
+
+All sequential HOST gates pass (`test-direct-minix.sh` incl.
+boot/`bye` reboot, `test-host-scripts.sh`,
+`check-banked-kernel-abi.py`, `check-dead-code.py`); flat 1,955 B,
+`__init` 9 B, ZP 3 B, KSEG 1,058 B, LSEG2 249 B (all at/above
+floor).  Two bench/guest cycles were spent on a lost wakeup the
+first cut shipped: the non-hit resume kept the pid in X where
+the byte index belonged, so the bit after a miss was tested at
+the wrong pid — the mixed hit/miss bench case and the guest
+boot gate now pin that shape.  (HOST only; no MAME.)
+
 ### A2-1057 bulk copy hotspot: measured, not retained (HOST, agent-8)
 
 A2-1033's top hotspot `lc.main:_shape` is the A2-1003 bulk copy
