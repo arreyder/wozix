@@ -48,8 +48,9 @@ irq_return:
 vfs_copy:
         .ifdef A2_TMPFS
         .export tmpfs_cpx_bank
-tmpfs_cpx_bank = * + 1          ; the tmpfs bank, zero page $53 (A2-1108)
-        cpx $53
+tmpfs_cpx_bank = * + 1          ; the tmpfs bank, zero page $53 (A2-1108);
+        cpx $53                 ; A2K_TMPFS_NONE ($FF) when disabled, so
+                                ; this can never match X=0/2/4/6 (A2-1122)
         bne :+
         stx $C073
         jmp P1_AUXCALL

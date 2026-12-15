@@ -57,7 +57,7 @@ while [ $# -gt 0 ]; do
         *) echo "usage: $0 [--banks 64|8|4|all] [--stage-only] [--check-only] [--extract-only] [--out DIR] [--image PATH] [--pin SHA] [--frames N] [--wall SECS] [--speed N] [--keys-wait FRAMES]" >&2; exit 2 ;;
     esac
 done
-case "$BANKS" in all|64|8|4) ;; *) echo "test-a21119-mame: --banks must be all|64|8|4" >&2; exit 2 ;; esac
+case "$BANKS" in all|64|8|7|4) ;; *) echo "test-a21119-mame: --banks must be all|64|8|7|4" >&2; exit 2 ;; esac
 case "$OUT" in "$ROOT"/*) ;; *) echo "test-a21119-mame: --out must be under \$ROOT" >&2; exit 2 ;; esac
 [ -f "$IMG" ] || { echo "test-a21119-mame: no image $IMG" >&2; exit 1; }
 mkdir -p "$OUT"
@@ -169,13 +169,13 @@ extract_boot() { # banks: re-read the booted volume (also used by --extract-only
 }
 
 if [ "$EXTRACT_ONLY" = 1 ]; then
-    for b in 64 8 4; do
+    for b in 64 8 7 4; do
         case "$BANKS" in all|"$b") ;; *) continue ;; esac
         say "== A2-1119 re-extract: $b banks (0 boots) =="
         extract_boot "$b" || FAILED=1
     done
 fi
-for b in 64 8 4; do
+for b in 64 8 7 4; do
     case "$BANKS" in all|"$b") ;; *) continue ;; esac
     [ "$EXTRACT_ONLY" = 1 ] && continue
     say "== A2-1119 boot: $b banks =="

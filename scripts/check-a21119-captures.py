@@ -60,7 +60,7 @@ def main():
         for line in s.splitlines():
             if line.startswith("source sha "):
                 pin = line.split()[-1]
-    for b in (64, 8, 4):
+    for b in (64, 8, 7, 4):
         d = os.path.join(a.dir, "boot-%d" % b)
         run = os.path.join(d, "run")
         print("== boot %d banks ==" % b)
@@ -72,7 +72,7 @@ def main():
 
         # 1. placement plane, dumped when the boot ended
         vfs = b - 1
-        tmpfs = b - 3 if b >= 8 else 0
+        tmpfs = b - 3 if b >= 8 else 0xFF   # A2K_TMPFS_NONE (A2-1122)
         mem = read(os.path.join(run, "mem_0052.bin"), binary=True)
         check(mem == bytes([vfs, tmpfs, vfs]),
               "%d banks: placement plane [$52 $53 $54] = %d/%d/%d" % (b, vfs, tmpfs, vfs),

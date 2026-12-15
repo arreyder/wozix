@@ -95,16 +95,20 @@ typedef unsigned long u32;
 #define A2K_MIN_BANKS 4     /* 256 KiB: VFS + a shell + a foreground program */
 #define A2K_TMPFS_BANKS 8   /* 512 KiB: VFS + tmpfs + room for processes */
 /* The loader leaves the placement in main zero page for the kernel: the
- * VFS bank, the tmpfs bank (0 = none) and the live bulk-copy bank, which a
- * Bank-58 call swaps to the tmpfs bank for its duration (A2-1108). */
+ * VFS bank, the tmpfs bank and the live bulk-copy bank, which a Bank-58
+ * call swaps to the tmpfs bank for its duration (A2-1108).  A missing
+ * tmpfs is A2K_TMPFS_NONE, NOT 0: the bulk copy tests the tmpfs bank with
+ * `cpx $53`, and X=0/2/4/6 are the P1 vector indices -- a 0 there made a
+ * COPYIN upcall jump into bank 0 (A2-1119/A2-1122). */
 #define A2K_ZP_VFS    0x54
 #define A2K_ZP_TMPFS  0x53
 #define A2K_ZP_CUR    0x52
+#define A2K_TMPFS_NONE 0xFF /* no tmpfs: no real bank number, no P1 index */
 /* The placement itself: the VFS is the top bank, the tmpfs two below it
  * (or none below A2K_TMPFS_BANKS), and the main segments park in banks-2.
  * Keep these the only copy of the arithmetic. */
 #define A2K_VFS_BANK(banks)   ((u8)((banks) - 1))
-#define A2K_TMPFS_BANK(banks) ((banks) >= A2K_TMPFS_BANKS ? (u8)((banks) - 3) : 0)
+#define A2K_TMPFS_BANK(banks) ((banks) >= A2K_TMPFS_BANKS ? (u8)((banks) - 3) : A2K_TMPFS_NONE)
 #define A2K_PARK_BANK(banks)  ((u8)((banks) - 2))
 #define A2K_AUX_VFS     1   /* version 3 aux bank byte: the VFS */
 #define A2K_AUX_TMPFS   2   /* version 3 aux bank byte: the tmpfs */

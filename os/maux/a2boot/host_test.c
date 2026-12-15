@@ -284,10 +284,16 @@ static void test_banks(void)
           A2K_PARK_BANK(16) == 14, "16 banks");
     CHECK(A2K_VFS_BANK(8) == 7 && A2K_TMPFS_BANK(8) == 5 &&
           A2K_PARK_BANK(8) == 6, "8 banks");
-    CHECK(A2K_VFS_BANK(4) == 3 && A2K_TMPFS_BANK(4) == 0 &&
+    CHECK(A2K_VFS_BANK(4) == 3 && A2K_TMPFS_BANK(4) == A2K_TMPFS_NONE &&
           A2K_PARK_BANK(4) == 2, "4 banks: VFS 3, no tmpfs, park 2");
-    CHECK(A2K_VFS_BANK(6) == 5 && A2K_TMPFS_BANK(6) == 0,
+    CHECK(A2K_VFS_BANK(6) == 5 && A2K_TMPFS_BANK(6) == A2K_TMPFS_NONE,
           "6 banks: no tmpfs");
+    /* A2-1122: the disabled value must not collide with the P1 vector
+     * indices (COPYIN 0, COPYOUT 2, SPREAD 4, SPWRITE 6) nor look like a
+     * bank number -- bulkio's `cpx $53` is how the crash happened. */
+    CHECK(A2K_TMPFS_NONE > 0x7F && A2K_TMPFS_NONE != 0 &&
+          A2K_TMPFS_NONE != 2 && A2K_TMPFS_NONE != 4 && A2K_TMPFS_NONE != 6,
+          "the no-tmpfs sentinel is not a P1 vector index");
 
     header(h, 0x2000, 0x100, 0x2000, 0);
     h[4] = A2K_VERSION;

@@ -99,4 +99,8 @@ timeout 1800 python3 -I -B scripts/check-direct-slot5.py "$W/sim" "$W/slot5" "$W
 echo "== workstation: poll() and O_NONBLOCK =="
 mkdir -p "$W/poll"
 timeout 2400 python3 -I -B scripts/check-direct-poll.py "$W/sim" "$W/sp.bin" "$W/poll" "$W/ws.hdv" "$ROOT"
+# A2-1122: the tmpfs-disabled path (4 banks) must boot to msh and run the
+# smoke script; 8 banks is the tmpfs-on control.
+echo "== workstation: tmpfs-disabled 4-bank boot (A2-1122) =="
+timeout 1200 python3 -I -B scripts/check-a21122-banks.py "$W/sim" "$W/sp.bin" "$W/ws.hdv" "$W" "$ROOT"
 echo "test-direct-workstation: PASS"
