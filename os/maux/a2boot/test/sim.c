@@ -1552,8 +1552,12 @@ int main(int argc, char **argv)
             break;
         if (profile && next == nonk && consumed) {
             uint16_t at = vrEmu6502GetCurrentOpcodeAddr(cpu);
+            /* class 1 is "VFS bank" execution; A2-1108 publishes the bank
+             * in main zero page $54 (59 was the fixed bank of an older
+             * card image). */
+            unsigned vfs = mainm[0x54] ? mainm[0x54] : 59;
 
-            prof[altzp ? 2 : ramrd && bank == 59 ? 1 : 0][at]++;
+            prof[altzp ? 2 : ramrd && bank == vfs ? 1 : 0][at]++;
         }
         /* the moment the last typed keys have been read */
         if (nonk && next == nonk && !consumed && khead == ktail &&
@@ -1674,7 +1678,11 @@ int main(int argc, char **argv)
         if (bulk_armed && wire && ssc_ctl == 0x10 && lcread && !altzp &&
             (ramrd || ramwrt) && !rx_full && *lccell(0xE0F9)) {
             unsigned pc = vrEmu6502GetPC(cpu);
-            unsigned kind = pc >= 0xE200 ? 4u : bank == 59 ? 0u : 2u;
+            /* A2-1108: the VFS bank is the top of RAM, published in main
+             * zero page $54 before the kernel starts; 59 was the fixed
+             * bank of an older card image. */
+            unsigned vfs = mainm[0x54] ? mainm[0x54] : 59;
+            unsigned kind = pc >= 0xE200 ? 4u : bank == vfs ? 0u : 2u;
             unsigned which = kind | (ramrd ? 1u : 0u);
             bool bounce = mainm[0xFA] == 8 || mainm[0xFA] == 9; /* K_CPY_MAIN */
             if (pc >= 0xE100 && pc < 0xF000 && (kind || bounce) &&
