@@ -288,6 +288,54 @@ static void test_enable(void)
     }
 }
 
+/* A2-1105: read a daemon pid from the private pid dir (0 = none). */
+static int named_pid(const char *name)
+{
+    char pp[192];
+    FILE *f;
+    int pid = 0;
+    snprintf(pp, sizeof pp, "%s/%s.pid", PDIR, name);
+    f = fopen(pp, "r");
+    if (!f)
+        return 0;
+    if (fscanf(f, "%d", &pid) != 1)
+        pid = 0;
+    fclose(f);
+    return pid;
+}
+
+static void kill_named(const char *name)
+{
+    char pp[192];
+    int pid = named_pid(name), i;
+    if (pid > 0) {
+        kill(pid, SIGTERM);
+        for (i = 0; i < 5; ++i) {
+            if (kill(pid, 0) != 0)
+                break;
+            sleep(1);
+        }
+        if (kill(pid, 0) == 0)
+            kill(pid, SIGKILL);
+    }
+    snprintf(pp, sizeof pp, "%s/%s.pid", PDIR, name);
+    unlink(pp);
+}
+
+static int read_runlevel_file(void)
+{
+    char pp[192];
+    FILE *f;
+    int ch;
+    snprintf(pp, sizeof pp, "%s/runlevel", PDIR);
+    f = fopen(pp, "r");
+    if (!f)
+        return 0;
+    ch = fgetc(f);
+    fclose(f);
+    return (ch >= '1' && ch <= '3') ? ch - '0' : 0;
+}
+
 static void test_launch(void)
 {
     /* A2-602 item 2: instant-exit, missing binary, full lifecycle. */
@@ -415,6 +463,103 @@ static void test_launch(void)
     r = run_svc(a_stop, "/o.txt", "/e.txt");
     check(r == 0, "stop after stale cleans up");
 
+    /* A2-1105 runlevels: show, invalid args, 2->3 delta start,
+     * idempotent re-entry, 3->1 delta stop, boot via `single` cmdline,
+     * and an explicit ENABLE_HTTPD=NO sticking at level 3. */
+    {
+        static const char *const daemons[] = { "inetd", "crond", "netd", "httpd", "gopherd" };
+        static const char *const hooks[] = { "SERVICE_TEST_BIN_INETD", "SERVICE_TEST_BIN_CROND",
+                                             "SERVICE_TEST_BIN_NETD", "SERVICE_TEST_BIN_HTTPD",
+                                             "SERVICE_TEST_BIN_GOPHERD" };
+        char cmdpath[192];
+        unsigned j;
+        int ok;
+        char *a_show[] = { "service", "-f", "RC", "-p", PDIR, "-b", "CMD", "runlevel", 0 };
+        char *a_to3[] = { "service", "-f", "RC", "-p", PDIR, "-b", "CMD", "runlevel", "3", 0 };
+        char *a_to1[] = { "service", "-f", "RC", "-p", PDIR, "-b", "CMD", "runlevel", "1", 0 };
+        char *a_bad[] = { "service", "-f", "RC", "-p", PDIR, "-b", "CMD", "runlevel", "9", 0 };
+        char *a_bad2[] = { "service", "-f", "RC", "-p", PDIR, "-b", "CMD", "runlevel", "x", 0 };
+        char *a_extra[] = { "service", "-f", "RC", "-p", PDIR, "-b", "CMD", "runlevel", "3", "4", 0 };
+        char *a_boot[] = { "service", "-f", "RC", "-p", PDIR, "-b", "CMD", "boot", 0 };
+        for (j = 0; j < 5; ++j)
+            setenv(hooks[j], "/bin/sleep 611", 1);
+        snprintf(cmdpath, sizeof cmdpath, "%s/cmdline", TDIR);
+        a_show[6] = a_to3[6] = a_to1[6] = a_bad[6] = a_bad2[6] = a_extra[6] = a_boot[6] = cmdpath;
+        a_show[2] = a_to3[2] = a_to1[2] = a_bad[2] = a_bad2[2] = a_extra[2] = a_boot[2] = rcc;
+        twrite("/rc", "VIDMODE=\nDEFAULT_RUNLEVEL=2\nENABLE_TIMESYNC=NO\n");
+        twrite("/cmdline", "cols=80 runlevel=2\n");
+        {
+            char rp[192];
+            snprintf(rp, sizeof rp, "%s/runlevel", PDIR);
+            unlink(rp);
+        }
+        r = run_svc(a_show, "/o.txt", "/e.txt");
+        tread("/o.txt", out, sizeof out);
+        check(r == 0 && has(out, "runlevel: 2"), "runlevel show = boot-arg level 2");
+        r = run_svc(a_bad, "/o.txt", "/e.txt");
+        check(r == 2 && read_runlevel_file() == 0, "runlevel 9 rejected, no state");
+        r = run_svc(a_bad2, "/o.txt", "/e.txt");
+        check(r == 2 && read_runlevel_file() == 0, "runlevel x rejected, no state");
+        r = run_svc(a_extra, "/o.txt", "/e.txt");
+        check(r == 2 && read_runlevel_file() == 0, "runlevel 3 4 rejected, no state");
+
+        r = run_svc(a_to3, "/o.txt", "/e.txt");
+        ok = (r == 0 && read_runlevel_file() == 3);
+        for (j = 0; j < 5; ++j)
+            ok = ok && named_pid(daemons[j]) > 0;
+        check(ok, "runlevel 2->3 starts delta daemons, records 3");
+
+        r = run_svc(a_to3, "/o.txt", "/e.txt");
+        tread("/o.txt", out, sizeof out);
+        ok = (r == 0 && has(out, "(unchanged)") && read_runlevel_file() == 3);
+        for (j = 0; j < 5; ++j)
+            ok = ok && named_pid(daemons[j]) > 0;
+        check(ok, "runlevel 3 re-entry idempotent");
+
+        r = run_svc(a_to1, "/o.txt", "/e.txt");
+        ok = (r == 0 && read_runlevel_file() == 1);
+        for (j = 0; j < 5; ++j) {
+            ok = ok && named_pid(daemons[j]) == 0;
+            kill_named(daemons[j]);
+        }
+        check(ok, "runlevel 3->1 stops delta daemons, records 1");
+
+        /* boot with `single` in cmdline: level 1, nothing started */
+        {
+            char rp[192];
+            snprintf(rp, sizeof rp, "%s/runlevel", PDIR);
+            unlink(rp);
+        }
+        twrite("/cmdline", "quiet single\n");
+        r = run_svc(a_boot, "/o.txt", "/e.txt");
+        ok = (r == 0 && read_runlevel_file() == 1);
+        for (j = 0; j < 5; ++j)
+            ok = ok && named_pid(daemons[j]) == 0;
+        check(ok, "boot with single cmdline = runlevel 1, no daemons");
+
+        /* explicit ENABLE_HTTPD=NO wins over the level-3 preset at boot */
+        {
+            char rp[192];
+            snprintf(rp, sizeof rp, "%s/runlevel", PDIR);
+            unlink(rp);
+        }
+        twrite("/rc", "VIDMODE=\nDEFAULT_RUNLEVEL=3\nENABLE_TIMESYNC=NO\nENABLE_HTTPD=NO\n");
+        twrite("/cmdline", "cols=80\n");
+        r = run_svc(a_boot, "/o.txt", "/e.txt");
+        ok = (r == 0 && read_runlevel_file() == 3 && named_pid("httpd") == 0 &&
+              named_pid("inetd") > 0 && named_pid("gopherd") > 0);
+        check(ok, "boot runlevel 3 honours ENABLE_HTTPD=NO override");
+        for (j = 0; j < 5; ++j) {
+            kill_named(daemons[j]);
+            unsetenv(hooks[j]);
+        }
+        {
+            char rp[192];
+            snprintf(rp, sizeof rp, "%s/runlevel", PDIR);
+            unlink(rp);
+        }
+    }
+
     /* A2-611: the suite stops and reaps every daemon it started, and the
      * process count is back where it began on the success and the failure
      * path alike (atexit covers an early return). */
@@ -507,6 +652,55 @@ int main(int argc, char *argv[])
     /* malformed line */
     check(rc_conf_parse("NOPE\n", &c) != 0, "line without '=' rejected");
 
+    /* A2-1105 runlevel presets + ENABLE_* overrides */
+    check(rc_conf_parse("", &c) == 0 && c.default_runlevel == 2 &&
+              c.enable_dmesg == 1 && c.enable_inetd == 0 && c.enable_crond == 0 &&
+              c.enable_netd == 0 && c.enable_httpd == 0 && c.enable_gopherd == 0 &&
+              c.enable_timesync == 0,
+          "runlevel default 2 preset (local only)");
+    check(rc_conf_parse("DEFAULT_RUNLEVEL=1\n", &c) == 0 && c.enable_dmesg == 0 &&
+              c.enable_httpd == 0, "runlevel 1 preset (minimal)");
+    check(rc_conf_parse("DEFAULT_RUNLEVEL=3\n", &c) == 0 && c.enable_dmesg == 1 &&
+              c.enable_timesync == 1 && c.enable_inetd == 1 && c.enable_crond == 1 &&
+              c.enable_netd == 1 && c.enable_httpd == 1 && c.enable_gopherd == 1,
+          "runlevel 3 preset (server)");
+    check(rc_conf_parse("DEFAULT_RUNLEVEL=3\nENABLE_HTTPD=NO\nENABLE_INETD=YES\n", &c) == 0 &&
+              !c.enable_httpd && c.enable_inetd && c.enable_gopherd,
+          "explicit ENABLE_* overrides level-3 preset");
+    check(rc_conf_parse("ENABLE_HTTPD=YES\nDEFAULT_RUNLEVEL=1\n", &c) == 0 &&
+              c.enable_httpd && !c.enable_dmesg,
+          "explicit override wins regardless of key order; RUNLEVEL order-free");
+    check(rc_conf_parse("RUNLEVEL=3\n", &c) == 0 && c.default_runlevel == 3 && c.enable_httpd,
+          "RUNLEVEL= alias for DEFAULT_RUNLEVEL");
+    check(rc_conf_parse("DEFAULT_RUNLEVEL=4\n", &c) != 0, "DEFAULT_RUNLEVEL=4 rejected");
+    check(rc_conf_parse("DEFAULT_RUNLEVEL=0\n", &c) != 0, "DEFAULT_RUNLEVEL=0 rejected");
+    check(rc_conf_parse("DEFAULT_RUNLEVEL=x\n", &c) != 0, "DEFAULT_RUNLEVEL=x rejected");
+    check(rc_conf_parse("DEFAULT_RUNLEVEL=12\n", &c) != 0, "DEFAULT_RUNLEVEL=12 rejected");
+    check(rc_conf_parse("ENABLE_GOPHERD=YES\n", &c) == 0 && c.enable_gopherd == 1 &&
+              c.exp_gopherd == 1, "ENABLE_GOPHERD explicit recorded");
+    check(rc_enabled_at(&c, 1, "httpd") == 0 && rc_enabled_at(&c, 3, "httpd") == 1 &&
+              rc_enabled_at(&c, 3, "gopherd") == 1 && rc_enabled_at(&c, 2, "gopherd") == 1,
+          "rc_enabled_at: preset per level, gopherd explicit sticks");
+    {
+        int lv = 0;
+        check(rc_parse_boot_runlevel("cols=80 runlevel=1 quiet", &lv) == 0 && lv == 1,
+              "boot arg runlevel=1");
+        check(rc_parse_boot_runlevel("single", &lv) == 0 && lv == 1, "boot arg single = 1");
+        check(rc_parse_boot_runlevel("runlevel=3", &lv) == 0 && lv == 3, "boot arg runlevel=3");
+        check(rc_parse_boot_runlevel("runlevel=3 single", &lv) == 0 && lv == 1,
+              "boot args: later word wins");
+        check(rc_parse_boot_runlevel("single runlevel=2", &lv) == 0 && lv == 2,
+              "boot args: later runlevel= wins over single");
+        check(rc_parse_boot_runlevel("runlevel=9", &lv) != 0, "boot arg runlevel=9 rejected");
+        check(rc_parse_boot_runlevel("runlevel=", &lv) != 0, "boot arg runlevel= rejected");
+        check(rc_parse_boot_runlevel("runlevel=12", &lv) != 0, "boot arg runlevel=12 rejected");
+        lv = 7;
+        check(rc_parse_boot_runlevel("cols=80 quiet", &lv) == 1 && lv == 7,
+              "boot args: none present, level untouched");
+        check(rc_parse_boot_runlevel("single-user xrunlevel=1", &lv) == 1 && lv == 7,
+              "boot args: near-miss words ignored");
+    }
+
     /* service lookup + traversal rejection */
     s = rc_service_lookup("inetd");
     check(s && s->daemon && strcmp(s->path, "/bin/inetd") == 0, "inetd daemon descriptor");
@@ -518,6 +712,12 @@ int main(int argc, char *argv[])
     check(s && s->one_shot, "vidmode one-shot descriptor");
     s = rc_service_lookup("crond");
     check(s && s->daemon && strcmp(s->path, "/bin/crond") == 0, "crond daemon descriptor");
+    s = rc_service_lookup("httpd");
+    check(s && s->daemon && strcmp(s->path, "/bin/httpd") == 0, "httpd daemon descriptor");
+    s = rc_service_lookup("gopherd");
+    check(s && s->daemon && strcmp(s->path, "/bin/gopherd") == 0, "gopherd daemon descriptor");
+    check(rc_runlevel_path(pp, sizeof pp) == 0 && strcmp(pp, "/tmp/runlevel") == 0,
+          "runlevel file path = /tmp/runlevel");
 
     test_enable();
     check(rc_service_lookup("../x") == 0, "traversal '../x' rejected");

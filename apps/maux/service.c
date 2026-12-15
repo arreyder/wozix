@@ -38,16 +38,22 @@
 #define SVC_LOGGER "/bin/logger"
 
 /* Boot order (single pass in `boot`). */
-static const char *const service_names[] = { "vidmode", "dmesg", "timesync", "inetd", "crond", "netd" };
+static const char *const service_names[] = { "vidmode", "dmesg", "timesync", "inetd", "crond", "netd", "httpd", "gopherd" };
 #define NSERVICES ((int)(sizeof service_names / sizeof service_names[0]))
+
+/* Boot-args file (A2-1105): /boot/cmdline is the existing a2boot handoff
+ * file; runlevel=/single words there override DEFAULT_RUNLEVEL in
+ * userland only -- 0 kernel/boot bytes. `-b <file>` overrides (host). */
+static const char *boot_cmdline_path = "/boot/cmdline";
 
 static void usage(void)
 {
     fprintf(stderr,
-            "usage: service [-f /etc/rc.conf] [-p piddir] <name> start|stop|restart|status\n"
-            "       service [-f /etc/rc.conf] [-p piddir] <name> enable|disable\n"
-            "       service [-f /etc/rc.conf] [-p piddir] list\n"
-            "       service [-f /etc/rc.conf] [-p piddir] boot\n");
+            "usage: service [-f /etc/rc.conf] [-p piddir] [-b cmdline] <name> start|stop|restart|status\n"
+            "       service [-f /etc/rc.conf] [-p piddir] [-b cmdline] <name> enable|disable\n"
+            "       service [-f /etc/rc.conf] [-p piddir] [-b cmdline] list\n"
+            "       service [-f /etc/rc.conf] [-p piddir] [-b cmdline] boot\n"
+            "       service [-f /etc/rc.conf] [-p piddir] [-b cmdline] runlevel [<1|2|3>]\n");
 }
 
 static int read_conf_file(const char *path, struct rc_conf *c)
@@ -183,6 +189,14 @@ static int build_argv(const struct rc_service *s, const struct rc_conf *c,
     } else if (strcmp(s->name, "timesync") == 0) {
         av[ac++] = (char *)"timesync";
         av[ac++] = c->timesync_host[0] ? (char *)c->timesync_host : (char *)"127.0.0.1:37";
+    } else if (strcmp(s->name, "httpd") == 0) {
+        /* httpd takes flags only (a bare name is a usage error);
+         * port 80 is the server-level default. */
+        av[ac++] = (char *)"-p";
+        av[ac++] = (char *)"80";
+    } else if (strcmp(s->name, "gopherd") == 0) {
+        av[ac++] = (char *)"-p";
+        av[ac++] = (char *)"70";
     } else if (strcmp(s->name, "netd") == 0) {
         /* netd parses its own flags, so it must NOT get the service-name
          * marker the other services take as argv[1]; -t enables the tap
@@ -312,24 +326,71 @@ static int do_status(const struct rc_service *s)
     return 3;
 }
 
-static int svc_enabled(const struct rc_service *s, const struct rc_conf *c)
+static int svc_enabled(const struct rc_service *s, const struct rc_conf *c, int level)
 {
-    if (strcmp(s->name, "inetd") == 0)
-        return c->enable_inetd;
-    if (strcmp(s->name, "dmesg") == 0)
-        return c->enable_dmesg;
-    if (strcmp(s->name, "timesync") == 0)
-        return c->enable_timesync;
-    if (strcmp(s->name, "crond") == 0)
-        return c->enable_crond;
-    if (strcmp(s->name, "netd") == 0)
-        return c->enable_netd;
-    return c->vidmode[0] != '\0';       /* vidmode, unless VIDMODE= */
+    if (!s)
+        return 0;
+    if (strcmp(s->name, "vidmode") == 0)
+        return c->vidmode[0] != '\0';   /* vidmode, unless VIDMODE= */
+    return rc_enabled_at(c, level, s->name);
+}
+
+/* Effective runlevel at boot: /boot/cmdline runlevel=/single wins over
+ * DEFAULT_RUNLEVEL; a missing/unreadable/malformed cmdline is the
+ * default (never fails boot). */
+static int boot_runlevel(const struct rc_conf *c)
+{
+    char buf[256];
+    FILE *f = fopen(boot_cmdline_path, "r");
+    size_t n;
+    int level = 0;
+
+    if (!f)
+        return c->default_runlevel;
+    n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    if (rc_parse_boot_runlevel(buf, &level) == 0)
+        return level;
+    return c->default_runlevel;
+}
+
+/* Current runlevel: the runlevel file if present, else the boot level. */
+static int current_runlevel(const struct rc_conf *c)
+{
+    char pp[RC_RUNDIR_MAX + 16];
+    FILE *f;
+    int ch;
+
+    if (rc_runlevel_path(pp, sizeof pp) == 0) {
+        f = fopen(pp, "r");
+        if (f) {
+            ch = fgetc(f);
+            fclose(f);
+            if (ch >= '1' && ch <= '3')
+                return ch - '0';
+        }
+    }
+    return boot_runlevel(c);
+}
+
+static int write_runlevel_file(int level)
+{
+    char pp[RC_RUNDIR_MAX + 16];
+    FILE *f;
+
+    if (rc_runlevel_path(pp, sizeof pp) != 0)
+        return -1;
+    f = fopen(pp, "w");
+    if (!f)
+        return -1;
+    fprintf(f, "%d\n", level);
+    return fclose(f) == 0 ? 0 : -1;
 }
 
 static int cmd_list(const struct rc_conf *c)
 {
-    int i;
+    int i, level = current_runlevel(c);
     for (i = 0; i < NSERVICES; ++i) {
         const struct rc_service *s = rc_service_lookup(service_names[i]);
         char pp[RC_PIDPATH_MAX];
@@ -338,10 +399,57 @@ static int cmd_list(const struct rc_conf *c)
             read_pid_file(pp, &pid) == 0 && proc_alive(pid))
             running = 1;
         printf("%-9s %s %s\n", service_names[i],
-               svc_enabled(s, c) ? "enabled" : "disabled",
+               svc_enabled(s, c, level) ? "enabled" : "disabled",
                running ? "(running)" : "");
     }
     return 0;
+}
+
+/* `service runlevel` | `service runlevel <1|2|3>`: show, or transition
+ * by starting/stopping only the delta between the two levels' enabled
+ * sets (explicit ENABLE_* overrides apply at both levels), then record
+ * the new level. Re-entering the current level is a no-op success. */
+static int cmd_runlevel(const struct rc_conf *c, int argc, char *argv[], int argi)
+{
+    int target, cur, i, rc = 0;
+
+    if (argi + 1 >= argc) {
+        printf("runlevel: %d\n", current_runlevel(c));
+        return 0;
+    }
+    if (argi + 2 != argc || rc_runlevel_value(argv[argi + 1], &target) != 0) {
+        fprintf(stderr, "service: bad runlevel '%s' (want 1, 2 or 3)\n",
+                argv[argi + 1]);
+        usage();
+        return 2;
+    }
+    cur = current_runlevel(c);
+    if (target == cur) {
+        (void)write_runlevel_file(target);
+        printf("runlevel: %d (unchanged)\n", target);
+        return 0;
+    }
+    /* stop only what the target does not enable (reverse boot order) */
+    for (i = NSERVICES - 1; i >= 0; --i) {
+        const struct rc_service *s = rc_service_lookup(service_names[i]);
+        if (s && s->daemon && svc_enabled(s, c, cur) && !svc_enabled(s, c, target))
+            (void)do_stop(s, c, 0);
+    }
+    /* start only what the target newly enables (boot order) */
+    for (i = 0; i < NSERVICES; ++i) {
+        const struct rc_service *s = rc_service_lookup(service_names[i]);
+        if (s && svc_enabled(s, c, target) && !svc_enabled(s, c, cur)) {
+            if (do_start(s, c, 0) != 0)
+                rc = 1;
+        }
+    }
+    if (write_runlevel_file(target) != 0) {
+        fprintf(stderr, "service: cannot record runlevel %d\n", target);
+        return 1;
+    }
+    printf("runlevel: %d\n", target);
+    svc_log(c, "runlevel", "change");
+    return rc;
 }
 
 /* Flip ENABLE_<NAME> in the rc.conf file itself (not just the parsed
@@ -389,12 +497,13 @@ static int cmd_enable(const char *conf, const char *name, int yes)
 
 static int cmd_boot(const struct rc_conf *c)
 {
-    int i;
+    int i, level = boot_runlevel(c);
     for (i = 0; i < NSERVICES; ++i) {
         const struct rc_service *s = rc_service_lookup(service_names[i]);
-        if (s && svc_enabled(s, c))
+        if (s && svc_enabled(s, c, level))
             (void)do_start(s, c, 1);
     }
+    (void)write_runlevel_file(level);
     svc_log(c, "boot", "complete");
     return 0;
 }
@@ -416,6 +525,8 @@ int main(int argc, char *argv[])
                 fprintf(stderr, "service: bad -p directory\n");
                 return 2;
             }
+        } else if (strcmp(argv[i], "-b") == 0 && i + 1 < argc) {
+            boot_cmdline_path = argv[++i];   /* A2-1105: cmdline file */
         } else
             break;
     }
@@ -432,6 +543,8 @@ int main(int argc, char *argv[])
         return cmd_list(&c);
     if (strcmp(argv[argi], "boot") == 0)
         return cmd_boot(&c);
+    if (strcmp(argv[argi], "runlevel") == 0)
+        return cmd_runlevel(&c, argc, argv, argi);
     {
         const struct rc_service *s;
         const char *action;

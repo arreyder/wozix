@@ -83,6 +83,7 @@ permit :wheel
 permit root
 DOAS
 cat >"$W/etc/rc.conf" <<'RC'
+DEFAULT_RUNLEVEL=2
 VIDMODE=
 ENABLE_DMESG=NO
 ENABLE_TIMESYNC=NO
