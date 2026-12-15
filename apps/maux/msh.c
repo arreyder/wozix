@@ -390,12 +390,13 @@ static Var *vars;
 static Fn  *funcs;
 static pid_t jpids[MAX_JOBS];
 static char *hist[MAX_HIST];
-static u8 hcnt;
+static MSH_ZP u8 hcnt;          /* A2-1073: 9 abs refs */
 
 static char *arg0 = "msh";
-static char **pos_av;
+static MSH_ZP char **pos_av;    /* A2-1073: 18 refs, address never taken */
 static MSH_ZP int pos_ac;       /* A2-1029: 20 refs, address never taken */
-static int last_rc, exit_code, ret_code;
+static MSH_ZP int last_rc;      /* A2-1073: 14 refs, address never taken */
+static int exit_code, ret_code;
 /* A2-780: last command-substitution status + ran flag. An
  * assignment-only statement takes the LAST substitution's status
  * (POSIX), so exec_simple's ac==0 path adopts subst_rc when
@@ -404,10 +405,12 @@ static int last_rc, exit_code, ret_code;
 static int subst_rc;
 static u8 subst_dirty;
 static pid_t last_bg;
-static u8 opt_e, opt_i, is_tty;
+static u8 opt_e, opt_i;
+static MSH_ZP u8 is_tty;        /* A2-1073: 8 refs, address never taken */
 static MSH_ZP u8 in_cond;       /* A2-1029: 13 refs, address never taken */
 static MSH_ZP u8 exiting, returning;   /* A2-1029: 9/11 refs, never taken */
-static u8 brk_n, cont_n, loop_dep, func_dep, hd_seq;
+static MSH_ZP u8 brk_n, cont_n; /* A2-1073: 7/7 refs, address never taken */
+static u8 loop_dep, func_dep, hd_seq;
 static char cmd_path[65];
 static char id_buf[32];
 static char line_buf[MAX_LINE + 2];
