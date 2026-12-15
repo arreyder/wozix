@@ -64,6 +64,20 @@ static unsigned net_write_all(const unsigned char *p, unsigned n)
     return off;
 }
 
+/* A2-1083: the inbound IAC filter is the identity while it is at rest and
+ * the chunk holds no CR (line-ending fold) or IAC (command). Detecting
+ * that lets the bridge hand a whole read to the child in one write
+ * instead of looping one byte and one write per byte. */
+static int ib_has_ctl(const unsigned char *p, int n)
+{
+    int i;
+
+    for (i = 0; i < n; ++i)
+        if (p[i] == '\r' || p[i] == TD_IAC)
+            return 1;
+    return 0;
+}
+
 static int is_telnet(const struct inetd_service *svc)
 {
     const char *base;
@@ -132,13 +146,35 @@ static void serve(int conn, const struct inetd_service *svc)
             int r = net_read(buf, sizeof buf);
             if (r <= 0)
                 break;                      /* client EOF / error */
-            for (i = 0; i < r; ++i) {
-                unsigned ol, rl;
-                td_feed(&iac, buf[i], out, &ol, rpy, &rl);
-                if (ol && write_all(to_child[1], out, ol) < 0)
+            if (iac.state == TDS_DATA && !ib_has_ctl(buf, r)) {
+                /* A2-1083: identity chunk -- one write, not r. */
+                if (write_all(to_child[1], buf, (unsigned)r) < 0)
                     goto session_end;
-                if (rl)
-                    (void)net_write_all(rpy, rl);
+            } else {
+                /* A2-1083: the filter can rewrite or swallow bytes, so run
+                 * it per byte, but collect its output and hand the child
+                 * one write per flush instead of one write per byte. */
+                unsigned char obuf[sizeof buf * 2];
+                unsigned on = 0;
+
+                for (i = 0; i < r; ++i) {
+                    unsigned ol, rl;
+                    td_feed(&iac, buf[i], out, &ol, rpy, &rl);
+                    if (ol) {
+                        if (on + 2 > sizeof obuf) {
+                            if (write_all(to_child[1], obuf, on) < 0)
+                                goto session_end;
+                            on = 0;
+                        }
+                        obuf[on++] = out[0];
+                        if (ol > 1)
+                            obuf[on++] = out[1];
+                    }
+                    if (rl)
+                        (void)net_write_all(rpy, rl);
+                }
+                if (on && write_all(to_child[1], obuf, on) < 0)
+                    goto session_end;
             }
         } else if (flags & (NET_POLL_HUP | NET_POLL_FIN)) {
             break;                          /* client closed */
@@ -156,9 +192,27 @@ static void serve(int conn, const struct inetd_service *svc)
                 int j;
                 if (n == 0)
                     break;                  /* child closed stdout: end */
-                for (j = 0; j < n; ++j) {
-                    unsigned el = td_escape(buf[j], out, telnet);
-                    if (net_write_all(out, el) == 0)
+                if (!telnet) {
+                    /* A2-1083: td_escape is the identity -- one write. */
+                    if (net_write_all(buf, (unsigned)n) == 0)
+                        goto session_end;
+                } else {
+                    /* A2-1083: only 0xFF and '\n' expand; write the bytes
+                     * between them in one call each. */
+                    int k = 0;
+                    for (j = 0; j < n; ++j) {
+                        if (buf[j] == TD_IAC || buf[j] == '\n') {
+                            if (j > k && net_write_all(buf + k, (unsigned)(j - k)) == 0)
+                                goto session_end;
+                            {
+                                unsigned el = td_escape(buf[j], out, 1);
+                                if (net_write_all(out, el) == 0)
+                                    goto session_end;
+                            }
+                            k = j + 1;
+                        }
+                    }
+                    if (j > k && net_write_all(buf + k, (unsigned)(j - k)) == 0)
                         goto session_end;
                 }
             }
