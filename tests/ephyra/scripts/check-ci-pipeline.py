@@ -55,8 +55,8 @@ def check(path):
         need(name in blocks, "step missing: %s" % name)
         return blocks.get(name, "")
 
-    need("clone:" in text and "disable: true" in text,
-         "clone.disable: true missing (agent must use the host checkout)")
+    need("disable: true" not in text,
+         "invalid ci v2 clone.disable: true present (rejected by v3.21.0)")
     need("apple2-lab:dev" in text, "apple2-lab:dev image missing")
 
     abi = step("tier1-abi-gates")
