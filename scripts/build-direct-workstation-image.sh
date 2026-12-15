@@ -2,7 +2,7 @@
 # build-direct-workstation-image.sh [--out FILE] [--cmdline TEXT] -- A2-882:
 # the ProDOS-free maux workstation card, 16 MiB of Minix v2:
 #   a2boot and the direct kernel (build-direct-minix-image.sh)
-#   /bin   the patched maux release tools, then the 83 lab tools of the
+#   /bin   the patched maux release tools, then the 84 lab tools of the
 #          playground card and the classic //e tools over them
 #   /etc   rc, rc.conf, motd, passwd, group, doas.conf, hosts, inetd.conf
 #   users  root (password "root") and apple, uid 1000 (password "apple"); the
