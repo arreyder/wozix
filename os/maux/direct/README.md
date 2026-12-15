@@ -660,12 +660,14 @@ while deferring task switches to the syscall boundary. It restores the
 transfer bank and mapping before resuming the interrupted copy.
 
 A SmartPort ROM command still runs with IRQs masked and SSC receive flow
-held. The masked-TX receiver sampler (`SER_SAMPLE`, ser.s) stops taking at
-`SER_HIWATER` exactly as the tick poll does (A2-1106): at the watermark it
-holds the sender (RTS high) and still takes, because the peer may deliver
-its in-flight allowance after the hold; before the guard a burst inside a
-long write window walked the RX ring to 255, where `SER_TAKE` dropped the
-byte into `NET_STATB+4` and the SLIP frame was lost. The IRQ-enabled copies start after the firmware has handed off its
+held. The masked-TX receiver sampler (`SER_SAMPLE`, ser.s) takes the byte
+the ACIA's RDRF holds and the character in flight, twice per sample (a
+third read would return the stale byte), and never writes `SER_HOLD`:
+A2-1141 retired the hold that patched `COMMAND $01` from inside the write
+path, which on this card stops the kernel's own transmitter and wedges
+`SER_TXWAIT` with a byte pending (the A2-1132 `--slip` wedge). One take
+per TDRE wait also let a 176 B burst overrun the ACIA six times; the
+take's own 255 limit is the ring backstop. The IRQ-enabled copies start after the firmware has handed off its
 bounce buffer, or finish before firmware consumes it. CoGS exposes its
 diagnostic FIFO interface with the caller's IRQ policy. Its socket hook
 returns `ENOSYS`.
