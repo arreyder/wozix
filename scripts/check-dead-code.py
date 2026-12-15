@@ -1,0 +1,615 @@
+#!/usr/bin/env python3
+"""Static dead-code gate for the direct kernel (A2-1154, P6.2).
+
+Promotes the A2-1081/A2-1090 comment-stripped call-graph audit into a
+Tier-1 CI gate. It parses the built direct Merlin listing
+(`build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt`, which carries the
+flat kernel plus the LSEG/LSEG2/KSEG modules) and the ca65 Bank-1 island
+listing (`build/direct/obj/bank1.lst`), computes reachability from the
+real roots, and fails non-zero when an unreachable routine of at least
+`--min-size` bytes (default 16) appears in one of the five direct
+components:
+
+  * LSEG   main `$1300-$1AFF` (loopseg/serlseg/pollnb)
+  * FLAT   main `$2000-$A7FF` (kernel + playtestb launcher)
+  * LSEG2  LC bank 2 `$D000-$D3FF`
+  * KSEG   LC bank 2 `$D400-$DFFF`
+  * BANK1  the Apple LC bank 1 island (bank1.lst)
+
+Roots (A2-1090 closure):
+
+  * every label defined in `ffpage.s` (the `$FF00` vector page image),
+  * every `dfb <label>` in the `kdisp.s` syscall dispatch table,
+  * the indirect hook targets installed by `lda #<target` /
+    `lda #>target` + `sta K_TICK_HOOK|K_INTR_HOOK|K_STOP_HOOK|KSTAT_TCKT`
+    (and `K_*_HOOK+1`),
+  * every label referenced from the direct glue sources
+    (`os/maux/direct/**/*.s|*.inc|*.equ`, which includes `direct.s`'s
+    `__init`),
+  * every `.export` label in the Bank-1 island listing.
+
+Comment stripping is strict (`;` to end of line, column-1 `*` lines) so a
+comment-only mention can never create a fake edge (the A2-1077 bug that
+hid the hosted KSEG loader from the first audit).
+
+`--self-test` builds a synthetic listing pair in a temp dir and asserts
+three controls: an injected unreachable 32 B routine is caught (exit 1),
+a routine mentioned only in `;`/`*` comments stays dead, and a reachable
+routine is not flagged.
+
+Usage:
+    python3 -I -B scripts/check-dead-code.py [--root DIR]
+        [--listing PATH] [--bank1 PATH] [--glue DIR] [--min-size N]
+        [--json PATH] [--self-test]
+"""
+
+import argparse
+import bisect
+import collections
+import glob
+import json
+import os
+import re
+import sys
+import tempfile
+import time
+
+# ---------------------------------------------------------------- parsing
+
+# Merlin listing columns:
+#  Line | # File Line | Line Type | MX | Reloc | Size | Address Object | Source
+MERLIN_RE = re.compile(
+    r'^\s*\d+\s*\|\s*\d+\s+(\S+)\s+(\d+)\s*\|\s*(\w+)\s*\|'
+    r'\s*[\dA-F]+\s*\|\s*[^|]*\|\s*(\d+)\s*\|'
+    r'\s*([0-9A-F]{2})/([0-9A-F]{4})(?:\s*:[0-9A-F ]*)?\s*\|(.*)$'
+)
+OPCODES = set(
+    'adc and asl bcc bcs beq bit bmi bne bpl bra brk bvc bvs clc cld cli '
+    'clv cmp cpx cpy dec dex dey eor inc inx iny jmp jsr lda ldx ldy lsr '
+    'nop ora pha php phx phy pla plp plx ply rol ror rti rts sbc sec sed '
+    'sei sta stx sty stz tax tay trb tsb tsx txa txs tya tyx'.split()
+)
+DIRECTIVES = set(
+    'equ org put ds dfb da dw db str ddb incbin hex asc asm end lst cyc '
+    'usr xc m8 mx anop assert err'.split()
+)
+LABEL_TOKEN_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+
+# Audited allowlist: unreachable labels that are intentional and must not
+# fail the gate. Keep every entry justified; the checker reports when an
+# allowlisted label is (or stops being) dead so stale entries surface.
+ALLOWLIST = {
+    # 4 B CSEG helper that cutseg.s calls; the CSEG is assembled but never
+    # staged in the direct image (A2-1081 feedback 3). Below the 16 B
+    # threshold today, kept here so a future size change is still audited.
+    'VFS_SYNC': 'CSEG ABI stub kept for cutseg.s (A2-1081 feedback 3)',
+    # 1 B CSEG page counter read by cutseg.s (same A2-1081 note).
+    'KL_PGCNT': 'CSEG page counter kept for cutseg.s (A2-1081 feedback 3)',
+    # Direct patch 0001 removes the hosted `/VOL` + `/MAUX` VFS-root
+    # setup, so the vroot insert/delete/mount-check path has no direct
+    # caller; kept for hosted parity until a removal pass reclaims it.
+    'VR_INS': 'hosted VFS-root insert; caller removed by direct patch 0001',
+    'VR_DEL': 'hosted VFS-root delete; callers removed by direct patch 0001',
+    'VR_MNTCK': 'hosted LSEG mount check; caller removed by direct patch 0001',
+    'MC_CMP': 'only caller is the dead VR_MNTCK path (direct patch 0001)',
+    'MC_KEEP': 'only caller is the dead VR_MNTCK path (direct patch 0001)',
+    # A2-1081 patch 0021 removed kbye.s (the hosted `bye` round-trip),
+    # the only caller of both of these.
+    'LP_BYEDET': 'hosted bye detach hook; only caller kbye.s removed by A2-1081',
+    'LZ_DROPALL': 'hosted bye tag drop; only caller kbye.s removed by A2-1081',
+}
+
+
+def strip_comment(text):
+    """Strict Merlin comment stripping: `;` to EOL, column-1 `*` lines."""
+    i = text.find(';')
+    if i >= 0:
+        text = text[:i]
+    if text.lstrip().startswith('*'):
+        return ''
+    return text
+
+
+def source_of(rest):
+    return rest[1:] if rest.startswith(' ') else rest
+
+
+def is_label_line(src):
+    if not src or src[0] in ' \t':
+        return False
+    tok = src.split()[0]
+    if not re.match(r'^[A-Za-z_][A-Za-z0-9_]*$', tok):
+        return False
+    if tok.lower() in OPCODES or tok.lower() in DIRECTIVES:
+        return False
+    return True
+
+
+def parse_merlin(path):
+    """Return (records, labels, spans, edges).
+
+    records: (file, line, type, size, addr, source)
+    labels:  label -> (file, addr)
+    spans:   label -> bytes of Code/Data in its address span
+    edges:   label -> set(referenced labels)
+    """
+    records = []
+    with open(path, errors='replace') as fh:
+        for line in fh:
+            m = MERLIN_RE.match(line)
+            if m:
+                records.append((m.group(1), int(m.group(2)), m.group(3),
+                                int(m.group(4)), int(m.group(6), 16), m.group(7)))
+
+    labels = {}
+    per_file = collections.defaultdict(list)   # public labels: spans/findings
+    all_labels = collections.defaultdict(list)  # + local labels: graph/fall-through
+    for f, _lno, typ, _size, addr, rest in records:
+        src = strip_comment(source_of(rest))
+        if not is_label_line(src):
+            continue
+        tok = src.split()[0]
+        if tok in labels:
+            continue
+        labels[tok] = (f, addr)
+        # Only address-space definitions (a label on an Empty/Code/Data
+        # line) may claim a span; an `equ` line is a value alias and must
+        # not absorb the code that follows it (TTY_ISL_N equ 64 bug).
+        if typ in ('Empty', 'Code', 'Data'):
+            all_labels[f].append((addr, tok))
+            if not (tok.startswith('_') or tok.startswith('ozunid_')):
+                per_file[f].append((addr, tok))
+    for f in per_file:
+        per_file[f].sort()
+    for f in all_labels:
+        all_labels[f].sort()
+
+    # One pass for spans: enclosing label by bisect on the file's labels.
+    # `spans` counts Code+Data; `code_spans` only executable bytes, so a
+    # pure data table is not reported as an unreachable routine.
+    spans = collections.Counter()
+    code_spans = collections.Counter()
+    file_addrs = {f: [a for a, _ in lst] for f, lst in per_file.items()}
+    for f, _lno, typ, size, addr, _rest in records:
+        if typ not in ('Code', 'Data') or f not in per_file:
+            continue
+        lst = per_file[f]
+        i = bisect.bisect_right(file_addrs[f], addr) - 1
+        if i >= 0:
+            spans[lst[i][1]] += size
+            if typ == 'Code':
+                code_spans[lst[i][1]] += size
+
+    # Edges from Code/Data source tokens (comments already stripped),
+    # plus absolute `{$ADDR}` calls resolved to the label at that address
+    # (e.g. `jsr {$A803}` glue calls and `jsr $D009` island vectors do
+    # not name a symbol).
+    edges = collections.defaultdict(set)
+    all_file_addrs = {f: [a for a, _ in lst] for f, lst in all_labels.items()}
+    by_addr = {}
+    for tok, (f, addr) in labels.items():
+        by_addr.setdefault(addr, tok)
+    for f, _lno, typ, _size, addr, rest in records:
+        if typ not in ('Code', 'Data') or f not in all_labels:
+            continue
+        src = strip_comment(source_of(rest))
+        if not src:
+            continue
+        lst = all_labels[f]
+        i = bisect.bisect_right(all_file_addrs[f], addr) - 1
+        if i < 0:
+            continue
+        encl = lst[i][1]
+        defining = src.split()[0] if is_label_line(src) else None
+        for m in LABEL_TOKEN_RE.finditer(src):
+            tok = m.group(0)
+            if tok in labels and tok != defining:
+                edges[encl].add(tok)
+        if typ == 'Code':
+            for m in re.finditer(r'\{\$([0-9A-Fa-f]{4})\}', src):
+                tok = by_addr.get(int(m.group(1), 16))
+                if tok and tok != encl:
+                    edges[encl].add(tok)
+    # Fall-through edges: code that runs off the end of a label into the
+    # next label is reachable without naming it. The last instruction of
+    # the span decides (`jmp`/`rts`/`rti`/`brk`/`bra` do not fall through).
+    terminators = {'jmp', 'rts', 'rti', 'brk', 'bra'}
+    per_file_code = collections.defaultdict(list)
+    for f, _lno, typ, _size, addr, rest in records:
+        if typ == 'Code' and f in all_labels:
+            src = strip_comment(source_of(rest))
+            mnem = next((t.lower() for t in src.split() if t.lower() in OPCODES), '')
+            per_file_code[f].append((addr, mnem))
+    for f, lst in all_labels.items():
+        code = sorted(per_file_code.get(f, []))
+        for i in range(len(lst) - 1):
+            a, ta = lst[i]
+            b, tb = lst[i + 1]
+            span = [mn for ad, mn in code if a <= ad < b]
+            if span and span[-1] not in terminators:
+                edges[ta].add(tb)
+    # Same-address aliases (a public routine entry and the anonymous local
+    # Merlin emits for it) are one reachability unit.
+    for f, lst in all_labels.items():
+        by_addr = collections.defaultdict(list)
+        for ad, tok in lst:
+            by_addr[ad].append(tok)
+        for toks in by_addr.values():
+            for x in toks:
+                for y in toks:
+                    if x != y:
+                        edges[x].add(y)
+    return records, labels, spans, code_spans, edges
+
+
+def parse_bank1(path):
+    """Return (labels, edges, exports) for a ca65 listing.
+
+    Two passes: ca65 emits forward references (`jmp b1_pool_rd` before the
+    label is defined), so the symbol set must exist before edges are
+    resolved. `@local:` cheap labels are anonymous branch targets and are
+    not symbols; they do not break the enclosing routine's edges.
+    """
+    bodies = []
+    with open(path, errors='replace') as fh:
+        for line in fh:
+            body = line.split(';', 1)[0]
+            m = re.match(r'^[0-9A-F]{6}r?\s+\d+\s+(.*)$', body)
+            if m:
+                bodies.append(m.group(1).strip())
+
+    labels = {}
+    exports = set()
+    for s in bodies:
+        if s.startswith('.export'):
+            for tok in LABEL_TOKEN_RE.findall(s):
+                if tok != 'export':
+                    exports.add(tok)
+            continue
+        lm = re.match(r'^([A-Za-z_][A-Za-z0-9_]*):', s)
+        if lm:
+            labels.setdefault(lm.group(1), len(labels))
+
+    edges = collections.defaultdict(set)
+    cur = None
+    for s in bodies:
+        if s.startswith('.export'):
+            continue
+        lm = re.match(r'^([A-Za-z_][A-Za-z0-9_]*):', s)
+        if lm:
+            cur = lm.group(1)
+            s = s[lm.end():].strip()
+        if cur and s:
+            for m2 in LABEL_TOKEN_RE.finditer(s):
+                tok = m2.group(0)
+                if (tok in labels or tok in exports) and tok != cur:
+                    edges[cur].add(tok)
+    return labels, edges, exports
+
+
+# ------------------------------------------------------------ reachability
+
+def band(addr):
+    if 0x1300 <= addr < 0x1B00:
+        return 'LSEG'
+    if 0x2000 <= addr < 0xA800:
+        return 'FLAT'
+    if 0xD000 <= addr < 0xD400:
+        return 'LSEG2'
+    if 0xD400 <= addr < 0xE000:
+        return 'KSEG'
+    return None
+
+
+def reach(roots, edges):
+    seen = set()
+    stack = list(roots)
+    while stack:
+        x = stack.pop()
+        if x in seen:
+            continue
+        seen.add(x)
+        for y in edges.get(x, ()):
+            if y not in seen:
+                stack.append(y)
+    return seen
+
+
+def merlin_roots(records, labels, glue_dir):
+    roots = set()
+    kinds = collections.Counter()
+    # 1. vector page image
+    for f, _lno, _typ, _size, _addr, rest in records:
+        if f.endswith('/ffpage.s') or f.endswith('ffpage.s'):
+            src = strip_comment(source_of(rest))
+            if is_label_line(src):
+                roots.add(src.split()[0])
+                kinds['vectors'] += 1
+    # 2. kdisp syscall dispatch table
+    for f, _lno, _typ, _size, _addr, rest in records:
+        if not f.endswith('/kdisp.s') and f != 'kdisp.s':
+            continue
+        src = strip_comment(source_of(rest))
+        for m in re.finditer(r'\bdfb\s+<([A-Za-z_][A-Za-z0-9_]*)', src):
+            if m.group(1) in labels:
+                roots.add(m.group(1))
+                kinds['dispatch'] += 1
+    # 3. indirect hook/cell closure (A2-1090, generalised): every
+    # `lda #<target` / `lda #>target` stored into a kernel cell
+    # (`sta K_*`), including K_TICK_HOOK / K_INTR_HOOK / K_STOP_HOOK /
+    # KSTAT_TCKT and K_IRQ_HOOK/K_POOL_* style runtime vectors.
+    for i, (_f, _lno, _typ, _size, _addr, rest) in enumerate(records):
+        src = strip_comment(source_of(rest))
+        if not src:
+            continue
+        m = re.search(r'\bsta\s+(K_[A-Z0-9_]+|\$03F[0-9A-Fa-f])', src)
+        if not m:
+            continue
+        for j in range(max(0, i - 4), i):
+            s2 = strip_comment(source_of(records[j][5]))
+            m2 = re.search(r'lda\s+#[<>]([A-Za-z_][A-Za-z0-9_]*)', s2)
+            if m2 and m2.group(1) in labels:
+                roots.add(m2.group(1))
+                kinds['cells'] += 1
+    # 4. direct glue sources (direct.s __init, copyin.s, ...)
+    for pattern in ('**/*.s', '**/*.inc', '**/*.equ'):
+        for path in glob.glob(os.path.join(glue_dir, pattern), recursive=True):
+            with open(path, errors='replace') as fh:
+                for line in fh:
+                    t = line.lstrip()
+                    if t.startswith('*') or t.startswith(';'):
+                        continue
+                    for m in LABEL_TOKEN_RE.finditer(line):
+                        if m.group(0) in labels:
+                            roots.add(m.group(0))
+                            kinds['glue'] += 1
+    return roots, kinds
+
+
+# --------------------------------------------------------------- the gate
+
+def analyze(listing, bank1, glue_dir, min_size):
+    started = time.monotonic()
+    records, labels, spans, code_spans, edges = parse_merlin(listing)
+    roots, root_kinds = merlin_roots(records, labels, glue_dir)
+    live = reach(roots, edges)
+
+    findings = []
+    dead_small = 0
+    allowlisted = []
+    for tok, (f, addr) in labels.items():
+        if tok in live or tok in roots:
+            continue
+        b = band(addr)
+        if b is None:
+            continue  # CSEG / equates / outside the five components
+        size = spans.get(tok, 0)
+        if code_spans.get(tok, 0) < min_size:
+            dead_small += 1
+            continue
+        if tok in ALLOWLIST:
+            allowlisted.append((tok, b, addr, size, f, ALLOWLIST[tok]))
+            continue
+        findings.append((b, tok, addr, size, f))
+
+    b_labels, b_edges, b_exports = parse_bank1(bank1)
+    b_roots = set(b_exports) if b_exports else set(b_labels)
+    b_live = reach(b_roots, b_edges)
+    for tok in b_labels:
+        if tok in b_live:
+            continue
+        if tok in ALLOWLIST:
+            allowlisted.append((tok, 'BANK1', 0xD000, 0, bank1, ALLOWLIST[tok]))
+            continue
+        # The island listing has no byte spans; flag any dead label there.
+        findings.append(('BANK1', tok, 0xD000, 0, bank1))
+
+    elapsed = time.monotonic() - started
+    report = {
+        'listing': listing,
+        'merlin_lines': sum(1 for _ in open(listing, errors='replace')),
+        'merlin_labels': len(labels),
+        'roots': len(roots),
+        'root_kinds': dict(root_kinds),
+        'live': len(live),
+        'dead_small': dead_small,
+        'allowlisted': [list(x) for x in allowlisted],
+        'findings': [list(x) for x in findings],
+        'bank1_labels': len(b_labels),
+        'bank1_live': len(b_live),
+        'min_size': min_size,
+        'elapsed_seconds': round(elapsed, 3),
+    }
+    return report
+
+
+def print_report(report, stream=sys.stdout):
+    print('check-dead-code: listing %s' % report['listing'], file=stream)
+    print('  merlin: %d lines, %d labels, %d roots (%s), %d live'
+          % (report['merlin_lines'], report['merlin_labels'], report['roots'],
+             ', '.join('%s %d' % kv for kv in sorted(report['root_kinds'].items())),
+             report['live']), file=stream)
+    print('  bank1:  %d labels, %d live'
+          % (report['bank1_labels'], report['bank1_live']), file=stream)
+    print('  dead labels below %d B: %d; allowlisted dead: %d'
+          % (report['min_size'], report['dead_small'],
+             len(report['allowlisted'])), file=stream)
+    for tok, b, addr, size, f, why in report['allowlisted']:
+        print('  allowlisted %-22s %s $%04X %4d B  %s' % (tok, b, addr, size, why),
+              file=stream)
+
+
+def check(listing, bank1, glue_dir, min_size, as_json, stream=sys.stdout):
+    report = analyze(listing, bank1, glue_dir, min_size)
+    print_report(report, stream)
+    if as_json:
+        with open(as_json, 'w', encoding='utf-8') as fh:
+            json.dump(report, fh, indent=2, sort_keys=True)
+    if report['findings']:
+        print('check-dead-code: FAIL %d unreachable routine(s) >= %d B'
+              % (len(report['findings']), min_size), file=stream)
+        for b, tok, addr, size, f in report['findings']:
+            print('  %-5s %-24s $%04X %5d B  %s' % (b, tok, addr, size, f),
+                  file=stream)
+        return 1
+    print('check-dead-code: PASS (%.3f s)' % report['elapsed_seconds'],
+          file=stream)
+    return 0
+
+
+# --------------------------------------------------------------- self-test
+
+SELF_TEST_FILES = {
+    'ffpage.s': [
+        ('ROOT_ENTRY', [
+            ('Code', 3, 'jsr   LIVE_A'),
+            ('Code', 3, 'lda   #0'),
+            ('Code', 3, 'rts'),
+            # Fake-edge controls: comment-only mentions of dead routines.
+            ('Code', 3, 'nop   ;FAKE_REF DEAD_ROUTINE'),
+            ('Code', 3, 'nop   ;* DEAD_COMMENTED'),
+            ('Comment', 0, '* DEAD_COMMENTED also only a comment'),
+        ]),
+    ],
+    'test.s': [
+        ('LIVE_A', [
+            ('Code', 3, 'jsr   LIVE_B'),
+            ('Code', 3, 'rts'),
+        ]),
+        ('LIVE_B', [
+            ('Code', 3, 'rts'),
+        ]),
+        ('DEAD_ROUTINE', [
+            ('Code', 3, 'lda   #0'),
+            ('Code', 3, 'sta   $0600'),
+            ('Code', 3, 'ldx   #0'),
+            ('Code', 3, 'inx'),
+            ('Code', 3, 'bne   DEAD_ROUTINE'),
+            ('Code', 3, 'rts'),
+            ('Code', 3, 'nop'),
+            ('Code', 3, 'nop'),
+            ('Code', 3, 'nop'),
+            ('Code', 3, 'nop'),
+            ('Code', 3, 'rts'),
+        ]),
+        ('DEAD_COMMENTED', [
+            ('Code', 3, 'nop'),
+            ('Code', 3, 'nop'),
+            ('Code', 3, 'nop'),
+            ('Code', 3, 'nop'),
+            ('Code', 3, 'nop'),
+            ('Code', 3, 'nop'),
+            ('Code', 3, 'nop'),
+            ('Code', 3, 'nop'),
+            ('Code', 3, 'nop'),
+            ('Code', 3, 'nop'),
+            ('Code', 3, 'rts'),
+        ]),
+    ],
+}
+
+SELF_TEST_BANK1 = """\
+ca65 V2.19 - selftest
+000000r 1                       .segment "VEC"
+000000r 1                       .export b1_vec
+000000r 1               b1_vec:
+000000r 1  4C rr rr             jmp     b1_entry
+000003r 1                       .segment "CODE"
+000000r 1                       .export b1_entry, b1_helper
+000000r 2               b1_entry:
+000000r 2  20 rr rr             jsr     b1_helper
+000003r 2  60                   rts
+000004r 2               b1_helper:
+000004r 2  60                   rts
+000005r 2               b1_dead:
+000005r 2  60                   rts
+"""
+
+
+def write_self_test_listing(directory):
+    lines = []
+    line_no = 0
+    addr = 0x2000
+    for fname, blocks in SELF_TEST_FILES.items():
+        for label, body in blocks:
+            line_no += 1
+            lines.append(
+                ' %5d |  1 %20s %5d | Empty       | 11 |         |    0 | 00/%04X               | %s'
+                % (line_no, fname, line_no, addr, label))
+            for typ, size, src in body:
+                line_no += 1
+                lines.append(
+                    ' %5d |  1 %20s %5d | %-11s | 11 |         | %4d | 00/%04X : %-12s |                 %s'
+                    % (line_no, fname, line_no, typ, size, addr,
+                       ' '.join(['EA'] * size), src))
+                addr += size
+    path = os.path.join(directory, 'selftest_Output.txt')
+    with open(path, 'w', encoding='utf-8') as fh:
+        fh.write('\n'.join(lines) + '\n')
+    return path
+
+
+def self_test():
+    with tempfile.TemporaryDirectory(prefix='a2-deadcode-selftest-') as tmp:
+        listing = write_self_test_listing(tmp)
+        bank1 = os.path.join(tmp, 'bank1.lst')
+        with open(bank1, 'w', encoding='utf-8') as fh:
+            fh.write(SELF_TEST_BANK1)
+        report = analyze(listing, bank1, os.path.join(tmp, 'glue'), 16)
+        names = {f[1] for f in report['findings']}
+        failures = []
+        if 'DEAD_ROUTINE' not in names:
+            failures.append('injected unreachable 32 B routine was not caught')
+        if 'DEAD_COMMENTED' not in names:
+            failures.append('comment-only reference marked a dead routine live')
+        if 'LIVE_A' in names or 'LIVE_B' in names:
+            failures.append('reachable routine falsely flagged')
+        if 'b1_dead' not in names:
+            failures.append('unreachable island label was not caught')
+        if 'b1_entry' in names or 'b1_helper' in names:
+            failures.append('exported island entry falsely flagged')
+        # Exit-code control: the synthetic listing must fail the gate.
+        import io
+        rc = check(listing, bank1, os.path.join(tmp, 'glue'), 16, None,
+                   stream=io.StringIO())
+        if rc == 0:
+            failures.append('gate exited 0 on a listing with dead routines')
+        if failures:
+            for f in failures:
+                print('check-dead-code: SELF-TEST FAIL %s' % f)
+            return 1
+        print('check-dead-code: SELF-TEST PASS '
+              '(injected 32 B dead routine caught; comment-only FAKE_REF stayed '
+              'dead; reachable routines clean; island export control)')
+        return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--root', default=os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))))
+    parser.add_argument('--listing', default='')
+    parser.add_argument('--bank1', default='')
+    parser.add_argument('--glue', default='os/maux/direct',
+                        help='direct glue source dir (rooted at --root)')
+    parser.add_argument('--min-size', type=int, default=16)
+    parser.add_argument('--json', default='')
+    parser.add_argument('--self-test', action='store_true')
+    args = parser.parse_args(argv)
+
+    if args.self_test:
+        return self_test()
+    root = os.path.abspath(args.root)
+    listing = args.listing or os.path.join(
+        root, 'build', 'direct', 'maux', 'build', 'MAUXPLAY.SYSTEM_Output.txt')
+    bank1 = args.bank1 or os.path.join(root, 'build', 'direct', 'obj', 'bank1.lst')
+    glue = args.glue if os.path.isabs(args.glue) else os.path.join(root, args.glue)
+    for path in (listing, bank1):
+        if not os.path.isfile(path):
+            print('check-dead-code: missing %s (build the direct image first)' % path)
+            return 2
+    return check(listing, bank1, glue, args.min_size, args.json)
+
+
+if __name__ == '__main__':
+    sys.exit(main())
