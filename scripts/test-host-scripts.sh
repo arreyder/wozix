@@ -134,6 +134,8 @@ bash scripts/test-a2boot-floppy.sh
 echo "== host-scripts: ProDOS-free maux kernel (A2-879) =="
 python3 -W error -B -m unittest discover -s scripts -p 'test_check_lc_map.py'
 bash scripts/test-direct-minix.sh
+echo "== host-scripts: SCH_WAKE1 bitmap real-binary gate (A2-1181) =="
+python3 -I -B scripts/test-wakeup-bitmap.py
 echo "== host-scripts: direct kernel static dead-code audit (A2-1154) =="
 python3 -I -B scripts/check-dead-code.py --self-test
 python3 -I -B scripts/check-dead-code.py
