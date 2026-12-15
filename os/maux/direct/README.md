@@ -245,6 +245,14 @@ the 256-byte ring. That is the default, and a program that writes the 6551
 itself (the gateway client) needs it: with RTS high the chip does not send.
 The polled terminal path keeps its 192/64 XOFF/XON thresholds.
 
+The transmit path must never hold RTS against itself: `SER_TXBYTE` asserts
+COMMAND `$09` (transmitter on, RTS low) before its TDRE wait, and nothing
+between that write and the data may write `$01`. The A2-1132 `--slip` wedge
+was exactly this: patch 0026 (A2-1123) wrote `$01` per byte, the first
+`netd` write spun in `SER_TXWAIT` forever, and the card sent nothing.
+`scripts/check-direct-ssc-tx-enable.py` boots with a silent peer and fails
+if a write stops its own transmitter (`--ssc-txc` models the card).
+
 **Idle mode (A2-960): `netd` and `pppnetd`.** With the SSC's IRQ jumper off a
 byte is taken only when the kernel looks, the 6551 holds one, and a daemon is
 busy or asleep far longer than a character time. A daemon that passes 16 as
