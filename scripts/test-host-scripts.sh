@@ -137,6 +137,9 @@ bash scripts/test-direct-minix.sh
 echo "== host-scripts: direct kernel static dead-code audit (A2-1154) =="
 python3 -I -B scripts/check-dead-code.py --self-test
 python3 -I -B scripts/check-dead-code.py
+echo "== host-scripts: RC1 doc-drift lint (A2-1170) =="
+python3 -I -B scripts/check-rc1-doc-drift.py --self-test
+python3 -I -B scripts/check-rc1-doc-drift.py
 # The direct gate may skip when its upstream release fixture is absent.
 if [ -f third_party/src/maux-patched/build/play.po ]; then
     echo "== host-scripts: direct memory attribution =="

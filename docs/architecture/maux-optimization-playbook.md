@@ -68,7 +68,7 @@ IRQ-masked call. Add it to the Proven table only after a matched benchmark.
 | **Two-copy RamWorks cache hits at a 96 KB/s SmartPort target** | HOST | An isolated 512 B guest copy probe using the built primitives measured 7,071 cycles from the disk bounce buffer to Bank 59 and 14,035 cycles via a RamWorks bank and that same bounce buffer. The extra 6,964 cycles exceed the roughly 5,440 cycles available at 96,000 B/s and 1.0205 MHz, before cache lookup overhead. Reject this transport for the fast-device case. | A2-1006 (HOST copy microbenchmark) |
 | **Treat RAM-backed temporary paths as sufficient for a clean root after power loss** | HOST | A boot-to-prompt snapshot without shutdown had `s_state=0` and failed `a2minix fsck` on the clean-state check alone. The mount itself marks persistent root dirty. The clean-state policy needs a separate decision. | A2-1006 (HOST boot snapshot) |
 | **6-byte free-PID bitmap / `K_STATE_SHD` to speed spawn** | HOST | The kernel has no free-slot scan: PID is the bank number, popped from `PRC_FREE_LIST` in O(1). The A2-1009 29.9x figure measured a synthetic loop. | A2-1018 (source audit) |
-| **Reclaim flat into LC bank 2 `$D400-$DFFF`** | HOST | That range is `KSEG` (1 B spare). Bank 2 has only `LSEG2`'s 249 B, which the ABI gate reserves. **Update (A2-1077):** Apple LC **Bank 1** (`$D000-$DFFF`, `$C08B`) is free — the Phase-0 audit (GO) measured **≈2,387 B** of cold flat code net-reclaimable through 15-byte stubs, pending an a2boot Bank-1 load record and a `B1_CALL` gate. Bank 2 itself stays closed. | A2-1018 (built headroom) · A2-1077 (LC Bank 1 audit) |
+| **Reclaim flat into LC bank 2 `$D400-$DFFF`** | HOST | That range is `KSEG` (1 B spare). Bank 2 has only `LSEG2`'s 249 B, which the ABI gate reserves. **Update (A2-1077 → A2-1085/A2-1090):** Apple LC **Bank 1** (`$D000-$DFFF`, `$C08B`) held the room — the Phase-0 audit (GO) measured **≈2,387 B** of cold flat code net-reclaimable through 15-byte stubs, and the A2-1085/A2-1090 island now holds **1,317 B at `$D000-$D524`** (2,779 B free to `$E000`). Bank 2 itself stays closed. | A2-1018 (built headroom) · A2-1077 (LC Bank 1 audit) · A2-1085/A2-1090 (island landed) |
 | **Flat scheduler state column for the ready-queue pop** | HOST | The FIFO already supplies candidate PIDs. A fixture-seeded 49-byte state column skips the annex read and saves 22.95–34.73% across four matched `SCH_SWITCH` cases, but leaves only 36 B flat against the 63 B floor even before adding lifecycle writes. Existing indexed socket lookup stays at 126 cycles for an open socket. **Landed by A2-1059** (below): folded tails paid for the column; with the coherence writes the four cases save 21.9–34.1% at 126 B flat. | A2-1032 (HOST profiling and linked ABI rejection) · A2-1059 (landed) |
 | **Widen the W5100 burst from four to eight ways** | HOST | The linked driver grew by 166 B and overlapped the CoGS image at `$F000`. With ring setup and pointer advancement included, 64 B bursts slowed by 1.31–1.47% and 128–256 B improved by only 1.28–2.23%. The device model passed the same 126,351 checks, including ring wrap, slot patching and IRQ contention. | A2-1037 (HOST profiles, device oracle and resident arena guard) |
 | **Check the low zone byte before comparing the full cache key** | HOST | The linked image added 121 B and left 340 B below the Bank 59 boundary. Ordinary hits ranged from a 4.65% regression to a 6.08% gain. Collisions regressed. | A2-1039 (HOST linked profiles) |
@@ -812,10 +812,10 @@ daemon host tests pass under ASan+UBSan; the supplementary 65C02 audit
 ### A2-1085 Apple LC bank 1 island and the `B1_CALL` ABI (HOST, agent-7)
 
 The first relocated cold cluster, on top of A2-1081. Apple bank 1
-(`$D000-$DFFF`, `$C08B`) is free in the direct build and is the default
-selected bank (the timer leaves `$C08B` latched), so an island there is
-visible without a switch and the direct IRQ path -- which never touches an
-LC bank -- is transparent to it.
+(`$D000-$DFFF`, `$C08B`) was free in the direct build before A2-1085 and is
+still the default selected bank (the timer leaves `$C08B` latched), so the
+island there is visible without a switch and the direct IRQ path -- which
+never touches an LC bank -- is transparent to it.
 
 - **Loader.** a2boot's A2K1 format grows a version-2 `lcb1:` record. The
   `has_lc` probe runs before the load; `core.c` refuses an LC record
