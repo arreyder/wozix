@@ -16,6 +16,7 @@ pub mod kstat;
 pub mod kstat_mask;
 pub mod msh_redir;
 pub mod oracle;
+pub mod nfscp;
 pub mod nfscp_xdr;
 pub mod perf;
 pub mod prodoscp_fatcp;

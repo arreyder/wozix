@@ -19,6 +19,7 @@ use crate::case::{
     proc_gen, vfs_gen,
     MshCase, MshRedir, NfsCase, NfsOp, NfsReply, msh_redir_gen, nfscp_xdr_gen,
     DfsCase, DfsFault, DfsFile, DfsKind, DfsOp, prodoscp_fatcp_gen,
+    NfsCmd, NfsFault, NfsFlowCase, NfsProc, nfscp_flow_gen,
 };
 use crate::guest::{self, CaptureSummary};
 use crate::ticket::FailureRecord;
@@ -1736,6 +1737,7 @@ pub fn find_failure(slice: &str, seeds: &[u64], cases: u64, mutate: bool) -> Opt
         "nfscp_xdr" => find!(nfscp_xdr_gen(), NfsCase, crate::nfscp_xdr::run_nfscp_xdr_clean),
         "msh_redir" => find!(msh_redir_gen(), MshCase, crate::msh_redir::run_msh_redir_clean),
         "prodoscp_fatcp" => find!(prodoscp_fatcp_gen(), DfsCase, crate::prodoscp_fatcp::run_prodoscp_fatcp_clean),
+        "nfscp" => find!(nfscp_flow_gen(), NfsFlowCase, crate::nfscp::run_nfscp_flow_clean),
         _ => None,
     }
 }
@@ -2175,6 +2177,130 @@ fn run_prodoscp_fatcp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     finish("prodoscp_fatcp", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
+fn run_nfscp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<NfsFlowCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_nfscp", seed, per_seed), nfscp_flow_gen(), |case: NfsFlowCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            a.coverage.insert(match case.cmd {
+                NfsCmd::Ls => "ls".into(),
+                NfsCmd::Cat => "cat".into(),
+                NfsCmd::Get => "get".into(),
+                NfsCmd::Put => "put".into(),
+            });
+            a.coverage.insert(if case.use_pmap { "pmap".into() } else { "direct".into() });
+            a.coverage.insert(match &case.fault {
+                None => "clean".into(),
+                Some(NfsFault::Stale { .. }) => "stale".into(),
+                Some(NfsFault::Trunc { .. }) => "trunc".into(),
+                Some(NfsFault::NfsErr { .. }) => "nfs_err".into(),
+                Some(NfsFault::AcceptErr { .. }) => "accept_err".into(),
+                Some(NfsFault::Denied { .. }) => "denied".into(),
+                Some(NfsFault::Short { .. }) => "short".into(),
+                Some(NfsFault::ReadCount { .. }) => "read_count".into(),
+                Some(NfsFault::ReaddirCycle) => "readdir_cycle".into(),
+                Some(NfsFault::ReaddirTrunc) => "readdir_trunc".into(),
+                Some(NfsFault::Drop { .. }) => "drop".into(),
+                Some(NfsFault::MountErr { .. }) => "mount_err".into(),
+            });
+            a.coverage.insert(format!(
+                "bytes_{}",
+                match case.files.iter().map(|f| f.data.len()).sum::<usize>() {
+                    0 => "0",
+                    1..=512 => "1",
+                    513..=2048 => "2",
+                    _ => "3",
+                }
+            ));
+            match crate::nfscp::run_nfscp_flow(&case, crate::nfscp::NfsMut::Clean) {
+                Ok(r) => {
+                    if r.passed {
+                        a.passed += 1
+                    } else {
+                        a.failed += 1
+                    }
+                }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE {
+                s.push(case);
+            }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    // One guaranteed witness per mutation: a stale READ (xid check) and a
+    // short READ count (length check).
+    stored.insert(
+        0,
+        NfsFlowCase {
+            cmd: NfsCmd::Cat,
+            path: "A.TXT".into(),
+            local: Vec::new(),
+            files: vec![crate::case::NfsBlob { path: "A.TXT".into(), data: (0..600u32).map(|i| (i % 251) as u8).collect() }],
+            fault: Some(NfsFault::Stale { proc: NfsProc::Read }),
+            use_pmap: false,
+        },
+    );
+    stored.insert(
+        1,
+        NfsFlowCase {
+            cmd: NfsCmd::Cat,
+            path: "A.TXT".into(),
+            local: Vec::new(),
+            files: vec![crate::case::NfsBlob { path: "A.TXT".into(), data: (0..600u32).map(|i| (i % 251) as u8).collect() }],
+            fault: Some(NfsFault::ReadCount { count: 1 }),
+            use_pmap: false,
+        },
+    );
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    let (mut xid_kill, mut bounds_kill) = (false, false);
+    for c in &stored {
+        kill.attempts += 1;
+        if !xid_kill {
+            if let Ok(r) = crate::nfscp::run_nfscp_flow(c, crate::nfscp::NfsMut::Xid) {
+                if !r.passed {
+                    xid_kill = true;
+                    if kill.signature.is_none() {
+                        kill.signature = r.failure_signature.clone();
+                    }
+                }
+            }
+        }
+        if !bounds_kill {
+            if let Ok(r) = crate::nfscp::run_nfscp_flow(c, crate::nfscp::NfsMut::Bounds) {
+                if !r.passed {
+                    bounds_kill = true;
+                    if kill.signature.is_none() {
+                        kill.signature = r.failure_signature.clone();
+                    }
+                }
+            }
+        }
+        if xid_kill && bounds_kill {
+            break;
+        }
+    }
+    kill.killed = xid_kill && bounds_kill;
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::nfscp::run_nfscp_flow(c, crate::nfscp::NfsMut::Clean),
+            crate::nfscp::run_nfscp_flow(c, crate::nfscp::NfsMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("nfscp", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
 /// Run the bounded campaign and return the manifest. Timing per slice
 /// is measured around the slice body by re-timing in `run_campaign`
 /// wrapper: the per-slice `wall_seconds` covers only the counting
@@ -2266,7 +2392,7 @@ pub fn run_campaign_with_force(
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 21] = [
+const SLICES: [(&str, SliceFn); 22] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -2288,6 +2414,7 @@ const SLICES: [(&str, SliceFn); 21] = [
     ("nfscp_xdr", run_nfscp_xdr_slice),
     ("msh_redir", run_msh_redir_slice),
     ("prodoscp_fatcp", run_prodoscp_fatcp_slice),
+    ("nfscp", run_nfscp_slice),
 ];
 
 // Keep CardState referenced for coverage consumers of copy cases.

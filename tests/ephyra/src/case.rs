@@ -4596,3 +4596,280 @@ fn mutate_dfs(c: &DfsCase, g: &mut Source) -> DfsCase {
 pub fn prodoscp_fatcp_gen() -> impl ephyra::Gen<Value = DfsCase> {
     gen_dfs.with_shrink(shrink_dfs).with_mutate(mutate_dfs).boxed()
 }
+
+// ---- nfscp flow slice (A2-1178, ROCK-P2 `nfscp`) ------------------------
+
+/// `nfscp` command under test.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NfsCmd {
+    Ls,
+    Cat,
+    Get,
+    Put,
+}
+
+/// RPC whose first reply the mock server perturbs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NfsProc {
+    Mount,
+    Lookup,
+    Getattr,
+    Read,
+    Readdir,
+    Create,
+    Write,
+}
+
+/// One targeted protocol perturbation (applied to the first matching reply).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum NfsFault {
+    /// Cut the reply datagram to `at` bytes (>= 4 keeps the xid readable).
+    Trunc { proc: NfsProc, at: u16 },
+    /// Reply with a foreign xid and a differing but well-formed payload.
+    Stale { proc: NfsProc },
+    /// Non-zero NFS status in the reply.
+    NfsErr { proc: NfsProc, status: u32 },
+    /// Non-zero RPC accept status.
+    AcceptErr { proc: NfsProc, status: u32 },
+    /// MSG_DENIED reply.
+    Denied { proc: NfsProc },
+    /// Header-only reply (xid, REPLY, accepted) - "not a reply".
+    Short { proc: NfsProc },
+    /// READ declares `count` but sends `count - 1` data bytes.
+    ReadCount { count: u32 },
+    /// READDIR returns the same cookie forever (no progress).
+    ReaddirCycle,
+    /// READDIR entry cut mid-record.
+    ReaddirTrunc,
+    /// No reply for the first `times` requests of `proc`.
+    Drop { proc: NfsProc, times: u8 },
+    /// MOUNT status word non-zero.
+    MountErr { status: u32 },
+}
+
+/// One server-side file (slash-separated path, no leading slash).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NfsBlob {
+    pub path: String,
+    pub data: Vec<u8>,
+}
+
+/// One `nfscp` invocation against the deterministic mock server.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NfsFlowCase {
+    pub cmd: NfsCmd,
+    /// Remote argument (path for cat/get, dir for ls, remote for put).
+    pub path: String,
+    /// `put` local file content.
+    pub local: Vec<u8>,
+    pub files: Vec<NfsBlob>,
+    pub fault: Option<NfsFault>,
+    /// Use the portmapper (NFSCP_PMAP_PORT) instead of `-p mnt:nfs`.
+    pub use_pmap: bool,
+}
+
+pub const NFS_FLOW_MAX_FILES: usize = 3;
+pub const NFS_FLOW_MAX_DATA: usize = 4096;
+
+impl NfsFlowCase {
+    pub fn in_support(&self) -> bool {
+        self.files.len() <= NFS_FLOW_MAX_FILES
+            && self.files.iter().all(|f| {
+                !f.path.is_empty()
+                    && f.path.len() <= 24
+                    && !f.path.starts_with('/')
+                    && f.path.split('/').count() <= 2
+                    && f.data.len() <= NFS_FLOW_MAX_DATA
+            })
+            && self.local.len() <= NFS_FLOW_MAX_DATA
+            && self.path.len() <= 24
+            && !self.path.starts_with('/')
+            && match &self.fault {
+                None => true,
+                Some(NfsFault::Trunc { at, .. }) => *at <= 600,
+                Some(NfsFault::ReadCount { count }) => *count <= 4096,
+                Some(NfsFault::Drop { times, .. }) => *times <= 5,
+                _ => true,
+            }
+    }
+
+    pub fn size(&self) -> u64 {
+        120 + self.local.len() as u64
+            + self.files.iter().map(|f| 40 + f.data.len() as u64).sum::<u64>()
+            + if self.fault.is_some() { 60 } else { 0 }
+    }
+}
+
+const NFS_FLOW_NAMES: &[&str] = &["A.TXT", "B.BIN", "C.DAT"];
+const NFS_FLOW_SUB: &[&str] = &["SUB/X.TXT", "SUB/Y.BIN"];
+
+fn gen_flow_data(g: &mut Source) -> Vec<u8> {
+    let n = *g.pick(&[0usize, 1, 5, 17, 100, 383, 384, 385, 512, 600, 1000, NFS_FLOW_MAX_DATA]);
+    (0..n).map(|i| (i % 251) as u8).collect()
+}
+
+fn gen_flow_files(g: &mut Source) -> Vec<NfsBlob> {
+    let n = g.int(1usize..=NFS_FLOW_MAX_FILES);
+    let mut files: Vec<NfsBlob> = Vec::new();
+    for i in 0..n {
+        let path = if g.bool_with(0.3) {
+            NFS_FLOW_SUB[g.int(0..NFS_FLOW_SUB.len())].to_string()
+        } else {
+            NFS_FLOW_NAMES[i % NFS_FLOW_NAMES.len()].to_string()
+        };
+        if files.iter().any(|f| f.path == path) {
+            continue;
+        }
+        files.push(NfsBlob { path, data: gen_flow_data(g) });
+    }
+    if files.is_empty() {
+        files.push(NfsBlob { path: "A.TXT".into(), data: gen_flow_data(g) });
+    }
+    files
+}
+
+fn flow_procs(cmd: NfsCmd) -> &'static [NfsProc] {
+    match cmd {
+        NfsCmd::Ls => &[NfsProc::Getattr, NfsProc::Readdir],
+        NfsCmd::Cat | NfsCmd::Get => &[NfsProc::Lookup, NfsProc::Read],
+        NfsCmd::Put => &[NfsProc::Lookup, NfsProc::Create, NfsProc::Write],
+    }
+}
+
+fn gen_flow_fault(g: &mut Source, cmd: NfsCmd) -> NfsFault {
+    let procs = flow_procs(cmd);
+    let proc = procs[g.int(0..procs.len())];
+    match g.weighted(&[
+        (18u32, 0), // Stale: the xid-check mutation witness
+        (10, 1),   // NfsErr
+        (10, 2),  // Trunc
+        (10, 3),   // ReadCount (bounds mutation witness)
+        (8, 4),    // AcceptErr
+        (6, 5),    // Denied
+        (6, 6),    // Short
+        (6, 7),  // Drop
+        (6, 8),    // ReaddirCycle
+        (4, 9),    // ReaddirTrunc
+    ]) {
+        0 => NfsFault::Stale { proc },
+        1 => NfsFault::NfsErr { proc, status: *g.pick(&[2u32, 13, 17, 19, 20, 28, 30]) },
+        // `at` stays below the smallest reply (24-byte header + status), so
+        // the truncation always actually cuts the datagram.
+        2 => NfsFault::Trunc { proc, at: *g.pick(&[4u16, 8, 12, 20]) },
+        3 => NfsFault::ReadCount { count: *g.pick(&[0u32, 1, 100, 383, 384, 385, 500]) },
+        4 => NfsFault::AcceptErr { proc, status: *g.pick(&[1u32, 2, 3]) },
+        5 => NfsFault::Denied { proc },
+        6 => NfsFault::Short { proc },
+        7 => NfsFault::Drop { proc, times: *g.pick(&[1u8, 2, 3, 4]) },
+        8 => NfsFault::ReaddirCycle,
+        _ => NfsFault::ReaddirTrunc,
+    }
+}
+
+fn gen_flow(g: &mut Source) -> NfsFlowCase {
+    let cmd = *g.weighted(&[
+        (3, NfsCmd::Ls),
+        (3, NfsCmd::Cat),
+        (2, NfsCmd::Get),
+        (3, NfsCmd::Put),
+    ]);
+    let files = gen_flow_files(g);
+    let path = match cmd {
+        NfsCmd::Ls => {
+            if g.bool_with(0.3) {
+                files.iter().find(|f| f.path.contains('/')).map(|f| f.path.split('/').next().unwrap().to_string()).unwrap_or_default()
+            } else {
+                String::new()
+            }
+        }
+        NfsCmd::Cat | NfsCmd::Get => files[g.int(0..files.len())].path.clone(),
+        NfsCmd::Put => {
+            let base = files[g.int(0..files.len())].path.clone();
+            let name = if g.bool_with(0.5) {
+                base.rsplit('/').next().unwrap_or("A.TXT").to_string()
+            } else {
+                "NEW.TXT".to_string()
+            };
+            match base.rsplit_once('/') {
+                Some((dir, _)) => format!("{dir}/{name}"),
+                None => name,
+            }
+        }
+    };
+    let local = gen_flow_data(g);
+    let mut fault = if g.bool_with(0.45) { Some(gen_flow_fault(g, cmd)) } else { None };
+    // The bounds-mutation witness only exists on a READ of a multi-chunk file.
+    if let Some(NfsFault::ReadCount { count }) = fault {
+        let ok = match cmd {
+            NfsCmd::Cat | NfsCmd::Get => {
+                files.iter().any(|f| f.path == path) && count <= 384u32
+            }
+            _ => false,
+        };
+        if !ok {
+            fault = None;
+        }
+    }
+    NfsFlowCase { cmd, path, local, files, fault, use_pmap: g.bool_with(0.3) }
+}
+
+fn shrink_flow(c: &NfsFlowCase, visitor: &mut dyn FnMut(NfsFlowCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: NfsFlowCase, visitor: &mut dyn FnMut(NfsFlowCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    if c.fault.is_some() {
+        let mut cand = c.clone();
+        cand.fault = None;
+        try_visit(cand, visitor)?;
+    }
+    if c.use_pmap {
+        let mut cand = c.clone();
+        cand.use_pmap = false;
+        try_visit(cand, visitor)?;
+    }
+    for i in 0..c.files.len() {
+        let mut cand = c.clone();
+        cand.files.remove(i);
+        if !cand.files.is_empty() {
+            try_visit(cand, visitor)?;
+        }
+    }
+    for i in 0..c.files.len() {
+        if !c.files[i].data.is_empty() {
+            let mut cand = c.clone();
+            cand.files[i].data.truncate(c.files[i].data.len() / 2);
+            try_visit(cand, visitor)?;
+        }
+    }
+    if !c.local.is_empty() {
+        let mut cand = c.clone();
+        cand.local.truncate(c.local.len() / 2);
+        try_visit(cand, visitor)?;
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_flow(c: &NfsFlowCase, g: &mut Source) -> NfsFlowCase {
+    let mut m = c.clone();
+    match g.int(0u8..=3) {
+        0 => m.fault = Some(gen_flow_fault(g, m.cmd)),
+        1 => m.fault = None,
+        2 => m.files.push(NfsBlob { path: "Z.TXT".into(), data: vec![7; 8] }),
+        _ => m.use_pmap = !m.use_pmap,
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the nfscp flow slice, shrinker/mutator attached.
+pub fn nfscp_flow_gen() -> impl ephyra::Gen<Value = NfsFlowCase> {
+    gen_flow.with_shrink(shrink_flow).with_mutate(mutate_flow).boxed()
+}

@@ -51,7 +51,7 @@ CARGO_BUILD_JOBS=6 cargo run -- perfreplay <perfcase.json> [--mutate] # two iden
 CARGO_BUILD_JOBS=6 cargo run -- tinycase <tinycase.json> [--mutate]  # #6 tinyfmt {"v":i32,"h":u16} (A2-1100)
 CARGO_BUILD_JOBS=6 cargo run -- tinyreplay <tinycase.json> [--mutate] # two identical tinyfmt runs or exit 1
 CARGO_BUILD_JOBS=6 cargo run -- campaign [--cases 150] [--smoke] [--seeds 0xA21100,0xA21101] [--out PATH]
-    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 21 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169)
+    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 22 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178)
 CARGO_BUILD_JOBS=6 cargo run -- guestcov [--slice copy|bank1] [--cases 24] [--out PATH]  # A2-1135 generator comparison
 tests/ephyra/scripts/run-campaign.sh [--cases 150] [--out PATH]  # same, under the 4 GiB cap
 ```
@@ -435,3 +435,24 @@ untouched. Run it under `ulimit -v 4194304`.
   runs. The vfs build now zeroes every inode timestamp, so two
   consecutive campaigns produce identical behavioral **and** artifact
   hash manifests.
+
+## A2-1178 slice (`nfscp`)
+
+- **`nfscp` (`src/nfscp.rs`, ROCK-P2)**: end-to-end RFC 1094 NFSv2 / XDR
+  command flows against a deterministic in-process Rust UDP mock server
+  (loopback ephemeral ports for portmapper, MOUNT v1 and NFSv2) and a
+  flow oracle, differential against the real MAME-qualified
+  `apps/maux/nfscp.c` (read-only A2-1156 source via `$A2_NFSCP_C`).
+  Covers `ls` (READDIR), `cat`/`get` (LOOKUP/GETATTR/READ) and `put`
+  (CREATE/WRITE with the EEXIST fallback), including the portmapper
+  flow; valid inputs must be rc=0 with exact stdout and side effects
+  (local file for `get`, reconstructed remote file for `put`), so the
+  differential cannot pass vacuously. The server perturbs one reply per
+  case: truncation, stale xid, NFS/accept status errors, MSG_DENIED,
+  header-only packets, oversized/short READ counts (XDR padding
+  modelled), malformed/cyclic READDIR lists and dropped replies - all
+  must fail (or degrade) exactly as the oracle predicts, with no hang
+  and no UBSan report. Mutations `Xid` (reply-xid check removed, a stale
+  READ is accepted: `nfscp:stdout`) and `Bounds` (READ length check
+  removed, a short count is clamped: `nfscp:rc`) both shrink to minimal
+  witnesses.
