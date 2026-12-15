@@ -97,6 +97,10 @@ python3 -I -B scripts/check-banked-kernel-abi.py --self-test
 python3 -I -B scripts/check-direct-bank1.py build/direct/maux/build/MAUXPLAY.SYSTEM \
     build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt "$TC"
 
+echo "== direct: SYS_KSTAT op 2 batched scan (A2-1103) =="
+python3 -I -B scripts/check-direct-kstat-mask.py build/direct/maux/build/MAUXPLAY.SYSTEM \
+    build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt "$TC"
+
 echo "== direct: boot and shell =="
 if [ ! -f "$VR/vrEmu6502.c" ]; then
     echo "direct boot: SKIP (no vrEmu6502 at $VR)"

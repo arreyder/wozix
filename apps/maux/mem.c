@@ -86,21 +86,37 @@ static void dump(const struct mem_req *r)
 }
 
 /* The process table gives our bank; the kernel counters the number there. */
-static int machine(unsigned *banks)
+static int probe_slot(unsigned char slot, unsigned char pid, unsigned *banks)
 {
     struct maux_kstat_sys sys;
+    struct maux_pstat s;
+
+    if (!maux_pstat(slot, &s) && s.pid == pid &&
+        s.state != MAUX_PCB_UNUSED && s.state != MAUX_PCB_ZOMBIE) {
+        own_bank = s.bank;
+        *banks = maux_kstat_sys(&sys) ? own_bank + 1u : sys.banks_total;
+        return 0;
+    }
+    return -1;
+}
+
+static int machine(unsigned *banks)
+{
+    struct maux_kstat_mask m;
     unsigned char slot, pid = (unsigned char)getpid();
 
-    for (slot = 0; slot < MAUX_PCB_MAX; slot++) {
-        struct maux_pstat s;
-
-        if (!maux_pstat(slot, &s) && s.pid == pid &&
-            s.state != MAUX_PCB_UNUSED && s.state != MAUX_PCB_ZOMBIE) {
-            own_bank = s.bank;
-            *banks = maux_kstat_sys(&sys) ? own_bank + 1u : sys.banks_total;
-            return 0;
-        }
+    /* A2-1103: the op-2 mask skips the free slots; a full scan still
+     * runs when the op is unavailable or when the pid is somehow not
+     * among its bits (it never should be -- the running process is
+     * never UNUSED), so correctness never depends on the fast path. */
+    if (maux_kstat_mask(&m) == 0) {
+        for (slot = 0; slot < MAUX_PCB_MAX; slot++)
+            if (maux_kstat_live(&m, slot) && probe_slot(slot, pid, banks) == 0)
+                return 0;
     }
+    for (slot = 0; slot < MAUX_PCB_MAX; slot++)
+        if (probe_slot(slot, pid, banks) == 0)
+            return 0;
     return -1;
 }
 

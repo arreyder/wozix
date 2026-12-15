@@ -185,3 +185,17 @@ int maux_kstat_proc(unsigned char slot, struct maux_kstat_proc *out)
         return maux_fail(e);
     return 0;
 }
+
+/* A2-1103: batched live-slot snapshot (KSTAT_MASK = 2). One call,
+ * 8 bytes out; -1/ENOSYS on kernels without the op. */
+int maux_kstat_mask(struct maux_kstat_mask *out)
+{
+    unsigned char p[4], e;
+    p[0] = 2;                       /* KSTAT_MASK */
+    p[1] = 0;
+    p[2] = (unsigned char)(unsigned)out;
+    p[3] = (unsigned)out >> 8;
+    if ((e = maux_syscall(SYS_KSTAT, p)) != 0)
+        return maux_fail(e);
+    return 0;
+}

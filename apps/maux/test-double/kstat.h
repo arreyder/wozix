@@ -10,7 +10,8 @@
 
 #include <stdint.h>
 
-#define MAUX_PCB_UNUSED 0
+#define MAUX_PCB_MAX      48
+#define MAUX_PCB_UNUSED   0
 
 struct maux_kstat_sys {
     uint32_t ticks;
@@ -50,5 +51,19 @@ struct maux_kstat_proc {
 
 int maux_kstat_sys(struct maux_kstat_sys *out);
 int maux_kstat_proc(unsigned char slot, struct maux_kstat_proc *out);
+
+/* A2-1103 (mirrors sdk/maux/include/kstat.h): op 2 batched scan. */
+#define MAUX_KSTAT_MASK_BYTES 6
+struct maux_kstat_mask {
+    uint8_t bits[MAUX_KSTAT_MASK_BYTES];
+    uint8_t count;
+    uint8_t reserved;
+};
+
+int maux_kstat_mask(struct maux_kstat_mask *out);
+
+#define maux_kstat_live(m, slot) \
+    ((slot) < MAUX_PCB_MAX && \
+     ((((m)->bits[(slot) >> 3] >> ((slot) & 7)) & 1) != 0))
 
 #endif

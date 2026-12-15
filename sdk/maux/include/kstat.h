@@ -80,4 +80,27 @@ int maux_devlist(unsigned char *buf, unsigned maxn);
 int maux_kstat_sys(struct maux_kstat_sys *out);
 int maux_kstat_proc(unsigned char slot, struct maux_kstat_proc *out);
 
+/* SYS_KSTAT op 2: batched live-slot snapshot (8 bytes, A2-1103).
+ * Bit (slot & 7) of bits[slot >> 3] is 1 iff the annex PCB state
+ * for that slot is not MAUX_PCB_UNUSED; count is popcount(bits).
+ * One call replaces the 48 op-1 calls a process-table scan used to
+ * need. Requires the direct kernel's patch 0023; returns -1/ENOSYS
+ * on kernels without it, so callers keep the per-slot op-1 scan
+ * as their fallback. */
+#define MAUX_KSTAT_MASK_BYTES 6
+struct maux_kstat_mask {
+    unsigned char bits[MAUX_KSTAT_MASK_BYTES];
+    unsigned char count;        /* live slots (popcount of bits) */
+    unsigned char reserved;
+};
+
+int maux_kstat_mask(struct maux_kstat_mask *out);
+
+/* Is slot live in a snapshot? 0 if slot is out of range. A macro:
+ * top's scan tests 48 slots per refresh and a call per slot costs
+ * more than the bit test it wraps. */
+#define maux_kstat_live(m, slot) \
+    ((slot) < MAUX_PCB_MAX && \
+     ((((m)->bits[(slot) >> 3] >> ((slot) & 7)) & 1) != 0))
+
 #endif

@@ -36,11 +36,13 @@
 | 28 | **CCITT byte fold in C: `lss_crc_update`** | A2-1050 HOST mos-sim vs the bit loop (`scripts/bench-lsslot-crc.py`, real header extracted from git HEAD): **50.19–51.64%** fewer cycles at 64–576 B; object −100 B; CRCs identical. | `apps/maux/lsslot_core.h` (`lsslot -v` 256 B bus pages) | Same algebra as #22; keep the `volatile` pointer so ROM/slot reads stay ordered. |
 | 29 | **Omit proven-dead hosted subsystems from the direct kernel (0 stubs)** | A2-1081 HOST: flat **122 → 1,042 B free** (+920 B; `MAUXPLAY.SYSTEM` 34,670 → 33,750 B; tmpfs 118 → 1,038). `procdev.s` −813 B, `procbye.s` −107 B, KSEG −1,147 B. | Direct kernel: the hosted KSEG-file loader, post-cutover VFS wrappers, ProDOS case engine, the `bye` round-trip helpers, and the `cutseg.s`/`cutstage.s`/`kbye.s`/`byelaunch.s`/`procbye.s` cluster. | Before stubbing a dead entry, check whether its whole subsystem is unreachable in the direct build; delete its last referrers with it and keep the hosted tree untouched (direct-only patch). |
 | 30 | **Versioned LC bank-1 island + `B1_CALL` trampoline** | A2-1085 HOST: `procdev.s` −110 B (the `procmli2.s` cluster moves to a 119 B island at `$D000-$D077` in the free Apple bank 1); flat **1,042 → 1,088 B** free; a2boot's A2K1 image carries a version-2 `lcb1:` record. | Direct kernel: `os/maux/direct/bank1.s` (ca65) + `B1_CALL` (procdev.s) + the `kdisp.s` vectors; a2boot's versioned LC loader. | When a cold cluster has no IRQ-reachable callers and no LC-bank assumptions, give it a bank-1 island: a versioned loader record, a fixed vector table pinned by the gate, and a trampoline that restores the entry bank. |
+| 31 | **Batched annex state scan in the kernel cold segment (`KSTAT_MASK` op 2)** | A2-1103 HOST a2emu65: op 1 body **2,037 cyc/call** (48 = 97,786) vs op 2 **3,055 cyc once** (**96.9%** less kernel time). Matched mos-sim consumer scans + the measured bodies and a 250 cyc/syscall trap: gopherd `/status` 179,887 → 71,783 (**−60.1%**), httpd `/status` 111,797 → 3,567 (**−96.8%**), top scan 112,085 → 25,667 (**−77.1%**), outputs byte-identical. Flat 1,088 → 1,074 B free; KSEG 1,148 → 1,060 B free. | Direct kernel `src/kernel/kstmask.s` (KSEG) + `prockstat.s` op 2; SDK `maux_kstat_mask`; top/httpd/gopherd/sysmon/iotop/mem. | One 48-slot syscall beats 48 per-slot calls for whole-table scans: keep the caller-copy tail flat, mask the RAMRD window, mask IRQs around `KSEG_CALL`, and keep the per-slot loop as the pre-patch fallback. |
 
 ## Rejected / Dead-End Optimizations (Do Not Retry Without New Evidence)
 
 | Attempt | Why It Failed / Was Rejected | Task / Evidence |
 | :--- | :--- | :--- |
+| **Flat `K_STATE_SHD` column as the active-PID mask** | Rejected on inspection (not built): it has no clear on reap, so freed slots keep stale nonzero bits (a count-only popcount would overcount), and idle pid 0 is never RUNQ_PUSHed, so a live slot reads zero. The one-pass annex read in KSEG is authoritative. | A2-1103 (HOST; `check-direct-kstat-mask.py` fixtures) |
 | **`--netgw` `reply_window > 1` on 6551 SSC** | Even without ProDOS, MAME 6551 overruns 1 byte on contiguous bursts at `window=2/8`; keep `window=1` on serial and use native W5100/W5500 (`ksock_*`) for speed. | `A2-927` (EMU FAIL) |
 | **Millisecond-scale `SEI` masked Ethernet bursts with active SSC** | At 115,200 baud (86.8 µs/byte), masking IRQs for a 64 B burst (~1.09 ms) drops 12–13 serial bytes; use IRQ-enabled bounded windows with deferred task preemption instead. | `peer-review-2026-12-13.md` |
 | **Blind `-Oz` sub-2 KiB micro-tweaks** | Closed (`N17`): hard floor is ≥2 KiB (≥4 ProDOS blocks) or genuine `$BE00`/stack headroom protection; `-Oz` can also spill >255 B soft-stack frames (`A2-896`). | `OWNER.md`, `A2-896` |
@@ -239,6 +241,45 @@ Pipelined `--netgw` default: `-max-credit` defaults to 8
 (`sdk/maux/common/net.c`); `A2_NETGW_CREDITS` / `NET_REPLY_WINDOW`
 explicit overrides and the on-timeout fallback to a 1-byte window stay
 intact. HOST-only: loopback Go tests + `scripts/test-net-window.sh`.
+
+### A2-1103 batched process-table scan (`KSTAT_MASK` op 2) (HOST, agent-8)
+
+Every P4.8/P4.10 consumer learned which PCB slots are occupied by
+calling SYS_KSTAT op 1 up to 48 times per refresh. Op 2 answers it
+in one call: `KST_MASK_K`, a KSEG (LC bank 2) routine reached
+through `KSEG_CALL`, makes one ascending pass over the 48 annex
+PCB state bytes (aux bank 0, `$0800 + 16*pid + PCB_STATE`) and
+stages `{mask[6], count, 0}` in KST_OUT for the existing flat
+`KST_COPYOUT` (8 bytes). Bit `slot & 7` of byte `slot >> 3`; the
+count is its popcount. Op 0/1 are untouched and op 3+ still fails
+`ERR_INVAL`, so callers keep the per-slot loop as the pre-patch
+fallback (direct-only patch 0023; hosted pins byte-identical).
+
+Segment discipline (docs/KSEG.md): rule 2's RAMRD flip is the read
+mechanism (LC fetch is ALTZP-governed, not RAMRD-governed), the
+aux window runs under `php/sei/.../plp`, the accumulator and count
+live in ZP (ALTZP main), every KST_OUT store lands in main (RAMWRT
+stays main), the file has no `ds`, and the routine `rts`es out.
+The flat op-2 path masks IRQs around `KSEG_CALL`: the trampoline
+patches its own JSR operand and the fixture's interrupt sweep
+proved an unmasked call can be redirected (the first flat dispatch
+left IRQs on and the sweep failed at every offset).
+
+Measured (`scripts/check-direct-kstat-mask.py`, a2emu65, 41
+checks: six fixtures, op-1 equivalence, the op-3 tail and an IRQ
+sweep): op 1 body **2,037.2 cyc/call** (48 calls = 97,786) vs
+op 2 **3,055 cyc** -- **96.9%** less kernel time.
+`scripts/bench-kstat-batch.py` compiles the real consumer scans
+from base `7edffe7` and the tree under mos-sim (byte-identical
+outputs) and adds the measured bodies plus a 250 cyc/syscall trap:
+gopherd `/status` 179,887 → 71,783 (−60.1%), httpd `/status`
+111,797 → 3,567 (−96.8%), top scan 112,085 → 25,667 (−77.1%).
+Flat 1,088 → 1,074 B free (the op check and the masked
+trampoline); KSEG 1,148 → 1,060 B free; all other floors
+unchanged.
+
+`maux_kstat_live` stayed a macro: top tests 48 slots per refresh
+and a per-slot call costs more than the bit test it wraps.
 
 ## Maintenance Rule
 - Whenever a new task achieves a verified **≥15% cycle/latency win, ≥2× throughput win, or material stack/headroom win**, add a one-line row to the Proven table (with task ID and measured delta).

@@ -89,15 +89,22 @@ static void put_status(struct gout *g)
 {
     struct maux_kstat_sys k;
     struct maux_kstat_proc p;
+    struct maux_kstat_mask m;
     unsigned slot, procs = 0;
 
     memset(&k, 0, sizeof k);
     (void)maux_kstat_sys(&k);
-    for (slot = 0; slot < MAUX_PCB_MAX; slot++) {
-        if (maux_kstat_proc((unsigned char)slot, &p) != 0)
-            break;
-        if (p.state != MAUX_PCB_UNUSED)
-            procs++;
+    /* A2-1103: one op-2 scan answers what 48 op-1 calls did; keep
+     * the per-slot scan for kernels without the op. */
+    if (maux_kstat_mask(&m) == 0) {
+        procs = m.count;
+    } else {
+        for (slot = 0; slot < MAUX_PCB_MAX; slot++) {
+            if (maux_kstat_proc((unsigned char)slot, &p) != 0)
+                break;
+            if (p.state != MAUX_PCB_UNUSED)
+                procs++;
+        }
     }
     go_s(g, "Apple IIe (maux) gopherd status\r\n\r\n");
     go_s(g, "uptime      "); go_u(g, k.ticks / 60UL); go_s(g, " s"); go_nl(g);

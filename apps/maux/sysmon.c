@@ -28,8 +28,14 @@
 static int nprocs(void)
 {
     struct maux_kstat_proc p;
+    struct maux_kstat_mask m;
     unsigned char slot;
     int n = 0;
+
+    /* A2-1103: one op-2 scan answers what 48 op-1 calls did; keep
+     * the per-slot scan for kernels without the op. */
+    if (maux_kstat_mask(&m) == 0)
+        return m.count;
     for (slot = 0; slot < MAUX_PCB_MAX; slot++) {
         if (maux_kstat_proc(slot, &p) != 0)
             break;              /* slot table exhausted */
