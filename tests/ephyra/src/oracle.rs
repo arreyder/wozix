@@ -120,3 +120,34 @@ pub fn assert_diff_case(case: &crate::case::DiffCase, mutate: bool) {
     require(r.checks.cc65, "diff:slip_crc16_cc65", "cc65 slip_crc16 != host CCITT-FALSE");
     require(r.checks.ppp_asm, "diff:ppp_fcs16_asm", "asm ppp_fcs16 != host reflected FCS");
 }
+
+/// FD/proc sequence oracle (A2-1094): per-op result/err/bank signatures
+/// in sequence order, then final columns.
+pub fn assert_proc_case(case: &crate::case::ProcCase, mutate: bool) {
+    let r = crate::proc::run_proc(case, mutate).expect("a2emu65 proc driver run");
+    let mut model = case.clone();
+    for (i, op) in case.ops.iter().enumerate() {
+        let got = r.op_results[i];
+        let want_bank = if op.bank2 { 0x80 } else { 0x00 };
+        require(got[2] == want_bank, "proc:bank_restore", "B1_CALL did not restore entry bank");
+        if let Some((wr, we)) = model.apply(op) {
+            match op.kind {
+                crate::case::OpKind::Fdstat => {
+                    require(got[0] == wr, "proc:fdstat_result", "b1_fdstat result mismatch");
+                    require(got[1] == we, "proc:fdstat_err", "b1_fdstat err mismatch");
+                }
+                crate::case::OpKind::Dup2 => {
+                    require(got[0] == wr, "proc:dup2_result", "b1_dup2 result mismatch");
+                    require(got[1] == we, "proc:dup2_err", "b1_dup2 err mismatch");
+                }
+                crate::case::OpKind::Dup2Set => {}
+            }
+        }
+    }
+    require(r.checks.fd_cols_ok, "proc:fd_cols", "final FD columns != model");
+    require(
+        r.status_line.starts_with("HALT="),
+        "proc:driver_halt",
+        "a2emu65 did not halt at the halt pc",
+    );
+}

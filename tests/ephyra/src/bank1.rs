@@ -137,7 +137,7 @@ impl Bank1Symbols {
     }
 }
 
-fn bank1_symbols(arts: &Bank1Artifacts) -> Result<Bank1Symbols, String> {
+pub(crate) fn bank1_symbols(arts: &Bank1Artifacts) -> Result<Bank1Symbols, String> {
     static CACHE: OnceLock<Result<Bank1Symbols, String>> = OnceLock::new();
     CACHE
         .get_or_init(|| {

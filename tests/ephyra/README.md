@@ -1,4 +1,4 @@
-# tests/ephyra — ROCK-P1a/P1b/P2a adapter (opt-in, HOST-only)
+# tests/ephyra — ROCK-P1a/P1b/P2a/P2b adapter (opt-in, HOST-only)
 
 Isolated Ephyra workspace driving the deterministic `a2emu65` simulator over
 COPYIN/COPYOUT + LSEG2/LC-bank cases. This directory is **not** referenced by
@@ -38,6 +38,8 @@ CARGO_BUILD_JOBS=6 cargo run -- b1case <b1case.json> [--mutate]  # Bank-1 B1_CAL
 CARGO_BUILD_JOBS=6 cargo run -- b1replay <b1case.json> [--mutate] # two identical Bank-1 runs or exit 1
 CARGO_BUILD_JOBS=6 cargo run -- diffcase <diffcase.json> [--mutate]  # {"data":[...]} differential CRC case (A2-1093)
 CARGO_BUILD_JOBS=6 cargo run -- diffreplay <diffcase.json> [--mutate] # two identical differential runs or exit 1
+CARGO_BUILD_JOBS=6 cargo run -- proccase <proccase.json> [--mutate]  # #10 FD sequence case (A2-1094)
+CARGO_BUILD_JOBS=6 cargo run -- propreplay <proccase.json> [--mutate] # two identical FD sequence runs or exit 1
 ```
 
 Run `cargo test` under a hard memory cap, e.g. `ulimit -v 4194304`
@@ -82,3 +84,16 @@ Knobs: `A2E_TIMEOUT_MS` (per-case driver timeout, default 2000), `A2_ROOT`
   Mutation control flips the fold shift (`<< 5` → `<< 4`) in a temp copy
   of `slip_crc.c`; it must fail `diff:slip_crc16_llvm_c` only, shrink to
   ≤2 bytes, replay byte-identically (all CRCs), and pass unmutated.
+- FD/proc slice (`tests/proc_slice.rs`, ROCK-P2b `#10`): generated
+  `PRC_FDSTAT`/`PRC_DUP2` op sequences (either B1_CALL entry bank)
+  against the Bank-1 island in the built a2-1085 kernel, checked
+  against a Rust model of the interleaved Aux-Bank-0 FD columns
+  (`$B400 + (fd>=4)*$100 + (fd&3)*$40`, pid 0) and per-op
+  RESULT/ERR/bank-restore captures. Parm stores go through page-1
+  RAMWRT helpers (stores are RAMWRT-governed, reads RAMRD). `PRC_DUP2_SET`
+  is not generated: its column placement goes through $D7-sign page
+  selection that does not match a clean model (probed); the fd0
+  device-byte case stays covered by the bank1 fixture. Mutation
+  control clobbers `B1_CALL`'s bank-2 restore in a temp kernel copy;
+  it must fail `proc:bank_restore` only, shrink to one bank2 op,
+  replay byte-identically, and pass unmutated.

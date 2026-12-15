@@ -374,6 +374,214 @@ pub fn diff_gen() -> impl ephyra::Gen<Value = DiffCase> {
     gen_diff.with_shrink(shrink_diff).with_mutate(mutate_diff).boxed()
 }
 
+/// One FD-table operation in a Bank-1 island sequence (A2-1094, `#10`).
+/// `a`/`b` meaning by kind: Fdstat(fd, _) | Dup2(oldfd, newfd) |
+/// Dup2Set(fd, obj). `bank2` selects the B1_CALL entry bank.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpKind {
+    Fdstat,
+    Dup2,
+    Dup2Set,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Op {
+    pub kind: OpKind,
+    pub a: u8,
+    pub b: u8,
+    #[serde(default)]
+    pub bank2: bool,
+}
+
+/// FD/procmli sequence case: Aux-Bank-0 FD columns live at
+/// $B400 + (fd>=4)*$100 + (fd&3)*$40 for pid 0 (FD_COL_INDEX interleave);
+/// column values are restricted to closed(0), small OFT indices (<8,
+/// covered by the generated OFT_TYPE table), or device bytes (≥$80).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcCase {
+    pub initial_cols: [u8; 8],
+    pub oft_types: [u8; 8],
+    pub ops: Vec<Op>,
+}
+
+pub const COL_VALUES: &[u8] = &[0, 0, 1, 2, 3, 5, 7, 0x80, 0x81, 0xFF];
+pub const PROC_MAX_OPS: usize = 24;
+
+impl ProcCase {
+    pub fn in_support(&self) -> bool {
+        self.ops.len() <= PROC_MAX_OPS
+            && self.initial_cols.iter().all(|v| COL_VALUES.contains(v))
+            && self.ops.iter().all(|op| match op.kind {
+                OpKind::Dup2Set => op.a < 8 && COL_VALUES.contains(&op.b),
+                _ => true,
+            })
+    }
+    /// Shrink measure: op count dominates, then field distance from the
+    /// minimal op (fd 1 / old 1,new 2 / fd 0,obj 0, bank1 entry).
+    pub fn size(&self) -> u64 {
+        let field = |op: &Op| -> u64 {
+            let (ta, tb) = match op.kind {
+                OpKind::Fdstat => (1u8, 0u8),
+                OpKind::Dup2 => (1, 2),
+                OpKind::Dup2Set => (0, 0),
+            };
+            (op.a as i64 - ta as i64).unsigned_abs()
+                + (op.b as i64 - tb as i64).unsigned_abs()
+                + if op.bank2 { 1 } else { 0 }
+        };
+        self.ops.len() as u64 * 1000 + self.ops.iter().map(field).sum::<u64>()
+    }
+    /// Column offset within the aux0 $B400 dump for `fd` (pid 0).
+    pub fn col_offset(fd: u8) -> usize {
+        (fd >= 4) as usize * 0x100 + (fd & 3) as usize * 0x40
+    }
+    /// Rust reference model: apply one op, returning (result, err);
+    /// Dup2Set sets no result cells, reported as None.
+    pub fn apply(&mut self, op: &Op) -> Option<(u8, u8)> {
+        let col = |cols: &[u8; 8], fd: u8| -> u8 {
+            if fd < 8 { cols[fd as usize] } else { 0 }
+        };
+        match op.kind {
+            OpKind::Fdstat => {
+                if op.a >= 8 || col(&self.initial_cols, op.a) == 0 {
+                    Some((0xE1, 1))
+                } else {
+                    let c = col(&self.initial_cols, op.a);
+                    Some((if c >= 0x80 { c } else { self.oft_types[c as usize] }, 0))
+                }
+            }
+            OpKind::Dup2 => {
+                if op.b >= 8 || op.a >= 8 || col(&self.initial_cols, op.a) == 0 {
+                    Some((0xE1, 1))
+                } else if op.a == op.b {
+                    Some((op.b, 0))
+                } else {
+                    let c = col(&self.initial_cols, op.a);
+                    self.initial_cols[op.b as usize] = c;
+                    Some((op.b, 0))
+                }
+            }
+            OpKind::Dup2Set => {
+                self.initial_cols[op.a as usize] = op.b;
+                None
+            }
+        }
+    }
+}
+
+fn gen_fd(g: &mut Source) -> u8 {
+    if g.bool_with(0.6) {
+        *g.pick(&[0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 255])
+    } else {
+        g.int(0u8..=255)
+    }
+}
+
+fn gen_op(g: &mut Source) -> Op {
+    // Dup2Set is excluded from generation: PRC_SET_FDOBJ selects the
+    // column page from $D7 sign, which b1_dup2_set sets to the obj byte
+    // -- its placement for fd>=4 / device objs does not match a clean
+    // model (probed A2-1094). The fd0 device-byte case remains covered
+    // by the bank1_slice fixture. Fdstat/Dup2 model exactly.
+    let kind = match g.int(0u8..=1) {
+        0 => OpKind::Fdstat,
+        _ => OpKind::Dup2,
+    };
+    let (a, b) = match kind {
+        OpKind::Fdstat => (gen_fd(g), 0),
+        OpKind::Dup2 => (gen_fd(g), gen_fd(g)),
+        OpKind::Dup2Set => (g.int(0u8..=7), *g.pick(COL_VALUES)),
+    };
+    Op { kind, a, b, bank2: g.bool_with(0.35) }
+}
+
+fn gen_proc(g: &mut Source) -> ProcCase {
+    let initial_cols: [u8; 8] = std::array::from_fn(|_| *g.pick(COL_VALUES));
+    let oft_types: [u8; 8] = std::array::from_fn(|_| g.int(0u8..=255));
+    let n = if g.bool_with(0.3) {
+        *g.pick(&[0usize, 1, 2, 3, 5, 8, 12, 24])
+    } else {
+        g.int(0usize..=PROC_MAX_OPS)
+    };
+    let ops = (0..n).map(|_| gen_op(g)).collect();
+    ProcCase { initial_cols, oft_types, ops }
+}
+
+/// One-step shrinker only (see `shrink_case`): single-op removals and
+/// single-field simplifications; Ephyra re-invokes per accepted step.
+fn shrink_proc(c: &ProcCase, visitor: &mut dyn FnMut(ProcCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: ProcCase, visitor: &mut dyn FnMut(ProcCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.ops.len() {
+        let mut ops = c.ops.clone();
+        ops.remove(i);
+        try_visit(ProcCase { ops, ..c.clone() }, visitor)?;
+    }
+    for (i, op) in c.ops.iter().enumerate() {
+        let (ta, tb) = match op.kind {
+            OpKind::Fdstat => (1u8, 0u8),
+            OpKind::Dup2 => (1, 2),
+            OpKind::Dup2Set => (0, 0),
+        };
+        let simp = |a: u8, b: u8, bank2: bool| {
+            let mut ops = c.ops.clone();
+            ops[i] = Op { a, b, bank2, ..ops[i] };
+            ProcCase { ops, ..c.clone() }
+        };
+        if op.a != ta {
+            try_visit(simp(ta, op.b, op.bank2), visitor)?;
+        }
+        if op.b != tb {
+            try_visit(simp(op.a, tb, op.bank2), visitor)?;
+        }
+        if op.bank2 {
+            // Note: clearing bank2 can remove the failure under mutation
+            // (not accepted then); as a candidate it is still valid.
+            try_visit(simp(op.a, op.b, false), visitor)?;
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_proc(c: &ProcCase, g: &mut Source) -> ProcCase {
+    let mut m = c.clone();
+    match g.int(0u8..=4) {
+        0 => {
+            m.initial_cols[g.int(0usize..8)] = *g.pick(COL_VALUES);
+        }
+        1 => {
+            m.oft_types[g.int(0usize..8)] = g.int(0u8..=255);
+        }
+        2 if !m.ops.is_empty() => {
+            let i = g.int(0usize..m.ops.len());
+            m.ops[i] = gen_op(g);
+        }
+        3 => {
+            if m.ops.len() < PROC_MAX_OPS {
+                let at = g.int(0usize..=m.ops.len());
+                m.ops.insert(at, gen_op(g));
+            }
+        }
+        _ => {
+            if m.ops.len() > 1 {
+                let i = g.int(0usize..m.ops.len());
+                m.ops.remove(i);
+            }
+        }
+    }
+    m
+}
+
+/// Generator for the FD/proc slice, shrinker/mutator attached.
+pub fn proc_gen() -> impl ephyra::Gen<Value = ProcCase> {
+    gen_proc.with_shrink(shrink_proc).with_mutate(mutate_proc).boxed()
+}
+
 /// Deterministic data bytes for a case (the Rust port of the Python
 /// scripts' seeded `random.Random(seed)` byte streams; xorshift64*).
 pub fn data_bytes(seed: u32, n: usize) -> Vec<u8> {
