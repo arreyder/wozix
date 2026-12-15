@@ -69,7 +69,9 @@ for i, (asm, _, _) in enumerate(steps):
     if i == len(steps) - 1:
         src += ['   lda $%04X' % DATA, '   sta RES+32']
 # TX polling may have cleared IRQ before the receiver was drained.
-# Supply RDRF without bit 7 and verify enqueue across an 8-bit wrap.
+# Supply RDRF without bit 7 and verify enqueue across an 8-bit wrap:
+# the sampler takes the byte RDRF holds and the one in flight (A2-1141),
+# and a later sample with RDRF clear must not queue again.
 src += ['   stz SER_BYTES', '   lda #$FF', '   sta SER_WRP',
         '   lda #$18', '   sta $C0A9', '   jsr SER_SAMPLE',
         '   sta RES+33', '   lda SER_BYTES', '   sta RES+34',
@@ -116,8 +118,9 @@ for i, (_, want, what) in enumerate(steps):
 ok = res[32] == ord('Z')
 bad += not ok
 print('  %s the held byte was still transmitted' % ('ok ' if ok else 'BAD'))
-ok = res[33:37] == bytes([0x18, 1, 0, 1])
+ok = res[33:37] == bytes([0x18, 2, 1, 2])
 bad += not ok
-print('  %s TX poll preserves TDRE and queues RDRF once across ring wrap' % ('ok ' if ok else 'BAD'))
+print('  %s TX poll preserves TDRE and queues the byte and the one in flight across ring wrap'
+      % ('ok ' if ok else 'BAD'))
 print('check-direct-serial: ' + ('FAIL' if bad else 'PASS'))
 sys.exit(1 if bad else 0)
