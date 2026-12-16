@@ -14,12 +14,13 @@
  * --force. Unit 1 (the usual A/B slot of the boot drive) is refused
  * whenever it is the root unit, which is exactly the live-`/` case.
  *
- * Known transport limits of the current ksock/W5100 driver (see report):
- * the driver moves at most 512 bytes a call and its UDP mailbox accepts
- * datagrams up to 255 bytes of payload, and ksock UDP replies go to the
- * fixed peer given at open. START/FINISH frames fit; a full 1024-byte
- * DATA datagram from a2flash.py does not transit ksock UDP until the
- * driver cap is raised. The core handles full-size frames unchanged.
+ * Transport (A2-1296 follow-up, in this tree): w5100.drv moves one whole
+ * UDP datagram up to 2048 bytes, so a full 1024-byte DATA frame (1034 on
+ * the wire) transits ksock UDP, and a read points the socket's destination
+ * at the datagram's sender, so ACKs reply to a2flash.py's ephemeral
+ * source port. --peer is the destination before the first datagram is
+ * learned. The chip's 2 KiB socket ring bounds queued datagrams: the
+ * host's retries cover a momentarily full ring, as with a2flash.s.
  */
 #include <errno.h>
 #include <fcntl.h>

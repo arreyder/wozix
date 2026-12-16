@@ -15,7 +15,10 @@ R_REFUSED = 7                   ; a receive that stays pending: too big for the 
         .include "sock.inc"
 
 SK_SOCKETS = 4
-SK_CAP     = 512                ; bytes one call moves: bounds time to the next syscall exit
+SK_CAP     = 512                ; TCP bytes one call moves: bounds time to the next syscall exit
+SK_UDP_CAP = 2048               ; UDP datagram bytes one call moves: a datagram goes whole.
+                                ; The chip's 2 KiB socket ring bounds what can be queued;
+                                ; a2flash DATA (1034) fits a drained ring (A2-1296).
 
 SKF_WASUP = $01                 ; the socket has been connected
 SKF_PEND  = $02                 ; a SEND is not yet acknowledged
@@ -1224,7 +1227,9 @@ sk_stat:
 @out:   rts
 
 ; The caller's buffer, SK_LEN bytes, must lie in $0200..$BFFF; sk_want = the lesser of
-; SK_LEN and SK_CAP. Carry set: it does not.
+; SK_LEN and the cap for this socket's protocol (SK_CAP TCP, SK_UDP_CAP UDP:
+; a UDP write must move its whole datagram or it is refused as EINVAL).
+; Carry set: it does not.
 sk_checkbuf:
         lda SK_BUF+1
         cmp #2
@@ -1247,15 +1252,27 @@ sk_checkbuf:
         sta sk_want
         lda SK_LEN+1
         sta sk_want+1
-        cmp #>SK_CAP
+        ldx sk_n
+        lda sk_proto,x
+        cmp #2
+        beq @udpcap
+        lda #<SK_CAP
+        ldy #>SK_CAP
+        bra @capset
+@udpcap: lda #<SK_UDP_CAP
+        ldy #>SK_UDP_CAP
+@capset: sta needlo
+        sty needhi
+        lda sk_want+1
+        cmp needhi
         bcc @done
         bne @cap
         lda sk_want
-        cmp #<SK_CAP
+        cmp needlo
         bcc @done
-@cap:   lda #<SK_CAP
+@cap:   lda needlo
         sta sk_want
-        lda #>SK_CAP
+        lda needhi
         sta sk_want+1
 @done:  clc
         rts
@@ -1338,7 +1355,7 @@ sk_read:
         beq @udp
         jsr sk_min              ; TCP: what is there, up to what was asked
         jsr sk_fill
-        bra @commit
+        jmp @commit
 @udp:   lda #8                  ; the datagram: IP(4), port(2), length(2), data
         sta cnt
         lda dst
@@ -1354,6 +1371,18 @@ sk_read:
         sta dst+1
         pla
         sta dst
+        ; point this socket's destination at the sender (peer+0..5 = IP,
+        ; port, as on the wire) so the next write replies to it, not only
+        ; to the peer given at open (A2-1296). The chip keeps it per socket.
+        lda #$0C                ; Sn_DIPR
+        jsr sockaddr
+        jsr address
+        ldy #0
+@peerputs: lda peer,y
+        jsr put_dat
+        iny
+        cpy #6
+        bne @peerputs
         lda peer+6
         sta hi1
         lda peer+7

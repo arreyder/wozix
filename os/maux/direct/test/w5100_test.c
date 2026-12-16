@@ -435,6 +435,86 @@ static void extra_tests(void) {
     checkf(send_ar<=40 && recv_ar<=40, "the address registers are not rewritten per byte (%u, %u)", send_ar, recv_ar);
 }
 
+/* ---- A2-1296: kernel-socket (sk_*) UDP at a2flash DATA size ----
+ * Drives the $E0FE hook directly: a 1034-byte datagram (a2flash.py DATA)
+ * must move whole (SK_UDP_CAP), and a write after a read must be
+ * addressed to the datagram's sender, not only to the peer from open. */
+static bool callx(uint16_t addr, uint8_t op, uint8_t x) {
+    uint8_t stub[] = {0xA2,0xF0,0x9A, 0x58, 0xD8, 0xA2,x, 0xA9,op,0x20,(uint8_t)addr,(uint8_t)(addr>>8),
+                      0x4C,0x20,0x03};
+    unsigned ticks=0;
+    memcpy(ram+0x400,"\x48\xDA\x5A\xE6\x70\xA5\x48\x48\xA9\x55\x85\x48\x48\xA9\x92\x85\x48\x7A\xFA\x68\x40",20);
+    ram[0xFFFE]=0; ram[0xFFFF]=4; ram[0x70]=0;
+    memcpy(ram+0x300,stub,sizeof stub);
+    vrEmu6502Reset(cpu);
+    for (int i=0;i<8;i++) vrEmu6502Tick(cpu);
+    vrEmu6502SetPC(cpu,0x300);
+    while (vrEmu6502GetPC(cpu)!=0x320 && ticks++<2000000) {
+        *vrEmu6502Int(cpu)=IntCleared;
+        vrEmu6502Tick(cpu);
+    }
+    check(ticks<2000000,"sk: bounded driver call");
+    check(vrEmu6502GetStackPointer(cpu)==0xF0,"sk: stack restored");
+    return !(vrEmu6502GetStatus(cpu)&FlagC);
+}
+static void sk_pb(uint16_t buf, unsigned len) {
+    memset(ram+0xE0E0,0,14);
+    ram[0xE0E0]=(uint8_t)buf; ram[0xE0E1]=(uint8_t)(buf>>8);
+    ram[0xE0E3]=(uint8_t)len; ram[0xE0E4]=(uint8_t)(len>>8);
+}
+static unsigned sk_len(void) { return ram[0xE0E3]|ram[0xE0E4]<<8; }
+static void sk_udp_tests(void) {
+    static uint8_t big2[1034];
+    reset_chip(); card_slot=3; inject_at=0; contend=false; hold_command=0;
+    check(call(g_init,0,false),"sk: init");
+    uint16_t hook=(uint16_t)(ram[0xE0FE]|ram[0xE0FF]<<8);
+    check(hook!=0,"sk: socket hook installed by init");
+    memset(ram+0xE0E0,0,14);
+    ram[0xE0E5]=0x19; ram[0xE0E6]=0x64;                    /* local port 6500 */
+    memcpy(ram+0xE0E7,"\x0a\x2a\x00\x63",4);               /* open peer 10.42.0.99 */
+    ram[0xE0EB]=0x19; ram[0xE0EC]=0x64;                    /* peer port 6500 */
+    ram[0xE0ED]=2;                                        /* UDP */
+    bool ok=callx(hook,1,0);
+    int h=vrEmu6502GetAcc(cpu);
+    check(ok && h==0,"sk: UDP open picks socket 0");
+    check(!memcmp(chip+0x40C,"\x0a\x2a\x00\x63\x19\x64",6),"sk: destination is the open peer at first");
+
+    for (unsigned i=0;i<sizeof big2;i++) big2[i]=(uint8_t)(i*7+(i>>8));
+    place(0x700);                                         /* RX ring near its wrap */
+    { const uint8_t hdr[8]={10,44,0,9,0xBE,0xEF,(uint8_t)(1034>>8),(uint8_t)1034};
+      inject_raw(hdr,8); }
+    inject_raw(big2,sizeof big2);
+    memset(ram+0x3000,0,1200);
+    sk_pb(0x3000,1034);
+    ok=callx(hook,2,(uint8_t)h);
+    checkf(ok && sk_len()==1034 && !memcmp(ram+0x3000,big2,1034),
+          "sk: 1034-byte UDP datagram read whole (%u moved)", sk_len());
+    check(word(0x428)==(uint16_t)(0x700+8+1034),"sk: RX_RD past the whole datagram");
+    check(!memcmp(chip+0x40C,"\x0a\x2c\x00\x09\xbe\xef",6),
+          "sk: destination now the sender 203.0.113.9:48879");
+
+    for (unsigned i=0;i<sizeof big2;i++) ram[0x2000+i]=(uint8_t)(i*3+(i>>8)+1);
+    place(0x700);                                         /* place() keeps the regs */
+    sk_pb(0x2000,1034);
+    ok=callx(hook,3,(uint8_t)h);
+    checkf(ok && sk_len()==1034,"sk: 1034-byte UDP datagram written whole (%u moved)", sk_len());
+    { unsigned bad=0;
+      for (unsigned i=0;i<1034;i++)
+          if (chip[0x4000+((0x700+i)&2047)]!=(uint8_t)(i*3+(i>>8)+1)) bad++;
+      checkf(bad==0,"sk: TX ring holds the datagram across the wrap (%u bad)", bad); }
+    check(!memcmp(chip+0x40C,"\x0a\x2c\x00\x09\xbe\xef",6),"sk: reply still addressed to the sender");
+
+    sk_pb(0x2000,2049);
+    check(!callx(hook,3,(uint8_t)h),"sk: 2049-byte UDP write refused whole");
+    place(0x100); inject_udp(big2,100);
+    sk_pb(0x3000,10);
+    ok=callx(hook,2,(uint8_t)h);
+    check(ok && sk_len()==10 && !memcmp(ram+0x3000,big2,10),"sk: short UDP read truncates");
+    sk_pb(0x3000,10);
+    check(!callx(hook,2,(uint8_t)h),"sk: rest of a truncated datagram is dropped");
+    check(callx(hook,4,(uint8_t)h),"sk: close");
+}
+
 int main(int argc, char **argv) {
     FILE *f; size_t n; uint16_t init, entry, mb;
     static const uint8_t profile[]={10,42,0,1,255,255,255,0,2,0xA2,0x2E,0x19,0x83,1,10,42,0,2};
@@ -525,6 +605,7 @@ int main(int argc, char **argv) {
     }
     streams();
     extra_tests();
+    sk_udp_tests();
     check(c3_access==0 && bad_io==0,"slot 3 ROM never touched");
     check(max_masked<100,"no long interrupt-masked transfer");
     printf("w5100: %d checks, %d failed; max simulated masked cycles %u\n",checks,failures,max_masked);

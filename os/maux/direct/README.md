@@ -840,8 +840,9 @@ and cleans up (`0015`, `src/kernel/lseg2.s`).
 - Four sockets (the chip's). `open` does not wait for the connection: `poll`
   for `POLLOUT`, or write. A refused or timed-out connection is `EIO`;
   `ksock_status` says which.
-- A call moves at most 512 bytes, about 11 ms with interrupts off. A UDP write
-  is one datagram of up to 512 bytes; a longer one received is cut.
+- A call moves at most 512 bytes (TCP), about 11 ms with interrupts off. A UDP write
+  is one datagram of up to 2048 bytes with `w5100.drv` (A2-1296); a longer one received
+  is cut, and a write after a read replies to the datagram's sender.
 - A blocking call retries on a timer (1 to 16 ticks, doubling while nothing
   happens). It needs a tick source (Mockingboard or mouse card). No interrupt
   handler touches the chip.

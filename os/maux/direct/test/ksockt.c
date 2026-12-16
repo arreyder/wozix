@@ -196,11 +196,18 @@ static void t_udp(void)
     ok(n == 50 && !memcmp(buf, buf + 1000, 50), "udp truncates");
     n = read(fd, buf + 1000, 500);
     ok(n == 30 && !memcmp(buf + 200, buf + 1000, 30), "udp next datagram");
+    /* A2-1296: a datagram goes whole up to the driver's UDP cap (2048:
+     * a2flash DATA is 1034); past it, refused whole. */
+    n = write(fd, buf, 1034);
+    ok(n == 1034, "udp 1034 send");
+    memset(buf + 1500, 0, 200);
+    n = read(fd, buf + 1500, 1200);
+    ok(n == 1034 && !memcmp(buf, buf + 1500, 1034), "udp 1034 echo whole");
+    n = write(fd, buf, 2049);
+    ok(n == -1 && errno == EINVAL, "udp too long");
     nonblock(fd, 1);
     n = read(fd, buf + 1000, 500);
     ok(n == -1 && errno == EAGAIN, "udp EAGAIN");
-    n = write(fd, buf, 600);
-    ok(n == -1 && errno == EINVAL, "udp too long");
     close(fd);
 }
 

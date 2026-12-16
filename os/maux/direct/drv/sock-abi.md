@@ -60,7 +60,11 @@ With no driver the kernel answers `$2F` (`ENODEV`).
 - The buffer must lie in `$0200-$BFFF`. Copy straight into the caller's bank:
   bank in `$C073`, `80STORE` off, `RAMWRT` or `RAMRD` auxiliary only around the
   copy. Code and variables stay in the Language Card, which neither moves.
-- Bound a call. `w5100.drv` moves at most 512 bytes. It keeps exclusive
+- Bound a call. `w5100.drv` moves at most 512 bytes for TCP, and one whole
+  UDP datagram up to 2048 bytes (A2-1296: a2flash DATA is 1034; the chip's
+  2 KiB socket ring bounds what can be queued). A UDP read points the
+  socket's destination registers at the datagram's sender, so a write
+  replies to whoever sent last, not only to the peer given at open. It keeps exclusive
   ownership of its indirect pointer and scratch across each call. IRQs run
   during the copy through the Main IRQ path, which defers task switches and
   restores the active bank and mapping. The socket and diagnostic entries

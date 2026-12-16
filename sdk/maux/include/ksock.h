@@ -4,8 +4,11 @@
  *
  * ksock_open() returns a descriptor for read(), write(), close() and poll(). It does not
  * wait for a TCP connection: poll() for POLLOUT, or just write, which waits. read() returns
- * what has arrived, up to 512 bytes a call; 0 = the peer closed. A UDP write is one datagram
- * (512 bytes at most), a read takes one and drops what does not fit. O_NONBLOCK works. The
+ * what has arrived, up to 512 bytes a call for TCP (one whole datagram for UDP, up to
+ * 2048 bytes with the W5100 driver); 0 = the peer closed. A UDP write is one datagram
+ * (2048 bytes at most with that driver, refused whole past it), a read takes one and
+ * drops what does not fit, and a write after a read replies to the datagram's sender.
+ * O_NONBLOCK works. The
  * descriptor closes with the process, and a TCP connection with it gets its FIN.
  *
  * ksock_listen() returns a listening descriptor: poll() reports POLLIN when a connection
