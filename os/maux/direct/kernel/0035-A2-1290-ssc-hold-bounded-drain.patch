@@ -1,0 +1,75 @@
+From 7f7df62d709b63f49211309350c1ed69c96ffb5f Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Wed, 16 Dec 2026 08:10:22 -0600
+Subject: [PATCH] Direct kernel: enable, drain, then hold -- never stop the
+ 6551 mid-byte (A2-1290)
+
+COMMAND $01 (RTS high) also stops our own transmitter on this card, so
+a hold with a byte in the data register wedges TDRE forever (the next
+SER_TXBYTE spins in SER_TXWAIT; the netgw client loses its HELLO retry
+and httpd never listens).  A naive TDRE wait hangs instead: an
+already-stopped card reads TDRE low by design, and SER_POLL's per-tick
+xoff path spun there (sim --ssc-tap: cmd=01 at pc=8F6x for 20M+
+cycles).
+
+SER_HOLD now enables the transmitter ($09) first -- making TDRE
+meaningful -- polls STATUS with SER_SAMPLE (which soaks the receiver)
+for at most 64 looks (two character times at the slowest rate), and
+only then writes $01.  Bounded, no cross-segment call from the base
+kernel (SER_PART jmped wild: pc=0000), no new state byte, and no
+$01 can ever abort a byte.  SER_READ also releases the hold before
+NB_BLCK so a reply cannot be paused behind our own gate.
+---
+ src/kernel/ser.s | 28 ++++++++++++++++++++++++++--
+ 1 file changed, 26 insertions(+), 2 deletions(-)
+
+diff --git a/src/kernel/ser.s b/src/kernel/ser.s
+index 3dcfd06..142aac6 100644
+--- a/src/kernel/ser.s
++++ b/src/kernel/ser.s
+@@ -245,7 +245,12 @@ SER_READ
+ :want       jsr   KSEG_CALL          ;A2-960: looks first
+             da    SERI_POLL
+             bne   :havedata
+-            lda   #SER_RD_CHAN
++            lda   SER_HELD          ;A2-1290: about to wait for the
++            beq   :block            ;peer -- drop the RTS hold first,
++            jsr   SER_FREE          ;or the reply it owes us stays
++                                    ;paused at the far end and the
++                                    ;wake never comes.
++:block      lda   #SER_RD_CHAN
+             jmp   NB_BLCK
+ :havedata   jsr   PPP_REQ_LIMIT     ;P_COUNT = min(request,255)
+             lda   SER_BYTES
+@@ -308,8 +313,27 @@ SER_READ
+ *-- syscall and timer doors hold it across masked work, including MLI.
+ SER_CMD_ON  equ   $09      ;DTR, RX IRQ on, TX IRQ off, RTS low
+ SER_CMD_OFF equ   $01      ;the same with RTS high: stop sending
+-SER_HOLD    lda   #1
++SER_HOLD    lda   #SER_CMD_ON       ;A2-1290: COMMAND $01 (RTS high)
++            jsr   SER_CMD           ;also stops our transmitter, so a
++                                    ;hold with a byte in flight wedges
++                                    ;TDRE forever (the next SER_TXBYTE
++                                    ;spins in SER_TXWAIT).  Enable the
++                                    ;transmitter first -- an already
++                                    ;stopped card reads TDRE low by
++                                    ;design -- then drain what is in
++                                    ;the data register, bounded, and
++                                    ;only then raise RTS.
++            lda   #64               ;bounded: >2 character times at
++            sta   SER_SPANS         ;the slowest rate (lseg2 span
++                                    ;scratch, free here)
++:hwait      jsr   SER_SAMPLE        ;reads STATUS and takes RX
++            and   #SER_TDRE
++            bne   :stop             ;data register empty: safe to hold
++            dec   SER_SPANS
++            bne   :hwait
++:stop       lda   #1
+             sta   SER_HELD
++            lda   #SER_CMD_OFF
+             bra   SER_CMD
+ SER_FREE    stz   SER_HELD
+             lda   #SER_CMD_ON
+-- 
+2.53.0
+
