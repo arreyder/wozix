@@ -7,6 +7,9 @@ import re
 import sys
 
 NAMES = ['K_CURPID', 'K_UID_LO', 'K_UID_HI', 'K_GID', 'K_CURBANK', 'K_NOSWITCH', 'COPYOUT_ENTRY', 'INSTALL_COPY',
+         # A2-1294: dv_reboot's final jump target ($FFFC, or K_BYE_CHAIN
+         # when `bye -u N` asked for a SmartPort unit -- src/kernel/byeunit.s)
+         'K_BYE_FINISH',
          'TTY_PUT_BYTE', 'MAIN_IRQ_SHIM', 'INIT_RC', 'SER_GATE', 'SER_UNGATE',
          'SER_PRESENT', 'SER_BASELO', 'PT_HOLD', 'PT_N80', 'PT_F40',
          'K_TIMER_MODE', 'K_TIMER_FORCE', 'SHBIN_PTH_TXT', 'TMR_QUIESCE', 'PML_RDBLK_PRM', 'PMLI_XFER_BUF', 'PRC_USER_PTR', 'COPYIN_LC',

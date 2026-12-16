@@ -256,6 +256,12 @@ a target page in `$C0-$CF` and `$D0+`. `COPYIN_ENTRY` (bank to main) lives in th
   closes files, puts `$03FE` and the card `$FFFE` back as the boot found them,
   and cold-starts through the reset vector. The card ROM runs with interrupts
   on, so nothing may be left armed (A2-881).
+- `bye -u N` (1..8, A2-1294) is the same clean shutdown, but chain-boots
+  SmartPort unit `N` instead of unit 1: the kernel reads that unit's block 0
+  and enters its boot block, and the handoff in main `$03E0-$03E2`
+  (`os/maux/a2boot/handoff.h`) tells stage 1 which unit to follow, so stage 2
+  and the root mount come from it too. An absent or bad unit is the usage
+  error (exit 2); a read that fails is the ordinary cold start.
 - The boot log is in `/var/log/dmesg` (the lab `dmesg` reads it).
 
 ## RTS/CTS

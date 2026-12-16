@@ -49,7 +49,7 @@ def main():
             [LLVM + '/mos-common-clang', '-mcpu=mos65c02', '-nostdlib', '-T',
              os.path.join(ROOT, 'os/maux/a2boot/test/fakesp.ld'), '-o', rom,
              os.path.join(ROOT, 'os/maux/a2boot/test/fakesp.S')], check=True)
-        args = [emu,
+        base = [emu,
                 '--load', 'main:0x0800:' + blob('boot', image[:512]),
                 '--load', 'main:0xC700:' + rom,
                 '--load', 'rom:0xFBB3:' + blob('id', [0x06]),
@@ -59,33 +59,55 @@ def main():
                     'drv', [0xA2, 0x70, 0x4C, 0x01, 0x08]))]
         chunk = PER_BANK * 512
         for i in range((len(image) + chunk - 1) // chunk):
-            args += ['--load', 'aux%d:0x4000:%s' % (
+            base += ['--load', 'aux%d:0x4000:%s' % (
                 BANK0 + i, blob('c%d' % i, image[i * chunk:(i + 1) * chunk]))]
         # a few of the banks whose page $40 the memory test borrowed
         spot = [5, 9, 17, 33]
-        dumps = [('main', 0x0300, 100), ('main', 0x0400, 1024),
+        dumps = [('main', 0x0300, 100), ('main', 0x03E0, 3),
+                 ('main', 0x0C00, 4),
+                 ('main', 0x0400, 1024),
                  ('main', 0x0052, 3),
                  ('aux0', 0x0400, 1024), ('main', 0x2000, len(stub)),
                  ('aux1', 0x4000, len(auxseg)), ('lcb1', 0xD000, len(lc1seg))]
         dumps += [('aux%d' % b, 0x4000, 256) for b in spot]
-        for d in dumps:
-            args += ['--dump', '%s:0x%04X:%d' % d]
-        args += ['--pc', '0x%04X' % DRIVER, '--halt-pc', '0x%04X' % halt,
-                 '--max-cycles', '60000000']
-        r = subprocess.run(args, capture_output=True, text=True, timeout=600)
 
-    out = r.stdout
+        def launch(handoff=None, max_cycles=60000000):
+            args = list(base)
+            if handoff is not None:
+                args += ['--load', 'main:0x03E0:' + blob('handoff', handoff)]
+            for d in dumps:
+                args += ['--dump', '%s:0x%04X:%d' % d]
+            args += ['--pc', '0x%04X' % DRIVER, '--halt-pc', '0x%04X' % halt,
+                     '--max-cycles', str(max_cycles)]
+            r = subprocess.run(args, capture_output=True, text=True,
+                               timeout=600)
+            out = r.stdout
+            end = re.search(r'(?m)^HALT=(\S+) cycles=(\d+) .*P=\$([0-9A-F]{2}) '
+                            r'R=(\w) W=(\w) ZP=(\w) LC=(\S+) B=\$([0-9A-F]{2})',
+                            out)
+            mem = {}
+            for m in re.finditer(
+                    r'(?m)^(\w+):\$([0-9A-F]{4}):((?: [0-9A-F]{2})+)', out):
+                mem[m.group(1), int(m.group(2), 16)] = bytes.fromhex(m.group(3))
+            if not end or len(mem) < len(dumps):
+                raise SystemExit('check-a2boot-emu: a2emu65 failed:\n' +
+                                 out[-2000:] + r.stderr[-1000:])
+            return out, end, mem
+
+        # the runs must happen while the blobs are still on disk: the
+        # temporary directory is gone once this block exits
+        out, end, mem = launch()
+        handoffs = {}
+        for hname, hbytes in (('magic+unit 1', bytes([0x42, 0x59, 1])),
+                              ('unit 0', bytes([0x42, 0x59, 0])),
+                              ('unit 9', bytes([0x42, 0x59, 9])),
+                              ('bad magic', bytes([0x41, 0x59, 2]))):
+            handoffs[hname] = launch(handoff=hbytes)
+        noraise = launch(handoff=bytes([0x42, 0x59, 2]), max_cycles=2000000)
+
     bad = []
-    end = re.search(r'(?m)^HALT=(\S+) cycles=(\d+) .*P=\$([0-9A-F]{2}) R=(\w) '
-                    r'W=(\w) ZP=(\w) LC=(\S+) B=\$([0-9A-F]{2})', out)
-    mem = {}
-    for m in re.finditer(r'(?m)^(\w+):\$([0-9A-F]{4}):((?: [0-9A-F]{2})+)', out):
-        mem[m.group(1), int(m.group(2), 16)] = bytes.fromhex(m.group(3))
-    if not end or len(mem) < len(dumps):
-        raise SystemExit('check-a2boot-emu: a2emu65 failed:\n' + out[-2000:] +
-                         r.stderr[-1000:])
 
-    def screen(cols):
+    def screen(cols, mem):
         main_, aux = mem['main', 0x0400], mem['aux0', 0x0400]
         lines = []
         for row in range(24):
@@ -100,7 +122,7 @@ def main():
         return lines
 
     bi = mem['main', 0x0300]
-    lines = screen(bi[19])
+    lines = screen(bi[19], mem)
     text = '\n'.join(lines)
     status, cycles, p, rd, wr, zp, lc, bank = end.groups()
     if status != 'HALT_PC':
@@ -148,6 +170,32 @@ def main():
         at = (b - BANK0) * PER_BANK * 512
         if mem['aux%d' % b, 0x4000] != image[at:at + 256]:
             bad.append('bank %d was not restored after the memory test' % b)
+
+    # A2-1294: the `bye -u N` handoff. stage 1 (stage1.S) reads $03E0-$03E2
+    # at entry: magic $42 $59 and a unit 1..8 select the unit for every
+    # read of that boot and land in BI_UNIT (stage 2 and the kernel's root
+    # mount follow it); anything else is unit 1; the magic is cleared
+    # either way, so the next Ctrl-Reset -- the card ROM loads unit 1 --
+    # is a unit-1 boot.
+    print('handoff (A2-1294)')
+    for name, (_, _, m) in handoffs.items():
+        b = m['main', 0x0300]
+        stage2 = m['main', 0x0C00][:4] == b'A2S2'
+        if b[11] != 1 or not stage2 or m['main', 0x03E0][:2] != b'\0\0':
+            bad.append('handoff %s: BI_UNIT=%d stage2=%s magic=%s' %
+                       (name, b[11], stage2, m['main', 0x03E0][:2].hex()))
+    # a valid unit with nothing behind it: fakesp serves unit 1 only, so
+    # stage 1's read of unit 2 fails at the loader's own message and the
+    # boot stops there instead of falling back -- and the magic is still
+    # cleared on the way out.
+    out, _, m = noraise
+    if m['main', 0x03E0][:2] != b'\0\0':
+        bad.append('failed unit-2 read: magic not cleared')
+    if m['main', 0x0C00][:4] == b'A2S2':
+        bad.append('failed unit-2 read: stage 2 loaded anyway')
+    if not any('A2BOOT: READ ERROR' in r for r in screen(40, m)):
+        bad.append('unit 2 with no volume: no READ ERROR on the screen')
+    print('  stage 1 honours the handoff unit, falls back to 1, and clears')
     print('  stub reached after %s cycles; screen:' % cycles)
     for line in lines:
         if line:

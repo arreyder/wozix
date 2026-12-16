@@ -15,6 +15,10 @@
  *                       does then: CLI, and boot block 0 again
  *     --mockingboard    a 6522 timer 1 in slot 4, and the //e ROM's IRQ entry
  *     --unit2 FILE      a second, read-only SmartPort disk (up to 16 MiB)
+ *     --unit2-rw        (A2-1294) unit 2 is writeable: STATUS reports it
+ *                       so and WRITE goes to the in-memory copy (the disk
+ *                       FILE is never written back), which is what the
+ *                       `bye -u N` chain boot needs to mount it as root
  *     --ssc FILE        a Super Serial Card in slot 2: what is sent goes to
  *                       FILE; COMMAND and CONTROL are printed (STATE line)
  *     --ssc-wire FILE DELAY  paced 9600/19200 8N1 peer, DELAY cycles after RX IRQ enabled
@@ -143,6 +147,7 @@ static uint8_t volume[16 * 1024 * 1024];    /* the card's disk */
 static long volume_len;
 static uint8_t *unit2;
 static long unit2_len;
+static int unit2_rw;                    /* --unit2-rw: A2-1294 */
 static uint8_t sp_cmd, sp_lo, sp_err;
 static bool lcwrite;
 static int prewrite;
@@ -995,11 +1000,12 @@ static void smartport(uint16_t list)
     if (sp_cmd == 0 && p[4] == 0) {             /* STATUS: size in blocks */
         long n = length / 512;
 
-        wr(buf, p[1] == 1 ? 0xF8 : 0xB0);
+        wr(buf, (p[1] == 1 || unit2_rw) ? 0xF8 : 0xB0);
         for (i = 0; i < 3; i++)
             wr((uint16_t)(buf + 1 + i), (uint8_t)(n >> 8 * i));
         sp_err = 0;
-    } else if ((sp_cmd == 1 || (sp_cmd == 2 && p[1] == 1)) && at + 512 <= length) {
+    } else if ((sp_cmd == 1 || (sp_cmd == 2 && (p[1] == 1 || unit2_rw))) &&
+               at + 512 <= length) {
         if (sp_cmd == 1)
             sp_reads++;
         else
@@ -1011,7 +1017,7 @@ static void smartport(uint16_t list)
             if (sp_cmd == 1)
                 wr((uint16_t)(buf + i), disk[at + i]);
             else
-                volume[at + i] = rd((uint16_t)(buf + i), false);
+                disk[at + i] = rd((uint16_t)(buf + i), false);
         sp_err = 0;
     } else {
         sp_err = 0x27;
@@ -1461,6 +1467,8 @@ int main(int argc, char **argv)
             mli = 1;
         } else if (!strcmp(argv[i], "--mockingboard")) {
             mockingboard = true;
+        } else if (!strcmp(argv[i], "--unit2-rw")) {
+            unit2_rw = 1;
         } else if (!strcmp(argv[i], "--unit2") && i + 1 < argc) {
             unit2 = malloc(sizeof volume);
             if (!unit2)

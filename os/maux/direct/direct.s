@@ -172,7 +172,13 @@ dv_reboot:
         jsr dv_send
         jsr dv_restore
         stz $03F4               ; not a warm start
-        jmp ($FFFC)
+; A2-1294: the ordinary cold start, or K_BYE_CHAIN when `bye -u N` asked
+; for a SmartPort unit -- K_BYE_FINISH is the kernel's 2-byte cell
+; (byeunit.s), K_COLD as the image loads it (K_COLD is the real
+; `jmp ($FFFC)`). The chain routine reads block 0 of the unit, leaves
+; the handoff and enters $0801; every other caller of dv_reboot (ProDOS
+; QUIT, the $03F2 vector) takes the cold start.
+        jmp (K_BYE_FINISH)
 
 ; every interrupt source off
 dv_quiet:

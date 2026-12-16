@@ -48,6 +48,13 @@ RESERVE_EXEMPT = ("../kernel/byelaunch.s",)
 # loaded at $0800; VRES_ENTRY is the three-entry VRES jump table that
 # inc/proc.const.equ pins at $1000/$1003/$1006 (A2-612).
 VBOOT_CALL = ("../kernel/procdev.s", 0x20, 0x0800)   # jsr VFS_BOUNCE (0018)
+# A2-1294: the `bye -u N` chain-boot trampoline (src/kernel/byeunit.s)
+# enters the boot block at $0801 exactly as the card ROM does after its
+# READ_BLOCK -- it runs at bye time, like byelaunch.s -- and jumps to the
+# resident glue's reboot ABI slot $101C (inc/direct.equ's DV_REBOOT, pinned
+# by VRES's own layout asserts). Both are the ABI, not a stray reference.
+BYEUNIT_CALLS = (("../kernel/byeunit.s", 0x4C, 0x0801),   # jmp the boot block
+                 ("../kernel/byeunit.s", 0x4C, 0x101C))   # jmp DV_REBOOT
 VRES_ENTRY = (("../kernel/procdev.s", 0x20, 0x1000),   # jsr VSEG_REQ
               ("../kernel/procdev.s", 0x20, 0x1003),   # jsr VSEG_NEW
               ("../kernel/procdev.s", 0x4C, 0x1006))   # jmp VSEG_PATH
@@ -80,7 +87,7 @@ def check_reservations(maux):
         if not m or m[1] in RESERVE_EXEMPT or int(m[4], 16) & 0x0F == 0x0F:
             continue  # xF: 65C02 BBR/BBS (zp + rel, not absolute)
         target = int(m[6], 16) << 8 | int(m[5], 16)
-        if (m[1], int(m[4], 16), target) in (VBOOT_CALL, *VRES_ENTRY):
+        if (m[1], int(m[4], 16), target) in (VBOOT_CALL, *VRES_ENTRY, *BYEUNIT_CALLS):
             continue
         if VRES_ABI[0] <= target < VRES_ABI[1] or m[1] in VRES_ROW_EXEMPT:
             if 0x1000 <= target < 0x1300:

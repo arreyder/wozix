@@ -2,6 +2,13 @@
 ; boot ROM loads this to $0800 and jumps to $0801 with X = slot * 16. It
 ; loads stage 2 from the sectors the image builder recorded below and enters
 ; it. NMOS 6502 instructions only; at most 512 bytes.
+;
+; A2-1294: `bye -u N` chain-boots here with the card ROM's own conventions
+; but the requested unit in the handoff (handoff.h). The unit is consumed
+; below, before anything else: it selects the unit every read of this boot
+; comes from, and the magic is cleared so the next Ctrl-Reset -- the card
+; ROM loading unit 1 -- boots unit 1 again.
+#include "handoff.h"
 
 STAGE2     = $0C00
 STAGE2_RUN = STAGE2 + 4
@@ -17,6 +24,27 @@ ptr        = $06                ; two zero-page bytes no firmware claims
 stage1:
         sei
         cld
+        ; A2-1294: the `bye -u N` handoff. The kernel's chain-boot
+        ; trampoline read block 0 of unit N and left the signature
+        ; here; take the unit for every read of this boot (it becomes
+        ; BI_UNIT below, which stage 2 and the kernel's root mount
+        ; follow) and clear the magic, so a Ctrl-Reset -- the card ROM
+        ; always loads unit 1 -- is not chained again.
+        lda     BYE_HANDOFF
+        cmp     #BYE_HANDOFF_M0
+        bne     nohandoff
+        lda     BYE_HANDOFF+1
+        cmp     #BYE_HANDOFF_M1
+        bne     nohandoff
+        lda     BYE_HANDOFF_UNIT
+        beq     nohandoff
+        cmp     #BYE_HANDOFF_MAX+1
+        bcs     nohandoff
+        sta     params_unit
+nohandoff:
+        lda     #0
+        sta     BYE_HANDOFF
+        sta     BYE_HANDOFF+1
         ; the slot, from X (ProDOS boot convention), else $43
         txa
         and     #$8F

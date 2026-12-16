@@ -117,6 +117,32 @@ Copy it before using page 3. Multi-byte fields are little-endian.
 A quick look, not a diagnostic: every 16th page of main memory and one page
 (`$4000`) of each RamWorks bank, restored afterwards.
 
+## Chain boot: `bye -u N` (A2-1294)
+
+`bye -u N` (1..8) chain-boots the card into SmartPort unit `N` instead of
+unit 1. The direct kernel's `K_BYE_CHAIN` (`src/kernel/byeunit.s`, applied by
+`os/maux/direct/kernel/0036-A2-1294-bye-unit-chainboot.patch`) reads block 0
+of unit `N` into `$0800` through the card's own SmartPort dispatch
+(`BI_SP_ENTRY`) and enters the boot block at `$0801` with `X = slot * 16`, as
+the card ROM would, after the ordinary `bye` clean shutdown (quiesce, CLOSE
+every file, restore the vectors). A failed read falls back to the cold start,
+so `bye -u N` on a unit that is not there is still a unit-1 reboot.
+
+The requested unit rides a handoff in main page 3, **`$03E0`-`$03E2`**:
+magic `$42 $59` (`'B' 'Y'`) and the unit. `handoff.h` documents it; stage 1
+(`stage1.S`) is its only consumer -- at entry it takes the unit for every
+read of that boot, records it in `BI_UNIT` (stage 2 and the kernel's root
+mount follow it), and clears the magic. A Ctrl-Reset after a chain boot
+therefore falls back to unit 1: the card ROM always loads block 0 of unit 1
+and stage 1 finds no signature. The magic is written only after the read
+succeeded, so a failed read leaves no stale request. The kernel's own mount
+needs no change: `os/maux/direct/direct.s`'s `vfs_mount` already takes the
+slot, the dispatch and the unit from the boot-info block.
+
+HOST proof: `scripts/check-bye-unit.py` (the whole chain in `sim.c`, unit 2
+in `--unit2-rw`), `scripts/check-bye-args.py` (the real `bye.bin`'s argument
+parsing in a2emu65) and the handoff cases in `scripts/check-a2boot-emu.py`.
+
 ## Tests
 
 `scripts/test-a2boot.sh` (HOST). Not yet run on MAME or hardware.

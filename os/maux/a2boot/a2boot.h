@@ -13,7 +13,12 @@ typedef unsigned long u32;
 
 /* ---- boot-info block ---------------------------------------------------
  * Left at $0300 in main memory for the kernel, which must copy it before it
- * uses page 3. Byte offsets; multi-byte fields little-endian. */
+ * uses page 3. Byte offsets; multi-byte fields little-endian.
+ *
+ * A2-1294: the `bye -u N` chain-boot handoff sits just past this block, at
+ * $03E0-$03E2 (magic + unit); handoff.h documents it and stage1.S is its
+ * only consumer. It is not a BI_* field: stage 1 reads and clears it before
+ * it writes any of the fields below. */
 #define BI_ADDR       0x0300
 #define BI_MAGIC      0     /* 'A' '2' 'B' 'I' */
 #define BI_VERSION    4     /* 1 */
