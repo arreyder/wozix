@@ -10713,19 +10713,19 @@ fn spf_input(g: &mut Source) -> SpfInput {
 
 fn spf_witness_inputs() -> Vec<SpfInput> {
     // One tripwire per mutation family (see spflash_core::SPF_MUTATIONS).
-    let raw: [(u8, u8, u8, u8, u8); 12] = [
-        (0, 5, 3, 0, 0),   // crc pattern
-        (1, 1, 2, 2, 0),   // clean build/parse roundtrip
-        (2, 9, 2, 0, 0),   // guard: target 8 (unit-max boundary)
-        (2, 2, 0, 0, 0),   // guard: root unknown (idx0 -> -1)
-        (2, 2, 2, 0, 0),   // guard: target == root (both unit 1)
-        (3, 2, 1, 0, 0),   // match: lowercase vol vs upper name
-        (3, 3, 1, 0, 0),   // match: prefix must reject
-        (4, 3, 2, 3, 5),   // start: chunked nblk=16384 over cap
-        (5, 1, 1, 0, 0),   // chunk: duplicate re-ACK
-        (5, 1, 0, 0, 0),   // chunk: in-order reassembly
-        (6, 0, 0, 0, 0),   // full DATA in-order + finish
-        (1, 1, 1, 1, 1),   // frame: body corruption -> CRC reject
+    let raw: &[(u8, u8, u8, u8, u8)] = &[
+        (0, 0, 0, 0, 0),
+        (0, 1, 0, 0, 0),
+        (0, 2, 0, 0, 0),
+        (0, 5, 1, 0, 0),
+        (1, 1, 0, 1, 0),
+        (1, 1, 0, 0, 0),
+        (1, 2, 0, 2, 0),
+        (1, 2, 0, 3, 0),
+        (2, 0, 0, 0, 0),
+        (2, 3, 1, 0, 0),
+        (3, 0, 0, 0, 0),
+        (0, 3, 0, 0, 0),
     ];
     raw.iter().map(|&(kind, a, b, c, d)| SpfInput { kind, a, b, c, d }).collect()
 }
@@ -10810,4 +10810,158 @@ fn mutate_spf(c: &SpfCase, g: &mut Source) -> SpfCase {
 /// Generator for the spflash_core slice, shrinker/mutator attached.
 pub fn spf_gen() -> impl ephyra::Gen<Value = SpfCase> {
     gen_spf.with_shrink(shrink_spf).with_mutate(mutate_spf).boxed()
+}
+
+// ---- inetd_telnet_text slice (A2-1302, ROCK-52) ----
+
+/// Upper bound on cases per `IttCase` (witness bundle needs 12 scenarios).
+pub const ITT_MAX_INPUTS: usize = 12;
+
+/// One inetd_telnet_text scenario. `kind` selects:
+///   0 untext (a pattern-idx, b last_cr)
+///   1 escape (a pattern-idx, b last_cr, c mode: 0 raw pipeline,
+///     1 telnet pipeline, 2 direct td_escape telnet, 3 direct raw)
+///   2 is_telnet gate (a port-idx, b prog-idx)
+///   3 inetd.conf contract (a variant-idx)
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IttInput {
+    pub kind: u8,
+    pub a: u8,
+    pub b: u8,
+    pub c: u8,
+    pub d: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IttCase {
+    pub inputs: Vec<IttInput>,
+}
+
+impl IttCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= ITT_MAX_INPUTS
+            && self.inputs.iter().all(|i| {
+                match i.kind {
+                    0 => i.a <= 7 && i.b <= 1 && i.c == 0 && i.d == 0,
+                    1 => i.a <= 7 && i.b <= 1 && i.c <= 3 && i.d == 0,
+                    2 => i.a <= 4 && i.b <= 5 && i.c == 0 && i.d == 0,
+                    3 => i.a <= 7 && i.b == 0 && i.c == 0 && i.d == 0,
+                    _ => false,
+                }
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 5
+    }
+}
+
+fn itt_input(g: &mut Source) -> IttInput {
+    let kind = g.int(0u8..=3);
+    match kind {
+        0 => IttInput { kind, a: g.int(0u8..=7), b: g.int(0u8..=1), c: 0, d: 0 },
+        1 => IttInput { kind, a: g.int(0u8..=7), b: g.int(0u8..=1), c: g.int(0u8..=3), d: 0 },
+        2 => IttInput { kind, a: g.int(0u8..=4), b: g.int(0u8..=5), c: 0, d: 0 },
+        _ => IttInput { kind, a: g.int(0u8..=7), b: 0, c: 0, d: 0 },
+    }
+}
+
+fn itt_witness_inputs() -> Vec<IttInput> {
+    // One tripwire per mutation family (see inetd_telnet_text::ITT_MUTATIONS).
+    let raw: [(u8, u8, u8, u8, u8); 12] = [
+        (0, 0, 0, 0, 0),
+        (0, 1, 0, 0, 0),
+        (0, 2, 0, 0, 0),
+        (0, 5, 1, 0, 0),
+        (1, 1, 0, 1, 0),
+        (1, 1, 0, 0, 0),
+        (1, 2, 0, 1, 0),
+        (1, 2, 0, 2, 0),
+        (1, 2, 0, 3, 0),
+        (2, 0, 0, 0, 0),
+        (3, 0, 0, 0, 0),
+        (0, 3, 0, 0, 0),
+    ];
+    raw.iter().map(|&(kind, a, b, c, d)| IttInput { kind, a, b, c, d }).collect()
+}
+
+fn gen_itt(g: &mut Source) -> IttCase {
+    let mut inputs: Vec<IttInput> = Vec::new();
+    match g.int(0u32..5) {
+        0 => inputs = itt_witness_inputs(),
+        1 => {
+            for (kind, a, b, c, d) in [(0u8, 1u8, 0u8, 0u8, 0u8), (1, 4, 1, 1, 0), (1, 5, 0, 2, 0), (2, 4, 4, 0, 0), (3, 6, 0, 0, 0), (0, 7, 1, 0, 0)] {
+                inputs.push(IttInput { kind, a, b, c, d });
+            }
+        }
+        2 => {
+            inputs = vec![
+                IttInput { kind: 0, a: 7, b: 1, c: 0, d: 0 },
+                IttInput { kind: 1, a: 0, b: 0, c: 3, d: 0 },
+                IttInput { kind: 1, a: 6, b: 1, c: 1, d: 0 },
+                IttInput { kind: 2, a: 3, b: 5, c: 0, d: 0 },
+                IttInput { kind: 3, a: 5, b: 0, c: 0, d: 0 },
+                IttInput { kind: 3, a: 1, b: 0, c: 0, d: 0 },
+            ];
+        }
+        3 => {
+            let n = g.int(2usize..=ITT_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(itt_input(g));
+            }
+        }
+        _ => inputs.push(itt_input(g)),
+    }
+    inputs.truncate(ITT_MAX_INPUTS);
+    IttCase { inputs }
+}
+
+fn shrink_itt(c: &IttCase, visitor: &mut dyn FnMut(IttCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: IttCase, visitor: &mut dyn FnMut(IttCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(IttCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        for field in 0..4usize {
+            let mut v = c.clone();
+            let old = v.inputs[i].clone();
+            let pulled = match field {
+                0 if old.a != 0 => { v.inputs[i].a = 0; true }
+                1 if old.b != 0 => { v.inputs[i].b = 0; true }
+                2 if old.c != 0 => { v.inputs[i].c = 0; true }
+                3 if old.d != 0 => { v.inputs[i].d = 0; true }
+                _ => false,
+            };
+            if pulled {
+                try_visit(v, visitor)?;
+            }
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_itt(c: &IttCase, g: &mut Source) -> IttCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = itt_input(g);
+    } else if m.inputs.len() < ITT_MAX_INPUTS {
+        m.inputs.push(itt_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the inetd_telnet_text slice, shrinker/mutator attached.
+pub fn itt_gen() -> impl ephyra::Gen<Value = IttCase> {
+    gen_itt.with_shrink(shrink_itt).with_mutate(mutate_itt).boxed()
 }

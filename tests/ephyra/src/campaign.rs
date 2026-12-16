@@ -45,6 +45,7 @@ use crate::case::{
     TipCase, TipInput, tip_gen,
     PwdbCase, PwdbOp, pwdb_gen,
     SpfCase, spf_gen,
+    IttCase, itt_gen,
 };
 use crate::guest::{self, CaptureSummary};
 use crate::ticket::FailureRecord;
@@ -1917,6 +1918,7 @@ find_arms! {
     "telnet_iac_proto" => tip_gen(), TipCase, crate::telnet_iac_proto::run_tip_clean;
     "pwdb_pwhash" => pwdb_gen(), PwdbCase, crate::pwdb_pwhash::run_pwdb_clean;
     "spflash_core" => spf_gen(), SpfCase, crate::spflash_core::run_spf_clean;
+    "inetd_telnet_text" => itt_gen(), IttCase, crate::inetd_telnet_text::run_itt_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4675,7 +4677,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 48] = [
+const SLICES: [(&str, SliceFn); 49] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4724,6 +4726,7 @@ const SLICES: [(&str, SliceFn); 48] = [
     ("telnet_iac_proto", run_tip_slice),
     ("pwdb_pwhash", run_pwp_slice),
     ("spflash_core", run_spf_slice),
+    ("inetd_telnet_text", run_itt_slice),
 ];
 
 // Keep CardState referenced for coverage consumers of copy cases.
@@ -4797,6 +4800,67 @@ fn run_spf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("spflash_core", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_itt_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<IttCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_inetd_telnet_text", seed, budget), itt_gen(), |case: IttCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind {
+                    0 => "untext".into(),
+                    1 => "escape".into(),
+                    2 => "gate".into(),
+                    _ => "conf".into(),
+                });
+            }
+            if case.inputs.iter().any(|i| i.kind == 1 && i.c == 2) { a.coverage.insert("direct_escape".into()); }
+            if case.inputs.iter().any(|i| i.kind == 3 && i.a == 0) { a.coverage.insert("conf_dash_i".into()); }
+            if case.inputs.iter().any(|i| i.kind == 0 && i.b == 1) { a.coverage.insert("split_crlf".into()); }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::inetd_telnet_text::run_itt(&case, crate::inetd_telnet_text::IttMut::Clean) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::inetd_telnet_text::itt_witness_case());
+    let modes = crate::inetd_telnet_text::ITT_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::inetd_telnet_text::run_itt(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::inetd_telnet_text::run_itt(c, crate::inetd_telnet_text::IttMut::Clean),
+            crate::inetd_telnet_text::run_itt(c, crate::inetd_telnet_text::IttMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("inetd_telnet_text", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 fn run_rcp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {

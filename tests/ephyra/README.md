@@ -51,7 +51,7 @@ CARGO_BUILD_JOBS=6 cargo run -- perfreplay <perfcase.json> [--mutate] # two iden
 CARGO_BUILD_JOBS=6 cargo run -- tinycase <tinycase.json> [--mutate]  # #6 tinyfmt {"v":i32,"h":u16} (A2-1100)
 CARGO_BUILD_JOBS=6 cargo run -- tinyreplay <tinycase.json> [--mutate] # two identical tinyfmt runs or exit 1
 CARGO_BUILD_JOBS=6 cargo run -- campaign [--cases 150] [--smoke] [--seeds 0xA21100,0xA21101] [--out PATH]
-    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 48 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276), rc_conf_parse (A2-1278), httpd_core_parse (A2-1280), telnet_iac_proto (A2-1283), pwdb_pwhash (A2-1285), spflash_core (A2-1300)
+    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 49 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276), rc_conf_parse (A2-1278), httpd_core_parse (A2-1280), telnet_iac_proto (A2-1283), pwdb_pwhash (A2-1285), spflash_core (A2-1300), inetd_telnet_text (A2-1302)
 CARGO_BUILD_JOBS=6 cargo run -- guestcov [--slice copy|bank1] [--cases 24] [--out PATH]  # A2-1135 generator comparison
 tests/ephyra/scripts/run-campaign.sh [--cases 150] [--out PATH]  # same, under the 4 GiB cap
 ```
@@ -810,3 +810,20 @@ untouched. Run it under `ulimit -v 4194304`.
   twelve mutations kill (`CrcInit`, `CrcPoly`, `MagicParse`, `FrameLen`,
   `GuardUnknown`, `GuardRoot`, `UnitMax`, `ChunkSize`, `ChunkCap`,
   `MatchCase`, `MatchExact`, `SeqDup`).
+
+## A2-1302 slice (`inetd_telnet_text`)
+
+- **`inetd_telnet_text` (`src/inetd_telnet_text.rs`, ROCK-52)**: the
+  A2-1293 `apps/maux/inetd.c` `untext()` maux-text folding (high-bit
+  `& 0x7F`, CR/LF -> LF, split-CRLF swallow via `last_cr`, NUL drop,
+  control passthrough), `is_telnet()` port-23/`telnetd` gating, the
+  real `telnetd_iac.h` `td_escape()` NVT escaping (LF -> CRLF,
+  IAC -> IAC IAC, raw passthrough), and the shipped
+  `etc/inetd.conf` `23 tcp /bin/msh -i` contract, host-compiled
+  verbatim from sha256-pinned read-only A2-1293 bytes
+  (`$A2_INETD_TREE`, sibling `a2-1293` default; the two `static`
+  functions are extracted brace-verbatim from `inetd.c`). Checks are
+  `untext`/`escape`/`gate`/`conf`/`pin`/`replay`; ten mutations kill
+  (`HighBit`, `CrFold`, `CrlfSwallow`, `NulKeep`, `EscapeLf`,
+  `EscapeIac`, `EscapeRaw`, `GatePort`, `GateTelnetd`,
+  `ConfDropArg`).
