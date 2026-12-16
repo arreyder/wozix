@@ -74,6 +74,21 @@ gcc -std=c99 -Wall -Wextra -Werror -O2 \
 "$REPO_ROOT/build/spflash_host_test"
 echo "== host-scripts: spflash chunked loopback: python sender <-> C core (A2-1298) =="
 python3 "$REPO_ROOT/scripts/test-spflash-loopback.py"
+echo "== host-scripts: spflash default-LTO link guard (A2-1299) =="
+# The default LTO link once silently deleted the whole receiver past the
+# root guard (stat().st_dev is always 0 for a directory, so detection
+# always refused and downstream code was legitimately dead). Build with
+# the default flags (NO -fno-lto) and require the chunk symbol and the
+# listening string in the linked ELF, so a silent drop fails loudly.
+mkdir -p "$REPO_ROOT/build/bin/maux-llvm"
+"$REPO_ROOT/sdk/maux/bin/mos-maux-clang" -Os -Wall -Wextra \
+    -o "$REPO_ROOT/build/bin/maux-llvm/spflash.bin" "$REPO_ROOT/apps/maux/spflash.c"
+LLVM_NM="$REPO_ROOT/toolchains/.install/llvm-mos-repaired/bin/llvm-nm"
+"$LLVM_NM" "$REPO_ROOT/build/bin/maux-llvm/spflash.bin.elf" | grep -q 'spflash_data_chunk' || {
+    echo "FAIL: spflash_data_chunk missing from default-LTO link" >&2; exit 1; }
+grep -aq 'listening udp' "$REPO_ROOT/build/bin/maux-llvm/spflash.bin" || {
+    echo "FAIL: receiver main path missing from default-LTO link" >&2; exit 1; }
+echo "spflash LTO guard: PASS ($(stat -c %s "$REPO_ROOT/build/bin/maux-llvm/spflash.bin") B)"
 echo "== host-scripts: Native IP-over-Serial cores (A2-661) =="
 bash scripts/test-ip-serial-core.sh --stage-only
 echo "== host-scripts: IP-over-Serial tools (A2-663) =="

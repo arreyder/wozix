@@ -184,6 +184,41 @@ static inline int spflash_guard_write(int target_unit, int root_unit)
  * SmartPort unit number, or -1 when the byte names no slot-5 unit. Used to
  * read the mounted root unit out of stat("/")'s st_dev when the kernel
  * encodes it there; anything unrecognised stays unknown (fail closed). */
+/* Match the boot volume name (first component of the raw ProDOS prefix,
+ * e.g. "/MAUX/" -> "MAUX") against the ONLINE volume names of slot-5
+ * units 1 and 2. Case-insensitive exact match (ProDOS names are
+ * upper-case, prefixes may not be). name1/name2 may be NULL or empty.
+ * Returns 1, 2, or -1 when neither matches (caller fails closed). */
+static inline int spflash_match_root_volume(const char *vol, const char *name1,
+                                            const char *name2)
+{
+    const char *names[2];
+    int u;
+    names[0] = name1;
+    names[1] = name2;
+    if (!vol || !*vol)
+        return -1;
+    for (u = 0; u < 2; u++) {
+        const char *a = vol, *b = names[u];
+        if (!b || !*b)
+            continue;
+        while (*a && *b) {
+            char ca = *a, cb = *b;
+            if (ca >= 'a' && ca <= 'z')
+                ca = (char)(ca - 'a' + 'A');
+            if (cb >= 'a' && cb <= 'z')
+                cb = (char)(cb - 'a' + 'A');
+            if (ca != cb)
+                break;
+            a++;
+            b++;
+        }
+        if (!*a && !*b)
+            return u + 1;
+    }
+    return -1;
+}
+
 static inline int spflash_unit_from_devbyte(unsigned devbyte)
 {
     unsigned b = devbyte & 0xFF;

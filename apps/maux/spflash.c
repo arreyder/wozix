@@ -8,9 +8,14 @@
  * guard live in spflash_core.h (host-tested there).
  *
  * Hard guard: the target unit must be 1..8, must not be the mounted root
- * unit, and the root unit must be determinable -- stat("/").st_dev is
- * decoded as a maux device byte (slot 5 -> unit). When it cannot be
- * determined, spflash refuses every write (fail closed). There is no
+ * unit, and the root unit must be determinable. Detection (A2-1299): the
+ * raw ProDOS prefix (MLI_GETPFX) names the boot volume; MLI_ONLINE names
+ * the volumes on slot-5 units 1 and 2; a name match is the root unit.
+ * (stat("/").st_dev is never set by maux stat() for a directory -- only
+ * fstat() sets it, for character devices -- so the original st_dev
+ * detection always returned unknown and the whole receiver was dead
+ * code after the guard; see the A2-1299 report.) When no match is
+ * found, spflash refuses every write (fail closed). There is no
  * --force. Unit 1 (the usual A/B slot of the boot drive) is refused
  * whenever it is the root unit, which is exactly the live-`/` case.
  *
@@ -32,6 +37,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <ksock.h>
+#include <maux.h>
 #include <kstat.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -44,10 +50,7 @@
 static unsigned char txbuf[SP_FRAME_MAX];
 static unsigned char rxbuf[SP_FRAME_MAX];
 /* Mirrors ses.flags&SP_FL_CHUNK from the accepted START; the DATA branch
- * tests this instead of ses.flags directly. NOTE: build spflash with
- * -fno-lto (see the A2-1298 report): the default LTO link eliminates the
- * chunk branch entirely (byte-identical output to a no-chunk build was
- * observed), whatever the flag's linkage or volatility. */
+ * tests this instead of ses.flags directly. */
 volatile unsigned char spflash_chunk_mode;
 
 static void usage(void)
@@ -56,13 +59,63 @@ static void usage(void)
           "       spflash --status\n", stderr);
 }
 
-/* Mounted root unit on slot 5, or -1 when not determinable (fail closed). */
+#define SP_MLI_ONLINE 0xC5
+#define SP_MLI_GETPFX 0xC7
+
+/* Pascal string (len byte, bytes with bit7 possibly set) -> C string. */
+static void pascal_cstr(const unsigned char *p, char *out, unsigned cap)
+{
+    unsigned n = p[0] & 0x7F, i;
+    if (n >= cap)
+        n = cap - 1;
+    for (i = 0; i < n; i++)
+        out[i] = (char)(p[1 + i] & 0x7F);
+    out[n] = 0;
+}
+
+/* Mounted root unit on slot 5, or -1 when not determinable (fail closed).
+ * The raw ProDOS prefix names the boot volume ("/VOLNAME/..."); matching
+ * it against the ONLINE names of slot-5 units 1 (byte $50) and 2 ($D0)
+ * identifies the root unit. On direct-boot synthetic roots the prefix
+ * carries no slot-5 volume name and this fails closed, as specified. */
 static int detect_root_unit(void)
 {
-    struct stat st;
-    if (stat("/", &st) != 0)
+    static unsigned char pfx[32], onbuf[24], parm[4];
+    static char vol[16], names[2][16];
+    unsigned i, n;
+
+    parm[0] = 1;
+    parm[1] = (unsigned char)(unsigned)pfx;
+    parm[2] = (unsigned char)((unsigned)pfx >> 8);
+    if (maux_syscall(SP_MLI_GETPFX, parm) != 0)
         return -1;
-    return spflash_unit_from_devbyte((unsigned)st.st_dev);
+    n = pfx[0] & 0x7F;
+    if (n > sizeof pfx - 1)
+        n = sizeof pfx - 1;
+    i = 1;
+    while (i <= n && (pfx[i] & 0x7F) == '/')
+        i++;
+    names[0][0] = names[1][0] = 0;
+    vol[0] = 0;
+    {
+        unsigned v = 0;
+        while (i <= n && (pfx[i] & 0x7F) != '/' && v < sizeof vol - 1) {
+            vol[v++] = (char)(pfx[i] & 0x7F);
+            i++;
+        }
+        vol[v] = 0;
+    }
+    if (!vol[0])
+        return -1;
+    for (i = 0; i < 2; i++) {
+        parm[0] = 2;
+        parm[1] = (unsigned char)(i ? 0xD0 : 0x50);
+        parm[2] = (unsigned char)(unsigned)onbuf;
+        parm[3] = (unsigned char)((unsigned)onbuf >> 8);
+        if (maux_syscall(SP_MLI_ONLINE, parm) == 0)
+            pascal_cstr(onbuf, names[i], sizeof names[i]);
+    }
+    return spflash_match_root_volume(vol, names[0], names[1]);
 }
 
 /* Parse "A.B.C.D:PORT" into addr[4] (wire order) and *port. */
@@ -205,6 +258,7 @@ int main(int argc, char **argv)
         struct spflash_frame fr;
         int n = read(sock, rxbuf, sizeof rxbuf), pr, err = 0;
         unsigned rn = 0;
+
 
         if (n < 0) {
             if (errno == EINTR)

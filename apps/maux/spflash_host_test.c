@@ -92,6 +92,20 @@ static void test_guard(void)
     check(spflash_guard_write(2, 0) == SP_GUARD_ROOT_UNKNOWN, "root 0 fails closed");
     check(spflash_guard_write(2, 99) == SP_GUARD_ROOT_UNKNOWN, "root 99 fails closed");
 
+    check(spflash_match_root_volume("MAUX", "MAUX", "MINIX") == 1,
+          "volume match unit1");
+    check(spflash_match_root_volume("MINIX", "MAUX", "MINIX") == 2,
+          "volume match unit2");
+    check(spflash_match_root_volume("maux", "MAUX", "") == 1,
+          "volume match is case-insensitive, empty unit2 skipped");
+    check(spflash_match_root_volume("MAUX2", "MAUX", "MAU") == -1,
+          "prefix is not a match");
+    check(spflash_match_root_volume("", "MAUX", "MINIX") == -1,
+          "empty volume -> unknown");
+    check(spflash_match_root_volume("MAUX", NULL, NULL) == -1,
+          "no online names -> unknown");
+    check(spflash_match_root_volume("MAUX", "", "MINIX") == -1,
+          "empty unit1 name does not match");
     check(spflash_unit_from_devbyte(0x50) == 1, "devbyte $50 (slot5 drv1) -> unit 1");
     check(spflash_unit_from_devbyte(0xD0) == 2, "devbyte $D0 (slot5 drv2) -> unit 2");
     check(spflash_unit_from_devbyte(0x10) == -1, "devbyte slot1 -> unknown");
