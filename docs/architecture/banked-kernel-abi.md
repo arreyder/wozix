@@ -4,9 +4,9 @@ Applies to the direct build with kernel patches 0014 (LSEG2) through
 0028 (A2-1141's two-take sampler; 0027 is top-of-RAM placement, 0026
 retired).
 Use the generated MAUXPLAY.SYSTEM_Output.txt, direct.map and loaded bytes
-together. Every budget below is the measurement at the merged
-`8af099c` (`scripts/check-banked-kernel-abi.py`; A2-1152 re-measured after the
-A2-1141 `--slip` merge); the consolidated ledger is
+together. Every budget below is the measurement on the unified post-RC1 line
+`25847e4` (`scripts/check-banked-kernel-abi.py`; A2-1239 re-measured); the
+consolidated ledger is
 [rc1-memory-map.md](rc1-memory-map.md).
 
 ## Bank naming: Apple hardware vs the kernel symbols
@@ -32,7 +32,7 @@ as the reserve for **≈2,387 B** of cold flat code, with 15-byte flat
 stubs keeping the current symbol addresses. A2-1085/A2-1090 then spent
 **1,317 B** of it on the island (the A2K1 `lcb1:` record and the
 `B1_CALL` byte gate are landed, not future work): **2,779 B remain
-free** at `8af099c` as measured by `check-banked-kernel-abi.py`. The
+free** at `25847e4` as measured by `check-banked-kernel-abi.py`. The
 audit summary is in the
 [optimization playbook](maux-optimization-playbook.md).
 
@@ -91,14 +91,14 @@ inside the island).
 ## Placement and minimum spare bytes
 
 The default A2-995 direct build uses the A2-982 socket layout. Ends are
-exclusive. The Free column is the current headroom at `8af099c`;
+exclusive. The Free column is the current headroom at `25847e4`;
 `scripts/check-banked-kernel-abi.py` enforces the floors (flat 512, LSEG
 67, LSEG2 249, KSEG 1, `__init` 3, ZP 3). A deliberate spend needs review
 of both the limit and the caller's stack and IRQ paths.
 
 | Area | Start | End | Limit | Free / floor |
 |---|---|---|---|---:|
-| Flat main kernel | $2000 | `KSEG_LOW` $9F5A | PT_HOLD $A7E8 | **2,190** |
+| Flat main kernel | $2000 | `KSEG_LOW` $A1FA | PT_HOLD $A7E8 | **1,518** |
 | LSEG, main low RAM | $1300 | $1ABD | $1B00 | 67 |
 | LSEG2, LC Bank 2 | $D000 | $D307 | $D400 | 249 |
 | KSEG, LC Bank 2 | $D400 | $DBDE | $E000 | 1,058 |

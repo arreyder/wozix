@@ -28,6 +28,10 @@ and fails on:
   4. The flat-reserve floor quoted by the docs (`>=512 B`, the ABI output
      block, "enforces the floors (flat N") must equal the constant in
      `scripts/check-banked-kernel-abi.py`.
+  5. The flat-kernel end (`KSEG_LOW`) and free bytes, and the `__init`
+     end (last staging byte) and free bytes, quoted by the docs must
+     match the last direct build (`build/direct/maux/build/MAUXPLAY.SYSTEM`
+     + `direct.map`). Skipped when that build is absent, like rule 3's ELF.
 
 `--self-test` injects each drift class into a copy of the real docs (plus a
 synthetic ledger for the numeric rules) and asserts the linter reports it,
@@ -52,6 +56,10 @@ DOCS = [
 ABI_CHECK = 'scripts/check-banked-kernel-abi.py'
 B59_ELF = os.path.join('build', 'direct', 'obj', 'b59.bin.elf')
 FIXED_PAGE = 0xBBD0  # b59.ld ABI window start (ZP save area)
+PT_HOLD = 0xA7E8     # flat-kernel limit; KSEG_LOW = 0x2000 + len(flat)
+FLAT_BIN = os.path.join('build', 'direct', 'maux', 'build', 'MAUXPLAY.SYSTEM')
+DIRECT_MAP = os.path.join('build', 'direct', 'obj', 'direct.map')
+MAP_SEG = re.compile(r'^(\w+) +([0-9A-F]{6}) +([0-9A-F]{6}) +', re.MULTILINE)
 
 # A changelog/rejection note, not an active-behavior claim.
 HISTORICAL = re.compile(
@@ -172,6 +180,90 @@ def flat_floor_findings(docs, abi_text):
     return findings
 
 
+# A2-1239: the flat-kernel and __init headroom the docs quote must match the
+# last direct build. The flat kernel's end is its exclusive limit `KSEG_LOW`
+# (0x2000 + the flat image length); __init's end is the highest transient
+# staging segment end in direct.map, and free = 0xB400 - 1 - that end.
+FLAT_END = [
+    re.compile(r'`\$2000-\$([0-9A-Fa-f]{4})`'),
+    re.compile(r'`KSEG_LOW`\s*\$([0-9A-Fa-f]{4})'),
+]
+FLAT_FREE = [
+    re.compile(r'flat kernel[^\n]*?\*\*([\d,]+) B free\*\*', re.IGNORECASE),
+    re.compile(r'\|\s*Flat main kernel\s*\|[^\n]*?\*\*([\d,]+)\*\*\s*\|'),
+]
+INIT_END = [
+    re.compile(r'`__init`[^\n]*?code and strings to `\$([0-9A-Fa-f]{4})`'),
+    re.compile(r'`\$A800-\$([0-9A-Fa-f]{4})`\s*\|\s*\*\*\d+ B free\*\*'),
+    re.compile(r'\|\s*__init[^\n]*?\|\s*\$A800\s*\|\s*\$([0-9A-Fa-f]{4})\s*\|'),
+]
+INIT_FREE = [
+    re.compile(r'`__init`[^\n]*?\*\*(\d+) bytes? free\*\*'),
+    re.compile(r'`\$A800-\$[0-9A-Fa-f]{4}`\s*\|\s*\*\*(\d+) B free\*\*'),
+    re.compile(r'\|\s*__init[^\n]*?\|\s*\$B400\s*\|\s*(\d+)\s*\|'),
+]
+INIT_USED = [
+    re.compile(r'strings are ([\d,]+) of 3,072 bytes'),
+]
+
+
+def read_live_budgets(root):
+    """Flat/__init end + free from the last direct build, or None."""
+    flat_path = os.path.join(root, FLAT_BIN)
+    map_path = os.path.join(root, DIRECT_MAP)
+    if not (os.path.isfile(flat_path) and os.path.isfile(map_path)):
+        return None
+    flat_end = 0x2000 + os.path.getsize(flat_path)   # KSEG_LOW
+    with open(map_path, encoding='utf-8') as fh:
+        segs = [(int(a, 16), int(b, 16)) for _, a, b in MAP_SEG.findall(fh.read())]
+    ends = [end for start, end in segs if 0xA800 <= start < 0xB400]
+    if not ends:
+        return None
+    init_end = max(ends)
+    init_free = 0xB400 - 1 - init_end
+    return {'flat_end': flat_end, 'flat_free': PT_HOLD - flat_end,
+            'init_end': init_end, 'init_free': init_free,
+            'init_used': 0xC00 - init_free}
+
+
+def _claim_lines(patterns, docs):
+    out = []
+    for rel, text in sorted(docs.items()):
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if HISTORICAL.search(line):
+                continue
+            for rx in patterns:
+                for m in rx.finditer(line):
+                    out.append((rel, lineno, m.group(1), line.strip()))
+    return out
+
+
+def live_budget_findings(docs, live):
+    """Rule 5: flat/__init end + free bytes must match the last direct build."""
+    if live is None:
+        return []
+    findings = []
+    for label, patterns, key, base in (
+            ('flat-kernel end', FLAT_END, 'flat_end', 16),
+            ('flat-kernel free', FLAT_FREE, 'flat_free', 10),
+            ('__init end', INIT_END, 'init_end', 16),
+            ('__init free', INIT_FREE, 'init_free', 10),
+            ('__init used', INIT_USED, 'init_used', 10)):
+        want = live[key]
+        shown = '$%04X' % want if base == 16 else str(want)
+        claims = _claim_lines(patterns, docs)
+        if not claims:
+            findings.append('doc drift: no %s claim found (live %s)' % (label, shown))
+            continue
+        for rel, lineno, raw, line in claims:
+            got = int(raw.replace(',', ''), base)
+            if got != want:
+                gotshown = '$%04X' % got if base == 16 else str(got)
+                findings.append('%s:%d: %s %s != live %s: %s'
+                                % (rel, lineno, label, gotshown, shown, line[:96]))
+    return findings
+
+
 def read_b59_end(root):
     """`__bank59_end` from the last direct build, or None when not built."""
     path = os.path.join(root, B59_ELF)
@@ -204,11 +296,13 @@ def check(root):
     with open(abi_path, encoding='utf-8') as fh:
         abi_text = fh.read()
 
+    live = read_live_budgets(root)
     findings = []
     findings += prose_findings(docs)
     findings += bank59_findings(docs['docs/architecture/rc1-memory-map.md'],
                                 read_b59_end(root))
     findings += flat_floor_findings(docs, abi_text)
+    findings += live_budget_findings(docs, live)
 
     if findings:
         print('check-rc1-doc-drift: FAIL (%d finding(s))' % len(findings))
@@ -216,13 +310,23 @@ def check(root):
             print('  %s' % finding)
         return 1
     elf = read_b59_end(root)
-    print('check-rc1-doc-drift: PASS (%d docs; Bank-59: %s; flat floor %d B)'
+    print('check-rc1-doc-drift: PASS (%d docs; Bank-59: %s; flat floor %d B; '
+          'flat %s; __init %s)'
           % (len(docs), '$%04X' % elf if elf is not None else 'no live b59 ELF',
-             flat_floor(abi_text)))
+             flat_floor(abi_text),
+             '$%04X/%d B' % (live['flat_end'], live['flat_free']) if live else 'no build',
+             '$%04X/%d B' % (live['init_end'], live['init_free']) if live else 'no build'))
     return 0
 
 
 # ----------------------------------------------------------------- self-test
+
+SELF_TEST_BUDGETS = (
+    '| Flat kernel | `$2000-$A1FA` | 33,274 B; **1,518 B free** to `PT_HOLD` `$A7E8` |\n'
+    '| __init | `$A800-$B3F6` | **9 B free** to `$B400` (floor 3) |\n'
+    'strings are 3,063 of 3,072 bytes\n')
+SELF_TEST_LIVE = {'flat_end': 0xA1FA, 'flat_free': 1518,
+                  'init_end': 0xB3F6, 'init_free': 9, 'init_used': 3063}
 
 SELF_TEST_LEDGER = (
     '| N-1 | VFS / `pdos.c` Minix library | linked image (`.bss` + `.noinit`, merged '
@@ -303,6 +407,23 @@ def self_test(root):
     if not flat_floor_findings(clean_docs, bad_abi):
         failures.append('flat floor checker-constant mismatch: not caught')
 
+    # Rule 5: the live flat/__init pins, clean and injected.
+    live_docs = {ledger: SELF_TEST_BUDGETS}
+    if live_budget_findings(live_docs, SELF_TEST_LIVE):
+        failures.append('live budget clean snippet: unexpected findings')
+    for label, bad in (
+            ('flat end', SELF_TEST_BUDGETS.replace('$A1FA', '$A172')),
+            ('flat free', SELF_TEST_BUDGETS.replace('1,518 B free', '2,190 B free')),
+            ('__init end', SELF_TEST_BUDGETS.replace('$B3F6', '$B3F9')),
+            ('__init free', SELF_TEST_BUDGETS.replace('**9 B free**', '**6 B free**')),
+            ('__init used', SELF_TEST_BUDGETS.replace('3,063 of 3,072', '3,069 of 3,072'))):
+        if not live_budget_findings({ledger: bad}, SELF_TEST_LIVE):
+            failures.append('live budget %s: mutation not caught' % label)
+    if not live_budget_findings(live_docs, dict(SELF_TEST_LIVE, flat_free=2190)):
+        failures.append('live budget changed-live value: not caught')
+    if live_budget_findings(live_docs, None):
+        failures.append('live budget absent-build: should be skipped')
+
     if failures:
         for failure in failures:
             print('check-rc1-doc-drift: SELF-TEST FAIL %s' % failure)
@@ -310,7 +431,7 @@ def self_test(root):
     print('check-rc1-doc-drift: SELF-TEST PASS '
           '(3 masked-TX injections + 1 historical control; Bank-1 injection + '
           'island control; 3 ledger arithmetic/live-ELF controls; 2 flat-floor '
-          'controls)')
+          'controls; 5 live flat/__init budget mutations + 2 live-value controls)')
     return 0
 
 

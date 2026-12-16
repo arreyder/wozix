@@ -116,9 +116,9 @@ overruns); `--ppp` remains open.
 |---|---|
 | main `$1000-$12FC` | resident glue (768 B reserved, 3 B spare) |
 | main `$1300-$1AFF` | LSEG: 67 B free (the ABI floor) |
-| main `$2000-$A172` | flat kernel (33,274 B, the `--tmpfs` card build; the plain variant is a few bytes smaller); **1,518 B free** below `$A7E8` (floor **512**) |
+| main `$2000-$A1FA` | flat kernel (33,274 B, the `--tmpfs` card build; the plain variant is a few bytes smaller); **1,518 B free** below `$A7E8` (floor **512**) |
 | main `$0A00-$0ABF` | `COPYIN_LC` as the image stages it (a segment of its own, A2-933): copied to the card first thing, free after |
-| main `$A800-$B3FF` | `__init` (code and strings to `$B3F9`: **6 bytes free**, 3 B ABI floor); the io_buffer pool afterwards |
+| main `$A800-$B3FF` | `__init` (code and strings to `$B3F6`: **9 bytes free**, 3 B ABI floor); the io_buffer pool afterwards |
 | main `$B400-$B7FF` | KSEG staging until `kseg` has copied it; then `__init`'s BSS (`bi`, the boot log buffer, the driver log: to `$B7C8`) until `bootmsg` has written `/var/log/dmesg` |
 | main `$B800-$BBFF` | the rest of KSEG staging; then the driver loader's buffers (the directory block, a 256-byte file chunk, a path: to `$BB4B`), dead when the kernel starts |
 | main `$BC00-$BFFF` | KSEG staging, gone after boot |
@@ -135,7 +135,7 @@ overruns); `--ppp` remains open.
 
 The consolidated gate-measured ledger is
 [`docs/architecture/rc1-memory-map.md`](../../../docs/architecture/rc1-memory-map.md)
-(`8af099c`).
+(`25847e4`).
 
 ## Apple Language Card bank 1: the island and `B1_CALL` (A2-1085, expanded by A2-1090)
 
@@ -777,8 +777,8 @@ slot 3's ROM off also sets the //e's INTC8ROM, as its 80-column firmware does.
 
 **Space.** The arena is `$E200-$FEFF`, 7,424 bytes. `nsc.drv` is not resident:
 it asks nothing of the card once it has run (its image is overwritten by the next
-file or left to be). `__init` has **3 bytes free** below `$B400`: its code and
-strings are 3,069 of 3,072 bytes, after the BSS moved out into the io_buffer
+file or left to be). `__init` has **9 bytes free** below `$B400`: its code and
+strings are 3,063 of 3,072 bytes, after the BSS moved out into the io_buffer
 above (`direct.cfg`). `direct.s` is read before the kernel runs, so an ordinary
 bug in it is a boot failure: `scripts/check-direct-drv.py` boots 27 cards.
 
