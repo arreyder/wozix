@@ -28,6 +28,7 @@ use crate::case::{
     DmfCase, DmfOp, dmf_gen,
     FdCase, FdOp, fd_gen,
     DcCase, DcOp, dc_gen,
+    AbCase, AbInput, ab_gen,
 };
 use crate::guest::{self, CaptureSummary};
 use crate::ticket::FailureRecord;
@@ -1883,6 +1884,7 @@ find_arms! {
     "dirty_mount_fsck" => dmf_gen(), DmfCase, crate::dmf::run_dmf_clean;
     "fd_bitmap" => fd_gen(), FdCase, crate::fd_bitmap::run_fd_clean;
     "dirty_cycle" => dc_gen(), DcCase, crate::dirty_cycle::run_dc_clean;
+    "a2boot_select" => ab_gen(), AbCase, crate::a2boot_select::run_ab_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -2687,6 +2689,105 @@ fn run_httpd_guestbook_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     finish("httpd_guestbook", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
+fn run_ab_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<AbCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_a2boot_select", seed, budget), ab_gen(), |case: AbCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            let mut one_bank = 0u64;
+            let mut wozix = 0u64;
+            let mut manual = 0u64;
+            let mut large = 0u64;
+            for i in &case.inputs {
+                if i.banks == 1 {
+                    one_bank += 1;
+                }
+                if i.wozix != 0 {
+                    wozix += 1;
+                }
+                if i.which != 0 {
+                    manual += 1;
+                }
+                if i.banks >= 4 {
+                    large += 1;
+                }
+            }
+            if one_bank > 0 {
+                a.coverage.insert("one_bank".into());
+            }
+            if wozix > 0 {
+                a.coverage.insert("wozix128_present".into());
+            }
+            if manual > 0 {
+                a.coverage.insert("manual".into());
+            }
+            if large > 0 {
+                a.coverage.insert("large".into());
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::a2boot_select::run_ab(&case, crate::a2boot_select::AbMut::Clean) {
+                Ok(r) => {
+                    if r.passed {
+                        a.passed += 1
+                    } else {
+                        a.failed += 1
+                    }
+                }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE {
+                s.push(case);
+            }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    // Guaranteed witness for the primary mutation: one aux bank with the
+    // slim image present must auto-select /boot/wozix128.
+    stored.insert(
+        0,
+        AbCase {
+            inputs: vec![AbInput { banks: 1, which: 0, wozix: 1 }],
+        },
+    );
+    let modes = [
+        crate::a2boot_select::AbMut::NoOneBankAuto,
+        crate::a2boot_select::AbMut::ParkUnderflow,
+        crate::a2boot_select::AbMut::StageLoWrong,
+    ];
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::a2boot_select::run_ab(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::a2boot_select::run_ab(c, crate::a2boot_select::AbMut::Clean),
+            crate::a2boot_select::run_ab(c, crate::a2boot_select::AbMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("a2boot_select", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
 fn run_dc_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     let budget = profile().cases(per_seed);
     let acc = Mutex::new(Acc::default());
@@ -3423,7 +3524,7 @@ fn run_campaign_with_force_inner(
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 31] = [
+const SLICES: [(&str, SliceFn); 32] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -3455,6 +3556,7 @@ const SLICES: [(&str, SliceFn); 31] = [
     ("dirty_mount_fsck", run_dmf_slice),
     ("fd_bitmap", run_fd_slice),
     ("dirty_cycle", run_dc_slice),
+    ("a2boot_select", run_ab_slice),
 ];
 
 // Keep CardState referenced for coverage consumers of copy cases.

@@ -7178,3 +7178,134 @@ fn mutate_dc(c: &DcCase, g: &mut Source) -> DcCase {
 pub fn dc_gen() -> impl ephyra::Gen<Value = DcCase> {
     gen_dc.with_shrink(shrink_dc).with_mutate(mutate_dc).boxed()
 }
+
+// ---- a2boot_select slice (A2-1241) ----
+
+/// Upper bound on tuples per case.
+pub const AB_MAX_INPUTS: usize = 8;
+
+/// One (banks, which, wozix128) selection input.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AbInput {
+    pub banks: u8,
+    pub which: u8,
+    pub wozix: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AbCase {
+    pub inputs: Vec<AbInput>,
+}
+
+impl AbCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= AB_MAX_INPUTS
+            && self.inputs.iter().all(|i| i.which <= 2 && i.wozix <= 1)
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 4
+    }
+}
+
+fn ab_input(g: &mut Source) -> AbInput {
+    AbInput {
+        banks: *g.pick(&[0u8, 1, 1, 1, 2, 3, 4, 4, 8, 8, 16, 64, 128, 255]),
+        which: g.int(0u8..=2),
+        wozix: g.int(0u8..=1),
+    }
+}
+
+fn gen_ab(g: &mut Source) -> AbCase {
+    let mut inputs: Vec<AbInput> = Vec::new();
+    match g.int(0u32..6) {
+        0 => {
+            // The P6.10 decision table's corners.
+            inputs.push(AbInput { banks: 1, which: 0, wozix: 1 });
+            inputs.push(AbInput { banks: 1, which: 0, wozix: 0 });
+            inputs.push(AbInput { banks: 1, which: 1, wozix: 1 });
+            inputs.push(AbInput { banks: 1, which: 2, wozix: 1 });
+        }
+        1 => {
+            // Machine sizes with and without the slim image.
+            for banks in [1u8, 2, 4, 8, 16, 64] {
+                if inputs.len() >= AB_MAX_INPUTS {
+                    break;
+                }
+                inputs.push(AbInput { banks, which: 0, wozix: g.int(0u8..=1) });
+            }
+        }
+        2 => {
+            // Manual choices are never diverted.
+            for which in [0u8, 1, 2] {
+                inputs.push(AbInput { banks: *g.pick(&[1u8, 4, 8, 64]), which, wozix: 1 });
+            }
+        }
+        3 => {
+            // Degenerate bank counts (the wrap values stay pinned).
+            for banks in [0u8, 2, 3] {
+                inputs.push(AbInput { banks, which: *g.pick(&[0u8, 1, 2]), wozix: g.int(0u8..=1) });
+            }
+        }
+        4 => {
+            let n = g.int(2usize..=AB_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(ab_input(g));
+            }
+        }
+        _ => {
+            inputs.push(ab_input(g));
+        }
+    }
+    inputs.truncate(AB_MAX_INPUTS);
+    AbCase { inputs }
+}
+
+fn shrink_ab(c: &AbCase, visitor: &mut dyn FnMut(AbCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: AbCase,
+                     visitor: &mut dyn FnMut(AbCase) -> ControlFlow<()>|
+     -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(AbCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        let mut v = c.clone();
+        v.inputs[i] = match v.inputs[i] {
+            AbInput { banks, which, wozix } => AbInput { banks, which, wozix: wozix.min(1) },
+        };
+        try_visit(v, visitor)?;
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_ab(c: &AbCase, g: &mut Source) -> AbCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = match m.inputs[i] {
+            AbInput { .. } => AbInput {
+                banks: *g.pick(&[0u8, 1, 4, 8, 64]),
+                which: g.int(0u8..=2),
+                wozix: g.int(0u8..=1),
+            },
+        };
+    } else if m.inputs.len() < AB_MAX_INPUTS {
+        m.inputs.push(ab_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the a2boot_select slice, shrinker/mutator attached.
+pub fn ab_gen() -> impl ephyra::Gen<Value = AbCase> {
+    gen_ab.with_shrink(shrink_ab).with_mutate(mutate_ab).boxed()
+}

@@ -38,4 +38,5 @@ pub mod httpd_guestbook;
 pub mod dmf;
 pub mod fd_bitmap;
 pub mod dirty_cycle;
+pub mod a2boot_select;
 pub mod zx02;
