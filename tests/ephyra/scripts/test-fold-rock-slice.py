@@ -25,6 +25,8 @@ NOSLICE_SRC = "f64f259ea77a819d0e9734c70f0ce59a264d858b"
 NOSLICE = "ksock_udp_reply"
 NONADD_SRC = "ed54675014e2df89e6237fbc63290afb0e988219"
 NONADD = "ksock_udp_mailbox"
+ACU_SRC = "8f449a27edb45cfec8a0609291e9ae4a397c48ff"
+ACU = "a2boot_c010_uname"
 SCRIPT = Path(__file__).resolve().with_name("fold-rock-slice.py")
 REPO = SCRIPT.parents[3]  # tests/ephyra/scripts -> worktree root
 
@@ -171,7 +173,52 @@ def main():
               "rc=%s %s" % (r.returncode, r.stderr[-200:]))
         run(["git", "checkout", "--", "."], cwd=wt)
 
+        # reset temp tree to base for the bullet-README source control
+        run(["git", "clean", "-fd", "tests/ephyra"], cwd=wt)
+
+        # 3d. sibling slice documented as a bullet inside an existing `##`
+        # section rather than its own heading (A2-1331 `a2boot_c010_uname`):
+        # the bullet block folds and the count/list wiring bumps 54 -> 55.
+        r = fold(wt, "--apply", src=ACU_SRC, slice_name=ACU)
+        check("acu_apply_exit0", r.returncode == 0, (r.stderr or "")[-300:])
+        for rel in ("src/%s.rs" % ACU, "tests/%s_slice.rs" % ACU):
+            want = run(["git", "show", "%s:tests/ephyra/%s" % (ACU_SRC, rel)]).stdout
+            got = (located() / rel).read_text(encoding="utf-8")
+            check("acu_byte_identical:%s" % rel, want == got)
+        readme = (located() / "README.md").read_text(encoding="utf-8")
+        check("acu_bullet_readme", "# 55 slices;" in readme
+              and "- **`a2boot_c010_uname`" in readme
+              and "a2boot_c010_uname (A2-1331)" in readme)
+        camp = (located() / "src/campaign.rs").read_text(encoding="utf-8")
+        check("acu_count_55", "const SLICES: [(&str, SliceFn); 55]" in camp
+              and '("a2boot_c010_uname", run_acu_slice)' in camp
+              and "    AcuCase, acu_gen,\n" in camp)
+        st = run(["git", "status", "--porcelain"], cwd=wt).stdout
+        paths = [l[3:] for l in st.splitlines() if l.strip()]
+        check("acu_only_ephyra",
+              bool(paths) and all(p.startswith("tests/ephyra/") for p in paths), str(paths[:5]))
+
+        # reset temp tree to base, add a pin index, and re-fold: the bullet
+        # block must be inserted before `## Pin index` so the table stays last.
+        run(["git", "checkout", "--", "."], cwd=wt)
+        run(["git", "clean", "-fd", "tests/ephyra"], cwd=wt)
+        rd = located() / "README.md"
+        rd.write_text(rd.read_text(encoding="utf-8")
+                      + "\n## Pin index (artifact SHA-256 prefix -> owning slices)\n\n"
+                        "| Artifact | Owning slices |\n|---|---|\n| `x` `deadbeef` | `y` (1) |\n",
+                      encoding="utf-8")
+        run(["git", "add", "tests/ephyra/README.md"], cwd=wt)
+        run(["git", "-c", "user.email=t@t", "-c", "user.name=t",
+             "commit", "-q", "-m", "pin index base"], cwd=wt)
+        r = fold(wt, "--apply", src=ACU_SRC, slice_name=ACU)
+        check("acu_pinindex_apply_exit0", r.returncode == 0, (r.stderr or "")[-300:])
+        readme = rd.read_text(encoding="utf-8")
+        bi = readme.find("- **`a2boot_c010_uname`")
+        pi = readme.find("## Pin index")
+        check("acu_bullet_before_pinindex", 0 <= bi < pi, "bullet=%d pin=%d" % (bi, pi))
+
         # reset temp tree to base for negative controls
+        run(["git", "checkout", "--", "."], cwd=wt)
         run(["git", "clean", "-fd", "tests/ephyra"], cwd=wt)
 
         # 4. dirty tree refused on apply.

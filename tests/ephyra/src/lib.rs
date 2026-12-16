@@ -66,3 +66,4 @@ pub mod a2benchctl_wire;
 pub mod a2boot_auto_select;
 pub mod ksock_udp_mailbox;
 pub mod ksock_udp_reply;
+pub mod a2boot_c010_uname;

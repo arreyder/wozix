@@ -12546,3 +12546,162 @@ fn mutate_kum(c: &KumCase, g: &mut Source) -> KumCase {
 pub fn kum_gen() -> impl ephyra::Gen<Value = KumCase> {
     gen_kum.with_shrink(shrink_kum).with_mutate(mutate_kum).boxed()
 }
+
+// ---- a2boot_c010_uname slice (A2-1331, ROCK-62) ----
+
+/// Upper bound on cases per `AcuCase` (the witness bundle needs 28).
+pub const ACU_MAX_INPUTS: usize = 28;
+
+/// One a2boot_c010_uname scenario. `kind` selects:
+///   0 keyboard/strobe (`a` stale class 0..=6, `b` fresh class 0..=6,
+///     `c` frame selector 0..=7, `d` unused)
+///   1 release stamp (`a` file state 0..=9, `b` sha selector 0..=3,
+///     `c` utc selector 0..=3, `d` uname mode 0..=3)
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcuInput {
+    pub kind: u8,
+    pub a: u8,
+    pub b: u8,
+    pub c: u8,
+    pub d: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcuCase {
+    pub inputs: Vec<AcuInput>,
+}
+
+impl AcuCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= ACU_MAX_INPUTS
+            && self.inputs.iter().all(|i| match i.kind {
+                0 => i.a <= 6 && i.b <= 6 && i.c <= 7 && i.d == 0,
+                1 => i.a <= 9 && i.b <= 3 && i.c <= 3 && i.d <= 3,
+                _ => false,
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 5
+    }
+}
+
+fn acu_input(g: &mut Source) -> AcuInput {
+    let kind = g.int(0u8..=1);
+    if kind == 0 {
+        AcuInput { kind, a: g.int(0u8..=6), b: g.int(0u8..=6), c: g.int(0u8..=7), d: 0 }
+    } else {
+        AcuInput { kind, a: g.int(0u8..=9), b: g.int(0u8..=3), c: g.int(0u8..=3), d: g.int(0u8..=3) }
+    }
+}
+
+fn acu_witness_inputs() -> Vec<AcuInput> {
+    let raw: [(u8, u8, u8, u8, u8); 28] = [
+        (0, 0, 0, 0, 0),
+        (0, 4, 0, 0, 0),
+        (0, 1, 0, 0, 0),
+        (0, 6, 0, 0, 0),
+        (0, 0, 4, 1, 0),
+        (0, 0, 2, 1, 0),
+        (0, 0, 3, 2, 0),
+        (0, 0, 5, 3, 0),
+        (0, 0, 1, 6, 0),
+        (0, 4, 1, 5, 0),
+        (0, 1, 2, 1, 0),
+        (0, 4, 4, 7, 0),
+        (1, 0, 0, 0, 2),
+        (1, 0, 1, 1, 2),
+        (1, 0, 2, 2, 2),
+        (1, 0, 1, 0, 2),
+        (1, 4, 0, 0, 1),
+        (1, 5, 0, 0, 1),
+        (1, 7, 0, 0, 1),
+        (1, 9, 0, 0, 1),
+        (1, 6, 0, 0, 1),
+        (1, 8, 0, 0, 1),
+        (1, 1, 0, 0, 1),
+        (1, 2, 0, 0, 1),
+        (1, 3, 0, 0, 1),
+        (1, 1, 3, 3, 2),
+        (1, 0, 0, 0, 0),
+        (1, 0, 0, 0, 3),
+    ];
+    raw.iter().map(|&(kind, a, b, c, d)| AcuInput { kind, a, b, c, d }).collect()
+}
+
+fn gen_acu(g: &mut Source) -> AcuCase {
+    let mut inputs: Vec<AcuInput> = Vec::new();
+    match g.int(0u32..5) {
+        0 => inputs = acu_witness_inputs(),
+        1 => {
+            for (a, b, c) in [(0u8, 0u8, 0u8), (4, 0, 0), (1, 0, 0), (0, 4, 1), (0, 2, 1), (0, 3, 2)] {
+                inputs.push(AcuInput { kind: 0, a, b, c, d: 0 });
+            }
+        }
+        2 => {
+            for (a, b, c, d) in [(0u8, 0u8, 0u8, 2u8), (4, 0, 0, 1), (5, 0, 0, 1), (9, 0, 0, 1), (1, 0, 0, 1), (2, 0, 0, 1)] {
+                inputs.push(AcuInput { kind: 1, a, b, c, d });
+            }
+        }
+        3 => {
+            let n = g.int(2usize..=ACU_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(acu_input(g));
+            }
+        }
+        _ => inputs.push(acu_input(g)),
+    }
+    inputs.truncate(ACU_MAX_INPUTS);
+    AcuCase { inputs }
+}
+
+fn shrink_acu(c: &AcuCase, visitor: &mut dyn FnMut(AcuCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: AcuCase, visitor: &mut dyn FnMut(AcuCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(AcuCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        for field in 0..5usize {
+            let mut v = c.clone();
+            let old = v.inputs[i].clone();
+            let pulled = match field {
+                0 if old.a != 0 => { v.inputs[i].a = 0; true }
+                1 if old.b != 0 => { v.inputs[i].b = 0; true }
+                2 if old.c != 0 => { v.inputs[i].c = 0; true }
+                3 if old.d != 0 => { v.inputs[i].d = 0; true }
+                4 => { v.inputs[i].kind = 0; v.inputs[i].a = 0; v.inputs[i].b = 0; v.inputs[i].c = 0; v.inputs[i].d = 0; true }
+                _ => false,
+            };
+            if pulled && v.in_support() {
+                try_visit(v, visitor)?;
+            }
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_acu(c: &AcuCase, g: &mut Source) -> AcuCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = acu_input(g);
+    } else if m.inputs.len() < ACU_MAX_INPUTS {
+        m.inputs.push(acu_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the a2boot_c010_uname slice, shrinker/mutator attached.
+pub fn acu_gen() -> impl ephyra::Gen<Value = AcuCase> {
+    gen_acu.with_shrink(shrink_acu).with_mutate(mutate_acu).boxed()
+}

@@ -23,6 +23,10 @@ deterministically:
   `src/lib.rs`, `tests/campaign_slice.rs`,
   `scripts/check-campaign-manifest.py`, and `README.md`, with
   slice counts bumped N -> N+1;
+* README slice block: a `## ... <slice>` section or, for a sibling
+  slice that documents itself as a `- **`<slice>`**` bullet inside
+  an existing section (A2-1331), that bullet block; inserted
+  before an existing `## Pin index` so the pin table stays last;
 * an honest fold trailer recording target base SHA, source
   commit SHA, and the renumbered slice index in this tree.
 
@@ -297,10 +301,26 @@ def plan_fold(git_root, ephyra, src, slice_name):
     readme = "".join(lines)
     src_readme = show(git_root, full_src, "%s/README.md" % EPHYRA_PREFIX)
     heads = [mm.start() for mm in re.finditer(r"\n## [^\n]*%s" % re.escape(slice_name), src_readme)]
-    if not heads:
-        raise FoldError("missing anchor: README section for %s in source commit" % slice_name)
-    section = src_readme[heads[-1]:].strip("\n")
-    new_texts["README.md"] = readme.rstrip("\n") + "\n\n" + section + "\n"
+    if heads:
+        section = src_readme[heads[-1]:].strip("\n")
+    else:
+        # A sibling slice may document itself as a bullet inside an existing
+        # `##` section instead of starting its own heading (A2-1331). Extract
+        # the bullet block up to the next top-level bullet or heading.
+        bm = re.search(r"\n- \*\*`%s`" % re.escape(slice_name), src_readme)
+        if not bm:
+            raise FoldError("missing anchor: README section for %s in source commit" % slice_name)
+        tail = src_readme[bm.start():]
+        endm = re.search(r"\n(?=- \*\*|## )", tail[1:])
+        section = (tail[:1 + endm.start()] if endm else tail).strip("\n")
+    # Keep an existing pin index last: insert the slice block before it when
+    # the target README has one, otherwise append (pre-pin-index targets).
+    pin = re.search(r"\n## Pin index[^\n]*\n", readme)
+    if pin:
+        new_texts["README.md"] = (readme[:pin.start()].rstrip("\n") + "\n\n" + section
+                                   + "\n" + readme[pin.start():])
+    else:
+        new_texts["README.md"] = readme.rstrip("\n") + "\n\n" + section + "\n"
 
     return {"count": count, "full_src": full_src, "payloads": payloads, "texts": new_texts,
             "has_slice_test": slice_test in set(listed)}

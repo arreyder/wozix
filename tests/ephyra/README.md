@@ -51,7 +51,7 @@ CARGO_BUILD_JOBS=6 cargo run -- perfreplay <perfcase.json> [--mutate] # two iden
 CARGO_BUILD_JOBS=6 cargo run -- tinycase <tinycase.json> [--mutate]  # #6 tinyfmt {"v":i32,"h":u16} (A2-1100)
 CARGO_BUILD_JOBS=6 cargo run -- tinyreplay <tinycase.json> [--mutate] # two identical tinyfmt runs or exit 1
 CARGO_BUILD_JOBS=6 cargo run -- campaign [--cases 150] [--smoke] [--seeds 0xA21100,0xA21101] [--out PATH]
-    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 58 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276), rc_conf_parse (A2-1278), httpd_core_parse (A2-1280), telnet_iac_proto (A2-1283), pwdb_pwhash (A2-1285), spflash_core (A2-1300), inetd_telnet_text (A2-1302), bye_unit_handoff (A2-1306), idle_t1_rearm (A2-1309), a2bench_boot (A2-1305), bye_root_handoff (A2-1313), ssc_hold_tx_dirty (A2-1316), a2benchctl_wire (A2-1310), a2boot_auto_select (A2-1325), ksock_udp_reply (A2-1323), ksock_udp_mailbox (A2-1327)
+    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 59 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276), rc_conf_parse (A2-1278), httpd_core_parse (A2-1280), telnet_iac_proto (A2-1283), pwdb_pwhash (A2-1285), spflash_core (A2-1300), inetd_telnet_text (A2-1302), bye_unit_handoff (A2-1306), idle_t1_rearm (A2-1309), a2bench_boot (A2-1305), bye_root_handoff (A2-1313), ssc_hold_tx_dirty (A2-1316), a2benchctl_wire (A2-1310), a2boot_auto_select (A2-1325), ksock_udp_reply (A2-1323), ksock_udp_mailbox (A2-1327), a2boot_c010_uname (A2-1331)
 CARGO_BUILD_JOBS=6 cargo run -- guestcov [--slice copy|bank1] [--cases 24] [--out PATH]  # A2-1135 generator comparison
 tests/ephyra/scripts/run-campaign.sh [--cases 150] [--out PATH]  # same, under the 4 GiB cap
 ```
@@ -1045,6 +1045,39 @@ untouched. Run it under `ulimit -v 4194304`.
   `PollEmptyReady`, `UnboundAccepted`, `StatusInClear`,
   `HupDropped`, `RecvConsumesOnRefuse`).
 
+## A2-1331 slice (`a2boot_c010_uname`)
+
+- **`a2boot_c010_uname` (`src/a2boot_c010_uname.rs`, ROCK-62)**:
+  the P0-A2BOOT-C010-AND-UNAME contract (A2-1331 spec slice:
+  the production change was still queued when this landed, so the
+  slice pins the specified behavior as an independent reference
+  model plus sha256-pinned integration points from read-only
+  a2-1314 (`4c6d20b2`; `$A2_ACU_TREE`, sibling `a2-1314`
+  default): `os/maux/a2boot/main.c` (`$C010` `KBDSTRB`, `key()`
+  high-bit read, `countdown()` polling `key()`, the
+  `show_menu(); which = countdown();` call site) and
+  `third_party/src/maux-patched/src/bin/uname.s` (XCU `snrvma`
+  fixed-order field contract). Modeled rules: a stale `$C000`
+  latch is cleared via `$C010` before `countdown()` so unattended
+  boots return 0; fresh `'1'`/CR -> 0, `'2'` -> 1, `'6'` -> 3,
+  other -> 2 (menu); `/etc/wozix-release` (`<40-hex sha>
+  <RFC3339Z utc>`) is read with a <=127-byte bound and strict
+  shape/charset/range checks; a valid stamp renders
+  `1.0+g<sha8>+<HHMM>` (<=24 B, no spaces) with the exact `1.0`
+  fallback for absent/malformed files; `uname -a` keeps its five
+  fixed-order fields and Drive 1 vs Drive 4 builds stay
+  distinguishable. Checks are `acu:c010-stale-trap`/
+  `acu:c010-fresh-lost`/`acu:key-map`/`acu:stamp-valid`/
+  `acu:stamp-sha-charset`/`acu:stamp-utc-format`/
+  `acu:stamp-utc-range`/`acu:stamp-utc-sep`/`acu:stamp-extra`/
+  `acu:stamp-truncate`/`acu:stamp-fallback`/
+  `acu:stamp-distinct`/`acu:stamp-bound`/`acu:uname-fields`/
+  `acu:pin`; sixteen mutations kill (`StaleNoClear`, `ClearLate`,
+  `ClearSwallowsFresh`, `UnknownToBoot`, `KeySixAsMenu`,
+  `NoShapeCheck`, `OverlongAccept`, `ShaUpperOk`, `ShaShortOk`,
+  `UtcNoZOk`, `UtcMonthOk`, `SepTabOk`, `SilentFallback`,
+  `ConstantBuildId`, `VersionBloat`, `UnameDropVersion`).
+
 ## Pin index (artifact SHA-256 prefix -> owning slices)
 
 Shared DUT artifacts pinned by more than one slice. Update this
@@ -1057,7 +1090,8 @@ table in the same commit whenever a slice's pin constants change;
 | `handoff.h` `44c7a1ae` | `bye_unit_handoff` (50; a2-1294 revision) |
 | `handoff.h` `2849cbff` | `bye_root_handoff` (53), `a2boot_auto_select` (56; folded revision) |
 | `ser.s` applied `96569cd2` | `ssc_hold_tx_dirty` (54) |
-| `main.c` `ad30b98e` | `a2boot_auto_select` (56) |
+| `main.c` `ad30b98e` | `a2boot_auto_select` (56), `a2boot_c010_uname` (59) |
+| `uname.s` `08bbc148` | `a2boot_c010_uname` (59) |
 | `ksock.h` `5731c938` | `ksock_udp_reply` (57), `ksock_udp_mailbox` (58) |
 | `w5100.s` `3f75353c` | `ksock_udp_reply` (57), `ksock_udp_mailbox` (58) |
 | `w5100-abi.md` `52df11ce` | `ksock_udp_mailbox` (58) |
