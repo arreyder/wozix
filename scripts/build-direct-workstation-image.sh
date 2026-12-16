@@ -94,14 +94,32 @@ ENABLE_INETD=NO
 ENABLE_CROND=NO
 ENABLE_NETD=NO
 SYSLOG_HOST=
+# P6.8: boot-time dirty-superblock policy (0 kernel bytes). The kernel
+# already warns when "/" was not unmounted cleanly at mount; FSCK_ON_DIRTY=YES
+# adds an /etc/rc check of FSCK_IMAGE (read-only, or fsck -p when
+# FSCK_AUTO_REPAIR=YES). Off by default: a clean boot is silent.
+FSCK_ON_DIRTY=NO
+FSCK_AUTO_REPAIR=NO
+FSCK_IMAGE=/mnt/MINIX
 RC
 cat >"$W/etc/rc" <<'RC'
 # /etc/rc -- direct boot (A2-882). The kernel has reported the hardware; this
 # reports what is started, to the screen and to /var/log/dmesg.
 ok() { echo "[ OK ] $*"; echo "[ OK ] $*" >>/var/log/dmesg; }
+warn() { echo "[WARN] $*"; echo "[WARN] $*" >>/var/log/dmesg; }
 fail() { echo "[FAIL] $*"; echo "[FAIL] $*" >>/var/log/dmesg; }
 rm -rf /tmp/* /var/run/*
 ok "Cleared /tmp and /var/run"
+# P6.8: opt-in dirty-superblock hook (FSCK_ON_DIRTY / FSCK_AUTO_REPAIR /
+# FSCK_IMAGE in /etc/rc.conf). The kernel reports a "/" that was not
+# unmounted cleanly at mount time; `service fsck` (C, in /bin/service)
+# checks FSCK_IMAGE read-only, or preens it with `fsck -p` when asked.
+# Silent and inert unless FSCK_ON_DIRTY=YES, so a clean boot is unchanged.
+# The policy lives in service(1) rather than in shell so the one-pass
+# rc.conf parse stays in C -- an awk/read loop here measured tens of
+# millions of cycles of extra boot and shifted the fixed-cycle serial
+# tests.
+service fsck || warn "dirty volume: run fsck -p (or set FSCK_AUTO_REPAIR=YES)"
 # P4.2: the Buddy Holly boot chime. Silent and instant when slot 4 is
 # empty, and skipped when /boot/cmdline (which chime reads itself) says
 # nochime; the kernel's timer probe uses the same card, so there is

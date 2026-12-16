@@ -53,6 +53,7 @@ static void usage(void)
             "       service [-f /etc/rc.conf] [-p piddir] [-b cmdline] <name> enable|disable\n"
             "       service [-f /etc/rc.conf] [-p piddir] [-b cmdline] list\n"
             "       service [-f /etc/rc.conf] [-p piddir] [-b cmdline] boot\n"
+            "       service [-f /etc/rc.conf] fsck\n"
             "       service [-f /etc/rc.conf] [-p piddir] [-b cmdline] runlevel [<1|2|3>]\n");
 }
 
@@ -495,6 +496,48 @@ static int cmd_enable(const char *conf, const char *name, int yes)
     return 0;
 }
 
+/* P6.8: boot-time dirty-superblock policy. FSCK_ON_DIRTY=YES runs
+ * /bin/fsck on FSCK_IMAGE (read-only, or `-p` when FSCK_AUTO_REPAIR=YES)
+ * and returns 0 when the image is clean or repaired, 1 when it reported a
+ * finding without repairing it, and 2 on an operational error. Off by
+ * default: prints nothing and returns 0, so a clean boot is unchanged. */
+static int cmd_fsck(const struct rc_conf *c)
+{
+    char *av[4];
+    int st;
+
+    if (!c->fsck_on_dirty)
+        return 0;
+    if (!c->fsck_image[0]) {
+        fprintf(stderr, "fsck: FSCK_IMAGE is not set\n");
+        return 2;
+    }
+    av[0] = (char *)"/bin/fsck";
+    if (c->fsck_auto_repair) {
+        av[1] = (char *)"-p";
+        av[2] = (char *)c->fsck_image;
+        av[3] = 0;
+    } else {
+        av[1] = (char *)c->fsck_image;
+        av[2] = 0;
+    }
+    st = run_wait(av[0], av);
+    if (st < 0) {
+        fprintf(stderr, "fsck: %s: spawn failed\n", c->fsck_image);
+        return 2;
+    }
+    if (st == 0) {
+        printf("fsck: %s is clean\n", c->fsck_image);
+        return 0;
+    }
+    if (st == 1) {
+        printf("fsck: %s repaired\n", c->fsck_image);
+        return 0;
+    }
+    fprintf(stderr, "fsck: %s: status %d\n", c->fsck_image, st);
+    return st == 4 ? 1 : 2;
+}
+
 static int cmd_boot(const struct rc_conf *c)
 {
     int i, level = boot_runlevel(c);
@@ -543,6 +586,8 @@ int main(int argc, char *argv[])
         return cmd_list(&c);
     if (strcmp(argv[argi], "boot") == 0)
         return cmd_boot(&c);
+    if (strcmp(argv[argi], "fsck") == 0)
+        return cmd_fsck(&c);
     if (strcmp(argv[argi], "runlevel") == 0)
         return cmd_runlevel(&c, argc, argv, argi);
     {

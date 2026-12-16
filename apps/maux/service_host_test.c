@@ -288,6 +288,35 @@ static void test_enable(void)
     }
 }
 
+/* P6.8: the dirty-superblock policy keys in /etc/rc.conf. */
+static void test_fsck_conf(void)
+{
+    struct rc_conf c;
+
+    check(rc_conf_parse("VIDMODE=80\n", &c) == 0 && c.fsck_on_dirty == 0 &&
+              c.fsck_auto_repair == 0 && strcmp(c.fsck_image, "/mnt/MINIX") == 0,
+          "fsck: defaults are off with /mnt/MINIX");
+    check(rc_conf_parse("FSCK_ON_DIRTY=YES\nFSCK_AUTO_REPAIR=YES\n"
+                        "FSCK_IMAGE=/root/dirty.img\n", &c) == 0 &&
+              c.fsck_on_dirty == 1 && c.fsck_auto_repair == 1 &&
+              strcmp(c.fsck_image, "/root/dirty.img") == 0,
+          "fsck: YES/YES/image parse");
+    check(rc_conf_parse("FSCK_ON_DIRTY=no\n", &c) == 0 && c.fsck_on_dirty == 0,
+          "fsck: no is accepted as off");
+    check(rc_conf_parse("FSCK_ON_DIRTY=maybe\n", &c) != 0,
+          "fsck: a bad bool is a parse error");
+    {
+        char val[RC_HOST_MAX + 8];
+        char line[RC_HOST_MAX + 32];
+        int i;
+        for (i = 0; i < (int)sizeof val - 1; ++i)
+            val[i] = 'x';
+        val[sizeof val - 1] = '\0';
+        snprintf(line, sizeof line, "FSCK_IMAGE=%s\n", val);
+        check(rc_conf_parse(line, &c) != 0, "fsck: an over-long image path is refused");
+    }
+}
+
 /* A2-1105: read a daemon pid from the private pid dir (0 = none). */
 static int named_pid(const char *name)
 {
@@ -720,6 +749,7 @@ int main(int argc, char *argv[])
           "runlevel file path = /tmp/runlevel");
 
     test_enable();
+    test_fsck_conf();
     check(rc_service_lookup("../x") == 0, "traversal '../x' rejected");
     check(rc_service_lookup("") == 0, "empty name rejected");
     check(rc_service_lookup("abcdefghijk") == 0, "too-long name (11) rejected");

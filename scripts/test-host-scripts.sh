@@ -109,6 +109,8 @@ echo "== host-scripts: SYS_KSTAT op 2 batched scan (A2-1103) =="
 bash scripts/test-kstat-batch.sh
 echo "== host-scripts: service-manager runlevels (P5.1, A2-1105) =="
 bash scripts/test-maux-service.sh --stage-only
+echo "== host-scripts: dirty-mount fsck hook (P6.8, A2-1211) =="
+python3 -I -B scripts/test-dirty-mount-fsck.py
 echo "== host-scripts: NUC-CI failure watcher + ci pipeline (A2-1111) =="
 echo "SKIP: scripts/test_ci_failure_watcher.py (excluded from public repo: private lab infrastructure)"
 echo "SKIP: scripts/test_woodpecker_pipeline.py (excluded from public repo: private lab infrastructure)"

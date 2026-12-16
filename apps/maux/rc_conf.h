@@ -65,6 +65,10 @@ struct rc_conf {
     int  enable_gopherd;            /* 0/1 (A2-1105) */
     char syslog_host[RC_HOST_MAX];
     int  default_runlevel;          /* 1..3, from DEFAULT_RUNLEVEL */
+    /* P6.8: boot-time dirty-superblock policy (0 kernel bytes). */
+    int  fsck_on_dirty;             /* 0/1: run /bin/fsck on FSCK_IMAGE */
+    int  fsck_auto_repair;          /* 0/1: fsck -p instead of read-only */
+    char fsck_image[RC_HOST_MAX];   /* image to check (default /mnt/MINIX) */
     /* Explicit ENABLE_* overrides: -1 unset (preset applies), 0, 1. */
     int  exp_dmesg, exp_timesync, exp_inetd, exp_crond, exp_netd;
     int  exp_httpd, exp_gopherd;
@@ -178,6 +182,9 @@ static void rc_conf_defaults(struct rc_conf *c)
     c->default_runlevel = RC_DEFAULT_RUNLEVEL;
     c->timesync_host[0] = '\0';
     c->syslog_host[0] = '\0';
+    c->fsck_on_dirty = 0;
+    c->fsck_auto_repair = 0;
+    strcpy(c->fsck_image, "/mnt/MINIX");
     rc_conf_resolve(c);
 }
 
@@ -321,6 +328,20 @@ static int rc_conf_parse(const char *text, struct rc_conf *c)
             if (strlen(val) >= sizeof c->syslog_host)
                 return -1;
             strcpy(c->syslog_host, val);
+        } else if (rc_ieq(key, "FSCK_ON_DIRTY")) {
+            int b = rc_bool(val);
+            if (b < 0)
+                return -1;
+            c->fsck_on_dirty = b;
+        } else if (rc_ieq(key, "FSCK_AUTO_REPAIR")) {
+            int b = rc_bool(val);
+            if (b < 0)
+                return -1;
+            c->fsck_auto_repair = b;
+        } else if (rc_ieq(key, "FSCK_IMAGE")) {
+            if (strlen(val) >= sizeof c->fsck_image)
+                return -1;
+            strcpy(c->fsck_image, val);
         }
         /* else: unknown key, ignore */
     }
