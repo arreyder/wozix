@@ -11264,3 +11264,191 @@ fn mutate_itr(c: &ItrCase, g: &mut Source) -> ItrCase {
 pub fn itr_gen() -> impl ephyra::Gen<Value = ItrCase> {
     gen_itr.with_shrink(shrink_itr).with_mutate(mutate_itr).boxed()
 }
+
+// ---- a2bench_boot slice (A2-1305, ROCK-52) ----
+
+/// Upper bound on cases per `BbCase` (the witness bundle needs 17).
+pub const BB_MAX_INPUTS: usize = 20;
+
+/// One a2bench_boot scenario. `kind` selects:
+///   0 boot request (a unit 0..=255, b signature mode 0..=3, c read mode
+///     0..=1, d repeat 0..=2)
+///   1 console burst (a burst pool index 0..=14, b reset sfill 0..=1)
+///   2 con_cmd line (a line pool index 0..=8)
+///   3 ssc_init registers (a == 0)
+///   4 guest `sp_call` run (a unit 1..=8, b sig mode 0..=3, c read mode
+///     0..=1, d zero-page fill seed)
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BbInput {
+    pub kind: u8,
+    pub a: u8,
+    pub b: u8,
+    pub c: u8,
+    pub d: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BbCase {
+    pub inputs: Vec<BbInput>,
+}
+
+impl BbCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= BB_MAX_INPUTS
+            && self.inputs.iter().all(|i| match i.kind {
+                0 => i.b <= 3 && i.c <= 1 && i.d <= 2,
+                1 => i.a <= 14 && i.b <= 1 && i.c == 0 && i.d == 0,
+                2 => i.a <= 8 && i.b == 0 && i.c == 0 && i.d == 0,
+                3 => i.a == 0 && i.b == 0 && i.c == 0 && i.d == 0,
+                4 => (1..=8).contains(&i.a) && i.b <= 3 && i.c <= 1,
+                _ => false,
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 5
+    }
+}
+
+fn bb_input(g: &mut Source) -> BbInput {
+    let kind = g.int(0u8..=4);
+    match kind {
+        0 => BbInput { kind, a: g.int(0u8..=255), b: g.int(0u8..=3), c: g.int(0u8..=1), d: g.int(0u8..=2) },
+        1 => BbInput { kind, a: g.int(0u8..=14), b: g.int(0u8..=1), c: 0, d: 0 },
+        2 => BbInput { kind, a: g.int(0u8..=8), b: 0, c: 0, d: 0 },
+        3 => BbInput { kind, a: 0, b: 0, c: 0, d: 0 },
+        _ => BbInput { kind, a: g.int(1u8..=8), b: g.int(0u8..=3), c: g.int(0u8..=1), d: g.int(0u8..=255) },
+    }
+}
+
+fn bb_witness_inputs() -> Vec<BbInput> {
+    // One tripwire per mutation family (see a2bench_boot::BB_MUTATIONS).
+    let raw: [(u8, u8, u8, u8, u8); 11] = [
+        (4, 2, 0, 0, 0x11), // guest: good boot (sig, zp, dispatch, handoff)
+        (4, 1, 1, 0, 0x22), // guest: bad first signature
+        (4, 3, 0, 1, 0x33), // guest: card read error
+        (0, 0, 0, 0, 0),    // unit 0 refused
+        (0, 9, 0, 0, 0),    // unit 9 refused
+        (0, 3, 3, 0, 0),    // no SmartPort -> BE_NOSMART
+        (0, 3, 0, 0, 1),    // repeat answered from cache
+        (0, 5, 0, 0, 0),    // a good boot and its ACK order
+        (3, 0, 0, 0, 0),    // ssc_init $01/$1E
+        (1, 14, 1, 0, 0),   // "boot\x002" injection tripwire
+        (1, 8, 1, 0, 0),    // "A2"+NUL burst: frame path
+    ];
+    let mut inputs: Vec<BbInput> = raw
+        .iter()
+        .map(|&(kind, a, b, c, d)| BbInput { kind, a, b, c, d })
+        .collect();
+    // lone 'A' / '2' / CR: the trailing-'A' defer tripwire
+    inputs.push(BbInput { kind: 1, a: 10, b: 1, c: 0, d: 0 });
+    inputs.push(BbInput { kind: 1, a: 11, b: 0, c: 0, d: 0 });
+    inputs.push(BbInput { kind: 1, a: 13, b: 0, c: 0, d: 0 });
+    inputs
+}
+
+/// A guest run is an `a2emu65` child; keep the campaign bounded.
+fn cap_guest_inputs(inputs: &mut [BbInput], max: usize) {
+    let mut n = 0;
+    for i in inputs.iter_mut() {
+        if i.kind == 4 {
+            n += 1;
+            if n > max {
+                *i = BbInput { kind: 0, a: 1, b: 0, c: 0, d: 0 };
+            }
+        }
+    }
+}
+
+fn gen_bb(g: &mut Source) -> BbCase {
+    let mut inputs: Vec<BbInput> = Vec::new();
+    match g.int(0u32..5) {
+        0 => inputs = bb_witness_inputs(),
+        1 => {
+            for (kind, a, b, c, d) in [
+                (0u8, 1u8, 0u8, 0u8, 1u8),
+                (0, 8, 0, 0, 0),
+                (0, 9, 0, 0, 2),
+                (0, 2, 3, 0, 0),
+                (0, 4, 0, 1, 0),
+                (2, 0, 0, 0, 0),
+                (1, 0, 1, 0, 0),
+                (1, 9, 1, 0, 0),
+                (4, 1, 0, 0, 7),
+            ] {
+                inputs.push(BbInput { kind, a, b, c, d });
+            }
+        }
+        2 => {
+            inputs = vec![
+                BbInput { kind: 1, a: 8, b: 1, c: 0, d: 0 },
+                BbInput { kind: 1, a: 7, b: 0, c: 0, d: 0 },
+                BbInput { kind: 1, a: 10, b: 1, c: 0, d: 0 },
+                BbInput { kind: 1, a: 11, b: 0, c: 0, d: 0 },
+                BbInput { kind: 1, a: 13, b: 0, c: 0, d: 0 },
+                BbInput { kind: 2, a: 5, b: 0, c: 0, d: 0 },
+                BbInput { kind: 3, a: 0, b: 0, c: 0, d: 0 },
+            ];
+        }
+        3 => {
+            let n = g.int(2usize..=8);
+            for _ in 0..n {
+                inputs.push(bb_input(g));
+            }
+        }
+        _ => inputs.push(bb_input(g)),
+    }
+    inputs.truncate(BB_MAX_INPUTS);
+    cap_guest_inputs(&mut inputs, 3);
+    BbCase { inputs }
+}
+
+fn shrink_bb(c: &BbCase, visitor: &mut dyn FnMut(BbCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: BbCase, visitor: &mut dyn FnMut(BbCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(BbCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        for field in 0..4usize {
+            let mut v = c.clone();
+            let old = v.inputs[i].clone();
+            let pulled = match field {
+                0 if old.a != 0 => { v.inputs[i].a = 0; true }
+                1 if old.b != 0 => { v.inputs[i].b = 0; true }
+                2 if old.c != 0 => { v.inputs[i].c = 0; true }
+                3 if old.d != 0 => { v.inputs[i].d = 0; true }
+                _ => false,
+            };
+            if pulled {
+                try_visit(v, visitor)?;
+            }
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_bb(c: &BbCase, g: &mut Source) -> BbCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = bb_input(g);
+    } else if m.inputs.len() < BB_MAX_INPUTS {
+        m.inputs.push(bb_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the a2bench_boot slice, shrinker/mutator attached.
+pub fn bb_gen() -> impl ephyra::Gen<Value = BbCase> {
+    gen_bb.with_shrink(shrink_bb).with_mutate(mutate_bb).boxed()
+}

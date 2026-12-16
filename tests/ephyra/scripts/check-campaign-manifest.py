@@ -12,9 +12,17 @@ the campaign never writes a tracked file) and this script gates it:
 * the manifest records the guest-coverage counts.
 
 Usage:
-    python3 -I -B tests/ephyra/scripts/check-campaign-manifest.py PATH
+    python3 -I -B tests/ephyra/scripts/check-campaign-manifest.py [PATH]
+
+With no PATH, the latest campaign manifest is resolved from
+$A2_CAMPAIGN_MANIFEST, the pointer file run-campaign.sh leaves at
+/tmp/wozix-campaign-manifest.latest, ./campaign-manifest.json,
+tests/ephyra/campaign-manifest.json, or the newest
+/tmp/a2ephyra-campaign-*/campaign-manifest.json. If none exists a
+concise usage error is printed (exit 2, no traceback).
 """
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -46,7 +54,7 @@ def check(path):
                      "tmpfs_dispatch_ops", "telnet_iac_codec",
                      "inetd_conf_parse", "cb_pool_geom", "rc_conf_parse",
                      "httpd_core_parse", "telnet_iac_proto", "pwdb_pwhash",
-                     "spflash_core", "inetd_telnet_text", "bye_unit_handoff", "idle_t1_rearm"):
+                     "spflash_core", "inetd_telnet_text", "bye_unit_handoff", "idle_t1_rearm", "a2bench_boot"):
         if required not in {s.get("slice") for s in slices}:
             errors.append("slice missing: %s" % required)
 
@@ -89,8 +97,59 @@ def check(path):
     return 0
 
 
+POINTER = Path("/tmp/wozix-campaign-manifest.latest")
+
+
+def resolve_default():
+    env = os.environ.get("A2_CAMPAIGN_MANIFEST")
+    if env:
+        return Path(env) if Path(env).is_file() else None
+    script_dir = Path(__file__).resolve().parent
+    cands = []
+    try:
+        pointed = POINTER.read_text(encoding="utf-8").strip()
+        if pointed:
+            cands.append(Path(pointed))
+    except OSError:
+        pass
+    cands += [
+        Path.cwd() / "campaign-manifest.json",
+        Path.cwd() / "tests/ephyra/campaign-manifest.json",
+        script_dir.parent / "campaign-manifest.json",
+    ]
+    for c in cands:
+        if c.is_file():
+            return c
+    newest = None
+    for c in Path("/tmp").glob("a2ephyra-campaign-*/campaign-manifest.json"):
+        if c.is_file() and (newest is None or c.stat().st_mtime > newest.stat().st_mtime):
+            newest = c
+    return newest
+
+
+def main(argv):
+    if len(argv) > 2:
+        print("usage: check-campaign-manifest.py [MANIFEST_PATH]", file=sys.stderr)
+        return 2
+    if len(argv) == 2:
+        path = Path(argv[1])
+        if not path.is_file():
+            print("check-campaign-manifest: no such manifest: %s" % path, file=sys.stderr)
+            print("usage: check-campaign-manifest.py [MANIFEST_PATH]", file=sys.stderr)
+            return 2
+    else:
+        path = resolve_default()
+        if path is None:
+            print("check-campaign-manifest: no campaign manifest found "
+                  "(run scripts/run-campaign.sh first, or pass a path)", file=sys.stderr)
+            print("usage: check-campaign-manifest.py [MANIFEST_PATH]", file=sys.stderr)
+            return 2
+    try:
+        return check(path)
+    except (OSError, ValueError) as e:
+        print("check-campaign-manifest: cannot read %s: %s" % (path, e), file=sys.stderr)
+        return 2
+
+
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        print(__doc__)
-        sys.exit(2)
-    sys.exit(check(sys.argv[1]))
+    sys.exit(main(sys.argv))

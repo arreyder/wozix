@@ -23,4 +23,26 @@ export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}"
 export CCACHE_DISABLE="${CCACHE_DISABLE:-1}"
 if [ -d /tmp/wozix-cargo-home ]; then export CARGO_HOME="${CARGO_HOME:-/tmp/wozix-cargo-home}"; fi
 cd "$(dirname "$0")/.."
-exec cargo run --offline --quiet -- campaign "$@"
+# A2-1311: resolve and report the manifest path so callers (and
+# check-campaign-manifest.py with no argument) can find it. The
+# campaign binary prints the path it wrote, but a default --out is a
+# per-pid temp dir, so record the resolved path in a pointer file.
+manifest_out=""
+prev=""
+for a in "$@"; do
+    if [ "$prev" = "--out" ]; then manifest_out="$a"; fi
+    case "$a" in --out=*) manifest_out="${a#--out=}" ;; esac
+    prev="$a"
+done
+set +e
+cargo run --offline --quiet -- campaign "$@"
+status=$?
+set -e
+if [ -z "$manifest_out" ]; then
+    manifest_out=$(find "${TMPDIR:-/tmp}" -maxdepth 2 -path '*/a2ephyra-campaign-*/campaign-manifest.json' -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n 1 | cut -d' ' -f2-)
+fi
+if [ -n "$manifest_out" ]; then
+    printf '%s\n' "$manifest_out" > "${TMPDIR:-/tmp}/a2-campaign-manifest.latest" 2>/dev/null || true
+    echo "run-campaign: manifest: $manifest_out"
+fi
+exit $status

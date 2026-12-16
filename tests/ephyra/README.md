@@ -51,7 +51,7 @@ CARGO_BUILD_JOBS=6 cargo run -- perfreplay <perfcase.json> [--mutate] # two iden
 CARGO_BUILD_JOBS=6 cargo run -- tinycase <tinycase.json> [--mutate]  # #6 tinyfmt {"v":i32,"h":u16} (A2-1100)
 CARGO_BUILD_JOBS=6 cargo run -- tinyreplay <tinycase.json> [--mutate] # two identical tinyfmt runs or exit 1
 CARGO_BUILD_JOBS=6 cargo run -- campaign [--cases 150] [--smoke] [--seeds 0xA21100,0xA21101] [--out PATH]
-    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 51 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276), rc_conf_parse (A2-1278), httpd_core_parse (A2-1280), telnet_iac_proto (A2-1283), pwdb_pwhash (A2-1285), spflash_core (A2-1300), inetd_telnet_text (A2-1302), bye_unit_handoff (A2-1306), idle_t1_rearm (A2-1309)
+    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 52 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276), rc_conf_parse (A2-1278), httpd_core_parse (A2-1280), telnet_iac_proto (A2-1283), pwdb_pwhash (A2-1285), spflash_core (A2-1300), inetd_telnet_text (A2-1302), bye_unit_handoff (A2-1306), idle_t1_rearm (A2-1309), a2bench_boot (A2-1305)
 CARGO_BUILD_JOBS=6 cargo run -- guestcov [--slice copy|bank1] [--cases 24] [--out PATH]  # A2-1135 generator comparison
 tests/ephyra/scripts/run-campaign.sh [--cases 150] [--out PATH]  # same, under the 4 GiB cap
 ```
@@ -864,3 +864,20 @@ untouched. Run it under `ulimit -v 4194304`.
   `OrderSwap`, `CorrectRace`, `IdleModeGate`, `IdleBit`,
   `IdleNoClear`, `LatchSwap`, `IdleAlwaysClear`, `IdleIerGate`,
   `RecoverStuckVia`, `RecoverDeadRevives`).
+
+## A2-1305 slice (`a2bench_boot`)
+
+- **`a2bench_boot` (`src/a2bench_boot.rs` + `src/a2bench_boot/harness.c`, ROCK-52)**:
+  the A2-1301 @ 4b112232 `a2bench` remote-boot and SSC-console contracts
+  (`$A2_BB_TREE`, sibling `a2-1301` default; `build/a2pxe/a2bench.res`).
+  The `bench.c` cache prefix, `case BC_BOOT:` body, `sp_boot_unit`,
+  `ssc_init`, `con_cmd`, `con_byte`, `con_exec`, `con_status`, `has_a2`
+  and `err` are extracted verbatim into the host harness; the
+  `bench_crt.S` `sp_call`/`go_boot` contracts run as the real pinned
+  65C02 bytes ($81EC/81 B, $A4E4/38 B, $81D8/20 B) under `a2emu65`
+  against a modeled SmartPort card at `$C500`. Checks are
+  `boot`/`console`/`line`/`ssc`/`guest`/`pin`/`replay`; sixteen mutations
+  kill (`UnitZero`, `UnitNine`, `NoSmartMap`, `CacheBypass`, `PostFirst`,
+  `Cmd0B`, `Ctl1D`, `InjectBinary`, `A2AsConsole`, `TrailingADefer`,
+  `SigFirst`, `SigSecond`, `SigSkip`, `ZpNoRestore`, `EntryDecoy`,
+  `HandoffX60`).
