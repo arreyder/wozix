@@ -51,7 +51,7 @@ CARGO_BUILD_JOBS=6 cargo run -- perfreplay <perfcase.json> [--mutate] # two iden
 CARGO_BUILD_JOBS=6 cargo run -- tinycase <tinycase.json> [--mutate]  # #6 tinyfmt {"v":i32,"h":u16} (A2-1100)
 CARGO_BUILD_JOBS=6 cargo run -- tinyreplay <tinycase.json> [--mutate] # two identical tinyfmt runs or exit 1
 CARGO_BUILD_JOBS=6 cargo run -- campaign [--cases 150] [--smoke] [--seeds 0xA21100,0xA21101] [--out PATH]
-    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 62 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276), rc_conf_parse (A2-1278), httpd_core_parse (A2-1280), telnet_iac_proto (A2-1283), pwdb_pwhash (A2-1285), spflash_core (A2-1300), inetd_telnet_text (A2-1302), bye_unit_handoff (A2-1306), idle_t1_rearm (A2-1309), a2bench_boot (A2-1305), bye_root_handoff (A2-1313), ssc_hold_tx_dirty (A2-1316), a2benchctl_wire (A2-1310), a2boot_auto_select (A2-1325), ksock_udp_reply (A2-1323), ksock_udp_mailbox (A2-1327), a2boot_c010_uname (A2-1331), msh_line_edit (A2-1332), userdb_core (A2-1339), spflash_direct_root (A2-1344)
+    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 63 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276), rc_conf_parse (A2-1278), httpd_core_parse (A2-1280), telnet_iac_proto (A2-1283), pwdb_pwhash (A2-1285), spflash_core (A2-1300), inetd_telnet_text (A2-1302), bye_unit_handoff (A2-1306), idle_t1_rearm (A2-1309), a2bench_boot (A2-1305), bye_root_handoff (A2-1313), ssc_hold_tx_dirty (A2-1316), a2benchctl_wire (A2-1310), a2boot_auto_select (A2-1325), ksock_udp_reply (A2-1323), ksock_udp_mailbox (A2-1327), a2boot_c010_uname (A2-1331), msh_line_edit (A2-1332), userdb_core (A2-1339), spflash_direct_root (A2-1344), a2bench_by_handoff (A2-1345)
 CARGO_BUILD_JOBS=6 cargo run -- guestcov [--slice copy|bank1] [--cases 24] [--out PATH]  # A2-1135 generator comparison
 tests/ephyra/scripts/run-campaign.sh [--cases 150] [--out PATH]  # same, under the 4 GiB cap
 ```
@@ -1162,6 +1162,35 @@ untouched. Run it under `ulimit -v 4194304`.
   `SigEqualFreeb`, `SigEqualState`, `RootSigIndex`, `RootFallback`,
   `GuardRoot`, `StatusRc`, `StatusLine`, `StatusErr`).
 
+## A2-1345 slice (`a2bench_by_handoff`)
+
+- **`a2bench_by_handoff` (`src/a2bench_by_handoff.rs`, ROCK-68)**:
+  the a2-1342 (`c60eea43`) `a2bench` `$03E0-$03E2` BY handoff,
+  exercised HOST-side by source analysis and simulation over
+  SHA-256-pinned temp copies (`$A2_A2BENCH_HANDOFF_TREE`,
+  sibling `a2-1342` default): `os/maux/a2pxe/bench_crt.S`
+  (`121d3bc2…`), `os/maux/a2pxe/a2bench.h` (`9112d059…`),
+  `scripts/check-a2bench.py` (`9fcee92e…`), and
+  `os/maux/a2pxe/bench.c` (`5abae397…`, the caller gating).
+  Checks pin `go_boot` staging (`$42`→`$03E0`, `$59`→`$03E1`,
+  `sp_list+1` unit→`$03E2`, in order, before `jmp $0801`,
+  with `X = $2B = $43 = $50` and `rom_text` first), both
+  `bench.c` call sites gated on `sp_boot_unit` success
+  (console else-branch; UDP `post = 3` only after the
+  failure `break`), unit ranges 1-8, the `a2bench.h` BOOT
+  documentation, and the checker assertions (failed boot
+  unstaged; UDP and serial unit-2 boots stage `42 59 02`);
+  simulation predicts the staged bytes per unit and
+  `00 00 00` on failure. Signatures are
+  `abh:magic0`/`abh:magic1`/`abh:unit-src`/`abh:addr`/
+  `abh:jmp-target`/`abh:jmp-missing`/`abh:order`/
+  `abh:guard-udp`/`abh:guard`/`abh:checker-fail`/
+  `abh:checker-unit`/`abh:header-doc`/`abh:pin`; twelve
+  mutations kill (`Magic0Wrong`, `Magic1Wrong`, `Addr1Wrong`,
+  `UnitSrcWrong`, `JmpTargetWrong`, `JmpMissing`, `StageSwap`,
+  `GuardUdpDrop`, `RangeDropLow`, `CheckerInvertFail`,
+  `CheckerWrongUnit`, `HeaderDocWrong`).
+
 ## Pin index (artifact SHA-256 prefix -> owning slices)
 
 Shared DUT artifacts pinned by more than one slice. Update this
@@ -1190,3 +1219,7 @@ table in the same commit whenever a slice's pin constants change;
 | `pwdb.h` `ceef63d6` | `pwdb_pwhash` (47), `userdb_core` (61) |
 | `pwhash.h` `700fbc67` | `pwdb_pwhash` (47), `userdb_core` (61) |
 | `maux.h` (host test shim) `cfe7d29f` | `userdb_core` (61) |
+| `bench_crt.S` `121d3bc2` | `a2bench_by_handoff` (63) |
+| `a2bench.h` `9112d059` | `a2bench_boot` (52), `a2bench_by_handoff` (63) |
+| `check-a2bench.py` `9fcee92e` | `a2bench_by_handoff` (63) |
+| `bench.c` `5abae397` | `a2bench_boot` (52), `a2bench_by_handoff` (63) |

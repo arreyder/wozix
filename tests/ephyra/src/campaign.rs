@@ -52,6 +52,7 @@ use crate::case::{
     AcuCase, acu_gen,
     SdrCase, sdr_gen,
     UdbCase, udb_gen,
+    AbhCase, abh_gen,
 };
 use crate::guest::{self, CaptureSummary};
 use crate::ticket::FailureRecord;
@@ -1938,6 +1939,7 @@ find_arms! {
     "msh_line_edit" => mle_gen(), MleCase, crate::msh_line_edit::run_mle_clean;
     "userdb_core" => udb_gen(), UdbCase, crate::userdb_core::run_udb_clean;
     "spflash_direct_root" => sdr_gen(), SdrCase, crate::spflash_direct_root::run_sdr_clean;
+    "a2bench_by_handoff" => abh_gen(), AbhCase, crate::a2bench_by_handoff::run_abh_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4696,7 +4698,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 62] = [
+const SLICES: [(&str, SliceFn); 63] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4759,6 +4761,7 @@ const SLICES: [(&str, SliceFn); 62] = [
     ("msh_line_edit", run_mle_slice),
     ("userdb_core", run_udb_slice),
     ("spflash_direct_root", run_sdr_slice),
+    ("a2bench_by_handoff", run_abh_slice),
 ];
 
 // Keep CardState referenced for coverage consumers of copy cases.
@@ -5755,6 +5758,69 @@ fn run_sdr_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("spflash_direct_root", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_abh_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<AbhCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_a2bench_by_handoff", seed, budget), abh_gen(), |case: AbhCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind {
+                    0 => "magic".into(),
+                    1 => "addrs".into(),
+                    2 => "jmp_order".into(),
+                    3 => "gating".into(),
+                    4 => "checker".into(),
+                    5 => "header".into(),
+                    6 => "simulate_ok".into(),
+                    _ => "simulate_fail".into(),
+                });
+            }
+            if case.inputs.iter().any(|i| i.kind == 6 && i.b == 1) { a.coverage.insert("unit2".into()); }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::a2bench_by_handoff::run_abh(&case, crate::a2bench_by_handoff::AbhMut::Clean) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::a2bench_by_handoff::abh_witness_case());
+    let modes = crate::a2bench_by_handoff::ABH_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::a2bench_by_handoff::run_abh(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::a2bench_by_handoff::run_abh(c, crate::a2bench_by_handoff::AbhMut::Clean),
+            crate::a2bench_by_handoff::run_abh(c, crate::a2bench_by_handoff::AbhMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("a2bench_by_handoff", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 fn run_rcp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     let budget = profile().cases(per_seed);

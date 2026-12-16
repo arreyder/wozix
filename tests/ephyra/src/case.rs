@@ -13185,3 +13185,150 @@ fn mutate_sdr(c: &SdrCase, g: &mut Source) -> SdrCase {
 pub fn sdr_gen() -> impl ephyra::Gen<Value = SdrCase> {
     gen_sdr.with_shrink(shrink_sdr).with_mutate(mutate_sdr).boxed()
 }
+
+// ---- a2bench_by_handoff slice (A2-1345, ROCK-68) ----
+
+/// Upper bound on cases per `AbhCase` (witness bundle needs 9 scenarios).
+pub const ABH_MAX_INPUTS: usize = 12;
+
+/// One a2bench_by_handoff scenario. `kind` selects:
+///   0 go_boot magic/unit-source extraction (a=b=0)
+///   1 go_boot staging addresses (a=b=0)
+///   2 go_boot jump/order/register flags (a=b=0)
+///   3 bench.c caller gating flags (a=b=0)
+///   4 check-a2bench.py assertion flags (a=b=0)
+///   5 a2bench.h documentation flags (a=b=0)
+///   6 staged-bytes simulation, success (b unit-idx 0..=7)
+///   7 staged-bytes simulation, failed boot (a=b=0)
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AbhInput {
+    pub kind: u8,
+    pub a: u8,
+    pub b: u8,
+    pub c: u8,
+    pub d: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AbhCase {
+    pub inputs: Vec<AbhInput>,
+}
+
+impl AbhCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= ABH_MAX_INPUTS
+            && self.inputs.iter().all(|i| {
+                match i.kind {
+                    0..=5 => i.a == 0 && i.b == 0 && i.c == 0 && i.d == 0,
+                    6 => i.a == 0 && i.b <= 7 && i.c == 0 && i.d == 0,
+                    7 => i.a == 0 && i.b == 0 && i.c == 0 && i.d == 0,
+                    _ => false,
+                }
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 5
+    }
+}
+
+fn abh_input(g: &mut Source) -> AbhInput {
+    let kind = g.int(0u8..=7);
+    let b = if kind == 6 { g.int(0u8..=7) } else { 0 };
+    AbhInput { kind, a: 0, b, c: 0, d: 0 }
+}
+
+fn abh_witness_inputs() -> Vec<AbhInput> {
+    let raw: [(u8, u8, u8, u8, u8); 9] = [
+        (0, 0, 0, 0, 0),
+        (1, 0, 0, 0, 0),
+        (2, 0, 0, 0, 0),
+        (6, 0, 1, 0, 0),
+        (6, 0, 0, 0, 0),
+        (3, 0, 0, 0, 0),
+        (4, 0, 0, 0, 0),
+        (5, 0, 0, 0, 0),
+        (7, 0, 0, 0, 0),
+    ];
+    raw.iter().map(|&(kind, a, b, c, d)| AbhInput { kind, a, b, c, d }).collect()
+}
+
+fn gen_abh(g: &mut Source) -> AbhCase {
+    let mut inputs: Vec<AbhInput> = Vec::new();
+    match g.int(0u32..5) {
+        0 => inputs = abh_witness_inputs(),
+        1 => {
+            for (kind, b) in [(0u8, 0u8), (1, 0), (2, 0), (6, 2), (3, 0), (4, 0), (5, 0), (7, 0)] {
+                inputs.push(AbhInput { kind, a: 0, b, c: 0, d: 0 });
+            }
+        }
+        2 => {
+            inputs = vec![
+                AbhInput { kind: 6, a: 0, b: 3, c: 0, d: 0 },
+                AbhInput { kind: 6, a: 0, b: 4, c: 0, d: 0 },
+                AbhInput { kind: 0, a: 0, b: 0, c: 0, d: 0 },
+                AbhInput { kind: 2, a: 0, b: 0, c: 0, d: 0 },
+                AbhInput { kind: 7, a: 0, b: 0, c: 0, d: 0 },
+            ];
+        }
+        3 => {
+            let n = g.int(2usize..=ABH_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(abh_input(g));
+            }
+        }
+        _ => inputs.push(abh_input(g)),
+    }
+    inputs.truncate(ABH_MAX_INPUTS);
+    AbhCase { inputs }
+}
+
+fn shrink_abh(c: &AbhCase, visitor: &mut dyn FnMut(AbhCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: AbhCase, visitor: &mut dyn FnMut(AbhCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(AbhCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        for field in 0..4usize {
+            let mut v = c.clone();
+            let old = v.inputs[i].clone();
+            let pulled = match field {
+                0 if old.a != 0 => { v.inputs[i].a = 0; true }
+                1 if old.b != 0 => { v.inputs[i].b = 0; true }
+                2 if old.c != 0 => { v.inputs[i].c = 0; true }
+                3 if old.d != 0 => { v.inputs[i].d = 0; true }
+                _ => false,
+            };
+            if pulled {
+                try_visit(v, visitor)?;
+            }
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_abh(c: &AbhCase, g: &mut Source) -> AbhCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = abh_input(g);
+    } else if m.inputs.len() < ABH_MAX_INPUTS {
+        m.inputs.push(abh_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the a2bench_by_handoff slice, shrinker/mutator attached.
+pub fn abh_gen() -> impl ephyra::Gen<Value = AbhCase> {
+    gen_abh.with_shrink(shrink_abh).with_mutate(mutate_abh).boxed()
+}
