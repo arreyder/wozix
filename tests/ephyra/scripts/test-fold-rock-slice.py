@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""Self-test for fold-rock-slice.py (A2-1324).
+
+Replays the A2-1320 fold end-to-end (a2benchctl_wire onto the
+54-slice a2-1316 base) in an isolated temporary worktree and
+asserts byte-identical payloads, the 54 -> 55 count bump, and
+the honest fold trailer. Negative controls: duplicate slice
+name refusal, dirty-tree refusal, missing-anchor refusal.
+
+Run: python3 -I -B tests/ephyra/scripts/test-fold-rock-slice.py
+"""
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+SRC = "12349d0de2a405053b5cd80f860b5111c575ce8a"
+BASE = "2c5d951303963eea418f7040c056d07b51546033"
+SLICE = "a2benchctl_wire"
+SCRIPT = Path(__file__).resolve().with_name("fold-rock-slice.py")
+REPO = SCRIPT.parents[3]  # tests/ephyra/scripts -> worktree root
+
+FAILURES = []
+
+
+def run(args, cwd=None):
+    return subprocess.run(args, cwd=cwd or REPO, capture_output=True, text=True)
+
+
+def check(name, cond, detail=""):
+    if cond:
+        print("PASS %s" % name)
+    else:
+        print("FAIL %s %s" % (name, detail))
+        FAILURES.append(name)
+
+
+def fold(repo, *extra):
+    return run([sys.executable, "-I", "-B", str(SCRIPT),
+                "--src-commit", SRC, "--slice", SLICE,
+                "--repo", str(repo), *extra])
+
+
+def main():
+    tmp = Path(tempfile.mkdtemp(prefix="a2-fold-test-"))
+    wt = tmp / "wt"
+    try:
+        r = run(["git", "worktree", "add", "--detach", str(wt), BASE])
+        assert r.returncode == 0, r.stderr
+
+        def located(wt=wt):
+            return wt / "tests/ephyra"
+
+        # 1. dry-run on the 54-slice base: plans, writes nothing.
+        r = fold(wt, "--dry-run")
+        check("dry_run_exit0", r.returncode == 0, r.stderr[-300:])
+        check("dry_run_trailer", BASE in r.stdout and SRC in r.stdout and "55" in r.stdout, r.stdout[-300:])
+        st = run(["git", "status", "--porcelain"], cwd=wt)
+        check("dry_run_writes_nothing", st.stdout.strip() == "", st.stdout[:200])
+
+        # 2. duplicate slice name refused (this repo already has it).
+        r = fold(REPO, "--dry-run")
+        check("duplicate_refused", r.returncode != 0 and "collision" in r.stderr
+              and "Traceback" not in r.stderr, "rc=%s %s" % (r.returncode, r.stderr[-200:]))
+
+        # 3. apply in the temp worktree.
+        r = fold(wt, "--apply")
+        check("apply_exit0", r.returncode == 0, (r.stderr or "")[-300:])
+        check("apply_trailer", ("ROCK-Fold-Base: %s" % BASE) in r.stdout
+              and ("ROCK-Fold-Source: %s" % SRC) in r.stdout
+              and "slice 55 of 55" in r.stdout, r.stdout[-300:])
+        for rel in ("src/%s.rs" % SLICE, "src/%s/harness.py" % SLICE,
+                    "tests/%s_slice.rs" % SLICE):
+            want = run(["git", "show", "%s:tests/ephyra/%s" % (SRC, rel)]).stdout
+            got = (located() / rel).read_text(encoding="utf-8")
+            check("byte_identical:%s" % rel, want == got)
+        camp = (located() / "src/campaign.rs").read_text(encoding="utf-8")
+        check("count_55_campaign", "const SLICES: [(&str, SliceFn); 55]" in camp
+              and '("a2benchctl_wire", run_abw_slice)' in camp)
+        cs = (located() / "tests/campaign_slice.rs").read_text(encoding="utf-8")
+        check("count_55_slice_test", "Some(55)" in cs and "slices.len(), 55," in cs
+              and '"a2benchctl_wire"]' in cs)
+        man = (located() / "scripts/check-campaign-manifest.py").read_text(encoding="utf-8")
+        check("count_55_manifest", '"ssc_hold_tx_dirty", "a2benchctl_wire")' in man
+              and 'manifest.get("replay_commands",' not in man)
+        readme = (located() / "README.md").read_text(encoding="utf-8")
+        check("count_55_readme", "# 55 slices;" in readme and "## A2-1310 slice (`a2benchctl_wire`)" in readme)
+        lib = (located() / "src/lib.rs").read_text(encoding="utf-8")
+        check("count_55_lib", "pub mod a2benchctl_wire;" in lib)
+        st = run(["git", "status", "--porcelain"], cwd=wt).stdout
+        paths = [l[3:] for l in st.splitlines() if l.strip()]
+        check("only_ephyra_touched", bool(paths) and all(p.startswith("tests/ephyra/") for p in paths),
+              str(paths[:5]))
+
+        # reset temp tree to base for negative controls
+        run(["git", "checkout", "--", "."], cwd=wt)
+        run(["git", "clean", "-fd", "tests/ephyra"], cwd=wt)
+
+        # 4. dirty tree refused on apply.
+        (located() / "README.md").write_text(
+            (located() / "README.md").read_text(encoding="utf-8") + "\ndirty\n", encoding="utf-8")
+        r = fold(wt, "--apply")
+        check("dirty_refused", r.returncode != 0 and "dirty" in r.stderr
+              and "Traceback" not in r.stderr, "rc=%s %s" % (r.returncode, r.stderr[-200:]))
+        run(["git", "checkout", "--", "."], cwd=wt)
+
+        # 5. missing anchor refused (dry-run allows dirty; tamper SLICES).
+        p = located() / "src/campaign.rs"
+        p.write_text(p.read_text(encoding="utf-8").replace("const SLICES:", "const SLICEZ:", 1),
+                     encoding="utf-8")
+        r = fold(wt, "--dry-run")
+        check("missing_anchor_refused", r.returncode != 0 and "missing anchor" in r.stderr
+              and "Traceback" not in r.stderr, "rc=%s %s" % (r.returncode, r.stderr[-200:]))
+    finally:
+        if wt.exists():
+            run(["git", "worktree", "remove", "--force", str(wt)])
+        shutil.rmtree(tmp, ignore_errors=True)
+    if FAILURES:
+        print("test-fold-rock-slice: FAIL (%d): %s" % (len(FAILURES), ", ".join(FAILURES)))
+        return 1
+    print("test-fold-rock-slice: PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
