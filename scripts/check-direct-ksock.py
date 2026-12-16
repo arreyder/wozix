@@ -109,8 +109,10 @@ def main():
         for what, command, chip, count in (
                 ('without a chip', 'ksockt nodev', [], 2),
                 ('a CoGS alone', 'ksockt nosys', ['--cogs', '5'], 2),
+                # A2-1303: ksockt gained the A2-1296 1034-byte whole-datagram
+                # echo and 2049 refusal (+2 checks); the count is the suite's.
                 ('a W5100 and a CoGS', f'ksockt test {SOURCE}',
-                 ['--w5100', '3', '--w5100-net', str(SOURCE), '--cogs', '5'], 55)):
+                 ['--w5100', '3', '--w5100-net', str(SOURCE), '--cogs', '5'], 57)):
             screen = run(tmp, sim, sprom, base, command, chip)[0]
             passed = f'KSOCKT {count}/{count}' in screen
             print(f'ksock {what}: {"ok" if passed else "FAIL"}')
