@@ -45,7 +45,7 @@ use crate::case::{
     TipCase, TipInput, tip_gen,
     PwdbCase, PwdbOp, pwdb_gen,
     SpfCase, spf_gen,
-    IttCase, itt_gen, BuhCase, buh_gen, ItrCase, itr_gen, BbCase, bb_gen, BrhCase, brh_gen,
+    IttCase, itt_gen, BuhCase, buh_gen, ItrCase, itr_gen, BbCase, bb_gen, BrhCase, brh_gen, ShtCase, sht_gen,
 };
 use crate::guest::{self, CaptureSummary};
 use crate::ticket::FailureRecord;
@@ -1923,6 +1923,7 @@ find_arms! {
     "idle_t1_rearm" => itr_gen(), ItrCase, crate::idle_t1_rearm::run_itr_clean;
     "a2bench_boot" => bb_gen(), BbCase, crate::a2bench_boot::run_bb_clean;
     "bye_root_handoff" => brh_gen(), BrhCase, crate::bye_root_handoff::run_brh_clean;
+    "ssc_hold_tx_dirty" => sht_gen(), ShtCase, crate::ssc_hold_tx_dirty::run_sht_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4681,7 +4682,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 53] = [
+const SLICES: [(&str, SliceFn); 54] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4735,6 +4736,7 @@ const SLICES: [(&str, SliceFn); 53] = [
     ("idle_t1_rearm", run_itr_slice),
     ("a2bench_boot", run_bb_slice),
     ("bye_root_handoff", run_brh_slice),
+    ("ssc_hold_tx_dirty", run_sht_slice),
 ];
 
 // Keep CardState referenced for coverage consumers of copy cases.
@@ -5120,6 +5122,66 @@ fn run_brh_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("bye_root_handoff", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_sht_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<ShtCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_ssc_hold_tx_dirty", seed, budget), sht_gen(), |case: ShtCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind {
+                    0 => "hold".into(),
+                    1 => "txbyte".into(),
+                    _ => "gate".into(),
+                });
+            }
+            if case.inputs.iter().any(|i| i.kind == 0 && i.a == 0) { a.coverage.insert("clean_hold".into()); }
+            if case.inputs.iter().any(|i| i.kind == 0 && i.a == 3) { a.coverage.insert("span_expire".into()); }
+            if case.inputs.iter().any(|i| i.kind == 2 && i.a == 0) { a.coverage.insert("net_off".into()); }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::ssc_hold_tx_dirty::run_sht(&case, crate::ssc_hold_tx_dirty::ShtMut::Clean) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::ssc_hold_tx_dirty::sht_witness_case());
+    let modes = crate::ssc_hold_tx_dirty::SHT_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::ssc_hold_tx_dirty::run_sht(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::ssc_hold_tx_dirty::run_sht(c, crate::ssc_hold_tx_dirty::ShtMut::Clean),
+            crate::ssc_hold_tx_dirty::run_sht(c, crate::ssc_hold_tx_dirty::ShtMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("ssc_hold_tx_dirty", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 fn run_rcp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
