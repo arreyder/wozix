@@ -48,6 +48,7 @@ use crate::case::{
     IttCase, itt_gen, BuhCase, buh_gen, ItrCase, itr_gen, BbCase, bb_gen, BrhCase, brh_gen, ShtCase, sht_gen, AbwCase, abw_gen, BasCase, bas_gen,
     KumCase, kum_gen,
     KurCase, kur_gen,
+    MleCase, mle_gen,
     AcuCase, acu_gen,
 };
 use crate::guest::{self, CaptureSummary};
@@ -1932,6 +1933,7 @@ find_arms! {
     "ksock_udp_reply" => kur_gen(), KurCase, crate::ksock_udp_reply::run_kur_clean;
     "ksock_udp_mailbox" => kum_gen(), KumCase, crate::ksock_udp_mailbox::run_kum_clean;
     "a2boot_c010_uname" => acu_gen(), AcuCase, crate::a2boot_c010_uname::run_acu_clean;
+    "msh_line_edit" => mle_gen(), MleCase, crate::msh_line_edit::run_mle_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4690,7 +4692,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 59] = [
+const SLICES: [(&str, SliceFn); 60] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4750,6 +4752,7 @@ const SLICES: [(&str, SliceFn); 59] = [
     ("ksock_udp_reply", run_kur_slice),
     ("ksock_udp_mailbox", run_kum_slice),
     ("a2boot_c010_uname", run_acu_slice),
+    ("msh_line_edit", run_mle_slice),
 ];
 
 // Keep CardState referenced for coverage consumers of copy cases.
@@ -5567,6 +5570,67 @@ fn run_acu_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("a2boot_c010_uname", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_mle_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<MleCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_msh_line_edit", seed, budget), mle_gen(), |case: MleCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind {
+                    0 => "edit".into(),
+                    1 => "ctrl".into(),
+                    2 => "history".into(),
+                    _ => "tab".into(),
+                });
+            }
+            if case.inputs.iter().any(|i| i.kind == 3 && i.a == 0) { a.coverage.insert("tab_unique".into()); }
+            if case.inputs.iter().any(|i| i.kind == 3 && i.a == 6) { a.coverage.insert("tab_over120".into()); }
+            if case.inputs.iter().any(|i| i.kind == 0 && i.a == 2) { a.coverage.insert("insert_max".into()); }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::msh_line_edit::run_mle(&case, crate::msh_line_edit::MleMut::Clean) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::msh_line_edit::mle_witness_case());
+    let modes = crate::msh_line_edit::MLE_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::msh_line_edit::run_mle(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::msh_line_edit::run_mle(c, crate::msh_line_edit::MleMut::Clean),
+            crate::msh_line_edit::run_mle(c, crate::msh_line_edit::MleMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("msh_line_edit", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 fn run_rcp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     let budget = profile().cases(per_seed);

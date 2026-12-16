@@ -12705,3 +12705,147 @@ fn mutate_acu(c: &AcuCase, g: &mut Source) -> AcuCase {
 pub fn acu_gen() -> impl ephyra::Gen<Value = AcuCase> {
     gen_acu.with_shrink(shrink_acu).with_mutate(mutate_acu).boxed()
 }
+
+// ---- msh_line_edit slice (A2-1332, ROCK-63) ----
+
+/// Upper bound on cases per `MleCase` (witness bundle needs 12 scenarios).
+pub const MLE_MAX_INPUTS: usize = 12;
+
+/// One msh_line_edit scenario. `kind` selects:
+///   0 edit ops (insert/backspace/forward-delete, a edit-variant-idx)
+///   1 ctrl ops (^A/^E/^U, a ctrl-variant-idx)
+///   2 ^K history-up (a hist-variant-idx)
+///   3 TAB completion (a tab-variant-idx)
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MleInput {
+    pub kind: u8,
+    pub a: u8,
+    pub b: u8,
+    pub c: u8,
+    pub d: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MleCase {
+    pub inputs: Vec<MleInput>,
+}
+
+impl MleCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= MLE_MAX_INPUTS
+            && self.inputs.iter().all(|i| {
+                match i.kind {
+                    0..=3 => i.a <= 7 && i.b == 0 && i.c == 0 && i.d == 0,
+                    _ => false,
+                }
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 5
+    }
+}
+
+fn mle_input(g: &mut Source) -> MleInput {
+    let kind = g.int(0u8..=3);
+    MleInput { kind, a: g.int(0u8..=7), b: 0, c: 0, d: 0 }
+}
+
+fn mle_witness_inputs() -> Vec<MleInput> {
+    let raw: [(u8, u8, u8, u8, u8); 12] = [
+        (0, 0, 0, 0, 0),
+        (0, 2, 0, 0, 0),
+        (0, 4, 0, 0, 0),
+        (0, 6, 0, 0, 0),
+        (1, 2, 0, 0, 0),
+        (2, 0, 0, 0, 0),
+        (3, 0, 0, 0, 0),
+        (3, 5, 0, 0, 0),
+        (3, 6, 0, 0, 0),
+        (3, 4, 0, 0, 0),
+        (3, 7, 0, 0, 0),
+        (3, 3, 0, 0, 0),
+    ];
+    raw.iter().map(|&(kind, a, b, c, d)| MleInput { kind, a, b, c, d }).collect()
+}
+
+fn gen_mle(g: &mut Source) -> MleCase {
+    let mut inputs: Vec<MleInput> = Vec::new();
+    match g.int(0u32..5) {
+        0 => inputs = mle_witness_inputs(),
+        1 => {
+            for (kind, a) in [(0u8, 1u8), (0, 3), (1, 0), (2, 3), (3, 1), (3, 2)] {
+                inputs.push(MleInput { kind, a, b: 0, c: 0, d: 0 });
+            }
+        }
+        2 => {
+            inputs = vec![
+                MleInput { kind: 0, a: 7, b: 0, c: 0, d: 0 },
+                MleInput { kind: 1, a: 5, b: 0, c: 0, d: 0 },
+                MleInput { kind: 2, a: 6, b: 0, c: 0, d: 0 },
+                MleInput { kind: 3, a: 3, b: 0, c: 0, d: 0 },
+                MleInput { kind: 3, a: 1, b: 0, c: 0, d: 0 },
+                MleInput { kind: 0, a: 4, b: 0, c: 0, d: 0 },
+            ];
+        }
+        3 => {
+            let n = g.int(2usize..=MLE_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(mle_input(g));
+            }
+        }
+        _ => inputs.push(mle_input(g)),
+    }
+    inputs.truncate(MLE_MAX_INPUTS);
+    MleCase { inputs }
+}
+
+fn shrink_mle(c: &MleCase, visitor: &mut dyn FnMut(MleCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: MleCase, visitor: &mut dyn FnMut(MleCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(MleCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        for field in 0..4usize {
+            let mut v = c.clone();
+            let old = v.inputs[i].clone();
+            let pulled = match field {
+                0 if old.a != 0 => { v.inputs[i].a = 0; true }
+                1 if old.b != 0 => { v.inputs[i].b = 0; true }
+                2 if old.c != 0 => { v.inputs[i].c = 0; true }
+                3 if old.d != 0 => { v.inputs[i].d = 0; true }
+                _ => false,
+            };
+            if pulled {
+                try_visit(v, visitor)?;
+            }
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_mle(c: &MleCase, g: &mut Source) -> MleCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = mle_input(g);
+    } else if m.inputs.len() < MLE_MAX_INPUTS {
+        m.inputs.push(mle_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the msh_line_edit slice, shrinker/mutator attached.
+pub fn mle_gen() -> impl ephyra::Gen<Value = MleCase> {
+    gen_mle.with_shrink(shrink_mle).with_mutate(mutate_mle).boxed()
+}

@@ -51,7 +51,7 @@ CARGO_BUILD_JOBS=6 cargo run -- perfreplay <perfcase.json> [--mutate] # two iden
 CARGO_BUILD_JOBS=6 cargo run -- tinycase <tinycase.json> [--mutate]  # #6 tinyfmt {"v":i32,"h":u16} (A2-1100)
 CARGO_BUILD_JOBS=6 cargo run -- tinyreplay <tinycase.json> [--mutate] # two identical tinyfmt runs or exit 1
 CARGO_BUILD_JOBS=6 cargo run -- campaign [--cases 150] [--smoke] [--seeds 0xA21100,0xA21101] [--out PATH]
-    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 59 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276), rc_conf_parse (A2-1278), httpd_core_parse (A2-1280), telnet_iac_proto (A2-1283), pwdb_pwhash (A2-1285), spflash_core (A2-1300), inetd_telnet_text (A2-1302), bye_unit_handoff (A2-1306), idle_t1_rearm (A2-1309), a2bench_boot (A2-1305), bye_root_handoff (A2-1313), ssc_hold_tx_dirty (A2-1316), a2benchctl_wire (A2-1310), a2boot_auto_select (A2-1325), ksock_udp_reply (A2-1323), ksock_udp_mailbox (A2-1327), a2boot_c010_uname (A2-1331)
+    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 60 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276), rc_conf_parse (A2-1278), httpd_core_parse (A2-1280), telnet_iac_proto (A2-1283), pwdb_pwhash (A2-1285), spflash_core (A2-1300), inetd_telnet_text (A2-1302), bye_unit_handoff (A2-1306), idle_t1_rearm (A2-1309), a2bench_boot (A2-1305), bye_root_handoff (A2-1313), ssc_hold_tx_dirty (A2-1316), a2benchctl_wire (A2-1310), a2boot_auto_select (A2-1325), ksock_udp_reply (A2-1323), ksock_udp_mailbox (A2-1327), a2boot_c010_uname (A2-1331), msh_line_edit (A2-1332)
 CARGO_BUILD_JOBS=6 cargo run -- guestcov [--slice copy|bank1] [--cases 24] [--out PATH]  # A2-1135 generator comparison
 tests/ephyra/scripts/run-campaign.sh [--cases 150] [--out PATH]  # same, under the 4 GiB cap
 ```
@@ -1078,6 +1078,32 @@ untouched. Run it under `ulimit -v 4194304`.
   `UtcNoZOk`, `UtcMonthOk`, `SepTabOk`, `SilentFallback`,
   `ConstantBuildId`, `VersionBloat`, `UnameDropVersion`).
 
+## A2-1332 slice (`msh_line_edit`)
+
+- **`msh_line_edit` (`src/msh_line_edit.rs`, ROCK-63)**: the
+  a2-1314 (`4c6d20b2`) msh interactive editor, host-transcribed
+  from sha256-pinned read-only bytes (`$A2_MSH_TREE`, sibling
+  `a2-1314` default): `apps/maux/msh.c` (`3bb6a812…`),
+  `msh_host_test.c` (`a841ab89…`), `docs/msh.md` (`629c9556…`).
+  `MAX_LINE` is 255 and printable insert is guarded by
+  `ed_len < MAX_LINE - 1`, so the line saturates at 254 with
+  mid-line inserts shifting the tail; backspace and
+  forward-delete no-op at their bounds; ^A/^E/^U stay in
+  bounds and ^K is history-up (there is no kill-to-end). TAB
+  completes only at end-of-line on lines up to 120 bytes:
+  unique matches append their suffix, multi-matches only the
+  longest-common-prefix extension, zero-match and truncated
+  (`MAX_ARGS`) lists complete nothing, and `ed_type` refuses a
+  suffix that would reach `MAX_LINE`. Checks are
+  `mle:insert-bound`/`mle:insert-shift`/`mle:bs-zero`/
+  `mle:del-end`/`mle:ctrl-u`/`mle:ctrl-k`/`mle:tab-cursor`/
+  `mle:tab-120`/`mle:tab-truncated`/`mle:tab-zero`/
+  `mle:tab-overflow`/`mle:pin`; eleven mutations kill
+  (`InsertBound`, `InsertNoShift`, `BsZero`, `DelEnd`,
+  `CtrlUNoClear`, `CtrlKillsToEnd`, `TabMidCursor`,
+  `TabOver120`, `TabTruncated`, `TabZeroTypes`,
+  `EdTypePartial`).
+
 ## Pin index (artifact SHA-256 prefix -> owning slices)
 
 Shared DUT artifacts pinned by more than one slice. Update this
@@ -1096,3 +1122,4 @@ table in the same commit whenever a slice's pin constants change;
 | `w5100.s` `3f75353c` | `ksock_udp_reply` (57), `ksock_udp_mailbox` (58) |
 | `w5100-abi.md` `52df11ce` | `ksock_udp_mailbox` (58) |
 | `sock-abi.md` `16bfbc0a` | `ksock_udp_mailbox` (58) |
+| `msh.c` `3bb6a812` | `msh_line_edit` (60) |
