@@ -64,7 +64,10 @@ With no driver the kernel answers `$2F` (`ENODEV`).
   UDP datagram up to 2048 bytes (A2-1296: a2flash DATA is 1034; the chip's
   2 KiB socket ring bounds what can be queued). A UDP read points the
   socket's destination registers at the datagram's sender, so a write
-  replies to whoever sent last, not only to the peer given at open. It keeps exclusive
+  replies to whoever sent last, not only to the peer given at open.
+  `w5100.drv` is resident at `$E200` and must end by `$F000` (`cogs.drv`'s
+  page; `build-direct-drivers.sh` enforces it): at 3557 B it has 27 bytes
+  of size headroom, so prefer register tricks over new storage. It keeps exclusive
   ownership of its indirect pointer and scratch across each call. IRQs run
   during the copy through the Main IRQ path, which defers task switches and
   restores the active bank and mapping. The socket and diagnostic entries
