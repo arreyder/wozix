@@ -11452,3 +11452,146 @@ fn mutate_bb(c: &BbCase, g: &mut Source) -> BbCase {
 pub fn bb_gen() -> impl ephyra::Gen<Value = BbCase> {
     gen_bb.with_shrink(shrink_bb).with_mutate(mutate_bb).boxed()
 }
+
+// ---- bye_root_handoff slice (A2-1313, ROCK-57) ----
+
+/// Upper bound on cases per `BrhCase` (witness bundle needs 12 scenarios).
+pub const BRH_MAX_INPUTS: usize = 12;
+
+/// One bye_root_handoff scenario. `kind` selects:
+///   0 stage1/BI_UNIT propagation (a prop-variant-idx 0..=7)
+///   1 stage2 read unit (a = sel-1, 0..=7)
+///   2 bye CLI -> root end-to-end (a cli-code 0..=7)
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrhInput {
+    pub kind: u8,
+    pub a: u8,
+    pub b: u8,
+    pub c: u8,
+    pub d: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrhCase {
+    pub inputs: Vec<BrhInput>,
+}
+
+impl BrhCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= BRH_MAX_INPUTS
+            && self.inputs.iter().all(|i| {
+                match i.kind {
+                    0..=2 => i.a <= 7 && i.b == 0 && i.c == 0 && i.d == 0,
+                    _ => false,
+                }
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 5
+    }
+}
+
+fn brh_input(g: &mut Source) -> BrhInput {
+    let kind = g.int(0u8..=2);
+    BrhInput { kind, a: g.int(0u8..=7), b: 0, c: 0, d: 0 }
+}
+
+fn brh_witness_inputs() -> Vec<BrhInput> {
+    let raw: [(u8, u8, u8, u8, u8); 12] = [
+        (0, 0, 0, 0, 0),
+        (1, 4, 0, 0, 0),
+        (2, 3, 0, 0, 0),
+        (0, 2, 0, 0, 0),
+        (0, 5, 0, 0, 0),
+        (0, 3, 0, 0, 0),
+        (2, 4, 0, 0, 0),
+        (2, 0, 0, 0, 0),
+        (2, 1, 0, 0, 0),
+        (0, 4, 0, 0, 0),
+        (1, 0, 0, 0, 0),
+        (2, 7, 0, 0, 0),
+    ];
+    raw.iter().map(|&(kind, a, b, c, d)| BrhInput { kind, a, b, c, d }).collect()
+}
+
+fn gen_brh(g: &mut Source) -> BrhCase {
+    let mut inputs: Vec<BrhInput> = Vec::new();
+    match g.int(0u32..5) {
+        0 => inputs = brh_witness_inputs(),
+        1 => {
+            for (kind, a) in [(0u8, 1u8), (0, 6), (0, 7), (1, 3), (1, 7), (2, 2)] {
+                inputs.push(BrhInput { kind, a, b: 0, c: 0, d: 0 });
+            }
+        }
+        2 => {
+            inputs = vec![
+                BrhInput { kind: 0, a: 6, b: 0, c: 0, d: 0 },
+                BrhInput { kind: 1, a: 1, b: 0, c: 0, d: 0 },
+                BrhInput { kind: 1, a: 5, b: 0, c: 0, d: 0 },
+                BrhInput { kind: 2, a: 5, b: 0, c: 0, d: 0 },
+                BrhInput { kind: 2, a: 6, b: 0, c: 0, d: 0 },
+                BrhInput { kind: 2, a: 2, b: 0, c: 0, d: 0 },
+            ];
+        }
+        3 => {
+            let n = g.int(2usize..=BRH_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(brh_input(g));
+            }
+        }
+        _ => inputs.push(brh_input(g)),
+    }
+    inputs.truncate(BRH_MAX_INPUTS);
+    BrhCase { inputs }
+}
+
+fn shrink_brh(c: &BrhCase, visitor: &mut dyn FnMut(BrhCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: BrhCase, visitor: &mut dyn FnMut(BrhCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(BrhCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        for field in 0..4usize {
+            let mut v = c.clone();
+            let old = v.inputs[i].clone();
+            let pulled = match field {
+                0 if old.a != 0 => { v.inputs[i].a = 0; true }
+                1 if old.b != 0 => { v.inputs[i].b = 0; true }
+                2 if old.c != 0 => { v.inputs[i].c = 0; true }
+                3 if old.d != 0 => { v.inputs[i].d = 0; true }
+                _ => false,
+            };
+            if pulled {
+                try_visit(v, visitor)?;
+            }
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_brh(c: &BrhCase, g: &mut Source) -> BrhCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = brh_input(g);
+    } else if m.inputs.len() < BRH_MAX_INPUTS {
+        m.inputs.push(brh_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the bye_root_handoff slice, shrinker/mutator attached.
+pub fn brh_gen() -> impl ephyra::Gen<Value = BrhCase> {
+    gen_brh.with_shrink(shrink_brh).with_mutate(mutate_brh).boxed()
+}

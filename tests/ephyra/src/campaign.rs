@@ -45,7 +45,7 @@ use crate::case::{
     TipCase, TipInput, tip_gen,
     PwdbCase, PwdbOp, pwdb_gen,
     SpfCase, spf_gen,
-    IttCase, itt_gen, BuhCase, buh_gen, ItrCase, itr_gen, BbCase, bb_gen,
+    IttCase, itt_gen, BuhCase, buh_gen, ItrCase, itr_gen, BbCase, bb_gen, BrhCase, brh_gen,
 };
 use crate::guest::{self, CaptureSummary};
 use crate::ticket::FailureRecord;
@@ -1922,6 +1922,7 @@ find_arms! {
     "bye_unit_handoff" => buh_gen(), BuhCase, crate::bye_unit_handoff::run_buh_clean;
     "idle_t1_rearm" => itr_gen(), ItrCase, crate::idle_t1_rearm::run_itr_clean;
     "a2bench_boot" => bb_gen(), BbCase, crate::a2bench_boot::run_bb_clean;
+    "bye_root_handoff" => brh_gen(), BrhCase, crate::bye_root_handoff::run_brh_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4680,7 +4681,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 52] = [
+const SLICES: [(&str, SliceFn); 53] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4733,6 +4734,7 @@ const SLICES: [(&str, SliceFn); 52] = [
     ("bye_unit_handoff", run_buh_slice),
     ("idle_t1_rearm", run_itr_slice),
     ("a2bench_boot", run_bb_slice),
+    ("bye_root_handoff", run_brh_slice),
 ];
 
 // Keep CardState referenced for coverage consumers of copy cases.
@@ -5058,6 +5060,66 @@ fn run_bb_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("a2bench_boot", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_brh_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<BrhCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_bye_root_handoff", seed, budget), brh_gen(), |case: BrhCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind {
+                    0 => "propagate".into(),
+                    1 => "read".into(),
+                    _ => "e2e".into(),
+                });
+            }
+            if case.inputs.iter().any(|i| i.kind == 0 && i.a == 0) { a.coverage.insert("valid_handoff".into()); }
+            if case.inputs.iter().any(|i| i.kind == 2 && (i.a == 4 || i.a == 5)) { a.coverage.insert("reject".into()); }
+            if case.inputs.iter().any(|i| i.kind == 1 && i.a == 0) { a.coverage.insert("unit1_read".into()); }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::bye_root_handoff::run_brh(&case, crate::bye_root_handoff::BrhMut::Clean) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::bye_root_handoff::brh_witness_case());
+    let modes = crate::bye_root_handoff::BRH_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::bye_root_handoff::run_brh(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::bye_root_handoff::run_brh(c, crate::bye_root_handoff::BrhMut::Clean),
+            crate::bye_root_handoff::run_brh(c, crate::bye_root_handoff::BrhMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("bye_root_handoff", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 fn run_rcp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
