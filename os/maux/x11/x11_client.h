@@ -34,7 +34,14 @@ int x11_read_event(struct x11_conn *c, struct x11_event *ev, int timeout_ms);
 
 /* Query before mapping a window, while no asynchronous events are pending. */
 int x11_keyboard_map(struct x11_conn *c, uint16_t map[256][2]);
-int x11_fixed_font(struct x11_conn *c, uint32_t font, unsigned *width,
+
+/* A2-1256: the name a font is opened under is limited by the OpenFont
+ * request buffer (12 fixed bytes + the name padded to a 4-byte unit).
+ * "fixed" is the default; a longer, more readable font can be named
+ * without growing the any-function stack frame. */
+#define X11_FONT_NAME_MAX 64
+int x11_fixed_font(struct x11_conn *c, uint32_t font, const char *name,
+                   unsigned char namelen, unsigned *width,
                    unsigned *height, unsigned *ascent);
 void x11_close(struct x11_conn *c);
 

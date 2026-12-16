@@ -41,7 +41,15 @@ for old, new in [('acia[1]', 'bench_status()'), ('acia[0] = b;', 'bench_put(b);'
 p.write_text('unsigned char bench_status(void);\nvoid bench_put(unsigned char);\n'
              'int bench_read(int, void *, unsigned);\n' + source)
 PY
-"$L/mos-sim-clang" -mcpu=mos65c02 -Os "${DEFS[@]}" -I "$W" -I sdk/maux/include \
+# A2-1256: -fno-jump-tables is a mos-sim workaround, not a code change.
+# mos-sim applies the NMOS JMP (abs) page-wrap to JMP (abs,X) as well
+# (the 65C02 reads the full pointer, and llvm-mos emits page-crossing
+# jump tables for the real target).  When the LTO layout puts an SDK
+# jump-table entry on a page boundary (the print() switch does now),
+# mos-sim jumps to garbage and aborts.  Compare chains keep the bench
+# off that path; the measured X11 bytes, counts and crc are unchanged
+# (draw: WRITE=98/crc 2f65, exchange: READ=5 WRITE=5/crc 8552).
+"$L/mos-sim-clang" -mcpu=mos65c02 -Os -fno-jump-tables "${DEFS[@]}" -I "$W" -I sdk/maux/include \
     -o "$W/draw" scripts/a2xterm-host/drawing-bench.c \
     "$W/os/maux/x11/x11_client.c" "$W/os/maux/x11/x11_proto.c" \
     $([ -f "$W/$asm" ] && printf %s "$W/$asm")

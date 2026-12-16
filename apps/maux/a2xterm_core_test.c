@@ -8,7 +8,10 @@ static void feed(const char *s) {while(*s) xt_feed(&g,(unsigned char)*s++);}
 int main(void) {
  xt_init(&g);
  feed("abc\bZ\rQ\nX");
- assert(g.cells[0][0]=='Q' && g.cells[0][2]=='Z' && g.cells[1][1]=='X');
+ /* A2-1256: the CR is the newline, so Q starts the next row and the LF
+    that follows it is its CRLF pair, not a second newline. */
+ assert(g.cells[0][0]=='a' && g.cells[0][2]=='Z' &&
+        g.cells[1][0]=='Q' && g.cells[2][0]=='X');
  feed("\033[2;3H!\033[2K");
  assert(g.x==3 && g.y==1 && g.cells[1][3]==' ');
  feed("\033[2J\033[24;80H@Z");
@@ -16,12 +19,46 @@ int main(void) {
  assert(g.count==1);
  g.view=1; assert(xt_line(&g,0)==g.history[0]);
  g.view=0; assert(xt_line(&g,22)[79]=='@');
- for (unsigned i=0;i<2*XT_ROWS;i++) {
-   xt_feed(&g,'\r'); xt_feed(&g,(unsigned char)('A'+i%26)); xt_feed(&g,'\n');
+ /* A2-1256: bare CR, CRLF and bare LF are each exactly one newline. */
+ {
+  xt_init(&g);
+  feed("A\rB");
+  assert(g.cells[0][0]=='A' && g.cells[1][0]=='B' && g.y==1 && g.x==1);
+  feed("\r\nC");   /* the LF of a CRLF does nothing */
+  assert(g.cells[2][0]=='C' && g.y==2 && g.x==1);
+  feed("\nD");
+  assert(g.cells[3][0]=='D' && g.y==3 && g.x==1);
+  feed("\r\rE");   /* CR CR is two newlines: one blank row between */
+  assert(g.cells[4][0]==' ' && g.cells[5][0]=='E' && g.y==5 && g.x==1);
+  feed("\rX\nY");   /* a byte between CR and LF ends the pair */
+  assert(g.cells[6][0]=='X' && g.cells[7][0]=='Y' && g.y==7 && g.x==1);
+  feed("\r\033[1;1HZ\n");   /* ESC ends it too: the CSI runs, then LF */
+  assert(g.cells[0][0]=='Z' && g.cells[6][0]=='X' && g.y==1 && g.x==0);
  }
- assert(g.count==XT_ROWS && xt_line(&g,22)[0]=='V' && xt_line(&g,23)[0]==' ');
- g.view=XT_ROWS; assert(xt_line(&g,0)[0]=='B');
- g.view=0;
+ /* wrap: the 80th cell wraps to the next row at column 0 */
+ {
+  xt_init(&g);
+  for (unsigned i=0;i<XT_COLS;i++) xt_feed(&g,(unsigned char)('a'+i%26));
+  assert(g.cells[0][XT_COLS-1]=='b' && g.y==1 && g.x==0);
+  xt_feed(&g,'c'); assert(g.cells[1][0]=='c' && g.x==1);
+ }
+ /* CRLF scrolls once per pair: 25 pairs leave 2 lines in history */
+ {
+  xt_init(&g);
+  for (unsigned i=0;i<XT_ROWS+1;i++) { xt_feed(&g,'\r'); xt_feed(&g,'\n'); }
+  assert(g.count==2 && g.y==XT_ROWS-1 && g.x==0);
+ }
+ /* CR-terminated lines scroll once per line and keep the history view */
+ {
+  xt_init(&g);
+  for (unsigned i=0;i<2*XT_ROWS;i++) {
+    xt_feed(&g,(unsigned char)('A'+i%26)); xt_feed(&g,'\r');
+  }
+  assert(g.count==XT_ROWS && g.y==XT_ROWS-1 && g.x==0);
+  assert(xt_line(&g,22)[0]=='V' && xt_line(&g,23)[0]==' ');
+  g.view=XT_ROWS; assert(xt_line(&g,0)[0]=='B');
+  g.view=0;
+ }
  feed("\033[1;1H\033[99A\033[99D");
  assert(g.x==0 && g.y==0);
  {

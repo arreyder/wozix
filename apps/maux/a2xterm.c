@@ -106,28 +106,36 @@ int main(int argc,char **argv) {
     struct x11_event *evp = (struct x11_event *)(req + 96);
     uint32_t win,gc,bg,font,cw[2]; int to[2],from[2],pid,n,i,dirty=1,status;
     unsigned char actions[11];
-    char *av[4]; const char *display=0,*cmd=0; int query=0;
+    char *av[4]; const char *display=0,*cmd=0,*fontname=0; int query=0;
+    unsigned fontlen=5;   /* "fixed", the A2-1047 default */
     /* Connect errors reuse previous[0] scratch (80 B, pre-first-frame):
      * a 128 B err[] in main broke check-tool-stack after A2-1047. */
     for(i=1;i<argc;i++) {
         if(!strcmp(argv[i],"-d") && i+1<argc) display=argv[++i];
         else if(!strcmp(argv[i],"-e") && i+1<argc) cmd=argv[++i];
         else if(!strcmp(argv[i],"-q")) query=1;
-        else {fputs("usage: a2xterm [-d display] [-e command] [-q]\n",stderr); return 2;}
+        /* A2-1256: -f <font> selects a readable server font; its metrics
+         * are queried before the window is mapped (like -q). */
+        else if(!strcmp(argv[i],"-f") && i+1<argc &&
+                (fontlen=(unsigned)strlen(argv[++i])) && fontlen<=X11_FONT_NAME_MAX)
+            fontname=argv[i];
+        else {fputs("usage: a2xterm [-d display] [-e command] [-q] [-f font]\n",stderr); return 2;}
     }
     if(x11_connect(&c,display,0,0,0,previous[0],sizeof previous[0])) {fprintf(stderr,"a2xterm: %s\n",previous[0]);return 1;}
 #ifdef A2XTERM_HOST
     host_xfd=c.fd;
 #endif
     font=x11_new_id(&c);
-    if(query) {
-        if(x11_keyboard_map(&c,keymap) || x11_fixed_font(&c,font,&cell_w,&cell_h,&font_ascent)) {
-            fputs("a2xterm: keyboard or fixed font query failed\n",stderr); x11_close(&c); return 1;
+    if(!query) xt_builtin_keymap(keymap);   /* -f alone still types from the builtin map */
+    if(query || fontname) {
+        if((query && x11_keyboard_map(&c,keymap)) ||
+           x11_fixed_font(&c,font,fontname?fontname:"fixed",(unsigned char)fontlen,
+                          &cell_w,&cell_h,&font_ascent)) {
+            fputs("a2xterm: keyboard or font query failed\n",stderr); x11_close(&c); return 1;
         }
     } else {
-        /* A2-1047 zero-query startup: built-in evdev US-ASCII keymap and
-         * fixed 8x13 metrics; OpenFont still loads "fixed" (no reply). */
-        xt_builtin_keymap(keymap);
+        /* A2-1047 zero-query startup: built-in 8x13 metrics; OpenFont
+         * still loads "fixed" (no reply). */
         cell_w=XT_CELL_W; cell_h=XT_CELL_H; font_ascent=XT_FONT_ASCENT;
         memset(req,0,20); req[0]=45; req[2]=5; x11_put32(req+4,font);
         x11_put16(req+8,5); memcpy(req+12,"fixed",5);

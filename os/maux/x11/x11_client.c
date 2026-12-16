@@ -409,25 +409,35 @@ int x11_keyboard_map(struct x11_conn *c, uint16_t map[256][2])
     return 0;
 }
 
-int x11_fixed_font(struct x11_conn *c, uint32_t font, unsigned *width,
+/* A2-1256: `name` selects the font ("fixed" keeps the old behavior).
+ * OpenFont is 12 fixed bytes plus the name padded to a 4-byte unit, so
+ * X11_FONT_NAME_MAX keeps the request inside one 80-byte buffer; the
+ * QueryFont reply is then read back into that same buffer, which is
+ * what keeps this function's soft-stack frame at the old 80 bytes
+ * (check-tool-stack). */
+int x11_fixed_font(struct x11_conn *c, uint32_t font, const char *name,
+                   unsigned char namelen, unsigned *width,
                    unsigned *height, unsigned *ascent)
 {
-    unsigned char q[20], h[60];
+    unsigned char q[80];
     uint32_t words;
-    int extra;
-    memset(q,0,sizeof q); q[0]=45; q[2]=5; x11_put32(q+4,font);
-    x11_put16(q+8,5); memcpy(q+12,"fixed",5);
-    if(x11_write(c,q,20)!=20) return -1;
+    int extra, len;
+    if(!name || !namelen || namelen>X11_FONT_NAME_MAX) return -1;
+    len=12+((namelen+3)&~3);
+    memset(q,0,(size_t)len); q[0]=45; q[2]=(unsigned char)(len>>2);
+    x11_put32(q+4,font); x11_put16(q+8,namelen);
+    memcpy(q+12,name,namelen);
+    if(x11_write(c,q,len)!=len) return -1;
     memset(q,0,8); q[0]=47; q[2]=2; x11_put32(q+4,font);
-    if(x11_write(c,q,8)!=8 || read_full(c->fd,h,60,3000)!=60 || h[0]!=1) return -1;
-    words=x11_get32(h+4);
+    if(x11_write(c,q,8)!=8 || read_full(c->fd,q,60,3000)!=60 || q[0]!=1) return -1;
+    words=x11_get32(q+4);
     if(words<7 || words>8000) return -1;
     extra=(int)((words-7)*4);
     if(extra && drain(c->fd,extra,3000)) return -1;
-    *width=x11_get16(h+12); *ascent=x11_get16(h+52);
-    *height=*ascent+x11_get16(h+54);
+    *width=x11_get16(q+12); *ascent=x11_get16(q+52);
+    *height=*ascent+x11_get16(q+54);
     if(!*width || *width>32 || !*height || *height>64 ||
-       *ascent>*height || x11_get16(h+28)!=*width) return -1;
+       *ascent>*height || x11_get16(q+28)!=*width) return -1;
     return 0;
 }
 

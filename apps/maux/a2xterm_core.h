@@ -8,6 +8,7 @@ struct xt_grid {
     char cells[XT_ROWS][XT_COLS];
     char history[XT_ROWS][XT_COLS];
     unsigned char x,y,state,param[2],which,head,count,view,top;
+    unsigned char cr;   /* A2-1256: last byte was a CR, so an LF is its CRLF pair */
 };
 static void xt_init(struct xt_grid *g) {
     memset(g,0,sizeof *g); memset(g->cells,' ',sizeof g->cells);
@@ -36,8 +37,15 @@ static const char *xt_line(const struct xt_grid *g,unsigned y) {
 static void xt_newline(struct xt_grid *g) {
     if (++g->y >= XT_ROWS) { g->y=XT_ROWS-1; xt_scroll(g); }
 }
+/* A2-1256: Apple II lines end in a bare CR, so CR is a newline (row
+ * advance + column 0) and a CRLF is one newline: the LF that follows a
+ * CR is its pair and does nothing. Any other byte ends the pair. A bare
+ * LF is also a newline, so LF-only output (a piped shell) does not
+ * stair-step. */
 static void xt_feed(struct xt_grid *g,unsigned char c) {
     unsigned n;
+    if(c=='\n' && g->cr) {g->cr=0;return;}
+    g->cr=0;
     if (g->state==1) {
         g->state=c=='['?2:0; g->param[0]=g->param[1]=g->which=0; return;
     }
@@ -63,8 +71,8 @@ static void xt_feed(struct xt_grid *g,unsigned char c) {
         g->state=0; return;
     }
     if(c==27) {g->state=1;return;}
-    if(c=='\r') {g->x=0;return;}
-    if(c=='\n') {xt_newline(g);return;}
+    if(c=='\r') {g->x=0;xt_newline(g);g->cr=1;return;}
+    if(c=='\n') {g->x=0;xt_newline(g);return;}
     if(c==8) {if(g->x) --g->x;return;}
     if(c>=32 && c<127) {
         g->cells[xt_slot(g, g->y)][g->x]=c;
