@@ -3,9 +3,11 @@
 # a2xterm over a2netgw (a2-914 @ ae36a4b, card build/workstation-test/ws.hdv).
 #
 # a2xterm is the A2-914 remote X11 terminal: it connects with the same
-# os/maux/x11/x11_client.c the host build uses, asks for the keyboard map and
-# the fixed font, creates and maps a 720x408 window (80x24 cells of 9x17),
-# forks /bin/msh on a pipe, and redraws only the rows that changed (A2-916).
+# os/maux/x11/x11_client.c the host build uses and, since A2-1047, starts with
+# no keyboard/font query: it decodes keys with its builtin evdev map and uses
+# 8x13 metrics, so it creates and maps a 640x312 window (80x24 cells of 8x13,
+# 720x408 only under -q), forks /bin/msh on a pipe, and redraws only the rows
+# that changed (A2-916). A2-1328 refreshed the mock for exactly that path.
 # This harness gives it a real X11 server to talk to, on the host, reached the
 # way the card reaches anything: through the slot-2 6551 and a2netgw.
 #

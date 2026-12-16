@@ -155,14 +155,24 @@ def main():
         v = json.load(open(mock_path))
         # marker_output_seen is recomputed below from the raw rows: the
         # archived verdict's copy assumed the answer lands on a row of its
-        # own, which the guest's own line-editor echo does not give
-        for k in ("setup_request", "keyboard_map", "create_window_720x408",
-                  "first_frame_full", "later_bursts_small", "ops_seen",
-                  "typed_all", "marker_seen"):
-            if v.get("checks", {}).get(k) is True:
+        # own, which the guest's own line-editor echo does not give.
+        # A2-1328 renamed the window check to create_window_size (the default
+        # a2xterm is 640x312, not the -q 720x408) and added
+        # first_frame_24_rows; older archived verdicts keep the old key.
+        checks = dict(v.get("checks", {}))
+        if "create_window_size" not in checks and \
+                "create_window_720x408" in checks:
+            checks["create_window_size"] = checks["create_window_720x408"]
+        want = ["setup_request", "keyboard_map", "create_window_size",
+                "first_frame_full", "later_bursts_small", "ops_seen",
+                "typed_all", "marker_seen"]
+        if "first_frame_24_rows" in checks:
+            want.append("first_frame_24_rows")
+        for k in want:
+            if checks.get(k) is True:
                 ok("mock X11 %s" % k)
             else:
-                bad("mock X11 %s is %r" % (k, v.get("checks", {}).get(k)))
+                bad("mock X11 %s is %r" % (k, checks.get(k)))
         ops = v.get("ops", {})
         ok("mock X11 opcodes: %s" % ", ".join("%s=%d" % (k, n)
                                               for k, n in sorted(ops.items())))
