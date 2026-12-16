@@ -8612,3 +8612,268 @@ fn mutate_edw(c: &EdwCase, g: &mut Source) -> EdwCase {
 pub fn edw_gen() -> impl ephyra::Gen<Value = EdwCase> {
     gen_edw.with_shrink(shrink_edw).with_mutate(mutate_edw).boxed()
 }
+
+// ---- ROCK Slice 40: getty_ssc_irq (A2-1271) ----
+
+/// One A2-1252 getty/stty ownership case. `kind` selects the sub-contract
+/// and the payload bytes carry that contract's inputs:
+///   0 parse:  a = stty argv shape
+///   1 getty:  a = getty argv shape | holder << 5, c = slot presence mask
+///             (bits 1..7), b = d = 0
+///   2 stty:   a = stty argv shape | holder << 5, b = current command
+///             register, c = current control register, d = presence mask
+///   3 holder: a..d = four packed process rows (`kind << 6 | cmd index`);
+///             row 4 is always the live self row (pid 104)
+pub const GIR_MAX_INPUTS: usize = 8;
+/// Pool sizes (the texts live in `getty_ssc_irq`).
+pub const GIR_PARSE_POOL: usize = 32;
+pub const GIR_GETTY_POOL: usize = 24;
+pub const GIR_CMD_POOL: usize = 16;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GirInput {
+    pub kind: u8,
+    pub a: u8,
+    pub b: u8,
+    pub c: u8,
+    pub d: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GirCase {
+    pub inputs: Vec<GirInput>,
+}
+
+impl GirCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= GIR_MAX_INPUTS
+            && self.inputs.iter().all(|i| match i.kind {
+                0 => {
+                    (i.a as usize) < GIR_PARSE_POOL && i.b == 0 && i.c == 0 && i.d == 0
+                }
+                1 => {
+                    ((i.a & 0x1F) as usize) < GIR_GETTY_POOL
+                        && (i.a >> 5) <= 2
+                        && i.b == 0
+                        && i.c < 0x80
+                        && i.d == 0
+                }
+                2 => {
+                    ((i.a & 0x1F) as usize) < GIR_PARSE_POOL
+                        && (i.a >> 5) <= 2
+                        && i.d < 0x80
+                }
+                3 => [i.a, i.b, i.c, i.d]
+                    .iter()
+                    .all(|r| (r >> 6) <= 3 && ((r & 0x3F) as usize) < GIR_CMD_POOL),
+                _ => false,
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 5
+    }
+}
+
+fn gir_parse_input(g: &mut Source) -> GirInput {
+    GirInput { kind: 0, a: g.int(0u8..GIR_PARSE_POOL as u8), b: 0, c: 0, d: 0 }
+}
+
+fn gir_getty_input(g: &mut Source) -> GirInput {
+    GirInput {
+        kind: 1,
+        a: g.int(0u8..GIR_GETTY_POOL as u8) | (g.int(0u8..3) << 5),
+        b: 0,
+        c: *g.pick(&[0u8, 0x04, 0x24, 0x7E, 0x01, 0x7F]),
+        d: 0,
+    }
+}
+
+fn gir_stty_input(g: &mut Source) -> GirInput {
+    GirInput {
+        kind: 2,
+        a: g.int(0u8..GIR_PARSE_POOL as u8) | (g.int(0u8..3) << 5),
+        b: *g.pick(&[0u8, 0x0B, 0x01, 0x03, 0x09, 0xFF]),
+        c: *g.pick(&[0u8, 0x00, 0x1E, 0x9E, 0x2E, 0xFF]),
+        d: *g.pick(&[0u8, 0x04, 0x24, 0x7E, 0x7F]),
+    }
+}
+
+fn gir_row(g: &mut Source) -> u8 {
+    let (kind, idx) = *g.pick(&[
+        (2u8, 0u8),
+        (2, 1),
+        (2, 2),
+        (2, 3),
+        (2, 4),
+        (2, 5),
+        (2, 6),
+        (2, 7),
+        (2, 8),
+        (2, 9),
+        (2, 10),
+        (2, 11),
+        (2, 12),
+        (2, 13),
+        (2, 14),
+        (2, 15),
+        (1, 0),
+        (1, 4),
+        (3, 0),
+        (3, 4),
+        (0, 0),
+    ]);
+    (kind << 6) | idx
+}
+
+fn gir_holder_input(g: &mut Source) -> GirInput {
+    GirInput {
+        kind: 3,
+        a: gir_row(g),
+        b: gir_row(g),
+        c: gir_row(g),
+        d: gir_row(g),
+    }
+}
+
+fn gir_input(g: &mut Source) -> GirInput {
+    match g.int(0u32..4) {
+        0 => gir_parse_input(g),
+        1 => gir_getty_input(g),
+        2 => gir_stty_input(g),
+        _ => gir_holder_input(g),
+    }
+}
+
+fn gen_gir(g: &mut Source) -> GirCase {
+    let mut inputs: Vec<GirInput> = Vec::new();
+    match g.int(0u32..7) {
+        0 => {
+            // The stty_parse surface: the first half of the argv pool.
+            for a in 0..8u8 {
+                inputs.push(GirInput { kind: 0, a, b: 0, c: 0, d: 0 });
+            }
+        }
+        1 => {
+            // The rest of the pool, including the error shapes.
+            for a in 24..32u8 {
+                inputs.push(GirInput { kind: 0, a, b: 0, c: 0, d: 0 });
+            }
+            for a in [12u8, 18, 19, 21, 22, 23] {
+                inputs.push(GirInput { kind: 0, a, b: 0, c: 0, d: 0 });
+            }
+        }
+        2 => {
+            // The getty gate corners: the holder, -F and the self pid.
+            for (shape, holder, presence) in [
+                (0u8, 0u8, 0x04u8),
+                (0, 1, 0x04),
+                (3, 1, 0x04),
+                (0, 2, 0x04),
+                (14, 0, 0x04),
+                (8, 0, 0x04),
+                (2, 1, 0x04),
+                (7, 0, 0x04),
+            ] {
+                inputs.push(GirInput { kind: 1, a: shape | (holder << 5), b: 0, c: presence, d: 0 });
+            }
+        }
+        3 => {
+            // The stty main line: -F, the register corners and the report
+            // path (a console-only shape never touches the registers).
+            for (shape, holder, cmd, ctl, presence) in [
+                (8u8, 0u8, 0x00u8, 0x00u8, 0x04u8),
+                (8, 1, 0x00, 0x00, 0x04),
+                (14, 1, 0x00, 0x00, 0x04),
+                (8, 2, 0x00, 0x00, 0x04),
+                (8, 0, 0x0B, 0x1E, 0x04),
+                (8, 0, 0x03, 0x9E, 0x04),
+                (1, 1, 0x00, 0x00, 0x00),
+                (1, 0, 0x00, 0x00, 0x00),
+            ] {
+                inputs.push(GirInput { kind: 2, a: shape | (holder << 5), b: cmd, c: ctl, d: presence });
+            }
+        }
+        4 => {
+            // Holder row tables: netd/pppnetd first, later, unused,
+            // unreadable, and only the self row.
+            inputs.push(GirInput { kind: 3, a: (2 << 6) | 0, b: (2 << 6) | 1, c: (2 << 6) | 2, d: 0 });
+            inputs.push(GirInput { kind: 3, a: (2 << 6) | 4, b: (2 << 6) | 5, c: (2 << 6) | 13, d: (1 << 6) | 0 });
+            inputs.push(GirInput { kind: 3, a: (2 << 6) | 14, b: (2 << 6) | 15, c: (2 << 6) | 7, d: (3 << 6) | 0 });
+            inputs.push(GirInput { kind: 3, a: (1 << 6) | 4, b: (0 << 6) | 0, c: (3 << 6) | 4, d: (2 << 6) | 2 });
+            inputs.push(GirInput { kind: 3, a: (2 << 6) | 6, b: (2 << 6) | 10, c: (2 << 6) | 12, d: (2 << 6) | 11 });
+            inputs.push(GirInput { kind: 3, a: (2 << 6) | 8, b: (2 << 6) | 9, c: (2 << 6) | 3, d: (3 << 6) | 0 });
+        }
+        5 => {
+            let n = g.int(2usize..=GIR_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(gir_input(g));
+            }
+        }
+        _ => {
+            inputs.push(gir_input(g));
+        }
+    }
+    inputs.truncate(GIR_MAX_INPUTS);
+    GirCase { inputs }
+}
+
+fn shrink_gir(c: &GirCase, visitor: &mut dyn FnMut(GirCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: GirCase,
+                     visitor: &mut dyn FnMut(GirCase) -> ControlFlow<()>|
+     -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(GirCase { inputs }, visitor)?;
+    }
+    // Pull pool indices toward the first entry so a failure can shrink to
+    // the smallest input that still shows it.
+    for i in 0..c.inputs.len() {
+        for field in 0..4usize {
+            let mut v = c.clone();
+            let old = v.inputs[i].clone();
+            let pull = |old: &GirInput, field: usize| -> Option<GirInput> {
+                let mut n = old.clone();
+                match field {
+                    0 if old.a != 0 => n.a = 0,
+                    1 if old.b != 0 => n.b = 0,
+                    2 if old.c != 0 => n.c = 0,
+                    3 if old.d != 0 => n.d = 0,
+                    _ => return None,
+                }
+                Some(n)
+            };
+            match pull(&old, field) {
+                Some(n) => v.inputs[i] = n,
+                None => continue,
+            }
+            try_visit(v, visitor)?;
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_gir(c: &GirCase, g: &mut Source) -> GirCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = gir_input(g);
+    } else if m.inputs.len() < GIR_MAX_INPUTS {
+        m.inputs.push(gir_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the getty_ssc_irq slice, shrinker/mutator attached.
+pub fn gir_gen() -> impl ephyra::Gen<Value = GirCase> {
+    gen_gir.with_shrink(shrink_gir).with_mutate(mutate_gir).boxed()
+}

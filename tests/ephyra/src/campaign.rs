@@ -36,6 +36,7 @@ use crate::case::{
     LvpCase, LvpInput, lvp_gen,
     PtgCase, PtgInput, ptg_gen,
     EdwCase, EdwInput, edw_gen,
+    GirCase, GirInput, gir_gen,
 };
 use crate::guest::{self, CaptureSummary};
 use crate::ticket::FailureRecord;
@@ -1898,6 +1899,7 @@ find_arms! {
     "lsslot_via_probe" => lvp_gen(), LvpCase, crate::lsslot_via_probe::run_lvp_clean;
     "ping_telnet_guard" => ptg_gen(), PtgCase, crate::ping_telnet_guard::run_ptg_clean;
     "ed_dirty_write" => edw_gen(), EdwCase, crate::ed_dirty_write::run_edw_clean;
+    "getty_ssc_irq" => gir_gen(), GirCase, crate::getty_ssc_irq::run_gir_clean;
     "getty_service_irq" => gia_gen(), GiaCase, crate::getty_service_irq::run_gia_clean;
 }
 
@@ -3346,6 +3348,150 @@ fn run_edw_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     finish("ed_dirty_write", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
+fn run_gir_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<GirCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_getty_ssc_irq", seed, budget), gir_gen(), |case: GirCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            let mut parse = 0u64;
+            let mut getty = 0u64;
+            let mut stty = 0u64;
+            let mut holder = 0u64;
+            let mut force = 0u64;
+            let mut program = 0u64;
+            for i in &case.inputs {
+                match i.kind {
+                    0 => parse += 1,
+                    1 => {
+                        getty += 1;
+                        if gir_shape_has_force(1, i.a & 0x1F) {
+                            force += 1;
+                        }
+                        if i.a >> 5 == 0 {
+                            program += 1;
+                        }
+                    }
+                    2 => {
+                        stty += 1;
+                        if gir_shape_has_force(2, i.a & 0x1F) {
+                            force += 1;
+                        }
+                        if i.d == 0 {
+                            program += 1;
+                        }
+                    }
+                    _ => holder += 1,
+                }
+            }
+            if parse > 0 {
+                a.coverage.insert("parse_args".into());
+            }
+            if getty > 0 {
+                a.coverage.insert("getty_main".into());
+            }
+            if stty > 0 {
+                a.coverage.insert("stty_main".into());
+            }
+            if holder > 0 {
+                a.coverage.insert("holder_scan".into());
+            }
+            if force > 0 {
+                a.coverage.insert("force_override".into());
+            }
+            if program > 0 {
+                a.coverage.insert("irq_programming".into());
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::getty_ssc_irq::run_gir(&case, crate::getty_ssc_irq::GirMut::Clean) {
+                Ok(r) => {
+                    if r.passed {
+                        a.passed += 1
+                    } else {
+                        a.failed += 1
+                    }
+                }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE {
+                s.push(case);
+            }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    // Guaranteed witness for the primary mutation: getty programs the line
+    // with SSC_CMD_IRQ_ON; the polled $0B constant must fail the irq check.
+    stored.insert(
+        0,
+        GirCase {
+            inputs: vec![GirInput { kind: 1, a: 0, b: 0, c: 0x04, d: 0 }],
+        },
+    );
+    let modes = [
+        crate::getty_ssc_irq::GirMut::IrqOnPolled,
+        crate::getty_ssc_irq::GirMut::SttyKeepsIrd,
+        crate::getty_ssc_irq::GirMut::SttyDefaultZero,
+        crate::getty_ssc_irq::GirMut::ParseVerbRaw,
+        crate::getty_ssc_irq::GirMut::ParseSerialRaw,
+        crate::getty_ssc_irq::GirMut::ParseBaud110,
+        crate::getty_ssc_irq::GirMut::ParseFrameCase,
+        crate::getty_ssc_irq::GirMut::GettyGateNoForce,
+        crate::getty_ssc_irq::GirMut::GettyGateIgnoreHolder,
+        crate::getty_ssc_irq::GirMut::GettyGateNoSelf,
+        crate::getty_ssc_irq::GirMut::GettyBitsGuard,
+        crate::getty_ssc_irq::GirMut::GettyBaudDefault,
+        crate::getty_ssc_irq::GirMut::GettySlotPresent,
+        crate::getty_ssc_irq::GirMut::SttyGateNoForce,
+        crate::getty_ssc_irq::GirMut::SttyGateIgnoreHolder,
+        crate::getty_ssc_irq::GirMut::SttyWriteSwap,
+        crate::getty_ssc_irq::GirMut::SttyConsoleAlways,
+        crate::getty_ssc_irq::GirMut::HolderDropPpp,
+        crate::getty_ssc_irq::GirMut::HolderSelf,
+        crate::getty_ssc_irq::GirMut::HolderUnused,
+    ];
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::getty_ssc_irq::run_gir(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::getty_ssc_irq::run_gir(c, crate::getty_ssc_irq::GirMut::Clean),
+            crate::getty_ssc_irq::run_gir(c, crate::getty_ssc_irq::GirMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("getty_ssc_irq", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+/// Does an argv shape name `-F`? (the force-override coverage class)
+fn gir_shape_has_force(kind: u8, shape: u8) -> bool {
+    let pool: &[&[&str]] = if kind == 1 {
+        crate::getty_ssc_irq::getty_pool()
+    } else {
+        crate::getty_ssc_irq::stty_pool()
+    };
+    pool.get(shape as usize).map(|a| a.contains(&"-F")).unwrap_or(false)
+}
+
 
 fn run_gia_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     let budget = profile().cases(per_seed);
@@ -4274,7 +4420,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 39] = [
+const SLICES: [(&str, SliceFn); 40] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4313,6 +4459,7 @@ const SLICES: [(&str, SliceFn); 39] = [
     ("lsslot_via_probe", run_lvp_slice),
     ("ping_telnet_guard", run_ptg_slice),
     ("ed_dirty_write", run_edw_slice),
+    ("getty_ssc_irq", run_gir_slice),
     ("cb_pool_geom", run_cb_slice),
 ];
 

@@ -42,7 +42,8 @@ def check(path):
                      "dirty_mount_fsck", "fd_bitmap", "dirty_cycle",
                      "a2boot_select", "svc_inetd_auto", "getty_service_irq",
                      "a2xterm_cr_font", "lsslot_via_probe",
-                     "ping_telnet_guard", "ed_dirty_write", "cb_pool_geom"):
+                     "ping_telnet_guard", "ed_dirty_write", "getty_ssc_irq",
+                     "cb_pool_geom"):
         if required not in {s.get("slice") for s in slices}:
             errors.append("slice missing: %s" % required)
 

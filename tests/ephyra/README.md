@@ -51,7 +51,7 @@ CARGO_BUILD_JOBS=6 cargo run -- perfreplay <perfcase.json> [--mutate] # two iden
 CARGO_BUILD_JOBS=6 cargo run -- tinycase <tinycase.json> [--mutate]  # #6 tinyfmt {"v":i32,"h":u16} (A2-1100)
 CARGO_BUILD_JOBS=6 cargo run -- tinyreplay <tinycase.json> [--mutate] # two identical tinyfmt runs or exit 1
 CARGO_BUILD_JOBS=6 cargo run -- campaign [--cases 150] [--smoke] [--seeds 0xA21100,0xA21101] [--out PATH]
-    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 39 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270)
+    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 40 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271)
 CARGO_BUILD_JOBS=6 cargo run -- guestcov [--slice copy|bank1] [--cases 24] [--out PATH]  # A2-1135 generator comparison
 tests/ephyra/scripts/run-campaign.sh [--cases 150] [--out PATH]  # same, under the 4 GiB cap
 ```
@@ -610,6 +610,34 @@ untouched. Run it under `ulimit -v 4194304`.
   mutations kill (`FullNotClear`, `PartialClears`, `FailClears`,
   `InsertNotDirty`, `DeleteNotDirty`, `SubNotDirty`,
   `EmptyFullNotClear`, `QFirstQuits`, `WarnedNotResetOnInsert`).
+
+## A2-1271 slice (`getty_ssc_irq`)
+
+- **`getty_ssc_irq` (`src/getty_ssc_irq.rs`, ROCK-40)**: the A2-1252 SSC
+  ownership and 6551 interrupt-mode caller contracts. The real
+  `ssc_slot.h` `ssc_net_holder()` is **extracted verbatim** at build time
+  (brace-matched, anchored, sha256-guarded) and run over a scripted
+  process table with the real `pg_name()`: a live netd/pppnetd owns the
+  line, an UNUSED slot or an unreadable command never matches, and the
+  scan skips its own pid. The `getty.c`/`stty.c` `main()` prefixes are
+  transcribed (anchor-checked against the pinned sources): the `-F`
+  gates (`!force && holder && holder != getpid` for getty, `!r.force &&
+  ssc_net_holder()` for stty), the getty 7-data-bit floor and `-s` slot
+  resolution, the stty read-modify-write of the 6551 command/control
+  registers, and the report path that never touches the registers
+  without a baud/framing request. Both program the line with
+  `SSC_CMD_IRQ_ON` ($09) -- no programmed command register, on any path,
+  ever has the receive-interrupt-disable bit ($02) set. The harness
+  host-compiles the pinned `ssc_core.h`/`stty_core.h`/`pgrep_core.h`
+  verbatim and mirrors the stty/getty argv pools (parity-checked);
+  `$A2_GSI_TREE`, sibling `a2-1263` default. Checks are `parse`/`getty`/
+  `stty`/`holder`/`irq`/`pin`/`replay`; twenty mutations kill
+  (`IrqOnPolled`, `SttyKeepsIrd`, `SttyDefaultZero`, `ParseVerbRaw`,
+  `ParseSerialRaw`, `ParseBaud110`, `ParseFrameCase`,
+  `GettyGateNoForce`, `GettyGateIgnoreHolder`, `GettyGateNoSelf`,
+  `GettyBitsGuard`, `GettyBaudDefault`, `GettySlotPresent`,
+  `SttyGateNoForce`, `SttyGateIgnoreHolder`, `SttyWriteSwap`,
+  `SttyConsoleAlways`, `HolderDropPpp`, `HolderSelf`, `HolderUnused`).
   SSC and refuses while netd is resolved on, `YES` drops only the bank
   condition) driven through `cmd_boot` (getty is machine-gated, not
   runlevel-gated); the `ssc_net_holder()` pgrep-style process scan whose
