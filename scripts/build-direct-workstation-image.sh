@@ -18,12 +18,16 @@ cd "$ROOT"
 OUT="$ROOT/build/disks/maux-direct-workstation.hdv"
 CMDLINE=
 REBUILD=
+STAMP_SHA=
+STAMP_UTC=
 while [ $# -gt 0 ]; do
     case "$1" in
         --out) OUT=$2; shift 2 ;;
         --cmdline) CMDLINE=$2; shift 2 ;;
+        --stamp-sha) STAMP_SHA=$2; shift 2 ;;   # A2-1335, default HEAD
+        --stamp-utc) STAMP_UTC=$2; shift 2 ;;   # A2-1335, default now/SOURCE_DATE_EPOCH
         --rebuild) REBUILD=--rebuild; shift ;;   # A2-1191: no stage reuse
-        *) echo "usage: $0 [--out FILE] [--cmdline TEXT] [--rebuild]" >&2; exit 2 ;;
+        *) echo "usage: $0 [--out FILE] [--cmdline TEXT] [--stamp-sha HEX] [--stamp-utc UTC] [--rebuild]" >&2; exit 2 ;;
     esac
 done
 . "$ROOT/scripts/lib/stage-preflight.sh"
@@ -56,6 +60,25 @@ stage_make tools/a2netgw "$ROOT/build/tools/a2slipd" >>"$W/tools.log" 2>&1 ||
 
 # plain text: the lab tools and msh read it as it is
 cp etc/hosts etc/inetd.conf "$W/etc/"
+
+# A2-1335: /etc/wozix-release -- the one build identity uname reads.
+# The format is the ROCK-62 contract: 40 lower-case hex git SHA, one
+# space, then a UTC timestamp.  SOURCE_DATE_EPOCH keeps the image
+# byte-reproducible when a gate builds it twice.
+[ -n "$STAMP_SHA" ] || STAMP_SHA=$(git rev-parse --verify HEAD)
+if [ -z "$STAMP_UTC" ]; then
+    if [ -n "${SOURCE_DATE_EPOCH:-}" ]; then
+        STAMP_UTC=$(date -u -d "@$SOURCE_DATE_EPOCH" +%Y-%m-%dT%H:%M:%SZ) ||
+            { echo "build-direct-workstation: bad SOURCE_DATE_EPOCH" >&2; exit 1; }
+    else
+        STAMP_UTC=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    fi
+fi
+printf '%s\n' "$STAMP_SHA" | grep -Eq '^[0-9a-f]{40}$' ||
+    { echo "build-direct-workstation: stamp SHA must be 40 lower-case hex" >&2; exit 1; }
+printf '%s\n' "$STAMP_UTC" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' ||
+    { echo "build-direct-workstation: stamp UTC must be YYYY-MM-DDTHH:MM:SSZ" >&2; exit 1; }
+printf '%s %s\n' "$STAMP_SHA" "$STAMP_UTC" >"$W/etc/wozix-release"
 # name:hash:uid:gid:gecos:dir:shell. The hashes are scripts/a2pw.py's, with
 # fixed salts so the card is the same every build.
 ROOT_HASH=$(python3 -I scripts/a2pw.py hash 'rT.0' root)

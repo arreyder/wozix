@@ -321,7 +321,11 @@ static const char *const paths[3] = {
     "/boot/maux", "/boot/maux.old", A2B_WOZIX128_PATH
 };
 static struct bootopts opts;
-static char cmdline[BI_CMDMAX];
+/* A2-1335: the command line lives in its final boot-info slot from the
+ * first read.  boot() used to copy it there after a2k_load(), which is the
+ * only reason it also needed 64 B of stage-2 BSS; the pre-clear below needs
+ * those bytes for stack margin.  Nothing writes BI_CMDLINE before the jump. */
+#define cmdline ((char *)(BI + BI_CMDLINE))
 static struct mxfile file;
 static u8 wozix;                /* /boot/wozix128 is on the card (P6.10) */
 
@@ -386,8 +390,6 @@ static void boot(u8 which)
     for (i = 0; i < 4; i++)
         BI[BI_BAUD + i] = baud[i];
     BI[BI_KERNEL] = which;
-    for (i = 0; i < BI_CMDMAX; i++)
-        BI[BI_CMDLINE + i] = (u8)cmdline[i];
     BI[BI_MAGIC] = 'A';
     BI[BI_MAGIC + 1] = '2';
     BI[BI_MAGIC + 2] = 'B';
@@ -631,6 +633,10 @@ int main(void)
     }
 
     show_menu();
+    /* A2-1335: clear a stale $C000 latch left by A2Pico2's menu before the
+     * countdown polls the keyboard, so an unattended boot is not diverted
+     * into menu() forever.  A fresh press after this still wins. */
+    KBDSTRB = 0;
     which = countdown();
     if (which == 3) disk2_boot();
     if (which < 2) {

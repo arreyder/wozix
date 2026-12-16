@@ -14,6 +14,9 @@ fi
 . "$ROOT/scripts/lib/stage-preflight.sh"
 stage_preflight_env "$ROOT" || exit 1
 export PYTHONDONTWRITEBYTECODE=1
+# A2-1335: /etc/wozix-release stamps the build identity into the image.  Pin
+# the epoch so the two-build byte comparison below still covers every byte.
+export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1767225600}"
 W="$ROOT/build/workstation-test"
 rm -rf "$W"
 mkdir -p "$W"
