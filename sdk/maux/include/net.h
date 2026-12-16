@@ -46,6 +46,15 @@ int net_poll(void);                         /* readiness bits, or -1 */
  * retain the gateway. MAUX_NET_BACKEND=netd forces the gateway.
  * Chip connections support full close. Write-side shutdown returns ENOSYS. */
 void net_prefer_ksock(int enabled);
+/* A2-1253: refuse the a2netgw serial gateway instead of silently falling back
+ * to it. net_prefer_ksock(1) sends everything the chip cannot carry -- a
+ * hostname, a loopback address, a machine with no chip -- over the gateway on
+ * the SSC. A caller sharing that line with a login session (the bench's Slot 2
+ * SSC runs getty) calls net_refuse_gateway(1) first: net_open then fails with
+ * ENODEV instead of putting a single HDLC frame on the wire. Read by the
+ * net_raw.o chip path, so it takes effect only after net_prefer_ksock(1) --
+ * with the chip off there is nothing left to open but the gateway. */
+void net_refuse_gateway(int refuse);
 void net_set_timeout(unsigned ticks);       /* connect/read progress, 0 restores default */
 /* Experimental serial reply credits. 1 is the default. A timed-out
  * frame falls back to 1 for retries and subsequent frames. */

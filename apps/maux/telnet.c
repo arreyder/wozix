@@ -1,14 +1,28 @@
 /* telnet -- minimal RFC 854 outgoing Telnet client for maux.
  *
- *   telnet host [port]
- *   telnet host:port
+ *   telnet [-s|--serial] [-h|--help] host [port]
+ *   telnet [-s|--serial] host:port
  *
- * Opens a TCP stream through the maux gateway (net_open), negotiates the
- * minimum (WILL SGA/ECHO -> DO, everything else refused; see telnet_iac.h),
- * strips IAC from the byte stream, and duplicates the local console.
+ * Opens a TCP stream through the network chip (Slot 3 Uthernet II W5100,
+ * ksock) when the target is a dotted IPv4 address and the chip answers.
+ * Everything the chip cannot carry -- a hostname, a loopback address, a
+ * machine with no chip -- would otherwise go through the a2netgw gateway, and
+ * that gateway is the Slot 2 SSC. On the bench that same line runs getty, so
+ * an unguarded fallback prints HDLC frames ("~1 H ... ~") over a live login
+ * session (A2-1253). The gateway is therefore OPT-IN: without --serial,
+ * net_refuse_gateway(1) makes net_open fail with ENODEV instead of putting a
+ * single frame on the wire, and telnet exits 3 (TEL_EXIT_NO_SERIAL).
+ * MAUX_NET_BACKEND=netd is refused too, unless --serial: it turns the chip opt-in
+ * off inside the SDK, which would skip the guard with it.
+ * -h/--help prints usage and opens nothing at all.
+ *
+ * Negotiates the minimum (WILL SGA/ECHO -> DO, everything else refused; see
+ * telnet_iac.h), strips IAC from the byte stream, and duplicates the local
+ * console.
  *
  * Local escape (^]): q=quit, ^]=send a literal ^], b=send IAC BRK, ?/h=help.
- * Exit 0 on clean remote EOF or ^] q, 1 on usage/connect/network error.
+ * Exit 0 on clean remote EOF or ^] q, 1 on connect/network error, 2 on a usage
+ * error, 3 when the target needs the serial gateway and --serial was not given.
  *
  * I/O model + maux caveat: the console fd (0) cannot be polled
  * (maux_poll(MAUX_POLL_FD(0),..) -> EINVAL) and maux's fcntl(F_SETFL) is a
@@ -30,6 +44,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "telnet_cli.h"
 #include "telnet_iac.h"
 
 #define RBUF 128
@@ -68,31 +83,107 @@ static void help(void)
     printf("\r\n[escape] q=quit  ^]=send ^]  b=break  ?=help\r\n");
 }
 
+static void usage(FILE *to)
+{
+    fprintf(to,
+        "usage: telnet [-s|--serial] [-h|--help] host [port]\n"
+        "  host          dotted IPv4 address, or a name\n"
+        "  port          TCP port 1-65535 (default 23)\n"
+        "  -s, --serial  allow the a2netgw gateway on the Slot 2 SSC\n"
+        "  -h, --help    this text\n"
+        "A dotted IPv4 host goes over the Slot 3 Uthernet II (W5100).\n"
+        "Anything else, or MAUX_NET_BACKEND=netd, needs the serial gateway,\n"
+        "which is off unless --serial is given: a getty may share that SSC.\n"
+        "Exit: 0 session, 1 network, 2 usage, 3 needs --serial.\n");
+}
+
+/* Short reasons for the errnos a connect can end with. Deliberately not
+ * strerror(): linking that pulled in its whole table plus __udivhi3/
+ * __mulhi3/fputc, +1.1 KB on this tool (A2-1253). */
+static const char *why(int e)
+{
+    if (e == ETIMEDOUT)
+        return "timed out";
+    if (e == ECONNREFUSED)
+        return "connection refused";
+    if (e == ECONNRESET)
+        return "connection reset";
+    if (e == ENODEV)
+        return "no such device";
+    if (e == ENOSYS)
+        return "no socket driver";
+    return "connect failed";
+}
+
 int main(int argc, char *argv[])
 {
+    struct tel_args a;
+    struct tel_transport tx;
     char spec[160];
     struct tel_iac iac;
-    const char *portarg = 0;
     unsigned char buf[RBUF];
     unsigned char esc = 0;
     int quit = 0, flags;
 
-    if (argc < 2 || argc > 3) {
-        fprintf(stderr, "usage: telnet host [port]\n");
-        return 1;
+    tel_args_parse(argv, argc, &a);
+    if (a.help) {
+        usage(stdout);
+        return TEL_EXIT_OK;              /* no transport, no target parse */
     }
-    if (argc == 3)
-        portarg = argv[2];
-    if (telnet_parse_target(argv[1], portarg, spec, sizeof spec) != 0) {
-        fprintf(stderr, "telnet: bad target '%s'\n", argv[1]);
-        return 1;
+    if (a.error == TEL_ERR_OPTION) {
+        fprintf(stderr, "telnet: unknown option '%s'\n", a.bad);
+        usage(stderr);
+        return TEL_EXIT_USAGE;
     }
-    printf("Trying %s...\n", spec + 8);          /* strip "N:TCP://" */
+    if (a.error == TEL_ERR_EXTRA) {
+        fprintf(stderr, "telnet: unexpected argument '%s'\n", a.bad);
+        usage(stderr);
+        return TEL_EXIT_USAGE;
+    }
+    if (!a.host) {
+        usage(stderr);
+        return TEL_EXIT_USAGE;
+    }
+    if (telnet_parse_target(a.host, a.port, spec, sizeof spec) != 0) {
+        fprintf(stderr, "telnet: bad target '%s'\n", a.host);
+        return TEL_EXIT_USAGE;
+    }
 
-    net_prefer_ksock(1);
+    /* A2-1253: prefer the chip and, unless --serial asked for it, refuse the
+     * serial gateway outright -- the SSC may be someone's login terminal. */
+    tel_transport_pick(&a, &tx);
+    if (tx.refuse_gateway && tel_env_forces_gateway(getenv("MAUX_NET_BACKEND"))) {
+        /* netd would make net_prefer_ksock a no-op and skip net_refuse_gateway
+         * with it, so catch it here, before anything is opened. */
+        fprintf(stderr,
+                "telnet: MAUX_NET_BACKEND=netd forces the a2netgw gateway on\n"
+                "        the Slot 2 SSC, which a getty may share. Pass\n"
+                "        --serial to allow it.\n");
+        return TEL_EXIT_NO_SERIAL;
+    }
+    net_prefer_ksock(tx.prefer_ksock);
+    net_refuse_gateway(tx.refuse_gateway);
+
+    printf("Trying %s...\n", spec + 8);          /* strip "N:TCP://" */
     if (net_open(spec) < 0) {
-        fprintf(stderr, "telnet: connect failed (%u)\n", net_error());
-        return 1;
+        int e = errno;
+        if (tx.refuse_gateway && e == ENODEV) {
+            /* Nothing was written to the SSC: net_refuse_gateway stopped the
+             * open before the first frame. Say what would have happened and
+             * how to ask for it. */
+            fprintf(stderr,
+                    "telnet: no chip route to %s\n"
+                    "        The a2netgw gateway on the Slot 2 SSC is off: a\n"
+                    "        getty may share it. Pass --serial to allow it, or\n"
+                    "        use a dotted IPv4 address, which goes over the\n"
+                    "        Slot 3 Uthernet II (W5100).\n", spec + 8);
+            return TEL_EXIT_NO_SERIAL;
+        }
+        fprintf(stderr, "telnet: %s", why(e));
+        if (net_error())
+            fprintf(stderr, " (gateway status %u)", net_error());
+        fputc('\n', stderr);
+        return TEL_EXIT_NET;
     }
     printf("Connected. Escape character is '^]'.\n");
     tel_iac_init(&iac);
@@ -190,5 +281,5 @@ int main(int argc, char *argv[])
     restore();
     net_close();
     printf("\r\n[connection closed]\r\n");
-    return (got_sig || quit == 2) ? 1 : 0;
+    return (got_sig || quit == 2) ? TEL_EXIT_NET : TEL_EXIT_OK;
 }

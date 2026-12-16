@@ -9,7 +9,21 @@
 #include "../include/net.h"
 #include "../include/kstat.h"
 
-static unsigned char unavailable, probe_bank;
+static unsigned char unavailable, probe_bank, refuse_gateway;
+
+/* MAUX_CHIP_FALLBACK hands the open to the serial gateway. A caller that has
+ * refused the gateway gets -1/ENODEV instead, so nothing reaches the SSC line
+ * (A2-1253). The chip's own errno is not propagated: ENOSYS on a CoGS and
+ * ENODEV on a machine with no chip both mean "no chip path here", and the
+ * caller's next move -- net_open fails -- is the same one. */
+static int fall_back(void)
+{
+    if (refuse_gateway) {
+        errno = ENODEV;
+        return -1;
+    }
+    return MAUX_CHIP_FALLBACK;
+}
 
 /* Only complete tcp://IPv4:port endpoints are eligible. */
 static int raw_endpoint(const char *spec, unsigned char ip[4], unsigned *port)
@@ -84,14 +98,14 @@ static int open_chip(const char *spec, unsigned port, unsigned timeout)
         unavailable = 0;
     }
     if (unavailable || (spec ? !raw_endpoint(spec, ip, &port) : !port))
-        return MAUX_CHIP_FALLBACK;
+        return fall_back();
     fd = spec ? ksock_open(KSOCK_TCP, ip, port, 0) : ksock_listen(port);
     if (fd < 0) {
         /* The pre-socket SYS_NET dispatcher returns EINVAL for the
          * unknown operation. The endpoint and fixed port are validated above. */
         if (errno == ENODEV || errno == ENOSYS || errno == EINVAL) {
             unavailable = 1;
-            return MAUX_CHIP_FALLBACK;
+            return fall_back();
         }
         return -1;
     }
@@ -108,4 +122,9 @@ void net_prefer_ksock(int enabled)
 {
     const char *backend = enabled ? getenv("MAUX_NET_BACKEND") : 0;
     maux_chip_open = enabled && (!backend || strcmp(backend, "netd")) ? open_chip : 0;
+}
+
+void net_refuse_gateway(int refuse)
+{
+    refuse_gateway = (unsigned char)(refuse != 0);
 }

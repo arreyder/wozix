@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""HOST card test for SDK raw TCP opt-in and the serial gateway fallback."""
+"""HOST card test for SDK raw TCP opt-in and the serial gateway fallback.
+
+A2-1253 added the second half of that contract: the a2netgw gateway on the SSC
+is opt-in (telnet --serial). The last block proves the refusal -- exit 3, a
+message that names --serial, and no HDLC flag anywhere in the sim's SSC tap,
+because on the bench that line is the getty console.
+"""
 import re
 import runpy
 import socket
@@ -160,7 +166,11 @@ def main():
             try:
                 text, _, read = suite['gateway'](card, tmp, gw, [
                     'netrawt >/root/probe', 'echo R1=$? >/root/r',
-                    f'telnet 127.0.0.1 {telport} </dev/null >/root/tel', 'echo R2=$? >>/root/r',
+                    # A2-1253: 127.0.0.1 is loopback, so it is never chip-eligible
+                    # and this is deliberately the serial-gateway path: it has to
+                    # ask for it now.
+                    f'telnet --serial 127.0.0.1 {telport} </dev/null >/root/tel',
+                    'echo R2=$? >>/root/r',
                     f"a2xterm -d 127.0.0.1:{port - 6000} -e 'echo RAWX11' >/root/x11 2>&1",
                     'echo R3=$? >>/root/r',
                     f'nget -o /root/nget http://127.0.0.1:{webport}/test',
@@ -186,6 +196,49 @@ def main():
                   f'loopback and port 0 PASS; '
                   f'gopherd {len(body)} bytes in {seconds:.3f} host seconds '
                   f'({len(body)/seconds/1000:.2f} kB/s)')
+
+        # A2-1253: the same loopback target with no --serial. The bench's Slot 2
+        # SSC is the getty console, so the guard has to refuse before the first
+        # a2netgw frame -- "~1 H ... ~" over a live login session is the bug that
+        # filed this. Exit 3, a message naming --serial, no HDLC flag in the tap
+        # and nothing reaching the fixture.
+        guard, guardport = suite['listener']()
+        try:
+            text, _, read = suite['gateway'](card, tmp, gw, [
+                f'telnet 127.0.0.1 {guardport} </dev/null >/root/telg 2>&1',
+                'echo R1=$? >/root/r'], [], [])
+            said = plain(read('/root/telg') or b'').decode('latin1')
+            assert suite['status'](read) == {'R1': '3'}, (text, said, out[-2000:])
+            assert '--serial' in said and 'no chip route' in said, said
+            tap = (tmp / 'ssc.tx').read_bytes()
+            assert b'\x7e' not in tap, (tap[:200], said, text)
+            print(f'guard: telnet 127.0.0.1 without --serial exits 3, names --serial, '
+                  f'and the SSC tap holds {len(tap)} bytes with no HDLC flag PASS')
+
+            # MAUX_NET_BACKEND=netd turns the chip opt-in off inside the SDK, so
+            # net_refuse_gateway never runs; the app has to catch it, and it must
+            # do so even for a target the chip could have carried.
+            text, _, read = suite['gateway'](card, tmp, gw, [
+                'export MAUX_NET_BACKEND=netd',
+                f'telnet 203.0.113.1 {guardport} </dev/null >/root/telg2 2>&1',
+                'echo R1=$? >/root/r'], [], [])
+            said = plain(read('/root/telg2') or b'').decode('latin1')
+            assert suite['status'](read) == {'R1': '3'}, (text, said, out[-2000:])
+            assert '--serial' in said, said
+            tap = (tmp / 'ssc.tx').read_bytes()
+            assert b'\x7e' not in tap, (tap[:200], said, text)
+            guard.settimeout(5)
+            try:
+                conn = guard.accept()
+            except OSError:
+                conn = None
+            if conn:
+                conn.close()
+            assert conn is None, 'a guarded telnet still reached the gateway'
+            print(f'guard: MAUX_NET_BACKEND=netd is refused too, SSC tap '
+                  f'{len(tap)} bytes, no HDLC flag, fixture untouched PASS')
+        finally:
+            guard.close()
     print('check-net-raw: PASS')
 
 

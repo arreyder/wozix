@@ -10,7 +10,11 @@
 #
 #   scripts/test-maux-telnet.sh
 #       Full run (needs the MAME reservation + a reachable host): boot the
-#       staged disk and run `telnet` at a loopback service.
+#       staged disk and run `telnet` at a loopback service. A2-1253: the
+#       command passes --serial, because 127.0.0.1 is never chip-eligible and
+#       the point of this run is the a2netgw serial path. The guarded default
+#       (exit 3, nothing on the SSC) is covered HOST-only by
+#       scripts/check-net-raw.py.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
@@ -74,7 +78,7 @@ printf '%-11s import=%s export=%s\n' "BIN/TELNET" "$a" "$b"
 
 mame_cmd=( scripts/emu-run.sh -i "$DISK" -o "$WORK/run" -p target -f 3600 \
     -e A2_CAPS=off -e A2_KEY_DELAY=900 -e A2_POST_FRAMES=2400 \
-    -k $'telnet 127.0.0.1 23\r\x1dq\r' )
+    -k $'telnet --serial 127.0.0.1 23\r\x1dq\r' )
 echo "== MAME 0.285 command (staged disk $DISK) =="
 printf '  %s\n' "${mame_cmd[*]}"
 
