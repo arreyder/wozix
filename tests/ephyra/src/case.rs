@@ -9164,3 +9164,281 @@ fn mutate_tio(c: &TioCase, g: &mut Source) -> TioCase {
 pub fn tio_gen() -> impl ephyra::Gen<Value = TioCase> {
     gen_tio.with_shrink(shrink_tio).with_mutate(mutate_tio).boxed()
 }
+
+// ---- ROCK Slice 43: inetd_conf_parse (A2-1276) ----
+
+/// Maximum `/etc/inetd.conf` text the case model generates (the harness
+/// buffer is 8 KiB; the guest LINE_MAX is 200 and long-line cases sit at
+/// and just past that bound).
+pub const ICP_MAX_TEXT: usize = 600;
+
+/// One `/etc/inetd.conf` text: arbitrary non-NUL bytes (a `0x80` byte is
+/// the high-bit NUL and masks to an embedded `0x00` in the parser).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IcpCase {
+    pub text: Vec<u8>,
+}
+
+impl IcpCase {
+    pub fn new(text: &[u8]) -> Self {
+        IcpCase { text: text.to_vec() }
+    }
+    pub fn in_support(&self) -> bool {
+        self.text.len() <= ICP_MAX_TEXT && !self.text.contains(&0)
+    }
+    pub fn size(&self) -> u64 {
+        self.text.len() as u64 + 1
+    }
+}
+
+fn icp_term(g: &mut Source) -> &'static [u8] {
+    match g.int(0u32..4) {
+        0 => b"\n",
+        1 => b"\r",
+        2 => b"\r\n",
+        _ => b"",
+    }
+}
+
+fn icp_valid_line(g: &mut Source) -> Vec<u8> {
+    let ports = ["23", "80", "1", "65535", "40000", "0023", "+23", "007"];
+    let protos = ["tcp", "TCP", "Tcp", "tCp"];
+    let progs = ["/bin/telnetd", "/bin/msh", "/x", "//svc", "/bin/httpd"];
+    let args = ["-r", "/www", "-l", "a", "/tmp/x", "--x", "09"];
+    let mut l = Vec::new();
+    l.extend_from_slice(ports[g.index(ports.len())].as_bytes());
+    l.push(b' ');
+    l.extend_from_slice(protos[g.index(protos.len())].as_bytes());
+    l.push(b' ');
+    l.extend_from_slice(progs[g.index(progs.len())].as_bytes());
+    let nargs = g.int(0usize..=3);
+    for _ in 0..nargs {
+        l.push(b' ');
+        l.extend_from_slice(args[g.index(args.len())].as_bytes());
+    }
+    let t = icp_term(g);
+    l.extend_from_slice(t);
+    l
+}
+
+fn icp_reject_line(g: &mut Source) -> Vec<u8> {
+    match g.int(0u32..9) {
+        0 => b"0 tcp /bin/x\n".to_vec(),
+        1 => b"65536 tcp /bin/x\n".to_vec(),
+        2 => b"99999999999999999999 tcp /bin/x\n".to_vec(),
+        3 => b"x tcp /bin/x\n".to_vec(),
+        4 => b"23 udp /bin/x\n".to_vec(),
+        5 => b"23 tcp bin/x\n".to_vec(),
+        6 => b"23 tcp\n".to_vec(),
+        7 => b"23 tcp /x a b c d e f\n".to_vec(),
+        _ => b"23 tcp /x # inline\n".to_vec(),
+    }
+}
+
+fn gen_icp(g: &mut Source) -> IcpCase {
+    let mut t: Vec<u8> = Vec::new();
+    match g.int(0u32..12) {
+        0 => {}
+        1 => t.extend_from_slice(&icp_valid_line(g)),
+        2 => {
+            let n = g.int(2usize..=4);
+            for i in 0..n {
+                let port = 20 + i as u32 * 7 + g.int(0u32..5);
+                t.extend_from_slice(format!("{port} tcp /bin/svc{i} -a{i}\n").as_bytes());
+            }
+        }
+        3 => t.extend_from_slice(b"23 tcp /bin/a\n23 tcp /bin/b\n"),
+        4 => {
+            for p in 1..=5u32 {
+                t.extend_from_slice(format!("{p} tcp /bin/svc{p}\n").as_bytes());
+            }
+        }
+        5 => {
+            let n = g.int(1usize..=3);
+            for _ in 0..n {
+                t.extend_from_slice(&icp_reject_line(g));
+            }
+        }
+        6 => {
+            let n = g.int(1usize..=6);
+            for i in 0..n {
+                match g.int(0u32..3) {
+                    0 => t.extend_from_slice(b"# comment line\n"),
+                    1 => t.extend_from_slice(b"   \t  \n"),
+                    _ => {
+                        let port = 30 + i as u32;
+                        t.extend_from_slice(
+                            format!("{port} tcp /bin/c{i} # inline tail\n").as_bytes(),
+                        );
+                    }
+                }
+            }
+        }
+        7 => {
+            let n = g.int(1usize..=3);
+            for i in 0..n {
+                let port = 40 + i as u32;
+                let body = format!("{port} tcp /bin/r{i}");
+                t.extend_from_slice(body.as_bytes());
+                t.extend_from_slice(icp_term(g));
+            }
+        }
+        8 => {
+            let base = icp_valid_line(g);
+            let hi = g.bool();
+            for b in base {
+                if hi {
+                    t.push(b | 0x80);
+                } else {
+                    t.push(b);
+                }
+            }
+            if g.int(0u32..4) == 0 {
+                t.push(0x80); // masks to an embedded NUL in the line
+            }
+        }
+        9 => {
+            // Long line: a padded comment or a padded valid line.
+            let k = *g.pick(&[198usize, 199, 200, 201, 250]);
+            if g.bool() {
+                t.extend_from_slice(b"# ");
+                t.extend(std::iter::repeat(b'a').take(k - 2));
+            } else {
+                t.extend_from_slice(b"23 tcp /bin/msh ");
+                t.extend(std::iter::repeat(b'a').take(k - 18));
+            }
+            t.extend_from_slice(icp_term(g));
+        }
+        10 => {
+            // Token-length bounds: 63/64-byte program, 31/32-byte arg.
+            let prog_len = *g.pick(&[62usize, 63, 64, 65]);
+            t.extend_from_slice(b"23 tcp /");
+            t.extend(std::iter::repeat(b'p').take(prog_len - 1));
+            if g.bool() {
+                let arg_len = *g.pick(&[30usize, 31, 32, 33]);
+                t.push(b' ');
+                t.extend(std::iter::repeat(b'a').take(arg_len));
+            }
+            t.extend_from_slice(icp_term(g));
+        }
+        11 => {
+            // Field-count bounds: 5..17 fields.
+            let extra = g.int(2usize..=15);
+            t.extend_from_slice(b"23 tcp /x");
+            for i in 0..extra {
+                t.push(b' ');
+                t.extend_from_slice(format!("g{i}").as_bytes());
+            }
+            t.extend_from_slice(icp_term(g));
+        }
+        _ => {
+            // Random token grammar, terminators and an occasional high bit.
+            let lines = g.int(1usize..=5);
+            for _ in 0..lines {
+                let fields = g.int(1usize..=7);
+                for f in 0..fields {
+                    if f > 0 {
+                        t.push(b' ');
+                    }
+                    let tok = *g.pick(&[
+                        "23", "0", "65536", "tcp", "udp", "/x", "bin/x", "#", "a", "+7",
+                    ]);
+                    t.extend_from_slice(tok.as_bytes());
+                }
+                t.extend_from_slice(icp_term(g));
+            }
+            if g.int(0u32..5) == 0 {
+                t = t.iter().map(|b| b | 0x80).collect();
+            }
+        }
+    }
+    t.truncate(ICP_MAX_TEXT);
+    IcpCase { text: t }
+}
+
+fn shrink_icp(c: &IcpCase, visitor: &mut dyn FnMut(IcpCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: IcpCase,
+                     visitor: &mut dyn FnMut(IcpCase) -> ControlFlow<()>|
+     -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    try_visit(IcpCase { text: Vec::new() }, visitor)?;
+    if c.text.len() > 1 {
+        try_visit(
+            IcpCase { text: c.text[..c.text.len() / 2].to_vec() },
+            visitor,
+        )?;
+        try_visit(
+            IcpCase { text: c.text[c.text.len() / 2..].to_vec() },
+            visitor,
+        )?;
+    }
+    // Drop one line (with its terminator).
+    let mut start = 0usize;
+    for i in 0..=c.text.len() {
+        let brk = i == c.text.len() || c.text[i] == b'\n' || c.text[i] == b'\r';
+        if brk {
+            if i > start {
+                let mut t = c.text[..start].to_vec();
+                t.extend_from_slice(&c.text[i..]);
+                try_visit(IcpCase { text: t }, visitor)?;
+            }
+            start = i + 1;
+        }
+    }
+    // Drop single bytes (bounded).
+    for i in 0..c.text.len().min(24) {
+        let mut t = c.text.clone();
+        t.remove(i);
+        try_visit(IcpCase { text: t }, visitor)?;
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_icp(c: &IcpCase, g: &mut Source) -> IcpCase {
+    let mut m = c.clone();
+    match g.int(0u32..6) {
+        0 => {
+            if !m.text.is_empty() {
+                let i = g.int(0usize..m.text.len());
+                m.text[i] ^= 0x80;
+            }
+        }
+        1 => {
+            if !m.text.is_empty() {
+                let i = g.int(0usize..m.text.len());
+                m.text[i] = *g.pick(&[b' ', b'\t', b'\r', b'\n', b'#', b'/', b'0', b'9', b't', b'x']);
+            }
+        }
+        2 => {
+            let i = g.int(0usize..=m.text.len());
+            m.text.insert(i, *g.pick(&[b' ', b'\r', b'\n', b'#', b'0', b'/']));
+        }
+        3 => {
+            if !m.text.is_empty() {
+                let i = g.int(0usize..m.text.len());
+                m.text.remove(i);
+            }
+        }
+        4 => {
+            let i = g.int(0usize..=m.text.len());
+            let n = g.int(1usize..9);
+            let end = (i + n).min(m.text.len());
+            let chunk = m.text[i..end].to_vec();
+            m.text.splice(i..i, chunk);
+        }
+        _ => m.text.extend_from_slice(b"23 tcp /bin/x -v\n"),
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the inetd_conf_parse slice, shrinker/mutator attached.
+pub fn icp_gen() -> impl ephyra::Gen<Value = IcpCase> {
+    gen_icp.with_shrink(shrink_icp).with_mutate(mutate_icp).boxed()
+}

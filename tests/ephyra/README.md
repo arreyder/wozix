@@ -51,7 +51,7 @@ CARGO_BUILD_JOBS=6 cargo run -- perfreplay <perfcase.json> [--mutate] # two iden
 CARGO_BUILD_JOBS=6 cargo run -- tinycase <tinycase.json> [--mutate]  # #6 tinyfmt {"v":i32,"h":u16} (A2-1100)
 CARGO_BUILD_JOBS=6 cargo run -- tinyreplay <tinycase.json> [--mutate] # two identical tinyfmt runs or exit 1
 CARGO_BUILD_JOBS=6 cargo run -- campaign [--cases 150] [--smoke] [--seeds 0xA21100,0xA21101] [--out PATH]
-    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 42 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275)
+    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 43 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276)
 CARGO_BUILD_JOBS=6 cargo run -- guestcov [--slice copy|bank1] [--cases 24] [--out PATH]  # A2-1135 generator comparison
 tests/ephyra/scripts/run-campaign.sh [--cases 150] [--out PATH]  # same, under the 4 GiB cap
 ```
@@ -672,6 +672,27 @@ untouched. Run it under `ulimit -v 4194304`.
   sizes 0/1/2/3/7/9999 with byte-identical transcripts. Six mutations
   kill (`ClientWillRefuse`, `ClientWontAnswers`, `ServerDoRepeats`,
   `SbEndsEarly`, `ClientCrNulLf`, `ServerEscapeFF`).
+
+## A2-1276 slice (`inetd_conf_parse`)
+
+- **`inetd_conf_parse` (`src/inetd_conf_parse.rs`, ROCK-43)**: the
+  A2-1246 revision of `apps/maux/inetd_conf.h`, the self-contained C99
+  `/etc/inetd.conf` parser behind the unified card's default-on
+  `ENABLE_INETD=AUTO` `inetd`/`telnetd:23` service. The header compiles
+  **verbatim** on HOST from the sha256-pinned read-only A2-1263 bytes
+  (`$A2_ICP_TREE`, sibling `a2-1263` default); the harness drives one
+  hex-encoded config text per process and dumps the return value, the
+  exact reason literal and the full service table. The slice pins the
+  line scan (mask `0x7F`, CR / LF / CRLF each end one line, a `0x80`
+  masks to an embedded NUL, 199 stored bytes max), comments and blanks,
+  the 16-field tokenizer, the 4-service / 4-argument / 32-byte-arg /
+  64-byte-program bounds, `tcp`-only case-insensitive proto, absolute
+  paths, `strtol` port 1..65535 with duplicate detection, and
+  `args[0] == prog`. Checks are `parse`/`err`/`svc`/`bounds`/`pin`/
+  `replay`; seventeen mutations kill (`MaskDrop`, `CRNotTerm`,
+  `LineCapTight`, `HashDollar`, `ProtoUpper`, `AbsLoose`, `PortZero`,
+  `PortTop`, `DupMiss`, `SvcCapEarly`, `ArgCapEarly`, `ProgCapEarly`,
+  `NargsOff`, `ArgvShift`, `ProtoStore`, `BlankReject`, `TokArray8`).
   SSC and refuses while netd is resolved on, `YES` drops only the bank
   condition) driven through `cmd_boot` (getty is machine-gated, not
   runlevel-gated); the `ssc_net_holder()` pgrep-style process scan whose

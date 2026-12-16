@@ -39,6 +39,7 @@ use crate::case::{
     GirCase, GirInput, gir_gen,
     TdoCase, TdoInput, tdo_gen,
     TioCase, TioInput, tio_gen,
+    IcpCase, icp_gen,
 };
 use crate::guest::{self, CaptureSummary};
 use crate::ticket::FailureRecord;
@@ -1904,6 +1905,7 @@ find_arms! {
     "getty_ssc_irq" => gir_gen(), GirCase, crate::getty_ssc_irq::run_gir_clean;
     "tmpfs_dispatch_ops" => tdo_gen(), TdoCase, crate::tmpfs_dispatch_ops::run_tdo_clean;
     "telnet_iac_codec" => tio_gen(), TioCase, crate::telnet_iac_codec::run_tio_clean;
+    "inetd_conf_parse" => icp_gen(), IcpCase, crate::inetd_conf_parse::run_icp_clean;
     "getty_service_irq" => gia_gen(), GiaCase, crate::getty_service_irq::run_gia_clean;
 }
 
@@ -3613,6 +3615,128 @@ fn run_tio_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     finish("telnet_iac_codec", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
+fn run_icp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<IcpCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_inetd_conf_parse", seed, budget), icp_gen(), |case: IcpCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            let t = &case.text;
+            if t.is_empty() {
+                a.coverage.insert("empty_config".into());
+            }
+            if t.iter().any(|&b| b >= 0x80) {
+                a.coverage.insert("highbit".into());
+            }
+            if t.contains(&b'#') {
+                a.coverage.insert("comment".into());
+            }
+            let lf = t.contains(&b'\n');
+            let cr = t.contains(&b'\r');
+            if lf && cr {
+                a.coverage.insert("crlf".into());
+            } else if cr {
+                a.coverage.insert("cr_only".into());
+            } else if lf {
+                a.coverage.insert("lf".into());
+            }
+            if t.len() >= 198 {
+                a.coverage.insert("long_line".into());
+            }
+            let r = crate::inetd_conf_parse::icp_reference(t);
+            if r.rc == 0 {
+                if r.svc.is_empty() {
+                    a.coverage.insert("empty_config".into());
+                } else {
+                    a.coverage.insert(format!("services_{}", len_bucket(r.svc.len() as u64)));
+                }
+                if r.svc.iter().any(|s| s.nargs > 1) {
+                    a.coverage.insert("args".into());
+                }
+            } else if let Some(e) = r.err.as_deref() {
+                a.coverage.insert(format!("reject_{}", e.split(' ').next().unwrap_or("?")));
+            }
+            a.coverage.insert(format!("len_{}", len_bucket(t.len() as u64)));
+            match crate::inetd_conf_parse::run_icp(&case, crate::inetd_conf_parse::IcpMut::Clean) {
+                Ok(r) => {
+                    if r.passed {
+                        a.passed += 1
+                    } else {
+                        a.failed += 1
+                    }
+                }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE {
+                s.push(case);
+            }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    // Guaranteed witness for the primary mutation: port 0 must be a
+    // `bad port` reject, and the mutation accepts it.
+    stored.insert(0, IcpCase::new(b"0 tcp /bin/x\n"));
+    let modes = [
+        crate::inetd_conf_parse::IcpMut::PortZero,
+        crate::inetd_conf_parse::IcpMut::MaskDrop,
+        crate::inetd_conf_parse::IcpMut::CRNotTerm,
+        crate::inetd_conf_parse::IcpMut::LineCapTight,
+        crate::inetd_conf_parse::IcpMut::HashDollar,
+        crate::inetd_conf_parse::IcpMut::ProtoUpper,
+        crate::inetd_conf_parse::IcpMut::AbsLoose,
+        crate::inetd_conf_parse::IcpMut::PortTop,
+        crate::inetd_conf_parse::IcpMut::DupMiss,
+        crate::inetd_conf_parse::IcpMut::SvcCapEarly,
+        crate::inetd_conf_parse::IcpMut::ArgCapEarly,
+        crate::inetd_conf_parse::IcpMut::ProgCapEarly,
+        crate::inetd_conf_parse::IcpMut::NargsOff,
+        crate::inetd_conf_parse::IcpMut::ArgvShift,
+        crate::inetd_conf_parse::IcpMut::ProtoStore,
+        crate::inetd_conf_parse::IcpMut::BlankReject,
+        crate::inetd_conf_parse::IcpMut::TokArray8,
+    ];
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::inetd_conf_parse::run_icp(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::inetd_conf_parse::run_icp(c, crate::inetd_conf_parse::IcpMut::Clean),
+            crate::inetd_conf_parse::run_icp(c, crate::inetd_conf_parse::IcpMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => x.raw == y.raw,
+            _ => false,
+        },
+        None => false,
+    };
+    finish(
+        "inetd_conf_parse",
+        seeds,
+        per_seed,
+        Instant::now(),
+        acc.into_inner().unwrap(),
+        Some(kill),
+        replay,
+        None,
+    )
+}
+
 
 fn run_gia_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     let budget = profile().cases(per_seed);
@@ -4541,7 +4665,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 42] = [
+const SLICES: [(&str, SliceFn); 43] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4583,6 +4707,7 @@ const SLICES: [(&str, SliceFn); 42] = [
     ("getty_ssc_irq", run_gir_slice),
     ("tmpfs_dispatch_ops", run_tdo_slice),
     ("telnet_iac_codec", run_tio_slice),
+    ("inetd_conf_parse", run_icp_slice),
     ("cb_pool_geom", run_cb_slice),
 ];
 

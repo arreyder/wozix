@@ -50,3 +50,4 @@ pub mod getty_ssc_irq;
 pub mod tmpfs_dispatch_ops;
 pub mod telnet_iac_codec;
 pub mod zx02;
+pub mod inetd_conf_parse;
