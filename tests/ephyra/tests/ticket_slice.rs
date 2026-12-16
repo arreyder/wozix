@@ -5,7 +5,7 @@
 //! compatibility run through the real a2-1111
 //! `scripts/ci-failure-watcher.py --once` (no quarantine).
 
-use a2_ephyra_adapter::campaign::{run_campaign, run_campaign_with_force};
+use a2_ephyra_adapter::campaign::{run_campaign_ci, run_campaign_ci_with_force};
 use a2_ephyra_adapter::ticket::{TICKET_SCHEMA, TicketTarget, emit_failure_tickets};
 use std::path::PathBuf;
 use std::process::Command;
@@ -18,7 +18,7 @@ fn temp_dir(tag: &str) -> PathBuf {
 
 #[test]
 fn green_campaign_writes_zero_tickets() {
-    let m = run_campaign(&[0xA2110E, 0xA2110F], 2);
+    let m = run_campaign_ci(&[0xA2110E, 0xA2110F], 2);
     assert!(
         m.slices.iter().all(|s| s.failed == 0 && s.failure.is_none()),
         "green campaign must have no failures: {:?}",
@@ -43,7 +43,7 @@ fn green_campaign_writes_zero_tickets() {
 #[test]
 fn forced_failure_writes_valid_atomic_ticket() {
     let seeds = [0xA21110u64, 0xA21111];
-    let m = run_campaign_with_force(&seeds, 2, Some("b1c"));
+    let m = run_campaign_ci_with_force(&seeds, 2, Some("b1c"));
     let s = m
         .slices
         .iter()
@@ -98,15 +98,11 @@ fn forced_failure_writes_valid_atomic_ticket() {
         .collect();
     assert!(leftovers.is_empty(), "temp residue: {leftovers:?}");
 
-    // Deterministic: the same forced run yields the same shrunk case.
-    let m2 = run_campaign_with_force(&seeds, 2, Some("b1c"));
-    let rec2 = m2
-        .slices
-        .iter()
-        .find(|s| s.slice == "b1c")
-        .unwrap()
-        .failure
-        .as_ref()
+    // Deterministic: the same forced run yields the same shrunk case. The
+    // capture is re-run directly (A2-1206) instead of staging a second
+    // 24-slice campaign; it is the same `--force-failure b1c` path the
+    // campaign uses, with the same seeds and case budget.
+    let rec2 = a2_ephyra_adapter::campaign::find_failure("b1c", &seeds, 2, true)
         .expect("second forced run must also capture");
     assert_eq!(rec2.shrunk_case, rec.shrunk_case);
     assert_eq!(rec2.signature, rec.signature);
@@ -132,7 +128,7 @@ fn watcher_accepts_ticket_without_quarantine() {
         watcher.display()
     );
 
-    let m = run_campaign_with_force(&[0xA21112, 0xA21113], 2, Some("b1c"));
+    let m = run_campaign_ci_with_force(&[0xA21112, 0xA21113], 2, Some("b1c"));
     let dir = temp_dir("watcher");
     let paths = emit_failure_tickets(&m, &TicketTarget::Dir(dir.clone())).expect("emit");
     assert_eq!(paths.len(), 1, "one ticket: {paths:?}");
@@ -175,3 +171,4 @@ fn watcher_accepts_ticket_without_quarantine() {
     assert!(!dir.join("quarantine").exists(), "dedup must not quarantine");
     let _ = std::fs::remove_dir_all(&dir);
 }
+

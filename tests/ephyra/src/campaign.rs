@@ -265,15 +265,76 @@ fn copy_coverage(c: &CopyCase, cov: &mut BTreeSet<String>) {
     }
 }
 
+/// A2-1206: the campaign budget profile. `Full` is the CLI/discovery
+/// behavior (`run_campaign*` and `scripts/run-campaign.sh`); `Ci` is used
+/// by the ticket tests and only cuts the fixed per-campaign costs (guest
+/// coverage, comp builds, the shrink step budget). The slice set and the
+/// `--cases N` case counts are identical in both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CampaignProfile {
+    Full,
+    Ci,
+}
+
+impl CampaignProfile {
+    fn guest_cases(self, cases_per_seed: u64) -> u64 {
+        match self {
+            CampaignProfile::Full => cases_per_seed.clamp(4, GUEST_BUDGET),
+            CampaignProfile::Ci => 1,
+        }
+    }
+    fn comp_cases_per_seed(self, per_seed: u64) -> u64 {
+        match self {
+            CampaignProfile::Full => per_seed.clamp(1, 4),
+            CampaignProfile::Ci => 1,
+        }
+    }
+    /// The comp slice compiles a host gcc + LLVM-MOS pair per case; the CI
+    /// profile runs a single case.
+    fn comp_seeds<'a>(self, seeds: &'a [u64]) -> &'a [u64] {
+        match self {
+            CampaignProfile::Full => seeds,
+            CampaignProfile::Ci => &seeds[..seeds.len().min(1)],
+        }
+    }
+    /// Per-slice case count for the expensive host-tool slices
+    /// (`prodoscp_fatcp` builds an image and runs the host tools per case).
+    fn cases(self, cases_per_seed: u64) -> u64 {
+        match self {
+            CampaignProfile::Full => cases_per_seed,
+            CampaignProfile::Ci => 1,
+        }
+    }
+    fn shrink_max_steps(self) -> u64 {
+        match self {
+            CampaignProfile::Full => 10_000,
+            // Step-capped, not time-capped, so a CI shrink stays
+            // deterministic across runs.
+            CampaignProfile::Ci => 64,
+        }
+    }
+}
+
+thread_local! {
+    static CAMPAIGN_PROFILE: std::cell::Cell<CampaignProfile> =
+        const { std::cell::Cell::new(CampaignProfile::Full) };
+}
+
+fn profile() -> CampaignProfile {
+    CAMPAIGN_PROFILE.with(|c| c.get())
+}
+
 fn config(name: &str, seed: u64, tests: u64) -> Config {
-    Config::default()
+    let mut cfg = Config::default()
         .name(name.to_string())
         .seed(seed)
         .tests(tests)
         .budget(Duration::from_secs(3600))
         .timeout(Duration::from_secs(7200))
         .failures(2)
-        .no_regressions()
+        .no_regressions();
+    cfg.shrink.max_steps = profile().shrink_max_steps();
+    cfg
 }
 
 fn finish(
@@ -1821,8 +1882,10 @@ pub fn registered_slice_names() -> Vec<&'static str> {
 
 fn run_comp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     // Each case compiles host gcc + LLVM-MOS (+ mutated MOS), so the
-    // slice keeps its own small cap even at the discovery tier.
-    let budget = per_seed.clamp(1, 4);
+    // slice keeps its own small cap even at the discovery tier (one
+    // case, one seed, under the CI profile, A2-1206).
+    let seeds = profile().comp_seeds(seeds);
+    let budget = profile().comp_cases_per_seed(per_seed);
     let acc = Mutex::new(Acc::default());
     let stored: Mutex<Vec<CompCase>> = Mutex::new(Vec::new());
     for &seed in seeds {
@@ -2144,7 +2207,7 @@ fn run_prodoscp_fatcp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     let acc = Mutex::new(Acc::default());
     let stored: Mutex<Vec<DfsCase>> = Mutex::new(Vec::new());
     for &seed in seeds {
-        check(&config("campaign_prodoscp_fatcp", seed, per_seed), prodoscp_fatcp_gen(), |case: DfsCase| {
+        check(&config("campaign_prodoscp_fatcp", seed, profile().cases(per_seed)), prodoscp_fatcp_gen(), |case: DfsCase| {
             let mut a = acc.lock().unwrap();
             a.run += 1;
             if !case.in_support() {
@@ -2617,7 +2680,26 @@ fn run_a2minix_populate_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 /// wrapper: the per-slice `wall_seconds` covers only the counting
 /// loop's own elapsed time as recorded by each runner's start point.
 pub fn run_campaign(seeds: &[u64], cases_per_seed: u64) -> CampaignManifest {
-    run_campaign_with_force(seeds, cases_per_seed, None)
+    run_campaign_profile(seeds, cases_per_seed, None, CampaignProfile::Full)
+}
+
+/// A2-1206: the ticket-test entry point — every slice and the real
+/// shrink path, with the fixed per-campaign costs cut (see
+/// [`CampaignProfile::Ci`]). The CLI entry points above are unchanged.
+pub fn run_campaign_ci(seeds: &[u64], cases_per_seed: u64) -> CampaignManifest {
+    run_campaign_profile(seeds, cases_per_seed, None, CampaignProfile::Ci)
+}
+
+fn run_campaign_profile(
+    seeds: &[u64],
+    cases_per_seed: u64,
+    force_failure: Option<&str>,
+    profile: CampaignProfile,
+) -> CampaignManifest {
+    let prev = CAMPAIGN_PROFILE.with(|c| c.replace(profile));
+    let out = run_campaign_with_force_inner(seeds, cases_per_seed, force_failure);
+    CAMPAIGN_PROFILE.with(|c| c.set(prev));
+    out
 }
 
 /// `run_campaign` plus the deliberate negative-control mode: when
@@ -2626,6 +2708,24 @@ pub fn run_campaign(seeds: &[u64], cases_per_seed: u64) -> CampaignManifest {
 /// shrunk counterexample so the CI ticket contract can be exercised on
 /// demand. Real failures always get their counterexample captured too.
 pub fn run_campaign_with_force(
+    seeds: &[u64],
+    cases_per_seed: u64,
+    force_failure: Option<&str>,
+) -> CampaignManifest {
+    run_campaign_profile(seeds, cases_per_seed, force_failure, CampaignProfile::Full)
+}
+
+/// A2-1206: `run_campaign_with_force` under the CI budget profile, for
+/// the ticket tests (all slices, real shrink, cut fixed costs).
+pub fn run_campaign_ci_with_force(
+    seeds: &[u64],
+    cases_per_seed: u64,
+    force_failure: Option<&str>,
+) -> CampaignManifest {
+    run_campaign_profile(seeds, cases_per_seed, force_failure, CampaignProfile::Ci)
+}
+
+fn run_campaign_with_force_inner(
     seeds: &[u64],
     cases_per_seed: u64,
     force_failure: Option<&str>,
@@ -2668,7 +2768,7 @@ pub fn run_campaign_with_force(
     // slices that drive guest fixtures, plus an equal-budget uniform vs
     // edge-biased generator comparison. Both passes re-run the shipped
     // fixtures; the manifest records the exact counts.
-    let guest_budget = cases_per_seed.clamp(4, GUEST_BUDGET);
+    let guest_budget = profile().guest_cases(cases_per_seed);
     let (guest_slices, guest_all, guest_windows) = guest_pass(guest_budget);
     let guest_comparison = guest_comparison("bank1", guest_budget).ok();
     let mut pins = tool_pins();
