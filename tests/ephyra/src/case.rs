@@ -5573,3 +5573,94 @@ fn mutate_amn(c: &AmnCase, g: &mut Source) -> AmnCase {
 pub fn a2minix_populate_gen() -> impl ephyra::Gen<Value = AmnCase> {
     gen_amn.with_shrink(shrink_amn).with_mutate(mutate_amn).boxed()
 }
+
+// ---- A2-1208: bc_zpage (BC_ZPAGE stride-32 zero-page fill) ----
+
+/// One `PRC_ZERO_PG` call: the image length fixes the fill page
+/// (`dest = $0800 + len`), `seed` generates the dirty pattern the host
+/// pre-loads over the whole `$0800..$0AFF` window (so the 16 bytes on
+/// either side of the 256-byte page are guard sentinels), and `y` is the
+/// caller's Y, which the fill must preserve.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BczCase {
+    pub len: u16,
+    pub seed: u8,
+    pub y: u8,
+}
+
+/// The fill page must keep 16 guard bytes on both sides inside the
+/// `$0800..$0AFF` (0x300-byte) pattern window.
+pub const BCZ_MIN_LEN: u16 = 16;
+pub const BCZ_MAX_LEN: u16 = 496;
+
+impl BczCase {
+    pub fn in_support(&self) -> bool {
+        (BCZ_MIN_LEN..=BCZ_MAX_LEN).contains(&self.len)
+    }
+    pub fn size(&self) -> u64 {
+        40 + self.len as u64 / 4
+    }
+}
+
+fn gen_bcz(g: &mut Source) -> BczCase {
+    let edge = *g.pick(&[
+        16u16, 17, 31, 32, 33, 63, 64, 65, 128, 165, 200, 239, 240, 255, 256, 257, 300, 383, 480,
+        495, 496,
+    ]);
+    let len = if g.bool_with(0.4) {
+        g.int(BCZ_MIN_LEN..=BCZ_MAX_LEN)
+    } else {
+        edge
+    };
+    BczCase { len, seed: g.int(0u8..=255), y: g.int(0u8..=255) }
+}
+
+fn shrink_bcz(c: &BczCase, visitor: &mut dyn FnMut(BczCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: BczCase,
+                     visitor: &mut dyn FnMut(BczCase) -> ControlFlow<()>|
+     -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    if c.len != BCZ_MIN_LEN {
+        let mut cand = c.clone();
+        cand.len = BCZ_MIN_LEN;
+        try_visit(cand, visitor)?;
+    }
+    if c.len > BCZ_MIN_LEN {
+        let mut cand = c.clone();
+        cand.len = (c.len / 2).max(BCZ_MIN_LEN);
+        try_visit(cand, visitor)?;
+    }
+    if c.seed != 0 {
+        let mut cand = c.clone();
+        cand.seed = 0;
+        try_visit(cand, visitor)?;
+    }
+    if c.y != 0 {
+        let mut cand = c.clone();
+        cand.y = 0;
+        try_visit(cand, visitor)?;
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_bcz(c: &BczCase, g: &mut Source) -> BczCase {
+    let mut m = c.clone();
+    match g.int(0u8..=2) {
+        0 => m.len = g.int(BCZ_MIN_LEN..=BCZ_MAX_LEN),
+        1 => m.seed = g.int(0u8..=255),
+        _ => m.y = g.int(0u8..=255),
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the bc_zpage slice, shrinker/mutator attached.
+pub fn bcz_gen() -> impl ephyra::Gen<Value = BczCase> {
+    gen_bcz.with_shrink(shrink_bcz).with_mutate(mutate_bcz).boxed()
+}

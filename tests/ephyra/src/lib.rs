@@ -5,6 +5,7 @@
 
 pub mod a2minix_populate;
 pub mod b1c;
+pub mod bc_zpage;
 pub mod bank1;
 pub mod campaign;
 pub mod chime_ay;

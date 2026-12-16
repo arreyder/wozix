@@ -22,6 +22,7 @@ use crate::case::{
     NfsCmd, NfsFault, NfsFlowCase, NfsProc, nfscp_flow_gen,
     ChimeAyCase, ChimeAyOp, chime_ay_gen,
     AmnCase, AmnKind, AmnNode, a2minix_populate_gen,
+    BczCase, bcz_gen,
 };
 use crate::guest::{self, CaptureSummary};
 use crate::ticket::FailureRecord;
@@ -423,6 +424,11 @@ fn artifact_hashes() -> BTreeMap<String, String> {
     if let Ok(s) = crate::a2minix_populate::a2minix_src() {
         if let Some(h) = sha256_file(&s.join("internal/a2minix/populate.go")) {
             m.insert("a2minix:populate.go".into(), h);
+        }
+    }
+    if let Ok(arts) = crate::bc_zpage::bcz_artifacts() {
+        if let Some(h) = sha256_file(&arts.kernel) {
+            m.insert("bc_zpage:MAUXPLAY.SYSTEM".into(), h);
         }
     }
     if let Ok(exe) = std::env::current_exe() {
@@ -1865,6 +1871,7 @@ find_arms! {
     "sched" => sched_gen(), SchedCase, crate::sched::run_sched;
     "comp" => comp_gen(), CompCase, crate::comp::run_comp;
     "a2minix_populate" => a2minix_populate_gen(), AmnCase, crate::a2minix_populate::run_amn_clean;
+    "bc_zpage" => bcz_gen(), BczCase, crate::bc_zpage::run_bcz_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -2567,6 +2574,65 @@ fn run_chime_ay_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     finish("chime_ay", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
+fn run_bcz_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<BczCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_bc_zpage", seed, budget), bcz_gen(), |case: BczCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            a.coverage.insert(len_bucket(case.len as u64));
+            a.coverage.insert(if case.len % 256 == 0 { "page_aligned".into() } else { "page_crossing".into() });
+            match crate::bc_zpage::run_bcz(&case, crate::bc_zpage::BczMut::Clean) {
+                Ok(r) => {
+                    if r.passed {
+                        a.passed += 1
+                    } else {
+                        a.failed += 1
+                    }
+                }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE {
+                s.push(case);
+            }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    // The primary mutation (the x=31 lane skipped) bites any page; pin one.
+    if !stored.is_empty() {
+        stored[0] = BczCase { len: 0xA5, seed: 0x5A, y: 0x60 };
+    }
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    for c in &stored {
+        kill.attempts += 1;
+        if let Ok(r) = crate::bc_zpage::run_bcz(c, crate::bc_zpage::BczMut::StrideTail) {
+            if !r.passed {
+                kill.killed = true;
+                kill.signature = r.failure_signature.clone();
+                break;
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::bc_zpage::run_bcz(c, crate::bc_zpage::BczMut::Clean),
+            crate::bc_zpage::run_bcz(c, crate::bc_zpage::BczMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("bc_zpage", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
 fn run_a2minix_populate_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     let acc = Mutex::new(Acc::default());
     let stored: Mutex<Vec<AmnCase>> = Mutex::new(Vec::new());
@@ -2803,7 +2869,7 @@ fn run_campaign_with_force_inner(
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 24] = [
+const SLICES: [(&str, SliceFn); 25] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -2828,6 +2894,7 @@ const SLICES: [(&str, SliceFn); 24] = [
     ("nfscp", run_nfscp_slice),
     ("chime_ay", run_chime_ay_slice),
     ("a2minix_populate", run_a2minix_populate_slice),
+    ("bc_zpage", run_bcz_slice),
 ];
 
 // Keep CardState referenced for coverage consumers of copy cases.
