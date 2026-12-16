@@ -11650,7 +11650,7 @@ fn sht_witness_inputs() -> Vec<ShtInput> {
         (0, 3, 0, 0, 0),
         (2, 0, 0, 0, 0),
         (2, 3, 0, 0, 0),
-        (0, 2, 0, 0, 0),
+        (0, 6, 0, 0, 0),
         (1, 4, 0, 0, 0),
         (2, 5, 0, 0, 0),
         (0, 4, 0, 0, 0),
@@ -12402,4 +12402,147 @@ fn mutate_kur(c: &KurCase, g: &mut Source) -> KurCase {
 /// Generator for the ksock_udp_reply slice, shrinker/mutator attached.
 pub fn kur_gen() -> impl ephyra::Gen<Value = KurCase> {
     gen_kur.with_shrink(shrink_kur).with_mutate(mutate_kur).boxed()
+}
+
+// ---- ksock_udp_mailbox slice (A2-1327, ROCK-61) ----
+
+/// Upper bound on cases per `KumCase` (witness bundle needs 12 scenarios).
+pub const KUM_MAX_INPUTS: usize = 12;
+
+/// One ksock_udp_mailbox scenario. `kind` selects:
+///   0 mailbox receive (a recv-variant-idx 0..=7)
+///   1 mailbox send (a send-variant-idx 0..=7)
+///   2 poll/status readiness (a poll-variant-idx 0..=7)
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KumInput {
+    pub kind: u8,
+    pub a: u8,
+    pub b: u8,
+    pub c: u8,
+    pub d: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KumCase {
+    pub inputs: Vec<KumInput>,
+}
+
+impl KumCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= KUM_MAX_INPUTS
+            && self.inputs.iter().all(|i| {
+                match i.kind {
+                    0..=2 => i.a <= 7 && i.b == 0 && i.c == 0 && i.d == 0,
+                    _ => false,
+                }
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 5
+    }
+}
+
+fn kum_input(g: &mut Source) -> KumInput {
+    let kind = g.int(0u8..=2);
+    KumInput { kind, a: g.int(0u8..=7), b: 0, c: 0, d: 0 }
+}
+
+fn kum_witness_inputs() -> Vec<KumInput> {
+    let raw: [(u8, u8, u8, u8, u8); 12] = [
+        (0, 4, 0, 0, 0),
+        (0, 3, 0, 0, 0),
+        (1, 2, 0, 0, 0),
+        (1, 3, 0, 0, 0),
+        (0, 0, 0, 0, 0),
+        (2, 1, 0, 0, 0),
+        (2, 2, 0, 0, 0),
+        (2, 0, 0, 0, 0),
+        (2, 3, 0, 0, 0),
+        (0, 2, 0, 0, 0),
+        (1, 1, 0, 0, 0),
+        (2, 4, 0, 0, 0),
+    ];
+    raw.iter().map(|&(kind, a, b, c, d)| KumInput { kind, a, b, c, d }).collect()
+}
+
+fn gen_kum(g: &mut Source) -> KumCase {
+    let mut inputs: Vec<KumInput> = Vec::new();
+    match g.int(0u32..5) {
+        0 => inputs = kum_witness_inputs(),
+        1 => {
+            for (kind, a) in [(0u8, 1u8), (0, 6), (1, 5), (1, 7), (2, 6), (2, 7)] {
+                inputs.push(KumInput { kind, a, b: 0, c: 0, d: 0 });
+            }
+        }
+        2 => {
+            inputs = vec![
+                KumInput { kind: 0, a: 5, b: 0, c: 0, d: 0 },
+                KumInput { kind: 0, a: 7, b: 0, c: 0, d: 0 },
+                KumInput { kind: 1, a: 0, b: 0, c: 0, d: 0 },
+                KumInput { kind: 1, a: 4, b: 0, c: 0, d: 0 },
+                KumInput { kind: 2, a: 5, b: 0, c: 0, d: 0 },
+                KumInput { kind: 2, a: 6, b: 0, c: 0, d: 0 },
+            ];
+        }
+        3 => {
+            let n = g.int(2usize..=KUM_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(kum_input(g));
+            }
+        }
+        _ => inputs.push(kum_input(g)),
+    }
+    inputs.truncate(KUM_MAX_INPUTS);
+    KumCase { inputs }
+}
+
+fn shrink_kum(c: &KumCase, visitor: &mut dyn FnMut(KumCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: KumCase, visitor: &mut dyn FnMut(KumCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(KumCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        for field in 0..4usize {
+            let mut v = c.clone();
+            let old = v.inputs[i].clone();
+            let pulled = match field {
+                0 if old.a != 0 => { v.inputs[i].a = 0; true }
+                1 if old.b != 0 => { v.inputs[i].b = 0; true }
+                2 if old.c != 0 => { v.inputs[i].c = 0; true }
+                3 if old.d != 0 => { v.inputs[i].d = 0; true }
+                _ => false,
+            };
+            if pulled {
+                try_visit(v, visitor)?;
+            }
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_kum(c: &KumCase, g: &mut Source) -> KumCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = kum_input(g);
+    } else if m.inputs.len() < KUM_MAX_INPUTS {
+        m.inputs.push(kum_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the ksock_udp_mailbox slice, shrinker/mutator attached.
+pub fn kum_gen() -> impl ephyra::Gen<Value = KumCase> {
+    gen_kum.with_shrink(shrink_kum).with_mutate(mutate_kum).boxed()
 }

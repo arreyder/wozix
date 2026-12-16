@@ -64,4 +64,5 @@ pub mod bye_root_handoff;
 pub mod ssc_hold_tx_dirty;
 pub mod a2benchctl_wire;
 pub mod a2boot_auto_select;
+pub mod ksock_udp_mailbox;
 pub mod ksock_udp_reply;

@@ -15,10 +15,12 @@ deterministically:
   source commit and verified byte-identical after writing; slices whose
   coverage is in-file (`#[cfg(test)] mod tests` in `src/<slice>.rs`) plus the
   generic campaign test are valid without a per-slice integration test;
-* additive anchor wiring of `src/case.rs` (appended block from
-  the source diff), `src/campaign.rs` (imports, find-arms entry,
-  SLICES entry + count, slice fn inserted after the previous
-  slice's fn), `src/lib.rs`, `tests/campaign_slice.rs`,
+* anchor wiring of `src/case.rs` (context-anchored application
+  of any non-additive source hunks against unique anchors, then
+  the appended additive block), `src/campaign.rs` (imports incl.
+  combined-line pair recovery, find-arms entry, SLICES entry +
+  count, slice fn inserted after the previous slice's fn),
+  `src/lib.rs`, `tests/campaign_slice.rs`,
   `scripts/check-campaign-manifest.py`, and `README.md`, with
   slice counts bumped N -> N+1;
 * an honest fold trailer recording target base SHA, source
@@ -86,6 +88,27 @@ def added_lines(repo, sha, path, strict=True):
     return out
 
 
+def removed_lines(repo, sha, path):
+    diff = git(repo, "show", sha, "--", path).stdout
+    return [line[1:] for line in diff.splitlines()
+            if line.startswith("-") and not line.startswith("---")]
+
+
+def diff_hunks(diff_text):
+    """Split single-file unified diff output into per-hunk line lists."""
+    hunks, cur = [], None
+    for line in diff_text.splitlines():
+        if line.startswith("@@"):
+            if cur is not None:
+                hunks.append(cur)
+            cur = []
+        elif cur is not None and not line.startswith("\\ "):
+            cur.append(line)
+    if cur is not None:
+        hunks.append(cur)
+    return hunks
+
+
 def extract_fn(text, fn_name, where):
     m = re.search(r"\nfn %s\(" % re.escape(fn_name), text)
     if not m:
@@ -148,10 +171,24 @@ def plan_fold(git_root, ephyra, src, slice_name):
 
     new_texts = {}
 
-    # --- src/case.rs: append additive block from source diff ---
-    case_add = added_lines(git_root, full_src, "%s/src/case.rs" % EPHYRA_PREFIX)
-    case_block = "\n".join(case_add).strip("\n")
+    # --- src/case.rs: apply non-additive hunks, append the additive block ---
+    raw_case = git(git_root, "show", full_src, "--", "%s/src/case.rs" % EPHYRA_PREFIX).stdout
     case_text = read("src/case.rs")
+    case_add = []
+    for hunk in diff_hunks(raw_case):
+        if not any(l.startswith("-") for l in hunk):
+            case_add.extend(l[1:] for l in hunk if l.startswith("+"))
+            continue
+        if not any(l.startswith("+") for l in hunk):
+            raise FoldError("case.rs source diff has a pure deletion; refusing non-additive fold")
+        before = "\n".join(l[1:] for l in hunk if l[:1] in (" ", "-"))
+        after = "\n".join(l[1:] for l in hunk if l[:1] in (" ", "+"))
+        hits = case_text.count(before)
+        if hits != 1:
+            raise FoldError("non-additive case.rs hunk does not apply to target (anchor hits=%d): %r"
+                            % (hits, before.splitlines()[0][:60]))
+        case_text = case_text.replace(before, after)
+    case_block = "\n".join(case_add).strip("\n")
     case_types = set(re.findall(r"pub struct (\w+Case)", case_block))
     clash = case_types & set(re.findall(r"pub struct (\w+Case)", case_text))
     if clash:
@@ -163,6 +200,21 @@ def plan_fold(git_root, ephyra, src, slice_name):
     # --- src/campaign.rs ---
     diff_camp = added_lines(git_root, full_src, "%s/src/campaign.rs" % EPHYRA_PREFIX, strict=False)
     imp = [l.strip() for l in diff_camp if re.match(r"\s*\w+Case, \w+_gen,\s*$", l)]
+    if not imp:
+        # The source appended its pair to a combined import line rather than
+        # adding a line of its own (A2-1327). Recover the new pair(s) by
+        # diffing the Case/gen pairs across the removed and added lines.
+        def pairs(lines):
+            return [m.groups() for l in lines
+                    for m in re.finditer(r"(\w+Case), (\w+_gen),", l)]
+        old_pairs = pairs(removed_lines(git_root, full_src, "%s/src/campaign.rs" % EPHYRA_PREFIX))
+        seen, uniq = set(), []
+        for p in pairs(diff_camp):
+            if p not in old_pairs and p not in seen:
+                seen.add(p)
+                uniq.append(p)
+        if len(uniq) == 1:
+            imp = ["%s, %s," % uniq[0]]
     arm = [l.strip() for l in diff_camp if l.strip().startswith('"%s" =>' % slice_name)]
     entry = [l.strip() for l in diff_camp if re.match(r'\s*\("%s", \w+\),' % slice_name, l)]
     if len(imp) != 1 or len(arm) != 1 or len(entry) != 1:

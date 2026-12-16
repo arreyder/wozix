@@ -46,6 +46,7 @@ use crate::case::{
     PwdbCase, PwdbOp, pwdb_gen,
     SpfCase, spf_gen,
     IttCase, itt_gen, BuhCase, buh_gen, ItrCase, itr_gen, BbCase, bb_gen, BrhCase, brh_gen, ShtCase, sht_gen, AbwCase, abw_gen, BasCase, bas_gen,
+    KumCase, kum_gen,
     KurCase, kur_gen,
 };
 use crate::guest::{self, CaptureSummary};
@@ -1928,6 +1929,7 @@ find_arms! {
     "a2benchctl_wire" => abw_gen(), AbwCase, crate::a2benchctl_wire::run_abw_clean;
     "a2boot_auto_select" => bas_gen(), BasCase, crate::a2boot_auto_select::run_bas_clean;
     "ksock_udp_reply" => kur_gen(), KurCase, crate::ksock_udp_reply::run_kur_clean;
+    "ksock_udp_mailbox" => kum_gen(), KumCase, crate::ksock_udp_mailbox::run_kum_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4686,7 +4688,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 57] = [
+const SLICES: [(&str, SliceFn); 58] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4744,6 +4746,7 @@ const SLICES: [(&str, SliceFn); 57] = [
     ("a2benchctl_wire", run_abw_slice),
     ("a2boot_auto_select", run_bas_slice),
     ("ksock_udp_reply", run_kur_slice),
+    ("ksock_udp_mailbox", run_kum_slice),
 ];
 
 // Keep CardState referenced for coverage consumers of copy cases.
@@ -5440,6 +5443,66 @@ fn run_kur_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("ksock_udp_reply", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_kum_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<KumCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_ksock_udp_mailbox", seed, budget), kum_gen(), |case: KumCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind {
+                    0 => "recv".into(),
+                    1 => "send".into(),
+                    _ => "poll".into(),
+                });
+            }
+            if case.inputs.iter().any(|i| i.kind == 0 && i.a == 2) { a.coverage.insert("recv255".into()); }
+            if case.inputs.iter().any(|i| i.kind == 2 && i.a == 1) { a.coverage.insert("empty".into()); }
+            if case.inputs.iter().any(|i| i.kind == 2 && i.a == 2) { a.coverage.insert("unbound".into()); }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::ksock_udp_mailbox::run_kum(&case, crate::ksock_udp_mailbox::KumMut::Clean) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::ksock_udp_mailbox::kum_witness_case());
+    let modes = crate::ksock_udp_mailbox::KUM_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::ksock_udp_mailbox::run_kum(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::ksock_udp_mailbox::run_kum(c, crate::ksock_udp_mailbox::KumMut::Clean),
+            crate::ksock_udp_mailbox::run_kum(c, crate::ksock_udp_mailbox::KumMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("ksock_udp_mailbox", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 fn run_rcp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     let budget = profile().cases(per_seed);

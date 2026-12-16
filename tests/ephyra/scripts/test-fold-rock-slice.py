@@ -23,6 +23,8 @@ BASE = "2c5d951303963eea418f7040c056d07b51546033"
 SLICE = "a2benchctl_wire"
 NOSLICE_SRC = "f64f259ea77a819d0e9734c70f0ce59a264d858b"
 NOSLICE = "ksock_udp_reply"
+NONADD_SRC = "ed54675014e2df89e6237fbc63290afb0e988219"
+NONADD = "ksock_udp_mailbox"
 SCRIPT = Path(__file__).resolve().with_name("fold-rock-slice.py")
 REPO = SCRIPT.parents[3]  # tests/ephyra/scripts -> worktree root
 
@@ -121,8 +123,55 @@ def main():
         check("noslice_only_ephyra",
               bool(paths) and all(p.startswith("tests/ephyra/") for p in paths), str(paths[:5]))
 
-        # reset temp tree to base for negative controls
+        # reset temp tree to base for the non-additive source control
         run(["git", "checkout", "--", "."], cwd=wt)
+        run(["git", "clean", "-fd", "tests/ephyra"], cwd=wt)
+
+        # 3c. source with a non-additive case.rs hunk and a combined import
+        # line (A2-1327 `ksock_udp_mailbox`): the hunk is applied
+        # context-anchored and the new import pair is recovered.
+        sht_lines = [
+            "        (0, 3, 0, 0, 0),",
+            "        (2, 0, 0, 0, 0),",
+            "        (2, 3, 0, 0, 0),",
+            "        (0, 2, 0, 0, 0),",
+            "        (1, 4, 0, 0, 0),",
+            "        (2, 5, 0, 0, 0),",
+            "        (0, 4, 0, 0, 0),",
+        ]
+        sht_before = "\n".join(sht_lines)
+        sht_after = sht_before.replace("        (0, 2, 0, 0, 0),",
+                                       "        (0, 6, 0, 0, 0),")
+        r = fold(wt, "--apply", src=NONADD_SRC, slice_name=NONADD)
+        check("nonadd_apply_exit0", r.returncode == 0, (r.stderr or "")[-300:])
+        for rel in ("src/%s.rs" % NONADD, "tests/%s_slice.rs" % NONADD):
+            want = run(["git", "show", "%s:tests/ephyra/%s" % (NONADD_SRC, rel)]).stdout
+            got = (located() / rel).read_text(encoding="utf-8")
+            check("nonadd_byte_identical:%s" % rel, want == got)
+        case_rs = (located() / "src/case.rs").read_text(encoding="utf-8")
+        check("nonadd_case_hunk_applied", case_rs.count(sht_after) == 1)
+        camp = (located() / "src/campaign.rs").read_text(encoding="utf-8")
+        check("nonadd_import_pair", "    KumCase, kum_gen,\n" in camp)
+        check("nonadd_count_55", "const SLICES: [(&str, SliceFn); 55]" in camp
+              and '("ksock_udp_mailbox", run_kum_slice)' in camp)
+
+        # negative: a tampered context line must refuse, not mis-apply.
+        run(["git", "checkout", "--", "."], cwd=wt)
+        run(["git", "clean", "-fd", "tests/ephyra"], cwd=wt)
+        p = located() / "src/case.rs"
+        text = p.read_text(encoding="utf-8")
+        check("nonadd_setup_before_unique", text.count(sht_before) == 1)
+        p.write_text(text.replace(
+            sht_before,
+            sht_before.replace("        (1, 4, 0, 0, 0),", "        (1, 9, 0, 0, 0),"), 1),
+            encoding="utf-8")
+        r = fold(wt, "--dry-run", src=NONADD_SRC, slice_name=NONADD)
+        check("nonadd_context_mismatch_refused",
+              r.returncode != 0 and "does not apply" in r.stderr and "Traceback" not in r.stderr,
+              "rc=%s %s" % (r.returncode, r.stderr[-200:]))
+        run(["git", "checkout", "--", "."], cwd=wt)
+
+        # reset temp tree to base for negative controls
         run(["git", "clean", "-fd", "tests/ephyra"], cwd=wt)
 
         # 4. dirty tree refused on apply.

@@ -51,7 +51,7 @@ CARGO_BUILD_JOBS=6 cargo run -- perfreplay <perfcase.json> [--mutate] # two iden
 CARGO_BUILD_JOBS=6 cargo run -- tinycase <tinycase.json> [--mutate]  # #6 tinyfmt {"v":i32,"h":u16} (A2-1100)
 CARGO_BUILD_JOBS=6 cargo run -- tinyreplay <tinycase.json> [--mutate] # two identical tinyfmt runs or exit 1
 CARGO_BUILD_JOBS=6 cargo run -- campaign [--cases 150] [--smoke] [--seeds 0xA21100,0xA21101] [--out PATH]
-    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 57 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276), rc_conf_parse (A2-1278), httpd_core_parse (A2-1280), telnet_iac_proto (A2-1283), pwdb_pwhash (A2-1285), spflash_core (A2-1300), inetd_telnet_text (A2-1302), bye_unit_handoff (A2-1306), idle_t1_rearm (A2-1309), a2bench_boot (A2-1305), bye_root_handoff (A2-1313), ssc_hold_tx_dirty (A2-1316), a2benchctl_wire (A2-1310), a2boot_auto_select (A2-1325), ksock_udp_reply (A2-1323)
+    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 58 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276), rc_conf_parse (A2-1278), httpd_core_parse (A2-1280), telnet_iac_proto (A2-1283), pwdb_pwhash (A2-1285), spflash_core (A2-1300), inetd_telnet_text (A2-1302), bye_unit_handoff (A2-1306), idle_t1_rearm (A2-1309), a2bench_boot (A2-1305), bye_root_handoff (A2-1313), ssc_hold_tx_dirty (A2-1316), a2benchctl_wire (A2-1310), a2boot_auto_select (A2-1325), ksock_udp_reply (A2-1323), ksock_udp_mailbox (A2-1327)
 CARGO_BUILD_JOBS=6 cargo run -- guestcov [--slice copy|bank1] [--cases 24] [--out PATH]  # A2-1135 generator comparison
 tests/ephyra/scripts/run-campaign.sh [--cases 150] [--out PATH]  # same, under the 4 GiB cap
 ```
@@ -1020,3 +1020,45 @@ untouched. Run it under `ulimit -v 4194304`.
   `SstatWrong`, `AddrMissing`, `UdpCap512`, `UdpWholeOff`,
   `NoPeerPut`, `TruncWant`, `TcpCap2048`, `ErrBit80`, `ReplyRttSwap`,
   `ReplyIpStart1`, `ReplyShortSets`, `ReplyStatusIgnored`).
+
+## A2-1327 slice (`ksock_udp_mailbox`)
+
+- **`ksock_udp_mailbox` (`src/ksock_udp_mailbox.rs`, ROCK-61)**:
+  the a2-1321 (`645ef55a`) ksock/w5100 mailbox contract,
+  host-transcribed from sha256-pinned read-only bytes
+  (`$A2_KSOCK_TREE`, sibling `a2-1321` default): `ksock.h`
+  (`5731c938…`), `w5100.s` (`3f75353c…`), `w5100-abi.md`
+  (`52df11ce…`), `sock-abi.md` (`16bfbc0a…`), `sock.inc`
+  (`bdb02176…`), `ksockt.c` (`05101d2e…`). The mailbox layer
+  caps every transfer at 255 bytes: a receive takes a whole
+  datagram only when it fits 255 and the caller's capacity,
+  else reason 7 leaves it pending untouched; a send queues
+  whole or not at all. Above it, the socket layer chunks
+  larger UDP datagrams and answers would-wait, so `poll()`
+  readiness (bound socket, queued data, peer-closed HUP) is
+  the non-blocking contract. Checks are `kum:recv-ceiling`/
+  `kum:recv-truncate`/`kum:refuse-pending`/`kum:zero-len`/
+  `kum:send-ceiling`/`kum:send-refuse`/`kum:poll-empty`/
+  `kum:unbound`/`kum:status-in`/`kum:hup`/`kum:pin`; ten
+  mutations kill (`RecvAccept256`, `RecvTruncate`,
+  `SendAcceptOver255`, `SendPartialOnRefuse`, `ZeroLenRefused`,
+  `PollEmptyReady`, `UnboundAccepted`, `StatusInClear`,
+  `HupDropped`, `RecvConsumesOnRefuse`).
+
+## Pin index (artifact SHA-256 prefix -> owning slices)
+
+Shared DUT artifacts pinned by more than one slice. Update this
+table in the same commit whenever a slice's pin constants change;
+`scripts/fold-rock-slice.py` does not maintain it automatically.
+
+| Artifact (short SHA-256) | Owning slices |
+|---|---|
+| `stage1.S` `1cc6bd11` | `bye_unit_handoff` (50), `bye_root_handoff` (53), `a2boot_auto_select` (56) |
+| `handoff.h` `44c7a1ae` | `bye_unit_handoff` (50; a2-1294 revision) |
+| `handoff.h` `2849cbff` | `bye_root_handoff` (53), `a2boot_auto_select` (56; folded revision) |
+| `ser.s` applied `96569cd2` | `ssc_hold_tx_dirty` (54) |
+| `main.c` `ad30b98e` | `a2boot_auto_select` (56) |
+| `ksock.h` `5731c938` | `ksock_udp_reply` (57), `ksock_udp_mailbox` (58) |
+| `w5100.s` `3f75353c` | `ksock_udp_reply` (57), `ksock_udp_mailbox` (58) |
+| `w5100-abi.md` `52df11ce` | `ksock_udp_mailbox` (58) |
+| `sock-abi.md` `16bfbc0a` | `ksock_udp_mailbox` (58) |
