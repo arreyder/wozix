@@ -210,6 +210,100 @@ static void test_refusals(void)
     check(spflash_check_crc(&s) == 0, "CRC waived under FL_NOCRC");
 }
 
+static void test_chunked(void)
+{
+    struct spflash_session s;
+    struct spflash_frame fr;
+    unsigned char sb[6];
+    unsigned char img[2048];
+    unsigned i;
+    int err = 0, v;
+
+    for (i = 0; i < sizeof img; i++)
+        img[i] = (unsigned char)(i * 7 + (i >> 8));
+
+    spflash_session_init(&s);
+    start_body(sb, 2, SP_FL_CHUNK, 0, 4);
+    check(spflash_start(&s, sb, 6, 1, 2048, 1, buf, sizeof buf) == 0,
+          "chunked START unit2 root1 ok");
+    check(s.npkts == 16, "chunked npkts = 4 blocks x 4 chunks");
+    check(SP_FRAME_CHUNK_MAX <= 255, "chunk frame fits the 255-byte mailbox");
+
+    /* ahead first: E_SEQ naming chunk 0 */
+    v = spflash_data_chunk(&s, 1, img + 128, 128, buf, sizeof buf, &err);
+    check(v == SP_DATA_SEQ && sp_rd16(buf + 10) == 0, "chunk ahead -> E_SEQ wants 0");
+
+    /* chunks 0..2 append without completing a block */
+    for (i = 0; i < 3; i++) {
+        v = spflash_data_chunk(&s, (unsigned short)i, img + i * 128, 128,
+                               buf, sizeof buf, &err);
+        check(v == SP_DATA_ACCEPT && s.assembled == (i + 1) * 128,
+              "chunk appends into blockbuf");
+    }
+    /* duplicate chunk 2: re-ACK verdict, assembled unchanged */
+    v = spflash_data_chunk(&s, 2, img + 256, 128, buf, sizeof buf, &err);
+    check(v == SP_DATA_DUPLICATE && s.assembled == 384, "duplicate chunk not appended");
+
+    /* wrong chunk length refused */
+    v = spflash_data_chunk(&s, 3, img + 384, 64, buf, sizeof buf, &err);
+    check(v == SP_DATA_ERR && err == SP_E_FRAME, "short chunk refused");
+
+    v = spflash_data_chunk(&s, 3, img + 384, 128, buf, sizeof buf, &err);
+    check(v == SP_CHUNK_BLOCK_READY && s.assembled == 512, "4th chunk completes block");
+    check(memcmp(s.blockbuf, img, 512) == 0, "reassembled block equals image block 0");
+    spflash_chunk_block_done(&s);
+    check(s.written == 1 && s.assembled == 0, "block done advances written");
+
+    /* remaining 3 blocks, then FINISH */
+    for (i = 4; i < 16; i++) {
+        v = spflash_data_chunk(&s, (unsigned short)i, img + i * 128, 128,
+                               buf, sizeof buf, &err);
+        if (v == SP_CHUNK_BLOCK_READY) {
+            check(memcmp(s.blockbuf, img + s.written * 512, 512) == 0,
+                  "reassembled block equals image block");
+            spflash_chunk_block_done(&s);
+        } else if (v != SP_DATA_ACCEPT) {
+            check(0, "chunk accepted in order");
+            break;
+        }
+    }
+    check(s.written == 4 && s.expected == 16, "all 4 blocks written, 16 chunks");
+    check(spflash_finish(&s, buf, sizeof buf) == 0, "chunked FINISH ok");
+    check(spflash_parse(buf, sp_rd16(buf + 6) + SP_OVERHEAD, 1, &fr) == 0 &&
+              sp_rd16(fr.body + 1) == 4,
+          "chunked FINISH ACK reports 4 written");
+
+    /* oversize chunked image refused at START (seq would wrap) */
+    spflash_session_init(&s);
+    start_body(sb, 2, SP_FL_CHUNK, 0, 20000);
+    check(spflash_start(&s, sb, 6, 1, 0, 1, buf, sizeof buf) == SP_E_SIZE,
+          "chunked START over seq space refused");
+
+    /* mid-block FINISH and held write failure */
+    spflash_session_init(&s);
+    start_body(sb, 2, SP_FL_CHUNK, 0, 1);
+    check(spflash_start(&s, sb, 6, 1, 2048, 1, buf, sizeof buf) == 0, "chunked 1-block START");
+    v = spflash_data_chunk(&s, 0, img, 128, buf, sizeof buf, &err);
+    check(v == SP_DATA_ACCEPT, "first chunk accepted");
+    check(spflash_finish(&s, buf, sizeof buf) == SP_E_SEQ, "mid-block FINISH refused");
+    v = spflash_data_chunk(&s, 1, img + 128, 128, buf, sizeof buf, &err);
+    v = spflash_data_chunk(&s, 2, img + 256, 128, buf, sizeof buf, &err);
+    v = spflash_data_chunk(&s, 3, img + 384, 128, buf, sizeof buf, &err);
+    check(v == SP_CHUNK_BLOCK_READY, "block ready before write");
+    spflash_chunk_write_failed(&s, 0x2B);
+    check(spflash_finish(&s, buf, sizeof buf) == SP_E_WRITE,
+          "chunked held write failure at FINISH");
+    v = spflash_data_chunk(&s, 4, img, 128, buf, sizeof buf, &err);
+    check(v == SP_DATA_ERR && err == SP_E_WRITE, "chunked held failure reported on DATA");
+
+    /* full-frame mode is untouched by chunk state */
+    spflash_session_init(&s);
+    start_body(sb, 2, 0, 0, 1);
+    check(spflash_start(&s, sb, 6, 1, 2048, 1, buf, sizeof buf) == 0 &&
+              s.npkts == 1 && !(s.flags & SP_FL_CHUNK),
+          "full-frame START unchanged (npkts=1 for 1 block)");
+}
+
 int main(void)
 {
     test_crc();
@@ -217,6 +311,7 @@ int main(void)
     test_guard();
     test_session();
     test_refusals();
+    test_chunked();
     printf("spflash: %d checks, %d failures\n", checks, fails);
     return fails != 0;
 }

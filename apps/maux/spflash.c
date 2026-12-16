@@ -21,6 +21,13 @@
  * source port. --peer is the destination before the first datagram is
  * learned. The chip's 2 KiB socket ring bounds queued datagrams: the
  * host's retries cover a momentarily full ring, as with a2flash.s.
+ *
+ * Chunked mode (A2-1298, for older drivers whose UDP mailbox caps a
+ * datagram at 255 bytes and whose replies go only to the fixed peer):
+ * scripts/spflash-send.py --chunk binds a fixed source port matching
+ * --peer and streams 128-byte DATA chunks (138-byte frames); this side
+ * reassembles them into 512-byte blocks (spflash_data_chunk). Full-size
+ * 1024-byte frames remain the default and are byte-compatible.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -36,6 +43,12 @@
 
 static unsigned char txbuf[SP_FRAME_MAX];
 static unsigned char rxbuf[SP_FRAME_MAX];
+/* Mirrors ses.flags&SP_FL_CHUNK from the accepted START; the DATA branch
+ * tests this instead of ses.flags directly. NOTE: build spflash with
+ * -fno-lto (see the A2-1298 report): the default LTO link eliminates the
+ * chunk branch entirely (byte-identical output to a no-chunk build was
+ * observed), whatever the flag's linkage or volatility. */
+volatile unsigned char spflash_chunk_mode;
 
 static void usage(void)
 {
@@ -115,7 +128,7 @@ static int write_block(int fd, unsigned short block, const unsigned char *body, 
 
 int main(int argc, char **argv)
 {
-    struct spflash_session ses;
+    static struct spflash_session ses;    /* blockbuf lives here, not on the stack */
     unsigned char peer[4];
     unsigned peer_port = 0, lport = SP_PORT;
     int unit = 0, status_only = 0, i, fd = -1, sock = -1, rc = 1;
@@ -223,8 +236,30 @@ int main(int argc, char **argv)
                 spflash_session_init(&ses);
             } else {
                 rn = sp_rd16(txbuf + 6) + SP_OVERHEAD;
+                spflash_chunk_mode = (ses.flags & SP_FL_CHUNK) ? 1 : 0;
                 printf("spflash: unit %d holds %lu blocks; writing %u from block %u\n",
                        ses.unit, unit_blocks(fd), ses.blocks, ses.first_block);
+            }
+        } else if (fr.kind == 'D' && spflash_chunk_mode) {
+            int verdict = spflash_data_chunk(&ses, fr.seq, fr.body, fr.len,
+                                             txbuf, sizeof txbuf, &err);
+            if (verdict == SP_DATA_ACCEPT || verdict == SP_CHUNK_BLOCK_READY) {
+                rn = spflash_reply_ack(fr.seq, 0, 0, txbuf, sizeof txbuf);
+                if (verdict == SP_CHUNK_BLOCK_READY) {
+                    if (write_block(fd, (unsigned short)(ses.first_block + ses.written),
+                                    ses.blockbuf, SP_BLOCK) != 0)
+                        spflash_chunk_write_failed(&ses, (unsigned char)errno);
+                    else
+                        spflash_chunk_block_done(&ses);
+                }
+                printf("spflash: %u%%\n", spflash_percent(ses.expected, ses.npkts));
+            } else if (verdict == SP_DATA_DUPLICATE) {
+                rn = spflash_reply_ack(fr.seq, 0, 0, txbuf, sizeof txbuf);
+            } else if (verdict == SP_DATA_SEQ) {
+                rn = sp_rd16(txbuf + 6) + SP_OVERHEAD;
+            } else {
+                rn = spflash_reply_error(fr.seq, (unsigned char)err, ses.sticky_detail,
+                                         ses.expected, txbuf, sizeof txbuf);
             }
         } else if (fr.kind == 'D') {
             int verdict = spflash_data(&ses, fr.seq, fr.body, fr.len,
@@ -264,3 +299,4 @@ int main(int argc, char **argv)
     close(fd);
     return rc;
 }
+

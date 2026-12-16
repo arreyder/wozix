@@ -9,7 +9,17 @@
  *           crc_hqx(pkt, 0xFFFF) in a2flash.py) over head+body, little-endian.
  *   kinds: 'S' START, 'D' DATA, 'F' FINISH in; 'A' ACK, 'E' error out.
  *   START body: unit(1) flags(1) first_block<LE16 blocks<LE16
- *             flags: FL_UNIT1=1 (legacy), FL_NOCRC=2 (skip CRC after START)
+ *             flags: FL_UNIT1=1 (legacy), FL_NOCRC=2 (skip CRC after START),
+ *                    FL_CHUNK=4 (chunked DATA, below)
+ *   Chunked DATA (A2-1298, for transports that cap a datagram at 255 bytes,
+ *   e.g. the w5100.drv mailbox path): with FL_CHUNK set, each DATA frame
+ *   carries SP_CHUNK=128 body bytes (138 on the wire, comfortably under
+ *   255), seq = global chunk index (4 chunks = one 512-byte block).
+ *   The receiver ACKs every chunk, reassembles blocks in blockbuf, and
+ *   the caller writes each completed block. Unset FL_CHUNK keeps the
+ *   original 1024-byte DATA frames byte-compatible with a2flash.py.
+ *   The duplicate/ahead handling is the same: a repeated chunk is
+ *   re-ACKed unappended, an ahead chunk gets E_SEQ naming the wanted one.
  *   START ACK body: 0, unit_blocks<LE24, version=1
  *   DATA body: up to 1024 bytes = two 512-byte SmartPort blocks, in order.
  *   FINISH ACK body: 0, written<LE16
@@ -33,6 +43,10 @@
 
 #define SP_FL_UNIT1   1
 #define SP_FL_NOCRC   2
+#define SP_FL_CHUNK   4
+
+#define SP_CHUNK      128                 /* body bytes per chunked DATA frame */
+#define SP_FRAME_CHUNK_MAX (SP_CHUNK + SP_OVERHEAD)
 
 /* wire error codes (a2flash.py ERRORS); root/range refusals ride E_UNIT so
  * an unpatched a2flash.py still reports a sensible refusal. */
@@ -60,14 +74,21 @@
 struct spflash_session {
     unsigned char state;
     unsigned char unit;
-    unsigned char flags;
+    /* volatile: flags comes from the wire (body[1] of a frame read()
+     * filled). Whole-program LTO otherwise proves the receive buffer
+     * all-zero (the syscall asm does not declare the write) and folds
+     * flags&FL_CHUNK / flags&FL_NOCRC to false, deleting live paths
+     * (observed in the guest link, A2-1298). */
+    volatile unsigned char flags;
     unsigned char sticky;           /* first write failed: code/detail held */
     unsigned char sticky_detail;
     unsigned short first_block;
     unsigned short blocks;
-    unsigned short expected;        /* next DATA seq wanted */
+    unsigned short expected;        /* next DATA (or chunk) seq wanted */
     unsigned short written;         /* blocks written so far */
-    unsigned short npkts;           /* (blocks + 1) / 2 */
+    unsigned short npkts;           /* frames total: packets, or chunks if FL_CHUNK */
+    unsigned short assembled;       /* chunked mode: bytes in blockbuf so far */
+    unsigned char blockbuf[SP_BLOCK]; /* chunked mode: block being reassembled */
 };
 
 struct spflash_frame {
@@ -227,14 +248,21 @@ static inline int spflash_start(struct spflash_session *s, const unsigned char *
         return SP_E_SIZE;
     if (end > 0xFFFFFFUL)
         return SP_E_SIZE;
+    /* chunk seq is 16 bits: at most 65535 chunks = 16383 whole blocks */
+    if ((body[1] & SP_FL_CHUNK) && nblk > (0xFFFF / (SP_BLOCK / SP_CHUNK)))
+        return SP_E_SIZE;
 
     s->unit = (unsigned char)unit;
     s->flags = body[1];
     s->first_block = (unsigned short)fblk;
     s->blocks = (unsigned short)nblk;
-    s->npkts = (unsigned short)((nblk + 1) / 2);
+    if (s->flags & SP_FL_CHUNK)
+        s->npkts = (unsigned short)(nblk * (SP_BLOCK / SP_CHUNK));
+    else
+        s->npkts = (unsigned short)((nblk + 1) / 2);
     s->expected = 0;
     s->written = 0;
+    s->assembled = 0;
     s->sticky = 0;
     s->sticky_detail = 0;
     s->state = SP_ST_DATA;
@@ -298,6 +326,70 @@ static inline unsigned spflash_data_blocks(const struct spflash_session *s)
     return ((unsigned)(s->blocks - s->written) <= 1) ? 1 : 2;
 }
 
+/* Chunked DATA verdicts. SP_DATA_ACCEPT (0) = chunk appended, ACK only;
+ * SP_CHUNK_BLOCK_READY (4) = block complete in blockbuf: ACK, then write
+ * blockbuf to first+written and call spflash_chunk_block_done() (or
+ * spflash_chunk_write_failed()). SP_DATA_DUPLICATE/SP_DATA_SEQ/SP_DATA_ERR
+ * behave exactly as in full-frame mode. */
+#define SP_CHUNK_BLOCK_READY 4
+
+static inline int spflash_data_chunk(struct spflash_session *s, unsigned short seq,
+                                     const unsigned char *body, unsigned short len,
+                                     unsigned char *out, unsigned cap, int *errcode)
+{
+    unsigned long image_bytes, offset, want;
+
+    if (s->state != SP_ST_DATA) {
+        *errcode = SP_E_STATE;
+        return SP_DATA_ERR;
+    }
+    if (s->sticky) {
+        *errcode = SP_E_WRITE;
+        return SP_DATA_ERR;
+    }
+    if (seq < s->expected)
+        return SP_DATA_DUPLICATE;
+    if (seq > s->expected) {
+        unsigned char eb[4];
+        eb[0] = SP_E_SEQ; eb[1] = 0;
+        sp_wr16(eb + 2, s->expected);
+        spflash_build('E', seq, eb, 4, out, cap);
+        return SP_DATA_SEQ;
+    }
+    image_bytes = (unsigned long)s->blocks * SP_BLOCK;
+    offset = (unsigned long)seq * SP_CHUNK;
+    want = SP_CHUNK;
+    if (offset + want > image_bytes)
+        want = (unsigned)(image_bytes - offset);
+    if (len != want || s->assembled + len > SP_BLOCK) {
+        *errcode = SP_E_FRAME;
+        return SP_DATA_ERR;
+    }
+    memcpy(s->blockbuf + s->assembled, body, len);
+    s->assembled = (unsigned short)(s->assembled + len);
+    s->expected = (unsigned short)(s->expected + 1);
+    if (s->assembled == SP_BLOCK)
+        return SP_CHUNK_BLOCK_READY;
+    return SP_DATA_ACCEPT;
+}
+
+/* After a completed chunked block reached the disk. */
+static inline void spflash_chunk_block_done(struct spflash_session *s)
+{
+    s->written = (unsigned short)(s->written + 1);
+    s->assembled = 0;
+}
+
+/* Chunked write failure: held like spflash_write_failed, but expected
+ * already advanced when the chunk was appended, so it does not move. */
+static inline void spflash_chunk_write_failed(struct spflash_session *s, unsigned char detail)
+{
+    if (!s->sticky)
+        s->sticky_detail = detail;
+    s->sticky = SP_E_WRITE;
+    s->assembled = 0;
+}
+
 /* After a successful write of the accepted datagram. */
 static inline void spflash_wrote(struct spflash_session *s)
 {
@@ -326,8 +418,8 @@ static inline int spflash_finish(struct spflash_session *s, unsigned char *out, 
         return SP_E_STATE;
     } else if (s->sticky) {
         return SP_E_WRITE;
-    } else if (s->expected != s->npkts) {
-        return SP_E_SEQ;
+    } else if (s->expected != s->npkts || s->assembled != 0) {
+        return SP_E_SEQ;        /* short, or a chunked block never written */
     }
     s->state = SP_ST_DONE;
     ack[0] = 0;
