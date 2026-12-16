@@ -49,6 +49,9 @@
  *   2 = local workstation (default): + dmesg; network/background
  *       daemons (httpd, gopherd, inetd, crond, netd) off
  *   3 = server/networked: + timesync, inetd, crond, netd, httpd, gopherd
+ * ENABLE_INETD=AUTO (A2-1246): the preset still applies and, in
+ * addition, the boot-time hardware rule starts inetd on a machine with
+ * >= 8 probed banks and a socket chip (see service cmd_boot).
  * Boot args runlevel=<1|2|3> / single (alias 1) in the /boot/cmdline
  * file override DEFAULT_RUNLEVEL for that boot (userland-only). */
 #define RC_DEFAULT_RUNLEVEL 2
@@ -297,7 +300,9 @@ static int rc_conf_parse(const char *text, struct rc_conf *c)
             c->exp_timesync = b;
         } else if (rc_ieq(key, "ENABLE_INETD")) {
             int b = rc_bool(val);
-            if (b < 0)
+            /* A2-1246: AUTO is not an explicit decision: keep exp = -1 so
+             * the preset applies and the hardware rule can start it. */
+            if (b < 0 && !rc_ieq(val, "AUTO"))
                 return -1;
             c->exp_inetd = b;
         } else if (rc_ieq(key, "ENABLE_NETD")) {

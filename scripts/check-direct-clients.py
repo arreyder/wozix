@@ -62,13 +62,19 @@ class Card:
     def put(self, source, path, *how, disk=None):
         subprocess.run([self.a2minix, 'put', disk or self.base, source, path, *how], check=True)
 
-    def run(self, lines, chip, fds=()):
+    def run(self, lines, chip, fds=(), noinetd=False):
         """boot, run the lines in msh: (screen, sim output, {path: bytes} reader)"""
         (self.tmp / 'c.msh').write_text('\n'.join(lines) + '\necho CLI""DONE\n')
         disk, saved = self.tmp / 'run.hdv', self.tmp / 'after.hdv'
         shutil.copyfile(self.base, disk)
         saved.unlink(missing_ok=True)
         self.put(self.tmp / 'c.msh', '/etc/c.msh', disk=disk)
+        if noinetd:
+            # A2-1246: these runs count every chip socket; opt out of the
+            # boot-time inetd auto-start (>= 8 banks + a chip) with the
+            # noinetd boot cmdline the service manager honours.
+            (self.tmp / 'cmdline').write_text('noinetd\n')
+            self.put(self.tmp / 'cmdline', '/boot/cmdline', '--mode', '644', disk=disk)
         out = subprocess.run(
             [self.sim, self.tmp / 'boot', self.sprom, disk, '--mockingboard',
              '--max', '900000000', '--on', 'msh$', r'msh /etc/c.msh\r', '--until', 'CLIDONE',
@@ -122,7 +128,7 @@ def chip_clients(card, tmp):
         'echo R10=$? >>/root/r',
         'ksockt free',
     ]
-    text, out, read = card.run(lines, W5100 + peers(tmp))
+    text, out, read = card.run(lines, W5100 + peers(tmp), noinetd=True)
     want = dict(R1='0', R2='0', R3='1', R4='1', R5='0', R6='0', R7='0', R8='1', R9='0', R10='2')
     check(status(read) == want, 'exit statuses', f'{status(read)}\n{text}')
     check(read('/root/b') == BODY, 'httpget: the file', str(len(read('/root/b') or b'')))

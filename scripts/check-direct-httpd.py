@@ -41,6 +41,11 @@ class Card:
                         root / 'os/maux/direct/test/ksockt.c'], check=True)
         self.put(tmp / 'ksockt', '/bin/ksockt', '--mode', '755', '--gid', '2048')
         subprocess.run([self.a2minix, 'mkdir', self.base, '/www'], check=True)
+        # A2-1246: this suite counts the chip's free sockets around httpd and
+        # ksockt free, so opt the card out of the boot-time inetd auto-start
+        # (>= 8 banks + a chip) with the noinetd boot cmdline.
+        (tmp / 'noinetd').write_text('noinetd\n')
+        self.put(tmp / 'noinetd', '/boot/cmdline', '--mode', '644')
         for name, data in (('big.bin', BIG), ('small.txt', SMALL)):
             (tmp / name).write_bytes(data)
             self.put(tmp / name, f'/www/{name}', '--mode', '644')

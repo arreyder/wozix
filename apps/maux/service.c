@@ -35,7 +35,59 @@
 
 #include "rc_conf.h"
 
+#if !defined(SERVICE_HOST)
+#include <ksock.h>
+#include <kstat.h>
+#endif
+
 #define SVC_LOGGER "/bin/logger"
+
+/* A2-1246: P6.14 auto-start rule -- a machine this large has the RAM to
+ * run inetd and a chip to give it sockets (the owner's 4 MB RamWorks +
+ * Uthernet II). Everything smaller, chipped or not, keeps the rc.conf
+ * decision exactly as before. */
+#define SVC_INETD_AUTO_BANKS 8
+
+/* The probe's own temporary listener port. A listening socket needs a real
+ * port (0 is not one), so the probe takes a high one nothing uses and closes
+ * it at once. */
+#define SVC_INETD_PROBE_PORT 49153u
+
+#if defined(SERVICE_HOST)
+/* Host test hooks: banks and chip presence are inputs, so the decision is
+ * unit-tested without a guest (SERVICE_TEST_*, never in the maux build). */
+static int svc_boot_banks(void)
+{
+    const char *v = getenv("SERVICE_TEST_BANKS");
+    return v ? atoi(v) : 0;
+}
+
+static int svc_boot_chip(void)
+{
+    const char *v = getenv("SERVICE_TEST_W5100");
+    return v && atoi(v) > 0;
+}
+#else
+static int svc_boot_banks(void)
+{
+    struct maux_kstat_sys st;
+    if (maux_kstat_sys(&st) != 0)
+        return 0;                       /* stock kernel: no SYS_KSTAT */
+    return (int)st.banks_total;
+}
+
+/* A socket driver answers a listen; no chip/driver/kernel gives ENODEV,
+ * ENOSYS or EINVAL. The ephemeral listener is closed at once, so the
+ * probe leaves no chip socket or port behind. */
+static int svc_boot_chip(void)
+{
+    int fd = ksock_listen(SVC_INETD_PROBE_PORT);
+    if (fd < 0)
+        return 0;
+    close(fd);
+    return 1;
+}
+#endif
 
 /* Boot order (single pass in `boot`). */
 static const char *const service_names[] = { "vidmode", "dmesg", "timesync", "inetd", "crond", "netd", "httpd", "gopherd" };
@@ -203,6 +255,11 @@ static int build_argv(const struct rc_service *s, const struct rc_conf *c,
          * marker the other services take as argv[1]; -t enables the tap
          * a2dump reads (A2-687). */
         av[ac++] = (char *)"-t";
+    } else if (strcmp(s->name, "inetd") == 0) {
+        /* A2-1246: inetd rejects an unknown argument, so the name marker
+         * made `service inetd start` exit with a usage error. It takes no
+         * flags from here (its transport follows its --direct/--netd
+         * defaults), so argv[1] stays 0. */
     } else {
         av[ac++] = (char *)s->name;
     }
@@ -354,6 +411,37 @@ static int boot_runlevel(const struct rc_conf *c)
     if (rc_parse_boot_runlevel(buf, &level) == 0)
         return level;
     return c->default_runlevel;
+}
+
+/* A2-1246: is `word` one of /boot/cmdline's whitespace-separated words?
+ * Mirrors boot_runlevel's file and tokenization (later words may win, but
+ * a flag word is a flag wherever it appears). */
+static int boot_word(const char *word)
+{
+    char buf[256];
+    FILE *f = fopen(boot_cmdline_path, "r");
+    size_t n, wl = strlen(word);
+    int found = 0;
+
+    if (!f)
+        return 0;
+    n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    {
+        const char *p = buf;
+        while (*p) {
+            const char *w;
+            while (*p && (unsigned char)*p <= ' ')
+                ++p;
+            w = p;
+            while (*p && (unsigned char)*p > ' ')
+                ++p;
+            if ((size_t)(p - w) == wl && strncmp(w, word, wl) == 0)
+                found = 1;
+        }
+    }
+    return found;
 }
 
 /* Current runlevel: the runlevel file if present, else the boot level. */
@@ -544,6 +632,16 @@ static int cmd_boot(const struct rc_conf *c)
     for (i = 0; i < NSERVICES; ++i) {
         const struct rc_service *s = rc_service_lookup(service_names[i]);
         if (s && svc_enabled(s, c, level))
+            (void)do_start(s, c, 1);
+    }
+    /* A2-1246: >= SVC_INETD_AUTO_BANKS probed banks + a chip starts inetd
+     * even when the level would leave it off. ENABLE_INETD=NO is an
+     * explicit decision and wins; an already-enabled inetd ran above. */
+    {
+        const struct rc_service *s = rc_service_lookup("inetd");
+        if (s && c->exp_inetd != 0 && !svc_enabled(s, c, level) &&
+            !boot_word("noinetd") &&
+            svc_boot_banks() >= SVC_INETD_AUTO_BANKS && svc_boot_chip())
             (void)do_start(s, c, 1);
     }
     (void)write_runlevel_file(level);

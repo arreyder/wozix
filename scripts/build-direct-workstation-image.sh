@@ -90,7 +90,11 @@ VIDMODE=
 ENABLE_DMESG=NO
 ENABLE_TIMESYNC=NO
 TIMESYNC_HOST=
-ENABLE_INETD=NO
+# A2-1246: AUTO keeps the level-2 preset and starts inetd at boot when
+# the machine has >= 8 probed banks AND a socket chip (Uthernet II), so a
+# 4 MB RamWorks workstation gets the /etc/inetd.conf port-23 shell. NO
+# turns it off everywhere.
+ENABLE_INETD=AUTO
 ENABLE_CROND=NO
 ENABLE_NETD=NO
 SYSLOG_HOST=

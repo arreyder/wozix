@@ -52,8 +52,15 @@ def main():
         card.put(tmp / 'netrawt', '/bin/netrawt', '--mode', '755', '--gid', '2048')
         (tmp / 'body').write_bytes(body)
         card.put(tmp / 'body', '/root/body', '--mode', '644')
-        (tmp / 'inetd.conf').write_text('7071 tcp /bin/echo INETD-RAW-OK\n')
+        # A2-1246: as an Apple II writes it -- every byte high-bit, CR ends.
+        conf = '7071 tcp /bin/echo INETD-RAW-OK'
+        (tmp / 'inetd.conf').write_bytes(
+            bytes(c | 0x80 for c in conf.encode()) + b'\x8d')
         card.put(tmp / 'inetd.conf', '/root/inetd.conf', '--mode', '644')
+        # A2-1246: the boot already auto-started the shipped inetd (>= 8
+        # banks + the W5100), so port 23 is the RFC 854-filtered /bin/msh
+        # from /etc/inetd.conf. `exit` ends it and the greeting is checked.
+        (tmp / 'exit23').write_bytes(b'exit\r\n')
         for name, data in [('selector', b'/body\r\n'), ('x11', x11), ('line', line),
                            ('probe', b'A'), ('silent', b'')]:
             (tmp / name).write_bytes(data)
@@ -63,14 +70,16 @@ def main():
             'echo R2=$? >>/root/r',
             "a2xterm -d 203.0.113.1:13 -e 'echo RAWX11' >/root/x11 2>&1",
             'echo R3=$? >>/root/r',
-            'inetd -1 -f /root/inetd.conf >/root/inetd 2>&1',
+            'inetd -1 --direct -f /root/inetd.conf >/root/inetd 2>&1',
             'echo R4=$? >>/root/r',
+            'service inetd status >/root/inetd23 2>&1',
             'export GOPHER_ROOT=/root',
             'gopherd -p 7070 >/root/gd 2>&1 &', 'sleep 20',
         ]
         text, out, read = card.run(lines, w5100 + [
             '--w5100-http', '7020', tmp / 'probe', tmp / 'probe.reply',
             '--w5100-http', '7071', tmp / 'silent', tmp / 'inetd.reply',
+            '--w5100-http', '23', tmp / 'exit23', tmp / 'inetd23.reply',
             '--w5100-http', '7070', tmp / 'selector', tmp / 'gopher.reply',
             '--w5100-greet', '4023', tmp / 'line', '--w5100-greet', '6013', tmp / 'x11'])
         assert suite['status'](read) == {'R1': '0', 'R2': '0', 'R3': '0', 'R4': '0'}, (
@@ -80,13 +89,20 @@ def main():
         assert b'TELNET-RAW-OK' in plain(read('/root/tel')), text
         assert (tmp / 'probe.reply').read_bytes() == b'A'
         assert b'INETD-RAW-OK' in plain((tmp / 'inetd.reply').read_bytes()), read('/root/inetd')
+        # the boot auto-start answered on 23 with the server-side RFC 854
+        # greeting (IAC WILL SGA, IAC WILL ECHO), before any msh input
+        greeting = bytes((255, 251, 3, 255, 251, 1))
+        assert plain(read('/root/inetd23') or b'').startswith(b'inetd: running'), read('/root/inetd23')
+        tel23 = (tmp / 'inetd23.reply').read_bytes()
+        assert tel23.startswith(greeting), (tel23, text, out[-2000:])
         assert (tmp / 'gopher.reply').read_bytes() == body, (read('/root/gd'), out[-3000:])
         peer = re.search(r'^W5PEER port=6013 uses=1 .* received=(\d+)$', out, re.M)
         assert peer and int(peer[1]) >= 100, out[-3000:]
         m = re.search(r'^W5HTTP \d+ port=7070 connect=(\d+) first=\d+ close=(\d+)', out, re.M)
         assert m and int(m[2]) > int(m[1]), out[-3000:]
         direct = int(m[2]) - int(m[1])
-        print(f'chip: a2xterm, telnet, gopherd, inetd and SDK fcntl/poll PASS; '
+        print(f'chip: a2xterm, telnet, gopherd, inetd (high-bit CR conf --direct, '
+              f'boot auto-start on 23 with the RFC 854 greeting) and SDK fcntl/poll PASS; '
               f'gopherd {len(body)} bytes in {direct} guest cycles '
               f'({len(body) * suite["MHZ"] * 1000 / direct:.2f} kB/s)')
 

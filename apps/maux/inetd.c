@@ -1,6 +1,6 @@
 /* inetd -- minimal maux internet super-server (M6 item #5).
  *
- *   inetd [-f /etc/inetd.conf] [-1]
+ *   inetd [-f /etc/inetd.conf] [-1] [--direct|--netd]
  *
  * Reads /etc/inetd.conf (inetd_conf.h), opens one TCP listener per entry
  * (net_listen), and for each accepted connection spawns the configured
@@ -10,6 +10,17 @@
  * ends ARE pollable on maux; the console is not). Port 23 or a program named
  * *telnetd* enables the server-side RFC 854 filter (telnetd_iac.h).
  * -1 serves one connection then exits cleanly (deterministic MAME runs).
+ *
+ * A2-1246: transport follows the httpd --direct/--netd pattern:
+ *   (default)     a one-service config binds the W5100 directly when a
+ *                 socket driver is present, and falls back to the a2netgw
+ *                 serial gateway otherwise (multi-service configs keep the
+ *                 gateway, which has room for many listeners).
+ *   --direct      require chip sockets for every listener; a bind that
+ *                 falls back (no chip/driver) is a startup error. The chip
+ *                 has four sockets, so up to three listeners is the sane
+ *                 ceiling (a session needs one of them for its connection).
+ *   --netd        force the serial gateway even when a chip is present.
  *
  * inetd keeps ownership of the accepted connID under its own PID (the gateway
  * scopes connections by req.Pid), so no extra child banks are needed for the
@@ -33,6 +44,9 @@
  * failed to bind, so listeners[i] ALWAYS maps 1:1 to &cfg.svc[i]. */
 static int listeners[INETD_MAX_SERVICES];
 static volatile sig_atomic_t stop;
+
+/* A2-1246: transport selection (the httpd --direct/--netd pattern). */
+enum { AUTO, DIRECT, NETD };
 
 static void on_signal(int sig)
 {
@@ -231,7 +245,7 @@ close_conn:
 int main(int argc, char *argv[])
 {
     const char *conf = "/etc/inetd.conf";
-    int once = 0, i, bound = 0;
+    int once = 0, i, bound = 0, want = AUTO;
     struct inetd_conf cfg;
     const char *err = 0;
     FILE *f;
@@ -243,8 +257,12 @@ int main(int argc, char *argv[])
             once = 1;
         else if (strcmp(argv[i], "-f") == 0 && i + 1 < argc)
             conf = argv[++i];
+        else if (strcmp(argv[i], "--direct") == 0)
+            want = DIRECT;
+        else if (strcmp(argv[i], "--netd") == 0)
+            want = NETD;
         else {
-            fprintf(stderr, "usage: inetd [-f /etc/inetd.conf] [-1]\n");
+            fprintf(stderr, "usage: inetd [-f /etc/inetd.conf] [-1] [--direct|--netd]\n");
             return 1;
         }
     }
@@ -269,8 +287,10 @@ int main(int argc, char *argv[])
     signal(SIGTERM, on_signal);
 
     /* A chip session needs four pipe fds plus its accepted socket.
-     * A single-service configuration can lend the listener's fd to serve(). */
-    net_prefer_ksock(cfg.n == 1);
+     * A single-service configuration can lend the listener's fd to serve().
+     * A2-1246: --direct asks for the chip for every listener; --netd forces
+     * the gateway; AUTO keeps the single-service chip preference. */
+    net_prefer_ksock(want == DIRECT || (want == AUTO && cfg.n == 1));
     for (i = 0; i < cfg.n; ++i) {
         unsigned actual = 0;
         int id = net_listen((unsigned)cfg.svc[i].port, &actual);
@@ -286,6 +306,27 @@ int main(int argc, char *argv[])
     if (bound == 0) {
         fprintf(stderr, "inetd: no listeners bound\n");
         return 1;
+    }
+    if (want == DIRECT && bound != cfg.n) {
+        for (i = 0; i < cfg.n; ++i)
+            if (listeners[i] >= 0)
+                net_listen_close((unsigned)listeners[i]);
+        fprintf(stderr, "inetd: --direct needs chip sockets for every listener\n");
+        return 1;
+    }
+    if (want == DIRECT) {
+        /* net_listen falls back to the gateway on ENODEV/ENOSYS/EINVAL;
+         * --direct must not silently accept that fallback. */
+        for (i = 0; i < cfg.n; ++i)
+            if (listeners[i] >= 0 && !NET_IS_CHIP((unsigned)listeners[i]))
+                break;
+        if (i < cfg.n) {
+            for (i = 0; i < cfg.n; ++i)
+                if (listeners[i] >= 0)
+                    net_listen_close((unsigned)listeners[i]);
+            fprintf(stderr, "inetd: --direct: no chip socket (gateway fallback refused)\n");
+            return 1;
+        }
     }
 
     while (!stop) {

@@ -5,6 +5,13 @@
  * surrounding whitespace is trimmed. Only "tcp" is accepted and the program
  * must be an absolute path. Fixed bounds keep the guest tables static.
  *
+ * A2-1246: a file written from an Apple II (echo redirected, or a text
+ * editor) may carry the high bit on every byte and may end lines with CR,
+ * LF or CRLF. inetd_parse masks each byte with 0x7F while it scans, so a
+ * high-bit space stays whitespace, a high-bit '#' still comments, a
+ * high-bit digit still parses as a port, and a high-bit CR/LF still ends
+ * the line (a lone CR is a line end like any LF).
+ *
  * Zero maux-only headers: compiles under host gcc -std=c99 -Wall -Wextra
  * -Werror and under llvm-mos, so it is unit-tested on Linux
  * (inetd_conf_host_test.c) and shipped unchanged on the 6502.
@@ -63,19 +70,32 @@ static int inetd_parse(const char *text, struct inetd_conf *cfg, const char **er
 
     cfg->n = 0;
     while (*p) {
-        const char *nl = strchr(p, '\n');
-        size_t len = nl ? (size_t)(nl - p) : strlen(p);
         char line[INETD_LINE_MAX];
         char *hash, *tok[16], *q;
+        size_t len = 0;
         int nt = 0;
 
-        if (len >= sizeof line) {
-            if (err) *err = "line too long";
-            return -1;
+        /* A2-1246: copy the line while masking the high bit and stopping
+         * at a masked CR or LF, so every terminator forms (CR, LF, CRLF,
+         * high-bit or not) ends exactly one line. */
+        while (*p) {
+            unsigned ch = (unsigned char)*p & 0x7Fu;
+            if (ch == '\n' || ch == '\r')
+                break;
+            if (len >= sizeof line - 1) {
+                if (err) *err = "line too long";
+                return -1;
+            }
+            line[len++] = (char)ch;
+            ++p;
         }
-        memcpy(line, p, len);
         line[len] = '\0';
-        p = nl ? nl + 1 : p + len;
+        if (*p) {
+            unsigned ch = (unsigned char)*p & 0x7Fu;
+            ++p;
+            if (ch == '\r' && *p && ((unsigned char)*p & 0x7Fu) == '\n')
+                ++p;
+        }
 
         hash = strchr(line, '#');
         if (hash)

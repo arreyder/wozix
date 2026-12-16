@@ -16,10 +16,12 @@ def boot(name, chip=3, cmdline=None, commands=()):
     disk = W / (name + '.hdv')
     bootfile, saved = W / (name + '.boot'), W / (name + '.save')
     shutil.copyfile(IMAGE, disk)
-    if cmdline is not None:
-        path = W / (name + '.txt')
-        path.write_text(cmdline + '\n')
-        subprocess.run([A2M, 'put', disk, path, '/boot/cmdline'], check=True, capture_output=True)
+    # A2-1246: this suite reads back the chip's mode/address registers, which
+    # a boot-time inetd (a probe plus a listener on >= 8 banks) would move.
+    # noinetd keeps the boot's chip use the driver's own.
+    path = W / (name + '.txt')
+    path.write_text(' '.join(filter(None, (cmdline, 'noinetd'))) + '\n')
+    subprocess.run([A2M, 'put', disk, path, '/boot/cmdline'], check=True, capture_output=True)
     bootfile.write_bytes(disk.read_bytes()[:512])
     args = [SIM, bootfile, ROM, disk, '--mockingboard', '--settle', '12000000',
             '--max', '1500000000', '--save', saved]

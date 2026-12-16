@@ -22,6 +22,10 @@ def run(tmp, sim, sprom, card, command, chip):
     (tmp / 'ks.msh').write_text(f'{command} >/tmp/o 2>&1\nclear\ncat /tmp/o\necho KSD""ONE\n')
     disk = tmp / 'run.hdv'
     shutil.copyfile(card, disk)
+    # A2-1246: the four-socket assertions need no boot-time inetd holding one.
+    (tmp / 'noinetd').write_text('noinetd\n')
+    subprocess.run([tmp.a2minix, 'put', disk, tmp / 'noinetd', '/boot/cmdline',
+                    '--mode', '644'], check=True)
     subprocess.run([tmp.a2minix, 'put', disk, tmp / 'ks.msh', '/etc/ks.msh'], check=True)
     out = subprocess.run(
         [sim, tmp / 'boot', sprom, disk, '--mockingboard', '--max', '900000000',
