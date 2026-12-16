@@ -45,7 +45,7 @@ use crate::case::{
     TipCase, TipInput, tip_gen,
     PwdbCase, PwdbOp, pwdb_gen,
     SpfCase, spf_gen,
-    IttCase, itt_gen, BuhCase, buh_gen, ItrCase, itr_gen, BbCase, bb_gen, BrhCase, brh_gen, ShtCase, sht_gen, AbwCase, abw_gen,
+    IttCase, itt_gen, BuhCase, buh_gen, ItrCase, itr_gen, BbCase, bb_gen, BrhCase, brh_gen, ShtCase, sht_gen, AbwCase, abw_gen, BasCase, bas_gen,
 };
 use crate::guest::{self, CaptureSummary};
 use crate::ticket::FailureRecord;
@@ -1925,6 +1925,7 @@ find_arms! {
     "bye_root_handoff" => brh_gen(), BrhCase, crate::bye_root_handoff::run_brh_clean;
     "ssc_hold_tx_dirty" => sht_gen(), ShtCase, crate::ssc_hold_tx_dirty::run_sht_clean;
     "a2benchctl_wire" => abw_gen(), AbwCase, crate::a2benchctl_wire::run_abw_clean;
+    "a2boot_auto_select" => bas_gen(), BasCase, crate::a2boot_auto_select::run_bas_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4683,7 +4684,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 55] = [
+const SLICES: [(&str, SliceFn); 56] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4739,6 +4740,7 @@ const SLICES: [(&str, SliceFn); 55] = [
     ("bye_root_handoff", run_brh_slice),
     ("ssc_hold_tx_dirty", run_sht_slice),
     ("a2benchctl_wire", run_abw_slice),
+    ("a2boot_auto_select", run_bas_slice),
 ];
 
 // Keep CardState referenced for coverage consumers of copy cases.
@@ -5289,6 +5291,66 @@ fn run_abw_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("a2benchctl_wire", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_bas_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<BasCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_a2boot_auto_select", seed, budget), bas_gen(), |case: BasCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind {
+                    0 => "count".into(),
+                    1 => "mount".into(),
+                    _ => "unit".into(),
+                });
+            }
+            if case.inputs.iter().any(|i| i.kind == 0 && i.a == 6) { a.coverage.insert("ceiling128".into()); }
+            if case.inputs.iter().any(|i| i.kind == 1 && i.a == 0) { a.coverage.insert("magic16".into()); }
+            if case.inputs.iter().any(|i| i.kind == 2 && i.a == 0) { a.coverage.insert("handoff".into()); }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::a2boot_auto_select::run_bas(&case, crate::a2boot_auto_select::BasMut::Clean) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::a2boot_auto_select::bas_witness_case());
+    let modes = crate::a2boot_auto_select::BAS_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::a2boot_auto_select::run_bas(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::a2boot_auto_select::run_bas(c, crate::a2boot_auto_select::BasMut::Clean),
+            crate::a2boot_auto_select::run_bas(c, crate::a2boot_auto_select::BasMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("a2boot_auto_select", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 fn run_rcp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {

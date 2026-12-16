@@ -11936,3 +11936,146 @@ fn mutate_abw(c: &AbwCase, g: &mut Source) -> AbwCase {
 pub fn abw_gen() -> impl ephyra::Gen<Value = AbwCase> {
     gen_abw.with_shrink(shrink_abw).with_mutate(mutate_abw).boxed()
 }
+
+// ---- a2boot_auto_select slice (A2-1325, ROCK-60) ----
+
+/// Upper bound on cases per `BasCase` (witness bundle needs 12 scenarios).
+pub const BAS_MAX_INPUTS: usize = 12;
+
+/// One a2boot_auto_select scenario. `kind` selects:
+///   0 count_banks ceiling (a bank-variant-idx 0..=7)
+///   1 mx_mount magic/zone validation (a mount-variant-idx 0..=7)
+///   2 stage1 unit selection (a unit-variant-idx 0..=7)
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BasInput {
+    pub kind: u8,
+    pub a: u8,
+    pub b: u8,
+    pub c: u8,
+    pub d: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BasCase {
+    pub inputs: Vec<BasInput>,
+}
+
+impl BasCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= BAS_MAX_INPUTS
+            && self.inputs.iter().all(|i| {
+                match i.kind {
+                    0..=2 => i.a <= 7 && i.b == 0 && i.c == 0 && i.d == 0,
+                    _ => false,
+                }
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 5
+    }
+}
+
+fn bas_input(g: &mut Source) -> BasInput {
+    let kind = g.int(0u8..=2);
+    BasInput { kind, a: g.int(0u8..=7), b: 0, c: 0, d: 0 }
+}
+
+fn bas_witness_inputs() -> Vec<BasInput> {
+    let raw: [(u8, u8, u8, u8, u8); 12] = [
+        (0, 6, 0, 0, 0),
+        (0, 4, 0, 0, 0),
+        (0, 0, 0, 0, 0),
+        (1, 0, 0, 0, 0),
+        (1, 3, 0, 0, 0),
+        (2, 0, 0, 0, 0),
+        (2, 3, 0, 0, 0),
+        (0, 3, 0, 0, 0),
+        (1, 2, 0, 0, 0),
+        (1, 5, 0, 0, 0),
+        (2, 5, 0, 0, 0),
+        (0, 5, 0, 0, 0),
+    ];
+    raw.iter().map(|&(kind, a, b, c, d)| BasInput { kind, a, b, c, d }).collect()
+}
+
+fn gen_bas(g: &mut Source) -> BasCase {
+    let mut inputs: Vec<BasInput> = Vec::new();
+    match g.int(0u32..5) {
+        0 => inputs = bas_witness_inputs(),
+        1 => {
+            for (kind, a) in [(0u8, 1u8), (0, 2), (1, 1), (1, 6), (2, 6), (2, 4)] {
+                inputs.push(BasInput { kind, a, b: 0, c: 0, d: 0 });
+            }
+        }
+        2 => {
+            inputs = vec![
+                BasInput { kind: 0, a: 7, b: 0, c: 0, d: 0 },
+                BasInput { kind: 1, a: 4, b: 0, c: 0, d: 0 },
+                BasInput { kind: 1, a: 7, b: 0, c: 0, d: 0 },
+                BasInput { kind: 2, a: 1, b: 0, c: 0, d: 0 },
+                BasInput { kind: 2, a: 7, b: 0, c: 0, d: 0 },
+                BasInput { kind: 0, a: 3, b: 0, c: 0, d: 0 },
+            ];
+        }
+        3 => {
+            let n = g.int(2usize..=BAS_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(bas_input(g));
+            }
+        }
+        _ => inputs.push(bas_input(g)),
+    }
+    inputs.truncate(BAS_MAX_INPUTS);
+    BasCase { inputs }
+}
+
+fn shrink_bas(c: &BasCase, visitor: &mut dyn FnMut(BasCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: BasCase, visitor: &mut dyn FnMut(BasCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(BasCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        for field in 0..4usize {
+            let mut v = c.clone();
+            let old = v.inputs[i].clone();
+            let pulled = match field {
+                0 if old.a != 0 => { v.inputs[i].a = 0; true }
+                1 if old.b != 0 => { v.inputs[i].b = 0; true }
+                2 if old.c != 0 => { v.inputs[i].c = 0; true }
+                3 if old.d != 0 => { v.inputs[i].d = 0; true }
+                _ => false,
+            };
+            if pulled {
+                try_visit(v, visitor)?;
+            }
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_bas(c: &BasCase, g: &mut Source) -> BasCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = bas_input(g);
+    } else if m.inputs.len() < BAS_MAX_INPUTS {
+        m.inputs.push(bas_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the a2boot_auto_select slice, shrinker/mutator attached.
+pub fn bas_gen() -> impl ephyra::Gen<Value = BasCase> {
+    gen_bas.with_shrink(shrink_bas).with_mutate(mutate_bas).boxed()
+}
