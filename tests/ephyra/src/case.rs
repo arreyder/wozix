@@ -7470,6 +7470,147 @@ pub fn sia_gen() -> impl ephyra::Gen<Value = SiaCase> {
     gen_sia.with_shrink(shrink_sia).with_mutate(mutate_sia).boxed()
 }
 
+// ---- cb_pool_geom slice (A2-1265) ----
+
+/// Upper bound on cases per `CbCase`.
+pub const CB_MAX_INPUTS: usize = 8;
+/// The argv pool (texts live in `cb_pool_geom::arg_pool` via this table;
+/// the generator draws indices, so a case stays small and shrinkable).
+/// Index 0 is the bare invocation; the last entry is `cbank child`.
+pub const CB_ARG_POOL: [&str; 19] = [
+    "", "0", "1", "14", "15", "16", "47", "48", "49", "64", "80", "255", "256", "270", "-1",
+    "abc", "14x", " 14", "child",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CbInput {
+    pub banks: u8,
+    pub arg: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CbCase {
+    pub inputs: Vec<CbInput>,
+}
+
+impl CbCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= CB_MAX_INPUTS
+            && self.inputs.iter().all(|i| (i.arg as usize) < CB_ARG_POOL.len())
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs
+            .iter()
+            .map(|i| 1 + u64::from(i.banks != 0) + u64::from(i.arg != 0))
+            .sum()
+    }
+}
+
+fn cb_input(g: &mut Source) -> CbInput {
+    CbInput {
+        banks: *g.pick(&[0u8, 1, 7, 8, 8, 16, 32, 46, 47, 48, 48, 49, 50, 62, 62, 64, 64, 65, 127, 128, 255]),
+        arg: g.int(0u8..CB_ARG_POOL.len() as u8),
+    }
+}
+
+fn gen_cb(g: &mut Source) -> CbCase {
+    let inp = |banks: u8, arg: u8| CbInput { banks, arg };
+    let inputs: Vec<CbInput> = match g.int(0u32..7) {
+        0 => {
+            // Geometry edge sweep, bare: the reserve boundary, the
+            // 62/64/128-bank live configurations, and the extremes.
+            [0u8, 48, 49, 62, 64, 128, 255, 8].iter().map(|&b| inp(b, 0)).collect()
+        }
+        1 => {
+            // Bare adapt across the zero/live boundary and both models.
+            [0u8, 8, 48, 49, 50, 62, 64, 128].iter().map(|&b| inp(b, 0)).collect()
+        }
+        2 => {
+            // Explicit exact and off-by-one misses (arg indices:
+            // 3="14", 4="15", 12="256" wraps to 0, 13="270" wraps to 14).
+            vec![
+                inp(62, 3), inp(64, 5), inp(64, 4), inp(48, 1),
+                inp(49, 2), inp(8, 1), inp(128, 10), inp(62, 1),
+            ]
+        }
+        3 => {
+            // atoi/u8-wrap edges on a zero pool (8 banks) and the live
+            // 62-bank pool: 11="255", 12="256", 13="270", 14="-1",
+            // 15="abc", 16="14x", 17=" 14".
+            vec![
+                inp(8, 12), inp(8, 13), inp(8, 14), inp(8, 15),
+                inp(8, 16), inp(8, 17), inp(62, 13), inp(62, 17),
+            ]
+        }
+        4 => {
+            // The child helper at, below and above its 2-bank alloc.
+            [0u8, 1, 2, 49, 50, 62, 64, 128]
+                .iter()
+                .map(|&b| inp(b, 18))
+                .collect()
+        }
+        5 => {
+            let n = g.int(2usize..=CB_MAX_INPUTS);
+            (0..n).map(|_| cb_input(g)).collect()
+        }
+        _ => vec![cb_input(g)],
+    };
+    CbCase { inputs }
+}
+
+fn shrink_cb(c: &CbCase, visitor: &mut dyn FnMut(CbCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    // One-step candidates only, hard-capped at 16 emitted (A2-1089):
+    // drop one input, or pull one field of the remaining inputs to 0.
+    let mut emitted = 0usize;
+    let mut try_visit = |cand: CbCase,
+                         visitor: &mut dyn FnMut(CbCase) -> ControlFlow<()>|
+     -> ControlFlow<()> {
+        if emitted < 16 && cand.size() < c.size() && cand.in_support() {
+            emitted += 1;
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(CbCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        if c.inputs[i].banks != 0 {
+            let mut v = c.clone();
+            v.inputs[i].banks = 0;
+            try_visit(v, visitor)?;
+        }
+        if c.inputs[i].arg != 0 {
+            let mut v = c.clone();
+            v.inputs[i].arg = 0;
+            try_visit(v, visitor)?;
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_cb(c: &CbCase, g: &mut Source) -> CbCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = cb_input(g);
+    } else if m.inputs.len() < CB_MAX_INPUTS {
+        m.inputs.push(cb_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the cb_pool_geom slice, shrinker/mutator attached.
+pub fn cb_gen() -> impl ephyra::Gen<Value = CbCase> {
+    gen_cb.with_shrink(shrink_cb).with_mutate(mutate_cb).boxed()
+}
+
 // ---- getty_service_irq slice (A2-1261) ----
 
 /// Upper bound on cases per `GiaCase`.

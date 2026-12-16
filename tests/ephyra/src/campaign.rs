@@ -30,6 +30,7 @@ use crate::case::{
     DcCase, DcOp, dc_gen,
     AbCase, AbInput, ab_gen,
     SiaCase, SiaInput, sia_gen,
+    CbCase, CbInput, cb_gen,
     GiaCase, GiaInput, gia_gen,
 };
 use crate::guest::{self, CaptureSummary};
@@ -1888,6 +1889,7 @@ find_arms! {
     "dirty_cycle" => dc_gen(), DcCase, crate::dirty_cycle::run_dc_clean;
     "a2boot_select" => ab_gen(), AbCase, crate::a2boot_select::run_ab_clean;
     "svc_inetd_auto" => sia_gen(), SiaCase, crate::svc_inetd_auto::run_sia_clean;
+    "cb_pool_geom" => cb_gen(), CbCase, crate::cb_pool_geom::run_cb_clean;
     "getty_service_irq" => gia_gen(), GiaCase, crate::getty_service_irq::run_gia_clean;
 }
 
@@ -2903,6 +2905,122 @@ fn run_sia_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     finish("svc_inetd_auto", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
+fn run_cb_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<CbCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_cb_pool_geom", seed, budget), cb_gen(), |case: CbCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            let mut zero_pool = 0u64;
+            let mut live_pool = 0u64;
+            let mut bare = 0u64;
+            let mut explicit = 0u64;
+            let mut child = 0u64;
+            let mut wrap = 0u64;
+            for i in &case.inputs {
+                let pool =
+                    crate::cb_pool_geom::ref_pool(i.banks as u32);
+                if pool == 0 {
+                    zero_pool += 1;
+                } else {
+                    live_pool += 1;
+                }
+                match i.arg {
+                    0 => bare += 1,
+                    18 => child += 1,
+                    _ => explicit += 1,
+                }
+                if matches!(i.arg, 12 | 13 | 14) {
+                    wrap += 1;
+                }
+            }
+            if zero_pool > 0 {
+                a.coverage.insert("zero_pool".into());
+            }
+            if live_pool > 0 {
+                a.coverage.insert("live_pool".into());
+            }
+            if bare > 0 {
+                a.coverage.insert("bare".into());
+            }
+            if explicit > 0 {
+                a.coverage.insert("explicit".into());
+            }
+            if child > 0 {
+                a.coverage.insert("child".into());
+            }
+            if wrap > 0 {
+                a.coverage.insert("atoi_wrap".into());
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::cb_pool_geom::run_cb(&case, crate::cb_pool_geom::CbMut::Clean) {
+                Ok(r) => {
+                    if r.passed {
+                        a.passed += 1
+                    } else {
+                        a.failed += 1
+                    }
+                }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE {
+                s.push(case);
+            }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    // Guaranteed witness for the primary mutation: the A2-1254 live
+    // pool (62 probed banks -> 14 pool banks) under a bare `cbank`;
+    // the pre-fix build assumed 0 and failed on exactly this.
+    stored.insert(
+        0,
+        CbCase {
+            inputs: vec![CbInput { banks: 62, arg: 0 }],
+        },
+    );
+    let modes = [
+        crate::cb_pool_geom::CbMut::Reserve47,
+        crate::cb_pool_geom::CbMut::Reserve50,
+        crate::cb_pool_geom::CbMut::BareAssumesZero,
+        crate::cb_pool_geom::CbMut::Pages189,
+        crate::cb_pool_geom::CbMut::BankBytes64K,
+        crate::cb_pool_geom::CbMut::NoU8Trunc,
+        crate::cb_pool_geom::CbMut::ExplicitZeroSkipsStat,
+        crate::cb_pool_geom::CbMut::ChildNeedsPool,
+    ];
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::cb_pool_geom::run_cb(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::cb_pool_geom::run_cb(c, crate::cb_pool_geom::CbMut::Clean),
+            crate::cb_pool_geom::run_cb(c, crate::cb_pool_geom::CbMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("cb_pool_geom", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
 fn run_gia_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     let budget = profile().cases(per_seed);
     let acc = Mutex::new(Acc::default());
@@ -3754,7 +3872,7 @@ fn run_campaign_with_force_inner(
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 34] = [
+const SLICES: [(&str, SliceFn); 35] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -3789,6 +3907,7 @@ const SLICES: [(&str, SliceFn); 34] = [
     ("a2boot_select", run_ab_slice),
     ("svc_inetd_auto", run_sia_slice),
     ("getty_service_irq", run_gia_slice),
+    ("cb_pool_geom", run_cb_slice),
 ];
 
 // Keep CardState referenced for coverage consumers of copy cases.

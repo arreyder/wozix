@@ -40,5 +40,6 @@ pub mod fd_bitmap;
 pub mod dirty_cycle;
 pub mod a2boot_select;
 pub mod svc_inetd_auto;
+pub mod cb_pool_geom;
 pub mod getty_service_irq;
 pub mod zx02;

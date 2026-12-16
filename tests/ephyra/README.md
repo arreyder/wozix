@@ -51,7 +51,7 @@ CARGO_BUILD_JOBS=6 cargo run -- perfreplay <perfcase.json> [--mutate] # two iden
 CARGO_BUILD_JOBS=6 cargo run -- tinycase <tinycase.json> [--mutate]  # #6 tinyfmt {"v":i32,"h":u16} (A2-1100)
 CARGO_BUILD_JOBS=6 cargo run -- tinyreplay <tinycase.json> [--mutate] # two identical tinyfmt runs or exit 1
 CARGO_BUILD_JOBS=6 cargo run -- campaign [--cases 150] [--smoke] [--seeds 0xA21100,0xA21101] [--out PATH]
-    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 34 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261)
+    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 35 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265)
 CARGO_BUILD_JOBS=6 cargo run -- guestcov [--slice copy|bank1] [--cases 24] [--out PATH]  # A2-1135 generator comparison
 tests/ephyra/scripts/run-campaign.sh [--cases 150] [--out PATH]  # same, under the 4 GiB cap
 ```
@@ -478,6 +478,24 @@ untouched. Run it under `ulimit -v 4194304`.
   `CrNotLine`, `HighBitMask`, `StoreUnmasked`, `GuardDropped` and
   `ChipAlways`, shrinking to minimal witnesses.
 
+
+## A2-1265 slice (`cb_pool_geom`)
+
+- **`cb_pool_geom` (`src/cb_pool_geom.rs`, ROCK-35)**: the A2-1254
+  (`9e7f1c0`) RamWorks data-pool geometry `pool(b) = max(0, b - 48)`
+  (0 at or below 48 probed banks, 14 banks/665 KiB on the 62-bank
+  direct live model, 16/760 on a 64-bank 4 MiB card, 80 on 128 banks;
+  190 pages/bank, `pool * 48640 / 1024` KiB floored) and the `cbank`
+  contract: bare invocation adapts to the live pool, explicit `N`
+  requires exactly `N` (with the `(unsigned char)atoi` modulo-256
+  wrap), a zero pool takes the graceful `ENOMEM` branch, and `child`
+  exits 0 still holding its banks. The transcription is pinned to
+  the real `cbank.c`/`bankmem.h` markers (`$A2_CB_TREE`, sibling
+  `a2-1263`), so it cannot drift. Eight mutations kill:
+  `Reserve47`, `Reserve50`, `BareAssumesZero` (the pre-A2-1254 bug),
+  `Pages189`, `BankBytes64K`, `NoU8Trunc`,
+  `ExplicitZeroSkipsStat` and `ChildNeedsPool`, shrinking to
+  minimal witnesses.
 ## A2-1261 slice (`getty_service_irq`)
 
 - **`getty_service_irq` (`src/getty_service_irq.rs`, ROCK-34)**: the
