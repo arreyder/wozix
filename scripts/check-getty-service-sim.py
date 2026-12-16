@@ -18,6 +18,12 @@ check-direct-workstation.py uses for its getty session -- and pins:
     console status says stopped.
   * AUTO below 8 banks suppresses the autostart (--banks 7), and a
     manual `service getty start` still brings the line up.
+  * A2-1252: with the 6551 RX-IRQ enabled by the kernel ttyS0 driver
+    (a head(1) read of /dev/ttya0 leaves it in $01/$09 kernel mode)
+    and no netd/pppnetd running, getty starts cleanly and never
+    writes the polled command $0B (tap-checked); with netd actually
+    holding the line (kernel line-lock holder set), plain getty
+    refuses and getty -F banners.
 
 usage: check-getty-service-sim.py SIM SPROM CARD WORKDIR ROOT
 """
@@ -77,13 +83,15 @@ def stage(sim_card, work, root, name, edits=None):
 
 def sim(sim_bin, sprom, scratch, boot, work, name, banks, extra, timeout=1200):
     wire = os.path.join(work, name + ".ssc-out")
+    tap = os.path.join(work, name + ".tap")
     args = [sim_bin, boot, sprom, scratch, "--mockingboard",
             "--banks", str(banks), "--settle", "6000000",
-            "--max", "3000000000", "--ssc", wire]
+            "--max", "3000000000", "--ssc", wire, "--ssc-tap", tap]
     args += extra
     r = subprocess.run(args, capture_output=True, timeout=timeout)
     wire_b = open(wire, "rb").read() if os.path.exists(wire) else b""
-    return screen(r.stdout), screen(wire_b)
+    tap_s = open(tap).read() if os.path.exists(tap) else ""
+    return screen(r.stdout), screen(wire_b), tap_s
 
 
 def on(*pairs):
@@ -95,7 +103,7 @@ def on(*pairs):
 
 def boot_auto_session(sim_bin, sprom, card, work, root):
     scratch, boot = stage(card, work, root, "getty-auto")
-    scr, wire = sim(sim_bin, sprom, scratch, boot, work, "getty-auto", 64,
+    scr, wire, _tap = sim(sim_bin, sprom, scratch, boot, work, "getty-auto", 64,
                     on(("msh$", "service getty status\\r"),
                        ("getty: running", "echo CONSOLEOK\\r"),
                        ("+400000000", "echo ZZDONE\\r")) + [
@@ -122,7 +130,7 @@ def boot_auto_session(sim_bin, sprom, card, work, root):
 
 def boot_stop_start(sim_bin, sprom, card, work, root):
     scratch, boot = stage(card, work, root, "getty-restart")
-    scr, wire = sim(sim_bin, sprom, scratch, boot, work, "getty-restart", 64,
+    scr, wire, _tap = sim(sim_bin, sprom, scratch, boot, work, "getty-restart", 64,
                     on(("msh$", "service getty stop\\r"),
                        ("getty: stopped", "service getty start\\r"),
                        ("getty: started", "service getty status\\r"),
@@ -141,7 +149,7 @@ def boot_stop_start(sim_bin, sprom, card, work, root):
 def boot_netd_suppress(sim_bin, sprom, card, work, root):
     scratch, boot = stage(card, work, root, "getty-netd",
                           edits={"ENABLE_NETD": "YES"})
-    scr, wire = sim(sim_bin, sprom, scratch, boot, work, "getty-netd", 64,
+    scr, wire, _tap = sim(sim_bin, sprom, scratch, boot, work, "getty-netd", 64,
                     on(("msh$", "service getty status\\r"),
                        ("+200000000", "echo ZZDONE\\r")) + ["--until", "ZZDONE"])
     check("getty: stopped" in scr, "netd: console status says stopped", scr[-400:])
@@ -150,7 +158,7 @@ def boot_netd_suppress(sim_bin, sprom, card, work, root):
 
 def boot_lowbanks(sim_bin, sprom, card, work, root):
     scratch, boot = stage(card, work, root, "getty-lowbank")
-    scr, wire = sim(sim_bin, sprom, scratch, boot, work, "getty-lowbank", 7,
+    scr, wire, _tap = sim(sim_bin, sprom, scratch, boot, work, "getty-lowbank", 7,
                     on(("msh$", "service getty status\\r"),
                        ("getty: stopped", "service getty start\\r"),
                        ("+300000000", "echo ZZDONE\\r")) + [
@@ -168,6 +176,46 @@ def boot_lowbanks(sim_bin, sprom, card, work, root):
     check(wire.count("press Return") >= 1, "banks=7: banner after manual start", wire[:400])
 
 
+def boot_irq_on_free(sim_bin, sprom, card, work, root):
+    # A2-1252: ENABLE_GETTY=NO card; a head(1) read puts the 6551 in
+    # kernel interrupt mode ($01/$09, RX IRQ on, nobody holding).
+    # Old getty refused here ($09 "owned") and wrote $0B polled.
+    scratch, boot = stage(card, work, root, "getty-irqfree",
+                          edits={"ENABLE_GETTY": "NO"})
+    scr, wire, tap = sim(sim_bin, sprom, scratch, boot, work, "getty-irqfree", 64,
+                    on(("msh$", "head -c 1 /dev/ttya0; echo HDONE\\r"),
+                       ("HDONE", "getty -1 &\\r"),
+                       ("+300000000", "echo ZZDONE\\r")) +
+                    ["--ssc-in", "+50000000", "X",
+                     "--ssc-in", "+200000000", "\\r",
+                     "--ssc-in", "+30000000", "echo IRQOK\\r",
+                     "--ssc-in", "+30000000", "exit\\r",
+                     "--until", "ZZDONE"])
+    check("HDONE" in scr, "irqfree: head read the line (kernel RX-IRQ mode on)", scr[-300:])
+    check(wire.count("press Return") >= 1, "irqfree: getty banners on an RX-IRQ-on free line", wire[:300])
+    check("IRQOK" in wire, "irqfree: session answers", wire[:400])
+    check("CMD 0B" not in tap, "irqfree: getty never writes polled $0B", tap[:400])
+    check("CMD 09" in tap, "irqfree: interrupt-mode $09 written", tap[:400])
+
+
+def boot_netd_held(sim_bin, sprom, card, work, root):
+    # A2-1252: netd autostarted by service boot runs as a live
+    # process (the ownership test); plain getty must refuse, getty
+    # -F must banner. (msh `&` does not reliably spawn netd --
+    # A2-687 -- so the card starts it the supported way.)
+    scratch, boot = stage(card, work, root, "getty-held",
+                          edits={"ENABLE_GETTY": "NO", "ENABLE_NETD": "YES"})
+    scr, wire, _tap = sim(sim_bin, sprom, scratch, boot, work, "getty-held", 64,
+                    on(("msh$", "service netd status\\r"),
+                       ("netd: running", "getty -1\\r"),
+                       ("holds the line", "getty -F -1 &\\r"),
+                       ("+300000000", "echo ZZDONE\\r")) +
+                    ["--until", "ZZDONE"])
+    check("netd: running" in scr, "held: precondition -- netd process live", scr[-400:])
+    check("holds the line" in scr, "held: plain getty refuses while netd holds", scr[-400:])
+    check(wire.count("press Return") >= 1, "held: getty -F banners", wire[:300])
+
+
 def main():
     if len(sys.argv) != 6:
         print(__doc__.strip().splitlines()[-1], file=sys.stderr)
@@ -176,7 +224,9 @@ def main():
     for name, fn in [("AUTO autostart session", boot_auto_session),
                      ("stop/start/status", boot_stop_start),
                      ("ENABLE_NETD=YES suppression", boot_netd_suppress),
-                     ("banks=7 suppression + manual start", boot_lowbanks)]:
+                     ("banks=7 suppression + manual start", boot_lowbanks),
+                     ("RX-IRQ-on free line (A2-1252)", boot_irq_on_free),
+                     ("netd-held line (A2-1252)", boot_netd_held)]:
         print("== %s ==" % name)
         try:
             fn(sim_bin, sprom, card, work, root)

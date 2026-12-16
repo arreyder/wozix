@@ -321,12 +321,20 @@ int main(int argc, char **argv)
     }
     reg = ssc_registers(slot);
     sscreg = reg;
-    if (!force && ssc_owned_by_network(reg[SSC_REG_COMMAND])) {
-        tf_puts(2, "getty: netd or pppnetd holds the line (-F takes it)\n");
-        return 1;
+    /* A2-1252: ownership is a live netd/pppnetd process, not the
+     * 6551 RX-IRQ bit (the kernel ttyS0 driver enables RX IRQ on a
+     * free line too). Refuse only when a daemon actually holds it. */
+    {
+        int holder = ssc_net_holder();
+        if (!force && holder && holder != (int)getpid()) {
+            tf_puts(2, "getty: netd or pppnetd holds the line (-F takes it)\n");
+            return 1;
+        }
     }
+    /* Program the line in the kernel's interrupt mode (RX IRQ on),
+     * never polled: kernel RX keeps working underneath (A2-1252). */
     ssc_write(slot, ssc_control(&line, (unsigned char)code),
-              ssc_command(&line, SSC_CMD_POLLED));
+              ssc_command(&line, SSC_CMD_IRQ_ON));
 
     tty = open(TTY_PATH, O_RDWR);
     if (tty < 0) {

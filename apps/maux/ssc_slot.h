@@ -5,7 +5,38 @@
 #ifndef MAUX_SSC_SLOT_H
 #define MAUX_SSC_SLOT_H
 
+#include <kstat.h>
+#include <unistd.h>
+
+#include "pgrep_core.h"
 #include "ssc_core.h"
+
+/* Pid of a live netd/pppnetd process, or 0 (A2-1252). Ownership is a
+ * process question, answered by scanning the process table the way
+ * pgrep does (SYS_PSTAT): the kernel line lock behind NETOP_STATS
+ * only covers one transaction at a time (netd locks per frame), and
+ * the 6551 RX-IRQ bit is on whenever the kernel ttyS0 driver has
+ * read the line -- neither proves a daemon is, or is not, running. */
+static int ssc_net_holder(void)
+{
+    struct maux_pstat st;
+    char cmd[64], name[16];
+    int i, me = (int)getpid();
+
+    for (i = 0; i < MAUX_PCB_MAX; i++) {
+        if (maux_pstat((unsigned char)i, &st) < 0 ||
+            st.state == MAUX_PCB_UNUSED)
+            continue;
+        if ((int)st.pid == me)
+            continue;
+        if (maux_pstat_cmd((unsigned char)i, cmd, sizeof cmd) < 0)
+            continue;
+        pg_name(cmd, name, sizeof name);
+        if (!strcmp(name, "netd") || !strcmp(name, "pppnetd"))
+            return st.pid;
+    }
+    return 0;
+}
 
 /* Is the card in `slot` a Super Serial Card? Never program one that is not:
  * these addresses are some other card's switches. */

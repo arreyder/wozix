@@ -15,6 +15,13 @@ static void fake_dump(void)
             fake_reg[2], fake_reg[3]);
     fclose(f);
 }
+/* A2-1252: the netd/pppnetd holder pid, faked by $A2_HOLDER (the
+ * live network daemon's pid; unset/0 = no daemon, free line). */
+static int ssc_net_holder(void)
+{
+    const char *v = getenv("A2_HOLDER");
+    return v ? atoi(v) : 0;
+}
 static int ssc_present(int slot) { return slot == 2; }
 static int ssc_find(void) { return 2; }
 static volatile unsigned char *ssc_registers(int slot);

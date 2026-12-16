@@ -122,8 +122,8 @@ check(not records(), 'the record is removed')
 check(max(wire) < 0x80, 'only 7-bit bytes on the line')
 check(all(wire[i - 1] == 13 for i in range(1, len(wire)) if wire[i] == 10),
       'no bare LF on the line')
-check(open(REGS).read().split() == ['AA', '55', '0B', '1E'],
-      '9600 8n1, polled; data and status untouched')
+check(open(REGS).read().split() == ['AA', '55', '09', '1E'],
+      '9600 8n1, RX IRQ on (kernel mode); data and status untouched')
 
 print('getty: respawn, then a signal during a session')
 wire.clear()
@@ -145,7 +145,7 @@ finally:
     if g.poll() is None:
         g.kill()
 check(not records(), 'SIGTERM removes the record')
-check(open(REGS).read().split() == ['AA', '55', '6B', '3F'], '19200 7e1')
+check(open(REGS).read().split() == ['AA', '55', '69', '3F'], '19200 7e1, RX IRQ on')
 
 print('getty: ^C from the line, and hanging up a session with a job in it')
 
@@ -196,10 +196,26 @@ finally:
         pass
 
 print('getty: a line the network holds')
-g = start('-1', A2_CMD='09', A2_CTL='1E')
+g = start('-1', A2_HOLDER='42', A2_CTL='1E')
 out, err = g.communicate(timeout=10)
 check(g.returncode == 1 and b'holds the line' in err, 'refused')
-check(open(REGS).read().split() == ['AA', '55', '09', '1E'], 'left alone')
+check(open(REGS).read().split() == ['AA', '55', '02', '1E'], 'left alone')
+
+print('getty: RX IRQ on but no holder -- the kernel-mode free line (A2-1252)')
+wire.clear()
+mark = 0
+g = start('-1', A2_CMD='09', A2_CTL='1E')
+try:
+    check(expect(b'maux ttya0 -- press Return\r\n'), 'banner despite $09 command')
+    send(b'\r')
+    check(expect(b'msh$ '), 'a prompt after Return')
+    os.kill(g.pid, signal.SIGTERM)
+    check(g.wait(10) == 0, 'SIGTERM ends getty')
+finally:
+    if g.poll() is None:
+        g.kill()
+check(open(REGS).read().split() == ['AA', '55', '09', '1E'],
+      'command written back with RX IRQ still on, never polled')
 
 
 def run_stty(*args, **more):
@@ -214,12 +230,15 @@ def run_stty(*args, **more):
 
 print('stty')
 rc, out, err, regs = run_stty('19200', '7e1')
-check(rc == 0 and regs == ['AA', '55', '6B', '3F'], 'sets 19200 7e1')
+check(rc == 0 and regs == ['AA', '55', '69', '3F'], 'sets 19200 7e1, RX IRQ on')
 rc, out, err, regs = run_stty('-f', '/dev/ttya0', A2_CMD='0B', A2_CTL='1E')
 check(rc == 0 and b'slot 2, 9600 baud, 8n1, DTR on\n' in out, 'reports')
 rc, out, err, regs = run_stty('300', A2_CMD='09', A2_CTL='1E')
+check(rc == 0 and regs == ['AA', '55', '09', '16'],
+      'RX IRQ on, no holder: changes the rate (A2-1252)')
+rc, out, err, regs = run_stty('300', A2_HOLDER='42', A2_CMD='09', A2_CTL='1E')
 check(rc == 1 and regs == ['AA', '55', '09', '1E'], 'refuses a held line')
-rc, out, err, regs = run_stty('-F', '300', A2_CMD='09', A2_CTL='1E')
+rc, out, err, regs = run_stty('-F', '300', A2_HOLDER='42', A2_CMD='09', A2_CTL='1E')
 check(rc == 0 and regs == ['AA', '55', '09', '16'], '-F changes the rate')
 rc, out, err, regs = run_stty('-s', '5', '300')
 check(rc == 1 and b'no Super Serial Card' in err and regs is None,

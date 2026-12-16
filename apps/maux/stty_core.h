@@ -134,7 +134,11 @@ static void stty_registers(const struct stty_req *r, unsigned char command,
         l.parity = r->frame.parity;
         l.stop = r->frame.stop;
     }
-    low = (command & SSC_CMD_DTR) ? (command & 0x1F) : SSC_CMD_POLLED;
+    /* Keep the current low bits, but RX IRQ always ends up on (the
+     * kernel's interrupt mode, A2-1252); a never-programmed card gets
+     * the same kernel-mode default. */
+    low = (command & SSC_CMD_DTR) ? (unsigned char)((command & 0x1F) & ~SSC_CMD_IRD)
+                                  : SSC_CMD_IRQ_ON;
     *new_control = ssc_control(&l, code);
     *new_command = ssc_command(&l, low);
 }

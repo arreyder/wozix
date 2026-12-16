@@ -80,8 +80,9 @@ static void show_line(int slot, unsigned char command, unsigned char control)
     tf_puts(1, " baud, ");
     tf_puts(1, frame);
     tf_puts(1, command & SSC_CMD_DTR ? ", DTR on" : ", DTR off");
-    tf_puts(1, ssc_owned_by_network(command)
-               ? ", held by the network (receive interrupt on)\n" : "\n");
+    /* A2-1252: held means a live netd/pppnetd process, not the
+     * RX-IRQ bit (which the kernel ttyS0 driver sets on a free line). */
+    tf_puts(1, ssc_net_holder() ? ", held by netd/pppnetd\n" : "\n");
 }
 
 int main(int argc, char **argv)
@@ -108,7 +109,7 @@ int main(int argc, char **argv)
             return fail("no Super Serial Card");
         command = reg[SSC_REG_COMMAND];
         control = reg[SSC_REG_CONTROL];
-        if (!r.force && ssc_owned_by_network(command))
+        if (!r.force && ssc_net_holder())
             return fail("netd or pppnetd holds the line (-F changes it)");
         stty_registers(&r, command, control, &nc, &nt);
         ssc_write(slot, nt, nc);

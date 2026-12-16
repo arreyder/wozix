@@ -48,11 +48,13 @@ static void test_ssc(void)
     /* the 6551 values everyone knows: 9600 8n1 = $1E, $0B */
     ssc_framing("8n1", &l);
     CHECK(ssc_control(&l, 14) == 0x1E, "ctl %02X", ssc_control(&l, 14));
-    CHECK(ssc_command(&l, SSC_CMD_POLLED) == 0x0B, "cmd");
+    CHECK(ssc_command(&l, SSC_CMD_IRQ_ON) == 0x09, "cmd");
+    CHECK(!(ssc_command(&l, SSC_CMD_IRQ_ON) & SSC_CMD_IRD),
+          "getty/stty command leaves RX IRQ on (kernel mode, A2-1252)");
     CHECK(ssc_control(&l, 0) == 0x10, "115200 control");
     ssc_framing("7e1", &l);
     CHECK(ssc_control(&l, 15) == 0x3F, "19200 7e1 ctl %02X", ssc_control(&l, 15));
-    CHECK(ssc_command(&l, 0x0B) == 0x6B, "even parity");
+    CHECK(ssc_command(&l, SSC_CMD_IRQ_ON) == 0x69, "even parity");
     ssc_framing("8n2", &l);
     CHECK(ssc_control(&l, 14) == 0x9E, "two stop bits");
 
@@ -71,7 +73,7 @@ static void test_ssc(void)
                             bad++;
                             continue;
                         }
-                        ssc_decode(ssc_command(&l, SSC_CMD_POLLED),
+                        ssc_decode(ssc_command(&l, SSC_CMD_IRQ_ON),
                                    ssc_control(&l, (unsigned char)code), &d);
                         bad += d.bits != l.bits || d.parity != l.parity ||
                                d.stop != l.stop || d.baud != ssc_bauds[code];
@@ -80,9 +82,11 @@ static void test_ssc(void)
     }
     CHECK(ssc_rom_matches(0x38, 0x18, 0x01, 0x31), "ssc rom");
     CHECK(!ssc_rom_matches(0x38, 0x18, 0x01, 0x20), "other card");
-    CHECK(ssc_owned_by_network(0x09), "netd's command value");
-    CHECK(!ssc_owned_by_network(0x0B) && !ssc_owned_by_network(0x00) &&
-          !ssc_owned_by_network(0x02), "polled or reset is free");
+    /* A2-1252: no command-register bit proves ownership any more; the
+     * kernel line-lock holder (ssc_net_holder) is the test, covered in
+     * session_test.py. The kernel-mode command value is $09. */
+    CHECK(SSC_CMD_IRQ_ON == 0x09 && (SSC_CMD_IRQ_ON & SSC_CMD_IRD) == 0 &&
+          (SSC_CMD_IRQ_ON & SSC_CMD_DTR) != 0, "kernel SER_CMD_ON shape");
 }
 
 static void test_stty(void)
@@ -118,10 +122,10 @@ static void test_stty(void)
     /* a fresh card gets DTR and 9600; settings keep what was not named */
     stty_parse(ARGS("stty", "7e1"), &r);
     stty_registers(&r, 0x00, 0x00, &c, &t);
-    CHECK(c == 0x6B && t == 0x3E, "fresh card: %02X %02X", c, t);
+    CHECK(c == 0x69 && t == 0x3E, "fresh card: %02X %02X", c, t);
     stty_parse(ARGS("stty", "19200"), &r);
     stty_registers(&r, 0x6B, 0x3E, &c, &t);
-    CHECK(c == 0x6B && t == 0x3F, "rate keeps framing: %02X %02X", c, t);
+    CHECK(c == 0x69 && t == 0x3F, "rate keeps framing, RX IRQ forced on: %02X %02X", c, t);
     stty_parse(ARGS("stty", "8n1"), &r);
     stty_registers(&r, 0x09, 0x1F, &c, &t);
     CHECK(c == 0x09 && t == 0x1F, "interrupt setting kept: %02X %02X", c, t);

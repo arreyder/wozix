@@ -14,9 +14,12 @@
 #define SSC_CTL_BRG     0x10    /* receiver clock from the baud generator */
 #define SSC_CMD_DTR     0x01
 #define SSC_CMD_IRD     0x02    /* receive interrupt DISABLED */
-/* DTR on, receive interrupt off (maux polls from the tick), RTS low and
- * transmit interrupt off, no echo: bits 0-4 of the command register. */
-#define SSC_CMD_POLLED  0x0B
+/* DTR on, receive interrupt ON, transmit interrupt off, no echo: bits
+ * 0-4 of the command register. This is the kernel ttyS0 driver's own
+ * SER_CMD_ON value: userland programs the line in the kernel's
+ * interrupt mode and never takes the ACIA polled, so kernel RX keeps
+ * working underneath (A2-1252). */
+#define SSC_CMD_IRQ_ON  0x09
 
 struct ssc_line {
     unsigned long baud;         /* 50..19200 or 115200; 0 = external clock */
@@ -121,11 +124,11 @@ static int ssc_rom_matches(unsigned char c05, unsigned char c07,
     return c05 == 0x38 && c07 == 0x18 && c0b == 0x01 && c0c == 0x31;
 }
 
-/* The network stack receives by interrupt; a line with that bit clear
- * belongs to netd or pppnetd and must not be reprogrammed under them. */
-static int ssc_owned_by_network(unsigned char command)
-{
-    return (command & SSC_CMD_DTR) && !(command & SSC_CMD_IRD);
-}
+/* Ownership of the line is NOT readable from the 6551 command
+ * register (A2-1252): the kernel's interrupt-mode ttyS0 driver runs
+ * with the RX-IRQ bit enabled ($09/$01) whether or not netd or
+ * pppnetd is running, so the old DTR-and-IRQ-on heuristic refused
+ * getty on a free line. The owner is a live process: ssc_net_holder()
+ * in ssc_slot.h scans the process table for netd/pppnetd. */
 
 #endif
