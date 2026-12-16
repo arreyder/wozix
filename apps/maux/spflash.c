@@ -1,0 +1,265 @@
+/* spflash -- in-OS receiver for the a2flash.py UDP protocol (A2-1296).
+ *
+ *   spflash --unit N --peer A.B.C.D:PORT [--port 6504] [--status]
+ *
+ * Listens (ksock UDP on the W5100) for a host running a2flash.py, ACKs each
+ * checked datagram, and writes the blocks to slot 5 SmartPort unit N via
+ * /dev/s5dN. The wire format, sequence handling and the active-root-unit
+ * guard live in spflash_core.h (host-tested there).
+ *
+ * Hard guard: the target unit must be 1..8, must not be the mounted root
+ * unit, and the root unit must be determinable -- stat("/").st_dev is
+ * decoded as a maux device byte (slot 5 -> unit). When it cannot be
+ * determined, spflash refuses every write (fail closed). There is no
+ * --force. Unit 1 (the usual A/B slot of the boot drive) is refused
+ * whenever it is the root unit, which is exactly the live-`/` case.
+ *
+ * Known transport limits of the current ksock/W5100 driver (see report):
+ * the driver moves at most 512 bytes a call and its UDP mailbox accepts
+ * datagrams up to 255 bytes of payload, and ksock UDP replies go to the
+ * fixed peer given at open. START/FINISH frames fit; a full 1024-byte
+ * DATA datagram from a2flash.py does not transit ksock UDP until the
+ * driver cap is raised. The core handles full-size frames unchanged.
+ */
+#include <errno.h>
+#include <fcntl.h>
+#include <ksock.h>
+#include <kstat.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "spflash_core.h"
+
+static unsigned char txbuf[SP_FRAME_MAX];
+static unsigned char rxbuf[SP_FRAME_MAX];
+
+static void usage(void)
+{
+    fputs("usage: spflash --unit 1..8 --peer A.B.C.D:PORT [--port N]\n"
+          "       spflash --status\n", stderr);
+}
+
+/* Mounted root unit on slot 5, or -1 when not determinable (fail closed). */
+static int detect_root_unit(void)
+{
+    struct stat st;
+    if (stat("/", &st) != 0)
+        return -1;
+    return spflash_unit_from_devbyte((unsigned)st.st_dev);
+}
+
+/* Parse "A.B.C.D:PORT" into addr[4] (wire order) and *port. */
+static int parse_peer(const char *s, unsigned char addr[4], unsigned *port)
+{
+    unsigned v[4], p = 0;
+    const char *c;
+    int i;
+
+    if (!s)
+        return -1;
+    c = strchr(s, ':');
+    if (!c || c == s)
+        return -1;
+    for (i = 0; i < 4; i++) {
+        char *e;
+        long n = strtol(s, &e, 10);
+        if (n < 0 || n > 255)
+            return -1;
+        v[i] = (unsigned)n;
+        s = e;
+        if (i < 3) {
+            if (*s != '.')
+                return -1;
+            s++;
+        }
+    }
+    if (s != c)
+        return -1;
+    {
+        char *e;
+        long n = strtol(c + 1, &e, 10);
+        if (n < 1 || n > 65535 || *e)
+            return -1;
+        p = (unsigned)n;
+    }
+    for (i = 0; i < 4; i++)
+        addr[i] = (unsigned char)v[i];
+    *port = p;
+    return 0;
+}
+
+/* Unit capacity in blocks via SEEK_END on the block device; 0 = unknown. */
+static unsigned long unit_blocks(int fd)
+{
+    off_t end = lseek(fd, 0, SEEK_END);
+    if (end <= 0)
+        return 0;
+    return (unsigned long)end / SP_BLOCK;
+}
+
+static int write_block(int fd, unsigned short block, const unsigned char *body, unsigned n)
+{
+    unsigned off;
+    for (off = 0; off < n; off += SP_BLOCK) {
+        if (lseek(fd, (off_t)(block + off / SP_BLOCK) * SP_BLOCK, SEEK_SET) < 0)
+            return -1;
+        if (write(fd, body + off, SP_BLOCK) != SP_BLOCK)
+            return -1;
+    }
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    struct spflash_session ses;
+    unsigned char peer[4];
+    unsigned peer_port = 0, lport = SP_PORT;
+    int unit = 0, status_only = 0, i, fd = -1, sock = -1, rc = 1;
+    int root_unit;
+
+    for (i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--unit") == 0 && i + 1 < argc)
+            unit = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--peer") == 0 && i + 1 < argc) {
+            if (parse_peer(argv[++i], peer, &peer_port) != 0) {
+                fputs("spflash: --peer must be A.B.C.D:PORT\n", stderr);
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc)
+            lport = (unsigned)atoi(argv[++i]);
+        else if (strcmp(argv[i], "--status") == 0)
+            status_only = 1;
+        else {
+            usage();
+            return 2;
+        }
+    }
+
+    root_unit = detect_root_unit();
+    if (status_only) {
+        printf("spflash: root unit %d (slot 5); writable units 1..8 except root\n",
+               root_unit);
+        if (root_unit < 0)
+            fputs("spflash: root unit undeterminable: all writes refused\n", stderr);
+        return root_unit > 0 ? 0 : 1;
+    }
+    if (!peer_port || !lport) {
+        usage();
+        return 2;
+    }
+    if (!spflash_unit_valid(unit)) {
+        fputs("spflash: --unit must be 1..8\n", stderr);
+        return 2;
+    }
+    /* Refuse before touching the network or the disk. */
+    switch (spflash_guard_write(unit, root_unit)) {
+    case SP_GUARD_ROOT:
+        fprintf(stderr, "spflash: unit %d is the mounted root: refusing to write live /\n", unit);
+        return 1;
+    case SP_GUARD_ROOT_UNKNOWN:
+        fputs("spflash: mounted root unit cannot be determined: refusing (fail closed)\n", stderr);
+        return 1;
+    default:
+        break;
+    }
+
+    {
+        char path[16];
+        strcpy(path, "/dev/s5d0");
+        path[8] = (char)('0' + unit);
+        fd = open(path, O_WRONLY);
+        if (fd < 0) {
+            fprintf(stderr, "spflash: cannot open %s: %s\n", path, strerror(errno));
+            return 1;
+        }
+    }
+    sock = ksock_open(KSOCK_UDP, peer, peer_port, lport);
+    if (sock < 0) {
+        fprintf(stderr, "spflash: ksock_open failed: %s\n", strerror(errno));
+        close(fd);
+        return 1;
+    }
+
+    printf("spflash: unit %d (root %d), listening udp/%u, peer %u.%u.%u.%u:%u\n",
+           unit, root_unit, lport, peer[0], peer[1], peer[2], peer[3], peer_port);
+
+    spflash_session_init(&ses);
+    for (;;) {
+        struct spflash_frame fr;
+        int n = read(sock, rxbuf, sizeof rxbuf), pr, err = 0;
+        unsigned rn = 0;
+
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            fprintf(stderr, "spflash: read: %s\n", strerror(errno));
+            break;
+        }
+        if (n == 0)
+            continue;
+        pr = spflash_parse(rxbuf, (unsigned)n, spflash_check_crc(&ses), &fr);
+        if (pr == -2) {
+            /* damaged frame: answer E_CRC so the host sends it again */
+            rn = spflash_reply_error(0, SP_E_CRC, 0, ses.expected, txbuf, sizeof txbuf);
+        } else if (pr != 0) {
+            continue;               /* not one of ours */
+        } else if (fr.kind == 'S') {
+            /* START must name the --unit the operator chose; anything else
+             * is refused as E_UNIT. spflash_start framed its ACK in txbuf. */
+            int e;
+            if (fr.len != 6 || fr.body[0] != (unsigned char)unit)
+                e = SP_E_UNIT;
+            else
+                e = spflash_start(&ses, fr.body, fr.len, root_unit,
+                                  unit_blocks(fd), 1, txbuf, sizeof txbuf);
+            if (e) {
+                rn = spflash_reply_error(fr.seq, (unsigned char)e, 0,
+                                         ses.expected, txbuf, sizeof txbuf);
+                fprintf(stderr, "spflash: START refused (error %d)\n", e);
+                spflash_session_init(&ses);
+            } else {
+                rn = sp_rd16(txbuf + 6) + SP_OVERHEAD;
+                printf("spflash: unit %d holds %lu blocks; writing %u from block %u\n",
+                       ses.unit, unit_blocks(fd), ses.blocks, ses.first_block);
+            }
+        } else if (fr.kind == 'D') {
+            int verdict = spflash_data(&ses, fr.seq, fr.body, fr.len,
+                                       txbuf, sizeof txbuf, &err);
+            if (verdict == SP_DATA_ACCEPT) {
+                rn = spflash_reply_ack(fr.seq, 0, 0, txbuf, sizeof txbuf);
+                if (write_block(fd, (unsigned short)(ses.first_block + ses.written),
+                                fr.body, fr.len) != 0)
+                    spflash_write_failed(&ses, (unsigned char)errno);
+                else
+                    spflash_wrote(&ses);
+                printf("spflash: %u%%\n", spflash_percent(ses.expected, ses.npkts));
+            } else if (verdict == SP_DATA_DUPLICATE) {
+                rn = spflash_reply_ack(fr.seq, 0, 0, txbuf, sizeof txbuf);
+            } else if (verdict == SP_DATA_SEQ) {
+                rn = sp_rd16(txbuf + 6) + SP_OVERHEAD;
+            } else {
+                rn = spflash_reply_error(fr.seq, (unsigned char)err, ses.sticky_detail,
+                                         ses.expected, txbuf, sizeof txbuf);
+            }
+        } else if (fr.kind == 'F') {
+            int e = spflash_finish(&ses, txbuf, sizeof txbuf);
+            if (e) {
+                rn = spflash_reply_error(fr.seq, (unsigned char)e, ses.sticky_detail,
+                                         ses.expected, txbuf, sizeof txbuf);
+            } else {
+                rn = sp_rd16(txbuf + 6) + SP_OVERHEAD;
+                rc = 0;
+            }
+        }
+        if (rn)
+            (void)write(sock, txbuf, rn);
+        if (rc == 0 && ses.state == SP_ST_DONE)
+            break;
+    }
+    close(sock);
+    close(fd);
+    return rc;
+}

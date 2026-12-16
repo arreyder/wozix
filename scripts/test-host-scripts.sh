@@ -68,6 +68,10 @@ echo "== host-scripts: lsslot core: CRC-16 + switch decode (A2-894) =="
 gcc -std=c99 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L \
     -I apps/maux apps/maux/lsslot_host_test.c -o "$REPO_ROOT/build/lsslot_host_test"
 "$REPO_ROOT/build/lsslot_host_test"
+echo "== host-scripts: spflash core: a2flash framing + root guard (A2-1296) =="
+gcc -std=c99 -Wall -Wextra -Werror -O2 \
+    -I apps/maux apps/maux/spflash_host_test.c -o "$REPO_ROOT/build/spflash_host_test"
+"$REPO_ROOT/build/spflash_host_test"
 echo "== host-scripts: Native IP-over-Serial cores (A2-661) =="
 bash scripts/test-ip-serial-core.sh --stage-only
 echo "== host-scripts: IP-over-Serial tools (A2-663) =="

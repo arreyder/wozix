@@ -1,0 +1,222 @@
+/* Host unit tests for spflash_core.h (A2-1296): pure C, no maux SDK.
+ * Wire vectors are byte-exact against a2flash.py frame()/crc_hqx.
+ *
+ *   gcc -std=c99 -Wall -Wextra -Werror -O2 -I apps/maux spflash_host_test.c
+ */
+#include <stdio.h>
+#include <string.h>
+
+#include "spflash_core.h"
+
+static int checks, fails;
+
+static void check(int cond, const char *what)
+{
+    ++checks;
+    if (cond) {
+        printf("ok: %s\n", what);
+    } else {
+        printf("FAIL: %s\n", what);
+        ++fails;
+    }
+}
+
+static unsigned char buf[SP_FRAME_MAX];
+static unsigned char data[SP_DATA_MAX];
+
+/* a2flash.py: frame('S',0,pack('<BBHH',2,0,0,3)) */
+static const unsigned char vec_s[] = {
+    0x41,0x46,0x53,0x00, 0x00,0x00,0x06,0x00, 0x02,0x00,0x00,0x00,0x03,0x00, 0x58,0x9d
+};
+/* a2flash.py: frame('F',2,b'') */
+static const unsigned char vec_f[] = {
+    0x41,0x46,0x46,0x00, 0x02,0x00,0x00,0x00, 0x6d,0xf6
+};
+/* a2flash.py: frame('A',0,b'\x00\x00\x01\x00\x01') */
+static const unsigned char vec_a[] = {
+    0x41,0x46,0x41,0x00, 0x00,0x00,0x05,0x00, 0x00,0x00,0x01,0x00,0x01, 0xeb,0x23
+};
+
+static void test_crc(void)
+{
+    check(spflash_crc16((const unsigned char *)"", 0) == 0xFFFF, "crc empty = FFFF");
+    check(spflash_crc16((const unsigned char *)"123456789", 9) == 0x29B1,
+          "crc CCITT-FALSE check value 29B1 (crc_hqx)");
+}
+
+static void test_frame_vectors(void)
+{
+    struct spflash_frame fr;
+    unsigned n;
+
+    n = spflash_build('S', 0, vec_s + 8, 6, buf, sizeof buf);
+    check(n == sizeof vec_s && memcmp(buf, vec_s, n) == 0, "build START == a2flash.py frame");
+    n = spflash_build('F', 2, 0, 0, buf, sizeof buf);
+    check(n == sizeof vec_f && memcmp(buf, vec_f, n) == 0, "build FINISH == a2flash.py frame");
+    n = spflash_build('A', 0, vec_a + 8, 5, buf, sizeof buf);
+    check(n == sizeof vec_a && memcmp(buf, vec_a, n) == 0, "build ACK == a2flash.py frame");
+
+    /* full-size DATA frame (1024-byte body) round-trips */
+    memset(data, 0xAA, sizeof data);
+    n = spflash_build('D', 1, data, SP_DATA_MAX, buf, sizeof buf);
+    check(n == SP_FRAME_MAX, "build DATA 1024 frame length");
+    check(spflash_parse(buf, n, 1, &fr) == 0 && fr.kind == 'D' && fr.seq == 1 &&
+              fr.len == SP_DATA_MAX && memcmp(fr.body, data, SP_DATA_MAX) == 0,
+          "parse DATA 1024 round-trip");
+
+    /* damaged CRC is detected; unchecked parse still frames it (NOCRC) */
+    buf[n - 1] ^= 0xFF;
+    check(spflash_parse(buf, n, 1, &fr) == -2, "bad CRC detected");
+    check(spflash_parse(buf, n, 0, &fr) == 0, "NOCRC parse skips CRC");
+    buf[n - 1] ^= 0xFF;
+
+    /* truncation, bad magic, trailing junk are not frames */
+    check(spflash_parse(buf, n - 1, 1, &fr) == -1, "short frame rejected");
+    buf[0] = 'X';
+    check(spflash_parse(buf, n, 1, &fr) == -1, "bad magic rejected");
+    buf[0] = 'A';
+    check(spflash_build('D', 0, data, 10, buf, 5) == 0, "cap too small refused");
+}
+
+static void test_guard(void)
+{
+    check(spflash_unit_valid(1) && spflash_unit_valid(8), "units 1 and 8 valid");
+    check(!spflash_unit_valid(0) && !spflash_unit_valid(9) && !spflash_unit_valid(-1),
+          "units 0, 9, -1 invalid");
+    check(spflash_guard_write(2, 1) == SP_GUARD_OK, "unit 2 beside root 1 allowed");
+    check(spflash_guard_write(8, 1) == SP_GUARD_OK, "unit 8 beside root 1 allowed");
+    check(spflash_guard_write(1, 1) == SP_GUARD_ROOT, "root unit itself refused");
+    check(spflash_guard_write(0, 1) == SP_GUARD_RANGE, "unit 0 refused");
+    check(spflash_guard_write(9, 1) == SP_GUARD_RANGE, "unit 9 refused");
+    check(spflash_guard_write(2, -1) == SP_GUARD_ROOT_UNKNOWN, "unknown root fails closed");
+    check(spflash_guard_write(2, 0) == SP_GUARD_ROOT_UNKNOWN, "root 0 fails closed");
+    check(spflash_guard_write(2, 99) == SP_GUARD_ROOT_UNKNOWN, "root 99 fails closed");
+
+    check(spflash_unit_from_devbyte(0x50) == 1, "devbyte $50 (slot5 drv1) -> unit 1");
+    check(spflash_unit_from_devbyte(0xD0) == 2, "devbyte $D0 (slot5 drv2) -> unit 2");
+    check(spflash_unit_from_devbyte(0x10) == -1, "devbyte slot1 -> unknown");
+    check(spflash_unit_from_devbyte(0) == -1, "devbyte 0 -> unknown");
+}
+
+static void start_body(unsigned char b[6], unsigned unit, unsigned flags,
+                       unsigned first, unsigned blocks)
+{
+    b[0] = (unsigned char)unit;
+    b[1] = (unsigned char)flags;
+    sp_wr16(b + 2, (unsigned short)first);
+    sp_wr16(b + 4, (unsigned short)blocks);
+}
+
+static void test_session(void)
+{
+    struct spflash_session s;
+    struct spflash_frame fr;
+    unsigned char sb[6];
+    int err = 0, v;
+
+    spflash_session_init(&s);
+    start_body(sb, 2, 0, 0, 3);
+    check(spflash_start(&s, sb, 6, 1, 2048, 1, buf, sizeof buf) == 0, "START unit2 root1 ok");
+    check(s.state == SP_ST_DATA && s.npkts == 2 && s.blocks == 3, "START sets npkts=2");
+    /* ACK body: 0, unit_blocks<LE24=2048>, version 1 */
+    check(spflash_parse(buf, sp_rd16(buf + 6) + SP_OVERHEAD, 1, &fr) == 0 &&
+              fr.kind == 'A' && fr.len == 5 && fr.body[1] == 0x00 && fr.body[2] == 0x08 &&
+              fr.body[3] == 0 && fr.body[4] == 1,
+          "START ACK carries unit size + version");
+
+    /* seq 1 first: E_SEQ answer naming expected 0 (host rewind rule) */
+    v = spflash_data(&s, 1, data, 1024, buf, sizeof buf, &err);
+    check(v == SP_DATA_SEQ, "ahead DATA -> SEQ verdict");
+    check(spflash_parse(buf, sp_rd16(buf + 6) + SP_OVERHEAD, 1, &fr) == 0 &&
+              fr.kind == 'E' && fr.body[0] == SP_E_SEQ && sp_rd16(fr.body + 2) == 0,
+          "E_SEQ body names expected 0");
+
+    /* in-order seq 0, 1024 bytes = 2 blocks */
+    v = spflash_data(&s, 0, data, 1024, buf, sizeof buf, &err);
+    check(v == SP_DATA_ACCEPT && spflash_data_blocks(&s) == 2, "DATA seq0 accepted, 2 blocks");
+    spflash_wrote(&s);
+    check(s.written == 2 && s.expected == 1, "wrote advances written/expected");
+
+    /* duplicate seq 0: re-ACK, no rewrite */
+    v = spflash_data(&s, 0, data, 1024, buf, sizeof buf, &err);
+    check(v == SP_DATA_DUPLICATE, "duplicate DATA re-ACKed only");
+
+    /* wrong length for the final lone block */
+    v = spflash_data(&s, 1, data, 1024, buf, sizeof buf, &err);
+    check(v == SP_DATA_ERR && err == SP_E_FRAME, "final block wrong length refused");
+    v = spflash_data(&s, 1, data, 512, buf, sizeof buf, &err);
+    check(v == SP_DATA_ACCEPT && spflash_data_blocks(&s) == 1, "final lone block accepted");
+    spflash_wrote(&s);
+
+    check(spflash_finish(&s, buf, sizeof buf) == 0, "FINISH ok");
+    check(spflash_parse(buf, sp_rd16(buf + 6) + SP_OVERHEAD, 1, &fr) == 0 &&
+              fr.kind == 'A' && fr.len == 3 && sp_rd16(fr.body + 1) == 3,
+          "FINISH ACK reports 3 written");
+    check(spflash_finish(&s, buf, sizeof buf) == 0, "repeated FINISH answered again");
+}
+
+static void test_refusals(void)
+{
+    struct spflash_session s;
+    unsigned char sb[6];
+    int err = 0, v;
+
+    spflash_session_init(&s);
+    start_body(sb, 1, SP_FL_UNIT1, 0, 4);
+    check(spflash_start(&s, sb, 6, 1, 2048, 1, buf, sizeof buf) == SP_E_UNIT,
+          "START on root unit refused even with FL_UNIT1 (no bypass)");
+    check(s.state == SP_ST_IDLE, "refused START leaves session idle");
+
+    start_body(sb, 2, 0, 0, 4);
+    check(spflash_start(&s, sb, 6, -1, 2048, 1, buf, sizeof buf) == SP_E_UNIT,
+          "START with unknown root refused (fail closed)");
+
+    start_body(sb, 0, 0, 0, 4);
+    check(spflash_start(&s, sb, 6, 1, 2048, 1, buf, sizeof buf) == SP_E_UNIT,
+          "START unit 0 refused");
+    start_body(sb, 9, 0, 0, 4);
+    check(spflash_start(&s, sb, 6, 1, 2048, 1, buf, sizeof buf) == SP_E_UNIT,
+          "START unit 9 refused");
+
+    start_body(sb, 2, 0, 0, 4);
+    check(spflash_start(&s, sb, 6, 1, 2048, 0, buf, sizeof buf) == SP_E_PROT,
+          "write-protected unit refused");
+    check(spflash_start(&s, sb, 6, 1, 2, 1, buf, sizeof buf) == SP_E_SIZE,
+          "image larger than unit refused");
+    check(spflash_start(&s, sb, 5, 1, 2048, 1, buf, sizeof buf) == SP_E_FRAME,
+          "short START body refused");
+
+    /* DATA before START, and a held write failure */
+    spflash_session_init(&s);
+    v = spflash_data(&s, 0, data, 1024, buf, sizeof buf, &err);
+    check(v == SP_DATA_ERR && err == SP_E_STATE, "DATA before START refused");
+
+    start_body(sb, 3, 0, 10, 2);
+    check(spflash_start(&s, sb, 6, 1, 2048, 1, buf, sizeof buf) == 0, "START unit3 root1 ok");
+    v = spflash_data(&s, 0, data, 1024, buf, sizeof buf, &err);
+    check(v == SP_DATA_ACCEPT, "DATA accepted before write");
+    spflash_write_failed(&s, 0x2B);
+    v = spflash_data(&s, 1, data, 1024, buf, sizeof buf, &err);
+    check(v == SP_DATA_ERR && err == SP_E_WRITE, "held write failure reported next");
+    check(spflash_finish(&s, buf, sizeof buf) == SP_E_WRITE, "FINISH with held failure -> E_WRITE");
+
+    check(spflash_percent(0, 4) == 0 && spflash_percent(2, 4) == 50 &&
+              spflash_percent(4, 4) == 100 && spflash_percent(0, 0) == 100,
+          "percent math incl. empty image");
+    check(spflash_check_crc(&s) == 1, "CRC required without NOCRC session");
+    start_body(sb, 2, SP_FL_NOCRC, 0, 1);
+    spflash_session_init(&s);
+    check(spflash_start(&s, sb, 6, 1, 2048, 1, buf, sizeof buf) == 0, "START NOCRC ok");
+    check(spflash_check_crc(&s) == 0, "CRC waived under FL_NOCRC");
+}
+
+int main(void)
+{
+    test_crc();
+    test_frame_vectors();
+    test_guard();
+    test_session();
+    test_refusals();
+    printf("spflash: %d checks, %d failures\n", checks, fails);
+    return fails != 0;
+}
