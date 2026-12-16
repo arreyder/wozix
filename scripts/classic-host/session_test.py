@@ -206,7 +206,7 @@ wire.clear()
 mark = 0
 g = start('-1', A2_CMD='09', A2_CTL='1E')
 try:
-    check(expect(b'maux ttya0 -- press Return\r\n'), 'banner despite $09 command')
+    check(expect(b'Wozix ttya0 -- press Return\r\n'), 'banner despite $09 command')
     send(b'\r')
     check(expect(b'msh$ '), 'a prompt after Return')
     os.kill(g.pid, signal.SIGTERM)
