@@ -39,4 +39,5 @@ pub mod dmf;
 pub mod fd_bitmap;
 pub mod dirty_cycle;
 pub mod a2boot_select;
+pub mod svc_inetd_auto;
 pub mod zx02;

@@ -7309,3 +7309,163 @@ fn mutate_ab(c: &AbCase, g: &mut Source) -> AbCase {
 pub fn ab_gen() -> impl ephyra::Gen<Value = AbCase> {
     gen_ab.with_shrink(shrink_ab).with_mutate(mutate_ab).boxed()
 }
+
+// ---- svc_inetd_auto slice (A2-1259) ----
+
+/// Upper bound on cases per `SiaCase`.
+pub const SIA_MAX_INPUTS: usize = 8;
+/// Pool sizes (the texts live in `svc_inetd_auto`; the generator draws
+/// indices, so a case stays small and shrinkable).
+pub const SIA_CONF_POOL: usize = 12;
+pub const SIA_CMDLINE_POOL: usize = 10;
+pub const SIA_ICONF_POOL: usize = 18;
+
+/// One boot case: machine size, chip presence, and the pool indices of
+/// the `/etc/rc.conf`, `/boot/cmdline` and `/etc/inetd.conf` inputs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiaInput {
+    pub banks: u8,
+    pub chip: u8,
+    pub conf: u8,
+    pub cmdline: u8,
+    pub iconf: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiaCase {
+    pub inputs: Vec<SiaInput>,
+}
+
+impl SiaCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= SIA_MAX_INPUTS
+            && self.inputs.iter().all(|i| {
+                i.chip <= 1
+                    && (i.conf as usize) < SIA_CONF_POOL
+                    && (i.cmdline as usize) < SIA_CMDLINE_POOL
+                    && (i.iconf as usize) < SIA_ICONF_POOL
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 5
+    }
+}
+
+fn sia_input(g: &mut Source) -> SiaInput {
+    SiaInput {
+        banks: *g.pick(&[0u8, 1, 2, 4, 4, 7, 7, 8, 8, 8, 16, 64, 128, 255]),
+        chip: g.int(0u8..=1),
+        conf: g.int(0u8..SIA_CONF_POOL as u8),
+        cmdline: g.int(0u8..SIA_CMDLINE_POOL as u8),
+        iconf: g.int(0u8..SIA_ICONF_POOL as u8),
+    }
+}
+
+fn gen_sia(g: &mut Source) -> SiaCase {
+    let mut inputs: Vec<SiaInput> = Vec::new();
+    match g.int(0u32..7) {
+        0 => {
+            // The AUTO corner: one 8-bank chipped machine under every
+            // explicit decision and /boot/cmdline opt-out.
+            for (conf, cmdline) in [(3u8, 0u8), (4, 0), (4, 5), (4, 6), (4, 7), (5, 0), (6, 0), (7, 0)] {
+                inputs.push(SiaInput { banks: 8, chip: 1, conf, cmdline, iconf: 0 });
+            }
+        }
+        1 => {
+            // The bank floor around SIA_AUTO_BANKS, with and without a chip.
+            for banks in [6u8, 7, 8, 9, 16] {
+                inputs.push(SiaInput { banks, chip: 1, conf: 4, cmdline: 0, iconf: 0 });
+            }
+            for banks in [7u8, 8] {
+                inputs.push(SiaInput { banks, chip: 0, conf: 4, cmdline: 0, iconf: 0 });
+            }
+        }
+        2 => {
+            // inetd.conf: valid, high-bit, CR/CRLF and every reject path.
+            for iconf in [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17] {
+                if inputs.len() >= SIA_MAX_INPUTS {
+                    break;
+                }
+                inputs.push(SiaInput { banks: 8, chip: 1, conf: 4, cmdline: 0, iconf });
+            }
+        }
+        3 => {
+            // The boot runlevel axis, with and without an explicit decision.
+            for (conf, cmdline) in [(1u8, 0u8), (1, 3), (2, 0), (2, 5), (3, 0), (3, 4), (4, 1), (4, 8), (4, 9), (10, 0), (11, 0)] {
+                if inputs.len() >= SIA_MAX_INPUTS {
+                    break;
+                }
+                inputs.push(SiaInput { banks: 8, chip: 1, conf, cmdline, iconf: 1 });
+            }
+        }
+        4 => {
+            // A pool sweep at one machine.
+            for conf in 0..SIA_CONF_POOL as u8 {
+                inputs.push(SiaInput { banks: 8, chip: 1, conf, cmdline: (conf as usize % SIA_CMDLINE_POOL) as u8, iconf: 0 });
+            }
+        }
+        5 => {
+            let n = g.int(2usize..=SIA_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(sia_input(g));
+            }
+        }
+        _ => {
+            inputs.push(sia_input(g));
+        }
+    }
+    inputs.truncate(SIA_MAX_INPUTS);
+    SiaCase { inputs }
+}
+
+fn shrink_sia(c: &SiaCase, visitor: &mut dyn FnMut(SiaCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: SiaCase,
+                     visitor: &mut dyn FnMut(SiaCase) -> ControlFlow<()>|
+     -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(SiaCase { inputs }, visitor)?;
+    }
+    // Pull pool indices toward the first entry so a parse failure can
+    // shrink to the smallest config that still shows it.
+    for i in 0..c.inputs.len() {
+        for field in 0..3usize {
+            let mut v = c.clone();
+            let old = v.inputs[i].clone();
+            v.inputs[i] = match field {
+                0 if old.conf != 0 => SiaInput { conf: 0, ..old.clone() },
+                1 if old.cmdline != 0 => SiaInput { cmdline: 0, ..old.clone() },
+                2 if old.iconf != 0 => SiaInput { iconf: 0, ..old.clone() },
+                _ => continue,
+            };
+            try_visit(v, visitor)?;
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_sia(c: &SiaCase, g: &mut Source) -> SiaCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = sia_input(g);
+    } else if m.inputs.len() < SIA_MAX_INPUTS {
+        m.inputs.push(sia_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the svc_inetd_auto slice, shrinker/mutator attached.
+pub fn sia_gen() -> impl ephyra::Gen<Value = SiaCase> {
+    gen_sia.with_shrink(shrink_sia).with_mutate(mutate_sia).boxed()
+}

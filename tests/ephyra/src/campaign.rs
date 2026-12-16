@@ -29,6 +29,7 @@ use crate::case::{
     FdCase, FdOp, fd_gen,
     DcCase, DcOp, dc_gen,
     AbCase, AbInput, ab_gen,
+    SiaCase, SiaInput, sia_gen,
 };
 use crate::guest::{self, CaptureSummary};
 use crate::ticket::FailureRecord;
@@ -1885,6 +1886,7 @@ find_arms! {
     "fd_bitmap" => fd_gen(), FdCase, crate::fd_bitmap::run_fd_clean;
     "dirty_cycle" => dc_gen(), DcCase, crate::dirty_cycle::run_dc_clean;
     "a2boot_select" => ab_gen(), AbCase, crate::a2boot_select::run_ab_clean;
+    "svc_inetd_auto" => sia_gen(), SiaCase, crate::svc_inetd_auto::run_sia_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -2788,6 +2790,117 @@ fn run_ab_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     finish("a2boot_select", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
+fn run_sia_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<SiaCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_svc_inetd_auto", seed, budget), sia_gen(), |case: SiaCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            let mut auto = 0u64;
+            let mut chip = 0u64;
+            let mut floor = 0u64;
+            let mut optout = 0u64;
+            let mut reject = 0u64;
+            for i in &case.inputs {
+                if i.conf == 4 {
+                    auto += 1;
+                }
+                if i.chip != 0 {
+                    chip += 1;
+                }
+                if i.banks >= 8 {
+                    floor += 1;
+                }
+                if matches!(i.cmdline, 5 | 6 | 7) {
+                    optout += 1;
+                }
+                if i.iconf >= 6 {
+                    reject += 1;
+                }
+            }
+            if auto > 0 {
+                a.coverage.insert("auto_conf".into());
+            }
+            if chip > 0 {
+                a.coverage.insert("chip".into());
+            }
+            if floor > 0 {
+                a.coverage.insert("at_or_above_floor".into());
+            }
+            if optout > 0 {
+                a.coverage.insert("noinetd".into());
+            }
+            if reject > 0 {
+                a.coverage.insert("inetd_conf_reject".into());
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::svc_inetd_auto::run_sia(&case, crate::svc_inetd_auto::SiaMut::Clean) {
+                Ok(r) => {
+                    if r.passed {
+                        a.passed += 1
+                    } else {
+                        a.failed += 1
+                    }
+                }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE {
+                s.push(case);
+            }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    // Guaranteed witness for the primary mutation: a 7-bank chipped machine
+    // with ENABLE_INETD=AUTO must NOT auto-start inetd; the lowered bank
+    // floor does.
+    stored.insert(
+        0,
+        SiaCase {
+            inputs: vec![SiaInput { banks: 7, chip: 1, conf: 4, cmdline: 0, iconf: 0 }],
+        },
+    );
+    let modes = [
+        crate::svc_inetd_auto::SiaMut::AutoBankFloor,
+        crate::svc_inetd_auto::SiaMut::AutoOptOut,
+        crate::svc_inetd_auto::SiaMut::AutoExplicitNo,
+        crate::svc_inetd_auto::SiaMut::ArgvNameMarker,
+        crate::svc_inetd_auto::SiaMut::ProbeZero,
+        crate::svc_inetd_auto::SiaMut::CrNotLine,
+        crate::svc_inetd_auto::SiaMut::HighBitMask,
+    ];
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::svc_inetd_auto::run_sia(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::svc_inetd_auto::run_sia(c, crate::svc_inetd_auto::SiaMut::Clean),
+            crate::svc_inetd_auto::run_sia(c, crate::svc_inetd_auto::SiaMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("svc_inetd_auto", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
 fn run_dc_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     let budget = profile().cases(per_seed);
     let acc = Mutex::new(Acc::default());
@@ -3524,7 +3637,7 @@ fn run_campaign_with_force_inner(
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 32] = [
+const SLICES: [(&str, SliceFn); 33] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -3557,6 +3670,7 @@ const SLICES: [(&str, SliceFn); 32] = [
     ("fd_bitmap", run_fd_slice),
     ("dirty_cycle", run_dc_slice),
     ("a2boot_select", run_ab_slice),
+    ("svc_inetd_auto", run_sia_slice),
 ];
 
 // Keep CardState referenced for coverage consumers of copy cases.

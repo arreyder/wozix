@@ -1,4 +1,4 @@
-//! A2-1100: campaign manifest smoke — bounded 2-seed run over all 32
+//! A2-1100: campaign manifest smoke — bounded 2-seed run over all 33
 //! slices must emit a HOST/model manifest with per-slice counts,
 //! coverage classes, mutation-kill and 2x replay status. The full
 //! bounded discovery run (>=150 cases/slice) is the `campaign`
@@ -22,7 +22,7 @@ fn campaign_smoke_manifest_shape() {
     assert!(!m.replay_commands.is_empty());
     assert_eq!(m.ephyra_rev, "d39a4cfd46596fa921cd5526084b44ca78187368");
     assert!(m.seeds.len() >= 2);
-    assert_eq!(m.slices.len(), 32, "all 32 ROCK slices must be present");
+    assert_eq!(m.slices.len(), 33, "all 33 ROCK slices must be present");
     let names: Vec<&str> = m.slices.iter().map(|s| s.slice.as_str()).collect();
     assert_eq!(
         names,
@@ -36,7 +36,9 @@ fn campaign_smoke_manifest_shape() {
      // A2-1236
      "dirty_cycle",
      // A2-1241
-     "a2boot_select"]
+     "a2boot_select",
+     // A2-1259
+     "svc_inetd_auto"]
     );
     for s in &m.slices {
         assert_eq!(s.cases_run, 4, "{}: 2 seeds x 2 cases", s.slice);
@@ -48,7 +50,7 @@ fn campaign_smoke_manifest_shape() {
     let text = serde_json::to_string(&m).expect("manifest serializes");
     let back: serde_json::Value = serde_json::from_str(&text).expect("manifest parses");
     assert_eq!(back["evidence_tier"], "HOST/model+guest-PC");
-    assert_eq!(back["slices"].as_array().map(|a| a.len()), Some(32));
+    assert_eq!(back["slices"].as_array().map(|a| a.len()), Some(33));
     assert!(back["guest_pcs_distinct"].as_u64().unwrap_or(0) > 0);
     assert!(back["guest_comparison"].is_object(), "comparison recorded");
 }
