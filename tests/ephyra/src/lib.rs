@@ -48,4 +48,5 @@ pub mod ping_telnet_guard;
 pub mod ed_dirty_write;
 pub mod getty_ssc_irq;
 pub mod tmpfs_dispatch_ops;
+pub mod telnet_iac_codec;
 pub mod zx02;

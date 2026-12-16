@@ -9021,3 +9021,146 @@ fn mutate_tdo(c: &TdoCase, g: &mut Source) -> TdoCase {
 pub fn tdo_gen() -> impl ephyra::Gen<Value = TdoCase> {
     gen_tdo.with_shrink(shrink_tdo).with_mutate(mutate_tdo).boxed()
 }
+
+// ---- telnet_iac_codec slice (A2-1275) ----
+
+/// Upper bound on cases per `TioCase` (witness bundle needs 6 scenarios).
+pub const TIO_MAX_INPUTS: usize = 8;
+
+/// One telnet IAC scenario. `kind` selects:
+///   0 cr_handling (a engine, b pattern)  1 client_negotiation (b pattern)
+///   2 server_negotiation (b pattern)     3 subnegotiation (a engine, b pattern)
+///   4 random_stream (a engine, b/c/d LCG seed+len)  5 escape_outbound (a engine, b telnet_mode, c pattern)
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TioInput {
+    pub kind: u8,
+    pub a: u8,
+    pub b: u8,
+    pub c: u8,
+    pub d: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TioCase {
+    pub inputs: Vec<TioInput>,
+}
+
+impl TioCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= TIO_MAX_INPUTS
+            && self.inputs.iter().all(|i| {
+                match i.kind {
+                    0 => i.a <= 1 && i.b <= 3 && i.c == 0 && i.d == 0,
+                    1 => i.a <= 1 && i.b <= 3 && i.c == 0 && i.d == 0,
+                    2 => i.a <= 1 && i.b <= 3 && i.c == 0 && i.d == 0,
+                    3 => i.a <= 1 && i.b <= 3 && i.c == 0 && i.d == 0,
+                    4 => i.a <= 1,
+                    5 => i.a <= 1 && i.b <= 1 && i.c <= 2 && i.d == 0,
+                    _ => false,
+                }
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 5
+    }
+}
+
+fn tio_input(g: &mut Source) -> TioInput {
+    let kind = g.int(0u8..=5);
+    match kind {
+        1 => TioInput { kind, a: 0, b: g.int(0u8..=3), c: 0, d: 0 },
+        2 => TioInput { kind, a: 1, b: g.int(0u8..=3), c: 0, d: 0 },
+        4 => TioInput { kind, a: g.int(0u8..=1), b: g.int(0u8..=255), c: g.int(0u8..=255), d: g.int(0u8..=255) },
+        5 => TioInput { kind, a: g.int(0u8..=1), b: g.int(0u8..=1), c: g.int(0u8..=2), d: 0 },
+        _ => TioInput { kind, a: g.int(0u8..=1), b: g.int(0u8..=3), c: 0, d: 0 },
+    }
+}
+
+fn gen_tio(g: &mut Source) -> TioCase {
+    let mut inputs: Vec<TioInput> = Vec::new();
+    match g.int(0u32..5) {
+        0 => {
+            // Mutation witness bundle (one tripwire per mutation).
+            for (kind, a, b, c, d) in [(0u8, 0u8, 0u8, 0u8, 0u8), (1, 0, 0, 0, 0), (2, 0, 0, 0, 0), (3, 0, 0, 0, 0), (0, 1, 0, 0, 0), (5, 1, 1, 0, 0)] {
+                inputs.push(TioInput { kind, a, b, c, d });
+            }
+        }
+        1 => {
+            for (kind, a, b, c, d) in [(0u8, 0u8, 1u8, 0u8, 0u8), (0, 1, 2, 0, 0), (1, 0, 1, 0, 0), (2, 1, 1, 0, 0), (3, 1, 1, 0, 0), (4, 0, 7, 3, 9), (5, 0, 0, 0, 0), (5, 1, 0, 1, 0)] {
+                inputs.push(TioInput { kind, a, b, c, d });
+            }
+        }
+        2 => {
+            inputs = vec![
+                TioInput { kind: 0, a: 1, b: 3, c: 0, d: 0 },
+                TioInput { kind: 1, a: 0, b: 3, c: 0, d: 0 },
+                TioInput { kind: 2, a: 1, b: 3, c: 0, d: 0 },
+                TioInput { kind: 3, a: 0, b: 3, c: 0, d: 0 },
+                TioInput { kind: 4, a: 1, b: 200, c: 100, d: 50 },
+                TioInput { kind: 5, a: 1, b: 1, c: 2, d: 0 },
+            ];
+        }
+        3 => {
+            let n = g.int(2usize..=TIO_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(tio_input(g));
+            }
+        }
+        _ => {
+            inputs.push(tio_input(g));
+        }
+    }
+    inputs.truncate(TIO_MAX_INPUTS);
+    TioCase { inputs }
+}
+
+fn shrink_tio(c: &TioCase, visitor: &mut dyn FnMut(TioCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: TioCase, visitor: &mut dyn FnMut(TioCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(TioCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        for field in 0..4usize {
+            let mut v = c.clone();
+            let old = v.inputs[i].clone();
+            let pulled = match field {
+                0 if old.a != 0 => { v.inputs[i].a = 0; true }
+                1 if old.b != 0 => { v.inputs[i].b = 0; true }
+                2 if old.c != 0 => { v.inputs[i].c = 0; true }
+                3 if old.d != 0 => { v.inputs[i].d = 0; true }
+                _ => false,
+            };
+            if pulled {
+                try_visit(v, visitor)?;
+            }
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_tio(c: &TioCase, g: &mut Source) -> TioCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = tio_input(g);
+    } else if m.inputs.len() < TIO_MAX_INPUTS {
+        m.inputs.push(tio_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the telnet_iac_codec slice, shrinker/mutator attached.
+pub fn tio_gen() -> impl ephyra::Gen<Value = TioCase> {
+    gen_tio.with_shrink(shrink_tio).with_mutate(mutate_tio).boxed()
+}
