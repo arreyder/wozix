@@ -209,6 +209,14 @@ fn amn_mutation_negative_controls() {
     assert!(!m.passed, "mode mutation must fail: {m:?}");
     assert_eq!(m.failure_signature.as_deref(), Some("amn:meta"));
 
+    // FileDropped: a regular file is skipped (the A2-1212 mutation); the
+    // populate oracle names it as a tree divergence.
+    let two = case(vec![file("a", b"aaaa", 0o644), file("b", b"bb", 0o644)]);
+    assert_pass(&two, AmnMut::Clean);
+    let m = run_amn(&two, AmnMut::FileDropped).expect("run");
+    assert!(!m.passed, "dropped-file mutation must fail: {m:?}");
+    assert_eq!(m.failure_signature.as_deref(), Some("amn:tree"), "{m:?}");
+
     // The unpatched source build is comparable to the settled binary.
     assert_pass(&setuid, AmnMut::FreshClean);
 

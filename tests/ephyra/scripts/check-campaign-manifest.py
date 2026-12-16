@@ -37,7 +37,8 @@ def check(path):
                      "net", "ssc", "ramworks", "runlevel", "kstat_mask",
                      "doas", "zx02", "pkg", "perf", "sched", "comp",
                      "nfscp_xdr", "msh_redir", "prodoscp_fatcp", "nfscp", "chime_ay",
-                     "a2minix_populate", "bc_zpage"):
+                     "a2minix_populate", "bc_zpage",
+                     "a2minix_diff"):
         if required not in {s.get("slice") for s in slices}:
             errors.append("slice missing: %s" % required)
 

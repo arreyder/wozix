@@ -1872,6 +1872,7 @@ find_arms! {
     "comp" => comp_gen(), CompCase, crate::comp::run_comp;
     "a2minix_populate" => a2minix_populate_gen(), AmnCase, crate::a2minix_populate::run_amn_clean;
     "bc_zpage" => bcz_gen(), BczCase, crate::bc_zpage::run_bcz_clean;
+    "a2minix_diff" => a2minix_populate_gen(), AmnCase, crate::a2minix_populate::run_amn_diff_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -2574,6 +2575,80 @@ fn run_chime_ay_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     finish("chime_ay", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
+fn run_a2minix_diff_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    // Per-file staging spawns several tool processes per case, so the
+    // slice keeps comp's small cap even at the discovery tier (Ci: 1).
+    let budget = profile().cases(per_seed).min(4);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<AmnCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_a2minix_diff", seed, budget), a2minix_populate_gen(), |case: AmnCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            a.coverage.insert(len_bucket(case.nodes.len() as u64));
+            a.coverage.insert(if case.nodes.iter().any(|n| n.kind == AmnKind::Symlink) { "symlink".into() } else { "no_symlink".into() });
+            a.coverage.insert(if case.dest.is_empty() { "root".into() } else { "dest".into() });
+            a.coverage.insert(if case.uid != 0 { "uid".into() } else { "uid0".into() });
+            match crate::a2minix_populate::run_amn_diff(&case, crate::a2minix_populate::AmnMut::Clean) {
+                Ok(r) => {
+                    if r.passed {
+                        a.passed += 1
+                    } else {
+                        a.failed += 1
+                    }
+                }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE {
+                s.push(case);
+            }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    // The primary mutation (dropped file) needs a file named `a*`; pin one.
+    if !stored.is_empty() {
+        stored[0] = AmnCase {
+            nodes: vec![
+                AmnNode { path: "a".into(), kind: AmnKind::File, data: vec![1, 2, 3, 4], mode: 0o644, link: String::new() },
+                AmnNode { path: "b".into(), kind: AmnKind::File, data: vec![5, 6], mode: 0o644, link: String::new() },
+            ],
+            dest: String::new(),
+            mode_override: None,
+            exec_aux: None,
+            aux: None,
+            uid: 0,
+            mtime: 0,
+        };
+    }
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    for c in &stored {
+        kill.attempts += 1;
+        if let Ok(r) = crate::a2minix_populate::run_amn_diff(c, crate::a2minix_populate::AmnMut::FileDropped) {
+            if !r.passed {
+                kill.killed = true;
+                kill.signature = r.failure_signature.clone();
+                break;
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::a2minix_populate::run_amn_diff(c, crate::a2minix_populate::AmnMut::Clean),
+            crate::a2minix_populate::run_amn_diff(c, crate::a2minix_populate::AmnMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("a2minix_diff", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
 fn run_bcz_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     let budget = profile().cases(per_seed);
     let acc = Mutex::new(Acc::default());
@@ -2869,7 +2944,7 @@ fn run_campaign_with_force_inner(
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 25] = [
+const SLICES: [(&str, SliceFn); 26] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -2895,6 +2970,7 @@ const SLICES: [(&str, SliceFn); 25] = [
     ("chime_ay", run_chime_ay_slice),
     ("a2minix_populate", run_a2minix_populate_slice),
     ("bc_zpage", run_bcz_slice),
+    ("a2minix_diff", run_a2minix_diff_slice),
 ];
 
 // Keep CardState referenced for coverage consumers of copy cases.

@@ -115,6 +115,9 @@ pub enum AmnMut {
     SortDropped,
     /// `hostMode` masks off setuid/setgid/sticky.
     ModeDropped,
+    /// `populate` skips regular files whose name starts with `a` (a
+    /// dropped file: the staged tree and the image diverge).
+    FileDropped,
 }
 
 fn build_dir(mode: AmnMut) -> PathBuf {
@@ -123,6 +126,7 @@ fn build_dir(mode: AmnMut) -> PathBuf {
         AmnMut::FreshClean => "fresh",
         AmnMut::SortDropped => "sort-dropped",
         AmnMut::ModeDropped => "mode-dropped",
+        AmnMut::FileDropped => "file-dropped",
     };
     std::env::temp_dir().join(format!("a2-ephyra-a2minix-{}-{tag}", std::process::id()))
 }
@@ -164,6 +168,19 @@ fn patch_source(text: &str, mode: AmnMut) -> Result<String, String> {
                 ));
             }
             Ok(text.replace(needle, "return uint16(st.Mode & 0o777)"))
+        }
+        AmnMut::FileDropped => {
+            let needle = "\t\tdefault: // 'f'\n";
+            if text.matches(needle).count() != 1 {
+                return Err(format!(
+                    "file-drop mutation site not unique ({} hits)",
+                    text.matches(needle).count()
+                ));
+            }
+            Ok(text.replace(
+                needle,
+                "\t\tdefault: // 'f'\n\t\t\tif strings.HasPrefix(pathBase(n.rel), \"a\") {\n\t\t\t\tcontinue\n\t\t\t}\n",
+            ))
         }
     }
 }
@@ -210,11 +227,13 @@ fn exe(mode: AmnMut) -> Result<&'static PathBuf, String> {
     static FRESH: OnceLock<Result<PathBuf, String>> = OnceLock::new();
     static SORT: OnceLock<Result<PathBuf, String>> = OnceLock::new();
     static MODE: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    static FILE: OnceLock<Result<PathBuf, String>> = OnceLock::new();
     let cell = match mode {
         AmnMut::Clean => &CLEAN,
         AmnMut::FreshClean => &FRESH,
         AmnMut::SortDropped => &SORT,
         AmnMut::ModeDropped => &MODE,
+        AmnMut::FileDropped => &FILE,
     };
     cell.get_or_init(|| match mode {
         AmnMut::Clean => a2minix_bin(),
@@ -836,4 +855,221 @@ pub fn run_amn_raw(case: &AmnCase, mode: AmnMut) -> Result<AmnRawRun, String> {
         sha_before,
         sha_after,
     })
+}
+
+// ---- A2-1212: per-file staging differential (Slice 26 `a2minix_diff`) ----
+//
+// The same host tree is staged two ways: the settled single-pass
+// `populate`, and per-file `mkdir`/`put`/`ln` operations in the same
+// path-sorted order. The two images must describe the same tree -- every
+// path, type, mode, uid/gid and payload -- and `a2minix diff` must report
+// no difference. Both images are staged without `--mtime` (the per-file
+// operations cannot set it), so the tool-level diff is a valid oracle.
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AmnDiffChecks {
+    pub paths_ok: bool,
+    pub meta_ok: bool,
+    pub content_ok: bool,
+    pub diff_ok: bool,
+    pub fsck_ok: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AmnDiffResult {
+    pub checks: AmnDiffChecks,
+    pub passed: bool,
+    pub failure_signature: Option<String>,
+    pub replay_ok: bool,
+    pub batch_sha256: String,
+    pub incremental_sha256: String,
+}
+
+fn run_op(exe: &Path, args: &[String]) -> Result<(), String> {
+    let r = run_tool(exe, args)?;
+    if r.rc != 0 {
+        return Err(format!("{:?}: rc={} stderr={}", args, r.rc, r.stderr));
+    }
+    Ok(())
+}
+
+/// Stage the case per-file, in the same image-path order `populate` sorts
+/// to, with the same effective modes and aux values.
+fn stage_incremental(exe: &Path, image: &Path, host: &Path, case: &AmnCase) -> Result<(), String> {
+    let img = image.display().to_string();
+    if !case.dest.is_empty() {
+        let mut acc = String::new();
+        for part in case.dest.trim_start_matches('/').split('/') {
+            acc.push('/');
+            acc.push_str(part);
+            run_op(exe, &["mkdir".into(), img.clone(), acc.clone(), "--mode".into(), "755".into()])?;
+        }
+    }
+    for n in case.sorted_nodes() {
+        let p = if case.dest.is_empty() {
+            format!("/{}", n.path)
+        } else {
+            format!("{}/{}", case.dest, n.path)
+        };
+        match n.kind {
+            AmnKind::Dir => {
+                run_op(
+                    exe,
+                    &["mkdir".into(), img.clone(), p.clone(), "--mode".into(), format!("{:o}", n.mode)],
+                )?;
+                if case.uid != 0 {
+                    run_op(exe, &["chown".into(), img.clone(), p, case.uid.to_string(), "0".into()])?;
+                }
+            }
+            AmnKind::File => {
+                let f = host.join(&n.path).display().to_string();
+                let mut args = vec![
+                    "put".into(),
+                    img.clone(),
+                    f,
+                    p.clone(),
+                    "--mode".into(),
+                    format!("{:o}", case.file_mode(n)),
+                    "--gid".into(),
+                    case.aux_of(n).to_string(),
+                ];
+                if case.uid != 0 {
+                    args.push("--uid".into());
+                    args.push(case.uid.to_string());
+                }
+                run_op(exe, &args)?;
+            }
+            AmnKind::Symlink => {
+                run_op(exe, &["ln".into(), "-s".into(), img.clone(), n.link.clone(), p.clone()])?;
+                if case.uid != 0 {
+                    run_op(exe, &["chown".into(), img.clone(), p, case.uid.to_string(), "0".into()])?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_tree(path: &Path) -> Result<MinixImage, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    MinixImage::parse(&bytes)
+}
+
+fn tree_kind(mode: u16) -> u16 {
+    mode & 0o170000
+}
+
+/// `populate` flags without `--mtime` (the per-file path cannot set it).
+fn populate_args_no_mtime(image: &Path, root: &Path, case: &AmnCase) -> Vec<String> {
+    let mut args = populate_args(image, root, case);
+    if case.mtime != 0 {
+        let m = case.mtime.to_string();
+        if let Some(pos) = args.iter().rposition(|a| *a == m) {
+            args.remove(pos);
+        }
+        if let Some(pos) = args.iter().rposition(|a| a == "--mtime") {
+            args.remove(pos);
+        }
+    }
+    args
+}
+
+/// One differential: batch image vs per-file image.
+fn diff_once(case: &AmnCase, mode: AmnMut) -> Result<AmnDiffResult, String> {
+    let exe_path = exe(mode)?.clone();
+    let clean = exe(AmnMut::Clean)?.clone();
+    let dir = case_dir("diff");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+    let host = dir.join("host");
+    stage_tree(&host, case, false)?;
+    let batch = dir.join("batch.img");
+    let inc = dir.join("inc.img");
+    mkfs(&batch)?;
+    mkfs(&inc)?;
+    run_op(&exe_path, &populate_args_no_mtime(&batch, &host, case))?;
+    stage_incremental(&exe_path, &inc, &host, case)?;
+
+    let batch_sha = sha256_file(&batch)?;
+    let inc_sha = sha256_file(&inc)?;
+    let (ta, tb) = (read_tree(&batch)?, read_tree(&inc)?);
+    let mut paths_ok = ta.nodes.len() == tb.nodes.len();
+    let mut meta_ok = true;
+    let mut content_ok = true;
+    for (path, a) in &ta.nodes {
+        match tb.nodes.get(path) {
+            Some(b) => {
+                if tree_kind(a.mode) != tree_kind(b.mode) {
+                    paths_ok = false;
+                }
+                if a.mode & 0o7777 != b.mode & 0o7777
+                    || a.uid != b.uid
+                    || a.gid != b.gid
+                    || a.nlinks != b.nlinks
+                {
+                    meta_ok = false;
+                }
+                if tree_kind(a.mode) != 0o040000 && a.size != b.size {
+                    meta_ok = false;
+                }
+                if a.data != b.data {
+                    content_ok = false;
+                }
+            }
+            None => paths_ok = false,
+        }
+    }
+    let diff = run_tool(&clean, &["diff".into(), batch.display().to_string(), inc.display().to_string()])?;
+    let diff_ok = diff.rc == 0;
+    let f1 = run_tool(&clean, &["fsck".into(), batch.display().to_string()])?;
+    let f2 = run_tool(&clean, &["fsck".into(), inc.display().to_string()])?;
+    let fsck_ok =
+        f1.rc == 0 && f2.rc == 0 && f1.stdout.contains("clean") && f2.stdout.contains("clean");
+    let checks = AmnDiffChecks { paths_ok, meta_ok, content_ok, diff_ok, fsck_ok };
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(AmnDiffResult {
+        checks,
+        passed: true,
+        failure_signature: None,
+        replay_ok: false,
+        batch_sha256: batch_sha,
+        incremental_sha256: inc_sha,
+    })
+}
+
+/// The differential run: the checks above plus a second staging whose
+/// batch image must be byte-identical (2x determinism).
+pub fn run_amn_diff(case: &AmnCase, mode: AmnMut) -> Result<AmnDiffResult, String> {
+    if !case.in_support() {
+        return Err("a2minix_diff case out of support".into());
+    }
+    let a = diff_once(case, mode)?;
+    let b = diff_once(case, mode)?;
+    let replay_ok = a.checks == b.checks
+        && a.batch_sha256 == b.batch_sha256
+        && a.incremental_sha256 == b.incremental_sha256;
+    let checks = a.checks.clone();
+    let order: [(&'static str, bool); 6] = [
+        ("paths", checks.paths_ok),
+        ("meta", checks.meta_ok),
+        ("content", checks.content_ok),
+        ("diff", checks.diff_ok),
+        ("fsck", checks.fsck_ok),
+        ("replay", replay_ok),
+    ];
+    let sig = order.iter().find(|(_, ok)| !*ok).map(|(n, _)| format!("adm:{n}"));
+    Ok(AmnDiffResult {
+        checks,
+        passed: sig.is_none(),
+        failure_signature: sig,
+        replay_ok,
+        batch_sha256: a.batch_sha256,
+        incremental_sha256: a.incremental_sha256,
+    })
+}
+
+/// `find_failure` adapter: `mutate = true` selects the dropped-file
+/// mutation (the batch image misses files the per-file image has).
+pub fn run_amn_diff_clean(case: &AmnCase, mutate: bool) -> Result<AmnDiffResult, String> {
+    run_amn_diff(case, if mutate { AmnMut::FileDropped } else { AmnMut::Clean })
 }
