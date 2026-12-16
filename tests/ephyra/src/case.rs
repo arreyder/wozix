@@ -8485,7 +8485,7 @@ fn gen_edw(g: &mut Source) -> EdwCase {
                 (0, 3, 0, 1, 0),
                 (0, 3, 2, 1, 0),
                 (0, 3, 0, 0, 1),
-                (4, 0, 0, 0, 0),
+                (5, 3, 0, 0, 0),
             ] {
                 inputs.push(EdwInput { kind, a, b, c, d });
             }
@@ -12848,4 +12848,170 @@ fn mutate_mle(c: &MleCase, g: &mut Source) -> MleCase {
 /// Generator for the msh_line_edit slice, shrinker/mutator attached.
 pub fn mle_gen() -> impl ephyra::Gen<Value = MleCase> {
     gen_mle.with_shrink(shrink_mle).with_mutate(mutate_mle).boxed()
+}
+
+// ---- userdb_core slice (A2-1339, ROCK-66) ----
+
+/// Upper bound on cases per `UdbCase` (witness bundle needs 13 scenarios).
+pub const UDB_MAX_INPUTS: usize = 13;
+
+/// One userdb_core scenario. `kind` selects:
+///   0 valid name (a name-idx 0..=15)
+///   1 parse scenario (a scenario-idx 0..=7)
+///   2 next uid (a scenario-idx 0..=7)
+///   3 uid used (a scenario-idx 0..=7, b uid-idx 0..=7)
+///   4 find by name (a scenario-idx 0..=7, b find-idx 0..=11)
+///   5 build line (a variant-idx 0..=5)
+///   6 insert line (a scenario-idx 0..=7, b insert-idx 0..=4)
+///   7 remove by name (a scenario-idx 0..=7, b find-idx 0..=11)
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UdbInput {
+    pub kind: u8,
+    pub a: u8,
+    pub b: u8,
+    pub c: u8,
+    pub d: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UdbCase {
+    pub inputs: Vec<UdbInput>,
+}
+
+impl UdbCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= UDB_MAX_INPUTS
+            && self.inputs.iter().all(|i| {
+                match i.kind {
+                    0 => i.a <= 15 && i.b == 0 && i.c == 0 && i.d == 0,
+                    1 => i.a <= 7 && i.b == 0 && i.c == 0 && i.d == 0,
+                    2 => i.a <= 7 && i.b == 0 && i.c == 0 && i.d == 0,
+                    3 => i.a <= 7 && i.b <= 7 && i.c == 0 && i.d == 0,
+                    4 => i.a <= 7 && i.b <= 11 && i.c == 0 && i.d == 0,
+                    5 => i.a <= 5 && i.b == 0 && i.c == 0 && i.d == 0,
+                    6 => i.a <= 7 && i.b <= 4 && i.c == 0 && i.d == 0,
+                    7 => i.a <= 7 && i.b <= 11 && i.c == 0 && i.d == 0,
+                    _ => false,
+                }
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 5
+    }
+}
+
+fn udb_input(g: &mut Source) -> UdbInput {
+    let kind = g.int(0u8..=7);
+    let (a, b) = match kind {
+        0 => (g.int(0u8..=15), 0),
+        1 | 2 => (g.int(0u8..=7), 0),
+        3 => (g.int(0u8..=7), g.int(0u8..=7)),
+        4 | 7 => (g.int(0u8..=7), g.int(0u8..=11)),
+        5 => (g.int(0u8..=5), 0),
+        _ => (g.int(0u8..=7), g.int(0u8..=4)),
+    };
+    UdbInput { kind, a, b, c: 0, d: 0 }
+}
+
+fn udb_witness_inputs() -> Vec<UdbInput> {
+    let raw: [(u8, u8, u8, u8, u8); 13] = [
+        (0, 9, 0, 0, 0),
+        (0, 5, 0, 0, 0),
+        (0, 14, 0, 0, 0),
+        (5, 0, 0, 0, 0),
+        (5, 1, 0, 0, 0),
+        (5, 2, 0, 0, 0),
+        (2, 5, 0, 0, 0),
+        (2, 7, 0, 0, 0),
+        (6, 0, 2, 0, 0),
+        (6, 1, 0, 0, 0),
+        (7, 0, 1, 0, 0),
+        (1, 4, 0, 0, 0),
+        (4, 0, 0, 0, 0),
+    ];
+    raw.iter().map(|&(kind, a, b, c, d)| UdbInput { kind, a, b, c, d }).collect()
+}
+
+fn gen_udb(g: &mut Source) -> UdbCase {
+    let mut inputs: Vec<UdbInput> = Vec::new();
+    match g.int(0u32..5) {
+        0 => inputs = udb_witness_inputs(),
+        1 => {
+            for (kind, a, b) in [(0u8, 0u8, 0u8), (1, 3, 0), (2, 0, 0), (3, 0, 2), (4, 7, 4), (5, 5, 0), (6, 0, 1), (7, 0, 0)] {
+                inputs.push(UdbInput { kind, a, b, c: 0, d: 0 });
+            }
+        }
+        2 => {
+            inputs = vec![
+                UdbInput { kind: 0, a: 10, b: 0, c: 0, d: 0 },
+                UdbInput { kind: 1, a: 5, b: 0, c: 0, d: 0 },
+                UdbInput { kind: 2, a: 6, b: 0, c: 0, d: 0 },
+                UdbInput { kind: 3, a: 5, b: 4, c: 0, d: 0 },
+                UdbInput { kind: 4, a: 3, b: 8, c: 0, d: 0 },
+                UdbInput { kind: 5, a: 3, b: 0, c: 0, d: 0 },
+                UdbInput { kind: 6, a: 2, b: 3, c: 0, d: 0 },
+                UdbInput { kind: 7, a: 7, b: 5, c: 0, d: 0 },
+            ];
+        }
+        3 => {
+            let n = g.int(2usize..=UDB_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(udb_input(g));
+            }
+        }
+        _ => inputs.push(udb_input(g)),
+    }
+    inputs.truncate(UDB_MAX_INPUTS);
+    UdbCase { inputs }
+}
+
+fn shrink_udb(c: &UdbCase, visitor: &mut dyn FnMut(UdbCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: UdbCase, visitor: &mut dyn FnMut(UdbCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(UdbCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        for field in 0..4usize {
+            let mut v = c.clone();
+            let old = v.inputs[i].clone();
+            let pulled = match field {
+                0 if old.a != 0 => { v.inputs[i].a = 0; true }
+                1 if old.b != 0 => { v.inputs[i].b = 0; true }
+                2 if old.c != 0 => { v.inputs[i].c = 0; true }
+                3 if old.d != 0 => { v.inputs[i].d = 0; true }
+                _ => false,
+            };
+            if pulled {
+                try_visit(v, visitor)?;
+            }
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_udb(c: &UdbCase, g: &mut Source) -> UdbCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = udb_input(g);
+    } else if m.inputs.len() < UDB_MAX_INPUTS {
+        m.inputs.push(udb_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the userdb_core slice, shrinker/mutator attached.
+pub fn udb_gen() -> impl ephyra::Gen<Value = UdbCase> {
+    gen_udb.with_shrink(shrink_udb).with_mutate(mutate_udb).boxed()
 }

@@ -51,7 +51,7 @@ CARGO_BUILD_JOBS=6 cargo run -- perfreplay <perfcase.json> [--mutate] # two iden
 CARGO_BUILD_JOBS=6 cargo run -- tinycase <tinycase.json> [--mutate]  # #6 tinyfmt {"v":i32,"h":u16} (A2-1100)
 CARGO_BUILD_JOBS=6 cargo run -- tinyreplay <tinycase.json> [--mutate] # two identical tinyfmt runs or exit 1
 CARGO_BUILD_JOBS=6 cargo run -- campaign [--cases 150] [--smoke] [--seeds 0xA21100,0xA21101] [--out PATH]
-    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 60 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276), rc_conf_parse (A2-1278), httpd_core_parse (A2-1280), telnet_iac_proto (A2-1283), pwdb_pwhash (A2-1285), spflash_core (A2-1300), inetd_telnet_text (A2-1302), bye_unit_handoff (A2-1306), idle_t1_rearm (A2-1309), a2bench_boot (A2-1305), bye_root_handoff (A2-1313), ssc_hold_tx_dirty (A2-1316), a2benchctl_wire (A2-1310), a2boot_auto_select (A2-1325), ksock_udp_reply (A2-1323), ksock_udp_mailbox (A2-1327), a2boot_c010_uname (A2-1331), msh_line_edit (A2-1332)
+    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 61 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276), rc_conf_parse (A2-1278), httpd_core_parse (A2-1280), telnet_iac_proto (A2-1283), pwdb_pwhash (A2-1285), spflash_core (A2-1300), inetd_telnet_text (A2-1302), bye_unit_handoff (A2-1306), idle_t1_rearm (A2-1309), a2bench_boot (A2-1305), bye_root_handoff (A2-1313), ssc_hold_tx_dirty (A2-1316), a2benchctl_wire (A2-1310), a2boot_auto_select (A2-1325), ksock_udp_reply (A2-1323), ksock_udp_mailbox (A2-1327), a2boot_c010_uname (A2-1331), msh_line_edit (A2-1332), userdb_core (A2-1339)
 CARGO_BUILD_JOBS=6 cargo run -- guestcov [--slice copy|bank1] [--cases 24] [--out PATH]  # A2-1135 generator comparison
 tests/ephyra/scripts/run-campaign.sh [--cases 150] [--out PATH]  # same, under the 4 GiB cap
 ```
@@ -1104,6 +1104,33 @@ untouched. Run it under `ulimit -v 4194304`.
   `TabOver120`, `TabTruncated`, `TabZeroTypes`,
   `EdTypePartial`).
 
+## A2-1339 slice (`userdb_core`)
+
+- **`userdb_core` (`src/userdb_core.rs`, ROCK-66)**: the a2-1314
+  (`4c6d20b2`) `/etc/passwd` editing core, exercised by compiling
+  the real `apps/maux/userdb_core.h` (`22f386de…`) on host over a
+  temp copy (`$A2_USERDB_TREE`, sibling `a2-1314` default;
+  `userdb_host_test.c` `904d5659…`, `pwdb.h` `ceef63d6…`,
+  `pwhash.h` `700fbc67…`, and the host `maux.h` shim also pinned).
+  Checks pin user-name shape (1..16 chars,
+  `[a-z_][a-z0-9_-]*`), passwd line parsing with
+  comment/blank/malformed rejection and fixed-field truncation
+  (name/hash/dir/shell caps), leading-digit UID/GID parsing with
+  u32 wrap (`12x9` is 12, `-3` is 0), name/ID lookup,
+  `udb_next_uid` in the 1000..60000 window (0 at the cap),
+  bounded `udb_line` serialization (exact-fit cap accepted,
+  one-short refused, zero renders as `0`), and
+  `udb_insert`/`udb_remove` buffer edits (leading newline when
+  the file lacks one, empty line refused, removed line's newline
+  consumed). Signatures are `udb:name-len`/`udb:name-first`/
+  `udb:name-upper`/`udb:next-cap`/`udb:next-init`/
+  `udb:insert-empty`/`udb:insert-lead-nl`/`udb:line-bound`/
+  `udb:catu-zero`/`udb:remove`/`udb:line-uidgid`/`udb:pin`;
+  eleven mutations kill (`NameLen17`, `NameFirstDigit`,
+  `NameUpperTail`, `NextUidCapSkip`, `NextUidInitOff`,
+  `InsertEmptySkip`, `InsertLeadNlSkip`, `LineBoundOff`,
+  `CatUZeroSkip`, `RemoveKeepNl`, `LineUidGidSwap`).
+
 ## Pin index (artifact SHA-256 prefix -> owning slices)
 
 Shared DUT artifacts pinned by more than one slice. Update this
@@ -1125,3 +1152,8 @@ table in the same commit whenever a slice's pin constants change;
 | `w5100-abi.md` `52df11ce` | `ksock_udp_mailbox` (58) |
 | `sock-abi.md` `16bfbc0a` | `ksock_udp_mailbox` (58) |
 | `msh.c` `3bb6a812` | `msh_line_edit` (60) |
+| `userdb_core.h` `22f386de` | `userdb_core` (61) |
+| `userdb_host_test.c` `904d5659` | `userdb_core` (61) |
+| `pwdb.h` `ceef63d6` | `pwdb_pwhash` (47), `userdb_core` (61) |
+| `pwhash.h` `700fbc67` | `pwdb_pwhash` (47), `userdb_core` (61) |
+| `maux.h` (host test shim) `cfe7d29f` | `userdb_core` (61) |
