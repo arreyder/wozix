@@ -28,6 +28,10 @@ NONADD_SRC = "ed54675014e2df89e6237fbc63290afb0e988219"
 NONADD = "ksock_udp_mailbox"
 ACU_SRC = "8f449a27edb45cfec8a0609291e9ae4a397c48ff"
 ACU = "a2boot_c010_uname"
+# A2-1344 documents its slice section *before* its `## Pin index` table, so a
+# naive extraction embeds a duplicate pin table (A2-1354 regression).
+EMBED_SRC = "3a8ee5f13411daa2fd41806c906199e7c2b8bc8c"
+EMBED = "spflash_direct_root"
 SCRIPT = Path(__file__).resolve().with_name("fold-rock-slice.py")
 REPO = SCRIPT.parents[3]  # tests/ephyra/scripts -> worktree root
 
@@ -183,9 +187,14 @@ def main():
         check("nonadd_import_pair", "    KumCase, kum_gen,\n" in camp)
         check("nonadd_count_55", "const SLICES: [(&str, SliceFn); 55]" in camp
               and '("ksock_udp_mailbox", run_kum_slice)' in camp)
-        check("nonadd_pin_embedded_rows", "pin check: 6 *_SHA constant(s)" in r.stdout
-              and "2 missing from ## Pin index" in r.stdout
+        # The source README also places its slice section before its pin table
+        # (a2-1327), so the hardened helper must not carry the source rows: the
+        # target stays without a pin index and every constant is reported.
+        check("nonadd_pin_not_embedded", "pin check: 6 *_SHA constant(s)" in r.stdout
+              and "6 missing from ## Pin index" in r.stdout
               and "(no source pin row for SOCK_INC_SHA `bdb02176`" in r.stdout, r.stdout[-500:])
+        check("nonadd_no_pin_index_added",
+              (located() / "README.md").read_text(encoding="utf-8").count("## Pin index") == 0)
 
         # negative: a tampered context line must refuse, not mis-apply.
         run(["git", "checkout", "--", "."], cwd=wt)
@@ -247,8 +256,50 @@ def main():
         pi = readme.find("## Pin index")
         check("acu_bullet_before_pinindex", 0 <= bi < pi, "bullet=%d pin=%d" % (bi, pi))
 
+        # 3e. embedded-pin-table source (A2-1344 `spflash_direct_root`): the
+        # source README places its slice section *before* its `## Pin index`,
+        # so a naive extraction embeds the whole pin table and leaves the
+        # folded README with two `## Pin index` headings. The hardened helper
+        # trims the block at the next `## ` and keeps the target's single
+        # authoritative table (A2-1354).
+        run(["git", "reset", "--hard", BASE], cwd=wt)
+        run(["git", "clean", "-fd", "tests/ephyra"], cwd=wt)
+        rd = located() / "README.md"
+        rd.write_text(rd.read_text(encoding="utf-8")
+                      + "\n## Pin index (artifact SHA-256 prefix -> owning slices)\n\n"
+                        "| Artifact | Owning slices |\n|---|---|\n| `x` `deadbeef` | `y` (1) |\n",
+                      encoding="utf-8")
+        run(["git", "add", "tests/ephyra/README.md"], cwd=wt)
+        run(["git", "-c", "user.email=t@t", "-c", "user.name=t",
+             "commit", "-q", "-m", "pin index base"], cwd=wt)
+        r = fold(wt, "--apply", src=EMBED_SRC, slice_name=EMBED)
+        check("embed_apply_exit0", r.returncode == 0, (r.stderr or "")[-300:])
+        for rel in ("src/%s.rs" % EMBED, "tests/%s_slice.rs" % EMBED):
+            want = run(["git", "show", "%s:tests/ephyra/%s" % (EMBED_SRC, rel)]).stdout
+            got = (located() / rel).read_text(encoding="utf-8")
+            check("embed_byte_identical:%s" % rel, want == got)
+        readme = rd.read_text(encoding="utf-8")
+        check("embed_single_pin_index", readme.count("## Pin index") == 1,
+              "headings=%d" % readme.count("## Pin index"))
+        bi = readme.find("## A2-1344 slice (`%s`)" % EMBED)
+        pi = readme.find("## Pin index")
+        check("embed_slice_before_pinindex", 0 <= bi < pi, "slice=%d pin=%d" % (bi, pi))
+        check("embed_no_duplicate_pin_rows",
+              readme.count("| Artifact (short SHA-256) | Owning slices |") == 0
+              and readme.count("| `spflash.c` `dc10753e` |") == 0,
+              "header=%d spflash=%d"
+              % (readme.count("| Artifact (short SHA-256) | Owning slices |"),
+                 readme.count("| `spflash.c` `dc10753e` |")))
+        camp = (located() / "src/campaign.rs").read_text(encoding="utf-8")
+        check("embed_count_55", "const SLICES: [(&str, SliceFn); 55]" in camp
+              and '("spflash_direct_root", run_sdr_slice)' in camp, camp[-200:])
+        st = run(["git", "status", "--porcelain"], cwd=wt).stdout
+        paths = [l[3:] for l in st.splitlines() if l.strip()]
+        check("embed_only_ephyra",
+              bool(paths) and all(p.startswith("tests/ephyra/") for p in paths), str(paths[:5]))
+
         # reset temp tree to base for negative controls
-        run(["git", "checkout", "--", "."], cwd=wt)
+        run(["git", "reset", "--hard", BASE], cwd=wt)
         run(["git", "clean", "-fd", "tests/ephyra"], cwd=wt)
 
         # 4. dirty tree refused on apply.

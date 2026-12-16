@@ -25,8 +25,12 @@ deterministically:
   slice counts bumped N -> N+1;
 * README slice block: a `## ... <slice>` section or, for a sibling
   slice that documents itself as a `- **`<slice>`**` bullet inside
-  an existing section (A2-1331), that bullet block; inserted
-  before an existing `## Pin index` so the pin table stays last;
+  an existing section (A2-1331), that bullet block; a `## ` section
+  is trimmed at the next top-level heading so a source README that
+  places its `## Pin index` after the slice section (A2-1344/A2-1327)
+  never embeds a duplicate pin table; inserted before an existing
+  `## Pin index` so the pin table stays last, and the fold refuses if
+  it would change the number of `## Pin index` headings (A2-1354);
 * pin-index coherence (A2-1346): every `*_SHA`/`*_SHA256` constant
   in the folded `src/<slice>.rs` must be represented by its 8-hex
   prefix in the target `## Pin index`; each missing entry prints a
@@ -429,7 +433,13 @@ def plan_fold(git_root, ephyra, src, slice_name):
     src_readme = show(git_root, full_src, "%s/README.md" % EPHYRA_PREFIX)
     heads = [mm.start() for mm in re.finditer(r"\n## [^\n]*%s" % re.escape(slice_name), src_readme)]
     if heads:
-        section = src_readme[heads[-1]:].strip("\n")
+        # Stop the extracted block at the next top-level `## ` heading. A
+        # source README may place its `## Pin index` table after the slice
+        # section (A2-1344); without this trim the whole tail (including a
+        # duplicate pin table) would be embedded into the folded block.
+        tail = src_readme[heads[-1]:]
+        nxt = re.search(r"\n## ", tail[1:])
+        section = (tail[:1 + nxt.start()] if nxt else tail).strip("\n")
     else:
         # A sibling slice may document itself as a bullet inside an existing
         # `##` section instead of starting its own heading (A2-1331). Extract
@@ -443,11 +453,24 @@ def plan_fold(git_root, ephyra, src, slice_name):
     # Keep an existing pin index last: insert the slice block before it when
     # the target README has one, otherwise append (pre-pin-index targets).
     pin = re.search(r"\n## Pin index[^\n]*\n", readme)
+    pin_headings = len(re.findall(r"(?m)^## Pin index", readme))
     if pin:
-        new_texts["README.md"] = (readme[:pin.start()].rstrip("\n") + "\n\n" + section
-                                   + "\n" + readme[pin.start():])
+        new_readme = (readme[:pin.start()].rstrip("\n") + "\n\n" + section
+                      + "\n" + readme[pin.start():])
     else:
-        new_texts["README.md"] = readme.rstrip("\n") + "\n\n" + section + "\n"
+        new_readme = readme.rstrip("\n") + "\n\n" + section + "\n"
+    # The fold must never add or remove a pin-table heading: the trimmed
+    # source section plus the pre-existing authoritative table leave the
+    # heading count unchanged, so a target that has one retains exactly one
+    # (A2-1354). An embedded duplicate would bump this count.
+    if len(re.findall(r"(?m)^## Pin index", new_readme)) != pin_headings:
+        raise FoldError("fold changed the ## Pin index heading count (%d -> %d); "
+                        "source section likely embeds its own pin table"
+                        % (pin_headings, len(re.findall(r"(?m)^## Pin index", new_readme))))
+    if pin and pin_headings != 1:
+        raise FoldError("target README has %d ## Pin index headings; expected exactly 1"
+                        % pin_headings)
+    new_texts["README.md"] = new_readme
 
     # --- pin-index coherence (A2-1346): every *_SHA constant of the
     # folded slice must appear in the target ## Pin index by its
