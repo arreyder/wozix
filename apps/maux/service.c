@@ -36,6 +36,7 @@
 #include "rc_conf.h"
 
 #ifndef SERVICE_HOST
+#include <ksock.h>
 #include <kstat.h>
 #include "ssc_slot.h"
 #endif
