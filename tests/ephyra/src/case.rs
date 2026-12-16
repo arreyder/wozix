@@ -10649,3 +10649,165 @@ fn mutate_pwp(c: &PwdbCase, g: &mut Source) -> PwdbCase {
 pub fn pwdb_gen() -> impl ephyra::Gen<Value = PwdbCase> {
     gen_pwp.with_shrink(shrink_pwp).with_mutate(mutate_pwp).boxed()
 }
+
+// ---- spflash_core slice (A2-1300, ROCK-51) ----
+
+/// Upper bound on cases per `SpfCase` (witness bundle needs 12 scenarios).
+pub const SPF_MAX_INPUTS: usize = 12;
+
+/// One spflash_core scenario. `kind` selects:
+///   0 crc (a len 0..=20, b seed)  1 build/parse (a kind-idx, b seq-idx,
+///   c len-idx, d corrupt)  2 guard (a target-idx, b root-idx)
+///   3 match volume (a vol-idx, b name1-idx, c name2-idx)
+///   4 start (a unit-idx, b root-idx, c flags-idx, d blocks-idx;
+///   fblk/writable/unit_blocks fixed by a sub-table in the slice)
+///   5 chunk session (a blocks-idx, b mode)  6 full-data session (a mode)
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpfInput {
+    pub kind: u8,
+    pub a: u8,
+    pub b: u8,
+    pub c: u8,
+    pub d: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpfCase {
+    pub inputs: Vec<SpfInput>,
+}
+
+impl SpfCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= SPF_MAX_INPUTS
+            && self.inputs.iter().all(|i| {
+                match i.kind {
+                    0 => i.a <= 20 && i.c == 0 && i.d == 0,
+                    1 => i.a <= 3 && i.b <= 3 && i.c <= 4 && i.d <= 4,
+                    2 => i.a <= 9 && i.b <= 9 && i.c == 0 && i.d == 0,
+                    3 => i.a <= 7 && i.b <= 7 && i.c <= 7 && i.d == 0,
+                    4 => i.a <= 9 && i.b <= 9 && i.c <= 4 && i.d <= 5,
+                    5 => i.a <= 2 && i.b <= 3 && i.c == 0 && i.d == 0,
+                    6 => i.a <= 3 && i.b == 0 && i.c == 0 && i.d == 0,
+                    _ => false,
+                }
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 5
+    }
+}
+
+fn spf_input(g: &mut Source) -> SpfInput {
+    let kind = g.int(0u8..=6);
+    match kind {
+        0 => SpfInput { kind, a: g.int(0u8..=20), b: g.int(0u8..=255), c: 0, d: 0 },
+        1 => SpfInput { kind, a: g.int(0u8..=3), b: g.int(0u8..=3), c: g.int(0u8..=4), d: g.int(0u8..=4) },
+        2 => SpfInput { kind, a: g.int(0u8..=9), b: g.int(0u8..=9), c: 0, d: 0 },
+        3 => SpfInput { kind, a: g.int(0u8..=7), b: g.int(0u8..=7), c: g.int(0u8..=7), d: 0 },
+        4 => SpfInput { kind, a: g.int(0u8..=9), b: g.int(0u8..=9), c: g.int(0u8..=4), d: g.int(0u8..=5) },
+        5 => SpfInput { kind, a: g.int(0u8..=2), b: g.int(0u8..=3), c: 0, d: 0 },
+        _ => SpfInput { kind, a: g.int(0u8..=3), b: 0, c: 0, d: 0 },
+    }
+}
+
+fn spf_witness_inputs() -> Vec<SpfInput> {
+    // One tripwire per mutation family (see spflash_core::SPF_MUTATIONS).
+    let raw: [(u8, u8, u8, u8, u8); 12] = [
+        (0, 5, 3, 0, 0),   // crc pattern
+        (1, 1, 2, 2, 0),   // clean build/parse roundtrip
+        (2, 9, 2, 0, 0),   // guard: target 8 (unit-max boundary)
+        (2, 2, 0, 0, 0),   // guard: root unknown (idx0 -> -1)
+        (2, 2, 2, 0, 0),   // guard: target == root (both unit 1)
+        (3, 2, 1, 0, 0),   // match: lowercase vol vs upper name
+        (3, 3, 1, 0, 0),   // match: prefix must reject
+        (4, 3, 2, 3, 5),   // start: chunked nblk=16384 over cap
+        (5, 1, 1, 0, 0),   // chunk: duplicate re-ACK
+        (5, 1, 0, 0, 0),   // chunk: in-order reassembly
+        (6, 0, 0, 0, 0),   // full DATA in-order + finish
+        (1, 1, 1, 1, 1),   // frame: body corruption -> CRC reject
+    ];
+    raw.iter().map(|&(kind, a, b, c, d)| SpfInput { kind, a, b, c, d }).collect()
+}
+
+fn gen_spf(g: &mut Source) -> SpfCase {
+    let mut inputs: Vec<SpfInput> = Vec::new();
+    match g.int(0u32..5) {
+        0 => inputs = spf_witness_inputs(),
+        1 => {
+            for (kind, a, b, c, d) in [(0u8, 1u8, 9u8, 0u8, 0u8), (1, 0, 0, 0, 0), (2, 3, 1, 0, 0), (3, 2, 2, 0, 0), (4, 2, 1, 0, 1), (5, 0, 0, 0, 0), (5, 2, 2, 0, 0), (6, 1, 0, 0, 0)] {
+                inputs.push(SpfInput { kind, a, b, c, d });
+            }
+        }
+        2 => {
+            inputs = vec![
+                SpfInput { kind: 0, a: 20, b: 255, c: 0, d: 0 },
+                SpfInput { kind: 1, a: 3, b: 3, c: 4, d: 4 },
+                SpfInput { kind: 2, a: 0, b: 9, c: 0, d: 0 },
+                SpfInput { kind: 3, a: 0, b: 1, c: 1, d: 0 },
+                SpfInput { kind: 4, a: 0, b: 1, c: 1, d: 0 },
+                SpfInput { kind: 5, a: 2, b: 3, c: 0, d: 0 },
+                SpfInput { kind: 6, a: 3, b: 0, c: 0, d: 0 },
+            ];
+        }
+        3 => {
+            let n = g.int(2usize..=SPF_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(spf_input(g));
+            }
+        }
+        _ => inputs.push(spf_input(g)),
+    }
+    inputs.truncate(SPF_MAX_INPUTS);
+    SpfCase { inputs }
+}
+
+fn shrink_spf(c: &SpfCase, visitor: &mut dyn FnMut(SpfCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: SpfCase, visitor: &mut dyn FnMut(SpfCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(SpfCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        for field in 0..4usize {
+            let mut v = c.clone();
+            let old = v.inputs[i].clone();
+            let pulled = match field {
+                0 if old.a != 0 => { v.inputs[i].a = 0; true }
+                1 if old.b != 0 => { v.inputs[i].b = 0; true }
+                2 if old.c != 0 => { v.inputs[i].c = 0; true }
+                3 if old.d != 0 => { v.inputs[i].d = 0; true }
+                _ => false,
+            };
+            if pulled {
+                try_visit(v, visitor)?;
+            }
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_spf(c: &SpfCase, g: &mut Source) -> SpfCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = spf_input(g);
+    } else if m.inputs.len() < SPF_MAX_INPUTS {
+        m.inputs.push(spf_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the spflash_core slice, shrinker/mutator attached.
+pub fn spf_gen() -> impl ephyra::Gen<Value = SpfCase> {
+    gen_spf.with_shrink(shrink_spf).with_mutate(mutate_spf).boxed()
+}
