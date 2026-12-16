@@ -8877,3 +8877,147 @@ fn mutate_gir(c: &GirCase, g: &mut Source) -> GirCase {
 pub fn gir_gen() -> impl ephyra::Gen<Value = GirCase> {
     gen_gir.with_shrink(shrink_gir).with_mutate(mutate_gir).boxed()
 }
+
+// ---- tmpfs_dispatch_ops slice (A2-1273) ----
+
+/// Upper bound on cases per `TdoCase` (witness bundle needs 6 scenarios).
+pub const TDO_MAX_INPUTS: usize = 8;
+
+/// One tmpfs dispatch scenario. `kind` selects:
+///   0 basic_rw (a len/seed idx, b overwrite, c sparse gap)
+///   1 truncate_free   2 unlink_rename   3 inode_exhaust
+///   4 page_exhaust    5 stat_dir (a count idx)
+///   6 flat_and_gap (b ro-exec corner)   7 mixed LCG sequence
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TdoInput {
+    pub kind: u8,
+    pub a: u8,
+    pub b: u8,
+    pub c: u8,
+    pub d: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TdoCase {
+    pub inputs: Vec<TdoInput>,
+}
+
+impl TdoCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= TDO_MAX_INPUTS
+            && self.inputs.iter().all(|i| {
+                match i.kind {
+                    0 => i.a <= 4 && i.b <= 1 && i.c <= 1 && i.d == 0,
+                    5 => i.a <= 4 && i.b == 0 && i.c == 0 && i.d == 0,
+                    6 => i.a == 0 && i.b <= 1 && i.c == 0 && i.d == 0,
+                    7 => i.a <= 9 && i.b <= 255 && i.c <= 255 && i.d <= 255,
+                    1 | 2 | 3 | 4 => i.a == 0 && i.b == 0 && i.c == 0 && i.d == 0,
+                    _ => false,
+                }
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 5
+    }
+}
+
+fn tdo_input(g: &mut Source) -> TdoInput {
+    let kind = g.int(0u8..=7);
+    match kind {
+        0 => TdoInput { kind, a: g.int(0u8..=4), b: g.int(0u8..=1), c: g.int(0u8..=1), d: 0 },
+        5 => TdoInput { kind, a: g.int(0u8..=4), b: 0, c: 0, d: 0 },
+        6 => TdoInput { kind, a: 0, b: g.int(0u8..=1), c: 0, d: 0 },
+        7 => TdoInput { kind, a: g.int(0u8..=9), b: g.int(0u8..=255), c: g.int(0u8..=255), d: g.int(0u8..=255) },
+        _ => TdoInput { kind, a: 0, b: 0, c: 0, d: 0 },
+    }
+}
+
+fn gen_tdo(g: &mut Source) -> TdoCase {
+    let mut inputs: Vec<TdoInput> = Vec::new();
+    match g.int(0u32..5) {
+        0 => {
+            // Mutation witness bundle (one tripwire per mutation).
+            for (kind, a, b, c, d) in [(0u8, 1u8, 0u8, 0u8, 0u8), (1, 0, 0, 0, 0), (2, 0, 0, 0, 0), (3, 0, 0, 0, 0), (4, 0, 0, 0, 0), (6, 0, 0, 0, 0)] {
+                inputs.push(TdoInput { kind, a, b, c, d });
+            }
+        }
+        1 => {
+            for (kind, a, b, c, d) in [(0u8, 0u8, 0u8, 0u8, 0u8), (0, 2, 1, 0, 0), (0, 3, 0, 1, 0), (5, 2, 0, 0, 0), (5, 4, 0, 0, 0), (6, 0, 1, 0, 0), (1, 0, 0, 0, 0), (7, 3, 9, 9, 9)] {
+                inputs.push(TdoInput { kind, a, b, c, d });
+            }
+        }
+        2 => {
+            // Deterministic per-kind representatives:
+            inputs = vec![
+                TdoInput { kind: 0, a: 4, b: 1, c: 1, d: 0 },
+                TdoInput { kind: 5, a: 0, b: 0, c: 0, d: 0 },
+                TdoInput { kind: 5, a: 1, b: 0, c: 0, d: 0 },
+                TdoInput { kind: 5, a: 3, b: 0, c: 0, d: 0 },
+                TdoInput { kind: 7, a: 1, b: 2, c: 3, d: 4 },
+                TdoInput { kind: 7, a: 9, b: 200, c: 100, d: 50 },
+            ];
+        }
+        3 => {
+            let n = g.int(2usize..=TDO_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(tdo_input(g));
+            }
+        }
+        _ => {
+            inputs.push(tdo_input(g));
+        }
+    }
+    inputs.truncate(TDO_MAX_INPUTS);
+    TdoCase { inputs }
+}
+
+fn shrink_tdo(c: &TdoCase, visitor: &mut dyn FnMut(TdoCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: TdoCase, visitor: &mut dyn FnMut(TdoCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(TdoCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        for field in 0..4usize {
+            let mut v = c.clone();
+            let old = v.inputs[i].clone();
+            let pulled = match field {
+                0 if old.a != 0 => { v.inputs[i].a = 0; true }
+                1 if old.b != 0 => { v.inputs[i].b = 0; true }
+                2 if old.c != 0 => { v.inputs[i].c = 0; true }
+                3 if old.d != 0 => { v.inputs[i].d = 0; true }
+                _ => false,
+            };
+            if pulled {
+                try_visit(v, visitor)?;
+            }
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_tdo(c: &TdoCase, g: &mut Source) -> TdoCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = tdo_input(g);
+    } else if m.inputs.len() < TDO_MAX_INPUTS {
+        m.inputs.push(tdo_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the tmpfs_dispatch_ops slice, shrinker/mutator attached.
+pub fn tdo_gen() -> impl ephyra::Gen<Value = TdoCase> {
+    gen_tdo.with_shrink(shrink_tdo).with_mutate(mutate_tdo).boxed()
+}

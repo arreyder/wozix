@@ -37,6 +37,7 @@ use crate::case::{
     PtgCase, PtgInput, ptg_gen,
     EdwCase, EdwInput, edw_gen,
     GirCase, GirInput, gir_gen,
+    TdoCase, TdoInput, tdo_gen,
 };
 use crate::guest::{self, CaptureSummary};
 use crate::ticket::FailureRecord;
@@ -1900,6 +1901,7 @@ find_arms! {
     "ping_telnet_guard" => ptg_gen(), PtgCase, crate::ping_telnet_guard::run_ptg_clean;
     "ed_dirty_write" => edw_gen(), EdwCase, crate::ed_dirty_write::run_edw_clean;
     "getty_ssc_irq" => gir_gen(), GirCase, crate::getty_ssc_irq::run_gir_clean;
+    "tmpfs_dispatch_ops" => tdo_gen(), TdoCase, crate::tmpfs_dispatch_ops::run_tdo_clean;
     "getty_service_irq" => gia_gen(), GiaCase, crate::getty_service_irq::run_gia_clean;
 }
 
@@ -3492,6 +3494,64 @@ fn gir_shape_has_force(kind: u8, shape: u8) -> bool {
     pool.get(shape as usize).map(|a| a.contains(&"-F")).unwrap_or(false)
 }
 
+fn run_tdo_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<TdoCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_tmpfs_dispatch_ops", seed, budget), tdo_gen(), |case: TdoCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            if case.inputs.iter().any(|i| i.kind == 0) { a.coverage.insert("basic_rw".into()); }
+            if case.inputs.iter().any(|i| i.kind == 1) { a.coverage.insert("truncate_free".into()); }
+            if case.inputs.iter().any(|i| i.kind == 2) { a.coverage.insert("unlink_rename".into()); }
+            if case.inputs.iter().any(|i| i.kind == 3) { a.coverage.insert("inode_exhaust".into()); }
+            if case.inputs.iter().any(|i| i.kind == 4) { a.coverage.insert("page_exhaust".into()); }
+            if case.inputs.iter().any(|i| i.kind == 5) { a.coverage.insert("stat_dir".into()); }
+            if case.inputs.iter().any(|i| i.kind == 6) { a.coverage.insert("flat_and_gap".into()); }
+            if case.inputs.iter().any(|i| i.kind == 7) { a.coverage.insert("mixed".into()); }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::tmpfs_dispatch_ops::run_tdo(&case, crate::tmpfs_dispatch_ops::TdoMut::Clean) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::tmpfs_dispatch_ops::tdo_witness_case());
+    let modes = crate::tmpfs_dispatch_ops::TDO_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::tmpfs_dispatch_ops::run_tdo(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::tmpfs_dispatch_ops::run_tdo(c, crate::tmpfs_dispatch_ops::TdoMut::Clean),
+            crate::tmpfs_dispatch_ops::run_tdo(c, crate::tmpfs_dispatch_ops::TdoMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("tmpfs_dispatch_ops", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
 
 fn run_gia_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     let budget = profile().cases(per_seed);
@@ -4420,7 +4480,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 40] = [
+const SLICES: [(&str, SliceFn); 41] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4460,6 +4520,7 @@ const SLICES: [(&str, SliceFn); 40] = [
     ("ping_telnet_guard", run_ptg_slice),
     ("ed_dirty_write", run_edw_slice),
     ("getty_ssc_irq", run_gir_slice),
+    ("tmpfs_dispatch_ops", run_tdo_slice),
     ("cb_pool_geom", run_cb_slice),
 ];
 

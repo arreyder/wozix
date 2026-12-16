@@ -51,7 +51,7 @@ CARGO_BUILD_JOBS=6 cargo run -- perfreplay <perfcase.json> [--mutate] # two iden
 CARGO_BUILD_JOBS=6 cargo run -- tinycase <tinycase.json> [--mutate]  # #6 tinyfmt {"v":i32,"h":u16} (A2-1100)
 CARGO_BUILD_JOBS=6 cargo run -- tinyreplay <tinycase.json> [--mutate] # two identical tinyfmt runs or exit 1
 CARGO_BUILD_JOBS=6 cargo run -- campaign [--cases 150] [--smoke] [--seeds 0xA21100,0xA21101] [--out PATH]
-    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 40 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271)
+    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 41 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273)
 CARGO_BUILD_JOBS=6 cargo run -- guestcov [--slice copy|bank1] [--cases 24] [--out PATH]  # A2-1135 generator comparison
 tests/ephyra/scripts/run-campaign.sh [--cases 150] [--out PATH]  # same, under the 4 GiB cap
 ```
@@ -638,6 +638,24 @@ untouched. Run it under `ulimit -v 4194304`.
   `GettyBitsGuard`, `GettyBaudDefault`, `GettySlotPresent`,
   `SttyGateNoForce`, `SttyGateIgnoreHolder`, `SttyWriteSwap`,
   `SttyConsoleAlways`, `HolderDropPpp`, `HolderSelf`, `HolderUnused`).
+
+
+## A2-1273 slice (`tmpfs_dispatch_ops`)
+
+- **`tmpfs_dispatch_ops` (`src/tmpfs_dispatch_ops.rs`, ROCK-41)**: the
+  production Bank-58 flat tmpfs (`os/maux/direct/tmpfs/dispatch.c` +
+  `pages.inc`, pinned read-only a2-1258/a2-1263) host-compiled
+  unchanged and driven over a line op protocol (create/open/write/
+  read/seek/truncate/unlink/rename/stat/close) against an independent
+  Rust reference model of the 32-entry inode table, the 137-page
+  pool/free-list accounting, and byte contents. Pins byte-exact
+  page-crossing I/O, zero-filled sparse/truncate growth, no-leak page
+  accounting on shrink/truncate/unlink/rename-replace, inode
+  exhaustion (FULL) and page-pool exhaustion (FULL) without
+  corruption, EOF clamping, the flat namespace (no mkdir/rmdir; only
+  the synthetic `/tmp` and `/var/run` roots are directories), 8-handle
+  ENFILE, and synthetic directory-block reads. Fail-closed source pin
+  via `tdo_pins()` (`$A2_TMPFS_TREE`, sibling a2-1258/a2-1263).
   SSC and refuses while netd is resolved on, `YES` drops only the bank
   condition) driven through `cmd_boot` (getty is machine-gated, not
   runlevel-gated); the `ssc_net_holder()` pgrep-style process scan whose
