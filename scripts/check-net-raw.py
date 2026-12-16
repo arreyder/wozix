@@ -137,7 +137,10 @@ def main():
             received = []
 
             def visit():
-                deadline = time.monotonic() + 90
+                # A2-1255: the read timeout must cover the whole guest boot
+                # (inetd chip probe + getty autostart on the unified card
+                # reach gopherd later than either track alone did).
+                deadline = time.monotonic() + 180
                 while time.monotonic() < deadline:
                     try:
                         conn = socket.create_connection(('127.0.0.1', gp), timeout=2)
@@ -145,7 +148,7 @@ def main():
                         time.sleep(0.1)
                         continue
                     with conn:
-                        conn.settimeout(30)
+                        conn.settimeout(240)
                         start = time.monotonic()
                         conn.sendall(b'/body\r\n')
                         with conn.makefile('rb') as stream:
