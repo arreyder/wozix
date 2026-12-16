@@ -34,4 +34,5 @@ pub mod sched;
 pub mod ticket;
 pub mod vfs;
 pub mod waitcore;
+pub mod httpd_guestbook;
 pub mod zx02;

@@ -38,7 +38,8 @@ def check(path):
                      "doas", "zx02", "pkg", "perf", "sched", "comp",
                      "nfscp_xdr", "msh_redir", "prodoscp_fatcp", "nfscp", "chime_ay",
                      "a2minix_populate", "bc_zpage",
-                     "a2minix_diff", "waitcore_childcount"):
+                     "a2minix_diff", "waitcore_childcount",
+                     "httpd_guestbook"):
         if required not in {s.get("slice") for s in slices}:
             errors.append("slice missing: %s" % required)
 

@@ -24,6 +24,7 @@ use crate::case::{
     AmnCase, AmnKind, AmnNode, a2minix_populate_gen,
     BczCase, bcz_gen,
     WccCase, wcc_gen,
+    HttpdCase, HttpdOp, httpd_gen, HGB_SNAP,
 };
 use crate::guest::{self, CaptureSummary};
 use crate::ticket::FailureRecord;
@@ -1875,6 +1876,7 @@ find_arms! {
     "bc_zpage" => bcz_gen(), BczCase, crate::bc_zpage::run_bcz_clean;
     "a2minix_diff" => a2minix_populate_gen(), AmnCase, crate::a2minix_populate::run_amn_diff_clean;
     "waitcore_childcount" => wcc_gen(), WccCase, crate::waitcore::run_wcc_clean;
+    "httpd_guestbook" => httpd_gen(), HttpdCase, crate::httpd_guestbook::run_httpd_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -2577,6 +2579,108 @@ fn run_chime_ay_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     finish("chime_ay", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
+fn httpd_op_tag(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"GET") {
+        "get"
+    } else if bytes.starts_with(b"POST") {
+        "post"
+    } else if bytes.starts_with(b"HEAD") {
+        "head"
+    } else {
+        "other"
+    }
+}
+
+fn run_httpd_guestbook_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<HttpdCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_httpd_guestbook", seed, budget), httpd_gen(), |case: HttpdCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            for op in &case.ops {
+                match op {
+                    HttpdOp::Request { bytes } => {
+                        a.coverage.insert(httpd_op_tag(bytes).into());
+                        a.coverage.insert(format!("req_{}", len_bucket(bytes.len() as u64)));
+                    }
+                    HttpdOp::Tick { .. } => {
+                        a.coverage.insert("tick".into());
+                    }
+                    HttpdOp::Seed { bytes } => {
+                        a.coverage.insert("seed".into());
+                        a.coverage.insert(format!("seed_{}", len_bucket(bytes.len() as u64)));
+                    }
+                }
+            }
+            match crate::httpd_guestbook::run_httpd(&case, crate::httpd_guestbook::HgbMut::Clean) {
+                Ok(r) => {
+                    if r.passed {
+                        a.passed += 1
+                    } else {
+                        a.failed += 1
+                    }
+                }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE {
+                s.push(case);
+            }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    // Guaranteed witness for the primary mutation: a rendered entry with
+    // a raw metacharacter is enough for the escaping switch to matter.
+    stored.insert(
+        0,
+        HttpdCase {
+            ticks0: 0,
+            snap: [0; HGB_SNAP],
+            seed: b"<script>x</script>\n".to_vec(),
+            ops: vec![HttpdOp::Request {
+                bytes: b"GET /guestbook HTTP/1.0\r\n\r\n".to_vec(),
+            }],
+        },
+    );
+    let modes = [
+        crate::httpd_guestbook::HgbMut::DropEscape,
+        crate::httpd_guestbook::HgbMut::TruncateOverlong,
+        crate::httpd_guestbook::HgbMut::NoRate,
+        crate::httpd_guestbook::HgbMut::NoTraversal,
+        crate::httpd_guestbook::HgbMut::AppendNoCap,
+    ];
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::httpd_guestbook::run_httpd(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::httpd_guestbook::run_httpd(c, crate::httpd_guestbook::HgbMut::Clean),
+            crate::httpd_guestbook::run_httpd(c, crate::httpd_guestbook::HgbMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("httpd_guestbook", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
 fn run_wcc_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     let budget = profile().cases(per_seed);
     let acc = Mutex::new(Acc::default());
@@ -3021,7 +3125,7 @@ fn run_campaign_with_force_inner(
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 27] = [
+const SLICES: [(&str, SliceFn); 28] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -3049,6 +3153,7 @@ const SLICES: [(&str, SliceFn); 27] = [
     ("bc_zpage", run_bcz_slice),
     ("a2minix_diff", run_a2minix_diff_slice),
     ("waitcore_childcount", run_wcc_slice),
+    ("httpd_guestbook", run_httpd_guestbook_slice),
 ];
 
 // Keep CardState referenced for coverage consumers of copy cases.

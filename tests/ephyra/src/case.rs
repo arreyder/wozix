@@ -5833,3 +5833,494 @@ fn mutate_wcc(c: &WccCase, g: &mut Source) -> WccCase {
 pub fn wcc_gen() -> impl ephyra::Gen<Value = WccCase> {
     gen_wcc.with_shrink(shrink_wcc).with_mutate(mutate_wcc).boxed()
 }
+
+// ---- httpd_guestbook slice (A2-1220) ----
+
+/// Upper bound on scripted operations per case.
+pub const HGB_MAX_OPS: usize = 40;
+/// Upper bound on one whole HTTP request (head + body).
+pub const HGB_MAX_REQUEST: usize = 1700;
+/// Upper bound on a planted guestbook file.
+pub const HGB_MAX_SEED: usize = 1800;
+/// Number of scenario counters for the /status and /metrics pages.
+pub const HGB_SNAP: usize = 12;
+
+/// One operation of an httpd_guestbook script.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HttpdOp {
+    /// One whole HTTP request, byte for byte.
+    Request { bytes: Vec<u8> },
+    /// Advance the wall clock (the 60 Hz tick count).
+    Tick { ticks: u32 },
+    /// Plant the mock guestbook file (arbitrary bytes).
+    Seed { bytes: Vec<u8> },
+}
+
+/// A scripted HTTP session against the pinned `httpd_core.h`: a mock
+/// guestbook file, a tick clock for the rate window, and the /status
+/// counters. The reference model replays the same script.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpdCase {
+    pub ticks0: u32,
+    /// banks_total, banks_free, syscalls, switches, mli_reads,
+    /// mli_writes, pipe_reads, pipe_writes, procs, serial_overruns,
+    /// tmpfs_dirs, tmpfs_bytes. The `ticks0` clock is separate and is
+    /// also what `snapshot().ticks` renders.
+    pub snap: [u64; HGB_SNAP],
+    pub seed: Vec<u8>,
+    pub ops: Vec<HttpdOp>,
+}
+
+impl HttpdCase {
+    pub fn in_support(&self) -> bool {
+        self.ops.len() <= HGB_MAX_OPS
+            && self.seed.len() <= HGB_MAX_SEED
+            && self.ops.iter().all(|op| match op {
+                HttpdOp::Request { bytes } => bytes.len() <= HGB_MAX_REQUEST,
+                HttpdOp::Tick { .. } => true,
+                HttpdOp::Seed { bytes } => bytes.len() <= HGB_MAX_SEED,
+            })
+    }
+    pub fn size(&self) -> u64 {
+        let mut w = self.seed.len() as u64 / 32;
+        for op in &self.ops {
+            w += match op {
+                HttpdOp::Request { bytes } => 100 + bytes.len() as u64 / 16,
+                HttpdOp::Tick { .. } => 2,
+                HttpdOp::Seed { bytes } => 20 + bytes.len() as u64 / 32,
+            };
+        }
+        w
+    }
+}
+
+/// Byte pools for hostile form values: printable, metacharacters,
+/// controls, high bytes, and percent escapes.
+const HGB_POOL: &[u8] = b"aZ09 +-_.~%&=%<>&\"'\\;:/?#[]@!$()*,";
+const HGB_CTRL: &[u8] = &[0x00, 0x01, 0x09, 0x0a, 0x0d, 0x1f, 0x7f, 0x80, 0xff];
+
+fn hgb_bytes(g: &mut Source, n: usize, hostile: bool) -> Vec<u8> {
+    let mut v = Vec::with_capacity(n);
+    for _ in 0..n {
+        if hostile && g.int(0u32..10) == 0 {
+            v.push(*g.pick(HGB_CTRL));
+        } else {
+            v.push(*g.pick(HGB_POOL));
+        }
+    }
+    v
+}
+
+/// One form value, percent-encoded as a browser would (some bytes
+/// verbatim, some as `%XX`, spaces as `+` or `%20`).
+fn hgb_value(g: &mut Source, n: usize, hostile: bool) -> Vec<u8> {
+    let raw = hgb_bytes(g, n, hostile);
+    let mut v = Vec::with_capacity(n * 3);
+    for b in raw {
+        match g.int(0u32..10) {
+            0..=3 => v.push(b),
+            4..=6 => v.extend_from_slice(format!("%{:02X}", b).as_bytes()),
+            7 if b == b' ' => v.push(b'+'),
+            8 => {
+                if b == b'<' {
+                    v.extend_from_slice(b"%3c");
+                } else {
+                    v.push(b);
+                }
+            }
+            _ => v.push(b),
+        }
+    }
+    v
+}
+
+fn hgb_req(method: &str, target: &str, version: &str, headers: &[(String, String)], body: &[u8]) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.extend_from_slice(method.as_bytes());
+    v.push(b' ');
+    v.extend_from_slice(target.as_bytes());
+    v.push(b' ');
+    v.extend_from_slice(version.as_bytes());
+    v.extend_from_slice(b"\r\n");
+    for (k, val) in headers {
+        v.extend_from_slice(k.as_bytes());
+        v.extend_from_slice(b": ");
+        v.extend_from_slice(val.as_bytes());
+        v.extend_from_slice(b"\r\n");
+    }
+    v.extend_from_slice(b"\r\n");
+    v.extend_from_slice(body);
+    v
+}
+
+fn hgb_post_headers(g: &mut Source, body: &[u8]) -> Vec<(String, String)> {
+    let mut h = Vec::new();
+    match g.int(0u32..10) {
+        0 => {} // no Content-Length
+        1 => { // wrong length
+            let l = g.int(0u32..(body.len() as u32 + 8));
+            h.push(("Content-Length".into(), l.to_string()));
+        }
+        2 => h.push(("Content-Length".into(), "junk".into())),
+        3 => h.push(("Content-Length".into(), "99999999999".into())),
+        _ => h.push(("Content-Length".into(), body.len().to_string())),
+    }
+    match g.int(0u32..10) {
+        0 => {}
+        1 => h.push(("Content-Type".into(), "text/plain".into())),
+        2 => h.push(("Content-Type".into(), "application/x-www-form-urlencoded; charset=utf-8".into())),
+        _ => h.push(("Content-Type".into(), "application/x-www-form-urlencoded".into())),
+    }
+    if g.int(0u32..4) == 0 {
+        let k = if g.int(0u32..2) == 0 { "X-Junk" } else { "x-junk" };
+        h.push((k.into(), "junk".into()));
+    }
+    h
+}
+
+fn hgb_form(g: &mut Source, name: &[u8], msg: &[u8]) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.extend_from_slice(b"name=");
+    v.extend_from_slice(name);
+    v.extend_from_slice(b"&message=");
+    v.extend_from_slice(msg);
+    v
+}
+
+fn hgb_line(g: &mut Source, n: usize, hostile: bool) -> Vec<u8> {
+    let mut v = hgb_bytes(g, n, hostile);
+    // keep some lines plausible entries; the hostile pool already
+    // contains the metacharacters that matter
+    if g.int(0u32..3) == 0 {
+        v.extend_from_slice(b"tail");
+    }
+    v.push(b'\n');
+    v
+}
+
+fn gen_httpd(g: &mut Source) -> HttpdCase {
+    let mut snap = [0u64; HGB_SNAP];
+    for s in snap.iter_mut() {
+        *s = match g.int(0u32..8) {
+            0 => 0,
+            1 => 1,
+            2 => g.int(0u64..10),
+            3 => g.int(0u64..1000),
+            4 => g.int(0u64..1_000_000),
+            5 => g.int(0u64..=u32::MAX as u64),
+            6 => u64::MAX - g.int(0u64..3),
+            _ => g.int(0u64..=u32::MAX as u64),
+        };
+    }
+    let ticks0 = g.int(0u32..1_000_000);
+    let mut seed: Vec<u8> = match g.int(0u32..4) {
+        0 => Vec::new(),
+        1 => { let n = g.int(1usize..40); hgb_line(g, n, true) }
+        2 => {
+            let mut v = Vec::new();
+            for _ in 0..g.int(1usize..8) {
+                let n = g.int(1usize..60); v.extend(hgb_line(g, n, true));
+            }
+            v
+        }
+        _ => { let n = g.int(0usize..200); hgb_bytes(g, n, true) }
+    };
+    let mut ops: Vec<HttpdOp> = Vec::new();
+    match g.int(0u32..9) {
+        0 => {
+            // GET /guestbook and /status with a hostile book.
+            seed = {
+                let mut v = Vec::new();
+                for _ in 0..g.int(1usize..10) {
+                    let n = g.int(1usize..80); v.extend(hgb_line(g, n, true));
+                }
+                v
+            };
+            ops.push(HttpdOp::Seed { bytes: seed.clone() });
+            ops.push(HttpdOp::Request { bytes: hgb_req("GET", "/guestbook", "HTTP/1.0", &[], &[]) });
+            ops.push(HttpdOp::Request { bytes: hgb_req("GET", "/status", "HTTP/1.1", &[], &[]) });
+            ops.push(HttpdOp::Request { bytes: hgb_req("GET", "/", "HTTP/1.0", &[], &[]) });
+            ops.push(HttpdOp::Request { bytes: hgb_req("HEAD", "/guestbook", "HTTP/1.0", &[], &[]) });
+            ops.push(HttpdOp::Request { bytes: hgb_req("GET", "/metrics", "HTTP/1.0", &[], &[]) });
+        }
+        1 => {
+            // A well-formed post with hostile encodings, then a GET.
+            let n = g.int(1usize..26); let name = hgb_value(g, n, true);
+            let m = g.int(1usize..66); let msg = hgb_value(g, m, true);
+            let body = hgb_form(g, &name, &msg);
+            let h = hgb_post_headers(g, &body);
+            ops.push(HttpdOp::Seed { bytes: seed.clone() });
+            ops.push(HttpdOp::Request { bytes: hgb_req("POST", "/guestbook", "HTTP/1.0", &h, &body) });
+            ops.push(HttpdOp::Request { bytes: hgb_req("GET", "/guestbook", "HTTP/1.0", &[], &[]) });
+        }
+        2 => {
+            // Malformed decoding shapes.
+            let bodies: &[&[u8]] = &[
+                b"name=&message=x",
+                b"name=x&message=",
+                b"name=x",
+                b"message=x",
+                b"name=x&message=y&name=z",
+                b"name=x&message=y&message=z",
+                b"name=x&x=y&message=z",
+                b"name=x&message=%",
+                b"name=x&message=%4",
+                b"name=x&message=%41%",
+                b"name=x&message=y%ZZ",
+                b"name=x&message=y&",
+                b"name=x=1&message=y",
+                b"namelong=x&message=y",
+                b"name=x&message=y&extra=",
+                b"",
+            ];
+            let b = bodies[g.int(0usize..bodies.len())];
+            let h = vec![
+                ("Content-Length".to_string(), b.len().to_string()),
+                ("Content-Type".to_string(), "application/x-www-form-urlencoded".to_string()),
+            ];
+            ops.push(HttpdOp::Request { bytes: hgb_req("POST", "/guestbook", "HTTP/1.0", &h, b) });
+        }
+        3 => {
+            // Caps: near-full book, boundary sizes, oversized body.
+            let target = g.int(1760usize..=HGB_MAX_SEED);
+            seed = hgb_line(g, target.saturating_sub(1), true);
+            if seed.len() > HGB_MAX_SEED {
+                seed.truncate(HGB_MAX_SEED);
+            }
+            ops.push(HttpdOp::Seed { bytes: seed.clone() });
+            let n = *g.pick(&[23usize, 24, 25, 63, 64, 65, 100]);
+            let name = hgb_value(g, n.min(24), true);
+            let msg = hgb_value(g, n, true);
+            let body = hgb_form(g, &name, &msg);
+            let h = vec![
+                ("Content-Length".to_string(), body.len().to_string()),
+                ("Content-Type".to_string(), "application/x-www-form-urlencoded".to_string()),
+            ];
+            ops.push(HttpdOp::Request { bytes: hgb_req("POST", "/guestbook", "HTTP/1.0", &h, &body) });
+            // An oversized body (> 512) is refused before decode.
+            let big = hgb_value(g, 600, false);
+            let body = hgb_form(g, b"a", &big);
+            let h = vec![
+                ("Content-Length".to_string(), body.len().to_string()),
+                ("Content-Type".to_string(), "application/x-www-form-urlencoded".to_string()),
+            ];
+            ops.push(HttpdOp::Request { bytes: hgb_req("POST", "/guestbook", "HTTP/1.0", &h, &body) });
+        }
+        4 => {
+            // Route, parse and header hostility.
+            let paths = ["/..", "/a/../b", "/../etc/passwd", "/nope", "/guestbook?x=1", "//", "/status%20x"];
+            let p = paths[g.int(0usize..paths.len())];
+            let m = *g.pick(&["GET", "PUT", "post", "PATCH", "HEAD", "GETX"]);
+            let ver = *g.pick(&["HTTP/1.0", "HTTP/1.1", "HTTP/1", "HTTP/x.y", "junk"]);
+            ops.push(HttpdOp::Request { bytes: hgb_req(m, p, ver, &[], &[]) });
+            ops.push(HttpdOp::Request { bytes: hgb_req("POST", "/status", "HTTP/1.0", &[], b"name=a&message=b") });
+            ops.push(HttpdOp::Request { bytes: hgb_req("POST", "/guestbook", "HTTP/1.0", &[("Content-Length".into(), "4".into())], b"name=a&message=b") });
+        }
+        5 => {
+            // Rate window: several posts, some after a tick.
+            let post = |g: &mut Source| {
+                let n = g.int(1usize..10); let name = hgb_value(g, n, false);
+                let m = g.int(1usize..30); let msg = hgb_value(g, m, false);
+                let body = hgb_form(g, &name, &msg);
+                hgb_req(
+                    "POST",
+                    "/guestbook",
+                    "HTTP/1.0",
+                    &[
+                        ("Content-Length".to_string(), body.len().to_string()),
+                        ("Content-Type".to_string(), "application/x-www-form-urlencoded".to_string()),
+                    ],
+                    &body,
+                )
+            };
+            for _ in 0..g.int(5usize..10) {
+                ops.push(HttpdOp::Request { bytes: post(g) });
+                if g.int(0u32..4) == 0 {
+                    ops.push(HttpdOp::Tick { ticks: *g.pick(&[1u32, 30, 60, 61, 120]) });
+                }
+            }
+        }
+        6 => {
+            // Long/absent/garbled request lines.
+            match g.int(0u32..4) {
+                0 => {
+                    let long = vec![b'a'; g.int(150usize..400)];
+                    let mut r = b"GET /".to_vec();
+                    r.extend_from_slice(&long);
+                    r.extend_from_slice(b" HTTP/1.0\r\n\r\n");
+                    ops.push(HttpdOp::Request { bytes: r });
+                }
+                1 => ops.push(HttpdOp::Request { bytes: b"GARBAGE".to_vec() }),
+                2 => ops.push(HttpdOp::Request { bytes: hgb_req("GET", "/", "HTTP/1.0", &[], &[]) }),
+                _ => { let n = g.int(1usize..120); ops.push(HttpdOp::Request { bytes: hgb_bytes(g, n, true) }) }
+            }
+        }
+        7 => {
+            // POST with a split/odd Content-Length and no body.
+            let body = hgb_form(g, b"ab", b"cd");
+            for l in ["0", "1", "3", "7", "1800", "99999999999", "junk", "-1"] {
+                let h = vec![
+                    ("Content-Length".to_string(), l.to_string()),
+                    ("Content-Type".to_string(), "application/x-www-form-urlencoded".to_string()),
+                ];
+                ops.push(HttpdOp::Request { bytes: hgb_req("POST", "/guestbook", "HTTP/1.0", &h, &body) });
+            }
+        }
+        _ => {
+            let n = g.int(1usize..14);
+            for _ in 0..n {
+                match g.int(0u32..10) {
+                    0 | 1 | 2 => ops.push(HttpdOp::Request {
+                        bytes: hgb_req(
+                            "GET",
+                            *g.pick(&["/", "/status", "/guestbook", "/metrics", "/nope"]),
+                            "HTTP/1.0",
+                            &[],
+                            &[],
+                        ),
+                    }),
+                    3 | 4 => {
+                        let n = g.int(0usize..12); let name = hgb_value(g, n, true);
+                        let m = g.int(0usize..12); let msg = hgb_value(g, m, true);
+                        let body = hgb_form(g, &name, &msg);
+                        let h = hgb_post_headers(g, &body);
+                        ops.push(HttpdOp::Request { bytes: hgb_req("POST", "/guestbook", "HTTP/1.0", &h, &body) });
+                    }
+                    5 => { let n = g.int(0usize..120); ops.push(HttpdOp::Seed { bytes: hgb_bytes(g, n, true) }) }
+                    6 => ops.push(HttpdOp::Tick { ticks: *g.pick(&[1u32, 59, 60, 61]) }),
+                    _ => { let n = g.int(1usize..80); ops.push(HttpdOp::Request { bytes: hgb_bytes(g, n, true) }) }
+                }
+            }
+        }
+    }
+    ops.truncate(HGB_MAX_OPS);
+    HttpdCase { ticks0, snap, seed, ops }
+}
+
+fn shrink_httpd(c: &HttpdCase, visitor: &mut dyn FnMut(HttpdCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: HttpdCase,
+                     visitor: &mut dyn FnMut(HttpdCase) -> ControlFlow<()>|
+     -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.ops.len() {
+        let mut ops = c.ops.clone();
+        ops.remove(i);
+        try_visit(HttpdCase { ops, ..c.clone() }, visitor)?;
+    }
+    if !c.seed.is_empty() {
+        let mut v = c.clone();
+        v.seed = v.seed[..v.seed.len() / 2].to_vec();
+        try_visit(v, visitor)?;
+    }
+    for i in 0..c.ops.len() {
+        let mut v = c.clone();
+        v.ops[i] = match &v.ops[i] {
+            HttpdOp::Request { bytes } => {
+                let mut b = bytes.clone();
+                b.truncate(b.len().saturating_sub(1 + b.len() / 2));
+                HttpdOp::Request { bytes: b }
+            }
+            HttpdOp::Tick { .. } => HttpdOp::Tick { ticks: 0 },
+            HttpdOp::Seed { bytes } => {
+                let mut b = bytes.clone();
+                b.truncate(b.len() / 2);
+                HttpdOp::Seed { bytes: b }
+            }
+        };
+        try_visit(v, visitor)?;
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_httpd(c: &HttpdCase, g: &mut Source) -> HttpdCase {
+    let mut m = c.clone();
+    let mut touched = false;
+    if !m.snap.is_empty() && g.int(0u32..4) == 0 {
+        let i = g.int(0usize..HGB_SNAP);
+        m.snap[i] = match g.int(0u32..3) {
+            0 => 0,
+            1 => g.int(0u64..=u32::MAX as u64),
+            _ => g.int(0u64..100),
+        };
+        touched = true;
+    }
+    if !m.ops.is_empty() && g.int(0u32..4) != 0 {
+        let i = g.int(0usize..m.ops.len());
+        m.ops[i] = match &m.ops[i] {
+            HttpdOp::Request { bytes } => {
+                let mut b = bytes.clone();
+                if b.is_empty() {
+                    b.extend_from_slice(b"GET / HTTP/1.0\r\n\r\n");
+                }
+                b.truncate(HGB_MAX_REQUEST);
+                match g.int(0u32..8) {
+                    0 => b.push(*g.pick(HGB_POOL)),
+                    1 => {
+                        let j = g.int(0usize..b.len());
+                        b[j] = *g.pick(HGB_POOL);
+                    }
+                    2 => {
+                        let j = g.int(0usize..b.len());
+                        let k = g.int(0u32..7); b[j] ^= 1 << k;
+                    }
+                    3 => b.truncate(g.int(1usize..b.len().max(2))),
+                    4 => b.extend_from_slice(b"&name=z"),
+                    5 => {
+                        let j = g.int(0usize..b.len());
+                        b.insert(j, b'%');
+                    }
+                    6 => {
+                        let j = g.int(0usize..b.len());
+                        b.insert(j, *g.pick(b"<>&\"'"));
+                    }
+                    _ => {
+                        let j = g.int(0usize..b.len());
+                        let ins: &[u8] = *g.pick(&[&b".."[..], b"HTTP/", b"name=", b"message="]);
+                        b.splice(j..j, ins.iter().copied());
+                    }
+                }
+                HttpdOp::Request { bytes: b }
+            }
+            HttpdOp::Tick { ticks } => HttpdOp::Tick {
+                ticks: ticks.wrapping_add(*g.pick(&[1u32, 60, 3600])),
+            },
+            HttpdOp::Seed { bytes } => {
+                let mut b = bytes.clone();
+                if b.is_empty() {
+                    b.extend_from_slice(b"a\n");
+                }
+                match g.int(0u32..4) {
+                    0 => b.push(*g.pick(HGB_POOL)),
+                    1 => {
+                        let j = g.int(0usize..b.len());
+                        b[j] = *g.pick(HGB_CTRL);
+                    }
+                    2 => {
+                        let j = g.int(0usize..b.len());
+                        b.insert(j, b'<');
+                    }
+                    _ => b.truncate(g.int(0usize..b.len()).max(1)),
+                }
+                b.truncate(HGB_MAX_SEED);
+                HttpdOp::Seed { bytes: b }
+            }
+        };
+        touched = true;
+    }
+    if (!touched || g.int(0u32..4) == 0) && m.ops.len() < HGB_MAX_OPS {
+        m.ops.push(gen_httpd(g).ops.pop().unwrap_or(HttpdOp::Tick { ticks: 1 }));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the httpd_guestbook slice, shrinker/mutator attached.
+pub fn httpd_gen() -> impl ephyra::Gen<Value = HttpdCase> {
+    gen_httpd.with_shrink(shrink_httpd).with_mutate(mutate_httpd).boxed()
+}
