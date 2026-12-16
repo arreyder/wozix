@@ -179,12 +179,26 @@ int main(int argc, char **argv)
         int with_tmpfs = !strcmp(argv[1], "/status");
         snapshot(&s, with_tmpfs);
         if (!strcmp(argv[1], "/guestbook")) {
-            char book[HTTPD_GUEST_TAIL + 1];
+            /* A2-1227: one context byte, so only a partial leading line is
+             * skipped (same rule as respond()). */
+            char book[HTTPD_GUEST_TAIL + 2];
             unsigned long bytes = 0;
             int entries = 0, bl, tn;
+            const char *tail;
             bl = httpd_guest_load(book, sizeof book, &bytes, &entries);
             tn = bl > HTTPD_GUEST_TAIL ? HTTPD_GUEST_TAIL : bl;
-            n = httpd_guest_render(book + bl - tn, tn, (unsigned long)entries, bytes,
+            tail = book + bl - tn;
+            if (bl > HTTPD_GUEST_TAIL && tail[-1] != '\n') {
+                while (tn > 0 && *tail != '\n') {
+                    tail++;
+                    tn--;
+                }
+                if (tn) {
+                    tail++;
+                    tn--;
+                }
+            }
+            n = httpd_guest_render(tail, tn, (unsigned long)entries, bytes,
                                    bl > HTTPD_GUEST_TAIL, body, sizeof body);
         } else if (metrics) {
             n = httpd_metrics(&s, body, sizeof body);

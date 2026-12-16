@@ -186,6 +186,19 @@ static void test_render_escape(void)
     n = httpd_guest_render("apple: <b>x</b>\n", (int)strlen("apple: <b>x</b>\n"), 1, 16, 0, out, sizeof out);
     check(contains(out, "apple</b> &lt;b&gt;x&lt;/b&gt;") || contains(out, "&lt;b&gt;"),
           "guest render: stored text escaped");
+    /* A2-1227: the truncation banner sits before the entries and blank lines
+     * are not entries (the selector hands over whole lines only). */
+    n = httpd_guest_render("a&b\n\nlast\n", (int)strlen("a&b\n\nlast\n"), 4, 40, 1,
+                           out, sizeof out);
+    check(n > 0 && contains(out, "older entries not shown"), "guest render: trunc banner");
+    check(strstr(out, "older entries not shown") < strstr(out, "<li>"),
+          "guest render: banner before the entries");
+    check(contains(out, "<li>a&amp;b</li>\n") && contains(out, "<li>last</li>\n") &&
+          !contains(out, "<li></li>"), "guest render: blank lines are not entries");
+    n = httpd_guest_render("a&b\n\nlast\n", (int)strlen("a&b\n\nlast\n"), 4, 40, 0,
+                           out, sizeof out);
+    check(n > 0 && !contains(out, "older entries not shown"), "guest render: no banner when complete");
+
     n = httpd_guest_thanks(out, sizeof out);
     check(contains(out, "Signed") && contains(out, "/guestbook"), "thanks: the small page");
 

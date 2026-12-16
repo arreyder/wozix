@@ -298,8 +298,10 @@ static int respond(struct client *c, int code, int direct, unsigned long now)
 {
     static struct httpd_req r;
     struct httpd_snap s;
-    char name[HTTPD_NAME_MAX] = {0}, msg[HTTPD_MSG_MAX] = {0},
-         line[HTTPD_LINE_MAX] = {0};
+    /* A2-1227: name/msg are write-only decode outputs (httpd_form_decode
+     * NUL-terminates them on success, and a failure returns before either is
+     * read), so their zero-init was dead code against the $BE00 ceiling. */
+    char name[HTTPD_NAME_MAX], msg[HTTPD_MSG_MAX], line[HTTPD_LINE_MAX] = {0};
     char *buf = c->buf;
     const char *type = "text/html";
     int n, h, post = 0;
@@ -362,10 +364,12 @@ static int respond(struct client *c, int code, int direct, unsigned long now)
             return 0;
         }
     }
+    if (c->file >= 0)
+        code = HTTPD_OK;                /* a served file answers 200 */
     httpd_stats.requests++;
-    if (post && !code)
+    if (post && code == HTTPD_OK)
         httpd_stats.posts++;
-    if (code)
+    if (code != HTTPD_OK)
         httpd_stats.rejects++;
     if (c->file >= 0) {
         n = httpd_head(HTTPD_OK, content_type(r.path), c->left, buf, HTTPD_OUT_MAX);
@@ -381,7 +385,10 @@ static int respond(struct client *c, int code, int direct, unsigned long now)
             n = httpd_metrics(&s, body, HTTPD_OUT_MAX - 128);
         } else if (!strcmp(r.path, "/guestbook")) {
             const char *tail;
-            char tailbuf[HTTPD_GUEST_TAIL + 1];
+            /* A2-1227: one byte of context before the 192-byte tail tells
+             * a window that starts on a line boundary from one that starts
+             * mid-entry, so only a partial leading line is skipped. */
+            char tailbuf[HTTPD_GUEST_TAIL + 2];
             int bl, be = 0, tn;
             unsigned long bytes = 0;
             bl = httpd_guest_load(tailbuf, sizeof tailbuf, &bytes, &be);
@@ -389,7 +396,7 @@ static int respond(struct client *c, int code, int direct, unsigned long now)
             s.guest_files = (unsigned long)be;
             tn = bl > HTTPD_GUEST_TAIL ? HTTPD_GUEST_TAIL : bl;
             tail = tailbuf + bl - tn;
-            if (bl > HTTPD_GUEST_TAIL) {
+            if (bl > HTTPD_GUEST_TAIL && tail[-1] != '\n') {
                 while (tn > 0 && *tail != '\n') {
                     tail++;
                     tn--;
