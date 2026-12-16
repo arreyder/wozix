@@ -58,6 +58,20 @@ def main():
         (tmp / 'ppp.msh').write_text(GUEST)
         subprocess.run([root / 'build/tools/a2minix', 'put', disk, tmp / 'ppp.msh', '/etc/ppp.msh'],
                        check=True)
+        # A2-1255: on the unified card the AUTO getty autostarts and puts
+        # the SSC in IRQ mode ($09) at boot; with the peer already sending
+        # LCP and --ssc-noirq, that long pre-msh window overruns the wire
+        # (34 overruns, unwatched ~1.37M cycles) before pppnetd polls.
+        # Opt getty out on this test disk so PPP starts from the free,
+        # polled line this gate was written against (the prompt-time
+        # `service getty stop` below stays for cards that carry it).
+        rc = subprocess.run([root / 'build/tools/a2minix', 'cat', disk, '/etc/rc.conf'],
+                            capture_output=True, check=True).stdout.decode()
+        if 'ENABLE_GETTY=AUTO' in rc:
+            (tmp / 'rc.conf').write_text(rc.replace('ENABLE_GETTY=AUTO', 'ENABLE_GETTY=NO'))
+            subprocess.run([root / 'build/tools/a2minix', 'rm', disk, '/etc/rc.conf'], check=True)
+            subprocess.run([root / 'build/tools/a2minix', 'put', disk, tmp / 'rc.conf', '/etc/rc.conf'],
+                           check=True)
         with disk.open('rb') as f:
             (tmp / 'boot').write_bytes(f.read(512))
         pcap = tmp / 'net.pcap'
