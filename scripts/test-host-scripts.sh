@@ -105,6 +105,8 @@ gcc -O1 -fsanitize=address,undefined -I apps/maux -o build/tui-diff-host-test ap
 build/tui-diff-host-test
 echo "== host-scripts: 24/7 daemons (A2-1083) =="
 bash scripts/test-maux-inetd.sh --stage-only
+echo "== host-scripts: inetd telnet bridge simulation (A2-1293) =="
+bash scripts/test-maux-inetd-bridge-host.sh
 echo "== host-scripts: SYS_KSTAT op 2 batched scan (A2-1103) =="
 bash scripts/test-kstat-batch.sh
 echo "== host-scripts: service-manager runlevels (P5.1, A2-1105) =="

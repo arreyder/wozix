@@ -102,6 +102,31 @@ static int is_telnet(const struct inetd_service *svc)
     return strstr(base, "telnetd") != 0;
 }
 
+/* A2-1293: a child's fds 0-2 are pipes, so maux programs write "maux
+ * text" there -- ASCII with bit 7 set and CR as the newline (the same
+ * discipline getty_core.h names). Fold it back to 7-bit text with '\n'
+ * line ends; the telnet escape below turns those into NVT CRLF. A CR LF
+ * pair is one line end, and NULs are dropped. */
+static unsigned untext(const unsigned char *in, unsigned n, unsigned char *out,
+                       int *last_cr)
+{
+    unsigned i, m = 0;
+
+    for (i = 0; i < n; ++i) {
+        unsigned char c = (unsigned char)(in[i] & 0x7F);
+        if (c == '\n' && *last_cr) {
+            *last_cr = 0;
+            continue;
+        }
+        *last_cr = (c == '\r');
+        if (c == '\r' || c == '\n')
+            out[m++] = '\n';
+        else if (c)
+            out[m++] = c;
+    }
+    return m;
+}
+
 static void serve(int conn, const struct inetd_service *svc)
 {
     int to_child[2], from_child[2];
@@ -111,6 +136,7 @@ static void serve(int conn, const struct inetd_service *svc)
     struct td_iac iac;
     pid_t pid;
     int i, telnet = is_telnet(svc);
+    int out_cr = 0;                     /* untext: last byte was a line end */
 
     if (pipe(to_child) < 0) {
         fprintf(stderr, "inetd: pipe failed\n");
@@ -203,7 +229,6 @@ static void serve(int conn, const struct inetd_service *svc)
                     break;
             } else if (pr > 0) {
                 int n = read(from_child[0], buf, sizeof buf);
-                int j;
                 if (n == 0)
                     break;                  /* child closed stdout: end */
                 if (!telnet) {
@@ -211,22 +236,26 @@ static void serve(int conn, const struct inetd_service *svc)
                     if (net_write_all(buf, (unsigned)n) == 0)
                         goto session_end;
                 } else {
-                    /* A2-1083: only 0xFF and '\n' expand; write the bytes
+                    /* A2-1293: decode the child's maux text first, then
+                     * A2-1083: only 0xFF and '\n' expand; write the bytes
                      * between them in one call each. */
-                    int k = 0;
-                    for (j = 0; j < n; ++j) {
-                        if (buf[j] == TD_IAC || buf[j] == '\n') {
-                            if (j > k && net_write_all(buf + k, (unsigned)(j - k)) == 0)
+                    unsigned char abuf[sizeof buf];
+                    unsigned an = untext(buf, (unsigned)n, abuf, &out_cr);
+                    unsigned j, k = 0;
+
+                    for (j = 0; j < an; ++j) {
+                        if (abuf[j] == TD_IAC || abuf[j] == '\n') {
+                            if (j > k && net_write_all(abuf + k, j - k) == 0)
                                 goto session_end;
                             {
-                                unsigned el = td_escape(buf[j], out, 1);
+                                unsigned el = td_escape(abuf[j], out, 1);
                                 if (net_write_all(out, el) == 0)
                                     goto session_end;
                             }
                             k = j + 1;
                         }
                     }
-                    if (j > k && net_write_all(buf + k, (unsigned)(j - k)) == 0)
+                    if (j > k && net_write_all(abuf + k, j - k) == 0)
                         goto session_end;
                 }
             }
