@@ -42,6 +42,53 @@
 
 #define SVC_LOGGER "/bin/logger"
 
+/* A2-1246: P6.14 auto-start rule -- a machine this large has the RAM to
+ * run inetd and a chip to give it sockets (the owner's 4 MB RamWorks +
+ * Uthernet II). Everything smaller, chipped or not, keeps the rc.conf
+ * decision exactly as before. */
+#define SVC_INETD_AUTO_BANKS 8
+
+/* The probe's own temporary listener port. A listening socket needs a real
+ * port (0 is not one), so the probe takes a high one nothing uses and closes
+ * it at once. */
+#define SVC_INETD_PROBE_PORT 49153u
+
+#if defined(SERVICE_HOST)
+/* Host test hooks: banks and chip presence are inputs, so the decision is
+ * unit-tested without a guest (SERVICE_TEST_*, never in the maux build). */
+static int svc_boot_banks(void)
+{
+    const char *v = getenv("SERVICE_TEST_BANKS");
+    return v ? atoi(v) : 0;
+}
+
+static int svc_boot_chip(void)
+{
+    const char *v = getenv("SERVICE_TEST_W5100");
+    return v && atoi(v) > 0;
+}
+#else
+static int svc_boot_banks(void)
+{
+    struct maux_kstat_sys st;
+    if (maux_kstat_sys(&st) != 0)
+        return 0;                       /* stock kernel: no SYS_KSTAT */
+    return (int)st.banks_total;
+}
+
+/* A socket driver answers a listen; no chip/driver/kernel gives ENODEV,
+ * ENOSYS or EINVAL. The ephemeral listener is closed at once, so the
+ * probe leaves no chip socket or port behind. */
+static int svc_boot_chip(void)
+{
+    int fd = ksock_listen(SVC_INETD_PROBE_PORT);
+    if (fd < 0)
+        return 0;
+    close(fd);
+    return 1;
+}
+#endif
+
 /* Boot order (single pass in `boot`). getty sits after netd: its boot
  * start is suppressed while netd is enabled (P6.17), and ordering the
  * check after netd's own start decision keeps that obvious. */
