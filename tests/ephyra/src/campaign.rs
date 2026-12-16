@@ -30,6 +30,7 @@ use crate::case::{
     DcCase, DcOp, dc_gen,
     AbCase, AbInput, ab_gen,
     SiaCase, SiaInput, sia_gen,
+    GiaCase, GiaInput, gia_gen,
 };
 use crate::guest::{self, CaptureSummary};
 use crate::ticket::FailureRecord;
@@ -1887,6 +1888,7 @@ find_arms! {
     "dirty_cycle" => dc_gen(), DcCase, crate::dirty_cycle::run_dc_clean;
     "a2boot_select" => ab_gen(), AbCase, crate::a2boot_select::run_ab_clean;
     "svc_inetd_auto" => sia_gen(), SiaCase, crate::svc_inetd_auto::run_sia_clean;
+    "getty_service_irq" => gia_gen(), GiaCase, crate::getty_service_irq::run_gia_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -2901,6 +2903,121 @@ fn run_sia_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     finish("svc_inetd_auto", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
+fn run_gia_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<GiaCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_getty_service_irq", seed, budget), gia_gen(), |case: GiaCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            let mut boot = 0u64;
+            let mut holder = 0u64;
+            let mut irq = 0u64;
+            let mut yes = 0u64;
+            let mut no = 0u64;
+            for i in &case.inputs {
+                match i.kind {
+                    0 => {
+                        boot += 1;
+                        if i.a == 4 && i.d == 0 {
+                            yes += 1;
+                        }
+                        if i.a == 5 {
+                            no += 1;
+                        }
+                    }
+                    1 => holder += 1,
+                    _ => irq += 1,
+                }
+            }
+            if boot > 0 {
+                a.coverage.insert("boot_gate".into());
+            }
+            if holder > 0 {
+                a.coverage.insert("holder_scan".into());
+            }
+            if irq > 0 {
+                a.coverage.insert("irq_programming".into());
+            }
+            if yes > 0 {
+                a.coverage.insert("getty_yes".into());
+            }
+            if no > 0 {
+                a.coverage.insert("getty_no".into());
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::getty_service_irq::run_gia(&case, crate::getty_service_irq::GiaMut::Clean) {
+                Ok(r) => {
+                    if r.passed {
+                        a.passed += 1
+                    } else {
+                        a.failed += 1
+                    }
+                }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE {
+                s.push(case);
+            }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    // Guaranteed witness for the primary mutation: an AUTO 7-bank machine
+    // with an SSC must NOT start getty; the lowered bank floor starts it.
+    stored.insert(
+        0,
+        GiaCase {
+            inputs: vec![GiaInput { kind: 0, a: 0, b: 7, c: 1, d: 0 }],
+        },
+    );
+    let modes = [
+        crate::getty_service_irq::GiaMut::GettyMinBanks,
+        crate::getty_service_irq::GiaMut::GettyIgnoreNetd,
+        crate::getty_service_irq::GiaMut::GettyAutoNoBanks,
+        crate::getty_service_irq::GiaMut::GettyNoSsc,
+        crate::getty_service_irq::GiaMut::GettyRunlevel,
+        crate::getty_service_irq::GiaMut::GettyArgsLump,
+        crate::getty_service_irq::GiaMut::PgTabStop,
+        crate::getty_service_irq::GiaMut::PgFirstSlash,
+        crate::getty_service_irq::GiaMut::HolderDropPpp,
+        crate::getty_service_irq::GiaMut::HolderUnused,
+        crate::getty_service_irq::GiaMut::HolderSubstring,
+        crate::getty_service_irq::GiaMut::IrqOnPolled,
+        crate::getty_service_irq::GiaMut::SttyKeepsIrd,
+        crate::getty_service_irq::GiaMut::SttyDefaultZero,
+    ];
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::getty_service_irq::run_gia(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::getty_service_irq::run_gia(c, crate::getty_service_irq::GiaMut::Clean),
+            crate::getty_service_irq::run_gia(c, crate::getty_service_irq::GiaMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("getty_service_irq", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
 fn run_dc_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     let budget = profile().cases(per_seed);
     let acc = Mutex::new(Acc::default());
@@ -3637,7 +3754,7 @@ fn run_campaign_with_force_inner(
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 33] = [
+const SLICES: [(&str, SliceFn); 34] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -3671,6 +3788,7 @@ const SLICES: [(&str, SliceFn); 33] = [
     ("dirty_cycle", run_dc_slice),
     ("a2boot_select", run_ab_slice),
     ("svc_inetd_auto", run_sia_slice),
+    ("getty_service_irq", run_gia_slice),
 ];
 
 // Keep CardState referenced for coverage consumers of copy cases.

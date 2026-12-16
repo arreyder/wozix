@@ -7469,3 +7469,245 @@ fn mutate_sia(c: &SiaCase, g: &mut Source) -> SiaCase {
 pub fn sia_gen() -> impl ephyra::Gen<Value = SiaCase> {
     gen_sia.with_shrink(shrink_sia).with_mutate(mutate_sia).boxed()
 }
+
+// ---- getty_service_irq slice (A2-1261) ----
+
+/// Upper bound on cases per `GiaCase`.
+pub const GIA_MAX_INPUTS: usize = 8;
+/// Pool sizes (the texts live in `getty_service_irq`).
+pub const GIA_CONF_POOL: usize = 12;
+pub const GIA_CMDLINE_POOL: usize = 8;
+pub const GIA_CMD_POOL: usize = 16;
+
+/// One A2-1247/A2-1252 case. `kind` selects the sub-contract and the four
+/// payload bytes carry that contract's inputs:
+///   0 boot:   a = rc.conf index, b = probed banks, c = bit0 SSC present,
+///             d = cmdline index
+///   1 holder: a..d = four packed process rows (`state_kind << 6 | cmd_index`)
+///   2 irq:    a = command register, b = control register, c = getty line
+///             byte, d = stty request byte
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GiaInput {
+    pub kind: u8,
+    pub a: u8,
+    pub b: u8,
+    pub c: u8,
+    pub d: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GiaCase {
+    pub inputs: Vec<GiaInput>,
+}
+
+impl GiaCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= GIA_MAX_INPUTS
+            && self.inputs.iter().all(|i| match i.kind {
+                0 => {
+                    (i.a as usize) < GIA_CONF_POOL && (i.d as usize) < GIA_CMDLINE_POOL && i.c <= 1
+                }
+                1 => [i.a, i.b, i.c, i.d]
+                    .iter()
+                    .all(|r| ((r & 0x3F) as usize) < GIA_CMD_POOL),
+                2 => true,
+                _ => false,
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 5
+    }
+}
+
+fn gia_boot_input(g: &mut Source) -> GiaInput {
+    GiaInput {
+        kind: 0,
+        a: g.int(0u8..GIA_CONF_POOL as u8),
+        b: *g.pick(&[0u8, 4, 7, 7, 8, 8, 8, 16, 64, 255]),
+        c: g.int(0u8..=1),
+        d: g.int(0u8..GIA_CMDLINE_POOL as u8),
+    }
+}
+
+fn gia_row(g: &mut Source) -> u8 {
+    let (kind, idx) = *g.pick(&[
+        (2u8, 0u8),
+        (2, 1),
+        (2, 2),
+        (2, 3),
+        (2, 4),
+        (2, 5),
+        (2, 6),
+        (2, 7),
+        (2, 8),
+        (2, 9),
+        (2, 10),
+        (2, 11),
+        (2, 12),
+        (2, 13),
+        (2, 14),
+        (2, 15),
+        (1, 0),
+        (1, 4),
+        (3, 0),
+        (3, 4),
+        (0, 0),
+    ]);
+    (kind << 6) | idx
+}
+
+fn gia_holder_input(g: &mut Source) -> GiaInput {
+    GiaInput {
+        kind: 1,
+        a: gia_row(g),
+        b: gia_row(g),
+        c: gia_row(g),
+        d: gia_row(g),
+    }
+}
+
+fn gia_irq_input(g: &mut Source) -> GiaInput {
+    GiaInput {
+        kind: 2,
+        a: *g.pick(&[0u8, 0, 1, 3, 9, 0x0B, 0x0D, 0x11, 0x1F, 0x0A, 0xFF]),
+        b: *g.pick(&[0u8, 0, 0x10, 0x1E, 0x9E, 0x2E, 0xFF]),
+        c: *g.pick(&[0u8, 0, 0x20, 0x24, 0x40, 0x54, 0x80, 0xC0, 0xFF]),
+        d: *g.pick(&[0u8, 0, 0x02, 0x10, 0x40, 0x80, 0xF0, 0xFF]),
+    }
+}
+
+fn gia_input(g: &mut Source) -> GiaInput {
+    match g.int(0u32..3) {
+        0 => gia_boot_input(g),
+        1 => gia_holder_input(g),
+        _ => gia_irq_input(g),
+    }
+}
+
+fn gen_gia(g: &mut Source) -> GiaCase {
+    let mut inputs: Vec<GiaInput> = Vec::new();
+    match g.int(0u32..7) {
+        0 => {
+            // The getty gate corners: AUTO/YES/NO over the bank floor, the
+            // SSC presence and the netd resolution.
+            for (a, b, c, d) in [
+                (0u8, 8u8, 1u8, 0u8),
+                (0, 7, 1, 0),
+                (0, 8, 0, 0),
+                (3, 8, 1, 1),
+                (4, 4, 1, 0),
+                (5, 8, 1, 0),
+                (10, 8, 1, 2),
+            ] {
+                inputs.push(GiaInput { kind: 0, a, b, c, d });
+            }
+        }
+        1 => {
+            // The netd-resolution axis: the gate reads the default runlevel
+            // while the spawn decision reads the boot cmdline level.
+            for (a, d) in [(1u8, 0u8), (1, 1), (10, 2), (10, 1), (0, 2), (0, 5), (11, 0), (8, 0)] {
+                inputs.push(GiaInput { kind: 0, a, b: 8, c: 1, d });
+            }
+        }
+        2 => {
+            // The argv axis.
+            for a in [6u8, 7, 8, 4, 0, 3, 9, 11] {
+                inputs.push(GiaInput { kind: 0, a, b: 8, c: 1, d: 0 });
+            }
+        }
+        3 => {
+            // Holder row tables: a holder first, later, absent, unused.
+            inputs.push(GiaInput { kind: 1, a: (2 << 6) | 0, b: (2 << 6) | 1, c: (2 << 6) | 2, d: 0 });
+            inputs.push(GiaInput { kind: 1, a: (2 << 6) | 4, b: (2 << 6) | 5, c: (2 << 6) | 13, d: (1 << 6) | 0 });
+            inputs.push(GiaInput { kind: 1, a: (2 << 6) | 14, b: (2 << 6) | 15, c: (2 << 6) | 7, d: (3 << 6) | 0 });
+            inputs.push(GiaInput { kind: 1, a: (1 << 6) | 4, b: (0 << 6) | 0, c: (3 << 6) | 4, d: (2 << 6) | 2 });
+            inputs.push(GiaInput { kind: 1, a: (2 << 6) | 6, b: (2 << 6) | 10, c: (2 << 6) | 12, d: (2 << 6) | 11 });
+            inputs.push(GiaInput { kind: 1, a: (2 << 6) | 8, b: (2 << 6) | 9, c: (2 << 6) | 3, d: (3 << 6) | 0 });
+        }
+        4 => {
+            // IRQ corners: polled, DTR, IRD-set, stop bits, never-programmed.
+            for (a, b, c, d) in [
+                (0u8, 0u8, 0u8, 0u8),
+                (0x0B, 0x1E, 0, 0),
+                (0x09, 0x00, 0x15, 0),
+                (0x01, 0x9E, 0x44, 0xF0),
+                (0x03, 0x9E, 0xC0, 0xFF),
+                (0xFF, 0xFF, 0xFF, 0xFF),
+            ] {
+                inputs.push(GiaInput { kind: 2, a, b, c, d });
+            }
+        }
+        5 => {
+            let n = g.int(2usize..=GIA_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(gia_input(g));
+            }
+        }
+        _ => {
+            inputs.push(gia_input(g));
+        }
+    }
+    inputs.truncate(GIA_MAX_INPUTS);
+    GiaCase { inputs }
+}
+
+fn shrink_gia(c: &GiaCase, visitor: &mut dyn FnMut(GiaCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: GiaCase,
+                     visitor: &mut dyn FnMut(GiaCase) -> ControlFlow<()>|
+     -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(GiaCase { inputs }, visitor)?;
+    }
+    // Pull pool indices toward the first entry so a failure can shrink to
+    // the smallest input that still shows it.
+    for i in 0..c.inputs.len() {
+        for field in 0..4usize {
+            let mut v = c.clone();
+            let old = v.inputs[i].clone();
+            let pull = |old: &GiaInput, field: usize| -> Option<GiaInput> {
+                let mut n = old.clone();
+                match field {
+                    0 if old.a != 0 => n.a = 0,
+                    1 if old.b != 0 => n.b = 0,
+                    2 if old.c != 0 => n.c = 0,
+                    3 if old.d != 0 => n.d = 0,
+                    _ => return None,
+                }
+                Some(n)
+            };
+            match pull(&old, field) {
+                Some(n) => v.inputs[i] = n,
+                None => continue,
+            }
+            try_visit(v, visitor)?;
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_gia(c: &GiaCase, g: &mut Source) -> GiaCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = gia_input(g);
+    } else if m.inputs.len() < GIA_MAX_INPUTS {
+        m.inputs.push(gia_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the getty_service_irq slice, shrinker/mutator attached.
+pub fn gia_gen() -> impl ephyra::Gen<Value = GiaCase> {
+    gen_gia.with_shrink(shrink_gia).with_mutate(mutate_gia).boxed()
+}

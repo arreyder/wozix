@@ -40,7 +40,7 @@ def check(path):
                      "a2minix_populate", "bc_zpage",
                      "a2minix_diff", "waitcore_childcount",
                      "httpd_guestbook", "dirty_mount_fsck", "fd_bitmap", "dirty_cycle",
-                     "a2boot_select", "svc_inetd_auto"):
+                     "a2boot_select", "svc_inetd_auto", "getty_service_irq"):
         if required not in {s.get("slice") for s in slices}:
             errors.append("slice missing: %s" % required)
 

@@ -51,7 +51,7 @@ CARGO_BUILD_JOBS=6 cargo run -- perfreplay <perfcase.json> [--mutate] # two iden
 CARGO_BUILD_JOBS=6 cargo run -- tinycase <tinycase.json> [--mutate]  # #6 tinyfmt {"v":i32,"h":u16} (A2-1100)
 CARGO_BUILD_JOBS=6 cargo run -- tinyreplay <tinycase.json> [--mutate] # two identical tinyfmt runs or exit 1
 CARGO_BUILD_JOBS=6 cargo run -- campaign [--cases 150] [--smoke] [--seeds 0xA21100,0xA21101] [--out PATH]
-    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 33 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259)
+    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 34 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261)
 CARGO_BUILD_JOBS=6 cargo run -- guestcov [--slice copy|bank1] [--cases 24] [--out PATH]  # A2-1135 generator comparison
 tests/ephyra/scripts/run-campaign.sh [--cases 150] [--out PATH]  # same, under the 4 GiB cap
 ```
@@ -477,3 +477,27 @@ untouched. Run it under `ulimit -v 4194304`.
   `AutoExplicitNo`, `ArgvNameMarker` (the A2-1246 bug), `ProbeZero`,
   `CrNotLine`, `HighBitMask`, `StoreUnmasked`, `GuardDropped` and
   `ChipAlways`, shrinking to minimal witnesses.
+
+## A2-1261 slice (`getty_service_irq`)
+
+- **`getty_service_irq` (`src/getty_service_irq.rs`, ROCK-34)**: the
+  A2-1247/A2-1252 P6.17 contracts -- `rc_getty_should_boot()` (tri-state
+  `ENABLE_GETTY`, `AUTO` needs `RC_GETTY_MIN_BANKS` 8 banks plus a slot-2
+  SSC and refuses while netd is resolved on, `YES` drops only the bank
+  condition) driven through `cmd_boot` (getty is machine-gated, not
+  runlevel-gated); the `ssc_net_holder()` pgrep-style process scan whose
+  name matching is the real `pgrep_core.h` `pg_name()` (a live
+  netd/pppnetd owns the line, never the 6551 RX-IRQ bit); and
+  `SSC_CMD_IRQ_ON` ($09), the kernel's interrupt-mode command getty and
+  stty program, with `stty_registers()` always leaving the RX IRQ on and
+  a never-programmed card at exactly $09. The harness host-compiles the
+  pinned guest branch (`service.c` + `rc_conf.h`; `$A2_GIA_TREE`, sibling
+  `a2-1247` default) with `<maux.h>`/`<kstat.h>`/`<ssc_slot.h>` shimmed
+  (the real `ssc_write()` is 6502 asm), transcribes the holder loop over
+  the real `pg_name()` and pins the real `ssc_slot.h`/`getty.c`/
+  `ssc_core.h`/`stty_core.h` text. Checks are `argv`/`getty`/`holder`/
+  `irq`/`pin`/`replay`; fourteen mutations kill (`GettyMinBanks`,
+  `GettyIgnoreNetd`, `GettyAutoNoBanks`, `GettyNoSsc`, `GettyRunlevel`,
+  `GettyArgsLump`, `PgTabStop`, `PgFirstSlash`, `HolderDropPpp`,
+  `HolderUnused`, `HolderSubstring`, `IrqOnPolled`, `SttyKeepsIrd`,
+  `SttyDefaultZero`).
