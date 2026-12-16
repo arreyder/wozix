@@ -34,6 +34,7 @@ use crate::case::{
     GiaCase, GiaInput, gia_gen,
     AxfCase, AxfInput, axf_gen,
     LvpCase, LvpInput, lvp_gen,
+    PtgCase, PtgInput, ptg_gen,
 };
 use crate::guest::{self, CaptureSummary};
 use crate::ticket::FailureRecord;
@@ -1894,6 +1895,7 @@ find_arms! {
     "cb_pool_geom" => cb_gen(), CbCase, crate::cb_pool_geom::run_cb_clean;
     "a2xterm_cr_font" => axf_gen(), AxfCase, crate::a2xterm_cr_font::run_axf_clean;
     "lsslot_via_probe" => lvp_gen(), LvpCase, crate::lsslot_via_probe::run_lvp_clean;
+    "ping_telnet_guard" => ptg_gen(), PtgCase, crate::ping_telnet_guard::run_ptg_clean;
     "getty_service_irq" => gia_gen(), GiaCase, crate::getty_service_irq::run_gia_clean;
 }
 
@@ -3129,6 +3131,119 @@ fn run_lvp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     finish("lsslot_via_probe", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
+fn run_ptg_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<PtgCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_ping_telnet_guard", seed, budget), ptg_gen(), |case: PtgCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            let mut ping_mode = 0u64;
+            let mut telnet = 0u64;
+            let mut target = 0u64;
+            let mut chip_refusal = 0u64;
+            let mut env_netd = 0u64;
+            for i in &case.inputs {
+                match i.kind {
+                    0 => {
+                        ping_mode += 1;
+                        if i.a == 40 && i.b == 0 {
+                            chip_refusal += 1;
+                        }
+                    }
+                    1 => {}
+                    2 => {
+                        telnet += 1;
+                        if i.b == 1 {
+                            env_netd += 1;
+                        }
+                    }
+                    _ => target += 1,
+                }
+            }
+            if ping_mode > 0 {
+                a.coverage.insert("ping_mode".into());
+            }
+            if telnet > 0 {
+                a.coverage.insert("telnet_cli".into());
+            }
+            if target > 0 {
+                a.coverage.insert("ping_target".into());
+            }
+            if chip_refusal > 0 {
+                a.coverage.insert("chip_icmp_refusal".into());
+            }
+            if env_netd > 0 {
+                a.coverage.insert("backend_netd".into());
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::ping_telnet_guard::run_ptg(&case, crate::ping_telnet_guard::PtgMut::Clean) {
+                Ok(r) => {
+                    if r.passed {
+                        a.passed += 1
+                    } else {
+                        a.failed += 1
+                    }
+                }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE {
+                s.push(case);
+            }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    // Guaranteed witness for the primary mutation: a bare IPv4 with a chip
+    // present and no netd must be refused; demoting it to the gateway
+    // would silently stamp the serial line.
+    stored.insert(
+        0,
+        PtgCase {
+            inputs: vec![PtgInput { kind: 0, a: 40, b: 0, c: 0, d: 0 }],
+        },
+    );
+    let modes = [
+        crate::ping_telnet_guard::PtgMut::SerialChipIgnored,
+        crate::ping_telnet_guard::PtgMut::PickChipIcmpGateway,
+        crate::ping_telnet_guard::PtgMut::SerialReqNotGateway,
+        crate::ping_telnet_guard::PtgMut::TelRefuseOff,
+        crate::ping_telnet_guard::PtgMut::TelEnvIgnored,
+        crate::ping_telnet_guard::PtgMut::TelHelpNoReturn,
+        crate::ping_telnet_guard::PtgMut::PingBuildNo80,
+        crate::ping_telnet_guard::PtgMut::PingIpv4Loose,
+    ];
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::ping_telnet_guard::run_ptg(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::ping_telnet_guard::run_ptg(c, crate::ping_telnet_guard::PtgMut::Clean),
+            crate::ping_telnet_guard::run_ptg(c, crate::ping_telnet_guard::PtgMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("ping_telnet_guard", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
 
 fn run_gia_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     let budget = profile().cases(per_seed);
@@ -4057,7 +4172,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 37] = [
+const SLICES: [(&str, SliceFn); 38] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4094,6 +4209,7 @@ const SLICES: [(&str, SliceFn); 37] = [
     ("getty_service_irq", run_gia_slice),
     ("a2xterm_cr_font", run_axf_slice),
     ("lsslot_via_probe", run_lvp_slice),
+    ("ping_telnet_guard", run_ptg_slice),
     ("cb_pool_geom", run_cb_slice),
 ];
 

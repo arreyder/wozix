@@ -51,7 +51,7 @@ CARGO_BUILD_JOBS=6 cargo run -- perfreplay <perfcase.json> [--mutate] # two iden
 CARGO_BUILD_JOBS=6 cargo run -- tinycase <tinycase.json> [--mutate]  # #6 tinyfmt {"v":i32,"h":u16} (A2-1100)
 CARGO_BUILD_JOBS=6 cargo run -- tinyreplay <tinycase.json> [--mutate] # two identical tinyfmt runs or exit 1
 CARGO_BUILD_JOBS=6 cargo run -- campaign [--cases 150] [--smoke] [--seeds 0xA21100,0xA21101] [--out PATH]
-    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 37 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268)
+    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 38 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269)
 CARGO_BUILD_JOBS=6 cargo run -- guestcov [--slice copy|bank1] [--cases 24] [--out PATH]  # A2-1135 generator comparison
 tests/ephyra/scripts/run-campaign.sh [--cases 150] [--out PATH]  # same, under the 4 GiB cap
 ```
@@ -562,6 +562,29 @@ untouched. Run it under `ulimit -v 4194304`.
   (`ViaReadsT1C`, `ViaWritesT1CH`, `ViaNoRestore`, `ViaRestoresEcho1`,
   `ViaSkipsIer`, `ViaOneEcho`, `ViaEcho2IsEcho1`, `GateIgnoresW5100`,
   `GateIgnoresInternal`, `GateAnySlot`).
+
+## A2-1269 slice (`ping_telnet_guard`)
+
+- **`ping_telnet_guard` (`src/ping_telnet_guard.rs`, ROCK-38)**: the
+  A2-1249/A2-1253 W5100 chip-first / SSC-guard contracts --
+  `ping_pick_mode()` + `ping_serial_block()` (bare IPv4 + chip + no netd
+  refuses with `ERR_CHIP_ICMP`, exit 2, never a silent serial demotion;
+  the gateway blocks on a present chip or a held getty line unless `-S`
+  or `MAUX_NET_BACKEND=netd` asked for it), the transcribed `ping.c`
+  argv scan (`-h`/`--help` are unknown options there: usage, exit 2),
+  `tel_args_parse()` + `tel_transport_pick()` +
+  `tel_env_forces_gateway()` (`-h`/`--help` stops the scan and exits 0
+  opening nothing, the chip is always preferred, the serial gateway is
+  opt-in via `-s`/`--serial`, `MAUX_NET_BACKEND=netd` without it exits
+  3 -- the A2-1253 bench bug), and `ping_build_target()` /
+  `ping_parse_chip_target()` (explicit ports only, `-T` alone appends
+  `:80`, ports 1..=65535). The harness host-compiles the pinned pure
+  headers unchanged (`$A2_PTG_TREE`, sibling `a2-1263` default, repo
+  fallback once merged). Checks are `ping_pick`/`ping_serial`/
+  `tel_parse`/`tel_guard`/`tel_env`/`ping_target`/`ping_argv`/`pin`/
+  `replay`; eight mutations kill (`SerialChipIgnored`,
+  `PickChipIcmpGateway`, `SerialReqNotGateway`, `TelRefuseOff`,
+  `TelEnvIgnored`, `TelHelpNoReturn`, `PingBuildNo80`, `PingIpv4Loose`).
   SSC and refuses while netd is resolved on, `YES` drops only the bank
   condition) driven through `cmd_boot` (getty is machine-gated, not
   runlevel-gated); the `ssc_net_holder()` pgrep-style process scan whose

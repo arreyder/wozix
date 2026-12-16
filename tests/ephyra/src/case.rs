@@ -8181,3 +8181,221 @@ fn mutate_lvp(c: &LvpCase, g: &mut Source) -> LvpCase {
 pub fn lvp_gen() -> impl ephyra::Gen<Value = LvpCase> {
     gen_lvp.with_shrink(shrink_lvp).with_mutate(mutate_lvp).boxed()
 }
+
+// ---- ping_telnet_guard slice (A2-1269) ----
+
+/// Upper bound on cases per `PtgCase` (the mutation witness needs 9).
+pub const PTG_MAX_INPUTS: usize = 10;
+/// Pool sizes (the texts live in `ping_telnet_guard`).
+pub const PTG_PING_ARGV_POOL: usize = 15;
+pub const PTG_TELNET_ARGV_POOL: usize = 16;
+pub const PTG_HOST_POOL: usize = 14;
+pub const PTG_PORT_POOL: usize = 7; // 0 = no -p, else pool index + 1
+
+/// One A2-1249/A2-1253 case. `kind` selects the sub-contract:
+///   0 ping mode:  a = flags (1 -I, 2 -T, 4 port, 8 ip, 16 netd, 32 chip,
+///                 64 -S), b = backend (0 unset, 1 netd, 2 other), c = held
+///   1 ping argv:  a = ping argv pool index
+///   2 telnet:     a = telnet argv pool index, b = backend
+///   3 ping target: a = host pool index, b = port index (0 = none),
+///                 c = bit0 force-TCP
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PtgInput {
+    pub kind: u8,
+    pub a: u8,
+    pub b: u8,
+    pub c: u8,
+    pub d: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PtgCase {
+    pub inputs: Vec<PtgInput>,
+}
+
+impl PtgCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= PTG_MAX_INPUTS
+            && self.inputs.iter().all(|i| match i.kind {
+                0 => i.b <= 2 && i.c <= 1 && i.d == 0,
+                1 => (i.a as usize) < PTG_PING_ARGV_POOL && i.b == 0 && i.c == 0 && i.d == 0,
+                2 => (i.a as usize) < PTG_TELNET_ARGV_POOL && i.b <= 2 && i.c == 0 && i.d == 0,
+                3 => {
+                    (i.a as usize) < PTG_HOST_POOL
+                        && (i.b as usize) < PTG_PORT_POOL
+                        && i.c <= 1
+                        && i.d == 0
+                }
+                _ => false,
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 5
+    }
+}
+
+fn ptg_ping_flags(g: &mut Source) -> u8 {
+    *g.pick(&[
+        0u8, 8, 40, 32, 24, 16, 4, 12, 44, 2, 10, 42, 64, 104, 72, 96, 1, 9, 3, 65, 127,
+    ])
+}
+
+fn ptg_input(g: &mut Source) -> PtgInput {
+    match g.int(0u32..4) {
+        0 => PtgInput {
+            kind: 0,
+            a: ptg_ping_flags(g),
+            b: g.int(0u8..=2),
+            c: g.int(0u8..=1),
+            d: 0,
+        },
+        1 => PtgInput {
+            kind: 1,
+            a: g.int(0u8..PTG_PING_ARGV_POOL as u8),
+            b: 0,
+            c: 0,
+            d: 0,
+        },
+        2 => PtgInput {
+            kind: 2,
+            a: g.int(0u8..PTG_TELNET_ARGV_POOL as u8),
+            b: g.int(0u8..=2),
+            c: 0,
+            d: 0,
+        },
+        _ => PtgInput {
+            kind: 3,
+            a: g.int(0u8..PTG_HOST_POOL as u8),
+            b: g.int(0u8..PTG_PORT_POOL as u8),
+            c: g.int(0u8..=1),
+            d: 0,
+        },
+    }
+}
+
+fn gen_ptg(g: &mut Source) -> PtgCase {
+    let mut inputs: Vec<PtgInput> = Vec::new();
+    match g.int(0u32..7) {
+        0 => {
+            // Chip-first corners: bare IPv4 + chip + no netd refuses; the
+            // gateway blocks on chip/held; -S and backend=netd override.
+            for (a, b, c) in [
+                (40u8, 0u8, 0u8),
+                (32, 0, 0),
+                (32, 0, 1),
+                (96, 0, 1),
+                (104, 0, 0),
+                (24, 0, 0),
+                (8, 1, 0),
+                (44, 0, 0),
+            ] {
+                inputs.push(PtgInput { kind: 0, a, b, c, d: 0 });
+            }
+        }
+        1 => {
+            // Ping argv corners: -h/--help are unknown options (exit 2).
+            for a in [2u8, 3, 0, 12, 10, 11, 5, 8] {
+                inputs.push(PtgInput { kind: 1, a, b: 0, c: 0, d: 0 });
+            }
+        }
+        2 => {
+            // Telnet corners over both backends that matter.
+            for (a, b) in [(0u8, 0u8), (1, 0), (2, 0), (2, 1), (3, 1), (5, 0), (8, 2), (12, 0)] {
+                inputs.push(PtgInput { kind: 2, a, b, c: 0, d: 0 });
+            }
+        }
+        3 => {
+            // Target corners: -T :80, explicit ports, bad hosts.
+            for (a, b, c) in [(0u8, 0u8, 1u8), (0, 1, 0), (2, 0, 0), (6, 0, 0), (9, 0, 0), (3, 0, 0), (1, 3, 0), (4, 0, 1)] {
+                inputs.push(PtgInput { kind: 3, a, b, c, d: 0 });
+            }
+        }
+        4 => {
+            // The mutation witness bundle (one tripwire per mutation).
+            for (kind, a, b, c) in [
+                (0u8, 40u8, 0u8, 0u8),
+                (0, 32, 0, 0),
+                (0, 104, 0, 0),
+                (2, 2, 0, 0),
+                (2, 2, 1, 0),
+                (2, 1, 0, 0),
+                (3, 0, 0, 1),
+                (3, 6, 0, 0),
+            ] {
+                inputs.push(PtgInput { kind, a, b, c, d: 0 });
+            }
+        }
+        5 => {
+            let n = g.int(2usize..=PTG_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(ptg_input(g));
+            }
+        }
+        _ => {
+            inputs.push(ptg_input(g));
+        }
+    }
+    inputs.truncate(PTG_MAX_INPUTS);
+    PtgCase { inputs }
+}
+
+fn shrink_ptg(c: &PtgCase, visitor: &mut dyn FnMut(PtgCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: PtgCase,
+                     visitor: &mut dyn FnMut(PtgCase) -> ControlFlow<()>|
+     -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(PtgCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        for field in 0..4usize {
+            let mut v = c.clone();
+            let old = v.inputs[i].clone();
+            let pulled = match field {
+                0 if !(old.kind == 1 && old.a == 0) && !(old.kind == 2 && old.a == 0) && !(old.kind == 3 && old.a == 0) && old.a != 0 => {
+                    v.inputs[i].a = 0;
+                    true
+                }
+                1 if old.b != 0 => {
+                    v.inputs[i].b = 0;
+                    true
+                }
+                2 if old.c != 0 => {
+                    v.inputs[i].c = 0;
+                    true
+                }
+                _ => false,
+            };
+            if pulled {
+                try_visit(v, visitor)?;
+            }
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_ptg(c: &PtgCase, g: &mut Source) -> PtgCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = ptg_input(g);
+    } else if m.inputs.len() < PTG_MAX_INPUTS {
+        m.inputs.push(ptg_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the ping_telnet_guard slice, shrinker/mutator attached.
+pub fn ptg_gen() -> impl ephyra::Gen<Value = PtgCase> {
+    gen_ptg.with_shrink(shrink_ptg).with_mutate(mutate_ptg).boxed()
+}
