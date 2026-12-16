@@ -5664,3 +5664,172 @@ fn mutate_bcz(c: &BczCase, g: &mut Source) -> BczCase {
 pub fn bcz_gen() -> impl ephyra::Gen<Value = BczCase> {
     gen_bcz.with_shrink(shrink_bcz).with_mutate(mutate_bcz).boxed()
 }
+
+// ---- A2-1216: waitcore_childcount (K_PAR_NCHILD + PRC_WAIT_CORE) ----
+
+/// One process-lifecycle operation against the model process table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum WccOp {
+    /// fork/spawn: `child` (a free pid) becomes a live child of `parent`.
+    Spawn { child: u8, parent: u8 },
+    /// The process dies and becomes a zombie (still a counted child).
+    Exit { pid: u8 },
+    /// Its parent reaps the zombie (the slot frees; the count is NOT
+    /// decremented -- the next wait's recount fixes it).
+    Reap { pid: u8 },
+    /// PRC_ADOPT: every child of a zombie parent is reparented to init
+    /// (pid 1) through the same parent-write path, which increments the
+    /// new parent's count.
+    Adopt,
+    /// Test injection: a stale-high `K_PAR_NCHILD[pid]` cell (>= 48).
+    Plant { pid: u8, count: u8 },
+    /// PRC_WAIT_CORE on `pid`: the count-zero fast path, else the full
+    /// 47-cell scan with an exact recount at the end.
+    Wait { pid: u8 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WccCase {
+    pub ops: Vec<WccOp>,
+}
+
+pub const WCC_MAX_OPS: usize = 56;
+pub const WCC_PIDS: u8 = 48;
+/// The patch saturates the per-pid count at PCB_COUNT (48), not $FF.
+pub const WCC_SAT: u8 = 48;
+
+impl WccCase {
+    pub fn in_support(&self) -> bool {
+        self.ops.len() <= WCC_MAX_OPS
+            && self.ops.iter().all(|op| match *op {
+                WccOp::Spawn { child, parent } => child < WCC_PIDS && parent < WCC_PIDS,
+                WccOp::Exit { pid } | WccOp::Reap { pid } | WccOp::Wait { pid } => pid < WCC_PIDS,
+                WccOp::Plant { pid, count } => pid < WCC_PIDS && count >= WCC_SAT,
+                WccOp::Adopt => true,
+            })
+    }
+    pub fn size(&self) -> u64 {
+        let w = |op: &WccOp| -> u64 {
+            match op {
+                WccOp::Spawn { .. } => 6,
+                WccOp::Exit { .. } => 3,
+                WccOp::Reap { .. } => 3,
+                WccOp::Adopt => 2,
+                WccOp::Plant { .. } => 4,
+                WccOp::Wait { .. } => 3,
+            }
+        };
+        self.ops.len() as u64 * 100 + self.ops.iter().map(w).sum::<u64>()
+    }
+}
+
+fn gen_wcc_op(g: &mut Source) -> WccOp {
+    let pid = g.int(0u8..WCC_PIDS);
+    let pid2 = g.int(0u8..WCC_PIDS);
+    match g.weighted(&[
+        (4u32, 0), // spawn
+        (2, 1),   // exit
+        (2, 2),   // reap
+        (2, 3),   // adopt
+        (1, 4),   // plant
+        (4, 5),   // wait
+    ]) {
+        0 => WccOp::Spawn { child: pid, parent: pid2 },
+        1 => WccOp::Exit { pid },
+        2 => WccOp::Reap { pid },
+        3 => WccOp::Adopt,
+        4 => WccOp::Plant { pid, count: *g.pick(&[48u8, 49, 100, 255]) },
+        _ => WccOp::Wait { pid },
+    }
+}
+
+fn gen_wcc(g: &mut Source) -> WccCase {
+    // A third of the cases are the saturation/reparent shapes that pin the
+    // bound and the adopt increment; the rest are random lifecycles.
+    let mut ops: Vec<WccOp> = Vec::new();
+    match g.int(0u8..=3) {
+        0 => {
+            // Saturation: a planted stale cell plus a child write.
+            ops.push(WccOp::Plant { pid: 1, count: *g.pick(&[48u8, 255]) });
+            ops.push(WccOp::Spawn { child: 2, parent: 1 });
+            ops.push(WccOp::Wait { pid: 1 });
+        }
+        1 => {
+            // Adopt: a zombie parent's children move to init.
+            ops.push(WccOp::Spawn { child: 2, parent: 3 });
+            ops.push(WccOp::Spawn { child: 4, parent: 3 });
+            ops.push(WccOp::Exit { pid: 3 });
+            ops.push(WccOp::Adopt);
+            ops.push(WccOp::Wait { pid: 1 });
+        }
+        2 => {
+            // PID reuse after a reap.
+            ops.push(WccOp::Spawn { child: 5, parent: 1 });
+            ops.push(WccOp::Exit { pid: 5 });
+            ops.push(WccOp::Reap { pid: 5 });
+            ops.push(WccOp::Spawn { child: 5, parent: 2 });
+            ops.push(WccOp::Wait { pid: 1 });
+            ops.push(WccOp::Wait { pid: 2 });
+        }
+        _ => {
+            let n = g.int(1usize..=12);
+            ops = (0..n).map(|_| gen_wcc_op(g)).collect();
+        }
+    }
+    WccCase { ops }
+}
+
+fn shrink_wcc(c: &WccCase, visitor: &mut dyn FnMut(WccCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: WccCase,
+                     visitor: &mut dyn FnMut(WccCase) -> ControlFlow<()>|
+     -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.ops.len() {
+        let mut ops = c.ops.clone();
+        ops.remove(i);
+        try_visit(WccCase { ops }, visitor)?;
+    }
+    for i in 0..c.ops.len() {
+        let mut v = c.clone();
+        v.ops[i] = match v.ops[i] {
+            WccOp::Spawn { child, parent } => WccOp::Spawn { child, parent },
+            WccOp::Exit { pid } => WccOp::Exit { pid },
+            WccOp::Reap { pid } => WccOp::Reap { pid },
+            WccOp::Adopt => WccOp::Adopt,
+            WccOp::Plant { pid, .. } => WccOp::Plant { pid, count: WCC_SAT },
+            WccOp::Wait { pid } => WccOp::Wait { pid },
+        };
+        try_visit(v, visitor)?;
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_wcc(c: &WccCase, g: &mut Source) -> WccCase {
+    let mut m = c.clone();
+    if m.ops.is_empty() {
+        return m;
+    }
+    let i = g.int(0u64..m.ops.len() as u64) as usize;
+    m.ops[i] = match m.ops[i] {
+        WccOp::Spawn { child, .. } => WccOp::Spawn { child, parent: g.int(0u8..WCC_PIDS) },
+        WccOp::Exit { pid } => WccOp::Exit { pid },
+        WccOp::Reap { pid } => WccOp::Reap { pid },
+        WccOp::Adopt => WccOp::Adopt,
+        WccOp::Plant { pid, .. } => WccOp::Plant { pid, count: *g.pick(&[48u8, 255]) },
+        WccOp::Wait { pid } => WccOp::Wait { pid },
+    };
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the waitcore_childcount slice, shrinker/mutator attached.
+pub fn wcc_gen() -> impl ephyra::Gen<Value = WccCase> {
+    gen_wcc.with_shrink(shrink_wcc).with_mutate(mutate_wcc).boxed()
+}

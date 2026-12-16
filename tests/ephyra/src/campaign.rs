@@ -23,6 +23,7 @@ use crate::case::{
     ChimeAyCase, ChimeAyOp, chime_ay_gen,
     AmnCase, AmnKind, AmnNode, a2minix_populate_gen,
     BczCase, bcz_gen,
+    WccCase, wcc_gen,
 };
 use crate::guest::{self, CaptureSummary};
 use crate::ticket::FailureRecord;
@@ -1873,6 +1874,7 @@ find_arms! {
     "a2minix_populate" => a2minix_populate_gen(), AmnCase, crate::a2minix_populate::run_amn_clean;
     "bc_zpage" => bcz_gen(), BczCase, crate::bc_zpage::run_bcz_clean;
     "a2minix_diff" => a2minix_populate_gen(), AmnCase, crate::a2minix_populate::run_amn_diff_clean;
+    "waitcore_childcount" => wcc_gen(), WccCase, crate::waitcore::run_wcc_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -2575,6 +2577,81 @@ fn run_chime_ay_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     finish("chime_ay", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
+fn run_wcc_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<WccCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_waitcore_childcount", seed, budget), wcc_gen(), |case: WccCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            a.coverage.insert(len_bucket(case.ops.len() as u64));
+            for op in &case.ops {
+                let tag = match op {
+                    crate::case::WccOp::Spawn { .. } => "spawn",
+                    crate::case::WccOp::Exit { .. } => "exit",
+                    crate::case::WccOp::Reap { .. } => "reap",
+                    crate::case::WccOp::Adopt => "adopt",
+                    crate::case::WccOp::Plant { .. } => "plant",
+                    crate::case::WccOp::Wait { .. } => "wait",
+                };
+                a.coverage.insert(tag.into());
+            }
+            match crate::waitcore::run_wcc(&case, crate::waitcore::WccMut::Clean) {
+                Ok(r) => {
+                    if r.passed {
+                        a.passed += 1
+                    } else {
+                        a.failed += 1
+                    }
+                }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE {
+                s.push(case);
+            }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    // The primary mutation (a non-saturating increment) needs a planted
+    // cell at the bound plus a parent write.
+    if !stored.is_empty() {
+        stored[0] = WccCase {
+            ops: vec![
+                crate::case::WccOp::Plant { pid: 1, count: 48 },
+                crate::case::WccOp::Spawn { child: 2, parent: 1 },
+            ],
+        };
+    }
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    for c in &stored {
+        kill.attempts += 1;
+        if let Ok(r) = crate::waitcore::run_wcc(c, crate::waitcore::WccMut::NoSaturate) {
+            if !r.passed {
+                kill.killed = true;
+                kill.signature = r.failure_signature.clone();
+                break;
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::waitcore::run_wcc(c, crate::waitcore::WccMut::Clean),
+            crate::waitcore::run_wcc(c, crate::waitcore::WccMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("waitcore_childcount", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
 fn run_a2minix_diff_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     // Per-file staging spawns several tool processes per case, so the
     // slice keeps comp's small cap even at the discovery tier (Ci: 1).
@@ -2944,7 +3021,7 @@ fn run_campaign_with_force_inner(
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 26] = [
+const SLICES: [(&str, SliceFn); 27] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -2971,6 +3048,7 @@ const SLICES: [(&str, SliceFn); 26] = [
     ("a2minix_populate", run_a2minix_populate_slice),
     ("bc_zpage", run_bcz_slice),
     ("a2minix_diff", run_a2minix_diff_slice),
+    ("waitcore_childcount", run_wcc_slice),
 ];
 
 // Keep CardState referenced for coverage consumers of copy cases.

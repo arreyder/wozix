@@ -33,4 +33,5 @@ pub mod runlevel;
 pub mod sched;
 pub mod ticket;
 pub mod vfs;
+pub mod waitcore;
 pub mod zx02;
