@@ -13015,3 +13015,173 @@ fn mutate_udb(c: &UdbCase, g: &mut Source) -> UdbCase {
 pub fn udb_gen() -> impl ephyra::Gen<Value = UdbCase> {
     gen_udb.with_shrink(shrink_udb).with_mutate(mutate_udb).boxed()
 }
+
+// ---- spflash_direct_root slice (A2-1344, ROCK-67) ----
+
+/// Upper bound on cases per `SdrCase` (witness bundle needs 17 scenarios).
+pub const SDR_MAX_INPUTS: usize = 17;
+
+/// One spflash_direct_root scenario. `kind` selects:
+///   0 decode (a raw SYS_DEVLIST byte)
+///   1 devset (a dev-list idx, b fallback idx)
+///   2 resolve (a vol idx, b names idx, c dev idx, d = mounted*16+combo)
+///   3 status+guard (a SDR_SCEN idx, b target idx)
+///   4 guard (a target idx, b root idx)
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SdrInput {
+    pub kind: u8,
+    pub a: u8,
+    pub b: u8,
+    pub c: u8,
+    pub d: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SdrCase {
+    pub inputs: Vec<SdrInput>,
+}
+
+impl SdrCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= SDR_MAX_INPUTS
+            && self.inputs.iter().all(|i| match i.kind {
+                0 => i.b == 0 && i.c == 0 && i.d == 0,
+                1 => i.a <= 7 && i.b <= 2 && i.c == 0 && i.d == 0,
+                2 => i.a <= 7 && i.b <= 7 && i.c <= 7 && i.d <= 95,
+                3 => i.a <= 19 && i.b <= 9 && i.c == 0 && i.d == 0,
+                4 => i.a <= 9 && i.b <= 9 && i.c == 0 && i.d == 0,
+                _ => false,
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 5
+    }
+}
+
+fn sdr_input(g: &mut Source) -> SdrInput {
+    let kind = g.int(0u8..=4);
+    match kind {
+        0 => SdrInput { kind, a: g.int(0u8..=255), b: 0, c: 0, d: 0 },
+        1 => SdrInput { kind, a: g.int(0u8..=7), b: g.int(0u8..=2), c: 0, d: 0 },
+        2 => SdrInput { kind, a: g.int(0u8..=7), b: g.int(0u8..=7), c: g.int(0u8..=7), d: g.int(0u8..=95) },
+        3 => SdrInput { kind, a: g.int(0u8..=19), b: g.int(0u8..=9), c: 0, d: 0 },
+        _ => SdrInput { kind, a: g.int(0u8..=9), b: g.int(0u8..=9), c: 0, d: 0 },
+    }
+}
+
+pub fn sdr_witness_inputs() -> Vec<SdrInput> {
+    // One tripwire per mutation family (see spflash_direct_root::SDR_MUTATIONS).
+    let raw: &[(u8, u8, u8, u8, u8)] = &[
+        (0, 0x70, 0, 0, 0),
+        (0, 0x00, 0, 0, 0),
+        (0, 0x30, 0, 0, 0),
+        (1, 3, 0, 0, 0),
+        (1, 5, 1, 0, 0),
+        (1, 6, 1, 0, 0),
+        (1, 2, 0, 0, 0),
+        (2, 0, 0, 1, 0),
+        (2, 0, 0, 1, 4),
+        (2, 0, 0, 1, 1),
+        (2, 6, 0, 0, 0),
+        (2, 0, 0, 1, 32),
+        (2, 0, 0, 1, 6),
+        (3, 4, 2, 0, 0),
+        (3, 6, 2, 0, 0),
+        (3, 9, 2, 0, 0),
+        (4, 0, 9, 0, 0),
+    ];
+    raw.iter().map(|&(kind, a, b, c, d)| SdrInput { kind, a, b, c, d }).collect()
+}
+
+fn gen_sdr(g: &mut Source) -> SdrCase {
+    let mut inputs: Vec<SdrInput> = Vec::new();
+    match g.int(0u32..5) {
+        0 => inputs = sdr_witness_inputs(),
+        1 => {
+            for (kind, a, b, c, d) in [
+                (0u8, 0x70u8, 0u8, 0u8, 0u8),
+                (0, 0x00, 0, 0, 0),
+                (1, 1, 0, 0, 0),
+                (1, 5, 1, 0, 0),
+                (2, 0, 0, 1, 4),
+                (2, 0, 0, 1, 1),
+                (2, 0, 0, 1, 0),
+                (3, 4, 2, 0, 0),
+                (4, 2, 2, 0, 0),
+            ] {
+                inputs.push(SdrInput { kind, a, b, c, d });
+            }
+        }
+        2 => {
+            inputs = vec![
+                SdrInput { kind: 0, a: 0xFF, b: 0, c: 0, d: 0 },
+                SdrInput { kind: 1, a: 2, b: 2, c: 0, d: 0 },
+                SdrInput { kind: 2, a: 6, b: 0, c: 0, d: 32 },
+                SdrInput { kind: 2, a: 3, b: 3, c: 4, d: 0 },
+                SdrInput { kind: 3, a: 9, b: 2, c: 0, d: 0 },
+                SdrInput { kind: 3, a: 7, b: 9, c: 0, d: 0 },
+                SdrInput { kind: 4, a: 9, b: 0, c: 0, d: 0 },
+            ];
+        }
+        3 => {
+            let n = g.int(2usize..=SDR_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(sdr_input(g));
+            }
+        }
+        _ => inputs.push(sdr_input(g)),
+    }
+    inputs.truncate(SDR_MAX_INPUTS);
+    SdrCase { inputs }
+}
+
+fn shrink_sdr(c: &SdrCase, visitor: &mut dyn FnMut(SdrCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: SdrCase, visitor: &mut dyn FnMut(SdrCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(SdrCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        for field in 0..4usize {
+            let mut v = c.clone();
+            let old = v.inputs[i].clone();
+            let pulled = match field {
+                0 if old.a != 0 => { v.inputs[i].a = 0; true }
+                1 if old.b != 0 => { v.inputs[i].b = 0; true }
+                2 if old.c != 0 => { v.inputs[i].c = 0; true }
+                3 if old.d != 0 => { v.inputs[i].d = 0; true }
+                _ => false,
+            };
+            if pulled {
+                try_visit(v, visitor)?;
+            }
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_sdr(c: &SdrCase, g: &mut Source) -> SdrCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = sdr_input(g);
+    } else if m.inputs.len() < SDR_MAX_INPUTS {
+        m.inputs.push(sdr_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the spflash_direct_root slice, shrinker/mutator attached.
+pub fn sdr_gen() -> impl ephyra::Gen<Value = SdrCase> {
+    gen_sdr.with_shrink(shrink_sdr).with_mutate(mutate_sdr).boxed()
+}

@@ -68,4 +68,5 @@ pub mod ksock_udp_mailbox;
 pub mod ksock_udp_reply;
 pub mod msh_line_edit;
 pub mod a2boot_c010_uname;
+pub mod spflash_direct_root;
 pub mod userdb_core;

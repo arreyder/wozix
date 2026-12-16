@@ -50,6 +50,7 @@ use crate::case::{
     KurCase, kur_gen,
     MleCase, mle_gen,
     AcuCase, acu_gen,
+    SdrCase, sdr_gen,
     UdbCase, udb_gen,
 };
 use crate::guest::{self, CaptureSummary};
@@ -1936,6 +1937,7 @@ find_arms! {
     "a2boot_c010_uname" => acu_gen(), AcuCase, crate::a2boot_c010_uname::run_acu_clean;
     "msh_line_edit" => mle_gen(), MleCase, crate::msh_line_edit::run_mle_clean;
     "userdb_core" => udb_gen(), UdbCase, crate::userdb_core::run_udb_clean;
+    "spflash_direct_root" => sdr_gen(), SdrCase, crate::spflash_direct_root::run_sdr_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4694,7 +4696,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 61] = [
+const SLICES: [(&str, SliceFn); 62] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4756,6 +4758,7 @@ const SLICES: [(&str, SliceFn); 61] = [
     ("a2boot_c010_uname", run_acu_slice),
     ("msh_line_edit", run_mle_slice),
     ("userdb_core", run_udb_slice),
+    ("spflash_direct_root", run_sdr_slice),
 ];
 
 // Keep CardState referenced for coverage consumers of copy cases.
@@ -5699,6 +5702,59 @@ fn run_udb_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("userdb_core", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_sdr_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<SdrCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_spflash_direct_root", seed, budget), sdr_gen(), |case: SdrCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            for c in crate::spflash_direct_root::sdr_classes(&case) {
+                a.coverage.insert(c.into());
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::spflash_direct_root::run_sdr(&case, crate::spflash_direct_root::SdrMut::Clean) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::spflash_direct_root::sdr_witness_case());
+    let modes = crate::spflash_direct_root::SDR_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::spflash_direct_root::run_sdr(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::spflash_direct_root::run_sdr(c, crate::spflash_direct_root::SdrMut::Clean),
+            crate::spflash_direct_root::run_sdr(c, crate::spflash_direct_root::SdrMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("spflash_direct_root", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 fn run_rcp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     let budget = profile().cases(per_seed);
