@@ -35,7 +35,7 @@ def run(work, card, tmp, posture, case, steps):
     (tmp / 'rx').write_bytes(b'')                 # a silent peer
     (tmp / 'tx').write_bytes(b'')
     (tmp / 'tap').write_text('')
-    cmd = steps + r'; echo FI""NISH' + '\r'
+    cmd = 'service getty stop; ' + steps + r'; echo FI""NISH' + '\r'  # A2-1247: AUTO getty must not hold the SSC
     result = subprocess.run(
         [work / 'sim', tmp / 'boot', work / 'sp.bin', card,
          '--mockingboard', '--max', '90000000', '--on', 'msh$', cmd,

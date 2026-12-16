@@ -150,6 +150,22 @@ if __name__ == '__main__':
     stats = int(re.search(r'^\s+NET_STATB\s+=\s+\$([0-9A-F]+)', text, re.M)[1], 16)
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
+        # A2-1247: the card now auto-starts getty on the SSC (AUTO). This
+        # gate is tick-phase sensitive (see run()), so stage a copy with
+        # ENABLE_GETTY=NO instead of typing a stop command at it: boot
+        # timing stays exactly what the phase calibration measured.
+        import shutil
+        staged = tmp / 'card.hdv'
+        shutil.copyfile(card, staged)
+        a2minix = work.parent / 'tools' / 'a2minix'
+        rc = subprocess.run([a2minix, 'cat', staged, '/etc/rc.conf'],
+                            capture_output=True, check=True).stdout.decode()
+        rc = re.sub(r'^ENABLE_GETTY=.*$', 'ENABLE_GETTY=NO', rc, flags=re.M)
+        (tmp / 'rc.conf').write_text(rc)
+        subprocess.run([a2minix, 'rm', staged, '/etc/rc.conf'], capture_output=True)
+        subprocess.run([a2minix, 'put', staged, tmp / 'rc.conf', '/etc/rc.conf',
+                        '--mode', '0644'], check=True, capture_output=True)
+        card = staged
         with card.open('rb') as f:
             (tmp / 'boot').write_bytes(f.read(512))
         results = [run(work, card, stats, tmp, name, delay, posture)

@@ -19,7 +19,8 @@ def pattern(n):
 
 
 def run(tmp, sim, sprom, card, command, chip):
-    (tmp / 'ks.msh').write_text(f'{command} >/tmp/o 2>&1\nclear\ncat /tmp/o\necho KSD""ONE\n')
+    # A2-1247: stop the AUTO getty first -- the bulkirq case drives the SSC itself.
+    (tmp / 'ks.msh').write_text(f'service getty stop\n{command} >/tmp/o 2>&1\nclear\ncat /tmp/o\necho KSD""ONE\n')
     disk = tmp / 'run.hdv'
     shutil.copyfile(card, disk)
     # A2-1246: the four-socket assertions need no boot-time inetd holding one.

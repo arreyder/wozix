@@ -72,9 +72,18 @@ struct rc_conf {
     int  fsck_on_dirty;             /* 0/1: run /bin/fsck on FSCK_IMAGE */
     int  fsck_auto_repair;          /* 0/1: fsck -p instead of read-only */
     char fsck_image[RC_HOST_MAX];   /* image to check (default /mnt/MINIX) */
+    /* P6.17: SSC serial getty (0 kernel bytes). ENABLE_GETTY is tri-state:
+     * AUTO (the default when the key is absent), YES or NO. AUTO resolves
+     * enable_getty to 1 ("candidate") here; the actual boot start is gated
+     * on the machine by rc_getty_should_boot() (>= 8 banks, SSC present,
+     * netd off). Explicit YES starts at boot whenever an SSC is present;
+     * NO never does. `service getty start` always tries, any mode. */
+    int  enable_getty;              /* 0/1 candidate (see getty_auto) */
+    int  getty_auto;                /* 1 = AUTO (conditional), 0 = YES/NO */
+    char getty_args[RC_HOST_MAX];   /* GETTY_ARGS, default "9600 8n1" */
     /* Explicit ENABLE_* overrides: -1 unset (preset applies), 0, 1. */
     int  exp_dmesg, exp_timesync, exp_inetd, exp_crond, exp_netd;
-    int  exp_httpd, exp_gopherd;
+    int  exp_httpd, exp_gopherd, exp_getty;
 };
 
 struct rc_service {
@@ -130,6 +139,11 @@ static int rc_runlevel_preset(int level, const char *name)
 {
     if (strcmp(name, "dmesg") == 0)
         return level >= 2;
+    /* getty is a boot candidate at every runlevel (P6.17): the terminal
+     * is how an operator reaches a single-user box too. Its boot start
+     * is still gated on banks/SSC/netd by rc_getty_should_boot(). */
+    if (strcmp(name, "getty") == 0)
+        return 1;
     /* timesync and every network/background daemon: server level only */
     return level >= 3;
 }
@@ -150,7 +164,26 @@ static int rc_exp_for(const struct rc_conf *c, const char *name)
         return c->exp_httpd;
     if (strcmp(name, "gopherd") == 0)
         return c->exp_gopherd;
+    if (strcmp(name, "getty") == 0)
+        return c->exp_getty;
     return -1;
+}
+
+/* P6.17: should `service boot` start getty on this machine? Pure so the
+ * host tests pin the whole matrix. AUTO needs a multi-bank boot
+ * (>= 8 banks; the same threshold that turns tmpfs on) and suppresses
+ * whenever netd is enabled (resolved, so a level-3 preset counts: never
+ * fight SLIP for the one SSC). Explicit YES drops only the bank
+ * condition. ssc_present is the caller's slot-2 SSC probe. */
+#define RC_GETTY_MIN_BANKS 8
+static int rc_getty_should_boot(const struct rc_conf *c, int banks,
+                                int ssc_present)
+{
+    if (!c->enable_getty || !ssc_present || c->enable_netd)
+        return 0;
+    if (c->getty_auto)
+        return banks >= RC_GETTY_MIN_BANKS;
+    return 1;
 }
 
 /* Is `name` enabled at `level`? Explicit ENABLE_<NAME> wins over preset. */
@@ -174,6 +207,7 @@ static void rc_conf_resolve(struct rc_conf *c)
     c->enable_netd = rc_enabled_at(c, l, "netd");
     c->enable_httpd = rc_enabled_at(c, l, "httpd");
     c->enable_gopherd = rc_enabled_at(c, l, "gopherd");
+    c->enable_getty = rc_enabled_at(c, l, "getty");
 }
 
 static void rc_conf_defaults(struct rc_conf *c)
@@ -181,7 +215,9 @@ static void rc_conf_defaults(struct rc_conf *c)
     memset(c, 0, sizeof *c);
     strcpy(c->vidmode, "80");
     c->exp_dmesg = c->exp_timesync = c->exp_inetd = c->exp_crond = -1;
-    c->exp_netd = c->exp_httpd = c->exp_gopherd = -1;
+    c->exp_netd = c->exp_httpd = c->exp_gopherd = c->exp_getty = -1;
+    c->getty_auto = 1;              /* ENABLE_GETTY absent: AUTO */
+    strcpy(c->getty_args, "9600 8n1");
     c->default_runlevel = RC_DEFAULT_RUNLEVEL;
     c->timesync_host[0] = '\0';
     c->syslog_host[0] = '\0';
@@ -325,6 +361,23 @@ static int rc_conf_parse(const char *text, struct rc_conf *c)
             if (b < 0)
                 return -1;
             c->exp_gopherd = b;
+        } else if (rc_ieq(key, "ENABLE_GETTY")) {
+            /* Tri-state (P6.17): AUTO is not a bool; it leaves the
+             * explicit override unset and marks the mode conditional. */
+            if (rc_ieq(val, "auto")) {
+                c->exp_getty = -1;
+                c->getty_auto = 1;
+            } else {
+                int b = rc_bool(val);
+                if (b < 0)
+                    return -1;
+                c->exp_getty = b;
+                c->getty_auto = 0;
+            }
+        } else if (rc_ieq(key, "GETTY_ARGS")) {
+            if (strlen(val) >= sizeof c->getty_args)
+                return -1;
+            strcpy(c->getty_args, val);
         } else if (rc_ieq(key, "TIMESYNC_HOST")) {
             if (strlen(val) >= sizeof c->timesync_host)
                 return -1;
@@ -386,6 +439,9 @@ static const struct rc_service *rc_service_lookup(const char *name)
         { "netd",     "/bin/netd",     1, 0 },
         { "httpd",    "/bin/httpd",    1, 0 },
         { "gopherd",  "/bin/gopherd",  1, 0 },
+        /* P6.17: getty opens the SSC itself (/dev/ttya0 in slot 2), so the
+         * detached stdio spawn_prog gives every daemon is correct here. */
+        { "getty",    "/bin/getty",    1, 0 },
     };
     unsigned i;
 

@@ -97,6 +97,8 @@ TIMESYNC_HOST=
 ENABLE_INETD=AUTO
 ENABLE_CROND=NO
 ENABLE_NETD=NO
+ENABLE_GETTY=AUTO
+GETTY_ARGS="9600 8n1"
 SYSLOG_HOST=
 # P6.8: boot-time dirty-superblock policy (0 kernel bytes). The kernel
 # already warns when "/" was not unmounted cleanly at mount; FSCK_ON_DIRTY=YES

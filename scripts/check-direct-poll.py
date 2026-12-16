@@ -55,7 +55,8 @@ def run(args, **kw):
 
 
 # ---- pipes, devices, console, serial line ------------------------------------
-r = run([r'nbtest\r', '--on', 'TYPE>', r'abc\r', '--ssc', os.path.join(W, 'poll.ssc'), '--ssc-in', 'SER?', 'xyz'])
+# A2-1247: AUTO getty would eat the ttya0 bytes; stop it first.
+r = run([r'service getty stop; nbtest\r', '--on', 'TYPE>', r'abc\r', '--ssc', os.path.join(W, 'poll.ssc'), '--ssc-in', 'SER?', 'xyz'])
 verdict('pipes, console, ttya0', screen(r.stdout.decode('latin1')))
 
 
@@ -113,7 +114,7 @@ with reserved:
 os.close(from_sim_r)
 os.close(to_sim_w)
 try:
-    cmd = r'nbtest net %d %d %d\r' % (echo.getsockname()[1], listen_port, udp.getsockname()[1])
+    cmd = r'service getty stop; nbtest net %d %d %d\r' % (echo.getsockname()[1], listen_port, udp.getsockname()[1])
     r = run([cmd, '--ssc-fd', str(to_sim_r), str(from_sim_w)], pass_fds=(to_sim_r, from_sim_w))
 finally:
     os.close(to_sim_r)

@@ -57,7 +57,7 @@ class Card:
 
     def command(self, script, chip):
         """The sim's command line for one boot that runs script in msh."""
-        (self.tmp / 'h.msh').write_text(f'{script}\necho HTTPD""DONE\n')
+        (self.tmp / 'h.msh').write_text(f'service getty stop\n{script}\necho HTTPD""DONE\n')  # A2-1247: AUTO getty must not hold the SSC
         disk = self.tmp / 'run.hdv'
         shutil.copyfile(self.base, disk)
         self.put(self.tmp / 'h.msh', '/etc/h.msh', disk=disk)

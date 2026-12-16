@@ -608,7 +608,7 @@ shutil.copyfile(IMAGE, disk)
 saved = os.path.join(W, 'getty-after.hdv')
 ssc = os.path.join(W, 'ssc.out')
 st, sc = run(disk, '--save', saved, '--ssc', ssc, *(on_items([
-    (PROMPT, 'ps >/var/log/p0'),
+    (PROMPT, 'service getty stop; ps >/var/log/p0'),  # A2-1247: AUTO getty owns the line at boot; this section drives its own getty
     ('+0', 'getty -1 -h &'),
     ('+70000000', 'ps >/var/log/p1'),
     ('+12000000', CTRL_C),
@@ -964,7 +964,7 @@ shutil.copyfile(IMAGE, disk)
 ssc = os.path.join(W, 'ppp-ssc.out')
 conf_req = ppp_frame(0xC021, bytes([1, 0x37, 0, 4]))
 st, sc = run(disk, '--ssc', ssc, *(on_items([
-    (PROMPT, 'pppnetd -t -n 2 >/dev/null 2>&1; service pppnetd start'),
+    (PROMPT, 'service getty stop; pppnetd -t -n 2 >/dev/null 2>&1; service pppnetd start'),  # A2-1247: free the SSC from AUTO getty first
     ('+0', 'pppnetd -t -n 150 >/dev/null 2>&1; echo PP""DONE')]) + [
     '--ssc-in', 'n 150 >/dev', '',
     '--ssc-in', '+6000000', ''.join('\\x%02x' % b for b in conf_req),

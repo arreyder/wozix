@@ -35,62 +35,17 @@
 
 #include "rc_conf.h"
 
-#if !defined(SERVICE_HOST)
-#include <ksock.h>
+#ifndef SERVICE_HOST
 #include <kstat.h>
+#include "ssc_slot.h"
 #endif
 
 #define SVC_LOGGER "/bin/logger"
 
-/* A2-1246: P6.14 auto-start rule -- a machine this large has the RAM to
- * run inetd and a chip to give it sockets (the owner's 4 MB RamWorks +
- * Uthernet II). Everything smaller, chipped or not, keeps the rc.conf
- * decision exactly as before. */
-#define SVC_INETD_AUTO_BANKS 8
-
-/* The probe's own temporary listener port. A listening socket needs a real
- * port (0 is not one), so the probe takes a high one nothing uses and closes
- * it at once. */
-#define SVC_INETD_PROBE_PORT 49153u
-
-#if defined(SERVICE_HOST)
-/* Host test hooks: banks and chip presence are inputs, so the decision is
- * unit-tested without a guest (SERVICE_TEST_*, never in the maux build). */
-static int svc_boot_banks(void)
-{
-    const char *v = getenv("SERVICE_TEST_BANKS");
-    return v ? atoi(v) : 0;
-}
-
-static int svc_boot_chip(void)
-{
-    const char *v = getenv("SERVICE_TEST_W5100");
-    return v && atoi(v) > 0;
-}
-#else
-static int svc_boot_banks(void)
-{
-    struct maux_kstat_sys st;
-    if (maux_kstat_sys(&st) != 0)
-        return 0;                       /* stock kernel: no SYS_KSTAT */
-    return (int)st.banks_total;
-}
-
-/* A socket driver answers a listen; no chip/driver/kernel gives ENODEV,
- * ENOSYS or EINVAL. The ephemeral listener is closed at once, so the
- * probe leaves no chip socket or port behind. */
-static int svc_boot_chip(void)
-{
-    int fd = ksock_listen(SVC_INETD_PROBE_PORT);
-    if (fd < 0)
-        return 0;
-    close(fd);
-    return 1;
-}
-#endif
-
-/* Boot order (single pass in `boot`). */
-static const char *const service_names[] = { "vidmode", "dmesg", "timesync", "inetd", "crond", "netd", "httpd", "gopherd" };
+/* Boot order (single pass in `boot`). getty sits after netd: its boot
+ * start is suppressed while netd is enabled (P6.17), and ordering the
+ * check after netd's own start decision keeps that obvious. */
+static const char *const service_names[] = { "vidmode", "dmesg", "timesync", "inetd", "crond", "netd", "getty", "httpd", "gopherd" };
 #define NSERVICES ((int)(sizeof service_names / sizeof service_names[0]))
 
 /* Boot-args file (A2-1105): /boot/cmdline is the existing a2boot handoff
@@ -250,6 +205,21 @@ static int build_argv(const struct rc_service *s, const struct rc_conf *c,
     } else if (strcmp(s->name, "gopherd") == 0) {
         av[ac++] = (char *)"-p";
         av[ac++] = (char *)"70";
+    } else if (strcmp(s->name, "getty") == 0) {
+        /* getty [-s slot] [BAUD [FRAMING]]: pin slot 2 (the SSC the
+         * bench wiring uses) and split GETTY_ARGS into positional
+         * words. An empty GETTY_ARGS leaves getty's own 9600 8n1
+         * default. The copy is static: build_argv's caller spawns
+         * immediately and never retains the pointers. */
+        static char args[RC_HOST_MAX];
+        char *tok;
+        strncpy(args, c->getty_args, sizeof args - 1);
+        args[sizeof args - 1] = '\0';
+        av[ac++] = (char *)"-s";
+        av[ac++] = (char *)"2";
+        for (tok = strtok(args, " \t"); tok && ac < maxa - 1;
+             tok = strtok(NULL, " \t"))
+            av[ac++] = tok;
     } else if (strcmp(s->name, "netd") == 0) {
         /* netd parses its own flags, so it must NOT get the service-name
          * marker the other services take as argv[1]; -t enables the tap
@@ -518,16 +488,20 @@ static int cmd_runlevel(const struct rc_conf *c, int argc, char *argv[], int arg
         printf("runlevel: %d (unchanged)\n", target);
         return 0;
     }
-    /* stop only what the target does not enable (reverse boot order) */
+    /* stop only what the target does not enable (reverse boot order).
+     * getty is exempt from runlevel transitions (P6.17): its start is
+     * machine-gated at boot, and `service getty start|stop` is the
+     * live control; a runlevel change must not spawn it on a box that
+     * failed the boot gate, nor kill a serial console in use. */
     for (i = NSERVICES - 1; i >= 0; --i) {
         const struct rc_service *s = rc_service_lookup(service_names[i]);
-        if (s && s->daemon && svc_enabled(s, c, cur) && !svc_enabled(s, c, target))
+        if (s && strcmp(s->name, "getty") != 0 && s->daemon && svc_enabled(s, c, cur) && !svc_enabled(s, c, target))
             (void)do_stop(s, c, 0);
     }
     /* start only what the target newly enables (boot order) */
     for (i = 0; i < NSERVICES; ++i) {
         const struct rc_service *s = rc_service_lookup(service_names[i]);
-        if (s && svc_enabled(s, c, target) && !svc_enabled(s, c, cur)) {
+        if (s && strcmp(s->name, "getty") != 0 && svc_enabled(s, c, target) && !svc_enabled(s, c, cur)) {
             if (do_start(s, c, 0) != 0)
                 rc = 1;
         }
@@ -626,13 +600,47 @@ static int cmd_fsck(const struct rc_conf *c)
     return st == 4 ? 1 : 2;
 }
 
+/* P6.17 machine probes for the getty boot gate. Target: the kernel's
+ * probed bank count (KSTAT, banks_total includes bank 0) and a slot-2
+ * SSC ROM probe. Host tests may set MAUX_TEST_GETTY_BANKS /
+ * MAUX_TEST_GETTY_SSC2 to exercise the boot matrix without hardware;
+ * unset means "no banks, no SSC", i.e. no autostart. */
+static int getty_banks(void)
+{
+#ifdef SERVICE_HOST
+    const char *v = getenv("MAUX_TEST_GETTY_BANKS");
+    return v ? atoi(v) : 0;
+#else
+    struct maux_kstat_sys ks;
+    return maux_kstat_sys(&ks) == 0 ? (int)ks.banks_total : 0;
+#endif
+}
+
+static int getty_ssc2_present(void)
+{
+#ifdef SERVICE_HOST
+    const char *v = getenv("MAUX_TEST_GETTY_SSC2");
+    return v && atoi(v) != 0;
+#else
+    return ssc_present(2);
+#endif
+}
+
 static int cmd_boot(const struct rc_conf *c)
 {
     int i, level = boot_runlevel(c);
     for (i = 0; i < NSERVICES; ++i) {
         const struct rc_service *s = rc_service_lookup(service_names[i]);
-        if (s && svc_enabled(s, c, level))
+        if (!s)
+            continue;
+        /* getty is machine-gated, not runlevel-gated (P6.17): started
+         * only when rc_getty_should_boot() passes for this box. */
+        if (strcmp(s->name, "getty") == 0) {
+            if (rc_getty_should_boot(c, getty_banks(), getty_ssc2_present()))
+                (void)do_start(s, c, 1);
+        } else if (svc_enabled(s, c, level)) {
             (void)do_start(s, c, 1);
+        }
     }
     /* A2-1246: >= SVC_INETD_AUTO_BANKS probed banks + a chip starts inetd
      * even when the level would leave it off. ENABLE_INETD=NO is an

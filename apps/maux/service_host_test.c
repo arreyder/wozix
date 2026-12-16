@@ -589,99 +589,58 @@ static void test_launch(void)
         }
     }
 
-    /* A2-1246 P6.14: the boot-time hardware rule for inetd. At level 2 the
-     * preset leaves inetd off; >= 8 probed banks + a socket chip starts it
-     * anyway, while ENABLE_INETD=NO, a low bank count, or no chip does not. */
+    /* P6.17: getty lifecycle + boot gate through the real binary.
+     * The hook stands in for /bin/getty; the machine probes come from
+     * the MAUX_TEST_GETTY_* env the host build reads. */
     {
-        char *a_auto[] = { "service", "-f", "RC", "-p", PDIR, "-b", "CMD", "boot", 0 };
-        char cmdpath[192];
-        int ok;
-        snprintf(cmdpath, sizeof cmdpath, "%s/cmdline", TDIR);
-        a_auto[6] = cmdpath;
-        a_auto[2] = rcc;
-        twrite("/cmdline", "cols=80 runlevel=2\n");
-        setenv("SERVICE_TEST_BIN_INETD", "/bin/sleep 611", 1);
+        char *g_status[] = { "service", "-f", "RC", "-p", PDIR, "getty", "status", 0 };
+        char *g_start[] = { "service", "-f", "RC", "-p", PDIR, "getty", "start", 0 };
+        char *g_stop[] = { "service", "-f", "RC", "-p", PDIR, "getty", "stop", 0 };
+        char *g_boot[] = { "service", "-f", "RC", "-p", PDIR, "-b", "CMD", "boot", 0 };
+        char gcmd[192];
+        g_status[2] = g_start[2] = g_stop[2] = g_boot[2] = rcc;
+        snprintf(gcmd, sizeof gcmd, "%s/cmdline", TDIR);
+        g_boot[6] = gcmd;
+        setenv("SERVICE_TEST_BIN_GETTY", "/bin/sleep 611", 1);
+        twrite("/rc", "VIDMODE=\nENABLE_TIMESYNC=NO\nENABLE_GETTY=AUTO\n");
+        twrite("/cmdline", "cols=80\n");
+        r = run_svc(g_status, "/o.txt", "/e.txt");
+        tread("/o.txt", out, sizeof out);
+        check(r == 3 && has(out, "stopped"), "getty: initial stopped=3");
+        r = run_svc(g_start, "/o.txt", "/e.txt");
+        tread("/o.txt", out, sizeof out);
+        check(r == 0 && has(out, "started (pid ") && named_pid("getty") > 0,
+              "getty: start ok");
+        r = run_svc(g_status, "/o.txt", "/e.txt");
+        tread("/o.txt", out, sizeof out);
+        check(r == 0 && has(out, "running (pid "), "getty: status running");
+        r = run_svc(g_stop, "/o.txt", "/e.txt");
+        tread("/o.txt", out, sizeof out);
+        check(r == 0 && has(out, "stopped") && named_pid("getty") == 0,
+              "getty: stop ok");
+        kill_named("getty");
 
-        /* AUTO + 16 banks + chip: started even at level 2 */
-        twrite("/rc", "VIDMODE=\nDEFAULT_RUNLEVEL=2\nENABLE_TIMESYNC=NO\nENABLE_INETD=AUTO\n");
-        {
-            char rp[192];
-            snprintf(rp, sizeof rp, "%s/runlevel", PDIR);
-            unlink(rp);
-        }
-        setenv("SERVICE_TEST_BANKS", "16", 1);
-        setenv("SERVICE_TEST_W5100", "1", 1);
-        r = run_svc(a_auto, "/o.txt", "/e.txt");
-        ok = (r == 0 && read_runlevel_file() == 2 && named_pid("inetd") > 0);
-        check(ok, "boot: AUTO + 16 banks + chip starts inetd at level 2");
-        kill_named("inetd");
-
-        /* no chip: not started */
-        {
-            char rp[192];
-            snprintf(rp, sizeof rp, "%s/runlevel", PDIR);
-            unlink(rp);
-        }
-        setenv("SERVICE_TEST_W5100", "0", 1);
-        r = run_svc(a_auto, "/o.txt", "/e.txt");
-        ok = (r == 0 && named_pid("inetd") == 0);
-        check(ok, "boot: AUTO + 16 banks, no chip keeps inetd off");
-
-        /* too few banks: not started */
-        {
-            char rp[192];
-            snprintf(rp, sizeof rp, "%s/runlevel", PDIR);
-            unlink(rp);
-        }
-        setenv("SERVICE_TEST_BANKS", "7", 1);
-        setenv("SERVICE_TEST_W5100", "1", 1);
-        r = run_svc(a_auto, "/o.txt", "/e.txt");
-        ok = (r == 0 && named_pid("inetd") == 0);
-        check(ok, "boot: AUTO + 7 banks + chip keeps inetd off");
-
-        /* noinetd in the boot cmdline opts the rule out (a chip suite
-         * that needs all four sockets can keep them) */
-        {
-            char rp[192];
-            snprintf(rp, sizeof rp, "%s/runlevel", PDIR);
-            unlink(rp);
-        }
-        twrite("/cmdline", "cols=80 runlevel=2 noinetd\n");
-        setenv("SERVICE_TEST_BANKS", "16", 1);
-        setenv("SERVICE_TEST_W5100", "1", 1);
-        r = run_svc(a_auto, "/o.txt", "/e.txt");
-        ok = (r == 0 && named_pid("inetd") == 0);
-        check(ok, "boot: noinetd cmdline keeps inetd off");
-        twrite("/cmdline", "cols=80 runlevel=2\n");
-
-        /* an explicit NO wins over the hardware rule */
-        {
-            char rp[192];
-            snprintf(rp, sizeof rp, "%s/runlevel", PDIR);
-            unlink(rp);
-        }
-        twrite("/rc", "VIDMODE=\nDEFAULT_RUNLEVEL=2\nENABLE_TIMESYNC=NO\nENABLE_INETD=NO\n");
-        setenv("SERVICE_TEST_BANKS", "16", 1);
-        r = run_svc(a_auto, "/o.txt", "/e.txt");
-        ok = (r == 0 && named_pid("inetd") == 0);
-        check(ok, "boot: ENABLE_INETD=NO + 16 banks + chip keeps inetd off");
-
-        /* YES still wins the other way, on a small unsocketed machine */
-        {
-            char rp[192];
-            snprintf(rp, sizeof rp, "%s/runlevel", PDIR);
-            unlink(rp);
-        }
-        twrite("/rc", "VIDMODE=\nDEFAULT_RUNLEVEL=2\nENABLE_TIMESYNC=NO\nENABLE_INETD=YES\n");
-        setenv("SERVICE_TEST_BANKS", "1", 1);
-        setenv("SERVICE_TEST_W5100", "0", 1);
-        r = run_svc(a_auto, "/o.txt", "/e.txt");
-        ok = (r == 0 && named_pid("inetd") > 0);
-        check(ok, "boot: ENABLE_INETD=YES starts inetd regardless of hardware");
-        kill_named("inetd");
-        unsetenv("SERVICE_TEST_BIN_INETD");
-        unsetenv("SERVICE_TEST_BANKS");
-        unsetenv("SERVICE_TEST_W5100");
+        /* boot gate: AUTO + 64 banks + SSC -> started */
+        setenv("MAUX_TEST_GETTY_BANKS", "64", 1);
+        setenv("MAUX_TEST_GETTY_SSC2", "1", 1);
+        r = run_svc(g_boot, "/o.txt", "/e.txt");
+        check(r == 0 && named_pid("getty") > 0, "getty boot: AUTO multi-bank+SSC starts");
+        kill_named("getty");
+        /* boot gate: ENABLE_NETD=YES suppresses */
+        twrite("/rc", "VIDMODE=\nENABLE_TIMESYNC=NO\nENABLE_GETTY=AUTO\nENABLE_NETD=YES\n");
+        r = run_svc(g_boot, "/o.txt", "/e.txt");
+        check(r == 0 && named_pid("getty") == 0, "getty boot: ENABLE_NETD=YES suppresses");
+        /* boot gate: <8 banks suppresses AUTO, manual start still works */
+        twrite("/rc", "VIDMODE=\nENABLE_TIMESYNC=NO\nENABLE_GETTY=AUTO\n");
+        setenv("MAUX_TEST_GETTY_BANKS", "7", 1);
+        r = run_svc(g_boot, "/o.txt", "/e.txt");
+        check(r == 0 && named_pid("getty") == 0, "getty boot: AUTO <8 banks suppressed");
+        r = run_svc(g_start, "/o.txt", "/e.txt");
+        check(r == 0 && named_pid("getty") > 0, "getty: manual start ignores bank gate");
+        kill_named("getty");
+        unsetenv("MAUX_TEST_GETTY_BANKS");
+        unsetenv("MAUX_TEST_GETTY_SSC2");
+        unsetenv("SERVICE_TEST_BIN_GETTY");
     }
 
     /* A2-611: the suite stops and reaps every daemon it started, and the
@@ -805,6 +764,33 @@ int main(int argc, char *argv[])
     check(rc_enabled_at(&c, 1, "httpd") == 0 && rc_enabled_at(&c, 3, "httpd") == 1 &&
               rc_enabled_at(&c, 3, "gopherd") == 1 && rc_enabled_at(&c, 2, "gopherd") == 1,
           "rc_enabled_at: preset per level, gopherd explicit sticks");
+    /* P6.17 getty tri-state */
+    check(rc_conf_parse("", &c) == 0 && c.enable_getty == 1 && c.getty_auto == 1 &&
+              c.exp_getty == -1 && strcmp(c.getty_args, "9600 8n1") == 0,
+          "getty defaults: AUTO candidate, 9600 8n1");
+    check(rc_conf_parse("ENABLE_GETTY=AUTO\n", &c) == 0 && c.enable_getty == 1 &&
+              c.getty_auto == 1 && c.exp_getty == -1, "ENABLE_GETTY=AUTO");
+    check(rc_conf_parse("enable_getty=yes\n", &c) == 0 && c.enable_getty == 1 &&
+              c.getty_auto == 0 && c.exp_getty == 1, "ENABLE_GETTY=YES explicit");
+    check(rc_conf_parse("ENABLE_GETTY=NO\nGETTY_ARGS=\"19200 8n1\"\n", &c) == 0 &&
+              c.enable_getty == 0 && c.getty_auto == 0 &&
+              strcmp(c.getty_args, "19200 8n1") == 0, "ENABLE_GETTY=NO + GETTY_ARGS");
+    check(rc_conf_parse("ENABLE_GETTY=maybe\n", &c) != 0, "ENABLE_GETTY=maybe rejected");
+    check(rc_conf_parse("ENABLE_GETTY=AUTO\nENABLE_NETD=YES\n", &c) == 0 &&
+              rc_getty_should_boot(&c, 64, 1) == 0,
+          "getty boot: ENABLE_NETD=YES suppresses AUTO");
+    check(rc_conf_parse("ENABLE_GETTY=AUTO\n", &c) == 0 &&
+              rc_getty_should_boot(&c, 7, 1) == 0 && rc_getty_should_boot(&c, 8, 1) == 1 &&
+              rc_getty_should_boot(&c, 64, 0) == 0 && rc_getty_should_boot(&c, 64, 1) == 1,
+          "getty boot: AUTO needs >=8 banks and SSC");
+    check(rc_conf_parse("ENABLE_GETTY=YES\n", &c) == 0 &&
+              rc_getty_should_boot(&c, 1, 1) == 1 && rc_getty_should_boot(&c, 64, 0) == 0,
+          "getty boot: explicit YES drops bank condition");
+    check(rc_conf_parse("ENABLE_GETTY=NO\n", &c) == 0 &&
+              rc_getty_should_boot(&c, 64, 1) == 0, "getty boot: NO never starts");
+    check(rc_conf_parse("DEFAULT_RUNLEVEL=3\n", &c) == 0 && c.enable_netd == 1 &&
+              rc_getty_should_boot(&c, 64, 1) == 0,
+          "getty boot: level-3 netd preset suppresses AUTO");
     {
         int lv = 0;
         check(rc_parse_boot_runlevel("cols=80 runlevel=1 quiet", &lv) == 0 && lv == 1,
@@ -840,6 +826,8 @@ int main(int argc, char *argv[])
     check(s && s->daemon && strcmp(s->path, "/bin/httpd") == 0, "httpd daemon descriptor");
     s = rc_service_lookup("gopherd");
     check(s && s->daemon && strcmp(s->path, "/bin/gopherd") == 0, "gopherd daemon descriptor");
+    s = rc_service_lookup("getty");
+    check(s && s->daemon && strcmp(s->path, "/bin/getty") == 0, "getty daemon descriptor");
     check(rc_runlevel_path(pp, sizeof pp) == 0 && strcmp(pp, "/tmp/runlevel") == 0,
           "runlevel file path = /tmp/runlevel");
 

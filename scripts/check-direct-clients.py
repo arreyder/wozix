@@ -64,7 +64,8 @@ class Card:
 
     def run(self, lines, chip, fds=(), noinetd=False):
         """boot, run the lines in msh: (screen, sim output, {path: bytes} reader)"""
-        (self.tmp / 'c.msh').write_text('\n'.join(lines) + '\necho CLI""DONE\n')
+        # A2-1247: stop the AUTO getty first -- the gateway sections drive the SSC.
+        (self.tmp / 'c.msh').write_text('service getty stop\n' + '\n'.join(lines) + '\necho CLI""DONE\n')
         disk, saved = self.tmp / 'run.hdv', self.tmp / 'after.hdv'
         shutil.copyfile(self.base, disk)
         saved.unlink(missing_ok=True)
