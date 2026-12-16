@@ -43,6 +43,7 @@ use crate::case::{
     RcpCase, rcp_gen,
     HcpCase, HcpOp, hcp_gen,
     TipCase, TipInput, tip_gen,
+    PwdbCase, PwdbOp, pwdb_gen,
 };
 use crate::guest::{self, CaptureSummary};
 use crate::ticket::FailureRecord;
@@ -1913,6 +1914,7 @@ find_arms! {
     "rc_conf_parse" => rcp_gen(), RcpCase, crate::rc_conf_parse::run_rcp_clean;
     "httpd_core_parse" => hcp_gen(), HcpCase, crate::httpd_core_parse::run_hcp_clean;
     "telnet_iac_proto" => tip_gen(), TipCase, crate::telnet_iac_proto::run_tip_clean;
+    "pwdb_pwhash" => pwdb_gen(), PwdbCase, crate::pwdb_pwhash::run_pwdb_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4671,7 +4673,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 46] = [
+const SLICES: [(&str, SliceFn); 47] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4718,6 +4720,7 @@ const SLICES: [(&str, SliceFn); 46] = [
     ("rc_conf_parse", run_rcp_slice),
     ("httpd_core_parse", run_hcp_slice),
     ("telnet_iac_proto", run_tip_slice),
+    ("pwdb_pwhash", run_pwp_slice),
 ];
 
 // Keep CardState referenced for coverage consumers of copy cases.
@@ -4967,5 +4970,112 @@ fn run_tip_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("telnet_iac_proto", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_pwp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<PwdbCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_pwdb_pwhash", seed, budget), pwdb_gen(), |case: PwdbCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            let mut loads = 0u64;
+            let mut lines = 0u64;
+            let mut finds = 0u64;
+            let mut hashes = 0u64;
+            let mut checks = 0u64;
+            let mut updates = 0u64;
+            for op in &case.ops {
+                match op {
+                    PwdbOp::Load { .. } | PwdbOp::Unlink => loads += 1,
+                    PwdbOp::Ent { .. } => lines += 1,
+                    PwdbOp::Find { .. } => finds += 1,
+                    PwdbOp::Hash { .. } => hashes += 1,
+                    PwdbOp::Check { .. } => checks += 1,
+                    PwdbOp::Set { .. } => updates += 1,
+                    PwdbOp::Lock { .. } | PwdbOp::NewDir { .. } => {}
+                }
+            }
+            a.coverage.insert(format!("loads_{}", len_bucket(loads)));
+            a.coverage.insert(format!("ops_{}", len_bucket(case.ops.len() as u64)));
+            if lines > 0 {
+                a.coverage.insert("lines".into());
+            }
+            if finds > 0 {
+                a.coverage.insert("finds".into());
+            }
+            if hashes > 0 {
+                a.coverage.insert("hashes".into());
+            }
+            if checks > 0 {
+                a.coverage.insert("checks".into());
+            }
+            if updates > 0 {
+                a.coverage.insert("updates".into());
+            }
+            if case.ops.iter().any(|op| matches!(op, PwdbOp::Lock { .. } | PwdbOp::NewDir { .. })) {
+                a.coverage.insert("fs_gates".into());
+            }
+            match crate::pwdb_pwhash::run_pwdb(&case, crate::pwdb_pwhash::PwdbMut::Clean) {
+                Ok(r) => {
+                    if r.passed {
+                        a.passed += 1
+                    } else {
+                        a.failed += 1
+                    }
+                }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE {
+                s.push(case);
+            }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    // Guaranteed witness for the primary mutation: a canonical
+    // seven-field record parses as shipped and vanishes once the rule
+    // needs eight colons.
+    stored.insert(
+        0,
+        PwdbCase::new(vec![
+            PwdbOp::Load {
+                file: b"root:$rT.0abcdefghijk:0:0:Super User:/root:/bin/msh\n".to_vec(),
+            },
+            PwdbOp::Ent { off: 0 },
+        ]),
+    );
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in crate::pwdb_pwhash::PwdbMut::ALL {
+            if m == crate::pwdb_pwhash::PwdbMut::Clean {
+                continue;
+            }
+            kill.attempts += 1;
+            if let Ok(r) = crate::pwdb_pwhash::run_pwdb(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::pwdb_pwhash::run_pwdb(c, crate::pwdb_pwhash::PwdbMut::Clean),
+            crate::pwdb_pwhash::run_pwdb(c, crate::pwdb_pwhash::PwdbMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("pwdb_pwhash", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 

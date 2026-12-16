@@ -10244,3 +10244,408 @@ fn mutate_tip(c: &TipCase, g: &mut Source) -> TipCase {
 pub fn tip_gen() -> impl ephyra::Gen<Value = TipCase> {
     gen_tip.with_shrink(shrink_tip).with_mutate(mutate_tip).boxed()
 }
+
+// ---------------------------------------------------------------------------
+// pwdb_pwhash (A2-1285, ROCK-47): the /etc/passwd reader/updater and the
+// XTEA password hash of apps/maux/pwdb.h and apps/maux/pwhash.h.
+// ---------------------------------------------------------------------------
+
+pub const PWP_MAX_OPS: usize = 16;
+pub const PWP_MAX_FILE: usize = 3000;
+pub const PWP_MAX_ARG: usize = 128;
+pub const PWP_BUF_BYTES: usize = 2064;
+
+/// One call into the pinned headers (each op is one line of the harness
+/// script and one compared record). `cstr`-truncated inputs are passed
+/// as they are: the C and the model both stop at the first NUL.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PwdbOp {
+    Load { file: Vec<u8> },
+    Unlink,
+    Lock { held: bool },
+    NewDir { dir: bool },
+    Ent { off: u32 },
+    Find { name: Vec<u8> },
+    Hash { pw: Vec<u8>, salt: Vec<u8> },
+    Check { stored: Vec<u8>, pw: Vec<u8> },
+    Set { name: Vec<u8>, field: Vec<u8> },
+}
+
+impl PwdbOp {
+    pub fn size(&self) -> u64 {
+        match self {
+            PwdbOp::Load { file } => file.len() as u64 + 1,
+            PwdbOp::Unlink => 1,
+            PwdbOp::Lock { .. } | PwdbOp::NewDir { .. } => 1,
+            PwdbOp::Ent { .. } => 2,
+            PwdbOp::Find { name } => name.len() as u64 + 1,
+            PwdbOp::Hash { pw, salt } => (pw.len() + salt.len()) as u64 + 1,
+            PwdbOp::Check { stored, pw } => (stored.len() + pw.len()) as u64 + 1,
+            PwdbOp::Set { name, field } => (name.len() + field.len()) as u64 + 1,
+        }
+    }
+}
+
+/// One pwdb_pwhash case: a short op script. The file, the name, the
+/// field and the passwords stay inside the harness buffers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PwdbCase {
+    pub ops: Vec<PwdbOp>,
+}
+
+impl PwdbCase {
+    pub fn new(ops: Vec<PwdbOp>) -> Self {
+        PwdbCase { ops }
+    }
+    pub fn in_support(&self) -> bool {
+        if self.ops.is_empty() || self.ops.len() > PWP_MAX_OPS {
+            return false;
+        }
+        self.ops.iter().all(|op| match op {
+            PwdbOp::Load { file } => file.len() <= PWP_MAX_FILE,
+            PwdbOp::Unlink => true,
+            PwdbOp::Lock { .. } | PwdbOp::NewDir { .. } => true,
+            PwdbOp::Ent { off } => (*off as usize) < PWP_BUF_BYTES,
+            PwdbOp::Find { name } => name.len() <= PWP_MAX_ARG,
+            PwdbOp::Hash { pw, salt } => pw.len() <= PWP_MAX_ARG && salt.len() <= 8,
+            PwdbOp::Check { stored, pw } => {
+                stored.len() <= PWP_MAX_ARG && pw.len() <= PWP_MAX_ARG
+            }
+            PwdbOp::Set { name, field } => {
+                name.len() <= PWP_MAX_ARG && field.len() <= PWP_MAX_ARG
+            }
+        })
+    }
+    pub fn size(&self) -> u64 {
+        self.ops.iter().map(|o| o.size()).sum::<u64>() + 1
+    }
+}
+
+fn pwp_name(g: &mut Source) -> Vec<u8> {
+    let pool: [&[u8]; 12] = [
+        b"root",
+        b"apple",
+        b"bin",
+        b"nobody",
+        b"",
+        b"u",
+        b"#",
+        b"x\x00y",
+        b"long-name-beyond-23-chars",
+        b"a",
+        b"root\x00",
+        b"UPPER",
+    ];
+    pool[g.index(pool.len())].to_vec()
+}
+
+fn pwp_hash_field(g: &mut Source) -> Vec<u8> {
+    match g.int(0u32..8) {
+        0 => Vec::new(),
+        1 => b"x".to_vec(),
+        2 => b"*".to_vec(),
+        3 => b"$short".to_vec(),
+        4 => {
+            let mut v = b"$".to_vec();
+            v.extend(std::iter::repeat(b'a').take(*g.pick(&[14usize, 15, 16, 17])));
+            v
+        }
+        5 => {
+            let mut v = b"$".to_vec();
+            for _ in 0..4 {
+                v.push(*g.pick(&[b'a', b'A', b'9', b'.', b'/', b'z']));
+            }
+            for _ in 0..11 {
+                v.push(*g.pick(&[b'a', b'B', b'7', b'+', b'_', b'Z']));
+            }
+            v
+        }
+        6 => {
+            let n = *g.pick(&[0usize, 1, 16, 17, 31, 32, 33, 46, 47, 48, 63]);
+            (0..n).map(|_| *g.pick(&[b'a', b'$', b'x', b'0'])).collect()
+        }
+        _ => {
+            let n = *g.pick(&[8usize, 12, 16, 20, 24, 25, 26]);
+            (0..n).map(|i| b'a' + (i % 26) as u8).collect()
+        }
+    }
+}
+
+fn pwp_pw(g: &mut Source) -> Vec<u8> {
+    match g.int(0u32..6) {
+        0 => Vec::new(),
+        1 => {
+            // every length up to 26, one block and two
+            let n = g.int(0usize..=26);
+            (0..n).map(|i| b'a' + (i % 26) as u8).collect()
+        }
+        2 => b"apple".to_vec(),
+        3 => {
+            let mut v = vec![b'q'; 30];
+            v.truncate(*g.pick(&[11usize, 12, 13, 23, 24, 25]));
+            v
+        }
+        4 => {
+            let n = g.int(1usize..=24);
+            (0..n)
+                .map(|_| *g.pick(&[b'a', b'A', b'0', b'!', 0x80, b' ', b'\t']))
+                .collect()
+        }
+        _ => b"p\x00ss".to_vec(),
+    }
+}
+
+fn pwp_salt(g: &mut Source) -> Vec<u8> {
+    match g.int(0u32..5) {
+        0 => b"aP.1".to_vec(),
+        1 => b"Zz09".to_vec(),
+        2 => Vec::new(),
+        3 => {
+            let n = g.int(1usize..=4);
+            (0..n).map(|_| *g.pick(&[b'a', b'/', b'9', b'Z'])).collect()
+        }
+        _ => {
+            let n = *g.pick(&[4usize, 5, 8]);
+            (0..n).map(|_| *g.pick(&[b'.', b'0', b'A', b'z', 0x80])).collect()
+        }
+    }
+}
+
+fn pwp_record(g: &mut Source) -> Vec<u8> {
+    match g.int(0u32..14) {
+        0 => b"root:$rT.0abcdefghijk:0:0:Super User:/root:/bin/msh\n".to_vec(),
+        1 => b"apple::1000:100:Apple User:/home/apple:/bin/msh\n".to_vec(),
+        2 => b"bin:*:1:1:System:/bin:/bin/false\n".to_vec(),
+        3 => b"short:x:5\n".to_vec(),
+        4 => b"last:x:7:7:L:/l:/bin/msh".to_vec(),
+        5 => b"# comment with colons: a:b:c\n".to_vec(),
+        6 => b"\n".to_vec(),
+        7 => b"u:hash:12x:006:/d:/s\n".to_vec(),
+        8 => b"v::4294967296:4294967295:/d:/s\n".to_vec(),
+        9 => b"w::007:08:/d:/s\r\n".to_vec(),
+        10 => {
+            let mut v = b"n\x00ame:$x:1:2:L:/d:/s\n".to_vec();
+            v.push(0x80);
+            v
+        }
+        11 => b"a:b:1:2:3:4:5:6:7:8\n".to_vec(),
+        12 => b"#no newline comment".to_vec(),
+        _ => {
+            // buckets of colons and truncation numbers
+            let mut v = Vec::new();
+            let c = *g.pick(&[0usize, 1, 5, 6, 7, 8, 9]);
+            for i in 0..=c {
+                if i > 0 {
+                    v.push(b':');
+                }
+                let n = if i == 0 {
+                    *g.pick(&[1usize, 23, 24, 25])
+                } else if i == 5 {
+                    *g.pick(&[0usize, 46, 47, 48, 49])
+                } else if i == 6 {
+                    *g.pick(&[0usize, 30, 31, 32, 33])
+                } else {
+                    *g.pick(&[0usize, 3, 17, 19, 20, 21])
+                };
+                for j in 0..n {
+                    v.push(*g.pick(&[b'a' + (j % 5) as u8, b'0' + (j % 3) as u8, b'.', 0x80]));
+                }
+            }
+            let term: [&[u8]; 3] = [b"\n", b"", b"\r\n"];
+            v.extend_from_slice(term[g.index(term.len())]);
+            v
+        }
+    }
+}
+
+fn pwp_big_file(n: usize) -> Vec<u8> {
+    let mut f = b"u::1:1:G:/d:/s\n".to_vec();
+    let need = n.saturating_sub(f.len());
+    if need >= 2 {
+        f.push(b'#');
+        f.extend(std::iter::repeat(b'a').take(need - 2));
+        f.push(b'\n');
+    } else if need == 1 {
+        f.push(b'\n');
+    }
+    f
+}
+
+fn pwp_file(g: &mut Source) -> Vec<u8> {
+    match g.int(0u32..10) {
+        0 => Vec::new(),
+        1 => pwp_record(g),
+        2 => pwp_big_file(*g.pick(&[1999usize, 2000, 2001, 2002, 2048, 2064])),
+        3 => {
+            let mut f = pwp_record(g);
+            f.push(b'\n');
+            f
+        }
+        4 => {
+            let mut f = pwp_record(g);
+            f.extend_from_slice(&pwp_record(g));
+            f
+        }
+        _ => {
+            let n = g.int(1usize..=4);
+            let mut f = Vec::new();
+            for _ in 0..n {
+                f.extend_from_slice(&pwp_record(g));
+            }
+            if f.len() > PWP_MAX_FILE {
+                f.truncate(PWP_MAX_FILE);
+            }
+            f
+        }
+    }
+}
+
+fn gen_pwp_op(g: &mut Source) -> PwdbOp {
+    match g.int(0u32..13) {
+        0 => PwdbOp::Load { file: pwp_file(g) },
+        1 => PwdbOp::Unlink,
+        2 => PwdbOp::Lock { held: g.bool() },
+        3 => PwdbOp::NewDir { dir: g.bool() },
+        4 | 5 => PwdbOp::Ent {
+            off: *g.pick(&[0u32, 1, 2, 16, 17, 119, 1024, 1999, 2000, 2001, 2063]),
+        },
+        6 => PwdbOp::Ent { off: g.int(0u32..48) },
+        7 => PwdbOp::Find { name: pwp_name(g) },
+        8 => PwdbOp::Hash { pw: pwp_pw(g), salt: pwp_salt(g) },
+        9 => PwdbOp::Check { stored: pwp_hash_field(g), pw: pwp_pw(g) },
+        10 | 11 => PwdbOp::Set { name: pwp_name(g), field: pwp_hash_field(g) },
+        _ => PwdbOp::Set {
+            name: pwp_name(g),
+            field: {
+                // the 2032-byte edit bound: a long field on a big file
+                let n = *g.pick(&[16usize, 31, 32, 33, 64]);
+                (0..n).map(|i| b'a' + (i % 26) as u8).collect()
+            },
+        },
+    }
+}
+
+fn gen_pwp(g: &mut Source) -> PwdbCase {
+    let n = g.int(1usize..=PWP_MAX_OPS);
+    let mut ops = Vec::with_capacity(n);
+    ops.push(match g.int(0u32..4) {
+        0 => PwdbOp::Unlink,
+        1 | 2 => PwdbOp::Load { file: pwp_file(g) },
+        _ => gen_pwp_op(g),
+    });
+    while ops.len() < n {
+        ops.push(gen_pwp_op(g));
+    }
+    let mut c = PwdbCase { ops };
+    if !c.in_support() {
+        c = PwdbCase { ops: vec![PwdbOp::Load { file: pwp_file(g) }] };
+    }
+    c
+}
+
+fn shrink_pwp(c: &PwdbCase, visitor: &mut dyn FnMut(PwdbCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: PwdbCase,
+                     visitor: &mut dyn FnMut(PwdbCase) -> ControlFlow<()>|
+     -> ControlFlow<()> {
+        if cand.in_support() && cand.size() < c.size() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    try_visit(PwdbCase { ops: Vec::new() }, visitor)?;
+    if c.ops.len() > 1 {
+        try_visit(PwdbCase { ops: c.ops[..c.ops.len() / 2].to_vec() }, visitor)?;
+        try_visit(PwdbCase { ops: c.ops[c.ops.len() / 2..].to_vec() }, visitor)?;
+    }
+    for i in 0..c.ops.len() {
+        let mut ops = c.ops.clone();
+        ops.remove(i);
+        try_visit(PwdbCase { ops }, visitor)?;
+    }
+    for i in 0..c.ops.len() {
+        for shorter in shrink_pwp_op(&c.ops[i]) {
+            let mut ops = c.ops.clone();
+            ops[i] = shorter;
+            try_visit(PwdbCase { ops }, visitor)?;
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn shrink_pwp_op(op: &PwdbOp) -> Vec<PwdbOp> {
+    let mut out = Vec::new();
+    match op {
+        PwdbOp::Load { file } if !file.is_empty() => {
+            out.push(PwdbOp::Load { file: Vec::new() });
+            if file.len() > 1 {
+                out.push(PwdbOp::Load { file: file[..file.len() / 2].to_vec() });
+                out.push(PwdbOp::Load { file: file[file.len() / 2..].to_vec() });
+            }
+        }
+        PwdbOp::Ent { off } if *off > 0 => {
+            out.push(PwdbOp::Ent { off: off / 2 });
+            out.push(PwdbOp::Ent { off: off - 1 });
+        }
+        PwdbOp::Find { name } if name.len() > 1 => {
+            out.push(PwdbOp::Find { name: name[..name.len() - 1].to_vec() });
+            out.push(PwdbOp::Find { name: name[..name.len() / 2].to_vec() });
+        }
+        PwdbOp::Hash { pw, salt } => {
+            if pw.len() > 1 {
+                out.push(PwdbOp::Hash { pw: pw[..pw.len() / 2].to_vec(), salt: salt.clone() });
+            } else if !pw.is_empty() {
+                out.push(PwdbOp::Hash { pw: Vec::new(), salt: salt.clone() });
+            }
+            if !salt.is_empty() {
+                out.push(PwdbOp::Hash { pw: pw.clone(), salt: salt[..salt.len() - 1].to_vec() });
+            }
+        }
+        PwdbOp::Check { stored, pw } => {
+            if stored.len() > 1 {
+                out.push(PwdbOp::Check { stored: stored[..stored.len() / 2].to_vec(), pw: pw.clone() });
+            }
+            if !stored.is_empty() {
+                out.push(PwdbOp::Check { stored: Vec::new(), pw: pw.clone() });
+            }
+            if pw.len() > 1 {
+                out.push(PwdbOp::Check { stored: stored.clone(), pw: pw[..pw.len() / 2].to_vec() });
+            }
+        }
+        PwdbOp::Set { name, field } => {
+            if !name.is_empty() {
+                out.push(PwdbOp::Set { name: Vec::new(), field: field.clone() });
+            }
+            if !field.is_empty() {
+                out.push(PwdbOp::Set { name: name.clone(), field: Vec::new() });
+            }
+            if field.len() > 1 {
+                out.push(PwdbOp::Set { name: name.clone(), field: field[..field.len() / 2].to_vec() });
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn mutate_pwp(c: &PwdbCase, g: &mut Source) -> PwdbCase {
+    let mut m = c.clone();
+    if m.ops.is_empty() {
+        m.ops.push(gen_pwp_op(g));
+    } else if m.ops.len() >= PWP_MAX_OPS || g.bool() {
+        let i = g.int(0usize..m.ops.len());
+        m.ops[i] = gen_pwp_op(g);
+    } else {
+        let i = g.int(0usize..=m.ops.len());
+        let op = gen_pwp_op(g);
+        m.ops.insert(i, op);
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the pwdb_pwhash slice, shrinker/mutator attached.
+pub fn pwdb_gen() -> impl ephyra::Gen<Value = PwdbCase> {
+    gen_pwp.with_shrink(shrink_pwp).with_mutate(mutate_pwp).boxed()
+}
