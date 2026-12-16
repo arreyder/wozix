@@ -51,6 +51,7 @@ A2-1065 section are HOST microbenchmarks, not MAME measurements.
 | 34 | **Batched annex state scan in the kernel cold segment (`KSTAT_MASK` op 2)** | HOST | A2-1103 HOST a2emu65: op 1 body **2,037 cyc/call** (48 = 97,786) vs op 2 **3,055 cyc once** (**96.9%** less kernel time). Matched mos-sim consumer scans + the measured bodies and a 250 cyc/syscall trap: gopherd `/status` 179,887 → 71,783 (**−60.1%**), httpd `/status` 111,797 → 3,567 (**−96.8%**), top scan 112,085 → 25,667 (**−77.1%**), outputs byte-identical. Flat 1,088 → 1,074 B free; KSEG 1,148 → 1,060 B free. | Direct kernel `src/kernel/kstmask.s` (KSEG) + `prockstat.s` op 2; SDK `maux_kstat_mask`; top/httpd/gopherd/sysmon/iotop/mem. | One 48-slot syscall beats 48 per-slot calls for whole-table scans: keep the caller-copy tail flat, mask the RAMRD window, mask IRQs around `KSEG_CALL`, and keep the per-slot loop as the pre-patch fallback. |
 | 35 | **16× literal unroll of a fixed-address, fixed-length kernel page copy** | HOST | A2-1186 HOST a2emu65 (`scripts/bench-spawn-stamp.py`, production bodies byte-compared to the built listing): `PRC_STMP_BANK` 256 B body **3,655 → 2,935 cycles (19.49% fewer)** / 14.28 → 11.46 cyc/B, routine 3,694 → 2,974, on every spawn and fork-deep copy; +105 B flat (headroom 1,871 → 1,766 B on the combined tree, floor 512 intact). | Direct kernel patch `0031` (`src/kernel/procspawn3.s` `PRC_STMP_BANK`). | Fixed template address + fixed 256 B: the unroll needs no self-modification and no page-advance code, so the patch cost of the A2-1057 copy candidates disappears. Amortise the 2-cycle `iny` over 16 bytes; keep the loop order and the wrap exit. |
 | 36 | **Per-pid occupancy bitmap maintained at the single writer** | HOST | A2-1198 HOST a2emu65 on the built kernel (`scripts/test-fd-bitmap.py`): `PRC_FND_FR_FD` lowest-free-fd 121.8 / 305.8 / 489.8 / 526.8 → **76.9 / 124.9 / 172.9 / 208.9 cyc/call** (free@3/5/7/none, −37% to −65%) by reading `K_FD_BMAP[pid]` bits 3..7 instead of probing `PRC_GET_FDOBJ` per slot (~92 cyc/probe); +112 B flat (1,766 → 1,654 B, floor 512). | Direct kernel patch `0032`: `K_FD_BMAP` in `sched.s`, maintained in `PRC_SET_FDOBJ` (`procfd.s`, the only runtime FDOBJ writer), zeroed in `SCH_CREATE`. | When every mutation funnels through one writer, a bitmap maintained there (plus zeroing at pid birth) replaces repeated indirect probes with one indexed load — the same shape as `K_BLK_N`/`K_PAR_NCHILD`, with the writer case as the completeness pin. |
+| 37 | **Eight stride-32 `stz abs,x` lanes clear the sec-21 zero page** | HOST | A2-1200 HOST a2emu65 (production `PRC_ZERO_PG` + `BankCopyZ` zero path, two dest alignments; re-proved on the combined `0029`–`0034` tree at A2-1207): routine **2,333 → 1,863 cyc (20.15% fewer)**, fill body 8.375 → **5.875 cyc/B**; `MAUXPLAY.SYSTEM` +136 B (flat 1,654 → **1,518 B**, floor 512). Two lane counts measured and rejected: stride-64 **14.40%** (<15%) and stride-16 **17.45%** (its ~346 B patch eats the fill saving). | Direct kernel `src/kernel/bankcopy.s` `BC_ZPAGE` via `os/maux/direct/kernel/0034-A2-1200-zero-page-fill.patch`; `scripts/bench-zero-page.py`. | Give each lane its own patched `stz abs,x` base and share one `inx`/`cpx #32` across 32 bytes. Patch the bases while RAMWRT is still **main** — under the child's window a patch store lands in the child bank, not in this code. Keep the `$C000` guard and the 80STORE bracket untouched. |
 
 **Candidate pattern, no retained measurement.** *Pipelined I/O + compute overlap* —
 hide peripheral/serial/SmartPort/W5100 wait latency behind useful CPU work
@@ -114,8 +115,10 @@ against host expectations, and stack and softswitch state at exit.
 | Fused CRC and copy | **10.74–11.35%** fewer cycles than the same table CRC after a separate aligned copy. Reject below the 15% threshold. |
 | Device-wait overlap | Defer W5100 overlap until a fixture models completion and accounts for serialized indirect-pointer access. The SmartPort firmware call is synchronous and IRQ-masked, so the caller cannot run payload compute during it. Pipe back-pressure needs a wakeup/scheduler fixture. |
 | Nibble-table `ppp_fcs16` ASM (A2-1019) | **Superseded:** **28–29%** fewer cycles than the bit loop (not 52%, which was against cc65 C), +79 B. The tableless byte fold (#20) is 41% faster again and 66 B smaller. | A2-1027 |
-| Fixed-size copy/clear kernels into production (A2-1019) | **Skipped:** the hot generic paths are already unrolled (`COPYIN_LC` 4× at 12.25 cyc/B A2-909, `COPYOUT_ENTRY` A2-890, `w5100.s` 4×, `cogs.s` 8×). The A2-1011 candidates are fixed-address, page-aligned specializations and no production site with that shape was identified. Pipe loops: next row. **Update (A2-1186):** `PRC_STMP_BANK` *is* such a site — fixed `FFP_SYSC_ENT` template (`$2348`), fixed 256 B — and the 16× literal unroll kept the loop order and saved **19.49%** of the routine on every spawn/fork-deep copy without any self-modification (Proven row #35). | A2-1019, A2-1027 |
-| Wider unroll of the kernel pipe copies (A2-1030) | **Skipped:** pipes move through `BankCopy` (`COPYIN` then `COPYOUT` via a Main bounce buffer), both already 4×. `a2emu65` on the built direct kernel, JSR to RTS: `COPYIN` 14.23 / 13.24 / 12.82 and `COPYOUT` 14.47 / 13.48 / 13.06 cyc/B at 64 / 128 / 254 B. 8× would save about 0.6 cyc/B (under 5%, below the 15% bar) and needs new flat/LC bytes. | `scripts/bench-pipe-copy.py` |
+| Fixed-size copy/clear kernels into production (A2-1019) | **Skipped:** the hot generic paths are already unrolled (`COPYIN_LC` 4× at 12.25 cyc/B A2-909, `COPYOUT_ENTRY` A2-890, `w5100.s` 4×, `cogs.s` 8×). The A2-1011 candidates are fixed-address, page-aligned specializations and no production site with that shape was identified. Pipe loops: next row. **Update (A2-1186):** `PRC_STMP_BANK` *is* such a site — fixed `FFP_SYSC_ENT` template (`$2348`), fixed 256 B — and the 16× literal unroll kept the loop order and saved **19.49%** of the routine on every spawn/fork-deep copy without any self-modification (Proven row #35). **Update (A2-1200, folded as A2-1207):** the sec-21 zero page (`PRC_ZERO_PG` → `BankCopyZ` `BC_ZPAGE`) is the other fixed-size site — eight stride-32 patched `stz abs,x` lanes landed at **20.15%** (Proven row #37). | A2-1019, A2-1027 · A2-1186, A2-1200 |
+| Wider unroll of the kernel pipe copies (A2-1030) | **Skipped:** pipes move through `BankCopy` (`COPYIN` then `COPYOUT` via a Main bounce buffer), both already 4×. `a2emu65` on the built direct kernel, JSR to RTS: `COPYIN` 14.23 / 13.24 / 12.82 and `COPYOUT` 14.47 / 13.48 / 13.06 cyc/B at 64 / 128 / 254 B. 8× would save about 0.6 cyc/B (under 5%, below the 15% bar) and needs new flat/LC bytes. **Re-checked (A2-1200, folded as A2-1207):** unchanged on the combined build; a full pipe transfer is the summed pair (1,837 / 3,421 / 6,574 cyc at 64 / 128 / 254 B) and an 8× unroll can only halve the 4× loop's single `bne` per 4 bytes — **≤0.4 cyc/B ≈ 3%** — and the 256-B LC page cannot hold it (A2-1057). Still rejected. | `scripts/bench-pipe-copy.py` · A2-1200 |
+| Stride-64 zero-page fill (A2-1200) | HOST | **Rejected (below bar):** four patched `stz abs,x` bases, X = 0..63: routine **1,997 cyc (14.40%)** against the shipped fill's 2,333; the `cpx #64` terminator costs more than the two extra lanes save. | A2-1200 (`scripts/bench-zero-page.py`) |
+| Stride-16 zero-page fill (A2-1200) | HOST | **Rejected (dominated):** sixteen patched bases: routine **1,926 cyc (17.45%)** — over the bar, but the 16-operand patch (~+346 B against stride-32's ~+170 B) loses to stride-32's **20.15%**, which is what landed. | A2-1200 (`scripts/bench-zero-page.py`) |
 
 The generated bank cases assume a controlled caller and fixed buffers.
 Their timing includes the baseline parameter setup and candidate calls.
@@ -1038,6 +1041,57 @@ and byte-compares each measured body with the built Merlin listing
 Reduction **19.49%** for the routine (every spawn and fork-deep copy).
 `check-banked-kernel-abi.py` reports flat **1,766 B free (floor 512)** on the combined `0029`+`0030`+`0031` tree;
 the built `MAUXPLAY.SYSTEM` is 33,026 B (was 32,921 B).
+
+### A2-1200 (folded as A2-1207) — sec-21 zero-page fill: eight stride-32 `stz abs,x` lanes (HOST, agent-8)
+
+The warm-respawn path's only child-memory write is `PRC_ZERO_PG`
+(`procspawn.s`): it computes `LOAD_BASE + image_len` and calls `BankCopyZ`
+with a zero length, so `BC_ZPAGE`'s 256-byte fill is the whole call. The
+shipped fill is eight `sta (K_CPY_PROC),y / iny` pairs (`A=0`), 8.375 cyc/B;
+the 65C02 has no `stz (zp),y` and an absolute `stz base,x` needs its base
+patched into the instruction. Eight lanes patched +32 apart share one `inx`
+and one `cpx #32` across 32 bytes, and the patch is safe because it runs
+*above* `sta RAMWRTAUX` — with RAMWRT on aux, a store to the code would land
+in the CHILD's bank (the fetch stays in main), leaving the operands stale and
+the child corrupted.
+
+Fixture `os/maux/direct/test/zero_page_bench.{s,cfg}` + harness
+`scripts/bench-zero-page.py` (a2emu65, main `$0300` driver, one call per run,
+production `PRC_ZERO_PG` and `BankCopyZ` entry/restore, two destination
+alignments: `$08A5` and `$08F0`):
+
+| variant | routine cyc | body cyc | cyc/B | reduction |
+|---|---:|---:|---:|---:|
+| shipped `sta (zp),y` | 2,333 | 2,143 | 8.37 | — |
+| stride-64 (4 bases) | 1,997 | 1,727 | 6.75 | 14.40% |
+| **stride-32 (8 bases)** | **1,863** | **1,503** | **5.87** | **20.15%** |
+| stride-16 (16 bases) | 1,926 | 1,391 | 5.43 | 17.45% |
+
+Every case ran twice with byte-identical dumps and profile bytes; after each
+run bank 59's 256 bytes at dest are zero and every guard byte survived, for
+all four variants and both alignments. Byte provenance: the baseline body
+(`e0874cf8…`) is byte-compared with the pre-patch Merlin listing's BC_ZFILL
+block, and the stride-32 body (`c39181c3…`) with the listing of the build
+that applies patch `0034` — the measured bytes are the production bytes. The
+`$C000` guard (dest page < `$BE00`) and the 80STORE bracket are unchanged;
+the guard's `bra BC_RESTORE` becomes a `jmp` because the patched fill pushes
+the restore past `bra` range.
+
+Re-proved on the combined `0029`–`0034` tree at A2-1207: the a2emu65 numbers
+are identical, both listings byte-check, the page shas
+(`ab62e855…` / `36b68bb6…`) match the A2-1200 run, and `__bank59_end` stayed
+`$B919` plain / `$BA98` tmpfs, so the B59 ledger rows did not move.
+
+Byte budget: `MAUXPLAY.SYSTEM` 33,138 → **33,274 B (+136)**, flat free
+1,654 → **1,518 B** (floor 512), LSEG2 249 B (floor 249), KSEG 1,058 B free,
+kernel ZP 3 B free — every ABI floor unchanged.
+
+Also re-measured and rejected: the kernel pipe copies. A pipe transfer is
+`BankCopy` through the Main bounce (`COPYIN_ENTRY` + `COPYOUT_ENTRY`, both
+already 4×), re-measured on this build at 14.23/13.24/12.82 and
+14.47/13.48/13.06 cyc/B at 64/128/254 B (`scripts/bench-pipe-copy.py`); the
+8× unroll can only halve the single `bne` per 4 bytes (**≤0.4 cyc/B ≈ 3%**)
+and does not fit the 256-B LC page (A2-1057).
 
 ## Maintenance Rule
 - Whenever a new task achieves a verified **≥15% cycle/latency win, ≥2× throughput win, or material stack/headroom win**, add a one-line row to the Proven table (with task ID and measured delta).
