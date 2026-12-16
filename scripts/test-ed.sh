@@ -262,5 +262,68 @@ check_err usage-two-files-err "usage: ed"
 run_ed usage-bad-opt 2 "" -z
 check_err usage-bad-opt-err "usage: ed"
 
+# 15. A2-1251: a w that wrote the WHOLE buffer clears the dirty flag
+#     whatever file it went to. The real-silicon bug: `w <file>` with no
+#     current filename left the buffer dirty and `q` still warned. A
+#     partial-range w keeps the buffer dirty, as before. (Opening an
+#     existing file prints its byte count first: 17 for f.txt below.)
+printf 'alpha\nbeta\ngamma\n' >"$T/f.txt"
+printf 'a\ntail\n.\nw '"$T/wdirty.txt"$'\nq\n' >"$T/script"
+run_ed write-other-clears-dirty 0 "17
+22" "$T/f.txt"
+check_file write-other-clears-dirty-file "$T/wdirty.txt" "alpha
+beta
+gamma
+tail"
+
+# the exact physical repro: ed with NO current file, w <newfile>, q
+printf 'a\nhello\nworld\n.\nw '"$T/ed_ok.txt"$'\nq\n' >"$T/script"
+run_ed write-newfile-clears-dirty 0 "12"
+check_file write-newfile-clears-dirty-file "$T/ed_ok.txt" "hello
+world"
+
+# an explicit whole-buffer range (1,$w) clears it too
+printf 'alpha\nbeta\ngamma\n' >"$T/f.txt"
+printf 'a\ntail\n.\n1,$w '"$T/wall.txt"$'\nq\n' >"$T/script"
+run_ed write-range-all-clears-dirty 0 "17
+22" "$T/f.txt"
+check_file write-range-all-clears-dirty-file "$T/wall.txt" "alpha
+beta
+gamma
+tail"
+
+# a PARTIAL range leaves it dirty: q warns (EOF then exits 1)
+printf 'alpha\nbeta\ngamma\n' >"$T/f.txt"
+printf 'a\ntail\n.\n1,2w '"$T/wpart.txt"$'\nq\n' >"$T/script"
+run_ed write-partial-keeps-dirty 1 "17
+11" "$T/f.txt"
+check_err write-partial-keeps-dirty-err "unsaved"
+check_file write-partial-keeps-dirty-file "$T/wpart.txt" "alpha
+beta"
+
+# a full-buffer save, then an edit: dirty again, so q warns
+printf 'alpha\nbeta\ngamma\n' >"$T/f.txt"
+printf 'a\ntail\n.\nw '"$T/wfull.txt"$'\na\nmore\n.\nq\n' >"$T/script"
+run_ed write-then-edit-again 1 "17
+22" "$T/f.txt"
+check_err write-then-edit-again-err "unsaved"
+check_file write-then-edit-again-file "$T/wfull.txt" "alpha
+beta
+gamma
+tail"
+
+# an empty buffer written to another file also counts as saved
+printf 'alpha\nbeta\ngamma\n' >"$T/f.txt"
+printf '1,$d\nw '"$T/wempty.txt"$'\nq\n' >"$T/script"
+run_ed write-empty-clears-dirty 0 "17
+0" "$T/f.txt"
+check_file write-empty-clears-dirty-file "$T/wempty.txt" ""
+
+# a FAILED write does not clear the flag (bad directory -> error, q warns)
+printf 'a\nx\n.\nw /no/such/dir/out.txt\nq\n' >"$T/script"
+run_ed write-fail-keeps-dirty 1 ""
+check_err write-fail-keeps-dirty-err "cannot create"
+check_err write-fail-keeps-dirty-unsaved "unsaved"
+
 echo "ed: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]

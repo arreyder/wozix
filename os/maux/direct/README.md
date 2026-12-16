@@ -962,6 +962,15 @@ pages. Moving a file within one mount preserves its data and ownership.
 The mount trees are flat and supply synthetic directory records through
 the existing ProDOS-style interface.
 
+A flat mount has no subdirectories. A `$C0 CREATE` that carries a
+directory type (file type `$0F` or storage type `$0D`) is refused with
+`ACCESS` (`$4E`), and a `/` inside a name is `MISSING` (`$46`) rather
+than a walk. On a card with the tmpfs, `mkdir /tmp/a2t` therefore fails
+with `mkdir: cannot create /tmp/a2t` (exit 1) while `mkdir /a2t_m` on
+the Minix volume succeeds -- keep `/tmp` and `/var/run` names flat.
+`scripts/test-tmpfs-flat.sh` runs the real backend on the host and pins
+this contract (A2-1251).
+
 The VFS bank keeps its Minix cache and sends named requests to the tmpfs
 bank using the direct VFS page-one gateway; `$53` is zero on a card with
 fewer than 8 banks and the tmpfs is left out. The backend returns an unclaimed path

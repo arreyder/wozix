@@ -167,6 +167,8 @@ echo "== host-scripts: msh child fdaction list (A2-1160) =="
 bash scripts/test-msh-redir-host.sh
 echo "== host-scripts: ed line editor (A2-1000) =="
 bash scripts/test-ed.sh
+echo "== host-scripts: flat /tmp tmpfs mkdir contract (A2-1251) =="
+bash scripts/test-tmpfs-flat.sh
 echo "== host-scripts: Mockingboard boot chime (A2-1074) =="
 python3 -I -B scripts/test-boot-chime.py
 echo "== host-scripts: ZP allocation advisor (A2-1007) =="

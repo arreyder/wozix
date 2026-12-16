@@ -19,7 +19,9 @@
  *     masked to 7 bits and CR, LF or CRLF all end lines, so guest
  *     files (high-bit, CR-terminated) and serial Enter (CR) work.
  *   - 'w file' does not change the current filename (GNU ed semantics);
- *     'r file' sets it only when no current filename is set.
+ *     'r file' sets it only when no current filename is set. A w that
+ *     wrote the whole buffer clears the dirty flag whatever file it
+ *     went to (A2-1251); a partial-range w does not.
  *   - 'q' on a dirty buffer warns once and refuses; a second 'q' quits.
  *     'Q' quits unconditionally. EOF with unsaved changes exits 1.
  *
@@ -999,11 +1001,16 @@ int main(int argc, char *argv[])
                 total = write_range(target, a1, a2);
             }
             if (total >= 0) {
-                int to_current =
-                    (fname[0] != '\0' && strcmp(target, fname) == 0);
                 out_num(total);
                 out_ch('\n');
-                if (to_current && a1 == 1 && a2 == nlines)
+                /* A w that wrote the WHOLE buffer saves it, whatever
+                 * file it went to (GNU/POSIX ed: the q warning is
+                 * about changes since a full-buffer w, not about the
+                 * remembered name). A2-1251: on real silicon
+                 * `w <file>` with no current filename left the buffer
+                 * dirty and `q` still warned. A partial range
+                 * (`1,2w <file>`) leaves it dirty, as before. */
+                if (a1 == 1 && a2 == nlines)
                     dirty = 0;
             }
             break;
