@@ -8010,3 +8010,174 @@ fn mutate_axf(c: &AxfCase, g: &mut Source) -> AxfCase {
 pub fn axf_gen() -> impl ephyra::Gen<Value = AxfCase> {
     gen_axf.with_shrink(shrink_axf).with_mutate(mutate_axf).boxed()
 }
+
+// ---- lsslot_via_probe slice (A2-1268) ----
+
+/// Upper bound on inputs per `LvpCase`.
+pub const LVP_MAX_INPUTS: usize = 8;
+
+/// One A2-1250 lsslot case. `kind` selects the sub-contract and the four
+/// payload bytes carry that contract's inputs:
+///   0 via:  a = bus model (0 full 6522, 1 echo without IER bit 7, 2 stuck
+///           at $A5, 3 floating zeros), b = the initial T1L-L latch,
+///           c = the IER enable bits, d = the T1C-L counter
+///   1 gate: a = slot type (`LSS_NONE`..`LSS_PASCAL`), b = W5100 claimed,
+///           c = internal 80-column ROM mapped, d = spare
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LvpInput {
+    pub kind: u8,
+    pub a: u8,
+    pub b: u8,
+    pub c: u8,
+    pub d: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LvpCase {
+    pub inputs: Vec<LvpInput>,
+}
+
+impl LvpCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= LVP_MAX_INPUTS
+            && self.inputs.iter().all(|i| match i.kind {
+                0 => i.a <= 3,
+                1 => i.a <= 8 && i.b <= 1 && i.c <= 1,
+                _ => false,
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 5
+    }
+}
+
+fn lvp_via_input(g: &mut Source) -> LvpInput {
+    LvpInput {
+        kind: 0,
+        a: g.int(0u8..4),
+        b: *g.pick(&[0u8, 0x33, 0xA5, 0x5A, 0xFF, 0x01]),
+        c: *g.pick(&[0u8, 0, 0x40, 0x7F, 0x80, 0xFF]),
+        d: g.int(0u8..=255),
+    }
+}
+
+fn lvp_gate_input(g: &mut Source) -> LvpInput {
+    LvpInput {
+        kind: 1,
+        a: g.int(0u8..=8),
+        b: g.int(0u8..=1),
+        c: g.int(0u8..=1),
+        d: g.int(0u8..=1),
+    }
+}
+
+fn lvp_input(g: &mut Source) -> LvpInput {
+    if g.int(0u32..2) == 0 {
+        lvp_via_input(g)
+    } else {
+        lvp_gate_input(g)
+    }
+}
+
+fn gen_lvp(g: &mut Source) -> LvpCase {
+    let mut inputs: Vec<LvpInput> = Vec::new();
+    match g.int(0u32..7) {
+        0 => {
+            // The four bus models over the latch/echo corners: the full VIA
+            // starts every echo path, the rest must reject.
+            for (a, b, c, d) in [
+                (0u8, 0x33u8, 0x00u8, 0x10u8),
+                (0, 0xA5, 0xFF, 0x00),
+                (0, 0x5A, 0x00, 0x40),
+                (1, 0x33, 0x00, 0x10),
+                (1, 0x33, 0xFF, 0x10),
+                (2, 0x00, 0x00, 0x00),
+                (3, 0x33, 0xFF, 0x55),
+            ] {
+                inputs.push(LvpInput { kind: 0, a, b, c, d });
+            }
+        }
+        1 => {
+            // The latch axis: what the card held before the probe.
+            for b in [0x00u8, 0x01, 0x5A, 0xA5, 0xFF, 0x33, 0x80] {
+                inputs.push(LvpInput { kind: 0, a: 0, b, c: 0, d: 0x10 });
+            }
+        }
+        2 => {
+            // The IER axis on the two echo-passes.
+            for (a, c) in [(0u8, 0u8), (0, 0x7F), (0, 0x80), (0, 0xFF), (1, 0x00), (1, 0xFF)] {
+                inputs.push(LvpInput { kind: 0, a, b: 0x33, c, d: 0x10 });
+            }
+        }
+        3 => {
+            // The gate truth table corners.
+            for (a, b, c) in [
+                (0u8, 0u8, 0u8),
+                (0, 1, 0),
+                (0, 0, 1),
+                (0, 1, 1),
+                (4, 0, 0),
+                (1, 0, 0),
+                (2, 1, 1),
+                (8, 0, 0),
+            ] {
+                inputs.push(LvpInput { kind: 1, a, b, c, d: 0 });
+            }
+        }
+        4 => {
+            // T1C-L counters: the model ticks on a read, so a mutation that
+            // reads it also changes t1 state.
+            for d in [0x00u8, 0x01, 0x80, 0xFF] {
+                inputs.push(LvpInput { kind: 0, a: 0, b: 0x33, c: 0, d });
+            }
+        }
+        5 => {
+            let n = g.int(2usize..=LVP_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(lvp_input(g));
+            }
+        }
+        _ => {
+            inputs.push(lvp_input(g));
+        }
+    }
+    inputs.truncate(LVP_MAX_INPUTS);
+    LvpCase { inputs }
+}
+
+fn shrink_lvp(c: &LvpCase, visitor: &mut dyn FnMut(LvpCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: LvpCase,
+                     visitor: &mut dyn FnMut(LvpCase) -> ControlFlow<()>|
+     -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(LvpCase { inputs }, visitor)?;
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_lvp(c: &LvpCase, g: &mut Source) -> LvpCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = lvp_input(g);
+    } else if m.inputs.len() < LVP_MAX_INPUTS {
+        m.inputs.push(lvp_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the lsslot_via_probe slice, shrinker/mutator attached.
+pub fn lvp_gen() -> impl ephyra::Gen<Value = LvpCase> {
+    gen_lvp.with_shrink(shrink_lvp).with_mutate(mutate_lvp).boxed()
+}

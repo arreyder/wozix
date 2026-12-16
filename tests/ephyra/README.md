@@ -51,7 +51,7 @@ CARGO_BUILD_JOBS=6 cargo run -- perfreplay <perfcase.json> [--mutate] # two iden
 CARGO_BUILD_JOBS=6 cargo run -- tinycase <tinycase.json> [--mutate]  # #6 tinyfmt {"v":i32,"h":u16} (A2-1100)
 CARGO_BUILD_JOBS=6 cargo run -- tinyreplay <tinycase.json> [--mutate] # two identical tinyfmt runs or exit 1
 CARGO_BUILD_JOBS=6 cargo run -- campaign [--cases 150] [--smoke] [--seeds 0xA21100,0xA21101] [--out PATH]
-    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 36 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267)
+    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 37 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268)
 CARGO_BUILD_JOBS=6 cargo run -- guestcov [--slice copy|bank1] [--cases 24] [--out PATH]  # A2-1135 generator comparison
 tests/ephyra/scripts/run-campaign.sh [--cases 150] [--out PATH]  # same, under the 4 GiB cap
 ```
@@ -537,6 +537,31 @@ untouched. Run it under `ulimit -v 4194304`.
   `FixedFontNotChecked`, `WidthRange`, `HeightNoWrap`, `NameLenOff`,
   `NameEmptyOk`, `NameTooLongOk`, `WordsRange`, `ReplyCodeIgnored`,
   `AscentCheckDropped`).
+
+## A2-1268 slice (`lsslot_via_probe`)
+
+- **`lsslot_via_probe` (`src/lsslot_via_probe.rs`, ROCK-37)**: the
+  A2-1250 lsslot 6522 VIA safe-probing contract. `lss_via()` uses the
+  kernel's own `TIMER_PRB_MB` method -- T1L-L ($06) is a latch that echoes
+  what is written, an empty slot cannot echo two distinct values in a row,
+  and a 6522's IER ($0E) reads its enables with bit 7 set -- and the
+  safety rule is what it must NOT touch: reads $06/$0E only, writes $06
+  only and ends by writing the captured latch back, never a T1C-L ($04)
+  read (that is `TIMER_ISR_MB`'s 60 Hz IRQ ack, a stolen tick) and never a
+  T1C-H ($05) write (which transfers the latches into the counter and
+  restarts T1 in free-run mode). `lss_wants_via()` gates the probe to
+  `LSS_NONE` slots only -- no matched ROM, no W5100-claimed slot, and never
+  slot 3 with the //e's internal 80-column ROM mapped. The harness
+  host-compiles the pinned `lsslot_core.h` verbatim (only the
+  `LSS_IO_RD`/`LSS_IO_WR` hooks are overridden; `$A2_LVP_TREE`, sibling
+  `a2-1263` default; header sha256 `35e91c5e...` pinned) against four bus
+  models -- a full 6522, an echo without IER bit 7, a bus stuck at $A5,
+  floating zeros -- and logs every access, so the rule is read from the
+  bus, not from the probe's own return value. Checks are `access`/
+  `restore`/`echo`/`gate`/`pin`/`replay`; ten mutations kill
+  (`ViaReadsT1C`, `ViaWritesT1CH`, `ViaNoRestore`, `ViaRestoresEcho1`,
+  `ViaSkipsIer`, `ViaOneEcho`, `ViaEcho2IsEcho1`, `GateIgnoresW5100`,
+  `GateIgnoresInternal`, `GateAnySlot`).
   SSC and refuses while netd is resolved on, `YES` drops only the bank
   condition) driven through `cmd_boot` (getty is machine-gated, not
   runlevel-gated); the `ssc_net_holder()` pgrep-style process scan whose

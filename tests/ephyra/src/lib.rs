@@ -43,4 +43,5 @@ pub mod svc_inetd_auto;
 pub mod cb_pool_geom;
 pub mod getty_service_irq;
 pub mod a2xterm_cr_font;
+pub mod lsslot_via_probe;
 pub mod zx02;

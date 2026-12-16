@@ -33,6 +33,7 @@ use crate::case::{
     CbCase, CbInput, cb_gen,
     GiaCase, GiaInput, gia_gen,
     AxfCase, AxfInput, axf_gen,
+    LvpCase, LvpInput, lvp_gen,
 };
 use crate::guest::{self, CaptureSummary};
 use crate::ticket::FailureRecord;
@@ -1892,6 +1893,7 @@ find_arms! {
     "svc_inetd_auto" => sia_gen(), SiaCase, crate::svc_inetd_auto::run_sia_clean;
     "cb_pool_geom" => cb_gen(), CbCase, crate::cb_pool_geom::run_cb_clean;
     "a2xterm_cr_font" => axf_gen(), AxfCase, crate::a2xterm_cr_font::run_axf_clean;
+    "lsslot_via_probe" => lvp_gen(), LvpCase, crate::lsslot_via_probe::run_lvp_clean;
     "getty_service_irq" => gia_gen(), GiaCase, crate::getty_service_irq::run_gia_clean;
 }
 
@@ -3022,6 +3024,111 @@ fn run_cb_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     };
     finish("cb_pool_geom", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
+fn run_lvp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<LvpCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_lsslot_via_probe", seed, budget), lvp_gen(), |case: LvpCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            let mut via = 0u64;
+            let mut gate = 0u64;
+            let mut accept = 0u64;
+            let mut reject = 0u64;
+            for i in &case.inputs {
+                match i.kind {
+                    0 => {
+                        via += 1;
+                        if i.a == 0 {
+                            accept += 1;
+                        } else {
+                            reject += 1;
+                        }
+                    }
+                    _ => gate += 1,
+                }
+            }
+            if via > 0 {
+                a.coverage.insert("via_probe".into());
+            }
+            if gate > 0 {
+                a.coverage.insert("gate_rule".into());
+            }
+            if accept > 0 {
+                a.coverage.insert("echo_accept".into());
+            }
+            if reject > 0 {
+                a.coverage.insert("echo_reject".into());
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::lsslot_via_probe::run_lvp(&case, crate::lsslot_via_probe::LvpMut::Clean) {
+                Ok(r) => {
+                    if r.passed {
+                        a.passed += 1
+                    } else {
+                        a.failed += 1
+                    }
+                }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE {
+                s.push(case);
+            }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    // Guaranteed witness for the primary mutation: the latch capture reads
+    // T1C-L, which the access log catches on any VIA-bus case.
+    stored.insert(
+        0,
+        LvpCase {
+            inputs: vec![LvpInput { kind: 0, a: 0, b: 0x33, c: 0, d: 0x10 }],
+        },
+    );
+    let modes = [
+        crate::lsslot_via_probe::LvpMut::ViaReadsT1C,
+        crate::lsslot_via_probe::LvpMut::ViaWritesT1CH,
+        crate::lsslot_via_probe::LvpMut::ViaNoRestore,
+        crate::lsslot_via_probe::LvpMut::ViaRestoresEcho1,
+        crate::lsslot_via_probe::LvpMut::ViaSkipsIer,
+        crate::lsslot_via_probe::LvpMut::ViaOneEcho,
+        crate::lsslot_via_probe::LvpMut::ViaEcho2IsEcho1,
+        crate::lsslot_via_probe::LvpMut::GateIgnoresW5100,
+        crate::lsslot_via_probe::LvpMut::GateIgnoresInternal,
+        crate::lsslot_via_probe::LvpMut::GateAnySlot,
+    ];
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::lsslot_via_probe::run_lvp(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::lsslot_via_probe::run_lvp(c, crate::lsslot_via_probe::LvpMut::Clean),
+            crate::lsslot_via_probe::run_lvp(c, crate::lsslot_via_probe::LvpMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("lsslot_via_probe", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
 
 fn run_gia_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     let budget = profile().cases(per_seed);
@@ -3950,7 +4057,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 36] = [
+const SLICES: [(&str, SliceFn); 37] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -3986,6 +4093,7 @@ const SLICES: [(&str, SliceFn); 36] = [
     ("svc_inetd_auto", run_sia_slice),
     ("getty_service_irq", run_gia_slice),
     ("a2xterm_cr_font", run_axf_slice),
+    ("lsslot_via_probe", run_lvp_slice),
     ("cb_pool_geom", run_cb_slice),
 ];
 
