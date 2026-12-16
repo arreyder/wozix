@@ -227,6 +227,267 @@ static inline int spflash_unit_from_devbyte(unsigned devbyte)
     return (b & 0x80) ? 2 : 1;
 }
 
+/* ---- slot + root-unit resolution (A2-1337) -----------------------------
+ *
+ * `spflash` no longer assumes slot 5. The SmartPort card's slot and its
+ * online units come from SYS_DEVLIST, whose bytes are maux /dev/sNdM
+ * device numbers (DSSS: slot in bits 4-6, bit 7 the drive -- 0 -> unit 1,
+ * 1 -> unit 2). No device I/O is needed to name the slot.
+ *
+ * The mounted root unit is resolved with a strict, fail-closed precedence:
+ *   1. a non-synthetic ProDOS prefix volume name matched against the
+ *      MLI_ONLINE names (the A2-1299 hosted-ProDOS behaviour);
+ *   2. exactly one online unit on the slot -> that unit is the root;
+ *   3. otherwise the unique online unit whose on-disk Minix v2 superblock
+ *      signature equals maux_vstatfs("/") -- 0 or >1 matches fail closed.
+ */
+
+#define SP_MAX_UNITS 8
+
+struct spflash_devset {
+    unsigned slot;                      /* SmartPort slot (1..7) */
+    unsigned n;                         /* online units found (0..SP_MAX_UNITS) */
+    unsigned char unit[SP_MAX_UNITS];   /* unit numbers, ascending and unique */
+};
+
+/* Decode one SYS_DEVLIST byte as a block device. Returns 1 and fills *slot
+ * (1..7) / *unit (1..2) when it names one; 0 for the non-device byte
+ * ($00/$80, slot 0). */
+static inline int spflash_dev_decode(unsigned devbyte, unsigned *slot, unsigned *unit)
+{
+    unsigned b = devbyte & 0xFF, s = (b >> 4) & 7u;
+    if (!s)
+        return 0;
+    if (slot)
+        *slot = s;
+    if (unit)
+        *unit = (b & 0x80u) ? 2u : 1u;
+    return 1;
+}
+
+/* Collect the online units of the first block slot seen in the raw
+ * SYS_DEVLIST bytes (fallback_slot when the list holds no block device,
+ * so a hosted ProDOS world keeps its historical slot). Units are unique
+ * and ascending. Returns the count and fills *out. */
+static inline unsigned spflash_devset(const unsigned char *devs, unsigned ndevs,
+                                      unsigned fallback_slot, struct spflash_devset *out)
+{
+    unsigned i, n = 0, seen = 0;
+    out->slot = fallback_slot;
+    out->n = 0;
+    for (i = 0; i < ndevs; i++) {
+        unsigned s, u, j;
+        if (!spflash_dev_decode(devs[i], &s, &u))
+            continue;
+        if (!seen) {
+            out->slot = s;
+            seen = 1;
+        }
+        if (s != out->slot)
+            continue;
+        for (j = 0; j < n; j++)
+            if (out->unit[j] == u)
+                break;
+        if (j == n && n < SP_MAX_UNITS)
+            out->unit[n++] = (unsigned char)u;
+    }
+    for (i = 1; i < n; i++) {           /* insertion sort: deterministic */
+        unsigned char v = out->unit[i];
+        unsigned j = i;
+        while (j > 0 && out->unit[j - 1] > v) {
+            out->unit[j] = out->unit[j - 1];
+            j--;
+        }
+        out->unit[j] = v;
+    }
+    out->n = n;
+    return n;
+}
+
+/* Minix v2 superblock geometry, parsed from zone 1 (byte offset 1024).
+ * Same layout minix_ro.c's mx_mount validates. */
+struct spflash_sbgeo {
+    unsigned ninodes;
+    unsigned imap_blocks;
+    unsigned zmap_blocks;
+    unsigned first_data_zone;
+    unsigned log_zone_size;
+    unsigned magic;
+    unsigned state;
+    unsigned long zones;
+    int valid;
+};
+
+static inline unsigned long sp_rd32(const unsigned char *p)
+{
+    return (unsigned long)p[0] | ((unsigned long)p[1] << 8) |
+           ((unsigned long)p[2] << 16) | ((unsigned long)p[3] << 24);
+}
+
+/* z1 points at the 1024-byte superblock zone. Returns 1 when it is a
+ * well-formed Minix v2 superblock (magic 0x2478, 1 KiB zones). */
+static inline int spflash_sb_parse(const unsigned char *z1, struct spflash_sbgeo *g)
+{
+    g->ninodes         = sp_rd16(z1 + 0);
+    g->imap_blocks     = sp_rd16(z1 + 4);
+    g->zmap_blocks     = sp_rd16(z1 + 6);
+    g->first_data_zone = sp_rd16(z1 + 8);
+    g->log_zone_size   = sp_rd16(z1 + 10);
+    g->magic           = sp_rd16(z1 + 16);
+    g->state           = sp_rd16(z1 + 18);
+    g->zones           = sp_rd32(z1 + 20);
+    g->valid = g->magic == 0x2478u && g->log_zone_size == 0 &&
+               g->ninodes >= 2 && (unsigned long)g->first_data_zone < g->zones &&
+               g->imap_blocks != 0 && g->zmap_blocks != 0;
+    return g->valid;
+}
+
+/* Bytes of the contiguous imap+zmap region (starting at zone 2) a valid
+ * superblock needs read to compute its free counts, or 0. */
+static inline unsigned spflash_sig_maps_bytes(const struct spflash_sbgeo *g)
+{
+    if (!g->valid)
+        return 0;
+    return (unsigned)((g->imap_blocks + g->zmap_blocks) * 1024u);
+}
+
+/* The mounted-filesystem identity: the same eight fields maux_vstatfs
+ * (mx_statfs) exposes, so an on-disk unit and the live mount compare by
+ * value. free counts are clear bitmap bits over the allocators' ranges. */
+struct spflash_sig {
+    unsigned long total_blocks;     /* s_zones (1 KiB) */
+    unsigned long free_blocks;
+    unsigned long total_inodes;     /* s_ninodes */
+    unsigned long free_inodes;
+    unsigned block_size;            /* always 1024 for Minix v2 */
+    unsigned first_data_zone;
+    unsigned state;
+    int valid;
+};
+
+/* mx_bitmap_max: cap a count below the bitmap capacity. */
+static inline unsigned long spflash_bitmap_max(unsigned long total, unsigned long bits)
+{
+    if (bits > 0 && total >= bits)
+        return bits - 1u;
+    return total;
+}
+
+/* Count clear bits [1..nbits] of the bitmap whose zone 0 sits at
+ * map_zone0, over the flat device image `maps` (zone z at maps[z*1024]).
+ * Bit n lives at byte (n>>3)&1023 of bitmap zone (n>>13) and bit (n&7),
+ * exactly as mx_count_free does. */
+static inline unsigned long spflash_count_free(const unsigned char *maps,
+                                               unsigned long map_zone0, unsigned long nbits)
+{
+    unsigned long n, count = 0;
+    for (n = 1; n <= nbits; n++) {
+        unsigned long off = (map_zone0 + (n >> 13)) * 1024u + ((n >> 3) & 1023u);
+        if (!(maps[off] & (unsigned char)(1u << (n & 7u))))
+            count++;
+    }
+    return count;
+}
+
+/* Fill a signature from the parsed superblock and the contiguous imap+zmap
+ * region `maps` (maps[0] is imap zone 0 = device zone 2). Returns 1 when
+ * the superblock is valid and the maps are long enough. */
+static inline int spflash_sig_fill(const struct spflash_sbgeo *g, const unsigned char *maps,
+                                   unsigned maps_len, struct spflash_sig *out)
+{
+    unsigned long imap_bits, zmap_bits, max_i, max_z;
+    unsigned need = spflash_sig_maps_bytes(g);
+
+    out->valid = 0;
+    if (!g->valid || need == 0 || maps_len < need)
+        return 0;
+    imap_bits = (unsigned long)g->imap_blocks * 1024u * 8u;
+    zmap_bits = (unsigned long)g->zmap_blocks * 1024u * 8u;
+    max_i = spflash_bitmap_max(g->ninodes, imap_bits);
+    max_z = spflash_bitmap_max(g->zones - g->first_data_zone, zmap_bits);
+    out->total_blocks = g->zones;
+    out->total_inodes = g->ninodes;
+    out->block_size = 1024u;
+    out->first_data_zone = g->first_data_zone;
+    out->state = g->state;
+    out->free_inodes = spflash_count_free(maps, 0, max_i);
+    out->free_blocks = spflash_count_free(maps, g->imap_blocks, max_z);
+    out->valid = 1;
+    return 1;
+}
+
+static inline int spflash_sig_equal(const struct spflash_sig *a, const struct spflash_sig *b)
+{
+    return a->valid && b->valid &&
+           a->total_blocks == b->total_blocks &&
+           a->free_blocks == b->free_blocks &&
+           a->total_inodes == b->total_inodes &&
+           a->free_inodes == b->free_inodes &&
+           a->block_size == b->block_size &&
+           a->first_data_zone == b->first_data_zone &&
+           a->state == b->state;
+}
+
+/* how the root was resolved (reported for the boot oracle) */
+#define SP_ROOT_NAME   1
+#define SP_ROOT_SINGLE 2
+#define SP_ROOT_GEOM   3
+
+struct spflash_root {
+    unsigned slot;
+    int unit;       /* 1..8, or -1 when not determinable (fail closed) */
+    int via;        /* SP_ROOT_* or 0 */
+};
+
+/* Resolve the mounted root from the facts the caller gathered. `vol` is the
+ * first component of MLI GET_PREFIX ("" for a synthetic/direct root);
+ * name1/name2 are the MLI_ONLINE names of the slot's units 1 and 2;
+ * devset is the SYS_DEVLIST online set; `mounted` is maux_vstatfs("/");
+ * sig[i] is the on-disk signature of devset->unit[i]. */
+static inline struct spflash_root spflash_resolve_root(
+        const char *vol, const char *name1, const char *name2,
+        const struct spflash_devset *devset, const struct spflash_sig *mounted,
+        const struct spflash_sig *sig)
+{
+    struct spflash_root r;
+    r.slot = devset->slot;
+    r.unit = -1;
+    r.via = 0;
+
+    /* 1. A real (non-synthetic) ProDOS prefix names the root; a name that
+     *    matches nothing fails closed and never falls through. */
+    if (vol && *vol) {
+        int m = spflash_match_root_volume(vol, name1, name2);
+        if (m > 0) {
+            r.unit = m;
+            r.via = SP_ROOT_NAME;
+        }
+        return r;
+    }
+    /* 2. The slot's only online unit is the mounted root. */
+    if (devset->n == 1) {
+        r.unit = devset->unit[0];
+        r.via = SP_ROOT_SINGLE;
+        return r;
+    }
+    /* 3. The unique online unit whose superblock equals the live mount. */
+    if (devset->n > 1 && mounted && mounted->valid) {
+        unsigned i, hits = 0;
+        int hit = -1;
+        for (i = 0; i < devset->n; i++) {
+            if (sig[i].valid && spflash_sig_equal(&sig[i], mounted)) {
+                hit = devset->unit[i];
+                hits++;
+            }
+        }
+        if (hits == 1) {
+            r.unit = hit;
+            r.via = SP_ROOT_GEOM;
+        }
+    }
+    return r;
+}
+
 static inline void spflash_session_init(struct spflash_session *s)
 {
     memset(s, 0, sizeof *s);

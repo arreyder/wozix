@@ -318,6 +318,158 @@ static void test_chunked(void)
           "full-frame START unchanged (npkts=1 for 1 block)");
 }
 
+/* A2-1337: SYS_DEVLIST slot/unit discovery, Minix superblock signatures and
+ * the fail-closed root-unit precedence. Pure C: the same helpers the target
+ * links, driven with synthetic device lists and images. */
+static void sb_put16(unsigned char *p, unsigned v)
+{
+    p[0] = (unsigned char)v;
+    p[1] = (unsigned char)(v >> 8);
+}
+
+static void sb_put32(unsigned char *p, unsigned long v)
+{
+    p[0] = (unsigned char)v;
+    p[1] = (unsigned char)(v >> 8);
+    p[2] = (unsigned char)(v >> 16);
+    p[3] = (unsigned char)(v >> 24);
+}
+
+static void test_devlist(void)
+{
+    static const unsigned char one[] = {0x70};
+    static const unsigned char two[] = {0x70, 0xF0};
+    static const unsigned char mixed[] = {0x00, 0x70, 0xF0, 0x70, 0x80};
+    static const unsigned char none[] = {0x00, 0x80};
+    struct spflash_devset ds;
+    unsigned s, u;
+
+    check(spflash_dev_decode(0x70, 0, 0) == 1, "devlist $70 is a block device");
+    check(spflash_dev_decode(0x00, 0, 0) == 0, "devlist $00 is not a device");
+    check(spflash_dev_decode(0x80, 0, 0) == 0, "devlist $80 is not a device");
+    check(spflash_dev_decode(0x70, &s, &u) && s == 7 && u == 1,
+          "devlist $70 -> slot 7 unit 1");
+    check(spflash_dev_decode(0xF0, &s, &u) && s == 7 && u == 2,
+          "devlist $F0 -> slot 7 unit 2");
+    check(spflash_dev_decode(0x50, &s, &u) && s == 5 && u == 1,
+          "devlist $50 -> slot 5 unit 1 (hosted)");
+
+    check(spflash_devset(one, sizeof one, 5, &ds) == 1 && ds.slot == 7 && ds.unit[0] == 1,
+          "devset: single-unit direct-Minix card is slot 7 unit 1");
+    check(spflash_devset(two, sizeof two, 5, &ds) == 2 && ds.slot == 7 &&
+              ds.unit[0] == 1 && ds.unit[1] == 2,
+          "devset: two-unit direct-Minix card is slot 7 units 1,2");
+    check(spflash_devset(mixed, sizeof mixed, 5, &ds) == 2 && ds.slot == 7 && ds.n == 2,
+          "devset: non-device bytes and duplicates collapse");
+    check(spflash_devset(none, sizeof none, 5, &ds) == 0 && ds.slot == 5,
+          "devset: no device -> fallback slot 5 (hosted)");
+}
+
+static void test_minix_sig(void)
+{
+    static unsigned char sb[1024], maps[2048];
+    struct spflash_sbgeo g;
+    struct spflash_sig a, b;
+
+    memset(sb, 0, sizeof sb);
+    memset(maps, 0, sizeof maps);
+    sb_put16(sb + 0, 16);        /* s_ninodes */
+    sb_put16(sb + 4, 1);         /* s_imap_blocks */
+    sb_put16(sb + 6, 1);         /* s_zmap_blocks */
+    sb_put16(sb + 8, 4);         /* s_firstdatazone */
+    sb_put16(sb + 10, 0);        /* s_log_zone_size */
+    sb_put16(sb + 16, 0x2478);   /* s_magic */
+    sb_put16(sb + 18, 1);        /* s_state */
+    sb_put32(sb + 20, 16);       /* s_zones */
+    check(spflash_sb_parse(sb, &g) && g.valid && g.zones == 16 && g.ninodes == 16,
+          "minix v2 superblock parses");
+    check(spflash_sig_maps_bytes(&g) == 2048, "maps region = (imap+zmap)*1024");
+
+    maps[0] = 0xFF;              /* imap bits 0..7 set */
+    maps[1] = 0x01;              /* bit 8 set; bits 9..16 clear */
+    /* ninodes (16) < imap capacity -> range [1..16] -> 8 free;
+     * zones-firstdatazone (12) < zmap capacity -> [1..12] -> 12 free. */
+    check(spflash_sig_fill(&g, maps, sizeof maps, &a) && a.valid, "signature fills");
+    check(a.total_blocks == 16 && a.total_inodes == 16 && a.first_data_zone == 4 &&
+              a.block_size == 1024 && a.state == 1,
+          "signature geometry matches the superblock");
+    check(a.free_inodes == 8, "free inodes counted from the imap");
+    check(a.free_blocks == 12, "free blocks counted from the zmap");
+    b = a;
+    check(spflash_sig_equal(&a, &b), "identical signatures compare equal");
+    b.free_blocks++;
+    check(!spflash_sig_equal(&a, &b), "a free-count difference compares unequal");
+
+    sb_put16(sb + 16, 0);
+    check(!spflash_sb_parse(sb, &g) && !g.valid, "bad magic is not a Minix superblock");
+    sb_put16(sb + 16, 0x2478);
+    sb_put16(sb + 10, 1);
+    check(!spflash_sb_parse(sb, &g), "a nonzero log_zone_size is rejected");
+}
+
+static void test_root_resolution(void)
+{
+    static const unsigned char one[] = {0x70};
+    static const unsigned char two[] = {0x70, 0xF0};
+    struct spflash_devset ds;
+    struct spflash_sig mounted, s1, s2, ss[2], bad;
+    struct spflash_root r;
+
+    memset(&mounted, 0, sizeof mounted);
+    mounted.valid = 1;
+    mounted.total_blocks = 16384;
+    mounted.free_blocks = 100;
+    mounted.total_inodes = 1024;
+    mounted.free_inodes = 900;
+    mounted.block_size = 1024;
+    mounted.first_data_zone = 26;
+    mounted.state = 1;
+    s1 = mounted;                 /* unit 1 carries the live mount */
+    s2 = mounted;
+    s2.free_blocks += 3;          /* unit 2 is a different volume */
+
+    /* rule 1: hosted ProDOS volume name wins, and only by name */
+    spflash_devset(one, sizeof one, 5, &ds);
+    r = spflash_resolve_root("MAUX", "MAUX", "MINIX", &ds, &mounted, &s1);
+    check(r.unit == 1 && r.via == SP_ROOT_NAME && r.slot == 7,
+          "ProDOS volume match -> unit 1 by name");
+    check(spflash_guard_write(r.unit, r.unit) == SP_GUARD_ROOT,
+          "hosted root unit write refused");
+    r = spflash_resolve_root("MAUX", "OTHER", "MINIX", &ds, &mounted, &s1);
+    check(r.unit == -1, "a named prefix with no ONLINE match fails closed");
+
+    /* rule 2: exactly one online unit -> the direct-Minix root */
+    spflash_devset(one, sizeof one, 5, &ds);
+    r = spflash_resolve_root("", "", "", &ds, &mounted, &s1);
+    check(r.unit == 1 && r.via == SP_ROOT_SINGLE && r.slot == 7,
+          "single-unit SYS_DEVLIST -> unit 1 (direct-Minix root)");
+    check(spflash_guard_write(r.unit, r.unit) == SP_GUARD_ROOT,
+          "direct-Minix root unit write refused");
+    check(spflash_guard_write(2, r.unit) == SP_GUARD_OK,
+          "a non-root unit is still writable");
+
+    /* rule 3: multi-unit, the live mount matches exactly one unit */
+    spflash_devset(two, sizeof two, 5, &ds);
+    ss[0] = s1; ss[1] = s2;
+    r = spflash_resolve_root("", "", "", &ds, &mounted, ss);
+    check(r.unit == 1 && r.via == SP_ROOT_GEOM,
+          "multi-unit vstatfs superblock match -> unit 1");
+    check(spflash_guard_write(8, r.unit) == SP_GUARD_OK, "non-root write allowed");
+
+    ss[0] = s1; ss[1] = s1;       /* both match: ambiguous */
+    r = spflash_resolve_root("", "", "", &ds, &mounted, ss);
+    check(r.unit == -1 && r.via == 0, "ambiguous multi-unit match fails closed");
+
+    ss[0] = s2; ss[1] = s2;       /* neither matches */
+    r = spflash_resolve_root("", "", "", &ds, &mounted, ss);
+    check(r.unit == -1, "no multi-unit match fails closed");
+
+    memset(&bad, 0, sizeof bad);  /* live mount unknown */
+    ss[0] = s1; ss[1] = s2;
+    r = spflash_resolve_root("", "", "", &ds, &bad, ss);
+    check(r.unit == -1, "an unknown live mount fails closed");
+}
+
 int main(void)
 {
     test_crc();
@@ -326,6 +478,9 @@ int main(void)
     test_session();
     test_refusals();
     test_chunked();
+    test_devlist();
+    test_minix_sig();
+    test_root_resolution();
     printf("spflash: %d checks, %d failures\n", checks, fails);
     return fails != 0;
 }

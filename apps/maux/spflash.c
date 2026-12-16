@@ -3,20 +3,23 @@
  *   spflash --unit N --peer A.B.C.D:PORT [--port 6504] [--status]
  *
  * Listens (ksock UDP on the W5100) for a host running a2flash.py, ACKs each
- * checked datagram, and writes the blocks to slot 5 SmartPort unit N via
- * /dev/s5dN. The wire format, sequence handling and the active-root-unit
- * guard live in spflash_core.h (host-tested there).
+ * checked datagram, and writes the blocks to the SmartPort unit N of the
+ * card's discovered slot via /dev/sNdN. The wire format, sequence handling
+ * and the active-root-unit guard live in spflash_core.h (host-tested
+ * there).
  *
  * Hard guard: the target unit must be 1..8, must not be the mounted root
- * unit, and the root unit must be determinable. Detection (A2-1299): the
- * raw ProDOS prefix (MLI_GETPFX) names the boot volume; MLI_ONLINE names
- * the volumes on slot-5 units 1 and 2; a name match is the root unit.
- * (stat("/").st_dev is never set by maux stat() for a directory -- only
- * fstat() sets it, for character devices -- so the original st_dev
- * detection always returned unknown and the whole receiver was dead
- * code after the guard; see the A2-1299 report.) When no match is
- * found, spflash refuses every write (fail closed). There is no
- * --force. Unit 1 (the usual A/B slot of the boot drive) is refused
+ * unit, and the root unit must be determinable. Detection (A2-1299,
+ * A2-1337): SYS_DEVLIST names the card's slot and its online units (no
+ * device I/O). The root unit is then resolved fail-closed: (1) the raw
+ * ProDOS prefix (MLI_GETPFX) volume is matched against the MLI_ONLINE
+ * names of that slot when the prefix is a real ProDOS name (hosted world);
+ * (2) otherwise, a slot with exactly one online unit makes that unit the
+ * root (the direct-Minix card); (3) otherwise the mounted fs's
+ * maux_vstatfs("/") signature is matched against each online unit's
+ * on-disk Minix superblock and exactly one match must win. Anything
+ * ambiguous leaves the root unit -1 and every write is refused. There is
+ * no --force. Unit 1 (the usual A/B slot of the boot drive) is refused
  * whenever it is the root unit, which is exactly the live-`/` case.
  *
  * Transport (A2-1296 follow-up, in this tree): w5100.drv moves one whole
@@ -62,6 +65,11 @@ static void usage(void)
 #define SP_MLI_ONLINE 0xC5
 #define SP_MLI_GETPFX 0xC7
 
+/* The largest imap+zmap region read_unit_sig computes a signature from.
+ * The workstation card needs three zones (1 imap + 2 zmap); a bigger
+ * superblock is reported unknown, so the caller fails closed. */
+#define SP_SIG_MAPS_MAX 4096u
+
 /* Pascal string (len byte, bytes with bit7 possibly set) -> C string. */
 static void pascal_cstr(const unsigned char *p, char *out, unsigned cap)
 {
@@ -73,49 +81,146 @@ static void pascal_cstr(const unsigned char *p, char *out, unsigned cap)
     out[n] = 0;
 }
 
-/* Mounted root unit on slot 5, or -1 when not determinable (fail closed).
- * The raw ProDOS prefix names the boot volume ("/VOLNAME/..."); matching
- * it against the ONLINE names of slot-5 units 1 (byte $50) and 2 ($D0)
- * identifies the root unit. On direct-boot synthetic roots the prefix
- * carries no slot-5 volume name and this fails closed, as specified. */
-static int detect_root_unit(void)
+/* Read the raw ProDOS prefix and return its first path component, or ""
+ * when the prefix is synthetic (a direct-Minix root is just "/"). */
+static void read_prefix_volume(char *vol, unsigned cap)
 {
-    static unsigned char pfx[32], onbuf[24], parm[4];
-    static char vol[16], names[2][16];
-    unsigned i, n;
+    static unsigned char pfx[32], parm[4];
+    unsigned i, n, v = 0;
 
+    vol[0] = 0;
     parm[0] = 1;
     parm[1] = (unsigned char)(unsigned)pfx;
     parm[2] = (unsigned char)((unsigned)pfx >> 8);
     if (maux_syscall(SP_MLI_GETPFX, parm) != 0)
-        return -1;
+        return;
     n = pfx[0] & 0x7F;
     if (n > sizeof pfx - 1)
         n = sizeof pfx - 1;
     i = 1;
     while (i <= n && (pfx[i] & 0x7F) == '/')
         i++;
+    while (i <= n && (pfx[i] & 0x7F) != '/' && v < cap - 1)
+        vol[v++] = (char)(pfx[i++] & 0x7F);
+    vol[v] = 0;
+}
+
+/* MLI_ONLINE names of the discovered slot's units 1 and 2 ("" when the
+ * call is unavailable, matching the fail-closed rule-1 name match). */
+static void read_online_names(unsigned slot, char *name1, char *name2)
+{
+    static unsigned char onbuf[24], parm[4];
+    unsigned i;
+    char *names[2];
+
+    names[0] = name1;
+    names[1] = name2;
     names[0][0] = names[1][0] = 0;
-    vol[0] = 0;
-    {
-        unsigned v = 0;
-        while (i <= n && (pfx[i] & 0x7F) != '/' && v < sizeof vol - 1) {
-            vol[v++] = (char)(pfx[i] & 0x7F);
-            i++;
-        }
-        vol[v] = 0;
-    }
-    if (!vol[0])
-        return -1;
     for (i = 0; i < 2; i++) {
         parm[0] = 2;
-        parm[1] = (unsigned char)(i ? 0xD0 : 0x50);
+        parm[1] = (unsigned char)((slot << 4) | (i ? 0x80u : 0u));
         parm[2] = (unsigned char)(unsigned)onbuf;
         parm[3] = (unsigned char)((unsigned)onbuf >> 8);
         if (maux_syscall(SP_MLI_ONLINE, parm) == 0)
-            pascal_cstr(onbuf, names[i], sizeof names[i]);
+            pascal_cstr(onbuf, names[i], 16);
     }
-    return spflash_match_root_volume(vol, names[0], names[1]);
+}
+
+/* Signature of unit `unit` on slot `slot` from its on-disk Minix v2
+ * superblock and bitmaps (read-only; no write ever happens here). Returns
+ * 1 and fills *out when the unit carries a valid Minix fs whose map region
+ * fits the read buffer, else 0 with out->valid == 0. */
+static int read_unit_sig(unsigned slot, unsigned unit, struct spflash_sig *out)
+{
+    static unsigned char sb[1024], maps[SP_SIG_MAPS_MAX];
+    struct spflash_sbgeo geo;
+    unsigned need, got = 0;
+    char path[16];
+    int fd, n;
+
+    out->valid = 0;
+    strcpy(path, "/dev/s0d0");
+    path[6] = (char)('0' + slot);
+    path[8] = (char)('0' + unit);
+    fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return 0;
+    do {
+        if (lseek(fd, 1024, SEEK_SET) != 1024)
+            break;
+        n = (int)read(fd, sb, sizeof sb);
+        if (n != (int)sizeof sb)
+            break;
+        if (!spflash_sb_parse(sb, &geo))
+            break;
+        need = spflash_sig_maps_bytes(&geo);
+        if (need == 0 || need > sizeof maps)
+            break;
+        if (lseek(fd, 2048, SEEK_SET) != 2048)
+            break;
+        while (got < need) {
+            n = (int)read(fd, maps + got, need - got);
+            if (n <= 0)
+                break;
+            got += (unsigned)n;
+        }
+        if (got != need)
+            break;
+        spflash_sig_fill(&geo, maps, need, out);
+    } while (0);
+    close(fd);
+    return out->valid;
+}
+
+/* Discover the card's slot from SYS_DEVLIST and resolve the mounted root
+ * unit with the fail-closed precedence in spflash_core.h. No destructive
+ * I/O: the only device touches are read-only signature probes. */
+static struct spflash_root resolve_root(void)
+{
+    static unsigned char devs[16];
+    static struct spflash_sig sigs[SP_MAX_UNITS];
+    struct spflash_devset set;
+    struct spflash_sig mounted;
+    struct spflash_root r;
+    char vol[16], name1[16], name2[16];
+    int ndev, named;
+    unsigned i;
+
+    read_prefix_volume(vol, sizeof vol);
+    named = vol[0] != 0;
+    ndev = maux_devlist(devs, sizeof devs);
+    if (ndev < 0)
+        ndev = 0;
+    spflash_devset(devs, (unsigned)ndev, 5u, &set);
+
+    if (named)
+        read_online_names(set.slot, name1, name2);
+    else
+        name1[0] = name2[0] = 0;
+
+    memset(&mounted, 0, sizeof mounted);
+    if (!named) {
+        struct maux_vstatfs vf;
+        if (maux_vstatfs("/", &vf) == 0) {
+            mounted.valid = 1;
+            mounted.total_blocks = vf.total_blocks;
+            mounted.free_blocks = vf.free_blocks;
+            mounted.total_inodes = vf.total_inodes;
+            mounted.free_inodes = vf.free_inodes;
+            mounted.block_size = vf.block_size;
+            mounted.first_data_zone = (unsigned)vf.first_data_zone;
+            mounted.state = vf.s_state;
+        }
+    }
+    /* Only a multi-unit slot needs the on-disk signatures; a single online
+     * unit resolves by rule 2 with no device I/O at all. */
+    if (!named && set.n > 1)
+        for (i = 0; i < set.n; i++)
+            read_unit_sig(set.slot, set.unit[i], &sigs[i]);
+
+    r = spflash_resolve_root(named ? vol : "", named ? name1 : "",
+                             named ? name2 : "", &set, &mounted, sigs);
+    return r;
 }
 
 /* Parse "A.B.C.D:PORT" into addr[4] (wire order) and *port. */
@@ -185,7 +290,7 @@ int main(int argc, char **argv)
     unsigned char peer[4];
     unsigned peer_port = 0, lport = SP_PORT;
     int unit = 0, status_only = 0, i, fd = -1, sock = -1, rc = 1;
-    int root_unit;
+    struct spflash_root root;     /* discovered slot + resolved root unit */
 
     for (i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--unit") == 0 && i + 1 < argc)
@@ -205,13 +310,13 @@ int main(int argc, char **argv)
         }
     }
 
-    root_unit = detect_root_unit();
+    root = resolve_root();
     if (status_only) {
-        printf("spflash: root unit %d (slot 5); writable units 1..8 except root\n",
-               root_unit);
-        if (root_unit < 0)
+        printf("spflash: root unit %d (slot %u); writable units 1..8 except root\n",
+               root.unit, root.slot);
+        if (root.unit < 0)
             fputs("spflash: root unit undeterminable: all writes refused\n", stderr);
-        return root_unit > 0 ? 0 : 1;
+        return root.unit > 0 ? 0 : 1;
     }
     if (!peer_port || !lport) {
         usage();
@@ -222,7 +327,7 @@ int main(int argc, char **argv)
         return 2;
     }
     /* Refuse before touching the network or the disk. */
-    switch (spflash_guard_write(unit, root_unit)) {
+    switch (spflash_guard_write(unit, root.unit)) {
     case SP_GUARD_ROOT:
         fprintf(stderr, "spflash: unit %d is the mounted root: refusing to write live /\n", unit);
         return 1;
@@ -235,7 +340,8 @@ int main(int argc, char **argv)
 
     {
         char path[16];
-        strcpy(path, "/dev/s5d0");
+        strcpy(path, "/dev/s0d0");
+        path[6] = (char)('0' + root.slot);
         path[8] = (char)('0' + unit);
         fd = open(path, O_WRONLY);
         if (fd < 0) {
@@ -250,8 +356,8 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    printf("spflash: unit %d (root %d), listening udp/%u, peer %u.%u.%u.%u:%u\n",
-           unit, root_unit, lport, peer[0], peer[1], peer[2], peer[3], peer_port);
+    printf("spflash: unit %d (root %d, slot %u), listening udp/%u, peer %u.%u.%u.%u:%u\n",
+           unit, root.unit, root.slot, lport, peer[0], peer[1], peer[2], peer[3], peer_port);
 
     spflash_session_init(&ses);
     for (;;) {
@@ -281,7 +387,7 @@ int main(int argc, char **argv)
             if (fr.len != 6 || fr.body[0] != (unsigned char)unit)
                 e = SP_E_UNIT;
             else
-                e = spflash_start(&ses, fr.body, fr.len, root_unit,
+                e = spflash_start(&ses, fr.body, fr.len, root.unit,
                                   unit_blocks(fd), 1, txbuf, sizeof txbuf);
             if (e) {
                 rn = spflash_reply_error(fr.seq, (unsigned char)e, 0,
