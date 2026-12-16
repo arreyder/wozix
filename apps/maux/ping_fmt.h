@@ -2,7 +2,10 @@
  *
  * Zero maux-only headers: compiles under host gcc -std=c99 -Wall -Wextra
  * -Werror and llvm-mos, so it is unit-tested on Linux (ping_host_test.c) and
- * shipped unchanged on the 6502.
+ * shipped unchanged on the 6502. The probe-path choice, the serial-gateway
+ * guard and the refusal text are pure too: the caller passes in what the
+ * machine has (a netd config, a socket chip at boot, a polled serial line)
+ * and the decisions run in the host suite with no 6502 at hand.
  */
 #ifndef MAUX_PING_FMT_H
 #define MAUX_PING_FMT_H
@@ -14,8 +17,18 @@
 #define PING_HOST_MAX   64
 #define PING_TARGET_MAX 80
 
-#define PING_MODE_GATEWAY 0 /* netd CmdPing: host:port -> TCP, bare host -> ICMP */
+#define PING_MODE_GATEWAY 0 /* the serial a2netgw line: host:port -> TCP, bare host -> ICMP */
 #define PING_MODE_ICMP    1 /* real ICMP echo via netd (bare IPs only) */
+#define PING_MODE_CHIP    2 /* TCP connect probe on the network chip (ksock) */
+
+/* Refusals: no probe runs, ping exits 2. */
+#define PING_MODE_ERR_USAGE     (-1) /* -I with -T, -I with -S */
+#define PING_MODE_ERR_CHIP_ICMP (-2) /* bare IP, no netd, chip present: no ICMP path */
+
+/* ping_serial_block() reasons. */
+#define PING_SERIAL_OK   0
+#define PING_SERIAL_HELD 1 /* a polled serial terminal (getty) holds the SSC */
+#define PING_SERIAL_CHIP 2 /* a network chip is present */
 
 /* True when pkt[0:len] is an ICMP echo reply carrying id/seq. Pure: the
  * tap-scan loop calls this per datagram. Validates the IHL before
@@ -66,26 +79,117 @@ static int ping_is_ipv4(const char *s)
     return *s == '\0';
 }
 
-/* Pick the probe mode. -I forces ICMP via netd, -T forces the gateway TCP
- * probe (both is a usage error, reported as -1). An explicit port or a
- * non-IP name always uses the gateway, which is the only path that resolves
- * names; a bare IPv4 with netd present uses real ICMP echo, and every other
- * bare host goes to the gateway, which does real ICMP itself. No ":80" is
+/* Pick the probe path.
+ *
+ *   -I forces ICMP via netd; -T forces a TCP-connect probe (both together,
+ *      or -I with -S, is a usage error, reported as PING_MODE_ERR_USAGE).
+ *   is_ip is the host's own IPv4 test (a separate -p port never hides it),
+ *      netd_present is netd's config being readable, chip_present is a
+ *      socket chip the kernel driver found at boot, and serial_requested
+ *      is -S (or MAUX_NET_BACKEND=netd): the serial a2netgw line, wanted.
+ *
+ * An explicit port or a non-IP name goes to the gateway, the only path that
+ * resolves names; a literal IPv4 with an explicit port probes the chip
+ * directly when one is present. A bare IPv4 uses real ICMP echo when netd
+ * is there; otherwise, with a chip present, ICMP is impossible (the chip
+ * does TCP only) and the serial gateway would be a silent stomp, so the
+ * caller refuses -- PING_MODE_ERR_CHIP_ICMP -- unless -S was given. A bare
+ * name keeps the gateway, guarded like every serial fallback. No ":80" is
  * ever appended implicitly. */
 static int ping_pick_mode(int force_icmp, int force_tcp, int explicit_port,
-                          int is_ip, int netd_present)
+                          int is_ip, int netd_present, int chip_present,
+                          int serial_requested)
 {
-    if (force_icmp && force_tcp)
-        return -1;
+    if (force_icmp && (force_tcp || serial_requested))
+        return PING_MODE_ERR_USAGE;
     if (force_icmp)
         return PING_MODE_ICMP;
-    if (force_tcp)
+    if (serial_requested)
         return PING_MODE_GATEWAY;
-    if (explicit_port)
-        return PING_MODE_GATEWAY;
+    if (explicit_port || force_tcp)
+        return (is_ip && chip_present) ? PING_MODE_CHIP : PING_MODE_GATEWAY;
     if (!is_ip)
         return PING_MODE_GATEWAY;
-    return netd_present ? PING_MODE_ICMP : PING_MODE_GATEWAY;
+    if (netd_present)
+        return PING_MODE_ICMP;
+    return chip_present ? PING_MODE_ERR_CHIP_ICMP : PING_MODE_GATEWAY;
+}
+
+/* ping_is_ipv4() on the host part of "host[:port]" (a separate -p port is
+ * never part of `host`). */
+static int ping_host_is_ipv4(const char *host, const char *port_opt)
+{
+    const char *colon;
+    char hbuf[PING_HOST_MAX];
+    unsigned n;
+
+    if (port_opt)
+        return ping_is_ipv4(host);
+    colon = host ? strrchr(host, ':') : 0;
+    if (!colon)
+        return ping_is_ipv4(host);
+    n = (unsigned)(colon - host);
+    if (n == 0 || n >= sizeof hbuf)
+        return 0;
+    memcpy(hbuf, host, n);
+    hbuf[n] = '\0';
+    return ping_is_ipv4(hbuf);
+}
+
+/* Parse the built target "a.b.c.d:port" for the chip probe path (the port
+ * is always explicit there). Fills ip[4] and *port; 0, or -1 on malformed
+ * input. */
+static int ping_parse_chip_target(const char *spec, unsigned char ip[4],
+                                  unsigned *port)
+{
+    unsigned i, v;
+
+    if (!spec)
+        return -1;
+    for (i = 0; i < 4; ++i) {
+        unsigned digits = 0;
+        v = 0;
+        while (*spec >= '0' && *spec <= '9') {
+            v = v * 10 + (unsigned)(*spec++ - '0');
+            if (++digits > 3 || v > 255)
+                return -1;
+        }
+        if (!digits)
+            return -1;
+        ip[i] = (unsigned char)v;
+        if (i < 3 && *spec++ != '.')
+            return -1;
+    }
+    if (*spec++ != ':')
+        return -1;
+    if (*spec < '1' || *spec > '9') /* the port is decimal, never 0 */
+        return -1;
+    v = 0;
+    while (*spec >= '0' && *spec <= '9') {
+        v = v * 10 + (unsigned)(*spec++ - '0');
+        if (v > 65535)
+            return -1;
+    }
+    if (*spec)
+        return -1;
+    *port = v;
+    return 0;
+}
+
+/* May the serial a2netgw gateway be used? 0 = run, else a reason for
+ * ping_format_refusal(). A serial console in polled use (getty holds the
+ * SSC in SSC_CMD_POLLED) is never stomped by default, and neither is a
+ * machine with a network chip: both need the explicit request (-S). */
+static int ping_serial_block(int chip_present, int line_held,
+                             int serial_requested)
+{
+    if (serial_requested)
+        return PING_SERIAL_OK;
+    if (line_held)
+        return PING_SERIAL_HELD;
+    if (chip_present)
+        return PING_SERIAL_CHIP;
+    return PING_SERIAL_OK;
 }
 
 /* Build the gateway target from host [+ optional -p port]. An explicit port
@@ -274,6 +378,44 @@ static int ping_format_summary(char *buf, unsigned cap, const struct ping_stats 
     n = ping_append(buf, cap, n, "/");
     n = ping_append_u(buf, cap, n, s->max_ms);
     n = ping_append(buf, cap, n, " ms");
+    return n;
+}
+
+/* One clear stderr line for a refused transport (a ping_serial_block()
+ * reason or PING_MODE_ERR_CHIP_ICMP). Byte appends like the summary: the
+ * guest LLVM-MOS printer truncated multi-specifier snprintf output (A2-709).
+ * Returns the length (no trailing NUL counted). */
+static int ping_format_refusal(char *buf, unsigned cap, int reason,
+                               const char *host)
+{
+    int n = 0;
+
+    n = ping_append(buf, cap, n, "ping: ");
+    n = ping_append(buf, cap, n, host && *host ? host : "target");
+    n = ping_append(buf, cap, n, ": ");
+    switch (reason) {
+    case PING_SERIAL_HELD:
+        n = ping_append(buf, cap, n,
+            "getty is holding the serial console (ttya0 in polled mode); ");
+        n = ping_append(buf, cap, n,
+            "use a host:port chip probe, or -S to ask for the serial gateway");
+        break;
+    case PING_SERIAL_CHIP:
+        n = ping_append(buf, cap, n,
+            "a network chip is present; the serial gateway needs -S ");
+        n = ping_append(buf, cap, n, "(chip targets are host:port)");
+        break;
+    case PING_MODE_ERR_CHIP_ICMP:
+        n = ping_append(buf, cap, n,
+            "ICMP needs netd (not running) and the chip does TCP only; ");
+        n = ping_append(buf, cap, n,
+            "use -T or host:port for a chip probe, or -S for the serial gateway");
+        break;
+    default:
+        n = ping_append(buf, cap, n, "probe transport refused");
+        break;
+    }
+    n = ping_append(buf, cap, n, "\n");
     return n;
 }
 

@@ -16,8 +16,11 @@
  */
 #include <errno.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "internal.h"
+#include "../include/ksock.h"
+#include "../include/kstat.h"
 #include "../include/net.h"
 
 #define NP_ST_OK 1
@@ -60,4 +63,63 @@ int net_ping_ex(const char *spec, unsigned int *rtt_ms,
         *has_ip = 1;
     }
     return 0;
+}
+
+/* A2-1249: TCP connect probe on the socket chip itself (A2-982's ksock).
+ *
+ * The serial gateway must not be the silent fallback on a machine whose
+ * chip is present: a2netgw frames on the SSC stomp a live serial console.
+ * Callers with a literal IPv4:port probe the chip instead: open a TCP
+ * socket, wait for the connection on the tick clock, and close it. Returns
+ * 0 and a millisecond round trip, or -1 with errno: ENODEV/ENOSYS (no
+ * socket driver or no chip), ETIMEDOUT (no answer), or ECONNREFUSED (RST).
+ * A connect inside one 60 Hz tick reports 0 ms: the chip has no finer
+ * clock, and the chip itself uses no new syscalls (0 kernel bytes). */
+int net_ping_chip(const unsigned char *ip, unsigned port, unsigned timeout,
+                  unsigned int *rtt_ms)
+{
+    struct maux_tickinfo tick;
+    unsigned long t0;
+    int fd, st, saved;
+
+    fd = ksock_open(KSOCK_TCP, ip, port, 0);
+    if (fd < 0)
+        return -1;
+    if (maux_tick(&tick) < 0)
+        goto failed;
+    t0 = tick.ticks;
+    for (;;) {
+        st = ksock_status(fd);
+        if (st < 0)
+            goto failed;
+        if (st & KSOCK_ERR) {
+            saved = (st & KSOCK_TIMEO) ? ETIMEDOUT : ECONNREFUSED;
+            close(fd);
+            errno = saved;
+            return -1;
+        }
+        if (st & KSOCK_CONN) {
+            if (maux_tick(&tick) < 0)
+                goto failed;
+            close(fd);
+            if (rtt_ms)
+                *rtt_ms = (unsigned int)((tick.ticks - t0) * 1000UL / 60UL);
+            return 0;
+        }
+        if (maux_tick(&tick) < 0)
+            goto failed;
+        if (timeout && tick.ticks - t0 >= (unsigned long)timeout) {
+            close(fd);
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        /* A refused sleep must not cut the wait short: the deadline above
+         * still runs on maux_tick, like net.c's reply-scan loop. */
+        (void)maux_poll(0, tick.ticks + 2);
+    }
+failed:
+    saved = errno ? errno : EIO;
+    close(fd);
+    errno = saved;
+    return -1;
 }

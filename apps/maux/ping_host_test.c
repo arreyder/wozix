@@ -1,4 +1,6 @@
-/* Host test for apps/maux/ping_fmt.h (pure ping CLI/stats core).
+/* Host test for apps/maux/ping_fmt.h (pure ping CLI/stats core). A2-1249
+ * adds the probe-path choice (W5100 chip vs serial gateway), the serial-console
+ * guard and the refusal text: all pure, so they run here with no 6502.
  *
  *   gcc -std=c99 -Wall -Wextra -Werror -O2 apps/maux/ping_host_test.c && ./a.out
  */
@@ -135,14 +137,87 @@ int main(void)
         check(ping_icmp_match(pkt, 0, 0x1234, 7) == 0, "icmp empty packet rejected");
     }
 
-    /* mode selection: flags win, then explicit port, then names, then netd */
-    check(ping_pick_mode(1, 1, 0, 1, 1) < 0, "-I and -T together is a usage error");
-    check(ping_pick_mode(1, 0, 0, 1, 0) == PING_MODE_ICMP, "-I forces ICMP without netd");
-    check(ping_pick_mode(0, 1, 0, 1, 1) == PING_MODE_GATEWAY, "-T forces the gateway with netd");
-    check(ping_pick_mode(0, 0, 1, 1, 1) == PING_MODE_GATEWAY, "explicit port stays on the gateway");
-    check(ping_pick_mode(0, 0, 0, 0, 1) == PING_MODE_GATEWAY, "names go to the gateway (resolves + ICMPs)");
-    check(ping_pick_mode(0, 0, 0, 1, 1) == PING_MODE_ICMP, "bare IP + netd is ICMP, no :80");
-    check(ping_pick_mode(0, 0, 0, 1, 0) == PING_MODE_GATEWAY, "bare IP without netd goes to the gateway");
+    /* mode selection: flags win, then an explicit serial request, then port
+     * and names, then netd, then the chip (A2-1249). */
+    check(ping_pick_mode(1, 1, 0, 1, 1, 1, 0) == PING_MODE_ERR_USAGE,
+          "-I and -T together is a usage error");
+    check(ping_pick_mode(1, 0, 0, 1, 0, 1, 0) == PING_MODE_ICMP,
+          "-I forces ICMP without netd (the chip is no ICMP path)");
+    check(ping_pick_mode(1, 0, 0, 1, 1, 1, 1) == PING_MODE_ERR_USAGE,
+          "-S with -I is a usage error");
+    check(ping_pick_mode(0, 1, 0, 1, 1, 1, 0) == PING_MODE_CHIP,
+          "-T on a literal IPv4 uses the chip when one is present");
+    check(ping_pick_mode(0, 1, 0, 1, 1, 0, 0) == PING_MODE_GATEWAY,
+          "-T without a chip falls back to the gateway");
+    check(ping_pick_mode(0, 0, 1, 1, 1, 1, 0) == PING_MODE_CHIP,
+          "host:port on a literal IPv4 uses the chip");
+    check(ping_pick_mode(0, 0, 1, 0, 1, 1, 0) == PING_MODE_GATEWAY,
+          "names keep the gateway (the chip cannot resolve)");
+    check(ping_pick_mode(0, 0, 0, 0, 1, 1, 0) == PING_MODE_GATEWAY,
+          "bare names go to the gateway (resolves + ICMPs)");
+    check(ping_pick_mode(0, 0, 0, 1, 1, 1, 0) == PING_MODE_ICMP,
+          "bare IP + netd stays ICMP even with a chip");
+    check(ping_pick_mode(0, 0, 0, 1, 0, 1, 0) == PING_MODE_ERR_CHIP_ICMP,
+          "bare IP, no netd, chip present: refuse (the chip cannot ICMP)");
+    check(ping_pick_mode(0, 0, 0, 1, 0, 0, 0) == PING_MODE_GATEWAY,
+          "bare IP without netd and without a chip uses the gateway");
+    check(ping_pick_mode(0, 0, 0, 1, 0, 1, 1) == PING_MODE_GATEWAY,
+          "-S takes the serial gateway even with a chip");
+    check(ping_pick_mode(0, 0, 1, 1, 1, 1, 1) == PING_MODE_GATEWAY,
+          "-S overrides the chip for a port, too");
+
+    /* the serial guard: one decision, three refusals */
+    check(ping_serial_block(0, 0, 0) == PING_SERIAL_OK,
+          "free line, no chip: the gateway runs");
+    check(ping_serial_block(1, 0, 0) == PING_SERIAL_CHIP,
+          "a chip present refuses the serial gateway");
+    check(ping_serial_block(0, 1, 0) == PING_SERIAL_HELD,
+          "a polled line (getty) refuses the serial gateway");
+    check(ping_serial_block(1, 1, 0) == PING_SERIAL_HELD,
+          "getty is named first (the live risk)");
+    check(ping_serial_block(1, 1, 1) == PING_SERIAL_OK,
+          "-S takes either block (explicit request)");
+
+    /* every refusal is one clear line naming the way out */
+    {
+        char m[256];
+        check(ping_format_refusal(m, sizeof m, PING_MODE_ERR_CHIP_ICMP, "192.0.2.1") > 0 &&
+                  strstr(m, "192.0.2.1") && strstr(m, "-T") && strstr(m, "-S"),
+              "the no-ICMP refusal names the target and both ways out");
+        check(ping_format_refusal(m, sizeof m, PING_SERIAL_HELD, "h") > 0 &&
+                  strstr(m, "getty") && strstr(m, "ttya0"),
+              "the held-line refusal names getty and the console");
+        check(ping_format_refusal(m, sizeof m, PING_SERIAL_CHIP, "192.0.2.1:80") > 0 &&
+                  strstr(m, "192.0.2.1:80") && strstr(m, "-S"),
+              "the chip refusal shows -S");
+        check(ping_format_refusal(m, sizeof m, 77, "h") > 0 && strstr(m, "refused"),
+              "an unknown reason still prints a line");
+    }
+
+    /* chip targets are a literal IPv4 and an explicit port */
+    {
+        unsigned char ip[4];
+        unsigned port = 0;
+        check(ping_parse_chip_target("192.0.2.1:80", ip, &port) == 0 &&
+                  ip[0] == 10 && ip[1] == 42 && ip[2] == 0 && ip[3] == 1 && port == 80,
+              "chip target ip:port");
+        check(ping_parse_chip_target("192.0.2.1", ip, &port) != 0, "chip target needs a port");
+        check(ping_parse_chip_target("192.0.2.1:0", ip, &port) != 0, "chip target port 0 rejected");
+        check(ping_parse_chip_target("192.0.2.1:65536", ip, &port) != 0,
+              "chip target port >65535 rejected");
+        check(ping_parse_chip_target("10.42.0.299:80", ip, &port) != 0,
+              "chip target bad octet rejected");
+        check(ping_parse_chip_target("h:80", ip, &port) != 0, "chip target non-IP rejected");
+        check(ping_parse_chip_target("192.0.2.1:80x", ip, &port) != 0,
+              "chip target trailing junk rejected");
+    }
+
+    /* the host part decides the literal-IPv4 tests, not the port */
+    check(ping_host_is_ipv4("203.0.113.5", 0), "bare IPv4 host");
+    check(ping_host_is_ipv4("203.0.113.5:2323", 0), "IPv4:port host part");
+    check(ping_host_is_ipv4("203.0.113.5", "2323"), "IPv4 + -p port");
+    check(!ping_host_is_ipv4("example.com:80", 0), "name:port is not IPv4");
+    check(!ping_host_is_ipv4("", 0), "empty host");
 
     if (fails)
         printf("ping-host-test: %d FAILURES\n", fails);

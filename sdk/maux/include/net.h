@@ -80,6 +80,12 @@ int net_listen_poll(unsigned int id);
 int net_ping(const char *hostport, unsigned int *rtt_ms);
 int net_ping_ex(const char *spec, unsigned int *rtt_ms,
                 unsigned char *ip4, int *has_ip);
+/* A2-1249: the same TCP-connect probe on the network chip itself (ksock),
+ * for a literal IPv4:port the serial gateway must not carry. Returns 0 and
+ * *rtt_ms, or -1 with errno: ENODEV/ENOSYS (no chip), ETIMEDOUT, or
+ * ECONNREFUSED. Sub-tick connects report 0 ms. */
+int net_ping_chip(const unsigned char *ip, unsigned port, unsigned timeout,
+                  unsigned int *rtt_ms);
 /* A2-652 hostname resolution through the gateway (CmdResolve). Separate
  * net_resolve.o so non-callers pay 0 B. Fills out with the NUL-separated
  * addresses the gateway returned and returns their count (>= 1); -1 with

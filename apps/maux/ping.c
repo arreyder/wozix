@@ -1,15 +1,25 @@
 /* ping -- M6 LAN reachability probe for maux.
  *
- *   ping [-c count] [-p port] [-i ticks] [-I | -T] host
+ *   ping [-c count] [-p port] [-i ticks] [-I | -T] [-S] host
  *
- * Two modes. A bare host (no port) is a real unprivileged IPv4 ICMP Echo:
+ * Three paths. A bare host (no port) is a real unprivileged IPv4 ICMP Echo:
  * through netd's tap path when netd is present and the host is a literal
- * IPv4 (-I forces this), otherwise through the gateway (netd CmdPing), which
- * resolves the name and sends the echo itself. An explicit port ("host:port"
- * or -p) is the classic unprivileged gateway TCP-connect probe; -T forces
- * that probe (and its default :80). No port is ever appended silently.
- * Default 4 probes, 60 ticks (~1 s) between probes. Ctrl-C prints partial
- * stats. Exit 0 if any reply arrived, 1 if none, 2 on a usage error.
+ * IPv4 (-I forces this), otherwise through the serial gateway (netd CmdPing),
+ * which resolves the name and sends the echo itself. An explicit port
+ * ("host:port" or -p) is the classic unprivileged TCP-connect probe; -T
+ * forces that probe (and its default :80). On a machine whose socket chip
+ * (W5100) the kernel driver found at boot, a literal IPv4 connects on the
+ * chip itself (ksock): the serial line is not used for it at all. No port
+ * is ever appended silently.
+ *
+ * A2-1249: the serial a2netgw line is never the silent fallback. With a
+ * chip present the serial gateway needs -S; a serial console in polled use
+ * (getty holds the SSC) refuses either way, with a clear message and exit 2
+ * instead of stomping the terminal. MAUX_NET_BACKEND=netd counts as an
+ * explicit request too (the SDK's raw-socket opt-in says the same). Default
+ * 4 probes, 60 ticks (~1 s) between probes. Ctrl-C prints partial stats.
+ * Exit 0 if any reply arrived, 1 if none, 2 on a usage or refused-transport
+ * error.
  *
  * Uses maux_poll(0, deadline) between probes (the console fd is NOT pollable
  * on maux). Pure CLI/stats/mode logic lives in ping_fmt.h.
@@ -29,6 +39,8 @@
 #include "../../os/maux/netd/netd_ipc.h"
 
 #include "ping_fmt.h"
+#include "ssc_core.h"
+#include "ssc_slot.h"
 
 /* A2-698: minimum tick budget for one reply. The host's lead-in and pacing
  * are real time while the harness runs the guest clock ~14x faster, so the
@@ -40,6 +52,10 @@
  * off. The scan still returns on the first match. */
 #define PING_REPLY_WAIT_MIN 1800L
 
+/* A2-1249: a chip connect probe gets the same 30 guest-second budget as one
+ * reply; a refused or dead port reports long before the deadline. */
+#define PING_CHIP_WAIT 1800u
+
 static volatile sig_atomic_t stop;
 
 static void on_signal(int sig)
@@ -50,11 +66,13 @@ static void on_signal(int sig)
 
 static void usage(void)
 {
-    fprintf(stderr, "usage: ping [-c count] [-p port] [-i ticks] [-I | -T] host\n"
+    fprintf(stderr, "usage: ping [-c count] [-p port] [-i ticks] [-I | -T] [-S] host\n"
                     "  host:      real ICMP echo (gateway resolves names)\n"
                     "  host:port: TCP-connect reachability probe\n"
                     "  -I: force ICMP echo via netd (needs a bare IPv4 address)\n"
-                    "  -T: force the gateway TCP-connect probe (default port 80)\n");
+                    "  -T: force the TCP-connect probe (default port 80; the chip when present)\n"
+                    "  -S: use the serial a2netgw line explicitly (default: refused when\n"
+                    "      a network chip is present or getty holds the serial console)\n");
 }
 
 /* Queue one ICMP echo request with netd and wait up to wait_ticks for the
@@ -145,12 +163,68 @@ static int netd_present(void)
     return 1;
 }
 
+/* A2-1249: a socket chip answered at boot iff the resident driver logged its
+ * slot ("Driver w5100: W5100 slot 3"). That bounded record is the only
+ * userland signal that needs no syscall; w5100ctl scans the same tag instead
+ * of probing every slot again. An absent or unreadable log means no chip. */
+static int chip_present(void)
+{
+    static const char tag[] = "Driver w5100: W5100 slot ";
+    unsigned char buf[96];
+    unsigned matched = 0;
+    int fd = open("/var/log/dmesg", O_RDONLY);
+    int n;
+
+    if (fd < 0)
+        return 0;
+    while ((n = read(fd, buf, sizeof buf)) > 0) {
+        int i;
+        for (i = 0; i < n; i++) {
+            unsigned char c = buf[i] & 0x7F;
+            if (matched == sizeof tag - 1) {
+                close(fd);
+                return c >= '1' && c <= '7';
+            }
+            matched = c == (unsigned char)tag[matched] ? matched + 1
+                                                       : c == (unsigned char)tag[0];
+        }
+    }
+    close(fd);
+    return 0;
+}
+
+/* A2-1249: the SSC command register names the line's holder (ssc_core.h).
+ * netd/pppnetd own it with the receive interrupt off; a polled line (DTR on,
+ * receive interrupt disabled -- SSC_CMD_POLLED) is getty's, and a2netgw
+ * frames must not run under it. Reading +2 has no side effect. */
+static int serial_line_held(void)
+{
+    int slot = ssc_find();
+    unsigned char command;
+
+    if (!slot)
+        return 0;
+    command = ssc_registers(slot)[SSC_REG_COMMAND];
+    return (command & SSC_CMD_DTR) && (command & SSC_CMD_IRD);
+}
+
+/* -S explicitly asks for the serial gateway; MAUX_NET_BACKEND=netd is the
+ * SDK's opt-in meaning the same (net_raw.c ignores the chip for it). */
+static int serial_requested(int flag)
+{
+    const char *backend = getenv("MAUX_NET_BACKEND");
+
+    return flag || (backend && strcmp(backend, "netd") == 0);
+}
+
 int main(int argc, char *argv[])
 {
     const char *host = 0, *port_opt = 0;
     long count = 4, interval = 60;
-    int force_icmp = 0, force_tcp = 0, mode = PING_MODE_GATEWAY;
+    int force_icmp = 0, force_tcp = 0, serial = 0, mode = PING_MODE_GATEWAY;
     char target[PING_TARGET_MAX];
+    unsigned char chip_ip[4];
+    unsigned chip_port = 0;
     struct ping_stats st;
     int i, n, header = 0;
 
@@ -165,6 +239,8 @@ int main(int argc, char *argv[])
             force_icmp = 1;
         else if (strcmp(argv[i], "-T") == 0)
             force_tcp = 1;
+        else if (strcmp(argv[i], "-S") == 0)
+            serial = 1;
         else if (argv[i][0] == '-' && argv[i][1] != '\0') {
             usage();
             return 2;
@@ -183,11 +259,15 @@ int main(int argc, char *argv[])
         usage();
         return 2;
     }
+    serial = serial_requested(serial);
     {
         int has_port = port_opt != 0 || strchr(host, ':') != 0;
+        int chip = chip_present();
+        int held = serial_line_held();
         mode = ping_pick_mode(force_icmp, force_tcp, has_port,
-                              ping_is_ipv4(host), netd_present());
-        if (mode < 0) {
+                              ping_host_is_ipv4(host, port_opt),
+                              netd_present(), chip, serial);
+        if (mode == PING_MODE_ERR_USAGE) {
             usage();
             return 2;
         }
@@ -199,9 +279,27 @@ int main(int argc, char *argv[])
             fprintf(stderr, "ping: -I needs an IPv4 address (the gateway resolves names)\n");
             return 2;
         }
+        if (mode == PING_MODE_ERR_CHIP_ICMP ||
+            (mode == PING_MODE_GATEWAY &&
+             ping_serial_block(chip, held, serial) != PING_SERIAL_OK)) {
+            char msg[256];
+            int rn, why = mode == PING_MODE_ERR_CHIP_ICMP
+                          ? PING_MODE_ERR_CHIP_ICMP
+                          : ping_serial_block(chip, held, serial);
+
+            rn = ping_format_refusal(msg, sizeof msg, why, host);
+            if (rn > 0)
+                (void)!write(2, msg, (unsigned)rn);
+            return 2;
+        }
     }
     if (ping_build_target(host, port_opt, force_tcp, target, sizeof target) != 0) {
         fprintf(stderr, "ping: bad target '%s'\n", host);
+        return 2;
+    }
+    if (mode == PING_MODE_CHIP &&
+        ping_parse_chip_target(target, chip_ip, &chip_port) != 0) {
+        fprintf(stderr, "ping: %s: not a chip target\n", target);
         return 2;
     }
 
@@ -232,6 +330,18 @@ int main(int argc, char *argv[])
                 rtt = (unsigned)ms;
             }
             snprintf(from, sizeof from, "%s", host);
+        } else if (mode == PING_MODE_CHIP) {
+            unsigned crtt = 0;
+
+            if (net_ping_chip(chip_ip, chip_port, PING_CHIP_WAIT, &crtt) == 0) {
+                ok = 1;
+                rtt = crtt;
+            } else if (errno == ENODEV || errno == ENOSYS) {
+                /* The boot record promised a chip; its driver is gone. */
+                fprintf(stderr, "ping: no socket driver for the chip\n");
+                return 2;
+            }
+            snprintf(from, sizeof from, "%s", target);
         } else {
             if (net_ping_ex(target, &rtt, ip4, &has_ip) == 0)
                 ok = 1;
