@@ -25,6 +25,7 @@ use crate::case::{
     BczCase, bcz_gen,
     WccCase, wcc_gen,
     HttpdCase, HttpdOp, httpd_gen, HGB_SNAP,
+    DmfCase, DmfOp, dmf_gen,
 };
 use crate::guest::{self, CaptureSummary};
 use crate::ticket::FailureRecord;
@@ -1877,6 +1878,7 @@ find_arms! {
     "a2minix_diff" => a2minix_populate_gen(), AmnCase, crate::a2minix_populate::run_amn_diff_clean;
     "waitcore_childcount" => wcc_gen(), WccCase, crate::waitcore::run_wcc_clean;
     "httpd_guestbook" => httpd_gen(), HttpdCase, crate::httpd_guestbook::run_httpd_clean;
+    "dirty_mount_fsck" => dmf_gen(), DmfCase, crate::dmf::run_dmf_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -2681,6 +2683,109 @@ fn run_httpd_guestbook_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     finish("httpd_guestbook", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
+fn run_dmf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<DmfCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_dirty_mount_fsck", seed, budget), dmf_gen(), |case: DmfCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            let mut runs = 0u64;
+            for op in &case.ops {
+                match op {
+                    DmfOp::Conf { .. } => {
+                        a.coverage.insert("conf".into());
+                    }
+                    DmfOp::SetState(_) => {
+                        a.coverage.insert("state".into());
+                    }
+                    DmfOp::SetMagic(_) => {
+                        a.coverage.insert("magic".into());
+                    }
+                    DmfOp::Truncate(_) => {
+                        a.coverage.insert("truncate".into());
+                    }
+                    DmfOp::Poke { .. } => {
+                        a.coverage.insert("poke".into());
+                    }
+                    DmfOp::Reset => {
+                        a.coverage.insert("reset".into());
+                    }
+                    DmfOp::Run => {
+                        a.coverage.insert("run".into());
+                        runs += 1;
+                    }
+                }
+            }
+            a.coverage.insert(format!("runs_{}", len_bucket(runs)));
+            match crate::dmf::run_dmf(&case, crate::dmf::DmfMode::Clean) {
+                Ok(r) => {
+                    if r.passed {
+                        a.passed += 1
+                    } else {
+                        a.failed += 1
+                    }
+                }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE {
+                s.push(case);
+            }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    // Guaranteed witness for the primary mutation: a dirty s_state under a
+    // read-only policy is treated as clean by the StateClean mutation.
+    stored.insert(
+        0,
+        DmfCase {
+            ops: vec![
+                DmfOp::Conf {
+                    text: "FSCK_ON_DIRTY=YES\nFSCK_AUTO_REPAIR=NO\nFSCK_IMAGE=/mnt/MINIX".into(),
+                },
+                DmfOp::SetState(0),
+                DmfOp::Run,
+            ],
+        },
+    );
+    let modes = [
+        crate::dmf::DmfMode::StateClean,
+        crate::dmf::DmfMode::AlwaysPreen,
+        crate::dmf::DmfMode::UnfixDropped,
+        crate::dmf::DmfMode::NoBool,
+    ];
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::dmf::run_dmf(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::dmf::run_dmf(c, crate::dmf::DmfMode::Clean),
+            crate::dmf::run_dmf(c, crate::dmf::DmfMode::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("dirty_mount_fsck", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
 fn run_wcc_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     let budget = profile().cases(per_seed);
     let acc = Mutex::new(Acc::default());
@@ -3125,7 +3230,7 @@ fn run_campaign_with_force_inner(
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 28] = [
+const SLICES: [(&str, SliceFn); 29] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -3154,6 +3259,7 @@ const SLICES: [(&str, SliceFn); 28] = [
     ("a2minix_diff", run_a2minix_diff_slice),
     ("waitcore_childcount", run_wcc_slice),
     ("httpd_guestbook", run_httpd_guestbook_slice),
+    ("dirty_mount_fsck", run_dmf_slice),
 ];
 
 // Keep CardState referenced for coverage consumers of copy cases.

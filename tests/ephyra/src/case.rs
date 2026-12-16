@@ -6324,3 +6324,325 @@ fn mutate_httpd(c: &HttpdCase, g: &mut Source) -> HttpdCase {
 pub fn httpd_gen() -> impl ephyra::Gen<Value = HttpdCase> {
     gen_httpd.with_shrink(shrink_httpd).with_mutate(mutate_httpd).boxed()
 }
+
+// ---- dirty_mount_fsck slice (A2-1226) ----
+
+/// Upper bound on scripted operations per case.
+pub const DMF_MAX_OPS: usize = 14;
+/// The superblock magic field is at 1024+16, s_state at 1024+18.
+pub const DMF_MAGIC_OFF: u32 = 1040;
+pub const DMF_STATE_OFF: u32 = 1042;
+/// The guest fsck CLI needs at least a full 1 KiB read at offset 1024.
+pub const DMF_SB_END: u32 = 2048;
+
+/// One operation of a dirty_mount_fsck script.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DmfOp {
+    /// Replace the /etc/rc.conf text (parsed by the pinned rc_conf.h).
+    Conf { text: String },
+    /// Set the Minix v2 s_state field (u16 LE at 1042).
+    SetState(u16),
+    /// Set the s_magic field (u16 LE at 1040).
+    SetMagic(u16),
+    /// Truncate the image (kept below the fsck CLI's superblock read).
+    Truncate(u32),
+    /// Poke one byte outside the checked metadata (zone 0 or superblock
+    /// spare bytes); fsck never rewrites it, so it must survive.
+    Poke { off: u32, val: u8 },
+    /// Restore the base fixture image.
+    Reset,
+    /// Run `service fsck` once under the current conf and image.
+    Run,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DmfCase {
+    pub ops: Vec<DmfOp>,
+}
+
+impl DmfCase {
+    pub fn in_support(&self) -> bool {
+        if self.ops.len() > DMF_MAX_OPS {
+            return false;
+        }
+        for op in &self.ops {
+            match *op {
+                DmfOp::Conf { ref text } => {
+                    if text.len() > 400 {
+                        return false;
+                    }
+                    for line in text.split('\n') {
+                        if line.len() >= 160 {
+                            return false;
+                        }
+                    }
+                }
+                DmfOp::SetState(_) | DmfOp::SetMagic(_) => {}
+                DmfOp::Poke { off, .. } => {
+                    let ok = off < 1024 || (1044..DMF_SB_END).contains(&off);
+                    if !ok {
+                        return false;
+                    }
+                }
+                DmfOp::Truncate(len) => {
+                    if len >= DMF_SB_END {
+                        return false;
+                    }
+                }
+                DmfOp::Reset => {}
+                DmfOp::Run => {}
+            }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 {
+        let mut w = 0u64;
+        for op in &self.ops {
+            w += match op {
+                DmfOp::Conf { text } => 20 + text.len() as u64 / 4,
+                DmfOp::SetState(_) | DmfOp::SetMagic(_) => 3,
+                DmfOp::Truncate(_) => 4,
+                DmfOp::Poke { .. } => 4,
+                DmfOp::Reset => 2,
+                DmfOp::Run => 5,
+            };
+        }
+        w
+    }
+}
+
+fn gen_dmf_conf(g: &mut Source) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let key_case = |g: &mut Source, k: &str| -> String {
+        match g.int(0u32..4) {
+            0 => k.to_string(),
+            1 => k.to_ascii_lowercase(),
+            _ => {
+                let mut s = k.to_ascii_lowercase();
+                let first = s.remove(0);
+                s.insert(0, first.to_ascii_uppercase());
+                s
+            }
+        }
+    };
+    let bool_val = |g: &mut Source| -> String {
+        match g.int(0u32..12) {
+            0 => "YES".into(),
+            1 => "yes".into(),
+            2 => "1".into(),
+            3 => "true".into(),
+            4 => "ON".into(),
+            5 => "NO".into(),
+            6 => "no".into(),
+            7 => "0".into(),
+            8 => "false".into(),
+            9 => "off".into(),
+            10 => "maybe".into(),
+            _ => "".into(),
+        }
+    };
+    let n = g.int(0usize..5);
+    for _ in 0..n {
+        match g.int(0u32..10) {
+            0 => lines.push(format!("# comment {}", g.int(0u32..100))),
+            1 => lines.push(String::new()),
+            2 => {
+                let k = key_case(g, "FSCK_ON_DIRTY");
+                let v = bool_val(g);
+                lines.push(format!("{k}={v}"));
+            }
+            3 => {
+                let k = key_case(g, "FSCK_AUTO_REPAIR");
+                let v = bool_val(g);
+                lines.push(format!("{k}={v}"));
+            }
+            4 => {
+                let k = key_case(g, "FSCK_IMAGE");
+                let v = match g.int(0u32..6) {
+                    0 => "/mnt/MINIX".to_string(),
+                    1 => format!("/tmp/img{}", g.int(0u32..100)),
+                    2 => "\"/tmp/quoted image\"".to_string(),
+                    3 => "x".repeat(64 + g.int(0usize..8)),
+                    4 => String::new(),
+                    _ => "/mnt/MINIX".to_string(),
+                };
+                lines.push(format!("{k}={v}"));
+            }
+            5 => lines.push(format!("  {}  =  {}  ", key_case(g, "FSCK_ON_DIRTY"), bool_val(g))),
+            6 => lines.push(format!("UNKNOWN_KEY={}", g.int(0u32..100))),
+            7 => lines.push("FSCK_ON_DIRTY".to_string()), // no '=' -> parse error
+            8 => lines.push("FSCK_IMAGE=".to_string()),
+            _ => lines.push("DEFAULT_RUNLEVEL=2".to_string()),
+        }
+    }
+    lines.join("\n")
+}
+
+fn gen_dmf(g: &mut Source) -> DmfCase {
+    let mut ops: Vec<DmfOp> = Vec::new();
+    match g.int(0u32..8) {
+        0 => {
+            // A clean volume with the hook on: silent.
+            ops.push(DmfOp::Conf { text: "FSCK_ON_DIRTY=YES\nFSCK_AUTO_REPAIR=NO\nFSCK_IMAGE=/mnt/MINIX".into() });
+            ops.push(DmfOp::Reset);
+            ops.push(DmfOp::Run);
+        }
+        1 => {
+            // Dirty state, read-only policy: warn, never write.
+            let v = *g.pick(&[0u16, 2, 0x8000, 0xFFFF, 0x1234]);
+            ops.push(DmfOp::Conf { text: "FSCK_ON_DIRTY=YES\nFSCK_AUTO_REPAIR=NO\nFSCK_IMAGE=/mnt/MINIX".into() });
+            ops.push(DmfOp::SetState(v));
+            ops.push(DmfOp::Run);
+        }
+        2 => {
+            // Auto-repair, then the clean and idle follow-up runs.
+            ops.push(DmfOp::Conf { text: "FSCK_ON_DIRTY=YES\nFSCK_AUTO_REPAIR=YES\nFSCK_IMAGE=/mnt/MINIX".into() });
+            ops.push(DmfOp::SetState(*g.pick(&[0u16, 0x8000])));
+            ops.push(DmfOp::Run);
+            let n = g.int(1usize..3);
+            for _ in 0..n {
+                ops.push(DmfOp::Run);
+            }
+        }
+        3 => {
+            // Fail-closed: bad magic must never be written.
+            let m = *g.pick(&[0u16, 0x1234, 0xFFFF, 0x2479]);
+            ops.push(DmfOp::Conf { text: "FSCK_ON_DIRTY=YES\nFSCK_AUTO_REPAIR=YES\nFSCK_IMAGE=/mnt/MINIX".into() });
+            ops.push(DmfOp::SetMagic(m));
+            match g.int(0u32..3) {
+                0 => {}
+                1 => ops.push(DmfOp::SetState(0)),
+                _ => ops.push(DmfOp::SetState(0x8000)),
+            }
+            ops.push(DmfOp::Run);
+        }
+        4 => {
+            // A volume too short for the superblock read: operational rc.
+            ops.push(DmfOp::Conf { text: "FSCK_ON_DIRTY=YES\nFSCK_AUTO_REPAIR=YES\nFSCK_IMAGE=/mnt/MINIX".into() });
+            ops.push(DmfOp::Truncate(g.int(0u32..DMF_SB_END)));
+            ops.push(DmfOp::Run);
+        }
+        5 => {
+            // The hook off (or read-only): no spawn, no writes.
+            let on = if g.int(0u32..3) == 0 { "NO" } else { "YES" };
+            let auto = if on == "NO" { *g.pick(&["YES", "NO"]) } else { "NO" };
+            ops.push(DmfOp::Conf { text: format!("FSCK_ON_DIRTY={on}\nFSCK_AUTO_REPAIR={auto}\nFSCK_IMAGE=/mnt/MINIX") });
+            match g.int(0u32..3) {
+                0 => ops.push(DmfOp::Reset),
+                1 => ops.push(DmfOp::SetState(0)),
+                _ => ops.push(DmfOp::SetMagic(0x1111)),
+            }
+            ops.push(DmfOp::Run);
+        }
+        6 => {
+            // Conf hostility, then a run.
+            let text = gen_dmf_conf(g);
+            ops.push(DmfOp::Conf { text });
+            if g.int(0u32..2) == 0 {
+                ops.push(DmfOp::SetState(0));
+            }
+            ops.push(DmfOp::Run);
+        }
+        _ => {
+            // Random script with canary pokes.
+            for _ in 0..g.int(2usize..8) {
+                match g.int(0u32..10) {
+                    0 => {
+                        let off = if g.int(0u32..2) == 0 {
+                            g.int(0u32..1024)
+                        } else {
+                            g.int(1044u32..DMF_SB_END)
+                        };
+                        ops.push(DmfOp::Poke { off, val: g.int(0u8..=255) });
+                    }
+                    1 => ops.push(DmfOp::Reset),
+                    2 => ops.push(DmfOp::SetState(*g.pick(&[0u16, 1, 0x8000]))),
+                    3 => ops.push(DmfOp::SetMagic(*g.pick(&[0x2478u16, 0, 0x9999]))),
+                    4 => ops.push(DmfOp::Truncate(g.int(0u32..DMF_SB_END))),
+                    5 => ops.push(DmfOp::Conf { text: "FSCK_ON_DIRTY=YES\nFSCK_AUTO_REPAIR=YES".into() }),
+                    6 => ops.push(DmfOp::Conf { text: gen_dmf_conf(g) }),
+                    _ => ops.push(DmfOp::Run),
+                }
+            }
+        }
+    }
+    if ops.len() > DMF_MAX_OPS {
+        ops.truncate(DMF_MAX_OPS);
+    }
+    DmfCase { ops }
+}
+
+fn shrink_dmf(c: &DmfCase, visitor: &mut dyn FnMut(DmfCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: DmfCase,
+                     visitor: &mut dyn FnMut(DmfCase) -> ControlFlow<()>|
+     -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.ops.len() {
+        let mut ops = c.ops.clone();
+        ops.remove(i);
+        try_visit(DmfCase { ops }, visitor)?;
+    }
+    for i in 0..c.ops.len() {
+        let mut v = c.clone();
+        v.ops[i] = match &v.ops[i] {
+            DmfOp::Conf { text } => DmfOp::Conf { text: text.chars().take(text.len() / 2).collect() },
+            DmfOp::SetState(_) => DmfOp::SetState(0),
+            DmfOp::SetMagic(_) => DmfOp::SetMagic(0),
+            DmfOp::Truncate(_) => DmfOp::Truncate(0),
+            DmfOp::Poke { off, .. } => DmfOp::Poke { off: *off, val: 0 },
+            DmfOp::Reset => DmfOp::Reset,
+            DmfOp::Run => DmfOp::Run,
+        };
+        try_visit(v, visitor)?;
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_dmf(c: &DmfCase, g: &mut Source) -> DmfCase {
+    let mut m = c.clone();
+    if m.ops.is_empty() || g.int(0u32..3) == 0 {
+        if m.ops.len() < DMF_MAX_OPS {
+            m.ops.push(DmfOp::Run);
+        }
+    } else {
+        let i = g.int(0usize..m.ops.len());
+        m.ops[i] = match &m.ops[i] {
+            DmfOp::Conf { text } => {
+                let mut t = text.clone();
+                match g.int(0u32..4) {
+                    0 => t.push_str("\nFSCK_ON_DIRTY=maybe"),
+                    1 => t.push_str("\nFSCK_IMAGE=zzzz"),
+                    2 => t = t.replace("YES", "NO").replace("yes", "no"),
+                    _ => {}
+                }
+                DmfOp::Conf { text: t }
+            }
+            DmfOp::SetState(_) => DmfOp::SetState(*g.pick(&[0u16, 2, 0x8000, 0xFFFF])),
+            DmfOp::SetMagic(_) => DmfOp::SetMagic(*g.pick(&[0u16, 0x9999, 0x2478])),
+            DmfOp::Truncate(_) => DmfOp::Truncate(g.int(0u32..DMF_SB_END)),
+            DmfOp::Poke { off, .. } => {
+                let at = if *off < 1024 {
+                    g.int(0u32..1024)
+                } else {
+                    g.int(1044u32..DMF_SB_END)
+                };
+                DmfOp::Poke { off: at, val: g.int(0u8..=255) }
+            }
+            DmfOp::Reset => DmfOp::Reset,
+            DmfOp::Run => DmfOp::Run,
+        };
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the dirty_mount_fsck slice, shrinker/mutator attached.
+pub fn dmf_gen() -> impl ephyra::Gen<Value = DmfCase> {
+    gen_dmf.with_shrink(shrink_dmf).with_mutate(mutate_dmf).boxed()
+}
