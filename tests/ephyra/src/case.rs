@@ -11120,3 +11120,147 @@ fn mutate_buh(c: &BuhCase, g: &mut Source) -> BuhCase {
 pub fn buh_gen() -> impl ephyra::Gen<Value = BuhCase> {
     gen_buh.with_shrink(shrink_buh).with_mutate(mutate_buh).boxed()
 }
+
+// ---- idle_t1_rearm slice (A2-1309, ROCK-55) ----
+
+/// Upper bound on cases per `ItrCase` (witness bundle needs 13 scenarios).
+pub const ITR_MAX_INPUTS: usize = 13;
+
+/// One idle_t1_rearm scenario. `kind` selects:
+///   0 IRQ bus step (a bus-variant-idx 0..=7)
+///   1 IDLE_PROC check (a idle-variant-idx 0..=7)
+///   2 full recovery (a recover-variant-idx 0..=7)
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItrInput {
+    pub kind: u8,
+    pub a: u8,
+    pub b: u8,
+    pub c: u8,
+    pub d: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItrCase {
+    pub inputs: Vec<ItrInput>,
+}
+
+impl ItrCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= ITR_MAX_INPUTS
+            && self.inputs.iter().all(|i| {
+                match i.kind {
+                    0..=2 => i.a <= 7 && i.b == 0 && i.c == 0 && i.d == 0,
+                    _ => false,
+                }
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 5
+    }
+}
+
+fn itr_input(g: &mut Source) -> ItrInput {
+    let kind = g.int(0u8..=2);
+    ItrInput { kind, a: g.int(0u8..=7), b: 0, c: 0, d: 0 }
+}
+
+fn itr_witness_inputs() -> Vec<ItrInput> {
+    let raw: [(u8, u8, u8, u8, u8); 13] = [
+        (0, 1, 0, 0, 0),
+        (0, 0, 0, 0, 0),
+        (0, 4, 0, 0, 0),
+        (0, 2, 0, 0, 0),
+        (1, 0, 0, 0, 0),
+        (1, 1, 0, 0, 0),
+        (1, 3, 0, 0, 0),
+        (1, 6, 0, 0, 0),
+        (1, 2, 0, 0, 0),
+        (2, 0, 0, 0, 0),
+        (2, 1, 0, 0, 0),
+        (2, 2, 0, 0, 0),
+        (2, 3, 0, 0, 0),
+    ];
+    raw.iter().map(|&(kind, a, b, c, d)| ItrInput { kind, a, b, c, d }).collect()
+}
+
+fn gen_itr(g: &mut Source) -> ItrCase {
+    let mut inputs: Vec<ItrInput> = Vec::new();
+    match g.int(0u32..5) {
+        0 => inputs = itr_witness_inputs(),
+        1 => {
+            for (kind, a) in [(0u8, 3u8), (0, 5), (1, 5), (1, 7), (2, 4), (2, 7)] {
+                inputs.push(ItrInput { kind, a, b: 0, c: 0, d: 0 });
+            }
+        }
+        2 => {
+            inputs = vec![
+                ItrInput { kind: 0, a: 6, b: 0, c: 0, d: 0 },
+                ItrInput { kind: 0, a: 7, b: 0, c: 0, d: 0 },
+                ItrInput { kind: 1, a: 4, b: 0, c: 0, d: 0 },
+                ItrInput { kind: 1, a: 0, b: 0, c: 0, d: 0 },
+                ItrInput { kind: 2, a: 5, b: 0, c: 0, d: 0 },
+                ItrInput { kind: 2, a: 6, b: 0, c: 0, d: 0 },
+            ];
+        }
+        3 => {
+            let n = g.int(2usize..=ITR_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(itr_input(g));
+            }
+        }
+        _ => inputs.push(itr_input(g)),
+    }
+    inputs.truncate(ITR_MAX_INPUTS);
+    ItrCase { inputs }
+}
+
+fn shrink_itr(c: &ItrCase, visitor: &mut dyn FnMut(ItrCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: ItrCase, visitor: &mut dyn FnMut(ItrCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(ItrCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        for field in 0..4usize {
+            let mut v = c.clone();
+            let old = v.inputs[i].clone();
+            let pulled = match field {
+                0 if old.a != 0 => { v.inputs[i].a = 0; true }
+                1 if old.b != 0 => { v.inputs[i].b = 0; true }
+                2 if old.c != 0 => { v.inputs[i].c = 0; true }
+                3 if old.d != 0 => { v.inputs[i].d = 0; true }
+                _ => false,
+            };
+            if pulled {
+                try_visit(v, visitor)?;
+            }
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_itr(c: &ItrCase, g: &mut Source) -> ItrCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = itr_input(g);
+    } else if m.inputs.len() < ITR_MAX_INPUTS {
+        m.inputs.push(itr_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the idle_t1_rearm slice, shrinker/mutator attached.
+pub fn itr_gen() -> impl ephyra::Gen<Value = ItrCase> {
+    gen_itr.with_shrink(shrink_itr).with_mutate(mutate_itr).boxed()
+}

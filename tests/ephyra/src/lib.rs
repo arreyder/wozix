@@ -58,3 +58,4 @@ pub mod pwdb_pwhash;
 pub mod spflash_core;
 pub mod inetd_telnet_text;
 pub mod bye_unit_handoff;
+pub mod idle_t1_rearm;

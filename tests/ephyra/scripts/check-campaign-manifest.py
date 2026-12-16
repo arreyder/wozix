@@ -46,7 +46,7 @@ def check(path):
                      "tmpfs_dispatch_ops", "telnet_iac_codec",
                      "inetd_conf_parse", "cb_pool_geom", "rc_conf_parse",
                      "httpd_core_parse", "telnet_iac_proto", "pwdb_pwhash",
-                     "spflash_core", "inetd_telnet_text", "bye_unit_handoff"):
+                     "spflash_core", "inetd_telnet_text", "bye_unit_handoff", "idle_t1_rearm"):
         if required not in {s.get("slice") for s in slices}:
             errors.append("slice missing: %s" % required)
 
