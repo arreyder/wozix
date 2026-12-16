@@ -379,7 +379,7 @@ int httpd_error(int code, char *out, int cap)
     httpd_putu(&o, (unsigned)code);
     httpd_put(&o, " ");
     httpd_put(&o, httpd_reason(code));
-    httpd_put(&o, "</h1><p>Served by a 1983 Apple IIe (maux).</p></body></html>\n");
+    httpd_put(&o, "</h1><p>Served by a 1983 Apple IIe (Wozix).</p></body></html>\n");
     bl = httpd_end(&o);
     n = httpd_head(code, "text/html", bl, out, cap);
     if (n + bl > cap)
@@ -444,8 +444,8 @@ int httpd_index(const struct httpd_snap *s, char *out, int cap)
 {
     struct httpd_out o = {out, 0, cap};
 
-    httpd_put(&o, "<html><head><title>maux on an Apple IIe</title></head><body>\n"
-                  "<h1>Served by a 1983 Apple IIe (maux)</h1>\n"
+    httpd_put(&o, "<html><head><title>Wozix on an Apple IIe</title></head><body>\n"
+                  "<h1>Served by a 1983 Apple IIe (Wozix)</h1>\n"
                   "<p>host ");
     httpd_put(&o, s->hostname ? s->hostname : "apple2e");
     httpd_put(&o, " &middot; uptime ");

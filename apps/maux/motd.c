@@ -33,7 +33,7 @@ static void live_summary(void)
         upticks = ti.ticks;
     }
     motd_summary(msg, sizeof msg,
-        have_mem ? "maux workstation (patched kernel)" : "maux workstation",
+        have_mem ? "Wozix workstation (patched kernel)" : "Wozix workstation",
         have_mem ? ks.banks_total : 0,
         have_mem ? ks.banks_free : 0, have_mem, upticks, have_up);
     fputs(msg, stdout);

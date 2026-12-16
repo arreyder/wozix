@@ -131,7 +131,7 @@ def main():
             r"^\[ OK \] Starting /bin/msh$",
             r"^\[ OK \] Cleared /tmp and /var/run$",
             r"^\[ OK \] Services \(/etc/rc\.conf\)$",
-            r"^maux on Minix v2, booted directly: no ProDOS\.$"]
+            r"^Wozix on Minix v2, booted directly: no ProDOS\.$"]
     got = [first(p) for p in boot]
     sc.check(all(v is not None for v in got),
              "the kernel and /etc/rc status lines and the motd are on the glass",
@@ -194,7 +194,7 @@ def main():
     sc.check(first(r"^procs -----------memory\(KiB\)---------- ------io------ ----system---- ----cpu----$") is not None
              and first(r"^\s*\d+\s+\d+\s+\d+\s+\d+\s+\d+\s+\d+\s+\d+\s+\d+") is not None,
              "vmstat: header and a data row")
-    sc.check(first(r"^maux 65C02  \(ProDOS block devices:.*$") is not None
+    sc.check(first(r"^Wozix 65C02  \(ProDOS block devices:.*$") is not None
              and first(r"^avg-cpu\(meas\): .*$") is not None,
              "iostat: the device list and the measured CPU row")
     sc.check(first(r"^\s*up \d+:\d\d:\d\d,\s+\d+ procs .*$") is not None,

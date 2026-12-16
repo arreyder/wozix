@@ -80,7 +80,7 @@ PYEOF
 }
 
 # Deterministic /etc/motd bytes (no etc/motd ships in the tree yet).
-printf 'MAUX Minix v2 root (A2-729): 83 tools in /bin.\nGateway route is the default (ENABLE_NETD=NO in /etc/rc.conf).\n' > "$STAGE/motd.txt"
+printf 'Wozix Minix v2 root (A2-729): 83 tools in /bin.\nGateway route is the default (ENABLE_NETD=NO in /etc/rc.conf).\n' > "$STAGE/motd.txt"
 
 say "== build a2minix + $NTOOLS tool bins =="
 go build -o "$A2MINIX" ./cmd/a2minix >>"$LOG" 2>&1 || die "a2minix build failed (see $LOG)"

@@ -94,7 +94,7 @@ check(all(l in sc for l in (
     '[ OK ] Mounted / (minix v2, read-write)', '[ OK ] Starting /bin/msh',
     '[ OK ] Cleared /tmp and /var/run', '[ OK ] Services (/etc/rc.conf)')),
     'status lines from the kernel and /etc/rc', sc)
-check('maux on Minix v2, booted directly: no ProDOS.' in sc, '/etc/motd', sc)
+check('Wozix on Minix v2, booted directly: no ProDOS.' in sc, '/etc/motd', sc)
 check(PROMPT in [l.strip() for l in sc], 'the msh prompt', sc)
 check(not any('[FAIL]' in l for l in sc), 'nothing failed', sc)
 sane(st, sc, 'boot')

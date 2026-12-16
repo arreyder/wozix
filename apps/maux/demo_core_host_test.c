@@ -86,7 +86,7 @@ static void test_httpd(void)
           strstr(buf, "Content-Length: 42"), "httpd: the response head");
     n = httpd_error(HTTPD_NOTFOUND, buf, sizeof buf);
     check(n > 0 && strstr(buf, "404 Not Found") &&
-          strstr(buf, "Served by a 1983 Apple IIe (maux)"), "httpd: the 404 page");
+          strstr(buf, "Served by a 1983 Apple IIe (Wozix)"), "httpd: the 404 page");
     check(httpd_error(HTTPD_OK, buf, 16) == 0, "httpd: a short buffer is refused");
 
     n = httpd_metrics(&s, buf, sizeof buf);
@@ -121,7 +121,7 @@ static void test_httpd(void)
     check(httpd_metrics(&s, buf, 32) == -1, "httpd: a short metrics buffer is refused");
 
     n = httpd_index(&s, buf, sizeof buf);
-    check(n > 0 && strstr(buf, "Served by a 1983 Apple IIe (maux)"),
+    check(n > 0 && strstr(buf, "Served by a 1983 Apple IIe (Wozix)"),
           "httpd: the index page signs itself");
     check(!!strstr(buf, "apple2e") && !!strstr(buf, "uptime 2 s") && !!strstr(buf, "2 processes"),
           "httpd: the index shows the host, uptime and processes");

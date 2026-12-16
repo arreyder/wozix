@@ -95,7 +95,7 @@ def start(*args, **more):
 print('getty: one session')
 g = start('-1')
 try:
-    check(expect(b'maux ttya0 -- press Return\r\n'), 'banner')
+    check(expect(b'Wozix ttya0 -- press Return\r\n'), 'banner')
     check(not records(), 'no utmp record before anyone is there')
     send(b'\r\n')
     check(expect(b'msh$ '), 'a prompt after Return')

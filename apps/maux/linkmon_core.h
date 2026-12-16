@@ -232,7 +232,7 @@ static inline int lm_render(int fd, const lm_conf *c, const lm_stat *s,
                             const lm_rates *r, const lm_serial *ser,
                             int link_up, unsigned long uptime_s)
 {
-    if (tf_puts(fd, "== maux link ==  ") != 0 ||
+    if (tf_puts(fd, "== Wozix link ==  ") != 0 ||
         tf_puts(fd, link_up ? "UP" : "DOWN") != 0 ||
         tf_puts(fd, "  up ") != 0 || tf_u32(fd, uptime_s) != 0 ||
         tf_puts(fd, " s") != 0 || tf_nl(fd) != 0)

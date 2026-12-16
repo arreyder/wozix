@@ -23,7 +23,7 @@ int main(int argc, char *argv[])
     }
 
     ndev = maux_devlist(devs, sizeof devs);
-    printf("maux 65C02  (ProDOS block devices:");
+    printf("Wozix 65C02  (ProDOS block devices:");
     if (ndev > 0) {
         for (i = 0; i < ndev; ++i) {
             unsigned slot = (devs[i] >> 4) & 7;

@@ -64,7 +64,7 @@ static void sysmon_uptime(unsigned long ticks, char *buf, size_t n)
 }
 
 /* Render the live summary block (used when /etc/motd is absent). osname is
- * e.g. "maux workstation"; pass have_mem=0 when KSTAT is unavailable. */
+ * e.g. "Wozix workstation"; pass have_mem=0 when KSTAT is unavailable. */
 static void motd_summary(char *buf, size_t n, const char *osname,
                          int banks_total, int banks_free, int have_mem,
                          unsigned long upticks, int have_up)

@@ -36,7 +36,7 @@ static void redraw(struct x11_conn *c, uint32_t win, uint32_t gc)
     (void)x11_send_buf(c, req, n);
 
     n = x11_req_image_text8(req, sizeof req, win, gc, 12, 60,
-                            "Hello from Apple IIe (maux)!");
+                            "Hello from Apple IIe (Wozix)!");
     (void)x11_send_buf(c, req, n);
 }
 

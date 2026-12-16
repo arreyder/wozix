@@ -74,14 +74,14 @@ int main(void)
     check(!strcmp(up, "25:01:01"), "uptime >24 h");
 
     /* motd summary formatting. */
-    motd_summary(msg, sizeof msg, "maux workstation (patched kernel)",
+    motd_summary(msg, sizeof msg, "Wozix workstation (patched kernel)",
         8, 5, 1, 60UL * 3723UL, 1);
-    check(strstr(msg, "maux workstation (patched kernel)\n") == msg, "motd os line");
+    check(strstr(msg, "Wozix workstation (patched kernel)\n") == msg, "motd os line");
     check(strstr(msg, "RamWorks: 5/8 banks free (320 KiB of 512 KiB)\n") != NULL,
         "motd memory line");
     check(strstr(msg, "up 1:02:03 | try: vidmode 80 | sysmon | dmesg | pkg list\n") != NULL,
         "motd uptime+hint line");
-    motd_summary(msg, sizeof msg, "maux workstation", 0, 0, 0, 0, 0);
+    motd_summary(msg, sizeof msg, "Wozix workstation", 0, 0, 0, 0, 0);
     check(strstr(msg, "RamWorks: unknown (no SYS_KSTAT)\n") != NULL, "motd no-kstat line");
     check(strstr(msg, "up ? | try:") != NULL, "motd unknown uptime");
 

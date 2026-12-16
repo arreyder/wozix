@@ -31,7 +31,7 @@ def build(dirname):
     tr.append("P01\n")
     tr.append("maux apple2e 1.0 1.0 65c02\n")
     tr.append("P02\n")
-    tr.append("CPU      65C02 (required by this maux build)\n")
+    tr.append("CPU      65C02 (required by this Wozix build)\n")
     tr.append("ROM      IIe enhanced ($FBB3=06 $FBC0=E0)\n")
     tr.append("banks    127 total, 36 free, 6 lazy (SYS_KSTAT)\n")
     tr.append("slot 1   none\n")

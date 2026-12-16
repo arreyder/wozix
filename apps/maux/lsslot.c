@@ -116,7 +116,7 @@ int main(int argc, char **argv)
     id = lss_page[0xB3];
     revision = lss_page[0xC0];
     model = lss_page[0xBF];
-    tf_puts(1, "CPU      65C02 (required by this maux build)\n");
+    tf_puts(1, "CPU      65C02 (required by this Wozix build)\n");
     tf_puts(1, "ROM      ");
     tf_puts(1, lss_rom(id, revision));
     tf_puts(1, " ($FBB3=");

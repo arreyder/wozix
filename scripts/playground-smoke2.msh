@@ -45,7 +45,7 @@ out=$(cat /mnt/MINIX/var/run/netd.req 2>&1)
 echo "--- netd.req ---"; echo "$out"
 case "$out" in *cannot*|*ping*|*udp*) bad netd.req "$out" ;; *) ok netd.req ;; esac
 run linkmon -b -n 1
-chk linkmon "$out" "maux link"
+chk linkmon "$out" "Wozix link"
 echo "-- rw write/read/rm --"
 echo "smoke2" > /mnt/MINIX/SMOKE.TMP
 out=$(cat /mnt/MINIX/SMOKE.TMP 2>&1)

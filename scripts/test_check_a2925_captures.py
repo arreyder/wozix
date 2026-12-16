@@ -72,7 +72,7 @@ def synthetic(rd, irqs=1234, overruns=0, drops=0, extra_msh=False, corrupt=False
           "procs -----------memory(KiB)---------- ------io------ ----system---- ----cpu----\n"
           " r  b   free  cache   pool   used    rd   wr  prd  pwr   in    cs    sy us sy id\n"
           " 1  0   8192      0   3072   5056     0    0    0    0    0     0     0  0  0  0\n"
-          "maux 65C02  (ProDOS block devices: /dev/s2d1)\n"
+          "Wozix 65C02  (ProDOS block devices: /dev/s2d1)\n"
           "ProcBanks:      3072        448       1920        704       2624  (7/48 banks)\n")
 
     out = []

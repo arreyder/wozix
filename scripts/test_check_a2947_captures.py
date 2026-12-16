@@ -28,7 +28,7 @@ SHA = "ab4f16062f5c4a66962c0efd2ec77d54d6dc9d90d9d157b7afaadd129279d23f"
 # The lsslot block and the w5100ctl verdict as the real glass shows them
 # (A2-913 recorded the same lsslot lines on this MAME profile; the w5100ctl
 # line is apps/maux/w5100ctl.c's no-hardware path).
-LSS = ("CPU      65C02 (required by this maux build)\n"
+LSS = ("CPU      65C02 (required by this Wozix build)\n"
        "ROM      IIe enhanced ($FBB3=06 $FBC0=E0)\n"
        "banks    127 total, 36 free, 7 lazy (SYS_KSTAT)\n"
        "slot 1   none\nslot 2   Super Serial Card\n"

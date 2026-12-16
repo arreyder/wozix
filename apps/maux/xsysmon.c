@@ -73,7 +73,7 @@ static void draw(struct x11_conn *c, uint32_t win, uint32_t gc,
     if (n > 0)
         (void)x11_batch_add(&b, req, n);
 
-    snprintf(line, sizeof line, "maux xsysmon  uptime %lus", k->ticks / 60UL);
+    snprintf(line, sizeof line, "Wozix xsysmon  uptime %lus", k->ticks / 60UL);
     text_add(&b, win, gc, 8, 16, line);
     snprintf(line, sizeof line, "RamWorks banks  %u used  %u free",
              (unsigned)(k->banks_total - k->banks_free), (unsigned)k->banks_free);

@@ -145,7 +145,7 @@ static void test_render(void)
     check(render_to(buf, (int)sizeof buf, &c, &s, &r, &ser, 1, 3600) > 0,
           "render: the UP dashboard writes");
     check(strcmp(buf,
-        "== maux link ==  UP  up 3600 s\n"
+        "== Wozix link ==  UP  up 3600 s\n"
         "ip 10.77.0.2  mtu 576  gw 10.77.0.1  dns 10.77.0.1\n"
         "rx 1234 B/s  12 pkt/s   tx 567 B/s  5 pkt/s\n"
         "vjhc 37% (12/32)  crc 0  oversize 0\n"
@@ -159,7 +159,7 @@ static void test_render(void)
     check(render_to(buf, (int)sizeof buf, &c, &s, &r, &ser, 0, 0) > 0,
           "render: the DOWN dashboard writes");
     check(strcmp(buf,
-        "== maux link ==  DOWN  up 0 s\n"
+        "== Wozix link ==  DOWN  up 0 s\n"
         "ip 0.0.0.0  mtu 0  gw 0.0.0.0  dns 0.0.0.0\n"
         "rx 0 B/s  0 pkt/s   tx 0 B/s  0 pkt/s\n"
         "vjhc 0% (0/0)  crc 0  oversize 0\n"

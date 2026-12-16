@@ -348,7 +348,7 @@ int main(int argc, char **argv)
     made = setsid();                    /* a session of getty's own (A2-896) */
     sid = made > 0 ? (sess_id_t)made : 0;
 
-    strcpy(banner, "\r\nmaux " TTY_NAME " -- press Return\r\n");
+    strcpy(banner, "\r\nWozix " TTY_NAME " -- press Return\r\n");
     while (!stop) {
         say_line(tty, banner);
         if (wait_return(tty))

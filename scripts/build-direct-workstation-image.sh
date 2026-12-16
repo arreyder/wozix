@@ -136,7 +136,7 @@ motd
 RC
 cat >"$W/etc/motd" <<'MOTD'
 
-maux on Minix v2, booted directly: no ProDOS.
+Wozix on Minix v2, booted directly: no ProDOS.
 TAB completes commands and file names. "ls /bin" lists the tools.
 "dmesg" shows the boot log; "bye" reboots.
 
@@ -169,7 +169,7 @@ A2M="$ROOT/build/tools/a2minix"
 # httpd can append to it).  /var already exists in the base volume, so the
 # mkdir is best-effort and then the seed is placed.
 "$A2M" mkdir "$OUT" /var/www 2>/dev/null || true
-printf 'maux: welcome -- sign the guestbook at /guestbook\n' >"$W/guestbook.seed"
+printf 'Wozix: welcome -- sign the guestbook at /guestbook\n' >"$W/guestbook.seed"
 "$A2M" put "$OUT" "$W/guestbook.seed" /var/www/guestbook.txt --mode 0666
 rm -f "$W/guestbook.seed"
 

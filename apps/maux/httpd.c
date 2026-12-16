@@ -9,7 +9,7 @@
  *       -r <dir>       also serve files under dir
  *       -n <count>     exit after count connections
  *
- * GET /        the live status page ("Served by a 1983 Apple IIe (maux)")
+ * GET /        the live status page ("Served by a 1983 Apple IIe (Wozix)")
  * GET /metrics Prometheus text exposition format
  * Other paths serve files under -r, when configured and present.
  * Each client uses one slab slot for request and response bytes.

@@ -18,7 +18,7 @@ except FileNotFoundError:
 expected = {p: subprocess.check_output([exe, p]) for p in ('/metrics',)}
 for code, reason, path in [(400, 'Bad Request', 'bad'), (404, 'Not Found', '/missing'),
                            (403, 'Forbidden', '/../'), (405, 'Method Not Allowed', 'post')]:
-    body = (f'<html><body><h1>{code} {reason}</h1><p>Served by a 1983 Apple IIe (maux).</p>'
+    body = (f'<html><body><h1>{code} {reason}</h1><p>Served by a 1983 Apple IIe (Wozix).</p>'
             '</body></html>\n').encode()
     expected[path] = (f'HTTP/1.0 {code} {reason}\r\nContent-Type: text/html\r\n'
                       f'Content-Length: {len(body)}\r\nConnection: close\r\n\r\n').encode() + body

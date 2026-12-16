@@ -314,8 +314,8 @@ grep -E " /($dirs)/" "$O/root/play.manifest" |
     awk '$2 ~ /^\/usr\/man\// { n = split($2, p, "/"); $2 = "/usr/man/" toupper(p[n]) } 1' \
     >"$O/root/release"
 mkdir -p "$O/root/etc"
-printf 'echo "maux: /etc/rc done"\n' >"$O/root/etc/rc"
-printf 'maux on Minix v2, booted by a2boot\n' >"$O/root/etc/issue"
+printf 'echo "Wozix: /etc/rc done"\n' >"$O/root/etc/rc"
+printf 'Wozix on Minix v2, booted by a2boot\n' >"$O/root/etc/issue"
 cp "$ROOT/etc/passwd" "$ROOT/etc/group" "$O/root/etc/"
 # maux text for what the kernel and the release tools print: high bit, CR
 python3 -I - "$O"/root/etc/* <<'PY'

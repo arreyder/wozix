@@ -146,7 +146,7 @@ static void go_nl(struct gout *g)
 
 static void put_info(struct gout *g)
 {
-    go_s(g, "Welcome to gopherd on a 1983 Apple IIe (maux).\r\n\r\n");
+    go_s(g, "Welcome to gopherd on a 1983 Apple IIe (Wozix).\r\n\r\n");
     go_s(g, "Runs in userland over net.h; 0 kernel bytes.\r\n\r\n");
     go_s(g, " 0  /status      live kernel status (SYS_KSTAT)\r\n");
     go_s(g, " 0  /fortunes    a saying from the built-in table\r\n");
@@ -175,7 +175,7 @@ static void put_status(struct gout *g)
                 procs++;
         }
     }
-    go_s(g, "Apple IIe (maux) gopherd status\r\n\r\n");
+    go_s(g, "Apple IIe (Wozix) gopherd status\r\n\r\n");
     go_s(g, "uptime      "); go_u(g, k.ticks / 60UL); go_s(g, " s"); go_nl(g);
     go_s(g, "banks       "); go_u(g, k.banks_total); go_s(g, " total, ");
     go_u(g, k.banks_free); go_s(g, " free, ");

@@ -340,7 +340,7 @@ def main():
     sc.check(re.search(r"^procs ", guest, re.M) is not None,
              "vmstat telemetry was captured (procs line)")
     sc.check("ProcBanks:" in guest, "free telemetry was captured (ProcBanks)")
-    sc.check("maux 65C02" in guest, "iostat telemetry was captured")
+    sc.check("Wozix 65C02" in guest, "iostat telemetry was captured")
 
     print("check-a2925: %d checks, %d failed" % (sc.n, sc.bad))
     print("check-a2925: " + ("PASS" if sc.bad == 0 else "FAIL"))

@@ -63,7 +63,7 @@ DISK="$WORK/ux.po"
 cp "$MAUX_UNIX_DISK" "$DISK"
 
 # /etc/motd fixture (the guest motd prints this verbatim when present).
-printf 'maux lab workstation\nuse sysmon to watch the machine\n' >"$WORK/motd.txt"
+printf 'Wozix lab workstation\nuse sysmon to watch the machine\n' >"$WORK/motd.txt"
 
 "$ACX" mkdir -d "$DISK" ETC >/dev/null 2>&1 || true
 "$ACX" import -d "$DISK" --raw -t BIN -a 0x0800 --dir=BIN -n MOTD "$MOTD_BIN" >/dev/null
@@ -110,7 +110,7 @@ fi
 [[ -x $A2SCREEN ]] || make "$A2SCREEN" >/dev/null
 "${mame_cmd[@]}" >/dev/null
 "$A2SCREEN" "$WORK/run/snap.png" | tee "$WORK/run/screen80.txt"
-grep -Fq 'maux lab workstation' "$WORK/run/screen80.txt"
+grep -Fq 'Wozix lab workstation' "$WORK/run/screen80.txt"
 grep -Eq 'CPU +\[#*-+\]' "$WORK/run/screen80.txt"
 grep -Fq 'UPTIME' "$WORK/run/screen80.txt"
 echo "test-workstation-ux: PASS (vidmode/motd/sysmon -n 2)"

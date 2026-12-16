@@ -88,8 +88,8 @@ check(has(sc, 'maux direct boot: kernel from a2boot, no ProDOS',
           '[ OK ] Mounted / (minix v2, read-write)', '[ OK ] Console: 80 columns',
           '[ OK ] Starting /bin/sh'),
       'boot messages from the boot-info block', sc)
-check('maux on Minix v2, booted by a2boot' in sc and
-      'maux: /etc/rc done' in sc, '/etc/issue and /etc/rc', sc)
+check('Wozix on Minix v2, booted by a2boot' in sc and
+      'Wozix: /etc/rc done' in sc, '/etc/issue and /etc/rc', sc)
 check('bin   boot  dev   etc   mnt   tmp   usr   var' in sc,
       'ls / lists the Minix root', sc)
 sane(st, sc, 'boot')
