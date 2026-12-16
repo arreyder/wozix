@@ -11,8 +11,10 @@ deterministically:
   --dry-run), no slice-name collision in SLICES, payload files
   present in the source commit;
 * payload files (`src/<slice>.rs`, `src/<slice>/**`,
-  `tests/<slice>_slice.rs`) extracted from the source commit and
-  verified byte-identical after writing;
+  `tests/<slice>_slice.rs` when the source commits one) extracted from the
+  source commit and verified byte-identical after writing; slices whose
+  coverage is in-file (`#[cfg(test)] mod tests` in `src/<slice>.rs`) plus the
+  generic campaign test are valid without a per-slice integration test;
 * additive anchor wiring of `src/case.rs` (appended block from
   the source diff), `src/campaign.rs` (imports, find-arms entry,
   SLICES entry + count, slice fn inserted after the previous
@@ -117,8 +119,8 @@ def plan_fold(git_root, ephyra, src, slice_name):
                  "%s/src/%s.rs" % (EPHYRA_PREFIX, slice_name),
                  "%s/src/%s" % (EPHYRA_PREFIX, slice_name),
                  "%s/tests/%s_slice.rs" % (EPHYRA_PREFIX, slice_name)).stdout.split()
-    need = {"%s/src/%s.rs" % (EPHYRA_PREFIX, slice_name),
-            "%s/tests/%s_slice.rs" % (EPHYRA_PREFIX, slice_name)}
+    slice_test = "%s/tests/%s_slice.rs" % (EPHYRA_PREFIX, slice_name)
+    need = {"%s/src/%s.rs" % (EPHYRA_PREFIX, slice_name)}
     missing = need - set(listed)
     if missing:
         raise FoldError("payload files missing in %s: %s" % (src, ", ".join(sorted(missing))))
@@ -248,7 +250,8 @@ def plan_fold(git_root, ephyra, src, slice_name):
     section = src_readme[heads[-1]:].strip("\n")
     new_texts["README.md"] = readme.rstrip("\n") + "\n\n" + section + "\n"
 
-    return {"count": count, "full_src": full_src, "payloads": payloads, "texts": new_texts}
+    return {"count": count, "full_src": full_src, "payloads": payloads, "texts": new_texts,
+            "has_slice_test": slice_test in set(listed)}
 
 
 def trailer(base_sha, src_sha, slice_name, count):
@@ -285,6 +288,9 @@ def main(argv=None):
               % (mode, args.slice, count, count + 1, base_sha[:12], plan["full_src"][:12]))
         for rel in sorted(plan["payloads"]):
             print("  payload %s (%d bytes)" % (rel, len(plan["payloads"][rel])))
+        if not plan["has_slice_test"]:
+            print("  note: source has no tests/%s_slice.rs; expecting in-file coverage in src/%s.rs"
+                  % (args.slice, args.slice))
         for rel in sorted(plan["texts"]):
             print("  wire    %s/%s" % (EPHYRA_PREFIX, rel))
         print("--- fold commit message ---")

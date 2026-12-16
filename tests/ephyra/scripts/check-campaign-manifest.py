@@ -54,7 +54,7 @@ def check(path):
                      "tmpfs_dispatch_ops", "telnet_iac_codec",
                      "inetd_conf_parse", "cb_pool_geom", "rc_conf_parse",
                      "httpd_core_parse", "telnet_iac_proto", "pwdb_pwhash",
-                     "spflash_core", "inetd_telnet_text", "bye_unit_handoff", "idle_t1_rearm", "a2bench_boot", "bye_root_handoff", "ssc_hold_tx_dirty", "a2benchctl_wire", "a2boot_auto_select"):
+                     "spflash_core", "inetd_telnet_text", "bye_unit_handoff", "idle_t1_rearm", "a2bench_boot", "bye_root_handoff", "ssc_hold_tx_dirty", "a2benchctl_wire", "a2boot_auto_select", "ksock_udp_reply"):
         if required not in {s.get("slice") for s in slices}:
             errors.append("slice missing: %s" % required)
 

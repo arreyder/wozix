@@ -46,6 +46,7 @@ use crate::case::{
     PwdbCase, PwdbOp, pwdb_gen,
     SpfCase, spf_gen,
     IttCase, itt_gen, BuhCase, buh_gen, ItrCase, itr_gen, BbCase, bb_gen, BrhCase, brh_gen, ShtCase, sht_gen, AbwCase, abw_gen, BasCase, bas_gen,
+    KurCase, kur_gen,
 };
 use crate::guest::{self, CaptureSummary};
 use crate::ticket::FailureRecord;
@@ -1926,6 +1927,7 @@ find_arms! {
     "ssc_hold_tx_dirty" => sht_gen(), ShtCase, crate::ssc_hold_tx_dirty::run_sht_clean;
     "a2benchctl_wire" => abw_gen(), AbwCase, crate::a2benchctl_wire::run_abw_clean;
     "a2boot_auto_select" => bas_gen(), BasCase, crate::a2boot_auto_select::run_bas_clean;
+    "ksock_udp_reply" => kur_gen(), KurCase, crate::ksock_udp_reply::run_kur_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4684,7 +4686,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 56] = [
+const SLICES: [(&str, SliceFn); 57] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4741,6 +4743,7 @@ const SLICES: [(&str, SliceFn); 56] = [
     ("ssc_hold_tx_dirty", run_sht_slice),
     ("a2benchctl_wire", run_abw_slice),
     ("a2boot_auto_select", run_bas_slice),
+    ("ksock_udp_reply", run_kur_slice),
 ];
 
 // Keep CardState referenced for coverage consumers of copy cases.
@@ -5353,6 +5356,91 @@ fn run_bas_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     finish("a2boot_auto_select", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
+
+fn run_kur_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<KurCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_ksock_udp_reply", seed, budget), kur_gen(), |case: KurCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind {
+                    0 => "ksock_open".into(),
+                    1 => "ksock_listen".into(),
+                    2 => "accept".into(),
+                    3 => "ksock_status".into(),
+                    4 => "udp_send".into(),
+                    5 => "checkbuf".into(),
+                    6 => "write".into(),
+                    7 => "read_udp".into(),
+                    8 => "read_tcp".into(),
+                    _ => "reply".into(),
+                });
+            }
+            if case.inputs.iter().any(|i| i.kind == 4 && i.c == 2) {
+                a.coverage.insert("empty_hostport".into());
+            }
+            if case.inputs.iter().any(|i| i.kind == 4 && (i.b as usize) == 2) {
+                a.coverage.insert("non_ok_status".into());
+            }
+            if case.inputs.iter().any(|i| i.kind == 6 && i.a == 1 && (i.b as usize) == 6) {
+                a.coverage.insert("udp_past_cap".into());
+            }
+            if case.inputs.iter().any(|i| i.kind == 7 && (i.a as usize) == 0) {
+                a.coverage.insert("zero_datagram".into());
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::ksock_udp_reply::run_kur(&case, crate::ksock_udp_reply::KurMut::Clean) {
+                Ok(r) => {
+                    if r.passed {
+                        a.passed += 1
+                    } else {
+                        a.failed += 1
+                    }
+                }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE {
+                s.push(case);
+            }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    // Guaranteed witness: every mutation has a tripwire in this bundle.
+    stored.insert(0, KurCase { inputs: crate::case::kur_witness_inputs() });
+    let modes = crate::ksock_udp_reply::KUR_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::ksock_udp_reply::run_kur(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::ksock_udp_reply::run_kur(c, crate::ksock_udp_reply::KurMut::Clean),
+            crate::ksock_udp_reply::run_kur(c, crate::ksock_udp_reply::KurMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("ksock_udp_reply", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
 fn run_rcp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     let budget = profile().cases(per_seed);
     let acc = Mutex::new(Acc::default());

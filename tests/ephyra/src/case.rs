@@ -12079,3 +12079,327 @@ fn mutate_bas(c: &BasCase, g: &mut Source) -> BasCase {
 pub fn bas_gen() -> impl ephyra::Gen<Value = BasCase> {
     gen_bas.with_shrink(shrink_bas).with_mutate(mutate_bas).boxed()
 }
+
+// ---- ksock_udp_reply slice (A2-1323, ROCK-59) ----
+
+/// Upper bound on cases per `KurCase` (the mutation witness needs 18).
+pub const KUR_MAX_INPUTS: usize = 18;
+/// Pool sizes (the tables live in `ksock_udp_reply`).
+pub const KUR_RES_POOL: usize = 8;
+pub const KUR_TYPE_POOL: usize = 4;
+pub const KUR_ADDR_POOL: usize = 4;
+pub const KUR_PORT_POOL: usize = 4;
+pub const KUR_FD_POOL: usize = 4;
+pub const KUR_ACC1_POOL: usize = 4;
+pub const KUR_ACC2_POOL: usize = 3;
+pub const KUR_XRET_POOL: usize = 2;
+pub const KUR_LSTAT_POOL: usize = 3;
+pub const KUR_CAPLEN_POOL: usize = 8;
+pub const KUR_BUFHI_POOL: usize = 5;
+pub const KUR_BUFLO_POOL: usize = 3;
+pub const KUR_WLEN_POOL: usize = 7;
+pub const KUR_ROOM_POOL: usize = 6;
+pub const KUR_DGRAM_POOL: usize = 6;
+pub const KUR_CALLER_POOL: usize = 5;
+pub const KUR_SENDER_POOL: usize = 3;
+pub const KUR_TBUF_POOL: usize = 6;
+pub const KUR_TCALL_POOL: usize = 5;
+pub const KUR_RPLEN_POOL: usize = 6;
+pub const KUR_RPSTAT_POOL: usize = 2;
+pub const KUR_RPLY_POOL: usize = 4;
+
+/// One ksock/net_udp/w5100 scenario. `kind` selects:
+///   0 ksock_open:   a = scripted `SYS_NET` result, b = type, c = peer
+///                   address, d = port/lport indices
+///   1 ksock_listen: a = result, b = local port
+///   2 ksock_accept: a = O_NONBLOCK, b = poll failure, c = first try
+///                   result, d = second try result
+///   3 ksock_status: a = result, b = fd
+///   4 net_send_udp: a = `xact` rc, b = FujiNet status, c = hostport,
+///                   d = payload length class (bit 2 = NULL data)
+///   5 sk_checkbuf:  a = proto, b = len, c = buffer hi, d = buffer lo
+///   6 sk_write:     a = proto, b = len, c = ring room
+///   7 sk_read UDP:  a = datagram len, b = caller len, c = sender
+///   8 sk_read TCP:  a = buffered, b = caller len
+///   9 ping reply:   a = reply len, b = status, c = reply bytes
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KurInput {
+    pub kind: u8,
+    pub a: u8,
+    pub b: u8,
+    pub c: u8,
+    pub d: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KurCase {
+    pub inputs: Vec<KurInput>,
+}
+
+impl KurCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= KUR_MAX_INPUTS
+            && self.inputs.iter().all(|i| match i.kind {
+                0 => (i.a as usize) < KUR_RES_POOL
+                    && (i.b as usize) < KUR_TYPE_POOL
+                    && (i.c as usize) < KUR_ADDR_POOL
+                    && (i.d as usize) < KUR_PORT_POOL * KUR_PORT_POOL,
+                1 => (i.a as usize) < KUR_RES_POOL && (i.b as usize) < KUR_PORT_POOL,
+                2 => i.a < 2
+                    && i.b < 2
+                    && (i.c as usize) < KUR_ACC1_POOL
+                    && (i.d as usize) < KUR_ACC2_POOL,
+                3 => (i.a as usize) < KUR_RES_POOL && (i.b as usize) < KUR_FD_POOL,
+                4 => (i.a as usize) < KUR_XRET_POOL
+                    && (i.b as usize) < KUR_LSTAT_POOL
+                    && (i.c as usize) < 6
+                    && i.d < 8,
+                5 => i.a < 2
+                    && (i.b as usize) < KUR_CAPLEN_POOL
+                    && (i.c as usize) < KUR_BUFHI_POOL
+                    && (i.d as usize) < KUR_BUFLO_POOL,
+                6 => i.a < 2
+                    && (i.b as usize) < KUR_WLEN_POOL
+                    && (i.c as usize) < KUR_ROOM_POOL
+                    && i.d == 0,
+                7 => (i.a as usize) < KUR_DGRAM_POOL
+                    && (i.b as usize) < KUR_CALLER_POOL
+                    && (i.c as usize) < KUR_SENDER_POOL
+                    && i.d == 0,
+                8 => (i.a as usize) < KUR_TBUF_POOL
+                    && (i.b as usize) < KUR_TCALL_POOL
+                    && i.c == 0
+                    && i.d == 0,
+                9 => (i.a as usize) < KUR_RPLEN_POOL
+                    && (i.b as usize) < KUR_RPSTAT_POOL
+                    && (i.c as usize) < KUR_RPLY_POOL
+                    && i.d == 0,
+                _ => false,
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 5
+    }
+}
+
+fn kur_input(g: &mut Source) -> KurInput {
+    match g.int(0u32..10) {
+        0 => KurInput {
+            kind: 0,
+            a: g.int(0u8..KUR_RES_POOL as u8),
+            b: g.int(0u8..KUR_TYPE_POOL as u8),
+            c: g.int(0u8..KUR_ADDR_POOL as u8),
+            d: g.int(0u8..(KUR_PORT_POOL * KUR_PORT_POOL) as u8),
+        },
+        1 => KurInput {
+            kind: 1,
+            a: g.int(0u8..KUR_RES_POOL as u8),
+            b: g.int(0u8..KUR_PORT_POOL as u8),
+            c: 0,
+            d: 0,
+        },
+        2 => KurInput {
+            kind: 2,
+            a: g.int(0u8..2),
+            b: g.int(0u8..2),
+            c: g.int(0u8..KUR_ACC1_POOL as u8),
+            d: g.int(0u8..KUR_ACC2_POOL as u8),
+        },
+        3 => KurInput {
+            kind: 3,
+            a: g.int(0u8..KUR_RES_POOL as u8),
+            b: g.int(0u8..KUR_FD_POOL as u8),
+            c: 0,
+            d: 0,
+        },
+        4 => KurInput {
+            kind: 4,
+            a: g.int(0u8..KUR_XRET_POOL as u8),
+            b: g.int(0u8..KUR_LSTAT_POOL as u8),
+            c: g.int(0u8..6),
+            d: g.int(0u8..8),
+        },
+        5 => KurInput {
+            kind: 5,
+            a: g.int(0u8..2),
+            b: g.int(0u8..KUR_CAPLEN_POOL as u8),
+            c: g.int(0u8..KUR_BUFHI_POOL as u8),
+            d: g.int(0u8..KUR_BUFLO_POOL as u8),
+        },
+        6 => KurInput {
+            kind: 6,
+            a: g.int(0u8..2),
+            b: g.int(0u8..KUR_WLEN_POOL as u8),
+            c: g.int(0u8..KUR_ROOM_POOL as u8),
+            d: 0,
+        },
+        7 => KurInput {
+            kind: 7,
+            a: g.int(0u8..KUR_DGRAM_POOL as u8),
+            b: g.int(0u8..KUR_CALLER_POOL as u8),
+            c: g.int(0u8..KUR_SENDER_POOL as u8),
+            d: 0,
+        },
+        8 => KurInput {
+            kind: 8,
+            a: g.int(0u8..KUR_TBUF_POOL as u8),
+            b: g.int(0u8..KUR_TCALL_POOL as u8),
+            c: 0,
+            d: 0,
+        },
+        _ => KurInput {
+            kind: 9,
+            a: g.int(0u8..KUR_RPLEN_POOL as u8),
+            b: g.int(0u8..KUR_RPSTAT_POOL as u8),
+            c: g.int(0u8..KUR_RPLY_POOL as u8),
+            d: 0,
+        },
+    }
+}
+
+/// The mutation witness bundle: one tripwire per non-clean mutation.
+pub fn kur_witness_inputs() -> Vec<KurInput> {
+    let mk = |kind: u8, a: u8, b: u8, c: u8, d: u8| KurInput { kind, a, b, c, d };
+    vec![
+        mk(0, 0, 3, 3, 10), // marshal: fd 3, type 3, peer 1.2.3.4, ports 6500/6500
+        mk(0, 1, 1, 0, 0),  // result 0x12F: ENODEV, never a descriptor
+        mk(1, 0, 2, 0, 0),  // listen: fd 3, port 6500
+        mk(2, 1, 0, 1, 0),  // accept: O_NONBLOCK EAGAIN keeps EAGAIN
+        mk(3, 2, 2, 0, 0),  // status: NETOP_SSTAT + mapped EINVAL
+        mk(4, 0, 0, 1, 2),  // send: max-fit 188 payload
+        mk(4, 0, 0, 0, 0),  // send: zero payload, NUL kept
+        mk(4, 0, 0, 2, 0),  // send: empty hostport is EINVAL
+        mk(4, 0, 0, 4, 1),  // send: 190-byte hostport, 1-byte payload fits
+        mk(4, 0, 0, 1, 4),  // send: NULL data with length 0 is fine
+        mk(4, 0, 1, 0, 1),  // send: non-OK status fails
+        mk(5, 0, 7, 0, 0),  // checkbuf TCP 2049 -> want 512
+        mk(5, 1, 7, 0, 0),  // checkbuf UDP 2049 -> want 2048
+        mk(6, 1, 6, 2, 0),  // UDP write 2049 is EINVAL whole, never a chunk
+        mk(7, 2, 2, 0, 0),  // UDP read of 10 into 100: moved 10, peer sender
+        mk(9, 4, 0, 0, 0),  // reply: rtt 12, IPv4 4.2.2.1
+        mk(9, 1, 0, 2, 0),  // reply: 1 byte leaves RTT untouched
+        mk(9, 4, 1, 0, 0),  // reply: non-success status fails
+    ]
+}
+
+fn gen_kur(g: &mut Source) -> KurCase {
+    let mut inputs: Vec<KurInput> = Vec::new();
+    match g.int(0u32..7) {
+        0 => inputs = kur_witness_inputs(),
+        1 => {
+            for (kind, a, b, c, d) in [
+                (0u8, 4u8, 1u8, 2u8, 6u8),
+                (0, 1, 2, 0, 3),
+                (1, 4, 3, 0, 0),
+                (2, 0, 1, 2, 1),
+                (3, 0, 3, 0, 0),
+                (2, 1, 1, 1, 2),
+            ] {
+                inputs.push(KurInput { kind, a, b, c, d });
+            }
+        }
+        2 => {
+            for (a, b, c, d) in [
+                (0u8, 0u8, 0u8, 3u8),
+                (1, 0, 0, 1),
+                (0, 1, 5, 6),
+                (0, 2, 2, 0),
+                (0, 0, 3, 2),
+                (1, 2, 1, 7),
+            ] {
+                inputs.push(KurInput { kind: 4, a, b, c, d });
+            }
+        }
+        3 => {
+            for (kind, a, b, c, d) in [
+                (5u8, 1u8, 7u8, 2u8, 1u8),
+                (6, 0, 5, 3, 0),
+                (7, 4, 1, 1, 0),
+                (8, 3, 2, 0, 0),
+                (5, 0, 3, 1, 2),
+                (6, 1, 4, 0, 0),
+            ] {
+                inputs.push(KurInput { kind, a, b, c, d });
+            }
+        }
+        4 => {
+            for (a, b, c) in [(4u8, 0u8, 0u8), (1, 0, 1), (0, 0, 2), (2, 1, 3), (3, 0, 0)] {
+                inputs.push(KurInput { kind: 9, a, b, c, d: 0 });
+            }
+        }
+        5 => {
+            let n = g.int(2usize..=KUR_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(kur_input(g));
+            }
+        }
+        _ => inputs.push(kur_input(g)),
+    }
+    inputs.truncate(KUR_MAX_INPUTS);
+    KurCase { inputs }
+}
+
+fn shrink_kur(c: &KurCase, visitor: &mut dyn FnMut(KurCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: KurCase,
+                     visitor: &mut dyn FnMut(KurCase) -> ControlFlow<()>|
+     -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(KurCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        for field in 0..4usize {
+            let mut v = c.clone();
+            let old = v.inputs[i].clone();
+            let pulled = match field {
+                0 if old.a != 0 => {
+                    v.inputs[i].a = 0;
+                    true
+                }
+                1 if old.b != 0 => {
+                    v.inputs[i].b = 0;
+                    true
+                }
+                2 if old.c != 0 => {
+                    v.inputs[i].c = 0;
+                    true
+                }
+                3 if old.d != 0 => {
+                    v.inputs[i].d = 0;
+                    true
+                }
+                _ => false,
+            };
+            if pulled {
+                try_visit(v, visitor)?;
+            }
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_kur(c: &KurCase, g: &mut Source) -> KurCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = kur_input(g);
+    } else if m.inputs.len() < KUR_MAX_INPUTS {
+        m.inputs.push(kur_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the ksock_udp_reply slice, shrinker/mutator attached.
+pub fn kur_gen() -> impl ephyra::Gen<Value = KurCase> {
+    gen_kur.with_shrink(shrink_kur).with_mutate(mutate_kur).boxed()
+}

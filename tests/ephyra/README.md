@@ -51,13 +51,24 @@ CARGO_BUILD_JOBS=6 cargo run -- perfreplay <perfcase.json> [--mutate] # two iden
 CARGO_BUILD_JOBS=6 cargo run -- tinycase <tinycase.json> [--mutate]  # #6 tinyfmt {"v":i32,"h":u16} (A2-1100)
 CARGO_BUILD_JOBS=6 cargo run -- tinyreplay <tinycase.json> [--mutate] # two identical tinyfmt runs or exit 1
 CARGO_BUILD_JOBS=6 cargo run -- campaign [--cases 150] [--smoke] [--seeds 0xA21100,0xA21101] [--out PATH]
-    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 56 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276), rc_conf_parse (A2-1278), httpd_core_parse (A2-1280), telnet_iac_proto (A2-1283), pwdb_pwhash (A2-1285), spflash_core (A2-1300), inetd_telnet_text (A2-1302), bye_unit_handoff (A2-1306), idle_t1_rearm (A2-1309), a2bench_boot (A2-1305), bye_root_handoff (A2-1313), ssc_hold_tx_dirty (A2-1316), a2benchctl_wire (A2-1310), a2boot_auto_select (A2-1325)
+    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 57 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276), rc_conf_parse (A2-1278), httpd_core_parse (A2-1280), telnet_iac_proto (A2-1283), pwdb_pwhash (A2-1285), spflash_core (A2-1300), inetd_telnet_text (A2-1302), bye_unit_handoff (A2-1306), idle_t1_rearm (A2-1309), a2bench_boot (A2-1305), bye_root_handoff (A2-1313), ssc_hold_tx_dirty (A2-1316), a2benchctl_wire (A2-1310), a2boot_auto_select (A2-1325), ksock_udp_reply (A2-1323)
 CARGO_BUILD_JOBS=6 cargo run -- guestcov [--slice copy|bank1] [--cases 24] [--out PATH]  # A2-1135 generator comparison
 tests/ephyra/scripts/run-campaign.sh [--cases 150] [--out PATH]  # same, under the 4 GiB cap
 ```
 
 Run `cargo test` under a hard memory cap, e.g. `ulimit -v 4194304`
 (4 GiB), so any runaway allocation aborts in-process.
+
+Build/run and mutation conventions from the A2-1323 slice (55+ slices):
+build the test binary once **uncapped** (`cargo test --offline --no-run`);
+`rustc`-LLVM can OOM linking the 55+ slice library under the 4 GiB cap, while
+the run phase is fine. Then run capped (`ulimit -v 4194304 && cargo test
+--offline -- --test-threads=2`). Mutation signatures use a per-input prefix
+convention (`sht:*` for `ssc_hold_tx_dirty`, `tio:*` for
+`inetd_telnet_text`, `kur:*` for `ksock_udp_reply`, …) so each slice reports
+its own distinct kill signatures. For host-C slices, stitch mutants into a
+temp copy of `harness.c`; every mutant must stay `-Werror`-clean (`(void)`
+casts in mutant text only, never in the production copy).
 
 Knobs: `A2E_TIMEOUT_MS` (per-case driver timeout, default 2000), `A2_ROOT`
 (worktree root override). Search knobs are Ephyra's (`EPHYRA_TESTS`,
@@ -975,3 +986,37 @@ untouched. Run it under `ulimit -v 4194304`.
   `AliasNoWrap`, `MagicSwap`, `MagicAcceptAny`, `ZoneSkip`,
   `ReadFailIgnore`, `UnitFallbackZero`, `UnitRangeSkip`,
   `UnitMagicSkip`).
+
+## A2-1323 slice (`ksock_udp_reply`)
+
+- **`ksock_udp_reply` (`src/ksock_udp_reply.rs`, ROCK-59)**: the
+  a2-1321 (`645ef55a`, `$A2_KUR_TREE`, sibling `a2-1321` default)
+  `sdk/maux/common/ksock.c` (`8a1c1a6b…`), `net_udp.c` (`8f4efd2b…`)
+  and `net_reply_host_test.c` (`b2b5eb6b…`) contracts, with the
+  A2-1296 `w5100.drv` UDP framing rules from the sha-pinned
+  `os/maux/direct/drv/w5100.s` (`3f75353c…`) and the A2-1296-revised
+  `ksock.h` (`5731c938…`) documentation: `ksock_open`/`ksock_listen`
+  marshal the 8-byte block (local port hi/lo, peer IPv4, peer port
+  hi/lo) through `SYS_NET` op 7/9 and a `0x100` status bit never
+  becomes a descriptor; `ksock_status` is op 8; `ksock_accept`
+  retries `EAGAIN` only while the descriptor is not `O_NONBLOCK`;
+  `net_send_udp` frames one datagram up to `UDP_MAX_PAYLOAD` 192
+  (`host:port\0payload`, empty/`>190`-byte hostport and payload
+  overflow refused whole, only status 1 succeeds); the driver moves
+  at most 512 TCP bytes per call and one whole UDP datagram up to
+  2048, refuses a longer UDP write whole (`EINVAL`), waits `EAGAIN`
+  when the ring cannot take it, truncates a short UDP read while
+  dropping the rest, points the destination at the datagram sender
+  so the reply answers the source port, and the pinned reply-offset
+  oracle keeps `rtt = reply[0] | reply[1]<<8` with IPv4 at
+  `reply[2..5]` (the pre-A2-678 off-by-one reads `reply[1]`).
+  Checks are `kur:ksock_open`/`kur:ksock_err`/`kur:ksock_listen`/
+  `kur:accept`/`kur:ksock_status`/`kur:udp_frame`/`kur:udp_bounds`/
+  `kur:cap`/`kur:write`/`kur:read_udp`/`kur:read_tcp`/`kur:reply`/
+  `kur:pin`/`kur:replay`;
+  23 mutations kill (`UdpCap191`, `HostportGe`, `PayloadGe`,
+  `StatusIgnored`, `WrongFrame`, `NoNul`, `EmptyHostOk`,
+  `NullDataOk`, `PortSwap`, `OpOff`, `AcceptGate`,
+  `SstatWrong`, `AddrMissing`, `UdpCap512`, `UdpWholeOff`,
+  `NoPeerPut`, `TruncWant`, `TcpCap2048`, `ErrBit80`, `ReplyRttSwap`,
+  `ReplyIpStart1`, `ReplyShortSets`, `ReplyStatusIgnored`).

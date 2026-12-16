@@ -4,8 +4,10 @@
 Replays the A2-1320 fold end-to-end (a2benchctl_wire onto the
 54-slice a2-1316 base) in an isolated temporary worktree and
 asserts byte-identical payloads, the 54 -> 55 count bump, and
-the honest fold trailer. Negative controls: duplicate slice
-name refusal, dirty-tree refusal, missing-anchor refusal.
+the honest fold trailer, plus a slice with in-file tests and no
+per-slice integration test (A2-1323 `ksock_udp_reply`). Negative
+controls: duplicate slice name refusal, dirty-tree refusal,
+missing-anchor refusal.
 
 Run: python3 -I -B tests/ephyra/scripts/test-fold-rock-slice.py
 """
@@ -19,6 +21,8 @@ from pathlib import Path
 SRC = "12349d0de2a405053b5cd80f860b5111c575ce8a"
 BASE = "2c5d951303963eea418f7040c056d07b51546033"
 SLICE = "a2benchctl_wire"
+NOSLICE_SRC = "f64f259ea77a819d0e9734c70f0ce59a264d858b"
+NOSLICE = "ksock_udp_reply"
 SCRIPT = Path(__file__).resolve().with_name("fold-rock-slice.py")
 REPO = SCRIPT.parents[3]  # tests/ephyra/scripts -> worktree root
 
@@ -37,9 +41,9 @@ def check(name, cond, detail=""):
         FAILURES.append(name)
 
 
-def fold(repo, *extra):
+def fold(repo, *extra, src=SRC, slice_name=SLICE):
     return run([sys.executable, "-I", "-B", str(SCRIPT),
-                "--src-commit", SRC, "--slice", SLICE,
+                "--src-commit", src, "--slice", slice_name,
                 "--repo", str(repo), *extra])
 
 
@@ -93,6 +97,29 @@ def main():
         paths = [l[3:] for l in st.splitlines() if l.strip()]
         check("only_ephyra_touched", bool(paths) and all(p.startswith("tests/ephyra/") for p in paths),
               str(paths[:5]))
+
+        # reset temp tree to base for the in-file-test control
+        run(["git", "checkout", "--", "."], cwd=wt)
+        run(["git", "clean", "-fd", "tests/ephyra"], cwd=wt)
+
+        # 3b. a slice with in-file tests and no tests/<slice>_slice.rs still folds.
+        r = fold(wt, "--apply", src=NOSLICE_SRC, slice_name=NOSLICE)
+        check("noslice_apply_exit0", r.returncode == 0, (r.stderr or "")[-300:])
+        check("noslice_note", ("note: source has no tests/%s_slice.rs" % NOSLICE) in r.stdout,
+              r.stdout[-300:])
+        for rel in ("src/%s.rs" % NOSLICE, "src/%s/harness.c" % NOSLICE):
+            want = run(["git", "show", "%s:tests/ephyra/%s" % (NOSLICE_SRC, rel)]).stdout
+            got = (located() / rel).read_text(encoding="utf-8")
+            check("noslice_byte_identical:%s" % rel, want == got)
+        check("noslice_test_not_created",
+              not (located() / ("tests/%s_slice.rs" % NOSLICE)).exists())
+        camp = (located() / "src/campaign.rs").read_text(encoding="utf-8")
+        check("noslice_count_55", "const SLICES: [(&str, SliceFn); 55]" in camp
+              and '("ksock_udp_reply", run_kur_slice)' in camp)
+        st = run(["git", "status", "--porcelain"], cwd=wt).stdout
+        paths = [l[3:] for l in st.splitlines() if l.strip()]
+        check("noslice_only_ephyra",
+              bool(paths) and all(p.startswith("tests/ephyra/") for p in paths), str(paths[:5]))
 
         # reset temp tree to base for negative controls
         run(["git", "checkout", "--", "."], cwd=wt)
