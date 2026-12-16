@@ -91,5 +91,24 @@ PY
         "main:0x0800:$W/low.seg" "main:0x2000:$W/stub.seg" "main:0x5000:$W/high.seg"
     image low.hdv --kernel "$W/low.a2k"
     timeout 900 python3 -I -B scripts/check-a2boot-menu.py "$W/sim" "$W/fakesp.bin" "$W"
+    # A2-1341: the typing harness queues keys until a $C000 read, so it
+    # cannot model the A2Pico2's stale latch.  --stale sets the $C000 high
+    # bit at a screen marker and leaves the strobe set, as that menu key is.
+    # The $C010 pre-clear before countdown() must drop it; a key pressed
+    # after the pre-clear must still open the menu.
+    head -c 512 "$W/full.hdv" > "$W/full.boot"
+    "$W/sim" "$W/full.boot" "$W/fakesp.bin" "$W/full.hdv" \
+        --stale 'memtest' x --until 'MAUX STUB RUNNING' --max 16000000 \
+        >"$W/stale.log" 2>&1
+    grep -q 'MAUX STUB RUNNING' "$W/stale.log" &&
+        ! grep -q 'o options' "$W/stale.log" ||
+        { echo "test-a2boot: a stale key trapped the boot in the menu"; exit 1; }
+    "$W/sim" "$W/full.boot" "$W/fakesp.bin" "$W/full.hdv" \
+        --on 'booting 1 in 3 s' x --until 'o options' --max 16000000 \
+        >"$W/fresh.log" 2>&1
+    grep -q 'o options' "$W/fresh.log" &&
+        ! grep -q 'MAUX STUB RUNNING' "$W/fresh.log" ||
+        { echo "test-a2boot: a fresh key did not open the menu"; exit 1; }
+    echo '  stale $C010 key boots through; a fresh key opens the menu'
 fi
 echo "test-a2boot: PASS"

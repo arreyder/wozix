@@ -25,6 +25,11 @@ Stage 1 holds the sector numbers of `/boot/a2boot` (up to three runs).
 **Replacing that file means running `install` again.** Kernels can be
 replaced freely.
 
+**Stage 2 is near its `$2F00` stack guard.** After A2-1335's `$C010`
+pre-clear, `__bss_end` is `$2EB1` (the limit is 8,704 B). Before adding
+call-site code or BSS buffers, check the footprint in
+`build/a2boot/stage2.map`: the BSS end must stay below `$2F00`.
+
 ## On the volume
 
 | file | use |

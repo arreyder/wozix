@@ -5,6 +5,10 @@
  *   sim BOOTSECTOR CARDROM VOLUME [options]
  *     --on TEXT KEYS    when TEXT is on the screen, type KEYS (\r \e \b \t \xHH); in
  *                       order, one pair after another
+ *     --stale TEXT KEY  when TEXT is on the screen, latch KEY in $C000 with
+ *                       the strobe still set, as the A2Pico2's menu key is
+ *                       left by a reset; a $C010 write clears it, a $C000
+ *                       read consumes it (A2-1341)
  *     --until TEXT      stop when TEXT is on the screen
  *     --settle N        wait N cycles after typed keys before the next step
  *     --max N           cycle limit
@@ -140,6 +144,8 @@ static bool ramrd, ramwrt, altzp, store80, page2, col80, lcread, lcbank2 = true;
 static uint8_t lc[0x4000];
 static uint8_t auxlc[128][0x4000];          /* ALTZP: each bank has its own */
 static int keys[256], khead, ktail, strobe_clear = 1;
+static const char *stale_text;
+static int stale_key;
 static uint8_t latch;
 static int stuck = -1;
 static unsigned long long cycles;
@@ -1320,6 +1326,9 @@ int main(int argc, char **argv)
         if (!strcmp(argv[i], "--on") && i + 2 < argc && nonk < 16) {
             on[nonk][0] = argv[++i];
             on[nonk++][1] = argv[++i];
+        } else if (!strcmp(argv[i], "--stale") && i + 2 < argc) {
+            stale_text = argv[++i];
+            stale_key = (unsigned char)argv[++i][0];
         } else if (!strcmp(argv[i], "--until") && i + 1 < argc) {
             until = argv[++i];
         } else if (!strcmp(argv[i], "--banks") && i + 1 < argc) {
@@ -1775,6 +1784,14 @@ int main(int argc, char **argv)
                 }
                 sscq[sscqt++ % 256] = (uint8_t)c;
             }
+        }
+        /* --stale: a key left in $C000 by the card's menu, with the strobe
+         * still set.  It must survive until the boot code clears it with a
+         * $C010 write (A2-1335) or consumes it with a $C000 read. */
+        if (stale_text && shows(stale_text)) {
+            latch = (uint8_t)(stale_key | 0x80);
+            strobe_clear = 0;
+            stale_text = NULL;
         }
         if (next < nonk && khead == ktail && strobe_clear &&
             cycles - typed_at >= (next ? settle : 0) &&
