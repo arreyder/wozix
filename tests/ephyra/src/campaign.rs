@@ -27,6 +27,7 @@ use crate::case::{
     HttpdCase, HttpdOp, httpd_gen, HGB_SNAP,
     DmfCase, DmfOp, dmf_gen,
     FdCase, FdOp, fd_gen,
+    DcCase, DcOp, dc_gen,
 };
 use crate::guest::{self, CaptureSummary};
 use crate::ticket::FailureRecord;
@@ -1881,6 +1882,7 @@ find_arms! {
     "httpd_guestbook" => httpd_gen(), HttpdCase, crate::httpd_guestbook::run_httpd_clean;
     "dirty_mount_fsck" => dmf_gen(), DmfCase, crate::dmf::run_dmf_clean;
     "fd_bitmap" => fd_gen(), FdCase, crate::fd_bitmap::run_fd_clean;
+    "dirty_cycle" => dc_gen(), DcCase, crate::dirty_cycle::run_dc_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -2685,6 +2687,102 @@ fn run_httpd_guestbook_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     finish("httpd_guestbook", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
+fn run_dc_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<DcCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_dirty_cycle", seed, budget), dc_gen(), |case: DcCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            let mut mounts = 0u64;
+            let mut syncs = 0u64;
+            let mut drops = 0u64;
+            let mut checks = 0u64;
+            let mut pokes = 0u64;
+            for op in &case.ops {
+                match op {
+                    DcOp::Mount => mounts += 1,
+                    DcOp::Sync => syncs += 1,
+                    DcOp::Drop => drops += 1,
+                    DcOp::Fsck | DcOp::Repair => checks += 1,
+                    DcOp::Poke { .. } => pokes += 1,
+                    _ => {}
+                }
+            }
+            a.coverage.insert(format!("mounts_{}", len_bucket(mounts)));
+            a.coverage.insert(format!("syncs_{}", len_bucket(syncs)));
+            a.coverage.insert(format!("drops_{}", len_bucket(drops)));
+            a.coverage.insert(format!("checks_{}", len_bucket(checks)));
+            if pokes > 0 {
+                a.coverage.insert("poked".into());
+            }
+            match crate::dirty_cycle::run_dc(&case, crate::dirty_cycle::DcMut::Clean) {
+                Ok(r) => {
+                    if r.passed {
+                        a.passed += 1
+                    } else {
+                        a.failed += 1
+                    }
+                }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE {
+                s.push(case);
+            }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    // Guaranteed witness for the primary mutation: a crash after a write
+    // must leave the dirty mark on the volume.
+    stored.insert(
+        0,
+        DcCase {
+            ops: vec![
+                DcOp::Mount,
+                DcOp::MkFile { name: 1, data: vec![1] },
+                DcOp::Drop,
+                DcOp::Fsck,
+            ],
+        },
+    );
+    let modes = [
+        crate::dirty_cycle::DcMut::NoMarkDirty,
+        crate::dirty_cycle::DcMut::StateNotFault,
+        crate::dirty_cycle::DcMut::NoTouch,
+        crate::dirty_cycle::DcMut::UnfixDropped,
+    ];
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::dirty_cycle::run_dc(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::dirty_cycle::run_dc(c, crate::dirty_cycle::DcMut::Clean),
+            crate::dirty_cycle::run_dc(c, crate::dirty_cycle::DcMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("dirty_cycle", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
 fn run_fd_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     let budget = profile().cases(per_seed);
     let acc = Mutex::new(Acc::default());
@@ -3325,7 +3423,7 @@ fn run_campaign_with_force_inner(
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 30] = [
+const SLICES: [(&str, SliceFn); 31] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -3356,6 +3454,7 @@ const SLICES: [(&str, SliceFn); 30] = [
     ("httpd_guestbook", run_httpd_guestbook_slice),
     ("dirty_mount_fsck", run_dmf_slice),
     ("fd_bitmap", run_fd_slice),
+    ("dirty_cycle", run_dc_slice),
 ];
 
 // Keep CardState referenced for coverage consumers of copy cases.

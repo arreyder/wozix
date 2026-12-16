@@ -6909,3 +6909,272 @@ fn mutate_fd(c: &FdCase, g: &mut Source) -> FdCase {
 pub fn fd_gen() -> impl ephyra::Gen<Value = FdCase> {
     gen_fdcase.with_shrink(shrink_fd).with_mutate(mutate_fd).boxed()
 }
+
+// ---- dirty_cycle slice (A2-1236) ----
+
+/// Upper bound on scripted operations per case.
+pub const DC_MAX_OPS: usize = 24;
+/// Upper bound on one file's data.
+pub const DC_DATA_MAX: usize = 48;
+/// File names are single digits 1..=8 (`/f<name>`).
+pub const DC_NAMES: u8 = 8;
+
+/// One operation of a dirty_cycle script (the minix_rw lifecycle).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DcOp {
+    /// Raw byte poke into the image (superblock magic/state fields only).
+    Poke { off: u32, val: u8 },
+    /// Set the A2-902 clock (Unix seconds; the top byte 0 = no clock).
+    Now { t: u32 },
+    /// mx_mount_rw the image.
+    Mount,
+    /// create + write one file.
+    MkFile { name: u8, data: Vec<u8> },
+    /// mx_sync (flush all + write s_state = 1).
+    Sync,
+    /// Unclean unmount: abandon the cache without syncing.
+    Drop,
+    /// Look a file up and read its whole content.
+    Cat { name: u8 },
+    /// Look a file up and read its inode times.
+    Stat { name: u8 },
+    /// Run the pinned guest fsck (read-only) over the image.
+    Fsck,
+    /// Run the pinned guest fsck repair over the image.
+    Repair,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DcCase {
+    pub ops: Vec<DcOp>,
+}
+
+impl DcCase {
+    pub fn in_support(&self) -> bool {
+        if self.ops.len() > DC_MAX_OPS {
+            return false;
+        }
+        // Pokes are pre-mount fixtures: while mounted, the fs superblock
+        // cache owns zone 1 and overwrites the poke on its next flush.
+        let mut mounted = false;
+        for op in &self.ops {
+            match *op {
+                DcOp::Poke { off, .. } => {
+                    if mounted || !(1040..=1043).contains(&off) {
+                        return false;
+                    }
+                }
+                DcOp::Now { .. } | DcOp::Sync | DcOp::Fsck | DcOp::Repair => {}
+                DcOp::Mount => mounted = true,
+                DcOp::Drop => mounted = false,
+                DcOp::MkFile { ref data, name } => {
+                    if !(name >= 1 && name <= DC_NAMES && data.len() <= DC_DATA_MAX) {
+                        return false;
+                    }
+                }
+                DcOp::Cat { name } | DcOp::Stat { name } => {
+                    if !(name >= 1 && name <= DC_NAMES) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 {
+        let mut w = 0u64;
+        for op in &self.ops {
+            w += match op {
+                DcOp::Poke { .. } => 3,
+                DcOp::Now { .. } => 3,
+                DcOp::Mount | DcOp::Drop => 3,
+                DcOp::MkFile { data, .. } => 6 + data.len() as u64 / 4,
+                DcOp::Sync => 4,
+                DcOp::Cat { .. } | DcOp::Stat { .. } => 4,
+                DcOp::Fsck | DcOp::Repair => 5,
+            };
+        }
+        w
+    }
+}
+
+fn dc_file(g: &mut Source) -> (u8, Vec<u8>) {
+    let name = g.int(1u8..=DC_NAMES);
+    let n = g.int(0usize..=DC_DATA_MAX);
+    let data: Vec<u8> = (0..n).map(|_| g.int(0u8..=255)).collect();
+    (name, data)
+}
+
+fn gen_dc(g: &mut Source) -> DcCase {
+    let mut ops: Vec<DcOp> = Vec::new();
+    match g.int(0u32..8) {
+        0 => {
+            // A clean lifecycle: write, sync, drop, remount, read back.
+            let (name, data) = dc_file(g);
+            ops.push(DcOp::Now { t: g.int(1u32..0x7F00_0000) });
+            ops.push(DcOp::Mount);
+            ops.push(DcOp::MkFile { name, data });
+            ops.push(DcOp::Sync);
+            ops.push(DcOp::Drop);
+            ops.push(DcOp::Mount);
+            ops.push(DcOp::Cat { name });
+            ops.push(DcOp::Drop);
+        }
+        1 => {
+            // An unclean shutdown: the dirty mark must survive the crash.
+            let (name, data) = dc_file(g);
+            ops.push(DcOp::Mount);
+            ops.push(DcOp::MkFile { name, data });
+            ops.push(DcOp::Drop);
+            ops.push(DcOp::Fsck);
+            ops.push(DcOp::Repair);
+            ops.push(DcOp::Fsck);
+            ops.push(DcOp::Mount);
+            ops.push(DcOp::Sync);
+            ops.push(DcOp::Drop);
+            ops.push(DcOp::Fsck);
+        }
+        2 => {
+            // Poked dirty/corrupt s_state values, then the boot check.
+            ops.push(DcOp::Poke { off: 1042, val: *g.pick(&[0u8, 2, 0x80, 0xFF]) });
+            ops.push(DcOp::Poke { off: 1043, val: *g.pick(&[0u8, 1, 0x80]) });
+            ops.push(DcOp::Mount);
+            ops.push(DcOp::Fsck);
+            ops.push(DcOp::Repair);
+            ops.push(DcOp::Fsck);
+        }
+        3 => {
+            // Bad magic: the mount must fail closed.
+            ops.push(DcOp::Poke { off: 1040, val: *g.pick(&[0u8, 0x34, 0xFF]) });
+            ops.push(DcOp::Poke { off: 1041, val: *g.pick(&[0u8, 0x12, 0x9E]) });
+            ops.push(DcOp::Mount);
+            ops.push(DcOp::Fsck);
+            ops.push(DcOp::Repair);
+            ops.push(DcOp::Fsck);
+            ops.push(DcOp::Mount);
+        }
+        4 => {
+            // The A2-902 clock stamps new inodes.
+            let (name, data) = dc_file(g);
+            ops.push(DcOp::Now { t: *g.pick(&[0u32, 1, 0x1234_5678, 0x7F00_0001]) });
+            ops.push(DcOp::Mount);
+            ops.push(DcOp::MkFile { name, data });
+            ops.push(DcOp::Stat { name });
+            ops.push(DcOp::Sync);
+            ops.push(DcOp::Stat { name });
+            ops.push(DcOp::Drop);
+        }
+        5 => {
+            // Sync idempotence and the clean/dirty cycle around it.
+            let (name, data) = dc_file(g);
+            ops.push(DcOp::Mount);
+            ops.push(DcOp::Sync);
+            ops.push(DcOp::Sync);
+            ops.push(DcOp::MkFile { name, data });
+            ops.push(DcOp::Sync);
+            ops.push(DcOp::MkFile { name: (name % DC_NAMES) + 1, data: vec![1, 2, 3] });
+            ops.push(DcOp::Sync);
+            ops.push(DcOp::Drop);
+            ops.push(DcOp::Mount);
+            ops.push(DcOp::Cat { name });
+        }
+        6 => {
+            // Reads before any write: the base image's files (none) and
+            // the unmounted guard.
+            ops.push(DcOp::Cat { name: 1 });
+            ops.push(DcOp::Stat { name: 1 });
+            ops.push(DcOp::Fsck);
+            ops.push(DcOp::Mount);
+            ops.push(DcOp::Cat { name: 1 });
+            ops.push(DcOp::Cat { name: 2 });
+            ops.push(DcOp::Drop);
+        }
+        _ => {
+            // Random mix.
+            for _ in 0..g.int(4usize..12) {
+                match g.int(0u32..9) {
+                    0 => ops.push(DcOp::Poke { off: g.int(1040u32..=1043), val: g.int(0u8..=255) }),
+                    1 => ops.push(DcOp::Now { t: g.int(0u32..0x7F00_0000) }),
+                    2 => ops.push(DcOp::Mount),
+                    3 => {
+                        let (name, data) = dc_file(g);
+                        ops.push(DcOp::MkFile { name, data });
+                    }
+                    4 => ops.push(DcOp::Sync),
+                    5 => ops.push(DcOp::Drop),
+                    6 => ops.push(DcOp::Cat { name: g.int(1u8..=DC_NAMES) }),
+                    7 => ops.push(DcOp::Stat { name: g.int(1u8..=DC_NAMES) }),
+                    _ => ops.push(if g.int(0u32..2) == 0 { DcOp::Fsck } else { DcOp::Repair }),
+                }
+            }
+        }
+    }
+    ops.truncate(DC_MAX_OPS);
+    DcCase { ops }
+}
+
+fn shrink_dc(c: &DcCase, visitor: &mut dyn FnMut(DcCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: DcCase,
+                     visitor: &mut dyn FnMut(DcCase) -> ControlFlow<()>|
+     -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.ops.len() {
+        let mut ops = c.ops.clone();
+        ops.remove(i);
+        try_visit(DcCase { ops }, visitor)?;
+    }
+    for i in 0..c.ops.len() {
+        let mut v = c.clone();
+        v.ops[i] = match v.ops[i] {
+            DcOp::Poke { off, .. } => DcOp::Poke { off, val: 0 },
+            DcOp::Now { .. } => DcOp::Now { t: 0 },
+            DcOp::Mount => DcOp::Mount,
+            DcOp::MkFile { name, .. } => DcOp::MkFile { name, data: vec![] },
+            DcOp::Sync => DcOp::Sync,
+            DcOp::Drop => DcOp::Drop,
+            DcOp::Cat { name } => DcOp::Cat { name },
+            DcOp::Stat { name } => DcOp::Stat { name },
+            DcOp::Fsck => DcOp::Drop,
+            DcOp::Repair => DcOp::Repair,
+        };
+        try_visit(v, visitor)?;
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_dc(c: &DcCase, g: &mut Source) -> DcCase {
+    let mut m = c.clone();
+    if !m.ops.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.ops.len());
+        m.ops[i] = match m.ops[i] {
+            DcOp::Poke { .. } => DcOp::Poke { off: g.int(1040u32..=1043), val: g.int(0u8..=255) },
+            DcOp::Now { .. } => DcOp::Now { t: g.int(1u32..0x7F00_0000) },
+            DcOp::Mount => DcOp::Mount,
+            DcOp::MkFile { .. } => {
+                let (name, data) = dc_file(g);
+                DcOp::MkFile { name, data }
+            }
+            DcOp::Sync => DcOp::Sync,
+            DcOp::Drop => DcOp::Drop,
+            DcOp::Cat { .. } => DcOp::Cat { name: g.int(1u8..=DC_NAMES) },
+            DcOp::Stat { .. } => DcOp::Stat { name: g.int(1u8..=DC_NAMES) },
+            DcOp::Fsck => DcOp::Fsck,
+            DcOp::Repair => DcOp::Repair,
+        };
+    } else if m.ops.len() < DC_MAX_OPS {
+        m.ops.push(gen_dc(g).ops.pop().unwrap_or(DcOp::Sync));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the dirty_cycle slice, shrinker/mutator attached.
+pub fn dc_gen() -> impl ephyra::Gen<Value = DcCase> {
+    gen_dc.with_shrink(shrink_dc).with_mutate(mutate_dc).boxed()
+}
