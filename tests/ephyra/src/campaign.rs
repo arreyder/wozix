@@ -32,6 +32,7 @@ use crate::case::{
     SiaCase, SiaInput, sia_gen,
     CbCase, CbInput, cb_gen,
     GiaCase, GiaInput, gia_gen,
+    AxfCase, AxfInput, axf_gen,
 };
 use crate::guest::{self, CaptureSummary};
 use crate::ticket::FailureRecord;
@@ -1890,6 +1891,7 @@ find_arms! {
     "a2boot_select" => ab_gen(), AbCase, crate::a2boot_select::run_ab_clean;
     "svc_inetd_auto" => sia_gen(), SiaCase, crate::svc_inetd_auto::run_sia_clean;
     "cb_pool_geom" => cb_gen(), CbCase, crate::cb_pool_geom::run_cb_clean;
+    "a2xterm_cr_font" => axf_gen(), AxfCase, crate::a2xterm_cr_font::run_axf_clean;
     "getty_service_irq" => gia_gen(), GiaCase, crate::getty_service_irq::run_gia_clean;
 }
 
@@ -3871,8 +3873,84 @@ fn run_campaign_with_force_inner(
     }
 }
 
+fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<AxfCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_a2xterm_cr_font", seed, budget), axf_gen(), |case: AxfCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            let mut feed = 0u64;
+            let mut font = 0u64;
+            for i in &case.inputs {
+                if i.kind == 0 { feed += 1 } else { font += 1 }
+            }
+            if feed > 0 { a.coverage.insert("feed_scripts".into()); }
+            if font > 0 { a.coverage.insert("font_queries".into()); }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::a2xterm_cr_font::run_axf(&case, crate::a2xterm_cr_font::AxfMut::Clean) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    // Guaranteed witness for the primary mutation: the pre-A2-1256 CR
+    // (column reset only, no row advance) must diverge on a bare CR.
+    stored.insert(0, AxfCase { inputs: vec![AxfInput { kind: 0, script: 0, font: 0, reply: 0, flags: 0 }] });
+    let modes = [
+        crate::a2xterm_cr_font::AxfMut::CrNoRowAdvance,
+        crate::a2xterm_cr_font::AxfMut::LfNoColReset,
+        crate::a2xterm_cr_font::AxfMut::CrlfDoubleNewline,
+        crate::a2xterm_cr_font::AxfMut::PairNotBroken,
+        crate::a2xterm_cr_font::AxfMut::NoCrFlag,
+        crate::a2xterm_cr_font::AxfMut::ScrollTwice,
+        crate::a2xterm_cr_font::AxfMut::BackspaceUnderflow,
+        crate::a2xterm_cr_font::AxfMut::FixedFontNotChecked,
+        crate::a2xterm_cr_font::AxfMut::WidthRange,
+        crate::a2xterm_cr_font::AxfMut::HeightNoWrap,
+        crate::a2xterm_cr_font::AxfMut::NameLenOff,
+        crate::a2xterm_cr_font::AxfMut::NameEmptyOk,
+        crate::a2xterm_cr_font::AxfMut::NameTooLongOk,
+        crate::a2xterm_cr_font::AxfMut::WordsRange,
+        crate::a2xterm_cr_font::AxfMut::ReplyCodeIgnored,
+        crate::a2xterm_cr_font::AxfMut::AscentCheckDropped,
+    ];
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::a2xterm_cr_font::run_axf(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::a2xterm_cr_font::run_axf(c, crate::a2xterm_cr_font::AxfMut::Clean),
+            crate::a2xterm_cr_font::run_axf(c, crate::a2xterm_cr_font::AxfMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("a2xterm_cr_font", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 35] = [
+const SLICES: [(&str, SliceFn); 36] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -3907,6 +3985,7 @@ const SLICES: [(&str, SliceFn); 35] = [
     ("a2boot_select", run_ab_slice),
     ("svc_inetd_auto", run_sia_slice),
     ("getty_service_irq", run_gia_slice),
+    ("a2xterm_cr_font", run_axf_slice),
     ("cb_pool_geom", run_cb_slice),
 ];
 

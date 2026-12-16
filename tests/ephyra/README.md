@@ -51,7 +51,7 @@ CARGO_BUILD_JOBS=6 cargo run -- perfreplay <perfcase.json> [--mutate] # two iden
 CARGO_BUILD_JOBS=6 cargo run -- tinycase <tinycase.json> [--mutate]  # #6 tinyfmt {"v":i32,"h":u16} (A2-1100)
 CARGO_BUILD_JOBS=6 cargo run -- tinyreplay <tinycase.json> [--mutate] # two identical tinyfmt runs or exit 1
 CARGO_BUILD_JOBS=6 cargo run -- campaign [--cases 150] [--smoke] [--seeds 0xA21100,0xA21101] [--out PATH]
-    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 35 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265)
+    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 36 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267)
 CARGO_BUILD_JOBS=6 cargo run -- guestcov [--slice copy|bank1] [--cases 24] [--out PATH]  # A2-1135 generator comparison
 tests/ephyra/scripts/run-campaign.sh [--cases 150] [--out PATH]  # same, under the 4 GiB cap
 ```
@@ -501,6 +501,42 @@ untouched. Run it under `ulimit -v 4194304`.
 - **`getty_service_irq` (`src/getty_service_irq.rs`, ROCK-34)**: the
   A2-1247/A2-1252 P6.17 contracts -- `rc_getty_should_boot()` (tri-state
   `ENABLE_GETTY`, `AUTO` needs `RC_GETTY_MIN_BANKS` 8 banks plus a slot-2
+
+## A2-1267 slice (`a2xterm_cr_font`)
+
+- **`a2xterm_cr_font` (`src/a2xterm_cr_font.rs`, ROCK-36)**: the
+  A2-1256 CR/LF/CRLF semantics and `-f <font>` geometry invariants of
+  the pinned `a2xterm` guest. `xt_feed()`'s newline model -- bare CR is
+  a newline (column reset plus row advance, sets `cr`), the LF of a
+  CRLF pair is consumed (one newline, not two), a bare LF is a newline
+  (pipedshell must not stair-step), and any other byte including ESC
+  ends the pair (`CR X LF` is two newlines) -- is transcribed as a
+  `Grid` DUT and cross-checked against an independent line-oriented
+  `RefScreen`/`RefTok` model plus a byte-level closed form (escape-free,
+  non-wrapping streams only: the column-80 auto-wrap is a newline the
+  closed form does not count). `xt_newline()` clamps at `XT_ROWS-1` and
+  scrolls once per newline; backspace at column 0 stays put. The font
+  path (`x11_fixed_font`, `x11_client.c`) requires a non-empty name of
+  at most `X11_FONT_NAME_MAX` (64), an `OpenFont` length of
+  `12+((namelen+3)&~3)`, a `q[0]==1` reply with `7<=words<=8000`,
+  `max_bounds` width equal to `min_bounds` (fixed pitch), width 1..=32
+  and height 1..=64. The window is `80*cell_w` x `24*cell_h`: the
+  zero-query default is 640x312 and the `a2xterm-mock-x11.py` reply is
+  720x408. The guest's 16-bit `unsigned` height sum is modelled
+  (`ascent+descent` wraps to 54464 for the 60000/60000 reply, so
+  `ascent > height` is what rejects it -- a check unreachable from a
+  32-bit host, where the range check fires instead), pinned as the
+  computed *value* rather than the verdict. The harness source-pins the
+  fixed tree (`$A2_XT_TREE`, sibling `a2-1263` default) and fails
+  closed if the A2-1256 markers are absent, because this repo's base
+  still carries the pre-fix `a2xterm`. Checks are `crlf`/`cursor`/
+  `scroll`/`chunk`/`font_name`/`font_geometry`/`font_fixed`/`window`/
+  `fallback`/`pin`/`replay`; sixteen mutations kill
+  (`CrNoRowAdvance`, `LfNoColReset`, `CrlfDoubleNewline`,
+  `PairNotBroken`, `NoCrFlag`, `ScrollTwice`, `BackspaceUnderflow`,
+  `FixedFontNotChecked`, `WidthRange`, `HeightNoWrap`, `NameLenOff`,
+  `NameEmptyOk`, `NameTooLongOk`, `WordsRange`, `ReplyCodeIgnored`,
+  `AscentCheckDropped`).
   SSC and refuses while netd is resolved on, `YES` drops only the bank
   condition) driven through `cmd_boot` (getty is machine-gated, not
   runlevel-gated); the `ssc_net_holder()` pgrep-style process scan whose

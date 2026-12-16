@@ -7852,3 +7852,161 @@ fn mutate_gia(c: &GiaCase, g: &mut Source) -> GiaCase {
 pub fn gia_gen() -> impl ephyra::Gen<Value = GiaCase> {
     gen_gia.with_shrink(shrink_gia).with_mutate(mutate_gia).boxed()
 }
+
+// ---- a2xterm_cr_font slice (A2-1267) ----
+
+/// Upper bound on cases per `AxfCase`.
+pub const AXF_MAX_INPUTS: usize = 8;
+/// Feed-script pool size (the scripts live in `a2xterm_cr_font`).
+pub const AXF_SCRIPT_POOL: usize = 24;
+/// Font-name pool size.
+pub const AXF_FONT_POOL: usize = 10;
+/// QueryFont reply pool size.
+pub const AXF_REPLY_POOL: usize = 14;
+
+/// One `a2xterm` probe. `kind` 0 is a feed script (index into the
+/// script pool); `kind` 1 is a `-f <font>` query (name + reply index,
+/// with `flags` bit 0 `-q` and bit 1 `-f`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AxfInput {
+    pub kind: u8,
+    pub script: u8,
+    pub font: u8,
+    pub reply: u8,
+    pub flags: u8,
+}
+
+impl AxfInput {
+    pub fn in_support(&self) -> bool {
+        match self.kind {
+            0 => (self.script as usize) < AXF_SCRIPT_POOL,
+            1 => (self.font as usize) < AXF_FONT_POOL && (self.reply as usize) < AXF_REPLY_POOL,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AxfCase {
+    pub inputs: Vec<AxfInput>,
+}
+
+impl AxfCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= AXF_MAX_INPUTS
+            && self.inputs.iter().all(|i| i.in_support())
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 5
+    }
+}
+
+fn axf_input(g: &mut Source) -> AxfInput {
+    AxfInput {
+        kind: g.int(0u8..=1),
+        script: g.int(0u8..AXF_SCRIPT_POOL as u8),
+        font: g.int(0u8..AXF_FONT_POOL as u8),
+        reply: g.int(0u8..AXF_REPLY_POOL as u8),
+        flags: g.int(0u8..=3),
+    }
+}
+
+fn gen_axf(g: &mut Source) -> AxfCase {
+    let mut inputs: Vec<AxfInput> = Vec::new();
+    match g.int(0u32..6) {
+        0 => {
+            // The CR/LF/CRLF corner: every script, one at a time.
+            for script in 0..AXF_SCRIPT_POOL as u8 {
+                inputs.push(AxfInput { kind: 0, script, font: 0, reply: 0, flags: 0 });
+            }
+        }
+        1 => {
+            // The font corner: every name and reply pair that matters.
+            for (font, reply) in [(0u8, 0u8), (0, 4), (0, 5), (0, 6), (0, 8), (0, 9), (0, 10), (0, 11), (0, 13)] {
+                inputs.push(AxfInput { kind: 1, script: 0, font, reply, flags: 2 });
+            }
+        }
+        2 => {
+            // The name-length axis: empty, 1, 64, 65, 100.
+            for font in [3u8, 1, 2, 4, 9] {
+                inputs.push(AxfInput { kind: 1, script: 0, font, reply: 0, flags: 2 });
+            }
+        }
+        3 => {
+            // The reply-validity sweep at one name.
+            for reply in 0..AXF_REPLY_POOL as u8 {
+                if inputs.len() >= AXF_MAX_INPUTS {
+                    break;
+                }
+                inputs.push(AxfInput { kind: 1, script: 0, font: 0, reply, flags: 2 });
+            }
+        }
+        4 => {
+            // The flag axis: no -q, -q, -f, both.
+            for flags in 0u8..=3 {
+                inputs.push(AxfInput { kind: 1, script: 0, font: 0, reply: 0, flags });
+            }
+        }
+        _ => {
+            let n = g.int(2usize..=AXF_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(axf_input(g));
+            }
+        }
+    }
+    inputs.truncate(AXF_MAX_INPUTS);
+    AxfCase { inputs }
+}
+
+fn shrink_axf(c: &AxfCase, visitor: &mut dyn FnMut(AxfCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: AxfCase,
+                     visitor: &mut dyn FnMut(AxfCase) -> ControlFlow<()>|
+     -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(AxfCase { inputs }, visitor)?;
+    }
+    // Pull indices toward 0 so a failure can shrink to the smallest
+    // script/reply that still shows it.
+    for i in 0..c.inputs.len() {
+        for field in 0..4usize {
+            let mut v = c.clone();
+            let old = v.inputs[i];
+            v.inputs[i] = match field {
+                0 if old.script != 0 => AxfInput { script: 0, ..old },
+                1 if old.font != 0 => AxfInput { font: 0, ..old },
+                2 if old.reply != 0 => AxfInput { reply: 0, ..old },
+                3 if old.flags != 0 => AxfInput { flags: 0, ..old },
+                _ => continue,
+            };
+            try_visit(v, visitor)?;
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_axf(c: &AxfCase, g: &mut Source) -> AxfCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = axf_input(g);
+    } else if m.inputs.len() < AXF_MAX_INPUTS {
+        m.inputs.push(axf_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the a2xterm_cr_font slice, shrinker/mutator attached.
+pub fn axf_gen() -> impl ephyra::Gen<Value = AxfCase> {
+    gen_axf.with_shrink(shrink_axf).with_mutate(mutate_axf).boxed()
+}
