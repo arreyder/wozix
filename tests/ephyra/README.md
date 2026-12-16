@@ -51,7 +51,7 @@ CARGO_BUILD_JOBS=6 cargo run -- perfreplay <perfcase.json> [--mutate] # two iden
 CARGO_BUILD_JOBS=6 cargo run -- tinycase <tinycase.json> [--mutate]  # #6 tinyfmt {"v":i32,"h":u16} (A2-1100)
 CARGO_BUILD_JOBS=6 cargo run -- tinyreplay <tinycase.json> [--mutate] # two identical tinyfmt runs or exit 1
 CARGO_BUILD_JOBS=6 cargo run -- campaign [--cases 150] [--smoke] [--seeds 0xA21100,0xA21101] [--out PATH]
-    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 54 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276), rc_conf_parse (A2-1278), httpd_core_parse (A2-1280), telnet_iac_proto (A2-1283), pwdb_pwhash (A2-1285), spflash_core (A2-1300), inetd_telnet_text (A2-1302), bye_unit_handoff (A2-1306), idle_t1_rearm (A2-1309), a2bench_boot (A2-1305), bye_root_handoff (A2-1313), ssc_hold_tx_dirty (A2-1316)
+    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 55 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276), rc_conf_parse (A2-1278), httpd_core_parse (A2-1280), telnet_iac_proto (A2-1283), pwdb_pwhash (A2-1285), spflash_core (A2-1300), inetd_telnet_text (A2-1302), bye_unit_handoff (A2-1306), idle_t1_rearm (A2-1309), a2bench_boot (A2-1305), bye_root_handoff (A2-1313), ssc_hold_tx_dirty (A2-1316), a2benchctl_wire (A2-1310)
 CARGO_BUILD_JOBS=6 cargo run -- guestcov [--slice copy|bank1] [--cases 24] [--out PATH]  # A2-1135 generator comparison
 tests/ephyra/scripts/run-campaign.sh [--cases 150] [--out PATH]  # same, under the 4 GiB cap
 ```
@@ -926,3 +926,27 @@ untouched. Run it under `ulimit -v 4194304`.
   `TxwaitNoClear`, `HoldNoCleanClear`, `SpanWrong`,
   `GateIgnoresNet`, `HeldNotSet`, `CmdOffWrong`,
   `TxbyteHeldNoCmd`).
+
+## A2-1310 slice (`a2benchctl_wire`)
+
+- **`a2benchctl_wire` (`src/a2benchctl_wire.rs` + `src/a2benchctl_wire/harness.py`, ROCK-56)**:
+  the A2-1295 @ c931e89 `tools/a2benchctl.py` host-controller and
+  serial-boot wire contracts (`$A2_ABW_TREE`, sibling `a2-1295`
+  default). The real Python tool is loaded from a sha256-checked temp
+  copy (one mutation per copy, never the tree) and driven by a scripted
+  fake link: frame encoding (`"A2"`, little-endian seq/length,
+  CRC-16/XMODEM), fail-closed `parse` errors (`short`/`magic`/`length`/
+  `crc`), `SerialLink._take` stream resync (noise drop, truncated keep,
+  oversized drop, corrupt-candidate recovery), `boot --unit` 1..8 with
+  pre-wire refusal of `0`/`9..255`/negative/non-numeric and exact
+  `BC_BOOT $30`/`BR_ACK $27`/`BE_RANGE`/`BE_NOSMART`/`BE_SPFAIL`
+  handling, `sscmode console|binary` (`BC_SSCMODE $32`, `$01`/`$00`,
+  invalid-mode refusal), and transport safety (8N1 raw `SerialLink` at
+  9600/19200, unknown-baud refusal, `text_of` high-bit strip + CR->LF).
+  Checks are `crc`/`build`/`parse`/`stream`/`boot`/`mode`/`serial`/
+  `text`/`pin`/`replay`; twenty-four mutations kill (`CrcInit`,
+  `BuildMagic`, `BuildLen`, `ParseShort`, `ParseMagic`, `ParseLength`,
+  `ParseCrc`, `BootUnitZero`, `BootUnitNine`, `BootUnitSkip`,
+  `BootAckSkip`, `ErrMisclass`, `SeqIgnore`, `RetryDrop`, `SscSwap`,
+  `SscGuard`, `SscChoices`, `TakeTooBig`, `SerCflag7`, `SerParity`,
+  `SerStop2`, `SerLflag`, `TextHighBit`, `TextCr`).

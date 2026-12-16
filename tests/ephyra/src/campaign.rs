@@ -45,7 +45,7 @@ use crate::case::{
     TipCase, TipInput, tip_gen,
     PwdbCase, PwdbOp, pwdb_gen,
     SpfCase, spf_gen,
-    IttCase, itt_gen, BuhCase, buh_gen, ItrCase, itr_gen, BbCase, bb_gen, BrhCase, brh_gen, ShtCase, sht_gen,
+    IttCase, itt_gen, BuhCase, buh_gen, ItrCase, itr_gen, BbCase, bb_gen, BrhCase, brh_gen, ShtCase, sht_gen, AbwCase, abw_gen,
 };
 use crate::guest::{self, CaptureSummary};
 use crate::ticket::FailureRecord;
@@ -1924,6 +1924,7 @@ find_arms! {
     "a2bench_boot" => bb_gen(), BbCase, crate::a2bench_boot::run_bb_clean;
     "bye_root_handoff" => brh_gen(), BrhCase, crate::bye_root_handoff::run_brh_clean;
     "ssc_hold_tx_dirty" => sht_gen(), ShtCase, crate::ssc_hold_tx_dirty::run_sht_clean;
+    "a2benchctl_wire" => abw_gen(), AbwCase, crate::a2benchctl_wire::run_abw_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4682,7 +4683,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 54] = [
+const SLICES: [(&str, SliceFn); 55] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4737,6 +4738,7 @@ const SLICES: [(&str, SliceFn); 54] = [
     ("a2bench_boot", run_bb_slice),
     ("bye_root_handoff", run_brh_slice),
     ("ssc_hold_tx_dirty", run_sht_slice),
+    ("a2benchctl_wire", run_abw_slice),
 ];
 
 // Keep CardState referenced for coverage consumers of copy cases.
@@ -5182,6 +5184,111 @@ fn run_sht_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("ssc_hold_tx_dirty", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_abw_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<AbwCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_a2benchctl_wire", seed, budget), abw_gen(), |case: AbwCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind {
+                    0 => "crc".into(),
+                    1 => "build".into(),
+                    2 => "parse".into(),
+                    3 => "stream".into(),
+                    4 | 9 => "boot".into(),
+                    5 | 6 => "mode".into(),
+                    7 => "serial".into(),
+                    _ => "text".into(),
+                });
+                match inp.kind {
+                    0 => {
+                        if inp.a == 0 { a.coverage.insert("crc-empty".into()); }
+                        if inp.a == 16 { a.coverage.insert("crc-long".into()); }
+                    }
+                    2 => {
+                        a.coverage.insert(match inp.a {
+                            1 => "short",
+                            2 => "magic",
+                            3 | 5 => "length",
+                            4 => "crc",
+                            _ => "valid",
+                        }.into());
+                    }
+                    3 => {
+                        if inp.a == 2 || inp.a == 8 { a.coverage.insert("truncated".into()); }
+                        if inp.a == 3 || inp.a == 7 { a.coverage.insert("oversized".into()); }
+                    }
+                    4 => {
+                        if inp.a == 0 || inp.a > 8 { a.coverage.insert("range".into()); }
+                        match inp.b {
+                            1 => { a.coverage.insert("ack".into()); }
+                            2 => { a.coverage.insert("ack-bad".into()); }
+                            3 | 4 | 5 | 6 => { a.coverage.insert("error".into()); }
+                            7 => { a.coverage.insert("corrupt".into()); }
+                            8 => { a.coverage.insert("stale".into()); }
+                            9 => { a.coverage.insert("wrongtype".into()); }
+                            _ => { a.coverage.insert("lost".into()); }
+                        }
+                        if inp.c > 0 { a.coverage.insert("retry".into()); }
+                    }
+                    5 => {
+                        a.coverage.insert(match inp.a {
+                            0 => "console",
+                            1 => "binary",
+                            _ => "invalid",
+                        }.into());
+                    }
+                    6 => { if inp.a > 1 { a.coverage.insert("guard".into()); } }
+                    7 => { if inp.a == 2 { a.coverage.insert("baud-bad".into()); } }
+                    9 => { a.coverage.insert("unit-text".into()); }
+                    _ => {}
+                }
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::a2benchctl_wire::run_abw(&case, crate::a2benchctl_wire::AbwMut::Clean) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::a2benchctl_wire::abw_witness_case());
+    let modes = crate::a2benchctl_wire::ABW_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::a2benchctl_wire::run_abw(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::a2benchctl_wire::run_abw(c, crate::a2benchctl_wire::AbwMut::Clean),
+            crate::a2benchctl_wire::run_abw(c, crate::a2benchctl_wire::AbwMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("a2benchctl_wire", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 fn run_rcp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {

@@ -11738,3 +11738,201 @@ fn mutate_sht(c: &ShtCase, g: &mut Source) -> ShtCase {
 pub fn sht_gen() -> impl ephyra::Gen<Value = ShtCase> {
     gen_sht.with_shrink(shrink_sht).with_mutate(mutate_sht).boxed()
 }
+
+// ---- a2benchctl_wire slice (A2-1310, ROCK-56) ----
+
+/// Upper bound on inputs per `AbwCase` (the witness bundle needs 23).
+pub const ABW_MAX_INPUTS: usize = 32;
+
+/// One `a2benchctl_wire` scenario. `kind` selects the driver op:
+///   0 crc     (a data length 0..=16, b seed)
+///   1 build   (a ptype index 0..=4, b seq hi, c seq lo / body length, d seed)
+///   2 parse   (a frame case 0..=8)
+///   3 stream  (a chunk plan 0..=8)
+///   4 boot    (a unit 0..=255, b reply 0..=9, c lost attempts 0..=6)
+///   5 sscmode CLI (a mode index 0..=4)
+///   6 sscmode direct (a mode byte 0..=2)
+///   7 serial  (a baud index 0..=2)
+///   8 text    (a data case 0..=4)
+///   9 boot with a text unit argument (a pool index 0..=5, b reply, c lost)
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AbwInput {
+    pub kind: u8,
+    pub a: u8,
+    pub b: u8,
+    pub c: u8,
+    pub d: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AbwCase {
+    pub inputs: Vec<AbwInput>,
+}
+
+impl AbwCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= ABW_MAX_INPUTS
+            && self.inputs.iter().all(|i| match i.kind {
+                0 => i.a <= 16 && i.c == 0 && i.d == 0,
+                1 => i.a <= 4 && i.c <= 16,
+                2 => i.a <= 8 && i.b == 0 && i.c == 0 && i.d == 0,
+                3 => i.a <= 8 && i.b == 0 && i.c == 0 && i.d == 0,
+                4 => i.b <= 9 && i.c <= 6 && i.d == 0,
+                5 => i.a <= 4 && i.b == 0 && i.c == 0 && i.d == 0,
+                6 => i.a <= 2 && i.b == 0 && i.c == 0 && i.d == 0,
+                7 => i.a <= 2 && i.b == 0 && i.c == 0 && i.d == 0,
+                8 => i.a <= 4 && i.b == 0 && i.c == 0 && i.d == 0,
+                9 => i.a <= 5 && i.b <= 9 && i.c <= 6 && i.d == 0,
+                _ => false,
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 5
+    }
+}
+
+fn abw_input(g: &mut Source) -> AbwInput {
+    let kind = g.int(0u8..=9);
+    match kind {
+        0 => AbwInput { kind, a: g.int(0u8..=16), b: g.int(0u8..=255), c: 0, d: 0 },
+        1 => AbwInput { kind, a: g.int(0u8..=4), b: g.int(0u8..=255), c: g.int(0u8..=16), d: g.int(0u8..=255) },
+        2 => AbwInput { kind, a: g.int(0u8..=8), b: 0, c: 0, d: 0 },
+        3 => AbwInput { kind, a: g.int(0u8..=8), b: 0, c: 0, d: 0 },
+        4 => AbwInput { kind, a: g.int(0u8..=255), b: g.int(0u8..=9), c: g.int(0u8..=6), d: 0 },
+        5 => AbwInput { kind, a: g.int(0u8..=4), b: 0, c: 0, d: 0 },
+        6 => AbwInput { kind, a: g.int(0u8..=2), b: 0, c: 0, d: 0 },
+        7 => AbwInput { kind, a: g.int(0u8..=2), b: 0, c: 0, d: 0 },
+        8 => AbwInput { kind, a: g.int(0u8..=4), b: 0, c: 0, d: 0 },
+        _ => AbwInput { kind, a: g.int(0u8..=5), b: g.int(0u8..=9), c: g.int(0u8..=6), d: 0 },
+    }
+}
+
+/// One tripwire per mutation family (see `a2benchctl_wire::ABW_MUTATIONS`).
+pub fn abw_witness_inputs() -> Vec<AbwInput> {
+    let raw: [(u8, u8, u8, u8, u8); 23] = [
+        (0, 9, 0x5A, 0, 0),    // crc pattern
+        (1, 2, 0x12, 5, 0x77), // build: BC_BOOT $30, body bytes
+        (2, 1, 0, 0, 0),       // parse: short
+        (2, 2, 0, 0, 0),       // parse: bad magic
+        (2, 3, 0, 0, 0),       // parse: bad length
+        (2, 4, 0, 0, 0),       // parse: bad crc
+        (3, 3, 0, 0, 0),       // stream: oversized length kept/dropped
+        (4, 0, 1, 0, 0),       // boot: unit 0 refused
+        (4, 9, 1, 0, 0),       // boot: unit 9 refused
+        (4, 3, 2, 0, 0),       // boot: ACK body mismatch
+        (4, 5, 3, 0, 0),       // boot: BE_RANGE
+        (4, 5, 8, 0, 0),       // boot: stale error skipped, ACK accepted
+        (4, 5, 1, 2, 0),       // boot: lost twice, answered on the third try
+        (5, 0, 0, 0, 0),       // sscmode console -> $01
+        (5, 2, 0, 0, 0),       // sscmode "text" refused by choices
+        (6, 2, 0, 0, 0),       // Bench.sscmode(2) refused
+        (7, 0, 0, 0, 0),       // serial 9600 8N1
+        (7, 1, 0, 0, 0),       // serial 19200 8N1
+        (8, 1, 0, 0, 0),       // text: high bits stripped
+        (8, 0, 0, 0, 0),       // text: CR -> LF
+        (9, 0, 1, 0, 0),       // boot --unit "-1" refused
+        (9, 2, 1, 0, 0),       // boot --unit "x" refused by argparse
+        (9, 5, 1, 0, 0),       // boot --unit " 2" accepted as 2
+    ];
+    raw.iter().map(|&(kind, a, b, c, d)| AbwInput { kind, a, b, c, d }).collect()
+}
+
+fn gen_abw(g: &mut Source) -> AbwCase {
+    let mut inputs: Vec<AbwInput> = Vec::new();
+    match g.int(0u32..5) {
+        0 => inputs = abw_witness_inputs(),
+        1 => {
+            for (kind, a, b, c, d) in [
+                (0u8, 0u8, 0u8, 0u8, 0u8),
+                (0, 16, 255, 0, 0),
+                (1, 0, 0, 0, 0),
+                (1, 4, 255, 16, 255),
+                (2, 0, 0, 0, 0),
+                (2, 8, 0, 0, 0),
+                (3, 0, 0, 0, 0),
+                (3, 8, 0, 0, 0),
+                (4, 1, 1, 0, 0),
+                (4, 8, 8, 0, 0),
+                (5, 1, 0, 0, 0),
+                (6, 1, 0, 0, 0),
+                (7, 2, 0, 0, 0),
+                (8, 4, 0, 0, 0),
+                (9, 3, 1, 0, 0),
+            ] {
+                inputs.push(AbwInput { kind, a, b, c, d });
+            }
+        }
+        2 => {
+            inputs = vec![
+                AbwInput { kind: 1, a: 2, b: 0x12, c: 5, d: 0x77 },
+                AbwInput { kind: 3, a: 2, b: 0, c: 0, d: 0 },
+                AbwInput { kind: 4, a: 5, b: 4, c: 0, d: 0 },
+                AbwInput { kind: 4, a: 5, b: 5, c: 0, d: 0 },
+                AbwInput { kind: 5, a: 3, b: 0, c: 0, d: 0 },
+                AbwInput { kind: 6, a: 0, b: 0, c: 0, d: 0 },
+                AbwInput { kind: 8, a: 2, b: 0, c: 0, d: 0 },
+                AbwInput { kind: 9, a: 1, b: 1, c: 0, d: 0 },
+            ];
+        }
+        3 => {
+            let n = g.int(2usize..=8);
+            for _ in 0..n {
+                inputs.push(abw_input(g));
+            }
+        }
+        _ => inputs.push(abw_input(g)),
+    }
+    inputs.truncate(ABW_MAX_INPUTS);
+    AbwCase { inputs }
+}
+
+fn shrink_abw(c: &AbwCase, visitor: &mut dyn FnMut(AbwCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: AbwCase, visitor: &mut dyn FnMut(AbwCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(AbwCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        for field in 0..4usize {
+            let mut v = c.clone();
+            let old = v.inputs[i].clone();
+            let pulled = match field {
+                0 if old.a != 0 => { v.inputs[i].a = 0; true }
+                1 if old.b != 0 => { v.inputs[i].b = 0; true }
+                2 if old.c != 0 => { v.inputs[i].c = 0; true }
+                3 if old.d != 0 => { v.inputs[i].d = 0; true }
+                _ => false,
+            };
+            if pulled {
+                try_visit(v, visitor)?;
+            }
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_abw(c: &AbwCase, g: &mut Source) -> AbwCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = abw_input(g);
+    } else if m.inputs.len() < ABW_MAX_INPUTS {
+        m.inputs.push(abw_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the a2benchctl_wire slice, shrinker/mutator attached.
+pub fn abw_gen() -> impl ephyra::Gen<Value = AbwCase> {
+    gen_abw.with_shrink(shrink_abw).with_mutate(mutate_abw).boxed()
+}

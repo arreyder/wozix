@@ -62,3 +62,4 @@ pub mod idle_t1_rearm;
 pub mod a2bench_boot;
 pub mod bye_root_handoff;
 pub mod ssc_hold_tx_dirty;
+pub mod a2benchctl_wire;
