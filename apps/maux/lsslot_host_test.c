@@ -8,18 +8,33 @@
  * registers can be: a W5100 (with the indirect interface, in any state the registers
  * can be left in), a floating bus, zeros, a card that remembers what is written to
  * it, a W5100 whose driver changed RTR/RCR. Every access the probe makes is logged
- * through the LSS_IO_RD / LSS_IO_WR hooks. */
+ * through the LSS_IO_RD / LSS_IO_WR hooks.
+ *
+ * A2-1250: the Mockingboard's 6522, modelled with a T1L-L latch that echoes, an IER
+ * that reads back with bit 7 set, and a T1 counter that actually ticks. The log
+ * holds the safety rule: the probe may read only $06 (the latch) and $0E (the IER),
+ * and may write only $06 -- never a T1C-L read (the kernel's 60 Hz IRQ ack) and
+ * never a T1C-H write (which would reload and restart the counter). The negatives
+ * are a floating bus, zeros, a card that echoes but holds no IER, random bytes, and
+ * a bus stuck at $A5 (which passes the first echo and must fail the second). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 /* the registers of one slot, as the probe sees them */
-enum { BUS_W5100, BUS_FF, BUS_ZERO, BUS_ECHO, BUS_RANDOM };
+enum { BUS_W5100, BUS_FF, BUS_ZERO, BUS_ECHO, BUS_RANDOM, BUS_VIA, BUS_STUCK };
 static int bus_kind;
 static unsigned char w5_mr, w5_ar0, w5_ar1, w5_mem[0x8000], echo[4];
 static unsigned bus_seed;
 static int log_n, log_bad;
 static unsigned log_wr, log_rd;
+/* A2-1250: the 6522 model. T1L-L ($06) is a latch and echoes what is written;
+ * the IER ($0E) reads back its enables with bit 7 set (a 6522 always does);
+ * T1C-L ($04) is the free-running counter, decremented once per read so the
+ * "ticking" the task asks about is real in the model. */
+static unsigned char via_reg[16];
+static unsigned via_ier, via_t1;
+static unsigned char bus_stuck;
 
 static unsigned char bus_rd(volatile unsigned char *io, unsigned r)
 {
@@ -29,9 +44,26 @@ static unsigned char bus_rd(volatile unsigned char *io, unsigned r)
     (void)io;
     log_n++;
     log_rd++;
-    if (r < 4 || r > 7)
+    if (bus_kind == BUS_VIA) {
+        /* lss_via may read only the T1 latch and the IER: a read of T1C-L is
+         * the kernel's IRQ ack, and is what this flags. */
+        if (r != 0x06 && r != 0x0E)
+            log_bad++;
+    } else if (r < 4 || r > 7) {
         log_bad++;
+    }
     switch (bus_kind) {
+    case BUS_VIA:
+        switch (r) {
+        case 0x06: v = via_reg[0x06]; break;
+        case 0x0E: v = (unsigned char)(via_ier | 0x80); break;
+        case 0x04:
+            v = (unsigned char)via_t1;
+            via_t1 = (via_t1 - 1) & 0xFFFFu;    /* the free-running T1 ticks */
+            break;
+        default: v = via_reg[r & 0x0F]; break;
+        }
+        break;
     case BUS_W5100:
         switch (r) {
         case 4: v = w5_mr; break;
@@ -49,6 +81,7 @@ static unsigned char bus_rd(volatile unsigned char *io, unsigned r)
     case BUS_FF: v = 0xFF; break;
     case BUS_ZERO: v = 0; break;
     case BUS_ECHO: v = echo[r & 3]; break;
+    case BUS_STUCK: v = bus_stuck; break;
     default: bus_seed = bus_seed * 1103515245u + 12345u; v = (unsigned char)(bus_seed >> 16);
     }
     return v;
@@ -61,6 +94,15 @@ static void bus_wr(volatile unsigned char *io, unsigned r, unsigned char v)
     (void)io;
     log_n++;
     log_wr++;
+    if (bus_kind == BUS_VIA) {
+        /* lss_via writes only the T1 latch. T1C-H would transfer the latches
+         * into the counter and restart the kernel's 60 Hz timer. */
+        if (r != 0x06)
+            log_bad++;
+        else
+            via_reg[0x06] = v;
+        return;
+    }
     if (r < 4 || r > 6)                 /* the probe writes MR, AR0 and AR1, never DR */
         log_bad++;
     if (r == 4 && (v & 0x80))           /* and never sets MR's reset bit: that wipes a chip */
@@ -289,6 +331,73 @@ int main(void)
         }
         /* a chip with the data port at a lagging address (no auto-increment honoured): not found */
         check(LSS_W5100_MR == 4 && LSS_W5100_DR == 7, "the registers are +4 (MR) to +7 (DR)");
+    }
+
+    /* ---- A2-1250: the Mockingboard's 6522 (Slot 4 on the physical //e) ---- */
+    {
+        static const struct { int kind; const char *what; } neg[] = {
+            { BUS_FF, "a floating bus ($FF)" }, { BUS_ZERO, "zeros" },
+            { BUS_ECHO, "a card that remembers what is written to it" },
+            { BUS_RANDOM, "random bytes" },
+        };
+        unsigned k, i, found;
+        char what[112];
+
+        /* the kernel's own signature: T1L-L echoes $A5/$5A, IER bit 7 set */
+        memset(via_reg, 0, sizeof via_reg);
+        via_ier = 0xC0;                 /* T1 enable: the kernel owns Slot 4's timer */
+        via_t1 = 0x4E20;
+        bus_kind = BUS_VIA;
+        log_n = log_bad = 0; log_wr = log_rd = 0;
+        check(lss_via((volatile unsigned char *)0),
+              "VIA: a live 6522 (T1 running, IER bit 7) is found by the T1L-L echo");
+        check(log_bad == 0,
+              "VIA: reads only the T1L-L latch ($06) and the IER ($0E), writes only $06 "
+              "(never T1C-L: that read is the kernel's IRQ ack)");
+        check(log_wr == 3 && log_rd == 4,
+              "VIA: three latch writes ($A5, $5A, restore) and four reads");
+        check(via_t1 == 0x4E20, "VIA: the T1 counter is not touched at all");
+        /* the latch comes back byte for byte, so a running 60 Hz T1 keeps its reload */
+        via_reg[0x06] = 0x3C;
+        check(lss_via((volatile unsigned char *)0) && via_reg[0x06] == 0x3C,
+              "VIA: the T1L-L latch is put back exactly as it was");
+        check(via_t1 == 0x4E20, "VIA: still no T1 counter access after a second probe");
+        /* a VIA the kernel has not armed (no T1 enable) is still a VIA */
+        via_ier = 0;
+        check(lss_via((volatile unsigned char *)0),
+              "VIA: an unarmed 6522 is found too (IER bit 7 is always set)");
+
+        /* not a VIA */
+        for (k = 0; k < sizeof neg / sizeof neg[0]; k++) {
+            found = 0;
+            for (i = 0; i < 2000; i++) {
+                bus_kind = neg[k].kind;
+                bus_seed = i * 77 + 1;
+                memset(echo, 0, sizeof echo);
+                if (lss_via((volatile unsigned char *)0))
+                    found++;
+            }
+            snprintf(what, sizeof what, "not a VIA: %s (%u wrong in 2,000)", neg[k].what, found);
+            check(found == 0, what);
+        }
+        bus_kind = BUS_STUCK;
+        bus_stuck = 0xA5;
+        check(!lss_via((volatile unsigned char *)0),
+              "not a VIA: a bus stuck at $A5 passes the first echo and fails the second");
+        bus_stuck = 0xFF;
+        check(!lss_via((volatile unsigned char *)0), "not a VIA: a bus stuck at $FF");
+
+        /* the slots the probe is for: an SSC, a Disk II/SmartPort ROM, the
+         * Uthernet II and the slot 3 internal ROM are never poked */
+        check(!lss_wants_via(LSS_SSC, 0, 0) && !lss_wants_via(LSS_SMARTPORT, 0, 0) &&
+              !lss_wants_via(LSS_DISKII, 0, 0) && !lss_wants_via(LSS_PRODOSBLK, 0, 0) &&
+              !lss_wants_via(LSS_MOUSE, 0, 0) && !lss_wants_via(LSS_PRINTER, 0, 0) &&
+              !lss_wants_via(LSS_PASCAL, 0, 0),
+              "VIA: a slot whose ROM matched is never probed (SSC, Disk II, SmartPort, ...)");
+        check(!lss_wants_via(LSS_NONE, 1, 0), "VIA: a slot the W5100 probe claimed is not probed");
+        check(!lss_wants_via(LSS_NONE, 0, 1),
+              "VIA: slot 3 with the internal 80-column ROM mapped is not probed");
+        check(lss_wants_via(LSS_NONE, 0, 0), "VIA: a ROM-less, W5100-less slot is probed");
     }
 
     printf("lsslot core tests: %s\n", failures ? "FAIL" : "PASS");

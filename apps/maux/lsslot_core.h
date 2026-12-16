@@ -119,6 +119,71 @@ static inline int lss_w5100(volatile unsigned char *io, unsigned *rtr, unsigned 
     return *rtr == LSS_W5100_RTR && *rcr == LSS_W5100_RCR;
 }
 
+/* ---- A2-1250: the Mockingboard's 6522 VIA ----------------------------------
+ *
+ * The physical //e's Slot 4 A2FPGA Multicard (HD Video + Mockingboard) showed
+ * "none": the card carries no ROM, so the $Cn05/$Cn07 signature scan has
+ * nothing to read, and it is not a W5100 either.
+ *
+ * The VIA is found the way the kernel's own TIMER_PRB_MB does it -- the method
+ * viaprobe.c documents as proven: T1L-L ($Cn06) is a LATCH, it reads back what
+ * is written to it, while an empty slot returns the //e video scanner on the
+ * floating bus and cannot echo two distinct values in a row. The saved byte is
+ * written back before returning, so a running T1 is not disturbed.
+ *
+ * The base is the card's own $Cn00 page -- the same one TIMER_PRB_MB ($C406),
+ * viaprobe.c's via_base() and chime.c use -- because that is where the bench's
+ * Slot 4 A2FPGA Multicard answers; the sim's --mockingboard models it there
+ * too (os/maux/a2boot/test/sim.c).
+ *
+ * What this probe deliberately does NOT touch, and why (the kernel's 60 Hz
+ * scheduler owns Slot 4 VIA #1's T1 in free-run mode):
+ *   - T1C-L ($Cn04) is never READ: that read is TIMER_ISR_MB's IRQ ack, so a
+ *     tool doing it would steal a tick (viaprobe.c's rule). This is also why
+ *     a "T1C-L ticking" probe is not used here.
+ *   - T1C-H ($Cn05) is never written: that write transfers the latches into the
+ *     counter and restarts it.
+ *   - ACR ($Cn0B), IER writes ($Cn0E), PCR ($Cn0C) and the ports are never
+ *     written, so no timer mode and no sound state is mutated. The IER READ is
+ *     the second half of the signature: a 6522 returns the enabled bits with
+ *     bit 7 set at all times (viaprobe.c's via_kernel_owned relies on it),
+ *     which a bus with nothing driving it does not hold after the echo above.
+ *
+ * The probe runs only for a slot the ROM scan and the W5100 probe both called
+ * NONE, and never for slot 3 with the internal 80-column ROM mapped (the VIA's
+ * page is the ROM there, so there is nothing to echo and nothing to poke).
+ * An SSC, a Disk II/SmartPort ROM and a softSP are never written to either.
+ * lss_wants_via below is that rule, and the host test checks it.
+ */
+#define LSS_VIA_T1LL   0x06
+#define LSS_VIA_IER    0x0E
+#define LSS_VIA_ECHO1  0xA5
+#define LSS_VIA_ECHO2  0x5A
+
+static inline int lss_via(volatile unsigned char *p)
+{
+    unsigned char latch = LSS_IO_RD(p, LSS_VIA_T1LL);
+    int ok = 0;
+
+    LSS_IO_WR(p, LSS_VIA_T1LL, LSS_VIA_ECHO1);
+    if (LSS_IO_RD(p, LSS_VIA_T1LL) == LSS_VIA_ECHO1) {
+        LSS_IO_WR(p, LSS_VIA_T1LL, LSS_VIA_ECHO2);
+        if (LSS_IO_RD(p, LSS_VIA_T1LL) == LSS_VIA_ECHO2)
+            ok = (LSS_IO_RD(p, LSS_VIA_IER) & 0x80) != 0;
+    }
+    LSS_IO_WR(p, LSS_VIA_T1LL, latch);      /* put the latch back: T1 untouched */
+    return ok;
+}
+
+/* A2-1250: the slots the VIA probe is for. A slot whose ROM matched (SSC, Disk
+ * II, SmartPort, any card with a signature) is never written to, neither is one
+ * the W5100 probe already claimed, and neither is the slot 3 whose $C3xx is the
+ * //e's internal 80-column ROM. Pure, so the host test can hold the rule. */
+static inline int lss_wants_via(unsigned type, int w5100, int internal)
+{
+    return type == LSS_NONE && !w5100 && !internal;
+}
+
 /* $FBB3/$FBC0 = the //e ROM bytes: $06 and $E0 are the enhanced pair. */
 static inline const char *lss_rom(uint8_t fbb3, uint8_t fbc0)
 {

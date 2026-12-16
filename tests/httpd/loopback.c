@@ -49,8 +49,15 @@ static void snapshot(struct httpd_snap *s, int with_tmpfs)
     s->posts = httpd_stats.posts;
     s->rejects = httpd_stats.rejects;
     if (with_tmpfs) {
+        /* A2-1250: production's snapshot fills the guestbook numbers as well
+         * as the tmpfs ones, so the loopback page matches the real page and
+         * the / vs /status parity test covers both lines. */
+        char tiny[2];
+        int entries;
         s->tmpfs_dirs = 2;
         s->tmpfs_bytes = 1024;
+        httpd_guest_load(tiny, sizeof tiny, &s->guest_bytes, &entries);
+        s->guest_files = (unsigned long)entries;
     }
 }
 
@@ -176,7 +183,9 @@ int main(int argc, char **argv)
 
     if (argc == 2) {
         int metrics = !strcmp(argv[1], "/metrics");
-        int with_tmpfs = !strcmp(argv[1], "/status");
+        /* A2-1250: production fills the tmpfs and guestbook numbers for both /
+         * and /status now; only /metrics keeps the cheaper snapshot. */
+        int with_tmpfs = !metrics;
         snapshot(&s, with_tmpfs);
         if (!strcmp(argv[1], "/guestbook")) {
             /* A2-1227: one context byte, so only a partial leading line is

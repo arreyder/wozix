@@ -206,6 +206,15 @@ static void test_render_escape(void)
     check(n > 0 && contains(out, "tmpfs") && contains(out, "dirs") &&
           contains(out, "bank RAM free") && contains(out, "/guestbook") &&
           contains(out, "requests"), "index/status: live tmpfs, fs, counters, links");
+    /* A2-1250: GET / and GET /status render this one page, so both carry the
+     * tmpfs and guestbook numbers, and the byte count carries its unit. The
+     * physical //e showed "tmpfs 0 dirs, 0" on GET / before the snapshot fix. */
+    check(contains(out, "tmpfs 2 dirs, 1024 B</li>"),
+          "index/status: the tmpfs byte count carries its unit (B)");
+    check(contains(out, "guestbook 2 entries, 40 bytes</li>"),
+          "index/status: the guestbook line is populated, not empty");
+    check(contains(out, "httpd 9 requests, 2 posts, 1 refused</li>"),
+          "index/status: this server's counters are unchanged");
         n = httpd_metrics(&s, out, sizeof out);
     check(n > 0 && contains(out, "apple2_uptime_seconds") &&
           contains(out, "apple2_serial_overruns_total"), "metrics unchanged");

@@ -23,7 +23,8 @@ a card that only remembers what is written to it (--echo-io) or a floating bus (
                 six reads, +4 to +6 / +4 to +7 only; a slot whose ROM is recognised (the
                 softSP's slot 5) sees no access at all
   not found     slot 3 without a W5100; a card that echoes what is written to it, in slot 3
-                and in slot 4; a floating bus in slot 3
+                and in slot 4; a floating bus in slot 3. Slot 4 itself is the sim's
+                --mockingboard 6522 in every run, and A2-1250 has lsslot name it.
 """
 import os
 import re
@@ -166,7 +167,15 @@ for what, args in (('slot 3 without a W5100', ()),
     check(not has(sc, 'Uthernet') and not has(sc, 'w5100'), '%s: no Uthernet II named' % what, sc)
     check(slotline(sc, 3) == 'slot 3   internal 80-column ROM (not scanned)',
           '%s: slot 3 is the 80-column ROM: %r' % (what, slotline(sc, 3)), sc)
-    check(slotline(sc, 4) == 'slot 4   none', '%s: slot 4 is empty: %r' % (what, slotline(sc, 4)), sc)
+    # A2-1250: run() always passes --mockingboard, so slot 4 is the sim's 6522
+    # (at $C400, where TIMER_PRB_MB and chime.c look) and lsslot now names it.
+    # What this case is about is that a card that only echoes writes is not a
+    # Uthernet II -- and that the echo card in slot 4's I/O page does not stop
+    # the 6522 being found.
+    check(slotline(sc, 4) == 'slot 4   Mockingboard',
+          '%s: slot 4 is the sim 6522, not a Uthernet II: %r' % (what, slotline(sc, 4)), sc)
+    check(has(sc, 'via      slot 4  6522 T1L-L C406 echo A5/5A, IER bit 7'),
+          '%s: lsslot -v names the T1L-L echo it used' % what, sc)
     sane(st, sc, what)
 
 if fails:

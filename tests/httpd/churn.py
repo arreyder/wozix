@@ -215,6 +215,42 @@ def tail_flow():
         proc.wait(timeout=5)
 
 
+def index_parity():
+    """A2-1250: GET / and GET /status are the same page and must carry the same
+    tmpfs and guestbook numbers, with the tmpfs byte count's unit. On the
+    physical //e GET / showed "tmpfs 0 dirs, 0" and an empty guestbook line
+    while GET /status was right. The two bodies differ only in this server's
+    own request counters, so compare the numbers, not the whole page."""
+    import re
+    global port
+    book = str(Path(exe).parent / 'loopback-index.txt')
+    Path(book).write_bytes(b'one: first\ntwo: second\n')
+    proc, newport = server({'HTTPD_GUEST_FILE': book, 'HTTPD_LOOPBACK_QUIET': '1'})
+    old, port = port, newport
+
+    def stats(body, path):
+        m = re.search(rb'<li>tmpfs (\d+) dirs, (\d+) B</li>', body)
+        g = re.search(rb'<li>guestbook (\d+) entries, (\d+) bytes</li>', body)
+        assert m, (path, body[:600])
+        assert g, (path, body[:600])
+        assert b'dirs, 1024</li>' not in body, (path, body[:600])
+        return m.groups(), g.groups()
+
+    try:
+        status, home = send('GET / HTTP/1.0')
+        assert status.endswith('200 OK'), (status, home[:80])
+        status, page = send('GET /status HTTP/1.0')
+        assert status.endswith('200 OK'), (status, page[:80])
+        a, b = stats(home, '/'), stats(page, '/status')
+        assert a == b, (a, b)
+        print(f'index parity: GET / and GET /status both render tmpfs {a[0][0]} dirs, '
+              f'{a[0][1]} B and guestbook {a[1][0]} entries, {a[1][1]} bytes')
+    finally:
+        port = old
+        proc.terminate()
+        proc.wait(timeout=5)
+
+
 def settled():
     for _ in range(100):
         if len(list(fds.iterdir())) == baseline:
@@ -290,6 +326,7 @@ try:
     full.wait(timeout=5)
     counters_flow()
     tail_flow()
+    index_parity()
     print(f'httpd: {len(paths)} exact responses, idle and trickle timeout, EOF/reset, FD count {baseline}')
     print('guestbook: ctype/malformed/oversize refused, 6 stored, 7th rate-limited, full book 507')
 finally:

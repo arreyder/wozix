@@ -64,7 +64,9 @@ struct httpd_req {
  * flat .rodata was the last room the soft stack had. */
 static const char L_TMPFS[] HTTPD_LC_RO = "</li>\n<li>tmpfs ";
 static const char L_DIRS[] HTTPD_LC_RO = " dirs, ";
-static const char L_HTTPD[] HTTPD_LC_RO = "</li>\n<li>httpd ";
+/* A2-1250: the tmpfs byte count carries its unit, so this literal opens with
+ * the " B" that ends the tmpfs line (the //e's page showed a bare number). */
+static const char L_HTTPD[] HTTPD_LC_RO = " B</li>\n<li>httpd ";
 static const char L_ENTRIES[] HTTPD_LC_RO = " entries, ";
 static const char L_REQ[] HTTPD_LC_RO = " requests, ";
 static const char L_POSTS[] HTTPD_LC_RO = " posts, ";

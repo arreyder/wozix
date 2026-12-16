@@ -22,6 +22,14 @@
  * plugged in. The probe is lss_w5100 in lsslot_core.h: six writes to +4 to +6, put back.
  * -v adds the card's registers and softSP's entry points.
  *
+ * A2-1250: a card with no ROM at all -- the Slot 4 A2FPGA Multicard (HD Video +
+ * Mockingboard) the physical //e carries -- is probed for a 6522 VIA next, with the T1L-L
+ * latch echo the kernel's own TIMER_PRB_MB uses (lss_via, on the card's own $Cn00 page).
+ * That probe is safe: it never reads T1C-L (the kernel's 60 Hz IRQ ack) and never writes
+ * T1C-H (which would restart the counter), so neither the timer nor the AY sound state is
+ * touched. Slots whose ROM matched, one the W5100 probe claimed, and slot 3 with its
+ * internal 80-column ROM are never poked (lss_wants_via).
+ *
  * 0 kernel bytes: a userland probe of documented soft switches. */
 #include <string.h>
 
@@ -155,7 +163,7 @@ int main(int argc, char **argv)
         volatile unsigned char *io = (volatile unsigned char *)(0xC080u + (slot << 4));
         unsigned char b01 = 0, b03 = 0, b05 = 0, b07 = 0, b0b = 0, b0c = 0;
         unsigned type = LSS_NONE, rtr = 0, rcr = 0;
-        int internal = 0, softsp = 0, w5100 = 0;
+        int internal = 0, softsp = 0, w5100 = 0, via = 0;
 
         if (slot == 3 && (C017 & 0x80) == 0) {
             internal = 1;               /* $C3xx is the //e's 80-column ROM: not the card's */
@@ -175,6 +183,8 @@ int main(int argc, char **argv)
         }
         if (type == LSS_NONE)           /* a card with no ROM we know: look at its registers */
             w5100 = lss_w5100(io, &rtr, &rcr);
+        if (lss_wants_via(type, w5100, internal))
+            via = lss_via(p);           /* A2-1250: a 6522 (Mockingboard) has no ROM either */
         tf_puts(1, "slot ");
         tf_u32(1, slot);
         tf_puts(1, "   ");
@@ -183,7 +193,7 @@ int main(int argc, char **argv)
             if (w5100)
                 tf_puts(1, " + Uthernet II (W5100)");
         } else {
-            tf_puts(1, w5100 ? "Uthernet II (W5100)" : lss_name(type));
+            tf_puts(1, w5100 ? "Uthernet II (W5100)" : via ? "Mockingboard" : lss_name(type));
             if (softsp)
                 tf_puts(1, " (A2Pico softSP)");
         }
@@ -235,6 +245,15 @@ int main(int argc, char **argv)
             tf_puts(1, " RCR=");
             tf_hex8u(1, (unsigned char)rcr);
             tf_nl(1);
+        }
+        if (verbose && via) {
+            /* A2-1250: the two halves of the signature, named. The address
+             * is the card's own T1L-L, the register TIMER_PRB_MB echoes. */
+            tf_puts(1, "via      slot ");
+            tf_u32(1, slot);
+            tf_puts(1, "  6522 T1L-L ");
+            hex16(1, 0xC006u + (slot << 8));
+            tf_puts(1, " echo A5/5A, IER bit 7\n");
         }
     }
     (void)CLRROM;                       /* any $CFFF access (even a read)

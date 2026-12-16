@@ -409,7 +409,13 @@ static int respond(struct client *c, int code, int direct, unsigned long now)
             n = httpd_guest_render(tail, tn, (unsigned long)be, bytes,
                                    bl > HTTPD_GUEST_TAIL, body, HTTPD_OUT_MAX - 128);
         } else {
-            snapshot(&s, !strcmp(r.path, "/status"));
+            /* A2-1250: / and /status are the same page (httpd_index) and must
+             * show the same tmpfs and guestbook numbers. This call used to be
+             * snapshot(&s, !strcmp(r.path, "/status")), so on the physical //e
+             * GET / printed "tmpfs 0 dirs, 0" and an empty guestbook line
+             * while GET /status was right. Only /metrics keeps the cheaper
+             * snapshot, which is why the parameter still exists. */
+            snapshot(&s, 1);
             n = httpd_index(&s, body, HTTPD_OUT_MAX - 128);
         }
         if (n <= 0 || n >= HTTPD_OUT_MAX - 128)
