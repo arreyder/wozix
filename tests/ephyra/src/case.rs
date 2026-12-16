@@ -13332,3 +13332,149 @@ fn mutate_abh(c: &AbhCase, g: &mut Source) -> AbhCase {
 pub fn abh_gen() -> impl ephyra::Gen<Value = AbhCase> {
     gen_abh.with_shrink(shrink_abh).with_mutate(mutate_abh).boxed()
 }
+
+// ---- a2boot_c010_release slice (A2-1347, ROCK-69) ----
+
+/// Upper bound on cases per `AcrCase` (witness bundle needs 10 scenarios).
+pub const ACR_MAX_INPUTS: usize = 12;
+
+/// One a2boot_c010_release scenario. `kind` selects:
+///   0 main.c pre-clear order flags (a=b=0)
+///   1 sim.c stale fixture flags (a=b=0)
+///   2 test-a2boot.sh assertion flags (a=b=0)
+///   3 stage-2 BSS alias/ceiling flags (a=b=0)
+///   4 image builder stamp flags (a=b=0)
+///   5 patch 0031 reader flags (a=b=0)
+///   6 uname render simulation (a variant-idx 0..=7)
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcrInput {
+    pub kind: u8,
+    pub a: u8,
+    pub b: u8,
+    pub c: u8,
+    pub d: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcrCase {
+    pub inputs: Vec<AcrInput>,
+}
+
+impl AcrCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= ACR_MAX_INPUTS
+            && self.inputs.iter().all(|i| {
+                match i.kind {
+                    0..=5 => i.a == 0 && i.b == 0 && i.c == 0 && i.d == 0,
+                    6 => i.a <= 7 && i.b == 0 && i.c == 0 && i.d == 0,
+                    _ => false,
+                }
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 5
+    }
+}
+
+fn acr_input(g: &mut Source) -> AcrInput {
+    let kind = g.int(0u8..=6);
+    let a = if kind == 6 { g.int(0u8..=7) } else { 0 };
+    AcrInput { kind, a, b: 0, c: 0, d: 0 }
+}
+
+fn acr_witness_inputs() -> Vec<AcrInput> {
+    let raw: [(u8, u8, u8, u8, u8); 10] = [
+        (0, 0, 0, 0, 0),
+        (6, 0, 0, 0, 0),
+        (6, 3, 0, 0, 0),
+        (6, 4, 0, 0, 0),
+        (1, 0, 0, 0, 0),
+        (2, 0, 0, 0, 0),
+        (3, 0, 0, 0, 0),
+        (4, 0, 0, 0, 0),
+        (5, 0, 0, 0, 0),
+        (6, 6, 0, 0, 0),
+    ];
+    raw.iter().map(|&(kind, a, b, c, d)| AcrInput { kind, a, b, c, d }).collect()
+}
+
+fn gen_acr(g: &mut Source) -> AcrCase {
+    let mut inputs: Vec<AcrInput> = Vec::new();
+    match g.int(0u32..5) {
+        0 => inputs = acr_witness_inputs(),
+        1 => {
+            for (kind, a) in [(0u8, 0u8), (6, 7), (6, 1), (1, 0), (2, 0), (3, 0), (4, 0), (5, 0)] {
+                inputs.push(AcrInput { kind, a, b: 0, c: 0, d: 0 });
+            }
+        }
+        2 => {
+            inputs = vec![
+                AcrInput { kind: 6, a: 5, b: 0, c: 0, d: 0 },
+                AcrInput { kind: 6, a: 2, b: 0, c: 0, d: 0 },
+                AcrInput { kind: 6, a: 0, b: 0, c: 0, d: 0 },
+                AcrInput { kind: 0, a: 0, b: 0, c: 0, d: 0 },
+                AcrInput { kind: 5, a: 0, b: 0, c: 0, d: 0 },
+            ];
+        }
+        3 => {
+            let n = g.int(2usize..=ACR_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(acr_input(g));
+            }
+        }
+        _ => inputs.push(acr_input(g)),
+    }
+    inputs.truncate(ACR_MAX_INPUTS);
+    AcrCase { inputs }
+}
+
+fn shrink_acr(c: &AcrCase, visitor: &mut dyn FnMut(AcrCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: AcrCase, visitor: &mut dyn FnMut(AcrCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(AcrCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        for field in 0..4usize {
+            let mut v = c.clone();
+            let old = v.inputs[i].clone();
+            let pulled = match field {
+                0 if old.a != 0 => { v.inputs[i].a = 0; true }
+                1 if old.b != 0 => { v.inputs[i].b = 0; true }
+                2 if old.c != 0 => { v.inputs[i].c = 0; true }
+                3 if old.d != 0 => { v.inputs[i].d = 0; true }
+                _ => false,
+            };
+            if pulled {
+                try_visit(v, visitor)?;
+            }
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_acr(c: &AcrCase, g: &mut Source) -> AcrCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = acr_input(g);
+    } else if m.inputs.len() < ACR_MAX_INPUTS {
+        m.inputs.push(acr_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the a2boot_c010_release slice, shrinker/mutator attached.
+pub fn acr_gen() -> impl ephyra::Gen<Value = AcrCase> {
+    gen_acr.with_shrink(shrink_acr).with_mutate(mutate_acr).boxed()
+}

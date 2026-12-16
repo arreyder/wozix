@@ -51,7 +51,7 @@ CARGO_BUILD_JOBS=6 cargo run -- perfreplay <perfcase.json> [--mutate] # two iden
 CARGO_BUILD_JOBS=6 cargo run -- tinycase <tinycase.json> [--mutate]  # #6 tinyfmt {"v":i32,"h":u16} (A2-1100)
 CARGO_BUILD_JOBS=6 cargo run -- tinyreplay <tinycase.json> [--mutate] # two identical tinyfmt runs or exit 1
 CARGO_BUILD_JOBS=6 cargo run -- campaign [--cases 150] [--smoke] [--seeds 0xA21100,0xA21101] [--out PATH]
-    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 63 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276), rc_conf_parse (A2-1278), httpd_core_parse (A2-1280), telnet_iac_proto (A2-1283), pwdb_pwhash (A2-1285), spflash_core (A2-1300), inetd_telnet_text (A2-1302), bye_unit_handoff (A2-1306), idle_t1_rearm (A2-1309), a2bench_boot (A2-1305), bye_root_handoff (A2-1313), ssc_hold_tx_dirty (A2-1316), a2benchctl_wire (A2-1310), a2boot_auto_select (A2-1325), ksock_udp_reply (A2-1323), ksock_udp_mailbox (A2-1327), a2boot_c010_uname (A2-1331), msh_line_edit (A2-1332), userdb_core (A2-1339), spflash_direct_root (A2-1344), a2bench_by_handoff (A2-1345)
+    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 64 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276), rc_conf_parse (A2-1278), httpd_core_parse (A2-1280), telnet_iac_proto (A2-1283), pwdb_pwhash (A2-1285), spflash_core (A2-1300), inetd_telnet_text (A2-1302), bye_unit_handoff (A2-1306), idle_t1_rearm (A2-1309), a2bench_boot (A2-1305), bye_root_handoff (A2-1313), ssc_hold_tx_dirty (A2-1316), a2benchctl_wire (A2-1310), a2boot_auto_select (A2-1325), ksock_udp_reply (A2-1323), ksock_udp_mailbox (A2-1327), a2boot_c010_uname (A2-1331), msh_line_edit (A2-1332), userdb_core (A2-1339), spflash_direct_root (A2-1344), a2bench_by_handoff (A2-1345), a2boot_c010_release (A2-1347)
 CARGO_BUILD_JOBS=6 cargo run -- guestcov [--slice copy|bank1] [--cases 24] [--out PATH]  # A2-1135 generator comparison
 tests/ephyra/scripts/run-campaign.sh [--cases 150] [--out PATH]  # same, under the 4 GiB cap
 ```
@@ -1191,6 +1191,44 @@ untouched. Run it under `ulimit -v 4194304`.
   `GuardUdpDrop`, `RangeDropLow`, `CheckerInvertFail`,
   `CheckerWrongUnit`, `HeaderDocWrong`).
 
+## A2-1347 slice (`a2boot_c010_release`)
+
+- **`a2boot_c010_release` (`src/a2boot_c010_release.rs`,
+  ROCK-69)**: the A2-1335 + A2-1341 `a2boot` pre-clear and
+  build-stamp contracts, exercised HOST-side by source
+  analysis and simulation over SHA-256-pinned temp copies
+  (`$A2_A2BOOT_C010_TREE`, sibling `a2-1341` default):
+  `os/maux/a2boot/main.c` (`480fcc00…`), `a2boot.h`
+  (`d33c8e86…`), `stage2.ld` (`91ce9fa2…`),
+  `os/maux/a2boot/test/sim.c` (`f34af4f7…`),
+  `scripts/test-a2boot.sh` (`7e61a28f…`),
+  `scripts/build-direct-workstation-image.sh`
+  (`e6045be8…`), and
+  `third_party/patches/maux/0031-A2-1335-uname-release-stamp.patch`
+  (`7d40b368…`; the brief's `workloads/patches/maux/` path
+  does not exist in a2-1341). Checks pin the `$C010`
+  pre-clear after `show_menu()` and before `countdown()`
+  (fresh press still enters `menu()`), the `sim.c --stale`
+  latch fixture and `$C010` handler, both `test-a2boot.sh`
+  assertions, the 64 B `cmdline` alias into `BI_CMDLINE`
+  keeping `__bss_end <= $2F00`, the builder's
+  `<40-hex-sha> <UTC>` stamp into `/etc/wozix-release`, and
+  patch 0031's bounded (127 B) reader: exact 61-byte shape,
+  UTC punctuation/range validation, `1.0+g<sha8>+<HHMM>`
+  rendering, and `1.0` fallback on missing/empty/malformed
+  input. Signatures are `acr:preclear-missing`/
+  `acr:preclear-order`/`acr:sim-stale`/`acr:test-assert`/
+  `acr:bss-alias`/`acr:builder-write`/`acr:builder-sha`/
+  `acr:patch-bound`/`acr:patch-shape`/`acr:patch-range`/
+  `acr:patch-truncation`/`acr:patch-fallback`/
+  `acr:uname-render`/`acr:pin`; twelve mutations kill
+  (`PreclearMissing`, `PreclearAfterCountdown`,
+  `StaleFixtureDrop`, `SimC010NoStrobeClear`,
+  `TestAssertInvert`, `BssAliasRemove`,
+  `BuilderWriteWrongPath`, `BuilderShaRegex39`,
+  `PatchBound255`, `PatchShape60`, `PatchBuildverDrop`,
+  `PatchMonthRange99`).
+
 ## Pin index (artifact SHA-256 prefix -> owning slices)
 
 Shared DUT artifacts pinned by more than one slice. Update this
@@ -1223,3 +1261,10 @@ table in the same commit whenever a slice's pin constants change;
 | `a2bench.h` `9112d059` | `a2bench_boot` (52), `a2bench_by_handoff` (63) |
 | `check-a2bench.py` `9fcee92e` | `a2bench_by_handoff` (63) |
 | `bench.c` `5abae397` | `a2bench_boot` (52), `a2bench_by_handoff` (63) |
+| `a2boot/main.c` `480fcc00` | `a2boot_c010_release` (64) |
+| `a2boot/test/sim.c` `f34af4f7` | `a2boot_c010_release` (64) |
+| `test-a2boot.sh` `7e61a28f` | `a2boot_c010_release` (64) |
+| `build-direct-workstation-image.sh` `e6045be8` | `a2boot_c010_release` (64) |
+| `0031-A2-1335-uname-release-stamp.patch` `7d40b368` | `a2boot_c010_release` (64) |
+| `stage2.ld` `91ce9fa2` | `a2boot_c010_release` (64) |
+| `a2boot.h` `d33c8e86` | `a2boot_c010_release` (64) |
