@@ -1108,7 +1108,9 @@ untouched. Run it under `ulimit -v 4194304`.
 
 Shared DUT artifacts pinned by more than one slice. Update this
 table in the same commit whenever a slice's pin constants change;
-`scripts/fold-rock-slice.py` does not maintain it automatically.
+`scripts/fold-rock-slice.py` does not maintain it automatically
+(fold runs print `pin hint:` rows for missing slice constants and
+`--pin <slice>` verifies the table afterwards).
 
 | Artifact (short SHA-256) | Owning slices |
 |---|---|

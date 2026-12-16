@@ -27,14 +27,22 @@ deterministically:
   slice that documents itself as a `- **`<slice>`**` bullet inside
   an existing section (A2-1331), that bullet block; inserted
   before an existing `## Pin index` so the pin table stays last;
+* pin-index coherence (A2-1346): every `*_SHA`/`*_SHA256` constant
+  in the folded `src/<slice>.rs` must be represented by its 8-hex
+  prefix in the target `## Pin index`; each missing entry prints a
+  ready-to-paste `pin hint:` row (reusing the source README row
+  when one exists and renumbering it to the folded slice index).
+  The standalone `--pin <slice>` mode re-checks a folded slice
+  after the rows are added and exits 2 while any prefix is missing;
 * an honest fold trailer recording target base SHA, source
   commit SHA, and the renumbered slice index in this tree.
 
 Usage:
     fold-rock-slice.py --src-commit <sha> --slice <name>
                        [--repo <path>] [--dry-run | --apply]
+    fold-rock-slice.py --pin <name> [--repo <path>]
 
-With neither flag the script is a dry run. It never commits;
+With neither fold flag the script is a dry run. It never commits;
 print the emitted message where your commit needs it.
 """
 import argparse
@@ -136,6 +144,125 @@ def sub_one(text, pattern, repl, where):
     if len(hits) != 1:
         raise FoldError("count anchor %r not unique (%d hits) in %s" % (pattern[:50], len(hits), where))
     return re.sub(pattern, repl, text, count=1)
+
+
+HEX_PIN_RE = re.compile(r'"([0-9a-f]{40,64})"')
+SHA_CONST_RE = re.compile(r"(?m)^\s*(?:pub\s+)?const\s+([A-Za-z0-9_]*_SHA(?:256)?)\b")
+
+
+def initializer_end(text, start):
+    """Return the index just past the `;` ending a const initializer at `start`."""
+    i, depth, in_str = start, 0, False
+    while i < len(text):
+        c = text[i]
+        if in_str:
+            if c == "\\":
+                i += 2
+                continue
+            if c == '"':
+                in_str = False
+        elif c == '"':
+            in_str = True
+        elif c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth = max(0, depth - 1)
+        elif c == ";" and depth == 0:
+            return i + 1
+        i += 1
+    return len(text)
+
+
+def sha_constants(text):
+    """[(const_name, 8-hex prefix)] for every *_SHA/*_SHA256 constant.
+
+    Handles `&str` values and array initializers (A2-1331 `ACU_SHA:
+    [&str; 4]`); only hex literals inside the initializer are
+    reported and duplicate (name, prefix) pairs collapse.
+    """
+    out, seen = [], set()
+    for m in SHA_CONST_RE.finditer(text):
+        eq = text.find("=", m.end())
+        if eq == -1:
+            continue
+        seg = text[eq:initializer_end(text, eq)]
+        for h in HEX_PIN_RE.findall(seg):
+            pair = (m.group(1), h[:8])
+            if pair not in seen:
+                seen.add(pair)
+                out.append(pair)
+    return out
+
+
+def pin_index_section(readme):
+    """Text of the `## Pin index ...` section (up to the next `## `)."""
+    m = re.search(r"(?m)^## Pin index[^\n]*\n", readme)
+    if not m:
+        return ""
+    rest = readme[m.end():]
+    nxt = re.search(r"(?m)^## ", rest)
+    return rest[:nxt.start()] if nxt else rest
+
+
+def missing_pins(readme, constants):
+    """[(name, prefix)] whose prefix is absent from the README pin index."""
+    section = pin_index_section(readme)
+    return [(n, p) for n, p in constants if p not in section]
+
+
+def pin_rows(readme):
+    """prefix8 -> first verbatim pin table row carrying that prefix."""
+    rows = {}
+    for line in pin_index_section(readme).splitlines():
+        if not line.startswith("|"):
+            continue
+        for p in re.findall(r"`([0-9a-f]{8})`", line):
+            rows.setdefault(p, line)
+    return rows
+
+
+def pin_hint_rows(src_readme, missing, slice_name, count):
+    """Ready-to-paste `## Pin index` rows for the missing constants.
+
+    Reuses the source commit's own pin row when one exists, updating
+    the folded slice's index and appending its ownership when the
+    source row does not list it yet.
+    """
+    src_rows = pin_rows(src_readme or "")
+    hints = []
+    for name, prefix in missing:
+        row = src_rows.get(prefix)
+        if not row:
+            hints.append("(no source pin row for %s `%s`; add one manually)" % (name, prefix))
+            continue
+        row = re.sub(r"(`%s`)\s*\(\d+\)" % re.escape(slice_name),
+                     r"\1 (%d)" % count, row.strip())
+        if not re.search(r"`%s`\s*\(%d\)" % (re.escape(slice_name), count), row):
+            row = row.rstrip().rstrip("|").rstrip() + ", `%s` (%d) |" % (slice_name, count)
+        hints.append(row)
+    return hints
+
+
+def run_pin_check(ephyra, slice_name):
+    """Verify a folded slice's *_SHA constants against `## Pin index`."""
+    rel = "src/%s.rs" % slice_name
+    path = ephyra / rel
+    if not path.is_file():
+        raise FoldError("slice source not found: %s" % rel)
+    readme_path = ephyra / "README.md"
+    if not readme_path.is_file():
+        raise FoldError("missing README.md next to %s" % rel)
+    constants = sha_constants(path.read_text(encoding="utf-8"))
+    if not constants:
+        print("pin check: no *_SHA constants in %s" % rel)
+        return 0
+    missing = missing_pins(readme_path.read_text(encoding="utf-8"), constants)
+    for name, prefix in constants:
+        mark = "MISSING" if (name, prefix) in missing else "OK"
+        print("pin %s %s `%s`" % (mark, name, prefix))
+    print("pin check: slice=%s constants=%d represented=%d missing=%d"
+          % (slice_name, len(constants), len(constants) - len(missing), len(missing)))
+    return 2 if missing else 0
 
 
 def plan_fold(git_root, ephyra, src, slice_name):
@@ -322,8 +449,17 @@ def plan_fold(git_root, ephyra, src, slice_name):
     else:
         new_texts["README.md"] = readme.rstrip("\n") + "\n\n" + section + "\n"
 
+    # --- pin-index coherence (A2-1346): every *_SHA constant of the
+    # folded slice must appear in the target ## Pin index by its
+    # 8-hex prefix; missing entries are reported as pasteable hints.
+    pins = sha_constants(show(git_root, full_src, "%s/src/%s.rs" % (EPHYRA_PREFIX, slice_name)))
+    src_readme = show(git_root, full_src, "%s/README.md" % EPHYRA_PREFIX)
+    pin_missing = missing_pins(new_texts["README.md"], pins)
+
     return {"count": count, "full_src": full_src, "payloads": payloads, "texts": new_texts,
-            "has_slice_test": slice_test in set(listed)}
+            "has_slice_test": slice_test in set(listed),
+            "pins": pins, "pin_missing": pin_missing,
+            "pin_hints": pin_hint_rows(src_readme, pin_missing, slice_name, count + 1)}
 
 
 def trailer(base_sha, src_sha, slice_name, count):
@@ -337,8 +473,10 @@ def trailer(base_sha, src_sha, slice_name, count):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--src-commit", required=True, help="source slice commit (full or short SHA)")
-    ap.add_argument("--slice", required=True, help="slice name being folded, e.g. a2benchctl_wire")
+    ap.add_argument("--src-commit", help="source slice commit (full or short SHA); required for a fold")
+    ap.add_argument("--slice", help="slice name being folded, e.g. a2benchctl_wire")
+    ap.add_argument("--pin", metavar="SLICE",
+                    help="check mode: verify every *_SHA constant in src/SLICE.rs appears in the README ## Pin index")
     ap.add_argument("--repo", default=None, help="worktree root or tests/ephyra dir (default: this script's tree)")
     ap.add_argument("--dry-run", action="store_true", help="plan only, write nothing (default)")
     ap.add_argument("--apply", action="store_true", help="write payloads and wiring into --repo")
@@ -346,6 +484,12 @@ def main(argv=None):
     apply = args.apply and not args.dry_run
     try:
         git_root, ephyra = resolve_ephyra(args.repo)
+        if args.pin:
+            if args.src_commit or args.slice or args.apply or args.dry_run:
+                raise FoldError("--pin is a standalone check; do not combine it with fold arguments")
+            return run_pin_check(ephyra, args.pin)
+        if not args.src_commit or not args.slice:
+            raise FoldError("--src-commit and --slice are required for a fold; use --pin SLICE for the check")
         base_sha = git(git_root, "rev-parse", "HEAD").stdout.strip()
         if apply:
             dirty = git(git_root, "status", "--porcelain", "--", EPHYRA_PREFIX).stdout.strip()
@@ -368,6 +512,13 @@ def main(argv=None):
         print("--- fold commit message ---")
         print(msg, end="")
         print("--- end fold commit message ---")
+        if plan["pins"]:
+            print("pin check: %d *_SHA constant(s) in src/%s.rs, %d missing from ## Pin index"
+                  % (len(plan["pins"]), args.slice, len(plan["pin_missing"])))
+        else:
+            print("pin check: no *_SHA constants in src/%s.rs" % args.slice)
+        for hint in plan["pin_hints"]:
+            print("pin hint: %s" % hint)
         if apply:
             for rel, data in plan["payloads"].items():
                 dest = git_root / rel

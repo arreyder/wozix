@@ -11,6 +11,7 @@ missing-anchor refusal.
 
 Run: python3 -I -B tests/ephyra/scripts/test-fold-rock-slice.py
 """
+import importlib.util
 import re
 import shutil
 import subprocess
@@ -49,6 +50,11 @@ def fold(repo, *extra, src=SRC, slice_name=SLICE):
     return run([sys.executable, "-I", "-B", str(SCRIPT),
                 "--src-commit", src, "--slice", slice_name,
                 "--repo", str(repo), *extra])
+
+
+def pin(repo, slice_name):
+    return run([sys.executable, "-I", "-B", str(SCRIPT),
+                "--pin", slice_name, "--repo", str(repo)])
 
 
 def main():
@@ -101,6 +107,27 @@ def main():
         paths = [l[3:] for l in st.splitlines() if l.strip()]
         check("only_ephyra_touched", bool(paths) and all(p.startswith("tests/ephyra/") for p in paths),
               str(paths[:5]))
+
+        # 3a-pin. pin-index coherence: the fold reports every missing
+        # *_SHA constant of the folded slice with a pasteable hint, the
+        # standalone --pin check fails while the rows are missing, and
+        # it passes once the hinted rows are added (A2-1346).
+        check("pin_check_reported", "pin check: 2 *_SHA constant(s)" in r.stdout
+              and r.stdout.count("pin hint: ") == 2, r.stdout[-400:])
+        hint_rows = [l.split("pin hint: ", 1)[1] for l in r.stdout.splitlines()
+                     if l.startswith("pin hint: ")]
+        r = pin(wt, SLICE)
+        check("pin_missing_rc2", r.returncode == 2 and "pin MISSING ABW_TOOL_SHA256" in r.stdout
+              and "missing=2" in r.stdout, "rc=%s %s" % (r.returncode, r.stdout[-300:]))
+        prefixes = [re.search(r"`([0-9a-f]{8})`", h).group(1) for h in hint_rows]
+        rows = "\n".join("| `art%d` `%s` | `a2benchctl_wire` (55) |" % (i, p)
+                         for i, p in enumerate(prefixes))
+        rd = located() / "README.md"
+        rd.write_text(rd.read_text(encoding="utf-8") + "\n## Pin index\n\n" + rows + "\n",
+                      encoding="utf-8")
+        r = pin(wt, SLICE)
+        check("pin_complete_rc0", r.returncode == 0 and "missing=0" in r.stdout
+              and r.stdout.count("pin OK ") == 2, "rc=%s %s" % (r.returncode, r.stdout[-300:]))
 
         # reset temp tree to base for the in-file-test control
         run(["git", "checkout", "--", "."], cwd=wt)
@@ -156,6 +183,9 @@ def main():
         check("nonadd_import_pair", "    KumCase, kum_gen,\n" in camp)
         check("nonadd_count_55", "const SLICES: [(&str, SliceFn); 55]" in camp
               and '("ksock_udp_mailbox", run_kum_slice)' in camp)
+        check("nonadd_pin_embedded_rows", "pin check: 6 *_SHA constant(s)" in r.stdout
+              and "2 missing from ## Pin index" in r.stdout
+              and "(no source pin row for SOCK_INC_SHA `bdb02176`" in r.stdout, r.stdout[-500:])
 
         # negative: a tampered context line must refuse, not mis-apply.
         run(["git", "checkout", "--", "."], cwd=wt)
@@ -236,6 +266,47 @@ def main():
         r = fold(wt, "--dry-run")
         check("missing_anchor_refused", r.returncode != 0 and "missing anchor" in r.stderr
               and "Traceback" not in r.stderr, "rc=%s %s" % (r.returncode, r.stderr[-200:]))
+
+        # 6. --pin is standalone and refuses fold arguments or unknown slices.
+        r = run([sys.executable, "-I", "-B", str(SCRIPT), "--pin", SLICE,
+                 "--src-commit", SRC, "--repo", str(wt)])
+        check("pin_fold_args_refused", r.returncode == 2 and "standalone" in r.stderr
+              and "Traceback" not in r.stderr, "rc=%s %s" % (r.returncode, r.stderr[-200:]))
+        r = pin(wt, "no_such_slice")
+        check("pin_unknown_slice_refused", r.returncode == 2 and "not found" in r.stderr
+              and "Traceback" not in r.stderr, "rc=%s %s" % (r.returncode, r.stderr[-200:]))
+
+        # 7. direct helper units: constant extraction shapes and hint rows.
+        spec = importlib.util.spec_from_file_location("fold_rock_slice", SCRIPT)
+        helper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helper)
+        abw = run(["git", "show", "%s:tests/ephyra/src/a2benchctl_wire.rs" % SRC]).stdout
+        check("unit_sha_constants_multiline",
+              helper.sha_constants(abw) == [("ABW_TOOL_SHA256", "93f15081"),
+                                            ("ABW_TEST_SHA256", "a8a2cf3f")],
+              repr(helper.sha_constants(abw)))
+        acu = run(["git", "show", "%s:tests/ephyra/src/a2boot_c010_uname.rs" % ACU_SRC]).stdout
+        check("unit_sha_constants_array",
+              helper.sha_constants(acu) == [("MAIN_C_SHA", "ad30b98e"),
+                                            ("UNAME_S_SHA", "08bbc148"),
+                                            ("ACU_SHA", "0a1b2c3d"),
+                                            ("ACU_SHA", "fedcba98"),
+                                            ("ACU_SHA", "00112233")],
+              repr(helper.sha_constants(acu)))
+        src_readme = run(["git", "show", "%s:tests/ephyra/README.md" % NONADD_SRC]).stdout
+        hints = helper.pin_hint_rows(src_readme, [("KSOCK_H_SHA", "5731c938"),
+                                                  ("KSOCKT_SHA", "05101d2e")],
+                                     "ksock_udp_mailbox", 55)
+        check("unit_pin_hint_renumber",
+              hints[0] == "| `ksock.h` `5731c938` | `ksock_udp_mailbox` (55) |", repr(hints[0]))
+        check("unit_pin_hint_no_source_row",
+              hints[1] == "(no source pin row for KSOCKT_SHA `05101d2e`; add one manually)",
+              repr(hints[1]))
+        hints = helper.pin_hint_rows(src_readme, [("MAIN_C_SHA", "ad30b98e")],
+                                     "ksock_udp_mailbox", 55)
+        check("unit_pin_hint_owner_append",
+              hints[0] == ("| `main.c` `ad30b98e` | `a2boot_auto_select` (56), "
+                           "`ksock_udp_mailbox` (55) |"), repr(hints[0]))
     finally:
         if wt.exists():
             run(["git", "worktree", "remove", "--force", str(wt)])
