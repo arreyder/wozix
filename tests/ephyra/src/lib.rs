@@ -53,3 +53,4 @@ pub mod zx02;
 pub mod inetd_conf_parse;
 pub mod rc_conf_parse;
 pub mod httpd_core_parse;
+pub mod telnet_iac_proto;

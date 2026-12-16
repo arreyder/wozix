@@ -51,7 +51,7 @@ CARGO_BUILD_JOBS=6 cargo run -- perfreplay <perfcase.json> [--mutate] # two iden
 CARGO_BUILD_JOBS=6 cargo run -- tinycase <tinycase.json> [--mutate]  # #6 tinyfmt {"v":i32,"h":u16} (A2-1100)
 CARGO_BUILD_JOBS=6 cargo run -- tinyreplay <tinycase.json> [--mutate] # two identical tinyfmt runs or exit 1
 CARGO_BUILD_JOBS=6 cargo run -- campaign [--cases 150] [--smoke] [--seeds 0xA21100,0xA21101] [--out PATH]
-    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 45 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276), rc_conf_parse (A2-1278), httpd_core_parse (A2-1280)
+    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 46 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276), rc_conf_parse (A2-1278), httpd_core_parse (A2-1280), telnet_iac_proto (A2-1283)
 CARGO_BUILD_JOBS=6 cargo run -- guestcov [--slice copy|bank1] [--cases 24] [--out PATH]  # A2-1135 generator comparison
 tests/ephyra/scripts/run-campaign.sh [--cases 150] [--out PATH]  # same, under the 4 GiB cap
 ```
@@ -749,3 +749,20 @@ untouched. Run it under `ulimit -v 4194304`.
   `TypeDefault`, `PutuTen`, `PutuPush`, `RouteDot`, `RouteRoot`,
   `IndexUnit`, `TmpfsUnit`, `WozixError`, `MetricsTick`, `CiBound`,
   `PathLead`, `HeaderPost`).
+
+## A2-1283 slice (`telnet_iac_proto`)
+
+- **`telnet_iac_proto` (`src/telnet_iac_proto.rs`, ROCK-46)**: the
+  production Telnet IAC state machines (`apps/maux/telnetd_iac.h`
+  server and `apps/maux/telnet_iac.h` client, read-only a2-1263
+  `7b7e9ff`, both SHA-256-pinned) driven against independent Rust
+  models over a hex op protocol. Pins `IAC IAC` escaping, 3-byte
+  option negotiation (once-only server `WILL`, client `remote_echo`,
+  silent `WONT`/`DONT`), subnegotiation skipping incl. escaped
+  `IAC IAC` and unterminated streams, `CR NUL`/`CR LF`/bare-`CR`
+  handling (differing per side), `BRK`/`IP` -> Ctrl-C, chunk-boundary
+  invariance, outbound escaping, `td_initial`, escape keys, and
+  `telnet_parse_target` bounds. Ten mutations kill (`SgaOnce`,
+  `ServerWill`, `ClientWillDont`, `ClientEchoFlag`, `ServerCr`,
+  `ClientCr`, `ServerSbSe`, `ClientEscapeFf`, `TdEscapeLf`,
+  `TargetPort`).

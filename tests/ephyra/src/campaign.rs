@@ -42,6 +42,7 @@ use crate::case::{
     IcpCase, icp_gen,
     RcpCase, rcp_gen,
     HcpCase, HcpOp, hcp_gen,
+    TipCase, TipInput, tip_gen,
 };
 use crate::guest::{self, CaptureSummary};
 use crate::ticket::FailureRecord;
@@ -1911,6 +1912,7 @@ find_arms! {
     "getty_service_irq" => gia_gen(), GiaCase, crate::getty_service_irq::run_gia_clean;
     "rc_conf_parse" => rcp_gen(), RcpCase, crate::rc_conf_parse::run_rcp_clean;
     "httpd_core_parse" => hcp_gen(), HcpCase, crate::httpd_core_parse::run_hcp_clean;
+    "telnet_iac_proto" => tip_gen(), TipCase, crate::telnet_iac_proto::run_tip_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4669,7 +4671,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 45] = [
+const SLICES: [(&str, SliceFn); 46] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4715,6 +4717,7 @@ const SLICES: [(&str, SliceFn); 45] = [
     ("cb_pool_geom", run_cb_slice),
     ("rc_conf_parse", run_rcp_slice),
     ("httpd_core_parse", run_hcp_slice),
+    ("telnet_iac_proto", run_tip_slice),
 ];
 
 // Keep CardState referenced for coverage consumers of copy cases.
@@ -4904,5 +4907,65 @@ fn run_hcp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("httpd_core_parse", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_tip_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<TipCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_telnet_iac_proto", seed, budget), tip_gen(), |case: TipCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            if case.inputs.iter().any(|i| i.kind == 0) { a.coverage.insert("server_stream".into()); }
+            if case.inputs.iter().any(|i| i.kind == 1) { a.coverage.insert("client_stream".into()); }
+            if case.inputs.iter().any(|i| i.kind == 2) { a.coverage.insert("escape".into()); }
+            if case.inputs.iter().any(|i| i.kind == 3) { a.coverage.insert("escape_key".into()); }
+            if case.inputs.iter().any(|i| i.kind == 4) { a.coverage.insert("parse_target".into()); }
+            if case.inputs.iter().any(|i| i.kind == 5) { a.coverage.insert("random_server".into()); }
+            if case.inputs.iter().any(|i| i.kind == 6) { a.coverage.insert("random_client".into()); }
+            if case.inputs.iter().any(|i| i.kind == 7) { a.coverage.insert("chunk_invariance".into()); }
+            if case.inputs.iter().any(|i| i.kind == 0 && i.a == 0) { a.coverage.insert("server_do".into()); }
+            if case.inputs.iter().any(|i| i.kind == 1 && i.a == 0) { a.coverage.insert("client_will".into()); }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::telnet_iac_proto::run_tip(&case, crate::telnet_iac_proto::TipMut::Clean) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::telnet_iac_proto::tip_witness_case());
+    let modes = crate::telnet_iac_proto::TIP_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::telnet_iac_proto::run_tip(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::telnet_iac_proto::run_tip(c, crate::telnet_iac_proto::TipMut::Clean),
+            crate::telnet_iac_proto::run_tip(c, crate::telnet_iac_proto::TipMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("telnet_iac_proto", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 

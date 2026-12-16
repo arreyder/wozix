@@ -10095,3 +10095,152 @@ fn mutate_hcp(c: &HcpCase, g: &mut Source) -> HcpCase {
 pub fn hcp_gen() -> impl ephyra::Gen<Value = HcpCase> {
     gen_hcp.with_shrink(shrink_hcp).with_mutate(mutate_hcp).boxed()
 }
+
+// ---- telnet_iac_proto slice (A2-1283) ----
+
+/// Upper bound on cases per `TipCase` (witness bundle needs 9 scenarios).
+pub const TIP_MAX_INPUTS: usize = 10;
+
+/// One telnet IAC scenario. `kind` selects:
+///   0 server stream (a pattern 0..15)  1 client stream (a pattern 0..15)
+///   2 server escape (a byte-table idx 0..7, b telnet_mode 0..1)
+///   3 client escape-key (a byte-table idx 0..9, b esc 0..1)
+///   4 parse_target (a pattern 0..11, b cap-idx 0..5)
+///   5 random server stream (b/c/d seed)  6 random client stream (b/c/d seed)
+///   7 chunk invariance (a pattern 0..15, b chunk 1..7; even=server, odd=client)
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TipInput {
+    pub kind: u8,
+    pub a: u8,
+    pub b: u8,
+    pub c: u8,
+    pub d: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TipCase {
+    pub inputs: Vec<TipInput>,
+}
+
+impl TipCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= TIP_MAX_INPUTS
+            && self.inputs.iter().all(|i| {
+                match i.kind {
+                    0 | 1 => i.a <= 15 && i.b == 0 && i.c == 0 && i.d == 0,
+                    2 => i.a <= 7 && i.b <= 1 && i.c == 0 && i.d == 0,
+                    3 => i.a <= 9 && i.b <= 1 && i.c == 0 && i.d == 0,
+                    4 => i.a <= 11 && i.b <= 5 && i.c == 0 && i.d == 0,
+                    5 | 6 => i.a == 0,
+                    7 => i.a <= 15 && (1..=7).contains(&i.b) && i.c == 0 && i.d == 0,
+                    _ => false,
+                }
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 5
+    }
+}
+
+fn tip_input(g: &mut Source) -> TipInput {
+    let kind = g.int(0u8..=7);
+    match kind {
+        0 | 1 => TipInput { kind, a: g.int(0u8..=15), b: 0, c: 0, d: 0 },
+        2 => TipInput { kind, a: g.int(0u8..=7), b: g.int(0u8..=1), c: 0, d: 0 },
+        3 => TipInput { kind, a: g.int(0u8..=9), b: g.int(0u8..=1), c: 0, d: 0 },
+        4 => TipInput { kind, a: g.int(0u8..=11), b: g.int(0u8..=5), c: 0, d: 0 },
+        7 => TipInput { kind, a: g.int(0u8..=15), b: g.int(1u8..=7), c: 0, d: 0 },
+        _ => TipInput { kind, a: 0, b: g.int(0u8..=255), c: g.int(0u8..=255), d: g.int(0u8..=255) },
+    }
+}
+
+fn gen_tip(g: &mut Source) -> TipCase {
+    let mut inputs: Vec<TipInput> = Vec::new();
+    match g.int(0u32..5) {
+        0 => {
+            // Mutation witness bundle (one tripwire per mutation).
+            for (kind, a, b, c, d) in [(0u8, 0u8, 0u8, 0u8, 0u8), (0, 1, 0, 0, 0), (1, 0, 0, 0, 0), (0, 4, 0, 0, 0), (1, 2, 0, 0, 0), (0, 3, 0, 0, 0), (2, 0, 1, 0, 0), (2, 1, 1, 0, 0), (4, 0, 5, 0, 0)] {
+                inputs.push(TipInput { kind, a, b, c, d });
+            }
+        }
+        1 => {
+            for (kind, a, b, c, d) in [(0u8, 2u8, 0u8, 0u8, 0u8), (1, 1, 0, 0, 0), (1, 2, 0, 0, 0), (2, 1, 1, 0, 0), (3, 0, 1, 0, 0), (4, 0, 5, 0, 0), (7, 1, 3, 0, 0), (5, 0, 7, 3, 9)] {
+                inputs.push(TipInput { kind, a, b, c, d });
+            }
+        }
+        2 => {
+            inputs = vec![
+                TipInput { kind: 0, a: 5, b: 0, c: 0, d: 0 },
+                TipInput { kind: 1, a: 3, b: 0, c: 0, d: 0 },
+                TipInput { kind: 2, a: 0, b: 0, c: 0, d: 0 },
+                TipInput { kind: 3, a: 2, b: 0, c: 0, d: 0 },
+                TipInput { kind: 4, a: 4, b: 5, c: 0, d: 0 },
+                TipInput { kind: 6, a: 0, b: 11, c: 5, d: 2 },
+                TipInput { kind: 7, a: 4, b: 2, c: 0, d: 0 },
+                TipInput { kind: 7, a: 3, b: 1, c: 0, d: 0 },
+            ];
+        }
+        3 => {
+            let n = g.int(2usize..=TIP_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(tip_input(g));
+            }
+        }
+        _ => {
+            inputs.push(tip_input(g));
+        }
+    }
+    inputs.truncate(TIP_MAX_INPUTS);
+    TipCase { inputs }
+}
+
+fn shrink_tip(c: &TipCase, visitor: &mut dyn FnMut(TipCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: TipCase, visitor: &mut dyn FnMut(TipCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(TipCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        for field in 0..4usize {
+            let mut v = c.clone();
+            let old = v.inputs[i].clone();
+            let pulled = match field {
+                0 if old.a != 0 => { v.inputs[i].a = 0; true }
+                1 if old.b != 0 && old.kind != 7 => { v.inputs[i].b = 0; true }
+                2 if old.c != 0 => { v.inputs[i].c = 0; true }
+                3 if old.d != 0 => { v.inputs[i].d = 0; true }
+                _ => false,
+            };
+            if pulled {
+                try_visit(v, visitor)?;
+            }
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_tip(c: &TipCase, g: &mut Source) -> TipCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = tip_input(g);
+    } else if m.inputs.len() < TIP_MAX_INPUTS {
+        m.inputs.push(tip_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the telnet_iac_proto slice, shrinker/mutator attached.
+pub fn tip_gen() -> impl ephyra::Gen<Value = TipCase> {
+    gen_tip.with_shrink(shrink_tip).with_mutate(mutate_tip).boxed()
+}
