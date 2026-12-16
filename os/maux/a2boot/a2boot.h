@@ -32,7 +32,7 @@ typedef unsigned long u32;
 #define BI_BAUDCODE   21    /* 6551 baud code for BI_BAUD */
 #define BI_BAUD       22    /* u32 */
 #define BI_SLOTS      26    /* 8 bytes, BIS_* per slot 0..7 */
-#define BI_KERNEL     34    /* 0 = /boot/maux, 1 = /boot/maux.old */
+#define BI_KERNEL     34    /* 0 = /boot/maux, 1 = /boot/maux.old, 2 = /boot/wozix128 */
 #define BI_BADBANK    35    /* BIH_MEMOK clear: 0 main, n+1 = aux bank n */
 #define BI_CMDLINE    36    /* NUL-terminated, BI_CMDMAX with the NUL */
 #define BI_CMDMAX     64
@@ -113,10 +113,15 @@ typedef unsigned long u32;
 #define A2K_TMPFS_NONE 0xFF /* no tmpfs: no real bank number, no P1 index */
 /* The placement itself: the VFS is the top bank, the tmpfs two below it
  * (or none below A2K_TMPFS_BANKS), and the main segments park in banks-2.
- * Keep these the only copy of the arithmetic. */
+ * With ONE aux bank the parking bank is aux bank 0 -- the bank the
+ * 80-column text page ($0400-$07FF) also lives in -- so a one-bank image
+ * parks above it: the page a2boot keeps writing while loading must not
+ * land on parked kernel bytes (A2-1218).  Keep these the only copy of the
+ * arithmetic. */
 #define A2K_VFS_BANK(banks)   ((u8)((banks) - 1))
 #define A2K_TMPFS_BANK(banks) ((banks) >= A2K_TMPFS_BANKS ? (u8)((banks) - 3) : A2K_TMPFS_NONE)
-#define A2K_PARK_BANK(banks)  ((u8)((banks) - 2))
+#define A2K_PARK_BANK(banks)  ((u8)((banks) == 1 ? 0 : (banks) - 2))
+#define A2K_STAGE_LO(banks)   ((u16)((banks) == 1 ? 0x0800 : 0x0200))
 #define A2K_AUX_VFS     1   /* version 3 aux bank byte: the VFS */
 #define A2K_AUX_TMPFS   2   /* version 3 aux bank byte: the tmpfs */
 #define A2K_MAXSEG    12    /* 9 used by the direct image; headroom */
@@ -130,8 +135,6 @@ typedef unsigned long u32;
 #define A2K_LC_LO     0xD000    /* Apple bank 1 window ($C08B) */
 #define A2K_LC_HI     0xE000
 #define A2K_HI        0xC000
-
-#define A2K_STAGE_LO  0x0200    /* the parking bank holds $0200-$BFFF */
 
 /* Where a2boot leaves the list of moves for the page-1 stub. */
 #define MOVES_ADDR    0x0180

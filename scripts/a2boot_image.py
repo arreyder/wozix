@@ -7,7 +7,8 @@ stage 1 is given the sectors it occupies, so replacing that file means
 installing again (this script's `install`).
 
   a2boot_image.py build --a2minix BIN --stage1 F --stage2 F --out IMG
-                        --kernel F [--old F] [--cmdline TEXT] [--zones N]
+                        --kernel F [--old F] [--wozix128 F] [--cmdline TEXT]
+                        [--zones N]
   a2boot_image.py install --stage1 F --image IMG
   a2boot_image.py kernel --out F --entry ADDR SEGMENT...
       SEGMENT is main:ADDR:FILE, auxN:ADDR:FILE, top1/top2:ADDR:FILE
@@ -191,6 +192,8 @@ def build(a):
     minix('put', a.out, a.kernel, '/boot/maux', '--mode', '0644')
     if a.old:
         minix('put', a.out, a.old, '/boot/maux.old', '--mode', '0644')
+    if a.wozix128:      # P6.10: the stock-128K image, selected on one bank
+        minix('put', a.out, a.wozix128, '/boot/wozix128', '--mode', '0644')
     if a.cmdline is not None:
         with tempfile.NamedTemporaryFile('w', delete=False) as t:
             t.write(a.cmdline + '\n')
@@ -210,6 +213,7 @@ def main():
     for name in ('--a2minix', '--stage1', '--stage2', '--out', '--kernel'):
         b.add_argument(name, required=True)
     b.add_argument('--old')
+    b.add_argument('--wozix128')
     b.add_argument('--cmdline')
     b.add_argument('--zones', type=int, default=1024)
     b.add_argument('--inodes', type=int, default=128)

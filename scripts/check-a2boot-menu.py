@@ -3,7 +3,8 @@
 harness os/maux/a2boot/test/sim.c (a2emu65 cannot type).
 
 usage: check-a2boot-menu.py SIM FAKESP WORKDIR   (volumes in WORKDIR, built by
-scripts/test-a2boot.sh: full.hdv, cmdline.hdv, noold.hdv, badk.hdv, small.hdv)
+scripts/test-a2boot.sh: full.hdv, cmdline.hdv, optout.hdv, noold.hdv, badk.hdv,
+small.hdv, w128.hdv)
 """
 import os
 import re
@@ -143,6 +144,30 @@ st, bi, sc = run('full.hdv', '--banks', '3', '--on', DOWN, '1',
 check('RAM 192 KiB aux (3 banks)' in sc and '4 banks' in sc and
       bi[9] == 3 and not handed_over(st, bi),
       '3 banks: refused with the count it needs', sc)
+
+# P6.10: a universal card's one-bank default is /boot/wozix128 when the
+# volume carries it; the 2 choice and RamWorks machines are not diverted.
+W128_TEXT = 'WOZ128 STUB RUNNING'
+st, bi, sc = run('w128.hdv', '--banks', '1', '--until', W128_TEXT)
+check(handed_over(st, bi) and bi[34] == 2 and W128_TEXT in sc,
+      'one aux bank: the default boots /boot/wozix128', sc)
+st, bi, sc = run('w128.hdv', '--banks', '1', '--on', DOWN, '1', '--until', W128_TEXT)
+check(handed_over(st, bi) and bi[34] == 2 and W128_TEXT in sc,
+      'one aux bank: 1 is the default, same kernel', sc)
+st, bi, sc = run('w128.hdv', '--banks', '1', '--on', DOWN, '2', '--until', '4 banks')
+check('loading /boot/maux.old... 4 banks' in sc and W128_TEXT not in sc and
+      bi[:4] != b'A2BI', 'one aux bank: 2 still asks for /boot/maux.old', sc)
+st, bi, sc = run('full.hdv', '--banks', '1', '--until', '4 banks')
+check('loading /boot/maux... 4 banks' in sc and W128_TEXT not in sc and
+      bi[:4] != b'A2BI',
+      'one aux bank without the file: falls back to /boot/maux', sc)
+st, bi, sc = run('w128.hdv', '--banks', '4', '--until', OK_TEXT)
+check(handed_over(st, bi) and bi[34] == 0 and OK_TEXT in sc,
+      'four banks: the default stays /boot/maux', sc)
+st, bi, sc = run('full.hdv', '--banks', '4', '--until', OK_TEXT)
+check(handed_over(st, bi) and bi[34] == 0 and OK_TEXT in sc,
+      'four banks without the file: unchanged', sc)
+
 st, bi, sc = run('full.hdv', '--nmos', '--until', 'needs a 65C02')
 check('maux needs a 65C02' in sc, 'an NMOS 6502 is told', sc)
 

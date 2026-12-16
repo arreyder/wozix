@@ -44,6 +44,27 @@ u8 mx_open(const char *path, struct mxfile *f, u8 *meta);
 /* Sector n of a file, into buf. */
 u8 mx_sector(const struct mxfile *f, u16 n, u8 *buf, u8 *meta);
 
+/* ---- kernel selection (P6.10) -------------------------------------------
+ * A universal card carries both kernels: /boot/wozix128 is the stock
+ * 128 KB enhanced //e image (ONE auxiliary bank, literal segments) and
+ * /boot/maux the RamWorks machines (four banks and up).  The countdown's
+ * default entry (the 1 key and Return) boots /boot/maux, except on a
+ * one-bank machine where a present /boot/wozix128 takes it; the explicit
+ * 2 (/boot/maux.old) choice is never diverted. */
+#define A2B_MAUX      0     /* /boot/maux */
+#define A2B_OLD       1     /* /boot/maux.old */
+#define A2B_WOZIX128  2     /* /boot/wozix128 */
+#define A2B_WOZIX128_PATH "/boot/wozix128"
+
+/* The kernel to boot: `which` is A2B_MAUX or A2B_OLD, `banks` the machine's
+ * 64 KiB aux banks and `wozix128` whether the volume carries the slim image. */
+static inline u8 a2b_select(u8 banks, u8 which, u8 wozix128)
+{
+    if (!which && banks == 1 && wozix128)
+        return A2B_WOZIX128;
+    return which;
+}
+
 /* ---- kernel images ------------------------------------------------------ */
 
 /* Copy len bytes at src (main) into aux bank at dst. bank $FF instead

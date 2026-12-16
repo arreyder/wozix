@@ -48,6 +48,8 @@ done:
 text:
 #ifdef OLD
         .asciz  "MAUX STUB (old) RUNNING"
+#elif defined(WOZ128)
+        .asciz  "WOZ128 STUB RUNNING"
 #else
         .asciz  "MAUX STUB RUNNING"
 #endif

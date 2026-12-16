@@ -5,7 +5,7 @@ Boots a Minix v2 volume on a SmartPort card with no ProDOS.
 | stage | where | size limit | what it does |
 |---|---|---|---|
 | 1 | boot block, run at `$0801` | 512 B | loads stage 2 by SmartPort `READ` |
-| 2 | file `/boot/a2boot`, run at `$0C00` | 8 KiB | machine check, menu, loads a kernel |
+| 2 | file `/boot/a2boot`, run at `$0C00` | 8.5 KiB | machine check, menu, loads a kernel |
 
 Needs a 65C02 (stage 2 says so on a 6502) and auxiliary memory. **The
 operational floor is 7 RamWorks banks (448 KiB)** — the VFS + the idle
@@ -18,6 +18,8 @@ swapping (A2-1122).
 
     scripts/build-a2boot-image.sh [--out FILE] [--cmdline "cols=40 quiet"]
     scripts/a2boot_image.py install --stage1 stage1.bin --image VOLUME
+    scripts/a2boot_image.py build --a2minix BIN --stage1 S1 --stage2 S2 \
+        --out IMG --kernel MAUX [--old OLD] [--wozix128 SLIM] [--cmdline TEXT]
 
 Stage 1 holds the sector numbers of `/boot/a2boot` (up to three runs).
 **Replacing that file means running `install` again.** Kernels can be
@@ -27,8 +29,9 @@ replaced freely.
 
 | file | use |
 |---|---|
-| `/boot/maux` | default kernel |
+| `/boot/maux` | default kernel (four RamWorks banks and up) |
 | `/boot/maux.old` | the other choice |
+| `/boot/wozix128` | optional: the stock 128 KB enhanced //e image (P6.10) |
 | `/boot/cmdline` | optional: one line of default boot options |
 
 Options: `single`, `quiet`, `verbose`, `console=crt|serial`,
@@ -42,11 +45,18 @@ initialization in direct maux, which also leaves its keyboard unreadable.
 
 ## Keys
 
-Countdown (3 s): `1` or Return boots `maux`, `2` boots `maux.old`, any other
-key opens the menu. `6` selects the Slot 6 Disk II ROM from the countdown or
-menu. Menu: `1`, `2`, `6`, `o` (edit options; Return keeps, Esc drops),
-`r` (reboot). The Disk II transfer restores main memory, motherboard ROM,
-slot ROM, text page 1 and a clean stack before jumping to `$C600`.
+Countdown (3 s): `1` or Return boots the default, `2` boots `maux.old`, any
+other key opens the menu. `6` selects the Slot 6 Disk II ROM from the
+countdown or menu. Menu: `1`, `2`, `6`, `o` (edit options; Return keeps, Esc
+drops), `r` (reboot). The Disk II transfer restores main memory, motherboard
+ROM, slot ROM, text page 1 and a clean stack before jumping to `$C600`.
+
+**The default is machine-aware (P6.10).** One card can carry both kernels: on
+a stock 128 KB enhanced //e (**one** auxiliary bank) the `1`/Return default
+boots `/boot/wozix128` when that file is there and falls back to `/boot/maux`
+when it is not; from four banks (256 KiB) up the default is `/boot/maux` as
+before. The explicit `2` choice is never diverted. `BI_KERNEL` reports which
+was booted: 0 `maux`, 1 `maux.old`, 2 `wozix128`.
 
 ## Kernel image ("A2K1")
 
@@ -55,10 +65,19 @@ Sector 0: `A2K1`, version 1, segment count 1–8, u16 entry; from offset 16,
 2 reserved. Segment data follows from sector 1, each padded to 512 bytes.
 `a2boot_image.py kernel --out K --entry 0x2000 main:0x2000:FILE aux1:0x4000:FILE`
 
-- Main segments: anywhere in `$0800-$BFFF`; together at most 47.5 KiB.
+- Main segments: anywhere in `$0800-$BFFF`; together at most 47.5 KiB
+  (46 KiB on a one-bank machine -- see below).
 - Aux segments: `$0200-$BFFF`; not in the highest bank (main segments are
   parked there until the jump).
 - File size: at most 7 + 256 KiB (one indirect block).
+
+Main segments are staged in the parking bank and moved into place just before
+the jump. That bank is `banks-2`; on a **one-bank** machine it is aux bank 0,
+and a literal (version 1/2) image parks from `$0800` so the loader's own
+80-column text page (`$0400-$07FF`) is left alone (A2-1218). A version-3
+image, whose VFS and tmpfs are placed top-relative, needs four banks; a
+version 1/2 image boots one bank (P6.10), which is how `/boot/wozix128` runs
+on a stock 128 KB enhanced //e.
 
 ## State at the kernel's entry
 
@@ -113,13 +132,13 @@ as stage 1 does. No ProDOS, no SmartPort: the sectors are read by the code here.
 |---|---|---|
 | `floppy/boot0.s` | track 0, physical sector 0, `$0800` | **249 of 256 B** (7 free): the whole GCR 6-and-2 decoder (the decode table built the way the ROM builds it, address and data fields, the 4-and-4 and 6-and-2 checksums, the two-bit pieces put back), and the reading of boot1; `rdsec` and `nib` are what boot1 calls |
 | `floppy/boot1.s` | physical sectors 2 and 4, `$0900` | **280 of 512 B** (232 free): the load of stage 2 a sector at a time, the stepper seek, the retries, the error message, the check of stage 2's mark, the boot info and the entry |
-| stage 2 | the rest, 8,150 B now (of 8,192) | 32 pages: track 0 physical sectors 6 8 10 12 14 1 3 5 7 9 11 13 15, then tracks 1 and 2 in the order 0 2 4 6 8 10 12 14 1 3 5 7 9 11 13 15 |
+| stage 2 | the rest, 8,682 B now (of 8,704) | 34 pages: track 0 physical sectors 6 8 10 12 14 1 3 5 7 9 11 13 15, then tracks 1 and 2 in the order 0 2 4 6 8 10 12 14 1 3 5 7 9 11 13 15 |
 
 Every sector wanted is two sectors after the last, not the next: the decoder is still
 busy after a data field when the next address field goes by, so a sector read straight after
 another waits a turn of the disk (about 210 ms). Measured in the harness on a 27-page stage 2: 0.99 s
-in this order, 6.03 s in the order of the sectors. The whole of stage 2 (32 pages) takes 1.32 s
-(1,349,342 cycles); `scripts/a2floppy.py plan N` prints where the pages are. Unused sectors are
+in this order, 6.03 s in the order of the sectors. The whole of stage 2 was 32 pages when that was measured: 1.32 s
+(1,349,342 cycles); it is 34 pages now. `scripts/a2floppy.py plan N` prints where the pages are. Unused sectors are
 zero.
 
 **Reading.** `rdsec` looks for D5 AA 96, checks the address field's four 4-and-4 values against
@@ -133,7 +152,7 @@ Disk II ROM's: 28 cycles from one nibble to the next, and one comes every 32.
 
 **Seeking** is a half-track at a time: the next phase on, 12 ms, the old one off, 12 ms
 (`seek` in `boot1.s`; two half-tracks a track). The ROM leaves the head on track 0, so that is
-where boot1 starts; stage 2 at 8,150 B ends on track 2, and the head stays there with the motor on.
+where boot1 starts; stage 2 at 8,682 B ends on track 2, and the head stays there with the motor on.
 
 **Boot info at the handoff** (`$0300`, which stage 2 completes): BI_SLOT 6, BI_UNIT 1 (drive 1),
 BI_SP_ENTRY, BI_BLK_ENTRY and BI_FS_START all 0, X = `$60`. A zero SmartPort entry is how stage 2
@@ -141,7 +160,7 @@ knows it was loaded from a Disk II: it says so (`Disk II boot: slot 6 drive 1`) 
 stops. It has no reader for a file system on a floppy yet; this is the loader, not the volume.
 
 **Limits.** 16-sector (P6) Disk II formats only, drive 1, the 35-track 140 KB medium; stage 2 is
-at most 32 pages. boot0 and boot1 run on a plain 6502 (the CPU check is stage 2's). Not verified on
+at most 34 pages (8,704 B). boot0 and boot1 run on a plain 6502 (the CPU check is stage 2's). Not verified on
 a real drive: the sector timing and the stepper delays are those of the ROM and of DOS 3.3's, but the
 only Disk II here is `sim.c --disk2`, a model with nibble timing, a one-shot data latch and a
 four-phase stepper. `scripts/test-a2boot-floppy.sh` builds the floppy twice, checks that its nibbles

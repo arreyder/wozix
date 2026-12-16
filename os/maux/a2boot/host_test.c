@@ -393,6 +393,135 @@ static void test_top_load(void)
     volume_len = save_len;
 }
 
+/* ---- P6.10: the universal card's kernel selection ----------------------
+ * The countdown's default entry (the 1 key and Return) boots /boot/maux,
+ * except on a one-bank machine whose volume carries /boot/wozix128; the
+ * explicit 2 (/boot/maux.old) choice is never diverted. */
+static int present(const char *path)
+{
+    struct mxfile f;
+    u8 meta[512];
+
+    return !mx_open(path, &f, meta) && (f.mode & 0xF000) == 0x8000;
+}
+
+static void test_select(const u8 *w128, long w128_len)
+{
+    u8 meta[512];
+    u8 *save = volume;
+    long save_len = volume_len;
+
+    CHECK(mx_mount(meta) == MX_OK, "select: mount");
+    CHECK(present("/boot/maux"), "select: /boot/maux is a regular file");
+    CHECK(present("/boot") == 0, "select: a directory is not");
+    CHECK(present(A2B_WOZIX128_PATH) == 0, "select: no /boot/wozix128");
+    CHECK(a2b_select(1, A2B_MAUX, 0) == A2B_MAUX,
+          "one bank, absent: /boot/maux");
+    CHECK(a2b_select(1, A2B_OLD, 0) == A2B_OLD,
+          "one bank, absent: 2 boots maux.old");
+    CHECK(a2b_select(4, A2B_MAUX, 0) == A2B_MAUX, "four banks: /boot/maux");
+
+    volume = (u8 *)w128;
+    volume_len = w128_len;
+    CHECK(mx_mount(meta) == MX_OK, "select: w128 mount");
+    CHECK(present(A2B_WOZIX128_PATH), "select: /boot/wozix128 present");
+    CHECK(a2b_select(1, A2B_MAUX, 1) == A2B_WOZIX128,
+          "one bank, present: /boot/wozix128");
+    CHECK(a2b_select(1, A2B_OLD, 1) == A2B_OLD,
+          "one bank: the 2 choice is never diverted");
+    CHECK(a2b_select(4, A2B_MAUX, 1) == A2B_MAUX &&
+          a2b_select(8, A2B_MAUX, 1) == A2B_MAUX &&
+          a2b_select(64, A2B_MAUX, 1) == A2B_MAUX &&
+          a2b_select(128, A2B_MAUX, 1) == A2B_MAUX,
+          "four banks and up: /boot/maux");
+    CHECK(a2b_select(4, A2B_OLD, 1) == A2B_OLD &&
+          a2b_select(64, A2B_OLD, 1) == A2B_OLD,
+          "four banks and up: 2 boots maux.old");
+    volume = save;
+    volume_len = save_len;
+}
+
+/* A literal (version 1/2) image boots one aux bank: it parks in aux bank 0
+ * from $0800, above the 80-column text page a2boot keeps writing. */
+static void test_one_bank(void)
+{
+    u8 h[512];
+    struct mxfile f;
+    struct a2k_move moves[A2K_MAXSEG + 1];
+    u8 data[512], meta[512];
+    u8 *save = volume;
+    long save_len = volume_len;
+    u16 entry = 0;
+    unsigned i;
+
+    CHECK(A2K_PARK_BANK(1) == 0 && A2K_STAGE_LO(1) == 0x0800,
+          "one bank: park bank 0 at $0800");
+    CHECK(A2K_PARK_BANK(4) == 2 && A2K_STAGE_LO(4) == 0x0200,
+          "four banks: park bank 2 at $0200");
+    CHECK(A2K_PARK_BANK(128) == 126 && A2K_STAGE_LO(128) == 0x0200,
+          "128 banks unchanged");
+
+    /* version 2, main and LC bank 1: a kernel this loader can place on 1 */
+    memset(h, 0, sizeof h);
+    memcpy(h, "A2K1", 4);
+    h[4] = 2;
+    h[5] = 2;
+    put16(h + 6, 0x2000);
+    h[16] = A2K_MAIN;
+    put16(h + 16 + 2, 0x2000);
+    put16(h + 16 + 4, 0x100);
+    h[24] = A2K_LC1;
+    put16(h + 24 + 2, 0xD000);
+    put16(h + 24 + 4, 0x100);
+    CHECK(a2k_check(h, 1, 200, 1) == MX_OK, "one bank: main + LC bank 1");
+    CHECK(a2k_check(h, 1, 200, 0) == MX_EBADK, "one bank: LC needs the probe");
+    CHECK(a2k_check(h, 4, 200, 1) == MX_OK, "four banks: the same image");
+    h[4] = 3;
+    CHECK(a2k_check(h, 1, 200, 1) == MX_EBADK, "one bank: version 3 needs four");
+    h[4] = 2;
+    h[24] = A2K_AUX;
+    h[25] = 0;
+    put16(h + 24 + 2, 0x4000);
+    put16(h + 24 + 4, 0x100);
+    CHECK(a2k_check(h, 1, 200, 1) == MX_EBADK, "one bank: no aux segment");
+    CHECK(a2k_check(h, 2, 200, 1) == MX_EBADK &&
+          a2k_check(h, 3, 200, 1) == MX_EBADK,
+          "two and three banks still refuse a literal image");
+    CHECK(a2k_check(h, 0, 200, 1) == MX_EBADK, "no aux memory: refused");
+
+    /* loading it: parked at $0800 of aux bank 0, nothing below touched */
+    memset(h, 0, sizeof h);
+    memcpy(h, "A2K1", 4);
+    h[4] = 1;
+    h[5] = 1;
+    put16(h + 6, 0x2000);
+    h[16] = A2K_MAIN;
+    put16(h + 16 + 2, 0x2000);
+    put16(h + 16 + 4, 0x100);
+    volume = calloc(4, 512);
+    volume_len = 4 * 512;
+    memcpy(volume + 1024, h, 512);
+    for (i = 0; i < 512; i++)
+        volume[1536 + i] = (u8)i;
+    f.mode = 0x8000;                    /* S_IFREG */
+    f.sectors = 2;
+    f.last = 256;
+    memset(f.zone, 0, sizeof f.zone);
+    f.zone[0] = 1;
+    memset(aux, 0xEE, sizeof aux);
+    CHECK(a2k_load(&f, 1, &entry, moves, data, meta, 0) == MX_OK,
+          "one-bank load");
+    CHECK(entry == 0x2000, "entry %04X", entry);
+    CHECK(moves[0].src == 0x0800 && moves[0].dst == 0x2000 &&
+          moves[0].len == 0x100 && !moves[1].len, "one move from $0800");
+    CHECK(aux[0][0x0800] == 0x00 && aux[0][0x08FF] == 0xFF,
+          "the segment is parked at $0800");
+    CHECK(aux[0][0x0700] == 0xEE && aux[0][0x0400] == 0xEE &&
+          aux[0][0x0200] == 0xEE, "the text page and below stay clear");
+    volume = save;
+    volume_len = save_len;
+}
+
 static void test_load(const u8 *stub)
 {
     struct mxfile f;
@@ -429,19 +558,22 @@ static void test_load(const u8 *stub)
 
 int main(int argc, char **argv)
 {
-    u8 *stub, *old;
-    long stub_len, old_len;
+    u8 *stub, *old, *w128;
+    long stub_len, old_len, w128_len;
 
-    if (argc != 4)
+    if (argc != 5)
         return 2;
     volume = slurp(argv[1], &volume_len);
     stub = slurp(argv[2], &stub_len);
     old = slurp(argv[3], &old_len);
+    w128 = slurp(argv[4], &w128_len);
     test_options();
     test_minix(stub, stub_len, old, old_len);
     test_check();
     test_banks();
     test_top_load();
+    test_select(w128, w128_len);
+    test_one_bank();
     test_load(stub);
     printf("a2boot core: %s (%d checks, %d failed)\n",
            fails ? "FAIL" : "PASS", checks, fails);

@@ -206,7 +206,9 @@ static u8 has_aux(void)
  * missing bank ends up holding a lower bank's number. Restores every byte. */
 static u8 count_banks(void)
 {
-    static u8 saved[128];
+    /* Staging in DATA_BUF (dead until the cmdline read); saves 128 B of
+     * Stage-2 BSS (A2-1155). C accesses stay in the main-RAM view. */
+    u8 *saved = DATA_BUF;
     u8 b, n = 0;
 
     b = 128;
@@ -315,10 +317,13 @@ static void frame(void)
 
 /* ---- the kernel --------------------------------------------------------- */
 
-static const char *const paths[2] = { "/boot/maux", "/boot/maux.old" };
+static const char *const paths[3] = {
+    "/boot/maux", "/boot/maux.old", A2B_WOZIX128_PATH
+};
 static struct bootopts opts;
 static char cmdline[BI_CMDMAX];
 static struct mxfile file;
+static u8 wozix;                /* /boot/wozix128 is on the card (P6.10) */
 
 static void read_cmdline(void)
 {
@@ -357,13 +362,14 @@ static void boot(u8 which)
     u8 e, i;
     const u8 *baud = (const u8 *)&opts.baud;     /* little-endian */
 
-    if (BI[BI_BANKS] < A2K_MIN_BANKS) {
-        print("4 banks\n");
-        return;
-    }
+    which = a2b_select(BI[BI_BANKS], which, wozix);
     print("loading ");
     print(paths[which]);
     print("... ");
+    if (which != A2B_WOZIX128 && BI[BI_BANKS] < A2K_MIN_BANKS) {
+        print("4 banks\n");
+        return;
+    }
     e = mx_open(paths[which], &file, META_BUF);
     if (!e)
         e = a2k_load(&file, BI[BI_BANKS], &entry,
@@ -413,7 +419,9 @@ static void show_menu(void)
 /* Edit the options line in place. Return accepts, Esc leaves it. */
 static void edit_cmdline(void)
 {
-    static char old[BI_CMDMAX];
+    /* Esc-restore copy in DATA_BUF (dead in the menu loop); saves 64 B of
+     * Stage-2 BSS (A2-1155). */
+    char *old = (char *)DATA_BUF;
     u8 n = 0, i;
 
     for (i = 0; i < BI_CMDMAX; i++)
@@ -584,6 +592,11 @@ int main(void)
     BI[BI_BADBANK] = bad == 255 ? 0 : bad;
     BI[BI_HW] = hw;
     BI[BI_BANKS] = banks;
+    /* P6.10: one aux bank prefers the slim image at boot (boot() asks). */
+    if (BI[BI_BANKS] == 1 &&
+        !mx_open(A2B_WOZIX128_PATH, &file, META_BUF) &&
+        (file.mode & 0xF000) == 0x8000)
+        wozix = 1;
 
     print("slots:");
     BI[BI_SLOTS] = BIS_EMPTY;

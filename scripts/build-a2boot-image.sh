@@ -30,7 +30,7 @@ done
 
 B="$ROOT/build/a2boot"
 mkdir -p "$B" "$(dirname "$OUT")"
-make -s -j"$(stage_jobs)" "$B/stage1.bin" "$B/stage2.bin" "$B/stub.bin" "$B/stub-old.bin"
+make -s -j"$(stage_jobs)" "$B/stage1.bin" "$B/stage2.bin" "$B/stub.bin" "$B/stub-old.bin" "$B/stub-woz.bin"
 go build -o "$ROOT/build/tools/a2minix" ./cmd/a2minix
 
 # the stubs, padded to 12 KiB so the file needs an indirect block
@@ -38,7 +38,7 @@ python3 -I - "$B" <<'PY'
 import sys
 b = sys.argv[1]
 pad = bytes((i * 7 + 3) & 255 for i in range(12288))
-for name in ('stub', 'stub-old'):
+for name in ('stub', 'stub-old', 'stub-woz'):
     code = open('%s/%s.bin' % (b, name), 'rb').read()
     open('%s/%s.main' % (b, name), 'wb').write(code + pad[len(code):])
 open(b + '/aux.seg', 'wb').write(bytes((i * 5 + 1) & 255 for i in range(2048)))

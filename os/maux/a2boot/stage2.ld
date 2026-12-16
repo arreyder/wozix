@@ -25,6 +25,9 @@ SECTIONS {
 }
 __stack = 0x3000;
 __bss_end = ADDR(.bss) + SIZEOF(.bss);
-ASSERT(ADDR(.data) + SIZEOF(.data) <= 0x2D00, "a2boot stage 2 exceeds 8.5 KiB")
+/* The file cap is exact: 17 sectors * 512 = 8704 B = 8.5 KiB above the
+ * $0C00 image base (STAGE2_MAX), which a2boot_image.py also enforces.
+ * A2-1155 aligns this assert with that cap (was $2D00 = 8.25 KiB). */
+ASSERT(ADDR(.data) + SIZEOF(.data) <= 0x2E00, "a2boot stage 2 exceeds 8.5 KiB")
 ASSERT(__bss_end <= 0x2F00, "a2boot stage 2 leaves no room for its stack")
 OUTPUT_FORMAT { TRIM(ram) }

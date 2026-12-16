@@ -22,6 +22,14 @@ scripts/build-a2boot-image.sh --out "$W/full.hdv" >"$W/build.log" 2>&1 ||
     { cat "$W/build.log"; exit 1; }
 scripts/build-a2boot-image.sh --out "$W/again.hdv" >>"$W/build.log" 2>&1
 cmp "$W/full.hdv" "$W/again.hdv" || { echo "test-a2boot: volume not reproducible"; exit 1; }
+# P6.10: the stock-128K image (literal, main + LC bank 1 only) and a volume
+# that carries it, for the one-bank default selection.
+python3 -I -B scripts/a2boot_image.py kernel --out "$B/w128.a2k" --entry 0x2000 \
+    "main:0x2000:$B/stub-woz.main" "lcb1:0xD000:$B/lc1.seg" >>"$W/build.log"
+python3 -I -B scripts/a2boot_image.py build --a2minix "$ROOT/build/tools/a2minix" \
+    --stage1 "$B/stage1.bin" --stage2 "$B/stage2.bin" --out "$W/w128.hdv" \
+    --kernel "$B/stub.a2k" --old "$B/stub-old.a2k" --wozix128 "$B/w128.a2k" \
+    >>"$W/build.log"
 
 echo "== a2boot: sizes and instruction set =="
 s1=$(stat -c %s "$B/stage1.bin")
@@ -46,7 +54,7 @@ echo "  NMOS only"
 echo "== a2boot: core =="
 gcc -std=gnu99 -Wall -Wextra -Werror -DA2BOOT_HOST -I os/maux/a2boot \
     -o "$W/host_test" os/maux/a2boot/host_test.c os/maux/a2boot/core.c
-"$W/host_test" "$W/full.hdv" "$B/stub.a2k" "$B/stub-old.a2k"
+"$W/host_test" "$W/full.hdv" "$B/stub.a2k" "$B/stub-old.a2k" "$W/w128.hdv"
 
 echo "== a2boot: block 0 to the stub in a2emu65 =="
 timeout 600 python3 -I -B scripts/check-a2boot-emu.py "$W/full.hdv"

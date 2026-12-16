@@ -334,14 +334,16 @@ jump_kernel:
         ; A2-1108: publish the placement in main zero page -- $52 the live
         ; bulk bank, $53 the tmpfs ($FF = none, never 0: X=0 is COPYIN),
         ; $54 the VFS.  g_val is the
-        ; parking bank, banks-2; the VFS is the top bank (banks-1) and the
-        ; tmpfs banks-3 (A2K_TMPFS_BANKS and up).  The kernel's probe and
-        ; the VFS's page-1 windows read them; ALTZP is main until the
-        ; kernel sets it.
+        ; parking bank, banks-2 -- bank 0 on a one-bank machine, where the
+        ; VFS is the same bank 0 (P6.10); everywhere else the VFS is the
+        ; top bank (banks-1) and the tmpfs banks-3 (A2K_TMPFS_BANKS and
+        ; up).  The kernel's probe and the VFS's page-1 windows read them;
+        ; ALTZP is main until the kernel sets it.
         lda     g_val
+        beq     zp_one          ; one aux bank: the VFS is bank 0
         clc
         adc     #1              ; the VFS, banks-1
-        sta     $54
+zp_one: sta     $54
         sta     $52
         ldx     #$FF            ; A2K_TMPFS_NONE: never a P1 vector index
         cmp     #7              ; banks-3 >= 5, i.e. banks >= 8

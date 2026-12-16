@@ -17,12 +17,10 @@ static u8 word_is(const char *s, u8 n, const char *w)
     return !n && !*w;
 }
 
-/* Rates a 6551 on the SSC can make, by control-register code: the words and
- * the numbers they stand for. */
-static const char baud_words[] =
-    "115200\0" "50\0" "75\0" "109\0" "134\0" "150\0" "300\0" "600\0"
-    "1200\0" "1800\0" "2400\0" "3600\0" "4800\0" "7200\0" "9600\0"
-    "19200\0";
+/* Rates a 6551 on the SSC can make, by control-register code. The words
+ * are parsed numerically (A2-1155: drops the baud_words table so the
+ * 128K-image selection fits Stage-2); only the exact rates above are
+ * accepted, leading zeros rejected as before. */
 static const u32 bauds[16] = {
     115200UL, 50, 75, 109, 134, 150, 300, 600,
     1200, 1800, 2400, 3600, 4800, 7200, 9600, 19200
@@ -30,17 +28,22 @@ static const u32 bauds[16] = {
 
 static u8 set_baud(const char *s, u8 n, struct bootopts *o)
 {
-    const char *w = baud_words;
+    u32 v = 0;
     u8 i;
 
+    if (!n || (n > 1 && s[0] == '0'))
+        return 0;
+    for (; n; n--, s++) {
+        if ((u8)*s < '0' || (u8)*s > '9')
+            return 0;
+        v = v * 10 + (u32)((u8)*s - '0');
+    }
     for (i = 0; i < 16; i++) {
-        if (word_is(s, n, w)) {
-            o->baud = bauds[i];
+        if (bauds[i] == v) {
+            o->baud = v;
             o->baud_code = i;
             return 1;
         }
-        while (*w++)
-            ;
     }
     return 0;
 }
@@ -233,11 +236,18 @@ u8 a2k_check(const u8 *hdr, u8 banks, u16 sectors, u8 lc)
 {
     const u8 *s = hdr + A2K_SEGS;
     u16 entry = get16(hdr + 6), need = 1, parked = 0;
-    u8 n = hdr[5], inside = 0;
+    u16 lo = A2K_STAGE_LO(banks);            /* parking start, $0800 on one bank */
+    u8 n = hdr[5], inside = 0, park = A2K_PARK_BANK(banks);
 
     if (hdr[0] != 'A' || hdr[1] != '2' || hdr[2] != 'K' || hdr[3] != '1' ||
         hdr[4] < A2K_VERSION_1 || hdr[4] > A2K_VERSION ||
-        !n || n > A2K_MAXSEG || banks < A2K_MIN_BANKS)
+        !n || n > A2K_MAXSEG ||
+        /* A version-3 image places its VFS and tmpfs top-relative and
+         * needs four banks; a literal image (version 1/2) can boot one
+         * aux bank, which is how /boot/wozix128 runs on a stock 128 KB
+         * enhanced //e (P6.10). */
+        (hdr[4] >= A2K_VERSION ? banks < A2K_MIN_BANKS :
+                                 banks != 1 && banks < A2K_MIN_BANKS))
         return MX_EBADK;
     for (; n; n--, s += A2K_SEGSIZE) {
         u16 addr = get16(s + 2), len = get16(s + 4);
@@ -254,7 +264,7 @@ u8 a2k_check(const u8 *hdr, u8 banks, u16 sectors, u8 lc)
             return MX_EBADK;
         } else if (s[0] == A2K_MAIN) {
             if (addr < A2K_MAIN_LO ||
-                len > (u16)(A2K_HI - A2K_STAGE_LO - parked))
+                len > (u16)(A2K_HI - lo - parked))
                 return MX_EBADK;
             parked += len;
             if (entry >= addr && entry < (u16)(addr + len))
@@ -264,7 +274,7 @@ u8 a2k_check(const u8 *hdr, u8 banks, u16 sectors, u8 lc)
         } else if (s[0] != A2K_AUX ||
                    (hdr[4] >= A2K_VERSION ?
                         (u8)(s[1] - A2K_AUX_VFS) > 1 :
-                        s[1] >= A2K_PARK_BANK(banks))) {
+                        s[1] >= park)) {
             return MX_EBADK;
         }
         need += (len + 511) >> 9;
@@ -275,9 +285,9 @@ u8 a2k_check(const u8 *hdr, u8 banks, u16 sectors, u8 lc)
 u8 a2k_load(const struct mxfile *f, u8 banks, u16 *entry,
             struct a2k_move *moves, u8 *data, u8 *meta, u8 lc)
 {
-    static u8 head[A2K_SEGS + A2K_MAXSEG * A2K_SEGSIZE];
-    u16 sector = 1, park = A2K_STAGE_LO;
-    u8 i, e, n, m = 0;
+    static u8 head[A2K_MAXSEG * A2K_SEGSIZE];
+    u16 sector = 1, park = A2K_STAGE_LO(banks);
+    u8 i, e, n, m = 0, version;
 
     if ((f->mode & S_IFMT) != S_IFREG || !f->sectors)
         return MX_EBADK;
@@ -286,11 +296,13 @@ u8 a2k_load(const struct mxfile *f, u8 banks, u16 *entry,
         return e;
     if (a2k_check(data, banks, f->sectors, lc))
         return MX_EBADK;
+    *entry = get16(data + 6);
+    n = data[5];
+    version = data[4];
     for (i = 0; i < sizeof head; i++)
-        head[i] = data[i];
-    n = head[5];
+        head[i] = data[A2K_SEGS + i];
     for (i = 0; i < n; i++) {
-        const u8 *s = head + A2K_SEGS + i * A2K_SEGSIZE;
+        const u8 *s = head + i * A2K_SEGSIZE;
         u16 addr = get16(s + 2), left = get16(s + 4);
         u8 bank = s[1];
 
@@ -304,7 +316,7 @@ u8 a2k_load(const struct mxfile *f, u8 banks, u16 *entry,
             park += left;
         } else if (s[0] == A2K_LC1) {
             bank = 0xFF;            /* aux_copy latches $C08B */
-        } else if (head[4] >= A2K_VERSION) {
+        } else if (version >= A2K_VERSION) {
             /* Top-relative (A2-1108): 1 the VFS (the top bank, banks-1),
              * 2 the tmpfs (banks-3).  The tmpfs is the last segment, so a
              * card without room simply stops here. */
@@ -324,6 +336,5 @@ u8 a2k_load(const struct mxfile *f, u8 banks, u16 *entry,
         }
     }
     moves[m].len = 0;
-    *entry = get16(head + 6);
     return MX_OK;
 }
