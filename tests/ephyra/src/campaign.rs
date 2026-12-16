@@ -26,6 +26,7 @@ use crate::case::{
     WccCase, wcc_gen,
     HttpdCase, HttpdOp, httpd_gen, HGB_SNAP,
     DmfCase, DmfOp, dmf_gen,
+    FdCase, FdOp, fd_gen,
 };
 use crate::guest::{self, CaptureSummary};
 use crate::ticket::FailureRecord;
@@ -1879,6 +1880,7 @@ find_arms! {
     "waitcore_childcount" => wcc_gen(), WccCase, crate::waitcore::run_wcc_clean;
     "httpd_guestbook" => httpd_gen(), HttpdCase, crate::httpd_guestbook::run_httpd_clean;
     "dirty_mount_fsck" => dmf_gen(), DmfCase, crate::dmf::run_dmf_clean;
+    "fd_bitmap" => fd_gen(), FdCase, crate::fd_bitmap::run_fd_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -2683,6 +2685,99 @@ fn run_httpd_guestbook_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     finish("httpd_guestbook", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
+fn run_fd_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<FdCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_fd_bitmap", seed, budget), fd_gen(), |case: FdCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            let mut finds = 0u64;
+            let mut sets = 0u64;
+            let mut dups = 0u64;
+            for op in &case.ops {
+                match op {
+                    FdOp::Find { .. } => finds += 1,
+                    FdOp::Set { .. } => sets += 1,
+                    FdOp::Dup { .. } => dups += 1,
+                }
+            }
+            a.coverage.insert(format!("finds_{}", len_bucket(finds)));
+            a.coverage.insert(format!("sets_{}", len_bucket(sets)));
+            a.coverage.insert(format!("dups_{}", len_bucket(dups)));
+            if case.init_map.iter().any(|b| *b != 0) {
+                a.coverage.insert("planted_map".into());
+            }
+            if !case.init_cells.is_empty() {
+                a.coverage.insert("planted_cells".into());
+            }
+            match crate::fd_bitmap::run_fd(&case, crate::fd_bitmap::FdMut::Clean) {
+                Ok(r) => {
+                    if r.passed {
+                        a.passed += 1
+                    } else {
+                        a.failed += 1
+                    }
+                }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE {
+                s.push(case);
+            }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    // Guaranteed witness for the primary mutation: a new fd whose bitmap
+    // bit is never set makes the next allocation pick a busy slot.
+    stored.insert(
+        0,
+        FdCase {
+            init_map: vec![0; crate::case::FD_PIDS],
+            init_cells: vec![],
+            ops: vec![
+                FdOp::Set { fd: 5, pid: 1, val: 9 },
+                FdOp::Find { pid: 1 },
+            ],
+        },
+    );
+    let modes = [
+        crate::fd_bitmap::FdMut::NoSetBit,
+        crate::fd_bitmap::FdMut::NoCellWrite,
+        crate::fd_bitmap::FdMut::FindStart4,
+        crate::fd_bitmap::FdMut::SetZeroRet,
+    ];
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::fd_bitmap::run_fd(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::fd_bitmap::run_fd(c, crate::fd_bitmap::FdMut::Clean),
+            crate::fd_bitmap::run_fd(c, crate::fd_bitmap::FdMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("fd_bitmap", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
 fn run_dmf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     let budget = profile().cases(per_seed);
     let acc = Mutex::new(Acc::default());
@@ -3230,7 +3325,7 @@ fn run_campaign_with_force_inner(
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 29] = [
+const SLICES: [(&str, SliceFn); 30] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -3260,6 +3355,7 @@ const SLICES: [(&str, SliceFn); 29] = [
     ("waitcore_childcount", run_wcc_slice),
     ("httpd_guestbook", run_httpd_guestbook_slice),
     ("dirty_mount_fsck", run_dmf_slice),
+    ("fd_bitmap", run_fd_slice),
 ];
 
 // Keep CardState referenced for coverage consumers of copy cases.

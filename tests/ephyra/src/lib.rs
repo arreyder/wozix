@@ -36,4 +36,5 @@ pub mod vfs;
 pub mod waitcore;
 pub mod httpd_guestbook;
 pub mod dmf;
+pub mod fd_bitmap;
 pub mod zx02;

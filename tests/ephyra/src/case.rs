@@ -6646,3 +6646,266 @@ fn mutate_dmf(c: &DmfCase, g: &mut Source) -> DmfCase {
 pub fn dmf_gen() -> impl ephyra::Gen<Value = DmfCase> {
     gen_dmf.with_shrink(shrink_dmf).with_mutate(mutate_dmf).boxed()
 }
+
+// ---- fd_bitmap slice (A2-1232) ----
+
+/// Upper bound on scripted operations per case.
+pub const FD_MAX_OPS: usize = 20;
+/// The per-pid FD bitmap is one byte per pid (PCB_COUNT+1 = 49).
+pub const FD_PIDS: usize = 49;
+/// Planted FD_COLS cells (aux bank 0) per case.
+pub const FD_MAX_CELLS: usize = 16;
+
+/// One operation of an fd_bitmap script.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FdOp {
+    /// K_CURPID = pid, then PRC_FND_FR_FD (lowest free fd 3..7).
+    Find { pid: u8 },
+    /// PRC_SET_FDOBJ: fd object = val (nonzero opens, zero closes).
+    Set { fd: u8, pid: u8, val: u8 },
+    /// PRC_GET_FDOBJ(src) then PRC_SET_FDOBJ(dst): a dup2-style copy.
+    Dup { dfd: u8, dpid: u8, sfd: u8, spid: u8 },
+}
+
+/// A scripted FD-table session: a planted K_FD_BMAP, planted FD_COLS
+/// cells (which may be deliberately inconsistent with the bitmap), and
+/// the allocation/close/dup operations.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FdCase {
+    pub init_map: Vec<u8>,
+    /// (pid, fd, value) written into FD_COLS before the script runs.
+    pub init_cells: Vec<(u8, u8, u8)>,
+    pub ops: Vec<FdOp>,
+}
+
+impl FdCase {
+    pub fn in_support(&self) -> bool {
+        self.ops.len() <= FD_MAX_OPS
+            && self.init_map.len() == FD_PIDS
+            && self.init_cells.len() <= FD_MAX_CELLS
+            && self.init_cells.iter().all(|(pid, fd, _)| (*pid as usize) < FD_PIDS && *fd < 16)
+            && self.ops.iter().all(|op| match *op {
+                FdOp::Find { pid } => (pid as usize) < FD_PIDS,
+                FdOp::Set { fd, pid, .. } => (pid as usize) < FD_PIDS && fd < 16,
+                FdOp::Dup { dfd, dpid, sfd, spid } => {
+                    (dpid as usize) < FD_PIDS && (spid as usize) < FD_PIDS && dfd < 16 && sfd < 16
+                }
+            })
+    }
+    pub fn size(&self) -> u64 {
+        let mut w = self.init_cells.len() as u64 * 4;
+        w += self.init_map.iter().filter(|b| **b != 0).count() as u64 * 2;
+        for op in &self.ops {
+            w += match op {
+                FdOp::Find { .. } => 4,
+                FdOp::Set { .. } => 6,
+                FdOp::Dup { .. } => 8,
+            };
+        }
+        w
+    }
+}
+
+fn gen_fd_init(g: &mut Source, map: &mut [u8], cells: &mut Vec<(u8, u8, u8)>) {
+    match g.int(0u32..5) {
+        0 => {}
+        1 => {
+            // A random bitmap.
+            for b in map.iter_mut() {
+                *b = *g.pick(&[0u8, 0x03, 0x18, 0x38, 0xF8, 0xFF, 0x80, 0x88]);
+            }
+        }
+        2 => {
+            // Occupied cells with the bits never set (authority negative).
+            for _ in 0..g.int(1usize..4) {
+                cells.push((g.int(0u8..FD_PIDS as u8), g.int(3u8..8), *g.pick(&[7u8, 9, 0x80, 0xFF])));
+            }
+        }
+        3 => {
+            // Bits set with the cells empty (the completeness side).
+            for _ in 0..g.int(1usize..4) {
+                let pid = g.int(0u8..FD_PIDS as u8);
+                map[pid as usize] |= 1 << g.int(3u32..8);
+            }
+        }
+        _ => {
+            // Both plantings, possibly inconsistent.
+            for _ in 0..g.int(1usize..5) {
+                let pid = g.int(0u8..FD_PIDS as u8);
+                let fd = g.int(3u8..8);
+                if g.int(0u32..2) == 0 {
+                    map[pid as usize] |= 1 << fd;
+                }
+                cells.push((pid, fd, *g.pick(&[0u8, 1, 9, 0x80])));
+            }
+        }
+    }
+}
+
+fn gen_fdcase(g: &mut Source) -> FdCase {
+    let mut map = vec![0u8; FD_PIDS];
+    let mut cells: Vec<(u8, u8, u8)> = Vec::new();
+    let mut ops: Vec<FdOp> = Vec::new();
+    gen_fd_init(g, &mut map, &mut cells);
+    match g.int(0u32..7) {
+        0 => {
+            // Allocate, find, close, find, on several pids.
+            let pid = g.int(0u8..FD_PIDS as u8);
+            ops.push(FdOp::Find { pid });
+            ops.push(FdOp::Set { fd: *g.pick(&[3u8, 4, 5, 6, 7]), pid, val: *g.pick(&[1u8, 9, 0x80]) });
+            ops.push(FdOp::Find { pid });
+            ops.push(FdOp::Set { fd: 3, pid, val: 0 });
+            ops.push(FdOp::Find { pid });
+        }
+        1 => {
+            // Cross-pid isolation: the same fd on two pids.
+            let a = g.int(0u8..FD_PIDS as u8);
+            let b = g.int(0u8..FD_PIDS as u8);
+            let fd = g.int(3u8..8);
+            ops.push(FdOp::Set { fd, pid: a, val: 9 });
+            ops.push(FdOp::Set { fd, pid: b, val: 7 });
+            ops.push(FdOp::Find { pid: a });
+            ops.push(FdOp::Find { pid: b });
+            ops.push(FdOp::Set { fd, pid: a, val: 0 });
+            ops.push(FdOp::Find { pid: a });
+            ops.push(FdOp::Find { pid: b });
+        }
+        2 => {
+            // Exhaustion: fill 3..7, find none, free one, find it.
+            let pid = g.int(0u8..FD_PIDS as u8);
+            let free = g.int(3u8..8);
+            for fd in 3u8..8 {
+                if fd != free {
+                    ops.push(FdOp::Set { fd, pid, val: 9 });
+                }
+            }
+            ops.push(FdOp::Find { pid });
+            ops.push(FdOp::Set { fd: free, pid, val: 0 });
+            ops.push(FdOp::Find { pid });
+        }
+        3 => {
+            // dup2-style copies across pids.
+            let spid = g.int(0u8..FD_PIDS as u8);
+            let dpid = g.int(0u8..FD_PIDS as u8);
+            let sfd = g.int(0u8..8);
+            let dfd = g.int(0u8..8);
+            ops.push(FdOp::Set { fd: sfd, pid: spid, val: *g.pick(&[7u8, 9, 0x80]) });
+            ops.push(FdOp::Dup { dfd, dpid, sfd, spid });
+            ops.push(FdOp::Find { pid: dpid });
+            ops.push(FdOp::Dup { dfd: sfd, dpid: spid, sfd: dfd, spid: dpid });
+            ops.push(FdOp::Find { pid: spid });
+        }
+        4 => {
+            // fd 0..2 are ignored by the scan; fd 8..15 skip the bitmap.
+            let pid = g.int(0u8..FD_PIDS as u8);
+            ops.push(FdOp::Set { fd: g.int(0u8..3), pid, val: 9 });
+            ops.push(FdOp::Find { pid });
+            ops.push(FdOp::Set { fd: g.int(8u8..16), pid, val: 9 });
+            ops.push(FdOp::Find { pid });
+            ops.push(FdOp::Set { fd: 7, pid, val: 5 });
+            ops.push(FdOp::Find { pid });
+        }
+        5 => {
+            // Random mixed ops.
+            for _ in 0..g.int(3usize..10) {
+                match g.int(0u32..3) {
+                    0 => ops.push(FdOp::Find { pid: g.int(0u8..FD_PIDS as u8) }),
+                    1 => ops.push(FdOp::Set {
+                        fd: g.int(0u8..16),
+                        pid: g.int(0u8..FD_PIDS as u8),
+                        val: *g.pick(&[0u8, 1, 9, 0x80, 0xFF]),
+                    }),
+                    _ => ops.push(FdOp::Dup {
+                        dfd: g.int(0u8..16),
+                        dpid: g.int(0u8..FD_PIDS as u8),
+                        sfd: g.int(0u8..16),
+                        spid: g.int(0u8..FD_PIDS as u8),
+                    }),
+                }
+            }
+        }
+        _ => {
+            // The authority negative control, then an allocation.
+            let pid = g.int(0u8..FD_PIDS as u8);
+            cells.push((pid, g.int(3u8..8), *g.pick(&[9u8, 0xFF])));
+            ops.push(FdOp::Find { pid });
+            ops.push(FdOp::Set { fd: 7, pid, val: *g.pick(&[9u8, 0]) });
+            ops.push(FdOp::Find { pid });
+        }
+    }
+    ops.truncate(FD_MAX_OPS);
+    FdCase { init_map: map, init_cells: cells, ops }
+}
+
+fn shrink_fd(c: &FdCase, visitor: &mut dyn FnMut(FdCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: FdCase,
+                     visitor: &mut dyn FnMut(FdCase) -> ControlFlow<()>|
+     -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.ops.len() {
+        let mut ops = c.ops.clone();
+        ops.remove(i);
+        try_visit(FdCase { ops, ..c.clone() }, visitor)?;
+    }
+    if !c.init_cells.is_empty() {
+        let mut v = c.clone();
+        v.init_cells.pop();
+        try_visit(v, visitor)?;
+    }
+    if c.init_map.iter().any(|b| *b != 0) {
+        let mut v = c.clone();
+        let i = v.init_map.iter().position(|b| *b != 0).unwrap();
+        v.init_map[i] = 0;
+        try_visit(v, visitor)?;
+    }
+    for i in 0..c.ops.len() {
+        let mut v = c.clone();
+        v.ops[i] = match v.ops[i] {
+            FdOp::Find { pid } => FdOp::Find { pid },
+            FdOp::Set { fd, pid, .. } => FdOp::Set { fd, pid, val: 0 },
+            FdOp::Dup { dfd, dpid, sfd, spid } => FdOp::Dup { dfd, dpid, sfd, spid },
+        };
+        try_visit(v, visitor)?;
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_fd(c: &FdCase, g: &mut Source) -> FdCase {
+    let mut m = c.clone();
+    if !m.ops.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.ops.len());
+        m.ops[i] = match m.ops[i] {
+            FdOp::Find { .. } => FdOp::Find { pid: g.int(0u8..FD_PIDS as u8) },
+            FdOp::Set { pid, .. } => FdOp::Set {
+                fd: g.int(0u8..16),
+                pid,
+                val: *g.pick(&[0u8, 9, 0x80]),
+            },
+            FdOp::Dup { dpid, spid, .. } => FdOp::Dup {
+                dfd: g.int(0u8..16),
+                dpid,
+                sfd: g.int(0u8..16),
+                spid,
+            },
+        };
+    } else if m.ops.len() < FD_MAX_OPS {
+        m.ops.push(gen_fdcase(g).ops.pop().unwrap_or(FdOp::Find { pid: 1 }));
+    }
+    if !m.init_cells.is_empty() && g.int(0u32..4) == 0 {
+        let i = g.int(0usize..m.init_cells.len());
+        m.init_cells[i] = (m.init_cells[i].0, m.init_cells[i].1, g.int(0u8..=255));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the fd_bitmap slice, shrinker/mutator attached.
+pub fn fd_gen() -> impl ephyra::Gen<Value = FdCase> {
+    gen_fdcase.with_shrink(shrink_fd).with_mutate(mutate_fd).boxed()
+}
