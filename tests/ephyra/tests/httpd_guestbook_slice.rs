@@ -203,6 +203,77 @@ fn hgb_parity_pins() {
 }
 
 #[test]
+fn hgb_fixed_spec_pins() {
+    use a2_ephyra_adapter::httpd_guestbook::{RefEvent, RefOut, ref_run};
+    fn contains(hay: &[u8], needle: &[u8]) -> bool {
+        hay.windows(needle.len()).any(|w| w == needle)
+    }
+    // A2-1227 counters: a successful POST is a post, not a reject; the
+    // /status page renders the fixed triple.
+    let ok_post = hcase(&[], vec![hpost(b"name=a&message=b"), hget("/status")]);
+    pass(&ok_post);
+    let big = "m".repeat(70);
+    let err_post = hcase(
+        &[],
+        vec![hpost(format!("name=x&message={big}").as_bytes()), hget("/status")],
+    );
+    pass(&err_post);
+    // A2-1227 tail-trim: 192 bytes is whole; 193 bytes trims and banners;
+    // a window starting mid-entry skips exactly the partial line.
+    let short_seed = vec![b'x'; 192];
+    let short = hcase(&short_seed, vec![hget("/guestbook")]);
+    pass(&short);
+    let mut boundary_seed = vec![b'\n'];
+    boundary_seed.extend(vec![b'x'; 192]);
+    let boundary = hcase(&boundary_seed, vec![hget("/guestbook")]);
+    pass(&boundary);
+    let mut partial_seed = vec![b'y', b'\n'];
+    partial_seed.extend(vec![b'x'; 191]);
+    let partial = hcase(&partial_seed, vec![hget("/guestbook")]);
+    pass(&partial);
+    // The reference spec itself must carry the fixed decisions.
+    let check = |c: &HttpdCase, want_trunc: bool, want_first: &[u8]| {
+        let refs = ref_run(c).expect("ref");
+        let run = refs
+            .iter()
+            .find_map(|e| match e {
+                RefEvent::Req(r) if r.markers => Some(r),
+                _ => None,
+            })
+            .expect("guestbook ref");
+        assert_eq!(run.trunc, want_trunc, "trunc flag");
+        assert_eq!(
+            run.entries.first().map(|e| e.as_slice()),
+            Some(want_first),
+            "first entry"
+        );
+        assert!(matches!(run.o, RefOut::Ok(_)), "rendered");
+    };
+    check(&short, false, &vec![b'x'; 192]);
+    check(&boundary, true, &vec![b'x'; 192]);
+    check(&partial, true, &vec![b'x'; 191]);
+    // Counters in the /status body: the fixed wording.
+    let refs = ref_run(&ok_post).expect("ref");
+    let rendered = refs.iter().any(|e| match e {
+        RefEvent::Req(r) => match &r.o {
+            RefOut::Ok(b) => contains(b, b"1 posts, 0 refused"),
+            _ => false,
+        },
+        _ => false,
+    });
+    assert!(rendered, "the /status response must render the fixed counters");
+    let refs = ref_run(&err_post).expect("ref");
+    let rendered = refs.iter().any(|e| match e {
+        RefEvent::Req(r) => match &r.o {
+            RefOut::Ok(b) => contains(b, b"0 posts, 1 refused"),
+            _ => false,
+        },
+        _ => false,
+    });
+    assert!(rendered, "a refused post must render as a reject only");
+}
+
+#[test]
 fn hgb_mutation_negative_controls() {
     // Escaping dropped: raw metacharacters reach the page.
     let esc = hcase(
@@ -239,6 +310,23 @@ fn hgb_mutation_negative_controls() {
     let r = run_httpd(&trav, HgbMut::NoTraversal).expect("run");
     assert!(!r.passed, "NoTraversal must fail: {r:?}");
     assert_eq!(r.failure_signature.as_deref(), Some("hgb:parse"), "{r:?}");
+
+    // A2-1227 counters conflated again: a successful post is a reject.
+    let post = hcase(&[], vec![hpost(b"name=a&message=b")]);
+    pass(&post);
+    let r = run_httpd(&post, HgbMut::CounterConflate).expect("run");
+    assert!(!r.passed, "CounterConflate must fail: {r:?}");
+    assert_eq!(r.failure_signature.as_deref(), Some("hgb:counters"), "{r:?}");
+
+    // A2-1227 boundary byte ignored: a boundary-start window loses its
+    // first entry.
+    let mut boundary_seed = vec![b'\n'];
+    boundary_seed.extend(vec![b'x'; 192]);
+    let boundary = hcase(&boundary_seed, vec![hget("/guestbook")]);
+    pass(&boundary);
+    let r = run_httpd(&boundary, HgbMut::TrimAlwaysSkip).expect("run");
+    assert!(!r.passed, "TrimAlwaysSkip must fail: {r:?}");
+    assert_eq!(r.failure_signature.as_deref(), Some("hgb:trim"), "{r:?}");
 
     // Append cap dropped: the book grows past 1792.
     let full = vec![b'x'; 1799];

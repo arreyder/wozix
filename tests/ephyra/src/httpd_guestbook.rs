@@ -1,8 +1,10 @@
 //! ROCK-P2 Slice 28 `httpd_guestbook` (A2-1220): the `wozix.org` `httpd`
 //! request parser, form decoder, guestbook persistence and HTML renderer
 //! (`apps/maux/httpd_core.h` + `apps/maux/httpd.c` from the read-only
-//! A2-1134 worktree, `$A2_HTTPD_H` overrides), differential against an
-//! independent Rust reference specification.
+//! A2-1234 worktree, re-pinned by A2-1244 to the A2-1227/A2-1234 fixed
+//! counters and reachable tail-trim; `$A2_HTTPD_H`/`$A2_HTTPD_C`
+//! override), differential against an independent Rust reference
+//! specification.
 //!
 //! The host harness compiles the pinned header with a deterministic mock
 //! guestbook file and a transcription of `respond()`'s guestbook path
@@ -58,7 +60,7 @@ pub const BODY_CAP: i64 = OUT_MAX - 128; // 1664
 pub const APPEND_CAP: i64 = OUT_MAX;
 const FORMCT: &[u8] = b"application/x-www-form-urlencoded";
 
-/// `apps/maux/httpd_core.h` from the read-only A2-1134 worktree.
+/// `apps/maux/httpd_core.h` from the read-only A2-1234 worktree.
 pub fn httpd_core_h_path() -> Result<PathBuf, String> {
     if let Ok(p) = std::env::var("A2_HTTPD_H") {
         let p = PathBuf::from(p);
@@ -70,7 +72,7 @@ pub fn httpd_core_h_path() -> Result<PathBuf, String> {
     let r = crate::driver::root();
     let mut cands = Vec::new();
     if let Some(parent) = r.parent() {
-        cands.push(parent.join("a2-1134/apps/maux/httpd_core.h"));
+        cands.push(parent.join("a2-1234/apps/maux/httpd_core.h"));
     }
     cands.push(r.join("apps/maux/httpd_core.h"));
     for p in &cands {
@@ -445,6 +447,38 @@ fn ci_prefix(s: &[u8], lit: &[u8]) -> bool {
     }
     true
 }
+
+/// `apps/maux/httpd.c` — the revision the harness transcription mirrors.
+pub fn httpd_c_path() -> Result<PathBuf, String> {
+    if let Ok(p) = std::env::var("A2_HTTPD_C") {
+        let p = PathBuf::from(p);
+        if p.exists() {
+            return Ok(p);
+        }
+        return Err(format!("A2_HTTPD_C={} does not exist", p.display()));
+    }
+    let r = crate::driver::root();
+    let mut cands = Vec::new();
+    if let Some(parent) = r.parent() {
+        cands.push(parent.join("a2-1234/apps/maux/httpd.c"));
+    }
+    cands.push(r.join("apps/maux/httpd.c"));
+    for p in &cands {
+        if p.exists() {
+            return Ok(p.clone());
+        }
+    }
+    Err(format!(
+        "httpd.c not found (tried {}); set A2_HTTPD_C",
+        cands.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+    ))
+}
+
+/// The A2-1227/A2-1234 fixed `httpd.c` the harness transcription mirrors
+/// (sha256). A re-pinned tree fails the slice build until the
+/// transcription (and this hash) are updated together.
+pub const HTTPD_C_SHA256: &str =
+    "bea990e1b58d21ba49e23fbc49e1e15f4e03c57cb7aeb2f162df1028a41de348";
 
 /// The `struct httpd_req` fields the pipeline uses. `method`/`path` are
 /// the raw copied bytes; C-string views stop at the first NUL.
@@ -884,6 +918,9 @@ pub struct RefRec {
     /// Whether the guestbook marker/entry checks apply (a rendered
     /// guestbook listing, not an index page that also emits `<li>`).
     pub markers: bool,
+    /// The A2-1227 window was trimmed (the `older entries not shown`
+    /// banner must be present iff this is true).
+    pub trunc: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -906,6 +943,7 @@ fn ref_request(st: &mut RefState, case: &HttpdCase, req: &[u8]) -> RefRec {
     let mut f: Option<(i64, Vec<u8>)> = None;
     let mut entries: Vec<Vec<u8>> = Vec::new();
     let mut markers = false;
+    let mut trunc = false;
     let mut need = false;
     if code == 0 && r.body_len < 0 {
         code = HTTPD_BADREQ;
@@ -955,10 +993,12 @@ fn ref_request(st: &mut RefState, case: &HttpdCase, req: &[u8]) -> RefRec {
     }
     if !need {
         st.requests += 1;
-        if post && code == 0 {
+        // A2-1227: a successful (200) POST counts as a post; only a
+        // non-200 response counts as a reject (the old conflation is gone).
+        if post && code == HTTPD_OK {
             st.posts += 1;
         }
-        if code != 0 {
+        if code != HTTPD_OK {
             st.rejects += 1;
         }
     }
@@ -977,16 +1017,32 @@ fn ref_request(st: &mut RefState, case: &HttpdCase, req: &[u8]) -> RefRec {
             } else if path == b"/metrics" {
                 metrics(&snapshot_ref(st, case, false))
             } else if path == b"/guestbook" {
-                let (bl, bytes, en, w) = load_ref(&st.file, (GUEST_TAIL + 1) as i64);
+                let (bl, bytes, en, w) = load_ref(&st.file, (GUEST_TAIL + 2) as i64);
                 let tn = bl.min(GUEST_TAIL as i64);
-                let raw = &w[(bl - tn) as usize..];
+                let mut start = (bl - tn) as usize;
+                let mut len = tn as usize;
+                // A2-1227: the window keeps one context byte before the
+                // 192-byte tail, so a tail that starts on a line boundary
+                // is not mistaken for a partial leading entry.
+                if bl > GUEST_TAIL as i64 && w[0] != b'\n' {
+                    let end = start + len;
+                    while start < end && w[start] != b'\n' {
+                        start += 1;
+                    }
+                    if start < end {
+                        start += 1;
+                    }
+                    len = end - start;
+                }
+                let raw = &w[start..start + len];
                 entries = raw
                     .split(|&b| b == b'\n')
                     .filter(|s| !s.is_empty())
                     .map(|s| s.to_vec())
                     .collect();
                 markers = cstr(&r.method) != b"HEAD";
-                guest_render(raw, en, bytes, bl > GUEST_TAIL as i64)
+                trunc = bl > GUEST_TAIL as i64;
+                guest_render(raw, en, bytes, trunc)
             } else {
                 let s = snapshot_ref(st, case, path == b"/status");
                 let (n, b) = index(&s);
@@ -1042,6 +1098,7 @@ fn ref_request(st: &mut RefState, case: &HttpdCase, req: &[u8]) -> RefRec {
         entries,
         scan_body,
         markers,
+        trunc,
     }
 }
 
@@ -1208,9 +1265,10 @@ static int pipeline(char *buf, int len, unsigned long now, int *out_n)
          line[HTTPD_LINE_MAX] = {0};
     char *body;
     const char *type = "text/html";
-    int n, h, post = 0, code;
+    int n, h, post = 0, code, c_file = -1;
 
     (void)s;
+    (void)c_file;
     memset(&r, 0, sizeof r);
     code = httpd_parse(buf, len, &r);
     printf("P %d ", code);
@@ -1259,10 +1317,12 @@ static int pipeline(char *buf, int len, unsigned long now, int *out_n)
                 code = err;
         }
     }
+    if (c_file >= 0)
+        code = HTTPD_OK;                /* a served file answers 200 */
     httpd_stats.requests++;
-    if (post && !code)
+    if (post && code == HTTPD_OK)
         httpd_stats.posts++;
-    if (code)
+    if (code != HTTPD_OK)
         httpd_stats.rejects++;
     if (code != HTTPD_OK) {
         n = httpd_error(code, buf, HTTPD_OUT_MAX);
@@ -1276,13 +1336,13 @@ static int pipeline(char *buf, int len, unsigned long now, int *out_n)
             n = httpd_metrics(&s, body, HTTPD_OUT_MAX - 128);
         } else if (!strcmp(r.path, "/guestbook")) {
             const char *tail;
-            char tailbuf[HTTPD_GUEST_TAIL + 1];
+            char tailbuf[HTTPD_GUEST_TAIL + 2];
             int bl, be = 0, tn;
             unsigned long bytes = 0;
             bl = httpd_guest_load(tailbuf, sizeof tailbuf, &bytes, &be);
             tn = bl > HTTPD_GUEST_TAIL ? HTTPD_GUEST_TAIL : bl;
             tail = tailbuf + bl - tn;
-            if (bl > HTTPD_GUEST_TAIL) {
+            if (bl > HTTPD_GUEST_TAIL && tail[-1] != '\n') {
                 while (tn > 0 && *tail != '\n') {
                     tail++;
                     tn--;
@@ -1416,6 +1476,12 @@ pub enum HgbMut {
     /// The mock append drops `n + len > cap` (httpd.c's 507 guard); the
     /// book grows past its capacity.
     AppendNoCap,
+    /// The A2-1227 counter fix reverted: a successful POST is counted as
+    /// a reject and never as a post.
+    CounterConflate,
+    /// The A2-1227 boundary byte ignored: a window that starts on a line
+    /// boundary still has its first entry skipped.
+    TrimAlwaysSkip,
 }
 
 const DROP_ESCAPE_NEEDLE: &str = "\
@@ -1460,6 +1526,22 @@ const APPEND_REPL: &str = "\
     if (0)
         return -2;";
 
+const COUNTER_NEEDLE: &str = "\
+    if (post && code == HTTPD_OK)
+        httpd_stats.posts++;
+    if (code != HTTPD_OK)
+        httpd_stats.rejects++;";
+const COUNTER_REPL: &str = "\
+    if (post && !code)
+        httpd_stats.posts++;
+    if (code)
+        httpd_stats.rejects++; /* A2-1244 mutation: the old conflation */";
+
+const TRIM_NEEDLE: &str = "\
+            if (bl > HTTPD_GUEST_TAIL && tail[-1] != '\\n') {";
+const TRIM_REPL: &str = "\
+            if (bl > HTTPD_GUEST_TAIL) { /* A2-1244 mutation */";
+
 fn patch(text: &str, needle: &str, repl: &str, what: &str) -> Result<String, String> {
     let hits = text.matches(needle).count();
     if hits != 1 {
@@ -1476,16 +1558,29 @@ fn build_dir(mode: HgbMut) -> PathBuf {
         HgbMut::NoRate => "no-rate",
         HgbMut::NoTraversal => "no-traversal",
         HgbMut::AppendNoCap => "append-no-cap",
+        HgbMut::CounterConflate => "counter-conflate",
+        HgbMut::TrimAlwaysSkip => "trim-always-skip",
     };
     std::env::temp_dir().join(format!("a2-ephyra-hgb-{}-{tag}", std::process::id()))
 }
 
 fn build_exe(mode: HgbMut) -> Result<PathBuf, String> {
+    // The harness's respond() transcription mirrors the pinned fixed
+    // httpd.c; a re-pinned tree must update the transcription and hash.
+    let cpath = httpd_c_path()?;
+    let ctext =
+        std::fs::read(&cpath).map_err(|e| format!("read {}: {e}", cpath.display()))?;
+    let got = crate::sha256::sha256_hex(&ctext);
+    if got != HTTPD_C_SHA256 {
+        return Err(format!(
+            "httpd.c is {got} (expected {HTTPD_C_SHA256}); re-pin the transcription and hash"
+        ));
+    }
     let source = httpd_core_h_path()?;
     let text = std::fs::read_to_string(&source)
         .map_err(|e| format!("read {}: {e}", source.display()))?;
     let header = match mode {
-        HgbMut::Clean | HgbMut::AppendNoCap => text,
+        HgbMut::Clean | HgbMut::AppendNoCap | HgbMut::CounterConflate | HgbMut::TrimAlwaysSkip => text,
         HgbMut::DropEscape => patch(&text, DROP_ESCAPE_NEEDLE, DROP_ESCAPE_REPL, "DropEscape")?,
         HgbMut::TruncateOverlong => {
             patch(&text, TRUNC_NEEDLE, TRUNC_REPL, "TruncateOverlong")?
@@ -1497,6 +1592,12 @@ fn build_exe(mode: HgbMut) -> Result<PathBuf, String> {
     };
     let harness = match mode {
         HgbMut::AppendNoCap => patch(HARNESS_C, APPEND_NEEDLE, APPEND_REPL, "AppendNoCap")?,
+        HgbMut::CounterConflate => {
+            patch(HARNESS_C, COUNTER_NEEDLE, COUNTER_REPL, "CounterConflate")?
+        }
+        HgbMut::TrimAlwaysSkip => {
+            patch(HARNESS_C, TRIM_NEEDLE, TRIM_REPL, "TrimAlwaysSkip")?
+        }
         _ => HARNESS_C.to_string(),
     };
     let dir = build_dir(mode);
@@ -1524,7 +1625,9 @@ fn build_exe(mode: HgbMut) -> Result<PathBuf, String> {
 }
 
 fn exe(mode: HgbMut) -> Result<&'static PathBuf, String> {
-    static S: [OnceLock<Result<PathBuf, String>>; 6] = [
+    static S: [OnceLock<Result<PathBuf, String>>; 8] = [
+        OnceLock::new(),
+        OnceLock::new(),
         OnceLock::new(),
         OnceLock::new(),
         OnceLock::new(),
@@ -1539,6 +1642,8 @@ fn exe(mode: HgbMut) -> Result<&'static PathBuf, String> {
         HgbMut::NoRate => 3,
         HgbMut::NoTraversal => 4,
         HgbMut::AppendNoCap => 5,
+        HgbMut::CounterConflate => 6,
+        HgbMut::TrimAlwaysSkip => 7,
     };
     S[i].get_or_init(|| build_exe(mode)).as_ref().map_err(|e| e.clone())
 }
@@ -1698,8 +1803,25 @@ pub struct HgbChecks {
     pub rate_ok: bool,
     pub persist_ok: bool,
     pub safety_ok: bool,
+    pub counters_ok: bool,
+    pub trim_ok: bool,
     pub render_ok: bool,
     pub replay_ok: bool,
+}
+
+/// The A2-1227 tail-trim invariant on a DUT guestbook body: the banner
+/// appears exactly when the reference says the window was trimmed, and
+/// the rendered entry count is the reference's trimmed entry count (a
+/// wrong boundary skip renders the partial line or drops a whole one).
+/// Escaping itself is the `safety` family's job.
+fn trim_ok_body(body: &[u8], r: &RefRec) -> bool {
+    let banner = find_subslice(body, b"older entries not shown").is_some();
+    if banner != r.trunc {
+        return false;
+    }
+    let lis = body.windows(4).filter(|w| *w == b"<li>").count();
+    let ends = body.windows(5).filter(|w| *w == b"</li>").count();
+    lis == r.entries.len() && ends == r.entries.len()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1779,6 +1901,8 @@ pub fn run_httpd(case: &HttpdCase, mode: HgbMut) -> Result<HgbResult, String> {
     let mut rate_ok = parse_ok;
     let mut persist_ok = cseeds == rseeds;
     let mut safety_ok = true;
+    let mut counters_ok = parse_ok;
+    let mut trim_ok = true;
     let mut render_ok = parse_ok;
     let mut responses = 0usize;
     if parse_ok {
@@ -1794,6 +1918,19 @@ pub fn run_httpd(case: &HttpdCase, mode: HgbMut) -> Result<HgbResult, String> {
             }
             if c.g != r.g {
                 persist_ok = false;
+            }
+            if c.s != r.s {
+                counters_ok = false;
+            }
+            if r.markers {
+                match &c.o {
+                    RefOut::Ok(body) => {
+                        if !trim_ok_body(body, r) {
+                            trim_ok = false;
+                        }
+                    }
+                    _ => trim_ok = false,
+                }
             }
             if c.o != r.o {
                 render_ok = false;
@@ -1814,6 +1951,8 @@ pub fn run_httpd(case: &HttpdCase, mode: HgbMut) -> Result<HgbResult, String> {
     } else {
         decode_ok = false;
         rate_ok = false;
+        counters_ok = false;
+        trim_ok = false;
         render_ok = false;
         safety_ok = false;
     }
@@ -1823,14 +1962,18 @@ pub fn run_httpd(case: &HttpdCase, mode: HgbMut) -> Result<HgbResult, String> {
         rate_ok,
         persist_ok,
         safety_ok,
+        counters_ok,
+        trim_ok,
         render_ok,
         replay_ok,
     };
-    let order: [(&str, bool); 7] = [
+    let order: [(&str, bool); 9] = [
         ("parse", parse_ok),
         ("decode", decode_ok),
         ("rate", rate_ok),
         ("persist", persist_ok),
+        ("counters", counters_ok),
+        ("trim", trim_ok),
         ("safety", safety_ok),
         ("render", render_ok),
         ("replay", replay_ok),
