@@ -9593,3 +9593,505 @@ fn mutate_rcp(c: &RcpCase, g: &mut Source) -> RcpCase {
 pub fn rcp_gen() -> impl ephyra::Gen<Value = RcpCase> {
     gen_rcp.with_shrink(shrink_rcp).with_mutate(mutate_rcp).boxed()
 }
+
+// ---- ROCK Slice 45: httpd_core_parse (A2-1280) ----
+
+/// The most ops a generated case carries (one harness process per case).
+pub const HCP_MAX_OPS: usize = 5;
+/// The longest request text or path the model generates.
+pub const HCP_MAX_BYTES: usize = 4096;
+/// The largest output cap a case asks for; the page records are compared
+/// in full up to this many bytes.
+pub const HCP_MAX_CAP: i32 = 2048;
+/// The largest canned snapshot field value.
+pub const HCP_MAX_FIELD: u64 = 0xFFFF_FFFF_FFFF;
+
+/// One item of a `httpd_put` / `httpd_putu` / `httpd_putc` sequence.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HcpPut {
+    U(u64),
+    S(Vec<u8>),
+    C(u8),
+}
+
+/// The snapshot the two pages render (`struct httpd_snap`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HcpSnap {
+    pub hostname: Option<Vec<u8>>,
+    /// ticks, banks_total, banks_free, syscalls, switches, spawns, forks,
+    /// mli_reads, mli_writes, pipe_reads, pipe_writes, procs,
+    /// serial_overruns, tmpfs_dirs, tmpfs_bytes, requests, posts,
+    /// rejects, guest_files, guest_bytes.
+    pub v: [u64; 20],
+}
+
+impl Default for HcpSnap {
+    fn default() -> Self {
+        HcpSnap { hostname: None, v: [0; 20] }
+    }
+}
+
+/// One call into the pinned header (each op is one nonce line of the
+/// harness script and one compared record). Redacted strings never carry
+/// an embedded NUL that the C string would truncate silently, except the
+/// ones the parser is supposed to see (Parse text, Route path).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HcpOp {
+    Parse {
+        text: Vec<u8>,
+    },
+    Route {
+        path: Vec<u8>,
+    },
+    Ci {
+        s: Vec<u8>,
+        n: usize,
+        lit: Vec<u8>,
+    },
+    Head {
+        code: i32,
+        ctype: Option<Vec<u8>>,
+        bodylen: i64,
+        cap: i32,
+    },
+    Error {
+        code: i32,
+        cap: i32,
+    },
+    Put {
+        cap: i32,
+        items: Vec<HcpPut>,
+    },
+    Page {
+        which: u8,
+        cap: i32,
+        snap: HcpSnap,
+    },
+}
+
+impl HcpOp {
+    pub fn size(&self) -> u64 {
+        match self {
+            HcpOp::Parse { text } => text.len() as u64 + 1,
+            HcpOp::Route { path } => path.len() as u64 + 1,
+            HcpOp::Ci { s, lit, .. } => (s.len() + lit.len()) as u64 + 1,
+            HcpOp::Head { .. } => 3,
+            HcpOp::Error { .. } => 2,
+            HcpOp::Put { items, .. } => items.len() as u64 + 1,
+            HcpOp::Page { .. } => 4,
+        }
+    }
+}
+
+/// One httpd_core_parse case: a short op script. The generator keeps
+/// strings inside the harness buffers (request 65536, path 8192).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HcpCase {
+    pub ops: Vec<HcpOp>,
+}
+
+impl HcpCase {
+    pub fn new(ops: Vec<HcpOp>) -> Self {
+        HcpCase { ops }
+    }
+    pub fn in_support(&self) -> bool {
+        if self.ops.len() > HCP_MAX_OPS {
+            return false;
+        }
+        self.ops.iter().all(|op| match op {
+            HcpOp::Parse { text } => text.len() <= HCP_MAX_BYTES,
+            HcpOp::Route { path } => path.len() <= HCP_MAX_BYTES,
+            HcpOp::Ci { s, n, lit } => {
+                s.len() <= HCP_MAX_BYTES && lit.len() <= 64 && *n <= s.len()
+            }
+            HcpOp::Head { code, ctype, bodylen, cap } => {
+                (0..=9999).contains(code)
+                    && (-1..=1_000_000_000).contains(bodylen)
+                    && (0..=HCP_MAX_CAP).contains(cap)
+                    && ctype.as_ref().map(|c| c.len() <= 64).unwrap_or(true)
+            }
+            HcpOp::Error { code, cap } => {
+                (0..=9999).contains(code) && (0..=HCP_MAX_CAP).contains(cap)
+            }
+            HcpOp::Put { cap, items } => {
+                (0..=HCP_MAX_CAP).contains(cap)
+                    && !items.is_empty()
+                    && items.len() <= 8
+                    && items.iter().all(|i| match i {
+                        HcpPut::S(b) => b.len() <= 64,
+                        _ => true,
+                    })
+            }
+            HcpOp::Page { which, cap, snap } => {
+                *which <= 1
+                    && (0..=HCP_MAX_CAP).contains(cap)
+                    && snap.hostname.as_ref().map(|h| h.len() <= 64).unwrap_or(true)
+            }
+        })
+    }
+    pub fn size(&self) -> u64 {
+        self.ops.iter().map(|o| o.size()).sum::<u64>() + 1
+    }
+}
+
+fn hcp_term(g: &mut Source) -> &'static [u8] {
+    match g.int(0u32..5) {
+        0 => b"\r\n",
+        1 => b"\n",
+        2 => b"\r",
+        3 => b" ",
+        _ => b"",
+    }
+}
+
+fn hcp_path(g: &mut Source) -> Vec<u8> {
+    let pool: [&[u8]; 16] = [
+        b"/",
+        b"/index.html",
+        b"/metrics",
+        b"/status",
+        b"/guestbook",
+        b"/x",
+        b"/..",
+        b"/a/../b",
+        b"/a..b",
+        b"/a.b",
+        b"/%2e%2e",
+        b"//",
+        b"/INDEX.HTML",
+        b"/long/path/that/does/not/exist",
+        b"/a\x00..",
+        b"/.hidden",
+    ];
+    if g.int(0u32..3) == 0 {
+        let n = *g.pick(&[158usize, 159, 160, 161]);
+        let mut p = b"/".to_vec();
+        p.extend(std::iter::repeat(b'a').take(n));
+        return p;
+    }
+    pool[g.index(pool.len())].to_vec()
+}
+
+fn hcp_request(g: &mut Source) -> Vec<u8> {
+    match g.int(0u32..14) {
+        0 => b"GET / HTTP/1.0\r\n\r\n".to_vec(),
+        1 => b"GET / HTTP/1.0\n".to_vec(),
+        2 => b"HEAD /index.html HTTP/1.1\r\n".to_vec(),
+        3 => b"GET /x?y=1 HTTP/1.0\n".to_vec(),
+        4 => b"POST /guestbook HTTP/1.0\r\nContent-Length: 5\r\n\
+              Content-Type: application/x-www-form-urlencoded\r\n\r\nabcde"
+            .to_vec(),
+        5 => b"POST / HTTP/1.0\r\nContent-Length: 32768\r\n\r\n".to_vec(),
+        6 => b"POST / HTTP/1.0\r\nContent-Length: abc\r\n\r\n".to_vec(),
+        7 => {
+            // Random method, path, version and terminator.
+            let methods: [&[u8]; 8] = [
+                b"GET", b"HEAD", b"POST", b"PUT", b"get", b"DELETE", b"G", b"",
+            ];
+            let versions: [&[u8]; 6] =
+                [b"HTTP/1.0", b"HTTP/1.1", b"HTTP/1.", b"HTTP/1", b"XYZ", b""];
+            let mut t = methods[g.index(methods.len())].to_vec();
+            t.push(b' ');
+            t.extend_from_slice(&hcp_path(g));
+            let v = versions[g.index(versions.len())];
+            if !v.is_empty() {
+                t.push(b' ');
+                t.extend_from_slice(v);
+            }
+            t.extend_from_slice(hcp_term(g));
+            t
+        }
+        8 => {
+            // Header shapes.
+            let mut t = if g.bool() { b"POST".to_vec() } else { b"GET".to_vec() };
+            t.extend_from_slice(b" /guestbook HTTP/1.0\r\n");
+            let headers: [&[u8]; 6] = [
+                b"Content-Length: 5\r\n",
+                b"content-length: 0\r\n",
+                b"Content-Length: 65535\r\n",
+                b"Content-Length: 65536\r\n",
+                b"Content-Type: application/x-www-form-urlencoded\r\n",
+                b"Content-Type: application/x-www-form-urlencodedxx\r\n",
+            ];
+            let n = g.int(1usize..=3);
+            for _ in 0..n {
+                t.extend_from_slice(headers[g.index(headers.len())]);
+            }
+            if g.bool() {
+                t.extend_from_slice(b"\r\n");
+            }
+            t
+        }
+        9 => {
+            // Long version / method boundaries.
+            let mut t = b"GET ".to_vec();
+            t.extend_from_slice(&hcp_path(g));
+            t.push(b' ');
+            let digits = g.int(0usize..=3);
+            t.extend_from_slice(b"HTTP/");
+            for _ in 0..digits {
+                t.push(b'0' + g.int(0u32..10) as u8);
+            }
+            t.extend_from_slice(hcp_term(g));
+            t
+        }
+        10 => {
+            // High-bit and control bytes.
+            let mut t = b"GET ".to_vec();
+            let n = g.int(1usize..=8);
+            for _ in 0..n {
+                t.push(*g.pick(&[b'a', b'/', b'?', 0x80, 0x7F, b'\t', b'\x01', b'.']));
+            }
+            t.extend_from_slice(b" HTTP/1.0");
+            t.extend_from_slice(hcp_term(g));
+            t
+        }
+        11 => {
+            // Truncated heads (no blank line, no terminator).
+            let mut t = b"POST / HTTP/1.0\r\nContent-Length: ".to_vec();
+            let n = g.int(0usize..=6);
+            for _ in 0..n {
+                t.push(b'0' + g.int(0u32..10) as u8);
+            }
+            t
+        }
+        12 => {
+            // Random bytes from a small alphabet.
+            let n = g.int(0usize..=40);
+            (0..n)
+                .map(|_| *g.pick(&[b'G', b'E', b'T', b' ', b'/', b'?', b'.', b'\r', b'\n', b'H', b'1', b'0', b':']))
+                .collect()
+        }
+        _ => b"GET /index.html HTTP/1.0\r\n".to_vec(),
+    }
+}
+
+fn gen_hcp_op(g: &mut Source) -> HcpOp {
+    match g.int(0u32..7) {
+        0 | 1 | 2 => HcpOp::Parse { text: hcp_request(g) },
+        3 => HcpOp::Route { path: hcp_path(g) },
+        4 => {
+            let lits: [&[u8]; 6] = [
+                b"content-length:",
+                b"Content-Type:",
+                b"content",
+                b"",
+                b"conTent-Length:",
+                b"content-length:x",
+            ];
+            let s: Vec<u8> = if g.bool() {
+                b"Content-Length: 5".to_vec()
+            } else {
+                b"content-type: text/plain".to_vec()
+            };
+            let lit = lits[g.index(lits.len())].to_vec();
+            let n = if s.is_empty() || g.bool() {
+                g.int(0usize..=s.len())
+            } else {
+                s.len()
+            };
+            HcpOp::Ci { s, lit, n }
+        }
+        5 => match g.int(0u32..3) {
+            0 => HcpOp::Head {
+                code: *g.pick(&[200, 400, 403, 404, 405, 413, 415, 429, 500, 503, 507, 0, 418]),
+                ctype: if g.bool() {
+                    None
+                } else {
+                    Some(
+                        (*g.pick(&[&b"text/html"[..], b"text/plain", b"application/json", b""]))
+                            .to_vec(),
+                    )
+                },
+                bodylen: *g.pick(&[-1i64, 0, 1, 7, 1234, 0x7FFF, 0x8000, 1_000_000_000]),
+                cap: *g.pick(&[0i32, 1, 2, 8, 17, 64, 200, 512, 1024, 2048]),
+            },
+            1 => HcpOp::Error {
+                code: *g.pick(&[400, 403, 404, 405, 413, 415, 429, 500, 503, 507, 418]),
+                cap: *g.pick(&[0i32, 1, 8, 32, 64, 160, 220, 300, 512]),
+            },
+            _ => {
+                let mut items = Vec::new();
+                let n = g.int(1usize..=3);
+                for _ in 0..n {
+                    items.push(match g.int(0u32..3) {
+                        0 => HcpPut::U(*g.pick(&[
+                            0u64,
+                            1,
+                            9,
+                            10,
+                            57,
+                            99,
+                            100,
+                            999,
+                            1000,
+                            999_999_999,
+                            1_000_000_000,
+                            4_294_967_295,
+                            4_294_967_296,
+                            u64::MAX,
+                        ])),
+                        1 => HcpPut::S(
+                            (*g.pick(&[
+                                &b""[..],
+                                b"x",
+                                b"hello world",
+                                b"0123456789",
+                                b"Content-Type: ",
+                                b"tail",
+                            ]))
+                            .to_vec(),
+                        ),
+                        _ => HcpPut::C(*g.pick(&[b'a', b'\n', b'\r', b'\0', b' ', 0x80])),
+                    });
+                }
+                HcpOp::Put {
+                    cap: *g.pick(&[0i32, 1, 2, 5, 16, 64, 255, 256, 512, 2048]),
+                    items,
+                }
+            }
+        },
+        _ => {
+            let mut snap = HcpSnap::default();
+            snap.hostname = if g.bool() {
+                None
+            } else if g.bool() {
+                Some(b"apple2e".to_vec())
+            } else {
+                Some(b"wozix.lan".to_vec())
+            };
+            for v in snap.v.iter_mut() {
+                *v = match g.int(0u32..4) {
+                    0 => 0,
+                    1 => g.int(0u64..16),
+                    2 => g.int(0u64..100_000),
+                    _ => g.int(0u64..HCP_MAX_FIELD + 1),
+                };
+            }
+            HcpOp::Page {
+                which: g.int(0u32..2) as u8,
+                cap: *g.pick(&[0i32, 1, 8, 64, 256, 512, 1024, 2048]),
+                snap,
+            }
+        }
+    }
+}
+
+fn gen_hcp(g: &mut Source) -> HcpCase {
+    let n = g.int(1usize..=HCP_MAX_OPS);
+    let mut ops = Vec::with_capacity(n);
+    for _ in 0..n {
+        ops.push(gen_hcp_op(g));
+    }
+    let mut c = HcpCase { ops };
+    if !c.in_support() {
+        c = HcpCase { ops: vec![generated_fallback(g)] };
+    }
+    c
+}
+
+fn generated_fallback(g: &mut Source) -> HcpOp {
+    let pool: [&[u8]; 3] =
+        [b"GET / HTTP/1.0\r\n\r\n", b"POST / HTTP/1.0\r\n\r\n", b"GET /..\r\n"];
+    HcpOp::Parse { text: pool[g.index(3)].to_vec() }
+}
+
+fn shrink_hcp(c: &HcpCase, visitor: &mut dyn FnMut(HcpCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: HcpCase,
+                     visitor: &mut dyn FnMut(HcpCase) -> ControlFlow<()>|
+     -> ControlFlow<()> {
+        if cand.in_support() && cand.size() < c.size() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    try_visit(HcpCase { ops: Vec::new() }, visitor)?;
+    if c.ops.len() > 1 {
+        try_visit(HcpCase { ops: c.ops[..c.ops.len() / 2].to_vec() }, visitor)?;
+        try_visit(HcpCase { ops: c.ops[c.ops.len() / 2..].to_vec() }, visitor)?;
+    }
+    for i in 0..c.ops.len() {
+        let mut ops = c.ops.clone();
+        ops.remove(i);
+        try_visit(HcpCase { ops }, visitor)?;
+    }
+    for i in 0..c.ops.len() {
+        for shorter in shrink_hcp_op(&c.ops[i]) {
+            let mut ops = c.ops.clone();
+            ops[i] = shorter;
+            try_visit(HcpCase { ops }, visitor)?;
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn shrink_hcp_op(op: &HcpOp) -> Vec<HcpOp> {
+    let mut out = Vec::new();
+    match op {
+        HcpOp::Parse { text } if text.len() > 1 => {
+            out.push(HcpOp::Parse { text: text[..text.len() / 2].to_vec() });
+            out.push(HcpOp::Parse { text: text[text.len() / 2..].to_vec() });
+        }
+        HcpOp::Route { path } if path.len() > 1 => {
+            out.push(HcpOp::Route { path: path[..path.len() / 2].to_vec() });
+            out.push(HcpOp::Route { path: path[path.len() / 2..].to_vec() });
+        }
+        HcpOp::Ci { s, n, lit } => {
+            if *n > 0 {
+                out.push(HcpOp::Ci { s: s.clone(), n: n - 1, lit: lit.clone() });
+            }
+            if !lit.is_empty() {
+                out.push(HcpOp::Ci { s: s.clone(), n: *n, lit: lit[..lit.len() - 1].to_vec() });
+            }
+            if s.len() > 1 {
+                let s2 = s[..s.len() - 1].to_vec();
+                let n2 = (*n).min(s2.len());
+                out.push(HcpOp::Ci { s: s2, n: n2, lit: lit.clone() });
+            }
+        }
+        HcpOp::Put { cap, items } if items.len() > 1 || *cap > 1 => {
+            if *cap > 1 {
+                let mut it = items.clone();
+                if let Some(HcpPut::U(v)) = it.first_mut() {
+                    *v = 0;
+                }
+                out.push(HcpOp::Put { cap: cap / 2, items: it });
+            }
+            if items.len() > 1 {
+                out.push(HcpOp::Put { cap: *cap, items: items[..items.len() - 1].to_vec() });
+            }
+        }
+        HcpOp::Page { which, cap, snap } if *cap > 0 => {
+            out.push(HcpOp::Page {
+                which: *which,
+                cap: cap / 2,
+                snap: snap.clone(),
+            });
+        }
+        _ => {}
+    }
+    out
+}
+
+fn mutate_hcp(c: &HcpCase, g: &mut Source) -> HcpCase {
+    let mut m = c.clone();
+    if m.ops.is_empty() {
+        m.ops.push(gen_hcp_op(g));
+    } else if m.ops.len() >= HCP_MAX_OPS || g.bool() {
+        let i = g.int(0usize..m.ops.len());
+        m.ops[i] = gen_hcp_op(g);
+    } else {
+        let i = g.int(0usize..=m.ops.len());
+        let op = gen_hcp_op(g);
+        m.ops.insert(i, op);
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the httpd_core_parse slice, shrinker/mutator attached.
+pub fn hcp_gen() -> impl ephyra::Gen<Value = HcpCase> {
+    gen_hcp.with_shrink(shrink_hcp).with_mutate(mutate_hcp).boxed()
+}

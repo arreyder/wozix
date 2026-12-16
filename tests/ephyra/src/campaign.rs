@@ -41,6 +41,7 @@ use crate::case::{
     TioCase, TioInput, tio_gen,
     IcpCase, icp_gen,
     RcpCase, rcp_gen,
+    HcpCase, HcpOp, hcp_gen,
 };
 use crate::guest::{self, CaptureSummary};
 use crate::ticket::FailureRecord;
@@ -1909,6 +1910,7 @@ find_arms! {
     "inetd_conf_parse" => icp_gen(), IcpCase, crate::inetd_conf_parse::run_icp_clean;
     "getty_service_irq" => gia_gen(), GiaCase, crate::getty_service_irq::run_gia_clean;
     "rc_conf_parse" => rcp_gen(), RcpCase, crate::rc_conf_parse::run_rcp_clean;
+    "httpd_core_parse" => hcp_gen(), HcpCase, crate::httpd_core_parse::run_hcp_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4667,7 +4669,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 44] = [
+const SLICES: [(&str, SliceFn); 45] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4712,6 +4714,7 @@ const SLICES: [(&str, SliceFn); 44] = [
     ("inetd_conf_parse", run_icp_slice),
     ("cb_pool_geom", run_cb_slice),
     ("rc_conf_parse", run_rcp_slice),
+    ("httpd_core_parse", run_hcp_slice),
 ];
 
 // Keep CardState referenced for coverage consumers of copy cases.
@@ -4781,5 +4784,125 @@ fn run_rcp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("rc_conf_parse", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_hcp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<HcpCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_httpd_core_parse", seed, budget), hcp_gen(), |case: HcpCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            let mut parses = 0u64;
+            let mut routes = 0u64;
+            let mut frames = 0u64;
+            let mut puts = 0u64;
+            let mut pages = 0u64;
+            for op in &case.ops {
+                match op {
+                    HcpOp::Parse { .. } => parses += 1,
+                    HcpOp::Route { .. } | HcpOp::Ci { .. } => routes += 1,
+                    HcpOp::Head { .. } | HcpOp::Error { .. } => frames += 1,
+                    HcpOp::Put { .. } => puts += 1,
+                    HcpOp::Page { .. } => pages += 1,
+                }
+            }
+            a.coverage.insert(format!("parses_{}", len_bucket(parses)));
+            a.coverage.insert(format!("routes_{}", len_bucket(routes)));
+            a.coverage.insert(format!("ops_{}", len_bucket(case.ops.len() as u64)));
+            if frames > 0 {
+                a.coverage.insert("frames".into());
+            }
+            if puts > 0 {
+                a.coverage.insert("puts".into());
+            }
+            if pages > 0 {
+                a.coverage.insert("pages".into());
+            }
+            if case.ops.iter().any(|op| matches!(op, HcpOp::Page { which: 0, .. })) {
+                a.coverage.insert("metrics".into());
+            }
+            if case.ops.iter().any(|op| matches!(op, HcpOp::Page { which: 1, .. })) {
+                a.coverage.insert("index".into());
+            }
+            match crate::httpd_core_parse::run_hcp(&case, crate::httpd_core_parse::HcpMut::Clean) {
+                Ok(r) => {
+                    if r.passed {
+                        a.passed += 1
+                    } else {
+                        a.failed += 1
+                    }
+                }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE {
+                s.push(case);
+            }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    // Guaranteed witness for the primary mutation: the six-byte DELETE
+    // method is 405 as shipped, 400 once the method cap stops at five.
+    stored.insert(
+        0,
+        HcpCase::new(vec![HcpOp::Parse { text: b"DELETE / HTTP/1.0\n".to_vec() }]),
+    );
+    let modes = [
+        crate::httpd_core_parse::HcpMut::MethodCap,
+        crate::httpd_core_parse::HcpMut::PathCap,
+        crate::httpd_core_parse::HcpMut::QueryKeep,
+        crate::httpd_core_parse::HcpMut::VersionNoDot,
+        crate::httpd_core_parse::HcpMut::VersionPrefix,
+        crate::httpd_core_parse::HcpMut::MethodCase,
+        crate::httpd_core_parse::HcpMut::CLBound,
+        crate::httpd_core_parse::HcpMut::CLLen,
+        crate::httpd_core_parse::HcpMut::FormEq,
+        crate::httpd_core_parse::HcpMut::BodyOff,
+        crate::httpd_core_parse::HcpMut::ReasonForbid,
+        crate::httpd_core_parse::HcpMut::ReasonUnknown,
+        crate::httpd_core_parse::HcpMut::HeadProto,
+        crate::httpd_core_parse::HcpMut::TypeDefault,
+        crate::httpd_core_parse::HcpMut::PutuTen,
+        crate::httpd_core_parse::HcpMut::PutuPush,
+        crate::httpd_core_parse::HcpMut::RouteDot,
+        crate::httpd_core_parse::HcpMut::RouteRoot,
+        crate::httpd_core_parse::HcpMut::IndexUnit,
+        crate::httpd_core_parse::HcpMut::TmpfsUnit,
+        crate::httpd_core_parse::HcpMut::WozixError,
+        crate::httpd_core_parse::HcpMut::MetricsTick,
+        crate::httpd_core_parse::HcpMut::CiBound,
+        crate::httpd_core_parse::HcpMut::PathLead,
+        crate::httpd_core_parse::HcpMut::HeaderPost,
+    ];
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::httpd_core_parse::run_hcp(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::httpd_core_parse::run_hcp(c, crate::httpd_core_parse::HcpMut::Clean),
+            crate::httpd_core_parse::run_hcp(c, crate::httpd_core_parse::HcpMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("httpd_core_parse", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 

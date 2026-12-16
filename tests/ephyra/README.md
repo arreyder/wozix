@@ -51,7 +51,7 @@ CARGO_BUILD_JOBS=6 cargo run -- perfreplay <perfcase.json> [--mutate] # two iden
 CARGO_BUILD_JOBS=6 cargo run -- tinycase <tinycase.json> [--mutate]  # #6 tinyfmt {"v":i32,"h":u16} (A2-1100)
 CARGO_BUILD_JOBS=6 cargo run -- tinyreplay <tinycase.json> [--mutate] # two identical tinyfmt runs or exit 1
 CARGO_BUILD_JOBS=6 cargo run -- campaign [--cases 150] [--smoke] [--seeds 0xA21100,0xA21101] [--out PATH]
-    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 44 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276), rc_conf_parse (A2-1278)
+    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 45 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276), rc_conf_parse (A2-1278), httpd_core_parse (A2-1280)
 CARGO_BUILD_JOBS=6 cargo run -- guestcov [--slice copy|bank1] [--cases 24] [--out PATH]  # A2-1135 generator comparison
 tests/ephyra/scripts/run-campaign.sh [--cases 150] [--out PATH]  # same, under the 4 GiB cap
 ```
@@ -728,3 +728,24 @@ untouched. Run it under `ulimit -v 4194304`.
   and `rc_parse_pid` bounds. Eight mutations kill (`BoolYes`,
   `Preset3`, `InetdAuto`, `GettyAuto`, `QuoteStrip`,
   `SetEnableSwap`, `NameMax`, `BootLevel`).
+
+## A2-1280 slice (`httpd_core_parse`)
+
+- **`httpd_core_parse` (`src/httpd_core_parse.rs`, ROCK-45)**: the
+  A2-1263 revision of `apps/maux/httpd_core.h`, the Wozix httpd request
+  parser, router and response formatters. The header compiles
+  **verbatim** on HOST from the sha256-pinned read-only A2-1263 bytes
+  (`$A2_HCP_TREE`, sibling `a2-1263` default); the harness drives a
+  short op script per process (`P` parse/route, `R` route, `C`
+  `httpd_ci`, `H`/`E` head/error, `F` put/putu/putc, `M`/`I`
+  metrics/index) and dumps every returned byte. It complements
+  `httpd_guestbook`, which pins the A2-1234 revision of the same header
+  through the full state machine: here the A2-1250 tmpfs `" B"` unit
+  and the `(Wozix)` branding are pinned byte for byte. Checks are
+  `parse`/`req`/`route`/`ci`/`frame`/`put`/`page`/`pin`/`replay`;
+  twenty-five mutations kill (`MethodCap`, `PathCap`, `QueryKeep`,
+  `VersionNoDot`, `VersionPrefix`, `MethodCase`, `CLBound`, `CLLen`,
+  `FormEq`, `BodyOff`, `ReasonForbid`, `ReasonUnknown`, `HeadProto`,
+  `TypeDefault`, `PutuTen`, `PutuPush`, `RouteDot`, `RouteRoot`,
+  `IndexUnit`, `TmpfsUnit`, `WozixError`, `MetricsTick`, `CiBound`,
+  `PathLead`, `HeaderPost`).
