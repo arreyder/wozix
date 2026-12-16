@@ -10965,3 +10965,158 @@ fn mutate_itt(c: &IttCase, g: &mut Source) -> IttCase {
 pub fn itt_gen() -> impl ephyra::Gen<Value = IttCase> {
     gen_itt.with_shrink(shrink_itt).with_mutate(mutate_itt).boxed()
 }
+
+// ---- bye_unit_handoff slice (A2-1306, ROCK-54) ----
+
+/// Upper bound on cases per `BuhCase` (witness bundle needs 14 scenarios).
+pub const BUH_MAX_INPUTS: usize = 14;
+
+/// One bye_unit_handoff scenario. `kind` selects:
+///   0 bye CLI (a argv-variant-idx 0..=17)
+///   1 PRC_BYE_UNIT gate (a unit-idx into GATE_UNITS)
+///   2 stage1 handoff consume (a handoff-variant-idx 0..=5)
+///   3 chain writer (a unit-1 0..=7, b read-ok)
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuhInput {
+    pub kind: u8,
+    pub a: u8,
+    pub b: u8,
+    pub c: u8,
+    pub d: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuhCase {
+    pub inputs: Vec<BuhInput>,
+}
+
+impl BuhCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= BUH_MAX_INPUTS
+            && self.inputs.iter().all(|i| {
+                match i.kind {
+                    0 => i.a <= 17 && i.b == 0 && i.c == 0 && i.d == 0,
+                    1 => i.a <= 7 && i.b == 0 && i.c == 0 && i.d == 0,
+                    2 => i.a <= 5 && i.b == 0 && i.c == 0 && i.d == 0,
+                    3 => i.a <= 7 && i.b <= 1 && i.c == 0 && i.d == 0,
+                    _ => false,
+                }
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 5
+    }
+}
+
+fn buh_input(g: &mut Source) -> BuhInput {
+    let kind = g.int(0u8..=3);
+    match kind {
+        0 => BuhInput { kind, a: g.int(0u8..=17), b: 0, c: 0, d: 0 },
+        1 => BuhInput { kind, a: g.int(0u8..=7), b: 0, c: 0, d: 0 },
+        2 => BuhInput { kind, a: g.int(0u8..=5), b: 0, c: 0, d: 0 },
+        _ => BuhInput { kind, a: g.int(0u8..=7), b: g.int(0u8..=1), c: 0, d: 0 },
+    }
+}
+
+fn buh_witness_inputs() -> Vec<BuhInput> {
+    // One tripwire per mutation family (see bye_unit_handoff::BUH_MUTATIONS).
+    let raw: [(u8, u8, u8, u8, u8); 14] = [
+        (0, 1, 0, 0, 0),
+        (0, 4, 0, 0, 0),
+        (0, 6, 0, 0, 0),
+        (0, 9, 0, 0, 0),
+        (0, 0, 0, 0, 0),
+        (1, 0, 0, 0, 0),
+        (1, 3, 0, 0, 0),
+        (1, 1, 0, 0, 0),
+        (2, 0, 0, 0, 0),
+        (2, 1, 0, 0, 0),
+        (2, 2, 0, 0, 0),
+        (3, 2, 0, 0, 0),
+        (3, 2, 1, 0, 0),
+        (0, 14, 0, 0, 0),
+    ];
+    raw.iter().map(|&(kind, a, b, c, d)| BuhInput { kind, a, b, c, d }).collect()
+}
+
+fn gen_buh(g: &mut Source) -> BuhCase {
+    let mut inputs: Vec<BuhInput> = Vec::new();
+    match g.int(0u32..5) {
+        0 => inputs = buh_witness_inputs(),
+        1 => {
+            for (kind, a, b, c, d) in [(0u8, 2u8, 0u8, 0u8, 0u8), (0, 17, 0, 0, 0), (1, 4, 0, 0, 0), (2, 5, 0, 0, 0), (3, 7, 1, 0, 0), (3, 0, 0, 0, 0)] {
+                inputs.push(BuhInput { kind, a, b, c, d });
+            }
+        }
+        2 => {
+            inputs = vec![
+                BuhInput { kind: 0, a: 11, b: 0, c: 0, d: 0 },
+                BuhInput { kind: 0, a: 7, b: 0, c: 0, d: 0 },
+                BuhInput { kind: 0, a: 13, b: 0, c: 0, d: 0 },
+                BuhInput { kind: 1, a: 2, b: 0, c: 0, d: 0 },
+                BuhInput { kind: 2, a: 3, b: 0, c: 0, d: 0 },
+                BuhInput { kind: 2, a: 4, b: 0, c: 0, d: 0 },
+            ];
+        }
+        3 => {
+            let n = g.int(2usize..=BUH_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(buh_input(g));
+            }
+        }
+        _ => inputs.push(buh_input(g)),
+    }
+    inputs.truncate(BUH_MAX_INPUTS);
+    BuhCase { inputs }
+}
+
+fn shrink_buh(c: &BuhCase, visitor: &mut dyn FnMut(BuhCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: BuhCase, visitor: &mut dyn FnMut(BuhCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(BuhCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        for field in 0..4usize {
+            let mut v = c.clone();
+            let old = v.inputs[i].clone();
+            let pulled = match field {
+                0 if old.a != 0 => { v.inputs[i].a = 0; true }
+                1 if old.b != 0 => { v.inputs[i].b = 0; true }
+                2 if old.c != 0 => { v.inputs[i].c = 0; true }
+                3 if old.d != 0 => { v.inputs[i].d = 0; true }
+                _ => false,
+            };
+            if pulled {
+                try_visit(v, visitor)?;
+            }
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_buh(c: &BuhCase, g: &mut Source) -> BuhCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = buh_input(g);
+    } else if m.inputs.len() < BUH_MAX_INPUTS {
+        m.inputs.push(buh_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the bye_unit_handoff slice, shrinker/mutator attached.
+pub fn buh_gen() -> impl ephyra::Gen<Value = BuhCase> {
+    gen_buh.with_shrink(shrink_buh).with_mutate(mutate_buh).boxed()
+}

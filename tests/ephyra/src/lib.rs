@@ -57,3 +57,4 @@ pub mod telnet_iac_proto;
 pub mod pwdb_pwhash;
 pub mod spflash_core;
 pub mod inetd_telnet_text;
+pub mod bye_unit_handoff;

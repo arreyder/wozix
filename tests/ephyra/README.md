@@ -51,7 +51,7 @@ CARGO_BUILD_JOBS=6 cargo run -- perfreplay <perfcase.json> [--mutate] # two iden
 CARGO_BUILD_JOBS=6 cargo run -- tinycase <tinycase.json> [--mutate]  # #6 tinyfmt {"v":i32,"h":u16} (A2-1100)
 CARGO_BUILD_JOBS=6 cargo run -- tinyreplay <tinycase.json> [--mutate] # two identical tinyfmt runs or exit 1
 CARGO_BUILD_JOBS=6 cargo run -- campaign [--cases 150] [--smoke] [--seeds 0xA21100,0xA21101] [--out PATH]
-    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 49 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276), rc_conf_parse (A2-1278), httpd_core_parse (A2-1280), telnet_iac_proto (A2-1283), pwdb_pwhash (A2-1285), spflash_core (A2-1300), inetd_telnet_text (A2-1302)
+    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 50 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276), rc_conf_parse (A2-1278), httpd_core_parse (A2-1280), telnet_iac_proto (A2-1283), pwdb_pwhash (A2-1285), spflash_core (A2-1300), inetd_telnet_text (A2-1302), bye_unit_handoff (A2-1306)
 CARGO_BUILD_JOBS=6 cargo run -- guestcov [--slice copy|bank1] [--cases 24] [--out PATH]  # A2-1135 generator comparison
 tests/ephyra/scripts/run-campaign.sh [--cases 150] [--out PATH]  # same, under the 4 GiB cap
 ```
@@ -827,3 +827,21 @@ untouched. Run it under `ulimit -v 4194304`.
   (`HighBit`, `CrFold`, `CrlfSwallow`, `NulKeep`, `EscapeLf`,
   `EscapeIac`, `EscapeRaw`, `GatePort`, `GateTelnetd`,
   `ConfDropArg`).
+
+## A2-1306 slice (`bye_unit_handoff`)
+
+- **`bye_unit_handoff` (`src/bye_unit_handoff.rs`, ROCK-54)**: the
+  A2-1294 `bye -u <1..8>` chain-boot and `$03E0-$03E2` handoff
+  contract, host-transcribed from sha256-pinned read-only A2-1294
+  bytes (`$A2_BYE_UNIT_TREE`, sibling `a2-1294` default):
+  `bye.s` CLI parsing (`PROCPARM+0` unit, bare/path forms write 0,
+  all other spellings exit 2 with no `SYS_BYE`), `PRC_BYE_UNIT`
+  range gate (0..8, `ERR_INVAL` above 8, `K_BYE_FINISH` default
+  `K_COLD` vs `K_BYE_CHAIN`), and `stage1.S` consume-and-clear
+  with unit-1 fallback plus no stale magic after a failed read.
+  Checks are `buh:cli-*`/`buh:gate-*`/`buh:finish-default`/
+  `buh:magic`/`buh:fallback`/`buh:handoff-clear`/`buh:stale`/
+  `buh:pin`; eleven mutations kill (`CliBase`, `CliRange`,
+  `CliSecond`, `CliPathArity`, `GateRange`, `GateFinishDefault`,
+  `GateStore`, `MagicByte`, `FallbackUnit`, `HandoffClear`,
+  `ChainStale`).
