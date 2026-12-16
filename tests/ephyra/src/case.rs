@@ -8399,3 +8399,216 @@ fn mutate_ptg(c: &PtgCase, g: &mut Source) -> PtgCase {
 pub fn ptg_gen() -> impl ephyra::Gen<Value = PtgCase> {
     gen_ptg.with_shrink(shrink_ptg).with_mutate(mutate_ptg).boxed()
 }
+
+// ---- ed_dirty_write slice (A2-1270) ----
+
+/// Upper bound on cases per `EdwCase` (the mutation witness needs 9
+/// scenarios, each a real host `ed` invocation).
+pub const EDW_MAX_INPUTS: usize = 10;
+
+/// One A2-1251 `/bin/ed` dirty-flag scenario. `a` = initial lines
+/// (0 = no current file; 1..=4 = existing f.txt). `kind` selects:
+///   0 full write: b target (0 new explicit, 1 current explicit,
+///       2 current default), c range form (0 default, 1 `1,$`),
+///       d bit0 post-write mutate
+///   1 partial write: b range (0 `1,1w`, 1 `1,n-1w`, 2 `2,$w`)
+///   2 mutate-then-q: b (0 append, 1 delete-one, 2 sub-hit,
+///       3 sub-miss, 4 delete-all)
+///   3 failed write: b range form (0 default, 1 `1,$`)
+///   4 empty-buffer full write: b/c as kind 0 (init forced to 3)
+///   5 quit variants: b (0 q,q, 1 Q, 2 q+EOF, 3 re-warn, 4 clean q)
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EdwInput {
+    pub kind: u8,
+    pub a: u8,
+    pub b: u8,
+    pub c: u8,
+    pub d: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EdwCase {
+    pub inputs: Vec<EdwInput>,
+}
+
+impl EdwCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= EDW_MAX_INPUTS
+            && self.inputs.iter().all(|i| {
+                i.a <= 4
+                    && match i.kind {
+                        0 => i.b <= 2 && i.c <= 1 && i.d <= 1,
+                        1 => i.b <= 2 && i.c == 0 && i.d == 0,
+                        2 => i.b <= 4 && i.c == 0 && i.d == 0,
+                        3 => i.b <= 1 && i.c == 0 && i.d == 0,
+                        4 => i.b <= 2 && i.c <= 1 && i.d == 0,
+                        5 => i.b <= 4 && i.c == 0 && i.d == 0,
+                        _ => false,
+                    }
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 5
+    }
+}
+
+fn edw_input(g: &mut Source) -> EdwInput {
+    let kind = g.int(0u8..=5);
+    let (b_hi, c_hi, d_hi) = match kind {
+        0 => (2u8, 1u8, 1u8),
+        1 => (2, 0, 0),
+        2 => (4, 0, 0),
+        3 => (1, 0, 0),
+        4 => (2, 1, 0),
+        _ => (4, 0, 0),
+    };
+    EdwInput {
+        kind,
+        a: g.int(0u8..=4),
+        b: g.int(0u8..=b_hi),
+        c: if c_hi == 0 { 0 } else { g.int(0u8..=c_hi) },
+        d: if d_hi == 0 { 0 } else { g.int(0u8..=d_hi) },
+    }
+}
+
+fn gen_edw(g: &mut Source) -> EdwCase {
+    let mut inputs: Vec<EdwInput> = Vec::new();
+    match g.int(0u32..7) {
+        0 => {
+            // The exact physical repro + full-write target/range corners.
+            for (kind, a, b, c, d) in [
+                (0u8, 0u8, 0u8, 0u8, 0u8),
+                (0, 3, 0, 0, 0),
+                (0, 3, 1, 0, 0),
+                (0, 3, 2, 0, 0),
+                (0, 3, 0, 1, 0),
+                (0, 3, 2, 1, 0),
+                (0, 3, 0, 0, 1),
+                (4, 0, 0, 0, 0),
+            ] {
+                inputs.push(EdwInput { kind, a, b, c, d });
+            }
+        }
+        1 => {
+            for (kind, a, b, c, d) in [
+                (1u8, 2u8, 0u8, 0u8, 0u8),
+                (1, 3, 1, 0, 0),
+                (1, 3, 2, 0, 0),
+                (3, 1, 0, 0, 0),
+                (3, 0, 1, 0, 0),
+                (4, 0, 2, 1, 0),
+                (0, 1, 1, 1, 1),
+                (2, 2, 3, 0, 0),
+            ] {
+                inputs.push(EdwInput { kind, a, b, c, d });
+            }
+        }
+        2 => {
+            for (kind, a, b, c, d) in [
+                (2u8, 1u8, 0u8, 0u8, 0u8),
+                (2, 2, 1, 0, 0),
+                (2, 3, 2, 0, 0),
+                (2, 2, 4, 0, 0),
+                (5, 2, 0, 0, 0),
+                (5, 2, 1, 0, 0),
+                (5, 2, 2, 0, 0),
+                (5, 2, 3, 0, 0),
+                (5, 2, 4, 0, 0),
+            ] {
+                inputs.push(EdwInput { kind, a, b, c, d });
+            }
+        }
+        3 => {
+            // The mutation witness bundle (one tripwire per mutation).
+            for (kind, a, b, c, d) in [
+                (0u8, 0u8, 0u8, 0u8, 0u8),
+                (1, 2, 0, 0, 0),
+                (3, 1, 0, 0, 0),
+                (2, 1, 0, 0, 0),
+                (2, 2, 1, 0, 0),
+                (2, 3, 2, 0, 0),
+                (4, 0, 0, 0, 0),
+                (5, 2, 0, 0, 0),
+                (5, 2, 3, 0, 0),
+            ] {
+                inputs.push(EdwInput { kind, a, b, c, d });
+            }
+        }
+        4 => {
+            let n = g.int(2usize..=EDW_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(edw_input(g));
+            }
+        }
+        _ => {
+            inputs.push(edw_input(g));
+        }
+    }
+    inputs.truncate(EDW_MAX_INPUTS);
+    EdwCase { inputs }
+}
+
+fn shrink_edw(c: &EdwCase, visitor: &mut dyn FnMut(EdwCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: EdwCase,
+                     visitor: &mut dyn FnMut(EdwCase) -> ControlFlow<()>|
+     -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(EdwCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        for field in 0..4usize {
+            let mut v = c.clone();
+            let old = v.inputs[i].clone();
+            let pulled = match field {
+                0 if old.a != 0 => {
+                    v.inputs[i].a = 0;
+                    true
+                }
+                1 if old.b != 0 => {
+                    v.inputs[i].b = 0;
+                    true
+                }
+                2 if old.c != 0 => {
+                    v.inputs[i].c = 0;
+                    true
+                }
+                3 if old.d != 0 => {
+                    v.inputs[i].d = 0;
+                    true
+                }
+                _ => false,
+            };
+            if pulled {
+                try_visit(v, visitor)?;
+            }
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_edw(c: &EdwCase, g: &mut Source) -> EdwCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = edw_input(g);
+    } else if m.inputs.len() < EDW_MAX_INPUTS {
+        m.inputs.push(edw_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the ed_dirty_write slice, shrinker/mutator attached.
+pub fn edw_gen() -> impl ephyra::Gen<Value = EdwCase> {
+    gen_edw.with_shrink(shrink_edw).with_mutate(mutate_edw).boxed()
+}

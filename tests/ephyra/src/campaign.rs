@@ -35,6 +35,7 @@ use crate::case::{
     AxfCase, AxfInput, axf_gen,
     LvpCase, LvpInput, lvp_gen,
     PtgCase, PtgInput, ptg_gen,
+    EdwCase, EdwInput, edw_gen,
 };
 use crate::guest::{self, CaptureSummary};
 use crate::ticket::FailureRecord;
@@ -1896,6 +1897,7 @@ find_arms! {
     "a2xterm_cr_font" => axf_gen(), AxfCase, crate::a2xterm_cr_font::run_axf_clean;
     "lsslot_via_probe" => lvp_gen(), LvpCase, crate::lsslot_via_probe::run_lvp_clean;
     "ping_telnet_guard" => ptg_gen(), PtgCase, crate::ping_telnet_guard::run_ptg_clean;
+    "ed_dirty_write" => edw_gen(), EdwCase, crate::ed_dirty_write::run_edw_clean;
     "getty_service_irq" => gia_gen(), GiaCase, crate::getty_service_irq::run_gia_clean;
 }
 
@@ -3244,6 +3246,106 @@ fn run_ptg_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     finish("ping_telnet_guard", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
+fn run_edw_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<EdwCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_ed_dirty_write", seed, budget), edw_gen(), |case: EdwCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            let mut full = 0u64;
+            let mut partial = 0u64;
+            let mut mutate = 0u64;
+            let mut fail = 0u64;
+            let mut empty = 0u64;
+            let mut quit = 0u64;
+            for i in &case.inputs {
+                match i.kind {
+                    0 => full += 1,
+                    1 => partial += 1,
+                    2 => mutate += 1,
+                    3 => fail += 1,
+                    4 => empty += 1,
+                    _ => quit += 1,
+                }
+            }
+            if full > 0 {
+                a.coverage.insert("full_write".into());
+            }
+            if partial > 0 {
+                a.coverage.insert("partial_write".into());
+            }
+            if mutate > 0 {
+                a.coverage.insert("mutate_sets".into());
+            }
+            if fail > 0 {
+                a.coverage.insert("failed_write".into());
+            }
+            if empty > 0 {
+                a.coverage.insert("empty_full".into());
+            }
+            if quit > 0 {
+                a.coverage.insert("quit_variants".into());
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::ed_dirty_write::run_edw(&case, crate::ed_dirty_write::EdwMut::Clean) {
+                Ok(r) => {
+                    if r.passed {
+                        a.passed += 1
+                    } else {
+                        a.failed += 1
+                    }
+                }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE {
+                s.push(case);
+            }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    // Guaranteed witness for the primary mutation: the exact A2-1251
+    // repro (no current file, append, `w <newfile>`, `q`) must quit
+    // clean; not clearing dirty on a full write reintroduces the warn.
+    stored.insert(
+        0,
+        EdwCase {
+            inputs: vec![EdwInput { kind: 0, a: 0, b: 0, c: 0, d: 0 }],
+        },
+    );
+    let modes = crate::ed_dirty_write::EDW_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::ed_dirty_write::run_edw(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::ed_dirty_write::run_edw(c, crate::ed_dirty_write::EdwMut::Clean),
+            crate::ed_dirty_write::run_edw(c, crate::ed_dirty_write::EdwMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("ed_dirty_write", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
 
 fn run_gia_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     let budget = profile().cases(per_seed);
@@ -4172,7 +4274,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 38] = [
+const SLICES: [(&str, SliceFn); 39] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4210,6 +4312,7 @@ const SLICES: [(&str, SliceFn); 38] = [
     ("a2xterm_cr_font", run_axf_slice),
     ("lsslot_via_probe", run_lvp_slice),
     ("ping_telnet_guard", run_ptg_slice),
+    ("ed_dirty_write", run_edw_slice),
     ("cb_pool_geom", run_cb_slice),
 ];
 

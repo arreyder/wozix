@@ -51,7 +51,7 @@ CARGO_BUILD_JOBS=6 cargo run -- perfreplay <perfcase.json> [--mutate] # two iden
 CARGO_BUILD_JOBS=6 cargo run -- tinycase <tinycase.json> [--mutate]  # #6 tinyfmt {"v":i32,"h":u16} (A2-1100)
 CARGO_BUILD_JOBS=6 cargo run -- tinyreplay <tinycase.json> [--mutate] # two identical tinyfmt runs or exit 1
 CARGO_BUILD_JOBS=6 cargo run -- campaign [--cases 150] [--smoke] [--seeds 0xA21100,0xA21101] [--out PATH]
-    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 38 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269)
+    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 39 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270)
 CARGO_BUILD_JOBS=6 cargo run -- guestcov [--slice copy|bank1] [--cases 24] [--out PATH]  # A2-1135 generator comparison
 tests/ephyra/scripts/run-campaign.sh [--cases 150] [--out PATH]  # same, under the 4 GiB cap
 ```
@@ -585,6 +585,31 @@ untouched. Run it under `ulimit -v 4194304`.
   `replay`; eight mutations kill (`SerialChipIgnored`,
   `PickChipIcmpGateway`, `SerialReqNotGateway`, `TelRefuseOff`,
   `TelEnvIgnored`, `TelHelpNoReturn`, `PingBuildNo80`, `PingIpv4Loose`).
+
+## A2-1270 slice (`ed_dirty_write`)
+
+- **`ed_dirty_write` (`src/ed_dirty_write.rs`, ROCK-39)**: the
+  A2-1251 (`ec99992`) `/bin/ed` dirty-flag contracts, pinned by
+  host-compiling the pinned `apps/maux/ed.c` with `-DED_HOST`
+  (tree: `$A2_EDW_TREE`, sibling `a2-1263` default) and driving the
+  real binary over scripted stdin in a temp dir -- no transcription
+  of the decision logic. A Rust reference model simulates the exact
+  command subset and predicts per scenario: exit code, stdout byte
+  totals, `q`-warning / EOF-warning / cannot-create stderr counts,
+  and written-file bytes. A successful whole-buffer `w` (default or
+  `1,$`, to the current file, a new file, or an explicit other file)
+  clears `dirty` so `q` quits clean; a partial-range `w`, a failed
+  `w`, and a no-match substitute leave it; append/delete/substitute-
+  hit set it (and reset `warned`); an empty buffer's full `w`
+  counts as saved; `q` warns once then quits on the second `q`,
+  `Q` quits at once, EOF dirty warns and exits 1. Fail-closed source
+  pins hold the `a1 == 1 && a2 == nlines` clear, the `total >= 0`
+  guard, both quit paths, and all three mutator `dirty = 1` sites.
+  Checks are `full_clears`/`partial_keeps`/`mutate_sets`/
+  `fail_keeps`/`empty_full`/`quit_variants`/`pin`/`replay`; nine
+  mutations kill (`FullNotClear`, `PartialClears`, `FailClears`,
+  `InsertNotDirty`, `DeleteNotDirty`, `SubNotDirty`,
+  `EmptyFullNotClear`, `QFirstQuits`, `WarnedNotResetOnInsert`).
   SSC and refuses while netd is resolved on, `YES` drops only the bank
   condition) driven through `cmd_boot` (getty is machine-gated, not
   runlevel-gated); the `ssc_net_holder()` pgrep-style process scan whose

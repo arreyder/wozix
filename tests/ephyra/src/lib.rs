@@ -45,4 +45,5 @@ pub mod getty_service_irq;
 pub mod a2xterm_cr_font;
 pub mod lsslot_via_probe;
 pub mod ping_telnet_guard;
+pub mod ed_dirty_write;
 pub mod zx02;
