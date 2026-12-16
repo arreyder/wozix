@@ -1,8 +1,11 @@
 /* Data-pool test (sdk/maux/include/bankmem.h, kernel SYS_POOL from local
- * maux patch 0004). Run as `cbank N` where N is the pool size the bank
- * configuration should give (0 below 49 banks). Prints failures, a
- * throughput line, then "CBANK OK n" or "CBANK FAILED". `cbank child` is
- * the helper that exits still holding banks. */
+ * maux patch 0004). `cbank` with no argument adapts to the live pool: a
+ * 4 MB RamWorks gives 14 banks (665 KiB), a machine under 49 banks gives
+ * none. `cbank N` additionally requires the pool to be exactly N banks
+ * (0 below 49 banks), which the capture scripts use for the model they
+ * drove. Prints failures, a throughput line, then "CBANK OK n" or
+ * "CBANK FAILED". `cbank child` is the helper that exits still holding
+ * banks. */
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -46,7 +49,13 @@ int main(int argc, char *argv[])
     }
     want = argc > 1 ? (unsigned char)atoi(argv[1]) : 0;
     CHECK(bm_stat(&st) == 0, "stat");
-    CHECK(st.banks == want && st.free == want && st.mine == 0 && st.pages_per_bank == 190, "stat values");
+    if (argc > 1)
+        CHECK(st.banks == want && st.free == want && st.mine == 0 && st.pages_per_bank == 190,
+              "stat values");
+    else {
+        want = st.banks;                /* the live pool is the authority (A2-1254) */
+        CHECK(st.free == want && st.mine == 0 && st.pages_per_bank == 190, "stat values");
+    }
     printf("pool: %u banks (%lu KiB), %u free\n", st.banks, st.banks * BM_BANK_BYTES / 1024, st.free);
 
     if (want == 0) {

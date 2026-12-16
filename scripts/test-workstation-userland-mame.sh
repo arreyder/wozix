@@ -223,7 +223,9 @@ checks() {
     fi
     # the -v run must show the ROM CRC, a slot CRC and the switch page
     if grep -q 'rom crc  D000-FFFF' "$tr"; then say "  ok   lsslot -v prints the motherboard ROM CRC"; else say "  FAIL no ROM CRC"; FAILED=1; fi
-    if grep -q 'rom      C[0-9A-F][0-9A-F]00-C[0-9A-F][0-9A-F]FF crc' "$tr"; then say "  ok   lsslot -v prints per-slot ROM CRCs"; else say "  FAIL no slot ROM CRC"; FAILED=1; fi
+    # A2-1254: C500-C5FF (one slot digit), not the old C0500-C05FF seen on
+    # real silicon. Slots are 1..7; a two-digit hex slot here is the typo.
+    if grep -q 'rom      C[1-7]00-C[1-7]FF crc' "$tr"; then say "  ok   lsslot -v prints per-slot ROM CRCs"; else say "  FAIL no slot ROM CRC"; FAILED=1; fi
     if grep -q 'FBBF=' "$tr"; then say "  ok   lsslot -v prints \$FBBF"; else say "  FAIL no FBBF"; FAILED=1; fi
     if grep -q 'sw raw   C011-1F' "$tr" && grep -q 'switches ' "$tr"; then say "  ok   lsslot -v prints the softswitch page"; else say "  FAIL no softswitch page"; FAILED=1; fi
     # host: the card is clean and block 0 intact

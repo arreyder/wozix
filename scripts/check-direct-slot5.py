@@ -116,7 +116,7 @@ check(slotline(sc, 5) == 'slot 5   SmartPort (A2Pico softSP)',
 check(has(sc, 'softsp   slot 5  block entry C50A, SmartPort C50D'),
       'lsslot -v: its entry points $C50A (block) and $C50D (SmartPort)', sc)
 check(has(sc, 'smartport slot 5  signature 03 00 60 EA'), 'lsslot -v: the SmartPort signature bytes', sc)
-check(has(sc, 'rom      C0500-C05FF crc '), 'lsslot -v: the page is $C500-$C5FF', sc)
+check(has(sc, 'rom      C500-C5FF crc '), 'lsslot -v: the page is $C500-$C5FF', sc)
 check(w is not None and w['w47'][5] == 0,
       'a slot whose ROM is recognised sees no access to +4 to +7 (the softSP, slot 5): %s'
       % (w and w['w47']), sc)

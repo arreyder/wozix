@@ -117,6 +117,11 @@ timeout 1800 python3 -I -B scripts/check-direct-drv.py "$W/sim" "$W/sp.bin" \
 # (W5100) detection, and the cards that must not be taken for one
 echo "== workstation: slot 5 softSP, Uthernet II =="
 timeout 1800 python3 -I -B scripts/check-direct-slot5.py "$W/sim" "$W/slot5" "$W/nsc-only.hdv" "$ROOT"
+# A2-1254: the data pool in both configurations: no pool at 8 banks, and the live RamWorks
+# pool (14 banks here) taken bare and with its own N. A pre-fix cbank failed 3 checks here.
+echo "== workstation: data pool, cbank in both configurations =="
+mkdir -p "$W/cbank"
+timeout 2400 python3 -I -B scripts/check-direct-cbank.py "$W/sim" "$W/sp.bin" "$W/cbank" "$W/ws.hdv" "$ROOT"
 # A2-961: poll() and O_NONBLOCK: pipes, the console, /dev/ttya0, and gateway connections (the
 # last need Go, for scripts/pollgw)
 echo "== workstation: poll() and O_NONBLOCK =="

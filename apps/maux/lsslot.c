@@ -202,11 +202,12 @@ int main(int argc, char **argv)
             /* The slot's own $Cn00-$CnFF page. These are reads of the card's
              * ROM (or, for a Disk II, its registers); $CFFF at the end of the
              * scan deselects whatever this mapped. */
-            tf_puts(1, "rom      C");
-            tf_hex8u(1, slot);
-            tf_puts(1, "00-C");
-            tf_hex8u(1, slot);
-            tf_puts(1, "FF crc ");
+            tf_puts(1, "rom      ");
+            hex16(1, 0xC000u + (slot << 8));            /* C500, not C0500: the
+                                                         * slot's own page */
+            tf_putc(1, '-');
+            hex16(1, 0xC000u + (slot << 8) + 0xFFu);    /* C5FF */
+            tf_puts(1, " crc ");
             hex16(1, lss_crc16(p, 256));
             tf_nl(1);
         }
