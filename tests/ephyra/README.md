@@ -51,7 +51,7 @@ CARGO_BUILD_JOBS=6 cargo run -- perfreplay <perfcase.json> [--mutate] # two iden
 CARGO_BUILD_JOBS=6 cargo run -- tinycase <tinycase.json> [--mutate]  # #6 tinyfmt {"v":i32,"h":u16} (A2-1100)
 CARGO_BUILD_JOBS=6 cargo run -- tinyreplay <tinycase.json> [--mutate] # two identical tinyfmt runs or exit 1
 CARGO_BUILD_JOBS=6 cargo run -- campaign [--cases 150] [--smoke] [--seeds 0xA21100,0xA21101] [--out PATH]
-    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 43 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276)
+    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 44 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276), rc_conf_parse (A2-1278)
 CARGO_BUILD_JOBS=6 cargo run -- guestcov [--slice copy|bank1] [--cases 24] [--out PATH]  # A2-1135 generator comparison
 tests/ephyra/scripts/run-campaign.sh [--cases 150] [--out PATH]  # same, under the 4 GiB cap
 ```
@@ -711,3 +711,20 @@ untouched. Run it under `ulimit -v 4194304`.
   `GettyArgsLump`, `PgTabStop`, `PgFirstSlash`, `HolderDropPpp`,
   `HolderUnused`, `HolderSubstring`, `IrqOnPolled`, `SttyKeepsIrd`,
   `SttyDefaultZero`).
+
+## A2-1278 slice (`rc_conf_parse`)
+
+- **`rc_conf_parse` (`src/rc_conf_parse.rs`, ROCK-44)**: the
+  production boot config parser (`apps/maux/rc_conf.h`, read-only
+  a2-1263 `7b7e9ff`, SHA-256-pinned) driven against independent
+  Rust models over a hex op protocol. Pins defaults, `KEY=VAL`
+  parsing (whitespace, `#` truncation, single/double quotes,
+  CRLF, last-value-wins, unknown keys, >=160-byte line rejection),
+  runlevel presets vs explicit `ENABLE_*` overrides, boolean
+  vocabularies, `ENABLE_INETD=AUTO` override-clearing and the
+  tri-state `ENABLE_GETTY=AUTO`, 63-byte host-string bounds,
+  boot-cmdline `single`/`runlevel=` words, `rc_getty_should_boot`,
+  the service registry/`rc_name_ok`, `rc_conf_set_enable` rewrites,
+  and `rc_parse_pid` bounds. Eight mutations kill (`BoolYes`,
+  `Preset3`, `InetdAuto`, `GettyAuto`, `QuoteStrip`,
+  `SetEnableSwap`, `NameMax`, `BootLevel`).

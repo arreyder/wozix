@@ -51,3 +51,4 @@ pub mod tmpfs_dispatch_ops;
 pub mod telnet_iac_codec;
 pub mod zx02;
 pub mod inetd_conf_parse;
+pub mod rc_conf_parse;

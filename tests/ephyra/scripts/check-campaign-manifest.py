@@ -44,7 +44,7 @@ def check(path):
                      "a2xterm_cr_font", "lsslot_via_probe",
                      "ping_telnet_guard", "ed_dirty_write", "getty_ssc_irq",
                      "tmpfs_dispatch_ops", "telnet_iac_codec",
-                     "inetd_conf_parse", "cb_pool_geom"):
+                     "inetd_conf_parse", "cb_pool_geom", "rc_conf_parse"):
         if required not in {s.get("slice") for s in slices}:
             errors.append("slice missing: %s" % required)
 

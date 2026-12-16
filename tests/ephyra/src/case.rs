@@ -9442,3 +9442,154 @@ fn mutate_icp(c: &IcpCase, g: &mut Source) -> IcpCase {
 pub fn icp_gen() -> impl ephyra::Gen<Value = IcpCase> {
     gen_icp.with_shrink(shrink_icp).with_mutate(mutate_icp).boxed()
 }
+
+// ---- rc_conf_parse slice (A2-1278) ----
+
+/// Upper bound on cases per `RcpCase` (witness bundle needs 8 scenarios).
+pub const RCP_MAX_INPUTS: usize = 8;
+
+/// One rc_conf scenario. `kind` selects:
+///   0 parse (a pattern 0..20)  1 boot_runlevel (a 0..7)
+///   2 getty_should_boot (a pattern, b banks-idx, c ssc)
+///   3 service_lookup (a pattern)  4 set_enable (a pattern)
+///   5 parse_pid (a pattern)  6 name_ok (a pattern)  7 random_parse (b/c/d seed)
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RcpInput {
+    pub kind: u8,
+    pub a: u8,
+    pub b: u8,
+    pub c: u8,
+    pub d: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RcpCase {
+    pub inputs: Vec<RcpInput>,
+}
+
+impl RcpCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= RCP_MAX_INPUTS
+            && self.inputs.iter().all(|i| {
+                match i.kind {
+                    0 => i.a <= 20 && i.b == 0 && i.c == 0 && i.d == 0,
+                    1 => i.a <= 7 && i.b == 0 && i.c == 0 && i.d == 0,
+                    2 => i.a <= 4 && i.b <= 3 && i.c <= 1 && i.d == 0,
+                    3 => i.a <= 16 && i.b == 0 && i.c == 0 && i.d == 0,
+                    4 => i.a <= 10 && i.b == 0 && i.c == 0 && i.d == 0,
+                    5 => i.a <= 11 && i.b == 0 && i.c == 0 && i.d == 0,
+                    6 => i.a <= 16 && i.b == 0 && i.c == 0 && i.d == 0,
+                    7 => i.a == 0,
+                    _ => false,
+                }
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 5
+    }
+}
+
+fn rcp_input(g: &mut Source) -> RcpInput {
+    let kind = g.int(0u8..=7);
+    match kind {
+        0 => RcpInput { kind, a: g.int(0u8..=20), b: 0, c: 0, d: 0 },
+        1 => RcpInput { kind, a: g.int(0u8..=7), b: 0, c: 0, d: 0 },
+        2 => RcpInput { kind, a: g.int(0u8..=4), b: g.int(0u8..=3), c: g.int(0u8..=1), d: 0 },
+        3 => RcpInput { kind, a: g.int(0u8..=16), b: 0, c: 0, d: 0 },
+        4 => RcpInput { kind, a: g.int(0u8..=10), b: 0, c: 0, d: 0 },
+        5 => RcpInput { kind, a: g.int(0u8..=11), b: 0, c: 0, d: 0 },
+        6 => RcpInput { kind, a: g.int(0u8..=16), b: 0, c: 0, d: 0 },
+        _ => RcpInput { kind, a: 0, b: g.int(0u8..=255), c: g.int(0u8..=255), d: g.int(0u8..=255) },
+    }
+}
+
+fn gen_rcp(g: &mut Source) -> RcpCase {
+    let mut inputs: Vec<RcpInput> = Vec::new();
+    match g.int(0u32..5) {
+        0 => {
+            // Mutation witness bundle (one tripwire per mutation).
+            for (kind, a, b, c, d) in [(0u8, 0u8, 0u8, 0u8, 0u8), (0, 3, 0, 0, 0), (0, 6, 0, 0, 0), (0, 5, 0, 0, 0), (0, 14, 0, 0, 0), (4, 0, 0, 0, 0), (4, 6, 0, 0, 0), (1, 1, 0, 0, 0)] {
+                inputs.push(RcpInput { kind, a, b, c, d });
+            }
+        }
+        1 => {
+            for (kind, a, b, c, d) in [(0u8, 1u8, 0u8, 0u8, 0u8), (0, 2, 0, 0, 0), (0, 15, 0, 0, 0), (0, 16, 0, 0, 0), (1, 3, 0, 0, 0), (2, 4, 3, 1, 0), (4, 2, 0, 0, 0), (5, 5, 0, 0, 0)] {
+                inputs.push(RcpInput { kind, a, b, c, d });
+            }
+        }
+        2 => {
+            inputs = vec![
+                RcpInput { kind: 0, a: 10, b: 0, c: 0, d: 0 },
+                RcpInput { kind: 0, a: 11, b: 0, c: 0, d: 0 },
+                RcpInput { kind: 0, a: 13, b: 0, c: 0, d: 0 },
+                RcpInput { kind: 3, a: 12, b: 0, c: 0, d: 0 },
+                RcpInput { kind: 4, a: 4, b: 0, c: 0, d: 0 },
+                RcpInput { kind: 5, a: 9, b: 0, c: 0, d: 0 },
+                RcpInput { kind: 2, a: 0, b: 2, c: 1, d: 0 },
+                RcpInput { kind: 7, a: 0, b: 7, c: 3, d: 9 },
+            ];
+        }
+        3 => {
+            let n = g.int(2usize..=RCP_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(rcp_input(g));
+            }
+        }
+        _ => {
+            inputs.push(rcp_input(g));
+        }
+    }
+    inputs.truncate(RCP_MAX_INPUTS);
+    RcpCase { inputs }
+}
+
+fn shrink_rcp(c: &RcpCase, visitor: &mut dyn FnMut(RcpCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: RcpCase, visitor: &mut dyn FnMut(RcpCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(RcpCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        for field in 0..4usize {
+            let mut v = c.clone();
+            let old = v.inputs[i].clone();
+            let pulled = match field {
+                0 if old.a != 0 => { v.inputs[i].a = 0; true }
+                1 if old.b != 0 => { v.inputs[i].b = 0; true }
+                2 if old.c != 0 => { v.inputs[i].c = 0; true }
+                3 if old.d != 0 => { v.inputs[i].d = 0; true }
+                _ => false,
+            };
+            if pulled {
+                try_visit(v, visitor)?;
+            }
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_rcp(c: &RcpCase, g: &mut Source) -> RcpCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = rcp_input(g);
+    } else if m.inputs.len() < RCP_MAX_INPUTS {
+        m.inputs.push(rcp_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the rc_conf_parse slice, shrinker/mutator attached.
+pub fn rcp_gen() -> impl ephyra::Gen<Value = RcpCase> {
+    gen_rcp.with_shrink(shrink_rcp).with_mutate(mutate_rcp).boxed()
+}

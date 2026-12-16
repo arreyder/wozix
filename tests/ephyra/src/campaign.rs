@@ -40,6 +40,7 @@ use crate::case::{
     TdoCase, TdoInput, tdo_gen,
     TioCase, TioInput, tio_gen,
     IcpCase, icp_gen,
+    RcpCase, rcp_gen,
 };
 use crate::guest::{self, CaptureSummary};
 use crate::ticket::FailureRecord;
@@ -1907,6 +1908,7 @@ find_arms! {
     "telnet_iac_codec" => tio_gen(), TioCase, crate::telnet_iac_codec::run_tio_clean;
     "inetd_conf_parse" => icp_gen(), IcpCase, crate::inetd_conf_parse::run_icp_clean;
     "getty_service_irq" => gia_gen(), GiaCase, crate::getty_service_irq::run_gia_clean;
+    "rc_conf_parse" => rcp_gen(), RcpCase, crate::rc_conf_parse::run_rcp_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4665,7 +4667,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 43] = [
+const SLICES: [(&str, SliceFn); 44] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4709,6 +4711,7 @@ const SLICES: [(&str, SliceFn); 43] = [
     ("telnet_iac_codec", run_tio_slice),
     ("inetd_conf_parse", run_icp_slice),
     ("cb_pool_geom", run_cb_slice),
+    ("rc_conf_parse", run_rcp_slice),
 ];
 
 // Keep CardState referenced for coverage consumers of copy cases.
@@ -4720,3 +4723,63 @@ fn _card(card: CardState) -> u64 {
 fn _kinds(k: VfsKind, o: OpKind) -> (VfsKind, OpKind) {
     (k, o)
 }
+fn run_rcp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<RcpCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_rc_conf_parse", seed, budget), rcp_gen(), |case: RcpCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            if case.inputs.iter().any(|i| i.kind == 0) { a.coverage.insert("parse".into()); }
+            if case.inputs.iter().any(|i| i.kind == 1) { a.coverage.insert("boot_runlevel".into()); }
+            if case.inputs.iter().any(|i| i.kind == 2) { a.coverage.insert("getty_boot".into()); }
+            if case.inputs.iter().any(|i| i.kind == 3) { a.coverage.insert("service_lookup".into()); }
+            if case.inputs.iter().any(|i| i.kind == 4) { a.coverage.insert("set_enable".into()); }
+            if case.inputs.iter().any(|i| i.kind == 5) { a.coverage.insert("parse_pid".into()); }
+            if case.inputs.iter().any(|i| i.kind == 6) { a.coverage.insert("name_ok".into()); }
+            if case.inputs.iter().any(|i| i.kind == 7) { a.coverage.insert("random_parse".into()); }
+            if case.inputs.iter().any(|i| i.kind == 0 && i.a == 5) { a.coverage.insert("getty_auto".into()); }
+            if case.inputs.iter().any(|i| i.kind == 0 && i.a == 6) { a.coverage.insert("inetd_auto".into()); }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::rc_conf_parse::run_rcp(&case, crate::rc_conf_parse::RcpMut::Clean) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::rc_conf_parse::rcp_witness_case());
+    let modes = crate::rc_conf_parse::RCP_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::rc_conf_parse::run_rcp(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::rc_conf_parse::run_rcp(c, crate::rc_conf_parse::RcpMut::Clean),
+            crate::rc_conf_parse::run_rcp(c, crate::rc_conf_parse::RcpMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("rc_conf_parse", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
