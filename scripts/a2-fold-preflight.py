@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""a2-fold-preflight.py -- deterministic multi-branch fold/merge map (RC3 prep).
+
+    a2-fold-preflight.py --repo DIR --base REF --candidates REF [REF...] [--json]
+    a2-fold-preflight.py --self-test
+
+For each candidate ref: resolve it, check whether the commit is
+reachable from at least one named ref (branch/tag --contains), and list
+its changed files against `git merge-base <base> <candidate>`.  Then
+compute the pairwise overlapping-file matrix: every file touched by
+>=2 candidates (the files a fold worker must hand-resolve), plus a
+suggested merge order -- smallest total overlap first, disjoint
+candidates first, highest-overlap last (ties: fewer changed files,
+then ref name).
+
+Exit 0 on clean analysis (overlaps are informational), 2 when any ref
+fails to resolve or a git query fails.  Read-only: nothing is fetched,
+checked out, or written.  Output is deterministic (sorted keys/files).
+"""
+import argparse
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+class FoldError(ValueError):
+    pass
+
+
+def git(repo, *args, check=True):
+    r = subprocess.run(["git", "-C", str(repo), *args],
+                       capture_output=True, text=True, timeout=120)
+    if check and r.returncode != 0:
+        raise FoldError(f"git {' '.join(args)} failed in {repo}: "
+                        f"{r.stderr.strip()[:200]}")
+    return r
+
+
+def resolve(repo, ref):
+    r = git(repo, "rev-parse", "--verify", f"{ref}^{{commit}}", check=False)
+    if r.returncode != 0:
+        raise FoldError(f"cannot resolve ref {ref!r} in {repo}")
+    return r.stdout.strip()
+
+
+def containing_refs(repo, sha):
+    refs = []
+    for kind in ("branch", "tag"):
+        r = git(repo, kind, "--contains", sha,
+                "--format=%(refname:short)", check=False)
+        if r.returncode == 0:
+            refs.extend(ln.strip() for ln in r.stdout.splitlines() if ln.strip())
+    return sorted(set(refs))
+
+
+def changed_files(repo, base_sha, cand_sha):
+    r = git(repo, "merge-base", base_sha, cand_sha, check=False)
+    if r.returncode != 0 or not r.stdout.strip():
+        raise FoldError(f"no merge-base for {cand_sha[:12]} against "
+                          f"{base_sha[:12]} in {repo}")
+    mb = r.stdout.strip()
+    r = git(repo, "diff", "--name-only", mb, cand_sha)
+    files = sorted(ln for ln in r.stdout.splitlines() if ln.strip())
+    return mb, files
+
+
+def analyze(repo, base_ref, candidate_refs):
+    base_sha = resolve(repo, base_ref)
+    seen = {}
+    unresolved = []
+    for ref in candidate_refs:
+        try:
+            sha = resolve(repo, ref)
+        except FoldError:
+            unresolved.append(ref)
+            continue
+        seen.setdefault(sha, ref)
+    if unresolved:
+        raise FoldError("unresolvable ref(s): " + ", ".join(unresolved))
+    candidates = []
+    for sha in sorted(seen):
+        ref = seen[sha]
+        refs = containing_refs(repo, sha)
+        mb, files = changed_files(repo, base_sha, sha)
+        candidates.append({
+            "ref": ref, "sha": sha, "reachable": bool(refs),
+            "named_refs": refs, "merge_base": mb, "files": files,
+        })
+    candidates.sort(key=lambda c: c["ref"])
+    by_file = {}
+    for c in candidates:
+        for f in c["files"]:
+            by_file.setdefault(f, []).append(c["ref"])
+    overlaps = {f: sorted(rs) for f, rs in sorted(by_file.items())
+                if len(rs) >= 2}
+    def score(c):
+        s = sum(len(by_file[f]) - 1 for f in c["files"] if f in overlaps)
+        return (s, len(c["files"]), c["ref"])
+    order = [c["ref"] for c in sorted(candidates, key=score)]
+    return {
+        "base": {"ref": base_ref, "sha": base_sha},
+        "candidates": candidates,
+        "overlaps": overlaps,
+        "overlap_count": len(overlaps),
+        "suggested_order": order,
+    }
+
+
+def render_text(result):
+    lines = [
+        f"base: {result['base']['ref']} ({result['base']['sha'][:12]})",
+        f"candidates: {len(result['candidates'])}",
+    ]
+    for c in result["candidates"]:
+        reach = ("reachable via " + ", ".join(c["named_refs"])
+                 if c["reachable"] else "NOT reachable from any named ref")
+        lines.append(f"  {c['ref'][:12]} {c['sha'][:12]} merge-base "
+                     f"{c['merge_base'][:12]} files={len(c['files'])} {reach}")
+    lines.append(f"overlapping files ({result['overlap_count']}):")
+    if result["overlaps"]:
+        for f, refs in result["overlaps"].items():
+            lines.append(f"  {f}: {', '.join(refs)}")
+    else:
+        lines.append("  (none -- all candidates disjoint)")
+    lines.append("suggested merge order (smallest overlap first): "
+                 + " -> ".join(result["suggested_order"]))
+    return "\n".join(lines) + "\n"
+
+
+def self_test():
+    ok = True
+
+    def check(label, cond, detail=""):
+        nonlocal ok
+        print("  self-test %s: %s %s" % (label, "PASS" if cond else "FAIL", detail))
+        ok = ok and cond
+
+    with tempfile.TemporaryDirectory(prefix="a2fold-test-") as td:
+        repo = Path(td) / "repo"
+        repo.mkdir()
+
+        def git(*a, **kw):
+            return subprocess.run(["git", "-C", str(repo), *a],
+                                  capture_output=True, text=True, **kw)
+
+        def commit_file(name, content, msg):
+            p = repo / name
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content)
+            git("add", "-A")
+            git("commit", "-qm", msg)
+            return git("rev-parse", "HEAD").stdout.strip()
+
+        git("init", "-q")
+        git("config", "user.email", "t@example.com")
+        git("config", "user.name", "Tester")
+        base = commit_file("common.txt", "base\n", "base")
+        git("branch", "basebr")
+        # Disjoint candidate C (own branch off base).
+        git("checkout", "-q", "-b", "candC", base)
+        sha_c = commit_file("c-only.txt", "c\n", "c")
+        # Overlapping candidates A and B (both touch shared.txt).
+        git("checkout", "-q", "-b", "candA", base)
+        commit_file("shared.txt", "a\n", "a1")
+        sha_a = commit_file("a-only.txt", "a\n", "a2")
+        git("checkout", "-q", "-b", "candB", base)
+        commit_file("shared.txt", "b\n", "b1")
+        sha_b = commit_file("b-only.txt", "b\n", "b2")
+
+        result = analyze(repo, base, [sha_a, sha_b, sha_c])
+        check("overlapping file detected with exact path",
+              result["overlaps"] == {"shared.txt": sorted([sha_a, sha_b])},
+              str(result["overlaps"]))
+        check("disjoint candidate suggested first",
+              result["suggested_order"][0] == sha_c,
+              str(result["suggested_order"]))
+        check("all candidates reachable from named refs",
+              all(c["reachable"] for c in result["candidates"]))
+        # Disjoint-only set: zero overlaps.
+        git("checkout", "-q", "-b", "candD", base)
+        sha_d = commit_file("d-only.txt", "d\n", "d")
+        result2 = analyze(repo, base, [sha_c, sha_d])
+        check("disjoint branches = 0 overlaps",
+              result2["overlaps"] == {} and result2["overlap_count"] == 0)
+        # JSON deterministic across two runs.
+        j1 = json.dumps(result, sort_keys=True)
+        j2 = json.dumps(analyze(repo, base, [sha_a, sha_b, sha_c]),
+                        sort_keys=True)
+        check("JSON output valid & deterministic",
+              j1 == j2 and json.loads(j1)["base"]["sha"] == base)
+        # CLI subprocess: invalid ref exits 2.
+        exe = [sys.executable, str(Path(__file__).resolve())]
+        r = subprocess.run(exe + ["--repo", str(repo), "--base", base,
+                                  "--candidates", "no-such-ref-xyz"],
+                           capture_output=True, text=True)
+        check("invalid ref exits 2", r.returncode == 2
+              and "no-such-ref-xyz" in r.stderr, f"rc={r.returncode}")
+        # CLI JSON smoke.
+        r = subprocess.run(exe + ["--repo", str(repo), "--base", base,
+                                  "--candidates", sha_a, sha_b, "--json"],
+                           capture_output=True, text=True)
+        payload = json.loads(r.stdout) if r.returncode == 0 else {}
+        check("CLI --json overlaps shared.txt",
+              r.returncode == 0
+              and payload.get("overlaps", {}).keys() == {"shared.txt"})
+    print("a2-fold-preflight: SELF-TEST %s" % ("PASS" if ok else "FAIL"))
+    return 0 if ok else 1
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--repo", type=Path, default=Path("."),
+                    help="repository dir (default: current directory)")
+    ap.add_argument("--base", default=None, help="base ref")
+    ap.add_argument("--candidates", nargs="+", default=None,
+                    help="candidate refs/SHAs to compare")
+    ap.add_argument("--json", action="store_true", help="emit JSON only")
+    ap.add_argument("--self-test", action="store_true",
+                    help="run the temp-repo controls and exit")
+    args = ap.parse_args(argv)
+    if args.self_test:
+        return self_test()
+    if not args.base or not args.candidates:
+        ap.error("--base REF and --candidates REF... are required "
+                 "(or --self-test)")
+    try:
+        result = analyze(args.repo, args.base, args.candidates)
+    except FoldError as e:
+        print(f"a2-fold-preflight: {e}", file=sys.stderr)
+        return 2
+    if args.json:
+        sys.stdout.write(json.dumps(result, sort_keys=True, indent=1) + "\n")
+    else:
+        sys.stdout.write(render_text(result))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

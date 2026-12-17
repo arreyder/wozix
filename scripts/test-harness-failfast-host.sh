@@ -137,5 +137,9 @@ else
     echo "  skip ctxpack helper (scripts/a2-ctxpack-helper.py not shipped)"
 fi
 
+echo "== A2-1449: a2-fold-preflight overlap map =="
+out=$(python3 scripts/a2-fold-preflight.py --self-test 2>&1); rc=$?
+{ [ $rc -eq 0 ] && case "$out" in *"SELF-TEST PASS"*) true;; *) false;; esac; }; note $? "a2-fold-preflight --self-test: overlaps/JSON/refusals (rc=$rc)"
+
 echo "harness-failfast-host: PASS=$PASS FAIL=$FAIL elapsed=${START:+}$(ms)ms"
 [ "$FAIL" = 0 ] && [ "$PASS" -ge 10 ]
