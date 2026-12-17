@@ -30,6 +30,7 @@ static int test_pipe(int fds[2])
     return -1;
 }
 #define pipe test_pipe
+#define INETD_HOST_TEST               /* A2-1468: the pipe bridge, as the guard expects */
 #include "../../apps/maux/inetd.c"
 #undef pipe
 #elif defined(TEST_SERVICE)
