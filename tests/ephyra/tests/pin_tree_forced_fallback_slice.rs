@@ -63,6 +63,8 @@ fn forced_fallback_resolves_every_pinned_slice() {
     check("pty_open_exclusivity_and_inetd_reaccept_contract", a2::pty_exclusivity_reaccept::per_tree(), a2::pty_exclusivity_reaccept::per_pins);
     check("mshwrap_poll_16bit_clamp_contract", a2::mshwrap_poll_clamp::msp_tree(), a2::mshwrap_poll_clamp::msp_pins);
     check("a2mux_core_state_contract", a2::a2mux_core_state::amx_tree(), a2::a2mux_core_state::amx_pins);
+    check("wpu_rp2350_bsp_contract", a2::wpu_rp2350_bsp_contract::wsp_tree(), a2::wpu_rp2350_bsp_contract::wsp_pins);
+    check("wpu_fpga_bus_trace_contract", a2::wpu_fpga_bus_trace_contract::wfb_tree(), a2::wpu_fpga_bus_trace_contract::wfb_pins);
     check("cogs_aq_once_lease", a2::cogs_aq_once_lease::ca_tree(), a2::cogs_aq_once_lease::ca_pins);
     check("cogs_async_fetch", a2::cogs_async_fetch::caf_tree(), a2::cogs_async_fetch::caf_pins);
     check("cogs_hash_pkg_manifest", a2::cogs_hash_pkg_manifest::hp_tree(), a2::cogs_hash_pkg_manifest::hp_pins);

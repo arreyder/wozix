@@ -2327,3 +2327,41 @@ spellings. All 82 slices pass `campaign --smoke` with the switch on.
   first-free slot allocation, spawn guard, `TERM=vt100`).
   10 mutations, all killed behaviourally (0 build-error, 0
   struct-only kills), clean witness first.
+
+## A2-1561 slices (`wpu_rp2350_bsp_contract` ROCK-112, `wpu_fpga_bus_trace_contract` ROCK-113)
+
+- **`wpu_rp2350_bsp_contract` (`src/wpu_rp2350_bsp_contract.rs`)**:
+  pins A2-1551 (`a262b7e2`) via `pin_tree` git-object fallback
+  (`firmware/wpu-rp2350/{include/wpu_abi.h,include/wpu_bsp.h,src/wpu_crc.c,
+  src/wpu_ring.c,src/wpu_proto.c,src/wpu_board_a2pico2.c,src/wpu_board_cogs.c}`).
+  A model of the WPU v0.1 contract over facts parsed from the pinned
+  sources: the wire ABI constants; a conforming sender always builds
+  frames with the ABI-fixed CRC-16/CCITT-FALSE (0x1021/0xFFFF) over
+  header+payload while the receiver uses the parsed poly/init and the
+  chained `wpu_crc16_update` scope (guarding the A2-1551 header-only CRC
+  bug that faulted every nonzero-payload frame); the version/length/
+  request-type gates and their distinct fault statuses; the ring
+  power-of-two and min-cap init gates plus the write/read clamps; the
+  board posture (A2Pico2 reversible UF2+BOOTSEL, CoGS carrier
+  `coGS_guard` + `WPU_REC_OWNER_ONLY` + owner-gated reset cap, both pin
+  maps UNPROBED) and the validator's guard-without-owner / duplicate
+  probed-GPIO refusals. 14 mutations, all killed behaviourally
+  (0 build-error, 0 struct-only kills), clean witness first.
+- **`wpu_fpga_bus_trace_contract` (`src/wpu_fpga_bus_trace_contract.rs`)**:
+  pins A2-1559 (`0911bd0e`) via `pin_tree` git-object fallback
+  (`docs/hardware/wpu/a2fpga-bus-trace-architecture.md`,
+  `firmware/wpu-fpga/{include/a2fpga_trace.h,include/a2fpga_capture.h,
+  include/a2fpga_replay.h,src/a2fpga_capture.c,src/a2fpga_replay.c,
+  test/test_a2fpga_trace.c}`). A model of the passive `a2trace_v1`
+  core over facts parsed from the pinned sources: capture policy
+  (trigger OFF/ONLY/WINDOW with the trigger event inside the window,
+  overwrite + drop accounting, wrapping 32-bit deltas, address/$C0xx/
+  flag filters); the codec's five validations (magic, header/record
+  sizes, whole records, `recorded` agreement, truncated-record and
+  `total_cycles` rejection); the fabric LUT budget and 64 KiB ring
+  identity; the read-only passive posture (PASSIVE ONLY claim and the
+  absence of any bus-drive construct); and replay semantics (SYNC
+  opcode fetches, $C0xx histogram + softswitch/slot split, marker
+  records not counted as reads, IRQ->RTI latency, max IRQ gap).
+  19 mutations, all killed behaviourally (0 build-error, 0
+  struct-only kills), clean witness first.

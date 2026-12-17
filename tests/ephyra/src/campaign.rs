@@ -93,6 +93,8 @@ use crate::case::{
     PerCase, per_gen,
     MspCase, msp_gen,
     AmxCase, amx_gen,
+    WspCase, wsp_gen,
+    WfbCase, wfb_gen,
     LhiCase, LhiInput, lhi_gen,
     CdfCase, cdf_gen,
     MrrCase, mrr_gen,
@@ -2036,6 +2038,8 @@ find_arms! {
     "pty_open_exclusivity_and_inetd_reaccept_contract" => per_gen(), PerCase, crate::pty_exclusivity_reaccept::run_per_clean;
     "mshwrap_poll_16bit_clamp_contract" => msp_gen(), MspCase, crate::mshwrap_poll_clamp::run_msp_clean;
     "a2mux_core_state_contract" => amx_gen(), AmxCase, crate::a2mux_core_state::run_amx_clean;
+    "wpu_rp2350_bsp_contract" => wsp_gen(), WspCase, crate::wpu_rp2350_bsp_contract::run_wsp_clean;
+    "wpu_fpga_bus_trace_contract" => wfb_gen(), WfbCase, crate::wpu_fpga_bus_trace_contract::run_wfb_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4794,7 +4798,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 111] = [
+const SLICES: [(&str, SliceFn); 113] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4906,6 +4910,8 @@ const SLICES: [(&str, SliceFn); 111] = [
     ("pty_open_exclusivity_and_inetd_reaccept_contract", run_per_slice),
     ("mshwrap_poll_16bit_clamp_contract", run_msp_slice),
     ("a2mux_core_state_contract", run_amx_slice),
+    ("wpu_rp2350_bsp_contract", run_wsp_slice),
+    ("wpu_fpga_bus_trace_contract", run_wfb_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -8831,6 +8837,92 @@ fn run_msp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("mshwrap_poll_16bit_clamp_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_wsp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<WspCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_wpu_rp2350_bsp_contract", seed, budget), wsp_gen(), |case: WspCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind { 0 => "wsp_crc_chain".into(), 1 => "wsp_framing_gate".into(), 2 => "wsp_ring_ops".into(), _ => "wsp_board_guard".into() });
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::wpu_rp2350_bsp_contract::run_wsp_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::wpu_rp2350_bsp_contract::wsp_witness_case());
+    let modes = crate::wpu_rp2350_bsp_contract::WSP_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::wpu_rp2350_bsp_contract::run_wsp(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::wpu_rp2350_bsp_contract::run_wsp(c, crate::wpu_rp2350_bsp_contract::WspMut::Clean),
+            crate::wpu_rp2350_bsp_contract::run_wsp(c, crate::wpu_rp2350_bsp_contract::WspMut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("wpu_rp2350_bsp_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_wfb_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<WfbCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_wpu_fpga_bus_trace_contract", seed, budget), wfb_gen(), |case: WfbCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind { 0 => "wfb_capture_policy".into(), 1 => "wfb_trace_codec".into(), 2 => "wfb_budget_passive".into(), _ => "wfb_replay_stats".into() });
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::wpu_fpga_bus_trace_contract::run_wfb_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::wpu_fpga_bus_trace_contract::wfb_witness_case());
+    let modes = crate::wpu_fpga_bus_trace_contract::WFB_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::wpu_fpga_bus_trace_contract::run_wfb(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::wpu_fpga_bus_trace_contract::run_wfb(c, crate::wpu_fpga_bus_trace_contract::WfbMut::Clean),
+            crate::wpu_fpga_bus_trace_contract::run_wfb(c, crate::wpu_fpga_bus_trace_contract::WfbMut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("wpu_fpga_bus_trace_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 fn run_amx_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
