@@ -56,6 +56,25 @@ CARGO_BUILD_JOBS=6 cargo run -- guestcov [--slice copy|bank1] [--cases 24] [--ou
 tests/ephyra/scripts/run-campaign.sh [--cases 150] [--out PATH]  # same, under the 4 GiB cap
 ```
 
+Fast preflight (A2-1436 / HF-05 + CB-03): host tools, `A2_*_TREE`
+overrides, sibling/probe-path reachability, DUT build dir, ccache
+writability and the `/tmp` lifecycle in under a second, before any
+cargo target:
+
+```bash
+tests/ephyra/scripts/rock-doctor.py                 # exit 1 on any FAIL
+tests/ephyra/scripts/rock-doctor.py --prune-tmp --dry-run
+tests/ephyra/scripts/rock-doctor.py --prune-tmp --max-age-min 20
+tests/ephyra/scripts/rock-doctor.py --self-test     # isolated temp dirs only
+```
+
+`run-campaign.sh` exports `CARGO_HOME=/tmp/wozix-cargo-home` when that
+directory exists; a pre-build done under a different `CARGO_HOME` is
+invalidated and `cargo run` then re-links under the 4 GiB cap, where
+`rustc-LLVM` dies with `out of memory`. Build once with the same
+`CARGO_HOME` first: `CARGO_HOME=/tmp/wozix-cargo-home cargo build --offline
+--bin a2-ephyra` (uncapped), then run the wrapper.
+
 Run `cargo test` under a hard memory cap, e.g. `ulimit -v 4194304`
 (4 GiB), so any runaway allocation aborts in-process.
 

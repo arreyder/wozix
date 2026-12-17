@@ -4,8 +4,8 @@
 //! MAME-qualified a2-1343 (`187b6248`) HOST-side by source
 //! analysis + simulation.
 //!
-//! Pinned artifacts (SHA-256, `$A2_BYE_UNIT_TREE`, sibling
-//! `a2-1343` default):
+//! Pinned artifacts (SHA-256, `$A2_BYE_CHAINBOOT_TREE` override,
+//! legacy `$A2_BYE_UNIT_TREE` fallback, sibling `a2-1343` default):
 //! `os/maux/direct/kernel/0036-A2-1294-bye-unit-chainboot.patch`,
 //! `scripts/check-bye-unit.py`, `scripts/check-bye-args.py`,
 //! plus `os/maux/a2boot/handoff.h` (the header the checker
@@ -38,26 +38,47 @@ const REL_UNIT: &str = "scripts/check-bye-unit.py";
 const REL_ARGS: &str = "scripts/check-bye-args.py";
 const REL_HDR: &str = "os/maux/a2boot/handoff.h";
 
-/// Resolve the pinned a2-1343 tree (`$A2_BYE_UNIT_TREE`,
-/// sibling `a2-1343`, then root) by the 0036 patch pin.
-pub fn buc_tree() -> Result<std::path::PathBuf, String> {
+/// Candidate trees for this slice, in precedence order: the dedicated
+/// `$A2_BYE_CHAINBOOT_TREE` override, the legacy `$A2_BYE_UNIT_TREE`
+/// fallback (`bye_unit_handoff` keeps owning that name), the sibling
+/// `a2-1343`, then the repo root.
+pub fn buc_candidate_trees(
+    chainboot: Option<&str>,
+    unit: Option<&str>,
+    root: &Path,
+) -> Vec<std::path::PathBuf> {
     let mut cands: Vec<std::path::PathBuf> = Vec::new();
-    if let Ok(p) = std::env::var("A2_BYE_UNIT_TREE") {
+    if let Some(p) = chainboot {
         cands.push(std::path::PathBuf::from(p));
     }
-    let root = crate::driver::root();
+    if let Some(p) = unit {
+        cands.push(std::path::PathBuf::from(p));
+    }
     if let Some(parent) = root.parent() {
         cands.push(parent.join("a2-1343"));
     }
-    cands.push(root);
+    cands.push(root.to_path_buf());
+    cands
+}
+
+/// Resolve the pinned a2-1343 tree (`$A2_BYE_CHAINBOOT_TREE`,
+/// then legacy `$A2_BYE_UNIT_TREE`, sibling `a2-1343`, then root)
+/// by the 0036 patch pin.
+pub fn buc_tree() -> Result<std::path::PathBuf, String> {
+    let chainboot = std::env::var("A2_BYE_CHAINBOOT_TREE").ok();
+    let unit = std::env::var("A2_BYE_UNIT_TREE").ok();
+    let root = crate::driver::root();
     let mut tried = Vec::new();
-    for p in cands {
+    for p in buc_candidate_trees(chainboot.as_deref(), unit.as_deref(), &root) {
         if crate::sha256::sha256_hex(&std::fs::read(p.join(REL_PATCH)).unwrap_or_default()) == PATCH_SHA {
             return Ok(p);
         }
         tried.push(p.display().to_string());
     }
-    Err(format!("no pinned bye-unit tree ({}); set A2_BYE_UNIT_TREE", tried.join(", ")))
+    Err(format!(
+        "no pinned bye-unit tree ({}); set A2_BYE_CHAINBOOT_TREE (A2_BYE_UNIT_TREE is a fallback)",
+        tried.join(", ")
+    ))
 }
 
 /// Fail-closed source pins against the pinned a2-1343 bytes.
@@ -639,5 +660,27 @@ mod tests {
             sigs.insert(r.failure_signature.expect("signature"));
         }
         assert!(sigs.len() >= 8, "distinct signatures: {sigs:?}");
+    }
+
+    #[test]
+    fn chainboot_tree_env_overrides_unit_tree() {
+        let root = Path::new("/worktrees/a2-1436");
+        // The dedicated A2_BYE_CHAINBOOT_TREE wins over the legacy
+        // A2_BYE_UNIT_TREE name, which bye_unit_handoff still owns.
+        let c = buc_candidate_trees(Some("/trees/chainboot"), Some("/trees/unit"), root);
+        assert_eq!(c[0], std::path::PathBuf::from("/trees/chainboot"));
+        assert_eq!(c[1], std::path::PathBuf::from("/trees/unit"));
+        // Legacy-only setups keep working through the fallback.
+        let c = buc_candidate_trees(None, Some("/trees/unit"), root);
+        assert_eq!(c[0], std::path::PathBuf::from("/trees/unit"));
+        // Neither variable set: sibling a2-1343, then the repo root.
+        let c = buc_candidate_trees(None, None, root);
+        assert_eq!(
+            c,
+            vec![
+                std::path::PathBuf::from("/worktrees/a2-1343"),
+                std::path::PathBuf::from("/worktrees/a2-1436")
+            ]
+        );
     }
 }
