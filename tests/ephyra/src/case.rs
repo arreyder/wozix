@@ -18313,3 +18313,222 @@ fn mutate_xm(c: &XmCase, g: &mut Source) -> XmCase {
 pub fn xm_gen() -> impl ephyra::Gen<Value = XmCase> {
     gen_xm.with_shrink(shrink_xm).with_mutate(mutate_xm).boxed()
 }
+
+// ---- ansi_color_remote slice (A2-1472, ROCK-86) ----
+
+/// Upper bound on inputs per `AncCase` (witness bundle needs ~40).
+pub const ANC_MAX_INPUTS: usize = 48;
+
+/// One ansi_color_remote scenario:
+///   kind 0 (a2xterm SGR): `p0` = number of SGR codes (0..4), `p1..p4` =
+///   the codes, `p5` = suffix (0 = 'A' only, 1 = 'A' ESC[m 'B',
+///   2 = 'A' ESC[0m 'B', 3 = 'A' ESC[p6m 'B'), `p7` unused (0);
+///   kind 1 (color gate resolve): `p0` = mode (0 auto, 1 always, 2 never),
+///   `p1` = tty, `p2` = TERM index (see `ANC_TERMS`/NULL), `p3` = NO_COLOR;
+///   kind 2 (color gate parse): `p0` = 3, `p1` = value index (see
+///   `ANC_PARSE_VALUES`); `p2..p7` must be 0;
+///   kind 3 (AllocColor): `p0/p1/p2` = r/g/b bytes, rest 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AncInput {
+    pub kind: u8,
+    pub p0: u32,
+    pub p1: u32,
+    pub p2: u32,
+    pub p3: u32,
+    pub p4: u32,
+    pub p5: u32,
+    pub p6: u32,
+    pub p7: u32,
+}
+
+impl AncInput {
+    fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32, p4: u32, p5: u32, p6: u32, p7: u32) -> AncInput {
+        AncInput { kind, p0, p1, p2, p3, p4, p5, p6, p7 }
+    }
+}
+
+/// TERM strings by index; index 16 is NULL.
+pub const ANC_TERMS: [&str; 16] = [
+    "", "xterm", "xterm-256color", "vt100", "vt220", "ansi", "screen", "tmux-3a",
+    "linux", "dumb", "unknown-xyz", "st-25", "rxvt-unicode", "alacritty", "kitty", "cygwin",
+];
+/// Parse values by index; index 0 is NULL.
+pub const ANC_PARSE_VALUES: [&str; 11] = [
+    "", "", "auto", "always", "yes", "force", "never", "no", "none", "bogus", "ALWAYS",
+];
+pub const ANC_SGR_CODES: [u32; 16] = [0, 1, 22, 30, 31, 32, 37, 39, 40, 41, 47, 49, 90, 38, 5, 99];
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AncCase {
+    pub inputs: Vec<AncInput>,
+}
+
+impl AncCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= ANC_MAX_INPUTS
+            && self.inputs.iter().all(|i| match i.kind {
+                0 => i.p0 <= 4 && i.p5 <= 3 && i.p7 == 0
+                    && [i.p1, i.p2, i.p3, i.p4, i.p6].iter().all(|c| *c <= 255),
+                1 => i.p0 <= 2 && i.p1 <= 1 && i.p2 <= 16 && i.p3 <= 1
+                    && i.p4 == 0 && i.p5 == 0 && i.p6 == 0 && i.p7 == 0,
+                2 => i.p0 == 3 && i.p1 <= 10 && i.p2 == 0 && i.p3 == 0
+                    && i.p4 == 0 && i.p5 == 0 && i.p6 == 0 && i.p7 == 0,
+                3 => i.p0 <= 255 && i.p1 <= 255 && i.p2 <= 255
+                    && i.p3 == 0 && i.p4 == 0 && i.p5 == 0 && i.p6 == 0 && i.p7 == 0,
+                _ => false,
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64
+            + self.inputs.iter().map(|i| {
+                (i.kind as u64) + i.p0 as u64 + i.p1 as u64 + i.p2 as u64 + i.p3 as u64
+                    + i.p4 as u64 + i.p5 as u64 + i.p6 as u64 + i.p7 as u64
+            }).sum::<u64>()
+    }
+}
+
+/// One tripwire per `ansi_color_remote::ANC_MUTATIONS` family.
+pub fn anc_witness_inputs() -> Vec<AncInput> {
+    let mut v: Vec<AncInput> = Vec::new();
+    let sgr: [(u32, [u32; 4], u32, u32); 12] = [
+        (0, [0, 0, 0, 0], 0, 0),
+        (1, [32, 0, 0, 0], 0, 0),
+        (1, [47, 0, 0, 0], 0, 0),
+        (1, [1, 0, 0, 0], 0, 0),
+        (2, [32, 44, 0, 0], 0, 0),
+        (3, [1, 32, 44, 0], 0, 0),
+        (3, [1, 32, 22, 0], 0, 0),
+        (2, [35, 46, 39, 0], 0, 0),
+        (2, [35, 46, 41, 49], 0, 0),
+        (2, [38, 99, 0, 0], 0, 0),
+        (1, [90, 0, 0, 0], 0, 0),
+        (1, [37, 0, 0, 0], 1, 0),
+    ];
+    for (n, codes, suf, extra) in sgr {
+        v.push(AncInput::new(0, n, codes[0], codes[1], codes[2], codes[3], suf, extra, 0));
+    }
+    v.push(AncInput::new(0, 2, 1, 32, 0, 0, 2, 0, 0));
+    v.push(AncInput::new(0, 2, 1, 32, 0, 0, 3, 22, 0));
+    v.push(AncInput::new(0, 2, 1, 32, 0, 0, 3, 39, 0));
+    v.push(AncInput::new(0, 1, 0, 0, 0, 0, 3, 31, 0));
+    let gate: [(u32, u32, u32, u32); 10] = [
+        (0, 1, 1, 0), (0, 1, 1, 1), (0, 0, 1, 0), (0, 1, 9, 0), (0, 1, 0, 0),
+        (0, 1, 16, 0), (0, 1, 3, 0), (1, 0, 9, 1), (2, 1, 1, 0), (0, 1, 10, 0),
+    ];
+    for (m, tty, term, nc) in gate {
+        v.push(AncInput::new(1, m, tty, term, nc, 0, 0, 0, 0));
+    }
+    for idx in 0..=10u32 {
+        v.push(AncInput::new(2, 3, idx, 0, 0, 0, 0, 0, 0));
+    }
+    for (r, g, b) in [(0, 0, 0), (255, 0, 0), (0, 205, 0), (205, 205, 0), (0, 0, 238), (229, 229, 229), (12, 34, 56)] {
+        v.push(AncInput::new(3, r, g, b, 0, 0, 0, 0, 0));
+    }
+    v
+}
+
+fn anc_input(g: &mut Source) -> AncInput {
+    match g.int(0u32..4) {
+        0 => {
+            let n = g.int(0u32..5);
+            let suf = g.int(0u32..4);
+            let c1 = *g.pick(&ANC_SGR_CODES);
+            let c2 = *g.pick(&ANC_SGR_CODES);
+            let c3 = *g.pick(&ANC_SGR_CODES);
+            let c4 = *g.pick(&ANC_SGR_CODES);
+            let c5 = *g.pick(&ANC_SGR_CODES);
+            AncInput::new(0, n, c1, c2, c3, c4, suf, c5, 0)
+        }
+        1 => AncInput::new(1, g.int(0u32..3), g.int(0u32..2), g.int(0u32..17), g.int(0u32..2), 0, 0, 0, 0),
+        2 => AncInput::new(2, 3, g.int(0u32..11), 0, 0, 0, 0, 0, 0),
+        _ => AncInput::new(3, g.int(0u32..256), g.int(0u32..256), g.int(0u32..256), 0, 0, 0, 0, 0),
+    }
+}
+
+fn gen_anc(g: &mut Source) -> AncCase {
+    let mut inputs: Vec<AncInput> = Vec::new();
+    match g.int(0u32..5) {
+        0 => inputs = anc_witness_inputs(),
+        1 => {
+            for idx in 0..=10u32 {
+                inputs.push(AncInput::new(2, 3, idx, 0, 0, 0, 0, 0, 0));
+            }
+        }
+        2 => {
+            let n = g.int(2usize..=ANC_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(anc_input(g));
+            }
+        }
+        3 => {
+            inputs = vec![anc_input(g), anc_input(g)];
+        }
+        _ => {
+            let n = g.int(1usize..=ANC_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(anc_input(g));
+            }
+        }
+    }
+    inputs.truncate(ANC_MAX_INPUTS);
+    AncCase { inputs }
+}
+
+fn shrink_anc(c: &AncCase, visitor: &mut dyn FnMut(AncCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: AncCase, visitor: &mut dyn FnMut(AncCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(AncCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        for field in 0..4usize {
+            let old = match field {
+                0 => c.inputs[i].p0,
+                1 => c.inputs[i].p1,
+                2 => c.inputs[i].p2,
+                _ => c.inputs[i].p3,
+            };
+            if old == 0 {
+                continue;
+            }
+            let mut cand = c.clone();
+            match field {
+                0 => cand.inputs[i].p0 = 0,
+                1 => cand.inputs[i].p1 = 0,
+                2 => cand.inputs[i].p2 = 0,
+                _ => cand.inputs[i].p3 = 0,
+            }
+            if !cand.in_support() {
+                continue;
+            }
+            try_visit(cand, visitor)?;
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_anc(c: &AncCase, g: &mut Source) -> AncCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = anc_input(g);
+    } else if m.inputs.len() < ANC_MAX_INPUTS {
+        m.inputs.push(anc_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the ansi_color_remote slice, shrinker/mutator attached.
+pub fn anc_gen() -> impl ephyra::Gen<Value = AncCase> {
+    gen_anc.with_shrink(shrink_anc).with_mutate(mutate_anc).boxed()
+}

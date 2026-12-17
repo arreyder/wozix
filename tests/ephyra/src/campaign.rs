@@ -67,6 +67,7 @@ use crate::case::{
     VfCase, vf_gen,
     VbCase, vb_gen,
     XmCase, xm_gen,
+    AncCase, anc_gen,
     LhiCase, LhiInput, lhi_gen,
     CdfCase, cdf_gen,
     MrrCase, mrr_gen,
@@ -1984,6 +1985,7 @@ find_arms! {
     "vfs_mount_fallback" => vf_gen(), VfCase, crate::vfs_mount_fallback::run_vf_clean;
     "verbose_boot_rc_conf" => vb_gen(), VbCase, crate::verbose_boot_rc_conf::run_vb_clean;
     "a2xterm_mock_x11_spans" => xm_gen(), XmCase, crate::a2xterm_mock_x11_spans::run_xm_clean;
+    "ansi_color_remote" => anc_gen(), AncCase, crate::ansi_color_remote::run_anc_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4742,7 +4744,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 85] = [
+const SLICES: [(&str, SliceFn); 86] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4828,6 +4830,7 @@ const SLICES: [(&str, SliceFn); 85] = [
     ("vfs_mount_fallback", run_vf_slice),
     ("verbose_boot_rc_conf", run_vb_slice),
     ("a2xterm_mock_x11_spans", run_xm_slice),
+    ("ansi_color_remote", run_anc_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -7234,6 +7237,70 @@ fn run_xm_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("a2xterm_mock_x11_spans", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_anc_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<AncCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_ansi_color_remote", seed, budget), anc_gen(), |case: AncCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind {
+                    0 => "a2xterm_sgr".into(),
+                    1 => "color_gate_resolve".into(),
+                    2 => "color_gate_parse".into(),
+                    _ => "alloc_color".into(),
+                });
+                if inp.kind == 0 && inp.p5 == 1 {
+                    a.coverage.insert("empty_sgr_reset".into());
+                }
+                if inp.kind == 1 && inp.p0 == 0 && inp.p3 == 1 {
+                    a.coverage.insert("no_color_blocks_auto".into());
+                }
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::ansi_color_remote::run_anc_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::ansi_color_remote::anc_witness_case());
+    let modes = crate::ansi_color_remote::ANC_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::ansi_color_remote::run_anc(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::ansi_color_remote::run_anc(c, crate::ansi_color_remote::AncMut::Clean),
+            crate::ansi_color_remote::run_anc(c, crate::ansi_color_remote::AncMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("ansi_color_remote", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 fn run_pt_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
