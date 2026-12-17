@@ -37,7 +37,7 @@ export PYTHONDONTWRITEBYTECODE=1
 
 IMG="${A21556_CARD:-$ROOT/build/disks/a2-1556-ws.hdv}"
 OUT="$ROOT/build/a2-1556-boot1"
-FRAMES="${A21556_FRAMES:-40000}"
+FRAMES="${A21556_FRAMES:-44000}"
 SECS="${A21556_SECS:-600}"
 STAMP="${A21556_STAMP:-}"
 STAGE_ONLY=0
@@ -111,7 +111,7 @@ else
     # One scheduled key feed (fields mode): boot -> stage 1 -> stage 2 ->
     # a2mux session -> stage 4 -> final bye.  {w:N} = wait N frames after the
     # previous chunk was typed; {k:ctrl-a} = the a2mux prefix as one press.
-    KEYS=$'\r\rmsh /root/a21556-boot1.msh\r{w:11000}msh /root/a21556-fold.msh\r{w:2000}'\
+    KEYS=$'\r\rmsh /root/a21556-boot1.msh\r{w:16000}msh /root/a21556-fold.msh\r{w:2000}'\
 $'a2mux\r{w:900}echo W0-MUX-OK > /root/a21556-w0\r{w:700}{k:ctrl-a}c{w:900}'\
 $'uname -a > /root/a21556-w1u\r{w:700}{k:ctrl-a}0{w:500}echo W0-BACK > /root/a21556-w0b\r{w:600}'\
 $'{k:ctrl-a}n{w:500}echo W1-BACK > /root/a21556-w1b\r{w:600}exit\r{w:700}exit\r{w:800}'\
