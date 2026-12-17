@@ -93,7 +93,7 @@ static int mount_all(void)
     static char buf[512];
     struct mnt_fstab e;
     unsigned char have[MAUX_MNT_SLOTS];
-    int fd, n = 0, i, r, rc = 0;
+    int fd, n = 0, i, r, rc = 0, changed = 0;
 
     fd = open("/etc/fstab", O_RDONLY);
     if (fd < 0) {
@@ -132,12 +132,14 @@ static int mount_all(void)
                 errno = ENODEV;
                 fail("cannot mount", e.point);
                 rc = 1;
+            } else {
+                changed = 1;
             }
         }
         i = j + 1;
     }
-    if (maux_mount_list(units) == 0)
-        mtab_write();
+    if (changed && maux_mount_list(units) == 0)
+        mtab_write();               /* a boot with nothing new writes nothing */
     return rc;
 }
 

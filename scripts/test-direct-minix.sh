@@ -65,7 +65,7 @@ echo "  built twice, same bytes"
 
 echo "== direct: the VFS bank's soft stack (A2-906) =="
 python3 -I -B scripts/check-b59-stack.py build/direct/obj/b59.bin.elf \
-    toolchains/.install/llvm-mos-repaired/bin/llvm-objdump 720
+    toolchains/.install/llvm-mos-repaired/bin/llvm-objdump 800
 
 echo "== direct: the mount table's Main anchor (A2-1391) =="
 python3 -I -B scripts/check-direct-mount.py

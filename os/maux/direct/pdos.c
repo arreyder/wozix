@@ -290,7 +290,7 @@ static NOINLINE void drop_lookup(void)
  * goes through it, so /mnt and /home route to their own volumes. The boot
  * PD_MOUNT fills slot 0 (the root) from the unit the glue already staged. */
 
-static uint8_t unit_at(void)
+static inline uint8_t unit_at(void)
 {
     uint8_t u = 0;
     pd_cin(&u, SP_VFS_UNIT, 1);
@@ -323,7 +323,7 @@ static NOINLINE uint8_t mnt_attach(void)
     pd.fs.s_state         = rd16(sb + 18);
     pd.fs.s_zones = (uint32_t)rd16(sb + 20) | ((uint32_t)rd16(sb + 22) << 16);
     if (pd.fs.s_magic != MX_MAGIC)
-        return E_NOTMINIX;
+        return E_IO;
     pd.fs.imap_bits = (uint32_t)pd.fs.s_imap_blocks * (MX_ZONE_SIZE * 8u);
     pd.fs.zmap_bits = (uint32_t)pd.fs.s_zmap_blocks * (MX_ZONE_SIZE * 8u);
     pd.fs.inode_tab_zone = (uint32_t)2 + pd.fs.s_imap_blocks + pd.fs.s_zmap_blocks;
@@ -336,8 +336,6 @@ static NOINLINE uint8_t mnt_use(uint8_t idx)
     int r;
 
     u = pd.mnt[idx];
-    if (!u && idx)
-        return E_NOTFOUND;
     if (pd.cur == idx)
         return 0;
     if (mx_flush(&pd.fs) != MX_OK)
@@ -778,19 +776,8 @@ static uint8_t do_close(uint8_t flush)
         if (!flush)
             f->ino = 0;
     }
-    if (!ref) {                 /* all of them: a sync, bye, shutdown -- every volume clean */
-        uint8_t m, se = 0;
-        for (m = 0; m < MXM_SLOTS; m++) {
-            if (!pd.mnt[m])
-                continue;
-            e = mnt_use(m);
-            if (!e)
-                e = errmap(mx_sync(&pd.fs));
-            if (e)
-                se = e;
-        }
-        return se;
-    }
+    if (!ref)                   /* all of them: a sync, bye, shutdown */
+        return errmap(mx_sync(&pd.fs));
     return written ? commit(MX_OK) : 0;
 }
 
@@ -1042,11 +1029,21 @@ static NOINLINE uint8_t do_pair(uint8_t cmd)
     e = path_arg(3, path2);
     if (e)
         return e;
-    e = path_enter(path2);          /* switches; must land on path1's mount */
-    if (e)
-        return e;
-    if (pd.cur != want)
-        return E_PARAM;             /* both paths must live on one mount */
+    {
+        unsigned s2;
+        int j = mxm_find(path2, &s2);
+        if (j < 0 || (uint8_t)j != want)
+            return E_PARAM;         /* both paths must live on one mount */
+        if (s2) {
+            unsigned i;
+            for (i = 0; (path2[i] = path2[i + s2]) != 0; i++)
+                ;
+            if (!i) {
+                path2[0] = '/';
+                path2[1] = 0;
+            }
+        }
+    }
     return commit(cmd == PD_LINK ? mx_link(&pd.fs, path1, path2)
                                  : mx_rename(&pd.fs, path1, path2));
 }
@@ -1178,7 +1175,7 @@ static uint8_t do_umount(void)
 
 static uint8_t do_mntlst(void)
 {
-    if (pd_cin(arg, parms, 4))
+    if (pd_cin(arg, parms, 3))
         return E_PARAM;
     if (arg[0] != 6)
         return E_PARAM;

@@ -33,7 +33,7 @@ static inline const char *mxm_point(unsigned slot)
 
 /* Slot for an absolute path, longest fixed point first; *skip = the bytes
  * to drop for the fs-relative path (0 for the root). -1 = not absolute. */
-static inline int mxm_find(const char *p, unsigned *skip)
+static inline __attribute__((always_inline)) int mxm_find(const char *p, unsigned *skip)
 {
     if (p[0] != '/')
         return -1;

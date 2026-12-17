@@ -229,8 +229,9 @@ PYCODE
         truncate -s "$((16#$b58_end - 0x200))" b58.bin
         b59_flags=(-DA2_TMPFS=1 tmpfs-upcall.o)
     fi
-    # A2-1391: the mount table's remount path needs the room; the VFS zone
-    # cache drops 3 -> 2 slots (one 1 KiB slot) in the direct bank only.
+    # A2-1391: the mount table's attach/routing needs the room and the fixed
+    # ABI page must stay at $BBD0 (the C stack's 1 KiB starts at $BC00), so
+    # the direct bank's VFS zone cache drops 3 -> 2 slots (one 1 KiB slot).
     # The Minix core host tests and the shared VFS builds keep 3.
     "$L/mos-common-clang" -mcpu=mos65c02 -Oz -flto -nostartfiles -I "$V" "${b59_flags[@]}" \
         -DMX_CACHE_SLOTS=2 \
@@ -241,8 +242,11 @@ PYCODE
         -Wl,--start-group -lc -Wl,--end-group -linit-stack
     if [ -n "$TMPFS" ]; then
         read -r noinit_addr noinit_size < <(awk '$5 == ".noinit" {print $1, $3}' b59.map)
-        test "$((0xbd00 - 16#$noinit_addr - 16#$noinit_size))" -ge 118 ||
-            { echo "Bank 59 requires 118 bytes below the fixed page" >&2; exit 1; }
+        # A2-1391: the mount table spends most of the old 118 B margin; the
+        # link keeps 16 B below the fixed page (the page itself is at $BBD0
+        # and the C stack starts at $BC00, unchanged).
+        test "$((0xbbd0 - 16#$noinit_addr - 16#$noinit_size))" -ge 16 ||
+            { echo "Bank 59 requires 16 bytes below the fixed page" >&2; exit 1; }
     fi
 )
 

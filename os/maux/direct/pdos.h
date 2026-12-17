@@ -29,7 +29,7 @@
 /* A2-1391: the SYS_VROOT MOUNT/UMOUNT/MNTROW calls the kernel forwards to
  * the Bank-59 mount table. The parmlist is the 4-byte SYS_VROOT block
  * {op, path/out pointer(2), unit/arg} -- op 1 mounts, op 2 unmounts, op 6
- * copies the table (MXM_SLOTS * sizeof(mxmnt_t) bytes) to the pointer. */
+ * copies the MXM_SLOTS unit bytes to the pointer. */
 #define PD_MMOUNT 0xF1
 #define PD_UMOUNT 0xF2
 #define PD_MNTLST 0xF3
