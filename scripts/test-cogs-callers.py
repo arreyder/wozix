@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""HOST frame-fixture oracle for the A2-1397 Phase C callers.
+
+  1. builds and runs sdk/maux/common/test/cogs_callers_host_test.c against
+     sdk/maux/common/cogs_async.c -- a scripted fake card FIFO walks the
+     RESOLVE ($0B) request/reply, the RANDOM ($31) request/reply, the pkg
+     HASH ($30) shape, ERROR/whole-frame/malformed replies, the deadline,
+     and the absent-card / busy-lease fallbacks;
+  2. builds and runs sdk/maux/common/test/random_host_test.c against
+     sdk/maux/common/random.c -- the no-CoGS software mixer (success,
+     differs between calls, EINVAL);
+  3. checks that the guest sources wire what the fixtures prove: httpget's
+     https path on the owned service (and its LC engine objects), the
+     resolver's CoGS backend installer, the host/fortune/gopherd callers,
+     and that pkg's exclusion stays documented.
+
+No card, no guest, no emulator. Run from the repo root:
+
+    python3 scripts/test-cogs-callers.py
+
+Exit 0 iff every case passes.
+"""
+import os
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+INC = os.path.join(ROOT, "sdk", "maux", "include")
+APPS = os.path.join(ROOT, "apps", "maux")
+COMMON = os.path.join(ROOT, "sdk", "maux", "common")
+TESTDIR = os.path.join(COMMON, "test")
+
+CHECKS = 0
+FAILS = 0
+
+
+def check(cond, what):
+    global CHECKS, FAILS
+    CHECKS += 1
+    if cond:
+        print("ok: %s" % what)
+    else:
+        FAILS += 1
+        print("FAIL: %s" % what)
+
+
+def build_run(tmp, name, sources, needles):
+    exe = os.path.join(tmp, name)
+    subprocess.run(["gcc", "-std=c99", "-Wall", "-Wextra", "-Werror",
+                    "-I", INC, "-I", APPS] + sources + ["-o", exe],
+                   check=True)
+    out = subprocess.run([exe], capture_output=True, text=True)
+    sys.stdout.write(out.stdout)
+    lines = out.stdout.strip().splitlines()
+    last = lines[-1] if lines else ""
+    check(out.returncode == 0 and "0 failed" in last,
+          "%s passes (%s)" % (name, last))
+    for needle in needles:
+        check(needle in out.stdout, "%s covered %s" % (name, needle))
+
+
+def read(path):
+    return open(path, errors="replace").read()
+
+
+def check_wiring():
+    httpget = read(os.path.join(APPS, "httpget.c"))
+    for needle in ("cogs_open_default", "cogs_aq_submit", "cogs_aq_poll",
+                   "COGSFETCH_OP_HTTP", "COGSFETCH_HTTP_STREAM",
+                   "COGSFETCH_HTTP_HDRS", "COGS_AQ_HTTP_DONE",
+                   "no A2CoGS card", "DHTTPGET_USE_LC"):
+        check(needle in httpget, "httpget.c wires %s" % needle)
+    mk = read(os.path.join(ROOT, "Makefile"))
+    for needle in ("COGS_LC_OBJS", "-DHTTPGET_USE_LC",
+                   "cogs_port cogs_open resolve_cogs", "random"):
+        check(needle in mk, "Makefile wires %s" % needle)
+    rc = read(os.path.join(COMMON, "resolve_cogs.c"))
+    for needle in ("cogs_aq_resolve_build", "COGS_RESOLVE_OP",
+                   "maux_resolve_set_chip_backend", "maux_kstat_hw",
+                   "ENOSYS", "cogs_open_default"):
+        check(needle in rc, "resolve_cogs.c wires %s" % needle)
+    check("maux_resolve_install_cogs" in read(os.path.join(APPS, "host.c")),
+          "host.c installs the CoGS RESOLVE backend")
+    rand = read(os.path.join(COMMON, "random.c"))
+    for needle in ("COGS_RANDOM_OP", "cogs_open_default", "maux_random_seed",
+                   "maux_random_bytes"):
+        check(needle in rand, "random.c wires %s" % needle)
+    for tool in ("fortune.c", "gopherd.c"):
+        check("maux_random_seed" in read(os.path.join(APPS, tool)),
+              "%s seeds from maux_random_seed" % tool)
+    hdr = read(os.path.join(INC, "cogs.h"))
+    for needle in ("cogs_aq_resolve_parse", "cogs_aq_random_parse",
+                   "COGS_RESOLVE_REPLY", "COGS_RANDOM_REPLY"):
+        check(needle in hdr, "<cogs.h> declares %s" % needle)
+    check("maux_resolve_install_cogs" in read(os.path.join(INC, "resolve.h")),
+          "<resolve.h> declares the installer")
+    check("maux_random_bytes" in read(os.path.join(INC, "maux.h")),
+          "<maux.h> declares maux_random_bytes")
+    pkg = read(os.path.join(APPS, "pkg.c"))
+    check("streaming 65C02 SHA-256" in pkg,
+          "pkg.c documents the size-blocked HASH exclusion")
+
+
+def main():
+    with tempfile.TemporaryDirectory() as tmp:
+        build_run(tmp, "cogs_callers_host_test",
+                  [os.path.join(COMMON, "cogs_async.c"),
+                   os.path.join(TESTDIR, "cogs_callers_host_test.c")],
+                  ("resolve:", "random:", "hash:", "txn:", "absent", "busy"))
+        build_run(tmp, "random_host_test",
+                  [os.path.join(COMMON, "random.c"),
+                   os.path.join(TESTDIR, "random_host_test.c")],
+                  ("sw: fill", "sw: consecutive"))
+        check_wiring()
+    print("test-cogs-callers: %d checks, %d failed" % (CHECKS, FAILS))
+    return 1 if FAILS else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

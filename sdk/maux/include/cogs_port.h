@@ -37,6 +37,14 @@ int cogs_port_bind(struct cogs_port *p, unsigned char slot);
 /* Fill `x` with this port's operations. 0, or -1/EINVAL. */
 int cogs_port_xport(struct cogs_aq_xport *x, struct cogs_port *p);
 
+/* A2-1397: bind a slot and open one session in a single call, the shared
+ * discovery path for the Phase C callers (httpget, the resolver backend,
+ * the random helper). slot_hint 0 uses the SYS_KSTAT op-3 map (ENOSYS:
+ * the read-only presence scan); a nonzero hint wins outright. 0, or -1
+ * with errno ENODEV/EBUSY. cogs_aq_close() releases the lease. */
+int cogs_open_default(struct cogs_aq *aq, struct cogs_port *port,
+                      unsigned char slot_hint);
+
 /* Remove a lease left behind by a killed process. 0, or -1/errno. */
 int cogs_port_break_lease(struct cogs_port *p);
 

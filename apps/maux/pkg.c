@@ -1250,7 +1250,16 @@ static int cmd_info(const char *repo, const char *name)
  * URL when src_is_url). Streams to <bindir>/pkg.tmp hashing as it goes,
  * verifies size + SHA-256 fail-closed, stamps BIN/$0800 on target, then
  * renames over <bindir>/<lowercase name>. A failed verify leaves any
- * previously installed binary untouched. */
+ * previously installed binary untouched.
+ *
+ * A2-1397 attempted to wire this verification onto the owned CoGS HASH
+ * ($30) for inputs that fit one frame. It is size-blocked, twice over:
+ * pkg's BIN sits ~1.8 KiB under the $BE00 file ceiling (link error:
+ * "maux BIN image + LC payload exceeds $BE00") while the async engine is
+ * ~5 KiB, and its 12,032-byte LC overlay already carries 9,892 bytes, so
+ * the engine cannot move there either. The verification therefore stays
+ * the streaming 65C02 SHA-256 (A2-1390 reached the same conclusion for
+ * the one-shot frame); re-measure pkg's image budget before wiring it. */
 static int install_entry(const struct pkg_entry *e, const char *src, int src_is_url,
                          const char *bindir)
 {

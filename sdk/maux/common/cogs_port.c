@@ -23,6 +23,13 @@
 #include <kstat.h>
 #include <cogs.h>
 #include <cogs_port.h>
+#ifdef COGS_LC
+/* A2-1397: a flat-constrained caller (httpget) links LC copies of this
+ * engine (.lc.text at $D000, link-lc.ld) because its flat region cannot
+ * hold it; noinline keeps LTO from copying an LC body into a flat caller.
+ * The plain build into libmaux.a is unchanged. */
+#pragma clang attribute push(__attribute__((section(".lc.text"), noinline)), apply_to = function)
+#endif
 
 enum { DATA = 0, STATUS = 1, RXLO = 2, RXHI = 3, CONTROL = 4, ID = 5, VERSION = 6, SYNC = 10 };
 
@@ -275,3 +282,7 @@ int cogs_port_xport(struct cogs_aq_xport *x, struct cogs_port *p)
     x->now = port_now;
     return 0;
 }
+
+#ifdef COGS_LC
+#pragma clang attribute pop
+#endif

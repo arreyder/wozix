@@ -52,6 +52,10 @@ int main(int argc, char *argv[])
         return 2;
     }
 
+    /* A2-1397: install the CoGS RESOLVE ($0B) backend when the op-3 map
+     * proves a card; without one this is a clean ENODEV and the resolve
+     * order is unchanged (literal, hosts, chip DNS, gateway). */
+    (void)maux_resolve_install_cogs();
     n = maux_resolve_list(name, out, sizeof out);
     if (n > 0) {
         print_addrs(out, n);

@@ -26,6 +26,13 @@
 typedef int (*maux_resolve_chip_fn)(const char *name, ip4_addr *out);
 void maux_resolve_set_chip_backend(maux_resolve_chip_fn fn);
 
+/* A2-1397: prove a CoGS with SYS_KSTAT op 3 (ENOSYS: the read-only presence
+ * scan) and install the card's RESOLVE ($0B) as the chip backend. 0, or -1
+ * with errno ENODEV when no card is proven -- the caller ignores the result
+ * and the resolver's fail-closed order is unchanged. LLVM-MOS only (it
+ * links the port layer); a cc65 program fails to link on this symbol. */
+int maux_resolve_install_cogs(void);
+
 /* Allow (nonzero, the default) or refuse the netd/a2netgw gateway fallback.
  * The chip path and the installed backend do not consult this switch. */
 void maux_resolve_set_gateway(int enabled);

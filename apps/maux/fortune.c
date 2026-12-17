@@ -3,23 +3,20 @@
  *   fortune             one from /etc/fortunes, or the built-in table
  *   fortune -l          print the built-in table
  *
- * The choice is seeded from SYS_TICK mixed with the pid, so two runs differ
- * without an RNG API. Cookies are separated by a line that is exactly "%".
+ * The choice is seeded from maux_random_seed(): the CoGS RANDOM ($31)
+ * hardware TRNG when the capability map proves a card (A2-1397), the
+ * SYS_TICK/pid software mixer otherwise. Cookies are separated by a line
+ * that is exactly "%".
  */
 #include <fcntl.h>
 #include <kstat.h>
+#include <maux.h>
 #include "tinyfmt.h"
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
 #include "fortune_core.h"
-
-static unsigned long ticks(void)
-{
-    struct maux_tickinfo t;
-    return maux_tick(&t) == 0 ? t.ticks : 0;
-}
 
 int main(int argc, char **argv)
 {
@@ -52,12 +49,12 @@ int main(int argc, char **argv)
     count = fortune_count(text, n);
     if (count <= 0) {
         count = FORTUNE_BUILTIN_N;
-        pick = fortune_pick(ticks() * 2654435761UL + (unsigned long)getpid(), count);
+        pick = fortune_pick(maux_random_seed(), count);
         tf_puts(1, fortune_builtin[pick]);
         tf_nl(1);
         return 0;
     }
-    pick = fortune_pick(ticks() * 2654435761UL + (unsigned long)getpid(), count);
+    pick = fortune_pick(maux_random_seed(), count);
     if (fortune_get(text, n, pick, out, sizeof out) < 0) {
         tf_puts(2, "fortune: cannot read a cookie from /etc/fortunes\n");
         return 1;

@@ -13,8 +13,16 @@
  * oversized real-world headers no longer fail), prints headers only with
  * -I (first LAN_HDR_MAX-1 captured bytes), and writes the body to stdout
  * or atomically to -o outfile (temp + same-directory rename). Exit 0 on
- * 2xx, non-zero on a transport error or a non-2xx status. Redirects to
- * https:// and direct https:// URLs get a clear no-TLS diagnostic.
+ * 2xx, non-zero on a transport error or a non-2xx status. Redirects on the
+ * W5100/netd paths carry plain HTTP only.
+ *
+ * A2-1397: an https:// URL goes through the A2CoGS card instead, which
+ * terminates TLS 1.2 itself (certificate verified on the card): the owned
+ * async FIFO service (sdk/maux/include/cogs.h) submits one HTTP ($20)
+ * request with STREAM + HDRECHO, DATA ($91) bodies stream to the same
+ * output handling, HTTP_DONE ($95) carries the status and ERROR ($93) the
+ * card's code. No card is a clear ENODEV, never a silent fallback to plain
+ * HTTP. Plain http:// behaviour is untouched.
  *
  * URL/HTTP parsing lives in lanfmt.h (host-tested by lan_utils_host_test.c).
  */
@@ -29,8 +37,12 @@
 #include <string.h>
 #include <unistd.h>
 
+#include <cogs.h>
+#include <cogs_port.h>
+
 #include "../../os/maux/netd/netd_ipc.h"
 
+#include "cogsfetch_core.h"
 #include "ksockcli.h"
 #include "lanfmt.h"
 
@@ -63,11 +75,19 @@ static int netd_present(void)
 static netd_tcp_reply rep;
 
 /* The netd path's request line and reply buffer are live in disjoint phases (write, then
- * read), and the chip and gateway paths use neither: their read buffer shares it too. */
+ * read), and the chip and gateway paths use neither: their read buffer shares it too.
+ * A2-1397: the https path's owned-service session, HTTP request and header capture
+ * live here as well -- none of them is live with the other buffers, and the session
+ * frame buffer is ~1 KiB, which httpget's soft stack cannot hold (check-tool-stack). */
 static union {
     char line[1400];
     char rbuf[4300];
     unsigned char chunk[BUF_MAX];
+    struct {
+        struct cogs_aq aq;
+        char hdr[LAN_HDR_MAX];
+        unsigned char req[288];
+    } cx;
 } nbuf;
 
 static int netd_tcp_once(const char *ip, unsigned port,
@@ -186,6 +206,151 @@ static void put(int fd, const void *data, unsigned n)
 /* The reply comes from a chip socket, or (-1) from the gateway connection. */
 static int chip = -1;
 
+/* ---- HTTPS through the A2CoGS card (A2-1397) --------------------------- */
+
+/* This tool is built with the Language Card overlay (-DHTTPGET_USE_LC) and
+ * its https glue lives in .lc.text with the engine, so the flat region
+ * stays under the $BE00 ceiling and check-tool-stack keeps its room.
+ * Only these two functions are scoped -- the rest of httpget stays flat. */
+#if defined(HTTPGET_USE_LC) && defined(__clang__)
+#pragma clang attribute push(__attribute__((section(".lc.text"), noinline)), apply_to = function)
+#endif
+
+/* One bounded wait between non-blocking polls: sleep to a 60 Hz tick
+ * boundary a few ticks out, so the SSC/W5100 interrupt handlers and other
+ * runnable processes get the CPU (the owned service never spins). */
+static void cogs_tick_wait(void)
+{
+    struct maux_tickinfo tick;
+
+    if (maux_tick(&tick) == 0)
+        (void)maux_poll(0, tick.ticks + 6);
+}
+
+/* One HTTPS GET through the card. HDRECHO puts the response header lines in
+ * the first DATA event; the same lan_hdrscan the W5100 paths use splits them
+ * from the body, so -I prints the captured head and the body streams to
+ * stdout or -o (temp + atomic rename). Returns 0 on a 2xx body, 1 on a
+ * transport/card error or a non-2xx status, 2 on a bad URL. */
+static int https_get(const char *url, const char *outfile, int headers_only)
+{
+    struct cogs_aq *aq = &nbuf.cx.aq;
+    struct cogs_port port;
+    struct cogs_aq_event ev;
+    lan_hdrscan_t scan;
+    char tmp[LAN_PATH_MAX + 8];
+    int rlen, status = -1, err = 0, out = 1, hlen = 0, hdone = 0;
+
+    if (cogs_open_default(aq, &port, 0) != 0) {
+        fprintf(stderr, "httpget: no A2CoGS card (errno %d)\n", errno);
+        return 1;
+    }
+    rlen = cogsfetch_http_build(url,
+                                COGSFETCH_HTTP_STREAM | COGSFETCH_HTTP_HDRS,
+                                nbuf.cx.req, sizeof nbuf.cx.req);
+    if (rlen < 0) {
+        fprintf(stderr, "httpget: bad URL '%s'\n", url);
+        cogs_aq_close(aq);
+        return 2;
+    }
+    if (outfile) {
+        if (lan_temp_path(outfile, tmp, sizeof tmp) != 0) {
+            fprintf(stderr, "httpget: output path too long\n");
+            cogs_aq_close(aq);
+            return 1;
+        }
+        (void)remove(tmp);
+        out = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (out < 0) {
+            fprintf(stderr, "httpget: cannot write %s\n", tmp);
+            cogs_aq_close(aq);
+            return 1;
+        }
+    }
+    if (cogs_aq_submit(aq, COGSFETCH_OP_HTTP, COGS_AQ_HTTP_DONE,
+                       nbuf.cx.req, (unsigned)rlen, 60000) != 0) {
+        fprintf(stderr, "httpget: cannot submit the request (errno %d)\n",
+                errno);
+        err = 1;
+    }
+    lan_hdrscan_init(&scan, nbuf.cx.hdr, LAN_HDR_MAX - 1);
+    while (!err) {
+        int r = cogs_aq_poll(aq, &ev);
+        const unsigned char *p = cogs_aq_payload(aq);
+
+        if (r < 0) {
+            err = 1;
+            break;
+        }
+        if (r == 0) {
+            cogs_tick_wait();
+            continue;
+        }
+        if (ev.kind == COGS_AQ_DATA) {
+            const unsigned char *body;
+            unsigned blen;
+
+            if (cogsfetch_data_parse(p, ev.len, NULL, &body, &blen) != 0)
+                continue;               /* another socket's event */
+            if (!hdone) {
+                unsigned used = 0;
+                if (lan_hdrscan_feed(&scan, body, blen, &used) == 1) {
+                    hdone = 1;
+                    hlen = (int)scan.hlen;
+                    nbuf.cx.hdr[hlen] = '\0';
+                    status = lan_http_status(nbuf.cx.hdr);
+                    if (!headers_only && used < blen)
+                        put(out, body + used, blen - used);
+                }
+            } else if (!headers_only) {
+                put(out, body, blen);
+            }
+        } else if (ev.kind == COGS_AQ_HTTP_DONE) {
+            unsigned st = 0;
+            if (cogsfetch_httpdone_parse(p, ev.len, NULL, &st, NULL) == 0 &&
+                status < 0)
+                status = (int)st;
+            break;
+        } else if (ev.kind == COGS_AQ_ERROR) {
+            fprintf(stderr, "httpget: card refused the request (code %u)\n",
+                    aq->card_err);
+            err = 1;
+            break;
+        } else if (ev.kind == COGS_AQ_TIMEOUT) {
+            fprintf(stderr, "httpget: request timed out\n");
+            err = 1;
+            break;
+        }
+    }
+    cogs_aq_close(aq);
+    if (!err && headers_only && hlen > 0)
+        put(out, nbuf.cx.hdr, (unsigned)hlen);
+    if (out_failed)
+        err = 1;
+    if (out != 1) {
+        close(out);
+        if (!err && status >= 0) {
+            (void)remove(outfile);
+            rename(tmp, outfile);
+        } else {
+            (void)remove(tmp);
+        }
+    }
+    if (err || status < 0) {
+        fprintf(stderr, "httpget: transport error\n");
+        return 1;
+    }
+    if (status < 200 || status > 299) {
+        diag_status(status, nbuf.cx.hdr, (unsigned)hlen);
+        return 1;
+    }
+    return 0;
+}
+
+#if defined(HTTPGET_USE_LC) && defined(__clang__)
+#pragma clang attribute pop
+#endif
+
 static int reply_read(void *buf, unsigned n)
 {
     return chip >= 0 ? kc_read(chip, buf, n) : net_read(buf, n);
@@ -236,12 +401,8 @@ int main(int argc, char *argv[])
         usage();
         return 2;
     }
-    if (strncmp(url, "https://", 8) == 0) {
-        fprintf(stderr,
-                "httpget: '%s': HTTPS unavailable on 65C02 (no TLS stack); use http:// instead\n",
-                url);
-        return 2;
-    }
+    if (strncmp(url, "https://", 8) == 0)
+        return https_get(url, outfile, headers_only);   /* CoGS TLS 1.2 */
     if (lan_parse_url(url, host, sizeof host, &port, path, sizeof path) != 0) {
         fprintf(stderr, "httpget: bad URL '%s'\n", url);
         return 2;

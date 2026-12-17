@@ -18,6 +18,13 @@
 #include <string.h>
 
 #include <cogs.h>
+#ifdef COGS_LC
+/* A2-1397: a flat-constrained caller (httpget) links LC copies of this
+ * engine (.lc.text at $D000, link-lc.ld) because its flat region cannot
+ * hold it; noinline keeps LTO from copying an LC body into a flat caller.
+ * The plain build into libmaux.a is unchanged. */
+#pragma clang attribute push(__attribute__((section(".lc.text"), noinline)), apply_to = function)
+#endif
 
 /* 0 timeout_ms means "no deadline". */
 static void clear_session(struct cogs_aq *aq)
@@ -207,3 +214,80 @@ int cogs_aq_hash_worthwhile(int hw_has_cogs, unsigned len)
 {
     return hw_has_cogs && len <= COGS_HASH_MAX;
 }
+
+/* A2-1397 Phase C: RESOLVE ($0B) and RANDOM ($31) framing (see cogs.h). */
+
+int cogs_aq_resolve_build(const char *name, unsigned char *buf, unsigned cap)
+{
+    unsigned n = 0;
+
+    if (!name || !buf)
+        goto bad;
+    n = (unsigned)strlen(name);
+    if (n == 0 || n > COGS_RESOLVE_NAME_MAX || cap < n)
+        goto bad;
+    memcpy(buf, name, n);
+    return (int)n;
+bad:
+    errno = EINVAL;
+    return -1;
+}
+
+int cogs_aq_resolve_parse(const unsigned char *p, unsigned len,
+                          unsigned char (*addrs)[4], int max)
+{
+    unsigned naddr, i;
+
+    if (!p || len < 2 || max < 0) {
+        errno = EIO;
+        return -1;
+    }
+    if (p[0] != 0) {                    /* 1 NOT_JOINED, 2 DNS_FAIL */
+        errno = p[0] == 1 ? EHOSTUNREACH : ENOENT;
+        return -1;
+    }
+    naddr = p[1];
+    if (naddr > 4 || 2u + naddr * 4u > len || (int)naddr > max) {
+        errno = EIO;
+        return -1;
+    }
+    for (i = 0; i < naddr; i++)
+        memcpy(addrs[i], p + 2 + i * 4, 4);
+    return (int)naddr;
+}
+
+int cogs_aq_resolve_worthwhile(int hw_has_cogs)
+{
+    return hw_has_cogs != 0;
+}
+
+int cogs_aq_random_build(unsigned count, unsigned char *buf, unsigned cap)
+{
+    if (!buf || cap < 1 || count == 0 || count > COGS_RANDOM_MAX) {
+        errno = EINVAL;
+        return -1;
+    }
+    buf[0] = (unsigned char)count;
+    return 1;
+}
+
+int cogs_aq_random_parse(const unsigned char *p, unsigned len,
+                         unsigned char *out, unsigned want)
+{
+    if (!out || len < want || (want && !p)) {
+        errno = EIO;
+        return -1;
+    }
+    if (want)
+        memcpy(out, p, want);
+    return 0;
+}
+
+int cogs_aq_random_worthwhile(int hw_has_cogs, unsigned len)
+{
+    return hw_has_cogs && len != 0;
+}
+
+#ifdef COGS_LC
+#pragma clang attribute pop
+#endif

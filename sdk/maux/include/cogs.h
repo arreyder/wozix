@@ -148,4 +148,51 @@ int cogs_aq_hash_digest(const unsigned char *p, unsigned len,
  * fits one HASH frame. Anything else is the 65C02 software SHA-256. */
 int cogs_aq_hash_worthwhile(int hw_has_cogs, unsigned len);
 
+/* ---- RESOLVE ($0B, reply $8B) (A2-1397) ----
+ *
+ * Request payload: the hostname, 1..255 bytes, no length prefix. Reply:
+ * result(1) 0 ok / 1 NOT_JOINED / 2 DNS_FAIL, naddr(1) 0..4, then naddr
+ * 4-byte IPv4 addresses. The card resolves over its own network, so this
+ * is the resolver's chip backend (it runs after the ksock UDP:53 path). */
+#define COGS_RESOLVE_OP        0x0B
+#define COGS_RESOLVE_REPLY     0x8B
+#define COGS_RESOLVE_NAME_MAX  255
+
+/* Build the request payload. Returns its length, or -1/EINVAL when the name
+ * is empty, over 255 bytes, or the buffer is too small. */
+int cogs_aq_resolve_build(const char *name, unsigned char *buf, unsigned cap);
+
+/* Parse a reply into up to max 4-byte addresses (network order, as the card
+ * sends them). Returns naddr (0..4) on result 0, else -1 with errno
+ * ENOENT (DNS_FAIL) / EHOSTUNREACH (NOT_JOINED) / EIO (malformed). */
+int cogs_aq_resolve_parse(const unsigned char *p, unsigned len,
+                          unsigned char (*addrs)[4], int max);
+
+/* Fallback decision, pure: the card path is worthwhile when the op-3 map
+ * proves a CoGS. Anything else is the ksock/netd/gateway order. */
+int cogs_aq_resolve_worthwhile(int hw_has_cogs);
+
+/* ---- RANDOM ($31, reply $B1) (A2-1397) ----
+ *
+ * Request payload: count(1), 1..255 (0 is BAD_FRAME). Reply: count bytes
+ * from the hardware TRNG. A caller needing more than 255 bytes chunks the
+ * request; the service keeps one transaction in flight at a time. */
+#define COGS_RANDOM_OP        0x31
+#define COGS_RANDOM_REPLY     0xB1
+#define COGS_RANDOM_MAX        255
+
+/* Build the request payload (one count byte). Returns 1, or -1/EINVAL. */
+int cogs_aq_random_build(unsigned count, unsigned char *buf, unsigned cap);
+
+/* Copy want bytes out of a $B1 reply. Returns 0, or -1 with errno EIO when
+ * the reply is short (the card never answers a RANDOM short -- a caller
+ * that sees this treats the card path as failed and falls back). */
+int cogs_aq_random_parse(const unsigned char *p, unsigned len,
+                         unsigned char *out, unsigned want);
+
+/* Fallback decision, pure: the card path is worthwhile when the op-3 map
+ * proves a CoGS and there is something to fill (a caller with len > 255
+ * chunks, so any nonzero length is worthwhile). */
+int cogs_aq_random_worthwhile(int hw_has_cogs, unsigned len);
+
 #endif
