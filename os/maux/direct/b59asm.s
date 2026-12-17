@@ -682,10 +682,14 @@ path_enter:
         cmp     #$2f
         beq     6f
         bra     8f
-6:      lda     #1
+6:      lda     pd+2          ; /mnt mounted? else the root
+        beq     8f
+        lda     #1
         ldx     #4
         bra     3f
-7:      lda     #2
+7:      lda     pd+3          ; /home mounted? else the root
+        beq     8f
+        lda     #2
         ldx     #5
         bra     3f
 8:      lda     #0

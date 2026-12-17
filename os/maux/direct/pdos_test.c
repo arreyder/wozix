@@ -758,6 +758,14 @@ static void check_mounts(void)
     int ref, ref2;
 
     mli_path(0xC6, 1, "/");                    /* a known cwd */
+    /* A2-1412: a fixed point with no volume must fall back to the root */
+    CHECK(create("/home/pre", 0x04, 0, 1) == 0,
+          "create under an unmounted /home");
+    ref = op("/home/pre");
+    CHECK(ref >= 1, "open it back on the root: %d", ref);
+    if (ref >= 1)
+        byref(0xCC, 1, ref);
+    CHECK(mli_path(0xC1, 1, "/home/pre") == 0, "drop it");
     CHECK(mnt_list() == 0, "PD_MNTLST works");
     CHECK(mainm[BUF] == 1 && !mainm[BUF + 1] && !mainm[BUF + 2],
           "root unit 1, /mnt and /home off");
@@ -826,6 +834,9 @@ static void check_mounts(void)
           "both unmounted");
     CHECK(mnt_list() == 0 && !mainm[BUF + 1] && !mainm[BUF + 2],
           "only the root remains");
+    /* A2-1412: the create/delete under /home left dirty zones; sync so the
+     * saved image is clean (the shell fsck after this test wants s_state=1) */
+    CHECK(byref(0xCC, 1, 0) == 0 && sb_state() == 1, "final sync is clean");
 }
 
 int main(int argc, char **argv)

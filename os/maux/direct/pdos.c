@@ -387,6 +387,10 @@ static NOINLINE uint8_t path_enter(char *p)
 
     if (idx < 0)
         return E_NOTFOUND;
+    if (idx && !pd.mnt[idx]) {
+        idx = 0;                    /* no volume at the point: the root */
+        skip = 0;
+    }
     e = mnt_use((uint8_t)idx);
     if (e)
         return e;
@@ -1060,6 +1064,10 @@ static NOINLINE uint8_t do_pair(uint8_t cmd)
     {
         unsigned s2;
         int j = mxm_find(path2, &s2);
+        if (j > 0 && !pd.mnt[j]) {
+            j = 0;                  /* the point has no volume: the root */
+            s2 = 0;
+        }
         if (j < 0 || (uint8_t)j != want)
             return E_PARAM;         /* both paths must live on one mount */
         if (s2) {
