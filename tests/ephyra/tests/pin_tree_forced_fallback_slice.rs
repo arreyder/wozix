@@ -49,6 +49,7 @@ fn forced_fallback_resolves_every_pinned_slice() {
     check("pty_sync_ptmp_contract", a2::pty_sync_ptmp::psp_tree(), a2::pty_sync_ptmp::psp_pins);
     check("ptmp_clobber_guard_contract", a2::ptmp_clobber_guard::pcg_tree(), a2::ptmp_clobber_guard::pcg_pins);
     check("oft_tags_and_poll_gate_contract", a2::oft_tags_poll_gate::otp_tree(), a2::oft_tags_poll_gate::otp_pins);
+    check("inetd_disconnect_relisten_contract", a2::inetd_disconnect_relisten::idr_tree(), a2::inetd_disconnect_relisten::idr_pins);
     check("cogs_aq_once_lease", a2::cogs_aq_once_lease::ca_tree(), a2::cogs_aq_once_lease::ca_pins);
     check("cogs_async_fetch", a2::cogs_async_fetch::caf_tree(), a2::cogs_async_fetch::caf_pins);
     check("cogs_hash_pkg_manifest", a2::cogs_hash_pkg_manifest::hp_tree(), a2::cogs_hash_pkg_manifest::hp_pins);
