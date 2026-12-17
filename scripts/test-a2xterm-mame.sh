@@ -49,6 +49,7 @@ cd "$ROOT"
 # emu-run.sh forwards it into a container mounting $ROOT at /work) instead
 # of hardcoding build/a2921-mame -- a custom --out previously staged ROMs
 # where MAME never looked. preflight_roms fails fast with the missing path.
+# --- getty/rompath preflight helpers (extracted by test-harness-failfast-host.sh) ---
 derive_mame_rompath() {
     local rel; rel=$(realpath --relative-to="$ROOT" "$1")
     printf '%s/roms/mame;%s/roms/sliproms' "$rel" "$rel"
@@ -60,6 +61,21 @@ preflight_roms() {
     [ -f "$out/roms/sliproms/a2ssc/341-0065-a.bin" ] || {
         echo "test-a2xterm-mame: missing ROM file: $out/roms/sliproms/a2ssc/341-0065-a.bin (MAME_ROMPATH=$rompath)" >&2; return 1; }
 }
+# getty_collision_verdict RC_TEXT GETTY_OFF -- prints the reason and returns
+# 0 (safe) or 3 (collision).  The deterministic ws.hdv ships
+# ENABLE_GETTY=AUTO; the guest then starts getty on the Slot-2 SSC -- the
+# same wire SYS_NET needs -- and the session sees the Wozix login banner
+# instead of the X11 setup (make-gettyoff-card.sh's header).  --getty-off
+# stages ENABLE_GETTY=NO; the stage() caller auto-derives it when the card
+# is AUTO/YES and the flag was not passed (A2-1528).
+getty_collision_verdict() {
+    local rc_text=$1 getty_off=$2
+    printf '%s\n' "$rc_text" | grep -qxE 'ENABLE_GETTY=(AUTO|YES)' || return 0
+    [ "$getty_off" = 1 ] && return 0
+    echo "the card sets ENABLE_GETTY=AUTO/YES: getty owns SSC2 and collides with Slot-2 SYS_NET (the Wozix login banner appears on the SYS_NET wire); use --getty-off (auto-derived here)"
+    return 3
+}
+# --- end getty/rompath preflight helpers ---
 # --preflight-roms: HOST-only early exit (before toolchain/stage work):
 # print the derived rompath and fail fast if the ROMs are not under --out.
 # Scan a copy of "$@" so the main parse below still sees the real args.
@@ -180,6 +196,21 @@ stage() {
     # the pristine copy is the pin of record; the run uses a second copy that
     # only ever differs from it by the staged /root script
     cp "$IMG" "$PRESTAGE.tmp"; mv "$PRESTAGE.tmp" "$PRESTAGE"
+    # A2-1528: a card with ENABLE_GETTY=AUTO/YES starts getty on SSC2, the
+    # SYS_NET wire; the run would time out on the login banner.  Detect it
+    # before the boot and auto-derive the ENABLE_GETTY=NO variant (the same
+    # recipe --getty-off stages), so the default run cannot hit the wall.
+    rc_text=$("$A2MINIX" cat "$PRESTAGE" /etc/rc.conf)
+    getty_rc=0
+    getty_reason=$(getty_collision_verdict "$rc_text" "$GETTY_OFF") || getty_rc=$?
+    if [ "$getty_rc" = 3 ]; then
+        say "  getty: $getty_reason"
+        say "  getty: auto-deriving the ENABLE_GETTY=NO card (equivalent to --getty-off)"
+        GETTY_OFF=1
+    elif [ "$getty_rc" != 0 ]; then
+        echo "test-a2xterm-mame: getty preflight failed: $getty_reason" >&2
+        exit 1
+    fi
     # A2-1519: --getty-off derives the ENABLE_GETTY=NO card here (the recipe
     # A2-1473/A2-1428/A2-1486/A2-1512 each carried a per-task copy of).  Only
     # /etc/rc.conf differs; block 0 stays the pin of record for the cmp below.
@@ -303,6 +334,13 @@ run() {
     start=$(date +%s)
     while kill -0 "$emu" 2>/dev/null; do
         if [ $(( $(date +%s) - start )) -gt 2400 ]; then why="wall cap"; break; fi
+        # A2-1528: a getty login banner on the SSC2 wire means the card still
+        # has getty enabled and SYS_NET can never open; stop at the first
+        # banner instead of waiting for the 2400 s wall cap.
+        if [ -f "$OUT/tee.log" ] && grep -qE 'login:' "$OUT/tee.log"; then
+            why="getty login on SSC2 (rerun with --getty-off)"
+            break
+        fi
         mkdir -p "$dir/ctl" "$dir/snaps"
         touch "$dir/ctl/snap"
         i=0
@@ -366,6 +404,10 @@ checks() {
     say "== checks =="
     if [ ! -f "$dir/summary.txt" ]; then
         say "  FAIL no run under $dir"; FAILED=1; return
+    fi
+    if grep -q 'getty login on SSC2' "$dir/summary.txt" 2>/dev/null; then
+        say "  FAIL getty login banner on SSC2: SYS_NET cannot open; rerun with --getty-off"
+        FAILED=1; return
     fi
     # The scorer owns the A2-1488 X11 AllocColor op-84 verdict (build-aware
     # for the 65-block flat / 80-block MAUX_LC=1 card inventory line) and the

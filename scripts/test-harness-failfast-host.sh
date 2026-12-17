@@ -81,13 +81,23 @@ grep -q "check_required_callers()" "$TMP/caller-check.sh"
 note $? "builder exposes extractable check_required_callers"
 run_caller_check() { ( . "$TMP/caller-check.sh"; check_required_callers "$1" "$2" ); }
 mkdir -p "$TMP/tools-ok" "$TMP/tools-missing" "$TMP/bin-empty" "$TMP/bin-sha"
-for t in cogsfetch httpget rand timesync host crtblank mshwrap; do printf 'x' > "$TMP/tools-ok/$t"; done
-printf 'x' > "$TMP/tools-missing/cogsfetch"; printf 'x' > "$TMP/tools-missing/httpget"; printf 'x' > "$TMP/tools-missing/timesync"
+# A2-1528: single source -- derive the expected list from the builder itself
+# (the extracted block above carries the same REQUIRED_CALLERS line), so a
+# new caller cannot drift the fixture out of sync with the real check.
+REQUIRED_CALLERS=$(sed -n 's/^REQUIRED_CALLERS="\(.*\)"$/\1/p' scripts/build-direct-workstation-image.sh)
+[ -n "$REQUIRED_CALLERS" ]
+note $? "builder REQUIRED_CALLERS is extractable ($REQUIRED_CALLERS)"
+for t in $REQUIRED_CALLERS; do printf 'x' > "$TMP/tools-ok/$t"; done
+# Drop two known names (rand/host when present, else the list's tail) and
+# assert the diagnostic names exactly them.
+missing_list="rand host"
+case " $REQUIRED_CALLERS " in *" rand "*) ;; *) missing_list=$(echo $REQUIRED_CALLERS | awk '{print $(NF-1), $NF}') ;; esac
+for t in $REQUIRED_CALLERS; do case " $missing_list " in *" $t "*) ;; *) printf 'x' > "$TMP/tools-missing/$t" ;; esac; done
 out=$(run_caller_check "$TMP/tools-ok" "$TMP/bin-empty" 2>&1); rc=$?
 note $rc "all required callers present passes (rc=$rc)"
 out=$(run_caller_check "$TMP/tools-missing" "$TMP/bin-empty" 2>&1); rc=$?
-{ [ $rc -eq 1 ] && case "$out" in *"rand host crtblank mshwrap"*) true;; *) false;; esac; }
-note $? "missing rand+host+crtblank+mshwrap fails naming all (rc=$rc): $out"
+{ [ $rc -eq 1 ] && case "$out" in *"$missing_list"*) true;; *) false;; esac; }
+note $? "missing $missing_list fails naming them (rc=$rc): $out"
 printf 'x' > "$TMP/bin-sha/sha256sum.bin"
 out=$(run_caller_check "$TMP/tools-ok" "$TMP/bin-sha" 2>&1); rc=$?
 { [ $rc -eq 1 ] && case "$out" in *sha256sum*) true;; *) false;; esac; }
@@ -99,6 +109,34 @@ out=$(run_caller_check "" "$TMP/bin-empty" 2>&1); rc=$?
 [ $rc -eq 2 ]; note $? "no tools dir is a usage error rc=2 (rc=$rc)"
 out=$(bash -n scripts/build-direct-workstation-image.sh 2>&1); rc=$?
 note $rc "build-direct-workstation-image.sh bash -n"
+
+echo "== A2-1528: a2xterm mame getty/rompath preflight =="
+sed -n '/^# --- getty\/rompath preflight helpers/,/^# --- end getty\/rompath preflight helpers/p' \
+    scripts/test-a2xterm-mame.sh | sed '$d' > "$TMP/preflight.sh"
+grep -q 'getty_collision_verdict()' "$TMP/preflight.sh"
+note $? "test-a2xterm-mame.sh exposes extractable preflight helpers"
+mkdir -p "$TMP/preflight-out/roms/mame/apple2ee" "$TMP/preflight-out/roms/sliproms/a2ssc"
+printf 'x' > "$TMP/preflight-out/roms/mame/apple2ee/apple2e.rom"
+printf 'x' > "$TMP/preflight-out/roms/sliproms/a2ssc/341-0065-a.bin"
+want="$(realpath --relative-to="$ROOT" "$TMP/preflight-out")/roms/mame;$(realpath --relative-to="$ROOT" "$TMP/preflight-out")/roms/sliproms"
+out=$( ( ROOT="$ROOT"; . "$TMP/preflight.sh"; derive_mame_rompath "$TMP/preflight-out" ) 2>&1 )
+[ "$out" = "$want" ]
+note $? "MAME_ROMPATH derives from --out (got: $out)"
+out=$( ( ROOT="$ROOT"; . "$TMP/preflight.sh"; preflight_roms "$TMP/preflight-out" "rodir" ) 2>&1 ); rc=$?
+note $rc "staged ROM dirs pass the preflight (rc=$rc)"
+out=$( ( ROOT="$ROOT"; . "$TMP/preflight.sh"; preflight_roms "$TMP/preflight-empty" "rodir" ) 2>&1 ); rc=$?
+{ [ $rc -ne 0 ] && case "$out" in *"missing ROM dir"*) true;; *) false;; esac; }
+note $? "missing ROM dir fails with a diagnostic (rc=$rc): $out"
+out=$( ( . "$TMP/preflight.sh"; getty_collision_verdict $'ENABLE_GETTY=AUTO\n' 0 ) 2>&1 ); rc=$?
+{ [ $rc -eq 3 ] && case "$out" in *"SSC2"*) true;; *) false;; esac; }
+note $? "ENABLE_GETTY=AUTO without --getty-off is a collision (rc=$rc)"
+out=$( ( . "$TMP/preflight.sh"; getty_collision_verdict $'ENABLE_GETTY=AUTO\n' 1 ) 2>&1 ); rc=$?
+note $rc "--getty-off clears the collision (rc=$rc)"
+out=$( ( . "$TMP/preflight.sh"; getty_collision_verdict $'ENABLE_GETTY=NO\n' 0 ) 2>&1 ); rc=$?
+note $rc "ENABLE_GETTY=NO passes without the flag (rc=$rc)"
+out=$( ( . "$TMP/preflight.sh"; getty_collision_verdict $'ENABLE_GETTY=YES\n' 0 ) 2>&1 ); rc=$?
+{ [ $rc -eq 3 ] && case "$out" in *"SSC2"*) true;; *) false;; esac; }
+note $? "ENABLE_GETTY=YES is a collision too (rc=$rc)"
 
 echo "== A2-1442: a2zp-advisor a2prof ranked-JSON bridge =="
 out=$(python3 scripts/a2zp-advisor.py --self-test 2>&1); rc=$?
