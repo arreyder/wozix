@@ -1,4 +1,16 @@
 #!/usr/bin/env bash
+# A2-1519: consolidated a2xterm qualification kit (folded from the A2-1486,
+# A2-1497 and A2-1512 per-task copies).
+#   * console captures are SGR-stripped before literal/marker matches (the
+#     A2-1486 class of bug);
+#   * the scorer (check-a2921-captures.py) owns the A2-1488 AllocColor op-84
+#     verdict, build-aware against the 65-block flat / 80-block MAUX_LC=1
+#     card inventory line, and recognizes both builds instead of expecting 65;
+#   * --container NAME pins the scoped container name (default:
+#     emu_container_new's unique name, which is still recorded for cleanup);
+#   * --getty-off derives the ENABLE_GETTY=NO card from --image via
+#     scripts/make-gettyoff-card.sh, so the live arm needs no per-task card;
+#   * --check-only re-scores a retained run at 0 MAME boots.
 # test-a2xterm-mame.sh -- A2-921: one-boot headless MAME qualification of
 # a2xterm over a2netgw (a2-914 @ ae36a4b, card build/workstation-test/ws.hdv).
 #
@@ -27,7 +39,8 @@
 #   block 0 against the pin, and the leftover-container count.
 #
 # usage: test-a2xterm-mame.sh [--stage-only] [--check-only] [--out DIR]
-#          [--image PATH] [--pin SHA] [--preflight-roms]
+#          [--image PATH] [--pin SHA] [--container NAME] [--getty-off]
+#          [--preflight-roms]
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
@@ -82,6 +95,8 @@ GUEST="$ROOT/scripts/a2xterm-a2921.msh"
 GUEST_NAME=a2xterm-a2921.msh
 STAGE=0
 CHECK_ONLY=0
+CONTAINER=""
+GETTY_OFF=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --stage-only) STAGE=1; shift ;;
@@ -89,8 +104,10 @@ while [ $# -gt 0 ]; do
         --out) OUT=$2; shift 2 ;;
         --image) IMG=$2; shift 2 ;;
         --pin) PIN=$2; shift 2 ;;
+        --container) CONTAINER=$2; shift 2 ;;
+        --getty-off) GETTY_OFF=1; shift ;;
         --preflight-roms) shift ;;  # handled by the early scan above
-        *) echo "usage: $0 [--stage-only] [--check-only] [--out DIR] [--image PATH] [--pin SHA] [--preflight-roms]" >&2; exit 2 ;;
+        *) echo "usage: $0 [--stage-only] [--check-only] [--out DIR] [--image PATH] [--pin SHA] [--container NAME] [--getty-off] [--preflight-roms]" >&2; exit 2 ;;
     esac
 done
 case "$OUT" in "$ROOT"/*) ;; *) echo "test-a2xterm-mame: --out must be under \$ROOT" >&2; exit 2 ;; esac
@@ -113,6 +130,10 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 say() { printf '%s\n' "$@"; }
+# A2-1519: strip ANSI SGR from a capture before literal/marker matching; the
+# guest can print colored output (lsx/rgrep --color) and an escape sequence
+# must never split a token (the A2-1486 grep bug).  0x9b is a CSI byte.
+strip_sgr() { sed -e $'s/\x1b\\[[0-9;]*m//g' -e $'s/\x9b[0-9;]*m//g'; }
 
 # marker -> what it proves.  Whole output lines (never the echo of a typed
 # command), leading blanks allowed: lab-format output is LF-only and can
@@ -159,7 +180,19 @@ stage() {
     # the pristine copy is the pin of record; the run uses a second copy that
     # only ever differs from it by the staged /root script
     cp "$IMG" "$PRESTAGE.tmp"; mv "$PRESTAGE.tmp" "$PRESTAGE"
-    cp "$PRESTAGE" "$CARD.tmp"; mv "$CARD.tmp" "$CARD"
+    # A2-1519: --getty-off derives the ENABLE_GETTY=NO card here (the recipe
+    # A2-1473/A2-1428/A2-1486/A2-1512 each carried a per-task copy of).  Only
+    # /etc/rc.conf differs; block 0 stays the pin of record for the cmp below.
+    if [ "$GETTY_OFF" = 1 ]; then
+        GETTYOFF="$OUT/card-gettyoff.hdv"
+        A2MINIX="$A2MINIX" scripts/make-gettyoff-card.sh "$PRESTAGE" "$GETTYOFF" >"$OUT/gettyoff.log" 2>&1 || {
+            tail -5 "$OUT/gettyoff.log"; exit 1; }
+        say "  getty-off  $(sha256sum "$GETTYOFF" | cut -d' ' -f1) (only /etc/rc.conf ENABLE_GETTY changed)"
+        cp "$GETTYOFF" "$CARD.tmp"
+    else
+        cp "$PRESTAGE" "$CARD.tmp"
+    fi
+    mv "$CARD.tmp" "$CARD"
     # @XDISP@ -> the display the mock will listen on in this run
     XDISP=$(( 60 + RANDOM % 30 ))
     sed -e "s/@XDISP@/$XDISP/g" "$GUEST" > "$STAGED"
@@ -195,7 +228,11 @@ build_keys() {
 run() {
     local dir="$RUN" cname i frame=0 gwport teepx mockpx
     rm -rf "$dir" 2>/dev/null || true
-    emu_container_new cname
+    if [ -n "$CONTAINER" ]; then
+        cname=$CONTAINER; EMU_CONTAINERS="$EMU_CONTAINERS $cname"
+    else
+        emu_container_new cname
+    fi
     mkdir -p "$dir"
     mockpx=$((6000 + XDISP))
     gwport=$((20000 + RANDOM % 20000))
@@ -277,7 +314,7 @@ run() {
             frame=$((frame + 1))
             base="$dir/snaps/$(printf '%05d' "$frame")"
             mv "$png" "$base.png"
-            "$A2SCREEN" -font "$A2SCREEN_FONT" "$base.png" >"$base.txt" 2>/dev/null || true
+            "$A2SCREEN" -font "$A2SCREEN_FONT" "$base.png" 2>/dev/null | strip_sgr >"$base.txt" || true
             cat "$base.txt" >>"$dir/transcript.txt"
             emu_t=""; mfr=""; pcv=""
             if [ -f "$dir/result.json" ]; then
@@ -330,6 +367,9 @@ checks() {
     if [ ! -f "$dir/summary.txt" ]; then
         say "  FAIL no run under $dir"; FAILED=1; return
     fi
+    # The scorer owns the A2-1488 X11 AllocColor op-84 verdict (build-aware
+    # for the 65-block flat / 80-block MAUX_LC=1 card inventory line) and the
+    # SGR-stripped literal checks; the shell adds fsck/block-0/containers.
     python3 "$CHECK" "$dir" "$dir/mock-x11.json" "$dir/netgw.log" "$dir/tee.log" || FAILED=1
     # host: the card is clean, block 0 intact, no container left behind
     local img="$dir/disk.hdv"

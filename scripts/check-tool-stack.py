@@ -70,6 +70,30 @@ def tools_dir():
     return ROOT / 'build/bin/maux-llvm'
 
 
+def shipped_tools():
+    """The workstation image's tool set (A2-1519).
+
+    build-direct-workstation-image.sh stages exactly the playground card's
+    TOOLS plus its CLASSIC list, but build/bin/maux-llvm can also hold ELFs
+    from playground/test builds (e.g. chello, which the card EXCLUDEs).
+    Counting every *.bin.elf made the gate's tool count depend on staging
+    history (125 vs 126 on the same commit); the gate must count the shipped
+    set and name anything it ignores."""
+    try:
+        card = (ROOT / 'scripts/build-playground-card.sh').read_text()
+        image = (ROOT / 'scripts/build-direct-workstation-image.sh').read_text()
+    except OSError:
+        return None
+    m = re.search(r'^TOOLS="(.*)"$', card, re.M)
+    if not m:
+        return None
+    tools = set(m.group(1).split())
+    n = re.search(r'^CLASSIC="(.*)"$', image, re.M)
+    if n:
+        tools |= set(n.group(1).split())
+    return tools or None
+
+
 def llvm(name):
     return str(ROOT / 'toolchains/.install/llvm-mos-repaired/bin' / name)
 
@@ -257,6 +281,17 @@ def main():
         if not args:
             return 0          # self-contained: deterministic on any host
     elfs = [Path(a) for a in args] or sorted(tools_dir().glob('*.bin.elf'))
+    ignored = []
+    if not args:
+        shipped = shipped_tools()
+        if shipped:
+            kept = []
+            for e in elfs:
+                (kept if e.name[:-len('.bin.elf')] in shipped else ignored).append(e)
+            elfs = kept
+            for e in ignored:
+                print("  note: ignored %s: not in the shipped workstation "
+                      "tool set (staging artifact)" % e.name)
     if not elfs:
         print("check-tool-stack: no tool ELFs under build/bin/maux-llvm (build first)")
         return 1
@@ -319,7 +354,9 @@ def main():
         print("  tightest: %-10s frame %5d (%s) in room %5d, %d to spare" % (name, size, fn, room, slack))
     if bad:
         return 1
-    print("check-tool-stack: PASS (%d tools: the largest soft-stack frame plus %d bytes fits the room)" % (n, HEADROOM))
+    print("check-tool-stack: PASS (%d tools: the largest soft-stack frame plus %d bytes fits the room%s)"
+          % (n, HEADROOM, ("; ignored %d staging artifact(s) outside the shipped tool set"
+                           % len(ignored)) if ignored else ""))
     return 0
 
 

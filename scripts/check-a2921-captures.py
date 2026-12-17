@@ -32,6 +32,12 @@ import os
 import re
 import sys
 
+# A2-1519: the guest console can carry ANSI SGR bytes (lsx/rgrep --color and
+# any future colored output).  Strip them before every literal/marker match so
+# a token is never split by an escape sequence (the A2-1486 class of bug);
+# 0x9b is a CSI byte for walkers that fold ESC [ into one byte.
+SGR = re.compile("\x1b\\[[0-9;]*m|\x9b[0-9;]*m")
+
 MARKERS = [
     ("boot-prompt", r"^msh\$ "),
     ("start", r"^\s*A2921-START\s*$"),
@@ -52,7 +58,7 @@ def main():
     if not files:
         print("  FAIL no captures under %s/snaps" % rundir)
         return 1
-    caps = [open(f, errors="replace").read().split("\n") for f in files]
+    caps = [SGR.sub("", open(f, errors="replace").read()).split("\n") for f in files]
     bad_n = 0
 
     def ok(msg):
@@ -129,9 +135,13 @@ def main():
         ok("inventory: %s" % lsl[-1])
         m = re.search(r"(\d+)b\s", lsl[-1])
         if m and m.group(1) == "65":
-            ok("/bin/a2xterm is 65 blocks on the card (33,139 B)")
+            ok("/bin/a2xterm is 65 blocks on the card (flat build, 33,139 B)")
+        elif m and m.group(1) == "80":
+            ok("/bin/a2xterm is 80 blocks on the card (MAUX_LC=1 8-color "
+               "overlay, 40,575 B)")
         else:
-            note("/bin/a2xterm ls line has no 65b block field: %r" % lsl[-1])
+            note("/bin/a2xterm ls line has neither the 65b flat nor the 80b LC "
+                 "block field: %r" % lsl[-1])
     else:
         bad("`ls -l /bin/a2xterm` printed no /bin/a2xterm line")
     i_xt = idx["xterm"]
@@ -176,6 +186,24 @@ def main():
         ops = v.get("ops", {})
         ok("mock X11 opcodes: %s" % ", ".join("%s=%d" % (k, n)
                                               for k, n in sorted(ops.items())))
+        # A2-1488/A2-1519: the MAUX_LC=1 overlay build allocates its 8-color
+        # palette through X11 AllocColor (op 84), one exchange per entry; the
+        # flat build keeps a fixed palette and must not.  The card inventory
+        # line from section 2 says which build this run carried.
+        n84 = ops.get("op84", ops.get("AllocColor", 0))
+        lc_card = any(re.search(r"\b80b\b", l) for l in lsl)
+        flat_card = any(re.search(r"\b65b\b", l) for l in lsl)
+        if n84 >= 8:
+            ok("X11 AllocColor op 84 exchanges: %d (8-color palette)" % n84)
+        elif lc_card:
+            bad("X11 AllocColor op 84 exchanges: %d (want >= 8 for the 80-block "
+                "MAUX_LC=1 build)" % n84)
+        elif flat_card:
+            ok("no X11 AllocColor op 84 exchange: the 65-block flat build uses "
+               "a fixed palette")
+        else:
+            note("X11 AllocColor op 84 not examined: no build inventory line "
+                 "(%d exchanges seen)" % n84)
         if v.get("missing_ops"):
             bad("mock X11 never saw %s" % v["missing_ops"])
         rows = [t for t in v.get("row_texts", []) if v.get("expect", "") in t]

@@ -141,5 +141,10 @@ echo "== A2-1449: a2-fold-preflight overlap map =="
 out=$(python3 scripts/a2-fold-preflight.py --self-test 2>&1); rc=$?
 { [ $rc -eq 0 ] && case "$out" in *"SELF-TEST PASS"*) true;; *) false;; esac; }; note $? "a2-fold-preflight --self-test: overlaps/JSON/refusals (rc=$rc)"
 
+echo "== A2-1519: a2xterm qualification scorer (HOST) =="
+out=$(scripts/test-a2xterm-scorer-host.sh --scorer-only 2>&1); rc=$?
+case "$out" in *"a2xterm-scorer-host: PASS="*"FAIL=0"*) got=1;; *) got=0;; esac
+[ "$rc" = 0 ] && [ "$got" = 1 ]; note $? "A2-1519 a2xterm scorer host self-test --scorer-only (rc=$rc)"
+
 echo "harness-failfast-host: PASS=$PASS FAIL=$FAIL elapsed=${START:+}$(ms)ms"
 [ "$FAIL" = 0 ] && [ "$PASS" -ge 10 ]
