@@ -26,7 +26,14 @@ Roots (A2-1090 closure):
   * every label referenced from the direct glue sources
     (`os/maux/direct/**/*.s|*.inc|*.equ`, which includes `direct.s`'s
     `__init`),
-  * every `.export` label in the Bank-1 island listing.
+  * every `.export` label in the Bank-1 island listing,
+  * every target named by the kernel's bank-trampoline idiom
+    (`jsr KSEG_CALL` / `jsr B1_CALL` followed by `da <sym>` or
+    `da {$ADDR}`, A2-1490): the operand word names the routine that
+    actually runs, and the trampoline itself can be entered from the
+    Bank-1 island or an indirect cell the flat listing cannot see, so
+    the target is reachable even when the enclosing label looks dead
+    in the flat graph.
 
 Comment stripping is strict (`;` to end of line, column-1 `*` lines) so a
 comment-only mention can never create a fake edge (the A2-1077 bug that
@@ -74,6 +81,9 @@ DIRECTIVES = set(
     'usr xc m8 mx anop assert err'.split()
 )
 LABEL_TOKEN_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+TRAMPOLINE_JSR_RE = re.compile(r'\bjsr\s+(KSEG_CALL|B1_CALL)\b')
+TRAMPOLINE_DA_RE = re.compile(
+    r'\bda\s+(?:\{\$([0-9A-Fa-f]{4})\}|([A-Za-z_][A-Za-z0-9_]*))')
 
 # Audited allowlist: unreachable labels that are intentional and must not
 # fail the gate. Keep every entry justified; the checker reports when an
@@ -94,8 +104,8 @@ ALLOWLIST = {
     'MC_CMP': 'only caller is the dead VR_MNTCK path (direct patch 0001)',
     'MC_KEEP': 'only caller is the dead VR_MNTCK path (direct patch 0001)',
     # A2-1081 patch 0021 removed kbye.s (the hosted `bye` round-trip),
-    # the only caller of both of these.
-    'LP_BYEDET': 'hosted bye detach hook; only caller kbye.s removed by A2-1081',
+    # the only caller of LZ_DROPALL; LP_BYEDET was the cluster's last
+    # reference to LP_DET0/LP_CLOSE and was reclaimed with it (A2-1490).
     'LZ_DROPALL': 'hosted bye tag drop; only caller kbye.s removed by A2-1081',
 }
 
@@ -239,7 +249,47 @@ def parse_merlin(path):
                 for y in toks:
                     if x != y:
                         edges[x].add(y)
-    return records, labels, spans, code_spans, edges
+    # A2-1490: bank-trampoline targets. `jsr KSEG_CALL` / `jsr B1_CALL`
+    # plus the following `da` operand is the direct kernel's only
+    # indirect-call idiom; the `da` word names the routine that runs.
+    # The call site can be entered from the Bank-1 island or an
+    # indirect hook the flat listing cannot see, so the target is a
+    # root even when the enclosing flat trampoline is unreachable here.
+    tramp_roots = set()
+    for i, (f, _lno, typ, _size, addr, rest) in enumerate(records):
+        if typ != 'Code' or f not in all_labels:
+            continue
+        src = strip_comment(source_of(rest))
+        if not TRAMPOLINE_JSR_RE.search(src):
+            continue
+        lst = all_labels[f]
+        j0 = bisect.bisect_right(all_file_addrs[f], addr) - 1
+        if j0 < 0:
+            continue
+        encl = lst[j0][1]
+        for j in range(i + 1, len(records)):
+            f2, _l2, typ2, _s2, _a2, rest2 = records[j]
+            if f2 != f:
+                break
+            if typ2 in ('Comment', 'Empty', 'Directive', 'Equivalence'):
+                continue
+            if typ2 not in ('Code', 'Data'):
+                break
+            m = TRAMPOLINE_DA_RE.search(strip_comment(source_of(rest2)))
+            if not m:
+                break   # the next instruction is not the operand word
+            if m.group(1):
+                # by_addr was rebound to addr -> [labels] after the
+                # same-address alias pass; take one public name.
+                toks = by_addr.get(int(m.group(1), 16))
+                tok = toks[0] if toks else None
+            else:
+                tok = m.group(2)
+            if tok and tok in labels and tok != encl:
+                tramp_roots.add(tok)
+                edges[encl].add(tok)
+            break
+    return records, labels, spans, code_spans, edges, tramp_roots
 
 
 def parse_bank1(path):
@@ -370,8 +420,11 @@ def merlin_roots(records, labels, glue_dir):
 
 def analyze(listing, bank1, glue_dir, min_size):
     started = time.monotonic()
-    records, labels, spans, code_spans, edges = parse_merlin(listing)
+    records, labels, spans, code_spans, edges, tramp_roots = parse_merlin(listing)
     roots, root_kinds = merlin_roots(records, labels, glue_dir)
+    if tramp_roots:
+        roots |= tramp_roots
+        root_kinds['trampoline'] = len(tramp_roots)
     live = reach(roots, edges)
 
     findings = []
@@ -492,6 +545,46 @@ SELF_TEST_FILES = {
             ('Code', 3, 'nop'),
             ('Code', 3, 'rts'),
         ]),
+        # A2-1490 trampoline controls: unreferenced trampolines whose
+        # `da` operand names a 32 B routine. The targets are live (the
+        # island/indirect path cannot be seen here), and the enclosing
+        # trampolines are deliberately left unreferenced.
+        ('TM_KSEG_TRAMP', [
+            ('Code', 3, 'jsr   KSEG_CALL'),
+            ('Data', 2, 'da    TM_KSEG_TGT'),
+            ('Code', 1, 'rts'),
+        ]),
+        ('TM_KSEG_TGT', [
+            ('Code', 3, 'lda   #0'),
+            ('Code', 3, 'sta   $0600'),
+            ('Code', 3, 'ldx   #0'),
+            ('Code', 3, 'inx'),
+            ('Code', 3, 'bne   TM_KSEG_TGT'),
+            ('Code', 3, 'rts'),
+            ('Code', 3, 'nop'),
+            ('Code', 3, 'nop'),
+            ('Code', 3, 'nop'),
+            ('Code', 3, 'nop'),
+            ('Code', 3, 'rts'),
+        ]),
+        ('TM_B1_TRAMP', [
+            ('Code', 3, 'jsr   B1_CALL'),
+            ('Data', 2, 'da    TM_B1_TGT'),
+            ('Code', 1, 'rts'),
+        ]),
+        ('TM_B1_TGT', [
+            ('Code', 3, 'lda   #1'),
+            ('Code', 3, 'sta   $0601'),
+            ('Code', 3, 'ldy   #0'),
+            ('Code', 3, 'iny'),
+            ('Code', 3, 'bne   TM_B1_TGT'),
+            ('Code', 3, 'rts'),
+            ('Code', 3, 'nop'),
+            ('Code', 3, 'nop'),
+            ('Code', 3, 'nop'),
+            ('Code', 3, 'nop'),
+            ('Code', 3, 'rts'),
+        ]),
         ('DEAD_COMMENTED', [
             ('Code', 3, 'nop'),
             ('Code', 3, 'nop'),
@@ -564,6 +657,10 @@ def self_test():
             failures.append('comment-only reference marked a dead routine live')
         if 'LIVE_A' in names or 'LIVE_B' in names:
             failures.append('reachable routine falsely flagged')
+        if 'TM_KSEG_TGT' in names or 'TM_B1_TGT' in names:
+            failures.append('KSEG_CALL/B1_CALL trampoline target falsely flagged')
+        if 'TM_KSEG_TRAMP' in names or 'TM_B1_TRAMP' in names:
+            failures.append('trampoline below --min-size still flagged (fixture bug)')
         if 'b1_dead' not in names:
             failures.append('unreachable island label was not caught')
         if 'b1_entry' in names or 'b1_helper' in names:
@@ -580,7 +677,8 @@ def self_test():
             return 1
         print('check-dead-code: SELF-TEST PASS '
               '(injected 32 B dead routine caught; comment-only FAKE_REF stayed '
-              'dead; reachable routines clean; island export control)')
+              'dead; reachable routines clean; island export control; '
+              'KSEG_CALL/B1_CALL trampoline targets rooted)')
         return 0
 
 
