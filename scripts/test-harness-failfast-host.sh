@@ -101,5 +101,15 @@ out=$(python3 scripts/a2zp-advisor.py --self-test 2>&1); rc=$?
 out=$(python3 scripts/test_a2zp_advisor.py 2>&1); rc=$?
 { [ $rc -eq 0 ] && case "$out" in *"OK"*) true;; *) false;; esac; }; note $? "test_a2zp_advisor.py unit suite incl. a2prof CLI bridge (rc=$rc)"
 
+echo "== A2-1444: a2-boot-cycle-delta (CB-02) =="
+out=$(python3 scripts/a2-boot-cycle-delta.py --self-test 2>&1); rc=$?
+{ [ $rc -eq 0 ] && case "$out" in *"SELF-TEST PASS"*) true;; *) false;; esac; }; note $? "a2-boot-cycle-delta --self-test: STATE delta + anchor shift + refusals (rc=$rc)"
+printf 'STATE cycles=5000\n' > "$TMP/boot-base.log"; printf 'STATE cycles=5300\n' > "$TMP/boot-cand.log"
+out=$(python3 scripts/a2-boot-cycle-delta.py "$TMP/boot-base.log" "$TMP/boot-cand.log" --first-anchor 86200000 2>&1); rc=$?
+{ [ $rc -eq 0 ] && case "$out" in *"+86200000 -> +86200300"*) true;; *) false;; esac; }; note $? "boot delta CLI shifts first anchor by +300 (rc=$rc)"
+printf 'STATE cycles=oops\n' > "$TMP/boot-bad.log"
+out=$(python3 scripts/a2-boot-cycle-delta.py "$TMP/boot-base.log" "$TMP/boot-bad.log" 2>&1); rc=$?
+{ [ $rc -eq 2 ] && case "$out" in *"malformed"*) true;; *) false;; esac; }; note $? "boot delta refuses malformed STATE cycles= with rc=2 (rc=$rc)"
+
 echo "harness-failfast-host: PASS=$PASS FAIL=$FAIL elapsed=${START:+}$(ms)ms"
 [ "$FAIL" = 0 ] && [ "$PASS" -ge 10 ]
