@@ -482,7 +482,7 @@ $(BIN)/maux-llvm/crtblank.bin: apps/maux/crtblank.c apps/maux/crtblank_core.h $(
 # seconds at a clean prompt.  The pure core is apps/maux/crtidle_core.h,
 # host-tested by apps/maux/crtidle_host_test.c.  (An in-msh hook was
 # measured at ~1.6 KB against msh's 383 B $BE00 headroom and rejected.)
-$(BIN)/maux-llvm/mshwrap.bin: apps/maux/mshwrap.c apps/maux/crtidle_core.h $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+$(BIN)/maux-llvm/mshwrap.bin: apps/maux/mshwrap.c apps/maux/crtidle_core.h apps/maux/pty_relay_core.h $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
 

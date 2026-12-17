@@ -38,6 +38,7 @@
 #include <unistd.h>
 
 #include "crtidle_core.h"
+#include "pty_relay_core.h"  /* pr_to_master: Enter -> $8D commit */
 
 #define MW_REAL_SHELL "/bin/msh.real"
 #define MW_BLANKER    "/bin/crtblank"
@@ -171,6 +172,7 @@ int main(int argc, char **argv)
     const char *prompt;
     char tail[MW_TAIL_MAX];
     unsigned tail_len = 0;
+    struct pr_state pr;
     unsigned long timeout_s, last_key;
     int master = -1, slave = -1, at_prompt = 0, have_tty = 0;
     pid_t pid;
@@ -231,6 +233,7 @@ int main(int argc, char **argv)
     }
 
     last_key = mw_now();
+    memset(&pr, 0, sizeof pr);
     for (;;) {
         struct pollfd pfd[2];
         unsigned long now = mw_now();
@@ -283,10 +286,16 @@ int main(int argc, char **argv)
 
         if (pfd[0].revents & (POLLIN | POLLHUP | POLLERR)) {
             char buf[64];
+            unsigned char mbuf[64];
+            unsigned mn;
             int n = (int)read(0, buf, sizeof buf);
             if (n <= 0)
                 break;          /* console EOF: tear down below */
-            if (mw_write_all(master, buf, n) < 0)
+            /* Console keys -> PTY master discipline (a2xterm/getty/
+             * inetd shared core): CR/LF fold to the $8D commit byte
+             * the kernel line discipline needs, ^C/^D stay plain. */
+            mn = pr_to_master(&pr, (unsigned char *)buf, (unsigned)n, mbuf);
+            if (mn && mw_write_all(master, (char *)mbuf, (int)mn) < 0)
                 break;
             last_key = mw_now();
             at_prompt = 0;
