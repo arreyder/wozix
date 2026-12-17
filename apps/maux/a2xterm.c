@@ -212,19 +212,19 @@ int main(int argc,char **argv) {
 #ifdef A2XTERM_HOST
         int has_event, ready=maux_poll(MAUX_POLL_FD(from[0]),(unsigned long)clock()+1UL);
 #else
-        /* A2-1418: grant the frame transport's next credit window BEFORE
-         * blocking in the poll.  The window is what releases the host's
-         * key burst onto the line; granting it only inside a read cannot
-         * work, because the read is gated on the very data the window
-         * releases (A2-1414: the gateway idle-closed with the burst held).
-         * net_poll is one frame exchange on the serial transport and a
-         * cheap status call on the chip one. */
-        (void)net_poll();
+        /* A2-1421: the frame transport is pull-only -- the gateway never
+         * pushes, and the credit window is granted by an exchange -- so
+         * every iteration asks (net_poll, one frame exchange on the
+         * serial transport) and then waits at most one //e frame.  A
+         * tick deadline is meaningless on a machine with no timer source:
+         * PRC_POLL's tickless fallback busy-waits the deadline's low byte
+         * frames on the VBL softswitch and reports its 0 timeout. */
+        int np=net_poll();
         unsigned char wmask=(unsigned char)MAUX_POLL_FD(from[0]);
         int has_event, nfd=net_poll_fd();
         int ready;
         if(nfd>=0 && nfd<8) wmask|=(unsigned char)MAUX_POLL_FD(nfd);
-        ready=maux_poll(wmask,0);
+        ready=maux_poll(wmask, clock()<0 ? 1UL : (unsigned long)clock()+1UL);
 #endif
         if(ready<0) break;
         if(ready>0) {
@@ -244,11 +244,12 @@ int main(int argc,char **argv) {
 #ifdef A2XTERM_HOST
         has_event=st.avail>=32;
 #else
-        /* A2-1418: the poll's net-fd bit IS the readiness signal -- the
-         * frame transport's st.avail is a status-frame count and can be
-         * stale (0) while the line already has the burst.  Requiring
-         * st.avail there spins on the bit and never reads. */
-        has_event=(st.avail>=32) || (nfd>=0 && nfd<8 && (ready & (int)MAUX_POLL_FD(nfd)));
+        /* A2-1421: the pump's own IN bit is the readiness signal; the
+         * poll's net-fd bit can also be set when the line already holds
+         * the burst.  st.avail (a status-frame count) only helps for
+         * large chip-transport bursts. */
+        has_event=(st.avail>=32) || (np>=0 && (np & NET_POLL_IN))
+                  || (nfd>=0 && nfd<8 && (ready & (int)MAUX_POLL_FD(nfd)));
 #endif
         if(has_event) {
             int event = x11_read_event(&c,evp,0);

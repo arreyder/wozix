@@ -1,0 +1,77 @@
+From 1f705b06222afa48854e9e939571be72d1278715 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Thu, 17 Dec 2026 03:43:53 -0600
+Subject: [PATCH] A2-1421: a tickless //e gets a VBL-bounded poll deadline
+
+A deadline-bearing SYS_POLL answered ERR_NOSYS on a machine with no
+timer source, so a2xterm's loop could not wait a frame for its PTY and
+net fds -- and the netgw frame transport is pull-only (the gateway
+never pushes; only an exchange releases the next credit window), so the
+loop's blocking poll could never learn about the host's key burst.
+PRC_POLL's tickless path now busy-waits the deadline's low byte frames
+on the //e VBL softswitch (POLL_VBL_WAIT, KSEG) and reports its 0
+timeout; the caller's next iteration pumps the transport.
+---
+ src/kernel/kdevblk.s  | 30 ++++++++++++++++++++++++++++++
+ src/kernel/procpoll.s |  7 +++++--
+ 2 files changed, 35 insertions(+), 2 deletions(-)
+
+diff --git a/src/kernel/kdevblk.s b/src/kernel/kdevblk.s
+index 672f5bf..ef997fe 100644
+--- a/src/kernel/kdevblk.s
++++ b/src/kernel/kdevblk.s
+@@ -1395,3 +1395,33 @@ PTY_SIGINT_SG
+             jsr   SCH_WAKEUP
+ :none       rts
+ 
++
++*---------------------------------------------------------------
++* A2-1421: POLL_VBL_WAIT -- PRC_POLL's deadline on a tickless //e.
++* A machine with neither an AppleMouse nor a Mockingboard has no
++* timer source, so a deadline-bearing SYS_POLL used to answer
++* ERR_NOSYS and every blocking caller (a2xterm's PTY/net loop) sat
++* on a pull-only frame transport that can only be pumped by the
++* guest.  IN: A = frames to wait (0 means one).  The //e's VBL
++* softswitch ($C019 bit 7) flips once a frame, so this is a bounded
++* busy wait -- the poll reports its 0 timeout afterwards and the
++* caller's next iteration pumps the transport.  OUT: A = 0.
++*---------------------------------------------------------------
++POLL_VBL_WAIT
++            cmp   #0
++            bne   :have
++            lda   #1
++:have       sta   POLLVBL_N
++            lda   $C019
++            and   #$80
++            sta   POLLVBL_V
++:again      lda   $C019
++            and   #$80
++            cmp   POLLVBL_V
++            beq   :again
++            sta   POLLVBL_V
++            dec   POLLVBL_N
++            bne   :again
++            rts
++POLLVBL_N   ds    1
++POLLVBL_V   ds    1
+diff --git a/src/kernel/procpoll.s b/src/kernel/procpoll.s
+index e7f715d..9db0fe0 100644
+--- a/src/kernel/procpoll.s
++++ b/src/kernel/procpoll.s
+@@ -146,8 +146,11 @@ POLL_SYSCALL
+             sta   K_POLLWANT
+             lda   #SLP_CHAN
+             jmp   PRC_BLCK_RTRY
+-:nosys      lda   #ERR_NOSYS
+-            jmp   PRC_FAIL_A
++:nosys      lda   PRC_PARM+1            ;A2-1421: a tickless //e gets a
++            jsr   KSEG_CALL            ;bounded VBL wait instead of
++            da    POLL_VBL_WAIT        ;ERR_NOSYS -- the frame transports
++            lda   #0                   ;are pull-only and the caller's next
++            jmp   PRC_RET_OK_A         ;iteration has to pump them
+ 
+ * -- PRC_POLL_PTY (A2-1381) -- IN: X = OFT_PTYM/OFT_PTYS index.
+ * -- OUT: carry SET if readable (the slave: a canonical line
+-- 
+2.53.0
+
