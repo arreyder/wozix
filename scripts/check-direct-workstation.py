@@ -441,7 +441,10 @@ check(log[:2] == [who, 'apple'], 'login apple: uid 1000, gid 100, whoami', log)
 check(any(l.startswith('apple') and 'tty1' in l for l in log),
       'who: login noted the session in /var/run/utmp', log)
 check('st=1' in log, 'apple cannot create a file in /root (0700)', log)
-check(log[log.index('st=1') + 1:][:3] ==
+# A2-1569: report the su check as a failure instead of crashing the whole
+# suite when a prior check (st=1) did not appear.
+st_i = log.index('st=1') if 'st=1' in log else -1
+check(st_i >= 0 and log[st_i + 1:][:3] ==
       ['uid=0(root) gid=0(root) groups=0(root)', 'st=0', who],
       "su, with root's password: a root shell that can; exit: apple again", log)
 check('lg=126' in log and 'cp=126' in log and 'bye=126' in log,
