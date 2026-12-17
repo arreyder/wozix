@@ -244,9 +244,13 @@ static PD_ZP uint16_t ino;      /* what find() found (A2-1073: set before read) 
 static mx_inode_t node;
 
 /* Short resolved paths share the caller's search permissions. Replacement is
- * round robin so hits do not need to update an age or a generation. */
+ * round robin so hits do not need to update an age or a generation.
+ * A2-1568: RC_NEG in ino latches a missing path (negative cache) with the
+ * same 28-char path limit; drop_paths() clears it with the positives, so
+ * every mutating VFS call still flushes it. */
 #define RC_LEN 28
 #define RC_SLOTS 4
+#define RC_NEG 0xFFFF
 struct resolved_path {
     uint16_t ino;
     char path[RC_LEN];
@@ -421,9 +425,11 @@ static NOINLINE uint8_t find(uint8_t off)
     for (entry = resolved; entry < resolved + RC_SLOTS; entry++) {
         if (!entry->ino)
             continue;
-        for (n = 0; n < RC_LEN && entry->path[n] == path1[n]; n++) {
+        for (n = 0; entry->path[n] == path1[n]; n++) {
             if (!path1[n]) {
                 ino = entry->ino;
+                if (ino == RC_NEG)
+                    return E_NOTFOUND;
                 if (ino == ref_ino) {
                     mx_irq_gap();
                     mx_copy64(&node, &ref_inode);
@@ -434,7 +440,9 @@ static NOINLINE uint8_t find(uint8_t off)
         }
     }
     e = errmap(mx_lookup(&pd.fs, path1, &ino, &node));
-    if (e)
+    if (e == E_NOTFOUND)
+        ino = RC_NEG;
+    else if (e)
         return e;
     for (n = 0; n < RC_LEN && path1[n]; n++)
         ;
@@ -444,7 +452,7 @@ static NOINLINE uint8_t find(uint8_t off)
         entry->ino = ino;
         rc_next = (rc_next + 1) % RC_SLOTS;
     }
-    return 0;
+    return e;
 }
 
 static uint8_t is_root(const char *path) { return path[0] == '/' && !path[1]; }

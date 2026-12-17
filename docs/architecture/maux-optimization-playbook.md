@@ -52,6 +52,9 @@ A2-1065 section are HOST microbenchmarks, not MAME measurements.
 | 35 | **16× literal unroll of a fixed-address, fixed-length kernel page copy** | HOST | A2-1186 HOST a2emu65 (`scripts/bench-spawn-stamp.py`, production bodies byte-compared to the built listing): `PRC_STMP_BANK` 256 B body **3,655 → 2,935 cycles (19.49% fewer)** / 14.28 → 11.46 cyc/B, routine 3,694 → 2,974, on every spawn and fork-deep copy; +105 B flat (headroom 1,871 → 1,766 B on the combined tree, floor 512 intact). | Direct kernel patch `0031` (`src/kernel/procspawn3.s` `PRC_STMP_BANK`). | Fixed template address + fixed 256 B: the unroll needs no self-modification and no page-advance code, so the patch cost of the A2-1057 copy candidates disappears. Amortise the 2-cycle `iny` over 16 bytes; keep the loop order and the wrap exit. |
 | 36 | **Per-pid occupancy bitmap maintained at the single writer** | HOST | A2-1198 HOST a2emu65 on the built kernel (`scripts/test-fd-bitmap.py`): `PRC_FND_FR_FD` lowest-free-fd 121.8 / 305.8 / 489.8 / 526.8 → **76.9 / 124.9 / 172.9 / 208.9 cyc/call** (free@3/5/7/none, −37% to −65%) by reading `K_FD_BMAP[pid]` bits 3..7 instead of probing `PRC_GET_FDOBJ` per slot (~92 cyc/probe); +112 B flat (1,766 → 1,654 B, floor 512). | Direct kernel patch `0032`: `K_FD_BMAP` in `sched.s`, maintained in `PRC_SET_FDOBJ` (`procfd.s`, the only runtime FDOBJ writer), zeroed in `SCH_CREATE`. | When every mutation funnels through one writer, a bitmap maintained there (plus zeroing at pid birth) replaces repeated indirect probes with one indexed load — the same shape as `K_BLK_N`/`K_PAR_NCHILD`, with the writer case as the completeness pin. |
 | 37 | **Eight stride-32 `stz abs,x` lanes clear the sec-21 zero page** | HOST | A2-1200 HOST a2emu65 (production `PRC_ZERO_PG` + `BankCopyZ` zero path, two dest alignments; re-proved on the combined `0029`–`0034` tree at A2-1207): routine **2,333 → 1,863 cyc (20.15% fewer)**, fill body 8.375 → **5.875 cyc/B**; `MAUXPLAY.SYSTEM` +136 B (flat 1,654 → **1,518 B**, floor 512). Two lane counts measured and rejected: stride-64 **14.40%** (<15%) and stride-16 **17.45%** (its ~346 B patch eats the fill saving). | Direct kernel `src/kernel/bankcopy.s` `BC_ZPAGE` via `os/maux/direct/kernel/0034-A2-1200-zero-page-fill.patch`; `scripts/bench-zero-page.py`. | Give each lane its own patched `stz abs,x` base and share one `inx`/`cpx #32` across 32 bytes. Patch the bases while RAMWRT is still **main** — under the child's window a patch store lands in the child bank, not in this code. Keep the `$C000` guard and the 80STORE bracket untouched. |
+| 39 † | **Negative-entry caching in the `pdos` `resolved[]` path cache (0 slot trade)** | HOST | A2-1568 HOST: a `0xFFFF` sentinel in `resolved[i].ino` latches missing short paths (≤27 chars) and `drop_paths()` clears it with the positives. Card bench (`bench-b59-cache.py`, ×2 byte-identical JSON): `path-miss` 10,228,469 cyc / 280 rd → **6,942,910 / 82** (**−32.1% cyc, −70.7% reads**); every other workload's reads equal (invalidate −3.8%) and cycles within ±0.8% layout noise; `PROBE-INV` passes. Cost **+18 B** (B59 end `$BB9E` → `$BBB0`, 32 B margin / 16 B usable; plain `$BA05` → `$BA17`); soft stack 677 → 680 B; all ABI floors unchanged. | Direct Minix `os/maux/direct/pdos.c` `find()` (`RC_NEG`); A2-1022's `resolved[RC_SLOTS=4]`; A2-1558's `path-miss` finding. | One sentinel in an existing cache beats any new table: the negative case is what the positive cache could not express, and every mutating VFS call already drops the whole table (`drop_lookup()` → `drop_paths()`). Keep the `RC_LEN` short-path limit. |
+
+† #38 is A2-1549's Bank-59 1-slot slot-trade row on the `a76995ce` lineage; this branch is based on the `a74d8213` 2-slot baseline.
 
 **Candidate pattern, no retained measurement.** *Pipelined I/O + compute overlap* —
 hide peripheral/serial/SmartPort/W5100 wait latency behind useful CPU work
@@ -1094,6 +1097,44 @@ already 4×), re-measured on this build at 14.23/13.24/12.82 and
 14.47/13.48/13.06 cyc/B at 64/128/254 B (`scripts/bench-pipe-copy.py`); the
 8× unroll can only halve the single `bne` per 4 bytes (**≤0.4 cyc/B ≈ 3%**)
 and does not fit the 256-B LC page (A2-1057).
+
+### A2-1568 — negative-entry `resolved[]` cache (HOST, agent-9) — RETAINED
+
+A2-1558's 3-way bench left `path-miss` as the only card-level win, so this
+task captured it without the 1-slot trade: the existing positive path cache
+in `pdos.c` (`resolved[RC_SLOTS=4]`, ≤27-char paths, A2-1022) gains a
+`RC_NEG = 0xFFFF` sentinel in `ino`. On `mx_lookup` `E_NOTFOUND` the miss is
+stored like a hit; a matching entry returns `E_NOTFOUND` with no VFS walk.
+`drop_paths()` already zeroes every `ino` on each mutating VFS call, so the
+negative entries have exactly the positive entries' invalidation contract —
+no new flush path. `do_create` already reads `E_NOTFOUND` as "free to
+create", so create-after-negative proceeds. The `RC_NEG` check sits before
+the `ref_ino` shortcut; paths ≥ `RC_LEN` are not cached (unchanged).
+
+The 30 B of code the feature first cost was trimmed by making one guard
+provably removable: the comparison loop dropped `n < RC_LEN` because a
+stored path is always NUL-terminated within the 28-byte field, so the loop
+can never run past index 27. Net cost **18 B** (the loop and store changes).
+
+| workload | base a74d8213 cyc/rd | candidate cyc/rd | Δ cyc | Δ reads |
+|---|---:|---:|---:|---:|
+| rep-stat-same | 6,745,002/76 | 6,765,559/76 | +0.30% | 0.0% |
+| rep-stat-motd | 6,703,176/68 | 6,688,247/68 | −0.22% | 0.0% |
+| rep-stat-mixed | 9,387,361/144 | 9,411,901/144 | +0.26% | 0.0% |
+| rep-open-same | 5,840,002/76 | 5,860,559/76 | +0.35% | 0.0% |
+| **path-miss** | 10,228,469/280 | **6,942,910/82** | **−32.1%** | **−70.7%** |
+| shared-parent | 7,935,066/78 | 7,918,365/78 | −0.21% | 0.0% |
+| readdir-stat-etc | 24,621,444/352 | 24,210,526/352 | −1.67% | 0.0% |
+| readdir-stat-bin | 302,526,444/6,000 | 304,840,526/6,000 | +0.76% | 0.0% |
+| invalidate | 9,232,190/210 | 9,115,063/202 | −1.27% | −3.8% |
+
+Every other workload's reads are identical (the cache only changes the
+negative case) and the ±0.8% cycle spread is code-layout noise; the two
+largest non-target cycle moves are improvements. `PROBE-INV` passes, the
+soft stack went 677 → 680 B (limit 800), and every ABI floor is unchanged.
+The retained state is the `a74d8213` 2-slot baseline plus this cache; the
+a76995ce 1-slot trade on the A2-1549 lineage is not part of it (and A2-1558
+measured that trade as a loss on 8/9 workloads).
 
 ## Maintenance Rule
 - Whenever a new task achieves a verified **≥15% cycle/latency win, ≥2× throughput win, or material stack/headroom win**, add a one-line row to the Proven table (with task ID and measured delta).

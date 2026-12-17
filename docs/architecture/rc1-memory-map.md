@@ -30,8 +30,8 @@ quoted below (`flat: 1518 B free (floor 512)`, `LSEG: 67`, `LSEG2: 249`,
 | Resident glue | `$1000-$12FC` | 768 B reserved, 3 B spare |
 | LSEG | `$1300-$19FB` | **261 B free** to `$1B00` (floor 67); ordinary main RAM, callable with JSR/RTS |
 | LSEG2 staging | `$1B00` | copied to LC Bank 2 by `__init`, then reused |
-| Flat kernel | `$2000-$A515` | 34,069 B (`KSEG_LOW`; the `--tmpfs` card build, the plain variant is a few bytes smaller); **723 B free** to `PT_HOLD` `$A7E8` |
-| Flat reserve | `$A515-$A7E7` | the **≥512 B** flat reserve gate's protected headroom (723 B now) |
+| Flat kernel | `$2000-$A521` | 34,081 B (`KSEG_LOW`; the `--tmpfs` card build, the plain variant is a few bytes smaller); **711 B free** to `PT_HOLD` `$A7E8` |
+| Flat reserve | `$A521-$A7E7` | the **≥512 B** flat reserve gate's protected headroom (711 B now) |
 | `__init` | `$A800-$B3D8` | **39 B free** to `$B400` (floor 3) |
 | Kernel staging + global page | `$B400-$BFFF` | `$B400-$B7FF` KSEG staging then `__init` BSS (`$B7C8`); `$B800-$BBFF` staging then driver-loader buffers (`$BB4B`); `$BC00-$BFFF` staging, `$BF00-$BFFF` the global page |
 | Kernel high ZP | `$D0-$100` | **3 B free** (`$F2`, `$FD`, `$FE`); process `$D0-$DF`, scheduler `$E0-$EE`, cwd `$EF-$F1`, calls `$F3-$FC` |
@@ -71,7 +71,7 @@ but cannot schedule a shell, and the boot ends with the Minix volume
 
 | Bank | Role | Layout at `25847e4` |
 |---|---|---|
-| N-1 | VFS / `pdos.c` Minix library | linked image (`.bss` + `.noinit`, merged `--tmpfs`) ends `$BB9E`, **50 B** below the fixed page `$BBD0`; the plain build ends `$BA05` (459 B below); ZP save `$BBD0`, mailbox `$BBF0`; soft stack `$BC00-$BFFF` gated at 800 B by `scripts/check-b59-stack.py` |
+| N-1 | VFS / `pdos.c` Minix library | linked image (`.bss` + `.noinit`, merged `--tmpfs`) ends `$BBB0`, **32 B** below the fixed page `$BBD0` (A2-1568 negative-entry cache); the plain build ends `$BA17` (441 B below); ZP save `$BBD0`, mailbox `$BBF0`; soft stack `$BC00-$BFFF` gated at 800 B by `scripts/check-b59-stack.py` |
 | N-2 | main-segment parking | a2boot's `$0200-$BFFF` staging for the segments it moves before the jump |
 | N-3 | `tmpfs` backend (`--tmpfs` only) | 12,380 B image (`b58.bin`, `.entry` `$0200` → `.noinit` `$325C`); flat 64 KiB bank with the 32-file table and 256-byte pages for `/tmp` and `/var/run`; the plain direct build omits it |
 
