@@ -58,6 +58,7 @@ use crate::case::{
     BucCase, buc_gen,
     CcfCase, ccf_gen,
     CbmCase, cbm_gen,
+    AhpCase, ahp_gen,
     CtCase, ct_gen,
 };
 use crate::guest::{self, CaptureSummary};
@@ -1952,6 +1953,7 @@ find_arms! {
     "cogsbench_math_framing" => cbm_gen(), CbmCase, crate::cogsbench_math_framing::run_cbm_clean;
     "cogsctl_framing" => ccf_gen(), CcfCase, crate::cogsctl_framing::run_ccf_clean;
     "cogs_timesync_rtc" => ct_gen(), CtCase, crate::cogs_timesync_rtc::run_ct_clean;
+    "a2hud_progress" => ahp_gen(), AhpCase, crate::a2hud_progress::run_ahp_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4710,7 +4712,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 69] = [
+const SLICES: [(&str, SliceFn); 70] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4780,6 +4782,7 @@ const SLICES: [(&str, SliceFn); 69] = [
     ("cogsbench_math_framing", run_cbm_slice),
     ("cogsctl_framing", run_ccf_slice),
     ("cogs_timesync_rtc", run_ct_slice),
+    ("a2hud_progress", run_ahp_slice),
 ];
 
 // Keep CardState referenced for coverage consumers of copy cases.
@@ -6225,6 +6228,84 @@ fn run_ct_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("cogs_timesync_rtc", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_ahp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<AhpCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_a2hud_progress", seed, budget), ahp_gen(), |case: AhpCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind {
+                    0 => "bench_label".into(),
+                    1 => "bench_counters".into(),
+                    2 => "spinner".into(),
+                    _ => "flash_format".into(),
+                });
+                if inp.kind == 0 {
+                    if inp.a == 0x28 { a.coverage.insert("bench_run".into()); }
+                    if inp.a == 0x30 { a.coverage.insert("bench_boot".into()); }
+                    if !matches!(inp.a, 0x20 | 0x22 | 0x24 | 0x26 | 0x28 | 0x2A | 0x2C | 0x2E | 0x30) {
+                        a.coverage.insert("bench_default".into());
+                    }
+                    if (inp.b >> 8) & 1 == 0 { a.coverage.insert("bench_refused".into()); }
+                    if (inp.b >> 9) & 1 != 0 { a.coverage.insert("bench_serial".into()); }
+                }
+                if inp.kind == 1 {
+                    if inp.a != 0 || inp.b != 0 { a.coverage.insert("bench_dec_wide".into()); }
+                    if inp.c == 0xFFFF || inp.d == 0xFFFF { a.coverage.insert("bench_dec_max".into()); }
+                }
+                if inp.kind == 2 && inp.b >= 32 { a.coverage.insert("spinner_multi".into()); }
+                if inp.kind == 3 {
+                    if inp.c == 0 { a.coverage.insert("flash_zero".into()); }
+                    if inp.c != 0 && inp.b >= inp.c { a.coverage.insert("flash_clamp".into()); }
+                    if inp.a >= 10 { a.coverage.insert("flash_alpha".into()); }
+                    if inp.b >= 10000 || inp.c >= 10000 { a.coverage.insert("flash_wide".into()); }
+                }
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::a2hud_progress::run_ahp(&case, crate::a2hud_progress::AhpMut::Clean) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::a2hud_progress::ahp_witness_case());
+    let modes = crate::a2hud_progress::AHP_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::a2hud_progress::run_ahp(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::a2hud_progress::run_ahp(c, crate::a2hud_progress::AhpMut::Clean),
+            crate::a2hud_progress::run_ahp(c, crate::a2hud_progress::AhpMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("a2hud_progress", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 fn run_rcp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     let budget = profile().cases(per_seed);

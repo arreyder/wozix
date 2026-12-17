@@ -51,7 +51,7 @@ CARGO_BUILD_JOBS=6 cargo run -- perfreplay <perfcase.json> [--mutate] # two iden
 CARGO_BUILD_JOBS=6 cargo run -- tinycase <tinycase.json> [--mutate]  # #6 tinyfmt {"v":i32,"h":u16} (A2-1100)
 CARGO_BUILD_JOBS=6 cargo run -- tinyreplay <tinycase.json> [--mutate] # two identical tinyfmt runs or exit 1
 CARGO_BUILD_JOBS=6 cargo run -- campaign [--cases 150] [--smoke] [--seeds 0xA21100,0xA21101] [--out PATH]
-    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 69 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276), rc_conf_parse (A2-1278), httpd_core_parse (A2-1280), telnet_iac_proto (A2-1283), pwdb_pwhash (A2-1285), spflash_core (A2-1300), inetd_telnet_text (A2-1302), bye_unit_handoff (A2-1306), idle_t1_rearm (A2-1309), a2bench_boot (A2-1305), bye_root_handoff (A2-1313), ssc_hold_tx_dirty (A2-1316), a2benchctl_wire (A2-1310), a2boot_auto_select (A2-1325), ksock_udp_reply (A2-1323), ksock_udp_mailbox (A2-1327), a2boot_c010_uname (A2-1331), msh_line_edit (A2-1332), userdb_core (A2-1339), spflash_direct_root (A2-1344), a2bench_by_handoff (A2-1345), a2boot_c010_release (A2-1347), bye_unit_chainboot (A2-1352), spflash_kernel_root (A2-1359), cogsbench_math_framing (A2-1364), cogsctl_framing (A2-1363), cogs_timesync_rtc (A2-1367)
+    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 70 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276), rc_conf_parse (A2-1278), httpd_core_parse (A2-1280), telnet_iac_proto (A2-1283), pwdb_pwhash (A2-1285), spflash_core (A2-1300), inetd_telnet_text (A2-1302), bye_unit_handoff (A2-1306), idle_t1_rearm (A2-1309), a2bench_boot (A2-1305), bye_root_handoff (A2-1313), ssc_hold_tx_dirty (A2-1316), a2benchctl_wire (A2-1310), a2boot_auto_select (A2-1325), ksock_udp_reply (A2-1323), ksock_udp_mailbox (A2-1327), a2boot_c010_uname (A2-1331), msh_line_edit (A2-1332), userdb_core (A2-1339), spflash_direct_root (A2-1344), a2bench_by_handoff (A2-1345), a2boot_c010_release (A2-1347), bye_unit_chainboot (A2-1352), spflash_kernel_root (A2-1359), cogsbench_math_framing (A2-1364), cogsctl_framing (A2-1363), cogs_timesync_rtc (A2-1367), a2hud_progress (A2-1369)
 CARGO_BUILD_JOBS=6 cargo run -- guestcov [--slice copy|bank1] [--cases 24] [--out PATH]  # A2-1135 generator comparison
 tests/ephyra/scripts/run-campaign.sh [--cases 150] [--out PATH]  # same, under the 4 GiB cap
 ```
@@ -1390,6 +1390,52 @@ untouched. Run it under `ulimit -v 4194304`.
   `ChooseTimeInvert`, `ChooseLocalInvert`, `ChooseTzZero`,
   `ChooseNoClockAccept`, `ChooseOrderSwap`).
 
+## A2-1369 slice (`a2hud_progress`)
+
+- **`a2hud_progress` (`src/a2hud_progress.rs`, ROCK-72)**: the
+  A2-1356 `576c3131` live-screen HUDs, exercised HOST-side under
+  `a2emu65` against sha256-pinned artifacts from the read-only
+  a2-1356 tree (`$A2_AHP_TREE`, sibling `a2-1356` default):
+  `build/a2pxe/a2bench.res` (`34e13597…`, 12770 B) and
+  `build/a2flash/a2flash.bin` (`5a3be65c…`, 3127 B), with source
+  pins for `os/maux/a2pxe/bench.c` (`85a6d880…`),
+  `os/maux/a2pxe/a2bench.h` (`fb0f04bc…`),
+  `os/maux/a2flash/a2flash.s` (`4f9ceac6…`) and the A2-1356 host
+  oracle `scripts/check-a2hud.py` (`ed659f41…`). A generated driver
+  pokes the real globals, calls the real `status_line` (`$87E3`),
+  the real spinner fragment (`$8B9E`, post-`tick()` body of
+  `loop()`, with a temp-copy `RTS` at `$8BC8`) and the real
+  `hud_format` (`$42F2`), and copies rows 6-9 / the per-tick cell
+  sequence / the 26-byte `hudbuf` back for byte-exact comparison
+  against an independent Rust model. Checks pin the status labels
+  (`PING`/`INFO`/`PEEK`/`POKE`/`RUN $hhhh  A=$hh`/`OUTPUT`/
+  `CHAIN`/`REBOOT`/`BOOT <unit>`/`-`), the `ok`/`refused` and
+  `via UDP`/`via serial` suffixes, unpadded decimal and uppercase
+  `hex16`, the 40-column row bounds (rows 6/9 untouched), the
+  spinner cadence (`++spin_ctr & 15`) and frame selection
+  (`-|[(spin_ctr >> 4) & 1]`) at `(cols-1, 7)`, and the flash line
+  `FLASH U<c> <d5>/<d5> <p3>%` (unit digits/letters, five-digit
+  zero padding, 0-total guard, 24-bit `written*100/blocks` with
+  the 100% clamp, fixed 25-character width plus the terminator at
+  `hudbuf+25`). Signatures are `bench-row6`/`bench-row7`/
+  `bench-row8`/`bench-row9`, `spinner-cellseq`/`spinner-ctr`/
+  `spinner-cx`/`spinner-cy`, `flash-prefix`/`flash-unit`/
+  `flash-written`/`flash-blocks`/`flash-pct`/`flash-percent`/
+  `flash-nul`/`flash-pin`; 35 mutations kill (`StatusCommands`,
+  `StatusBadFrames`, `StatusRepeats`, `StatusOk`, `StatusRefused`,
+  `StatusViaUdp`, `StatusViaSerial`, `StatusPing`, `StatusRunSpace`,
+  `StatusBootSpace`, `StatusBootDigit`, `StatusHexAlpha`,
+  `StatusDecFinal`, `StatusDecTable`, `StatusClearRow`,
+  `SpinnerCadence`, `SpinnerFrame`, `SpinnerRow`, `SpinnerCol`,
+  `SpinnerInc`, `FlashUnitDigit`, `FlashUnitAlpha`, `FlashUnitCmp`,
+  `FlashDecPlaces`, `FlashDecPad`, `FlashPlaceDigits`,
+  `FlashMulCount`, `FlashDivBits`, `FlashClamp`, `FlashZeroGuard`,
+  `FlashSepSlash`, `FlashPercent`, `FlashDecTable`, `FlashNul`,
+  `FlashLitU`). The real 25-character line terminates one byte past
+  the 25-byte `hudbuf` (into `after`); the slice pins that actual
+  byte image, so a later buffer-size fix that keeps the line
+  identical stays green.
+
 ## Pin index (artifact SHA-256 prefix -> owning slices)
 
 Shared DUT artifacts pinned by more than one slice. Update this
@@ -1447,3 +1493,13 @@ table in the same commit whenever a slice's pin constants change;
 | `cogs_time.h` `8851a9a5` | `cogs_timesync_rtc` (69) |
 | `timesync.c` `68cff684` | `cogs_timesync_rtc` (69) |
 | `lan_utils_host_test.c` `949722ad` | `cogs_timesync_rtc` (69) |
+| `bench.c` `85a6d880` | `a2hud_progress` (70) |
+| `a2bench.h` `fb0f04bc` | `a2hud_progress` (70) |
+| `a2flash.s` `4f9ceac6` | `a2hud_progress` (70) |
+| `check-a2hud.py` `ed659f41` | `a2hud_progress` (70) |
+| `a2bench.res` `34e13597` | `a2hud_progress` (70) |
+| `a2flash.bin` `5a3be65c` | `a2hud_progress` (70) |
+| `a2bench.res` status-line slice `8ecd1e36` | `a2hud_progress` (70) |
+| `a2bench.res` spinner slice `21ccd9e8` | `a2hud_progress` (70) |
+| `a2flash.bin` hud_format slice `91c509d8` | `a2hud_progress` (70) |
+| `a2flash.bin` hudbuf image `659d36ca` | `a2hud_progress` (70) |

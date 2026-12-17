@@ -14558,3 +14558,224 @@ fn mutate_ct(c: &CtCase, g: &mut Source) -> CtCase {
 pub fn ct_gen() -> impl ephyra::Gen<Value = CtCase> {
     gen_ct.with_shrink(shrink_ct).with_mutate(mutate_ct).boxed()
 }
+
+// ---- a2hud_progress slice (A2-1369, ROCK-72) ----
+
+/// Upper bound on cases per `AhpCase` (the witness bundle needs 22).
+pub const AHP_MAX_INPUTS: usize = 24;
+
+/// One a2hud_progress scenario. `kind` selects:
+///   0 bench status line: a = last_cmd, b = boot | ok<<8 | via<<9,
+///     c = last_run_addr, d = last_a
+///   1 bench counters:    a | b<<16 = n_cmds, c = n_bad, d = n_repeat
+///   2 bench spinner:     a = spin_ctr start, b = calls (0..=128)
+///   3 flash hud_format:  a = unit, b = written, c = blocks
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AhpInput {
+    pub kind: u8,
+    pub a: u16,
+    pub b: u16,
+    pub c: u16,
+    pub d: u16,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AhpCase {
+    pub inputs: Vec<AhpInput>,
+}
+
+impl AhpCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= AHP_MAX_INPUTS
+            && self.inputs.iter().all(|i| match i.kind {
+                0 => i.a <= 0xFF && (i.b & 0xFF) <= 9 && i.c <= 0xFFFF && i.d <= 0xFF,
+                1 => true,
+                2 => i.a <= 0xFF && i.b <= 128 && i.c == 0 && i.d == 0,
+                3 => i.a <= 0xFF && i.d == 0,
+                _ => false,
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 8
+            + self
+                .inputs
+                .iter()
+                .map(|i| i.a as u64 + i.b as u64 + i.c as u64 + i.d as u64)
+                .sum::<u64>()
+    }
+}
+
+fn ahp_input(g: &mut Source) -> AhpInput {
+    match g.int(0u32..4) {
+        0 => {
+            let cmd = match g.int(0u32..10) {
+                0 => 0x20u16,
+                1 => 0x22,
+                2 => 0x24,
+                3 => 0x26,
+                4 => 0x28,
+                5 => 0x2A,
+                6 => 0x2C,
+                7 => 0x2E,
+                8 => 0x30,
+                _ => g.int(0x21u16..=0x3F),
+            };
+            let boot = g.int(0u16..=9);
+            let ok = g.int(0u16..=1);
+            let via = g.int(0u16..=1);
+            let run_addr = g.int(0u16..=0xFFFF);
+            let last_a = g.int(0u16..=0xFF);
+            AhpInput { kind: 0, a: cmd, b: boot | (ok << 8) | (via << 9), c: run_addr, d: last_a }
+        }
+        1 => {
+            let lo = g.int(0u16..=0xFFFF);
+            let hi = match g.int(0u32..4) {
+                0 => 0,
+                1 => 1,
+                _ => g.int(0u16..=0xFFFF),
+            };
+            let nbad = g.int(0u16..=0xFFFF);
+            let nrep = g.int(0u16..=0xFFFF);
+            AhpInput { kind: 1, a: lo, b: hi, c: nbad, d: nrep }
+        }
+        2 => {
+            let start = g.int(0u16..=0xFF);
+            let calls = g.int(0u16..=48);
+            AhpInput { kind: 2, a: start, b: calls, c: 0, d: 0 }
+        }
+        _ => {
+            let unit = if g.bool_with(0.3) { g.int(10u16..=35) } else { g.int(0u16..=9) };
+            let written = g.int(0u16..=0xFFFF);
+            let blocks = match g.int(0u32..4) {
+                0 => 0,
+                1 => written,
+                _ => g.int(0u16..=0xFFFF),
+            };
+            AhpInput { kind: 3, a: unit, b: written, c: blocks, d: 0 }
+        }
+    }
+}
+
+/// One tripwire per mutation family (see
+/// `a2hud_progress::AHP_MUTATIONS`); every input is part of the witness.
+pub fn ahp_witness_inputs() -> Vec<AhpInput> {
+    let mk = |kind, a, b, c, d| AhpInput { kind, a, b, c, d };
+    vec![
+        mk(0, 0x20, 0x001, 0, 0),            // PING ok UDP
+        mk(0, 0x22, 0x001, 0, 0),            // INFO
+        mk(0, 0x24, 0x001, 0, 0),            // PEEK
+        mk(0, 0x26, 0x001, 0, 0),            // POKE
+        mk(0, 0x28, 0x001, 0xABCD, 0x5A),    // RUN $ABCD A=$5A (hex A-F)
+        mk(0, 0x2A, 0x001, 0, 0),            // OUTPUT
+        mk(0, 0x2C, 0x001, 0, 0),            // CHAIN
+        mk(0, 0x2E, 0x001, 0, 0),            // REBOOT
+        mk(0, 0x30, 0x004, 0, 0),            // BOOT 4
+        mk(0, 0x21, 0x301, 0, 0),            // unknown label + ok + via serial
+        mk(0, 0x20, 0x000, 0, 0),            // refused
+        mk(1, 0x5678, 0x1234, 10000, 0xFFFF), // n_cmds=0x12345678, n_bad=10000
+        mk(1, 0xCA00, 0x3B9A, 0, 0),         // n_cmds=1000000000
+        mk(2, 0, 48, 0, 0),                  // spinner: 48 calls from 0
+        mk(3, 4, 8192, 32768, 0),            // FLASH U4 08192/32768 025%
+        mk(3, 12, 0, 0, 0),                  // FLASH UC 00000/00000 000%
+        mk(3, 9, 5, 5, 0),                   // FLASH U9 00005/00005 100%
+        mk(3, 2, 10000, 20000, 0),           // 10000 place, 50%
+        mk(3, 5, 65535, 1, 0),               // clamp 100
+        mk(3, 1, 1, 3, 0),                   // 33%
+        mk(3, 35, 9999, 10000, 0),           // unit 'Z'
+        mk(3, 0, 32768, 32768, 0),           // 100%
+    ]
+}
+
+fn gen_ahp(g: &mut Source) -> AhpCase {
+    let mut inputs: Vec<AhpInput> = Vec::new();
+    match g.int(0u32..5) {
+        0 => inputs = ahp_witness_inputs(),
+        1 => {
+            for (kind, a, b, c, d) in [
+                (0u8, 0x28u16, 0x001u16, 0xABCDu16, 0x5Au16),
+                (0, 0x30, 0x004, 0, 0),
+                (0, 0x21, 0x301, 0, 0),
+                (1, 0x5678, 0x1234, 10000, 0xFFFF),
+                (2, 0, 48, 0, 0),
+                (3, 4, 8192, 32768, 0),
+                (3, 12, 0, 0, 0),
+                (3, 9, 5, 5, 0),
+                (3, 5, 65535, 1, 0),
+            ] {
+                inputs.push(AhpInput { kind, a, b, c, d });
+            }
+        }
+        2 => {
+            inputs = vec![
+                AhpInput { kind: 0, a: 0x20, b: 0x001, c: 0, d: 0 },
+                AhpInput { kind: 0, a: 0x20, b: 0x000, c: 0, d: 0 },
+                AhpInput { kind: 1, a: 0, b: 0, c: 0, d: 0 },
+                AhpInput { kind: 2, a: 0, b: 32, c: 0, d: 0 },
+                AhpInput { kind: 3, a: 0, b: 0, c: 0, d: 0 },
+                AhpInput { kind: 3, a: 1, b: 1, c: 3, d: 0 },
+                AhpInput { kind: 3, a: 255, b: 65535, c: 1, d: 0 },
+            ];
+        }
+        3 => {
+            let n = g.int(2usize..=AHP_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(ahp_input(g));
+            }
+        }
+        _ => inputs.push(ahp_input(g)),
+    }
+    inputs.truncate(AHP_MAX_INPUTS);
+    AhpCase { inputs }
+}
+
+fn shrink_ahp(c: &AhpCase, visitor: &mut dyn FnMut(AhpCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: AhpCase, visitor: &mut dyn FnMut(AhpCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(AhpCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        for field in 0..4 {
+            let mut inputs = c.inputs.clone();
+            let v = match field {
+                0 => &mut inputs[i].a,
+                1 => &mut inputs[i].b,
+                2 => &mut inputs[i].c,
+                _ => &mut inputs[i].d,
+            };
+            if *v > 0 {
+                // Halve rather than decrement so a 16-bit field settles
+                // inside the shrinker's step budget.
+                *v = if *v >= 2 { *v / 2 } else { 0 };
+                try_visit(AhpCase { inputs }, visitor)?;
+            }
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_ahp(c: &AhpCase, g: &mut Source) -> AhpCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = ahp_input(g);
+    } else if m.inputs.len() < AHP_MAX_INPUTS {
+        m.inputs.push(ahp_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the a2hud_progress slice, shrinker/mutator attached.
+pub fn ahp_gen() -> impl ephyra::Gen<Value = AhpCase> {
+    gen_ahp.with_shrink(shrink_ahp).with_mutate(mutate_ahp).boxed()
+}
