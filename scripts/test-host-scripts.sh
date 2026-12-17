@@ -72,6 +72,10 @@ echo "== host-scripts: spflash core: a2flash framing + root guard (A2-1296) =="
 gcc -std=c99 -Wall -Wextra -Werror -O2 \
     -I apps/maux apps/maux/spflash_host_test.c -o "$REPO_ROOT/build/spflash_host_test"
 "$REPO_ROOT/build/spflash_host_test"
+echo "== host-scripts: cogsctl core: A2CoGS framing + introspection (A2-1360) =="
+gcc -std=c99 -Wall -Wextra -Werror -O2 \
+    -I apps/maux apps/maux/cogsctl_host_test.c -o "$REPO_ROOT/build/cogsctl_host_test"
+"$REPO_ROOT/build/cogsctl_host_test"
 echo "== host-scripts: spflash chunked loopback: python sender <-> C core (A2-1298) =="
 python3 "$REPO_ROOT/scripts/test-spflash-loopback.py"
 echo "== host-scripts: spflash default-LTO link guard (A2-1299) =="

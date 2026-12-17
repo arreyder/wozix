@@ -578,7 +578,10 @@ read_header:
 rh_out: rts
 
 ; The frame A: opcode, length, payload. TX_READY is looked at before the frame and before
-; each page of it; the card's FIFO holds 4 KB, more than a whole command.
+; each page of it; the card's FIFO holds 4 KB, more than a whole command. A2-1360: page-align
+; the routine so the hot tx_loop back edge and its target stay in one page (the emitted-65C02
+; gate flags a taken back edge that crosses a page; the loop is under 256 bytes).
+        .align 256
 send:   pha
         lda #$40
         jsr wait_status
@@ -647,6 +650,8 @@ se_full:
         rts
 
 ; The mb_rlen bytes of a reply: the first min(mb_rlen, rxcap) to rxptr, the rest dropped.
+; A2-1360: page-align it too, so rx_loop's two back edges do not cross a page.
+        .align 256
 rx_payload:
         lda mb_rlen             ; store = the smaller of the two
         sta want

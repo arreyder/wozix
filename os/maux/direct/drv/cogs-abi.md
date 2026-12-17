@@ -96,17 +96,29 @@ all of them, so a read of one socket must park the others' bytes somewhere.
 ## Speed
 
 Payload bytes move in unrolled loops of absolute accesses: 11.5 cycles a byte each way on the
-W65C02 harness (a 2,048-byte echo, 47,280 cycles), about 88 KB/s of bus time at 1.02 MHz. Bytes
+W65C02 harness (a 2,048-byte echo, 47,255 cycles), about 88 KB/s of bus time at 1.02 MHz.
+A2-1360 page-aligns the `send` and `rx_payload` routines so the `tx_loop`/`rx_loop` back
+edges do not cross a page: each crossing cost one cycle a turn, and the emitted-65C02 gate
+now reports 0 warnings on `cogs.drv`. Bytes
 the card has queued (`RXLO/RXHI`) are popped without a STATUS poll. TX_READY is read before a
 frame and before each page of it; the card's FIFO holds 4 KB.
 
 ## `/bin/cogsctl`
 
-`cogsctl [--slot 1..7] [regs | ping | status | resync | cmd OP [BYTE...]]`; with no verb,
-registers, PING and STATUS. The slot is the driver's, from `/var/log/dmesg`. `cmd` and `resync`
-need root. The tool does its own port access (the driver has no userland entry), with the same
-presence test first, interrupts masked for a round trip and a resynchronize before its first
-command. It is for commands the card answers at once: it gives up after about a second.
+`cogsctl [--slot 1..7] VERB [args]`; with no verb, registers, PING and STATUS. The verbs are
+`regs`, `ping`, `status`, `resync`, `cmd OP [BYTE...]`, `wifi scan`, `wifi join SSID`,
+`wifi save SSID`, `netinfo`, `cardinfo`, `tlsinfo`, `time`, `rand [N]`, `sha256 [TEXT...]`
+and `watch [SECS]`. The slot is the driver's, from `/var/log/dmesg`. `cmd`, `resync`,
+`wifi join` and `wifi save` need root. `wifi join` and `wifi save` read the passphrase from
+the console a byte at a time with echo off, so the key never reaches the screen, the shell's
+history or a log; the tool keeps it only until the round trip finishes, then wipes it.
+
+The tool does its own port access (the driver has no userland entry), with the same presence
+test first, interrupts masked for a round trip and a resynchronize before its first command.
+Immediate commands give up after about a second; the deferred Wi-Fi commands wait far longer,
+because the card scans or associates before it replies and the protocol has no timeout. The
+request framing, reply parsing, RSSI meter and secret-line reader live in `cogsctl_core.h`
+(A2-1360) and are unit-tested on the host in `cogsctl_host_test.c`.
 
 ## Not proven on hardware
 
