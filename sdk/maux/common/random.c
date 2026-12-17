@@ -62,53 +62,17 @@ static void tick_wait(void)
 }
 
 /* 0 and len bytes filled, or -1 (errno set): the caller's cue to fall back.
- * Closes the session on every path, error included. */
+ * One owned session; cogs_aq_random_once() closes it on every path, the
+ * submit/ERROR/deadline ones included, so the FIFO lease never leaks. */
 static int card_random(unsigned char *out, unsigned len)
 {
     static struct cogs_aq aq;
     static struct cogs_port port;
-    unsigned char req[1];
-    struct cogs_aq_event ev;
-    unsigned done = 0;
 
     cogs_aq_close(&aq);                 /* an earlier call may have failed */
     if (cogs_open_default(&aq, &port, 0) != 0)
         return -1;
-    while (done < len) {
-        unsigned want = len - done > COGS_RANDOM_MAX ? COGS_RANDOM_MAX
-                                                     : len - done;
-        int rlen = cogs_aq_random_build(want, req, sizeof req);
-
-        if (rlen < 0 ||
-            cogs_aq_submit(&aq, COGS_RANDOM_OP, COGS_RANDOM_REPLY,
-                           req, (unsigned)rlen, 4000) != 0)
-            goto fail;
-        for (;;) {
-            int r = cogs_aq_poll(&aq, &ev);
-
-            if (r < 0)
-                goto fail;
-            if (r == 0) {
-                tick_wait();
-                continue;
-            }
-            if (ev.kind == COGS_AQ_ERROR || ev.kind == COGS_AQ_TIMEOUT)
-                goto fail;
-            if (ev.kind == COGS_RANDOM_REPLY) {
-                if (cogs_aq_random_parse(cogs_aq_payload(&aq), ev.len,
-                                         out + done, want) != 0)
-                    goto fail;
-                done += want;
-                break;
-            }
-            /* some other event: the service counted it, keep polling */
-        }
-    }
-    cogs_aq_close(&aq);
-    return 0;
-fail:
-    cogs_aq_close(&aq);
-    return -1;
+    return cogs_aq_random_once(&aq, out, len, 4000, tick_wait);
 }
 #endif /* __clang__ */
 

@@ -246,10 +246,12 @@ int cogs_aq_hash_once(struct cogs_aq *aq, const unsigned char *data,
                 idle();
             continue;
         }
-        if (ev.kind == COGS_HASH_REPLY &&
-            cogs_aq_hash_digest(cogs_aq_payload(aq), ev.len, md) == 0) {
-            cogs_aq_close(aq);
-            return 0;
+        if (ev.kind == COGS_HASH_REPLY) {
+            if (cogs_aq_hash_digest(cogs_aq_payload(aq), ev.len, md) == 0) {
+                cogs_aq_close(aq);
+                return 0;
+            }
+            break;          /* a short $B0 reply is terminal: fall back */
         }
         if (ev.kind == COGS_AQ_ERROR || ev.kind == COGS_AQ_TIMEOUT)
             break;
@@ -385,6 +387,95 @@ int cogs_aq_random_parse(const unsigned char *p, unsigned len,
 int cogs_aq_random_worthwhile(int hw_has_cogs, unsigned len)
 {
     return hw_has_cogs && len != 0;
+}
+
+int cogs_aq_random_once(struct cogs_aq *aq, unsigned char *out, unsigned len,
+                        unsigned deadline_ms, void (*idle)(void))
+{
+    unsigned char req[1];
+    unsigned done = 0;
+
+    if (!aq || (!out && len)) {
+        cogs_aq_close(aq);
+        return -1;
+    }
+    while (done < len) {
+        struct cogs_aq_event ev;
+        unsigned want = len - done > COGS_RANDOM_MAX ? COGS_RANDOM_MAX
+                                                     : len - done;
+        int r, rlen;
+
+        rlen = cogs_aq_random_build(want, req, sizeof req);
+        if (rlen < 0 ||
+            cogs_aq_submit(aq, COGS_RANDOM_OP, COGS_RANDOM_REPLY, req,
+                           (unsigned)rlen, deadline_ms) != 0)
+            goto fail;
+        for (;;) {
+            r = cogs_aq_poll(aq, &ev);
+            if (r < 0)
+                goto fail;
+            if (r == 0) {
+                if (idle)
+                    idle();
+                continue;
+            }
+            if (ev.kind == COGS_AQ_ERROR || ev.kind == COGS_AQ_TIMEOUT)
+                goto fail;
+            if (ev.kind == COGS_RANDOM_REPLY) {
+                if (cogs_aq_random_parse(cogs_aq_payload(aq), ev.len,
+                                         out + done, want) != 0)
+                    goto fail;
+                done += want;
+                break;
+            }
+            /* some other event: the service counted it, keep polling */
+        }
+    }
+    cogs_aq_close(aq);
+    return 0;
+fail:
+    cogs_aq_close(aq);
+    return -1;
+}
+
+int cogs_aq_time_once(struct cogs_aq *aq, unsigned char op, unsigned char *out,
+                      unsigned cap, unsigned *out_len, unsigned deadline_ms,
+                      void (*idle)(void))
+{
+    struct cogs_aq_event ev;
+    unsigned char want = (unsigned char)(op | 0x80);
+    int r;
+
+    if (!aq || !out || !out_len) {
+        cogs_aq_close(aq);
+        return -1;
+    }
+    if (cogs_aq_submit(aq, op, want, NULL, 0, deadline_ms) != 0)
+        goto fail;
+    for (;;) {
+        r = cogs_aq_poll(aq, &ev);
+        if (r < 0)
+            goto fail;
+        if (r == 0) {
+            if (idle)
+                idle();
+            continue;
+        }
+        if (ev.kind == want) {
+            unsigned n = ev.len < cap ? ev.len : cap;
+
+            memcpy(out, cogs_aq_payload(aq), n);
+            *out_len = n;
+            cogs_aq_close(aq);
+            return 0;
+        }
+        if (ev.kind == COGS_AQ_ERROR || ev.kind == COGS_AQ_TIMEOUT)
+            goto fail;
+        /* some other event: the service counted it, keep polling */
+    }
+fail:
+    cogs_aq_close(aq);
+    return -1;
 }
 
 #ifdef COGS_LC

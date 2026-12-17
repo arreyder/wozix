@@ -13,11 +13,11 @@
  *
  * A2-1361: `--cogs [--cogs-slot N]` reads the A2CoGS card's NTP clock instead
  * (TIME $05, else LOCALTIME $0F with the PREFS $06 timezone) and needs no
- * network on the Apple II. A2-1390 (Phase C): the card is now talked to
- * through the owned async FIFO service (cogs_aq_submit/poll over
- * cogs_port, A2-1384) like every other Phase C caller, with the slot taken
- * from the SYS_KSTAT op-3 hardware map when the kernel proves one. A
- * missing or busy card is a fast, clean no-op for the boot path.
+ * network on the Apple II. A2-1415: every command is one owned
+ * cogs_open_default() + cogs_aq_time_once() transaction -- the SYS_KSTAT
+ * op-3 gate, a fresh session closed on every path, no raw FIFO access --
+ * so a missing, busy or erroring card is a fast, clean no-op for the boot
+ * path and never leaves the FIFO lease held.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -43,19 +43,18 @@ static void usage(void)
                     "       timesync --cogs [--cogs-slot 1..7] [-s] [host]\n");
 }
 
-/* --- A2CoGS card access (A2-1390: the owned async FIFO service) -------
- * The resident cogs.drv exposes no userland entry, so the card is talked
- * to over its two FIFOs -- but only through cogs_aq (submit one frame,
- * poll one event at a time), which owns the single-FIFO lease and the
- * resync. Slot discovery is the SYS_KSTAT op-3 map (maux_kstat_hw); on a
- * kernel without op 3 the read-only presence test per slot is the cue.
+/* --- A2CoGS card access (A2-1415: one owned transaction per command) ---
+ * The card is talked to only through the owned async service: a fresh
+ * cogs_open_default() session per command (the SYS_KSTAT op-3 gate, the
+ * presence scan on ENOSYS, an explicit --cogs-slot hint) and
+ * cogs_aq_time_once(), which closes the session on every path -- so a
+ * failure releases the FIFO lease immediately and the next command starts
+ * clean. There is no raw FIFO access left in this file.
  * --------------------------------------------------------------------- */
 static unsigned char cogs_slot;
 
 static struct cogs_aq cogs_aq;
 static struct cogs_port cogs_port;
-static struct cogs_aq_xport cogs_xport;
-static int cogs_aq_opened;
 
 #define COGS_RXMAX 64
 static unsigned char cogs_reply[COGS_RXMAX];
@@ -72,94 +71,19 @@ static void cogs_tick_wait(void)
         (void)maux_poll(0, tick.ticks + 6);
 }
 
-/* Open the owned session once. 0 = open (or already), -1 = no card, busy
- * lease or no port: every failure is the caller's cue to fall through to
- * the RFC 868 host (or, at boot, to no-op). */
-static int cogs_open(void)
-{
-    struct maux_kstat_hw hw;
-    static const unsigned char scan[7] = { 6, 3, 1, 2, 4, 5, 7 };
-    unsigned i;
-
-    if (cogs_aq_opened)
-        return 0;
-    if (!cogs_slot) {
-        if (maux_kstat_hw(&hw) == 0) {
-            int s;
-            if (!maux_hw_has(&hw, MAUX_CAP_COGS))
-                return -1;
-            s = maux_hw_slot_of(&hw, MAUX_HW_SLOT_COGS);
-            if (s < 1 || s > 7)
-                return -1;
-            cogs_slot = (unsigned char)s;
-        } else if (errno == ENOSYS) {
-            struct cogs_port probe;
-            for (i = 0; i < 7; i++) {
-                if (cogs_port_bind(&probe, scan[i]) == 0) {
-                    cogs_slot = scan[i];
-                    break;
-                }
-            }
-            if (!cogs_slot)
-                return -1;
-        } else {
-            return -1;
-        }
-    }
-    if (cogs_port_bind(&cogs_port, cogs_slot) != 0)
-        return -1;
-    cogs_port.lease = 0;
-    if (cogs_port_xport(&cogs_xport, &cogs_port) != 0)
-        return -1;
-    if (cogs_aq_open(&cogs_aq, &cogs_xport, &cogs_port) != 0)
-        return -1;
-    cogs_aq_opened = 1;
-    return 0;
-}
-
-static void cogs_close(void)
-{
-    if (cogs_aq_opened) {
-        cogs_aq_close(&cogs_aq);
-        cogs_aq_opened = 0;
-    }
-}
-
-/* Send one payload-free command and wait (by polling) for its reply
- * opcode, skipping unrelated events. 0 = reply payload in cogs_reply,
- * 1 = the card refused it (ERROR), -1 = timeout/transport. */
+/* One payload-free clock command on a fresh owned session. 0 = the reply
+ * payload is in cogs_reply, -1 = no card, busy lease, ERROR, timeout or
+ * transport: the caller tries the next source (or the RFC 868 host).
+ * cogs_aq_time_once() closed the session on every path, lease included. */
 static int cogs_round_trip(unsigned char op)
 {
-    struct cogs_aq_event ev;
-    int skipped = 0;
-
-    if (cogs_open() != 0)
+    if (cogs_open_default(&cogs_aq, &cogs_port, cogs_slot) != 0)
         return -1;
-    if (cogs_aq_submit(&cogs_aq, op, (unsigned char)(op | 0x80),
-                       NULL, 0, 3000) != 0)
+    if (cogs_aq_time_once(&cogs_aq, op, cogs_reply, COGS_RXMAX,
+                          &cogs_reply_len, 3000, cogs_tick_wait) != 0)
         return -1;
-    for (;;) {
-        int r = cogs_aq_poll(&cogs_aq, &ev);
-        if (r < 0)
-            return -1;
-        if (r == 0) {
-            cogs_tick_wait();
-            continue;
-        }
-        if (ev.kind == COGS_AQ_ERROR)
-            return 1;
-        if (ev.kind == COGS_AQ_TIMEOUT)
-            return -1;
-        if (ev.kind == (unsigned char)(op | 0x80)) {
-            unsigned n = ev.len < COGS_RXMAX ? ev.len : COGS_RXMAX;
-            memcpy(cogs_reply, cogs_aq_payload(&cogs_aq), n);
-            cogs_reply_len = n;
-            cogs_reply_op = ev.kind;
-            return 0;
-        }
-        if (++skipped > 250)
-            return -1;
-    }
+    cogs_reply_op = (unsigned char)(op | 0x80);
+    return 0;
 }
 
 /* Ask the card for a wall clock: TIME, else LOCALTIME with the PREFS tz. */
@@ -223,13 +147,9 @@ static int cogs_nodrv(void)
  * must neither stall nor fail on any of those. */
 static int cogs_time_now(unsigned long *out)
 {
-    int got;
-
     if (!cogs_slot && cogs_nodrv())
         return 0;
-    got = cogs_get_time(out);
-    cogs_close();
-    return got;
+    return cogs_get_time(out);
 }
 
 int main(int argc, char *argv[])
