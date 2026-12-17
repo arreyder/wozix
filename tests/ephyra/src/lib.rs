@@ -84,3 +84,4 @@ pub mod maux_resolve_route;
 pub mod cogs_async_fetch;
 pub mod cogs_offload_callers;
 pub mod pty_a2xterm_poll;
+pub mod cogs_hash_pkg_manifest;
