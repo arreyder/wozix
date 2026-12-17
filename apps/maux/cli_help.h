@@ -18,7 +18,11 @@
 #define CLI_H_PLAIN     0
 #define CLI_H_RESERVED_H 1      /* -h belongs to the tool; --help is help */
 
-static int cli_help(int argc, char **argv, int reserved_h)
+/* A2-1556: the shared helper is static in a header, so include sites that
+ * compile it without a caller (the -D*_TEST_MAIN host-test TUs) would trip
+ * -Wunused-function; a2mux_core.h sets the same precedent.  The attribute
+ * has no codegen effect. */
+static __attribute__((unused)) int cli_help(int argc, char **argv, int reserved_h)
 {
     int i;
 
