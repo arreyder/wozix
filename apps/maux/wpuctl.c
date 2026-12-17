@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "wpuctl_core.h"
 
@@ -105,6 +106,8 @@ static int report_rc(const char *what, wpuctl_t *c, int rc)
                 (unsigned)c->last_status, (unsigned)c->last_subcode);
     else if (rc == WCTL_E_TIMEOUT)
         fprintf(stderr, "wpuctl: %s timed out (no reply)\n", what);
+    else if (rc == WCTL_E_MISMATCH)
+        fprintf(stderr, "wpuctl: %s: result mismatch\n", what);
     else if (rc == WCTL_E_BADRESP)
         fprintf(stderr, "wpuctl: %s: malformed reply\n", what);
     else
@@ -121,6 +124,10 @@ static void usage(void)
     puts("  load --builtin S   load built-in module S (sum)");
     puts("  exec <id> [in]     run module id; input: hex, --hex HEX, or -f FILE");
     puts("  selftest           load built-in sum, exec known input, unload");
+    puts("  bench [opts]       loop built-in exec N times, verify each result");
+    puts("    --builtin NAME   sum (default) or xor");
+    puts("    -n N             iterations (default 16, max 4096)");
+    puts("    --hex HEX | -f F input bytes (default: \"123456789\")");
     puts("  unload <id>        unload module id");
     puts("  list               list loaded modules");
     puts("  status             print card capability/status banner + modules");
@@ -206,6 +213,7 @@ int main(int argc, char **argv)
 
     if (strcmp(cmd, "ping") != 0 && strcmp(cmd, "status") != 0 &&
         strcmp(cmd, "selftest") != 0 &&
+        strcmp(cmd, "bench") != 0 &&
         strcmp(cmd, "list") != 0 && strcmp(cmd, "load") != 0 &&
         strcmp(cmd, "exec") != 0 && strcmp(cmd, "unload") != 0) {
         usage();
@@ -369,6 +377,80 @@ int main(int argc, char **argv)
                 printf("%02x", (unsigned)out_buf[k]);
             putchar('\n');
         }
+        return 0;
+    }
+    if (strcmp(cmd, "bench") == 0) {
+        const char *bname = "sum";
+        uint32_t iters32 = WCTL_BENCH_DEFAULT_ITERS, bn = 0u;
+        uint16_t mlen = 0u, in_len = 0u, done = 0u, k;
+        uint32_t mid = 0u, expected;
+        unsigned long t0, ticks;
+        int rc, use_xor = 0;
+        static const uint8_t def_in[9] = {'1','2','3','4','5','6','7','8','9'};
+
+        while (i < argc) {
+            if (strcmp(argv[i], "--builtin") == 0 && i + 1 < argc) {
+                bname = argv[++i];
+            } else if (strcmp(argv[i], "-n") == 0 && i + 1 < argc) {
+                if (parse_id(argv[i + 1], &bn) != 0 || bn == 0u) {
+                    fprintf(stderr, "wpuctl: bench -n takes an iteration count >= 1\n");
+                    return 2;
+                }
+                iters32 = bn > WCTL_BENCH_MAX_ITERS ? WCTL_BENCH_MAX_ITERS : bn;
+                i++;
+            } else if (strcmp(argv[i], "--hex") == 0 && i + 1 < argc) {
+                if (wpuctl_hex_decode(argv[i + 1], in_buf,
+                                      (uint16_t)sizeof in_buf, &in_len) != 0) {
+                    fprintf(stderr, "wpuctl: --hex takes even-length hex\n");
+                    return 2;
+                }
+                i++;
+            } else if (strcmp(argv[i], "-f") == 0 && i + 1 < argc) {
+                rc = wpuctl_read_input_file(argv[i + 1], in_buf,
+                                            (uint16_t)sizeof in_buf, &in_len);
+                if (rc != 0) {
+                    fprintf(stderr, "wpuctl: cannot read bench input %s%s\n",
+                            argv[i + 1], rc == -2 ? " (too large)" : "");
+                    return 1;
+                }
+                i++;
+            } else {
+                fprintf(stderr, "wpuctl: bench: bad argument %s\n", argv[i]);
+                return 2;
+            }
+            i++;
+        }
+        if (in_len == 0u) {
+            for (k = 0; k < 9u; k++)
+                in_buf[k] = def_in[k];
+            in_len = 9u;
+        }
+        if (wpuctl_builtin_build(bname, img_buf, (uint16_t)sizeof img_buf,
+                                 &mlen, &mid) != 0) {
+            fprintf(stderr, "wpuctl: bench --builtin takes sum or xor\n");
+            return 2;
+        }
+        use_xor = mid == WCTL_BUILTIN_XOR_ID;
+        expected = use_xor ? wpuctl_expected_xor(in_buf, in_len)
+                           : wpuctl_expected_sum(in_buf, in_len);
+        rc = wpuctl_load(&client, img_buf, mlen);
+        if (report_rc("bench load", &client, rc) != 0)
+            return 1;
+        t0 = (unsigned long)clock();
+        rc = wpuctl_bench(&client, mid, in_buf, in_len, (uint16_t)iters32,
+                          expected, &done);
+        ticks = (unsigned long)clock() - t0;
+        {
+            int urc = wpuctl_unload(&client, mid);
+            if (rc == WCTL_OK)
+                rc = urc;
+        }
+        if (report_rc("bench", &client, rc) != 0)
+            return 1;
+        printf("bench module 0x%08lx iters %u bytes %lu ticks %lu result %lu\n",
+               (unsigned long)mid, (unsigned)done,
+               (unsigned long)((uint32_t)done * in_len), ticks,
+               (unsigned long)expected);
         return 0;
     }
     /* unload */

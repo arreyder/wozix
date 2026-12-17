@@ -55,6 +55,36 @@ test "$(cat "$seed_dst/third_party/src/maux-patched/build/play.po")" = "patched"
 test ! -e "$seed_dst/third_party/src/maux/.git"
 test ! -e "$seed_dst/third_party/src/maux-patched/.git"
 rm -rf "$seed_src" "$seed_dst"
-echo "clean-seed helper: PASS"
+
+# --git mode: real repo/worktree inside the destination, tip preserved,
+# no .git pointer references the source root.
+seed_src=$(mktemp -d)
+seed_dst=$(mktemp -d)
+mkdir -p "$seed_src/third_party/src/maux"
+git -C "$seed_src/third_party/src/maux" init -q
+git -C "$seed_src/third_party/src/maux" -c user.name=t -c user.email=t@t commit -q --allow-empty -m base
+printf 'pristine\n' > "$seed_src/third_party/src/maux/file.c"
+git -C "$seed_src/third_party/src/maux" add -A
+git -C "$seed_src/third_party/src/maux" -c user.name=t -c user.email=t@t commit -qm base
+git -C "$seed_src/third_party/src/maux" worktree add -q --detach \
+    "$seed_src/third_party/src/maux-patched" HEAD
+printf 'patched\n' > "$seed_src/third_party/src/maux-patched/build-marker"
+mkdir -p "$seed_src/third_party/src/maux-patched/build"
+printf 'patched\n' > "$seed_src/third_party/src/maux-patched/build/play.po"
+git -C "$seed_src/third_party/src/maux-patched" add -A
+git -C "$seed_src/third_party/src/maux-patched" -c user.name=t -c user.email=t@t commit -qm patched
+tip=$(git -C "$seed_src/third_party/src/maux-patched" rev-parse HEAD)
+stage_preflight_seed_maux_tree "$seed_dst" "$seed_src" --git
+test "$(git -C "$seed_dst/third_party/src/maux-patched" rev-parse HEAD)" = "$tip"
+test "$(cat "$seed_dst/third_party/src/maux-patched/build/play.po")" = "patched"
+test "$(cat "$seed_dst/third_party/src/maux/file.c")" = "pristine"
+# worktree gitfile + gitdir pointers must stay inside the destination
+# (the clone's origin URL in .git/config legitimately names the source)
+! grep -q "$seed_src" "$seed_dst/third_party/src/maux-patched/.git"
+if [ -d "$seed_dst/third_party/src/maux/.git/worktrees" ]; then
+    ! grep -rq "$seed_src" "$seed_dst/third_party/src/maux/.git/worktrees"
+fi
+rm -rf "$seed_src" "$seed_dst"
+echo "clean-seed helper (--git mode): PASS"
 
 echo "test-wpuctl-host: PASS"

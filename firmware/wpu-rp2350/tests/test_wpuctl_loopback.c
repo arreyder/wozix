@@ -516,6 +516,75 @@ static void scenario_builtin(void)
     CHECK(rc == WCTL_E_REJECTED && client.last_status == WCTL_BST_NO_MODULE);
 }
 
+static void scenario_bench_xor(void)
+{
+    static uint8_t img[WCTL_BUILTIN_SUM_LEN];
+    uint8_t in[8];
+    uint16_t mlen = 0u, plen = 0u, count = 0u, done = 0u;
+    uint32_t xmid = 0u, smid = 0u, result = 0u;
+    uint8_t out[4];
+    uint16_t got = 0u;
+    wpuctl_module_t mods[4];
+    const wpuctl_module_t *e;
+    int rc;
+
+    /* xor built-in: builder, verify, alias */
+    CHECK(wpuctl_builtin_build("xor", img, (uint16_t)sizeof img, &mlen, &xmid) == 0);
+    CHECK(xmid == WCTL_BUILTIN_XOR_ID && mlen == WCTL_BUILTIN_SUM_LEN);
+    CHECK(wctl_rd32(img + 8) == WCTL_BUILTIN_XOR_ID);
+    CHECK(wpuctl_builtin_build("xor8", img, (uint16_t)sizeof img, NULL, NULL) == 0);
+    CHECK(wpu_verify(img, mlen) == WPU_OK);
+    CHECK(wpuctl_expected_xor((const uint8_t *)"123456789", 9) ==
+          (uint32_t)('1' ^ '2' ^ '3' ^ '4' ^ '5' ^ '6' ^ '7' ^ '8' ^ '9'));
+    CHECK(wpuctl_expected_sum((const uint8_t *)"123456789", 9) == 477u);
+
+    setup(1);
+    CHECK(wpuctl_load(&client, img, mlen) == WCTL_OK);
+    CHECK(wpuctl_hex_decode("0f10ff5a", in, (uint16_t)sizeof in, &plen) == 0);
+    rc = wpuctl_exec(&client, xmid, in, plen, 0, &result, out, &got);
+    CHECK(rc == WCTL_OK && result == wpuctl_expected_xor(in, plen));
+
+    /* bench: 16 verified iterations, exec_count tracks them (+1 above) */
+    rc = wpuctl_bench(&client, xmid, in, plen, 16,
+                      wpuctl_expected_xor(in, plen), &done);
+    CHECK(rc == WCTL_OK && done == 16u);
+    CHECK(wpuctl_list(&client, mods, 4, &count, NULL) == WCTL_OK && count == 1u);
+    e = find_mod(mods, count, xmid);
+    CHECK(e != NULL && e->exec_count == 17u);
+
+    /* mismatch stops at the first bad iteration, exactly one exec spent */
+    done = 99u;
+    rc = wpuctl_bench(&client, xmid, in, plen, 8,
+                      wpuctl_expected_xor(in, plen) ^ 0xFFu, &done);
+    CHECK(rc == WCTL_E_MISMATCH && done == 0u);
+    CHECK(wpuctl_list(&client, mods, 4, &count, NULL) == WCTL_OK);
+    e = find_mod(mods, count, xmid);
+    CHECK(e != NULL && e->exec_count == 18u);
+
+    /* invalid -n shapes refused locally, no wire traffic spent */
+    CHECK(wpuctl_bench(&client, xmid, in, plen, 0, 0, &done) == WCTL_E_BADARG);
+    CHECK(wpuctl_bench(&client, xmid, in, plen,
+                       (uint16_t)WCTL_BENCH_MAX_ITERS + 1u, 0, &done) == WCTL_E_BADARG);
+    CHECK(wpuctl_list(&client, mods, 4, &count, NULL) == WCTL_OK);
+    e = find_mod(mods, count, xmid);
+    CHECK(e != NULL && e->exec_count == 18u);
+
+    /* bench against an unloaded module surfaces the device rejection */
+    CHECK(wpuctl_unload(&client, xmid) == WCTL_OK);
+    rc = wpuctl_bench(&client, xmid, in, plen, 4,
+                      wpuctl_expected_xor(in, plen), &done);
+    CHECK(rc == WCTL_E_REJECTED && client.last_status == WCTL_BST_NO_MODULE);
+
+    /* sum built-in still benches to its oracle */
+    CHECK(wpuctl_builtin_build("sum", img, (uint16_t)sizeof img, &mlen, &smid) == 0);
+    CHECK(wpuctl_load(&client, img, mlen) == WCTL_OK);
+    rc = wpuctl_bench(&client, smid, (const uint8_t *)"123456789", 9, 4,
+                      wpuctl_expected_sum((const uint8_t *)"123456789", 9), &done);
+    CHECK(rc == WCTL_OK && done == 4u);
+    CHECK(wpuctl_unload(&client, smid) == WCTL_OK);
+    CHECK(wpuctl_list(&client, mods, 4, &count, NULL) == WCTL_OK && count == 0u);
+}
+
 static void scenario_missing_slot(void)
 {
     wpuctl_caps_t caps;
@@ -537,6 +606,7 @@ int main(void)
     scenario_happy();
     scenario_list();
     scenario_builtin();
+    scenario_bench_xor();
     scenario_rejections();
     scenario_missing_slot();
     printf("test_wpuctl_loopback: %d checks, %d failures\n", checks, failures);

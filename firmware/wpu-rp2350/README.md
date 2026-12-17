@@ -47,3 +47,15 @@ make pico       # cross-build hook: prints a skip when PICO_SDK_PATH is unset
   read out on the bench.
 - 0 production guest/kernel bytes: this directory links into nothing the
   Apple II boots today.
+
+## Module-authoring pattern: length-free reductions (A2-1572/1573)
+
+The bridge zeroes linear memory up to the module's `mem_ceiling` and then
+copies the EXEC input at offset 0. A reduction over the *whole ceiling*
+(e.g. `REDUCE_SUM` or `XOR_FOLD` host calls with `len = mem_ceiling`)
+therefore needs no baked input length and no loop: trailing zero bytes
+are the identity element for both sum and xor. `wpuctl`'s built-in
+`sum`/`xor` reference modules (`apps/maux/wpuctl_core.h`) are exactly
+`PUSH 0; PUSH 256; CALL_HOST <reduce>; RET` with a 256-byte ceiling, so
+any `exec` input up to the frame bound reduces correctly. Prefer this
+shape for whole-buffer reductions over hand-written bytecode loops.

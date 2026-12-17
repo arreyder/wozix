@@ -194,10 +194,44 @@ stage_preflight_direct_image_hint() {
 # so no dangling .git/worktrees pointers into the source tree survive.
 # Idempotent: an existing non-empty destination tree is left untouched.
 # Returns non-zero when neither source tree exists.
+# Mode --git (A2-1573): seed via a real clone + worktree inside ROOT so
+# image-build consumers (rev-parse/clone/am) work and no .git pointer
+# references SRCROOT; tar mode stays for source-only consumers.
 stage_preflight_seed_maux_tree() {
     _sp_root=${1:?stage_preflight_seed_maux_tree: ROOT required}
     _sp_src=${2:-~/wozix}
+    _sp_mode=${3:-tar}
     _sp_seeded=0
+    if [ "$_sp_mode" = "--git" ]; then
+        # Real-repo mode for image-build consumers (git rev-parse/clone/am):
+        # clone the pristine tree, then worktree-add the patched tree from
+        # the destination clone at the source patched tip. Every .git
+        # pointer stays inside ROOT; nothing references SRCROOT.
+        _sp_from="$_sp_src/third_party/src/maux"
+        _sp_to="$_sp_root/third_party/src/maux"
+        if [ -d "$_sp_to" ] && [ -n "$(ls -A "$_sp_to" 2>/dev/null)" ]; then
+            _sp_seeded=1
+        elif [ -d "$_sp_from/.git" ] || [ -f "$_sp_from/.git" ]; then
+            mkdir -p "$_sp_root/third_party/src" || return 1
+            git clone -q --no-hardlinks "$_sp_from" "$_sp_to" || return 1
+            _sp_seeded=1
+        fi
+        _sp_pfrom="$_sp_src/third_party/src/maux-patched"
+        _sp_pto="$_sp_root/third_party/src/maux-patched"
+        if [ -d "$_sp_pto" ] && [ -n "$(ls -A "$_sp_pto" 2>/dev/null)" ]; then
+            _sp_seeded=1
+        elif [ -d "$_sp_to/.git" ] && [ -d "$_sp_pfrom" ]; then
+            _sp_tip=$(git -C "$_sp_pfrom" rev-parse HEAD) || return 1
+            git -C "$_sp_to" worktree add -q --detach "$_sp_pto" "$_sp_tip" || return 1
+            _sp_seeded=1
+        elif [ -d "$_sp_pfrom/.git" ] || [ -f "$_sp_pfrom/.git" ]; then
+            mkdir -p "$_sp_root/third_party/src" || return 1
+            git clone -q --no-hardlinks "$_sp_pfrom" "$_sp_pto" || return 1
+            _sp_seeded=1
+        fi
+        [ "$_sp_seeded" = 1 ]
+        return
+    fi
     for _sp_t in maux maux-patched; do
         _sp_from="$_sp_src/third_party/src/$_sp_t"
         _sp_to="$_sp_root/third_party/src/$_sp_t"

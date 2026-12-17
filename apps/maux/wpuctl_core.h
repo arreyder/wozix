@@ -89,7 +89,8 @@ enum {
     WCTL_E_BADRESP = -3, /* frame shape / CRC / magic invalid */
     WCTL_E_REJECTED = -4,/* device status != OK (see last_status) */
     WCTL_E_BADARG = -5,
-    WCTL_E_IO = -6
+    WCTL_E_IO = -6,
+    WCTL_E_MISMATCH = -7 /* bench iteration result != expected */
 };
 
 /* Byte transport. put: 0 ok / -1 cannot send. get: 1 got / 0 none yet / -1 err. */
@@ -415,6 +416,61 @@ static inline int wpuctl_exec(wpuctl_t *c, uint32_t id, const uint8_t *in,
     return WCTL_OK;
 }
 
+/* --- bench (A2-1573) ------------------------------------------------------ */
+#define WCTL_BENCH_DEFAULT_ITERS 16u
+#define WCTL_BENCH_MAX_ITERS 4096u
+
+/* Run exec `iters` times, verifying the result of every iteration
+ * against `expected`. Stops at the first mismatch (E_MISMATCH) or
+ * device error; *done_out (if non-NULL) receives completed iterations. */
+static inline int wpuctl_bench(wpuctl_t *c, uint32_t id, const uint8_t *in,
+                               uint16_t in_len, uint16_t iters,
+                               uint32_t expected, uint16_t *done_out)
+{
+    uint8_t sink[4];
+    uint16_t k;
+    if (iters == 0u || iters > WCTL_BENCH_MAX_ITERS)
+        return WCTL_E_BADARG;
+    if (in_len > WCTL_EXEC_IN_MAX || (in_len != 0u && !in))
+        return WCTL_E_BADARG;
+    for (k = 0; k < iters; k++) {
+        uint32_t result = 0u;
+        uint16_t got = 0u;
+        int rc = wpuctl_exec(c, id, in, in_len, 0, &result, sink, &got);
+        if (rc != WCTL_OK) {
+            if (done_out)
+                *done_out = k;
+            return rc;
+        }
+        if (result != expected) {
+            if (done_out)
+                *done_out = k;
+            return WCTL_E_MISMATCH;
+        }
+    }
+    if (done_out)
+        *done_out = iters;
+    return WCTL_OK;
+}
+
+/* Expected results for the built-in modules over a byte buffer. */
+static inline uint32_t wpuctl_expected_sum(const uint8_t *in, uint16_t n)
+{
+    uint32_t s = 0u;
+    uint16_t i;
+    for (i = 0; i < n; i++)
+        s += in[i];
+    return s;
+}
+static inline uint32_t wpuctl_expected_xor(const uint8_t *in, uint16_t n)
+{
+    uint32_t x = 0u;
+    uint16_t i;
+    for (i = 0; i < n; i++)
+        x ^= in[i];
+    return x;
+}
+
 typedef struct {
     uint32_t module_id;
     uint16_t code_size;
@@ -480,7 +536,10 @@ static inline int wpuctl_unload(wpuctl_t *c, uint32_t id)
  * input, so trailing zero bytes contribute nothing and any input up to
  * the 256-byte ceiling sums correctly without a baked length. */
 #define WCTL_BUILTIN_SUM_ID 0xA250u
+#define WCTL_BUILTIN_XOR_ID 0xA251u
 #define WCTL_BUILTIN_SUM_LEN 72u /* 48 hdr + 8 import + 16 code */
+#define WCTL_HOST_XOR_FOLD 2u
+#define WCTL_CAP_XOR_FOLD (1u << 1)
 #define WCTL_MOD_MAGIC 0x31555057u /* "WPU1" LE (wpu_mod.h WPU_MAGIC) */
 #define WCTL_MOD_VERSION 1u
 #define WCTL_MOD_HEADER_LEN 48u
@@ -526,42 +585,54 @@ static inline int wpuctl_builtin_build(const char *name, uint8_t *out,
     uint8_t code[16];
     uint16_t clen = 0u;
     uint16_t i;
-    if (!name || !out || cap < WCTL_BUILTIN_SUM_LEN)
-        return -1;
-    if (!wctl_name_eq(name, "sum") && !wctl_name_eq(name, "sum32"))
-        return -1;
-    code[clen++] = WCTL_OP_PUSH;
-    wctl_wr32(code + clen, 0u);
-    clen = (uint16_t)(clen + 4u);
-    code[clen++] = WCTL_OP_PUSH;
-    wctl_wr32(code + clen, 256u);
-    clen = (uint16_t)(clen + 4u);
-    code[clen++] = WCTL_OP_CALL_HOST;
-    wctl_wr32(code + clen, WCTL_HOST_REDUCE_SUM);
-    clen = (uint16_t)(clen + 4u);
-    code[clen++] = WCTL_OP_RET;
-    for (i = 0; i < WCTL_MOD_HEADER_LEN; i++)
-        out[i] = 0u;
-    wctl_wr32(out + 0, WCTL_MOD_MAGIC);
-    wctl_wr16(out + 4, (uint16_t)WCTL_MOD_VERSION);
-    wctl_wr16(out + 6, (uint16_t)WCTL_MOD_HEADER_LEN);
-    wctl_wr32(out + 8, WCTL_BUILTIN_SUM_ID);
-    wctl_wr16(out + 12, clen); /* code_len low half; high half zeroed above */
-    wctl_wr32(out + 16, 256u); /* mem_ceiling */
-    wctl_wr32(out + 20, 8u);   /* stack_ceiling */
-    wctl_wr32(out + 24, 1000u); /* fuel_budget */
-    wctl_wr32(out + 28, WCTL_CAP_REDUCE); /* caps */
-    wctl_wr32(out + 32, 0u);   /* entrypoint */
-    wctl_wr32(out + 36, wctl_crc32(code, clen));
-    wctl_wr32(out + 40, 1u);   /* import_count */
-    wctl_wr32(out + 48, WCTL_HOST_REDUCE_SUM);
-    wctl_wr32(out + 52, WCTL_CAP_REDUCE);
-    for (i = 0; i < clen; i++)
-        out[56u + i] = code[i];
-    if (len_out)
-        *len_out = (uint16_t)(56u + clen);
-    if (id_out)
-        *id_out = WCTL_BUILTIN_SUM_ID;
+    {
+        uint32_t mid_v, host_id, capbits;
+        if (!name || !out || cap < WCTL_BUILTIN_SUM_LEN)
+            return -1;
+        if (wctl_name_eq(name, "sum") || wctl_name_eq(name, "sum32")) {
+            mid_v = WCTL_BUILTIN_SUM_ID;
+            host_id = WCTL_HOST_REDUCE_SUM;
+            capbits = WCTL_CAP_REDUCE;
+        } else if (wctl_name_eq(name, "xor") || wctl_name_eq(name, "xor8")) {
+            mid_v = WCTL_BUILTIN_XOR_ID;
+            host_id = WCTL_HOST_XOR_FOLD;
+            capbits = WCTL_CAP_XOR_FOLD;
+        } else {
+            return -1;
+        }
+        code[clen++] = WCTL_OP_PUSH;
+        wctl_wr32(code + clen, 0u);
+        clen = (uint16_t)(clen + 4u);
+        code[clen++] = WCTL_OP_PUSH;
+        wctl_wr32(code + clen, 256u);
+        clen = (uint16_t)(clen + 4u);
+        code[clen++] = WCTL_OP_CALL_HOST;
+        wctl_wr32(code + clen, host_id);
+        clen = (uint16_t)(clen + 4u);
+        code[clen++] = WCTL_OP_RET;
+        for (i = 0; i < WCTL_MOD_HEADER_LEN; i++)
+            out[i] = 0u;
+        wctl_wr32(out + 0, WCTL_MOD_MAGIC);
+        wctl_wr16(out + 4, (uint16_t)WCTL_MOD_VERSION);
+        wctl_wr16(out + 6, (uint16_t)WCTL_MOD_HEADER_LEN);
+        wctl_wr32(out + 8, mid_v);
+        wctl_wr16(out + 12, clen); /* code_len low half; high half zeroed */
+        wctl_wr32(out + 16, 256u); /* mem_ceiling */
+        wctl_wr32(out + 20, 8u);   /* stack_ceiling */
+        wctl_wr32(out + 24, 1000u); /* fuel_budget */
+        wctl_wr32(out + 28, capbits); /* caps */
+        wctl_wr32(out + 32, 0u);   /* entrypoint */
+        wctl_wr32(out + 36, wctl_crc32(code, clen));
+        wctl_wr32(out + 40, 1u);   /* import_count */
+        wctl_wr32(out + 48, host_id);
+        wctl_wr32(out + 52, capbits);
+        for (i = 0; i < clen; i++)
+            out[56u + i] = code[i];
+        if (len_out)
+            *len_out = (uint16_t)(56u + clen);
+        if (id_out)
+            *id_out = mid_v;
+    }
     return 0;
 }
 
