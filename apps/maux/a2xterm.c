@@ -236,7 +236,11 @@ int main(int argc,char **argv) {
 #ifdef A2XTERM_HOST
         has_event=st.avail>=32;
 #else
-        has_event=1;
+        /* A2-1418: the poll's net-fd bit IS the readiness signal -- the
+         * frame transport's st.avail is a status-frame count and can be
+         * stale (0) while the line already has the burst.  Requiring
+         * st.avail there spins on the bit and never reads. */
+        has_event=(st.avail>=32) || (nfd>=0 && nfd<8 && (ready & (int)MAUX_POLL_FD(nfd)));
 #endif
         if(has_event) {
             int event = x11_read_event(&c,evp,0);
