@@ -27,6 +27,12 @@
 #define E_NOTEMPTY  0xEE
 #define E_ROFS      0xEF
 #define E_DIRTY     0xDD        /* PD_MOUNT: mounted, but not clean */
+#define E_BUSY      0x50        /* a mount in use (A2-1391, osmaperrno -> EBUSY) */
+
+/* A2-1391: where the SmartPort upcall (Main vfsp1_asm.s:up_args) reads the
+ * unit. The VFS bank sets it before every (re)mount. Pinned by
+ * scripts/check-direct-mount.py against build/direct/obj/direct.map. */
+#define SP_VFS_UNIT 0x12FC
 
 #define PD_F_DIR     0x01
 #define PD_F_WRITTEN 0x02
@@ -275,12 +281,111 @@ static NOINLINE void drop_lookup(void)
     mx_lookup_dirty = 0;
 }
 
+
+/* -- the mount table (A2-1391, mount_core.h) -----------------------------
+ *
+ * pd.fs holds exactly one mounted volume at a time. mnt_use() remounts the
+ * requested table entry (flushing the previous one first) and publishes the
+ * unit for the SmartPort upcall; every path lookup and every fd operation
+ * goes through it, so /mnt and /home route to their own volumes. The boot
+ * PD_MOUNT fills slot 0 (the root) from the unit the glue already staged. */
+
+static uint8_t unit_at(void)
+{
+    uint8_t u = 0;
+    pd_cin(&u, SP_VFS_UNIT, 1);
+    return u;
+}
+
+/* A2-1391: the mount paths use this lean attach instead of mx_mount_rw.
+ * Every mounted unit was already a bootable Minix volume, the transport is
+ * fixed, and the bank cannot carry mx_mount_rw's full validation (1,062 B):
+ * this re-reads the superblock, keeps the cheap safety checks and rebuilds
+ * the bitmap/inode-table geometry. The caller has flushed the old volume
+ * and set SP_VFS_UNIT first; the zone cache is empty for the new one. */
+static NOINLINE uint8_t mnt_attach(void)
+{
+    const uint8_t *sb;
+
+    pd.fs.cache[0].valid = 0;
+    pd.fs.cache[1].valid = 0;
+#if MX_CACHE_SLOTS > 2
+    pd.fs.cache[2].valid = 0;
+#endif
+    sb = mx_cache_get(&pd.fs, 1);       /* zone 1: the superblock */
+    if (!sb)
+        return E_IO;
+    pd.fs.s_ninodes       = rd16(sb + 0);
+    pd.fs.s_imap_blocks   = rd16(sb + 4);
+    pd.fs.s_zmap_blocks   = rd16(sb + 6);
+    pd.fs.s_firstdatazone = rd16(sb + 8);
+    pd.fs.s_magic         = rd16(sb + 16);
+    pd.fs.s_state         = rd16(sb + 18);
+    pd.fs.s_zones = (uint32_t)rd16(sb + 20) | ((uint32_t)rd16(sb + 22) << 16);
+    if (pd.fs.s_magic != MX_MAGIC)
+        return E_NOTMINIX;
+    pd.fs.imap_bits = (uint32_t)pd.fs.s_imap_blocks * (MX_ZONE_SIZE * 8u);
+    pd.fs.zmap_bits = (uint32_t)pd.fs.s_zmap_blocks * (MX_ZONE_SIZE * 8u);
+    pd.fs.inode_tab_zone = (uint32_t)2 + pd.fs.s_imap_blocks + pd.fs.s_zmap_blocks;
+    return 0;
+}
+
+static NOINLINE uint8_t mnt_use(uint8_t idx)
+{
+    uint8_t u;
+    int r;
+
+    u = pd.mnt[idx];
+    if (!u && idx)
+        return E_NOTFOUND;
+    if (pd.cur == idx)
+        return 0;
+    if (mx_flush(&pd.fs) != MX_OK)
+        return E_IO;
+    (void)pd_cout(SP_VFS_UNIT, &u, 1);
+    r = mnt_attach();
+    if (r) {
+        pd.cur = 0xFF;
+        return r;
+    }
+    pd.cur = idx;
+    drop_lookup();
+    return 0;
+}
+
+/* Route an absolute path to its mount and make it fs-relative in place. */
+static NOINLINE uint8_t path_enter(char *p)
+{
+    unsigned skip, i;
+    int idx = mxm_find(p, &skip);
+    uint8_t e;
+
+    if (idx < 0)
+        return E_NOTFOUND;
+    e = mnt_use((uint8_t)idx);
+    if (e)
+        return e;
+    if (skip) {
+        for (i = 0; (p[i] = p[i + skip]) != 0; i++)
+            ;
+        if (!i) {
+            p[0] = '/';
+            p[1] = 0;
+        }
+    }
+    return 0;
+}
+
+
 /* The path at arg[off] into path1, looked up into ino/node. */
 static NOINLINE uint8_t find(uint8_t off)
 {
     uint8_t e = path_arg(off, path1), n;
     struct resolved_path *entry;
 
+    if (e)
+        return e;
+    e = path_enter(path1);
     if (e)
         return e;
     for (entry = resolved; entry < resolved + RC_SLOTS; entry++) {
@@ -471,13 +576,14 @@ static PD_ZP pd_fd_t *file;     /* the file arg[1] names (by_ref sets it) */
 
 static NOINLINE uint8_t by_ref(void)
 {
-    uint8_t ref;
+    uint8_t ref, e;
 
     ref = (uint8_t)(arg[1] - 1);
     if (ref >= PD_MAXFD || !pd.fd[ref].ino)
         return E_REFNUM;
     file = &pd.fd[ref];
-    return 0;
+    e = mnt_use(file->mnt);             /* the fd keeps its own mount */
+    return e;
 }
 
 /* by_ref() and its inode, and whether the caller may do `want` to it (not
@@ -535,6 +641,7 @@ static uint8_t do_open(void)
         return E_TOOMANY;
     f = &pd.fd[i];
     f->ino = ino;
+    f->mnt = pd.cur;
     f->pos = 0;
     f->flags = run ? PD_F_EXEC : 0;
     dircur.ino = 0;
@@ -671,8 +778,19 @@ static uint8_t do_close(uint8_t flush)
         if (!flush)
             f->ino = 0;
     }
-    if (!ref)                   /* all of them: a sync, bye, shutdown -- the volume is clean */
-        return errmap(mx_sync(&pd.fs));
+    if (!ref) {                 /* all of them: a sync, bye, shutdown -- every volume clean */
+        uint8_t m, se = 0;
+        for (m = 0; m < MXM_SLOTS; m++) {
+            if (!pd.mnt[m])
+                continue;
+            e = mnt_use(m);
+            if (!e)
+                e = errmap(mx_sync(&pd.fs));
+            if (e)
+                se = e;
+        }
+        return se;
+    }
     return written ? commit(MX_OK) : 0;
 }
 
@@ -740,7 +858,7 @@ static uint8_t do_destroy(void)
     if (ino == 1 || !(node.mode & 0200))
         return E_ACCESS;
     for (i = 0; i < PD_MAXFD; i++)
-        if (pd.fd[i].ino == ino)
+        if (pd.fd[i].ino == ino && pd.fd[i].mnt == pd.cur)
             return E_ACCESS;            /* ProDOS: file is open */
     return commit(mx_is_dir(&node) ? mx_rmdir(&pd.fs, path1)
                                    : mx_unlink(&pd.fs, path1));
@@ -824,16 +942,24 @@ static uint8_t do_online(void)
 
 static uint8_t do_set_prefix(void)
 {
-    uint8_t e = named(1, 1), n;
+    uint8_t e = named(1, 1), n = 0, k;
+    const char *mp;
 
     if (e)
         return e;
     if (!mx_is_dir(&node))
         return E_NOTDIR;
-    for (n = 0; path1[n]; n++) {
+    /* path1 is fs-relative after find(); the stored cwd is virtual again
+     * (mount point + the relative part, the root as it stands). */
+    mp = mxm_point(pd.cur);
+    if (mp[1]) {
+        for (k = 0; mp[k]; k++)
+            pd.prefix[n++] = mp[k];
+    }
+    for (k = 0; path1[k]; k++) {
         if (n >= PD_PATH_MAX - 1)
             return E_PATH;
-        pd.prefix[n] = path1[n];
+        pd.prefix[n++] = path1[k];
     }
     if (pd.prefix[n - 1] != '/')
         pd.prefix[n++] = '/';
@@ -899,12 +1025,12 @@ static uint8_t two_paths(void)
     if (arg[0] != 2)
         return E_PCOUNT;
     e = path_arg(1, path1);
-    return e;
+    return e ? e : path_enter(path1);
 }
 
 static NOINLINE uint8_t do_pair(uint8_t cmd)
 {
-    uint8_t e = two_paths();
+    uint8_t e = two_paths(), want = pd.cur;
 
     if (e)
         return e;
@@ -916,6 +1042,11 @@ static NOINLINE uint8_t do_pair(uint8_t cmd)
     e = path_arg(3, path2);
     if (e)
         return e;
+    e = path_enter(path2);          /* switches; must land on path1's mount */
+    if (e)
+        return e;
+    if (pd.cur != want)
+        return E_PARAM;             /* both paths must live on one mount */
     return commit(cmd == PD_LINK ? mx_link(&pd.fs, path1, path2)
                                  : mx_rename(&pd.fs, path1, path2));
 }
@@ -931,29 +1062,127 @@ static uint8_t do_statfs(void)
         return e;
     if (mx_statfs(&pd.fs, &s) != MX_OK)
         return E_IO;
+    /* A2-1391 (A2-1355 parity): reserved = the mounted-root identity,
+     * LE [root_slot, root_unit, 'S', 'P'], 0 while unknown. */
+    s.reserved = 0;
+    if (pd.slot >= 1 && pd.slot <= 7 && pd.mnt[0] >= 1 && pd.mnt[0] <= 8)
+        s.reserved = 0x50530000ul | ((uint32_t)pd.mnt[0] << 8) | pd.slot;
     return pd_cout(rd16(arg + 3), &s, PD_STATFS_LEN) ? E_PARAM : 0;
 }
 
 static uint8_t do_mount(void)
 {
     uint8_t i;
-    int r;
 
     if (pd_cin(arg, parms, 4))
         return E_PARAM;
-    r = mx_mount_rw(&pd.fs, pd.fs.read_blk512, pd.fs.write_blk512, pd.fs.ctx,
-                    rd24(arg));                 /* device blocks */
-    if (r != MX_OK)
-        return r == MX_EIO ? E_IO : E_NOTMINIX;
+    i = mnt_attach();
+    if (i)
+        return i;
     for (i = 0; i < PD_MAXFD; i++)
         pd.fd[i].ino = 0;
     pd.prefix[0] = '/';
     pd.prefix[1] = 0;
     pd.mounted = 1;
+    /* A2-1391: slot 0 is the root; the unit is the one the glue staged. */
+    pd.mnt[0] = unit_at();
+    pd.mnt[1] = pd.mnt[2] = 0;
+    pd.cur = 0;
     i = pd.fs.s_state == MINIX_VALID_FS;
     if (rw_mark_dirty(&pd.fs) != MX_OK)         /* clean again only at a sync */
         return E_IO;
     return i ? 0 : E_DIRTY;
+}
+
+/* -- the mount commands (A2-1391) ---------------------------------------
+ * The kernel forwards SYS_VROOT op 1/2/6 here; the parmlist is the 4-byte
+ * VROOT block {op, pointer, unit}. op 1 mounts `unit` at the directory the
+ * pointer names, op 2 unmounts that directory (or the unit when the pointer
+ * names none), op 6 copies the table back. */
+
+static uint8_t do_mmount(void)
+{
+    uint8_t e, unit;
+    unsigned skip;
+    int slot, r;
+
+    if (pd_cin(arg, parms, 4))
+        return E_PARAM;
+    if (arg[0] != 1)
+        return E_PARAM;
+    unit = arg[3];
+    if (unit < 1 || unit > 8)
+        return E_PARAM;
+    e = path_arg(1, path1);
+    if (e)
+        return e;
+    slot = mxm_find(path1, &skip);
+    if (slot <= 0 || path1[skip])
+        return E_PARAM;                 /* "/" or not a fixed point */
+    if (pd.mnt[slot] || mxm_unit_slot(pd.mnt, unit) >= 0)
+        return E_BUSY;
+    if (mx_flush(&pd.fs) != MX_OK)
+        return E_IO;
+    (void)pd_cout(SP_VFS_UNIT, &unit, 1);
+    r = mnt_attach();
+    if (r) {
+        pd.cur = 0xFF;                  /* the next use remounts the slot */
+        return r;
+    }
+    pd.mnt[slot] = unit;
+    pd.cur = (uint8_t)slot;
+    if (rw_mark_dirty(&pd.fs) != MX_OK)
+        return E_IO;
+    drop_lookup();
+    return 0;
+}
+
+static uint8_t do_umount(void)
+{
+    uint8_t e, i;
+    unsigned skip;
+    int slot;
+
+    if (pd_cin(arg, parms, 4))
+        return E_PARAM;
+    if (arg[0] != 2)
+        return E_PARAM;
+    e = path_arg(1, path1);
+    if (e)
+        return e;
+    slot = mxm_find(path1, &skip);
+    if (slot < 0 || (slot == 0 && path1[1]))
+        return E_NOTFOUND;              /* not a fixed point */
+    if (!slot)
+        return E_BUSY;                  /* root-umount guard */
+    if (path1[skip] || !pd.mnt[slot])
+        return E_NOTFOUND;
+    for (i = 0; i < PD_MAXFD; i++)
+        if (pd.fd[i].ino && pd.fd[i].mnt == (uint8_t)slot)
+            return E_BUSY;              /* a file is open on the mount */
+    e = mnt_use((uint8_t)slot);         /* flush it before it goes */
+    if (e)
+        return e;
+    if (mx_flush(&pd.fs) != MX_OK)
+        return E_IO;
+    pd.mnt[slot] = 0;
+    if (pd.cur == (uint8_t)slot) {
+        pd.cur = 0xFF;
+        e = mnt_use(0);                 /* back to the root */
+        if (e)
+            return e;
+    }
+    drop_lookup();
+    return 0;
+}
+
+static uint8_t do_mntlst(void)
+{
+    if (pd_cin(arg, parms, 4))
+        return E_PARAM;
+    if (arg[0] != 6)
+        return E_PARAM;
+    return pd_cout(rd16(arg + 1), pd.mnt, MXM_SLOTS) ? E_PARAM : 0;
 }
 
 void pd_init(mx_read_blk512_fn rfn, mx_write_blk512_fn wfn)
@@ -962,6 +1191,8 @@ void pd_init(mx_read_blk512_fn rfn, mx_write_blk512_fn wfn)
     pd.fs.write_blk512 = wfn;
     pd.fs.ctx = 0;
     pd.mounted = 0;
+    pd.cur = 0xFF;
+    pd.mnt[0] = pd.mnt[1] = pd.mnt[2] = 0;
     drop_lookup();
 }
 
@@ -1009,6 +1240,12 @@ uint8_t pd_call(uint8_t cmd, uint16_t list)
         drop_lookup();
     if (cmd == PD_MOUNT)
         return do_mount();
+    if (cmd == PD_MMOUNT || cmd == PD_UMOUNT || cmd == PD_MNTLST) {
+        if (!pd.mounted)
+            return E_IO;
+        return cmd == PD_MMOUNT ? do_mmount()
+             : cmd == PD_UMOUNT ? do_umount() : do_mntlst();
+    }
     if (cmd != 0xCA)                            /* all but READ may stamp */
         clock_now();
     if (cmd == 0x82 || cmd == 0xCC || cmd == 0xCD) {

@@ -12,8 +12,8 @@ ASSERT(__rc31 == 0x1f, "Inconsistent zero page map.")
 
 MEMORY {
     zp : ORIGIN = 0xa0, LENGTH = 0x5f   /* $A0-$FE: outside SmartPort's $60-$9F clobber zone (A2-1029) */
-    ram (rw) : ORIGIN = 0x0200, LENGTH = 0xb9d0   /* $0200-$BBCF */
-    abi (rw) : ORIGIN = 0xbbd0, LENGTH = 0x0030
+    ram (rw) : ORIGIN = 0x0200, LENGTH = 0xbb00   /* $0200-$BCFF */
+    abi (rw) : ORIGIN = 0xbd00, LENGTH = 0x0030
 }
 REGION_ALIAS("c_readonly", ram)
 REGION_ALIAS("c_writeable", ram)
@@ -27,12 +27,12 @@ SECTIONS {
     INCLUDE data.ld
     INCLUDE bss.ld
     INCLUDE noinit.ld
-    .bank59_zpsave 0xbbd0 (NOLOAD) : { KEEP(*(.bank59_zpsave)) } >abi
-    .bank59_mbox   0xbbf0 (NOLOAD) : { KEEP(*(.bank59_mbox)) } >abi
+    .bank59_zpsave 0xbd00 (NOLOAD) : { KEEP(*(.bank59_zpsave)) } >abi
+    .bank59_mbox   0xbd20 (NOLOAD) : { KEEP(*(.bank59_mbox)) } >abi
 }
 
 __bank59_end = ADDR(.noinit) + SIZEOF(.noinit);
-ASSERT(__bank59_end <= 0xbbd0, "bank-59 image overruns the fixed page at $BBD0")
+ASSERT(__bank59_end <= 0xbc8a, "bank-59 image overruns the reserved 118 B at $BC8A")
 __stack = 0xc000;
 ASSERT(ADDR(.bank59_p1tpl) == 0x0208, "page-1 template must sit at $0208")
 ASSERT(SIZEOF(.bank59_p1tpl) == 56, "page-1 template must be 56 bytes")

@@ -229,7 +229,11 @@ PYCODE
         truncate -s "$((16#$b58_end - 0x200))" b58.bin
         b59_flags=(-DA2_TMPFS=1 tmpfs-upcall.o)
     fi
+    # A2-1391: the mount table's remount path needs the room; the VFS zone
+    # cache drops 3 -> 2 slots (one 1 KiB slot) in the direct bank only.
+    # The Minix core host tests and the shared VFS builds keep 3.
     "$L/mos-common-clang" -mcpu=mos65c02 -Oz -flto -nostartfiles -I "$V" "${b59_flags[@]}" \
+        -DMX_CACHE_SLOTS=2 \
         -I "$ROOT/os/maux/direct" -I "$O" -T "$ROOT/os/maux/direct/b59.ld" -L "$V" \
         -Wl,--gc-sections -Wl,-Map=b59.map -o b59.bin \
         "$ROOT/os/maux/direct/b59_direct.c" "$ROOT/os/maux/direct/pdos.c" \
@@ -237,7 +241,7 @@ PYCODE
         -Wl,--start-group -lc -Wl,--end-group -linit-stack
     if [ -n "$TMPFS" ]; then
         read -r noinit_addr noinit_size < <(awk '$5 == ".noinit" {print $1, $3}' b59.map)
-        test "$((0xbbd0 - 16#$noinit_addr - 16#$noinit_size))" -ge 118 ||
+        test "$((0xbd00 - 16#$noinit_addr - 16#$noinit_size))" -ge 118 ||
             { echo "Bank 59 requires 118 bytes below the fixed page" >&2; exit 1; }
     fi
 )

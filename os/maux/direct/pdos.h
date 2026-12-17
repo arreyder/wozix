@@ -20,11 +20,19 @@
 
 #include <stdint.h>
 #include "minix_rw.h"
+#include "mount_core.h"
 
 #define PD_MAXFD 8
 #define PD_PATH_MAX 64          /* ProDOS pathname length */
 
 #define PD_MOUNT 0xF0           /* private: parms = u32 device blocks */
+/* A2-1391: the SYS_VROOT MOUNT/UMOUNT/MNTROW calls the kernel forwards to
+ * the Bank-59 mount table. The parmlist is the 4-byte SYS_VROOT block
+ * {op, path/out pointer(2), unit/arg} -- op 1 mounts, op 2 unmounts, op 6
+ * copies the table (MXM_SLOTS * sizeof(mxmnt_t) bytes) to the pointer. */
+#define PD_MMOUNT 0xF1
+#define PD_UMOUNT 0xF2
+#define PD_MNTLST 0xF3
 /* private: the kernel's SETATTR syscall (octal chmod, chown): parms = count 6,
  * path, mask (1 mode, 2 uid, 4 gid, 8 mtime), mode, uid, gid, mtime (u32) */
 #define PD_SETATTR 0xD8
@@ -33,7 +41,8 @@
  * inodes as u32, block size, state as u16, first data zone u32) */
 #define PD_LINK    0xDA
 #define PD_STATFS  0xDB
-#define PD_STATFS_LEN 24
+#define PD_STATFS_LEN 28        /* mx_statfs_t (A2-726); 24 before A2-1391,
+                                 * which dropped the reserved root identity */
 /* PD_SETATTR with this as its whole mask is not a file: it sets the clock to
  * mtime (root only; the path is not looked at), the kernel passing it on as it
  * does any other. PD_MOUNT answers E_DIRTY (0xDD) when the volume was not
@@ -47,12 +56,15 @@ typedef struct {
     uint16_t nfiles;            /* directories: entries */
     uint32_t pos;
     uint8_t flags;              /* PD_F_* */
+    uint8_t mnt;                /* which mount table slot the inode is on */
 } pd_fd_t;
 
 typedef struct {
     mx_fs_t fs;
     uint8_t mounted;
     uint8_t slot;               /* boot slot, for ON_LINE */
+    uint8_t cur;                /* table slot pd.fs holds now (0xFF = none) */
+    uint8_t mnt[MXM_SLOTS];     /* units: 0 root, 1 /mnt, 2 /home; 0 = off */
     pd_fd_t fd[PD_MAXFD];
     char prefix[PD_PATH_MAX + 2];       /* "/.../", always ends in '/' */
 } pd_t;

@@ -11,9 +11,24 @@
 static uint8_t mainm[0x10000];
 static uint8_t *img;
 static long img_len;
+static uint8_t *img2;                 /* the second volume (mount tests) */
+static long img2_len;
 static int checks, failed;
 static unsigned block_reads;
 static uint32_t fail_read_block = UINT32_MAX;
+
+/* A2-1391: the unit the VFS last published (vfsp1.up_args reads $12FC). The
+ * block callbacks route it: 1 = the root image, 2..4 = the second image. */
+#define TEST_SP_UNIT 0x12FC
+static uint8_t *unit_img(void)
+{
+    uint8_t u = mainm[TEST_SP_UNIT];
+    if (u == 0 || u == 1)
+        return img;
+    if (img2 && u >= 2 && u <= 4)
+        return img2;
+    return NULL;
+}
 
 #define CHECK(c, ...) do { checks++; if (!(c)) { failed++; \
     printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); \
@@ -21,11 +36,13 @@ static uint32_t fail_read_block = UINT32_MAX;
 
 static int rd(void *ctx, uint32_t blk, uint8_t *buf)
 {
+    uint8_t *im = unit_img();
+    long len = im == img2 ? img2_len : img_len;
     (void)ctx;
-    if (blk == fail_read_block || (long)(blk + 1) * 512 > img_len)
+    if (!im || blk == fail_read_block || (long)(blk + 1) * 512 > len)
         return -5;
     block_reads++;
-    memcpy(buf, img + blk * 512, 512);
+    memcpy(buf, im + blk * 512, 512);
     return 0;
 }
 
@@ -33,14 +50,18 @@ static int boot_writes;
 
 static int wr(void *ctx, uint32_t blk, const uint8_t *buf)
 {
+    uint8_t *im = unit_img();
+    long len = im == img2 ? img2_len : img_len;
     (void)ctx;
+    if (!im)
+        return -5;
     if (blk < 2) {
         boot_writes++;
         return 0;                   /* count them, keep the pattern */
     }
-    if ((long)(blk + 1) * 512 > img_len)
+    if ((long)(blk + 1) * 512 > len)
         return -5;
-    memcpy(img + blk * 512, buf, 512);
+    memcpy(im + blk * 512, buf, 512);
     return 0;
 }
 
@@ -711,6 +732,102 @@ static void check_state(void)
     CHECK(byref(0xCC, 1, 0) == 0 && sb_state() == 1, "and clean at the end (the fsck below wants it)");
 }
 
+/* -- A2-1391: the mount table, through the private MLI calls ------------ */
+
+static uint8_t mnt_op(uint8_t op, const char *path, uint8_t unit)
+{
+    mainm[PARMS] = op;
+    p16(PARMS + 1, PATH1);
+    pstr(PATH1, path);
+    mainm[PARMS + 3] = unit;
+    return pd_call(op == 1 ? PD_MMOUNT : PD_UMOUNT, PARMS);
+}
+
+static uint8_t mnt_list(void)
+{
+    memset(mainm + PARMS, 0, 4);
+    mainm[PARMS] = 6;
+    p16(PARMS + 1, BUF);
+    return pd_call(PD_MNTLST, PARMS);
+}
+
+static void check_mounts(void)
+{
+    uint16_t done;
+    uint32_t res;
+    int ref, ref2;
+
+    mli_path(0xC6, 1, "/");                    /* a known cwd */
+    CHECK(mnt_list() == 0, "PD_MNTLST works");
+    CHECK(mainm[BUF] == 1 && !mainm[BUF + 1] && !mainm[BUF + 2],
+          "root unit 1, /mnt and /home off");
+
+    mainm[PARMS] = 2;
+    p16(PARMS + 1, PATH1);
+    pstr(PATH1, "/");
+    p16(PARMS + 3, BUF);
+    CHECK(pd_call(0xDB, PARMS) == 0, "statfs /");
+    res = (uint32_t)mainm[BUF + 24] | (uint32_t)mainm[BUF + 25] << 8 |
+          (uint32_t)mainm[BUF + 26] << 16 | (uint32_t)mainm[BUF + 27] << 24;
+    CHECK(res == 0x50530107u, "statfs reserved = slot 7 unit 1 'SP' (%08lx)",
+          (unsigned long)res);
+
+    CHECK(mnt_op(1, "/mnt", 2) == 0, "mount unit 2 at /mnt");
+    CHECK(mnt_list() == 0 && mainm[BUF] == 1 && mainm[BUF + 1] == 2,
+          "the table shows root 1 and /mnt 2");
+    ref = op("/mnt/b.txt");
+    CHECK(ref >= 1, "open /mnt/b.txt: %d", ref);
+    CHECK(io(0xCA, ref, BUF, 13, &done) == 0 && done == 13 &&
+          !memcmp(mainm + BUF, "second volume", 13), "read the second volume");
+    ref2 = op("/etc/motd");
+    CHECK(ref2 >= 1, "open the root while /mnt is mounted");
+    {
+        uint32_t back = 0;
+        CHECK(mark(0xCE, ref, &back) == 0, "rewind the mounted fd");
+    }
+    CHECK(io(0xCA, ref, BUF, 6, &done) == 0 && !memcmp(mainm + BUF, "second", 6),
+          "the mounted fd reads its own volume after a switch");
+    CHECK(io(0xCA, ref2, BUF, 5, &done) == 0 && !memcmp(mainm + BUF, "hello", 5),
+          "the root fd reads the root after a switch");
+    CHECK(byref(0xCC, 1, ref) == 0 && byref(0xCC, 1, ref2) == 0, "both close");
+
+    CHECK(mnt_op(2, "/mnt", 0) == 0, "umount /mnt");
+    CHECK(mnt_list() == 0 && !mainm[BUF + 1], "the /mnt slot is clear");
+    CHECK(op("/mnt/b.txt") == -0x46, "/mnt is the root's again");
+
+    CHECK(mnt_op(2, "/", 0) == 0x50, "root-umount guard (EBUSY)");
+    CHECK(mnt_op(2, "/nope", 0) == 0x46, "umount of a non-point (ENOENT)");
+    CHECK(mnt_op(2, "/mnt", 0) == 0x46, "umount of an unmounted point (ENOENT)");
+    CHECK(mnt_op(1, "/mnt", 0) == 0x53, "unit 0 refused (EINVAL)");
+    CHECK(mnt_op(1, "/mnt", 9) == 0x53, "unit 9 refused (EINVAL)");
+    CHECK(mnt_op(1, "/var", 2) == 0x53, "a non-point is refused (EINVAL)");
+    CHECK(mnt_op(1, "/mnt/x", 2) == 0x53, "a nested path is refused (EINVAL)");
+
+    CHECK(mnt_op(1, "/mnt", 2) == 0, "mount unit 2 again");
+    CHECK(mnt_op(1, "/mnt", 3) == 0x50, "the point twice (EBUSY)");
+    CHECK(mnt_op(1, "/home", 2) == 0x50, "the unit twice (EBUSY)");
+    ref = op("/mnt/b.txt");
+    CHECK(mnt_op(2, "/mnt", 0) == 0x50, "umount with a file open (EBUSY)");
+    byref(0xCC, 1, ref);
+    CHECK(mnt_op(2, "/mnt", 0) == 0, "umount after the close");
+
+    CHECK(mnt_op(1, "/home", 5) == 0x27, "unit 5 has no volume (E_IO)");
+    CHECK(mnt_list() == 0 && !mainm[BUF + 2], "no /home entry after the failure");
+    ref = op("/etc/motd");
+    CHECK(ref >= 1, "the root still works after the failed mount");
+    byref(0xCC, 1, ref);
+
+    CHECK(mnt_op(1, "/mnt", 2) == 0, "mount 2 /mnt");
+    CHECK(mnt_op(1, "/home", 3) == 0, "mount 3 /home");
+    CHECK(mnt_list() == 0 && mainm[BUF + 1] == 2 && mainm[BUF + 2] == 3,
+          "both additional mounts listed");
+    CHECK(mnt_op(1, "/mnt", 4) == 0x50, "the table is full (EBUSY)");
+    CHECK(mnt_op(2, "/mnt", 0) == 0 && mnt_op(2, "/home", 0) == 0,
+          "both unmounted");
+    CHECK(mnt_list() == 0 && !mainm[BUF + 1] && !mainm[BUF + 2],
+          "only the root remains");
+}
+
 int main(int argc, char **argv)
 {
     char names[4096];
@@ -718,9 +835,10 @@ int main(int argc, char **argv)
     uint32_t v;
     int ref, ref2, n, blocks, i;
     FILE *f;
+    int do_mounts = 0;
 
-    if (argc < 2 || argc > 3 || !(f = fopen(argv[1], "rb"))) {
-        fprintf(stderr, "usage: pdos_test IMAGE\n");
+    if (argc < 2 || argc > 4 || !(f = fopen(argv[1], "rb"))) {
+        fprintf(stderr, "usage: pdos_test IMAGE [count | mount IMAGE2]\n");
         return 2;
     }
     fseek(f, 0, SEEK_END);
@@ -731,13 +849,26 @@ int main(int argc, char **argv)
         return 2;
     fclose(f);
     memset(img, 0xA5, 1024);        /* a boot block: stage 1 lives there */
+    if (argc == 4) {
+        if (strcmp(argv[2], "mount") || !(f = fopen(argv[3], "rb")))
+            return 2;
+        fseek(f, 0, SEEK_END);
+        img2_len = ftell(f);
+        rewind(f);
+        img2 = malloc((size_t)img2_len);
+        if (fread(img2, 1, (size_t)img2_len, f) != (size_t)img2_len)
+            return 2;
+        fclose(f);
+        memset(img2, 0xA5, 1024);
+        do_mounts = 1;
+    }
 
     pd_init(rd, wr);
     pd.slot = 7;
+    mainm[TEST_SP_UNIT] = 1;        /* the glue stages the boot unit */
     CHECK(gfi("/") == 0x27, "a call before the mount");
     memset(mainm + PARMS, 0, 4);
     CHECK(pd_call(PD_MOUNT, PARMS) == 0, "mount");
-
     check_counts();
     if (argc == 3)                  /* only that, on another geometry */
         return failed ? 1 : 0;
@@ -943,11 +1074,16 @@ int main(int argc, char **argv)
     pstr(PATH1, "/tmp");
     memset(mainm + BUF, 0xEE, 32);
     CHECK(pd_call(PD_STATFS, PARMS) == 0, "STATFS");
+    /* A2-1391: the wire grew to the full 28-byte mx_statfs_t, so the
+     * reserved word now carries the mounted-root identity (A2-1355). */
     CHECK((g16(BUF) | (uint32_t)g16(BUF + 2) << 16) == 4096 &&
           (g16(BUF + 4) | (uint32_t)g16(BUF + 6) << 16) < 4096 &&
           g16(BUF + 8) == 256 && g16(BUF + 16) == 1024 &&
-          mainm[BUF + 24] == 0xEE, "statfs block: %u blocks, %u free, %u B",
-          g16(BUF), g16(BUF + 4), g16(BUF + 16));
+          mainm[BUF + 24] == 7 && mainm[BUF + 25] == 1 &&
+          mainm[BUF + 26] == 'S' && mainm[BUF + 27] == 'P',
+          "statfs block: %u blocks, %u free, %u B, root %u/%u",
+          g16(BUF), g16(BUF + 4), g16(BUF + 16),
+          mainm[BUF + 24], mainm[BUF + 25]);
     pstr(PATH1, "/nope");
     CHECK(pd_call(PD_STATFS, PARMS) == 0x46, "STATFS of a missing path");
 
@@ -1032,6 +1168,8 @@ int main(int argc, char **argv)
     who(0);
     check_clock();
     check_state();
+    if (do_mounts)
+        check_mounts();
     CHECK(!boot_writes, "the boot block was written %d times", boot_writes);
 
     f = fopen(argv[1], "wb");
