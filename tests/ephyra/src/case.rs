@@ -22834,3 +22834,119 @@ pub fn per_shrink_candidates(c: &PerCase) -> Vec<PerCase> {
     });
     v
 }
+
+/// Upper bound on inputs per `MspCase` (ROCK-110).
+pub const MSP_MAX_INPUTS: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MspInput { pub kind: u8, pub p0: u32, pub p1: u32, pub p2: u32, pub p3: u32, pub p4: u32, pub p5: u32, pub p6: u32, pub p7: u32 }
+impl MspInput { fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32, p4: u32, p5: u32, p6: u32, p7: u32) -> Self { Self { kind, p0, p1, p2, p3, p4, p5, p6, p7 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MspCase { pub inputs: Vec<MspInput> }
+impl MspCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > MSP_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            if i.kind > 2 || [i.p1,i.p2,i.p3,i.p4,i.p5,i.p6,i.p7].iter().any(|v| *v != 0) { return false; }
+            let max = match i.kind { 0 => 5, 1 => 5, _ => 3 };
+            if i.p0 > max { return false; }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + (i.p0 > 0) as u64 + i.p0 as u64).sum::<u64>() }
+}
+pub fn msp_witness_inputs() -> Vec<MspInput> {
+    let mut v = Vec::new();
+    for k in 0..3u8 { let max = if k < 2 { 5 } else { 3 }; for p0 in 0..=max { v.push(MspInput::new(k, p0, 0,0,0,0,0,0,0)); } }
+    v
+}
+fn msp_input(g: &mut Source) -> MspInput {
+    let k = g.int(0u32..3) as u8; let max = if k < 2 { 5 } else { 3 };
+    MspInput::new(k, g.int(0u32..=max), 0,0,0,0,0,0,0)
+}
+fn gen_msp(g: &mut Source) -> MspCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = msp_witness_inputs(); } else {
+        let n = g.int(1u32..=MSP_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(msp_input(g)); }
+    }
+    inputs.truncate(MSP_MAX_INPUTS);
+    let c = MspCase { inputs };
+    if c.in_support() { c } else { MspCase { inputs: msp_witness_inputs() } }
+}
+fn shrink_msp(c: &MspCase, visitor: &mut dyn FnMut(MspCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: MspCase, visitor: &mut dyn FnMut(MspCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_msp(c: &MspCase, g: &mut Source) -> MspCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = msp_input(g); }
+    else if m.inputs.len() < MSP_MAX_INPUTS { m.inputs.push(msp_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn msp_gen() -> impl ephyra::Gen<Value = MspCase> { gen_msp.with_shrink(shrink_msp).with_mutate(mutate_msp).boxed() }
+pub fn msp_shrink_candidates(c: &MspCase) -> Vec<MspCase> { let mut v = Vec::new(); let _ = shrink_msp(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+/// Upper bound on inputs per `AmxCase` (ROCK-111).
+pub const AMX_MAX_INPUTS: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AmxInput { pub kind: u8, pub p0: u32, pub p1: u32, pub p2: u32, pub p3: u32, pub p4: u32, pub p5: u32, pub p6: u32, pub p7: u32 }
+impl AmxInput { fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32, p4: u32, p5: u32, p6: u32, p7: u32) -> Self { Self { kind, p0, p1, p2, p3, p4, p5, p6, p7 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AmxCase { pub inputs: Vec<AmxInput> }
+impl AmxCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > AMX_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            if i.kind > 2 || [i.p1,i.p2,i.p3,i.p4,i.p5,i.p6,i.p7].iter().any(|v| *v != 0) { return false; }
+            let max = match i.kind { 0 => 5, 1 => 5, _ => 3 };
+            if i.p0 > max { return false; }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + (i.p0 > 0) as u64 + i.p0 as u64).sum::<u64>() }
+}
+pub fn amx_witness_inputs() -> Vec<AmxInput> {
+    let mut v = Vec::new();
+    for k in 0..3u8 { let max = if k < 2 { 5 } else { 3 }; for p0 in 0..=max { v.push(AmxInput::new(k, p0, 0,0,0,0,0,0,0)); } }
+    v
+}
+fn amx_input(g: &mut Source) -> AmxInput {
+    let k = g.int(0u32..3) as u8; let max = if k < 2 { 5 } else { 3 };
+    AmxInput::new(k, g.int(0u32..=max), 0,0,0,0,0,0,0)
+}
+fn gen_amx(g: &mut Source) -> AmxCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = amx_witness_inputs(); } else {
+        let n = g.int(1u32..=AMX_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(amx_input(g)); }
+    }
+    inputs.truncate(AMX_MAX_INPUTS);
+    let c = AmxCase { inputs };
+    if c.in_support() { c } else { AmxCase { inputs: amx_witness_inputs() } }
+}
+fn shrink_amx(c: &AmxCase, visitor: &mut dyn FnMut(AmxCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: AmxCase, visitor: &mut dyn FnMut(AmxCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_amx(c: &AmxCase, g: &mut Source) -> AmxCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = amx_input(g); }
+    else if m.inputs.len() < AMX_MAX_INPUTS { m.inputs.push(amx_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn amx_gen() -> impl ephyra::Gen<Value = AmxCase> { gen_amx.with_shrink(shrink_amx).with_mutate(mutate_amx).boxed() }
+pub fn amx_shrink_candidates(c: &AmxCase) -> Vec<AmxCase> { let mut v = Vec::new(); let _ = shrink_amx(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }

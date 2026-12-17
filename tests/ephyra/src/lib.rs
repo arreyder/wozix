@@ -56,6 +56,8 @@ pub mod inetd_multisession_pty_audit;
 pub mod bulkio_page_bound;
 pub mod msh_fork_lc_reload;
 pub mod pty_exclusivity_reaccept;
+pub mod mshwrap_poll_clamp;
+pub mod a2mux_core_state;
 pub mod ramworks;
 pub mod runlevel;
 pub mod sched;

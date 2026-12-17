@@ -2302,3 +2302,28 @@ spellings. All 82 slices pass `campaign --smoke` with the switch on.
   with a structured per-mutant audit log, clean witness first.
   This task also migrated `inetd_telnet_text`, `ksock_udp_reply`
   and `inetd_conf_parse` to `pin_tree` git-object fallback.
+
+## A2-1555 slices (`mshwrap_poll_16bit_clamp_contract` ROCK-110, `a2mux_core_state_contract` ROCK-111)
+
+- **`mshwrap_poll_16bit_clamp_contract` (`src/mshwrap_poll_clamp.rs`)**:
+  pins A2-1553 (`69684de2`) via `pin_tree` git-object fallback
+  (`apps/maux/crtidle_core.h`, `apps/maux/mshwrap.c`,
+  `apps/maux/crtidle_host_test.c`, `scripts/check-65c02-code.py`).
+  A Rust model of `ci_poll_ms()` over parameters parsed from the
+  pinned core (30000 ms clamp, 60 Hz tick, `-1` disabled sentinel,
+  tick comparison before multiply, wrap-safe tick subtraction)
+  across production defaults 300/600/3600 s, the 30 s clamp
+  boundary, due-at-deadline and cross-wrap scenarios, plus
+  mshwrap callsite / host-proof / checker-guard probes. 10
+  mutations, all killed behaviourally (0 build-error, 0
+  struct-only kills), clean witness first.
+- **`a2mux_core_state_contract` (`src/a2mux_core_state.rs`)**:
+  pins A2-1550 (`df1554f0`) via `pin_tree` git-object fallback
+  (`apps/maux/a2mux_core.h`, `apps/maux/a2mux.c`,
+  `apps/maux/a2mux_host_test.c`). A Rust model of the core state
+  machine over parameters parsed from the pinned sources
+  (max-4 windows, `^A` prefix arm/literal/switch range, close
+  reseat and step wrap, 256 B ring dropping newest when full,
+  first-free slot allocation, spawn guard, `TERM=vt100`).
+  10 mutations, all killed behaviourally (0 build-error, 0
+  struct-only kills), clean witness first.
