@@ -7,6 +7,8 @@ the campaign never writes a tracked file) and this script gates it:
 * schema is `a2-ephyra-campaign-v1`,
 * no slice name is duplicated (A2-1518: a duplicated ROCK slice
   name otherwise passes the required-set gate silently),
+* the slice set matches REQUIRED_SLICES exactly (A2-1520: extra
+  or unlisted slices are rejected by name, not just missing ones),
 * every slice ran at least one case and the campaign is all-green
   (`failed == 0` for every slice),
 * the pins the CI depends on are present (`dut_pin`, `dut_sha`,
@@ -58,7 +60,7 @@ REQUIRED_SLICES = ("copy", "bank1", "b1c", "kstat", "diff", "proc", "vfs",
                      "inetd_conf_parse", "cb_pool_geom", "rc_conf_parse",
                      "httpd_core_parse", "telnet_iac_proto", "pwdb_pwhash",
                      "spflash_core", "inetd_telnet_text", "bye_unit_handoff", "idle_t1_rearm", "a2bench_boot", "bye_root_handoff", "ssc_hold_tx_dirty", "a2benchctl_wire", "a2boot_auto_select", "ksock_udp_reply", "ksock_udp_mailbox", "a2boot_c010_uname", "msh_line_edit", "userdb_core", "spflash_direct_root", "a2bench_by_handoff", "a2boot_c010_release", "bye_unit_chainboot", "spflash_kernel_root", "cogsbench_math_framing", "cogsctl_framing", "cogs_timesync_rtc", "a2hud_progress", "cogs_drv_fifo", "lsslot_hw_ids", "maux_resolve_route", "cogs_async_fetch", "cogs_offload_callers", "pty_a2xterm_poll", "cogs_aq_once_lease", "cogs_hash_pkg_manifest", "ls_shellsort_readdir", "cogs_resolve_fallthrough", "cogs_phasec_stepb_contract", "bench_cmd_audit_contract", "vfs_mount_fallback", "verbose_boot_rc_conf", "a2xterm_mock_x11_spans", "ansi_color_remote", "top_coproc_panel", "wozix_ssh_bridge", "crtblank_screensaver", "lsslot_cleanroom_sigs", "crtblank_color_gate", "a2xterm_sgr_lc_overlay",
-                     "dead_code_trampolines", "rc3_p0_fixes", "crt_auto_blank_contract", "cogs_xport_lifetime_contract", "oft_tag_ksock_pty_contract", "cogs_xport_lifetime_harness_contract")
+                     "dead_code_trampolines", "rc3_p0_fixes", "crt_auto_blank_contract", "cogs_xport_lifetime_contract", "oft_tag_ksock_pty_contract", "cogs_xport_lifetime_harness_contract", "crt_auto_blank_wake_contract")
 
 
 def check(path):
@@ -76,6 +78,9 @@ def check(path):
     seen = Counter(s.get("slice") for s in slices)
     for dup_name in sorted(n for n, c in seen.items() if c > 1):
         errors.append("duplicate slice: %s (x%d)" % (dup_name, seen[dup_name]))
+    required_set = set(REQUIRED_SLICES)
+    for extra_name in sorted(set(s.get("slice") for s in slices) - required_set):
+        errors.append("unlisted slice: %s (not in REQUIRED_SLICES)" % extra_name)
 
     for required in REQUIRED_SLICES:
         if required not in {s.get("slice") for s in slices}:
@@ -188,16 +193,20 @@ def _synthetic_manifest():
 
 
 def self_test():
-    """A2-1518: a valid full manifest passes; a duplicated slice name
-    is rejected with the duplicate named. Deterministic, no campaign."""
+    """A2-1518/A2-1520: a valid full manifest passes; a duplicated slice
+    name and an unlisted/extra slice are each rejected by name.
+    Deterministic, no campaign."""
     valid = _synthetic_manifest()
     dup = copy.deepcopy(valid)
     dup["slices"].append(dict(dup["slices"][0]))
     dup_name = dup["slices"][0]["slice"]
+    extra = copy.deepcopy(valid)
+    extra["slices"].append({"slice": "bogus_unlisted_slice", "cases_run": 1, "failed": 0})
     failures = []
     with tempfile.TemporaryDirectory() as td:
         for label, manifest, expect_ok in (("valid", valid, True),
-                                           ("duplicate", dup, False)):
+                                           ("duplicate", dup, False),
+                                           ("unlisted", extra, False)):
             path = Path(td) / ("%s.json" % label)
             path.write_text(json.dumps(manifest), encoding="utf-8")
             buf = io.StringIO()
@@ -206,16 +215,21 @@ def self_test():
             out = buf.getvalue()
             if expect_ok and (rc != 0 or "PASS" not in out):
                 failures.append("valid %d-slice manifest rejected: %s" % (len(REQUIRED_SLICES), out.strip()))
-            if not expect_ok:
+            if not expect_ok and label == "duplicate":
                 if rc == 0:
                     failures.append("duplicate slice %s was accepted" % dup_name)
                 if "duplicate slice: %s" % dup_name not in out:
                     failures.append("duplicate diagnostic missing %s: %s" % (dup_name, out.strip()))
+            if not expect_ok and label == "unlisted":
+                if rc == 0:
+                    failures.append("unlisted slice bogus_unlisted_slice was accepted")
+                if "unlisted slice: bogus_unlisted_slice" not in out:
+                    failures.append("unlisted diagnostic missing: %s" % out.strip())
     if failures:
         for f in failures:
             print("check-campaign-manifest: self-test FAIL %s" % f)
         return 1
-    print("check-campaign-manifest: self-test PASS (valid %d-slice manifest accepted; duplicate %s rejected)"
+    print("check-campaign-manifest: self-test PASS (valid %d-slice manifest accepted; duplicate %s rejected; unlisted slice rejected)"
           % (len(REQUIRED_SLICES), dup_name))
     return 0
 

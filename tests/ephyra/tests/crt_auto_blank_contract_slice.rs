@@ -8,8 +8,8 @@
 
 use a2_ephyra_adapter::case::{CabCase, CabInput, cab_gen};
 use a2_ephyra_adapter::crt_auto_blank::{
-    CAB_MUTATIONS, CabMut, CabMutantAudit, cab_mutation_audit, cab_pins, cab_tree,
-    cab_witness_case, run_cab, write_audit_json,
+    CAB_MUTATIONS, CabMut, CabMutantAudit, cab_audit_line, cab_mutation_audit, cab_pins,
+    cab_tree, cab_witness_case, run_cab, write_audit_json,
 };
 use ephyra::{Config, check, check_mutator, check_shrinker};
 use std::time::Duration;
@@ -50,6 +50,7 @@ fn mutations_all_killed_with_audit_log() {
     assert_eq!(audit.len(), CAB_MUTATIONS.len(), "one audit row per mutant");
     assert!(audit.len() >= 8, "need >=8 targeted mutants");
     for a in &audit {
+        eprintln!("{}", cab_audit_line(a));
         assert!(a.killed, "mutation {} survived ({})", a.mutant, a.killed_by);
         assert!(!a.killed_by.is_empty(), "{}: kill reason required", a.mutant);
     }

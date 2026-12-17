@@ -182,7 +182,7 @@ impl CabMut {
             CabMut::CabRcConfDefault => "CabRcConfDefault",
         }
     }
-    fn family(self) -> &'static str {
+    pub fn family(self) -> &'static str {
         match self {
             CabMut::Clean => "clean",
             CabMut::CabParseDefault | CabMut::CabParseClamp => "parse",
@@ -727,6 +727,21 @@ pub fn cab_mutation_audit() -> Vec<CabMutantAudit> {
         }
         v
     }).clone()
+}
+
+fn cab_sig_kind(killed_by: &str) -> String {
+    if killed_by == "survived" {
+        "survived".to_string()
+    } else if killed_by.starts_with("build-error:") {
+        "build-error".to_string()
+    } else {
+        killed_by.split(':').nth(1).unwrap_or("fail").to_string()
+    }
+}
+
+/// One structured audit line (A2-1520): `cab: mutation <tag> killed=<bool> sig=<kind>`.
+pub fn cab_audit_line(a: &CabMutantAudit) -> String {
+    format!("cab: mutation {} killed={} sig={}", a.mutant, a.killed, cab_sig_kind(&a.killed_by))
 }
 
 /// Audit JSON must not use the reserved `a2-ephyra-` /tmp prefix.
