@@ -72,4 +72,5 @@ pub mod spflash_direct_root;
 pub mod userdb_core;
 pub mod a2boot_c010_release;
 pub mod a2bench_by_handoff;
+pub mod spflash_kernel_root;
 pub mod bye_unit_chainboot;

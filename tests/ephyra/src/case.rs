@@ -13628,3 +13628,154 @@ fn mutate_buc(c: &BucCase, g: &mut Source) -> BucCase {
 pub fn buc_gen() -> impl ephyra::Gen<Value = BucCase> {
     gen_buc.with_shrink(shrink_buc).with_mutate(mutate_buc).boxed()
 }
+
+pub const SKR_MAX_INPUTS: usize = 12;
+
+/// One spflash_kernel_root scenario. `kind` selects:
+///   0 decode a reserved-word table entry (a 0..=23)
+///   1 kernel stamp encode (a slot-table idx 0..=4, b unit-table idx 0..=4)
+///   2 kernel-stamp precedence scenario (a 0..=7)
+///   3 root-guard (a target 0..=9, b root+1 0..=9 where 0 means root -1)
+///   4 stamp+decode round-trip (a slot-table idx, b unit-table idx)
+///   5 decode with NULL out-params (a reserved-table idx)
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkrInput {
+    pub kind: u8,
+    pub a: u8,
+    pub b: u8,
+    pub c: u8,
+    pub d: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkrCase {
+    pub inputs: Vec<SkrInput>,
+}
+
+impl SkrCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= SKR_MAX_INPUTS
+            && self.inputs.iter().all(|i| {
+                match i.kind {
+                    0 | 5 => i.a <= 23 && i.b == 0 && i.c == 0 && i.d == 0,
+                    1 | 4 => i.a <= 4 && i.b <= 4 && i.c == 0 && i.d == 0,
+                    2 => i.a <= 7 && i.b == 0 && i.c == 0 && i.d == 0,
+                    3 => i.a <= 9 && i.b <= 9 && i.c == 0 && i.d == 0,
+                    _ => false,
+                }
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 5
+    }
+}
+
+fn skr_input(g: &mut Source) -> SkrInput {
+    let kind = g.int(0u8..=5);
+    let (a, b) = match kind {
+        0 | 5 => (g.int(0u8..=23), 0),
+        1 | 4 => (g.int(0u8..=4), g.int(0u8..=4)),
+        2 => (g.int(0u8..=7), 0),
+        _ => (g.int(0u8..=9), g.int(0u8..=9)),
+    };
+    SkrInput { kind, a, b, c: 0, d: 0 }
+}
+
+pub fn skr_witness_inputs_pub() -> Vec<SkrInput> {
+    let raw: [(u8, u8, u8, u8, u8); 12] = [
+        (0, 0, 0, 0, 0),
+        (0, 4, 0, 0, 0),
+        (0, 5, 0, 0, 0),
+        (0, 6, 0, 0, 0),
+        (0, 7, 0, 0, 0),
+        (0, 8, 0, 0, 0),
+        (0, 9, 0, 0, 0),
+        (0, 10, 0, 0, 0),
+        (1, 2, 2, 0, 0),
+        (1, 4, 2, 0, 0),
+        (1, 2, 4, 0, 0),
+        (2, 0, 0, 0, 0),
+    ];
+    raw.iter().map(|&(kind, a, b, c, d)| SkrInput { kind, a, b, c, d }).collect()
+}
+
+fn gen_skr(g: &mut Source) -> SkrCase {
+    let mut inputs: Vec<SkrInput> = Vec::new();
+    match g.int(0u32..5) {
+        0 => inputs = skr_witness_inputs_pub(),
+        1 => {
+            for (kind, a, b) in [(0u8, 0u8, 0u8), (0, 4, 0), (0, 7, 0), (1, 2, 2), (2, 0, 0), (2, 2, 0), (3, 4, 5), (4, 2, 2)] {
+                inputs.push(SkrInput { kind, a, b, c: 0, d: 0 });
+            }
+        }
+        2 => {
+            inputs = vec![
+                SkrInput { kind: 0, a: 2, b: 0, c: 0, d: 0 },
+                SkrInput { kind: 0, a: 16, b: 0, c: 0, d: 0 },
+                SkrInput { kind: 1, a: 2, b: 4, c: 0, d: 0 },
+                SkrInput { kind: 2, a: 4, b: 0, c: 0, d: 0 },
+                SkrInput { kind: 5, a: 0, b: 0, c: 0, d: 0 },
+            ];
+        }
+        3 => {
+            let n = g.int(2usize..=SKR_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(skr_input(g));
+            }
+        }
+        _ => inputs.push(skr_input(g)),
+    }
+    inputs.truncate(SKR_MAX_INPUTS);
+    SkrCase { inputs }
+}
+
+fn shrink_skr(c: &SkrCase, visitor: &mut dyn FnMut(SkrCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: SkrCase, visitor: &mut dyn FnMut(SkrCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(SkrCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        for field in 0..4usize {
+            let mut v = c.clone();
+            let old = v.inputs[i].clone();
+            let pulled = match field {
+                0 if old.a != 0 => { v.inputs[i].a = 0; true }
+                1 if old.b != 0 => { v.inputs[i].b = 0; true }
+                2 if old.c != 0 => { v.inputs[i].c = 0; true }
+                3 if old.d != 0 => { v.inputs[i].d = 0; true }
+                _ => false,
+            };
+            if pulled {
+                try_visit(v, visitor)?;
+            }
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_skr(c: &SkrCase, g: &mut Source) -> SkrCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = skr_input(g);
+    } else if m.inputs.len() < SKR_MAX_INPUTS {
+        m.inputs.push(skr_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the spflash_kernel_root slice, shrinker/mutator attached.
+pub fn skr_gen() -> impl ephyra::Gen<Value = SkrCase> {
+    gen_skr.with_shrink(shrink_skr).with_mutate(mutate_skr).boxed()
+}

@@ -54,6 +54,7 @@ use crate::case::{
     UdbCase, udb_gen,
     AcrCase, acr_gen,
     AbhCase, abh_gen,
+    SkrCase, skr_gen,
     BucCase, buc_gen,
 };
 use crate::guest::{self, CaptureSummary};
@@ -1944,6 +1945,7 @@ find_arms! {
     "a2bench_by_handoff" => abh_gen(), AbhCase, crate::a2bench_by_handoff::run_abh_clean;
     "a2boot_c010_release" => acr_gen(), AcrCase, crate::a2boot_c010_release::run_acr_clean;
     "bye_unit_chainboot" => buc_gen(), BucCase, crate::bye_unit_chainboot::run_buc_clean;
+    "spflash_kernel_root" => skr_gen(), SkrCase, crate::spflash_kernel_root::run_skr_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4702,7 +4704,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 65] = [
+const SLICES: [(&str, SliceFn); 66] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4768,6 +4770,7 @@ const SLICES: [(&str, SliceFn); 65] = [
     ("a2bench_by_handoff", run_abh_slice),
     ("a2boot_c010_release", run_acr_slice),
     ("bye_unit_chainboot", run_buc_slice),
+    ("spflash_kernel_root", run_skr_slice),
 ];
 
 // Keep CardState referenced for coverage consumers of copy cases.
@@ -5952,6 +5955,60 @@ fn run_buc_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("bye_unit_chainboot", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_skr_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<SkrCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_spflash_kernel_root", seed, budget), skr_gen(), |case: SkrCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            for c in crate::spflash_kernel_root::skr_classes(&case) {
+                a.coverage.insert(c.to_string());
+            }
+            match crate::spflash_kernel_root::run_skr(&case, crate::spflash_kernel_root::SkrMut::Clean) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::spflash_kernel_root::skr_witness_case());
+    let modes = crate::spflash_kernel_root::SKR_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::spflash_kernel_root::run_skr(c, m) {
+                if !r.passed {
+                    // Campaign kill = every mutation dies on some stored case;
+                    // witness-first ordering kills all 14 on case 0 when clean.
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::spflash_kernel_root::run_skr(c, crate::spflash_kernel_root::SkrMut::Clean),
+            crate::spflash_kernel_root::run_skr(c, crate::spflash_kernel_root::SkrMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("spflash_kernel_root", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 fn run_rcp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     let budget = profile().cases(per_seed);

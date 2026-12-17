@@ -51,7 +51,7 @@ CARGO_BUILD_JOBS=6 cargo run -- perfreplay <perfcase.json> [--mutate] # two iden
 CARGO_BUILD_JOBS=6 cargo run -- tinycase <tinycase.json> [--mutate]  # #6 tinyfmt {"v":i32,"h":u16} (A2-1100)
 CARGO_BUILD_JOBS=6 cargo run -- tinyreplay <tinycase.json> [--mutate] # two identical tinyfmt runs or exit 1
 CARGO_BUILD_JOBS=6 cargo run -- campaign [--cases 150] [--smoke] [--seeds 0xA21100,0xA21101] [--out PATH]
-    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 65 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276), rc_conf_parse (A2-1278), httpd_core_parse (A2-1280), telnet_iac_proto (A2-1283), pwdb_pwhash (A2-1285), spflash_core (A2-1300), inetd_telnet_text (A2-1302), bye_unit_handoff (A2-1306), idle_t1_rearm (A2-1309), a2bench_boot (A2-1305), bye_root_handoff (A2-1313), ssc_hold_tx_dirty (A2-1316), a2benchctl_wire (A2-1310), a2boot_auto_select (A2-1325), ksock_udp_reply (A2-1323), ksock_udp_mailbox (A2-1327), a2boot_c010_uname (A2-1331), msh_line_edit (A2-1332), userdb_core (A2-1339), spflash_direct_root (A2-1344), a2bench_by_handoff (A2-1345), a2boot_c010_release (A2-1347), bye_unit_chainboot (A2-1352)
+    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 66 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276), rc_conf_parse (A2-1278), httpd_core_parse (A2-1280), telnet_iac_proto (A2-1283), pwdb_pwhash (A2-1285), spflash_core (A2-1300), inetd_telnet_text (A2-1302), bye_unit_handoff (A2-1306), idle_t1_rearm (A2-1309), a2bench_boot (A2-1305), bye_root_handoff (A2-1313), ssc_hold_tx_dirty (A2-1316), a2benchctl_wire (A2-1310), a2boot_auto_select (A2-1325), ksock_udp_reply (A2-1323), ksock_udp_mailbox (A2-1327), a2boot_c010_uname (A2-1331), msh_line_edit (A2-1332), userdb_core (A2-1339), spflash_direct_root (A2-1344), a2bench_by_handoff (A2-1345), a2boot_c010_release (A2-1347), bye_unit_chainboot (A2-1352), spflash_kernel_root (A2-1359)
 CARGO_BUILD_JOBS=6 cargo run -- guestcov [--slice copy|bank1] [--cases 24] [--out PATH]  # A2-1135 generator comparison
 tests/ephyra/scripts/run-campaign.sh [--cases 150] [--out PATH]  # same, under the 4 GiB cap
 ```
@@ -1262,6 +1262,32 @@ untouched. Run it under `ulimit -v 4194304`.
   `Hygiene80StoreDrop`, `CheckerHandoffUnit2`,
   `ArgsInvalidDrop9`, `HeaderMax7`).
 
+## A2-1359 slice (`spflash_kernel_root`)
+
+- **`spflash_kernel_root` (`src/spflash_kernel_root.rs`,
+  ROCK-71)**: the A2-1355 kernel SmartPort mounted-root
+  `(slot, unit)` contract, host-compiled from the pinned
+  a2-1355 tree (`$A2_SKR_TREE`, sibling `a2-1355` default):
+  `apps/maux/spflash_core.h` (`499d8f12…`,
+  `spflash_kernel_root_decode()`), `apps/maux/spflash.c`
+  (`866b8469…`, rule-0 precedence branch extracted verbatim),
+  `apps/maux/spflash_host_test.c` (`82ce2379…`),
+  `os/maux/vfs/b59-patches/0017-A2-1355-statfs-root-slot-unit.patch`
+  (`02a0c1c2…`, stamp lines extracted verbatim), and
+  `sdk/maux/include/maux.h` (`5cf4e7a1…`). Pins the LE stamp
+  `[slot 1..7, unit 1..8, 'S', 'P']` (`0x50530000 | unit<<8 |
+  slot`), fail-closed decode (zero/corrupt/out-of-range words
+  rejected, out-params untouched, NULL-safe), stamp-only-when-valid
+  encoding, rule-0 precedence over the legacy A2-1337 chain
+  (multi-unit slot 5 unit 4 and cloned A/B images), and the
+  root-guard verdicts. Signatures are `skr:decode` /
+  `skr:stamp` / `skr:precedence` / `skr:guard` /
+  `skr:roundtrip` / `skr:decode-null` / `skr:pin`; fourteen
+  mutations kill (`MagicS`, `MagicP`, `SlotHigh`, `SlotLow`,
+  `UnitHigh`, `UnitLow`, `SwapOut`, `FailOpen`, `StampMagic`,
+  `StampUnitShift`, `StampSlotRange`, `StampUnitRange`,
+  `KernelVia`, `PrecedenceDrop`).
+
 ## Pin index (artifact SHA-256 prefix -> owning slices)
 
 Shared DUT artifacts pinned by more than one slice. Update this
@@ -1304,3 +1330,8 @@ table in the same commit whenever a slice's pin constants change;
 | `0036-A2-1294-bye-unit-chainboot.patch` `048d2c15` | `bye_unit_chainboot` (65) |
 | `check-bye-unit.py` `c1e4af63` | `bye_unit_chainboot` (65) |
 | `check-bye-args.py` `a735c48c` | `bye_unit_chainboot` (65) |
+| `spflash_core.h` `499d8f12` | `spflash_kernel_root` (66; a2-1355 revision) |
+| `spflash.c` `866b8469` | `spflash_kernel_root` (66) |
+| `spflash_host_test.c` `82ce2379` | `spflash_kernel_root` (66) |
+| `0017-A2-1355-statfs-root-slot-unit.patch` `02a0c1c2` | `spflash_kernel_root` (66) |
+| `maux.h` `5cf4e7a1` | `spflash_kernel_root` (66) |
