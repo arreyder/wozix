@@ -34,14 +34,18 @@ gcc -std=gnu99 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
     -I "$V" -I os/maux/direct -I os/maux/direct/test -o "$W/pdos_test" os/maux/direct/pdos_test.c \
     os/maux/direct/pdos.c "$V/minix_rw.c" "$V/minix_ro.c"
 "$A2M" mkfs -2 -n 30 -i 256 -z 4096 "$W/t.minix" >/dev/null
-for d in bin etc tmp; do "$A2M" mkdir "$W/t.minix" /$d >/dev/null; done
+for d in bin etc tmp mnt home; do "$A2M" mkdir "$W/t.minix" /$d >/dev/null; done
 printf 'hello world\n' >"$W/motd"
 : >"$W/rc"
 head -c 3000 /dev/zero >"$W/sh"
 "$A2M" put "$W/t.minix" "$W/motd" /etc/motd --mode 0644 >/dev/null
 "$A2M" put "$W/t.minix" "$W/rc" /etc/rc --mode 0644 >/dev/null
 "$A2M" put "$W/t.minix" "$W/sh" /bin/sh --mode 0755 --gid 0x800 >/dev/null
-"$W/pdos_test" "$W/t.minix"
+# A2-1391: a second volume for the mount-table tests (unit 2 -> /mnt)
+"$A2M" mkfs -2 -n 30 -i 256 -z 4096 "$W/t2.minix" >/dev/null
+printf 'second volume\n' >"$W/b.txt"
+"$A2M" put "$W/t2.minix" "$W/b.txt" /b.txt --mode 0644 >/dev/null
+"$W/pdos_test" "$W/t.minix" mount "$W/t2.minix"
 for g in "-i 250 -z 20001" "-i 8190 -z 9000" "-i 100 -z 8193" "-i 33 -z 24577"; do
     # the free counts on bitmaps of other sizes (more map blocks, odd ends)
     "$A2M" mkfs -2 -n 30 $g "$W/g.minix" >/dev/null
@@ -61,7 +65,10 @@ echo "  built twice, same bytes"
 
 echo "== direct: the VFS bank's soft stack (A2-906) =="
 python3 -I -B scripts/check-b59-stack.py build/direct/obj/b59.bin.elf \
-    toolchains/.install/llvm-mos-repaired/bin/llvm-objdump 800
+    toolchains/.install/llvm-mos-repaired/bin/llvm-objdump 720
+
+echo "== direct: the mount table's Main anchor (A2-1391) =="
+python3 -I -B scripts/check-direct-mount.py
 
 echo "== direct: the VFS bank's assembly helpers =="
 scripts/test-b59-asm.sh
