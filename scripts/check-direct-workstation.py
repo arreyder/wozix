@@ -405,7 +405,10 @@ check(pw_ok(passwd_of(IMAGE, 'root'), 'root') and
 # a session as apple, su to root, apple changes the password; what the session
 # prints goes to /tmp/log, read back from the volume the guest wrote
 def guest_text(image, path):
-    r = subprocess.run([A2M, 'cat', image, path], capture_output=True, check=True)
+    # A2-1402: a missing path is a check failure, not a checker crash.
+    r = subprocess.run([A2M, 'cat', image, path], capture_output=True)
+    if r.returncode:
+        return []
     return ''.join('\n' if c in (0x0D, 0x8D) else chr(c & 0x7F)
                    for c in r.stdout if c != 0x0A).split('\n')
 
@@ -622,7 +625,11 @@ st, sc = run(disk, '--save', saved, '--ssc', ssc, *(on_items([
     # moving the prompt ~3.2M cycles later than the +83M this was calibrated
     # to. The first serial byte is anchored to the shifted prompt; the later
     # serial events are relative to it.
-    '--ssc-in', '+86200000', '\\r',
+    # A2-1402: the mount table + /etc/rc mount -a move the prompt 2.8M cycles
+    # later again (measured boot-to-prompt 56.46M vs the base card's 53.65M),
+    # so the anchor moves 86.2M -> 89.0M to keep the serial session aligned
+    # with the console items.
+    '--ssc-in', '+89000000', '\\r',
     '--ssc-in', '+30000000', 'sleep 3000\\r',
     '--ssc-in', '+70000000', '\\x03',
     '--ssc-in', '+15000000', 'echo SER""OK; sleep 3002 &\\r',
