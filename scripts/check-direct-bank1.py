@@ -32,6 +32,16 @@ def parse_lbl_labels(text):
             re.finditer(r'al ([0-9A-F]+) \.(\w+)', text)}
 
 
+def island_trace_re(island_end):
+    """Regex for a2emu65 trace lines executing below island_end
+    (A2-1457: the `$` in page prefixes MUST be escaped -- an unescaped
+    `$D8` is an end-of-line anchor and never matches a trace line)."""
+    pages = '|'.join('\\$%02X' % p for p in
+                     range(ISLAND_START >> 8, island_end >> 8))
+    return re.compile(r'(?m)^\s*(\d+)\s+(?:' + pages +
+                      r')[0-9A-F]{2}\s+.*P=([0-9A-F]{2})\b')
+
+
 def derive_island_end(labels, island_size=None, start=ISLAND_START):
     """Exclusive upper bound of the bank-1 island, derived dynamically.
 
@@ -99,8 +109,16 @@ def self_test():
     assert '$D6' not in HARNESS.split('cmp #')[1].split('\n')[0] \
         or 'ISLAND_END_HI' in HARNESS, 'hardcoded $D6 still in harness'
     assert 'cmp #ISLAND_END_HI' in HARNESS
+    # A2-1457: the trace-window regex must actually match a2emu65 trace
+    # lines (regression: unescaped `$D8` anchor matched nothing).
+    sample = ('   994  $D006  jmp $d80c           A=00 X=34 Y=01 SP=FA P=37\n'
+              '  1234  $D8FA  lda #$00            A=00 X=00 Y=00 SP=FA P=30\n'
+              '  2000  $D900  rts                 A=00 X=00 Y=00 SP=FA P=30\n')
+    hits = [(int(m.group(1)), m.group(2))
+            for m in island_trace_re(0xD900).finditer(sample)]
+    assert hits == [(994, '37'), (1234, '30')], hits
     print('check-direct-bank1: self-test PASS '
-          '(bound $D600 normal, $DA00 enlarged, fallback/error cases)')
+          '(bound $D600 normal, $DA00 enlarged, fallback/error + trace-re cases)')
 
 
 KERNEL, LISTING, TC = sys.argv[1:4] if '--self-test' not in sys.argv else (None, None, None)
@@ -748,10 +766,7 @@ def main():
         tr = subprocess.run(args_for(trace=True), capture_output=True, text=True,
                             timeout=120).stdout
         cyc = []
-        pages = '|'.join('$%02X' % p for p in
-                         range(ISLAND_START >> 8, island_end >> 8))
-        for m in re.finditer(r'(?m)^\s*(\d+)\s+(?:' + pages +
-                             r')[0-9A-F]{2}\s+.*P=([0-9A-F]{2})\b', tr):
+        for m in island_trace_re(island_end).finditer(tr):
             if not (int(m.group(2), 16) & 4):   # I=0 (P is hex): an injection can land
                 cyc.append(int(m.group(1)))
         lo = min(cyc) if cyc else total - 1200
