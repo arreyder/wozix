@@ -92,7 +92,7 @@ def main():
         for want in ("A21119-START", "TMPFSPROBE", "TMPFS-READBACK-DONE",
                      "A21119-DONE"):
             check(want in log, "%d banks: guest log has %s" % (b, want), log[-200:])
-        check("maux apple2e" in log, "%d banks: uname output" % b)
+        check("Wozix apple2e" in log, "%d banks: uname output" % b)
         check("Filesystem" in log and "Mounted-on" in log, "%d banks: df output" % b)
         check("BANK" in log and "PID" in log, "%d banks: ps output (with banks)" % b)
         check("a21119-tmp" in log, "%d banks: ls /tmp shows the probe file" % b)

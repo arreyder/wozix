@@ -197,6 +197,25 @@ static void test_requests(void)
           x11_req_set_wm_name(buf, sizeof buf, 7, 0, -1) < 0,
           "req: WM_NAME refuses a short buffer and a negative length");
 
+    /* A2-1379: WM_NORMAL_HINTS pins the 80x24 terminal: 24-byte header + five
+     * 32-bit words (flags, min_w, min_h, max_w, max_h) = 44 bytes / 11 words. */
+    n = x11_req_set_wm_normal_hints(buf, sizeof buf, 0x200001, 640, 312);
+    check(n == 44 && x11_get16(buf + 2) == 11,
+          "req: WM_NORMAL_HINTS request is 11 words");
+    check(buf[0] == X11_ChangeProperty && buf[1] == X11_PropModeReplace &&
+          x11_get32(buf + 4) == 0x200001 && x11_get32(buf + 8) == 40 &&
+          x11_get32(buf + 12) == 41,
+          "req: WM_NORMAL_HINTS window and atoms 40/41");
+    check(buf[16] == 32 && buf[17] == 0 && buf[18] == 0 && buf[19] == 0 &&
+          x11_get32(buf + 20) == 5,
+          "req: WM_NORMAL_HINTS format 32 and five elements");
+    check(x11_get32(buf + 24) == (X11_HINT_PMinSize | X11_HINT_PMaxSize) &&
+          x11_get32(buf + 28) == 640 && x11_get32(buf + 32) == 312 &&
+          x11_get32(buf + 36) == 640 && x11_get32(buf + 40) == 312,
+          "req: WM_NORMAL_HINTS flags and equal min/max");
+    check(x11_req_set_wm_normal_hints(buf, 43, 7, 1, 1) < 0,
+          "req: WM_NORMAL_HINTS refuses a short buffer");
+
     n = x11_req_map_window(buf, sizeof buf, 0x200001);
     check(n == 8 && buf[0] == 8 && x11_get16(buf + 2) == 2 && x11_get32(buf + 4) == 0x200001,
           "req: MapWindow");

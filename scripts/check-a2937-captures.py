@@ -156,8 +156,8 @@ def main():
              "the guest's `dmesg | grep Driver` showed it on the console")
 
     # ------------------------------------------------------------- 4. smoke
-    uname = all_lines(r"^maux apple2e 1\.0 1\.0 65c02$")
-    sc.check(bool(uname), "uname -a: maux apple2e 1.0 1.0 65c02", uname[:1])
+    uname = all_lines(r"^Wozix apple2e 1\.0 1\.0 65c02$")
+    sc.check(bool(uname), "uname -a: Wozix apple2e 1.0 1.0 65c02", uname[:1])
     cpu = first(r"^CPU      65C02\b.*$")
     rom = first(r"^ROM      IIe enhanced \(\$FBB3=06 \$FBC0=E0\)$")
     banks = first(r"^banks    \d+ total, \d+ free, \d+ lazy \(SYS_KSTAT\)$")

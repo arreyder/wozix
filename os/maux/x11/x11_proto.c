@@ -241,6 +241,31 @@ int x11_req_set_wm_name(unsigned char *out, int cap, uint32_t wid,
     return 24 + padded;
 }
 
+/* A2-1379: a WM_SIZE_HINTS (WM_NORMAL_HINTS) with PMinSize|PMaxSize pins the
+ * window to one size. Five 32-bit words: flags, min_w, min_h, max_w, max_h;
+ * a trailing zero field is legal to omit, so 20 bytes is the whole value. */
+int x11_req_set_wm_normal_hints(unsigned char *out, int cap, uint32_t wid,
+                                unsigned w, unsigned h)
+{
+    if (24 + 20 > cap)
+        return -1;
+    out[0] = X11_ChangeProperty;
+    out[1] = X11_PropModeReplace;
+    x11_put16(out + 2, 11);                 /* 24 + 20 bytes, in 4-byte units */
+    x11_put32(out + 4, wid);
+    x11_put32(out + 8, X11_Atom_WM_NORMAL_HINTS);
+    x11_put32(out + 12, X11_Atom_WM_SIZE_HINTS);
+    out[16] = 32;                           /* format: 32-bit elements */
+    out[17] = out[18] = out[19] = 0;
+    x11_put32(out + 20, 5);                 /* five 32-bit words follow */
+    x11_put32(out + 24, X11_HINT_PMinSize | X11_HINT_PMaxSize);
+    x11_put32(out + 28, w);                 /* the terminal is one fixed size: */
+    x11_put32(out + 32, h);                 /* min and max share w/h */
+    x11_put32(out + 36, w);
+    x11_put32(out + 40, h);
+    return 44;
+}
+
 int x11_req_map_window(unsigned char *out, int cap, uint32_t wid)
 {
     int padded = hdr(out, cap, X11_MapWindow, 0, 4);

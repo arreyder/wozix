@@ -129,8 +129,8 @@ def main():
     sc.check(not all_lines(r"^msh: oom$"), "msh never ran out of heap")
 
     # ------------------------------------------------------------- 3. dos33cp
-    uname = all_lines(r"^maux apple2e 1\.0 1\.0 65c02$")
-    sc.check(bool(uname), "uname -a: maux apple2e 1.0 1.0 65c02", uname[:1])
+    uname = all_lines(r"^Wozix apple2e 1\.0 1\.0 65c02$")
+    sc.check(bool(uname), "uname -a: Wozix apple2e 1.0 1.0 65c02", uname[:1])
     host = read(os.path.join(rd, "host-listing.txt")).strip()
     sc.check(host == FIXTURE_LINE, "the host dos33cp -l oracle line", repr(host))
     listing = [l for l in all_lines(r"^04\s+2 HELLO$") ]

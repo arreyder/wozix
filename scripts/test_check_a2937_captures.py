@@ -66,7 +66,7 @@ def build(dirname):
     tr.append("A2937-BOOT-OK\n")
     for i in range(1, 13):
         tr.append("S%02d\n" % i)
-    tr.append("maux apple2e 1.0 1.0 65c02\n")
+    tr.append("Wozix apple2e 1.0 1.0 65c02\n")
     tr.append("CPU      65C02 (required by this Wozix build)\n")
     tr.append("ROM      IIe enhanced ($FBB3=06 $FBC0=E0)\n")
     tr.append("banks    64 total, 57 free, 3 lazy (SYS_KSTAT)\n")

@@ -124,7 +124,7 @@ def main():
     # --- 3. the tools -------------------------------------------------------
     between(r"^\s*uid=0\(root\) gid=0\(root\) groups=0\(root\)\s*$", i["start"], i["id"],
             "id")
-    between(r"^\s*maux apple2e 1\.0 1\.0 65c02\s*$", i["id"], i["uname"],
+    between(r"^\s*Wozix apple2e 1\.0 1\.0 65c02\s*$", i["id"], i["uname"],
             "uname -a (uname.s: sysname nodename release version machine)")
     for pat, what in [
         (r"^\s*CPU      65C02\b.*$", "lsslot CPU"),
