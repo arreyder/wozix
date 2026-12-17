@@ -1,0 +1,123 @@
+From c655e215f2dd7cbecbdbc1c132dcd557feda9d25 Mon Sep 17 00:00:00 2001
+From: agent-8 <agent-8@wozix.invalid>
+Date: Thu, 17 Dec 2026 00:13:31 -0600
+Subject: [PATCH] A2-1391: SYS_VROOT mount table forwarding + the full statfs
+ block
+
+SYS_VROOT ops 1/2 (MOUNT/UMOUNT) and the new op 6 (MNTROW) forward their
+4-byte parmlist to the Bank-59 VFS as private MLI calls $F1/$F2/$F3;
+the ProDOS Disk ][ bookkeeping they replace is dead on a ProDOS-free
+kernel. CSEG_SF copies the full 28-byte mx_statfs_t, so the reserved
+word now carries the mounted-root identity (A2-1355) on the direct card.
+---
+ src/kernel/procdev.s | 78 ++++++++++++++------------------------------
+ 1 file changed, 25 insertions(+), 53 deletions(-)
+
+diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
+index af6f23b..f553863 100644
+--- a/src/kernel/procdev.s
++++ b/src/kernel/procdev.s
+@@ -309,7 +309,7 @@ CSEG_SF     lda   #5                    ;direct: statfs is a call to
+             sta   K_CPY_MAIN
+             lda   #>PMLI_XFER_BUF
+             sta   K_CPY_MAIN+1
+-            lda   #24
++            lda   #28               ;A2-1391: the full mx_statfs_t
+             sta   K_CPY_LEN
+             jsr   COPYOUT_ENTRY
+             jmp   PRC_RET_OK_A
+@@ -752,9 +752,10 @@ VR_OTHER
+             bne   :cp
+             jmp   PRC_PB_OUT
+ 
+-:notrow     cmp   #3                ;ops 1, 2, 4, 5 only
++:notrow     cmp   #3                ;ops 1, 2, 4, 5, 6
+             bcc   :mount
+             cmp   #6
++            beq   :mntrow
+             bcs   :bad
+             jsr   PCPY_MLI_RAW      ;op 4 LOOPATT, 5 CLASSIFY
+             bcs   :perr4            ;(LP_OP45, loopseg.s)
+@@ -762,57 +763,28 @@ VR_OTHER
+ :perr4      rts
+ :bad        lda   #ERR_INVAL
+             jmp   PRC_FAIL_A
+-:mount      stz   MC_CN             ;name cache flush (A2-819:
+-                                  ;inlined MC_FLUSH here)
+-            ldx   RD_DEVCNT
+-:fu         jsr   PDL_ONE
+-            pha
+-            and   #$F0
+-            cmp   PRC_PARM+3
+-            beq   :found
+-            pla
+-            dex
+-            bpl   :fu
+-            lda   #$28              ;no device connected
+-            jmp   PRC_FAIL_A
+-:found      lda   PRC_PARM+3
+-            lsr   a
+-            lsr   a
+-            lsr   a
+-            lsr   a
+-            tax                     ;X = the unit's nibble
+-            pla
+-            lsr   a                 ;carry = a built-in Disk ][
+-            ldy   PRC_PARM
+-            bcs   :slow
+-            cpy   #1                ;a fast unit: no-op
+-            beq   :ok
+-            cpx   #$0B              ;the loop unit ($B0)
+-            beq   :um0
+-            bra   :bad                ;A2-735: shared tail
+-:slow       cpy   #1
+-            bne   :um
+-            lda   #2
+-            sta   K_MNT,x
+-            bra   :ok
+-:um0        cpy   #2
+-            bne   :bad
+-:um         phx
+-            jsr   PCPY_MLI_RAW      ;"/NAME" -> PRC_PATHBUF
+-            bcs   :perr
+-            jsr   VR_BUSY
+-            plx
+-            bcs   :busy
+-            cpx   #$0B
+-            bne   :nloop
+-            jmp   LP_DETACH         ;the loop: loopseg.s
+-:nloop      stz   K_MNT,x
+-:ok         jsr   PRC_RET_OK0
+-            rts
+-:perr       plx
+-            rts
+-:busy       lda   #MLIE_FILOPEN
+-            jmp   PRC_FAIL_A
++*-- A2-1391: ops 1, 2 and 6 are the Minix mount table in the
++*-- Bank-59 VFS (SYS_VROOT MOUNT/UMOUNT/MNTROW). The 4-byte
++*-- VROOT parmlist passes through as the MLI parms: $F1 mount,
++*-- $F2 umount, $F3 the table rows. The Disk ][ bookkeeping
++*-- these replace has no ProDOS to serve on this kernel.
++:mount      lda   PRC_PARM
++            cmp   #1
++            bne   :umount
++            lda   #$F1
++            bra   :send
++:umount     lda   #$F2
++            bra   :send
++:mntrow     lda   #$F3
++:send       sta   :cmd+1
++            inc   K_NOSWITCH
++            cli
++            jsr   MLI
++:cmd        dfb   $F1
++            da    PRC_PARM
++            sei
++            stz   K_NOSWITCH
++            jmp   PRC_RET_MLI_A
+ 
+ *-- VR_SAMEVOL -- is the first component of the path at (P_PTR1)
+ *-- (length-prefixed, '/' first) the volume named by PRC_PATHBUF
+-- 
+2.53.0
+

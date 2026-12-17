@@ -138,6 +138,15 @@ FSCK_ON_DIRTY=NO
 FSCK_AUTO_REPAIR=NO
 FSCK_IMAGE=/mnt/MINIX
 RC
+cat >"$W/etc/fstab" <<'FSTAB'
+# /etc/fstab -- mounts offered to `mount -a` at boot (A2-1391).
+# <device> <mount point> <type> <options>; noauto skips an entry.
+# The kernel mounts "/" itself; its row here is a no-op for `mount -a`.
+# The slot is the lab card's SmartPort slot (lsslot names it at boot).
+/dev/s7d1  /  minix2  rw
+#/dev/s7d2  /mnt  minix2  rw
+#/dev/s7d3  /home  minix2  rw
+FSTAB
 cat >"$W/etc/rc" <<'RC'
 # /etc/rc -- direct boot (A2-882). The kernel has reported the hardware; this
 # reports what is started, to the screen and to /var/log/dmesg.
@@ -159,6 +168,7 @@ ok "Cleared /tmp and /var/run"
 # millions of cycles of extra boot and shifted the fixed-cycle serial
 # tests.
 service fsck || warn "dirty volume: run fsck -p (or set FSCK_AUTO_REPAIR=YES)"
+mount -a || warn "mounting /etc/fstab"
 # P4.2: the Buddy Holly boot chime. Silent and instant when slot 4 is
 # empty, and skipped when /boot/cmdline (which chime reads itself) says
 # nochime; the kernel's timer probe uses the same card, so there is

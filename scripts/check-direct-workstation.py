@@ -405,7 +405,10 @@ check(pw_ok(passwd_of(IMAGE, 'root'), 'root') and
 # a session as apple, su to root, apple changes the password; what the session
 # prints goes to /tmp/log, read back from the volume the guest wrote
 def guest_text(image, path):
-    r = subprocess.run([A2M, 'cat', image, path], capture_output=True, check=True)
+    # A2-1402: a missing path is a check failure, not a checker crash.
+    r = subprocess.run([A2M, 'cat', image, path], capture_output=True)
+    if r.returncode:
+        return []
     return ''.join('\n' if c in (0x0D, 0x8D) else chr(c & 0x7F)
                    for c in r.stdout if c != 0x0A).split('\n')
 
@@ -622,10 +625,10 @@ st, sc = run(disk, '--save', saved, '--ssc', ssc, *(on_items([
     # moving the prompt ~3.2M cycles later than the +83M this was calibrated
     # to. The first serial byte is anchored to the shifted prompt; the later
     # serial events are relative to it.
-    # A2-1385: the boot-diagnostics kernel and the marker-checking /etc/rc move
-    # the prompt a further ~2.36M cycles (53.65M -> 56.01M to msh$), so the
-    # first byte moves from +86.2M to +88.56M.
-    '--ssc-in', '+88560000', '\\r',
+    # A2-1385 + A2-1402 (fold A2-1457): verbose-boot (+2.36M) and the mount
+    # table/mount -a (+2.81M over the base card) stack on the 86.2M anchor
+    # -> +91.36M; retune with a2-boot-cycle-delta.py if the serial check drifts.
+    '--ssc-in', '+91360000', '\\r',
     '--ssc-in', '+30000000', 'sleep 3000\\r',
     '--ssc-in', '+70000000', '\\x03',
     '--ssc-in', '+15000000', 'echo SER""OK; sleep 3002 &\\r',
