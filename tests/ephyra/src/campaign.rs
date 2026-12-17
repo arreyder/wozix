@@ -56,6 +56,7 @@ use crate::case::{
     AbhCase, abh_gen,
     SkrCase, skr_gen,
     BucCase, buc_gen,
+    CcfCase, ccf_gen,
     CbmCase, cbm_gen,
 };
 use crate::guest::{self, CaptureSummary};
@@ -1948,6 +1949,7 @@ find_arms! {
     "bye_unit_chainboot" => buc_gen(), BucCase, crate::bye_unit_chainboot::run_buc_clean;
     "spflash_kernel_root" => skr_gen(), SkrCase, crate::spflash_kernel_root::run_skr_clean;
     "cogsbench_math_framing" => cbm_gen(), CbmCase, crate::cogsbench_math_framing::run_cbm_clean;
+    "cogsctl_framing" => ccf_gen(), CcfCase, crate::cogsctl_framing::run_ccf_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4706,7 +4708,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 67] = [
+const SLICES: [(&str, SliceFn); 68] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4774,6 +4776,7 @@ const SLICES: [(&str, SliceFn); 67] = [
     ("bye_unit_chainboot", run_buc_slice),
     ("spflash_kernel_root", run_skr_slice),
     ("cogsbench_math_framing", run_cbm_slice),
+    ("cogsctl_framing", run_ccf_slice),
 ];
 
 // Keep CardState referenced for coverage consumers of copy cases.
@@ -6080,6 +6083,77 @@ fn run_cbm_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("cogsbench_math_framing", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_ccf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<CcfCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_cogsctl_framing", seed, budget), ccf_gen(), |case: CcfCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind {
+                    0 => "scan".into(),
+                    1 => "join".into(),
+                    2 => "hash".into(),
+                    3 => "netinfo".into(),
+                    4 => "cardinfo".into(),
+                    5 => "tlsinfo".into(),
+                    6 => "time".into(),
+                    7 => "format".into(),
+                    8 => "secret".into(),
+                    9 => "meter".into(),
+                    10 => "parse".into(),
+                    _ => "frame".into(),
+                });
+            }
+            if case.inputs.iter().any(|i| i.kind == 2 && i.a == 3) { a.coverage.insert("hash_2045".into()); }
+            if case.inputs.iter().any(|i| i.kind == 2 && i.a == 4) { a.coverage.insert("hash_2046_reject".into()); }
+            if case.inputs.iter().any(|i| i.kind == 11 && i.a == 15) { a.coverage.insert("frame_2048".into()); }
+            if case.inputs.iter().any(|i| i.kind == 11 && i.a == 5) { a.coverage.insert("frame_rxmax".into()); }
+            if case.inputs.iter().any(|i| i.kind == 11 && i.a == 2) { a.coverage.insert("frame_refused".into()); }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::cogsctl_framing::run_ccf(&case, crate::cogsctl_framing::CcfMut::Clean) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::cogsctl_framing::ccf_witness_case());
+    let modes = crate::cogsctl_framing::CCF_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::cogsctl_framing::run_ccf(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::cogsctl_framing::run_ccf(c, crate::cogsctl_framing::CcfMut::Clean),
+            crate::cogsctl_framing::run_ccf(c, crate::cogsctl_framing::CcfMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("cogsctl_framing", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 fn run_rcp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     let budget = profile().cases(per_seed);

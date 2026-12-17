@@ -14083,3 +14083,191 @@ fn mutate_cbm(c: &CbmCase, g: &mut Source) -> CbmCase {
 pub fn cbm_gen() -> impl ephyra::Gen<Value = CbmCase> {
     gen_cbm.with_shrink(shrink_cbm).with_mutate(mutate_cbm).boxed()
 }
+
+// ---- cogsctl_framing slice (A2-1363, ROCK-71) ----
+
+/// Upper bound on cases per `CcfCase` (the witness bundle needs 36).
+pub const CCF_MAX_INPUTS: usize = 44;
+
+/// One cogsctl_framing scenario. `kind` selects:
+///   0 WIFI_SCAN reply parse (a vector idx)
+///   1 WIFI_JOIN/SAVE request build (a vector idx)
+///   2 HASH request build (a len/cap idx)
+///   3 NETINFO reply parse (a vector idx)
+///   4 CARD_INFO reply parse (a vector idx)
+///   5 TLS_INFO reply parse (a vector idx)
+///   6 TIME/LOCALTIME reply parse (a vector idx)
+///   7 format-time (a vector idx)
+///   8 secret reader (a source/cap idx)
+///   9 RSSI meter (a vector idx)
+///  10 parse_uint/rand guard (a text idx)
+///  11 framing round trip (a scenario idx)
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CcfInput {
+    pub kind: u8,
+    pub a: u8,
+    pub b: u8,
+    pub c: u8,
+    pub d: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CcfCase {
+    pub inputs: Vec<CcfInput>,
+}
+
+impl CcfCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= CCF_MAX_INPUTS
+            && self.inputs.iter().all(|i| i.kind <= 11 && i.a < 20 && i.b == 0 && i.c == 0 && i.d == 0)
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 5
+    }
+}
+
+fn ccf_input(g: &mut Source) -> CcfInput {
+    CcfInput {
+        kind: g.int(0u8..=11),
+        a: g.int(0u8..=19),
+        b: 0,
+        c: 0,
+        d: 0,
+    }
+}
+
+pub fn ccf_witness_inputs() -> Vec<CcfInput> {
+    // One tripwire per mutation family (see cogsctl_framing::CCF_MUTATIONS).
+    let raw: &[(u8, u8)] = &[
+        (0, 1),
+        (0, 2),
+        (0, 4),
+        (0, 7),
+        (0, 8),
+        (1, 3),
+        (1, 7),
+        (2, 2),
+        (2, 4),
+        (2, 5),
+        (3, 0),
+        (3, 3),
+        (3, 4),
+        (3, 5),
+        (4, 1),
+        (5, 1),
+        (5, 2),
+        (6, 2),
+        (6, 3),
+        (7, 4),
+        (7, 5),
+        (8, 3),
+        (8, 4),
+        (8, 5),
+        (9, 1),
+        (9, 10),
+        (10, 6),
+        (11, 0),
+        (11, 2),
+        (11, 5),
+        (11, 6),
+        (11, 11),
+        (11, 12),
+        (11, 13),
+        (11, 15),
+        (11, 18),
+    ];
+    raw.iter().map(|&(kind, a)| CcfInput { kind, a, b: 0, c: 0, d: 0 }).collect()
+}
+
+fn gen_ccf(g: &mut Source) -> CcfCase {
+    let mut inputs: Vec<CcfInput> = Vec::new();
+    match g.int(0u32..5) {
+        0 => inputs = ccf_witness_inputs(),
+        1 => {
+            for (kind, a) in [
+                (0u8, 1u8),
+                (0, 2),
+                (0, 8),
+                (1, 3),
+                (2, 2),
+                (2, 4),
+                (3, 0),
+                (5, 1),
+                (7, 4),
+                (8, 3),
+                (9, 10),
+                (11, 0),
+                (11, 6),
+                (11, 11),
+                (11, 15),
+                (11, 18),
+            ] {
+                inputs.push(CcfInput { kind, a, b: 0, c: 0, d: 0 });
+            }
+        }
+        2 => {
+            inputs = vec![
+                CcfInput { kind: 0, a: 3, b: 0, c: 0, d: 0 },
+                CcfInput { kind: 1, a: 5, b: 0, c: 0, d: 0 },
+                CcfInput { kind: 3, a: 4, b: 0, c: 0, d: 0 },
+                CcfInput { kind: 5, a: 2, b: 0, c: 0, d: 0 },
+                CcfInput { kind: 6, a: 0, b: 0, c: 0, d: 0 },
+                CcfInput { kind: 8, a: 5, b: 0, c: 0, d: 0 },
+                CcfInput { kind: 10, a: 6, b: 0, c: 0, d: 0 },
+                CcfInput { kind: 11, a: 5, b: 0, c: 0, d: 0 },
+                CcfInput { kind: 11, a: 13, b: 0, c: 0, d: 0 },
+            ];
+        }
+        3 => {
+            let n = g.int(2usize..=CCF_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(ccf_input(g));
+            }
+        }
+        _ => inputs.push(ccf_input(g)),
+    }
+    inputs.truncate(CCF_MAX_INPUTS);
+    CcfCase { inputs }
+}
+
+fn shrink_ccf(c: &CcfCase, visitor: &mut dyn FnMut(CcfCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: CcfCase, visitor: &mut dyn FnMut(CcfCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(CcfCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        let mut inp = c.inputs.clone();
+        if inp[i].a > 0 {
+            inp[i].a -= 1;
+            try_visit(CcfCase { inputs: inp }, visitor)?;
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_ccf(c: &CcfCase, g: &mut Source) -> CcfCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = ccf_input(g);
+    } else if m.inputs.len() < CCF_MAX_INPUTS {
+        m.inputs.push(ccf_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the cogsctl_framing slice, shrinker/mutator attached.
+pub fn ccf_gen() -> impl ephyra::Gen<Value = CcfCase> {
+    gen_ccf.with_shrink(shrink_ccf).with_mutate(mutate_ccf).boxed()
+}
