@@ -68,5 +68,32 @@ out=$(python3 scripts/a2xterm-mock-x11.py --listen 127.0.0.1:0 --log "$TMP/mock2
 out=$(bash -n scripts/test-a2xterm-mame.sh 2>&1); rc=$?
 note $rc "test-a2xterm-mame.sh bash -n (listen probe + trap present)"
 
+echo "== A2-1441: workstation required-caller presence check =="
+# Extract check_required_callers verbatim from the builder (no image build).
+sed -n '/^# --- required-caller check/,/^# --- end required-caller check/p' \
+    scripts/build-direct-workstation-image.sh | sed '$d' > "$TMP/caller-check.sh"
+grep -q "check_required_callers()" "$TMP/caller-check.sh"
+note $? "builder exposes extractable check_required_callers"
+run_caller_check() { ( . "$TMP/caller-check.sh"; check_required_callers "$1" "$2" ); }
+mkdir -p "$TMP/tools-ok" "$TMP/tools-missing" "$TMP/bin-empty" "$TMP/bin-sha"
+for t in cogsfetch httpget rand timesync host; do printf 'x' > "$TMP/tools-ok/$t"; done
+printf 'x' > "$TMP/tools-missing/cogsfetch"; printf 'x' > "$TMP/tools-missing/httpget"; printf 'x' > "$TMP/tools-missing/timesync"
+out=$(run_caller_check "$TMP/tools-ok" "$TMP/bin-empty" 2>&1); rc=$?
+note $rc "all required callers present passes (rc=$rc)"
+out=$(run_caller_check "$TMP/tools-missing" "$TMP/bin-empty" 2>&1); rc=$?
+{ [ $rc -eq 1 ] && case "$out" in *"rand host"*) true;; *) false;; esac; }
+note $? "missing rand+host fails naming both (rc=$rc): $out"
+printf 'x' > "$TMP/bin-sha/sha256sum.bin"
+out=$(run_caller_check "$TMP/tools-ok" "$TMP/bin-sha" 2>&1); rc=$?
+{ [ $rc -eq 1 ] && case "$out" in *sha256sum*) true;; *) false;; esac; }
+note $? "built sha256sum.bin without installed sha256sum fails (rc=$rc)"
+printf 'x' > "$TMP/tools-ok/sha256sum"
+out=$(run_caller_check "$TMP/tools-ok" "$TMP/bin-sha" 2>&1); rc=$?
+note $rc "installed sha256sum satisfies the conditional check (rc=$rc)"
+out=$(run_caller_check "" "$TMP/bin-empty" 2>&1); rc=$?
+[ $rc -eq 2 ]; note $? "no tools dir is a usage error rc=2 (rc=$rc)"
+out=$(bash -n scripts/build-direct-workstation-image.sh 2>&1); rc=$?
+note $rc "build-direct-workstation-image.sh bash -n"
+
 echo "harness-failfast-host: PASS=$PASS FAIL=$FAIL elapsed=${START:+}$(ms)ms"
 [ "$FAIL" = 0 ] && [ "$PASS" -ge 10 ]

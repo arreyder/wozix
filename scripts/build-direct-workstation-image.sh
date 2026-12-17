@@ -32,6 +32,30 @@ while [ $# -gt 0 ]; do
 done
 . "$ROOT/scripts/lib/stage-preflight.sh"
 stage_preflight_env "$ROOT" || exit 1
+
+# --- required-caller check (extracted by test-harness-failfast-host.sh) ---
+# A2-1441 (A2-1429 feedback): a tool-list edit must not silently drop a
+# required /bin caller.  REQUIRED_CALLERS are always required in the
+# populated tools tree; sha256sum is required only when it was actually
+# built (build/bin/maux-llvm/sha256sum.bin exists non-empty).
+REQUIRED_CALLERS="cogsfetch httpget rand timesync host"
+check_required_callers() {  # $1 = populated tools dir, $2 = build bin dir
+    local dir=$1 bindir=${2:-} t missing=""
+    [ -n "$dir" ] && [ -d "$dir" ] || {
+        echo "workstation: required-caller check needs a tools dir (got '$dir')" >&2; return 2; }
+    for t in $REQUIRED_CALLERS; do
+        [ -s "$dir/$t" ] || missing="$missing $t"
+    done
+    if [ -n "$bindir" ] && [ -s "$bindir/sha256sum.bin" ] && [ ! -s "$dir/sha256sum" ]; then
+        missing="$missing sha256sum"
+    fi
+    if [ -n "$missing" ]; then
+        echo "workstation: missing required /bin caller(s):$missing (in $dir)" >&2
+        return 1
+    fi
+    return 0
+}
+# --- end required-caller check ---
 export PYTHONDONTWRITEBYTECODE=1
 export GOFLAGS="${GOFLAGS:--buildvcs=false}"
 
@@ -54,6 +78,10 @@ done
 for t in netd pppnetd service ifconfig route nslookup ping nc httpget; do
     [ -s "$W/tools/$t" ] || { echo "workstation: missing /bin/$t" >&2; exit 1; }
 done
+# A2-1441: required-caller presence in the populated tree (incl. the CoGS
+# Step B callers), plus sha256sum when built. Fails the build, not a boot.
+check_required_callers "$W/tools" "$ROOT/build/bin/maux-llvm" || exit 1
+echo "  required callers present: $REQUIRED_CALLERS"
 # The two peers run on the host. Keep them beside this checkout's card.
 stage_make tools/a2netgw "$ROOT/build/tools/a2slipd" >>"$W/tools.log" 2>&1 ||
     { tail -30 "$W/tools.log"; exit 1; }
@@ -214,3 +242,10 @@ rm -f "$W/guestbook.seed"
 for t in adduser deluser; do "$A2M" chmod "$OUT" /bin/$t 0700; done
 for t in bye shutdown mount umount fsck; do "$A2M" chmod "$OUT" /bin/$t 0700; done
 echo "tools in /bin: $("$A2M" ls "$OUT" /bin | wc -l)"
+# A2-1441: the populated tree is not enough -- prove the callers landed
+# in the image's /bin too (same fail-fast contract, before any boot).
+for t in $REQUIRED_CALLERS; do
+    "$A2M" ls -l "$OUT" /bin | grep -Eq " ${t}\$" ||
+        { echo "workstation: required caller /bin/$t missing from the image" >&2; exit 1; }
+done
+echo "  required callers present in image /bin: $REQUIRED_CALLERS"
