@@ -62,6 +62,7 @@ use crate::case::{
     CtCase, ct_gen,
     LhiCase, LhiInput, lhi_gen,
     CdfCase, cdf_gen,
+    MrrCase, mrr_gen,
 };
 use crate::guest::{self, CaptureSummary};
 use crate::ticket::FailureRecord;
@@ -1958,6 +1959,7 @@ find_arms! {
     "a2hud_progress" => ahp_gen(), AhpCase, crate::a2hud_progress::run_ahp_clean;
     "cogs_drv_fifo" => cdf_gen(), CdfCase, crate::cogs_drv_fifo::run_cdf_clean;
     "lsslot_hw_ids" => lhi_gen(), LhiCase, crate::lsslot_hw_ids::run_lhi_clean;
+    "maux_resolve_route" => mrr_gen(), MrrCase, crate::maux_resolve_route::run_mrr_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4716,7 +4718,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 72] = [
+const SLICES: [(&str, SliceFn); 73] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4789,6 +4791,7 @@ const SLICES: [(&str, SliceFn); 72] = [
     ("a2hud_progress", run_ahp_slice),
     ("cogs_drv_fifo", run_cdf_slice),
     ("lsslot_hw_ids", run_lhi_slice),
+    ("maux_resolve_route", run_mrr_slice),
 ];
 
 // Keep CardState referenced for coverage consumers of copy cases.
@@ -6537,6 +6540,77 @@ fn run_lhi_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("lsslot_hw_ids", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_mrr_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<MrrCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_maux_resolve_route", seed, budget), mrr_gen(), |case: MrrCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind {
+                    0 => "parse".into(),
+                    1 => "lookup".into(),
+                    2 => "table".into(),
+                    3 => "get".into(),
+                    4 => "sl0".into(),
+                    5 => "dmesg".into(),
+                    6 => "hosts".into(),
+                    7 => "resolv".into(),
+                    8 => "candidate".into(),
+                    9 | 10 => "build".into(),
+                    _ => "accept".into(),
+                });
+                if inp.kind == 0 && inp.text.contains(&b'\r') { a.coverage.insert("crlf".into()); }
+                if inp.kind == 1 && (inp.a & 3) == 1 { a.coverage.insert("fallback".into()); }
+                if inp.kind == 1 && (inp.a & 3) == 3 { a.coverage.insert("both_chips".into()); }
+                if inp.kind == 6 && inp.name.iter().any(|c| c.is_ascii_uppercase()) { a.coverage.insert("hosts_case".into()); }
+                if inp.kind == 8 { a.coverage.insert("search_list".into()); }
+                if inp.kind == 11 && inp.text.len() < 30 { a.coverage.insert("short_packet".into()); }
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::maux_resolve_route::run_mrr(&case, crate::maux_resolve_route::MrrMut::Clean) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::maux_resolve_route::mrr_witness_case());
+    let modes = crate::maux_resolve_route::MRR_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::maux_resolve_route::run_mrr(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::maux_resolve_route::run_mrr(c, crate::maux_resolve_route::MrrMut::Clean),
+            crate::maux_resolve_route::run_mrr(c, crate::maux_resolve_route::MrrMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("maux_resolve_route", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 fn run_rcp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     let budget = profile().cases(per_seed);

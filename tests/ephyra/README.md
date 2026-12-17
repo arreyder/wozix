@@ -51,7 +51,7 @@ CARGO_BUILD_JOBS=6 cargo run -- perfreplay <perfcase.json> [--mutate] # two iden
 CARGO_BUILD_JOBS=6 cargo run -- tinycase <tinycase.json> [--mutate]  # #6 tinyfmt {"v":i32,"h":u16} (A2-1100)
 CARGO_BUILD_JOBS=6 cargo run -- tinyreplay <tinycase.json> [--mutate] # two identical tinyfmt runs or exit 1
 CARGO_BUILD_JOBS=6 cargo run -- campaign [--cases 150] [--smoke] [--seeds 0xA21100,0xA21101] [--out PATH]
-    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 72 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276), rc_conf_parse (A2-1278), httpd_core_parse (A2-1280), telnet_iac_proto (A2-1283), pwdb_pwhash (A2-1285), spflash_core (A2-1300), inetd_telnet_text (A2-1302), bye_unit_handoff (A2-1306), idle_t1_rearm (A2-1309), a2bench_boot (A2-1305), bye_root_handoff (A2-1313), ssc_hold_tx_dirty (A2-1316), a2benchctl_wire (A2-1310), a2boot_auto_select (A2-1325), ksock_udp_reply (A2-1323), ksock_udp_mailbox (A2-1327), a2boot_c010_uname (A2-1331), msh_line_edit (A2-1332), userdb_core (A2-1339), spflash_direct_root (A2-1344), a2bench_by_handoff (A2-1345), a2boot_c010_release (A2-1347), bye_unit_chainboot (A2-1352), spflash_kernel_root (A2-1359), cogsbench_math_framing (A2-1364), cogsctl_framing (A2-1363), cogs_timesync_rtc (A2-1367), a2hud_progress (A2-1369), cogs_drv_fifo (A2-1371), lsslot_hw_ids (A2-1375)
+    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 73 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276), rc_conf_parse (A2-1278), httpd_core_parse (A2-1280), telnet_iac_proto (A2-1283), pwdb_pwhash (A2-1285), spflash_core (A2-1300), inetd_telnet_text (A2-1302), bye_unit_handoff (A2-1306), idle_t1_rearm (A2-1309), a2bench_boot (A2-1305), bye_root_handoff (A2-1313), ssc_hold_tx_dirty (A2-1316), a2benchctl_wire (A2-1310), a2boot_auto_select (A2-1325), ksock_udp_reply (A2-1323), ksock_udp_mailbox (A2-1327), a2boot_c010_uname (A2-1331), msh_line_edit (A2-1332), userdb_core (A2-1339), spflash_direct_root (A2-1344), a2bench_by_handoff (A2-1345), a2boot_c010_release (A2-1347), bye_unit_chainboot (A2-1352), spflash_kernel_root (A2-1359), cogsbench_math_framing (A2-1364), cogsctl_framing (A2-1363), cogs_timesync_rtc (A2-1367), a2hud_progress (A2-1369), cogs_drv_fifo (A2-1371), lsslot_hw_ids (A2-1375), maux_resolve_route (A2-1380)
 CARGO_BUILD_JOBS=6 cargo run -- guestcov [--slice copy|bank1] [--cases 24] [--out PATH]  # A2-1135 generator comparison
 tests/ephyra/scripts/run-campaign.sh [--cases 150] [--out PATH]  # same, under the 4 GiB cap
 ```
@@ -1501,6 +1501,60 @@ untouched. Run it under `ulimit -v 4194304`.
   `ProbeGateDropInternal`, `A2picoGateIgnoresCogs`, `FmtPluralBroken`,
   `FmtUnitBroken`, `FmtZeroUnknown`, `FmtDropsKib`).
 
+## A2-1380 slice (`maux_resolve_route`)
+
+- **`maux_resolve_route` (`src/maux_resolve_route.rs`, ROCK-72)**: the
+  A2-1374 `2fe464ba` shared Linux-style resolver and route table, pinned
+  read-only from the sibling a2-1374 tree (`$A2_MRR_TREE`, sibling
+  `a2-1374` default, fail-closed on drift). A generated case copies the
+  sha256-pinned header closure -- `sdk/maux/include/route_core.h`
+  (`7fb4cb43…`), `sdk/maux/include/resolve_core.h` (`f06d458d…`),
+  `sdk/maux/include/ipv4_text.h` (`723e327e…`),
+  `os/maux/netd/ipv4_core.h` (`6dc1a6fe…`),
+  `os/maux/netd/dns_core.h` (`462d77a7…`) and `os/maux/netd/vjhc.h`
+  (`155885dd…`) -- into a temp dir, compiles it with host
+  `gcc -std=gnu99 -O1 -Wall -Wextra -Werror`, and drives the real `rt_*` /
+  `rc_*` / `dns_*` functions through a transcript protocol. An
+  independent Rust model reimplements every pinned routine and compares
+  line-by-line: `rt_parse` (CIDR/netmask/metric/via/src, host-bit
+  masking, malformed-line rejection), `rt_lookup` (longest-prefix match,
+  lower metric wins a prefix tie, file order wins an exact tie,
+  interface eligibility and the single-chip fallback gated to exactly
+  one chip), `rt_sl0_routes` (`netd.conf` synthesis),
+  `rt_ifaces_from_dmesg` slot tags, `rt_format_table`/`rt_format_get`
+  text and bounds; `rc_hosts_lookup` (comments, aliases,
+  case-insensitive whole fields, CRLF, caps and over-long-token skips),
+  `rc_resolv_parse` (first `nameserver` wins, later lines validated,
+  `search` caps), `rc_candidates`/`rc_candidate` assembly,
+  `rc_dns_build_a` byte-identical to `dns_build_query` for valid names,
+  and `rc_dns_first_a` (compressed-name A reply accepted; wrong id/name,
+  NXDOMAIN, TC, no-question, truncated and malformed packets rejected).
+  The retained A2-1374 binaries are pinned by SHA-256 --
+  `build/bin/maux-llvm/route.bin` (`6ff79b66…`, 27,586 B) and
+  `host.bin` (`76cb7b2d…`, 21,210 B) -- together with 16 linked-symbol
+  machine-code slices (`rt_parse` `$44F7`, `rt_lookup` `$5696`,
+  `rt_format_table` `$2521`, `rt_format_get` `$2882`,
+  `rt_sl0_routes` `$4C54`, `rt_ifaces_from_dmesg` `$42E7`,
+  `maux_route_table` `$441F`, `maux_route_pick` `$55D4`,
+  `maux_ifaces_up` `$41BF`; `resolve_list` `$144B`, `chip_dns` `$1E48`,
+  `rc_resolv_parse` `$241B`, `read_file` `$2374`, `rc_dns_first_a`
+  `$2BA4`, `rc_dns_build_a` `$2985`, `rc_hosts_lookup` `$3354`; offset =
+  VMA - `$0800`) and the two A2-1374 flat-gcc host oracles
+  `sdk/maux/common/route_host_test.c` (`bf98980d…`, 93 checks) and
+  `resolve_host_test.c` (`d890fad4…`, 111 checks). Signatures are
+  `mrr:<input kind>` (`0` parse, `1` lookup, `2` table, `3` get, `4`
+  sl0, `5` dmesg, `6` hosts, `7` resolv, `8` candidate, `9`/`10` build,
+  `11` reply); 34 mutations kill (`MaskShift`, `MaskContig`,
+  `MetricInverted`, `FallbackBoth`, `EligibleOff`, `PrefixRange`,
+  `MaskContigParse`, `HostMask`, `UnknownKeyword`, `UnknownIface`,
+  `DmesgSlot`, `Sl0Metric`, `Sl0Mask`, `Sl0Gw`, `TableFlags`,
+  `TableMetric`, `GetVia`, `GetSrc`, `EqCiFold`, `TokOver`,
+  `TokCrDelim`, `ResolvLastNs`, `ResolvSearchCap`, `BuildId`, `BuildQd`,
+  `BuildLabel`, `BuildTrail`, `FirstId`, `FirstRcode`, `FirstTc`,
+  `FirstQd`, `FirstQname`, `FirstRdlen`, `Candidate`) and the witness
+  bundle stays `-Werror`-clean in a temp copy; the pinned bytes are
+  never touched.
+
 ## Pin index (artifact SHA-256 prefix -> owning slices)
 
 Shared DUT artifacts pinned by more than one slice. Update this
@@ -1575,3 +1629,13 @@ table in the same commit whenever a slice's pin constants change;
 | `lsslot_host_test.c` `8867dc84` | `lsslot_hw_ids` (72) |
 | `check-lsslot-cogs-io.py` `cbcb838a` | `lsslot_hw_ids` (72) |
 | `check-lsslot-rom.py` `f4de6824` | `lsslot_hw_ids` (72) |
+| `route_core.h` `7fb4cb43` | `maux_resolve_route` (73) |
+| `resolve_core.h` `f06d458d` | `maux_resolve_route` (73) |
+| `ipv4_text.h` `723e327e` | `maux_resolve_route` (73) |
+| `ipv4_core.h` `6dc1a6fe` | `maux_resolve_route` (73) |
+| `dns_core.h` `462d77a7` | `maux_resolve_route` (73) |
+| `vjhc.h` `155885dd` | `maux_resolve_route` (73) |
+| `route_host_test.c` `bf98980d` | `maux_resolve_route` (73) |
+| `resolve_host_test.c` `d890fad4` | `maux_resolve_route` (73) |
+| `route.bin` `6ff79b66` | `maux_resolve_route` (73) |
+| `host.bin` `76cb7b2d` | `maux_resolve_route` (73) |

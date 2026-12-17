@@ -80,3 +80,4 @@ pub mod a2hud_progress;
 pub mod cogs_timesync_rtc;
 pub mod lsslot_hw_ids;
 pub mod cogs_drv_fifo;
+pub mod maux_resolve_route;

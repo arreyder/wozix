@@ -15404,3 +15404,541 @@ fn mutate_lhi(c: &LhiCase, g: &mut Source) -> LhiCase {
 pub fn lhi_gen() -> impl ephyra::Gen<Value = LhiCase> {
     gen_lhi.with_shrink(shrink_lhi).with_mutate(mutate_lhi).boxed()
 }
+
+// ---- maux_resolve_route slice (A2-1380, ROCK-72) ----
+
+/// Upper bound on cases per `MrrCase` (the witness bundle needs 79).
+pub const MRR_MAX_INPUTS: usize = 80;
+
+/// One maux_resolve_route scenario. `kind` selects:
+///   0 `rt_parse` (`a` = max routes, `text` = route.conf)
+///   1 `rt_lookup` (`a` = ifaces, `b` = dst, `c` = max, `text`)
+///   2 `rt_format_table` (`a` = ifaces, `b` = cap, `text`)
+///   3 `rt_format_get` (`a` = dst, `b` = ifaces, `c` = cap, `text`)
+///   4 `rt_sl0_routes` (`a` = preloaded n, `b` = max, `text` = netd.conf)
+///   5 `rt_ifaces_from_dmesg` (`text` = driver log)
+///   6 `rc_hosts_lookup` (`a` = cap, `name`, `text` = hosts)
+///   7 `rc_resolv_parse` (`text` = resolv.conf)
+///   8 `rc_candidate` (`a` = i, `b` = cap, `name`, `text` = resolv.conf)
+///   9 `rc_dns_build_a` (`a` = id, `b` = cap, `name`)
+///  10 `dns_build_query` vs `rc_dns_build_a` (`a` = id, `b` = cap, `name`)
+///  11 `rc_dns_first_a` (`a` = id, `name` = qname, `text` = reply packet)
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MrrInput {
+    pub kind: u8,
+    pub a: u32,
+    pub b: u32,
+    pub c: u32,
+    pub d: u32,
+    pub text: Vec<u8>,
+    pub name: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MrrCase {
+    pub inputs: Vec<MrrInput>,
+}
+
+impl MrrCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= MRR_MAX_INPUTS
+            && self.inputs.iter().all(|i| {
+                i.kind <= 11
+                    && i.text.len() <= 4096
+                    && i.name.len() <= 256
+                    && match i.kind {
+                        // The transcript driver parses caps/counts with
+                        // `(int)strtol` and clamps them; keep them inside the
+                        // clamp ranges so model and driver see the same value
+                        // (dst fields may use the full u32 range).
+                        0 => i.a <= 32,
+                        1 => i.c <= 32,
+                        2 => i.b <= 1024,
+                        3 => i.c <= 1024,
+                        4 => i.a <= 32 && i.b <= 32,
+                        5 => true,
+                        6 => i.a <= 1024,
+                        7 => true,
+                        8 => i.a <= 64 && i.b <= 2048,
+                        9 | 10 => i.b <= 2048,
+                        _ => true,
+                    }
+            })
+    }
+
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 8
+            + self
+                .inputs
+                .iter()
+                .map(|i| {
+                    i.a as u64
+                        + i.b as u64
+                        + i.c as u64
+                        + i.d as u64
+                        + i.text.len() as u64
+                        + i.name.len() as u64
+                })
+                .sum::<u64>()
+    }
+}
+
+fn mrr_reply() -> Vec<u8> {
+    vec![
+        0x12, 0x34, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0, 1, b'a', 3, b'c', b'o', b'm', 0, 0, 1,
+        0, 1, 0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4,
+    ]
+}
+
+fn mrr_qd0_reply() -> Vec<u8> {
+    vec![
+        0x12, 0x34, 0x80, 0x80, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 5, 6,
+        7, 8,
+    ]
+}
+
+fn mrr_mk(kind: u8, a: u32, b: u32, c: u32, d: u32, text: &str, name: &str) -> MrrInput {
+    MrrInput {
+        kind,
+        a,
+        b,
+        c,
+        d,
+        text: text.as_bytes().to_vec(),
+        name: name.as_bytes().to_vec(),
+    }
+}
+
+fn mrr_mkbytes(kind: u8, a: u32, b: u32, c: u32, d: u32, text: Vec<u8>, name: &str) -> MrrInput {
+    MrrInput { kind, a, b, c, d, text, name: name.as_bytes().to_vec() }
+}
+
+/// The A2-1374 built-in table (`MAUX_ROUTE_DEFAULT_TEXT`).
+pub const MRR_DEFAULT_TABLE: &str = "10.42.0.0/24 dev w5100 src 10.42.0.2\n203.0.113.0/24 dev cogs\ndefault dev w5100 via 10.42.0.1 metric 100 src 10.42.0.2\n";
+
+/// One tripwire per mutation family; every input is part of the witness.
+pub fn mrr_witness_inputs() -> Vec<MrrInput> {
+    let mut v = vec![
+        // rt_parse: structure, host bits, bounds and malformed-line rejection.
+        mrr_mk(0, 8, 0, 0, 0, "10.42.0.0/24 dev w5100\n", ""),
+        mrr_mk(0, 8, 0, 0, 0, "10.42.0.55/24 dev w5100\n", ""),
+        mrr_mk(0, 8, 0, 0, 0, "10.42.0.0/33 dev w5100\n", ""),
+        mrr_mk(0, 8, 0, 0, 0, "10.42.0.0 netmask 255.0.255.0 dev w5100\n", ""),
+        mrr_mk(0, 8, 0, 0, 0, "10.42.0.0 netmask 255.255.255.0 dev w5100\n", ""),
+        mrr_mk(0, 8, 0, 0, 0, "10.42.0.0/24 dev w5100 via 10.42.0.300\n", ""),
+        mrr_mk(0, 8, 0, 0, 0, "10.42.0.0/24 dev w5100 src 10.42.0.256\n", ""),
+        mrr_mk(0, 8, 0, 0, 0, "10.42.0.0/24 dev w5100 metric 999\n", ""),
+        mrr_mk(0, 8, 0, 0, 0, "10.42.0.0/24 dev eth0\n", ""),
+        mrr_mk(0, 8, 0, 0, 0, "10.42.0.0/24 dev w5100 extra\n", ""),
+        mrr_mk(0, 8, 0, 0, 0, "default dev w5100 via 10.42.0.1 metric 100 src 10.42.0.2\n", ""),
+        mrr_mk(0, 8, 0, 0, 0, "# c\r\n\r\n10.42.0.0/24 dev w5100\r\n", ""),
+        mrr_mk(0, 8, 0, 0, 0, MRR_DEFAULT_TABLE, ""),
+        mrr_mk(0, 8, 0, 0, 0, "10.42.0.0/24 dev w5100 metric 30\n10.42.0.0/24 dev w5100 metric 10\n", ""),
+        mrr_mk(0, 8, 0, 0, 0, "10.42.0.0/24 dev w5100\n10.42.0.0/24 dev cogs\n", ""),
+    ];
+    let lpm = "10.42.0.0/28 dev cogs\n10.42.0.0/24 dev w5100\ndefault dev w5100 via 10.42.0.1 metric 100\n";
+    // rt_lookup: LPM, default, eligibility, metric and exact ties, fallback.
+    v.push(mrr_mk(1, 3, 0x0A2A0005, 8, 0, lpm, ""));
+    v.push(mrr_mk(1, 3, 0x0A2A00C8, 8, 0, lpm, ""));
+    v.push(mrr_mk(1, 3, 0x08080808, 8, 0, lpm, ""));
+    v.push(mrr_mk(1, 1, 0x08080808, 8, 0, MRR_DEFAULT_TABLE, ""));
+    v.push(mrr_mk(1, 3, 0x08080808, 8, 0, MRR_DEFAULT_TABLE, ""));
+    v.push(mrr_mk(1, 1, 0xCB007105, 8, 0, MRR_DEFAULT_TABLE, ""));
+    v.push(mrr_mk(1, 3, 0x0A2A0009, 8, 0, "10.42.0.0/24 dev w5100 metric 50\n10.42.0.0/24 dev cogs metric 20\n", ""));
+    v.push(mrr_mk(1, 3, 0x0A2A0009, 8, 0, "10.42.0.0/24 dev w5100 metric 20\n10.42.0.0/24 dev cogs metric 20\n", ""));
+    // rt_lookup: the single-chip fallback and its exact gate. The A2-1374
+    // oracle table (`route_host_test.c`) is mirrored verbatim.
+    let fallback_tab = "10.42.0.0/24 dev w5100\ndefault dev w5100 via 10.42.0.1\n";
+    v.push(mrr_mk(1, 2, 0x08080808, 8, 0, fallback_tab, ""));
+    v.push(mrr_mk(1, 2, 0x0A2A0005, 8, 0, fallback_tab, ""));
+    v.push(mrr_mk(1, 3, 0x08080808, 8, 0, fallback_tab, ""));
+    v.push(mrr_mk(1, 0, 0x08080808, 8, 0, fallback_tab, ""));
+    let no_default = "10.42.0.0/24 dev w5100\n";
+    v.push(mrr_mk(1, 1, 0x08080808, 8, 0, no_default, ""));
+    v.push(mrr_mk(1, 3, 0x08080808, 8, 0, no_default, ""));
+    // rt_format_table / rt_format_get text and bounds.
+    v.push(mrr_mk(2, 3, 600, 0, 0, MRR_DEFAULT_TABLE, ""));
+    v.push(mrr_mk(2, 3, 40, 0, 0, MRR_DEFAULT_TABLE, ""));
+    v.push(mrr_mk(3, 0x0A2A0005, 3, 128, 0, MRR_DEFAULT_TABLE, ""));
+    v.push(mrr_mk(3, 0xCB0071FA, 3, 128, 0, MRR_DEFAULT_TABLE, ""));
+    v.push(mrr_mk(3, 0x08080808, 3, 128, 0, MRR_DEFAULT_TABLE, ""));
+    // rt_sl0_routes synthesis.
+    v.push(mrr_mk(4, 0, 8, 0, 0, "ip 10.77.0.2\nmask 255.255.255.0\ngw 10.77.0.1\n", ""));
+    v.push(mrr_mk(4, 0, 8, 0, 0, "ip 10.77.0.2\nmask 255.0.255.0\ngw 10.77.0.1\n", ""));
+    // A full table returns the caller's count unchanged and appends nothing.
+    v.push(mrr_mk(4, 5, 2, 0, 0, "", ""));
+    v.push(mrr_mk(4, 5, 2, 0, 0, "ip 10.77.0.2\nmask 255.255.255.0\ngw 10.77.0.1\n", ""));
+    // rt_ifaces_from_dmesg tags.
+    v.push(mrr_mk(5, 0, 0, 0, 0, "Driver w5100: W5100 slot 3\nDriver cogs: CoGS slot 5\n", ""));
+    v.push(mrr_mk(5, 0, 0, 0, 0, "Driver w5100: W5100 slot 9\n", ""));
+    v.push(mrr_mk(5, 0, 0, 0, 0, "Driver cogs: CoGS slot 2\nnot a Driver w5100: W5100 slot\n", ""));
+    // rc_hosts_lookup: aliases, case, whole fields, CRLF, caps, truncation.
+    v.push(mrr_mk(6, 520, 0, 0, 0, "127.0.0.1 localhost\n203.0.113.5 lab1 lab-host apple2e\n# comment\n", "lab-host"));
+    v.push(mrr_mk(6, 520, 0, 0, 0, "127.0.0.1 localhost\n203.0.113.5 lab1 lab-host apple2e\n", "LAB-HOST"));
+    v.push(mrr_mk(6, 520, 0, 0, 0, "127.0.0.1 lab1\n", "lab"));
+    v.push(mrr_mk(6, 520, 0, 0, 0, "127.0.0.1 loop\r\n", "loop"));
+    v.push(mrr_mk(6, 520, 0, 0, 0, &format!("{} x\n", "1234567890".repeat(5)), "x"));
+    v.push(mrr_mk(6, 520, 0, 0, 0, "1.2.3.4 x\n1.2.3.5 x\n1.2.3.6 x\n", "x"));
+    v.push(mrr_mk(6, 4, 0, 0, 0, "1.2.3.4 x\n", "x"));
+    v.push(mrr_mk(6, 520, 0, 0, 0, &format!("1.2.3.4 {}\n", "x".repeat(200)), &"x".repeat(103)));
+    // An over-long hostname token would truncate to exactly this name if the
+    // overflow flag were ignored; the pinned core must skip it instead.
+    v.push(mrr_mk(6, 520, 0, 0, 0, &format!("1.2.3.4 {}\n", "x".repeat(70)), &"x".repeat(63)));
+    // rc_resolv_parse: first nameserver, invalid first, search caps, CRLF/tabs.
+    v.push(mrr_mk(7, 0, 0, 0, 0, "nameserver 10.42.0.1\nnameserver 203.0.113.1\nnameserver 1.1.1.1\n", ""));
+    v.push(mrr_mk(7, 0, 0, 0, 0, "nameserver 300.1.1.1\nnameserver 203.0.113.1\n", ""));
+    v.push(mrr_mk(7, 0, 0, 0, 0, "search a.com b.org c.com d.com e.com\n", ""));
+    v.push(mrr_mk(7, 0, 0, 0, 0, "# c\n\nnameserver\t203.0.113.1 # trailing\n", ""));
+    v.push(mrr_mk(7, 0, 0, 0, 0, "nameserver 203.0.113.1\r\n", ""));
+    // rc_candidate assembly.
+    v.push(mrr_mk(8, 0, 200, 0, 0, "search a.com b.org\n", "host"));
+    v.push(mrr_mk(8, 2, 200, 0, 0, "search a.com b.org\n", "host"));
+    v.push(mrr_mk(8, 3, 200, 0, 0, "search a.com b.org\n", "host"));
+    v.push(mrr_mk(8, 0, 5, 0, 0, "search a.com b.org\n", "host"));
+    v.push(mrr_mk(8, 0, 200, 0, 0, "search a.com\n", "host.x"));
+    // Query build: rc_dns_build_a bytes and the dns_build_query equivalence.
+    let long_label = "a".repeat(64);
+    v.push(mrr_mk(9, 0x1234, 64, 0, 0, "", "example.com"));
+    v.push(mrr_mk(10, 0x1234, 64, 0, 0, "", "example.com"));
+    v.push(mrr_mk(10, 7, 64, 0, 0, "", "a.b"));
+    v.push(mrr_mk(10, 1, 64, 0, 0, "", "a."));
+    v.push(mrr_mk(10, 1, 64, 0, 0, "", "a..b"));
+    v.push(mrr_mk(10, 1, 15, 0, 0, "", "a"));
+    v.push(mrr_mk(10, 1, 64, 0, 0, "", &long_label));
+    // Reply acceptance: compressed accept plus every reject class.
+    let reply = mrr_reply();
+    v.push(mrr_mkbytes(11, 0x1234, 0, 0, 0, reply.clone(), "a.com"));
+    v.push(mrr_mkbytes(11, 0x4321, 0, 0, 0, reply.clone(), "a.com"));
+    v.push(mrr_mkbytes(11, 0x1234, 0, 0, 0, reply.clone(), "b.com"));
+    v.push(mrr_mkbytes(11, 0x1234, 0, 0, 0, reply.clone(), "A.COM"));
+    let mut nx = reply.clone();
+    nx[3] = 0x83;
+    v.push(mrr_mkbytes(11, 0x1234, 0, 0, 0, nx, "a.com"));
+    let mut tc = reply.clone();
+    tc[2] |= 0x02;
+    v.push(mrr_mkbytes(11, 0x1234, 0, 0, 0, tc, "a.com"));
+    v.push(mrr_mkbytes(11, 0x1234, 0, 0, 0, mrr_qd0_reply(), "a.com"));
+    v.push(mrr_mkbytes(11, 0x1234, 0, 0, 0, reply[..11].to_vec(), "a.com"));
+    v.push(mrr_mkbytes(11, 0x1234, 0, 0, 0, reply[..25].to_vec(), "a.com"));
+    v.push(mrr_mkbytes(11, 0x1234, 0, 0, 0, reply[..reply.len() - 2].to_vec(), "a.com"));
+    let mut query = reply.clone();
+    query[2] &= !0x80;
+    v.push(mrr_mkbytes(11, 0x1234, 0, 0, 0, query, "a.com"));
+    let mut noans = reply.clone();
+    noans[6] = 0;
+    noans[7] = 0;
+    v.push(mrr_mkbytes(11, 0x1234, 0, 0, 0, noans, "a.com"));
+    v
+}
+
+/// One generated step; the pools keep `text`/`name` combinations real.
+fn mrr_join(pool: &[&str], g: &mut Source, max: usize) -> Vec<u8> {
+    let n = g.int(0usize..=max);
+    let mut s = String::new();
+    for _ in 0..n {
+        s.push_str(pool[g.index(pool.len())]);
+    }
+    s.into_bytes()
+}
+
+fn mrr_conf_pool() -> &'static [&'static str] {
+    &[
+        "10.42.0.0/24 dev w5100\n",
+        "10.42.0.0/28 dev cogs\n",
+        "10.42.0.99/24 dev w5100\n",
+        "10.42.0.0/33 dev w5100\n",
+        "10.42.0.0 netmask 255.0.255.0 dev w5100\n",
+        "10.42.0.0/24 dev eth0\n",
+        "10.42.0.0/24 dev w5100 metric 999\n",
+        "10.42.0.0/24 dev w5100 via 10.42.0.300\n",
+        "10.42.0.0/24 dev w5100 extra\n",
+        "default dev w5100 via 10.42.0.1 metric 100 src 10.42.0.2\n",
+        "203.0.113.0/24 dev cogs\n",
+        "# note\n",
+        "\r\n",
+    ]
+}
+
+const MRR_HOSTS_POOL: [&str; 6] = [
+    "127.0.0.1 localhost\n",
+    "203.0.113.5 lab1 lab-host\n",
+    "203.0.113.6 LAB-HOST a2bench\n",
+    "# comment\n",
+    "bad-token name\n",
+    "10.42.0.2 a2bench\r\n",
+];
+
+const MRR_RESOLV_POOL: [&str; 7] = [
+    "nameserver 10.42.0.1\n",
+    "nameserver 10.42.0.2\n",
+    "nameserver 300.1.1.1\n",
+    "search a.com\n",
+    "search b.org c.com\n",
+    "domain d.com\n",
+    "# comment\n",
+];
+
+const MRR_DMESG_POOL: [&str; 5] = [
+    "Driver w5100: W5100 slot 3\n",
+    "Driver cogs: CoGS slot 5\n",
+    "Driver w5100: W5100 slot 9\n",
+    "no W5100 found\n",
+    "Driver w5100: W5100 slot\n",
+];
+
+const MRR_NETD_POOL: [&str; 5] = [
+    "ip 10.77.0.2\n",
+    "mask 255.255.255.0\n",
+    "gw 10.77.0.1\n",
+    "mask 255.0.255.0\n",
+    "bogus x\n",
+];
+
+const MRR_NAME_POOL: [&str; 9] = [
+    "localhost", "lab-host", "LAB-HOST", "lab", "a2bench", "name", "x", "host", "example.com",
+];
+
+const MRR_ADDR_POOL: [u32; 8] = [
+    0x0A2A0005, 0x0A2A00C8, 0x08080808, 0xCB007105, 0x0A2A0000, 0xFFFFFFFF, 0, 0x7F000001,
+];
+
+fn mrr_packet(g: &mut Source) -> Vec<u8> {
+    match g.int(0u32..7) {
+        0 => mrr_reply(),
+        1 => {
+            let mut p = mrr_reply();
+            p[3] = 0x83;
+            p
+        }
+        2 => {
+            let mut p = mrr_reply();
+            p[2] |= 0x02;
+            p
+        }
+        3 => mrr_qd0_reply(),
+        4 => mrr_reply()[..11].to_vec(),
+        5 => mrr_reply()[..25].to_vec(),
+        _ => {
+            let r = mrr_reply();
+            r[..r.len() - 2].to_vec()
+        }
+    }
+}
+
+fn mrr_conf(g: &mut Source) -> Vec<u8> {
+    mrr_join(mrr_conf_pool(), g, 4)
+}
+
+fn mrr_input(g: &mut Source) -> MrrInput {
+    let kind = g.int(0u8..=11);
+    let ifaces = |g: &mut Source| match g.int(0u32..4) {
+        0 => 1,
+        1 => 2,
+        2 => 3,
+        _ => g.int(1u32..=7),
+    };
+    match kind {
+        0 => MrrInput { kind, a: g.int(1u32..=8), b: 0, c: 0, d: 0, text: mrr_conf(g), name: vec![] },
+        1 => {
+            let a = ifaces(g);
+            let b = MRR_ADDR_POOL[g.index(MRR_ADDR_POOL.len())];
+            MrrInput { kind, a, b, c: g.int(1u32..=8), d: 0, text: mrr_conf(g), name: vec![] }
+        }
+        2 => MrrInput {
+            kind,
+            a: ifaces(g),
+            b: g.int(0u32..=600),
+            c: 0,
+            d: 0,
+            text: mrr_conf(g),
+            name: vec![],
+        },
+        3 => MrrInput {
+            kind,
+            a: MRR_ADDR_POOL[g.index(MRR_ADDR_POOL.len())],
+            b: ifaces(g),
+            c: g.int(0u32..=200),
+            d: 0,
+            text: mrr_conf(g),
+            name: vec![],
+        },
+        4 => MrrInput {
+            kind,
+            a: g.int(0u32..=2),
+            b: g.int(1u32..=8),
+            c: 0,
+            d: 0,
+            text: mrr_join(&MRR_NETD_POOL, g, 4),
+            name: vec![],
+        },
+        5 => MrrInput {
+            kind,
+            a: 0,
+            b: 0,
+            c: 0,
+            d: 0,
+            text: mrr_join(&MRR_DMESG_POOL, g, 4),
+            name: vec![],
+        },
+        6 => MrrInput {
+            kind,
+            a: match g.int(0u32..3) {
+                0 => 4,
+                1 => 64,
+                _ => 520,
+            },
+            b: 0,
+            c: 0,
+            d: 0,
+            text: mrr_join(&MRR_HOSTS_POOL, g, 4),
+            name: MRR_NAME_POOL[g.index(MRR_NAME_POOL.len())].as_bytes().to_vec(),
+        },
+        7 => MrrInput {
+            kind,
+            a: 0,
+            b: 0,
+            c: 0,
+            d: 0,
+            text: mrr_join(&MRR_RESOLV_POOL, g, 4),
+            name: vec![],
+        },
+        8 => MrrInput {
+            kind,
+            a: g.int(0u32..=4),
+            b: match g.int(0u32..3) {
+                0 => 5,
+                1 => 64,
+                _ => 200,
+            },
+            c: 0,
+            d: 0,
+            text: mrr_join(&MRR_RESOLV_POOL, g, 3),
+            name: MRR_NAME_POOL[g.index(MRR_NAME_POOL.len())].as_bytes().to_vec(),
+        },
+        9 | 10 => MrrInput {
+            kind,
+            a: g.int(0u32..=0xFFFF),
+            b: match g.int(0u32..3) {
+                0 => 15,
+                1 => 64,
+                _ => 200,
+            },
+            c: 0,
+            d: 0,
+            text: vec![],
+            name: MRR_NAME_POOL[g.index(MRR_NAME_POOL.len())].as_bytes().to_vec(),
+        },
+        _ => MrrInput {
+            kind,
+            a: if g.bool_with(0.5) { 0x1234 } else { g.int(0u32..=0xFFFF) },
+            b: 0,
+            c: 0,
+            d: 0,
+            text: mrr_packet(g),
+            name: MRR_NAME_POOL[g.index(MRR_NAME_POOL.len())].as_bytes().to_vec(),
+        },
+    }
+}
+
+fn gen_mrr(g: &mut Source) -> MrrCase {
+    let mut inputs: Vec<MrrInput> = Vec::new();
+    match g.int(0u32..5) {
+        0 => inputs = mrr_witness_inputs(),
+        1 => {
+            for kind in 0u8..=11 {
+                let mut one = mrr_input(g);
+                one.kind = kind;
+                inputs.push(one);
+            }
+        }
+        2 => {
+            let n = g.int(2usize..=MRR_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(mrr_input(g));
+            }
+        }
+        3 => {
+            let mut kept = mrr_witness_inputs();
+            let i = g.index(kept.len());
+            kept[i] = mrr_input(g);
+            inputs = kept;
+        }
+        _ => inputs.push(mrr_input(g)),
+    }
+    inputs.truncate(MRR_MAX_INPUTS);
+    MrrCase { inputs }
+}
+
+fn shrink_mrr(c: &MrrCase, visitor: &mut dyn FnMut(MrrCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: MrrCase, visitor: &mut dyn FnMut(MrrCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(MrrCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        for field in 0..4usize {
+            let mut v = c.clone();
+            let pulled = match field {
+                0 if v.inputs[i].a != 0 => {
+                    v.inputs[i].a = 0;
+                    true
+                }
+                1 if v.inputs[i].b != 0 => {
+                    v.inputs[i].b = 0;
+                    true
+                }
+                2 if v.inputs[i].c != 0 => {
+                    v.inputs[i].c = 0;
+                    true
+                }
+                3 if v.inputs[i].d != 0 => {
+                    v.inputs[i].d = 0;
+                    true
+                }
+                _ => false,
+            };
+            if pulled {
+                try_visit(v, visitor)?;
+            }
+        }
+        let mut v = c.clone();
+        if !v.inputs[i].text.is_empty() {
+            let half = v.inputs[i].text.len() / 2;
+            v.inputs[i].text.truncate(half);
+            try_visit(v, visitor)?;
+        }
+        let mut v = c.clone();
+        if !v.inputs[i].name.is_empty() {
+            let half = v.inputs[i].name.len() / 2;
+            v.inputs[i].name.truncate(half);
+            try_visit(v, visitor)?;
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_mrr(c: &MrrCase, g: &mut Source) -> MrrCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = mrr_input(g);
+    } else if m.inputs.len() < MRR_MAX_INPUTS {
+        m.inputs.push(mrr_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the maux_resolve_route slice, shrinker/mutator attached.
+pub fn mrr_gen() -> impl ephyra::Gen<Value = MrrCase> {
+    gen_mrr.with_shrink(shrink_mrr).with_mutate(mutate_mrr).boxed()
+}
