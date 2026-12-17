@@ -18,6 +18,7 @@
 static uint8_t img_buf[WCTL_MOD_MAX];
 static uint8_t in_buf[WCTL_EXEC_IN_MAX];
 static uint8_t out_buf[WCTL_EXEC_OUT_MAX];
+static wpuctl_module_t mod_entries[4];
 
 /* --- guest slot bus ---------------------------------------------------- */
 typedef struct {
@@ -29,7 +30,7 @@ static volatile uint8_t *regp(const guest_ctx_t *g, uint8_t reg)
     return (volatile uint8_t *)(uintptr_t)(0xC000u + ((uint16_t)g->slot << 4) + reg);
 }
 
-static int guest_put(void *ctx, uint8_t byte)
+static __attribute__((noinline)) int guest_put(void *ctx, uint8_t byte)
 {
     guest_ctx_t *g = (guest_ctx_t *)ctx;
     uint32_t budget = 200000u;
@@ -42,7 +43,7 @@ static int guest_put(void *ctx, uint8_t byte)
     return -1;
 }
 
-static int guest_get(void *ctx, uint8_t *out)
+static __attribute__((noinline)) int guest_get(void *ctx, uint8_t *out)
 {
     guest_ctx_t *g = (guest_ctx_t *)ctx;
     if (*regp(g, WCTL_REG_RXCNT) == 0u)
@@ -119,7 +120,8 @@ static void usage(void)
     puts("  load <mod.wpu>     load a wpu_mod_v1 module file");
     puts("  exec <id> [hex]    run module id with hex input bytes");
     puts("  unload <id>        unload module id");
-    puts("  status             print card capability/status banner");
+    puts("  list               list loaded modules");
+    puts("  status             print card capability/status banner + modules");
 }
 
 static int parse_id(const char *s, uint32_t *out)
@@ -201,8 +203,8 @@ int main(int argc, char **argv)
     }
 
     if (strcmp(cmd, "ping") != 0 && strcmp(cmd, "status") != 0 &&
-        strcmp(cmd, "load") != 0 && strcmp(cmd, "exec") != 0 &&
-        strcmp(cmd, "unload") != 0) {
+        strcmp(cmd, "list") != 0 && strcmp(cmd, "load") != 0 &&
+        strcmp(cmd, "exec") != 0 && strcmp(cmd, "unload") != 0) {
         usage();
         return 2;
     }
@@ -219,8 +221,28 @@ int main(int argc, char **argv)
         puts("pong");
         return 0;
     }
-    if (strcmp(cmd, "status") == 0) {
-        print_caps(&caps);
+    if (strcmp(cmd, "status") == 0 || strcmp(cmd, "list") == 0) {
+        wpuctl_module_t *entries = mod_entries;
+        uint16_t count = 0u, k;
+        uint8_t slots = 0u;
+        int rc;
+        if (strcmp(cmd, "status") == 0)
+            print_caps(&caps);
+        rc = wpuctl_list(&client, entries, 4, &count, &slots);
+        if (report_rc("list", &client, rc) != 0)
+            return 1;
+        if (count == 0u) {
+            puts("modules (none)");
+            return 0;
+        }
+        printf("modules %u\n", (unsigned)count);
+        for (k = 0; k < count; k++)
+            printf("  slot %u id 0x%08lx code %u execs %u flags 0x%02x\n",
+                   (unsigned)entries[k].slot,
+                   (unsigned long)entries[k].module_id,
+                   (unsigned)entries[k].code_size,
+                   (unsigned)entries[k].exec_count,
+                   (unsigned)entries[k].flags);
         return 0;
     }
     if (strcmp(cmd, "load") == 0) {

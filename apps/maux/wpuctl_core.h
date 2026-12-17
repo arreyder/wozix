@@ -50,6 +50,16 @@
 #define WCTL_BR_LOAD_END 0x22u
 #define WCTL_BR_EXEC 0x23u
 #define WCTL_BR_UNLOAD 0x24u
+#define WCTL_BR_LIST_MODULES 0x26u /* A2-1571 */
+#define WCTL_OP_LIST_MODULES WCTL_BR_LIST_MODULES
+#define WCTL_BST_BAD_PAYLOAD 0x28u
+#define WCTL_LIST_ENTRY_LEN 10u
+#define WCTL_LIST_OFF_MOD_ID 0u
+#define WCTL_LIST_OFF_CODE_SIZE 4u
+#define WCTL_LIST_OFF_EXEC_COUNT 6u
+#define WCTL_LIST_OFF_FLAGS 8u
+#define WCTL_LIST_OFF_SLOT 9u
+#define WCTL_LIST_FLAG_LOADED 0x01u
 #define WCTL_BR_RSP(t) ((uint8_t)(WCTL_RSP_BIT | (t)))
 #define WCTL_BST_OK 0x00u
 #define WCTL_BST_NO_MODULE 0x20u
@@ -402,6 +412,57 @@ static inline int wpuctl_exec(wpuctl_t *c, uint32_t id, const uint8_t *in,
     if (out_got)
         *out_got = out_len;
     return WCTL_OK;
+}
+
+typedef struct {
+    uint32_t module_id;
+    uint16_t code_size;
+    uint16_t exec_count;
+    uint8_t flags;
+    uint8_t slot;
+} wpuctl_module_t;
+
+/* Parse a LIST_MODULES response payload; strict length agreement with
+ * the entry count is required (truncated/malformed -> E_BADRESP). */
+static inline int wpuctl_list_parse(const uint8_t *p, uint16_t len,
+                                    wpuctl_module_t *out, uint16_t cap,
+                                    uint16_t *count_out, uint8_t *slots_out)
+{
+    uint16_t count, i;
+    if (!p || len < 2u)
+        return WCTL_E_BADRESP;
+    count = p[1];
+    if ((uint32_t)len != 2u + (uint32_t)count * WCTL_LIST_ENTRY_LEN)
+        return WCTL_E_BADRESP;
+    if (count > cap || (count != 0u && !out))
+        return WCTL_E_BADRESP;
+    if (slots_out)
+        *slots_out = p[0];
+    for (i = 0; i < count; i++) {
+        const uint8_t *e = p + 2u + (uint32_t)i * WCTL_LIST_ENTRY_LEN;
+        out[i].module_id = wctl_rd32(e + WCTL_LIST_OFF_MOD_ID);
+        out[i].code_size = wctl_rd16(e + WCTL_LIST_OFF_CODE_SIZE);
+        out[i].exec_count = wctl_rd16(e + WCTL_LIST_OFF_EXEC_COUNT);
+        out[i].flags = e[WCTL_LIST_OFF_FLAGS];
+        out[i].slot = e[WCTL_LIST_OFF_SLOT];
+    }
+    if (count_out)
+        *count_out = count;
+    return WCTL_OK;
+}
+
+static inline int wpuctl_list(wpuctl_t *c, wpuctl_module_t *out, uint16_t cap,
+                              uint16_t *count_out, uint8_t *slots_out)
+{
+    static uint8_t pl[WCTL_PAYLOAD_MAX];
+    uint16_t n = 0u;
+    int rc = wctl_expect(c, WCTL_BR_LIST_MODULES, NULL, 0,
+                         WCTL_BR_RSP(WCTL_BR_LIST_MODULES), pl, &n);
+    if (rc == WCTL_E_TIMEOUT && !c->seen)
+        return WCTL_E_NODEV;
+    if (rc != WCTL_OK)
+        return rc;
+    return wpuctl_list_parse(pl, n, out, cap, count_out, slots_out);
 }
 
 static inline int wpuctl_unload(wpuctl_t *c, uint32_t id)

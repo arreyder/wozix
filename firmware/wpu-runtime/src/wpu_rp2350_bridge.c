@@ -14,7 +14,8 @@
 #define BR_MASK \
     ((1ull << WPU_BR_T_LOAD_BEGIN) | (1ull << WPU_BR_T_LOAD_CHUNK) |    \
      (1ull << WPU_BR_T_LOAD_END) | (1ull << WPU_BR_T_EXEC) |            \
-     (1ull << WPU_BR_T_UNLOAD) | (1ull << WPU_BR_T_RESET_ALL))
+     (1ull << WPU_BR_T_UNLOAD) | (1ull << WPU_BR_T_RESET_ALL) |          \
+     (1ull << WPU_BR_T_LIST_MODULES))
 
 static void reply_err(wpu_proto_t *p, wpu_ring_t *tx, uint8_t type,
                       uint8_t seq, uint8_t status, uint8_t subcode)
@@ -46,6 +47,8 @@ static void clear_slot(wpu_bridge_t *b, uint32_t idx)
     b->slots[idx].module_id = 0u;
     b->slots[idx].len = 0u;
     b->slots[idx].loaded = 0u;
+    b->slots[idx].flags = 0u;
+    b->slots[idx].exec_count = 0u;
 }
 
 static int bridge_hook(void *ctx, wpu_proto_t *p, wpu_ring_t *tx,
@@ -215,6 +218,8 @@ static int on_load_end(wpu_bridge_t *b, wpu_proto_t *p, wpu_ring_t *tx,
         return 1;
     }
     s->loaded = 1u;
+    s->flags = WPU_BR_LIST_FLAG_LOADED;
+    s->exec_count = 0u;
     /* Success: end the load without clearing the verified slot. */
     b->loading = 0u;
     b->load_slot = 0u;
@@ -308,6 +313,50 @@ static int on_exec(wpu_bridge_t *b, wpu_proto_t *p, wpu_ring_t *tx,
         }
     }
     b->execs_ok++;
+    if (b->slots[idx].exec_count < 0xFFFFu)
+        b->slots[idx].exec_count++;
+    return 1;
+}
+
+static int on_list_modules(wpu_bridge_t *b, wpu_proto_t *p, wpu_ring_t *tx,
+                           uint8_t seq, const uint8_t *pl, uint16_t len)
+{
+    uint8_t out[WPU_PAYLOAD_MAX];
+    uint32_t i;
+    uint16_t n = 2u;
+    uint8_t count = 0u;
+
+    (void)pl;
+    if (len != 0u) {
+        reply_err(p, tx, WPU_BR_T_LIST_MODULES, seq, WPU_BST_BAD_PAYLOAD,
+                  WPU_OK);
+        return 1;
+    }
+    for (i = 0; i < WPU_BRIDGE_SLOTS; i++) {
+        const wpu_bridge_slot_t *s = &b->slots[i];
+        wpu_header_t hdr;
+        const uint8_t *code = NULL;
+        uint16_t code_size;
+
+        if (s->len == 0u || !s->loaded)
+            continue;
+        if (n + WPU_BR_LIST_ENTRY_LEN > WPU_PAYLOAD_MAX)
+            break; /* strictly bounded: never emit a partial entry */
+        code_size = s->len;
+        if (wpu_parse_header(s->image, s->len, &hdr, &code) == WPU_OK)
+            code_size = (uint16_t)hdr.code_len;
+        wpu_wr32(out + n + WPU_BR_LIST_OFF_MOD_ID, s->module_id);
+        wpu_wr16(out + n + WPU_BR_LIST_OFF_CODE_SIZE, code_size);
+        wpu_wr16(out + n + WPU_BR_LIST_OFF_EXEC_COUNT, s->exec_count);
+        out[n + WPU_BR_LIST_OFF_FLAGS] = s->flags;
+        out[n + WPU_BR_LIST_OFF_SLOT] = (uint8_t)i;
+        n = (uint16_t)(n + WPU_BR_LIST_ENTRY_LEN);
+        count++;
+    }
+    out[0] = (uint8_t)WPU_BRIDGE_SLOTS;
+    out[1] = count;
+    (void)wpu_proto_send(p, tx, WPU_BR_RSP(WPU_BR_T_LIST_MODULES), seq,
+                         WPU_BST_OK, out, n);
     return 1;
 }
 
@@ -354,6 +403,8 @@ static int bridge_hook(void *ctx, wpu_proto_t *p, wpu_ring_t *tx, uint8_t type,
         return on_exec(b, p, tx, seq, payload, len);
     case WPU_BR_T_UNLOAD:
         return on_unload(b, p, tx, seq, payload, len);
+    case WPU_BR_T_LIST_MODULES:
+        return on_list_modules(b, p, tx, seq, payload, len);
     case WPU_BR_T_RESET_ALL:
         if (len != 0u) {
             reply_err(p, tx, WPU_BR_T_RESET_ALL, seq,

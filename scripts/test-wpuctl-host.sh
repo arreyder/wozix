@@ -23,4 +23,22 @@ build/wpuctl-host/wpuctl_host -h >/dev/null
 build/wpuctl-host/wpuctl_host --help >/dev/null
 build/wpuctl-host/wpuctl_host -h | head -n 1
 
+echo "== wpuctl slot-I/O single-bus-cycle check (A2-1571) =="
+python3 -I -B scripts/check-wpuctl-slotio.py --self-test
+if [ -f build/bin/maux-llvm/wpuctl.bin.elf ]; then
+    python3 -I -B scripts/check-wpuctl-slotio.py
+else
+    echo "slotio: SKIP (build/bin/maux-llvm/wpuctl.bin.elf not built; run a2build-fast <root> wpuctl)"
+fi
+
+echo "== stage-preflight direct-image hint (A2-1571) =="
+hint_out=$(mktemp)
+. scripts/lib/stage-preflight.sh
+stage_preflight_direct_image_hint "$(mktemp -d)" 2>"$hint_out" || true
+grep -q "os/maux/build.sh patched" "$hint_out"
+grep -q "third_party/src/maux" "$hint_out"
+grep -q "MAUXPLAY.SYSTEM" "$hint_out"
+rm -f "$hint_out"
+echo "preflight hint: PASS"
+
 echo "test-wpuctl-host: PASS"

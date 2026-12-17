@@ -55,6 +55,15 @@ static void check_constants(void)
     CHECK(WCTL_EXEC_OUT_MAX == WPU_BRIDGE_EXEC_OUT_MAX);
     CHECK(WCTL_REG_TX == WPU_REG_TX && WCTL_REG_RX == WPU_REG_RX);
     CHECK(WCTL_REG_RXCNT == WPU_REG_RXCNT && WCTL_REG_TXFREE == WPU_REG_TXFREE);
+    CHECK(WCTL_BR_LIST_MODULES == WPU_BR_T_LIST_MODULES);
+    CHECK(WCTL_OP_LIST_MODULES == WPU_OP_LIST_MODULES);
+    CHECK(WCTL_LIST_ENTRY_LEN == WPU_BR_LIST_ENTRY_LEN);
+    CHECK(WCTL_LIST_OFF_MOD_ID == WPU_BR_LIST_OFF_MOD_ID);
+    CHECK(WCTL_LIST_OFF_CODE_SIZE == WPU_BR_LIST_OFF_CODE_SIZE);
+    CHECK(WCTL_LIST_OFF_EXEC_COUNT == WPU_BR_LIST_OFF_EXEC_COUNT);
+    CHECK(WCTL_LIST_OFF_FLAGS == WPU_BR_LIST_OFF_FLAGS);
+    CHECK(WCTL_LIST_OFF_SLOT == WPU_BR_LIST_OFF_SLOT);
+    CHECK(WCTL_LIST_FLAG_LOADED == WPU_BR_LIST_FLAG_LOADED);
     /* CRC-16/CCITT-FALSE standard check value. */
     CHECK(wctl_crc16((const uint8_t *)"123456789", 9) == 0x29B1u);
     CHECK(wpu_crc16((const uint8_t *)"123456789", 9) == 0x29B1u);
@@ -97,6 +106,8 @@ typedef struct {
     int present;          /* 0 = empty slot: bytes vanish, nothing answers */
     long corrupt_at_put;  /* flip the byte with this put ordinal; -1 = off */
     long puts;
+    long flip_resp_at;    /* flip response byte with this get ordinal; -1 = off */
+    long resp_gets;
 } loop_ctx_t;
 
 static loop_ctx_t loop_ctx;
@@ -128,7 +139,12 @@ static int loop_get(void *vctx, uint8_t *out)
     pump();
     if (!lc->present)
         return 0;
-    return wpu_ring_read(&tx_ring, out, 1) == 1u ? 1 : 0;
+    if (wpu_ring_read(&tx_ring, out, 1) != 1u)
+        return 0;
+    if (lc->resp_gets == lc->flip_resp_at)
+        *out = (uint8_t)(*out ^ 0xFFu);
+    lc->resp_gets++;
+    return 1;
 }
 
 static void setup(int present)
@@ -143,6 +159,8 @@ static void setup(int present)
     loop_ctx.present = present;
     loop_ctx.corrupt_at_put = -1;
     loop_ctx.puts = 0;
+    loop_ctx.flip_resp_at = -1;
+    loop_ctx.resp_gets = 0;
     bus.ctx = &loop_ctx;
     bus.put = loop_put;
     bus.get = loop_get;
@@ -330,13 +348,99 @@ static void scenario_rejections(void)
     CHECK(wpuctl_ping(&client) == WCTL_OK);
 }
 
+static const wpuctl_module_t *find_mod(const wpuctl_module_t *m, uint16_t n,
+                                        uint32_t id)
+{
+    uint16_t i;
+    for (i = 0; i < n; i++)
+        if (m[i].module_id == id)
+            return &m[i];
+    return NULL;
+}
+
+static void scenario_list(void)
+{
+    wpuctl_module_t mods[4];
+    uint16_t count = 99u;
+    uint8_t slots = 0u;
+    uint32_t result = 0u;
+    uint8_t out[4];
+    uint16_t got = 0u;
+    const wpuctl_module_t *e;
+    /* hand-built malformed/valid LIST payloads for the parse helper */
+    uint8_t pl[32];
+
+    setup(1);
+    CHECK(wpuctl_list(&client, mods, 4, &count, &slots) == WCTL_OK);
+    CHECK(count == 0u && slots == WPU_BRIDGE_SLOTS);
+
+    /* parse-helper malformed shapes: truncated, count/length mismatch,
+     * over-capacity, and one valid hand-built payload. */
+    memset(pl, 0, sizeof pl);
+    pl[0] = 2u;
+    pl[1] = 2u; /* claims 2 entries, buffer below is truncated */
+    CHECK(wpuctl_list_parse(pl, 12, mods, 4, &count, &slots) == WCTL_E_BADRESP);
+    CHECK(wpuctl_list_parse(pl, 1, mods, 4, &count, &slots) == WCTL_E_BADRESP);
+    pl[1] = 1u;
+    wctl_wr32(pl + 2, 0x77u);
+    wctl_wr16(pl + 6, 12u);
+    wctl_wr16(pl + 8, 3u);
+    pl[10] = WCTL_LIST_FLAG_LOADED;
+    pl[11] = 1u;
+    CHECK(wpuctl_list_parse(pl, 12, mods, 4, &count, &slots) == WCTL_OK &&
+          count == 1u && mods[0].module_id == 0x77u && mods[0].code_size == 12u &&
+          mods[0].exec_count == 3u && mods[0].slot == 1u);
+    CHECK(wpuctl_list_parse(pl, 12, mods, 0, &count, &slots) == WCTL_E_BADRESP);
+
+    CHECK(wpuctl_load(&client, mod_crc, (uint16_t)len_crc) == WCTL_OK);
+    CHECK(wpuctl_load(&client, mod_add, (uint16_t)len_add) == WCTL_OK);
+    CHECK(wpuctl_list(&client, mods, 4, &count, &slots) == WCTL_OK && count == 2u);
+    e = find_mod(mods, count, 0xA201);
+    CHECK(e != NULL && e->code_size == 16u && e->exec_count == 0u &&
+          e->flags == WCTL_LIST_FLAG_LOADED);
+    e = find_mod(mods, count, 0xA204);
+    CHECK(e != NULL && e->code_size == 12u && e->exec_count == 0u);
+
+    /* exec_count increments on successful exec only */
+    CHECK(wpuctl_exec(&client, 0xA201, (const uint8_t *)"123456789", 9, 0,
+                      &result, out, &got) == WCTL_OK);
+    CHECK(wpuctl_exec(&client, 0xA201, (const uint8_t *)"123456789", 9, 0,
+                      &result, out, &got) == WCTL_OK);
+    CHECK(wpuctl_exec(&client, 0xA204, NULL, 0, 0, &result, out, &got) == WCTL_OK);
+    CHECK(wpuctl_list(&client, mods, 4, &count, &slots) == WCTL_OK && count == 2u);
+    e = find_mod(mods, count, 0xA201);
+    CHECK(e != NULL && e->exec_count == 2u);
+    e = find_mod(mods, count, 0xA204);
+    CHECK(e != NULL && e->exec_count == 1u);
+
+    /* malformed wire response: flip first payload byte -> CRC rejects it,
+     * counts unchanged, next list recovers. */
+    loop_ctx.resp_gets = 0;
+    loop_ctx.flip_resp_at = 8; /* header(8) then payload[0] */
+    CHECK(wpuctl_list(&client, mods, 4, &count, &slots) == WCTL_E_BADRESP);
+    loop_ctx.flip_resp_at = -1;
+    CHECK(wpuctl_list(&client, mods, 4, &count, &slots) == WCTL_OK && count == 2u);
+    e = find_mod(mods, count, 0xA201);
+    CHECK(e != NULL && e->exec_count == 2u);
+
+    /* post-unload removal */
+    CHECK(wpuctl_unload(&client, 0xA204) == WCTL_OK);
+    CHECK(wpuctl_list(&client, mods, 4, &count, &slots) == WCTL_OK && count == 1u);
+    CHECK(find_mod(mods, count, 0xA201) != NULL);
+    CHECK(find_mod(mods, count, 0xA204) == NULL);
+}
+
 static void scenario_missing_slot(void)
 {
     wpuctl_caps_t caps;
+    wpuctl_module_t mods[2];
+    uint16_t count = 0u;
     setup(0);
     CHECK(wpuctl_probe(&client, &caps) == WCTL_E_NODEV);
     wpuctl_init(&client, &bus);
     CHECK(wpuctl_ping(&client) == WCTL_E_NODEV);
+    wpuctl_init(&client, &bus);
+    CHECK(wpuctl_list(&client, mods, 2, &count, NULL) == WCTL_E_NODEV);
 }
 
 int main(void)
@@ -345,6 +449,7 @@ int main(void)
     check_helpers();
     build_modules();
     scenario_happy();
+    scenario_list();
     scenario_rejections();
     scenario_missing_slot();
     printf("test_wpuctl_loopback: %d checks, %d failures\n", checks, failures);

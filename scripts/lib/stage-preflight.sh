@@ -168,6 +168,26 @@ stage_make() {
         "$STAGE_PREFLIGHT_ROOT/build/$_sp_target" "$@"
 }
 
+# stage_preflight_direct_image_hint ROOT -- A2-1571: when the direct-minix
+# image metadata (build/direct/maux/build/MAUXPLAY.SYSTEM) is missing, name
+# the exact prerequisites instead of letting test-65c02-code.sh --built or
+# build-direct-minix-image.sh fail later with a bare "run patched first".
+# Hint only: never fails, never builds anything.
+stage_preflight_direct_image_hint() {
+    _sp_root=${1:?stage_preflight_direct_image_hint: ROOT required}
+    _sp_sys="$_sp_root/build/direct/maux/build/MAUXPLAY.SYSTEM"
+    if [ ! -f "$_sp_sys" ]; then
+        echo "stage-preflight: $_sp_sys missing (fresh worktree?). Prerequisites:" >&2
+        echo "  1. seed the pristine pinned clone at third_party/src/maux" >&2
+        echo "     (os/maux/build.sh clones maux-os/maux @ 599db109a251b7e774198aaeadbb632b77592975;" >&2
+        echo "      an existing canonical clone may be copied there instead)" >&2
+        echo "  2. run: bash os/maux/build.sh patched" >&2
+        echo "     (applies third_party/patches/maux/*.patch; builds third_party/src/maux-patched/build/play.po)" >&2
+        echo "  3. then run the full gate once: sh scripts/test-65c02-code.sh" >&2
+        echo "     (--built reuses the image it stages; it does not build one)" >&2
+    fi
+}
+
 # stage_jobs -- parallel make width. A2-875: nproc-4, at least 1 and at most
 # 12, so cores stay free for MAME's serial pacing and the terminals.
 # A2_MAKE_JOBS overrides.

@@ -10,6 +10,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 . scripts/lib/stage-preflight.sh
 stage_preflight_env "$ROOT"
+stage_preflight_direct_image_hint "$ROOT"
 case $#:$* in
     0:) scripts/build-direct-minix-image.sh ;;
     1:--built) ;;  # skip the image rebuild; still stages build/bin/maux/* and build/65c02-code/drivers/

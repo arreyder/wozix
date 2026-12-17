@@ -36,6 +36,8 @@
                                      out_len u16, input[in_len]            */
 #define WPU_BR_T_UNLOAD     0x24u /* payload: module_id u32                */
 #define WPU_BR_T_RESET_ALL  0x25u /* payload: empty; unload all + zero mem */
+#define WPU_BR_T_LIST_MODULES 0x26u /* payload: empty (A2-1571) */
+#define WPU_OP_LIST_MODULES WPU_BR_T_LIST_MODULES /* brief alias */
 
 #define WPU_BR_RSP(t) ((uint8_t)(WPU_T_RSP_BIT | (t)))
 
@@ -57,7 +59,22 @@
  *   LOAD_BEGIN/CHUNK/END/UNLOAD/RESET_ALL: empty payload, status OK
  *   EXEC: payload = result u32 LE, then out_len bytes read back from
  *         linear memory at offset 0.
+ *   LIST_MODULES: payload = slot_count u8, entry_count u8, then
+ *         entry_count entries of WPU_BR_LIST_ENTRY_LEN bytes each:
+ *         module_id u32 LE, code_size u16 LE (header code_len),
+ *         exec_count u16 LE (successful execs), flags u8
+ *         (WPU_BR_LIST_FLAG_LOADED), slot u8.  Only loaded slots are
+ *         listed; the frame is strictly bounded by WPU_PAYLOAD_MAX.
  */
+
+/* --- LIST_MODULES entry layout (A2-1571, append-only) -------------------- */
+#define WPU_BR_LIST_ENTRY_LEN 10u /* 4 + 2 + 2 + 1 + 1 */
+#define WPU_BR_LIST_FLAG_LOADED 0x01u
+#define WPU_BR_LIST_OFF_MOD_ID 0u   /* u32 LE */
+#define WPU_BR_LIST_OFF_CODE_SIZE 4u /* u16 LE: header code_len */
+#define WPU_BR_LIST_OFF_EXEC_COUNT 6u /* u16 LE: successful execs, saturating */
+#define WPU_BR_LIST_OFF_FLAGS 8u    /* u8: WPU_BR_LIST_FLAG_* */
+#define WPU_BR_LIST_OFF_SLOT 9u     /* u8: bridge slot index */
 
 /* --- Bounds --------------------------------------------------------------- */
 #define WPU_BRIDGE_SLOTS   2u
@@ -68,9 +85,10 @@
 
 typedef struct {
     uint32_t module_id;
-    uint16_t len;     /* bytes assembled; 0 = empty slot */
-    uint8_t loaded;   /* 1 once LOAD_END verified the image */
-    uint8_t spare[1];
+    uint16_t len;         /* bytes assembled; 0 = empty slot */
+    uint8_t loaded;       /* 1 once LOAD_END verified the image */
+    uint8_t flags;        /* WPU_BR_LIST_FLAG_* (valid when loaded) */
+    uint16_t exec_count;  /* successful execs of this slot, saturating */
     uint8_t image[WPU_BRIDGE_MOD_MAX];
 } wpu_bridge_slot_t;
 
