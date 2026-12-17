@@ -20,9 +20,9 @@ static void resync(wpu_proto_t *p)
     p->crc_fill = 0u;
 }
 
-static void emit_frame(wpu_proto_t *p, wpu_ring_t *tx, uint8_t type,
-                       uint8_t seq, uint8_t status, const uint8_t *payload,
-                       uint16_t len)
+int wpu_proto_send(wpu_proto_t *p, wpu_ring_t *tx, uint8_t type,
+                   uint8_t seq, uint8_t status, const uint8_t *payload,
+                   uint16_t len)
 {
     uint8_t frame[WPU_FRAME_MAX];
     uint16_t total;
@@ -45,9 +45,17 @@ static void emit_frame(wpu_proto_t *p, wpu_ring_t *tx, uint8_t type,
     if (wpu_ring_space(tx) < total) {
         p->tx_dropped++;
         p->last_status = WPU_ST_TX_DROP;
-        return;
+        return 0;
     }
     (void)wpu_ring_write(tx, frame, total);
+    return 1;
+}
+
+static void emit_frame(wpu_proto_t *p, wpu_ring_t *tx, uint8_t type,
+                       uint8_t seq, uint8_t status, const uint8_t *payload,
+                       uint16_t len)
+{
+    (void)wpu_proto_send(p, tx, type, seq, status, payload, len);
 }
 
 static void emit_fault(wpu_proto_t *p, wpu_ring_t *tx, uint8_t status)
@@ -68,6 +76,10 @@ static void dispatch(wpu_proto_t *p, wpu_ring_t *tx)
 
     p->frames_ok++;
     p->last_status = WPU_ST_OK;
+
+    if (p->hook != NULL && type < 64u && (p->hook_mask & (1ull << type)) &&
+        p->hook(p->hook_ctx, p, tx, type, seq, p->payload, len))
+        return;
 
     switch (type) {
     case WPU_T_PING:
@@ -169,7 +181,9 @@ void wpu_proto_feed(wpu_proto_t *p, uint8_t byte, wpu_ring_t *tx)
 
             if ((t & WPU_T_RSP_BIT) != 0u ||
                 (t != WPU_T_PING && t != WPU_T_CAPS && t != WPU_T_ECHO &&
-                 t != WPU_T_RESET)) {
+                 t != WPU_T_RESET &&
+                 !(p->hook != NULL && t < 64u &&
+                   (p->hook_mask & (1ull << t))))) {
                 emit_fault(p, tx, WPU_ST_BAD_TYPE);
                 return;
             }

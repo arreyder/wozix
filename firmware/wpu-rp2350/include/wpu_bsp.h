@@ -118,7 +118,20 @@ enum wpu_parse_state {
     WPU_PS_CRC
 };
 
-typedef struct {
+typedef struct wpu_proto_s wpu_proto_t;
+
+/* Optional command hook (e.g. the wpu_mod_v1 RP2350 bridge in
+ * firmware/wpu-runtime).  When a frame's type bit is set in `hook_mask`
+ * (types < 64) and `hook` is non-NULL, the protocol offers the verified
+ * frame to the hook first; the hook returns 1 when it handled the command
+ * (and queued its own response via wpu_proto_send), 0 to fall through to
+ * the built-in dispatch.  A NULL hook (the default) preserves the legacy
+ * PING/CAPS/ECHO/RESET-only behaviour exactly. */
+typedef int (*wpu_proto_hook_fn)(void *ctx, wpu_proto_t *p, wpu_ring_t *tx,
+                                 uint8_t type, uint8_t seq,
+                                 const uint8_t *payload, uint16_t len);
+
+typedef struct wpu_proto_s {
     const wpu_board_t *board;
     uint8_t state;
     uint8_t hdr[WPU_HDR_LEN];
@@ -134,6 +147,9 @@ typedef struct {
     uint32_t frames_bad;
     uint32_t tx_dropped;
     uint32_t garbage_bytes;
+    wpu_proto_hook_fn hook; /* NULL = legacy dispatch only */
+    void *hook_ctx;
+    uint64_t hook_mask;     /* bit t set => type t (<64) offered to hook */
 } wpu_proto_t;
 
 void wpu_proto_init(wpu_proto_t *p, const wpu_board_t *b);
@@ -150,5 +166,12 @@ void wpu_proto_feed(wpu_proto_t *p, uint8_t byte, wpu_ring_t *tx);
  * number of bytes consumed (bounded work per call). */
 uint16_t wpu_proto_pump(wpu_proto_t *p, wpu_ring_t *rx, wpu_ring_t *tx,
                         uint16_t budget);
+
+/* Queue one whole frame on `tx` (header + payload + CRC-16).  Returns 1
+ * when queued, 0 when it did not fit (counted in tx_dropped, never split).
+ * Payload length is clamped to WPU_PAYLOAD_MAX.  Used by the built-in
+ * dispatch and by command hooks. */
+int wpu_proto_send(wpu_proto_t *p, wpu_ring_t *tx, uint8_t type, uint8_t seq,
+                   uint8_t status, const uint8_t *payload, uint16_t len);
 
 #endif /* WPU_BSP_H */

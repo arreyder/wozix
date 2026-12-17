@@ -1,0 +1,110 @@
+/* wpu_rp2350_bridge.h — RP2350 wire-to-runtime offload bridge (clean-room).
+ *
+ * Bridges the `firmware/wpu-rp2350` wire/register ABI (CRC-16/CCITT-FALSE
+ * frames over bounded SPSC rings, structs shared via wpu_bsp.h) to the
+ * `wpu_mod_v1` offload runtime (wpu_mod.h): a host on the slot bus streams
+ * a module image in LOAD_BEGIN/LOAD_CHUNK/LOAD_END frames, the bridge
+ * verifies it with wpu_verify(), and EXEC frames run it under a bounded
+ * fuel budget against caller-owned linear memory.
+ *
+ * Zero dynamic allocation: slot module buffers, the VM, and all framing
+ * state live inside the caller-owned wpu_bridge_t; the linear-memory
+ * arena is caller-supplied at init.  The bridge attaches to a wpu_proto_t
+ * through the proto command hook (firmware/wpu-rp2350/include/wpu_bsp.h),
+ * so legacy PING/CAPS/ECHO/RESET frames keep working on the same rings.
+ *
+ * A wire frame carries at most WPU_PAYLOAD_MAX (256) payload bytes while a
+ * wpu_mod_v1 image can be up to WPU_BRIDGE_MOD_MAX bytes, hence chunked
+ * load.  All multi-byte fields below are little-endian.
+ */
+#ifndef WPU_RP2350_BRIDGE_H
+#define WPU_RP2350_BRIDGE_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "wpu_bsp.h"
+#include "wpu_mod.h"
+
+/* --- Bridge wire opcodes (request types; bit 7 clear) -------------------
+ * Append-only, in the free 0x20.. range of the wpu_abi.h type space.
+ * Responses set WPU_T_RSP_BIT on the request type. */
+#define WPU_BR_T_LOAD_BEGIN 0x20u /* payload: module_id u32, total_len u16 */
+#define WPU_BR_T_LOAD_CHUNK 0x21u /* payload: offset u16, data[0..250]     */
+#define WPU_BR_T_LOAD_END   0x22u /* payload: empty                        */
+#define WPU_BR_T_EXEC       0x23u /* payload: module_id u32, in_len u16,
+                                     out_len u16, input[in_len]            */
+#define WPU_BR_T_UNLOAD     0x24u /* payload: module_id u32                */
+#define WPU_BR_T_RESET_ALL  0x25u /* payload: empty; unload all + zero mem */
+
+#define WPU_BR_RSP(t) ((uint8_t)(WPU_T_RSP_BIT | (t)))
+
+/* --- Bridge status codes (frame status byte; append-only block) --------- */
+#define WPU_BST_OK           0x00u /* same value as WPU_ST_OK */
+#define WPU_BST_NO_MODULE    0x20u /* unknown or unloaded module_id */
+#define WPU_BST_BAD_STATE    0x21u /* command invalid in load state */
+#define WPU_BST_BAD_OFFSET   0x22u /* chunk offset != bytes received */
+#define WPU_BST_TRUNCATED    0x23u /* LOAD_END before total_len received */
+#define WPU_BST_VERIFY       0x24u /* wpu_verify() rejected; subcode = err */
+#define WPU_BST_OVERFLOW     0x25u /* input/output/total exceeds a bound */
+#define WPU_BST_FUEL         0x26u /* header fuel over bridge cap, or VM
+                                      fuel exhausted; subcode = err/none */
+#define WPU_BST_VM_FAULT     0x27u /* VM trapped; subcode = wpu_mod err */
+#define WPU_BST_BAD_PAYLOAD  0x28u /* semantic payload shape invalid */
+
+/* Error responses carry a 1-byte payload: the wpu_mod.h WPU_ERR_* subcode
+ * (WPU_OK when not applicable).  Success responses:
+ *   LOAD_BEGIN/CHUNK/END/UNLOAD/RESET_ALL: empty payload, status OK
+ *   EXEC: payload = result u32 LE, then out_len bytes read back from
+ *         linear memory at offset 0.
+ */
+
+/* --- Bounds --------------------------------------------------------------- */
+#define WPU_BRIDGE_SLOTS   2u
+#define WPU_BRIDGE_MOD_MAX (WPU_HEADER_LEN + WPU_IMPORT_LEN * WPU_IMPORT_MAX + \
+                            WPU_CODE_MAX) /* 4208 */
+#define WPU_BRIDGE_EXEC_OUT_MAX \
+    (WPU_PAYLOAD_MAX - 4u) /* result u32 must fit the response frame */
+
+typedef struct {
+    uint32_t module_id;
+    uint16_t len;     /* bytes assembled; 0 = empty slot */
+    uint8_t loaded;   /* 1 once LOAD_END verified the image */
+    uint8_t spare[1];
+    uint8_t image[WPU_BRIDGE_MOD_MAX];
+} wpu_bridge_slot_t;
+
+typedef struct {
+    uint8_t *mem;        /* caller-owned linear-memory arena */
+    size_t mem_cap;      /* arena capacity (>= largest mem_ceiling used) */
+    uint32_t fuel_cap;   /* max header fuel accepted at EXEC; 0 = WPU_FUEL_MAX */
+    wpu_bridge_slot_t slots[WPU_BRIDGE_SLOTS];
+    uint8_t evict_next;  /* deterministic round-robin eviction cursor */
+    /* Load state machine (one load in flight at a time). */
+    uint8_t loading;     /* 1 between LOAD_BEGIN and LOAD_END/abort */
+    uint8_t load_slot;   /* slot being assembled */
+    uint16_t load_total; /* total_len from LOAD_BEGIN */
+    uint16_t load_got;   /* contiguous bytes received so far */
+    uint32_t load_id;    /* module_id from LOAD_BEGIN */
+    wpu_vm_t vm;
+    uint32_t execs_ok;
+    uint32_t execs_failed;
+    uint32_t loads_ok;
+    uint32_t loads_rejected;
+} wpu_bridge_t;
+
+/* Initialise the bridge over a caller-owned linear-memory arena.
+ * `fuel_cap` 0 means WPU_FUEL_MAX; a module whose header fuel exceeds the
+ * cap is refused at EXEC time (WPU_BST_FUEL) without running. */
+void wpu_bridge_init(wpu_bridge_t *b, uint8_t *mem, size_t mem_cap,
+                     uint32_t fuel_cap);
+
+/* Attach the bridge hook to a protocol instance.  Returns 0 on success,
+ * -1 on NULL arguments.  After attach, wpu_proto_pump() drives both the
+ * legacy commands and the bridge commands on the same rings. */
+int wpu_bridge_attach(wpu_bridge_t *b, wpu_proto_t *p);
+
+/* Unload every slot, abort any in-flight load, and zero the arena. */
+void wpu_bridge_reset_all(wpu_bridge_t *b);
+
+#endif /* WPU_RP2350_BRIDGE_H */

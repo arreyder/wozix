@@ -176,11 +176,91 @@ divide-by-zero; every code-byte flip failing the CRC; and a
 500-case deterministic mutation sweep asserting only known error
 codes (no crash) under both plain and ASan/UBSan builds.
 
-## RP2350/WPU follow-on (not P1)
+## RP2350 wire bridge (A2-1564)
 
-Port `wpu_verify.c`/`wpu_vm.c` unchanged to RP2350 firmware (they
-use only `<stdint.h>`, `<stddef.h>`, `<string.h>`), supply linear
-memory from a static arena sized by the module ceiling, and map the
-five host calls onto RP2350 helpers. A 65C02-side carrier that
-streams `wpu_mod_v1` images over the WPU link is a separate,
-owner-authorized assignment.
+`firmware/wpu-runtime/src/wpu_rp2350_bridge.c` connects the runtime to
+the RP2350 BSP wire/register ABI (`firmware/wpu-rp2350/`, ABI v0.1):
+CRC-16/CCITT-FALSE frames over bounded SPSC rings. The bridge attaches
+to a `wpu_proto_t` through the proto command hook (`hook`/`hook_mask`
+in `wpu_bsp.h`); legacy PING/CAPS/ECHO/RESET dispatch is unchanged and
+keeps working on the same rings. The bridge is zero-allocation: slot
+module buffers (2 slots x 4208 bytes), the VM, and all framing state
+live in the caller-owned `wpu_bridge_t`, and the linear-memory arena
+is caller-supplied at `wpu_bridge_init()`.
+
+A wire frame carries at most 256 payload bytes while a `wpu_mod_v1`
+image can be 4208 bytes, so loads are chunked. All multi-byte fields
+are little-endian. Responses set the `0x80` bit on the request type
+and echo the request sequence.
+
+### Wire opcodes (requests; append-only in the free 0x20 range)
+
+| Type | Name | Request payload | Success response |
+|---|---|---|---|
+| 0x20 | `LOAD_BEGIN` | `module_id u32, total_len u16` | empty, `OK` |
+| 0x21 | `LOAD_CHUNK` | `offset u16, data[0..250]` | empty, `OK` |
+| 0x22 | `LOAD_END` | empty | empty, `OK` (image verified) |
+| 0x23 | `EXEC` | `module_id u32, in_len u16, out_len u16, input[in_len]` | `result u32` + `out_len` bytes from linear memory offset 0 |
+| 0x24 | `UNLOAD` | `module_id u32` | empty, `OK` |
+| 0x25 | `RESET_ALL` | empty | empty, `OK` (all slots unloaded, arena zeroed, load aborted) |
+
+### Bridge status codes (frame status byte)
+
+`OK=0x00` (same value as `WPU_ST_OK`), then an append-only block:
+`NO_MODULE=0x20`, `BAD_STATE=0x21`, `BAD_OFFSET=0x22`,
+`TRUNCATED=0x23`, `VERIFY=0x24`, `OVERFLOW=0x25`, `FUEL=0x26`,
+`VM_FAULT=0x27`, `BAD_PAYLOAD=0x28`. Error responses carry a 1-byte
+payload with the `wpu_mod.h` `WPU_ERR_*` subcode (`OK` when not
+applicable). Frame-level corruption (bad CRC, version, type, or
+length) never reaches the bridge: the proto layer answers
+`WPU_T_FAULT` with the `WPU_ST_*` status and resynchronizes, exactly
+as for legacy commands. An unknown opcode is a proto `BAD_TYPE` fault.
+
+### Load/execute state machine and error propagation
+
+Idle --LOAD_BEGIN--> Loading (slot allocated: first empty slot, else
+deterministic round-robin eviction) --LOAD_CHUNK (offset must equal
+bytes received)--> Loading --LOAD_END with all bytes received and
+`wpu_verify()` passing--> Loaded.
+
+- `BAD_OFFSET` chunks are rejected and the in-flight load is kept;
+  the correct chunk can follow. A chunk overrunning `total_len`,
+  or `LOAD_END` before `total_len` bytes (`TRUNCATED`), aborts the
+  load and frees the slot. Verifier rejection (`VERIFY` + subcode)
+  likewise frees the slot; no unverified image is ever executable.
+- `LOAD_BEGIN` while a load is in flight is `BAD_STATE`. `UNLOAD` of
+  the in-flight `module_id` cancels that load.
+- `EXEC` requires a loaded module (`NO_MODULE` otherwise). The
+  header fuel budget must fit the bridge cap from
+  `wpu_bridge_init()` (`FUEL` before anything runs); `in_len` and
+  `out_len` must fit the ceiling, the arena, and one response frame
+  (`OVERFLOW`, max output 252 bytes); the input is copied to arena
+  offset 0 over a zeroed ceiling. VM failure reports `VM_FAULT` (or
+  `FUEL` when the subcode is `ERR_FUEL`) with the `WPU_ERR_*`
+  subcode. A failed `EXEC` never unloads the module.
+- A rejected command changes no bridge state beyond the documented
+  load abort, emits at most one whole frame (an over-full TX ring
+  drops it whole and counts `tx_dropped`, never splits), and leaves
+  every loaded module executable by the next valid request.
+
+### Host verification
+
+`make -C firmware/wpu-runtime test` and `test-asan` now also build
+`test/test_wpu_bridge.c`: multi-module load/exec/unload interleaving
+over the shared rings, corrupted-chunk `BAD_CRC` recovery mid-load,
+truncated and overrunning loads, bad-offset rejection, verifier
+rejection with subcode, fuel exhaustion and the bridge fuel cap,
+input/output overflow, unknown-opcode fault, `RESET_ALL`, and a
+deterministic seeded fuzz loop (2000 iterations of garbage bytes,
+random-type and random-payload frames, post-CRC mutations, and
+truncated frames) asserting a PING/PONG recovery after every
+iteration and a clean valid load+exec at the end.
+
+## RP2350/WPU follow-on (carrier)
+
+Port `wpu_verify.c`/`wpu_vm.c` and the bridge unchanged to RP2350
+firmware (they use only `<stdint.h>`, `<stddef.h>`, `<string.h>`),
+supply linear memory from a static arena sized by the module
+ceiling, and map the five host calls onto RP2350 helpers. A 65C02
+guest-side carrier that streams `wpu_mod_v1` images over the WPU
+link is a separate, owner-authorized assignment (0 guest bytes here).
