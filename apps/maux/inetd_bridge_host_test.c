@@ -393,7 +393,10 @@ static int rx_read(int fd, unsigned char *rx, int cap, int ms)
         if (got <= 0)
             break;
         n += (int)got;
-        if (find_bytes(rx, n, "HELLO") && find_bytes(rx, n, "msh$ "))
+        /* A2-1537: wait for the CRLF-terminated line, not just HELLO: a
+         * split between the text and its NVT CRLF made the CRLF check
+         * flake (the read stopped one byte short). */
+        if (find_bytes(rx, n, "HELLO\r\n") && find_bytes(rx, n, "msh$ "))
             break;
         end -= 50;
         if (end <= 0)
