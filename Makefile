@@ -463,6 +463,13 @@ $(QOL_BINS): $(BIN)/maux-llvm/%.bin: apps/maux/%.c $(MAUX_APP_HDRS) $(MAUX_SDK)/
 	@mkdir -p $(@D)
 	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
 
+# A2-1468: P2-CRT-SCREENSAVER -- the console idle blanker / MouseText
+# screensaver (0 kernel bytes).  The pure core (apps/maux/crtblank_core.h) is
+# host-tested by apps/maux/crtblank_host_test.c.
+$(BIN)/maux-llvm/crtblank.bin: apps/maux/crtblank.c apps/maux/crtblank_core.h $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
+
 # A2-1153: read-only ProDOS and FAT16/FAT32 copy tools (stdio, static
 # buffers; 0 kernel bytes). Built by the generic %.bin rule above.
 FSCP_TOOLS := prodoscp fatcp
