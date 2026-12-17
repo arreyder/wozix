@@ -32,8 +32,15 @@
 #include <unistd.h>
 
 #include "lanfmt.h"
-#include "cogs_time.h"
 
+/* Epoch audit (A2-1426, closing the A2-1360 fixup): the RFC 868 TCP reply
+ * counts seconds since 1900-01-01, so 1970-01-01 is 2208988800 later -- that
+ * constant belongs ONLY to the host path below. The A2CoGS LOCALTIME reply
+ * counts seconds since 1904-01-01, exactly 2082844800 before 1970
+ * (COGS_EPOCH_1904 in <cogs.h>); the two differ by the four years
+ * 1900..1903 (126144000 s). cogsctl's formatter (cogsctl_core.h) already
+ * subtracts 2082844800UL for its 1904 input, and cogs_aq_time_once does the
+ * same for LOCALTIME. Never use one constant for the other epoch. */
 #define RFC868_1970_1900 2208988800UL
 
 static void usage(void)
@@ -56,11 +63,6 @@ static struct cogs_aq cogs_aq;
 static struct cogs_port cogs_port;
 static struct cogs_aq_xport cogs_xport;
 static int cogs_aq_opened;
-
-#define COGS_RXMAX 64
-static unsigned char cogs_reply[COGS_RXMAX];
-static unsigned cogs_reply_len;
-static unsigned char cogs_reply_op;
 
 /* Sleep a few 60 Hz ticks between non-blocking polls (httpget's idiom),
  * so a poll loop never starves the SSC/W5100 handlers. */
@@ -125,63 +127,15 @@ static void cogs_close(void)
     }
 }
 
-/* Send one payload-free command and wait (by polling) for its reply
- * opcode, skipping unrelated events. 0 = reply payload in cogs_reply,
- * 1 = the card refused it (ERROR), -1 = timeout/transport. */
-static int cogs_round_trip(unsigned char op)
-{
-    struct cogs_aq_event ev;
-    int skipped = 0;
-
-    if (cogs_open() != 0)
-        return -1;
-    if (cogs_aq_submit(&cogs_aq, op, (unsigned char)(op | 0x80),
-                       NULL, 0, 3000) != 0)
-        return -1;
-    for (;;) {
-        int r = cogs_aq_poll(&cogs_aq, &ev);
-        if (r < 0)
-            return -1;
-        if (r == 0) {
-            cogs_tick_wait();
-            continue;
-        }
-        if (ev.kind == COGS_AQ_ERROR)
-            return 1;
-        if (ev.kind == COGS_AQ_TIMEOUT)
-            return -1;
-        if (ev.kind == (unsigned char)(op | 0x80)) {
-            unsigned n = ev.len < COGS_RXMAX ? ev.len : COGS_RXMAX;
-            memcpy(cogs_reply, cogs_aq_payload(&cogs_aq), n);
-            cogs_reply_len = n;
-            cogs_reply_op = ev.kind;
-            return 0;
-        }
-        if (++skipped > 250)
-            return -1;
-    }
-}
-
-/* Ask the card for a wall clock: TIME, else LOCALTIME with the PREFS tz. */
+/* Ask the card for a wall clock through the owned async service's shared
+ * one-shot helper (A2-1426): TIME, else PREFS tz + LOCALTIME, polling with
+ * the tick yielder between empty polls and closing the lease on every path.
+ * 1 = *out set, 0 = no card / busy lease / no usable clock. */
 static int cogs_get_time(unsigned long *out)
 {
-    unsigned long u;
-    int tz = 0, have_tz = 0;
-
-    if (cogs_round_trip(COGS_OP_TIME) == 0 &&
-        cogs_reply_op == COGS_REPLY_TIME &&
-        cogs_time_payload(cogs_reply, cogs_reply_len, &u) == 0) {
-        *out = u;
-        return 1;
-    }
-    if (cogs_round_trip(COGS_OP_PREFS) == 0 && cogs_reply_op == COGS_REPLY_PREFS)
-        have_tz = cogs_prefs_tz(cogs_reply, cogs_reply_len, &tz) == 0;
-    if (cogs_round_trip(COGS_OP_LOCALTIME) == 0 && cogs_reply_op == COGS_REPLY_LOCALTIME &&
-        cogs_localtime_payload(cogs_reply, cogs_reply_len, have_tz ? tz : 0, &u) == 0) {
-        *out = u;
-        return 1;
-    }
-    return 0;
+    if (cogs_open() != 0)
+        return 0;
+    return cogs_aq_time_once(&cogs_aq, out, 3000, cogs_tick_wait) == 0;
 }
 
 /* The kernel's driver loader skips a driver named on /boot/cmdline as

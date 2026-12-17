@@ -387,6 +387,181 @@ int cogs_aq_random_worthwhile(int hw_has_cogs, unsigned len)
     return hw_has_cogs && len != 0;
 }
 
+/* A2-1426: TIME ($05) / PREFS ($06) / LOCALTIME ($0F) framing (see cogs.h).
+ * The parsers mirror apps/maux/cogs_time.h's pure payload logic so the one
+ * shared helper and timesync's host fixture pin the same epoch math:
+ * LOCALTIME counts seconds since 1904-01-01 (COGS_EPOCH_1904 =
+ * 2082844800), never the RFC 868 1900 epoch (2208988800). */
+
+static unsigned long aq_le32(const unsigned char *p)
+{
+    return ((unsigned long)p[0]) | ((unsigned long)p[1] << 8) |
+           ((unsigned long)p[2] << 16) | ((unsigned long)p[3] << 24);
+}
+
+int cogs_aq_time_parse(const unsigned char *p, unsigned len,
+                       unsigned long *out)
+{
+    unsigned long u;
+
+    if (!p || !out || len < 4u) {
+        errno = EIO;
+        return -1;
+    }
+    u = aq_le32(p);
+    if (u == 0 || u > COGS_UNIX_MAX) {
+        errno = EIO;
+        return -1;
+    }
+    *out = u;
+    return 0;
+}
+
+int cogs_aq_prefs_tz_parse(const unsigned char *p, unsigned len,
+                           int *tz_minutes)
+{
+    int v;
+
+    if (!p || !tz_minutes || len < 5u || p[0] != 0) {
+        errno = EIO;
+        return -1;
+    }
+    v = (int)p[3] | ((int)p[4] << 8);
+    if (v & 0x8000)
+        v -= 0x10000;
+    if (v < -16 * 60 || v > 16 * 60) {
+        errno = EIO;
+        return -1;                     /* garbled offset: reject, do not set */
+    }
+    *tz_minutes = v;
+    return 0;
+}
+
+int cogs_aq_localtime_parse(const unsigned char *p, unsigned len,
+                            int tz_minutes, unsigned long *out)
+{
+    unsigned long secs, base, u;
+    long off;
+
+    if (!p || !out || len < 6u || p[0] == 0) {
+        errno = EIO;
+        return -1;                     /* no wall clock yet: do not write */
+    }
+    secs = aq_le32(p + 2);
+    if (secs < COGS_EPOCH_1904) {
+        errno = EIO;
+        return -1;
+    }
+    base = secs - COGS_EPOCH_1904;
+    off = (long)tz_minutes * 60L;      /* UTC = local - offset */
+    if (off >= 0) {
+        if (base < (unsigned long)off) {
+            errno = EIO;
+            return -1;
+        }
+        u = base - (unsigned long)off;
+    } else {
+        u = base + (unsigned long)(-off);
+    }
+    if (u > COGS_UNIX_MAX) {
+        errno = EIO;
+        return -1;
+    }
+    *out = u;
+    return 0;
+}
+
+int cogs_aq_time_worthwhile(int hw_has_cogs)
+{
+    return hw_has_cogs != 0;
+}
+
+/* Submit one payload-free op and poll to its reply. 1 = reply payload is in
+ * aq->buf (*len_out bytes); 0 = failed, errno set (ENODEV on ERROR $93,
+ * ETIMEDOUT on the deadline, EIO on a transport error). Either way the
+ * session is left for the caller to close (or to submit the next op). */
+static int aq_time_txn(struct cogs_aq *aq, unsigned char op,
+                       unsigned char want_op, unsigned deadline_ms,
+                       void (*idle)(void), unsigned short *len_out)
+{
+    struct cogs_aq_event ev;
+
+    if (cogs_aq_submit(aq, op, want_op, NULL, 0, deadline_ms) != 0)
+        return 0;
+    for (;;) {
+        int r = cogs_aq_poll(aq, &ev);
+
+        if (r < 0) {
+            errno = EIO;
+            return 0;
+        }
+        if (r == 0) {
+            if (idle)
+                idle();
+            continue;
+        }
+        if (ev.kind == COGS_AQ_ERROR) {
+            errno = ENODEV;
+            return 0;
+        }
+        if (ev.kind == COGS_AQ_TIMEOUT) {
+            errno = ETIMEDOUT;
+            return 0;
+        }
+        if (ev.kind == want_op) {
+            *len_out = ev.len;
+            return 1;
+        }
+        /* Unrelated event for another transaction: keep polling. */
+    }
+}
+
+int cogs_aq_time_once(struct cogs_aq *aq, unsigned long *out,
+                      unsigned deadline_ms, void (*idle)(void))
+{
+    unsigned short len = 0;
+    int tz = 0;
+
+    if (!aq || !out)
+        return -1;
+    /* TIME: a valid nonzero NTP-synced Unix value wins outright. */
+    if (aq_time_txn(aq, COGS_TIME_OP, COGS_TIME_REPLY, deadline_ms, idle,
+                    &len) &&
+        cogs_aq_time_parse(cogs_aq_payload(aq), len, out) == 0) {
+        cogs_aq_close(aq);
+        return 0;
+    }
+    /* A transport/deadline failure already set errno; a TIME reply that
+     * parsed as "no clock yet" falls through to LOCALTIME. Only a hard
+     * timeout ends the sequence here. */
+    if (errno == ETIMEDOUT) {
+        cogs_aq_close(aq);
+        return -1;
+    }
+    /* PREFS for the timezone (default UTC when it will not say). */
+    if (aq_time_txn(aq, COGS_PREFS_OP, COGS_PREFS_REPLY, deadline_ms, idle,
+                    &len))
+        (void)cogs_aq_prefs_tz_parse(cogs_aq_payload(aq), len, &tz);
+    if (errno == ETIMEDOUT) {
+        cogs_aq_close(aq);
+        return -1;
+    }
+    /* LOCALTIME with the prefs offset. A short/malformed reply is EIO;
+     * a valid byte of 0 or a garbled count is the no-clock ENODEV case,
+     * reported by the parser as EIO -- normalize a well-formed but
+     * unusable LOCALTIME reply to ENODEV so the caller reads "no clock". */
+    if (aq_time_txn(aq, COGS_LOCALTIME_OP, COGS_LOCALTIME_REPLY, deadline_ms,
+                    idle, &len) &&
+        cogs_aq_localtime_parse(cogs_aq_payload(aq), len, tz, out) == 0) {
+        cogs_aq_close(aq);
+        return 0;
+    }
+    if (errno != ETIMEDOUT && errno != ENODEV)
+        errno = len >= 6u ? ENODEV : EIO;
+    cogs_aq_close(aq);
+    return -1;
+}
+
 #ifdef COGS_LC
 #pragma clang attribute pop
 #endif

@@ -219,4 +219,54 @@ int cogs_aq_random_parse(const unsigned char *p, unsigned len,
  * chunks, so any nonzero length is worthwhile). */
 int cogs_aq_random_worthwhile(int hw_has_cogs, unsigned len);
 
+/* ---- TIME ($05) / PREFS ($06) / LOCALTIME ($0F) (A2-1426) ----
+ *
+ * TIME replies $85 with four little-endian Unix (1970) seconds.
+ * LOCALTIME replies $8F with valid:1, auto:1 and four LE seconds since
+ * 1904-01-01 in the card's local time. PREFS_GET replies $86 with a result
+ * byte then the 32-byte blob; the signed timezone offset in minutes is at
+ * reply payload bytes 3..4 (blob bytes 2..3). */
+#define COGS_TIME_OP            0x05
+#define COGS_TIME_REPLY         0x85
+#define COGS_PREFS_OP           0x06
+#define COGS_PREFS_REPLY        0x86
+#define COGS_LOCALTIME_OP       0x0F
+#define COGS_LOCALTIME_REPLY    0x8F
+
+/* The 1904 (ProDOS/Mac) epoch is 2082844800 seconds before 1970 -- NOT the
+ * 2208988800 seconds from 1900 to 1970 that RFC 868 (timesync's TCP host
+ * path) uses. COGS_EPOCH_1904 is the only 1904 constant; the two epochs
+ * differ by exactly the four years 1900..1903 (126144000 seconds). */
+#define COGS_EPOCH_1904         2082844800UL
+#define COGS_UNIX_MAX           4102444800UL  /* 2100-01-01 */
+
+/* Parse a $85 TIME payload: four LE Unix seconds, nonzero and in range.
+ * 0, or -1 with errno EIO. */
+int cogs_aq_time_parse(const unsigned char *p, unsigned len,
+                       unsigned long *out);
+
+/* Parse a $86 PREFS payload into the timezone offset in minutes.
+ * 0, or -1 with errno EIO when short, not ok, or garbled. */
+int cogs_aq_prefs_tz_parse(const unsigned char *p, unsigned len, int *tz_minutes);
+
+/* Parse a $8F LOCALTIME payload (valid, auto, LE32 secs1904 local) into UTC
+ * Unix seconds: UTC = secs1904 - COGS_EPOCH_1904 - tz_minutes*60.
+ * 0, or -1 with errno EIO when short, invalid, or out of range. */
+int cogs_aq_localtime_parse(const unsigned char *p, unsigned len,
+                            int tz_minutes, unsigned long *out);
+
+/* Fallback decision, pure: the card clock is worthwhile when the op-3 map
+ * proves a CoGS. */
+int cogs_aq_time_worthwhile(int hw_has_cogs);
+
+/* One whole wall-clock transaction on an already-open session (A2-1426,
+ * timesync --cogs): TIME first; when it yields no usable NTP value, PREFS
+ * for the timezone then LOCALTIME. Polls each reply (idle between empty
+ * polls) and closes the session on every path, so the lease never leaks.
+ * Returns 0 with *out in Unix seconds, or -1 with errno ENODEV (card
+ * refused or no usable clock), EIO (short/malformed reply) or ETIMEDOUT
+ * (deadline) -- the caller's cue for the RFC 868 host or a clean no-op. */
+int cogs_aq_time_once(struct cogs_aq *aq, unsigned long *out,
+                      unsigned deadline_ms, void (*idle)(void));
+
 #endif

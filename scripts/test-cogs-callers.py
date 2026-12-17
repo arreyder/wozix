@@ -120,6 +120,21 @@ def check_wiring():
           "resolve.c tries the CoGS backend before the W5100 UDP DNS path")
     check("cogs_aq_resolve_once" in read(os.path.join(COMMON, "resolve_cogs.c")),
           "resolve_cogs.c drives the shared resolve-once helper")
+    # A2-1426: timesync --cogs on the shared time-once helper; the 1904
+    # epoch (2082844800) stays distinct from the RFC 868 1900 epoch.
+    ts = read(os.path.join(APPS, "timesync.c"))
+    for needle in ("cogs_aq_time_once", "cogs_tick_wait", "2208988800UL",
+                   "2082844800"):
+        check(needle in ts, "timesync.c wires %s" % needle)
+    check("cogs_round_trip" not in ts and "cogs_time.h" not in ts,
+          "timesync.c drops its private round-trip and cogs_time.h")
+    check("cogs_aq_time_once" in read(os.path.join(INC, "cogs.h")),
+          "<cogs.h> declares cogs_aq_time_once")
+    check("COGS_EPOCH_1904" in read(os.path.join(INC, "cogs.h")) and
+          "2082844800UL" in read(os.path.join(INC, "cogs.h")),
+          "<cogs.h> pins COGS_EPOCH_1904 at 2082844800")
+    check("cogs_aq_time_once" in async_src,
+          "cogs_async.c implements cogs_aq_time_once")
 
 
 def main():
@@ -128,7 +143,7 @@ def main():
                   [os.path.join(COMMON, "cogs_async.c"),
                    os.path.join(TESTDIR, "cogs_callers_host_test.c")],
                   ("resolve:", "resolve-once:", "random:", "hash:", "sha256:",
-                   "txn:", "absent", "busy"))
+                   "time:", "time-once:", "txn:", "absent", "busy"))
         build_run(tmp, "random_host_test",
                   [os.path.join(COMMON, "random.c"),
                    os.path.join(TESTDIR, "random_host_test.c")],

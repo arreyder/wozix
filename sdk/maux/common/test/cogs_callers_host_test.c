@@ -543,11 +543,157 @@ static void test_transactions(void)
     }
 }
 
+/* ---- cogs_aq_time_once (A2-1426, timesync --cogs) ------------------------
+ * The owned-service wall-clock helper: TIME ($05) first, else PREFS ($06)
+ * tz + LOCALTIME ($0F), closing the lease on every path. The epoch pins
+ * are the A2-1360 fixup: LOCALTIME counts from 1904 (2082844800), never
+ * from 1900 (the RFC 868 constant 2208988800). */
+
+static void put_le32(unsigned char *p, unsigned long v)
+{
+    p[0] = (unsigned char)v;
+    p[1] = (unsigned char)(v >> 8);
+    p[2] = (unsigned char)(v >> 16);
+    p[3] = (unsigned char)(v >> 24);
+}
+
+static void test_time_once(void)
+{
+    static struct cogs_aq aq;
+    static struct fake f;
+    unsigned long out = 0, u = 0;
+    int tz = 0;
+    unsigned char p[8];
+
+    /* Epoch constants: 1904, not 1900. */
+    check(COGS_EPOCH_1904 == 2082844800UL &&
+          COGS_EPOCH_1904 != 2208988800UL &&
+          2208988800UL - COGS_EPOCH_1904 == 126144000UL,
+          "time: COGS_EPOCH_1904 is 2082844800, not the RFC 868 2208988800");
+    check(cogs_aq_time_worthwhile(1) == 1 && cogs_aq_time_worthwhile(0) == 0,
+          "time: hwcap gate is exact");
+
+    /* TIME parse: LE Unix seconds; zero (no NTP yet) and short are EIO. */
+    put_le32(p, 1767225600UL);
+    check(cogs_aq_time_parse(p, 4, &u) == 0 && u == 1767225600UL,
+          "time: $85 payload parses as LE Unix seconds");
+    put_le32(p, 0);
+    check(cogs_aq_time_parse(p, 4, &u) == -1 && errno == EIO,
+          "time: zero TIME is refused (no NTP clock yet)");
+    check(cogs_aq_time_parse(p, 3, &u) == -1 && errno == EIO,
+          "time: a short TIME reply is EIO");
+
+    /* LOCALTIME epoch math: secs1904 - 2082844800 - tz*60 = UTC. */
+    p[0] = 1; p[1] = 0;
+    put_le32(p + 2, COGS_EPOCH_1904 + 1767225600UL);
+    check(cogs_aq_localtime_parse(p, 6, 0, &u) == 0 && u == 1767225600UL,
+          "time: LOCALTIME at tz 0 is 2026-01-01 UTC via the 1904 epoch");
+    check(cogs_aq_localtime_parse(p, 6, 60, &u) == 0 && u == 1767225600UL - 3600UL,
+          "time: LOCALTIME subtracts a positive tz offset");
+    check(cogs_aq_localtime_parse(p, 6, -300, &u) == 0 && u == 1767225600UL + 18000UL,
+          "time: LOCALTIME adds a negative tz offset");
+    put_le32(p + 2, COGS_EPOCH_1904 - 1UL);
+    check(cogs_aq_localtime_parse(p, 6, 0, &u) == -1 && errno == EIO,
+          "time: a pre-1970 LOCALTIME count is refused");
+    p[0] = 0;
+    put_le32(p + 2, COGS_EPOCH_1904 + 1767225600UL);
+    check(cogs_aq_localtime_parse(p, 6, 0, &u) == -1,
+          "time: LOCALTIME valid=0 is refused");
+    check(cogs_aq_localtime_parse(p, 5, 0, &u) == -1 && errno == EIO,
+          "time: a short LOCALTIME reply is EIO");
+
+    /* PREFS tz: result byte, then blob; minutes at payload 3..4. */
+    {
+        const unsigned char prefs[] = { 0, 0, 0, 0xD4, 0xFE }; /* -300 */
+        check(cogs_aq_prefs_tz_parse(prefs, sizeof prefs, &tz) == 0 && tz == -300,
+              "time: PREFS tz parses signed minutes at payload 3..4");
+    }
+    {
+        const unsigned char prefs[] = { 1, 0, 0, 0, 0 };
+        check(cogs_aq_prefs_tz_parse(prefs, sizeof prefs, &tz) == -1,
+              "time: a failed PREFS result is refused");
+    }
+
+    /* TIME success: one $05 submit, lease released on close. */
+    memset(&aq, 0, sizeof aq);
+    memset(&f, 0, sizeof f);
+    sha_fake = &f;
+    check(cogs_aq_open(&aq, &XPORT, &f) == 0, "time-once: session opens");
+    put_le32(p, 1767225600UL);
+    fx_push(&f, COGS_TIME_REPLY, p, 4);
+    check(cogs_aq_time_once(&aq, &out, 1000, NULL) == 0 && out == 1767225600UL,
+          "time-once: $85 reply fills the Unix time");
+    check(f.sn == 1 && f.sent[0].op == COGS_TIME_OP && f.sent[0].len == 0,
+          "time-once: one payload-free $05 frame");
+    check(aq.state == COGS_AQ_CLOSED && f.lease == 0 && f.acq == f.rel,
+          "time-once: success closes the session and releases the lease");
+
+    /* TIME says no clock yet: PREFS tz + LOCALTIME carries the day. */
+    memset(&aq, 0, sizeof aq);
+    memset(&f, 0, sizeof f);
+    check(cogs_aq_open(&aq, &XPORT, &f) == 0, "time-once: fallback session opens");
+    put_le32(p, 0);
+    fx_push(&f, COGS_TIME_REPLY, p, 4);
+    {
+        const unsigned char prefs[] = { 0, 0, 0, 0xD4, 0xFE }; /* -300 */
+        fx_push(&f, COGS_PREFS_REPLY, prefs, sizeof prefs);
+    }
+    p[0] = 1; p[1] = 0;
+    /* local = UTC + tz = 1767225600 - 18000, counted from 1904. */
+    put_le32(p + 2, COGS_EPOCH_1904 + 1767225600UL - 18000UL);
+    fx_push(&f, COGS_LOCALTIME_REPLY, p, 6);
+    check(cogs_aq_time_once(&aq, &out, 1000, NULL) == 0 && out == 1767225600UL,
+          "time-once: zero TIME falls back to LOCALTIME minus the PREFS tz");
+    check(f.sn == 3 && f.sent[0].op == COGS_TIME_OP &&
+          f.sent[1].op == COGS_PREFS_OP && f.sent[2].op == COGS_LOCALTIME_OP,
+          "time-once: fallback submits $05, $06, $0F in order");
+    check(aq.state == COGS_AQ_CLOSED && f.lease == 0 && f.acq == f.rel,
+          "time-once: fallback closes the session and releases the lease");
+
+    /* Short replies at every step: EIO, no hang, lease released. */
+    memset(&aq, 0, sizeof aq);
+    memset(&f, 0, sizeof f);
+    check(cogs_aq_open(&aq, &XPORT, &f) == 0, "time-once: short session opens");
+    fx_push(&f, COGS_TIME_REPLY, (const unsigned char *)"\x01\x02", 2);
+    fx_push(&f, COGS_PREFS_REPLY, (const unsigned char *)"\x00\x00", 2);
+    fx_push(&f, COGS_LOCALTIME_REPLY, (const unsigned char *)"\x01\x00\x01", 3);
+    check(cogs_aq_time_once(&aq, &out, 1000, NULL) == -1 && errno == EIO,
+          "time-once: short replies are EIO (clean fallback, no hang)");
+    check(aq.state == COGS_AQ_CLOSED && f.lease == 0 && f.acq == f.rel,
+          "time-once: short-reply failure closes the session");
+
+    /* ERROR $93 at every step: ENODEV (the absent-card fallback cue). */
+    memset(&aq, 0, sizeof aq);
+    memset(&f, 0, sizeof f);
+    check(cogs_aq_open(&aq, &XPORT, &f) == 0, "time-once: error session opens");
+    {
+        const unsigned char err[] = { 0xFF, 6 };
+        fx_push(&f, COGS_AQ_ERROR, err, sizeof err);
+        fx_push(&f, COGS_AQ_ERROR, err, sizeof err);
+        fx_push(&f, COGS_AQ_ERROR, err, sizeof err);
+    }
+    check(cogs_aq_time_once(&aq, &out, 1000, NULL) == -1 && errno == ENODEV,
+          "time-once: ERROR at every step is ENODEV");
+    check(aq.state == COGS_AQ_CLOSED && f.lease == 0 && f.acq == f.rel,
+          "time-once: ERROR closes the session");
+
+    /* The deadline: a silent card is ETIMEDOUT and releases the lease. */
+    memset(&aq, 0, sizeof aq);
+    memset(&f, 0, sizeof f);
+    sha_fake = &f;
+    check(cogs_aq_open(&aq, &XPORT, &f) == 0, "time-once: silent session opens");
+    check(cogs_aq_time_once(&aq, &out, 10, sha_tick) == -1 && errno == ETIMEDOUT,
+          "time-once: a silent card is ETIMEDOUT");
+    check(aq.state == COGS_AQ_CLOSED && f.lease == 0 && f.acq == f.rel,
+          "time-once: deadline closes the session");
+}
+
 int main(void)
 {
     test_resolve();
     test_random();
     test_hash();
+    test_time_once();
     test_resolve_once();
     test_sha256sum();
     test_transactions();
