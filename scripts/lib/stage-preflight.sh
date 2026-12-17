@@ -188,6 +188,30 @@ stage_preflight_direct_image_hint() {
     fi
 }
 
+# stage_preflight_seed_maux_tree ROOT [SRCROOT] -- A2-1572: seed
+# third_party/src/{maux,maux-patched} under ROOT from SRCROOT (default:
+# the canonical wozix checkout) WITHOUT copying .git metadata,
+# so no dangling .git/worktrees pointers into the source tree survive.
+# Idempotent: an existing non-empty destination tree is left untouched.
+# Returns non-zero when neither source tree exists.
+stage_preflight_seed_maux_tree() {
+    _sp_root=${1:?stage_preflight_seed_maux_tree: ROOT required}
+    _sp_src=${2:-~/wozix}
+    _sp_seeded=0
+    for _sp_t in maux maux-patched; do
+        _sp_from="$_sp_src/third_party/src/$_sp_t"
+        _sp_to="$_sp_root/third_party/src/$_sp_t"
+        if [ -d "$_sp_to" ] && [ -n "$(ls -A "$_sp_to" 2>/dev/null)" ]; then
+            continue
+        fi
+        [ -d "$_sp_from" ] || continue
+        mkdir -p "$_sp_to" || return 1
+        tar -C "$_sp_from" --exclude=.git -cf - . | tar -C "$_sp_to" -xf - || return 1
+        _sp_seeded=1
+    done
+    [ "$_sp_seeded" = 1 ]
+}
+
 # stage_jobs -- parallel make width. A2-875: nproc-4, at least 1 and at most
 # 12, so cores stay free for MAME's serial pacing and the terminals.
 # A2_MAKE_JOBS overrides.

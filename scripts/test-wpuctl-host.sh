@@ -41,4 +41,20 @@ grep -q "MAUXPLAY.SYSTEM" "$hint_out"
 rm -f "$hint_out"
 echo "preflight hint: PASS"
 
+echo "== stage-preflight clean-seed helper (A2-1572) =="
+seed_src=$(mktemp -d)
+seed_dst=$(mktemp -d)
+mkdir -p "$seed_src/third_party/src/maux/.git/worktrees/wt" \
+         "$seed_src/third_party/src/maux-patched/build"
+printf 'pristine\n' > "$seed_src/third_party/src/maux/file.c"
+printf 'junk\n' > "$seed_src/third_party/src/maux/.git/worktrees/wt/HEAD"
+printf 'patched\n' > "$seed_src/third_party/src/maux-patched/build/play.po"
+stage_preflight_seed_maux_tree "$seed_dst" "$seed_src"
+test "$(cat "$seed_dst/third_party/src/maux/file.c")" = "pristine"
+test "$(cat "$seed_dst/third_party/src/maux-patched/build/play.po")" = "patched"
+test ! -e "$seed_dst/third_party/src/maux/.git"
+test ! -e "$seed_dst/third_party/src/maux-patched/.git"
+rm -rf "$seed_src" "$seed_dst"
+echo "clean-seed helper: PASS"
+
 echo "test-wpuctl-host: PASS"

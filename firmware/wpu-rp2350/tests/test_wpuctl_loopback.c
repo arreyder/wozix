@@ -64,6 +64,7 @@ static void check_constants(void)
     CHECK(WCTL_LIST_OFF_FLAGS == WPU_BR_LIST_OFF_FLAGS);
     CHECK(WCTL_LIST_OFF_SLOT == WPU_BR_LIST_OFF_SLOT);
     CHECK(WCTL_LIST_FLAG_LOADED == WPU_BR_LIST_FLAG_LOADED);
+    CHECK(wctl_crc32((const uint8_t *)"123456789", 9) == 0xCBF43926u);
     /* CRC-16/CCITT-FALSE standard check value. */
     CHECK(wctl_crc16((const uint8_t *)"123456789", 9) == 0x29B1u);
     CHECK(wpu_crc16((const uint8_t *)"123456789", 9) == 0x29B1u);
@@ -430,6 +431,91 @@ static void scenario_list(void)
     CHECK(find_mod(mods, count, 0xA204) == NULL);
 }
 
+static int write_file(const char *path, const uint8_t *data, size_t n)
+{
+    FILE *f = fopen(path, "wb");
+    size_t i;
+    if (!f)
+        return -1;
+    for (i = 0; i < n; i++)
+        if (fputc(data[i], f) == EOF) {
+            fclose(f);
+            return -1;
+        }
+    return fclose(f) == 0 ? 0 : -1;
+}
+
+static void scenario_builtin(void)
+{
+    static uint8_t img[WCTL_BUILTIN_SUM_LEN];
+    static uint8_t payload[WCTL_EXEC_IN_MAX];
+    static uint8_t big[WCTL_EXEC_IN_MAX + 1u];
+    uint16_t mlen = 0u, plen = 0u, count = 0u, got = 0u;
+    uint32_t mid = 0u, result = 0u;
+    uint8_t out[8];
+    wpuctl_module_t mods[4];
+    const wpuctl_module_t *e;
+    const uint8_t file_bytes[] = {10u, 20u, 30u, 0u, 255u};
+    int rc;
+    uint16_t i;
+
+    /* builder: known name, alias, unknown name, small buffer */
+    CHECK(wpuctl_builtin_build("sum", img, (uint16_t)sizeof img, &mlen, &mid) == 0);
+    CHECK(mlen == WCTL_BUILTIN_SUM_LEN && mid == WCTL_BUILTIN_SUM_ID);
+    CHECK(wctl_rd32(img + 8) == WCTL_BUILTIN_SUM_ID);
+    CHECK(wpuctl_builtin_build("sum32", img, (uint16_t)sizeof img, NULL, NULL) == 0);
+    CHECK(wpuctl_builtin_build("nope", img, (uint16_t)sizeof img, NULL, NULL) != 0);
+    CHECK(wpuctl_builtin_build("sum", img, 8, NULL, NULL) != 0);
+    CHECK(wpu_verify(img, mlen) == WPU_OK);
+
+    setup(1);
+    CHECK(wpuctl_load(&client, img, mlen) == WCTL_OK);
+    CHECK(wpuctl_list(&client, mods, 4, &count, NULL) == WCTL_OK && count == 1u);
+    e = find_mod(mods, count, WCTL_BUILTIN_SUM_ID);
+    CHECK(e != NULL && e->code_size == 16u && e->exec_count == 0u);
+
+    /* hex input -> exact oracle sum */
+    CHECK(wpuctl_hex_decode("010203ff", payload, (uint16_t)sizeof payload, &plen) == 0);
+    rc = wpuctl_exec(&client, mid, payload, plen, 0, &result, out, &got);
+    CHECK(rc == WCTL_OK && result == 261u);
+
+    /* malformed --hex shapes are rejected by the decoder */
+    CHECK(wpuctl_hex_decode("01020", payload, (uint16_t)sizeof payload, &plen) != 0);
+    CHECK(wpuctl_hex_decode("01xz", payload, (uint16_t)sizeof payload, &plen) != 0);
+
+    /* -f file input -> exact oracle sum (embedded zero counts as zero) */
+    CHECK(write_file("/tmp/wozix-1572-input.bin", file_bytes, sizeof file_bytes) == 0);
+    CHECK(wpuctl_read_input_file("/tmp/wozix-1572-input.bin", payload,
+                                 (uint16_t)sizeof payload, &plen) == 0 &&
+          plen == (uint16_t)sizeof file_bytes &&
+          memcmp(payload, file_bytes, sizeof file_bytes) == 0);
+    rc = wpuctl_exec(&client, mid, payload, plen, plen, &result, out, &got);
+    CHECK(rc == WCTL_OK && result == 315u && got == plen);
+
+    /* -f error paths: missing file, oversized file (never truncated) */
+    CHECK(wpuctl_read_input_file("/tmp/wozix-1572-does-not-exist.bin", payload,
+                                 (uint16_t)sizeof payload, &plen) != 0);
+    for (i = 0; i < (uint16_t)sizeof big; i++)
+        big[i] = 1u;
+    CHECK(write_file("/tmp/wozix-1572-big.bin", big, sizeof big) == 0);
+    CHECK(wpuctl_read_input_file("/tmp/wozix-1572-big.bin", payload,
+                                 (uint16_t)sizeof payload, &plen) == -2);
+    /* oversized exec payload is refused locally too */
+    CHECK(wpuctl_exec(&client, mid, payload, (uint16_t)WCTL_EXEC_IN_MAX + 1u,
+                      0, &result, out, &got) == WCTL_E_BADARG);
+
+    /* exec_count incremented exactly twice (hex + file successes) */
+    CHECK(wpuctl_list(&client, mods, 4, &count, NULL) == WCTL_OK && count == 1u);
+    e = find_mod(mods, count, WCTL_BUILTIN_SUM_ID);
+    CHECK(e != NULL && e->exec_count == 2u);
+
+    /* unload removes the built-in */
+    CHECK(wpuctl_unload(&client, mid) == WCTL_OK);
+    CHECK(wpuctl_list(&client, mods, 4, &count, NULL) == WCTL_OK && count == 0u);
+    rc = wpuctl_exec(&client, mid, payload, 1, 0, &result, out, &got);
+    CHECK(rc == WCTL_E_REJECTED && client.last_status == WCTL_BST_NO_MODULE);
+}
+
 static void scenario_missing_slot(void)
 {
     wpuctl_caps_t caps;
@@ -450,6 +536,7 @@ int main(void)
     build_modules();
     scenario_happy();
     scenario_list();
+    scenario_builtin();
     scenario_rejections();
     scenario_missing_slot();
     printf("test_wpuctl_loopback: %d checks, %d failures\n", checks, failures);

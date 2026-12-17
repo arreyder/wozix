@@ -17,6 +17,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 /* --- pinned wire constants (wpu_abi.h) --- */
 #define WCTL_MAGIC0 0x57u /* 'W' */
@@ -471,6 +472,130 @@ static inline int wpuctl_unload(wpuctl_t *c, uint32_t id)
     uint16_t n = 0u;
     wctl_wr32(pl, id);
     return wctl_expect(c, WCTL_BR_UNLOAD, pl, 4, WCTL_BR_RSP(WCTL_BR_UNLOAD), pl, &n);
+}
+
+/* --- built-in reference module (A2-1572) --------------------------------
+ * "sum" (alias "sum32"): result = sum of mem[0..256) via the VM's
+ * REDUCE_SUM host call. The bridge zeroes linear memory past the exec
+ * input, so trailing zero bytes contribute nothing and any input up to
+ * the 256-byte ceiling sums correctly without a baked length. */
+#define WCTL_BUILTIN_SUM_ID 0xA250u
+#define WCTL_BUILTIN_SUM_LEN 72u /* 48 hdr + 8 import + 16 code */
+#define WCTL_MOD_MAGIC 0x31555057u /* "WPU1" LE (wpu_mod.h WPU_MAGIC) */
+#define WCTL_MOD_VERSION 1u
+#define WCTL_MOD_HEADER_LEN 48u
+#define WCTL_OP_PUSH 0x01u
+#define WCTL_OP_CALL_HOST 0x14u
+#define WCTL_OP_RET 0x15u
+#define WCTL_HOST_REDUCE_SUM 5u
+#define WCTL_CAP_REDUCE (1u << 4)
+
+/* CRC-32 IEEE reflected (wpu_mod.h wpu_crc32). */
+static inline uint32_t wctl_crc32(const uint8_t *p, uint16_t n)
+{
+    uint32_t crc = 0xFFFFFFFFu;
+    uint16_t i;
+    uint8_t bit;
+    for (i = 0; i < n; i++) {
+        crc ^= p[i];
+        for (bit = 0; bit < 8; bit++)
+            crc = (crc >> 1) ^ (0xEDB88320u & (uint32_t)-(int32_t)(crc & 1u));
+    }
+    return crc ^ 0xFFFFFFFFu;
+}
+
+static inline int wctl_name_eq(const char *a, const char *b)
+{
+    uint16_t i = 0u;
+    if (!a || !b)
+        return 0;
+    while (a[i] != '\0' && b[i] != '\0') {
+        if (a[i] != b[i])
+            return 0;
+        i++;
+    }
+    return a[i] == b[i];
+}
+
+/* Build the named built-in module image into out (cap >= WCTL_BUILTIN_SUM_LEN).
+ * Returns 0 on success, -1 on unknown name / small buffer. */
+static inline int wpuctl_builtin_build(const char *name, uint8_t *out,
+                                       uint16_t cap, uint16_t *len_out,
+                                       uint32_t *id_out)
+{
+    uint8_t code[16];
+    uint16_t clen = 0u;
+    uint16_t i;
+    if (!name || !out || cap < WCTL_BUILTIN_SUM_LEN)
+        return -1;
+    if (!wctl_name_eq(name, "sum") && !wctl_name_eq(name, "sum32"))
+        return -1;
+    code[clen++] = WCTL_OP_PUSH;
+    wctl_wr32(code + clen, 0u);
+    clen = (uint16_t)(clen + 4u);
+    code[clen++] = WCTL_OP_PUSH;
+    wctl_wr32(code + clen, 256u);
+    clen = (uint16_t)(clen + 4u);
+    code[clen++] = WCTL_OP_CALL_HOST;
+    wctl_wr32(code + clen, WCTL_HOST_REDUCE_SUM);
+    clen = (uint16_t)(clen + 4u);
+    code[clen++] = WCTL_OP_RET;
+    for (i = 0; i < WCTL_MOD_HEADER_LEN; i++)
+        out[i] = 0u;
+    wctl_wr32(out + 0, WCTL_MOD_MAGIC);
+    wctl_wr16(out + 4, (uint16_t)WCTL_MOD_VERSION);
+    wctl_wr16(out + 6, (uint16_t)WCTL_MOD_HEADER_LEN);
+    wctl_wr32(out + 8, WCTL_BUILTIN_SUM_ID);
+    wctl_wr16(out + 12, clen); /* code_len low half; high half zeroed above */
+    wctl_wr32(out + 16, 256u); /* mem_ceiling */
+    wctl_wr32(out + 20, 8u);   /* stack_ceiling */
+    wctl_wr32(out + 24, 1000u); /* fuel_budget */
+    wctl_wr32(out + 28, WCTL_CAP_REDUCE); /* caps */
+    wctl_wr32(out + 32, 0u);   /* entrypoint */
+    wctl_wr32(out + 36, wctl_crc32(code, clen));
+    wctl_wr32(out + 40, 1u);   /* import_count */
+    wctl_wr32(out + 48, WCTL_HOST_REDUCE_SUM);
+    wctl_wr32(out + 52, WCTL_CAP_REDUCE);
+    for (i = 0; i < clen; i++)
+        out[56u + i] = code[i];
+    if (len_out)
+        *len_out = (uint16_t)(56u + clen);
+    if (id_out)
+        *id_out = WCTL_BUILTIN_SUM_ID;
+    return 0;
+}
+
+/* Read a whole input file for exec -f. Returns 0 ok, -1 open/read error,
+ * -2 when the file exceeds cap bytes (never silently truncates). */
+static inline int wpuctl_read_input_file(const char *path, uint8_t *buf,
+                                         uint16_t cap, uint16_t *len_out)
+{
+    FILE *f;
+    uint16_t n = 0u;
+    if (!path || !buf)
+        return -1;
+    f = fopen(path, "rb");
+    if (!f)
+        return -1;
+    while (n < cap) {
+        size_t r = fread(buf + n, 1, (size_t)(cap - n), f);
+        if (r == 0u) {
+            if (ferror(f)) {
+                fclose(f);
+                return -1;
+            }
+            break;
+        }
+        n = (uint16_t)(n + (uint16_t)r);
+    }
+    if (n == cap && fgetc(f) != EOF) {
+        fclose(f);
+        return -2;
+    }
+    fclose(f);
+    if (len_out)
+        *len_out = n;
+    return 0;
 }
 
 /* --- small pure helpers (host-tested) --- */

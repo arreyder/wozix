@@ -118,7 +118,9 @@ static void usage(void)
     puts("  probe              scan slots, print capability/version banner");
     puts("  ping               ping the card");
     puts("  load <mod.wpu>     load a wpu_mod_v1 module file");
-    puts("  exec <id> [hex]    run module id with hex input bytes");
+    puts("  load --builtin S   load built-in module S (sum)");
+    puts("  exec <id> [in]     run module id; input: hex, --hex HEX, or -f FILE");
+    puts("  selftest           load built-in sum, exec known input, unload");
     puts("  unload <id>        unload module id");
     puts("  list               list loaded modules");
     puts("  status             print card capability/status banner + modules");
@@ -203,6 +205,7 @@ int main(int argc, char **argv)
     }
 
     if (strcmp(cmd, "ping") != 0 && strcmp(cmd, "status") != 0 &&
+        strcmp(cmd, "selftest") != 0 &&
         strcmp(cmd, "list") != 0 && strcmp(cmd, "load") != 0 &&
         strcmp(cmd, "exec") != 0 && strcmp(cmd, "unload") != 0) {
         usage();
@@ -245,27 +248,62 @@ int main(int argc, char **argv)
                    (unsigned)entries[k].flags);
         return 0;
     }
+    if (strcmp(cmd, "selftest") == 0) {
+        static const uint8_t probe_in[9] = {'1','2','3','4','5','6','7','8','9'};
+        uint16_t mlen = 0u, got = 0u, k;
+        uint32_t mid = 0u, result = 0u, expect = 0u;
+        int rc;
+        if (wpuctl_builtin_build("sum", img_buf, (uint16_t)sizeof img_buf,
+                                 &mlen, &mid) != 0) {
+            fprintf(stderr, "wpuctl: selftest: builtin build failed\n");
+            return 1;
+        }
+        rc = wpuctl_load(&client, img_buf, mlen);
+        if (report_rc("selftest load", &client, rc) != 0)
+            return 1;
+        for (k = 0; k < 9u; k++)
+            expect += probe_in[k];
+        rc = wpuctl_exec(&client, mid, probe_in, 9u, 9u, &result, out_buf, &got);
+        if (report_rc("selftest exec", &client, rc) != 0)
+            return 1;
+        rc = wpuctl_unload(&client, mid);
+        if (report_rc("selftest unload", &client, rc) != 0)
+            return 1;
+        if (result != expect) {
+            fprintf(stderr, "wpuctl: selftest FAIL result %lu expect %lu\n",
+                    (unsigned long)result, (unsigned long)expect);
+            return 1;
+        }
+        printf("selftest PASS sum=%lu loaded=0x%08lx\n",
+               (unsigned long)result, (unsigned long)mid);
+        return 0;
+    }
     if (strcmp(cmd, "load") == 0) {
-        FILE *f;
-        size_t n = 0u;
+        uint16_t n = 0u;
         int rc;
         if (i >= argc) {
             usage();
             return 2;
         }
-        f = fopen(argv[i], "rb");
-        if (!f) {
-            fprintf(stderr, "wpuctl: cannot open %s\n", argv[i]);
-            return 1;
+        if (strcmp(argv[i], "--builtin") == 0) {
+            uint32_t mid = 0u;
+            if (i + 1 >= argc ||
+                wpuctl_builtin_build(argv[i + 1], img_buf,
+                                     (uint16_t)sizeof img_buf, &n, &mid) != 0) {
+                fprintf(stderr, "wpuctl: load --builtin takes a name (sum)\n");
+                return 2;
+            }
+            (void)mid;
+        } else {
+            rc = wpuctl_read_input_file(argv[i], img_buf,
+                                        (uint16_t)sizeof img_buf, &n);
+            if (rc != 0) {
+                fprintf(stderr, "wpuctl: cannot read %s%s\n", argv[i],
+                        rc == -2 ? " (too large)" : "");
+                return 1;
+            }
         }
-        while (n < sizeof img_buf) {
-            size_t r = fread(img_buf + n, 1, sizeof img_buf - n, f);
-            if (r == 0u)
-                break;
-            n += r;
-        }
-        fclose(f);
-        rc = wpuctl_load(&client, img_buf, (uint16_t)n);
+        rc = wpuctl_load(&client, img_buf, n);
         if (report_rc("load", &client, rc) != 0)
             return 1;
         printf("loaded module 0x%08lx (%lu bytes)\n",
@@ -282,10 +320,41 @@ int main(int argc, char **argv)
             return 2;
         }
         i++;
-        if (i < argc &&
-            wpuctl_hex_decode(argv[i], in_buf, (uint16_t)sizeof in_buf,
-                              &in_len) != 0) {
-            fprintf(stderr, "wpuctl: hex args must be even-length hex\n");
+        while (i < argc) {
+            if (strcmp(argv[i], "-f") == 0) {
+                int frc;
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "wpuctl: -f takes a file path\n");
+                    return 2;
+                }
+                frc = wpuctl_read_input_file(argv[i + 1], in_buf,
+                                             (uint16_t)sizeof in_buf, &in_len);
+                if (frc != 0) {
+                    fprintf(stderr, "wpuctl: cannot read exec input %s%s\n",
+                            argv[i + 1], frc == -2 ? " (too large)" : "");
+                    return 1;
+                }
+                i += 2;
+            } else if (strcmp(argv[i], "--hex") == 0) {
+                if (i + 1 >= argc ||
+                    wpuctl_hex_decode(argv[i + 1], in_buf,
+                                      (uint16_t)sizeof in_buf, &in_len) != 0) {
+                    fprintf(stderr, "wpuctl: --hex takes even-length hex\n");
+                    return 2;
+                }
+                i += 2;
+            } else {
+                if (wpuctl_hex_decode(argv[i], in_buf,
+                                      (uint16_t)sizeof in_buf, &in_len) != 0) {
+                    fprintf(stderr, "wpuctl: hex args must be even-length hex\n");
+                    return 2;
+                }
+                i++;
+            }
+            break; /* exactly one input source */
+        }
+        if (i < argc) {
+            fprintf(stderr, "wpuctl: exec takes one input source\n");
             return 2;
         }
         rc = wpuctl_exec(&client, id, in_buf, in_len, in_len, &result,
