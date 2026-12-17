@@ -46,6 +46,7 @@ pub mod cogs_xport_lifetime;
 pub mod oft_tag_ksock_pty;
 pub mod cogs_xport_lifetime_harness;
 pub mod crt_auto_blank_wake;
+pub mod pty_sync_ptmp;
 pub mod ramworks;
 pub mod runlevel;
 pub mod sched;
