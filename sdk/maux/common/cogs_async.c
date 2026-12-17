@@ -497,6 +497,28 @@ static int aq_time_txn(struct cogs_aq *aq, unsigned char op,
             errno = EIO;
             return 0;
         }
+
+        if (r == 0) {
+            if (idle)
+                idle();
+            continue;
+        }
+        if (ev.kind == COGS_AQ_ERROR) {
+            errno = ENODEV;
+            return 0;
+        }
+        if (ev.kind == COGS_AQ_TIMEOUT) {
+            errno = ETIMEDOUT;
+            return 0;
+        }
+        if (ev.kind == want_op) {
+            *len_out = ev.len;
+            return 1;
+        }
+        /* Unrelated event for another transaction: keep polling. */
+    }
+}
+
 int cogs_aq_random_once(struct cogs_aq *aq, unsigned char *out, unsigned len,
                         unsigned deadline_ms, void (*idle)(void))
 {
@@ -546,26 +568,6 @@ fail:
     return -1;
 }
 
-        if (r == 0) {
-            if (idle)
-                idle();
-            continue;
-        }
-        if (ev.kind == COGS_AQ_ERROR) {
-            errno = ENODEV;
-            return 0;
-        }
-        if (ev.kind == COGS_AQ_TIMEOUT) {
-            errno = ETIMEDOUT;
-            return 0;
-        }
-        if (ev.kind == want_op) {
-            *len_out = ev.len;
-            return 1;
-        }
-        /* Unrelated event for another transaction: keep polling. */
-    }
-}
 
 int cogs_aq_time_once(struct cogs_aq *aq, unsigned long *out,
                       unsigned deadline_ms, void (*idle)(void))
