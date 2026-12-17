@@ -72,6 +72,7 @@ use crate::case::{
     WsbCase, wsb_gen,
     CrtCase, crt_gen,
     LscCase, lsc_gen,
+    CbgCase, cbg_gen,
     LhiCase, LhiInput, lhi_gen,
     CdfCase, cdf_gen,
     MrrCase, mrr_gen,
@@ -1994,6 +1995,7 @@ find_arms! {
     "wozix_ssh_bridge" => wsb_gen(), WsbCase, crate::wozix_ssh_bridge::run_wsb_clean;
     "crtblank_screensaver" => crt_gen(), CrtCase, crate::crtblank_screensaver::run_crt_clean;
     "lsslot_cleanroom_sigs" => lsc_gen(), LscCase, crate::lsslot_cleanroom_sigs::run_lsc_clean;
+    "crtblank_color_gate" => cbg_gen(), CbgCase, crate::crtblank_color_gate::run_cbg_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4752,7 +4754,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 90] = [
+const SLICES: [(&str, SliceFn); 91] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4843,6 +4845,7 @@ const SLICES: [(&str, SliceFn); 90] = [
     ("wozix_ssh_bridge", run_wsb_slice),
     ("crtblank_screensaver", run_crt_slice),
     ("lsslot_cleanroom_sigs", run_lsc_slice),
+    ("crtblank_color_gate", run_cbg_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -7585,6 +7588,70 @@ fn run_lsc_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("lsslot_cleanroom_sigs", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_cbg_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<CbgCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_crtblank_color_gate", seed, budget), cbg_gen(), |case: CbgCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind {
+                    0 => "saver_loop".into(),
+                    1 => "color_gate_resolve".into(),
+                    2 => "color_gate_parse".into(),
+                    _ => "escape_sequences".into(),
+                });
+                if inp.kind == 0 && inp.p1 == 1 {
+                    a.coverage.insert("immediate_saver".into());
+                }
+                if inp.kind == 0 && inp.p5 == 5 {
+                    a.coverage.insert("signal_stop".into());
+                }
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::crtblank_color_gate::run_cbg_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::crtblank_color_gate::cbg_witness_case());
+    let modes = crate::crtblank_color_gate::CBG_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::crtblank_color_gate::run_cbg(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::crtblank_color_gate::run_cbg(c, crate::crtblank_color_gate::CbgMut::Clean),
+            crate::crtblank_color_gate::run_cbg(c, crate::crtblank_color_gate::CbgMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("crtblank_color_gate", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 fn run_pt_slice(seeds: &[u64], per_seed: u64) -> SliceReport {

@@ -37,6 +37,7 @@ pub mod top_coproc_panel;
 pub mod wozix_ssh_bridge;
 pub mod crtblank_screensaver;
 pub mod lsslot_cleanroom_sigs;
+pub mod crtblank_color_gate;
 pub mod ramworks;
 pub mod runlevel;
 pub mod sched;

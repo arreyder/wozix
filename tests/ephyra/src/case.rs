@@ -19366,7 +19366,7 @@ fn lsc_input(g: &mut Source) -> LscInput {
             )
         }
         1 => LscInput::new(1, g.int(0u32..8), 0, 0, 0, 0, 0, 0, 0),
-        2 => LscInput::new(2, g.int(0u32..9), 0, 0, 0, 0, 0, 0, 0),
+        2 => LscInput::new(2, g.int(0u32..10), 0, 0, 0, 0, 0, 0, 0),
         3 => LscInput::new(
             3, g.int(0u32..2), g.int(0u32..13), g.int(0u32..2), g.int(0u32..2),
             g.int(0u32..2), g.int(0u32..2), g.int(0u32..2), 0,
@@ -19469,4 +19469,227 @@ fn mutate_lsc(c: &LscCase, g: &mut Source) -> LscCase {
 /// Generator for the lsslot_cleanroom_sigs slice, shrinker/mutator attached.
 pub fn lsc_gen() -> impl ephyra::Gen<Value = LscCase> {
     gen_lsc.with_shrink(shrink_lsc).with_mutate(mutate_lsc).boxed()
+}
+
+// ---- crtblank_color_gate slice (A2-1487, ROCK-91) ----
+
+/// Upper bound on inputs per `CbgCase` (witness bundle needs ~48).
+pub const CBG_MAX_INPUTS: usize = 64;
+
+/// TERM strings by index; index 16 is NULL.
+pub const CBG_TERMS: [&str; 16] = [
+    "", "xterm", "xterm-256color", "vt100", "vt220", "ansi", "screen", "tmux-3a",
+    "linux", "dumb", "unknown-xyz", "st-25", "rxvt-unicode", "alacritty", "kitty", "cygwin",
+];
+/// --color values by index; index 0 is NULL.
+pub const CBG_PARSE_VALUES: [&str; 11] = [
+    "", "", "auto", "always", "yes", "force", "never", "no", "none", "bogus", "ALWAYS",
+];
+/// Saver-loop scripts by index: (advance_ticks, kind) kind 0 tick,
+/// 1 key, 2 signal. Shared driver/model table.
+pub const CBG_SCRIPTS: &[&[(u32, u32)]] = &[
+    &[(10, 0), (10, 0), (80, 0)],
+    &[(30, 1)],
+    &[(0, 0), (130, 0), (10, 1)],
+    &[(50, 0), (5, 1)],
+    &[(70, 0), (20, 1)],
+    &[(10, 2)],
+    &[(0, 0), (119, 0), (1, 0), (5, 1)],
+    &[(200, 0)],
+    &[(61, 0), (0, 2)],
+    &[(130, 0), (130, 0), (130, 0), (130, 0)],
+];
+
+/// One crtblank_color_gate scenario:
+///   kind 0 (saver loop): `p0` = flags (glyph=1, clock=2),
+///   `p1` = immediate, `p2` = cols, `p3` = rows, `p4` = timeout secs,
+///   `p5` = script index into `CBG_SCRIPTS`;
+///   kind 1 (gate resolve): `p0` = mode, `p1` = tty, `p2` = TERM index
+///   (16 = NULL), `p3` = NO_COLOR;
+///   kind 2 (gate parse): `p0` = value index into `CBG_PARSE_VALUES`;
+///   kind 3 (sequences): like ROCK-89 kind 3 (`p0` kind, `p1`/`p2`
+///   args, `p3` buffer size).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CbgInput {
+    pub kind: u8,
+    pub p0: u32,
+    pub p1: u32,
+    pub p2: u32,
+    pub p3: u32,
+    pub p4: u32,
+    pub p5: u32,
+    pub p6: u32,
+    pub p7: u32,
+}
+
+impl CbgInput {
+    fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32, p4: u32, p5: u32, p6: u32, p7: u32) -> CbgInput {
+        CbgInput { kind, p0, p1, p2, p3, p4, p5, p6, p7 }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CbgCase {
+    pub inputs: Vec<CbgInput>,
+}
+
+impl CbgCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= CBG_MAX_INPUTS
+            && self.inputs.iter().all(|i| match i.kind {
+                0 => i.p0 <= 3 && i.p1 <= 1 && i.p2 >= 1 && i.p2 <= 255 && i.p3 >= 1 && i.p3 <= 255
+                    && (1..=86400).contains(&i.p4) && i.p5 <= 9 && i.p6 == 0 && i.p7 == 0,
+                1 => i.p0 <= 2 && i.p1 <= 1 && i.p2 <= 16 && i.p3 <= 1
+                    && i.p4 == 0 && i.p5 == 0 && i.p6 == 0 && i.p7 == 0,
+                2 => i.p0 <= 10 && i.p1 == 0 && i.p2 == 0 && i.p3 == 0 && i.p4 == 0 && i.p5 == 0 && i.p6 == 0 && i.p7 == 0,
+                3 => i.p0 <= 3 && i.p3 <= 24 && i.p4 == 0 && i.p5 == 0 && i.p6 == 0 && i.p7 == 0
+                    && (i.p0 != 2 || (i.p1 <= 2000 && i.p2 <= 2000)),
+                _ => false,
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64
+            + self.inputs.iter().map(|i| {
+                (i.kind as u64) + i.p0 as u64 + i.p1 as u64 + i.p2 as u64 + i.p3 as u64
+                    + i.p4 as u64 + i.p5 as u64 + i.p6 as u64 + i.p7 as u64
+            }).sum::<u64>()
+    }
+}
+
+/// One tripwire per `crtblank_color_gate::CBG_MUTATIONS` family.
+pub fn cbg_witness_inputs() -> Vec<CbgInput> {
+    let mut v: Vec<CbgInput> = Vec::new();
+    // Saver loop: idle key, idle timeout into saver, immediate glyph+clock
+    // frames, clear-only saver, clear saver after idle, idle signal,
+    // clock frame cadence, late frame catch-up, saver signal.
+    for (f, im, c, r, t, s) in [
+        (0u32, 0u32, 80u32, 24u32, 1u32, 0u32), (0, 0, 80, 24, 1, 1),
+        (3, 1, 80, 24, 300, 2), (0, 1, 40, 24, 300, 3), (0, 0, 80, 24, 1, 4),
+        (0, 0, 80, 24, 1, 5), (2, 1, 80, 24, 300, 6), (1, 1, 40, 24, 300, 7),
+        (1, 0, 80, 24, 1, 8), (3, 0, 80, 24, 2, 2), (1, 1, 3, 24, 300, 9),
+    ] {
+        v.push(CbgInput::new(0, f, im, c, r, t, s, 0, 0));
+    }
+    for (m, tty, term, nc) in [
+        (0u32, 1u32, 1u32, 0u32), (0, 1, 1, 1), (0, 0, 1, 0), (0, 1, 9, 0),
+        (0, 1, 0, 0), (0, 1, 16, 0), (0, 1, 3, 0), (1, 0, 9, 1),
+        (2, 1, 1, 0), (0, 1, 10, 0),
+    ] {
+        v.push(CbgInput::new(1, m, tty, term, nc, 0, 0, 0, 0));
+    }
+    for idx in 0..=10u32 {
+        v.push(CbgInput::new(2, idx, 0, 0, 0, 0, 0, 0, 0));
+    }
+    for (k, a, b, n) in [
+        (0u32, 0u32, 0u32, 24u32), (0, 0, 0, 7),
+        (1, 0, 0, 24), (1, 0, 0, 2),
+        (2, 1, 1, 24), (2, 1000, 1000, 24),
+        (3, 3661, 0, 24), (3, 86399, 0, 24), (3, 45296, 0, 5),
+    ] {
+        v.push(CbgInput::new(3, k, a, b, n, 0, 0, 0, 0));
+    }
+    v
+}
+
+fn cbg_input(g: &mut Source) -> CbgInput {
+    match g.int(0u32..4) {
+        0 => CbgInput::new(
+            0, g.int(0u32..4), g.int(0u32..2),
+            [80u32, 40, 3, 240][g.int(0u32..4) as usize],
+            [24u32, 24, 2, 1][g.int(0u32..4) as usize],
+            [1u32, 2, 300][g.int(0u32..3) as usize],
+            g.int(0u32..10), 0, 0,
+        ),
+        1 => CbgInput::new(1, g.int(0u32..3), g.int(0u32..2), g.int(0u32..17), g.int(0u32..2), 0, 0, 0, 0),
+        2 => CbgInput::new(2, g.int(0u32..11), 0, 0, 0, 0, 0, 0, 0),
+        _ => CbgInput::new(3, g.int(0u32..4), g.int(0u32..2001), g.int(0u32..2001), g.int(0u32..25), 0, 0, 0, 0),
+    }
+}
+
+fn gen_cbg(g: &mut Source) -> CbgCase {
+    let mut inputs: Vec<CbgInput> = Vec::new();
+    match g.int(0u32..5) {
+        0 => inputs = cbg_witness_inputs(),
+        1 => {
+            for idx in 0..=10u32 {
+                inputs.push(CbgInput::new(2, idx, 0, 0, 0, 0, 0, 0, 0));
+            }
+        }
+        2 => {
+            let n = g.int(2usize..=CBG_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(cbg_input(g));
+            }
+        }
+        3 => {
+            inputs = vec![cbg_input(g), cbg_input(g)];
+        }
+        _ => {
+            let n = g.int(1usize..=CBG_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(cbg_input(g));
+            }
+        }
+    }
+    inputs.truncate(CBG_MAX_INPUTS);
+    CbgCase { inputs }
+}
+
+fn shrink_cbg(c: &CbgCase, visitor: &mut dyn FnMut(CbgCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: CbgCase, visitor: &mut dyn FnMut(CbgCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(CbgCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        for field in 0..4usize {
+            let old = match field {
+                0 => c.inputs[i].p0,
+                1 => c.inputs[i].p1,
+                2 => c.inputs[i].p2,
+                _ => c.inputs[i].p3,
+            };
+            if old == 0 {
+                continue;
+            }
+            let mut cand = c.clone();
+            match field {
+                0 => cand.inputs[i].p0 = 0,
+                1 => cand.inputs[i].p1 = 0,
+                2 => cand.inputs[i].p2 = 0,
+                _ => cand.inputs[i].p3 = 0,
+            }
+            if !cand.in_support() {
+                continue;
+            }
+            try_visit(cand, visitor)?;
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_cbg(c: &CbgCase, g: &mut Source) -> CbgCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = cbg_input(g);
+    } else if m.inputs.len() < CBG_MAX_INPUTS {
+        m.inputs.push(cbg_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the crtblank_color_gate slice, shrinker/mutator attached.
+pub fn cbg_gen() -> impl ephyra::Gen<Value = CbgCase> {
+    gen_cbg.with_shrink(shrink_cbg).with_mutate(mutate_cbg).boxed()
 }
