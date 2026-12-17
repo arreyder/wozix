@@ -363,12 +363,16 @@ $(BIN)/maux-llvm/xsysmon.bin: apps/maux/xsysmon.c apps/maux/xsysmon_pad.h $(MAUX
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Os -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/xsysmon.c $(X11_SRC)
 $(BIN)/maux-llvm/a2xterm.bin: apps/maux/a2xterm.c apps/maux/a2xterm_core.h apps/maux/pty_relay_core.h $(MAUX_APP_HDRS) os/maux/x11/x11_proto.h os/maux/x11/x11_client.h $(X11_SRC) \
-    $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+    $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0-lc.o sdk/maux/llvm-mos/link-lc.ld $(MAUX_LLVM) scripts/lc-build-id.py
 	@mkdir -p $(@D)
-# A2-1383: -Oz, not -Os -- the PTY slave child (pty_open_any/open)
-# pull-in grew the image past check-tool-stack's room for main's
-# frame; -Oz restores 1,214 B spare (measured).
-	$(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/a2xterm.c $(X11_SRC)
+# A2-1488: the 8-color SGR parser and renderer live in the Language Card
+# overlay (.lc.text, $D000+) like msh/awk/httpd. A2-1470's flat build grew
+# main +3.9 KiB and left a2xterm's frame in 628 B of room; the overlay keeps
+# the flat $0800-$BDFF image at its A2-1470 size while the per-cell attrs
+# (+480 B of BSS) stay below the check-tool-stack ceiling. Host builds test
+# the same code with A2XTERM_HOST, where the section attribute is inert.
+	bid=$$($(MAUX_LC_BID) --flags "MAUX_LC=1 -mcpu=mos65c02 -Oz -DA2XTERM_USE_LC"); \
+	MAUX_LC=1 $(MAUX_LLVM) -Oz -DA2XTERM_USE_LC -Wl,--defsym=__maux_lc_build_id=0x$$bid -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/a2xterm.c $(X11_SRC)
 # A2-663: netd links Batch A's cores directly (they are not in the SDK).
 $(BIN)/maux-llvm/netd.bin: apps/maux/netd.c $(MAUX_APP_HDRS) $(MAUX_NETD_HDRS) \
     os/maux/netd/slip_crc.c os/maux/netd/vjhc.c os/maux/netd/ipv4_core.c os/maux/netd/checksum65.s \

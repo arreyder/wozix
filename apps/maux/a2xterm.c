@@ -11,6 +11,7 @@
 #endif
 #include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -30,11 +31,18 @@
 #define XT_ZP
 #endif
 
+/* A2-1470: 8-color palette pixels. Bold shares the normal palette
+ * (the bitmap "fixed" font has no bold face); the bit still dirties
+ * cells. Dirty tracking lives in the grid (cell_dirty bitset), which
+ * replaces the old previous-frame char copy and saves 7,680 B of BSS
+ * that a2xterm's tight $BE00 region cannot spare. */
+static uint32_t xt_pal[8];
+static uint32_t xt_def_fg, xt_def_bg, xt_cur_fg, xt_cur_bg;
 static struct xt_grid grid;
 static struct pr_state xt_pr;   /* A2-1383: wire->master fold state */
 static unsigned char req[128];
-static char previous[XT_ROWS][XT_COLS];
 static int previous_cursor = -1, previous_cursor_x = -1, first_frame = 1;
+static int previous_view = -1;
 static uint16_t keymap[256][2];
 static XT_ZP unsigned cell_w, cell_h;   /* A2-1073: 10/10 refs, never address-taken */
 static unsigned font_ascent;
@@ -59,25 +67,59 @@ static int draw_span(struct x11_conn *c,uint32_t w,uint32_t gc,uint32_t bg,
         return -1;
     return 0;
 }
-static int draw(struct x11_conn *c,uint32_t w,uint32_t gc,uint32_t bg) {
+/* Draw [lo,hi] of row y as maximal same-attr runs (A2-1470),
+ * pointing the text/fill GCs at each run's colors only on change. */
+static XT_LC int draw_runs(struct x11_conn *c,uint32_t w,uint32_t gc,uint32_t bg,
+                     int y,int lo,int hi,const char *line) {
+    int x=lo;
+    while(x<=hi) {
+        signed char fg,bgc; unsigned char at; int e=x+1;
+        xt_cell(&grid,x,y,&fg,&bgc,&at);
+        while(e<=hi) {
+            signed char f2,b2; unsigned char a2;
+            xt_cell(&grid,e,y,&f2,&b2,&a2);
+            if(f2!=fg||b2!=bgc||a2!=at) break;
+            e++;
+        }
+        {
+            uint32_t fgpx=fg<0?xt_def_fg:xt_pal[fg];
+            uint32_t bgpx=bgc<0?xt_def_bg:xt_pal[bgc];
+            if(fgpx!=xt_cur_fg) {
+                if(send_req(c,x11_req_change_gc(req,sizeof req,gc,X11_GC_Foreground,fgpx))) return -1;
+                xt_cur_fg=fgpx;
+            }
+            if(bgpx!=xt_cur_bg) {
+                if(send_req(c,x11_req_change_gc(req,sizeof req,bg,X11_GC_Foreground,bgpx))) return -1;
+                xt_cur_bg=bgpx;
+            }
+        }
+        if(draw_span(c,w,gc,bg,y,x,e-1,line)) return -1;
+        x=e;
+    }
+    return 0;
+}
+static XT_LC int draw(struct x11_conn *c,uint32_t w,uint32_t gc,uint32_t bg) {
     int y, cursor=grid.view ? -1 : grid.y;
-    int full=first_frame, cursor_covered=0;
+    /* A2-1470: a scrollback view change is a full repaint (history
+     * rows carry no dirty bits); cell changes come from the grid's
+     * dirty bitset (print/erase/clear/scroll set it in xt_feed). */
+    int full=first_frame || previous_view!=(int)grid.view, cursor_covered=0;
     int cursor_moved = previous_cursor!=cursor ||
         previous_cursor_x != (cursor>=0 ? (int)grid.x : -1);
     for(y=0;y<XT_ROWS;y++) {
         const char *line=xt_line(&grid,y);
         int lo,hi,x;
         if(full) {
-            if(draw_span(c,w,gc,bg,y,0,XT_COLS-1,line)) return -1;
-            memcpy(previous[y],line,XT_COLS);
+            if(draw_runs(c,w,gc,bg,y,0,XT_COLS-1,line)) return -1;
+            xt_clear_dirty_row(&grid,y);
             if(y==cursor) cursor_covered=1;
             continue;
         }
-        /* Dirty-cell span: first..last cell that differs from the row
-         * as last drawn. Unchanged spans emit zero bytes. */
+        /* Dirty-cell span: first..last dirty cell of the row.
+         * Unchanged rows emit zero bytes. */
         lo=XT_COLS; hi=-1;
         for(x=0;x<XT_COLS;x++)
-            if(previous[y][x]!=line[x]) {
+            if(xt_dirty(&grid,x,y)) {
                 if(x<lo) lo=x;
                 hi=x;
             }
@@ -90,21 +132,47 @@ static int draw(struct x11_conn *c,uint32_t w,uint32_t gc,uint32_t bg) {
             if(previous_cursor_x>hi) hi=previous_cursor_x;
         }
         if(hi<0) continue;
-        if(draw_span(c,w,gc,bg,y,lo,hi,line)) return -1;
-        memcpy(previous[y],line,XT_COLS);
+        if(draw_runs(c,w,gc,bg,y,lo,hi,line)) return -1;
+        xt_clear_dirty_row(&grid,y);
         if(y==cursor && (int)grid.x>=lo && (int)grid.x<=hi) cursor_covered=1;
     }
+    previous_view=grid.view;
     first_frame=0; previous_cursor=cursor;
     previous_cursor_x=cursor>=0 ? grid.x : -1;
     /* The '_' overlay is only needed when this frame overwrote the
      * cursor cell (full redraw or a span covering it) or the cursor
      * moved onto a cell no span touched; an untouched cursor cell
      * already shows it, so an unchanged frame emits nothing. */
-    if(cursor>=0 && (cursor_covered || cursor_moved))
+    if(cursor>=0 && (cursor_covered || cursor_moved)) {
+        /* A2-1470: the overlay is drawn in the default pen, not the
+         * last run's colors. */
+        if(xt_cur_fg!=xt_def_fg &&
+           send_req(c,x11_req_change_gc(req,sizeof req,gc,X11_GC_Foreground,xt_def_fg))) return -1;
+        xt_cur_fg=xt_def_fg;
         return send_req(c,x11_req_image_text8(req,sizeof req,w,gc,grid.x*cell_w,font_ascent+cursor*cell_h,"_"));
+    }
     return 0;
 }
 
+/* A2-1470: allocate the 8-color palette before any window exists, so
+ * no event can interleave with a reply. On any failure the palette
+ * falls back to black/white extremes and monochrome output is
+ * unchanged. Cost: 8 request/reply exchanges at startup. */
+static XT_LC void xt_alloc_palette(struct x11_conn *c) {
+    static const unsigned char rgb[8][3]={
+        {0,0,0},{205,0,0},{0,205,0},{205,205,0},
+        {0,0,238},{205,0,205},{0,205,205},{229,229,229}};
+    int i;
+    xt_def_fg=c->setup.white_pixel; xt_def_bg=c->setup.black_pixel;
+    xt_cur_fg=xt_def_fg; xt_cur_bg=xt_def_bg;
+    for(i=0;i<8;i++) {
+        uint32_t px=x11_alloc_color(c,(unsigned)rgb[i][0]*257u,
+                                    (unsigned)rgb[i][1]*257u,
+                                    (unsigned)rgb[i][2]*257u);
+        xt_pal[i]=px==(uint32_t)-1 ? (i==7?xt_def_fg:xt_def_bg) : px;
+    }
+    xt_pal[0]=xt_def_bg; xt_pal[7]=xt_def_fg;
+}
 int main(int argc,char **argv) {
     struct x11_conn c; struct net_status st;
     /* Event scratch reuses req[96..127]: child pipe bytes in req are
@@ -118,7 +186,7 @@ int main(int argc,char **argv) {
     unsigned char *actions = req;
     char *av[4]; const char *display=0,*cmd=0,*fontname=0; int query=0;
     unsigned fontlen=5;   /* "fixed", the A2-1047 default */
-    /* Connect errors reuse previous[0] scratch (80 B, pre-first-frame):
+    /* Connect errors reuse the idle req scratch (pre-first-frame):
      * a 128 B err[] in main broke check-tool-stack after A2-1047. */
     for(i=1;i<argc;i++) {
         if(!strcmp(argv[i],"-d") && i+1<argc) display=argv[++i];
@@ -131,10 +199,11 @@ int main(int argc,char **argv) {
             fontname=argv[i];
         else {fputs("usage: a2xterm [-d display] [-e command] [-q] [-f font]\n",stderr); return 2;}
     }
-    if(x11_connect(&c,display,0,0,0,previous[0],sizeof previous[0])) {fprintf(stderr,"a2xterm: %s\n",previous[0]);return 1;}
+    if(x11_connect(&c,display,0,0,0,(char *)req,80)) {fprintf(stderr,"a2xterm: %s\n",(char *)req);return 1;}
 #ifdef A2XTERM_HOST
     host_xfd=c.fd;
 #endif
+    xt_alloc_palette(&c);   /* A2-1470: before the window/GCs exist */
     font=x11_new_id(&c);
     if(!query) xt_builtin_keymap(keymap);   /* -f alone still types from the builtin map */
     if(query || fontname) {

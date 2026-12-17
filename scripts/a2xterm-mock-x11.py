@@ -271,6 +271,14 @@ class Mock:
                 conn.sendall(self.keyboard_reply(req[4], req[5]))
             elif op == 47:                                  # QueryFont
                 conn.sendall(query_font_reply())
+            elif op == 84:                                  # AllocColor (A2-1470)
+                rep = bytearray(32)
+                rep[0] = 1
+                r, g, b = struct.unpack_from("<HHH", req, 8)
+                pixel = ((r >> 8) << 16) | ((g >> 8) << 8) | (b >> 8)
+                struct.pack_into("<I", rep, 8, pixel)
+                struct.pack_into("<HHH", rep, 12, r, g, b)
+                conn.sendall(bytes(rep))
             elif op == 1:                                   # CreateWindow
                 self.create_window = struct.unpack_from("<HH", req, 16)
             elif op == 8:                                   # MapWindow
