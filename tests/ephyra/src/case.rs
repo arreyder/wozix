@@ -13779,3 +13779,307 @@ fn mutate_skr(c: &SkrCase, g: &mut Source) -> SkrCase {
 pub fn skr_gen() -> impl ephyra::Gen<Value = SkrCase> {
     gen_skr.with_shrink(shrink_skr).with_mutate(mutate_skr).boxed()
 }
+
+// ---- cogsbench_math_framing slice (A2-1364, ROCK-73) ----
+
+/// Upper bound on cases per `CbmCase` (witness bundle needs 19 scenarios).
+pub const CBM_MAX_INPUTS: usize = 19;
+/// Number of curated argv variants (see `cogsbench_math_framing`).
+pub const CBM_ARGV_N: usize = 35;
+/// Number of curated TCP_PING payloads.
+pub const CBM_TCP_N: usize = 8;
+/// Number of curated stats value sequences.
+pub const CBM_STAT_N: usize = 8;
+/// Number of curated KEY=VALUE keys.
+pub const CBM_KEYS_N: usize = 7;
+/// Number of curated fixed string values.
+pub const CBM_VALS_N: usize = 5;
+
+/// One cogsbench core scenario. `kind` selects:
+///   0 parse argv variant (a variant-idx 0..=34)
+///   1 frame round-trip (a op 0..=255, b len 0..=65535)
+///   2 TCP_PING payload variant (a payload-idx 0..=7)
+///   3 stats sequence variant (a variant-idx 0..=7)
+///   4 cb_kbps (a bytes, b ticks, both u64)
+///   5 cb_ticks_to_ms (a ticks)
+///   6 cb_utoa (a value u64, b cap 0..=64)
+///   7 cb_kv (a key-idx, b value, c cap 0..=64, d off 0..=cap)
+///   8 cb_kvs (a key-idx, b val-idx, c cap 0..=64, d off 0..=cap)
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CbmInput {
+    pub kind: u8,
+    pub a: u64,
+    pub b: u64,
+    pub c: u64,
+    pub d: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CbmCase {
+    pub inputs: Vec<CbmInput>,
+}
+
+impl CbmCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= CBM_MAX_INPUTS
+            && self.inputs.iter().all(|i| match i.kind {
+                0 => i.a < CBM_ARGV_N as u64 && i.b == 0 && i.c == 0 && i.d == 0,
+                1 => i.a <= 0xFF && i.b <= 0xFFFF && i.c == 0 && i.d == 0,
+                2 => i.a < CBM_TCP_N as u64 && i.b == 0 && i.c == 0 && i.d == 0,
+                3 => i.a < CBM_STAT_N as u64 && i.b == 0 && i.c == 0 && i.d == 0,
+                4 => i.a <= u64::from(u32::MAX) && i.b <= u64::from(u32::MAX) && i.c == 0 && i.d == 0,
+                5 => i.a <= u64::from(u32::MAX) && i.b == 0 && i.c == 0 && i.d == 0,
+                6 => i.b <= 64 && i.c == 0 && i.d == 0,
+                7 => i.a < CBM_KEYS_N as u64 && i.c <= 64 && i.d <= i.c,
+                8 => {
+                    i.a < CBM_KEYS_N as u64
+                        && i.b < CBM_VALS_N as u64
+                        && i.c <= 64
+                        && i.d <= i.c
+                }
+                _ => false,
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 5
+    }
+}
+
+/// One tripwire per mutation family in `cogsbench_math_framing::CBM_MUTATIONS`.
+pub fn cbm_witness_inputs() -> Vec<CbmInput> {
+    let raw: &[(u8, u64, u64, u64, u64)] = &[
+        (0, 4, 0, 0, 0),         // tcpping default count
+        (0, 6, 0, 0, 0),         // stream default bytes
+        (0, 9, 0, 0, 0),         // all with -n
+        (0, 10, 0, 0, 0),        // port > 65535
+        (0, 14, 0, 0, 0),        // decimal wrap guard
+        (0, 15, 0, 0, 0),        // non-digit rejection
+        (0, 2, 0, 0, 0),         // fifo default bytes
+        (1, 0xAB, 0x1234, 0, 0), // header lo/hi
+        (2, 1, 0, 0, 0),         // 6-byte TCP_PING reply
+        (2, 5, 0, 0, 0),         // rtt endianness
+        (3, 2, 0, 0, 0),         // stats min
+        (3, 1, 0, 0, 0),         // stats empty average
+        (5, 60, 0, 0, 0),        // ticks -> ms
+        (4, 0, 0, 0, 0),         // zero-tick guard
+        (4, 0xFFFF_FFFF, 60, 0, 0), // byte clamp boundary
+        (6, 123456, 4, 0, 0),    // utoa truncation
+        (6, 100, 4, 0, 0),       // utoa digit order
+        (7, 1, 12, 6, 0),        // kv exact fit + digit order
+        (8, 1, 1, 6, 0),         // kvs exact fit + value order
+    ];
+    raw.iter()
+        .map(|&(kind, a, b, c, d)| CbmInput { kind, a, b, c, d })
+        .collect()
+}
+
+fn cbm_value(g: &mut Source) -> u64 {
+    match g.int(0u32..8) {
+        0 => 0,
+        1 => 1,
+        2 => g.int(2u64..=0xFFFF_FFFF),
+        3 => u64::MAX,
+        4 => u64::MAX - g.int(0u64..3),
+        5 => g.int(0u64..=u64::from(u32::MAX)),
+        6 => g.int(0u64..100_000),
+        _ => g.int(0u64..=u64::from(u32::MAX)),
+    }
+}
+
+fn cbm_input(g: &mut Source) -> CbmInput {
+    let kind = g.int(0u8..=8);
+    match kind {
+        0 => CbmInput {
+            kind,
+            a: g.int(0u64..CBM_ARGV_N as u64),
+            b: 0,
+            c: 0,
+            d: 0,
+        },
+        1 => CbmInput {
+            kind,
+            a: g.int(0u64..=0xFF),
+            b: g.int(0u64..=0xFFFF),
+            c: 0,
+            d: 0,
+        },
+        2 => CbmInput {
+            kind,
+            a: g.int(0u64..CBM_TCP_N as u64),
+            b: 0,
+            c: 0,
+            d: 0,
+        },
+        3 => CbmInput {
+            kind,
+            a: g.int(0u64..CBM_STAT_N as u64),
+            b: 0,
+            c: 0,
+            d: 0,
+        },
+        4 => {
+            let a = match g.int(0u32..8) {
+                0 => 0,
+                1 => 1,
+                2 => g.int(2u64..=0x00FF_FFFF),
+                3 => 0x00FF_FFFF,
+                4 => 0x0100_0000,
+                5 => 0xFFFF_FFFF,
+                6 => u64::MAX - g.int(0u64..3),
+                _ => g.int(0u64..=u32::MAX as u64),
+            };
+            let b = match g.int(0u32..6) {
+                0 => 0,
+                1 => 1,
+                2 => 60,
+                3 => 0x000F_FFFF,
+                4 => g.int(0u64..=0x0010_0000),
+                _ => g.int(0u64..=u32::MAX as u64),
+            };
+            CbmInput { kind, a, b, c: 0, d: 0 }
+        }
+        5 => {
+            let a = match g.int(0u32..6) {
+                0 => 0,
+                1 => 1,
+                2 => 60,
+                3 => g.int(0u64..=100_000),
+                4 => u32::MAX as u64,
+                _ => g.int(0u64..=u32::MAX as u64),
+            };
+            CbmInput { kind, a, b: 0, c: 0, d: 0 }
+        }
+        6 => CbmInput {
+            kind,
+            a: cbm_value(g),
+            b: g.int(0u64..=64),
+            c: 0,
+            d: 0,
+        },
+        7 => {
+            let c = g.int(0u64..=64);
+            CbmInput {
+                kind,
+                a: g.int(0u64..CBM_KEYS_N as u64),
+                b: cbm_value(g),
+                c,
+                d: g.int(0u64..=c),
+            }
+        }
+        _ => {
+            let c = g.int(0u64..=64);
+            CbmInput {
+                kind,
+                a: g.int(0u64..CBM_KEYS_N as u64),
+                b: g.int(0u64..CBM_VALS_N as u64),
+                c,
+                d: g.int(0u64..=c),
+            }
+        }
+    }
+}
+
+fn gen_cbm(g: &mut Source) -> CbmCase {
+    let mut inputs: Vec<CbmInput> = Vec::new();
+    match g.int(0u32..5) {
+        0 => inputs = cbm_witness_inputs(),
+        1 => {
+            for kind in 0u8..=8 {
+                inputs.push(cbm_input_of_kind(g, kind));
+            }
+        }
+        2 => {
+            inputs = vec![
+                CbmInput { kind: 0, a: 1, b: 0, c: 0, d: 0 },
+                CbmInput { kind: 1, a: 0x30, b: 0x0102, c: 0, d: 0 },
+                CbmInput { kind: 2, a: 0, b: 0, c: 0, d: 0 },
+                CbmInput { kind: 3, a: 0, b: 0, c: 0, d: 0 },
+                CbmInput { kind: 4, a: 1_048_576, b: 60, c: 0, d: 0 },
+                CbmInput { kind: 5, a: 1, b: 0, c: 0, d: 0 },
+                CbmInput { kind: 6, a: 42, b: 8, c: 0, d: 0 },
+                CbmInput { kind: 7, a: 0, b: 4, c: 16, d: 0 },
+                CbmInput { kind: 8, a: 3, b: 0, c: 16, d: 0 },
+            ];
+        }
+        3 => {
+            let n = g.int(2usize..=CBM_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(cbm_input(g));
+            }
+        }
+        _ => inputs.push(cbm_input(g)),
+    }
+    inputs.truncate(CBM_MAX_INPUTS);
+    CbmCase { inputs }
+}
+
+fn cbm_input_of_kind(g: &mut Source, kind: u8) -> CbmInput {
+    match kind {
+        0 => CbmInput { kind, a: g.int(0u64..CBM_ARGV_N as u64), b: 0, c: 0, d: 0 },
+        1 => CbmInput { kind, a: g.int(0u64..=0xFF), b: g.int(0u64..=0xFFFF), c: 0, d: 0 },
+        2 => CbmInput { kind, a: g.int(0u64..CBM_TCP_N as u64), b: 0, c: 0, d: 0 },
+        3 => CbmInput { kind, a: g.int(0u64..CBM_STAT_N as u64), b: 0, c: 0, d: 0 },
+        4 => CbmInput { kind, a: cbm_value(g), b: cbm_value(g), c: 0, d: 0 },
+        5 => CbmInput { kind, a: g.int(0u64..=u32::MAX as u64), b: 0, c: 0, d: 0 },
+        6 => CbmInput { kind, a: cbm_value(g), b: g.int(0u64..=64), c: 0, d: 0 },
+        7 => {
+            let c = g.int(0u64..=64);
+            CbmInput { kind, a: g.int(0u64..CBM_KEYS_N as u64), b: cbm_value(g), c, d: g.int(0u64..=c) }
+        }
+        _ => {
+            let c = g.int(0u64..=64);
+            CbmInput { kind: 8, a: g.int(0u64..CBM_KEYS_N as u64), b: g.int(0u64..CBM_VALS_N as u64), c, d: g.int(0u64..=c) }
+        }
+    }
+}
+
+fn shrink_cbm(c: &CbmCase, visitor: &mut dyn FnMut(CbmCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: CbmCase, visitor: &mut dyn FnMut(CbmCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(CbmCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        for field in 0..4usize {
+            let mut v = c.clone();
+            let old = v.inputs[i].clone();
+            let pulled = match field {
+                0 if old.a != 0 => { v.inputs[i].a = 0; true }
+                1 if old.b != 0 => { v.inputs[i].b = 0; true }
+                2 if old.c != 0 => { v.inputs[i].c = 0; true }
+                3 if old.d != 0 => { v.inputs[i].d = 0; true }
+                _ => false,
+            };
+            if pulled {
+                try_visit(v, visitor)?;
+            }
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_cbm(c: &CbmCase, g: &mut Source) -> CbmCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = cbm_input(g);
+    } else if m.inputs.len() < CBM_MAX_INPUTS {
+        m.inputs.push(cbm_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the cogsbench_math_framing slice, shrinker/mutator attached.
+pub fn cbm_gen() -> impl ephyra::Gen<Value = CbmCase> {
+    gen_cbm.with_shrink(shrink_cbm).with_mutate(mutate_cbm).boxed()
+}

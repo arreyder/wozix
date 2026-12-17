@@ -51,7 +51,7 @@ CARGO_BUILD_JOBS=6 cargo run -- perfreplay <perfcase.json> [--mutate] # two iden
 CARGO_BUILD_JOBS=6 cargo run -- tinycase <tinycase.json> [--mutate]  # #6 tinyfmt {"v":i32,"h":u16} (A2-1100)
 CARGO_BUILD_JOBS=6 cargo run -- tinyreplay <tinycase.json> [--mutate] # two identical tinyfmt runs or exit 1
 CARGO_BUILD_JOBS=6 cargo run -- campaign [--cases 150] [--smoke] [--seeds 0xA21100,0xA21101] [--out PATH]
-    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 66 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276), rc_conf_parse (A2-1278), httpd_core_parse (A2-1280), telnet_iac_proto (A2-1283), pwdb_pwhash (A2-1285), spflash_core (A2-1300), inetd_telnet_text (A2-1302), bye_unit_handoff (A2-1306), idle_t1_rearm (A2-1309), a2bench_boot (A2-1305), bye_root_handoff (A2-1313), ssc_hold_tx_dirty (A2-1316), a2benchctl_wire (A2-1310), a2boot_auto_select (A2-1325), ksock_udp_reply (A2-1323), ksock_udp_mailbox (A2-1327), a2boot_c010_uname (A2-1331), msh_line_edit (A2-1332), userdb_core (A2-1339), spflash_direct_root (A2-1344), a2bench_by_handoff (A2-1345), a2boot_c010_release (A2-1347), bye_unit_chainboot (A2-1352), spflash_kernel_root (A2-1359)
+    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 67 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276), rc_conf_parse (A2-1278), httpd_core_parse (A2-1280), telnet_iac_proto (A2-1283), pwdb_pwhash (A2-1285), spflash_core (A2-1300), inetd_telnet_text (A2-1302), bye_unit_handoff (A2-1306), idle_t1_rearm (A2-1309), a2bench_boot (A2-1305), bye_root_handoff (A2-1313), ssc_hold_tx_dirty (A2-1316), a2benchctl_wire (A2-1310), a2boot_auto_select (A2-1325), ksock_udp_reply (A2-1323), ksock_udp_mailbox (A2-1327), a2boot_c010_uname (A2-1331), msh_line_edit (A2-1332), userdb_core (A2-1339), spflash_direct_root (A2-1344), a2bench_by_handoff (A2-1345), a2boot_c010_release (A2-1347), bye_unit_chainboot (A2-1352), spflash_kernel_root (A2-1359), cogsbench_math_framing (A2-1364)
 CARGO_BUILD_JOBS=6 cargo run -- guestcov [--slice copy|bank1] [--cases 24] [--out PATH]  # A2-1135 generator comparison
 tests/ephyra/scripts/run-campaign.sh [--cases 150] [--out PATH]  # same, under the 4 GiB cap
 ```
@@ -1288,6 +1288,35 @@ untouched. Run it under `ulimit -v 4194304`.
   `StampUnitShift`, `StampSlotRange`, `StampUnitRange`,
   `KernelVia`, `PrecedenceDrop`).
 
+## A2-1364 slice (`cogsbench_math_framing`)
+
+- **`cogsbench_math_framing` (`src/cogsbench_math_framing.rs`,
+  ROCK-73)**: the A2-1362 CoGS throughput-benchmark pure-C core
+  (`apps/maux/cogsbench_core.h` @ `10da67b4`, `c35341e7…`; host
+  test `9843a560…`, guest tool `4c0b54b8…` under
+  `$A2_COGSBENCH_TREE`, sibling `a2-1362` default), compiled on
+  host from a temp copy and driven with parameterized probe ops
+  over independent Rust models: 35 curated argv vectors (commands,
+  host/port-first, `-n`/`-b`/`-r`, defaults 4/1/256/65536,
+  1..100000 / 1..16777215 / 1..65535 bounds, wrapped-decimal and
+  non-digit rejection, per-command rejections), 16-bit frame
+  header lo/hi round-trips, TCP_PING reply decode (6-byte refusal,
+  little-endian RTT, IP tail), min/avg/max (empty average, host
+  sum wrap), `ticks*1000/60`, `bytes*60/(ticks*1024)` with the
+  zero-tick guard and the 16 MiB / ~1M-tick clamps, `cb_utoa`
+  over the full 64-bit argument space (12-digit accumulator, cap
+  truncation, NUL) and `cb_kv`/`cb_kvs` (exact-cap boundary,
+  off-unchanged on refusal). Signatures are
+  `cb:parse`/`cb:frame`/`cb:tcpping`/`cb:stats`/`cb:kbps`/
+  `cb:ticks`/`cb:utoa`/`cb:kv`/`cb:kvs`/`cb:driver_crash`/
+  `cb:pin`; twenty-one mutations kill (`DecWrapSkip`,
+  `DecNonDigit`, `PortUpperSkip`, `FifoDefault255`,
+  `TcpDefault2`, `StreamDefaultDen`, `AllCountSkip`,
+  `FrameHiLoSwap`, `TcppingLen6`, `TcppingRttEndian`,
+  `StatsMinSwap`, `StatsAvgZero`, `Ticks1024`, `KbpsZeroOne`,
+  `KbpsBytesClampLo`, `UtoaTruncOff`, `UtoaMsdOrder`,
+  `KvFitOff`, `KvDigitOrder`, `KvsFitOff`, `KvsValOrder`).
+
 ## Pin index (artifact SHA-256 prefix -> owning slices)
 
 Shared DUT artifacts pinned by more than one slice. Update this
@@ -1335,3 +1364,6 @@ table in the same commit whenever a slice's pin constants change;
 | `spflash_host_test.c` `82ce2379` | `spflash_kernel_root` (66) |
 | `0017-A2-1355-statfs-root-slot-unit.patch` `02a0c1c2` | `spflash_kernel_root` (66) |
 | `maux.h` `5cf4e7a1` | `spflash_kernel_root` (66) |
+| `cogsbench_core.h` `c35341e7` | `cogsbench_math_framing` (67) |
+| `cogsbench_host_test.c` `9843a560` | `cogsbench_math_framing` (67) |
+| `cogsbench.c` `4c0b54b8` | `cogsbench_math_framing` (67) |
