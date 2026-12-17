@@ -549,14 +549,142 @@ def read_image(spec, root):
     raise ValueError(f"{name}: unknown metadata format {form}")
 
 
+# ---- 16-bit poll() timeout narrowing guard (A2-1553) ---------------------
+# On the guest sizeof(int) == 2, so `(int)(wide * 50UL ...)` fed to poll()
+# wraps negative for production timeouts (300 s -> 300000 ms -> -27680)
+# and poll() then blocks forever.  Flag an `(int)(...UL...)` cast that
+# reaches poll()'s timeout argument, directly or through a variable;
+# the sanctioned pattern is an explicit int16_t clamp such as
+# ci_poll_ms() in apps/maux/crtidle_core.h.  Non-poll UL casts (e.g. a
+# millisecond return value) are not timeouts and stay out of scope.
+
+def _blank_comments(text):
+    def blank(match):
+        return "".join("\n" if ch == "\n" else " " for ch in match.group(0))
+    text = re.sub(r"/\*.*?\*/", blank, text, flags=re.S)
+    return re.sub(r"//[^\n]*", blank, text)
+
+
+def _split_args(text, open_paren):
+    """Split the call at text[open_paren] == '(' on top-level commas."""
+    depth, args, start = 0, [], open_paren + 1
+    for pos in range(open_paren, len(text)):
+        if text[pos] == "(":
+            depth += 1
+        elif text[pos] == ")":
+            depth -= 1
+            if depth == 0:
+                args.append(text[start:pos])
+                return args
+        elif text[pos] == "," and depth == 1:
+            args.append(text[start:pos])
+            start = pos + 1
+    return args
+
+
+def find_poll_narrowing(text):
+    """Return [(line, message)] for UL casts reaching poll() timeouts."""
+    stripped = _blank_comments(text)
+    findings = []
+    bad_vars = {}
+    for stmt in re.finditer(r"[^;]*;", stripped, flags=re.S):
+        body = stmt.group(0)
+        cast = re.search(r"\(int\)\s*\(.*?\dUL\b", body, flags=re.S)
+        if cast:
+            assigns = list(re.finditer(r"([A-Za-z_]\w*)\s*=(?!=)", body[:cast.start()]))
+            if assigns:
+                line = stripped.count("\n", 0, stmt.start() + cast.start()) + 1
+                bad_vars[assigns[-1].group(1)] = line
+    for call in re.finditer(r"\bpoll\s*\(", stripped):
+        args = _split_args(stripped, call.end() - 1)
+        if len(args) < 3:
+            continue
+        timeout = args[2].strip()
+        line = stripped.count("\n", 0, call.start()) + 1
+        if re.search(r"\(int\)\s*\(.*?\dUL\b", timeout, flags=re.S):
+            findings.append((line, "unguarded (int)(...UL...) poll() timeout cast; "
+                                   "use an int16_t clamp such as ci_poll_ms()"))
+        elif re.fullmatch(r"[A-Za-z_]\w*", timeout) and timeout in bad_vars:
+            findings.append((bad_vars[timeout],
+                             f"unguarded (int)(...UL...) timeout variable '{timeout}' "
+                             f"reaches poll() at line {line}; use an int16_t clamp "
+                             "such as ci_poll_ms()"))
+    return findings
+
+
+SOURCE_SCAN_DIRS = ("apps/maux", "sdk/maux")
+
+
+def scan_poll_narrowing(root):
+    """Live-tree scan; returns [(path, line, message)]."""
+    findings = []
+    for rel in SOURCE_SCAN_DIRS:
+        directory = Path(root) / rel
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.rglob("*")):
+            if path.suffix not in {".c", ".h"}:
+                continue
+            for line, message in find_poll_narrowing(path.read_text(errors="replace")):
+                findings.append((path, line, message))
+    return findings
+
+
+def poll_narrowing_self_test(root):
+    bad_old_mshwrap = (
+        "void f(void) {\n"
+        "  int ms = left >= tot ? 0 : (int)(((tot - left) * 50UL + 2UL) / 3UL);\n"
+        "  poll(pfd, 2, ms);\n"
+        "}\n")
+    bad_direct = "void f(void) { poll(pfd, 2, (int)(ticks * 1000UL / 60UL)); }\n"
+    good_clamped = (
+        "void f(void) {\n"
+        "  int ms = ci_poll_ms(timeout_s, last_key, now);\n"
+        "  poll(pfd, 2, ms);\n"
+        "}\n")
+    good_non_poll = "int elapsed(void) { return (int)((now - t0) * 1000UL / 60UL); }\n"
+    cases = [("old mshwrap pattern detected", bad_old_mshwrap, True),
+             ("direct poll() cast detected", bad_direct, True),
+             ("clamped ci_poll_ms() pattern passes", good_clamped, False),
+             ("non-poll UL cast passes", good_non_poll, False)]
+    failures = 0
+    for name, source, want in cases:
+        got = find_poll_narrowing(source)
+        ok = bool(got) == want
+        failures += not ok
+        print(f"{'ok' if ok else 'FAIL'}  self-test: {name}"
+              + (f" ({got[0][0]}: {got[0][1]})" if got else ""))
+    live = scan_poll_narrowing(root)
+    for path, line, message in live:
+        print(f"FAIL  live scan: {path}:{line}: {message}")
+    failures += bool(live)
+    print(f"poll-narrowing self-test: {'FAIL' if failures else 'PASS'} "
+          f"({failures} failures, {len(live)} live findings)")
+    return failures
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("manifest", type=Path)
+    parser.add_argument("manifest", type=Path, nargs="?", default=None)
     parser.add_argument("--root", type=Path, default=Path.cwd())
     parser.add_argument("--strict-advisories", action="store_true")
     parser.add_argument("--driver-dir", type=Path,
                         help="require a manifest entry for every built .drv in this directory")
+    parser.add_argument("--self-test", action="store_true",
+                        help="run the poll-narrowing guard self-test plus the live source scan")
+    parser.add_argument("--source-scan", action="store_true",
+                        help="only run the live poll-narrowing source scan under --root")
     args = parser.parse_args()
+    if args.self_test:
+        return bool(poll_narrowing_self_test(args.root))
+    if args.source_scan:
+        live = scan_poll_narrowing(args.root)
+        for path, line, message in live:
+            print(f"FAIL  {path}:{line}: {message}")
+        print(f"poll-narrowing source scan: {'FAIL' if live else 'PASS'} ({len(live)} findings)")
+        return bool(live)
+    if args.manifest is None:
+        parser.error("manifest is required unless --self-test or --source-scan is given")
     try:
         specs = json.loads(args.manifest.read_text())
         if not isinstance(specs, list) or not specs:

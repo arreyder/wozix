@@ -21,6 +21,8 @@
 #ifndef CRTIDLE_CORE_H
 #define CRTIDLE_CORE_H
 
+#include <stdint.h>
+
 #define CI_DEFAULT_TIMEOUT 300UL
 #define CI_MAX_TIMEOUT     86400UL     /* one day */
 #define CI_TICKS_PER_SEC   60UL        /* the maux tick rate */
@@ -188,10 +190,20 @@ static int ci_expired(unsigned long timeout_s, unsigned long since,
     return ci_idle_ticks(since, now) >= timeout_s * CI_TICKS_PER_SEC;
 }
 
-/* Milliseconds until the deadline (0 once due), clamped to int range
- * for poll(). */
-static int ci_poll_ms(unsigned long timeout_s, unsigned long since,
-                      unsigned long now)
+/* Largest poll() timeout handed to the guest: comfortably inside
+ * int16_t, so a 16-bit int can never wrap it negative (P1-MSHWRAP-
+ * 16BIT-POLL-OVERFLOW: the old clamp only bounded at 2e9, so the
+ * production 300 s default narrowed to -27680 on the guest and poll()
+ * blocked forever).  Callers re-loop on a 0 return and re-check the
+ * deadline, so chunking at 30 s is invisible. */
+#define CI_POLL_MS_MAX 30000
+
+/* Milliseconds until the deadline (0 once due), as an int16_t-safe
+ * value in [0, CI_POLL_MS_MAX]; -1 when blanking is disabled.  The
+ * tick comparison happens before any wide multiply, so even a
+ * one-day timeout cannot overflow a 32-bit unsigned long here. */
+static int16_t ci_poll_ms(unsigned long timeout_s, unsigned long since,
+                          unsigned long now)
 {
     unsigned long left;
 
@@ -201,8 +213,10 @@ static int ci_poll_ms(unsigned long timeout_s, unsigned long since,
     if (ci_idle_ticks(since, now) >= left)
         return 0;
     left -= ci_idle_ticks(since, now);
+    if (left >= (unsigned long)CI_POLL_MS_MAX * CI_TICKS_PER_SEC / 1000UL)
+        return CI_POLL_MS_MAX;
     left = (left * 1000UL + CI_TICKS_PER_SEC - 1UL) / CI_TICKS_PER_SEC;
-    return (int)(left > 2000000000UL ? 2000000000UL : left);
+    return (int16_t)left;
 }
 
 /* Absolute tick deadline for SYS_POLL (call 30), wrap-safe by the same

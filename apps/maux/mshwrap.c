@@ -267,13 +267,13 @@ int main(int argc, char **argv)
         pfd[0].fd = 0; pfd[0].events = POLLIN; pfd[0].revents = 0;
         pfd[1].fd = master; pfd[1].events = POLLIN; pfd[1].revents = 0;
         {
-            int ms = -1;
-            if (deadline && now) {
-                unsigned long left = ci_idle_ticks(last_key, now);
-                unsigned long tot = timeout_s * CI_TICKS_PER_SEC;
-                ms = left >= tot ? 0 :
-                     (int)(((tot - left) * 50UL + 2UL) / 3UL);
-            }
+            /* int16_t-safe chunked timeout (ci_poll_ms): never narrow
+             * a wide unsigned computation into a 16-bit int here --
+             * the production 300 s timeout wrapped negative and
+             * poll() blocked forever (P1-MSHWRAP-16BIT-POLL-OVERFLOW).
+             * A 0 return just re-loops and re-checks expiry. */
+            int ms = (deadline && now)
+                         ? ci_poll_ms(timeout_s, last_key, now) : -1;
             r = poll(pfd, 2, ms);
         }
         if (r < 0) {

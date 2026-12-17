@@ -183,6 +183,18 @@ class CodeGateTest(unittest.TestCase):
         main[3] = ("", "a9 e0", "Code")
         self.check(self.merlin([("Main", 0x2000, main), *banks]) | policy, "irq")
 
+    def test_poll_narrowing_self_test(self):
+        # A2-1553: the 16-bit poll() timeout guard must flag the old
+        # mshwrap pattern, pass the clamped pattern, and stay clean on
+        # the live tree (repo root, not this fixture's temp root).
+        repo = Path(__file__).resolve().parent.parent
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", str(CHECKER), "--self-test", "--root", str(repo)],
+            text=True, capture_output=True, check=False)
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertIn("poll-narrowing self-test: PASS", output)
+
     def test_unreviewed_external_irq_target_fails(self):
         spec = self.merlin([("Main", 0x2000, [("IRQ", "4c 00 bf", "Code")])])
         spec |= {"irq": ["IRQ"], "resident": ["Main"]}
