@@ -27,10 +27,46 @@
 #   block 0 against the pin, and the leftover-container count.
 #
 # usage: test-a2xterm-mame.sh [--stage-only] [--check-only] [--out DIR]
-#          [--image PATH] [--pin SHA]
+#          [--image PATH] [--pin SHA] [--preflight-roms]
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
+
+# HF-03 (A2-1387): derive MAME_ROMPATH from --out (repo-root-relative, as
+# emu-run.sh forwards it into a container mounting $ROOT at /work) instead
+# of hardcoding build/a2921-mame -- a custom --out previously staged ROMs
+# where MAME never looked. preflight_roms fails fast with the missing path.
+derive_mame_rompath() {
+    local rel; rel=$(realpath --relative-to="$ROOT" "$1")
+    printf '%s/roms/mame;%s/roms/sliproms' "$rel" "$rel"
+}
+preflight_roms() {
+    local out=$1 rompath=$2
+    [ -d "$out/roms/mame/apple2ee" ] && [ -n "$(ls -A "$out/roms/mame/apple2ee" 2>/dev/null)" ] || {
+        echo "test-a2xterm-mame: missing ROM dir: $out/roms/mame/apple2ee (MAME_ROMPATH=$rompath)" >&2; return 1; }
+    [ -f "$out/roms/sliproms/a2ssc/341-0065-a.bin" ] || {
+        echo "test-a2xterm-mame: missing ROM file: $out/roms/sliproms/a2ssc/341-0065-a.bin (MAME_ROMPATH=$rompath)" >&2; return 1; }
+}
+# --preflight-roms: HOST-only early exit (before toolchain/stage work):
+# print the derived rompath and fail fast if the ROMs are not under --out.
+# Scan a copy of "$@" so the main parse below still sees the real args.
+_a2_preflight=0; _a2_out="$ROOT/build/a2921-mame"; _a2_scan=("$@")
+while [ ${#_a2_scan[@]} -gt 0 ]; do
+    case "${_a2_scan[0]}" in
+        --preflight-roms) _a2_preflight=1; _a2_scan=("${_a2_scan[@]:1}") ;;
+        --out) _a2_out=${_a2_scan[1]:-}; _a2_scan=("${_a2_scan[@]:2}") ;;
+        *) _a2_scan=("${_a2_scan[@]:1}") ;;
+    esac
+done
+if [ "$_a2_preflight" = 1 ]; then
+    case "$_a2_out" in "$ROOT"/*) ;; *) echo "test-a2xterm-mame: --out must be under \$ROOT" >&2; exit 2 ;; esac
+    _a2_rompath=$(derive_mame_rompath "$_a2_out")
+    echo "MAME_ROMPATH=$_a2_rompath"
+    preflight_roms "$_a2_out" "$_a2_rompath" || exit 1
+    echo "test-a2xterm-mame: ROM preflight PASS ($_a2_out)"
+    exit 0
+fi
+unset _a2_preflight _a2_out _a2_scan
 . "$ROOT/scripts/lib/stage-preflight.sh"
 . "$ROOT/scripts/lib/emu-container.sh"
 stage_preflight_env "$ROOT" || exit 1
@@ -53,7 +89,8 @@ while [ $# -gt 0 ]; do
         --out) OUT=$2; shift 2 ;;
         --image) IMG=$2; shift 2 ;;
         --pin) PIN=$2; shift 2 ;;
-        *) echo "usage: $0 [--stage-only] [--check-only] [--out DIR] [--image PATH] [--pin SHA]" >&2; exit 2 ;;
+        --preflight-roms) shift ;;  # handled by the early scan above
+        *) echo "usage: $0 [--stage-only] [--check-only] [--out DIR] [--image PATH] [--pin SHA] [--preflight-roms]" >&2; exit 2 ;;
     esac
 done
 case "$OUT" in "$ROOT"/*) ;; *) echo "test-a2xterm-mame: --out must be under \$ROOT" >&2; exit 2 ;; esac
@@ -110,8 +147,10 @@ stage() {
     # the SSC card ROM is a synthetic stub on every card here (A2-679)
     python3 -c 'b=bytearray(2048); b[0x705],b[0x707],b[0x70b],b[0x70c]=0x38,0x18,0x01,0x31; open("'"$OUT"'/roms/sliproms/a2ssc/341-0065-a.bin","wb").write(b)'
     # repo-root-relative: emu-run.sh forwards -rompath into a container that
-    # only mounts $ROOT at /work, so a host-absolute path is NOT FOUND
-    export MAME_ROMPATH="build/a2921-mame/roms/mame;build/a2921-mame/roms/sliproms"
+    # only mounts $ROOT at /work, so a host-absolute path is NOT FOUND.
+    # HF-03: derived from --out, and verified present before any Docker boot.
+    export MAME_ROMPATH="$(derive_mame_rompath "$OUT")"
+    preflight_roms "$OUT" "$MAME_ROMPATH" || exit 1
     [ -x "$A2SCREEN" ] || GOFLAGS=-buildvcs=false GOCACHE="$ROOT/build/gocache" TMPDIR="$ROOT/build/tmp" go build -o "$A2SCREEN" ./cmd/a2screen
     [ -x "$A2MINIX" ] || GOFLAGS=-buildvcs=false GOCACHE="$ROOT/build/gocache" TMPDIR="$ROOT/build/tmp" go build -o "$A2MINIX" ./cmd/a2minix
     [ -x "$A2NETGW" ] || GOFLAGS=-buildvcs=false GOCACHE="$ROOT/build/gocache" TMPDIR="$ROOT/build/tmp" go build -o "$A2NETGW" ./cmd/a2netgw
@@ -178,16 +217,31 @@ run() {
     "$A2NETGW" -v -listen "127.0.0.1:$gwport" -allow "127.0.0.1/32:$mockpx" \
         >"$OUT/netgw.log" 2>&1 &
     GW_PID=$!
-    sleep 0.5
+    # A2-1440: pre-boot listen probe -- do not launch MAME until the mock
+    # is actually accepting (the mock loop-accepts, so a bare connect/close
+    # probe is safe and does not consume the real client's accept).
+    local probe_ok=0 probe_i
+    for probe_i in $(seq 1 50); do
+        kill -0 "$MOCK_PID" 2>/dev/null || break
+        if python3 -c 'import socket,sys; s=socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=1); s.close()' "$mockpx" 2>/dev/null; then
+            probe_ok=1; break
+        fi
+        sleep 0.1
+    done
+    [ "$probe_ok" = 1 ] || { echo "test-a2xterm-mame: mock X11 not listening on 127.0.0.1:$mockpx (see $OUT/mock-x11.log)" >&2; exit 1; }
+    say "  mock X11 listen probe PASS (127.0.0.1:$mockpx)"
     kill -0 "$MOCK_PID" 2>/dev/null || { echo "test-a2xterm-mame: mock X11 exited" >&2; exit 1; }
     kill -0 "$GW_PID" 2>/dev/null || { echo "test-a2xterm-mame: a2netgw exited" >&2; exit 1; }
-    python3 "$TEE" --listen "$teepx" --to "127.0.0.1:$gwport" --log "$OUT/tee.log" \
+    python3 "$TEE" --listen "$teepx" --to "127.0.0.1:$gwport" --log "$OUT/tee.log" --open-timeout 90 \
         >"$OUT/tee.out" 2>&1 &
     TEE_PID=$!
     sleep 0.5
     kill -0 "$TEE_PID" 2>/dev/null || { echo "test-a2xterm-mame: serial tee exited" >&2; exit 1; }
     local keys; keys=$(build_keys)
-    local cmd=(scripts/emu-run.sh -n "$cname" -i "$CARD" -o "$dir" -p live
+    # HF-01: emu-run re-hashes the staged CARD at boot (PIN pins the pristine
+    # image in stage(); CARD differs by the staged guest script).
+    local card_sha; card_sha=$(sha256sum "$CARD" | cut -d' ' -f1)
+    local cmd=(scripts/emu-run.sh -n "$cname" -i "$CARD" --expect-sha256 "$card_sha" -o "$dir" -p live
                -N host -P "$teepx" -d apple2ee -t 1800 -T 1
                -e A2_CAPS=off -e A2_KEY_DELAY=5000 -e A2_LIVE=1 -e A2_SSC_IRQ=on
                -e A2_SSC_FOLLOW_BAUD=2 -e A2_SSC_FLOW=2:rts

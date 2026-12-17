@@ -3,6 +3,9 @@
 #
 #   emu-run.sh -i IMAGE.po -o OUTDIR [-p PROFILE] [-f FRAMES] [-k KEYS] [-t SECONDS]
 #              [-m START:LEN,...] [-e A2_VAR=VALUE]... [-N none|host] [-P PORT]
+# --expect-sha256 <sha> (or $A2_EXPECT_SHA256) hashes -i before any
+# Docker/MAME launch and aborts (<1 s) on mismatch (HF-01, A2-1387);
+# --preflight-only exits right after that check (HOST tests, 0 boots).
 # -N host is only for profiles whose bitbanger connects to a 127.0.0.1
 # listener on the host (MAME opens no listening sockets itself).
 # -U adds a Uthernet (CS8900A) in slot 3 on a private TAP network inside
@@ -28,6 +31,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 img="" out="" profile="target" frames=600 keys="" secs=120 memdumps=""
 extra_env=()
 network=none port="" cname="" speed="" gdbport="" uthernet=0 driver=apple2ee
+expect_sha="${A2_EXPECT_SHA256:-}" preflight_only=0
 while (($#)); do
   case "$1" in
     -i) img=$2; shift 2 ;;
@@ -45,6 +49,8 @@ while (($#)); do
     -T) speed=$2; shift 2 ;;                # throttle at N x real time (live sessions)
     -U) uthernet=1; shift ;;                # Uthernet in slot 3 on a container-private TAP network
     -G) gdbport=$2; shift 2 ;;              # MAME gdbstub on 127.0.0.1:PORT (needs -N host); CPU halts at reset
+    --expect-sha256) expect_sha=$2; shift 2 ;;
+    --preflight-only) preflight_only=1; shift ;;
     *) echo "emu-run: unknown arg $1" >&2; exit 2 ;;
   esac
 done
@@ -62,6 +68,21 @@ for p in "$img" "$out"; do
     ""|"."|..*|/*) echo "emu-run: -i/-o paths must reside under \$ROOT (e.g. build/emu/...) for Docker /work mount" >&2; exit 2 ;;
   esac
 done
+
+# HF-01 (A2-1387): fail fast on a stale/wrong card BEFORE wiping $out or
+# launching Docker/MAME -- a full boot to discover a pin mismatch costs
+# 10+ minutes. Runs on the caller's image, not the scratch copy.
+if [[ -n $expect_sha ]]; then
+  [[ -n $img && -f $img ]] || { echo "emu-run: --expect-sha256 requires an existing -i IMAGE" >&2; exit 2; }
+  [[ $expect_sha =~ ^[0-9a-fA-F]{64}$ ]] || { echo "emu-run: --expect-sha256 must be 64 hex chars, got '$expect_sha'" >&2; exit 2; }
+  actual_sha=$(sha256sum -- "$img" | cut -d' ' -f1)
+  if [[ ${actual_sha,,} != ${expect_sha,,} ]]; then
+    echo "emu-run: sha256 mismatch (HF-01): expected $expect_sha actual $actual_sha image $img" >&2
+    exit 1
+  fi
+  echo "emu-run: sha256 preflight PASS $actual_sha"
+fi
+((preflight_only)) && exit 0
 
 rm -rf "$out"
 mkdir -p "$out"

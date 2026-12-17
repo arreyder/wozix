@@ -42,7 +42,9 @@ import json
 import os
 import socket
 import struct
+import subprocess
 import sys
+import tempfile
 import time
 
 # a2xterm_core.h xt_builtin_data, unpacked: (keycode, keysym, shifted
@@ -358,16 +360,123 @@ class Mock:
         }
 
 
+MIN_KEYCODE = 8
+
+
+def validate_keycode_bounds(max_keycode, type0, type1):
+    """Startup validation for --max-keycode (A2-1440, A2-1308): returns an
+    error string, or None when the bounds are usable.  0 means 'auto'
+    (the highest keycode the typed strings need, at least 25)."""
+    if max_keycode == 0:
+        return None
+    if max_keycode < MIN_KEYCODE or max_keycode > 255:
+        return ("--max-keycode %d out of range: must be 0 (auto) or %d..255 "
+                "(the setup reply carries one byte; min-keycode is %d)"
+                % (max_keycode, MIN_KEYCODE, MIN_KEYCODE))
+    needed = 0
+    for ch in (type0 or "") + (type1 or "") + "\r":
+        needed = max(needed, builtin_key_for_char(ch)[0])
+    if max_keycode < needed:
+        return ("--max-keycode %d is below the highest keycode the typed "
+                "strings need (%d); the guest would never ask for it"
+                % (max_keycode, needed))
+    return None
+
+
+def self_test():
+    """Temp-dir controls (A2-1440): duplicate --log refusal, invalid
+    --max-keycode refusal, --overwrite-log override, and a clean
+    startup/listen probe.  No real X11 client; exits 0 only if all pass."""
+    exe = [sys.executable, os.path.abspath(__file__)]
+    fails = []
+
+    def run(args, timeout=20):
+        return subprocess.run(exe + args, capture_output=True, text=True,
+                              timeout=timeout)
+
+    def check(label, ok, detail=""):
+        print("  self-test %s: %s %s" % (label, "PASS" if ok else "FAIL",
+                                        detail))
+        if not ok:
+            fails.append(label)
+
+    with tempfile.TemporaryDirectory(prefix="a2xterm-mock-test-") as td:
+        log = os.path.join(td, "mock.json")
+        with open(log, "w") as f:
+            f.write('{"verdict": "previous-run"}\n')
+        # 1. Duplicate --log is refused before anything is written.
+        r = run(["--listen", "127.0.0.1:0", "--log", log, "--timeout", "1"])
+        check("duplicate --log refused",
+              r.returncode != 0 and "already exists" in r.stderr
+              and "previous-run" in open(log).read(),
+              "rc=%d" % r.returncode)
+        # 2. Invalid keycode bounds fail loudly at startup.
+        for bad, why in (("9999", "out of range"), ("4", "out of range"),
+                         ("20", "below the highest keycode")):
+            r = run(["--listen", "127.0.0.1:0", "--log",
+                     os.path.join(td, "k%s.json" % bad),
+                     "--max-keycode", bad, "--timeout", "1"])
+            check("--max-keycode %s refused (%s)" % (bad, why),
+                  r.returncode != 0 and why in r.stderr,
+                  "rc=%d err=%r" % (r.returncode, r.stderr.strip()[:90]))
+        # 3. --overwrite-log runs (brief accept timeout) and replaces it.
+        r = run(["--listen", "127.0.0.1:0", "--log", log,
+                 "--overwrite-log", "--timeout", "1"])
+        check("--overwrite-log override",
+              "listening on" in r.stdout and "previous-run" not in
+              open(log).read(), "rc=%d" % r.returncode)
+        # 4. Clean startup + listen probe on a real port.
+        probe = socket.socket()
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+        log2 = os.path.join(td, "probe.json")
+        proc = subprocess.Popen(
+            exe + ["--listen", "127.0.0.1:%d" % port, "--log", log2,
+                   "--timeout", "30"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            got = False
+            for _ in range(100):
+                if proc.poll() is not None:
+                    break
+                try:
+                    s = socket.create_connection(("127.0.0.1", port),
+                                                 timeout=0.2)
+                    s.close()
+                    got = True
+                    break
+                except OSError:
+                    time.sleep(0.05)
+            check("clean startup/listen probe", got and proc.poll() is None)
+        finally:
+            proc.terminate()
+            proc.wait(timeout=10)
+    if fails:
+        print("a2xterm-mock-x11: SELF-TEST FAIL (%s)" % ", ".join(fails))
+        return 1
+    print("a2xterm-mock-x11: SELF-TEST PASS")
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--listen", default="127.0.0.1:6060")
-    ap.add_argument("--log", required=True)
+    ap.add_argument("--log", required=False, default=None)
     ap.add_argument("--type0", default="echo A2921-X11-OK")
     ap.add_argument("--type1", default="exit")
     ap.add_argument("--expect", default="A2921-X11-OK")
-    ap.add_argument("--max_keycode", type=int, default=0,
+    ap.add_argument("--max_keycode", "--max-keycode", type=int, default=0,
                     help="highest keycode in the setup reply; 0 = the "
-                         "highest the builtin map needs (A2-1328)")
+                         "highest the builtin map needs (A2-1328). "
+                         "Validated at startup (A2-1440): 0 or 8..255 and "
+                         "not below a keycode the typed strings need")
+    ap.add_argument("--overwrite-log", action="store_true",
+                    help="allow replacing an existing --log file (A2-1440); "
+                         "by default an existing log is refused so a stale "
+                         "mock can never overwrite a completed verdict")
+    ap.add_argument("--self-test", action="store_true",
+                    help="run the temp-dir startup-guard controls and exit")
     ap.add_argument("--first_frame_rows", type=int, default=25)
     ap.add_argument("--max_burst", type=int, default=6)
     ap.add_argument("--win_w", type=int, default=640,
@@ -382,6 +491,23 @@ def main():
                     help="default a2xterm queries neither QueryFont (47) nor "
                          "GetKeyboardMapping (101); pass them for a -q run")
     args = ap.parse_args()
+    if args.self_test:
+        return self_test()
+    if not args.log:
+        ap.error("--log FILE is required")
+    # A2-1440 fail-fast guards, before any socket or file is touched: a
+    # stale mock must never overwrite a completed run's verdict log, and
+    # impossible keycode bounds must fail here, not mid-boot (A2-1308).
+    if os.path.exists(args.log) and not args.overwrite_log:
+        print("a2xterm-mock-x11: refusing to start: --log %s already exists "
+              "(use --overwrite-log to replace it deliberately)" % args.log,
+              file=sys.stderr)
+        return 2
+    bad = validate_keycode_bounds(args.max_keycode, args.type0, args.type1)
+    if bad:
+        print("a2xterm-mock-x11: refusing to start: %s" % bad,
+              file=sys.stderr)
+        return 2
     args.need_ops = [int(x) for x in args.need_ops.split(",")]
     host, port = args.listen.rsplit(":", 1)
     m = Mock(args)
