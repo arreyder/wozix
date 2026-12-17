@@ -51,7 +51,7 @@ CARGO_BUILD_JOBS=6 cargo run -- perfreplay <perfcase.json> [--mutate] # two iden
 CARGO_BUILD_JOBS=6 cargo run -- tinycase <tinycase.json> [--mutate]  # #6 tinyfmt {"v":i32,"h":u16} (A2-1100)
 CARGO_BUILD_JOBS=6 cargo run -- tinyreplay <tinycase.json> [--mutate] # two identical tinyfmt runs or exit 1
 CARGO_BUILD_JOBS=6 cargo run -- campaign [--cases 150] [--smoke] [--seeds 0xA21100,0xA21101] [--out PATH]
-    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 64 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276), rc_conf_parse (A2-1278), httpd_core_parse (A2-1280), telnet_iac_proto (A2-1283), pwdb_pwhash (A2-1285), spflash_core (A2-1300), inetd_telnet_text (A2-1302), bye_unit_handoff (A2-1306), idle_t1_rearm (A2-1309), a2bench_boot (A2-1305), bye_root_handoff (A2-1313), ssc_hold_tx_dirty (A2-1316), a2benchctl_wire (A2-1310), a2boot_auto_select (A2-1325), ksock_udp_reply (A2-1323), ksock_udp_mailbox (A2-1327), a2boot_c010_uname (A2-1331), msh_line_edit (A2-1332), userdb_core (A2-1339), spflash_direct_root (A2-1344), a2bench_by_handoff (A2-1345), a2boot_c010_release (A2-1347)
+    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 65 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276), rc_conf_parse (A2-1278), httpd_core_parse (A2-1280), telnet_iac_proto (A2-1283), pwdb_pwhash (A2-1285), spflash_core (A2-1300), inetd_telnet_text (A2-1302), bye_unit_handoff (A2-1306), idle_t1_rearm (A2-1309), a2bench_boot (A2-1305), bye_root_handoff (A2-1313), ssc_hold_tx_dirty (A2-1316), a2benchctl_wire (A2-1310), a2boot_auto_select (A2-1325), ksock_udp_reply (A2-1323), ksock_udp_mailbox (A2-1327), a2boot_c010_uname (A2-1331), msh_line_edit (A2-1332), userdb_core (A2-1339), spflash_direct_root (A2-1344), a2bench_by_handoff (A2-1345), a2boot_c010_release (A2-1347), bye_unit_chainboot (A2-1352)
 CARGO_BUILD_JOBS=6 cargo run -- guestcov [--slice copy|bank1] [--cases 24] [--out PATH]  # A2-1135 generator comparison
 tests/ephyra/scripts/run-campaign.sh [--cases 150] [--out PATH]  # same, under the 4 GiB cap
 ```
@@ -1229,6 +1229,39 @@ untouched. Run it under `ulimit -v 4194304`.
   `PatchBound255`, `PatchShape60`, `PatchBuildverDrop`,
   `PatchMonthRange99`).
 
+## A2-1352 slice (`bye_unit_chainboot`)
+
+- **`bye_unit_chainboot` (`src/bye_unit_chainboot.rs`,
+  ROCK-70)**: the A2-1294 `bye -u N` chain boot, exercised
+  HOST-side by source analysis and simulation over
+  SHA-256-pinned temp copies (`$A2_BYE_UNIT_TREE`, sibling
+  `a2-1343` default):
+  `os/maux/direct/kernel/0036-A2-1294-bye-unit-chainboot.patch`
+  (`048d2c15…`), `scripts/check-bye-unit.py` (`c1e4af63…`),
+  `scripts/check-bye-args.py` (`a735c48c…`), and
+  `os/maux/a2boot/handoff.h` (`2849cbff…`). Checks pin the
+  trampoline staging (`$42`→`$03E0`, `$59`→`$03E1`, unit→
+  `$03E2`, in source order, only after the block-0 read
+  succeeds), the kernel `PRC_BYE_UNIT` 1..8 validation
+  (`cmp #9`) and `K_BYE_FINISH` default, `bye.s` CLI parsing
+  (exact `-u`, ARGC 3, one digit 1..8 via `sbc #'1'`/`cmp #8`,
+  second-digit rejection, bare/path unit 0), trampoline
+  softswitch hygiene and CXROM guard, `jmp $0801`, the
+  header/kernel/checker agreement on address, magic and max
+  unit, stage-1 handoff consumption, and both checker
+  scripts' assertion sets; simulations mirror the CLI parse
+  and kernel validation under extracted constants.
+  Signatures are `buc:header-constants`/`buc:handoff-order`/
+  `buc:kernel-bound`/`buc:jmp-finish`/`buc:hygiene`/
+  `buc:cxrom-guard`/`buc:cli-consts`/`buc:cli-second-digit`/
+  `buc:header-max`/`buc:checker-unit`/`buc:checker-args`/
+  `buc:cli-bound`/`buc:cli-parse`/`buc:kernel-sim`/`buc:pin`;
+  twelve mutations kill (`Magic0Wrong`, `Magic1Wrong`,
+  `HandoffAddrWrong`, `StageOrderSwap`, `KernelBound10`,
+  `CliBound9`, `CliSecondDigitDrop`, `JmpTarget0800`,
+  `Hygiene80StoreDrop`, `CheckerHandoffUnit2`,
+  `ArgsInvalidDrop9`, `HeaderMax7`).
+
 ## Pin index (artifact SHA-256 prefix -> owning slices)
 
 Shared DUT artifacts pinned by more than one slice. Update this
@@ -1241,7 +1274,7 @@ table in the same commit whenever a slice's pin constants change;
 |---|---|
 | `stage1.S` `1cc6bd11` | `bye_unit_handoff` (50), `bye_root_handoff` (53), `a2boot_auto_select` (56) |
 | `handoff.h` `44c7a1ae` | `bye_unit_handoff` (50; a2-1294 revision) |
-| `handoff.h` `2849cbff` | `bye_root_handoff` (53), `a2boot_auto_select` (56; folded revision) |
+| `handoff.h` `2849cbff` | `bye_root_handoff` (53), `a2boot_auto_select` (56; folded revision), `bye_unit_chainboot` (65) |
 | `ser.s` applied `96569cd2` | `ssc_hold_tx_dirty` (54) |
 | `main.c` `ad30b98e` | `a2boot_auto_select` (56), `a2boot_c010_uname` (59) |
 | `uname.s` `08bbc148` | `a2boot_c010_uname` (59) |
@@ -1268,3 +1301,6 @@ table in the same commit whenever a slice's pin constants change;
 | `0031-A2-1335-uname-release-stamp.patch` `7d40b368` | `a2boot_c010_release` (64) |
 | `stage2.ld` `91ce9fa2` | `a2boot_c010_release` (64) |
 | `a2boot.h` `d33c8e86` | `a2boot_c010_release` (64) |
+| `0036-A2-1294-bye-unit-chainboot.patch` `048d2c15` | `bye_unit_chainboot` (65) |
+| `check-bye-unit.py` `c1e4af63` | `bye_unit_chainboot` (65) |
+| `check-bye-args.py` `a735c48c` | `bye_unit_chainboot` (65) |

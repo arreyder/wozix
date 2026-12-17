@@ -54,6 +54,7 @@ use crate::case::{
     UdbCase, udb_gen,
     AcrCase, acr_gen,
     AbhCase, abh_gen,
+    BucCase, buc_gen,
 };
 use crate::guest::{self, CaptureSummary};
 use crate::ticket::FailureRecord;
@@ -1942,6 +1943,7 @@ find_arms! {
     "spflash_direct_root" => sdr_gen(), SdrCase, crate::spflash_direct_root::run_sdr_clean;
     "a2bench_by_handoff" => abh_gen(), AbhCase, crate::a2bench_by_handoff::run_abh_clean;
     "a2boot_c010_release" => acr_gen(), AcrCase, crate::a2boot_c010_release::run_acr_clean;
+    "bye_unit_chainboot" => buc_gen(), BucCase, crate::bye_unit_chainboot::run_buc_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4700,7 +4702,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 64] = [
+const SLICES: [(&str, SliceFn); 65] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4765,6 +4767,7 @@ const SLICES: [(&str, SliceFn); 64] = [
     ("spflash_direct_root", run_sdr_slice),
     ("a2bench_by_handoff", run_abh_slice),
     ("a2boot_c010_release", run_acr_slice),
+    ("bye_unit_chainboot", run_buc_slice),
 ];
 
 // Keep CardState referenced for coverage consumers of copy cases.
@@ -5887,6 +5890,68 @@ fn run_acr_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("a2boot_c010_release", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_buc_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<BucCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_bye_unit_chainboot", seed, budget), buc_gen(), |case: BucCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind {
+                    0 => "patch".into(),
+                    1 => "header".into(),
+                    2 => "checker_unit".into(),
+                    3 => "checker_args".into(),
+                    4 => "cli_sim".into(),
+                    _ => "kernel_sim".into(),
+                });
+            }
+            if case.inputs.iter().any(|i| i.kind == 4 && i.a == 2) { a.coverage.insert("unit8".into()); }
+            if case.inputs.iter().any(|i| i.kind == 5 && i.a == 9) { a.coverage.insert("unit9_reject".into()); }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::bye_unit_chainboot::run_buc(&case, crate::bye_unit_chainboot::BucMut::Clean) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::bye_unit_chainboot::buc_witness_case());
+    let modes = crate::bye_unit_chainboot::BUC_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::bye_unit_chainboot::run_buc(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::bye_unit_chainboot::run_buc(c, crate::bye_unit_chainboot::BucMut::Clean),
+            crate::bye_unit_chainboot::run_buc(c, crate::bye_unit_chainboot::BucMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("bye_unit_chainboot", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 fn run_rcp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     let budget = profile().cases(per_seed);

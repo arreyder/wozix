@@ -13478,3 +13478,153 @@ fn mutate_acr(c: &AcrCase, g: &mut Source) -> AcrCase {
 pub fn acr_gen() -> impl ephyra::Gen<Value = AcrCase> {
     gen_acr.with_shrink(shrink_acr).with_mutate(mutate_acr).boxed()
 }
+
+// ---- bye_unit_chainboot slice (A2-1352, ROCK-70) ----
+
+/// Upper bound on cases per `BucCase` (witness bundle needs 10 scenarios).
+pub const BUC_MAX_INPUTS: usize = 12;
+
+/// One bye_unit_chainboot scenario. `kind` selects:
+///   0 patch 0036 staging/validation flags (a=b=0)
+///   1 handoff.h cross-check flags (a=b=0)
+///   2 check-bye-unit.py assertion flags (a=b=0)
+///   3 check-bye-args.py assertion flags (a=b=0)
+///   4 bye.s CLI parse simulation (a variant-idx 0..=7)
+///   5 PRC_BYE_UNIT validation simulation (a unit byte 0..=255)
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BucInput {
+    pub kind: u8,
+    pub a: u8,
+    pub b: u8,
+    pub c: u8,
+    pub d: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BucCase {
+    pub inputs: Vec<BucInput>,
+}
+
+impl BucCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= BUC_MAX_INPUTS
+            && self.inputs.iter().all(|i| {
+                match i.kind {
+                    0..=3 => i.a == 0 && i.b == 0 && i.c == 0 && i.d == 0,
+                    4 => i.a <= 7 && i.b == 0 && i.c == 0 && i.d == 0,
+                    5 => i.b == 0 && i.c == 0 && i.d == 0,
+                    _ => false,
+                }
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 5
+    }
+}
+
+fn buc_input(g: &mut Source) -> BucInput {
+    let kind = g.int(0u8..=5);
+    let a = match kind {
+        4 => g.int(0u8..=7),
+        5 => g.int(0u8..=255),
+        _ => 0,
+    };
+    BucInput { kind, a, b: 0, c: 0, d: 0 }
+}
+
+fn buc_witness_inputs() -> Vec<BucInput> {
+    let raw: [(u8, u8, u8, u8, u8); 10] = [
+        (0, 0, 0, 0, 0),
+        (4, 2, 0, 0, 0),
+        (4, 3, 0, 0, 0),
+        (4, 5, 0, 0, 0),
+        (5, 8, 0, 0, 0),
+        (5, 9, 0, 0, 0),
+        (1, 0, 0, 0, 0),
+        (2, 0, 0, 0, 0),
+        (3, 0, 0, 0, 0),
+        (4, 6, 0, 0, 0),
+    ];
+    raw.iter().map(|&(kind, a, b, c, d)| BucInput { kind, a, b, c, d }).collect()
+}
+
+fn gen_buc(g: &mut Source) -> BucCase {
+    let mut inputs: Vec<BucInput> = Vec::new();
+    match g.int(0u32..5) {
+        0 => inputs = buc_witness_inputs(),
+        1 => {
+            for (kind, a) in [(0u8, 0u8), (4, 1), (4, 4), (5, 1), (5, 255), (1, 0), (2, 0), (3, 0)] {
+                inputs.push(BucInput { kind, a, b: 0, c: 0, d: 0 });
+            }
+        }
+        2 => {
+            inputs = vec![
+                BucInput { kind: 4, a: 7, b: 0, c: 0, d: 0 },
+                BucInput { kind: 4, a: 0, b: 0, c: 0, d: 0 },
+                BucInput { kind: 5, a: 0, b: 0, c: 0, d: 0 },
+                BucInput { kind: 5, a: 10, b: 0, c: 0, d: 0 },
+                BucInput { kind: 0, a: 0, b: 0, c: 0, d: 0 },
+            ];
+        }
+        3 => {
+            let n = g.int(2usize..=BUC_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(buc_input(g));
+            }
+        }
+        _ => inputs.push(buc_input(g)),
+    }
+    inputs.truncate(BUC_MAX_INPUTS);
+    BucCase { inputs }
+}
+
+fn shrink_buc(c: &BucCase, visitor: &mut dyn FnMut(BucCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: BucCase, visitor: &mut dyn FnMut(BucCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(BucCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        for field in 0..4usize {
+            let mut v = c.clone();
+            let old = v.inputs[i].clone();
+            let pulled = match field {
+                0 if old.a != 0 => { v.inputs[i].a = 0; true }
+                1 if old.b != 0 => { v.inputs[i].b = 0; true }
+                2 if old.c != 0 => { v.inputs[i].c = 0; true }
+                3 if old.d != 0 => { v.inputs[i].d = 0; true }
+                _ => false,
+            };
+            if pulled {
+                try_visit(v, visitor)?;
+            }
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_buc(c: &BucCase, g: &mut Source) -> BucCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = buc_input(g);
+    } else if m.inputs.len() < BUC_MAX_INPUTS {
+        m.inputs.push(buc_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the bye_unit_chainboot slice, shrinker/mutator attached.
+pub fn buc_gen() -> impl ephyra::Gen<Value = BucCase> {
+    gen_buc.with_shrink(shrink_buc).with_mutate(mutate_buc).boxed()
+}
