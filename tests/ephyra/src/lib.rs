@@ -48,6 +48,7 @@ pub mod cogs_xport_lifetime_harness;
 pub mod crt_auto_blank_wake;
 pub mod pty_sync_ptmp;
 pub mod ptmp_clobber_guard;
+pub mod oft_tags_poll_gate;
 pub mod ramworks;
 pub mod runlevel;
 pub mod sched;
