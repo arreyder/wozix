@@ -167,6 +167,11 @@ class Mock:
         self.bursts = []
         self.first_frame_rows = 0
         self.first_frame_rowset = set()
+        # A2-1428: the current a2xterm draws only the *changed span* of a
+        # row (one ImageText8 per delta, which is what later_bursts_small
+        # measures).  The oracle has to assemble those spans into a screen
+        # before it can look for the marker: keep 80 columns per cell row.
+        self.screen = {}
         self.row_indices = []
         self.row_texts = []
         self.max_later_burst = 0
@@ -211,21 +216,30 @@ class Mock:
             time.sleep(self.args.key_gap)
         self.typed.append(s)
 
-    def row(self, y, text):
+    def row(self, y, text, x=0):
         # y is a pixel: a row rectangle starts at row*cell_h and a string's
         # baseline at ascent+row*cell_h, with ascent < cell_h, so y//cell_h
         # is the cell row either way (A2-1328: 8x13 default, 9x17 with -q).
-        self.row_indices.append(y // self.args.cell_h)
+        ri = y // self.args.cell_h
+        self.row_indices.append(ri)
         if self.prev_y is not None and y <= self.prev_y:
             self.bursts.append(self.burst_rows)
             self.burst_rows = 0
         self.prev_y = y
         self.burst_rows += 1
-        self.rows.append([y, text])
+        # A2-1428: place the span at its column and record the assembled
+        # line, so a marker drawn one cell at a time still reads as a row.
+        line = self.screen.setdefault(ri, [" "] * 80)
+        col = x // 8                     # 8x13 cells: the harness never -q
+        for i, ch in enumerate(text):
+            if 0 <= col + i < len(line):
+                line[col + i] = ch
+        full = "".join(line).rstrip()
+        self.rows.append([y, full])
         if len(self.rows) > 400:
             del self.rows[0]
-        if text.strip() and len(self.row_texts) < 60:
-            self.row_texts.append(text.rstrip())
+        if full.strip() and len(self.row_texts) < 60:
+            self.row_texts.append(full)
 
     # --------------------------------------------------------------- serve
     def serve(self, conn, setup=None):
@@ -263,9 +277,10 @@ class Mock:
                 self.map_window = struct.unpack_from("<I", req, 4)[0]
             elif op == 76:                                  # ImageText8
                 text = bytes(req[16:16 + req[1]]).decode("latin-1")
+                x = struct.unpack_from("<H", req, 12)[0]
                 y = struct.unpack_from("<H", req, 14)[0]
                 self.texts += 1
-                self.row(y, text)
+                self.row(y, text, x)
                 if not self.typed and self.texts >= a.first_frame_rows:
                     self.first_frame_rows = a.first_frame_rows
                     self.first_frame_rowset = set(
@@ -283,6 +298,13 @@ class Mock:
                     self.bursts.append(self.burst_rows)
                     self.burst_rows = 0
                     self.send_events(conn, a.type1)
+        self.finalize()
+
+    def finalize(self):
+        a = self.args
+        if "finalized" in self.checks:
+            return
+        self.checks["finalized"] = True
         self.bursts.append(self.burst_rows)
         # 25 texts = the 24 rows of the first frame plus the cursor cell
         self.checks["first_frame_full"] = self.first_frame_rows >= \
@@ -546,9 +568,11 @@ def main():
             break
     except socket.timeout:
         m.checks["timeout"] = True
+        m.finalize()
         print("a2xterm-mock-x11: timeout", file=sys.stderr, flush=True)
     except Exception as e:  # noqa: BLE001 -- a broken peer is evidence too
         m.checks["exception"] = "%s: %s" % (type(e).__name__, e)
+        m.finalize()
         print("a2xterm-mock-x11: %s" % m.checks["exception"], file=sys.stderr,
               flush=True)
     finally:
