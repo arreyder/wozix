@@ -62,7 +62,7 @@ class Phase5RunTest(unittest.TestCase):
         cls.tmp = tempfile.mkdtemp(prefix='p5check-test-')
         cls.a2minix = os.path.join(cls.tmp, 'a2minix')
         p = subprocess.run(
-            ['go', 'build', '-o', cls.a2minix, './cmd/a2minix'],
+            ['go', 'build', '-buildvcs=false', '-o', cls.a2minix, './cmd/a2minix'],
             cwd=REPO, capture_output=True, text=True)
         assert p.returncode == 0, p.stderr
         cls.stub = os.path.join(cls.tmp, 'stub-a2minix')

@@ -244,7 +244,7 @@ def attach_zx02(root: pathlib.Path, records: list[dict[str, Any]]) -> None:
     tool = root / "build/tools/a2zx02size"
     if not tool.exists():
         subprocess.check_call(
-            ["go", "build", "-o", str(tool), "./cmd/a2zx02size"], cwd=str(root)
+            ["go", "build", "-buildvcs=false", "-o", str(tool), "./cmd/a2zx02size"], cwd=str(root)
         )
     paths = [r["path"] for r in records]
     out = subprocess.check_output([str(tool), *paths], text=True)

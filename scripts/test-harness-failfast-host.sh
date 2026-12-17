@@ -146,5 +146,19 @@ out=$(scripts/test-a2xterm-scorer-host.sh --scorer-only 2>&1); rc=$?
 case "$out" in *"a2xterm-scorer-host: PASS="*"FAIL=0"*) got=1;; *) got=0;; esac
 [ "$rc" = 0 ] && [ "$got" = 1 ]; note $? "A2-1519 a2xterm scorer host self-test --scorer-only (rc=$rc)"
 
+echo "== A2-1522: OFT ABI + buildvcs static guards (HOST) =="
+out=$(python3 -I -B scripts/check-oft-abi.py --self-test 2>&1); rc=$?
+case "$out" in *"check-oft-abi: self-test PASS"*) got=1;; *) got=0;; esac
+[ "$rc" = 0 ] && [ "$got" = 1 ]; note $? "check-oft-abi --self-test (rc=$rc)"
+out=$(python3 -I -B scripts/check-oft-abi.py 2>&1); rc=$?
+case "$out" in *"check-oft-abi: PASS"*|*"check-oft-abi: SKIP"*) got=1;; *) got=0;; esac
+[ "$rc" = 0 ] && [ "$got" = 1 ]; note $? "check-oft-abi live OFT_* table (rc=$rc)"
+out=$(python3 -I -B scripts/check-go-buildvcs.py --self-test 2>&1); rc=$?
+case "$out" in *"check-go-buildvcs: self-test PASS"*) got=1;; *) got=0;; esac
+[ "$rc" = 0 ] && [ "$got" = 1 ]; note $? "check-go-buildvcs --self-test (rc=$rc)"
+out=$(python3 -I -B scripts/check-go-buildvcs.py 2>&1); rc=$?
+case "$out" in *"check-go-buildvcs: PASS"*) got=1;; *) got=0;; esac
+[ "$rc" = 0 ] && [ "$got" = 1 ]; note $? "check-go-buildvcs live tree (rc=$rc)"
+
 echo "harness-failfast-host: PASS=$PASS FAIL=$FAIL elapsed=${START:+}$(ms)ms"
 [ "$FAIL" = 0 ] && [ "$PASS" -ge 10 ]

@@ -113,7 +113,7 @@ def main():
               f'({len(body) * suite["MHZ"] * 1000 / direct:.2f} kB/s)')
 
         gw = tmp / 'pollgw'
-        subprocess.run(['go', 'build', '-o', gw, './scripts/pollgw'], cwd=root, check=True)
+        subprocess.run(['go', 'build', '-buildvcs=false', '-o', gw, './scripts/pollgw'], cwd=root, check=True)
         for chip, label in (([], 'absent driver'), (['--cogs', '5'], 'CoGS')):
             reserved, port = suite['listener'](reserve=True)
             with reserved:
