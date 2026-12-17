@@ -4,7 +4,8 @@
 
 use a2_ephyra_adapter::case::{SdrCase, SdrInput, sdr_gen};
 use a2_ephyra_adapter::spflash_direct_root::{
-    SDR_MUTATIONS, SdrMut, run_sdr, sdr_pins, sdr_tree, sdr_witness_case,
+    SDR_MUTATIONS, SdrMut, SdrMutantAudit, run_sdr, sdr_audit_line, sdr_mutation_audit,
+    sdr_pins, sdr_tree, sdr_witness_case, write_audit_json,
 };
 use ephyra::{Config, check, check_mutator, check_shrinker};
 use std::time::Duration;
@@ -37,14 +38,22 @@ fn clean_witness_and_replay() {
 
 #[test]
 fn all_mutations_kill_on_witness() {
-    let case = sdr_witness_case();
+    // A2-1518: structured per-mutant audit (sdr: mutation <tag> killed=<bool> sig=<kind>).
+    let audit = sdr_mutation_audit();
+    assert_eq!(audit.len(), SDR_MUTATIONS.len(), "one audit row per mutant");
     let mut sigs = std::collections::BTreeSet::new();
-    for m in SDR_MUTATIONS {
-        let r = run_sdr(&case, m).expect("run mutant");
-        assert!(!r.passed, "mutation {m:?} survived");
-        sigs.insert(r.failure_signature.expect("signature"));
+    for a in &audit {
+        eprintln!("{}", sdr_audit_line(a));
+        assert!(a.killed, "mutation {} survived ({})", a.mutant, a.killed_by);
+        assert!(!a.killed_by.is_empty(), "{}: kill reason required", a.mutant);
+        sigs.insert(a.killed_by.clone());
     }
     assert!(sigs.len() >= 5, "distinct signatures: {sigs:?}");
+    let path = std::env::temp_dir().join(format!("a2-sdr-audit-{}.json", std::process::id()));
+    write_audit_json(&audit, &path).expect("audit write");
+    let back: Vec<SdrMutantAudit> =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).expect("audit parse");
+    assert_eq!(back, audit);
 }
 
 #[test]

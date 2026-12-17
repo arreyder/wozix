@@ -5,6 +5,8 @@ The Tier-1 smoke writes `tests/ephyra/campaign-manifest.json` (gitignored:
 the campaign never writes a tracked file) and this script gates it:
 
 * schema is `a2-ephyra-campaign-v1`,
+* no slice name is duplicated (A2-1518: a duplicated ROCK slice
+  name otherwise passes the required-set gate silently),
 * every slice ran at least one case and the campaign is all-green
   (`failed == 0` for every slice),
 * the pins the CI depends on are present (`dut_pin`, `dut_sha`,
@@ -14,6 +16,7 @@ the campaign never writes a tracked file) and this script gates it:
 Usage:
     python3 -I -B tests/ephyra/scripts/check-campaign-manifest.py [PATH]
     python3 -I -B tests/ephyra/scripts/check-campaign-manifest.py --compare A B
+    python3 -I -B tests/ephyra/scripts/check-campaign-manifest.py --self-test
 
 ``--compare`` gates both manifests, then compares them after stripping
 environment/wall-clock fields (``wall_seconds``, ``cases_per_second``,
@@ -28,13 +31,34 @@ tests/ephyra/campaign-manifest.json, or the newest
 /tmp/a2ephyra-campaign-*/campaign-manifest.json. If none exists a
 concise usage error is printed (exit 2, no traceback).
 """
+import contextlib
+import copy
 import hashlib
+import io
 import json
 import os
 import sys
+import tempfile
+from collections import Counter
 from pathlib import Path
 
 REQUIRED_PINS = ("dut_pin", "dut_sha", "ephyra_rev", "baseline_sha")
+
+REQUIRED_SLICES = ("copy", "bank1", "b1c", "kstat", "diff", "proc", "vfs",
+                     "net", "ssc", "ramworks", "runlevel", "kstat_mask",
+                     "doas", "zx02", "pkg", "perf", "sched", "comp",
+                     "nfscp_xdr", "msh_redir", "prodoscp_fatcp", "nfscp",
+                     "chime_ay", "a2minix_populate", "bc_zpage",
+                     "a2minix_diff", "waitcore_childcount", "httpd_guestbook",
+                     "dirty_mount_fsck", "fd_bitmap", "dirty_cycle",
+                     "a2boot_select", "svc_inetd_auto", "getty_service_irq",
+                     "a2xterm_cr_font", "lsslot_via_probe",
+                     "ping_telnet_guard", "ed_dirty_write", "getty_ssc_irq",
+                     "tmpfs_dispatch_ops", "telnet_iac_codec",
+                     "inetd_conf_parse", "cb_pool_geom", "rc_conf_parse",
+                     "httpd_core_parse", "telnet_iac_proto", "pwdb_pwhash",
+                     "spflash_core", "inetd_telnet_text", "bye_unit_handoff", "idle_t1_rearm", "a2bench_boot", "bye_root_handoff", "ssc_hold_tx_dirty", "a2benchctl_wire", "a2boot_auto_select", "ksock_udp_reply", "ksock_udp_mailbox", "a2boot_c010_uname", "msh_line_edit", "userdb_core", "spflash_direct_root", "a2bench_by_handoff", "a2boot_c010_release", "bye_unit_chainboot", "spflash_kernel_root", "cogsbench_math_framing", "cogsctl_framing", "cogs_timesync_rtc", "a2hud_progress", "cogs_drv_fifo", "lsslot_hw_ids", "maux_resolve_route", "cogs_async_fetch", "cogs_offload_callers", "pty_a2xterm_poll", "cogs_aq_once_lease", "cogs_hash_pkg_manifest", "ls_shellsort_readdir", "cogs_resolve_fallthrough", "cogs_phasec_stepb_contract", "bench_cmd_audit_contract", "vfs_mount_fallback", "verbose_boot_rc_conf", "a2xterm_mock_x11_spans", "ansi_color_remote", "top_coproc_panel", "wozix_ssh_bridge", "crtblank_screensaver", "lsslot_cleanroom_sigs", "crtblank_color_gate", "a2xterm_sgr_lc_overlay",
+                     "dead_code_trampolines", "rc3_p0_fixes", "crt_auto_blank_contract", "cogs_xport_lifetime_contract", "oft_tag_ksock_pty_contract", "cogs_xport_lifetime_harness_contract")
 
 
 def check(path):
@@ -49,21 +73,11 @@ def check(path):
         errors.append("slices: missing/empty")
         slices = []
 
-    for required in ("copy", "bank1", "b1c", "kstat", "diff", "proc", "vfs",
-                     "net", "ssc", "ramworks", "runlevel", "kstat_mask",
-                     "doas", "zx02", "pkg", "perf", "sched", "comp",
-                     "nfscp_xdr", "msh_redir", "prodoscp_fatcp", "nfscp",
-                     "chime_ay", "a2minix_populate", "bc_zpage",
-                     "a2minix_diff", "waitcore_childcount", "httpd_guestbook",
-                     "dirty_mount_fsck", "fd_bitmap", "dirty_cycle",
-                     "a2boot_select", "svc_inetd_auto", "getty_service_irq",
-                     "a2xterm_cr_font", "lsslot_via_probe",
-                     "ping_telnet_guard", "ed_dirty_write", "getty_ssc_irq",
-                     "tmpfs_dispatch_ops", "telnet_iac_codec",
-                     "inetd_conf_parse", "cb_pool_geom", "rc_conf_parse",
-                     "httpd_core_parse", "telnet_iac_proto", "pwdb_pwhash",
-                     "spflash_core", "inetd_telnet_text", "bye_unit_handoff", "idle_t1_rearm", "a2bench_boot", "bye_root_handoff", "ssc_hold_tx_dirty", "a2benchctl_wire", "a2boot_auto_select", "ksock_udp_reply", "ksock_udp_mailbox", "a2boot_c010_uname", "msh_line_edit", "userdb_core", "spflash_direct_root", "a2bench_by_handoff", "a2boot_c010_release", "bye_unit_chainboot", "spflash_kernel_root", "cogsbench_math_framing", "cogsctl_framing", "cogs_timesync_rtc", "a2hud_progress", "cogs_drv_fifo", "lsslot_hw_ids", "maux_resolve_route", "cogs_async_fetch", "cogs_offload_callers", "pty_a2xterm_poll", "cogs_hash_pkg_manifest", "ls_shellsort_readdir", "cogs_resolve_fallthrough", "cogs_phasec_stepb_contract", "bench_cmd_audit_contract", "vfs_mount_fallback", "verbose_boot_rc_conf", "a2xterm_mock_x11_spans", "ansi_color_remote", "top_coproc_panel", "wozix_ssh_bridge", "crtblank_screensaver", "lsslot_cleanroom_sigs", "crtblank_color_gate", "a2xterm_sgr_lc_overlay",
-                     "dead_code_trampolines", "rc3_p0_fixes", "crt_auto_blank_contract", "cogs_xport_lifetime_contract", "oft_tag_ksock_pty_contract", "cogs_xport_lifetime_harness_contract"):
+    seen = Counter(s.get("slice") for s in slices)
+    for dup_name in sorted(n for n, c in seen.items() if c > 1):
+        errors.append("duplicate slice: %s (x%d)" % (dup_name, seen[dup_name]))
+
+    for required in REQUIRED_SLICES:
         if required not in {s.get("slice") for s in slices}:
             errors.append("slice missing: %s" % required)
 
@@ -156,7 +170,62 @@ def resolve_default():
     return newest
 
 
+def _synthetic_manifest():
+    return {
+        "schema": "a2-ephyra-campaign-v1",
+        "slices": [{"slice": name, "cases_run": 1, "failed": 0}
+                   for name in REQUIRED_SLICES],
+        "dut_pin": "6f540b342bae44984065c57b8138c4de3554b727",
+        "dut_sha": "6f540b342bae",
+        "ephyra_rev": "d39a4cfd46596fa921cd5526084b44ca78187368",
+        "baseline_sha": "eb0db9fb8f50ef709364b52ad1580edca379c04b",
+        "pins": {"dut_pin": "6f540b342bae", "simulator_sha256": "x",
+                 "ca65_sha256": "x"},
+        "seeds": [1, 2],
+        "replay_commands": ["self-test"],
+        "guest_runs": 1,
+    }
+
+
+def self_test():
+    """A2-1518: a valid full manifest passes; a duplicated slice name
+    is rejected with the duplicate named. Deterministic, no campaign."""
+    valid = _synthetic_manifest()
+    dup = copy.deepcopy(valid)
+    dup["slices"].append(dict(dup["slices"][0]))
+    dup_name = dup["slices"][0]["slice"]
+    failures = []
+    with tempfile.TemporaryDirectory() as td:
+        for label, manifest, expect_ok in (("valid", valid, True),
+                                           ("duplicate", dup, False)):
+            path = Path(td) / ("%s.json" % label)
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = check(path)
+            out = buf.getvalue()
+            if expect_ok and (rc != 0 or "PASS" not in out):
+                failures.append("valid %d-slice manifest rejected: %s" % (len(REQUIRED_SLICES), out.strip()))
+            if not expect_ok:
+                if rc == 0:
+                    failures.append("duplicate slice %s was accepted" % dup_name)
+                if "duplicate slice: %s" % dup_name not in out:
+                    failures.append("duplicate diagnostic missing %s: %s" % (dup_name, out.strip()))
+    if failures:
+        for f in failures:
+            print("check-campaign-manifest: self-test FAIL %s" % f)
+        return 1
+    print("check-campaign-manifest: self-test PASS (valid %d-slice manifest accepted; duplicate %s rejected)"
+          % (len(REQUIRED_SLICES), dup_name))
+    return 0
+
+
 def main(argv):
+    if len(argv) >= 2 and argv[1] == "--self-test":
+        if len(argv) != 2:
+            print("usage: check-campaign-manifest.py --self-test", file=sys.stderr)
+            return 2
+        return self_test()
     if len(argv) >= 2 and argv[1] == "--compare":
         if len(argv) != 4:
             print("usage: check-campaign-manifest.py --compare A B", file=sys.stderr)

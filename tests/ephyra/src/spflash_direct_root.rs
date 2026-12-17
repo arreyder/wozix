@@ -1022,6 +1022,61 @@ pub fn sdr_witness_case() -> SdrCase {
     SdrCase { inputs: crate::case::sdr_witness_inputs() }
 }
 
+/// Per-mutant audit row (A2-1518 retrofit, matching the `hn:`/`ahp:`
+/// structured audit shape): one row per mutant with its kill reason.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SdrMutantAudit {
+    pub mutant: String,
+    pub family: String,
+    pub killed: bool,
+    pub killed_by: String,
+}
+
+fn sdr_sig_kind(killed_by: &str) -> String {
+    if killed_by == "survived" {
+        "survived".to_string()
+    } else if killed_by.starts_with("run-error:") {
+        "run-error".to_string()
+    } else {
+        killed_by.split(':').nth(1).unwrap_or("fail").to_string()
+    }
+}
+
+/// One structured audit line: `<prefix>: mutation <tag> killed=<bool> sig=<kind>`.
+pub fn sdr_audit_line(a: &SdrMutantAudit) -> String {
+    format!("sdr: mutation {} killed={} sig={}", a.mutant, a.killed, sdr_sig_kind(&a.killed_by))
+}
+
+/// Per-mutant audit over the witness case; 100% killed is the contract.
+pub fn sdr_mutation_audit() -> Vec<SdrMutantAudit> {
+    static A: OnceLock<Vec<SdrMutantAudit>> = OnceLock::new();
+    A.get_or_init(|| {
+        let case = sdr_witness_case();
+        let mut v = Vec::new();
+        for m in SDR_MUTATIONS {
+            let tag = m.tag();
+            let (killed, by) = match run_sdr(&case, m) {
+                Ok(r) if !r.passed => (true, r.failure_signature.unwrap_or_else(|| "witness".into())),
+                Ok(_) => (false, "survived".to_string()),
+                Err(e) => (true, format!("run-error:{e}")),
+            };
+            v.push(SdrMutantAudit {
+                mutant: tag.to_string(),
+                family: tag.split('-').next().unwrap_or("").to_string(),
+                killed,
+                killed_by: by,
+            });
+        }
+        v
+    }).clone()
+}
+
+/// Audit JSON must not use the reserved `a2-ephyra-` /tmp prefix.
+pub fn write_audit_json(audit: &[SdrMutantAudit], path: &Path) -> Result<(), String> {
+    let s = serde_json::to_string_pretty(audit).map_err(|e| e.to_string())?;
+    std::fs::write(path, s).map_err(|e| e.to_string())
+}
+
 pub const SDR_MAX: usize = crate::case::SDR_MAX_INPUTS;
 
 #[cfg(test)]

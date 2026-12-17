@@ -576,6 +576,61 @@ pub fn itt_witness_case() -> IttCase {
 
 pub const ITT_MAX: usize = ITT_MAX_INPUTS;
 
+/// Per-mutant audit row (A2-1518 retrofit, matching the `hn:`/`ahp:`
+/// structured audit shape): one row per mutant with its kill reason.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct IttMutantAudit {
+    pub mutant: String,
+    pub family: String,
+    pub killed: bool,
+    pub killed_by: String,
+}
+
+fn itt_sig_kind(killed_by: &str) -> String {
+    if killed_by == "survived" {
+        "survived".to_string()
+    } else if killed_by.starts_with("run-error:") {
+        "run-error".to_string()
+    } else {
+        killed_by.split(':').nth(1).unwrap_or("fail").to_string()
+    }
+}
+
+/// One structured audit line: `<prefix>: mutation <tag> killed=<bool> sig=<kind>`.
+pub fn itt_audit_line(a: &IttMutantAudit) -> String {
+    format!("itt: mutation {} killed={} sig={}", a.mutant, a.killed, itt_sig_kind(&a.killed_by))
+}
+
+/// Per-mutant audit over the witness case; 100% killed is the contract.
+pub fn itt_mutation_audit() -> Vec<IttMutantAudit> {
+    static A: OnceLock<Vec<IttMutantAudit>> = OnceLock::new();
+    A.get_or_init(|| {
+        let case = itt_witness_case();
+        let mut v = Vec::new();
+        for m in ITT_MUTATIONS {
+            let tag = m.tag();
+            let (killed, by) = match run_itt(&case, m) {
+                Ok(r) if !r.passed => (true, r.failure_signature.unwrap_or_else(|| "witness".into())),
+                Ok(_) => (false, "survived".to_string()),
+                Err(e) => (true, format!("run-error:{e}")),
+            };
+            v.push(IttMutantAudit {
+                mutant: tag.to_string(),
+                family: tag.split('-').next().unwrap_or("").to_string(),
+                killed,
+                killed_by: by,
+            });
+        }
+        v
+    }).clone()
+}
+
+/// Audit JSON must not use the reserved `a2-ephyra-` /tmp prefix.
+pub fn write_audit_json(audit: &[IttMutantAudit], path: &Path) -> Result<(), String> {
+    let s = serde_json::to_string_pretty(audit).map_err(|e| e.to_string())?;
+    std::fs::write(path, s).map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

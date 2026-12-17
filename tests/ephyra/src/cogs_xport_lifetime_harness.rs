@@ -74,15 +74,10 @@ pub fn hn_tree() -> Result<PathBuf, String> {
 }
 
 fn text_pins(port: &str, port_h: &str, open: &str, fetch: &str, host: &str, script: &str) -> Vec<(&'static str, bool)> {
-    vec![
-        ("port static const default", port.contains("static const struct cogs_aq_xport default_xport = {")),
-        ("port returns instance", port.contains("return &default_xport;")),
-        ("port_h declares default", port_h.contains("const struct cogs_aq_xport *cogs_port_xport_default(void);")),
-        ("open binds default", open.contains("cogs_aq_open(aq, cogs_port_xport_default(), port)")),
-        ("open no stack xport", !open.contains("struct cogs_aq_xport x;")),
-        ("fetch const ptr", fetch.contains("const struct cogs_aq_xport *xport;")),
-        ("fetch binds default", fetch.contains("xport = cogs_port_xport_default();")),
-        ("fetch no stack xport", !fetch.contains("struct cogs_aq_xport xport;")),
+    // Production subset comes from the shared ROCK-96/98 helper
+    // (A2-1518); the harness pins below are this slice's own.
+    let mut v = crate::cogs_xport_lifetime::xport_production_text_pins(port, port_h, open, fetch);
+    v.extend([
         ("host fx static const", host.contains("static const struct cogs_aq_xport fx_xport = {")),
         ("host fx ops order", host.contains("fx_acquire, fx_release, fx_send, fx_recv, fx_now")),
         ("host fx returns instance", host.contains("return &fx_xport;")),
@@ -98,7 +93,8 @@ fn text_pins(port: &str, port_h: &str, open: &str, fetch: &str, host: &str, scri
         ("script clang preferred", script.contains("shutil.which(\"clang\") or \"gcc\"")),
         ("script sanitized host test", script.contains("run_unit_sanitized(tmp, \"cogs_open_host_test\",")),
         ("script asan pass check", script.contains("passes under ASan+UBSan")),
-    ]
+    ]);
+    v
 }
 
 pub fn hn_pins(tree: &Path) -> Vec<(&'static str, bool)> {

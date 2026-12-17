@@ -87,7 +87,14 @@ pub fn xt_tree() -> Result<PathBuf, String> {
     crate::pin_tree::resolve_pinned_tree(&xt_candidates(), XT_REV, &xt_files())
 }
 
-fn text_pins(open: &str, async_c: &str, port: &str, port_h: &str, fetch: &str) -> Vec<(&'static str, bool)> {
+
+/// Shared ROCK-96/ROCK-98 production text pins (A2-1518): the
+/// `cogs_port.c` static default transport, its `cogs_port.h`
+/// declaration, and the `cogs_open_default`/`cogsfetch` bind sites.
+/// Both slices consume this one helper so the production invariants
+/// cannot drift apart; each slice adds its own pins around it
+/// (ROCK-96: async store + session zeroing; ROCK-98: harness pins).
+pub fn xport_production_text_pins(port: &str, port_h: &str, open: &str, fetch: &str) -> Vec<(&'static str, bool)> {
     vec![
         ("port file-scope static const", port.contains("static const struct cogs_aq_xport default_xport = {")),
         ("port default ops order", port.contains("port_acquire, port_release, port_send, port_recv, port_now")),
@@ -95,17 +102,31 @@ fn text_pins(open: &str, async_c: &str, port: &str, port_h: &str, fetch: &str) -
         ("port xport copies instance", port.contains("*x = default_xport;")),
         ("port xport null guard", port.contains("if (!x || !p) {")),
         ("open binds default", open.contains("return cogs_aq_open(aq, cogs_port_xport_default(), port);")),
-        ("open zero session", open.contains("memset(aq, 0, sizeof *aq);")),
         ("open no local xport", !open.contains("struct cogs_aq_xport x;")),
-        ("async stores pointer", async_c.contains("    aq->x = x;")),
-        ("async acquires via xport", async_c.contains("if (x->acquire(ctx) != 0)")),
         ("port_h declares default", port_h.contains("const struct cogs_aq_xport *cogs_port_xport_default(void);")),
         ("fetch const ptr xport", fetch.contains("const struct cogs_aq_xport *xport;")),
         ("fetch binds default", fetch.contains("xport = cogs_port_xport_default();")),
-        ("fetch aq_open stored ptr", fetch.contains("cogs_aq_open(&aq, xport, &port)")),
         ("fetch no local xport", !fetch.contains("struct cogs_aq_xport xport;")),
-        ("fetch 1499 note", fetch.contains("A2-1499: program-lifetime xport")),
     ]
+}
+
+fn text_pins(open: &str, async_c: &str, port: &str, port_h: &str, fetch: &str) -> Vec<(&'static str, bool)> {
+    // Shared production pins first (helper order), with this slice's
+    // extras inserted at their historical positions so the pin order
+    // (and therefore every struct-failure signature) is unchanged.
+    let mut v = xport_production_text_pins(port, port_h, open, fetch);
+    fn pos(v: &[(&'static str, bool)], name: &str) -> usize {
+        v.iter().position(|(n, _)| *n == name).expect(name)
+    }
+    let at = pos(&v, "open no local xport");
+    v.insert(at, ("open zero session", open.contains("memset(aq, 0, sizeof *aq);")));
+    let at = pos(&v, "open no local xport") + 1;
+    v.insert(at, ("async stores pointer", async_c.contains("    aq->x = x;")));
+    v.insert(at + 1, ("async acquires via xport", async_c.contains("if (x->acquire(ctx) != 0)")));
+    let at = pos(&v, "fetch no local xport");
+    v.insert(at, ("fetch aq_open stored ptr", fetch.contains("cogs_aq_open(&aq, xport, &port)")));
+    v.push(("fetch 1499 note", fetch.contains("A2-1499: program-lifetime xport")));
+    v
 }
 
 pub fn xt_pins(tree: &Path) -> Vec<(&'static str, bool)> {
