@@ -104,6 +104,23 @@ pub fn git_tree_for(root: &Path, files: &[PinFile]) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+/// A2-1453: forced git-object fallback switch. When
+/// `A2_EPHYRA_FORCE_GIT_FALLBACK` is truthy (`1`/`true`/`yes`), every
+/// resolve bypasses the env override, sibling worktrees and the repo
+/// root, and materializes strictly from the pinned git objects -- the
+/// honest pruned-worktree shape, so an incomplete pin list fails loudly
+/// instead of silently reading an unpruned checkout.
+pub fn force_git_fallback() -> bool {
+    std::env::var("A2_EPHYRA_FORCE_GIT_FALLBACK")
+        .map(|v| parse_force_flag(&v))
+        .unwrap_or(false)
+}
+
+/// The documented truthy spellings for the forced-fallback env var.
+pub fn parse_force_flag(value: &str) -> bool {
+    matches!(value, "1" | "true" | "TRUE" | "yes")
+}
+
 /// Resolve with an optional env override: env path, then siblings in
 /// order, then the repo root, then the git fallback. `files[0]` is the
 /// probe; every candidate must pass it.
@@ -114,6 +131,10 @@ pub fn resolve_with(
 ) -> Result<PathBuf, String> {
     let probe = files.first().ok_or_else(|| "pin_tree: no files".to_string())?;
     let root = crate::driver::root();
+    if force_git_fallback() {
+        return git_tree_for(&root, files)
+            .map_err(|e| format!("forced git-object fallback for {}; {e}", probe.rel));
+    }
     let mut cands: Vec<PathBuf> = Vec::new();
     if let Some(var) = env_var {
         if let Ok(p) = std::env::var(var) {
@@ -229,6 +250,10 @@ pub fn resolve_pinned_tree(
     files: &[PinFile],
 ) -> Result<PathBuf, String> {
     let probe = files.first().ok_or_else(|| "pin_tree: no files".to_string())?;
+    if force_git_fallback() {
+        return materialize_from_git(rev, files)
+            .map_err(|e| format!("forced git-object fallback for {}; {e}", probe.rel));
+    }
     let mut tried = Vec::new();
     for c in candidates {
         if probe_ok(c, probe) {
@@ -238,6 +263,19 @@ pub fn resolve_pinned_tree(
     }
     materialize_from_git(rev, files)
         .map_err(|e| format!("no pinned tree (tried {}); {e}", tried.join(", ")))
+}
+
+/// The forced counterpart with an explicit switch (unit-testable):
+/// ignores every candidate and materializes strictly from git objects.
+pub fn resolve_pinned_tree_forced(
+    candidates: &[PathBuf],
+    rev: &str,
+    files: &[PinFile],
+) -> Result<PathBuf, String> {
+    let probe = files.first().ok_or_else(|| "pin_tree: no files".to_string())?;
+    let _ = candidates;
+    materialize_from_git(rev, files)
+        .map_err(|e| format!("forced git-object fallback for {}; {e}", probe.rel))
 }
 
 #[cfg(test)]
@@ -273,5 +311,48 @@ mod tests {
         let b = git_tree_for(&root, PTY_FILES).expect("cached");
         assert_eq!(a, b);
         assert!(probe_ok(&a, &PTY_FILES[0]));
+    }
+
+    // A2-1453: a matching checkout candidate must still be bypassed by
+    // the forced resolution (the honest pruned-worktree shape).
+    #[test]
+    fn forced_resolution_ignores_a_matching_candidate() {
+        let root = crate::driver::root();
+        let pin = git_tree_for(&root, PTY_FILES).expect("extract");
+        let fake = std::env::temp_dir().join(format!(
+            "a2-ephyra-fake-sibling-{}-{}",
+            std::process::id(),
+            PTY_FILES[0].sha
+        ));
+        std::fs::create_dir_all(&fake).expect("fake sibling dir");
+        let probe_dst = fake.join(PTY_FILES[0].rel);
+        std::fs::create_dir_all(probe_dst.parent().expect("probe parent"))
+            .expect("probe parent dir");
+        std::fs::copy(pin.join(PTY_FILES[0].rel), &probe_dst).expect("probe copy");
+        // The candidate is eligible: its probe file hashes to the pin.
+        assert!(probe_ok(&fake, &PTY_FILES[0]), "fake candidate must satisfy the probe");
+        let forced = resolve_pinned_tree_forced(
+            &[fake.clone()],
+            "4d6c3552b18e3b4e5fc6bc1848f0cab656362e2b",
+            PTY_FILES,
+        )
+        .expect("forced resolve from git");
+        assert_ne!(forced, fake, "forced mode must bypass the candidate");
+        assert!(forced.starts_with(std::env::temp_dir()));
+        for f in PTY_FILES {
+            assert_eq!(sha256_file(&forced.join(f.rel)), f.sha, "{}", f.rel);
+        }
+    }
+
+    #[test]
+    fn forced_switch_parses_env() {
+        // Pure flag parsing; the process environment is not mutated
+        // (parallel tests must never race on `set_var`).
+        for (v, want) in [
+            ("1", true), ("true", true), ("TRUE", true), ("yes", true),
+            ("0", false), ("no", false), ("", false),
+        ] {
+            assert_eq!(parse_force_flag(v), want, "value {v:?}");
+        }
     }
 }

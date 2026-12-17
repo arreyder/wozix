@@ -1806,3 +1806,16 @@ manifests and compares them after stripping wall-clock fields and
   and `os/maux/netd/{dns_core,ipv4_core,vjhc}.h`), so the
   git-object fallback tree still compiles standalone after the
   `a2-1424` sibling worktree is pruned.
+
+## Harness hardening (A2-1453)
+
+`pin_tree` gains an env-gated forced git-object fallback:
+`A2_EPHYRA_FORCE_GIT_FALLBACK=1` (truthy `1`/`true`/`TRUE`/`yes`) makes
+`resolve_pinned_tree`/`resolve_with` bypass the env override, sibling
+worktrees and the repo root entirely and materialize strictly from the
+pinned git objects, so a slice whose pin list is incomplete fails loudly
+instead of silently reading an unpruned sibling checkout.
+`tests/pin_tree_forced_fallback_slice.rs` resolves every pinned slice
+(bench/ca/caf/hp/co/ps/rf/ct/ls/pt) this way and verifies all pins; the
+`pin_tree` unit tests cover explicit-force candidate bypass and the flag
+spellings. All 82 slices pass `campaign --smoke` with the switch on.

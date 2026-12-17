@@ -1,0 +1,41 @@
+//! A2-1453: forced git-object fallback closure guard. With
+//! `A2_EPHYRA_FORCE_GIT_FALLBACK=1`, every pinned ROCK slice must
+//! materialize its tree strictly from the git object store (no sibling
+//! worktree, no repo root) and verify every pinned file -- so a slice
+//! whose pin list is incomplete fails here instead of silently reading
+//! an unpruned checkout. This test sets the switch itself; the
+//! operational form is `A2_EPHYRA_FORCE_GIT_FALLBACK=1 cargo test`.
+
+use std::path::{Path, PathBuf};
+
+fn check(
+    name: &str,
+    tree: Result<PathBuf, String>,
+    pins: impl FnOnce(&Path) -> Vec<(&'static str, bool)>,
+) {
+    let tree = tree.unwrap_or_else(|e| panic!("{name}: forced fallback failed: {e}"));
+    assert!(
+        tree.starts_with(std::env::temp_dir()),
+        "{name}: forced fallback returned a checkout, not the git-object tree: {}",
+        tree.display()
+    );
+    for (pin, ok) in pins(&tree) {
+        assert!(ok, "{name}: pin {pin} failed on {}", tree.display());
+    }
+}
+
+#[test]
+fn forced_fallback_resolves_every_pinned_slice() {
+    std::env::set_var("A2_EPHYRA_FORCE_GIT_FALLBACK", "1");
+    use a2_ephyra_adapter as a2;
+    check("bench_cmd_audit_contract", a2::bench_cmd_audit_contract::bc_tree(), a2::bench_cmd_audit_contract::bc_pins);
+    check("cogs_aq_once_lease", a2::cogs_aq_once_lease::ca_tree(), a2::cogs_aq_once_lease::ca_pins);
+    check("cogs_async_fetch", a2::cogs_async_fetch::caf_tree(), a2::cogs_async_fetch::caf_pins);
+    check("cogs_hash_pkg_manifest", a2::cogs_hash_pkg_manifest::hp_tree(), a2::cogs_hash_pkg_manifest::hp_pins);
+    check("cogs_offload_callers", a2::cogs_offload_callers::co_tree(), a2::cogs_offload_callers::co_pins);
+    check("cogs_phasec_stepb_contract", a2::cogs_phasec_stepb_contract::ps_tree(), a2::cogs_phasec_stepb_contract::ps_pins);
+    check("cogs_resolve_fallthrough", a2::cogs_resolve_fallthrough::rf_tree(), a2::cogs_resolve_fallthrough::rf_pins);
+    check("cogs_timesync_rtc", a2::cogs_timesync_rtc::ct_tree(), a2::cogs_timesync_rtc::ct_pins);
+    check("ls_shellsort_readdir", a2::ls_shellsort_readdir::ls_tree(), a2::ls_shellsort_readdir::ls_pins);
+    check("pty_a2xterm_poll", a2::pty_a2xterm_poll::pt_tree(), a2::pty_a2xterm_poll::pt_pins);
+}
