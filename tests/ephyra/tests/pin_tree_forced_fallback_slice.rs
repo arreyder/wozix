@@ -34,6 +34,7 @@ fn forced_fallback_resolves_every_pinned_slice() {
     check("a2xterm_mock_x11_spans", a2::a2xterm_mock_x11_spans::xm_tree(), a2::a2xterm_mock_x11_spans::xm_pins);
     check("ansi_color_remote", a2::ansi_color_remote::anc_tree(), a2::ansi_color_remote::anc_pins);
     check("top_coproc_panel", a2::top_coproc_panel::tpc_tree(), a2::top_coproc_panel::tpc_pins);
+    check("wozix_ssh_bridge", a2::wozix_ssh_bridge::wsb_tree(), a2::wozix_ssh_bridge::wsb_pins);
     check("cogs_aq_once_lease", a2::cogs_aq_once_lease::ca_tree(), a2::cogs_aq_once_lease::ca_pins);
     check("cogs_async_fetch", a2::cogs_async_fetch::caf_tree(), a2::cogs_async_fetch::caf_pins);
     check("cogs_hash_pkg_manifest", a2::cogs_hash_pkg_manifest::hp_tree(), a2::cogs_hash_pkg_manifest::hp_pins);

@@ -18779,3 +18779,227 @@ fn mutate_tpc(c: &TpcCase, g: &mut Source) -> TpcCase {
 pub fn tpc_gen() -> impl ephyra::Gen<Value = TpcCase> {
     gen_tpc.with_shrink(shrink_tpc).with_mutate(mutate_tpc).boxed()
 }
+
+// ---- wozix_ssh_bridge slice (A2-1476, ROCK-88) ----
+
+/// Upper bound on inputs per `WsbCase` (witness bundle needs 61).
+pub const WSB_MAX_INPUTS: usize = 64;
+
+/// IP literals by index for kind 1 (shared driver/model table).
+pub const WSB_IPS: [&str; 16] = [
+    "127.0.0.1", "10.42.0.2", "172.16.0.5", "172.31.255.255",
+    "172.32.0.1", "203.0.113.1", "169.254.1.1", "8.8.8.8",
+    "1.1.1.1", "11.0.0.1", "172.15.0.1", "192.167.1.1",
+    "::1", "fe80::1", "fd00::1", "2606:4700:4700::1111",
+];
+
+/// Byte payloads by index for kind 6 (hex; shared driver/model table).
+pub const WSB_PAYLOADS: [&str; 8] = [
+    "61ff6662",       // a IAC WILL b (strip drops 3)
+    "61ffff62",       // a IAC IAC b (escaped 255)
+    "61fff06162",     // a IAC SB .. unterminated
+    "61fff06162fff062", // a IAC SB b IAC SE c
+    "610a62",         // a LF b (translate -> CR)
+    "610d0a62",       // a CR LF b (unchanged)
+    "0a0a",           // LF LF
+    "ff",             // lone IAC at end
+];
+
+/// One wozix_ssh_bridge scenario:
+///   kind 0 (auth gate): `p0` = mode (0 env unset, 1 file missing,
+///   2 password-only, 3 publickey+keyid, 4 bare `publickey`, 5 mixed);
+///   kind 1 (target guard): `p0` = index into `WSB_IPS`;
+///   kind 2 (NAWS): `p0` = cols, `p1` = rows (clamped to 0..=0xFFFF);
+///   kind 3 (session slot): `p0` = limit, `p1` = live-slot bitmask,
+///   `p2` = dead-slot bitmask (bits >= limit ignored);
+///   kind 4 (bridge() gates): `p0` = scenario (0 public target,
+///   1 auth env unset, 2 auth password file, 3 auth ok + dead port,
+///   4 cap full, 5 allow-public + dead port);
+///   kind 5 (JSON log): `p0` = event index (0 session_start,
+///   1 error, 2 naws, 3 session_end);
+///   kind 6 (byte transforms): `p0` = 0 strip_iac / 1 translate_lf,
+///   `p1` = index into `WSB_PAYLOADS`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WsbInput {
+    pub kind: u8,
+    pub p0: u32,
+    pub p1: u32,
+    pub p2: u32,
+    pub p3: u32,
+    pub p4: u32,
+    pub p5: u32,
+    pub p6: u32,
+    pub p7: u32,
+}
+
+impl WsbInput {
+    fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32, p4: u32, p5: u32, p6: u32, p7: u32) -> WsbInput {
+        WsbInput { kind, p0, p1, p2, p3, p4, p5, p6, p7 }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WsbCase {
+    pub inputs: Vec<WsbInput>,
+}
+
+impl WsbCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= WSB_MAX_INPUTS
+            && self.inputs.iter().all(|i| match i.kind {
+                0 => i.p0 <= 5 && i.p1 == 0 && i.p2 == 0 && i.p3 == 0 && i.p4 == 0 && i.p5 == 0 && i.p6 == 0 && i.p7 == 0,
+                1 => i.p0 <= 15 && i.p1 == 0 && i.p2 == 0 && i.p3 == 0 && i.p4 == 0 && i.p5 == 0 && i.p6 == 0 && i.p7 == 0,
+                2 => i.p0 <= 70000 && i.p1 <= 70000 && i.p2 == 0 && i.p3 == 0 && i.p4 == 0 && i.p5 == 0 && i.p6 == 0 && i.p7 == 0,
+                3 => i.p0 <= 4 && i.p1 <= 15 && i.p2 <= 15 && i.p1 & i.p2 == 0
+                    && i.p3 == 0 && i.p4 == 0 && i.p5 == 0 && i.p6 == 0 && i.p7 == 0,
+                4 => i.p0 <= 5 && i.p1 == 0 && i.p2 == 0 && i.p3 == 0 && i.p4 == 0 && i.p5 == 0 && i.p6 == 0 && i.p7 == 0,
+                5 => i.p0 <= 3 && i.p1 == 0 && i.p2 == 0 && i.p3 == 0 && i.p4 == 0 && i.p5 == 0 && i.p6 == 0 && i.p7 == 0,
+                6 => i.p0 <= 1 && i.p1 <= 7 && i.p2 == 0 && i.p3 == 0 && i.p4 == 0 && i.p5 == 0 && i.p6 == 0 && i.p7 == 0,
+                _ => false,
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64
+            + self.inputs.iter().map(|i| {
+                (i.kind as u64) + i.p0 as u64 + i.p1 as u64 + i.p2 as u64 + i.p3 as u64
+                    + i.p4 as u64 + i.p5 as u64 + i.p6 as u64 + i.p7 as u64
+            }).sum::<u64>()
+    }
+}
+
+/// One tripwire per `wozix_ssh_bridge::WSB_MUTATIONS` family.
+pub fn wsb_witness_inputs() -> Vec<WsbInput> {
+    let mut v: Vec<WsbInput> = Vec::new();
+    for m in 0..=5u32 {
+        v.push(WsbInput::new(0, m, 0, 0, 0, 0, 0, 0, 0));
+    }
+    for idx in 0..=15u32 {
+        v.push(WsbInput::new(1, idx, 0, 0, 0, 0, 0, 0, 0));
+    }
+    for (c, r) in [(80u32, 24u32), (0, 0), (65535, 65535), (70000, 1), (1, 70000), (256, 512)] {
+        v.push(WsbInput::new(2, c, r, 0, 0, 0, 0, 0, 0));
+    }
+    // Slots: empty, live head, dead head reclaim, full live, mixed, off.
+    for (lim, live, dead) in [
+        (2u32, 0u32, 0u32), (2, 1, 0), (2, 0, 1), (2, 3, 0),
+        (4, 0b0101, 0b0010), (0, 0, 0), (4, 0b1110, 0b0001),
+    ] {
+        v.push(WsbInput::new(3, lim, live, dead, 0, 0, 0, 0, 0));
+    }
+    for sc in 0..=5u32 {
+        v.push(WsbInput::new(4, sc, 0, 0, 0, 0, 0, 0, 0));
+    }
+    for ev in 0..=3u32 {
+        v.push(WsbInput::new(5, ev, 0, 0, 0, 0, 0, 0, 0));
+    }
+    for t in 0..=1u32 {
+        for idx in 0..=7u32 {
+            v.push(WsbInput::new(6, t, idx, 0, 0, 0, 0, 0, 0));
+        }
+    }
+    v
+}
+
+fn wsb_input(g: &mut Source) -> WsbInput {
+    match g.int(0u32..7) {
+        0 => WsbInput::new(0, g.int(0u32..6), 0, 0, 0, 0, 0, 0, 0),
+        1 => WsbInput::new(1, g.int(0u32..16), 0, 0, 0, 0, 0, 0, 0),
+        2 => WsbInput::new(2, g.int(0u32..70001), g.int(0u32..70001), 0, 0, 0, 0, 0, 0),
+        3 => {
+            let live = g.int(0u32..16);
+            let dead = g.int(0u32..16) & !live;
+            WsbInput::new(3, g.int(0u32..5), live, dead, 0, 0, 0, 0, 0)
+        }
+        4 => WsbInput::new(4, g.int(0u32..6), 0, 0, 0, 0, 0, 0, 0),
+        5 => WsbInput::new(5, g.int(0u32..4), 0, 0, 0, 0, 0, 0, 0),
+        _ => WsbInput::new(6, g.int(0u32..2), g.int(0u32..8), 0, 0, 0, 0, 0, 0),
+    }
+}
+
+fn gen_wsb(g: &mut Source) -> WsbCase {
+    let mut inputs: Vec<WsbInput> = Vec::new();
+    match g.int(0u32..5) {
+        0 => inputs = wsb_witness_inputs(),
+        1 => {
+            for sc in 0..=5u32 {
+                inputs.push(WsbInput::new(4, sc, 0, 0, 0, 0, 0, 0, 0));
+            }
+        }
+        2 => {
+            let n = g.int(2usize..=WSB_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(wsb_input(g));
+            }
+        }
+        3 => {
+            inputs = vec![wsb_input(g), wsb_input(g)];
+        }
+        _ => {
+            let n = g.int(1usize..=WSB_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(wsb_input(g));
+            }
+        }
+    }
+    inputs.truncate(WSB_MAX_INPUTS);
+    WsbCase { inputs }
+}
+
+fn shrink_wsb(c: &WsbCase, visitor: &mut dyn FnMut(WsbCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: WsbCase, visitor: &mut dyn FnMut(WsbCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(WsbCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        for field in 0..4usize {
+            let old = match field {
+                0 => c.inputs[i].p0,
+                1 => c.inputs[i].p1,
+                2 => c.inputs[i].p2,
+                _ => c.inputs[i].p3,
+            };
+            if old == 0 {
+                continue;
+            }
+            let mut cand = c.clone();
+            match field {
+                0 => cand.inputs[i].p0 = 0,
+                1 => cand.inputs[i].p1 = 0,
+                2 => cand.inputs[i].p2 = 0,
+                _ => cand.inputs[i].p3 = 0,
+            }
+            if !cand.in_support() {
+                continue;
+            }
+            try_visit(cand, visitor)?;
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_wsb(c: &WsbCase, g: &mut Source) -> WsbCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = wsb_input(g);
+    } else if m.inputs.len() < WSB_MAX_INPUTS {
+        m.inputs.push(wsb_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the wozix_ssh_bridge slice, shrinker/mutator attached.
+pub fn wsb_gen() -> impl ephyra::Gen<Value = WsbCase> {
+    gen_wsb.with_shrink(shrink_wsb).with_mutate(mutate_wsb).boxed()
+}

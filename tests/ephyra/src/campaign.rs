@@ -69,6 +69,7 @@ use crate::case::{
     XmCase, xm_gen,
     AncCase, anc_gen,
     TpcCase, tpc_gen,
+    WsbCase, wsb_gen,
     LhiCase, LhiInput, lhi_gen,
     CdfCase, cdf_gen,
     MrrCase, mrr_gen,
@@ -1988,6 +1989,7 @@ find_arms! {
     "a2xterm_mock_x11_spans" => xm_gen(), XmCase, crate::a2xterm_mock_x11_spans::run_xm_clean;
     "ansi_color_remote" => anc_gen(), AncCase, crate::ansi_color_remote::run_anc_clean;
     "top_coproc_panel" => tpc_gen(), TpcCase, crate::top_coproc_panel::run_tpc_clean;
+    "wozix_ssh_bridge" => wsb_gen(), WsbCase, crate::wozix_ssh_bridge::run_wsb_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4746,7 +4748,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 87] = [
+const SLICES: [(&str, SliceFn); 88] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4834,6 +4836,7 @@ const SLICES: [(&str, SliceFn); 87] = [
     ("a2xterm_mock_x11_spans", run_xm_slice),
     ("ansi_color_remote", run_anc_slice),
     ("top_coproc_panel", run_tpc_slice),
+    ("wozix_ssh_bridge", run_wsb_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -7376,6 +7379,73 @@ fn run_tpc_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("top_coproc_panel", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_wsb_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<WsbCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_wozix_ssh_bridge", seed, budget), wsb_gen(), |case: WsbCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind {
+                    0 => "ssh_auth_gate".into(),
+                    1 => "private_target_guard".into(),
+                    2 => "naws_framing".into(),
+                    3 => "session_slot_cap".into(),
+                    4 => "bridge_gates".into(),
+                    5 => "json_audit_log".into(),
+                    _ => "byte_transforms".into(),
+                });
+                if inp.kind == 4 && inp.p0 == 0 {
+                    a.coverage.insert("public_target_refused".into());
+                }
+                if inp.kind == 3 && inp.p0 > 0 && inp.p2 != 0 {
+                    a.coverage.insert("stale_slot_reclaim".into());
+                }
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::wozix_ssh_bridge::run_wsb_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::wozix_ssh_bridge::wsb_witness_case());
+    let modes = crate::wozix_ssh_bridge::WSB_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::wozix_ssh_bridge::run_wsb(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::wozix_ssh_bridge::run_wsb(c, crate::wozix_ssh_bridge::WsbMut::Clean),
+            crate::wozix_ssh_bridge::run_wsb(c, crate::wozix_ssh_bridge::WsbMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("wozix_ssh_bridge", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 fn run_pt_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
