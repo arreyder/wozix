@@ -143,6 +143,10 @@ DOAS
 cat >"$W/etc/rc.conf" <<'RC'
 DEFAULT_RUNLEVEL=2
 VIDMODE=
+# A2-1494: CRT auto-blank after this many idle seconds at the local
+# console prompt (0 disables; invalid -> 300).  Read by the /bin/msh
+# wrapper; $CRTBLANK_TIMEOUT overrides it.
+CRTBLANK_TIMEOUT=300
 ENABLE_DMESG=NO
 # A2-1361: set the wall clock from the A2CoGS card's NTP time at boot.
 # The probe is read-only and a missing card is a fast, clean no-op.
