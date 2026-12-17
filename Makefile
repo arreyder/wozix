@@ -496,6 +496,13 @@ $(BIN)/maux-llvm/%.bin: apps/maux/%.c $(MAUX_APP_HDRS) $(MAUX_NETD_HDRS) $(MAUX_
 cogsbench: $(BIN)/maux-llvm/cogsbench.bin ## A2CoGS throughput benchmark (A2-1362)
 	@n=$$(stat -c%s $<); printf 'cogsbench %6d B   $$BE00 margin %6d B\n' $$n $$((0xBE00-(0x0800+n)))
 
+# A2-1390 Phase C: HTTPS fetch through the owned async CoGS service
+# (apps/maux/cogsfetch_core.h is driven on the host by
+# apps/maux/cogsfetch_host_test.c and scripts/test-cogsfetch.py).
+.PHONY: cogsfetch
+cogsfetch: $(BIN)/maux-llvm/cogsfetch.bin ## HTTPS fetch via the owned CoGS async service (A2-1390)
+	@n=$$(stat -c%s $<); printf 'cogsfetch %6d B   $$BE00 margin %6d B\n' $$n $$((0xBE00-(0x0800+n)))
+
 # N19 concurrent-writer pipe atomicity guest test: built by BOTH toolchains so
 # a kernel PIPE_BUF change is exercised from the cc65 and LLVM-MOS SDKs.
 .PHONY: cpipeatom

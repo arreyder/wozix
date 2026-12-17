@@ -178,3 +178,32 @@ void cogs_aq_close(struct cogs_aq *aq)
     aq->state = COGS_AQ_CLOSED;
     clear_session(aq);
 }
+
+/* A2-1390 Phase C: HASH ($30) one-shot framing (see cogs.h). */
+
+int cogs_aq_hash_build(const unsigned char *data, unsigned len,
+                       unsigned char *buf, unsigned cap)
+{
+    if (len > COGS_HASH_MAX || cap < 3u + len || (len && !data) || !buf)
+        return -1;
+    buf[0] = 0;                                 /* 0: SHA-256 */
+    buf[1] = (unsigned char)len;
+    buf[2] = (unsigned char)(len >> 8);
+    if (len)
+        memcpy(buf + 3, data, len);
+    return (int)(3u + len);
+}
+
+int cogs_aq_hash_digest(const unsigned char *p, unsigned len,
+                        unsigned char *out)
+{
+    if (!p || !out || len < COGS_HASH_DIGEST)
+        return -1;
+    memcpy(out, p, COGS_HASH_DIGEST);
+    return 0;
+}
+
+int cogs_aq_hash_worthwhile(int hw_has_cogs, unsigned len)
+{
+    return hw_has_cogs && len <= COGS_HASH_MAX;
+}

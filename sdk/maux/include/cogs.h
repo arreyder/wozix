@@ -43,8 +43,13 @@
 /* A whole frame on the wire: opcode, LEN_LO, LEN_HI, payload. 2,048 host-to-
  * card payload bytes is the FIFO limit the driver documents; the service
  * buffers one frame, so a caller with a bigger payload streams it in pieces
- * (that is the caller's protocol decision, not this service's). */
-#define COGS_AQ_FRAME_MAX 256
+ * (that is the caller's protocol decision, not this service's).
+ *
+ * A2-1390 (Phase C): the cap is one full card DATA event (sock byte + 1,024
+ * body bytes) with headroom, because HTTP DATA and JSON_GET chunks are the
+ * Phase C callers' payloads and a 256-byte cap silently ate the rest of
+ * every such frame in the transport. Callers keep their struct static. */
+#define COGS_AQ_FRAME_MAX 1040
 
 /* Session states. CLOSED is the only state a zeroed struct may be used in;
  * everything else is owned by the service. */
@@ -114,5 +119,33 @@ void cogs_aq_close(struct cogs_aq *aq);
 
 /* The payload of the last event read (ev->len bytes). */
 #define cogs_aq_payload(aq) ((const unsigned char *)(aq)->buf)
+
+/* ---- HASH ($30, reply $B0) one-shot helpers (A2-1390 Phase C) ----
+ *
+ * The card's HASH is one-shot over a single frame (data_len must equal the
+ * remaining payload, at most 2,045 bytes here), unlike a streaming 65C02
+ * SHA-256. Callers therefore offer the card only inputs that already fit
+ * one frame and keep the software path for everything else, busy card
+ * included. These helpers are pure framing (cogs_async.c); the caller owns
+ * the session (cogs_aq_submit/poll) and the fallback decision. */
+#define COGS_HASH_OP        0x30
+#define COGS_HASH_REPLY     0xB0
+#define COGS_HASH_MAX       2045u   /* payload: algo + len16 + data <= 2048 */
+#define COGS_HASH_DIGEST    32
+
+/* Build a HASH request payload: algo 0 (SHA-256), data_len LE16, data.
+ * Returns the payload length, or -1 when the data or buffer is too large. */
+int cogs_aq_hash_build(const unsigned char *data, unsigned len,
+                       unsigned char *buf, unsigned cap);
+
+/* Copy a $B0 reply payload (the 32-byte digest) into out. 0, or -1 when the
+ * reply is short. */
+int cogs_aq_hash_digest(const unsigned char *p, unsigned len,
+                        unsigned char *out);
+
+/* Fallback decision, pure: the card path is worthwhile only when the
+ * SYS_KSTAT op-3 map proves a CoGS (hw_has_cogs != 0) and the whole input
+ * fits one HASH frame. Anything else is the 65C02 software SHA-256. */
+int cogs_aq_hash_worthwhile(int hw_has_cogs, unsigned len);
 
 #endif
