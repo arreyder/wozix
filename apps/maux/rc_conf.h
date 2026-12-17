@@ -61,6 +61,7 @@ struct rc_conf {
     int  enable_dmesg;              /* 0/1 (resolved: explicit or preset) */
     int  enable_timesync;           /* 0/1 */
     char timesync_host[RC_HOST_MAX];
+    int  timesync_cogs;             /* 0/1: prefer the A2CoGS card (A2-1361) */
     int  enable_inetd;              /* 0/1 */
     int  enable_crond;              /* 0/1, default off (A2-665) */
     int  enable_netd;               /* 0/1, default off (A2-687) */
@@ -220,6 +221,7 @@ static void rc_conf_defaults(struct rc_conf *c)
     strcpy(c->getty_args, "9600 8n1");
     c->default_runlevel = RC_DEFAULT_RUNLEVEL;
     c->timesync_host[0] = '\0';
+    c->timesync_cogs = 0;
     c->syslog_host[0] = '\0';
     c->fsck_on_dirty = 0;
     c->fsck_auto_repair = 0;
@@ -382,6 +384,11 @@ static int rc_conf_parse(const char *text, struct rc_conf *c)
             if (strlen(val) >= sizeof c->timesync_host)
                 return -1;
             strcpy(c->timesync_host, val);
+        } else if (rc_ieq(key, "TIMESYNC_COGS")) {
+            int b = rc_bool(val);
+            if (b < 0)
+                return -1;
+            c->timesync_cogs = b;
         } else if (rc_ieq(key, "SYSLOG_HOST")) {
             if (strlen(val) >= sizeof c->syslog_host)
                 return -1;

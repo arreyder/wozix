@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 #include "lanfmt.h"
+#include "cogs_time.h"
 
 static int checks, fails;
 
@@ -39,6 +40,117 @@ static int fmt_is(unsigned long secs, int from1900, const char *want)
     if (lan_format_unix(secs, from1900, out, sizeof out) != 0)
         return 0;
     return strcmp(out, want) == 0;
+}
+
+/* A2-1361: A2CoGS TIME ($05)/LOCALTIME ($0F)/PREFS ($06) reply parsing.
+ * Builds raw frames and checks the epoch conversion, the validity gates,
+ * truncated/oversize/malformed frames and the clean no-clock fallback. */
+static unsigned cogs_test_frame(unsigned char *out, unsigned char op,
+                                const unsigned char *p, unsigned n)
+{
+    unsigned i;
+    out[0] = op;
+    out[1] = (unsigned char)n;
+    out[2] = (unsigned char)(n >> 8);
+    for (i = 0; i < n; ++i)
+        out[i + 3] = p[i];
+    return 3u + n;
+}
+
+static void cogs_time_checks(void)
+{
+    unsigned long u;
+    int tz;
+    unsigned char f[64];
+
+    /* TIME ($85): 4-byte LE Unix UTC, leap-day KATs (2024 and 2000). */
+    {
+        static const unsigned char leap2024[] = {0x00, 0xC9, 0xDF, 0x65};
+        static const unsigned char leap2000[] = {0xC0, 0xB4, 0xBB, 0x38};
+        check(cogs_time_payload(leap2024, 4, &u) == 0 && u == 1709164800UL &&
+                  fmt_is(u, 0, "2024-02-29 00:00:00 UTC"), "CoGS TIME 2024-02-29 (leap)");
+        check(cogs_time_payload(leap2000, 4, &u) == 0 && u == 951825600UL &&
+                  fmt_is(u, 0, "2000-02-29 12:00:00 UTC"), "CoGS TIME 2000-02-29 (century leap)");
+    }
+    {
+        static const unsigned char zero[] = {0, 0, 0, 0};
+        static const unsigned char max[] = {0x00, 0x57, 0x86, 0xF4}; /* 2100-01-01 */
+        static const unsigned char over[] = {0x80, 0xA8, 0x87, 0xF4}; /* 2100-01-02 */
+        check(cogs_time_payload(zero, 4, &u) != 0, "CoGS TIME zero (no NTP) rejected");
+        check(cogs_time_payload(zero, 3, &u) != 0, "CoGS TIME truncated rejected");
+        check(cogs_time_payload(max, 4, &u) == 0 && u == COGS_UNIX_MAX,
+              "CoGS TIME upper bound accepted");
+        check(cogs_time_payload(over, 4, &u) != 0, "CoGS TIME past bound rejected");
+    }
+
+    /* PREFS ($86): signed minutes at reply payload 3..4. */
+    {
+        static const unsigned char west[] = {0, 4, 1, 0xD4, 0xFE}; /* -300 */
+        static const unsigned char east[] = {0, 4, 1, 0x4A, 0x01}; /* +330 */
+        static const unsigned char failed[] = {7, 4, 1, 0xD4, 0xFE};
+        check(cogs_prefs_tz(west, 5, &tz) == 0 && tz == -300, "CoGS PREFS tz -300 min");
+        check(cogs_prefs_tz(east, 5, &tz) == 0 && tz == 330, "CoGS PREFS tz +330 min");
+        check(cogs_prefs_tz(failed, 5, &tz) != 0, "CoGS PREFS non-zero result rejected");
+        check(cogs_prefs_tz(west, 4, &tz) != 0, "CoGS PREFS truncated rejected");
+    }
+
+    /* LOCALTIME ($8F): valid,auto,secs1904; UTC = local - tz offset. */
+    {
+        static const unsigned char west[] = {1, 1, 0x30, 0x33, 0x05, 0xE2};
+        unsigned long local = 1709164800UL + COGS_EPOCH_1904 + 330UL * 60UL;
+        unsigned char e[6];
+        static const unsigned char invalid[] = {0, 1, 0x30, 0x33, 0x05, 0xE2};
+        static const unsigned char short5[] = {1, 1, 0x30, 0x33, 0x05};
+        static const unsigned char pre[] = {1, 1, 0, 0, 0, 0};
+        e[0] = 1; e[1] = 1;
+        e[2] = (unsigned char)local; e[3] = (unsigned char)(local >> 8);
+        e[4] = (unsigned char)(local >> 16); e[5] = (unsigned char)(local >> 24);
+        check(cogs_localtime_payload(west, 6, -300, &u) == 0 && u == 1709164800UL &&
+                  fmt_is(u, 0, "2024-02-29 00:00:00 UTC"), "CoGS LOCALTIME tz -300 -> UTC");
+        check(cogs_localtime_payload(e, 6, 330, &u) == 0 && u == 1709164800UL,
+              "CoGS LOCALTIME tz +330 -> UTC");
+        check(cogs_localtime_payload(invalid, 6, 0, &u) != 0, "CoGS LOCALTIME valid=0 rejected");
+        check(cogs_localtime_payload(short5, 5, 0, &u) != 0, "CoGS LOCALTIME truncated rejected");
+        check(cogs_localtime_payload(pre, 6, 0, &u) != 0, "CoGS LOCALTIME pre-1904 rejected");
+    }
+
+    /* Source selection: TIME first, LOCALTIME fallback, clean no-clock. */
+    {
+        static const unsigned char timepay[] = {0x00, 0xC9, 0xDF, 0x65};
+        static const unsigned char localpay[] = {1, 1, 0x30, 0x33, 0x05, 0xE2};
+        static const unsigned char zero[] = {0, 0, 0, 0};
+        check(cogs_choose_time(timepay, 4, localpay, 6, -300, &u) == 0 && u == 1709164800UL,
+              "CoGS prefers TIME over LOCALTIME");
+        check(cogs_choose_time(zero, 4, localpay, 6, -300, &u) == 0 && u == 1709164800UL,
+              "CoGS falls back to LOCALTIME when TIME is zero");
+        check(cogs_choose_time(0, 0, 0, 0, 0, &u) != 0, "CoGS absent/zero is a clean no-clock");
+    }
+
+    /* Frame scanner: an event ahead of the reply, truncation, oversize. */
+    {
+        static const unsigned char event[] = {0xAA, 0xBB};
+        static const unsigned char timepay[] = {0x00, 0xC9, 0xDF, 0x65};
+        unsigned n, pos = 0, plen, poff;
+        unsigned char op;
+        n = cogs_test_frame(f, 0x97, event, 2);
+        n += cogs_test_frame(f + n, 0x85, timepay, 4);
+        check(cogs_frame_at(f, n, &pos, &op, &plen, &poff) == 0 && op == 0x97 && plen == 2,
+              "CoGS frame scan skips an event");
+        check(cogs_frame_at(f, n, &pos, &op, &plen, &poff) == 0 && op == 0x85 && plen == 4 &&
+                  cogs_time_payload(f + poff, plen, &u) == 0 && u == 1709164800UL,
+              "CoGS frame scan reaches the TIME reply");
+        check(cogs_frame_at(f, n, &pos, &op, &plen, &poff) == 1, "CoGS frame scan at end asks for more");
+        {
+            unsigned char g[16];
+            unsigned gn = cogs_test_frame(g, 0x85, timepay, 4);
+            pos = 0;
+            check(cogs_frame_at(g, gn - 1, &pos, &op, &plen, &poff) == 1,
+                  "CoGS truncated frame detected");
+        }
+        f[0] = 0x85; f[1] = 0x01; f[2] = 0x08;          /* LEN = 0x0801 > 2048 */
+        pos = 0;
+        check(cogs_frame_at(f, 7, &pos, &op, &plen, &poff) == -1, "CoGS oversize LEN is malformed");
+    }
 }
 
 /* Fork a one-shot HTTP server that sends resp in two chunks; connect, read,
@@ -336,6 +448,8 @@ int main(void)
         got[n] = '\0';
         check(strcmp(got, "NEW") == 0, "overwritten output holds the new body");
     }
+
+    cogs_time_checks();
 
     printf("lan_utils_host_test: %d checks, %d failed\n", checks, fails);
     return fails != 0;

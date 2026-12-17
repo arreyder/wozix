@@ -236,15 +236,23 @@ static int build_argv(const struct rc_service *s, const struct rc_conf *c,
 #endif
     if (ac != 0)
         return ac;
-    if (maxa < 4)
+    if (maxa < 5)
         return 0;
     av[ac++] = (char *)s->path;
     if (strcmp(s->name, "vidmode") == 0) {
         av[ac++] = (char *)"vidmode";
         av[ac++] = (char *)c->vidmode;
     } else if (strcmp(s->name, "timesync") == 0) {
-        av[ac++] = (char *)"timesync";
-        av[ac++] = c->timesync_host[0] ? (char *)c->timesync_host : (char *)"127.0.0.1:37";
+        /* A2-1361: timesync parses its flags and an optional host; the
+         * service-name marker the other one-shots get as argv[1] would be
+         * read as the host, so it is not passed. Set the clock (-s) and
+         * prefer the A2CoGS card when TIMESYNC_COGS=YES, falling back to
+         * TIMESYNC_HOST when one is configured. */
+        if (c->timesync_cogs)
+            av[ac++] = (char *)"--cogs";
+        av[ac++] = (char *)"-s";
+        if (c->timesync_host[0])
+            av[ac++] = (char *)c->timesync_host;
     } else if (strcmp(s->name, "httpd") == 0) {
         /* httpd takes flags only (a bare name is a usage error);
          * port 80 is the server-level default. */
@@ -326,9 +334,9 @@ static int do_start(const struct rc_service *s, const struct rc_conf *c, int qui
          * hidden (A2-601 silent-"ran" finding). */
         char *av[20];
         int st;
-        if (strcmp(s->name, "timesync") == 0 && !c->timesync_host[0]) {
+        if (strcmp(s->name, "timesync") == 0 && !c->timesync_host[0] && !c->timesync_cogs) {
             if (!quiet)
-                printf("timesync: no TIMESYNC_HOST configured, skipped\n");
+                printf("timesync: no time source configured, skipped\n");
             return 0;
         }
         if (build_argv(s, c, av, 20) <= 0) {

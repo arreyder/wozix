@@ -111,7 +111,10 @@ cat >"$W/etc/rc.conf" <<'RC'
 DEFAULT_RUNLEVEL=2
 VIDMODE=
 ENABLE_DMESG=NO
-ENABLE_TIMESYNC=NO
+# A2-1361: set the wall clock from the A2CoGS card's NTP time at boot.
+# The probe is read-only and a missing card is a fast, clean no-op.
+ENABLE_TIMESYNC=YES
+TIMESYNC_COGS=YES
 TIMESYNC_HOST=
 # A2-1246: AUTO keeps the level-2 preset and starts inetd at boot when
 # the machine has >= 8 probed banks AND a socket chip (Uthernet II), so a

@@ -617,7 +617,11 @@ st, sc = run(disk, '--save', saved, '--ssc', ssc, *(on_items([
     ('+90000000', 'ps >/var/log/p3'),
     ('+50000000', 'ps >/var/log/p4'),
     ('+12000000', 'ps >/var/log/p5; echo ZZ""DONE')]) + [
-    '--ssc-in', '+83000000', '\\r',
+    # A2-1361: enabling CoGS time sync in /etc/rc runs one more boot step,
+    # moving the prompt ~3.2M cycles later than the +83M this was calibrated
+    # to. The first serial byte is anchored to the shifted prompt; the later
+    # serial events are relative to it.
+    '--ssc-in', '+86200000', '\\r',
     '--ssc-in', '+30000000', 'sleep 3000\\r',
     '--ssc-in', '+70000000', '\\x03',
     '--ssc-in', '+15000000', 'echo SER""OK; sleep 3002 &\\r',

@@ -702,14 +702,21 @@ int main(int argc, char *argv[])
     rc_conf_defaults(&c);
     check(strcmp(c.vidmode, "80") == 0 && c.enable_dmesg == 1 &&
               c.enable_timesync == 0 && c.enable_inetd == 0 && c.enable_crond == 0 &&
-              c.timesync_host[0] == '\0' && c.syslog_host[0] == '\0', "defaults");
+              c.timesync_host[0] == '\0' && c.timesync_cogs == 0 &&
+              c.syslog_host[0] == '\0', "defaults");
 
     /* comments / quotes / whitespace / unknown key */
     check(rc_conf_parse("# c\n\n  VIDMODE = 40  # inline\nENABLE_TIMESYNC=yes\n"
                         "ENABLE_INETD=\"YES\"\nTIMESYNC_HOST='127.0.0.1:37'\n"
-                        "UNKNOWN=x\n", &c) == 0, "parse returns 0");
+                        "TIMESYNC_COGS=YES\nUNKNOWN=x\n", &c) == 0, "parse returns 0");
     check(strcmp(c.vidmode, "40") == 0, "VIDMODE=40 (trimmed)");
     check(c.enable_timesync == 1, "ENABLE_TIMESYNC=yes");
+    check(c.timesync_cogs == 1, "TIMESYNC_COGS=YES (A2-1361)");
+    {
+        struct rc_conf c3;
+        check(rc_conf_parse("TIMESYNC_COGS=maybe\n", &c3) != 0,
+              "TIMESYNC_COGS rejects a non-bool");
+    }
     check(c.enable_inetd == 1, "ENABLE_INETD=\"YES\" (double quotes stripped)");
     {
         /* separate struct: rc_conf_parse resets to defaults first, so this
