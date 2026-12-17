@@ -272,8 +272,13 @@ class Mock:
                         self.row_indices[:self.texts])
                     if a.type0:
                         self.send_events(conn, a.type0)
-                elif len(self.typed) == 1 and a.expect in text and \
-                        "marker_injected" not in self.checks:
+                elif len(self.typed) == 1 and \
+                        "marker_injected" not in self.checks and \
+                        a.expect in "".join(self.screen.get(y // a.cell_h, [])):
+                    # A2-1428: the current client draws the changed span of
+                    # a row one cell at a time, so the answer only reads as
+                    # the assembled line (see row()).  A single op's text can
+                    # never carry the whole marker.
                     self.checks["marker_injected"] = True
                     self.bursts.append(self.burst_rows)
                     self.burst_rows = 0
