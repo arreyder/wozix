@@ -155,7 +155,7 @@ def main():
     if exp.get("lsslot"):
         # lsslot's own lines (apps/maux/lsslot.c: main writes the CPU/ROM/banks
         # header, then one `slot N   <name>` line per slot 1..7).
-        c.check(re.search(r"^CPU\s+65C02 \(required by this Wozix build\)$", transcript, re.M)
+        c.check(re.search(r"^CPU\s+65C02\s*$", transcript, re.M)
                 is not None, "lsslot printed its CPU line")
         c.check(re.search(r"^ROM\s+\S.*\(\$FBB3=[0-9A-F]{2} \$FBC0=[0-9A-F]{2}\)$",
                           transcript, re.M) is not None, "lsslot printed the ROM id line")

@@ -643,6 +643,39 @@ static void test_launch(void)
         unsetenv("SERVICE_TEST_BIN_GETTY");
     }
 
+    /* A2-1385: BOOT_VERBOSE=YES writes the /var/run marker /etc/rc checks;
+     * BOOT_VERBOSE=NO leaves it alone. Level 1 (VIDMODE= empty) starts no
+     * daemon, so the marker is the only side effect. */
+    {
+        char *vboot[] = { "service", "-f", "RC", "-p", PDIR, "-b", "CMD", "boot", 0 };
+        char cmdpath[192], marker[192];
+        snprintf(cmdpath, sizeof cmdpath, "%s/cmdline", TDIR);
+        snprintf(marker, sizeof marker, "%s/boot.verbose", TDIR);
+        vboot[2] = rcc;
+        vboot[6] = cmdpath;
+        setenv("SERVICE_TEST_MARKER", marker, 1);
+        twrite("/rc", "VIDMODE=\nDEFAULT_RUNLEVEL=1\nENABLE_TIMESYNC=NO\nBOOT_VERBOSE=YES\n");
+        twrite("/cmdline", "quiet\n");
+        unlink(marker);
+        r = run_svc(vboot, "/o.txt", "/e.txt");
+        {
+            int mfd = open(marker, O_RDONLY);
+            check(r == 0 && mfd >= 0, "BOOT_VERBOSE=YES writes the verbose marker");
+            if (mfd >= 0)
+                close(mfd);
+        }
+        unlink(marker);
+        twrite("/rc", "VIDMODE=\nDEFAULT_RUNLEVEL=1\nENABLE_TIMESYNC=NO\nBOOT_VERBOSE=NO\n");
+        r = run_svc(vboot, "/o.txt", "/e.txt");
+        {
+            int mfd = open(marker, O_RDONLY);
+            check(r == 0 && mfd < 0, "BOOT_VERBOSE=NO writes no marker");
+            if (mfd >= 0)
+                close(mfd);
+        }
+        unsetenv("SERVICE_TEST_MARKER");
+    }
+
     /* A2-611: the suite stops and reaps every daemon it started, and the
      * process count is back where it began on the success and the failure
      * path alike (atexit covers an early return). */
@@ -775,6 +808,13 @@ int main(int argc, char *argv[])
     check(rc_conf_parse("", &c) == 0 && c.enable_getty == 1 && c.getty_auto == 1 &&
               c.exp_getty == -1 && strcmp(c.getty_args, "9600 8n1") == 0,
           "getty defaults: AUTO candidate, 9600 8n1");
+    /* A2-1385 verbose boot flag */
+    check(rc_conf_parse("", &c) == 0 && c.boot_verbose == 0,
+          "BOOT_VERBOSE defaults off (terse boot)");
+    check(rc_conf_parse("BOOT_VERBOSE=YES\n", &c) == 0 && c.boot_verbose == 1,
+          "BOOT_VERBOSE=YES enabled");
+    check(rc_conf_parse("BOOT_VERBOSE=maybe\n", &c) != 0,
+          "BOOT_VERBOSE=maybe rejected");
     check(rc_conf_parse("ENABLE_GETTY=AUTO\n", &c) == 0 && c.enable_getty == 1 &&
               c.getty_auto == 1 && c.exp_getty == -1, "ENABLE_GETTY=AUTO");
     check(rc_conf_parse("enable_getty=yes\n", &c) == 0 && c.enable_getty == 1 &&

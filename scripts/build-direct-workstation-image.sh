@@ -126,6 +126,10 @@ ENABLE_NETD=NO
 ENABLE_GETTY=AUTO
 GETTY_ARGS="9600 8n1"
 SYSLOG_HOST=
+# A2-1385: YES makes service(1) write /var/run/boot.verbose at boot, so
+# /etc/rc sources /etc/rc.verbose (console and /var/log/boot.log); NO is
+# the terse default.
+BOOT_VERBOSE=NO
 # P6.8: boot-time dirty-superblock policy (0 kernel bytes). The kernel
 # already warns when "/" was not unmounted cleanly at mount; FSCK_ON_DIRTY=YES
 # adds an /etc/rc check of FSCK_IMAGE (read-only, or fsck -p when
@@ -137,6 +141,9 @@ RC
 cat >"$W/etc/rc" <<'RC'
 # /etc/rc -- direct boot (A2-882). The kernel has reported the hardware; this
 # reports what is started, to the screen and to /var/log/dmesg.
+# A2-1385: BOOT_VERBOSE=YES in /etc/rc.conf makes service(1) write
+# /var/run/boot.verbose; the extra bring-up pass then comes from
+# /etc/rc.verbose, so a terse boot keeps this script's size and timing.
 ok() { echo "[ OK ] $*"; echo "[ OK ] $*" >>/var/log/dmesg; }
 warn() { echo "[WARN] $*"; echo "[WARN] $*" >>/var/log/dmesg; }
 fail() { echo "[FAIL] $*"; echo "[FAIL] $*" >>/var/log/dmesg; }
@@ -158,8 +165,36 @@ service fsck || warn "dirty volume: run fsck -p (or set FSCK_AUTO_REPAIR=YES)"
 # nothing to start.
 chime
 if service boot; then ok "Services (/etc/rc.conf)"; else fail "Services"; fi
+# A2-1385: the verbose pass (runlevel, daemons/PIDs, routes, drivers) is a
+# separate sourced file: only a verbose boot loads it.
+if [ -r /var/run/boot.verbose ]; then . /etc/rc.verbose; fi
 motd
 RC
+cat >"$W/etc/rc.verbose" <<'RCV'
+# /etc/rc.verbose -- A2-1385: the BOOT_VERBOSE=YES bring-up pass, sourced by
+# /etc/rc when /var/run/boot.verbose exists (written by `service boot`).
+# lg() prints one line to the console/dmesg through ok() and appends it to
+# /var/log/boot.log; the raw tables (routes, drivers) are mirrored too. Every
+# line is under 78 columns.
+cat /var/log/dmesg >/var/log/boot.log
+lg() { l="$1"; ok "$l"; echo "[ OK ] $l" >>/var/log/boot.log; }
+r=$(service runlevel)
+lg "$r"
+for s in inetd crond netd getty httpd gopherd; do
+    p=""
+    if [ -r /tmp/$s.pid ]; then read p < /tmp/$s.pid; fi
+    if [ -n "$p" ]; then lg "$s pid $p"; else lg "$s off"; fi
+done
+lg "Routes (/etc/route.conf)"
+route show
+route show >>/var/log/boot.log
+lg "Drivers (/var/log/dmesg)"
+rgrep -E '^\[ OK \] Driver' /var/log/dmesg
+rgrep -E '^\[ OK \] Driver' /var/log/dmesg >>/var/log/boot.log
+if rgrep -q 'TIMESYNC_COGS=YES' /etc/rc.conf 2>/dev/null; then
+    lg "timesync: CoGS NTP"
+fi
+RCV
 cat >"$W/etc/motd" <<'MOTD'
 
 Wozix on Minix v2, booted directly: no ProDOS.

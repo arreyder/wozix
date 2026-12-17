@@ -24,7 +24,12 @@
 #define PD_MAXFD 8
 #define PD_PATH_MAX 64          /* ProDOS pathname length */
 
-#define PD_MOUNT 0xF0           /* private: parms = u32 device blocks */
+#define PD_MOUNT 0xF0           /* private: parms = 6 bytes (u24 device blocks,
+                                 * +4 the $54 VFS bank, +5 the $53 tmpfs
+                                 * bank or $FF); on a successful mount
+                                 * parms+6..10 get the boot log facts --
+                                 * inodes u16 LE, VFS bank, tmpfs bank and
+                                 * the clean flag (A2-1385) */
 /* private: the kernel's SETATTR syscall (octal chmod, chown): parms = count 6,
  * path, mask (1 mode, 2 uid, 4 gid, 8 mtime), mode, uid, gid, mtime (u32) */
 #define PD_SETATTR 0xD8

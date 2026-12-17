@@ -99,7 +99,7 @@ def build(dirname):
     with open(os.path.join(dirname, "stack59.txt"), "wb") as f:
         f.write(check.enc_console(("\n".join(dump) + "\n").encode()))
 
-    dmesg = "maux direct boot: kernel from a2boot, no ProDOS\n[ OK ] Driver nsc: off\n"
+    dmesg = "Wozix 1.0 (maux 65C02)\n[ OK ] Driver nsc: off\n"
     with open(os.path.join(dirname, "guest-dmesg.txt"), "wb") as f:
         f.write(check.enc_console(dmesg.encode()))
 

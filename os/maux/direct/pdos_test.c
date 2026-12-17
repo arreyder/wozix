@@ -700,13 +700,21 @@ static void check_state(void)
     pd_init(rd, wr);
     pd.slot = 7;
     memset(mainm + PARMS, 0, 4);
-    CHECK(pd_call(PD_MOUNT, PARMS) == 0xDD && pd.mounted && sb_state() == 0,
+    mainm[PARMS + 4] = 63;                       /* A2-1385: vfs, no tmpfs */
+    mainm[PARMS + 5] = 0xFF;
+    CHECK(pd_call(PD_MOUNT, PARMS) == 0xDD && pd.mounted && sb_state() == 0 &&
+          g16(PARMS + 6) == pd.fs.s_ninodes && mainm[PARMS + 8] == 63 &&
+          mainm[PARMS + 9] == 0xFF && mainm[PARMS + 10] == 0,
           "mounting a dirty volume: mounted, and says so (E_DIRTY)");
     CHECK(gfi("/tmp/s3") == 0, "and it works");
     CHECK(byref(0xCC, 1, 0) == 0 && sb_state() == 1, "synced");
     pd_init(rd, wr);
     pd.slot = 7;
-    CHECK(pd_call(PD_MOUNT, PARMS) == 0 && sb_state() == 0,
+    mainm[PARMS + 4] = 63;
+    mainm[PARMS + 5] = 61;
+    CHECK(pd_call(PD_MOUNT, PARMS) == 0 && sb_state() == 0 &&
+          g16(PARMS + 6) == pd.fs.s_ninodes && mainm[PARMS + 8] == 63 &&
+          mainm[PARMS + 9] == 61 && mainm[PARMS + 10] == 1,
           "mounting a clean one: no word, and dirty from then on");
     CHECK(byref(0xCC, 1, 0) == 0 && sb_state() == 1, "and clean at the end (the fsck below wants it)");
 }
@@ -736,7 +744,13 @@ int main(int argc, char **argv)
     pd.slot = 7;
     CHECK(gfi("/") == 0x27, "a call before the mount");
     memset(mainm + PARMS, 0, 4);
+    mainm[PARMS + 4] = 7;                        /* A2-1385: the placement */
+    mainm[PARMS + 5] = 5;
     CHECK(pd_call(PD_MOUNT, PARMS) == 0, "mount");
+    CHECK(g16(PARMS + 6) == pd.fs.s_ninodes && mainm[PARMS + 8] == 7 &&
+          mainm[PARMS + 9] == 5 && mainm[PARMS + 10] == 1,
+          "mount publishes inodes/vfs/tmpfs/clean: ino=%u vfs=%u tmpfs=%u clean=%u",
+          g16(PARMS + 6), mainm[PARMS + 8], mainm[PARMS + 9], mainm[PARMS + 10]);
 
     check_counts();
     if (argc == 3)                  /* only that, on another geometry */

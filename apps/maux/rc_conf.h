@@ -73,6 +73,10 @@ struct rc_conf {
     int  fsck_on_dirty;             /* 0/1: run /bin/fsck on FSCK_IMAGE */
     int  fsck_auto_repair;          /* 0/1: fsck -p instead of read-only */
     char fsck_image[RC_HOST_MAX];   /* image to check (default /mnt/MINIX) */
+    /* A2-1385: BOOT_VERBOSE=YES makes `service boot` write
+     * /var/run/boot.verbose; /etc/rc then sources /etc/rc.verbose, which
+     * reports runlevel, daemons/PIDs, routes and drivers. Off by default. */
+    int  boot_verbose;
     /* P6.17: SSC serial getty (0 kernel bytes). ENABLE_GETTY is tri-state:
      * AUTO (the default when the key is absent), YES or NO. AUTO resolves
      * enable_getty to 1 ("candidate") here; the actual boot start is gated
@@ -225,6 +229,7 @@ static void rc_conf_defaults(struct rc_conf *c)
     c->syslog_host[0] = '\0';
     c->fsck_on_dirty = 0;
     c->fsck_auto_repair = 0;
+    c->boot_verbose = 0;
     strcpy(c->fsck_image, "/mnt/MINIX");
     rc_conf_resolve(c);
 }
@@ -407,6 +412,11 @@ static int rc_conf_parse(const char *text, struct rc_conf *c)
             if (strlen(val) >= sizeof c->fsck_image)
                 return -1;
             strcpy(c->fsck_image, val);
+        } else if (rc_ieq(key, "BOOT_VERBOSE")) {
+            int b = rc_bool(val);
+            if (b < 0)
+                return -1;
+            c->boot_verbose = b;
         }
         /* else: unknown key, ignore */
     }

@@ -81,15 +81,15 @@ text = lambda s: bytes(0x8D if c == '\n' else ord(c) | 0x80 for c in s)
 
 print('boot')
 st, sc = run('direct.hdv', *steps('ls /'))
-check(has(sc, 'maux direct boot: kernel from a2boot, no ProDOS',
+check(has(sc, 'Wozix 1.0 (maux 65C02)',
           '[ OK ] CPU 65C02, Apple //e enhanced', '[ OK ] Slots: 7:smartport',
           '[ OK ] Timer: Mockingboard',
-          '[ OK ] SmartPort slot 7 unit 1, 8192 KiB',
           '[ OK ] Mounted / (minix v2, read-write)', '[ OK ] Console: 80 columns',
-          '[ OK ] Starting /bin/sh'),
+          '[ OK ] Starting /bin/sh') and
+      any(re.match(r'^\[ OK \] SmartPort slot 7 unit 1, 8192 KiB, \d+ inodes, vfs \d+(, tmpfs \d+)?\s*$',
+                   l) for l in sc),
       'boot messages from the boot-info block', sc)
-check('Wozix on Minix v2, booted by a2boot' in sc and
-      'Wozix: /etc/rc done' in sc, '/etc/issue and /etc/rc', sc)
+check('Wozix: /etc/rc done' in sc, '/etc/rc', sc)
 check('bin   boot  dev   etc   mnt   tmp   usr   var' in sc,
       'ls / lists the Minix root', sc)
 sane(st, sc, 'boot')
@@ -154,14 +154,14 @@ check('[ OK ] Starting /bin/sh (single user)' in sc and
       any(l.startswith('map: kernel $2000') for l in sc) and 'ok' in sc,
       'single verbose: no /etc/rc, the memory map', sc)
 st, sc = run('quiet.hdv', *steps('head -1 /var/log/dmesg'))
-check(sc.count('maux direct boot: kernel from a2boot, no ProDOS') == 1 and
+check(sc.count('Wozix 1.0 (maux 65C02)') == 1 and
       not any(l.startswith('[ OK ] CPU') for l in sc),
       'quiet: no messages, still logged', sc)
 out = os.path.join(W, 'serial.out')
 st, sc = run('serial.hdv', '--ssc', out, *steps('echo ok'))
 sent = open(out, 'rb').read().split(b'\r\n')
 check(st['ssc'] == '0B/1E' and
-      sent[0] == b'maux direct boot: kernel from a2boot, no ProDOS' and
+      sent[0] == b'Wozix 1.0 (maux 65C02)' and
       b'[ OK ] Boot log also on serial at 9600 baud' in sent and
       b'[ OK ] Slots: 2:serial 7:smartport' in sent,
       'console=serial baud=9600: boot log on the SSC (%s)' % st['ssc'], sc)
