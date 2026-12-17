@@ -220,4 +220,19 @@ int cogs_aq_random_worthwhile(int hw_has_cogs, unsigned len);
 int cogs_aq_random_once(struct cogs_aq *aq, unsigned char *out, unsigned len,
                         unsigned deadline_ms, void (*idle)(void));
 
+/* ---- TIME ($05, reply $85) / LOCALTIME ($0F, reply $8F) (A2-1415) ----
+ *
+ * Both are payload-free clock requests; the reply's payload is parsed by
+ * the app (apps/maux/cogs_time.h: TIME is 4 LE Unix seconds, LOCALTIME is
+ * valid:1 auto:1 secs1904:4). One whole transaction on an already-open
+ * session: submit op, poll to the op|0x80 reply, copy up to cap bytes to
+ * out, and close the session -- on success and on every failure path
+ * (reply, $93 ERROR, deadline, transport), so the FIFO lease never leaks.
+ * `idle` may be NULL; when set it is called between two empty polls.
+ * Returns 0 with *out_len set (a short reply is copied and left for the
+ * caller's parse to refuse), or -1 to fall back. */
+int cogs_aq_time_once(struct cogs_aq *aq, unsigned char op, unsigned char *out,
+                      unsigned cap, unsigned *out_len, unsigned deadline_ms,
+                      void (*idle)(void));
+
 #endif

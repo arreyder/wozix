@@ -380,6 +380,46 @@ fail:
     return -1;
 }
 
+int cogs_aq_time_once(struct cogs_aq *aq, unsigned char op, unsigned char *out,
+                      unsigned cap, unsigned *out_len, unsigned deadline_ms,
+                      void (*idle)(void))
+{
+    struct cogs_aq_event ev;
+    unsigned char want = (unsigned char)(op | 0x80);
+    int r;
+
+    if (!aq || !out || !out_len) {
+        cogs_aq_close(aq);
+        return -1;
+    }
+    if (cogs_aq_submit(aq, op, want, NULL, 0, deadline_ms) != 0)
+        goto fail;
+    for (;;) {
+        r = cogs_aq_poll(aq, &ev);
+        if (r < 0)
+            goto fail;
+        if (r == 0) {
+            if (idle)
+                idle();
+            continue;
+        }
+        if (ev.kind == want) {
+            unsigned n = ev.len < cap ? ev.len : cap;
+
+            memcpy(out, cogs_aq_payload(aq), n);
+            *out_len = n;
+            cogs_aq_close(aq);
+            return 0;
+        }
+        if (ev.kind == COGS_AQ_ERROR || ev.kind == COGS_AQ_TIMEOUT)
+            goto fail;
+        /* some other event: the service counted it, keep polling */
+    }
+fail:
+    cogs_aq_close(aq);
+    return -1;
+}
+
 #ifdef COGS_LC
 #pragma clang attribute pop
 #endif
