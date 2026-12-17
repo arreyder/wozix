@@ -16735,6 +16735,168 @@ pub fn ca_gen() -> impl ephyra::Gen<Value = CaCase> {
     gen_ca.with_shrink(shrink_ca).with_mutate(mutate_ca).boxed()
 }
 
+// ---- cogs_resolve_fallthrough slice (A2-1430, ROCK-80) ----
+
+/// Upper bound on inputs per `RfCase` (the witness bundle needs ~17).
+pub const RF_MAX_INPUTS: usize = 40;
+
+/// One resolver scenario: p0 chip (0 valid / 1 short / 2 `$93` / 3 timeout /
+/// 4 ENODEV / 5 EBUSY / 6 no backend), p1 UDP (0 ok / 1 truncated /
+/// 2 open ENODEV / 3 deadline), p2 name (0 cogs.test / 1 literal /
+/// 2 hosts / 3 empty / 4 overlong), p3 gateway (0/1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RfInput {
+    pub p0: u32,
+    pub p1: u32,
+    pub p2: u32,
+    pub p3: u32,
+    pub p4: u32,
+    pub p5: u32,
+    pub p6: u32,
+    pub p7: u32,
+}
+
+impl RfInput {
+    fn new(p0: u32, p1: u32, p2: u32, p3: u32) -> RfInput {
+        RfInput { p0, p1, p2, p3, p4: 0, p5: 0, p6: 0, p7: 0 }
+    }
+}
+
+pub const RF_CHIPS: [u32; 7] = [0, 1, 2, 3, 4, 5, 6];
+pub const RF_UDPS: [u32; 4] = [0, 1, 2, 3];
+pub const RF_NAMES: [u32; 5] = [0, 1, 2, 3, 4];
+pub const RF_GWS: [u32; 2] = [0, 1];
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RfCase {
+    pub inputs: Vec<RfInput>,
+}
+
+impl RfCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= RF_MAX_INPUTS
+            && self.inputs.iter().all(|i| {
+                i.p0 <= 6 && i.p1 <= 3 && i.p2 <= 4 && i.p3 <= 1
+                    && i.p4 == 0 && i.p5 == 0 && i.p6 == 0 && i.p7 == 0
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 9
+            + self
+                .inputs
+                .iter()
+                .map(|i| (i.p0 + i.p1 + i.p2 + i.p3 + i.p4 + i.p5 + i.p6 + i.p7) as u64)
+                .sum::<u64>()
+    }
+}
+
+/// One tripwire per `cogs_resolve_fallthrough::RF_MUTATIONS` family.
+pub fn rf_witness_inputs() -> Vec<RfInput> {
+    vec![
+        RfInput::new(0, 0, 0, 0),
+        RfInput::new(0, 0, 0, 1),
+        RfInput::new(1, 0, 0, 0),
+        RfInput::new(2, 0, 0, 0),
+        RfInput::new(3, 0, 0, 0),
+        RfInput::new(4, 0, 0, 0),
+        RfInput::new(5, 0, 0, 0),
+        RfInput::new(6, 0, 0, 0),
+        RfInput::new(4, 1, 0, 0),
+        RfInput::new(4, 1, 0, 1),
+        RfInput::new(4, 2, 0, 1),
+        RfInput::new(4, 3, 0, 1),
+        RfInput::new(0, 0, 1, 1),
+        RfInput::new(0, 0, 2, 1),
+        RfInput::new(0, 0, 3, 1),
+        RfInput::new(0, 0, 4, 1),
+        RfInput::new(0, 0, 4, 0),
+    ]
+}
+
+fn rf_input(g: &mut Source) -> RfInput {
+    RfInput::new(*g.pick(&RF_CHIPS), *g.pick(&RF_UDPS), *g.pick(&RF_NAMES), *g.pick(&RF_GWS))
+}
+
+fn gen_rf(g: &mut Source) -> RfCase {
+    let mut inputs: Vec<RfInput> = Vec::new();
+    match g.int(0u32..5) {
+        0 => inputs = rf_witness_inputs(),
+        1 => {
+            for chip in 0u32..=6 {
+                inputs.push(RfInput::new(chip, *g.pick(&RF_UDPS), *g.pick(&RF_NAMES), *g.pick(&RF_GWS)));
+            }
+        }
+        2 => {
+            inputs = vec![RfInput::new(0, 0, 0, 0), RfInput::new(4, 0, 0, 1), RfInput::new(6, 0, 1, 0)];
+        }
+        3 => {
+            let n = g.int(2usize..=RF_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(rf_input(g));
+            }
+        }
+        _ => inputs.push(rf_input(g)),
+    }
+    inputs.truncate(RF_MAX_INPUTS);
+    RfCase { inputs }
+}
+
+fn shrink_rf(c: &RfCase, visitor: &mut dyn FnMut(RfCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: RfCase, visitor: &mut dyn FnMut(RfCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(RfCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        for field in 0..4usize {
+            let old = match field {
+                0 => c.inputs[i].p0,
+                1 => c.inputs[i].p1,
+                2 => c.inputs[i].p2,
+                _ => c.inputs[i].p3,
+            };
+            if old == 0 {
+                continue;
+            }
+            let mut cand = c.clone();
+            match field {
+                0 => cand.inputs[i].p0 = 0,
+                1 => cand.inputs[i].p1 = 0,
+                2 => cand.inputs[i].p2 = 0,
+                _ => cand.inputs[i].p3 = 0,
+            }
+            try_visit(cand, visitor)?;
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_rf(c: &RfCase, g: &mut Source) -> RfCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = rf_input(g);
+    } else if m.inputs.len() < RF_MAX_INPUTS {
+        m.inputs.push(rf_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the cogs_resolve_fallthrough slice, shrinker/mutator attached.
+pub fn rf_gen() -> impl ephyra::Gen<Value = RfCase> {
+    gen_rf.with_shrink(shrink_rf).with_mutate(mutate_rf).boxed()
+}
+
 // ---- pty_a2xterm_poll slice (A2-1405, ROCK-76) ----
 
 /// Upper bound on inputs per `PtCase` (witness bundle needs ~24).

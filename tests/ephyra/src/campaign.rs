@@ -61,6 +61,7 @@ use crate::case::{
     AhpCase, ahp_gen,
     CtCase, ct_gen,
     CaCase, ca_gen,
+    RfCase, rf_gen,
     LhiCase, LhiInput, lhi_gen,
     CdfCase, cdf_gen,
     MrrCase, mrr_gen,
@@ -1972,6 +1973,7 @@ find_arms! {
     "cogs_aq_once_lease" => ca_gen(), CaCase, crate::cogs_aq_once_lease::run_ca_clean;
     "cogs_hash_pkg_manifest" => hp_gen(), HpCase, crate::cogs_hash_pkg_manifest::run_hp_clean;
     "ls_shellsort_readdir" => ls_gen(), LsCase, crate::ls_shellsort_readdir::run_ls_clean;
+    "cogs_resolve_fallthrough" => rf_gen(), RfCase, crate::cogs_resolve_fallthrough::run_rf_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4730,7 +4732,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 79] = [
+const SLICES: [(&str, SliceFn); 80] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4810,6 +4812,7 @@ const SLICES: [(&str, SliceFn); 79] = [
     ("cogs_aq_once_lease", run_ca_slice),
     ("cogs_hash_pkg_manifest", run_hp_slice),
     ("ls_shellsort_readdir", run_ls_slice),
+    ("cogs_resolve_fallthrough", run_rf_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -6837,6 +6840,83 @@ fn run_ca_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("cogs_aq_once_lease", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_rf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<RfCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_cogs_resolve_fallthrough", seed, budget), rf_gen(), |case: RfCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.p0 {
+                    0 => "chip_ok".into(),
+                    1 => "chip_short".into(),
+                    2 => "chip_error".into(),
+                    3 => "chip_timeout".into(),
+                    4 => "chip_enodev".into(),
+                    5 => "chip_ebusy".into(),
+                    _ => "chip_none".into(),
+                });
+                a.coverage.insert(match inp.p1 {
+                    0 => "udp_ok".into(),
+                    1 => "udp_trunc".into(),
+                    2 => "udp_enodev".into(),
+                    _ => "udp_deadline".into(),
+                });
+                a.coverage.insert(match inp.p2 {
+                    0 => "name".into(),
+                    1 => "literal".into(),
+                    2 => "hosts".into(),
+                    3 => "empty".into(),
+                    _ => "overlong".into(),
+                });
+                if inp.p3 == 1 {
+                    a.coverage.insert("gw".into());
+                }
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::cogs_resolve_fallthrough::run_rf(&case, crate::cogs_resolve_fallthrough::RfMut::Clean) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::cogs_resolve_fallthrough::rf_witness_case());
+    let modes = crate::cogs_resolve_fallthrough::RF_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::cogs_resolve_fallthrough::run_rf(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::cogs_resolve_fallthrough::run_rf(c, crate::cogs_resolve_fallthrough::RfMut::Clean),
+            crate::cogs_resolve_fallthrough::run_rf(c, crate::cogs_resolve_fallthrough::RfMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("cogs_resolve_fallthrough", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 

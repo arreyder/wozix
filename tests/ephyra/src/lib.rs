@@ -84,6 +84,7 @@ pub mod cogs_drv_fifo;
 pub mod maux_resolve_route;
 pub mod cogs_async_fetch;
 pub mod cogs_offload_callers;
+pub mod cogs_resolve_fallthrough;
 pub mod cogs_aq_once_lease;
 pub mod pty_a2xterm_poll;
 pub mod cogs_hash_pkg_manifest;
