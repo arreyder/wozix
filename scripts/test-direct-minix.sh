@@ -112,6 +112,9 @@ echo "== direct: chip-socket OFT dispatch, close and dup (A2-1498) =="
 python3 -I -B scripts/check-direct-ksock-abi.py build/direct/maux/build/MAUXPLAY.SYSTEM \
     build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt "$TC"
 
+echo "== direct: OFT_* tag uniqueness (A2-1509) =="
+python3 -I -B scripts/check-oft-tags.py
+
 echo "== direct: SYS_KSTAT op 2 batched scan + op 3 capability map (A2-1103/A2-1384) =="
 python3 -I -B scripts/check-direct-kstat-mask.py build/direct/maux/build/MAUXPLAY.SYSTEM \
     build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt "$TC"

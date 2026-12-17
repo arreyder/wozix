@@ -301,7 +301,12 @@ int main(int argc,char **argv) {
         ready=maux_poll(wmask, clock()<0 ? 1UL : (unsigned long)clock()+1UL);
 #endif
         if(ready<0) break;
-        if(ready>0) {
+        /* A2-1509: the mask carries the X11 socket as well (A2-1421), so
+         * read the PTY only when its OWN bit is set.  A blocking PTY read
+         * on an X-socket wake wedged when the server had sent its bytes
+         * and closed while the child sat quiet: check-net-raw's a2xterm
+         * never reached the event read that sees the EOF. */
+        if(ready>0 && (ready & (int)MAUX_POLL_FD(from[0]))) {
             n=read(from[0],req,sizeof req);
             if(n<=0) break;
             grid.view=0;
