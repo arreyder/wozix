@@ -1,8 +1,8 @@
 #include <assert.h>
 #include <stdio.h>
 #include <unistd.h>
-#include "a2xterm_core.h"
 #include "../../os/maux/x11/x11_proto.h"
+#include "a2xterm_core.h"
 static struct xt_grid g;
 static void feed(const char *s) {while(*s) xt_feed(&g,(unsigned char)*s++);}
 int main(void) {
@@ -97,6 +97,11 @@ int main(void) {
  assert(km[111][0]==0xff52 && km[113][0]==0xff51 && km[114][0]==0xff53 && km[116][0]==0xff54);
  assert(km[112][0]==0xff55 && km[117][0]==0xff56);
  assert(XT_CELL_W==8 && XT_CELL_H==13 && XT_FONT_ASCENT<=XT_CELL_H);
+ }
+ /* A2-1379: a queued Expose batch holds the repaint until its last event;
+    `count` is the number of Expose events still to come. */
+ {
+  assert(xt_expose_pending(0)==0 && xt_expose_pending(1) && xt_expose_pending(8));
  }
  puts("a2xterm core: PASS");
  return 0;

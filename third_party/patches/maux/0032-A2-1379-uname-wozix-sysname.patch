@@ -1,0 +1,106 @@
+From bb9c168db73719f879f0e6a4d5895446fe1efcbe Mon Sep 17 00:00:00 2001
+From: agent-6 <agent-6@wozix.invalid>
+Date: Wed, 16 Dec 2026 21:26:30 -0600
+Subject: [PATCH] uname: report the Wozix sysname (A2-1379)
+
+The lab's OS identity is Wozix (/etc/wozix-release, the boot banner,
+motd, httpd and every other user-visible name), but uname still
+answered for the upstream tree it was built from. Make sysname
+"Wozix" so uname -a emits the branded, release-stamped identity
+"Wozix apple2e 1.0 1.0+g<sha8>+<HHMM> 65c02".
+---
+ scripts/posixutil_cases2.py | 18 +++++++++---------
+ src/bin/uname.s             |  6 +++---
+ 2 files changed, 12 insertions(+), 12 deletions(-)
+
+diff --git a/scripts/posixutil_cases2.py b/scripts/posixutil_cases2.py
+index b764a72..fe61aa3 100644
+--- a/scripts/posixutil_cases2.py
++++ b/scripts/posixutil_cases2.py
+@@ -3483,9 +3483,9 @@ TTY_CASES = [
+ # ======================================================================
+ # uname -- XCU uname.html (POSIX.1-2024 text, fetched live
+ # 2026-09-14). EVERY row is hand-authored: sysname/nodename/release/
+-# version/machine are maux-specific strings with no host equivalent
++# version/machine are Wozix-specific strings with no host equivalent
+ # (this Mac answers "Darwin"/its own hostname/kernel build, never
+-# "maux"/"apple2e"/"1.0"). The FIXED PRINT ORDER (sysname nodename
++# "Wozix"/"apple2e"/"1.0"). The FIXED PRINT ORDER (sysname nodename
+ # release version machine, regardless of which order the flags were
+ # given) is verified live against this host's own /usr/bin/uname:
+ # `uname -s -m` and `uname -m -s` both print "Darwin arm64", never
+@@ -3499,17 +3499,17 @@ UNAME_CASES = [
+       'If no options are specified, uname shall behave as though '
+       'the -s option had been specified.',
+       [],
+-      hand=dict(stdout=['maux'], rc=0,
+-                reason="maux-specific value; the SHAPE (no-args = "
++      hand=dict(stdout=['Wozix'], rc=0,
++                reason="Wozix-specific value; the SHAPE (no-args = "
+                        "sysname alone) matches this host's own "
+                        "uname exactly, only the STRING differs "
+-                       "('maux' vs 'Darwin'). See module header.")),
++                       "('Wozix' vs 'Darwin'). See module header.")),
+     C('uname', '-s writes the operating system name',
+       'Write the name of the implementation of the operating '
+       'system.',
+       ['-s'],
+-      hand=dict(stdout=['maux'], rc=0,
+-                reason="maux-specific value; see module header.")),
++      hand=dict(stdout=['Wozix'], rc=0,
++                reason="Wozix-specific value; see module header.")),
+     C('uname', '-n writes the node name',
+       'Write the name of this node within an implementation-'
+       'defined communications network.',
+@@ -3546,7 +3546,7 @@ UNAME_CASES = [
+     C('uname', '-a selects all five fields, fixed order',
+       'Behave as though all of the options -mnrsv were specified.',
+       ['-a'],
+-      hand=dict(stdout=['maux apple2e 1.0 1.0 65c02'], rc=0,
++      hand=dict(stdout=['Wozix apple2e 1.0 1.0 65c02'], rc=0,
+                 reason="sysname nodename release version machine, "
+                        "space-separated on one line -- the "
+                        "traditional order, measured against this "
+@@ -3559,7 +3559,7 @@ UNAME_CASES = [
+       'of the symbols, only those symbols shall be written, in the '
+       'order shown above for the -a option.',
+       ['-m', '-s'],
+-      hand=dict(stdout=['maux 65c02'], rc=0,
++      hand=dict(stdout=['Wozix 65c02'], rc=0,
+                 reason="sysname before machine even though -m was "
+                        "typed first -- measured live against this "
+                        "host's own `uname -m -s`, which also prints "
+diff --git a/src/bin/uname.s b/src/bin/uname.s
+index 03a585b..f788640 100644
+--- a/src/bin/uname.s
++++ b/src/bin/uname.s
+@@ -16,7 +16,7 @@
+ * 2, house convention).
+ *
+ * FIELD VALUES, and why each is what it is:
+-*   sysname  "maux" -- this system's name, not ProDOS's (uname
++*   sysname  "Wozix" -- this system's name, not ProDOS's (uname
+ *            answers for the OS running the process, and a
+ *            ProDOS-hosted process is still a maux process).
+ *   nodename "apple2e" -- POSIX REQUIRES this field even though
+@@ -195,7 +195,7 @@ PRFLD       sta   PTR0
+ * HERE, on its own first call, instead of in PRFLD -- so the
+ * separator before the SECOND printed field (the common case:
+ * `-a`, or any two flags together) was silently skipped, e.g.
+-* "mauxapple2e ..." instead of "maux apple2e ...". Caught by
++* "Wozixapple2e ..." instead of "Wozix apple2e ...". Caught by
+ * check-posixutil's own '-a'/'-m -s' rows.
+ * CLOBBERS: A, X, Y (via PUTS on the printing path).
+ *---------------------------------------------------------------
+@@ -439,7 +439,7 @@ VPFX        asc   "1.0+g"
+             dfb   $8D,$00
+ SPACECH     asc   " "
+             dfb   0
+-SYSNAME     asc   "maux"
++SYSNAME     asc   "Wozix"
+             dfb   0
+ NODENAME    asc   "apple2e"
+             dfb   0
+-- 
+2.53.0
+

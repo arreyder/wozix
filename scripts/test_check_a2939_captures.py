@@ -53,7 +53,7 @@ def build(dirname):
     tr.append("msh /root/a2939.msh\n")
     tr.append("A2939-BOOT-OK\n")
     tr.append("D01\n")
-    tr.append("maux apple2e 1.0 1.0 65c02\n")
+    tr.append("Wozix apple2e 1.0 1.0 65c02\n")
     tr.append("D02\n")
     tr.append(check.FIXTURE_LINE + "\n")
     tr.append("D03\n")

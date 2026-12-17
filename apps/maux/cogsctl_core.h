@@ -280,7 +280,9 @@ struct cogs_localtime {
 /* Format seconds as "YYYY-MM-DD HH:MM:SS" without snprintf: the tool prints a
  * UTC and a local time and a 6502 wants no float or 64-bit here. from1904
  * subtracts the 1904-to-1970 epoch difference first (the LOCALTIME reply is
- * already local). Returns 0, or -1 for a pre-1970 1904 input. Needs 20 bytes. */
+ * already local). The 1904 (ProDOS/Mac) epoch is 2082844800 seconds before
+ * 1970, not the 1900/RFC-868 2208988800 (A2-1379). Returns 0, or -1 for a
+ * pre-1970 1904 input. Needs 20 bytes. */
 static inline void cogs_civil_from_days(long z, long *y, unsigned *m, unsigned *d)
 {
     long era, yy;
@@ -304,9 +306,9 @@ static inline int cogs_format_time(unsigned long secs, int from1904, char *out, 
     unsigned mo, d, hh, mi, ss, n = 0;
 
     if (from1904) {
-        if (u < 2208988800UL)
+        if (u < 2082844800UL)
             return -1;
-        u -= 2208988800UL;
+        u -= 2082844800UL;
     }
     days = (long)(u / 86400UL);
     rem = (long)(u % 86400UL);

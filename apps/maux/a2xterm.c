@@ -111,7 +111,7 @@ int main(int argc,char **argv) {
      * already fed to the grid, and draw() rewrites req afterwards.
      * A stack x11_event cost the last bytes of check-tool-stack room. */
     struct x11_event *evp = (struct x11_event *)(req + 96);
-    uint32_t win,gc,bg,font,cw[2]; int to[2],from[2],pid,n,i,dirty=1,status;
+    uint32_t win,gc,bg,font,cw[2]; int to[2],from[2],pid,n,i,dirty=1,status; unsigned char pending_expose=0;
     unsigned char actions[11];
     char *av[4]; const char *display=0,*cmd=0,*fontname=0; int query=0;
     unsigned fontlen=5;   /* "fixed", the A2-1047 default */
@@ -151,11 +151,13 @@ int main(int argc,char **argv) {
         }
     }
     win=x11_new_id(&c);gc=x11_new_id(&c);bg=x11_new_id(&c);
-    cw[0]=c.setup.black_pixel;cw[1]=X11_EV_MASK_Exposure|X11_EV_MASK_KeyPress;
+    cw[0]=c.setup.black_pixel;cw[1]=X11_EV_MASK_Exposure|X11_EV_MASK_KeyPress|X11_EV_MASK_Structure;
     if(send_req(&c,x11_req_create_window(req,sizeof req,win,c.setup.root,10,10,XT_COLS*cell_w,XT_ROWS*cell_h,1,X11_CopyFromParent,0,X11_CW_BackPixel|X11_CW_EventMask,cw)) ||
        send_req(&c,x11_req_create_gc(req,sizeof req,gc,win,X11_GC_Foreground|X11_GC_Background,c.setup.white_pixel,c.setup.black_pixel,1)) ||
        send_req(&c,x11_req_create_gc(req,sizeof req,bg,win,X11_GC_Foreground,c.setup.black_pixel,0,1)) ||
        send_req(&c,x11_req_change_gc(req,sizeof req,gc,X11_GC_Font,font)) ||
+       /* A2-1379: pin the window to one terminal size before it maps. */
+       send_req(&c,x11_req_set_wm_normal_hints(req,sizeof req,win,XT_COLS*cell_w,XT_ROWS*cell_h)) ||
        send_req(&c,x11_req_map_window(req,sizeof req,win))) {x11_close(&c);return 1;}
     {
         int wr_fd, rd_fd;      /* to the child / from the child */
@@ -258,7 +260,15 @@ int main(int argc,char **argv) {
             if(!event) continue;
 #endif
             if(event && evp->type==0) break;
-            if(event && evp->type==X11_EV_Expose) { first_frame=1; dirty=1; }
+            /* A2-1392 (fold A2-1457): coalesce a queued Expose burst
+             * into one full repaint (pending_expose holds until the
+             * last queued Expose, count==0, releases it). A
+             * ConfigureNotify resize is likewise one full frame. */
+            if(event && evp->type==X11_EV_Expose) {
+                first_frame=1; dirty=1; pending_expose=(unsigned char)evp->count;
+            } else if(event && evp->type==X11_EV_ConfigureNotify) {
+                dirty=1;
+            }
             if(event && evp->type==X11_EV_KeyPress) {
                 unsigned sym=keymap[evp->detail][(evp->state&1)?1:0];
                 if(!sym) sym=keymap[evp->detail][0];
@@ -281,7 +291,7 @@ int main(int argc,char **argv) {
                 }
             }
         }
-        if(dirty) { if(draw(&c,win,gc,bg)) break; dirty=0; }
+        if(dirty && !xt_expose_pending(pending_expose)) { if(draw(&c,win,gc,bg)) break; dirty=0; }
         (void)maux_poll(0,(unsigned long)clock()+1UL);
     }
 #ifndef A2XTERM_HOST

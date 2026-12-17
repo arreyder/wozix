@@ -275,15 +275,19 @@ static void test_format_time(void)
     check(cogs_format_time(1234567890UL, 0, out, sizeof out) == 0 &&
               !strcmp(out, "2009-02-13 23:31:30"),
           "a known Unix time formats");
-    /* 1904 epoch: 1970-01-01 is 2208988800 in RFC 868 seconds */
-    check(cogs_format_time(2208988800UL, 1, out, sizeof out) == 0 &&
+    /* 1904 ProDOS/Mac epoch: 1970-01-01 is 2082844800 seconds later. The
+     * 1900/RFC-868 2208988800 must NOT be accepted here (A2-1379). */
+    check(cogs_format_time(2082844800UL, 1, out, sizeof out) == 0 &&
               !strcmp(out, "1970-01-01 00:00:00"),
           "1904 epoch offset is removed");
-    check(cogs_format_time(2208988800UL + 3600UL, 1, out, sizeof out) == 0 &&
+    check(cogs_format_time(2082844800UL + 3600UL, 1, out, sizeof out) == 0 &&
               !strcmp(out, "1970-01-01 01:00:00"),
           "1904 epoch with an offset");
-    check(cogs_format_time(2208988800UL - 1, 1, out, sizeof out) == -1,
+    check(cogs_format_time(2082844800UL - 1, 1, out, sizeof out) == -1,
           "a pre-1970 1904 time is refused");
+    check(cogs_format_time(2208988800UL, 1, out, sizeof out) == 0 &&
+              strcmp(out, "1970-01-01 00:00:00") != 0,
+          "the 1900/RFC-868 epoch is not mistaken for 1904");
     check(cogs_format_time(0UL, 0, out, 19) == -1, "a short output buffer is refused");
 }
 

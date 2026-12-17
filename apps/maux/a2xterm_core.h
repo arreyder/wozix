@@ -13,6 +13,11 @@ struct xt_grid {
 static void xt_init(struct xt_grid *g) {
     memset(g,0,sizeof *g); memset(g->cells,' ',sizeof g->cells);
 }
+/* A2-1379: an Expose burst coalesces to one full repaint. An Expose event
+ * carries `count`, the number of Expose events still queued for the window;
+ * while count > 0 the repaint is held, and the last event (count == 0)
+ * releases it. A batch of N exposes therefore costs one full frame, not N. */
+static int xt_expose_pending(unsigned count) { return count != 0; }
 static unsigned xt_slot(const struct xt_grid *g, unsigned y) {
     unsigned slot = g->top + y;
     return slot < XT_ROWS ? slot : slot - XT_ROWS;

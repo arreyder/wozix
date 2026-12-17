@@ -73,7 +73,7 @@ def main():
     # ------------------------------------------------------------- smoke
     last = seq(r"^PROMO-BOOT-OK$", "the smoke script began", last)
     last = seq(r"^P01$", "P01", last)
-    last = seq(r"^maux apple2e 1\.0 1\.0 65c02$", "uname -a", last)
+    last = seq(r"^Wozix apple2e 1\.0 1\.0 65c02$", "uname -a", last)
     last = seq(r"^P02$", "P02", last)
     cpu = seq(r"^CPU      65C02\b.*$", "lsslot: CPU", last)
     rom = seq(r"^ROM      IIe enhanced \(\$FBB3=06 \$FBC0=E0\)$", "lsslot: ROM", last)

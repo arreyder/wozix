@@ -1,8 +1,16 @@
-/* route -- show or set netd's default route (A2-663).
+/* route -- show or change routes (A2-663), Linux-style table (A2-1374).
  *
- *   route                       same as `route show`
- *   route show                  the on-link subnet and the default gateway
- *   route add default gw <ip>   validate and write netd.conf
+ *   route               numeric route table (/etc/route.conf + sl0)
+ *   route -n            the same, numeric
+ *   route get <dest>    selected route for a dotted-quad <dest>
+ *   route show          netd's sl0 view (A2-663, unchanged)
+ *   route add default gw <ip>   validate and write netd.conf (unchanged)
+ *
+ * The table combines /etc/route.conf (or the built-in default: w5100
+ * 192.0.2.0/24, cogs 203.0.113.0/24, default via the W5100 gateway) with the
+ * sl0 link routes read from netd.conf. Interfaces the machine does not have
+ * are skipped. `route get` takes the longest-prefix match; like iproute2 it
+ * takes an address, not a name (the shared resolver stays out of this binary).
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -11,6 +19,7 @@
 #include <unistd.h>
 
 #include "../../os/maux/netd/netd_ipc.h"
+#include "../../sdk/maux/include/route.h"
 
 static int read_file(const char *path, char *buf, int cap)
 {
@@ -34,6 +43,7 @@ static void write_file(const char *path, const char *buf, int len)
     close(fd);
 }
 
+/* The netd sl0 view (A2-663): `route show` and the base the table extends. */
 static void show(const netd_conf *c)
 {
     char net[16], mask[16], gw[16];
@@ -47,6 +57,43 @@ static void show(const netd_conf *c)
     printf("%-15s %-15s %-15s %s\n", "0.0.0.0", gw, "0.0.0.0", "sl0");
 }
 
+static int dump_table(void)
+{
+    static maux_route tab[RT_MAX];
+    static char text[2048];
+    int n = maux_route_table(tab, RT_MAX);
+    int len = rt_format_table(tab, n, maux_ifaces_up(), text, sizeof text);
+
+    if (len < 0) {
+        fputs("route: table too large\n", stderr);
+        return 1;
+    }
+    fwrite(text, 1, (unsigned)len, stdout);
+    return 0;
+}
+
+static int route_get(const char *arg)
+{
+    ip4_addr dst;
+    maux_route rt;
+    char line[128];
+
+    if (!ip4_parse_dotted(arg, &dst)) {
+        fprintf(stderr, "route: %s: not a dotted-quad address\n", arg);
+        return 2;
+    }
+    if (maux_route_pick(dst, &rt) < 0) {
+        fprintf(stderr, "route: no route to %s\n", arg);
+        return 1;
+    }
+    if (rt_format_get(dst, &rt, line, sizeof line) < 0) {
+        fputs("route: cannot format the route\n", stderr);
+        return 1;
+    }
+    fputs(line, stdout);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     netd_conf c;
@@ -56,7 +103,11 @@ int main(int argc, char **argv)
     if (read_file(NETD_CONF_PATH, text, sizeof text) > 0)
         (void)netd_conf_parse(text, (int)strlen(text), &c);
 
-    if (argc == 1 || (argc == 2 && strcmp(argv[1], "show") == 0)) {
+    if (argc == 1 || (argc == 2 && strcmp(argv[1], "-n") == 0))
+        return dump_table();
+    if (argc == 3 && strcmp(argv[1], "get") == 0)
+        return route_get(argv[2]);
+    if (argc == 2 && strcmp(argv[1], "show") == 0) {
         show(&c);
         return 0;
     }
@@ -73,6 +124,7 @@ int main(int argc, char **argv)
         write_file(NETD_CONF_PATH, text, n);
         return 0;
     }
-    fputs("usage: route [show] | route add default gw <ip>\n", stderr);
+    fputs("usage: route [-n] | route get <dest> | route show | "
+          "route add default gw <ip>\n", stderr);
     return 2;
 }

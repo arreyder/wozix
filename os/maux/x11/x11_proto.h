@@ -50,6 +50,12 @@
 #define X11_PropModeReplace 0
 #define X11_Atom_STRING     31
 #define X11_Atom_WM_NAME    39
+/* A2-1379: the WM_NORMAL_HINTS property carries the fixed terminal size so a
+ * window manager keeps the 80x24 window from being resized. */
+#define X11_Atom_WM_NORMAL_HINTS 40
+#define X11_Atom_WM_SIZE_HINTS   41
+#define X11_HINT_PMinSize   0x00000010u
+#define X11_HINT_PMaxSize   0x00000020u
 #define X11_GC_Foreground  0x00000004u
 #define X11_GC_Background  0x00000008u
 #define X11_GC_LineWidth   0x00000010u
@@ -62,6 +68,7 @@
 #define X11_CW_EventMask   0x00000800u
 #define X11_EV_MASK_KeyPress   0x00000001u   /* KeyPressMask */
 #define X11_EV_MASK_Exposure   0x00008000u   /* ExposureMask */
+#define X11_EV_MASK_Structure  0x00020000u   /* StructureNotifyMask (A2-1379) */
 
 #define X11_MAX_EVENT 32
 
@@ -131,6 +138,8 @@ int x11_req_create_window(unsigned char *out, int cap, uint32_t wid, uint32_t pa
 int x11_req_map_window(unsigned char *out, int cap, uint32_t wid);
 int x11_req_set_wm_name(unsigned char *out, int cap, uint32_t wid,
                         const char *title, int len);
+int x11_req_set_wm_normal_hints(unsigned char *out, int cap, uint32_t wid,
+                                unsigned w, unsigned h);
 int x11_req_create_gc(unsigned char *out, int cap, uint32_t gc, uint32_t drawable,
                       uint32_t valuemask, uint32_t fg, uint32_t bg, unsigned linewidth);
 int x11_req_change_gc(unsigned char *out, int cap, uint32_t gc,

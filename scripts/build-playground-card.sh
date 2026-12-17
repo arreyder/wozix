@@ -195,7 +195,9 @@ done
 "$ACX" import -f -d "$UNIT1" --raw -t BIN -a 0x1000 --dir=ETC -n HOSTS "$ROOT/etc/hosts" >/dev/null
 "$ACX" import -f -d "$UNIT1" --raw -t BIN -a 0x1000 --dir=ETC -n PASSWD "$ROOT/etc/passwd" >/dev/null
 "$ACX" import -f -d "$UNIT1" --raw -t BIN -a 0x1000 --dir=ETC -n GROUP "$ROOT/etc/group" >/dev/null
-say "  ETC/RC.CONF + ETC/RC.BSD + ETC/HOSTS + ETC/PASSWD + ETC/GROUP staged"
+"$ACX" import -f -d "$UNIT1" --raw -t BIN -a 0x1000 --dir=ETC -n ROUTE.CONF "$ROOT/etc/route.conf" >/dev/null
+"$ACX" import -f -d "$UNIT1" --raw -t BIN -a 0x1000 --dir=ETC -n RESOLV.CONF "$ROOT/etc/resolv.conf" >/dev/null
+say "  ETC/RC.CONF + ETC/RC.BSD + ETC/HOSTS + ETC/PASSWD + ETC/GROUP + ETC/ROUTE.CONF + ETC/RESOLV.CONF staged"
 
 say "== 5b. on-card README (corrected what-to-try) =="
 cat > "$O/README" <<'TXT'
@@ -385,6 +387,7 @@ say "== 8. manifest =="
     for f in "ETC/RC.CONF:$ROOT/etc/rc.conf" "ETC/RC.BSD:$ROOT/etc/rc.bsd" \
              "ETC/HOSTS:$ROOT/etc/hosts" "ETC/PASSWD:$ROOT/etc/passwd" \
              "ETC/GROUP:$ROOT/etc/group" \
+             "ETC/ROUTE.CONF:$ROOT/etc/route.conf" "ETC/RESOLV.CONF:$ROOT/etc/resolv.conf" \
              "B59VFS:$B59_IMAGE" "VRES:$ROOT/build/maux-vfs/VRES" "VBOOT:$ROOT/build/maux-vfs/VBOOT"; do
         n=${f%%:*}; p=${f#*:}
         printf '%-18s %10d  %s  %s\n' "$n" "$(stat -c %s "$p")" "$(sha256sum "$p" | cut -d' ' -f1)" "$(basename "$p")"
