@@ -73,68 +73,22 @@ static void cogs_tick_wait(void)
         (void)maux_poll(0, tick.ticks + 6);
 }
 
-/* Open the owned session once. 0 = open (or already), -1 = no card, busy
- * lease or no port: every failure is the caller's cue to fall through to
- * the RFC 868 host (or, at boot, to no-op). */
-static int cogs_open(void)
-{
-    struct maux_kstat_hw hw;
-    static const unsigned char scan[7] = { 6, 3, 1, 2, 4, 5, 7 };
-    unsigned i;
-
-    if (cogs_aq_opened)
-        return 0;
-    if (!cogs_slot) {
-        if (maux_kstat_hw(&hw) == 0) {
-            int s;
-            if (!maux_hw_has(&hw, MAUX_CAP_COGS))
-                return -1;
-            s = maux_hw_slot_of(&hw, MAUX_HW_SLOT_COGS);
-            if (s < 1 || s > 7)
-                return -1;
-            cogs_slot = (unsigned char)s;
-        } else if (errno == ENOSYS) {
-            struct cogs_port probe;
-            for (i = 0; i < 7; i++) {
-                if (cogs_port_bind(&probe, scan[i]) == 0) {
-                    cogs_slot = scan[i];
-                    break;
-                }
-            }
-            if (!cogs_slot)
-                return -1;
-        } else {
-            return -1;
-        }
-    }
-    if (cogs_port_bind(&cogs_port, cogs_slot) != 0)
-        return -1;
-    cogs_port.lease = 0;
-    if (cogs_port_xport(&cogs_xport, &cogs_port) != 0)
-        return -1;
-    if (cogs_aq_open(&cogs_aq, &cogs_xport, &cogs_port) != 0)
-        return -1;
-    cogs_aq_opened = 1;
-    return 0;
-}
-
-static void cogs_close(void)
-{
-    if (cogs_aq_opened) {
-        cogs_aq_close(&cogs_aq);
-        cogs_aq_opened = 0;
-    }
-}
-
-/* Ask the card for a wall clock through the owned async service's shared
- * one-shot helper (A2-1426): TIME, else PREFS tz + LOCALTIME, polling with
- * the tick yielder between empty polls and closing the lease on every path.
+/* One owned CoGS session per command (A2-1457 fold): the shared
+ * opener does slot discovery (SYS_KSTAT op 3, else the presence scan
+ * on ENOSYS, else the --cogs-slot hint), and cogs_aq_time_once()
+ * closes the session on every path after the TIME/PREFS/LOCALTIME
+ * transaction, so a failure releases the FIFO lease immediately.
  * 1 = *out set, 0 = no card / busy lease / no usable clock. */
 static int cogs_get_time(unsigned long *out)
 {
-    if (cogs_open() != 0)
+    if (cogs_open_default(&cogs_aq, &cogs_port, cogs_slot) != 0)
         return 0;
-    return cogs_aq_time_once(&cogs_aq, out, 3000, cogs_tick_wait) == 0;
+    if (cogs_aq_time_once(&cogs_aq, out, 3000, cogs_tick_wait) != 0) {
+        cogs_aq_close(&cogs_aq);
+        return 0;
+    }
+    cogs_aq_close(&cogs_aq);
+    return 1;
 }
 
 /* The kernel's driver loader skips a driver named on /boot/cmdline as
