@@ -1,0 +1,332 @@
+/* mshwrap -- local-console wrapper for /bin/msh (A2-1494,
+ * P2-CRT-AUTO-BLANK).
+ *
+ * Shipped as /bin/msh on the workstation image; the real shell is
+ * /bin/msh.real.  The wrapper exists because msh itself has only
+ * 383 B of $BE00 headroom: the idle hook lives here instead.
+ *
+ * Passthrough (exec the real shell in place, zero behavior change):
+ * any command-line argument (-i, -c, a script), a disabled timeout,
+ * a non-console stdin/stdout (SYS_FDSTAT device byte outside the
+ * console tty range $80-$83: SSC serial getty pipes, inetd sockets
+ * and PTYs), a non-80-column console, or no free PTY pair.
+ *
+ * Relay mode (the bare local-console login shell): spawn the real
+ * msh on a fresh PTY slave pair (the a2xterm A2-1383 arrangement, so
+ * the real msh stages raw mode itself and kernel ^C goes to its
+ * foreground job), put the console in raw mode, and relay bytes both
+ * ways.  After CRTBLANK_TIMEOUT seconds (env $CRTBLANK_TIMEOUT, else
+ * /etc/rc.conf, else 300; 0 disables) with no keypress AND the last
+ * relayed output ending at a clean prompt, run /bin/crtblank -n -m -c
+ * in the foreground: any key wakes it (the key is consumed there),
+ * the screen is cleared, and the prompt is redrawn here before
+ * relaying resumes -- the real msh never knows, its line state and
+ * termios are untouched, and no child is left behind.
+ *
+ * 0 kernel bytes, 0 msh bytes: userland wrapper only.
+ */
+#include <errno.h>
+#include <fcntl.h>
+#include <kstat.h>
+#include <maux.h>
+#include <poll.h>
+#include <pty.h>
+#include <signal.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <unistd.h>
+
+#include "crtidle_core.h"
+#include "pty_relay_core.h"  /* pr_to_master: Enter -> $8D commit */
+
+#define MW_REAL_SHELL "/bin/msh.real"
+#define MW_BLANKER    "/bin/crtblank"
+#define MW_RC_CONF    "/etc/rc.conf"
+#define MW_TAIL_MAX   64
+
+extern char **environ;
+/* SYS_FDSTAT wrapper (sdk/maux/common/fdstat.c); not in a public header. */
+extern int maux_fdstat(int fd);
+
+static const char *mw_env(const char *name)
+{
+    unsigned n = 0;
+    char **ep;
+
+    if (!environ)
+        return 0;
+    while (name[n])
+        ++n;
+    for (ep = environ; *ep; ++ep)
+        if (!strncmp(*ep, name, n) && (*ep)[n] == '=')
+            return *ep + n + 1;
+    return 0;
+}
+
+/* $CRTBLANK_TIMEOUT wins (invalid -> 300); else /etc/rc.conf; else 300. */
+static unsigned long mw_timeout(void)
+{
+    unsigned long v;
+    const char *e = mw_env("CRTBLANK_TIMEOUT");
+    char buf[128];
+    struct ci_scan s;
+    int fd, n;
+
+    if (e) {
+        (void)ci_parse_timeout(e, &v);
+        return v;
+    }
+    fd = open(MW_RC_CONF, O_RDONLY);
+    if (fd < 0)
+        return CI_DEFAULT_TIMEOUT;
+    ci_scan_init(&s);
+    while ((n = read(fd, buf, sizeof buf)) > 0) {
+        int i;
+        for (i = 0; i < n; ++i) {
+            ci_scan_feed(&s, buf[i]);
+            if (s.phase == 2)
+                break;
+        }
+        if (s.phase == 2)
+            break;
+    }
+    close(fd);
+    ci_scan_finish(&s);
+    if (ci_scan_timeout(&s, &v))
+        return v;
+    return CI_DEFAULT_TIMEOUT;
+}
+
+static unsigned long mw_now(void)
+{
+    struct maux_tickinfo t;
+
+    return maux_tick(&t) == 0 ? t.ticks : 0;
+}
+
+/* Exec the real shell in place.  argv is rebuilt (never trusted as
+ * the kernel left it: the login spawn's argv[0] names /bin/msh, and
+ * the real msh reloads its LC overlay from argv[0] after fork, so it
+ * must name /bin/msh.real).  environ is passed only when present. */
+static int mw_passthrough(int argc, char **argv)
+{
+    char *av[10];
+    char *empty_env[1];
+    int i;
+
+    if (argc < 1 || argc > 9) {
+        av[0] = MW_REAL_SHELL;
+        av[1] = 0;
+    } else {
+        av[0] = MW_REAL_SHELL;
+        for (i = 1; i < argc; ++i)
+            av[i] = argv[i];
+        av[argc] = 0;
+    }
+    empty_env[0] = 0;
+    execve(MW_REAL_SHELL, av, environ ? environ : empty_env);
+    return 127;
+}
+
+static int mw_write_all(int fd, const char *buf, int n)
+{
+    int off = 0;
+
+    while (off < n) {
+        int w = (int)write(fd, buf + off, n - off);
+        if (w <= 0)
+            return -1;
+        off += w;
+    }
+    return 0;
+}
+
+/* Run the saver in the foreground on the inherited console fds and
+ * reap it; returns when the wake key was consumed. */
+static void mw_run_blank(void)
+{
+    /* maux_spawn like every other guest launcher (see the shell spawn
+     * below): NULL fdact gives the child copies of fds 0-2, here the
+     * console, and not our PTY master. */
+    char *av[5];
+    char *empty_env[1];
+    pid_t pid;
+    int st = 0;
+
+    av[0] = MW_BLANKER; av[1] = "-n"; av[2] = "-m"; av[3] = "-c"; av[4] = 0;
+    empty_env[0] = 0;
+    pid = maux_spawn(MW_BLANKER, av, (const unsigned char *)0,
+                     environ ? environ : empty_env);
+    if (pid < 0)
+        return;
+    while (waitpid(pid, &st, 0) < 0)
+        if (errno != EINTR)
+            break;
+}
+
+int main(int argc, char **argv)
+{
+    struct maux_ttygeo geo;
+    struct termios orig, raw;
+    const char *prompt;
+    char tail[MW_TAIL_MAX];
+    unsigned tail_len = 0;
+    struct pr_state pr;
+    unsigned long timeout_s, last_key;
+    int master = -1, slave = -1, at_prompt = 0, have_tty = 0;
+    pid_t pid;
+
+    (void)argc;
+    if (argc > 1)
+        return mw_passthrough(argc, argv);
+
+    /* Local console only: SYS_FDSTAT device bytes $80-$83 on both
+     * stdin and stdout, and an 80-column geometry. */
+    if (!ci_is_local_console(maux_fdstat(0)) ||
+        !ci_is_local_console(maux_fdstat(1)))
+        return mw_passthrough(argc, argv);
+    if (maux_ttygeo(0, &geo) != 0 || geo.cols != 80)
+        return mw_passthrough(argc, argv);
+
+    timeout_s = mw_timeout();
+    if (!timeout_s)
+        return mw_passthrough(argc, argv);
+
+    if (pty_open_any(&master, &slave, (int *)0) < 0)
+        return mw_passthrough(argc, argv);
+
+    {
+        /* maux_spawn, not fork+execve: the guest fork path never
+         * execve's an LC binary (msh's guest children all spawn; its
+         * fork children _exit(eval(...))), and a forked child hangs
+         * loading msh's LC overlay.  Spawn with the PTY slave dup'd
+         * onto 0/1/2, the a2xterm arrangement. */
+        char *av[2];
+        unsigned char acts[10];
+        char *empty_env[1];
+        av[0] = MW_REAL_SHELL;
+        av[1] = 0;
+        acts[0] = MAUX_FDACT_DUP; acts[1] = 0; acts[2] = (unsigned char)slave;
+        acts[3] = MAUX_FDACT_DUP; acts[4] = 1; acts[5] = (unsigned char)slave;
+        acts[6] = MAUX_FDACT_DUP; acts[7] = 2; acts[8] = (unsigned char)slave;
+        acts[9] = MAUX_FDACT_END;
+        empty_env[0] = 0;
+        pid = maux_spawn(MW_REAL_SHELL, av, acts, environ ? environ : empty_env);
+    }
+    if (pid < 0) {
+        close(master);
+        close(slave);
+        return mw_passthrough(argc, argv);
+    }
+    close(slave);
+
+    prompt = mw_env("PS1");
+    if (!prompt || !*prompt)
+        prompt = "msh$ ";
+
+    if (tcgetattr(0, &orig) == 0) {
+        raw = orig;
+        raw.c_lflag &= (tcflag_t)~(ICANON | ECHO);
+        if (tcsetattr(0, TCSANOW, &raw) == 0)
+            have_tty = 1;
+    }
+
+    last_key = mw_now();
+    memset(&pr, 0, sizeof pr);
+    for (;;) {
+        struct pollfd pfd[2];
+        unsigned long now = mw_now();
+        unsigned long deadline = 0;
+        int r;
+
+        /* Reap-check without blocking; a dead shell ends the relay. */
+        {
+            int st;
+            pid_t w = waitpid(pid, &st, WNOHANG);
+            if (w == pid || (w < 0 && errno == ECHILD))
+                break;
+        }
+
+        if (at_prompt && now && last_key) {
+            if (ci_expired(timeout_s, last_key, now)) {
+                /* Idle at a clean prompt: blank now.  The saver owns
+                 * the console until the wake key; then redraw the
+                 * prompt (the real msh is still blocked reading its
+                 * PTY, unaware) and resume relaying. */
+                mw_run_blank();
+                (void)mw_write_all(1, prompt, (int)strlen(prompt));
+                last_key = mw_now();
+                at_prompt = 1;
+                tail_len = 0;
+                continue;
+            }
+            deadline = ci_deadline(timeout_s, last_key);
+        }
+
+        pfd[0].fd = 0; pfd[0].events = POLLIN; pfd[0].revents = 0;
+        pfd[1].fd = master; pfd[1].events = POLLIN; pfd[1].revents = 0;
+        {
+            int ms = -1;
+            if (deadline && now) {
+                unsigned long left = ci_idle_ticks(last_key, now);
+                unsigned long tot = timeout_s * CI_TICKS_PER_SEC;
+                ms = left >= tot ? 0 :
+                     (int)(((tot - left) * 50UL + 2UL) / 3UL);
+            }
+            r = poll(pfd, 2, ms);
+        }
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (r == 0)
+            continue;           /* deadline: loop rechecks expiry */
+
+        if (pfd[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+            char buf[64];
+            unsigned char mbuf[64];
+            unsigned mn;
+            int n = (int)read(0, buf, sizeof buf);
+            if (n <= 0)
+                break;          /* console EOF: tear down below */
+            /* Console keys -> PTY master discipline (a2xterm/getty/
+             * inetd shared core): CR/LF fold to the $8D commit byte
+             * the kernel line discipline needs, ^C/^D stay plain. */
+            mn = pr_to_master(&pr, (unsigned char *)buf, (unsigned)n, mbuf);
+            if (mn && mw_write_all(master, (char *)mbuf, (int)mn) < 0)
+                break;
+            last_key = mw_now();
+            at_prompt = 0;
+        }
+        if (pfd[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+            char buf[128];
+            int n = (int)read(master, buf, sizeof buf);
+            unsigned i;
+            if (n <= 0)
+                break;          /* shell side EOF: it exited */
+            if (mw_write_all(1, buf, n) < 0)
+                break;
+            for (i = 0; i < (unsigned)n; ++i) {
+                if (tail_len == MW_TAIL_MAX) {
+                    memmove(tail, tail + 1, MW_TAIL_MAX - 1);
+                    tail_len = MW_TAIL_MAX - 1;
+                }
+                tail[tail_len++] = buf[i] & 0x7F;  /* slave output is maux text */
+            }
+            at_prompt = ci_tail_is_prompt(tail, tail_len, prompt);
+        }
+    }
+
+    if (have_tty)
+        (void)tcsetattr(0, TCSANOW, &orig);
+    (void)kill(pid, SIGHUP);
+    {
+        int st;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
+            ;
+    }
+    close(master);
+    return 0;
+}

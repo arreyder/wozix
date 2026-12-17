@@ -62,7 +62,7 @@ export GOFLAGS="${GOFLAGS:--buildvcs=false}"
 # the playground card's tool set is the one list of "all the tools"
 TOOLS=$(sed -n 's/^TOOLS="\(.*\)"$/\1/p' scripts/build-playground-card.sh)
 [ "$(echo $TOOLS | wc -w)" -ge 83 ] || { echo "no tool list" >&2; exit 1; }
-CLASSIC="stty mem peek poke getty who w login su passwd chpasswd credtest sesstest settime resvtest lattest write wall mesg a2xterm dos33cp prodoscp fatcp w5100ctl cogsctl cogsbench cogsfetch sha256sum"
+CLASSIC="stty mem peek poke getty who w login su passwd chpasswd credtest sesstest settime resvtest lattest write wall mesg a2xterm dos33cp prodoscp fatcp w5100ctl cogsctl cogsbench cogsfetch sha256sum mshwrap"
 W="$ROOT/build/workstation"
 rm -rf "$W"
 mkdir -p "$W/tools" "$W/etc" "$ROOT/build/disks"
@@ -73,6 +73,11 @@ stage_make_tools $TOOLS $CLASSIC >"$W/tools.log" 2>&1 || {
 for t in $TOOLS $CLASSIC; do
     cp "build/bin/maux-llvm/$t.bin" "$W/tools/$t"
 done
+# A2-1494: /bin/msh is the console wrapper; the real shell is staged
+# beside it as /bin/msh.real (the wrapper passes through to it for any
+# argument or non-console session, and relays at the local console).
+cp "build/bin/maux-llvm/msh.bin" "$W/tools/msh.real"
+cp "build/bin/maux-llvm/mshwrap.bin" "$W/tools/msh"
 # The shared list supplies both serial stacks. Keep a list edit from
 # silently dropping one while still meeting the tool count above.
 for t in netd pppnetd service ifconfig route nslookup ping nc httpget; do
@@ -138,6 +143,10 @@ DOAS
 cat >"$W/etc/rc.conf" <<'RC'
 DEFAULT_RUNLEVEL=2
 VIDMODE=
+# A2-1494: CRT auto-blank after this many idle seconds at the local
+# console prompt (0 disables; invalid -> 300).  Read by the /bin/msh
+# wrapper; $CRTBLANK_TIMEOUT overrides it.
+CRTBLANK_TIMEOUT=300
 ENABLE_DMESG=NO
 # A2-1361: set the wall clock from the A2CoGS card's NTP time at boot.
 # The probe is read-only and a missing card is a fast, clean no-op.

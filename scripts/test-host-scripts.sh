@@ -140,6 +140,10 @@ echo "== host-scripts: crtblank core: CLI, bounds, sequences (A2-1468) =="
 gcc -std=c99 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -I apps/maux \
     apps/maux/crtblank_host_test.c -o "$REPO_ROOT/build/crtblank_host_test"
 "$REPO_ROOT/build/crtblank_host_test"
+echo "== host-scripts: crtidle core: config, console gate, deadline (A2-1494) =="
+gcc -std=c99 -Wall -Wextra -Werror -I apps/maux \
+    apps/maux/crtidle_host_test.c -o "$REPO_ROOT/build/crtidle_host_test"
+"$REPO_ROOT/build/crtidle_host_test"
 echo "== host-scripts: TUI dirty-row cache (A2-1082) =="
 gcc -O1 -fsanitize=address,undefined -I apps/maux -o build/tui-diff-host-test apps/maux/tui_diff_host_test.c
 build/tui-diff-host-test
