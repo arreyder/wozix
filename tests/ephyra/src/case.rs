@@ -21045,3 +21045,151 @@ pub fn ot_shrink_candidates(c: &OtCase) -> Vec<OtCase> {
     });
     v
 }
+
+/// Upper bound on inputs per `HnCase` (ROCK-98, A2-1517).
+pub const HN_MAX_INPUTS: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HnInput {
+    pub kind: u8,
+    pub p0: u32,
+    pub p1: u32,
+    pub p2: u32,
+    pub p3: u32,
+    pub p4: u32,
+    pub p5: u32,
+    pub p6: u32,
+    pub p7: u32,
+}
+
+impl HnInput {
+    fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32, p4: u32, p5: u32, p6: u32, p7: u32) -> HnInput {
+        HnInput { kind, p0, p1, p2, p3, p4, p5, p6, p7 }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HnCase {
+    pub inputs: Vec<HnInput>,
+}
+
+impl HnCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > HN_MAX_INPUTS {
+            return false;
+        }
+        for i in &self.inputs {
+            let p0_max = match i.kind {
+                0 => 5,
+                1 | 2 => 4,
+                _ => return false,
+            };
+            if i.p0 > p0_max || [i.p1, i.p2, i.p3, i.p4, i.p5, i.p6, i.p7].iter().any(|v| *v != 0) {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 2
+            + self.inputs.iter().map(|i| 1 + (i.p0 > 0) as u64 + i.p0 as u64).sum::<u64>()
+    }
+}
+
+/// One tripwire per ROCK-98 probe family (16 inputs: every probe).
+pub fn hn_witness_inputs() -> Vec<HnInput> {
+    let mut v = Vec::new();
+    for p0 in 0..=5 {
+        v.push(HnInput::new(0, p0, 0, 0, 0, 0, 0, 0, 0));
+    }
+    for p0 in 0..=4 {
+        v.push(HnInput::new(1, p0, 0, 0, 0, 0, 0, 0, 0));
+    }
+    for p0 in 0..=4 {
+        v.push(HnInput::new(2, p0, 0, 0, 0, 0, 0, 0, 0));
+    }
+    v
+}
+
+fn hn_input(g: &mut Source) -> HnInput {
+    match g.int(0u32..3) {
+        0 => HnInput::new(0, g.int(0u32..6), 0, 0, 0, 0, 0, 0, 0),
+        1 => HnInput::new(1, g.int(0u32..5), 0, 0, 0, 0, 0, 0, 0),
+        _ => HnInput::new(2, g.int(0u32..5), 0, 0, 0, 0, 0, 0, 0),
+    }
+}
+
+fn gen_hn(g: &mut Source) -> HnCase {
+    let mut inputs: Vec<HnInput> = Vec::new();
+    match g.int(0u32..4) {
+        0 => inputs = hn_witness_inputs(),
+        _ => {
+            let n = g.int(1u32..=HN_MAX_INPUTS as u32);
+            for _ in 0..n {
+                inputs.push(hn_input(g));
+            }
+        }
+    }
+    inputs.truncate(HN_MAX_INPUTS);
+    let case = HnCase { inputs };
+    if case.in_support() {
+        case
+    } else {
+        HnCase { inputs: hn_witness_inputs() }
+    }
+}
+
+fn shrink_hn(c: &HnCase, visitor: &mut dyn FnMut(HnCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let parent = c.clone();
+    let parent_size = c.size();
+    let emit = |cand: HnCase, visitor: &mut dyn FnMut(HnCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != parent && cand.size() < parent_size && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 {
+        let mut cand = c.clone();
+        cand.inputs.pop();
+        emit(cand, visitor)?;
+    }
+    for idx in 0..c.inputs.len() {
+        if c.inputs[idx].p0 == 0 {
+            continue;
+        }
+        let mut cand = c.clone();
+        cand.inputs[idx].p0 = 0;
+        emit(cand, visitor)?;
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_hn(c: &HnCase, g: &mut Source) -> HnCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = hn_input(g);
+    } else if m.inputs.len() < HN_MAX_INPUTS {
+        m.inputs.push(hn_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the cogs_xport_lifetime_harness_contract slice, shrinker/mutator attached.
+pub fn hn_gen() -> impl ephyra::Gen<Value = HnCase> {
+    gen_hn.with_shrink(shrink_hn).with_mutate(mutate_hn).boxed()
+}
+
+/// One-step shrink candidates for a case (A2-1089 regression helper).
+pub fn hn_shrink_candidates(c: &HnCase) -> Vec<HnCase> {
+    let mut v = Vec::new();
+    let _ = shrink_hn(c, &mut |cand| {
+        v.push(cand);
+        ControlFlow::Continue(())
+    });
+    v
+}
