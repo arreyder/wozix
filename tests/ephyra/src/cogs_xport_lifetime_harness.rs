@@ -411,6 +411,8 @@ mod tests {
         assert_eq!(audit.len(), HN_MUTATIONS.len());
         for a in &audit {
             assert!(a.killed, "mutation {} survived ({})", a.mutant, a.killed_by);
+            assert!(!a.killed_by.starts_with("build-error:"), "mutation {} killed by build error, not behaviour: {}", a.mutant, a.killed_by);
+            assert!(!a.killed_by.starts_with("hn:struct:"), "mutation {} killed by struct pin only: {}", a.mutant, a.killed_by);
         }
         let families: BTreeSet<&str> = audit.iter().map(|a| a.family.as_str()).collect();
         assert!(families.len() >= 4, "families: {families:?}");

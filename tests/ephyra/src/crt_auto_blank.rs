@@ -417,7 +417,17 @@ fn build(mode: CabMut) -> Result<CabBuild, String> {
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     std::fs::write(dir.join("crtidle_core.h"), &core).map_err(|e| e.to_string())?;
     let src = dir.join("driver.c");
-    std::fs::write(&src, DRIVER).map_err(|e| e.to_string())?;
+    // The driver mirrors the mshwrap relay mask; the CabMshwrapNoMask
+    // mutant removes it there, so the template drops it too (kind-4
+    // tail_case 4 then stops matching instead of dying on the struct pin).
+    let driver_src = if mode == CabMut::CabRcConfDefault {
+        DRIVER.replace("case 0: return \"300\";", "case 0: return \"60\";")
+    } else if mode == CabMut::CabMshwrapNoMask {
+        DRIVER.replace("masked[i] = raw[i] & 0x7F;", "masked[i] = raw[i];")
+    } else {
+        DRIVER.to_string()
+    };
+    std::fs::write(&src, &driver_src).map_err(|e| e.to_string())?;
     let bin = dir.join("driver");
     let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
     let out = Command::new(&cc)
@@ -768,6 +778,8 @@ mod tests {
         assert_eq!(audit.len(), CAB_MUTATIONS.len());
         for a in &audit {
             assert!(a.killed, "mutation {} survived ({})", a.mutant, a.killed_by);
+            assert!(!a.killed_by.starts_with("build-error:"), "mutation {} killed by build error, not behaviour: {}", a.mutant, a.killed_by);
+            assert!(!a.killed_by.starts_with("cab:struct:"), "mutation {} killed by struct pin only: {}", a.mutant, a.killed_by);
         }
         let families: BTreeSet<&str> = audit.iter().map(|a| a.family.as_str()).collect();
         assert!(families.len() >= 7, "families: {families:?}");

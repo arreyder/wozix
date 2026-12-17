@@ -202,7 +202,7 @@ fn mutated(mode: OtpMut, rel: &str, src: &str) -> Result<String, String> {
         (OtpMut::OtpWiringRemoved, REL_MINIX) =>
             one(src, "python3 -I -B scripts/check-oft-tags.py\n", ""),
         (OtpMut::OtpSelfTestDupRemoved, REL_SCRIPT) =>
-            one(src, "OFT_SOCK equ 6\nOFT_PTYM equ 6\nOFT_PTYS equ 7", "OFT_SOCK equ 6\nOFT_PTYM equ 9\nOFT_PTYS equ 7"),
+            one(src, "OFT_SOCK equ 6\\nOFT_PTYM equ 6\\nOFT_PTYS equ 7", "OFT_SOCK equ 6\\nOFT_PTYM equ 9\\nOFT_PTYS equ 7"),
         (OtpMut::OtpDistinctMsgWrong, REL_SCRIPT) =>
             one(src, "OFT_* tags distinct", "OFT_* tags checked"),
         (OtpMut::OtpPollSingleRemoved, REL_XTERM) =>
@@ -291,7 +291,7 @@ fn probe(build: &OtpBuild, inp: &OtpInput) -> bool {
         (2, 1) => build.script.contains("OFT_[A-Z0-9_]+"),
         (2, 2) => build.script.contains("seen[value] != name"),
         (2, 3) => build.script.contains("startswith('$')"),
-        (2, 4) => build.script.contains("OFT_PTYM equ 6"),
+        (2, 4) => build.script.contains("dup = 'OFT_FREE equ 0\\nOFT_PIPE_R equ 1\\nOFT_SOCK equ 6\\nOFT_PTYM equ 6\\nOFT_PTYS equ 7\\n'"),
         _ => build.script.contains("OFT_* tags distinct"),
     }
 }
@@ -443,6 +443,8 @@ mod tests {
         for a in &audit {
             eprintln!("{}", otp_audit_line(a));
             assert!(a.killed, "mutation {} survived ({})", a.mutant, a.killed_by);
+            assert!(!a.killed_by.starts_with("build-error:"), "mutation {} killed by build error, not behaviour: {}", a.mutant, a.killed_by);
+            assert!(!a.killed_by.starts_with("otp:struct:"), "mutation {} killed by struct pin only: {}", a.mutant, a.killed_by);
         }
         let families: BTreeSet<&str> = audit.iter().map(|a| a.family.as_str()).collect();
         assert!(families.len() >= 3, "families: {families:?}");

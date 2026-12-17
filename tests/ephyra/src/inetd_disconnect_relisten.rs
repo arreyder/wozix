@@ -475,6 +475,7 @@ mod tests {
         for a in &audit {
             eprintln!("{}", idr_audit_line(a));
             assert!(a.killed, "mutation {} survived ({})", a.mutant, a.killed_by);
+            assert!(!a.killed_by.starts_with("idr:struct:"), "mutation {} killed by struct pin only: {}", a.mutant, a.killed_by);
             assert!(!a.killed_by.starts_with("build-error:"), "mutation {} killed by build error, not behaviour: {}", a.mutant, a.killed_by);
         }
         let families: BTreeSet<&str> = audit.iter().map(|a| a.family.as_str()).collect();

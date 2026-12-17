@@ -53,6 +53,7 @@ fn forced_fallback_resolves_every_pinned_slice() {
     check("a2prof_folded_and_buildvcs_contract", a2::a2prof_folded_buildvcs::afb_tree(), a2::a2prof_folded_buildvcs::afb_pins);
     check("pty_open_exclusivity_contract", a2::pty_open_exclusivity::poe_tree(), a2::pty_open_exclusivity::poe_pins);
     check("inetd_multisession_and_pty_audit_contract", a2::inetd_multisession_pty_audit::ima_tree(), a2::inetd_multisession_pty_audit::ima_pins);
+    check("bulkio_page_bound_and_bench_contract", a2::bulkio_page_bound::bpb_tree(), a2::bulkio_page_bound::bpb_pins);
     check("cogs_aq_once_lease", a2::cogs_aq_once_lease::ca_tree(), a2::cogs_aq_once_lease::ca_pins);
     check("cogs_async_fetch", a2::cogs_async_fetch::caf_tree(), a2::cogs_async_fetch::caf_pins);
     check("cogs_hash_pkg_manifest", a2::cogs_hash_pkg_manifest::hp_tree(), a2::cogs_hash_pkg_manifest::hp_pins);

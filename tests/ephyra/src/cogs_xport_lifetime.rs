@@ -568,7 +568,36 @@ fn model_line(inp: &XtInput) -> String {
         (3, 0) => "3 0 1 1 1".into(),
         (3, 1) => "3 -1 22 0".into(),
         (3, _) => "3 0 -1 16".into(),
+        (5, _) => "5 1".into(),
         _ => "4 0 0 5 16 0".into(),
+    }
+}
+
+/// Decl-scope probes over the (possibly mutated) port text.
+fn probe_xt(build: &XtBuild, inp: &XtInput) -> bool {
+    let port = &build.port;
+    match inp.p0 {
+        0 => {
+            let decl = port.find("struct cogs_aq_xport default_xport = {");
+            let getter = port.find("const struct cogs_aq_xport *cogs_port_xport_default(void)");
+            matches!((decl, getter), (Some(d), Some(g)) if d < g)
+        }
+        1 => port.contains("return &default_xport;"),
+        2 => port.contains("*x = default_xport;"),
+        3 => {
+            // File-scope `static const` decl before the getter.
+            let decl = port.find("struct cogs_aq_xport default_xport = {");
+            let getter = port.find("const struct cogs_aq_xport *cogs_port_xport_default(void)");
+            match (decl, getter) {
+                (Some(d), Some(g)) if d < g => {
+                    let line_start = port[..d].rfind('\n').map(|x| x + 1).unwrap_or(0);
+                    port[line_start..d].contains("static const")
+                }
+                _ => false,
+            }
+        }
+        4 => build.fetch.contains("const struct cogs_aq_xport *xport;"),
+        _ => build.fetch.contains("cogs_aq_open(&aq, xport, &port)"),
     }
 }
 
@@ -610,11 +639,23 @@ pub fn run_xt(case: &XtCase, mode: XtMut) -> Result<XtRun, String> {
     }
     let build = build_for(mode)?;
     let mut failures: Vec<String> = Vec::new();
-    let input: String = case.inputs.iter()
+    // Kind-5 inputs are decl-scope probes over the port text (the
+    // function-local-default mutant is only observable there); kinds
+    // 0..=4 go to the compiled driver.
+    let driver_inputs: Vec<&XtInput> = case.inputs.iter().filter(|i| i.kind < 5).collect();
+    let input: String = driver_inputs.iter()
         .map(|i| format!("{} {} {} {} {} {} {} {} {}\n", i.kind, i.p0, i.p1, i.p2, i.p3, i.p4, i.p5, i.p6, i.p7))
         .collect();
     let raw = run_driver(build, input.as_bytes())?;
-    let got: Vec<String> = raw.lines().map(|l| l.to_string()).collect();
+    let mut driver_lines = raw.lines().map(|l| l.to_string());
+    let mut got: Vec<String> = Vec::new();
+    for i in &case.inputs {
+        if i.kind < 5 {
+            got.push(driver_lines.next().unwrap_or_default());
+        } else {
+            got.push(format!("5 {}", if probe_xt(build, i) { 1 } else { 0 }));
+        }
+    }
     let exp: Vec<String> = case.inputs.iter().map(model_line).collect();
     if got.len() != exp.len() {
         failures.push(format!("xt:lines exp={} got={}", exp.len(), got.len()));
@@ -703,6 +744,8 @@ mod tests {
         assert_eq!(audit.len(), XT_MUTATIONS.len());
         for a in &audit {
             assert!(a.killed, "mutation {} survived ({})", a.mutant, a.killed_by);
+            assert!(!a.killed_by.starts_with("build-error:"), "mutation {} killed by build error, not behaviour: {}", a.mutant, a.killed_by);
+            assert!(!a.killed_by.starts_with("xt:struct:"), "mutation {} killed by struct pin only: {}", a.mutant, a.killed_by);
         }
         let families: BTreeSet<&str> = audit.iter().map(|a| a.family.as_str()).collect();
         assert!(families.len() >= 5, "families: {families:?}");
