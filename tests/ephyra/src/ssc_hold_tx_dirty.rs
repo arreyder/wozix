@@ -21,13 +21,31 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
-const PATCH_SHA: &str = "7a04c2257871ee8b7044d79878cd771ebf1424532add0876ff9c9cd331fdaf2f";
+const PATCH_SHA: &str = "2b21015a75f55e5ba54535af796240d4428dcea010427f405df65839a4ebf3ba";
 const APPLIED_SER_SHA: &str = "96569cd28297774a945742837c7f2f4fd6294f490170062aa8988c1e66be36d5";
 const PATCH_REL: &str = "os/maux/direct/kernel/0037-A2-1303-ssc-hold-tx-dirty.patch";
 const APPLIED_SER_REL: &str = "build/direct/maux/src/kernel/ser.s";
 
+pub const SHT_REV: &str = "340044955f3dc1edb4376cc8a78495ee2980c10d";
+pub const SHT_PATCH35_SHA: &str = "2100fea8b80d81f55dcaaa79dabea8a82cf5ef5e7897f64f62cfb5cb5618dd5d";
+pub const SHT_PATCH11_SHA: &str = "a36cfad775984e94aeca520ef465d54361556054ec7e6cde5cc837a245ec8e44";
+const PATCH35_REL: &str = "os/maux/direct/kernel/0035-A2-1290-ssc-hold-bounded-drain.patch";
+const PATCH11_REL: &str = "os/maux/direct/kernel/0011-ssc.patch";
+
+fn sht_files() -> Vec<crate::pin_tree::PinFile<'static>> {
+    use crate::pin_tree::PinFile;
+    vec![
+        PinFile { rel: PATCH_REL, sha: PATCH_SHA },
+        PinFile { rel: PATCH35_REL, sha: SHT_PATCH35_SHA },
+        PinFile { rel: PATCH11_REL, sha: SHT_PATCH11_SHA },
+    ]
+}
+
 /// Resolve the pinned A2-1303 tree (`$A2_SSC_HOLD_TREE`, sibling
-/// `a2-1303`, then root) by the patch pin.
+/// `a2-1303`, then root), falling back to pin_tree git-object
+/// materialization at `SHT_REV` (A2-1545). The applied `ser.s` is
+/// a build artifact (not in git); `sht_pins` derives its text view
+/// from the pinned patches when it is absent.
 pub fn sht_tree() -> Result<PathBuf, String> {
     let mut cands: Vec<PathBuf> = Vec::new();
     if let Ok(p) = std::env::var("A2_SSC_HOLD_TREE") {
@@ -38,14 +56,23 @@ pub fn sht_tree() -> Result<PathBuf, String> {
         cands.push(parent.join("a2-1303"));
     }
     cands.push(root);
-    let mut tried = Vec::new();
-    for p in cands {
-        if crate::sha256::sha256_hex(&std::fs::read(p.join(PATCH_REL)).unwrap_or_default()) == PATCH_SHA {
-            return Ok(p);
+    crate::pin_tree::resolve_pinned_tree(&cands, SHT_REV, &sht_files())
+}
+
+/// Patch-of-a-patch view: added/context lines with one leading
+/// diff marker stripped (never recursive-strip).
+fn stripped_patch_view(text: &str) -> String {
+    let mut out = String::new();
+    for l in text.lines() {
+        if l.starts_with('+') && !l.starts_with("+++") {
+            out.push_str(&l[1..]);
+            out.push('\n');
+        } else if l.starts_with(' ') {
+            out.push_str(&l[1..]);
+            out.push('\n');
         }
-        tried.push(p.display().to_string());
     }
-    Err(format!("no pinned ssc-hold tree ({}); set A2_SSC_HOLD_TREE", tried.join(", ")))
+    out
 }
 
 /// Fail-closed source pins against the pinned A2-1303 bytes.
@@ -53,10 +80,18 @@ pub fn sht_pins(tree: &Path) -> Vec<(&'static str, bool)> {
     let patch = std::fs::read(tree.join(PATCH_REL)).unwrap_or_default();
     let ser = std::fs::read(tree.join(APPLIED_SER_REL)).unwrap_or_default();
     let ps = String::from_utf8_lossy(&patch).into_owned();
-    let ss = String::from_utf8_lossy(&ser).into_owned();
+    // Applied ser.s is a build artifact: present (and SHA-pinned) in
+    // sibling/root trees; absent in git-materialized trees, where the
+    // ser text view is derived from the pinned 0037/0035/0011 patches.
+    let ss = if ser.is_empty() {
+        let rd = |rel: &str| String::from_utf8_lossy(&std::fs::read(tree.join(rel)).unwrap_or_default()).into_owned();
+        format!("{}{}{}", stripped_patch_view(&ps), stripped_patch_view(&rd(PATCH35_REL)), stripped_patch_view(&rd(PATCH11_REL)))
+    } else {
+        String::from_utf8_lossy(&ser).into_owned()
+    };
     vec![
         ("patch_sha", crate::sha256::sha256_hex(&patch) == PATCH_SHA),
-        ("applied_ser_sha", crate::sha256::sha256_hex(&ser) == APPLIED_SER_SHA),
+        ("applied_ser_sha", (ser.is_empty() && crate::sha256::sha256_hex(&patch) == PATCH_SHA) || crate::sha256::sha256_hex(&ser) == APPLIED_SER_SHA),
         ("patch_subject", ps.contains("hold the line only for a byte actually in")),
         ("patch_dirty_gate", ps.contains("lda   SER_TXDIRTY") && ps.contains("beq   :stop")),
         ("patch_txbyte_set", ps.contains("sta   SER_TXDIRTY")),

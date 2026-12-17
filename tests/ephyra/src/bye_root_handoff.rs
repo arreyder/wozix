@@ -30,8 +30,23 @@ const PATCH_RELS: [&str; 2] = [
     "os/maux/direct/kernel/0035-A2-1294-bye-unit-chainboot.patch",
 ];
 
+pub const BRH_REV: &str = "340044955f3dc1edb4376cc8a78495ee2980c10d";
+
+fn brh_files() -> Vec<crate::pin_tree::PinFile<'static>> {
+    use crate::pin_tree::PinFile;
+    vec![
+        PinFile { rel: "os/maux/a2boot/handoff.h", sha: HANDOFF_H_SHA },
+        PinFile { rel: "os/maux/a2boot/stage1.S", sha: STAGE1_SHA },
+        PinFile { rel: "os/maux/a2boot/a2boot.h", sha: A2BOOT_H_SHA },
+        PinFile { rel: "os/maux/a2boot/main.c", sha: MAIN_C_SHA },
+        PinFile { rel: "os/maux/direct/kernel/0036-A2-1294-bye-unit-chainboot.patch", sha: PATCH_SHA },
+    ]
+}
+
 /// Resolve the pinned A2-1303 tree (`$A2_BYE_ROOT_TREE`, sibling
-/// `a2-1303`, then root) by the folded-tree `handoff.h` pin.
+/// `a2-1303`, then root), falling back to pin_tree git-object
+/// materialization at `BRH_REV` (A2-1545; the sibling worktree may
+/// be a dangling symlink after cleanup churn).
 pub fn brh_tree() -> Result<PathBuf, String> {
     let mut cands: Vec<PathBuf> = Vec::new();
     if let Ok(p) = std::env::var("A2_BYE_ROOT_TREE") {
@@ -42,14 +57,7 @@ pub fn brh_tree() -> Result<PathBuf, String> {
         cands.push(parent.join("a2-1303"));
     }
     cands.push(root);
-    let mut tried = Vec::new();
-    for p in cands {
-        if crate::sha256::sha256_hex(&std::fs::read(p.join("os/maux/a2boot/handoff.h")).unwrap_or_default()) == HANDOFF_H_SHA {
-            return Ok(p);
-        }
-        tried.push(p.display().to_string());
-    }
-    Err(format!("no pinned bye-root tree ({}); set A2_BYE_ROOT_TREE", tried.join(", ")))
+    crate::pin_tree::resolve_pinned_tree(&cands, BRH_REV, &brh_files())
 }
 
 fn patch_bytes(tree: &Path) -> Vec<u8> {

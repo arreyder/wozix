@@ -54,6 +54,9 @@ fn forced_fallback_resolves_every_pinned_slice() {
     check("pty_open_exclusivity_contract", a2::pty_open_exclusivity::poe_tree(), a2::pty_open_exclusivity::poe_pins);
     check("inetd_multisession_and_pty_audit_contract", a2::inetd_multisession_pty_audit::ima_tree(), a2::inetd_multisession_pty_audit::ima_pins);
     check("bulkio_page_bound_and_bench_contract", a2::bulkio_page_bound::bpb_tree(), a2::bulkio_page_bound::bpb_pins);
+    check("bye_root_handoff", a2::bye_root_handoff::brh_tree(), a2::bye_root_handoff::brh_pins);
+    check("ssc_hold_tx_dirty", a2::ssc_hold_tx_dirty::sht_tree(), a2::ssc_hold_tx_dirty::sht_pins);
+    check("msh_fork_lc_reload_and_stage_runner_contract", a2::msh_fork_lc_reload::mfr_tree(), a2::msh_fork_lc_reload::mfr_pins);
     check("cogs_aq_once_lease", a2::cogs_aq_once_lease::ca_tree(), a2::cogs_aq_once_lease::ca_pins);
     check("cogs_async_fetch", a2::cogs_async_fetch::caf_tree(), a2::cogs_async_fetch::caf_pins);
     check("cogs_hash_pkg_manifest", a2::cogs_hash_pkg_manifest::hp_tree(), a2::cogs_hash_pkg_manifest::hp_pins);

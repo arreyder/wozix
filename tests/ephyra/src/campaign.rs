@@ -89,6 +89,7 @@ use crate::case::{
     PoeCase, poe_gen,
     ImaCase, ima_gen,
     BpbCase, bpb_gen,
+    MfrCase, mfr_gen,
     LhiCase, LhiInput, lhi_gen,
     CdfCase, cdf_gen,
     MrrCase, mrr_gen,
@@ -2028,6 +2029,7 @@ find_arms! {
     "pty_open_exclusivity_contract" => poe_gen(), PoeCase, crate::pty_open_exclusivity::run_poe_clean;
     "inetd_multisession_and_pty_audit_contract" => ima_gen(), ImaCase, crate::inetd_multisession_pty_audit::run_ima_clean;
     "bulkio_page_bound_and_bench_contract" => bpb_gen(), BpbCase, crate::bulkio_page_bound::run_bpb_clean;
+    "msh_fork_lc_reload_and_stage_runner_contract" => mfr_gen(), MfrCase, crate::msh_fork_lc_reload::run_mfr_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4786,7 +4788,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 107] = [
+const SLICES: [(&str, SliceFn); 108] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4894,6 +4896,7 @@ const SLICES: [(&str, SliceFn); 107] = [
     ("pty_open_exclusivity_contract", run_poe_slice),
     ("inetd_multisession_and_pty_audit_contract", run_ima_slice),
     ("bulkio_page_bound_and_bench_contract", run_bpb_slice),
+    ("msh_fork_lc_reload_and_stage_runner_contract", run_mfr_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -8661,6 +8664,63 @@ fn run_bpb_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("bulkio_page_bound_and_bench_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_mfr_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<MfrCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_msh_fork_lc_reload_and_stage_runner_contract", seed, budget), mfr_gen(), |case: MfrCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            for inp in &case.inputs {
+                match inp.kind {
+                    0 => { a.coverage.insert("mfr_reload_resolution".into()); }
+                    1 => { a.coverage.insert("mfr_stage_runner".into()); }
+                    _ => { a.coverage.insert("mfr_audit_contract".into()); }
+                }
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::msh_fork_lc_reload::run_mfr_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::msh_fork_lc_reload::mfr_witness_case());
+    let modes = crate::msh_fork_lc_reload::MFR_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::msh_fork_lc_reload::run_mfr(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::msh_fork_lc_reload::run_mfr(c, crate::msh_fork_lc_reload::MfrMut::Clean),
+            crate::msh_fork_lc_reload::run_mfr(c, crate::msh_fork_lc_reload::MfrMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("msh_fork_lc_reload_and_stage_runner_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 fn run_pt_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
