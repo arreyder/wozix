@@ -209,6 +209,29 @@ class TestZpAdvisor(unittest.TestCase):
         for c in result["candidates"]:
             self.assertLess(c["zp_bytes"], 4096, c)
 
+    def test_a2prof_ranked_json_bridge(self):
+        # A2-1442/A2-1443: the checked-in a2prof -json ranked fixture
+        # (scripts/testdata/a2prof-ranked-sample.json, matching
+        # internal/prof Summary/FuncStat) feeds --profile directly; refs
+        # inside smc_target ($0800) attribute its per-instruction average
+        # (10000/1000 = 10) as dynamic cycles.
+        mpath = self.dir / "TEST_Output.txt"
+        mpath.write_text(MERLIN)
+        rpath = pathlib.Path(HERE) / "testdata" / "a2prof-ranked-sample.json"
+        self.assertTrue(rpath.is_file(), "checked-in a2prof fixture missing")
+        fixture = json.loads(rpath.read_text())
+        self.assertIn("flat_cycles", fixture["functions"][0])
+        r = run_advisor(str(mpath), "--profile", str(rpath), "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        cands = self.by_name(json.loads(r.stdout))
+        self.assertGreater(cands["hot2"]["dynamic_cycles_saved"], 0)
+        self.assertEqual(cands["hot2"]["dynamic_cycles_saved"], 10)
+
+    def test_a2zp_self_test(self):
+        r = run_advisor("--self-test")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("SELF-TEST PASS", r.stdout)
+
     def test_missing_artifact_errors(self):
         r = run_advisor(str(self.dir / "nope.lbl"))
         self.assertNotEqual(r.returncode, 0)

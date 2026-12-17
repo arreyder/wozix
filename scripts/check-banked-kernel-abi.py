@@ -148,6 +148,62 @@ def b1call(sym, flat):
     require(flat[off:off+len(code)] == code, 'B1_CALL dispatch/bank/stack sequence')
 
 
+BANK1_VECTORS = ('B1_DUP2_SET', 'B1_DUP2', 'B1_FDSTAT', 'B1_PSTAT',
+                 'B1_SIGNAL', 'B1_SIGPEND', 'B1_POOL_INIT', 'B1_SIG_TST',
+                 'B1_SIG_ZRO', 'B1_SIG_INH', 'B1_SIG_DSP')
+
+
+def bank1_code_offset(vectors=BANK1_VECTORS):
+    """CODE starts right after the fixed-slot jmp vector table (3 B each).
+    Derived from the vector list so appending a vector (A2-1438) shifts the
+    walk instead of silently misaligning every CODE row."""
+    return 3 * len(vectors)
+
+
+_BANK1_RES_RE = re.compile(
+    r'^[0-9A-F]{6}r\s+\d+\s+'
+    r'(?:(?:[0-9A-F]{2}|rr)(?: (?:[0-9A-F]{2}|rr))*\s+)?'
+    r'(?:[\w@]+:\s+)?\.res\s+(\$[0-9A-Fa-f]+|\d+)\s*(?:;.*)?$')
+_BANK1_INSTR_RE = re.compile(
+    r'^[0-9A-F]{6}r\s+\d+\s+'
+    r'(?:((?:[0-9A-F]{2}|rr)(?: (?:[0-9A-F]{2}|rr))*)\s+)?'
+    r'(?:[\w@]+:\s+)?([a-z]{3}(?:@[\w]+)?)(?:\s+(.*?))?\s*$')
+
+
+def walk_bank1_listing(listing, start, code_offset):
+    """Walk a ca65 -l listing for the bank-1 island.
+
+    Returns [(pc, raw, op, toks), ...] for instructions and
+    [(pc, None, '.res', count), ...] for storage rows.  Handles `.res`
+    rows (advance pc by the reserved count; an unparsable count is a hard
+    failure, never a silent skip) and ca65 `bne@label` mnemonic forms
+    (normalized to the plain mnemonic)."""
+    entries = []
+    pc = start
+    for line in listing.splitlines():
+        if line.startswith('.segment "CODE"'):
+            pc = start + code_offset
+            continue
+        m = _BANK1_RES_RE.match(line)
+        if m:
+            tok = m.group(1)
+            count = int(tok[1:], 16) if tok.startswith('$') else int(tok)
+            entries.append((pc, None, '.res', count))
+            pc += count
+            continue
+        if '.res' in line and re.match(r'^[0-9A-F]{6}r\s+\d+\s+', line):
+            raise SystemExit('bank1: unparsable .res row: %r' % line)
+        m = _BANK1_INSTR_RE.match(line)
+        if not m or not m.group(1):
+            continue
+        toks = m.group(1).split()
+        raw = bytes.fromhex(''.join(t if t != 'rr' else '00' for t in toks))
+        op = m.group(2).split('@')[0]
+        entries.append((pc, raw, op, toks))
+        pc += len(raw)
+    return entries
+
+
 def bank1(sym, image, listing):
     """A2-1085: the Apple LC bank 1 island. Vectors, extent, an instruction
     walk bound to the linked bytes, no I/O or KSEG-tail operands, no IRQ
@@ -157,27 +213,17 @@ def bank1(sym, image, listing):
     end = start + len(image)
     require(end <= 0xE000, 'bank1 island past $DFFF')
     require(end <= 0xDFFB, 'bank1 island uses the KSEG $DFFB-$DFFF cells')
-    vectors = ('B1_DUP2_SET', 'B1_DUP2', 'B1_FDSTAT', 'B1_PSTAT',
-               'B1_SIGNAL', 'B1_SIGPEND', 'B1_POOL_INIT', 'B1_SIG_TST',
-               'B1_SIG_ZRO', 'B1_SIG_INH', 'B1_SIG_DSP')
+    vectors = BANK1_VECTORS
     for i, name in enumerate(vectors):
         require(sym[name] == start + 3 * i, 'bank1 vector ' + name)
         require(image[3 * i] == 0x4C, 'bank1 vector opcode ' + name)
-    pc = start
     covered = set()
     instructions = 0
-    for line in listing.splitlines():
-        if line.startswith('.segment "CODE"'):
-            pc = start + 33         # VEC is the first 33 bytes (11 x jmp)
+    for pc, raw, op, toks in walk_bank1_listing(
+            listing, start, bank1_code_offset(vectors)):
+        if op == '.res':
+            covered.update(range(pc, pc + toks))
             continue
-        m = re.match(r'^[0-9A-F]{6}r\s+\d+\s+'
-                     r'(?:((?:[0-9A-F]{2}|rr)(?: (?:[0-9A-F]{2}|rr))*)\s+)?'
-                     r'(?:[\w@]+:\s+)?([a-z]{3})(?:\s+(.*?))?\s*$', line)
-        if not m or not m.group(1):
-            continue
-        toks = m.group(1).split()
-        raw = bytes.fromhex(''.join(t if t != 'rr' else '00' for t in toks))
-        op = m.group(2)
         got = image[pc - start:pc - start + len(raw)]
         for i, t in enumerate(toks):
             if t != 'rr':
@@ -195,7 +241,6 @@ def bank1(sym, image, listing):
                     'bank1 KSEG-tail operand at $%04X' % pc)
             require(target < start or start <= target < end or target >= 0xE000,
                     'bank1 operand $%04X leaves flat/island at $%04X' % (target, pc))
-        pc += len(raw)
     require(covered == set(range(start, end)), 'bank1 unreviewed byte')
     print('  bank1: %d instructions, %d B island, no I/O/IRQ ops' %
           (instructions, len(image)))
@@ -254,6 +299,55 @@ def bank59(sym):
     print(f'  B59: {count} disassembly rows, page-one switches and resident IRQ gap checked')
 
 
+def self_test_synthetic():
+    """A2-1438 synthetic controls (no build artifacts needed): the CODE
+    offset follows the vector count, `.res` rows advance the walk, and
+    ca65 `bne@label` forms parse as the plain mnemonic."""
+    def expect_fail(fn, label):
+        try:
+            fn()
+        except SystemExit:
+            return
+        raise SystemExit('banked ABI: self-test %s did not fail' % label)
+
+    require(bank1_code_offset() == 33, 'default vector offset')
+    require(bank1_code_offset(('A', 'B', 'C')) == 9, '3-vector offset')
+    start = 0xD000
+    sym = {n: start + 3 * i for i, n in enumerate(BANK1_VECTORS)}
+    code_off = bank1_code_offset()
+    body = bytes.fromhex('A9 00') + bytes(3) + bytes.fromhex('D0 05')
+    image = b''.join(b'\x4c\x21\xd0' for _ in BANK1_VECTORS) + body
+    # The 11 vector jmps appear in the VEC segment; CODE rows then use the
+    # derived offset. `.res 3` reserves the 3 zero bytes; `bne@L1` is the
+    # ca65 attached-label mnemonic form.
+    listing = '\n'.join(
+        ['00D000r  1  4C 21 D0  jmp $D021'] +
+        ['00D003r  1  4C 21 D0  jmp $D021'] * (len(BANK1_VECTORS) - 1) +
+        ['.segment "CODE"',
+         '00D021r  2  A9 00     lda #$00',
+         '00D023r  1  .res 3',
+         '00D026r  2  D0 05     bne@L1',
+         ''])
+    entries = walk_bank1_listing(listing, start, code_off)
+    require(entries[-1][2] == 'bne', 'bne@label not normalized: %r' % (entries[-1],))
+    require(any(e[2] == '.res' and e[3] == 3 for e in entries), '.res row lost')
+    bank1(sym, image, listing)
+    bad_listing = listing.replace('.res 3', '.res $ZZ')
+    expect_fail(lambda: walk_bank1_listing(bad_listing, start, code_off),
+                'unparsable .res count')
+    expect_fail(lambda: bank1(sym, image, listing.replace('D0 05', 'D0 06')),
+                'synthetic listing mismatch')
+    # A 3-vector synthetic island walks cleanly at the derived offset 9.
+    sym3 = {'B1_DUP2_SET': start, 'B1_DUP2': start + 3, 'B1_FDSTAT': start + 6}
+    img3 = b'\x4c\x09\xd0' * 3 + bytes.fromhex('A9 00 60')
+    lst3 = '\n'.join(['00D000r  1  4C 09 D0  jmp $D009'] * 3 +
+                     ['.segment "CODE"', '00D009r  2  A9 00  lda #$00',
+                      '00D00Br  1  60     rts', ''])
+    entries3 = walk_bank1_listing(lst3, start, bank1_code_offset(tuple(sym3)))
+    require(entries3[3][0] == start + 9, '3-vector CODE pc $%04X' % entries3[3][0])
+    print('  self-test synthetic: vector-derived offset, .res, bne@label PASS')
+
+
 def self_test(sym, flat, image, listing):
     """A2-1085 negative controls: each mutation must fail its gate."""
     def expect_fail(fn, label):
@@ -280,9 +374,16 @@ def self_test(sym, flat, image, listing):
     expect_fail(lambda: bank1(dict(sym, B1_FDSTAT=0xD009), image, listing),
                 'bank1 constant')
     print('  self-test: 5 negative controls rejected')
+    self_test_synthetic()
 
 
 def main():
+    if '--self-test' in sys.argv and not (K / 'MAUXPLAY.SYSTEM_Output.txt').exists():
+        # Bare tree (no build artifacts): the synthetic controls are the
+        # self-test; the full gate needs a built direct image.
+        self_test_synthetic()
+        print('check-banked-kernel-abi: PASS (self-test only, no build artifacts)')
+        return
     text = (K / 'MAUXPLAY.SYSTEM_Output.txt').read_text()
     sym = {n: int(x, 16) for n, x in re.findall(r'^ *(\w+) += +\$([0-9A-F]+) *$', text, re.M)}
     flat = (K / 'MAUXPLAY.SYSTEM').read_bytes()
