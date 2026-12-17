@@ -12,6 +12,7 @@
 #include "wpuctl_core.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int checks = 0, failures = 0;
@@ -585,6 +586,46 @@ static void scenario_bench_xor(void)
     CHECK(wpuctl_list(&client, mods, 4, &count, NULL) == WCTL_OK && count == 0u);
 }
 
+static void scenario_file_module(void)
+{
+    static uint8_t img[WCTL_MOD_MAX];
+    static uint8_t big[WCTL_MOD_MAX + 1u];
+    uint16_t n = 0u, got = 0u;
+    uint32_t result = 0u;
+    uint8_t out[4];
+    int rc;
+    uint16_t i;
+
+    setup(1);
+    /* load -f core path: write mod_add to disk, read it back whole */
+    CHECK(write_file("/tmp/wozix-1574-mod.wpu", mod_add, len_add) == 0);
+    CHECK(wpuctl_read_input_file("/tmp/wozix-1574-mod.wpu", img,
+                                 (uint16_t)sizeof img, &n) == 0 &&
+          n == (uint16_t)len_add && memcmp(img, mod_add, len_add) == 0);
+    CHECK(wpuctl_load(&client, img, n) == WCTL_OK);
+    rc = wpuctl_exec(&client, 0xA204, NULL, 0, 0, &result, out, &got);
+    CHECK(rc == WCTL_OK && result == 42u);
+    CHECK(wpuctl_unload(&client, 0xA204) == WCTL_OK);
+
+    /* missing file */
+    CHECK(wpuctl_read_input_file("/tmp/wozix-1574-nope.wpu", img,
+                                 (uint16_t)sizeof img, &n) != 0);
+    /* oversized file: rejected, never truncated */
+    for (i = 0; i < (uint16_t)sizeof big; i++)
+        big[i] = 0x5Au;
+    CHECK(write_file("/tmp/wozix-1574-big.wpu", big, sizeof big) == 0);
+    CHECK(wpuctl_read_input_file("/tmp/wozix-1574-big.wpu", img,
+                                 (uint16_t)sizeof img, &n) == -2);
+    /* too-small image refused locally; truncated image rejected by verify */
+    CHECK(wpuctl_load(&client, img, 8) == WCTL_E_BADARG);
+    CHECK(write_file("/tmp/wozix-1574-trunc.wpu", mod_add, 20) == 0);
+    CHECK(wpuctl_read_input_file("/tmp/wozix-1574-trunc.wpu", img,
+                                 (uint16_t)sizeof img, &n) == 0 && n == 20u);
+    rc = wpuctl_load(&client, img, n);
+    CHECK(rc == WCTL_E_REJECTED && client.last_status == WCTL_BST_VERIFY);
+    CHECK(wpuctl_ping(&client) == WCTL_OK);
+}
+
 static void scenario_missing_slot(void)
 {
     wpuctl_caps_t caps;
@@ -600,6 +641,22 @@ static void scenario_missing_slot(void)
 
 int main(void)
 {
+    const char *dump = getenv("WPUCTL_DUMP_BUILTIN_DIR");
+    if (dump) {
+        static uint8_t img[WCTL_BUILTIN_SUM_LEN];
+        uint16_t len = 0u;
+        char path[512];
+        if (wpuctl_builtin_build("sum", img, (uint16_t)sizeof img, &len, NULL) == 0) {
+            snprintf(path, sizeof path, "%s/sum.wpu", dump);
+            if (write_file(path, img, len) != 0)
+                return 1;
+        }
+        if (wpuctl_builtin_build("xor", img, (uint16_t)sizeof img, &len, NULL) == 0) {
+            snprintf(path, sizeof path, "%s/xor.wpu", dump);
+            if (write_file(path, img, len) != 0)
+                return 1;
+        }
+    }
     check_constants();
     check_helpers();
     build_modules();
@@ -607,6 +664,7 @@ int main(void)
     scenario_list();
     scenario_builtin();
     scenario_bench_xor();
+    scenario_file_module();
     scenario_rejections();
     scenario_missing_slot();
     printf("test_wpuctl_loopback: %d checks, %d failures\n", checks, failures);

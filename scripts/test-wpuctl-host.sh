@@ -87,4 +87,70 @@ fi
 rm -rf "$seed_src" "$seed_dst"
 echo "clean-seed helper (--git mode): PASS"
 
+echo "== wpuasm self-test + built-in parity + round-trip (A2-1574) =="
+python3 -I -B tools/wpuasm.py --self-test
+wasm_tmp=$(mktemp -d)
+cat > "$wasm_tmp/sum.wpuasm" <<'EOF'
+.module_id 0xA250
+.mem_ceiling 256
+.stack_ceiling 8
+.fuel 1000
+.caps reduce
+.import REDUCE_SUM reduce
+    push 0
+    push 256
+    call_host REDUCE_SUM
+    ret
+EOF
+cat > "$wasm_tmp/xor.wpuasm" <<'EOF'
+.module_id 0xA251
+.mem_ceiling 256
+.stack_ceiling 8
+.fuel 1000
+.caps xor_fold
+.import XOR_FOLD xor_fold
+    push 0
+    push 256
+    call_host XOR_FOLD
+    ret
+EOF
+cat > "$wasm_tmp/loop.wpuasm" <<'EOF'
+.module_id 0x42
+start:
+    push 1
+    jnz start
+    jmp done
+    nop
+done:
+    ret
+EOF
+python3 -I -B tools/wpuasm.py asm "$wasm_tmp/sum.wpuasm" -o "$wasm_tmp/sum.wpu"
+python3 -I -B tools/wpuasm.py asm "$wasm_tmp/xor.wpuasm" -o "$wasm_tmp/xor.wpu"
+python3 -I -B tools/wpuasm.py asm "$wasm_tmp/loop.wpuasm" -o "$wasm_tmp/loop.wpu"
+# C-core built-in images dumped by the loopback binary must match byte-for-byte
+mkdir -p "$wasm_tmp/dump"
+WPUCTL_DUMP_BUILTIN_DIR="$wasm_tmp/dump" \
+    firmware/wpu-rp2350/build/test_wpuctl_loopback_plain >/dev/null
+cmp "$wasm_tmp/dump/sum.wpu" "$wasm_tmp/sum.wpu"
+cmp "$wasm_tmp/dump/xor.wpu" "$wasm_tmp/xor.wpu"
+# asm -> dis -> asm round-trip byte-identical; malformed dis fails nonzero
+python3 -I -B tools/wpuasm.py dis "$wasm_tmp/loop.wpu" -o "$wasm_tmp/loop2.wpuasm"
+python3 -I -B tools/wpuasm.py asm "$wasm_tmp/loop2.wpuasm" -o "$wasm_tmp/loop2.wpu"
+cmp "$wasm_tmp/loop.wpu" "$wasm_tmp/loop2.wpu"
+printf 'tiny' > "$wasm_tmp/bad.wpu"
+if python3 -I -B tools/wpuasm.py dis "$wasm_tmp/bad.wpu" >/dev/null 2>&1; then
+    echo "wpuasm: malformed image was accepted" >&2; exit 1
+fi
+rm -rf "$wasm_tmp"
+echo "wpuasm parity/round-trip: PASS"
+
+echo "== build-direct-minix-image.sh bash guard (A2-1574) =="
+guard_out=$(mktemp)
+if sh scripts/build-direct-minix-image.sh >"$guard_out" 2>&1; then
+    echo "bash guard: sh invocation unexpectedly succeeded" >&2; exit 1
+fi
+grep -q "bash scripts/build-direct-minix-image.sh" "$guard_out"
+rm -f "$guard_out"
+echo "bash guard: PASS"
+
 echo "test-wpuctl-host: PASS"

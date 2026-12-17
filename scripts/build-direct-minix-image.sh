@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+# POSIX-sh guard (A2-1574): this script uses bash arrays; under sh/dash it
+# would die with a cryptic syntax error. Keep this POSIX-clean and first.
+case "${BASH_VERSION:-}" in
+    "") echo "error: run via bash: bash scripts/build-direct-minix-image.sh [...]" >&2; exit 2 ;;
+esac
 # build-direct-minix-image.sh [--out FILE] [--cmdline "..."] [options] --
 # A2-879: a Minix v2 volume that boots maux with no ProDOS:
 #   block 0    a2boot stage 1        /boot/a2boot  stage 2
