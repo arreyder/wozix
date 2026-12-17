@@ -66,6 +66,7 @@ use crate::case::{
     BcCase, bc_gen,
     VfCase, vf_gen,
     VbCase, vb_gen,
+    XmCase, xm_gen,
     LhiCase, LhiInput, lhi_gen,
     CdfCase, cdf_gen,
     MrrCase, mrr_gen,
@@ -1982,6 +1983,7 @@ find_arms! {
     "bench_cmd_audit_contract" => bc_gen(), BcCase, crate::bench_cmd_audit_contract::run_bc_clean;
     "vfs_mount_fallback" => vf_gen(), VfCase, crate::vfs_mount_fallback::run_vf_clean;
     "verbose_boot_rc_conf" => vb_gen(), VbCase, crate::verbose_boot_rc_conf::run_vb_clean;
+    "a2xterm_mock_x11_spans" => xm_gen(), XmCase, crate::a2xterm_mock_x11_spans::run_xm_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4740,7 +4742,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 84] = [
+const SLICES: [(&str, SliceFn); 85] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4825,6 +4827,7 @@ const SLICES: [(&str, SliceFn); 84] = [
     ("bench_cmd_audit_contract", run_bc_slice),
     ("vfs_mount_fallback", run_vf_slice),
     ("verbose_boot_rc_conf", run_vb_slice),
+    ("a2xterm_mock_x11_spans", run_xm_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -7169,6 +7172,68 @@ fn run_vb_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("verbose_boot_rc_conf", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_xm_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<XmCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_a2xterm_mock_x11_spans", seed, budget), xm_gen(), |case: XmCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            for inp in &case.inputs {
+                a.coverage.insert(if inp.kind == 0 { "span_assembly".into() } else { "exit_trigger".into() });
+                if inp.kind == 0 && inp.p6 == 1 {
+                    a.coverage.insert("spans_out_of_order".into());
+                }
+                if inp.kind == 1 && inp.p3 == 1 {
+                    a.coverage.insert("incomplete_marker".into());
+                }
+                if inp.kind == 1 && inp.p2 == 1 {
+                    a.coverage.insert("row_one_trigger".into());
+                }
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::a2xterm_mock_x11_spans::run_xm_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::a2xterm_mock_x11_spans::xm_witness_case());
+    let modes = crate::a2xterm_mock_x11_spans::XM_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::a2xterm_mock_x11_spans::run_xm(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::a2xterm_mock_x11_spans::run_xm(c, crate::a2xterm_mock_x11_spans::XmMut::Clean),
+            crate::a2xterm_mock_x11_spans::run_xm(c, crate::a2xterm_mock_x11_spans::XmMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("a2xterm_mock_x11_spans", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 fn run_pt_slice(seeds: &[u64], per_seed: u64) -> SliceReport {

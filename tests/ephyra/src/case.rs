@@ -18109,3 +18109,207 @@ fn mutate_vb(c: &VbCase, g: &mut Source) -> VbCase {
 pub fn vb_gen() -> impl ephyra::Gen<Value = VbCase> {
     gen_vb.with_shrink(shrink_vb).with_mutate(mutate_vb).boxed()
 }
+
+// ---- a2xterm_mock_x11_spans slice (A2-1464, ROCK-85) ----
+
+/// Upper bound on inputs per `XmCase` (witness bundle needs ~30).
+pub const XM_MAX_INPUTS: usize = 48;
+
+/// One a2xterm mock-X11 scenario:
+///   kind 0 (span assembly): `p0/p2/p4` = span start columns, `p1/p3/p5` =
+///   span lengths (0 = no such span; text i is ('a'+i) repeated), `p6` =
+///   1 draws the spans in reverse order, `p7` = cell row;
+///   kind 1 (exit trigger): `p0` = marker split (1..4), `p1` = 1 draws the
+///   tail span first, `p2` = cell row, `p3` = 1 drops the marker's last
+///   character (the marker must never fire).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct XmInput {
+    pub kind: u8,
+    pub p0: u32,
+    pub p1: u32,
+    pub p2: u32,
+    pub p3: u32,
+    pub p4: u32,
+    pub p5: u32,
+    pub p6: u32,
+    pub p7: u32,
+}
+
+impl XmInput {
+    fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32, p4: u32, p5: u32, p6: u32, p7: u32) -> XmInput {
+        XmInput { kind, p0, p1, p2, p3, p4, p5, p6, p7 }
+    }
+}
+
+pub const XM_COLS: [u32; 9] = [0, 4, 10, 20, 40, 60, 70, 76, 79];
+pub const XM_LENS: [u32; 6] = [0, 1, 5, 10, 20, 40];
+pub const XM_SPLITS: [u32; 4] = [1, 2, 3, 4];
+pub const XM_ROWS: [u32; 2] = [0, 1];
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct XmCase {
+    pub inputs: Vec<XmInput>,
+}
+
+impl XmCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= XM_MAX_INPUTS
+            && self.inputs.iter().all(|i| match i.kind {
+                0 => i.p0 <= 79 && i.p1 <= 40 && i.p2 <= 79 && i.p3 <= 40
+                    && i.p4 <= 79 && i.p5 <= 40 && i.p6 <= 1 && i.p7 <= 1,
+                1 => (1..=4).contains(&i.p0) && i.p1 <= 1 && i.p2 <= 1 && i.p3 <= 1
+                    && i.p4 == 0 && i.p5 == 0 && i.p6 == 0 && i.p7 == 0,
+                _ => false,
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64
+            + self.inputs.iter().map(|i| {
+                (i.kind as u64) + i.p0 as u64 + i.p1 as u64 + i.p2 as u64 + i.p3 as u64
+                    + i.p4 as u64 + i.p5 as u64 + i.p6 as u64 + i.p7 as u64
+            }).sum::<u64>()
+    }
+}
+
+/// One tripwire per `a2xterm_mock_x11_spans::XM_MUTATIONS` family.
+pub fn xm_witness_inputs() -> Vec<XmInput> {
+    let mut v: Vec<XmInput> = Vec::new();
+    // Span assembly corners: overlap, right clamp, out of order, row 1.
+    v.push(XmInput::new(0, 0, 40, 10, 40, 20, 40, 0, 0));
+    v.push(XmInput::new(0, 60, 40, 70, 40, 76, 40, 0, 0));
+    v.push(XmInput::new(0, 0, 40, 10, 40, 20, 40, 1, 0));
+    v.push(XmInput::new(0, 0, 5, 5, 5, 10, 5, 0, 1));
+    v.push(XmInput::new(0, 79, 1, 79, 40, 0, 0, 1, 0));
+    v.push(XmInput::new(0, 4, 5, 4, 5, 4, 5, 0, 0));
+    v.push(XmInput::new(0, 0, 1, 0, 0, 0, 0, 0, 0));
+    v.push(XmInput::new(0, 20, 20, 0, 20, 40, 20, 0, 0));
+    // Exit trigger: every split, both draw orders, both rows.
+    for split in XM_SPLITS {
+        for order in [0u32, 1] {
+            for row in XM_ROWS {
+                v.push(XmInput::new(1, split, order, row, 0, 0, 0, 0, 0));
+            }
+        }
+    }
+    // The incomplete marker must never fire.
+    for split in [2u32, 3] {
+        v.push(XmInput::new(1, split, 0, 0, 1, 0, 0, 0, 0));
+    }
+    v
+}
+
+fn xm_input(g: &mut Source) -> XmInput {
+    if g.int(0u32..2) == 0 {
+        XmInput::new(
+            0,
+            *g.pick(&XM_COLS),
+            *g.pick(&XM_LENS),
+            *g.pick(&XM_COLS),
+            *g.pick(&XM_LENS),
+            *g.pick(&XM_COLS),
+            *g.pick(&XM_LENS),
+            *g.pick(&[0u32, 1]),
+            *g.pick(&XM_ROWS),
+        )
+    } else {
+        XmInput::new(
+            1,
+            *g.pick(&XM_SPLITS),
+            *g.pick(&[0u32, 1]),
+            *g.pick(&XM_ROWS),
+            *g.pick(&[0u32, 1]),
+            0,
+            0,
+            0,
+            0,
+        )
+    }
+}
+
+fn gen_xm(g: &mut Source) -> XmCase {
+    let mut inputs: Vec<XmInput> = Vec::new();
+    match g.int(0u32..5) {
+        0 => inputs = xm_witness_inputs(),
+        1 => {
+            for split in XM_SPLITS {
+                inputs.push(XmInput::new(1, split, 0, 0, 0, 0, 0, 0, 0));
+            }
+        }
+        2 => {
+            let n = g.int(2usize..=XM_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(xm_input(g));
+            }
+        }
+        3 => {
+            inputs = vec![xm_input(g), xm_input(g)];
+        }
+        _ => {
+            let n = g.int(1usize..=XM_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(xm_input(g));
+            }
+        }
+    }
+    inputs.truncate(XM_MAX_INPUTS);
+    XmCase { inputs }
+}
+
+fn shrink_xm(c: &XmCase, visitor: &mut dyn FnMut(XmCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: XmCase, visitor: &mut dyn FnMut(XmCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(XmCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        for field in 0..4usize {
+            let old = match field {
+                0 => c.inputs[i].p0,
+                1 => c.inputs[i].p1,
+                2 => c.inputs[i].p2,
+                _ => c.inputs[i].p3,
+            };
+            if old == 0 {
+                continue;
+            }
+            let mut cand = c.clone();
+            match field {
+                0 => cand.inputs[i].p0 = 0,
+                1 => cand.inputs[i].p1 = 0,
+                2 => cand.inputs[i].p2 = 0,
+                _ => cand.inputs[i].p3 = 0,
+            }
+            if !cand.in_support() {
+                continue;
+            }
+            try_visit(cand, visitor)?;
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_xm(c: &XmCase, g: &mut Source) -> XmCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = xm_input(g);
+    } else if m.inputs.len() < XM_MAX_INPUTS {
+        m.inputs.push(xm_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the a2xterm_mock_x11_spans slice, shrinker/mutator attached.
+pub fn xm_gen() -> impl ephyra::Gen<Value = XmCase> {
+    gen_xm.with_shrink(shrink_xm).with_mutate(mutate_xm).boxed()
+}

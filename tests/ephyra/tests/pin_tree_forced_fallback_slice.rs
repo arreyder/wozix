@@ -31,6 +31,7 @@ fn forced_fallback_resolves_every_pinned_slice() {
     check("bench_cmd_audit_contract", a2::bench_cmd_audit_contract::bc_tree(), a2::bench_cmd_audit_contract::bc_pins);
     check("vfs_mount_fallback", a2::vfs_mount_fallback::vf_tree(), a2::vfs_mount_fallback::vf_pins);
     check("verbose_boot_rc_conf", a2::verbose_boot_rc_conf::vb_tree(), a2::verbose_boot_rc_conf::vb_pins);
+    check("a2xterm_mock_x11_spans", a2::a2xterm_mock_x11_spans::xm_tree(), a2::a2xterm_mock_x11_spans::xm_pins);
     check("cogs_aq_once_lease", a2::cogs_aq_once_lease::ca_tree(), a2::cogs_aq_once_lease::ca_pins);
     check("cogs_async_fetch", a2::cogs_async_fetch::caf_tree(), a2::cogs_async_fetch::caf_pins);
     check("cogs_hash_pkg_manifest", a2::cogs_hash_pkg_manifest::hp_tree(), a2::cogs_hash_pkg_manifest::hp_pins);
