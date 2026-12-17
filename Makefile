@@ -527,6 +527,15 @@ $(BIN)/maux-llvm/httpget.bin: apps/maux/httpget.c apps/maux/cogsfetch_core.h $(M
 	bid=$$($(MAUX_LC_BID) --flags "MAUX_LC=1 -mcpu=mos65c02 -Oz -DHTTPGET_USE_LC"); \
 	MAUX_LC=1 $(MAUX_LLVM) -Oz -DHTTPGET_USE_LC -Wl,--defsym=__maux_lc_build_id=0x$$bid -Wl,-Map=$(@:.bin=.map) -o $@ $< $(COGS_LC_OBJS)
 
+# A2-1469: top -c drives the same owned CoGS engine as httpget, so it uses the
+# same Language Card overlay. The engine plus its lease/VFS pull-ins are ~7.3
+# KiB of .lc.text at $D000; keeping them off the flat image is what leaves the
+# soft stack its room (check-tool-stack: main 2,999 B in room 9,166 B).
+$(BIN)/maux-llvm/top.bin: apps/maux/top.c $(MAUX_APP_HDRS) $(MAUX_NETD_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0-lc.o $(COGS_LC_OBJS) sdk/maux/llvm-mos/link-lc.ld $(MAUX_LLVM) scripts/lc-build-id.py
+	@mkdir -p $(@D)
+	bid=$$($(MAUX_LC_BID) --flags "MAUX_LC=1 -mcpu=mos65c02 -Oz -DTOP_USE_LC"); \
+	MAUX_LC=1 $(MAUX_LLVM) -Oz -DTOP_USE_LC -Wl,--defsym=__maux_lc_build_id=0x$$bid -Wl,-Map=$(@:.bin=.map) -o $@ $< $(COGS_LC_OBJS)
+
 $(BIN)/maux-llvm/%.bin: apps/maux/%.c $(MAUX_APP_HDRS) $(MAUX_NETD_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Os -Wl,-Map=$(@:.bin=.map) -o $@ $<
@@ -544,6 +553,13 @@ cogsbench: $(BIN)/maux-llvm/cogsbench.bin ## A2CoGS throughput benchmark (A2-136
 .PHONY: cogsfetch
 cogsfetch: $(BIN)/maux-llvm/cogsfetch.bin ## HTTPS fetch via the owned CoGS async service (A2-1390)
 	@n=$$(stat -c%s $<); printf 'cogsfetch %6d B   $$BE00 margin %6d B\n' $$n $$((0xBE00-(0x0800+n)))
+
+# A2-1469: the process monitor, with -c's coprocessor/expansion panel
+# (apps/maux/top_core.h is driven on the host by
+# apps/maux/top_core_host_test.c and scripts/test-top-coproc.py).
+.PHONY: top
+top: $(BIN)/maux-llvm/top.bin ## Process monitor; -c adds coprocessor telemetry (A2-1469)
+	@n=$$(stat -c%s $<); printf 'top %6d B   $$BE00 margin %6d B\n' $$n $$((0xBE00-(0x0800+n)))
 
 # A2-1413 Step B Caller (3): /bin/rand -- the userland RANDOM ($31) entry.
 # maux_random_bytes()/maux_random_seed() are the SDK halves; this tool is

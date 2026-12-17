@@ -80,6 +80,8 @@ echo "== host-scripts: spflash chunked loopback: python sender <-> C core (A2-12
 python3 "$REPO_ROOT/scripts/test-spflash-loopback.py"
 echo "== host-scripts: cogsbench core + peer loopback (A2-1362) =="
 python3 -I -B "$REPO_ROOT/scripts/test-cogsbench.py"
+echo "== host-scripts: top -c coprocessor panel core + fixture (A2-1469) =="
+python3 -I -B "$REPO_ROOT/scripts/test-top-coproc.py"
 echo "== host-scripts: spflash default-LTO link guard (A2-1299) =="
 # The default LTO link once silently deleted the whole receiver past the
 # root guard (stat().st_dev is always 0 for a directory, so detection
