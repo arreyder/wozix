@@ -4,7 +4,9 @@
  *
  * Reads /etc/inetd.conf (inetd_conf.h), opens one TCP listener per entry
  * (net_listen), and for each accepted connection spawns the configured
- * program with stdin/stdout/stderr on pipes, bridging socket and child in
+ * program: telnet services get a kernel PTY slave (A2-1383, see serve()),
+ * other services get pipes. Either way the bridge is full duplex:
+ * bridging socket and child in
  * TRUE FULL DUPLEX: net_poll() for the socket and
  * maux_poll(MAUX_POLL_FD(from_child[0]), deadline) for the child (pipe read
  * ends ARE pollable on maux; the console is not). Port 23 or a program named
@@ -39,6 +41,10 @@
 
 #include "inetd_conf.h"
 #include "telnetd_iac.h"
+#include "pty_relay_core.h"
+#ifndef INETD_HOST_TEST                /* the A2-1293 host bridge test drives pipes */
+#include <pty.h>
+#endif
 
 /* listeners[i] is the listener bound for cfg.svc[i], or -1 when that slot
  * failed to bind, so listeners[i] ALWAYS maps 1:1 to &cfg.svc[i]. */
@@ -62,6 +68,27 @@ static int write_all(int fd, const unsigned char *p, unsigned n)
         if (w <= 0)
             return -1;
         off += (unsigned)w;
+    }
+    return 0;
+}
+
+/* Socket -> child. On a PTY the bytes must pass pr_to_master first
+ * (CRLF folds to the kernel's $8D commit, ^C/^D stay plain); on a
+ * pipe the IAC-filtered bytes go through untouched. */
+static int child_write(struct pr_state *pr, int use_pty, int fd,
+                       const unsigned char *p, unsigned n)
+{
+    if (!use_pty)
+        return write_all(fd, p, n);
+    while (n) {
+        unsigned char tmp[128];
+        unsigned chunk = n > sizeof tmp ? sizeof tmp : n;
+        unsigned m = pr_to_master(pr, p, chunk, tmp);
+
+        if (m && write_all(fd, tmp, m) < 0)
+            return -1;
+        p += chunk;
+        n -= chunk;
     }
     return 0;
 }
@@ -127,17 +154,64 @@ static unsigned untext(const unsigned char *in, unsigned n, unsigned char *out,
     return m;
 }
 
+/* A2-1383: telnet services run on a kernel PTY slave (isatty() == 1,
+ * 80x24, canonical/raw discipline, kernel ^C/^D) instead of pipes, so
+ * vi/top/less/stty/passwd see a real terminal. Non-telnet services
+ * (httpd and friends) keep pipes -- line discipline would corrupt
+ * their byte stream. INETD_HOST_TEST keeps the A2-1293 pipe bridge. */
 static void serve(int conn, const struct inetd_service *svc)
 {
     int to_child[2], from_child[2];
+    int wr_fd = -1, rd_fd = -1;         /* socket->child / child->socket */
     char *argv[INETD_MAX_ARGS + 1];
     unsigned char actions[11];
     unsigned char buf[128], out[2], rpy[4];
     struct td_iac iac;
+    struct pr_state pr;
+    int pty_active = 0;
     pid_t pid;
     int i, telnet = is_telnet(svc);
     int out_cr = 0;                     /* untext: last byte was a line end */
 
+    memset(&pr, 0, sizeof pr);
+#ifndef INETD_HOST_TEST
+    if (telnet) {
+        pty_active = 1;
+        int slave = -1, pty_idx = -1;
+
+        if (pty_open_any(&wr_fd, &slave, &pty_idx) < 0) {
+            /* Fail closed: all four pairs busy, drop the session. */
+            fprintf(stderr, "inetd: no free PTY pair for %s\n", svc->prog);
+            goto close_conn;
+        }
+        rd_fd = wr_fd;                  /* one master fd, read+write */
+        /* The slave is a tty, so the pipe workaround "-i" (msh would
+         * otherwise slurp a pipe to EOF) is dropped: without it msh
+         * stages raw mode itself and registers its fg jobs, which is
+         * what makes kernel ^C reach the running job. */
+        {
+            int na = 0;
+
+            for (i = 0; i < svc->nargs; ++i)
+                if (strcmp(svc->args[i], "-i") != 0)
+                    argv[na++] = (char *)svc->args[i];
+            argv[na] = 0;
+        }
+        actions[0] = MAUX_FDACT_DUP; actions[1] = 0; actions[2] = (unsigned char)slave;
+        actions[3] = MAUX_FDACT_DUP; actions[4] = 1; actions[5] = (unsigned char)slave;
+        actions[6] = MAUX_FDACT_DUP; actions[7] = 2; actions[8] = (unsigned char)slave;
+        actions[9] = MAUX_FDACT_END; actions[10] = 0;
+        /* Spawn inherits fds 0-2 only. The gateway connection stays here. */
+        pid = maux_spawn(svc->prog, argv, actions, maux_environ);
+        close(slave);
+        if (pid < 0) {
+            close(wr_fd);
+            fprintf(stderr, "inetd: cannot spawn %s\n", svc->prog);
+            goto close_conn;
+        }
+        goto spawned;
+    }
+#endif
     if (pipe(to_child) < 0) {
         fprintf(stderr, "inetd: pipe failed\n");
         goto close_conn;
@@ -148,6 +222,8 @@ static void serve(int conn, const struct inetd_service *svc)
         fprintf(stderr, "inetd: pipe failed\n");
         goto close_conn;
     }
+    wr_fd = to_child[1];
+    rd_fd = from_child[0];
     for (i = 0; i < svc->nargs; ++i)
         argv[i] = (char *)svc->args[i];
     argv[svc->nargs] = 0;
@@ -165,6 +241,9 @@ static void serve(int conn, const struct inetd_service *svc)
         fprintf(stderr, "inetd: cannot spawn %s\n", svc->prog);
         goto close_conn;
     }
+#ifndef INETD_HOST_TEST
+spawned:
+#endif
     net_set_conn((unsigned)conn);
     td_init(&iac);
     if (telnet) {
@@ -188,7 +267,7 @@ static void serve(int conn, const struct inetd_service *svc)
                 break;                      /* client EOF / error */
             if (iac.state == TDS_DATA && !ib_has_ctl(buf, r)) {
                 /* A2-1083: identity chunk -- one write, not r. */
-                if (write_all(to_child[1], buf, (unsigned)r) < 0)
+                if (child_write(&pr, pty_active, wr_fd, buf, (unsigned)r) < 0)
                     goto session_end;
             } else {
                 /* A2-1083: the filter can rewrite or swallow bytes, so run
@@ -202,7 +281,7 @@ static void serve(int conn, const struct inetd_service *svc)
                     td_feed(&iac, buf[i], out, &ol, rpy, &rl);
                     if (ol) {
                         if (on + 2 > sizeof obuf) {
-                            if (write_all(to_child[1], obuf, on) < 0)
+                            if (child_write(&pr, pty_active, wr_fd, obuf, on) < 0)
                                 goto session_end;
                             on = 0;
                         }
@@ -213,7 +292,7 @@ static void serve(int conn, const struct inetd_service *svc)
                     if (rl)
                         (void)net_write_all(rpy, rl);
                 }
-                if (on && write_all(to_child[1], obuf, on) < 0)
+                if (on && child_write(&pr, pty_active, wr_fd, obuf, on) < 0)
                     goto session_end;
             }
         } else if (flags & (NET_POLL_HUP | NET_POLL_FIN)) {
@@ -223,12 +302,12 @@ static void serve(int conn, const struct inetd_service *svc)
         /* child -> client: block up to ~1 tick for child output */
         tick = (unsigned long)clock() + 1UL;
         {
-            int pr = maux_poll(MAUX_POLL_FD(from_child[0]), tick);
+            int pr = maux_poll(MAUX_POLL_FD(rd_fd), tick);
             if (pr < 0 && errno == EINTR) {
                 if (stop)
                     break;
             } else if (pr > 0) {
-                int n = read(from_child[0], buf, sizeof buf);
+                int n = read(rd_fd, buf, sizeof buf);
                 if (n == 0)
                     break;                  /* child closed stdout: end */
                 if (!telnet) {
@@ -262,8 +341,12 @@ static void serve(int conn, const struct inetd_service *svc)
         }
     }
 session_end:
-    close(to_child[1]);
-    close(from_child[0]);
+    if (pty_active)
+        close(wr_fd);                   /* the master; slave is the child's */
+    else {
+        close(to_child[1]);
+        close(from_child[0]);
+    }
     while (waitpid(pid, 0, 0) < 0 && errno == EINTR) {
     }
 close_conn:

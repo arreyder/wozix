@@ -134,6 +134,8 @@ echo "== host-scripts: 24/7 daemons (A2-1083) =="
 bash scripts/test-maux-inetd.sh --stage-only
 echo "== host-scripts: inetd telnet bridge simulation (A2-1293) =="
 bash scripts/test-maux-inetd-bridge-host.sh
+echo "== host-scripts: PTY clients relay + allocation (A2-1383) =="
+bash scripts/test-pty-clients-host.sh
 echo "== host-scripts: SYS_KSTAT op 2 batched scan (A2-1103) =="
 bash scripts/test-kstat-batch.sh
 echo "== host-scripts: service-manager runlevels (P5.1, A2-1105) =="

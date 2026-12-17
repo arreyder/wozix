@@ -43,7 +43,10 @@
 
 int shim_sock = -1;                 /* the accepted connection, guest fd 4 */
 
-/* The real bridge (serve() is static; main is renamed out of the way). */
+/* The real bridge (serve() is static; main is renamed out of the way).
+ * INETD_HOST_TEST keeps the pipe bridge: /dev/pty* is guest-only;
+ * the PTY relay core is covered by pty_relay_host_test instead. */
+#define INETD_HOST_TEST 1
 #define main inetd_program_main
 #include "inetd.c"
 #undef main

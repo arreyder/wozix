@@ -10,9 +10,8 @@
  * the SYS_TCSETFG foreground pid, ^D = EOF/commit), the slave's
  * writes are its terminal output, read back from the master.
  *
- * There is no dynamic allocation in Step 1: pty_open_pair asks
- * for a NAMED pair. Step 2 (inetd/getty/a2xterm wiring) is
- * expected to add a first-free allocator on top of these. */
+ * pty_open_pair asks for a NAMED pair. Step 2 (A2-1383) adds
+ * pty_open_any, the first-free allocator inetd/getty/a2xterm use. */
 #ifndef _MAUX_PTY_H
 #define _MAUX_PTY_H
 
@@ -23,5 +22,12 @@
  * (EINVAL for n out of range, else the failing open's errno;
  * the master is closed again if the slave open fails). */
 int pty_open_pair(int n, int *master_out, int *slave_out);
+
+/* Open the first free pair (A2-1383): tries pairs 0..PTY_PAIRS-1 in
+ * order via pty_open_pair. On success *index_out (when non-NULL)
+ * gets the pair number. Returns 0, or -1 with errno == EBUSY when
+ * every pair is busy -- callers that serve remote sessions fail
+ * closed on that (inetd drops the connection cleanly). */
+int pty_open_any(int *master_out, int *slave_out, int *index_out);
 
 #endif

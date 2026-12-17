@@ -1,4 +1,6 @@
-/* a2xterm prototype: remote X11 terminal with pipe-connected msh. */
+/* a2xterm prototype: remote X11 terminal. The guest child runs on a
+ * kernel PTY slave (A2-1383: isatty()==1, raw/canonical discipline,
+ * kernel ^C/^D); the host mock-X11 build keeps its pipe child. */
 #ifdef A2XTERM_HOST
 #define _GNU_SOURCE
 #include "../../scripts/a2xterm-host/shim.h"
@@ -15,6 +17,10 @@
 #include <unistd.h>
 #include "../../os/maux/x11/x11_client.h"
 #include "a2xterm_core.h"
+#include "pty_relay_core.h"
+#ifndef A2XTERM_HOST                /* guest: PTY slave child (A2-1383) */
+#include <pty.h>
+#endif
 
 /* A2-1073: cell metrics are read in every drawing loop; clang-only so the
  * host tests are unchanged (.zp.bss is zeroed by the SDK crt0). */
@@ -25,6 +31,7 @@
 #endif
 
 static struct xt_grid grid;
+static struct pr_state xt_pr;   /* A2-1383: wire->master fold state */
 static unsigned char req[128];
 static char previous[XT_ROWS][XT_COLS];
 static int previous_cursor = -1, previous_cursor_x = -1, first_frame = 1;
@@ -150,24 +157,49 @@ int main(int argc,char **argv) {
        send_req(&c,x11_req_create_gc(req,sizeof req,bg,win,X11_GC_Foreground,c.setup.black_pixel,0,1)) ||
        send_req(&c,x11_req_change_gc(req,sizeof req,gc,X11_GC_Font,font)) ||
        send_req(&c,x11_req_map_window(req,sizeof req,win))) {x11_close(&c);return 1;}
-    if(maux_pipe(to)<0) {x11_close(&c);return 1;}
-    if(maux_pipe(from)<0) {
-        close(to[0]);close(to[1]);x11_close(&c);return 1;
-    }
+    {
+        int wr_fd, rd_fd;      /* to the child / from the child */
 #ifdef A2XTERM_HOST
-    av[0]="/bin/sh";
+        if(maux_pipe(to)<0) {x11_close(&c);return 1;}
+        if(maux_pipe(from)<0) {
+            close(to[0]);close(to[1]);x11_close(&c);return 1;
+        }
+        wr_fd=to[1]; rd_fd=from[0];
+        av[0]="/bin/sh";
+        av[1]=cmd?"-c":"-i"; av[2]=(char *)cmd; av[3]=0;
+        actions[0]=MAUX_FDACT_DUP; actions[1]=0; actions[2]=to[0];
+        actions[3]=MAUX_FDACT_DUP; actions[4]=1; actions[5]=from[1];
+        actions[6]=MAUX_FDACT_DUP; actions[7]=2; actions[8]=from[1];
+        actions[9]=MAUX_FDACT_END; actions[10]=0;
+        pid=maux_spawn(av[0],av,actions,maux_environ);
+        close(to[0]);close(from[1]);
+        if(pid<0) {
+            close(to[1]);close(from[0]);x11_close(&c);return 1;
+        }
 #else
-    av[0]="/bin/msh";
+        /* A2-1383: PTY slave for the shell child. No "-i": stdin is a
+         * tty, so msh stages raw mode itself and registers fg jobs
+         * for kernel ^C. Keys go through pr_to_master (Enter -> the
+         * $8D commit byte, ^C plain so the kernel signals). */
+        int slave=-1;
+        if(pty_open_any(&wr_fd,&slave,0)<0) {
+            fputs("a2xterm: no free PTY pair\n",stderr); x11_close(&c); return 1;
+        }
+        rd_fd=wr_fd;
+        av[0]="/bin/msh";
+        if(cmd) { av[1]="-c"; av[2]=(char *)cmd; av[3]=0; }
+        else { av[1]=0; av[2]=0; av[3]=0; }
+        actions[0]=MAUX_FDACT_DUP; actions[1]=0; actions[2]=slave;
+        actions[3]=MAUX_FDACT_DUP; actions[4]=1; actions[5]=slave;
+        actions[6]=MAUX_FDACT_DUP; actions[7]=2; actions[8]=slave;
+        actions[9]=MAUX_FDACT_END; actions[10]=0;
+        pid=maux_spawn(av[0],av,actions,maux_environ);
+        close(slave);
+        if(pid<0) {
+            close(wr_fd);x11_close(&c);return 1;
+        }
 #endif
-    av[1]=cmd?"-c":"-i"; av[2]=(char *)cmd; av[3]=0;
-    actions[0]=MAUX_FDACT_DUP; actions[1]=0; actions[2]=to[0];
-    actions[3]=MAUX_FDACT_DUP; actions[4]=1; actions[5]=from[1];
-    actions[6]=MAUX_FDACT_DUP; actions[7]=2; actions[8]=from[1];
-    actions[9]=MAUX_FDACT_END; actions[10]=0;
-    pid=maux_spawn(av[0],av,actions,maux_environ);
-    close(to[0]);close(from[1]);
-    if(pid<0) {
-        close(to[1]);close(from[0]);x11_close(&c);return 1;
+        to[1]=wr_fd; from[0]=rd_fd;   /* the loop below uses to[]/from[] */
     }
     xt_init(&grid);
     for(;;) {
@@ -201,14 +233,27 @@ int main(int argc,char **argv) {
                 }
                 {
                     char out[3]; int len=xt_key(sym,evp->state,out);
+#ifndef A2XTERM_HOST
+                    if(len) {
+                        unsigned char mout[3];
+                        unsigned mn=pr_to_master(&xt_pr,(unsigned char *)out,(unsigned)len,mout);
+                        if(mn && write(to[1],mout,mn)!=(int)mn) break;
+                    }
+#else
                     if(len && write(to[1],out,len)!=len) break;
+#endif
                 }
             }
         }
         if(dirty) { if(draw(&c,win,gc,bg)) break; dirty=0; }
         (void)maux_poll(0,(unsigned long)clock()+1UL);
     }
-    close(to[1]);close(from[0]);x11_close(&c);
+#ifndef A2XTERM_HOST
+    close(to[1]);            /* the one master fd (rd == wr) */
+#else
+    close(to[1]);close(from[0]);
+#endif
+    x11_close(&c);
     (void)waitpid(pid,&status,0);
     return 0;
 }

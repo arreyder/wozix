@@ -39,3 +39,22 @@ int pty_open_pair(int n, int *master_out, int *slave_out)
     *slave_out = s;
     return 0;
 }
+
+int pty_open_any(int *master_out, int *slave_out, int *index_out)
+{
+    int n;
+
+    if (!master_out || !slave_out) {
+        errno = EINVAL;
+        return -1;
+    }
+    for (n = 0; n < PTY_PAIRS; ++n) {
+        if (pty_open_pair(n, master_out, slave_out) == 0) {
+            if (index_out)
+                *index_out = n;
+            return 0;
+        }
+    }
+    errno = EBUSY;              /* every pair busy: fail closed */
+    return -1;
+}

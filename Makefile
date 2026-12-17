@@ -356,10 +356,13 @@ $(BIN)/maux-llvm/xsysmon.bin: apps/maux/xsysmon.c apps/maux/xsysmon_pad.h $(MAUX
     $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Os -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/xsysmon.c $(X11_SRC)
-$(BIN)/maux-llvm/a2xterm.bin: apps/maux/a2xterm.c apps/maux/a2xterm_core.h $(MAUX_APP_HDRS) os/maux/x11/x11_proto.h os/maux/x11/x11_client.h $(X11_SRC) \
+$(BIN)/maux-llvm/a2xterm.bin: apps/maux/a2xterm.c apps/maux/a2xterm_core.h apps/maux/pty_relay_core.h $(MAUX_APP_HDRS) os/maux/x11/x11_proto.h os/maux/x11/x11_client.h $(X11_SRC) \
     $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
-	$(MAUX_LLVM) -Os -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/a2xterm.c $(X11_SRC)
+# A2-1383: -Oz, not -Os -- the PTY slave child (pty_open_any/open)
+# pull-in grew the image past check-tool-stack's room for main's
+# frame; -Oz restores 1,214 B spare (measured).
+	$(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/a2xterm.c $(X11_SRC)
 # A2-663: netd links Batch A's cores directly (they are not in the SDK).
 $(BIN)/maux-llvm/netd.bin: apps/maux/netd.c $(MAUX_APP_HDRS) $(MAUX_NETD_HDRS) \
     os/maux/netd/slip_crc.c os/maux/netd/vjhc.c os/maux/netd/ipv4_core.c os/maux/netd/checksum65.s \

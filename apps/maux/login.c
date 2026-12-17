@@ -65,7 +65,10 @@ static int run_shell(const struct pwdb_ent *e)
     envp[n++] = env_path;
     envp[n] = 0;
     argv[0] = (char *)e->shell;
-    argv[1] = remote_input ? (char *)"-i" : 0;
+    /* "-i" is the pipe workaround (A2-1293): on a terminal -- notably
+     * a PTY slave from inetd/getty -P (A2-1383) -- the shell must see
+     * a tty so it stages raw mode and registers fg jobs. */
+    argv[1] = (remote_input && !isatty(0)) ? (char *)"-i" : 0;
     argv[2] = 0;
     pid = maux_spawn(e->shell, argv, 0, envp);
     if (pid < 0) {
