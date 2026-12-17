@@ -13,8 +13,9 @@ import (
 func buildCLI(t *testing.T) string {
 	t.Helper()
 	bin := filepath.Join(t.TempDir(), "a2minix")
-	cmd := exec.Command("go", "build", "-o", bin, ".")
-	cmd.Env = append(os.Environ(), "GOFLAGS=-buildvcs=false")
+	// A2-1529: the flag is explicit in argv, like every other Go
+	// build site; -buildvcs=false is required in multi-VCS worktrees.
+	cmd := exec.Command("go", "build", "-buildvcs=false", "-o", bin, ".")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("go build cmd/a2minix: %v\n%s", err, out)
 	}
