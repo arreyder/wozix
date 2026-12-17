@@ -474,6 +474,18 @@ $(BIN)/maux-llvm/crtblank.bin: apps/maux/crtblank.c apps/maux/crtblank_core.h $(
 	@mkdir -p $(@D)
 	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
 
+# A2-1494: P2-CRT-AUTO-BLANK -- the local-console /bin/msh wrapper.  Ships
+# as /bin/msh on the workstation image (real msh lands at /bin/msh.real):
+# any argument, a non-console fd, or a disabled timeout passes through
+# to the real shell; at the bare local console it relays to the real
+# msh over a PTY and runs /bin/crtblank after CRTBLANK_TIMEOUT idle
+# seconds at a clean prompt.  The pure core is apps/maux/crtidle_core.h,
+# host-tested by apps/maux/crtidle_host_test.c.  (An in-msh hook was
+# measured at ~1.6 KB against msh's 383 B $BE00 headroom and rejected.)
+$(BIN)/maux-llvm/mshwrap.bin: apps/maux/mshwrap.c apps/maux/crtidle_core.h $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
+
 # A2-1153: read-only ProDOS and FAT16/FAT32 copy tools (stdio, static
 # buffers; 0 kernel bytes). Built by the generic %.bin rule above.
 FSCP_TOOLS := prodoscp fatcp

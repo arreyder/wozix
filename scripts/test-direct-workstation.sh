@@ -109,6 +109,8 @@ gcc -std=gnu99 -O2 -Wall -Wextra -Werror -Wno-error=maybe-uninitialized \
 "$W/cogs_test" build/workstation/drv/cogs.drv
 timeout 600 python3 -I -B scripts/check-w5100-boot.py "$W/sim" "$W/sp.bin" "$W" "$W/ws.hdv" "$ROOT"
 timeout 900 python3 -I -B scripts/check-cogs-boot.py "$W/sim" "$W/sp.bin" "$W/cogs" "$W/ws.hdv" "$ROOT"
+# A2-1494: CRT auto-blank through the /bin/msh wrapper (2 s staged timeout)
+timeout 900 python3 -I -B scripts/check-crtidle-sim.py "$W/sim" "$W/sp.bin" "$W/crtidle" "$W/ws.hdv" "$ROOT"
 # The original loader and slot-probe suites test a one-driver card and exact
 # I/O counts. Keep that fixture while testing the combined card above.
 cp "$W/ws.hdv" "$W/nsc-only.hdv"
