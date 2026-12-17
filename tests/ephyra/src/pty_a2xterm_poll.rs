@@ -45,27 +45,17 @@ const REL_BUILD: &str = "scripts/build-direct-minix-image.sh";
 /// Resolve the pinned A2-1399 tree (`$A2_PTY_XTERM_TREE`, sibling
 /// `a2-1399`, then root) by the `net.c` pin.
 pub fn pt_tree() -> Result<PathBuf, String> {
-    let mut cands: Vec<PathBuf> = Vec::new();
-    if let Ok(p) = std::env::var("A2_PTY_XTERM_TREE") {
-        cands.push(PathBuf::from(p));
-    }
-    let root = crate::driver::root();
-    if let Some(parent) = root.parent() {
-        cands.push(parent.join("a2-1399"));
-    }
-    cands.push(root);
-    let mut tried = Vec::new();
-    for p in cands {
-        let bytes = std::fs::read(p.join(REL_NET_C)).unwrap_or_default();
-        if crate::sha256::sha256_hex(&bytes) == PT_NET_C_SHA {
-            return Ok(p);
-        }
-        tried.push(p.display().to_string());
-    }
-    Err(format!(
-        "no pinned a2-1399 tree ({}); set A2_PTY_XTERM_TREE",
-        tried.join(", ")
-    ))
+    crate::pin_tree::resolve(
+        "A2_PTY_XTERM_TREE",
+        &["a2-1399"],
+        &[
+            crate::pin_tree::PinFile { rel: REL_NET_C, sha: PT_NET_C_SHA },
+            crate::pin_tree::PinFile { rel: REL_NET_H, sha: PT_NET_H_SHA },
+            crate::pin_tree::PinFile { rel: REL_XTERM, sha: PT_XTERM_SHA },
+            crate::pin_tree::PinFile { rel: REL_CHECK, sha: PT_CHECK_SHA },
+            crate::pin_tree::PinFile { rel: REL_BUILD, sha: PT_BUILD_SHA },
+        ],
+    )
 }
 
 /// Fail-closed source pins against the pinned A2-1399 bytes.

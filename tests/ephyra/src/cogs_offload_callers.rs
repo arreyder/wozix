@@ -55,27 +55,20 @@ const REL_OPEN: &str = "sdk/maux/common/cogs_open.c";
 /// Resolve the pinned A2-1397 tree (`$A2_COGS_OFFLOAD_TREE`, sibling
 /// `a2-1397`, then root) by the `cogs_async.c` pin.
 pub fn co_tree() -> Result<PathBuf, String> {
-    let mut cands: Vec<PathBuf> = Vec::new();
-    if let Ok(p) = std::env::var("A2_COGS_OFFLOAD_TREE") {
-        cands.push(PathBuf::from(p));
-    }
-    let root = crate::driver::root();
-    if let Some(parent) = root.parent() {
-        cands.push(parent.join("a2-1397"));
-    }
-    cands.push(root);
-    let mut tried = Vec::new();
-    for p in cands {
-        let bytes = std::fs::read(p.join(REL_ASYNC)).unwrap_or_default();
-        if crate::sha256::sha256_hex(&bytes) == CO_ASYNC_SHA {
-            return Ok(p);
-        }
-        tried.push(p.display().to_string());
-    }
-    Err(format!(
-        "no pinned a2-1397 tree ({}); set A2_COGS_OFFLOAD_TREE",
-        tried.join(", ")
-    ))
+    crate::pin_tree::resolve(
+        "A2_COGS_OFFLOAD_TREE",
+        &["a2-1397"],
+        &[
+            crate::pin_tree::PinFile { rel: REL_ASYNC, sha: CO_ASYNC_SHA },
+            crate::pin_tree::PinFile { rel: REL_COGS_H, sha: CO_COGS_H_SHA },
+            crate::pin_tree::PinFile { rel: REL_CORE, sha: CO_CORE_SHA },
+            crate::pin_tree::PinFile { rel: REL_LANFMT, sha: CO_LANFMT_SHA },
+            crate::pin_tree::PinFile { rel: REL_HTTPGET, sha: CO_HTTPGET_SHA },
+            crate::pin_tree::PinFile { rel: REL_RANDOM, sha: CO_RANDOM_SHA },
+            crate::pin_tree::PinFile { rel: REL_RESOLVE, sha: CO_RESOLVE_SHA },
+            crate::pin_tree::PinFile { rel: REL_OPEN, sha: CO_OPEN_SHA },
+        ],
+    )
 }
 
 /// Fail-closed source pins against the pinned A2-1397 bytes.

@@ -42,27 +42,15 @@ pub const CT_HOST_TEST_SHA: &str =
 /// Resolve the pinned A2-1361 tree (`$A2_COGS_TIME_TREE`, sibling
 /// `a2-1361`, then root) by the `cogs_time.h` pin.
 pub fn ct_tree() -> Result<PathBuf, String> {
-    let mut cands: Vec<PathBuf> = Vec::new();
-    if let Ok(p) = std::env::var("A2_COGS_TIME_TREE") {
-        cands.push(PathBuf::from(p));
-    }
-    let root = crate::driver::root();
-    if let Some(parent) = root.parent() {
-        cands.push(parent.join("a2-1361"));
-    }
-    cands.push(root);
-    let mut tried = Vec::new();
-    for p in cands {
-        let bytes = std::fs::read(p.join("apps/maux/cogs_time.h")).unwrap_or_default();
-        if crate::sha256::sha256_hex(&bytes) == CT_TIME_H_SHA {
-            return Ok(p);
-        }
-        tried.push(p.display().to_string());
-    }
-    Err(format!(
-        "no pinned cogs_time tree ({}); set A2_COGS_TIME_TREE",
-        tried.join(", ")
-    ))
+    crate::pin_tree::resolve(
+        "A2_COGS_TIME_TREE",
+        &["a2-1361"],
+        &[
+            crate::pin_tree::PinFile { rel: "apps/maux/cogs_time.h", sha: CT_TIME_H_SHA },
+            crate::pin_tree::PinFile { rel: "apps/maux/timesync.c", sha: CT_TIMESYNC_SHA },
+            crate::pin_tree::PinFile { rel: "apps/maux/lan_utils_host_test.c", sha: CT_HOST_TEST_SHA },
+        ],
+    )
 }
 
 /// Fail-closed source pins against the pinned A2-1361 bytes.

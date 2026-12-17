@@ -1,0 +1,185 @@
+//! A2-1425: shared pinned-tree resolution for ROCK slices.
+//!
+//! Slices pin production files by SHA-256 and need a *tree* to read them
+//! from. The long-standing resolution order is:
+//!   1. an explicit `$A2_*_TREE` override,
+//!   2. a sibling worktree (`../a2-1399`, ...),
+//!   3. the repo root itself,
+//! each verified by hashing the probe file.
+//!
+//! Pruned worktrees break steps 2/3 even though the pinned revision is in
+//! the git object database (A2-1417/A2-1423 needed a manual `/tmp` tree
+//! for the A2-1399 pty pin). This module adds step 4: find the commit
+//! whose copy of the probe file hashes to the pin, `git show` every file
+//! the slice reads into a scratch tree, and verify each one before use.
+//! Env overrides and sibling precedence are unchanged; a git-extracted
+//! tree is verified exactly like a checkout.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// One pinned file: a path relative to the tree root and its SHA-256.
+#[derive(Clone, Copy)]
+pub struct PinFile<'a> {
+    pub rel: &'a str,
+    pub sha: &'a str,
+}
+
+fn sha256_file(p: &Path) -> String {
+    crate::sha256::sha256_hex(&std::fs::read(p).unwrap_or_default())
+}
+
+fn probe_ok(root: &Path, probe: &PinFile) -> bool {
+    sha256_file(&root.join(probe.rel)) == probe.sha
+}
+
+fn git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+        .ok()?;
+    if out.status.success() {
+        Some(out.stdout)
+    } else {
+        None
+    }
+}
+
+/// The commit whose copy of `probe.rel` hashes to `probe.sha`, scanning
+/// the commits that touched the path (bounded by that path's history).
+fn find_commit(root: &Path, probe: &PinFile) -> Option<String> {
+    let log = git(root, &["log", "--all", "--format=%H", "--", probe.rel])?;
+    for line in String::from_utf8_lossy(&log).lines() {
+        let c = line.trim();
+        if c.is_empty() {
+            continue;
+        }
+        if let Some(blob) = git(root, &["show", &format!("{c}:{}", probe.rel)]) {
+            if crate::sha256::sha256_hex(&blob) == probe.sha {
+                return Some(c.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Extract `files` at the matching commit into a scratch tree keyed by the
+/// probe SHA and verify every file. Reuses an existing complete extraction.
+pub fn git_tree_for(root: &Path, files: &[PinFile]) -> Result<PathBuf, String> {
+    let probe = files.first().ok_or_else(|| "pin_tree: no files".to_string())?;
+    let commit = find_commit(root, probe).ok_or_else(|| {
+        format!(
+            "git history has no commit where {} hashes to {}",
+            probe.rel, probe.sha
+        )
+    })?;
+    let dir = std::env::temp_dir().join(format!("a2-ephyra-pin-{}", &probe.sha[..16]));
+    if probe_ok(&dir, probe) && files.iter().all(|f| sha256_file(&dir.join(f.rel)) == f.sha) {
+        return Ok(dir);
+    }
+    for f in files {
+        let blob = git(root, &["show", &format!("{commit}:{}", f.rel)])
+            .ok_or_else(|| format!("git show {commit}:{} failed", f.rel))?;
+        if std::env::var_os("A2_PIN_DEBUG").is_some() {
+            eprintln!(
+                "pin_tree: {commit}:{} blob {} bytes sha {} want {}",
+                f.rel,
+                blob.len(),
+                crate::sha256::sha256_hex(&blob),
+                f.sha
+            );
+        }
+        if crate::sha256::sha256_hex(&blob) != f.sha {
+            return Err(format!("{commit}:{} does not match its pin", f.rel));
+        }
+        let dst = dir.join(f.rel);
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&dst, &blob).map_err(|e| e.to_string())?;
+    }
+    Ok(dir)
+}
+
+/// Resolve with an optional env override: env path, then siblings in
+/// order, then the repo root, then the git fallback. `files[0]` is the
+/// probe; every candidate must pass it.
+pub fn resolve_with(
+    env_var: Option<&str>,
+    siblings: &[&str],
+    files: &[PinFile],
+) -> Result<PathBuf, String> {
+    let probe = files.first().ok_or_else(|| "pin_tree: no files".to_string())?;
+    let root = crate::driver::root();
+    let mut cands: Vec<PathBuf> = Vec::new();
+    if let Some(var) = env_var {
+        if let Ok(p) = std::env::var(var) {
+            cands.push(PathBuf::from(p));
+        }
+    }
+    if let Some(parent) = root.parent() {
+        for s in siblings {
+            cands.push(parent.join(s));
+        }
+    }
+    cands.push(root.clone());
+    let mut tried = Vec::new();
+    for p in cands {
+        if probe_ok(&p, probe) {
+            return Ok(p);
+        }
+        tried.push(p.display().to_string());
+    }
+    git_tree_for(&root, files).map_err(|e| {
+        format!(
+            "no pinned tree for {} ({}); {}; set {}",
+            probe.rel,
+            tried.join(", "),
+            e,
+            env_var.unwrap_or("A2_*_TREE")
+        )
+    })
+}
+
+/// The common slice shape: `files[0]` is the probe, env override first.
+pub fn resolve(env_var: &str, siblings: &[&str], files: &[PinFile]) -> Result<PathBuf, String> {
+    resolve_with(Some(env_var), siblings, files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The A2-1399 pty pin (`PT_*` in pty_a2xterm_poll.rs): no sibling
+    // checkout exists on this host and the current worktree does not
+    // carry it, so only the git fallback can satisfy these.
+    const PTY_FILES: &[PinFile] = &[
+        PinFile { rel: "sdk/maux/common/net.c", sha: crate::pty_a2xterm_poll::PT_NET_C_SHA },
+        PinFile { rel: "sdk/maux/include/net.h", sha: crate::pty_a2xterm_poll::PT_NET_H_SHA },
+        PinFile { rel: "apps/maux/a2xterm.c", sha: crate::pty_a2xterm_poll::PT_XTERM_SHA },
+        PinFile { rel: "scripts/check-direct-pty.py", sha: crate::pty_a2xterm_poll::PT_CHECK_SHA },
+        PinFile { rel: "scripts/build-direct-minix-image.sh", sha: crate::pty_a2xterm_poll::PT_BUILD_SHA },
+    ];
+
+    #[test]
+    fn git_fallback_resolves_without_env_or_sibling() {
+        // `None` skips the env var entirely and `&[]` has no sibling
+        // worktrees; the checkout at `driver::root()` does not carry the
+        // A2-1399 pin, so this exercises the git object fallback alone.
+        let t = resolve_with(None, &[], PTY_FILES).expect("git fallback resolves the A2-1399 pin");
+        for f in PTY_FILES {
+            assert_eq!(sha256_file(&t.join(f.rel)), f.sha, "{}", f.rel);
+        }
+    }
+
+    #[test]
+    fn git_tree_is_cached_and_verified() {
+        let root = crate::driver::root();
+        let a = git_tree_for(&root, PTY_FILES).expect("extract");
+        let b = git_tree_for(&root, PTY_FILES).expect("cached");
+        assert_eq!(a, b);
+        assert!(probe_ok(&a, &PTY_FILES[0]));
+    }
+}

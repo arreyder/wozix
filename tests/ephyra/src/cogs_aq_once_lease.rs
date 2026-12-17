@@ -46,29 +46,15 @@ const REL_TIME_H: &str = "apps/maux/cogs_time.h";
 /// Resolve the pinned A2-1422 tree (`$A2_COGS_AQ_TREE`, sibling `a2-1422`,
 /// then `a2-1415`/`a2-1413`, then root) by the `cogs_async.c` pin.
 pub fn ca_tree() -> Result<PathBuf, String> {
-    let mut cands: Vec<PathBuf> = Vec::new();
-    if let Ok(p) = std::env::var("A2_COGS_AQ_TREE") {
-        cands.push(PathBuf::from(p));
-    }
-    let root = crate::driver::root();
-    if let Some(parent) = root.parent() {
-        cands.push(parent.join("a2-1422"));
-        cands.push(parent.join("a2-1415"));
-        cands.push(parent.join("a2-1413"));
-    }
-    cands.push(root);
-    let mut tried = Vec::new();
-    for p in cands {
-        let bytes = std::fs::read(p.join(REL_ASYNC)).unwrap_or_default();
-        if crate::sha256::sha256_hex(&bytes) == CA_ASYNC_SHA {
-            return Ok(p);
-        }
-        tried.push(p.display().to_string());
-    }
-    Err(format!(
-        "no pinned cogs_async tree ({}); set A2_COGS_AQ_TREE",
-        tried.join(", ")
-    ))
+    crate::pin_tree::resolve(
+        "A2_COGS_AQ_TREE",
+        &["a2-1422", "a2-1415", "a2-1413"],
+        &[
+            crate::pin_tree::PinFile { rel: REL_ASYNC, sha: CA_ASYNC_SHA },
+            crate::pin_tree::PinFile { rel: REL_COGS_H, sha: CA_COGS_H_SHA },
+            crate::pin_tree::PinFile { rel: REL_TIME_H, sha: CA_TIME_H_SHA },
+        ],
+    )
 }
 
 /// Fail-closed source pins against the pinned A2-1415 bytes.
