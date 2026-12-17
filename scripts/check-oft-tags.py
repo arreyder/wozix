@@ -13,7 +13,13 @@ tree (default build/direct/maux/inc/mm.annex2.equ) and fails if two
 different OFT_* names share a value.
 
 --self-test builds a fixture with a duplicate and a control without,
-and proves the checker catches the first and clears the second.
+and proves the checker catches the first and clears the second.  Run it
+without --self-test for the live table.
+
+A2-1522's check-oft-abi.py rebuilds the same table from
+third_party/src/maux-patched plus the kernel patch stack before a build;
+this one validates the patch-applied file the assembler actually reads,
+so the two cover different failure surfaces.
 """
 import re
 import sys
@@ -76,22 +82,27 @@ def scan_ok(text):
 
 
 def main():
+    selftest = '--self-test' in sys.argv[1:]
     args = [a for a in sys.argv[1:] if a != '--self-test']
-    if '--self-test' in sys.argv[1:]:
-        if args:
-            # also run the live file when one is named beside --self-test
-            ok, why = check(args[0])
-            print(f'check-oft-tags: {"PASS" if ok else "FAIL"} ({why})')
-            rc = 0 if ok else 1
-            return rc or self_test()
-        rc = self_test()
-        ok, why = check(DEFAULT)
+    rc = self_test() if selftest else 0
+    # --self-test alone checks only the fixtures; the live table needs a
+    # built tree and is skipped cleanly when there is none (a pre-build
+    # checkout), exactly like check-oft-abi.py.
+    if args:
+        path = Path(args[0])
+    elif selftest:
+        path = None
+    else:
+        path = DEFAULT
+        if not path.is_file():
+            print(f'check-oft-tags: SKIP ({path} not built)')
+            return rc
+    if path is not None:
+        ok, why = check(path)
         print(f'check-oft-tags: {"PASS" if ok else "FAIL"} ({why})')
-        return rc or (0 if ok else 1)
-    path = args[0] if args else DEFAULT
-    ok, why = check(path)
-    print(f'check-oft-tags: {"PASS" if ok else "FAIL"} ({why})')
-    return 0 if ok else 1
+        if not ok:
+            rc = 1
+    return rc
 
 
 if __name__ == '__main__':

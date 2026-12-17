@@ -578,17 +578,18 @@ extern const u8 __maux_lc_sig_ref[8];
 static const char *self_path = "/bin/msh";
 static NOINLINE void maux_lc_reload(void)
 {
-    /* A2-837: resolve self via PATH (find_cmd), not bare /bin/msh.
-     * Post-cutover /bin/msh boot-prefixes to the retired ProDOS
-     * volume and fails, killing every fork child (subst empty,
-     * rc=126) -- and msh_fork reloads LC in EVERY child. PATH is
-     * /mnt/MINIX/bin post-cutover, /bin pre-cutover; the sig check
-     * below still pins the exact running build. */
-    /* cmd_path is free here: nothing live in it survives a fork */
+    /* A2-837/A2-1530: reload from the running binary named by argv[0]
+     * (self_path); fall back to PATH (find_cmd "msh") only when that path
+     * will not open.  The old /bin/msh could boot-prefix to the retired
+     * ProDOS volume (A2-837), and since A2-1494/A2-1516 PATH's "msh" is
+     * the console wrapper, whose bytes are not this LC build -- loading it
+     * made msh_fork's LC reload fail and killed every fork child (subst
+     * empty, rc=126).  cmd_path is free here: nothing live in it survives
+     * a fork.  The sig check below still pins the exact running build. */
     const char *sp = self_path;
-    int fd;
-    if (find_cmd("msh", cmd_path)) sp = cmd_path;
-    fd = open(sp, O_RDONLY);
+    int fd = open(sp, O_RDONLY);
+    if (fd < 0 && find_cmd("msh", cmd_path))
+        fd = open(cmd_path, O_RDONLY);
     u16 rem = (u16)__maux_lc_size, off = 0;
     u8 *dst = (u8 *)__maux_lc_vma, i;
     volatile u8 *lc = (volatile u8 *)0xC08B;

@@ -211,5 +211,19 @@ out=$(python3 -I -B scripts/check-ptmp-clobber.py 2>&1); rc=$?
 case "$out" in *"check-ptmp-clobber: PASS"*|*"check-ptmp-clobber: SKIP"*) got=1;; *) got=0;; esac
 [ "$rc" = 0 ] && [ "$got" = 1 ]; note $? "check-ptmp-clobber live B1_CALL clobbers (rc=$rc)"
 
+echo "== A2-1530: workstation stage CLI + built-tree OFT guard (HOST) =="
+out=$(bash -n scripts/test-direct-workstation.sh 2>&1); rc=$?
+[ $rc -eq 0 ]; note $? "test-direct-workstation.sh bash -n (rc=$rc)"
+out=$(scripts/test-direct-workstation.sh --list-stages 2>&1); rc=$?
+{ [ $rc -eq 0 ] && case "$out" in *netraw*|*banks*) true;; *) false;; esac; }; note $? "test-direct-workstation.sh --list-stages names the stages (rc=$rc)"
+out=$(scripts/test-direct-workstation.sh --stage no-such-stage 2>&1); rc=$?
+[ $rc -eq 2 ]; note $? "test-direct-workstation.sh --stage unknown exits 2 (rc=$rc)"
+out=$(python3 -I -B scripts/check-oft-tags.py --self-test 2>&1); rc=$?
+case "$out" in *"check-oft-tags --self-test: PASS"*) got=1;; *) got=0;; esac
+[ "$rc" = 0 ] && [ "$got" = 1 ]; note $? "check-oft-tags --self-test fixtures (rc=$rc)"
+out=$(python3 -I -B scripts/check-oft-tags.py 2>&1); rc=$?
+case "$out" in *"check-oft-tags: PASS"*|*"check-oft-tags: SKIP"*) got=1;; *) got=0;; esac
+[ "$rc" = 0 ] && [ "$got" = 1 ]; note $? "check-oft-tags live built tree (rc=$rc)"
+
 echo "harness-failfast-host: PASS=$PASS FAIL=$FAIL elapsed=${START:+}$(ms)ms"
 [ "$FAIL" = 0 ] && [ "$PASS" -ge 10 ]
