@@ -3,13 +3,23 @@
 
 usage: check-crtidle-sim.py sim sp.bin workdir image.hdv repo-root
 
-Stages a copy of the workstation image with CRTBLANK_TIMEOUT=2, boots
-it in the full-system vrEmu6502 sim, and proves the whole relay path:
-typing at the login shell works through the wrapper (CRTWRAP-OK),
-2 s of prompt idle launches /bin/crtblank -n -m -c (a moving HH:MM
-clock on screen), a wake key returns cleanly to a working msh$
-prompt (CRTIDLE-WAKE-OK), and an argumented nested `msh -c` still
-passes straight through to the real shell (CRTPT-OK).
+Three boots of the workstation image in the full-system vrEmu6502
+sim (the sim prints one final screen, and the blanker clears it, so
+each phase needs its own boot):
+
+  A relay + passthrough (stock 300 s timeout): typing at the login
+    shell works through the wrapper and a nested `msh -c` passes
+    straight through to the real shell.
+  B blank: with CRTBLANK_TIMEOUT=10 staged, idle at the prompt runs
+    /bin/crtblank -n -m -c -- its MouseText glyph (@A = $40 $41)
+    and HH:MM clock are on the final screen.
+  C wake: same staging; a wake key is consumed by the saver (it does
+    NOT appear in the next command line), the prompt redraws, and
+    typing works again.
+
+Relay latency in sim cycles is ~0.3 s per key, so the timed triggers
+(+N cycles after the previous keys) are sized well past the typing
+span plus the staged timeout.
 """
 import re
 import shutil
@@ -22,48 +32,71 @@ W, ROOT = Path(W), Path(ROOT)
 A2M = ROOT / 'build/tools/a2minix'
 W.mkdir(parents=True, exist_ok=True)
 
-disk = W / 'crtidle.hdv'
-shutil.copyfile(IMAGE, disk)
 
-# Stage the short timeout: rewrite the one rc.conf knob line.
-rc = subprocess.run([A2M, 'cat', disk, '/etc/rc.conf'],
-                    check=True, capture_output=True).stdout.decode()
-assert 'CRTBLANK_TIMEOUT=300' in rc, 'rc.conf knob missing'
-rc = rc.replace('CRTBLANK_TIMEOUT=300', 'CRTBLANK_TIMEOUT=2')
-path = W / 'rc.conf'
-path.write_text(rc)
-subprocess.run([A2M, 'rm', disk, '/etc/rc.conf'], capture_output=True)
-subprocess.run([A2M, 'put', disk, path, '/etc/rc.conf'],
-               check=True, capture_output=True)
+def stage(name, timeout):
+    disk = W / (name + '.hdv')
+    shutil.copyfile(IMAGE, disk)
+    if timeout is not None:
+        rc = subprocess.run([A2M, 'cat', disk, '/etc/rc.conf'],
+                            check=True, capture_output=True).stdout.decode()
+        assert 'CRTBLANK_TIMEOUT=300' in rc, 'rc.conf knob missing'
+        rc = rc.replace('CRTBLANK_TIMEOUT=300',
+                        'CRTBLANK_TIMEOUT=%d' % timeout)
+        path = W / (name + '.rc.conf')
+        path.write_text(rc)
+        subprocess.run([A2M, 'rm', disk, '/etc/rc.conf'], capture_output=True)
+        subprocess.run([A2M, 'put', disk, path, '/etc/rc.conf'],
+                       check=True, capture_output=True)
+    boot = W / (name + '.boot')
+    boot.write_bytes(disk.read_bytes()[:512])
+    return disk, boot
 
-bootfile, saved = W / 'crtidle.boot', W / 'crtidle.save'
-bootfile.write_bytes(disk.read_bytes()[:512])
-args = [SIM, bootfile, ROM, disk, '--mockingboard',
-        '--settle', '12000000', '--max', '3000000000', '--save', saved]
-# 1: relay typing works.  2: +6M cycles (~6 s guest) after those keys,
-# i.e. ~4 s past the 2 s idle deadline: one wake key for the saver.
-# 3: +1M cycles after the wake key (before the 2 s re-blank) the redrawn\n# prompt accepts commands again.
-# 4: argumented nested msh passes through to the real shell.
-args += ['--on', 'msh$', 'echo CRTWRAP-OK; echo END1\\r']
-args += ['--on', '+6000000', 'x']
-args += ['--on', '+1000000', 'echo CRTIDLE-WAKE-OK; echo END3\\r']
-args += ['--on', 'END3', "msh -c 'echo CRTPT-OK'; echo END4\\r"]
-args += ['--until', 'END4']
-p = subprocess.run(args, capture_output=True, text=True, timeout=900,
-                   check=True)
-screen = re.findall(r'(?m)^SCREEN +\d+\|(.*)$', p.stdout)
-text = '\n'.join(screen)
 
-def has(what, text):
+def boot(name, timeout, triggers, until):
+    disk, bootfile = stage(name, timeout)
+    saved = W / (name + '.save')
+    args = [SIM, bootfile, ROM, disk, '--mockingboard',
+            '--settle', '12000000', '--max', '3000000000',
+            '--save', saved]
+    for text, keys in triggers:
+        args += ['--on', text, keys]
+    args += ['--until', until]
+    p = subprocess.run(args, capture_output=True, text=True, timeout=900,
+                       check=True)
+    screen = re.findall(r'(?m)^SCREEN +\d+\|(.*)$', p.stdout)
+    disk.unlink()
+    saved.unlink()
+    return '\n'.join(screen), screen
+
+
+def has(text, what, screen):
     assert what in text, (what, screen[-5:])
 
-has('CRTWRAP-OK', text)          # relayed typing before the blank
-assert re.search(r'\d\d:\d\d', text), ('no crtblank clock on screen',
-                                       screen[-5:])
-has('CRTIDLE-WAKE-OK', text)     # clean wake back to a working prompt
-has('CRTPT-OK', text)            # msh -c passthrough intact
 
-disk.unlink()
-saved.unlink()
-print('check-crtidle-sim: PASS (relay, 2 s idle blank, wake key, '
-      'prompt redraw, msh -c passthrough)')
+# A: relay + passthrough, no blanking (300 s default).
+text, screen = boot('crtidle-a', None,
+                    [('msh$', "echo CRTWRAP-OK; msh -c 'echo CRTPT-OK'; "
+                              "echo ENDA\\r")],
+                    'ENDA')
+has(text, 'CRTWRAP-OK', screen)
+has(text, 'CRTPT-OK', screen)
+
+# B: idle blank draws the saver (glyph + clock on the final screen).
+text, screen = boot('crtidle-b', 10,
+                    [('msh$', 'echo RELAYOK; echo END1\\r'),
+                     ('+40000000', '')],
+                    '@A')
+has(text, '@A', screen)
+assert re.search(r'\d\d:\d\d', text), ('no crtblank clock', screen[-5:])
+
+# C: wake key consumed by the saver; prompt redraws; typing resumes.
+text, screen = boot('crtidle-c', 10,
+                    [('msh$', 'echo RELAYOK; echo END1\\r'),
+                     ('+40000000', 'x'),
+                     ('+2000000', 'echo CRTIDLE-WAKE-OK; echo END3\\r')],
+                    'END3')
+has(text, 'CRTIDLE-WAKE-OK', screen)
+assert 'xecho' not in text, ('wake key leaked into the line', screen[-5:])
+
+print('check-crtidle-sim: PASS (relay, passthrough, blank frame, '
+      'wake redraw, clean line)')
