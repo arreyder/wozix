@@ -78,3 +78,4 @@ pub mod cogsctl_framing;
 pub mod cogsbench_math_framing;
 pub mod a2hud_progress;
 pub mod cogs_timesync_rtc;
+pub mod cogs_drv_fifo;

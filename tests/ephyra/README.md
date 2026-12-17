@@ -51,7 +51,7 @@ CARGO_BUILD_JOBS=6 cargo run -- perfreplay <perfcase.json> [--mutate] # two iden
 CARGO_BUILD_JOBS=6 cargo run -- tinycase <tinycase.json> [--mutate]  # #6 tinyfmt {"v":i32,"h":u16} (A2-1100)
 CARGO_BUILD_JOBS=6 cargo run -- tinyreplay <tinycase.json> [--mutate] # two identical tinyfmt runs or exit 1
 CARGO_BUILD_JOBS=6 cargo run -- campaign [--cases 150] [--smoke] [--seeds 0xA21100,0xA21101] [--out PATH]
-    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 70 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276), rc_conf_parse (A2-1278), httpd_core_parse (A2-1280), telnet_iac_proto (A2-1283), pwdb_pwhash (A2-1285), spflash_core (A2-1300), inetd_telnet_text (A2-1302), bye_unit_handoff (A2-1306), idle_t1_rearm (A2-1309), a2bench_boot (A2-1305), bye_root_handoff (A2-1313), ssc_hold_tx_dirty (A2-1316), a2benchctl_wire (A2-1310), a2boot_auto_select (A2-1325), ksock_udp_reply (A2-1323), ksock_udp_mailbox (A2-1327), a2boot_c010_uname (A2-1331), msh_line_edit (A2-1332), userdb_core (A2-1339), spflash_direct_root (A2-1344), a2bench_by_handoff (A2-1345), a2boot_c010_release (A2-1347), bye_unit_chainboot (A2-1352), spflash_kernel_root (A2-1359), cogsbench_math_framing (A2-1364), cogsctl_framing (A2-1363), cogs_timesync_rtc (A2-1367), a2hud_progress (A2-1369)
+    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 71 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276), rc_conf_parse (A2-1278), httpd_core_parse (A2-1280), telnet_iac_proto (A2-1283), pwdb_pwhash (A2-1285), spflash_core (A2-1300), inetd_telnet_text (A2-1302), bye_unit_handoff (A2-1306), idle_t1_rearm (A2-1309), a2bench_boot (A2-1305), bye_root_handoff (A2-1313), ssc_hold_tx_dirty (A2-1316), a2benchctl_wire (A2-1310), a2boot_auto_select (A2-1325), ksock_udp_reply (A2-1323), ksock_udp_mailbox (A2-1327), a2boot_c010_uname (A2-1331), msh_line_edit (A2-1332), userdb_core (A2-1339), spflash_direct_root (A2-1344), a2bench_by_handoff (A2-1345), a2boot_c010_release (A2-1347), bye_unit_chainboot (A2-1352), spflash_kernel_root (A2-1359), cogsbench_math_framing (A2-1364), cogsctl_framing (A2-1363), cogs_timesync_rtc (A2-1367), a2hud_progress (A2-1369), cogs_drv_fifo (A2-1371)
 CARGO_BUILD_JOBS=6 cargo run -- guestcov [--slice copy|bank1] [--cases 24] [--out PATH]  # A2-1135 generator comparison
 tests/ephyra/scripts/run-campaign.sh [--cases 150] [--out PATH]  # same, under the 4 GiB cap
 ```
@@ -1436,6 +1436,38 @@ untouched. Run it under `ulimit -v 4194304`.
   byte image, so a later buffer-size fix that keeps the line
   identical stays green.
 
+## A2-1371 slice (`cogs_drv_fifo`)
+
+- **`cogs_drv_fifo` (`src/cogs_drv_fifo.rs`, ROCK-76)**: the A2-1360
+  A2CoGS Slot 6 FIFO driver `os/maux/direct/drv/cogs.s` @ `19b3c69a`
+  (`4de95948…`; register/frame contract `drv/cogs-abi.md` `6e22654b…`,
+  vrEmu6502 host test `test/cogs_test.c` `685cce4d…` under
+  `$A2_COGS_DRV_TREE`, sibling `a2-1360` default), pinned from source
+  and driven as a host C transcription over a deterministic mock card
+  (latched RXHI, TX room, SYNC) checked line-for-line against
+  independent Rust models: the `$C080 + slot*16` register map with the
+  `patch_io` `$80` base and `+$A` SYNC, the `$0200..$C000` main-memory
+  buffer bound with the end carry, the `<= 2048` command length gate,
+  and the transaction state machine — `$40` TX_READY before a frame and
+  each page, `[op][len_lo][len_hi][payload]` order, `$80` RX_AVAIL with
+  RXLO latching RXHI and the 256-try availability loop, `min(rlen,
+  cap)` store plus the dropped remainder, `R_TRUNC`, the 255-frame
+  event bound, `ERROR` socket `$FF` as `R_CARD` with the socket/code
+  consumed and the rest discarded, the wait-budget timeout that sets
+  `dirty`, and the CONTROL `$08`/`$04` + SYNC resynchronize that the
+  entry gate clears but the manual resynchronize operation does not.
+  Signatures are `cdf:patch`/`cdf:bounds`/`cdf:len`/`cdf:entry`/
+  `cdf:absent`/`cdf:card`/`cdf:trunc`/`cdf:timeout`/`cdf:ghost`/
+  `cdf:frame`/`cdf:driver_crash`/`cdf:pin`; twenty-eight mutations kill
+  (`PioBaseLow`, `PioSyncOff`, `TxFrameMask`, `TxPageMask`,
+  `RxWaitMask`, `LenHiLoSwap`, `HeaderLenLoHi`, `BoundLow0100`,
+  `BoundHighC100`, `BoundCarryOff`, `LenGate2049`, `SplitStoreMax`,
+  `SplitNoDrop`, `AvailNoClamp`, `AvailHiFirst`, `TimeoutKeepsClean`,
+  `TxFullAsTimeout`, `ErrorFfAsEvent`, `ErrorRlenKeeps`,
+  `EventBound254`, `ResyncCtrlMissing`, `ResyncNoClear`,
+  `ResyncDeadAccept`, `PingExpectC0`, `BadopAccepts5`,
+  `AbsentIgnored`, `TruncMissed`, `StatusAlwaysReady`).
+
 ## Pin index (artifact SHA-256 prefix -> owning slices)
 
 Shared DUT artifacts pinned by more than one slice. Update this
@@ -1489,7 +1521,7 @@ table in the same commit whenever a slice's pin constants change;
 | `cogsctl_core.h` `2f2cd7dd` | `cogsctl_framing` (68) |
 | `cogsctl.c` `f34d4e82` | `cogsctl_framing` (68) |
 | `cogsctl_host_test.c` `a639a577` | `cogsctl_framing` (68) |
-| `cogs.s` `4de95948` | `cogsctl_framing` (68) |
+| `cogs.s` `4de95948` | `cogsctl_framing` (68), `cogs_drv_fifo` (71) |
 | `cogs_time.h` `8851a9a5` | `cogs_timesync_rtc` (69) |
 | `timesync.c` `68cff684` | `cogs_timesync_rtc` (69) |
 | `lan_utils_host_test.c` `949722ad` | `cogs_timesync_rtc` (69) |
@@ -1503,3 +1535,5 @@ table in the same commit whenever a slice's pin constants change;
 | `a2bench.res` spinner slice `21ccd9e8` | `a2hud_progress` (70) |
 | `a2flash.bin` hud_format slice `91c509d8` | `a2hud_progress` (70) |
 | `a2flash.bin` hudbuf image `659d36ca` | `a2hud_progress` (70) |
+| `cogs_test.c` `685cce4d` | `cogs_drv_fifo` (71) |
+| `cogs-abi.md` `6e22654b` | `cogs_drv_fifo` (71) |

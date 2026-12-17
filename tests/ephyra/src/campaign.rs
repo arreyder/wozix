@@ -60,6 +60,7 @@ use crate::case::{
     CbmCase, cbm_gen,
     AhpCase, ahp_gen,
     CtCase, ct_gen,
+    CdfCase, cdf_gen,
 };
 use crate::guest::{self, CaptureSummary};
 use crate::ticket::FailureRecord;
@@ -1954,6 +1955,7 @@ find_arms! {
     "cogsctl_framing" => ccf_gen(), CcfCase, crate::cogsctl_framing::run_ccf_clean;
     "cogs_timesync_rtc" => ct_gen(), CtCase, crate::cogs_timesync_rtc::run_ct_clean;
     "a2hud_progress" => ahp_gen(), AhpCase, crate::a2hud_progress::run_ahp_clean;
+    "cogs_drv_fifo" => cdf_gen(), CdfCase, crate::cogs_drv_fifo::run_cdf_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4712,7 +4714,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 70] = [
+const SLICES: [(&str, SliceFn); 71] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4783,6 +4785,7 @@ const SLICES: [(&str, SliceFn); 70] = [
     ("cogsctl_framing", run_ccf_slice),
     ("cogs_timesync_rtc", run_ct_slice),
     ("a2hud_progress", run_ahp_slice),
+    ("cogs_drv_fifo", run_cdf_slice),
 ];
 
 // Keep CardState referenced for coverage consumers of copy cases.
@@ -6306,6 +6309,84 @@ fn run_ahp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("a2hud_progress", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_cdf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<CdfCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_cogs_drv_fifo", seed, budget), cdf_gen(), |case: CdfCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind {
+                    0 => "patch".into(),
+                    1 => "bounds".into(),
+                    2 => "len".into(),
+                    3 => "entry".into(),
+                    _ => "transact".into(),
+                });
+                if inp.kind == 4 {
+                    let events = inp.p6 & 7;
+                    let ghost = (inp.p6 >> 7) & 1;
+                    let rxcap = inp.p9 >> 8;
+                    let budget = inp.p9 & 0xFF;
+                    if ghost == 1 { a.coverage.insert("ghost".into()); }
+                    if events == 3 { a.coverage.insert("card_refusal".into()); }
+                    if events == 5 { a.coverage.insert("event_bound".into()); }
+                    if events == 2 { a.coverage.insert("socket_error".into()); }
+                    if events == 4 { a.coverage.insert("big_event".into()); }
+                    if inp.p7 == 0 { a.coverage.insert("mute".into()); }
+                    if inp.p8 > rxcap { a.coverage.insert("truncate".into()); }
+                    if inp.p8 == 0 && inp.p7 != 0 { a.coverage.insert("empty_reply".into()); }
+                    if inp.p4 >= 256 { a.coverage.insert("page_send".into()); }
+                    if inp.p5 != 255 { a.coverage.insert("tx_room".into()); }
+                    if inp.p1 == 1 { a.coverage.insert("dirty_gate".into()); }
+                    if budget == 0 { a.coverage.insert("budget_default".into()); }
+                }
+                if inp.kind == 3 && inp.p4 == 1 { a.coverage.insert("sync_dead".into()); }
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::cogs_drv_fifo::run_cdf(&case, crate::cogs_drv_fifo::CdfMut::Clean) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::cogs_drv_fifo::cdf_witness_case());
+    let modes = crate::cogs_drv_fifo::CDF_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::cogs_drv_fifo::run_cdf(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::cogs_drv_fifo::run_cdf(c, crate::cogs_drv_fifo::CdfMut::Clean),
+            crate::cogs_drv_fifo::run_cdf(c, crate::cogs_drv_fifo::CdfMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("cogs_drv_fifo", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 fn run_rcp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     let budget = profile().cases(per_seed);

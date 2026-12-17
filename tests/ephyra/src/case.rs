@@ -14779,3 +14779,431 @@ fn mutate_ahp(c: &AhpCase, g: &mut Source) -> AhpCase {
 pub fn ahp_gen() -> impl ephyra::Gen<Value = AhpCase> {
     gen_ahp.with_shrink(shrink_ahp).with_mutate(mutate_ahp).boxed()
 }
+
+// ---- cogs_drv_fifo slice (A2-1371, ROCK-76) ----
+
+/// Upper bound on cases per `CdfCase` (the witness bundle needs one
+/// scenario per mutation family plus the bounds/length tripwires).
+pub const CDF_MAX_INPUTS: usize = 32;
+
+/// One `cogs.drv` scenario. `kind` selects:
+///   0 slot register map (`p0` = slot 1..7)
+///   1 `bufcheck` (`p0` = ptr, `p1` = len)
+///   2 the `op_command` length gate (`p0` = len)
+///   3 entry dispatch (`p0` present, `p1` dirty, `p2` op, `p3` budget,
+///     `p4` sync_dead)
+///   4 transact (`p0` present, `p1` dirty, `p2` op, `p3` expect,
+///     `p4` txlen, `p5` txfull_after, `p6` events|ghost<<7,
+///     `p7` reply_op, `p8` reply_len, `p9` budget|rxcap<<8)
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CdfInput {
+    pub kind: u8,
+    pub p0: u32,
+    pub p1: u32,
+    pub p2: u32,
+    pub p3: u32,
+    pub p4: u32,
+    pub p5: u32,
+    pub p6: u32,
+    pub p7: u32,
+    pub p8: u32,
+    pub p9: u32,
+}
+
+impl CdfInput {
+    fn p(slot: u32) -> CdfInput {
+        CdfInput { kind: 0, p0: slot, p1: 0, p2: 0, p3: 0, p4: 0, p5: 0, p6: 0, p7: 0, p8: 0, p9: 0 }
+    }
+    fn b(ptr: u32, len: u32) -> CdfInput {
+        CdfInput { kind: 1, p0: ptr, p1: len, p2: 0, p3: 0, p4: 0, p5: 0, p6: 0, p7: 0, p8: 0, p9: 0 }
+    }
+    fn l(len: u32) -> CdfInput {
+        CdfInput { kind: 2, p0: len, p1: 0, p2: 0, p3: 0, p4: 0, p5: 0, p6: 0, p7: 0, p8: 0, p9: 0 }
+    }
+    fn e(present: u32, dirty: u32, op: u32, budget: u32, sync_dead: u32) -> CdfInput {
+        CdfInput { kind: 3, p0: present, p1: dirty, p2: op, p3: budget, p4: sync_dead, p5: 0, p6: 0, p7: 0, p8: 0, p9: 0 }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn t(present: u32, dirty: u32, op: u32, expect: u32, txlen: u32, txfull: u32, events_ghost: u32, reply_op: u32, reply_len: u32, budget_rxcap: u32) -> CdfInput {
+        CdfInput { kind: 4, p0: present, p1: dirty, p2: op, p3: expect, p4: txlen, p5: txfull, p6: events_ghost, p7: reply_op, p8: reply_len, p9: budget_rxcap }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CdfCase {
+    pub inputs: Vec<CdfInput>,
+}
+
+impl CdfCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= CDF_MAX_INPUTS
+            && self.inputs.iter().all(|i| match i.kind {
+                0 => (1..=7).contains(&i.p0),
+                1 => i.p0 <= 0xFFFF && i.p1 <= 0xFFFF,
+                2 => i.p0 <= 0xFFFF,
+                3 => i.p0 <= 1 && i.p1 <= 1 && i.p2 <= 6 && i.p3 <= 255 && i.p4 <= 1,
+                4 => {
+                    i.p0 <= 1
+                        && i.p1 <= 1
+                        && i.p2 <= 255
+                        && i.p3 <= 255
+                        && i.p4 <= 2048
+                        && i.p5 <= 255
+                        && i.p6 <= 255
+                        && i.p7 <= 255
+                        && i.p8 <= 2048
+                        && (i.p9 >> 8) <= 2048
+                }
+                _ => false,
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 10
+            + self
+                .inputs
+                .iter()
+                .map(|i| {
+                    ((i.p0 % 64) + (i.p1 % 64) + (i.p2 % 64) + (i.p3 % 64) + (i.p4 % 64)
+                        + (i.p5 % 64) + (i.p6 % 64) + (i.p7 % 64) + (i.p8 % 64) + (i.p9 % 64)) as u64
+                })
+                .sum::<u64>()
+    }
+}
+
+/// One tripwire per `cogs_drv_fifo::CDF_MUTATIONS` family.
+pub fn cdf_witness_inputs() -> Vec<CdfInput> {
+    vec![
+        // PioBaseLow / PioSyncOff: the register map itself.
+        CdfInput::p(6),
+        // BoundHighC100: $C000 is not main memory.
+        CdfInput::b(0xC000, 0),
+        // BoundCarryOff: the end address must not carry out.
+        CdfInput::b(0xBFFF, 0xFF01),
+        // BoundLow0100: $0100 is not loadable memory here.
+        CdfInput::b(0x0100, 0),
+        // LenGate2049: one byte past the send bound.
+        CdfInput::l(2049),
+        // TxFrameMask / LenHiLoSwap / HeaderLenLoHi: a clean 4-byte echo.
+        CdfInput::t(1, 0, 0x30, 0xB0, 4, 255, 0, 0xB0, 4, 1 | (8 << 8)),
+        // ResyncCtrlMissing / PioSyncOff / ResyncNoClear: the dirty gate.
+        CdfInput::t(1, 1, 0x30, 0xB0, 4, 255, 0, 0xB0, 4, 1 | (8 << 8)),
+        // AbsentIgnored.
+        CdfInput::e(0, 0, 1, 1, 0),
+        // BadopAccepts5.
+        CdfInput::e(1, 0, 5, 1, 0),
+        // PingExpectC0.
+        CdfInput::e(1, 0, 0, 1, 0),
+        // ResyncDeadAccept: SYNC never moves.
+        CdfInput::e(1, 0, 3, 1, 1),
+        // ResyncNoClear via the entry gate.
+        CdfInput::e(1, 1, 0, 1, 0),
+        // StatusAlwaysReady: no frame pending, poll must not read one.
+        CdfInput::e(1, 0, 2, 1, 0),
+        // STATUS from operation 4.
+        CdfInput::e(1, 0, 4, 1, 0),
+        // TimeoutKeepsClean / RxWaitMask: a mute card.
+        CdfInput::t(1, 0, 0x30, 0xB0, 0, 255, 0, 0, 0, 1 | (0 << 8)),
+        // TxFullAsTimeout: the card never accepts a byte.
+        CdfInput::t(1, 0, 0x30, 0xB0, 0, 0, 0, 0, 0, 1 | (0 << 8)),
+        // TxPageMask: a 300-byte command crosses the page loop.
+        CdfInput::t(1, 0, 0x30, 0xB0, 300, 255, 0, 0xB0, 4, 1 | (8 << 8)),
+        // ErrorFfAsEvent / ErrorRlenKeeps: socket $FF cards us off.
+        CdfInput::t(1, 0, 0x30, 0xB0, 4, 255, 3, 0, 0, 1 | (0 << 8)),
+        // EventBound254: 255 events is the timeout.
+        CdfInput::t(1, 0, 0x30, 0xB0, 4, 255, 5, 0, 0, 1 | (0 << 8)),
+        // A socket error is consumed, then the reply must still match.
+        CdfInput::t(1, 0, 0x30, 0xB0, 4, 255, 2, 0xB0, 4, 1 | (8 << 8)),
+        // AvailHiFirst / TruncMissed / SplitNoDrop: a 300-byte reply.
+        CdfInput::t(1, 0, 0x30, 0xB0, 4, 255, 0, 0xB0, 300, 1 | (8 << 8)),
+        // SplitStoreMax / AvailNoClamp: 2048 bytes into a 64-byte buffer.
+        CdfInput::t(1, 0, 0x30, 0xB0, 4, 255, 0, 0xB0, 2048, 1 | (64 << 8)),
+        // A zero-length reply is a legal frame.
+        CdfInput::t(1, 0, 0x30, 0xB0, 4, 255, 0, 0xB0, 0, 1 | (8 << 8)),
+        // An unexpected frame is skipped by its length.
+        CdfInput::t(1, 0, 0x30, 0xB0, 4, 255, 0, 0x94, 0, 1 | (0 << 8)),
+        // A 1500-byte event is drained.
+        CdfInput::t(1, 0, 0x30, 0xB0, 4, 255, 4, 0, 0, 1 | (0 << 8)),
+        // The maximum command and reply lengths.
+        CdfInput::t(1, 0, 0x30, 0xB0, 2048, 255, 0, 0xB0, 2048, 1 | (64 << 8)),
+        // Ghost: STATUS ready while RXLO/RXHI read 0 -> available gives up.
+        CdfInput::t(1, 0, 0x30, 0xB0, 0, 255, 128, 0xB0, 4, 1 | (8 << 8)),
+        // Ghost + mute: empty pops up to the 255-event bound.
+        CdfInput::t(1, 0, 0, 0, 0, 255, 128, 0, 0, 1 | (0 << 8)),
+        // A dirty command through the entry gate.
+        CdfInput::e(1, 1, 1, 1, 0),
+        // Bounds sanity pair around the floor.
+        CdfInput::b(0x1FFF, 1),
+        CdfInput::b(0x2000, 0),
+    ]
+}
+
+fn cdf_ptr(g: &mut Source) -> u32 {
+    match g.int(0u32..14) {
+        0 => 0,
+        1 => 1,
+        2 => 0x0100,
+        3 => 0x01FF,
+        4 => 0x0200,
+        5 => 0x0201,
+        6 => 0x3000,
+        7 => 0xBFFE,
+        8 => 0xBFFF,
+        9 => 0xC000,
+        10 => 0xC080,
+        11 => 0xFFFF,
+        12 => g.int(0u32..=0xFFFF),
+        _ => g.int(0u32..=0xFFFF),
+    }
+}
+
+fn cdf_len16(g: &mut Source) -> u32 {
+    match g.int(0u32..12) {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        3 => 0x00FF,
+        4 => 0x0100,
+        5 => 0x01FF,
+        6 => 0x2000,
+        7 => 0x7FFF,
+        8 => 0x8000,
+        9 => 0xBFFF,
+        10 => 0xFFFF,
+        _ => g.int(0u32..=0xFFFF),
+    }
+}
+
+fn cdf_len(g: &mut Source) -> u32 {
+    match g.int(0u32..10) {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        3 => 2047,
+        4 => 2048,
+        5 => 2049,
+        6 => 2050,
+        7 => 0x0B00,
+        8 => 0xFFFF,
+        _ => g.int(0u32..=0xFFFF),
+    }
+}
+
+fn cdf_txlen(g: &mut Source) -> u32 {
+    match g.int(0u32..12) {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        3 => 3,
+        4 => 255,
+        5 => 256,
+        6 => 257,
+        7 => 300,
+        8 => 511,
+        9 => 512,
+        10 => 2048,
+        _ => g.int(0u32..=2048),
+    }
+}
+
+fn cdf_reply_len(g: &mut Source) -> u32 {
+    match g.int(0u32..11) {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        3 => 3,
+        4 => 4,
+        5 => 255,
+        6 => 256,
+        7 => 300,
+        8 => 1500,
+        9 => 2048,
+        _ => g.int(0u32..=2048),
+    }
+}
+
+fn cdf_input_of_kind(g: &mut Source, kind: u8) -> CdfInput {
+    match kind {
+        0 => CdfInput::p(g.int(1u32..=7)),
+        1 => {
+            let ptr = cdf_ptr(g);
+            let len = cdf_len16(g);
+            CdfInput::b(ptr, len)
+        }
+        2 => CdfInput::l(cdf_len(g)),
+        3 => {
+            let present = g.int(0u32..=1);
+            let dirty = g.int(0u32..=1);
+            let op = g.int(0u32..=6);
+            let budget = g.int(0u32..=2);
+            let sync_dead = g.int(0u32..=1);
+            CdfInput::e(present, dirty, op, budget, sync_dead)
+        }
+        _ => {
+            let events = match g.int(0u32..8) {
+                0 => 0,
+                1 => 1,
+                2 => 2,
+                3 => 3,
+                4 => 4,
+                5 => 5,
+                6 => 0,
+                _ => g.int(0u32..=5),
+            };
+            let ghost = g.int(0u32..=1);
+            let budget = g.int(0u32..=2);
+            let rxcap = match g.int(0u32..8) {
+                0 => 0,
+                1 => 1,
+                2 => 2,
+                3 => 4,
+                4 => 64,
+                5 => 300,
+                6 => 2048,
+                _ => g.int(0u32..=2048),
+            };
+            let reply_op = match g.int(0u32..8) {
+                0 => 0,
+                1 => 0xB0,
+                2 => 0x94,
+                3 => 0x93,
+                4 => 0xB1,
+                5 => 0x30,
+                6 => 0xFF,
+                _ => g.int(0u32..=255),
+            };
+            let txfull = match g.int(0u32..6) {
+                0 => 0,
+                1 => 1,
+                2 => 3,
+                3 => 255,
+                4 => 259,
+                _ => g.int(0u32..=255),
+            };
+            let present = g.int(0u32..=1);
+            let dirty = g.int(0u32..=1);
+            let op = g.int(0u32..=4);
+            let expect = match g.int(0u32..4) {
+                0 => 0,
+                1 => 0xB0,
+                2 => 0x80,
+                _ => g.int(0u32..=255),
+            };
+            let txlen = cdf_txlen(g);
+            let reply_len = cdf_reply_len(g);
+            CdfInput::t(
+                present,
+                dirty,
+                op,
+                expect,
+                txlen,
+                txfull,
+                events | (ghost << 7),
+                reply_op,
+                reply_len,
+                budget | (rxcap << 8),
+            )
+        }
+    }
+}
+
+fn cdf_input(g: &mut Source) -> CdfInput {
+    let kind = g.int(0u8..=4);
+    cdf_input_of_kind(g, kind)
+}
+
+fn gen_cdf(g: &mut Source) -> CdfCase {
+    let mut inputs: Vec<CdfInput> = Vec::new();
+    match g.int(0u32..5) {
+        0 => inputs = cdf_witness_inputs(),
+        1 => {
+            for kind in 0u8..=4 {
+                inputs.push(cdf_input_of_kind(g, kind));
+            }
+        }
+        2 => {
+            inputs = vec![
+                cdf_input_of_kind(g, 4),
+                cdf_input_of_kind(g, 3),
+                cdf_input_of_kind(g, 4),
+            ];
+        }
+        3 => {
+            let n = g.int(2usize..=CDF_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(cdf_input(g));
+            }
+        }
+        _ => inputs.push(cdf_input(g)),
+    }
+    inputs.truncate(CDF_MAX_INPUTS);
+    CdfCase { inputs }
+}
+
+fn shrink_cdf(c: &CdfCase, visitor: &mut dyn FnMut(CdfCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: CdfCase, visitor: &mut dyn FnMut(CdfCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(CdfCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        for field in 0..10usize {
+            let v = c.inputs[i].clone();
+            let old = match field {
+                0 => v.p0,
+                1 => v.p1,
+                2 => v.p2,
+                3 => v.p3,
+                4 => v.p4,
+                5 => v.p5,
+                6 => v.p6,
+                7 => v.p7,
+                8 => v.p8,
+                _ => v.p9,
+            };
+            if old == 0 {
+                continue;
+            }
+            let mut cand = c.clone();
+            match field {
+                0 => cand.inputs[i].p0 = 0,
+                1 => cand.inputs[i].p1 = 0,
+                2 => cand.inputs[i].p2 = 0,
+                3 => cand.inputs[i].p3 = 0,
+                4 => cand.inputs[i].p4 = 0,
+                5 => cand.inputs[i].p5 = 0,
+                6 => cand.inputs[i].p6 = 0,
+                7 => cand.inputs[i].p7 = 0,
+                8 => cand.inputs[i].p8 = 0,
+                _ => cand.inputs[i].p9 = 0,
+            }
+            try_visit(cand, visitor)?;
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_cdf(c: &CdfCase, g: &mut Source) -> CdfCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = cdf_input(g);
+    } else if m.inputs.len() < CDF_MAX_INPUTS {
+        m.inputs.push(cdf_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the cogs_drv_fifo slice, shrinker/mutator attached.
+pub fn cdf_gen() -> impl ephyra::Gen<Value = CdfCase> {
+    gen_cdf.with_shrink(shrink_cdf).with_mutate(mutate_cdf).boxed()
+}
