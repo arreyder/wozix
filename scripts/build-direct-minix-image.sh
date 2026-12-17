@@ -98,6 +98,14 @@ make -s -j"$(stage_jobs)" "$B/stage1.bin" "$B/stage2.bin"
 go build -o "$ROOT/build/tools/a2minix" ./cmd/a2minix
 A2M="$ROOT/build/tools/a2minix"
 
+# A2-1547: a seed whose maux-patched .git dangles (a worktree pointer
+# into a deleted donor clone) fails every git step below with a cryptic
+# error; name the fix up front.
+git -C "$MP" rev-parse --git-dir >/dev/null 2>&1 || {
+    echo "kernel: $MP is not a usable git repo (re-run scripts/seed-worktree.sh $ROOT)" >&2
+    exit 1
+}
+
 kernel_stamp=$(
     {
         stamp_input "kernel-build" "$ROOT/scripts/build-direct-minix-image.sh"
@@ -119,6 +127,9 @@ base=$(git -C "$MP" rev-parse HEAD)
 git -C "$K" am --abort >/dev/null 2>&1 || true
 git -C "$K" fetch -q "$MP" HEAD
 git -C "$K" checkout -qf "$base"
+# A2-1547: a working tree that lost a tracked file makes `git am` die on
+# the missing file; restore any deletion from the checked-out base first.
+git -C "$K" ls-files --deleted -z | xargs -0 -r git -C "$K" checkout -q --
 kernel_patches=("$ROOT"/os/maux/direct/kernel/0*.patch)
 git -C "$K" -c user.name=apple2-lab -c user.email=apple2-lab@wozix.invalid \
     am -q "${kernel_patches[@]}"
