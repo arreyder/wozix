@@ -1,0 +1,82 @@
+# tools/ -- lab dev tools
+
+Source-only staging of the live HOST tools used by the Apple II Lab
+coordination workflow (A2-1435, staged from
+`~/wozix/tools/` at `bb3b5a7d` + local fixes).
+
+These are **HOST** utilities: nothing here is linked into the guest, no
+production guest/kernel bytes change, and no tool requires MAME, Docker or
+serial hardware to build or self-test.
+
+| Tool | What it is | Invocation |
+|---|---|---|
+| `a2emu65.c` | Cycle-accurate W65C02 + Enhanced //e Main/Aux RAM + Language Card banks + RamWorks host test runner (vrEmu6502 engine): `--load region:addr:file`, `--pc`, `--irq-at`, `--trace`, `--profile out.json\|out.pb.gz`, `--dump region:addr:len`, optional Mockingboard | `make` then `./a2emu65 --load main:0x4000:prog.bin --pc 0x4000` |
+| `a2trace-sym.py` | Trace address annotator: auto-discovers Merlin32 `*_Output.txt`, ca65 `.lbl`, LF/LC page labels, LLVM-MOS `.map` under `--root` and resolves hex addresses or `--file` traces | `python3 a2trace-sym.py --root <worktree> $E154` or `--bin msh --file trace.log` |
+| `a2sim65.py` | Fast pure-Python 65C02 micro-simulator for small snippets (MLI skips, multi-byte math, stack-wrap tests) in well under a second | `python3 a2sim65.py --load 0x4000:snippet.bin --pc 0x4000 --dump 0x0300:16` |
+| `a2build-fast.sh` | Parallel warm builder for `apps/maux/*.c` LLVM-MOS targets (builds the shared SDK archive once, then links in parallel; `A2_BUILD_JOBS`/`A2_MAKE_JOBS` capped at nproc-4) | `bash a2build-fast.sh <worktree> [tool ...]` |
+| `a2-seed-worktree` | Resolves and runs the repo's `scripts/seed-worktree.sh` for a worktree, falling back to the current checkout or the main lab checkout (`A2_SEED_SCRIPT` override) | `tools/a2-seed-worktree <worktree>` |
+
+## Build and install
+
+Requirements: `cc` (GCC/clang), `zlib` headers, `python3` (3.8+).
+
+```sh
+make            # builds ./a2emu65 (deterministic flags, -Wall -Wextra)
+make test       # build + run the full HOST self-test
+make clean
+```
+
+There is no install target: the coordination workflow invokes the tools
+from a checkout. To put the binary on `PATH`:
+
+```sh
+ln -sf "$PWD/a2emu65" ~/.local/bin/a2emu65
+```
+
+`a2trace-sym.py`, `a2sim65.py`, `a2build-fast.sh` and `a2-seed-worktree`
+run directly from this directory (shebang + executable bit).
+
+## Deterministic build
+
+`make` compiles with a fixed flag set (no debug info, `-frandom-seed`,
+`-ffile-prefix-map=$(CURDIR)=tools`) so two clean builds from different
+directories are byte-identical; `make test` asserts this explicitly.
+GCC 15.2 flags `-Wmaybe-uninitialized` inside the vendored
+`vrEmu6502.c` at `-O2` (a false positive on `vr6502->flags`); the Makefile
+keeps the vendor source byte-identical to upstream and scopes
+`-Wno-maybe-uninitialized` to that one object. `a2emu65.c` itself is held
+to `-Wall -Wextra` with zero warnings.
+
+## Self-test
+
+`python3 test-local-tools.py` (also `make test`) runs on the HOST only,
+writes exclusively under a fresh temp directory, and checks:
+
+1. `a2emu65` builds twice in fresh temp copies of `tools/` with **zero
+   warnings** and **byte-identical** binaries;
+2. a deterministic 65C02 smoke program through `a2emu65` exercises the
+   register file, main/aux RAM via `$C004`/`$C005`, the Language Card
+   bank-1 write-enable via two `$C089` reads, and the exact halt state;
+3. the same snippet through `a2sim65.py` agrees on HALT, registers and RAM;
+4. `a2trace-sym.py --help` plus symbol annotation on a synthetic LLD `.map`
+   and trace fixture (resolved + unknown addresses);
+5. `bash -n` on the shell tools, and `a2-seed-worktree`'s target/override
+   resolution driven against a fake seed script (no real worktree touched);
+6. `git ls-files tools/` (and untracked-not-ignored candidates) contain no
+   compiled binaries, `__pycache__`, `*.pyc`, `*.o` or `*.orig-bak`.
+
+Exit status 0 = all checks PASS.
+
+## Vendored code
+
+* `vendor/vrEmu6502/` -- Troy Schrapel's **vrEmu6502** 6502/65C02 emulator
+  core, pinned at `aae98cb14386d832cb7357c99626520b6590bc24`
+  (https://github.com/visrealm/vrEmu6502), MIT license (`LICENSE` included).
+  Only `src/` is compiled; `test/` keeps upstream's test programs (text
+  assembler sources + fixtures) for reference and is not built by the
+  Makefile.
+* `vendor/cp2/` -- **CiderPress II** by faddenSoft
+  (https://github.com/fadden/CiderPress2). The vendor drop was binary-only,
+  so only the documentation, the Apache-2.0 license text and the sample rc
+  are versioned here; the .NET runtime binaries are intentionally not
+  tracked (see `.gitignore`). Docs are CC BY-SA 4.0 per its `README.md`.
