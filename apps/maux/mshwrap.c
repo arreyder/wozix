@@ -313,7 +313,7 @@ int main(int argc, char **argv)
                     memmove(tail, tail + 1, MW_TAIL_MAX - 1);
                     tail_len = MW_TAIL_MAX - 1;
                 }
-                tail[tail_len++] = buf[i];
+                tail[tail_len++] = buf[i] & 0x7F;  /* slave output is maux text */
             }
             at_prompt = ci_tail_is_prompt(tail, tail_len, prompt);
         }

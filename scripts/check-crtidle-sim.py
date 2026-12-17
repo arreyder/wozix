@@ -42,11 +42,11 @@ args = [SIM, bootfile, ROM, disk, '--mockingboard',
         '--settle', '12000000', '--max', '3000000000', '--save', saved]
 # 1: relay typing works.  2: +6M cycles (~6 s guest) after those keys,
 # i.e. ~4 s past the 2 s idle deadline: one wake key for the saver.
-# 3: the redrawn prompt accepts commands again.
+# 3: +1M cycles after the wake key (before the 2 s re-blank) the redrawn\n# prompt accepts commands again.
 # 4: argumented nested msh passes through to the real shell.
 args += ['--on', 'msh$', 'echo CRTWRAP-OK; echo END1\\r']
 args += ['--on', '+6000000', 'x']
-args += ['--on', 'msh$', 'echo CRTIDLE-WAKE-OK; echo END3\\r']
+args += ['--on', '+1000000', 'echo CRTIDLE-WAKE-OK; echo END3\\r']
 args += ['--on', 'END3', "msh -c 'echo CRTPT-OK'; echo END4\\r"]
 args += ['--until', 'END4']
 p = subprocess.run(args, capture_output=True, text=True, timeout=900,
