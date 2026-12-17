@@ -20,6 +20,7 @@
 #include <sys/stat.h>
 #else
 #include <maux.h>
+#include <signal.h>
 extern unsigned char maux_mkpath(unsigned char *dst, const char *src);
 extern unsigned char maux_path[];
 #endif
@@ -699,8 +700,19 @@ static NOINLINE char *run_cmdsubst(const char *cmd, u16 len)
     if (pid < 0) { close(pfd[0]); close(pfd[1]); subst_rc = 1; subst_dirty = 1; last_rc = 1; return xstrdup(""); }
     if (pid == 0) {
         char *cp = xstrndup(cmd, len);
+        int rc;
         close(pfd[0]); dup2(pfd[1], 1); close(pfd[1]);
-        is_tty = 0; _exit(eval_str_top(cp));
+        /* A2-1544: keep is_tty so the substitution's own child is
+         * declared as the PTY foreground job.  The PTY ^C sweep kills
+         * the declared pid only; with just this fork child declared, a
+         * ^C left the job alive and holding the substitution pipe, so
+         * the parent's slurp_fd never saw EOF.  Propagate the
+         * interrupt as this child's own signal death (0x82) so the
+         * parent's wait_one drops the line. */
+        rc = eval_str_top(cp);
+        if (rc == 128)
+            kill(getpid(), SIGINT);
+        _exit(rc);
     }
     fg_job(pid);                        /* ^C while we read its output */
     close(pfd[1]); res = slurp_fd(pfd[0]); close(pfd[0]);

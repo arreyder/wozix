@@ -32,6 +32,7 @@
 #include <poll.h>
 #include <pty.h>
 #include <signal.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -129,6 +130,15 @@ static int mw_passthrough(int argc, char **argv)
     return 127;
 }
 
+/* A2-1544: the local console consumes 0x03 as an INTR before a reader
+ * ever sees it (the console keeps ^C a signal in every mode), so the
+ * wrapper declares ITSELF the console's foreground job and forwards the
+ * SIGINT it receives as a plain 0x03 on the PTY master: the pair's
+ * discipline then signals the shell's real foreground job.  Without
+ * this the console ^C swept an empty fg set and killed nothing. */
+static volatile unsigned char mw_intr;
+static void mw_on_int(int sig) { (void)sig; mw_intr = 1; }
+
 static int mw_write_all(int fd, const char *buf, int n)
 {
     int off = 0;
@@ -196,6 +206,17 @@ int main(int argc, char **argv)
     if (pty_open_any(&master, &slave, (int *)0) < 0)
         return mw_passthrough(argc, argv);
 
+    {   /* A2-1544: the shell's fd 0 is this PTY slave, not the console, so a
+         * tool that names its terminal (write/wall) cannot see tty1 from the
+         * fd.  Publish the console the wrapper is on; ttyname.h prefers it
+         * when fdstat says PTY. */
+        int kind = maux_fdstat(0);
+        if (kind >= 0x80 && kind < 0x84) {
+            char nm[6] = "tty1";
+            nm[3] = (char)('1' + (kind - 0x80));
+            (void)setenv("MAUX_TTY", nm, 1);
+        }
+    }
     {
         /* maux_spawn, not fork+execve: the guest fork path never
          * execve's an LC binary (msh's guest children all spawn; its
@@ -231,14 +252,29 @@ int main(int argc, char **argv)
         if (tcsetattr(0, TCSANOW, &raw) == 0)
             have_tty = 1;
     }
+    (void)fcntl(0, F_SETFL, O_NONBLOCK);   /* drain the ring without waiting */
 
     last_key = mw_now();
     memset(&pr, 0, sizeof pr);
+    {
+        unsigned char fg[4] = {1, 0, 0, 0};
+        fg[1] = (unsigned char)getpid();
+        (void)maux_syscall(17, fg);      /* console's fg job: this wrapper */
+        signal(SIGINT, mw_on_int);
+    }
     for (;;) {
         struct pollfd pfd[2];
         unsigned long now = mw_now();
         unsigned long deadline = 0;
         int r;
+
+        if (mw_intr) {                   /* console ^C: relay it to the pair */
+            mw_intr = 0;
+            if (mw_write_all(master, "\x03", 1) < 0)
+                break;
+            last_key = mw_now();
+            at_prompt = 0;
+        }
 
         /* Reap-check without blocking; a dead shell ends the relay. */
         {
@@ -288,17 +324,27 @@ int main(int argc, char **argv)
             char buf[64];
             unsigned char mbuf[64];
             unsigned mn;
-            int n = (int)read(0, buf, sizeof buf);
-            if (n <= 0)
-                break;          /* console EOF: tear down below */
-            /* Console keys -> PTY master discipline (a2xterm/getty/
-             * inetd shared core): CR/LF fold to the $8D commit byte
-             * the kernel line discipline needs, ^C/^D stay plain. */
-            mn = pr_to_master(&pr, (unsigned char *)buf, (unsigned)n, mbuf);
-            if (mn && mw_write_all(master, (char *)mbuf, (int)mn) < 0)
-                break;
-            last_key = mw_now();
-            at_prompt = 0;
+            int n;
+            /* A2-1544: drain the console in a loop.  The kernel's raw
+             * type-ahead ring is 64 bytes and drops the newest key when
+             * full; one read per poll let a typed-in burst (the checks
+             * script lines of 100+ bytes) outrun it.  fd 0 is O_NONBLOCK
+             * here, so an empty ring is EAGAIN and not a wait. */
+            for (;;) {
+                n = (int)read(0, buf, sizeof buf);
+                if (n < 0 && errno == EAGAIN)
+                    break;
+                if (n <= 0)
+                    goto console_eof;
+                /* Console keys -> PTY master discipline (a2xterm/getty/
+                 * inetd shared core): CR/LF fold to the $8D commit byte
+                 * the kernel line discipline needs, ^C/^D stay plain. */
+                mn = pr_to_master(&pr, (unsigned char *)buf, (unsigned)n, mbuf);
+                if (mn && mw_write_all(master, (char *)mbuf, (int)mn) < 0)
+                    goto console_eof;
+                last_key = mw_now();
+                at_prompt = 0;
+            }
         }
         if (pfd[1].revents & (POLLIN | POLLHUP | POLLERR)) {
             char buf[128];
@@ -319,6 +365,7 @@ int main(int argc, char **argv)
         }
     }
 
+console_eof:
     if (have_tty)
         (void)tcsetattr(0, TCSANOW, &orig);
     (void)kill(pid, SIGHUP);
