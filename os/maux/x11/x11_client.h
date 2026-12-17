@@ -43,6 +43,9 @@ int x11_keyboard_map(struct x11_conn *c, uint16_t map[256][2]);
 int x11_fixed_font(struct x11_conn *c, uint32_t font, const char *name,
                    unsigned char namelen, unsigned *width,
                    unsigned *height, unsigned *ascent);
+/* A2-1470: AllocColor on the default colormap (16-bit RGB). Returns the
+ * pixel, or (uint32_t)-1. Call before mapping a window (no events yet). */
+uint32_t x11_alloc_color(struct x11_conn *c, unsigned red, unsigned green, unsigned blue);
 void x11_close(struct x11_conn *c);
 
 /* The next free resource id, from the server's base/mask. 32-bit: a server

@@ -10,6 +10,7 @@
 #define LSX_CORE_H
 
 #include <string.h>
+#include "color_gate.h"
 
 #define LSX_MAX_ENTRIES 256                 /* A2-894: was 128; /bin has 168+ */
 #define LSX_NAME_CAP    32                  /* Minix names are ≤30 chars */
@@ -24,6 +25,7 @@ struct lsx_opts {
     int dir_only;                           /* -d */
     int recursive;                          /* -R */
     int one_per_line;                       /* -1 (the console default too) */
+    int color_mode;                         /* A2-1470: COLOR_AUTO/ALWAYS/NEVER */
 };
 
 /* Parse [-lani−dR1]... [--] [path...]. *first = first operand index. */
@@ -39,12 +41,22 @@ int lsx_parse(int argc, char **argv, struct lsx_opts *out, int *first)
     out->dir_only = 0;
     out->recursive = 0;
     out->one_per_line = 0;
+    out->color_mode = COLOR_AUTO;
     while (i < argc) {
         const char *a = argv[i];
         int j;
         if (a[0] == '-' && a[1] == '-' && a[2] == '\0') {
             i++;
             break;
+        }
+        if (!strncmp(a, "--color", 7) &&
+            (a[7] == '\0' || a[7] == '=')) {
+            int m = color_gate_parse(a[7] == '=' ? a + 8 : (const char *)0);
+            if (m < 0)
+                return -1;
+            out->color_mode = m;
+            i++;
+            continue;
         }
         if (!(a[0] == '-' && a[1] && a[1] != '-'))
             break;
@@ -65,6 +77,21 @@ int lsx_parse(int argc, char **argv, struct lsx_opts *out, int *first)
     *first = i;
     return 0;
 }
+
+/* A2-1470: SGR prefix for an entry kind (0=file,1=dir,2=symlink,
+ * 3=executable) when color is on; "" when off. */
+static const char *lsx_color_escape(int kind, int on)
+{
+    if (!on)
+        return "";
+    switch (kind) {
+    case 1: return "\033[1;34m";   /* directory: bold blue */
+    case 2: return "\033[36m";     /* symlink: cyan */
+    case 3: return "\033[1;32m";   /* executable: bold green */
+    default: return "";
+    }
+}
+#define LSX_COLOR_RESET "\033[0m"
 
 /* "drwxr-sr-t" style 10-char mode string + NUL. out must hold 11 bytes. */
 void lsx_perm_string(unsigned mode, char out[11])

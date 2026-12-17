@@ -32,6 +32,7 @@
 #define X11_ImageText8      76
 #define X11_ChangeProperty  18
 #define X11_GetInputFocus   43
+#define X11_AllocColor      84
 #define X11_QueryPointer    38
 
 /* Core event codes. */

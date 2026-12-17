@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "color_gate.h"
 
 #define MAX_PATS 16
 
@@ -17,6 +18,7 @@ static regex_t res[MAX_PATS];
 static char *fixed_pats[MAX_PATS];
 static int npats = 0;
 static char inv, count, num, quiet, fixed, icase, list_files, force_h, force_H, multi;
+static int color_on;   /* A2-1470: resolved --color gate */
 static unsigned long matches;
 
 static void out(const char *s, unsigned n)
@@ -152,6 +154,65 @@ done:
     return 0;
 }
 
+/* A2-1470: emit a selected line, wrapping every match in bold red
+ * SGR when color is on (GNU grep style). Matches are located with the
+ * same engines line_matches uses; an empty match advances one byte so
+ * the loop always terminates. */
+static void out_match_at(const char *line, unsigned start, unsigned len)
+{
+    out(line + start, len);
+}
+
+static void out_colored(const char *line, unsigned len)
+{
+    unsigned pos = 0;
+    int i;
+    if (!color_on || inv) {
+        out(line, len);
+        return;
+    }
+    for (;;) {
+        unsigned best_start = (unsigned)-1, best_len = 0;
+        for (i = 0; i < npats; ++i) {
+            if (fixed) {
+                const char *pat = fixed_pats[i];
+                unsigned plen = (unsigned)strlen(pat), j;
+                for (j = pos; j + plen <= len; ++j) {
+                    unsigned k = 0;
+                    while (k < plen &&
+                           (icase ? tolower((unsigned char)line[j + k]) ==
+                                    tolower((unsigned char)pat[k])
+                                  : line[j + k] == pat[k]))
+                        ++k;
+                    if (k == plen) {
+                        if (j < best_start) { best_start = j; best_len = plen; }
+                        break;
+                    }
+                }
+            } else {
+                regmatch_t m;
+                if (regexec(&res[i], line + pos, 1, &m, 0) == 0 &&
+                    m.rm_so >= 0 && (unsigned)m.rm_so + pos < best_start) {
+                    best_start = pos + (unsigned)m.rm_so;
+                    best_len = (unsigned)(m.rm_eo - m.rm_so);
+                }
+            }
+        }
+        if (best_start == (unsigned)-1)
+            break;
+        if (best_start > pos)
+            out(line + pos, best_start - pos);
+        out("\033[01;31m", 8);
+        out_match_at(line, best_start, best_len);
+        out("\033[0m", 4);
+        pos = best_start + (best_len ? best_len : 1);
+        if (pos > len)
+            break;
+    }
+    if (pos < len)
+        out(line + pos, len - pos);
+}
+
 static int scan(int fd, const char *name)
 {
     static char in[256], line[256];
@@ -201,7 +262,7 @@ static int scan(int fd, const char *name)
                         outnum(lineno);
                         out(":", 1);
                     }
-                    out(line, len);
+                    out_colored(line, len);
                     out("\n", 1);
                 }
             }
@@ -228,7 +289,32 @@ int main(int argc, char *argv[])
     int c, flags = REG_NOSUB, e, i, fd, bad = 0;
     const char *epats[MAX_PATS];
     const char *fpats[4];
-    int ne = 0, nf = 0;
+    int ne = 0, nf = 0, cmode = COLOR_AUTO, ci;
+
+    /* A2-1470: pull --color[=...] out before getopt (the SDK getopt
+     * has no long options). Removal shifts argv left in place. */
+    for (ci = 1; ci < argc; ci++) {
+        if (strcmp(argv[ci], "--") == 0)
+            break;
+        if (!strncmp(argv[ci], "--color", 7) &&
+            (argv[ci][7] == '\0' || argv[ci][7] == '=')) {
+            int m = color_gate_parse(argv[ci][7] == '=' ? argv[ci] + 8 : (char *)0);
+            int k;
+            if (m < 0) {
+                errs("usage: rgrep [--color[=auto|always|never]] [-EFivcnqlhH] [-e pat] [-f file] [pattern] [file...]\n");
+                return 2;
+            }
+            cmode = m;
+            for (k = ci; k + 1 < argc; k++)
+                argv[k] = argv[k + 1];
+            argc--;
+            ci--;
+        }
+    }
+    color_on = color_gate_on(cmode, isatty(1), getenv("TERM"),
+                             getenv("NO_COLOR") != (char *)0);
+    if (color_on)
+        flags &= ~REG_NOSUB;   /* need match spans for highlighting */
 
     while ((c = getopt(argc, argv, "EFivcnqlhHe:f:")) != -1)
         switch (c) {

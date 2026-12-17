@@ -456,6 +456,24 @@ int x11_fixed_font(struct x11_conn *c, uint32_t font, const char *name,
     return 0;
 }
 
+/* A2-1470: AllocColor (opcode 84, 16 bytes): colormap, RGB16, pad.
+ * Reply is 32 bytes with the pixel at offset 8. */
+uint32_t x11_alloc_color(struct x11_conn *c, unsigned red, unsigned green, unsigned blue)
+{
+    unsigned char q[16], reply[32];
+    memset(q, 0, sizeof q);
+    q[0] = X11_AllocColor;
+    q[2] = 4;
+    x11_put32(q + 4, c->setup.default_colormap);
+    x11_put16(q + 8, red & 0xffffu);
+    x11_put16(q + 10, green & 0xffffu);
+    x11_put16(q + 12, blue & 0xffffu);
+    if (x11_write(c, q, sizeof q) != sizeof q ||
+        read_full(c->fd, reply, 32, 3000) != 32 || reply[0] != 1)
+        return (uint32_t)-1;
+    return x11_get32(reply + 8);
+}
+
 void x11_close(struct x11_conn *c)
 {
     if (c && c->fd >= 0) {

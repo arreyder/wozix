@@ -28,6 +28,7 @@
 #include <unistd.h>
 #include <grp.h>
 #include <pwd.h>
+#include <stdlib.h>
 #include "tinyfmt.h"
 
 #include "lsx_core.h"
@@ -38,6 +39,7 @@ static char names[LSX_MAX_ENTRIES][LSX_NAME_CAP];
 static char path_pool[LSX_MAX_DEPTH + 1][LSX_PATH_LEN];
 static char link_buf[128];
 static struct lsx_opts opts;
+static int color_on;   /* A2-1470: resolved --color gate */
 static int rc;
 static int operand_count;
 
@@ -121,7 +123,17 @@ static void print_entry(const char *display, const struct stat *st,
         tf_puts(1, date);
         tf_putc(1, ' ');
     }
-    tf_puts(1, display);
+    {
+        unsigned t = st->st_mode & 0170000u;
+        int kind = t == 0040000u ? 1 : t == 0120000u ? 2 :
+                   (st->st_mode & 0111u) ? 3 : 0;
+        const char *esc = lsx_color_escape(kind, color_on);
+        if (*esc)
+            tf_puts(1, esc);
+        tf_puts(1, display);
+        if (*esc)
+            tf_puts(1, LSX_COLOR_RESET);
+    }
     if (opts.long_fmt && (st->st_mode & 0170000u) == 0120000u) {
         /* Raw mode check, not S_ISLNK: the SDK macro is 0 (no links on
          * ProDOS) while a Minix stat may still carry S_IFLNK bits. */
@@ -246,9 +258,11 @@ int main(int argc, char **argv)
     int have_dirs = 0;
 
     if (lsx_parse(argc, argv, &opts, &first) != 0) {
-        tf_puts(2, "usage: lsx [-lani-dR1] [path...]\n");
+        tf_puts(2, "usage: lsx [-lani-dR1] [--color[=auto|always|never]] [path...]\n");
         return 2;
     }
+    color_on = color_gate_on(opts.color_mode, isatty(1), getenv("TERM"),
+                             getenv("NO_COLOR") != (char *)0);
     rc = 0;
     nops = argc - first;
     operand_count = nops > 0 ? nops : 1;

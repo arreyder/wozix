@@ -64,6 +64,8 @@ echo "== host-scripts: lsx core: entry cap + uid/gid cache (A2-894) =="
 gcc -std=c99 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L \
     -I apps/maux apps/maux/lsx_host_test.c -o "$REPO_ROOT/build/lsx_host_test"
 "$REPO_ROOT/build/lsx_host_test"
+echo "== host-scripts: rgrep --color contract (A2-1470) =="
+python3 "$REPO_ROOT/scripts/test-rgrep-color.py"
 echo "== host-scripts: lsslot core: CRC-16 + switch decode (A2-894) =="
 gcc -std=c99 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L \
     -I apps/maux apps/maux/lsslot_host_test.c -o "$REPO_ROOT/build/lsslot_host_test"

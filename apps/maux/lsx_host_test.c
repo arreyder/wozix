@@ -123,6 +123,32 @@ int main(void)
         check(lsx_parse(2, argv, &o, &first) != 0, "an unknown flag is refused");
     }
 
+    /* ---- A2-1470: --color gate ---- */
+    {
+        char *a1[] = { (char *)"lsx", (char *)"--color=always", (char *)"/bin" };
+        char *a2[] = { (char *)"lsx", (char *)"--color=never", (char *)"/bin" };
+        char *a3[] = { (char *)"lsx", (char *)"--color", (char *)"/bin" };
+        char *a4[] = { (char *)"lsx", (char *)"--color=bogus", (char *)"/bin" };
+        check(lsx_parse(3, a1, &o, &first) == 0 && o.color_mode == COLOR_ALWAYS && first == 2,
+              "--color=always parses and is not an operand");
+        check(lsx_parse(3, a2, &o, &first) == 0 && o.color_mode == COLOR_NEVER,
+              "--color=never parses");
+        check(lsx_parse(3, a3, &o, &first) == 0 && o.color_mode == COLOR_AUTO,
+              "bare --color means auto");
+        check(lsx_parse(3, a4, &o, &first) != 0, "--color=bogus is refused");
+        check(color_gate_on(COLOR_AUTO, 1, "xterm-256color", 0) == 1, "auto: tty + xterm TERM is on");
+        check(color_gate_on(COLOR_AUTO, 1, "vt100", 0) == 1, "auto: tty + vt100 TERM is on");
+        check(color_gate_on(COLOR_AUTO, 1, (char *)0, 0) == 0, "auto: local console (no TERM) stays clean");
+        check(color_gate_on(COLOR_AUTO, 1, "apple2e", 0) == 0, "auto: unknown TERM stays clean");
+        check(color_gate_on(COLOR_AUTO, 0, "xterm", 0) == 0, "auto: piped stdout stays clean");
+        check(color_gate_on(COLOR_AUTO, 1, "xterm", 1) == 0, "auto: NO_COLOR stays clean");
+        check(color_gate_on(COLOR_ALWAYS, 0, (char *)0, 1) == 1, "always: explicit request wins");
+        check(color_gate_on(COLOR_NEVER, 1, "xterm", 0) == 0, "never: always off");
+        check(!strcmp(lsx_color_escape(1, 1), "\033[1;34m"), "dir escape is bold blue");
+        check(!strcmp(lsx_color_escape(3, 1), "\033[1;32m"), "exec escape is bold green");
+        check(!strcmp(lsx_color_escape(1, 0), ""), "color off emits no escape");
+    }
+
     printf("lsx core tests: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;
 }

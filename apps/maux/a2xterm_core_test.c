@@ -103,6 +103,38 @@ int main(void) {
  {
   assert(xt_expose_pending(0)==0 && xt_expose_pending(1) && xt_expose_pending(8));
  }
+ /* A2-1470: 8-color SGR pen state, per-cell attrs, reset/defaults. */
+ {
+  signed char fg,bg; unsigned char at;
+  xt_init(&g);
+  feed("\033[31mR\033[1;32mG\033[44mB\033[0mN");
+  xt_cell(&g,0,0,&fg,&bg,&at); assert(fg==1&&bg==-1&&!(at&XT_ATTR_BOLD));
+  xt_cell(&g,1,0,&fg,&bg,&at); assert(fg==2&&bg==-1&&(at&XT_ATTR_BOLD));
+  xt_cell(&g,2,0,&fg,&bg,&at); assert(fg==2&&bg==4&&(at&XT_ATTR_BOLD));
+  xt_cell(&g,3,0,&fg,&bg,&at); assert(fg==-1&&bg==-1&&at==0);
+  feed("\033[33;45mY\033[39mZ\033[49mW");
+  xt_cell(&g,4,0,&fg,&bg,&at); assert(fg==3&&bg==5);
+  xt_cell(&g,5,0,&fg,&bg,&at); assert(fg==-1&&bg==5);
+  xt_cell(&g,6,0,&fg,&bg,&at); assert(fg==-1&&bg==-1&&at==0); /* bold was reset by 0m above */
+  /* empty SGR resets; unknown codes are consumed with no cell */
+  feed("\033[36mC\033[mD\033[999mE\033[38;5;99mF");
+  xt_cell(&g,7,0,&fg,&bg,&at); assert(fg==6);
+  xt_cell(&g,8,0,&fg,&bg,&at); assert(fg==-1&&bg==-1&&at==0);
+  xt_cell(&g,9,0,&fg,&bg,&at); assert(fg==-1);
+  xt_cell(&g,10,0,&fg,&bg,&at); assert(fg==-1&&bg==-1);   /* F: 38;5;n consumed */
+  /* 22 clears bold only; 30..37/40..47 extremes */
+  feed("\033[1;30;47mK\033[22mL");
+  xt_cell(&g,11,0,&fg,&bg,&at); assert(fg==0&&bg==7&&(at&XT_ATTR_BOLD));
+  xt_cell(&g,12,0,&fg,&bg,&at); assert(fg==0&&bg==7&&!(at&XT_ATTR_BOLD));
+  /* SGR bytes never land in cells; erase-line clears attrs */
+  assert(g.cells[0][0]=='R' && g.cells[0][7]=='C');
+  feed("\033[1;1H\033[32m\033[K");
+  xt_cell(&g,0,0,&fg,&bg,&at); assert(g.cells[0][0]==' '&&fg==-1&&bg==-1&&at==0);
+  /* dirty bitset: printed/erased cells are dirty until the row clears */
+  assert(g.cells[0][1]==' '&&xt_dirty(&g,1,0));
+  xt_clear_dirty_row(&g,0);
+  assert(!xt_dirty(&g,1,0));
+ }
  puts("a2xterm core: PASS");
  return 0;
 }
