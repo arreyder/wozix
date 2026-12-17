@@ -112,7 +112,10 @@ int main(int argc,char **argv) {
      * A stack x11_event cost the last bytes of check-tool-stack room. */
     struct x11_event *evp = (struct x11_event *)(req + 96);
     uint32_t win,gc,bg,font,cw[2]; int to[2],from[2],pid,n,i,dirty=1,status; unsigned char pending_expose=0;
-    unsigned char actions[11];
+    /* A2-1411: the spawn action block lives in req (idle between setup and
+     * the event loop) -- an 11-byte frame saving that brings main's soft
+     * stack under check-tool-stack's frame + 256 B room rule. */
+    unsigned char *actions = req;
     char *av[4]; const char *display=0,*cmd=0,*fontname=0; int query=0;
     unsigned fontlen=5;   /* "fixed", the A2-1047 default */
     /* Connect errors reuse previous[0] scratch (80 B, pre-first-frame):

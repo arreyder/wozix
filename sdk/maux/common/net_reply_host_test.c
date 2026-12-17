@@ -28,6 +28,8 @@
 
 #include "internal.h"
 #include "../include/net.h"
+#include <kstat.h>
+#include <ksock.h>
 
 int _errno;                /* sdk/maux/include/errno.h: errno -> _errno off-CC65 */
 unsigned char __oserror;   /* internal.h's non-CC65 OSERROR */
@@ -161,6 +163,36 @@ static void test_resolve_empty(void)
     g_status = 1;
     check(net_resolve("nope.invalid", out, sizeof out) < 0,
           "resolve: an empty reply is an error");
+}
+
+/* ---- link stubs for net_ping.c's unused chip path ------------------------
+ * This fixture decodes reply payloads; the timeout/connect loop needs the
+ * tick counter and the chip status, so provide inert host definitions. */
+int maux_tick(struct maux_tickinfo *out)
+{
+    if (out) {
+        out->mode = 0;
+        out->ticks = 0;
+    }
+    return 0;
+}
+
+int ksock_status(int fd)
+{
+    (void)fd;
+    return KSOCK_CONN;
+}
+
+int ksock_open(int type, const unsigned char *ip, unsigned port, unsigned flags)
+{
+    (void)type; (void)ip; (void)port; (void)flags;
+    return -1;
+}
+
+int maux_poll(unsigned char mask, unsigned long until)
+{
+    (void)mask; (void)until;
+    return 0;
 }
 
 int main(void)

@@ -291,9 +291,10 @@ patches its own JSR operand and the fixture's interrupt sweep
 proved an unmasked call can be redirected (the first flat dispatch
 left IRQs on and the sweep failed at every offset).
 
-Measured (`scripts/check-direct-kstat-mask.py`, a2emu65, 41
-checks: six fixtures, op-1 equivalence, the op-3 tail and an IRQ
-sweep): op 1 body **2,037.2 cyc/call** (48 calls = 97,786) vs
+Measured (`scripts/check-direct-kstat-mask.py`, a2emu65, 43
+checks: six fixtures, op-1 equivalence, the op-3 capability map, an
+unknown-op error tail and an IRQ sweep): op 1 body **2,037.2 cyc/call**
+(48 calls = 97,786) vs
 op 2 **3,055 cyc** -- **96.9%** less kernel time.
 `scripts/bench-kstat-batch.py` compiles the real consumer scans
 from base `7edffe7` and the tree under mos-sim (byte-identical

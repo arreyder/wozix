@@ -166,6 +166,16 @@ int __fastcall__ maux_get_binary(int fd);
 #define MAUX_POLL_FD(fd) ((unsigned char)(1u << (fd)))
 int maux_poll(unsigned char mask, unsigned long deadline);
 
+/* ---- randomness (A2-1397) ----------------------------------------------
+ * A seed/entropy source for userland PRNGs. When the SYS_KSTAT op-3 map
+ * proves a resident CoGS the bytes come from the card's RANDOM ($31)
+ * hardware TRNG over the owned async service; otherwise (no card, older
+ * kernel, busy FIFO lease, any card error) a splitmix-style software mixer
+ * over SYS_TICK, the pid and a call counter takes over. The fallback is a
+ * seed source, not a CSPRNG; both paths return success. */
+int maux_random_bytes(void *buf, unsigned len);   /* 0, or -1/EINVAL */
+unsigned long maux_random_seed(void);             /* 32 bits, never fails */
+
 /* ---- directories -------------------------------------------------------
  * A ProDOS directory read through maux (OPEN + READ of 512-byte blocks,
  * docs/SYSCALL.md item 7). Deleted entries and the header are skipped;

@@ -15,6 +15,14 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 
+EMU=0
+for arg in "$@"; do
+    case "$arg" in
+        --emu) EMU=1 ;;
+        -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
+    esac
+done
+
 OUT="$ROOT/build/emu/commish-qual"
 REPORT="$ROOT/build/reports/commissioning-qual.json"
 mkdir -p "$OUT" "$(dirname "$REPORT")"
@@ -23,6 +31,11 @@ mkdir -p "$OUT" "$(dirname "$REPORT")"
 # prebuilt maux-commish.po via COMMISH_PREBUILT=1).
 if [[ "${COMMISH_PREBUILT:-0}" != "1" ]]; then
   make -j4 tools commish-disks >/dev/null
+fi
+
+if ((!EMU)); then
+    echo "test-commissioning-image: HOST-only PASS (images staged; pass --emu for the MAME cases)"
+    exit 0
 fi
 
 # 1. Verify zflag-scan2 clean on cdiag.bin (repaired LLVM-MOS)

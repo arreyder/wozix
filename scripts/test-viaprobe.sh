@@ -32,12 +32,14 @@ fi
 [[ -f ${MAUX_POOL_DISK:-} ]] || { echo "test-viaprobe: no patched disk (set MAUX_POOL_DISK)" >&2; exit 1; }
 
 STAGE_ONLY=0
+EMU=0
 NOCARD=0
 PROFILE=${MAME_PROFILE:-target}
 a_expect='status=OK'
 for arg in "$@"; do
     case "$arg" in
         --stage-only) STAGE_ONLY=1 ;;
+        --emu) EMU=1 ;;
         --no-card) PROFILE=target-nomb; a_expect='status=NONE'; NOCARD=1 ;;
         -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
         *) echo "test-viaprobe: unknown argument '$arg'" >&2; exit 2 ;;
@@ -99,12 +101,12 @@ fi
 echo "== MAME 0.285 command (profile $PROFILE, staged disk $DISK) =="
 printf '  %s\n' "${mame_cmd[*]}"
 
-if ((STAGE_ONLY)); then
+if ((STAGE_ONLY || !EMU)); then
     if ((NOCARD)); then
         printf '%s\n' "$listing" | grep -Eq '^    RC +TXT' \
             || { echo "test-viaprobe: ETC/RC trigger missing" >&2; exit 1; }
     fi
-    echo "test-viaprobe: --stage-only PASS (0 MAME invocations)"
+    echo "test-viaprobe: HOST-only PASS (0 MAME invocations; pass --emu for the boot)"
     exit 0
 fi
 

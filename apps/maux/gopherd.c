@@ -190,14 +190,9 @@ static void put_status(struct gout *g)
 
 static void put_fortune(struct gout *g)
 {
-    struct maux_tickinfo t;
-    unsigned long seed = 0;
-
-    memset(&t, 0, sizeof t);
-    if (maux_tick(&t) == 0)
-        seed = t.ticks;
-    seed = seed * 2654435761UL + (unsigned long)getpid();
-    go_s(g, fortune_builtin[fortune_pick(seed, FORTUNE_BUILTIN_N)]);
+    /* A2-1397: CoGS RANDOM ($31) seeds it when the map proves a card,
+     * the SYS_TICK/pid software mixer otherwise. */
+    go_s(g, fortune_builtin[fortune_pick(maux_random_seed(), FORTUNE_BUILTIN_N)]);
     go_nl(g);
 }
 

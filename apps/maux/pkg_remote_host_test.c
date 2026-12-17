@@ -222,7 +222,9 @@ int main(void)
     snprintf(p2, sizeof(p2), "%s/files/tool.bin", localrepo);
     write_file(p2, "hello maux\n", 11);
     sha_hex((const unsigned char *)"hello maux\n", 11, sha);
-    snprintf(line, sizeof(line), "tool|0.1.0|11|%s|files/tool.bin|local tool\n", sha);
+    snprintf(line, sizeof(line),
+             "tool|0.1.0|11|%s|files/tool.bin|local tool\n"
+             "legacy|0.1.0|11|files/tool.bin|legacy five-field line\n", sha);
     snprintf(idx, sizeof(idx), "%s/index.txt", localrepo);
     write_file(idx, line, strlen(line));
 
@@ -315,6 +317,8 @@ int main(void)
     /* install from local origin */
     check(cmd_install_cached(bindir, "tool") == 0, "install tool from local repo");
     check(file_contains(dbfile, "tool|0.1.0|"), "installed.txt tracks tool");
+    check(cmd_install_cached(bindir, "legacy") == 0,
+          "legacy 5-field index installs without a digest");
 
     /* corrupt download over http: SHA mismatch must fail closed */
     check(cmd_install_cached(bindir, "corrupt") != 0, "corrupt http install fails");

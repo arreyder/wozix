@@ -38,6 +38,10 @@
 #include <string.h>
 
 #if defined(__mos__) || defined(__CC65__)
+#if defined(PKG_COGS_OFFLOAD)
+#include <cogs.h>
+#include <cogs_port.h>
+#endif
 #include <fcntl.h>
 #include <ksock.h>
 #include <kstat.h>
@@ -131,6 +135,22 @@ static char pkg_line[MAX_LINE];       /* one text line (index/repos/db) */
 static char pkg_scratch[PATH_MAX_LOCAL]; /* ensure_dir working copy */
 static char pkg_tmpp[PATH_MAX_LOCAL];    /* "<path>.tmp" for atomic rewrites */
 static unsigned char pkg_chunk[256];     /* stream copy / HTTP read chunk */
+
+/* A2-1406: the card HASH is one-shot and rides the owned async service,
+ * whose frame (COGS_AQ_FRAME_MAX) is shorter than the card's 2,045-byte
+ * FIFO; COGS_HASH_AQ_MAX is the binding cap for a cogs_aq caller. The
+ * literal keeps the parser testable on the host, and the target build
+ * proves it still equals the SDK constant. */
+#define PKG_COGS_HASH_MAX 1037L
+#if defined(PKG_COGS_OFFLOAD) && defined(__mos__) && defined(PKG_USE_LC)
+typedef char pkg_cogs_cap_matches_sdk[(COGS_HASH_AQ_MAX == 1037) ? 1 : -1];
+#endif
+/* 1 when the whole input fits one card HASH frame (the offload offer);
+ * 0 sends it to the software engine (no card/busy/ERROR/over-cap). */
+static int pkg_cogs_fits(long total)
+{
+    return total > 0 && total <= PKG_COGS_HASH_MAX;
+}
 
 #define PKG_OK 0
 #define PKG_ERR 1
@@ -333,20 +353,32 @@ static void free_entries(struct pkg_entry *ents, int n)
 }
 
 /* Split one index line into exactly 6 '|' fields (in place). */
+/* Current lines are name|version|size|sha256|relpath|summary. A legacy
+ * repository may omit sha256 entirely (name|version|size|relpath|summary);
+ * f[3] then points at an empty string, which install() treats as
+ * "verification not published" instead of a checksum mismatch. */
 static int split_fields(char *line, char *f[6])
 {
-    int i;
-    for (i = 0; i < 6; i++) {
-        f[i] = line;
-        if (i == 5)
-            break;
-        line = strchr(line, '|');
-        if (!line)
-            return -1;
-        *line++ = '\0';
-    }
-    if (strchr(f[5], '|') != NULL)
+    static char empty[1] = "";
+    int i, n = 1;
+    char *p;
+
+    for (p = line; *p; p++)
+        if (*p == '|')
+            n++;
+    if (n != 5 && n != 6)
         return -1;
+    f[0] = line;
+    for (i = 1; i < n; i++) {
+        p = strchr(f[i - 1], '|');
+        *p = '\0';
+        f[i] = p + 1;
+    }
+    if (n == 5) {                       /* legacy: sha256 omitted */
+        f[5] = f[4];
+        f[4] = f[3];
+        f[3] = empty;
+    }
     return 0;
 }
 
@@ -426,7 +458,7 @@ static struct pkg_entry *read_index_path(const char *path, int *count_out, char 
         }
         {
             long sz = parse_size(f[2], &ok);
-            if (!ok || strlen(f[3]) != 64) {
+            if (!ok || (f[3][0] != '\0' && strlen(f[3]) != 64)) {
                 set_err(errbuf, errlen, "bad size/sha256 in index");
                 goto fail;
             }
@@ -442,8 +474,11 @@ static struct pkg_entry *read_index_path(const char *path, int *count_out, char 
             }
             e = &ents[n];
             e->size = sz;
-            memcpy(e->sha, f[3], 64);
-            e->sha[64] = '\0';
+            e->sha[0] = '\0';
+            if (f[3][0] != '\0') {
+                memcpy(e->sha, f[3], 64);
+                e->sha[64] = '\0';
+            }
             e->name = xstrdup(f[0]);
             e->version = xstrdup(f[1]);
             e->relpath = xstrdup(f[4]);
@@ -1111,6 +1146,34 @@ static PKG_LC struct pkg_entry *load_cached_all(int *n_out, int *files_out)
     return ents;
 }
 
+#if defined(PKG_COGS_OFFLOAD) && defined(__mos__) && defined(PKG_USE_LC)
+/* One card round trip through the shared opener and one-shot helper: the
+ * A2-1397 cogs_open_default() proves the capability (KSTAT op 3, else the
+ * read-only slot scan) and takes the lease, A2-1403 cogs_aq_hash_once()
+ * submits, polls to $B0 and closes the session on every path. Returns 0
+ * with the card digest, -1 for the software fallback. */
+static void pkg_cogs_yield(void)
+{
+    struct maux_tickinfo tick;
+
+    if (maux_tick(&tick) == 0)
+        (void)maux_poll(0, tick.ticks + 6);
+}
+
+static PKG_LC int pkg_cogs_sha256(const unsigned char *data, unsigned len,
+                                  unsigned char md[32])
+{
+    static struct cogs_aq aq;
+    static struct cogs_port port;
+
+    if (!pkg_cogs_fits((long)len))
+        return -1;
+    if (cogs_open_default(&aq, &port, 0) != 0)
+        return -1;
+    return cogs_aq_hash_once(&aq, data, len, md, 10000, pkg_cogs_yield);
+}
+#endif /* PKG_COGS_OFFLOAD */
+
 /* ---- /var/db/pkg/installed.txt (name|version|sha256 lines) ---- */
 
 static PKG_LC char **track_read(int *n_out)
@@ -1250,7 +1313,17 @@ static int cmd_info(const char *repo, const char *name)
  * URL when src_is_url). Streams to <bindir>/pkg.tmp hashing as it goes,
  * verifies size + SHA-256 fail-closed, stamps BIN/$0800 on target, then
  * renames over <bindir>/<lowercase name>. A failed verify leaves any
- * previously installed binary untouched. */
+ * previously installed binary untouched.
+ *
+ * A2-1406: the card HASH ($30) offer is wired behind PKG_COGS_OFFLOAD
+ * (cogs_open_default + cogs_aq_hash_once, both in .lc.text) but the link
+ * is over budget: pkg's image already packs flat text/data + the LC copy,
+ * so the 5,650-byte engine needs 15,542 of the 12,032-byte LC and pushes
+ * the file end from $BAF6 to $D108 ($BE00 ceiling). pkg keeps the
+ * streaming 65C02 digest; pkg_cogs_fits() pins the offer's cap for the
+ * day the image budget allows the engine (see the A2-1406 report).
+ * A manifest without a sha256 field installs after the size check alone
+ * (legacy compatibility); a malformed digest is still rejected at parse. */
 static int install_entry(const struct pkg_entry *e, const char *src, int src_is_url,
                          const char *bindir)
 {
@@ -1290,14 +1363,30 @@ static int install_entry(const struct pkg_entry *e, const char *src, int src_is_
     }
     {
         unsigned char raw[32];
-        sha_final(&sh, raw);
+        int have = 0;
+#if defined(PKG_COGS_OFFLOAD) && defined(__mos__) && defined(PKG_USE_LC)
+        if (pkg_cogs_fits(total)) {
+            static unsigned char cbuf[PKG_COGS_HASH_MAX];
+            FILE *cf = fopen(tmp, "rb");
+
+            if (cf) {
+                size_t got = fread(cbuf, 1, sizeof cbuf, cf);
+                (void)fclose(cf);
+                if (got == (size_t)total &&
+                    pkg_cogs_sha256(cbuf, (unsigned)got, raw) == 0)
+                    have = 1;
+            }
+        }
+#endif
+        if (!have)
+            sha_final(&sh, raw);
         for (i = 0; i < 32; i++) {
             hex[2 * i] = hexd[(raw[i] >> 4) & 0xF];
             hex[2 * i + 1] = hexd[raw[i] & 0xF];
         }
         hex[64] = '\0';
     }
-    if (strcmp(hex, e->sha) != 0) {
+    if (e->sha[0] != '\0' && strcmp(hex, e->sha) != 0) {
         fprintf(stderr, "pkg: checksum mismatch for %s\n", e->name);
         remove(tmp);
         return PKG_ERR;
@@ -1413,7 +1502,8 @@ static PKG_LC int cmd_upgrade(const char *bindir)
             printf("pkg: %s: skipped\n", line);
             continue;
         }
-        if (strcmp(e->sha, p2 + 1) == 0 && strcmp(e->version, p1 + 1) == 0) {
+        if ((e->sha[0] == '\0' || strcmp(e->sha, p2 + 1) == 0) &&
+            strcmp(e->version, p1 + 1) == 0) {
             printf("%s %s already current\n", line, p1 + 1);
             continue;
         }

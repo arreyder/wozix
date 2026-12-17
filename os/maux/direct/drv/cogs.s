@@ -1,5 +1,11 @@
 ; A2CoGS micro-driver: the card's frame protocol over its two FIFOs, linked in the shared LC
 ; RAM above w5100.drv. See cogs-abi.md; the contract is the card's Technical Reference.
+;
+; A2-1384: mailbox + 0 (the slot this driver found, 0 when absent) is read by the kernel's
+; SYS_KSTAT op 3 hardware capability map (src/kernel/ksthw.s): it scans this arena for the
+; A2DV header and this name, sets the CoGS capability bit, and takes the slot from mailbox+0
+; through the discoverable header+24 word below. Keep that byte the slot. The async FIFO
+; service is userland (sdk/maux/include/cogs.h); this driver is unchanged by it.
 ; link: $F000
         .setcpu "65C02"
         .include "drv.inc"

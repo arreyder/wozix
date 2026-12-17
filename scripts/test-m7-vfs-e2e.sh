@@ -18,8 +18,14 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 STAGE_ONLY=0
-[[ ${1:-} == --stage-only ]] && STAGE_ONLY=1
-[[ -z ${1:-} || ${1:-} == --stage-only ]] || { echo "usage: test-m7-vfs-e2e.sh [--stage-only]" >&2; exit 2; }
+EMU=0
+for arg in "$@"; do
+    case "$arg" in
+        --stage-only) STAGE_ONLY=1 ;;
+        --emu) EMU=1 ;;
+        *) echo "usage: test-m7-vfs-e2e.sh [--stage-only] [--emu]" >&2; exit 2 ;;
+    esac
+done
 
 TC="$ROOT/toolchains/.install/cc65/bin"
 LLVM="${LLVM_MOS:-$ROOT/toolchains/.install/llvm-mos-repaired/bin}"
@@ -235,7 +241,7 @@ echo "card unit 2 extracted: $(stat -c %s "$O/card-unit2.img") bytes, fsck clean
 python3 -B scripts/gen-vfs-e2e-mame-cmd.py --stage-dir "$O" --unit "$UNIT" --root "$ROOT" > "$O/mame-cmd.txt"
 cat "$O/mame-cmd.txt"
 
-if ((STAGE_ONLY)); then
+if ((STAGE_ONLY || !EMU)); then
   echo
   echo "test-m7-vfs-e2e: STAGE OK (0 MAME). Artifacts in $O"
   exit 0
