@@ -39,6 +39,7 @@ pub mod crtblank_screensaver;
 pub mod lsslot_cleanroom_sigs;
 pub mod crtblank_color_gate;
 pub mod a2xterm_sgr_lc_overlay;
+pub mod dead_code_trampolines;
 pub mod ramworks;
 pub mod runlevel;
 pub mod sched;

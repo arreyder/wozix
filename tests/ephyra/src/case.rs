@@ -19919,3 +19919,393 @@ fn mutate_asl(c: &AslCase, g: &mut Source) -> AslCase {
 pub fn asl_gen() -> impl ephyra::Gen<Value = AslCase> {
     gen_asl.with_shrink(shrink_asl).with_mutate(mutate_asl).boxed()
 }
+
+// ---------------------------------------------------------------
+// ROCK-93 `dead_code_trampolines` (A2-1493): synthetic Merlin/ca65
+// listing scenarios for the pinned `check-dead-code.py` trampoline
+// rooting and dead-routine logic.
+// ---------------------------------------------------------------
+
+/// Upper bound on inputs per `DctCase` (witness bundle needs ~14).
+pub const DCT_MAX_INPUTS: usize = 16;
+/// Sentinel for "no reference" in `p2`/`p6` (valid ids are 0..=8).
+pub const DCT_NONE: u32 = 9;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DctInput {
+    pub kind: u8,
+    pub p0: u32,
+    pub p1: u32,
+    pub p2: u32,
+    pub p3: u32,
+    pub p4: u32,
+    pub p5: u32,
+    pub p6: u32,
+    pub p7: u32,
+}
+
+impl DctInput {
+    fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32, p4: u32, p5: u32, p6: u32, p7: u32) -> DctInput {
+        DctInput { kind, p0, p1, p2, p3, p4, p5, p6, p7 }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DctCase {
+    pub inputs: Vec<DctInput>,
+}
+
+impl DctCase {
+    /// The routine ids present, ascending (kind 0 inputs only).
+    pub fn ids(&self) -> Vec<u8> {
+        let mut v: Vec<u8> = self
+            .inputs
+            .iter()
+            .filter(|i| i.kind == 0)
+            .map(|i| i.p0 as u8)
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    /// The routine whose label lands in the listing's *last* file, where
+    /// the pinned script's `by_addr` map can still see it (the alias pass
+    /// rebinds `by_addr` per file, so only the last file survives -- see
+    /// the A2-1493 capability note). `da {$ADDR}` roots count only here.
+    pub fn last_file_ids(&self) -> Vec<u8> {
+        let ids = self.ids();
+        match ids.last() {
+            None => Vec::new(),
+            Some(&last) if last == 8 && ids.contains(&7) => vec![7, 8],
+            Some(&last) => vec![last],
+        }
+    }
+
+    fn has_id(&self, id: u8) -> bool {
+        self.ids().contains(&id)
+    }
+
+    fn kind_targets(&self, kind: u8) -> Vec<u32> {
+        self.inputs.iter().filter(|i| i.kind == kind).map(|i| i.p0).collect()
+    }
+
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > DCT_MAX_INPUTS {
+            return false;
+        }
+        let ids = self.ids();
+        if ids.len() > 9 || ids.iter().enumerate().any(|(k, id)| *id as usize != k) {
+            return false;
+        }
+        for i in &self.inputs {
+            match i.kind {
+                0 => {
+                    let id = i.p0 as u8;
+                    if i.p0 > 8 || !self.has_id(id) {
+                        return false;
+                    }
+                    if ids.iter().filter(|x| **x == id).count() != 1 {
+                        return false;
+                    }
+                    if !(6..=60).contains(&i.p1) {
+                        return false;
+                    }
+                    if i.p3 > 6 || i.p4 > 2 || i.p5 > 2 || i.p7 > 1 {
+                        return false;
+                    }
+                    if i.p4 == 1 && id != 1 || i.p4 == 2 && id != 2 {
+                        return false;
+                    }
+                    match i.p3 {
+                        0 => {
+                            if i.p2 != DCT_NONE && (i.p2 > 8 || i.p2 == i.p0 || !self.has_id(i.p2 as u8)) {
+                                return false;
+                            }
+                        }
+                        1 | 2 | 6 => {
+                            if i.p2 > 8 || i.p2 == i.p0 || !self.has_id(i.p2 as u8) {
+                                return false;
+                            }
+                        }
+                        3 => {
+                            if i.p2 > 8 || i.p2 == i.p0 {
+                                return false;
+                            }
+                            if !self.last_file_ids().contains(&(i.p2 as u8)) {
+                                return false;
+                            }
+                        }
+                        _ => {
+                            if i.p2 != DCT_NONE {
+                                return false;
+                            }
+                        }
+                    }
+                    match i.p5 {
+                        1 => {
+                            if id != 7 || i.p3 != 0 || i.p2 != DCT_NONE || !self.has_id(8) {
+                                return false;
+                            }
+                        }
+                        2 => {
+                            if i.p6 > 8 || i.p6 == i.p0 {
+                                return false;
+                            }
+                        }
+                        _ => {}
+                    }
+                    if i.p6 <= 8 && (!self.has_id(i.p6 as u8) || i.p6 == i.p0) {
+                        return false;
+                    }
+                }
+                1 => {
+                    if i.p0 > 8 || !self.has_id(i.p0 as u8) || [i.p1, i.p2, i.p3, i.p4, i.p5, i.p6, i.p7].iter().any(|v| *v != 0) {
+                        return false;
+                    }
+                    if self.inputs.iter().filter(|x| x.kind == 1).count() > 1 {
+                        return false;
+                    }
+                }
+                2 | 3 => {
+                    if i.p0 > 8 || !self.has_id(i.p0 as u8) || [i.p1, i.p2, i.p3, i.p4, i.p5, i.p6, i.p7].iter().any(|v| *v != 0) {
+                        return false;
+                    }
+                    let t = self.kind_targets(i.kind);
+                    if t.iter().filter(|x| **x == i.p0).count() != 1 {
+                        return false;
+                    }
+                }
+                4 => {
+                    if i.p0 > 3 || [i.p1, i.p2, i.p3, i.p4, i.p5, i.p6, i.p7].iter().any(|v| *v != 0) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// Structural size for the one-step shrinker: every zeroable field
+    /// contributes at most 1, so a candidate that clears one is strictly
+    /// smaller (Ephyra rejects non-shrinking candidates, A2-1089).
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 2
+            + self.inputs.iter().map(|i| match i.kind {
+                0 => {
+                    1 + (i.p1 / 6) as u64
+                        + (i.p2 != DCT_NONE) as u64
+                        + (i.p3 > 0) as u64
+                        + (i.p4 > 0) as u64
+                        + (i.p5 > 0) as u64
+                        + (i.p6 != DCT_NONE) as u64
+                        + i.p7 as u64
+                }
+                _ => 1,
+            }).sum::<u64>()
+    }
+}
+
+/// One tripwire per `dead_code_trampolines::DCT_MUTATIONS` family.
+pub fn dct_witness_inputs() -> Vec<DctInput> {
+    vec![
+        // RT_0: vector/dispatch/cell rooted, calls RT_7 and comments RT_6.
+        DctInput::new(0, 0, 33, 7, 0, 0, 0, 6, 1),
+        // RT_1: dead VR_INS (allowlist keeps it out of findings).
+        DctInput::new(0, 1, 30, DCT_NONE, 0, 1, 0, DCT_NONE, 0),
+        // RT_2: dead LP_BYEDET (A2-1490 retired the entry: must be flagged).
+        DctInput::new(0, 2, 30, DCT_NONE, 0, 2, 0, DCT_NONE, 0),
+        // RT_3: unreferenced KSEG_CALL trampoline, target RT_4 sym form.
+        DctInput::new(0, 3, 16, 4, 1, 0, 0, DCT_NONE, 0),
+        // RT_4: live only through RT_3's trampoline root.
+        DctInput::new(0, 4, 60, DCT_NONE, 0, 0, 0, DCT_NONE, 0),
+        // RT_5: gap trampoline (nop between jsr and da RT_6): NOT rooted.
+        DctInput::new(0, 5, 19, DCT_NONE, 4, 0, 0, 6, 0),
+        // RT_6: dead below the 16 B floor: must stay dead_small despite
+        // RT_0's comment mention and RT_5's gap operand.
+        DctInput::new(0, 6, 12, DCT_NONE, 0, 0, 0, DCT_NONE, 0),
+        // RT_7: fall-through head in the chain file (called by RT_0).
+        DctInput::new(0, 7, 6, DCT_NONE, 0, 0, 1, DCT_NONE, 0),
+        // RT_8: reachable only by RT_7's fall-through (no root names it).
+        DctInput::new(0, 8, 60, DCT_NONE, 0, 0, 0, DCT_NONE, 0),
+        DctInput::new(1, 0, 0, 0, 0, 0, 0, 0, 0),   // vector root -> RT_0
+        DctInput::new(2, 4, 0, 0, 0, 0, 0, 0, 0),   // dispatch root -> RT_4
+        DctInput::new(3, 0, 0, 0, 0, 0, 0, 0, 0),   // cell root -> RT_0
+        DctInput::new(4, 2, 0, 0, 0, 0, 0, 0, 0),   // two extra dead island labels
+    ]
+}
+
+fn dct_target(g: &mut Source, ids: &[u8], exclude: u8, none_ok: bool) -> u32 {
+    if none_ok && g.int(0u32..4) == 0 {
+        return DCT_NONE;
+    }
+    let pool: Vec<u8> = ids.iter().copied().filter(|x| *x != exclude).collect();
+    if pool.is_empty() {
+        return DCT_NONE;
+    }
+    pool[g.int(0usize..pool.len())] as u32
+}
+
+fn dct_input(g: &mut Source) -> DctInput {
+    let n = g.int(2u32..=9) as u8;
+    let ids: Vec<u8> = (0..n).collect();
+    let id = ids[g.int(0usize..ids.len())];
+    let last: Vec<u8> = if n == 9 { vec![7, 8] } else { vec![n - 1] };
+    let nonlast: Vec<u8> = ids.iter().copied().filter(|x| *x != id).collect();
+    let fam = g.int(0u32..7);
+    let (p2, ok_fam) = match fam {
+        3 => {
+            let pool: Vec<u8> = last.iter().copied().filter(|x| *x != id).collect();
+            if pool.is_empty() {
+                (DCT_NONE, 4)
+            } else {
+                (pool[g.int(0usize..pool.len())] as u32, 3)
+            }
+        }
+        4 | 5 => (DCT_NONE, fam),
+        0 => (dct_target(g, &ids, id, true), fam),
+        _ => {
+            if nonlast.is_empty() {
+                (DCT_NONE, 4)
+            } else {
+                (nonlast[g.int(0usize..nonlast.len())] as u32, fam)
+            }
+        }
+    };
+    let p5 = if id == 7 && n == 9 && ok_fam == 0 && g.int(0u32..4) == 0 {
+        1
+    } else if g.int(0u32..3) == 0 {
+        2
+    } else {
+        0
+    };
+    let p6 = dct_target(g, &ids, id, false);
+    let mention = if p6 != DCT_NONE && g.int(0u32..2) == 1 { 1 } else { 0 };
+    let p4 = if id == 1 && g.int(0u32..3) == 0 {
+        1
+    } else if id == 2 && g.int(0u32..3) == 0 {
+        2
+    } else {
+        0
+    };
+    DctInput::new(0, id as u32, g.int(6u32..=60), p2, ok_fam, p4, p5, p6, mention)
+}
+
+fn gen_dct(g: &mut Source) -> DctCase {
+    let mut inputs: Vec<DctInput> = Vec::new();
+    match g.int(0u32..5) {
+        0 => inputs = dct_witness_inputs(),
+        1 => {
+            let n = g.int(1u32..=9) as usize;
+            let ids: Vec<u8> = (0..n as u8).collect();
+            for id in ids {
+                if id == 1 {
+                    inputs.push(DctInput::new(0, 1, 30, DCT_NONE, 0, if g.int(0u32..2) == 0 { 1 } else { 0 }, 0, DCT_NONE, 0));
+                } else {
+                    inputs.push(DctInput::new(0, id as u32, g.int(6u32..=60), DCT_NONE, 0, 0, 0, DCT_NONE, 0));
+                }
+            }
+        }
+        2 => {
+            let n = g.int(1u32..=9) as usize;
+            let ids: Vec<u8> = (0..n as u8).collect();
+            for id in ids {
+                let mut i = dct_input(g);
+                i.p0 = id as u32;
+                inputs.push(i);
+            }
+        }
+        _ => {
+            let n = g.int(1u32..=DCT_MAX_INPUTS as u32);
+            for _ in 0..n {
+                inputs.push(dct_input(g));
+            }
+        }
+    }
+    inputs.truncate(DCT_MAX_INPUTS);
+    let case = DctCase { inputs };
+    if case.in_support() {
+        case
+    } else {
+        DctCase { inputs: dct_witness_inputs() }
+    }
+}
+
+fn shrink_dct(c: &DctCase, visitor: &mut dyn FnMut(DctCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    // One-step candidates only, never the input itself (A2-1089). Every
+    // in-support case carries a routine, and its `p1` floor/size edit is
+    // always in support and always different, so a candidate always exists.
+    let parent = c.clone();
+    let parent_size = c.size();
+    let mut emit = |cand: DctCase, visitor: &mut dyn FnMut(DctCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != parent && cand.size() < parent_size && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 {
+        let mut cand = c.clone();
+        cand.inputs.pop();
+        emit(cand, visitor)?;
+    }
+    for idx in 0..c.inputs.len() {
+        let orig = c.inputs[idx];
+        if orig.p1 > 6 {
+            let mut cand = c.clone();
+            cand.inputs[idx].p1 = 6;
+            emit(cand, visitor)?;
+        }
+        if orig.kind != 0 {
+            continue;
+        }
+        for field in 2..=7usize {
+            let mut cand = c.clone();
+            match field {
+                2 if orig.p2 != DCT_NONE => cand.inputs[idx].p2 = DCT_NONE,
+                3 if orig.p3 > 0 => cand.inputs[idx].p3 = 0,
+                4 if orig.p4 > 0 => cand.inputs[idx].p4 = 0,
+                5 if orig.p5 > 0 => cand.inputs[idx].p5 = 0,
+                6 if orig.p6 != DCT_NONE => cand.inputs[idx].p6 = DCT_NONE,
+                7 if orig.p7 > 0 => cand.inputs[idx].p7 = 0,
+                _ => continue,
+            }
+            emit(cand, visitor)?;
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_dct(c: &DctCase, g: &mut Source) -> DctCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        match g.int(0u32..3) {
+            0 => m.inputs[i] = dct_input(g),
+            1 => m.inputs[i].p1 = g.int(6u32..=60),
+            _ => m.inputs[i].p7 ^= 1,
+        }
+    } else if m.inputs.len() < DCT_MAX_INPUTS {
+        m.inputs.push(dct_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the dead_code_trampolines slice, shrinker/mutator attached.
+pub fn dct_gen() -> impl ephyra::Gen<Value = DctCase> {
+    gen_dct.with_shrink(shrink_dct).with_mutate(mutate_dct).boxed()
+}
+
+/// The one-step shrink candidates for a case (A2-1089 regression: every
+/// candidate is in support, different and strictly smaller).
+pub fn dct_shrink_candidates(c: &DctCase) -> Vec<DctCase> {
+    let mut v = Vec::new();
+    let _ = shrink_dct(c, &mut |cand| {
+        v.push(cand);
+        ControlFlow::Continue(())
+    });
+    v
+}
