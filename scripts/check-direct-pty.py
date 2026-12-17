@@ -38,7 +38,7 @@ NAMES = ['PRC_PTY_OPEN', 'PRC_SET_FDOBJ', 'B1_CALL', 'PRC_TTYGEO',
          'K_RESULT', 'K_RESULT_ERR', 'K_CURPID', 'K_CURBANK',
          'K_PARMLO', 'K_PARMHI', 'P_FD', 'P_PID', 'P_TMP2',
          'CPILC_SRC', 'CPILC_SRC_END', 'PTY_S2M', 'ERR_INVAL',
-         'FD_PTYM0', 'FD_PTYS0']
+         'FD_PTYM0', 'FD_PTYS0', 'FD_PTYS1', 'B1_DUP2', 'OFT_REFCNT']
 
 emu = shutil.which('a2emu65')
 if not emu:
@@ -75,6 +75,7 @@ put(0x458, rdblk(0, 0x580, 16))           # R_S4 slave read (^D EOF)
 put(0x460, rdblk(0, 0x590, 16))           # R_S5 slave read (post-close EOF)
 put(0x468, bytes([0, 1]))                 # CLOSE fd1 (master): fd=parm[MLI_REF=1]
 put(0x470, bytes([0, 0]))                 # CLOSE fd0 (slave)
+put(0x480, bytes([0, 7]))                 # A2-1395: TTYMODE fd0 (slave) cooked
 put(0x478, bytes([0]))                    # FDSTAT2 parm fd=0
 put(0x500, b'hi\x8d')                       # W1 data
 put(0x510, b'ab\x7fc\x8d')                  # W2 data (erase)
@@ -95,6 +96,11 @@ put(0x630, rdblk(1, 0x526, 2))            # W7
 put(0x638, rdblk(0, 0x528, 4))            # SW
 put(0x640, rdblk(1, 0x52C, 1))            # W8
 put(0x6F0, rdblk(0, 0x5A0, 16))           # R_RAW slave read (raw test)
+put(0x490, bytes([3, 7]))                 # A2-1395: TTYMODE fd3 (the dup of a slave-first pair)
+put(0x498, bytes([0xF8, 0x05, 3]))        # A2-1395: TTYGEO buf=$05F8 fd=3
+put(0x4A0, bytes([0, 2]))                 # A2-1395: CLOSE fd2 (the original end)
+put(0x4A8, bytes([2, 3]))                 # A2-1395: DUP2 old=2 new=3
+put(0x4B0, bytes([0, 3]))                 # A2-1395: CLOSE fd3 (the last end)
 put(0x6F8, rdblk(1, 0x5B0, 16))           # R_M3 master read (-echo test)
 put(0x6E8, rdblk(1, 0x5C0, 16))           # R_MD drain read (W4 echo)
 
@@ -295,12 +301,27 @@ start:  sei
         lda #$06
         sta K_PARMHI
         jsr PRC_READ
-        ; -- back to cooked; TCSETFG (fd0 = slave) names pid 5
+        ; -- A2-1395: the SLAVE fd path msh's tty_raw() uses (it sets
+        ; -- fd 0). Set cooked through fd0; the next MASTER call must
+        ; -- see the slave's mode (the pair owns one discipline).
+        lda #$80
+        sta K_PARMLO
+        lda #$04
+        sta K_PARMHI
+        jsr PRC_TTYMODE
+        lda K_RESULT
+        sta RES+25
+        lda K_RESULT_ERR
+        sta RES+26
+        ; -- back to cooked (through the MASTER fd); its OLD mode must be
+        ; -- the 7 the slave just set, not the 5 the master left
         lda #$20
         sta K_PARMLO
         lda #$04
         sta K_PARMHI
         jsr PRC_TTYMODE
+        lda K_RESULT
+        sta RES+28
         lda #$28
         sta K_PARMLO
         lda #$04
@@ -355,6 +376,62 @@ start:  sei
         sta RES+22
         lda PTY_S2M+1,x
         sta RES+23
+        ; -- A2-1395: the live `msh < /dev/pty0` / a2xterm shape -- the
+        ; -- SLAVE is the first end ever opened, the end is DUPed (the spawn
+        ; -- fd-action does exactly this), the parent closes its own copy,
+        ; -- and the dup must still work; the LAST close frees the pair.
+        lda #FD_PTYS1
+        jsr PRC_PTY_OPEN
+        sta RES+29
+        lda K_RESULT_ERR
+        sta RES+30
+        lda #2
+        sta P_FD
+        lda RES+29
+        sta P_TMP2
+        jsr PRC_SET_FDOBJ
+        lda #2
+        sta P_PID
+        lda #$A8
+        sta K_PARMLO
+        lda #$04
+        sta K_PARMHI
+        jsr B1_CALL
+        .word B1_DUP2
+        lda K_RESULT_ERR
+        sta RES+31
+        ldx RES+29
+        lda OFT_REFCNT,x
+        sta RES+35
+        lda #$A0
+        sta K_PARMLO
+        lda #$04
+        sta K_PARMHI
+        jsr PRC_CLOSE                 ; close fd2: the original end
+        lda K_RESULT_ERR
+        sta RES+34
+        ldx RES+29
+        lda OFT_REFCNT,x
+        sta RES+36
+        lda #$90
+        sta K_PARMLO
+        lda #$04
+        sta K_PARMHI
+        jsr PRC_TTYMODE               ; fd3, the DUP: must still answer
+        lda K_RESULT
+        sta RES+32
+        lda K_RESULT_ERR
+        sta RES+33
+        lda #$B0
+        sta K_PARMLO
+        lda #$04
+        sta K_PARMHI
+        jsr PRC_CLOSE                 ; close fd3: the last end
+        lda K_RESULT_ERR
+        sta RES+37
+        ldx #1
+        lda PTY_S2M,x
+        sta RES+38
         .export halt
 halt:   jmp halt
 '''
@@ -444,10 +521,17 @@ def main():
         check(blk(0x6E8)[6] == 2 and buf(0x5C0, 2) == b'xy', 'W4 echo drained (trans %d buf %r)' % (blk(0x6E8)[6], buf(0x5C0, 2)))
         check(res[14] == 7 and blk(0x628)[6] == 2 and blk(0x6F0)[6] == 2 and buf(0x5A0, 2) == b'zz', 'raw mode passes bytes, old mode 7 (old %d Wtrans %d Rtrans %d buf %r)' % (res[14], blk(0x628)[6], blk(0x6F0)[6], buf(0x5A0, 2)))
         check(res[15] == 4 and blk(0x638)[6] == 4 and blk(0x6F8)[6] == 4 and buf(0x5B0, 4) == b'out!', '-echo silent, slave output clean (old %d Wtrans %d Rtrans %d buf %r)' % (res[15], blk(0x638)[6], blk(0x6F8)[6], buf(0x5B0, 4)))
+        check(res[25] == 5 and res[26] == 0, 'slave-fd TTYMODE ok, old mode 5 (old %d err %02X)' % (res[25], res[26]))
+        check(res[28] == 7, 'slave-set mode seen on the master (old %d)' % res[28])
         check(res[16] == 0, 'tcsetfg on slave ok (err %02X)' % res[16])
         check(res[17] == 4 and res[18] == 0x82, '^C SIGINT kills fg pid5 $82 (state %d status %02X)' % (res[17], res[18]))
         check(res[19] == 0 and blk(0x460)[6] == 2 and buf(0x590, 2) == b'q\x8d' and res[20] == 0, 'close master: committed line still readable (errs %02X/%02X trans %d buf %r)' % (res[19], res[20], blk(0x460)[6], buf(0x590, 2)))
         check(res[21] == 0 and res[22] == 0 and res[23] == 0, 'close slave frees pair (err %02X S2M %d/%d)' % (res[21], res[22], res[23]))
+        check(res[29] < 0x80 and res[30] == 0, 'slave-first open ok (obj %02X err %02X)' % (res[29], res[30]))
+        check(res[31] == 0 and res[34] == 0, 'dup2 end + close original ok (errs %02X/%02X)' % (res[31], res[34]))
+        check(res[32] == 7 and res[33] == 0, 'dup end TTYMODE after parent close (old %02X err %02X)' % (res[32], res[33]))
+        check(res[35] == 2 and res[36] == 1, 'dup holds a ref (after dup %d, after close original %d)' % (res[35], res[36]))
+        check(res[37] == 0 and res[38] == 0, 'last close frees pair 1 (err %02X S2M %d)' % (res[37], res[38]))
 
     # host C test of the SDK helper (mock open/close)
     host_src = r'''

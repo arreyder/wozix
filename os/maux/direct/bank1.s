@@ -79,8 +79,9 @@ b1_dup2_set:
         pla
         sta     K_P_FD
         lda     K_P_OBJ
-        sta     K_P_TMP2
         jsr     K_PRC_INC_OBJ_A
+        lda     K_P_OBJ                ;A2-1395: P_TMP2 LAST -- the increment's
+        sta     K_P_TMP2               ;PTY_SYNC KSEG_CALL clobbers it
         jmp     K_PRC_SET_FDOBJ
 
 ; PRC_DUP2 -- SYS_DUP2 (9). dup2(oldfd, newfd): 2 parm bytes, returns newfd.
