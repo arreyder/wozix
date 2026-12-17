@@ -67,6 +67,7 @@ use crate::case::{
     CoCase, co_gen,
     PtCase, pt_gen,
     HpCase, hp_gen,
+    LsCase, ls_gen,
 };
 use crate::guest::{self, CaptureSummary};
 use crate::ticket::FailureRecord;
@@ -1968,6 +1969,7 @@ find_arms! {
     "cogs_offload_callers" => co_gen(), CoCase, crate::cogs_offload_callers::run_co_clean;
     "pty_a2xterm_poll" => pt_gen(), PtCase, crate::pty_a2xterm_poll::run_pt_clean;
     "cogs_hash_pkg_manifest" => hp_gen(), HpCase, crate::cogs_hash_pkg_manifest::run_hp_clean;
+    "ls_shellsort_readdir" => ls_gen(), LsCase, crate::ls_shellsort_readdir::run_ls_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4726,7 +4728,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 77] = [
+const SLICES: [(&str, SliceFn); 78] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4804,6 +4806,7 @@ const SLICES: [(&str, SliceFn); 77] = [
     ("cogs_offload_callers", run_co_slice),
     ("pty_a2xterm_poll", run_pt_slice),
     ("cogs_hash_pkg_manifest", run_hp_slice),
+    ("ls_shellsort_readdir", run_ls_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -6883,6 +6886,71 @@ fn run_hp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("cogs_hash_pkg_manifest", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+
+fn run_ls_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<LsCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_ls_shellsort_readdir", seed, budget), ls_gen(), |case: LsCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind {
+                    0 => "shellsort".into(),
+                    _ => "readdir".into(),
+                });
+                if inp.kind == 0 {
+                    match inp.p4 {
+                        0 => { a.coverage.insert("plain".into()); }
+                        1 => { a.coverage.insert("reverse".into()); }
+                        2 => { a.coverage.insert("time".into()); }
+                        _ => { a.coverage.insert("time_reverse".into()); }
+                    }
+                }
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::ls_shellsort_readdir::run_ls(&case, crate::ls_shellsort_readdir::LsMut::Clean) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::ls_shellsort_readdir::ls_witness_case());
+    let modes = crate::ls_shellsort_readdir::LS_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::ls_shellsort_readdir::run_ls(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::ls_shellsort_readdir::run_ls(c, crate::ls_shellsort_readdir::LsMut::Clean),
+            crate::ls_shellsort_readdir::run_ls(c, crate::ls_shellsort_readdir::LsMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("ls_shellsort_readdir", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 fn run_rcp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {

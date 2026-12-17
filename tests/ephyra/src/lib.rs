@@ -86,3 +86,4 @@ pub mod cogs_offload_callers;
 pub mod pty_a2xterm_poll;
 pub mod cogs_hash_pkg_manifest;
 pub mod pinned_tree;
+pub mod ls_shellsort_readdir;

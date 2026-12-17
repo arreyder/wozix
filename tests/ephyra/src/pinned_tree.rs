@@ -72,7 +72,15 @@ pub fn materialize_from_git(
             if let Some(parent) = dest.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            if std::fs::write(&dest, bytes).is_err() {
+            // Skip files already materialized with the right bytes, and
+            // publish the rest via tmp+rename so concurrent readers in
+            // the same process never observe a torn file (A2-1420).
+            let existing = std::fs::read(&dest).unwrap_or_default();
+            if existing == *bytes {
+                continue;
+            }
+            let tmp = dest.with_extension(format!("tmp{}", std::process::id()));
+            if std::fs::write(&tmp, bytes).is_err() || std::fs::rename(&tmp, &dest).is_err() {
                 ok = false;
                 break;
             }

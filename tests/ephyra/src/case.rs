@@ -16970,3 +16970,211 @@ fn mutate_hp(c: &HpCase, g: &mut Source) -> HpCase {
 pub fn hp_gen() -> impl ephyra::Gen<Value = HpCase> {
     gen_hp.with_shrink(shrink_hp).with_mutate(mutate_hp).boxed()
 }
+
+// ---- ls_shellsort_readdir slice (A2-1420, ROCK-78) ----
+
+/// Upper bound on inputs per `LsCase` (witness bundle needs ~20).
+pub const LS_MAX_INPUTS: usize = 40;
+
+/// One A2-1388 scenario. `kind` selects:
+///   0 Shellsort parity (p0 n_idx, p1 seed_idx, p2 name_mode,
+///     p3 time_mode, p4 sort_idx: 0 plain, 1 -r, 2 -t, 3 -t -r)
+///   1 `mx_readdir_names` (p0 seed_idx, p1 nblocks_idx, p2 sparse_mode,
+///     p3 name_mode, p4 early_stop_idx, p5 size_mode)
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LsInput {
+    pub kind: u8,
+    pub p0: u32,
+    pub p1: u32,
+    pub p2: u32,
+    pub p3: u32,
+    pub p4: u32,
+    pub p5: u32,
+    pub p6: u32,
+    pub p7: u32,
+}
+
+impl LsInput {
+    fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32, p4: u32, p5: u32, p6: u32, p7: u32) -> LsInput {
+        LsInput { kind, p0, p1, p2, p3, p4, p5, p6, p7 }
+    }
+    fn s(n: u32, seed: u32, names: u32, times: u32, sort: u32) -> LsInput {
+        LsInput::new(0, n, seed, names, times, sort, 0, 0, 0)
+    }
+    fn r(seed: u32, blocks: u32, sparse: u32, names: u32, stop: u32, size: u32) -> LsInput {
+        LsInput::new(1, seed, blocks, sparse, names, stop, size, 0, 0)
+    }
+}
+
+pub const LS_NS: [u32; 6] = [0, 1, 2, 17, 64, 200];
+pub const LS_SEEDS: [u32; 4] = [1, 7, 42, 99];
+pub const LS_TIMEMODS: [u32; 3] = [1, 3, 1000];
+pub const LS_BLOCKS: [u32; 4] = [0, 1, 2, 3];
+pub const LS_STOPS: [u32; 3] = [0, 1, 3];
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LsCase {
+    pub inputs: Vec<LsInput>,
+}
+
+impl LsCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= LS_MAX_INPUTS
+            && self.inputs.iter().all(|i| match i.kind {
+                0 => i.p0 <= 5 && i.p1 <= 3 && i.p2 <= 1 && i.p3 <= 2 && i.p4 <= 3,
+                1 => i.p0 <= 3 && i.p1 <= 3 && i.p2 <= 2 && i.p3 <= 1 && i.p4 <= 2 && i.p5 <= 2,
+                _ => false,
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 9
+            + self
+                .inputs
+                .iter()
+                .map(|i| {
+                    ((i.p0 % 64) + (i.p1 % 64) + (i.p2 % 64) + (i.p3 % 64) + (i.p4 % 64)
+                        + (i.p5 % 64) + (i.p6 % 64) + (i.p7 % 64)) as u64
+                })
+                .sum::<u64>()
+    }
+}
+
+/// One tripwire per `ls_shellsort_readdir::LS_MUTATIONS` family.
+pub fn ls_witness_inputs() -> Vec<LsInput> {
+    vec![
+        // Shellsort: all four modes, empty/singleton, a 200-entry tail
+        // past the old 128 boundary, duplicate names and timestamps.
+        LsInput::s(5, 1, 0, 2, 0),
+        LsInput::s(5, 1, 0, 2, 1),
+        LsInput::s(5, 1, 0, 2, 2),
+        LsInput::s(5, 1, 0, 2, 3),
+        LsInput::s(0, 0, 0, 0, 0),
+        LsInput::s(1, 2, 1, 1, 2),
+        LsInput::s(4, 3, 0, 1, 2),
+        LsInput::s(4, 0, 1, 0, 3),
+        LsInput::s(3, 2, 1, 1, 0),
+        // Readdir: dense, sparse holes, boundary names, early stop,
+        // partial trailing slot, empty directory.
+        LsInput::r(1, 2, 0, 0, 0, 0),
+        LsInput::r(1, 2, 1, 0, 0, 0),
+        LsInput::r(2, 3, 2, 0, 0, 0),
+        LsInput::r(0, 1, 0, 1, 0, 0),
+        LsInput::r(3, 2, 0, 0, 1, 0),
+        LsInput::r(1, 2, 0, 0, 0, 1),
+        LsInput::r(1, 0, 0, 0, 0, 0),
+        LsInput::r(2, 1, 0, 1, 2, 1),
+    ]
+}
+
+fn ls_input_of_kind(g: &mut Source, kind: u8) -> LsInput {
+    match kind {
+        0 => LsInput::s(
+            g.int(0u32..=5),
+            g.int(0u32..=3),
+            g.int(0u32..=1),
+            g.int(0u32..=2),
+            g.int(0u32..=3),
+        ),
+        _ => LsInput::r(
+            g.int(0u32..=3),
+            g.int(0u32..=3),
+            g.int(0u32..=2),
+            g.int(0u32..=1),
+            g.int(0u32..=2),
+            g.int(0u32..=2),
+        ),
+    }
+}
+
+fn ls_input(g: &mut Source) -> LsInput {
+    let kind = g.int(0u8..=1);
+    ls_input_of_kind(g, kind)
+}
+
+fn gen_ls(g: &mut Source) -> LsCase {
+    let mut inputs: Vec<LsInput> = Vec::new();
+    match g.int(0u32..5) {
+        0 => inputs = ls_witness_inputs(),
+        1 => {
+            for kind in 0u8..=1 {
+                inputs.push(ls_input_of_kind(g, kind));
+            }
+        }
+        2 => {
+            inputs = vec![ls_input_of_kind(g, 0), ls_input_of_kind(g, 1), ls_input_of_kind(g, 0)];
+        }
+        3 => {
+            let n = g.int(2usize..=LS_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(ls_input(g));
+            }
+        }
+        _ => inputs.push(ls_input(g)),
+    }
+    inputs.truncate(LS_MAX_INPUTS);
+    LsCase { inputs }
+}
+
+fn shrink_ls(c: &LsCase, visitor: &mut dyn FnMut(LsCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: LsCase, visitor: &mut dyn FnMut(LsCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(LsCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        for field in 0..8usize {
+            let old = match field {
+                0 => c.inputs[i].p0,
+                1 => c.inputs[i].p1,
+                2 => c.inputs[i].p2,
+                3 => c.inputs[i].p3,
+                4 => c.inputs[i].p4,
+                5 => c.inputs[i].p5,
+                6 => c.inputs[i].p6,
+                _ => c.inputs[i].p7,
+            };
+            if old == 0 {
+                continue;
+            }
+            let mut cand = c.clone();
+            match field {
+                0 => cand.inputs[i].p0 = 0,
+                1 => cand.inputs[i].p1 = 0,
+                2 => cand.inputs[i].p2 = 0,
+                3 => cand.inputs[i].p3 = 0,
+                4 => cand.inputs[i].p4 = 0,
+                5 => cand.inputs[i].p5 = 0,
+                6 => cand.inputs[i].p6 = 0,
+                _ => cand.inputs[i].p7 = 0,
+            }
+            try_visit(cand, visitor)?;
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_ls(c: &LsCase, g: &mut Source) -> LsCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = ls_input(g);
+    } else if m.inputs.len() < LS_MAX_INPUTS {
+        m.inputs.push(ls_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the ls_shellsort_readdir slice, shrinker/mutator attached.
+pub fn ls_gen() -> impl ephyra::Gen<Value = LsCase> {
+    gen_ls.with_shrink(shrink_ls).with_mutate(mutate_ls).boxed()
+}
