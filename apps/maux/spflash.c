@@ -10,8 +10,14 @@
  *
  * Hard guard: the target unit must be 1..8, must not be the mounted root
  * unit, and the root unit must be determinable. Detection (A2-1299,
- * A2-1337): SYS_DEVLIST names the card's slot and its online units (no
- * device I/O). The root unit is then resolved fail-closed: (1) the raw
+ * A2-1337, A2-1355): first the kernel-stamped identity in
+ * maux_vstatfs("/")'s reserved word (the actual mounted SmartPort
+ * (slot, unit), set at mount from the boot-info block -- the only
+ * source that stays unambiguous when two A/B units hold identical
+ * cloned images, and the only one that can name a root unit above 2,
+ * which SYS_DEVLIST never lists). An absent/invalid stamp (old kernel)
+ * falls through fail-closed to the A2-1337 chain: SYS_DEVLIST names the
+ * card's slot and its online units (no device I/O), then (1) the raw
  * ProDOS prefix (MLI_GETPFX) volume is matched against the MLI_ONLINE
  * names of that slot when the prefix is a real ProDOS name (hosted world);
  * (2) otherwise, a slot with exactly one online unit makes that unit the
@@ -199,17 +205,29 @@ static struct spflash_root resolve_root(void)
         name1[0] = name2[0] = 0;
 
     memset(&mounted, 0, sizeof mounted);
-    if (!named) {
+    {
         struct maux_vstatfs vf;
         if (maux_vstatfs("/", &vf) == 0) {
-            mounted.valid = 1;
-            mounted.total_blocks = vf.total_blocks;
-            mounted.free_blocks = vf.free_blocks;
-            mounted.total_inodes = vf.total_inodes;
-            mounted.free_inodes = vf.free_inodes;
-            mounted.block_size = vf.block_size;
-            mounted.first_data_zone = (unsigned)vf.first_data_zone;
-            mounted.state = vf.s_state;
+            unsigned kslot, kunit;
+            /* A2-1355 rule 0: a valid kernel stamp is authoritative --
+             * it names the mounted root even when SYS_DEVLIST lists
+             * only units 1/2 or a sibling unit is an identical clone. */
+            if (spflash_kernel_root_decode(vf.reserved, &kslot, &kunit)) {
+                r.slot = kslot;
+                r.unit = (int)kunit;
+                r.via = SP_ROOT_KERNEL;
+                return r;
+            }
+            if (!named) {
+                mounted.valid = 1;
+                mounted.total_blocks = vf.total_blocks;
+                mounted.free_blocks = vf.free_blocks;
+                mounted.total_inodes = vf.total_inodes;
+                mounted.free_inodes = vf.free_inodes;
+                mounted.block_size = vf.block_size;
+                mounted.first_data_zone = (unsigned)vf.first_data_zone;
+                mounted.state = vf.s_state;
+            }
         }
     }
     /* Only a multi-unit slot needs the on-disk signatures; a single online

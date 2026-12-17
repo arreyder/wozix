@@ -432,6 +432,31 @@ static inline int spflash_sig_equal(const struct spflash_sig *a, const struct sp
 #define SP_ROOT_NAME   1
 #define SP_ROOT_SINGLE 2
 #define SP_ROOT_GEOM   3
+#define SP_ROOT_KERNEL 4    /* A2-1355: kernel-stamped statfs identity */
+
+/* A2-1355: mounted-root identity in the maux_vstatfs("/") reserved word.
+ * The Bank-59 statfs handler (b59 patch 0017) stamps the integrator's
+ * root (sp_slot, sp_vfs_unit -- set from the boot-info block at mount)
+ * as LE bytes [slot, unit, 'S', 'P']; old kernels leave the word 0.
+ * This is the only ambiguity-free source on multi-unit cards: two A/B
+ * units can hold byte-identical cloned Minix images (same superblock
+ * signature), but only one of them is the mounted root. Returns 1 and
+ * fills *slot (1..7) / *unit (1..8) only for an exact, in-range stamp. */
+static inline int spflash_kernel_root_decode(unsigned long reserved,
+                                             unsigned *slot, unsigned *unit)
+{
+    unsigned b0 = (unsigned)(reserved & 0xFFul);
+    unsigned b1 = (unsigned)((reserved >> 8) & 0xFFul);
+    unsigned b2 = (unsigned)((reserved >> 16) & 0xFFul);
+    unsigned b3 = (unsigned)((reserved >> 24) & 0xFFul);
+    if (b2 != 'S' || b3 != 'P' || b0 < 1 || b0 > 7 || b1 < 1 || b1 > 8)
+        return 0;
+    if (slot)
+        *slot = b0;
+    if (unit)
+        *unit = b1;
+    return 1;
+}
 
 struct spflash_root {
     unsigned slot;

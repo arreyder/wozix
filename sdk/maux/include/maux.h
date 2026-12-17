@@ -59,7 +59,11 @@ int maux_vrename(const char *from, const char *to);
  * Minix fs's geometry. The path only selects the mount -- the op always
  * reads the mount root, so any servable VFS path returns the same block.
  * 28-byte LE mx_statfs_t: total/free blocks, total/free inodes,
- * block_size, s_state, first_data_zone, reserved. In-memory size
+ * block_size, s_state, first_data_zone, reserved. Since A2-1355 the
+ * reserved word carries the mounted-root identity stamped by the
+ * Bank-59 handler: LE bytes [root_slot 1..7, root_unit 1..8, 'S', 'P'],
+ * or 0 when the integrator recorded none (old kernel) -- decode it
+ * fail-closed, never guess. In-memory size
  * varies (64-bit `long` on the host); the wire block is always 28
  * and every field crosses through explicit LE get/put. */
 struct maux_vstatfs {

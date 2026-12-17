@@ -468,6 +468,45 @@ static void test_root_resolution(void)
     ss[0] = s1; ss[1] = s2;
     r = spflash_resolve_root("", "", "", &ds, &bad, ss);
     check(r.unit == -1, "an unknown live mount fails closed");
+
+    /* A2-1355: the real-silicon multi-unit catch -- booted on slot 5
+     * unit 4, SYS_DEVLIST lists only s5d1/s5d2, and both A/B units hold
+     * identical cloned images, so rules 1-3 above all fail closed
+     * (root unit -1). The kernel stamp is the only unambiguous source. */
+    {
+        static const unsigned char s5two[] = {0x50, 0xD0};
+        unsigned ks, ku;
+        unsigned long stamp = 0x50530000ul | (4ul << 8) | 5ul;   /* slot5 unit4 */
+        check(spflash_kernel_root_decode(stamp, &ks, &ku) && ks == 5 && ku == 4,
+              "kernel stamp decodes slot 5 unit 4");
+        check(!spflash_kernel_root_decode(0, &ks, &ku),
+              "old-kernel reserved 0 -> no stamp");
+        check(!spflash_kernel_root_decode(0x50530000ul, &ks, &ku),
+              "stamp with slot 0/unit 0 rejected");
+        check(!spflash_kernel_root_decode(0x50530000ul | (9ul << 8) | 5ul, &ks, &ku),
+              "stamp with unit 9 rejected");
+        check(!spflash_kernel_root_decode(0x50530000ul | (4ul << 8) | 8ul, &ks, &ku),
+              "stamp with slot 8 rejected");
+        check(!spflash_kernel_root_decode(0x12340405ul, &ks, &ku),
+              "stamp with wrong magic rejected");
+
+        spflash_devset(s5two, sizeof s5two, 5, &ds);
+        ss[0] = s1; ss[1] = s1;       /* identical cloned A/B images */
+        r = spflash_resolve_root("", "", "", &ds, &mounted, ss);
+        check(r.unit == -1, "cloned A/B units stay ambiguous without the stamp");
+
+        /* With the stamp spflash.c returns via SP_ROOT_KERNEL before
+         * the devset/signature rules; pin the resulting guard here. */
+        r.slot = ks; r.unit = (int)ku; r.via = SP_ROOT_KERNEL;
+        check(r.unit == 4 && r.slot == 5 && r.via == SP_ROOT_KERNEL,
+              "kernel-stamped root is unit 4 (slot 5)");
+        check(spflash_guard_write(4, r.unit) == SP_GUARD_ROOT,
+              "stamped root unit 4 write refused");
+        check(spflash_guard_write(1, r.unit) == SP_GUARD_OK,
+              "clone unit 1 beside stamped root 4 writable");
+        check(spflash_guard_write(8, r.unit) == SP_GUARD_OK,
+              "unit 8 beside stamped root 4 writable");
+    }
 }
 
 int main(void)
