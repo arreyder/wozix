@@ -15,12 +15,12 @@
 //!     1904-epoch, 1970, Y2038, `COGS_UNIX_MAX`, `$FFFFFFFF`), the tz
 //!     sign, short payloads, and `cogs_choose_time` precedence.
 //!
-//! Fourteen targeted mutations of temp copies of the pinned sources must
-//! all be killed by the witness bundle. Known defect (documented, not
-//! fixed here: 0 prod guest bytes): a short `$B0` HASH reply makes
-//! `cogs_aq_hash_once` loop forever (the DONE state skips the deadline
-//! and no further event arrives); the clean generator excludes that case
-//! and the wrapper pins the hang with a bounded watchdog.
+//! Fifteen targeted mutations of temp copies of the pinned sources must
+//! all be killed by the witness bundle. A2-1423 syncs the slice to the
+//! A2-1422 fix (`fd0e9ab2`): a short `$B0` HASH reply is now terminal
+//! (`cogs_aq_hash_once` breaks, closes and releases the lease), so the
+//! short case is back in the generator and `HashShortReplyNoBreak`
+//! reverts the fix -- killed through the bounded driver watchdog.
 
 use crate::case::{CaCase, CA_MAX_INPUTS};
 use serde::{Deserialize, Serialize};
@@ -31,7 +31,7 @@ use std::sync::OnceLock;
 
 /// `sdk/maux/common/cogs_async.c` at the pinned A2-1415 tree.
 pub const CA_ASYNC_SHA: &str =
-    "3eb2cf76c7dfbc2173d2ed98ee0d0d426684573e21fdac8488802ea1543a9b8d";
+    "5ad4b5af233965e08102d3e2fdaf145536a61d1f86a599c4ddd3a8ce30a61c15";
 /// `sdk/maux/include/cogs.h` at the pinned A2-1415 tree.
 pub const CA_COGS_H_SHA: &str =
     "52f3762b905df660bb64aff98e7309dbddcf384b3963563d5663769120d69240";
@@ -43,8 +43,8 @@ const REL_ASYNC: &str = "sdk/maux/common/cogs_async.c";
 const REL_COGS_H: &str = "sdk/maux/include/cogs.h";
 const REL_TIME_H: &str = "apps/maux/cogs_time.h";
 
-/// Resolve the pinned A2-1415 tree (`$A2_COGS_AQ_TREE`, sibling `a2-1415`,
-/// then `a2-1413`, then root) by the `cogs_async.c` pin.
+/// Resolve the pinned A2-1422 tree (`$A2_COGS_AQ_TREE`, sibling `a2-1422`,
+/// then `a2-1415`/`a2-1413`, then root) by the `cogs_async.c` pin.
 pub fn ca_tree() -> Result<PathBuf, String> {
     let mut cands: Vec<PathBuf> = Vec::new();
     if let Ok(p) = std::env::var("A2_COGS_AQ_TREE") {
@@ -52,6 +52,7 @@ pub fn ca_tree() -> Result<PathBuf, String> {
     }
     let root = crate::driver::root();
     if let Some(parent) = root.parent() {
+        cands.push(parent.join("a2-1422"));
         cands.push(parent.join("a2-1415"));
         cands.push(parent.join("a2-1413"));
     }
@@ -83,6 +84,7 @@ pub fn ca_pins(tree: &Path) -> Vec<(&'static str, bool)> {
         ("cogs_aq_random_once", core.contains("int cogs_aq_random_once(")),
         ("cogs_aq_hash_once", core.contains("int cogs_aq_hash_once(")),
         ("reply op|0x80", core.contains("unsigned char want = (unsigned char)(op | 0x80);")),
+        ("short $B0 breaks", core.contains("a short $B0 reply is terminal")),
         ("RANDOM chunk cap", core.contains("len - done > COGS_RANDOM_MAX")),
         ("COGS_EPOCH_1904 2082844800", time.contains("#define COGS_EPOCH_1904       2082844800UL")),
         ("COGS_UNIX_MAX 4102444800", time.contains("#define COGS_UNIX_MAX         4102444800UL")),
@@ -113,12 +115,13 @@ pub enum CaMut {
     RandomChunkCap,
     RandomBuildOff,
     RandomDoneOne,
+    HashShortReplyNoBreak,
     TimeEpoch,
     TimeTzSign,
     TimeShortLocal,
 }
 
-pub const CA_MUTATIONS: [CaMut; 14] = [
+pub const CA_MUTATIONS: [CaMut; 15] = [
     CaMut::TimeWantOp,
     CaMut::TimeNoCloseOk,
     CaMut::TimeNoCloseFail,
@@ -130,6 +133,7 @@ pub const CA_MUTATIONS: [CaMut; 14] = [
     CaMut::RandomChunkCap,
     CaMut::RandomBuildOff,
     CaMut::RandomDoneOne,
+    CaMut::HashShortReplyNoBreak,
     CaMut::TimeEpoch,
     CaMut::TimeTzSign,
     CaMut::TimeShortLocal,
@@ -150,6 +154,7 @@ impl CaMut {
             CaMut::RandomChunkCap => "random_chunk_cap",
             CaMut::RandomBuildOff => "random_build_off",
             CaMut::RandomDoneOne => "random_done_one",
+            CaMut::HashShortReplyNoBreak => "hash_short_no_break",
             CaMut::TimeEpoch => "time_epoch",
             CaMut::TimeTzSign => "time_tz_sign",
             CaMut::TimeShortLocal => "time_short_local",
@@ -222,6 +227,10 @@ fn patched(src: &str, mode: CaMut) -> Result<String, String> {
         CaMut::RandomDoneOne => one(
             "                done += want;\n                break;",
             "                done += 1;\n                break;",
+        ),
+        CaMut::HashShortReplyNoBreak => one(
+            "            break;          /* a short $B0 reply is terminal: fall back */",
+            "            /* a short $B0 reply is terminal: fall back */",
         ),
         CaMut::TimeEpoch => one(
             "#define COGS_EPOCH_1904       2082844800UL",
@@ -569,7 +578,7 @@ fn model(kind: u32, lease: u32, event: u32, a: u32, b: u32, c: u32) -> String {
         };
         s.close();
     } else {
-        // hash_once: happy/ERROR/stray/deadline (short is a known hang).
+        // hash_once: happy/ERROR/stray/deadline; a short $B0 is terminal (A2-1422).
         if !opened {
             errno = EBADF;
         } else {
@@ -579,7 +588,7 @@ fn model(kind: u32, lease: u32, event: u32, a: u32, b: u32, c: u32) -> String {
                     None => s.clock += 100,
                     Some(k) => {
                         if k == want {
-                            if rlen >= 32 {
+                            if s.last_len >= 32 {   /* a short $B0 is terminal */
                                 out = (0..32).map(pat).collect();
                                 rc = 0;
                             }
@@ -680,15 +689,42 @@ fn run_case(case: &CaCase, mode: CaMut) -> Result<CaRun, String> {
     let in_path = std::env::temp_dir().join(format!("a2-ephyra-ca-{sp}.in"));
     std::fs::write(&in_path, &input).map_err(|e| e.to_string())?;
     let fin = std::fs::File::open(&in_path).map_err(|e| e.to_string())?;
-    let out = Command::new(exe_path)
+    // A2-1423: bounded watchdog -- a mutant that reintroduces the short
+    // $B0 hang must die here, not block the suite (0 OOM, no hang).
+    let timeout_ms: u64 = std::env::var("A2_CA_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5000);
+    let mut child = Command::new(exe_path)
         .stdin(Stdio::from(fin))
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("spawn driver: {e}"))?;
+    let start = std::time::Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait().map_err(|e| e.to_string())? {
+            break st;
+        }
+        if start.elapsed().as_millis() as u64 > timeout_ms {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&in_path);
+            return Ok(CaRun { passed: false, failure_signature: Some("ca:timeout".into()), transcript_sha: String::new() });
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    let mut stdout = String::new();
+    {
+        use std::io::Read;
+        if let Some(mut o) = child.stdout.take() {
+            o.read_to_string(&mut stdout).map_err(|e| e.to_string())?;
+        }
+    }
     let _ = std::fs::remove_file(&in_path);
-    if !out.status.success() {
+    if !status.success() {
         return Ok(CaRun { passed: false, failure_signature: Some("ca:driver_crash".into()), transcript_sha: String::new() });
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
     let actual: Vec<&str> = stdout.lines().collect();
     let mut failure: Option<String> = None;
     for i in 0..expected.len().max(actual.len()) {
@@ -729,26 +765,6 @@ pub fn run_ca(case: &CaCase, mode: CaMut) -> Result<CaRun, String> {
 
 pub fn run_ca_clean(case: &CaCase, _mutate: bool) -> Result<CaRun, String> {
     run_case(case, CaMut::Clean)
-}
-
-/// Known defect probe (A2-1417): a short `$B0` HASH reply makes
-/// `cogs_aq_hash_once` loop forever -- the reply sets the session DONE,
-/// the deadline is only checked while BUSY, and no further event arrives.
-/// Runs the clean driver on one short-reply scenario under a 2 s
-/// watchdog; `true` = it timed out (the hang reproduced).
-pub fn ca_short_hash_hang_probe() -> Result<bool, String> {
-    let exe_path = exe(CaMut::Clean)?;
-    let in_path = std::env::temp_dir().join(format!("a2-ephyra-ca-hang-{}", std::process::id()));
-    std::fs::write(&in_path, "3 0 1 3 0 0\n").map_err(|e| e.to_string())?;
-    let fin = std::fs::File::open(&in_path).map_err(|e| e.to_string())?;
-    let st = Command::new("timeout")
-        .arg("2")
-        .arg(exe_path)
-        .stdin(Stdio::from(fin))
-        .output()
-        .map_err(|e| format!("spawn timeout: {e}"))?;
-    let _ = std::fs::remove_file(&in_path);
-    Ok(st.status.code() == Some(124))
 }
 
 #[cfg(test)]

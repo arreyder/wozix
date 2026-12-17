@@ -16568,7 +16568,6 @@ impl CaInput {
 
 pub const CA_LEASES: [u32; 3] = [0, 1, 2];
 pub const CA_EVENTS: [u32; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
-pub const CA_H_EVENTS: [u32; 7] = [0, 2, 3, 4, 5, 6, 7];
 pub const CA_OPS: [u32; 3] = [0, 1, 2];
 pub const CA_CAPS: [u32; 6] = [0, 1, 2, 4, 6, 8];
 pub const CA_LENS: [u32; 5] = [0, 1, 255, 256, 300];
@@ -16590,7 +16589,7 @@ impl CaCase {
                 0 => i.p0 <= 2 && i.p1 <= 7 && i.p2 <= 2 && i.p3 <= 5 && i.p4 <= 1,
                 1 => i.p0 <= 2 && i.p1 <= 7 && i.p2 <= 300 && i.p3 == 0 && i.p4 <= 1,
                 2 => i.p0 <= 2 && i.p1 == 0 && i.p2 == 0 && i.p3 == 0 && i.p4 == 0,
-                3 => i.p0 <= 2 && i.p1 <= 7 && i.p1 != 1
+                3 => i.p0 <= 2 && i.p1 <= 7
                     && (i.p2 == 0 || i.p2 == 3 || i.p2 == 1037) && i.p3 == 0 && i.p4 <= 1,
                 4 => i.p0 <= 9 && i.p1 <= 6 && i.p2 == 0 && i.p3 == 0 && i.p4 == 0,
                 _ => false,
@@ -16627,6 +16626,7 @@ pub fn ca_witness_inputs() -> Vec<CaInput> {
         CaInput::r(0, 2, 255, 0),
         CaInput::r(0, 5, 255, 1),
         CaInput::h(0, 0, 3, 0),
+        CaInput::h(0, 1, 3, 0),
         CaInput::h(0, 3, 0, 0),
         CaInput::h(0, 5, 1037, 1),
         CaInput::o(0),
@@ -16644,7 +16644,7 @@ fn ca_input_of_kind(g: &mut Source, kind: u8) -> CaInput {
         0 => CaInput::t(*g.pick(&CA_LEASES), *g.pick(&CA_EVENTS), *g.pick(&CA_OPS), *g.pick(&CA_CAPS), *g.pick(&CA_DL)),
         1 => CaInput::r(*g.pick(&CA_LEASES), *g.pick(&CA_EVENTS), *g.pick(&CA_LENS), *g.pick(&CA_DL)),
         2 => CaInput::o(*g.pick(&CA_LEASES)),
-        3 => CaInput::h(*g.pick(&CA_LEASES), *g.pick(&CA_H_EVENTS), *g.pick(&CA_HLENS), *g.pick(&CA_DL)),
+        3 => CaInput::h(*g.pick(&CA_LEASES), *g.pick(&CA_EVENTS), *g.pick(&CA_HLENS), *g.pick(&CA_DL)),
         _ => CaInput::c(*g.pick(&CA_SECS), *g.pick(&CA_TZ)),
     }
 }

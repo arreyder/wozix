@@ -7,7 +7,7 @@
 
 use a2_ephyra_adapter::case::{CaCase, CaInput, ca_gen};
 use a2_ephyra_adapter::cogs_aq_once_lease::{
-    CA_MUTATIONS, CaMut, ca_pins, ca_short_hash_hang_probe, ca_tree, ca_witness_case, run_ca,
+    CA_MUTATIONS, CaMut, ca_pins, ca_tree, ca_witness_case, run_ca,
 };
 use ephyra::{Config, check, check_mutator, check_shrinker};
 use std::time::Duration;
@@ -55,14 +55,17 @@ fn mutations_kill() {
 }
 
 #[test]
-fn short_hash_reply_is_a_known_hang() {
-    // Documented defect, not fixed here (0 prod guest bytes): a short $B0
-    // reply makes cogs_aq_hash_once loop forever. A follow-up must break
-    // the loop when a reply fails its parse.
-    assert!(
-        ca_short_hash_hang_probe().unwrap(),
-        "the short $B0 hang did not reproduce"
-    );
+fn short_hash_reply_falls_back() {
+    // A2-1422 fixed the A2-1417 hang: a short $B0 reply is terminal. The
+    // clean path returns -1 immediately with the lease released, and the
+    // reverted fix (HashShortReplyNoBreak) is killed by the bounded
+    // watchdog with the ca:timeout signature -- no OOM, no hang.
+    let case = CaCase { inputs: vec![mk(3, 0, 1, 3, 0, 0)] };
+    assert!(case.in_support());
+    pass(&case);
+    let r = run_ca(&case, CaMut::HashShortReplyNoBreak).unwrap();
+    assert!(!r.passed, "the no-break mutation must be killed");
+    assert_eq!(r.failure_signature.as_deref(), Some("ca:timeout"));
 }
 
 #[test]
@@ -118,6 +121,7 @@ fn single_ops_cover_each_kind() {
         mk(2, 1, 0, 0, 0, 0),
         mk(2, 2, 0, 0, 0, 0),
         mk(3, 0, 0, 3, 0, 0),
+        mk(3, 0, 1, 3, 0, 0),
         mk(3, 0, 3, 0, 0, 0),
         mk(3, 0, 5, 1037, 0, 1),
         mk(4, 3, 0, 0, 0, 0),
