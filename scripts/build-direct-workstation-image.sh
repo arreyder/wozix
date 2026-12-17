@@ -38,7 +38,7 @@ export GOFLAGS="${GOFLAGS:--buildvcs=false}"
 # the playground card's tool set is the one list of "all the tools"
 TOOLS=$(sed -n 's/^TOOLS="\(.*\)"$/\1/p' scripts/build-playground-card.sh)
 [ "$(echo $TOOLS | wc -w)" -ge 83 ] || { echo "no tool list" >&2; exit 1; }
-CLASSIC="stty mem peek poke getty who w login su passwd chpasswd credtest sesstest settime resvtest lattest write wall mesg a2xterm dos33cp prodoscp fatcp w5100ctl cogsctl"
+CLASSIC="stty mem peek poke getty who w login su passwd chpasswd credtest sesstest settime resvtest lattest write wall mesg a2xterm dos33cp prodoscp fatcp w5100ctl cogsctl cogsbench"
 W="$ROOT/build/workstation"
 rm -rf "$W"
 mkdir -p "$W/tools" "$W/etc" "$ROOT/build/disks"

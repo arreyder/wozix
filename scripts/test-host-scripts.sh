@@ -78,6 +78,8 @@ gcc -std=c99 -Wall -Wextra -Werror -O2 \
 "$REPO_ROOT/build/cogsctl_host_test"
 echo "== host-scripts: spflash chunked loopback: python sender <-> C core (A2-1298) =="
 python3 "$REPO_ROOT/scripts/test-spflash-loopback.py"
+echo "== host-scripts: cogsbench core + peer loopback (A2-1362) =="
+python3 -I -B "$REPO_ROOT/scripts/test-cogsbench.py"
 echo "== host-scripts: spflash default-LTO link guard (A2-1299) =="
 # The default LTO link once silently deleted the whole receiver past the
 # root guard (stat().st_dev is always 0 for a directory, so detection

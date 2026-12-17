@@ -475,6 +475,13 @@ $(BIN)/maux-llvm/%.bin: apps/maux/%.c $(MAUX_APP_HDRS) $(MAUX_NETD_HDRS) $(MAUX_
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Os -Wl,-Map=$(@:.bin=.map) -o $@ $<
 
+# A2-1362: the A2CoGS FIFO + network throughput benchmark (0 kernel bytes).
+# The pure core (apps/maux/cogsbench_core.h) is driven on the host by
+# apps/maux/cogsbench_host_test.c and scripts/test-cogsbench.py.
+.PHONY: cogsbench
+cogsbench: $(BIN)/maux-llvm/cogsbench.bin ## A2CoGS throughput benchmark (A2-1362)
+	@n=$$(stat -c%s $<); printf 'cogsbench %6d B   $$BE00 margin %6d B\n' $$n $$((0xBE00-(0x0800+n)))
+
 # N19 concurrent-writer pipe atomicity guest test: built by BOTH toolchains so
 # a kernel PIPE_BUF change is exercised from the cc65 and LLVM-MOS SDKs.
 .PHONY: cpipeatom
