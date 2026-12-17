@@ -75,7 +75,7 @@ def main():
     last = seq(r"^RAM 4096 KiB aux \(64 banks\), LC ok$",
                "a2boot's census: 4096 KiB in 64 banks", last)
     last = seq(r"^memtest ok$", "a2boot's memtest passed", last)
-    last = seq(r"^\[ OK \] CPU 65C02, Apple //e enhanced$",
+    last = seq(r"^\[ OK \] CPU 65C02$",
                "the direct boot began", last)
     last = seq(r"^\[ OK \] Memory 4096 KiB aux in 64 banks, language card$",
                "the direct boot's census: 4096 KiB in 64 banks", last)

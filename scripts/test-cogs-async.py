@@ -80,6 +80,10 @@ def main():
         run_unit(tmp, "kstat_hw_host_test",
                  [os.path.join(COMMON, "hwcap.c"),
                   os.path.join(TEST, "kstat_hw_host_test.c")])
+        run_unit(tmp, "cogs_open_host_test",
+                 [os.path.join(COMMON, "cogs_async.c"),
+                  os.path.join(COMMON, "cogs_open.c"),
+                  os.path.join(TEST, "cogs_open_host_test.c")])
         check_header_contract()
     print("test-cogs-async: %d checks, %d failed" % (CHECKS, FAILS))
     return 1 if FAILS else 0

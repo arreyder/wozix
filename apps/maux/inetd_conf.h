@@ -28,6 +28,11 @@
 #define INETD_ARG_MAX      32
 #define INETD_PROG_MAX     64
 #define INETD_LINE_MAX     200
+/* A2-1492: whole-file read buffer for main(). The shipped /etc/inetd.conf
+ * is 1538 B (mostly comments) with the service line past byte 1200, so
+ * the old INETD_LINE_MAX * (INETD_MAX_SERVICES + 2) = 1200 B window cut
+ * the file before the service and inetd exited "has no services". */
+#define INETD_CONF_TEXT_MAX 4096
 
 struct inetd_service {
     unsigned port;                      /* int is 16 bits on the target (A2-992) */

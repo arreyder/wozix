@@ -361,7 +361,7 @@ int main(int argc, char *argv[])
     struct inetd_conf cfg;
     const char *err = 0;
     FILE *f;
-    char text[INETD_LINE_MAX * (INETD_MAX_SERVICES + 2)];
+    static char text[INETD_CONF_TEXT_MAX];
     size_t n;
 
     for (i = 1; i < argc; ++i) {

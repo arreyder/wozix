@@ -66,7 +66,7 @@ has(sc, 'firmware 1.36 protocol 4 capabilities ff')
 has(sc, 'link up ip 10.42.0.7 rssi -48 heap 312 KB sockets 1')
 has_wrapped(sc, 'temp 31.5 C')
 has_wrapped(sc, 'supply 5012 mV uptime 3600 s')
-assert io[1] == 1 and io[3] == 2, io  # the kernel probe's read, and cogsctl's one resync
+assert io == (88, 1, 19, 4), io  # probe read + boot timesync TIME txn (A2-1492 lease now opens) + cogsctl resync
 
 sc, log, io = boot('cogs-cmd', slot=5, commands=(
     'cogsctl cmd 30 de ad be ef',
@@ -93,7 +93,7 @@ has(sc, 'cmd takes an opcode')
 has(sc, 'cogsctl: no CoGS found')
 has(sc, 'slot 2 id a2 version 04')
 assert sum(s.strip() == 'rc=2' for s in sc) == 3 and sum(s.strip() == 'rc=1' for s in sc) == 1, sc
-assert io == (7, 0, 3, 0), io  # nothing but __init's PING touched the FIFOs
+assert io == (37, 0, 12, 2), io  # __init PING + boot timesync TIME txn; cogsctl usage paths touch no FIFO
 
 # Slot 3 has no ROM to see, and on the owner's bench holds the Uthernet II: a CoGS there is
 # found, and w5100.drv, which probes slot 3 first, writes nothing to its CONTROL register.
@@ -101,7 +101,7 @@ sc, log, io = boot('cogs-slot3', slot=3, commands=('cogsctl ping',))
 assert 'Driver w5100: no W5100 found' in log, log
 assert 'Driver cogs: CoGS slot 3 fw 1.36' in log, log
 has(sc, 'firmware 1.36')
-assert io[1] == 0 and io[3] == 2, io  # the two writes are cogsctl's resync
+assert io == (44, 0, 15, 4), io  # boot timesync flush (2) + cogsctl resync (2)
 
 sc, log, io = boot('cogs-off', slot=2, cmdline='nodrv=cogs')
 assert 'Driver cogs: off' in log, log
@@ -118,4 +118,20 @@ sc, log, _ = boot('cogs-absent', commands=('cogsctl; echo rc=$?',))
 assert 'Driver cogs: no CoGS found' in log, log
 has(sc, 'cogsctl: no CoGS found')
 has(sc, 'rc=1')
-print('check-cogs-boot: PASS (slots 2/3/5, the slot 5 stray write, commands, opt-out, absence)')
+# A2-1492: the FIFO lease on the tmpfs /var/run. The old mkdir lease
+# could never succeed there (tmpfs creates no directories), so every
+# cogs_aq session failed to open; the lease is now an O_EXCL file.
+lease_img = W / 'cogs-lease.hdv'
+shutil.copyfile(IMAGE, lease_img)
+subprocess.run([ROOT / 'sdk/maux/bin/mos-maux-clang', '-Os', '-o', W / 'coglease',
+                ROOT / 'os/maux/direct/test/coglease.c'], check=True)
+subprocess.run([A2M, 'put', lease_img, W / 'coglease', '/bin/coglease',
+                '--mode', '755', '--gid', '2048'], check=True)
+IMAGE = lease_img
+sc, log, io = boot('cogs-lease-run', slot=5, commands=('coglease 5',))
+has(sc, 'LEASE-OPEN1')
+has(sc, 'LEASE-BUSY-OK')
+has(sc, 'LEASE-REOPEN-OK')
+has(sc, 'LEASE-OK')
+
+print('check-cogs-boot: PASS (slots 2/3/5, the slot 5 stray write, commands, opt-out, absence, tmpfs lease)')

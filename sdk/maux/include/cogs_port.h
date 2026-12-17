@@ -9,11 +9,13 @@
  * resynchronize the card's frame parser (CONTROL bit 3 then bit 2, wait for
  * SYNC). The whole contract is os/maux/direct/drv/cogs-abi.md.
  *
- * The lease is an atomic directory: mkdir() is the one whole-operation test
- * Wozix's ProDOS-backed VFS gives a process, so the first opener creates
- * COGS_PORT_LEASE and every later opener gets EEXIST -> EBUSY. Released by
- * cogs_aq_close(). A process that dies with the lease held leaves the
- * directory behind; cogs_port_break_lease() is the operator/tool escape
+ * The lease is an atomic file: open(O_CREAT|O_EXCL) is the one
+ * whole-operation test the VFS gives a process, so the first opener
+ * creates COGS_PORT_LEASE and every later opener gets EEXIST -> EBUSY.
+ * (A2-1492: this was a mkdir lease until the tmpfs /var/run could not
+ * create directories at all and no leased session could open.)
+ * Released by cogs_aq_close(). A process that dies with the lease held
+ * leaves the file behind; cogs_port_break_lease() is the operator/tool escape
  * hatch, exactly like `cogsctl resync` for a stuck parser. Choose the lease
  * path in /etc/rc or by passing one to cogs_port_xport(); the default lives
  * beside the other run-time state (netd's /var/run). */
@@ -27,7 +29,7 @@
 struct cogs_port {
     unsigned char slot;     /* 1..7, the card's slot */
     unsigned char clean;    /* the parser has been resynchronized this session */
-    const char *lease;      /* the lease directory, or 0 for COGS_PORT_LEASE */
+    const char *lease;      /* the lease file, or 0 for COGS_PORT_LEASE */
 };
 
 /* Find a card in `slot` (1..7) with the Technical Reference's read-only

@@ -26,7 +26,7 @@ def build(dirname):
     tr.append("RAM 4096 KiB aux (64 banks), LC ok\n")
     tr.append("memtest ok\n")
     tr.append("loading /boot/maux\n")
-    tr.append("[ OK ] CPU 65C02, Apple //e enhanced\n")
+    tr.append("[ OK ] CPU 65C02\n")
     tr.append("[ OK ] Memory 4096 KiB aux in 64 banks, language card\n")
     tr.append("[ OK ] Mounted / (minix v2, read-write)\n")
     tr.append("[ OK ] Console: 80 columns\n")

@@ -17,6 +17,7 @@
 
 #include <errno.h>
 #include <string.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
 
@@ -132,12 +133,22 @@ static int port_acquire(void *ctx)
             return -1;
         }
     }
-    /* The one atomic whole operation the VFS offers: whoever creates the
-     * directory owns the FIFOs. */
-    if (mkdir(path, 0755) != 0) {
-        if (errno == EEXIST)
-            errno = EBUSY;
-        return -1;
+    /* The one atomic whole operation the VFS offers: whoever creates
+     * the lease file owns the FIFOs. A file, not the old mkdir lease:
+     * /var/run is tmpfs on the workstation card and tmpfs cannot
+     * create directories (A2-1492: mkdir("/var/run/cogs.lck") always
+     * failed there, so no leased session could ever open), while
+     * file creation works. O_EXCL keeps the same create-or-EBUSY
+     * atomicity the directory gave on the Minix rootfs. */
+    {
+        int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+
+        if (fd < 0) {
+            if (errno == EEXIST)
+                errno = EBUSY;
+            return -1;
+        }
+        close(fd);
     }
     p->clean = 0;
     return 0;
@@ -146,12 +157,12 @@ static int port_acquire(void *ctx)
 static void port_release(void *ctx)
 {
     struct cogs_port *p = (struct cogs_port *)ctx;
-    rmdir(p->lease ? p->lease : COGS_PORT_LEASE);
+    unlink(p->lease ? p->lease : COGS_PORT_LEASE);
 }
 
 int cogs_port_break_lease(struct cogs_port *p)
 {
-    return rmdir(p->lease ? p->lease : COGS_PORT_LEASE);
+    return unlink(p->lease ? p->lease : COGS_PORT_LEASE);
 }
 
 static int port_send(void *ctx, const unsigned char *frame, unsigned len)

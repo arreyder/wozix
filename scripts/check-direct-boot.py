@@ -82,7 +82,7 @@ text = lambda s: bytes(0x8D if c == '\n' else ord(c) | 0x80 for c in s)
 print('boot')
 st, sc = run('direct.hdv', *steps('ls /'))
 check(has(sc, 'Wozix 1.0 (maux 65C02)',
-          '[ OK ] CPU 65C02, Apple //e enhanced', '[ OK ] Slots: 7:smartport',
+          '[ OK ] CPU 65C02', '[ OK ] Slots: 7:smartport',
           '[ OK ] Timer: Mockingboard',
           '[ OK ] Mounted / (minix v2, read-write)', '[ OK ] Console: 80 columns',
           '[ OK ] Starting /bin/sh') and
@@ -134,7 +134,7 @@ st, sc = run('after.hdv', *steps('cat /tmp/d/c; ps'))
 check(has(sc, 'one', 'two') and any(re.match(r' +3 \S +03 +1 sh', l) for l in sc),
       'the files are still there; ps', sc)
 st, sc = run('after.hdv', *steps('head -2 /var/log/dmesg'))
-check(sc.count('[ OK ] CPU 65C02, Apple //e enhanced') == 2,
+check(sc.count('[ OK ] CPU 65C02') == 2,
       'dmesg: the boot log is in /var/log/dmesg', sc)
 
 print('typing ahead of disk I/O')

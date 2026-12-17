@@ -99,6 +99,12 @@ check(PROMPT in [l.strip() for l in sc], 'the msh prompt', sc)
 check(not any('[FAIL]' in l for l in sc), 'nothing failed', sc)
 sane(st, sc, 'boot')
 
+print('mount table (A2-1492)')
+st, sc = run(IMAGE, *steps('mount'))
+check(any(l.startswith('/dev/s7d1 on / type minix2 (rw)') for l in sc),
+      'mount lists the root row without EINVAL', sc)
+sane(st, sc, 'mount')
+
 print('motherboard and SmartPort')
 st, sc = run(IMAGE, *steps('lsblk', 'lsslot -v'))
 units = [line.split() for line in sc if line.startswith('/dev/s')]

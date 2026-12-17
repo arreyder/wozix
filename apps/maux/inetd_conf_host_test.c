@@ -107,6 +107,24 @@ int main(void)
     check(inetd_parse(highbit("23 tcp bin/x\n"), &c, &err) != 0,
           "high-bit relative program still rejected");
 
+    /* A2-1492: the shipped /etc/inetd.conf is 1538 B of mostly comments
+     * with the service line past byte 1200. A conf whose first 3000
+     * bytes are comments must still yield its service, and the buffer
+     * main() reads the file into must hold the shipped file. */
+    {
+        static char big[4096];
+        int i;
+
+        big[0] = '\0';
+        for (i = 0; i < 40; i++)
+            strcat(big, "# a long shipped-conf comment line padding the file\n");
+        strcat(big, "23 tcp /bin/msh -i\n");
+        check(inetd_parse(big, &c, &err) == 0 && c.n == 1 && c.svc[0].port == 23,
+              "service after 2000+ bytes of comments parses");
+        check(INETD_CONF_TEXT_MAX > 1538,
+              "main read buffer holds the shipped 1538-byte conf");
+    }
+
     if (fails)
         printf("inetd_conf-host-test: %d FAILURES\n", fails);
     else

@@ -20,6 +20,7 @@
 #endif
 
 #include <errno.h>
+#include <string.h>
 
 #include <cogs.h>
 #include <cogs_port.h>
@@ -43,6 +44,12 @@ int cogs_open_default(struct cogs_aq *aq, struct cogs_port *port,
         errno = EINVAL;
         return -1;
     }
+    /* A2-1492: every caller treats this as a fresh-session entry point
+     * (close first, then reopen), so zero the session struct here. A
+     * stack-resident aq (top.c) otherwise starts as garbage whose
+     * state byte is != COGS_AQ_CLOSED and cogs_aq_open reports a false
+     * EBUSY ("FIFO leased") before the lease is ever attempted. */
+    memset(aq, 0, sizeof *aq);
     if (slot == 0) {
         struct maux_kstat_hw hw;
 

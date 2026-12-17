@@ -96,7 +96,7 @@ def synthetic(rd, irqs=1234, overruns=0, drops=0, extra_msh=False, corrupt=False
     tr = [
         "               Apple //e", "",
         "Wozix 1.0 (maux 65C02)",
-        "[ OK ] CPU 65C02, Apple //e enhanced",
+        "[ OK ] CPU 65C02",
         "[ OK ] Mounted / (minix v2, read-write)",
         "[ OK ] Starting /bin/msh",
         "msh$ msh /root/soak-a2925.msh",

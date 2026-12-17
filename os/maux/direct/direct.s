@@ -721,11 +721,7 @@ number:                         ; A = low byte, X = high byte
 build:
         say m_head
         ok m_cpu
-        lda bi+BI_MACHINE
-        cmp #2
-        bne :+
-        say m_enh
-:       say m_nl
+        say m_nl
         ; memory: banks * 64 KiB
         lda bi+BI_HW
         and #$08                ; a2boot's quick test passed
@@ -1373,8 +1369,7 @@ k_other:  .byte "card", 0
 m_head:   .byte "Wozix 1.0 (maux 65C02)", $0D, 0
 m_ok:     .byte "[ OK ] ", 0
 m_fail:   .byte "[FAIL] ", 0
-m_cpu:    .byte "CPU 65C02, Apple //e", 0
-m_enh:    .byte " enhanced", 0
+m_cpu:    .byte "CPU 65C02", 0
 m_memt:   .byte "Memory test bank ", 0
 m_mem:    .byte "Memory ", 0
 m_kib:    .byte " KiB aux in ", 0
