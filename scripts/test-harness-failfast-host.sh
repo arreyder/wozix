@@ -111,5 +111,17 @@ printf 'STATE cycles=oops\n' > "$TMP/boot-bad.log"
 out=$(python3 scripts/a2-boot-cycle-delta.py "$TMP/boot-base.log" "$TMP/boot-bad.log" 2>&1); rc=$?
 { [ $rc -eq 2 ] && case "$out" in *"malformed"*) true;; *) false;; esac; }; note $? "boot delta refuses malformed STATE cycles= with rc=2 (rc=$rc)"
 
+echo "== A2-1446: rock-doctor preflight + /tmp pruner (CB-03) =="
+out=$(python3 scripts/rock-doctor.py --self-test 2>&1); rc=$?
+{ [ $rc -eq 0 ] && case "$out" in *"SELF-TEST PASS"*) true;; *) false;; esac; }; note $? "rock-doctor --self-test: dry-run/prune/JSON/refusals (rc=$rc)"
+mkdir -p "$TMP/rd-tmp/a2-ephyra-stale1"; printf 'x' > "$TMP/rd-tmp/a2-ephyra-stale1/payload"
+touch -d '2 hours ago' "$TMP/rd-tmp/a2-ephyra-stale1"
+out=$(CCACHE_DIR="$TMP/ccache" python3 scripts/rock-doctor.py --prune-tmp --dry-run --tmp-dir "$TMP/rd-tmp" --max-age-min 20 2>&1); rc=$?
+{ [ $rc -eq 0 ] && [ -d "$TMP/rd-tmp/a2-ephyra-stale1" ] && case "$out" in *"would prune"*) true;; *) false;; esac; }
+note $? "rock-doctor CLI --dry-run lists stale dir, removes nothing (rc=$rc)"
+out=$(CCACHE_DIR="$TMP/ccache" python3 scripts/rock-doctor.py --check --tmp-dir "$TMP/rd-tmp" --repo "$ROOT" --json 2>&1); rc=$?
+printf '%s' "$out" | python3 -c 'import json,sys; d=json.load(sys.stdin); m={c["name"]:c["status"] for c in d["checks"]}; sys.exit(0 if m.get("stale_tmp")=="warn" and "repo" in m else 1)'
+note $? "rock-doctor --check --json flags stale_tmp warn (rc=$rc)"
+
 echo "harness-failfast-host: PASS=$PASS FAIL=$FAIL elapsed=${START:+}$(ms)ms"
 [ "$FAIL" = 0 ] && [ "$PASS" -ge 10 ]
