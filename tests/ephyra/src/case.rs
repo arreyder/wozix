@@ -17556,3 +17556,121 @@ fn mutate_ls(c: &LsCase, g: &mut Source) -> LsCase {
 pub fn ls_gen() -> impl ephyra::Gen<Value = LsCase> {
     gen_ls.with_shrink(shrink_ls).with_mutate(mutate_ls).boxed()
 }
+
+// ---- cogs_phasec_stepb_contract slice (A2-1439, ROCK-81) ----
+
+/// Upper bound on inputs per `PsCase`.
+pub const PS_MAX_INPUTS: usize = 16;
+
+/// One Step B contract check axis:
+///   0 `bench-cogs-phase-c.py` `summarize_step_b` behavior,
+///   1 workstation-image six-caller tool list,
+///   2 `test-cogs-callers.py` append-style needles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PsInput {
+    pub kind: u8,
+}
+
+impl PsInput {
+    fn new(kind: u8) -> PsInput {
+        PsInput { kind }
+    }
+}
+
+pub const PS_KINDS: [u8; 3] = [0, 1, 2];
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PsCase {
+    pub inputs: Vec<PsInput>,
+}
+
+impl PsCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= PS_MAX_INPUTS
+            && self.inputs.iter().all(|i| i.kind <= 2)
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 + self.inputs.iter().map(|i| i.kind as u64).sum::<u64>()
+    }
+}
+
+/// One tripwire per `cogs_phasec_stepb_contract::PS_MUTATIONS` family.
+pub fn ps_witness_inputs() -> Vec<PsInput> {
+    vec![PsInput::new(0), PsInput::new(1), PsInput::new(2)]
+}
+
+fn ps_input(g: &mut Source) -> PsInput {
+    PsInput::new(*g.pick(&PS_KINDS))
+}
+
+fn gen_ps(g: &mut Source) -> PsCase {
+    let mut inputs: Vec<PsInput> = Vec::new();
+    match g.int(0u32..5) {
+        0 => inputs = ps_witness_inputs(),
+        1 => {
+            for k in PS_KINDS {
+                inputs.push(PsInput::new(k));
+            }
+        }
+        2 => {
+            let n = g.int(2usize..=PS_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(ps_input(g));
+            }
+        }
+        3 => {
+            inputs = vec![ps_input(g), ps_input(g)];
+        }
+        _ => {
+            let n = g.int(1usize..=PS_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(ps_input(g));
+            }
+        }
+    }
+    inputs.truncate(PS_MAX_INPUTS);
+    PsCase { inputs }
+}
+
+fn shrink_ps(c: &PsCase, visitor: &mut dyn FnMut(PsCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: PsCase, visitor: &mut dyn FnMut(PsCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(PsCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        if c.inputs[i].kind == 0 {
+            continue;
+        }
+        let mut cand = c.clone();
+        cand.inputs[i].kind = 0;
+        try_visit(cand, visitor)?;
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_ps(c: &PsCase, g: &mut Source) -> PsCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = ps_input(g);
+    } else if m.inputs.len() < PS_MAX_INPUTS {
+        m.inputs.push(ps_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the cogs_phasec_stepb_contract slice, shrinker/mutator attached.
+pub fn ps_gen() -> impl ephyra::Gen<Value = PsCase> {
+    gen_ps.with_shrink(shrink_ps).with_mutate(mutate_ps).boxed()
+}
