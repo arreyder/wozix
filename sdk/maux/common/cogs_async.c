@@ -246,10 +246,12 @@ int cogs_aq_hash_once(struct cogs_aq *aq, const unsigned char *data,
                 idle();
             continue;
         }
-        if (ev.kind == COGS_HASH_REPLY &&
-            cogs_aq_hash_digest(cogs_aq_payload(aq), ev.len, md) == 0) {
-            cogs_aq_close(aq);
-            return 0;
+        if (ev.kind == COGS_HASH_REPLY) {
+            if (cogs_aq_hash_digest(cogs_aq_payload(aq), ev.len, md) == 0) {
+                cogs_aq_close(aq);
+                return 0;
+            }
+            break;          /* a short $B0 reply is terminal: fall back */
         }
         if (ev.kind == COGS_AQ_ERROR || ev.kind == COGS_AQ_TIMEOUT)
             break;

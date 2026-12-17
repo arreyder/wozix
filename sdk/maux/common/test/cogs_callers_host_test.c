@@ -472,6 +472,32 @@ static void test_time_once(void)
     check(f.acq == f.rel, "time: the failed opens never took a lease");
 }
 
+/* ---- A2-1422: a short $B0 reply is terminal, not a hang ----------------
+ * cogs_aq_poll marks the session DONE on the $B0 opcode even when the
+ * payload fails the 32-byte digest parse; before the fix the helper kept
+ * polling that DONE session (no deadline, no further event) forever.  The
+ * fake FIFO answers with 31 bytes: the helper must return -1 at once and
+ * release the lease. */
+
+static void test_hash_short_reply(void)
+{
+    static struct cogs_aq aq;
+    static struct fake f;
+    static const unsigned char short_digest[31] = { 1, 2, 3 };
+    unsigned char md[32];
+
+    memset(&aq, 0, sizeof aq);
+    memset(&f, 0, sizeof f);
+    check(cogs_aq_open(&aq, &XPORT, &f) == 0, "hash-short: session opens");
+    fx_push(&f, COGS_HASH_REPLY, short_digest, sizeof short_digest);
+    check(cogs_aq_hash_once(&aq, (const unsigned char *)"abc", 3, md, 1000,
+                            NULL) == -1,
+          "hash-short: a 31-byte $B0 reply falls back immediately");
+    check(f.sn == 1 && aq.state == COGS_AQ_CLOSED && f.lease == 0 &&
+          f.acq == f.rel,
+          "hash-short: the session is closed and the lease released");
+}
+
 /* ---- HASH ($30), the pkg shape ------------------------------------------- */
 
 static void test_hash(void)
@@ -720,6 +746,7 @@ int main(void)
     test_random_once();
     test_time_once();
     test_hash();
+    test_hash_short_reply();
     test_sha256sum();
     test_transactions();
     printf("cogs_callers_host_test: %d checks, %d failed\n", checks, fails);
