@@ -289,8 +289,11 @@ for t in bye shutdown mount umount fsck; do "$A2M" chmod "$OUT" /bin/$t 0700; do
 echo "tools in /bin: $("$A2M" ls "$OUT" /bin | wc -l)"
 # A2-1441: the populated tree is not enough -- prove the callers landed
 # in the image's /bin too (same fail-fast contract, before any boot).
+# A2-1457: capture the listing first -- piping into `grep -q` under
+# pipefail turns a successful early match into a SIGPIPE failure.
+bin_listing=$("$A2M" ls -l "$OUT" /bin)
 for t in $REQUIRED_CALLERS; do
-    "$A2M" ls -l "$OUT" /bin | grep -Eq " ${t}\$" ||
+    grep -Eq " ${t}\$" <<<"$bin_listing" ||
         { echo "workstation: required caller /bin/$t missing from the image" >&2; exit 1; }
 done
 echo "  required callers present in image /bin: $REQUIRED_CALLERS"
