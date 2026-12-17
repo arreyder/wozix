@@ -355,6 +355,55 @@ int mx_readdir(mx_fs_t *fs, const mx_inode_t *dir, uint32_t *pos, mx_dirent_t *o
     return 0;
 }
 
+int mx_readdir_names(mx_fs_t *fs, const mx_inode_t *dir, mx_dirent_fn cb, void *ctx)
+{
+    uint32_t nblocks, b;
+    int delivered = 0;
+
+    if (!fs || !dir || !cb)
+        return MX_EINVAL;
+    if (!mx_is_dir(dir))
+        return MX_ENOTDIR;
+    nblocks = (dir->size + MX_ZONE_SIZE - 1u) / MX_ZONE_SIZE;
+    for (b = 0; b < nblocks; ++b) {
+        uint32_t z, inzone, base = b * MX_ZONE_SIZE;
+        const uint8_t *p;
+        if (mx_zone_at(fs, dir, b, &z) != MX_OK)
+            return MX_EIO;
+        if (z == 0)
+            continue; /* sparse hole: no entries */
+        p = mx_cache_get(fs, z);
+        if (!p)
+            return MX_EIO;
+        inzone = dir->size - base;
+        if (inzone > MX_ZONE_SIZE)
+            inzone = MX_ZONE_SIZE;
+        {
+            uint32_t off;
+            for (off = 0; off + MX_DIRENT_SIZE <= inzone; off += MX_DIRENT_SIZE) {
+                const uint8_t *raw = p + off;
+                mx_dirent_t ent;
+                uint16_t ino = rd16(raw);
+                uint8_t i, n = 0;
+                if (ino == 0)
+                    continue;
+                for (i = 0; i < MX_NAME_MAX; ++i) {
+                    if (raw[2 + i] == 0)
+                        break;
+                    ent.name[n++] = (char)raw[2 + i];
+                }
+                ent.name[n] = '\0';
+                ent.name_len = n;
+                ent.ino = ino;
+                ++delivered;
+                if (cb(ctx, &ent) != 0)
+                    return delivered; /* early stop: caller saw enough */
+            }
+        }
+    }
+    return delivered;
+}
+
 /* Shared dirent scan: raw 32-byte reads, one body for the RO lookup and the
  * RW insert/remove/rename paths (A2-572 size reduction). */
 int mx_dir_step(mx_fs_t *fs, const mx_inode_t *dir, uint32_t *pos, uint8_t *raw)

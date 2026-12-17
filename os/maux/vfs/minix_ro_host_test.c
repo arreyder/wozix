@@ -315,6 +315,62 @@ static void check_readdir_root(mx_fs_t *fs)
     CHECK(r == 0, "readdir / clean EOF");
     CHECK(count >= 4 && saw_bin && saw_etc && saw_usr && saw_tmp,
           "readdir / saw bin/etc/usr/tmp (%d entries)", count);
+
+    /* A2-1388 names-only fast path: same names+inos, same order, as the
+     * per-entry mx_readdir walk -- and no inode fetch is needed to get
+     * them (the callback never calls mx_read_inode). */
+    {
+        struct { char names[64][MX_NAME_MAX + 1]; uint16_t inos[64]; int n; int stop_at; } acc;
+        extern int mx_names_collect(void *, const mx_dirent_t *);
+        int n2, same = 1, idx = 0;
+        mx_dirent_t de2;
+        uint32_t pos2 = 0;
+        memset(&acc, 0, sizeof acc);
+        acc.stop_at = -1;
+        n2 = mx_readdir_names(fs, &root, mx_names_collect, &acc);
+        while (mx_readdir(fs, &root, &pos2, &de2) == 1) {
+            if (idx >= acc.n || strcmp(acc.names[idx], de2.name) != 0 ||
+                acc.inos[idx] != de2.ino)
+                same = 0;
+            ++idx;
+        }
+        CHECK(n2 == count && acc.n == count && same && idx == count,
+              "readdir_names / == readdir names+inos in order (%d vs %d, same=%d)",
+              n2, count, same);
+        /* early stop: deliver 2 then stop */
+        {
+            struct { char names[64][MX_NAME_MAX + 1]; uint16_t inos[64]; int n; int stop_at; } acc2;
+            extern int mx_names_collect(void *, const mx_dirent_t *);
+            int n3;
+            memset(&acc2, 0, sizeof acc2);
+            acc2.stop_at = 2;
+            n3 = mx_readdir_names(fs, &root, mx_names_collect, &acc2);
+            CHECK(n3 == 2 && acc2.n == 2, "readdir_names early-stop == 2 (%d)", n3);
+        }
+        /* non-directory rejected */
+        {
+            uint16_t fino = 0;
+            mx_inode_t fin;
+            extern int mx_names_collect(void *, const mx_dirent_t *);
+            if (mx_lookup(fs, "/bin/hello", &fino, &fin) == MX_OK)
+                CHECK(mx_readdir_names(fs, &fin, mx_names_collect, &acc) == MX_ENOTDIR,
+                      "readdir_names on file -> ENOTDIR");
+        }
+    }
+}
+
+int mx_names_collect(void *vctx, const mx_dirent_t *ent)
+{
+    struct { char names[64][MX_NAME_MAX + 1]; uint16_t inos[64]; int n; int stop_at; } *acc = vctx;
+    if (acc->n < 64) {
+        size_t len = strlen(ent->name);
+        if (len > MX_NAME_MAX) len = MX_NAME_MAX;
+        memcpy(acc->names[acc->n], ent->name, len);
+        acc->names[acc->n][len] = '\0';
+        acc->inos[acc->n] = ent->ino;
+    }
+    acc->n++;
+    return (acc->stop_at >= 0 && acc->n >= acc->stop_at) ? 1 : 0;
 }
 
 static void check_lookup_edges(mx_fs_t *fs)

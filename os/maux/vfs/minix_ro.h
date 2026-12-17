@@ -120,6 +120,18 @@ int mx_lookup(mx_fs_t *fs, const char *path, uint16_t *ino_out, mx_inode_t *inod
  * 0 at EOF, < 0 on error. */
 int mx_readdir(mx_fs_t *fs, const mx_inode_t *dir, uint32_t *pos, mx_dirent_t *out);
 
+/* Names-only fast path (A2-1388): deliver every active dirent of dir to cb
+ * in ONE zone-at-a-time pass over the directory blocks. Unlike a
+ * mx_readdir + mx_read_inode-per-entry walk, this never fetches an inode
+ * and never re-maps the zone per 32-byte entry: mx_zone_at runs once per
+ * 1 KiB zone and the 32 dirents in it are scanned straight from the cache
+ * slot. Callers that need metadata (size/mtime/mode) fetch the inode for
+ * the entries they actually print -- plain `ls` names cost no inode read.
+ * cb returns non-zero to stop early (delivered count is still returned).
+ * Returns the number of entries delivered, or a negative MX_E* code. */
+typedef int (*mx_dirent_fn)(void *ctx, const mx_dirent_t *ent);
+int mx_readdir_names(mx_fs_t *fs, const mx_inode_t *dir, mx_dirent_fn cb, void *ctx);
+
 /* Read up to len bytes at offset (arbitrary alignment, cross-zone, sparse
  * zero-holes), clamping at ino->size. Returns bytes read or negative. */
 int32_t mx_read(mx_fs_t *fs, const mx_inode_t *ino, uint32_t offset, void *buf, uint32_t len);
