@@ -227,27 +227,22 @@ int main(int argc,char **argv) {
             dirty=1;
         }
         if(net_status(&st)<0 || !st.connected) break;
-        /* A2-1414: ALWAYS give the X11 client a non-blocking read.  The
-         * read attempt is what grants the frame transport's next credit
-         * window, so gating it on st.avail (a netgw status count that
-         * lags and is 0/1 on chip handles) deadlocks on the first burst:
-         * the host withholds the key frames until the guest grants
-         * credits, and the guest waits for data before it reads.  A 0
-         * return must fall through to the draw below, not continue. */
-#ifdef A2XTERM_HOST
         has_event=st.avail>=32;
-#else
-        has_event=1;
+#ifndef A2XTERM_HOST
+        /* A2-1410: the poll already said the X11 transport has data --
+         * for the stream transport (SLIP/netgw) st.avail is the netgw
+         * status count and may lag, so a ready net fd is an event by
+         * itself.  The read below is non-blocking. */
+        has_event=has_event || (st.avail && NET_IS_CHIP(net_get_conn()))
+                  || (nfd>=0 && nfd<8 && (ready & (int)MAUX_POLL_FD(nfd)));
 #endif
         if(has_event) {
             int event = x11_read_event(&c,evp,0);
             if(event<0) break;
-#ifdef A2XTERM_HOST
             if(!event) continue;
-#endif
-            if(event && evp->type==0) break;
-            if(event && evp->type==X11_EV_Expose) { first_frame=1; dirty=1; }
-            if(event && evp->type==X11_EV_KeyPress) {
+            if(evp->type==0) break;
+            if(evp->type==X11_EV_Expose) { first_frame=1; dirty=1; }
+            if(evp->type==X11_EV_KeyPress) {
                 unsigned sym=keymap[evp->detail][(evp->state&1)?1:0];
                 if(!sym) sym=keymap[evp->detail][0];
                 if(sym==0xff55 || sym==0xff56) {
