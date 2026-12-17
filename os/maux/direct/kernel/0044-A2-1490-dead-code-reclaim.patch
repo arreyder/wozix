@@ -26,8 +26,8 @@ check-dead-code.py then reports PASS (0 dead routines) once its
 trampoline fix is in; the loopseg.s docs list loses the LP_DETACH and
 LP_HBUSY entries.
 ---
- src/kernel/loopseg.s | 108 -------------------------------------------
- src/kernel/procdev.s |  99 ---------------------------------------
+ src/kernel/loopseg.s | 108 ---------------------------------------------------
+ src/kernel/procdev.s |  99 ----------------------------------------------
  2 files changed, 207 deletions(-)
 
 diff --git a/src/kernel/loopseg.s b/src/kernel/loopseg.s
@@ -164,12 +164,12 @@ index dd26123..3f56bd9 100644
  * LP_2IMGP -- LP_FILL's last step. A 2IMG container is read-
  * only.
 diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
-index 0002e40..263558e 100644
+index 0f7fcf8..5d91be6 100644
 --- a/src/kernel/procdev.s
 +++ b/src/kernel/procdev.s
-@@ -786,105 +786,6 @@ VR_OTHER
-             stz   K_NOSWITCH
-             jmp   PRC_RET_MLI_A
+@@ -801,105 +801,6 @@ VR_OTHER
+             jmp   PRC_RET_OK_A
+ :retmli     jmp   PRC_RET_MLI_A
  
 -*-- VR_SAMEVOL -- is the first component of the path at (P_PTR1)
 -*-- (length-prefixed, '/' first) the volume named by PRC_PATHBUF
@@ -273,6 +273,3 @@ index 0002e40..263558e 100644
  * -- PRC_TTYMODE -- SYS_TTYMODE, a bare trampoline (2026-10-07,
  * -- docs/TTY-TYPEAHEAD-BELL.md: the body moved out of tty7.s to
  * -- buy flat headroom, and carries the edit buffer into the raw
--- 
-2.53.0
-
