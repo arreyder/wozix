@@ -52,6 +52,7 @@ pub mod oft_tags_poll_gate;
 pub mod inetd_disconnect_relisten;
 pub mod a2prof_folded_buildvcs;
 pub mod pty_open_exclusivity;
+pub mod inetd_multisession_pty_audit;
 pub mod ramworks;
 pub mod runlevel;
 pub mod sched;
