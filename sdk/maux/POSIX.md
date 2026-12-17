@@ -35,6 +35,7 @@ compile only. The LLVM driver links with `--gc-sections`.
 | `pwd.h`/`grp.h` | `struct passwd`/`struct group`, getpwnam/getpwuid/getgrnam/getgrgid + set/get/end iteration over /etc/passwd + /etc/group (A2-705; static results) |
 | `sys/wait.h` | wait/waitpid, `WIFEXITED` & co. (Linux status layout) |
 | `sys/ioctl.h` | `struct winsize`, `TIOCGWINSZ`, `ioctl()` over `SYS_TTYGEO` |
+| `pty.h` | kernel PTYs (A2-1381): `PTY_PAIRS`, `pty_open_pair()` over `/dev/pty0..3` + `/dev/ptym0..3` |
 | `dirent.h` | opendir/readdir/closedir/rewinddir (incl. synthetic `/`, `/dev`, `/mnt`); `d_type` DT_DIR/DT_REG/DT_CHR/DT_BLK |
 | `fnmatch.h` | `fnmatch()` (iterative, no recursion) |
 | `libgen.h` | `basename()`, `dirname()` |

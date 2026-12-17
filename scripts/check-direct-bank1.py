@@ -396,7 +396,7 @@ irq:    pha
                                 ; above; see build_harness)
         cmp #$D0
         bcc @restore
-        cmp #$D6                ; A2-1090: the island runs to ~$D5xx
+        cmp #ISL_HI             ; island hi bound (A2-1381: derived)
         bcs @restore
         inc INSIDE
         lda BANKAT
@@ -490,7 +490,7 @@ irq:    pha
 '''
 
 
-def build_harness(tmp, bank1, copyin, page1, isl_labels):
+def build_harness(tmp, bank1, copyin, page1, isl_labels, isl_hi):
     def path(n):
         return os.path.join(tmp, n)
     open(path('bank1'), 'wb').write(bank1)
@@ -522,6 +522,7 @@ def build_harness(tmp, bank1, copyin, page1, isl_labels):
          'POOL_ADDBANK_X = $%04X' % isl_labels['b1_pool_addbank'],
          'POOL_RELEASE_X = $%04X' % isl_labels['b1_pool_release'],
          'POOL_SYSCALL_X = $%04X' % isl_labels['b1_pool_syscall'],
+         'ISL_HI = $%02X' % isl_hi,
          'BANK1 = $%04X' % BANK1, 'BANK2 = $%04X' % BANK2,
          'PAGE1_LEN = %d' % len(page1)]
     open(path('h.s'), 'w').write('\n'.join(src) + '\n' + HARNESS)
@@ -556,7 +557,8 @@ def main():
     isl_labels = dict((m[2], int(m[1], 16)) for m in re.finditer(
         r'al ([0-9A-F]+) \.(\w+)', open(os.path.join(OBJ, 'bank1.lbl')).read()))
     with tempfile.TemporaryDirectory() as tmp:
-        path, labels = build_harness(tmp, bank1, copyin, page1, isl_labels)
+        path, labels = build_harness(tmp, bank1, copyin, page1, isl_labels,
+                                     ((0xD000 + len(bank1)) >> 8) + 1)
 
         def args_for(irq_at=None, trace=False):
             args = [emu, '--lc-ram',
@@ -653,8 +655,11 @@ def main():
         tr = subprocess.run(args_for(trace=True), capture_output=True, text=True,
                             timeout=120).stdout
         cyc = []
-        for m in re.finditer(r'(?m)^\s*(\d+)\s+\$D[0-5][0-9A-F]{2}\s+.*P=([0-9A-F]{2})\b', tr):
-            if not (int(m.group(2), 16) & 4):   # I=0 (P is hex): an injection can land
+        isl_end = 0xD000 + len(bank1)
+        for m in re.finditer(r'(?m)^\s*(\d+)\s+\$(D[0-9A-F]{3})\s+.*P=([0-9A-F]{2})\b', tr):
+            if int(m.group(2), 16) >= isl_end:
+                continue
+            if not (int(m.group(3), 16) & 4):   # I=0 (P is hex): an injection can land
                 cyc.append(int(m.group(1)))
         lo = min(cyc) if cyc else total - 1200
         hi = max(cyc) if cyc else total - 100

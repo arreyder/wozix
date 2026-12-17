@@ -74,7 +74,7 @@ def parse_listing(text):
             continue
         src = cols[7]
         if re.search(r'\bB1_(DUP2_SET|DUP2|FDSTAT|PSTAT|SIGNAL|SIGPEND'
-                     r'|POOL_INIT|SIG_TST|SIG_ZRO|SIG_INH|SIG_DSP)\b', src):
+                     r'|POOL_INIT|SIG_TST|SIG_ZRO|SIG_INH|SIG_DSP|PTY_OPEN|PTY_WRMS|PTY_SYNC)\b', src):
             refs.append((cols[2].strip(), src.strip()))
     return syms, refs
 
@@ -94,7 +94,9 @@ VECTORS = [('B1_DUP2_SET', 'b1_dup2_set'), ('B1_DUP2', 'b1_dup2'),
            ('B1_SIGNAL', 'b1_signal'), ('B1_SIGPEND', 'b1_sigpend'),
            ('B1_POOL_INIT', 'b1_pool_init'), ('B1_SIG_TST', 'b1_sig_tst'),
            ('B1_SIG_ZRO', 'b1_sig_zro'), ('B1_SIG_INH', 'b1_sig_inh'),
-           ('B1_SIG_DSP', 'b1_sig_dsp')]
+           ('B1_SIG_DSP', 'b1_sig_dsp'),
+           ('B1_PTY_OPEN', 'b1_pty_open'), ('B1_PTY_WRMS', 'b1_pty_wrms'),
+           ('B1_PTY_SYNC', 'b1_pty_sync')]
 
 
 def check_vectors(isl, labels, syms):
@@ -116,7 +118,8 @@ def check_callers(refs):
     for where, src in refs:
         if not (where.endswith('kdisp.s') or where.endswith('procfile2.s')
                 or where.endswith('procpool.s') or where.endswith('procsig.s')
-                or where.endswith('procsig2.s') or where.endswith('direct.equ')):
+                or where.endswith('procsig2.s') or where.endswith('direct.equ')
+                or where.endswith('procdev.s')):
             raise Bad('island referenced from %s: %s' % (where, src[:60]))
 
 

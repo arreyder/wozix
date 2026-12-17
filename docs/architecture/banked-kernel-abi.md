@@ -17,7 +17,7 @@ bank claim against this table:
 
 | Apple hardware | Softswitch | RDLCBNK2 ($C011) bit 7 | Kernel symbol | Direct-build contents |
 |---|---|---|---|---|
-| **Bank 1** | $C08B (read RAM + write enable) | 0 | `LCBANK2_RAM` | `B1_CALL` island $D000-$D524 (1,317 B loaded, A2-1085/1090); 2,779 B free |
+| **Bank 1** | $C08B (read RAM + write enable) | 0 | `LCBANK2_RAM` | `B1_CALL` island $D000-$D842 (2,115 B loaded, A2-1085/1090; PTY open/write/sync A2-1381 at vectors $D021/$D024/$D027); 1,976 B free |
 | **Bank 2** | $C083 (read RAM + write enable) | 1 | `LCBANK1_RAM` | LSEG2 $D000-$D3FF, KSEG $D400-$DFFF |
 
 $C082 selects ROM, write-protected, bank 2. The A2-1077 bank-bit probe

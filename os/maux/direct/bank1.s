@@ -48,16 +48,21 @@ b1_vec:
         jmp     b1_sig_zro             ; $D018 = B1_SIG_ZRO
         jmp     b1_sig_inh             ; $D01B = B1_SIG_INH
         jmp     b1_sig_dsp             ; $D01E = B1_SIG_DSP
+        jmp     b1_pty_open            ; $D021 = B1_PTY_OPEN (A2-1381)
+        jmp     b1_pty_wrms            ; $D024 = B1_PTY_WRMS (A2-1381)
+        jmp     b1_pty_sync            ; $D027 = B1_PTY_SYNC (A2-1381)
 
         .segment "CODE"
         .export b1_dup2_set, b1_dup2, b1_fdstat
         .export b1_pstat, b1_signal, b1_sigpend, b1_pool_init
         .export b1_sig_tst, b1_sig_zro, b1_sig_inh, b1_sig_dsp
         .export b1_pool_addbank, b1_pool_release, b1_pool_syscall
+        .export b1_pty_open, b1_pty_wrms, b1_pty_sync
 
         .include "bank1_pool.inc"
         .include "bank1_sig.inc"
         .include "bank1_pstat.inc"
+        .include "bank1_pty.inc"
 
 ; PRC_DUP2_SET -- point one fd slot at an already-open object.
 ; IN: K_P_PID / K_P_FD = the destination, K_P_OBJ = the OFT object.
@@ -120,6 +125,21 @@ b1_fdstat:
         cmp     #K_FD_DEV_BASE
         bcs     @dev                   ;device: raw table byte
         tax
+        ; A2-1381: a PTY slot answers its FD_PTY* device byte, not
+        ; its OFT tag -- the high bit IS the isatty answer.
+        lda     K_OFT_TYPE,x
+        cmp     #K_OFT_PTYM
+        beq     @ptym
+        cmp     #K_OFT_PTYS
+        beq     @ptys
         lda     K_OFT_TYPE,x           ;OFT slot: its type tag
+        bra     @dev
+@ptym:  lda     K_OFT_PIPE,x
+        clc
+        adc     #K_FD_PTYM0
+        bra     @dev
+@ptys:  lda     K_OFT_PIPE,x
+        clc
+        adc     #K_FD_PTYS0
 @dev:   jsr     K_PRC_RET_OK_A
 @fail:  rts

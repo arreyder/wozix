@@ -13,6 +13,11 @@ struct winsize {
 };
 
 #define TIOCGWINSZ 0x5413
+/* A2-1381: named for Step 2 (a SYS_TTYSETGEO kernel call). Step 1's
+ * kernel stores 80x24 per PTY pair and ioctl(TIOCSWINSZ) refuses
+ * ENOTTY; the constant exists so Step 2 callers stop needing a
+ * private define. */
+#define TIOCSWINSZ 0x5414
 
 int ioctl(int fd, unsigned long req, ...);
 #endif
