@@ -19693,3 +19693,229 @@ fn mutate_cbg(c: &CbgCase, g: &mut Source) -> CbgCase {
 pub fn cbg_gen() -> impl ephyra::Gen<Value = CbgCase> {
     gen_cbg.with_shrink(shrink_cbg).with_mutate(mutate_cbg).boxed()
 }
+
+// ---- a2xterm_sgr_lc_overlay slice (A2-1491, ROCK-92) ----
+
+/// Upper bound on inputs per `AslCase` (witness bundle needs ~52).
+pub const ASL_MAX_INPUTS: usize = 64;
+
+/// Raw CSI payloads by index for kind 1 (shared driver/model table;
+/// `\e` is ESC).
+pub const ASL_RAW: [&str; 10] = [
+    "\\e[1;;32mA",
+    "\\e[999mA",
+    "\\e[;mA",
+    "\\e[1;2;3;4;31;44;1;32;35mA",
+    "\\e[mA",
+    "\\e[38;5;196mA",
+    "\\e[01mA",
+    "\\e[1xA",
+    "\\e[31mAB",
+    "\\e[7;27mA",
+];
+
+/// Alloc-source variants by index for kind 2 (shared driver/model table).
+pub const ASL_ALLOC_TEXT: [&str; 4] = [
+    "",
+    "p = malloc(n);\n",
+    "/* malloc( is only mentioned */\n",
+    "q = strdup(s); r = calloc(1, 2);\n",
+];
+
+/// One a2xterm_sgr_lc_overlay scenario:
+///   kind 0 (SGR feed): `p0` = code count, `p1..p4` = codes,
+///   `p5` = suffix (0 none, 1 ESC[m+B, 2 ESC[0m+B, 3 ESC[p6m+B);
+///   kind 1 (malformed CSI): `p0` = index into `ASL_RAW`;
+///   kind 2 (heap wrap): `p0` = heap_start, `p1` = stack,
+///   `p2` = index into `ASL_ALLOC_TEXT`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AslInput {
+    pub kind: u8,
+    pub p0: u32,
+    pub p1: u32,
+    pub p2: u32,
+    pub p3: u32,
+    pub p4: u32,
+    pub p5: u32,
+    pub p6: u32,
+    pub p7: u32,
+}
+
+impl AslInput {
+    fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32, p4: u32, p5: u32, p6: u32, p7: u32) -> AslInput {
+        AslInput { kind, p0, p1, p2, p3, p4, p5, p6, p7 }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AslCase {
+    pub inputs: Vec<AslInput>,
+}
+
+impl AslCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= ASL_MAX_INPUTS
+            && self.inputs.iter().all(|i| match i.kind {
+                0 => i.p0 <= 4 && i.p5 <= 3
+                    && [i.p1, i.p2, i.p3, i.p4, i.p6].iter().all(|v| *v <= 255) && i.p7 == 0,
+                1 => i.p0 <= 9 && i.p1 == 0 && i.p2 == 0 && i.p3 == 0 && i.p4 == 0 && i.p5 == 0 && i.p6 == 0 && i.p7 == 0,
+                2 => i.p0 <= 0xFFFF && i.p1 <= 0xFFFF && i.p2 <= 3
+                    && i.p3 == 0 && i.p4 == 0 && i.p5 == 0 && i.p6 == 0 && i.p7 == 0,
+                _ => false,
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64
+            + self.inputs.iter().map(|i| {
+                (i.kind as u64) + i.p0 as u64 + i.p1 as u64 + i.p2 as u64 + i.p3 as u64
+                    + i.p4 as u64 + i.p5 as u64 + i.p6 as u64 + i.p7 as u64
+            }).sum::<u64>()
+    }
+}
+
+/// One tripwire per `a2xterm_sgr_lc_overlay::ASL_MUTATIONS` family.
+pub fn asl_witness_inputs() -> Vec<AslInput> {
+    let mut v: Vec<AslInput> = Vec::new();
+    for (n, codes, suf, extra) in [
+        (0u32, [0u32, 0, 0, 0], 0u32, 0u32),
+        (1, [32, 0, 0, 0], 0, 0),
+        (1, [47, 0, 0, 0], 0, 0),
+        (1, [1, 0, 0, 0], 0, 0),
+        (1, [7, 0, 0, 0], 0, 0),
+        (3, [1, 32, 44, 0], 0, 0),
+        (3, [1, 32, 22, 0], 0, 0),
+        (2, [35, 46, 39, 0], 0, 0),
+        (2, [35, 46, 41, 49], 0, 0),
+        (2, [38, 99, 0, 0], 0, 0),
+        (1, [37, 0, 0, 0], 1, 0),
+        (1, [31, 0, 0, 0], 2, 0),
+        (2, [1, 31, 0, 0], 3, 27),
+        (2, [1, 31, 0, 0], 3, 7),
+        (1, [30, 0, 0, 0], 3, 49),
+        (1, [40, 0, 0, 0], 3, 39),
+    ] {
+        v.push(AslInput::new(0, n, codes[0], codes[1], codes[2], codes[3], suf, extra, 0));
+    }
+    for idx in 0..=9u32 {
+        v.push(AslInput::new(1, idx, 0, 0, 0, 0, 0, 0, 0));
+    }
+    // Heap wrap: clean room, exact boundary, wrapped inert, wrapped
+    // allocating, comment-only alloc mention.
+    for (hs, st, at) in [
+        (0xB171u32, 0xBF00u32, 0u32), (0xB700, 0xBF00, 0), (0xBC8C, 0xBF00, 0),
+        (0xBC8C, 0xBF00, 1), (0xBC8C, 0xBF00, 2), (0xBC8C, 0xBF00, 3),
+        (0xB800, 0xBF00, 3), (0x0000, 0xBF00, 1),
+    ] {
+        v.push(AslInput::new(2, hs, st, at, 0, 0, 0, 0, 0));
+    }
+    v
+}
+
+pub const ASL_SGR_CODES: [u32; 18] = [0, 1, 7, 22, 27, 30, 31, 32, 37, 39, 40, 41, 47, 49, 90, 38, 5, 99];
+
+fn asl_input(g: &mut Source) -> AslInput {
+    match g.int(0u32..3) {
+        0 => {
+            let n = g.int(0u32..5);
+            let suf = g.int(0u32..4);
+            let c1 = *g.pick(&ASL_SGR_CODES);
+            let c2 = *g.pick(&ASL_SGR_CODES);
+            let c3 = *g.pick(&ASL_SGR_CODES);
+            let c4 = *g.pick(&ASL_SGR_CODES);
+            let c5 = *g.pick(&ASL_SGR_CODES);
+            AslInput::new(0, n, c1, c2, c3, c4, suf, c5, 0)
+        }
+        1 => AslInput::new(1, g.int(0u32..10), 0, 0, 0, 0, 0, 0, 0),
+        _ => AslInput::new(
+            2, g.int(0u32..0x10000), g.int(0u32..0x10000), g.int(0u32..4), 0, 0, 0, 0, 0,
+        ),
+    }
+}
+
+fn gen_asl(g: &mut Source) -> AslCase {
+    let mut inputs: Vec<AslInput> = Vec::new();
+    match g.int(0u32..5) {
+        0 => inputs = asl_witness_inputs(),
+        1 => {
+            for idx in 0..=9u32 {
+                inputs.push(AslInput::new(1, idx, 0, 0, 0, 0, 0, 0, 0));
+            }
+        }
+        2 => {
+            let n = g.int(2usize..=ASL_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(asl_input(g));
+            }
+        }
+        3 => {
+            inputs = vec![asl_input(g), asl_input(g)];
+        }
+        _ => {
+            let n = g.int(1usize..=ASL_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(asl_input(g));
+            }
+        }
+    }
+    inputs.truncate(ASL_MAX_INPUTS);
+    AslCase { inputs }
+}
+
+fn shrink_asl(c: &AslCase, visitor: &mut dyn FnMut(AslCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: AslCase, visitor: &mut dyn FnMut(AslCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(AslCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        for field in 0..4usize {
+            let old = match field {
+                0 => c.inputs[i].p0,
+                1 => c.inputs[i].p1,
+                2 => c.inputs[i].p2,
+                _ => c.inputs[i].p3,
+            };
+            if old == 0 {
+                continue;
+            }
+            let mut cand = c.clone();
+            match field {
+                0 => cand.inputs[i].p0 = 0,
+                1 => cand.inputs[i].p1 = 0,
+                2 => cand.inputs[i].p2 = 0,
+                _ => cand.inputs[i].p3 = 0,
+            }
+            if !cand.in_support() {
+                continue;
+            }
+            try_visit(cand, visitor)?;
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_asl(c: &AslCase, g: &mut Source) -> AslCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = asl_input(g);
+    } else if m.inputs.len() < ASL_MAX_INPUTS {
+        m.inputs.push(asl_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the a2xterm_sgr_lc_overlay slice, shrinker/mutator attached.
+pub fn asl_gen() -> impl ephyra::Gen<Value = AslCase> {
+    gen_asl.with_shrink(shrink_asl).with_mutate(mutate_asl).boxed()
+}

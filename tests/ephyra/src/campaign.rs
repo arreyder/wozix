@@ -73,6 +73,7 @@ use crate::case::{
     CrtCase, crt_gen,
     LscCase, lsc_gen,
     CbgCase, cbg_gen,
+    AslCase, asl_gen,
     LhiCase, LhiInput, lhi_gen,
     CdfCase, cdf_gen,
     MrrCase, mrr_gen,
@@ -1996,6 +1997,7 @@ find_arms! {
     "crtblank_screensaver" => crt_gen(), CrtCase, crate::crtblank_screensaver::run_crt_clean;
     "lsslot_cleanroom_sigs" => lsc_gen(), LscCase, crate::lsslot_cleanroom_sigs::run_lsc_clean;
     "crtblank_color_gate" => cbg_gen(), CbgCase, crate::crtblank_color_gate::run_cbg_clean;
+    "a2xterm_sgr_lc_overlay" => asl_gen(), AslCase, crate::a2xterm_sgr_lc_overlay::run_asl_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4754,7 +4756,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 91] = [
+const SLICES: [(&str, SliceFn); 92] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4846,6 +4848,7 @@ const SLICES: [(&str, SliceFn); 91] = [
     ("crtblank_screensaver", run_crt_slice),
     ("lsslot_cleanroom_sigs", run_lsc_slice),
     ("crtblank_color_gate", run_cbg_slice),
+    ("a2xterm_sgr_lc_overlay", run_asl_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -7652,6 +7655,69 @@ fn run_cbg_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("crtblank_color_gate", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_asl_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<AslCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_a2xterm_sgr_lc_overlay", seed, budget), asl_gen(), |case: AslCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind {
+                    0 => "sgr_feed".into(),
+                    1 => "malformed_csi".into(),
+                    _ => "heap_wrap_guard".into(),
+                });
+                if inp.kind == 0 && (inp.p5 == 1 || inp.p5 == 2) {
+                    a.coverage.insert("sgr_reset_suffix".into());
+                }
+                if inp.kind == 2 && inp.p2 == 1 {
+                    a.coverage.insert("wrapped_allocating".into());
+                }
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::a2xterm_sgr_lc_overlay::run_asl_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::a2xterm_sgr_lc_overlay::asl_witness_case());
+    let modes = crate::a2xterm_sgr_lc_overlay::ASL_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::a2xterm_sgr_lc_overlay::run_asl(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::a2xterm_sgr_lc_overlay::run_asl(c, crate::a2xterm_sgr_lc_overlay::AslMut::Clean),
+            crate::a2xterm_sgr_lc_overlay::run_asl(c, crate::a2xterm_sgr_lc_overlay::AslMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("a2xterm_sgr_lc_overlay", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 fn run_pt_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
