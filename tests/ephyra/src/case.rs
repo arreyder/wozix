@@ -15207,3 +15207,200 @@ fn mutate_cdf(c: &CdfCase, g: &mut Source) -> CdfCase {
 pub fn cdf_gen() -> impl ephyra::Gen<Value = CdfCase> {
     gen_cdf.with_shrink(shrink_cdf).with_mutate(mutate_cdf).boxed()
 }
+
+// ---- lsslot_hw_ids slice (A2-1375) ----
+
+/// Upper bound on inputs per `LhiCase`.
+pub const LHI_MAX_INPUTS: usize = 8;
+
+/// One A2-1373 lsslot case. `kind` selects the sub-contract and the four
+/// payload bytes carry that contract's inputs:
+///   0 cogs: a = sample count (0..=8), b = VERSION, c = STATUS, d = flags
+///           (1 a bad first ID, 2 a VERSION that moves, 4 STATUS $FF at 0,
+///           8 a stray ID at the middle, 16 NULL sample pointers, 32 a
+///           stray ID at the end)
+///   1 page: a = page seed, b = feature (0 raw, 1 "A2Pico", 2 "A2retro",
+///           3 "A2Pic", 4 CRC $B67E solved, 5 the bench softSP page,
+///           6 "a2pico", 7 a flipped tag byte, 8 a flipped CRC page, 9 an
+///           overlapping "SoftSSoftSP" page), c = tag offset, d = delta
+///   2 aux:  a = SYS_KSTAT banks_total
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LhiInput {
+    pub kind: u8,
+    pub a: u8,
+    pub b: u8,
+    pub c: u8,
+    pub d: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LhiCase {
+    pub inputs: Vec<LhiInput>,
+}
+
+impl LhiCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= LHI_MAX_INPUTS
+            && self.inputs.iter().all(|i| match i.kind {
+                0 => i.a <= 8,
+                1 => i.b <= 9,
+                2 => true,
+                _ => false,
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 5
+    }
+}
+
+fn lhi_cogs_input(g: &mut Source) -> LhiInput {
+    LhiInput {
+        kind: 0,
+        a: g.int(0u8..=8),
+        b: *g.pick(&[0u8, 1, 4, 0x7F, 0xA2, 0xFF]),
+        c: *g.pick(&[0u8, 0x00, 0x50, 0x7F, 0xFF]),
+        d: g.int(0u8..=63),
+    }
+}
+
+fn lhi_page_input(g: &mut Source) -> LhiInput {
+    LhiInput {
+        kind: 1,
+        a: g.int(0u8..=255),
+        b: g.int(0u8..=9),
+        c: *g.pick(&[0u8, 8, 0x20, 0x40, 0xF0, 0xF8, 249, 250]),
+        d: *g.pick(&[0u8, 1, 0x55, 0xA5, 0xFF]),
+    }
+}
+
+fn lhi_aux_input(g: &mut Source) -> LhiInput {
+    LhiInput {
+        kind: 2,
+        a: *g.pick(&[0u8, 1, 2, 3, 4, 8, 16, 63, 64, 65, 128, 255]),
+        b: 0,
+        c: 0,
+        d: 0,
+    }
+}
+
+fn lhi_input(g: &mut Source) -> LhiInput {
+    match g.int(0u32..3) {
+        0 => lhi_cogs_input(g),
+        1 => lhi_page_input(g),
+        _ => lhi_aux_input(g),
+    }
+}
+
+fn gen_lhi(g: &mut Source) -> LhiCase {
+    let mut inputs: Vec<LhiInput> = Vec::new();
+    match g.int(0u32..8) {
+        0 => {
+            // The CoGS decision corners: the one accepting card, then every
+            // single-sample or bus-stuck rejection the A2-1373 host test
+            // names.
+            for (a, b, c, d) in [
+                (8u8, 4u8, 0x50u8, 0u8),
+                (8, 4, 0x50, 1),
+                (8, 4, 0x50, 2),
+                (8, 4, 0x50, 4),
+                (8, 4, 0x50, 8),
+                (8, 4, 0x50, 16),
+                (8, 4, 0x50, 32),
+                (8, 0x00, 0x50, 0),
+                (8, 0xFF, 0x50, 0),
+                (8, 0xA2, 0x50, 0),
+                (8, 4, 0xFF, 0),
+                (8, 0xA2, 0xA2, 0),
+                (0, 4, 0x50, 0),
+                (1, 4, 0x50, 0),
+            ] {
+                inputs.push(LhiInput { kind: 0, a, b, c, d });
+            }
+        }
+        1 => {
+            // The page's second way in: every tag feature at the start, the
+            // middle and both ends of the page.
+            for b in 1u8..=3 {
+                for c in [0u8, 0x40, 249, 250] {
+                    inputs.push(LhiInput { kind: 1, a: 0x11, b, c, d: 0 });
+                }
+            }
+        }
+        2 => {
+            // The CRC way in: a solved page, one bit off it, and the bench
+            // softSP page (which is not an A2Pico2).
+            for (b, d) in [(4u8, 0u8), (4, 0x01), (4, 0xFF), (5, 0), (8, 0), (8, 0x80)] {
+                inputs.push(LhiInput { kind: 1, a: 0x5A, b, c: 0x40, d });
+            }
+        }
+        3 => {
+            // The SoftSP overlap scan and the case-sensitive tag near miss.
+            for (b, c, d) in [
+                (9u8, 8u8, 0u8),
+                (9, 0x40, 0),
+                (9, 0xF0, 0),
+                (5, 0, 0),
+                (6, 0x40, 0),
+                (7, 0x40, 0),
+                (7, 0x40, 1),
+                (0, 0, 0),
+            ] {
+                inputs.push(LhiInput { kind: 1, a: 0x33, b, c, d });
+            }
+        }
+        4 => {
+            // The aux table: 0/1/8/64 banks and the two boundaries.
+            for a in [0u8, 1, 2, 4, 8, 16, 63, 64, 65, 255] {
+                inputs.push(LhiInput { kind: 2, a, b: 0, c: 0, d: 0 });
+            }
+        }
+        5 => {
+            let n = g.int(2usize..=LHI_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(lhi_input(g));
+            }
+        }
+        _ => {
+            inputs.push(lhi_input(g));
+        }
+    }
+    inputs.truncate(LHI_MAX_INPUTS);
+    LhiCase { inputs }
+}
+
+fn shrink_lhi(c: &LhiCase, visitor: &mut dyn FnMut(LhiCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: LhiCase,
+                     visitor: &mut dyn FnMut(LhiCase) -> ControlFlow<()>|
+     -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(LhiCase { inputs }, visitor)?;
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_lhi(c: &LhiCase, g: &mut Source) -> LhiCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = lhi_input(g);
+    } else if m.inputs.len() < LHI_MAX_INPUTS {
+        m.inputs.push(lhi_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the lsslot_hw_ids slice, shrinker/mutator attached.
+pub fn lhi_gen() -> impl ephyra::Gen<Value = LhiCase> {
+    gen_lhi.with_shrink(shrink_lhi).with_mutate(mutate_lhi).boxed()
+}

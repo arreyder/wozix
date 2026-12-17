@@ -1,4 +1,4 @@
-//! A2-1100: campaign manifest smoke — bounded 2-seed run over all 71
+//! A2-1100: campaign manifest smoke — bounded 2-seed run over all 72
 //! slices must emit a HOST/model manifest with per-slice counts,
 //! coverage classes, mutation-kill and 2x replay status. The full
 //! bounded discovery run (>=150 cases/slice) is the `campaign`
@@ -22,11 +22,11 @@ fn campaign_smoke_manifest_shape() {
     assert!(!m.replay_commands.is_empty());
     assert_eq!(m.ephyra_rev, "d39a4cfd46596fa921cd5526084b44ca78187368");
     assert!(m.seeds.len() >= 2);
-    assert_eq!(m.slices.len(), 71, "all 71 ROCK slices must be present");
+    assert_eq!(m.slices.len(), 72, "all 72 ROCK slices must be present");
     let names: Vec<&str> = m.slices.iter().map(|s| s.slice.as_str()).collect();
     assert_eq!(
         names,
-        ["copy", "bank1", "b1c", "kstat", "diff", "proc", "vfs", "net", "ssc", "ramworks", "runlevel", "kstat_mask", "doas", "zx02", "pkg", "perf", "sched", "comp", "nfscp_xdr", "msh_redir", "prodoscp_fatcp", "nfscp", "chime_ay", "a2minix_populate", "bc_zpage", "a2minix_diff", "waitcore_childcount", "httpd_guestbook", "dirty_mount_fsck", "fd_bitmap", "dirty_cycle", "a2boot_select", "svc_inetd_auto", "getty_service_irq", "a2xterm_cr_font", "lsslot_via_probe", "ping_telnet_guard", "ed_dirty_write", "getty_ssc_irq", "tmpfs_dispatch_ops", "telnet_iac_codec", "inetd_conf_parse", "cb_pool_geom", "rc_conf_parse", "httpd_core_parse", "telnet_iac_proto", "pwdb_pwhash", "spflash_core", "inetd_telnet_text", "bye_unit_handoff", "idle_t1_rearm", "a2bench_boot", "bye_root_handoff", "ssc_hold_tx_dirty", "a2benchctl_wire", "a2boot_auto_select", "ksock_udp_reply", "ksock_udp_mailbox", "a2boot_c010_uname", "msh_line_edit", "userdb_core", "spflash_direct_root", "a2bench_by_handoff", "a2boot_c010_release", "bye_unit_chainboot", "spflash_kernel_root", "cogsbench_math_framing", "cogsctl_framing", "cogs_timesync_rtc", "a2hud_progress", "cogs_drv_fifo"]
+        ["copy", "bank1", "b1c", "kstat", "diff", "proc", "vfs", "net", "ssc", "ramworks", "runlevel", "kstat_mask", "doas", "zx02", "pkg", "perf", "sched", "comp", "nfscp_xdr", "msh_redir", "prodoscp_fatcp", "nfscp", "chime_ay", "a2minix_populate", "bc_zpage", "a2minix_diff", "waitcore_childcount", "httpd_guestbook", "dirty_mount_fsck", "fd_bitmap", "dirty_cycle", "a2boot_select", "svc_inetd_auto", "getty_service_irq", "a2xterm_cr_font", "lsslot_via_probe", "ping_telnet_guard", "ed_dirty_write", "getty_ssc_irq", "tmpfs_dispatch_ops", "telnet_iac_codec", "inetd_conf_parse", "cb_pool_geom", "rc_conf_parse", "httpd_core_parse", "telnet_iac_proto", "pwdb_pwhash", "spflash_core", "inetd_telnet_text", "bye_unit_handoff", "idle_t1_rearm", "a2bench_boot", "bye_root_handoff", "ssc_hold_tx_dirty", "a2benchctl_wire", "a2boot_auto_select", "ksock_udp_reply", "ksock_udp_mailbox", "a2boot_c010_uname", "msh_line_edit", "userdb_core", "spflash_direct_root", "a2bench_by_handoff", "a2boot_c010_release", "bye_unit_chainboot", "spflash_kernel_root", "cogsbench_math_framing", "cogsctl_framing", "cogs_timesync_rtc", "a2hud_progress", "cogs_drv_fifo", "lsslot_hw_ids"]
     );
     for s in &m.slices {
         assert_eq!(s.cases_run, 4, "{}: 2 seeds x 2 cases", s.slice);
@@ -38,7 +38,7 @@ fn campaign_smoke_manifest_shape() {
     let text = serde_json::to_string(&m).expect("manifest serializes");
     let back: serde_json::Value = serde_json::from_str(&text).expect("manifest parses");
     assert_eq!(back["evidence_tier"], "HOST/model+guest-PC");
-    assert_eq!(back["slices"].as_array().map(|a| a.len()), Some(71));
+    assert_eq!(back["slices"].as_array().map(|a| a.len()), Some(72));
     assert!(back["guest_pcs_distinct"].as_u64().unwrap_or(0) > 0);
     assert!(back["guest_comparison"].is_object(), "comparison recorded");
 }

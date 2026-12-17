@@ -51,7 +51,7 @@ CARGO_BUILD_JOBS=6 cargo run -- perfreplay <perfcase.json> [--mutate] # two iden
 CARGO_BUILD_JOBS=6 cargo run -- tinycase <tinycase.json> [--mutate]  # #6 tinyfmt {"v":i32,"h":u16} (A2-1100)
 CARGO_BUILD_JOBS=6 cargo run -- tinyreplay <tinycase.json> [--mutate] # two identical tinyfmt runs or exit 1
 CARGO_BUILD_JOBS=6 cargo run -- campaign [--cases 150] [--smoke] [--seeds 0xA21100,0xA21101] [--out PATH]
-    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 71 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276), rc_conf_parse (A2-1278), httpd_core_parse (A2-1280), telnet_iac_proto (A2-1283), pwdb_pwhash (A2-1285), spflash_core (A2-1300), inetd_telnet_text (A2-1302), bye_unit_handoff (A2-1306), idle_t1_rearm (A2-1309), a2bench_boot (A2-1305), bye_root_handoff (A2-1313), ssc_hold_tx_dirty (A2-1316), a2benchctl_wire (A2-1310), a2boot_auto_select (A2-1325), ksock_udp_reply (A2-1323), ksock_udp_mailbox (A2-1327), a2boot_c010_uname (A2-1331), msh_line_edit (A2-1332), userdb_core (A2-1339), spflash_direct_root (A2-1344), a2bench_by_handoff (A2-1345), a2boot_c010_release (A2-1347), bye_unit_chainboot (A2-1352), spflash_kernel_root (A2-1359), cogsbench_math_framing (A2-1364), cogsctl_framing (A2-1363), cogs_timesync_rtc (A2-1367), a2hud_progress (A2-1369), cogs_drv_fifo (A2-1371)
+    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 72 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276), rc_conf_parse (A2-1278), httpd_core_parse (A2-1280), telnet_iac_proto (A2-1283), pwdb_pwhash (A2-1285), spflash_core (A2-1300), inetd_telnet_text (A2-1302), bye_unit_handoff (A2-1306), idle_t1_rearm (A2-1309), a2bench_boot (A2-1305), bye_root_handoff (A2-1313), ssc_hold_tx_dirty (A2-1316), a2benchctl_wire (A2-1310), a2boot_auto_select (A2-1325), ksock_udp_reply (A2-1323), ksock_udp_mailbox (A2-1327), a2boot_c010_uname (A2-1331), msh_line_edit (A2-1332), userdb_core (A2-1339), spflash_direct_root (A2-1344), a2bench_by_handoff (A2-1345), a2boot_c010_release (A2-1347), bye_unit_chainboot (A2-1352), spflash_kernel_root (A2-1359), cogsbench_math_framing (A2-1364), cogsctl_framing (A2-1363), cogs_timesync_rtc (A2-1367), a2hud_progress (A2-1369), cogs_drv_fifo (A2-1371), lsslot_hw_ids (A2-1375)
 CARGO_BUILD_JOBS=6 cargo run -- guestcov [--slice copy|bank1] [--cases 24] [--out PATH]  # A2-1135 generator comparison
 tests/ephyra/scripts/run-campaign.sh [--cases 150] [--out PATH]  # same, under the 4 GiB cap
 ```
@@ -1468,6 +1468,39 @@ untouched. Run it under `ulimit -v 4194304`.
   `ResyncDeadAccept`, `PingExpectC0`, `BadopAccepts5`,
   `AbsentIgnored`, `TruncMissed`, `StatusAlwaysReady`).
 
+## A2-1375 slice (`lsslot_hw_ids`)
+
+- **`lsslot_hw_ids` (`src/lsslot_hw_ids.rs`, ROCK-77)**: the A2-1373
+  `/bin/lsslot` read-only hardware identification invariants. The
+  **A2CoGS** presence test is `cogs.drv`'s -- ID `$A2` at `+5`, VERSION at
+  `+6`, STATUS at `+1`, eight samples, a VERSION that stays put, and a
+  VERSION/STATUS that are not the floating-bus values -- and the probe's
+  bus discipline is read from the production text: exactly the 21
+  `$C080 + slot*16 + {1,5,6}` arms, each an absolute single-cycle `lda`
+  through `php`/`plp`, never DATA (`+0`, a FIFO whose read pops a byte),
+  never CONTROL (`+4`), and no store cycle anywhere. The **A2Pico2** is a
+  SmartPort ROM page whose CRC-16/CCITT-FALSE is `$B67E` (solved with the
+  same deterministic last-two-bytes search the A2-1373 host test uses) or
+  one carrying an `A2Pico`/`A2retro` tag at any offset, case-sensitive and
+  whole-tag; the bench softSP page is a different card and a near miss is
+  not it. The **aux RAM** summary is `SYS_KSTAT` `banks_total` x 64 KiB --
+  0 unknown, 1 stock, 2..63 expanded, 64+ `RamWorks-compatible` -- never a
+  `$C073` probe, and the aux line's emit sequence is pinned as source text.
+  The harness host-compiles the pinned `lsslot_core.h` verbatim
+  (`$A2_LHI_TREE`, sibling `a2-1373` default; header sha256 `b4e2f270...`
+  pinned) against deterministic sample arrays and xorshift32 ROM pages; the
+  independent Rust model re-implements the decision, the tags, the
+  overlapping SoftSP scan and a bitwise CRC-16. Checks are `cogs`/`page`/
+  `aux`/`probe`/`format`/`pin`/`replay`; twenty-six mutations kill
+  (`CogsIgnoresId`, `CogsAcceptsFfStatus`, `CogsAcceptsZeroVersion`,
+  `CogsAcceptsIdVersion`, `CogsVersionMoves`, `CogsOneSampleOk`,
+  `CogsEmptyOk`, `A2picoWrongCrc`, `A2picoTagCaseFold`,
+  `A2picoTagPartial`, `A2picoCrcInit`, `A2picoOnlyCrc`,
+  `SoftspNoOverlapReset`, `AuxKib32`, `AuxKindBoundary`, `AuxKindStock`,
+  `ProbeDataRead`, `ProbeControlRead`, `ProbeIndexed`, `ProbeStore`,
+  `ProbeGateDropInternal`, `A2picoGateIgnoresCogs`, `FmtPluralBroken`,
+  `FmtUnitBroken`, `FmtZeroUnknown`, `FmtDropsKib`).
+
 ## Pin index (artifact SHA-256 prefix -> owning slices)
 
 Shared DUT artifacts pinned by more than one slice. Update this
@@ -1537,3 +1570,8 @@ table in the same commit whenever a slice's pin constants change;
 | `a2flash.bin` hudbuf image `659d36ca` | `a2hud_progress` (70) |
 | `cogs_test.c` `685cce4d` | `cogs_drv_fifo` (71) |
 | `cogs-abi.md` `6e22654b` | `cogs_drv_fifo` (71) |
+| `lsslot_core.h` `b4e2f270` | `lsslot_hw_ids` (72) |
+| `lsslot.c` `83ae1526` | `lsslot_hw_ids` (72) |
+| `lsslot_host_test.c` `8867dc84` | `lsslot_hw_ids` (72) |
+| `check-lsslot-cogs-io.py` `cbcb838a` | `lsslot_hw_ids` (72) |
+| `check-lsslot-rom.py` `f4de6824` | `lsslot_hw_ids` (72) |

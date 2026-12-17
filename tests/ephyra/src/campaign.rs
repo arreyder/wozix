@@ -60,6 +60,7 @@ use crate::case::{
     CbmCase, cbm_gen,
     AhpCase, ahp_gen,
     CtCase, ct_gen,
+    LhiCase, LhiInput, lhi_gen,
     CdfCase, cdf_gen,
 };
 use crate::guest::{self, CaptureSummary};
@@ -1956,6 +1957,7 @@ find_arms! {
     "cogs_timesync_rtc" => ct_gen(), CtCase, crate::cogs_timesync_rtc::run_ct_clean;
     "a2hud_progress" => ahp_gen(), AhpCase, crate::a2hud_progress::run_ahp_clean;
     "cogs_drv_fifo" => cdf_gen(), CdfCase, crate::cogs_drv_fifo::run_cdf_clean;
+    "lsslot_hw_ids" => lhi_gen(), LhiCase, crate::lsslot_hw_ids::run_lhi_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4714,7 +4716,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 71] = [
+const SLICES: [(&str, SliceFn); 72] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4786,6 +4788,7 @@ const SLICES: [(&str, SliceFn); 71] = [
     ("cogs_timesync_rtc", run_ct_slice),
     ("a2hud_progress", run_ahp_slice),
     ("cogs_drv_fifo", run_cdf_slice),
+    ("lsslot_hw_ids", run_lhi_slice),
 ];
 
 // Keep CardState referenced for coverage consumers of copy cases.
@@ -6387,6 +6390,153 @@ fn run_cdf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("cogs_drv_fifo", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_lhi_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<LhiCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_lsslot_hw_ids", seed, budget), lhi_gen(), |case: LhiCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            let mut cogs = 0u64;
+            let mut accept = 0u64;
+            let mut reject = 0u64;
+            let mut page_crc = 0u64;
+            let mut page_tag = 0u64;
+            let mut page_softsp = 0u64;
+            for i in &case.inputs {
+                match i.kind {
+                    0 => {
+                        cogs += 1;
+                        if crate::lsslot_hw_ids::ref_cogs_samples(i.a, i.b, i.c, i.d).cogs_ok == 1 {
+                            accept += 1;
+                        } else {
+                            reject += 1;
+                        }
+                    }
+                    1 => match i.b {
+                        4 | 8 => page_crc += 1,
+                        5 | 9 => page_softsp += 1,
+                        _ => page_tag += 1,
+                    },
+                    _ => {
+                        match crate::lsslot_hw_ids::ref_aux_kind(i.a as u32) {
+                            "stock aux" => {
+                                a.coverage.insert("aux_stock".into());
+                            }
+                            "expanded aux" => {
+                                a.coverage.insert("aux_expanded".into());
+                            }
+                            _ => {
+                                a.coverage.insert("aux_ramworks".into());
+                            }
+                        }
+                        a.coverage.insert("aux_line".into());
+                    }
+                }
+            }
+            if cogs > 0 {
+                a.coverage.insert("cogs_probe".into());
+            }
+            if accept > 0 {
+                a.coverage.insert("cogs_accept".into());
+            }
+            if reject > 0 {
+                a.coverage.insert("cogs_reject".into());
+            }
+            if page_crc > 0 {
+                a.coverage.insert("page_crc".into());
+            }
+            if page_tag > 0 {
+                a.coverage.insert("page_tag".into());
+            }
+            if page_softsp > 0 {
+                a.coverage.insert("page_softsp".into());
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::lsslot_hw_ids::run_lhi(&case, crate::lsslot_hw_ids::LhiMut::Clean) {
+                Ok(r) => {
+                    if r.passed {
+                        a.passed += 1
+                    } else {
+                        a.failed += 1
+                    }
+                }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE {
+                s.push(case);
+            }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    // Guaranteed witness for the primary mutation: a card whose first ID
+    // sample is $00 -- the ID check is what rejects it.
+    stored.insert(
+        0,
+        LhiCase {
+            inputs: vec![LhiInput { kind: 0, a: 8, b: 4, c: 0x50, d: 1 }],
+        },
+    );
+    let modes = [
+        crate::lsslot_hw_ids::LhiMut::CogsIgnoresId,
+        crate::lsslot_hw_ids::LhiMut::CogsAcceptsFfStatus,
+        crate::lsslot_hw_ids::LhiMut::CogsAcceptsZeroVersion,
+        crate::lsslot_hw_ids::LhiMut::CogsAcceptsIdVersion,
+        crate::lsslot_hw_ids::LhiMut::CogsVersionMoves,
+        crate::lsslot_hw_ids::LhiMut::CogsOneSampleOk,
+        crate::lsslot_hw_ids::LhiMut::CogsEmptyOk,
+        crate::lsslot_hw_ids::LhiMut::A2picoWrongCrc,
+        crate::lsslot_hw_ids::LhiMut::A2picoTagCaseFold,
+        crate::lsslot_hw_ids::LhiMut::A2picoTagPartial,
+        crate::lsslot_hw_ids::LhiMut::A2picoCrcInit,
+        crate::lsslot_hw_ids::LhiMut::A2picoOnlyCrc,
+        crate::lsslot_hw_ids::LhiMut::SoftspNoOverlapReset,
+        crate::lsslot_hw_ids::LhiMut::AuxKib32,
+        crate::lsslot_hw_ids::LhiMut::AuxKindBoundary,
+        crate::lsslot_hw_ids::LhiMut::AuxKindStock,
+        crate::lsslot_hw_ids::LhiMut::ProbeDataRead,
+        crate::lsslot_hw_ids::LhiMut::ProbeControlRead,
+        crate::lsslot_hw_ids::LhiMut::ProbeIndexed,
+        crate::lsslot_hw_ids::LhiMut::ProbeStore,
+        crate::lsslot_hw_ids::LhiMut::ProbeGateDropInternal,
+        crate::lsslot_hw_ids::LhiMut::A2picoGateIgnoresCogs,
+        crate::lsslot_hw_ids::LhiMut::FmtPluralBroken,
+        crate::lsslot_hw_ids::LhiMut::FmtUnitBroken,
+        crate::lsslot_hw_ids::LhiMut::FmtZeroUnknown,
+        crate::lsslot_hw_ids::LhiMut::FmtDropsKib,
+    ];
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::lsslot_hw_ids::run_lhi(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::lsslot_hw_ids::run_lhi(c, crate::lsslot_hw_ids::LhiMut::Clean),
+            crate::lsslot_hw_ids::run_lhi(c, crate::lsslot_hw_ids::LhiMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("lsslot_hw_ids", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 fn run_rcp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     let budget = profile().cases(per_seed);
