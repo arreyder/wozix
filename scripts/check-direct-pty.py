@@ -38,7 +38,8 @@ NAMES = ['PRC_PTY_OPEN', 'PRC_SET_FDOBJ', 'B1_CALL', 'PRC_TTYGEO',
          'K_RESULT', 'K_RESULT_ERR', 'K_CURPID', 'K_CURBANK',
          'K_PARMLO', 'K_PARMHI', 'P_FD', 'P_PID', 'P_TMP2',
          'CPILC_SRC', 'CPILC_SRC_END', 'PTY_S2M', 'ERR_INVAL',
-         'FD_PTYM0', 'FD_PTYS0', 'FD_PTYS1', 'B1_DUP2', 'OFT_REFCNT', 'PTY_MREF', 'PTY_SREF']
+         'FD_PTYM0', 'FD_PTYS0', 'FD_PTYS1', 'B1_DUP2', 'OFT_REFCNT', 'PTY_MREF', 'PTY_SREF',
+         'PRC_POLL', 'POLL_INIT']
 
 emu = shutil.which('a2emu65')
 if not emu:
@@ -98,6 +99,7 @@ put(0x640, rdblk(1, 0x52C, 1))            # W8
 put(0x6F0, rdblk(0, 0x5A0, 16))           # R_RAW slave read (raw test)
 put(0x490, bytes([2, 7]))                 # A2-1395: TTYMODE fd2 (slave-first pair) cooked
 put(0x4A0, bytes([0, 2]))                 # A2-1395: CLOSE fd2 (the only end)
+put(0x4B8, bytes([2, 0, 0, 0, 0]))        # A2-1399: POLL mask=fd1(master), no deadline
 put(0x6F8, rdblk(1, 0x5B0, 16))           # R_M3 master read (-echo test)
 put(0x6E8, rdblk(1, 0x5C0, 16))           # R_MD drain read (W4 echo)
 
@@ -122,6 +124,7 @@ start:  sei
         cpx #PAGE1_LEN
         bne @cp1
         stz K_CURBANK
+        jsr POLL_INIT                  ;A2-1399: PRC_POLL jmps (K_POLL_SYS)
         lda #2
         sta K_CURPID
         ; -- open master, then slave (pair 0)
@@ -293,6 +296,19 @@ start:  sei
         lda #$06
         sta K_PARMHI
         jsr PRC_WRITE
+        ; -- A2-1399: the slave just wrote "out!"; POLLIN on the MASTER
+        ; -- (fd1) must be true before any read -- the readiness an
+        ; -- a2xterm-style poll/read loop depends on
+        lda #$B8
+        sta K_PARMLO
+        lda #$04
+        sta K_PARMHI
+        jsr PRC_POLL
+        sta RES+41
+        lda K_RESULT
+        sta RES+42
+        lda K_RESULT_ERR
+        sta RES+43
         lda #$F8
         sta K_PARMLO
         lda #$06
@@ -499,6 +515,7 @@ def main():
         check(blk(0x6E8)[6] == 2 and buf(0x5C0, 2) == b'xy', 'W4 echo drained (trans %d buf %r)' % (blk(0x6E8)[6], buf(0x5C0, 2)))
         check(res[14] == 7 and blk(0x628)[6] == 2 and blk(0x6F0)[6] == 2 and buf(0x5A0, 2) == b'zz', 'raw mode passes bytes, old mode 7 (old %d Wtrans %d Rtrans %d buf %r)' % (res[14], blk(0x628)[6], blk(0x6F0)[6], buf(0x5A0, 2)))
         check(res[15] == 4 and blk(0x638)[6] == 4 and blk(0x6F8)[6] == 4 and buf(0x5B0, 4) == b'out!', '-echo silent, slave output clean (old %d Wtrans %d Rtrans %d buf %r)' % (res[15], blk(0x638)[6], blk(0x6F8)[6], buf(0x5B0, 4)))
+        check(res[42] == 2 and res[43] == 0, 'master POLLIN ready after slave write (K_RESULT %02X err %02X; A %02X is the bank, syscall entry reloads K_RESULT)' % (res[42], res[43], res[41]))
         check(res[25] == 5 and res[26] == 0, 'slave-fd TTYMODE ok, old mode 5 (old %d err %02X)' % (res[25], res[26]))
         check(res[28] == 7, 'slave-set mode seen on the master (old %d)' % res[28])
         check(res[16] == 0, 'tcsetfg on slave ok (err %02X)' % res[16])

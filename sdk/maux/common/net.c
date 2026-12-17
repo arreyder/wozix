@@ -601,6 +601,12 @@ int net_status(struct net_status *st)
     return 0;
 }
 
+/* A2-1399: the kernel fd of the current connection for maux_poll(). */
+int net_poll_fd(void)
+{
+    return (conn && NET_IS_CHIP(conn)) ? NET_FD(conn) : -1;
+}
+
 int net_open(const char *spec)
 {
     static unsigned char p[MAX_PAYLOAD];

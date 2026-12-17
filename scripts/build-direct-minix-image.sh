@@ -105,6 +105,7 @@ kernel_stamp=$(
         merlin=$(command -v merlin32)
         printf 'merlin32 %s %s\n' "$merlin" "$(sha256sum "$merlin" | cut -d' ' -f1)"
         stamp_input "kernel-patches" "$ROOT"/os/maux/direct/kernel/0*.patch
+        stamp_input "kernel-island" "$ROOT"/os/maux/direct/bank1*.{s,inc}
     } | sha256sum | cut -d' ' -f1
 )
 if cache_hit "$O/.stamp-kernel" "$kernel_stamp" \

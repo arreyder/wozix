@@ -203,7 +203,21 @@ int main(int argc,char **argv) {
     }
     xt_init(&grid);
     for(;;) {
+        /* A2-1399: no 60 Hz deadline. A //e with neither an AppleMouse nor
+         * a Mockingboard has no timer source, so a deadline-bearing
+         * SYS_POLL answers ERR_NOSYS and the loop broke before the child's
+         * first output (no frame, clean rc 0). Block on whichever comes
+         * first instead: the child's PTY and the X11 socket. c.fd is a net
+         * HANDLE, not a kernel fd, so ask the net layer for the real one. */
+#ifdef A2XTERM_HOST
         int has_event, ready=maux_poll(MAUX_POLL_FD(from[0]),(unsigned long)clock()+1UL);
+#else
+        unsigned char wmask=(unsigned char)MAUX_POLL_FD(from[0]);
+        int has_event, nfd=net_poll_fd();
+        int ready;
+        if(nfd>=0 && nfd<8) wmask|=(unsigned char)MAUX_POLL_FD(nfd);
+        ready=maux_poll(wmask,0);
+#endif
         if(ready<0) break;
         if(ready>0) {
             n=read(from[0],req,sizeof req);
