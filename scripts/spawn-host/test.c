@@ -22,8 +22,8 @@ static int count_fds(void)
 /* Host pipes, not the guest /dev/pty*: without this inetd.c pulls the real
  * <pty.h>/pty_open_any path, which the host has no declaration for (A2-1474).
  * The exercised service is non-telnet, so the pipe bridge is the code under
- * test; INETD_HOST_TEST is the A2-1293 host convention (inetd_bridge_host_test). */
-#define INETD_HOST_TEST 1
+ * test; the keep is the A2-1293 host convention (defined just above the include;
+ * A2-1468 landed it for the base suite, so this harness must not repeat it). */
 #define MAUX_POLL_FD(fd) (1u << (fd))
 static int maux_poll(unsigned mask, unsigned long deadline);
 static int pipe_budget;
