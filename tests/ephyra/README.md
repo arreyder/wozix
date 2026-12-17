@@ -51,7 +51,7 @@ CARGO_BUILD_JOBS=6 cargo run -- perfreplay <perfcase.json> [--mutate] # two iden
 CARGO_BUILD_JOBS=6 cargo run -- tinycase <tinycase.json> [--mutate]  # #6 tinyfmt {"v":i32,"h":u16} (A2-1100)
 CARGO_BUILD_JOBS=6 cargo run -- tinyreplay <tinycase.json> [--mutate] # two identical tinyfmt runs or exit 1
 CARGO_BUILD_JOBS=6 cargo run -- campaign [--cases 150] [--smoke] [--seeds 0xA21100,0xA21101] [--out PATH]
-    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 83 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276), rc_conf_parse (A2-1278), httpd_core_parse (A2-1280), telnet_iac_proto (A2-1283), pwdb_pwhash (A2-1285), spflash_core (A2-1300), inetd_telnet_text (A2-1302), bye_unit_handoff (A2-1306), idle_t1_rearm (A2-1309), a2bench_boot (A2-1305), bye_root_handoff (A2-1313), ssc_hold_tx_dirty (A2-1316), a2benchctl_wire (A2-1310), a2boot_auto_select (A2-1325), ksock_udp_reply (A2-1323), ksock_udp_mailbox (A2-1327), a2boot_c010_uname (A2-1331), msh_line_edit (A2-1332), userdb_core (A2-1339), spflash_direct_root (A2-1344), a2bench_by_handoff (A2-1345), a2boot_c010_release (A2-1347), bye_unit_chainboot (A2-1352), spflash_kernel_root (A2-1359), cogsbench_math_framing (A2-1364), cogsctl_framing (A2-1363), cogs_timesync_rtc (A2-1367), a2hud_progress (A2-1369), cogs_drv_fifo (A2-1371), lsslot_hw_ids (A2-1375), maux_resolve_route (A2-1380), cogs_async_fetch (A2-1394), cogs_offload_callers (A2-1401), pty_a2xterm_poll (A2-1405), cogs_hash_pkg_manifest (A2-1408), ls_shellsort_readdir (A2-1420), cogs_resolve_fallthrough (A2-1430), cogs_phasec_stepb_contract (A2-1439), bench_cmd_audit_contract (A2-1445), vfs_mount_fallback (A2-1459)
+    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 84 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276), rc_conf_parse (A2-1278), httpd_core_parse (A2-1280), telnet_iac_proto (A2-1283), pwdb_pwhash (A2-1285), spflash_core (A2-1300), inetd_telnet_text (A2-1302), bye_unit_handoff (A2-1306), idle_t1_rearm (A2-1309), a2bench_boot (A2-1305), bye_root_handoff (A2-1313), ssc_hold_tx_dirty (A2-1316), a2benchctl_wire (A2-1310), a2boot_auto_select (A2-1325), ksock_udp_reply (A2-1323), ksock_udp_mailbox (A2-1327), a2boot_c010_uname (A2-1331), msh_line_edit (A2-1332), userdb_core (A2-1339), spflash_direct_root (A2-1344), a2bench_by_handoff (A2-1345), a2boot_c010_release (A2-1347), bye_unit_chainboot (A2-1352), spflash_kernel_root (A2-1359), cogsbench_math_framing (A2-1364), cogsctl_framing (A2-1363), cogs_timesync_rtc (A2-1367), a2hud_progress (A2-1369), cogs_drv_fifo (A2-1371), lsslot_hw_ids (A2-1375), maux_resolve_route (A2-1380), cogs_async_fetch (A2-1394), cogs_offload_callers (A2-1401), pty_a2xterm_poll (A2-1405), cogs_hash_pkg_manifest (A2-1408), ls_shellsort_readdir (A2-1420), cogs_resolve_fallthrough (A2-1430), cogs_phasec_stepb_contract (A2-1439), bench_cmd_audit_contract (A2-1445), vfs_mount_fallback (A2-1459), verbose_boot_rc_conf (A2-1462)
 CARGO_BUILD_JOBS=6 cargo run -- guestcov [--slice copy|bank1] [--cases 24] [--out PATH]  # A2-1135 generator comparison
 tests/ephyra/scripts/run-campaign.sh [--cases 150] [--out PATH]  # same, under the 4 GiB cap
 ```
@@ -1836,3 +1836,18 @@ spellings. All 82 slices pass `campaign --smoke` with the switch on.
   bytes, mounted points strip the prefix (`/mnt`/`/home` become `/`),
   and an unmounted fixed point falls back to the root with the full
   path kept (the A2-1412 `skip` reset). 8 mutations, all killed.
+
+## A2-1462 slice (`verbose_boot_rc_conf`, ROCK-84)
+
+- **`verbose_boot_rc_conf` (`src/verbose_boot_rc_conf.rs`)**: pins the
+  A2-1385 (`4ffeadc7`) verbose-boot contract. The real
+  `apps/maux/rc_conf.h` parser is compiled into a host driver and fed
+  crafted `/etc/rc.conf` texts (`BOOT_VERBOSE` YES/NO/1/0/true/false/
+  on/off, case-insensitive keys, whitespace and tabs, quoted values,
+  inline and full-line comments, unknown keys, missing '=', malformed
+  bools, unbalanced/mixed quotes, CRLF, last-key-wins, the 160-byte
+  line limit, the off-by-default field), and `publish_root_line()` is
+  extracted brace-verbatim from the pinned `pdos.c` to pin the
+  `PD_MOUNT` metadata packing (s_ninodes u16 LE at parms+6, arg[4]/arg[5]
+  VFS/tmpfs banks at parms+8, clean flag at parms+10). 12 mutations
+  (`Rc*` on `rc_conf.h`, `Svc*` on `pdos.c`), all killed.

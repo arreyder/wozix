@@ -17948,3 +17948,164 @@ fn mutate_vf(c: &VfCase, g: &mut Source) -> VfCase {
 pub fn vf_gen() -> impl ephyra::Gen<Value = VfCase> {
     gen_vf.with_shrink(shrink_vf).with_mutate(mutate_vf).boxed()
 }
+
+// ---- verbose_boot_rc_conf slice (A2-1462, ROCK-84) ----
+
+/// Upper bound on inputs per `VbCase`.
+pub const VB_MAX_INPUTS: usize = 40;
+
+/// The number of `rc_conf.h` parse cases in the slice's table.
+pub const VB_RC_CASE_COUNT: usize = 24;
+
+/// One verbose-boot contract scenario:
+///   kind 0: `p0` = index into the rc_conf parse-case table;
+///   kind 1: `p0` = s_ninodes, `p1` = arg[4] (VFS bank), `p2` = arg[5]
+///           (tmpfs bank), `p3` = clean flag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VbInput {
+    pub kind: u8,
+    pub p0: u32,
+    pub p1: u32,
+    pub p2: u32,
+    pub p3: u32,
+}
+
+impl VbInput {
+    fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32) -> VbInput {
+        VbInput { kind, p0, p1, p2, p3 }
+    }
+}
+
+pub const VB_NINODES: [u32; 6] = [0, 1, 0x00FF, 0x0100, 0x1234, 0xFFFF];
+pub const VB_BANKS: [u32; 5] = [0, 0x02, 0x53, 0x54, 0xFF];
+pub const VB_CLEAN: [u32; 2] = [0, 1];
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VbCase {
+    pub inputs: Vec<VbInput>,
+}
+
+impl VbCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= VB_MAX_INPUTS
+            && self.inputs.iter().all(|i| match i.kind {
+                0 => (i.p0 as usize) < VB_RC_CASE_COUNT && i.p1 == 0 && i.p2 == 0 && i.p3 == 0,
+                1 => i.p0 <= 0xFFFF && i.p1 <= 0xFF && i.p2 <= 0xFF && i.p3 <= 1,
+                _ => false,
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64
+            + self.inputs.iter().map(|i| (i.kind as u64) + i.p0 as u64 + i.p1 as u64 + i.p2 as u64 + i.p3 as u64).sum::<u64>()
+    }
+}
+
+/// One tripwire per `verbose_boot_rc_conf::VB_MUTATIONS` family.
+pub fn vb_witness_inputs() -> Vec<VbInput> {
+    let mut v: Vec<VbInput> = Vec::new();
+    for case in 0..VB_RC_CASE_COUNT as u32 {
+        v.push(VbInput::new(0, case, 0, 0, 0));
+    }
+    for nino in VB_NINODES {
+        v.push(VbInput::new(1, nino, 0x53, 0xFF, 1));
+    }
+    for (vfs, tmp, clean) in [
+        (0x02u32, 0x00u32, 0u32),
+        (0xFF, 0x53, 1),
+        (0x54, 0xFF, 0),
+        (0x53, 0x54, 1),
+    ] {
+        v.push(VbInput::new(1, 0x1234, vfs, tmp, clean));
+    }
+    v
+}
+
+fn vb_input(g: &mut Source) -> VbInput {
+    if g.int(0u32..2) == 0 {
+        VbInput::new(0, g.int(0u32..VB_RC_CASE_COUNT as u32), 0, 0, 0)
+    } else {
+        VbInput::new(
+            1,
+            *g.pick(&VB_NINODES),
+            *g.pick(&VB_BANKS),
+            *g.pick(&VB_BANKS),
+            *g.pick(&VB_CLEAN),
+        )
+    }
+}
+
+fn gen_vb(g: &mut Source) -> VbCase {
+    let mut inputs: Vec<VbInput> = Vec::new();
+    match g.int(0u32..5) {
+        0 => inputs = vb_witness_inputs(),
+        1 => {
+            for case in 0..VB_RC_CASE_COUNT as u32 {
+                inputs.push(VbInput::new(0, case, 0, 0, 0));
+            }
+        }
+        2 => {
+            let n = g.int(2usize..=VB_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(vb_input(g));
+            }
+        }
+        3 => {
+            inputs = vec![vb_input(g), vb_input(g)];
+        }
+        _ => {
+            let n = g.int(1usize..=VB_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(vb_input(g));
+            }
+        }
+    }
+    inputs.truncate(VB_MAX_INPUTS);
+    VbCase { inputs }
+}
+
+fn shrink_vb(c: &VbCase, visitor: &mut dyn FnMut(VbCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: VbCase, visitor: &mut dyn FnMut(VbCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(VbCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        if c.inputs[i].kind == 0 {
+            continue;
+        }
+        let mut cand = c.clone();
+        cand.inputs[i].kind = 0;
+        cand.inputs[i].p0 = 0;
+        cand.inputs[i].p1 = 0;
+        cand.inputs[i].p2 = 0;
+        cand.inputs[i].p3 = 0;
+        try_visit(cand, visitor)?;
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_vb(c: &VbCase, g: &mut Source) -> VbCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = vb_input(g);
+    } else if m.inputs.len() < VB_MAX_INPUTS {
+        m.inputs.push(vb_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the verbose_boot_rc_conf slice, shrinker/mutator attached.
+pub fn vb_gen() -> impl ephyra::Gen<Value = VbCase> {
+    gen_vb.with_shrink(shrink_vb).with_mutate(mutate_vb).boxed()
+}
