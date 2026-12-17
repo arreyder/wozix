@@ -15942,3 +15942,315 @@ fn mutate_mrr(c: &MrrCase, g: &mut Source) -> MrrCase {
 pub fn mrr_gen() -> impl ephyra::Gen<Value = MrrCase> {
     gen_mrr.with_shrink(shrink_mrr).with_mutate(mutate_mrr).boxed()
 }
+
+// ---- cogs_async_fetch slice (A2-1394, ROCK-74) ----
+
+/// Upper bound on inputs per `CafCase` (witness bundle needs ~30).
+pub const CAF_MAX_INPUTS: usize = 40;
+
+/// One A2-1390 CoGS async scenario. `kind` selects:
+///   0 aq lifecycle (p0 acquire 0/1/2, p1 submit_len_idx, p2 timeout_idx,
+///     p3 advance_idx, p4 event_op_idx, p5 event_len_idx, p6 flags bits
+///     1=double-submit 2=raw-write-busy 4=send-fail 8=second-open)
+///   1 http_build+url_ok (p0 ulen_idx, p1 flags_idx, p2 cap_idx)
+///   2 jsonget_build+acc (p0 plen_idx, p1 cap_idx, p2 result_idx,
+///     p3 vlen_idx, p4 clen1_idx, p5 clen2_idx, p6 diff_mode)
+///   3 parses (p0 data_n_idx, p1 data_sock, p2 done_n_idx, p3 status,
+///     p4 total_idx, p5 err_n_idx, p6 err_sock, p7 err_code)
+///   4 hash helpers (p0 len_idx, p1 cap_idx, p2 has_cogs, p3 digest_len_idx)
+///   5 url_ok variants (p0 variant_idx)
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CafInput {
+    pub kind: u8,
+    pub p0: u32,
+    pub p1: u32,
+    pub p2: u32,
+    pub p3: u32,
+    pub p4: u32,
+    pub p5: u32,
+    pub p6: u32,
+    pub p7: u32,
+}
+
+impl CafInput {
+    fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32, p4: u32, p5: u32, p6: u32, p7: u32) -> CafInput {
+        CafInput { kind, p0, p1, p2, p3, p4, p5, p6, p7 }
+    }
+    fn a(acq: u32, slen: u32, to: u32, adv: u32, eop: u32, elen: u32, flags: u32) -> CafInput {
+        CafInput::new(0, acq, slen, to, adv, eop, elen, flags, 0)
+    }
+    fn h(ulen: u32, flags: u32, cap: u32) -> CafInput {
+        CafInput::new(1, ulen, flags, cap, 0, 0, 0, 0, 0)
+    }
+    fn j(plen: u32, cap: u32, res: u32, vlen: u32, c1: u32, c2: u32, diff: u32) -> CafInput {
+        CafInput::new(2, plen, cap, res, vlen, c1, c2, diff, 0)
+    }
+    fn p(dn: u32, ds: u32, on: u32, st: u32, tot: u32, en: u32, es: u32, ec: u32) -> CafInput {
+        CafInput::new(3, dn, ds, on, st, tot, en, es, ec)
+    }
+    fn s(len: u32, cap: u32, cog: u32, dig: u32) -> CafInput {
+        CafInput::new(4, len, cap, cog, dig, 0, 0, 0, 0)
+    }
+    fn u(v: u32) -> CafInput {
+        CafInput::new(5, v, 0, 0, 0, 0, 0, 0, 0)
+    }
+}
+
+pub const CAF_SUBMIT_LENS: [u32; 6] = [0, 1, 3, 255, 1040, 1041];
+pub const CAF_TIMEOUTS: [u32; 3] = [0, 1, 100];
+pub const CAF_ADVS: [u32; 4] = [0, 1, 100, 101];
+pub const CAF_EVENT_OPS: [u32; 5] = [0, 0x91, 0x95, 0x93, 0x94];
+pub const CAF_EVENT_LENS: [u32; 7] = [0, 1, 2, 7, 1040, 1041, 1500];
+pub const CAF_ULENS: [u32; 7] = [0, 1, 8, 9, 20, 255, 256];
+pub const CAF_HTTP_CAPS: [u32; 6] = [0, 10, 11, 266, 267, 512];
+pub const CAF_PLENS: [u32; 5] = [0, 1, 3, 255, 256];
+pub const CAF_JSON_CAPS: [u32; 6] = [0, 1, 2, 4, 257, 258];
+pub const CAF_RESULTS: [u32; 3] = [0, 13, 14];
+pub const CAF_VLENS: [u32; 4] = [0, 1, 4, 300];
+pub const CAF_CLENS: [u32; 5] = [0, 1, 2, 4, 300];
+pub const CAF_DATA_NS: [u32; 4] = [0, 1, 2, 5];
+pub const CAF_DONE_NS: [u32; 4] = [0, 6, 7, 8];
+pub const CAF_TOTALS: [u32; 4] = [0, 1, 300, 70000];
+pub const CAF_ERR_NS: [u32; 4] = [0, 1, 2, 5];
+pub const CAF_HASH_LENS: [u32; 5] = [0, 1, 32, 2045, 2046];
+pub const CAF_HASH_CAPS: [u32; 6] = [0, 2, 3, 34, 2048, 2049];
+pub const CAF_DIGEST_LENS: [u32; 4] = [0, 31, 32, 33];
+pub const CAF_URL_VARIANTS: [&str; 8] = [
+    "https://a",
+    "https://",
+    "https:///",
+    "http://a",
+    "",
+    "https:// a",
+    "https:/a",
+    "https://a/b",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CafCase {
+    pub inputs: Vec<CafInput>,
+}
+
+impl CafCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= CAF_MAX_INPUTS
+            && self.inputs.iter().all(|i| match i.kind {
+                0 => i.p0 <= 2 && i.p1 <= 5 && i.p2 <= 2 && i.p3 <= 3 && i.p4 <= 4 && i.p5 <= 6 && i.p6 <= 15,
+                1 => i.p0 <= 6 && i.p1 <= 2 && i.p2 <= 5,
+                2 => i.p0 <= 4 && i.p1 <= 5 && i.p2 <= 2 && i.p3 <= 3 && i.p4 <= 4 && i.p5 <= 4 && i.p6 <= 2,
+                3 => {
+                    i.p0 <= 3 && i.p1 <= 1 && i.p2 <= 3 && i.p3 <= 0xFFFF && i.p4 <= 3 && i.p5 <= 3
+                        && i.p6 <= 1 && i.p7 <= 255
+                }
+                4 => i.p0 <= 4 && i.p1 <= 5 && i.p2 <= 1 && i.p3 <= 3,
+                5 => i.p0 <= 7,
+                _ => false,
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 9
+            + self
+                .inputs
+                .iter()
+                .map(|i| {
+                    ((i.p0 % 64) + (i.p1 % 64) + (i.p2 % 64) + (i.p3 % 64) + (i.p4 % 64)
+                        + (i.p5 % 64) + (i.p6 % 64) + (i.p7 % 64)) as u64
+                })
+                .sum::<u64>()
+    }
+}
+
+/// One tripwire per `cogs_async_fetch::CAF_MUTATIONS` family.
+pub fn caf_witness_inputs() -> Vec<CafInput> {
+    vec![
+        // Clean DATA stream: never ends the transaction (DataEnds).
+        CafInput::a(0, 3, 2, 0, 1, 3, 0),
+        // HTTP_DONE match (MatchCount).
+        CafInput::a(0, 3, 2, 0, 2, 3, 0),
+        // Unrelated event skipped (SkipCount).
+        CafInput::a(0, 3, 2, 0, 4, 3, 0),
+        // ERROR card_err = payload[1] (CardErrByte/ErrorNotFailed), len 1 and 0 forms.
+        CafInput::a(0, 3, 0, 0, 3, 3, 0),
+        CafInput::a(0, 3, 0, 0, 3, 1, 0),
+        CafInput::a(0, 3, 0, 0, 3, 0, 0),
+        // Deadline at exact equality, wins over a queued HTTP_DONE (TimeoutGt).
+        CafInput::a(0, 3, 2, 2, 2, 3, 0),
+        // Frame gate both sides (FrameGateGe) + len byte order at 255 (LenOrderSwap).
+        CafInput::a(0, 4, 2, 0, 2, 3, 0),
+        CafInput::a(0, 5, 2, 0, 2, 3, 0),
+        CafInput::a(0, 3, 2, 0, 2, 3, 0),
+        // Poll clamp at 1500 (ClampRemove).
+        CafInput::a(0, 3, 2, 0, 2, 6, 0),
+        // Busy rules (BusySubmit/RawWriteBusy/SecondOpen).
+        CafInput::a(0, 3, 2, 0, 1, 3, 1),
+        CafInput::a(0, 3, 2, 0, 1, 3, 2),
+        CafInput::a(0, 3, 2, 0, 1, 3, 8),
+        // Lease refusal and transport send failure.
+        CafInput::a(1, 3, 2, 0, 2, 3, 0),
+        CafInput::a(2, 3, 2, 0, 2, 3, 0),
+        CafInput::a(0, 3, 2, 0, 2, 3, 4),
+        // No event pending: bounded poll returns 0.
+        CafInput::a(0, 3, 2, 0, 0, 0, 0),
+        // HTTP build: ulen 255 both caps (HttpUlenGe/HttpMethodLen), flags RETAIN.
+        CafInput::h(5, 1, 5),
+        CafInput::h(5, 1, 4),
+        CafInput::h(4, 0, 5),
+        CafInput::h(0, 0, 5),
+        CafInput::h(6, 2, 5),
+        // JSON build + accumulator consistency (AccBad/AccDoneResult/JsonCapOff).
+        CafInput::j(2, 3, 0, 2, 3, 1, 0),
+        CafInput::j(2, 3, 0, 2, 3, 1, 1),
+        CafInput::j(2, 3, 0, 2, 3, 1, 2),
+        CafInput::j(2, 3, 1, 2, 3, 1, 0),
+        CafInput::j(4, 4, 0, 2, 3, 1, 0),
+        CafInput::j(2, 3, 0, 2, 3, 1, 0),
+        // Parses (DataSock/DoneStatusSwap/DoneMin6).
+        CafInput::p(2, 1, 2, 0x1234, 2, 2, 0, 9),
+        CafInput::p(3, 0, 1, 200, 3, 3, 1, 11),
+        CafInput::p(0, 0, 3, 404, 0, 0, 0, 0),
+        // Hash helpers (HashAlgo/HashDigestLe/HashWorthLt).
+        CafInput::s(3, 4, 1, 2),
+        CafInput::s(3, 4, 1, 1),
+        CafInput::s(4, 5, 1, 2),
+        CafInput::s(3, 4, 0, 2),
+        // URL variants (UrlSlash).
+        CafInput::u(2),
+        CafInput::u(0),
+        CafInput::u(3),
+    ]
+}
+
+fn caf_input_of_kind(g: &mut Source, kind: u8) -> CafInput {
+    match kind {
+        0 => CafInput::a(
+            g.int(0u32..=2),
+            g.int(0u32..=5),
+            g.int(0u32..=2),
+            g.int(0u32..=3),
+            g.int(0u32..=4),
+            g.int(0u32..=6),
+            g.int(0u32..=15),
+        ),
+        1 => CafInput::h(g.int(0u32..=6), g.int(0u32..=2), g.int(0u32..=5)),
+        2 => CafInput::j(
+            g.int(0u32..=4),
+            g.int(0u32..=5),
+            g.int(0u32..=2),
+            g.int(0u32..=3),
+            g.int(0u32..=4),
+            g.int(0u32..=4),
+            g.int(0u32..=2),
+        ),
+        3 => CafInput::p(
+            g.int(0u32..=3),
+            g.int(0u32..=1),
+            g.int(0u32..=3),
+            match g.int(0u32..5) {
+                0 => 200,
+                1 => 404,
+                2 => 0x1234,
+                3 => 0,
+                _ => g.int(0u32..=0xFFFF),
+            },
+            g.int(0u32..=3),
+            g.int(0u32..=3),
+            g.int(0u32..=1),
+            g.int(0u32..=255),
+        ),
+        4 => CafInput::s(g.int(0u32..=4), g.int(0u32..=5), g.int(0u32..=1), g.int(0u32..=3)),
+        _ => CafInput::u(g.int(0u32..=7)),
+    }
+}
+
+fn caf_input(g: &mut Source) -> CafInput {
+    let kind = g.int(0u8..=5);
+    caf_input_of_kind(g, kind)
+}
+
+fn gen_caf(g: &mut Source) -> CafCase {
+    let mut inputs: Vec<CafInput> = Vec::new();
+    match g.int(0u32..5) {
+        0 => inputs = caf_witness_inputs(),
+        1 => {
+            for kind in 0u8..=5 {
+                inputs.push(caf_input_of_kind(g, kind));
+            }
+        }
+        2 => {
+            inputs = vec![caf_input_of_kind(g, 0), caf_input_of_kind(g, 0), caf_input_of_kind(g, 3)];
+        }
+        3 => {
+            let n = g.int(2usize..=CAF_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(caf_input(g));
+            }
+        }
+        _ => inputs.push(caf_input(g)),
+    }
+    inputs.truncate(CAF_MAX_INPUTS);
+    CafCase { inputs }
+}
+
+fn shrink_caf(c: &CafCase, visitor: &mut dyn FnMut(CafCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: CafCase, visitor: &mut dyn FnMut(CafCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(CafCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        for field in 0..8usize {
+            let old = match field {
+                0 => c.inputs[i].p0,
+                1 => c.inputs[i].p1,
+                2 => c.inputs[i].p2,
+                3 => c.inputs[i].p3,
+                4 => c.inputs[i].p4,
+                5 => c.inputs[i].p5,
+                6 => c.inputs[i].p6,
+                _ => c.inputs[i].p7,
+            };
+            if old == 0 {
+                continue;
+            }
+            let mut cand = c.clone();
+            match field {
+                0 => cand.inputs[i].p0 = 0,
+                1 => cand.inputs[i].p1 = 0,
+                2 => cand.inputs[i].p2 = 0,
+                3 => cand.inputs[i].p3 = 0,
+                4 => cand.inputs[i].p4 = 0,
+                5 => cand.inputs[i].p5 = 0,
+                6 => cand.inputs[i].p6 = 0,
+                _ => cand.inputs[i].p7 = 0,
+            }
+            try_visit(cand, visitor)?;
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_caf(c: &CafCase, g: &mut Source) -> CafCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = caf_input(g);
+    } else if m.inputs.len() < CAF_MAX_INPUTS {
+        m.inputs.push(caf_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the cogs_async_fetch slice, shrinker/mutator attached.
+pub fn caf_gen() -> impl ephyra::Gen<Value = CafCase> {
+    gen_caf.with_shrink(shrink_caf).with_mutate(mutate_caf).boxed()
+}
