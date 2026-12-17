@@ -19,8 +19,13 @@ cd "$ROOT"
 
 STAGE_ONLY=0
 EMU=0
-[[ ${1:-} == --stage-only ]] && STAGE_ONLY=1
-[[ -z ${1:-} || ${1:-} == --stage-only ]] || { echo "usage: test-m7-vfs-e2e.sh [--stage-only]" >&2; exit 2; }
+for arg in "$@"; do
+    case "$arg" in
+        --stage-only) STAGE_ONLY=1 ;;
+        --emu) EMU=1 ;;
+        *) echo "usage: test-m7-vfs-e2e.sh [--stage-only] [--emu]" >&2; exit 2 ;;
+    esac
+done
 
 TC="$ROOT/toolchains/.install/cc65/bin"
 LLVM="${LLVM_MOS:-$ROOT/toolchains/.install/llvm-mos-repaired/bin}"

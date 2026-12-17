@@ -28,6 +28,16 @@ for arg in "$@"; do
     esac
 done
 
+
+cp "$ROOT/build/disks/maux-patched.po" "$OUT/patched.po"
+"$ACX" import -d "$OUT/patched.po" --raw -t BIN -a 0x0800 --dir=BIN -n CPIPELEAK "$OUT/cpipeleak.bin" >/dev/null
+"$ROOT/build/tools/a2disk" normalize "$OUT/patched.po"
+
+if ((!EMU)); then
+    echo "test-pipe-leak: HOST-only PASS (staged $OUT/patched.po; pass --emu for the MAME banks)"
+    exit 0
+fi
+
 if ((REPRO_STOCK && EMU)); then
     echo "=== Upstream reproduction on UNMODIFIED stock maux-1.0.po (expect FAIL) ==="
     cp "$ROOT/third_party/cache/maux-1.0.po" "$OUT/stock.po"
@@ -39,15 +49,6 @@ if ((REPRO_STOCK && EMU)); then
     "$ROOT/build/tools/a2screen" "$OUT/run-stock/snap.png" | tee "$OUT/run-stock/screen80.txt"
     grep -q 'CPIPELEAK FAILED' "$OUT/run-stock/screen80.txt"
     echo "Confirmed upstream leak reproduction on stock maux-1.0.po"
-fi
-
-cp "$ROOT/build/disks/maux-patched.po" "$OUT/patched.po"
-"$ACX" import -d "$OUT/patched.po" --raw -t BIN -a 0x0800 --dir=BIN -n CPIPELEAK "$OUT/cpipeleak.bin" >/dev/null
-"$ROOT/build/tools/a2disk" normalize "$OUT/patched.po"
-
-if ((!EMU)); then
-    echo "test-pipe-leak: HOST-only PASS (staged $OUT/patched.po; pass --emu for the MAME banks)"
-    exit 0
 fi
 
 for B in $BANKS_LIST; do
