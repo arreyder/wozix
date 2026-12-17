@@ -1002,7 +1002,7 @@ bench-report: test-sim emulator-test ## Combined size/cycles/stack report -> bui
 .PHONY: profile coverage benchmark benchmark-check benchmark-baseline profile-diff
 PROG ?= proftest
 PROFILE_FLAGS = -only $(PROG) $(if $(START),-start $(START)) $(if $(STOP),-stop $(STOP)) $(if $(MEM),-mem $(MEM))
-profile: disks $(TOOLS)/a2test ## Profile one program: PROG=name [START=boot|entry|mark|mark:N] [STOP=done|end|mark:N] [MEM=io|zp|all]
+profile: disks $(TOOLS)/a2test ## Profile one program: PROG=name [START=boot|entry|mark|mark:N] [STOP=done|end|mark:N] [MEM=io|zp|all]; ZP ranking: MEM=io + a2prof -folded + scripts/a2zp-advisor.py --profile (docs/profiling.md)
 	$(TOOLS)/a2test profile $(PROFILE_FLAGS)
 
 coverage: disks $(TOOLS)/a2test ## Code coverage of one program (PROG=name), from its profile

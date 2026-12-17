@@ -10,6 +10,7 @@ make benchmark                        # asm vs cc65 vs LLVM-MOS -> build/reports
 make benchmark-check                  # CI gate vs benchmarks/baseline.json + thresholds.json
 make profile-diff BASE=a/summary.json NEW=b/summary.json
 go tool pprof -http=: build/prof/bench-llvm/profile.pb.gz   # flame graph, call graph, -diff_base
+a2prof -trace <trace> -folded folded.txt                    # region:$PC cycles -> scripts/a2zp-advisor.py --profile
 ```
 
 `PROG` is any non-monitor emulator test case (`a2test profile -only x` lists
@@ -171,6 +172,33 @@ at `$0800`.
 **Bank register at an entry start:** `$C073` is write-only. The harness
 tracks it with a write tap and mirrors it into the debugger variable
 `temp0`, so an entry start's snapshot carries the real bank.
+
+### Dynamic zero-page ranking (`a2prof -folded`)
+
+The folded export turns a MAME trace into the `region:$PC cycles` form the
+zero-page advisor consumes, so ZP-promotion candidates can be ranked by the
+cycles each referencing PC actually ran:
+
+```sh
+scripts/emu-run.sh ... -e A2_PROFILE=build/prof/x/trace -e A2_PROFILE_MEM=io \
+                      -e A2_PROFILE_START=mark:1 -e A2_PROFILE_STOP=mark:2
+a2prof -trace build/prof/x/trace -sym ... -folded build/prof/x/folded.txt
+scripts/a2zp-advisor.py --profile build/prof/x/folded.txt --json
+```
+
+- `-folded FILE` (or `-` for stdout) writes one sorted
+  `region:$PC cycles` line per profiled PC, byte-deterministic between runs
+  (`cmd/a2prof/folded_cli_test.go`). The region is the memory context
+  (`main`, `aux.bNN`, `lc.*`, `slotN`), matching `by_context`.
+- `a2zp-advisor.py --profile folded.txt` keys cycles by PC and multiplies
+  each candidate by the cycles at its referencing instructions, so feed the
+  slice whose PC space matches the artifact (a mismatched region label can
+  silently attribute cycles to colliding addresses).
+- **Keep captures at `A2_PROFILE_MEM=io`.** `zp` adds a watchpoint over the
+  whole `$0000-$01FF` and emits one `@W` line per zero-page access; at
+  window 2 the trace reached ~2.4 GB with no verdict after 30 minutes.
+  `io` (soft switches + the mark byte) plus `-folded` is smaller and
+  sufficient for the ranking.
 
 ## 4. Benchmarks (`make benchmark`)
 
@@ -341,7 +369,10 @@ which changes branch page crossings.
   - Only main-context symbols inside the given image are covered.
 - **Memory statistics**: zero-page and RAM access statistics need `MEM=zp`
   or `MEM=all`, which are slower and give larger traces. The default
-  watches I/O and the mark byte only.
+  watches I/O and the mark byte only. For large windows prefer
+  `A2_PROFILE_MEM=io` + `-folded` (section 3): `zp` emits one trace line
+  per zero-page access and reached ~2.4 GB at window 2 with no verdict
+  after 30 minutes.
 - **Annotation**: the annotated disassembly is the first one MAME printed
   for an address, which can be stale for self-modifying code. The opcode
   statistics are exact.
