@@ -79,7 +79,25 @@ b1_pty_open:
         ldx     #K_OFT_PTYM
         stx     K_PTY_DIR
 @pair:  sta     K_PTY_PAIR
-        ldx     #1
+;-- A2-1533: one end of each direction per pair, like a real tty.
+;-- Without this, a second master or slave open succeeds and two
+;-- sessions share the pair's rings (inetd's telnet child landed on
+;-- the console shell's pair): pty_open_any's whole busy contract
+;-- (A2-1381) rests on the open failing here. Same direction only:
+;-- the master and the slave are meant to coexist.
+        ldx     K_PTY_PAIR
+        lda     K_PTY_DIR
+        cmp     #K_OFT_PTYS
+        beq     @slvref
+        lda     K_PTY_MREF,x
+        bra     @refd
+@slvref: lda     K_PTY_SREF,x
+@refd:  beq     @fresh
+        lda     #K_ERR_AGAIN
+        jsr     K_PRC_FAIL_A
+        sec
+        rts
+@fresh: ldx     #1
 @scan:  lda     K_OFT_TYPE,x
         beq     @found
         inx

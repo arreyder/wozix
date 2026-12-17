@@ -154,6 +154,14 @@ static int cread_line(char *out, int cap)
 
 static void child_eval(const char *line)
 {
+    const char *lines = getenv("A2_BRIDGE_LINES");
+    if (lines && *lines) {
+        FILE *f = fopen(lines, "a");
+        if (f) {
+            fprintf(f, "%s\n", line);
+            fclose(f);
+        }
+    }
     marker();
     if (strcmp(line, "exit") == 0)
         _exit(0);
@@ -197,6 +205,21 @@ static void child_main(char *const argv[])
 {
     int i, opt_i = 0;
     record_child_pid();
+    {
+        /* A2-1533: record the exact bytes the child receives (the
+         * harness compares them with cmp after the run). */
+        const char *dump = getenv("A2_BRIDGE_DUMP");
+        if (dump && *dump) {
+            FILE *f = fopen(dump, "wb");
+            unsigned char c;
+            while (read(0, &c, 1) > 0)
+                if (f)
+                    fputc(c, f);
+            if (f)
+                fclose(f);
+            _exit(0);
+        }
+    }
     for (i = 0; argv && argv[i]; ++i)
         if (strcmp(argv[i], "-i") == 0)
             opt_i = 1;
@@ -574,6 +597,62 @@ static int run_reconnect(const char *expect, const struct inetd_service *svc)
     return fails ? 1 : 0;
 }
 
+/* --expect bytes: send A2_BRIDGE_IN (cut into A2_BRIDGE_SPLIT writes,
+ * default one) through the bridge and let the stand-in record what it
+ * received (A2_BRIDGE_DUMP) or the lines it evaluated (A2_BRIDGE_LINES).
+ * The byte/line content is asserted by the shell script with cmp/diff;
+ * here we check the bridge relayed and tore down cleanly. */
+static int run_bytes(const struct inetd_service *svc)
+{
+    const char *in_path = getenv("A2_BRIDGE_IN");
+    const char *split_s = getenv("A2_BRIDGE_SPLIT");
+    unsigned char data[512];
+    int n, split = split_s ? atoi(split_s) : 1, i, fd, exited;
+    pid_t pid = -1;
+    FILE *f;
+
+    if (!in_path || !*in_path) {
+        fprintf(stderr, "A2_BRIDGE_IN not set\n");
+        return 2;
+    }
+    f = fopen(in_path, "rb");
+    if (!f) {
+        fprintf(stderr, "cannot read %s\n", in_path);
+        return 2;
+    }
+    n = (int)fread(data, 1, sizeof data, f);
+    fclose(f);
+    if (split < 1)
+        split = 1;
+    if (bridge_fork(&fd, svc, &pid) < 0) {
+        perror("fork");
+        return 2;
+    }
+    if (split == 1) {
+        if (n && write(fd, data, (size_t)n) != n)
+            return 2;
+    } else {
+        int per = (n + split - 1) / split;
+        for (i = 0; i < n; i += per) {
+            int len = n - i < per ? n - i : per;
+            if (write(fd, data + i, (size_t)len) != len)
+                return 2;
+            msleep(30);
+        }
+    }
+    msleep(400);
+    close(fd);
+    exited = wait_exit(pid, 3000);
+    if (!exited)
+        kill_hard(pid);
+    printf("MODE=bytes\n");
+    printf("BYTES=%d\n", n);
+    printf("SPLIT=%d\n", split);
+    printf("BRIDGE_EXITED=%d\n", exited);
+    check(exited, "bridge returned after the stream");
+    return fails ? 1 : 0;
+}
+
 #ifndef A2_1531_PRE_FIX
 static int run_relisten(void)
 {
@@ -641,6 +720,8 @@ int main(int argc, char **argv)
 
     if (strcmp(expect, "hang") == 0 || strcmp(expect, "reconnect") == 0)
         return run_reconnect(expect, &cfg.svc[idx]);
+    if (strcmp(expect, "bytes") == 0)
+        return run_bytes(&cfg.svc[idx]);
 #ifndef A2_1531_PRE_FIX
     if (strcmp(expect, "relisten") == 0)
         return run_relisten();

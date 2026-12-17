@@ -8,7 +8,9 @@ COPYIN_LC into a2emu65 and drives the real syscall bodies with a
 fabricated caller (pid 2, caller bank = aux 0; parm blocks and
 buffers in aux0 $0400-$06FF):
 
-  * PRC_PTY_OPEN (island) allocates the pair; a bad handle refuses;
+  * PRC_PTY_OPEN (island) allocates the pair; a bad handle refuses; a
+    second open of the SAME direction refuses ERR_AGAIN (A2-1533: the
+    one-end-per-direction rule pty_open_any's busy walk rests on);
   * fd 0 = slave, fd 1 = master (PRC_SET_FDOBJ);
   * FDSTAT (island B1_FDSTAT) answers FD_PTYS0/FD_PTYM0 (isatty);
   * TTYGEO on the slave reports 80x24;
@@ -37,7 +39,7 @@ NAMES = ['PRC_PTY_OPEN', 'PRC_SET_FDOBJ', 'B1_CALL', 'PRC_TTYGEO',
          'PRC_CLOSE', 'PCB_PTR_FOR', 'PCB_RD_FIELDS', 'K_PCB_SCRATCH',
          'K_RESULT', 'K_RESULT_ERR', 'K_CURPID', 'K_CURBANK',
          'K_PARMLO', 'K_PARMHI', 'P_FD', 'P_PID', 'P_TMP2',
-         'CPILC_SRC', 'CPILC_SRC_END', 'PTY_S2M', 'ERR_INVAL',
+         'CPILC_SRC', 'CPILC_SRC_END', 'PTY_S2M', 'ERR_INVAL', 'ERR_AGAIN',
          'FD_PTYM0', 'FD_PTYS0', 'FD_PTYS1', 'B1_DUP2', 'OFT_REFCNT', 'PTY_MREF', 'PTY_SREF',
          'PRC_POLL', 'POLL_INIT', 'OFT_TYPE', 'OFT_PIPE', 'PRC_INC_OBJ_A']
 
@@ -140,6 +142,17 @@ start:  sei
         lda K_RESULT_ERR
         sta RES+3
         ; -- bad handle $8E refuses ERR_INVAL
+        ; -- A2-1533: a second master, then a second slave, is busy
+        ; -- (K_RESULT carries the error code on the failure path)
+        lda #FD_PTYM0
+        jsr PRC_PTY_OPEN
+        lda K_RESULT
+        sta RES+44
+        lda #FD_PTYS0
+        jsr PRC_PTY_OPEN
+        lda K_RESULT
+        sta RES+45
+        ; -- bad handle $8E refuses ERR_INVAL
         lda #$8E
         jsr PRC_PTY_OPEN
         lda K_RESULT
@@ -193,22 +206,16 @@ start:  sei
         lda #$06
         sta K_PARMHI
         jsr PRC_WRITE
-        lda K_RESULT_ERR
-        sta RES+11
         lda #$30
         sta K_PARMLO
         lda #$04
         sta K_PARMHI
         jsr PRC_READ
-        lda K_RESULT_ERR
-        sta RES+12
         lda #$38
         sta K_PARMLO
         lda #$04
         sta K_PARMHI
         jsr PRC_READ
-        lda K_RESULT_ERR
-        sta RES+13
         ; -- W2 erase line; slave + echo reads
         lda #$08
         sta K_PARMLO
@@ -258,8 +265,6 @@ start:  sei
         lda #$06
         sta K_PARMHI
         jsr PRC_READ
-        lda K_RESULT_ERR
-        sta RES+24
         ; -- raw mode: MODE @410, W6 "zz" readable with no newline
         lda #$10
         sta K_PARMLO
@@ -305,7 +310,6 @@ start:  sei
         lda #$04
         sta K_PARMHI
         jsr PRC_POLL
-        sta RES+41
         lda K_RESULT
         sta RES+42
         lda K_RESULT_ERR
@@ -506,6 +510,8 @@ def main():
                 bad += 1
                 print('  BAD ' + what)
         check(res[1] == 0 and res[3] == 0 and res[0] != res[2], 'pair opens (%s)' % res[0:4].hex())
+        check(res[44] == sym['ERR_AGAIN'], 'second master open busy ERR_AGAIN (%02X)' % res[44])
+        check(res[45] == sym['ERR_AGAIN'], 'second slave open busy ERR_AGAIN (%02X)' % res[45])
         check(res[4] == sym['ERR_INVAL'] and res[5] == 1, 'bad handle ERR_INVAL (%02X/%02X)' % (res[4], res[5]))
         check(res[6] == sym['FD_PTYM0'] and res[7] == 0, 'fdstat master = FD_PTYM0 (%02X/%02X)' % (res[6], res[7]))
         check(res[8] == sym['FD_PTYS0'] and res[9] == 0, 'fdstat slave = FD_PTYS0 isatty (%02X/%02X)' % (res[8], res[9]))

@@ -8,6 +8,9 @@
 #       (abrupt close: serve() returns, the child is signalled and
 #       reaped, a second session relays) and --expect relisten unit
 #       (a chip socket still settling is retried, bounded). 0 MAME.
+#   A2-1533 adds the wire-decode cases: NVT CR LF / CR NUL (split across
+#   writes too) reach the child as one clean LF-terminated line, and rapid
+#   multi-line typeahead is delivered as two in-order lines.
 #   scripts/test-maux-inetd-bridge-host.sh --repro    additionally:
 #       --expect broken against the pre-fix conf from the base commit
 #       (reproduces the real-silicon no-prompt failure), and --expect
@@ -48,6 +51,51 @@ A2_BRIDGE_MARKER="$MARKER" A2_BRIDGE_CHILD_PID="$CHILD_PID" A2_BRIDGE_STUBBORN=1
 
 echo "== fixed tree: --expect relisten (bounded chip retry) =="
 A2_BRIDGE_CHILD_PID="$CHILD_PID" "$BIN" --expect relisten --conf "$ROOT/etc/inetd.conf"
+
+echo "== A2-1533: NVT byte decode (child's exact stdin) =="
+bytes_case() { # name input split
+    local dump="$ROOT/build/inetd-bytes-$1.dump"
+    rm -f "$dump"
+    A2_BRIDGE_IN="$2" A2_BRIDGE_DUMP="$dump" A2_BRIDGE_SPLIT="${3:-1}" \
+        "$BIN" --expect bytes --conf "$ROOT/etc/inetd.conf" >"$ROOT/build/inetd-bytes-$1.log"
+    if ! cmp -s "$ROOT/build/inetd-bytes-$1.expected" "$dump"; then
+        echo "test-maux-inetd-bridge-host: FAIL $1 (got $(od -An -tx1 "$dump" 2>/dev/null | tr -d '\n'), want $(od -An -tx1 "$ROOT/build/inetd-bytes-$1.expected" | tr -d '\n'))"
+        exit 1
+    fi
+    echo "  ok: $1"
+}
+printf 'uname -a\r\n' > "$ROOT/build/inetd-bytes-crlf.in"
+printf 'uname -a\n'   > "$ROOT/build/inetd-bytes-crlf.expected"
+bytes_case crlf "$ROOT/build/inetd-bytes-crlf.in"
+printf 'uname -a\r\0' > "$ROOT/build/inetd-bytes-crnul.in"
+printf 'uname -a\n'   > "$ROOT/build/inetd-bytes-crnul.expected"
+bytes_case crnul "$ROOT/build/inetd-bytes-crnul.in"
+printf 'uname -a\n' > "$ROOT/build/inetd-bytes-crlf-split.expected"
+bytes_case crlf-split "$ROOT/build/inetd-bytes-crlf.in" 2
+printf 'uname -a\n' > "$ROOT/build/inetd-bytes-crnul-split.expected"
+bytes_case crnul-split "$ROOT/build/inetd-bytes-crnul.in" 2
+printf 'cd home\r\nls\r\n' > "$ROOT/build/inetd-bytes-typeahead.in"
+printf 'cd home\nls\n'       > "$ROOT/build/inetd-bytes-typeahead.expected"
+bytes_case typeahead "$ROOT/build/inetd-bytes-typeahead.in"
+printf 'cd home\nls\n' > "$ROOT/build/inetd-bytes-typeahead-split.expected"
+bytes_case typeahead-split "$ROOT/build/inetd-bytes-typeahead.in" 2
+
+echo "== A2-1533: rapid typeahead lines execute in order =="
+lines_case() { # name split
+    local lf="$ROOT/build/inetd-lines-$1.txt"
+    rm -f "$lf"
+    A2_BRIDGE_IN="$ROOT/build/inetd-bytes-typeahead.in" A2_BRIDGE_LINES="$lf" \
+        A2_BRIDGE_SPLIT="$2" "$BIN" --expect bytes --conf "$ROOT/etc/inetd.conf" >"$ROOT/build/inetd-lines-$1.log"
+    if ! cmp -s "$ROOT/build/inetd-lines-$1.expected" "$lf"; then
+        echo "test-maux-inetd-bridge-host: FAIL lines-$1 (got $(tr '\n' '|' < "$lf"), want $(tr '\n' '|' < "$ROOT/build/inetd-lines-$1.expected"))"
+        exit 1
+    fi
+    echo "  ok: lines-$1"
+}
+printf 'cd home\nls\n' > "$ROOT/build/inetd-lines-one.expected"
+lines_case one 1
+printf 'cd home\nls\n' > "$ROOT/build/inetd-lines-split.expected"
+lines_case split 2
 
 if ((REPRO)); then
     echo "== pre-fix conf ($BASE): --expect broken =="

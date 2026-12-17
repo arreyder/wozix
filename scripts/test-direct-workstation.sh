@@ -83,6 +83,8 @@ timeout 900 python3 -I -B scripts/check-direct-ssc-tx-enable.py "$W" "$W/ws.hdv"
     build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt
 # A2-982: the kernel's chip sockets against sim.c's W5100 socket model
 timeout 900 python3 -I -B scripts/check-direct-ksock.py "$W/sim" "$W/sp.bin" "$W/ws.hdv" "$ROOT"
+# A2-1533: the telnet session on port 23 (PTY pairs, no console collision)
+timeout 900 python3 -I -B scripts/test-maux-inetd-telnet-sim.py "$W/sim" "$W/sp.bin" "$W/ws.hdv" "$ROOT"
 # A2-989: httpd on those sockets and, without a chip, on the serial gateway (about 2 minutes)
 timeout 1800 python3 -I -B scripts/check-direct-httpd.py "$W/sim" "$W/sp.bin" "$W/ws.hdv" "$ROOT"
 # A2-992: httpget and nc as clients on those sockets, and through the gateway without a chip
