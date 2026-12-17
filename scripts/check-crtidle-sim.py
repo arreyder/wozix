@@ -17,7 +17,7 @@ each phase needs its own boot):
     NOT appear in the next command line), the prompt redraws, and
     typing works again.
 
-Relay latency in sim cycles is ~0.3 s per key, so the timed triggers
+--settle is kept at 1M cycles so the +2M wake trigger is not\nheld past the 10 s re-blank (the harness otherwise waits its full\nsettle between triggers).  Relay latency is ~0.3 s per key, so timed
 (+N cycles after the previous keys) are sized well past the typing
 span plus the staged timeout.
 """
@@ -56,7 +56,7 @@ def boot(name, timeout, triggers, until):
     disk, bootfile = stage(name, timeout)
     saved = W / (name + '.save')
     args = [SIM, bootfile, ROM, disk, '--mockingboard',
-            '--settle', '12000000', '--max', '3000000000',
+            '--settle', '1000000', '--max', '3000000000',
             '--save', saved]
     for text, keys in triggers:
         args += ['--on', text, keys]
