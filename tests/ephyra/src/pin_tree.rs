@@ -17,6 +17,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// One pinned file: a path relative to the tree root and its SHA-256.
 #[derive(Clone, Copy)]
@@ -146,6 +147,97 @@ pub fn resolve_with(
 /// The common slice shape: `files[0]` is the probe, env override first.
 pub fn resolve(env_var: &str, siblings: &[&str], files: &[PinFile]) -> Result<PathBuf, String> {
     resolve_with(Some(env_var), siblings, files)
+}
+
+fn git_blob(repo: &Path, rev: &str, rel: &str) -> Option<Vec<u8>> {
+    git(repo, &["cat-file", "-p", &format!("{rev}:{rel}")])
+}
+
+/// Materialize `files` at `rev` from the first repo that has a verified
+/// copy of every one, into a scratch tree keyed by the probe SHA. Every
+/// file is checked against its pin before anything is published, and each
+/// is written through a unique temp file + rename (A2-1420 atomicity), so
+/// concurrent readers never observe a torn file. Identical files are left
+/// untouched. Repos searched: the worktree, then the main `apple2-lab`.
+pub fn materialize_from_git(rev: &str, files: &[PinFile]) -> Result<PathBuf, String> {
+    let probe = files.first().ok_or_else(|| "pin_tree: no files".to_string())?;
+    let root = crate::driver::root();
+    let mut repos: Vec<PathBuf> = vec![root.clone()];
+    if let Some(apple) = root.parent().and_then(|p| p.parent()) {
+        let main = apple.join("apple2-lab");
+        if main.is_dir() {
+            repos.push(main);
+        }
+    }
+    let mut last = String::new();
+    for repo in &repos {
+        let mut contents: Vec<(&str, Vec<u8>)> = Vec::new();
+        let mut ok = true;
+        for f in files {
+            match git_blob(repo, rev, f.rel) {
+                Some(b) if crate::sha256::sha256_hex(&b) == f.sha => contents.push((f.rel, b)),
+                Some(_) => {
+                    last = format!("{rev}:{} does not match its pin", f.rel);
+                    ok = false;
+                    break;
+                }
+                None => {
+                    last = format!("{rev}:{} is not in {}", f.rel, repo.display());
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+        let dir = std::env::temp_dir().join(format!("a2-ephyra-pin-{}", &probe.sha[..16]));
+        static TMPN: AtomicU64 = AtomicU64::new(0);
+        for (rel, bytes) in &contents {
+            let dest = dir.join(rel);
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            if std::fs::read(&dest).unwrap_or_default() == *bytes {
+                continue;
+            }
+            let tmp = dest.with_extension(format!(
+                "tmp{}-{}",
+                std::process::id(),
+                TMPN.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+            std::fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
+        }
+        return Ok(dir);
+    }
+    Err(format!(
+        "no git object {rev} with a verified copy ({}); {last}",
+        repos
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
+}
+
+/// Explicit-revision resolution (A2-1419/A2-1420 callers): the first
+/// candidate whose probe matches wins, else materialize from `rev`.
+pub fn resolve_pinned_tree(
+    candidates: &[PathBuf],
+    rev: &str,
+    files: &[PinFile],
+) -> Result<PathBuf, String> {
+    let probe = files.first().ok_or_else(|| "pin_tree: no files".to_string())?;
+    let mut tried = Vec::new();
+    for c in candidates {
+        if probe_ok(c, probe) {
+            return Ok(c.clone());
+        }
+        tried.push(c.display().to_string());
+    }
+    materialize_from_git(rev, files)
+        .map_err(|e| format!("no pinned tree (tried {}); {e}", tried.join(", ")))
 }
 
 #[cfg(test)]
