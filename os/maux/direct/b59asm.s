@@ -416,3 +416,321 @@ mx_zero:
         bra     .Lzero_chunk
 .Lzero_done:
         rts
+
+; ---------------------------------------------------------------------
+; A2-1402: the A2-1391 mount table in 65C02 assembly. The compiled C of
+; these was ~885 B; the third VFS zone-cache slot costs 1,024 B of .bss,
+; so the helpers pay for it. Field offsets are pinned by asserts in
+; pdos.c; b59ref.h keeps the C twins for the host builds, which do not
+; define __mos__.
+;
+; uint8_t mnt_attach(void): invalidate the zone cache, read the
+; superblock, copy the geometry, check the magic and rebuild the
+; bitmap/inode-table fields. Returns 0 or $27 (E_IO).
+        .section .text.b59mnt,"ax",@progbits
+        .globl  mnt_attach
+mnt_attach:
+        stz     pd+50
+        stz     pd+1082
+        stz     pd+2114
+        lda     #<(pd+6)
+        sta     $02
+        lda     #>(pd+6)
+        sta     $03
+        lda     #1
+        ldx     #0
+        stz     $04
+        stz     $05
+        jsr     mx_cache_get
+        lda     $02
+        ora     $03
+        bne     1f
+        lda     #$27
+        rts
+1:      ldy     #0
+        lda     ($02),y
+        sta     pd+12
+        iny
+        lda     ($02),y
+        sta     pd+13
+        ldy     #4
+        lda     ($02),y
+        sta     pd+14
+        iny
+        lda     ($02),y
+        sta     pd+15
+        ldy     #6
+        lda     ($02),y
+        sta     pd+16
+        iny
+        lda     ($02),y
+        sta     pd+17
+        ldy     #8
+        lda     ($02),y
+        sta     pd+18
+        iny
+        lda     ($02),y
+        sta     pd+19
+        ldy     #16
+        lda     ($02),y
+        sta     pd+22
+        iny
+        lda     ($02),y
+        sta     pd+23
+        ldy     #18
+        lda     ($02),y
+        sta     pd+24
+        iny
+        lda     ($02),y
+        sta     pd+25
+        ldy     #20
+        lda     ($02),y
+        sta     pd+26
+        iny
+        lda     ($02),y
+        sta     pd+27
+        iny
+        lda     ($02),y
+        sta     pd+28
+        iny
+        lda     ($02),y
+        sta     pd+29
+        lda     pd+22
+        cmp     #$78
+        bne     9f
+        lda     pd+23
+        cmp     #$24
+        bne     9f
+        lda     #<pd+38
+        sta     $08
+        lda     #>pd+38
+        sta     $09
+        lda     pd+14
+        sta     $06
+        lda     pd+15
+        sta     $07
+        jsr     .Lsh13
+        lda     #<pd+42
+        sta     $08
+        lda     #>pd+42
+        sta     $09
+        lda     pd+16
+        sta     $06
+        lda     pd+17
+        sta     $07
+        jsr     .Lsh13
+        lda     pd+14
+        clc
+        adc     pd+16
+        adc     #2              ; 2 + imap + zmap (low half)
+        sta     pd+34
+        lda     pd+15
+        adc     pd+17
+        sta     pd+35
+        lda     #0
+        adc     #0
+        sta     pd+36
+        lda     #0
+        adc     #0
+        sta     pd+37
+        lda     #0
+        rts
+9:      lda     #$27
+        rts
+; $06/$07 << 13 into the 4 bytes at $08/$09 (the imap/zmap bit counts)
+.Lsh13:
+        lda     $06
+        and     #7
+        asl
+        asl
+        asl
+        asl
+        asl
+        ldy     #1
+        sta     ($08),y
+        lda     #0
+        ldy     #0
+        sta     ($08),y
+        lda     $06
+        lsr
+        lsr
+        lsr
+        sta     $0E
+        lda     $07
+        asl
+        asl
+        asl
+        asl
+        asl
+        ora     $0E
+        ldy     #2
+        sta     ($08),y
+        lda     $07
+        lsr
+        lsr
+        lsr
+        ldy     #3
+        sta     ($08),y
+        rts
+
+; uint8_t mnt_use(uint8_t idx) -- A = table slot. Flush the current
+; volume, publish the unit for the page-1 upcall, attach the new one.
+        .globl  mnt_use
+mnt_use:
+        pha
+        tax
+        lda     pd+1,x
+        cpx     pd+0
+        bne     1f
+        pla
+        lda     #0
+        rts
+1:      lda     #<(pd+6)
+        sta     $02
+        lda     #>(pd+6)
+        sta     $03
+        jsr     mx_flush
+        sta     $0F
+        txa
+        ora     $0F
+        beq     2f
+        pla
+        lda     #$27
+        rts
+2:      pla
+        pha
+        clc
+        adc     #<(pd+1)
+        sta     $04
+        lda     #>(pd+1)
+        adc     #0
+        sta     $05
+        stz     $02
+        stz     $03
+        lda     #1
+        sta     $06
+        stz     $07
+        lda     #$fc
+        ldx     #$12
+        jsr     b59_copy_out
+        jsr     mnt_attach
+        cmp     #0
+        beq     3f
+        sta     $0F
+        pla
+        lda     #$ff
+        sta     pd+0
+        lda     $0F
+        rts
+3:      pla
+        sta     pd+0
+        jsr     drop_lookup
+        lda     #0
+        rts
+
+; uint8_t path_enter(char *p) -- p in $02/$03. Route an absolute path to
+; its fixed mount point (/, /mnt, /home) and make it fs-relative.
+        .globl  path_enter
+path_enter:
+        lda     $02
+        pha
+        lda     $03
+        pha
+        ldy     #0
+        lda     ($02),y
+        cmp     #$2f
+        beq     1f
+        pla
+        pla
+        lda     #$46
+        rts
+1:      ldy     #1
+        lda     ($02),y
+        cmp     #$6d
+        beq     2f
+        cmp     #$68
+        bne     8f
+        ldy     #2
+        lda     ($02),y
+        cmp     #$6f
+        bne     8f
+        ldy     #3
+        lda     ($02),y
+        cmp     #$6d
+        bne     8f
+        ldy     #4
+        lda     ($02),y
+        cmp     #$65
+        bne     8f
+        ldy     #5
+        lda     ($02),y
+        beq     7f
+        cmp     #$2f
+        beq     7f
+        bra     8f
+2:      ldy     #2
+        lda     ($02),y
+        cmp     #$6e
+        bne     8f
+        ldy     #3
+        lda     ($02),y
+        cmp     #$74
+        bne     8f
+        ldy     #4
+        lda     ($02),y
+        beq     6f
+        cmp     #$2f
+        beq     6f
+        bra     8f
+6:      lda     #1
+        ldx     #4
+        bra     3f
+7:      lda     #2
+        ldx     #5
+        bra     3f
+8:      lda     #0
+        ldx     #0
+3:      txa
+        pha
+        jsr     mnt_use
+        sta     $0F
+        pla
+        tax
+        lda     $0F
+        beq     4f
+        pla
+        pla
+        lda     $0F
+        rts
+4:      pla
+        sta     $03
+        pla
+        sta     $02
+        cpx     #0
+        beq     5f
+        stx     $0E
+        ldy     #0
+10:     tya
+        clc
+        adc     $0E
+        tay
+        lda     ($02),y
+        sta     $0F
+        tya
+        sec
+        sbc     $0E
+        tay
+        lda     $0F
+        sta     ($02),y
+        beq     11f
+        iny
+        bne     10b
+11:     cpy     #0
+        bne     5f
+        lda     #$2f
+        sta     ($02),y
+        iny
+        lda     #0
+        sta     ($02),y
+5:      lda     #0
+        rts

@@ -4,6 +4,7 @@
  * reached only through pd_cin/pd_cout. Size matters here (the bank also holds
  * the Minix library): one global state, helpers kept out of line.
  */
+#include <stddef.h>
 #include "pdos.h"
 #include "kbind.h"       /* where the kernel keeps what whoami() reads */
 
@@ -273,7 +274,7 @@ static NOINLINE void drop_paths(void)
     rc_next = 0;
 }
 
-static NOINLINE void drop_lookup(void)
+NOINLINE void drop_lookup(void)
 {
     drop_paths();
     ref_ino = 0;
@@ -297,12 +298,38 @@ static inline uint8_t unit_at(void)
     return u;
 }
 
+/* A2-1402: the mount helpers are 65C02 assembly in b59asm.s when the
+ * target compiler is in use (the third zone-cache slot pays for them);
+ * the host builds keep the C twins below. The field offsets the assembly
+ * hard-codes are asserted on the target side so the struct cannot drift. */
+#ifdef __mos__
+extern uint8_t mnt_attach(void);
+extern uint8_t mnt_use(uint8_t idx);
+extern uint8_t path_enter(char *p);
+typedef char b59mnt_assert1[(offsetof(pd_t, cur) == 0) ? 1 : -1];
+typedef char b59mnt_assert2[(offsetof(pd_t, mnt) == 1) ? 1 : -1];
+typedef char b59mnt_assert3[(offsetof(pd_t, fs) == 6) ? 1 : -1];
+typedef char b59mnt_assert4[(offsetof(pd_t, fs.s_ninodes) == 12) ? 1 : -1];
+typedef char b59mnt_assert5[(offsetof(pd_t, fs.s_imap_blocks) == 14) ? 1 : -1];
+typedef char b59mnt_assert6[(offsetof(pd_t, fs.s_zmap_blocks) == 16) ? 1 : -1];
+typedef char b59mnt_assert7[(offsetof(pd_t, fs.s_firstdatazone) == 18) ? 1 : -1];
+typedef char b59mnt_assert8[(offsetof(pd_t, fs.s_magic) == 22) ? 1 : -1];
+typedef char b59mnt_assert9[(offsetof(pd_t, fs.s_state) == 24) ? 1 : -1];
+typedef char b59mnt_assert10[(offsetof(pd_t, fs.s_zones) == 26) ? 1 : -1];
+typedef char b59mnt_assert11[(offsetof(pd_t, fs.inode_tab_zone) == 34) ? 1 : -1];
+typedef char b59mnt_assert12[(offsetof(pd_t, fs.imap_bits) == 38) ? 1 : -1];
+typedef char b59mnt_assert13[(offsetof(pd_t, fs.zmap_bits) == 42) ? 1 : -1];
+typedef char b59mnt_assert14[(offsetof(pd_t, fs.cache) == 46) ? 1 : -1];
+#endif
+
 /* A2-1391: the mount paths use this lean attach instead of mx_mount_rw.
  * Every mounted unit was already a bootable Minix volume, the transport is
  * fixed, and the bank cannot carry mx_mount_rw's full validation (1,062 B):
  * this re-reads the superblock, keeps the cheap safety checks and rebuilds
  * the bitmap/inode-table geometry. The caller has flushed the old volume
- * and set SP_VFS_UNIT first; the zone cache is empty for the new one. */
+ * and set SP_VFS_UNIT first; the zone cache is empty for the new one.
+ * A2-1402: the target build uses the assembly twin in b59asm.s. */
+#ifndef __mos__
 static NOINLINE uint8_t mnt_attach(void)
 {
     const uint8_t *sb;
@@ -373,6 +400,7 @@ static NOINLINE uint8_t path_enter(char *p)
     }
     return 0;
 }
+#endif /* !__mos__ */
 
 
 /* The path at arg[off] into path1, looked up into ino/node. */

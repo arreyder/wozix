@@ -59,12 +59,14 @@ typedef struct {
     uint8_t mnt;                /* which mount table slot the inode is on */
 } pd_fd_t;
 
+/* A2-1402: cur/mnt/mounted/slot come FIRST so their offsets do not move
+ * with MX_CACHE_SLOTS (the 65C02 mount helpers address them absolutely). */
 typedef struct {
-    mx_fs_t fs;
-    uint8_t mounted;
-    uint8_t slot;               /* boot slot, for ON_LINE */
-    uint8_t cur;                /* table slot pd.fs holds now (0xFF = none) */
-    uint8_t mnt[MXM_SLOTS];     /* units: 0 root, 1 /mnt, 2 /home; 0 = off */
+    uint8_t cur;                /* 0: table slot pd.fs holds now (0xFF = none) */
+    uint8_t mnt[MXM_SLOTS];     /* 1: units, 0 root, 1 /mnt, 2 /home; 0 = off */
+    uint8_t mounted;            /* 4 */
+    uint8_t slot;               /* 5: boot slot, for ON_LINE */
+    mx_fs_t fs;                 /* 6 */
     pd_fd_t fd[PD_MAXFD];
     char prefix[PD_PATH_MAX + 2];       /* "/.../", always ends in '/' */
 } pd_t;
