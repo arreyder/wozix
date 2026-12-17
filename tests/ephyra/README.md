@@ -51,7 +51,7 @@ CARGO_BUILD_JOBS=6 cargo run -- perfreplay <perfcase.json> [--mutate] # two iden
 CARGO_BUILD_JOBS=6 cargo run -- tinycase <tinycase.json> [--mutate]  # #6 tinyfmt {"v":i32,"h":u16} (A2-1100)
 CARGO_BUILD_JOBS=6 cargo run -- tinyreplay <tinycase.json> [--mutate] # two identical tinyfmt runs or exit 1
 CARGO_BUILD_JOBS=6 cargo run -- campaign [--cases 150] [--smoke] [--seeds 0xA21100,0xA21101] [--out PATH]
-    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 94 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276), rc_conf_parse (A2-1278), httpd_core_parse (A2-1280), telnet_iac_proto (A2-1283), pwdb_pwhash (A2-1285), spflash_core (A2-1300), inetd_telnet_text (A2-1302), bye_unit_handoff (A2-1306), idle_t1_rearm (A2-1309), a2bench_boot (A2-1305), bye_root_handoff (A2-1313), ssc_hold_tx_dirty (A2-1316), a2benchctl_wire (A2-1310), a2boot_auto_select (A2-1325), ksock_udp_reply (A2-1323), ksock_udp_mailbox (A2-1327), a2boot_c010_uname (A2-1331), msh_line_edit (A2-1332), userdb_core (A2-1339), spflash_direct_root (A2-1344), a2bench_by_handoff (A2-1345), a2boot_c010_release (A2-1347), bye_unit_chainboot (A2-1352), spflash_kernel_root (A2-1359), cogsbench_math_framing (A2-1364), cogsctl_framing (A2-1363), cogs_timesync_rtc (A2-1367), a2hud_progress (A2-1369), cogs_drv_fifo (A2-1371), lsslot_hw_ids (A2-1375), maux_resolve_route (A2-1380), cogs_async_fetch (A2-1394), cogs_offload_callers (A2-1401), pty_a2xterm_poll (A2-1405), cogs_hash_pkg_manifest (A2-1408), ls_shellsort_readdir (A2-1420), cogs_resolve_fallthrough (A2-1430), cogs_phasec_stepb_contract (A2-1439), bench_cmd_audit_contract (A2-1445), vfs_mount_fallback (A2-1459), verbose_boot_rc_conf (A2-1462), a2xterm_mock_x11_spans (A2-1464), ansi_color_remote (A2-1472), top_coproc_panel (A2-1475), wozix_ssh_bridge (A2-1476), crtblank_screensaver (A2-1479), lsslot_cleanroom_sigs (A2-1483), crtblank_color_gate (A2-1487), a2xterm_sgr_lc_overlay (A2-1491), dead_code_trampolines (A2-1493), rc3_p0_fixes (A2-1496)
+    [--failure-ticket PATH | --failure-ticket-dir DIR] [--force-failure SLICE]  # 95 slices; nfscp_xdr|msh_redir (A2-1163), prodoscp_fatcp (A2-1169), nfscp (A2-1178), chime_ay (A2-1183), a2minix_populate (A2-1202), bc_zpage (A2-1208), a2minix_diff (A2-1212), waitcore_childcount (A2-1216), httpd_guestbook (A2-1220), dirty_mount_fsck (A2-1226), fd_bitmap (A2-1232), dirty_cycle (A2-1236), a2boot_select (A2-1241), svc_inetd_auto (A2-1259), getty_service_irq (A2-1261), cb_pool_geom (A2-1265), a2xterm_cr_font (A2-1267), lsslot_via_probe (A2-1268), ping_telnet_guard (A2-1269), ed_dirty_write (A2-1270), getty_ssc_irq (A2-1271), tmpfs_dispatch_ops (A2-1273), telnet_iac_codec (A2-1275), inetd_conf_parse (A2-1276), rc_conf_parse (A2-1278), httpd_core_parse (A2-1280), telnet_iac_proto (A2-1283), pwdb_pwhash (A2-1285), spflash_core (A2-1300), inetd_telnet_text (A2-1302), bye_unit_handoff (A2-1306), idle_t1_rearm (A2-1309), a2bench_boot (A2-1305), bye_root_handoff (A2-1313), ssc_hold_tx_dirty (A2-1316), a2benchctl_wire (A2-1310), a2boot_auto_select (A2-1325), ksock_udp_reply (A2-1323), ksock_udp_mailbox (A2-1327), a2boot_c010_uname (A2-1331), msh_line_edit (A2-1332), userdb_core (A2-1339), spflash_direct_root (A2-1344), a2bench_by_handoff (A2-1345), a2boot_c010_release (A2-1347), bye_unit_chainboot (A2-1352), spflash_kernel_root (A2-1359), cogsbench_math_framing (A2-1364), cogsctl_framing (A2-1363), cogs_timesync_rtc (A2-1367), a2hud_progress (A2-1369), cogs_drv_fifo (A2-1371), lsslot_hw_ids (A2-1375), maux_resolve_route (A2-1380), cogs_async_fetch (A2-1394), cogs_offload_callers (A2-1401), pty_a2xterm_poll (A2-1405), cogs_hash_pkg_manifest (A2-1408), ls_shellsort_readdir (A2-1420), cogs_resolve_fallthrough (A2-1430), cogs_phasec_stepb_contract (A2-1439), bench_cmd_audit_contract (A2-1445), vfs_mount_fallback (A2-1459), verbose_boot_rc_conf (A2-1462), a2xterm_mock_x11_spans (A2-1464), ansi_color_remote (A2-1472), top_coproc_panel (A2-1475), wozix_ssh_bridge (A2-1476), crtblank_screensaver (A2-1479), lsslot_cleanroom_sigs (A2-1483), crtblank_color_gate (A2-1487), a2xterm_sgr_lc_overlay (A2-1491), dead_code_trampolines (A2-1493), rc3_p0_fixes (A2-1496), crt_auto_blank_contract (A2-1500)
 CARGO_BUILD_JOBS=6 cargo run -- guestcov [--slice copy|bank1] [--cases 24] [--out PATH]  # A2-1135 generator comparison
 tests/ephyra/scripts/run-campaign.sh [--cases 150] [--out PATH]  # same, under the 4 GiB cap
 ```
@@ -2013,3 +2013,24 @@ spellings. All 82 slices pass `campaign --smoke` with the switch on.
   text-model checks. 11 mutations (`Rc3*`) across cogs open, cogs
   lease, patch, inetd and banner, all killed with a per-mutant audit
   log written outside the reserved `/tmp/wozix-ephyra-*` prefix.
+
+## A2-1500 slice (`crt_auto_blank_contract`, ROCK-95)
+
+- **`crt_auto_blank_contract` (`src/crt_auto_blank.rs`)**: pins the
+  A2-1494 (`77c00a9f`) `P2-CRT-AUTO-BLANK` invariants via `pin_tree`
+  git-object fallback (`apps/maux/crtidle_core.h`, `apps/maux/mshwrap.c`,
+  `etc/rc.conf`). The pinned pure-C `crtidle_core.h` runs verbatim as a
+  generated host driver: `CRTBLANK_TIMEOUT` parsing (default 300, 0
+  disables, clamp 86400, invalid/negative falls back), the byte-wise
+  `/etc/rc.conf` scanner (comments, first-assignment-wins, CR and
+  high-bit tolerant, EOF without newline counts), the local-console
+  device gate (`SYS_FDSTAT` $80-$83 only; SSC $85, PTY $86-$8D and
+  pipes/files/sockets bypass), idle deadline / poll budget / 32-bit
+  tick wraparound, and the clean-prompt tail matcher (the 7-bit mask
+  lives in `mshwrap.c`'s relay; the matcher itself is exact). The
+  `mshwrap.c` call sites (env, both-fd gate, mask, expiry/deadline,
+  blanker argv) and the `CRTBLANK_TIMEOUT=300` rc.conf default are
+  SHA-256 + text pinned. 16 mutations (`Cab*`) across parse, scan,
+  console, deadline, tail, wrapper text and rc.conf, all killed with
+  a per-mutant audit log outside the reserved `/tmp/wozix-ephyra-*`
+  prefix.

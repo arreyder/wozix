@@ -20562,3 +20562,175 @@ pub fn rc3_shrink_candidates(c: &Rc3Case) -> Vec<Rc3Case> {
     });
     v
 }
+
+/// Upper bound on inputs per `CabCase` (ROCK-95, A2-1500).
+pub const CAB_MAX_INPUTS: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CabInput {
+    pub kind: u8,
+    pub p0: u32,
+    pub p1: u32,
+    pub p2: u32,
+    pub p3: u32,
+    pub p4: u32,
+    pub p5: u32,
+    pub p6: u32,
+    pub p7: u32,
+}
+
+impl CabInput {
+    fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32, p4: u32, p5: u32, p6: u32, p7: u32) -> CabInput {
+        CabInput { kind, p0, p1, p2, p3, p4, p5, p6, p7 }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CabCase {
+    pub inputs: Vec<CabInput>,
+}
+
+impl CabCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > CAB_MAX_INPUTS {
+            return false;
+        }
+        for i in &self.inputs {
+            match i.kind {
+                0 => if i.p0 > 11 || [i.p1, i.p2, i.p3, i.p4, i.p5, i.p6, i.p7].iter().any(|v| *v != 0) { return false; },
+                1 => if i.p0 > 12 || [i.p1, i.p2, i.p3, i.p4, i.p5, i.p6, i.p7].iter().any(|v| *v != 0) { return false; },
+                2 => if i.p0 > 255 || [i.p1, i.p2, i.p3, i.p4, i.p5, i.p6, i.p7].iter().any(|v| *v != 0) { return false; },
+                3 => if i.p0 > 3 || i.p2 > 20_000_000 || [i.p3, i.p4, i.p5, i.p6, i.p7].iter().any(|v| *v != 0) { return false; },
+                4 => if i.p0 > 7 || [i.p1, i.p2, i.p3, i.p4, i.p5, i.p6, i.p7].iter().any(|v| *v != 0) { return false; },
+                5 => if i.p0 > 3 || i.p1 > 255 || i.p2 > 20_000_000 || i.p3 > 1 || [i.p4, i.p5, i.p6, i.p7].iter().any(|v| *v != 0) { return false; },
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 2
+            + self.inputs.iter().map(|i| {
+                1 + (i.p0 > 0) as u64 + (i.p1 > 0) as u64 + (i.p2 > 0) as u64 + (i.p3 > 0) as u64
+                    + (i.p0 / 16) as u64 + (i.p1 / 1024) as u64 + (i.p2 / 65536) as u64 + (i.p3 / 1024) as u64
+            }).sum::<u64>()
+    }
+}
+
+/// One tripwire per ROCK-95 mutation family.
+pub fn cab_witness_inputs() -> Vec<CabInput> {
+    // Exactly CAB_MAX_INPUTS: one tripwire per mutation family, so the
+    // witness case (and the gen fallback) carries every killer.
+    vec![
+        CabInput::new(0, 7, 0, 0, 0, 0, 0, 0, 0),
+        CabInput::new(1, 1, 0, 0, 0, 0, 0, 0, 0),
+        CabInput::new(1, 2, 0, 0, 0, 0, 0, 0, 0),
+        CabInput::new(1, 4, 0, 0, 0, 0, 0, 0, 0),
+        CabInput::new(1, 6, 0, 0, 0, 0, 0, 0, 0),
+        CabInput::new(1, 9, 0, 0, 0, 0, 0, 0, 0),
+        CabInput::new(1, 10, 0, 0, 0, 0, 0, 0, 0),
+        CabInput::new(2, 0x83, 0, 0, 0, 0, 0, 0, 0),
+        CabInput::new(2, 0x85, 0, 0, 0, 0, 0, 0, 0),
+        CabInput::new(3, 2, 0, 18000, 0, 0, 0, 0, 0),
+        CabInput::new(3, 0, 100, 5000, 0, 0, 0, 0, 0),
+        CabInput::new(3, 2, 1000, 61, 0, 0, 0, 0, 0),
+        CabInput::new(3, 1, 0xFFFF_FFF0, 100, 0, 0, 0, 0, 0),
+        CabInput::new(4, 0, 0, 0, 0, 0, 0, 0, 0),
+        CabInput::new(4, 4, 0, 0, 0, 0, 0, 0, 0),
+        CabInput::new(5, 1, 0x83, 100, 1, 0, 0, 0, 0),
+    ]
+}
+
+fn cab_input(g: &mut Source) -> CabInput {
+    match g.int(0u32..6) {
+        0 => CabInput::new(0, g.int(0u32..12), 0, 0, 0, 0, 0, 0, 0),
+        1 => CabInput::new(1, g.int(0u32..13), 0, 0, 0, 0, 0, 0, 0),
+        2 => CabInput::new(2, g.int(0u32..256), 0, 0, 0, 0, 0, 0, 0),
+        3 => CabInput::new(3, g.int(0u32..4), g.int(0u32..=0xFFFF_FFFF), g.int(0u32..20_000_001), 0, 0, 0, 0, 0),
+        4 => CabInput::new(4, g.int(0u32..8), 0, 0, 0, 0, 0, 0, 0),
+        _ => CabInput::new(5, g.int(0u32..4), g.int(0u32..256), g.int(0u32..20_000_001), g.int(0u32..2), 0, 0, 0, 0),
+    }
+}
+
+fn gen_cab(g: &mut Source) -> CabCase {
+    let mut inputs: Vec<CabInput> = Vec::new();
+    match g.int(0u32..4) {
+        0 => inputs = cab_witness_inputs(),
+        _ => {
+            let n = g.int(1u32..=CAB_MAX_INPUTS as u32);
+            for _ in 0..n {
+                inputs.push(cab_input(g));
+            }
+        }
+    }
+    inputs.truncate(CAB_MAX_INPUTS);
+    let case = CabCase { inputs };
+    if case.in_support() {
+        case
+    } else {
+        CabCase { inputs: cab_witness_inputs()[..CAB_MAX_INPUTS].to_vec() }
+    }
+}
+
+fn shrink_cab(c: &CabCase, visitor: &mut dyn FnMut(CabCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let parent = c.clone();
+    let parent_size = c.size();
+    let emit = |cand: CabCase, visitor: &mut dyn FnMut(CabCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != parent && cand.size() < parent_size && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 {
+        let mut cand = c.clone();
+        cand.inputs.pop();
+        emit(cand, visitor)?;
+    }
+    for idx in 0..c.inputs.len() {
+        for field in 0..4usize {
+            let mut cand = c.clone();
+            let f = match field {
+                0 => &mut cand.inputs[idx].p0,
+                1 => &mut cand.inputs[idx].p1,
+                2 => &mut cand.inputs[idx].p2,
+                _ => &mut cand.inputs[idx].p3,
+            };
+            if *f == 0 {
+                continue;
+            }
+            *f = 0;
+            emit(cand, visitor)?;
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_cab(c: &CabCase, g: &mut Source) -> CabCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = cab_input(g);
+    } else if m.inputs.len() < CAB_MAX_INPUTS {
+        m.inputs.push(cab_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the crt_auto_blank_contract slice, shrinker/mutator attached.
+pub fn cab_gen() -> impl ephyra::Gen<Value = CabCase> {
+    gen_cab.with_shrink(shrink_cab).with_mutate(mutate_cab).boxed()
+}
+
+/// One-step shrink candidates for a case (A2-1089 regression helper).
+pub fn cab_shrink_candidates(c: &CabCase) -> Vec<CabCase> {
+    let mut v = Vec::new();
+    let _ = shrink_cab(c, &mut |cand| {
+        v.push(cand);
+        ControlFlow::Continue(())
+    });
+    v
+}
