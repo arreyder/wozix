@@ -19217,3 +19217,256 @@ fn mutate_crt(c: &CrtCase, g: &mut Source) -> CrtCase {
 pub fn crt_gen() -> impl ephyra::Gen<Value = CrtCase> {
     gen_crt.with_shrink(shrink_crt).with_mutate(mutate_crt).boxed()
 }
+
+// ---- lsslot_cleanroom_sigs slice (A2-1483, ROCK-90) ----
+
+/// Upper bound on inputs per `LscCase` (witness bundle needs 73).
+
+/// One lsslot_cleanroom_sigs scenario:
+///   kind 0 (classify): `p0..p5` = $Cn01/$Cn03/$Cn05/$Cn07/$Cn0B/$Cn0C;
+///   kind 1 (softSP tag): `p0` = page pattern index (see driver table);
+///   kind 2 (CoGS samples): `p0` = variant index (see driver table);
+///   kind 3 (label precedence): `p0` = internal, `p1` = ROM class id,
+///   `p2` = softsp, `p3` = cogs, `p4` = w5100, `p5` = via,
+///   `p6` = a2pico2;
+///   kind 4 (top slot name): `p0` = kernel slot class;
+///   kind 5 (NSC registers): `p0` = variant index (see driver table);
+///   kind 6 (CRC/A2Pico2 page): `p0` = page pattern index;
+///   kind 7 (probe gates): `p0` = internal, `p1` = ROM class id,
+///   `p2` = softsp, `p3` = cogs result, `p4` = w5100 result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LscInput {
+    pub kind: u8,
+    pub p0: u32,
+    pub p1: u32,
+    pub p2: u32,
+    pub p3: u32,
+    pub p4: u32,
+    pub p5: u32,
+    pub p6: u32,
+    pub p7: u32,
+}
+
+impl LscInput {
+    fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32, p4: u32, p5: u32, p6: u32, p7: u32) -> LscInput {
+        LscInput { kind, p0, p1, p2, p3, p4, p5, p6, p7 }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LscCase {
+    pub inputs: Vec<LscInput>,
+}
+
+impl LscCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= LSC_MAX_INPUTS
+            && self.inputs.iter().all(|i| match i.kind {
+                0 => [i.p0, i.p1, i.p2, i.p3, i.p4, i.p5].iter().all(|v| *v <= 255)
+                    && i.p6 == 0 && i.p7 == 0,
+                1 => i.p0 <= 7 && i.p1 == 0 && i.p2 == 0 && i.p3 == 0 && i.p4 == 0 && i.p5 == 0 && i.p6 == 0 && i.p7 == 0,
+                2 => i.p0 <= 8 && i.p1 == 0 && i.p2 == 0 && i.p3 == 0 && i.p4 == 0 && i.p5 == 0 && i.p6 == 0 && i.p7 == 0,
+                3 => i.p0 <= 1 && i.p1 <= 12 && [i.p2, i.p3, i.p4, i.p5, i.p6].iter().all(|v| *v <= 1) && i.p7 == 0,
+                4 => i.p0 <= 5 && i.p1 == 0 && i.p2 == 0 && i.p3 == 0 && i.p4 == 0 && i.p5 == 0 && i.p6 == 0 && i.p7 == 0,
+                5 => i.p0 <= 9 && i.p1 == 0 && i.p2 == 0 && i.p3 == 0 && i.p4 == 0 && i.p5 == 0 && i.p6 == 0 && i.p7 == 0,
+                6 => i.p0 <= 4 && i.p1 == 0 && i.p2 == 0 && i.p3 == 0 && i.p4 == 0 && i.p5 == 0 && i.p6 == 0 && i.p7 == 0,
+                7 => i.p0 <= 1 && i.p1 <= 12 && [i.p2, i.p3, i.p4].iter().all(|v| *v <= 1)
+                    && i.p5 == 0 && i.p6 == 0 && i.p7 == 0,
+                _ => false,
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64
+            + self.inputs.iter().map(|i| {
+                (i.kind as u64) + i.p0 as u64 + i.p1 as u64 + i.p2 as u64 + i.p3 as u64
+                    + i.p4 as u64 + i.p5 as u64 + i.p6 as u64 + i.p7 as u64
+            }).sum::<u64>()
+    }
+}
+
+pub const LSC_MAX_INPUTS: usize = 80;
+
+/// One tripwire per `lsslot_cleanroom_sigs::LSC_MUTATIONS` family.
+pub fn lsc_witness_inputs() -> Vec<LscInput> {
+    let mut v: Vec<LscInput> = Vec::new();
+    // Classify: SSC/mouse/printer/pascal generic, SmartPort $00/$03,
+    // Disk II, ProDOS block other-$Cn07, one-byte-off negatives, empty.
+    for (a, b, c, d, e, f) in [
+        (0u32, 0u32, 0x38u32, 0x18u32, 0x01u32, 0x31u32),
+        (0, 0, 0x38, 0x18, 0x01, 0x20),
+        (0, 0, 0x38, 0x18, 0x01, 0x10),
+        (0, 0, 0x38, 0x18, 0x01, 0x11),
+        (0, 0, 0x38, 0x18, 0x01, 0x99),
+        (0x20, 0x00, 0x03, 0x00, 0, 0),
+        (0x20, 0x00, 0x03, 0x03, 0, 0),
+        (0x20, 0x00, 0x03, 0x3C, 0, 0),
+        (0x20, 0x00, 0x03, 0x42, 0, 0),
+        (0x20, 0x01, 0x03, 0x00, 0, 0),
+        (0x21, 0x00, 0x03, 0x00, 0, 0),
+        (0, 0, 0x38, 0x18, 0x02, 0x31),
+        (0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF),
+        (0, 0, 0, 0, 0, 0),
+        (0x20, 0x00, 0x04, 0x00, 0, 0),
+        (0, 0, 0x38, 0x19, 0x01, 0x31),
+    ] {
+        v.push(LscInput::new(0, a, b, c, d, e, f, 0, 0));
+    }
+    for pat in 0..=7u32 {
+        v.push(LscInput::new(1, pat, 0, 0, 0, 0, 0, 0, 0));
+    }
+    for var in 0..=8u32 {
+        v.push(LscInput::new(2, var, 0, 0, 0, 0, 0, 0, 0));
+    }
+    // Label precedence corners.
+    for (i, t, ss, cg, w5, via, p2) in [
+        (0u32, 1u32, 0u32, 0u32, 0u32, 0u32, 0u32),
+        (0, 1, 1, 0, 0, 0, 0),
+        (0, 1, 0, 0, 0, 0, 1),
+        (0, 0, 0, 1, 1, 1, 0),
+        (0, 0, 0, 0, 1, 0, 0),
+        (0, 0, 0, 0, 0, 1, 0),
+        (0, 4, 0, 0, 0, 0, 0),
+        (0, 9, 0, 0, 0, 0, 0),
+        (1, 0, 0, 1, 1, 0, 0),
+        (1, 0, 0, 0, 0, 0, 0),
+        (1, 2, 0, 0, 0, 0, 0),
+    ] {
+        v.push(LscInput::new(3, i, t, ss, cg, w5, via, p2, 0));
+    }
+    for cls in 0..=5u32 {
+        v.push(LscInput::new(4, cls, 0, 0, 0, 0, 0, 0, 0));
+    }
+    for var in 0..=9u32 {
+        v.push(LscInput::new(5, var, 0, 0, 0, 0, 0, 0, 0));
+    }
+    for pat in 0..=4u32 {
+        v.push(LscInput::new(6, pat, 0, 0, 0, 0, 0, 0, 0));
+    }
+    for (i, t, ss, cg, w5) in [
+        (0u32, 0u32, 0u32, 0u32, 0u32), (0, 0, 0, 0, 1), (1, 1, 0, 0, 0),
+        (0, 1, 0, 0, 0), (0, 1, 1, 0, 0), (0, 1, 0, 1, 0), (0, 2, 0, 0, 0),
+        (1, 0, 0, 1, 1),
+    ] {
+        v.push(LscInput::new(7, i, t, ss, cg, w5, 0, 0, 0));
+    }
+    v
+}
+
+fn lsc_input(g: &mut Source) -> LscInput {
+    match g.int(0u32..8) {
+        0 => {
+            let mut b = |opts: &[u32]| opts[g.int(0u32..opts.len() as u32) as usize];
+            LscInput::new(
+                0,
+                b(&[0, 0x20, 0x21, 0xFF]), b(&[0, 0, 1, 0xFF]),
+                b(&[0x38, 0x03, 0x04, 0]), b(&[0x18, 0x00, 0x03, 0x3C, 0x42]),
+                b(&[0x01, 0x02, 0]), b(&[0x31, 0x20, 0x11, 0x99, 0]),
+                0, 0,
+            )
+        }
+        1 => LscInput::new(1, g.int(0u32..8), 0, 0, 0, 0, 0, 0, 0),
+        2 => LscInput::new(2, g.int(0u32..9), 0, 0, 0, 0, 0, 0, 0),
+        3 => LscInput::new(
+            3, g.int(0u32..2), g.int(0u32..13), g.int(0u32..2), g.int(0u32..2),
+            g.int(0u32..2), g.int(0u32..2), g.int(0u32..2), 0,
+        ),
+        4 => LscInput::new(4, g.int(0u32..6), 0, 0, 0, 0, 0, 0, 0),
+        5 => LscInput::new(5, g.int(0u32..10), 0, 0, 0, 0, 0, 0, 0),
+        6 => LscInput::new(6, g.int(0u32..5), 0, 0, 0, 0, 0, 0, 0),
+        _ => LscInput::new(
+            7, g.int(0u32..2), g.int(0u32..13), g.int(0u32..2), g.int(0u32..2),
+            g.int(0u32..2), 0, 0, 0,
+        ),
+    }
+}
+
+fn gen_lsc(g: &mut Source) -> LscCase {
+    let mut inputs: Vec<LscInput> = Vec::new();
+    match g.int(0u32..5) {
+        0 => inputs = lsc_witness_inputs(),
+        1 => {
+            for pat in 0..=7u32 {
+                inputs.push(LscInput::new(1, pat, 0, 0, 0, 0, 0, 0, 0));
+            }
+            for var in 0..=9u32 {
+                inputs.push(LscInput::new(5, var, 0, 0, 0, 0, 0, 0, 0));
+            }
+        }
+        2 => {
+            let n = g.int(2usize..=LSC_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(lsc_input(g));
+            }
+        }
+        3 => {
+            inputs = vec![lsc_input(g), lsc_input(g)];
+        }
+        _ => {
+            let n = g.int(1usize..=LSC_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(lsc_input(g));
+            }
+        }
+    }
+    inputs.truncate(LSC_MAX_INPUTS);
+    LscCase { inputs }
+}
+
+fn shrink_lsc(c: &LscCase, visitor: &mut dyn FnMut(LscCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: LscCase, visitor: &mut dyn FnMut(LscCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(LscCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        for field in 0..4usize {
+            let old = match field {
+                0 => c.inputs[i].p0,
+                1 => c.inputs[i].p1,
+                2 => c.inputs[i].p2,
+                _ => c.inputs[i].p3,
+            };
+            if old == 0 {
+                continue;
+            }
+            let mut cand = c.clone();
+            match field {
+                0 => cand.inputs[i].p0 = 0,
+                1 => cand.inputs[i].p1 = 0,
+                2 => cand.inputs[i].p2 = 0,
+                _ => cand.inputs[i].p3 = 0,
+            }
+            if !cand.in_support() {
+                continue;
+            }
+            try_visit(cand, visitor)?;
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_lsc(c: &LscCase, g: &mut Source) -> LscCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = lsc_input(g);
+    } else if m.inputs.len() < LSC_MAX_INPUTS {
+        m.inputs.push(lsc_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the lsslot_cleanroom_sigs slice, shrinker/mutator attached.
+pub fn lsc_gen() -> impl ephyra::Gen<Value = LscCase> {
+    gen_lsc.with_shrink(shrink_lsc).with_mutate(mutate_lsc).boxed()
+}

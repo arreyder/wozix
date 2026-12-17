@@ -71,6 +71,7 @@ use crate::case::{
     TpcCase, tpc_gen,
     WsbCase, wsb_gen,
     CrtCase, crt_gen,
+    LscCase, lsc_gen,
     LhiCase, LhiInput, lhi_gen,
     CdfCase, cdf_gen,
     MrrCase, mrr_gen,
@@ -1992,6 +1993,7 @@ find_arms! {
     "top_coproc_panel" => tpc_gen(), TpcCase, crate::top_coproc_panel::run_tpc_clean;
     "wozix_ssh_bridge" => wsb_gen(), WsbCase, crate::wozix_ssh_bridge::run_wsb_clean;
     "crtblank_screensaver" => crt_gen(), CrtCase, crate::crtblank_screensaver::run_crt_clean;
+    "lsslot_cleanroom_sigs" => lsc_gen(), LscCase, crate::lsslot_cleanroom_sigs::run_lsc_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4750,7 +4752,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 89] = [
+const SLICES: [(&str, SliceFn); 90] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4840,6 +4842,7 @@ const SLICES: [(&str, SliceFn); 89] = [
     ("top_coproc_panel", run_tpc_slice),
     ("wozix_ssh_bridge", run_wsb_slice),
     ("crtblank_screensaver", run_crt_slice),
+    ("lsslot_cleanroom_sigs", run_lsc_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -7514,6 +7517,74 @@ fn run_crt_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("crtblank_screensaver", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_lsc_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<LscCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_lsslot_cleanroom_sigs", seed, budget), lsc_gen(), |case: LscCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind {
+                    0 => "rom_classify".into(),
+                    1 => "softsp_tag".into(),
+                    2 => "cogs_samples".into(),
+                    3 => "label_precedence".into(),
+                    4 => "top_slot_names".into(),
+                    5 => "nsc_bcd_valid".into(),
+                    6 => "crc_pico2_page".into(),
+                    _ => "probe_gates".into(),
+                });
+                if inp.kind == 3 && inp.p3 == 1 {
+                    a.coverage.insert("cogs_precedence".into());
+                }
+                if inp.kind == 7 && inp.p0 == 1 {
+                    a.coverage.insert("internal_rom_gates".into());
+                }
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::lsslot_cleanroom_sigs::run_lsc_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::lsslot_cleanroom_sigs::lsc_witness_case());
+    let modes = crate::lsslot_cleanroom_sigs::LSC_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::lsslot_cleanroom_sigs::run_lsc(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::lsslot_cleanroom_sigs::run_lsc(c, crate::lsslot_cleanroom_sigs::LscMut::Clean),
+            crate::lsslot_cleanroom_sigs::run_lsc(c, crate::lsslot_cleanroom_sigs::LscMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("lsslot_cleanroom_sigs", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 fn run_pt_slice(seeds: &[u64], per_seed: u64) -> SliceReport {

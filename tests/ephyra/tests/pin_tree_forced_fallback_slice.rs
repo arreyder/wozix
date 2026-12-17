@@ -36,6 +36,7 @@ fn forced_fallback_resolves_every_pinned_slice() {
     check("top_coproc_panel", a2::top_coproc_panel::tpc_tree(), a2::top_coproc_panel::tpc_pins);
     check("wozix_ssh_bridge", a2::wozix_ssh_bridge::wsb_tree(), a2::wozix_ssh_bridge::wsb_pins);
     check("crtblank_screensaver", a2::crtblank_screensaver::crt_tree(), a2::crtblank_screensaver::crt_pins);
+    check("lsslot_cleanroom_sigs", a2::lsslot_cleanroom_sigs::lsc_tree(), a2::lsslot_cleanroom_sigs::lsc_pins);
     check("cogs_aq_once_lease", a2::cogs_aq_once_lease::ca_tree(), a2::cogs_aq_once_lease::ca_pins);
     check("cogs_async_fetch", a2::cogs_async_fetch::caf_tree(), a2::cogs_async_fetch::caf_pins);
     check("cogs_hash_pkg_manifest", a2::cogs_hash_pkg_manifest::hp_tree(), a2::cogs_hash_pkg_manifest::hp_pins);
