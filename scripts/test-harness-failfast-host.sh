@@ -123,5 +123,19 @@ out=$(CCACHE_DIR="$TMP/ccache" python3 scripts/rock-doctor.py --check --tmp-dir 
 printf '%s' "$out" | python3 -c 'import json,sys; d=json.load(sys.stdin); m={c["name"]:c["status"] for c in d["checks"]}; sys.exit(0 if m.get("stale_tmp")=="warn" and "repo" in m else 1)'
 note $? "rock-doctor --check --json flags stale_tmp warn (rc=$rc)"
 
+echo "== A2-1447: a2-ctxpack-helper strict gates (CB-04) =="
+if [ -f scripts/a2-ctxpack-helper.py ]; then
+    out=$(python3 scripts/a2-ctxpack-helper.py --self-test 2>&1); rc=$?
+    { [ $rc -eq 0 ] && case "$out" in *"SELF-TEST PASS"*) true;; *) false;; esac; }; note $? "a2-ctxpack-helper --self-test: strict/worklist/stamp (rc=$rc)"
+    printf 'pack-a: OK\nwarn: pack-b stale built_at_sha\n' > "$TMP/ctx-warn.txt"
+    out=$(python3 scripts/a2-ctxpack-helper.py --strict-check --input "$TMP/ctx-warn.txt" 2>/dev/null); rc=$?
+    [ $rc -eq 1 ]; note $? "CLI --strict-check --input exits 1 on warn line (rc=$rc)"
+    printf 'pack-a: OK\n' > "$TMP/ctx-clean.txt"
+    out=$(python3 scripts/a2-ctxpack-helper.py --strict-check --input "$TMP/ctx-clean.txt" 2>/dev/null); rc=$?
+    [ $rc -eq 0 ]; note $? "CLI --strict-check --input exits 0 when clean (rc=$rc)"
+else
+    echo "  skip ctxpack helper (scripts/a2-ctxpack-helper.py not shipped)"
+fi
+
 echo "harness-failfast-host: PASS=$PASS FAIL=$FAIL elapsed=${START:+}$(ms)ms"
 [ "$FAIL" = 0 ] && [ "$PASS" -ge 10 ]
