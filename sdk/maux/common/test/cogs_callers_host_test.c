@@ -18,6 +18,8 @@
 
 #include <cogs.h>
 
+#include "cogs_time.h"   /* the app's pure $85/$8F parsers, -I apps/maux */
+
 /* sdk/maux/include/errno.h's non-cc65 arm addresses _errno directly. */
 int _errno;
 
@@ -221,6 +223,279 @@ static void test_random(void)
           cogs_aq_random_worthwhile(1, 0) == 0 &&
           cogs_aq_random_worthwhile(0, 8) == 0,
           "random: hwcap and a nonzero length gate it");
+}
+
+/* ---- RANDOM ($31) through one owned session (A2-1413) -------------------
+ * /bin/rand's card path: cogs_aq_random_once() fills len bytes (chunked at
+ * 255), closes the session on every path and never leaks the lease.  A
+ * scripted $B1 reply with a non-zero pattern pins the exact bytes; ERROR,
+ * a short reply, a mid-stream failure and a deadline each fall back with
+ * the session closed and no retry. */
+
+static struct fake *rand_fake;
+
+static void rand_tick(void) { rand_fake->clock += 100; }
+
+static void test_random_once(void)
+{
+    static struct cogs_aq aq;
+    static struct fake f;
+    static unsigned char out[300], want[300];
+    unsigned i;
+
+    for (i = 0; i < sizeof want; ++i)
+        want[i] = (unsigned char)(0xA5 ^ (i * 31));
+
+    /* (a) the happy path: exact bytes, one frame, session closed. */
+    memset(&aq, 0, sizeof aq);
+    memset(&f, 0, sizeof f);
+    check(cogs_aq_open(&aq, &XPORT, &f) == 0, "random: session opens");
+    fx_push(&f, COGS_RANDOM_REPLY, want, 16);
+    check(cogs_aq_random_once(&aq, out, 16, 1000, NULL) == 0 &&
+          memcmp(out, want, 16) == 0,
+          "random: the card's $B1 bytes are exact");
+    check(f.sn == 1 && f.sent[0].op == COGS_RANDOM_OP &&
+          f.sent[0].len == 1 && f.sent[0].payload[0] == 16,
+          "random: one frame, one count byte");
+    check(aq.state == COGS_AQ_CLOSED && f.lease == 0 && f.acq == f.rel,
+          "random: success closes the session");
+    {
+        int nz = 0;
+        for (i = 0; i < 16; ++i)
+            nz |= out[i];
+        check(nz != 0, "random: the reply carries non-zero entropy");
+    }
+
+    /* 300 bytes: two frames, 255 then 45, in order. */
+    memset(&aq, 0, sizeof aq);
+    memset(&f, 0, sizeof f);
+    check(cogs_aq_open(&aq, &XPORT, &f) == 0, "random: chunk session opens");
+    fx_push(&f, COGS_RANDOM_REPLY, want, 255);
+    fx_push(&f, COGS_RANDOM_REPLY, want + 255, 45);
+    check(cogs_aq_random_once(&aq, out, 300, 1000, NULL) == 0 &&
+          memcmp(out, want, 300) == 0,
+          "random: 300 bytes chunk 255+45 in order");
+    check(f.sn == 2 && f.sent[0].payload[0] == 255 &&
+          f.sent[1].payload[0] == 45,
+          "random: one count byte per chunk");
+    check(aq.state == COGS_AQ_CLOSED && f.lease == 0 && f.acq == f.rel,
+          "random: chunking closes the session once");
+
+    /* (c) ERROR $93: one event, no retry, session closed. */
+    memset(&aq, 0, sizeof aq);
+    memset(&f, 0, sizeof f);
+    check(cogs_aq_open(&aq, &XPORT, &f) == 0, "random: error session opens");
+    {
+        const unsigned char err[] = { 0xFF, 6 };
+        fx_push(&f, COGS_AQ_ERROR, err, sizeof err);
+    }
+    check(cogs_aq_random_once(&aq, out, 16, 1000, NULL) == -1 && f.sn == 1,
+          "random: ERROR falls back after one submit");
+    check(aq.state == COGS_AQ_CLOSED && f.lease == 0 && f.acq == f.rel,
+          "random: ERROR closes the session");
+
+    /* A short $B1 reply is EIO and falls back, closed. */
+    memset(&aq, 0, sizeof aq);
+    memset(&f, 0, sizeof f);
+    check(cogs_aq_open(&aq, &XPORT, &f) == 0, "random: short session opens");
+    fx_push(&f, COGS_RANDOM_REPLY, want, 3);
+    check(cogs_aq_random_once(&aq, out, 16, 1000, NULL) == -1,
+          "random: a short reply falls back");
+    check(aq.state == COGS_AQ_CLOSED && f.lease == 0 && f.acq == f.rel,
+          "random: short reply closes the session");
+
+    /* A mid-stream failure after one good chunk still releases the lease. */
+    memset(&aq, 0, sizeof aq);
+    memset(&f, 0, sizeof f);
+    check(cogs_aq_open(&aq, &XPORT, &f) == 0, "random: midstream session opens");
+    fx_push(&f, COGS_RANDOM_REPLY, want, 255);
+    fx_push(&f, COGS_AQ_ERROR, want, 2);
+    check(cogs_aq_random_once(&aq, out, 300, 1000, NULL) == -1 && f.sn == 2,
+          "random: a second-chunk ERROR falls back");
+    check(aq.state == COGS_AQ_CLOSED && f.lease == 0 && f.acq == f.rel,
+          "random: midstream failure releases the lease");
+
+    /* The deadline: a silent card yields one TIMEOUT through the idle wait. */
+    memset(&aq, 0, sizeof aq);
+    memset(&f, 0, sizeof f);
+    rand_fake = &f;
+    check(cogs_aq_open(&aq, &XPORT, &f) == 0, "random: silent session opens");
+    check(cogs_aq_random_once(&aq, out, 16, 10, rand_tick) == -1 && f.sn == 1,
+          "random: a silent card falls back at the deadline");
+    check(aq.state == COGS_AQ_CLOSED && f.lease == 0 && f.acq == f.rel,
+          "random: deadline closes the session");
+
+    /* (b) absent and busy: no session, no FIFO write, no leak. */
+    memset(&aq, 0, sizeof aq);
+    memset(&f, 0, sizeof f);
+    check(cogs_aq_random_once(&aq, out, 16, 1000, NULL) == -1 &&
+          f.sn == 0 && f.acq == 0 && f.rel == 0,
+          "random: a closed session falls back without a send");
+    f.lease = 1;
+    check(cogs_aq_open(&aq, &XPORT, &f) == -1 && errno == EBUSY && f.sn == 0,
+          "random: a busy lease fails EBUSY without touching the FIFO");
+    f.lease = 0;
+    f.lease_err = ENODEV;
+    check(cogs_aq_open(&aq, &XPORT, &f) == -1 && errno == ENODEV,
+          "random: an absent card fails ENODEV");
+    check(f.acq == f.rel, "random: the failed opens never took a lease");
+}
+
+/* ---- TIME ($05) / LOCALTIME ($0F) through one owned session (A2-1415) ---
+ * timesync --cogs' path: cogs_aq_time_once() submits one payload-free clock
+ * op, copies the reply payload and closes the session on every path.  A
+ * scripted $85/$8F reply pins the exact bytes and the app's own parser
+ * proves them; ERROR, a short reply, a stray event and a deadline all
+ * release the lease. */
+
+static struct fake *time_fake;
+
+static void time_tick(void) { time_fake->clock += 100; }
+
+static void test_time_once(void)
+{
+    static struct cogs_aq aq;
+    static struct fake f;
+    static const unsigned char t85[4] = { 0x3D, 0x4C, 0x5B, 0x6A };
+    unsigned char out[8];
+    unsigned long u;
+    unsigned n;
+
+    /* (a) TIME: exact payload, one payload-free frame, session closed. */
+    memset(&aq, 0, sizeof aq);
+    memset(&f, 0, sizeof f);
+    check(cogs_aq_open(&aq, &XPORT, &f) == 0, "time: session opens");
+    fx_push(&f, COGS_REPLY_TIME, t85, sizeof t85);
+    check(cogs_aq_time_once(&aq, COGS_OP_TIME, out, sizeof out, &n, 1000,
+                            NULL) == 0 && n == 4 && memcmp(out, t85, 4) == 0,
+          "time: the $85 payload is exact");
+    check(cogs_time_payload(out, n, &u) == 0 && u == 0x6A5B4C3DUL,
+          "time: the app parser reads the LE seconds");
+    check(f.sn == 1 && f.sent[0].op == COGS_OP_TIME && f.sent[0].len == 0,
+          "time: one payload-free TIME frame");
+    check(aq.state == COGS_AQ_CLOSED && f.lease == 0 && f.acq == f.rel,
+          "time: success closes the session");
+
+    /* (a) LOCALTIME: the 1904 payload, parsed with the prefs tz offset. */
+    {
+        unsigned char t8f[6];
+        unsigned long local = 1709164800UL + COGS_EPOCH_1904 + 330UL * 60UL;
+
+        t8f[0] = 1;
+        t8f[1] = 1;
+        t8f[2] = (unsigned char)local;
+        t8f[3] = (unsigned char)(local >> 8);
+        t8f[4] = (unsigned char)(local >> 16);
+        t8f[5] = (unsigned char)(local >> 24);
+        memset(&aq, 0, sizeof aq);
+        memset(&f, 0, sizeof f);
+        check(cogs_aq_open(&aq, &XPORT, &f) == 0, "time: local session opens");
+        fx_push(&f, COGS_REPLY_LOCALTIME, t8f, sizeof t8f);
+        check(cogs_aq_time_once(&aq, COGS_OP_LOCALTIME, out, sizeof out, &n,
+                                1000, NULL) == 0 && n == 6 &&
+              memcmp(out, t8f, 6) == 0,
+              "time: the $8F payload is exact");
+        check(cogs_localtime_payload(out, n, 330, &u) == 0 &&
+              u == 1709164800UL,
+              "time: LOCALTIME minus the tz offset is the Unix clock");
+        check(f.sent[0].op == COGS_OP_LOCALTIME && f.sent[0].len == 0 &&
+              aq.state == COGS_AQ_CLOSED && f.lease == 0 && f.acq == f.rel,
+              "time: LOCALTIME closes the session");
+    }
+
+    /* A short $85 reply is copied and left to the parser to refuse; the
+     * lease is still released. */
+    memset(&aq, 0, sizeof aq);
+    memset(&f, 0, sizeof f);
+    check(cogs_aq_open(&aq, &XPORT, &f) == 0, "time: short session opens");
+    fx_push(&f, COGS_REPLY_TIME, t85, 2);
+    check(cogs_aq_time_once(&aq, COGS_OP_TIME, out, sizeof out, &n, 1000,
+                            NULL) == 0 && n == 2 &&
+          cogs_time_payload(out, n, &u) == -1,
+          "time: a short reply is left to the parser");
+    check(aq.state == COGS_AQ_CLOSED && f.lease == 0 && f.acq == f.rel,
+          "time: short reply releases the lease");
+
+    /* A stray DATA event is skipped, not mistaken for the reply. */
+    memset(&aq, 0, sizeof aq);
+    memset(&f, 0, sizeof f);
+    check(cogs_aq_open(&aq, &XPORT, &f) == 0, "time: stray session opens");
+    {
+        const unsigned char stray[] = { 1, 2, 3 };
+        fx_push(&f, COGS_AQ_DATA, stray, sizeof stray);
+    }
+    fx_push(&f, COGS_REPLY_TIME, t85, sizeof t85);
+    check(cogs_aq_time_once(&aq, COGS_OP_TIME, out, sizeof out, &n, 1000,
+                            NULL) == 0 && n == 4 && memcmp(out, t85, 4) == 0,
+          "time: a stray event is skipped for the $85 reply");
+    check(aq.state == COGS_AQ_CLOSED && f.lease == 0 && f.acq == f.rel,
+          "time: the stray path closes the session");
+
+    /* (c) ERROR $93: one event, no retry, session closed. */
+    memset(&aq, 0, sizeof aq);
+    memset(&f, 0, sizeof f);
+    check(cogs_aq_open(&aq, &XPORT, &f) == 0, "time: error session opens");
+    {
+        const unsigned char err[] = { 0xFF, 6 };
+        fx_push(&f, COGS_AQ_ERROR, err, sizeof err);
+    }
+    check(cogs_aq_time_once(&aq, COGS_OP_TIME, out, sizeof out, &n, 1000,
+                            NULL) == -1 && f.sn == 1,
+          "time: ERROR falls back after one submit");
+    check(aq.state == COGS_AQ_CLOSED && f.lease == 0 && f.acq == f.rel,
+          "time: ERROR closes the session");
+
+    /* The deadline: a silent card yields one TIMEOUT through the idle wait. */
+    memset(&aq, 0, sizeof aq);
+    memset(&f, 0, sizeof f);
+    time_fake = &f;
+    check(cogs_aq_open(&aq, &XPORT, &f) == 0, "time: silent session opens");
+    check(cogs_aq_time_once(&aq, COGS_OP_TIME, out, sizeof out, &n, 10,
+                            time_tick) == -1 && f.sn == 1,
+          "time: a silent card falls back at the deadline");
+    check(aq.state == COGS_AQ_CLOSED && f.lease == 0 && f.acq == f.rel,
+          "time: deadline closes the session");
+
+    /* (b) absent and busy: no session, no FIFO write, no lease. */
+    memset(&aq, 0, sizeof aq);
+    memset(&f, 0, sizeof f);
+    check(cogs_aq_time_once(&aq, COGS_OP_TIME, out, sizeof out, &n, 1000,
+                            NULL) == -1 && f.sn == 0 && f.acq == 0 &&
+          f.rel == 0,
+          "time: a closed session falls back without a send");
+    f.lease_err = ENODEV;
+    check(cogs_aq_open(&aq, &XPORT, &f) == -1 && errno == ENODEV && f.sn == 0,
+          "time: an absent card fails ENODEV without touching the FIFO");
+    f.lease_err = EBUSY;
+    check(cogs_aq_open(&aq, &XPORT, &f) == -1 && errno == EBUSY && f.sn == 0,
+          "time: a busy lease fails EBUSY without touching the FIFO");
+    check(f.acq == f.rel, "time: the failed opens never took a lease");
+}
+
+/* ---- A2-1422: a short $B0 reply is terminal, not a hang ----------------
+ * cogs_aq_poll marks the session DONE on the $B0 opcode even when the
+ * payload fails the 32-byte digest parse; before the fix the helper kept
+ * polling that DONE session (no deadline, no further event) forever.  The
+ * fake FIFO answers with 31 bytes: the helper must return -1 at once and
+ * release the lease. */
+
+static void test_hash_short_reply(void)
+{
+    static struct cogs_aq aq;
+    static struct fake f;
+    static const unsigned char short_digest[31] = { 1, 2, 3 };
+    unsigned char md[32];
+
+    memset(&aq, 0, sizeof aq);
+    memset(&f, 0, sizeof f);
+    check(cogs_aq_open(&aq, &XPORT, &f) == 0, "hash-short: session opens");
+    fx_push(&f, COGS_HASH_REPLY, short_digest, sizeof short_digest);
+    check(cogs_aq_hash_once(&aq, (const unsigned char *)"abc", 3, md, 1000,
+                            NULL) == -1,
+          "hash-short: a 31-byte $B0 reply falls back immediately");
+    check(f.sn == 1 && aq.state == COGS_AQ_CLOSED && f.lease == 0 &&
+          f.acq == f.rel,
+          "hash-short: the session is closed and the lease released");
 }
 
 /* ---- HASH ($30), the pkg shape ------------------------------------------- */
@@ -692,9 +967,12 @@ int main(void)
 {
     test_resolve();
     test_random();
+    test_random_once();
+    test_time_once();
     test_hash();
     test_time_once();
     test_resolve_once();
+    test_hash_short_reply();
     test_sha256sum();
     test_transactions();
     printf("cogs_callers_host_test: %d checks, %d failed\n", checks, fails);

@@ -53,6 +53,12 @@ EXPECT = {
 }
 CERT_KINDS = ("https_valid", "https_bad_cert", "https_expired",
               "https_wrong_host")
+# A2-1429: the unified Step B callers, each verified once per owned run.  A
+# caller record is {"kind":"step_b","caller":<name>,"status":"ok"|"fallback",
+# "rc":<exit>,"detail":...}; "fallback" is the accepted card-less/ENODEV
+# outcome for the card paths, so a MAME or headless run judges cleanly.
+STEP_B_CALLERS = ("cogsfetch", "httpget", "sha256sum", "rand", "timesync",
+                  "host")
 # Latency budgets (ms): the physical p95 must stay under these.
 BUDGET_MS = {"https_valid": 2500.0, "w5100_ping": 50.0, "w5100_http": 2500.0,
              "shell": 1200.0}
@@ -112,11 +118,44 @@ def percentile(values, p):
     return xs[lo] + (xs[hi] - xs[lo]) * (pos - lo)
 
 
-def summarize(records):
+def summarize_step_b(records):
+    """Verify the six unified Step B callers (A2-1429)."""
+    seen = {}
+    bad = []
+    for rec in records:
+        if rec.get("kind") != "step_b":
+            continue
+        caller = rec.get("caller")
+        if caller not in STEP_B_CALLERS:
+            bad.append("unknown Step B caller %r" % (caller,))
+            continue
+        if rec.get("status") not in ("ok", "fallback"):
+            bad.append("%s: status %r" % (caller, rec.get("status")))
+            continue
+        if not isinstance(rec.get("rc"), int):
+            bad.append("%s: rc missing" % caller)
+            continue
+        if rec["status"] == "ok" and rec["rc"] != 0:
+            bad.append("%s: ok with rc %d" % (caller, rec["rc"]))
+        if rec["status"] == "fallback" and rec["rc"] == 0:
+            bad.append("%s: fallback with rc 0" % caller)
+        seen[caller] = rec
+    missing = [c for c in STEP_B_CALLERS if c not in seen]
+    return {
+        "callers": {c: {"status": seen[c]["status"], "rc": seen[c]["rc"]}
+                    for c in STEP_B_CALLERS if c in seen},
+        "missing": missing,
+        "bad": bad,
+        "ok": not missing and not bad,
+    }
+
+def summarize(records, require_step_b=False):
     """Score records into the machine-readable result (dict, sort_keys)."""
     violations = []
     by_kind = {}
     for rec in records:
+        if rec.get("kind") == "step_b":
+            continue                    # scored by summarize_step_b()
         kind = rec.get("kind")
         ok, why = classify(rec)
         by_kind.setdefault(kind, []).append(rec)
@@ -144,6 +183,13 @@ def summarize(records):
     if valid < MIN_VALID:
         violations.append({"kind": "workload",
                            "why": "%d valid HTTPS < %d required" % (valid, MIN_VALID)})
+    step_b = summarize_step_b(records) if require_step_b else None
+    if step_b is not None:
+        for c in step_b["missing"]:
+            violations.append({"kind": "step_b",
+                               "why": "caller %s not verified" % c})
+        for bad in step_b["bad"]:
+            violations.append({"kind": "step_b", "why": bad})
     budget = {}
     for kind, cap in BUDGET_MS.items():
         p95 = kind_rows[kind]["p95_ms"]
@@ -153,7 +199,7 @@ def summarize(records):
             if p95 > cap:
                 violations.append({"kind": kind,
                                    "why": "p95 %.1f ms > %.0f ms cap" % (p95, cap)})
-    return {
+    out = {
         "kind": "phase-c",
         "records": total,
         "https_valid": valid,
@@ -164,6 +210,9 @@ def summarize(records):
         "budget": budget,
         "violations": violations,
     }
+    if step_b is not None:
+        out["step_b"] = step_b
+    return out
 
 
 def render_markdown(summary):
@@ -181,6 +230,15 @@ def render_markdown(summary):
             "-" if row["p50_ms"] is None else "%.1f" % row["p50_ms"],
             "-" if row["p95_ms"] is None else "%.1f" % row["p95_ms"],
             "-" if cap is None else "%.0f" % cap))
+    if "step_b" in summary:
+        sb = summary["step_b"]
+        lines += ["", "| Step B caller | status | rc |", "|---|---|---|"]
+        for c in STEP_B_CALLERS:
+            row = sb["callers"].get(c)
+            if row:
+                lines.append("| %s | %s | %d |" % (c, row["status"], row["rc"]))
+            else:
+                lines.append("| %s | MISSING | - |" % c)
     lines.append("| **all** | %d | - | %s | %s | - |" % (
         summary["records"],
         "-" if summary["p50_ms"] is None else "%.1f" % summary["p50_ms"],
@@ -229,6 +287,15 @@ def mock_records(seed=20261217):
     for i in range(3):
         add("shell", rng.uniform(120, 420), status="ok", peer="shell",
             detail="lsslot %d" % i)
+    # A2-1429: one record per unified Step B caller; on a card-less run the
+    # card paths report the accepted fallback instead of a success.
+    for caller in STEP_B_CALLERS:
+        card = caller in ("cogsfetch", "httpget", "timesync")
+        recs.append({"kind": "step_b", "caller": caller,
+                     "status": "fallback" if card else "ok",
+                     "rc": 1 if card else 0, "ms": round(rng.uniform(5, 90), 1),
+                     "detail": "%s: %s" % (caller,
+                                           "ENODEV fallback" if card else "ok")})
     return recs
 
 
@@ -255,7 +322,8 @@ def self_test():
 
     # 2. classifier, one good and one bad record per class
     good = mock_records()
-    check(all(classify(r)[0] for r in good), "every mock record classifies")
+    check(all(classify(r)[0] for r in good if r.get("kind") != "step_b"),
+          "every Phase C mock record classifies")
     for kind in CERT_KINDS:
         rec = next(r for r in good if r["kind"] == kind)
         bad = dict(rec)
@@ -276,8 +344,8 @@ def self_test():
     s2 = summarize(good)
     check(json.dumps(s1, sort_keys=True) == json.dumps(s2, sort_keys=True),
           "summarize is deterministic")
-    check(s1["verdict"] == "PASS" and s1["records"] == 52 and s1["https_valid"] == 30,
-          "mock is PASS with 52 records / 30 valid")
+    check(s1["verdict"] == "PASS" and s1["records"] == 58 and s1["https_valid"] == 30,
+          "mock is PASS with 58 records / 30 valid")
     check(render_markdown(s1) == render_markdown(s2), "renderer is deterministic")
     check("| https_valid | 30 | 30 |" in render_markdown(s1), "table has the valid row")
     badset = good + [{"kind": "https_valid", "status": "error",
@@ -287,7 +355,24 @@ def self_test():
           "a rejected valid record fails the run")
     check("Violations:" in render_markdown(sbad), "FAIL table lists violations")
 
-    # 5. mock determinism and workload floor
+    # 5. Step B caller coverage (A2-1429)
+    sb = summarize_step_b(good)
+    check(sb["ok"] and not sb["missing"] and not sb["bad"],
+          "step-b: all six callers are verified")
+    short = [r for r in good if r.get("caller") != "host"]
+    sb2 = summarize_step_b(short)
+    check(not sb2["ok"] and sb2["missing"] == ["host"],
+          "step-b: a missing caller fails the phase")
+    sb3 = summarize_step_b(short + [{"kind": "step_b", "caller": "host",
+                                     "status": "ok", "rc": 1}])
+    check(not sb3["ok"], "step-b: ok with a non-zero rc is a violation")
+    s3 = summarize(good, require_step_b=True)
+    check(s3["verdict"] == "PASS" and "step_b" in s3 and
+          "Step B caller" in render_markdown(s3), "step-b: renderer has the table")
+    check(summarize(good)["verdict"] == "PASS" and "step_b" not in summarize(good),
+          "step-b: optional for a plain Phase C run")
+
+    # 6. mock determinism and workload floor
     check(json.dumps(mock_records(), sort_keys=True) ==
           json.dumps(mock_records(), sort_keys=True), "mock records deterministic")
     check(json.dumps(mock_records(1), sort_keys=True) !=
@@ -323,6 +408,8 @@ def main(argv=None):
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--mock", action="store_true",
                     help="generate the >=30-record workload on HOST")
+    ap.add_argument("--step-b", action="store_true",
+                    help="require the six unified Step B callers in an --input run")
     ap.add_argument("--input", metavar="LOG",
                     help="score a captured physical bench log (JSON lines)")
     ap.add_argument("--out", metavar="DIR",
@@ -341,7 +428,7 @@ def main(argv=None):
     except (OSError, ValueError) as e:
         print("bench-cogs-phase-c: %s" % e, file=sys.stderr)
         return 2
-    summary = summarize(records)
+    summary = summarize(records, require_step_b=a.mock or a.step_b)
     js, _ = emit(summary, a.out)
     print("bench-cogs-phase-c: %s (%d records, %d valid HTTPS, p50 %s ms, p95 %s ms)" %
           (summary["verdict"], summary["records"], summary["https_valid"],

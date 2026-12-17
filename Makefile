@@ -509,6 +509,12 @@ $(COGS_LC_OBJS) &: sdk/maux/common/cogs_async.c sdk/maux/common/cogs_port.c sdk/
 	for c in cogs_async cogs_port cogs_open; do \
 	  $(LLVM)/mos-common-clang $(MAUX_LLVM_CFLAGS) -Oz -DCOGS_LC -ffunction-sections -fdata-sections -c -o $(MAUX_SDK)/lc/$$c.o sdk/maux/common/$$c.c || exit 1; done
 
+# A2-1429: the workstation image's /bin/sha256sum is the sbase port (with the
+# CoGS HASH offer); expose it under the maux-llvm name the image tool list uses.
+$(BIN)/maux-llvm/sha256sum.bin: $(BIN)/ports/sha256sum.bin
+	@mkdir -p $(@D)
+	cp $< $@
+
 $(BIN)/maux-llvm/httpget.bin: apps/maux/httpget.c apps/maux/cogsfetch_core.h $(MAUX_APP_HDRS) $(MAUX_NETD_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0-lc.o $(COGS_LC_OBJS) sdk/maux/llvm-mos/link-lc.ld $(MAUX_LLVM) scripts/lc-build-id.py
 	@mkdir -p $(@D)
 	bid=$$($(MAUX_LC_BID) --flags "MAUX_LC=1 -mcpu=mos65c02 -Oz -DHTTPGET_USE_LC"); \
@@ -531,6 +537,15 @@ cogsbench: $(BIN)/maux-llvm/cogsbench.bin ## A2CoGS throughput benchmark (A2-136
 .PHONY: cogsfetch
 cogsfetch: $(BIN)/maux-llvm/cogsfetch.bin ## HTTPS fetch via the owned CoGS async service (A2-1390)
 	@n=$$(stat -c%s $<); printf 'cogsfetch %6d B   $$BE00 margin %6d B\n' $$n $$((0xBE00-(0x0800+n)))
+
+# A2-1413 Step B Caller (3): /bin/rand -- the userland RANDOM ($31) entry.
+# maux_random_bytes()/maux_random_seed() are the SDK halves; this tool is
+# what scripts and /etc/rc seed from. The card transaction itself lives in
+# cogs_aq_random_once() (cogs_async.c) and is driven on the host by
+# cogs_callers_host_test.c.
+.PHONY: rand
+rand: $(BIN)/maux-llvm/rand.bin ## random bytes via CoGS RANDOM ($31) with a 65C02 fallback (A2-1413)
+	@n=$$(stat -c%s $<); printf 'rand %6d B   $$BE00 margin %6d B\n' $$n $$((0xBE00-(0x0800+n)))
 
 # N19 concurrent-writer pipe atomicity guest test: built by BOTH toolchains so
 # a kernel PIPE_BUF change is exercised from the cc65 and LLVM-MOS SDKs.

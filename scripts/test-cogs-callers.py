@@ -47,11 +47,11 @@ def check(cond, what):
         print("FAIL: %s" % what)
 
 
-def build_run(tmp, name, sources, needles):
+def build_run(tmp, name, sources, needles, extra=()):
     exe = os.path.join(tmp, name)
     subprocess.run(["gcc", "-std=c99", "-Wall", "-Wextra", "-Werror",
-                    "-I", INC, "-I", APPS] + sources + ["-o", exe],
-                   check=True)
+                    "-I", INC, "-I", APPS] + list(extra) + sources +
+                   ["-o", exe], check=True)
     out = subprocess.run([exe], capture_output=True, text=True)
     sys.stdout.write(out.stdout)
     lines = out.stdout.strip().splitlines()
@@ -88,12 +88,32 @@ def check_wiring():
     check("maux_resolve_install_cogs" in read(os.path.join(APPS, "host.c")),
           "host.c installs the CoGS RESOLVE backend")
     rand = read(os.path.join(COMMON, "random.c"))
-    for needle in ("COGS_RANDOM_OP", "cogs_open_default", "maux_random_seed",
-                   "maux_random_bytes"):
+    for needle in ("cogs_aq_random_once", "cogs_open_default",
+                   "maux_random_seed", "maux_random_bytes"):
         check(needle in rand, "random.c wires %s" % needle)
     for tool in ("fortune.c", "gopherd.c"):
         check("maux_random_seed" in read(os.path.join(APPS, tool)),
               "%s seeds from maux_random_seed" % tool)
+    check("cogs_aq_random_once" in rand,
+          "random.c uses the one-shot RANDOM helper")
+    check("cogs_aq_random_once" in read(os.path.join(INC, "cogs.h")),
+          "<cogs.h> declares cogs_aq_random_once")
+    rand_tool = read(os.path.join(APPS, "rand.c"))
+    for needle in ("maux_random_bytes", "maux_random_seed", "RANDOM ($31)"):
+        check(needle in rand_tool, "rand.c wires %s" % needle)
+    play = read(os.path.join(ROOT, "scripts", "build-playground-card.sh"))
+    check("rand" in play.split('TOOLS="', 1)[1].split('"', 1)[0].split(),
+          "rand ships in the playground tool list")
+    ts = read(os.path.join(APPS, "timesync.c"))
+    check("cogs_aq_time_once" in ts and "cogs_open_default" in ts,
+          "timesync.c runs one owned clock transaction per command")
+    check("cogs_aq_submit" not in ts and "cogs_aq_poll" not in ts and
+          "cogs_port_bind" not in ts,
+          "timesync.c has no raw FIFO transaction loop left")
+    check("cogs_aq_time_once" in read(os.path.join(COMMON, "cogs_async.c")),
+          "cogs_async.c implements cogs_aq_time_once")
+    check("cogs_aq_time_once" in read(os.path.join(INC, "cogs.h")),
+          "<cogs.h> declares cogs_aq_time_once")
     hdr = read(os.path.join(INC, "cogs.h"))
     for needle in ("cogs_aq_resolve_parse", "cogs_aq_random_parse",
                    "COGS_RESOLVE_REPLY", "COGS_RANDOM_REPLY"):
@@ -139,15 +159,49 @@ def check_wiring():
 
 def main():
     with tempfile.TemporaryDirectory() as tmp:
+        # Append-style needles (A2-1424 feedback): one per line so a parallel
+        # branch adding a caller never conflicts on a fixed tuple.
+        needles = []
+        needles.append("resolve:")
+        needles.append("resolve-once:")
+        needles.append("random:")
+        needles.append("time:")
+        needles.append("time-once:")
+        needles.append("hash:")
+        needles.append("sha256:")
+        needles.append("txn:")
+        needles.append("absent")
+        needles.append("busy")
         build_run(tmp, "cogs_callers_host_test",
                   [os.path.join(COMMON, "cogs_async.c"),
                    os.path.join(TESTDIR, "cogs_callers_host_test.c")],
-                  ("resolve:", "resolve-once:", "random:", "hash:", "sha256:",
-                   "time:", "time-once:", "txn:", "absent", "busy"))
+                  needles)
+        needles = []
+        needles.append("sw: fill")
+        needles.append("sw: consecutive")
         build_run(tmp, "random_host_test",
                   [os.path.join(COMMON, "random.c"),
                    os.path.join(TESTDIR, "random_host_test.c")],
-                  ("sw: fill", "sw: consecutive"))
+                  needles)
+        # End-to-end resolve.c fall-through (A2-1424): the shipped resolver
+        # under a fake ksock/CoGS/gateway, so literal -> hosts -> CoGS -> UDP
+        # -> gateway is exercised as one pipeline.  Paths point at the
+        # per-run temp dir the fixture creates.
+        rdir = os.path.join(tmp, "resolv")
+        os.makedirs(rdir)
+        needles = []
+        needles.append("resolve:")
+        needles.append("falls through")
+        needles.append("gateway:")
+        build_run(tmp, "resolve_fallback_host_test",
+                  [os.path.join(COMMON, "resolve.c"),
+                   os.path.join(TESTDIR, "resolve_fallback_host_test.c")],
+                  needles,
+                  extra=("-D_POSIX_C_SOURCE=200809L",
+                         '-DMAUX_RESOLVE_HOSTS_PATH="%s/hosts"' % rdir,
+                         '-DMAUX_RESOLVE_CONF_PATH="%s/resolv.conf"' % rdir,
+                         "-Wl,--wrap=read", "-Wl,--wrap=write",
+                         "-Wl,--wrap=close"))
         check_wiring()
     print("test-cogs-callers: %d checks, %d failed" % (CHECKS, FAILS))
     return 1 if FAILS else 0

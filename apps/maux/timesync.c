@@ -13,11 +13,11 @@
  *
  * A2-1361: `--cogs [--cogs-slot N]` reads the A2CoGS card's NTP clock instead
  * (TIME $05, else LOCALTIME $0F with the PREFS $06 timezone) and needs no
- * network on the Apple II. A2-1390 (Phase C): the card is now talked to
- * through the owned async FIFO service (cogs_aq_submit/poll over
- * cogs_port, A2-1384) like every other Phase C caller, with the slot taken
- * from the SYS_KSTAT op-3 hardware map when the kernel proves one. A
- * missing or busy card is a fast, clean no-op for the boot path.
+ * network on the Apple II. A2-1415: every command is one owned
+ * cogs_open_default() + cogs_aq_time_once() transaction -- the SYS_KSTAT
+ * op-3 gate, a fresh session closed on every path, no raw FIFO access --
+ * so a missing, busy or erroring card is a fast, clean no-op for the boot
+ * path and never leaves the FIFO lease held.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -50,19 +50,18 @@ static void usage(void)
                     "       timesync --cogs [--cogs-slot 1..7] [-s] [host]\n");
 }
 
-/* --- A2CoGS card access (A2-1390: the owned async FIFO service) -------
- * The resident cogs.drv exposes no userland entry, so the card is talked
- * to over its two FIFOs -- but only through cogs_aq (submit one frame,
- * poll one event at a time), which owns the single-FIFO lease and the
- * resync. Slot discovery is the SYS_KSTAT op-3 map (maux_kstat_hw); on a
- * kernel without op 3 the read-only presence test per slot is the cue.
+/* --- A2CoGS card access (A2-1415: one owned transaction per command) ---
+ * The card is talked to only through the owned async service: a fresh
+ * cogs_open_default() session per command (the SYS_KSTAT op-3 gate, the
+ * presence scan on ENOSYS, an explicit --cogs-slot hint) and
+ * cogs_aq_time_once(), which closes the session on every path -- so a
+ * failure releases the FIFO lease immediately and the next command starts
+ * clean. There is no raw FIFO access left in this file.
  * --------------------------------------------------------------------- */
 static unsigned char cogs_slot;
 
 static struct cogs_aq cogs_aq;
 static struct cogs_port cogs_port;
-static struct cogs_aq_xport cogs_xport;
-static int cogs_aq_opened;
 
 /* Sleep a few 60 Hz ticks between non-blocking polls (httpget's idiom),
  * so a poll loop never starves the SSC/W5100 handlers. */
@@ -177,13 +176,9 @@ static int cogs_nodrv(void)
  * must neither stall nor fail on any of those. */
 static int cogs_time_now(unsigned long *out)
 {
-    int got;
-
     if (!cogs_slot && cogs_nodrv())
         return 0;
-    got = cogs_get_time(out);
-    cogs_close();
-    return got;
+    return cogs_get_time(out);
 }
 
 int main(int argc, char *argv[])
