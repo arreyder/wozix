@@ -10,8 +10,13 @@
 #       WITHOUT starting Docker/MAME.
 #
 #   scripts/test-lan-utils.sh
-#       Full run (needs the MAME reservation): boot the staged disk and assert
-#       the HTTPGET/TIMESYNC output on screen (needs a live netd/gateway).
+#       HOST-only (the default): the lanfmt host test, the two tool builds,
+#       the staged-disk import/export byte checks and the printed MAME
+#       command. 0 Docker/MAME invocations.
+#
+#   scripts/test-lan-utils.sh --emu
+#       Also boot the staged disk and assert the HTTPGET/TIMESYNC output on
+#       screen (needs the MAME reservation and a live netd/gateway).
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
@@ -36,13 +41,19 @@ fi
 [[ -f ${MAUX_POOL_DISK:-} ]] || { echo "test-lan-utils: no patched disk (set MAUX_POOL_DISK)" >&2; exit 1; }
 
 STAGE_ONLY=0
+EMU=0
 for arg in "$@"; do
     case "$arg" in
         --stage-only) STAGE_ONLY=1 ;;
-        -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
+        --emu) EMU=1 ;;
+        -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
         *) echo "test-lan-utils: unknown argument '$arg'" >&2; exit 2 ;;
     esac
 done
+if ((STAGE_ONLY && EMU)); then
+    echo "test-lan-utils: --stage-only and --emu are mutually exclusive" >&2
+    exit 2
+fi
 
 sha() { sha256sum "$1" | cut -d' ' -f1; }
 
@@ -86,8 +97,12 @@ mame_cmd=( scripts/emu-run.sh -i "$DISK" -o "$WORK/run" -p target -f 3600 \
 echo "== MAME 0.285 command (staged disk $DISK) =="
 printf '  %s\n' "${mame_cmd[*]}"
 
-if ((STAGE_ONLY)); then
-    echo "test-lan-utils: --stage-only PASS (0 MAME invocations)"
+if ((STAGE_ONLY || !EMU)); then
+    if ((STAGE_ONLY)); then
+        echo "test-lan-utils: --stage-only PASS (0 MAME invocations)"
+    else
+        echo "test-lan-utils: HOST-only PASS (0 MAME invocations; pass --emu for the boot)"
+    fi
     exit 0
 fi
 

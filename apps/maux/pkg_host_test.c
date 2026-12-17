@@ -210,6 +210,30 @@ int main(void)
         check(cmd_list(repo) == 0, "empty index lists nothing, exit 0");
     }
 
+    /* A2-1406: a legacy index may omit sha256 (5 fields) or leave the
+     * field empty; install still checks the size and installs. */
+    {
+        char legacy[768], dst[2048];
+        snprintf(legacy, sizeof(legacy), "tool|0.1.0|11|files/tool.bin|A legacy tool\n");
+        write_file(idx, legacy, strlen(legacy));
+        snprintf(dst, sizeof(dst), "%s/tool", bindir);
+        remove(dst);
+        check(cmd_list(repo) == 0, "legacy 5-field index lists");
+        check(cmd_install(repo, bindir, "tool") == 0, "legacy index installs without a digest");
+        check(access(dst, F_OK) == 0, "legacy install lands the file");
+        snprintf(legacy, sizeof(legacy), "tool|0.1.0|11||files/tool.bin|no digest\n");
+        write_file(idx, legacy, strlen(legacy));
+        remove(dst);
+        check(cmd_install(repo, bindir, "tool") == 0, "empty sha256 field installs");
+        snprintf(legacy, sizeof(legacy), "tool|0.1.0|11|deadbeef|files/tool.bin|bad\n");
+        write_file(idx, legacy, strlen(legacy));
+        check(cmd_list(repo) != 0, "a malformed (short) sha256 still fails closed");
+    }
+
+    /* A2-1406: the HASH offer's cap policy (the card frame, not the FIFO). */
+    check(!pkg_cogs_fits(0) && pkg_cogs_fits(1) && pkg_cogs_fits(1037) &&
+          !pkg_cogs_fits(1038), "cogs hash offer caps at COGS_HASH_AQ_MAX");
+
     /* remove lifecycle against a fresh good index. */
     {
         char good[768], dst[2048];

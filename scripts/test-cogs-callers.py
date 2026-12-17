@@ -100,8 +100,10 @@ def check_wiring():
     check("maux_random_bytes" in read(os.path.join(INC, "maux.h")),
           "<maux.h> declares maux_random_bytes")
     pkg = read(os.path.join(APPS, "pkg.c"))
-    check("streaming 65C02 SHA-256" in pkg,
-          "pkg.c documents the size-blocked HASH exclusion")
+    check("PKG_COGS_OFFLOAD" in pkg and "12,032" in pkg,
+          "pkg.c documents the measured HASH-offload size blocker")
+    check("pkg_cogs_fits" in pkg and "COGS_HASH_AQ_MAX" in pkg,
+          "pkg.c pins the HASH offer cap for the offload")
     patch = read(os.path.join(ROOT, "ports", "sbase", "patches",
                              "0008-sha256sum-cogs-hash-fallback.patch"))
     check("cogs_open_default" in patch and "cogs_aq_hash_once" in patch,
