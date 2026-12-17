@@ -60,6 +60,7 @@ use crate::case::{
     CbmCase, cbm_gen,
     AhpCase, ahp_gen,
     CtCase, ct_gen,
+    CaCase, ca_gen,
     LhiCase, LhiInput, lhi_gen,
     CdfCase, cdf_gen,
     MrrCase, mrr_gen,
@@ -1966,6 +1967,7 @@ find_arms! {
     "cogs_async_fetch" => caf_gen(), CafCase, crate::cogs_async_fetch::run_caf_clean;
     "cogs_offload_callers" => co_gen(), CoCase, crate::cogs_offload_callers::run_co_clean;
     "pty_a2xterm_poll" => pt_gen(), PtCase, crate::pty_a2xterm_poll::run_pt_clean;
+    "cogs_aq_once_lease" => ca_gen(), CaCase, crate::cogs_aq_once_lease::run_ca_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4724,7 +4726,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 76] = [
+const SLICES: [(&str, SliceFn); 77] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4801,6 +4803,7 @@ const SLICES: [(&str, SliceFn); 76] = [
     ("cogs_async_fetch", run_caf_slice),
     ("cogs_offload_callers", run_co_slice),
     ("pty_a2xterm_poll", run_pt_slice),
+    ("cogs_aq_once_lease", run_ca_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -6762,6 +6765,72 @@ fn run_co_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("cogs_offload_callers", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_ca_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<CaCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_cogs_aq_once_lease", seed, budget), ca_gen(), |case: CaCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind {
+                    0 => "time".into(),
+                    1 => "random".into(),
+                    2 => "open".into(),
+                    3 => "hash".into(),
+                    _ => "clock".into(),
+                });
+            }
+            if case.inputs.iter().any(|i| i.kind == 0 && i.p3 < 3) { a.coverage.insert("time_clamp".into()); }
+            if case.inputs.iter().any(|i| i.kind == 0 && i.p1 == 5) { a.coverage.insert("time_deadline".into()); }
+            if case.inputs.iter().any(|i| i.kind == 1 && i.p2 > 255) { a.coverage.insert("random_chunk".into()); }
+            if case.inputs.iter().any(|i| i.kind == 1 && i.p1 == 1) { a.coverage.insert("random_short".into()); }
+            if case.inputs.iter().any(|i| i.kind == 2 && i.p0 != 0) { a.coverage.insert("lease_fail".into()); }
+            if case.inputs.iter().any(|i| i.kind == 3) { a.coverage.insert("hash".into()); }
+            if case.inputs.iter().any(|i| i.kind == 4) { a.coverage.insert("clock_diff".into()); }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::cogs_aq_once_lease::run_ca(&case, crate::cogs_aq_once_lease::CaMut::Clean) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::cogs_aq_once_lease::ca_witness_case());
+    let modes = crate::cogs_aq_once_lease::CA_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::cogs_aq_once_lease::run_ca(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::cogs_aq_once_lease::run_ca(c, crate::cogs_aq_once_lease::CaMut::Clean),
+            crate::cogs_aq_once_lease::run_ca(c, crate::cogs_aq_once_lease::CaMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("cogs_aq_once_lease", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 

@@ -16519,6 +16519,222 @@ pub fn co_gen() -> impl ephyra::Gen<Value = CoCase> {
     gen_co.with_shrink(shrink_co).with_mutate(mutate_co).boxed()
 }
 
+// ---- cogs_aq_once_lease slice (A2-1417, ROCK-77) ----
+
+/// Upper bound on inputs per `CaCase` (the witness bundle needs ~21).
+pub const CA_MAX_INPUTS: usize = 40;
+
+/// One A2-1413/A2-1415 scenario. `kind` selects:
+///   0 `cogs_aq_time_once` (p0 lease 0 free/1 ENODEV/2 busy, p1 event,
+///     p2 op 0 TIME/1 LOCALTIME/2 PREFS, p3 cap index, p4 deadline flag)
+///   1 `cogs_aq_random_once` (p0 lease, p1 event, p2 len, p4 deadline)
+///   2 `cogs_aq_open`/`close` (p0 lease)
+///   3 `cogs_aq_hash_once` (p0 lease, p1 event != 1 (short hang), p2 data
+///     len, p4 deadline)
+///   4 `cogs_time.h` differential (p0 seconds row, p1 tz row)
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaInput {
+    pub kind: u8,
+    pub p0: u32,
+    pub p1: u32,
+    pub p2: u32,
+    pub p3: u32,
+    pub p4: u32,
+    pub p5: u32,
+    pub p6: u32,
+    pub p7: u32,
+}
+
+impl CaInput {
+    fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32, p4: u32) -> CaInput {
+        CaInput { kind, p0, p1, p2, p3, p4, p5: 0, p6: 0, p7: 0 }
+    }
+    fn t(lease: u32, event: u32, op: u32, cap: u32, dl: u32) -> CaInput {
+        CaInput::new(0, lease, event, op, cap, dl)
+    }
+    fn r(lease: u32, event: u32, len: u32, dl: u32) -> CaInput {
+        CaInput::new(1, lease, event, len, 0, dl)
+    }
+    fn o(lease: u32) -> CaInput {
+        CaInput::new(2, lease, 0, 0, 0, 0)
+    }
+    fn h(lease: u32, event: u32, len: u32, dl: u32) -> CaInput {
+        CaInput::new(3, lease, event, len, 0, dl)
+    }
+    fn c(secs: u32, tz: u32) -> CaInput {
+        CaInput::new(4, secs, tz, 0, 0, 0)
+    }
+}
+
+pub const CA_LEASES: [u32; 3] = [0, 1, 2];
+pub const CA_EVENTS: [u32; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+pub const CA_H_EVENTS: [u32; 7] = [0, 2, 3, 4, 5, 6, 7];
+pub const CA_OPS: [u32; 3] = [0, 1, 2];
+pub const CA_CAPS: [u32; 6] = [0, 1, 2, 4, 6, 8];
+pub const CA_LENS: [u32; 5] = [0, 1, 255, 256, 300];
+pub const CA_DL: [u32; 2] = [0, 1];
+pub const CA_HLENS: [u32; 3] = [0, 3, 1037];
+pub const CA_SECS: [u32; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+pub const CA_TZ: [u32; 7] = [0, 1, 2, 3, 4, 5, 6];
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaCase {
+    pub inputs: Vec<CaInput>,
+}
+
+impl CaCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= CA_MAX_INPUTS
+            && self.inputs.iter().all(|i| match i.kind {
+                0 => i.p0 <= 2 && i.p1 <= 7 && i.p2 <= 2 && i.p3 <= 5 && i.p4 <= 1,
+                1 => i.p0 <= 2 && i.p1 <= 7 && i.p2 <= 300 && i.p3 == 0 && i.p4 <= 1,
+                2 => i.p0 <= 2 && i.p1 == 0 && i.p2 == 0 && i.p3 == 0 && i.p4 == 0,
+                3 => i.p0 <= 2 && i.p1 <= 7 && i.p1 != 1
+                    && (i.p2 == 0 || i.p2 == 3 || i.p2 == 1037) && i.p3 == 0 && i.p4 <= 1,
+                4 => i.p0 <= 9 && i.p1 <= 6 && i.p2 == 0 && i.p3 == 0 && i.p4 == 0,
+                _ => false,
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 9
+            + self
+                .inputs
+                .iter()
+                .map(|i| {
+                    ((i.p0 % 64) + (i.p1 % 64) + (i.p2 % 64) + (i.p3 % 64) + (i.p4 % 64)
+                        + (i.p5 % 64) + (i.p6 % 64) + (i.p7 % 64)) as u64
+                })
+                .sum::<u64>()
+    }
+}
+
+/// One tripwire per `cogs_aq_once_lease::CA_MUTATIONS` family.
+pub fn ca_witness_inputs() -> Vec<CaInput> {
+    vec![
+        CaInput::t(0, 0, 0, 2, 0),
+        CaInput::t(0, 0, 0, 3, 0),
+        CaInput::t(0, 2, 0, 3, 0),
+        CaInput::t(0, 5, 0, 3, 1),
+        CaInput::t(0, 3, 1, 3, 0),
+        CaInput::t(0, 7, 0, 3, 0),
+        CaInput::t(1, 0, 0, 3, 0),
+        CaInput::t(2, 0, 0, 3, 0),
+        CaInput::r(0, 0, 0, 0),
+        CaInput::r(0, 0, 255, 0),
+        CaInput::r(0, 0, 300, 0),
+        CaInput::r(0, 1, 300, 0),
+        CaInput::r(0, 2, 255, 0),
+        CaInput::r(0, 5, 255, 1),
+        CaInput::h(0, 0, 3, 0),
+        CaInput::h(0, 3, 0, 0),
+        CaInput::h(0, 5, 1037, 1),
+        CaInput::o(0),
+        CaInput::o(1),
+        CaInput::o(2),
+        CaInput::c(3, 0),
+        CaInput::c(7, 1),
+        CaInput::c(6, 0),
+        CaInput::c(8, 0),
+    ]
+}
+
+fn ca_input_of_kind(g: &mut Source, kind: u8) -> CaInput {
+    match kind {
+        0 => CaInput::t(*g.pick(&CA_LEASES), *g.pick(&CA_EVENTS), *g.pick(&CA_OPS), *g.pick(&CA_CAPS), *g.pick(&CA_DL)),
+        1 => CaInput::r(*g.pick(&CA_LEASES), *g.pick(&CA_EVENTS), *g.pick(&CA_LENS), *g.pick(&CA_DL)),
+        2 => CaInput::o(*g.pick(&CA_LEASES)),
+        3 => CaInput::h(*g.pick(&CA_LEASES), *g.pick(&CA_H_EVENTS), *g.pick(&CA_HLENS), *g.pick(&CA_DL)),
+        _ => CaInput::c(*g.pick(&CA_SECS), *g.pick(&CA_TZ)),
+    }
+}
+
+fn ca_input(g: &mut Source) -> CaInput {
+    let kind = g.int(0u8..5);
+    ca_input_of_kind(g, kind)
+}
+
+fn gen_ca(g: &mut Source) -> CaCase {
+    let mut inputs: Vec<CaInput> = Vec::new();
+    match g.int(0u32..5) {
+        0 => inputs = ca_witness_inputs(),
+        1 => {
+            for kind in 0u8..=4 {
+                inputs.push(ca_input_of_kind(g, kind));
+            }
+        }
+        2 => {
+            inputs = vec![ca_input_of_kind(g, 4), ca_input_of_kind(g, 0), ca_input_of_kind(g, 1)];
+        }
+        3 => {
+            let n = g.int(2usize..=CA_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(ca_input(g));
+            }
+        }
+        _ => inputs.push(ca_input(g)),
+    }
+    inputs.truncate(CA_MAX_INPUTS);
+    CaCase { inputs }
+}
+
+fn shrink_ca(c: &CaCase, visitor: &mut dyn FnMut(CaCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: CaCase, visitor: &mut dyn FnMut(CaCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(CaCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        for field in 0..5usize {
+            let old = match field {
+                0 => c.inputs[i].p0,
+                1 => c.inputs[i].p1,
+                2 => c.inputs[i].p2,
+                3 => c.inputs[i].p3,
+                _ => c.inputs[i].p4,
+            };
+            if old == 0 {
+                continue;
+            }
+            let mut cand = c.clone();
+            match field {
+                0 => cand.inputs[i].p0 = 0,
+                1 => cand.inputs[i].p1 = 0,
+                2 => cand.inputs[i].p2 = 0,
+                3 => cand.inputs[i].p3 = 0,
+                _ => cand.inputs[i].p4 = 0,
+            }
+            try_visit(cand, visitor)?;
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_ca(c: &CaCase, g: &mut Source) -> CaCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = ca_input(g);
+    } else if m.inputs.len() < CA_MAX_INPUTS {
+        m.inputs.push(ca_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the cogs_aq_once_lease slice, shrinker/mutator attached.
+pub fn ca_gen() -> impl ephyra::Gen<Value = CaCase> {
+    gen_ca.with_shrink(shrink_ca).with_mutate(mutate_ca).boxed()
+}
+
 // ---- pty_a2xterm_poll slice (A2-1405, ROCK-76) ----
 
 /// Upper bound on inputs per `PtCase` (witness bundle needs ~24).
