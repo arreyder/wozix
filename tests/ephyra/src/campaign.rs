@@ -4797,6 +4797,10 @@ const SLICES: [(&str, SliceFn); 74] = [
     ("cogs_async_fetch", run_caf_slice),
 ];
 
+/// Single source of truth for the registered slice count (A2-1398):
+/// derived from `SLICES` so tests/manifests never duplicate the literal.
+pub const SLICE_COUNT: usize = SLICES.len();
+
 // Keep CardState referenced for coverage consumers of copy cases.
 #[allow(dead_code)]
 fn _card(card: CardState) -> u64 {

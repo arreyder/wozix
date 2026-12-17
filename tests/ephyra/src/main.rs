@@ -73,12 +73,75 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 fn arg(args: &[String], flag: &str) -> Option<String> {
-    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+    if let Some(w) = args.windows(2).find(|w| w[0] == flag) {
+        return Some(w[1].clone());
+    }
+    let eq = format!("{flag}=");
+    args.iter()
+        .find_map(|a| a.strip_prefix(&eq).map(|v| v.to_string()))
+}
+
+const TOP_USAGE: &str = "usage: a2-ephyra <command> [options]\n\
+\nCommands:\n\
+  run [--seed N] [--tests N] [--direction copyin|copyout] [--mutate]\n\
+  replay <record.json> | case <case.json> [--mutate]\n\
+  campaign [--cases N] [--smoke] [--seeds a,b] [--out PATH] [--failure-ticket PATH|--failure-ticket-dir DIR] [--force-failure SLICE]\n\
+  guestcov [--slice copy] [--cases N] [--out PATH]\n\
+  <slice>case <case.json> [--mutate] (per-slice concrete cases)\n\
+\nOptions:\n  -h, --help  Print this usage and exit 0 (also accepted after `campaign`).\n";
+
+const CAMPAIGN_USAGE: &str = "usage: a2-ephyra campaign [--cases N] [--smoke] [--seeds a,b] [--out PATH] [--failure-ticket PATH|--failure-ticket-dir DIR] [--force-failure SLICE]\n\
+\nBounded discovery over all registered slices; writes campaign-manifest.json\n(default temp dir, never a tracked repo file) and prints its path.\n\
+  --cases N              cases per seed (default 150, ignored with --smoke)\n\
+  --smoke                fast tier: 10 cases per seed\n\
+  --seeds a,b            comma-separated seeds (default 0xA21100,0xA21101; >=2 required)\n\
+  --out PATH             manifest output path\n\
+  --failure-ticket PATH  write a2-ci-failure-v1 ticket JSON to PATH on failure\n\
+  --failure-ticket-dir DIR  write failure tickets into DIR on failure\n\
+  --force-failure SLICE  run one slice under its mutation control (negative control)\n\
+  -h, --help             print this usage and exit 0\n";
+
+/// Validate `campaign` arguments (A2-1398): unknown flags and missing
+/// flag values fail fast instead of silently launching a full campaign.
+fn validate_campaign_args(args: &[String]) -> Result<(), String> {
+    const VALUE_FLAGS: [&str; 6] = [
+        "--cases",
+        "--seeds",
+        "--out",
+        "--failure-ticket",
+        "--failure-ticket-dir",
+        "--force-failure",
+    ];
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--smoke" {
+            i += 1;
+        } else if VALUE_FLAGS.contains(&a.as_str()) {
+            if i + 1 >= args.len() {
+                return Err(format!("missing value for {a}"));
+            }
+            i += 2;
+        } else if VALUE_FLAGS.iter().any(|f| a.strip_prefix(&format!("{f}=")).is_some()) {
+            i += 1;
+        } else {
+            return Err(format!("unknown campaign argument {a:?}"));
+        }
+    }
+    Ok(())
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(args.first().map(|s| s.as_str()), Some("--help" | "-h" | "help")) {
+        print!("{TOP_USAGE}");
+        return;
+    }
     let cmd = args.first().map(|s| s.as_str()).unwrap_or("run");
+    if cmd != "campaign" && args.iter().skip(1).any(|a| a == "--help" || a == "-h") {
+        print!("{TOP_USAGE}");
+        return;
+    }
     let code = match cmd {
         "run" => cmd_run(&args),
         "replay" => cmd_replay(&args),
@@ -1199,6 +1262,14 @@ fn cmd_pkg(args: &[String], replay: bool) -> i32 {
 }
 
 fn cmd_campaign(args: &[String]) -> i32 {
+    if args.iter().skip(1).any(|a| a == "--help" || a == "-h") {
+        print!("{CAMPAIGN_USAGE}");
+        return 0;
+    }
+    if let Err(e) = validate_campaign_args(&args[1..]) {
+        eprintln!("{e}\n{CAMPAIGN_USAGE}");
+        return 2;
+    }
     let smoke = args.iter().any(|a| a == "--smoke");
     let cases: u64 = if smoke {
         10
