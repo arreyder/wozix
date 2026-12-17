@@ -160,5 +160,13 @@ out=$(python3 -I -B scripts/check-go-buildvcs.py 2>&1); rc=$?
 case "$out" in *"check-go-buildvcs: PASS"*) got=1;; *) got=0;; esac
 [ "$rc" = 0 ] && [ "$got" = 1 ]; note $? "check-go-buildvcs live tree (rc=$rc)"
 
+echo "== A2-1524: P_TMP/P_TMP2 live across a B1_CALL (HOST) =="
+out=$(python3 -I -B scripts/check-ptmp-clobber.py --self-test 2>&1); rc=$?
+case "$out" in *"check-ptmp-clobber: self-test PASS"*) got=1;; *) got=0;; esac
+[ "$rc" = 0 ] && [ "$got" = 1 ]; note $? "check-ptmp-clobber --self-test (rc=$rc)"
+out=$(python3 -I -B scripts/check-ptmp-clobber.py 2>&1); rc=$?
+case "$out" in *"check-ptmp-clobber: PASS"*|*"check-ptmp-clobber: SKIP"*) got=1;; *) got=0;; esac
+[ "$rc" = 0 ] && [ "$got" = 1 ]; note $? "check-ptmp-clobber live B1_CALL clobbers (rc=$rc)"
+
 echo "harness-failfast-host: PASS=$PASS FAIL=$FAIL elapsed=${START:+}$(ms)ms"
 [ "$FAIL" = 0 ] && [ "$PASS" -ge 10 ]
