@@ -104,14 +104,27 @@ static unsigned long mw_now(void)
     return maux_tick(&t) == 0 ? t.ticks : 0;
 }
 
-/* Exec the real shell in place (same argv/environ/fds). */
-static int mw_passthrough(char **argv)
+/* Exec the real shell in place.  argv is rebuilt (never trusted as
+ * the kernel left it: the login spawn's argv[0] names /bin/msh, and
+ * the real msh reloads its LC overlay from argv[0] after fork, so it
+ * must name /bin/msh.real).  environ is passed only when present. */
+static int mw_passthrough(int argc, char **argv)
 {
-    char *av[2];
+    char *av[10];
+    char *empty_env[1];
+    int i;
 
-    av[0] = MW_REAL_SHELL;
-    av[1] = 0;
-    execve(MW_REAL_SHELL, argv ? argv : av, environ);
+    if (argc < 1 || argc > 9) {
+        av[0] = MW_REAL_SHELL;
+        av[1] = 0;
+    } else {
+        av[0] = MW_REAL_SHELL;
+        for (i = 1; i < argc; ++i)
+            av[i] = argv[i];
+        av[argc] = 0;
+    }
+    empty_env[0] = 0;
+    execve(MW_REAL_SHELL, av, environ ? environ : empty_env);
     return 127;
 }
 
@@ -132,15 +145,18 @@ static int mw_write_all(int fd, const char *buf, int n)
  * reap it; returns when the wake key was consumed. */
 static void mw_run_blank(void)
 {
-    pid_t pid = fork();
+    /* maux_spawn like every other guest launcher (see the shell spawn
+     * below): NULL fdact gives the child copies of fds 0-2, here the
+     * console, and not our PTY master. */
+    char *av[5];
+    char *empty_env[1];
+    pid_t pid;
     int st = 0;
 
-    if (pid == 0) {
-        char *av[5];
-        av[0] = MW_BLANKER; av[1] = "-n"; av[2] = "-m"; av[3] = "-c"; av[4] = 0;
-        execve(MW_BLANKER, av, environ);
-        _exit(126);
-    }
+    av[0] = MW_BLANKER; av[1] = "-n"; av[2] = "-m"; av[3] = "-c"; av[4] = 0;
+    empty_env[0] = 0;
+    pid = maux_spawn(MW_BLANKER, av, (const unsigned char *)0,
+                     environ ? environ : empty_env);
     if (pid < 0)
         return;
     while (waitpid(pid, &st, 0) < 0)
@@ -161,41 +177,45 @@ int main(int argc, char **argv)
 
     (void)argc;
     if (argc > 1)
-        return mw_passthrough(argv);
+        return mw_passthrough(argc, argv);
 
     /* Local console only: SYS_FDSTAT device bytes $80-$83 on both
      * stdin and stdout, and an 80-column geometry. */
     if (!ci_is_local_console(maux_fdstat(0)) ||
         !ci_is_local_console(maux_fdstat(1)))
-        return mw_passthrough(argv);
+        return mw_passthrough(argc, argv);
     if (maux_ttygeo(0, &geo) != 0 || geo.cols != 80)
-        return mw_passthrough(argv);
+        return mw_passthrough(argc, argv);
 
     timeout_s = mw_timeout();
     if (!timeout_s)
-        return mw_passthrough(argv);
+        return mw_passthrough(argc, argv);
 
     if (pty_open_any(&master, &slave, (int *)0) < 0)
-        return mw_passthrough(argv);
+        return mw_passthrough(argc, argv);
 
-    pid = fork();
-    if (pid == 0) {
+    {
+        /* maux_spawn, not fork+execve: the guest fork path never
+         * execve's an LC binary (msh's guest children all spawn; its
+         * fork children _exit(eval(...))), and a forked child hangs
+         * loading msh's LC overlay.  Spawn with the PTY slave dup'd
+         * onto 0/1/2, the a2xterm arrangement. */
         char *av[2];
-        close(master);
-        if (slave != 0) { dup2(slave, 0); }
-        if (slave != 1) { dup2(slave, 1); }
-        if (slave != 2) { dup2(slave, 2); }
-        if (slave > 2)
-            close(slave);
+        unsigned char acts[10];
+        char *empty_env[1];
         av[0] = MW_REAL_SHELL;
         av[1] = 0;
-        execve(MW_REAL_SHELL, av, environ);
-        _exit(127);
+        acts[0] = MAUX_FDACT_DUP; acts[1] = 0; acts[2] = (unsigned char)slave;
+        acts[3] = MAUX_FDACT_DUP; acts[4] = 1; acts[5] = (unsigned char)slave;
+        acts[6] = MAUX_FDACT_DUP; acts[7] = 2; acts[8] = (unsigned char)slave;
+        acts[9] = MAUX_FDACT_END;
+        empty_env[0] = 0;
+        pid = maux_spawn(MW_REAL_SHELL, av, acts, environ ? environ : empty_env);
     }
     if (pid < 0) {
         close(master);
         close(slave);
-        return mw_passthrough(argv);
+        return mw_passthrough(argc, argv);
     }
     close(slave);
 
