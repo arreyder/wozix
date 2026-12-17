@@ -21,6 +21,7 @@ checked out, or written.  Output is deterministic (sorted keys/files).
 """
 import argparse
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -97,6 +98,74 @@ def classify_overlap_blobs(repo, active, overlaps):
             "divergent": counts["divergent"], "files": files}
 
 
+def merge_tree(repo, current, candidate_sha):
+    """One in-memory merge step. Returns (tree_oid, conflict_files).
+    `git merge-tree --write-tree --name-only` never touches the index or
+    working tree; exit 1 means conflicts (files listed after the tree
+    OID, up to the blank line)."""
+    r = git(repo, "merge-tree", "--write-tree", "--name-only",
+            current, candidate_sha, check=False)
+    lines = r.stdout.splitlines()
+    tree = lines[0].strip() if lines else None
+    conflicts = []
+    for ln in lines[1:]:
+        if not ln.strip():
+            break
+        conflicts.append(ln.strip())
+    if r.returncode == 0:
+        return tree, []
+    if r.returncode == 1:
+        return tree, conflicts
+    raise FoldError(f"git merge-tree {current} {candidate_sha} failed "
+                    f"rc={r.returncode}: {(r.stderr or r.stdout).strip()[:200]}")
+
+
+def dry_run_merge(repo, base_sha, active, order_refs):
+    """Simulate merging active candidates onto base in suggested order.
+    A conflicting candidate is skipped in the chain (later candidates
+    still evaluated against the accumulated clean tree) and separately
+    evaluated pairwise against base so its own verdict is still exact."""
+    by_ref = {c["ref"]: c for c in active}
+    current = base_sha          # a commit; merge-tree needs commits
+    steps = []
+    all_conflicts = set()
+    for ref in order_refs:
+        cand = by_ref[ref]
+        tree, conflicts = merge_tree(repo, current, cand["sha"])
+        step = {"ref": ref,
+                "status": "conflict" if conflicts else "clean",
+                "conflicts": sorted(conflicts)}
+        if conflicts:
+            all_conflicts.update(conflicts)
+            _t, base_conflicts = merge_tree(repo, base_sha, cand["sha"])
+            step["vs_base_status"] = "conflict" if base_conflicts else "clean"
+            step["vs_base_conflicts"] = sorted(base_conflicts)
+            all_conflicts.update(base_conflicts)
+        steps.append(step)
+        if not conflicts and tree:
+            # Chain via an in-memory commit object (object-store write
+            # only; index/worktree untouched) so the next merge-tree
+            # step gets a real commit + merge-base.
+            env = dict(os.environ,
+                       GIT_AUTHOR_NAME="a2-fold-preflight",
+                       GIT_AUTHOR_EMAIL="a2-fold-preflight@example.invalid",
+                       GIT_AUTHOR_DATE="2000-01-01T00:00:00+00:00",
+                       GIT_COMMITTER_NAME="a2-fold-preflight",
+                       GIT_COMMITTER_EMAIL="a2-fold-preflight@example.invalid",
+                       GIT_COMMITTER_DATE="2000-01-01T00:00:00+00:00")
+            r = subprocess.run(
+                ["git", "-C", str(repo), "commit-tree", tree, "-p", current,
+                 "-m", "a2-fold-preflight dry-run merge"],
+                capture_output=True, text=True, timeout=120, env=env)
+            if r.returncode != 0:
+                raise FoldError(f"git commit-tree failed in {repo}: "
+                                f"{r.stderr.strip()[:200]}")
+            current = r.stdout.strip()
+    return {"steps": steps,
+            "conflicting_files": sorted(all_conflicts),
+            "conflict_count": len(all_conflicts)}
+
+
 def ancestry_pairs(repo, candidates):
     """Strict ancestor/descendant pairs among resolved candidates."""
     pairs = []
@@ -115,7 +184,8 @@ def ancestry_pairs(repo, candidates):
 
 
 def analyze(repo, base_ref, candidate_refs, annotate_ancestry=False,
-            exclude_subsumed=False, classify_overlaps=False):
+            exclude_subsumed=False, classify_overlaps=False,
+            dry_run_merge_flag=False):
     if exclude_subsumed:
         annotate_ancestry = True
     base_sha = resolve(repo, base_ref)
@@ -171,6 +241,8 @@ def analyze(repo, base_ref, candidate_refs, annotate_ancestry=False,
     if classify_overlaps:
         result["overlap_classification"] = classify_overlap_blobs(
             repo, active, overlaps)
+    if dry_run_merge_flag:
+        result["dry_run_merge"] = dry_run_merge(repo, base_sha, active, order)
     return result
 
 
@@ -210,6 +282,25 @@ def render_text(result):
             lines.append("  (none -- all candidates disjoint)")
     lines.append("suggested merge order (smallest overlap first): "
                  + " -> ".join(result["suggested_order"]))
+    drm = result.get("dry_run_merge")
+    if drm:
+        lines.append("dry-run merge (git merge-tree, in suggested order):")
+        for step in drm["steps"]:
+            if step["status"] == "clean":
+                lines.append(f"  {step['ref']}: clean")
+            else:
+                extra = ""
+                if "vs_base_status" in step:
+                    extra = (f" [vs-base: {step['vs_base_status']}"
+                             + (f" {step['vs_base_conflicts']}"
+                                if step["vs_base_conflicts"] else "")
+                             + "]")
+                lines.append(f"  {step['ref']}: conflict "
+                             f"({len(step['conflicts'])} file(s)): "
+                             f"{', '.join(step['conflicts'])}{extra}")
+        lines.append(f"real conflicting files ({drm['conflict_count']}):")
+        for f in drm["conflicting_files"]:
+            lines.append(f"  {f}")
     return "\n".join(lines) + "\n"
 
 
@@ -241,7 +332,10 @@ def self_test():
         git("config", "user.email", "t@example.com")
         git("config", "user.name", "Tester")
         commit_file("common.txt", "base\n", "base")
-        base = commit_file("same.txt", "v0\n", "base-same")
+        commit_file("same.txt", "v0\n", "base-same")
+        base = commit_file("regions.txt",
+                           "".join(f"line{i}\n" for i in range(1, 10)),
+                           "base-regions")
         git("branch", "basebr")
         # Disjoint candidate C (own branch off base).
         git("checkout", "-q", "-b", "candC", base)
@@ -263,6 +357,18 @@ def self_test():
         commit_file("shared.txt", "a\n", "f1")
         commit_file("same.txt", "v1\n", "f2")
         sha_f = commit_file("f-only.txt", "f\n", "f3")
+        # P/Q/R region candidates (A2-1452 dry-run-merge controls): P and R
+        # edit line1 differently; Q edits line9 only.
+        def regions(line1="line1", line9="line9"):
+            ls = [f"line{i}" for i in range(1, 10)]
+            ls[0], ls[8] = line1, line9
+            return "".join(x + "\n" for x in ls)
+        git("checkout", "-q", "-b", "candP", base)
+        sha_p = commit_file("regions.txt", regions("P1"), "p")
+        git("checkout", "-q", "-b", "candQ", base)
+        sha_q = commit_file("regions.txt", regions(line9="Q9"), "q")
+        git("checkout", "-q", "-b", "candR", base)
+        sha_r = commit_file("regions.txt", regions("R1"), "r")
 
         result = analyze(repo, base, [sha_a, sha_b, sha_c])
         check("overlapping file detected with exact path",
@@ -322,6 +428,29 @@ def self_test():
               and "divergent files (1):" in text
               and "shared.txt" in text.split("divergent files (1):")[1]
               .split("identical files")[0])
+        # A2-1452: dry-run merge chain (auto-merge vs real conflict).
+        drm_res = analyze(repo, base, [sha_p, sha_q, sha_r],
+                          classify_overlaps=True, dry_run_merge_flag=True)
+        drm = drm_res.get("dry_run_merge", {})
+        steps = {s["ref"]: s for s in drm.get("steps", [])}
+        check("dry-run: regions.txt divergent but real conflict listed",
+              drm_res["overlap_classification"]["files"]
+              .get("regions.txt", {}).get("class") == "divergent"
+              and drm.get("conflicting_files") == ["regions.txt"],
+              str(drm.get("conflicting_files")))
+        check("dry-run: exactly one chain conflict (later of P/R)",
+              sum(1 for s in steps.values() if s["status"] == "conflict") == 1
+              and steps.get(sha_q, {}).get("status") == "clean")
+        check("dry-run: conflicting candidate clean vs base (fallback)",
+              all(s.get("vs_base_status") in (None, "clean")
+                  for s in steps.values()))
+        text2 = render_text(drm_res)
+        check("dry-run text section lists real conflicting files",
+              "dry-run merge" in text2
+              and "real conflicting files (1):" in text2
+              and "regions.txt" in text2)
+        check("plain analyze has no dry_run_merge key (compat)",
+              "dry_run_merge" not in result)
         # CLI subprocess: invalid ref exits 2.
         exe = [sys.executable, str(Path(__file__).resolve())]
         r = subprocess.run(exe + ["--repo", str(repo), "--base", base,
@@ -366,6 +495,9 @@ def main(argv=None):
                          "overlaps and merge order")
     ap.add_argument("--classify-overlaps", action="store_true",
                     help="classify overlaps identical vs divergent by blob SHA")
+    ap.add_argument("--dry-run-merge", action="store_true",
+                    help="simulate merges in suggested order via "
+                         "git merge-tree --write-tree (read-only)")
     ap.add_argument("--json", action="store_true", help="emit JSON only")
     ap.add_argument("--self-test", action="store_true",
                     help="run the temp-repo controls and exit")
@@ -379,7 +511,8 @@ def main(argv=None):
         result = analyze(args.repo, args.base, args.candidates,
                          annotate_ancestry=args.annotate_ancestry,
                          exclude_subsumed=args.exclude_subsumed,
-                         classify_overlaps=args.classify_overlaps)
+                         classify_overlaps=args.classify_overlaps,
+                         dry_run_merge_flag=args.dry_run_merge)
     except FoldError as e:
         print(f"a2-fold-preflight: {e}", file=sys.stderr)
         return 2
