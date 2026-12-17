@@ -1,0 +1,42 @@
+# A2-1556 combined fold + a2mux session (stages 2-4).  The console types only
+# this script's name, so nothing depends on frame-scheduled keys: the session
+# is a pipe-driven a2mux whose writes are paced by the guest's own sleep, so a
+# window PTY is never written before its shell starts.
+#
+# stage 2: folded CLI help contracts + W5100 summary + the pre-session snapshot
+netstat -h > /root/a21556-nh 2>&1
+echo NH=$? >> /root/a21556-s
+netstat --help > /root/a21556-nhh 2>&1
+echo NHH=$? >> /root/a21556-s
+netstat -s > /root/a21556-nss 2>&1
+echo NSS=$? >> /root/a21556-s
+a2mux -h > /root/a21556-mh 2>&1
+echo MH=$? >> /root/a21556-s
+a2mux --help > /root/a21556-mhh 2>&1
+echo MHH=$? >> /root/a21556-s
+ps > /root/a21556-psb 2>&1
+echo PB=$? >> /root/a21556-s
+vmstat > /root/a21556-vmb 2>&1
+echo VB=$? >> /root/a21556-s
+netstat > /root/a21556-nsb 2>&1
+echo NB=$? >> /root/a21556-s
+top -b -c -n 1 > /root/a21556-tpb 2>&1
+echo TB=$? >> /root/a21556-s
+echo A21556-FOLD-DONE > /root/a21556-fold-done
+echo A21556-FOLD-DONE
+# stage 3: pipe-driven a2mux 2-window session (sleep-paced guest side)
+sh /root/a21556-mux.sh | a2mux
+echo A21556-MUX-RC=$? > /root/a21556-mux-rc
+# stage 4: post-session leak snapshot + bye
+ps > /root/a21556-psa 2>&1
+echo PA=$? >> /root/a21556-s
+vmstat > /root/a21556-vma 2>&1
+echo VA=$? >> /root/a21556-s
+netstat > /root/a21556-nsa 2>&1
+echo NA=$? >> /root/a21556-s
+top -b -c -n 1 > /root/a21556-tpa 2>&1
+echo TA=$? >> /root/a21556-s
+echo A21556-AFTER-DONE > /root/a21556-after-done
+echo A21556-AFTER-DONE
+echo A21556-ALLDONE > /root/a21556-alldone
+bye
