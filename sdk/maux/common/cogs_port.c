@@ -280,17 +280,28 @@ int cogs_port_bind(struct cogs_port *p, unsigned char slot)
     return 0;
 }
 
+/* A2-1499: the one xport whose lifetime is the whole program. The port
+ * operations are static to this file, so the stable instance lives here.
+ * cogs_aq_open() stores the pointer it is handed; cogs_open_default()
+ * and cogsfetch used to hand it the address of a stack copy, which
+ * dangled into the popped frame (ASan stack-use-after-return; the next
+ * poll/close read freed stack). */
+static const struct cogs_aq_xport default_xport = {
+    port_acquire, port_release, port_send, port_recv, port_now
+};
+
+const struct cogs_aq_xport *cogs_port_xport_default(void)
+{
+    return &default_xport;
+}
+
 int cogs_port_xport(struct cogs_aq_xport *x, struct cogs_port *p)
 {
     if (!x || !p) {
         errno = EINVAL;
         return -1;
     }
-    x->acquire = port_acquire;
-    x->release = port_release;
-    x->send = port_send;
-    x->recv = port_recv;
-    x->now = port_now;
+    *x = default_xport;
     return 0;
 }
 

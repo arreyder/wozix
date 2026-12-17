@@ -37,7 +37,6 @@ int cogs_open_default(struct cogs_aq *aq, struct cogs_port *port,
                       unsigned char slot_hint)
 {
     static const unsigned char scan[7] = { 6, 3, 1, 2, 4, 5, 7 };
-    struct cogs_aq_xport x;
     unsigned char slot = slot_hint;
 
     if (!aq || !port) {
@@ -84,9 +83,9 @@ int cogs_open_default(struct cogs_aq *aq, struct cogs_port *port,
     if (cogs_port_bind(port, slot) != 0)
         return -1;                  /* ENODEV: nothing answers as a CoGS */
     port->lease = 0;
-    if (cogs_port_xport(&x, port) != 0)
-        return -1;
-    return cogs_aq_open(aq, &x, port);
+    /* A2-1499: cogs_aq_open() keeps the pointer it is given, so hand it
+     * the program-lifetime xport, never a stack copy. */
+    return cogs_aq_open(aq, cogs_port_xport_default(), port);
 }
 
 #ifdef COGS_LC
