@@ -73,16 +73,12 @@ stage_make_tools $TOOLS $CLASSIC >"$W/tools.log" 2>&1 || {
 for t in $TOOLS $CLASSIC; do
     cp "build/bin/maux-llvm/$t.bin" "$W/tools/$t"
 done
-# A2-1494: the console wrapper (mshwrap) is built and staged, but it is
-# NOT the login shell yet (A2-1516 deferral): in the relay the shell's
-# child processes write nothing to the PTY slave, so `msh <script>` and
-# every external command are silent.  /bin/msh stays the real shell so
-# the card boots and runs commands; /bin/mshwrap is available unwired.
-# Re-enable (mshwrap as /bin/msh, real shell as /bin/msh.real) once the
-# kernel PTY slave-inherit refcounts are fixed.
+# A2-1494: /bin/msh is the console wrapper; the real shell is staged
+# beside it as /bin/msh.real (the wrapper passes through to it for any
+# argument or non-console session, and relays at the local console).
+# A2-1521: re-wired after the kernel PTY slave-inherit fix.
 cp "build/bin/maux-llvm/msh.bin" "$W/tools/msh.real"
-cp "build/bin/maux-llvm/msh.bin" "$W/tools/msh"
-cp "build/bin/maux-llvm/mshwrap.bin" "$W/tools/mshwrap"
+cp "build/bin/maux-llvm/mshwrap.bin" "$W/tools/msh"
 # The shared list supplies both serial stacks. Keep a list edit from
 # silently dropping one while still meeting the tool count above.
 for t in netd pppnetd service ifconfig route nslookup ping nc httpget; do
