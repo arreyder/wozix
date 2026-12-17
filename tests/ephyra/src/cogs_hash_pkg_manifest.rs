@@ -59,18 +59,13 @@ pub fn hp_tree() -> Result<PathBuf, String> {
         cands.push(parent.join("a2-1397"));
     }
     cands.push(root);
-    let mut tried = Vec::new();
-    for p in cands {
-        let bytes = std::fs::read(p.join(REL_ASYNC)).unwrap_or_default();
-        if crate::sha256::sha256_hex(&bytes) == HP_ASYNC_SHA {
-            return Ok(p);
-        }
-        tried.push(p.display().to_string());
-    }
-    Err(format!(
-        "no pinned a2-1406 tree ({}); set A2_COGS_HASH_TREE",
-        tried.join(", ")
-    ))
+    crate::pinned_tree::resolve_pinned_tree(
+        cands,
+        "b5aaa1e440264eb2825df548667f5482deb5cf17",
+        &[REL_ASYNC, REL_COGS_H, REL_PKG, REL_LANTEST, REL_PATCH],
+        REL_ASYNC,
+        HP_ASYNC_SHA,
+    )
 }
 
 /// Fail-closed source pins against the pinned A2-1406 bytes.
@@ -188,6 +183,10 @@ static uint32_t fnv(const unsigned char *p, unsigned n) {
 }
 static unsigned char pat(unsigned i) { return (unsigned char)(i * 31u + 7u); }
 
+/* Scripted-transport note (A2-1419): a matched $B0 reply clears the aq
+ * deadline and moves the session to DONE (aq_poll), so a transport that
+ * then goes silent loops hash_once forever. Always answer (real reply)
+ * or error/timeout cleanly; never leave a matched session mute. */
 struct T {
     int acq_mode; /* 0 ok, 1 ENODEV, 2 EBUSY */
     int reply_mode; /* 0 ok, 1 error, 2 timeout, 3 short */

@@ -53,63 +53,14 @@ pub fn pt_tree() -> Result<PathBuf, String> {
     if let Some(parent) = root.parent() {
         cands.push(parent.join("a2-1399"));
     }
-    cands.push(root.clone());
-    let mut tried = Vec::new();
-    for p in cands {
-        let bytes = std::fs::read(p.join(REL_NET_C)).unwrap_or_default();
-        if crate::sha256::sha256_hex(&bytes) == PT_NET_C_SHA {
-            return Ok(p);
-        }
-        tried.push(p.display().to_string());
-    }
-    // Sibling worktrees are removed once their branch folds, so fall
-    // back to the pinned commit object in the shared git store and
-    // materialize the pinned files under a temp dir.
-    const PINNED_REV: &str = "4d6c3552b18e3b4e5fc6bc1848f0cab656362e2b";
-    let git_blob = |repo: &Path, rel: &str| -> Option<Vec<u8>> {
-        let out = Command::new("git")
-            .args(["-C", &repo.to_string_lossy(), "cat-file", "-p", &format!("{PINNED_REV}:{rel}")])
-            .output()
-            .ok()?;
-        if out.status.success() {
-            Some(out.stdout)
-        } else {
-            None
-        }
-    };
-    for repo in [root.clone()] {
-        if let Some(bytes) = git_blob(&repo, REL_NET_C) {
-            if crate::sha256::sha256_hex(&bytes) == PT_NET_C_SHA {
-                let dir = std::env::temp_dir().join(format!("a2-pinned-1399-{}", &PINNED_REV[..8]));
-                let mut ok = true;
-                for rel in [REL_NET_C, REL_NET_H, REL_XTERM, REL_CHECK, REL_BUILD] {
-                    let content = if rel == REL_NET_C {
-                        bytes.clone()
-                    } else {
-                        match git_blob(&repo, rel) {
-                            Some(b) => b,
-                            None => {
-                                ok = false;
-                                Vec::new()
-                            }
-                        }
-                    };
-                    let dest = dir.join(rel);
-                    if let Some(parent) = dest.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    ok = ok && std::fs::write(&dest, content).is_ok();
-                }
-                if ok {
-                    return Ok(dir);
-                }
-            }
-        }
-    }
-    Err(format!(
-        "no pinned a2-1399 tree ({}); set A2_PTY_XTERM_TREE",
-        tried.join(", ")
-    ))
+    cands.push(root);
+    crate::pinned_tree::resolve_pinned_tree(
+        cands,
+        "4d6c3552b18e3b4e5fc6bc1848f0cab656362e2b",
+        &[REL_NET_C, REL_NET_H, REL_XTERM, REL_CHECK, REL_BUILD],
+        REL_NET_C,
+        PT_NET_C_SHA,
+    )
 }
 
 /// Fail-closed source pins against the pinned A2-1399 bytes.

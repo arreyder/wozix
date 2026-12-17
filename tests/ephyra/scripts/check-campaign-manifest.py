@@ -13,6 +13,13 @@ the campaign never writes a tracked file) and this script gates it:
 
 Usage:
     python3 -I -B tests/ephyra/scripts/check-campaign-manifest.py [PATH]
+    python3 -I -B tests/ephyra/scripts/check-campaign-manifest.py --compare A B
+
+``--compare`` gates both manifests, then compares them after stripping
+environment/wall-clock fields (``wall_seconds``, ``cases_per_second``,
+``total_wall_seconds``, ``rustc_version``) so two `--smoke` runs under
+different PATHs compare equal; ``rustc_version`` stays recorded in the
+raw manifests either way.
 
 With no PATH, the latest campaign manifest is resolved from
 $A2_CAMPAIGN_MANIFEST, the pointer file run-campaign.sh leaves at
@@ -21,6 +28,7 @@ tests/ephyra/campaign-manifest.json, or the newest
 /tmp/a2ephyra-campaign-*/campaign-manifest.json. If none exists a
 concise usage error is printed (exit 2, no traceback).
 """
+import hashlib
 import json
 import os
 import sys
@@ -100,6 +108,26 @@ def check(path):
 POINTER = Path("/tmp/wozix-campaign-manifest.latest")
 
 
+VOLATILE_FIELDS = {"wall_seconds", "cases_per_second", "total_wall_seconds", "rustc_version"}
+
+
+def normalize_manifest(obj):
+    """Strip environment/wall-clock fields recursively (A2-1419)."""
+    if isinstance(obj, dict):
+        return {k: normalize_manifest(v) for k, v in obj.items()
+                if k not in VOLATILE_FIELDS}
+    if isinstance(obj, list):
+        return [normalize_manifest(v) for v in obj]
+    return obj
+
+
+def normalized_sha256(path):
+    manifest = json.loads(Path(path).read_text(encoding="utf-8"))
+    canon = json.dumps(normalize_manifest(manifest), sort_keys=True,
+                       separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(canon).hexdigest()
+
+
 def resolve_default():
     env = os.environ.get("A2_CAMPAIGN_MANIFEST")
     if env:
@@ -128,6 +156,26 @@ def resolve_default():
 
 
 def main(argv):
+    if len(argv) >= 2 and argv[1] == "--compare":
+        if len(argv) != 4:
+            print("usage: check-campaign-manifest.py --compare A B", file=sys.stderr)
+            return 2
+        paths = [Path(argv[2]), Path(argv[3])]
+        for path in paths:
+            if not path.is_file():
+                print("check-campaign-manifest: no such manifest: %s" % path, file=sys.stderr)
+                return 2
+        for path in paths:
+            rc = check(path)
+            if rc != 0:
+                return rc
+        sha_a, sha_b = normalized_sha256(paths[0]), normalized_sha256(paths[1])
+        if sha_a == sha_b:
+            print("check-campaign-manifest: compare IDENTICAL normalized sha256=%s" % sha_a)
+            return 0
+        print("check-campaign-manifest: compare DIFFER normalized sha256 %s != %s"
+              % (sha_a, sha_b), file=sys.stderr)
+        return 1
     if len(argv) > 2:
         print("usage: check-campaign-manifest.py [MANIFEST_PATH]", file=sys.stderr)
         return 2

@@ -55,18 +55,13 @@ pub fn caf_tree() -> Result<PathBuf, String> {
         cands.push(parent.join("a2-1390"));
     }
     cands.push(root);
-    let mut tried = Vec::new();
-    for p in cands {
-        let bytes = std::fs::read(p.join(REL_ASYNC)).unwrap_or_default();
-        if crate::sha256::sha256_hex(&bytes) == CAF_ASYNC_SHA {
-            return Ok(p);
-        }
-        tried.push(p.display().to_string());
-    }
-    Err(format!(
-        "no pinned a2-1390 tree ({}); set A2_COGS_ASYNC_TREE",
-        tried.join(", ")
-    ))
+    crate::pinned_tree::resolve_pinned_tree(
+        cands,
+        "edcca58b6ab52bddd972c4b6a651b5861822474b",
+        &[REL_ASYNC, REL_COGS_H, REL_CORE, REL_FETCH],
+        REL_ASYNC,
+        CAF_ASYNC_SHA,
+    )
 }
 
 /// Fail-closed source pins against the pinned A2-1390 bytes.

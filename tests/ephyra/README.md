@@ -1714,3 +1714,13 @@ table in the same commit whenever a slice's pin constants change;
 | `pkg.c` `ffcbd30b` | `cogs_hash_pkg_manifest` (77) |
 | `test-lan-utils.sh` `6fef3eeb` | `cogs_hash_pkg_manifest` (77) |
 | `0008-sha256sum-…patch` `4bb6b30e` | `cogs_hash_pkg_manifest` (77) |
+
+## Harness hardening (A2-1419)
+
+Sibling-worktree source pins (`caf_tree`, `co_tree`, `hp_tree`,
+`pt_tree`) now share `pinned_tree::resolve_pinned_tree`: candidate
+worktrees first (SHA-verified), then materialization from the pinned
+git object (`git cat-file`) when the sibling has folded away. The
+campaign manifest checker gained `--compare A B`, which gates both
+manifests and compares them after stripping wall-clock fields and
+`rustc_version` (still recorded raw).
