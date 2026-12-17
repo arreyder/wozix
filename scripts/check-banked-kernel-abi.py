@@ -8,6 +8,9 @@ import sys
 DIRECT = Path('build/direct')
 K = DIRECT / 'maux/build'
 OBJ = DIRECT / 'obj'
+BUILD_HINT = ('check-banked-kernel-abi: no built direct image (%s is '
+              'missing); build it first: scripts/build-direct-minix-image.sh '
+              '(after os/maux/build.sh patched)')
 LLVM = Path('toolchains/.install/llvm-mos-repaired/bin')
 
 
@@ -312,6 +315,11 @@ def self_test_synthetic():
 
     require(bank1_code_offset() == 33, 'default vector offset')
     require(bank1_code_offset(('A', 'B', 'C')) == 9, '3-vector offset')
+    # A2-1526: a bare worktree must get an actionable build hint, not a
+    # FileNotFoundError traceback.
+    require('build it first' in BUILD_HINT
+            and 'build-direct-minix-image.sh' in BUILD_HINT,
+            'missing-build hint')
     start = 0xD000
     sym = {n: start + 3 * i for i, n in enumerate(BANK1_VECTORS)}
     code_off = bank1_code_offset()
@@ -378,13 +386,20 @@ def self_test(sym, flat, image, listing):
 
 
 def main():
-    if '--self-test' in sys.argv and not (K / 'MAUXPLAY.SYSTEM_Output.txt').exists():
-        # Bare tree (no build artifacts): the synthetic controls are the
-        # self-test; the full gate needs a built direct image.
-        self_test_synthetic()
-        print('check-banked-kernel-abi: PASS (self-test only, no build artifacts)')
-        return
-    text = (K / 'MAUXPLAY.SYSTEM_Output.txt').read_text()
+    listing = K / 'MAUXPLAY.SYSTEM_Output.txt'
+    if not listing.exists():
+        if '--self-test' in sys.argv:
+            # Bare tree (no build artifacts): the synthetic controls are the
+            # self-test; the full gate needs a built direct image.
+            self_test_synthetic()
+            print('check-banked-kernel-abi: PASS (self-test only, no build artifacts)')
+            return 0
+        # A2-1526: a fresh worktree has no build/direct; say how to make it
+        # instead of the raw read_text() traceback.
+        print(BUILD_HINT % listing, file=sys.stderr)
+        print('check-banked-kernel-abi: FAIL (no build artifacts)', file=sys.stderr)
+        return 2
+    text = listing.read_text()
     sym = {n: int(x, 16) for n, x in re.findall(r'^ *(\w+) += +\$([0-9A-F]+) *$', text, re.M)}
     flat = (K / 'MAUXPLAY.SYSTEM').read_bytes()
     headroom(sym, flat)
@@ -400,4 +415,4 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

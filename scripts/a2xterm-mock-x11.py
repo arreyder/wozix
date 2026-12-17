@@ -40,6 +40,7 @@ exit:  0 = every check passed, 1 = a check failed or the peer misbehaved.
 import argparse
 import json
 import os
+import signal
 import socket
 import struct
 import subprocess
@@ -487,11 +488,55 @@ def self_test():
         finally:
             proc.terminate()
             proc.wait(timeout=10)
+        # 5. SIGTERM is a clean shutdown: an interrupted verdict is written
+        # (A2-1526; the MAME harness EXIT trap sends exactly this).
+        log3 = os.path.join(td, "sigterm.json")
+        proc = subprocess.Popen(
+            exe + ["--listen", "127.0.0.1:%d" % port, "--log", log3,
+                   "--timeout", "30"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            got = False
+            for _ in range(100):
+                if proc.poll() is not None:
+                    break
+                try:
+                    s = socket.create_connection(("127.0.0.1", port),
+                                                 timeout=0.2)
+                    s.close()
+                    got = True
+                    break
+                except OSError:
+                    time.sleep(0.05)
+            proc.terminate()
+            rc = proc.wait(timeout=10)
+            data = {}
+            if os.path.exists(log3):
+                with open(log3) as f:
+                    data = json.load(f)
+            checks = data.get("checks", {})
+            check("SIGTERM writes an interrupted verdict",
+                  got and rc != 0 and checks.get("interrupted")
+                  and data.get("ok") is False,
+                  "rc=%s checks=%r" % (rc, {k: checks.get(k)
+                                           for k in ("interrupted", "ok")}))
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=10)
     if fails:
         print("a2xterm-mock-x11: SELF-TEST FAIL (%s)" % ", ".join(fails))
         return 1
     print("a2xterm-mock-x11: SELF-TEST PASS")
     return 0
+
+
+class MockInterrupted(Exception):
+    """Raised from the SIGTERM/SIGINT handler so the verdict log is written."""
+
+
+def _mock_signal(signum, frame):
+    raise MockInterrupted("signal %d" % signum)
 
 
 def main():
@@ -544,6 +589,12 @@ def main():
               file=sys.stderr)
         return 2
     args.need_ops = [int(x) for x in args.need_ops.split(",")]
+    # A2-1526: a killed mock (the MAME harness EXIT trap, a Ctrl-C) is a
+    # clean shutdown: the handler turns the signal into an exception the
+    # normal path catches, so finalize() and the atomic verdict write below
+    # still run.  Without this SIGTERM skipped the finally and left no log.
+    for _sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(_sig, _mock_signal)
     host, port = args.listen.rsplit(":", 1)
     m = Mock(args)
     ls = socket.socket()
@@ -579,10 +630,15 @@ def main():
         m.finalize()
         print("a2xterm-mock-x11: timeout", file=sys.stderr, flush=True)
     except Exception as e:  # noqa: BLE001 -- a broken peer is evidence too
-        m.checks["exception"] = "%s: %s" % (type(e).__name__, e)
+        if isinstance(e, MockInterrupted):
+            m.checks["interrupted"] = str(e)
+            print("a2xterm-mock-x11: %s (clean shutdown)" % e,
+                  file=sys.stderr, flush=True)
+        else:
+            m.checks["exception"] = "%s: %s" % (type(e).__name__, e)
+            print("a2xterm-mock-x11: %s" % m.checks["exception"],
+                  file=sys.stderr, flush=True)
         m.finalize()
-        print("a2xterm-mock-x11: %s" % m.checks["exception"], file=sys.stderr,
-              flush=True)
     finally:
         if conn is not None:
             try:

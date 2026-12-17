@@ -68,6 +68,11 @@ out=$(python3 scripts/a2xterm-mock-x11.py --listen 127.0.0.1:0 --log "$TMP/mock2
 out=$(bash -n scripts/test-a2xterm-mame.sh 2>&1); rc=$?
 note $rc "test-a2xterm-mame.sh bash -n (listen probe + trap present)"
 
+echo "== A2-1526: mock X11 startup/signal guards =="
+out=$(python3 -I -B scripts/a2xterm-mock-x11.py --self-test 2>&1); rc=$?
+case "$out" in *"a2xterm-mock-x11: SELF-TEST PASS"*) got=1;; *) got=0;; esac
+[ "$rc" = 0 ] && [ "$got" = 1 ]; note $? "a2xterm-mock-x11 --self-test: log refusal, overwrite, SIGTERM verdict (rc=$rc)"
+
 echo "== A2-1441: workstation required-caller presence check =="
 # Extract check_required_callers verbatim from the builder (no image build).
 sed -n '/^# --- required-caller check/,/^# --- end required-caller check/p' \
@@ -76,13 +81,13 @@ grep -q "check_required_callers()" "$TMP/caller-check.sh"
 note $? "builder exposes extractable check_required_callers"
 run_caller_check() { ( . "$TMP/caller-check.sh"; check_required_callers "$1" "$2" ); }
 mkdir -p "$TMP/tools-ok" "$TMP/tools-missing" "$TMP/bin-empty" "$TMP/bin-sha"
-for t in cogsfetch httpget rand timesync host; do printf 'x' > "$TMP/tools-ok/$t"; done
+for t in cogsfetch httpget rand timesync host crtblank mshwrap; do printf 'x' > "$TMP/tools-ok/$t"; done
 printf 'x' > "$TMP/tools-missing/cogsfetch"; printf 'x' > "$TMP/tools-missing/httpget"; printf 'x' > "$TMP/tools-missing/timesync"
 out=$(run_caller_check "$TMP/tools-ok" "$TMP/bin-empty" 2>&1); rc=$?
 note $rc "all required callers present passes (rc=$rc)"
 out=$(run_caller_check "$TMP/tools-missing" "$TMP/bin-empty" 2>&1); rc=$?
-{ [ $rc -eq 1 ] && case "$out" in *"rand host"*) true;; *) false;; esac; }
-note $? "missing rand+host fails naming both (rc=$rc): $out"
+{ [ $rc -eq 1 ] && case "$out" in *"rand host crtblank mshwrap"*) true;; *) false;; esac; }
+note $? "missing rand+host+crtblank+mshwrap fails naming all (rc=$rc): $out"
 printf 'x' > "$TMP/bin-sha/sha256sum.bin"
 out=$(run_caller_check "$TMP/tools-ok" "$TMP/bin-sha" 2>&1); rc=$?
 { [ $rc -eq 1 ] && case "$out" in *sha256sum*) true;; *) false;; esac; }

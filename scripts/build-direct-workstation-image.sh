@@ -38,7 +38,10 @@ stage_preflight_env "$ROOT" || exit 1
 # required /bin caller.  REQUIRED_CALLERS are always required in the
 # populated tools tree; sha256sum is required only when it was actually
 # built (build/bin/maux-llvm/sha256sum.bin exists non-empty).
-REQUIRED_CALLERS="cogsfetch httpget rand timesync host"
+# A2-1526: the Step-B callers are crtblank (the mshwrap blanker execs
+# /bin/crtblank) and mshwrap (staged as /bin/msh too); a list edit used
+# to be able to drop either while the card still built.
+REQUIRED_CALLERS="cogsfetch httpget rand timesync host crtblank mshwrap"
 check_required_callers() {  # $1 = populated tools dir, $2 = build bin dir
     local dir=$1 bindir=${2:-} t missing=""
     [ -n "$dir" ] && [ -d "$dir" ] || {
