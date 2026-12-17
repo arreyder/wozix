@@ -1,0 +1,35 @@
+From 71917d9668bf8cfcb0b075a07c2d2218b38d4cb8 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Thu, 17 Dec 2026 00:20:28 -0600
+Subject: [PATCH] A2-1395: PRC_PTY_DEC judges the LAST end by the refcount
+
+A2-1381's PRC_PTY_DEC pushed A after dec OFT_REFCNT,x, but A still
+held OFT_PIPE (the pair index): the free/clear path ran on the pair
+index, not on the refcount. Pair 0 therefore cleared a live OFT entry
+and freed its pipes on the FIRST close -- a2xterm's child lost its
+slave end the moment the parent closed its copy (msh's TTYMODE probe
+then failed, so a2xterm drew nothing), and msh < /dev/pty0 went
+silent the same way. Pairs 1..3 never freed anything (S2M/M2S slots
+leaked; the slave-first check and the live netstat show 2/8 pipes
+still allocated). Load the new count before the stack dance.
+---
+ src/kernel/procfd2.s | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/src/kernel/procfd2.s b/src/kernel/procfd2.s
+index 3a7a91a..562bfe5 100644
+--- a/src/kernel/procfd2.s
++++ b/src/kernel/procfd2.s
+@@ -173,7 +173,8 @@ PRC_PTY_DEC
+             lda   OFT_PIPE,x
+             sta   PTY_PAIR
+             dec   OFT_REFCNT,x
+-            pha                           ;the entry's own verdict
++            lda   OFT_REFCNT,x            ;A2-1395: the entry's own verdict is
++            pha                           ;the NEW count, not OFT_PIPE above
+             ldx   PTY_PAIR
+             lda   PTY_DIR
+             cmp   #OFT_PTYS
+-- 
+2.53.0
+

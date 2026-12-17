@@ -97,7 +97,9 @@ stage() {
         say "  image pin PASS"
     fi
     local src=""
-    for c in "$ROOT/roms/mame" "$ROOT/build/roms/mame" "$(dirname "$ROOT")/wozix/roms/mame"; do
+    for c in "$ROOT/roms/mame" "$ROOT/build/roms/mame" \
+             "$(dirname "$ROOT")/wozix/roms/mame" \
+             "$(cd "$ROOT/../.." 2>/dev/null && pwd)/wozix/roms/mame"; do
         [ -d "$c/apple2ee" ] && { src=$c; break; }
     done
     [ -n "$src" ] || { echo "test-a2xterm-mame: no MAME ROMs" >&2; exit 1; }

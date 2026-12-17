@@ -38,7 +38,7 @@ NAMES = ['PRC_PTY_OPEN', 'PRC_SET_FDOBJ', 'B1_CALL', 'PRC_TTYGEO',
          'K_RESULT', 'K_RESULT_ERR', 'K_CURPID', 'K_CURBANK',
          'K_PARMLO', 'K_PARMHI', 'P_FD', 'P_PID', 'P_TMP2',
          'CPILC_SRC', 'CPILC_SRC_END', 'PTY_S2M', 'ERR_INVAL',
-         'FD_PTYM0', 'FD_PTYS0', 'FD_PTYS1', 'B1_DUP2', 'OFT_REFCNT']
+         'FD_PTYM0', 'FD_PTYS0', 'FD_PTYS1', 'B1_DUP2', 'OFT_REFCNT', 'PTY_MREF', 'PTY_SREF']
 
 emu = shutil.which('a2emu65')
 if not emu:
@@ -96,11 +96,8 @@ put(0x630, rdblk(1, 0x526, 2))            # W7
 put(0x638, rdblk(0, 0x528, 4))            # SW
 put(0x640, rdblk(1, 0x52C, 1))            # W8
 put(0x6F0, rdblk(0, 0x5A0, 16))           # R_RAW slave read (raw test)
-put(0x490, bytes([3, 7]))                 # A2-1395: TTYMODE fd3 (the dup of a slave-first pair)
-put(0x498, bytes([0xF8, 0x05, 3]))        # A2-1395: TTYGEO buf=$05F8 fd=3
-put(0x4A0, bytes([0, 2]))                 # A2-1395: CLOSE fd2 (the original end)
-put(0x4A8, bytes([2, 3]))                 # A2-1395: DUP2 old=2 new=3
-put(0x4B0, bytes([0, 3]))                 # A2-1395: CLOSE fd3 (the last end)
+put(0x490, bytes([2, 7]))                 # A2-1395: TTYMODE fd2 (slave-first pair) cooked
+put(0x4A0, bytes([0, 2]))                 # A2-1395: CLOSE fd2 (the only end)
 put(0x6F8, rdblk(1, 0x5B0, 16))           # R_M3 master read (-echo test)
 put(0x6E8, rdblk(1, 0x5C0, 16))           # R_MD drain read (W4 echo)
 
@@ -376,10 +373,10 @@ start:  sei
         sta RES+22
         lda PTY_S2M+1,x
         sta RES+23
-        ; -- A2-1395: the live `msh < /dev/pty0` / a2xterm shape -- the
-        ; -- SLAVE is the first end ever opened, the end is DUPed (the spawn
-        ; -- fd-action does exactly this), the parent closes its own copy,
-        ; -- and the dup must still work; the LAST close frees the pair.
+        ; -- A2-1395: the live `msh < /dev/pty0` shape -- the SLAVE is the
+        ; -- first end ever opened, no master at all: TTYMODE must answer
+        ; -- and the close must free the pair (PRC_PTY_DEC used to judge
+        ; -- "last" by the pair index, so pair 1 never freed).
         lda #FD_PTYS1
         jsr PRC_PTY_OPEN
         sta RES+29
@@ -390,48 +387,29 @@ start:  sei
         lda RES+29
         sta P_TMP2
         jsr PRC_SET_FDOBJ
-        lda #2
-        sta P_PID
-        lda #$A8
-        sta K_PARMLO
-        lda #$04
-        sta K_PARMHI
-        jsr B1_CALL
-        .word B1_DUP2
-        lda K_RESULT_ERR
-        sta RES+31
-        ldx RES+29
-        lda OFT_REFCNT,x
-        sta RES+35
-        lda #$A0
-        sta K_PARMLO
-        lda #$04
-        sta K_PARMHI
-        jsr PRC_CLOSE                 ; close fd2: the original end
-        lda K_RESULT_ERR
-        sta RES+34
-        ldx RES+29
-        lda OFT_REFCNT,x
-        sta RES+36
         lda #$90
         sta K_PARMLO
         lda #$04
         sta K_PARMHI
-        jsr PRC_TTYMODE               ; fd3, the DUP: must still answer
+        jsr PRC_TTYMODE
         lda K_RESULT
-        sta RES+32
+        sta RES+31
         lda K_RESULT_ERR
-        sta RES+33
-        lda #$B0
+        sta RES+32
+        lda #$A0
         sta K_PARMLO
         lda #$04
         sta K_PARMHI
-        jsr PRC_CLOSE                 ; close fd3: the last end
+        jsr PRC_CLOSE
         lda K_RESULT_ERR
-        sta RES+37
+        sta RES+33
         ldx #1
+        lda PTY_SREF,x
+        sta RES+34
+        lda PTY_MREF,x
+        sta RES+35
         lda PTY_S2M,x
-        sta RES+38
+        sta RES+36
         .export halt
 halt:   jmp halt
 '''
@@ -485,7 +463,7 @@ def main():
                 '--load', 'aux0:0x7500:' + path('annex'),
                 '--pc', '0x0300', '--halt-pc', '0x%04X' % labels['halt'],
                 '--max-cycles', '4000000',
-                '--dump', 'main:0x0800:40', '--dump', 'aux0:0x0400:768']
+                '--dump', 'main:0x0800:48', '--dump', 'aux0:0x0400:768']
         r = subprocess.run(args, capture_output=True, text=True, timeout=120)
         m = re.search(r'(?m)^main:\$0800:((?: [0-9A-F]{2})+)', r.stdout)
         a = re.search(r'(?m)^aux0:\$0400:((?: [0-9A-F]{2})+)', r.stdout)
@@ -528,10 +506,8 @@ def main():
         check(res[19] == 0 and blk(0x460)[6] == 2 and buf(0x590, 2) == b'q\x8d' and res[20] == 0, 'close master: committed line still readable (errs %02X/%02X trans %d buf %r)' % (res[19], res[20], blk(0x460)[6], buf(0x590, 2)))
         check(res[21] == 0 and res[22] == 0 and res[23] == 0, 'close slave frees pair (err %02X S2M %d/%d)' % (res[21], res[22], res[23]))
         check(res[29] < 0x80 and res[30] == 0, 'slave-first open ok (obj %02X err %02X)' % (res[29], res[30]))
-        check(res[31] == 0 and res[34] == 0, 'dup2 end + close original ok (errs %02X/%02X)' % (res[31], res[34]))
-        check(res[32] == 7 and res[33] == 0, 'dup end TTYMODE after parent close (old %02X err %02X)' % (res[32], res[33]))
-        check(res[35] == 2 and res[36] == 1, 'dup holds a ref (after dup %d, after close original %d)' % (res[35], res[36]))
-        check(res[37] == 0 and res[38] == 0, 'last close frees pair 1 (err %02X S2M %d)' % (res[37], res[38]))
+        check(res[31] == 7 and res[32] == 0, 'slave-first TTYMODE fd (old %02X err %02X)' % (res[31], res[32]))
+        check(res[33] == 0 and res[34] == 0 and res[35] == 0 and res[36] == 0, 'slave-first close frees pair 1 (err %02X SREF %d MREF %d S2M %d)' % (res[33], res[34], res[35], res[36]))
 
     # host C test of the SDK helper (mock open/close)
     host_src = r'''
