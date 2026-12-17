@@ -23064,3 +23064,119 @@ fn mutate_wfb(c: &WfbCase, g: &mut Source) -> WfbCase {
 }
 pub fn wfb_gen() -> impl ephyra::Gen<Value = WfbCase> { gen_wfb.with_shrink(shrink_wfb).with_mutate(mutate_wfb).boxed() }
 pub fn wfb_shrink_candidates(c: &WfbCase) -> Vec<WfbCase> { let mut v = Vec::new(); let _ = shrink_wfb(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+/// Upper bound on inputs per `WrtCase` (ROCK-114, A2-1570).
+pub const WRT_MAX_INPUTS: usize = 26;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WrtInput { pub kind: u8, pub p0: u32, pub p1: u32, pub p2: u32, pub p3: u32, pub p4: u32, pub p5: u32, pub p6: u32, pub p7: u32 }
+impl WrtInput { fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32, p4: u32, p5: u32, p6: u32, p7: u32) -> Self { Self { kind, p0, p1, p2, p3, p4, p5, p6, p7 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WrtCase { pub inputs: Vec<WrtInput> }
+impl WrtCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > WRT_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            if i.kind > 2 || [i.p1,i.p2,i.p3,i.p4,i.p5,i.p6,i.p7].iter().any(|v| *v != 0) { return false; }
+            let max = match i.kind { 0 => 5, _ => 9 };
+            if i.p0 > max { return false; }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + (i.p0 > 0) as u64 + i.p0 as u64).sum::<u64>() }
+}
+pub fn wrt_witness_inputs() -> Vec<WrtInput> {
+    let mut v = Vec::new();
+    for k in 0..3u8 { let max = if k == 0 { 5 } else { 9 }; for p0 in 0..=max { v.push(WrtInput::new(k, p0, 0,0,0,0,0,0,0)); } }
+    v
+}
+fn wrt_input(g: &mut Source) -> WrtInput {
+    let k = g.int(0u32..3) as u8; let max = if k == 0 { 5 } else { 9 };
+    WrtInput::new(k, g.int(0u32..=max), 0,0,0,0,0,0,0)
+}
+fn gen_wrt(g: &mut Source) -> WrtCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = wrt_witness_inputs(); } else {
+        let n = g.int(1u32..=WRT_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(wrt_input(g)); }
+    }
+    inputs.truncate(WRT_MAX_INPUTS);
+    let c = WrtCase { inputs };
+    if c.in_support() { c } else { WrtCase { inputs: wrt_witness_inputs() } }
+}
+fn shrink_wrt(c: &WrtCase, visitor: &mut dyn FnMut(WrtCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: WrtCase, visitor: &mut dyn FnMut(WrtCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_wrt(c: &WrtCase, g: &mut Source) -> WrtCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = wrt_input(g); }
+    else if m.inputs.len() < WRT_MAX_INPUTS { m.inputs.push(wrt_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn wrt_gen() -> impl ephyra::Gen<Value = WrtCase> { gen_wrt.with_shrink(shrink_wrt).with_mutate(mutate_wrt).boxed() }
+pub fn wrt_shrink_candidates(c: &WrtCase) -> Vec<WrtCase> { let mut v = Vec::new(); let _ = shrink_wrt(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+/// Upper bound on inputs per `MriCase` (ROCK-115, A2-1570).
+pub const MRI_MAX_INPUTS: usize = 19;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MriInput { pub kind: u8, pub p0: u32, pub p1: u32, pub p2: u32, pub p3: u32, pub p4: u32, pub p5: u32, pub p6: u32, pub p7: u32 }
+impl MriInput { fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32, p4: u32, p5: u32, p6: u32, p7: u32) -> Self { Self { kind, p0, p1, p2, p3, p4, p5, p6, p7 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MriCase { pub inputs: Vec<MriInput> }
+impl MriCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > MRI_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            if i.kind > 2 || [i.p1,i.p2,i.p3,i.p4,i.p5,i.p6,i.p7].iter().any(|v| *v != 0) { return false; }
+            let max = match i.kind { 0 => 7, 1 => 5, _ => 4 };
+            if i.p0 > max { return false; }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + (i.p0 > 0) as u64 + i.p0 as u64).sum::<u64>() }
+}
+pub fn mri_witness_inputs() -> Vec<MriInput> {
+    let mut v = Vec::new();
+    for k in 0..3u8 { let max = match k { 0 => 7, 1 => 5, _ => 4 }; for p0 in 0..=max { v.push(MriInput::new(k, p0, 0,0,0,0,0,0,0)); } }
+    v
+}
+fn mri_input(g: &mut Source) -> MriInput {
+    let k = g.int(0u32..3) as u8; let max = match k { 0 => 7, 1 => 5, _ => 4 };
+    MriInput::new(k, g.int(0u32..=max), 0,0,0,0,0,0,0)
+}
+fn gen_mri(g: &mut Source) -> MriCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = mri_witness_inputs(); } else {
+        let n = g.int(1u32..=MRI_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(mri_input(g)); }
+    }
+    inputs.truncate(MRI_MAX_INPUTS);
+    let c = MriCase { inputs };
+    if c.in_support() { c } else { MriCase { inputs: mri_witness_inputs() } }
+}
+fn shrink_mri(c: &MriCase, visitor: &mut dyn FnMut(MriCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: MriCase, visitor: &mut dyn FnMut(MriCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_mri(c: &MriCase, g: &mut Source) -> MriCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = mri_input(g); }
+    else if m.inputs.len() < MRI_MAX_INPUTS { m.inputs.push(mri_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn mri_gen() -> impl ephyra::Gen<Value = MriCase> { gen_mri.with_shrink(shrink_mri).with_mutate(mutate_mri).boxed() }
+pub fn mri_shrink_candidates(c: &MriCase) -> Vec<MriCase> { let mut v = Vec::new(); let _ = shrink_mri(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }

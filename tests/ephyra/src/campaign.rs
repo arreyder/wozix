@@ -95,6 +95,8 @@ use crate::case::{
     AmxCase, amx_gen,
     WspCase, wsp_gen,
     WfbCase, wfb_gen,
+    WrtCase, wrt_gen,
+    MriCase, mri_gen,
     LhiCase, LhiInput, lhi_gen,
     CdfCase, cdf_gen,
     MrrCase, mrr_gen,
@@ -2040,6 +2042,8 @@ find_arms! {
     "a2mux_core_state_contract" => amx_gen(), AmxCase, crate::a2mux_core_state::run_amx_clean;
     "wpu_rp2350_bsp_contract" => wsp_gen(), WspCase, crate::wpu_rp2350_bsp_contract::run_wsp_clean;
     "wpu_fpga_bus_trace_contract" => wfb_gen(), WfbCase, crate::wpu_fpga_bus_trace_contract::run_wfb_clean;
+    "wpu_offload_runtime_contract" => wrt_gen(), WrtCase, crate::wpu_offload_runtime_contract::run_wrt_clean;
+    "maux_rescue_image_contract" => mri_gen(), MriCase, crate::maux_rescue_image_contract::run_mri_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4798,7 +4802,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 113] = [
+const SLICES: [(&str, SliceFn); 115] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4912,6 +4916,8 @@ const SLICES: [(&str, SliceFn); 113] = [
     ("a2mux_core_state_contract", run_amx_slice),
     ("wpu_rp2350_bsp_contract", run_wsp_slice),
     ("wpu_fpga_bus_trace_contract", run_wfb_slice),
+    ("wpu_offload_runtime_contract", run_wrt_slice),
+    ("maux_rescue_image_contract", run_mri_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -8923,6 +8929,92 @@ fn run_wfb_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("wpu_fpga_bus_trace_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_wrt_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<WrtCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_wpu_offload_runtime_contract", seed, budget), wrt_gen(), |case: WrtCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind { 0 => "wrt_header_abi".into(), 1 => "wrt_verifier".into(), _ => "wrt_vm".into() });
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::wpu_offload_runtime_contract::run_wrt_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::wpu_offload_runtime_contract::wrt_witness_case());
+    let modes = crate::wpu_offload_runtime_contract::WRT_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::wpu_offload_runtime_contract::run_wrt(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::wpu_offload_runtime_contract::run_wrt(c, crate::wpu_offload_runtime_contract::WrtMut::Clean),
+            crate::wpu_offload_runtime_contract::run_wrt(c, crate::wpu_offload_runtime_contract::WrtMut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("wpu_offload_runtime_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_mri_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<MriCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_maux_rescue_image_contract", seed, budget), mri_gen(), |case: MriCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind { 0 => "mri_builder".into(), 1 => "mri_host_suite".into(), _ => "mri_manifest".into() });
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::maux_rescue_image_contract::run_mri_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::maux_rescue_image_contract::mri_witness_case());
+    let modes = crate::maux_rescue_image_contract::MRI_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::maux_rescue_image_contract::run_mri(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::maux_rescue_image_contract::run_mri(c, crate::maux_rescue_image_contract::MriMut::Clean),
+            crate::maux_rescue_image_contract::run_mri(c, crate::maux_rescue_image_contract::MriMut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("maux_rescue_image_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 fn run_amx_slice(seeds: &[u64], per_seed: u64) -> SliceReport {

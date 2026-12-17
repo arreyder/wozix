@@ -60,6 +60,8 @@ pub mod mshwrap_poll_clamp;
 pub mod a2mux_core_state;
 pub mod wpu_rp2350_bsp_contract;
 pub mod wpu_fpga_bus_trace_contract;
+pub mod wpu_offload_runtime_contract;
+pub mod maux_rescue_image_contract;
 pub mod ramworks;
 pub mod runlevel;
 pub mod sched;

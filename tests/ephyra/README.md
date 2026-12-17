@@ -2365,3 +2365,33 @@ spellings. All 82 slices pass `campaign --smoke` with the switch on.
   records not counted as reads, IRQ->RTI latency, max IRQ gap).
   19 mutations, all killed behaviourally (0 build-error, 0
   struct-only kills), clean witness first.
+
+## A2-1570 slices (`wpu_offload_runtime_contract` ROCK-114, `maux_rescue_image_contract` ROCK-115)
+
+- **`wpu_offload_runtime_contract` (`src/wpu_offload_runtime_contract.rs`)**:
+  pins A2-1560 (`b0043f46`) via `pin_tree` git-object fallback
+  (`firmware/wpu-runtime/include/wpu_mod.h`, `src/wpu_verify.c`,
+  `src/wpu_vm.c`, `test/test_wpu_runtime.c`, and the architecture doc).
+  A model over facts parsed from the pinned sources: the `wpu_mod_v1`
+  header/ABI constants (magic/version/header, ceilings, capability bits,
+  opcode and host-call ids, error codes); verifier invariants (magic,
+  version, ceiling, CRC, opcode, jump-boundary, import and capability
+  gates, stack-depth dataflow); and VM invariants (fuel metering per
+  instruction and per scanned host-call byte, bounds-checked memory,
+  POP/PC traps, divide-by-zero, empty-RET = 0, 5-bit shift masking).
+  24 mutations, all killed behaviourally (`sig=line*`, 0 build-error,
+  0 struct-only kills), clean witness first.
+- **`maux_rescue_image_contract` (`src/maux_rescue_image_contract.rs`)**:
+  pins A2-1563 (`77365fba`) via `pin_tree` git-object fallback
+  (`scripts/build-rescue-image.sh`, `scripts/test-rescue-image-host.sh`,
+  `docs/architecture/maux-rescue-image.md`). A model over facts parsed
+  from the pinned shell/Python/doc text: exactly 2 MiB (4096 x 512 B),
+  `SOURCE_DATE_EPOCH=1767225600` + ProDOS date normalization, `RESCUE`
+  volume, the 19-tool recovery roster, absent-in-tree tools never staged,
+  excluded daemons/toolchain never staged, atomic `tmp`+`os.replace`
+  output with the carrier boot-block assert, no `/dev/ttyUSB0` or
+  canonical `wozix` reference, the HOST suite's exact-size /
+  SHA-replay / `--image` match / list-equality / cleanup checks, and the
+  manifest's Drive-7 / 2 MiB / 0-kernel-bytes claims. 16 mutations, all
+  killed behaviourally (`sig=line*`, 0 build-error, 0 struct-only
+  kills), clean witness first.

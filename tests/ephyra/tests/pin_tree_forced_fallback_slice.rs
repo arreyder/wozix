@@ -65,6 +65,8 @@ fn forced_fallback_resolves_every_pinned_slice() {
     check("a2mux_core_state_contract", a2::a2mux_core_state::amx_tree(), a2::a2mux_core_state::amx_pins);
     check("wpu_rp2350_bsp_contract", a2::wpu_rp2350_bsp_contract::wsp_tree(), a2::wpu_rp2350_bsp_contract::wsp_pins);
     check("wpu_fpga_bus_trace_contract", a2::wpu_fpga_bus_trace_contract::wfb_tree(), a2::wpu_fpga_bus_trace_contract::wfb_pins);
+    check("wpu_offload_runtime_contract", a2::wpu_offload_runtime_contract::wrt_tree(), a2::wpu_offload_runtime_contract::wrt_pins);
+    check("maux_rescue_image_contract", a2::maux_rescue_image_contract::mri_tree(), a2::maux_rescue_image_contract::mri_pins);
     check("cogs_aq_once_lease", a2::cogs_aq_once_lease::ca_tree(), a2::cogs_aq_once_lease::ca_pins);
     check("cogs_async_fetch", a2::cogs_async_fetch::caf_tree(), a2::cogs_async_fetch::caf_pins);
     check("cogs_hash_pkg_manifest", a2::cogs_hash_pkg_manifest::hp_tree(), a2::cogs_hash_pkg_manifest::hp_pins);
