@@ -4,6 +4,7 @@
     a2-fold-preflight.py --repo DIR --base REF --candidates REF [REF...] [--json]
     a2-fold-preflight.py ... [--annotate-ancestry] [--exclude-subsumed]
     a2-fold-preflight.py ... [--classify-overlaps]
+    a2-fold-preflight.py ... [--dry-run-merge] [--conflict-hunks]
     a2-fold-preflight.py --self-test
 
 For each candidate ref: resolve it, check whether the commit is
@@ -120,7 +121,39 @@ def merge_tree(repo, current, candidate_sha):
                     f"rc={r.returncode}: {(r.stderr or r.stdout).strip()[:200]}")
 
 
-def dry_run_merge(repo, base_sha, active, order_refs):
+def parse_conflict_blocks(text, preview_len=80):
+    """[{start,end,preview}] for each <<<<<<< ... >>>>>>> block in a
+    conflicted blob (1-based inclusive line numbers; preview is the
+    first content line after the opening marker, truncated)."""
+    blocks = []
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        if lines[i].startswith("<<<<<<<"):
+            start = i + 1
+            preview = lines[i + 1][:preview_len] if i + 1 < len(lines) else ""
+            j = i + 1
+            while j < len(lines) and not lines[j].startswith(">>>>>>>"):
+                j += 1
+            end = j + 1 if j < len(lines) else len(lines)
+            blocks.append({"start": start, "end": end, "preview": preview})
+            i = j
+        i += 1
+    return blocks
+
+
+def conflict_hunks_for(repo, tree, conflicts, ref):
+    """Per-file block summaries from a merge-tree conflicted tree."""
+    out = {}
+    for f in conflicts:
+        r = git(repo, "cat-file", "-p", f"{tree}:{f}", check=False)
+        text = r.stdout if r.returncode == 0 else ""
+        blocks = parse_conflict_blocks(text)
+        out[f] = {"ref": ref, "blocks": blocks, "block_count": len(blocks)}
+    return out
+
+
+def dry_run_merge(repo, base_sha, active, order_refs, want_hunks=False):
     """Simulate merging active candidates onto base in suggested order.
     A conflicting candidate is skipped in the chain (later candidates
     still evaluated against the accumulated clean tree) and separately
@@ -129,6 +162,7 @@ def dry_run_merge(repo, base_sha, active, order_refs):
     current = base_sha          # a commit; merge-tree needs commits
     steps = []
     all_conflicts = set()
+    hunks = {}                  # file -> {candidate ref: block summary}
     for ref in order_refs:
         cand = by_ref[ref]
         tree, conflicts = merge_tree(repo, current, cand["sha"])
@@ -137,6 +171,10 @@ def dry_run_merge(repo, base_sha, active, order_refs):
                 "conflicts": sorted(conflicts)}
         if conflicts:
             all_conflicts.update(conflicts)
+            if want_hunks and tree:
+                for f, summ in conflict_hunks_for(
+                        repo, tree, sorted(conflicts), ref).items():
+                    hunks.setdefault(f, {})[ref] = summ
             _t, base_conflicts = merge_tree(repo, base_sha, cand["sha"])
             step["vs_base_status"] = "conflict" if base_conflicts else "clean"
             step["vs_base_conflicts"] = sorted(base_conflicts)
@@ -161,9 +199,22 @@ def dry_run_merge(repo, base_sha, active, order_refs):
                 raise FoldError(f"git commit-tree failed in {repo}: "
                                 f"{r.stderr.strip()[:200]}")
             current = r.stdout.strip()
-    return {"steps": steps,
-            "conflicting_files": sorted(all_conflicts),
-            "conflict_count": len(all_conflicts)}
+    result = {"steps": steps,
+              "conflicting_files": sorted(all_conflicts),
+              "conflict_count": len(all_conflicts)}
+    if want_hunks:
+        files = {}
+        total = 0
+        for f in sorted(hunks):
+            cands = {}
+            for ref in sorted(hunks[f]):
+                cands[ref] = hunks[f][ref]
+                total += hunks[f][ref]["block_count"]
+            files[f] = {"total_blocks": sum(
+                c["block_count"] for c in cands.values()),
+                "candidates": cands}
+        result["conflict_hunks"] = {"files": files, "total_blocks": total}
+    return result
 
 
 def ancestry_pairs(repo, candidates):
@@ -185,7 +236,9 @@ def ancestry_pairs(repo, candidates):
 
 def analyze(repo, base_ref, candidate_refs, annotate_ancestry=False,
             exclude_subsumed=False, classify_overlaps=False,
-            dry_run_merge_flag=False):
+            dry_run_merge_flag=False, conflict_hunks=False):
+    if conflict_hunks:
+        dry_run_merge_flag = True
     if exclude_subsumed:
         annotate_ancestry = True
     base_sha = resolve(repo, base_ref)
@@ -242,7 +295,12 @@ def analyze(repo, base_ref, candidate_refs, annotate_ancestry=False,
         result["overlap_classification"] = classify_overlap_blobs(
             repo, active, overlaps)
     if dry_run_merge_flag:
-        result["dry_run_merge"] = dry_run_merge(repo, base_sha, active, order)
+        drm = dry_run_merge(repo, base_sha, active, order,
+                            want_hunks=conflict_hunks)
+        result["dry_run_merge"] = drm
+        if conflict_hunks:
+            result["conflict_hunks"] = drm.get("conflict_hunks",
+                                               {"files": {}, "total_blocks": 0})
     return result
 
 
@@ -301,6 +359,19 @@ def render_text(result):
         lines.append(f"real conflicting files ({drm['conflict_count']}):")
         for f in drm["conflicting_files"]:
             lines.append(f"  {f}")
+    ch = result.get("conflict_hunks")
+    if ch:
+        lines.append(f"conflict hunks ({ch['total_blocks']} block(s) "
+                     f"in {len(ch['files'])} file(s)):")
+        for f in sorted(ch["files"]):
+            info = ch["files"][f]
+            lines.append(f"  {f} ({info['total_blocks']} block(s)):")
+            for ref in sorted(info["candidates"]):
+                summ = info["candidates"][ref]
+                desc = "; ".join(
+                    f"L{b['start']}-{b['end']} \"{b['preview']}\""
+                    for b in summ["blocks"]) or "(no markers parsed)"
+                lines.append(f"    {ref[:12]}: {desc}")
     return "\n".join(lines) + "\n"
 
 
@@ -333,9 +404,12 @@ def self_test():
         git("config", "user.name", "Tester")
         commit_file("common.txt", "base\n", "base")
         commit_file("same.txt", "v0\n", "base-same")
-        base = commit_file("regions.txt",
-                           "".join(f"line{i}\n" for i in range(1, 10)),
-                           "base-regions")
+        commit_file("regions.txt",
+                    "".join(f"line{i}\n" for i in range(1, 10)),
+                    "base-regions")
+        base = commit_file("regions2.txt",
+                           "".join(f"r{i}\n" for i in range(1, 13)),
+                           "base-regions2")
         git("branch", "basebr")
         # Disjoint candidate C (own branch off base).
         git("checkout", "-q", "-b", "candC", base)
@@ -369,6 +443,16 @@ def self_test():
         sha_q = commit_file("regions.txt", regions(line9="Q9"), "q")
         git("checkout", "-q", "-b", "candR", base)
         sha_r = commit_file("regions.txt", regions("R1"), "r")
+        # G/H edit lines 2 and 10 of regions2.txt differently (A2-1454
+        # two-block conflict control).
+        def regions2(l2="r2", l10="r10"):
+            ls = [f"r{i}" for i in range(1, 13)]
+            ls[1], ls[9] = l2, l10
+            return "".join(x + "\n" for x in ls)
+        git("checkout", "-q", "-b", "candG", base)
+        sha_g = commit_file("regions2.txt", regions2("G2", "G10"), "g")
+        git("checkout", "-q", "-b", "candH", base)
+        sha_h = commit_file("regions2.txt", regions2("H2", "H10"), "h")
 
         result = analyze(repo, base, [sha_a, sha_b, sha_c])
         check("overlapping file detected with exact path",
@@ -451,6 +535,31 @@ def self_test():
               and "regions.txt" in text2)
         check("plain analyze has no dry_run_merge key (compat)",
               "dry_run_merge" not in result)
+        # A2-1454: --conflict-hunks 1-block and 2-block controls.
+        hres = analyze(repo, base, [sha_p, sha_r, sha_g, sha_h],
+                       conflict_hunks=True)
+        chf = hres.get("conflict_hunks", {}).get("files", {})
+        r1 = chf.get("regions.txt", {})
+        r2 = chf.get("regions2.txt", {})
+        def only_blocks(info):
+            cs = list(info.get("candidates", {}).values())
+            return cs[0]["blocks"] if len(cs) == 1 else []
+        b1, b2 = only_blocks(r1), only_blocks(r2)
+        check("hunks: regions.txt exactly 1 block",
+              r1.get("total_blocks") == 1 and len(b1) == 1
+              and b1[0]["start"] <= 1 <= b1[0]["end"], str(r1))
+        check("hunks: regions2.txt exactly 2 blocks with previews",
+              r2.get("total_blocks") == 2 and len(b2) == 2
+              and {b["preview"] for b in b2} <= {"G2", "G10", "H2", "H10"}
+              and b2[0]["start"] <= 2 <= b2[0]["end"]
+              and b2[1]["start"] > b2[0]["end"], str(b2))
+        check("hunks: omitted in plain and dry-run-only modes (compat)",
+              "conflict_hunks" not in result
+              and "conflict_hunks" not in drm_res.get("dry_run_merge", {}))
+        text3 = render_text(hres)
+        check("hunks text section groups by file",
+              "conflict hunks" in text3
+              and "regions2.txt (2 block(s))" in text3)
         # CLI subprocess: invalid ref exits 2.
         exe = [sys.executable, str(Path(__file__).resolve())]
         r = subprocess.run(exe + ["--repo", str(repo), "--base", base,
@@ -498,6 +607,9 @@ def main(argv=None):
     ap.add_argument("--dry-run-merge", action="store_true",
                     help="simulate merges in suggested order via "
                          "git merge-tree --write-tree (read-only)")
+    ap.add_argument("--conflict-hunks", action="store_true",
+                    help="implies --dry-run-merge; parse conflict blocks "
+                         "from each conflicted blob (cat-file, read-only)")
     ap.add_argument("--json", action="store_true", help="emit JSON only")
     ap.add_argument("--self-test", action="store_true",
                     help="run the temp-repo controls and exit")
@@ -512,7 +624,8 @@ def main(argv=None):
                          annotate_ancestry=args.annotate_ancestry,
                          exclude_subsumed=args.exclude_subsumed,
                          classify_overlaps=args.classify_overlaps,
-                         dry_run_merge_flag=args.dry_run_merge)
+                         dry_run_merge_flag=args.dry_run_merge,
+                         conflict_hunks=args.conflict_hunks)
     except FoldError as e:
         print(f"a2-fold-preflight: {e}", file=sys.stderr)
         return 2
