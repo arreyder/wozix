@@ -563,6 +563,14 @@ static void test_e2e(int pad, const char *tag)
     }
     check_tag(saw_expose, tag, "the client received Expose");
     check_tag(saw_key, tag, "the client received KeyPress");
+    {
+        /* A2-1418: a 0 timeout means "try once, do not wait" -- an idle
+         * client must return 0, not block (the target arm pumps the
+         * frame transport's credit window with one status exchange
+         * first, then reads only when data waits). */
+        int r = x11_read_event(&c, &ev, 0);
+        check_tag(r == 0, tag, "x11_read_event(timeout=0) returns 0 when idle");
+    }
     x11_close(&c);
     close(lfd);
     {

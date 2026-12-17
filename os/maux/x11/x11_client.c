@@ -317,6 +317,21 @@ int x11_read_event(struct x11_conn *c, struct x11_event *ev, int timeout_ms)
 
     if (!c || !c->connected)
         return -1;
+#ifndef X11_HOST
+    /* A2-1418: timeout 0 means "try once, do not wait".  The frame
+     * transport's read is a request/response exchange that blocks for
+     * the gateway's reply -- and it is the only place that grants the
+     * next credit window, so a gated non-blocking read deadlocks.  Pump
+     * the window with one status exchange (net_poll, itself a frame
+     * round trip) and only read when data is actually waiting. */
+    if (timeout_ms == 0) {
+        int p = net_poll();
+        if (p < 0)
+            return -1;
+        if (!(p & NET_POLL_IN))
+            return 0;
+    }
+#endif
     for (;;) {
         int r = tcp_read(c->fd, buf, X11_MAX_EVENT);
         if (r == X11_MAX_EVENT)
