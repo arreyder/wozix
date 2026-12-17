@@ -212,7 +212,50 @@ int cogs_aq_hash_digest(const unsigned char *p, unsigned len,
 
 int cogs_aq_hash_worthwhile(int hw_has_cogs, unsigned len)
 {
-    return hw_has_cogs && len <= COGS_HASH_MAX;
+    return hw_has_cogs && len <= COGS_HASH_MAX && len <= COGS_HASH_AQ_MAX;
+}
+
+/* The staging frame is file scope, not a local: cc65's soft stack cannot
+ * hold the card's 2,048-byte maximum (and rejects the frame size as "too
+ * many local variables"). The service is single-owner by contract, so one
+ * scratch frame is enough. */
+static unsigned char hash_req[3 + COGS_HASH_MAX];
+
+int cogs_aq_hash_once(struct cogs_aq *aq, const unsigned char *data,
+                      unsigned len, unsigned char *md, unsigned deadline_ms,
+                      void (*idle)(void))
+{
+    struct cogs_aq_event ev;
+    int r, rlen;
+
+    if (!aq || !md)
+        return -1;
+    rlen = cogs_aq_hash_build(data, len, hash_req, sizeof hash_req);
+    if (rlen < 0 ||
+        cogs_aq_submit(aq, COGS_HASH_OP, COGS_HASH_REPLY, hash_req,
+                       (unsigned)rlen, deadline_ms) != 0) {
+        cogs_aq_close(aq);
+        return -1;
+    }
+    for (;;) {
+        r = cogs_aq_poll(aq, &ev);
+        if (r < 0)
+            break;
+        if (r == 0) {
+            if (idle)
+                idle();
+            continue;
+        }
+        if (ev.kind == COGS_HASH_REPLY &&
+            cogs_aq_hash_digest(cogs_aq_payload(aq), ev.len, md) == 0) {
+            cogs_aq_close(aq);
+            return 0;
+        }
+        if (ev.kind == COGS_AQ_ERROR || ev.kind == COGS_AQ_TIMEOUT)
+            break;
+    }
+    cogs_aq_close(aq);
+    return -1;
 }
 
 /* A2-1397 Phase C: RESOLVE ($0B) and RANDOM ($31) framing (see cogs.h). */

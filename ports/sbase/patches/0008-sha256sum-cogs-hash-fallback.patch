@@ -1,12 +1,16 @@
 From: apple2-lab (local port patch, not upstream)
 Subject: [PATCH] sha256sum: offer small inputs to the A2CoGS HASH service
 
-A2-1390 (Phase C of the owned async CoGS service): when SYS_KSTAT op 3
-proves a resident cogs.drv, sha256sum offers inputs that fit one HASH
-($30) frame to the card over cogs_aq and falls back to the 65C02
-software SHA-256 for everything else (no card, busy lease, ERROR,
-timeout, or an input over the one-shot 2,045-byte cap). Digest bytes
-and printed output are unchanged; -c check mode stays upstream
+A2-1390 (Phase C of the owned async CoGS service), refactored in
+A2-1403 onto the shared opener: sha256sum offers inputs that fit one
+HASH ($30) frame to the card over the owned cogs_aq service and falls
+back to the 65C02 software SHA-256 for everything else (no card, busy
+lease, ERROR, timeout, or an input over the owned service's 1,037-byte
+frame; the card's own FIFO allows 2,045, cogs_aq does not).
+A2-1403 replaced the hand-rolled KSTAT+bind+open sequence with
+cogs_open_default() and the inline submit/poll loop with
+cogs_aq_hash_once(), which closes the session on every path. Digest
+bytes and printed output are unchanged; -c check mode stays upstream
 cryptcheck. pkg is deliberately not wired: it verifies arbitrary-size
 downloads through its own streaming SHA-256, which a one-shot HASH
 frame cannot replace.
@@ -30,83 +34,54 @@ frame cannot replace.
  
  #include "crypt.h"
  #include "sha256.h"
-@@ -14,6 +24,147 @@
+@@ -14,6 +24,118 @@
  	&s,
  };
  
-+/* apple2-lab port patch 0008 (A2-1390 Phase C): offer small whole inputs
-+ * to the A2CoGS HASH ($30) service over the owned async FIFO (cogs_aq),
-+ * falling back to the 65C02 software SHA-256 for anything the card cannot
-+ * take in one frame: no CoGS in the SYS_KSTAT op-3 map, a busy lease, an
-+ * ERROR/timeout, or an fsx input over the one-shot 2,045-byte HASH cap.
-+ * The digest bytes and the printed output are identical either way; only
-+ * the engine differs. -c (check) mode is untouched upstream cryptcheck.
++/* apple2-lab port patch 0008 (A2-1390 Phase C, refactored in A2-1403):
++ * offer whole inputs to the A2CoGS HASH ($30) service over the owned async
++ * FIFO (cogs_aq), falling back to the 65C02 software SHA-256 for anything
++ * the card cannot take in one frame: no CoGS or a busy lease (both reported
++ * by cogs_open_default), an ERROR/timeout, or an input over the owned service's
++ * 1,037-byte HASH frame (the card's FIFO allows 2,045, cogs_aq does not).  The digest bytes and the printed output are
++ * identical either way; only the engine differs.  -c (check) mode is
++ * untouched upstream cryptcheck.
 + *
 + * The card HASH is one-shot, unlike the streaming software update, so the
 + * per-file path slurps up to the cap first: a file that fits is hashed
-+ * whole, a larger one feeds the slurped prefix into the software state
-+ * and streams the rest, exactly as cryptsum did. */
++ * whole, a larger one feeds the slurped prefix into the software state and
++ * streams the rest, exactly as cryptsum did. */
 +
-+#define COGS_SHA_MAX 2045
++static unsigned char cogssha_buf[COGS_HASH_AQ_MAX + 1];
 +
-+static unsigned char cogssha_buf[COGS_SHA_MAX + 1];
++/* Between two empty polls, give the card the same 6-tick wait the other
++ * Phase C callers use; the submit deadline ends a silent card. */
++static void
++cogs_yield(void)
++{
++	struct maux_tickinfo tick;
 +
-+/* One card round trip while holding the lease. 0 = digest in md. */
++	if (maux_tick(&tick) == 0)
++		(void)maux_poll(0, tick.ticks + 6);
++}
++
++/* One card round trip, the same sequence as the other Phase C callers:
++ * cogs_open_default proves the card (SYS_KSTAT op 3, else the read-only
++ * slot scan) and takes the lease; cogs_aq_hash_once submits, polls to the
++ * $B0 reply and closes the session on every path.  0 = digest in md,
++ * -1 = fall back. */
 +static int
 +cogs_sha256(const unsigned char *data, size_t len, uint8_t *md)
 +{
-+	struct maux_kstat_hw hw;
-+	struct maux_tickinfo tick;
-+	struct cogs_aq_event ev;
 +	static struct cogs_aq aq;
 +	static struct cogs_port port;
-+	struct cogs_aq_xport xport;
-+	unsigned char req[COGS_SHA_MAX + 3];
-+	int slot, rlen;
 +
-+	if (!cogs_aq_hash_worthwhile(0, (unsigned)len))
++	if (len > COGS_HASH_AQ_MAX)
 +		return -1;
-+	if (maux_kstat_hw(&hw) != 0 ||
-+	    !cogs_aq_hash_worthwhile(maux_hw_has(&hw, MAUX_CAP_COGS),
-+				     (unsigned)len))
-+		return -1;
-+	slot = maux_hw_slot_of(&hw, MAUX_HW_SLOT_COGS);
-+	if (slot < 1 || slot > 7)
-+		return -1;
-+	if (cogs_port_bind(&port, (unsigned char)slot) != 0)
-+		return -1;
-+	port.lease = 0;
-+	if (cogs_port_xport(&xport, &port) != 0)
-+		return -1;
-+	if (cogs_aq_open(&aq, &xport, &port) != 0)
-+		return -1;	/* busy or absent: caller falls back */
-+	rlen = cogs_aq_hash_build(data, (unsigned)len, req, sizeof req);
-+	if (rlen < 0 ||
-+	    cogs_aq_submit(&aq, COGS_HASH_OP, COGS_HASH_REPLY, req,
-+			   (unsigned)rlen, 10000) != 0) {
-+		cogs_aq_close(&aq);
-+		return -1;
-+	}
-+	for (;;) { /* the submit deadline ends a silent card */
-+		int r = cogs_aq_poll(&aq, &ev);
-+		if (r < 0)
-+			break;
-+		if (r == 0) {
-+			if (maux_tick(&tick) == 0)
-+				(void)maux_poll(0, tick.ticks + 6);
-+			continue;
-+		}
-+		if (ev.kind == COGS_HASH_REPLY &&
-+		    cogs_aq_hash_digest(cogs_aq_payload(&aq), ev.len,
-+					md) == 0) {
-+			cogs_aq_close(&aq);
-+			return 0;
-+		}
-+		if (ev.kind == COGS_AQ_ERROR || ev.kind == COGS_AQ_TIMEOUT)
-+			break;
-+	}
-+	cogs_aq_close(&aq);
-+	return -1;
++	if (cogs_open_default(&aq, &port, 0) != 0)
++		return -1;	/* absent, ENOSYS scan miss, or a busy lease */
++	return cogs_aq_hash_once(&aq, data, (unsigned)len, md, 10000,
++				 cogs_yield);
 +}
 +
 +/* cryptsum, plus the card offer for inputs that fit one HASH frame. */
@@ -125,13 +100,13 @@ frame cannot replace.
 +		weprintf("%s: read error:", f);
 +		return 1;
 +	}
-+	if (got <= COGS_SHA_MAX && cogs_sha256(cogssha_buf, got, md) == 0)
++	if (got <= COGS_HASH_AQ_MAX && cogs_sha256(cogssha_buf, got, md) == 0)
 +		return 0;
 +	/* Software: the slurped prefix first, then stream the rest. */
 +	sha256_ops.init(sha256_ops.s);
 +	if (got > 0)
 +		sha256_ops.update(sha256_ops.s, cogssha_buf, got);
-+	if (got > COGS_SHA_MAX) {
++	if (got > COGS_HASH_AQ_MAX) {
 +		uint8_t buf[BUFSIZ];
 +		while ((n = read(fd, buf, sizeof buf)) > 0)
 +			sha256_ops.update(sha256_ops.s, buf, (size_t)n);
@@ -178,7 +153,7 @@ frame cannot replace.
  static void
  usage(void)
  {
-@@ -38,7 +189,10 @@
+@@ -38,7 +160,10 @@
  		usage();
  	} ARGEND
  

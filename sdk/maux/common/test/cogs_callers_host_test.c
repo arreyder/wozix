@@ -48,6 +48,7 @@ struct frame {
 struct fake {
     int lease;
     int lease_err;
+    unsigned acq, rel;
     unsigned long clock;
     struct frame q[QMAX];
     int qh, qn;
@@ -68,10 +69,17 @@ static int fx_acquire(void *ctx)
         return -1;
     }
     f->lease = 1;
+    ++f->acq;
     return 0;
 }
 
-static void fx_release(void *ctx) { ((struct fake *)ctx)->lease = 0; }
+static void fx_release(void *ctx)
+{
+    struct fake *f = (struct fake *)ctx;
+
+    f->lease = 0;
+    ++f->rel;
+}
 
 static int fx_send(void *ctx, const unsigned char *frame, unsigned len)
 {
@@ -237,10 +245,113 @@ static void test_hash(void)
           "hash: a whole $B0 reply yields the 32-byte digest");
     check(cogs_aq_hash_digest(abc_digest, 31, out) == -1,
           "hash: a short digest reply is refused");
-    check(cogs_aq_hash_worthwhile(1, COGS_HASH_MAX) == 1 &&
-          cogs_aq_hash_worthwhile(1, COGS_HASH_MAX + 1) == 0 &&
+    check(cogs_aq_hash_worthwhile(1, COGS_HASH_AQ_MAX) == 1 &&
+          cogs_aq_hash_worthwhile(1, COGS_HASH_AQ_MAX + 1) == 0 &&
+          cogs_aq_hash_worthwhile(1, COGS_HASH_MAX) == 0 &&
           cogs_aq_hash_worthwhile(0, 10) == 0,
-          "hash: only a proven CoGS and one frame's worth qualify");
+          "hash: only a proven CoGS and the service frame qualify");
+}
+
+/* ---- sha256sum's card path (A2-1403) ------------------------------------
+ * The sbase port (ports/sbase/patches/0008) offers whole inputs to HASH $30
+ * through cogs_open_default() + cogs_aq_hash_once(): build, submit, poll to
+ * the $B0 reply, copy the digest, close -- on success and on every failure
+ * path.  The fake card answers with the real SHA-256 constants of three
+ * inputs, so framing and parse are pinned end to end; the acquire/release
+ * counters prove the lease never leaks. */
+
+static unsigned char sha_vec[COGS_HASH_AQ_MAX];
+static struct fake *sha_fake;
+
+static void sha_tick(void) { sha_fake->clock += 100; }
+
+static void digest_hex(const char *hex, unsigned char *out)
+{
+    unsigned i, k;
+
+    for (i = 0; i < COGS_HASH_DIGEST; ++i) {
+        unsigned v = 0;
+        for (k = 0; k < 2; ++k) {
+            char c = hex[2 * i + k];
+            v <<= 4;
+            v |= (unsigned)(c <= '9' ? c - '0' : (c | 32) - 'a' + 10);
+        }
+        out[i] = (unsigned char)v;
+    }
+}
+
+static void test_sha256sum(void)
+{
+    static struct cogs_aq aq;
+    static struct fake f;
+    static const char *const hex[3] = {
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "6dccd2c1c4f5c209480e1e6568b3af544bb8f26728a2864d48aaa9579339f038",
+    };
+    static const unsigned lens[3] = { 0, 3, COGS_HASH_AQ_MAX };
+    unsigned char want[COGS_HASH_DIGEST], md[COGS_HASH_DIGEST];
+    static unsigned char big[COGS_HASH_AQ_MAX + 1];
+    unsigned i;
+
+    for (i = 0; i < sizeof sha_vec; ++i)
+        sha_vec[i] = (unsigned char)i;
+    for (i = 0; i < sizeof big; ++i)
+        big[i] = (unsigned char)(i * 7);
+
+    for (i = 0; i < 3; ++i) {
+        const unsigned char *data = i == 1 ? (const unsigned char *)"abc" : sha_vec;
+        char what[96];
+
+        memset(&aq, 0, sizeof aq);
+        memset(&f, 0, sizeof f);
+        sha_fake = &f;
+        digest_hex(hex[i], want);
+        check(cogs_aq_open(&aq, &XPORT, &f) == 0, "sha256: session opens");
+        fx_push(&f, COGS_HASH_REPLY, want, sizeof want);
+        snprintf(what, sizeof what, "sha256: %u-byte vector digests", lens[i]);
+        check(cogs_aq_hash_once(&aq, data, lens[i], md, 1000, NULL) == 0 &&
+              memcmp(md, want, sizeof want) == 0, what);
+        check(f.sn == 1 && f.sent[0].op == COGS_HASH_OP &&
+              f.sent[0].len == 3 + lens[i] && f.sent[0].payload[0] == 0,
+              "sha256: one HASH frame, algo 0, LE16 length");
+        check(aq.state == COGS_AQ_CLOSED && f.lease == 0 && f.acq == f.rel,
+              "sha256: success closes the session");
+    }
+
+    /* Over the owned service's frame cap: refused before the FIFO is
+     * touched -- the caller's cue to use the 65C02 software engine. */
+    memset(&aq, 0, sizeof aq);
+    memset(&f, 0, sizeof f);
+    check(cogs_aq_open(&aq, &XPORT, &f) == 0, "sha256: cap session opens");
+    check(cogs_aq_hash_once(&aq, big, COGS_HASH_AQ_MAX + 1, md, 1000, NULL) == -1 &&
+          f.sn == 0, "sha256: over the service frame falls back without a send");
+    check(aq.state == COGS_AQ_CLOSED && f.lease == 0 && f.acq == f.rel,
+          "sha256: cap fallback closes the session");
+
+    /* ERROR $93: the card refuses; one event, no retry, session closed. */
+    memset(&aq, 0, sizeof aq);
+    memset(&f, 0, sizeof f);
+    sha_fake = &f;
+    check(cogs_aq_open(&aq, &XPORT, &f) == 0, "sha256: error session opens");
+    {
+        const unsigned char err[] = { 0xFF, 6 };
+        fx_push(&f, COGS_AQ_ERROR, err, sizeof err);
+    }
+    check(cogs_aq_hash_once(&aq, (const unsigned char *)"abc", 3, md, 1000, NULL) == -1 &&
+          f.sn == 1, "sha256: ERROR falls back after one submit");
+    check(aq.state == COGS_AQ_CLOSED && f.lease == 0 && f.acq == f.rel,
+          "sha256: ERROR closes the session");
+
+    /* The deadline: a silent card yields one TIMEOUT through the idle wait. */
+    memset(&aq, 0, sizeof aq);
+    memset(&f, 0, sizeof f);
+    sha_fake = &f;
+    check(cogs_aq_open(&aq, &XPORT, &f) == 0, "sha256: silent session opens");
+    check(cogs_aq_hash_once(&aq, (const unsigned char *)"abc", 3, md, 10, sha_tick) == -1,
+          "sha256: a silent card falls back at the deadline");
+    check(aq.state == COGS_AQ_CLOSED && f.lease == 0 && f.acq == f.rel,
+          "sha256: deadline closes the session");
 }
 
 /* ---- transactions over the scripted FIFO --------------------------------- */
@@ -358,6 +469,7 @@ int main(void)
     test_resolve();
     test_random();
     test_hash();
+    test_sha256sum();
     test_transactions();
     printf("cogs_callers_host_test: %d checks, %d failed\n", checks, fails);
     return fails ? 1 : 0;

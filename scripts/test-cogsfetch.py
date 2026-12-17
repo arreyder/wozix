@@ -80,7 +80,7 @@ def check_wiring():
         check(needle in core, "cogsfetch_core.h declares %s" % needle)
     hdr = open(os.path.join(INC, "cogs.h"), errors="replace").read()
     for needle in ("cogs_aq_hash_build", "cogs_aq_hash_worthwhile",
-                   "COGS_HASH_MAX"):
+                   "cogs_aq_hash_once", "COGS_HASH_MAX", "COGS_HASH_AQ_MAX"):
         check(needle in hdr, "<cogs.h> declares %s" % needle)
     patches = [p for p in os.listdir(PATCHES) if "sha256" in p]
     check(any("cogs" in p for p in patches),
@@ -88,8 +88,8 @@ def check_wiring():
     for p in patches:
         if "cogs" in p:
             body = open(os.path.join(PATCHES, p), errors="replace").read()
-            for needle in ("cogs_aq_hash_worthwhile", "MAUX_CAP_COGS",
-                           "cogs_aq_submit"):
+            for needle in ("cogs_open_default", "cogs_aq_hash_once",
+                           "COGS_HASH_AQ_MAX"):
                 check(needle in body, "%s wires %s" % (p, needle))
 
 

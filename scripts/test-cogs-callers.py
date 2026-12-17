@@ -4,8 +4,10 @@
   1. builds and runs sdk/maux/common/test/cogs_callers_host_test.c against
      sdk/maux/common/cogs_async.c -- a scripted fake card FIFO walks the
      RESOLVE ($0B) request/reply, the RANDOM ($31) request/reply, the pkg
-     HASH ($30) shape, ERROR/whole-frame/malformed replies, the deadline,
-     and the absent-card / busy-lease fallbacks;
+     HASH ($30) shape, sha256sum's three known-vector HASH transactions
+     (including the >2045-byte fallback and lease cleanup), ERROR/
+     whole-frame/malformed replies, the deadline, and the absent-card /
+     busy-lease fallbacks;
   2. builds and runs sdk/maux/common/test/random_host_test.c against
      sdk/maux/common/random.c -- the no-CoGS software mixer (success,
      differs between calls, EINVAL);
@@ -100,6 +102,12 @@ def check_wiring():
     pkg = read(os.path.join(APPS, "pkg.c"))
     check("streaming 65C02 SHA-256" in pkg,
           "pkg.c documents the size-blocked HASH exclusion")
+    patch = read(os.path.join(ROOT, "ports", "sbase", "patches",
+                             "0008-sha256sum-cogs-hash-fallback.patch"))
+    check("cogs_open_default" in patch and "cogs_aq_hash_once" in patch,
+          "sha256sum's HASH offer uses the shared opener and one-shot helper")
+    check("cogs_aq_hash_once" in read(os.path.join(INC, "cogs.h")),
+          "<cogs.h> declares cogs_aq_hash_once")
 
 
 def main():
@@ -107,7 +115,8 @@ def main():
         build_run(tmp, "cogs_callers_host_test",
                   [os.path.join(COMMON, "cogs_async.c"),
                    os.path.join(TESTDIR, "cogs_callers_host_test.c")],
-                  ("resolve:", "random:", "hash:", "txn:", "absent", "busy"))
+                  ("resolve:", "random:", "hash:", "sha256:", "txn:", "absent",
+                   "busy"))
         build_run(tmp, "random_host_test",
                   [os.path.join(COMMON, "random.c"),
                    os.path.join(TESTDIR, "random_host_test.c")],

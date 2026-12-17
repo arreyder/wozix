@@ -478,7 +478,8 @@ static void test_hash_and_clock(void)
     static const unsigned char abc_time[4] = { 0x00, 0xC9, 0xDF, 0x65 };
     unsigned long u;
 
-    check(cogs_aq_hash_worthwhile(1, 2045), "hash: card offered at the cap");
+    check(cogs_aq_hash_worthwhile(1, COGS_HASH_AQ_MAX),
+          "hash: card offered at the service cap");
     check(!cogs_aq_hash_worthwhile(1, 2046),
           "hash: over one frame stays on the 65C02");
     check(!cogs_aq_hash_worthwhile(0, 10),

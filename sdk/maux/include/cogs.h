@@ -130,7 +130,10 @@ void cogs_aq_close(struct cogs_aq *aq);
  * the session (cogs_aq_submit/poll) and the fallback decision. */
 #define COGS_HASH_OP        0x30
 #define COGS_HASH_REPLY     0xB0
-#define COGS_HASH_MAX       2045u   /* payload: algo + len16 + data <= 2048 */
+#define COGS_HASH_MAX       2045u   /* the card's FIFO: algo+len16+data <= 2048 */
+#define COGS_HASH_AQ_MAX    (COGS_AQ_FRAME_MAX - 3u)  /* the owned service's
+                                     * shorter frame: the binding limit for a
+                                     * cogs_aq caller (1037 with 1040) */
 #define COGS_HASH_DIGEST    32
 
 /* Build a HASH request payload: algo 0 (SHA-256), data_len LE16, data.
@@ -145,8 +148,20 @@ int cogs_aq_hash_digest(const unsigned char *p, unsigned len,
 
 /* Fallback decision, pure: the card path is worthwhile only when the
  * SYS_KSTAT op-3 map proves a CoGS (hw_has_cogs != 0) and the whole input
- * fits one HASH frame. Anything else is the 65C02 software SHA-256. */
+ * fits one HASH frame *and* the owned service's frame (COGS_HASH_AQ_MAX --
+ * the card's own 2,045-byte FIFO is larger than cogs_aq's). Anything else
+ * is the 65C02 software SHA-256. */
 int cogs_aq_hash_worthwhile(int hw_has_cogs, unsigned len);
+
+/* One whole HASH transaction on an already-open session: build, submit,
+ * poll until the $B0 reply (or ERROR/deadline), copy the 32-byte digest to
+ * md and close the session -- on success and on every failure path, so the
+ * lease never leaks. `idle` may be NULL; when set it is called between two
+ * empty polls (the target passes a maux_poll(6-tick) yielder, a host test
+ * NULL). Returns 0 with md filled, or -1 to fall back to 65C02 SHA-256. */
+int cogs_aq_hash_once(struct cogs_aq *aq, const unsigned char *data,
+                      unsigned len, unsigned char *md, unsigned deadline_ms,
+                      void (*idle)(void));
 
 /* ---- RESOLVE ($0B, reply $8B) (A2-1397) ----
  *

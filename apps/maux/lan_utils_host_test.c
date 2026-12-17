@@ -63,6 +63,19 @@ static void cogs_time_checks(void)
     int tz;
     unsigned char f[64];
 
+    /* A2-1403: the OWNER.md "1904-epoch fixup" by value -- 1904-01-01 is
+     * 2,082,844,800 s before 1970, not the RFC-868 2208988800, and a
+     * LOCALTIME exactly at the 1904 epoch is Unix 0. */
+    check(COGS_EPOCH_1904 == 2082844800UL,
+          "A2-1403: COGS_EPOCH_1904 is 2082844800");
+    check(COGS_EPOCH_1904 != 2208988800UL,
+          "A2-1403: the 1900/RFC-868 epoch is not the CoGS epoch");
+    {
+        static const unsigned char epoch[] = {1, 1, 0x80, 0xB0, 0x25, 0x7C};
+        check(cogs_localtime_payload(epoch, 6, 0, &u) == 0 && u == 0,
+              "A2-1403: LOCALTIME at the 1904 epoch is Unix 0");
+    }
+
     /* TIME ($85): 4-byte LE Unix UTC, leap-day KATs (2024 and 2000). */
     {
         static const unsigned char leap2024[] = {0x00, 0xC9, 0xDF, 0x65};
