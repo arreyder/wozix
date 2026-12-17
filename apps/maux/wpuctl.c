@@ -1,0 +1,297 @@
+/* wpuctl — WPU (RP2350 slot peripheral) userland client (A2-1567).
+ *
+ * Commands: probe, ping, load <mod.wpu>, exec <mod_id> [hex_args],
+ * unload <mod_id>, status. Talks the exact 3edc5edd wire ABI (see
+ * wpuctl_core.h) over the $C0n0-$C0nF register window: TX push, RX pop,
+ * RXCNT/TXFREE polling. With no card in any slot, probe prints a clean
+ * ENODEV diagnostic and exits nonzero; it never writes TX to a slot
+ * whose ID registers do not read 'W','P'.
+ *
+ * 0 kernel bytes: userland only. All large buffers are static.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "wpuctl_core.h"
+
+static uint8_t img_buf[WCTL_MOD_MAX];
+static uint8_t in_buf[WCTL_EXEC_IN_MAX];
+static uint8_t out_buf[WCTL_EXEC_OUT_MAX];
+
+/* --- guest slot bus ---------------------------------------------------- */
+typedef struct {
+    uint8_t slot; /* 1..7 */
+} guest_ctx_t;
+
+static volatile uint8_t *regp(const guest_ctx_t *g, uint8_t reg)
+{
+    return (volatile uint8_t *)(uintptr_t)(0xC000u + ((uint16_t)g->slot << 4) + reg);
+}
+
+static int guest_put(void *ctx, uint8_t byte)
+{
+    guest_ctx_t *g = (guest_ctx_t *)ctx;
+    uint32_t budget = 200000u;
+    while (budget-- > 0u) {
+        if (*regp(g, WCTL_REG_TXFREE) != 0u) {
+            *regp(g, WCTL_REG_TX) = byte;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static int guest_get(void *ctx, uint8_t *out)
+{
+    guest_ctx_t *g = (guest_ctx_t *)ctx;
+    if (*regp(g, WCTL_REG_RXCNT) == 0u)
+        return 0;
+    *out = *regp(g, WCTL_REG_RX);
+    return 1;
+}
+
+static int slot_present(uint8_t slot)
+{
+    guest_ctx_t g;
+    g.slot = slot;
+    return *regp(&g, WCTL_REG_ID0) == WCTL_MAGIC0 &&
+           *regp(&g, WCTL_REG_ID1) == WCTL_MAGIC1;
+}
+
+/* Bind a client to the first present slot (or the forced slot).
+ * Returns 0 and fills capsbus when a card answers CAPS, else -1. */
+static int bind_card(wpuctl_t *c, wpuctl_bus_t *bus, guest_ctx_t *g,
+                     uint8_t forced_slot, wpuctl_caps_t *caps)
+{
+    uint8_t s;
+    for (s = 1u; s <= 7u; s++) {
+        if (forced_slot != 0u && s != forced_slot)
+            continue;
+        if (!slot_present(s))
+            continue;
+        g->slot = s;
+        bus->ctx = g;
+        bus->put = guest_put;
+        bus->get = guest_get;
+        wpuctl_init(c, bus);
+        if (wpuctl_probe(c, caps) == WCTL_OK)
+            return 0;
+    }
+    return -1;
+}
+
+static void print_caps(const wpuctl_caps_t *c)
+{
+    printf("slot %u board 0x%04x abi 0x%04x caps 0x%08lx\n",
+           (unsigned)c->slot, (unsigned)c->board_id, (unsigned)c->abi,
+           (unsigned long)c->caps);
+    printf("max-frame %u tx-ring %u rx-ring %u clock %lu kHz flags 0x%02x\n",
+           (unsigned)c->max_frame, (unsigned)c->tx_ring,
+           (unsigned)c->rx_ring, (unsigned long)c->clock_khz,
+           (unsigned)c->flags);
+}
+
+static int report_rc(const char *what, wpuctl_t *c, int rc)
+{
+    if (rc == WCTL_OK)
+        return 0;
+    if (rc == WCTL_E_NODEV)
+        fprintf(stderr, "wpuctl: no WPU card found (ENODEV)\n");
+    else if (rc == WCTL_E_REJECTED)
+        fprintf(stderr, "wpuctl: %s rejected: %s (0x%02x, sub %u)\n", what,
+                wpuctl_status_name(c->last_status),
+                (unsigned)c->last_status, (unsigned)c->last_subcode);
+    else if (rc == WCTL_E_TIMEOUT)
+        fprintf(stderr, "wpuctl: %s timed out (no reply)\n", what);
+    else if (rc == WCTL_E_BADRESP)
+        fprintf(stderr, "wpuctl: %s: malformed reply\n", what);
+    else
+        fprintf(stderr, "wpuctl: %s failed (%d)\n", what, rc);
+    return 1;
+}
+
+static void usage(void)
+{
+    puts("usage: wpuctl [-h|--help] [--slot N] <command> [args]");
+    puts("  probe              scan slots, print capability/version banner");
+    puts("  ping               ping the card");
+    puts("  load <mod.wpu>     load a wpu_mod_v1 module file");
+    puts("  exec <id> [hex]    run module id with hex input bytes");
+    puts("  unload <id>        unload module id");
+    puts("  status             print card capability/status banner");
+}
+
+static int parse_id(const char *s, uint32_t *out)
+{
+    if (s && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        uint32_t v = 0u;
+        const char *p = s + 2;
+        if (!*p)
+            return -1;
+        for (; *p; p++) {
+            int h = wctl_hexval(*p);
+            if (h < 0 || v > (0xFFFFFFFFu - (uint32_t)h) / 16u)
+                return -1;
+            v = v * 16u + (uint32_t)h;
+        }
+        *out = v;
+        return 0;
+    }
+    return wpuctl_parse_u32(s, out);
+}
+
+int main(int argc, char **argv)
+{
+    static guest_ctx_t g;
+    static wpuctl_bus_t bus;
+    static wpuctl_t client;
+    wpuctl_caps_t caps;
+    uint8_t forced_slot = 0u;
+    int i = 1;
+    const char *cmd;
+
+    if (argc >= 2 && (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0)) {
+        usage();
+        return 0;
+    }
+    while (i < argc && strcmp(argv[i], "--slot") == 0) {
+        uint32_t v;
+        if (i + 1 >= argc || parse_id(argv[i + 1], &v) != 0 || v < 1u || v > 7u) {
+            fprintf(stderr, "wpuctl: --slot takes 1..7\n");
+            return 2;
+        }
+        forced_slot = (uint8_t)v;
+        i += 2;
+    }
+    if (i >= argc) {
+        usage();
+        return 2;
+    }
+    cmd = argv[i++];
+
+    if (strcmp(cmd, "-h") == 0 || strcmp(cmd, "--help") == 0) {
+        usage();
+        return 0;
+    }
+
+    if (strcmp(cmd, "probe") == 0) {
+        uint8_t s;
+        int found = 0;
+        for (s = 1u; s <= 7u; s++) {
+            if (forced_slot != 0u && s != forced_slot)
+                continue;
+            if (!slot_present(s))
+                continue;
+            g.slot = s;
+            bus.ctx = &g;
+            bus.put = guest_put;
+            bus.get = guest_get;
+            wpuctl_init(&client, &bus);
+            if (wpuctl_probe(&client, &caps) == WCTL_OK) {
+                print_caps(&caps);
+                found = 1;
+            }
+        }
+        if (!found) {
+            fprintf(stderr, "wpuctl: no WPU card found (ENODEV)\n");
+            return 1;
+        }
+        return 0;
+    }
+
+    if (strcmp(cmd, "ping") != 0 && strcmp(cmd, "status") != 0 &&
+        strcmp(cmd, "load") != 0 && strcmp(cmd, "exec") != 0 &&
+        strcmp(cmd, "unload") != 0) {
+        usage();
+        return 2;
+    }
+
+    if (bind_card(&client, &bus, &g, forced_slot, &caps) != 0) {
+        fprintf(stderr, "wpuctl: no WPU card found (ENODEV)\n");
+        return 1;
+    }
+
+    if (strcmp(cmd, "ping") == 0) {
+        int rc = wpuctl_ping(&client);
+        if (report_rc("ping", &client, rc) != 0)
+            return 1;
+        puts("pong");
+        return 0;
+    }
+    if (strcmp(cmd, "status") == 0) {
+        print_caps(&caps);
+        return 0;
+    }
+    if (strcmp(cmd, "load") == 0) {
+        FILE *f;
+        size_t n = 0u;
+        int rc;
+        if (i >= argc) {
+            usage();
+            return 2;
+        }
+        f = fopen(argv[i], "rb");
+        if (!f) {
+            fprintf(stderr, "wpuctl: cannot open %s\n", argv[i]);
+            return 1;
+        }
+        while (n < sizeof img_buf) {
+            size_t r = fread(img_buf + n, 1, sizeof img_buf - n, f);
+            if (r == 0u)
+                break;
+            n += r;
+        }
+        fclose(f);
+        rc = wpuctl_load(&client, img_buf, (uint16_t)n);
+        if (report_rc("load", &client, rc) != 0)
+            return 1;
+        printf("loaded module 0x%08lx (%lu bytes)\n",
+               (unsigned long)wctl_rd32(img_buf + WCTL_MOD_ID_OFF),
+               (unsigned long)n);
+        return 0;
+    }
+    if (strcmp(cmd, "exec") == 0) {
+        uint32_t id, result = 0u;
+        uint16_t in_len = 0u, got = 0u, k;
+        int rc;
+        if (i >= argc || parse_id(argv[i], &id) != 0) {
+            fprintf(stderr, "wpuctl: exec takes a module id\n");
+            return 2;
+        }
+        i++;
+        if (i < argc &&
+            wpuctl_hex_decode(argv[i], in_buf, (uint16_t)sizeof in_buf,
+                              &in_len) != 0) {
+            fprintf(stderr, "wpuctl: hex args must be even-length hex\n");
+            return 2;
+        }
+        rc = wpuctl_exec(&client, id, in_buf, in_len, in_len, &result,
+                         out_buf, &got);
+        if (report_rc("exec", &client, rc) != 0)
+            return 1;
+        printf("result %lu (0x%08lx)\n", (unsigned long)result,
+               (unsigned long)result);
+        if (got != 0u) {
+            fputs("out ", stdout);
+            for (k = 0; k < got; k++)
+                printf("%02x", (unsigned)out_buf[k]);
+            putchar('\n');
+        }
+        return 0;
+    }
+    /* unload */
+    {
+        uint32_t id;
+        int rc;
+        if (i >= argc || parse_id(argv[i], &id) != 0) {
+            fprintf(stderr, "wpuctl: unload takes a module id\n");
+            return 2;
+        }
+        rc = wpuctl_unload(&client, id);
+        if (report_rc("unload", &client, rc) != 0)
+            return 1;
+        printf("unloaded module 0x%08lx\n", (unsigned long)id);
+        return 0;
+    }
+}

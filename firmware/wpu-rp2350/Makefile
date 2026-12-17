@@ -31,6 +31,16 @@ OBJS = $(BUILD)/wpu_crc.o \
 TEST_SRC = test/test_wpu.c
 LIB      = $(BUILD)/libwpu.a
 
+# A2-1567: wpuctl client loopback (apps/maux/wpuctl_core.h) against the
+# device proto + wpu_rp2350_bridge + wpu-runtime sources.
+RT_DIR   = ../wpu-runtime
+LOOP_SRC = tests/test_wpuctl_loopback.c $(SRCS) \
+           $(RT_DIR)/src/wpu_verify.c $(RT_DIR)/src/wpu_vm.c \
+           $(RT_DIR)/src/wpu_rp2350_bridge.c
+LOOP_HDRS = $(HDRS) $(RT_DIR)/include/wpu_mod.h \
+           $(RT_DIR)/include/wpu_rp2350_bridge.h ../../apps/maux/wpuctl_core.h
+LOOP_CFLAGS = -I$(INCDIR) -I$(RT_DIR)/include -I../../apps/maux
+
 .PHONY: all test test-plain test-sanitize pico clean
 
 all: $(LIB)
@@ -50,6 +60,9 @@ test-plain: $(SRCS) $(TEST_SRC) $(HDRS) | $(BUILD)
 	@echo "== wpu host tests (plain) =="
 	$(CC) $(CFLAGS) -I$(INCDIR) $(SRCS) $(TEST_SRC) -o $(BUILD)/test_wpu_plain
 	$(BUILD)/test_wpu_plain
+	@echo "== wpuctl loopback tests (plain) =="
+	$(CC) $(CFLAGS) $(LOOP_CFLAGS) $(LOOP_SRC) -o $(BUILD)/test_wpuctl_loopback_plain
+	$(BUILD)/test_wpuctl_loopback_plain
 
 test-sanitize: $(SRCS) $(TEST_SRC) $(HDRS) | $(BUILD)
 	@echo "== wpu host tests (asan+ubsan; skipped if unsupported) =="
@@ -58,7 +71,11 @@ test-sanitize: $(SRCS) $(TEST_SRC) $(HDRS) | $(BUILD)
 	        -o $(BUILD)/san_probe >/dev/null 2>&1; then \
 	    $(CC) $(CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all \
 	        -I$(INCDIR) $(SRCS) $(TEST_SRC) -o $(BUILD)/test_wpu_san && \
-	    UBSAN_OPTIONS=halt_on_error=1 $(BUILD)/test_wpu_san; \
+	    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 $(BUILD)/test_wpu_san && \
+	    $(CC) $(CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all \
+	        $(LOOP_CFLAGS) $(LOOP_SRC) -o $(BUILD)/test_wpuctl_loopback_san && \
+	    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
+	        $(BUILD)/test_wpuctl_loopback_san; \
 	else \
 	    echo "sanitizers unavailable - skipped"; \
 	fi

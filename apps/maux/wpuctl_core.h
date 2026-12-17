@@ -1,0 +1,501 @@
+/* wpuctl_core.h — 65C02-safe WPU client wire logic (A2-1567).
+ *
+ * The constants below are pinned to the exact 3edc5edd ABI:
+ * firmware/wpu-rp2350/include/wpu_abi.h (frames, CRC-16/CCITT-FALSE,
+ * CAPS payload) and firmware/wpu-runtime/include/wpu_rp2350_bridge.h
+ * (LOAD_BEGIN/CHUNK/END, EXEC, UNLOAD opcodes and BST_* statuses).
+ * They are duplicated (not #included) because wpu_bsp.h needs <stdatomic.h>,
+ * which the 16-bit guest toolchain must not pull in; the HOST loopback
+ * test asserts every value against the firmware headers.
+ *
+ * All counters are uint16_t/uint32_t with explicit widths so the same
+ * header is safe under 16-bit guest int and on the 64-bit host.
+ * No dynamic allocation; frame buffers are caller-owned statics.
+ */
+#ifndef WPUCTL_CORE_H
+#define WPUCTL_CORE_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+/* --- pinned wire constants (wpu_abi.h) --- */
+#define WCTL_MAGIC0 0x57u /* 'W' */
+#define WCTL_MAGIC1 0x50u /* 'P' */
+#define WCTL_WIRE_VERSION 0x01u
+#define WCTL_HDR_LEN 8u
+#define WCTL_CRC_LEN 2u
+#define WCTL_PAYLOAD_MAX 256u
+#define WCTL_FRAME_MAX (WCTL_HDR_LEN + WCTL_PAYLOAD_MAX + WCTL_CRC_LEN)
+#define WCTL_RSP_BIT 0x80u
+#define WCTL_T_PING 0x01u
+#define WCTL_T_CAPS 0x02u
+#define WCTL_T_PONG (WCTL_RSP_BIT | WCTL_T_PING)
+#define WCTL_T_CAPS_RSP (WCTL_RSP_BIT | WCTL_T_CAPS)
+#define WCTL_T_FAULT 0xF0u
+#define WCTL_ST_OK 0x00u
+#define WCTL_CAPS_PAYLOAD_LEN 20u
+#define WCTL_CAPS_OFF_BOARD_ID 0u
+#define WCTL_CAPS_OFF_ABI 2u
+#define WCTL_CAPS_OFF_CAPS 4u
+#define WCTL_CAPS_OFF_MAX_FRAME 8u
+#define WCTL_CAPS_OFF_TX_RING 10u
+#define WCTL_CAPS_OFF_RX_RING 12u
+#define WCTL_CAPS_OFF_SLOT 14u
+#define WCTL_CAPS_OFF_FLAGS 15u
+#define WCTL_CAPS_OFF_CLOCK_KHZ 16u
+
+/* --- pinned bridge constants (wpu_rp2350_bridge.h) --- */
+#define WCTL_BR_LOAD_BEGIN 0x20u
+#define WCTL_BR_LOAD_CHUNK 0x21u
+#define WCTL_BR_LOAD_END 0x22u
+#define WCTL_BR_EXEC 0x23u
+#define WCTL_BR_UNLOAD 0x24u
+#define WCTL_BR_RSP(t) ((uint8_t)(WCTL_RSP_BIT | (t)))
+#define WCTL_BST_OK 0x00u
+#define WCTL_BST_NO_MODULE 0x20u
+#define WCTL_BST_VERIFY 0x24u
+#define WCTL_BST_FUEL 0x26u
+#define WCTL_CHUNK_DATA_MAX 250u /* payload: offset u16 + data */
+#define WCTL_EXEC_IN_MAX (WCTL_PAYLOAD_MAX - 8u)
+#define WCTL_EXEC_OUT_MAX (WCTL_PAYLOAD_MAX - 4u)
+#define WCTL_MOD_MAX 4208u
+#define WCTL_MOD_ID_OFF 8u /* wpu_mod_v1 header: module_id u32 LE */
+
+/* Register window offsets (wpu_abi.h, $C0n0-$C0nF). */
+#define WCTL_REG_ID0 0x0u
+#define WCTL_REG_ID1 0x1u
+#define WCTL_REG_ABI 0x2u
+#define WCTL_REG_TX 0x6u
+#define WCTL_REG_RX 0x7u
+#define WCTL_REG_RXCNT 0x8u
+#define WCTL_REG_TXFREE 0x9u
+
+/* --- return codes --- */
+enum {
+    WCTL_OK = 0,
+    WCTL_E_NODEV = -1,   /* no card answered (probe) */
+    WCTL_E_TIMEOUT = -2, /* polls exhausted */
+    WCTL_E_BADRESP = -3, /* frame shape / CRC / magic invalid */
+    WCTL_E_REJECTED = -4,/* device status != OK (see last_status) */
+    WCTL_E_BADARG = -5,
+    WCTL_E_IO = -6
+};
+
+/* Byte transport. put: 0 ok / -1 cannot send. get: 1 got / 0 none yet / -1 err. */
+typedef struct {
+    void *ctx;
+    int (*put)(void *ctx, uint8_t byte);
+    int (*get)(void *ctx, uint8_t *byte_out);
+} wpuctl_bus_t;
+
+typedef struct {
+    wpuctl_bus_t *bus;
+    uint8_t seq;
+    uint8_t last_status; /* status byte of most recent response */
+    uint8_t last_subcode; /* payload[0] of an error response, else 0 */
+    uint8_t seen; /* transport answered at least once */
+} wpuctl_t;
+
+typedef struct {
+    uint16_t board_id;
+    uint16_t abi;
+    uint32_t caps;
+    uint16_t max_frame;
+    uint16_t tx_ring;
+    uint16_t rx_ring;
+    uint8_t slot;
+    uint8_t flags;
+    uint32_t clock_khz;
+} wpuctl_caps_t;
+
+static inline uint16_t wctl_rd16(const uint8_t *p)
+{
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+static inline void wctl_wr16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)(v >> 8);
+}
+static inline uint32_t wctl_rd32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static inline void wctl_wr32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+/* CRC-16/CCITT-FALSE: init 0xFFFF, poly 0x1021, no reflection. */
+static inline uint16_t wctl_crc16(const uint8_t *p, uint16_t n)
+{
+    uint16_t crc = 0xFFFFu;
+    uint16_t i;
+    uint8_t bit;
+    for (i = 0; i < n; i++) {
+        crc = (uint16_t)(crc ^ ((uint16_t)p[i] << 8));
+        for (bit = 0; bit < 8; bit++)
+            crc = (crc & 0x8000u) ? (uint16_t)((crc << 1) ^ 0x1021u)
+                                  : (uint16_t)(crc << 1);
+    }
+    return crc;
+}
+
+static inline void wpuctl_init(wpuctl_t *c, wpuctl_bus_t *bus)
+{
+    c->bus = bus;
+    c->seq = 1u;
+    c->last_status = 0u;
+    c->last_subcode = 0u;
+    c->seen = 0u;
+}
+
+/* Poll budget per received byte. Guest polls are register reads; host
+ * loopback polls pump the device, so a modest budget suffices. */
+#define WCTL_POLL_BUDGET 20000u
+
+/* Read one byte, polling the transport. Returns 0 ok, E_TIMEOUT/E_IO. */
+static inline int wctl_getc(wpuctl_t *c, uint8_t *out)
+{
+    uint32_t budget = WCTL_POLL_BUDGET;
+    while (budget-- > 0u) {
+        int r = c->bus->get(c->bus->ctx, out);
+        if (r > 0)
+            return WCTL_OK;
+        if (r < 0)
+            return WCTL_E_IO;
+    }
+    return WCTL_E_TIMEOUT;
+}
+
+/* Send one frame and receive one response frame into resp_payload.
+ * On WCTL_OK the response status is checked by the caller via c->last_status;
+ * a FAULT frame yields E_REJECTED with last_status = fault status. */
+static inline int wctl_roundtrip(wpuctl_t *c, uint8_t type,
+                                 const uint8_t *payload, uint16_t len,
+                                 uint8_t *resp_type, uint8_t *resp_payload,
+                                 uint16_t *resp_len)
+{
+    static uint8_t frame[WCTL_FRAME_MAX];
+    uint8_t hdr[WCTL_HDR_LEN];
+    uint8_t seq = c->seq;
+    uint16_t i, total, plen;
+    uint32_t budget;
+    uint8_t b = 0u;
+    int state;
+
+    if (!c || !c->bus || len > WCTL_PAYLOAD_MAX)
+        return WCTL_E_BADARG;
+    c->seq = (uint8_t)(c->seq + 1u);
+    if (c->seq == 0u)
+        c->seq = 1u;
+
+    hdr[0] = WCTL_MAGIC0;
+    hdr[1] = WCTL_MAGIC1;
+    hdr[2] = WCTL_WIRE_VERSION;
+    hdr[3] = type;
+    hdr[4] = seq;
+    hdr[5] = 0u;
+    wctl_wr16(hdr + 6, len);
+    for (i = 0; i < WCTL_HDR_LEN; i++)
+        frame[i] = hdr[i];
+    for (i = 0; i < len; i++)
+        frame[WCTL_HDR_LEN + i] = payload[i];
+    wctl_wr16(frame + WCTL_HDR_LEN + len,
+              wctl_crc16(frame, (uint16_t)(WCTL_HDR_LEN + len)));
+    total = (uint16_t)(WCTL_HDR_LEN + len + WCTL_CRC_LEN);
+    for (i = 0; i < total; i++) {
+        if (c->bus->put(c->bus->ctx, frame[i]) != 0)
+            return WCTL_E_IO;
+    }
+
+    /* Resync: skip leading garbage until 'W','P'. Bounded by total polls. */
+    state = 0;
+    budget = WCTL_POLL_BUDGET * 4u;
+    while (state < 2) {
+        int r;
+        if (budget-- == 0u)
+            return WCTL_E_TIMEOUT;
+        r = c->bus->get(c->bus->ctx, &b);
+        if (r < 0)
+            return WCTL_E_IO;
+        if (r == 0)
+            continue;
+        c->seen = 1u;
+        if (state == 0)
+            state = (b == WCTL_MAGIC0) ? 1 : 0;
+        else
+            state = (b == WCTL_MAGIC1) ? 2 : (b == WCTL_MAGIC0 ? 1 : 0);
+    }
+    {
+        uint8_t rhdr[WCTL_HDR_LEN];
+        uint8_t rcrc[WCTL_CRC_LEN];
+        rhdr[0] = WCTL_MAGIC0;
+        rhdr[1] = WCTL_MAGIC1;
+        for (i = 2; i < WCTL_HDR_LEN; i++) {
+            int rc = wctl_getc(c, &rhdr[i]);
+            if (rc != WCTL_OK)
+                return rc;
+        }
+        if (rhdr[2] != WCTL_WIRE_VERSION)
+            return WCTL_E_BADRESP;
+        plen = wctl_rd16(rhdr + 6);
+        if (plen > WCTL_PAYLOAD_MAX)
+            return WCTL_E_BADRESP;
+        for (i = 0; i < plen; i++) {
+            int rc = wctl_getc(c, &resp_payload[i]);
+            if (rc != WCTL_OK)
+                return rc;
+        }
+        for (i = 0; i < WCTL_CRC_LEN; i++) {
+            int rc = wctl_getc(c, &rcrc[i]);
+            if (rc != WCTL_OK)
+                return rc;
+        }
+        for (i = 0; i < WCTL_HDR_LEN; i++)
+            frame[i] = rhdr[i];
+        for (i = 0; i < plen; i++)
+            frame[WCTL_HDR_LEN + i] = resp_payload[i];
+        if (wctl_rd16(rcrc) != wctl_crc16(frame, (uint16_t)(WCTL_HDR_LEN + plen)))
+            return WCTL_E_BADRESP;
+        if (rhdr[4] != seq)
+            return WCTL_E_BADRESP;
+        *resp_type = rhdr[3];
+        c->last_status = rhdr[5];
+        c->last_subcode = (plen >= 1u && rhdr[5] != WCTL_ST_OK) ? resp_payload[0] : 0u;
+        if (resp_len)
+            *resp_len = plen;
+        if (rhdr[3] == WCTL_T_FAULT)
+            return WCTL_E_REJECTED;
+    }
+    return WCTL_OK;
+}
+
+static inline int wctl_expect(wpuctl_t *c, uint8_t type,
+                              const uint8_t *payload, uint16_t len,
+                              uint8_t want_type, uint8_t *resp_payload,
+                              uint16_t *resp_len)
+{
+    uint8_t rtype = 0u;
+    int rc = wctl_roundtrip(c, type, payload, len, &rtype, resp_payload, resp_len);
+    if (rc != WCTL_OK)
+        return rc;
+    if (rtype != want_type)
+        return WCTL_E_BADRESP;
+    if (c->last_status != WCTL_ST_OK)
+        return WCTL_E_REJECTED;
+    return WCTL_OK;
+}
+
+static inline int wpuctl_caps_parse(const uint8_t *p, uint16_t len,
+                                    wpuctl_caps_t *out)
+{
+    if (!p || !out || len != WCTL_CAPS_PAYLOAD_LEN)
+        return WCTL_E_BADRESP;
+    out->board_id = wctl_rd16(p + WCTL_CAPS_OFF_BOARD_ID);
+    out->abi = wctl_rd16(p + WCTL_CAPS_OFF_ABI);
+    out->caps = wctl_rd32(p + WCTL_CAPS_OFF_CAPS);
+    out->max_frame = wctl_rd16(p + WCTL_CAPS_OFF_MAX_FRAME);
+    out->tx_ring = wctl_rd16(p + WCTL_CAPS_OFF_TX_RING);
+    out->rx_ring = wctl_rd16(p + WCTL_CAPS_OFF_RX_RING);
+    out->slot = p[WCTL_CAPS_OFF_SLOT];
+    out->flags = p[WCTL_CAPS_OFF_FLAGS];
+    out->clock_khz = wctl_rd32(p + WCTL_CAPS_OFF_CLOCK_KHZ);
+    return WCTL_OK;
+}
+
+/* CAPS query. A silent bus (timeout, never seen) maps to E_NODEV. */
+static inline int wpuctl_probe(wpuctl_t *c, wpuctl_caps_t *out)
+{
+    static uint8_t pl[WCTL_PAYLOAD_MAX];
+    uint16_t n = 0u;
+    int rc = wctl_expect(c, WCTL_T_CAPS, NULL, 0, WCTL_T_CAPS_RSP, pl, &n);
+    if (rc == WCTL_E_TIMEOUT && !c->seen)
+        return WCTL_E_NODEV;
+    if (rc != WCTL_OK)
+        return rc;
+    return wpuctl_caps_parse(pl, n, out);
+}
+
+static inline int wpuctl_ping(wpuctl_t *c)
+{
+    static uint8_t pl[WCTL_PAYLOAD_MAX];
+    uint16_t n = 0u;
+    int rc = wctl_expect(c, WCTL_T_PING, NULL, 0, WCTL_T_PONG, pl, &n);
+    if (rc == WCTL_E_TIMEOUT && !c->seen)
+        return WCTL_E_NODEV;
+    return rc;
+}
+
+/* Load a whole wpu_mod_v1 image: BEGIN (id from header), CHUNKs, END. */
+static inline int wpuctl_load(wpuctl_t *c, const uint8_t *img, uint16_t len)
+{
+    static uint8_t pl[WCTL_PAYLOAD_MAX];
+    uint16_t n = 0u;
+    uint16_t off = 0u;
+    uint32_t id;
+    int rc;
+
+    if (!img || len < WCTL_MOD_ID_OFF + 4u || len > WCTL_MOD_MAX)
+        return WCTL_E_BADARG;
+    id = wctl_rd32(img + WCTL_MOD_ID_OFF);
+    wctl_wr32(pl, id);
+    wctl_wr16(pl + 4, len);
+    rc = wctl_expect(c, WCTL_BR_LOAD_BEGIN, pl, 6, WCTL_BR_RSP(WCTL_BR_LOAD_BEGIN), pl, &n);
+    if (rc != WCTL_OK)
+        return rc;
+    while (off < len) {
+        uint16_t chunk = (uint16_t)(len - off);
+        if (chunk > WCTL_CHUNK_DATA_MAX)
+            chunk = WCTL_CHUNK_DATA_MAX;
+        wctl_wr16(pl, off);
+        {
+            uint16_t i;
+            for (i = 0; i < chunk; i++)
+                pl[2u + i] = img[off + i];
+        }
+        rc = wctl_expect(c, WCTL_BR_LOAD_CHUNK, pl, (uint16_t)(2u + chunk),
+                         WCTL_BR_RSP(WCTL_BR_LOAD_CHUNK), pl, &n);
+        if (rc != WCTL_OK)
+            return rc;
+        off = (uint16_t)(off + chunk);
+    }
+    return wctl_expect(c, WCTL_BR_LOAD_END, NULL, 0,
+                       WCTL_BR_RSP(WCTL_BR_LOAD_END), pl, &n);
+}
+
+/* EXEC: input copied to linear memory at 0 by the bridge; result u32 and
+ * out_len bytes read back from offset 0 are returned. */
+static inline int wpuctl_exec(wpuctl_t *c, uint32_t id, const uint8_t *in,
+                              uint16_t in_len, uint16_t out_len,
+                              uint32_t *result_out, uint8_t *out,
+                              uint16_t *out_got)
+{
+    static uint8_t pl[WCTL_PAYLOAD_MAX];
+    uint16_t n = 0u;
+    uint16_t i;
+    int rc;
+
+    if (in_len > WCTL_EXEC_IN_MAX || out_len > WCTL_EXEC_OUT_MAX)
+        return WCTL_E_BADARG;
+    if ((in_len != 0u && !in) || (out_len != 0u && !out))
+        return WCTL_E_BADARG;
+    wctl_wr32(pl, id);
+    wctl_wr16(pl + 4, in_len);
+    wctl_wr16(pl + 6, out_len);
+    for (i = 0; i < in_len; i++)
+        pl[8u + i] = in[i];
+    rc = wctl_expect(c, WCTL_BR_EXEC, pl, (uint16_t)(8u + in_len),
+                     WCTL_BR_RSP(WCTL_BR_EXEC), pl, &n);
+    if (rc != WCTL_OK)
+        return rc;
+    if (n < 4u || n < (uint16_t)(4u + out_len))
+        return WCTL_E_BADRESP;
+    if (result_out)
+        *result_out = wctl_rd32(pl);
+    for (i = 0; i < out_len; i++)
+        out[i] = pl[4u + i];
+    if (out_got)
+        *out_got = out_len;
+    return WCTL_OK;
+}
+
+static inline int wpuctl_unload(wpuctl_t *c, uint32_t id)
+{
+    static uint8_t pl[WCTL_PAYLOAD_MAX];
+    uint16_t n = 0u;
+    wctl_wr32(pl, id);
+    return wctl_expect(c, WCTL_BR_UNLOAD, pl, 4, WCTL_BR_RSP(WCTL_BR_UNLOAD), pl, &n);
+}
+
+/* --- small pure helpers (host-tested) --- */
+
+/* Decimal u32 parse with overflow rejection. 16-bit-int safe: all
+ * arithmetic is uint32_t and the overflow test runs before multiply. */
+static inline int wpuctl_parse_u32(const char *s, uint32_t *out)
+{
+    uint32_t v = 0u;
+    if (!s || !*s || !out)
+        return -1;
+    for (; *s; s++) {
+        uint32_t d;
+        if (*s < '0' || *s > '9')
+            return -1;
+        d = (uint32_t)(*s - '0');
+        if (v > (0xFFFFFFFFu - d) / 10u)
+            return -1;
+        v = v * 10u + d;
+    }
+    *out = v;
+    return 0;
+}
+
+static inline int wctl_hexval(char ch)
+{
+    if (ch >= '0' && ch <= '9')
+        return ch - '0';
+    if (ch >= 'a' && ch <= 'f')
+        return ch - 'a' + 10;
+    if (ch >= 'A' && ch <= 'F')
+        return ch - 'A' + 10;
+    return -1;
+}
+
+/* Decode an even-length hex string (commas/spaces ignored). */
+static inline int wpuctl_hex_decode(const char *s, uint8_t *out,
+                                    uint16_t cap, uint16_t *len_out)
+{
+    uint16_t n = 0u;
+    int hi = -1;
+    if (!s || !out)
+        return -1;
+    for (; *s; s++) {
+        int v;
+        if (*s == ',' || *s == ' ')
+            continue;
+        v = wctl_hexval(*s);
+        if (v < 0)
+            return -1;
+        if (hi < 0) {
+            hi = v;
+        } else {
+            if (n >= cap)
+                return -1;
+            out[n++] = (uint8_t)((hi << 4) | v);
+            hi = -1;
+        }
+    }
+    if (hi >= 0)
+        return -1;
+    if (len_out)
+        *len_out = n;
+    return 0;
+}
+
+/* Human name for a bridge/frame status byte; "?" when unknown. */
+static inline const char *wpuctl_status_name(uint8_t st)
+{
+    switch (st) {
+    case WCTL_ST_OK: return "ok";
+    case 0x02u: return "bad-version";
+    case 0x03u: return "bad-type";
+    case 0x04u: return "bad-len";
+    case 0x05u: return "bad-crc";
+    case WCTL_BST_NO_MODULE: return "no-module";
+    case 0x21u: return "bad-state";
+    case 0x22u: return "bad-offset";
+    case 0x23u: return "truncated";
+    case WCTL_BST_VERIFY: return "verify";
+    case 0x25u: return "overflow";
+    case WCTL_BST_FUEL: return "fuel";
+    case 0x27u: return "vm-fault";
+    case 0x28u: return "bad-payload";
+    default: return "?";
+    }
+}
+
+#endif /* WPUCTL_CORE_H */

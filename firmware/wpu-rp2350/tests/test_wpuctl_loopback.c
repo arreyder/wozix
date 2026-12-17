@@ -1,0 +1,352 @@
+/* test_wpuctl_loopback.c — HOST end-to-end loopback for the 65C02
+ * /bin/wpuctl client core (apps/maux/wpuctl_core.h) against the real
+ * device stack: wpu_proto + wpu_rp2350_bridge + wpu-runtime VM, over
+ * the bounded SPSC rings. Exercises probe/ping/load/exec (valid,
+ * fuel-exhaustion, malformed, CRC-16 frame corruption, CRC-32 module
+ * corruption)/unload/status and the missing-slot ENODEV path.
+ * Deterministic; no allocation in the code under test. */
+#include "wpu_abi.h"
+#include "wpu_bsp.h"
+#include "wpu_mod.h"
+#include "wpu_rp2350_bridge.h"
+#include "wpuctl_core.h"
+
+#include <stdio.h>
+#include <string.h>
+
+static int checks = 0, failures = 0;
+#define CHECK(cond)                                                          \
+    do {                                                                     \
+        checks++;                                                            \
+        if (!(cond)) {                                                       \
+            failures++;                                                      \
+            printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);           \
+        }                                                                    \
+    } while (0)
+
+/* --- pinned-constant agreement with the firmware headers ------------------ */
+static void check_constants(void)
+{
+    CHECK(WCTL_MAGIC0 == WPU_MAGIC0 && WCTL_MAGIC1 == WPU_MAGIC1);
+    CHECK(WCTL_WIRE_VERSION == WPU_ABI_WIRE_VERSION);
+    CHECK(WCTL_PAYLOAD_MAX == WPU_PAYLOAD_MAX);
+    CHECK(WCTL_T_PING == WPU_T_PING && WCTL_T_CAPS == WPU_T_CAPS);
+    CHECK(WCTL_T_PONG == WPU_T_PONG && WCTL_T_CAPS_RSP == WPU_T_CAPS_RSP);
+    CHECK(WCTL_T_FAULT == WPU_T_FAULT && WCTL_ST_OK == WPU_ST_OK);
+    CHECK(WCTL_CAPS_PAYLOAD_LEN == WPU_CAPS_PAYLOAD_LEN);
+    CHECK(WCTL_CAPS_OFF_BOARD_ID == WPU_CAPS_OFF_BOARD_ID);
+    CHECK(WCTL_CAPS_OFF_ABI == WPU_CAPS_OFF_ABI);
+    CHECK(WCTL_CAPS_OFF_CAPS == WPU_CAPS_OFF_CAPS);
+    CHECK(WCTL_CAPS_OFF_MAX_FRAME == WPU_CAPS_OFF_MAX_FRAME);
+    CHECK(WCTL_CAPS_OFF_TX_RING == WPU_CAPS_OFF_TX_RING);
+    CHECK(WCTL_CAPS_OFF_RX_RING == WPU_CAPS_OFF_RX_RING);
+    CHECK(WCTL_CAPS_OFF_SLOT == WPU_CAPS_OFF_SLOT);
+    CHECK(WCTL_CAPS_OFF_FLAGS == WPU_CAPS_OFF_FLAGS);
+    CHECK(WCTL_CAPS_OFF_CLOCK_KHZ == WPU_CAPS_OFF_CLOCK_KHZ);
+    CHECK(WCTL_BR_LOAD_BEGIN == WPU_BR_T_LOAD_BEGIN);
+    CHECK(WCTL_BR_LOAD_CHUNK == WPU_BR_T_LOAD_CHUNK);
+    CHECK(WCTL_BR_LOAD_END == WPU_BR_T_LOAD_END);
+    CHECK(WCTL_BR_EXEC == WPU_BR_T_EXEC);
+    CHECK(WCTL_BR_UNLOAD == WPU_BR_T_UNLOAD);
+    CHECK(WCTL_BST_NO_MODULE == WPU_BST_NO_MODULE);
+    CHECK(WCTL_BST_VERIFY == WPU_BST_VERIFY);
+    CHECK(WCTL_BST_FUEL == WPU_BST_FUEL);
+    CHECK(WCTL_MOD_MAX == WPU_BRIDGE_MOD_MAX);
+    CHECK(WCTL_EXEC_OUT_MAX == WPU_BRIDGE_EXEC_OUT_MAX);
+    CHECK(WCTL_REG_TX == WPU_REG_TX && WCTL_REG_RX == WPU_REG_RX);
+    CHECK(WCTL_REG_RXCNT == WPU_REG_RXCNT && WCTL_REG_TXFREE == WPU_REG_TXFREE);
+    /* CRC-16/CCITT-FALSE standard check value. */
+    CHECK(wctl_crc16((const uint8_t *)"123456789", 9) == 0x29B1u);
+    CHECK(wpu_crc16((const uint8_t *)"123456789", 9) == 0x29B1u);
+}
+
+/* --- pure helpers ---------------------------------------------------------- */
+static void check_helpers(void)
+{
+    uint32_t v = 0u;
+    uint8_t buf[8];
+    uint16_t n = 0u;
+
+    CHECK(wpuctl_parse_u32("0", &v) == 0 && v == 0u);
+    CHECK(wpuctl_parse_u32("4198401", &v) == 0 && v == 4198401u);
+    CHECK(wpuctl_parse_u32("4294967295", &v) == 0 && v == 0xFFFFFFFFu);
+    CHECK(wpuctl_parse_u32("4294967296", &v) != 0);
+    CHECK(wpuctl_parse_u32("-1", &v) != 0);
+    CHECK(wpuctl_parse_u32("12x", &v) != 0);
+    CHECK(wpuctl_parse_u32("", &v) != 0);
+
+    CHECK(wpuctl_hex_decode("deadBEEF", buf, (uint16_t)sizeof buf, &n) == 0 &&
+          n == 4u && buf[0] == 0xDEu && buf[3] == 0xEFu);
+    CHECK(wpuctl_hex_decode("01, 02 03", buf, (uint16_t)sizeof buf, &n) == 0 &&
+          n == 3u && buf[2] == 3u);
+    CHECK(wpuctl_hex_decode("abc", buf, (uint16_t)sizeof buf, &n) != 0);
+    CHECK(wpuctl_hex_decode("zz", buf, (uint16_t)sizeof buf, &n) != 0);
+    CHECK(wpuctl_hex_decode("010203", buf, 2, &n) != 0);
+    CHECK(wpuctl_hex_decode("", buf, (uint16_t)sizeof buf, &n) == 0 && n == 0u);
+}
+
+/* --- ring bus: wpuctl transport <-> device proto/bridge -------------------- */
+#define RING_CAP 4096u
+static uint8_t rx_storage[RING_CAP], tx_storage[RING_CAP];
+static wpu_ring_t rx_ring, tx_ring;
+static wpu_proto_t proto;
+static wpu_bridge_t bridge;
+static uint8_t arena[4096];
+
+typedef struct {
+    int present;          /* 0 = empty slot: bytes vanish, nothing answers */
+    long corrupt_at_put;  /* flip the byte with this put ordinal; -1 = off */
+    long puts;
+} loop_ctx_t;
+
+static loop_ctx_t loop_ctx;
+static wpuctl_bus_t bus;
+static wpuctl_t client;
+
+static void pump(void)
+{
+    if (loop_ctx.present) {
+        while (wpu_proto_pump(&proto, &rx_ring, &tx_ring, 4096u) != 0u) {
+        }
+    }
+}
+
+static int loop_put(void *vctx, uint8_t byte)
+{
+    loop_ctx_t *lc = (loop_ctx_t *)vctx;
+    if (!lc->present)
+        return 0;
+    if (lc->puts == lc->corrupt_at_put)
+        byte = (uint8_t)(byte ^ 0xFFu);
+    lc->puts++;
+    return wpu_ring_write(&rx_ring, &byte, 1) == 1u ? 0 : -1;
+}
+
+static int loop_get(void *vctx, uint8_t *out)
+{
+    loop_ctx_t *lc = (loop_ctx_t *)vctx;
+    pump();
+    if (!lc->present)
+        return 0;
+    return wpu_ring_read(&tx_ring, out, 1) == 1u ? 1 : 0;
+}
+
+static void setup(int present)
+{
+    memset(rx_storage, 0, sizeof rx_storage);
+    memset(tx_storage, 0, sizeof tx_storage);
+    CHECK(wpu_ring_init(&rx_ring, rx_storage, RING_CAP) == 0);
+    CHECK(wpu_ring_init(&tx_ring, tx_storage, RING_CAP) == 0);
+    wpu_proto_init(&proto, wpu_board_a2pico2());
+    wpu_bridge_init(&bridge, arena, sizeof arena, 0);
+    CHECK(wpu_bridge_attach(&bridge, &proto) == 0);
+    loop_ctx.present = present;
+    loop_ctx.corrupt_at_put = -1;
+    loop_ctx.puts = 0;
+    bus.ctx = &loop_ctx;
+    bus.put = loop_put;
+    bus.get = loop_get;
+    wpuctl_init(&client, &bus);
+}
+
+/* --- module builder (same layout as test_wpu_bridge.c) --------------------- */
+typedef struct {
+    uint8_t b[256];
+    size_t n;
+} cb_t;
+
+static void emit(cb_t *c, uint8_t op) { c->b[c->n++] = op; }
+static void emit32(cb_t *c, uint32_t v)
+{
+    c->b[c->n++] = (uint8_t)(v & 0xffu);
+    c->b[c->n++] = (uint8_t)((v >> 8) & 0xffu);
+    c->b[c->n++] = (uint8_t)((v >> 16) & 0xffu);
+    c->b[c->n++] = (uint8_t)((v >> 24) & 0xffu);
+}
+static void emit_imm(cb_t *c, uint8_t op, uint32_t v)
+{
+    emit(c, op);
+    emit32(c, v);
+}
+static void put32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8) & 0xffu);
+    p[2] = (uint8_t)((v >> 16) & 0xffu);
+    p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+static void put16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8) & 0xffu);
+}
+
+static size_t build(uint8_t *mod, uint32_t id, const uint8_t *code,
+                    size_t code_len, const wpu_import_t *imps, uint32_t nimp,
+                    uint32_t caps, uint32_t mem_ceiling, uint32_t fuel)
+{
+    size_t off = WPU_HEADER_LEN;
+    uint32_t i;
+    memset(mod, 0, WPU_HEADER_LEN);
+    put32(mod + 0, WPU_MAGIC);
+    put16(mod + 4, (uint16_t)WPU_VERSION);
+    put16(mod + 6, (uint16_t)WPU_HEADER_LEN);
+    put32(mod + 8, id);
+    put32(mod + 12, (uint32_t)code_len);
+    put32(mod + 16, mem_ceiling);
+    put32(mod + 20, 8);
+    put32(mod + 24, fuel);
+    put32(mod + 28, caps);
+    put32(mod + 32, 0);
+    put32(mod + 36, wpu_crc32(code, code_len));
+    put32(mod + 40, nimp);
+    for (i = 0; i < nimp; i++) {
+        put32(mod + off, imps[i].host_id);
+        put32(mod + off + 4, imps[i].required_cap);
+        off += WPU_IMPORT_LEN;
+    }
+    memcpy(mod + off, code, code_len);
+    return off + code_len;
+}
+
+static uint8_t mod_crc[1024], mod_add[1024], mod_loop[1024];
+static size_t len_crc, len_add, len_loop;
+static cb_t cb;
+
+static void build_modules(void)
+{
+    static const wpu_import_t imp_crc[] = {{WPU_HOST_CRC32, WPU_CAP_CRC32}};
+    cb.n = 0;
+    emit_imm(&cb, WPU_OP_PUSH, 0);
+    emit_imm(&cb, WPU_OP_PUSH, 9);
+    emit_imm(&cb, WPU_OP_CALL_HOST, WPU_HOST_CRC32);
+    emit(&cb, WPU_OP_RET);
+    len_crc = build(mod_crc, 0xA201, cb.b, cb.n, imp_crc, 1, WPU_CAP_CRC32, 64, 1000);
+
+    cb.n = 0;
+    emit_imm(&cb, WPU_OP_PUSH, 40);
+    emit_imm(&cb, WPU_OP_PUSH, 2);
+    emit(&cb, WPU_OP_ADD);
+    emit(&cb, WPU_OP_RET);
+    len_add = build(mod_add, 0xA204, cb.b, cb.n, NULL, 0, 0, 64, 1000);
+
+    cb.n = 0;
+    emit_imm(&cb, WPU_OP_JMP, 0);
+    len_loop = build(mod_loop, 0xA203, cb.b, cb.n, NULL, 0, 0, 64, 1000);
+}
+
+/* --- scenarios -------------------------------------------------------------- */
+static void scenario_happy(void)
+{
+    wpuctl_caps_t caps;
+    uint32_t result = 0u;
+    uint16_t got = 0u;
+    uint8_t out[16];
+    int rc;
+
+    setup(1);
+    rc = wpuctl_probe(&client, &caps);
+    CHECK(rc == WCTL_OK);
+    CHECK(caps.board_id == WPU_BOARD_A2PICO2);
+    CHECK(caps.abi == WPU_ABI_VERSION);
+    CHECK(caps.slot == WPU_SLOT_A2PICO2);
+    CHECK(caps.max_frame == WPU_FRAME_MAX);
+    CHECK((caps.caps & WPU_CAP_PING) != 0u);
+    CHECK(wpuctl_ping(&client) == WCTL_OK);
+
+    /* load + exec CRC32 module over "123456789", echo 9 bytes back */
+    CHECK(wpuctl_load(&client, mod_crc, (uint16_t)len_crc) == WCTL_OK);
+    rc = wpuctl_exec(&client, 0xA201, (const uint8_t *)"123456789", 9, 9,
+                     &result, out, &got);
+    CHECK(rc == WCTL_OK && result == 0xCBF43926u && got == 9u &&
+          memcmp(out, "123456789", 9) == 0);
+
+    CHECK(wpuctl_load(&client, mod_add, (uint16_t)len_add) == WCTL_OK);
+    rc = wpuctl_exec(&client, 0xA204, NULL, 0, 0, &result, out, &got);
+    CHECK(rc == WCTL_OK && result == 42u);
+
+    /* status == fresh CAPS banner after activity (no module enumeration
+     * opcode exists in the bridge ABI). */
+    CHECK(wpuctl_probe(&client, &caps) == WCTL_OK && caps.slot == WPU_SLOT_A2PICO2);
+    CHECK(wpuctl_ping(&client) == WCTL_OK);
+
+    /* unload, then exec/unload must report NO_MODULE, survivor unaffected */
+    CHECK(wpuctl_unload(&client, 0xA201) == WCTL_OK);
+    rc = wpuctl_exec(&client, 0xA201, (const uint8_t *)"123456789", 9, 0,
+                     &result, out, &got);
+    CHECK(rc == WCTL_E_REJECTED && client.last_status == WCTL_BST_NO_MODULE);
+    rc = wpuctl_unload(&client, 0xA201);
+    CHECK(rc == WCTL_E_REJECTED && client.last_status == WCTL_BST_NO_MODULE);
+    rc = wpuctl_exec(&client, 0xA204, NULL, 0, 0, &result, out, &got);
+    CHECK(rc == WCTL_OK && result == 42u);
+    CHECK(wpuctl_unload(&client, 0xA204) == WCTL_OK);
+}
+
+static void scenario_rejections(void)
+{
+    uint8_t bad[1024];
+    uint32_t result = 0u;
+    uint8_t out[4];
+    uint16_t got = 0u;
+    int rc;
+
+    setup(1);
+    /* fuel exhaustion: loop module stays loaded, device stays responsive */
+    CHECK(wpuctl_load(&client, mod_loop, (uint16_t)len_loop) == WCTL_OK);
+    rc = wpuctl_exec(&client, 0xA203, NULL, 0, 0, &result, out, &got);
+    CHECK(rc == WCTL_E_REJECTED && client.last_status == WCTL_BST_FUEL &&
+          client.last_subcode == WPU_ERR_FUEL);
+    CHECK(wpuctl_ping(&client) == WCTL_OK);
+
+    /* malformed module: bad magic -> VERIFY / FORMAT */
+    memcpy(bad, mod_add, len_add);
+    bad[0] ^= 0xFFu;
+    rc = wpuctl_load(&client, bad, (uint16_t)len_add);
+    CHECK(rc == WCTL_E_REJECTED && client.last_status == WCTL_BST_VERIFY &&
+          client.last_subcode == WPU_ERR_FORMAT);
+
+    /* CRC mismatch: flip a code byte, header code_crc32 now stale */
+    memcpy(bad, mod_crc, len_crc);
+    bad[len_crc - 1] ^= 0xA5u;
+    rc = wpuctl_load(&client, bad, (uint16_t)len_crc);
+    CHECK(rc == WCTL_E_REJECTED && client.last_status == WCTL_BST_VERIFY &&
+          client.last_subcode == WPU_ERR_FORMAT);
+    rc = wpuctl_exec(&client, 0xA201, (const uint8_t *)"123456789", 9, 0,
+                     &result, out, &got);
+    CHECK(rc == WCTL_E_REJECTED && client.last_status == WCTL_BST_NO_MODULE);
+
+    /* CRC-16 frame corruption: flip a PING payload-region byte on the wire;
+     * device answers FAULT/BAD_CRC and the next ping recovers. */
+    loop_ctx.corrupt_at_put = loop_ctx.puts + 9; /* last CRC byte of PING frame */
+    rc = wpuctl_ping(&client);
+    CHECK(rc == WCTL_E_REJECTED && client.last_status == WPU_ST_BAD_CRC);
+    loop_ctx.corrupt_at_put = -1;
+    CHECK(wpuctl_ping(&client) == WCTL_OK);
+
+    /* local bounds: oversized exec output refused before any wire traffic */
+    rc = wpuctl_exec(&client, 0xA203, NULL, 0,
+                     (uint16_t)WCTL_EXEC_OUT_MAX + 1u, &result, out, &got);
+    CHECK(rc == WCTL_E_BADARG);
+    CHECK(wpuctl_ping(&client) == WCTL_OK);
+}
+
+static void scenario_missing_slot(void)
+{
+    wpuctl_caps_t caps;
+    setup(0);
+    CHECK(wpuctl_probe(&client, &caps) == WCTL_E_NODEV);
+    wpuctl_init(&client, &bus);
+    CHECK(wpuctl_ping(&client) == WCTL_E_NODEV);
+}
+
+int main(void)
+{
+    check_constants();
+    check_helpers();
+    build_modules();
+    scenario_happy();
+    scenario_rejections();
+    scenario_missing_slot();
+    printf("test_wpuctl_loopback: %d checks, %d failures\n", checks, failures);
+    return failures == 0 ? 0 : 1;
+}

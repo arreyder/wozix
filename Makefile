@@ -474,6 +474,19 @@ $(BIN)/maux-llvm/crtblank.bin: apps/maux/crtblank.c apps/maux/crtblank_core.h $(
 	@mkdir -p $(@D)
 	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
 
+# A2-1567: /bin/wpuctl -- WPU RP2350 slot-peripheral client (probe/ping/
+# load/exec/unload/status) over the 3edc5edd wire ABI (0 kernel bytes).
+# The pure wire core is apps/maux/wpuctl_core.h; HOST loopback against
+# wpu_rp2350_bridge lives in firmware/wpu-rp2350/tests/test_wpuctl_loopback.c
+# (scripts/test-wpuctl-host.sh).
+$(BIN)/maux-llvm/wpuctl.bin: apps/maux/wpuctl.c apps/maux/wpuctl_core.h $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	$(MAUX_LLVM) -Os -Wl,-Map=$(@:.bin=.map) -o $@ $<
+
+.PHONY: wpuctl
+wpuctl: $(BIN)/maux-llvm/wpuctl.bin ## WPU slot-peripheral client (A2-1567)
+	@n=$$(stat -c%s $<); printf 'wpuctl %6d B   $$BE00 margin %6d B\n' $$n $$((0xBE00-(0x0800+n)))
+
 # A2-1494: P2-CRT-AUTO-BLANK -- the local-console /bin/msh wrapper.  Ships
 # as /bin/msh on the workstation image (real msh lands at /bin/msh.real):
 # any argument, a non-console fd, or a disabled timeout passes through
