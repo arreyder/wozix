@@ -103,6 +103,60 @@ now reports 0 warnings on `cogs.drv`. Bytes
 the card has queued (`RXLO/RXHI`) are popped without a STATUS poll. TX_READY is read before a
 frame and before each page of it; the card's FIFO holds 4 KB.
 
+## The kernel's hardware capability map (A2-1384)
+
+`SYS_KSTAT` op 3 returns the 16-byte record in `sdk/maux/include/kstat.h`
+(`struct maux_kstat_hw`): a capability byte, the probed aux-bank count, the
+60 Hz timer source, a resident-driver count and one slot class per slot
+0..7. Kernel patch `0039` (`src/kernel/ksthw.s`, KSEG) builds it without
+touching a card: every bit is either a kernel cell the boot already measured
+(`SER_PRESENT`, `K_TIMER_MODE`, `KST_BNK_TOT`) or a micro-driver image it
+finds resident in the LC arena (`$E200-$FEFF`, magic `A2DV`, name at +16).
+
+So **a resident driver image _is_ the capability**: a card whose driver
+failed its init is never advertised, and no probe of any kind runs inside a
+syscall. A driver that publishes a mailbox at header + 24 names its own slot
+in mailbox + 0 (this driver and `w5100.drv` do; `nsc.drv` is
+slot-independent). Keep `mailbox + 0` the slot -- the map's per-slot class
+comes from there -- and keep the images' names `cogs` / `w5100` / `nsc`.
+
+`maux_kstat_hw()` is the SDK wrapper; kernels without patch 0039 answer
+`-1/ENOSYS`, which is a caller's cue to fall back to one read-only presence
+probe per slot (what `cogsctl` does).
+
+## The owned asynchronous FIFO service (A2-1384 Phase B)
+
+`sdk/maux/include/cogs.h` (state machine `sdk/maux/common/cogs_async.c`,
+Wozix transport `sdk/maux/common/cogs_port.c`) turns the two FIFOs into one
+owned session:
+
+| call | what it does |
+|---|---|
+| `cogs_aq_open` | takes the exclusive lease (Wozix: an atomic `mkdir` of `/var/run/cogs.lck`); a second owner gets `EBUSY`, no card gets `ENODEV` |
+| `cogs_aq_submit` | writes one request frame and records its deadline and the terminal opcode; never polls |
+| `cogs_aq_poll` | reads at most one pending frame with a zero wait budget: `1` event, `0` nothing yet |
+| `cogs_aq_write` | a raw frame, refused `EBUSY` while a transaction is in flight |
+| `cogs_aq_close` | drops the lease (also on error/exit) |
+
+The events the driver's op 2 already receives are preserved as they arrive:
+`DATA` (`$91`) never ends a transaction (it is the stream), `HTTP_DONE`
+(`$95`) or the awaited reply opcode ends it, `ERROR` (`$93`) fails it and
+carries the card's own code, and an event that belongs to nobody is counted
+(`skipped`) rather than dropped. A deadline produces one `COGS_AQ_TIMEOUT`
+event. Nothing in the service spins: a caller inside `msh`, `httpd` or any
+`select`/`poll` loop returns immediately and comes back.
+
+A killed process leaves `/var/run/cogs.lck` behind; `cogs_port_break_lease()`
+is the operator escape hatch, the same shape as `cogsctl resync` for a stuck
+parser. The port layer is LLVM-MOS only (inline asm with operands for the
+absolute DATA/STATUS accesses), the same constraint `cogsctl` has.
+
+Nothing in this section has been exercised on a card by A2-1384, which was
+HOST-only: the state machine is covered by
+`sdk/maux/common/test/cogs_async_host_test.c` (59 checks) and the record by
+`sdk/maux/common/test/kstat_hw_host_test.c` (29 checks), both driven by
+`scripts/test-cogs-async.py`.
+
 ## `/bin/cogsctl`
 
 `cogsctl [--slot 1..7] VERB [args]`; with no verb, registers, PING and STATUS. The verbs are

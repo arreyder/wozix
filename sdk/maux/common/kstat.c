@@ -199,3 +199,18 @@ int maux_kstat_mask(struct maux_kstat_mask *out)
         return maux_fail(e);
     return 0;
 }
+
+/* A2-1384: boot-discovered hardware capability map (KSTAT_HW = 3). One
+ * call, 16 bytes out; -1/ENOSYS on kernels without patch 0039, which is
+ * the caller's cue to probe the bus itself. */
+int maux_kstat_hw(struct maux_kstat_hw *out)
+{
+    unsigned char p[4], e;
+    p[0] = 3;                       /* KSTAT_HW */
+    p[1] = 0;
+    p[2] = (unsigned char)(unsigned)out;
+    p[3] = (unsigned)out >> 8;
+    if ((e = maux_syscall(SYS_KSTAT, p)) != 0)
+        return maux_fail(e);
+    return 0;
+}

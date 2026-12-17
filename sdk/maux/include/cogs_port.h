@@ -1,0 +1,43 @@
+/* maux SDK: the Wozix transport for the owned async A2CoGS FIFO service
+ * (A2-1384 Phase B). cogs.h is the service; this is the only part that
+ * touches the bus, and the only part that cannot be exercised on the host.
+ *
+ * The port I/O is cogsctl's own proven idiom (apps/maux/cogsctl.c): every
+ * access has a constant address in its instruction -- a read of DATA pops the
+ * card's FIFO, so it must be exactly one bus read -- a round trip is
+ * interrupt-masked, and the first send and the first send after a failure
+ * resynchronize the card's frame parser (CONTROL bit 3 then bit 2, wait for
+ * SYNC). The whole contract is os/maux/direct/drv/cogs-abi.md.
+ *
+ * The lease is an atomic directory: mkdir() is the one whole-operation test
+ * Wozix's ProDOS-backed VFS gives a process, so the first opener creates
+ * COGS_PORT_LEASE and every later opener gets EEXIST -> EBUSY. Released by
+ * cogs_aq_close(). A process that dies with the lease held leaves the
+ * directory behind; cogs_port_break_lease() is the operator/tool escape
+ * hatch, exactly like `cogsctl resync` for a stuck parser. Choose the lease
+ * path in /etc/rc or by passing one to cogs_port_xport(); the default lives
+ * beside the other run-time state (netd's /var/run). */
+#ifndef _MAUX_COGS_PORT_H
+#define _MAUX_COGS_PORT_H
+
+#include <cogs.h>
+
+#define COGS_PORT_LEASE "/var/run/cogs.lck"
+
+struct cogs_port {
+    unsigned char slot;     /* 1..7, the card's slot */
+    unsigned char clean;    /* the parser has been resynchronized this session */
+    const char *lease;      /* the lease directory, or 0 for COGS_PORT_LEASE */
+};
+
+/* Find a card in `slot` (1..7) with the Technical Reference's read-only
+ * presence test. 0, or -1 with errno ENODEV: nothing answers as a CoGS. */
+int cogs_port_bind(struct cogs_port *p, unsigned char slot);
+
+/* Fill `x` with this port's operations. 0, or -1/EINVAL. */
+int cogs_port_xport(struct cogs_aq_xport *x, struct cogs_port *p);
+
+/* Remove a lease left behind by a killed process. 0, or -1/errno. */
+int cogs_port_break_lease(struct cogs_port *p);
+
+#endif

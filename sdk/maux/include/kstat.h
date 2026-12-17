@@ -34,7 +34,9 @@ struct maux_ttygeo {
     unsigned char extra;
 };
 
-/* SYS_KSTAT op 0: measured system-wide kernel counters (50 bytes). */
+/* SYS_KSTAT op 0: measured system-wide kernel counters (50 bytes).
+ * (op 2 is the live-PID mask and op 3 the hardware capability map, both
+ * defined at the end of this header.) */
 struct maux_kstat_sys {
     unsigned long ticks;        /* 60 Hz total serviced ticks */
     unsigned long idle_ticks;   /* ticks with K_CURPID == K_IDLE_PID */
@@ -102,5 +104,60 @@ int maux_kstat_mask(struct maux_kstat_mask *out);
 #define maux_kstat_live(m, slot) \
     ((slot) < MAUX_PCB_MAX && \
      ((((m)->bits[(slot) >> 3] >> ((slot) & 7)) & 1) != 0))
+
+/* ---- SYS_KSTAT op 3: boot-discovered hardware capability map (A2-1384) ----
+ *
+ * One call answers "which coprocessors and expansion capabilities does this
+ * machine have, and in which slots", so a tool picks a native 65C02 path or
+ * falls back to a clean ENODEV instead of probing the bus itself. The record
+ * is what the kernel can PROVE, not what any card claims:
+ *
+ *   caps      MAUX_CAP_* bits, from live kernel cells and the /lib/drv
+ *             micro-driver arena scan (a resident cogs/w5100/nsc image)
+ *   banks     probed RamWorks aux banks (maux_kstat_sys.banks_total)
+ *   timer     60 Hz timer source (struct maux_tickinfo.mode)
+ *   drivers   micro-driver images found in the LC arena
+ *   slots[8]  slot class, indexed by slot number. Only a driver that
+ *             publishes a mailbox (header+24 -> mailbox[0] = its slot)
+ *             can name its slot; the rest stay MAUX_HW_SLOT_NONE.
+ *
+ * op 3 requires kernel patch 0039; kernels without it return -1/ENOSYS,
+ * which is the caller's cue to fall back to a single pass of direct
+ * read-only presence probes. */
+#define MAUX_CAP_SERIAL   0x01      /* a Super Serial Card answers */
+#define MAUX_CAP_MB       0x02      /* Mockingboard VIA is the tick source */
+#define MAUX_CAP_RAMWORKS 0x04      /* >= 16 probed aux banks (1 MB+) */
+#define MAUX_CAP_COGS     0x08      /* /lib/drv/cogs.drv is resident */
+#define MAUX_CAP_W5100    0x10      /* /lib/drv/w5100.drv is resident */
+#define MAUX_CAP_NSC      0x20      /* /lib/drv/nsc.drv is resident */
+#define MAUX_CAP_RESERVED 0x40
+#define MAUX_CAP_RESERVED2 0x80
+
+#define MAUX_HW_SLOTS     8
+#define MAUX_HW_SLOT_NONE  0
+#define MAUX_HW_SLOT_COGS  1
+#define MAUX_HW_SLOT_W5100 2
+#define MAUX_HW_SLOT_NSC   3
+#define MAUX_HW_VER        1
+
+struct maux_kstat_hw {
+    unsigned char ver;                  /* MAUX_HW_VER */
+    unsigned char caps;                 /* MAUX_CAP_* */
+    unsigned char caps_hi;              /* reserved, 0 */
+    unsigned char banks;                /* probed aux banks */
+    unsigned char timer_mode;           /* tickinfo mode */
+    unsigned char drivers;              /* resident micro-driver count */
+    unsigned char reserved[2];          /* 0 */
+    unsigned char slots[MAUX_HW_SLOTS]; /* slot class by slot number */
+};
+
+int maux_kstat_hw(struct maux_kstat_hw *out);
+
+/* Decoders (sdk/maux/common/hwcap.c, pure C: no syscall, host-testable in
+ * kstat_hw_host_test.c). Each is a separate library member so a tool that
+ * asks one question does not pull in the other two. */
+int maux_hw_has(const struct maux_kstat_hw *hw, unsigned cap);
+int maux_hw_slot_of(const struct maux_kstat_hw *hw, unsigned cls);
+const char *maux_hw_slot_name(unsigned cls);
 
 #endif
