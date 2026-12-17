@@ -15,10 +15,12 @@
  * `status` exits 0 (running) or 3 (stopped), the LSB/BSD convention.
  */
 
-#include "cli_help.h"
+/* A2-1569: the feature-test macro must precede every system header; the
+ * help header includes <string.h>, so it cannot come first. */
 #if !defined(__MOS__) && !defined(__llvm_mos__)
 #define _GNU_SOURCE
 #endif
+#include "cli_help.h"
 #include <errno.h>
 #include <fcntl.h>
 #ifdef SERVICE_HOST

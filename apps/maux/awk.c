@@ -20,12 +20,14 @@
  * user-defined functions; no getline; records/printf pieces are limited to
  * 511 bytes; at most 64 fields per record. */
 
-#include "cli_help.h"
+/* A2-1569: _GNU_SOURCE must precede every system header (the help header
+ * includes <string.h>). */
 #if !defined(__mos__) && !defined(__CC65__)
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
 #endif
+#include "cli_help.h"
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>

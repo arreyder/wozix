@@ -2,7 +2,6 @@
  * kernel PTY slave (A2-1383: isatty()==1, raw/canonical discipline,
  * kernel ^C/^D); the host mock-X11 build keeps its pipe child. */
 
-#include "cli_help.h"
 #ifdef A2XTERM_HOST
 #define _GNU_SOURCE
 #include "../../scripts/a2xterm-host/shim.h"
@@ -11,6 +10,9 @@
 #include <maux.h>
 #include <net.h>
 #endif
+/* A2-1569: _GNU_SOURCE must precede every system header (the help header
+ * includes <string.h>). */
+#include "cli_help.h"
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>

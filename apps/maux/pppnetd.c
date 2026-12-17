@@ -32,10 +32,12 @@
  * build's NETD_STATE_DIRS override.
  */
 
-#include "cli_help.h"
+/* A2-1569: the feature-test macro must precede every system header (the
+ * help header includes <string.h>). */
 #ifdef PPPNETD_HOST_SIM
 #define _POSIX_C_SOURCE 200809L
 #endif
+#include "cli_help.h"
 #include <errno.h>
 #include <fcntl.h>
 #ifndef PPPNETD_HOST_SIM

@@ -28,11 +28,13 @@
  * mismatch, corrupt index), 2 usage error.
  */
 
-#include "cli_help.h"
+/* A2-1569: the POSIX feature macros must precede every system header (the
+ * help header includes <string.h>). */
 #ifndef __mos__
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE 1
 #endif
+#include "cli_help.h"
 #include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
