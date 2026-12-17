@@ -95,5 +95,11 @@ out=$(run_caller_check "" "$TMP/bin-empty" 2>&1); rc=$?
 out=$(bash -n scripts/build-direct-workstation-image.sh 2>&1); rc=$?
 note $rc "build-direct-workstation-image.sh bash -n"
 
+echo "== A2-1442: a2zp-advisor a2prof ranked-JSON bridge =="
+out=$(python3 scripts/a2zp-advisor.py --self-test 2>&1); rc=$?
+{ [ $rc -eq 0 ] && case "$out" in *"SELF-TEST PASS"*) true;; *) false;; esac; }; note $? "a2zp-advisor --self-test: a2prof dynamic attribution + legacy formats (rc=$rc)"
+out=$(python3 scripts/test_a2zp_advisor.py 2>&1); rc=$?
+{ [ $rc -eq 0 ] && case "$out" in *"OK"*) true;; *) false;; esac; }; note $? "test_a2zp_advisor.py unit suite incl. a2prof CLI bridge (rc=$rc)"
+
 echo "harness-failfast-host: PASS=$PASS FAIL=$FAIL elapsed=${START:+}$(ms)ms"
 [ "$FAIL" = 0 ] && [ "$PASS" -ge 10 ]

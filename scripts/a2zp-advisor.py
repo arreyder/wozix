@@ -14,7 +14,9 @@ Inputs (any mix, auto-detected by suffix):
   *_Output.txt    Merlin32 listing (symbol table + asm text).
   *.lst           listing text (ca65/Merlin style asm lines).
   *.json          a2emu65 --profile JSON ({"cycles":N,"samples":[...]})
-                  or a2prof-style folded text cycles per `region:$PC`.
+                  or a2prof ranked JSON ({"functions":[{name,flat_cycles,
+                  flat_insns}]}, A2-1442: attributed per-instruction from
+                  the enclosing code symbol) or folded text `region:$PC`.
   *.txt           folded profile text lines carrying `region:$ADDR` and a
                   cycle count (also auto-read when given with --profile).
 
@@ -303,8 +305,21 @@ def scan_listing(texts, symbols, refs):
 
 def parse_profile(path):
     """Returns {pc: cycles} from a2emu65 JSON or folded text."""
+    cycles_by_pc, _funcs = parse_profile_full(path)
+    return cycles_by_pc
+
+
+def parse_profile_full(path):
+    """Returns ({pc: cycles}, {function: (flat_cycles, flat_insns)}).
+
+    Accepts a2emu65 JSON ({"samples":[{location,cycles}]}), folded
+    `region:$PC cycles` text, and a2prof ranked JSON (the -json Summary:
+    functions[{name,flat_cycles,flat_insns}] sorted hottest-first).
+    a2prof carries no per-PC cycles, so its per-function flat averages
+    are returned separately for attribution in analyze() (A2-1442)."""
     text = path.read_text(encoding="utf-8", errors="replace")
     cycles_by_pc = {}
+    funcs = {}
     stripped = text.lstrip()
     if stripped.startswith("{"):
         data = json.loads(text)
@@ -313,7 +328,14 @@ def parse_profile(path):
             if m:
                 pc = int(m.group(2), 16)
                 cycles_by_pc[pc] = cycles_by_pc.get(pc, 0) + int(sample.get("cycles", 0))
-        return cycles_by_pc
+        for fn in data.get("functions", []) or []:
+            name = fn.get("name")
+            if not name or "flat_cycles" not in fn:
+                continue
+            flat, insns = int(fn.get("flat_cycles", 0)), int(fn.get("flat_insns", 0))
+            old = funcs.get(name, (0, 0))
+            funcs[name] = (old[0] + flat, old[1] + insns)
+        return cycles_by_pc, funcs
     for line in text.splitlines():
         m = PROFILE_LOC_RE.search(line)
         if not m:
@@ -323,7 +345,16 @@ def parse_profile(path):
             continue
         pc = int(m.group(2), 16)
         cycles_by_pc[pc] = cycles_by_pc.get(pc, 0) + int(ints[-1])
-    return cycles_by_pc
+    return cycles_by_pc, funcs
+
+
+def enclosing_function(pc, code_index):
+    """code_index: sorted [(addr, name)] of code symbols; the function
+    owning pc is the nearest code symbol at or below it."""
+    import bisect
+    addrs = [a for a, _ in code_index]
+    i = bisect.bisect_right(addrs, pc) - 1
+    return code_index[i][1] if i >= 0 else None
 
 
 def subtract(ranges, lo, hi):
@@ -375,7 +406,25 @@ def in_ranges(addr, ranges):
     return any(lo <= addr < hi for lo, hi, *_ in ranges)
 
 
-def analyze(symbols, refs, cycles_by_pc, target):
+def analyze(symbols, refs, cycles_by_pc, target, func_cycles=None):
+    # A2-1442: a2prof ranked JSON has no per-PC cycles; attribute a ref
+    # with no PC sample the enclosing function's flat per-instruction
+    # average (flat_cycles/flat_insns), so hot-function refs rank dynamic
+    # instead of reading 0. Per-PC samples always win when present.
+    code_index = sorted((s.addr, s.name) for s in symbols.values()
+                        if s.kind == "code")
+    func_cycles = func_cycles or {}
+
+    def ref_cycles(pc):
+        c = cycles_by_pc.get(pc, 0)
+        if c:
+            return c
+        if func_cycles and code_index:
+            fn = enclosing_function(pc, code_index)
+            flat, insns = func_cycles.get(fn or "", (0, 0))
+            if insns:
+                return flat // insns
+        return 0
     infer_sizes(symbols)
     holes, total_free, largest_hole = zp_layout(symbols, target)
     cfg = ZP_MAP[target]
@@ -420,7 +469,7 @@ def analyze(symbols, refs, cycles_by_pc, target):
         if in_ranges(sym.addr, cfg["reserved"]):
             reasons.append("reserved_zp")
         static_saved = len(abs_refs)
-        dynamic_saved = sum(cycles_by_pc.get(r.addr, 0) for r in abs_refs)
+        dynamic_saved = sum(ref_cycles(r.addr) for r in abs_refs)
         zp_bytes = max(1, sym.size)
         candidate = {
             "name": name,
@@ -475,6 +524,7 @@ def load_artifacts(paths, llvm_dir):
     symbols = {}
     refs = {}
     cycles_by_pc = {}
+    func_cycles = {}
     listings = []
     objdump_texts = []
     for path in paths:
@@ -487,7 +537,11 @@ def load_artifacts(paths, llvm_dir):
         elif suffix == ".lbl":
             parse_lbl(path, symbols)
         elif suffix == ".json":
-            cycles_by_pc.update(parse_profile(path))
+            pcs, funcs = parse_profile_full(path)
+            cycles_by_pc.update(pcs)
+            for n, (f, i) in funcs.items():
+                old = func_cycles.get(n, (0, 0))
+                func_cycles[n] = (old[0] + f, old[1] + i)
         elif name.endswith("_Output.txt") or suffix == ".lst":
             listings.extend(parse_merlin(path, symbols))
             raw = path.read_text(encoding="utf-8", errors="replace")
@@ -507,15 +561,64 @@ def load_artifacts(paths, llvm_dir):
     for text in objdump_texts:
         parse_objdump_text(text, symbols, refs)
     scan_listing(listings, symbols, refs)
-    return symbols, refs, cycles_by_pc
+    return symbols, refs, cycles_by_pc, func_cycles
+
+
+def self_test():
+    """Synthetic controls (A2-1442): an a2prof ranked-JSON fixture must
+    attribute non-zero dynamic cycles to a data symbol referenced from
+    the known-hot function, per-PC a2emu65/folded inputs must keep
+    working and win over the function average when both are present."""
+    import tempfile
+    ok = True
+    def check(label, cond):
+        nonlocal ok
+        print("  self-test %s: %s" % (label, "PASS" if cond else "FAIL"))
+        ok = ok and cond
+    symbols = {"hot_loop": Symbol("hot_loop", 0x4000, 16, "code"),
+               "cur": Symbol("cur", 0x4500, 2, "data")}
+    refs = {"cur": [Ref(0x4002, absolute=True)]}
+    with tempfile.TemporaryDirectory(prefix="a2zp-selftest-") as td:
+        td = Path(td)
+        (td / "ranked.json").write_text(json.dumps({
+            "cpu_model": "65C02", "cycles": 10000, "instructions": 1000,
+            "functions": [
+                {"name": "hot_loop", "flat_cycles": 10000,
+                 "cum_cycles": 10000, "flat_insns": 1000, "calls": 3},
+                {"name": "cold_fn", "flat_cycles": 50,
+                 "cum_cycles": 50, "flat_insns": 50, "calls": 1}]}))
+        pcs, funcs = parse_profile_full(td / "ranked.json")
+        check("a2prof ranked JSON parsed (no PCs, funcs present)",
+              pcs == {} and funcs.get("hot_loop") == (10000, 1000))
+        res = analyze(symbols, refs, pcs, "llvm", func_cycles=funcs)
+        cand = {c["name"]: c for c in res["candidates"]}
+        check("a2prof dynamic attribution non-zero (hot_loop ref -> 10)",
+              cand.get("cur", {}).get("dynamic_cycles_saved") == 10)
+        (td / "emu.json").write_text(json.dumps(
+            {"cycles": 77, "samples": [
+                {"location": "main:$4002", "cycles": 77}]}))
+        pcs2, _ = parse_profile_full(td / "emu.json")
+        res2 = analyze(symbols, refs, pcs2, "llvm", func_cycles=funcs)
+        cand2 = {c["name"]: c for c in res2["candidates"]}
+        check("a2emu65 per-PC cycles still win over function average",
+              pcs2.get(0x4002) == 77
+              and cand2.get("cur", {}).get("dynamic_cycles_saved") == 77)
+        (td / "folded.txt").write_text("k:$4002 55\n")
+        pcs3 = parse_profile(td / "folded.txt")
+        check("folded region:$PC input unchanged", pcs3.get(0x4002) == 55)
+    print("a2zp-advisor: SELF-TEST %s" % ("PASS" if ok else "FAIL"))
+    return 0 if ok else 1
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("artifacts", nargs="+", type=Path,
+    ap.add_argument("artifacts", nargs="*", type=Path,
                     help=".elf/.map/.lbl/*_Output.txt/.lst artifacts, profile .json/.txt")
+    ap.add_argument("--self-test", action="store_true",
+                    help="run the synthetic a2prof-bridge controls and exit")
     ap.add_argument("--profile", type=Path,
-                    help="cycle profile (.json or folded 'region:$PC cycles' text; "
+                    help="cycle profile (a2emu65 .json, a2prof ranked .json, "
+                         "or folded 'region:$PC cycles' text; "
                          "watched-sim labels: k=main-ZP/non-ALTZP, v=bank 59, "
                          "u=ALTZP userland/Bank-58)")
     ap.add_argument("--target", choices=sorted(ZP_MAP), default="llvm")
@@ -524,12 +627,22 @@ def main(argv=None):
     ap.add_argument("--json-out", type=Path, help="also write JSON to this file")
     ap.add_argument("--llvm-dir", type=Path, default=DEFAULT_LLVM)
     args = ap.parse_args(argv)
+    if args.self_test:
+        return self_test()
+    if not args.artifacts:
+        ap.error("at least one artifact is required (or --self-test)")
     try:
-        symbols, refs, cycles_by_pc = load_artifacts(args.artifacts, args.llvm_dir)
+        symbols, refs, cycles_by_pc, func_cycles = load_artifacts(
+            args.artifacts, args.llvm_dir)
         if args.profile:
-            for pc, c in parse_profile(args.profile).items():
+            pcs, funcs = parse_profile_full(args.profile)
+            for pc, c in pcs.items():
                 cycles_by_pc[pc] = cycles_by_pc.get(pc, 0) + c
-        result = analyze(symbols, refs, cycles_by_pc, args.target)
+            for n, (f, i) in funcs.items():
+                old = func_cycles.get(n, (0, 0))
+                func_cycles[n] = (old[0] + f, old[1] + i)
+        result = analyze(symbols, refs, cycles_by_pc, args.target,
+                         func_cycles=func_cycles)
     except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
         ap.exit(1, f"a2zp-advisor: {exc}\n")
     payload = json.dumps(result, sort_keys=True, indent=1) + "\n"
