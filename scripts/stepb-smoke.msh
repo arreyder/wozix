@@ -1,0 +1,18 @@
+# A2-1429: unified Step B caller self-smoke.  Each command must run to
+# completion on the guest; the card paths are expected to report the
+# graceful ENODEV/fallback outcome on a card-less MAME profile.
+echo START > /root/a1429-start
+rand -n 8 > /root/a1429-a1
+echo R1=$? > /root/a1429-s
+sha256sum /bin/rand > /root/a1429-a2
+echo R2=$? >> /root/a1429-s
+timesync --cogs > /root/a1429-a3 2>&1
+echo R3=$? >> /root/a1429-s
+host localhost > /root/a1429-a4
+echo R4=$? >> /root/a1429-s
+cogsctl > /root/a1429-a5 2>&1
+echo R5=$? >> /root/a1429-s
+cat /root/a1429-s
+wc -c /root/a1429-a1 /root/a1429-a2 /root/a1429-a3 /root/a1429-a4 /root/a1429-a5
+sync
+shutdown

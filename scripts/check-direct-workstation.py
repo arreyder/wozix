@@ -277,8 +277,8 @@ check(m and int(m[1]) - int(m[2]) == int(m[3]) == zfree,
 # A2-1328 stages spflash onto the shared TOOLS list (199 + 1 = 200);
 # A2-1366 folds A2-1362's cogsbench into CLASSIC (200 + 1 = 201);
 # A2-1390 folds cogsfetch into CLASSIC (201 + 1 = 202, this line was not
-# updated then); A2-1413 adds /bin/rand (202 + 1 = 203).
-check('203' in [l.strip() for l in sc], '203 programs in /bin (lab tools incl. nfscp, spflash, cogsbench, cogsfetch and rand, ed replacing the release ed, plus release tools, the QoL pack, the boot chime, A2-1153 prodoscp/fatcp, A2-1156 nfscp and halt/reboot links)', sc)
+# updated then); A2-1413 adds /bin/rand (202 + 1 = 203); A2-1429 adds sha256sum (203 + 1 = 204).
+check('204' in [l.strip() for l in sc], '204 programs in /bin (lab tools incl. nfscp, spflash, cogsbench, cogsfetch and rand, ed replacing the release ed, plus release tools, the QoL pack, the boot chime, A2-1153 prodoscp/fatcp, A2-1156 nfscp and halt/reboot links)', sc)
 # A2-894: halt and reboot are hard links to shutdown and bye (one inode, two
 # names each), which is what makes /bin 170 rather than 168.
 rows = {}

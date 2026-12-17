@@ -498,6 +498,12 @@ $(COGS_LC_OBJS) &: sdk/maux/common/cogs_async.c sdk/maux/common/cogs_port.c sdk/
 	for c in cogs_async cogs_port cogs_open; do \
 	  $(LLVM)/mos-common-clang $(MAUX_LLVM_CFLAGS) -Oz -DCOGS_LC -ffunction-sections -fdata-sections -c -o $(MAUX_SDK)/lc/$$c.o sdk/maux/common/$$c.c || exit 1; done
 
+# A2-1429: the workstation image's /bin/sha256sum is the sbase port (with the
+# CoGS HASH offer); expose it under the maux-llvm name the image tool list uses.
+$(BIN)/maux-llvm/sha256sum.bin: $(BIN)/ports/sha256sum.bin
+	@mkdir -p $(@D)
+	cp $< $@
+
 $(BIN)/maux-llvm/httpget.bin: apps/maux/httpget.c apps/maux/cogsfetch_core.h $(MAUX_APP_HDRS) $(MAUX_NETD_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0-lc.o $(COGS_LC_OBJS) sdk/maux/llvm-mos/link-lc.ld $(MAUX_LLVM) scripts/lc-build-id.py
 	@mkdir -p $(@D)
 	bid=$$($(MAUX_LC_BID) --flags "MAUX_LC=1 -mcpu=mos65c02 -Oz -DHTTPGET_USE_LC"); \

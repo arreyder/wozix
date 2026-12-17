@@ -144,25 +144,43 @@ def check_wiring():
 
 def main():
     with tempfile.TemporaryDirectory() as tmp:
+        # Append-style needles (A2-1424 feedback): one per line so a parallel
+        # branch adding a caller never conflicts on a fixed tuple.
+        needles = []
+        needles.append("resolve:")
+        needles.append("resolve-once:")
+        needles.append("random:")
+        needles.append("time:")
+        needles.append("hash:")
+        needles.append("sha256:")
+        needles.append("txn:")
+        needles.append("absent")
+        needles.append("busy")
         build_run(tmp, "cogs_callers_host_test",
                   [os.path.join(COMMON, "cogs_async.c"),
                    os.path.join(TESTDIR, "cogs_callers_host_test.c")],
-                  ("resolve:", "resolve-once:", "random:", "time:", "hash:", "sha256:",
-                   "txn:", "absent", "busy"))
+                  needles)
+        needles = []
+        needles.append("sw: fill")
+        needles.append("sw: consecutive")
         build_run(tmp, "random_host_test",
                   [os.path.join(COMMON, "random.c"),
                    os.path.join(TESTDIR, "random_host_test.c")],
-                  ("sw: fill", "sw: consecutive"))
+                  needles)
         # End-to-end resolve.c fall-through (A2-1424): the shipped resolver
         # under a fake ksock/CoGS/gateway, so literal -> hosts -> CoGS -> UDP
         # -> gateway is exercised as one pipeline.  Paths point at the
         # per-run temp dir the fixture creates.
         rdir = os.path.join(tmp, "resolv")
         os.makedirs(rdir)
+        needles = []
+        needles.append("resolve:")
+        needles.append("falls through")
+        needles.append("gateway:")
         build_run(tmp, "resolve_fallback_host_test",
                   [os.path.join(COMMON, "resolve.c"),
                    os.path.join(TESTDIR, "resolve_fallback_host_test.c")],
-                  ("resolve:", "falls through", "gateway:"),
+                  needles,
                   extra=("-D_POSIX_C_SOURCE=200809L",
                          '-DMAUX_RESOLVE_HOSTS_PATH="%s/hosts"' % rdir,
                          '-DMAUX_RESOLVE_CONF_PATH="%s/resolv.conf"' % rdir,
