@@ -232,11 +232,11 @@ int main(void)
         hw.slots[4] = MAUX_HW_SLOT_COGS;
         hw.slots[5] = MAUX_HW_SLOT_W5100;
         top_fmt_slots(row, sizeof row, &hw);
-        check(strcmp(row, "Slots: 1:nsc 4:cogs 5:w5100") == 0,
-              "fmt slots: classes by slot number");
+        check(strcmp(row, "Slots: 1:NSClock 4:A2CoGS 5:W5100") == 0,
+              "fmt slots: clean-room names by slot number (A2-1477)");
         hw.slots[3] = 9;            /* a class this SDK does not know */
         top_fmt_slots(row, sizeof row, &hw);
-        check(strcmp(row, "Slots: 1:nsc 3:c09 4:cogs 5:w5100") == 0,
+        check(strcmp(row, "Slots: 1:NSClock 3:c09 4:A2CoGS 5:W5100") == 0,
               "fmt slots: an unknown class is shown as hex, not guessed");
         memset(&hw, 0, sizeof hw);
         top_fmt_slots(row, sizeof row, &hw);

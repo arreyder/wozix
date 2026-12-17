@@ -16,6 +16,10 @@
  * heap KB and open sockets are mandatory; temperature (0.1 C), 5 V rail mV
  * and uptime seconds arrive as the firmware's reply grew 9 -> 11 -> 17 bytes,
  * so a short reply shows fewer fields instead of a wrong number.
+ *
+ * A2-1477: the Slots: row names the published classes with the compact
+ * clean-room names from apps/maux/slot_sig.h (SLOT_SIG_HW_*), so the panel
+ * and lsslot agree on what a card is called.
  */
 #ifndef MAUX_TOP_CORE_H
 #define MAUX_TOP_CORE_H
@@ -25,6 +29,8 @@
 
 #include <cogs.h>
 #include <kstat.h>
+
+#include "slot_sig.h"
 
 /* The CoGS STATUS transaction (cogsctl_core.h's COGS_OP_STATUS, repeated
  * here so top does not link the whole tool core for one byte). */
@@ -196,8 +202,20 @@ static inline unsigned top_fmt_hw(char *buf, unsigned cap,
                               (unsigned)hw->ver, caps, (unsigned)hw->drivers);
 }
 
-/* `Slots: 1:nsc 4:cogs 5:w5100`, or `Slots: (none published)` when no
- * resident driver named its slot. */
+/* The compact clean-room name for a published slot class, or NULL when the
+ * class is not in the table (the caller then prints c%02x). A2-1477. */
+static inline const char *top_slot_class_name(unsigned cls)
+{
+    switch (cls) {
+    case MAUX_HW_SLOT_COGS:  return SLOT_SIG_HW_COGS;
+    case MAUX_HW_SLOT_W5100: return SLOT_SIG_HW_W5100;
+    case MAUX_HW_SLOT_NSC:   return SLOT_SIG_HW_NSC;
+    default:                 return 0;
+    }
+}
+
+/* `Slots: 1:NSClock 4:A2CoGS 5:W5100`, or `Slots: (none published)` when no
+ * resident driver named its slot.  The names are slot_sig.h's compact ones. */
 static inline unsigned top_fmt_slots(char *buf, unsigned cap,
                                      const struct maux_kstat_hw *hw)
 {
@@ -212,8 +230,8 @@ static inline unsigned top_fmt_slots(char *buf, unsigned cap,
 
             if (cls == MAUX_HW_SLOT_NONE)
                 continue;
-            name = maux_hw_slot_name(cls);
-            if (name[0] == '-' && name[1] == '\0')
+            name = top_slot_class_name(cls);
+            if (!name)
                 snprintf(t, sizeof t, " %d:c%02x", i, cls);
             else
                 snprintf(t, sizeof t, " %d:%s", i, name);

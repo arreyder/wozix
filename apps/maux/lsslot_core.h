@@ -1,50 +1,48 @@
-/* lsslot_core.h -- pure C slot-ROM signature decoding (A2-648).
+/* lsslot_core.h -- pure C slot-ROM signature decoding (A2-648, A2-1477).
  *
  * Faithful to apps/ramworks/hwprobe.s's documented scan (the same values the
  * commissioning runbook describes), which reads only side-effect-free offsets
  * first and touches $Cn01/$Cn03 only for the Disk II/SmartPort pattern.
- * Host-testable: the decision table is a pure function of the four bytes. */
+ * Host-testable: the decision table is a pure function of the four bytes.
+ *
+ * A2-1477: the class table and the card names live in slot_sig.h, shared with
+ * the top -c Slots: row; this header keeps the bus probes whose access is
+ * injected (W5100, 6522 VIA) and the A2Pico2 page recognizer (which needs the
+ * CRC below).  The LSS_* names are aliases so existing callers and tests keep
+ * working. */
 #ifndef LSSLOT_CORE_H
 #define LSSLOT_CORE_H
 
 #include <stdint.h>
 
-#define LSS_NONE      0
-#define LSS_SMARTPORT 1
-#define LSS_DISKII    2
-#define LSS_PRODOSBLK 3
-#define LSS_SSC       4
-#define LSS_MOUSE     5
-#define LSS_PRINTER   6
-#define LSS_PASCAL    7
+#include "slot_sig.h"
+
+#define LSS_NONE      SLOT_SIG_NONE
+#define LSS_SMARTPORT SLOT_SIG_SMARTPORT
+#define LSS_DISKII    SLOT_SIG_DISKII
+#define LSS_PRODOSBLK SLOT_SIG_PRODOSBLK
+#define LSS_SSC       SLOT_SIG_SSC
+#define LSS_MOUSE     SLOT_SIG_MOUSE
+#define LSS_PRINTER   SLOT_SIG_PRINTER
+#define LSS_PASCAL    SLOT_SIG_PASCAL
+#define LSS_A2PICO    SLOT_SIG_A2PICO
+#define LSS_COGS      SLOT_SIG_COGS
+#define LSS_W5100     SLOT_SIG_W5100
+#define LSS_MB        SLOT_SIG_MB
+#define LSS_NSC       SLOT_SIG_NSC
 
 static inline const char *lss_name(unsigned type)
 {
-    switch (type) {
-    case LSS_SMARTPORT: return "SmartPort";
-    case LSS_DISKII:    return "Disk II";
-    case LSS_PRODOSBLK: return "ProDOS block";
-    case LSS_SSC:       return "Super Serial Card";
-    case LSS_MOUSE:     return "mouse";
-    case LSS_PRINTER:   return "printer";
-    case LSS_PASCAL:    return "Pascal firmware";
-    default:            return "none";
-    }
+    return slot_sig_name(type);
 }
 
 /* Classify one slot from its ROM bytes. b01/b03 are used only after the
- * side-effect-free pattern matched (see hwprobe.s's ordering note). */
+ * side-effect-free pattern matched (see hwprobe.s's ordering note).  A2-1477:
+ * the table (Tech Note #8 firmware IDs, ProDOS block family) is
+ * slot_sig_classify, shared with top -c. */
 static inline unsigned lss_classify(uint8_t b01, uint8_t b03, uint8_t b05, uint8_t b07, uint8_t b0b, uint8_t b0c)
 {
-    if (b05 == 0x38 && b07 == 0x18 && b0b == 0x01) {
-        if (b0c == 0x31) return LSS_SSC;
-        if (b0c == 0x20) return LSS_MOUSE;
-        if (b0c == 0x10 || b0c == 0x11) return LSS_PRINTER;
-        return LSS_PASCAL;
-    }
-    if (b05 == 0x03 && (b07 == 0x00 || b07 == 0x3C) && b03 == 0x00 && b01 == 0x20)
-        return (b07 == 0x00) ? LSS_SMARTPORT : LSS_DISKII;
-    return LSS_NONE;
+    return slot_sig_classify(b01, b03, b05, b07, b0b, b0c);
 }
 
 /* ---- A2-934: the A2Pico softSP and the Uthernet II -------------------------
@@ -56,20 +54,7 @@ static inline unsigned lss_classify(uint8_t b01, uint8_t b03, uint8_t b05, uint8
  * lsslot -v reads that page for its CRC anyway. */
 static inline int lss_softsp(const volatile unsigned char *page)
 {
-    static const char tag[] = "SoftSP";
-    unsigned i, k = 0;
-
-    for (i = 8; i < 256; i++) {
-        unsigned char c = page[i];
-
-        if (c == (unsigned char)tag[k]) {
-            if (++k == 6)
-                return 1;
-        } else {
-            k = (c == (unsigned char)tag[0]) ? 1 : 0;
-        }
-    }
-    return 0;
+    return slot_sig_softsp(page);
 }
 
 /* The Uthernet II is a WIZnet W5100 behind four registers in the slot's device-select page,
@@ -214,6 +199,43 @@ static inline unsigned lss_crc_update(unsigned crc, const volatile unsigned char
 static inline unsigned lss_crc16(const volatile unsigned char *p, int n)
 {
     return lss_crc_update(0xFFFFu, p, n);
+}
+
+/* ---- A2-1373/A2-1477: the A2Pico2 SmartPort ROM ----------------------------
+ *
+ * The bench A2Pico2 (A2retroNET-Link firmware) is a SmartPort card whose ROM
+ * page is not the softSP layout. Its page's CRC-16/CCITT-FALSE is $B67E (the
+ * same CRC `lsslot -v` prints), and a page carrying an "A2Pico" or "A2retro"
+ * ASCII tag is accepted as well (the open firmware's own banner strings).
+ * Pure: the page is the only input, and every read is a plain read of the
+ * card's own $Cn00-$CnFF ROM. */
+#define LSS_A2PICO2_CRC 0xB67Eu
+
+__attribute__((noinline, used))
+static int lss_a2pico2(const volatile unsigned char *page)
+{
+    static const char *const tags[] = { "A2Pico", "A2retro" };
+    unsigned k;
+
+    if (lss_crc16(page, 256) == LSS_A2PICO2_CRC)
+        return 1;
+    for (k = 0; k < sizeof tags / sizeof tags[0]; k++) {
+        const char *tag = tags[k];
+        unsigned len = 0, i;
+
+        while (tag[len])
+            len++;
+        for (i = 0; i + len <= 256; i++) {
+            unsigned j;
+
+            for (j = 0; j < len; j++)
+                if (page[i + j] != (unsigned char)tag[j])
+                    break;
+            if (j == len)
+                return 1;
+        }
+    }
+    return 0;
 }
 
 /* The named //e softswitches in the $C011-$C01F status page, in address

@@ -100,7 +100,7 @@ def main():
     check(rc == 0, "present: top -c -n 1 exits 0")
     for want in (
         "HW   : v1 caps serial,mb,ramworks,cogs,w5100,nsc | drivers 3",
-        "Slots: 4:cogs 5:w5100 7:nsc",
+        "Slots: 4:A2CoGS 5:W5100 7:NSClock",
         "Mem  : RamWorks 48 banks | proc 28/40 (10 free, 2 cache) | pool 5/8 free",
         "Timer: MB VIA (Mockingboard) (60 Hz)",
         "Net  : ssc yes | w5100 yes @5 | link inactive",

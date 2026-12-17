@@ -30,6 +30,12 @@
  * touched. Slots whose ROM matched, one the W5100 probe claimed, and slot 3 with its
  * internal 80-column ROM are never poked (lss_wants_via).
  *
+ * A2-1477: the class table and names come from the shared clean-room registry
+ * (slot_sig.h).  The same scan names the A2CoGS (ID $A2 at +5, VERSION +6, STATUS +1,
+ * DATA never read) and the A2Pico2 (CRC $B67E or an A2Pico/A2retro tag), and -v adds
+ * the No-Slot Clock (DS1216E) read through the documented pattern, printed only when a
+ * chip answers.
+ *
  * 0 kernel bytes: a userland probe of documented soft switches. */
 #include <string.h>
 
@@ -68,6 +74,67 @@ static void hex16(int fd, unsigned v)
 {
     tf_hex8u(fd, (v >> 8) & 0xFFu);
     tf_hex8u(fd, v & 0xFFu);
+}
+
+static void dec2(int fd, unsigned v)
+{
+    tf_putc(fd, (char)('0' + (v / 10u) % 10u));
+    tf_putc(fd, (char)('0' + v % 10u));
+}
+
+/* A2-1477 (A2-1373): the A2CoGS registers. Every read has a constant address in its
+ * instruction: DATA (+0) pops the card's FIFO, so it is never read, and an indexed or
+ * computed access could touch it on a page-cross dummy read. php/plp keep the flags. */
+#define COGS_R(h) case 0x##h: __asm__ volatile("php\n\tlda $C0" #h "\n\tplp" : "=a"(v) :: "memory"); break;
+#define COGS_SLOT(x) COGS_R(x##1) COGS_R(x##5) COGS_R(x##6)
+
+static unsigned char cogs_rd(unsigned char slot, unsigned char reg)
+{
+    unsigned char v = 0;
+
+    switch ((unsigned char)(0x80 + (slot << 4) + reg)) {
+    COGS_SLOT(9) COGS_SLOT(A) COGS_SLOT(B) COGS_SLOT(C)
+    COGS_SLOT(D) COGS_SLOT(E) COGS_SLOT(F)
+    }
+    return v;
+}
+
+/* cogs.drv's presence test: eight samples of ID/VERSION/STATUS, reads +1/+5/+6 only.
+ * The decision itself is slot_sig_cogs_samples (slot_sig.h), host-tested. */
+static int cogs_present(unsigned char slot, unsigned char *id0,
+                        unsigned char *ver0, unsigned char *sta0)
+{
+    unsigned char id[8], ver[8], sta[8];
+    int i;
+
+    for (i = 0; i < 8; i++) {
+        id[i] = cogs_rd(slot, SLOT_SIG_COGS_OFF_ID);
+        ver[i] = cogs_rd(slot, SLOT_SIG_COGS_OFF_VER);
+        sta[i] = cogs_rd(slot, SLOT_SIG_COGS_OFF_STA);
+    }
+    if (id0) *id0 = id[0];
+    if (ver0) *ver0 = ver[0];
+    if (sta0) *sta0 = sta[0];
+    return slot_sig_cogs_samples(id, ver, sta, 8);
+}
+
+/* A2-1477: the No-Slot Clock under the CD ROM (DS1216E). Documented softswitches only:
+ * $C00A selects the internal $C3xx ROM (the chip's socket), and $C00B puts slot 3's
+ * own ROM back when that was the selected one. The 128 reads are the chip's own
+ * protocol; a bus without a chip answers with the ROM's bit and fails the BCD checks. */
+#define INTC3ROM  (*(volatile unsigned char *)0xC00Au)
+#define SLOTC3ROM (*(volatile unsigned char *)0xC00Bu)
+
+static int nsc_read_clock(unsigned char reg[8])
+{
+    unsigned char had_slot3 = C017;
+    int ok;
+
+    INTC3ROM = 0;
+    ok = slot_sig_nsc(reg);
+    if (had_slot3 & 0x80u)
+        SLOTC3ROM = 0;
+    return ok;
 }
 
 /* A2-894: the live $C011-$C01F page, named. Two lines keep it readable on a
@@ -162,8 +229,9 @@ int main(int argc, char **argv)
         volatile unsigned char *p = (volatile unsigned char *)(0xC000u + (slot << 8));
         volatile unsigned char *io = (volatile unsigned char *)(0xC080u + (slot << 4));
         unsigned char b01 = 0, b03 = 0, b05 = 0, b07 = 0, b0b = 0, b0c = 0;
+        unsigned char cogs_id = 0, cogs_ver = 0, cogs_sta = 0;
         unsigned type = LSS_NONE, rtr = 0, rcr = 0;
-        int internal = 0, softsp = 0, w5100 = 0, via = 0;
+        int internal = 0, softsp = 0, a2pico2 = 0, cogs = 0, w5100 = 0, via = 0;
 
         if (slot == 3 && (C017 & 0x80) == 0) {
             internal = 1;               /* $C3xx is the //e's 80-column ROM: not the card's */
@@ -173,7 +241,7 @@ int main(int argc, char **argv)
             b0b = slot_rd(p, 0x0B);
             b0c = slot_rd(p, 0x0C);
             type = lss_classify(0, 0, b05, b07, b0b, b0c);
-            if (type == LSS_NONE && b05 == 0x03 && (b07 == 0x00 || b07 == 0x3C)) {
+            if (type == LSS_NONE && b05 == 0x03 && (b07 == 0x00 || b07 == 0x03 || b07 == 0x3C)) {
                 b03 = slot_rd(p, 3);
                 b01 = slot_rd(p, 1);    /* only inside the matched pattern */
                 type = lss_classify(b01, b03, b05, b07, b0b, b0c);
@@ -181,7 +249,14 @@ int main(int argc, char **argv)
             if (type == LSS_SMARTPORT)
                 softsp = lss_softsp(p);
         }
-        if (type == LSS_NONE)           /* a card with no ROM we know: look at its registers */
+        /* A2-1477 (A2-1373): a CoGS answers with ID $A2 in slot 3 (its registers are
+         * not hidden by the 80-column ROM) and in a SmartPort slot whose ROM is not
+         * the softSP. The probe reads +1/+5/+6 only, never DATA. */
+        if (internal || (type == LSS_SMARTPORT && !softsp))
+            cogs = cogs_present(slot, &cogs_id, &cogs_ver, &cogs_sta);
+        if (type == LSS_SMARTPORT && !softsp && !cogs)
+            a2pico2 = lss_a2pico2(p);
+        if (type == LSS_NONE && !cogs)  /* a card with no ROM we know: look at its registers */
             w5100 = lss_w5100(io, &rtr, &rcr);
         if (lss_wants_via(type, w5100, internal))
             via = lss_via(p);           /* A2-1250: a 6522 (Mockingboard) has no ROM either */
@@ -190,12 +265,23 @@ int main(int argc, char **argv)
         tf_puts(1, "   ");
         if (internal) {
             tf_puts(1, "internal 80-column ROM (not scanned)");
+            if (cogs)
+                tf_puts(1, " + A2CoGS");
             if (w5100)
                 tf_puts(1, " + Uthernet II (W5100)");
         } else {
-            tf_puts(1, w5100 ? "Uthernet II (W5100)" : via ? "Mockingboard" : lss_name(type));
+            if (cogs)
+                tf_puts(1, "A2CoGS");
+            else if (w5100)
+                tf_puts(1, "Uthernet II (W5100)");
+            else if (via)
+                tf_puts(1, "Mockingboard");
+            else
+                tf_puts(1, lss_name(type));
             if (softsp)
                 tf_puts(1, " (A2Pico softSP)");
+            else if (a2pico2)
+                tf_puts(1, " (A2Pico2)");
         }
         tf_nl(1);
         if (verbose && type != LSS_NONE) {
@@ -234,6 +320,22 @@ int main(int argc, char **argv)
             hex16(1, entry + 3);
             tf_nl(1);
         }
+        if (verbose && cogs) {
+            tf_puts(1, "cogs     slot ");
+            tf_u32(1, slot);
+            tf_puts(1, "  ID ");
+            tf_hex8u(1, cogs_id);
+            tf_puts(1, " VERSION ");
+            tf_hex8u(1, cogs_ver);
+            tf_puts(1, " STATUS ");
+            tf_hex8u(1, cogs_sta);
+            tf_puts(1, " (read-only)\n");
+        }
+        if (verbose && a2pico2) {
+            tf_puts(1, "a2pico2  slot ");
+            tf_u32(1, slot);
+            tf_puts(1, "  A2Pico2 SmartPort ROM (crc B67E / tag)\n");
+        }
         if (verbose && w5100) {
             tf_puts(1, "w5100    slot ");
             tf_u32(1, slot);
@@ -255,6 +357,31 @@ int main(int argc, char **argv)
             tf_puts(1, "  6522 T1L-L ");
             hex16(1, 0xC006u + (slot << 8));
             tf_puts(1, " echo A5/5A, IER bit 7\n");
+        }
+    }
+    if (verbose) {
+        unsigned char reg[8];
+
+        if (nsc_read_clock(reg)) {
+            unsigned yy = slot_sig_bcd(reg[7]);
+            unsigned hh = slot_sig_bcd((uint8_t)(reg[3] & 0x1Fu));
+
+            if (reg[3] & 0x80u)
+                hh = hh % 12u + ((reg[3] & 0x20u) ? 12u : 0u);
+            tf_puts(1, "nsc      No-Slot Clock (DS1216E) ");
+            tf_puts(1, yy >= 70u ? "19" : "20");
+            dec2(1, yy);
+            tf_putc(1, '-');
+            dec2(1, slot_sig_bcd(reg[6]));
+            tf_putc(1, '-');
+            dec2(1, slot_sig_bcd(reg[5]));
+            tf_putc(1, ' ');
+            dec2(1, hh);
+            tf_putc(1, ':');
+            dec2(1, slot_sig_bcd(reg[2]));
+            tf_putc(1, ':');
+            dec2(1, slot_sig_bcd(reg[1]));
+            tf_nl(1);
         }
     }
     (void)CLRROM;                       /* any $CFFF access (even a read)

@@ -121,6 +121,48 @@ static void bus_wr(volatile unsigned char *io, unsigned r, unsigned char v)
 
 #define LSS_IO_RD(io, r)    bus_rd((io), (r))
 #define LSS_IO_WR(io, r, v) bus_wr((io), (r), (v))
+
+/* A2-1477: the DS1216E bus model behind SLOT_SIG_NSC_RD.  One read with A2
+ * high resets the pointer; 64 pattern reads carry the pattern bit on A0 (LSB
+ * first); the next 64 shift the clock out on D0 (LSB first). */
+static unsigned char nsc_reg[8];
+static int nsc_pos, nsc_dead, nsc_on;
+static unsigned nsc_resets, nsc_pattern, nsc_data, nsc_stray;
+static unsigned char nsc_rom;           /* what the bare ROM returns */
+
+static unsigned char nsc_bus_rd(unsigned addr)
+{
+    static const unsigned char pat[8] = { 0xC5, 0x3A, 0xA3, 0x5C, 0xC5, 0x3A, 0xA3, 0x5C };
+
+    if (addr < 0xC300u || addr > 0xC304u)
+        nsc_stray++;
+    if (addr & 4u) {                    /* A2 high: reset the pointer */
+        nsc_resets++;
+        nsc_pos = 0;
+        nsc_dead = 0;
+        return nsc_rom;
+    }
+    if (!nsc_on)                        /* no chip: the ROM answers every read */
+        return nsc_rom;
+    if (nsc_dead || nsc_pos >= 128)
+        return nsc_rom;
+    if (nsc_pos < 64) {
+        nsc_pattern++;
+        if ((addr & 1u) != ((pat[nsc_pos >> 3] >> (nsc_pos & 7)) & 1u)) {
+            nsc_dead = 1;
+            return nsc_rom;
+        }
+        nsc_pos++;
+        return nsc_rom;
+    }
+    {
+        int i = nsc_pos++ - 64;
+        nsc_data++;
+        return (unsigned char)((nsc_rom & 0xFEu) | ((nsc_reg[i >> 3] >> (i & 7)) & 1u));
+    }
+}
+
+#define SLOT_SIG_NSC_RD(addr) nsc_bus_rd((unsigned)(addr))
 #include "lsslot_core.h"
 
 static int failures;
@@ -398,6 +440,196 @@ int main(void)
         check(!lss_wants_via(LSS_NONE, 0, 1),
               "VIA: slot 3 with the internal 80-column ROM mapped is not probed");
         check(lss_wants_via(LSS_NONE, 0, 0), "VIA: a ROM-less, W5100-less slot is probed");
+    }
+
+    /* ---- A2-1477: the clean-room registry ---- */
+    {
+        static const struct { uint8_t b05, b07, b0b, b0c; uint8_t id; } fw[] = {
+            { 0x38, 0x18, 0x01, 0x31, LSS_SSC },
+            { 0x38, 0x18, 0x01, 0x20, LSS_MOUSE },
+            { 0x38, 0x18, 0x01, 0x10, LSS_PRINTER },
+            { 0x38, 0x18, 0x01, 0x11, LSS_PRINTER },
+        };
+        unsigned i, bad = 0;
+
+        for (i = 0; i < sizeof fw / sizeof fw[0]; i++) {
+            if (lss_classify(0, 0, fw[i].b05, fw[i].b07, fw[i].b0b, fw[i].b0c) != fw[i].id)
+                bad++;
+            if (lss_classify(0, 0, (uint8_t)(fw[i].b05 ^ 1), fw[i].b07, fw[i].b0b, fw[i].b0c) != LSS_NONE)
+                bad++;
+            if (lss_classify(0, 0, fw[i].b05, fw[i].b07, (uint8_t)(fw[i].b0b ^ 1), fw[i].b0c) != LSS_NONE)
+                bad++;
+        }
+        check(bad == 0, "registry: Tech Note #8 firmware ids match, and one byte off is not a card");
+        check(lss_classify(0, 0, 0x38, 0x18, 0x01, 0x99) == LSS_PASCAL,
+              "registry: an unlisted $Cn0C in the firmware family is Pascal firmware");
+        check(lss_classify(0, 0, 0x38, 0x18, 0x01, 0x00) == LSS_PASCAL,
+              "registry: $Cn0C=$00 is still the family (Pascal fallback)");
+        check(lss_classify(0x20, 0x00, 0x03, 0x00, 0x00, 0x00) == LSS_SMARTPORT,
+              "registry: ProDOS block, $Cn07=$00");
+        check(lss_classify(0x20, 0x00, 0x03, 0x03, 0x00, 0x00) == LSS_SMARTPORT,
+              "registry: ProDOS character device, $Cn07=$03");
+        check(lss_classify(0x20, 0x00, 0x03, 0x3C, 0x00, 0x00) == LSS_DISKII,
+              "registry: Disk II controller, $Cn07=$3C");
+        check(lss_classify(0x20, 0x00, 0x03, 0x77, 0x00, 0x00) == LSS_PRODOSBLK,
+              "registry: another ProDOS block device");
+        check(lss_classify(0x00, 0x00, 0x03, 0x00, 0x00, 0x00) == LSS_NONE,
+              "registry: the block family needs $Cn01=$20");
+        check(lss_classify(0x20, 0x01, 0x03, 0x00, 0x00, 0x00) == LSS_NONE,
+              "registry: the block family needs $Cn03=$00");
+        check(lss_classify(0, 0, 0, 0, 0, 0) == LSS_NONE, "registry: no bytes, no card");
+
+        bad = 0;
+        for (i = 1; i <= LSS_NSC; i++) {
+            const char *name = lss_name(i);
+            unsigned j;
+
+            if (!name || !name[0] || strcmp(name, "none") == 0)
+                bad++;
+            for (j = 1; j < i; j++)
+                if (strcmp(lss_name(j), name) == 0)
+                    bad++;
+        }
+        check(bad == 0, "registry: every class has a unique non-empty name");
+        check(strcmp(SLOT_SIG_HW_COGS, lss_name(LSS_COGS)) == 0,
+              "registry: top's compact A2CoGS name is the table name");
+        check(strstr(lss_name(LSS_W5100), SLOT_SIG_HW_W5100) != NULL,
+              "registry: top's compact W5100 name is in the table name");
+        check(SLOT_SIG_HW_NSC[0] != '\0', "registry: top's compact NSC name is non-empty");
+        check(strcmp(lss_name(LSS_NSC), "No-Slot Clock (DS1216E)") == 0,
+              "registry: the No-Slot Clock is named from the public datasheet");
+    }
+
+    /* ---- A2-1477: the A2CoGS register signature ---- */
+    {
+        uint8_t id[8], ver[8], sta[8];
+        unsigned i;
+
+        for (i = 0; i < 8; i++) {
+            id[i] = 0xA2;
+            ver[i] = 0x04;
+            sta[i] = 0x50;
+        }
+        check(slot_sig_cogs_samples(id, ver, sta, 8),
+              "cogs: eight steady ID $A2/VERSION/STATUS samples are a card");
+        ver[7] = 0x05;
+        check(!slot_sig_cogs_samples(id, ver, sta, 8),
+              "cogs: a VERSION that moves mid-probe is not a card");
+        ver[7] = 0x04;
+        id[0] = 0xFF;
+        check(!slot_sig_cogs_samples(id, ver, sta, 8), "cogs: a floating bus ($FF id) is not a card");
+        id[0] = 0x00;
+        check(!slot_sig_cogs_samples(id, ver, sta, 8), "cogs: a zero bus is not a card");
+        id[0] = 0xA2;
+        sta[3] = 0xFF;
+        check(!slot_sig_cogs_samples(id, ver, sta, 8), "cogs: STATUS $FF is not a card");
+        sta[3] = 0x50;
+        check(slot_sig_cogs_ok(0xA2, 0x01, 0x00) && !slot_sig_cogs_ok(0xA2, 0x00, 0x00) &&
+              !slot_sig_cogs_ok(0xA2, 0xFF, 0x00) && !slot_sig_cogs_ok(0xA2, 0xA2, 0x00),
+              "cogs: VERSION $00/$FF/$A2 are refused");
+        check(!slot_sig_cogs_samples(id, ver, sta, 0) &&
+              !slot_sig_cogs_samples(NULL, ver, sta, 8) &&
+              !slot_sig_cogs_samples(id, NULL, sta, 8) &&
+              !slot_sig_cogs_samples(id, ver, NULL, 8),
+              "cogs: no samples, or a null array, is not a card");
+        for (i = 0; i < 8; i++)
+            id[i] = 0xA2;       /* a bus stuck at $A2: steady, so the samples rule cannot help */
+        ver[0] = 0x00;
+        check(!slot_sig_cogs_samples(id, ver, sta, 8),
+              "cogs: a bus stuck at $A2 with VERSION $00 is still refused");
+    }
+
+    /* ---- A2-1477: the A2Pico2 SmartPort page ---- */
+    {
+        unsigned char page[256];
+        unsigned i, j, solved = 0;
+
+        memset(page, 0, sizeof page);
+        for (i = 0; i < 256 && !solved; i++) {
+            page[0x10] = (unsigned char)i;
+            for (j = 0; j < 256; j++) {
+                page[0x11] = (unsigned char)j;
+                if (lss_crc16(page, 256) == LSS_A2PICO2_CRC) {
+                    solved = 1;
+                    break;
+                }
+            }
+        }
+        check(solved, "a2pico2: a page was solved to the $B67E CRC (fixture sanity)");
+        check(lss_a2pico2(page), "a2pico2: the CRC page is recognised");
+        page[0x40] ^= 0x01;
+        check(!lss_a2pico2(page), "a2pico2: one bit off the CRC and no tag is not it");
+
+        memset(page, 0, sizeof page);
+        memcpy(page + 0x40, "A2Pic", 5);
+        check(!lss_a2pico2(page), "a2pico2: a partial tag is not it");
+        memset(page, 0, sizeof page);
+        memcpy(page + 0x40, "A2Pico", 6);
+        check(lss_a2pico2(page), "a2pico2: the A2Pico tag is recognised");
+        memset(page, 0, sizeof page);
+        memcpy(page + 0x80, "A2retro", 7);
+        check(lss_a2pico2(page), "a2pico2: the A2retro tag is recognised too");
+        memset(page, 0, sizeof page);
+        memcpy(page + 0x80, "A2retrX", 7);
+        check(!lss_a2pico2(page), "a2pico2: one letter off is not it");
+        memset(page, 0, sizeof page);
+        memcpy(page + 0x40, "a2pico", 6);
+        check(!lss_a2pico2(page), "a2pico2: tags are case-sensitive");
+    }
+
+    /* ---- A2-1477: the No-Slot Clock (DS1216E) ---- */
+    {
+        unsigned char reg[8], want[8];
+        static const unsigned char good[8] = { 0x00, 0x12, 0x34, 0x21, 0x03, 0x15, 0x12, 0x26 };
+        unsigned i;
+
+        memcpy(nsc_reg, good, sizeof good);
+        nsc_rom = 0xFF;
+        nsc_on = 1;
+        nsc_resets = nsc_pattern = nsc_data = nsc_stray = 0;
+        check(slot_sig_nsc(reg) && memcmp(reg, good, 8) == 0,
+              "nsc: a valid 24-hour time is read back byte for byte");
+        check(nsc_resets == 1 && nsc_pattern == 64 && nsc_data == 64 && nsc_stray == 0,
+              "nsc: one reset, 64 pattern reads, 64 data reads, $C300-$C304 only");
+        for (i = 0; i < 8; i++)
+            want[i] = good[i];
+        check(slot_sig_nsc_valid(want), "nsc: the fixture time is in range");
+
+        want[1] = 0x1A;                 /* seconds: not BCD */
+        check(!slot_sig_nsc_valid(want), "nsc: a non-BCD seconds byte is refused");
+        memcpy(want, good, 8);
+        want[3] = 0x24;                 /* hours 24 */
+        check(!slot_sig_nsc_valid(want), "nsc: 24-hour mode refuses hour 24");
+        memcpy(want, good, 8);
+        want[5] = 0x00;                 /* date 0 */
+        check(!slot_sig_nsc_valid(want), "nsc: date 0 is refused");
+        memcpy(want, good, 8);
+        want[5] = 0x32;                 /* date 32 */
+        check(!slot_sig_nsc_valid(want), "nsc: date 32 is refused");
+        memcpy(want, good, 8);
+        want[6] = 0x13;                 /* month 13 */
+        check(!slot_sig_nsc_valid(want), "nsc: month 13 is refused");
+        memcpy(want, good, 8);
+        want[4] = 0x00;
+        check(!slot_sig_nsc_valid(want), "nsc: day-of-week 0 is refused");
+        want[4] = 0x08;
+        check(!slot_sig_nsc_valid(want), "nsc: day-of-week 8 is refused");
+        memcpy(want, good, 8);
+        want[3] = 0x81;                 /* 12-hour mode, 1 */
+        check(slot_sig_nsc_valid(want), "nsc: 12-hour mode hour 1 is accepted");
+        want[3] = 0xA2;                 /* 12-hour mode, PM 2 */
+        check(slot_sig_nsc_valid(want), "nsc: 12-hour mode PM hour 2 is accepted");
+        want[3] = 0x80;                 /* 12-hour mode, hour 0 */
+        check(!slot_sig_nsc_valid(want), "nsc: 12-hour mode hour 0 is refused");
+
+        /* a bare ROM: every read is the same bit, so the shifted byte is all
+         * zero or all one -- neither can pass the range checks */
+        nsc_on = 0;
+        nsc_rom = 0x00;
+        check(!slot_sig_nsc(reg), "nsc: a bus with no chip (bit always 0) is not a clock");
+        nsc_rom = 0xFF;
+        check(!slot_sig_nsc(reg), "nsc: a bus with no chip (bit always 1) is not a clock");
+        check(nsc_stray == 0, "nsc: no access outside $C300-$C304 in any probe");
     }
 
     printf("lsslot core tests: %s\n", failures ? "FAIL" : "PASS");
