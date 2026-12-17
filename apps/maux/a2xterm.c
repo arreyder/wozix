@@ -229,7 +229,12 @@ int main(int argc,char **argv) {
         if(net_status(&st)<0 || !st.connected) break;
         has_event=st.avail>=32;
 #ifndef A2XTERM_HOST
-        has_event=has_event || (st.avail && NET_IS_CHIP(net_get_conn()));
+        /* A2-1410: the poll already said the X11 transport has data --
+         * for the stream transport (SLIP/netgw) st.avail is the netgw
+         * status count and may lag, so a ready net fd is an event by
+         * itself.  The read below is non-blocking. */
+        has_event=has_event || (st.avail && NET_IS_CHIP(net_get_conn()))
+                  || (nfd>=0 && nfd<8 && (ready & (int)MAUX_POLL_FD(nfd)));
 #endif
         if(has_event) {
             int event = x11_read_event(&c,evp,0);
