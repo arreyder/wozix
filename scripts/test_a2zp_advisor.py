@@ -210,19 +210,17 @@ class TestZpAdvisor(unittest.TestCase):
             self.assertLess(c["zp_bytes"], 4096, c)
 
     def test_a2prof_ranked_json_bridge(self):
-        # A2-1442: a2prof ranked JSON (functions[] flat cycles) feeds
-        # --profile directly; refs inside smc_target ($0800) attribute its
-        # per-instruction average (10000/1000 = 10) as dynamic cycles.
+        # A2-1442/A2-1443: the checked-in a2prof -json ranked fixture
+        # (scripts/testdata/a2prof-ranked-sample.json, matching
+        # internal/prof Summary/FuncStat) feeds --profile directly; refs
+        # inside smc_target ($0800) attribute its per-instruction average
+        # (10000/1000 = 10) as dynamic cycles.
         mpath = self.dir / "TEST_Output.txt"
         mpath.write_text(MERLIN)
-        ranked = {"cpu_model": "65C02", "cycles": 10000, "instructions": 1000,
-                  "functions": [
-                      {"name": "smc_target", "flat_cycles": 10000,
-                       "cum_cycles": 10000, "flat_insns": 1000, "calls": 2},
-                      {"name": "other", "flat_cycles": 5,
-                       "cum_cycles": 5, "flat_insns": 5, "calls": 1}]}
-        rpath = self.dir / "ranked.json"
-        rpath.write_text(json.dumps(ranked))
+        rpath = pathlib.Path(HERE) / "testdata" / "a2prof-ranked-sample.json"
+        self.assertTrue(rpath.is_file(), "checked-in a2prof fixture missing")
+        fixture = json.loads(rpath.read_text())
+        self.assertIn("flat_cycles", fixture["functions"][0])
         r = run_advisor(str(mpath), "--profile", str(rpath), "--json")
         self.assertEqual(r.returncode, 0, r.stderr)
         cands = self.by_name(json.loads(r.stdout))
