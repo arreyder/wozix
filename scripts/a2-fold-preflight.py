@@ -2,6 +2,7 @@
 """a2-fold-preflight.py -- deterministic multi-branch fold/merge map (RC3 prep).
 
     a2-fold-preflight.py --repo DIR --base REF --candidates REF [REF...] [--json]
+    a2-fold-preflight.py ... [--annotate-ancestry] [--exclude-subsumed]
     a2-fold-preflight.py --self-test
 
 For each candidate ref: resolve it, check whether the commit is
@@ -66,7 +67,27 @@ def changed_files(repo, base_sha, cand_sha):
     return mb, files
 
 
-def analyze(repo, base_ref, candidate_refs):
+def ancestry_pairs(repo, candidates):
+    """Strict ancestor/descendant pairs among resolved candidates."""
+    pairs = []
+    for a in candidates:
+        for b in candidates:
+            if a["sha"] == b["sha"]:
+                continue
+            r = git(repo, "merge-base", "--is-ancestor", a["sha"], b["sha"],
+                    check=False)
+            if r.returncode == 0:
+                pairs.append({"ancestor": a["ref"], "descendant": b["ref"],
+                              "ancestor_sha": a["sha"],
+                              "descendant_sha": b["sha"]})
+    pairs.sort(key=lambda p: (p["ancestor"], p["descendant"]))
+    return pairs
+
+
+def analyze(repo, base_ref, candidate_refs, annotate_ancestry=False,
+            exclude_subsumed=False):
+    if exclude_subsumed:
+        annotate_ancestry = True
     base_sha = resolve(repo, base_ref)
     seen = {}
     unresolved = []
@@ -89,8 +110,15 @@ def analyze(repo, base_ref, candidate_refs):
             "named_refs": refs, "merge_base": mb, "files": files,
         })
     candidates.sort(key=lambda c: c["ref"])
-    by_file = {}
+    ancestry = ancestry_pairs(repo, candidates) if annotate_ancestry else []
+    subsumed = sorted({p["ancestor"] for p in ancestry}) \
+        if exclude_subsumed else []
     for c in candidates:
+        if annotate_ancestry:
+            c["subsumed"] = c["ref"] in {p["ancestor"] for p in ancestry}
+    active = [c for c in candidates if c["ref"] not in subsumed]
+    by_file = {}
+    for c in active:
         for f in c["files"]:
             by_file.setdefault(f, []).append(c["ref"])
     overlaps = {f: sorted(rs) for f, rs in sorted(by_file.items())
@@ -98,14 +126,19 @@ def analyze(repo, base_ref, candidate_refs):
     def score(c):
         s = sum(len(by_file[f]) - 1 for f in c["files"] if f in overlaps)
         return (s, len(c["files"]), c["ref"])
-    order = [c["ref"] for c in sorted(candidates, key=score)]
-    return {
+    order = [c["ref"] for c in sorted(active, key=score)]
+    result = {
         "base": {"ref": base_ref, "sha": base_sha},
         "candidates": candidates,
         "overlaps": overlaps,
         "overlap_count": len(overlaps),
         "suggested_order": order,
     }
+    if annotate_ancestry:
+        result["ancestry"] = ancestry
+    if exclude_subsumed:
+        result["excluded_subsumed"] = subsumed
+    return result
 
 
 def render_text(result):
@@ -118,6 +151,11 @@ def render_text(result):
                  if c["reachable"] else "NOT reachable from any named ref")
         lines.append(f"  {c['ref'][:12]} {c['sha'][:12]} merge-base "
                      f"{c['merge_base'][:12]} files={len(c['files'])} {reach}")
+    for p in result.get("ancestry", []):
+        lines.append(f"ancestry: {p['ancestor']} ⊂ {p['descendant']}")
+    if result.get("excluded_subsumed"):
+        lines.append("excluded subsumed: "
+                     + ", ".join(result["excluded_subsumed"]))
     lines.append(f"overlapping files ({result['overlap_count']}):")
     if result["overlaps"]:
         for f, refs in result["overlaps"].items():
@@ -168,6 +206,9 @@ def self_test():
         git("checkout", "-q", "-b", "candB", base)
         commit_file("shared.txt", "b\n", "b1")
         sha_b = commit_file("b-only.txt", "b\n", "b2")
+        # Candidate E descends from candA (A2-1450 ancestry controls).
+        git("checkout", "-q", "-b", "candE", sha_a)
+        sha_e = commit_file("e-only.txt", "e\n", "e1")
 
         result = analyze(repo, base, [sha_a, sha_b, sha_c])
         check("overlapping file detected with exact path",
@@ -190,6 +231,22 @@ def self_test():
                         sort_keys=True)
         check("JSON output valid & deterministic",
               j1 == j2 and json.loads(j1)["base"]["sha"] == base)
+        # A2-1450: ancestry annotation + subsumed exclusion.
+        ann = analyze(repo, base, [sha_a, sha_e, sha_c],
+                      annotate_ancestry=True)
+        pairs = {(p["ancestor"], p["descendant"]) for p in ann["ancestry"]}
+        check("ancestry detects A subset E only",
+              pairs == {(sha_a, sha_e)}, str(pairs))
+        exc = analyze(repo, base, [sha_a, sha_e, sha_c],
+                      exclude_subsumed=True)
+        check("--exclude-subsumed drops ancestor from overlaps/order",
+              exc["excluded_subsumed"] == [sha_a]
+              and sha_a not in exc["suggested_order"]
+              and all(sha_a not in rs for rs in exc["overlaps"].values())
+              and exc["ancestry"] and sha_e in exc["suggested_order"],
+              str(exc["suggested_order"]))
+        check("plain analyze has no ancestry key (compat)",
+              "ancestry" not in result and "excluded_subsumed" not in result)
         # CLI subprocess: invalid ref exits 2.
         exe = [sys.executable, str(Path(__file__).resolve())]
         r = subprocess.run(exe + ["--repo", str(repo), "--base", base,
@@ -216,6 +273,12 @@ def main(argv=None):
     ap.add_argument("--base", default=None, help="base ref")
     ap.add_argument("--candidates", nargs="+", default=None,
                     help="candidate refs/SHAs to compare")
+    ap.add_argument("--annotate-ancestry", action="store_true",
+                    help="report strict ancestor/descendant candidate pairs")
+    ap.add_argument("--exclude-subsumed", action="store_true",
+                    help="implies --annotate-ancestry; omit ancestor "
+                         "candidates subsumed by another candidate from "
+                         "overlaps and merge order")
     ap.add_argument("--json", action="store_true", help="emit JSON only")
     ap.add_argument("--self-test", action="store_true",
                     help="run the temp-repo controls and exit")
@@ -226,7 +289,9 @@ def main(argv=None):
         ap.error("--base REF and --candidates REF... are required "
                  "(or --self-test)")
     try:
-        result = analyze(args.repo, args.base, args.candidates)
+        result = analyze(args.repo, args.base, args.candidates,
+                         annotate_ancestry=args.annotate_ancestry,
+                         exclude_subsumed=args.exclude_subsumed)
     except FoldError as e:
         print(f"a2-fold-preflight: {e}", file=sys.stderr)
         return 2
