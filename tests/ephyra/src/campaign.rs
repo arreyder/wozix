@@ -82,6 +82,7 @@ use crate::case::{
     HnCase, hn_gen,
     CwCase, cw_gen,
     PspCase, psp_gen,
+    PcgCase, pcg_gen,
     LhiCase, LhiInput, lhi_gen,
     CdfCase, cdf_gen,
     MrrCase, mrr_gen,
@@ -2014,6 +2015,7 @@ find_arms! {
     "cogs_xport_lifetime_harness_contract" => hn_gen(), HnCase, crate::cogs_xport_lifetime_harness::run_hn_clean;
     "crt_auto_blank_wake_contract" => cw_gen(), CwCase, crate::crt_auto_blank_wake::run_cw_clean;
     "pty_sync_ptmp_contract" => psp_gen(), PspCase, crate::pty_sync_ptmp::run_psp_clean;
+    "ptmp_clobber_guard_contract" => pcg_gen(), PcgCase, crate::ptmp_clobber_guard::run_pcg_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4772,7 +4774,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 100] = [
+const SLICES: [(&str, SliceFn); 101] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4873,6 +4875,7 @@ const SLICES: [(&str, SliceFn); 100] = [
     ("cogs_xport_lifetime_harness_contract", run_hn_slice),
     ("crt_auto_blank_wake_contract", run_cw_slice),
     ("pty_sync_ptmp_contract", run_psp_slice),
+    ("ptmp_clobber_guard_contract", run_pcg_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -8241,6 +8244,63 @@ fn run_psp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("pty_sync_ptmp_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_pcg_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<PcgCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_ptmp_clobber_guard_contract", seed, budget), pcg_gen(), |case: PcgCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            for inp in &case.inputs {
+                match inp.kind {
+                    0 => { a.coverage.insert("pcg_shape_verdict".into()); }
+                    1 => { a.coverage.insert("pcg_script_probes".into()); }
+                    _ => { a.coverage.insert("pcg_wiring_probes".into()); }
+                }
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::ptmp_clobber_guard::run_pcg_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::ptmp_clobber_guard::pcg_witness_case());
+    let modes = crate::ptmp_clobber_guard::PCG_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::ptmp_clobber_guard::run_pcg(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::ptmp_clobber_guard::run_pcg(c, crate::ptmp_clobber_guard::PcgMut::Clean),
+            crate::ptmp_clobber_guard::run_pcg(c, crate::ptmp_clobber_guard::PcgMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("ptmp_clobber_guard_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 fn run_pt_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
