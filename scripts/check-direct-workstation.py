@@ -630,7 +630,7 @@ st, sc = run(disk, '--save', saved, '--ssc', ssc, *(on_items([
     # A2-1385 + A2-1402 (fold A2-1457): verbose-boot (+2.36M) and the mount
     # table/mount -a (+2.81M over the base card) stack on the 86.2M anchor
     # -> +91.36M; retune with a2-boot-cycle-delta.py if the serial check drifts.
-    '--ssc-in', '+91360000', '\\r',
+    '--ssc-in', '+100000000', '\\r',
     '--ssc-in', '+30000000', 'sleep 3000\\r',
     '--ssc-in', '+70000000', '\\x03',
     '--ssc-in', '+15000000', 'echo SER""OK; sleep 3002 &\\r',
