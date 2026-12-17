@@ -22096,3 +22096,149 @@ pub fn afb_shrink_candidates(c: &AfbCase) -> Vec<AfbCase> {
     });
     v
 }
+
+/// Upper bound on inputs per `PoeCase` (ROCK-105, A2-1538).
+pub const POE_MAX_INPUTS: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoeInput {
+    pub kind: u8,
+    pub p0: u32,
+    pub p1: u32,
+    pub p2: u32,
+    pub p3: u32,
+    pub p4: u32,
+    pub p5: u32,
+    pub p6: u32,
+    pub p7: u32,
+}
+
+impl PoeInput {
+    fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32, p4: u32, p5: u32, p6: u32, p7: u32) -> PoeInput {
+        PoeInput { kind, p0, p1, p2, p3, p4, p5, p6, p7 }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoeCase {
+    pub inputs: Vec<PoeInput>,
+}
+
+impl PoeCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > POE_MAX_INPUTS {
+            return false;
+        }
+        for i in &self.inputs {
+            match i.kind {
+                0 => if i.p0 > 4 || [i.p1, i.p2, i.p3, i.p4, i.p5, i.p6, i.p7].iter().any(|v| *v != 0) { return false; },
+                1 => if i.p0 > 4 || [i.p1, i.p2, i.p3, i.p4, i.p5, i.p6, i.p7].iter().any(|v| *v != 0) { return false; },
+                2 => if i.p0 > 5 || [i.p1, i.p2, i.p3, i.p4, i.p5, i.p6, i.p7].iter().any(|v| *v != 0) { return false; },
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 2
+            + self.inputs.iter().map(|i| 1 + (i.p0 > 0) as u64 + i.p0 as u64).sum::<u64>()
+    }
+}
+
+/// One tripwire per ROCK-105 probe family (16 inputs).
+pub fn poe_witness_inputs() -> Vec<PoeInput> {
+    let mut v = Vec::new();
+    for p0 in 0..=4 {
+        v.push(PoeInput::new(0, p0, 0, 0, 0, 0, 0, 0, 0));
+    }
+    for p0 in 0..=4 {
+        v.push(PoeInput::new(1, p0, 0, 0, 0, 0, 0, 0, 0));
+    }
+    for p0 in 0..=5 {
+        v.push(PoeInput::new(2, p0, 0, 0, 0, 0, 0, 0, 0));
+    }
+    v
+}
+
+fn poe_input(g: &mut Source) -> PoeInput {
+    match g.int(0u32..3) {
+        0 => PoeInput::new(0, g.int(0u32..5), 0, 0, 0, 0, 0, 0, 0),
+        1 => PoeInput::new(1, g.int(0u32..5), 0, 0, 0, 0, 0, 0, 0),
+        _ => PoeInput::new(2, g.int(0u32..6), 0, 0, 0, 0, 0, 0, 0),
+    }
+}
+
+fn gen_poe(g: &mut Source) -> PoeCase {
+    let mut inputs: Vec<PoeInput> = Vec::new();
+    match g.int(0u32..4) {
+        0 => inputs = poe_witness_inputs(),
+        _ => {
+            let n = g.int(1u32..=POE_MAX_INPUTS as u32);
+            for _ in 0..n {
+                inputs.push(poe_input(g));
+            }
+        }
+    }
+    inputs.truncate(POE_MAX_INPUTS);
+    let case = PoeCase { inputs };
+    if case.in_support() {
+        case
+    } else {
+        PoeCase { inputs: poe_witness_inputs() }
+    }
+}
+
+fn shrink_poe(c: &PoeCase, visitor: &mut dyn FnMut(PoeCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: PoeCase, visitor: &mut dyn FnMut(PoeCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() {
+            return visitor(cand);
+        }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 {
+        for idx in 0..c.inputs.len() {
+            let mut cand = c.clone();
+            cand.inputs.remove(idx);
+            if emit(cand, visitor).is_break() { return ControlFlow::Break(()); }
+        }
+    }
+    for idx in 0..c.inputs.len() {
+        if c.inputs[idx].p0 == 0 {
+            continue;
+        }
+        let mut cand = c.clone();
+        cand.inputs[idx].p0 = 0;
+        if emit(cand, visitor).is_break() { return ControlFlow::Break(()); }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_poe(c: &PoeCase, g: &mut Source) -> PoeCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = poe_input(g);
+    } else if m.inputs.len() < POE_MAX_INPUTS {
+        m.inputs.push(poe_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the pty_open_exclusivity_contract slice, shrinker/mutator attached.
+pub fn poe_gen() -> impl ephyra::Gen<Value = PoeCase> {
+    gen_poe.with_shrink(shrink_poe).with_mutate(mutate_poe).boxed()
+}
+
+/// One-step shrink candidates for a case (A2-1089 regression helper).
+pub fn poe_shrink_candidates(c: &PoeCase) -> Vec<PoeCase> {
+    let mut v = Vec::new();
+    let _ = shrink_poe(c, &mut |cand| {
+        v.push(cand);
+        ControlFlow::Continue(())
+    });
+    v
+}
