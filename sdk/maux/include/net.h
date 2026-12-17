@@ -30,7 +30,7 @@ int net_open(const char *devicespec);       /* "N:HTTP://..." or a bare URL */
  * X11 socket at once without a 60 Hz deadline (a //e with neither an
  * AppleMouse nor a Mockingboard has no timer source, and a
  * deadline-bearing SYS_POLL answers ERR_NOSYS there). */
-int net_poll_fd(void);
+int net_poll_fd(void);      /* chip fd, or the stream transport's rx fd */
 int net_status(struct net_status *st);
 int net_read(void *buf, unsigned n);        /* bytes read, 0 at end, -1 on error */
 int net_write(const void *buf, unsigned n);  /* TCP bytes queued, 0 if full */

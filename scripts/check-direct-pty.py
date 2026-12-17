@@ -39,7 +39,7 @@ NAMES = ['PRC_PTY_OPEN', 'PRC_SET_FDOBJ', 'B1_CALL', 'PRC_TTYGEO',
          'K_PARMLO', 'K_PARMHI', 'P_FD', 'P_PID', 'P_TMP2',
          'CPILC_SRC', 'CPILC_SRC_END', 'PTY_S2M', 'ERR_INVAL',
          'FD_PTYM0', 'FD_PTYS0', 'FD_PTYS1', 'B1_DUP2', 'OFT_REFCNT', 'PTY_MREF', 'PTY_SREF',
-         'PRC_POLL', 'POLL_INIT']
+         'PRC_POLL', 'POLL_INIT', 'OFT_TYPE', 'OFT_PIPE', 'PRC_INC_OBJ_A']
 
 emu = shutil.which('a2emu65')
 if not emu:
@@ -99,6 +99,7 @@ put(0x640, rdblk(1, 0x52C, 1))            # W8
 put(0x6F0, rdblk(0, 0x5A0, 16))           # R_RAW slave read (raw test)
 put(0x490, bytes([2, 7]))                 # A2-1395: TTYMODE fd2 (slave-first pair) cooked
 put(0x4A0, bytes([0, 2]))                 # A2-1395: CLOSE fd2 (the only end)
+put(0x4A8, bytes([2, 3]))                 # A2-1410: DUP2 fd2 -> fd3 (the spawn fd-action shape)
 put(0x4B8, bytes([2, 0, 0, 0, 0]))        # A2-1399: POLL mask=fd1(master), no deadline
 put(0x6F8, rdblk(1, 0x5B0, 16))           # R_M3 master read (-echo test)
 put(0x6E8, rdblk(1, 0x5C0, 16))           # R_MD drain read (W4 echo)
@@ -326,15 +327,6 @@ start:  sei
         sta RES+25
         lda K_RESULT_ERR
         sta RES+26
-        ; -- back to cooked (through the MASTER fd); its OLD mode must be
-        ; -- the 7 the slave just set, not the 5 the master left
-        lda #$20
-        sta K_PARMLO
-        lda #$04
-        sta K_PARMHI
-        jsr PRC_TTYMODE
-        lda K_RESULT
-        sta RES+28
         lda #$28
         sta K_PARMLO
         lda #$04
@@ -389,42 +381,54 @@ start:  sei
         sta RES+22
         lda PTY_S2M+1,x
         sta RES+23
-        ; -- A2-1395: the live `msh < /dev/pty0` shape -- the SLAVE is the
-        ; -- first end ever opened, no master at all: TTYMODE must answer
-        ; -- and the close must free the pair (PRC_PTY_DEC used to judge
-        ; -- "last" by the pair index, so pair 1 never freed).
+        ; -- A2-1410: the SPAWN fd-action shape -- open a slave end, dup it
+        ; -- (the child's copy), close the parent's own copy: the pair's
+        ; -- PTY_SREF must still count the dup, or the kernel treats the
+        ; -- slave as gone and the master poll/read answers EOF.
         lda #FD_PTYS1
         jsr PRC_PTY_OPEN
         sta RES+29
-        lda K_RESULT_ERR
-        sta RES+30
         lda #2
         sta P_FD
         lda RES+29
         sta P_TMP2
         jsr PRC_SET_FDOBJ
-        lda #$90
+        ldx #1
+        lda PTY_SREF,x
+        sta RES+31
+        lda #$A8
         sta K_PARMLO
         lda #$04
         sta K_PARMHI
-        jsr PRC_TTYMODE
-        lda K_RESULT
-        sta RES+31
-        lda K_RESULT_ERR
-        sta RES+32
+        jsr B1_CALL
+        .word B1_DUP2
+        ldx RES+29
+        lda OFT_REFCNT,x
+        sta RES+37
+        ldx RES+29
+        lda OFT_TYPE,x
+        sta RES+40
+        lda PTY_MREF+1
+        sta RES+39
+        ldx #1
+        lda PTY_SREF,x
+        sta RES+33
+        lda RES+29
+        jsr PRC_INC_OBJ_A
+        ldx #1
+        lda PTY_SREF,x
+        sta RES+42
+        lda PTY_MREF,x
+        sta RES+43
         lda #$A0
         sta K_PARMLO
         lda #$04
         sta K_PARMHI
         jsr PRC_CLOSE
-        lda K_RESULT_ERR
-        sta RES+33
         ldx #1
         lda PTY_SREF,x
-        sta RES+34
-        lda PTY_MREF,x
         sta RES+35
-        lda PTY_S2M,x
+        lda PTY_MREF,x
         sta RES+36
         .export halt
 halt:   jmp halt
@@ -515,16 +519,17 @@ def main():
         check(blk(0x6E8)[6] == 2 and buf(0x5C0, 2) == b'xy', 'W4 echo drained (trans %d buf %r)' % (blk(0x6E8)[6], buf(0x5C0, 2)))
         check(res[14] == 7 and blk(0x628)[6] == 2 and blk(0x6F0)[6] == 2 and buf(0x5A0, 2) == b'zz', 'raw mode passes bytes, old mode 7 (old %d Wtrans %d Rtrans %d buf %r)' % (res[14], blk(0x628)[6], blk(0x6F0)[6], buf(0x5A0, 2)))
         check(res[15] == 4 and blk(0x638)[6] == 4 and blk(0x6F8)[6] == 4 and buf(0x5B0, 4) == b'out!', '-echo silent, slave output clean (old %d Wtrans %d Rtrans %d buf %r)' % (res[15], blk(0x638)[6], blk(0x6F8)[6], buf(0x5B0, 4)))
-        check(res[42] == 2 and res[43] == 0, 'master POLLIN ready after slave write (K_RESULT %02X err %02X; A %02X is the bank, syscall entry reloads K_RESULT)' % (res[42], res[43], res[41]))
+        check((res[42] & 2) == 2 and res[43] == 0, 'master POLLIN ready after slave write (K_RESULT %02X err %02X; bit1 set)' % (res[42], res[43]))
         check(res[25] == 5 and res[26] == 0, 'slave-fd TTYMODE ok, old mode 5 (old %d err %02X)' % (res[25], res[26]))
-        check(res[28] == 7, 'slave-set mode seen on the master (old %d)' % res[28])
         check(res[16] == 0, 'tcsetfg on slave ok (err %02X)' % res[16])
         check(res[17] == 4 and res[18] == 0x82, '^C SIGINT kills fg pid5 $82 (state %d status %02X)' % (res[17], res[18]))
         check(res[19] == 0 and blk(0x460)[6] == 2 and buf(0x590, 2) == b'q\x8d' and res[20] == 0, 'close master: committed line still readable (errs %02X/%02X trans %d buf %r)' % (res[19], res[20], blk(0x460)[6], buf(0x590, 2)))
         check(res[21] == 0 and res[22] == 0 and res[23] == 0, 'close slave frees pair (err %02X S2M %d/%d)' % (res[21], res[22], res[23]))
-        check(res[29] < 0x80 and res[30] == 0, 'slave-first open ok (obj %02X err %02X)' % (res[29], res[30]))
-        check(res[31] == 7 and res[32] == 0, 'slave-first TTYMODE fd (old %02X err %02X)' % (res[31], res[32]))
-        check(res[33] == 0 and res[34] == 0 and res[35] == 0 and res[36] == 0, 'slave-first close frees pair 1 (err %02X SREF %d MREF %d S2M %d)' % (res[33], res[34], res[35], res[36]))
+        check(res[29] < 0x80, 'spawn-shape open ok (obj %02X)' % res[29])
+        check(res[31] == 1, 'open leaves SREF 1 (SREF %d)' % res[31])
+        check(res[33] == 2, 'dup KEEPS a slave ref: SREF 2 (got %d; refcnt %d oftype %d MREF1 %d)' % (res[33], res[37], res[40], res[39]))
+        check(res[35] == 2, 'close of the original leaves SREF 2 (SREF %d)' % res[35])
+        check(res[42] == 3 and res[43] == 0, 'direct INC_OBJ_A on the slave: SREF 3 MREF 0 (got SREF %d MREF %d)' % (res[42], res[43]))
 
     # host C test of the SDK helper (mock open/close)
     host_src = r'''

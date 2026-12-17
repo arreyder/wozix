@@ -601,10 +601,17 @@ int net_status(struct net_status *st)
     return 0;
 }
 
-/* A2-1399: the kernel fd of the current connection for maux_poll(). */
+/* A2-1399/A2-1410: the kernel fd of the current connection for
+ * maux_poll().  A chip handle answers NET_FD(conn); the stream
+ * transport (SLIP/netgw over the SSC) is not a chip handle and its
+ * pollable fd is the line's receive fd (net.c:308 already polls it). */
 int net_poll_fd(void)
 {
-    return (conn && NET_IS_CHIP(conn)) ? NET_FD(conn) : -1;
+    if (conn && NET_IS_CHIP(conn))
+        return NET_FD(conn);
+    if (rxfd >= 0)
+        return rxfd;
+    return -1;
 }
 
 int net_open(const char *spec)
