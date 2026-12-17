@@ -42,6 +42,7 @@ pub mod a2xterm_sgr_lc_overlay;
 pub mod dead_code_trampolines;
 pub mod rc3_p0_fixes;
 pub mod crt_auto_blank;
+pub mod cogs_xport_lifetime;
 pub mod ramworks;
 pub mod runlevel;
 pub mod sched;
