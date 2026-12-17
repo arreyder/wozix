@@ -16254,3 +16254,267 @@ fn mutate_caf(c: &CafCase, g: &mut Source) -> CafCase {
 pub fn caf_gen() -> impl ephyra::Gen<Value = CafCase> {
     gen_caf.with_shrink(shrink_caf).with_mutate(mutate_caf).boxed()
 }
+
+// ---- cogs_offload_callers slice (A2-1401, ROCK-75) ----
+
+/// Upper bound on inputs per `CoCase` (witness bundle needs ~32).
+pub const CO_MAX_INPUTS: usize = 40;
+
+/// One A2-1397 CoGS offload-caller scenario. `kind` selects:
+///   0 resolve build/parse (p0 namelen_idx, p1 cap_idx, p2 result_idx,
+///     p3 naddr_idx, p4 reply_len_mode, p5 max_idx, p6 has_cogs)
+///   1 random build/parse (p0 count_idx, p1 cap_idx, p2 replylen_idx,
+///     p3 want_idx, p4 has_cogs)
+///   2 httpget dispatch (p0 scheme_idx, p1 hostlen_idx, p2 port_idx,
+///     p3 pathlen_idx)
+///   3 status/head/location (p0 hdr_idx)
+///   4 random chunking + worthwhile + opcodes (p0 len_idx, p1 has_cogs)
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoInput {
+    pub kind: u8,
+    pub p0: u32,
+    pub p1: u32,
+    pub p2: u32,
+    pub p3: u32,
+    pub p4: u32,
+    pub p5: u32,
+    pub p6: u32,
+    pub p7: u32,
+}
+
+impl CoInput {
+    fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32, p4: u32, p5: u32, p6: u32, p7: u32) -> CoInput {
+        CoInput { kind, p0, p1, p2, p3, p4, p5, p6, p7 }
+    }
+    fn r(namelen: u32, cap: u32, res: u32, naddr: u32, mode: u32, max: u32, cog: u32) -> CoInput {
+        CoInput::new(0, namelen, cap, res, naddr, mode, max, cog, 0)
+    }
+    fn n(count: u32, cap: u32, rlen: u32, want: u32, cog: u32) -> CoInput {
+        CoInput::new(1, count, cap, rlen, want, cog, 0, 0, 0)
+    }
+    fn d(scheme: u32, hostlen: u32, port: u32, pathlen: u32) -> CoInput {
+        CoInput::new(2, scheme, hostlen, port, pathlen, 0, 0, 0, 0)
+    }
+    fn s(hdr: u32) -> CoInput {
+        CoInput::new(3, hdr, 0, 0, 0, 0, 0, 0, 0)
+    }
+    fn c(len: u32, cog: u32) -> CoInput {
+        CoInput::new(4, len, cog, 0, 0, 0, 0, 0, 0)
+    }
+}
+
+pub const CO_NAME_LENS: [u32; 5] = [0, 1, 3, 255, 256];
+pub const CO_CAPS: [u32; 5] = [0, 1, 3, 255, 256];
+pub const CO_RESULTS: [u32; 4] = [0, 1, 2, 3];
+pub const CO_NADDRS: [u32; 4] = [0, 1, 4, 5];
+pub const CO_MAXES: [u32; 3] = [0, 1, 5];
+pub const CO_COUNTS: [u32; 5] = [0, 1, 255, 256, 300];
+pub const CO_RCAPS: [u32; 3] = [0, 1, 2];
+pub const CO_REPLY_LENS: [u32; 5] = [0, 1, 254, 255, 256];
+pub const CO_WANTS: [u32; 3] = [0, 1, 255];
+pub const CO_SCHEMES: [&str; 3] = ["http://", "https://", "ftp://"];
+pub const CO_HOST_LENS: [u32; 6] = [0, 1, 5, 63, 64, 65];
+pub const CO_PORT_SEGS: [&str; 8] = ["", ":80", ":0", ":65535", ":65536", ":12a3", ":", ""];
+pub const CO_PATH_LENS: [u32; 5] = [0, 1, 2, 95, 96];
+pub const CO_CHUNK_LENS: [u32; 6] = [0, 1, 255, 256, 510, 511];
+pub const CO_HDRS: [&str; 7] = [
+    "HTTP/1.1 200 OK\r\n\r\n",
+    "HTTP/1.0 404 Not Found\r\n\r\n",
+    "HTTP/1.1 99 X\r\n\r\n",
+    "HTTP/1.1 2000 X\r\n\r\n",
+    "HTTP/1.1 abc\r\n\r\n",
+    "ICY 200\r\n\r\n",
+    "HTTP/1.1 301 Moved\r\nLocation: https://x/\r\n\r\n",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoCase {
+    pub inputs: Vec<CoInput>,
+}
+
+impl CoCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= CO_MAX_INPUTS
+            && self.inputs.iter().all(|i| match i.kind {
+                0 => i.p0 <= 4 && i.p1 <= 4 && i.p2 <= 3 && i.p3 <= 3 && i.p4 <= 2 && i.p5 <= 2 && i.p6 <= 1,
+                1 => i.p0 <= 4 && i.p1 <= 2 && i.p2 <= 4 && i.p3 <= 2 && i.p4 <= 1,
+                2 => i.p0 <= 2 && i.p1 <= 5 && i.p2 <= 7 && i.p3 <= 4,
+                3 => i.p0 <= 6,
+                4 => i.p0 <= 5 && i.p1 <= 1,
+                _ => false,
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 9
+            + self
+                .inputs
+                .iter()
+                .map(|i| {
+                    ((i.p0 % 64) + (i.p1 % 64) + (i.p2 % 64) + (i.p3 % 64) + (i.p4 % 64)
+                        + (i.p5 % 64) + (i.p6 % 64) + (i.p7 % 64)) as u64
+                })
+                .sum::<u64>()
+    }
+}
+
+/// One tripwire per `cogs_offload_callers::CO_MUTATIONS` family.
+pub fn co_witness_inputs() -> Vec<CoInput> {
+    vec![
+        // Resolve build gates (ResolveCapEq/ResolveMaxGe).
+        CoInput::r(2, 2, 0, 1, 0, 2, 1),
+        CoInput::r(3, 3, 0, 1, 0, 2, 1),
+        CoInput::r(1, 4, 0, 0, 0, 2, 0),
+        CoInput::r(4, 4, 0, 1, 0, 2, 1),
+        // Resolve parse: result map (ResolveResultSwap), naddr>4 (ResolveNaddrBound),
+        // exact-len bound (ResolveLenBound), max gate (ResolveMaxGate).
+        CoInput::r(1, 4, 1, 0, 0, 2, 1),
+        CoInput::r(1, 4, 2, 0, 0, 2, 1),
+        CoInput::r(1, 4, 3, 0, 0, 2, 1),
+        CoInput::r(1, 4, 0, 3, 0, 2, 1),
+        CoInput::r(1, 4, 0, 2, 0, 2, 1),
+        CoInput::r(1, 4, 0, 1, 1, 2, 1),
+        CoInput::r(1, 4, 0, 1, 0, 0, 1),
+        // Random build/parse/worthwhile (RandomCount0/RandomMaxGe/RandomByte/RandomParseShort/RandomWorth).
+        CoInput::n(0, 1, 3, 1, 1),
+        CoInput::n(2, 1, 3, 2, 1),
+        CoInput::n(3, 1, 3, 2, 1),
+        CoInput::n(1, 2, 4, 0, 0),
+        CoInput::n(1, 2, 2, 2, 1),
+        CoInput::n(1, 2, 3, 2, 1),
+        // httpget dispatch: https build (HttpMethodLen), plain parse edges
+        // (UrlSchemeLen/PortDefault/PortBound/ColonSlash/HostCap).
+        CoInput::d(1, 2, 0, 2),
+        CoInput::d(1, 0, 0, 0),
+        CoInput::d(1, 0, 0, 2),
+        CoInput::d(0, 2, 0, 0),
+        CoInput::d(0, 2, 3, 2),
+        CoInput::d(0, 2, 4, 2),
+        CoInput::d(0, 2, 5, 2),
+        CoInput::d(0, 2, 7, 2),
+        CoInput::d(0, 3, 0, 2),
+        CoInput::d(0, 4, 0, 2),
+        CoInput::d(0, 1, 6, 2),
+        CoInput::d(2, 2, 0, 2),
+        // Status/head/location (StatusStrict/HeadEndOff).
+        CoInput::s(0),
+        CoInput::s(2),
+        CoInput::s(3),
+        CoInput::s(6),
+        CoInput::s(4),
+        // Chunking/opcodes (RandomMaxConst/ResolveOpcode).
+        CoInput::c(3, 1),
+        CoInput::c(4, 0),
+        CoInput::c(0, 1),
+    ]
+}
+
+fn co_input_of_kind(g: &mut Source, kind: u8) -> CoInput {
+    match kind {
+        0 => CoInput::r(
+            g.int(0u32..=4),
+            g.int(0u32..=4),
+            g.int(0u32..=3),
+            g.int(0u32..=3),
+            g.int(0u32..=2),
+            g.int(0u32..=2),
+            g.int(0u32..=1),
+        ),
+        1 => CoInput::n(g.int(0u32..=4), g.int(0u32..=2), g.int(0u32..=4), g.int(0u32..=2), g.int(0u32..=1)),
+        2 => CoInput::d(g.int(0u32..=2), g.int(0u32..=5), g.int(0u32..=7), g.int(0u32..=4)),
+        3 => CoInput::s(g.int(0u32..=6)),
+        _ => CoInput::c(g.int(0u32..=5), g.int(0u32..=1)),
+    }
+}
+
+fn co_input(g: &mut Source) -> CoInput {
+    let kind = g.int(0u8..=4);
+    co_input_of_kind(g, kind)
+}
+
+fn gen_co(g: &mut Source) -> CoCase {
+    let mut inputs: Vec<CoInput> = Vec::new();
+    match g.int(0u32..5) {
+        0 => inputs = co_witness_inputs(),
+        1 => {
+            for kind in 0u8..=4 {
+                inputs.push(co_input_of_kind(g, kind));
+            }
+        }
+        2 => {
+            inputs = vec![co_input_of_kind(g, 2), co_input_of_kind(g, 0), co_input_of_kind(g, 1)];
+        }
+        3 => {
+            let n = g.int(2usize..=CO_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(co_input(g));
+            }
+        }
+        _ => inputs.push(co_input(g)),
+    }
+    inputs.truncate(CO_MAX_INPUTS);
+    CoCase { inputs }
+}
+
+fn shrink_co(c: &CoCase, visitor: &mut dyn FnMut(CoCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: CoCase, visitor: &mut dyn FnMut(CoCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(CoCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        for field in 0..8usize {
+            let old = match field {
+                0 => c.inputs[i].p0,
+                1 => c.inputs[i].p1,
+                2 => c.inputs[i].p2,
+                3 => c.inputs[i].p3,
+                4 => c.inputs[i].p4,
+                5 => c.inputs[i].p5,
+                6 => c.inputs[i].p6,
+                _ => c.inputs[i].p7,
+            };
+            if old == 0 {
+                continue;
+            }
+            let mut cand = c.clone();
+            match field {
+                0 => cand.inputs[i].p0 = 0,
+                1 => cand.inputs[i].p1 = 0,
+                2 => cand.inputs[i].p2 = 0,
+                3 => cand.inputs[i].p3 = 0,
+                4 => cand.inputs[i].p4 = 0,
+                5 => cand.inputs[i].p5 = 0,
+                6 => cand.inputs[i].p6 = 0,
+                _ => cand.inputs[i].p7 = 0,
+            }
+            try_visit(cand, visitor)?;
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_co(c: &CoCase, g: &mut Source) -> CoCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = co_input(g);
+    } else if m.inputs.len() < CO_MAX_INPUTS {
+        m.inputs.push(co_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the cogs_offload_callers slice, shrinker/mutator attached.
+pub fn co_gen() -> impl ephyra::Gen<Value = CoCase> {
+    gen_co.with_shrink(shrink_co).with_mutate(mutate_co).boxed()
+}

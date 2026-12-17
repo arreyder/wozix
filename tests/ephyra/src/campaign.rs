@@ -64,6 +64,7 @@ use crate::case::{
     CdfCase, cdf_gen,
     MrrCase, mrr_gen,
     CafCase, caf_gen,
+    CoCase, co_gen,
 };
 use crate::guest::{self, CaptureSummary};
 use crate::ticket::FailureRecord;
@@ -1962,6 +1963,7 @@ find_arms! {
     "lsslot_hw_ids" => lhi_gen(), LhiCase, crate::lsslot_hw_ids::run_lhi_clean;
     "maux_resolve_route" => mrr_gen(), MrrCase, crate::maux_resolve_route::run_mrr_clean;
     "cogs_async_fetch" => caf_gen(), CafCase, crate::cogs_async_fetch::run_caf_clean;
+    "cogs_offload_callers" => co_gen(), CoCase, crate::cogs_offload_callers::run_co_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4720,7 +4722,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 74] = [
+const SLICES: [(&str, SliceFn); 75] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4795,6 +4797,7 @@ const SLICES: [(&str, SliceFn); 74] = [
     ("lsslot_hw_ids", run_lhi_slice),
     ("maux_resolve_route", run_mrr_slice),
     ("cogs_async_fetch", run_caf_slice),
+    ("cogs_offload_callers", run_co_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -6692,6 +6695,70 @@ fn run_caf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("cogs_async_fetch", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+
+fn run_co_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<CoCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_cogs_offload_callers", seed, budget), co_gen(), |case: CoCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind {
+                    0 => "resolve".into(),
+                    1 => "random".into(),
+                    2 => "dispatch".into(),
+                    3 => "status".into(),
+                    _ => "chunk".into(),
+                });
+                if inp.kind == 2 && inp.p0 == 1 { a.coverage.insert("https".into()); }
+                if inp.kind == 2 && inp.p0 != 1 { a.coverage.insert("plain".into()); }
+                if inp.kind == 0 && inp.p2 == 1 { a.coverage.insert("not_joined".into()); }
+                if inp.kind == 0 && inp.p2 == 2 { a.coverage.insert("dns_fail".into()); }
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::cogs_offload_callers::run_co(&case, crate::cogs_offload_callers::CoMut::Clean) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::cogs_offload_callers::co_witness_case());
+    let modes = crate::cogs_offload_callers::CO_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::cogs_offload_callers::run_co(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::cogs_offload_callers::run_co(c, crate::cogs_offload_callers::CoMut::Clean),
+            crate::cogs_offload_callers::run_co(c, crate::cogs_offload_callers::CoMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("cogs_offload_callers", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 fn run_rcp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
