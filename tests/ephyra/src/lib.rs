@@ -29,6 +29,7 @@ pub mod net;
 pub mod proc;
 pub mod pkg;
 pub mod pin_tree;
+pub mod vfs_mount_fallback;
 pub mod ramworks;
 pub mod runlevel;
 pub mod sched;

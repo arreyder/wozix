@@ -17792,3 +17792,159 @@ fn mutate_bc(c: &BcCase, g: &mut Source) -> BcCase {
 pub fn bc_gen() -> impl ephyra::Gen<Value = BcCase> {
     gen_bc.with_shrink(shrink_bc).with_mutate(mutate_bc).boxed()
 }
+
+// ---- vfs_mount_fallback slice (A2-1459, ROCK-83) ----
+
+/// Upper bound on inputs per `VfCase` (witness bundle needs 54).
+pub const VF_MAX_INPUTS: usize = 64;
+
+/// One mount-routing scenario. `p0` is the /mnt slot unit (0 unmounted),
+/// `p1` the /home slot unit (0 unmounted), `p2` the selector into
+/// `vfs_mount_fallback::VF_PATHS`, `p3` the root slot unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VfInput {
+    pub p0: u32,
+    pub p1: u32,
+    pub p2: u32,
+    pub p3: u32,
+}
+
+impl VfInput {
+    fn new(p0: u32, p1: u32, p2: u32, p3: u32) -> VfInput {
+        VfInput { p0, p1, p2, p3 }
+    }
+}
+
+pub const VF_MNT_UNITS: [u32; 4] = [0, 2, 3, 4];
+pub const VF_HOME_UNITS: [u32; 4] = [0, 5, 6, 7];
+pub const VF_ROOT_UNITS: [u32; 3] = [1, 2, 3];
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VfCase {
+    pub inputs: Vec<VfInput>,
+}
+
+impl VfCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= VF_MAX_INPUTS
+            && self.inputs.iter().all(|i| {
+                i.p0 <= 4 && i.p1 <= 7 && i.p2 <= 15 && i.p3 <= 3
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64
+            + self.inputs.iter().map(|i| (i.p0 + i.p1 + i.p2 + i.p3) as u64).sum::<u64>()
+    }
+}
+
+/// One tripwire per `vfs_mount_fallback::VF_MUTATIONS` family.
+pub fn vf_witness_inputs() -> Vec<VfInput> {
+    let mut v: Vec<VfInput> = Vec::new();
+    // Every selector with both points mounted, then both unmounted.
+    for sel in 0u32..16 {
+        v.push(VfInput::new(2, 5, sel, 1));
+    }
+    for sel in 0u32..16 {
+        v.push(VfInput::new(0, 0, sel, 1));
+    }
+    // One point mounted, the other not, over the routing selectors.
+    for sel in [2u32, 3, 4, 5, 6, 7, 8, 9, 10, 11, 15] {
+        v.push(VfInput::new(3, 0, sel, 1));
+        v.push(VfInput::new(0, 6, sel, 1));
+    }
+    v
+}
+
+fn vf_input(g: &mut Source) -> VfInput {
+    VfInput::new(
+        *g.pick(&VF_MNT_UNITS),
+        *g.pick(&VF_HOME_UNITS),
+        g.int(0u32..16),
+        *g.pick(&VF_ROOT_UNITS),
+    )
+}
+
+fn gen_vf(g: &mut Source) -> VfCase {
+    let mut inputs: Vec<VfInput> = Vec::new();
+    match g.int(0u32..5) {
+        0 => inputs = vf_witness_inputs(),
+        1 => {
+            for sel in 0u32..16 {
+                inputs.push(VfInput::new(*g.pick(&VF_MNT_UNITS), *g.pick(&VF_HOME_UNITS), sel, *g.pick(&VF_ROOT_UNITS)));
+            }
+        }
+        2 => {
+            let n = g.int(2usize..=VF_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(vf_input(g));
+            }
+        }
+        3 => {
+            inputs = vec![vf_input(g), vf_input(g)];
+        }
+        _ => {
+            let n = g.int(1usize..=VF_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(vf_input(g));
+            }
+        }
+    }
+    inputs.truncate(VF_MAX_INPUTS);
+    VfCase { inputs }
+}
+
+fn shrink_vf(c: &VfCase, visitor: &mut dyn FnMut(VfCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: VfCase, visitor: &mut dyn FnMut(VfCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(VfCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        for field in 0..4usize {
+            let old = match field {
+                0 => c.inputs[i].p0,
+                1 => c.inputs[i].p1,
+                2 => c.inputs[i].p2,
+                _ => c.inputs[i].p3,
+            };
+            if old == 0 {
+                continue;
+            }
+            let mut cand = c.clone();
+            match field {
+                0 => cand.inputs[i].p0 = 0,
+                1 => cand.inputs[i].p1 = 0,
+                2 => cand.inputs[i].p2 = 0,
+                _ => cand.inputs[i].p3 = 1,
+            }
+            try_visit(cand, visitor)?;
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_vf(c: &VfCase, g: &mut Source) -> VfCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = vf_input(g);
+    } else if m.inputs.len() < VF_MAX_INPUTS {
+        m.inputs.push(vf_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the vfs_mount_fallback slice, shrinker/mutator attached.
+pub fn vf_gen() -> impl ephyra::Gen<Value = VfCase> {
+    gen_vf.with_shrink(shrink_vf).with_mutate(mutate_vf).boxed()
+}

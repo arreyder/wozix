@@ -64,6 +64,7 @@ use crate::case::{
     RfCase, rf_gen,
     PsCase, ps_gen,
     BcCase, bc_gen,
+    VfCase, vf_gen,
     LhiCase, LhiInput, lhi_gen,
     CdfCase, cdf_gen,
     MrrCase, mrr_gen,
@@ -1978,6 +1979,7 @@ find_arms! {
     "cogs_resolve_fallthrough" => rf_gen(), RfCase, crate::cogs_resolve_fallthrough::run_rf_clean;
     "cogs_phasec_stepb_contract" => ps_gen(), PsCase, crate::cogs_phasec_stepb_contract::run_ps_clean;
     "bench_cmd_audit_contract" => bc_gen(), BcCase, crate::bench_cmd_audit_contract::run_bc_clean;
+    "vfs_mount_fallback" => vf_gen(), VfCase, crate::vfs_mount_fallback::run_vf_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4736,7 +4738,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 82] = [
+const SLICES: [(&str, SliceFn); 83] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4819,6 +4821,7 @@ const SLICES: [(&str, SliceFn); 82] = [
     ("cogs_resolve_fallthrough", run_rf_slice),
     ("cogs_phasec_stepb_contract", run_ps_slice),
     ("bench_cmd_audit_contract", run_bc_slice),
+    ("vfs_mount_fallback", run_vf_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -7038,6 +7041,71 @@ fn run_bc_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("bench_cmd_audit_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_vf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<VfCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_vfs_mount_fallback", seed, budget), vf_gen(), |case: VfCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.p2 {
+                    0 | 1 => "root_family".into(),
+                    2..=6 => "mnt_family".into(),
+                    7..=11 => "home_family".into(),
+                    12 | 13 => "relative_and_case".into(),
+                    _ => "nested_family".into(),
+                });
+                if matches!(inp.p2, 2 | 3 | 4) && inp.p0 == 0 {
+                    a.coverage.insert("mnt_unmounted_fallback".into());
+                }
+                if matches!(inp.p2, 7 | 8 | 9) && inp.p1 == 0 {
+                    a.coverage.insert("home_unmounted_fallback".into());
+                }
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::vfs_mount_fallback::run_vf_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::vfs_mount_fallback::vf_witness_case());
+    let modes = crate::vfs_mount_fallback::VF_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::vfs_mount_fallback::run_vf(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::vfs_mount_fallback::run_vf(c, crate::vfs_mount_fallback::VfMut::Clean),
+            crate::vfs_mount_fallback::run_vf(c, crate::vfs_mount_fallback::VfMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("vfs_mount_fallback", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 fn run_pt_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
