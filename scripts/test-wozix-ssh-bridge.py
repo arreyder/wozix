@@ -221,6 +221,21 @@ class RawBackend:
         with self.lock:
             conns = list(self.conns)
         for c in conns:
+            # A2-1480: a close() with unread inbound bytes (the bridge's NAWS
+            # announcement is still in flight when the test closes right after
+            # accept) makes the kernel send RST, not FIN, so the bridge reports
+            # "connection reset" (exit 1) about one run in four.  Shut the write
+            # side first, then drain: the peer sees a clean EOF and the test's
+            # guest-close check is deterministic.
+            try:
+                c.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+            try:
+                while c.recv(4096):
+                    pass
+            except OSError:
+                pass
             try:
                 c.close()
             except OSError:
