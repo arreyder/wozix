@@ -114,7 +114,10 @@ PATCHES=$(ls "$ROOT"/third_party/patches/maux/*.patch | wc -l)
 PINNED=$(git -C "$ROOT" ls-files 'third_party/patches/maux/*.patch' | wc -l)
 say "  local maux patch series: $PATCHES patch(es) on disk, $PINNED committed"
 [ "$PATCHES" -eq "$PINNED" ] || { say "test-maux-minix-userland: patch series changed (uncommitted add/remove)"; exit 1; }
-KDIFF=$(git -C "$ROOT" status --porcelain -- os/maux third_party/patches | wc -l)
+# A2-1411: doc-only edits under os/maux (README/markdown) are not kernel
+# changes; sources and the patch series still block the qualification.
+KDIFF=$(git -C "$ROOT" status --porcelain -- os/maux third_party/patches |
+    grep -vE '\.md$' | wc -l)
 say "  kernel/patch files modified in the worktree: $KDIFF"
 [ "$KDIFF" -eq 0 ] || { say "test-maux-minix-userland: kernel files changed"; exit 1; }
 

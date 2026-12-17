@@ -206,6 +206,8 @@ echo "== host-scripts: ZP allocation advisor (A2-1007) =="
 python3 -B scripts/test_a2zp_advisor.py
 echo "== host-scripts: classic //e tools (A2-876) =="
 sh scripts/test-classic-tools.sh
+echo "== host-scripts: test-*.sh HOST-safe guard (A2-1409) =="
+python3 -I -B scripts/check-test-scripts-host-safe.py
 echo "== host-scripts: lab hygiene (A2-875) =="
 sh scripts/test-lab-hygiene.sh
 echo "== host-scripts: cutover scratch verify (A2-872) =="
