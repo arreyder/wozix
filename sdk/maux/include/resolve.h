@@ -15,14 +15,20 @@
 
 #include "resolve_core.h"
 
+#ifndef MAUX_RESOLVE_HOSTS_PATH
 #define MAUX_RESOLVE_HOSTS_PATH "/etc/hosts"
+#endif
+#ifndef MAUX_RESOLVE_CONF_PATH
 #define MAUX_RESOLVE_CONF_PATH  "/etc/resolv.conf"
+#endif
 
 /* A backend for the CoGS RESOLVE operation (card op $0B). No userland syscall
  * exposes the CoGS driver entry today, so nothing installs one in-tree: the
  * slot stays empty and the resolver fails over cleanly. When a kernel/driver
- * backend appears, it installs here and is tried after the ksock UDP
- * transport, before the gateway. Returns 0 and fills *out, or -1 with errno. */
+ * backend appears, it installs here and is tried after the literal and
+ * /etc/hosts steps, before the ksock UDP transport (A2-1416), so a CoGS
+ * answer short-circuits UDP DNS; any failure falls through to it. Returns 0
+ * and fills *out, or -1 with errno. */
 typedef int (*maux_resolve_chip_fn)(const char *name, ip4_addr *out);
 void maux_resolve_set_chip_backend(maux_resolve_chip_fn fn);
 

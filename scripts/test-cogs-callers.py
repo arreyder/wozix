@@ -47,11 +47,11 @@ def check(cond, what):
         print("FAIL: %s" % what)
 
 
-def build_run(tmp, name, sources, needles):
+def build_run(tmp, name, sources, needles, extra=()):
     exe = os.path.join(tmp, name)
     subprocess.run(["gcc", "-std=c99", "-Wall", "-Wextra", "-Werror",
-                    "-I", INC, "-I", APPS] + sources + ["-o", exe],
-                   check=True)
+                    "-I", INC, "-I", APPS] + list(extra) + sources +
+                   ["-o", exe], check=True)
     out = subprocess.run([exe], capture_output=True, text=True)
     sys.stdout.write(out.stdout)
     lines = out.stdout.strip().splitlines()
@@ -153,6 +153,21 @@ def main():
                   [os.path.join(COMMON, "random.c"),
                    os.path.join(TESTDIR, "random_host_test.c")],
                   ("sw: fill", "sw: consecutive"))
+        # End-to-end resolve.c fall-through (A2-1424): the shipped resolver
+        # under a fake ksock/CoGS/gateway, so literal -> hosts -> CoGS -> UDP
+        # -> gateway is exercised as one pipeline.  Paths point at the
+        # per-run temp dir the fixture creates.
+        rdir = os.path.join(tmp, "resolv")
+        os.makedirs(rdir)
+        build_run(tmp, "resolve_fallback_host_test",
+                  [os.path.join(COMMON, "resolve.c"),
+                   os.path.join(TESTDIR, "resolve_fallback_host_test.c")],
+                  ("resolve:", "falls through", "gateway:"),
+                  extra=("-D_POSIX_C_SOURCE=200809L",
+                         '-DMAUX_RESOLVE_HOSTS_PATH="%s/hosts"' % rdir,
+                         '-DMAUX_RESOLVE_CONF_PATH="%s/resolv.conf"' % rdir,
+                         "-Wl,--wrap=read", "-Wl,--wrap=write",
+                         "-Wl,--wrap=close"))
         check_wiring()
     print("test-cogs-callers: %d checks, %d failed" % (CHECKS, FAILS))
     return 1 if FAILS else 0
