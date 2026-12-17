@@ -20888,3 +20888,160 @@ pub fn xt_shrink_candidates(c: &XtCase) -> Vec<XtCase> {
     });
     v
 }
+
+/// Upper bound on inputs per `OtCase` (ROCK-97, A2-1511).
+pub const OT_MAX_INPUTS: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OtInput {
+    pub kind: u8,
+    pub p0: u32,
+    pub p1: u32,
+    pub p2: u32,
+    pub p3: u32,
+    pub p4: u32,
+    pub p5: u32,
+    pub p6: u32,
+    pub p7: u32,
+}
+
+impl OtInput {
+    fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32, p4: u32, p5: u32, p6: u32, p7: u32) -> OtInput {
+        OtInput { kind, p0, p1, p2, p3, p4, p5, p6, p7 }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OtCase {
+    pub inputs: Vec<OtInput>,
+}
+
+impl OtCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > OT_MAX_INPUTS {
+            return false;
+        }
+        for i in &self.inputs {
+            match i.kind {
+                0 => if i.p0 > 3 || [i.p1, i.p2, i.p3, i.p4, i.p5, i.p6, i.p7].iter().any(|v| *v != 0) { return false; },
+                1 => if i.p0 > 4 || i.p1 > 2 || [i.p2, i.p3, i.p4, i.p5, i.p6, i.p7].iter().any(|v| *v != 0) { return false; },
+                2 | 3 => if [i.p0, i.p1, i.p2, i.p3, i.p4, i.p5, i.p6, i.p7].iter().any(|v| *v != 0) { return false; },
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 2
+            + self.inputs.iter().map(|i| 1 + (i.p0 > 0) as u64 + (i.p1 > 0) as u64 + i.p0 as u64 + i.p1 as u64).sum::<u64>()
+    }
+}
+
+/// One tripwire per ROCK-97 mutation family (15 inputs).
+pub fn ot_witness_inputs() -> Vec<OtInput> {
+    vec![
+        OtInput::new(0, 1, 0, 0, 0, 0, 0, 0, 0),
+        OtInput::new(0, 2, 0, 0, 0, 0, 0, 0, 0),
+        OtInput::new(1, 0, 0, 0, 0, 0, 0, 0, 0),
+        OtInput::new(1, 0, 1, 0, 0, 0, 0, 0, 0),
+        OtInput::new(1, 0, 2, 0, 0, 0, 0, 0, 0),
+        OtInput::new(1, 1, 1, 0, 0, 0, 0, 0, 0),
+        OtInput::new(1, 1, 2, 0, 0, 0, 0, 0, 0),
+        OtInput::new(1, 2, 0, 0, 0, 0, 0, 0, 0),
+        OtInput::new(1, 2, 1, 0, 0, 0, 0, 0, 0),
+        OtInput::new(1, 3, 0, 0, 0, 0, 0, 0, 0),
+        OtInput::new(1, 3, 2, 0, 0, 0, 0, 0, 0),
+        OtInput::new(1, 4, 1, 0, 0, 0, 0, 0, 0),
+        OtInput::new(1, 4, 2, 0, 0, 0, 0, 0, 0),
+        OtInput::new(2, 0, 0, 0, 0, 0, 0, 0, 0),
+        OtInput::new(3, 0, 0, 0, 0, 0, 0, 0, 0),
+    ]
+}
+
+fn ot_input(g: &mut Source) -> OtInput {
+    match g.int(0u32..4) {
+        0 => OtInput::new(0, g.int(0u32..4), 0, 0, 0, 0, 0, 0, 0),
+        1 => OtInput::new(1, g.int(0u32..5), g.int(0u32..3), 0, 0, 0, 0, 0, 0),
+        2 => OtInput::new(2, 0, 0, 0, 0, 0, 0, 0, 0),
+        _ => OtInput::new(3, 0, 0, 0, 0, 0, 0, 0, 0),
+    }
+}
+
+fn gen_ot(g: &mut Source) -> OtCase {
+    let mut inputs: Vec<OtInput> = Vec::new();
+    match g.int(0u32..4) {
+        0 => inputs = ot_witness_inputs(),
+        _ => {
+            let n = g.int(1u32..=OT_MAX_INPUTS as u32);
+            for _ in 0..n {
+                inputs.push(ot_input(g));
+            }
+        }
+    }
+    inputs.truncate(OT_MAX_INPUTS);
+    let case = OtCase { inputs };
+    if case.in_support() {
+        case
+    } else {
+        OtCase { inputs: ot_witness_inputs() }
+    }
+}
+
+fn shrink_ot(c: &OtCase, visitor: &mut dyn FnMut(OtCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let parent = c.clone();
+    let parent_size = c.size();
+    let emit = |cand: OtCase, visitor: &mut dyn FnMut(OtCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != parent && cand.size() < parent_size && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 {
+        let mut cand = c.clone();
+        cand.inputs.pop();
+        emit(cand, visitor)?;
+    }
+    for idx in 0..c.inputs.len() {
+        if c.inputs[idx].p1 > 0 {
+            let mut cand = c.clone();
+            cand.inputs[idx].p1 = 0;
+            emit(cand, visitor)?;
+        }
+        if c.inputs[idx].p0 > 0 {
+            let mut cand = c.clone();
+            cand.inputs[idx].p0 = 0;
+            emit(cand, visitor)?;
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_ot(c: &OtCase, g: &mut Source) -> OtCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = ot_input(g);
+    } else if m.inputs.len() < OT_MAX_INPUTS {
+        m.inputs.push(ot_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the oft_tag_ksock_pty_contract slice, shrinker/mutator attached.
+pub fn ot_gen() -> impl ephyra::Gen<Value = OtCase> {
+    gen_ot.with_shrink(shrink_ot).with_mutate(mutate_ot).boxed()
+}
+
+/// One-step shrink candidates for a case (A2-1089 regression helper).
+pub fn ot_shrink_candidates(c: &OtCase) -> Vec<OtCase> {
+    let mut v = Vec::new();
+    let _ = shrink_ot(c, &mut |cand| {
+        v.push(cand);
+        ControlFlow::Continue(())
+    });
+    v
+}
