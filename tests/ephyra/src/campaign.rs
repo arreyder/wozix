@@ -70,6 +70,7 @@ use crate::case::{
     AncCase, anc_gen,
     TpcCase, tpc_gen,
     WsbCase, wsb_gen,
+    CrtCase, crt_gen,
     LhiCase, LhiInput, lhi_gen,
     CdfCase, cdf_gen,
     MrrCase, mrr_gen,
@@ -1990,6 +1991,7 @@ find_arms! {
     "ansi_color_remote" => anc_gen(), AncCase, crate::ansi_color_remote::run_anc_clean;
     "top_coproc_panel" => tpc_gen(), TpcCase, crate::top_coproc_panel::run_tpc_clean;
     "wozix_ssh_bridge" => wsb_gen(), WsbCase, crate::wozix_ssh_bridge::run_wsb_clean;
+    "crtblank_screensaver" => crt_gen(), CrtCase, crate::crtblank_screensaver::run_crt_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4748,7 +4750,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 88] = [
+const SLICES: [(&str, SliceFn); 89] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4837,6 +4839,7 @@ const SLICES: [(&str, SliceFn); 88] = [
     ("ansi_color_remote", run_anc_slice),
     ("top_coproc_panel", run_tpc_slice),
     ("wozix_ssh_bridge", run_wsb_slice),
+    ("crtblank_screensaver", run_crt_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -7446,6 +7449,71 @@ fn run_wsb_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("wozix_ssh_bridge", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_crt_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<CrtCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_crtblank_screensaver", seed, budget), crt_gen(), |case: CrtCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind {
+                    0 => "parse_seconds".into(),
+                    1 => "argv_parse".into(),
+                    2 => "bouncing_mover".into(),
+                    3 => "escape_sequences".into(),
+                    _ => "idle_deadline".into(),
+                });
+                if inp.kind == 2 && inp.p1 == 40 {
+                    a.coverage.insert("mover_40col".into());
+                }
+                if inp.kind == 3 && inp.p0 == 1 {
+                    a.coverage.insert("mousetext_glyph".into());
+                }
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::crtblank_screensaver::run_crt_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::crtblank_screensaver::crt_witness_case());
+    let modes = crate::crtblank_screensaver::CRT_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::crtblank_screensaver::run_crt(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::crtblank_screensaver::run_crt(c, crate::crtblank_screensaver::CrtMut::Clean),
+            crate::crtblank_screensaver::run_crt(c, crate::crtblank_screensaver::CrtMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("crtblank_screensaver", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 fn run_pt_slice(seeds: &[u64], per_seed: u64) -> SliceReport {

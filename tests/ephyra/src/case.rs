@@ -19003,3 +19003,217 @@ fn mutate_wsb(c: &WsbCase, g: &mut Source) -> WsbCase {
 pub fn wsb_gen() -> impl ephyra::Gen<Value = WsbCase> {
     gen_wsb.with_shrink(shrink_wsb).with_mutate(mutate_wsb).boxed()
 }
+
+// ---- crtblank_screensaver slice (A2-1479, ROCK-89) ----
+
+/// Upper bound on inputs per `CrtCase` (witness bundle needs ~52).
+pub const CRT_MAX_INPUTS: usize = 64;
+
+/// `cb_parse_seconds` strings by index (shared driver/model table).
+pub const CRT_SECS: [&str; 16] = [
+    "", "0", "1", "007", "59", "300", "86400", "86401",
+    "99999", "9999999999999999999999", "12a", " 12", "12 ", "-5", "8640", "00086400",
+];
+
+/// argv tokens by code (shared driver/model table).
+pub const CRT_TOKENS: [&str; 16] = [
+    "-h", "--help", "-n", "-m", "--mousetext", "-c", "--clock", "-t",
+    "--timeout", "--timeout=60", "--timeout=0", "--timeout=86400", "--timeout=abc", "bogus", "59", "--timeout=",
+];
+
+/// argv scenarios by index, as token codes (shared driver/model table).
+pub const CRT_ARGV: [&[u32]; 16] = [
+    &[], &[0], &[1], &[2], &[3, 5], &[4, 6], &[7, 14], &[8, 14],
+    &[7], &[9], &[10], &[11, 2, 3], &[13], &[7, 12], &[15], &[5, 7, 11],
+];
+
+/// One crtblank_screensaver scenario:
+///   kind 0 (parse_seconds): `p0` = index into `CRT_SECS`;
+///   kind 1 (cb_parse): `p0` = index into `CRT_ARGV`;
+///   kind 2 (mover): `p0` = width, `p1` = cols, `p2` = rows,
+///   `p3` = steps;
+///   kind 3 (sequences): `p0` = 0 clear / 1 glyph / 2 move(`p1`=row,
+///   `p2`=col) / 3 clock(`p1`=secs), `p3` = buffer size;
+///   kind 4 (idle deadline): `p0` = now ticks, `p1` = timeout seconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CrtInput {
+    pub kind: u8,
+    pub p0: u32,
+    pub p1: u32,
+    pub p2: u32,
+    pub p3: u32,
+    pub p4: u32,
+    pub p5: u32,
+    pub p6: u32,
+    pub p7: u32,
+}
+
+impl CrtInput {
+    fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32, p4: u32, p5: u32, p6: u32, p7: u32) -> CrtInput {
+        CrtInput { kind, p0, p1, p2, p3, p4, p5, p6, p7 }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CrtCase {
+    pub inputs: Vec<CrtInput>,
+}
+
+impl CrtCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= CRT_MAX_INPUTS
+            && self.inputs.iter().all(|i| match i.kind {
+                0 => i.p0 <= 15 && i.p1 == 0 && i.p2 == 0 && i.p3 == 0 && i.p4 == 0 && i.p5 == 0 && i.p6 == 0 && i.p7 == 0,
+                1 => i.p0 <= 15 && i.p1 == 0 && i.p2 == 0 && i.p3 == 0 && i.p4 == 0 && i.p5 == 0 && i.p6 == 0 && i.p7 == 0,
+                2 => i.p0 <= 255 && i.p1 <= 255 && i.p2 <= 255 && i.p3 <= 2000
+                    && i.p4 == 0 && i.p5 == 0 && i.p6 == 0 && i.p7 == 0,
+                3 => i.p0 <= 3 && i.p3 <= 24 && i.p4 == 0 && i.p5 == 0 && i.p6 == 0 && i.p7 == 0
+                    && (i.p0 != 2 || (i.p1 <= 2000 && i.p2 <= 2000)),
+                4 => i.p1 <= 86400 && i.p2 == 0 && i.p3 == 0 && i.p4 == 0 && i.p5 == 0 && i.p6 == 0 && i.p7 == 0,
+                _ => false,
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64
+            + self.inputs.iter().map(|i| {
+                (i.kind as u64) + i.p0 as u64 + i.p1 as u64 + i.p2 as u64 + i.p3 as u64
+                    + i.p4 as u64 + i.p5 as u64 + i.p6 as u64 + i.p7 as u64
+            }).sum::<u64>()
+    }
+}
+
+/// One tripwire per `crtblank_screensaver::CRT_MUTATIONS` family.
+pub fn crt_witness_inputs() -> Vec<CrtInput> {
+    let mut v: Vec<CrtInput> = Vec::new();
+    for idx in 0..=15u32 {
+        v.push(CrtInput::new(0, idx, 0, 0, 0, 0, 0, 0, 0));
+    }
+    for idx in 0..=15u32 {
+        v.push(CrtInput::new(1, idx, 0, 0, 0, 0, 0, 0, 0));
+    }
+    for (w, c, r, s) in [
+        (2u32, 80u32, 24u32, 0u32), (2, 80, 24, 79), (2, 80, 24, 81),
+        (8, 80, 24, 500), (5, 40, 24, 200), (8, 40, 24, 1000),
+        (0, 80, 24, 10), (100, 80, 24, 10), (2, 3, 2, 20), (1, 1, 1, 5),
+        (2, 80, 24, 1920),
+    ] {
+        v.push(CrtInput::new(2, w, c, r, s, 0, 0, 0, 0));
+    }
+    for (k, a, b, n) in [
+        (0u32, 0u32, 0u32, 24u32), (0, 0, 0, 7), (0, 0, 0, 8),
+        (1, 0, 0, 24), (1, 0, 0, 2),
+        (2, 1, 1, 24), (2, 24, 80, 24), (2, 0, 0, 24), (2, 1000, 1000, 24),
+        (3, 0, 0, 24), (3, 3661, 0, 24), (3, 86399, 0, 24), (3, 86400, 0, 24),
+        (3, 45296, 0, 5), (3, 45296, 0, 6),
+    ] {
+        v.push(CrtInput::new(3, k, a, b, n, 0, 0, 0, 0));
+    }
+    for (now, t) in [(0u32, 300u32), (1000, 300), (1000, 1), (60, 86400)] {
+        v.push(CrtInput::new(4, now, t, 0, 0, 0, 0, 0, 0));
+    }
+    v
+}
+
+fn crt_input(g: &mut Source) -> CrtInput {
+    match g.int(0u32..5) {
+        0 => CrtInput::new(0, g.int(0u32..16), 0, 0, 0, 0, 0, 0, 0),
+        1 => CrtInput::new(1, g.int(0u32..16), 0, 0, 0, 0, 0, 0, 0),
+        2 => {
+            let cols = [1u32, 3, 40, 80, 240][g.int(0u32..5) as usize];
+            let rows = [1u32, 2, 24][g.int(0u32..3) as usize];
+            CrtInput::new(2, g.int(0u32..90), cols, rows, g.int(0u32..2001), 0, 0, 0, 0)
+        }
+        3 => CrtInput::new(
+            3, g.int(0u32..4), g.int(0u32..2001), g.int(0u32..2001), g.int(0u32..25), 0, 0, 0, 0,
+        ),
+        _ => CrtInput::new(4, g.int(0u32..100000), g.int(0u32..86401), 0, 0, 0, 0, 0, 0),
+    }
+}
+
+fn gen_crt(g: &mut Source) -> CrtCase {
+    let mut inputs: Vec<CrtInput> = Vec::new();
+    match g.int(0u32..5) {
+        0 => inputs = crt_witness_inputs(),
+        1 => {
+            for idx in 0..=15u32 {
+                inputs.push(CrtInput::new(1, idx, 0, 0, 0, 0, 0, 0, 0));
+            }
+        }
+        2 => {
+            let n = g.int(2usize..=CRT_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(crt_input(g));
+            }
+        }
+        3 => {
+            inputs = vec![crt_input(g), crt_input(g)];
+        }
+        _ => {
+            let n = g.int(1usize..=CRT_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(crt_input(g));
+            }
+        }
+    }
+    inputs.truncate(CRT_MAX_INPUTS);
+    CrtCase { inputs }
+}
+
+fn shrink_crt(c: &CrtCase, visitor: &mut dyn FnMut(CrtCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: CrtCase, visitor: &mut dyn FnMut(CrtCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(CrtCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        for field in 0..4usize {
+            let old = match field {
+                0 => c.inputs[i].p0,
+                1 => c.inputs[i].p1,
+                2 => c.inputs[i].p2,
+                _ => c.inputs[i].p3,
+            };
+            if old == 0 {
+                continue;
+            }
+            let mut cand = c.clone();
+            match field {
+                0 => cand.inputs[i].p0 = 0,
+                1 => cand.inputs[i].p1 = 0,
+                2 => cand.inputs[i].p2 = 0,
+                _ => cand.inputs[i].p3 = 0,
+            }
+            if !cand.in_support() {
+                continue;
+            }
+            try_visit(cand, visitor)?;
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_crt(c: &CrtCase, g: &mut Source) -> CrtCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = crt_input(g);
+    } else if m.inputs.len() < CRT_MAX_INPUTS {
+        m.inputs.push(crt_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the crtblank_screensaver slice, shrinker/mutator attached.
+pub fn crt_gen() -> impl ephyra::Gen<Value = CrtCase> {
+    gen_crt.with_shrink(shrink_crt).with_mutate(mutate_crt).boxed()
+}

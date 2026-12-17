@@ -35,6 +35,7 @@ pub mod a2xterm_mock_x11_spans;
 pub mod ansi_color_remote;
 pub mod top_coproc_panel;
 pub mod wozix_ssh_bridge;
+pub mod crtblank_screensaver;
 pub mod ramworks;
 pub mod runlevel;
 pub mod sched;
