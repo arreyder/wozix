@@ -16,10 +16,17 @@ headers in the same directory are scanned with it.
 
 Categories (each finding carries an exact file:line):
   prodos     ProDOS-era leftover tokens outside intentional tools
-  stub       TODO/FIXME/ENOSYS/unimplemented/stub markers
+  stub       real stub markers only (A2-1432 tightening): TODO/FIXME,
+             not-implemented/unimplemented diagnostics, ENOSYS-stub /
+             SDK-stub phrases, stub-until notes, or ENOSYS return paths
+             (return ENOSYS / return -ENOSYS, errno = ENOSYS)
+  stub-note  benign prose: bare "stub" word (access stub, return stub,
+             test stub) or ENOSYS handling (errno == ENOSYS fallbacks).
+             Recorded for triage; never downgrades status on its own.
   help       missing --help / usage handling
   path       ProDOS-style path assumptions (/PRODOS, S<D>D<n> prefixes)
 Status precedence: stubbed > needs-physical-check > minor-leftover > clean.
+Only prodos/path/help findings (or a real stub) downgrade a row.
 Output is deterministic: sorted names, sorted findings, no timestamps.
 """
 import argparse
@@ -34,9 +41,15 @@ KERNEL_TREE_NAMES = {"bye", "shutdown"}
 SOURCE_ALIAS = {"peek": "mem", "poke": "mem"}
 
 RE_PRODOS = re.compile(r"PRODOS", re.IGNORECASE)
-RE_STUB = re.compile(
-    r"TODO|FIXME|ENOSYS|unimplemented|not implemented|\bstub\b", re.IGNORECASE
+RE_STUB_REAL = re.compile(
+    r"\bTODO\b|\bFIXME\b|not implemented|unimplemented"
+    r"|ENOSYS stub|SDK stub|is a stub|stub until|stub implementation"
+    r"|errno\s*=\s*ENOSYS|return\s+-?ENOSYS\b",
+    re.IGNORECASE,
 )
+RE_STUB_PROSE = re.compile(r"\bstub\b|ENOSYS", re.IGNORECASE)
+# Back-compat alias: the tightened real-stub pattern.
+RE_STUB = RE_STUB_REAL
 RE_HELP = re.compile(r"--help|\busage\s*\(|usage:", re.IGNORECASE)
 RE_PATH = re.compile(r"/PRODOS|\b[Ss]\d[Dd]\d\b")
 
@@ -84,8 +97,10 @@ def scan_file(root, path, intentional):
     for i, line in enumerate(lines, 1):
         if RE_PRODOS.search(line) and not intentional:
             findings.append(("prodos", f"{rel}:{i}"))
-        if RE_STUB.search(line):
+        if RE_STUB_REAL.search(line):
             findings.append(("stub", f"{rel}:{i}"))
+        elif RE_STUB_PROSE.search(line):
+            findings.append(("stub-note", f"{rel}:{i}"))
         if RE_PATH.search(line) and not intentional:
             findings.append(("path", f"{rel}:{i}"))
     return findings, lines
@@ -148,7 +163,7 @@ def audit_tree(root):
         cats = {c for c, _ in findings}
         if "stub" in cats:
             status = "stubbed"
-        elif cats:
+        elif cats - {"stub-note"}:
             status = "minor-leftover"
         else:
             status = "clean"
@@ -234,12 +249,17 @@ def render(root, rows, tools, classic):
         out.append(f"- {status}: {counts.get(status, 0)}")
     out.append("")
     out.append(
-        "Status precedence: `stubbed` (TODO/FIXME/ENOSYS/unimplemented/stub "
-        "marker) > `needs-physical-check` (no lab source in `apps/maux/`, or "
+        "Status precedence: `stubbed` (real stub marker: TODO/FIXME, "
+        "not-implemented/unimplemented diagnostic, ENOSYS-stub/SDK-stub "
+        "phrase, stub-until note, or ENOSYS return path) > "
+        "`needs-physical-check` (no lab source in `apps/maux/`, or "
         "hard-link alias) > `minor-leftover` (ProDOS token, ProDOS-style "
-        "path, or missing `--help`/usage) > `clean`. A `stub` word hit can "
-        "be a benign comment word (for example an access-stub note); the "
-        "file:line citations are the triage queue, not proof of a stub."
+        "path, or missing `--help`/usage) > `clean`. Benign prose hits "
+        "(bare `stub` word such as an access-stub or return-stub note, or "
+        "ENOSYS fallback handling such as `errno == ENOSYS`) are recorded "
+        "as `stub-note` citations for triage and never downgrade a row "
+        "on their own (A2-1432 tightening; before it, a bare `stub` word "
+        "or any ENOSYS mention made the row `stubbed`)."
     )
     out.append("")
     out.append("## Per-command findings")

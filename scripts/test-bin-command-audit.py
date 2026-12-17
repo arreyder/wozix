@@ -8,6 +8,10 @@ Checks:
   3. Synthetic fixtures: a PRODOS leftover, a TODO stub, and a missing
      --help are each caught with exact file:line citations; a clean fixture
      stays clean.
+  3b. A2-1432 stub tightening: a real stub hit (TODO / ENOSYS-stub phrase)
+     is classified stubbed, while benign prose (access-stub comment,
+     errno == ENOSYS fallback handling) is only a stub-note and does not
+     downgrade the row.
   4. Two runs over the real tree produce byte-identical output, and the
      written docs/architecture/bin-command-audit.md matches a fresh render.
 """
@@ -52,6 +56,16 @@ def main():
           row_for(rows, "bye")["status"] == "needs-physical-check")
     check("prodoscp intentional-ProDOS not downgraded",
           row_for(rows, "prodoscp")["status"] == "clean")
+    check("real tree stubbed count is the tightened 3 (ln/lsx/readlink)",
+          sum(1 for r in rows if r["status"] == "stubbed") == 3)
+    check("mem access-stub prose is stub-note only, row clean",
+          row_for(rows, "mem")["status"] == "clean"
+          and any(c == "stub-note" for c, _ in row_for(rows, "mem")["findings"])
+          and not any(c == "stub" for c, _ in row_for(rows, "mem")["findings"]))
+    check("cogsfetch ENOSYS-fallback handling is not stubbed",
+          row_for(rows, "cogsfetch")["status"] != "stubbed")
+    check("readlink SDK ENOSYS-stub phrase is a real stub hit",
+          row_for(rows, "readlink")["status"] == "stubbed")
     check("every row has a known status",
           all(r["status"] in {"clean", "minor-leftover", "stubbed",
                               "needs-physical-check"} for r in rows))
@@ -67,7 +81,7 @@ def main():
         (fx / "apps/maux").mkdir(parents=True)
         (fx / "docs/architecture").mkdir(parents=True)
         (fx / "scripts/build-playground-card.sh").write_text(
-            'TOOLS="fxprodos fxstub fxclean prodoscp"\n')
+            'TOOLS="fxprodos fxstub fxclean fxbenign fxenosysstub prodoscp"\n')
         (fx / "scripts/build-direct-workstation-image.sh").write_text(
             'CLASSIC="fxprodos"\n')
         (fx / "apps/maux/fxprodos.c").write_text(
@@ -79,6 +93,14 @@ def main():
         (fx / "apps/maux/fxclean.c").write_text(
             "int main(void) { return 0; }\n"
             "static const char *u = \"usage: fxclean --help\\n\";\n")
+        (fx / "apps/maux/fxbenign.c").write_text(
+            "/* access stub note: goes through the stub for bank safety */\n"
+            "int main(void) { if (errno == ENOSYS) return 0; return 0; }\n"
+            "static const char *u = \"usage: fxbenign --help\\n\";\n")
+        (fx / "apps/maux/fxenosysstub.c").write_text(
+            "/* readlink(2) is the SDK ENOSYS stub until Phase 3b */\n"
+            "int main(void) { return 0; }\n"
+            "static const char *u = \"usage: fxenosysstub\\n\";\n")
         (fx / "apps/maux/prodoscp.c").write_text(
             "int main(void) { return 0; } /* PRODOS volume */\n"
             "static const char *u = \"usage: prodoscp\\n\";\n")
@@ -96,6 +118,14 @@ def main():
                   for c, loc in by_name["fxstub"]["findings"]))
         check("fixture fxclean stays clean",
               by_name["fxclean"]["status"] == "clean")
+        check("fixture fxbenign access-stub/ENOSYS-handling not stubbed",
+              by_name["fxbenign"]["status"] == "clean"
+              and not any(c == "stub" for c, _ in by_name["fxbenign"]["findings"])
+              and any(c == "stub-note" for c, _ in by_name["fxbenign"]["findings"]))
+        check("fixture fxenosysstub ENOSYS-stub phrase is stubbed",
+              by_name["fxenosysstub"]["status"] == "stubbed"
+              and any(c == "stub" and loc.endswith(":1")
+                      for c, loc in by_name["fxenosysstub"]["findings"]))
         check("fixture prodoscp intentional stays clean",
               by_name["prodoscp"]["status"] == "clean")
         # Missing-help fixture: no usage anywhere.
