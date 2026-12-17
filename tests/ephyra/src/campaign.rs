@@ -75,6 +75,7 @@ use crate::case::{
     CbgCase, cbg_gen,
     AslCase, asl_gen,
     DctCase, dct_gen,
+    Rc3Case, rc3_gen,
     LhiCase, LhiInput, lhi_gen,
     CdfCase, cdf_gen,
     MrrCase, mrr_gen,
@@ -2000,6 +2001,7 @@ find_arms! {
     "crtblank_color_gate" => cbg_gen(), CbgCase, crate::crtblank_color_gate::run_cbg_clean;
     "a2xterm_sgr_lc_overlay" => asl_gen(), AslCase, crate::a2xterm_sgr_lc_overlay::run_asl_clean;
     "dead_code_trampolines" => dct_gen(), DctCase, crate::dead_code_trampolines::run_dct_clean;
+    "rc3_p0_fixes" => rc3_gen(), Rc3Case, crate::rc3_p0_fixes::run_rc3_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4758,7 +4760,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 93] = [
+const SLICES: [(&str, SliceFn); 94] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4852,6 +4854,7 @@ const SLICES: [(&str, SliceFn); 93] = [
     ("crtblank_color_gate", run_cbg_slice),
     ("a2xterm_sgr_lc_overlay", run_asl_slice),
     ("dead_code_trampolines", run_dct_slice),
+    ("rc3_p0_fixes", run_rc3_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -7798,6 +7801,78 @@ fn run_dct_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("dead_code_trampolines", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_rc3_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<Rc3Case>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_rc3_p0_fixes", seed, budget), rc3_gen(), |case: Rc3Case| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            for inp in &case.inputs {
+                match inp.kind {
+                    0 => { a.coverage.insert("cogs_engine_op".into()); }
+                    1 => { a.coverage.insert("cogs_lease_op".into()); }
+                    _ => {
+                        a.coverage.insert("inetd_conf".into());
+                        a.coverage.insert(if inp.p0 > 1200 {
+                            "inetd_header_gt1200".into()
+                        } else if inp.p0 > 0 {
+                            "inetd_header".into()
+                        } else {
+                            "inetd_no_header".into()
+                        });
+                        if inp.p2 == 1 {
+                            a.coverage.insert("inetd_highbit".into());
+                        }
+                        if inp.p3 > 0 {
+                            a.coverage.insert("inetd_cr_eol".into());
+                        }
+                    }
+                }
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::rc3_p0_fixes::run_rc3_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::rc3_p0_fixes::rc3_witness_case());
+    let modes = crate::rc3_p0_fixes::RC3_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::rc3_p0_fixes::run_rc3(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::rc3_p0_fixes::run_rc3(c, crate::rc3_p0_fixes::Rc3Mut::Clean),
+            crate::rc3_p0_fixes::run_rc3(c, crate::rc3_p0_fixes::Rc3Mut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("rc3_p0_fixes", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 fn run_pt_slice(seeds: &[u64], per_seed: u64) -> SliceReport {

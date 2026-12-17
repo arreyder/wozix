@@ -20238,7 +20238,7 @@ fn shrink_dct(c: &DctCase, visitor: &mut dyn FnMut(DctCase) -> ControlFlow<()>) 
     // always in support and always different, so a candidate always exists.
     let parent = c.clone();
     let parent_size = c.size();
-    let mut emit = |cand: DctCase, visitor: &mut dyn FnMut(DctCase) -> ControlFlow<()>| -> ControlFlow<()> {
+    let emit = |cand: DctCase, visitor: &mut dyn FnMut(DctCase) -> ControlFlow<()>| -> ControlFlow<()> {
         if cand != parent && cand.size() < parent_size && cand.in_support() {
             visitor(cand)?;
         }
@@ -20304,6 +20304,259 @@ pub fn dct_gen() -> impl ephyra::Gen<Value = DctCase> {
 pub fn dct_shrink_candidates(c: &DctCase) -> Vec<DctCase> {
     let mut v = Vec::new();
     let _ = shrink_dct(c, &mut |cand| {
+        v.push(cand);
+        ControlFlow::Continue(())
+    });
+    v
+}
+
+// ---------------------------------------------------------------
+// ROCK-94 `rc3_p0_fixes` (A2-1496): A2-1492 physical RC3 fix inputs.
+//   kind 0: cogs engine op sequence (garbage/zero opens, close, second)
+//   kind 1: lease op sequence (acquire/release/break on a real file)
+//   kind 2: /etc/inetd.conf text scenario (comment header + services)
+// ---------------------------------------------------------------
+
+/// Upper bound on inputs per `Rc3Case`.
+pub const RC3_MAX_INPUTS: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rc3Input {
+    pub kind: u8,
+    pub p0: u32,
+    pub p1: u32,
+    pub p2: u32,
+    pub p3: u32,
+    pub p4: u32,
+    pub p5: u32,
+    pub p6: u32,
+    pub p7: u32,
+}
+
+impl Rc3Input {
+    fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32, p4: u32, p5: u32, p6: u32, p7: u32) -> Rc3Input {
+        Rc3Input { kind, p0, p1, p2, p3, p4, p5, p6, p7 }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rc3Case {
+    pub inputs: Vec<Rc3Input>,
+}
+
+impl Rc3Case {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > RC3_MAX_INPUTS {
+            return false;
+        }
+        let engines = self.inputs.iter().filter(|i| i.kind == 0).count();
+        let leases = self.inputs.iter().filter(|i| i.kind == 1).count();
+        let configs = self.inputs.iter().filter(|i| i.kind == 2).count();
+        if engines > 12 || leases > 12 || configs > 4 {
+            return false;
+        }
+        let mut services = 0u32;
+        for i in &self.inputs {
+            match i.kind {
+                0 => {
+                    if i.p0 > 5 || [i.p1, i.p2, i.p3, i.p4, i.p5, i.p6, i.p7].iter().any(|v| *v != 0) {
+                        return false;
+                    }
+                }
+                1 => {
+                    if i.p0 > 6 || [i.p1, i.p2, i.p3, i.p4, i.p5, i.p6, i.p7].iter().any(|v| *v != 0) {
+                        return false;
+                    }
+                }
+                2 => {
+                    if i.p0 > 3000 || !(1..=3).contains(&i.p1) || i.p2 > 1 || i.p3 > 2 || i.p4 > 1 {
+                        return false;
+                    }
+                    if i.p5 < 1 || i.p5 > 60000 || !(1..=4).contains(&i.p6) || i.p7 > 400 {
+                        return false;
+                    }
+                    if i.p5 + i.p1 > 65535 {
+                        return false;
+                    }
+                    if i.p0 + i.p7 + i.p1 * 200 > 4000 {
+                        return false;
+                    }
+                    services += i.p1;
+                }
+                _ => return false,
+            }
+        }
+        services <= 4
+    }
+
+    /// Structural size for the one-step shrinker (A2-1089): every
+    /// candidate that clears a field must be strictly smaller.
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 2
+            + self.inputs.iter().map(|i| match i.kind {
+                0 | 1 => 1 + i.p0 as u64,
+                _ => {
+                    1 + (i.p0 / 64) as u64 + i.p1 as u64 + i.p2 as u64 + i.p3 as u64
+                        + i.p4 as u64 + (i.p5 / 1024) as u64 + i.p6 as u64 + (i.p7 / 64) as u64
+                }
+            }).sum::<u64>()
+    }
+}
+
+/// One tripwire per `rc3_p0_fixes::RC3_MUTATIONS` family.
+pub fn rc3_witness_inputs() -> Vec<Rc3Input> {
+    vec![
+        // Engine: garbage stack aq opens, a second opener is EBUSY,
+        // a close releases so the next open succeeds.
+        Rc3Input::new(0, 0, 0, 0, 0, 0, 0, 0, 0),
+        Rc3Input::new(0, 3, 0, 0, 0, 0, 0, 0, 0),
+        Rc3Input::new(0, 2, 0, 0, 0, 0, 0, 0, 0),
+        Rc3Input::new(0, 3, 0, 0, 0, 0, 0, 0, 0),
+        Rc3Input::new(0, 4, 0, 0, 0, 0, 0, 0, 0),
+        // Lease: acquire, EBUSY, release, re-acquire, break, break-absent.
+        Rc3Input::new(1, 0, 0, 0, 0, 0, 0, 0, 0),
+        Rc3Input::new(1, 1, 0, 0, 0, 0, 0, 0, 0),
+        Rc3Input::new(1, 2, 0, 0, 0, 0, 0, 0, 0),
+        Rc3Input::new(1, 4, 0, 0, 0, 0, 0, 0, 0),
+        Rc3Input::new(1, 3, 0, 0, 0, 0, 0, 0, 0),
+        Rc3Input::new(1, 5, 0, 0, 0, 0, 0, 0, 0),
+        // Inetd: the shipped-conf shape (service past byte 1200), plus a
+        // high-bit CRLF file and a small multi-service config.
+        Rc3Input::new(2, 1500, 1, 0, 0, 0, 2323, 2, 0),
+        Rc3Input::new(2, 0, 2, 1, 1, 1, 23, 1, 200),
+        Rc3Input::new(2, 100, 1, 0, 2, 0, 80, 4, 50),
+    ]
+}
+
+fn rc3_input(g: &mut Source) -> Rc3Input {
+    match g.int(0u32..3) {
+        0 => Rc3Input::new(0, g.int(0u32..6), 0, 0, 0, 0, 0, 0, 0),
+        1 => Rc3Input::new(1, g.int(0u32..7), 0, 0, 0, 0, 0, 0, 0),
+        _ => Rc3Input::new(
+            2,
+            g.int(0u32..3001),
+            g.int(1u32..4),
+            g.int(0u32..2),
+            g.int(0u32..3),
+            g.int(0u32..2),
+            g.int(1u32..60001),
+            g.int(1u32..5),
+            g.int(0u32..401),
+        ),
+    }
+}
+
+fn gen_rc3(g: &mut Source) -> Rc3Case {
+    let mut inputs: Vec<Rc3Input> = Vec::new();
+    match g.int(0u32..5) {
+        0 => inputs = rc3_witness_inputs(),
+        1 => {
+            // engine story then lease story
+            for op in [0u32, 3, 2, 3, 4] {
+                inputs.push(Rc3Input::new(0, op, 0, 0, 0, 0, 0, 0, 0));
+            }
+            for op in [0u32, 1, 2, 4, 3, 5] {
+                inputs.push(Rc3Input::new(1, op, 0, 0, 0, 0, 0, 0, 0));
+            }
+        }
+        2 => inputs.push(Rc3Input::new(
+            2,
+            g.int(0u32..3001),
+            g.int(1u32..4),
+            g.int(0u32..2),
+            g.int(0u32..3),
+            g.int(0u32..2),
+            g.int(1u32..60001),
+            g.int(1u32..5),
+            g.int(0u32..401),
+        )),
+        _ => {
+            let n = g.int(1u32..=RC3_MAX_INPUTS as u32);
+            for _ in 0..n {
+                inputs.push(rc3_input(g));
+            }
+        }
+    }
+    inputs.truncate(RC3_MAX_INPUTS);
+    let case = Rc3Case { inputs };
+    if case.in_support() {
+        case
+    } else {
+        Rc3Case { inputs: rc3_witness_inputs() }
+    }
+}
+
+fn shrink_rc3(c: &Rc3Case, visitor: &mut dyn FnMut(Rc3Case) -> ControlFlow<()>) -> ControlFlow<()> {
+    let parent = c.clone();
+    let parent_size = c.size();
+    let emit = |cand: Rc3Case, visitor: &mut dyn FnMut(Rc3Case) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != parent && cand.size() < parent_size && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 {
+        let mut cand = c.clone();
+        cand.inputs.pop();
+        emit(cand, visitor)?;
+    }
+    for idx in 0..c.inputs.len() {
+        let orig = c.inputs[idx];
+        let fields: &[(usize, u32)] = match orig.kind {
+            0 | 1 => &[(0, 0)],
+            _ => &[
+                (0, 0),
+                (2, 0),
+                (3, 0),
+                (4, 0),
+                (7, 0),
+            ],
+        };
+        for (field, val) in fields {
+            let mut cand = c.clone();
+            let f = match field {
+                0 => &mut cand.inputs[idx].p0,
+                2 => &mut cand.inputs[idx].p2,
+                3 => &mut cand.inputs[idx].p3,
+                4 => &mut cand.inputs[idx].p4,
+                _ => &mut cand.inputs[idx].p7,
+            };
+            if *f == *val {
+                continue;
+            }
+            *f = *val;
+            emit(cand, visitor)?;
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_rc3(c: &Rc3Case, g: &mut Source) -> Rc3Case {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        match g.int(0u32..2) {
+            0 => m.inputs[i] = rc3_input(g),
+            _ => m.inputs[i].p0 = g.int(0u32..3001),
+        }
+    } else if m.inputs.len() < RC3_MAX_INPUTS {
+        m.inputs.push(rc3_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the rc3_p0_fixes slice, shrinker/mutator attached.
+pub fn rc3_gen() -> impl ephyra::Gen<Value = Rc3Case> {
+    gen_rc3.with_shrink(shrink_rc3).with_mutate(mutate_rc3).boxed()
+}
+
+/// One-step shrink candidates for a case (A2-1089 regression helper).
+pub fn rc3_shrink_candidates(c: &Rc3Case) -> Vec<Rc3Case> {
+    let mut v = Vec::new();
+    let _ = shrink_rc3(c, &mut |cand| {
         v.push(cand);
         ControlFlow::Continue(())
     });
