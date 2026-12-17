@@ -7,12 +7,14 @@
  * The steps and their failure shapes:
  *   literal      the dotted-quad parse, no I/O;
  *   /etc/hosts   up to 2 KiB read, the pure rc_hosts_lookup parser;
+ *   CoGS $0B     an installed maux_resolve_chip_fn (A2-1397/A2-1416): the
+ *                owned service's RESOLVE.  It runs first because the card
+ *                answers from its own network; any failure (ENODEV/EBUSY/
+ *                timeout/ERROR) falls through to the next step, so a machine
+ *                without a card keeps the exact old behaviour;
  *   DNS          /etc/resolv.conf first `nameserver`, an A query over
  *                ksock UDP:53, `search`/`domain` suffix candidates for a bare
- *                name, 4 s per attempt; ENODEV/ENOSYS means "no chip" and
- *                hands over to the optional backends at once;
- *   CoGS $0B     an installed maux_resolve_chip_fn (none in-tree: no userland
- *                syscall exposes the CoGS driver entry -- fail closed);
+ *                name, 4 s per attempt; ENODEV/ENOSYS means "no chip";
  *   gateway      net_resolve() (a2netgw CmdResolve over the SSC) unless the
  *                caller refused it.
  */
@@ -197,16 +199,18 @@ static MAUX_NOINLINE int resolve_list(const char *name, char *out, unsigned cap,
     n = hosts_lookup(name, out, cap);
     if (n > 0)
         return n;
+    if (chip_backend) {
+        ip4_addr one;
+        if (chip_backend(name, &one) == 0)
+            return list_addrs(&one, 1, out, cap);
+        /* ENODEV/EBUSY/timeout/ERROR: keep errno for the final failure, but
+         * try the W5100/65C02 DNS path exactly as before. */
+    }
     {
         ip4_addr addrs[RC_MAX_ADDRS];
         int got = chip_dns(name, addrs, RC_MAX_ADDRS);
         if (got > 0)
             return list_addrs(addrs, got, out, cap);
-    }
-    if (chip_backend) {
-        ip4_addr one;
-        if (chip_backend(name, &one) == 0)
-            return list_addrs(&one, 1, out, cap);
     }
     if (gateway) {
         int g = net_resolve(name, out, cap);

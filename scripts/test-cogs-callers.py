@@ -78,10 +78,13 @@ def check_wiring():
                    "cogs_port cogs_open resolve_cogs", "random"):
         check(needle in mk, "Makefile wires %s" % needle)
     rc = read(os.path.join(COMMON, "resolve_cogs.c"))
-    for needle in ("cogs_aq_resolve_build", "COGS_RESOLVE_OP",
-                   "maux_resolve_set_chip_backend", "maux_kstat_hw",
-                   "ENOSYS", "cogs_open_default"):
+    for needle in ("maux_resolve_set_chip_backend", "maux_kstat_hw",
+                   "ENOSYS", "cogs_open_default", "cogs_aq_resolve_once"):
         check(needle in rc, "resolve_cogs.c wires %s" % needle)
+    async_src = read(os.path.join(COMMON, "cogs_async.c"))
+    for needle in ("cogs_aq_resolve_build", "COGS_RESOLVE_OP",
+                   "cogs_aq_resolve_once"):
+        check(needle in async_src, "cogs_async.c wires %s" % needle)
     check("maux_resolve_install_cogs" in read(os.path.join(APPS, "host.c")),
           "host.c installs the CoGS RESOLVE backend")
     rand = read(os.path.join(COMMON, "random.c"))
@@ -110,6 +113,13 @@ def check_wiring():
           "sha256sum's HASH offer uses the shared opener and one-shot helper")
     check("cogs_aq_hash_once" in read(os.path.join(INC, "cogs.h")),
           "<cogs.h> declares cogs_aq_hash_once")
+    check("cogs_aq_resolve_once" in read(os.path.join(INC, "cogs.h")),
+          "<cogs.h> declares cogs_aq_resolve_once")
+    resolve = read(os.path.join(COMMON, "resolve.c"))
+    check(resolve.index("if (chip_backend)") < resolve.index("chip_dns(name"),
+          "resolve.c tries the CoGS backend before the W5100 UDP DNS path")
+    check("cogs_aq_resolve_once" in read(os.path.join(COMMON, "resolve_cogs.c")),
+          "resolve_cogs.c drives the shared resolve-once helper")
 
 
 def main():
@@ -117,8 +127,8 @@ def main():
         build_run(tmp, "cogs_callers_host_test",
                   [os.path.join(COMMON, "cogs_async.c"),
                    os.path.join(TESTDIR, "cogs_callers_host_test.c")],
-                  ("resolve:", "random:", "hash:", "sha256:", "txn:", "absent",
-                   "busy"))
+                  ("resolve:", "resolve-once:", "random:", "hash:", "sha256:",
+                   "txn:", "absent", "busy"))
         build_run(tmp, "random_host_test",
                   [os.path.join(COMMON, "random.c"),
                    os.path.join(TESTDIR, "random_host_test.c")],

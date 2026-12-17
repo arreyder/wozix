@@ -354,6 +354,85 @@ static void test_sha256sum(void)
           "sha256: deadline closes the session");
 }
 
+/* ---- cogs_aq_resolve_once (A2-1416) -------------------------------------
+ * The owned-service RESOLVE helper: one $0B submit, poll to the $8B reply,
+ * digest the first IPv4 and close the session on every path.  The scripted
+ * FIFO covers the reply, DNS_FAIL, a malformed address list, ERROR and the
+ * deadline; the open-level ENODEV/EBUSY fallbacks are the transaction tests
+ * below. */
+
+static void test_resolve_once(void)
+{
+    static struct cogs_aq aq;
+    static struct fake f;
+    uint32_t ip = 0;
+
+    memset(&aq, 0, sizeof aq);
+    memset(&f, 0, sizeof f);
+    sha_fake = &f;
+    check(cogs_aq_open(&aq, &XPORT, &f) == 0, "resolve-once: session opens");
+    {
+        const unsigned char ok[] = { 0, 1, 93, 184, 216, 34 };
+        fx_push(&f, COGS_RESOLVE_REPLY, ok, sizeof ok);
+    }
+    check(cogs_aq_resolve_once(&aq, "example.com", &ip, 1000, NULL) == 0 &&
+          ip == 0x5DB8D822u, "resolve-once: $8B reply fills the IPv4");
+    check(f.sn == 1 && f.sent[0].op == COGS_RESOLVE_OP && f.sent[0].len == 11,
+          "resolve-once: one $0B frame carries the name");
+    check(aq.state == COGS_AQ_CLOSED && f.lease == 0 && f.acq == f.rel,
+          "resolve-once: success closes the session");
+
+    /* DNS_FAIL: result 2, no addresses -> ENOENT (the UDP path follows). */
+    memset(&aq, 0, sizeof aq);
+    memset(&f, 0, sizeof f);
+    check(cogs_aq_open(&aq, &XPORT, &f) == 0, "resolve-once: fail session opens");
+    {
+        const unsigned char nf[] = { 2, 0 };
+        fx_push(&f, COGS_RESOLVE_REPLY, nf, sizeof nf);
+    }
+    check(cogs_aq_resolve_once(&aq, "nope.invalid", &ip, 1000, NULL) == -1 &&
+          errno == ENOENT, "resolve-once: DNS_FAIL is ENOENT");
+    check(aq.state == COGS_AQ_CLOSED && f.lease == 0 && f.acq == f.rel,
+          "resolve-once: DNS_FAIL closes the session");
+
+    /* A truncated address list (naddr 1 but only two bytes) is refused. */
+    memset(&aq, 0, sizeof aq);
+    memset(&f, 0, sizeof f);
+    check(cogs_aq_open(&aq, &XPORT, &f) == 0, "resolve-once: short session opens");
+    {
+        const unsigned char short_[] = { 0, 1, 93, 184 };
+        fx_push(&f, COGS_RESOLVE_REPLY, short_, sizeof short_);
+    }
+    check(cogs_aq_resolve_once(&aq, "example.com", &ip, 1000, NULL) == -1 &&
+          errno == ENOENT, "resolve-once: a truncated address list is refused");
+    check(aq.state == COGS_AQ_CLOSED && f.lease == 0 && f.acq == f.rel,
+          "resolve-once: malformed reply closes the session");
+
+    /* ERROR $93: the card refused; EHOSTUNREACH and one submit. */
+    memset(&aq, 0, sizeof aq);
+    memset(&f, 0, sizeof f);
+    check(cogs_aq_open(&aq, &XPORT, &f) == 0, "resolve-once: error session opens");
+    {
+        const unsigned char err[] = { 0xFF, 6 };
+        fx_push(&f, COGS_AQ_ERROR, err, sizeof err);
+    }
+    check(cogs_aq_resolve_once(&aq, "example.com", &ip, 1000, NULL) == -1 &&
+          errno == EHOSTUNREACH && f.sn == 1,
+          "resolve-once: ERROR is EHOSTUNREACH after one submit");
+    check(aq.state == COGS_AQ_CLOSED && f.lease == 0 && f.acq == f.rel,
+          "resolve-once: ERROR closes the session");
+
+    /* The deadline: a silent card, one TIMEOUT through the idle wait. */
+    memset(&aq, 0, sizeof aq);
+    memset(&f, 0, sizeof f);
+    sha_fake = &f;
+    check(cogs_aq_open(&aq, &XPORT, &f) == 0, "resolve-once: silent session opens");
+    check(cogs_aq_resolve_once(&aq, "example.com", &ip, 10, sha_tick) == -1 &&
+          errno == ETIMEDOUT, "resolve-once: a silent card is ETIMEDOUT");
+    check(aq.state == COGS_AQ_CLOSED && f.lease == 0 && f.acq == f.rel,
+          "resolve-once: deadline closes the session");
+}
+
 /* ---- transactions over the scripted FIFO --------------------------------- */
 
 static void test_transactions(void)
@@ -469,6 +548,7 @@ int main(void)
     test_resolve();
     test_random();
     test_hash();
+    test_resolve_once();
     test_sha256sum();
     test_transactions();
     printf("cogs_callers_host_test: %d checks, %d failed\n", checks, fails);

@@ -37,71 +37,17 @@ static void tick_wait(void)
         (void)maux_poll(0, tick.ticks + 6);
 }
 
-/* Drive one submitted RESOLVE to its $8B reply. Returns 0 and the first
- * address, or -1 with errno. */
-static int cogs_resolve_once(struct cogs_aq *aq, const char *name,
-                             ip4_addr *out)
-{
-    unsigned char req[COGS_RESOLVE_NAME_MAX + 3];
-    struct cogs_aq_event ev;
-    unsigned char addrs[4][4];
-    int rlen, rc = -1;
-
-    rlen = cogs_aq_resolve_build(name, req, sizeof req);
-    if (rlen < 0 ||
-        cogs_aq_submit(aq, COGS_RESOLVE_OP, COGS_RESOLVE_REPLY,
-                       req, (unsigned)rlen, 8000) != 0) {
-        errno = EIO;
-        return -1;
-    }
-    for (;;) {
-        int r = cogs_aq_poll(aq, &ev);
-
-        if (r < 0)
-            break;                      /* transport error, errno set */
-        if (r == 0) {
-            tick_wait();
-            continue;
-        }
-        if (ev.kind == COGS_AQ_ERROR) {
-            errno = EHOSTUNREACH;       /* the card refused this name */
-            break;
-        }
-        if (ev.kind == COGS_AQ_TIMEOUT) {
-            errno = ETIMEDOUT;
-            break;
-        }
-        if (ev.kind == COGS_RESOLVE_REPLY) {
-            int n = cogs_aq_resolve_parse(cogs_aq_payload(aq), ev.len,
-                                          addrs, 4);
-            if (n > 0) {
-                const unsigned char *b = addrs[0];
-                *out = ((ip4_addr)b[0] << 24) | ((ip4_addr)b[1] << 16) |
-                       ((ip4_addr)b[2] << 8) | (ip4_addr)b[3];
-                rc = 0;
-            } else if (errno == 0) {
-                errno = ENOENT;
-            }
-            break;
-        }
-        /* any other event: the service counted it, keep polling */
-    }
-    return rc;
-}
-
-/* The installed backend: one open session, one transaction. */
+/* The installed backend: one open session, one transaction (the helper
+ * closes the session on success and on every failure path). */
 static int maux_resolve_cogs(const char *name, ip4_addr *out)
 {
     static struct cogs_aq aq;
     static struct cogs_port port;
-    int rc;
 
     cogs_aq_close(&aq);                 /* an earlier call may have failed */
     if (cogs_open_default(&aq, &port, 0) != 0)
         return -1;                      /* ENODEV/EBUSY: fail closed */
-    rc = cogs_resolve_once(&aq, name, out);
-    cogs_aq_close(&aq);
-    return rc;
+    return cogs_aq_resolve_once(&aq, name, out, 8000, tick_wait);
 }
 
 int maux_resolve_install_cogs(void)

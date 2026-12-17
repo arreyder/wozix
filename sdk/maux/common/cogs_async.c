@@ -304,6 +304,62 @@ int cogs_aq_resolve_worthwhile(int hw_has_cogs)
     return hw_has_cogs != 0;
 }
 
+/* cc65 cannot put the 256-byte name buffer on the soft stack; the service
+ * is single-owner, so one file-scope staging name is enough. */
+static unsigned char resolve_req[COGS_RESOLVE_NAME_MAX + 1];
+
+int cogs_aq_resolve_once(struct cogs_aq *aq, const char *host, uint32_t *out,
+                         unsigned deadline_ms, void (*idle)(void))
+{
+    unsigned char addrs[4][4];
+    struct cogs_aq_event ev;
+    int rlen;
+
+    if (!aq || !out)
+        return -1;
+    rlen = cogs_aq_resolve_build(host, resolve_req, sizeof resolve_req);
+    if (rlen < 0 ||
+        cogs_aq_submit(aq, COGS_RESOLVE_OP, COGS_RESOLVE_REPLY, resolve_req,
+                       (unsigned)rlen, deadline_ms) != 0) {
+        cogs_aq_close(aq);
+        return -1;
+    }
+    for (;;) {
+        int r = cogs_aq_poll(aq, &ev);
+
+        if (r < 0)
+            break;
+        if (r == 0) {
+            if (idle)
+                idle();
+            continue;
+        }
+        if (ev.kind == COGS_AQ_ERROR) {
+            errno = EHOSTUNREACH;
+            break;
+        }
+        if (ev.kind == COGS_AQ_TIMEOUT) {
+            errno = ETIMEDOUT;
+            break;
+        }
+        if (ev.kind == COGS_RESOLVE_REPLY) {
+            int n = cogs_aq_resolve_parse(cogs_aq_payload(aq), ev.len,
+                                          addrs, 4);
+            if (n > 0) {
+                const unsigned char *b = addrs[0];
+                *out = ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) |
+                       ((uint32_t)b[2] << 8) | (uint32_t)b[3];
+                cogs_aq_close(aq);
+                return 0;
+            }
+            errno = ENOENT;
+            break;
+        }
+    }
+    cogs_aq_close(aq);
+    return -1;
+}
+
 int cogs_aq_random_build(unsigned count, unsigned char *buf, unsigned cap)
 {
     if (!buf || cap < 1 || count == 0 || count > COGS_RANDOM_MAX) {

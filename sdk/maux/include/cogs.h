@@ -30,6 +30,7 @@
  * exercised on the host by cogs_async_host_test.c -- no card, no guest. */
 #ifndef _MAUX_COGS_H
 #define _MAUX_COGS_H
+#include <stdint.h>             /* uint32_t for the resolve-once address */
 
 /* Frame opcodes of the async events this service preserves. */
 #define COGS_AQ_DATA      0x91  /* stream payload for an in-flight transaction */
@@ -186,6 +187,14 @@ int cogs_aq_resolve_parse(const unsigned char *p, unsigned len,
 /* Fallback decision, pure: the card path is worthwhile when the op-3 map
  * proves a CoGS. Anything else is the ksock/netd/gateway order. */
 int cogs_aq_resolve_worthwhile(int hw_has_cogs);
+
+/* One RESOLVE ($0B) transaction on an already-open session (A2-1416):
+ * build, submit, poll to the $8B reply (idle between empty polls) and close
+ * the session on every path. 0 fills *out (network-order IPv4 as a 32-bit
+ * value) from the first returned address; -1 sets errno: ENOENT (DNS_FAIL or
+ * no address), EHOSTUNREACH (NOT_JOINED / ERROR $93), ETIMEDOUT (deadline). */
+int cogs_aq_resolve_once(struct cogs_aq *aq, const char *host, uint32_t *out,
+                         unsigned deadline_ms, void (*idle)(void));
 
 /* ---- RANDOM ($31, reply $B1) (A2-1397) ----
  *
