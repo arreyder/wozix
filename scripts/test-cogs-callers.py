@@ -85,12 +85,22 @@ def check_wiring():
     check("maux_resolve_install_cogs" in read(os.path.join(APPS, "host.c")),
           "host.c installs the CoGS RESOLVE backend")
     rand = read(os.path.join(COMMON, "random.c"))
-    for needle in ("COGS_RANDOM_OP", "cogs_open_default", "maux_random_seed",
-                   "maux_random_bytes"):
+    for needle in ("cogs_aq_random_once", "cogs_open_default",
+                   "maux_random_seed", "maux_random_bytes"):
         check(needle in rand, "random.c wires %s" % needle)
     for tool in ("fortune.c", "gopherd.c"):
         check("maux_random_seed" in read(os.path.join(APPS, tool)),
               "%s seeds from maux_random_seed" % tool)
+    check("cogs_aq_random_once" in rand,
+          "random.c uses the one-shot RANDOM helper")
+    check("cogs_aq_random_once" in read(os.path.join(INC, "cogs.h")),
+          "<cogs.h> declares cogs_aq_random_once")
+    rand_tool = read(os.path.join(APPS, "rand.c"))
+    for needle in ("maux_random_bytes", "maux_random_seed", "RANDOM ($31)"):
+        check(needle in rand_tool, "rand.c wires %s" % needle)
+    play = read(os.path.join(ROOT, "scripts", "build-playground-card.sh"))
+    check("rand" in play.split('TOOLS="', 1)[1].split('"', 1)[0].split(),
+          "rand ships in the playground tool list")
     hdr = read(os.path.join(INC, "cogs.h"))
     for needle in ("cogs_aq_resolve_parse", "cogs_aq_random_parse",
                    "COGS_RESOLVE_REPLY", "COGS_RANDOM_REPLY"):

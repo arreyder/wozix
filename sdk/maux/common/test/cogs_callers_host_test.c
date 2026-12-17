@@ -223,6 +223,122 @@ static void test_random(void)
           "random: hwcap and a nonzero length gate it");
 }
 
+/* ---- RANDOM ($31) through one owned session (A2-1413) -------------------
+ * /bin/rand's card path: cogs_aq_random_once() fills len bytes (chunked at
+ * 255), closes the session on every path and never leaks the lease.  A
+ * scripted $B1 reply with a non-zero pattern pins the exact bytes; ERROR,
+ * a short reply, a mid-stream failure and a deadline each fall back with
+ * the session closed and no retry. */
+
+static struct fake *rand_fake;
+
+static void rand_tick(void) { rand_fake->clock += 100; }
+
+static void test_random_once(void)
+{
+    static struct cogs_aq aq;
+    static struct fake f;
+    static unsigned char out[300], want[300];
+    unsigned i;
+
+    for (i = 0; i < sizeof want; ++i)
+        want[i] = (unsigned char)(0xA5 ^ (i * 31));
+
+    /* (a) the happy path: exact bytes, one frame, session closed. */
+    memset(&aq, 0, sizeof aq);
+    memset(&f, 0, sizeof f);
+    check(cogs_aq_open(&aq, &XPORT, &f) == 0, "random: session opens");
+    fx_push(&f, COGS_RANDOM_REPLY, want, 16);
+    check(cogs_aq_random_once(&aq, out, 16, 1000, NULL) == 0 &&
+          memcmp(out, want, 16) == 0,
+          "random: the card's $B1 bytes are exact");
+    check(f.sn == 1 && f.sent[0].op == COGS_RANDOM_OP &&
+          f.sent[0].len == 1 && f.sent[0].payload[0] == 16,
+          "random: one frame, one count byte");
+    check(aq.state == COGS_AQ_CLOSED && f.lease == 0 && f.acq == f.rel,
+          "random: success closes the session");
+    {
+        int nz = 0;
+        for (i = 0; i < 16; ++i)
+            nz |= out[i];
+        check(nz != 0, "random: the reply carries non-zero entropy");
+    }
+
+    /* 300 bytes: two frames, 255 then 45, in order. */
+    memset(&aq, 0, sizeof aq);
+    memset(&f, 0, sizeof f);
+    check(cogs_aq_open(&aq, &XPORT, &f) == 0, "random: chunk session opens");
+    fx_push(&f, COGS_RANDOM_REPLY, want, 255);
+    fx_push(&f, COGS_RANDOM_REPLY, want + 255, 45);
+    check(cogs_aq_random_once(&aq, out, 300, 1000, NULL) == 0 &&
+          memcmp(out, want, 300) == 0,
+          "random: 300 bytes chunk 255+45 in order");
+    check(f.sn == 2 && f.sent[0].payload[0] == 255 &&
+          f.sent[1].payload[0] == 45,
+          "random: one count byte per chunk");
+    check(aq.state == COGS_AQ_CLOSED && f.lease == 0 && f.acq == f.rel,
+          "random: chunking closes the session once");
+
+    /* (c) ERROR $93: one event, no retry, session closed. */
+    memset(&aq, 0, sizeof aq);
+    memset(&f, 0, sizeof f);
+    check(cogs_aq_open(&aq, &XPORT, &f) == 0, "random: error session opens");
+    {
+        const unsigned char err[] = { 0xFF, 6 };
+        fx_push(&f, COGS_AQ_ERROR, err, sizeof err);
+    }
+    check(cogs_aq_random_once(&aq, out, 16, 1000, NULL) == -1 && f.sn == 1,
+          "random: ERROR falls back after one submit");
+    check(aq.state == COGS_AQ_CLOSED && f.lease == 0 && f.acq == f.rel,
+          "random: ERROR closes the session");
+
+    /* A short $B1 reply is EIO and falls back, closed. */
+    memset(&aq, 0, sizeof aq);
+    memset(&f, 0, sizeof f);
+    check(cogs_aq_open(&aq, &XPORT, &f) == 0, "random: short session opens");
+    fx_push(&f, COGS_RANDOM_REPLY, want, 3);
+    check(cogs_aq_random_once(&aq, out, 16, 1000, NULL) == -1,
+          "random: a short reply falls back");
+    check(aq.state == COGS_AQ_CLOSED && f.lease == 0 && f.acq == f.rel,
+          "random: short reply closes the session");
+
+    /* A mid-stream failure after one good chunk still releases the lease. */
+    memset(&aq, 0, sizeof aq);
+    memset(&f, 0, sizeof f);
+    check(cogs_aq_open(&aq, &XPORT, &f) == 0, "random: midstream session opens");
+    fx_push(&f, COGS_RANDOM_REPLY, want, 255);
+    fx_push(&f, COGS_AQ_ERROR, want, 2);
+    check(cogs_aq_random_once(&aq, out, 300, 1000, NULL) == -1 && f.sn == 2,
+          "random: a second-chunk ERROR falls back");
+    check(aq.state == COGS_AQ_CLOSED && f.lease == 0 && f.acq == f.rel,
+          "random: midstream failure releases the lease");
+
+    /* The deadline: a silent card yields one TIMEOUT through the idle wait. */
+    memset(&aq, 0, sizeof aq);
+    memset(&f, 0, sizeof f);
+    rand_fake = &f;
+    check(cogs_aq_open(&aq, &XPORT, &f) == 0, "random: silent session opens");
+    check(cogs_aq_random_once(&aq, out, 16, 10, rand_tick) == -1 && f.sn == 1,
+          "random: a silent card falls back at the deadline");
+    check(aq.state == COGS_AQ_CLOSED && f.lease == 0 && f.acq == f.rel,
+          "random: deadline closes the session");
+
+    /* (b) absent and busy: no session, no FIFO write, no leak. */
+    memset(&aq, 0, sizeof aq);
+    memset(&f, 0, sizeof f);
+    check(cogs_aq_random_once(&aq, out, 16, 1000, NULL) == -1 &&
+          f.sn == 0 && f.acq == 0 && f.rel == 0,
+          "random: a closed session falls back without a send");
+    f.lease = 1;
+    check(cogs_aq_open(&aq, &XPORT, &f) == -1 && errno == EBUSY && f.sn == 0,
+          "random: a busy lease fails EBUSY without touching the FIFO");
+    f.lease = 0;
+    f.lease_err = ENODEV;
+    check(cogs_aq_open(&aq, &XPORT, &f) == -1 && errno == ENODEV,
+          "random: an absent card fails ENODEV");
+    check(f.acq == f.rel, "random: the failed opens never took a lease");
+}
+
 /* ---- HASH ($30), the pkg shape ------------------------------------------- */
 
 static void test_hash(void)
@@ -468,6 +584,7 @@ int main(void)
 {
     test_resolve();
     test_random();
+    test_random_once();
     test_hash();
     test_sha256sum();
     test_transactions();

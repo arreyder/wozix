@@ -210,4 +210,14 @@ int cogs_aq_random_parse(const unsigned char *p, unsigned len,
  * chunks, so any nonzero length is worthwhile). */
 int cogs_aq_random_worthwhile(int hw_has_cogs, unsigned len);
 
+/* One whole RANDOM transaction on an already-open session: fill len bytes
+ * (chunked at COGS_RANDOM_MAX), poll to each $B1 reply (or ERROR/deadline),
+ * copy, and close the session -- on success and on every failure path, so
+ * the lease never leaks. `idle` may be NULL; when set it is called between
+ * two empty polls (the target passes a maux_poll(6-tick) yielder, a host
+ * test NULL). Returns 0 with len bytes filled, or -1 to fall back to the
+ * 65C02 software mixer. */
+int cogs_aq_random_once(struct cogs_aq *aq, unsigned char *out, unsigned len,
+                        unsigned deadline_ms, void (*idle)(void));
+
 #endif
