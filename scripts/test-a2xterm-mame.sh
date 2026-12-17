@@ -53,7 +53,8 @@ while [ $# -gt 0 ]; do
         --out) OUT=$2; shift 2 ;;
         --image) IMG=$2; shift 2 ;;
         --pin) PIN=$2; shift 2 ;;
-        *) echo "usage: $0 [--stage-only] [--check-only] [--out DIR] [--image PATH] [--pin SHA]" >&2; exit 2 ;;
+        --guest) GUEST=$2; GUEST_NAME=$(basename "$2"); shift 2 ;;
+        *) echo "usage: $0 [--stage-only] [--check-only] [--out DIR] [--image PATH] [--pin SHA] [--guest FILE]" >&2; exit 2 ;;
     esac
 done
 case "$OUT" in "$ROOT"/*) ;; *) echo "test-a2xterm-mame: --out must be under \$ROOT" >&2; exit 2 ;; esac
@@ -113,7 +114,7 @@ stage() {
     python3 -c 'b=bytearray(2048); b[0x705],b[0x707],b[0x70b],b[0x70c]=0x38,0x18,0x01,0x31; open("'"$OUT"'/roms/sliproms/a2ssc/341-0065-a.bin","wb").write(b)'
     # repo-root-relative: emu-run.sh forwards -rompath into a container that
     # only mounts $ROOT at /work, so a host-absolute path is NOT FOUND
-    export MAME_ROMPATH="build/a2921-mame/roms/mame;build/a2921-mame/roms/sliproms"
+    export MAME_ROMPATH="${OUT#$ROOT/}/roms/mame;${OUT#$ROOT/}/roms/sliproms"
     [ -x "$A2SCREEN" ] || GOFLAGS=-buildvcs=false GOCACHE="$ROOT/build/gocache" TMPDIR="$ROOT/build/tmp" go build -o "$A2SCREEN" ./cmd/a2screen
     [ -x "$A2MINIX" ] || GOFLAGS=-buildvcs=false GOCACHE="$ROOT/build/gocache" TMPDIR="$ROOT/build/tmp" go build -o "$A2MINIX" ./cmd/a2minix
     [ -x "$A2NETGW" ] || GOFLAGS=-buildvcs=false GOCACHE="$ROOT/build/gocache" TMPDIR="$ROOT/build/tmp" go build -o "$A2NETGW" ./cmd/a2netgw
