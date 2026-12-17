@@ -13,7 +13,10 @@ bank is 0, so the real flat handler (KSTAT_SYSCALL) can be called with
 The gate proves, per fixture:
   * op 1 over all 48 slots and one op 2 call agree exactly: every mask
     bit equals (op-1 state != PCB_UNUSED) and count is the popcount;
-  * the error tail (op 3) still reports ERR_INVAL through K_RESULT_ERR;
+  * op 3 (A2-1384, the hardware capability map) returns the 16-byte
+    record: version 1, no drivers resident in this fixture, so the slot
+    classes stay none and the kernel cells it reports are zero;
+  * an unknown op (4) still reports ERR_INVAL through K_RESULT_ERR;
 and measures with the emulator's own cycle count, on an otherwise
 identical harness:
   * op 1 per call (from a 48-call run minus a 24-call run), and
@@ -57,6 +60,7 @@ ANNEX = 0x0800                   # aux bank 0
 PARMS = 0x0400                   # aux bank 0: 48 x op-1 parms + op-2 + op-3
 OP1_DEST = 0x1000                # aux bank 0: 48 x 12 bytes
 OP2_DEST = 0x1300                # aux bank 0: 8 bytes
+OP3_DEST = 0x1310                # aux bank 0: 16 B, op 3 capability map
 RES = 0x0900                     # main: K_RESULT/ERR + IRQ counters
 
 HARNESS = r'''
@@ -178,13 +182,15 @@ def build_harness(tmp, page1, n_op1, n_op2, with_irq, parm_index):
 
 def parm_file():
     """48 op-1 parms (slot i -> OP1_DEST + 12*i), one op-2 parm (index
-    48) and one op-3 parm (index 49, the error tail)."""
+    48), one op-3 parm (index 49, the capability map) and one op-4 parm
+    (index 50, the unknown-op error tail)."""
     out = bytearray()
     for slot in range(PCB_COUNT):
         dest = OP1_DEST + 12 * slot
         out += bytes([1, slot, dest & 0xFF, dest >> 8])
     out += bytes([2, 0, OP2_DEST & 0xFF, OP2_DEST >> 8])
-    out += bytes([3, 0, OP2_DEST & 0xFF, OP2_DEST >> 8])
+    out += bytes([3, 0, OP3_DEST & 0xFF, OP3_DEST >> 8])
+    out += bytes([4, 0, OP2_DEST & 0xFF, OP2_DEST >> 8])
     return bytes(out)
 
 
@@ -267,23 +273,25 @@ def main():
                     '--max-cycles', '4000000',
                     '--dump', 'aux0:0x%04X:%d' % (OP1_DEST, 12 * PCB_COUNT),
                     '--dump', 'aux0:0x%04X:12' % OP2_DEST,
+                    '--dump', 'aux0:0x%04X:16' % OP3_DEST,
                     '--dump', 'main:0x%04X:18' % RES]
             if irq_at is not None:
                 args += ['--irq-at', str(irq_at)]
             r = subprocess.run(args, capture_output=True, text=True, timeout=120)
             m1 = re.search(r'(?m)^aux0:\$%04X:((?: [0-9A-F]{2})+)' % OP1_DEST, r.stdout)
             m2 = re.search(r'(?m)^aux0:\$%04X:((?: [0-9A-F]{2})+)' % OP2_DEST, r.stdout)
+            m3 = re.search(r'(?m)^aux0:\$%04X:((?: [0-9A-F]{2})+)' % OP3_DEST, r.stdout)
             mr = re.search(r'(?m)^main:\$%04X:((?: [0-9A-F]{2})+)' % RES, r.stdout)
             mc = re.search(r'HALT=HALT_PC cycles=(\d+)', r.stdout)
-            if not (m1 and m2 and mr and mc):
+            if not (m1 and m2 and m3 and mr and mc):
                 sys.exit('check-direct-kstat-mask: a2emu65 did not halt:\n' +
                          r.stdout[-800:] + r.stderr[-300:])
             return (bytes.fromhex(m1[1]), bytes.fromhex(m2[1]),
-                    bytes.fromhex(mr[1]), int(mc[1]))
+                    bytes.fromhex(m3[1]), bytes.fromhex(mr[1]), int(mc[1]))
 
         # --- equivalence: op 1 over 48 slots vs one op 2 call, per fixture
         for name, states in fixtures:
-            r1, r2, res, _ = run(48, 1, states)
+            r1, r2, r3, res, _ = run(48, 1, states)
             want_mask, want_count = expected(states)
             got_mask, got_count = r2[:6], r2[6]
             check(got_mask == want_mask,
@@ -303,15 +311,24 @@ def main():
             check(agree, '%s: op-1 states and mask disagree%s' % (name, detail))
             check(res[0] == 0 and res[1] == 0, '%s: K_RESULT/K_RESULT_ERR' % name)
 
-        # --- op 3 (unknown op) must report ERR_INVAL
-        _, r2, res, _ = run(0, 1, fixtures[2][1], parm_index=49)
-        check(res[1] == 1, 'op 3: K_RESULT_ERR not set')
+        # --- op 3: the 16-byte hardware capability map (A2-1384).  The
+        # fixture loads no micro-driver into the LC arena and zeroes the
+        # kernel cells the record reports, so it must be version 1 and
+        # all zero elsewhere; byte 8..15 is the per-slot class map.
+        _, r2, r3, res, _ = run(0, 1, fixtures[2][1], parm_index=49)
+        check(res[0] == 0 and res[1] == 0, 'op 3: K_RESULT/K_RESULT_ERR')
+        check(r3 == bytes([1, 0, 0, 0, 0, 0, 0, 0]) + bytes(8),
+              'op 3: capability map %s' % r3.hex())
+
+        # --- op 4 (unknown) must report ERR_INVAL
+        _, r2, r3, res, _ = run(0, 1, fixtures[2][1], parm_index=50)
+        check(res[1] == 1, 'op 4: K_RESULT_ERR not set')
 
         # --- cycles: none / 24 / 48 op-1 calls / one op-2 call
-        n0 = run(0, 0, fixtures[2][1])[3]
-        c24 = run(24, 0, fixtures[2][1])[3]
-        c48 = run(48, 0, fixtures[2][1])[3]
-        c2 = run(0, 1, fixtures[2][1])[3]
+        n0 = run(0, 0, fixtures[2][1])[4]
+        c24 = run(24, 0, fixtures[2][1])[4]
+        c48 = run(48, 0, fixtures[2][1])[4]
+        c2 = run(0, 1, fixtures[2][1])[4]
         per1 = (c48 - c24) / 24.0
         per2 = c2 - n0
         total48 = per1 * 48
@@ -327,7 +344,7 @@ def main():
         saw = fired = 0
         for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
             at = int(n0 + (c2 - n0) * frac)
-            _, r2, res, _ = run(0, 1, fixtures[2][1], with_irq=True, irq_at=at)
+            _, r2, r3, res, _ = run(0, 1, fixtures[2][1], with_irq=True, irq_at=at)
             want_mask, want_count = expected(fixtures[2][1])
             check(r2[:6] == want_mask and r2[6] == want_count,
                   'irq@%d: op-2 result changed (got %s/%d want %s/%d irq=%d aux=%d)' %
