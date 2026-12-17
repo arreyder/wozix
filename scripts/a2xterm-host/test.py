@@ -66,12 +66,6 @@ def run(extra,cell_w,cell_h,xcode,expect_queries,startup,font=None,bad_font=Fals
      r[0]=1;u32(r,4,7)
      u16(r,12,9);u16(r,28,9);u16(r,52,14);u16(r,54,3)
     conn.sendall(r);wire+=60
-   elif op==84:
-    r,g,b=struct.unpack_from('<HHH',q,8)
-    rep=bytearray(32);rep[0]=1
-    u32(rep,8,((r>>8)<<16)|((g>>8)<<8)|(b>>8))
-    struct.pack_into('<HHH',rep,12,r,g,b)
-    conn.sendall(rep);wire+=len(rep)
    elif op==76:
     t=q[16:16+q[1]];texts.append(t)
     if sent: later_texts+=1
@@ -105,8 +99,8 @@ def run(extra,cell_w,cell_h,xcode,expect_queries,startup,font=None,bad_font=Fals
   if proc.poll() is None: proc.kill();proc.wait()
 fast=[]
 run([],8,13,53,False,fast)
-assert fast and fast[0]<800,fast
-print(f'a2xterm mock default: PASS (zero-query startup wire incl setup={fast[0]} B <800; A2-1470: 8 AllocColor exchanges)')
+assert fast and fast[0]<300,fast
+print(f'a2xterm mock default: PASS (zero-query startup wire incl setup={fast[0]} B <300)')
 run(['-q'],9,17,38,True,None)
 print('a2xterm mock -q: PASS (live keyboard/font queries, window, key, redraw, EOF)')
 run(['-f','12x24'],9,17,53,False,None,font='12x24')

@@ -2,74 +2,16 @@
 #define A2XTERM_CORE_H
 #include <string.h>
 #include <stdint.h>
-#include <stdlib.h>
 #define XT_COLS 80
 #define XT_ROWS 24
-/* A2-1470: per-cell SGR attrs, packed to fit a2xterm's tight $BE00
- * region (base headroom was only 1,762 B): one byte per cell holds
- * fg_code (low nibble) and bg_code (high nibble), code 0 = default,
- * else color+1. Bold and dirty are bitsets (1 bit/cell). All indexed
- * by the same ring slot as cells. The dirty bitset replaces the old
- * previous-frame char copy in a2xterm.c. */
-#define XT_ATTR_BOLD 1
-/* A2-1470: noinline keeps -Oz text growth (and thus __heap_start)
- * down; a2xterm's region had only ~1.7 KB spare at base. */
-#if defined(__GNUC__) || defined(__clang__)
-#define XT_NOINLINE __attribute__((noinline))
-#else
-#define XT_NOINLINE
-#endif
-#define XT_NCELLS (XT_ROWS*XT_COLS)
-#define XT_BITSET_BYTES ((XT_NCELLS+7)/8)
 struct xt_grid {
     char cells[XT_ROWS][XT_COLS];
-    /* A2-1470: heap-allocated in xt_init (1,920 B out of BSS; the
-     * a2xterm $BE00 region had only 1,762 B headroom at base). */
-    char (*history)[XT_COLS];
-    unsigned char cell_packed[XT_ROWS][XT_COLS];
-    unsigned char cell_bold[XT_BITSET_BYTES];
-    unsigned char cell_dirty[XT_BITSET_BYTES];
-    signed char cur_fg, cur_bg;
-    unsigned char cur_attr;
-    unsigned char x,y,state,head,count,view,top;
-    unsigned char param[8],nparam,which;
+    char history[XT_ROWS][XT_COLS];
+    unsigned char x,y,state,param[2],which,head,count,view,top;
     unsigned char cr;   /* A2-1256: last byte was a CR, so an LF is its CRLF pair */
 };
-static void xt_bit_set(unsigned char *bs,unsigned idx,int on) {
-    if(on) bs[idx>>3]|=(unsigned char)(1u<<(idx&7));
-    else bs[idx>>3]&=(unsigned char)~(1u<<(idx&7));
-}
-static int xt_bit_get(const unsigned char *bs,unsigned idx) {
-    return (bs[idx>>3]>>(idx&7))&1;
-}
-static void xt_set_dirty(struct xt_grid *g,unsigned slot,unsigned x,int on) {
-    xt_bit_set(g->cell_dirty,slot*XT_COLS+x,on);
-}
-static void xt_clear_attrs(struct xt_grid *g,unsigned slot) {
-    unsigned x;
-    memset(g->cell_packed[slot],0,XT_COLS);
-    for(x=0;x<XT_COLS;x++) {
-        xt_bit_set(g->cell_bold,slot*XT_COLS+x,0);
-        xt_set_dirty(g,slot,x,1);
-    }
-}
 static void xt_init(struct xt_grid *g) {
-    char (*hist)[XT_COLS] = g->history;   /* reuse across re-inits */
     memset(g,0,sizeof *g); memset(g->cells,' ',sizeof g->cells);
-    g->history = hist ? hist :
-        (char (*)[XT_COLS])malloc((size_t)XT_ROWS*XT_COLS);
-    g->cur_fg=g->cur_bg=-1;
-}
-/* A2-1470: apply one SGR code to the pen state. Unknown codes are
- * consumed silently (the CSI final byte still ends the sequence). */
-static void xt_sgr(struct xt_grid *g,unsigned code) {
-    if(code==0) {g->cur_fg=g->cur_bg=-1;g->cur_attr=0;}
-    else if(code==1) g->cur_attr|=XT_ATTR_BOLD;
-    else if(code==22) g->cur_attr&=(unsigned char)~XT_ATTR_BOLD;
-    else if(code>=30 && code<=37) g->cur_fg=(signed char)(code-30);
-    else if(code==39) g->cur_fg=-1;
-    else if(code>=40 && code<=47) g->cur_bg=(signed char)(code-40);
-    else if(code==49) g->cur_bg=-1;
 }
 /* A2-1379: an Expose burst coalesces to one full repaint. An Expose event
  * carries `count`, the number of Expose events still queued for the window;
@@ -86,7 +28,6 @@ static void xt_scroll(struct xt_grid *g) {
     if (++g->head == XT_ROWS) g->head=0;
     if (g->count<XT_ROWS) ++g->count;
     memset(line,' ',XT_COLS);
-    xt_clear_attrs(g,g->top);
     if (++g->top == XT_ROWS) g->top=0;
 }
 static const char *xt_line(const struct xt_grid *g,unsigned y) {
@@ -97,30 +38,6 @@ static const char *xt_line(const struct xt_grid *g,unsigned y) {
         return g->history[slot];
     }
     return g->cells[xt_slot(g, index-g->count)];
-}
-/* A2-1470: attrs of visible cell (x,y); history rows report defaults. */
-static XT_NOINLINE void xt_cell(const struct xt_grid *g,unsigned x,unsigned y,
-                        signed char *fg,signed char *bg,unsigned char *attr) {
-    unsigned index=g->count-g->view+y, slot;
-    if(index<g->count || x>=XT_COLS || y>=XT_ROWS) {
-        *fg=*bg=-1; *attr=0; return;
-    }
-    slot=xt_slot(g,index-g->count);
-    *fg=(signed char)((g->cell_packed[slot][x]&15)-1);
-    *bg=(signed char)((g->cell_packed[slot][x]>>4)-1);
-    *attr=xt_bit_get(g->cell_bold,slot*XT_COLS+x)?XT_ATTR_BOLD:0;
-}
-/* A2-1470: dirty flag of visible cell (x,y), and row clear for draw(). */
-static XT_NOINLINE int xt_dirty(const struct xt_grid *g,unsigned x,unsigned y) {
-    unsigned index=g->count-g->view+y;
-    if(index<g->count || x>=XT_COLS || y>=XT_ROWS) return 0;
-    return xt_bit_get(g->cell_dirty,xt_slot(g,index-g->count)*XT_COLS+x);
-}
-static XT_NOINLINE void xt_clear_dirty_row(struct xt_grid *g,unsigned y) {
-    unsigned index=g->count-g->view+y, slot, x;
-    if(index<g->count || y>=XT_ROWS) return;
-    slot=xt_slot(g,index-g->count);
-    for(x=0;x<XT_COLS;x++) xt_set_dirty(g,slot,x,0);
 }
 static void xt_newline(struct xt_grid *g) {
     if (++g->y >= XT_ROWS) { g->y=XT_ROWS-1; xt_scroll(g); }
@@ -135,37 +52,23 @@ static void xt_feed(struct xt_grid *g,unsigned char c) {
     if(c=='\n' && g->cr) {g->cr=0;return;}
     g->cr=0;
     if (g->state==1) {
-        g->state=c=='['?2:0;
-        memset(g->param,0,sizeof g->param); g->nparam=1; g->which=0; return;
+        g->state=c=='['?2:0; g->param[0]=g->param[1]=g->which=0; return;
     }
     if (g->state==2) {
         if (c>='0' && c<='9') {
             n=(unsigned)g->param[g->which]*10+c-'0';
             g->param[g->which]=(unsigned char)(n>255?255:n); return;
         }
-        if (c==';') {
-            if(g->nparam<8) g->nparam++;
-            g->which=g->nparam-1; return;
-        }
+        if (c==';' && !g->which) { g->which=1; return; }
         n=g->param[0]?g->param[0]:1;
         if(c=='H'||c=='f') {
             g->y=(unsigned char)(n>XT_ROWS?XT_ROWS-1:n-1);
             n=g->param[1]?g->param[1]:1;
             g->x=(unsigned char)(n>XT_COLS?XT_COLS-1:n-1);
         } else if(c=='J' && g->param[0]==2) {
-            unsigned r;
             memset(g->cells,' ',sizeof g->cells);
-            for(r=0;r<XT_ROWS;r++) xt_clear_attrs(g,r);
         } else if(c=='K') {
-            unsigned slot=xt_slot(g, g->y), x0=g->x;
-            memset(g->cells[slot]+x0,' ',XT_COLS-x0);
-            memset(g->cell_packed[slot]+x0,0,XT_COLS-x0);
-            for(n=x0;n<XT_COLS;n++) {
-                xt_bit_set(g->cell_bold,slot*XT_COLS+n,0);
-                xt_set_dirty(g,slot,n,1);
-            }
-        } else if(c=='m') {
-            for(n=0;n<g->nparam;n++) xt_sgr(g,g->param[n]);
+            memset(g->cells[xt_slot(g, g->y)]+g->x,' ',XT_COLS-g->x);
         } else if(c=='A') g->y=(unsigned char)(n>g->y?0:g->y-n);
         else if(c=='B') g->y=(unsigned char)(n+g->y>=XT_ROWS?XT_ROWS-1:g->y+n);
         else if(c=='C') g->x=(unsigned char)(n+g->x>=XT_COLS?XT_COLS-1:g->x+n);
@@ -177,13 +80,7 @@ static void xt_feed(struct xt_grid *g,unsigned char c) {
     if(c=='\n') {g->x=0;xt_newline(g);return;}
     if(c==8) {if(g->x) --g->x;return;}
     if(c>=32 && c<127) {
-        unsigned slot=xt_slot(g, g->y);
-        g->cells[slot][g->x]=c;
-        g->cell_packed[slot][g->x]=
-            (unsigned char)((g->cur_fg+1)&15) |
-            (unsigned char)(((g->cur_bg+1)&15)<<4);
-        xt_bit_set(g->cell_bold,slot*XT_COLS+g->x,g->cur_attr&XT_ATTR_BOLD);
-        xt_set_dirty(g,slot,g->x,1);
+        g->cells[xt_slot(g, g->y)][g->x]=c;
         if(++g->x>=XT_COLS) {g->x=0;xt_newline(g);}
     }
 }
@@ -229,6 +126,11 @@ static const unsigned char xt_builtin_data[] = {
     113,81,255,81,255,114,83,255,83,255,
     116,84,255,84,255,117,86,255,86,255,
 };
+#if defined(__GNUC__) || defined(__clang__)
+#define XT_NOINLINE __attribute__((noinline))
+#else
+#define XT_NOINLINE
+#endif
 static XT_NOINLINE void xt_builtin_keymap(uint16_t map[256][2]) {
     const unsigned char *p;
     unsigned i;
