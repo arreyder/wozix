@@ -16,14 +16,31 @@
 #       User wozix
 #       IdentityFile ~/.ssh/id_ed25519
 # then `ssh apple2e` lands on the Wozix login prompt.
+#
+# A2-1471: public-key-only access.  Requires OpenSSH >= 8.4 for
+# ExposeAuthInfo.  Only the listed account may log in over SSH (global
+# directive; drop it if bench-a serves other SSH users).  For a private-only
+# door, also add `ListenAddress 192.0.2.1` here (global) so sshd itself
+# binds the private net0 link.
+AllowUsers wozix
 
 Match User wozix
     # The ForceCommand runs with the session's PTY on stdin/stdout; the bridge
-    # hangs up after 10 idle minutes and never outlives an hour.
-    ForceCommand /opt/wozix/wozix-ssh-bridge.py --host 192.0.2.2 --port 23 --idle-timeout 600 --max-session 3600 --crlf --strip-iac
+    # hangs up after 10 idle minutes and never outlives an hour.  The bridge
+    # re-checks the key-only policy itself: --require-ssh-auth refuses to
+    # start unless $SSH_USER_AUTH proves a publickey authentication, and the
+    # default private-target guard refuses a non-loopback/RFC1918 --host.
+    ForceCommand /opt/wozix/wozix-ssh-bridge.py --host 192.0.2.2 --port 23 --idle-timeout 600 --max-session 3600 --crlf --strip-iac --require-ssh-auth --max-sessions 4 --bind 192.0.2.1
     PermitTTY yes
+    # Key-only: no password, no keyboard-interactive, no empty password, and
+    # the accepted method must be publickey.  ExposeAuthInfo gives the bridge
+    # the $SSH_USER_AUTH proof file it verifies.
+    PubkeyAuthentication yes
     PasswordAuthentication no
     KbdInteractiveAuthentication no
+    PermitEmptyPasswords no
+    AuthenticationMethods publickey
+    ExposeAuthInfo yes
     X11Forwarding no
     AllowTcpForwarding no
     AllowAgentForwarding no

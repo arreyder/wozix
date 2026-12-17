@@ -120,6 +120,8 @@ bash scripts/test-maux-demo.sh --stage-only
 bash scripts/test-httpd-24x7.sh
 echo "== host-scripts: wozix Stage-1 SSH bridge (A2-1075) =="
 python3 -I -B tests/wozix/ssh-bridge-test.py
+echo "== host-scripts: wozix Stage-1 SSH bridge contract (A2-1471) =="
+python3 -I -B scripts/test-wozix-ssh-bridge.py
 echo "== host-scripts: wozix first-commit audit (A2-1075) =="
 echo "SKIP: scripts/check-wozix-release-audit.py (excluded from public repo: private lab infrastructure)"
 echo "== host-scripts: Minix userland pack (A2-697) =="
