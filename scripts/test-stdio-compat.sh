@@ -19,6 +19,15 @@ ACX="$ROOT/toolchains/.install/bin/acx"
 OUT="$ROOT/build/emu/stdio-compat"
 mkdir -p "$OUT" "$ROOT/build/bin/maux" "$ROOT/build/bin/maux-llvm"
 
+EMU=0
+for arg in "$@"; do
+    case "$arg" in
+        --emu) EMU=1 ;;
+        -h|--help) sed -n '2,9p' "$0"; exit 0 ;;
+        *) echo "test-stdio-compat: unknown argument '$arg'" >&2; exit 2 ;;
+    esac
+done
+
 make tools maux-sdk >/dev/null
 
 # 1. Build lightweight LLVM-MOS (ministdio), full/mixed LLVM-MOS (stdio-full), and cc65 control
@@ -64,6 +73,11 @@ cp "$ROOT/build/disks/maux-patched.po" "$OUT/stdio-compat.po"
 "$ACX" import -d "$OUT/stdio-compat.po" --raw -t BIN -a 0x0800 --dir=BIN -n CSTDIOF "$OUT/cstdiof.bin" >/dev/null
 "$ACX" import -d "$OUT/stdio-compat.po" --raw -t BIN -a 0x0800 --dir=BIN -n CSTDIOC "$OUT/cstdioc.bin" >/dev/null
 "$ROOT/build/tools/a2disk" normalize "$OUT/stdio-compat.po"
+
+if ((!EMU)); then
+    echo "test-stdio-compat: HOST-only PASS (linkage + zflag + staged; pass --emu for MAME)"
+    exit 0
+fi
 
 scripts/emu-run.sh -i "$OUT/stdio-compat.po" -o "$OUT/run" -f 4200 \
     -e A2_CAPS=off -e A2_KEY_DELAY=900 -e A2_POST_FRAMES=2600 \

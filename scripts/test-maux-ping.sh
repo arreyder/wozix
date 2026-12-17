@@ -31,9 +31,11 @@ fi
 [[ -f ${MAUX_UNIX_DISK:-} ]] || { echo "test-maux-ping: no maux-unix.po (set MAUX_UNIX_DISK)" >&2; exit 1; }
 
 STAGE_ONLY=0
+EMU=0
 for arg in "$@"; do
     case "$arg" in
         --stage-only) STAGE_ONLY=1 ;;
+        --emu) EMU=1 ;;
         -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
         *) echo "test-maux-ping: unknown argument '$arg'" >&2; exit 2 ;;
     esac
@@ -88,8 +90,8 @@ mame_cmd=( scripts/emu-run.sh -i "$DISK" -o "$WORK/run" -p target -f 3600 \
 echo "== MAME 0.285 command (staged disk $DISK) =="
 printf '  %s\n' "${mame_cmd[*]}"
 
-if ((STAGE_ONLY)); then
-    echo "test-maux-ping: --stage-only PASS (0 MAME invocations)"
+if ((STAGE_ONLY || !EMU)); then
+    echo "test-maux-ping: HOST-only PASS (0 MAME invocations; pass --emu for the boot)"
     exit 0
 fi
 

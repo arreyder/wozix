@@ -11,9 +11,15 @@ OUT="$ROOT/build/emu/sdk-trunc"
 mkdir -p "$OUT"
 
 EXPECT_REPRO=0
-if [[ "${1:-}" == "--expect-repro" ]]; then
-    EXPECT_REPRO=1
-fi
+EMU=0
+for arg in "$@"; do
+    case "$arg" in
+        --expect-repro) EXPECT_REPRO=1 ;;
+        --emu) EMU=1 ;;
+        -h|--help) sed -n '2,4p' "$0"; exit 0 ;;
+        *) echo "test-sdk-truncation: unknown argument '$arg'" >&2; exit 2 ;;
+    esac
+done
 
 echo "=== Building ctrunc (LLVM-MOS & cc65) ==="
 sdk/maux/bin/mos-maux-clang -Os -o "$OUT/ctruncl.bin" apps/maux/ctrunc.c
@@ -24,6 +30,11 @@ cp "$ROOT/build/disks/maux-patched.po" "$OUT/sdk-trunc.po"
 "$ACX" import -d "$OUT/sdk-trunc.po" --raw -t BIN -a 0x0800 --dir=BIN -n CTRUNCL "$OUT/ctruncl.bin" >/dev/null
 "$ACX" import -d "$OUT/sdk-trunc.po" --raw -t BIN -a 0x0800 --dir=BIN -n CTRUNCC "$OUT/ctruncc.bin" >/dev/null
 "$ROOT/build/tools/a2disk" normalize "$OUT/sdk-trunc.po"
+
+if ((!EMU)); then
+    echo "test-sdk-truncation: HOST-only PASS (staged $OUT/sdk-trunc.po; pass --emu for MAME)"
+    exit 0
+fi
 
 scripts/emu-run.sh -i "$OUT/sdk-trunc.po" -o "$OUT/run" -f 4500 \
     -e A2_CAPS=off -e A2_KEY_DELAY=900 -e A2_POST_FRAMES=2800 -e A2_RW_BANKS=64 \

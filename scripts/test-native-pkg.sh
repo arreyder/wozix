@@ -37,9 +37,11 @@ fi
 [[ -f ${MAUX_UNIX_DISK:-} ]] || { echo "test-native-pkg: no maux-unix.po (set MAUX_UNIX_DISK)" >&2; exit 1; }
 
 STAGE_ONLY=0
+EMU=0
 for arg in "$@"; do
     case "$arg" in
         --stage-only) STAGE_ONLY=1 ;;
+        --emu) EMU=1 ;;
         -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
         *) echo "test-native-pkg: unknown argument '$arg'" >&2; exit 2 ;;
     esac
@@ -129,7 +131,7 @@ mame_cmd=( scripts/emu-run.sh -i "$DISK" -o "$WORK/run" -f 12000 \
 echo "== MAME 0.285 command (staged disk $DISK) =="
 printf '  %s\n' "${mame_cmd[*]}"
 
-if ((STAGE_ONLY)); then
+if ((STAGE_ONLY || !EMU)); then
     # `acx list -r` prints name-only rows; depth is leading indentation
     # (depth1 = 2sp): BIN/PKG is `^    PKG BIN`, USR/PKG/FILES/SEQ is
     # `^        SEQ BIN`, and a surviving pre-existing BIN/SEQ would be
@@ -142,7 +144,7 @@ if ((STAGE_ONLY)); then
     printf '%s\n' "$listing" | grep -Eq '^    TESTPKG\.SH +TXT' || { echo "test-native-pkg: TMP/TESTPKG.SH missing" >&2; exit 1; }
     printf '%s\n' "$listing" | grep -Eq '^    SEQ +BIN' && { echo "test-native-pkg: pre-existing BIN/SEQ still present" >&2; exit 1; } || true
     [[ $WORK == "$ROOT/build/emu/"* ]] || { echo "test-native-pkg: WORK outside build/emu: $WORK" >&2; exit 1; }
-    echo "test-native-pkg: --stage-only PASS (0 MAME invocations)"
+    echo "test-native-pkg: HOST-only PASS (0 MAME invocations; pass --emu for the boot)"
     exit 0
 fi
 

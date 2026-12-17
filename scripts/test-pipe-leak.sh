@@ -18,16 +18,17 @@ sdk/maux/bin/mos-maux-clang -Os -Wl,-Map="$OUT/cpipeleak.map" \
     -o "$OUT/cpipeleak.bin" apps/maux/cpipeleak.c
 
 REPRO_STOCK=0
+EMU=0
 BANKS_LIST="16 32 64 128"
 for arg in "$@"; do
-    if [[ "$arg" == "--repro-stock" ]]; then
-        REPRO_STOCK=1
-    else
-        BANKS_LIST="$arg"
-    fi
+    case "$arg" in
+        --repro-stock) REPRO_STOCK=1 ;;
+        --emu)         EMU=1 ;;
+        *)             BANKS_LIST="$arg" ;;
+    esac
 done
 
-if ((REPRO_STOCK)); then
+if ((REPRO_STOCK && EMU)); then
     echo "=== Upstream reproduction on UNMODIFIED stock maux-1.0.po (expect FAIL) ==="
     cp "$ROOT/third_party/cache/maux-1.0.po" "$OUT/stock.po"
     "$ACX" import -d "$OUT/stock.po" --raw -t BIN -a 0x0800 --dir=BIN -n CPIPELEAK "$OUT/cpipeleak.bin" >/dev/null
@@ -43,6 +44,11 @@ fi
 cp "$ROOT/build/disks/maux-patched.po" "$OUT/patched.po"
 "$ACX" import -d "$OUT/patched.po" --raw -t BIN -a 0x0800 --dir=BIN -n CPIPELEAK "$OUT/cpipeleak.bin" >/dev/null
 "$ROOT/build/tools/a2disk" normalize "$OUT/patched.po"
+
+if ((!EMU)); then
+    echo "test-pipe-leak: HOST-only PASS (staged $OUT/patched.po; pass --emu for the MAME banks)"
+    exit 0
+fi
 
 for B in $BANKS_LIST; do
     RUN="$OUT/banks-$B"

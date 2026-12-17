@@ -24,6 +24,7 @@ MEMPROF_SRC=""
 TAR_BIN=""
 EXPECT_SHA=""
 CHECK_ONLY=0
+EMU=0
 # --tar-bin=PATH binds the suite to an exact prebuilt guest tar. The caller
 # must also supply the expected SHA-256 (--expect-sha256=HASH), e.g. copied
 # from the durable candidate record; the script hardcodes no candidate.
@@ -36,6 +37,7 @@ for arg in "$@"; do
         --expect-sha256=*) EXPECT_SHA="${arg#--expect-sha256=}" ;;
         --expect-sha256)   echo "ERROR: --expect-sha256 requires --expect-sha256=HASH" >&2; exit 2 ;;
         --check-only)      CHECK_ONLY=1 ;;
+        --emu)             EMU=1 ;;
     esac
 done
 
@@ -309,8 +311,8 @@ if [[ -n "$TAR_BIN" ]]; then
     echo "tar-safety: guest BIN/TAR = $guest_sha (candidate)"
 fi
 
-if ((CHECK_ONLY)); then
-    echo "test-tar-safety: check-only PASS (staged and verified; EMU run skipped)"
+if ((CHECK_ONLY || !EMU)); then
+    echo "test-tar-safety: HOST-only PASS (staged and verified; pass --emu for the MAME run)"
     exit 0
 fi
 

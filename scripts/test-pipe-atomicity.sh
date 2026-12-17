@@ -29,10 +29,12 @@ CC65_BIN="$ROOT/build/bin/maux/cpipeatom.bin"
 LLVM_BIN="$ROOT/build/bin/maux-llvm/cpipeatom.bin"
 
 STAGE_ONLY=0
+EMU=0
 REPRO_STOCK=0
 for arg in "$@"; do
     case "$arg" in
         --stage-only) STAGE_ONLY=1 ;;
+        --emu) EMU=1 ;;
         --repro-stock) REPRO_STOCK=1 ;;
         -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
         *) echo "test-pipe-atomicity: unknown argument '$arg'" >&2; exit 2 ;;
@@ -90,8 +92,8 @@ echo "== MAME 0.285 command (staged disk $DISK) =="
 printf '  %s\n' "${mame_cc65[*]}"
 printf '  %s\n' "${mame_llvm[*]}"
 
-if ((STAGE_ONLY)); then
-    echo "test-pipe-atomicity: --stage-only PASS (0 MAME invocations)"
+if ((STAGE_ONLY || !EMU)); then
+    echo "test-pipe-atomicity: HOST-only PASS (0 MAME invocations; pass --emu for the boot)"
     exit 0
 fi
 

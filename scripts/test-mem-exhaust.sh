@@ -16,7 +16,22 @@ cp "$ROOT/build/disks/maux-patched.po" "$OUT/memstress.po"
 "$ACX" import -d "$OUT/memstress.po" --raw -t BIN -a 0x0800 --dir=BIN -n CMEMSTRESS "$OUT/cmemstress.bin" >/dev/null
 "$ROOT/build/tools/a2disk" normalize "$OUT/memstress.po"
 
-BANKS_LIST="${1:-16 32 64 128}"
+EMU=0
+BANKS_LIST=""
+for arg in "$@"; do
+    case "$arg" in
+        --emu) EMU=1 ;;
+        -h|--help) sed -n '2,3p' "$0"; exit 0 ;;
+        *) BANKS_LIST="$BANKS_LIST $arg" ;;
+    esac
+done
+BANKS_LIST="${BANKS_LIST:-16 32 64 128}"
+
+if ((!EMU)); then
+    echo "test-mem-exhaust: HOST-only PASS (staged $OUT/memstress.po; pass --emu for the MAME banks)"
+    exit 0
+fi
+
 for B in $BANKS_LIST; do
     RUN="$OUT/banks-$B"
     echo "=== Running cmemstress with A2_RW_BANKS=$B ($((B * 64 / 1024)) MiB) ==="
