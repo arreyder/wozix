@@ -29,12 +29,41 @@ pub const RF_COGS_H_SHA: &str =
     "6a718efc44e00dfba0f076ca9808ab533d517876a28901a73dae0842a42c833f";
 pub const RF_RESOLVE_H_SHA: &str =
     "1a2098bfb5eb0c5ba23f7951848a6014ff8123fa37a7c69fd9b261a29eb66f38";
+// A2-1445: the driver/resolve.c include closure, so the git-object fallback
+// tree compiles standalone once the a2-1424 sibling is pruned.
+pub const RF_KSTAT_H_SHA: &str =
+    "6c433c8b5b02d99498d8f8007c495d3ebb633870c0093e69598e0a58224749e4";
+pub const RF_KSOCK_H_SHA: &str =
+    "5731c938f11ca6511599dad245bdff40b9459b44070dd239771c01aa5511d883";
+pub const RF_MAUX_H_SHA: &str =
+    "f60a54a30c3833c931920be98e1e58bd5c63661fd26cce35c83826b61f2d978f";
+pub const RF_NET_H_SHA: &str =
+    "1241741a27e9e356628c33d776ff643f4187921bcf65eaa79add1cdc3117aa90";
+pub const RF_RESOLVE_CORE_H_SHA: &str =
+    "f06d458dc199197e75d4a78e519958e87b063d554de668754f45e0ebe88eca7b";
+pub const RF_IPV4_TEXT_H_SHA: &str =
+    "723e327e8d26050bcad5c2718a9d935b37ea8f6c0b77606368079e94c519fb9d";
+pub const RF_DNS_CORE_H_SHA: &str =
+    "462d77a7dc6480d30fa28bbc4867c9d0ef246c86e25c173b8cae2f08fd012278";
+pub const RF_IPV4_CORE_H_SHA: &str =
+    "6dc1a6fe7dc209775ca4fe669e6126c4355212a0053abd25d6db5c0e5f7e6436";
+pub const RF_VJHC_H_SHA: &str =
+    "155885dd3d55553912b98f5c608c19225ee7ecdc97593f820bfd2d769f171ee7";
 pub const RF_REV: &str = "9ea4fcdeabc8719cbfe6d8ce7b7e878ba5f494fb";
 
 const REL_RESOLVE: &str = "sdk/maux/common/resolve.c";
 const REL_ASYNC: &str = "sdk/maux/common/cogs_async.c";
 const REL_COGS_H: &str = "sdk/maux/include/cogs.h";
 const REL_RESOLVE_H: &str = "sdk/maux/include/resolve.h";
+const REL_KSTAT_H: &str = "sdk/maux/include/kstat.h";
+const REL_KSOCK_H: &str = "sdk/maux/include/ksock.h";
+const REL_MAUX_H: &str = "sdk/maux/include/maux.h";
+const REL_NET_H: &str = "sdk/maux/include/net.h";
+const REL_RESOLVE_CORE_H: &str = "sdk/maux/include/resolve_core.h";
+const REL_IPV4_TEXT_H: &str = "sdk/maux/include/ipv4_text.h";
+const REL_DNS_CORE_H: &str = "os/maux/netd/dns_core.h";
+const REL_IPV4_CORE_H: &str = "os/maux/netd/ipv4_core.h";
+const REL_VJHC_H: &str = "os/maux/netd/vjhc.h";
 
 /// Resolve the pinned A2-1424 tree via `pin_tree` (env, siblings, root,
 /// then git objects -- no `A2_*_TREE` needed).
@@ -47,6 +76,15 @@ pub fn rf_tree() -> Result<PathBuf, String> {
             crate::pin_tree::PinFile { rel: REL_ASYNC, sha: RF_ASYNC_SHA },
             crate::pin_tree::PinFile { rel: REL_COGS_H, sha: RF_COGS_H_SHA },
             crate::pin_tree::PinFile { rel: REL_RESOLVE_H, sha: RF_RESOLVE_H_SHA },
+            crate::pin_tree::PinFile { rel: REL_KSTAT_H, sha: RF_KSTAT_H_SHA },
+            crate::pin_tree::PinFile { rel: REL_KSOCK_H, sha: RF_KSOCK_H_SHA },
+            crate::pin_tree::PinFile { rel: REL_MAUX_H, sha: RF_MAUX_H_SHA },
+            crate::pin_tree::PinFile { rel: REL_NET_H, sha: RF_NET_H_SHA },
+            crate::pin_tree::PinFile { rel: REL_RESOLVE_CORE_H, sha: RF_RESOLVE_CORE_H_SHA },
+            crate::pin_tree::PinFile { rel: REL_IPV4_TEXT_H, sha: RF_IPV4_TEXT_H_SHA },
+            crate::pin_tree::PinFile { rel: REL_DNS_CORE_H, sha: RF_DNS_CORE_H_SHA },
+            crate::pin_tree::PinFile { rel: REL_IPV4_CORE_H, sha: RF_IPV4_CORE_H_SHA },
+            crate::pin_tree::PinFile { rel: REL_VJHC_H, sha: RF_VJHC_H_SHA },
         ],
     )
 }
@@ -73,6 +111,15 @@ pub fn rf_pins(tree: &Path) -> Vec<(&'static str, bool)> {
         ("cogs_async.c sha", crate::sha256::sha256_hex(&rd(REL_ASYNC)) == RF_ASYNC_SHA),
         ("cogs.h sha", crate::sha256::sha256_hex(&rd(REL_COGS_H)) == RF_COGS_H_SHA),
         ("resolve.h sha", crate::sha256::sha256_hex(&rd(REL_RESOLVE_H)) == RF_RESOLVE_H_SHA),
+        ("kstat.h sha", crate::sha256::sha256_hex(&rd(REL_KSTAT_H)) == RF_KSTAT_H_SHA),
+        ("ksock.h sha", crate::sha256::sha256_hex(&rd(REL_KSOCK_H)) == RF_KSOCK_H_SHA),
+        ("maux.h sha", crate::sha256::sha256_hex(&rd(REL_MAUX_H)) == RF_MAUX_H_SHA),
+        ("net.h sha", crate::sha256::sha256_hex(&rd(REL_NET_H)) == RF_NET_H_SHA),
+        ("resolve_core.h sha", crate::sha256::sha256_hex(&rd(REL_RESOLVE_CORE_H)) == RF_RESOLVE_CORE_H_SHA),
+        ("ipv4_text.h sha", crate::sha256::sha256_hex(&rd(REL_IPV4_TEXT_H)) == RF_IPV4_TEXT_H_SHA),
+        ("dns_core.h sha", crate::sha256::sha256_hex(&rd(REL_DNS_CORE_H)) == RF_DNS_CORE_H_SHA),
+        ("ipv4_core.h sha", crate::sha256::sha256_hex(&rd(REL_IPV4_CORE_H)) == RF_IPV4_CORE_H_SHA),
+        ("vjhc.h sha", crate::sha256::sha256_hex(&rd(REL_VJHC_H)) == RF_VJHC_H_SHA),
         ("cogs_aq_resolve_once", a.contains("int cogs_aq_resolve_once(")),
         ("chip-first order", r.contains("if (chip_backend)") && r.contains("int got = chip_dns(name, addrs, RC_MAX_ADDRS);")),
         ("fall-through comment", r.contains("try the W5100/65C02 DNS path exactly as before")),

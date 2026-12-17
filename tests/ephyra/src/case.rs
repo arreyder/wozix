@@ -17674,3 +17674,121 @@ fn mutate_ps(c: &PsCase, g: &mut Source) -> PsCase {
 pub fn ps_gen() -> impl ephyra::Gen<Value = PsCase> {
     gen_ps.with_shrink(shrink_ps).with_mutate(mutate_ps).boxed()
 }
+
+// ---- bench_cmd_audit_contract slice (A2-1445, ROCK-82) ----
+
+/// Upper bound on inputs per `BcCase`.
+pub const BC_MAX_INPUTS: usize = 16;
+
+/// One `bench-cmd-audit.py` contract check axis:
+///   0 classification + summary accounting + Markdown,
+///   1 exit-code / transport guards (no default transport, serial guard),
+///   2 report shape (required keys, sorted keys, deterministic reruns).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BcInput {
+    pub kind: u8,
+}
+
+impl BcInput {
+    fn new(kind: u8) -> BcInput {
+        BcInput { kind }
+    }
+}
+
+pub const BC_KINDS: [u8; 3] = [0, 1, 2];
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BcCase {
+    pub inputs: Vec<BcInput>,
+}
+
+impl BcCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= BC_MAX_INPUTS
+            && self.inputs.iter().all(|i| i.kind <= 2)
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 + self.inputs.iter().map(|i| i.kind as u64).sum::<u64>()
+    }
+}
+
+/// One tripwire per `bench_cmd_audit_contract::BC_MUTATIONS` family.
+pub fn bc_witness_inputs() -> Vec<BcInput> {
+    vec![BcInput::new(0), BcInput::new(1), BcInput::new(2)]
+}
+
+fn bc_input(g: &mut Source) -> BcInput {
+    BcInput::new(*g.pick(&BC_KINDS))
+}
+
+fn gen_bc(g: &mut Source) -> BcCase {
+    let mut inputs: Vec<BcInput> = Vec::new();
+    match g.int(0u32..5) {
+        0 => inputs = bc_witness_inputs(),
+        1 => {
+            for k in BC_KINDS {
+                inputs.push(BcInput::new(k));
+            }
+        }
+        2 => {
+            let n = g.int(2usize..=BC_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(bc_input(g));
+            }
+        }
+        3 => {
+            inputs = vec![bc_input(g), bc_input(g)];
+        }
+        _ => {
+            let n = g.int(1usize..=BC_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(bc_input(g));
+            }
+        }
+    }
+    inputs.truncate(BC_MAX_INPUTS);
+    BcCase { inputs }
+}
+
+fn shrink_bc(c: &BcCase, visitor: &mut dyn FnMut(BcCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: BcCase, visitor: &mut dyn FnMut(BcCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(BcCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        if c.inputs[i].kind == 0 {
+            continue;
+        }
+        let mut cand = c.clone();
+        cand.inputs[i].kind = 0;
+        try_visit(cand, visitor)?;
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_bc(c: &BcCase, g: &mut Source) -> BcCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = bc_input(g);
+    } else if m.inputs.len() < BC_MAX_INPUTS {
+        m.inputs.push(bc_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the bench_cmd_audit_contract slice, shrinker/mutator attached.
+pub fn bc_gen() -> impl ephyra::Gen<Value = BcCase> {
+    gen_bc.with_shrink(shrink_bc).with_mutate(mutate_bc).boxed()
+}
