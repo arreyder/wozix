@@ -503,6 +503,33 @@ static void tx(unsigned total, int broker)
     printf("moved %u\n", total - left);
 }
 
+/* The inetd shape (A2-1498): a connection duplicated onto a child's stdio
+ * through the spawn fd-actions, then the fd table and the chip sockets must
+ * still work.  Before the OFT tag fix the spawn dup'd the socket into the
+ * PTY master arm, a close never reached the chip (its four sockets stayed
+ * taken) and later spawns wedged. */
+static void t_wedge(void)
+{
+    unsigned char acts[7];
+    char *argv[4];
+    int fd = connected(7), pid;
+
+    ok(fd >= 3, "wedge open");
+    acts[0] = MAUX_FDACT_DUP; acts[1] = 0; acts[2] = (unsigned char)fd;
+    acts[3] = MAUX_FDACT_DUP; acts[4] = 1; acts[5] = (unsigned char)fd;
+    acts[6] = MAUX_FDACT_END;
+    argv[0] = "ksockt"; argv[1] = "mark"; argv[2] = "77"; argv[3] = 0;
+    pid = maux_spawn("/bin/ksockt", argv, acts, 0);
+    ok(pid > 0, "spawn with the socket on stdio");
+    reap(pid);
+    argv[2] = "78";
+    pid = maux_spawn("/bin/ksockt", argv, 0, 0);
+    ok(pid > 0, "spawn again");
+    reap(pid);
+    close(fd);
+    four_free("sockets free after the spawns");
+}
+
 static void bulk_irq_test(void)
 {
     /* Divisor zero, 8N1. The simulator injects one byte already in flight
@@ -569,6 +596,8 @@ int main(int argc, char **argv)
         t_limits();
     } else if (!strcmp(what, "bulkirq")) {
         bulk_irq_test();
+    } else if (!strcmp(what, "wedge")) {
+        t_wedge();
     } else if (!strcmp(what, "server")) {
         t_listen();
         t_listeners();

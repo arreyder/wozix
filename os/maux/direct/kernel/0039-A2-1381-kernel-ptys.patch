@@ -15,7 +15,7 @@ open + master-write discipline in the LC bank 1 island
 (vectors $D021/$D024), slave read + close flat, ^C delivery in
 KSEG. HOST-only step; inetd/getty wiring is Step 2.
 ---
- inc/mm.annex2.equ       |   4 ++
+ inc/mm.annex2.equ       |   8 ++++
  inc/sc.devfd.equ        |  18 +++++
  inc/sc.proc.equ         |   9 +++
  src/kernel/kdevblk.s    | 145 +++++++++++++++++++++++++++++++++++++++-
@@ -29,19 +29,23 @@ KSEG. HOST-only step; inetd/getty wiring is Step 2.
  src/kernel/procmli3.s   |  26 ++++++-
  src/kernel/procpoll.s   |  55 +++++++++++++++
  src/kernel/procspawn2.s |  37 ++++++++--
- 14 files changed, 643 insertions(+), 14 deletions(-)
+ 14 files changed, 647 insertions(+), 14 deletions(-)
 
 diff --git a/inc/mm.annex2.equ b/inc/mm.annex2.equ
 index eb789a1..b9d726b 100644
 --- a/inc/mm.annex2.equ
 +++ b/inc/mm.annex2.equ
-@@ -203,6 +203,10 @@ OFT_VFS     equ   5                ;OFT_TYPE tag: Minix VFS file
+@@ -203,6 +203,14 @@ OFT_VFS     equ   5                ;OFT_TYPE tag: Minix VFS file
  OFT_SOCK    equ   6                ;OFT_TYPE tag: a chip socket (A2-982)
                                     ;(lab 0018); REFNUM = VFS ref
                                     ;+$80, EOF in the slot's mark
-+OFT_PTYM    equ   6                ;OFT_TYPE tag: PTY master end
++* -- A2-1498: 6 is OFT_SOCK (A2-982).  The tags must differ: a
++* -- chip socket was dispatched as a PTY master, so its reads and
++* -- writes never reached the driver and its close never freed the
++* -- OFT entry (the fd table exhausted after four sockets).
++OFT_PTYM    equ   7                ;OFT_TYPE tag: PTY master end
 +                                   ;(A2-1381); OFT_PIPE = pair 0..3
-+OFT_PTYS    equ   7                ;OFT_TYPE tag: PTY slave end
++OFT_PTYS    equ   8                ;OFT_TYPE tag: PTY slave end
 +                                   ;(A2-1381); OFT_PIPE = pair 0..3
  OFT_BLK     equ   4                ;OFT_TYPE tag: /dev/sNdM
                                     ;block device -- docs/KSEG.md

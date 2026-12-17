@@ -120,6 +120,17 @@ def main():
                 print(screen)
             good &= passed
 
+        # A2-1498: the inetd shape -- a connection on a spawned child's stdio;
+        # the fd table and all four chip sockets must come back.
+        screen = run(tmp, sim, sprom, base, 'ksockt wedge',
+                     ['--w5100', '3', '--w5100-net', '7'])[0]
+        result = re.search(r'KSOCKT (\d+)/(\d+)', screen)
+        passed = bool(result) and result[1] == result[2] == '6'
+        print(f'ksock socket stdio spawn and reclaim: {"ok" if passed else "FAIL"}')
+        if not passed:
+            print(screen)
+        good &= passed
+
         for mode, what in (('rx', 'direct receive'), ('brx', 'brokered receive'),
                            ('tx', 'direct send'), ('btx', 'brokered send')) if bench else ():
             screen, sunk, total, marks, *_ = run(
