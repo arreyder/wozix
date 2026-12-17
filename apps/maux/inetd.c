@@ -154,6 +154,61 @@ static unsigned untext(const unsigned char *in, unsigned n, unsigned char *out,
     return m;
 }
 
+/* A2-1531: the kernel PTY has no hangup: closing the master turns the
+ * slave's reads into EOF, but a child that never reads again (a shell
+ * waiting on a foreground job, a job that ignores EOF) outlives the
+ * session, and the old blocking waitpid() kept the accept loop away
+ * from the port for ever. Let the child go on its own for a moment
+ * (a slurping pipe child may still be evaluating its EOF batch), then
+ * SIGTERM, then SIGKILL on a deadline: no child that ignores EOF (or
+ * TERM) can hold the listener down. */
+#define INETD_GRACE_TICKS 2             /* ~1/30 s to leave by itself */
+#define INETD_REAP_TICKS 30             /* ~1/2 s before SIGKILL */
+static void child_terminate(pid_t pid)
+{
+    unsigned long start = (unsigned long)clock();
+    int st, termed = 0;
+
+    for (;;) {
+        unsigned long now;
+        pid_t w = waitpid(pid, &st, WNOHANG);
+
+        if (w == pid || (w < 0 && errno != EINTR))
+            break;                      /* exited on its own, reaped */
+        now = (unsigned long)clock();
+        if (!termed && (long)(now - (start + INETD_GRACE_TICKS)) >= 0) {
+            (void)kill(pid, SIGTERM);
+            termed = 1;
+        }
+        if ((long)(now - (start + INETD_REAP_TICKS)) >= 0) {
+            (void)kill(pid, SIGKILL);
+            while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+            }
+            break;
+        }
+        maux_poll(0, now + 1UL);        /* one tick */
+    }
+}
+
+/* A2-1531: after an abrupt peer FIN/RST the W5100 socket that held the
+ * session can still be CLOSING when the chip listener is re-armed; the
+ * driver's OPEN then fails R_STATE (sock-abi.md "OPEN checks the initial
+ * state"), which used to kill the daemon and leave port 23 dead until a
+ * manual restart. A brief bounded retry spans the settle. */
+static int relisten(unsigned port)
+{
+    int tries;
+
+    for (tries = 0; tries < 16; ++tries) {
+        int id = net_listen(port, NULL);
+
+        if (id >= 0)
+            return id;
+        maux_poll(0, (unsigned long)clock() + 1UL);  /* one tick */
+    }
+    return -1;
+}
+
 /* A2-1383: telnet services run on a kernel PTY slave (isatty() == 1,
  * 80x24, canonical/raw discipline, kernel ^C/^D) instead of pipes, so
  * vi/top/less/stty/passwd see a real terminal. Non-telnet services
@@ -347,8 +402,7 @@ session_end:
         close(to_child[1]);
         close(from_child[0]);
     }
-    while (waitpid(pid, 0, 0) < 0 && errno == EINTR) {
-    }
+    child_terminate(pid);               /* A2-1531: no unbounded waitpid */
 close_conn:
     net_set_conn((unsigned)conn);
     net_close();
@@ -461,7 +515,7 @@ int main(int argc, char *argv[])
                     if (once || stop)
                         goto done;
                     if (chip) {
-                        listeners[i] = net_listen(cfg.svc[i].port, NULL);
+                        listeners[i] = relisten(cfg.svc[i].port);
                         if (listeners[i] < 0) {
                             fprintf(stderr, "inetd: cannot reopen port %u\n", cfg.svc[i].port);
                             return 1;
