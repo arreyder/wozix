@@ -51,6 +51,12 @@ def has(screen, text):
     assert any(text in s for s in screen), (text, screen)
 
 
+def has_wrapped(screen, text):
+    """A2-1360: STATUS is one line (status_line, shared with `watch`) that the
+    80-col screen wraps mid-token, so match against the joined rows."""
+    assert text in ''.join(screen), (text, screen)
+
+
 # Slot 5 is where the kernel's mouse probe writes $FF to +0 and reads it back after __init:
 # cogsctl must still talk to the card. Events ahead of every reply are skipped.
 sc, log, io = boot('cogs-slot5', slot=5, extra=['--cogs-events'], commands=('cogsctl',))
@@ -58,8 +64,8 @@ assert 'Driver cogs: CoGS slot 5 fw 1.36' in log, log
 has(sc, 'slot 5 id a2 version 04 status 50 TX LINK rx 0 linkq 0')
 has(sc, 'firmware 1.36 protocol 4 capabilities ff')
 has(sc, 'link up ip 10.42.0.7 rssi -48 heap 312 KB sockets 1')
-has(sc, 'temperature 31.5 C')
-has(sc, 'supply 5012 mV uptime 3600 s')
+has_wrapped(sc, 'temp 31.5 C')
+has_wrapped(sc, 'supply 5012 mV uptime 3600 s')
 assert io[1] == 1 and io[3] == 2, io  # the kernel probe's read, and cogsctl's one resync
 
 sc, log, io = boot('cogs-cmd', slot=5, commands=(

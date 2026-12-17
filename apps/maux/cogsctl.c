@@ -524,6 +524,9 @@ static unsigned char detected_slot(void) {
 }
 
 static int usage(void) {
+    /* A2-1366: keep the usage text at its A2-1360 line count -- the direct
+       gate's 24-line scrollback (check-cogs-boot.py) is what holds the
+       `--slot 9` error; the bare form is documented in drv/cogs-abi.md. */
     fputs("usage: cogsctl [--slot 1..7] VERB [args]\n"
           "  regs | ping | status | resync | cmd OP [BYTE...]\n"
           "  wifi scan | wifi join SSID | wifi save SSID\n"
@@ -552,7 +555,9 @@ int main(int argc, char **argv) {
     }
     what = argc > 1 ? argv[1] : "";
     sub = argc > 2 ? argv[2] : NULL;
-    if (!*what) return usage();
+    /* A2-1366: a bare `cogsctl` keeps its A2-1351 summary (registers, ping,
+       status) that check-cogs-boot.py and the bench rely on; only an unknown
+       verb is a usage error. */
     if (!strcmp(what, "wifi")) {
         if (!sub || (strcmp(sub, "scan") && strcmp(sub, "join") && strcmp(sub, "save"))) return usage();
         if (strcmp(sub, "scan") ? argc != 4 : argc != 3) return usage();
@@ -568,7 +573,7 @@ int main(int argc, char **argv) {
     } else if (!strcmp(what, "regs") || !strcmp(what, "ping") || !strcmp(what, "status") ||
                !strcmp(what, "resync")) {
         if (argc != 2) return usage();
-    } else {
+    } else if (*what) {
         return usage();
     }
     if (needs_root(what, sub) && geteuid() != 0) {
