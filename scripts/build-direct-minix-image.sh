@@ -147,6 +147,19 @@ assert 0 < len(data) <= 12 * 256, 'KSEG image is %d bytes' % len(data)
 open(path, 'wb').write(data + b'\0' * (12 * 256 - len(data)))
 PY
 
+# A2-1495: the LSEG window is $1300-$1AFF (banked ABI) and the --tmpfs card
+# merges LSEG+LSEG2 into one $1300 descriptor below, so the image must span
+# the full 0x800 bytes for LSEG2 to land at $1B00.  A2-1490's reclaim left
+# it at 0x700 (split_kseg.py pads to 256 only), which silently moved the
+# merged LSEG2 to $1A00 on the card build.
+python3 -I - "$K/build/MAUXPLAY_LSEG" <<'PY'
+import sys
+path = sys.argv[1]
+data = open(path, 'rb').read()
+assert 0 < len(data) <= 0x1b00 - 0x1300, 'LSEG image is %d bytes' % len(data)
+open(path, 'wb').write(data + b'\0' * (0x1b00 - 0x1300 - len(data)))
+PY
+
 python3 -I scripts/direct-kbind.py "$K/build/MAUXPLAY.SYSTEM_Output.txt" "$O/kbind.inc" "$O/kbind.h"
 printf '%s\n' "$kernel_stamp" >"$O/.stamp-kernel"
 fi

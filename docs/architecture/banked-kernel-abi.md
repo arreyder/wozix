@@ -30,9 +30,10 @@ selects a bank.
 remainder is the expansion reserve.** A2-1077 audited it (Phase-0 GO)
 as the reserve for **≈2,387 B** of cold flat code, with 15-byte flat
 stubs keeping the current symbol addresses. A2-1085/A2-1090 then spent
-**1,317 B** of it on the island (the A2K1 `lcb1:` record and the
-`B1_CALL` byte gate are landed, not future work): **2,779 B remain
-free** at `25847e4` as measured by `check-banked-kernel-abi.py`. The
+**2,117 B** of it on the island (the A2K1 `lcb1:` record and the
+`B1_CALL` byte gate are landed, not future work): **1,979 B remain
+free** as measured by `check-banked-kernel-abi.py` on the A2-1495 RC3
+fold. The
 audit summary is in the
 [optimization playbook](maux-optimization-playbook.md).
 
@@ -45,7 +46,7 @@ POOL_CHK/RANGE/RANGES/RD/WR/CP/GO/STATOP/RELEASE; the POOL_N/BANK/OWNER/T/ST
 data stays flat), `procsig2.s` (PRC_SIGNAL, PRC_SIGPEND, PRC_SIG_DSP), the
 IRQ-clean `procsig.s` subset (PRC_SIG_TST, PRC_SIG_ZRO, PRC_SIG_INH) and
 PRC_PSTAT, assembled separately at $D000 (`os/maux/direct/bank1.s` +
-`bank1.cfg` + `bank1_pool.inc`/`bank1_sig.inc`/`bank1_pstat.inc`, 1,317 B)
+`bank1.cfg` + `bank1_pool.inc`/`bank1_sig.inc`/`bank1_pstat.inc`, 2,117 B)
 and staged by a2boot's `lcb1:` record (A2K1 v2/v3; v3 only changes the aux
 bank bytes): the `has_lc` probe runs first, the loader latches $C08B with
 reads, restores $C082 before the next sector read and before the jump, and
@@ -98,12 +99,12 @@ of both the limit and the caller's stack and IRQ paths.
 
 | Area | Start | End | Limit | Free / floor |
 |---|---|---|---|---:|
-| Flat main kernel | $2000 | `KSEG_LOW` $A2FC | PT_HOLD $A7E8 | **1,260** |
-| LSEG, main low RAM | $1300 | $1ABD | $1B00 | 67 |
+| Flat main kernel | $2000 | `KSEG_LOW` $A515 | PT_HOLD $A7E8 | **723** |
+| LSEG, main low RAM | $1300 | $19FB | $1B00 | 261 |
 | LSEG2, LC Bank 2 | $D000 | $D307 | $D400 | 249 |
-| KSEG, LC Bank 2 | $D400 | $DBDE | $E000 | 1,058 |
-| Bank 1 island, LC Bank 1 (A2-1085/1090) | $D000 | $D525 | $E000 | 2,779 |
-| __init, transient main | $A800 | $B3F6 | $B400 | 9 |
+| KSEG, LC Bank 2 | $D400 | $DDF1 | $E000 | 527 |
+| Bank 1 island, LC Bank 1 (A2-1085/1090) | $D000 | $D845 | $E000 | 1,979 |
+| __init, transient main | $A800 | $B3D8 | $B400 | 39 |
 | High kernel ZP | $D0 | $100 | 48 bytes | 3 |
 
 LSEG is ordinary main RAM, callable with JSR/RTS under the main
