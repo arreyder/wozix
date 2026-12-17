@@ -22,7 +22,88 @@ import subprocess
 import sys
 import tempfile
 
-KERNEL, LISTING, TC = sys.argv[1:4]
+ISLAND_START = 0xD000
+ISLAND_LIMIT = 0xE000
+
+
+def parse_lbl_labels(text):
+    """ca65 -Ln label file text -> {name: address}."""
+    return {m[2]: int(m[1], 16) for m in
+            re.finditer(r'al ([0-9A-F]+) \.(\w+)', text)}
+
+
+def derive_island_end(labels, island_size=None, start=ISLAND_START):
+    """Exclusive upper bound of the bank-1 island, derived dynamically.
+
+    The bound is the first page past the highest of: the last island label
+    in bank1.lbl, and the end of the linked island image.  Raises ValueError
+    with a clear message when neither source is available.
+    """
+    bounds = []
+    in_island = [a for a in (labels or {}).values() if start <= a < ISLAND_LIMIT]
+    if in_island:
+        bounds.append(((max(in_island) >> 8) + 1) << 8)
+    if island_size:
+        bounds.append(start + ((island_size + 0xFF) // 0x100) * 0x100)
+    if not bounds:
+        raise ValueError('cannot derive bank-1 island end: bank1.lbl has no '
+                         'island labels and no island image size is known')
+    end = max(bounds)
+    if end > ISLAND_LIMIT:
+        raise ValueError('derived bank-1 island end $%04X past $DFFF' % end)
+    return end
+
+
+def load_island_end(obj_dir, island_size=None):
+    """Derive the island end from <obj_dir>/bank1.lbl, falling back to the
+    image size when the label file is missing; clear error if both fail."""
+    lbl = os.path.join(obj_dir, 'bank1.lbl')
+    if os.path.exists(lbl):
+        return derive_island_end(parse_lbl_labels(
+            open(lbl, errors='replace').read()), island_size)
+    if island_size:
+        print('check-direct-bank1: %s missing; island end derived from the '
+              'image size only' % lbl)
+        return derive_island_end({}, island_size)
+    raise SystemExit('check-direct-bank1: %s missing and no island image '
+                     'size known; cannot derive the island bound' % lbl)
+
+
+def island_contains(pc, end):
+    return ISLAND_START <= pc < end
+
+
+def self_test():
+    labels = {'b1_fdstat': 0xD006, 'b1_last': 0xD5F0}
+    end = derive_island_end(labels)
+    assert end == 0xD600, 'normal bound $%04X != $D600' % end
+    assert island_contains(0xD5FF, end) and not island_contains(0xD600, end)
+    # An enlarged island (synthetic label past the old hardcoded $D6 page)
+    # must shift the bound so $D9xx code is still classified inside.
+    big = dict(labels, b1_new_entry=0xD920)
+    end_big = derive_island_end(big)
+    assert end_big == 0xDA00, 'enlarged bound $%04X != $DA00' % end_big
+    assert island_contains(0xD910, end_big), '$D910 misclassified outside'
+    assert not island_contains(0xDA00, end_big)
+    # Image-size bound, and the larger of label/image wins.
+    assert derive_island_end({}, 0x480) == 0xD500
+    assert derive_island_end(labels, 0x701) == 0xD800
+    # Missing both sources is a clear error, not a silent default.
+    try:
+        derive_island_end({}, None)
+    except ValueError as e:
+        assert 'cannot derive' in str(e)
+    else:
+        raise AssertionError('missing-label derive did not fail')
+    # The IRQ harness must not carry the old hardcoded page anymore.
+    assert '$D6' not in HARNESS.split('cmp #')[1].split('\n')[0] \
+        or 'ISLAND_END_HI' in HARNESS, 'hardcoded $D6 still in harness'
+    assert 'cmp #ISLAND_END_HI' in HARNESS
+    print('check-direct-bank1: self-test PASS '
+          '(bound $D600 normal, $DA00 enlarged, fallback/error cases)')
+
+
+KERNEL, LISTING, TC = sys.argv[1:4] if '--self-test' not in sys.argv else (None, None, None)
 NAMES = ['B1_CALL', 'B1_FDSTAT', 'B1_DUP2', 'B1_DUP2_SET',
          'K_CURBANK', 'K_CURPID', 'K_PARMLO', 'K_PARMHI', 'K_RESULT',
          'K_RESULT_ERR', 'P_TMP', 'P_TMP2', 'P_FD', 'P_OBJ', 'K_CLSERR',
@@ -37,19 +118,23 @@ NAMES = ['B1_CALL', 'B1_FDSTAT', 'B1_DUP2', 'B1_DUP2_SET',
          'PSG_NLO', 'PSG_NHI', 'PSG_PID', 'PSG_TGT', 'PSG_MODE',
          'K_PCB_TMP2', 'K_PCB_PTR']
 
-emu = shutil.which('a2emu65')
-if not emu:
-    sys.exit('check-direct-bank1: a2emu65 required for the bank 1 gate')
-text = open(LISTING, errors='replace').read()
-sym = {}
-for n in NAMES:
-    m = re.search(r'^\s*' + n + r'\s+=\s+\$([0-9A-F]+)\s*$', text, re.M)
-    if not m:
-        sys.exit('check-direct-bank1: %s not in the listing' % n)
-    sym[n] = int(m[1], 16)
-assert 0xD000 <= sym['B1_DUP2_SET'] < sym['B1_DUP2'] < sym['B1_FDSTAT'] < 0xD100
+if '--self-test' in sys.argv:
+    emu = None
+    sym = {}
+else:
+    emu = shutil.which('a2emu65')
+    if not emu:
+        sys.exit('check-direct-bank1: a2emu65 required for the bank 1 gate')
+    text = open(LISTING, errors='replace').read()
+    sym = {}
+    for n in NAMES:
+        m = re.search(r'^\s*' + n + r'\s+=\s+\$([0-9A-F]+)\s*$', text, re.M)
+        if not m:
+            sys.exit('check-direct-bank1: %s not in the listing' % n)
+        sym[n] = int(m[1], 16)
+    assert 0xD000 <= sym['B1_DUP2_SET'] < sym['B1_DUP2'] < sym['B1_FDSTAT'] < 0xD100
 
-build = os.path.dirname(KERNEL)
+build = os.path.dirname(KERNEL) if KERNEL else ''
 OBJ = os.path.join(os.path.dirname(os.path.dirname(build)), 'obj')
 BANK2, BANK1 = 0xC083, 0xC08B           # hardware bank 2 / bank 1 (reads)
 HARNESS = r'''
@@ -396,7 +481,8 @@ irq:    pha
                                 ; above; see build_harness)
         cmp #$D0
         bcc @restore
-        cmp #$D6                ; A2-1090: the island runs to ~$D5xx
+        cmp #ISLAND_END_HI      ; A2-1438: island end page derived from
+                                ; bank1.lbl (was a hardcoded immediate)
         bcs @restore
         inc INSIDE
         lda BANKAT
@@ -490,7 +576,12 @@ irq:    pha
 '''
 
 
-def build_harness(tmp, bank1, copyin, page1, isl_labels):
+if '--self-test' in sys.argv:
+    self_test()
+    sys.exit(0)
+
+
+def build_harness(tmp, bank1, copyin, page1, isl_labels, island_end):
     def path(n):
         return os.path.join(tmp, n)
     open(path('bank1'), 'wb').write(bank1)
@@ -523,6 +614,7 @@ def build_harness(tmp, bank1, copyin, page1, isl_labels):
          'POOL_RELEASE_X = $%04X' % isl_labels['b1_pool_release'],
          'POOL_SYSCALL_X = $%04X' % isl_labels['b1_pool_syscall'],
          'BANK1 = $%04X' % BANK1, 'BANK2 = $%04X' % BANK2,
+         'ISLAND_END_HI = $%02X' % (island_end >> 8),
          'PAGE1_LEN = %d' % len(page1)]
     open(path('h.s'), 'w').write('\n'.join(src) + '\n' + HARNESS)
     open(path('h.cfg'), 'w').write(
@@ -553,10 +645,13 @@ def main():
     # The kernel's page-1 COPYIN trampoline (entry2.s CPILC_SRC), which a
     # real boot installs at $0100: the fixture has no boot, so copy it in.
     page1 = kernel[sym['CPILC_SRC'] - 0x2000:sym['CPILC_SRC_END'] - 0x2000]
-    isl_labels = dict((m[2], int(m[1], 16)) for m in re.finditer(
-        r'al ([0-9A-F]+) \.(\w+)', open(os.path.join(OBJ, 'bank1.lbl')).read()))
+    isl_labels = parse_lbl_labels(
+        open(os.path.join(OBJ, 'bank1.lbl'), errors='replace').read())
+    island_end = load_island_end(OBJ, len(bank1))
+    print('  island bound $%04X (derived from bank1.lbl/image)' % island_end)
     with tempfile.TemporaryDirectory() as tmp:
-        path, labels = build_harness(tmp, bank1, copyin, page1, isl_labels)
+        path, labels = build_harness(tmp, bank1, copyin, page1, isl_labels,
+                                     island_end)
 
         def args_for(irq_at=None, trace=False):
             args = [emu, '--lc-ram',
@@ -653,7 +748,10 @@ def main():
         tr = subprocess.run(args_for(trace=True), capture_output=True, text=True,
                             timeout=120).stdout
         cyc = []
-        for m in re.finditer(r'(?m)^\s*(\d+)\s+\$D[0-5][0-9A-F]{2}\s+.*P=([0-9A-F]{2})\b', tr):
+        pages = '|'.join('$%02X' % p for p in
+                         range(ISLAND_START >> 8, island_end >> 8))
+        for m in re.finditer(r'(?m)^\s*(\d+)\s+(?:' + pages +
+                             r')[0-9A-F]{2}\s+.*P=([0-9A-F]{2})\b', tr):
             if not (int(m.group(2), 16) & 4):   # I=0 (P is hex): an injection can land
                 cyc.append(int(m.group(1)))
         lo = min(cyc) if cyc else total - 1200

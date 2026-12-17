@@ -13,8 +13,9 @@ builds as a prerequisite).  Checks:
   3. The same snippet through a2sim65.py agrees on HALT/registers/RAM.
   4. a2trace-sym.py --help plus symbol annotation on a synthetic LLD .map +
      trace fixture (resolved and unknown addresses).
-  5. a2build-fast.sh / a2-seed-worktree pass `bash -n`; the seed wrapper's
-     TARGET and A2_SEED_SCRIPT resolution runs against fake seed scripts so
+  5. a2build-fast.sh / a2-seed-worktree / seed-worktree.sh pass `bash -n`;
+     the seed wrappers' TARGET and A2_SEED_SCRIPT resolution runs against
+     fake seed scripts and seed-worktree.sh's temp-dir --self-test runs, so
      no real worktree is touched.
   6. No compiled binaries, __pycache__/, *.pyc, *.o or *.orig-bak are
      eligible for `git ls-files tools/` (tracked + untracked-not-ignored).
@@ -93,7 +94,6 @@ REQUIRED = [
     "tools/a2trace-sym.py",
     "tools/a2sim65.py",
     "tools/a2build-fast.sh",
-    "tools/a2-seed-worktree",
     "tools/vendor/vrEmu6502/LICENSE",
     "tools/vendor/vrEmu6502/README.md",
     "tools/vendor/vrEmu6502/src/vrEmu6502.c",
@@ -265,9 +265,16 @@ def trace_sym(tmp):
 
 def shell_checks(tmp):
     """bash -n plus no-op seed-wrapper resolution against fake scripts."""
-    for name in ("a2build-fast.sh", "a2-seed-worktree"):
+    for name in ("a2build-fast.sh", "a2-seed-worktree", "seed-worktree.sh"):
+        if not (TOOLS / name).is_file():
+            print(f"SKIP  bash -n {name} (not shipped in public tree)")
+            continue
         r = run(["bash", "-n", TOOLS / name])
         check(f"bash -n {name}", r.returncode == 0, r.stderr.strip())
+
+    if not ((TOOLS / "a2-seed-worktree").is_file() and (TOOLS / "seed-worktree.sh").is_file()):
+        print("SKIP  seed-wrapper checks (private lab seed helpers not shipped)")
+        return
 
     # TARGET/scripts/seed-worktree.sh resolution (fake script, no mutation)
     target = tmp / "fake-target"
@@ -299,6 +306,13 @@ def shell_checks(tmp):
         r.stdout + r.stderr)
     check("a2-seed-worktree refuses when unresolved", ok,
           (r.stdout + r.stderr).strip()[:80])
+
+    # A2-1438: tools/seed-worktree.sh temp-dir self-test (--check writes
+    # nothing, seeding idempotent, existing files kept, canonical passes).
+    r = run(["bash", TOOLS / "seed-worktree.sh", "--self-test"])
+    check("seed-worktree.sh --self-test (temp-dir)",
+          r.returncode == 0 and "SELF-TEST PASS" in r.stdout,
+          (r.stdout + r.stderr).strip()[:100])
 
 
 def git_checks():

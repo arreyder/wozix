@@ -15,6 +15,7 @@ serial hardware to build or self-test.
 | `a2sim65.py` | Fast pure-Python 65C02 micro-simulator for small snippets (MLI skips, multi-byte math, stack-wrap tests) in well under a second | `python3 a2sim65.py --load 0x4000:snippet.bin --pc 0x4000 --dump 0x0300:16` |
 | `a2build-fast.sh` | Parallel warm builder for `apps/maux/*.c` LLVM-MOS targets (builds the shared SDK archive once, then links in parallel; `A2_BUILD_JOBS`/`A2_MAKE_JOBS` capped at nproc-4) | `bash a2build-fast.sh <worktree> [tool ...]` |
 | `a2-seed-worktree` | Resolves and runs the repo's `scripts/seed-worktree.sh` for a worktree, falling back to the current checkout or the main lab checkout (`A2_SEED_SCRIPT` override) | `tools/a2-seed-worktree <worktree>` |
+| `seed-worktree.sh` | Safe front end over the canonical `scripts/seed-worktree.sh`: seeds a fresh worktree with the standard git-ignored symlinks/copies (`toolchains/.install`, `third_party/src/maux-patched`, `third_party/src/sbase` when present) without clobbering existing files; `--check` is a write-nothing dry run, `--self-test` is the temp-dir test | `bash tools/seed-worktree.sh [--check] [--source DIR] <worktree>` |
 
 ## Build and install
 
@@ -60,8 +61,10 @@ writes exclusively under a fresh temp directory, and checks:
 3. the same snippet through `a2sim65.py` agrees on HALT, registers and RAM;
 4. `a2trace-sym.py --help` plus symbol annotation on a synthetic LLD `.map`
    and trace fixture (resolved + unknown addresses);
-5. `bash -n` on the shell tools, and `a2-seed-worktree`'s target/override
-   resolution driven against a fake seed script (no real worktree touched);
+5. `bash -n` on the shell tools, `a2-seed-worktree`'s target/override
+   resolution driven against a fake seed script (no real worktree touched),
+   and `seed-worktree.sh --self-test` (temp-dir: `--check` writes nothing,
+   seeding is idempotent, existing files are kept);
 6. `git ls-files tools/` (and untracked-not-ignored candidates) contain no
    compiled binaries, `__pycache__`, `*.pyc`, `*.o` or `*.orig-bak`.
 
