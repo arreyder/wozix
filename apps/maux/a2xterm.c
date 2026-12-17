@@ -212,6 +212,14 @@ int main(int argc,char **argv) {
 #ifdef A2XTERM_HOST
         int has_event, ready=maux_poll(MAUX_POLL_FD(from[0]),(unsigned long)clock()+1UL);
 #else
+        /* A2-1418: grant the frame transport's next credit window BEFORE
+         * blocking in the poll.  The window is what releases the host's
+         * key burst onto the line; granting it only inside a read cannot
+         * work, because the read is gated on the very data the window
+         * releases (A2-1414: the gateway idle-closed with the burst held).
+         * net_poll is one frame exchange on the serial transport and a
+         * cheap status call on the chip one. */
+        (void)net_poll();
         unsigned char wmask=(unsigned char)MAUX_POLL_FD(from[0]);
         int has_event, nfd=net_poll_fd();
         int ready;
