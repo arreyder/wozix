@@ -1,9 +1,13 @@
 /* ksockcli.h -- a client on a chip socket (A2-992), for the tools that also speak netd and
  * the gateway: httpget and nc. Include <errno.h>, <ksock.h>, <kstat.h>, <maux.h>,
  * <unistd.h> and netd_ipc.h (for ip4_parse_dotted) first. No poll() and no strerror(): they
- * are 4 KB. */
+ * are 4 KB. A hostname goes through the shared resolver's chip path (A2-1374:
+ * /etc/hosts + /etc/resolv.conf DNS over this chip); names it cannot place on a chip keep
+ * KC_NONE, so net.c's existing gateway fallback is unchanged. */
 #ifndef KSOCKCLI_H
 #define KSOCKCLI_H
+
+#include "../../sdk/maux/include/resolve.h"
 
 #define KC_NONE (-2)            /* no chip socket for this one: take the old path */
 #define KC_WAIT 1800UL          /* ticks (30 s) to connect, or for the peer to speak */
@@ -14,9 +18,10 @@ static unsigned long kc_now(void)
     return maux_tick(&t) ? 0 : t.ticks;
 }
 
-/* A socket to a dotted IPv4 host; a TCP one is connected on return. The descriptor;
- * KC_NONE when the host is a name, or there is no chip, driver or kernel for it; -1 with
- * errno when the chip tried and failed. */
+/* A socket to a dotted IPv4 host or a name the shared resolver can place on
+ * the chip; a TCP one is connected on return. The descriptor; KC_NONE when the
+ * host is a name with no chip answer, or there is no chip, driver or kernel for
+ * it; -1 with errno when the chip tried and failed. */
 static int kc_open(int type, const char *host, unsigned port)
 {
     ip4_addr a;
@@ -24,7 +29,7 @@ static int kc_open(int type, const char *host, unsigned port)
     unsigned long end;
     int fd, st;
 
-    if (!ip4_parse_dotted(host, &a))
+    if (!ip4_parse_dotted(host, &a) && maux_resolve_chip(host, &a) != 0)
         return KC_NONE;
     ip[0] = (unsigned char)(a >> 24);
     ip[1] = (unsigned char)(a >> 16);

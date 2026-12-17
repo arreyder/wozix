@@ -99,6 +99,8 @@ echo "== host-scripts: Native IP-over-Serial cores (A2-661) =="
 bash scripts/test-ip-serial-core.sh --stage-only
 echo "== host-scripts: IP-over-Serial tools (A2-663) =="
 bash scripts/test-ip-serial-tools.sh --stage-only
+echo "== host-scripts: shared resolver + route table (A2-1374) =="
+bash scripts/test-maux-resolve-route.sh --stage-only
 echo "== host-scripts: PPP core + linkmon (A2-677) =="
 bash scripts/test-ppp.sh --stage-only
 echo "== host-scripts: TCP core (A2-711) =="

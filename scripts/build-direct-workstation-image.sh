@@ -59,7 +59,7 @@ stage_make tools/a2netgw "$ROOT/build/tools/a2slipd" >>"$W/tools.log" 2>&1 ||
     { tail -30 "$W/tools.log"; exit 1; }
 
 # plain text: the lab tools and msh read it as it is
-cp etc/hosts etc/inetd.conf "$W/etc/"
+cp etc/hosts etc/inetd.conf etc/route.conf etc/resolv.conf "$W/etc/"
 
 # A2-1335: /etc/wozix-release -- the one build identity uname reads.
 # The format is the ROCK-62 contract: 40 lower-case hex git SHA, one
