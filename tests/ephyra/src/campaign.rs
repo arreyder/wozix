@@ -68,6 +68,7 @@ use crate::case::{
     VbCase, vb_gen,
     XmCase, xm_gen,
     AncCase, anc_gen,
+    TpcCase, tpc_gen,
     LhiCase, LhiInput, lhi_gen,
     CdfCase, cdf_gen,
     MrrCase, mrr_gen,
@@ -1986,6 +1987,7 @@ find_arms! {
     "verbose_boot_rc_conf" => vb_gen(), VbCase, crate::verbose_boot_rc_conf::run_vb_clean;
     "a2xterm_mock_x11_spans" => xm_gen(), XmCase, crate::a2xterm_mock_x11_spans::run_xm_clean;
     "ansi_color_remote" => anc_gen(), AncCase, crate::ansi_color_remote::run_anc_clean;
+    "top_coproc_panel" => tpc_gen(), TpcCase, crate::top_coproc_panel::run_tpc_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4744,7 +4746,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 86] = [
+const SLICES: [(&str, SliceFn); 87] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4831,6 +4833,7 @@ const SLICES: [(&str, SliceFn); 86] = [
     ("verbose_boot_rc_conf", run_vb_slice),
     ("a2xterm_mock_x11_spans", run_xm_slice),
     ("ansi_color_remote", run_anc_slice),
+    ("top_coproc_panel", run_tpc_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -7301,6 +7304,78 @@ fn run_anc_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("ansi_color_remote", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_tpc_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<TpcCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_top_coproc_panel", seed, budget), tpc_gen(), |case: TpcCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind {
+                    0 => "panel_fixed_rows".into(),
+                    1 => "panel_net_row".into(),
+                    2 => "cogs_row".into(),
+                    3 => "cogs_detail_row".into(),
+                    4 => "status_parse".into(),
+                    _ => "top_fixture".into(),
+                });
+                if inp.kind == 5 && inp.p1 == 0 {
+                    a.coverage.insert(match inp.p0 {
+                        0 => "fixture_present".into(),
+                        1 => "fixture_absent".into(),
+                        2 => "fixture_busy".into(),
+                        3 => "fixture_timeout".into(),
+                        _ => "fixture_noop3".into(),
+                    });
+                }
+                if inp.kind == 0 && inp.p0 == 0 && inp.p1 == 1 {
+                    a.coverage.insert("hw_map_absent".into());
+                }
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::top_coproc_panel::run_tpc_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::top_coproc_panel::tpc_witness_case());
+    let modes = crate::top_coproc_panel::TPC_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::top_coproc_panel::run_tpc(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::top_coproc_panel::run_tpc(c, crate::top_coproc_panel::TpcMut::Clean),
+            crate::top_coproc_panel::run_tpc(c, crate::top_coproc_panel::TpcMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("top_coproc_panel", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 fn run_pt_slice(seeds: &[u64], per_seed: u64) -> SliceReport {

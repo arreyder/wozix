@@ -18532,3 +18532,250 @@ fn mutate_anc(c: &AncCase, g: &mut Source) -> AncCase {
 pub fn anc_gen() -> impl ephyra::Gen<Value = AncCase> {
     gen_anc.with_shrink(shrink_anc).with_mutate(mutate_anc).boxed()
 }
+
+// ---- top_coproc_panel slice (A2-1475, ROCK-87) ----
+
+/// Upper bound on inputs per `TpcCase` (witness bundle needs ~36).
+pub const TPC_MAX_INPUTS: usize = 48;
+
+/// One top_coproc_panel scenario:
+///   kind 0 (fixed rows): `p0` = row (0 HW, 1 Slots, 2 Mem, 3 Timer);
+///   HW: `p1` = hw NULL, `p2` = caps, `p3` = ver, `p4` = drivers;
+///   Slots: `p1` = hw NULL, `p2`/`p3` = slot classes 0..3 / 4..7 packed
+///   as nibbles; Mem: `p1` = sys NULL, `p2..p6` = banks_total, banks_free,
+///   banks_lazy, pool_total, pool_free; Timer: `p1` = tick mode;
+///   kind 1 (Net row): `p0` = hw NULL, `p1` = caps, `p2`/`p3` = slot
+///   nibbles, `p4` = link_state, `p5` = irqs, `p6` = rx, `p7` = ovr |
+///   drop<<8 (each <= 255);
+///   kind 2 (CoGS row): `p0` = state (0..5, 6 = unknown default),
+///   `p1` = link, `p2..p5` = ip, `p6` = rssi byte, `p7` = heap_kb |
+///   sockets<<16 (heap <= 65535, sockets <= 255);
+///   kind 3 (CoGS detail row): `p0` = have-flags (temp=1, supply=2,
+///   uptime=4), `p1` = temp_dc bit pattern (i16), `p2` = supply_mv,
+///   `p3` = uptime_s;
+///   kind 4 (STATUS parse): `p0` = len (0..20), `p1` = payload seed
+///   (byte i = (seed + 29*i) & 0xFF);
+///   kind 5 (real top.c fixture): `p0` = scenario (0 present, 1 absent,
+///   2 busy, 3 timeout, 4 noop3), `p1` = args (0 = `-c -n 1`, 1 = `-n 1`,
+///   2 = `-Z`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TpcInput {
+    pub kind: u8,
+    pub p0: u32,
+    pub p1: u32,
+    pub p2: u32,
+    pub p3: u32,
+    pub p4: u32,
+    pub p5: u32,
+    pub p6: u32,
+    pub p7: u32,
+}
+
+impl TpcInput {
+    fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32, p4: u32, p5: u32, p6: u32, p7: u32) -> TpcInput {
+        TpcInput { kind, p0, p1, p2, p3, p4, p5, p6, p7 }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TpcCase {
+    pub inputs: Vec<TpcInput>,
+}
+
+impl TpcCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= TPC_MAX_INPUTS
+            && self.inputs.iter().all(|i| match i.kind {
+                0 => i.p0 <= 3 && [i.p1, i.p2, i.p3, i.p4, i.p5, i.p6, i.p7].iter().all(|v| *v <= 65535),
+                1 => i.p0 <= 1 && i.p1 <= 255 && i.p4 <= 3 && i.p5 <= 99999 && i.p6 <= 99999 && i.p7 <= 65535,
+                2 => i.p0 <= 6 && i.p1 <= 255 && [i.p2, i.p3, i.p4, i.p5, i.p6].iter().all(|v| *v <= 255)
+                    && (i.p7 & 0xFFFF) <= 65535 && (i.p7 >> 16) <= 255,
+                3 => i.p0 <= 7 && i.p1 <= 65535 && i.p2 <= 99999 && i.p3 <= 999999
+                    && i.p4 == 0 && i.p5 == 0 && i.p6 == 0 && i.p7 == 0,
+                4 => i.p0 <= 20 && i.p1 <= 255 && i.p2 == 0 && i.p3 == 0
+                    && i.p4 == 0 && i.p5 == 0 && i.p6 == 0 && i.p7 == 0,
+                5 => i.p0 <= 4 && i.p1 <= 2 && i.p2 == 0 && i.p3 == 0
+                    && i.p4 == 0 && i.p5 == 0 && i.p6 == 0 && i.p7 == 0,
+                _ => false,
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64
+            + self.inputs.iter().map(|i| {
+                (i.kind as u64) + i.p0 as u64 + i.p1 as u64 + i.p2 as u64 + i.p3 as u64
+                    + i.p4 as u64 + i.p5 as u64 + i.p6 as u64 + i.p7 as u64
+            }).sum::<u64>()
+    }
+}
+
+/// One tripwire per `top_coproc_panel::TPC_MUTATIONS` family.
+pub fn tpc_witness_inputs() -> Vec<TpcInput> {
+    let mut v: Vec<TpcInput> = Vec::new();
+    // HW row: full caps, none, NULL map, unknown high bits.
+    v.push(TpcInput::new(0, 0, 0, 0x3F, 1, 3, 0, 0, 0));
+    v.push(TpcInput::new(0, 0, 0, 0x00, 1, 0, 0, 0, 0));
+    v.push(TpcInput::new(0, 0, 1, 0, 0, 0, 0, 0, 0));
+    v.push(TpcInput::new(0, 0, 0, 0xC1, 2, 5, 0, 0, 0));
+    v.push(TpcInput::new(0, 0, 0, 0x08, 1, 1, 0, 0, 0));
+    // Slots row: published set, unknown class, none, NULL.
+    // nibbles slots0..3 in p2 (slot0 low), slots4..7 in p3.
+    let slots = |s: [u32; 8]| (s[0] | s[1] << 4 | s[2] << 8 | s[3] << 12, s[4] | s[5] << 4 | s[6] << 8 | s[7] << 12);
+    let (lo, hi) = slots([0, 3, 0, 9, 1, 2, 0, 3]);
+    v.push(TpcInput::new(0, 1, 0, lo, hi, 0, 0, 0, 0));
+    let (lo, hi) = slots([0, 0, 0, 0, 0, 0, 0, 0]);
+    v.push(TpcInput::new(0, 1, 0, lo, hi, 0, 0, 0, 0));
+    v.push(TpcInput::new(0, 1, 1, 0, 0, 0, 0, 0, 0));
+    // Mem row: golden, NULL, pool>total clamp, free+lazy>total clamp.
+    v.push(TpcInput::new(0, 2, 0, 48, 10, 2, 8, 5, 0));
+    v.push(TpcInput::new(0, 2, 1, 0, 0, 0, 0, 0, 0));
+    v.push(TpcInput::new(0, 2, 0, 10, 20, 5, 40, 3, 0));
+    // Timer row: every mode class.
+    for m in [0u32, 1, 2, 3, 4] {
+        v.push(TpcInput::new(0, 3, m, 0, 0, 0, 0, 0, 0));
+    }
+    // Net row: golden, inactive, unavailable/NULL, no w5100.
+    let (lo, hi) = slots([0, 0, 0, 0, 0, 2, 0, 0]);
+    v.push(TpcInput::new(1, 0, 0x11, lo, hi, 0, 10, 42, 1 | 2 << 8));
+    v.push(TpcInput::new(1, 0, 0x11, lo, hi, 1, 0, 0, 0));
+    v.push(TpcInput::new(1, 1, 0, 0, 0, 2, 0, 0, 0));
+    v.push(TpcInput::new(1, 0, 0x01, 0, 0, 3, 7, 9, 3 | 4 << 8));
+    // CoGS row: every state plus unknown link/state defaults.
+    for st in 0..=6u32 {
+        v.push(TpcInput::new(2, st, 2, 10, 42, 0, 23, 204, 212 | 1 << 16));
+    }
+    v.push(TpcInput::new(2, 5, 0, 0, 0, 0, 0, 0, 0));
+    v.push(TpcInput::new(2, 5, 1, 192, 168, 1, 2, 255, 0));
+    // Detail row: full, negative temp only, none.
+    v.push(TpcInput::new(3, 7, 412, 5012, 123, 0, 0, 0, 0));
+    v.push(TpcInput::new(3, 1, ((-35i32) as u16) as u32, 0, 0, 0, 0, 0, 0));
+    v.push(TpcInput::new(3, 0, 0, 0, 0, 0, 0, 0, 0));
+    // Parse: short rejects, 9/11/17 shapes.
+    for (len, seed) in [(0u32, 7u32), (5, 7), (8, 7), (9, 7), (11, 7), (17, 7), (20, 200)] {
+        v.push(TpcInput::new(4, len, seed, 0, 0, 0, 0, 0, 0));
+    }
+    // Fixture: every scenario with -c, batch without, usage.
+    for sc in 0..=4u32 {
+        v.push(TpcInput::new(5, sc, 0, 0, 0, 0, 0, 0, 0));
+    }
+    v.push(TpcInput::new(5, 0, 1, 0, 0, 0, 0, 0, 0));
+    v.push(TpcInput::new(5, 0, 2, 0, 0, 0, 0, 0, 0));
+    v
+}
+
+pub const TPC_SLOT_CLASSES: [u32; 6] = [0, 1, 2, 3, 9, 15];
+pub const TPC_CAPS: [u32; 8] = [0, 0x3F, 0x11, 0x08, 0xC1, 0x04, 0xFF, 0x1F];
+
+fn tpc_slots(g: &mut Source) -> (u32, u32) {
+    let s: Vec<u32> = (0..8).map(|_| *g.pick(&TPC_SLOT_CLASSES)).collect();
+    (s[0] | s[1] << 4 | s[2] << 8 | s[3] << 12, s[4] | s[5] << 4 | s[6] << 8 | s[7] << 12)
+}
+
+fn tpc_input(g: &mut Source) -> TpcInput {
+    match g.int(0u32..6) {
+        0 => match g.int(0u32..4) {
+            0 => TpcInput::new(0, 0, g.int(0u32..2), *g.pick(&TPC_CAPS), g.int(0u32..3), g.int(0u32..10), 0, 0, 0),
+            1 => {
+                let (lo, hi) = tpc_slots(g);
+                TpcInput::new(0, 1, g.int(0u32..2), lo, hi, 0, 0, 0, 0)
+            }
+            2 => TpcInput::new(0, 2, g.int(0u32..2), g.int(0u32..80), g.int(0u32..40), g.int(0u32..20), g.int(0u32..50), g.int(0u32..30), 0),
+            _ => TpcInput::new(0, 3, g.int(0u32..6), 0, 0, 0, 0, 0, 0),
+        },
+        1 => {
+            let (lo, hi) = tpc_slots(g);
+            TpcInput::new(1, g.int(0u32..2), *g.pick(&TPC_CAPS), lo, hi, g.int(0u32..4), g.int(0u32..1000), g.int(0u32..1000), g.int(0u32..256) | g.int(0u32..256) << 8)
+        }
+        2 => TpcInput::new(2, g.int(0u32..7), g.int(0u32..4), g.int(0u32..256), g.int(0u32..256), g.int(0u32..256), g.int(0u32..256), g.int(0u32..256), g.int(0u32..10000) | g.int(0u32..5) << 16),
+        3 => TpcInput::new(3, g.int(0u32..8), g.int(0u32..65536), g.int(0u32..6000), g.int(0u32..100000), 0, 0, 0, 0),
+        4 => TpcInput::new(4, g.int(0u32..21), g.int(0u32..256), 0, 0, 0, 0, 0, 0),
+        _ => TpcInput::new(5, g.int(0u32..5), g.int(0u32..3), 0, 0, 0, 0, 0, 0),
+    }
+}
+
+fn gen_tpc(g: &mut Source) -> TpcCase {
+    let mut inputs: Vec<TpcInput> = Vec::new();
+    match g.int(0u32..5) {
+        0 => inputs = tpc_witness_inputs(),
+        1 => {
+            for sc in 0..=4u32 {
+                inputs.push(TpcInput::new(5, sc, 0, 0, 0, 0, 0, 0, 0));
+            }
+        }
+        2 => {
+            let n = g.int(2usize..=TPC_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(tpc_input(g));
+            }
+        }
+        3 => {
+            inputs = vec![tpc_input(g), tpc_input(g)];
+        }
+        _ => {
+            let n = g.int(1usize..=TPC_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(tpc_input(g));
+            }
+        }
+    }
+    inputs.truncate(TPC_MAX_INPUTS);
+    TpcCase { inputs }
+}
+
+fn shrink_tpc(c: &TpcCase, visitor: &mut dyn FnMut(TpcCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: TpcCase, visitor: &mut dyn FnMut(TpcCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(TpcCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        for field in 0..4usize {
+            let old = match field {
+                0 => c.inputs[i].p0,
+                1 => c.inputs[i].p1,
+                2 => c.inputs[i].p2,
+                _ => c.inputs[i].p3,
+            };
+            if old == 0 {
+                continue;
+            }
+            let mut cand = c.clone();
+            match field {
+                0 => cand.inputs[i].p0 = 0,
+                1 => cand.inputs[i].p1 = 0,
+                2 => cand.inputs[i].p2 = 0,
+                _ => cand.inputs[i].p3 = 0,
+            }
+            if !cand.in_support() {
+                continue;
+            }
+            try_visit(cand, visitor)?;
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_tpc(c: &TpcCase, g: &mut Source) -> TpcCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = tpc_input(g);
+    } else if m.inputs.len() < TPC_MAX_INPUTS {
+        m.inputs.push(tpc_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the top_coproc_panel slice, shrinker/mutator attached.
+pub fn tpc_gen() -> impl ephyra::Gen<Value = TpcCase> {
+    gen_tpc.with_shrink(shrink_tpc).with_mutate(mutate_tpc).boxed()
+}
