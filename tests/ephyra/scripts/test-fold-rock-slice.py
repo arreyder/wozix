@@ -344,6 +344,20 @@ def main():
                                             ("ACU_SHA", "fedcba98"),
                                             ("ACU_SHA", "00112233")],
               repr(helper.sha_constants(acu)))
+        check("unit_import_line_plain",
+              helper.import_line(["    AbwCase, abw_gen,"]) == ["AbwCase, abw_gen,"],
+              repr(helper.import_line(["    AbwCase, abw_gen,"])))
+        # A2-1375 `lsslot_hw_ids` imports an input type between the case and
+        # its generator; the pair-diff fallback cannot recover it.
+        check("unit_import_line_intermediate",
+              helper.import_line(["    LhiCase, LhiInput, lhi_gen,"])
+              == ["LhiCase, LhiInput, lhi_gen,"],
+              repr(helper.import_line(["    LhiCase, LhiInput, lhi_gen,"])))
+        # A2-1327 appends a second pair to a combined line: this must NOT be
+        # treated as a new single import line or the old pair duplicates.
+        check("unit_import_line_combined_excluded",
+              helper.import_line(["    IttCase, itt_gen, BuhCase, buh_gen, KumCase, kum_gen,"]) == [],
+              repr(helper.import_line(["    IttCase, itt_gen, BuhCase, buh_gen, KumCase, kum_gen,"])))
         src_readme = run(["git", "show", "%s:tests/ephyra/README.md" % NONADD_SRC]).stdout
         hints = helper.pin_hint_rows(src_readme, [("KSOCK_H_SHA", "5731c938"),
                                                   ("KSOCKT_SHA", "05101d2e")],

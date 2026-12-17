@@ -110,6 +110,19 @@ def removed_lines(repo, sha, path):
             if line.startswith("-") and not line.startswith("---")]
 
 
+def import_line(diff_camp):
+    """Return the source's `XCase[, XInput...], x_gen,` import line(s).
+
+    The plain pair (`XCase, x_gen,`) and a pair carrying intermediate
+    type imports (`LhiCase, LhiInput, lhi_gen,`, A2-1375) match. A
+    combined line that appends a second pair to an existing one
+    (`XCase, x_gen, YCase, y_gen,`, A2-1327) does not, so the caller's
+    pair-diff recovery still handles it.
+    """
+    return [l.strip() for l in diff_camp
+            if re.match(r"\s*\w+Case, (?:[A-Z]\w*, )*\w+_gen,\s*$", l)]
+
+
 def diff_hunks(diff_text):
     """Split single-file unified diff output into per-hunk line lists."""
     hunks, cur = [], None
@@ -334,7 +347,7 @@ def plan_fold(git_root, ephyra, src, slice_name):
 
     # --- src/campaign.rs ---
     diff_camp = added_lines(git_root, full_src, "%s/src/campaign.rs" % EPHYRA_PREFIX, strict=False)
-    imp = [l.strip() for l in diff_camp if re.match(r"\s*\w+Case, \w+_gen,\s*$", l)]
+    imp = import_line(diff_camp)
     if not imp:
         # The source appended its pair to a combined import line rather than
         # adding a line of its own (A2-1327). Recover the new pair(s) by
