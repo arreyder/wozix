@@ -264,10 +264,12 @@ int main(void)
     if ((mode == 'e' ? exercise_exchange() : exercise_draw()) || failed)
         return 1;
     /* The renderer must preserve the complete X11 byte stream, including
-     * request order, row contents, coordinates, and the cursor overlay. */
+     * request order, row contents, coordinates, and the cursor overlay.
+     * A2-1495: the draw oracle is A2-1488's SGR dirty-bitset renderer
+     * (measured at -Oz, identical at -Oz and -fno-inline). */
 #ifndef DRAW_BENCH_ANY
     if (mode == 'e' ? xbytes != 248 || xhash != 0x8552
-                    : xbytes != 8524 || xhash != 0x2f65)
+                    : xbytes != 10476 || xhash != 0x29bb)
         return 1;
 #endif
     printf("%s READ=%u WRITE=%u read_payload=%u write_payload=%u "

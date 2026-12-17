@@ -48,8 +48,11 @@ PY
 # jump-table entry on a page boundary (the print() switch does now),
 # mos-sim jumps to garbage and aborts.  Compare chains keep the bench
 # off that path; the measured X11 bytes, counts and crc are unchanged
-# (draw: WRITE=98/crc 2f65, exchange: READ=5 WRITE=5/crc 8552).
-"$L/mos-sim-clang" -mcpu=mos65c02 -Os -fno-jump-tables "${DEFS[@]}" -I "$W" -I sdk/maux/include \
+# (draw: WRITE=99/crc 29bb, exchange: READ=5 WRITE=5/crc 8552).
+# A2-1495: -Oz is the shipped a2xterm build's level (Makefile).  At -Os
+# A2-1488's larger xt_feed cannot allocate registers under mos-sim; the
+# -Oz draw stream is layout-independent (identical at -Oz and -fno-inline).
+"$L/mos-sim-clang" -mcpu=mos65c02 -Oz -fno-jump-tables "${DEFS[@]}" -I "$W" -I sdk/maux/include \
     -o "$W/draw" scripts/a2xterm-host/drawing-bench.c \
     "$W/os/maux/x11/x11_client.c" "$W/os/maux/x11/x11_proto.c" \
     $([ -f "$W/$asm" ] && printf %s "$W/$asm")
@@ -59,7 +62,7 @@ for mode in e d; do
         exit 1
     }
     printf '%s\n' "$result"
-    if [ "$mode" = d ] && [ "$#" -eq 0 ] && [[ $result != *'WRITE=98 '* ]]; then
+    if [ "$mode" = d ] && [ "$#" -eq 0 ] && [[ $result != *'WRITE=99 '* ]]; then
         echo 'expected one gateway WRITE per dirty span plus cursor overlays' >&2
         exit 1
     fi
