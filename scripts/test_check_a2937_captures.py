@@ -67,7 +67,7 @@ def build(dirname):
     for i in range(1, 13):
         tr.append("S%02d\n" % i)
     tr.append("Wozix apple2e 1.0 1.0 65c02\n")
-    tr.append("CPU      65C02 (required by this Wozix build)\n")
+    tr.append("CPU      65C02\n")
     tr.append("ROM      IIe enhanced ($FBB3=06 $FBC0=E0)\n")
     tr.append("banks    64 total, 57 free, 3 lazy (SYS_KSTAT)\n")
     tr.append("slot 1   none\n")
@@ -130,7 +130,7 @@ def build(dirname):
     with open(os.path.join(dirname, "transcript.txt"), "w") as f:
         f.write("".join(tr))
 
-    dmesg = ("maux direct boot: kernel from a2boot, no ProDOS\n"
+    dmesg = ("Wozix 1.0 (maux 65C02)\n"
              "[ OK ] Mounted / (minix v2, read-write)\n"
              "[ OK ] Driver nsc: no clock found\n"
              "[ OK ] Cleared /tmp and /var/run\n")

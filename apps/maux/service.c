@@ -682,9 +682,21 @@ static int getty_ssc2_present(void)
 #endif
 }
 
+/* A2-1385: BOOT_VERBOSE=YES -- /etc/rc sources /etc/rc.verbose when this
+ * marker exists (the host test overrides the path). */
+static const char *boot_marker_path = "/var/run/boot.verbose";
+
 static int cmd_boot(const struct rc_conf *c)
 {
     int i, level = boot_runlevel(c);
+
+    if (c->boot_verbose) {
+        FILE *m = fopen(boot_marker_path, "w");
+        if (m) {
+            fprintf(m, "verbose\n");
+            if (fclose(m) != 0) { }
+        }
+    }
     for (i = 0; i < NSERVICES; ++i) {
         const struct rc_service *s = rc_service_lookup(service_names[i]);
         if (!s)
@@ -740,6 +752,13 @@ int main(int argc, char *argv[])
         fprintf(stderr, "service: cannot read %s\n", conf);
         return 1;
     }
+#ifdef SERVICE_HOST
+    {
+        const char *mv = getenv("SERVICE_TEST_MARKER");
+        if (mv)
+            boot_marker_path = mv;
+    }
+#endif
     if (argi >= argc) {
         usage();
         return 2;

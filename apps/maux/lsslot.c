@@ -116,7 +116,7 @@ int main(int argc, char **argv)
     id = lss_page[0xB3];
     revision = lss_page[0xC0];
     model = lss_page[0xBF];
-    tf_puts(1, "CPU      65C02 (required by this Wozix build)\n");
+    tf_puts(1, "CPU      65C02\n");
     tf_puts(1, "ROM      ");
     tf_puts(1, lss_rom(id, revision));
     tf_puts(1, " ($FBB3=");
@@ -221,7 +221,7 @@ int main(int argc, char **argv)
             tf_hex8u(1, b07); tf_putc(1, ' ');
             tf_hex8u(1, b0b); tf_putc(1, ' ');
             tf_hex8u(1, b0c);
-            tf_puts(1, " (no MLI probe: active I/O left alone)\n");
+            tf_nl(1);
         }
         if (verbose && softsp) {
             unsigned entry = 0xC000u + (slot << 8) + slot_rd(p, 0xFF);

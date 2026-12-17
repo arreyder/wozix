@@ -150,7 +150,7 @@ def main():
              drv.group(1) if drv else "no [ OK ] Driver nsc line in /var/log/dmesg")
     sc.check(re.search(r"^\[FAIL\] Driver", dmesg, re.M) is None,
              "no driver was rejected")
-    sc.check(re.search(r"^maux direct boot: kernel from a2boot, no ProDOS", dmesg, re.M) is not None,
+    sc.check(re.search(r"^Wozix 1\.0 \(maux 65C02\)", dmesg, re.M) is not None,
              "/var/log/dmesg carries the direct boot banner")
     sc.check(re.search(r"^\[ OK \] Driver nsc: (.+)$", tr, re.M) is not None,
              "the guest's `dmesg | grep Driver` showed it on the console")

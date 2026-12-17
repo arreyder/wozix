@@ -95,7 +95,7 @@ def synthetic(rd, irqs=1234, overruns=0, drops=0, extra_msh=False, corrupt=False
     prompt_dfi = "/ 1024 380 644 38%" if prompt_df_bad else dfi1
     tr = [
         "               Apple //e", "",
-        "maux direct boot: kernel from a2boot, no ProDOS",
+        "Wozix 1.0 (maux 65C02)",
         "[ OK ] CPU 65C02, Apple //e enhanced",
         "[ OK ] Mounted / (minix v2, read-write)",
         "[ OK ] Starting /bin/msh",

@@ -315,7 +315,8 @@ grep -E " /($dirs)/" "$O/root/play.manifest" |
     >"$O/root/release"
 mkdir -p "$O/root/etc"
 printf 'echo "Wozix: /etc/rc done"\n' >"$O/root/etc/rc"
-printf 'Wozix on Minix v2, booted by a2boot\n' >"$O/root/etc/issue"
+# A2-1385: no /etc/issue -- the kernel banner ("Wozix 1.0 (maux 65C02)")
+# and /etc/motd already carry the identity; a login banner was redundant.
 cp "$ROOT/etc/passwd" "$ROOT/etc/group" "$O/root/etc/"
 # maux text for what the kernel and the release tools print: high bit, CR
 python3 -I - "$O"/root/etc/* <<'PY'

@@ -1703,5 +1703,4 @@ sk_skip: .word 0
 sk_eph: .byte $C0, 0            ; network byte order, counting up from 49152
 sk_flags: .res SK_SOCKETS
 sk_proto: .res SK_SOCKETS
-sk_bit: .byte 1, 2, 4, 8
 drv_end:

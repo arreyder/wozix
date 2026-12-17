@@ -511,6 +511,10 @@ vfs_mount:
         lda $0803
         sta blocks+2
         stz blocks+3
+        lda $54                 ; A2-1385: the placement a2boot left ($54
+        sta blocks+4            ; the VFS, $53 the tmpfs, $FF = none), so the
+        lda $53                 ; VFS can put the RamWorks split in the line
+        sta blocks+5
         lda #PD_MOUNT
         sta dv_req
         lda bi+BI_SLOT
@@ -804,6 +808,25 @@ build:
         ror a
         jsr number
         say m_kibnl
+        lda #','                 ; A2-1385: the VFS published the mount
+        jsr emit                 ; facts at +6: inodes, the VFS and tmpfs
+        lda #' '                 ; banks (the a2boot placement)
+        jsr emit
+        lda blocks+6
+        ldx blocks+7
+        jsr number
+        say m_nodes2
+        lda blocks+8
+        ldx #0
+        jsr number
+        lda blocks+9
+        cmp #$FF
+        beq @notmp
+        say m_tmpfs2
+        lda blocks+9
+        ldx #0
+        jsr number
+@notmp: say m_nl
         ok m_root
         lda blocks+3
         beq :+
@@ -1347,12 +1370,12 @@ k_blk:    .byte "disk", 0
 k_ser:    .byte "serial", 0
 k_mouse:  .byte "mouse", 0
 k_other:  .byte "card", 0
-m_head:   .byte "maux direct boot: kernel from a2boot, no ProDOS", $0D, 0
+m_head:   .byte "Wozix 1.0 (maux 65C02)", $0D, 0
 m_ok:     .byte "[ OK ] ", 0
 m_fail:   .byte "[FAIL] ", 0
 m_cpu:    .byte "CPU 65C02, Apple //e", 0
 m_enh:    .byte " enhanced", 0
-m_memt:   .byte "Memory test, bank code ", 0
+m_memt:   .byte "Memory test bank ", 0
 m_mem:    .byte "Memory ", 0
 m_kib:    .byte " KiB aux in ", 0
 m_banks2: .byte " banks, language card", $0D, 0
@@ -1363,16 +1386,18 @@ m_notimer: .byte "Timer: NONE, the keyboard will not be read", $0D, 0
 m_disk:   .byte "SmartPort slot ", 0
 m_unit:   .byte " unit ", 0
 m_comma:  .byte ", ", 0
-m_kibnl:  .byte " KiB", $0D, 0
+m_kibnl:  .byte " KiB", 0
 m_root:   .byte "Mounted / (minix v2, read-write)", $0D, 0
+m_nodes2: .byte " inodes, vfs ", 0
+m_tmpfs2: .byte ", tmpfs ", 0
 m_dirty:  .byte "WARNING: / was not unmounted cleanly", $0D, 0
 m_cons:   .byte "Console: ", 0
 m_colsw:  .byte " columns", $0D, 0
-m_serial: .byte "Serial: slot 2 6551, RTS/CTS in interrupt mode", $0D, 0
+m_serial: .byte "Serial: slot 2 6551 RTS/CTS irq", $0D, 0
 m_mirror: .byte "Boot log also on serial at ", 0
 m_115200: .byte "115200", 0
 m_baud:   .byte " baud", $0D, 0
-m_map:    .byte "map: kernel $2000, glue $1000, KSEG LC2 $D000, vfs top of RAM", $0D, 0
+m_map:    .byte "map: kernel $2000", $0D, 0
 m_init:   .byte "Starting ", 0
 m_msh:    .byte "/bin/msh", 0
 m_sh:     .byte "/bin/sh", 0
@@ -1439,7 +1464,9 @@ p_gfi:     .byte 10
 ; kernel starts (its own tables are there)
         .segment "IBSS"
 bi:       .res BI_SIZE
-blocks:   .res 4
+blocks:   .res 16               ; PD_MOUNT parms: +0..2 device blocks, +4 the
+                                ; VFS bank, +5 the tmpfs bank; the VFS
+                                ; publishes +6..10 (A2-1385)
 len:      .res 2
 num:      .res 2
 seen:     .res 1

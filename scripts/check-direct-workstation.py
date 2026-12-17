@@ -297,7 +297,7 @@ check(ino['halt'] == ino['shutdown'] and ino['reboot'] == ino['bye'] and
       % (ino['halt'], ino['shutdown'], ino['reboot'], ino['bye'],
          rows.get('halt', ('', '?'))[1], rows.get('reboot', ('', '?'))[1]))
 check('uid=0(root) gid=0(root) groups=0(root)' in sc, 'id', sc)
-check('maux direct boot: kernel from a2boot, no ProDOS' in sc, 'dmesg', sc)
+check('Wozix 1.0 (maux 65C02)' in sc, 'dmesg', sc)
 st, sc = run(IMAGE, *steps('man ls | head -4'))
 check(any(l.startswith('LS(1)') for l in sc), 'man', sc)
 
@@ -622,7 +622,10 @@ st, sc = run(disk, '--save', saved, '--ssc', ssc, *(on_items([
     # moving the prompt ~3.2M cycles later than the +83M this was calibrated
     # to. The first serial byte is anchored to the shifted prompt; the later
     # serial events are relative to it.
-    '--ssc-in', '+86200000', '\\r',
+    # A2-1385: the boot-diagnostics kernel and the marker-checking /etc/rc move
+    # the prompt a further ~2.36M cycles (53.65M -> 56.01M to msh$), so the
+    # first byte moves from +86.2M to +88.56M.
+    '--ssc-in', '+88560000', '\\r',
     '--ssc-in', '+30000000', 'sleep 3000\\r',
     '--ssc-in', '+70000000', '\\x03',
     '--ssc-in', '+15000000', 'echo SER""OK; sleep 3002 &\\r',

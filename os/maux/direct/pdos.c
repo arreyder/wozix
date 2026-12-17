@@ -934,12 +934,24 @@ static uint8_t do_statfs(void)
     return pd_cout(rd16(arg + 3), &s, PD_STATFS_LEN) ? E_PARAM : 0;
 }
 
+/* A2-1385: PD_MOUNT is private to __init; on success it publishes the mount
+ * facts for the boot log at parms+6 -- inodes (u16 LE), the VFS and tmpfs
+ * banks (arg[4]/arg[5], $FF = no tmpfs) and the clean flag -- so __init can
+ * print them with the decimal printer it already has and the VFS bank needs
+ * no formatter of its own. */
+static NOINLINE void publish_root_line(uint8_t clean)
+{
+    (void)pd_cout(parms + 6, &pd.fs.s_ninodes, 2);
+    (void)pd_cout(parms + 8, &arg[4], 2);
+    (void)pd_cout(parms + 10, &clean, 1);
+}
+
 static uint8_t do_mount(void)
 {
     uint8_t i;
     int r;
 
-    if (pd_cin(arg, parms, 4))
+    if (pd_cin(arg, parms, 6))
         return E_PARAM;
     r = mx_mount_rw(&pd.fs, pd.fs.read_blk512, pd.fs.write_blk512, pd.fs.ctx,
                     rd24(arg));                 /* device blocks */
@@ -951,6 +963,7 @@ static uint8_t do_mount(void)
     pd.prefix[1] = 0;
     pd.mounted = 1;
     i = pd.fs.s_state == MINIX_VALID_FS;
+    publish_root_line(i);
     if (rw_mark_dirty(&pd.fs) != MX_OK)         /* clean again only at a sync */
         return E_IO;
     return i ? 0 : E_DIRTY;
