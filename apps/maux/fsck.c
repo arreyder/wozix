@@ -18,6 +18,8 @@
  * left uncorrected (unrepaired findings / fail-closed), 8 operational
  * error (cannot open/read/write, usage).
  */
+
+#include "cli_help.h"
 #include <fcntl.h>
 #include <unistd.h>
 #include "tinyfmt.h"
@@ -105,6 +107,10 @@ static void report_all(unsigned long mask, int fd)
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        tf_puts(2, "usage: fsck [-p|-y] [image]\n");
+        return 0;
+    }
     const char *path = "/mnt/MINIX";
     struct img_io io;
     struct fsck_result res;

@@ -8,6 +8,8 @@
  * most one fractional digit. The command is resolved through $PATH (maux_spawn
  * itself takes a path). Exit: 2 usage, 1 the command cannot be started.
  */
+
+#include "cli_help.h"
 #include <errno.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -63,6 +65,10 @@ static int wt_resolve(const char *name, char *path, unsigned cap)
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        usage();
+        return 0;
+    }
     static char path[WC_PATH_MAX];
     unsigned long usec = 2000000UL;
     int i = 1, j, pid;

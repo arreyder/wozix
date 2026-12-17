@@ -28,6 +28,8 @@
  * scopes connections by req.Pid), so no extra child banks are needed for the
  * bridge; the child owns nothing on the gateway.
  */
+
+#include "cli_help.h"
 #include <errno.h>
 #include <maux.h>
 #include <net.h>
@@ -410,6 +412,10 @@ close_conn:
 
 int main(int argc, char *argv[])
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        fprintf(stderr, "usage: inetd [-f /etc/inetd.conf] [-1] [--direct|--netd]\n");
+        return 0;
+    }
     const char *conf = "/etc/inetd.conf";
     int once = 0, i, bound = 0, want = AUTO;
     struct inetd_conf cfg;

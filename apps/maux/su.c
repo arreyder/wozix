@@ -8,6 +8,8 @@
  * root (mode 4755): a process has one uid here, so su cannot tell root from
  * anyone else who ran it, and always asks. Root, who can start a shell as
  * anyone, has login -f. */
+
+#include "cli_help.h"
 #include <errno.h>
 #include <signal.h>
 #include <string.h>
@@ -25,6 +27,10 @@ static char *envp[7];
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        tf_puts(2, "usage: su [user]\n");
+        return 0;
+    }
     static struct pwdb_ent e;
     char pass[PW_MAXLEN + 2], *sh[2];
     const char *who = argc > 1 ? argv[1] : "root";

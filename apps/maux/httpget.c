@@ -26,6 +26,8 @@
  *
  * URL/HTTP parsing lives in lanfmt.h (host-tested by lan_utils_host_test.c).
  */
+
+#include "cli_help.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <ksock.h>
@@ -366,6 +368,10 @@ static void reply_close(void)
 
 int main(int argc, char *argv[])
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        usage();
+        return 0;
+    }
     const char *outfile = 0;
     const char *url = 0;
     int headers_only = 0, i, status = -1, err = 0;

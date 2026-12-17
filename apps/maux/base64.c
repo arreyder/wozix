@@ -2,6 +2,8 @@
  *   base64 [-d] [-i] [-w COLS] [FILE]
  * Uses maux_set_binary() on stdin (encode) / stdout (decode) so binary data
  * passes cleanly through pipes and redirections without Apple II text mapping. */
+
+#include "cli_help.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -175,6 +177,10 @@ static int do_decode(int fd, int ignore_garbage)
 
 int main(int argc, char *argv[])
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        fprintf(stderr, "usage: base64 [-d] [-i] [-w cols] [file]\n");
+        return 0;
+    }
     int c, decode = 0, ignore = 0, fd = 0, ret;
     const char *path = NULL;
 

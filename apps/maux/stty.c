@@ -9,6 +9,8 @@
  *
  * The serial settings are the 6551's command and control registers, read
  * and written directly; the data and status registers are never touched. */
+
+#include "cli_help.h"
 #include <termios.h>
 #include <unistd.h>
 
@@ -87,6 +89,11 @@ static void show_line(int slot, unsigned char command, unsigned char control)
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        tf_puts(2, "usage: stty [-f /dev/ttya0] [-s slot] [-F] [BAUD] "
+                   "[FRAMING] [raw|cooked|[-]echo|[-]opost|sane]\n");
+        return 0;
+    }
     struct stty_req r;
     volatile unsigned char *reg = 0;
     unsigned char command, control, nc, nt;

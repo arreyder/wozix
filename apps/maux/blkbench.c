@@ -11,6 +11,8 @@
  * O_CREAT|O_EXCL so a pre-existing file is refused, never truncated -- and
  * removes it on every exit path, including the failure paths below.
  */
+
+#include "cli_help.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <kstat.h>
@@ -36,6 +38,10 @@ static void usage(void)
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        usage();
+        return 0;
+    }
     static unsigned char buf[BB_MAX_BS];
     static char tmp[128];
     unsigned long kb = BB_DEF_KB, bs = BB_DEF_BS, total, done, t0, t1, wt, rt;

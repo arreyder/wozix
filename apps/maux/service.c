@@ -14,6 +14,8 @@
  * maux_poll(0, clock()+10) -- NEVER the console fd 0 (un-pollable on maux).
  * `status` exits 0 (running) or 3 (stopped), the LSB/BSD convention.
  */
+
+#include "cli_help.h"
 #if !defined(__MOS__) && !defined(__llvm_mos__)
 #define _GNU_SOURCE
 #endif
@@ -727,6 +729,10 @@ static int cmd_boot(const struct rc_conf *c)
 
 int main(int argc, char *argv[])
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        usage();
+        return 0;
+    }
     const char *conf = "/etc/rc.conf";
     struct rc_conf c;
     int i, argi;

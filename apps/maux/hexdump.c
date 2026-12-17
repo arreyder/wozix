@@ -2,6 +2,8 @@
  *   hexdump [-C | -b | -c | -d | -o | -x] [-v] [-n length] [-s offset] [file...]
  * Default format (no mode flag) is -x (two-byte hex), matching BSD/util-linux.
  * Uses maux_set_binary(0, 1) so piped binary bytes are shown verbatim. */
+
+#include "cli_help.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -164,6 +166,10 @@ static int read_chunk(struct reader *r, unsigned char *dst, int want)
 
 int main(int argc, char *argv[])
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        fprintf(stderr, "usage: hexdump [-Cbcxdov] [-n len] [-s skip] [file...]\n");
+        return 0;
+    }
     int c;
     struct reader r;
     unsigned char row[16], prev[16];

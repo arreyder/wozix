@@ -19,6 +19,8 @@
  * so a missing, busy or erroring card is a fast, clean no-op for the boot
  * path and never leaves the FIFO lease held.
  */
+
+#include "cli_help.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <cogs.h>
@@ -137,6 +139,10 @@ static int cogs_time_now(unsigned long *out)
 
 int main(int argc, char *argv[])
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        usage();
+        return 0;
+    }
     const char *host = 0;
     unsigned port = 37;
     int want_sntp = 0, set = 0, use_cogs = 0, i;

@@ -2,6 +2,8 @@
  *   uptime [-p]
  * Uses SYS_KSTAT (patch 0008) when available for measured user/sys/idle CPU
  * ticks; falls back cleanly to SYS_TICK + SYS_PSTAT on stock maux 1.0. */
+
+#include "cli_help.h"
 #include <kstat.h>
 #include <stdio.h>
 #include <string.h>
@@ -19,6 +21,10 @@ static const char *timer_name(unsigned char m)
 
 int main(int argc, char *argv[])
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        fprintf(stderr, "usage: uptime [-p]\n");
+        return 0;
+    }
     struct maux_kstat_sys ks;
     struct maux_tickinfo ti;
     struct maux_pstat ps;

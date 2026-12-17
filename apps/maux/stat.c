@@ -10,6 +10,8 @@
  *   %g  gid (0 on maux)
  *   %f  raw mode in hex
  */
+
+#include "cli_help.h"
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
@@ -71,6 +73,10 @@ static void print_default(const char *name, const struct stat *st)
 
 int main(int argc, char *argv[])
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        fprintf(stderr, "usage: stat [-c format] file...\n");
+        return 0;
+    }
     int c, i, ret = 0;
     const char *fmt = NULL;
     struct stat st;

@@ -27,6 +27,8 @@
  * Exit codes: 0 ok, 1 operational error (missing package, I/O, checksum
  * mismatch, corrupt index), 2 usage error.
  */
+
+#include "cli_help.h"
 #ifndef __mos__
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE 1
@@ -1548,6 +1550,10 @@ static int usage(void)
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        usage();
+        return 0;
+    }
     const char *repo = REPO_DIR_DEFAULT;
     const char *cmd, *a1 = NULL, *a2 = NULL;
     int have_d = 0, i = 1;

@@ -9,6 +9,8 @@
  *
  * Limits (see jq_core.h): input <= 4096 B, <= 256 nodes, nesting <= 24.
  */
+
+#include "cli_help.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -151,6 +153,10 @@ int jq_run(int argc, char *argv[])
 #ifndef JQ_TEST_MAIN
 int main(int argc, char *argv[])
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        fputs("usage: jq [-r] [-c] [filter] [file ...]\n", stderr);
+        return 0;
+    }
     return jq_run(argc, argv);
 }
 #endif

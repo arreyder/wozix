@@ -11,6 +11,8 @@
  *
  * Nothing stops a program from opening /dev/ttyN itself: a device has no owner
  * or mode here. This is the courtesy, not the lock. */
+
+#include "cli_help.h"
 #include <fcntl.h>
 #include <pwd.h>
 #include <string.h>
@@ -111,6 +113,10 @@ static __attribute__((noinline)) void converse(const char *to)
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        tf_puts(2, "usage: write user [tty]\n");
+        return 0;
+    }
     static struct utmp_ent u[UT_MAX];
     static char from[16], myline[8], head[96];
     const char *want = argc > 2 ? argv[2] : 0, *to;

@@ -9,6 +9,8 @@
  * way /etc is writable for a user; since it cannot tell who ran it, the old
  * password is always asked, root's runs included -- root resets a lost one
  * with chpasswd. */
+
+#include "cli_help.h"
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -95,6 +97,10 @@ static int change(int argc, char **argv)
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        tf_puts(2, "usage: passwd [user]\n");
+        return 0;
+    }
     int r = change(argc, argv);
 
     pw_wipe(old, sizeof old);

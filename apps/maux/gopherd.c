@@ -15,6 +15,8 @@
  * 0 kernel bytes: net.h, kstat.h and the console only. The response is built in
  * one buffer (no <stdio.h>) and written with net_write.
  */
+
+#include "cli_help.h"
 #include <fcntl.h>
 #include <kstat.h>
 #include <net.h>
@@ -289,6 +291,10 @@ static int serve_conn(void)
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        tf_puts(2, "usage: gopherd [-p <port>]\n");
+        return 0;
+    }
     int i;
     unsigned port = 0;
     long given;

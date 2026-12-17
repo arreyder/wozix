@@ -12,6 +12,8 @@
  *
  * 0 kernel bytes: one file/dir create and the tick call, all existing.
  */
+
+#include "cli_help.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <kstat.h>
@@ -78,6 +80,10 @@ static int mk_create_path(void *ctx, const char *path)
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        usage();
+        return 0;
+    }
     static char tmpl[MK_MAX_PATH];
     static char out[MK_MAX_PATH];
     const char *dir = 0, *given = 0;

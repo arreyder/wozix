@@ -1,4 +1,6 @@
 /* anc: copy a file into a TCP connection and save the remote byte stream. */
+
+#include "cli_help.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -118,6 +120,10 @@ static int exchange(int in, int out, unsigned ticks)
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        fputs("usage: anc [-v] [-t seconds] tcp://host:port input output\n", stderr);
+        return 0;
+    }
     int in = -1, out = -1, c, error = 0;
     unsigned ticks = 1800, irqs, over, drops;
     unsigned long seconds, begin;

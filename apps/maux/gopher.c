@@ -11,6 +11,8 @@
  * 0 kernel bytes: net.h (tcp://) and the console only. Output goes through
  * tinyfmt.h, so no <stdio.h> is linked.
  */
+
+#include "cli_help.h"
 #include <net.h>
 #include <stdlib.h>
 #include <string.h>
@@ -199,6 +201,10 @@ static void gp_usage(void)
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        gp_usage();
+        return 0;
+    }
     const char *host = 0, *selarg = 0;
     unsigned port = GOPHER_PORT_DEF;
     int dump = 0, i;

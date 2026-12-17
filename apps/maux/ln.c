@@ -8,6 +8,8 @@
  * Minix v2 have no symlinks. -f unlinks an existing link_name first.
  * Exit 0/1/2 as usual.
  */
+
+#include "cli_help.h"
 #include <errno.h>
 #include <unistd.h>
 #include "tinyfmt.h"
@@ -28,6 +30,10 @@ static int do_link(struct ln_opts *o)
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        tf_puts(2, "usage: ln [-s] [-f] target link_name\n");
+        return 0;
+    }
     struct ln_opts o;
     int r;
 

@@ -2,6 +2,8 @@
  *   nget [-o FILE] [-v] URL
  * The body goes to stdout (text) or to FILE byte for byte. Exit 0, or 1
  * with a message giving the FujiNet status code. */
+
+#include "cli_help.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -11,6 +13,10 @@
 
 int main(int argc, char *argv[])
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        fprintf(stderr, "usage: nget [-o file] [-v] url\n");
+        return 0;
+    }
     static unsigned char buf[256];
     const char *out = 0;
     int c, fd = 1, n, failed = 0;

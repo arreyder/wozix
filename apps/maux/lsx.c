@@ -20,6 +20,8 @@
  * Date dashes mean stat carried no date (st_mtime == 0 through GFI).
  * Exit: 0 ok, 1 any operand/entry error, 2 usage.
  */
+
+#include "cli_help.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -254,6 +256,10 @@ static void list_dir(const char *path, int depth)
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_RESERVED_H)) {
+        tf_puts(2, "usage: lsx [-lani-dR1] [--color[=auto|always|never]] [path...]\n");
+        return 0;
+    }
     int first, i, nops;
     int have_dirs = 0;
 

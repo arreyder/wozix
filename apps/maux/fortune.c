@@ -8,6 +8,8 @@
  * SYS_TICK/pid software mixer otherwise. Cookies are separated by a line
  * that is exactly "%".
  */
+
+#include "cli_help.h"
 #include <fcntl.h>
 #include <kstat.h>
 #include <maux.h>
@@ -20,6 +22,10 @@
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        tf_puts(2, "usage: fortune [-l]\n");
+        return 0;
+    }
     static char text[4096], out[FORTUNE_MAX];
     int i, n = 0, count, pick, fd, list = 0;
 

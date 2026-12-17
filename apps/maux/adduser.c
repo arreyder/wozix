@@ -10,6 +10,8 @@
  * or duplicate name and a uid already in use. Installed 0700 (root's tool);
  * run it through doas. Exit: 0 ok, 1 refused, 2 usage.
  */
+
+#include "cli_help.h"
 #include <errno.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -42,6 +44,10 @@ static int parse_u(const char *s, unsigned *out)
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        usage();
+        return 0;
+    }
     static char dir[48], shell[32], line[160];
     const char *name = 0;
     unsigned uid = 0, gid = 100;

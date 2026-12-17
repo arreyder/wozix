@@ -3,6 +3,8 @@
  * Reports measured kernel bank counts from SYS_KSTAT (patch 0008). Each
  * Apple IIe RamWorks aux bank is 64 KiB physical (46 KiB $0800-$BEFF main
  * process window + 12 KiB $D000-$FEFF LC RAM). */
+
+#include "cli_help.h"
 #include <errno.h>
 #include <kstat.h>
 #include <stdio.h>
@@ -21,6 +23,10 @@ static void print_val(unsigned long kb, char unit)
 
 int main(int argc, char *argv[])
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        fprintf(stderr, "usage: free [-b|-k|-m]\n");
+        return 0;
+    }
     struct maux_kstat_sys ks;
     char unit = 'k';
     int c;

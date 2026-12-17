@@ -9,6 +9,8 @@
  * membership (no kernel credential store yet — see id_common.h).
  * Exit: 0 ok, 1 unknown user, 2 usage.
  */
+
+#include "cli_help.h"
 #include "tinyfmt.h"
 
 #include "id_common.h"
@@ -47,6 +49,10 @@ static void print_group_list(struct id_target *t, int names)
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        tf_puts(2, "usage: id [-u] [-g] [-G] [-n] [user]\n");
+        return 0;
+    }
     struct id_opts o;
     struct id_target t;
     int i;

@@ -37,6 +37,8 @@
  * chip answers.
  *
  * 0 kernel bytes: a userland probe of documented soft switches. */
+
+#include "cli_help.h"
 #include <string.h>
 
 #include <kstat.h>
@@ -166,6 +168,10 @@ static void sw_summary(const unsigned char *sw)
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        tf_puts(2, "usage: lsslot [-v]\n");
+        return 0;
+    }
     unsigned slot;
     unsigned char id, revision, model;
     int verbose = 0, i;

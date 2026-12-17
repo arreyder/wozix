@@ -7,6 +7,8 @@
  * Expose, and exits on a key press (or after -n events). 0 kernel bytes: the
  * whole X11 client is the userland libx11-lite.
  */
+
+#include "cli_help.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,6 +44,10 @@ static void redraw(struct x11_conn *c, uint32_t win, uint32_t gc)
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        fprintf(stderr, "usage: xhello [-d DISPLAY] [-auth <hex cookie>] [-n events]\n");
+        return 0;
+    }
     struct x11_conn c;
     const char *display = 0, *authhex = 0;
     unsigned char cookie[16];

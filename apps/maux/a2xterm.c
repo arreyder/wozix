@@ -1,6 +1,8 @@
 /* a2xterm prototype: remote X11 terminal. The guest child runs on a
  * kernel PTY slave (A2-1383: isatty()==1, raw/canonical discipline,
  * kernel ^C/^D); the host mock-X11 build keeps its pipe child. */
+
+#include "cli_help.h"
 #ifdef A2XTERM_HOST
 #define _GNU_SOURCE
 #include "../../scripts/a2xterm-host/shim.h"
@@ -174,6 +176,10 @@ static XT_LC void xt_alloc_palette(struct x11_conn *c) {
     xt_pal[0]=xt_def_bg; xt_pal[7]=xt_def_fg;
 }
 int main(int argc,char **argv) {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        fputs("usage: a2xterm [-d display] [-e command] [-q] [-f font]\n", stderr);
+        return 0;
+    }
     struct x11_conn c; struct net_status st;
     /* Event scratch reuses req[96..127]: child pipe bytes in req are
      * already fed to the grid, and draw() rewrites req afterwards.

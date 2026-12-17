@@ -22,6 +22,8 @@
  *
  * Usage: cdiag [-s] [--allow-coop-timer] [--pool]
  */
+
+#include "cli_help.h"
 #include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -409,6 +411,10 @@ static void check_serial(int probe_init)
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        fprintf(stderr, "usage: cdiag [--pool] [-s|--serial] [--allow-coop-timer]\n");
+        return 0;
+    }
     int probe_serial = 0, allow_coop = 0, i;
     const char *status_str;
 

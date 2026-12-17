@@ -23,6 +23,8 @@
  * Framing lives in cogsfetch_core.h and is host-tested by
  * cogsfetch_host_test.c; this file is the LLVM-MOS-only transport shell.
  */
+
+#include "cli_help.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <kstat.h>
@@ -181,6 +183,10 @@ static int drive(struct cogs_aq *aq, struct cogsfetch_json_acc *acc,
 
 int main(int argc, char *argv[])
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        usage();
+        return 0;
+    }
     const char *url = 0;
     const char *json_path = 0;
     unsigned char slot_hint = 0;

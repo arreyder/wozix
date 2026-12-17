@@ -3,6 +3,8 @@
  * Exit 0 if a line was selected, 1 if none, 2 on error (as POSIX grep).
  * Reads maux text (bit 7 set, $8D) and Unix text; lines up to 255 bytes
  * (longer lines are split). Unbuffered output through write(). */
+
+#include "cli_help.h"
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -286,6 +288,10 @@ done:
 
 int main(int argc, char *argv[])
 {
+    if (cli_help(argc, argv, CLI_H_RESERVED_H)) {
+        errs("usage: rgrep [--color[=auto|always|never]] [-EFivcnqlhH] [-e pat] [-f file] [pattern] [file...]\n");
+        return 0;
+    }
     int c, flags = REG_NOSUB, e, i, fd, bad = 0;
     const char *epats[MAX_PATS];
     const char *fpats[4];

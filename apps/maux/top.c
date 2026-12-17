@@ -11,6 +11,8 @@
  * STATUS transaction on the owned async service (heap, sockets, link/RSSI,
  * temperature, 5 V rail). Every row degrades to a clean absent/unavailable
  * line; nothing probes a bus and no kernel bytes are involved. */
+
+#include "cli_help.h"
 #include <errno.h>
 #include <kstat.h>
 #include <maux.h>
@@ -263,6 +265,10 @@ static int build_hw_panel(char (*frame)[TUI_DIFF_MAXCOLS + 1], int r0,
 
 int main(int argc, char *argv[])
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        fprintf(stderr, "usage: top [-b] [-c] [-n count] [-d secs] [-s cpu|pid|mem]\n");
+        return 0;
+    }
     int batch = 0, count = 0, delay = 1, sort_by = SORT_CPU, c;
     int rows_max = 24, iter = 0, have_prev = 0, tty_saved = 0, show_hw = 0;
     struct maux_kstat_sys prev_sys, cur_sys;

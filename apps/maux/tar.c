@@ -4,6 +4,8 @@
  *   tar -t [-v] [-f archive] [member...]
  * Also accepts historical leading-dashless option cluster (e.g. "tar cf a.tar f").
  * Uses maux_set_binary() when reading/writing archives via stdin/stdout. */
+
+#include "cli_help.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -409,6 +411,10 @@ static int read_archive(int infd, int extract, char **want, int nwant)
 
 int main(int argc, char *argv[])
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        fprintf(stderr, "usage: tar -c|-x|-t [-v] [-f file] [-C dir] [path...]\n");
+        return 0;
+    }
     char op = 0;
     const char *arch = NULL;
     const char *chdir_to = NULL;

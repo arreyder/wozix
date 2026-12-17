@@ -7,6 +7,8 @@
  * PolyLine sparkline of the syscall rate. Expose redraws; a key press exits.
  * The metrics are the same ones sysmon(1)/iotop(1) show; the display is remote.
  */
+
+#include "cli_help.h"
 #include <kstat.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -103,6 +105,10 @@ static void draw(struct x11_conn *c, uint32_t win, uint32_t gc,
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        fprintf(stderr, "usage: xsysmon [-d DISPLAY] [-n frames]\n");
+        return 0;
+    }
     struct x11_conn c;
     struct maux_kstat_sys prev, cur;
     const char *display = 0;

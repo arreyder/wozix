@@ -10,6 +10,8 @@
  * which keeps the soft stack tiny. Exit: 0 ok, 1 a directory could not be
  * read, 2 usage.
  */
+
+#include "cli_help.h"
 #include <dirent.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -113,6 +115,10 @@ static void tr_walk(int depth)
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        tr_usage();
+        return 0;
+    }
     const char *dir = 0;
     int i;
 
