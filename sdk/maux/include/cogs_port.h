@@ -17,8 +17,8 @@
  * Released by cogs_aq_close(). A process that dies with the lease held
  * leaves the file behind; cogs_port_break_lease() is the operator/tool escape
  * hatch, exactly like `cogsctl resync` for a stuck parser. Choose the lease
- * path in /etc/rc or by passing one to cogs_port_xport(); the default lives
- * beside the other run-time state (netd's /var/run). */
+ * path in /etc/rc or by setting port->lease; the default lives beside the
+ * other run-time state (netd's /var/run). */
 #ifndef _MAUX_COGS_PORT_H
 #define _MAUX_COGS_PORT_H
 
@@ -38,6 +38,11 @@ int cogs_port_bind(struct cogs_port *p, unsigned char slot);
 
 /* Fill `x` with this port's operations. 0, or -1/EINVAL. */
 int cogs_port_xport(struct cogs_aq_xport *x, struct cogs_port *p);
+
+/* A2-1499: the program-lifetime xport. cogs_aq_open() keeps the pointer
+ * it is given, so a caller must never hand it a stack copy; this returns
+ * the stable instance. */
+const struct cogs_aq_xport *cogs_port_xport_default(void);
 
 /* A2-1397: bind a slot and open one session in a single call, the shared
  * discovery path for the Phase C callers (httpget, the resolver backend,

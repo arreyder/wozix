@@ -187,7 +187,7 @@ int main(int argc, char *argv[])
     int use_json = 0, i, rc;
     static struct cogs_aq aq;
     static struct cogs_port port;
-    struct cogs_aq_xport xport;
+    const struct cogs_aq_xport *xport;
     static unsigned char req[512];
     struct cogsfetch_json_acc acc;
     unsigned status = 0;
@@ -231,11 +231,9 @@ int main(int argc, char *argv[])
         return 1;
     }
     port.lease = 0;
-    if (cogs_port_xport(&xport, &port) != 0) {
-        fprintf(stderr, "cogsfetch: cannot set up the CoGS port\n");
-        return 1;
-    }
-    if (cogs_aq_open(&aq, &xport, &port) != 0) {
+    /* A2-1499: program-lifetime xport; cogs_aq_open() stores the pointer. */
+    xport = cogs_port_xport_default();
+    if (cogs_aq_open(&aq, xport, &port) != 0) {
         fprintf(stderr, "cogsfetch: CoGS FIFO %s (%s)\n",
                 errno == EBUSY ? "busy" : "unavailable", strerror(errno));
         return 1;

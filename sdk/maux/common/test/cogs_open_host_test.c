@@ -110,21 +110,42 @@ int cogs_port_bind(struct cogs_port *p, unsigned char slot)
     return slot == 6 ? 0 : (errno = ENODEV, -1);
 }
 
+static const struct cogs_aq_xport fx_xport = {
+    fx_acquire, fx_release, fx_send, fx_recv, fx_now
+};
+
+const struct cogs_aq_xport *cogs_port_xport_default(void)
+{
+    return &fx_xport;
+}
+
 int cogs_port_xport(struct cogs_aq_xport *x, struct cogs_port *p)
 {
     if (!x || !p) {
         errno = EINVAL;
         return -1;
     }
-    x->acquire = fx_acquire;
-    x->release = fx_release;
-    x->send = fx_send;
-    x->recv = fx_recv;
-    x->now = fx_now;
+    *x = fx_xport;
     return 0;
 }
 
 /* ---- cases ------------------------------------------------------------- */
+
+/* A2-1499: open from a frame that returns before the session is used, then
+ * clobber that frame's stack. The xport must outlive the opener's frame. */
+static int open_in_sibling_frame(struct cogs_aq *aq, struct cogs_port *port)
+{
+    return cogs_open_default(aq, port, 0);
+}
+
+static void clobber_stack(void)
+{
+    volatile unsigned char buf[768];
+    unsigned i;
+
+    for (i = 0; i < sizeof buf; ++i)
+        buf[i] = (unsigned char)(i * 31u + 7u);
+}
 
 int main(void)
 {
@@ -159,6 +180,25 @@ int main(void)
         check(cogs_open_default(&aq2, &port2, 0) == -1 && errno == EBUSY,
               "second opener while leased is EBUSY");
         cogs_aq_close(&aq);
+    }
+
+    /* A2-1499: the xport must outlive the frame that opened the session.
+     * cogs_open_default() used to hand cogs_aq_open() the address of a
+     * stack copy; the poll and close below then read the popped frame
+     * (ASan stack-use-after-return with detect_stack_use_after_return=1). */
+    {
+        struct cogs_aq_event ev;
+
+        memset(&aq, 0, sizeof aq);
+        memset(&port, 0, sizeof port);
+        check(open_in_sibling_frame(&aq, &port) == 0,
+              "open in a sibling frame");
+        clobber_stack();
+        check(cogs_aq_poll(&aq, &ev) == 0,
+              "poll after the opener's frame popped");
+        cogs_aq_close(&aq);
+        check(fake_lease == 0,
+              "close after the opener's frame popped releases");
     }
 
     printf("%d checks, %d failed\n", checks, fails);
