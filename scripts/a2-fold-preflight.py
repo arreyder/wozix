@@ -5,6 +5,7 @@
     a2-fold-preflight.py ... [--annotate-ancestry] [--exclude-subsumed]
     a2-fold-preflight.py ... [--classify-overlaps]
     a2-fold-preflight.py ... [--dry-run-merge] [--conflict-hunks]
+    a2-fold-preflight.py ... [--unique-sites]
     a2-fold-preflight.py --self-test
 
 For each candidate ref: resolve it, check whether the commit is
@@ -217,6 +218,39 @@ def dry_run_merge(repo, base_sha, active, order_refs, want_hunks=False):
     return result
 
 
+def unique_sites_from_hunks(conflict_hunks):
+    """Collapse blocks by (file, preview) signature: repeated hits on
+    the same site across candidates become one entry with the full
+    candidate set and a representative (smallest) line range."""
+    groups = {}
+    total = 0
+    for f in sorted(conflict_hunks.get("files", {})):
+        info = conflict_hunks["files"][f]
+        for ref in sorted(info["candidates"]):
+            for b in info["candidates"][ref]["blocks"]:
+                total += 1
+                key = (f, b["preview"])
+                g = groups.setdefault(key, {"file": f, "preview": b["preview"],
+                                            "candidates": set(), "blocks": 0,
+                                            "rep": None})
+                g["candidates"].add(ref)
+                g["blocks"] += 1
+                cand = {"start": b["start"], "end": b["end"], "ref": ref}
+                if g["rep"] is None or (cand["start"], cand["end"], ref) < \
+                        (g["rep"]["start"], g["rep"]["end"], g["rep"]["ref"]):
+                    g["rep"] = cand
+    sites = []
+    for (f, preview) in sorted(groups):
+        g = groups[(f, preview)]
+        sites.append({"file": f, "preview": preview,
+                      "candidates": sorted(g["candidates"]),
+                      "blocks": g["blocks"],
+                      "representative": g["rep"]})
+    return {"sites": sites, "unique_count": len(sites),
+            "total_blocks": total,
+            "files": len(conflict_hunks.get("files", {}))}
+
+
 def ancestry_pairs(repo, candidates):
     """Strict ancestor/descendant pairs among resolved candidates."""
     pairs = []
@@ -236,7 +270,10 @@ def ancestry_pairs(repo, candidates):
 
 def analyze(repo, base_ref, candidate_refs, annotate_ancestry=False,
             exclude_subsumed=False, classify_overlaps=False,
-            dry_run_merge_flag=False, conflict_hunks=False):
+            dry_run_merge_flag=False, conflict_hunks=False,
+            unique_sites=False):
+    if unique_sites:
+        conflict_hunks = True
     if conflict_hunks:
         dry_run_merge_flag = True
     if exclude_subsumed:
@@ -301,6 +338,9 @@ def analyze(repo, base_ref, candidate_refs, annotate_ancestry=False,
         if conflict_hunks:
             result["conflict_hunks"] = drm.get("conflict_hunks",
                                                {"files": {}, "total_blocks": 0})
+            if unique_sites:
+                result["unique_sites"] = unique_sites_from_hunks(
+                    result["conflict_hunks"])
     return result
 
 
@@ -372,6 +412,18 @@ def render_text(result):
                     f"L{b['start']}-{b['end']} \"{b['preview']}\""
                     for b in summ["blocks"]) or "(no markers parsed)"
                 lines.append(f"    {ref[:12]}: {desc}")
+    us = result.get("unique_sites")
+    if us:
+        lines.append(f"unique conflict sites ({us['unique_count']} site(s) "
+                     f"from {us['total_blocks']} block(s) in "
+                     f"{us['files']} file(s)):")
+        for s in us["sites"]:
+            rep = s["representative"] or {}
+            rng = (f"L{rep.get('start')}-{rep.get('end')}"
+                   if rep else "L?-?")
+            lines.append(f"  {s['file']} {rng} \"{s['preview']}\" "
+                         f"x{len(s['candidates'])} block(s) "
+                         f"[{', '.join(r[:12] for r in s['candidates'])}]")
     return "\n".join(lines) + "\n"
 
 
@@ -453,6 +505,10 @@ def self_test():
         sha_g = commit_file("regions2.txt", regions2("G2", "G10"), "g")
         git("checkout", "-q", "-b", "candH", base)
         sha_h = commit_file("regions2.txt", regions2("H2", "H10"), "h")
+        # S also edits regions.txt line1 (A2-1456: two later candidates
+        # conflict at the same site and must collapse to one unique site).
+        git("checkout", "-q", "-b", "candS", base)
+        sha_s = commit_file("regions.txt", regions("S1"), "s")
 
         result = analyze(repo, base, [sha_a, sha_b, sha_c])
         check("overlapping file detected with exact path",
@@ -560,6 +616,28 @@ def self_test():
         check("hunks text section groups by file",
               "conflict hunks" in text3
               and "regions2.txt (2 block(s))" in text3)
+        # A2-1456: --unique-sites collapse repeated same-site blocks.
+        ures = analyze(repo, base, [sha_p, sha_r, sha_s, sha_g, sha_h],
+                       unique_sites=True)
+        us = ures.get("unique_sites", {})
+        sites = us.get("sites", [])
+        reg = [s for s in sites if s["file"] == "regions.txt"]
+        reg2 = [s for s in sites if s["file"] == "regions2.txt"]
+        check("unique: same-site regions.txt collapses to 1 site x2 cands",
+              len(reg) == 1 and len(reg[0]["candidates"]) == 2
+              and reg[0]["blocks"] == 2, str(reg))
+        check("unique: distinct regions2 previews remain 2 sites",
+              len(reg2) == 2 and us.get("unique_count") == 3
+              and us.get("total_blocks") == 4 and us.get("files") == 2,
+              str(us))
+        check("unique: omitted in plain/hunks/dry-run modes (compat)",
+              "unique_sites" not in result
+              and "unique_sites" not in hres.get("dry_run_merge", {})
+              and "unique_sites" not in hres["conflict_hunks"])
+        text4 = render_text(ures)
+        check("unique text summary line",
+              "unique conflict sites (3 site(s) from 4 block(s) "
+              "in 2 file(s)):" in text4)
         # CLI subprocess: invalid ref exits 2.
         exe = [sys.executable, str(Path(__file__).resolve())]
         r = subprocess.run(exe + ["--repo", str(repo), "--base", base,
@@ -610,6 +688,9 @@ def main(argv=None):
     ap.add_argument("--conflict-hunks", action="store_true",
                     help="implies --dry-run-merge; parse conflict blocks "
                          "from each conflicted blob (cat-file, read-only)")
+    ap.add_argument("--unique-sites", action="store_true",
+                    help="implies --conflict-hunks; collapse repeated "
+                         "same-site blocks across candidates")
     ap.add_argument("--json", action="store_true", help="emit JSON only")
     ap.add_argument("--self-test", action="store_true",
                     help="run the temp-repo controls and exit")
@@ -625,7 +706,8 @@ def main(argv=None):
                          exclude_subsumed=args.exclude_subsumed,
                          classify_overlaps=args.classify_overlaps,
                          dry_run_merge_flag=args.dry_run_merge,
-                         conflict_hunks=args.conflict_hunks)
+                         conflict_hunks=args.conflict_hunks,
+                         unique_sites=args.unique_sites)
     except FoldError as e:
         print(f"a2-fold-preflight: {e}", file=sys.stderr)
         return 2
