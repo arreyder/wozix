@@ -1,0 +1,23 @@
+# A2-1556 fold checks (stage 2): CLI help contracts + W5100 chip summary +
+# the pre-session ps/vmstat/netstat/top snapshot the post-session leak
+# checks compare against.
+netstat -h > /root/a21556-nh 2>&1
+echo NH=$? >> /root/a21556-s
+netstat --help > /root/a21556-nhh 2>&1
+echo NHH=$? >> /root/a21556-s
+netstat -s > /root/a21556-nss 2>&1
+echo NSS=$? >> /root/a21556-s
+a2mux -h > /root/a21556-mh 2>&1
+echo MH=$? >> /root/a21556-s
+a2mux --help > /root/a21556-mhh 2>&1
+echo MHH=$? >> /root/a21556-s
+ps > /root/a21556-psb 2>&1
+echo PB=$? >> /root/a21556-s
+vmstat > /root/a21556-vmb 2>&1
+echo VB=$? >> /root/a21556-s
+netstat > /root/a21556-nsb 2>&1
+echo NB=$? >> /root/a21556-s
+top -b -c -n 1 > /root/a21556-tpb 2>&1
+echo TB=$? >> /root/a21556-s
+echo A21556-FOLD-DONE > /root/a21556-fold-done
+echo A21556-FOLD-DONE

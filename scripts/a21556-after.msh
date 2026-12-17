@@ -1,0 +1,12 @@
+# A2-1556 post-session state (stage 4): the leak checks after the a2mux
+# 2-window session.  Compared against stage 2's /root/a21556-*-b snapshot.
+ps > /root/a21556-psa 2>&1
+echo PA=$? >> /root/a21556-s
+vmstat > /root/a21556-vma 2>&1
+echo VA=$? >> /root/a21556-s
+netstat > /root/a21556-nsa 2>&1
+echo NA=$? >> /root/a21556-s
+top -b -c -n 1 > /root/a21556-tpa 2>&1
+echo TA=$? >> /root/a21556-s
+echo A21556-AFTER-DONE > /root/a21556-after-done
+echo A21556-AFTER-DONE
