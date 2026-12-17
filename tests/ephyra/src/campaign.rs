@@ -85,6 +85,7 @@ use crate::case::{
     PcgCase, pcg_gen,
     OtpCase, otp_gen,
     IdrCase, idr_gen,
+    AfbCase, afb_gen,
     LhiCase, LhiInput, lhi_gen,
     CdfCase, cdf_gen,
     MrrCase, mrr_gen,
@@ -2020,6 +2021,7 @@ find_arms! {
     "ptmp_clobber_guard_contract" => pcg_gen(), PcgCase, crate::ptmp_clobber_guard::run_pcg_clean;
     "oft_tags_and_poll_gate_contract" => otp_gen(), OtpCase, crate::oft_tags_poll_gate::run_otp_clean;
     "inetd_disconnect_relisten_contract" => idr_gen(), IdrCase, crate::inetd_disconnect_relisten::run_idr_clean;
+    "a2prof_folded_and_buildvcs_contract" => afb_gen(), AfbCase, crate::a2prof_folded_buildvcs::run_afb_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4778,7 +4780,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 103] = [
+const SLICES: [(&str, SliceFn); 104] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4882,6 +4884,7 @@ const SLICES: [(&str, SliceFn); 103] = [
     ("ptmp_clobber_guard_contract", run_pcg_slice),
     ("oft_tags_and_poll_gate_contract", run_otp_slice),
     ("inetd_disconnect_relisten_contract", run_idr_slice),
+    ("a2prof_folded_and_buildvcs_contract", run_afb_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -8421,6 +8424,63 @@ fn run_idr_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("inetd_disconnect_relisten_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_afb_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<AfbCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_a2prof_folded_and_buildvcs_contract", seed, budget), afb_gen(), |case: AfbCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            for inp in &case.inputs {
+                match inp.kind {
+                    0 => { a.coverage.insert("afb_folded_export".into()); }
+                    1 => { a.coverage.insert("afb_buildvcs_scan".into()); }
+                    _ => { a.coverage.insert("afb_cli_roundtrip".into()); }
+                }
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::a2prof_folded_buildvcs::run_afb_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::a2prof_folded_buildvcs::afb_witness_case());
+    let modes = crate::a2prof_folded_buildvcs::AFB_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::a2prof_folded_buildvcs::run_afb(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::a2prof_folded_buildvcs::run_afb(c, crate::a2prof_folded_buildvcs::AfbMut::Clean),
+            crate::a2prof_folded_buildvcs::run_afb(c, crate::a2prof_folded_buildvcs::AfbMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("a2prof_folded_and_buildvcs_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 fn run_pt_slice(seeds: &[u64], per_seed: u64) -> SliceReport {

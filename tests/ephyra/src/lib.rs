@@ -50,6 +50,7 @@ pub mod pty_sync_ptmp;
 pub mod ptmp_clobber_guard;
 pub mod oft_tags_poll_gate;
 pub mod inetd_disconnect_relisten;
+pub mod a2prof_folded_buildvcs;
 pub mod ramworks;
 pub mod runlevel;
 pub mod sched;
