@@ -65,6 +65,7 @@ use crate::case::{
     MrrCase, mrr_gen,
     CafCase, caf_gen,
     CoCase, co_gen,
+    PtCase, pt_gen,
 };
 use crate::guest::{self, CaptureSummary};
 use crate::ticket::FailureRecord;
@@ -1964,6 +1965,7 @@ find_arms! {
     "maux_resolve_route" => mrr_gen(), MrrCase, crate::maux_resolve_route::run_mrr_clean;
     "cogs_async_fetch" => caf_gen(), CafCase, crate::cogs_async_fetch::run_caf_clean;
     "cogs_offload_callers" => co_gen(), CoCase, crate::cogs_offload_callers::run_co_clean;
+    "pty_a2xterm_poll" => pt_gen(), PtCase, crate::pty_a2xterm_poll::run_pt_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4722,7 +4724,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 75] = [
+const SLICES: [(&str, SliceFn); 76] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4798,6 +4800,7 @@ const SLICES: [(&str, SliceFn); 75] = [
     ("maux_resolve_route", run_mrr_slice),
     ("cogs_async_fetch", run_caf_slice),
     ("cogs_offload_callers", run_co_slice),
+    ("pty_a2xterm_poll", run_pt_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -6759,6 +6762,65 @@ fn run_co_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("cogs_offload_callers", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+
+fn run_pt_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<PtCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_pty_a2xterm_poll", seed, budget), pt_gen(), |case: PtCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind {
+                    0 => "net_poll_fd".into(),
+                    1 => "loop_head".into(),
+                    2 => "loop_exit".into(),
+                    _ => "pty_pipe".into(),
+                });
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::pty_a2xterm_poll::run_pt(&case, crate::pty_a2xterm_poll::PtMut::Clean) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::pty_a2xterm_poll::pt_witness_case());
+    let modes = crate::pty_a2xterm_poll::PT_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::pty_a2xterm_poll::run_pt(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::pty_a2xterm_poll::run_pt(c, crate::pty_a2xterm_poll::PtMut::Clean),
+            crate::pty_a2xterm_poll::run_pt(c, crate::pty_a2xterm_poll::PtMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("pty_a2xterm_poll", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 fn run_rcp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {

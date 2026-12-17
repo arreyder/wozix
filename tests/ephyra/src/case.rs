@@ -16518,3 +16518,225 @@ fn mutate_co(c: &CoCase, g: &mut Source) -> CoCase {
 pub fn co_gen() -> impl ephyra::Gen<Value = CoCase> {
     gen_co.with_shrink(shrink_co).with_mutate(mutate_co).boxed()
 }
+
+// ---- pty_a2xterm_poll slice (A2-1405, ROCK-76) ----
+
+/// Upper bound on inputs per `PtCase` (witness bundle needs ~24).
+pub const PT_MAX_INPUTS: usize = 40;
+
+/// One A2-1399 scenario. `kind` selects:
+///   0 `net_poll_fd` (p0 conn_idx)
+///   1 a2xterm loop head (p0 from_fd_idx, p1 conn_idx, p2 ready_idx)
+///   2 loop-exit decision mirror (p0 ready_idx, p1 read_idx, p2 netrc_idx,
+///     p3 connected, p4 avail_idx, p5 conn_kind_idx, p6 event_idx)
+///   3 PTY pipe semantics (p0 mode: 0 empty, 1 write+poll+read+repoll)
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PtInput {
+    pub kind: u8,
+    pub p0: u32,
+    pub p1: u32,
+    pub p2: u32,
+    pub p3: u32,
+    pub p4: u32,
+    pub p5: u32,
+    pub p6: u32,
+    pub p7: u32,
+}
+
+impl PtInput {
+    fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32, p4: u32, p5: u32, p6: u32, p7: u32) -> PtInput {
+        PtInput { kind, p0, p1, p2, p3, p4, p5, p6, p7 }
+    }
+    fn n(conn: u32) -> PtInput {
+        PtInput::new(0, conn, 0, 0, 0, 0, 0, 0, 0)
+    }
+    fn l(from: u32, conn: u32, ready: u32) -> PtInput {
+        PtInput::new(1, from, conn, ready, 0, 0, 0, 0, 0)
+    }
+    fn e(ready: u32, read: u32, netrc: u32, conn: u32, avail: u32, ckind: u32, ev: u32) -> PtInput {
+        PtInput::new(2, ready, read, netrc, conn, avail, ckind, ev, 0)
+    }
+    fn p(mode: u32) -> PtInput {
+        PtInput::new(3, mode, 0, 0, 0, 0, 0, 0, 0)
+    }
+}
+
+/// conn kinds: 0 = 0 (unopened), 1 = NET_FD(0), 2 = NET_FD(5), 3 = 3
+/// (gateway handle), 4 = 0x108 (past the chip window), 5 = NET_FD(7).
+pub const PT_CONN_KINDS: [u32; 6] = [0, 1, 2, 3, 4, 5];
+pub const PT_FROM_FDS: [u32; 4] = [0, 1, 5, 7];
+pub const PT_READY: [i32; 3] = [-1, 0, 1];
+pub const PT_READS: [i32; 3] = [-1, 0, 3];
+pub const PT_AVAILS: [u32; 5] = [0, 1, 31, 32, 100];
+pub const PT_EVENTS: [i32; 4] = [-1, 0, 1, 2];
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PtCase {
+    pub inputs: Vec<PtInput>,
+}
+
+impl PtCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= PT_MAX_INPUTS
+            && self.inputs.iter().all(|i| match i.kind {
+                0 => i.p0 <= 5,
+                1 => i.p0 <= 3 && i.p1 <= 5 && i.p2 <= 2,
+                2 => i.p0 <= 2 && i.p1 <= 2 && i.p2 <= 1 && i.p3 <= 1 && i.p4 <= 4 && i.p5 <= 5 && i.p6 <= 3,
+                3 => i.p0 <= 1,
+                _ => false,
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 9
+            + self
+                .inputs
+                .iter()
+                .map(|i| {
+                    ((i.p0 % 64) + (i.p1 % 64) + (i.p2 % 64) + (i.p3 % 64) + (i.p4 % 64)
+                        + (i.p5 % 64) + (i.p6 % 64) + (i.p7 % 64)) as u64
+                })
+                .sum::<u64>()
+    }
+}
+
+/// One tripwire per `pty_a2xterm_poll::PT_MUTATIONS` family.
+pub fn pt_witness_inputs() -> Vec<PtInput> {
+    vec![
+        // net_poll_fd: closed, chip fd0, chip fd5, gateway, past-window, chip fd7.
+        PtInput::n(0),
+        PtInput::n(1),
+        PtInput::n(2),
+        PtInput::n(3),
+        PtInput::n(4),
+        PtInput::n(5),
+        // Loop head: deadline recorded, wmask composition, guard/bound edges.
+        PtInput::l(1, 2, 2),
+        PtInput::l(1, 1, 2),
+        PtInput::l(0, 5, 2),
+        PtInput::l(2, 0, 2),
+        PtInput::l(3, 3, 0),
+        PtInput::l(1, 2, 0),
+        // Loop-exit decisions.
+        PtInput::e(0, 0, 0, 1, 0, 0, 0),
+        PtInput::e(2, 0, 0, 1, 0, 0, 0),
+        PtInput::e(2, 2, 0, 1, 0, 0, 0),
+        PtInput::e(2, 2, 0, 0, 0, 0, 0),
+        PtInput::e(2, 2, 1, 1, 0, 0, 0),
+        PtInput::e(1, 1, 0, 1, 3, 2, 2),
+        PtInput::e(1, 1, 0, 1, 1, 1, 0),
+        PtInput::e(1, 1, 0, 1, 1, 3, 2),
+        // PTY pipe semantics.
+        PtInput::p(1),
+        PtInput::p(0),
+    ]
+}
+
+fn pt_input_of_kind(g: &mut Source, kind: u8) -> PtInput {
+    match kind {
+        0 => PtInput::n(g.int(0u32..=5)),
+        1 => PtInput::l(g.int(0u32..=3), g.int(0u32..=5), g.int(0u32..=2)),
+        2 => PtInput::e(
+            g.int(0u32..=2),
+            g.int(0u32..=2),
+            g.int(0u32..=1),
+            g.int(0u32..=1),
+            g.int(0u32..=4),
+            g.int(0u32..=5),
+            g.int(0u32..=3),
+        ),
+        _ => PtInput::p(g.int(0u32..=1)),
+    }
+}
+
+fn pt_input(g: &mut Source) -> PtInput {
+    let kind = g.int(0u8..=3);
+    pt_input_of_kind(g, kind)
+}
+
+fn gen_pt(g: &mut Source) -> PtCase {
+    let mut inputs: Vec<PtInput> = Vec::new();
+    match g.int(0u32..5) {
+        0 => inputs = pt_witness_inputs(),
+        1 => {
+            for kind in 0u8..=3 {
+                inputs.push(pt_input_of_kind(g, kind));
+            }
+        }
+        2 => {
+            inputs = vec![pt_input_of_kind(g, 1), pt_input_of_kind(g, 2), pt_input_of_kind(g, 0)];
+        }
+        3 => {
+            let n = g.int(2usize..=PT_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(pt_input(g));
+            }
+        }
+        _ => inputs.push(pt_input(g)),
+    }
+    inputs.truncate(PT_MAX_INPUTS);
+    PtCase { inputs }
+}
+
+fn shrink_pt(c: &PtCase, visitor: &mut dyn FnMut(PtCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: PtCase, visitor: &mut dyn FnMut(PtCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(PtCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        for field in 0..8usize {
+            let old = match field {
+                0 => c.inputs[i].p0,
+                1 => c.inputs[i].p1,
+                2 => c.inputs[i].p2,
+                3 => c.inputs[i].p3,
+                4 => c.inputs[i].p4,
+                5 => c.inputs[i].p5,
+                6 => c.inputs[i].p6,
+                _ => c.inputs[i].p7,
+            };
+            if old == 0 {
+                continue;
+            }
+            let mut cand = c.clone();
+            match field {
+                0 => cand.inputs[i].p0 = 0,
+                1 => cand.inputs[i].p1 = 0,
+                2 => cand.inputs[i].p2 = 0,
+                3 => cand.inputs[i].p3 = 0,
+                4 => cand.inputs[i].p4 = 0,
+                5 => cand.inputs[i].p5 = 0,
+                6 => cand.inputs[i].p6 = 0,
+                _ => cand.inputs[i].p7 = 0,
+            }
+            try_visit(cand, visitor)?;
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_pt(c: &PtCase, g: &mut Source) -> PtCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = pt_input(g);
+    } else if m.inputs.len() < PT_MAX_INPUTS {
+        m.inputs.push(pt_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the pty_a2xterm_poll slice, shrinker/mutator attached.
+pub fn pt_gen() -> impl ephyra::Gen<Value = PtCase> {
+    gen_pt.with_shrink(shrink_pt).with_mutate(mutate_pt).boxed()
+}
