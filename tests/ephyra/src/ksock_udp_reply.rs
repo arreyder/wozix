@@ -56,6 +56,28 @@ const KUR_W5100_SHA: &str = "3f75353c987f97141dd573eef77428a98730903f59373e15ae4
 
 /// Resolve the pinned tree (`$A2_KUR_TREE`, sibling `a2-1321`, then this
 /// repo once the A2-1296/A2-1312 revisions have merged into it).
+pub const KUR_REV: &str = "ae85af9e342b8a0542b163a9405014bc390f1f10";
+
+fn kur_files() -> Vec<crate::pin_tree::PinFile<'static>> {
+    use crate::pin_tree::PinFile;
+    vec![
+        PinFile { rel: KUR_KSOCK_C_REL, sha: KUR_KSOCK_C_SHA },
+        PinFile { rel: KUR_NET_UDP_C_REL, sha: KUR_NET_UDP_C_SHA },
+        PinFile { rel: KUR_REPLY_TEST_REL, sha: KUR_REPLY_TEST_SHA },
+        PinFile { rel: KUR_KSOCK_H_REL, sha: KUR_KSOCK_H_SHA },
+        PinFile { rel: KUR_W5100_REL, sha: KUR_W5100_SHA },
+        // Compile inputs the driver reads from the tree (forced-mode completeness).
+        PinFile { rel: "sdk/maux/common/osmaperrno.c", sha: "da28e91013c7190c5ea34dde13886b03bb72db5bfd704c21dec9792f528ecdad" },
+        PinFile { rel: "sdk/maux/common/internal.h", sha: "a35a48dc1c100ffe7be670ec2f382cb2ab023cce305920d03cbe707b25108f0c" },
+        PinFile { rel: "sdk/maux/include/net.h", sha: "1241741a27e9e356628c33d776ff643f4187921bcf65eaa79add1cdc3117aa90" },
+        PinFile { rel: "sdk/maux/common/net_window.h", sha: "70242f6b568d70a2fd1a1e784bd50707cc289e35cac63f05ee6b274d8a3c2402" },
+        PinFile { rel: "sdk/maux/include/maux.h", sha: "76cc1ca0193c013f13d537ea7694ea8a2910811f930cf83c32811a0b3bc09c80" },
+        PinFile { rel: "sdk/maux/include/errno.h", sha: "e5c09d08ebca8762e22adb16a252a34da9390cf71ec2304015dd7a3da41ceca4" },
+        PinFile { rel: "sdk/maux/include/limits.h", sha: "7579e1e922e89dc7d427754d8787b06d73af1ef578e32053fa5f5482789c3da9" },
+        PinFile { rel: "sdk/maux/include/poll.h", sha: "44bcd7f94e0e284f8e597005190b6961fb1a2ab8b835bba857388599a6a5a561" },
+    ]
+}
+
 pub fn kur_tree() -> Result<PathBuf, String> {
     let mut cands: Vec<PathBuf> = Vec::new();
     if let Ok(p) = std::env::var("A2_KUR_TREE") {
@@ -66,17 +88,7 @@ pub fn kur_tree() -> Result<PathBuf, String> {
         cands.push(parent.join("a2-1321"));
     }
     cands.push(root);
-    let mut tried = Vec::new();
-    for p in cands {
-        if kur_pins(&p).iter().all(|(_, ok)| *ok) {
-            return Ok(p);
-        }
-        tried.push(p.display().to_string());
-    }
-    Err(format!(
-        "no pinned a2-1321 revision tree ({}); set A2_KUR_TREE",
-        tried.join(", ")
-    ))
+    crate::pin_tree::resolve_pinned_tree(&cands, KUR_REV, &kur_files())
 }
 
 /// Fail-closed source pins: every file byte and contract marker the slice

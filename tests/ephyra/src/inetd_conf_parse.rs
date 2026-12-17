@@ -106,6 +106,16 @@ const ICP_HARNESS: &str = include_str!("inetd_conf_parse/harness.c");
 
 /// Resolve the read-only A2-1263 tree (`$A2_ICP_TREE`, the sibling
 /// `a2-1263` worktree, then this repo once the A2-1246 revision merges).
+pub const ICP_REV: &str = "477346617e5d9216a222167de2cbffbabcae7ba8";
+
+fn icp_files() -> Vec<crate::pin_tree::PinFile<'static>> {
+    use crate::pin_tree::PinFile;
+    vec![
+        PinFile { rel: ICP_CONF_REL, sha: ICP_CONF_SHA256 },
+        PinFile { rel: "apps/maux/inetd_conf_host_test.c", sha: ICP_HOST_TEST_SHA256 },
+    ]
+}
+
 pub fn icp_tree() -> Result<PathBuf, String> {
     let mut cands: Vec<PathBuf> = Vec::new();
     if let Ok(p) = std::env::var("A2_ICP_TREE") {
@@ -116,17 +126,7 @@ pub fn icp_tree() -> Result<PathBuf, String> {
         cands.push(parent.join("a2-1263"));
     }
     cands.push(root);
-    let mut tried = Vec::new();
-    for p in cands {
-        if icp_markers_ok(&p) {
-            return Ok(p);
-        }
-        tried.push(p.display().to_string());
-    }
-    Err(format!(
-        "no A2-1246 inetd_conf.h revision tree ({}); set A2_ICP_TREE",
-        tried.join(", ")
-    ))
+    crate::pin_tree::resolve_pinned_tree(&cands, ICP_REV, &icp_files())
 }
 
 /// The A2-1246 revision markers: the high-bit mask and the CR stop.

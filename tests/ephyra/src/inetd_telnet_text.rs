@@ -33,6 +33,18 @@ const ETC_SHA: &str = "7acff6f861dd562e468e469ba828ed3c37ce3142b2cdbfc976703e81a
 
 /// Resolve the pinned A2-1293 tree (`$A2_INETD_TREE`, sibling
 /// `a2-1293`, then root).
+pub const ITT_REV: &str = "ae85af9e342b8a0542b163a9405014bc390f1f10";
+
+fn itt_files() -> Vec<crate::pin_tree::PinFile<'static>> {
+    use crate::pin_tree::PinFile;
+    vec![
+        PinFile { rel: "apps/maux/inetd.c", sha: INETD_C_SHA },
+        PinFile { rel: "apps/maux/telnetd_iac.h", sha: IAC_SHA },
+        PinFile { rel: "apps/maux/inetd_conf.h", sha: CONF_H_SHA },
+        PinFile { rel: "etc/inetd.conf", sha: ETC_SHA },
+    ]
+}
+
 pub fn itt_tree() -> Result<PathBuf, String> {
     let mut cands: Vec<PathBuf> = Vec::new();
     if let Ok(p) = std::env::var("A2_INETD_TREE") {
@@ -43,14 +55,7 @@ pub fn itt_tree() -> Result<PathBuf, String> {
         cands.push(parent.join("a2-1293"));
     }
     cands.push(root);
-    let mut tried = Vec::new();
-    for p in cands {
-        if crate::sha256::sha256_hex(&std::fs::read(p.join("apps/maux/inetd.c")).unwrap_or_default()) == INETD_C_SHA {
-            return Ok(p);
-        }
-        tried.push(p.display().to_string());
-    }
-    Err(format!("no pinned inetd tree ({}); set A2_INETD_TREE", tried.join(", ")))
+    crate::pin_tree::resolve_pinned_tree(&cands, ITT_REV, &itt_files())
 }
 
 /// Extract one `static ... name(...) { ... }` function verbatim

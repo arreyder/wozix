@@ -57,6 +57,10 @@ fn forced_fallback_resolves_every_pinned_slice() {
     check("bye_root_handoff", a2::bye_root_handoff::brh_tree(), a2::bye_root_handoff::brh_pins);
     check("ssc_hold_tx_dirty", a2::ssc_hold_tx_dirty::sht_tree(), a2::ssc_hold_tx_dirty::sht_pins);
     check("msh_fork_lc_reload_and_stage_runner_contract", a2::msh_fork_lc_reload::mfr_tree(), a2::msh_fork_lc_reload::mfr_pins);
+    check("inetd_telnet_text", a2::inetd_telnet_text::itt_tree(), a2::inetd_telnet_text::itt_pins);
+    check("ksock_udp_reply", a2::ksock_udp_reply::kur_tree(), a2::ksock_udp_reply::kur_pins);
+    check("inetd_conf_parse", a2::inetd_conf_parse::icp_tree(), a2::inetd_conf_parse::icp_pins);
+    check("pty_open_exclusivity_and_inetd_reaccept_contract", a2::pty_exclusivity_reaccept::per_tree(), a2::pty_exclusivity_reaccept::per_pins);
     check("cogs_aq_once_lease", a2::cogs_aq_once_lease::ca_tree(), a2::cogs_aq_once_lease::ca_pins);
     check("cogs_async_fetch", a2::cogs_async_fetch::caf_tree(), a2::cogs_async_fetch::caf_pins);
     check("cogs_hash_pkg_manifest", a2::cogs_hash_pkg_manifest::hp_tree(), a2::cogs_hash_pkg_manifest::hp_pins);

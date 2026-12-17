@@ -90,6 +90,7 @@ use crate::case::{
     ImaCase, ima_gen,
     BpbCase, bpb_gen,
     MfrCase, mfr_gen,
+    PerCase, per_gen,
     LhiCase, LhiInput, lhi_gen,
     CdfCase, cdf_gen,
     MrrCase, mrr_gen,
@@ -2030,6 +2031,7 @@ find_arms! {
     "inetd_multisession_and_pty_audit_contract" => ima_gen(), ImaCase, crate::inetd_multisession_pty_audit::run_ima_clean;
     "bulkio_page_bound_and_bench_contract" => bpb_gen(), BpbCase, crate::bulkio_page_bound::run_bpb_clean;
     "msh_fork_lc_reload_and_stage_runner_contract" => mfr_gen(), MfrCase, crate::msh_fork_lc_reload::run_mfr_clean;
+    "pty_open_exclusivity_and_inetd_reaccept_contract" => per_gen(), PerCase, crate::pty_exclusivity_reaccept::run_per_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4788,7 +4790,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 108] = [
+const SLICES: [(&str, SliceFn); 109] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4897,6 +4899,7 @@ const SLICES: [(&str, SliceFn); 108] = [
     ("inetd_multisession_and_pty_audit_contract", run_ima_slice),
     ("bulkio_page_bound_and_bench_contract", run_bpb_slice),
     ("msh_fork_lc_reload_and_stage_runner_contract", run_mfr_slice),
+    ("pty_open_exclusivity_and_inetd_reaccept_contract", run_per_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -8721,6 +8724,63 @@ fn run_mfr_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("msh_fork_lc_reload_and_stage_runner_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_per_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<PerCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_pty_open_exclusivity_and_inetd_reaccept_contract", seed, budget), per_gen(), |case: PerCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            for inp in &case.inputs {
+                match inp.kind {
+                    0 => { a.coverage.insert("per_allocator_sequence".into()); }
+                    1 => { a.coverage.insert("per_checker_regression".into()); }
+                    _ => { a.coverage.insert("per_reaccept_proof".into()); }
+                }
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::pty_exclusivity_reaccept::run_per_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::pty_exclusivity_reaccept::per_witness_case());
+    let modes = crate::pty_exclusivity_reaccept::PER_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::pty_exclusivity_reaccept::run_per(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::pty_exclusivity_reaccept::run_per(c, crate::pty_exclusivity_reaccept::PerMut::Clean),
+            crate::pty_exclusivity_reaccept::run_per(c, crate::pty_exclusivity_reaccept::PerMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("pty_open_exclusivity_and_inetd_reaccept_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 fn run_pt_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
