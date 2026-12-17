@@ -58,6 +58,7 @@ use crate::case::{
     BucCase, buc_gen,
     CcfCase, ccf_gen,
     CbmCase, cbm_gen,
+    CtCase, ct_gen,
 };
 use crate::guest::{self, CaptureSummary};
 use crate::ticket::FailureRecord;
@@ -1950,6 +1951,7 @@ find_arms! {
     "spflash_kernel_root" => skr_gen(), SkrCase, crate::spflash_kernel_root::run_skr_clean;
     "cogsbench_math_framing" => cbm_gen(), CbmCase, crate::cogsbench_math_framing::run_cbm_clean;
     "cogsctl_framing" => ccf_gen(), CcfCase, crate::cogsctl_framing::run_ccf_clean;
+    "cogs_timesync_rtc" => ct_gen(), CtCase, crate::cogs_timesync_rtc::run_ct_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4708,7 +4710,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 68] = [
+const SLICES: [(&str, SliceFn); 69] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4777,6 +4779,7 @@ const SLICES: [(&str, SliceFn); 68] = [
     ("spflash_kernel_root", run_skr_slice),
     ("cogsbench_math_framing", run_cbm_slice),
     ("cogsctl_framing", run_ccf_slice),
+    ("cogs_timesync_rtc", run_ct_slice),
 ];
 
 // Keep CardState referenced for coverage consumers of copy cases.
@@ -6154,6 +6157,74 @@ fn run_ccf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("cogsctl_framing", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_ct_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<CtCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_cogs_timesync_rtc", seed, budget), ct_gen(), |case: CtCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() {
+                a.discarded += 1;
+                return;
+            }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind {
+                    0 => "le32".into(),
+                    1 => "frame".into(),
+                    2 => "time".into(),
+                    3 => "prefs".into(),
+                    4 => "local".into(),
+                    _ => "choose".into(),
+                });
+            }
+            if case.inputs.iter().any(|i| i.kind == 1 && i.pos > 0) { a.coverage.insert("frame_off".into()); }
+            if case.inputs.iter().any(|i| i.kind == 1 && i.bytes.len() < 3) { a.coverage.insert("frame_short".into()); }
+            if case.inputs.iter().any(|i| i.kind == 2 && i.bytes.len() == 4) { a.coverage.insert("time_len4".into()); }
+            if case.inputs.iter().any(|i| i.kind == 3 && i.bytes.len() >= 5) { a.coverage.insert("prefs_full".into()); }
+            if case.inputs.iter().any(|i| i.kind == 4 && i.tz < 0) { a.coverage.insert("local_neg".into()); }
+            if case.inputs.iter().any(|i| i.kind == 4 && i.tz > 0) { a.coverage.insert("local_pos".into()); }
+            if case.inputs.iter().any(|i| i.kind == 5 && i.tflag == 1 && i.lflag == 1) { a.coverage.insert("choose_both".into()); }
+            if case.inputs.iter().any(|i| i.kind == 5 && i.tflag == 0 && i.lflag == 0) { a.coverage.insert("choose_none".into()); }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::cogs_timesync_rtc::run_ct(&case, crate::cogs_timesync_rtc::CtMut::Clean) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::cogs_timesync_rtc::ct_witness_case());
+    let modes = crate::cogs_timesync_rtc::CT_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::cogs_timesync_rtc::run_ct(c, m) {
+                if !r.passed {
+                    kill.killed = true;
+                    kill.signature = r.failure_signature.clone();
+                    break 'kill;
+                }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::cogs_timesync_rtc::run_ct(c, crate::cogs_timesync_rtc::CtMut::Clean),
+            crate::cogs_timesync_rtc::run_ct(c, crate::cogs_timesync_rtc::CtMut::Clean),
+        ) {
+            (Ok(x), Ok(y)) => replay_ok(&x, &y),
+            _ => false,
+        },
+        None => false,
+    };
+    finish("cogs_timesync_rtc", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 fn run_rcp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     let budget = profile().cases(per_seed);

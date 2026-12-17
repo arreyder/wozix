@@ -14271,3 +14271,290 @@ fn mutate_ccf(c: &CcfCase, g: &mut Source) -> CcfCase {
 pub fn ccf_gen() -> impl ephyra::Gen<Value = CcfCase> {
     gen_ccf.with_shrink(shrink_ccf).with_mutate(mutate_ccf).boxed()
 }
+
+// ---- cogs_timesync_rtc slice (A2-1367, ROCK-74) ----
+
+/// Upper bound on cases per `CtCase` (witness bundle needs 25 scenarios).
+pub const CT_MAX_INPUTS: usize = 25;
+
+/// One `cogs_time.h` core scenario. `kind` selects:
+///   0 `cogs_le32` (raw bytes)
+///   1 `cogs_frame_at` (pos, raw bytes)
+///   2 `cogs_time_payload` (raw bytes)
+///   3 `cogs_prefs_tz` (raw bytes)
+///   4 `cogs_localtime_payload` (tz minutes, raw bytes)
+///   5 `cogs_choose_time` (tz, tflag/lflag present flags, time/local bytes)
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CtInput {
+    pub kind: u8,
+    pub pos: u64,
+    pub tz: i64,
+    pub tflag: u8,
+    pub lflag: u8,
+    pub bytes: Vec<u8>,
+    pub local: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CtCase {
+    pub inputs: Vec<CtInput>,
+}
+
+impl CtCase {
+    pub fn in_support(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.inputs.len() <= CT_MAX_INPUTS
+            && self.inputs.iter().all(|i| {
+                i.bytes.len() <= 64
+                    && i.local.len() <= 64
+                    && (-100_000..=100_000).contains(&i.tz)
+                    && i.tflag <= 1
+                    && i.lflag <= 1
+                    && match i.kind {
+                        0 | 2 | 3 | 4 | 5 => true,
+                        1 => i.pos <= i.bytes.len() as u64 + 1,
+                        _ => false,
+                    }
+            })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.len() as u64 * 7
+            + self
+                .inputs
+                .iter()
+                .map(|i| {
+                    i.bytes.len() as u64
+                        + i.local.len() as u64
+                        + (i.tz.unsigned_abs() % 1_000_000)
+                })
+                .sum::<u64>()
+    }
+}
+
+fn ct_le(v: u64) -> Vec<u8> {
+    v.to_le_bytes()[..4].to_vec()
+}
+
+/// One tripwire per mutation family in `cogs_timesync_rtc::CT_MUTATIONS`.
+pub fn ct_witness_inputs() -> Vec<CtInput> {
+    let epoch = 2_082_844_800u64;
+    let umax = 4_102_444_800u64;
+    let mk = |kind: u8, pos: u64, tz: i64, tflag: u8, lflag: u8, bytes: Vec<u8>, local: Vec<u8>| CtInput {
+        kind,
+        pos,
+        tz,
+        tflag,
+        lflag,
+        bytes,
+        local,
+    };
+    let local_at = |secs: u64| {
+        let mut b = vec![0x01u8, 0x00];
+        b.extend(ct_le(secs));
+        b
+    };
+    vec![
+        // Le32HiShift: the high byte must matter.
+        mk(0, 0, 0, 0, 0, vec![0x11, 0x22, 0x33, 0x44], vec![]),
+        // FrameHdrGuard: exactly the 3-byte header, len 0 -> Ok.
+        mk(1, 0, 0, 0, 0, vec![0x85, 0x00, 0x00], vec![]),
+        // FrameTruncOff: exactly 3+len bytes -> Ok.
+        mk(1, 0, 0, 0, 0, vec![0x85, 0x01, 0x00, 0xAA], vec![]),
+        // FramePosOff: the cursor advances by 3+len.
+        mk(1, 0, 0, 0, 0, vec![0x80, 0x02, 0x00, 0xAA, 0xBB], vec![]),
+        // FrameMaxAccept: len 2049 > 2048 -> Malformed.
+        mk(1, 0, 0, 0, 0, vec![0x85, 0x01, 0x08], vec![]),
+        // FrameHiLoSwap: len_lo 1, len_hi 0 -> len 1.
+        mk(1, 0, 0, 0, 0, vec![0x85, 0x01, 0x00, 0xAA], vec![]),
+        // TimeLenShort: 3 bytes, nonzero value -> None.
+        mk(2, 0, 0, 0, 0, vec![0x01, 0x00, 0x00], vec![]),
+        // TimeZeroAccept: zero -> None.
+        mk(2, 0, 0, 0, 0, vec![0x00, 0x00, 0x00, 0x00], vec![]),
+        // TimeMaxAccept: max+1 -> None.
+        mk(2, 0, 0, 0, 0, ct_le(umax + 1), vec![]),
+        // PrefsLenShort: 4 bytes -> None.
+        mk(3, 0, 0, 0, 0, vec![0x00, 0x00, 0x00, 0x0A], vec![]),
+        // PrefsResultSkip: result byte != 0 -> None.
+        mk(3, 0, 0, 0, 0, vec![0x01, 0x00, 0x00, 0x00, 0x00], vec![]),
+        // PrefsSignOff: 0xFF80 -> -128.
+        mk(3, 0, 0, 0, 0, vec![0x00, 0x00, 0x00, 0x80, 0xFF], vec![]),
+        // PrefsRangeLo: -961 -> None.
+        mk(3, 0, 0, 0, 0, vec![0x00, 0x00, 0x00, 0x3F, 0xFC], vec![]),
+        // PrefsRangeHi: 961 -> None.
+        mk(3, 0, 0, 0, 0, vec![0x00, 0x00, 0x00, 0xC1, 0x03], vec![]),
+        // LocalValidSkip: valid:0 -> None.
+        mk(4, 0, 0, 0, 0, {
+            let mut b = vec![0x00u8, 0x00];
+            b.extend(ct_le(epoch + 100));
+            b
+        }, vec![]),
+        // LocalLenShort: 5 bytes -> None.
+        mk(4, 0, 0, 0, 0, local_at(epoch + 50)[..5].to_vec(), vec![]),
+        // LocalEpochOff: secs == epoch -> u 0.
+        mk(4, 0, 0, 0, 0, local_at(epoch), vec![]),
+        // LocalEpochBump: secs == epoch+10 -> u 10.
+        mk(4, 0, 0, 0, 0, local_at(epoch + 10), vec![]),
+        // LocalOffSignSwap: tz +60, base 7200 -> u 3600.
+        mk(4, 0, 60, 0, 0, local_at(epoch + 7200), vec![]),
+        // LocalNegOffSign: tz -60, base 100 -> u 3700.
+        mk(4, 0, -60, 0, 0, local_at(epoch + 100), vec![]),
+        // ChooseTimeInvert: time valid, local absent -> time.
+        mk(5, 0, 0, 1, 0, ct_le(1234), vec![]),
+        // ChooseLocalInvert: time absent, local valid -> local.
+        mk(5, 0, 0, 0, 1, vec![], local_at(epoch + 100)),
+        // ChooseTzZero: local must use the tz.
+        mk(5, 0, 60, 0, 1, vec![], local_at(epoch + 7200)),
+        // ChooseNoClockAccept: both absent -> None.
+        mk(5, 0, 0, 0, 0, vec![], vec![]),
+        // ChooseOrderSwap: a valid TIME must win over a different local.
+        mk(5, 0, 0, 1, 1, ct_le(555), local_at(epoch + 100)),
+    ]
+}
+
+fn ct_bytes(g: &mut Source) -> Vec<u8> {
+    let n = g.int(0usize..=10);
+    (0..n).map(|_| g.int(0u8..=255)).collect()
+}
+
+fn ct_tz(g: &mut Source) -> i64 {
+    match g.int(0u32..10) {
+        0 => 0,
+        1 => 60,
+        2 => -60,
+        3 => 960,
+        4 => -960,
+        5 => 1,
+        6 => -1,
+        7 => 480,
+        8 => -480,
+        _ => (g.int(0u64..=200_000) as i64) - 100_000,
+    }
+}
+
+fn ct_input_of_kind(g: &mut Source, kind: u8) -> CtInput {
+    match kind {
+        0 | 2 | 3 => CtInput {
+            kind,
+            pos: 0,
+            tz: 0,
+            tflag: 0,
+            lflag: 0,
+            bytes: ct_bytes(g),
+            local: vec![],
+        },
+        1 => {
+            let bytes = ct_bytes(g);
+            CtInput {
+                kind,
+                pos: g.int(0u64..=bytes.len() as u64 + 1),
+                tz: 0,
+                tflag: 0,
+                lflag: 0,
+                bytes,
+                local: vec![],
+            }
+        }
+        4 => CtInput {
+            kind,
+            pos: 0,
+            tz: ct_tz(g),
+            tflag: 0,
+            lflag: 0,
+            bytes: ct_bytes(g),
+            local: vec![],
+        },
+        _ => CtInput {
+            kind,
+            pos: 0,
+            tz: ct_tz(g),
+            tflag: g.int(0u8..=1),
+            lflag: g.int(0u8..=1),
+            bytes: ct_bytes(g),
+            local: ct_bytes(g),
+        },
+    }
+}
+
+fn ct_input(g: &mut Source) -> CtInput {
+    let kind = g.int(0u8..=5);
+    ct_input_of_kind(g, kind)
+}
+
+fn gen_ct(g: &mut Source) -> CtCase {
+    let mut inputs: Vec<CtInput> = Vec::new();
+    match g.int(0u32..5) {
+        0 => inputs = ct_witness_inputs(),
+        1 => {
+            for kind in 0u8..=5 {
+                inputs.push(ct_input_of_kind(g, kind));
+            }
+        }
+        2 => {
+            inputs = vec![
+                ct_input_of_kind(g, 1),
+                ct_input_of_kind(g, 4),
+                ct_input_of_kind(g, 5),
+            ];
+        }
+        3 => {
+            let n = g.int(2usize..=CT_MAX_INPUTS);
+            for _ in 0..n {
+                inputs.push(ct_input(g));
+            }
+        }
+        _ => inputs.push(ct_input(g)),
+    }
+    inputs.truncate(CT_MAX_INPUTS);
+    CtCase { inputs }
+}
+
+fn shrink_ct(c: &CtCase, visitor: &mut dyn FnMut(CtCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let try_visit = |cand: CtCase, visitor: &mut dyn FnMut(CtCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand.size() < c.size() && cand.in_support() {
+            visitor(cand)?;
+        }
+        ControlFlow::Continue(())
+    };
+    for i in 0..c.inputs.len() {
+        let mut inputs = c.inputs.clone();
+        inputs.remove(i);
+        try_visit(CtCase { inputs }, visitor)?;
+    }
+    for i in 0..c.inputs.len() {
+        if c.inputs[i].tz != 0 {
+            let mut v = c.clone();
+            v.inputs[i].tz = 0;
+            try_visit(v, visitor)?;
+        }
+        if !c.inputs[i].local.is_empty() {
+            let mut v = c.clone();
+            v.inputs[i].local.clear();
+            try_visit(v, visitor)?;
+        }
+        if !c.inputs[i].bytes.is_empty() {
+            let mut v = c.clone();
+            v.inputs[i].bytes.pop();
+            try_visit(v, visitor)?;
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+fn mutate_ct(c: &CtCase, g: &mut Source) -> CtCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = ct_input(g);
+    } else if m.inputs.len() < CT_MAX_INPUTS {
+        m.inputs.push(ct_input(g));
+    }
+    if !m.in_support() {
+        m = c.clone();
+    }
+    m
+}
+
+/// Generator for the cogs_timesync_rtc slice, shrinker/mutator attached.
+pub fn ct_gen() -> impl ephyra::Gen<Value = CtCase> {
+    gen_ct.with_shrink(shrink_ct).with_mutate(mutate_ct).boxed()
+}

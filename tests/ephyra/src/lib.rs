@@ -76,3 +76,4 @@ pub mod spflash_kernel_root;
 pub mod bye_unit_chainboot;
 pub mod cogsctl_framing;
 pub mod cogsbench_math_framing;
+pub mod cogs_timesync_rtc;
