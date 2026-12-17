@@ -44,15 +44,22 @@ ARRAY_DEF = re.compile(r'^\s*[A-Za-z_][A-Za-z0-9_]*=\(')
 
 
 def invocations(text):
-    """Return [(lineno, kind, line)] for reachable boot invocations."""
+    """Return [(lineno, kind, line)] for reachable boot invocations.
+
+    ``emu-run.sh ... --preflight-only`` is not a boot: emu-run.sh exits right
+    after the image-sha preflight (line ~85), before any container/MAME call.
+    A HOST self-test may run that shape ungated (A2-1474)."""
     out = []
     for n, line in enumerate(text.splitlines(), 1):
         if SKIP_PREFIX.match(line) or ARRAY_DEF.match(line):
             continue
         for kind, rx in INVOKE:
-            if rx.search(line):
-                out.append((n, kind, line.strip()))
+            if not rx.search(line):
+                continue
+            if kind == "emu-run" and "--preflight-only" in line:
                 break
+            out.append((n, kind, line.strip()))
+            break
     return out
 
 
@@ -155,6 +162,10 @@ if ((!EMU)); then exit 0; fi
 # scripts/emu-run.sh is documented here only
 echo 'scripts/emu-run.sh is printed, not run'
 """)
+        write("test-preflight.sh", """#!/usr/bin/env bash
+out=$(scripts/emu-run.sh -i x -o y --preflight-only 2>&1); rc=$?
+[ $rc -ne 0 ] || exit 1
+""")
         bad = check_tree(tmp)
         joined = "\n".join(bad)
         check(any("test-bad.sh" in b for b in bad), "unconditional emu-run is flagged")
@@ -165,6 +176,7 @@ echo 'scripts/emu-run.sh is printed, not run'
         check("test-none.sh" not in joined, "a host-only script passes")
         check("test-foo-mame.sh" not in joined, "an exempt name is skipped")
         check("test-commented.sh" not in joined, "comments/echo are not invocations")
+        check("test-preflight.sh" not in joined, "--preflight-only is not a boot")
         check(len(bad) == 4, "exactly the four broken scripts are reported")
 
         # The gate must be recognised in the two real shapes (STAGE_ONLY || !EMU

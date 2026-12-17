@@ -7,7 +7,7 @@ stage_preflight_env "$PWD"
 L="$STAGE_TOOLCHAINS/llvm-mos-repaired/bin"
 W=$(mktemp -d)
 trap 'rm -rf "$W"' EXIT
-files=(apps/maux/a2xterm.c apps/maux/a2xterm_core.h
+files=(apps/maux/a2xterm.c apps/maux/a2xterm_core.h apps/maux/pty_relay_core.h
        sdk/maux/common/net.c sdk/maux/common/internal.h sdk/maux/common/net_window.h
        os/maux/x11/x11_client.c os/maux/x11/x11_client.h
        os/maux/x11/x11_proto.c os/maux/x11/x11_proto.h)

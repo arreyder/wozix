@@ -317,7 +317,20 @@ int x11_read_event(struct x11_conn *c, struct x11_event *ev, int timeout_ms)
 
     if (!c || !c->connected)
         return -1;
-#ifndef X11_HOST
+#ifdef X11_HOST
+    /* A2-1474: the host arm must honor the same timeout-0 contract as the
+     * target arm below -- a blocking read would hang the host test.  Only
+     * read when POLLIN says a byte is waiting (a bare HUP means EOF, which
+     * the read loop would otherwise spin on). */
+    if (timeout_ms == 0) {
+        struct pollfd p;
+        p.fd = c->fd;
+        p.events = POLLIN;
+        p.revents = 0;
+        if (poll(&p, 1, 0) <= 0 || !(p.revents & POLLIN))
+            return 0;
+    }
+#else
     /* A2-1418: timeout 0 means "try once, do not wait".  The frame
      * transport's read is a request/response exchange that blocks for
      * the gateway's reply -- and it is the only place that grants the
