@@ -153,3 +153,5 @@ pub mod wpu_bus_coherence;
 pub mod bank1_pty_busy;
 pub mod fpga_crc_seed;
 pub mod wpupred_multibank;
+pub mod fpga_multilane;
+pub mod multiwindow_prefetch;

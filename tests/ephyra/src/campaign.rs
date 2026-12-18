@@ -123,6 +123,8 @@ use crate::case::{
     BprCase, bpr_gen,
     FcsCase, fcs_gen,
     WpmCase, wpm_gen,
+    MlrCase, mlr_gen,
+    MwpCase, mwp_gen,
     WrtCase, wrt_gen,
     MriCase, mri_gen,
     LhiCase, LhiInput, lhi_gen,
@@ -2099,6 +2101,8 @@ find_arms! {
     "bank1_pty_busy_refusal_contract" => bpr_gen(), BprCase, crate::bank1_pty_busy::run_bpr_clean;
     "fpga_crc_seed_streaming_contract" => fcs_gen(), FcsCase, crate::fpga_crc_seed::run_fcs_clean;
     "wpu_wpupred_multibank_contract" => wpm_gen(), WpmCase, crate::wpupred_multibank::run_wpm_clean;
+    "fpga_multilane_reducer_contract" => mlr_gen(), MlrCase, crate::fpga_multilane::run_mlr_clean;
+    "wpu_multiwindow_prefetch_contract" => mwp_gen(), MwpCase, crate::multiwindow_prefetch::run_mwp_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4857,7 +4861,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 143] = [
+const SLICES: [(&str, SliceFn); 145] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -5001,6 +5005,8 @@ const SLICES: [(&str, SliceFn); 143] = [
     ("bank1_pty_busy_refusal_contract", run_bpr_slice),
     ("fpga_crc_seed_streaming_contract", run_fcs_slice),
     ("wpu_wpupred_multibank_contract", run_wpm_slice),
+    ("fpga_multilane_reducer_contract", run_mlr_slice),
+    ("wpu_multiwindow_prefetch_contract", run_mwp_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -10098,6 +10104,92 @@ fn run_wpm_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("wpu_wpupred_multibank_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_mlr_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<MlrCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_fpga_multilane_reducer_contract", seed, budget), mlr_gen(), |case: MlrCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind { 0 => "mlr_k0".into(), 1 => "mlr_k1".into(), 2 => "mlr_k2".into(), 3 => "mlr_k3".into(), 4 => "mlr_k4".into(), 5 => "mlr_k5".into(), _ => "mlr_k6".into() });
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::fpga_multilane::run_mlr_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::fpga_multilane::mlr_witness_case());
+    let modes = crate::fpga_multilane::MLR_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::fpga_multilane::run_mlr(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::fpga_multilane::run_mlr(c, crate::fpga_multilane::MlrMut::Clean),
+            crate::fpga_multilane::run_mlr(c, crate::fpga_multilane::MlrMut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("fpga_multilane_reducer_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_mwp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<MwpCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_wpu_multiwindow_prefetch_contract", seed, budget), mwp_gen(), |case: MwpCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind { 0 => "mwp_k0".into(), 1 => "mwp_k1".into(), 2 => "mwp_k2".into(), 3 => "mwp_k3".into(), 4 => "mwp_k4".into(), 5 => "mwp_k5".into(), _ => "mwp_k6".into() });
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::multiwindow_prefetch::run_mwp_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::multiwindow_prefetch::mwp_witness_case());
+    let modes = crate::multiwindow_prefetch::MWP_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::multiwindow_prefetch::run_mwp(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::multiwindow_prefetch::run_mwp(c, crate::multiwindow_prefetch::MwpMut::Clean),
+            crate::multiwindow_prefetch::run_mwp(c, crate::multiwindow_prefetch::MwpMut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("wpu_multiwindow_prefetch_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 fn run_wsu_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
