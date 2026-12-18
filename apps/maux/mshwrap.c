@@ -152,6 +152,65 @@ static int mw_write_all(int fd, const char *buf, int n)
     return 0;
 }
 
+/* A2-1557: console input the PTY master would not take yet.  The master is
+ * O_NONBLOCK so a busy shell (or a full input queue) cannot stall the relay:
+ * while it was blocking, the wrapper stopped draining the 64-byte console
+ * ring and TTY_PUSHKEY dropped the newest keys of every long scripted line
+ * (a 130-byte line lost its tail).  Queue in order, flush as the shell
+ * takes it. */
+#define MW_PEND_MAX 1024
+static int mw_pend_flush(int fd, unsigned char *b, unsigned *n)
+{
+    while (*n) {
+        int w = (int)write(fd, b, *n);
+        if (w < 0 && errno == EAGAIN)
+            return 0;           /* full: retried next round */
+        if (w <= 0)
+            return -1;
+        *n -= (unsigned)w;
+        if (*n)
+            memmove(b, b + w, *n);
+    }
+    return 0;
+}
+
+/* A2-1544/A2-1557: drain the console's raw ring into the PTY queue.  The
+ * kernel's raw type-ahead ring is 64 bytes and TTY_PUSHKEY drops the newest
+ * key when it fills, so the wrapper must empty it between console writes
+ * (TTY_WR_BUSY stops the tick cooking, and a write's whole length is one
+ * island).  fd 0 is O_NONBLOCK: an empty ring is EAGAIN, not a wait.
+ * Returns -1 on a console read error or EOF. */
+static int mw_drain_console(struct pr_state *pr, int master,
+                            unsigned char *pend, unsigned *pend_len,
+                            unsigned long *last_key, int *at_prompt)
+{
+    char buf[64];
+    unsigned char mbuf[64];
+    unsigned mn;
+    int n;
+
+    while (*pend_len < MW_PEND_MAX) {
+        n = (int)read(0, buf, sizeof buf);
+        if (n < 0 && errno == EAGAIN)
+            break;
+        if (n <= 0)
+            return -1;
+        /* Console keys -> PTY master discipline (a2xterm/getty/inetd
+         * shared core): CR/LF fold to the $8D commit byte the kernel
+         * line discipline needs, ^C/^D stay plain. */
+        mn = pr_to_master(pr, (unsigned char *)buf, (unsigned)n, mbuf);
+        if (mn) {
+            if (*pend_len + mn > MW_PEND_MAX)
+                mn = (unsigned)(MW_PEND_MAX - *pend_len);
+            memcpy(pend + *pend_len, mbuf, mn);
+            *pend_len += mn;
+        }
+        *last_key = mw_now();
+        *at_prompt = 0;
+    }
+    return mw_pend_flush(master, pend, pend_len);
+}
+
 /* Run the saver in the foreground on the inherited console fds and
  * reap it; returns when the wake key was consumed. */
 static void mw_run_blank(void)
@@ -185,6 +244,8 @@ int main(int argc, char **argv)
     struct pr_state pr;
     unsigned long timeout_s, last_key;
     int master = -1, slave = -1, at_prompt = 0, have_tty = 0;
+    unsigned char pend[MW_PEND_MAX];
+    unsigned pend_len = 0;
     pid_t pid;
 
     (void)argc;
@@ -253,6 +314,7 @@ int main(int argc, char **argv)
             have_tty = 1;
     }
     (void)fcntl(0, F_SETFL, O_NONBLOCK);   /* drain the ring without waiting */
+    (void)fcntl(master, F_SETFL, O_NONBLOCK);   /* pend instead of blocking */
 
     last_key = mw_now();
     memset(&pr, 0, sizeof pr);
@@ -270,12 +332,13 @@ int main(int argc, char **argv)
 
         if (mw_intr) {                   /* console ^C: relay it to the pair */
             mw_intr = 0;
-            if (mw_write_all(master, "\x03", 1) < 0)
-                break;
+            if (pend_len < MW_PEND_MAX)
+                pend[pend_len++] = 0x03;
             last_key = mw_now();
             at_prompt = 0;
         }
-
+        if (mw_pend_flush(master, pend, &pend_len) < 0)
+            break;
         /* Reap-check without blocking; a dead shell ends the relay. */
         {
             int st;
@@ -304,6 +367,8 @@ int main(int argc, char **argv)
         pfd[1].fd = master; pfd[1].events = POLLIN; pfd[1].revents = 0;
         {
             int ms = -1;
+            if (pend_len)
+                ms = 20;            /* flush the queue next round */
             if (deadline && now) {
                 unsigned long left = ci_idle_ticks(last_key, now);
                 unsigned long tot = timeout_s * CI_TICKS_PER_SEC;
@@ -320,37 +385,19 @@ int main(int argc, char **argv)
         if (r == 0)
             continue;           /* deadline: loop rechecks expiry */
 
-        if (pfd[0].revents & (POLLIN | POLLHUP | POLLERR)) {
-            char buf[64];
-            unsigned char mbuf[64];
-            unsigned mn;
-            int n;
-            /* A2-1544: drain the console in a loop.  The kernel's raw
-             * type-ahead ring is 64 bytes and drops the newest key when
-             * full; one read per poll let a typed-in burst (the checks
-             * script lines of 100+ bytes) outrun it.  fd 0 is O_NONBLOCK
-             * here, so an empty ring is EAGAIN and not a wait. */
-            for (;;) {
-                n = (int)read(0, buf, sizeof buf);
-                if (n < 0 && errno == EAGAIN)
-                    break;
-                if (n <= 0)
-                    goto console_eof;
-                /* Console keys -> PTY master discipline (a2xterm/getty/
-                 * inetd shared core): CR/LF fold to the $8D commit byte
-                 * the kernel line discipline needs, ^C/^D stay plain. */
-                mn = pr_to_master(&pr, (unsigned char *)buf, (unsigned)n, mbuf);
-                if (mn && mw_write_all(master, (char *)mbuf, (int)mn) < 0)
-                    goto console_eof;
-                last_key = mw_now();
-                at_prompt = 0;
-            }
-        }
+        if (mw_drain_console(&pr, master, pend, &pend_len,
+                             &last_key, &at_prompt) < 0)
+            goto console_eof;
         if (pfd[1].revents & (POLLIN | POLLHUP | POLLERR)) {
             char buf[128];
             int n = (int)read(master, buf, sizeof buf);
             unsigned i;
-            if (n <= 0)
+            if (n < 0) {
+                if (errno == EAGAIN)
+                    continue;   /* raced with the poll: next round */
+                break;
+            }
+            if (n == 0)
                 break;          /* shell side EOF: it exited */
             if (mw_write_all(1, buf, n) < 0)
                 break;

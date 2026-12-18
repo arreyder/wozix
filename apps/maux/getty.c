@@ -38,6 +38,7 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -66,6 +67,7 @@ static volatile unsigned char stop;
 static unsigned char use_login;         /* -l */
 static unsigned char use_pty;           /* -P (A2-1383) */
 static unsigned char watch_carrier;     /* -h */
+static unsigned char wrap_spine;        /* /bin/msh is the wrapper (A2-1557) */
 static sess_id_t sid;                   /* the session getty leads, 0 for none */
 static sess_id_t top;                   /* what getty started in it: msh or login */
 static volatile unsigned char *sscreg;  /* the card's registers */
@@ -134,10 +136,14 @@ static int start_shell(int in, int out)
     static char flag[] = "-i";
     static char lflag[] = "-l";
     static char login[] = "/bin/login";
+    struct stat st;
     char *argv[4];
     unsigned char act[10];
     int i, pid = -1;
 
+    /* The wrapper ships beside the real shell; its presence is the layout
+     * marker (a tree without it is an old card where /bin/msh IS the shell). */
+    wrap_spine = stat("/bin/msh.real", &st) == 0;
     act[0] = MAUX_FDACT_DUP; act[1] = 0; act[2] = (unsigned char)in;
     act[3] = MAUX_FDACT_DUP; act[4] = 1; act[5] = (unsigned char)out;
     act[6] = MAUX_FDACT_DUP; act[7] = 2; act[8] = (unsigned char)out;
@@ -165,11 +171,16 @@ static int start_shell(int in, int out)
 static int take_interrupts(unsigned char *key, int n)
 {
     int i, k = 0;
+    /* A2-1557: since A2-1516 /bin/msh is the console wrapper and the real
+     * shell is /bin/msh.real, spawned one generation below it.  The wrapper
+     * reads the line too, so it is part of the spine and the ^C must leave
+     * the real shell alone (a ^C killed it, the wrapper saw its child go and
+     * exited, and the whole session collapsed). */
+    int spine = (use_login ? 1 : 0) + SESS_SPINE_EXTRA + wrap_spine;
 
     for (i = 0; i < n; i++) {
         if (key[i] == 0x03 && sid)
-            sess_interrupt(sid, (sess_id_t)getpid(), top,
-                           (use_login ? 1 : 0) + SESS_SPINE_EXTRA);
+            sess_interrupt(sid, (sess_id_t)getpid(), top, spine);
         else
             key[k++] = key[i];
     }
