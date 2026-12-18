@@ -58,7 +58,10 @@
 #define WCTL_BR_EXEC_BEGIN 0x27u
 #define WCTL_BR_EXEC_CHUNK 0x28u
 #define WCTL_BR_EXEC_END 0x29u
+#define WCTL_BR_EXEC_READ 0x2Au /* staged output drain (A2-1602) */
 #define WCTL_EXEC_STREAM_MAX 4096u /* staged EXEC input ceiling */
+#define WCTL_EXEC_OUT_STREAM_MAX 4096u /* staged EXEC output ceiling */
+#define WCTL_EXEC_READ_MAX 248u /* EXEC_READ data bytes per frame */
 #define WCTL_EXEC_CHUNK_MAX 250u   /* EXEC_CHUNK data bytes per frame */
 #define WCTL_HOST_INPUT_LEN 6u     /* host call: staged input length */
 #define WCTL_CAP_INPUT_LEN (1u << 5)
@@ -424,6 +427,21 @@ static inline int wpuctl_ping(wpuctl_t *c)
 typedef int (*wctl_chunk_src)(void *ctx, uint16_t off, uint8_t *dst,
                               uint16_t n);
 
+/* Bounded output sink: receives the staged output in strictly increasing
+ * offsets, at most WCTL_EXEC_READ_MAX bytes per call. Returns 0 or -1. */
+typedef int (*wctl_out_sink)(void *ctx, uint16_t off, const uint8_t *src,
+                             uint16_t n);
+
+static inline int wctl_mem_sink(void *ctx, uint16_t off, const uint8_t *src,
+                                uint16_t n)
+{
+    uint8_t *out = (uint8_t *)ctx;
+    uint16_t i;
+    for (i = 0u; i < n; i++)
+        out[off + i] = src[i];
+    return 0;
+}
+
 static inline int wctl_mem_src(void *ctx, uint16_t off, uint8_t *dst,
                                uint16_t n)
 {
@@ -781,6 +799,43 @@ static inline int wpuctl_read_input_file(const char *path, uint8_t *buf,
  * offsets, <=250 B per chunk, up to 4096 B). The bridge zeroes the arena
  * window at BEGIN and rejects out-of-order/oversize/truncated staging
  * with a clean state reset. */
+/* Drain a staged output (out_len > WCTL_EXEC_OUT_MAX) in strictly
+ * increasing offset order, feeding the sink as chunks arrive. */
+static inline int wpuctl_exec_read_out(wpuctl_t *c, uint16_t out_len,
+                                       wctl_out_sink sink, void *sink_ctx)
+{
+    uint8_t *pl = wctl_scratch;
+    uint16_t n = 0u, got = 0u;
+    int rc;
+
+    if (out_len <= WCTL_EXEC_OUT_MAX || out_len > WCTL_EXEC_OUT_STREAM_MAX)
+        return WCTL_E_BADARG;
+    while (got < out_len) {
+        uint32_t remain = (uint32_t)out_len - (uint32_t)got;
+        uint16_t req = (remain > WCTL_EXEC_READ_MAX)
+                           ? WCTL_EXEC_READ_MAX
+                           : (uint16_t)remain;
+        uint16_t chunk;
+
+        wctl_wr16(pl, got);
+        wctl_wr16(pl + 2, req);
+        rc = wctl_expect(c, WCTL_BR_EXEC_READ, pl, 4u,
+                         WCTL_BR_RSP(WCTL_BR_EXEC_READ), pl, &n);
+        if (rc != WCTL_OK)
+            return rc;
+        if (n < 2u || wctl_rd16(pl) != got)
+            return WCTL_E_BADRESP;
+        chunk = (uint16_t)(n - 2u);
+        if (chunk == 0u || chunk > req)
+            return WCTL_E_BADRESP;
+        if (sink != NULL && sink(sink_ctx, got, &pl[2], chunk) != 0)
+            return WCTL_E_IO;
+        got = (uint16_t)(got + chunk);
+    }
+    return WCTL_OK;
+}
+
+/* Buffer-backed wrapper: `out` must hold out_len bytes when non-NULL. */
 static inline int wpuctl_exec_stream_from(wpuctl_t *c, uint32_t id,
                                           uint32_t in_len, uint16_t out_len,
                                           wctl_chunk_src src, void *ctx,
@@ -788,11 +843,12 @@ static inline int wpuctl_exec_stream_from(wpuctl_t *c, uint32_t id,
                                           uint16_t *out_got)
 {
     uint8_t *pl = wctl_scratch;
-    uint16_t n = 0u, got, i;
+    uint16_t n = 0u, i;
     uint32_t off = 0u;
     int rc;
 
-    if (src == NULL || in_len > WCTL_EXEC_STREAM_MAX)
+    if (src == NULL || in_len > WCTL_EXEC_STREAM_MAX ||
+        out_len > WCTL_EXEC_OUT_STREAM_MAX)
         return WCTL_E_BADARG;
     wctl_wr32(pl, id);
     wctl_wr16(pl + 4, (uint16_t)in_len);
@@ -820,15 +876,56 @@ static inline int wpuctl_exec_stream_from(wpuctl_t *c, uint32_t id,
         return rc;
     if (n < 4u)
         return WCTL_E_BADRESP;
-    got = (uint16_t)(n - 4u);
     if (result_out)
         *result_out = wctl_rd32(pl);
-    if (out_got)
-        *out_got = got;
-    if (out != NULL) {
-        for (i = 0u; i < got; i++)
-            out[i] = pl[4u + i];
+    if (out_len <= WCTL_EXEC_OUT_MAX) {
+        /* Legacy inline response: result + out_len bytes. */
+        if (n != (uint16_t)(4u + out_len))
+            return WCTL_E_BADRESP;
+        if (out != NULL) {
+            for (i = 0u; i < out_len; i++)
+                out[i] = pl[4u + i];
+        }
+        if (out_got)
+            *out_got = out_len;
+        return WCTL_OK;
     }
+    /* Large output: EXEC_END returned result + out_len and the output is
+     * staged; the caller drains it with wpuctl_exec_read_out(). */
+    if (n != 6u || wctl_rd16(pl + 4) != out_len)
+        return WCTL_E_BADRESP;
+    if (out_got)
+        *out_got = 0u;
+    return WCTL_OK;
+}
+
+static inline int wpuctl_exec_stream_sink(wpuctl_t *c, uint32_t id,
+                                          uint32_t in_len, uint16_t out_len,
+                                          wctl_chunk_src src, void *ctx,
+                                          uint32_t *result_out,
+                                          wctl_out_sink sink, void *sink_ctx,
+                                          uint16_t *out_got)
+{
+    uint8_t buf[WCTL_EXEC_OUT_MAX];
+    uint16_t got = 0u;
+    int rc;
+
+    rc = wpuctl_exec_stream_from(c, id, in_len, out_len, src, ctx, result_out,
+                                 out_len <= WCTL_EXEC_OUT_MAX ? buf : NULL,
+                                 &got);
+    if (rc != WCTL_OK)
+        return rc;
+    if (out_len <= WCTL_EXEC_OUT_MAX) {
+        if (sink != NULL && out_len != 0u &&
+            sink(sink_ctx, 0u, buf, out_len) != 0)
+            return WCTL_E_IO;
+    } else {
+        rc = wpuctl_exec_read_out(c, out_len, sink, sink_ctx);
+        if (rc != WCTL_OK)
+            return rc;
+    }
+    if (out_got)
+        *out_got = out_len;
     return WCTL_OK;
 }
 

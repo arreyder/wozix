@@ -1117,6 +1117,98 @@ static void scenario_multi_modules(void)
 }
 
 /* --- streaming EXEC staging (A2-1598) ------------------------------------- */
+typedef struct {
+    uint8_t *buf;
+    uint16_t cap;
+    uint16_t got;
+} sink_t;
+
+static int sink_collect(void *ctx, uint16_t off, const uint8_t *src,
+                        uint16_t n)
+{
+    sink_t *s = (sink_t *)ctx;
+
+    if ((uint32_t)off + (uint32_t)n > s->cap)
+        return -1;
+    memcpy(s->buf + off, src, n);
+    s->got = (uint16_t)(off + n);
+    return 0;
+}
+
+/* A2-1602: staged output (EXEC_READ) — identity over the length-aware
+ * module at every size, then a genuine RLE transform against the host
+ * reference compressor, plus the out_len bounds rejections. */
+static void scenario_stream_out(void)
+{
+    static uint8_t in[WCTL_EXEC_STREAM_MAX];
+    static uint8_t ref[4096];
+    static uint8_t got_buf[WCTL_EXEC_STREAM_MAX];
+    static const uint16_t outs[] = {252u, 253u, 512u, 1024u, 4096u};
+    static const uint16_t raws[] = {1024u, 3072u};
+    sink_t sink;
+    uint32_t result = 0u;
+    uint16_t got = 0u, ref_n, i;
+    size_t k;
+
+    /* 1. identity output: EXEC_END inline <=252, EXEC_READ above */
+    setup(1);
+    CHECK(wpuctl_load(&client, mod_lsum, len_lsum) == WCTL_OK);
+    for (k = 0u; k < sizeof(outs) / sizeof(outs[0]); k++) {
+        uint16_t out_len = outs[k];
+
+        for (i = 0u; i < out_len; i++)
+            in[i] = (uint8_t)(i * 7u + 1u);
+        sink.buf = got_buf;
+        sink.cap = (uint16_t)sizeof got_buf;
+        sink.got = 0u;
+        result = 0u;
+        got = 0u;
+        CHECK(wpuctl_exec_stream_sink(&client, WL_LSUM_ID, out_len, out_len,
+                                      wctl_mem_src, in, &result, sink_collect,
+                                      &sink, &got) == WCTL_OK);
+        CHECK(got == out_len && sink.got == out_len &&
+              memcmp(got_buf, in, out_len) == 0);
+    }
+
+    /* 2. genuine transform: host-compressed RLE -> module decompress */
+    setup(1);
+    CHECK(wpuctl_load(&client, wl_dec, wl_dec_n) == WCTL_OK);
+    for (k = 0u; k < sizeof(raws) / sizeof(raws[0]); k++) {
+        uint16_t raw = raws[k];
+
+        for (i = 0u; i < raw; i++)
+            ref[i] = (uint8_t)(i / 16u); /* 16-byte runs */
+        ref_n = wl_ref_compress(ref, raw, in + 4u);
+        CHECK(ref_n != 0u && ref_n <= 928u);
+        wctl_wr32(in, ref_n);
+        sink.buf = got_buf;
+        sink.cap = (uint16_t)sizeof got_buf;
+        sink.got = 0u;
+        result = 0u;
+        got = 0u;
+        CHECK(wpuctl_exec_stream_sink(&client, WL_DEC_ID,
+                                      (uint32_t)(4u + ref_n), raw,
+                                      wctl_mem_src, in, &result, sink_collect,
+                                      &sink, &got) == WCTL_OK);
+        CHECK(result == raw && got == raw && sink.got == raw &&
+              memcmp(got_buf, ref, raw) == 0);
+    }
+
+    /* 3. bounds: client-side ceiling and the bridge mem_ceiling gate */
+    CHECK(wpuctl_exec_stream_sink(&client, WL_DEC_ID, 4u,
+                                  (uint16_t)(WCTL_EXEC_OUT_STREAM_MAX + 1u),
+                                  wctl_mem_src, in, &result, sink_collect,
+                                  &sink, &got) == WCTL_E_BADARG);
+    setup(1);
+    CHECK(wpuctl_load(&client, wl_adler, wl_adler_n) == WCTL_OK);
+    /* wl_adler mem_ceiling is 2048: out_len 2049 must be rejected */
+    CHECK(wpuctl_exec_stream_sink(&client, WL_ADLER_ID, 4u, 2049u,
+                                  wctl_mem_src, in, &result, sink_collect,
+                                  &sink, &got) == WCTL_E_REJECTED);
+    /* the device stays healthy after the rejected stream */
+    CHECK(wpuctl_ping(&client) == WCTL_OK);
+}
+
 static void scenario_stream_exec(void)
 {
     static uint8_t in[WCTL_EXEC_STREAM_MAX];
@@ -1219,6 +1311,7 @@ int main(int argc, char **argv)
     scenario_list();
     scenario_multi_modules();
     scenario_stream_exec();
+    scenario_stream_out();
     scenario_builtin();
     scenario_bench_xor();
     scenario_file_module();

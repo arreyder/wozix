@@ -11,13 +11,6 @@
 
 #include "wpu_rp2350_bridge.h"
 
-#define BR_MASK \
-    ((1ull << WPU_BR_T_LOAD_BEGIN) | (1ull << WPU_BR_T_LOAD_CHUNK) |    \
-     (1ull << WPU_BR_T_LOAD_END) | (1ull << WPU_BR_T_EXEC) |            \
-     (1ull << WPU_BR_T_EXEC_BEGIN) | (1ull << WPU_BR_T_EXEC_CHUNK) |    \
-     (1ull << WPU_BR_T_EXEC_END) | (1ull << WPU_BR_T_UNLOAD) |          \
-     (1ull << WPU_BR_T_RESET_ALL) | (1ull << WPU_BR_T_LIST_MODULES))
-
 static void reply_err(wpu_proto_t *p, wpu_ring_t *tx, uint8_t type,
                       uint8_t seq, uint8_t status, uint8_t subcode)
 {
@@ -89,7 +82,8 @@ static int on_exec_begin(wpu_bridge_t *b, wpu_proto_t *p, wpu_ring_t *tx,
     s = &b->slots[idx];
     in_len = wpu_rd16(pl + 4);
     out_len = wpu_rd16(pl + 6);
-    if (in_len > WPU_BRIDGE_EXEC_MAX || out_len > WPU_BRIDGE_EXEC_OUT_MAX) {
+    if (in_len > WPU_BRIDGE_EXEC_MAX ||
+        out_len > WPU_BRIDGE_EXEC_OUT_STREAM_MAX) {
         return exec_err(b, p, tx, WPU_BR_T_EXEC_BEGIN, seq, WPU_BST_OVERFLOW,
                         WPU_OK);
     }
@@ -102,12 +96,16 @@ static int on_exec_begin(wpu_bridge_t *b, wpu_proto_t *p, wpu_ring_t *tx,
         return exec_err(b, p, tx, WPU_BR_T_EXEC_BEGIN, seq, WPU_BST_FUEL,
                         WPU_ERR_FUEL);
     }
-    if ((size_t)hdr.mem_ceiling > b->mem_cap || in_len > hdr.mem_ceiling) {
+    if ((size_t)hdr.mem_ceiling > b->mem_cap || in_len > hdr.mem_ceiling ||
+        out_len > hdr.mem_ceiling) {
         return exec_err(b, p, tx, WPU_BR_T_EXEC_BEGIN, seq, WPU_BST_OVERFLOW,
                         WPU_OK);
     }
-    /* Deterministic arena for the staged run; chunks fill [0, in_len). */
+    /* Deterministic arena for the staged run; chunks fill [0, in_len).
+     * A fresh BEGIN discards any output still awaiting EXEC_READ. */
     memset(b->mem, 0, hdr.mem_ceiling);
+    b->exec_out_staged = 0u;
+    b->exec_out_got = 0u;
     b->exec_staging = 1u;
     b->exec_id = wpu_rd32(pl);
     b->exec_in_len = in_len;
@@ -195,23 +193,86 @@ static int on_exec_end(wpu_bridge_t *b, wpu_proto_t *p, wpu_ring_t *tx,
     {
         uint8_t out[WPU_PAYLOAD_MAX];
         uint16_t out_len = b->exec_out_len;
+        uint16_t rsp_len;
 
         wpu_wr32(out, result);
-        if (out_len != 0u) {
-            memcpy(out + 4, b->mem, out_len);
+        if (out_len <= WPU_BRIDGE_EXEC_OUT_MAX) {
+            if (out_len != 0u) {
+                memcpy(out + 4, b->mem, out_len);
+            }
+            rsp_len = (uint16_t)(4u + out_len);
+        } else {
+            /* Large output: result + out_len, then EXEC_READ drains the
+             * staged bytes from offset 0. */
+            wpu_wr16(out + 4, out_len);
+            rsp_len = 6u;
         }
         if (!wpu_proto_send(p, tx, WPU_BR_RSP(WPU_BR_T_EXEC_END), seq,
-                            WPU_BST_OK, out, (uint16_t)(4u + out_len))) {
+                            WPU_BST_OK, out, rsp_len)) {
             b->execs_failed++;
             clear_exec(b);
             return 1;
+        }
+        if (out_len > WPU_BRIDGE_EXEC_OUT_MAX) {
+            b->exec_staging = 0u;
+            b->exec_got = 0u;
+            b->exec_out_staged = 1u;
+            b->exec_out_got = 0u;
+        } else {
+            clear_exec(b);
         }
     }
     b->execs_ok++;
     if (b->slots[idx].exec_count < 0xFFFFu) {
         b->slots[idx].exec_count++;
     }
-    clear_exec(b);
+    return 1;
+}
+
+/* EXEC_READ: drain staged output in strictly increasing offset order.
+ * A rejected read (bad offset/length) leaves the staged output intact so
+ * the caller can retry; a completed drain clears the exec state. */
+static int on_exec_read(wpu_bridge_t *b, wpu_proto_t *p, wpu_ring_t *tx,
+                        uint8_t seq, const uint8_t *pl, uint16_t len)
+{
+    uint8_t out[2u + WPU_BRIDGE_EXEC_READ_MAX];
+    uint16_t off, req, n;
+
+    if (len != 4u) {
+        reply_err(p, tx, WPU_BR_T_EXEC_READ, seq, WPU_BST_BAD_PAYLOAD,
+                  WPU_OK);
+        return 1;
+    }
+    if (!b->exec_out_staged) {
+        reply_err(p, tx, WPU_BR_T_EXEC_READ, seq, WPU_BST_BAD_STATE, WPU_OK);
+        return 1;
+    }
+    off = wpu_rd16(pl);
+    req = wpu_rd16(pl + 2);
+    if (req == 0u || req > WPU_BRIDGE_EXEC_READ_MAX) {
+        reply_err(p, tx, WPU_BR_T_EXEC_READ, seq, WPU_BST_BAD_PAYLOAD,
+                  WPU_OK);
+        return 1;
+    }
+    if ((uint32_t)off != b->exec_out_got || off >= b->exec_out_len) {
+        reply_err(p, tx, WPU_BR_T_EXEC_READ, seq, WPU_BST_BAD_OFFSET, WPU_OK);
+        return 1;
+    }
+    n = (uint16_t)(b->exec_out_len - off);
+    if (n > req) {
+        n = req;
+    }
+    wpu_wr16(out, off);
+    memcpy(out + 2, b->mem + off, n);
+    if (!wpu_proto_send(p, tx, WPU_BR_RSP(WPU_BR_T_EXEC_READ), seq,
+                        WPU_BST_OK, out, (uint16_t)(2u + n))) {
+        clear_exec(b);
+        return 1;
+    }
+    b->exec_out_got = (uint16_t)(off + n);
+    if (b->exec_out_got == b->exec_out_len) {
+        clear_exec(b);
+    }
     return 1;
 }
 
@@ -233,7 +294,9 @@ static void abort_load(wpu_bridge_t *b)
 static void clear_exec(wpu_bridge_t *b)
 {
     b->exec_staging = 0u;
+    b->exec_out_staged = 0u;
     b->exec_out_len = 0u;
+    b->exec_out_got = 0u;
     b->exec_id = 0u;
     b->exec_in_len = 0u;
     b->exec_got = 0u;
@@ -257,7 +320,7 @@ int wpu_bridge_attach(wpu_bridge_t *b, wpu_proto_t *p)
     if (b == NULL || p == NULL)
         return -1;
     p->hook_ctx = b;
-    p->hook_mask = BR_MASK;
+    p->hook_mask = WPU_BR_HOOK_MASK;
     p->hook = bridge_hook;
     return 0;
 }
@@ -434,6 +497,10 @@ static int on_exec(wpu_bridge_t *b, wpu_proto_t *p, wpu_ring_t *tx,
         reply_err(p, tx, WPU_BR_T_EXEC, seq, WPU_BST_BAD_PAYLOAD, WPU_OK);
         return 1;
     }
+    /* A single-frame EXEC reuses the arena: drop any staged output. */
+    if (b->exec_out_staged) {
+        clear_exec(b);
+    }
     idx = find_slot(b, wpu_rd32(pl));
     if (idx < 0) {
         reply_err(p, tx, WPU_BR_T_EXEC, seq, WPU_BST_NO_MODULE, WPU_OK);
@@ -562,6 +629,10 @@ static int on_unload(wpu_bridge_t *b, wpu_proto_t *p, wpu_ring_t *tx,
         return exec_err(b, p, tx, WPU_BR_T_UNLOAD, seq, WPU_BST_BAD_STATE,
                         WPU_OK);
     }
+    /* UNLOAD invalidates any output still awaiting EXEC_READ. */
+    if (b->exec_out_staged) {
+        clear_exec(b);
+    }
     idx = find_slot(b, wpu_rd32(pl));
     if (idx < 0) {
         /* Also allow cancelling the in-flight load of this id. */
@@ -600,6 +671,8 @@ static int bridge_hook(void *ctx, wpu_proto_t *p, wpu_ring_t *tx, uint8_t type,
         return on_exec_chunk(b, p, tx, seq, payload, len);
     case WPU_BR_T_EXEC_END:
         return on_exec_end(b, p, tx, seq, payload, len);
+    case WPU_BR_T_EXEC_READ:
+        return on_exec_read(b, p, tx, seq, payload, len);
     case WPU_BR_T_UNLOAD:
         return on_unload(b, p, tx, seq, payload, len);
     case WPU_BR_T_LIST_MODULES:

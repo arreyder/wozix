@@ -59,6 +59,22 @@ static int file_src_read(void *ctx, uint16_t off, uint8_t *dst, uint16_t n)
     return 0;
 }
 
+typedef struct {
+    FILE *f;
+} file_sink_t;
+
+static int file_sink_write(void *ctx, uint16_t off, const uint8_t *src,
+                           uint16_t n)
+{
+    file_sink_t *fs = (file_sink_t *)ctx;
+    uint16_t i;
+
+    (void)off; /* strictly increasing, sequential */
+    for (i = 0u; i < n; i++)
+        (void)fputc(src[i], fs->f);
+    return 0;
+}
+
 static int file_size(const char *path, uint32_t *out)
 {
     struct stat st;
@@ -223,8 +239,8 @@ static void usage(void)
     puts("  load <mod.wpu>     load a wpu_mod_v1 module file (or load -f <path>)");
     puts("  run <mod.wpu> [in] load, exec once with --hex/-f input, unload");
     puts("  load --builtin S   load built-in module S (sum)");
-    puts("  exec <id> [in]     run module id (hex, --hex HEX, -f FILE,");
-    puts("                     --file FILE streamed up to 4096 B)");
+    puts("  exec <id> [in]     run module id (hex, --hex HEX, --file FILE,");
+    puts("                     --out FILE up to 4096 B)");
     puts("  selftest           load built-in sum, exec known input, unload");
     puts("  bench [opts]       loop built-in exec N times, verify each result");
     puts("    --builtin NAME   sum (default) or xor");
@@ -699,6 +715,14 @@ int main(int argc, char **argv)
                 }
                 path = argv[i + 1];
             }
+            {
+                uint32_t sz;
+                if (file_size(path, &sz) == 0 && sz > WCTL_MOD_MAX) {
+                    fprintf(stderr,
+                            "wpuctl: cannot read %s (too large)\n", path);
+                    return 1;
+                }
+            }
             rc = streamed_load(&client, path, &mid, &n);
         }
         if (report_rc("load", &client, rc) != 0)
@@ -712,16 +736,28 @@ int main(int argc, char **argv)
         uint16_t in_len = 0u, got = 0u, k;
         uint8_t *src = in_buf;
         file_src_t fs;
+        file_sink_t os;
+        const char *out_path = NULL;
         int use_file = 0;
         int rc;
         fs.f = NULL;
         fs.pre_len = 0;
+        os.f = NULL;
         if (i >= argc || parse_id(argv[i], &id) != 0) {
             fprintf(stderr, "wpuctl: exec takes a module id\n");
             return 2;
         }
         i++;
         while (i < argc) {
+            if (strcmp(argv[i], "--out") == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "wpuctl: --out takes a file path\n");
+                    return 2;
+                }
+                out_path = argv[i + 1];
+                i += 2;
+                continue; /* an option, not the input source */
+            }
             if (strcmp(argv[i], "--file") == 0) {
                 uint32_t sz;
                 if (i + 1 >= argc) {
@@ -755,20 +791,6 @@ int main(int argc, char **argv)
                     in_len = (uint16_t)sz;
                 }
                 i += 2;
-            } else if (strcmp(argv[i], "-f") == 0) {
-                int frc;
-                if (i + 1 >= argc) {
-                    fprintf(stderr, "wpuctl: -f takes a file path\n");
-                    return 2;
-                }
-                frc = wpuctl_read_input_file(argv[i + 1], in_buf,
-                                             (uint16_t)sizeof in_buf, &in_len);
-                if (frc != 0) {
-                    fprintf(stderr, "wpuctl: cannot read exec input %s%s\n",
-                            argv[i + 1], frc == -2 ? " (too large)" : "");
-                    return 1;
-                }
-                i += 2;
             } else if (strcmp(argv[i], "--hex") == 0) {
                 if (i + 1 >= argc ||
                     wpuctl_hex_decode(argv[i + 1], in_buf,
@@ -780,7 +802,8 @@ int main(int argc, char **argv)
             } else {
                 if (wpuctl_hex_decode(argv[i], in_buf,
                                       (uint16_t)sizeof in_buf, &in_len) != 0) {
-                    fprintf(stderr, "wpuctl: hex args must be even-length hex\n");
+                    fprintf(stderr,
+                            "wpuctl: hex args must be even-length hex\n");
                     return 2;
                 }
                 i++;
@@ -792,16 +815,43 @@ int main(int argc, char **argv)
             return 2;
         }
         {
-            uint16_t out_len = (in_len > WCTL_EXEC_OUT_MAX)
-                                   ? (uint16_t)WCTL_EXEC_OUT_MAX
-                                   : in_len;
-            if (use_file)
-                rc = wpuctl_exec_stream_from(&client, id, (uint32_t)in_len,
-                                             out_len, file_src_read, &fs,
-                                             &result, out_buf, &got);
-            else
-                rc = wpuctl_exec_stream(&client, id, src, (uint32_t)in_len,
-                                        out_len, &result, out_buf, &got);
+            /* --out writes out_len = in_len bytes (a staged round-trip):
+             * <=252 from the inline EXEC_END response, larger outputs
+             * drained with EXEC_READ as chunks arrive. */
+            uint16_t out_len =
+                (out_path != NULL)
+                    ? in_len
+                    : ((in_len > WCTL_EXEC_OUT_MAX) ? (uint16_t)WCTL_EXEC_OUT_MAX
+                                                    : in_len);
+            if (out_path != NULL) {
+                os.f = fopen(out_path, "wb");
+                if (os.f == NULL)
+                    rc = WCTL_E_IO;
+            }
+            if (out_path == NULL || os.f != NULL) {
+                if (use_file || out_path != NULL) {
+                    rc = wpuctl_exec_stream_from(
+                        &client, id, (uint32_t)in_len, out_len,
+                        use_file ? file_src_read : wctl_mem_src,
+                        use_file ? (void *)&fs : (void *)in_buf, &result,
+                        out_buf, &got);
+                } else {
+                    rc = wpuctl_exec_stream(&client, id, src,
+                                            (uint32_t)in_len, out_len,
+                                            &result, out_buf, &got);
+                }
+                if (rc == WCTL_OK && out_path != NULL) {
+                    if (out_len > WCTL_EXEC_OUT_MAX) {
+                        rc = wpuctl_exec_read_out(&client, out_len,
+                                                  file_sink_write, &os);
+                    } else if (got != 0u) {
+                        for (k = 0u; k < got; k++)
+                            (void)fputc(out_buf[k], os.f);
+                    }
+                }
+            }
+            if (os.f != NULL)
+                (void)fclose(os.f);
             if (use_file)
                 (void)fclose(fs.f);
         }
@@ -809,7 +859,7 @@ int main(int argc, char **argv)
             return 1;
         printf("result %lu (0x%08lx)\n", (unsigned long)result,
                (unsigned long)result);
-        if (got != 0u) {
+        if (out_path == NULL && got != 0u) {
             fputs("out ", stdout);
             for (k = 0; k < got; k++)
                 printf("%02x", (unsigned)out_buf[k]);
@@ -817,6 +867,7 @@ int main(int argc, char **argv)
         }
         return 0;
     }
+
     if (strcmp(cmd, "run") == 0) {
         uint16_t n = 0u, in_len = 0u, got = 0u, k;
         uint32_t mid, result = 0u;

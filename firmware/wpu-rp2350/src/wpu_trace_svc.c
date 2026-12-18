@@ -17,10 +17,6 @@
 
 #include <string.h>
 
-#define TRACE_HOOK_MASK                                              \
-    ((1ull << WPU_TR_T_ARM) | (1ull << WPU_TR_T_STATUS) |            \
-     (1ull << WPU_TR_T_DRAIN) | (1ull << WPU_TR_T_RESET))
-
 /* --- Filter descriptor wire codec -------------------------------------- */
 
 void wpu_trace_arm_encode(const a2f_filter_t *f, uint8_t out[WPU_TR_ARM_LEN])
@@ -329,7 +325,7 @@ int wpu_trace_svc_attach(wpu_trace_svc_t *svc, wpu_proto_t *p)
         return -1;
     }
     p->hook_ctx = svc;
-    p->hook_mask = TRACE_HOOK_MASK;
+    p->hook_mask = WPU_TRACE_HOOK_MASK;
     p->hook = wpu_trace_svc_hook;
     return 0;
 }

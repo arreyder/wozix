@@ -251,8 +251,29 @@ static int read_file(const char *path, uint8_t *buf, size_t cap, size_t *len);
 static void stream_session(const char *bin, const char *sum,
                            const char *crc, const char *p512,
                            const char *p1024, const char *p4096,
-                           const char *pbig)
+                           const char *pbig, const char *rle_dec,
+                           const char *rle_comp, const char *adler,
+                           const char *outdir)
 {
+    char out4096[512], out252[512], out253[512], out_bad[512], rle_out[512];
+    char p252[512], p253[512];
+    uint8_t tmp[512];
+    size_t tlen = 0u;
+
+    snprintf(out4096, sizeof out4096, "%s/out4096.bin", outdir);
+    snprintf(out252, sizeof out252, "%s/out252.bin", outdir);
+    snprintf(out253, sizeof out253, "%s/out253.bin", outdir);
+    snprintf(out_bad, sizeof out_bad, "%s/out_bad.bin", outdir);
+    snprintf(rle_out, sizeof rle_out, "%s/rle_out.bin", outdir);
+    /* Boundary inputs: --out uses out_len = in_len, so 252/253 B inputs
+     * exercise the inline/staged split. */
+    snprintf(p252, sizeof p252, "%s/p252.bin", outdir);
+    snprintf(p253, sizeof p253, "%s/p253.bin", outdir);
+    if (read_file(p512, tmp, sizeof tmp, &tlen) == 0 && tlen >= 253u) {
+        (void)write_file(p252, tmp, 252u);
+        (void)write_file(p253, tmp, 253u);
+    }
+
     {
         char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
                      (char *)"load", (char *)sum, NULL};
@@ -307,6 +328,66 @@ static void stream_session(const char *bin, const char *sum,
                      (char *)"exec", (char *)"0xA250", (char *)"--file",
                      (char *)pbig, NULL};
         serve_guest(bin, a, 1);
+    }
+
+    /* A2-1602: staged output over the real CLI.  The length-aware sum
+     * leaves the staged input in place, so --out is byte-identical to the
+     * input; 252 stays inline, 253/4096 drain via EXEC_READ. */
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"exec", (char *)"0xA250", (char *)"--out",
+                     out252, (char *)"--file", p252, NULL};
+        serve_guest(bin, a, 0);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"exec", (char *)"0xA250", (char *)"--out",
+                     out253, (char *)"--file", p253, NULL};
+        serve_guest(bin, a, 0);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"exec", (char *)"0xA250", (char *)"--out",
+                     out4096, (char *)"--file", (char *)p4096, NULL};
+        serve_guest(bin, a, 0);
+    }
+
+    /* Bridge-side rejection through the CLI: adler32's mem_ceiling is
+     * 2048, so a 4096 B staged run must fail and write nothing. */
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"load", (char *)adler, NULL};
+        serve_guest(bin, a, 0);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"exec", (char *)"0xA260", (char *)"--out",
+                     out_bad, (char *)"--file", (char *)p4096, NULL};
+        serve_guest(bin, a, 1);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"unload", (char *)"0xA260", NULL};
+        serve_guest(bin, a, 0);
+    }
+
+    /* Genuine transform: host-compressed RLE (padded to the raw length)
+     * -> module decompress, byte-for-byte against the host reference. */
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"load", (char *)rle_dec, NULL};
+        serve_guest(bin, a, 0);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"exec", (char *)"0xA262", (char *)"--out",
+                     rle_out, (char *)"--file", (char *)rle_comp, NULL};
+        serve_guest(bin, a, 0);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"unload", (char *)"0xA262", NULL};
+        serve_guest(bin, a, 0);
     }
 }
 
@@ -487,15 +568,6 @@ static void packed_session(const char *bin, const char *wmod,
  * wpu_bridge_attach() and re-dispatched by a composite hook that sends
  * trace types to the trace service and module types to the bridge. */
 
-#define BR_HOOK_MASK                                                        \
-    ((1ull << WPU_BR_T_LOAD_BEGIN) | (1ull << WPU_BR_T_LOAD_CHUNK) |        \
-     (1ull << WPU_BR_T_LOAD_END) | (1ull << WPU_BR_T_EXEC) |                \
-     (1ull << WPU_BR_T_EXEC_BEGIN) | (1ull << WPU_BR_T_EXEC_CHUNK) |        \
-     (1ull << WPU_BR_T_EXEC_END) | (1ull << WPU_BR_T_UNLOAD) |              \
-     (1ull << WPU_BR_T_RESET_ALL) | (1ull << WPU_BR_T_LIST_MODULES))
-#define TRACE_HOOK_MASK                                                     \
-    ((1ull << WPU_TR_T_ARM) | (1ull << WPU_TR_T_STATUS) |                   \
-     (1ull << WPU_TR_T_DRAIN) | (1ull << WPU_TR_T_RESET))
 
 typedef struct {
     wpu_proto_hook_fn bridge_hook;
@@ -538,7 +610,7 @@ static void device_init_combined(void)
     g_combined.bridge_ctx = g_proto.hook_ctx;
     g_proto.hook = combined_hook;
     g_proto.hook_ctx = &g_combined;
-    g_proto.hook_mask = BR_HOOK_MASK | TRACE_HOOK_MASK;
+    g_proto.hook_mask = WPU_BR_HOOK_MASK | WPU_TRACE_HOOK_MASK;
 }
 
 /* One combined session: arm -> module load (WSP_SVC_MOD) -> real 65C02
@@ -649,7 +721,8 @@ int main(int argc, char **argv)
                 "usage: host_trace_device <wpuctl-binary> <outdir>"
                 " [sum.wmod xor.wmod crc32.wmod bad-magic.wmod"
                 " bad-crc.wmod bad-trunc.wmod big.wmod"
-                " p512.bin p1024.bin p4096.bin pbig.bin]\n");
+                " p512.bin p1024.bin p4096.bin pbig.bin"
+                " rle_decompress.wpu rle_comp.bin adler32.wpu]\n");
         return 2;
     }
     bin = argv[1];
@@ -791,11 +864,11 @@ int main(int argc, char **argv)
         }
     }
 
-    /* 8. `exec --file` streaming (A2-1598). */
-    if (argc >= 14) {
+    /* 8. `exec --file` streaming (A2-1598) + `--out` (A2-1602). */
+    if (argc >= 17) {
         device_init_combined();
         stream_session(bin, argv[3], argv[5], argv[10], argv[11], argv[12],
-                       argv[13]);
+                       argv[13], argv[14], argv[15], argv[16], outdir);
     }
 
     printf("host_trace_device: %d checks, %d failures\n", checks, failures);

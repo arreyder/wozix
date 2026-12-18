@@ -256,7 +256,7 @@ random-type and random-payload frames, post-CRC mutations, and
 truncated frames) asserting a PING/PONG recovery after every
 iteration and a clean valid load+exec at the end.
 
-## Multi-frame `EXEC` staging (A2-1598)
+## Multi-frame `EXEC` staging (A2-1598/1602)
 
 A single WSP frame carries at most 256 payload bytes, so the legacy
 `EXEC` (0x23) input stays capped at 248 B. Full disk blocks and 4 KiB
@@ -265,13 +265,14 @@ backward compatible:
 
 | request | response | payload |
 |---|---|---|
-| `EXEC_BEGIN` `0x27` | `0xA7` | `module_id u32`, `in_len u16` (1..4096), `out_len u16` |
+| `EXEC_BEGIN` `0x27` | `0xA7` | `module_id u32`, `in_len u16` (1..4096), `out_len u16` (0..4096) |
 | `EXEC_CHUNK` `0x28` | `0xA8` | `offset u16`, `data[1..250]` |
-| `EXEC_END` `0x29` | `0xA9` | empty; returns `result u32` + `out_len` bytes from offset 0 |
+| `EXEC_END` `0x29` | `0xA9` | empty; `out_len <= 252`: `result u32` + `out_len` bytes; larger: `result u32` + `out_len u16` (output staged) |
+| `EXEC_READ` `0x2A` | `0xAA` | `offset u16`, `req_len u16` (1..248) -> `offset u16` echo + data |
 
 Rules: `EXEC_BEGIN` requires no load or other exec staging in flight,
-requires the module to be loaded, `in_len <= 4096`, `in_len <= the
-module's mem_ceiling` and `out_len <= 252`; it zeroes the arena window and
+requires the module to be loaded, `in_len <= 4096`, `out_len <= 4096`,
+and both `<= the module's mem_ceiling`; it zeroes the arena window and
 starts staging (nothing executes). Chunks must arrive in strictly
 increasing offset order (`offset == bytes staged so far`) and may not run
 past `in_len`. `EXEC_END` requires exactly `in_len` bytes staged, then
@@ -283,6 +284,27 @@ early end, `no-module` for an unknown id, `vm-fault`/`fuel` with the
 runtime subcode); a fresh `EXEC_BEGIN` always recovers, and `RESET_ALL`
 aborts staging.
 
+Output staging (A2-1602) is symmetric: when `out_len > 252` the
+`EXEC_END` response carries `result u32` + `out_len u16` and the arena
+window stays readable through `EXEC_READ`, which must be drained in
+strictly increasing offset order (`offset == bytes read so far`) with
+`1 <= req_len <= 248`; the response echoes the offset so the caller can
+detect drift, and the read that reaches `out_len` clears the exec state.
+A rejected read (`bad-offset` for a wrong offset or an offset at/past
+`out_len`, `bad-payload` for `req_len` 0 or >248) leaves the staged
+output intact so the caller can retry. Pending output is invalidated by a
+new `EXEC_BEGIN` (which re-zeroes the arena), a single-frame `EXEC`, any
+`UNLOAD`, and `RESET_ALL`; `EXEC_READ` with nothing staged answers
+`bad-state`. `out_len <= 252` keeps the legacy inline response
+byte-for-byte, and the single-frame `EXEC 0x23` path is unchanged.
+`LOAD_BEGIN`/`LOAD_END` do not disturb pending output.
+
+The bridge opcode mask is now a single shared macro
+(`WPU_BR_HOOK_MASK` in `wpu_rp2350_bridge.h`), and the trace service
+exports `WPU_TRACE_HOOK_MASK` (`wpu_trace_svc.h`); composite hooks OR the
+two instead of copying the lists, so new opcodes cannot drift out of the
+proto header gate (the A2-1598 harness had a stale local copy).
+
 Length awareness: the new host call `WPU_HOST_INPUT_LEN` (6, capability
 `WPU_CAP_INPUT_LEN` bit 5) returns the staged input length, so a module
 can reduce/checksum exactly the payload it was given instead of a fixed
@@ -293,10 +315,17 @@ window. The `sum`/`xor`/`crc32` reference images now read it
 Guest side: `wpuctl exec --file <path>` streams 249..4096 B through the
 staging commands (<=248 B still uses one `EXEC` frame), rejects larger
 files with `(too large)` before any frame, and reads the file in bounded
-250-byte chunks. Module files and exec inputs are streamed the same way:
-`wpuctl` no longer holds a 4 KiB image buffer, which recovered the 65C02
-soft-stack budget (41,674 B image, `check-tool-stack.py` frame 170 with
-1,584 B of room).
+250-byte chunks. `wpuctl exec <id> --out <path> --file <path>` (the
+`--out` option precedes the input source) writes the staged output to a
+file with `out_len = in_len` (a staged round-trip): `out_len <= 252` is
+written straight from the inline `EXEC_END` response, larger outputs are
+drained with `EXEC_READ` (<=248 B per frame) and written as they arrive,
+so the guest holds no output buffer and the option costs ~1.5 KB of
+65C02 code. Oversized `wpuctl load` files again report `(too large)`
+before any wire traffic. Module files and exec inputs are streamed the
+same way: `wpuctl` no longer holds a 4 KiB image buffer, which recovered
+the 65C02 soft-stack budget (43,234 B image, `$BE00` margin 3,358 B,
+`check-tool-stack.py` frame 170 with 1,584 B of room).
 
 ## Wire/gas budget (`wpu-bench`, A2-1597/1598)
 

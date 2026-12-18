@@ -65,7 +65,7 @@ rm -rf "$dump"
 # A2-1598 payload files for `wpuctl exec --file`: 512/1024/4096 B plus an
 # over-limit file; expected sums/crc32 are computed independently here.
 python3 -I -B - "$E2E" <<'PY'
-import os, sys, zlib
+import os, struct, sys, zlib
 d = sys.argv[1]
 def mk(name, n):
     data = bytes(((i * 13 + 5) & 0xFF) for i in range(n))
@@ -82,13 +82,38 @@ with open(os.path.join(d, "stream.expected"), "w") as f:
     f.write("sum1024=%d\n" % sum(p1024))
     f.write("sum4096=%d\n" % sum(p4096))
     f.write("crc1024=%d\n" % zlib.crc32(p1024))
+
+# A2-1602 RLE round-trip: 1024 B of 16-byte runs, compressed here with the
+# documented (count u8, byte u8) format and a u32 LE length prefix.
+raw = bytes(i // 16 for i in range(1024))
+pairs = bytearray()
+i = 0
+while i < len(raw):
+    b = raw[i]
+    run = 1
+    while i + run < len(raw) and run < 255 and raw[i + run] == b:
+        run += 1
+    pairs += bytes((run, b))
+    i += run
+with open(os.path.join(d, "rle_raw.bin"), "wb") as f:
+    f.write(raw)
+with open(os.path.join(d, "rle_comp.bin"), "wb") as f:
+    f.write(struct.pack("<I", len(pairs)))
+    f.write(bytes(pairs))
+    # pad to the raw length: `--out` declares out_len = in_len, and the
+    # decompressor reads only the prefix + pairs, so the tail is ignored.
+    f.write(b"\x00" * (len(raw) - 4 - len(pairs)))
+with open(os.path.join(d, "rle.expected"), "w") as f:
+    f.write("clen=%d\n" % len(pairs))
 PY
 
 if ! firmware/wpu-rp2350/build/host_trace_device build/wpuctl-host/wpuctl_host \
     "$E2E" "$E2E/sum.wmod" "$E2E/xor.wmod" "$E2E/crc32.wmod" \
     "$E2E/bad-magic.wmod" "$E2E/bad-crc.wmod" "$E2E/bad-trunc.wmod" \
     "$E2E/big.wmod" "$E2E/p512.bin" "$E2E/p1024.bin" "$E2E/p4096.bin" \
-    "$E2E/pbig.bin" >"$E2E/harness.log" 2>&1; then
+    "$E2E/pbig.bin" firmware/wpu-runtime/build/workloads/rle_decompress.wpu \
+    "$E2E/rle_comp.bin" firmware/wpu-runtime/build/workloads/adler32.wpu \
+    >"$E2E/harness.log" 2>&1; then
     cat "$E2E/harness.log"
     fail "host_trace_device exited nonzero"
 fi
@@ -150,7 +175,7 @@ grep -q 'slot 0 id 0x0000a250 code 16 ' "$E2E/harness.log" ||
 grep -q 'result 477' "$E2E/harness.log" || fail "packed exec result"
 grep -q 'wpuctl: load rejected: verify' "$E2E/harness.log" ||
     fail "corrupt .wmod rejection"
-grep -q 'load failed (-5)' "$E2E/harness.log" ||
+grep -q 'cannot read .*big.wmod (too large)' "$E2E/harness.log" ||
     fail "oversize .wmod rejection"
 
 echo "== multi-module coexistence + bad-.wmod matrix (A2-1597) =="
@@ -161,7 +186,7 @@ grep -q 'result 3421780262 (0xcbf43926)' "$E2E/harness.log" ||
     fail "crc32 result"
 [ "$(grep -c 'load rejected: verify' "$E2E/harness.log")" = 3 ] ||
     fail "expected 3 verifier rejections"
-[ "$(grep -c 'load failed (-5)' "$E2E/harness.log")" = 1 ] ||
+[ "$(grep -c 'big.wmod (too large)' "$E2E/harness.log")" = 1 ] ||
     fail "expected 1 oversize rejection"
 cmp "$E2E/multi.a2tr" "$E2E/multi.expected.a2tr"
 "$A2TRACE" verify "$E2E/multi.a2tr" >"$E2E/multi.verify"
@@ -180,6 +205,13 @@ grep -q "result $sum4096 " "$E2E/harness.log" || fail "exec --file 4096"
 grep -q "result $crc1024 " "$E2E/harness.log" || fail "exec --file crc32"
 grep -q 'cannot read exec input .*pbig.bin (too large)' "$E2E/harness.log" ||
     fail "exec --file >4096 rejection"
+
+echo "== exec --out staged output (A2-1602) =="
+cmp -n 252 "$E2E/p512.bin" "$E2E/out252.bin" || fail "out 252 inline"
+cmp -n 253 "$E2E/p512.bin" "$E2E/out253.bin" || fail "out 253 staged"
+cmp "$E2E/p4096.bin" "$E2E/out4096.bin" || fail "out 4096 staged"
+cmp "$E2E/rle_raw.bin" "$E2E/rle_out.bin" || fail "RLE round-trip output"
+[ ! -s "$E2E/out_bad.bin" ] || fail "mem_ceiling rejection must write nothing"
 cmp "$E2E/packed1.a2tr" "$E2E/packed1.expected.a2tr"
 cmp "$E2E/packed2.a2tr" "$E2E/packed2.expected.a2tr"
 cmp "$E2E/packed1.a2tr" "$E2E/packed2.a2tr"

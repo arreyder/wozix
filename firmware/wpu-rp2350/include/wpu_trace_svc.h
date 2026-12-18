@@ -42,6 +42,12 @@
 #define WPU_TR_T_DRAIN  0x32u /* TRACE_DRAIN_CHUNK: record-range -> data */
 #define WPU_TR_T_RESET  0x33u /* TRACE_RESET: clear + disarm -> ACK      */
 
+/* Single source of truth for the trace service's proto hook mask; the
+ * composite harness hook ORs this with WPU_BR_HOOK_MASK. */
+#define WPU_TRACE_HOOK_MASK                                                  \
+    ((1ull << WPU_TR_T_ARM) | (1ull << WPU_TR_T_STATUS) |                    \
+     (1ull << WPU_TR_T_DRAIN) | (1ull << WPU_TR_T_RESET))
+
 /* Responses set WPU_T_RSP_BIT on the request type, like the built-ins. */
 #define WPU_TR_RSP(t) ((uint8_t)(WPU_T_RSP_BIT | (t)))
 
