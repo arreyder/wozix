@@ -232,7 +232,7 @@ static void build_vectors(void)
 /* --- workload differential runners ---------------------------------------- */
 
 static void check_headers(const uint8_t *img, size_t len, uint32_t ceiling,
-                          uint32_t fuel)
+                          uint32_t fuel, uint32_t caps)
 {
     wpu_header_t hdr;
     const uint8_t *code = NULL;
@@ -240,7 +240,7 @@ static void check_headers(const uint8_t *img, size_t len, uint32_t ceiling,
     CHECK(hdr.mem_ceiling == ceiling);
     CHECK(hdr.stack_ceiling == 8u);
     CHECK(hdr.fuel_budget == fuel);
-    CHECK(hdr.caps == 0u);
+    CHECK(hdr.caps == caps);
     CHECK(hdr.import_count == 0u);
     CHECK(code != NULL);
 }
@@ -427,9 +427,9 @@ int main(int argc, char **argv)
     CHECK(wpu_verify(adler, alen) == WPU_OK);
     CHECK(wpu_verify(comp, clen) == WPU_OK);
     CHECK(wpu_verify(dec, dlen) == WPU_OK);
-    check_headers(adler, alen, 2048u, 100000u);
-    check_headers(comp, clen, 4096u, 200000u);
-    check_headers(dec, dlen, 4096u, 200000u);
+    check_headers(adler, alen, 2048u, 100000u, 0u);
+    check_headers(comp, clen, 4096u, 200000u, WPU_CAP_OUT_LEN);
+    check_headers(dec, dlen, 4096u, 200000u, WPU_CAP_OUT_LEN);
 
     build_vectors();
     diff_adler(adler, alen);

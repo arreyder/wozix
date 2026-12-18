@@ -253,9 +253,11 @@ static void stream_session(const char *bin, const char *sum,
                            const char *p1024, const char *p4096,
                            const char *pbig, const char *rle_dec,
                            const char *rle_comp, const char *adler,
+                           const char *rle_comp_mod, const char *raw1008,
                            const char *outdir)
 {
     char out4096[512], out252[512], out253[512], out_bad[512], rle_out[512];
+    char comp_out[512];
     char p252[512], p253[512];
     uint8_t tmp[512];
     size_t tlen = 0u;
@@ -265,6 +267,7 @@ static void stream_session(const char *bin, const char *sum,
     snprintf(out253, sizeof out253, "%s/out253.bin", outdir);
     snprintf(out_bad, sizeof out_bad, "%s/out_bad.bin", outdir);
     snprintf(rle_out, sizeof rle_out, "%s/rle_out.bin", outdir);
+    snprintf(comp_out, sizeof comp_out, "%s/comp_out.bin", outdir);
     /* Boundary inputs: --out uses out_len = in_len, so 252/253 B inputs
      * exercise the inline/staged split. */
     snprintf(p252, sizeof p252, "%s/p252.bin", outdir);
@@ -371,8 +374,25 @@ static void stream_session(const char *bin, const char *sum,
         serve_guest(bin, a, 0);
     }
 
-    /* Genuine transform: host-compressed RLE (padded to the raw length)
-     * -> module decompress, byte-for-byte against the host reference. */
+    /* A2-1607 unpadded variable-length transforms: the module reports the
+     * actual produced length, which differs from in_len and max_out. */
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"load", (char *)rle_comp_mod, NULL};
+        serve_guest(bin, a, 0);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"exec", (char *)"0xA261", (char *)"--out",
+                     comp_out, (char *)"--out-len", (char *)"1024",
+                     (char *)"--file", (char *)raw1008, NULL};
+        serve_guest(bin, a, 0);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"unload", (char *)"0xA261", NULL};
+        serve_guest(bin, a, 0);
+    }
     {
         char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
                      (char *)"load", (char *)rle_dec, NULL};
@@ -381,7 +401,8 @@ static void stream_session(const char *bin, const char *sum,
     {
         char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
                      (char *)"exec", (char *)"0xA262", (char *)"--out",
-                     rle_out, (char *)"--file", (char *)rle_comp, NULL};
+                     rle_out, (char *)"--out-len", (char *)"3072",
+                     (char *)"--file", (char *)rle_comp, NULL};
         serve_guest(bin, a, 0);
     }
     {
@@ -722,7 +743,8 @@ int main(int argc, char **argv)
                 " [sum.wmod xor.wmod crc32.wmod bad-magic.wmod"
                 " bad-crc.wmod bad-trunc.wmod big.wmod"
                 " p512.bin p1024.bin p4096.bin pbig.bin"
-                " rle_decompress.wpu rle_comp.bin adler32.wpu]\n");
+                " rle_decompress.wpu rle_comp.bin adler32.wpu"
+                " rle_compress.wpu raw1008.bin]\n");
         return 2;
     }
     bin = argv[1];
@@ -865,10 +887,11 @@ int main(int argc, char **argv)
     }
 
     /* 8. `exec --file` streaming (A2-1598) + `--out` (A2-1602). */
-    if (argc >= 17) {
+    if (argc >= 19) {
         device_init_combined();
         stream_session(bin, argv[3], argv[5], argv[10], argv[11], argv[12],
-                       argv[13], argv[14], argv[15], argv[16], outdir);
+                       argv[13], argv[14], argv[15], argv[16], argv[17],
+                       argv[18], outdir);
     }
 
     printf("host_trace_device: %d checks, %d failures\n", checks, failures);

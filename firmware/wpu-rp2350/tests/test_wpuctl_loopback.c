@@ -1209,6 +1209,65 @@ static void scenario_stream_out(void)
     CHECK(wpuctl_ping(&client) == WCTL_OK);
 }
 
+/* A2-1607: unpadded variable-length output — the module's result is the
+ * actual produced length, which differs from both in_len and max_out. */
+static void scenario_var_out(void)
+{
+    static uint8_t in[WCTL_EXEC_STREAM_MAX];
+    static uint8_t ref[4096];
+    static uint8_t ref_comp[4096];
+    static uint8_t got_buf[WCTL_EXEC_STREAM_MAX];
+    sink_t sink;
+    uint32_t result = 0u;
+    uint16_t got = 0u, ref_n, i;
+
+    /* 1. compress: 1008 B raw -> actual 126 B (< in_len 1012, max 1024).
+     * The module copies its payload to scratch 1024, so the staged
+     * payload must end below 1024 (1008 + 4 prefix). */
+    setup(1);
+    CHECK(wpuctl_load(&client, wl_comp, wl_comp_n) == WCTL_OK);
+    for (i = 0u; i < 1008u; i++)
+        ref[i] = (uint8_t)(i / 16u);
+    ref_n = wl_ref_compress(ref, 1008u, ref_comp);
+    CHECK(ref_n == 126u);
+    wctl_wr32(in, 1008u);
+    memcpy(in + 4u, ref, 1008u);
+    sink.buf = got_buf;
+    sink.cap = (uint16_t)sizeof got_buf;
+    sink.got = 0u;
+    CHECK(wpuctl_exec_stream_sink(&client, WL_COMP_ID, 1012u, 1024u,
+                                  wctl_mem_src, in, &result, sink_collect,
+                                  &sink, &got) == WCTL_OK);
+    CHECK(result == ref_n && got == ref_n && sink.got == ref_n &&
+          memcmp(got_buf, ref_comp, ref_n) == 0);
+
+    /* 2. decompress: host-compressed 3072 B (384 B) -> actual 3072 B */
+    setup(1);
+    CHECK(wpuctl_load(&client, wl_dec, wl_dec_n) == WCTL_OK);
+    for (i = 0u; i < 3072u; i++)
+        ref[i] = (uint8_t)(i / 16u);
+    ref_n = wl_ref_compress(ref, 3072u, in + 4u);
+    CHECK(ref_n == 384u);
+    wctl_wr32(in, ref_n);
+    sink.buf = got_buf;
+    sink.cap = (uint16_t)sizeof got_buf;
+    sink.got = 0u;
+    CHECK(wpuctl_exec_stream_sink(&client, WL_DEC_ID, (uint32_t)(4u + ref_n),
+                                  3072u, wctl_mem_src, in, &result,
+                                  sink_collect, &sink, &got) == WCTL_OK);
+    CHECK(result == 3072u && got == 3072u && sink.got == 3072u &&
+          memcmp(got_buf, ref, 3072u) == 0);
+
+    /* 3. actual > max_out is rejected and the device stays healthy */
+    setup(1);
+    CHECK(wpuctl_load(&client, wl_comp, wl_comp_n) == WCTL_OK);
+    wctl_wr32(in, 1008u);
+    CHECK(wpuctl_exec_stream_sink(&client, WL_COMP_ID, 1012u, 100u,
+                                  wctl_mem_src, in, &result, sink_collect,
+                                  &sink, &got) == WCTL_E_REJECTED);
+    CHECK(wpuctl_ping(&client) == WCTL_OK);
+}
+
 static void scenario_stream_exec(void)
 {
     static uint8_t in[WCTL_EXEC_STREAM_MAX];
@@ -1312,6 +1371,7 @@ int main(int argc, char **argv)
     scenario_multi_modules();
     scenario_stream_exec();
     scenario_stream_out();
+    scenario_var_out();
     scenario_builtin();
     scenario_bench_xor();
     scenario_file_module();

@@ -401,7 +401,7 @@ static inline int wpuctl_caps_parse(const uint8_t *p, uint16_t len,
 /* CAPS query. A silent bus (timeout, never seen) maps to E_NODEV. */
 static inline int wpuctl_probe(wpuctl_t *c, wpuctl_caps_t *out)
 {
-    static uint8_t pl[WCTL_PAYLOAD_MAX];
+    uint8_t *pl = wctl_scratch;
     uint16_t n = 0u;
     int rc = wctl_expect(c, WCTL_T_CAPS, NULL, 0, WCTL_T_CAPS_RSP, pl, &n);
     if (rc == WCTL_E_TIMEOUT && !c->seen)
@@ -413,7 +413,7 @@ static inline int wpuctl_probe(wpuctl_t *c, wpuctl_caps_t *out)
 
 static inline int wpuctl_ping(wpuctl_t *c)
 {
-    static uint8_t pl[WCTL_PAYLOAD_MAX];
+    uint8_t *pl = wctl_scratch;
     uint16_t n = 0u;
     int rc = wctl_expect(c, WCTL_T_PING, NULL, 0, WCTL_T_PONG, pl, &n);
     if (rc == WCTL_E_TIMEOUT && !c->seen)
@@ -501,7 +501,7 @@ static inline int wpuctl_exec(wpuctl_t *c, uint32_t id, const uint8_t *in,
                               uint32_t *result_out, uint8_t *out,
                               uint16_t *out_got)
 {
-    static uint8_t pl[WCTL_PAYLOAD_MAX];
+    uint8_t *pl = wctl_scratch;
     uint16_t n = 0u;
     uint16_t i;
     int rc;
@@ -626,7 +626,7 @@ static inline int wpuctl_list_parse(const uint8_t *p, uint16_t len,
 static inline int wpuctl_list(wpuctl_t *c, wpuctl_module_t *out, uint16_t cap,
                               uint16_t *count_out, uint8_t *slots_out)
 {
-    static uint8_t pl[WCTL_PAYLOAD_MAX];
+    uint8_t *pl = wctl_scratch;
     uint16_t n = 0u;
     int rc = wctl_expect(c, WCTL_BR_LIST_MODULES, NULL, 0,
                          WCTL_BR_RSP(WCTL_BR_LIST_MODULES), pl, &n);
@@ -639,7 +639,7 @@ static inline int wpuctl_list(wpuctl_t *c, wpuctl_module_t *out, uint16_t cap,
 
 static inline int wpuctl_unload(wpuctl_t *c, uint32_t id)
 {
-    static uint8_t pl[WCTL_PAYLOAD_MAX];
+    uint8_t *pl = wctl_scratch;
     uint16_t n = 0u;
     wctl_wr32(pl, id);
     return wctl_expect(c, WCTL_BR_UNLOAD, pl, 4, WCTL_BR_RSP(WCTL_BR_UNLOAD), pl, &n);
@@ -808,7 +808,7 @@ static inline int wpuctl_exec_read_out(wpuctl_t *c, uint16_t out_len,
     uint16_t n = 0u, got = 0u;
     int rc;
 
-    if (out_len <= WCTL_EXEC_OUT_MAX || out_len > WCTL_EXEC_OUT_STREAM_MAX)
+    if (out_len == 0u || out_len > WCTL_EXEC_OUT_STREAM_MAX)
         return WCTL_E_BADARG;
     while (got < out_len) {
         uint32_t remain = (uint32_t)out_len - (uint32_t)got;
@@ -843,7 +843,7 @@ static inline int wpuctl_exec_stream_from(wpuctl_t *c, uint32_t id,
                                           uint16_t *out_got)
 {
     uint8_t *pl = wctl_scratch;
-    uint16_t n = 0u, i;
+    uint16_t n = 0u, got, i;
     uint32_t off = 0u;
     int rc;
 
@@ -879,23 +879,28 @@ static inline int wpuctl_exec_stream_from(wpuctl_t *c, uint32_t id,
     if (result_out)
         *result_out = wctl_rd32(pl);
     if (out_len <= WCTL_EXEC_OUT_MAX) {
-        /* Legacy inline response: result + out_len bytes. */
-        if (n != (uint16_t)(4u + out_len))
+        /* Inline response: result + the actual produced length (<= the
+         * declared max; fixed modules return exactly max). */
+        got = (uint16_t)(n - 4u);
+        if (got > out_len)
             return WCTL_E_BADRESP;
         if (out != NULL) {
-            for (i = 0u; i < out_len; i++)
+            for (i = 0u; i < got; i++)
                 out[i] = pl[4u + i];
         }
         if (out_got)
-            *out_got = out_len;
+            *out_got = got;
         return WCTL_OK;
     }
-    /* Large output: EXEC_END returned result + out_len and the output is
-     * staged; the caller drains it with wpuctl_exec_read_out(). */
-    if (n != 6u || wctl_rd16(pl + 4) != out_len)
+    /* Large output: EXEC_END returned result + the actual staged length;
+     * the caller drains it with wpuctl_exec_read_out(). */
+    if (n != 6u)
+        return WCTL_E_BADRESP;
+    got = wctl_rd16(pl + 4);
+    if (got > out_len)
         return WCTL_E_BADRESP;
     if (out_got)
-        *out_got = 0u;
+        *out_got = got;
     return WCTL_OK;
 }
 
@@ -920,12 +925,12 @@ static inline int wpuctl_exec_stream_sink(wpuctl_t *c, uint32_t id,
             sink(sink_ctx, 0u, buf, out_len) != 0)
             return WCTL_E_IO;
     } else {
-        rc = wpuctl_exec_read_out(c, out_len, sink, sink_ctx);
+        rc = wpuctl_exec_read_out(c, got, sink, sink_ctx);
         if (rc != WCTL_OK)
             return rc;
     }
     if (out_got)
-        *out_got = out_len;
+        *out_got = got;
     return WCTL_OK;
 }
 

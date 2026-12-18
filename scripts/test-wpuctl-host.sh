@@ -83,28 +83,37 @@ with open(os.path.join(d, "stream.expected"), "w") as f:
     f.write("sum4096=%d\n" % sum(p4096))
     f.write("crc1024=%d\n" % zlib.crc32(p1024))
 
-# A2-1602 RLE round-trip: 1024 B of 16-byte runs, compressed here with the
-# documented (count u8, byte u8) format and a u32 LE length prefix.
-raw = bytes(i // 16 for i in range(1024))
-pairs = bytearray()
-i = 0
-while i < len(raw):
-    b = raw[i]
-    run = 1
-    while i + run < len(raw) and run < 255 and raw[i + run] == b:
-        run += 1
-    pairs += bytes((run, b))
-    i += run
-with open(os.path.join(d, "rle_raw.bin"), "wb") as f:
-    f.write(raw)
+# A2-1607 unpadded variable-length transforms: the module reports the
+# actual produced length, which differs from in_len and max_out.
+def rle_pairs(data):
+    out = bytearray()
+    i = 0
+    while i < len(data):
+        b = data[i]
+        run = 1
+        while i + run < len(data) and run < 255 and data[i + run] == b:
+            run += 1
+        out += bytes((run, b))
+        i += run
+    return bytes(out)
+
+raw1008 = bytes(i // 16 for i in range(1008))
+comp1008 = rle_pairs(raw1008)
+raw3072 = bytes(i // 16 for i in range(3072))
+comp3072 = rle_pairs(raw3072)
+with open(os.path.join(d, "raw1008.bin"), "wb") as f:
+    # the compress module input is u32 LE payload length + payload
+    f.write(struct.pack("<I", len(raw1008)))
+    f.write(raw1008)
+with open(os.path.join(d, "comp1008_ref.bin"), "wb") as f:
+    f.write(comp1008)
+with open(os.path.join(d, "raw3072.bin"), "wb") as f:
+    f.write(raw3072)
 with open(os.path.join(d, "rle_comp.bin"), "wb") as f:
-    f.write(struct.pack("<I", len(pairs)))
-    f.write(bytes(pairs))
-    # pad to the raw length: `--out` declares out_len = in_len, and the
-    # decompressor reads only the prefix + pairs, so the tail is ignored.
-    f.write(b"\x00" * (len(raw) - 4 - len(pairs)))
+    f.write(struct.pack("<I", len(comp3072)))
+    f.write(comp3072)
 with open(os.path.join(d, "rle.expected"), "w") as f:
-    f.write("clen=%d\n" % len(pairs))
+    f.write("comp1008=%d\ncomp3072=%d\n" % (len(comp1008), len(comp3072)))
 PY
 
 if ! firmware/wpu-rp2350/build/host_trace_device build/wpuctl-host/wpuctl_host \
@@ -113,6 +122,7 @@ if ! firmware/wpu-rp2350/build/host_trace_device build/wpuctl-host/wpuctl_host \
     "$E2E/big.wmod" "$E2E/p512.bin" "$E2E/p1024.bin" "$E2E/p4096.bin" \
     "$E2E/pbig.bin" firmware/wpu-runtime/build/workloads/rle_decompress.wpu \
     "$E2E/rle_comp.bin" firmware/wpu-runtime/build/workloads/adler32.wpu \
+    firmware/wpu-runtime/build/workloads/rle_compress.wpu "$E2E/raw1008.bin" \
     >"$E2E/harness.log" 2>&1; then
     cat "$E2E/harness.log"
     fail "host_trace_device exited nonzero"
@@ -210,7 +220,10 @@ echo "== exec --out staged output (A2-1602) =="
 cmp -n 252 "$E2E/p512.bin" "$E2E/out252.bin" || fail "out 252 inline"
 cmp -n 253 "$E2E/p512.bin" "$E2E/out253.bin" || fail "out 253 staged"
 cmp "$E2E/p4096.bin" "$E2E/out4096.bin" || fail "out 4096 staged"
-cmp "$E2E/rle_raw.bin" "$E2E/rle_out.bin" || fail "RLE round-trip output"
+cmp "$E2E/comp1008_ref.bin" "$E2E/comp_out.bin" ||
+    fail "RLE compress actual length"
+cmp "$E2E/raw3072.bin" "$E2E/rle_out.bin" ||
+    fail "RLE decompress actual length"
 [ ! -s "$E2E/out_bad.bin" ] || fail "mem_ceiling rejection must write nothing"
 cmp "$E2E/packed1.a2tr" "$E2E/packed1.expected.a2tr"
 cmp "$E2E/packed2.a2tr" "$E2E/packed2.expected.a2tr"

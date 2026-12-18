@@ -317,9 +317,10 @@ static frame_t *exec_staged(uint32_t id, const uint8_t *in, uint16_t len)
 
 /* --- scenarios -------------------------------------------------------------- */
 static uint8_t mod_crc[8192], mod_xor[8192], mod_loop[8192], mod_add[8192];
-static uint8_t mod_lsum[8192];
-static size_t len_crc, len_xor, len_loop, len_add, len_lsum;
+static uint8_t mod_lsum[8192], mod_var[8192];
+static size_t len_crc, len_xor, len_loop, len_add, len_lsum, len_var;
 #define MOD_LSUM_ID 0xA205u
+#define MOD_VAR_ID 0xA206u
 static cb_t cb;
 
 static void build_modules(void)
@@ -368,6 +369,21 @@ static void build_modules(void)
         emit(&cb, WPU_OP_RET);
         len_lsum = build(mod_lsum, MOD_LSUM_ID, cb.b, cb.n, imp_lsum, 2,
                          WPU_CAP_REDUCE | WPU_CAP_INPUT_LEN, 4096, 100000);
+    }
+
+    /* A2-1607 variable-length output: the result is the actual produced
+     * length (in_len / 2), which may differ from the declared max. */
+    {
+        static const wpu_import_t imp_var[] = {
+            {WPU_HOST_INPUT_LEN, WPU_CAP_INPUT_LEN}};
+        cb.n = 0;
+        emit_imm(&cb, WPU_OP_PUSH, 0);
+        emit_imm(&cb, WPU_OP_CALL_HOST, WPU_HOST_INPUT_LEN);
+        emit_imm(&cb, WPU_OP_PUSH, 1);
+        emit(&cb, WPU_OP_SHR);
+        emit(&cb, WPU_OP_RET);
+        len_var = build(mod_var, MOD_VAR_ID, cb.b, cb.n, imp_var, 1,
+                        WPU_CAP_INPUT_LEN | WPU_CAP_OUT_LEN, 4096, 100000);
     }
 }
 
@@ -615,6 +631,111 @@ static void scenario_stream_out(void)
     CHECK(exec_end() != NULL);
     CHECK(cmd(WPU_BR_T_RESET_ALL, NULL, 0)->status == WPU_BST_OK);
     r = exec_read(0u, 4u);
+    CHECK(r != NULL && r->status == WPU_BST_BAD_STATE);
+}
+
+/* A2-1607: the module reports the actual produced length; the declared
+ * out_len is only the max.  Inline <=252, staged above, OVERFLOW when the
+ * module produces more than the declared max. */
+static void scenario_var_out(void)
+{
+    static uint8_t payload[4096];
+    static const uint16_t ins[] = {504u, 1024u, 4096u};
+    frame_t *r;
+    uint16_t i;
+    size_t k;
+
+    for (i = 0u; i < sizeof(payload); i++)
+        payload[i] = (uint8_t)(i * 7u + 1u);
+
+    for (k = 0u; k < sizeof(ins) / sizeof(ins[0]); k++) {
+        uint16_t in_len = ins[k];
+        uint16_t actual = (uint16_t)(in_len / 2u);
+        uint16_t max_out = (actual <= WPU_BRIDGE_EXEC_OUT_MAX)
+                               ? (uint16_t)WPU_BRIDGE_EXEC_OUT_MAX
+                               : in_len;
+        uint16_t off = 0u;
+
+        setup(0u);
+        CHECK(load_image(MOD_VAR_ID, mod_var, len_var, 200)->status ==
+              WPU_BST_OK);
+        r = exec_begin(MOD_VAR_ID, in_len, max_out);
+        CHECK(r != NULL && r->status == WPU_BST_OK);
+        while (off < in_len) {
+            uint32_t remain = (uint32_t)in_len - (uint32_t)off;
+            uint16_t n = (uint16_t)(remain < 250u ? remain : 250u);
+
+            r = exec_chunk(off, payload + off, n);
+            CHECK(r != NULL && r->status == WPU_BST_OK);
+            off = (uint16_t)(off + n);
+        }
+        r = exec_end();
+        CHECK(r != NULL && r->type == WPU_BR_RSP(WPU_BR_T_EXEC_END) &&
+              r->status == WPU_BST_OK);
+        if (actual <= WPU_BRIDGE_EXEC_OUT_MAX) {
+            CHECK(r->len == (uint16_t)(4u + actual) &&
+                  wpu_rd32(r->payload) == actual &&
+                  memcmp(r->payload + 4, payload, actual) == 0);
+        } else {
+            uint16_t got = 0u;
+
+            CHECK(r->len == 6u && wpu_rd16(r->payload + 4) == actual);
+            while (got < actual) {
+                uint32_t remain = (uint32_t)actual - (uint32_t)got;
+                uint16_t req = (uint16_t)(remain < WPU_BRIDGE_EXEC_READ_MAX
+                                              ? remain
+                                              : WPU_BRIDGE_EXEC_READ_MAX);
+
+                r = exec_read(got, req);
+                CHECK(r != NULL && r->status == WPU_BST_OK &&
+                      r->len == (uint16_t)(2u + req) &&
+                      wpu_rd16(r->payload) == got &&
+                      memcmp(r->payload + 2, payload + got, req) == 0);
+                got = (uint16_t)(got + req);
+            }
+            CHECK(exec_read(0u, 1u)->status == WPU_BST_BAD_STATE);
+        }
+    }
+
+    /* max_out smaller than the produced length: OVERFLOW, state cleared */
+    setup(0u);
+    CHECK(load_image(MOD_VAR_ID, mod_var, len_var, 200)->status ==
+          WPU_BST_OK);
+    r = exec_begin(MOD_VAR_ID, 1024u, 100u);
+    CHECK(r != NULL && r->status == WPU_BST_OK);
+    CHECK(exec_chunk(0u, payload, 250u)->status == WPU_BST_OK);
+    CHECK(exec_chunk(250u, payload + 250, 250u)->status == WPU_BST_OK);
+    CHECK(exec_chunk(500u, payload + 500, 250u)->status == WPU_BST_OK);
+    CHECK(exec_chunk(750u, payload + 750, 250u)->status == WPU_BST_OK);
+    CHECK(exec_chunk(1000u, payload + 1000, 24u)->status == WPU_BST_OK);
+    r = exec_end();
+    CHECK(r != NULL && r->status == WPU_BST_OVERFLOW);
+    r = exec_read(0u, 4u);
+    CHECK(r != NULL && r->status == WPU_BST_BAD_STATE);
+
+    /* max_out larger than the produced length: staged actual bytes */
+    setup(0u);
+    CHECK(load_image(MOD_VAR_ID, mod_var, len_var, 200)->status ==
+          WPU_BST_OK);
+    r = exec_begin(MOD_VAR_ID, 1024u, 4096u);
+    CHECK(r != NULL && r->status == WPU_BST_OK);
+    CHECK(exec_chunk(0u, payload, 250u)->status == WPU_BST_OK);
+    CHECK(exec_chunk(250u, payload + 250, 250u)->status == WPU_BST_OK);
+    CHECK(exec_chunk(500u, payload + 500, 250u)->status == WPU_BST_OK);
+    CHECK(exec_chunk(750u, payload + 750, 250u)->status == WPU_BST_OK);
+    CHECK(exec_chunk(1000u, payload + 1000, 24u)->status == WPU_BST_OK);
+    r = exec_end();
+    CHECK(r != NULL && r->status == WPU_BST_OK && r->len == 6u &&
+          wpu_rd16(r->payload + 4) == 512u);
+    r = exec_read(0u, 248u);
+    CHECK(r != NULL && r->status == WPU_BST_OK && r->len == 250u &&
+          memcmp(r->payload + 2, payload, 248u) == 0);
+    r = exec_read(248u, 248u);
+    CHECK(r != NULL && r->status == WPU_BST_OK && r->len == 250u);
+    r = exec_read(496u, 16u);
+    CHECK(r != NULL && r->status == WPU_BST_OK && r->len == 18u &&
+          memcmp(r->payload + 2, payload + 496, 16u) == 0);
+    r = exec_read(512u, 4u);
     CHECK(r != NULL && r->status == WPU_BST_BAD_STATE);
 }
 
@@ -892,6 +1013,7 @@ int main(void)
     scenario_multi_module();
     scenario_multi_exec();
     scenario_stream_out();
+    scenario_var_out();
     scenario_corruption_and_recovery();
     scenario_verify_fuel_overflow();
     scenario_fuel_cap();

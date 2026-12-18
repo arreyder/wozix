@@ -21,7 +21,7 @@ Assembly syntax (one instruction per line; ';' and '#' start comments):
   .fuel 1000
   .entry 0
   .caps reduce             (names: crc32 xor_fold mem_read mem_write reduce
-                            input_len;
+                            input_len out_len;
                             '+' or '|' separated, or a number)
   .import REDUCE_SUM reduce
   loop:
@@ -49,6 +49,7 @@ CAPS_BITS = {
     "mem_write": (1 << 3),
     "reduce": (1 << 4),
     "input_len": (1 << 5),
+    "out_len": (1 << 6),
 }
 HOST_CALLS = {
     "CRC32": 1,

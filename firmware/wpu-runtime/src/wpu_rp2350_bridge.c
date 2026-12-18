@@ -192,19 +192,31 @@ static int on_exec_end(wpu_bridge_t *b, wpu_proto_t *p, wpu_ring_t *tx,
     }
     {
         uint8_t out[WPU_PAYLOAD_MAX];
-        uint16_t out_len = b->exec_out_len;
+        uint16_t max_out = b->exec_out_len;
+        uint32_t actual = (hdr.caps & WPU_CAP_OUT_LEN) != 0u
+                              ? result
+                              : (uint32_t)max_out;
         uint16_t rsp_len;
 
+        /* A variable-length module reports its produced length as the
+         * result; it may not exceed the declared max_out_len.  Fixed
+         * modules keep the A2-1602 contract (exactly max_out_len). */
+        if (actual > max_out) {
+            b->execs_failed++;
+            return exec_err(b, p, tx, WPU_BR_T_EXEC_END, seq,
+                            WPU_BST_OVERFLOW, WPU_OK);
+        }
         wpu_wr32(out, result);
-        if (out_len <= WPU_BRIDGE_EXEC_OUT_MAX) {
-            if (out_len != 0u) {
-                memcpy(out + 4, b->mem, out_len);
+        if (max_out <= WPU_BRIDGE_EXEC_OUT_MAX) {
+            /* Inline legacy shape: result + the actual bytes. */
+            if (actual != 0u) {
+                memcpy(out + 4, b->mem, actual);
             }
-            rsp_len = (uint16_t)(4u + out_len);
+            rsp_len = (uint16_t)(4u + actual);
         } else {
-            /* Large output: result + out_len, then EXEC_READ drains the
-             * staged bytes from offset 0. */
-            wpu_wr16(out + 4, out_len);
+            /* Staged shape: result + the actual length, then EXEC_READ
+             * drains exactly those bytes from offset 0. */
+            wpu_wr16(out + 4, (uint16_t)actual);
             rsp_len = 6u;
         }
         if (!wpu_proto_send(p, tx, WPU_BR_RSP(WPU_BR_T_EXEC_END), seq,
@@ -213,11 +225,12 @@ static int on_exec_end(wpu_bridge_t *b, wpu_proto_t *p, wpu_ring_t *tx,
             clear_exec(b);
             return 1;
         }
-        if (out_len > WPU_BRIDGE_EXEC_OUT_MAX) {
+        if (max_out > WPU_BRIDGE_EXEC_OUT_MAX) {
             b->exec_staging = 0u;
             b->exec_got = 0u;
             b->exec_out_staged = 1u;
             b->exec_out_got = 0u;
+            b->exec_out_len = (uint16_t)actual;
         } else {
             clear_exec(b);
         }

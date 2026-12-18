@@ -41,7 +41,11 @@ enum {
 #define WPU_CAP_MEM_WRITE (1u << 3)
 #define WPU_CAP_REDUCE (1u << 4)
 #define WPU_CAP_INPUT_LEN (1u << 5) /* host call 6: staged EXEC input length */
-#define WPU_CAP_KNOWN_MASK 0x3fu
+#define WPU_CAP_OUT_LEN (1u << 6) /* A2-1607: the module result is the actual
+                                     staged output length (<= the EXEC_BEGIN
+                                     max_out_len); without it the declared
+                                     max_out_len bytes are returned */
+#define WPU_CAP_KNOWN_MASK 0x7fu
 
 /* Sandboxed host calls. Operands are popped from the operand stack;
  * raw host pointers never cross the boundary -- only offsets into the

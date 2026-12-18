@@ -38,7 +38,7 @@ test: build/test_plain build/test_bridge_plain build/test_workloads build/wpu-pa
 	@if ./build/wpu-pack inspect build/pack-bad.wmod >/dev/null 2>&1; then \
 	    echo "wpu-pack: corrupt fixture passed inspect" >&2; exit 1; \
 	fi
-	./build/wpu-bench --smoke
+	./build/wpu-bench --smoke build/workloads
 
 build/test_plain: $(SRC) $(TEST_SRC) include/wpu_mod.h
 	mkdir -p build
@@ -89,7 +89,7 @@ test-asan: build/test_asan build/test_bridge_asan build/test_workloads_asan buil
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_bridge_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_workloads_asan build/workloads
-	ASAN_OPTIONS=detect_leaks=0 ./build/wpu-bench-asan --smoke
+	ASAN_OPTIONS=detect_leaks=0 ./build/wpu-bench-asan --smoke build/workloads
 
 clean:
 	rm -rf build

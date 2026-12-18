@@ -256,7 +256,7 @@ random-type and random-payload frames, post-CRC mutations, and
 truncated frames) asserting a PING/PONG recovery after every
 iteration and a clean valid load+exec at the end.
 
-## Multi-frame `EXEC` staging (A2-1598/1602)
+## Multi-frame `EXEC` staging (A2-1598/1602/1607)
 
 A single WSP frame carries at most 256 payload bytes, so the legacy
 `EXEC` (0x23) input stays capped at 248 B. Full disk blocks and 4 KiB
@@ -265,13 +265,13 @@ backward compatible:
 
 | request | response | payload |
 |---|---|---|
-| `EXEC_BEGIN` `0x27` | `0xA7` | `module_id u32`, `in_len u16` (1..4096), `out_len u16` (0..4096) |
+| `EXEC_BEGIN` `0x27` | `0xA7` | `module_id u32`, `in_len u16` (1..4096), `max_out_len u16` (0..4096) |
 | `EXEC_CHUNK` `0x28` | `0xA8` | `offset u16`, `data[1..250]` |
-| `EXEC_END` `0x29` | `0xA9` | empty; `out_len <= 252`: `result u32` + `out_len` bytes; larger: `result u32` + `out_len u16` (output staged) |
+| `EXEC_END` `0x29` | `0xA9` | empty; `max_out_len <= 252`: `result u32` + `actual_out_len` bytes; larger: `result u32` + `actual_out_len u16` (output staged) |
 | `EXEC_READ` `0x2A` | `0xAA` | `offset u16`, `req_len u16` (1..248) -> `offset u16` echo + data |
 
 Rules: `EXEC_BEGIN` requires no load or other exec staging in flight,
-requires the module to be loaded, `in_len <= 4096`, `out_len <= 4096`,
+requires the module to be loaded, `in_len <= 4096`, `max_out_len <= 4096`,
 and both `<= the module's mem_ceiling`; it zeroes the arena window and
 starts staging (nothing executes). Chunks must arrive in strictly
 increasing offset order (`offset == bytes staged so far`) and may not run
@@ -284,12 +284,13 @@ early end, `no-module` for an unknown id, `vm-fault`/`fuel` with the
 runtime subcode); a fresh `EXEC_BEGIN` always recovers, and `RESET_ALL`
 aborts staging.
 
-Output staging (A2-1602) is symmetric: when `out_len > 252` the
-`EXEC_END` response carries `result u32` + `out_len u16` and the arena
-window stays readable through `EXEC_READ`, which must be drained in
+Output staging (A2-1602) is symmetric: when `max_out_len > 252` the
+`EXEC_END` response carries `result u32` + the produced length and the
+arena window stays readable through `EXEC_READ`, which must be drained in
 strictly increasing offset order (`offset == bytes read so far`) with
 `1 <= req_len <= 248`; the response echoes the offset so the caller can
-detect drift, and the read that reaches `out_len` clears the exec state.
+detect drift, and the read that reaches the produced length clears the
+exec state.
 A rejected read (`bad-offset` for a wrong offset or an offset at/past
 `out_len`, `bad-payload` for `req_len` 0 or >248) leaves the staged
 output intact so the caller can retry. Pending output is invalidated by a
@@ -298,6 +299,19 @@ new `EXEC_BEGIN` (which re-zeroes the arena), a single-frame `EXEC`, any
 `bad-state`. `out_len <= 252` keeps the legacy inline response
 byte-for-byte, and the single-frame `EXEC 0x23` path is unchanged.
 `LOAD_BEGIN`/`LOAD_END` do not disturb pending output.
+
+Variable-length output (A2-1607): a module that advertises
+`WPU_CAP_OUT_LEN` (header cap bit 6) returns its **actual produced
+length** as the `EXEC_END` result, which may be smaller than the declared
+`max_out_len` (it is rejected with `overflow` when larger).  The response
+shape still follows the declared max — `max_out_len <= 252` gives the
+inline `result` + actual bytes, `> 252` gives the staged `result` +
+`actual_out_len u16` — so the wire stays byte-for-byte compatible with
+A2-1602 and the single-frame `EXEC 0x23` path.  Fixed-length modules
+(no cap) keep returning exactly `max_out_len` bytes.  The RLE workloads
+advertise the cap: `rle_compress` (1008 B raw -> 126 B) and
+`rle_decompress` (host-compressed 3072 B -> 3072 B) round-trip unpadded,
+with `actual_out_len != in_len` in both directions.
 
 The bridge opcode mask is now a single shared macro
 (`WPU_BR_HOOK_MASK` in `wpu_rp2350_bridge.h`), and the trace service
@@ -315,19 +329,22 @@ window. The `sum`/`xor`/`crc32` reference images now read it
 Guest side: `wpuctl exec --file <path>` streams 249..4096 B through the
 staging commands (<=248 B still uses one `EXEC` frame), rejects larger
 files with `(too large)` before any frame, and reads the file in bounded
-250-byte chunks. `wpuctl exec <id> --out <path> --file <path>` (the
-`--out` option precedes the input source) writes the staged output to a
-file with `out_len = in_len` (a staged round-trip): `out_len <= 252` is
-written straight from the inline `EXEC_END` response, larger outputs are
-drained with `EXEC_READ` (<=248 B per frame) and written as they arrive,
-so the guest holds no output buffer and the option costs ~1.5 KB of
-65C02 code. Oversized `wpuctl load` files again report `(too large)`
-before any wire traffic. Module files and exec inputs are streamed the
-same way: `wpuctl` no longer holds a 4 KiB image buffer, which recovered
-the 65C02 soft-stack budget (43,234 B image, `$BE00` margin 3,358 B,
-`check-tool-stack.py` frame 170 with 1,584 B of room).
+250-byte chunks. `wpuctl exec <id> --out <path> [--out-len N] --file
+<path>` (the `--out`/`--out-len` options precede the input source)
+writes the actual produced output to a file: `--out-len` declares
+`max_out_len` (default `in_len`, capped at 4096) and the CLI writes
+exactly the length the module reports — `max_out_len <= 252` comes
+straight from the inline `EXEC_END` response, larger outputs are drained
+with `EXEC_READ` (<=248 B per frame) and written as they arrive, so the
+guest holds no output buffer. Oversized `wpuctl load` files again report
+`(too large)` before any wire traffic. Module files and exec inputs are
+streamed the same way: `wpuctl` no longer holds a 4 KiB image buffer.
+The per-command payload buffers share one 252-byte BSS buffer (A2-1607),
+which reclaimed 1,280 B of `$BF00 - __heap_start`; the final image is
+43,386 B, `$BE00` margin 3,206 B, and `check-tool-stack.py` reports
+1,052 B of spare above the frame + 256 B headroom.
 
-## Wire/gas budget (`wpu-bench`, A2-1597/1598)
+## Wire/gas budget (`wpu-bench`, A2-1597/1598/1607)
 
 `firmware/wpu-runtime/build/wpu-bench` (built by `make test`; `--smoke`
 runs the 64/256 sizes and is part of `make test`/`test-asan`) verifies and
@@ -355,6 +372,25 @@ Results: `sum` `0x00001c60/0x00007f80/0x0000ff00/0x0001fe00/0x0007f800`,
 `xor` `0x80` then `0` for every larger size, `crc32`
 `0x7806812c/0xd48ddfe9/0x5faf1107/0x0e00d889/0x8d1fe65a` (64/256/512/1024/
 4096 respectively). `--json` emits one deterministic JSON object per row.
+
+A2-1607 adds a staged-transform section (`--smoke` runs the 252/1024
+rows; the full run adds 4096 and, when a workloads directory is passed,
+the unpadded RLE round-trip).  Each row reports the input staging
+frames, the `EXEC_READ` frames, the total wire bytes, the transport
+overhead (`wire_bytes - in_len`), VM steps and fuel:
+
+| module | in_len | max_out | actual | exec_frames | read_frames | wire_bytes | overhead | steps | fuel |
+|---|---|---|---|---|---|---|---|---|---|
+| sum/xor/crc32 | 252 | 252 | 252 | 2 | 2 | 704 | 452 | 4 | 256 |
+| sum/xor/crc32 | 1024 | 1024 | 1024 | 5 | 5 | 2308 | 1284 | 4 | 1028 |
+| sum/xor/crc32 | 4096 | 4096 | 4096 | 17 | 17 | 8692 | 4596 | 4 | 4100 |
+| rle_compress | 1012 | 1024 | 126 | 5 | 1 | 1698 | 686 | 58669 | 58669 |
+| rle_decompress | 388 | 3072 | 3072 | 2 | 13 | 4083 | 3695 | 91425 | 91425 |
+
+The RLE rows are the unpadded variable-length proof: the compress row
+produces 126 B from a 1012 B input, and the decompress row produces
+3072 B from a 388 B input, both byte-for-byte against the host
+reference.
 
 ## `.wmod` packing and inspection (A2-1596)
 
